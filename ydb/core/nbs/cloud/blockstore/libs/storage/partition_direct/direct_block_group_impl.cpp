@@ -1443,8 +1443,6 @@ NThreading::TFuture<TListPBufferResponse> TDirectBlockGroup::ListPBuffers(
     promise = NewPromise<TListPBufferResponse>();
     auto result = promise.GetFuture();
 
-    using TEvListPersistentBufferResult =
-        NKikimrBlobStorage::NDDisk::TEvListPersistentBufferResult;
     const auto& connection = Connections.GetPBuffer(hostIndex);
     auto future =
         StorageTransport->ListPBufferEntries(connection.HostConnection);
@@ -1455,21 +1453,9 @@ NThreading::TFuture<TListPBufferResponse> TDirectBlockGroup::ListPBuffers(
             executor->ExecuteSimple(
                 [weakSelf, requestId, f]
                 {
-                    auto self = weakSelf.lock();
-                    if (!self) {
-                        return;
+                    if (auto self = weakSelf.lock()) {
+                        self->OnListPBufferResponse(requestId, f);
                     }
-
-                    auto& lists = self->PendingLists;
-                    auto it = lists.find(requestId);
-                    if (it == lists.end()) {
-                        return;
-                    }
-
-                    auto promise = std::move(it->second);
-                    lists.erase(it);
-                    promise.SetValue(
-                        MakeListPBufferResponse(f.GetValue(), self->BlockSize));
                 });
         });
 
@@ -2187,6 +2173,23 @@ void TDirectBlockGroup::DoListPBuffers(THostMask hosts)
         });
 
     restoreExecutor->Run();
+}
+
+void TDirectBlockGroup::OnListPBufferResponse(
+    ui64 requestId,
+    const TFuture<TEvListPersistentBufferResult>& future)
+{
+    Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    auto it = PendingLists.find(requestId);
+    if (it == PendingLists.end()) {
+        // Stop already completed this request.
+        return;
+    }
+
+    auto promise = std::move(it->second);
+    PendingLists.erase(it);
+    promise.SetValue(MakeListPBufferResponse(future.GetValue(), BlockSize));
 }
 
 void TDirectBlockGroup::OnPBuffersListed(

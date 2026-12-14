@@ -56,10 +56,12 @@ remain in the mask. The DBG keeps the collected records and lists the failed
 hosts again with an exponential backoff from 100 ms to 10 s and no attempt
 limit, so a listing error never publishes a partial list. A host cannot be
 removed until the list is published: before that the drain check sees no
-records. The retry stops when the DBG is destroyed or its tablet generation is
-blocked. A vChunk stop wakes the IO waiting for the restore with an error. The
-DBG aggregates PB metadata by vChunk through
-`RestoreDBGPBuffers`. `TVChunk::UpdateDirtyMap` inserts each recovered record's
+records. Retries stop when the DBG stops or its tablet generation is blocked.
+Stopping the DBG also cancels pending connection and listing waits. Stopping a
+vChunk fails IO waiting for the restore.
+
+The DBG aggregates PB metadata by vChunk through `RestoreDBGPBuffers`.
+`TVChunk::UpdateDirtyMap` inserts each recovered record's
 original `(Generation, Lsn)`, range and host into the dirty map. Reads and
 writes wait for the vChunk's dirty-map readiness future.
 
@@ -71,8 +73,8 @@ PB's own restart replay is a separate layer described in the shared PB page.
 `TInflightInfo` registers incomplete records in `ReadyToClone`, but the current
 vChunk maintenance path does not consume that queue. The presence of the state
 is not evidence of an implemented automatic PB re-replication worker. Reads
-overlapping such a record wait on its quorum-ready future. Tests of
-complete-quorum restart do not establish behavior for this case.
+overlapping such a record wait for quorum. Stopping the vChunk wakes these
+reads with `E_REJECTED` even if the missing replicas never arrive.
 
 ## Flush and erase gates
 
@@ -105,7 +107,9 @@ The gates in [TBlocksDirtyMap](../dirty_map/dirty_map.cpp) and
    a logical pairing, not a physical locality guarantee.
 6. A record becomes flushed only after every desired enabled destination
    confirms and at least three confirmations exist. A failure clears that
-   destination's requested bit and requeues the record.
+   destination's requested bit and requeues the record. Disabling or removing
+   a destination cancels its pending cooldowns. The vChunk ignores late replies
+   to requests already sent to that destination even if it returns.
 7. PB locks postpone erase. Erase also waits for durable behind state
    when the record overlaps a tracked outdated range.
 

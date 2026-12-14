@@ -152,9 +152,8 @@ public:
         const NWilson::TTraceId& traceId,
         TStringBuf name) = 0;
 
-    // Starts the DBG and returns a future that resolves when the locked-session
-    // quorum is reached for the first time. Intended only to gate the
-    // synchronous start.
+    // Starts the DBG. The startup future succeeds on the first locked-session
+    // quorum and fails with an exception if the DBG stops before that.
     virtual NThreading::TFuture<void> Run(
         ITraceService* traceService,
         IPartitionDirectService* service) = 0;

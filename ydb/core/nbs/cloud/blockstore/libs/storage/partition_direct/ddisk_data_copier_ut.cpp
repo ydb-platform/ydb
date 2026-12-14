@@ -312,7 +312,8 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         Init();
         DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, 0);
         size_t reads = 0;
-        DirectBlockGroup->ReadBlocksFromDDiskHandler = [&](const auto&...)
+        DirectBlockGroup->ReadBlocksFromDDiskHandler =
+            [&reads](const auto&...)
         {
             ++reads;
             return MakeFuture<TDBGReadBlocksResponse>(

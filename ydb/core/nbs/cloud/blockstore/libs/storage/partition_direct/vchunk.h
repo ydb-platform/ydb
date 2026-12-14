@@ -154,6 +154,13 @@ private:
         TString Message;
     };
 
+    struct TInflightFlush
+    {
+        std::shared_ptr<TFlushRequestExecutor> Request;
+        THostIndex Destination;
+        bool Obsolete = false;
+    };
+
     void UpdateDirtyMap(const TDBGRestoreResponse& response);
 
     void DoStart();
@@ -170,6 +177,7 @@ private:
 
     void DoWriteBlocksLocal(std::shared_ptr<TWriteRequestBundle> bundle);
     void DoFlush(bool force);
+    void CancelFlushCooldowns();
     void OnFlushResponse(const TFlushRequestExecutor::TResponse& response);
 
     void DoErase(bool force, TBlocksDirtyMap::EEraseType eraseType);
@@ -244,12 +252,12 @@ private:
     THostMask PersistedFreshDDisks;
     // One-shot signal of the INITIAL DirtyMap assembly at tablet start.
     NThreading::TPromise<void> DirtyMapReady = NThreading::NewPromise();
-    // Wakes IO waiting for DirtyMapReady without marking the dirty map ready.
+    // Wakes IO waiting for the dirty map or a restored record's quorum.
     NThreading::TPromise<void> StopRequested = NThreading::NewPromise();
     TMap<THostIndex, TDDiskDataCopierPtr> Copiers;
 
     size_t InflightWritesCount = 0;
-    TList<std::shared_ptr<TFlushRequestExecutor>> InflightFlushes;
+    TList<TInflightFlush> InflightFlushes;
     bool CleaningUpScheduled = false;
     bool Stopped = false;
     bool Persisting = false;

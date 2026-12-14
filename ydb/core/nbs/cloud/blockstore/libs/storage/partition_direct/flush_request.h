@@ -40,7 +40,7 @@ public:
     void Run() override;
     TString Print() override;
 
-    // Fails a flush still waiting for its cooldown when the vchunk stops.
+    // Fails a flush still waiting for its cooldown on stop or host loss.
     void CancelCooldown();
 
     NThreading::TFuture<TResponse> GetFuture() const;

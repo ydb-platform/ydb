@@ -11,6 +11,31 @@ namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+std::shared_ptr<TFlushRequestExecutor> MakeSingleSegmentFlush(
+    TBaseFixture& fixture,
+    THostRoute route)
+{
+    TFlushHint hint;
+    hint.Segments.push_back(TPBufferSegment{
+        .PBufferKey = MakeKey(42),
+        .Range = TBlockRange16::WithLength(10, 3)});
+
+    return std::make_shared<TFlushRequestExecutor>(
+        fixture.Runtime->GetActorSystem(0),
+        fixture.LogTitle,
+        fixture.VChunkConfig,
+        fixture.DirectBlockGroup,
+        route,
+        std::move(hint),
+        NWilson::TSpan());
+}
+
+}   // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 Y_UNIT_TEST_SUITE(TFlushRequestTest)
 {
     Y_UNIT_TEST_F(AllOK, TBaseFixture)
@@ -204,18 +229,7 @@ Y_UNIT_TEST_SUITE(TFlushRequestTest)
         Init();
         DirectBlockGroup->Oracle.FlushRequestCooldown = TDuration::Minutes(1);
         const THostRoute route{.SourceHostIndex = 1, .DestinationHostIndex = 2};
-        TFlushHint hint;
-        hint.Segments.push_back(TPBufferSegment{
-            .PBufferKey = MakeKey(42),
-            .Range = TBlockRange16::WithLength(10, 3)});
-        auto flush = std::make_shared<TFlushRequestExecutor>(
-            Runtime->GetActorSystem(0),
-            LogTitle,
-            VChunkConfig,
-            DirectBlockGroup,
-            route,
-            std::move(hint),
-            NWilson::TSpan());
+        auto flush = MakeSingleSegmentFlush(*this, route);
         auto reply = flush->GetFuture();
         flush->Run();
         UNIT_ASSERT(!reply.IsReady());
@@ -246,19 +260,7 @@ Y_UNIT_TEST_SUITE(TFlushRequestTest)
         DirectBlockGroup->Oracle.FlushRequestTimeout = TDuration::Seconds(5);
 
         THostRoute route{.SourceHostIndex = 1, .DestinationHostIndex = 2};
-        TFlushHint hint;
-        hint.Segments.push_back(TPBufferSegment{
-            .PBufferKey = MakeKey(42),
-            .Range = TBlockRange16::WithLength(10, 3)});
-
-        auto flushRequest = std::make_shared<TFlushRequestExecutor>(
-            Runtime->GetActorSystem(0),
-            LogTitle,
-            VChunkConfig,
-            DirectBlockGroup,
-            route,
-            std::move(hint),
-            NWilson::TSpan());
+        auto flushRequest = MakeSingleSegmentFlush(*this, route);
 
         auto future = flushRequest->GetFuture();
         flushRequest->Run();

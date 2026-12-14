@@ -520,7 +520,8 @@ Y_UNIT_TEST_SUITE(TFastPathServiceTest)
         const auto& group = Groups.front();
         auto readStarted = NThreading::NewPromise();
         auto readResponse = NThreading::NewPromise<TDBGReadBlocksResponse>();
-        group->ReadBlocksFromDDiskHandler = [&](const auto&...)
+        group->ReadBlocksFromDDiskHandler =
+            [readStarted, readResponse](const auto&...) mutable
         {
             readStarted.TrySetValue();
             return readResponse.GetFuture();

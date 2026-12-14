@@ -95,6 +95,24 @@ std::shared_ptr<TVChunk> StartTouchedVChunk(TBaseFixture& fixture)
     return vchunk;
 }
 
+std::shared_ptr<TVChunk> StartWithRestoredRecord(
+    TBaseFixture& fixture,
+    THostMask replicas)
+{
+    fixture.DirectBlockGroup->RestoreDBGPBuffersHandler = [replicas](ui32)
+    {
+        TDBGRestoreResponse response;
+        for (auto host: replicas) {
+            response.Meta.push_back({
+                .PBufferKey = MakeKey(42),
+                .Range = TBlockRange16::WithLength(0, 1),
+                .HostIndex = host});
+        }
+        return MakeFuture(std::move(response));
+    };
+    return StartTouchedVChunk(fixture);
+}
+
 // Publishes a host-state change and waits for the vchunk to apply it.
 void SetPersistedHostState(
     TBaseFixture& fixture,
@@ -105,7 +123,7 @@ void SetPersistedHostState(
     const auto executor = vchunk.GetExecutor();
     RunOnExecutor(
         executor,
-        [&]
+        [&vchunk, host, state]
         {
             vchunk.SetHostState(host, state);
             return true;
@@ -160,18 +178,16 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
     {
         Init();
         DirectBlockGroup->Oracle.FlushRequestCooldown = TDuration::Minutes(1);
-        auto vchunk = StartTouchedVChunk(*this);
+        auto vchunk = StartWithRestoredRecord(*this, VChunkConfig.GetDDisks());
         const auto executor = DirectBlockGroup->GetExecutor();
         const auto sync =
             RunOnExecutor(
                 executor,
-                [&]
+                [&vchunk]
                 {
-                    MakeDirtyMapNeedFlush(AccessBlocksDirtyMap(*vchunk));
-                    InvokeFlush(*vchunk);
                     return vchunk->BeginRangeSync(
                         0,
-                        TBlockRange16::WithLength(10, 1));
+                        TBlockRange16::WithLength(0, 1));
                 })
                 .GetValue(TDuration::Seconds(10));
         UNIT_ASSERT(!sync.ReadyToStart.IsReady());
@@ -206,6 +222,72 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         UNIT_ASSERT(FlushPromises.empty());
     }
 
+    Y_UNIT_TEST_F(
+        ShouldStopAfterFlushDestinationReturnsDuringCooldown,
+        TBaseFixture)
+    {
+        Init();
+        const auto timeout = TDuration::Seconds(10);
+        DirectBlockGroup->Oracle.FlushRequestCooldown = TDuration::Seconds(5);
+        auto vchunk = StartWithRestoredRecord(*this, VChunkConfig.GetDDisks());
+        UNIT_ASSERT_VALUES_EQUAL(3u, ScheduledTasks.size());
+        UNIT_ASSERT(FlushPromises.empty());
+
+        SetPersistedHostState(*this, *vchunk, 0, EHostState::TemporaryOffline);
+        SetPersistedHostState(*this, *vchunk, 0, EHostState::Online);
+        vchunk->Stop().GetValue(timeout);
+        RunScheduledTasks().GetValue(timeout);
+        UNIT_ASSERT(FlushPromises.empty());
+    }
+
+    Y_UNIT_TEST_F(ShouldRetryFlushAfterObsoleteSuccess, TBaseFixture)
+    {
+        Init();
+        const auto timeout = TDuration::Seconds(10);
+        auto vchunk = StartWithRestoredRecord(*this, VChunkConfig.GetDDisks());
+        UNIT_ASSERT_VALUES_EQUAL(3u, FlushPromises.size());
+
+        SetPersistedHostState(*this, *vchunk, 0, EHostState::TemporaryOffline);
+        SetPersistedHostState(*this, *vchunk, 0, EHostState::Online);
+        SetFlushResult(TDBGFlushResponse{.Errors{MakeError(S_OK)}}, true);
+        DrainExecutor(vchunk->GetExecutor());
+
+        // Only the two continuously enabled destinations were confirmed.
+        RunScheduledTasks().GetValue(timeout);
+        UNIT_ASSERT_VALUES_EQUAL(1u, FlushPromises.size());
+        vchunk->Stop().GetValue(timeout);
+        SetFlushResult(TDBGFlushResponse{.Errors{MakeError(E_IO)}}, true);
+        DrainExecutor(vchunk->GetExecutor());
+    }
+
+    Y_UNIT_TEST_F(ShouldFailReadWaitingForRestoredQuorumOnStop, TBaseFixture)
+    {
+        Init();
+        const auto timeout = TDuration::Seconds(10);
+        auto vchunk = StartWithRestoredRecord(*this, THostMask::MakeOne(0));
+        TString buffer(BlockSize, '\0');
+        auto request =
+            std::make_shared<TReadBlocksLocalRequest>(TRequestHeaders{
+                .VolumeConfig = PartitionDirectService->GetVolumeConfig(),
+                .RequestId = 1,
+                .Range = TBlockRange64::WithLength(0, 1)});
+        request->Sglist = TGuardedSgList(
+            TSgList{TBlockDataRef{buffer.data(), buffer.size()}});
+        auto read = vchunk->ReadBlocksLocal(
+            MakeIntrusive<TCallContext>(ui64{1}),
+            request,
+            NWilson::TTraceId());
+        DrainExecutor(vchunk->GetExecutor());
+        UNIT_ASSERT(!read.IsReady());
+        UNIT_ASSERT(ReadPromises.empty());
+
+        vchunk->Stop().GetValue(timeout);
+        UNIT_ASSERT_VALUES_EQUAL(
+            E_REJECTED,
+            read.GetValue(timeout).Error.GetCode());
+        UNIT_ASSERT(ReadPromises.empty());
+    }
+
     Y_UNIT_TEST_F(ShouldIgnorePersistedConfigWhileStoppingCopier, TBaseFixture)
     {
         Init();
@@ -214,7 +296,8 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         const auto timeout = TDuration::Seconds(10);
         auto read = NewPromise<TDBGReadBlocksResponse>();
         size_t reads = 0;
-        DirectBlockGroup->ReadBlocksFromDDiskHandler = [&](const auto&...)
+        DirectBlockGroup->ReadBlocksFromDDiskHandler =
+            [&reads, read](const auto&...)
         {
             ++reads;
             return read.GetFuture();
@@ -275,7 +358,8 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         {
             return MakeFuture(TDBGReadBlocksResponse{});
         };
-        DirectBlockGroup->WriteBlocksToDDiskHandler = [&](const auto&...)
+        DirectBlockGroup->WriteBlocksToDDiskHandler =
+            [&writes, write](const auto&...)
         {
             ++writes;
             return write.GetFuture();
@@ -311,11 +395,13 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         auto newRead = NewPromise<TDBGReadBlocksResponse>();
         size_t reads = 0;
         size_t writes = 0;
-        DirectBlockGroup->ReadBlocksFromDDiskHandler = [&](const auto&...)
+        DirectBlockGroup->ReadBlocksFromDDiskHandler =
+            [&reads, oldRead, newRead](const auto&...)
         {
             return (++reads == 1 ? oldRead : newRead).GetFuture();
         };
-        DirectBlockGroup->WriteBlocksToDDiskHandler = [&](const auto&...)
+        DirectBlockGroup->WriteBlocksToDDiskHandler =
+            [&writes](const auto&...)
         {
             ++writes;
             return MakeFuture(TDBGWriteBlocksResponse{});

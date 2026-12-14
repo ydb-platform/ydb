@@ -85,9 +85,12 @@ public:
 
     ~TFastPathService() override;
 
-    // Starts all DBGs and regions; returns a future that becomes ready the
-    // first time the Locked-session quorum is reached in every DBG.
+    // Starts all DBGs and regions. The startup future succeeds once every DBG
+    // reaches its first locked-session quorum. It fails with an exception if
+    // a DBG stops before reaching quorum.
     NThreading::TFuture<void> Run();
+
+    // Keeps the service alive until all regions and DBGs have stopped.
     NThreading::TFuture<void> Stop();
 
     [[nodiscard]] IDirectBlockGroupPtr GetDirectBlockGroup(ui32 dbgIndex) const;

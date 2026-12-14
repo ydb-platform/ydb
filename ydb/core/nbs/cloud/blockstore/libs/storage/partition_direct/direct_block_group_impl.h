@@ -196,6 +196,8 @@ public:
 
 private:
     friend struct TDBGFixture;
+    using TEvListPersistentBufferResult =
+        NKikimrBlobStorage::NDDisk::TEvListPersistentBufferResult;
     using TEvSyncResult = NKikimrBlobStorage::NDDisk::TEvSyncResult;
     using EConnectionType = NTransport::THostConnection::EConnectionType;
 
@@ -233,6 +235,9 @@ private:
     }
 
     void DoListPBuffers(THostMask hosts);
+    void OnListPBufferResponse(
+        ui64 requestId,
+        const NThreading::TFuture<TEvListPersistentBufferResult>& future);
     void OnPBuffersListed(const TAggregatedListPBufferResponse& response);
 
     // Records one disk of an indirect write in the host health stats.

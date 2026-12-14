@@ -654,10 +654,7 @@ void TVChunk::DoStop()
 
     // A copier can be waiting for a flush to release its range. Finish
     // cooldowns locally and let flushes already sent report their result.
-    for (const auto& flush: InflightFlushes) {
-        flush->CancelCooldown();
-    }
-    InflightFlushes.clear();
+    CancelFlushCooldowns();
 
     if (copierStops.empty()) {
         OnStopped();
@@ -732,14 +729,15 @@ void TVChunk::DoReadBlocksLocal(
         Executor->ExecuteSimple(
             [weakSelf = weak_from_this(),
              executor = Executor,
-             waitReady = readHint.WaitReady,
+             readyOrStopped =
+                 WaitAny(readHint.WaitReady, StopRequested.GetFuture()),
              promise = std::move(promise),
              vchunkRange,
              callContext = std::move(callContext),
              request = std::move(request),
              span = std::move(span)]() mutable
             {
-                executor->WaitFor(waitReady);
+                executor->WaitFor(readyOrStopped);
                 if (auto self = weakSelf.lock()) {
                     span->Event("DataReady");
 
@@ -881,8 +879,11 @@ void TVChunk::DoFlush(bool force)
             route,
             std::move(hint),
             TraceService->CreateRootSpan("Flush"));
-        const auto it =
-            InflightFlushes.insert(InflightFlushes.end(), flushExecutor);
+        const auto it = InflightFlushes.insert(
+            InflightFlushes.end(),
+            TInflightFlush{
+                .Request = flushExecutor,
+                .Destination = route.DestinationHostIndex});
 
         auto future = flushExecutor->GetFuture();
         future.Subscribe(
@@ -891,14 +892,37 @@ void TVChunk::DoFlush(bool force)
             {
                 // Executor thread
                 if (auto self = weakSelf.lock()) {
-                    if (!self->Stopped) {
-                        self->InflightFlushes.erase(it);
+                    const bool obsolete = it->Obsolete;
+                    self->InflightFlushes.erase(it);
+                    if (obsolete) {
+                        self->ScheduleCleaningUp();
+                        return;
                     }
                     self->OnFlushResponse(f.GetValue());
                 }
             });
 
         flushExecutor->Run();
+    }
+}
+
+void TVChunk::CancelFlushCooldowns()
+{
+    Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    const auto enabled = VChunkConfig.GetEnabledDDisks();
+    for (auto it = InflightFlushes.begin(); it != InflightFlushes.end();) {
+        auto& flush = *it++;
+        if (!enabled.Get(flush.Destination)) {
+            // UpdateHosts dropped this attempt. Its reply must stay obsolete
+            // even if the destination returns before the transport replies.
+            flush.Obsolete = true;
+        }
+        if (Stopped || flush.Obsolete) {
+            // CancelCooldown may complete inline and erase this entry.
+            auto request = flush.Request;
+            request->CancelCooldown();
+        }
     }
 }
 
@@ -1402,6 +1426,7 @@ void TVChunk::ApplyConfig(
         VChunkConfig.DebugPrint().c_str(),
         newConfig.DebugPrint().c_str());
 
+    const auto previouslyEnabled = VChunkConfig.GetEnabledDDisks();
     VChunkConfig = newConfig;
     if (BalanceSourceHost != InvalidHostIndex &&
         !VChunkConfig.GetDDisks().Get(BalanceSourceHost))
@@ -1409,6 +1434,12 @@ void TVChunk::ApplyConfig(
         BalanceSourceHost = InvalidHostIndex;
     }
     BlocksDirtyMap->UpdateConfig(VChunkConfig, IsTouched());
+    if (previouslyEnabled != VChunkConfig.GetEnabledDDisks()) {
+        CancelFlushCooldowns();
+        if (BlocksDirtyMap->NeedFlush()) {
+            ScheduleCleaningUp();
+        }
+    }
 
     for (THostIndex hostIndex = 0; hostIndex < VChunkConfig.GetHostCount();
          ++hostIndex)
@@ -1633,7 +1664,7 @@ TString TVChunk::PrintInflight() const
 {
     TStringBuilder result;
     for (const auto& flush: InflightFlushes) {
-        result << "  " << flush->Print() << "\n";
+        result << "  " << flush.Request->Print() << "\n";
     }
     for (const auto& weakExecutor: Inflight) {
         if (auto executor = weakExecutor.lock()) {

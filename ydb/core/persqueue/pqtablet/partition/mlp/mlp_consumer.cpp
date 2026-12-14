@@ -436,6 +436,7 @@ void TConsumerActor::HandleOnInit(TEvKeyValue::TEvResponse::TPtr& ev) {
     }
 
     Storage->FinishInitialization();
+    RememberExportedCumulativeMetrics();
     CommitIfNeeded();
     UpdateLockedGroupsIdInChildPartitions(true);
 

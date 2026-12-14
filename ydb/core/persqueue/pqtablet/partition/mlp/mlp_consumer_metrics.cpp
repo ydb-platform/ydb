@@ -6,8 +6,64 @@
 #include <ydb/core/protos/counters_pq.pb.h>
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
 
+#include <util/generic/array_ref.h>
+
 
 namespace NKikimr::NPQ::NMLP {
+
+namespace {
+
+ui64 TakeGrowth(size_t& exported, size_t current) {
+    const ui64 growth = current > exported ? current - exported : 0;
+    exported = current;
+    return growth;
+}
+
+// The histogram keeps every sample. Monitoring receives the buckets added since the previous report, and the next report starts from the current buckets.
+TVector<ui64> TakeHistogramGrowth(TVector<ui64>& exported, const TTabletPercentileCounter& current) {
+    if (exported.size() != current.GetRangeCount()) {
+        exported.assign(current.GetRangeCount(), 0);
+    }
+    TVector<ui64> growth(Reserve(current.GetRangeCount()));
+    for (ui32 i = 0; i < current.GetRangeCount(); ++i) {
+        const ui64 value = current.GetRangeValue(i);
+        growth.push_back(value > exported[i] ? value - exported[i] : 0);
+        exported[i] = value;
+    }
+    return growth;
+}
+
+void RememberHistogram(TVector<ui64>& exported, const TTabletPercentileCounter& current) {
+    exported.resize(current.GetRangeCount());
+    for (ui32 i = 0; i < current.GetRangeCount(); ++i) {
+        exported[i] = current.GetRangeValue(i);
+    }
+}
+
+void AddHistogramGrowth(const NMonitoring::THistogramPtr& histogram, TConstArrayRef<ui64> growth, const NMonitoring::TBucketBounds& bounds) {
+    for (size_t i = 0; i < bounds.size() && i < growth.size(); ++i) {
+        if (growth[i] > 0) {
+            histogram->Collect(bounds[i], growth[i]);
+        }
+    }
+    if (growth.size() == bounds.size() + 1 && growth.back() > 0) {
+        histogram->Collect(Max<double>(), growth.back());
+    }
+}
+
+}
+
+void TConsumerActor::RememberExportedCumulativeMetrics() {
+    const auto& metrics = Storage->GetMetrics();
+    ExportedCumulative.Committed = metrics.TotalCommittedMessageCount;
+    ExportedCumulative.MovedToDLQ = metrics.TotalMovedToDLQMessageCount;
+    ExportedCumulative.Purged = metrics.TotalPurgedMessageCount;
+    ExportedCumulative.DeletedByDeadline = metrics.TotalDeletedByDeadlinePolicyMessageCount;
+    ExportedCumulative.DeletedByRetention = metrics.TotalDeletedByRetentionMessageCount;
+    RememberHistogram(ExportedCumulative.MessageLocks, metrics.MessageLocks);
+    RememberHistogram(ExportedCumulative.MessageLockingDuration, metrics.MessageLockingDuration);
+    RememberHistogram(ExportedCumulative.WaitingLockingDuration, metrics.WaitingLockingDuration);
+}
 
 void TConsumerActor::UpdateMetrics() {
     auto& metrics = Storage->GetMetrics();
@@ -23,24 +79,32 @@ void TConsumerActor::UpdateMetrics() {
     values->Set(EMLPConsumerLabeledCounters::METRIC_INFLIGHT_DELAYED_COUNT, metrics.DelayedMessageCount);
     values->Set(EMLPConsumerLabeledCounters::METRIC_INFLIGHT_UNLOCKED_COUNT, metrics.UnprocessedMessageCount);
     values->Set(EMLPConsumerLabeledCounters::METRIC_INFLIGHT_SCHEDULED_TO_DLQ_COUNT, metrics.DLQMessageCount);
-    values->Set(EMLPConsumerLabeledCounters::METRIC_COMMITTED_COUNT, metrics.TotalCommittedMessageCount);
-    values->Set(EMLPConsumerLabeledCounters::METRIC_PURGED_COUNT, metrics.TotalPurgedMessageCount);
+    TDetailedMetrics::TCumulativeGrowth growth;
+    growth.Committed = TakeGrowth(ExportedCumulative.Committed, metrics.TotalCommittedMessageCount);
+    growth.Purged = TakeGrowth(ExportedCumulative.Purged, metrics.TotalPurgedMessageCount);
+    growth.DeletedByRetention = TakeGrowth(ExportedCumulative.DeletedByRetention, metrics.TotalDeletedByRetentionMessageCount);
+    growth.DeletedByDeadline = TakeGrowth(ExportedCumulative.DeletedByDeadline, metrics.TotalDeletedByDeadlinePolicyMessageCount);
+    growth.MovedToDLQ = TakeGrowth(ExportedCumulative.MovedToDLQ, metrics.TotalMovedToDLQMessageCount);
+    growth.MessageLocks = TakeHistogramGrowth(ExportedCumulative.MessageLocks, metrics.MessageLocks);
+    growth.MessageLockingDuration = TakeHistogramGrowth(ExportedCumulative.MessageLockingDuration, metrics.MessageLockingDuration);
+    growth.WaitingLockingDuration = TakeHistogramGrowth(ExportedCumulative.WaitingLockingDuration, metrics.WaitingLockingDuration);
 
-    for (size_t i = 0; i < metrics.MessageLocks.GetRangeCount(); ++i) {
-        counters.AddMessageLocksValues(metrics.MessageLocks.GetRangeValue(i));
+    values->Set(EMLPConsumerLabeledCounters::METRIC_COMMITTED_COUNT, growth.Committed);
+    values->Set(EMLPConsumerLabeledCounters::METRIC_PURGED_COUNT, growth.Purged);
+
+    for (ui64 value : growth.MessageLocks) {
+        counters.AddMessageLocksValues(value);
+    }
+    for (ui64 value : growth.MessageLockingDuration) {
+        counters.AddMessageLockingDurationValues(value);
+    }
+    for (ui64 value : growth.WaitingLockingDuration) {
+        counters.AddWaitingLockingDurationValues(value);
     }
 
-    for (size_t i = 0; i < metrics.MessageLockingDuration.GetRangeCount(); ++i) {
-        counters.AddMessageLockingDurationValues(metrics.MessageLockingDuration.GetRangeValue(i));
-    }
-
-    for (size_t i = 0; i < metrics.WaitingLockingDuration.GetRangeCount(); ++i) {
-        counters.AddWaitingLockingDurationValues(metrics.WaitingLockingDuration.GetRangeValue(i));
-    }
-
-    counters.SetDeletedByRetentionPolicy(metrics.TotalDeletedByRetentionMessageCount);
-    counters.SetDeletedByDeadlinePolicy(metrics.TotalDeletedByDeadlinePolicyMessageCount);
-    counters.SetDeletedByMovedToDLQ(metrics.TotalMovedToDLQMessageCount);
+    counters.SetDeletedByRetentionPolicy(growth.DeletedByRetention);
+    counters.SetDeletedByDeadlinePolicy(growth.DeletedByDeadline);
+    counters.SetDeletedByMovedToDLQ(growth.MovedToDLQ);
 
     counters.SetCPUUsage(CPUUsageMetric);
     CPUUsageMetric = 0;
@@ -48,7 +112,7 @@ void TConsumerActor::UpdateMetrics() {
     Send(PartitionActorId, new TEvPQ::TEvMLPConsumerState(UseForReading(), std::move(counters)));
 
     if (DetailedMetrics) {
-        DetailedMetrics->UpdateMetrics(metrics);
+        DetailedMetrics->UpdateMetrics(metrics, growth);
     }
 }
 
@@ -78,35 +142,33 @@ TDetailedMetrics::TDetailedMetrics(const NKikimrPQ::TPQTabletConfig::TConsumer& 
 
 TDetailedMetrics::~TDetailedMetrics() = default;
 
-namespace {
-
-void SetCounters(NMonitoring::THistogramPtr& counter, const TTabletPercentileCounter& metrics, const auto& bounds) {
-    counter->Reset();
-    for (size_t i = 0; i < bounds.size(); ++i) {
-        counter->Collect(bounds[i], metrics.GetRangeValue(i));
-    }
-    counter->Collect(Max<double>(), metrics.GetRangeValue(bounds.size()));
-}
-
-}
-
-void TDetailedMetrics::UpdateMetrics(const TMetrics& metrics) {
+void TDetailedMetrics::UpdateMetrics(const TMetrics& metrics, const TCumulativeGrowth& growth) {
     InflightCommittedCount->Set(metrics.CommittedMessageCount);
     InflightLockedCount->Set(metrics.LockedMessageCount);
     InflightMessageGroupCount->Set(metrics.InflightMessageGroupCount);
     InflightDelayedCount->Set(metrics.DelayedMessageCount);
     InflightUnlockedCount->Set(metrics.UnprocessedMessageCount);
     InflightScheduledToDLQCount->Set(metrics.DLQMessageCount);
-    CommittedCount->Set(metrics.TotalCommittedMessageCount);
-    PurgedCount->Set(metrics.TotalPurgedMessageCount);
+    if (growth.Committed > 0) {
+        CommittedCount->Add(growth.Committed);
+    }
+    if (growth.Purged > 0) {
+        PurgedCount->Add(growth.Purged);
+    }
 
-    SetCounters(MessageLocks, metrics.MessageLocks, MLP_LOCKS_BOUNDS);
-    SetCounters(MessageLockingDuration, metrics.MessageLockingDuration, SLOW_LATENCY_BOUNDS);
-    SetCounters(WaitingLockingDuration, metrics.WaitingLockingDuration, SLOW_LATENCY_BOUNDS);
+    AddHistogramGrowth(MessageLocks, growth.MessageLocks, MLP_LOCKS_BOUNDS);
+    AddHistogramGrowth(MessageLockingDuration, growth.MessageLockingDuration, SLOW_LATENCY_BOUNDS);
+    AddHistogramGrowth(WaitingLockingDuration, growth.WaitingLockingDuration, SLOW_LATENCY_BOUNDS);
 
-    DeletedByRetentionPolicy->Set(metrics.TotalDeletedByRetentionMessageCount);
-    DeletedByDeadlinePolicy->Set(metrics.TotalDeletedByDeadlinePolicyMessageCount);
-    DeletedByMovedToDLQ->Set(metrics.TotalMovedToDLQMessageCount);
+    if (growth.DeletedByRetention > 0) {
+        DeletedByRetentionPolicy->Add(growth.DeletedByRetention);
+    }
+    if (growth.DeletedByDeadline > 0) {
+        DeletedByDeadlinePolicy->Add(growth.DeletedByDeadline);
+    }
+    if (growth.MovedToDLQ > 0) {
+        DeletedByMovedToDLQ->Add(growth.MovedToDLQ);
+    }
 }
 
 }

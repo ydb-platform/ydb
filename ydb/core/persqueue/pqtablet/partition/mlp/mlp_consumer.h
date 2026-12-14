@@ -11,6 +11,8 @@
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/util/backoff.h>
 
+#include <util/generic/vector.h>
+
 namespace NKikimr::NPQ::NMLP {
 
 class TBatch;
@@ -99,6 +101,7 @@ private:
     void SendToPQTablet(std::unique_ptr<IEventBase> ev);
 
     void UpdateMetrics();
+    void RememberExportedCumulativeMetrics();
 
     bool UseForReading() const;
     void NotifyPQRB(bool force = false);
@@ -154,6 +157,19 @@ private:
 
     bool FirstPipeCacheRequest = true;
 
+    // Cumulative metrics already given to monitoring. The next report sends only the growth above these values.
+    struct TExportedCumulative {
+        size_t Committed = 0;
+        size_t MovedToDLQ = 0;
+        size_t Purged = 0;
+        size_t DeletedByDeadline = 0;
+        size_t DeletedByRetention = 0;
+        TVector<ui64> MessageLocks;
+        TVector<ui64> MessageLockingDuration;
+        TVector<ui64> WaitingLockingDuration;
+    };
+    TExportedCumulative ExportedCumulative;
+
     ui64 CPUUsageMetric = 0;
     NMonitoring::TDynamicCounterPtr DetailedMetricsRoot;
     std::unique_ptr<TDetailedMetrics> DetailedMetrics;
@@ -170,7 +186,19 @@ public:
     TDetailedMetrics(const NKikimrPQ::TPQTabletConfig::TConsumer& consumerConfig, ::NMonitoring::TDynamicCounterPtr& root);
     ~TDetailedMetrics();
 
-    void UpdateMetrics(const TMetrics& metrics);
+    // Cumulative metrics are the growth since the previous report. Gauges in TMetrics stay absolute.
+    struct TCumulativeGrowth {
+        ui64 Committed = 0;
+        ui64 Purged = 0;
+        ui64 DeletedByRetention = 0;
+        ui64 DeletedByDeadline = 0;
+        ui64 MovedToDLQ = 0;
+        TVector<ui64> MessageLocks;
+        TVector<ui64> MessageLockingDuration;
+        TVector<ui64> WaitingLockingDuration;
+    };
+
+    void UpdateMetrics(const TMetrics& metrics, const TCumulativeGrowth& growth);
 
 private:
     NMonitoring::TDynamicCounters::TCounterPtr InflightCommittedCount;

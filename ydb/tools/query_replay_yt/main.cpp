@@ -126,6 +126,15 @@ public:
         }
     }
 
+    // Compile failures after a failed --udf-file are setup degradation, not product
+    // compile_error — keep them distinguishable for triage / DataLens.
+    TString ResolveFailReason(const TQueryReplayEvents::TCheckQueryPlanStatus& status) const {
+        if (UdfLoadFailed && status == TQueryReplayEvents::CompileError) {
+            return "udf_load_failed";
+        }
+        return GetFailReason(status);
+    }
+
 public:
     TQueryReplayMapper() = default;
 
@@ -234,7 +243,7 @@ public:
 
             auto status = response.Get()->Status;
 
-            TString failReason = GetFailReason(status);
+            TString failReason = ResolveFailReason(status);
 
             if (failReason == "unspecified" || status == TQueryReplayEvents::MissingTableMetadata) {
                 continue;
@@ -349,7 +358,7 @@ int main(int argc, const char** argv) {
         auto result = fakeMapper.RunReplay(std::move(queryJson));
 
         auto status = result.Get()->Status;
-        TString failReason = TQueryReplayMapper::GetFailReason(status);
+        TString failReason = fakeMapper.ResolveFailReason(status);
         Cerr << failReason << Endl;
         Cerr << result.Get()->Message << Endl;
         if (fakeMapper.HasUdfLoadFailed()) {

@@ -1785,26 +1785,42 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
         const auto config = replacement->Record.GetConfig();
         Alter(env, info, std::move(replacement));
         credentials.Wait(2);
+        auto& runtime = env.GetRuntime();
+        const TString replacementValue = ResourceId ? "replacement-cloud" : "root@builtin";
+        bool statsRequested = false;
+        auto statsObserver = runtime.AddObserver<TEvYdbProxy::TEvDescribeTableRequest>([&](const auto& ev) {
+            if (runtime.FindActor(ev->Sender)->GetActivityType() == NKikimrServices::TActivity::REPLICATION_CONTROLLER_TARGET_DESCRIBER) {
+                statsRequested = true;
+            }
+        });
+        bool described = false;
+        auto sourceObserver = runtime.AddObserver<NGRpcService::TEvProxyRuntimeEvent>([&](const auto& ev) {
+            if (ev->Get()->GetRpcMethodName().EndsWith("/DescribeTable")) {
+                UNIT_ASSERT(ev->Get()->GetYdbToken() == replacementValue);
+                described = true;
+            }
+        });
         for (const bool success : {false, true}) {
-            const auto description = credentials.Deliver(info, 0, success);
+            const auto description = credentials.Deliver(info, 0, success, "stale@builtin");
             UNIT_ASSERT(!description->Get()->Record.GetState().HasError());
             UNIT_ASSERT_VALUES_EQUAL(
                 description->Get()->Record.GetConnectionParams().SerializeAsString(),
                 ExpectedDescription(config));
         }
-        const auto resolved = credentials.Deliver(info, 1, true);
+        if constexpr (!ResourceId) {
+            NTestSuiteStatsDescription::DescribeStats(env, info, TDuration::Seconds(10));
+            UNIT_ASSERT(!statsRequested);
+            UNIT_ASSERT(!described);
+        }
+        const auto resolved = credentials.Deliver(info, 1, true, replacementValue);
         UNIT_ASSERT(!resolved->Get()->Record.GetState().HasError());
         if constexpr (ResourceId) {
-            UNIT_ASSERT_VALUES_EQUAL(resolved->Get()->Record.GetConnectionParams().GetIamCredentials().GetResourceId(), "root@builtin");
+            UNIT_ASSERT_VALUES_EQUAL(resolved->Get()->Record.GetConnectionParams().GetIamCredentials().GetResourceId(), replacementValue);
         } else {
             UNIT_ASSERT(!resolved->Get()->Record.GetConnectionParams().GetOAuthToken().HasToken());
-            // Only a successful resolution can start a source proxy for stats.
-            bool requested = false;
-            auto observer = env.GetRuntime().AddObserver<TEvYdbProxy::TEvDescribeTableRequest>([&](const auto&) {
-                requested = true;
-            });
             NTestSuiteStatsDescription::DescribeStats(env, info, TDuration::Seconds(10));
-            UNIT_ASSERT(requested);
+            UNIT_ASSERT(statsRequested);
+            UNIT_ASSERT(described);
         }
         // A duplicate error after successful resolution must not undo it.
         UNIT_ASSERT(!credentials.Deliver(info, 1, false)->Get()->Record.GetState().HasError());

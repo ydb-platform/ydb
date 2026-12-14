@@ -8,13 +8,9 @@
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 
 #include <util/generic/array_ref.h>
-<<<<<<< HEAD
 #include <util/generic/hash.h>
-=======
 #include <util/generic/maybe.h>
 
-#include <library/cpp/containers/absl/flat_hash_map.h>
->>>>>>> 0d1e5a6a0ab (Use inc/dec operation to avoid counters overwrite from YMQ and MLP  (#62538))
 
 namespace NKikimr::NPQ {
 

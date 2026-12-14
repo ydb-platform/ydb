@@ -88,6 +88,7 @@ class TQueryReplayMapper
     ui32 ActorSystemThreadsCount = 5;
     NActors::NLog::EPriority YqlLogPriority = NActors::NLog::EPriority::PRI_ERROR;
     bool Antlr4ParserIsAmbiguityError = false;
+    bool UdfLoadFailed = false;
 
 public:
     static TString GetFailReason(const TQueryReplayEvents::TCheckQueryPlanStatus& status) {
@@ -148,11 +149,13 @@ public:
         NKikimr::NMiniKQL::TUdfModuleRemappings remappings;
         THashSet<TString> usedUdfPaths;
 
-        auto tryLoadUdf = [&](const TString& path) {
+        auto tryLoadUdf = [&](const TString& path) -> bool {
             try {
                 FunctionRegistry->LoadUdfs(path, remappings, 0);
+                return true;
             } catch (const yexception& e) {
                 Cerr << "Failed to load UDF '" << path << "': " << e.what() << Endl;
+                return false;
             }
         };
 
@@ -161,9 +164,17 @@ public:
                 continue;
             }
             if (NFs::Exists(udfPath)) {
-                tryLoadUdf(udfPath);
+                if (!tryLoadUdf(udfPath)) {
+                    UdfLoadFailed = true;
+                }
             } else if (NFs::Exists(realPath)) {
-                tryLoadUdf(realPath);
+                if (!tryLoadUdf(realPath)) {
+                    UdfLoadFailed = true;
+                }
+            } else {
+                Cerr << "Failed to load UDF '" << realPath << "': file not found"
+                    << " (also missing as '" << udfPath << "' in job cwd)" << Endl;
+                UdfLoadFailed = true;
             }
         }
 
@@ -261,6 +272,10 @@ public:
     void Finish(NYT::TTableWriter<NYT::TNode>*) override {
         ActorSystem->Stop();
     }
+
+    bool HasUdfLoadFailed() const {
+        return UdfLoadFailed;
+    }
 };
 
 static NYT::TTableSchema OutputSchema() {
@@ -337,6 +352,10 @@ int main(int argc, const char** argv) {
         TString failReason = TQueryReplayMapper::GetFailReason(status);
         Cerr << failReason << Endl;
         Cerr << result.Get()->Message << Endl;
+        if (fakeMapper.HasUdfLoadFailed()) {
+            Cerr << "One or more --udf-file failed to load" << Endl;
+            return EXIT_FAILURE;
+        }
         return 0;
     }
 

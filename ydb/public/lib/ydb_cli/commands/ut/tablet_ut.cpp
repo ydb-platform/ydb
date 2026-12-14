@@ -1,0 +1,139 @@
+#include <ydb/public/lib/ydb_cli/commands/ydb_admin.h>
+#include <ydb/public/api/grpc/draft/ydb_tablet_v1.grpc.pb.h>
+
+#include <library/cpp/testing/unittest/registar.h>
+
+#include <grpcpp/server.h>
+#include <grpcpp/server_builder.h>
+
+#include <util/generic/scope.h>
+#include <util/stream/file.h>
+#include <util/string/builder.h>
+#include <util/system/tempfile.h>
+
+namespace NYdb::NConsoleClient {
+namespace {
+
+class TTabletService : public Ydb::Tablet::V1::TabletService::Service {
+public:
+    Ydb::Tablet::RestartTabletRequest RestartRequest;
+    Ydb::Tablet::ExecuteTabletMiniKQLRequest ExecuteRequest;
+    Ydb::Tablet::ExecuteTabletMiniKQLResponse ExecuteResponse;
+
+    grpc::Status RestartTablet(grpc::ServerContext*, const Ydb::Tablet::RestartTabletRequest* request,
+        Ydb::Tablet::RestartTabletResponse* response) override
+    {
+        RestartRequest = *request;
+        response->set_status(Ydb::StatusIds::SUCCESS);
+        return grpc::Status::OK;
+    }
+
+    grpc::Status ExecuteTabletMiniKQL(grpc::ServerContext*, const Ydb::Tablet::ExecuteTabletMiniKQLRequest* request,
+        Ydb::Tablet::ExecuteTabletMiniKQLResponse* response) override
+    {
+        ExecuteRequest = *request;
+        *response = ExecuteResponse;
+        return grpc::Status::OK;
+    }
+};
+
+class TTabletFixture {
+public:
+    TTabletFixture() {
+        grpc::ServerBuilder builder;
+        builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &Port);
+        builder.RegisterService(&Service);
+        Server = builder.BuildAndStart();
+        UNIT_ASSERT(Server);
+        Service.ExecuteResponse.set_status(Ydb::StatusIds::SUCCESS);
+    }
+
+    TTabletService Service;
+    int Port = 0;
+    std::unique_ptr<grpc::Server> Server;
+};
+
+void RedirectTabletOutput(const TFile& file) {
+    TFileHandle handle(file.GetHandle());
+    Y_DEFER { handle.Release(); };
+    UNIT_ASSERT(handle.Duplicate2Posix(1) != -1);
+}
+
+TString RunTablet(TVector<TString> args, int port = 0) {
+    args.insert(args.begin(), {"admin", "tablet"});
+    TVector<char*> argv;
+    for (auto& arg : args) {
+        argv.push_back(arg.Detach());
+    }
+    TClientCommand::TConfig config(argv.size(), argv.data());
+    config.Address = TStringBuilder() << "127.0.0.1:" << port;
+    config.EnableSsl = false;
+    config.SkipDiscovery = true;
+    config.AssumeYes = true;
+    TCommandAdmin command;
+    static_cast<TClientCommand&>(command).PropagateFlags({});
+    command.Prepare(config);
+    UNIT_ASSERT(config.AllowEmptyDatabase);
+
+    Cout.Flush();
+    TFile saved = Duplicate(stdout);
+    TTempFileHandle captured;
+    Y_DEFER {
+        Cout.Flush();
+        RedirectTabletOutput(saved);
+    };
+    RedirectTabletOutput(captured);
+    UNIT_ASSERT_VALUES_EQUAL(command.ValidateAndRun(config), EXIT_SUCCESS);
+    Cout.Flush();
+    return TFileInput(captured.Name()).ReadAll();
+}
+
+} // namespace
+
+Y_UNIT_TEST_SUITE(TabletCli) {
+    Y_UNIT_TEST(RestartWithoutDatabase) {
+        TTabletFixture fixture;
+        UNIT_ASSERT(RunTablet({"restart", "72057594046678944", "--timeout", "5s"}, fixture.Port).empty());
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Service.RestartRequest.tablet_id(), 72057594046678944ULL);
+    }
+
+    Y_UNIT_TEST(ExecuteProgram) {
+        TTabletFixture fixture;
+        auto* value = fixture.Service.ExecuteResponse.mutable_result();
+        value->mutable_type()->set_type_id(Ydb::Type::UINT32);
+        value->mutable_value()->set_uint32_value(42);
+        const auto output = RunTablet({"execute", "123", "--program", "example program"}, fixture.Port);
+        UNIT_ASSERT_VALUES_EQUAL(output, "42\n");
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Service.ExecuteRequest.tablet_id(), 123);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Service.ExecuteRequest.program(), "example program");
+        UNIT_ASSERT(!fixture.Service.ExecuteRequest.dry_run());
+    }
+
+    Y_UNIT_TEST(ExecuteFromFileWithDryRun) {
+        TTabletFixture fixture;
+        TTempFileHandle file;
+        const TString program = "multi-line\nprogram\n";
+        file.Write(program.data(), program.size());
+        UNIT_ASSERT(RunTablet({"execute", "123", "--file", file.Name(), "--dry-run"}, fixture.Port).empty());
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Service.ExecuteRequest.program(), program);
+        UNIT_ASSERT(fixture.Service.ExecuteRequest.dry_run());
+    }
+
+    Y_UNIT_TEST(RejectInvalidArguments) {
+        UNIT_ASSERT_EXCEPTION_CONTAINS(RunTablet({"restart", "0"}), TMisuseException, "positive integer");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(RunTablet({"restart", "invalid"}), TMisuseException, "positive integer");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(RunTablet({"execute", "123"}), TMisuseException, "--program or --file");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(RunTablet({"execute", "123", "--program", "p", "--file", "f"}),
+            yexception, "can't appear together");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(RunTablet({"scheme-tx", "123"}), yexception, "Invalid command");
+    }
+
+    Y_UNIT_TEST(ReportServerErrors) {
+        TTabletFixture fixture;
+        fixture.Service.ExecuteResponse.set_status(Ydb::StatusIds::UNAUTHORIZED);
+        UNIT_ASSERT_EXCEPTION(RunTablet({"execute", "123", "--program", "p"}, fixture.Port),
+            NStatusHelpers::TYdbErrorException);
+    }
+}
+
+} // namespace NYdb::NConsoleClient

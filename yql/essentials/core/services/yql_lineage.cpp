@@ -224,7 +224,7 @@ public:
         , SchemaRefs_(Allocator_.get())
         , LineageRefs_(Allocator_.get())
     {
-        if (Options_.Version != 1 && Options_.Version != 2) {
+        if (Options_.Version < 1 || Options_.Version > 3) {
             throw yexception() << "Unsupported LineageVersion is provided: " << Options_.Version;
         }
     }

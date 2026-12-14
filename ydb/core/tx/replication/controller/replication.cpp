@@ -291,6 +291,8 @@ class TReplication::TImpl: public TLagProvider {
         }
         request.Database = Database;
         request.SourceDatabase = Config.GetSrcConnectionParams().GetDatabase();
+        request.SourceDatabaseIdentity = SchemaSync.SourceDatabaseIdentity;
+        request.SourceRootIdentities = SchemaSync.SourceRootIdentities;
         request.KnownVersion = SchemaSync.Version;
         request.WalkDue = IsWalkDue(now);
         request.VersionWalkAllowed = IsIntervalDue(SchemaSync.LastWalkTime, now,

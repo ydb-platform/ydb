@@ -83,6 +83,10 @@ public:
             return true;
         }
 
+        if (!state.SourceDatabaseIdentity) {
+            state.SourceRootIdentities.insert(result.SourceRootIdentities.begin(), result.SourceRootIdentities.end());
+            state.SourceDatabaseIdentity = result.SourceDatabaseIdentity;
+        }
         if (result.Walked) {
             Replication->SetVersionCoversScope(result.VersionCoversScope);
             ApplyRound(db, result, state, ctx);

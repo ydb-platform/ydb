@@ -122,6 +122,8 @@ class TController::TTxInit: public TTxBase {
             state.RoundIssue = rowset.GetValue<Schema::SchemaSync::RoundIssue>();
             state.NextObjectId = rowset.GetValueOrDefault<Schema::SchemaSync::NextObjectId>(1);
             state.NotReplicatedCount = rowset.GetValueOrDefault<Schema::SchemaSync::NotReplicatedCount>(0);
+            state.SourceDatabaseIdentity = rowset.GetValue<Schema::SchemaSync::SourceDatabaseIdentity>();
+            state.SourceRootIdentities = ParseRootIdentities(rowset.GetValue<Schema::SchemaSync::SourceRootIdentities>());
 
             if (!rowset.Next()) {
                 return false;

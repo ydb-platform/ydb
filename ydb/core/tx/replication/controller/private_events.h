@@ -13,6 +13,7 @@
 
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/map.h>
 
 #include <optional>
 #include <variant>
@@ -431,6 +432,8 @@ struct TEvPrivate {
         bool VersionCoversScope = false;
         THashSet<ui64> LegacyReadyStreams; // unlinked targets whose stream was Ready before the round
         THashSet<TString> Indeterminate; // listed but left out undescribed: the walk says nothing about them
+        TString SourceDatabaseIdentity; // empty: unknown
+        TMap<TString, TString> SourceRootIdentities; // by source root, known ones only
 
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId);
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId, const TString& error);

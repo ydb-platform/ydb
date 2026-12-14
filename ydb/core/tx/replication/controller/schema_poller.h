@@ -6,6 +6,7 @@
 
 #include <util/datetime/base.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/map.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
@@ -39,6 +40,8 @@ struct TSchemaRoundRequest {
     TVector<TKnown> Known;
     TVector<TString> Paths; // from ISchemaObserver::PathsToCheck(); empty = whole scope
     TString SourceDatabase;
+    TString SourceDatabaseIdentity; // stored on the first round that saw it; empty: not checked
+    TMap<TString, TString> SourceRootIdentities; // by source root; checked only without SourceDatabaseIdentity
     TDuration RequestTimeout = TDuration::Seconds(30);
     // The version stored after the last walk, and whether the walk must run whatever the version says.
     std::optional<ui64> KnownVersion;

@@ -122,6 +122,7 @@ Y_UNIT_TEST_SUITE(TabletCli) {
     Y_UNIT_TEST(RejectInvalidArguments) {
         UNIT_ASSERT_EXCEPTION_CONTAINS(RunTablet({"restart", "0"}), TMisuseException, "positive integer");
         UNIT_ASSERT_EXCEPTION_CONTAINS(RunTablet({"restart", "invalid"}), TMisuseException, "positive integer");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(RunTablet({"restart", "18446744073709551616"}), TMisuseException, "positive integer");
         UNIT_ASSERT_EXCEPTION_CONTAINS(RunTablet({"execute", "123"}), TMisuseException, "--program or --file");
         UNIT_ASSERT_EXCEPTION_CONTAINS(RunTablet({"execute", "123", "--program", "p", "--file", "f"}),
             yexception, "can't appear together");

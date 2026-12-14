@@ -4,8 +4,6 @@
 #include <ydb/public/lib/ydb_cli/common/command_utils.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_tablet.h>
 
-#include <library/cpp/getopt/small/completer.h>
-
 #include <util/stream/file.h>
 #include <util/string/type.h>
 
@@ -64,7 +62,7 @@ public:
         config.Opts->AddLongOption("program", "MiniKQL program")
             .RequiredArgument("TEXT").StoreResult(&Program);
         config.Opts->AddLongOption("file", "Read the MiniKQL program from a file instead")
-            .RequiredArgument("PATH").Completer(NLastGetopt::NComp::File()).StoreResult(&File);
+            .RequiredArgument("PATH").StoreResult(&File);
         config.Opts->MutuallyExclusive("program", "file");
         config.Opts->AddLongOption("dry-run", "Test without applying changes").StoreTrue(&DryRun);
     }

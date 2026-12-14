@@ -1,13 +1,21 @@
 #include "utils.h"
 
 #include <ydb/public/lib/ydb_cli/common/plan2svg.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/json/yson/json2yson.h>
-#include <yql/essentials/public/issue/protos/issue_severity.pb.h>
-#include <yql/essentials/public/issue/yql_issue_message.h>
+#include <library/cpp/yson/writer.h>
+#include <util/generic/algorithm.h>
+#include <util/stream/str.h>
+#include <util/string/builder.h>
+
+#include <algorithm>
+#include <chrono>
+#include <map>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace NFq {
 
@@ -509,14 +517,6 @@ TString GetV1StatFromV2Plan(const TString& plan, double* cpuUsage, TString* time
 }
 
 namespace {
-
-void SerializeStats(google::protobuf::RepeatedPtrField<Ydb::ValuePair>& dest, const THashMap<TString, i64>& stats) {
-    for (const auto& [name, stat] : stats) {
-        auto& elem = *dest.Add();
-        elem.mutable_key()->set_text_value(name);
-        elem.mutable_payload()->set_int64_value(stat);
-    }
-}
 
 struct TStatsAggregator {
     bool TryExtractAggregates(const NJson::TJsonValue& node, const TString& name) {
@@ -1283,151 +1283,6 @@ std::unique_ptr<IPlanStatProcessor> CreateStatProcessor(const TString& statViewN
         return std::make_unique<TProdStatProcessor>();
     }
     return std::make_unique<TFullStatProcessor>();
-}
-
-PingTaskRequestBuilder::PingTaskRequestBuilder(const NConfig::TCommonConfig& commonConfig, std::unique_ptr<IPlanStatProcessor>&& processor)
-    : Compressor(commonConfig.GetQueryArtifactsCompressionMethod(), commonConfig.GetQueryArtifactsCompressionMinSize())
-    , Processor(std::move(processor))
-    , ShowQueryTimeline(commonConfig.GetShowQueryTimeline())
-    , MaxQueryTimelineSize(commonConfig.GetMaxQueryTimelineSize())
-{
-    if (!MaxQueryTimelineSize) {
-        MaxQueryTimelineSize = 200_KB;
-    }
-}
-
-Fq::Private::PingTaskRequest PingTaskRequestBuilder::Build(
-    const NYdb::NQuery::TExecStats& queryStats,
-    const NYql::TIssues& issues, 
-    std::optional<FederatedQuery::QueryMeta::ComputeStatus> computeStatus,
-    std::optional<NYql::NDqProto::StatusIds::StatusCode> pendingStatusCode
-) {
-    Fq::Private::PingTaskRequest pingTaskRequest = Build(queryStats);
-
-    // Application-level issues, pass as is
-    if (issues) {
-        NYql::IssuesToMessage(issues, pingTaskRequest.mutable_issues());
-    }
-
-    // Builder own (internal) issues will be logged later, just warn the user
-    if (Issues) {
-        auto* issue = pingTaskRequest.add_issues();
-        issue->set_message(
-            "There are minor issues with query statistics processing. You can supply query ID and ask support for the information.");
-        issue->set_severity(NYql::TSeverityIds::S_WARNING);
-    }
-
-    if (computeStatus) {
-        pingTaskRequest.set_status(*computeStatus);
-    }
-
-    if (pendingStatusCode) {
-        pingTaskRequest.set_pending_status_code(*pendingStatusCode);
-    }
-
-    return pingTaskRequest;
-}
-
-Fq::Private::PingTaskRequest PingTaskRequestBuilder::Build(const NYdb::NQuery::TExecStats& queryStats) {
-    const auto& statsProto = NYdb::TProtoAccessor().GetProto(queryStats);
-    return Build(statsProto.query_plan(), statsProto.query_ast(), statsProto.compilation().duration_us(), statsProto.total_duration_us());
-}
-
-Fq::Private::PingTaskRequest PingTaskRequestBuilder::Build(const TString& queryPlan, const TString& queryAst, int64_t compilationTimeUs, int64_t computeTimeUs) {
-    Fq::Private::PingTaskRequest pingTaskRequest;
-
-    Issues.Clear();
-
-    auto plan = queryPlan;
-    try {
-        plan = Processor->ConvertPlan(plan);
-    } catch (const NJson::TJsonException& ex) {
-        Issues.AddIssue(NYql::TIssue(TStringBuilder() << "Error plan conversion: " << ex.what()));
-    }
-
-    auto planView = plan;
-    try {
-        planView = Processor->GetPlanVisualization(planView);
-    } catch (const NJson::TJsonException& ex) {
-        Issues.AddIssue(NYql::TIssue(TStringBuilder() << "Error plan visualization: " << ex.what()));
-    }
-
-    if (Compressor.IsEnabled()) {
-        auto [astCompressionMethod, astCompressed] = Compressor.Compress(queryAst);
-        pingTaskRequest.mutable_ast_compressed()->set_method(astCompressionMethod);
-        pingTaskRequest.mutable_ast_compressed()->set_data(astCompressed);
-
-        auto [planCompressionMethod, planCompressed] = Compressor.Compress(planView);
-        pingTaskRequest.mutable_plan_compressed()->set_method(planCompressionMethod);
-        pingTaskRequest.mutable_plan_compressed()->set_data(planCompressed);
-    } else {
-        pingTaskRequest.set_ast(queryAst);
-        pingTaskRequest.set_plan(planView);
-    }
-
-    CpuUsage = 0.0;
-    try {
-        TString timeline;
-        TString timelineError;
-        auto stat = Processor->GetQueryStat(plan, CpuUsage, ShowQueryTimeline ? &timeline : nullptr, &timelineError);
-
-        if (timelineError) {
-            Issues.AddIssue(NYql::TIssue(TStringBuilder() << "Error timeline processing: " << timelineError));
-        }
-
-        if (MaxQueryTimelineSize && timeline.size() > MaxQueryTimelineSize) {
-            Issues.AddIssue(
-                NYql::TIssue(TStringBuilder() << "Timeline size  " << timeline.size() << " exceeds limit of " << MaxQueryTimelineSize));
-            timeline = "";
-        }
-
-        pingTaskRequest.set_statistics(stat);
-        pingTaskRequest.set_dump_raw_statistics(true);
-        if (timeline) {
-            pingTaskRequest.set_timeline(timeline);
-        }
-        auto flatStat = Processor->GetFlatStat(plan);
-        flatStat["CompilationTimeUs"] = compilationTimeUs;
-        flatStat["ComputeTimeUs"] = computeTimeUs;
-        SerializeStats(*pingTaskRequest.mutable_flat_stats(), flatStat);
-        PublicStat = Processor->GetPublicStat(stat);
-    } catch (const std::exception& e) {
-        Issues.AddIssue(NYql::TIssue(TStringBuilder() << "Error stat processing: " << e.what()));
-    }
-
-    return pingTaskRequest;
-}
-
-TString GetStatViewName(const TRunActorParams& params) {
-    static TStringBuf hint("--fq_dev_hint_");
-    auto p = params.Sql.find(hint);
-    if (p != params.Sql.npos) {
-        p += hint.size();
-        auto p1 = params.Sql.find("\n", p);
-        TString mode = params.Sql.substr(p, p1 == params.Sql.npos ? params.Sql.npos : p1 - p);
-        if (mode) {
-            return mode;
-        }
-    }
-
-    if (!params.Config.GetControlPlaneStorage().GetDumpRawStatistics()) {
-        return "stat_prod";
-    }
-
-    switch (params.Config.GetControlPlaneStorage().GetStatsMode()) {
-        case Ydb::Query::StatsMode::STATS_MODE_UNSPECIFIED:
-            return "stat_full";
-        case Ydb::Query::StatsMode::STATS_MODE_NONE:
-            return "stat_none";
-        case Ydb::Query::StatsMode::STATS_MODE_BASIC:
-            return "stat_basc";
-        case Ydb::Query::StatsMode::STATS_MODE_FULL:
-            return "stat_full";
-        case Ydb::Query::StatsMode::STATS_MODE_PROFILE:
-            return "stat_prof";
-        default:
-            return "stat_full";
-    }
 }
 
 }   // namespace NFq

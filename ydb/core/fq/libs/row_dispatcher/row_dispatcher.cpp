@@ -395,7 +395,6 @@ class TRowDispatcher: public TActorBootstrapped<TRowDispatcher> {
     NYql::TCounters::TEntry AllSessionsDateRate;
     TAggregatedStats AggrStats;
     ui64 LastCpuTime = 0;
-    NActors::TActorId NodesManagerId;
     TInstant LastUpdateMetricsTime = TInstant::Now();
 
     struct TConsumerCounters {
@@ -468,7 +467,7 @@ public:
         const NFq::NRowDispatcher::IActorFactory::TPtr& actorFactory, const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
         const ::NMonitoring::TDynamicCounterPtr& counters, const ::NMonitoring::TDynamicCounterPtr& countersRoot,
         const NYql::IPqStaticGateway::TPtr& pqGateway, NYdb::TDriver driver, NActors::TMon* monitoring = nullptr,
-        NActors::TActorId nodesManagerId = {}, bool enableStreamingQueriesCounters = false);
+        bool enableStreamingQueriesCounters = false);
 
     void Bootstrap();
     void PassAway() override;
@@ -545,7 +544,7 @@ TRowDispatcher::TRowDispatcher(const TRowDispatcherSettings& config, const NKiki
     NYql::IStructuredTokenCredentialsFactory::TPtr credentialsFactory, const TString& tenant,
     const NFq::NRowDispatcher::IActorFactory::TPtr& actorFactory, const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
     const ::NMonitoring::TDynamicCounterPtr& counters, const ::NMonitoring::TDynamicCounterPtr& countersRoot,
-    const NYql::IPqStaticGateway::TPtr& pqGateway, NYdb::TDriver driver, NActors::TMon* monitoring, NActors::TActorId nodesManagerId,
+    const NYql::IPqStaticGateway::TPtr& pqGateway, NYdb::TDriver driver, NActors::TMon* monitoring,
     bool enableStreamingQueriesCounters)
     : Config(config)
     , CredentialsProviderFactory(credentialsProviderFactory)
@@ -562,7 +561,6 @@ TRowDispatcher::TRowDispatcher(const TRowDispatcherSettings& config, const NKiki
     , Driver(driver)
     , Monitoring(monitoring)
     , NodesTracker(GetCoordinatorRebalancingTimeout(Config.GetCoordinator()))
-    , NodesManagerId(nodesManagerId)
     , EnableStreamingQueriesCounters(enableStreamingQueriesCounters)
 {
     Y_ENSURE(!Tenant.empty());
@@ -576,7 +574,7 @@ void TRowDispatcher::Bootstrap() {
         {"tenant", Tenant});
 
     const auto& config = Config.GetCoordinator();
-    LocalCoordinatorActorId = Register(NewCoordinator(SelfId(), config, Tenant, Counters, NodesManagerId).release());
+    LocalCoordinatorActorId = Register(NewCoordinator(SelfId(), config, Tenant, Counters).release());
     auto leaderElection = !config.GetCoordinationNodePath().empty() ? NewLeaderElection(SelfId(), LocalCoordinatorActorId, config,
                                                                           CredentialsProviderFactory, Driver, Tenant, Counters)
                                                                     : NewLocalLeaderElection(SelfId(), LocalCoordinatorActorId, Counters);
@@ -1478,10 +1476,10 @@ std::unique_ptr<NActors::IActor> NewRowDispatcher(const TRowDispatcherSettings& 
     const TString& tenant, const NFq::NRowDispatcher::IActorFactory::TPtr& actorFactory,
     const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry, const ::NMonitoring::TDynamicCounterPtr& counters,
     const ::NMonitoring::TDynamicCounterPtr& countersRoot, const NYql::IPqStaticGateway::TPtr& pqGateway, NYdb::TDriver driver,
-    NActors::TMon* monitoring, NActors::TActorId nodesManagerId, bool enableStreamingQueriesCounters)
+    NActors::TMon* monitoring, bool enableStreamingQueriesCounters)
 {
     return std::unique_ptr<NActors::IActor>(new TRowDispatcher(config, credentialsProviderFactory, credentialsFactory, tenant, actorFactory,
-        functionRegistry, counters, countersRoot, pqGateway, driver, monitoring, nodesManagerId, enableStreamingQueriesCounters));
+        functionRegistry, counters, countersRoot, pqGateway, driver, monitoring, enableStreamingQueriesCounters));
 }
 
 }   // namespace NFq

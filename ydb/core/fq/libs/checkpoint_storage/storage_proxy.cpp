@@ -10,7 +10,6 @@
 #include <ydb/core/fq/libs/checkpoint_storage/events/events.h>
 #include <ydb/core/fq/libs/checkpointing_common/defs.h>
 #include <ydb/core/fq/libs/config/protos/storage.pb.h>
-#include <ydb/core/fq/libs/control_plane_storage/util.h>
 #include <ydb/core/fq/libs/ydb/util.h>
 #include <ydb/core/fq/libs/ydb/ydb.h>
 #include <ydb/core/protos/feature_flags.pb.h>

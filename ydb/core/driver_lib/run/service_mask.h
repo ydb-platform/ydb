@@ -58,7 +58,7 @@ union TBasicKikimrServicesMask {
         bool EnableConfigsCache:1;
         bool EnableLongTxService:1;
         bool EnableHealthCheckService:1;
-        bool EnableYandexQuery:1;
+        bool UNUSED_EnableYandexQuery:1;
         bool EnableSequenceProxyService:1;
         bool EnableHttpProxy:1;
         bool EnableMetadataProvider:1;
@@ -103,22 +103,6 @@ union TBasicKikimrServicesMask {
     void EnableAll() {
         Raw1 = 0xFFFFFFFFFFFFFFFFLL;
         Raw2 = 0xFFFFFFFFFFFFFFFFLL;
-    }
-
-    void EnableYQ() {
-        EnableBasicServices = true;
-        EnableLogger = true;
-        EnableSchedulerActor = true;
-        EnableStatsCollector = true;
-        EnableSelfPing = true;
-        EnableMemoryLog = true;
-        EnableGRpcService = true;
-        EnableSecurityServices = true;
-        EnableYandexQuery = true;
-        EnableViewerService = true;
-        EnableMeteringWriter = true;
-        EnableProfiler = true;
-        EnableStateStorageService = true;
     }
 
     void SetTinyMode() {

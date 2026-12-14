@@ -147,7 +147,6 @@
 #include <ydb/core/protos/compile_service_config.pb.h>
 #include <ydb/core/protos/memory_controller_config.pb.h>
 
-#include <ydb/core/public_http/http_service.h>
 
 #include <ydb/core/quoter/quoter_service.h>
 
@@ -211,7 +210,6 @@
 #include <ydb/core/ymq/actor/serviceid.h>
 
 #include <ydb/core/fq/libs/checkpoint_storage/storage_service.h>
-#include <ydb/core/fq/libs/init/init.h>
 #include <ydb/core/fq/libs/logs/log.h>
 
 #include <ydb/library/folder_service/folder_service.h>
@@ -328,7 +326,6 @@ struct TAwsApiGuard {
     }
 };
 
-ui32 TFederatedQueryInitializer::IcPort = 0;
 
 IKikimrServicesInitializer::IKikimrServicesInitializer(const TKikimrRunConfig& runConfig)
     : Config(runConfig.AppConfig)
@@ -1072,7 +1069,6 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
                     setup->Interconnect.ProxyActors[destId] = TActorSetupCmd(new TInterconnectProxyTCP(destId, icCommon),
                         TMailboxType::ReadAsFilled, interconnectSessionPoolMapping.GetPoolId(destId));
                 } else {
-                    TFederatedQueryInitializer::SetIcPort(node.second.second);
                     icCommon->TechnicalSelfHostName = node.second.Host;
                     TString address;
                     if (node.second.first)
@@ -1109,21 +1105,6 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
             }
 
             if (!IsServiceInitialized(setup, MakeInterconnectListenerActorId(false)) && !IsServiceInitialized(setup, MakeInterconnectListenerActorId(true))) {
-                if (Config.HasFederatedQueryConfig() && Config.GetFederatedQueryConfig().GetEnabled()) {
-                    auto& nodesManagerConfig = Config.GetFederatedQueryConfig().GetNodesManager();
-                    if (nodesManagerConfig.GetEnabled()) {
-                        TFederatedQueryInitializer::SetIcPort(nodesManagerConfig.GetPort());
-                        icCommon->TechnicalSelfHostName = nodesManagerConfig.GetHost();
-                        auto listener = std::make_unique<TInterconnectListenerTCP>("", nodesManagerConfig.GetPort(), icCommon);
-                        if (int err = listener->Bind()) {
-                            ythrow yexception()
-                                << "Failed to set up IC listener on port " << nodesManagerConfig.GetPort()
-                                << " errno# " << err << " (" << strerror(err) << ")";
-                        }
-                        setup->LocalServices.emplace_back(MakeInterconnectListenerActorId(true), TActorSetupCmd(listener.release(),
-                            TMailboxType::ReadAsFilled, interconnectPoolId));
-                    }
-                }
             }
 
             // create load responder for interconnect
@@ -3381,56 +3362,6 @@ void TCountersInfoProviderInitializer::InitializeServices(TActorSystemSetup* set
     setup->LocalServices.push_back(std::pair<TActorId, TActorSetupCmd>(
         NKikimr::NCountersInfo::MakeCountersInfoProviderServiceID(NodeId),
         TActorSetupCmd(actor, TMailboxType::HTSwap, appData->UserPoolId)));
-}
-
-TFederatedQueryInitializer::TFederatedQueryInitializer(const TKikimrRunConfig& runConfig, std::shared_ptr<TModuleFactories> factories, NFq::IYqSharedResources::TPtr yqSharedResources)
-    : IKikimrServicesInitializer(runConfig)
-    , Factories(std::move(factories))
-    , YqSharedResources(std::move(yqSharedResources))
-{
-}
-
-void TFederatedQueryInitializer::SetIcPort(ui32 icPort) {
-    IcPort = icPort;
-}
-
-void TFederatedQueryInitializer::InitializeServices(TActorSystemSetup* setup, const TAppData* appData) {
-    const auto& protoConfig = Config.GetFederatedQueryConfig();
-    if (!protoConfig.GetEnabled()) {
-        return;
-    }
-
-    TString tenant = "default_yq_tenant_name";
-    for (const auto& slot : Config.GetTenantPoolConfig().GetSlots()) {
-        if (slot.GetTenantName()) {
-            tenant = slot.GetTenantName();
-            break;
-        }
-    }
-
-    auto actorRegistrator = [&](NActors::TActorId serviceActorId, NActors::IActor* actor) {
-        setup->LocalServices.push_back(
-            std::pair<TActorId, TActorSetupCmd>(
-                serviceActorId,
-                TActorSetupCmd(actor, TMailboxType::HTSwap, appData->UserPoolId)));
-    };
-
-    if (Config.HasPublicHttpConfig()) {
-        NKikimr::NPublicHttp::Initialize(setup->LocalServices, *appData, Config.GetPublicHttpConfig());
-    }
-
-    NFq::Init(
-        protoConfig,
-        NodeId,
-        actorRegistrator,
-        appData,
-        tenant,
-        Factories->PqCmConnections,
-        YqSharedResources,
-        Factories->FolderServiceFactory,
-        IcPort,
-        Factories->AdditionalComputationNodeFactories
-        );
 }
 
 TReplicationServiceInitializer::TReplicationServiceInitializer(const TKikimrRunConfig& runConfig)

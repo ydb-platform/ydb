@@ -59,11 +59,8 @@ PEERDIR(
     ydb/core/counters_info
     ydb/core/driver_lib/cli_config_base
     ydb/core/driver_lib/cli_utils
-    ydb/core/driver_lib/federated_query
-    ydb/core/driver_lib/federated_query/grpc
     ydb/core/driver_lib/version
     ydb/core/formats
-    ydb/core/fq/libs/init
     ydb/core/fq/libs/logs
     ydb/core/graph/service
     ydb/core/graph/shard
@@ -102,7 +99,6 @@ PEERDIR(
     ydb/core/persqueue/deferred_publish
     ydb/core/persqueue/public/write_sessions_quoter
     ydb/core/protos
-    ydb/core/public_http
     ydb/core/quoter
     ydb/core/retro_tracing_impl/distributed_collector
     ydb/core/retro_tracing_impl/spans
@@ -171,7 +167,6 @@ PEERDIR(
     ydb/library/security
     ydb/library/slide_limiter/service
     ydb/library/slide_limiter/usage
-    ydb/library/yql/providers/pq/cm_client
     ydb/library/yql/providers/s3/actors
     ydb/public/lib/base
     ydb/public/lib/deprecated/client

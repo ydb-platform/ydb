@@ -1144,7 +1144,7 @@ Y_UNIT_TEST_SUITE(YdbTableBulkUpsert) {
     }
 
     void Index(NYdb::NTable::EIndexType indexType, bool enableBulkUpsertToAsyncIndexedTables = false) {
-        auto server = TKikimrWithGrpcAndRootSchema({}, {}, {}, false, nullptr, [=](auto& settings) {
+        auto server = TKikimrWithGrpcAndRootSchema({}, {}, {}, nullptr, [=](auto& settings) {
             settings.SetEnableBulkUpsertToAsyncIndexedTables(enableBulkUpsertToAsyncIndexedTables);
         });
         ui16 grpc = server.GetPort();

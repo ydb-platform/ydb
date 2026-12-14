@@ -38,7 +38,6 @@ TCommandExperimental::TCommandExperimental()
 {
     AddCommand(std::make_unique<TCommandStreamQuery>());
     AddCommand(std::make_unique<NExperimentalConsoleClient::TCommandExplain>());
-    AddCommand(std::make_unique<TCommandFederatedQueryTree>());
     AddCommand(std::make_unique<TCommandGetConnection>());
     AddCommand(std::make_unique<TCommandGenerate>());
     AddCommand(std::make_unique<TCommandJson2Svg>());

@@ -1092,7 +1092,7 @@ Y_UNIT_TEST_SUITE(YdbTableBulkUpsertCsv) {
     }
 
     void IndexTestImpl(NYdb::NTable::EIndexType indexType, bool enableBulkUpsertToAsyncIndexedTables = false) {
-        auto server = TKikimrWithGrpcAndRootSchema({}, {}, {}, false, nullptr, [=](auto& settings) {
+        auto server = TKikimrWithGrpcAndRootSchema({}, {}, {}, nullptr, [=](auto& settings) {
             settings.SetEnableBulkUpsertToAsyncIndexedTables(enableBulkUpsertToAsyncIndexedTables);
         });
         auto connection = NYdb::TDriver(TDriverConfig().SetEndpoint(TStringBuilder() << "localhost:" << server.GetPort()));

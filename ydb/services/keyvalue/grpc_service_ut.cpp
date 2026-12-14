@@ -819,7 +819,7 @@ Y_UNIT_TEST_SUITE(KeyValueGRPCService) {
     Y_UNIT_TEST_BOTH_VERSION(ExecuteTransactionStatusMapping) {
         // Use a simulated runtime so each tablet response can be replaced before
         // the real RPC actor handles it, without depending on concurrent writes.
-        TKikimrWithGrpcAndRootSchema server({}, {}, nullptr, false);
+        TKikimrWithGrpcAndRootSchema server;
         auto& runtime = *server.GetRuntime();
         const TString tablePath = "/Root/mydb/kvtable";
         auto channel = grpc::CreateChannel("localhost:" + ToString(server.GetPort()), grpc::InsecureChannelCredentials());

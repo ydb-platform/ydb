@@ -1,6 +1,5 @@
 #include "shared_resources.h"
 
-#include <ydb/core/fq/libs/events/events.h>
 
 #include <ydb/library/actors/core/actorsystem.h>
 #include <ydb/library/db_pool/protos/config.pb.h>

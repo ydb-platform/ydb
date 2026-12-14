@@ -17,8 +17,6 @@ SET(YDB_REPLAY_PEERDIRS
     ydb/core/client/scheme_cache_lib
     ydb/core/cms/console
     ydb/core/engine/minikql
-    ydb/core/fq/libs/init
-    ydb/core/fq/libs/mock
     ydb/core/grpc_services
     ydb/core/grpc_streaming
     ydb/core/health_check

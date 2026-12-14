@@ -101,7 +101,6 @@
 
 /ydb/apps/ydb/experimental/ydb/commands/udf_package.* @ydb-platform/fq
 /ydb/apps/ydb/experimental/ydb/commands/ut/udf_package_ut.cpp @ydb-platform/fq
-/ydb/apps/ydb/experimental/ydb/commands/ydb_service_experimental_fq.cpp @ydb-platform/fq
 /ydb/apps/ydb/experimental/ydb/commands/ydb_service_udf.* @ydb-platform/fq
 /ydb/apps/ydb/ut/sql_resource_pool.cpp @ydb-platform/fq
 /ydb/core/external_sources/ @ydb-platform/fq
@@ -112,12 +111,7 @@
 /ydb/core/grpc_services/query/rpc_fetch_script_results.cpp @ydb-platform/fq
 /ydb/core/grpc_services/rpc_describe_external_data_source.cpp @ydb-platform/fq
 /ydb/core/grpc_services/rpc_describe_external_table.cpp @ydb-platform/fq
-/ydb/core/grpc_services/rpc_fq.cpp @ydb-platform/fq
-/ydb/core/grpc_services/rpc_fq_internal.cpp @ydb-platform/fq
-/ydb/core/grpc_services/service_fq.h @ydb-platform/fq
-/ydb/core/grpc_services/service_fq_internal.h @ydb-platform/fq
 /ydb/core/grpc_services/service_udf.h @ydb-platform/fq
-/ydb/core/grpc_services/ydb_over_fq/ @ydb-platform/fq
 /ydb/core/kqp/common/dynamic_function_registry.* @ydb-platform/fq
 /ydb/core/kqp/common/events/script_executions.h @ydb-platform/fq
 /ydb/core/kqp/common/kqp_streaming_query_controller.h @ydb-platform/fq
@@ -137,7 +131,6 @@
 /ydb/core/protos/counters_wasm_compile_controller.proto @ydb-platform/fq
 /ydb/core/protos/external_sources.proto @ydb-platform/fq
 /ydb/core/protos/workload_manager_config.proto @ydb-platform/fq
-/ydb/core/public_http/ @ydb-platform/fq
 /ydb/core/resource_pools/ @ydb-platform/fq
 /ydb/core/sys_view/resource_pool_classifiers/ @ydb-platform/fq
 /ydb/core/sys_view/resource_pools/ @ydb-platform/fq
@@ -198,13 +191,10 @@
 /ydb/library/yql/tests/sql/suites/solomon/ @ydb-platform/fq
 /ydb/library/yql/tools/solomon_emulator/ @ydb-platform/fq
 /ydb/library/yql/udfs/common/clickhouse/ @ydb-platform/fq
-/ydb/public/api/grpc/draft/fq_v1.proto @ydb-platform/fq
 /ydb/public/api/grpc/ydb_udf_v1.proto @ydb-platform/fq
 /ydb/public/api/protos/draft/fq.proto @ydb-platform/fq
 /ydb/public/api/protos/ydb_udf.proto @ydb-platform/fq
-/ydb/public/lib/fq/ @ydb-platform/fq
 /ydb/public/lib/udf/ @ydb-platform/fq
-/ydb/services/fq/ @ydb-platform/fq
 /ydb/services/metadata/ @ydb-platform/fq
 /ydb/services/udf_store/ @ydb-platform/fq
 /ydb/services/workload_manager/ @ydb-platform/fq
@@ -221,7 +211,6 @@
 /ydb/tests/stress/streaming/ @ydb-platform/fq
 /ydb/tests/tools/datastreams_helpers/ @ydb-platform/fq
 /ydb/tests/tools/fq_runner/ @ydb-platform/fq
-/ydb/tests/tools/fqrun/ @ydb-platform/fq
 /ydb/tests/tools/kqprun/ @ydb-platform/fq
 /ydb/tests/tools/mdb_mock/ @ydb-platform/fq
 /ydb/tests/tools/s3_recipe/ @ydb-platform/fq

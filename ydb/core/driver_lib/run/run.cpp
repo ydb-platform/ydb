@@ -4,7 +4,6 @@
 #include "service_initializer.h"
 #include "kikimr_services_initializers.h"
 
-#include <ydb/core/driver_lib/federated_query/grpc/grpc_factory.h>
 #include <ydb/core/kqp/common/warmup/warmup.h>
 #include <ydb/core/kqp/common/dynamic_function_registry/dynamic_function_registry.h>
 #include <ydb/core/kqp/common/simple/services.h>
@@ -170,7 +169,6 @@
 #endif
 
 
-#include <ydb/core/fq/libs/init/init.h>
 
 #include <library/cpp/logger/global/global.h>
 #include <library/cpp/sighandler/async_signals_handler.h>
@@ -976,10 +974,6 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
         names["analytics"] = &hasAnalytics;
         TServiceCfg hasDataStreams = false;
         names["datastreams"] = &hasDataStreams;
-        TServiceCfg hasYandexQuery = false;
-        names["yq"] = &hasYandexQuery;
-        TServiceCfg hasYandexQueryPrivate = false;
-        names["yq_private"] = &hasYandexQueryPrivate;
         TServiceCfg hasLogStore = false;
         names["logstore"] = &hasLogStore;
         TServiceCfg hasAuth = services.empty();
@@ -1276,22 +1270,6 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
         if (hasDataStreams) {
             server.AddService(new NGRpcService::TGRpcDataStreamsService(ActorSystem.Get(), Counters,
                 grpcRequestProxies[0], hasDataStreams.IsRlAllowed()));
-        }
-
-        if (hasYandexQuery || hasYandexQueryPrivate) {
-            Y_ENSURE(ModuleFactories && ModuleFactories->FederatedQueryGrpcServicesFactory,
-                "Federated Query gRPC services are not configured");
-            const TFederatedQueryGrpcConfig fqConfig{
-                .Public = hasYandexQuery,
-                .Private = hasYandexQueryPrivate,
-                .Table = hasTableService,
-                .Scheme = hasSchemeService,
-            };
-            for (const auto& service : ModuleFactories->FederatedQueryGrpcServicesFactory->CreateGrpcServices(
-                fqConfig, ActorSystem.Get(), Counters, grpcRequestProxies[0]))
-            {
-                server.AddService(service);
-            }
         }
 
         if (hasQueryService) {
@@ -1671,11 +1649,6 @@ void TKikimrRunner::InitializeAppData(const TKikimrRunConfig& runConfig)
         ModuleFactories->SqlBackupProvider.reset(NSchemeShard::NSqlBackup::CreateProvider());
     }
     AppData->SqlBackupProvider = ModuleFactories->SqlBackupProvider.get();
-    // TODO: Remove this backward-compatible initialization once all applications
-    // explicitly configure their Federated Query gRPC services factory.
-    if (!ModuleFactories->FederatedQueryGrpcServicesFactory) {
-        ModuleFactories->FederatedQueryGrpcServicesFactory.reset(CreateFederatedQueryGrpcServicesFactory());
-    }
     AppData->ConfigSwissKnife = ModuleFactories ? ModuleFactories->ConfigSwissKnife.get() : nullptr;
 
     AppData->TransferWriterFactory = ModuleFactories ? ModuleFactories->TransferWriterFactory : nullptr;
@@ -2147,10 +2120,6 @@ void TKikimrRunner::InitializeActorSystem(
         }
     }
 
-    if (YqSharedResources) {
-        YqSharedResources->Init(ActorSystem.Get());
-    }
-
     if (runConfig.AppConfig.HasPQConfig()) {
         const auto& pqConfig = runConfig.AppConfig.GetPQConfig();
         if (pqConfig.GetEnabled() && pqConfig.GetMirrorConfig().GetEnabled()) {
@@ -2415,16 +2384,8 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
         sil->AddServiceInitializer(new TLongTxServiceInitializer(runConfig));
     }
 
-    if (serviceMask.EnableKqp || serviceMask.EnableYandexQuery) {
+    if (serviceMask.EnableKqp) {
         sil->AddServiceInitializer(new TYqlLogsInitializer(runConfig));
-    }
-
-    if (serviceMask.EnableYandexQuery && runConfig.AppConfig.GetFederatedQueryConfig().GetEnabled()) {
-        YqSharedResources = NFq::CreateYqSharedResources(
-            runConfig.AppConfig.GetFederatedQueryConfig(),
-            NKikimr::CreateYdbCredentialsProviderFactory,
-            Counters->GetSubgroup("counters", "yq"));
-        sil->AddServiceInitializer(new TFederatedQueryInitializer(runConfig, ModuleFactories, YqSharedResources));
     }
 
     if (serviceMask.EnableSequenceProxyService) {
@@ -2617,10 +2578,6 @@ void TKikimrRunner::KikimrStop(bool graceful) {
     // stop processing grpc requests/response - we must stop feeding ActorSystem
     if (GRpcServersManager) {
         StopAcceptingGRpcRequests(GRpcServersWrapper);
-    }
-
-    if (YqSharedResources) {
-        YqSharedResources->Stop();
     }
 
     if (ActorSystem) {

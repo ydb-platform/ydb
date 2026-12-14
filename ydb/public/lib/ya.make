@@ -2,7 +2,6 @@ RECURSE(
     base
     deprecated
     experimental
-    fq
     idx_test
     json_value
     jwt

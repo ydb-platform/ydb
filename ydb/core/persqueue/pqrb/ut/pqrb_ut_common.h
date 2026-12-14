@@ -91,10 +91,7 @@ struct TBalancerUpdate {
     TMaybe<ui64> ReplicatedConfigVersion;
     TMaybe<NKikimrPQ::TPQTabletConfig::TAfterReplicationConfig> AfterReplicationConfig;
     TMaybe<NKikimrPQ::TPQTabletConfig::TTopicId> TopicId;
-<<<<<<< HEAD
     TMaybe<NKikimrPQ::TPQTabletConfig::EWriteMode> WriteMode;
-=======
->>>>>>> 9cc0d24dd98 (topic async replication minor fixes (#62679))
 };
 
 inline ui32 NextBalancerVersion() {
@@ -162,9 +159,6 @@ inline void SendBalancerUpdate(TTestContext& tc, TBalancerUpdate params) {
     }
     if (params.Database) {
         record.MutableTabletConfig()->SetYdbDatabasePath(params.Database);
-    }
-    if (params.TopicId) {
-        record.MutableTabletConfig()->MutableId()->CopyFrom(*params.TopicId);
     }
     if (params.ReplicatedConfigVersion) {
         record.MutableTabletConfig()->SetReplicatedConfigVersion(*params.ReplicatedConfigVersion);

@@ -83,7 +83,6 @@ Y_UNIT_TEST(ReplicationConfigPreservesLocalReplicateOffsets) {
     UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionConfig().GetLifetimeSeconds(), 3600);
 }
 
-<<<<<<< HEAD
 Y_UNIT_TEST_TWIN(ReplicationConfigPreservesLocalIdAndWriteMode, HasLocalValues) {
     using TConfig = NKikimrPQ::TPQTabletConfig;
     TTestContext tc;
@@ -130,7 +129,8 @@ Y_UNIT_TEST_TWIN(ReplicationConfigPreservesLocalIdAndWriteMode, HasLocalValues) 
     }
     UNIT_ASSERT(prepared.GetWriteMode() == TConfig::WRITE_AVAILABLE);
     UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionConfig().GetLifetimeSeconds(), 3600);
-=======
+}
+
 Y_UNIT_TEST_TWIN(ReplicationConfigSavesSourceTopicId, HasSourceId) {
     for (bool hasReplicatedId : {false, true}) {
         TTestContext tc;
@@ -182,7 +182,6 @@ Y_UNIT_TEST_TWIN(ReplicationConfigSavesSourceTopicId, HasSourceId) {
             UNIT_ASSERT_VALUES_EQUAL(prepared.GetReplicatedTopicId().SerializeAsString(), expected.SerializeAsString());
         }
     }
->>>>>>> 9cc0d24dd98 (topic async replication minor fixes (#62679))
 }
 
 Y_UNIT_TEST(ReplicationConfigSavesAfterReplicationConfig) {

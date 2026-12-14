@@ -4,6 +4,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <optional>
+
 namespace NKikimr::NReplication::NController {
 
 namespace {
@@ -100,6 +102,38 @@ void WaitTargetError(TSchemaSyncEnv& env) {
     const auto desc = env.Describe();
     UNIT_ASSERT_C(desc.GetState().HasError(), desc.ShortDebugString());
     UNIT_ASSERT_STRING_CONTAINS(desc.GetState().GetError().ShortDebugString(), "Error in target");
+}
+
+std::optional<NKikimrReplication::TSchemaSyncState::TObject> FindObject(TSchemaSyncEnv& env, const TString& srcPath,
+        NKikimrReplication::TSchemaSyncState::EObjectState state)
+{
+    const auto desc = env.Describe();
+    for (const auto& object : desc.GetSchemaSync().GetObjects()) {
+        if (object.GetSrcPath() == srcPath && object.GetState() == state) {
+            return object;
+        }
+    }
+    return std::nullopt;
+}
+
+// At DONE the object that never joined stays listed with its reason, across a reboot too.
+void CheckUnjoinedAtDone(TSchemaSyncEnv& env, const TString& srcPath, NKikimrReplication::TSchemaSyncState::EObjectState state,
+        const TString& reason)
+{
+    for (bool reboot : {false, true}) {
+        if (reboot) {
+            env.RebootController();
+        }
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(desc.GetState().HasDone(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+        const auto object = FindObject(env, srcPath, state);
+        UNIT_ASSERT_C(object.has_value(), desc.ShortDebugString());
+        UNIT_ASSERT(!object->HasTargetId());
+        UNIT_ASSERT_STRING_CONTAINS(object->GetIssue(), "Not replicated: DONE before the object joined");
+        UNIT_ASSERT_STRING_CONTAINS(object->GetIssue(), reason);
+    }
 }
 
 ui64 TargetId(TSchemaSyncEnv& env, const TString& srcPath) {
@@ -230,6 +264,49 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
         UNIT_ASSERT(DstExists(env, "/Root/dst/keep"));
+    }
+
+    // DONE while re-created tables wait for their old destinations: the new generations never join.
+    Y_UNIT_TEST(DoneDuringRecreationListsUnjoinedPaths) {
+        using TObject = NKikimrReplication::TSchemaSyncState;
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t"); }, "target");
+
+        env.SetDropStreamLimit(0);
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        env.Exec(env.Source, CreateT);
+        env.WaitFor([&] {
+            const auto pending = FindObject(env, "/Root/src/t", TObject::OBJECT_STATE_PENDING);
+            return FindObject(env, "/Root/src/t", TObject::OBJECT_STATE_DROPPING) && pending && !pending->GetIssue().empty();
+        }, "old generation dropping, new one pending");
+
+        SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
+        env.SetDropStreamLimit(1);
+        env.PokeDropStreamQueue();
+        env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
+        UNIT_ASSERT(!DstExists(env, "/Root/dst/t"));
+        CheckUnjoinedAtDone(env, "/Root/src/t", TObject::OBJECT_STATE_PENDING, "Destination path is held by an earlier object");
+    }
+
+    // DONE with a join blocked by a foreign destination keeps the blocked object and its reason.
+    Y_UNIT_TEST(DoneListsBlockedJoin) {
+        using TObject = NKikimrReplication::TSchemaSyncState;
+        TSchemaSyncEnv env;
+        env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.ExecData(env.Destination, R"(UPSERT INTO `/Root/dst/late` (key, value) VALUES (7u, "mine"u);)");
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+
+        env.Exec(env.Source, CreateLate);
+        env.WaitFor([&] {
+            return FindObject(env, "/Root/src/late", TObject::OBJECT_STATE_BLOCKED) && env.Describe().TargetsSize() == 0;
+        }, "blocked object without a target");
+        const TString reason = FindObject(env, "/Root/src/late", TObject::OBJECT_STATE_BLOCKED)->GetIssue();
+        UNIT_ASSERT(!reason.empty());
+
+        SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
+        env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
+        CheckUnjoinedAtDone(env, "/Root/src/late", TObject::OBJECT_STATE_BLOCKED, reason);
+        UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/late"), R"([[[7u];["mine"]]])");
     }
 
     // A worker failing while DONE waits for its barrier is not held for a round: rounds stop under DONE.

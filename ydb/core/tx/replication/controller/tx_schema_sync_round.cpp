@@ -564,8 +564,27 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
     if (replication.GetState() != TReplication::EState::Done || !IsSchemaSync(replication.GetConfig())) {
         return;
     }
-    EraseSchemaSync(db, replication.GetId(), replication.GetSchemaSync());
-    replication.GetSchemaSync() = {};
+    // An object that never joined stays listed with its reason: nothing replicates it.
+    static constexpr TStringBuf notJoined = "Not replicated: DONE before the object joined";
+    const auto rid = replication.GetId();
+    auto& state = replication.GetSchemaSync();
+    TMap<ui64, TSchemaObject> kept;
+    for (auto& [id, object] : state.Objects) {
+        const bool unjoined = !object.TargetId
+            && (object.State == ESchemaObjectState::Pending || object.State == ESchemaObjectState::Blocked);
+        if (!unjoined) {
+            EraseSchemaObject(db, rid, id);
+            continue;
+        }
+        if (!object.Issue.StartsWith(notJoined)) {
+            object.Issue = object.Issue ? TString(TStringBuilder() << notJoined << ": " << object.Issue) : TString(notJoined);
+            PersistSchemaObject(db, rid, object);
+        }
+        kept.emplace(id, std::move(object));
+    }
+    db.Table<Schema::SchemaSync>().Key(rid).Delete();
+    state = {};
+    state.Objects = std::move(kept);
 }
 
 void TController::RunTxSchemaSyncRoundResult(TEvPrivate::TEvSchemaRoundResult::TPtr& ev, const TActorContext& ctx) {

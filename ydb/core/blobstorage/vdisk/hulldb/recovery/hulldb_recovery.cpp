@@ -198,18 +198,12 @@ namespace NKikimr {
 
     void THullDbRecovery::UpdateBarrierCache(const TKeyBarrier& key) {
         // take a snapshot of the database including new record's LSN
-        TBarriersSnapshot snapshot(HullDs->Barriers->GetIndexSnapshot());
+        auto snapshot = HullDs->Barriers->GetSnapshotForLocalRead();
 
         // create an iterator and seek to the just added key
         TBarriersSnapshot::TForwardIterator it(HullDs->HullCtx, &snapshot);
-        it.Seek(key);
-
-        // ensure that everything is correct
-        Y_VERIFY_S(it.Valid() && it.GetCurKey() == key, HullDs->HullCtx->VCtx->VDiskLogPrefix);
-
-        // put it into merger
         TIndexRecordMerger<TKeyBarrier, TMemRecBarrier> merger(HullDs->HullCtx->VCtx->Top->GType);
-        it.PutToMerger(&merger);
+        Y_VERIFY_S(it.PutExactToMerger(key, &merger), HullDs->HullCtx->VCtx->VDiskLogPrefix);
         merger.Finish();
         const TMemRecBarrier& memRec = merger.GetMemRec();
 

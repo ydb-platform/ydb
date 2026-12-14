@@ -524,13 +524,17 @@ TStatus ComputeTypes(TIntrusivePtr<TOpJoin> join, TRBOContext& ctx) {
         rightItemTypes = AddOptional(rightItemTypes, ctx);
     } else if (join->JoinKind == "Right") {
         leftItemTypes = AddOptional(leftItemTypes, ctx);
-    } else if (join->JoinKind == "Full") {
+    } else if (join->JoinKind == "Full" || join->JoinKind == "Exclusion") {
         leftItemTypes = AddOptional(leftItemTypes, ctx);
         rightItemTypes = AddOptional(rightItemTypes, ctx);
     }
 
     structItemTypes.insert(structItemTypes.end(), leftItemTypes.begin(), leftItemTypes.end());
     structItemTypes.insert(structItemTypes.end(), rightItemTypes.begin(), rightItemTypes.end());
+    if (join->MarkOutput) {
+        const auto* markType = ctx.ExprCtx.MakeType<TOptionalExprType>(ctx.ExprCtx.MakeType<TDataExprType>(EDataSlot::Bool));
+        structItemTypes.push_back(ctx.ExprCtx.MakeType<TItemExprType>(ctx.ExprCtx.GetIndexAsString(*join->MarkOutput), markType));
+    }
 
     auto resultStructType = ctx.ExprCtx.MakeType<TStructExprType>(structItemTypes);
     const TTypeAnnotationNode* resultAnn = ctx.ExprCtx.MakeType<TListExprType>(resultStructType);

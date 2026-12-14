@@ -1,15 +1,21 @@
 #include "table_reader.h"
-#include "row_batch_reader.h"
-#include "helpers.h"
 
+#include "helpers.h"
+#include "row_batch_reader.h"
+#include "row_stream.h"
+
+#include <yt/yt/client/api/formatted_table_reader.h>
 #include <yt/yt/client/api/table_reader.h>
 #include <yt/yt/client/table_client/schema.h>
 
 #include <yt/yt_proto/yt/client/chunk_client/proto/data_statistics.pb.h>
 
+#include <yt/yt/core/misc/finally.h>
+
 #include <yt/yt/core/profiling/timing.h>
 
 #include <library/cpp/yt/system/rw_spin_lock.h>
+#include <library/cpp/yt/system/spin_lock.h>
 
 namespace NYT::NApi::NRpcProxy {
 
@@ -137,6 +143,126 @@ TFuture<ITableReaderPtr> CreateTableReader(
             meta.statistics(),
             totalTimer);
     })).As<ITableReaderPtr>();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TDeserializingRowStream
+    : public IFormattedTableReader
+{
+public:
+    TDeserializingRowStream(
+        IAsyncZeroCopyInputStreamPtr stream,
+        const NProfiling::TWallTimer& totalTimer,
+        bool isStreamWithStatistics)
+        : Underlying_(std::move(stream))
+        , TotalTimer_(totalTimer)
+        , IsStreamWithStatistics_(isStreamWithStatistics)
+        , WaitTime_(totalTimer.GetElapsedTime())
+    { }
+
+    TFuture<TSharedRef> Read() override
+    {
+        {
+            auto guard = Guard(StatisticsLock_);
+            ReadStartTime_ = TotalTimer_.GetElapsedTime();
+            BlockProcessed_ = false;
+        }
+
+        auto result = Underlying_->Read().Apply(BIND(&TDeserializingRowStream::OnRead, MakeStrong(this)));
+
+        auto guard = Guard(StatisticsLock_);
+        auto now = TotalTimer_.GetElapsedTime();
+        ReadTime_ += now - *ReadStartTime_;
+        ReadStartTime_.reset();
+
+        // Apply may have already processed the block inline or on another thread.
+        if (!BlockProcessed_) {
+            WaitStartTime_ = now;
+        }
+
+        return result;
+    }
+
+    TTableReaderTimingStatistics GetTimingStatistics() const override
+    {
+        auto guard = Guard(StatisticsLock_);
+        auto totalTime = TotalTimer_.GetElapsedTime();
+        auto waitTime = WaitTime_;
+        if (WaitStartTime_) {
+            waitTime += totalTime - *WaitStartTime_;
+        }
+        auto readTime = ReadTime_;
+        if (ReadStartTime_) {
+            readTime += totalTime - *ReadStartTime_;
+        }
+        auto busyTime = waitTime + readTime;
+        return {
+            .DataReadTiming = NChunkClient::TTimingStatistics{
+                .WaitTime = waitTime,
+                .ReadTime = readTime,
+                .IdleTime = totalTime > busyTime ? totalTime - busyTime : TDuration::Zero(),
+            },
+            .TotalTime = totalTime,
+            .Remote = RemoteTimingStatistics_,
+        };
+    }
+
+private:
+    const IAsyncZeroCopyInputStreamPtr Underlying_;
+    const NProfiling::TWallTimer TotalTimer_;
+    const bool IsStreamWithStatistics_;
+
+    YT_DECLARE_SPIN_LOCK(mutable TSpinLock, StatisticsLock_);
+    TDuration ReadTime_;
+    TDuration WaitTime_;
+    std::optional<TDuration> ReadStartTime_;
+    std::optional<TDuration> WaitStartTime_;
+    bool BlockProcessed_ = false;
+    std::optional<TRemoteTableReaderTimingStatistics> RemoteTimingStatistics_;
+
+    TErrorOr<TSharedRef> OnRead(const TErrorOr<TSharedRef>& blockOrError)
+    {
+        std::optional<TRemoteTableReaderTimingStatistics> remoteTiming;
+        auto onReady = Finally([&] {
+            auto guard = Guard(StatisticsLock_);
+            if (remoteTiming) {
+                RemoteTimingStatistics_ = std::move(remoteTiming);
+            }
+            BlockProcessed_ = true;
+            if (WaitStartTime_) {
+                WaitTime_ += TotalTimer_.GetElapsedTime() - *WaitStartTime_;
+                WaitStartTime_.reset();
+            }
+        });
+
+        if (!blockOrError.IsOK()) {
+            return blockOrError;
+        }
+        const auto& block = blockOrError.Value();
+        if (block.Empty()) {
+            return TSharedRef();
+        }
+
+        NProto::TRowsetDescriptor descriptor;
+        NProto::TRowsetStatistics statistics;
+        auto payload = DeserializeRowStreamBlockEnvelope(
+            block,
+            &descriptor,
+            IsStreamWithStatistics_ ? &statistics : nullptr);
+        if (statistics.has_timing_statistics()) {
+            remoteTiming = FromProto<TRemoteTableReaderTimingStatistics>(statistics.timing_statistics());
+        }
+        return payload;
+    }
+};
+
+IFormattedTableReaderPtr CreateFormattedTableReader(
+    IAsyncZeroCopyInputStreamPtr inputStream,
+    const NProfiling::TWallTimer& totalTimer,
+    bool isStreamWithStatistics)
+{
+    return New<TDeserializingRowStream>(std::move(inputStream), totalTimer, isStreamWithStatistics);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

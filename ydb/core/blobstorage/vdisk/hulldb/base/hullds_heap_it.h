@@ -1,167 +1,195 @@
 #pragma once
 
-#include "defs.h"
-#include <ydb/core/blobstorage/vdisk/hulldb/fresh/fresh_segment.h>
-#include <ydb/core/blobstorage/vdisk/hulldb/fresh/fresh_appendix.h>
-#include <ydb/core/blobstorage/vdisk/hulldb/generic/hullds_sst_it.h>
-#include <ydb/core/blobstorage/vdisk/hulldb/generic/hullds_sstvec_it.h>
+#include "blobstorage_hulldefs.h"
+
 #include <algorithm>
+#include <optional>
+#include <variant>
+#include <vector>
 
 namespace NKikimr {
 
-    template <typename TKey, typename TMemRec, bool Forward>
+    template <bool Forward, class TIter>
+    void AdvanceHullIterator(TIter& iter) {
+        if constexpr (Forward) {
+            iter.Next();
+        } else {
+            iter.Prev();
+        }
+    }
+
+    // Sources own their cursor positions. Heap entries index them so copying a scan creates independent cursors.
+    template <class TKey, bool Forward, class... TSources>
     class THeapIterator {
-    protected:
         struct THeapItem {
-            using TFreshIndexAndDataIterator = std::conditional_t<Forward, typename TFreshIndexAndDataSnapshot<TKey, TMemRec>::TForwardIterator,
-                                                                  typename TFreshIndexAndDataSnapshot<TKey, TMemRec>::TBackwardIterator>;
-            using TIterators = std::variant<TFreshIndexAndDataIterator*, typename TFreshAppendix<TKey, TMemRec>::TIterator*,
-                                            typename TOrderedLevelSegments<TKey, TMemRec>::TReadIterator*,
-                                            typename TLevelSegment<TKey, TMemRec>::TMemIterator*>;
             TKey Key;
-            TIterators Iter;
+            size_t Source;
 
             friend bool operator<(const THeapItem& x, const THeapItem& y) {
+                if (x.Key == y.Key) {
+                    return x.Source > y.Source;
+                }
                 if constexpr (Forward) {
                     return y.Key < x.Key;
                 } else {
                     return x.Key < y.Key;
                 }
             }
-
-            template <class TIter>
-            THeapItem(TIter *iter) : Iter(iter) {}
         };
 
+        std::vector<std::variant<TSources...>> Sources;
         std::vector<THeapItem> Heap;
-        size_t HeapItems = 0;
-        bool Initialized = false;
 
-        template<typename TMerger>
+        template <class TSeek>
+        void SeekEach(TSeek seek) {
+            Heap.clear();
+            Heap.reserve(Sources.size());
+            for (size_t i = 0; i < Sources.size(); ++i) {
+                std::visit([&](auto& it) {
+                    seek(it);
+                    if (it.Valid()) {
+                        Heap.push_back({it.GetCurKey(), i});
+                    }
+                }, Sources[i]);
+            }
+            std::make_heap(Heap.begin(), Heap.end());
+        }
+
+        template <class TMerger>
         void Move(TMerger merger) {
-            Y_ABORT_UNLESS(Valid() && Initialized);
-            const TKey key = Heap.front().Key;
-            while (HeapItems && Heap.front().Key == key) {
-                std::pop_heap(Heap.begin(), Heap.begin() + HeapItems);
-                THeapItem& item = Heap[HeapItems - 1];
-                const bool remainsValid = std::visit([&](auto *iter) {
-                    if constexpr (!std::is_same_v<TMerger, std::nullptr_t>) {
-                        iter->PutToMerger(merger);
-                    }
-                    if constexpr (Forward) {
-                        iter->Next();
+            Y_DEBUG_ABORT_UNLESS(Valid());
+            const TKey key = GetCurKey();
+            do {
+                std::pop_heap(Heap.begin(), Heap.end());
+                auto& item = Heap.back();
+                const bool valid = std::visit([&](auto& it) {
+                    if constexpr (std::is_same_v<TMerger, std::nullptr_t>) {
+                        AdvanceHullIterator<Forward>(it);
                     } else {
-                        iter->Prev();
+                        it.template PutToMergerAndAdvance<Forward>(merger);
                     }
-                    if (iter->Valid()) {
-                        item.Key = iter->GetCurKey();
-                        return true;
-                    } else {
+                    if (!it.Valid()) {
                         return false;
                     }
-                }, item.Iter);
-                if (remainsValid) {
-                    std::push_heap(Heap.begin(), Heap.begin() + HeapItems);
+                    item.Key = it.GetCurKey();
+                    return true;
+                }, Sources[item.Source]);
+                if (valid) {
+                    std::push_heap(Heap.begin(), Heap.end());
                 } else {
-                    --HeapItems;
+                    Heap.pop_back();
                 }
-            }
+            } while (Valid() && GetCurKey() == key);
         }
 
     public:
-        template <typename TIter>
-        THeapIterator(TIter* iter) {
-            iter->PutToHeap(*this);
-        }
+        static constexpr bool IsForward = Forward;
 
         THeapIterator() = default;
 
-        bool Valid() const {
-            return HeapItems;
+        template <class TSnapshot>
+        THeapIterator(const THullCtxPtr& hullCtx, const TSnapshot* snapshot) {
+            if (snapshot) {
+                snapshot->AddToHeap(hullCtx, *this);
+            }
         }
 
         template <class TIter>
-        void Add(TIter* iter) {
-            THeapItem item(iter);
-            Heap.push_back(item);
+        size_t Add(TIter&& iter) {
+            Sources.emplace_back(std::forward<TIter>(iter));
+            return Sources.size() - 1;
         }
 
-        template<typename TMerger>
-        void PutToMergerAndAdvance(TMerger *merger) {
+        // A streaming source that ran out of records can rejoin the heap when its next batch arrives.
+        void ActivateSource(size_t source) {
+            std::visit([&](const auto& it) {
+                Y_DEBUG_ABORT_UNLESS(it.Valid());
+                Heap.push_back({it.GetCurKey(), source});
+            }, Sources.at(source));
+            std::push_heap(Heap.begin(), Heap.end());
+        }
+
+        bool Valid() const { return !Heap.empty(); }
+
+        TKey GetCurKey() const {
+            Y_DEBUG_ABORT_UNLESS(Valid());
+            return Heap.front().Key;
+        }
+
+        template <class TMerger>
+        void PutToMergerAndAdvance(TMerger* merger) {
             Move(merger);
         }
 
-        void Next() {
-            static_assert(Forward);
-            Move(nullptr);
-        }
-
-        void Prev() {
-            static_assert(!Forward);
-            Move(nullptr);
-        }
-
-        template<typename T>
-        void SeekImpl(T&& callback) {
-            auto pivot = [&](THeapItem& item) {
-                return std::visit([&](auto *iter) {
-                    callback(iter);
-                    const bool valid = iter->Valid();
-                    if (valid) {
-                        item.Key = iter->GetCurKey();
+        // A point lookup consumes only this key, in the same source order as a forward scan.
+        // Seek again before starting a scan.
+        template <class TMerger>
+        bool PutExactToMerger(const TKey& key, TMerger* merger) requires Forward {
+            Heap.clear();
+            bool found = false;
+            for (auto& source : Sources) {
+                std::visit([&](auto& it) {
+                    if constexpr (requires { it.PutExactToMerger(key, merger); }) {
+                        found |= it.PutExactToMerger(key, merger);
+                    } else {
+                        it.Seek(key);
+                        while (it.Valid() && it.GetCurKey() == key) {
+                            it.template PutToMergerAndAdvance<true>(merger);
+                            found = true;
+                        }
                     }
-                    return valid;
-                }, item.Iter);
-            };
-            auto it = std::partition(Heap.begin(), Heap.end(), pivot);
-            std::make_heap(Heap.begin(), it);
-            HeapItems = it - Heap.begin();
-            Initialized = true;
-        };
+                }, source);
+            }
+            return found;
+        }
 
-        void Seek(const TKey &key) {
-            return SeekImpl([&](auto *iter) {
-                iter->Seek(key);
-                if constexpr (!Forward && !std::is_same_v<std::decay_t<decltype(*iter)>,
-                        typename NKikimr::TFreshIndexAndDataSnapshot<TKey, TMemRec>::TBackwardIterator>) {
-                    if (!iter->Valid() || key < iter->GetCurKey()) {
-                        iter->Prev();
+        void Next() requires Forward { Move(nullptr); }
+        void Prev() requires (!Forward) { Move(nullptr); }
+
+        void Seek(const TKey& key) {
+            SeekEach([&](auto& it) {
+                if constexpr (!Forward && requires { it.SeekForPrev(key); }) {
+                    it.SeekForPrev(key);
+                } else {
+                    it.Seek(key);
+                    if constexpr (!Forward) {
+                        if (!it.Valid() || key < it.GetCurKey()) {
+                            it.Prev();
+                        }
                     }
                 }
-                Y_DEBUG_ABORT_UNLESS(!iter->Valid() || (Forward ? key <= iter->GetCurKey() : iter->GetCurKey() <= key));
             });
         }
 
-        void SeekToFirst() {
-            return SeekImpl([](auto *iter) { iter->SeekToFirst(); });
+        void SeekToFirst() requires Forward {
+            SeekEach([](auto& it) { it.SeekToFirst(); });
         }
 
-        void SeekToLast() {
-            return SeekImpl([](auto *iter) { iter->SeekToLast(); });
+        void SeekToLast() requires (!Forward) {
+            SeekEach([](auto& it) { it.SeekToLast(); });
         }
 
-        template<typename TMerger, typename TCallback>
-        void Walk(std::optional<TKey> key, TMerger merger, TCallback&& callback) {
-            if (key.has_value()) {
-                Seek(key.value());
-            } else {
-                SeekImpl([](auto*) {}); // just continue where it took off
+        template <class TMerger, class TCallback>
+        void Walk(std::optional<TKey> key, TMerger* merger, TCallback&& callback) {
+            if (key) {
+                Seek(*key);
             }
             while (Valid()) {
-                const TKey key = GetCurKey();
+                const TKey curKey = GetCurKey();
                 PutToMergerAndAdvance(merger);
                 merger->Finish();
-                const bool res = callback(key, merger);
+                const bool proceed = callback(curKey, merger);
                 merger->Clear();
-                if (!res) {
+                if (!proceed) {
                     break;
                 }
             }
         }
 
-        TKey GetCurKey() const {
-            Y_DEBUG_ABORT_UNLESS(Valid());
-            return Heap.front().Key;
+        void DumpAll(IOutputStream& str) const {
+            for (const auto& source : Sources) {
+                std::visit([&](const auto& it) { it.DumpAll(str); }, source);
+            }
         }
     };
 

@@ -25,6 +25,22 @@ struct TInput {
 
 using TInputs = TVector<TInput>;
 
+struct TUsingColumn {
+    TString Name;
+    const TTypeAnnotationNode* Type = nullptr;
+    size_t Order = Max<size_t>();
+    THashSet<TString> InputColumns = {};
+    TString PhysicalName;
+    // Repeated keys retain input identity; FULL JOIN creates a distinct coalesce for each key.
+    TString ValueIdentity;
+
+    bool Contains(TStringBuf alias, TStringBuf physicalName) const;
+};
+
+using TUsingColumns = THashMap<TString, TUsingColumn>;
+
+const TUsingColumn* FindUsingColumn(const TUsingColumns& columns, TStringBuf name, TStringBuf alias, TStringBuf physicalName);
+
 bool ScanSqlLambdaColumns(
     const TExprNode::TPtr& lambda, TInputs& inputs, const THashSet<TString>& aliases,
     TNodeSet& sublinks, bool& isUniversal, bool& rebuildSublinks, TExtContext& ctx);
@@ -72,6 +88,7 @@ IGraphTransformer::TStatus SqlSelfWrapper(const TExprNode::TPtr& input, TExprNod
 IGraphTransformer::TStatus SqlIterateWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx);
 
 IGraphTransformer::TStatus SqlStarWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx);
+IGraphTransformer::TStatus SqlRegexStarWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx);
 
 IGraphTransformer::TStatus SqlQualifiedStarWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx);
 

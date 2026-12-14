@@ -18,6 +18,53 @@ namespace NKikimr::NKqp {
 
 Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
 
+    Y_UNIT_TEST(PushFilterUnderMapRewritesOnlyNullableConjuncts) {
+        for (const TString callable : {"Abs", "RandomNumber", "Unwrap"}) {
+            NTests::TIdTestContext f;
+            const auto source = f.Id(), wrapped = f.Id(), computed = f.Id();
+            auto read = f.Read({source});
+            const auto nullable = MakeUnaryCallable("Just", f.Column(source));
+            TMapIUs definitions;
+            definitions.Add(wrapped, nullable);
+            definitions.Add(computed, MakeUnaryCallable(callable, f.Column(source)));
+            auto map = MakeIntrusive<TOpMap>(read, f.Pos, std::move(definitions));
+            auto filter = MakeIntrusive<TOpFilter>(map, f.Pos, MakeConjunction({
+                MakeBinaryPredicate("==", f.Column(wrapped), f.Constant()),
+                MakeBinaryPredicate("==", f.Column(computed), f.Constant())}));
+
+            auto result = TPushFilterUnderMapRule().SimpleMatchAndApply(filter, f.RboCtx, f.Props);
+            UNIT_ASSERT(result->Kind == EOperator::Filter);
+            auto& remaining = CastOperator<TOpFilter>(*result);
+            UNIT_ASSERT(remaining.GetFilterExpression().GetRawInputIUs() == TUnorderedIUs{computed});
+            UNIT_ASSERT(remaining.GetInput() == map);
+            UNIT_ASSERT(map->GetInput()->Kind == EOperator::Filter);
+            auto& pushed = CastOperator<TOpFilter>(*map->GetInput());
+            UNIT_ASSERT(pushed.GetInput() == read);
+            UNIT_ASSERT(pushed.GetFilterExpression().GetRawInputIUs() == TUnorderedIUs{source});
+            UNIT_ASSERT(pushed.GetFilterExpression().GetExpressionBody()->Head().IsCallable("Just"));
+            UNIT_ASSERT(map->GetMapElements().Find(wrapped)->GetExpression().Node == nullable.Node);
+            auto root = f.Root(result, {{wrapped, "nullable"}, {computed, "computed"}});
+            NTests::AssertIdInvariants(*root, root->PlanProps);
+        }
+    }
+
+    Y_UNIT_TEST(PushFilterUnderMapKeepsSubplanPredicates) {
+        NTests::TIdTestContext f;
+        const auto source = f.Id(), wrapped = f.Id(), call = f.Id(), subplanValue = f.Id();
+        f.Props.Subplans.Add(call, f.Read({subplanValue}), ESubplanType::EXPR, {}, subplanValue);
+        TMapIUs definitions;
+        definitions.Add(wrapped, MakeUnaryCallable("Just", f.Column(source)));
+        auto map = MakeIntrusive<TOpMap>(f.Read({source}), f.Pos, std::move(definitions));
+        auto filter = MakeIntrusive<TOpFilter>(map, f.Pos,
+            MakeBinaryPredicate("==", f.Column(wrapped), f.Column(call)));
+
+        auto result = TPushFilterUnderMapRule().SimpleMatchAndApply(filter, f.RboCtx, f.Props);
+        UNIT_ASSERT(result == filter);
+        UNIT_ASSERT(filter->GetInput() == map);
+        UNIT_ASSERT(map->GetInput()->Kind == EOperator::Source);
+        UNIT_ASSERT(filter->GetFilterExpression().GetRawInputIUs() == (TUnorderedIUs{wrapped, call}));
+    }
+
     Y_UNIT_TEST(TypeAnnotationAllowsSharingOnlyThroughDistinctReplicatePorts) {
         // Extra local references are harmless. Reusing an ordinary subtree or
         // one output port in two plan slots violates the binding invariant.

@@ -55,8 +55,7 @@ namespace NTable {
 
         void Restore(TRowState& out) const {
             out.Init(Slots.size());
-            out.Touch(Op);
-            if (Op == ERowOp::Erase) {
+            if (!out.Touch(Op)) {
                 return;
             }
             for (ui32 i = 0; i < Slots.size(); i++) {

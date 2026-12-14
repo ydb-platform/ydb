@@ -4,6 +4,7 @@
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <util/digest/city.h>
+#include <util/digest/numeric.h>
 #include <util/generic/xrange.h>
 #include <util/generic/mem_copy.h>
 #include <util/generic/algorithm.h>
@@ -83,25 +84,28 @@ void TStateStorageInfo::SelectReplicas(ui64 tabletId, TSelection *selection, ui3
 
     if (ringGroup.NToSelect == total) {
         for (ui32 idx : xrange(total)) {
-            selection->SelectedReplicas[idx] = ringGroup.Rings[idx].SelectReplica(hash);
+            selection->SelectedReplicas[idx] = ringGroup.SelectReplica(idx, tabletId, hash);
         }
     } else { // NToSelect < total, first - select rings with walker, then select concrete node
         for (ui32 idx = 0; ui32 ringIdx : TStateStorageRingWalker::Select(hash, total, ringGroup.NToSelect)) {
-            selection->SelectedReplicas[idx++] = ringGroup.Rings[ringIdx].SelectReplica(hash);
+            selection->SelectedReplicas[idx++] = ringGroup.SelectReplica(ringIdx, tabletId, hash);
         }
     }
 }
 
-TActorId TStateStorageInfo::TRing::SelectReplica(ui32 hash) const {
-    if (Replicas.size() == 1)
-        return Replicas[0];
-
-    Y_ABORT_UNLESS(!Replicas.empty());
-    if (UseRingSpecificNodeSelection) {
-        return Replicas[CombineHashes(hash, ContentHash()) % Replicas.size()];
-    } else {
-        return Replicas[hash % Replicas.size()];
+TActorId TStateStorageInfo::TRingGroup::SelectReplica(ui32 ringIdx, ui64 key, ui32 legacyHash) const {
+    const auto& ring = Rings[ringIdx];
+    Y_ABORT_UNLESS(!ring.Replicas.empty());
+    if (ring.Replicas.size() == 1) {
+        return ring.Replicas.front();
     }
+    if (UseRingIndexForNodeSelection) {
+        return ring.Replicas[Hash128to64({key, ringIdx}) % ring.Replicas.size()];
+    }
+    if (ring.UseRingSpecificNodeSelection) {
+        legacyHash = CombineHashes(legacyHash, ring.ContentHash());
+    }
+    return ring.Replicas[legacyHash % ring.Replicas.size()];
 }
 
 TList<TActorId> TStateStorageInfo::SelectAllReplicas() const {
@@ -137,6 +141,9 @@ ui32 TStateStorageInfo::ContentHash() const {
     if (Y_UNLIKELY(hash == Max<ui64>())) {
         hash = 37;
         for (auto &ringGroup : RingGroups) {
+            if (ringGroup.UseRingIndexForNodeSelection) {
+                hash = Hash64to32((hash << 32) | 1);
+            }
             for (const TRing &ring : ringGroup.Rings) {
                 hash = Hash64to32((hash << 32) | ring.ContentHash());
             }
@@ -150,6 +157,9 @@ TString TStateStorageInfo::TRingGroup::ToString() const {
     TStringStream s;
     s << "{";
     s << "NToSelect# " << NToSelect;
+    if (UseRingIndexForNodeSelection) {
+        s << " UseRingIndexForNodeSelection";
+    }
     s << " Rings# [";
     for (size_t ring = 0; ring < Rings.size(); ++ring) {
         if (ring) {
@@ -240,8 +250,13 @@ void TStateStorageInfo::TSelection::MergeReply(EStatus status, EStatus *owner, u
     }
 }
 
-bool TStateStorageInfo::TRingGroup::SameConfiguration(const TStateStorageInfo::TRingGroup& rg) {
-    return NToSelect == rg.NToSelect && Rings == rg.Rings;
+bool TStateStorageInfo::TRingGroup::SameSelectionParameters(const TRingGroup& rg) const {
+    return Rings.size() == rg.Rings.size() && NToSelect == rg.NToSelect
+        && UseRingIndexForNodeSelection == rg.UseRingIndexForNodeSelection;
+}
+
+bool TStateStorageInfo::TRingGroup::SameConfiguration(const TStateStorageInfo::TRingGroup& rg) const {
+    return SameSelectionParameters(rg) && Rings == rg.Rings;
 }
 
 bool operator==(const TStateStorageInfo::TRing& lhs, const TStateStorageInfo::TRing& rhs) {
@@ -249,7 +264,7 @@ bool operator==(const TStateStorageInfo::TRing& lhs, const TStateStorageInfo::TR
 }
 
 bool operator==(const TStateStorageInfo::TRingGroup& lhs, const TStateStorageInfo::TRingGroup& rhs) {
-    return lhs.WriteOnly == rhs.WriteOnly && lhs.NToSelect == rhs.NToSelect && lhs.Rings == rhs.Rings && lhs.State == rhs.State;
+    return lhs.WriteOnly == rhs.WriteOnly && lhs.State == rhs.State && lhs.SameConfiguration(rhs);
 }
 
 bool operator!=(const TStateStorageInfo::TRing& lhs, const TStateStorageInfo::TRing& rhs) {
@@ -268,6 +283,7 @@ static void CopyStateStorageRingInfo(
     ui32 ringGroupActorIdOffset
 ) {
 
+    ringGroup.UseRingIndexForNodeSelection = source.GetUseRingIndexForNodeSelection();
     const bool hasRings = source.RingSize() > 0;
     const bool hasNodes = source.NodeSize() > 0;
 

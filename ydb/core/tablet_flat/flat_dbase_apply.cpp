@@ -194,15 +194,13 @@ bool TSchemeModifier::Apply(const TAlterRecord &delta)
         changes |= AddColumnToKey(table, delta.GetColumnId());
     } else if (action == TAlterRecord::AddFamily) {
         auto &tableInfo = *Table(table);
-        if (!tableInfo.Families.contains(delta.GetFamilyId())) {
+        auto it = tableInfo.Families.find(delta.GetFamilyId());
+        if (it == tableInfo.Families.end()) {
             PreserveTable(table);
+            it = tableInfo.Families.try_emplace(delta.GetFamilyId(), delta.GetIsNamedTier()).first;
             changes |= true;
         }
-        auto &family = tableInfo.Families[delta.GetFamilyId()];
-
-        const ui32 room = delta.GetRoomId();
-
-        changes |= ChangeTableSetting(table, family.Room, room);
+        changes |= ChangeTableSetting(table, it->second.Room, delta.GetRoomId());
 
     } else if (action == TAlterRecord::SetFamily) {
         auto &tableInfo = *Table(table);
@@ -236,8 +234,6 @@ bool TSchemeModifier::Apply(const TAlterRecord &delta)
         }
         ui32 small = delta.HasSmall() ? delta.GetSmall() : family.Small;
         ui32 large = delta.HasLarge() ? delta.GetLarge() : family.Large;
-        bool keyIndexInDescriptor = delta.HasKeyIndexInDescriptor() ? delta.GetKeyIndexInDescriptor() : family.KeyIndexInDescriptor;
-        bool groupIndexesInDescriptor = delta.HasGroupIndexesInDescriptor() ? delta.GetGroupIndexesInDescriptor() : family.GroupIndexesInDescriptor;
 
         auto cacheMode = delta.HasCacheMode() ? CacheModeFromProto(delta.GetCacheMode()) : family.CacheMode;
         if (family.CacheMode != cacheMode) {
@@ -253,8 +249,14 @@ bool TSchemeModifier::Apply(const TAlterRecord &delta)
         changes |= ChangeTableSetting(table, family.Small, small);
         changes |= ChangeTableSetting(table, family.Large, large);
         changes |= ChangeTableSetting(table, family.CacheMode, cacheMode);
-        changes |= ChangeTableSetting(table, family.KeyIndexInDescriptor, keyIndexInDescriptor);
-        changes |= ChangeTableSetting(table, family.GroupIndexesInDescriptor, groupIndexesInDescriptor);
+        if (family.IsNamedTier) {
+            if (delta.HasKeyIndexInDescriptor()) {
+                changes |= ChangeTableSetting(table, family.KeyIndexInDescriptor, delta.GetKeyIndexInDescriptor());
+            }
+            if (delta.HasGroupIndexesInDescriptor()) {
+                changes |= ChangeTableSetting(table, family.GroupIndexesInDescriptor, delta.GetGroupIndexesInDescriptor());
+            }
+        }
     } else if (action == TAlterRecord::AddColumnToFamily) {
         changes |= AddColumnToFamily(table, delta.GetColumnId(), delta.GetFamilyId());
     } else if (action == TAlterRecord::SetRoom) {

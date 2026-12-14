@@ -80,6 +80,7 @@ PEERDIR(
 END()
 
 RECURSE_FOR_TESTS(
+    bench_fresh_logo_blob
     ut_balancing
     ut_blob_depot
     ut_blob_depot_fat
@@ -106,6 +107,7 @@ RECURSE_FOR_TESTS(
     ut_cluster_balancing
     ut_move_pdisk
     ut_vdisk_internals
+    ut_vdisk_leader
     ut_checksumming
     ut_oos
 )

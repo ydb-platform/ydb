@@ -164,6 +164,13 @@ namespace NKikimr {
             const ui64 blockTabletFrom = evInfo.Record.GetBlockTabletFrom();
             const TKeyBarrier barrierFrom(evInfo.Record.GetBarrierFrom());
 
+            // Legacy pages can resume at a later database.
+            if (stage >= NKikimrBlobStorage::Blocks) {
+                snapshot.LogoBlobsSnap.Destroy();
+            }
+            if (stage >= NKikimrBlobStorage::Barriers) {
+                snapshot.BlocksSnap.Destroy();
+            }
             Register(CreateHullSyncFullActorLegacyProtocol(
                     Db->Config,
                     HullCtx,

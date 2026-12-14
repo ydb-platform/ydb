@@ -9,6 +9,7 @@
 #include <yt/yql/providers/yt/common/yql_configuration.h>
 #include <yt/yql/providers/yt/lib/expr_traits/yql_expr_traits.h>
 #include <yt/yql/providers/yt/lib/hash/yql_hash_builder.h>
+#include <yt/yql/providers/yt/lib/yt_rpc_helpers/dq_writer_options.h>
 #include <yt/yql/providers/yt/provider/yql_yt_helpers.h>
 #include <yt/yql/providers/yt/provider/yql_yt_layers_integration.h>
 #include <yt/yql/providers/yt/provider/phy_opt/yql_yt_phy_opt_helper.h>
@@ -20,6 +21,7 @@
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
 #include <yql/essentials/core/yql_execution.h>
 #include <yql/essentials/core/yql_graph_transformer.h>
+#include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/utils/log/log.h>
 #include <yql/essentials/ast/yql_ast.h>
 
@@ -94,6 +96,7 @@ public:
                 TYtCopy::CallableName(),
                 TYtMerge::CallableName(),
                 TYtMapReduce::CallableName(),
+                TYtAlter::CallableName(),
             },
             RequireForTransientOp(),
             Hndl(&TYtDataSinkExecTransformer::HandleOutputOp<true>)
@@ -179,7 +182,6 @@ private:
     using TLaunchOpResult = std::variant<TFuture<IYtGateway::TRunResult>, TStatusCallbackPair>;
     TLaunchOpResult LaunchOutputOp(TString& operationHash, const TExprNode::TPtr& input, TExprContext& ctx) {
         TYtOutputOpBase op(input);
-
         if (auto opInput = op.Maybe<TYtTransientOpBase>().Input()) {
             bool error = false;
             for (auto section: opInput.Cast()) {
@@ -883,6 +885,7 @@ private:
                 type = NCommon::TypeToYsonNode(rowSpec.GetExtendedType(ctx));
             }
 
+            const bool useRpcWriter = config->UseRPCWriterInDQ.Get(clusterStr).GetOrElse(DEFAULT_USE_RPC_WRITER_IN_DQ);
             // These settings will be passed to YT peephole callback from DQ
             auto settings = Build<TCoNameValueTupleList>(ctx, delegatedNode->Pos())
                 .Add()
@@ -917,7 +920,27 @@ private:
                     .Name().Value("yt_tx", TNodeFlags::Default).Build()
                     .Value<TCoAtom>().Value(GetGuidAsString(*realTable.TransactionId_), TNodeFlags::Default).Build()
                 .Build()
+                .Add()
+                    .Name().Value("yt_dq_writer_options", TNodeFlags::Default).Build()
+                    .Value<TCoAtom>().Value(NDqs::SerializeDqWriterOptions(useRpcWriter)).Build()
+                .Build()
                 .Done().Ptr();
+
+            // The YtTryFirst builder supplies FallbackOnError with a native alternative.
+            // Assert recovery only for this delegated Pull's main execution.
+            if (const auto flags = op.Flags(); flags && State_->Configuration->HybridDqExecutionFallback.Get().GetOrElse(true)) {
+                for (const auto& flag : flags.Cast()) {
+                    if (flag.Value() == "FallbackOnError") {
+                        auto children = settings->ChildrenList();
+                        children.push_back(Build<TCoNameValueTuple>(ctx, delegatedNode->Pos())
+                            .Name().Value("dq_can_fallback_locally", TNodeFlags::Default).Build()
+                            .Value<TCoAtom>().Value("true").Build()
+                            .Done().Ptr());
+                        settings = ctx.ChangeChildren(*settings, std::move(children));
+                        break;
+                    }
+                }
+            }
 
             auto atomType = ctx.MakeType<TUnitExprType>();
 

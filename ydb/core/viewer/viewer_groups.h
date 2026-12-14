@@ -185,6 +185,7 @@ public:
     TString Filter;
     std::unordered_set<TString> DatabaseStoragePools; // storage pools of the requested database
     bool DatabaseStoragePoolsApplied = false; // the pre-filter by DatabaseStoragePools is already applied
+    bool DatabaseDescriptionReceived = false; // the description of the requested database (with its storage pools) was received
     std::unordered_set<TString> FilterStoragePools;
     TIdsFilter<TGroupId> FilterGroupIds;
     TIdsFilter<TNodeId> FilterNodeIds;
@@ -338,6 +339,7 @@ public:
         float DiskSpaceUsage = 0; // the highest
         TString PileName;
         const NKikimrSysView::TGroupInfo* BscInfo = nullptr;
+        bool IsSinglePileOrdinaryGroup = false;
         float MaxPDiskUsage = 0;
         float MaxVDiskSlotUsage = 0;
         float MaxVDiskRawUsage = 0;
@@ -350,8 +352,9 @@ public:
             return BscInfo && BscInfo->HasProxyGroupId() ? BscInfo->GetProxyGroupId() : GroupId;
         }
 
-        bool IsBridgeGroup(bool hasPeers) const {
-            return BscInfo && (BscInfo->HasBridgePileId() || BscInfo->HasProxyGroupId() || hasPeers);
+        bool IsBridgeGroup(bool hasIndexedParts) const {
+            return BscInfo && !IsSinglePileOrdinaryGroup &&
+                (BscInfo->HasBridgePileId() || BscInfo->HasProxyGroupId() || hasIndexedParts);
         }
 
         static TString PrintDomains(const std::vector<ui8>& failedDomains) {
@@ -803,6 +806,7 @@ public:
                                                    .set(+EGroupFields::Write);
 
     const std::unordered_map<EGroupFields, TFieldsType> DependentFields = {
+        { EGroupFields::BridgeMode, TFieldsType().set(+EGroupFields::PoolName) },
         { EGroupFields::DiskSpaceUsage, TFieldsType().set(+EGroupFields::PDisk)
                                                      .set(+EGroupFields::VDisk) },
         { EGroupFields::Available, TFieldsType().set(+EGroupFields::PDisk)
@@ -1525,6 +1529,9 @@ public:
                     SortCollection(GroupView, [](const TGroup* group) { return group->GetBridgeSyncStatus(); }, ReverseSort);
                     break;
                 case EGroupFields::BridgeMode:
+                    if (GetStoragePoolsResponse && !GetStoragePoolsResponseProcessed) {
+                        return;
+                    }
                     std::stable_partition(GroupView.begin(), GroupView.end(), [this](const TGroup* group) {
                         return group->IsBridgeGroup(BridgeGroups.contains(group->GetBridgeGroupId())) == ReverseSort;
                     });
@@ -1797,6 +1804,20 @@ public:
                     const NKikimrSysView::TStoragePoolInfo& pool = entry.GetInfo();
                     indexStoragePool.emplace(std::make_pair(key.GetBoxId(), key.GetStoragePoolId()), &pool);
                 }
+                if (FieldsRequired.test(+EGroupFields::BridgeMode) && !BridgeGroups.empty()) {
+                    // A filter can hide the logical group, whose pool determines the mode of its retained part.
+                    for (TGroup& group : GroupData) {
+                        const auto parts = BridgeGroups.find(group.GroupId);
+                        if (parts == BridgeGroups.end() || parts->second.size() != 1) {
+                            continue;
+                        }
+                        const auto pool = indexStoragePool.find({group.BoxId, group.PoolId});
+                        if (pool != indexStoragePool.end() && pool->second->HasBridgeMode() && !pool->second->GetBridgeMode()) {
+                            group.IsSinglePileOrdinaryGroup = true;
+                            parts->second.front()->IsSinglePileOrdinaryGroup = true;
+                        }
+                    }
+                }
                 ui64 rootSchemeshardId = AppData()->DomainsInfo->Domain->SchemeRoot;
                 for (TGroup* group : GroupView) {
                     if (group->BoxId == 0 && group->PoolId == 0) {
@@ -1830,11 +1851,11 @@ public:
                     }
                 }
                 FieldsAvailable |= FieldsBsPools;
-                ApplyEverything();
             } else {
                 AddProblem("bsc-storage-pools-no-data");
             }
             GetStoragePoolsResponseProcessed = true;
+            ApplyEverything();
         }
         if (FieldsAvailable.test(+EGroupFields::GroupId) && GetVSlotsResponse && GetVSlotsResponse->IsDone() && !GetVSlotsResponseProcessed) {
             if (GetVSlotsResponse->IsOk()) {
@@ -1922,7 +1943,7 @@ public:
             if (FieldsNeeded(FieldsHive) && !CollectedHiveData && !NeedToWaitBeforeCollectingHiveData()) {
                 CollectHiveData();
             }
-            if (FieldsAvailable.test(+EGroupFields::GroupId) && FieldsNeeded(FieldsHive) && NavigateKeySetInFlight == 0 && HiveStorageStatsInFlight == 0) {
+            if (CollectedHiveData && FieldsAvailable.test(+EGroupFields::GroupId) && FieldsNeeded(FieldsHive) && NavigateKeySetInFlight == 0 && HiveStorageStatsInFlight == 0) {
                 if (GroupsByGroupId.empty()) {
                     RebuildGroupsByGroupId();
                 }
@@ -1973,6 +1994,7 @@ public:
                     }
                 }
                 if (Database && firstNavigate) { // filter by database
+                    DatabaseDescriptionReceived = true;
                     for (const auto& storagePool : domainDescription->Description.GetStoragePools()) {
                         TString storagePoolName = storagePool.GetName();
                         DatabaseStoragePools.emplace(storagePoolName);
@@ -2400,6 +2422,9 @@ public:
             auto itVDiskStateResponse = VDiskStateResponse.find(nodeId);
             if (itVDiskStateResponse != VDiskStateResponse.end()) {
                 if (itVDiskStateResponse->second.Error("NodeDisconnected")) {
+                    if (FallbackToWhiteboard) {
+                        AddProblem("wb-incomplete-disks");
+                    }
                     VDiskRequestDone();
                 }
             }
@@ -2408,6 +2433,9 @@ public:
             auto itPDiskStateResponse = PDiskStateResponse.find(nodeId);
             if (itPDiskStateResponse != PDiskStateResponse.end()) {
                 if (itPDiskStateResponse->second.Error("NodeDisconnected")) {
+                    if (FallbackToWhiteboard) {
+                        AddProblem("wb-incomplete-disks");
+                    }
                     PDiskRequestDone();
                 }
             }
@@ -2416,6 +2444,9 @@ public:
             auto itBSGroupStateResponse = BSGroupStateResponse.find(nodeId);
             if (itBSGroupStateResponse != BSGroupStateResponse.end()) {
                 if (itBSGroupStateResponse->second.Error("NodeDisconnected")) {
+                    if (FallbackToWhiteboard) {
+                        AddProblem("wb-incomplete-groups");
+                    }
                     BSGroupRequestDone();
                 }
             }
@@ -2606,6 +2637,21 @@ public:
             return;
         }
         ApplyEverything();
+        const bool databaseUnknown = Database && !DatabaseDescriptionReceived;
+        if (databaseUnknown) {
+            AddProblem("no-database-info");
+        }
+        if (FoundGroups != 0) {
+            if (NeedFilter || databaseUnknown) {
+                AddProblem("filter-not-applied");
+            }
+            if (NeedGroup) {
+                AddProblem("group-not-applied");
+            }
+            if (NeedSort) {
+                AddProblem("sort-not-applied");
+            }
+        }
         ApplyLimitForced(); // in case we had a problem and don't want to return too much data
         NKikimrViewer::TStorageGroupsInfo json;
         json.SetVersion(Viewer->GetCapabilityVersion("/storage/groups"));
@@ -3103,10 +3149,12 @@ public:
             "Bridge synchronization status from BSC: NOT_REQUIRED, SYNCED, SYNCING, UNKNOWN or PENDING. "
             "Omitted when unavailable. Groups without an observed status use UNKNOWN for grouping and sorting.";
         storageGroupProperties["BridgeMode"]["description"] =
-            "Whether the group belongs to a bridge group, including inline and proxy groups. Omitted without BSC data.";
+            "Whether the group belongs to a bridge group. If the logical group's pool is ordinary and only one physical part "
+            "remains, both IDs report false, even when the part belongs to another pool. Omitted without BSC data.";
         storageGroupProperties["BridgeGroups"]["description"] =
-            "Other physical parts of the same bridge group, with GroupId, PileName and the observed BridgeSyncStatus when available. "
-            "Excludes this group; includes peers outside the current filter or page. Omitted when empty or unavailable.";
+            "Other physical parts of the same logical group, with GroupId, PileName and the observed BridgeSyncStatus when available. "
+            "Includes peers outside the current filter or page. A proxy in an ordinary pool still links to its retained part. "
+            "Omitted when empty or unavailable.";
         storageGroupProperties["BridgeSyncStage"]["description"] =
             "Bridge synchronization stage as reported by the storage controller. Omitted when unavailable.";
         storageGroupProperties["BridgeSyncLastError"]["description"] =

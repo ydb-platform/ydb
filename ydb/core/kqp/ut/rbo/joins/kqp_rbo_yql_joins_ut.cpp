@@ -837,6 +837,82 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(FullJoinStarPreservesCoalescedKeys, UseBlockHashJoin) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnDML(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
+        appConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+        appConfig.MutableTableServiceConfig()->SetUseBlockHashJoin(UseBlockHashJoin);
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+
+        auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto schema = tableSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/t` (id Int64 NOT NULL, k Int64, PRIMARY KEY(id));
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+        auto upsert = tableSession.ExecuteDataQuery(R"(
+            UPSERT INTO `/Root/t` (id, k) VALUES
+                (1, 10), (2, 30), (3, NULL), (-1, 20), (-2, 30), (-3, NULL);
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(upsert.IsSuccess(), upsert.GetIssues().ToString());
+
+        const TVector<std::pair<TString, TString>> cases = {
+            // Star expansion coalesces equal-named join keys. Preserve both
+            // unmatched sides, a matched key, and the two unmatched NULLs.
+            {R"(
+                SELECT * FROM (SELECT k FROM `/Root/t` WHERE id > 0) AS l
+                FULL JOIN (SELECT k FROM `/Root/t` WHERE id < 0) AS r ON l.k = r.k ORDER BY k;
+            )", R"([[#];[#];[[10]];[[20]];[[30]]])"},
+            {R"(
+                SELECT k FROM (
+                    SELECT * FROM (SELECT k FROM `/Root/t` WHERE id > 0) AS l
+                    FULL JOIN (SELECT k FROM `/Root/t` WHERE id < 0) AS r ON l.k = r.k
+                ) AS q WHERE k = 20;
+            )", R"([[[20]]])"},
+            {R"(
+                SELECT * FROM (SELECT k FROM `/Root/t` WHERE id > 0) AS l
+                FULL JOIN (SELECT k FROM `/Root/t` WHERE id < 0) AS r ON l.k = r.k
+                FULL JOIN (SELECT k + 20 AS k FROM `/Root/t` WHERE id = -1) AS s ON r.k = s.k ORDER BY k;
+            )", R"([[#];[#];[[10]];[[20]];[[30]];[[40]]])"},
+            {R"(
+                SELECT * FROM (SELECT k FROM `/Root/t` WHERE id > 10) AS l
+                FULL JOIN (SELECT k FROM `/Root/t` WHERE id < 0) AS r ON l.k = r.k ORDER BY k;
+            )", R"([[#];[[20]];[[30]]])"},
+            {R"(
+                SELECT * FROM (SELECT k FROM `/Root/t` WHERE id > 0) AS l
+                FULL JOIN (SELECT k FROM `/Root/t` WHERE id < -10) AS r ON l.k = r.k ORDER BY k;
+            )", R"([[#];[[10]];[[30]]])"},
+            // Other join kinds still expand star fields that are direct Members.
+            {R"(
+                SELECT * FROM (SELECT k FROM `/Root/t` WHERE id > 0) AS l
+                LEFT JOIN (SELECT k FROM `/Root/t` WHERE id < 0) AS r ON l.k = r.k ORDER BY k;
+            )", R"([[#];[[10]];[[30]]])"},
+            {R"(
+                SELECT * FROM (SELECT k FROM `/Root/t` WHERE id > 0) AS l
+                RIGHT JOIN (SELECT k FROM `/Root/t` WHERE id < 0) AS r ON l.k = r.k ORDER BY k;
+            )", R"([[#];[[20]];[[30]]])"},
+            {R"(
+                SELECT * FROM (SELECT k FROM `/Root/t` WHERE id > 0) AS l
+                INNER JOIN (SELECT k FROM `/Root/t` WHERE id < 0) AS r ON l.k = r.k ORDER BY k;
+            )", R"([[[30]]])"},
+        };
+
+        auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        for (const auto& [query, expected] : cases) {
+            const TString sql = "PRAGMA YqlSelect = 'force';\n" + query;
+            auto result = querySession.ExecuteQuery(sql, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), expected, query);
+
+            auto dataResult = tableSession.ExecuteDataQuery(sql, TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(dataResult.IsSuccess(), query << ": " << dataResult.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(dataResult.GetResultSet(0)), expected, query);
+        }
+    }
+
     Y_UNIT_TEST_QUAD(FullJoinFilters, UseBlockHashJoin, InlineJoinFilters) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
@@ -1077,6 +1153,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         tableService->SetEnableFallbackToYqlOptimizer(false);
         tableService->SetAllowOlapDataQuery(true);
         tableService->SetUseBlockHashJoin(true);
+        tableService->SetUseScalarHashJoinFallback(true);
         TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
 
         auto db = kikimr.GetTableClient();
@@ -1104,12 +1181,12 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             UNIT_ASSERT_C(upsert.IsSuccess(), upsert.GetIssues().ToString());
         }
 
-        const auto check = [&](TStringBuf select, TStringBuf joinCore, TStringBuf expected, bool useBlockHashJoin = true) {
+        const auto check = [&](TStringBuf select, TStringBuf joinCore, TStringBuf expected, TStringBuf pragma = {}) {
             const TString query = TStringBuilder() << R"(
                 PRAGMA YqlSelect = 'force';
                 PRAGMA ydb.HashJoinMode = 'grace';
                 PRAGMA ydb.CostBasedOptimizationLevel = '0';
-                PRAGMA ydb.UseBlockHashJoin = ')" << (useBlockHashJoin ? "true" : "false") << R"(';
+            )" << pragma << R"(
                 $left = SELECT id, AsList(id) AS items, IF(id = 1, NULL, AsList(id)) AS nullable_items FROM `/Root/t1`;
                 $right = SELECT id, AsList(id) AS items, IF(id = 4, NULL, AsList(id)) AS nullable_items FROM `/Root/t2`;
             )" << select << " ORDER BY lid;";
@@ -1135,7 +1212,8 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             "BlockHashJoinCore", R"([[2;2];[3;3]])");
         const TStringBuf listKeyJoin = "SELECT l.id AS lid, r.id AS rid FROM $left AS l JOIN $right AS r ON l.items = r.items";
         check(listKeyJoin, "ScalarHashJoinCore", R"([[2;2];[3;3]])");
-        check(listKeyJoin, "GraceJoinCore", R"([[2;2];[3;3]])", false);
+        check(listKeyJoin, "GraceJoinCore", R"([[2;2];[3;3]])", "PRAGMA ydb.UseScalarHashJoinFallback = 'false';");
+        check(listKeyJoin, "GraceJoinCore", R"([[2;2];[3;3]])", "PRAGMA ydb.UseBlockHashJoin = 'false';");
         check("SELECT l.id AS lid, r.items AS payload FROM $left AS l JOIN $right AS r ON l.id = r.id",
             "ScalarHashJoinCore", R"([[2;[2]];[3;[3]]])");
         check("SELECT l.id AS lid, r.id AS rid FROM $left AS l LEFT JOIN $right AS r ON l.items = r.items AND l.id + r.id > 4",

@@ -1177,7 +1177,7 @@ arrow::Status ExecScalarArrayOptImpl(arrow::compute::KernelContext* kernelCtx,
         auto length = arr2.length;
         const auto val2Ptr = arr2.buffers[1]->data();
         const auto nullCount2 = arr2.GetNullCount();
-        const auto valid2 = (nullCount2 == 0) ? nullptr : arr2.GetValues<uint8_t>(0);
+        const auto valid2 = (nullCount2 == 0) ? nullptr : arr2.GetValues<uint8_t>(0, 0);
         auto resPtr = resArr.buffers[1]->mutable_data();
         auto resValid = res->array()->GetMutableValues<uint8_t>(0);
         func(reinterpret_cast<const T1*>(val1Ptr), nullptr, reinterpret_cast<const T2*>(val2Ptr), valid2, reinterpret_cast<TOut*>(resPtr), resValid, length, 0, arr2.offset);
@@ -1202,7 +1202,7 @@ arrow::Status ExecArrayScalarOptImpl(arrow::compute::KernelContext* kernelCtx,
         const auto val1Ptr = arr1.buffers[1]->data();
         auto length = arr1.length;
         const auto nullCount1 = arr1.GetNullCount();
-        const auto valid1 = (nullCount1 == 0) ? nullptr : arr1.GetValues<uint8_t>(0);
+        const auto valid1 = (nullCount1 == 0) ? nullptr : arr1.GetValues<uint8_t>(0, 0);
         const auto arg2tz = ExtractTz(tz2, arg2.scalar());
         const auto val2Ptr = GetPrimitiveScalarValuePtr(*arg2tz);
         auto resPtr = resArr.buffers[1]->mutable_data();
@@ -1228,10 +1228,10 @@ arrow::Status ExecArrayArrayOptImpl(arrow::compute::KernelContext* kernelCtx,
     auto length = arr1.length;
     const auto val1Ptr = arr1.buffers[1]->data();
     const auto nullCount1 = arr1.GetNullCount();
-    const auto valid1 = (nullCount1 == 0) ? nullptr : arr1.GetValues<uint8_t>(0);
+    const auto valid1 = (nullCount1 == 0) ? nullptr : arr1.GetValues<uint8_t>(0, 0);
     const auto val2Ptr = arr2.buffers[1]->data();
     const auto nullCount2 = arr2.GetNullCount();
-    const auto valid2 = (nullCount2 == 0) ? nullptr : arr2.GetValues<uint8_t>(0);
+    const auto valid2 = (nullCount2 == 0) ? nullptr : arr2.GetValues<uint8_t>(0, 0);
     auto& resArr = *CopyTzImpl(res->array(), propagateTz, arg1.array(), arg2.array(), kernelCtx->memory_pool(),
         outputSizeOf, outputTypeGetter());
     auto resPtr = resArr.buffers[1]->mutable_data();
@@ -1280,7 +1280,7 @@ inline arrow::Status ExecDecimalArrayScalarOptImpl(const arrow::compute::ExecBat
         const auto val1Ptr = arr1.buffers[1]->data();
         auto length = arr1.length;
         const auto nullCount1 = arr1.GetNullCount();
-        const auto valid1 = (nullCount1 == 0) ? nullptr : arr1.GetValues<uint8_t>(0);
+        const auto valid1 = (nullCount1 == 0) ? nullptr : arr1.GetValues<uint8_t>(0, 0);
         const auto val2Ptr = GetStringScalarValue(*arg2.scalar());
         auto resPtr = resArr.buffers[1]->mutable_data();
         auto resValid = res->array()->GetMutableValues<uint8_t>(0);
@@ -1304,7 +1304,7 @@ inline arrow::Status ExecDecimalScalarArrayOptImpl(const arrow::compute::ExecBat
         auto length = arr2.length;
         const auto val2Ptr = arr2.buffers[1]->data();
         const auto nullCount2 = arr2.GetNullCount();
-        const auto valid2 = (nullCount2 == 0) ? nullptr : arr2.GetValues<uint8_t>(0);
+        const auto valid2 = (nullCount2 == 0) ? nullptr : arr2.GetValues<uint8_t>(0, 0);
         auto resPtr = resArr.buffers[1]->mutable_data();
         auto resValid = res->array()->GetMutableValues<uint8_t>(0);
         func(reinterpret_cast<const NYql::NDecimal::TInt128*>(val1Ptr.data()), nullptr, reinterpret_cast<const NYql::NDecimal::TInt128*>(val2Ptr), valid2, reinterpret_cast<TOut*>(resPtr), resValid, length, 0, arr2.offset);

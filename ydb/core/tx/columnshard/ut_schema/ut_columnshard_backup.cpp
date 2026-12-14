@@ -119,7 +119,7 @@ Y_UNIT_TEST_SUITE(BackupWithRestart) {
         UNIT_ASSERT(checker());
     }
 
-    Y_UNIT_TEST_DUO(ProposeBackup, Reboot) {
+    Y_UNIT_TEST_COMBINATOR_2(ProposeBackup, Reboot, MoveOtherTable) {
         Aws::S3::S3Client s3Client = NTestUtils::MakeS3Client();
         NTestUtils::CreateBucket("test", s3Client);
 
@@ -135,6 +135,13 @@ Y_UNIT_TEST_SUITE(BackupWithRestart) {
         ui64 writeId = 1;
 
         TActorId sender = runtime.AllocateEdgeActor();
+        if (MoveOtherTable) {
+            NKikimrTxColumnShard::TSchemaTxBody createTable;
+            UNIT_ASSERT(createTable.ParseFromString(TTestSchema::CreateTableTxBody(3, true, schema, { schema[0], schema[1] })));
+            createTable.MutableSeqNo()->SetRound(2);
+            planStep = ProposeSchemaTx(runtime, sender, createTable.SerializeAsString(), ++txId);
+            PlanSchemaTx(runtime, sender, { planStep, txId });
+        }
 
         {
             std::vector<ui64> writeIds;
@@ -182,7 +189,22 @@ Y_UNIT_TEST_SUITE(BackupWithRestart) {
         }
 
         UNIT_ASSERT(csControllerGuard->GetFinishedExportsCount() == 1);
-        PlanTx(runtime, sender, NKikimrTxColumnShard::TX_KIND_BACKUP, NOlap::TSnapshot(planStep, txId), false, true);
+        const ui64 backupTxId = txId;
+        if (MoveOtherTable) {
+            TActorId moveSender = runtime.AllocateEdgeActor();
+            const ui64 otherMoveTxId = ++txId;
+            ForwardToTablet(
+                runtime, TTestTxConfig::TxTablet0, moveSender, new TEvColumnShard::TEvProposeTransaction(NKikimrTxColumnShard::TX_KIND_SCHEMA,
+                                                                   moveSender, otherMoveTxId, TTestSchema::MoveTableTxBody(3, 4, 1)));
+            auto moved = runtime.GrabEdgeEvent<TEvColumnShard::TEvProposeTransactionResult>(moveSender, TDuration::Seconds(5));
+            UNIT_ASSERT_C(moved, "MoveTable must not wait for another table's backup");
+            UNIT_ASSERT_VALUES_EQUAL(moved->Get()->Record.GetTxId(), otherMoveTxId);
+            UNIT_ASSERT_EQUAL(moved->Get()->Record.GetStatus(), NKikimrTxColumnShard::PREPARED);
+            const ui64 otherMoveStep = Max(moved->Get()->Record.GetMinStep(), planStep.Val() + 1);
+            PlanSchemaTx(runtime, moveSender, { otherMoveStep, otherMoveTxId });
+            planStep = TPlanStep{ otherMoveStep + 1 };
+        }
+        PlanTx(runtime, sender, NKikimrTxColumnShard::TX_KIND_BACKUP, NOlap::TSnapshot(planStep, backupTxId), false, true);
 
         if (Reboot) {
             RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);

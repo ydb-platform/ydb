@@ -63,9 +63,6 @@ namespace NTable {
         {
             Y_ENSURE(!(conf.WriteFlatIndex && conf.WriteBTreeIndexV2),
                      "V2 b-tree index replaces the flat index, can't write both");
-            Y_ENSURE(conf.Layout.SeparateDescriptorCollection
-                    || (conf.Layout.KeyIndexInDescriptor && conf.Layout.GroupIndexesInDescriptor),
-                "Indexes out of the descriptor require a separate descriptor page collection");
             for (ui32 group : xrange(conf.Groups.size())) {
                 Groups.emplace_back(scheme, conf, tags, NPage::TGroupId(group), Slots);
                 Histories.emplace_back(scheme, conf, tags, NPage::TGroupId(group, true), Slots);
@@ -697,6 +694,7 @@ namespace NTable {
         TString MakeMetaBlob(bool last) const
         {
             NProto::TRoot proto;
+            const auto& layout = Slots.GetLayout();
 
             proto.SetEpoch(Epoch.ToProto());
 
@@ -721,11 +719,15 @@ namespace NTable {
                 if (Current.RowLocks)
                     head = Max(head, ui32(29) /* Persistent row locks present */);
 
-                if (Slots.GetLayout().SeparateDescriptorCollection)
+                if (layout.SeparateDescriptorCollection)
                     head = Max(head, ui32(31) /* Separate descriptor page collection */);
 
                 if (Current.ZstdCompressed)
                     head = Max(head, ui32(32) /* ZSTD compressed data pages */);
+
+                if (layout.SeparateDescriptorCollection && Groups.size() > 1
+                        && !layout.GroupIndexesInDescriptor && !layout.LegacyGroupIndexPlacement)
+                    head = Max(head, NTable::SharedGroupIndexCollectionEvolution);
 
                 abi->SetTail(head);
                 abi->SetHead(ui32(NTable::ECompatibility::Edge));
@@ -769,11 +771,13 @@ namespace NTable {
                 for (TPageId page : Current.FlatHistoricIndexes) {
                     lay->AddHistoricIndexes(page);
                 }
-                if (const auto& layout = Slots.GetLayout(); layout.SeparateDescriptorCollection) {
+                if (layout.SeparateDescriptorCollection)
                     lay->SetSeparateDescriptorCollection(true);
+                // Ordinary parts with both indexes in the leader's collection keep the original wire format.
+                if (layout.SeparateDescriptorCollection || layout.KeyIndexInDescriptor)
                     lay->SetKeyIndexInDescriptor(layout.KeyIndexInDescriptor);
+                if (layout.SeparateDescriptorCollection || layout.GroupIndexesInDescriptor)
                     lay->SetGroupIndexesInDescriptor(layout.GroupIndexesInDescriptor);
-                }
 
                 if (WriteBTreeIndex) {
                     lay->SetBTreeIndexesFormatVersion(NPage::TBtreeIndexNode::FormatVersion);

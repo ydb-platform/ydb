@@ -58,12 +58,18 @@ TMinMax TMinMax::Compute(std::shared_ptr<arrow::ChunkedArray> arr) {
 
 using TSizeType = ui32;
 constexpr char NullTMinMaxFlag = '0';
+// Older binaries stored this single byte as the index payload when the indexed column was absent from the data
+// being indexed (TIndexByColumns::DoBuildIndexOptional). Such a column holds no values, i.e. the min/max is null.
+constexpr char LegacyAbsentColumnFlag = '\0';
 
 TMinMax TMinMax::FromBinaryString(std::string_view data, const std::shared_ptr<arrow::DataType>& fieldType) {
     YDB_LOG_VERIFY(!data.empty(),
         {"details", "empty binary minmax payload"});
     if (data[0] == NullTMinMaxFlag) {
         YDB_LOG_VERIFY(data.size() == 1);
+        return MakeNull(fieldType);
+    }
+    if (data.size() == 1 && data[0] == LegacyAbsentColumnFlag) {
         return MakeNull(fieldType);
     }
     std::vector<std::shared_ptr<arrow::Scalar>> fields;

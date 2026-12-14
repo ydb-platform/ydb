@@ -395,6 +395,13 @@ public:
                 if (input.GetTypeCase() == NKqpProto::TKqpPhyConnection::kSequencer) {
                     addTable(input.GetSequencer().GetTable());
                 }
+
+                if (input.HasVectorSearch()) {
+                    const auto& vectorSearch = input.GetVectorSearch();
+                    addTable(vectorSearch.GetTable());
+                    addTable(vectorSearch.GetLevelTable());
+                    addTable(vectorSearch.GetPostingTable());
+                }
             }
 
             for (const auto& source : stage.GetSources()) {

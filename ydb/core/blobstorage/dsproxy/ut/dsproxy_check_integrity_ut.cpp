@@ -35,13 +35,15 @@ struct TFixture {
     std::unique_ptr<TTestState> TestState;
     TBlobStorageGroupType GroupType;
 
-    explicit TFixture(TBlobStorageGroupType::EErasureSpecies erasure)
+    explicit TFixture(TBlobStorageGroupType::EErasureSpecies erasure,
+            const TVector<EMirror3dcFailRealmState>& realms = {}, std::optional<EMirror3dcGroupState> state = {})
         : Runtime(1, false)
         , GroupType(erasure)
     {
         Runtime.SetDispatchTimeout(TDuration::Seconds(5));
         SetupRuntime(Runtime);
-        Env.Configure(Runtime, GroupType, 0, 0, TBlobStorageGroupInfo::EEM_NONE);
+        Env.Configure(Runtime, GroupType, 0, 0, TBlobStorageGroupInfo::EEM_NONE,
+            DormantTimeoutDefaultControl, false, realms, state);
         TestState.reset(new TTestState(Runtime, Env.Info));
     }
 
@@ -406,6 +408,22 @@ Y_UNIT_TEST(DataCorruptionInconsistentParts) {
 ////////////////////////////////////////////////////////////////////////////////
 
 Y_UNIT_TEST_SUITE(TDSProxyCheckIntegrityMirror3dc) {
+
+Y_UNIT_TEST(TwoCopiesInTheIncludedRealmAreRecoverableInSoloInv2) {
+    using DC = NKikimrBlobStorage::TDataCenterState;
+    TFixture fx(TBlobStorageGroupType::ErasureMirror3dc, {DC::EXCLUDED, DC::INCLUDED, DC::EXCLUDED},
+        NKikimrBlobStorage::TGroupState::DC_SOLO_INV2);
+    const auto id = fx.MakeBlobId(300013);
+    for (ui32 slot = 0; slot < 6; ++slot) {
+        if (fx.Env.Info->GetVDiskInSubgroup(slot, id.Hash()).FailRealm == 1) {
+            fx.TestState->GetGroupMock().PutPartAtSlot(id, slot, slot % 3 + 1, fx.TestState->BlobData);
+        }
+    }
+    fx.SendCheckIntegrity(id);
+    fx.TestState->HandleVGetsWithMock(3);
+    TAutoPtr<IEventHandle> h;
+    AssertResultOk(fx.GrabResult(h), id, TEvCheckIntegrityResult::PS_BLOB_IS_RECOVERABLE, TEvCheckIntegrityResult::DS_OK);
+}
 
 Y_UNIT_TEST(PlacementOkOnePerRealm) {
     // One replica in each of the three realms -> num1 == 3 -> EBS_FULL.

@@ -177,6 +177,10 @@ public:
     }
 
 private:
+    void OnEmptyScan() override {
+        ProceedToScan();
+    }
+
     void ProceedToScan() override {
         Become(&TSessionsScan::StateScan);
         if (!MissingSchemaColumns.empty()) {
@@ -195,6 +199,9 @@ private:
             return;
         }
 
+        if (FinishIfEmpty()) {
+            return;
+        }
         if (AckReceived) {
             StartScan();
         }

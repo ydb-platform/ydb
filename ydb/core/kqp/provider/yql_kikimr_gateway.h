@@ -661,7 +661,10 @@ struct TColumnEncoding {
 using TColumnEncodingsList = TVector<TColumnEncoding>;
 
 struct TDefaultExpressionColumnInfo {
+    static constexpr ui32 CurrentExprTextVersion = 1;
+
     TString ExprText;
+    ui32 ExprTextVersion = CurrentExprTextVersion;
     TVector<TString> Dependencies;
     bool Stored = false;
     bool Writable = false;
@@ -759,6 +762,7 @@ struct TKikimrColumnMetadata {
             const auto& defaultExpression = message->GetDefaultFromExpression();
             DefaultExpression = TDefaultExpressionColumnInfo{};
             DefaultExpression->ExprText = defaultExpression.GetExprText();
+            DefaultExpression->ExprTextVersion = defaultExpression.GetExprTextVersion();
             DefaultExpression->Stored = defaultExpression.GetStored();
             DefaultExpression->Writable = defaultExpression.GetWritable();
             DefaultExpression->Dependencies.assign(defaultExpression.GetDependencies().begin(), defaultExpression.GetDependencies().end());
@@ -810,6 +814,7 @@ struct TKikimrColumnMetadata {
         if (DefaultExpression) {
             auto& defaultExpression = *message->MutableDefaultFromExpression();
             defaultExpression.SetExprText(DefaultExpression->ExprText);
+            defaultExpression.SetExprTextVersion(DefaultExpression->ExprTextVersion);
             defaultExpression.SetStored(DefaultExpression->Stored);
             defaultExpression.SetWritable(DefaultExpression->Writable);
             for (const auto& dep : DefaultExpression->Dependencies) {
@@ -1763,6 +1768,7 @@ public:
         TString QueryPlan;
         TIntrusivePtr<NActors::TProtoArenaHolder> ProtobufArenaPtr;
         TMaybe<ui16> SqlVersion;
+        std::optional<TString> PreCboSnapshot;
         google::protobuf::RepeatedPtrField<NKqpProto::TResultSetMeta> ResultSetsMeta;
         bool NeedToSplit = false;
         bool AllowCache = true;

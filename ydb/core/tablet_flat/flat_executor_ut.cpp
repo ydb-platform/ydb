@@ -444,7 +444,7 @@ protected:
     NFlatExecutorSetup::IExecutor* Executor = nullptr;
 };
 
-class TTestFlatTablet : public TActor<TTestFlatTablet>, public TTabletExecutedFlat {
+class TTestFlatTablet : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TTestFlatTablet>>, public TTabletExecutedFlat {
 public:
     static constexpr ui64 ScanCookie = 123;
 
@@ -564,7 +564,7 @@ private:
 
 public:
     TTestFlatTablet(const TActorId &sender, const TActorId &tablet, TTabletStorageInfo *info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, nullptr)
         , Scan(nullptr)
         , ScanTaskId(0)
@@ -11373,7 +11373,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Tiering) {
                 .AddColumn(TableId, "key", KeyColumnId, NScheme::TUint64::TypeId, false, false)
                 .AddColumn(TableId, "created_at", TimeColumnId, NScheme::NTypeIds::Timestamp, false, false)
                 .AddColumnToKey(TableId, KeyColumnId)
-                .AddFamily(TableId, ColdTierId, NTable::TScheme::DefaultRoom)
+                .AddFamily(TableId, ColdTierId, NTable::TScheme::DefaultRoom, /*isNamedTier=*/true)
                 .SetFamilyCompression(TableId, ColdTierId, NTable::NPage::ECodec::LZ4)
                 .SetFamilyIndexPlacement(TableId, ColdTierId, false, false)
                 .SetCompactionPolicy(TableId, *policy)
@@ -11394,6 +11394,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Tiering) {
             UNIT_ASSERT(table);
             const auto* tier = table->Families.FindPtr(ColdTierId);
             UNIT_ASSERT(tier);
+            UNIT_ASSERT(tier->IsNamedTier);
             UNIT_ASSERT(tier->Room == NTable::TScheme::DefaultRoom);
             UNIT_ASSERT(tier->Codec == NTable::NPage::ECodec::LZ4);
             UNIT_ASSERT(!tier->KeyIndexInDescriptor);

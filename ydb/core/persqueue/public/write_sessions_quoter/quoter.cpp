@@ -6,6 +6,7 @@
 
 #include <library/cpp/containers/absl/flat_hash_map.h>
 #include <ydb/core/base/appdata_fwd.h>
+#include <ydb/core/base/feature_flags.h>
 #include <ydb/core/persqueue/common/logging.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/events.h>
@@ -88,6 +89,17 @@ void TWriteSessionsQuoter::Bootstrap(const TActorContext&) {
 void TWriteSessionsQuoter::Handle(TEvents::TEvWakeup::TPtr&, const TActorContext& ctx) {
     WakeupScheduled = false;
     const auto now = ctx.Now();
+    if (!AppData(ctx)->FeatureFlags.GetEnableTopicWriteSessionsInitQuoting()) {
+        for (const auto& [_, pending] : Pending) {
+            for (const auto& item : pending) {
+                ctx.Send(item.ActorId, new TEvWriteSessionsQuoter::TEvQuotaAcquired(now - item.StartPending));
+            }
+        }
+        Pending.clear();
+        PendingIndex.clear();
+        return;
+    }
+
     for (auto pending = Pending.begin(); pending != Pending.end();) {
         // ProcessPending can erase the current queue once it is drained.
         const auto current = pending++;

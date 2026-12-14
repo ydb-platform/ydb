@@ -232,7 +232,14 @@ public:
     bool MatchesFilter(const TNodeFilter& filter, TTabletDebugState* debugState = nullptr, bool checkPile = true) const;
     bool IsAllowedToRunTablet(TTabletDebugState* debugState = nullptr) const;
     bool IsAllowedToRunTablet(const TTabletInfo& tablet, TTabletDebugState* debugState = nullptr) const;
-    bool IsAbleToRunTablet(const TTabletInfo& tablet, TTabletDebugState* debugState = nullptr) const;
+
+    enum class ETabletFit {
+        Rejected,
+        Fits,
+        FitsAboveMoveThreshold,
+    };
+
+    ETabletFit GetTabletFit(const TTabletInfo& tablet, TTabletDebugState* debugState = nullptr) const;
     i32 GetPriorityForTablet(const TTabletInfo& tablet, TDataCenterPriority& dcPriority) const;
     ui64 GetMaxTabletsScheduled() const;
     ui64 GetMaxCountForTabletType(TTabletTypes::EType tabletType) const;

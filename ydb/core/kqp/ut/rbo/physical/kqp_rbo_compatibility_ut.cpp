@@ -10,86 +10,90 @@ using namespace NYdb;
 
 Y_UNIT_TEST_SUITE(KqpRboCompatibility) {
     Y_UNIT_TEST_TWIN(SafeCastOptionalResults, PhysicalStagePeephole) {
-        NKikimrConfig::TAppConfig appConfig;
-        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
-        appConfig.MutableTableServiceConfig()->SetEnableNewRBOPhysicalStagePeephole(PhysicalStagePeephole);
-        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        for (bool compilerOptimizations : {false, true}) {
+            NKikimrConfig::TAppConfig appConfig;
+            appConfig.MutableTableServiceConfig()->SetEnableCompilerOptimizations(compilerOptimizations);
+            appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+            appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+            appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+            appConfig.MutableTableServiceConfig()->SetEnableNewRBOPhysicalStagePeephole(PhysicalStagePeephole);
+            TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
 
-        const auto params = TParamsBuilder()
-            .AddParam("$rows")
-                .BeginList()
-                    .AddListItem().BeginStruct()
-                        .AddMember("value").Decimal(TDecimalValue("42", 7, 0))
-                        .AddMember("number").Int32(42)
-                        .AddMember("text").String("42")
-                        .AddMember("nullable").OptionalInt32(42)
-                    .EndStruct()
-                    .AddListItem().BeginStruct()
-                        .AddMember("value").Decimal(TDecimalValue("42", 7, 0))
-                        .AddMember("number").Int32(-7)
-                        .AddMember("text").String("invalid")
-                        .AddMember("nullable").OptionalInt32(std::nullopt)
-                    .EndStruct()
-                .EndList()
-            .Build()
-            .Build();
-        const auto result = kikimr.GetQueryClient().ExecuteQuery(R"(
-            DECLARE $rows AS List<Struct<value:Decimal(7,0),number:Int32,text:String,nullable:Int32?>>;
-            SELECT
-                CAST(value AS Decimal(7,0)?) AS value,
-                CAST(number AS Decimal(7,0)?) AS numeric_decimal,
-                CAST(number AS String?) AS numeric_string,
-                CAST(text AS Decimal(7,0)?) AS parsed_decimal,
-                CAST(value AS Decimal(7,0)??) AS nested_decimal,
-                CAST(nullable AS String??) AS nested_string
-            FROM AS_TABLE($rows) ORDER BY number DESC;
-        )", NQuery::TTxControl::NoTx(), params).GetValueSync();
-        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        const auto& resultSet = result.GetResultSet(0);
-        UNIT_ASSERT_VALUES_EQUAL(resultSet.RowsCount(), 2);
-        const TVector<TString> types = {"Decimal(7,0)?", "Decimal(7,0)?", "String?",
-            "Decimal(7,0)?", "Decimal(7,0)??", "String??"};
-        for (size_t column = 0; column < types.size(); ++column) {
-            UNIT_ASSERT_VALUES_EQUAL(resultSet.GetColumnsMeta()[column].Type.ToString(), types[column]);
-        }
-        TResultSetParser parser(resultSet);
-        for (const bool present : {true, false}) {
-            UNIT_ASSERT(parser.TryNextRow());
-            const auto value = parser.ColumnParser(0).GetOptionalDecimal();
-            UNIT_ASSERT(value);
-            UNIT_ASSERT_VALUES_EQUAL(value->ToString(), "42");
-            const auto numeric = parser.ColumnParser(1).GetOptionalDecimal();
-            UNIT_ASSERT(numeric);
-            UNIT_ASSERT_VALUES_EQUAL(numeric->ToString(), present ? "42" : "-7");
-            const auto text = parser.ColumnParser(2).GetOptionalString();
-            UNIT_ASSERT(text);
-            UNIT_ASSERT_VALUES_EQUAL(*text, present ? "42" : "-7");
-            const auto parsed = parser.ColumnParser(3).GetOptionalDecimal();
-            UNIT_ASSERT_VALUES_EQUAL(parsed.has_value(), present);
-            if (parsed) {
-                UNIT_ASSERT_VALUES_EQUAL(parsed->ToString(), "42");
+            const auto params = TParamsBuilder()
+                .AddParam("$rows")
+                    .BeginList()
+                        .AddListItem().BeginStruct()
+                            .AddMember("value").Decimal(TDecimalValue("42", 7, 0))
+                            .AddMember("number").Int32(42)
+                            .AddMember("text").String("42")
+                            .AddMember("nullable").OptionalInt32(42)
+                        .EndStruct()
+                        .AddListItem().BeginStruct()
+                            .AddMember("value").Decimal(TDecimalValue("42", 7, 0))
+                            .AddMember("number").Int32(-7)
+                            .AddMember("text").String("invalid")
+                            .AddMember("nullable").OptionalInt32(std::nullopt)
+                        .EndStruct()
+                    .EndList()
+                .Build()
+                .Build();
+            const auto result = kikimr.GetQueryClient().ExecuteQuery(R"(
+                DECLARE $rows AS List<Struct<value:Decimal(7,0),number:Int32,text:String,nullable:Int32?>>;
+                SELECT
+                    CAST(value AS Decimal(7,0)?) AS value,
+                    CAST(number AS Decimal(7,0)?) AS numeric_decimal,
+                    CAST(number AS String?) AS numeric_string,
+                    CAST(text AS Decimal(7,0)?) AS parsed_decimal,
+                    CAST(value AS Decimal(7,0)??) AS nested_decimal,
+                    CAST(nullable AS String??) AS nested_string
+                FROM AS_TABLE($rows) ORDER BY number DESC;
+            )", NQuery::TTxControl::NoTx(), params).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            const auto& resultSet = result.GetResultSet(0);
+            UNIT_ASSERT_VALUES_EQUAL(resultSet.RowsCount(), 2);
+            const TVector<TString> types = {"Decimal(7,0)?", "Decimal(7,0)?", "String?",
+                "Decimal(7,0)?", "Decimal(7,0)??", "String??"};
+            for (size_t column = 0; column < types.size(); ++column) {
+                UNIT_ASSERT_VALUES_EQUAL(resultSet.GetColumnsMeta()[column].Type.ToString(), types[column]);
             }
-            auto& nestedDecimal = parser.ColumnParser(4);
-            nestedDecimal.OpenOptional();
-            UNIT_ASSERT(!nestedDecimal.IsNull());
-            const auto decimal = nestedDecimal.GetOptionalDecimal();
-            UNIT_ASSERT(decimal);
-            UNIT_ASSERT_VALUES_EQUAL(decimal->ToString(), "42");
-            auto& nestedString = parser.ColumnParser(5);
-            nestedString.OpenOptional();
-            UNIT_ASSERT(!nestedString.IsNull());
-            const auto string = nestedString.GetOptionalString();
-            UNIT_ASSERT_VALUES_EQUAL(string.has_value(), present);
-            if (string) {
-                UNIT_ASSERT_VALUES_EQUAL(*string, "42");
+            TResultSetParser parser(resultSet);
+            for (const bool present : {true, false}) {
+                UNIT_ASSERT(parser.TryNextRow());
+                const auto value = parser.ColumnParser(0).GetOptionalDecimal();
+                UNIT_ASSERT(value);
+                UNIT_ASSERT_VALUES_EQUAL(value->ToString(), "42");
+                const auto numeric = parser.ColumnParser(1).GetOptionalDecimal();
+                UNIT_ASSERT(numeric);
+                UNIT_ASSERT_VALUES_EQUAL(numeric->ToString(), present ? "42" : "-7");
+                const auto text = parser.ColumnParser(2).GetOptionalString();
+                UNIT_ASSERT(text);
+                UNIT_ASSERT_VALUES_EQUAL(*text, present ? "42" : "-7");
+                const auto parsed = parser.ColumnParser(3).GetOptionalDecimal();
+                UNIT_ASSERT_VALUES_EQUAL(parsed.has_value(), present);
+                if (parsed) {
+                    UNIT_ASSERT_VALUES_EQUAL(parsed->ToString(), "42");
+                }
+                auto& nestedDecimal = parser.ColumnParser(4);
+                nestedDecimal.OpenOptional();
+                UNIT_ASSERT(!nestedDecimal.IsNull());
+                const auto decimal = nestedDecimal.GetOptionalDecimal();
+                UNIT_ASSERT(decimal);
+                UNIT_ASSERT_VALUES_EQUAL(decimal->ToString(), "42");
+                auto& nestedString = parser.ColumnParser(5);
+                nestedString.OpenOptional();
+                UNIT_ASSERT(!nestedString.IsNull());
+                const auto string = nestedString.GetOptionalString();
+                UNIT_ASSERT_VALUES_EQUAL(string.has_value(), present);
+                if (string) {
+                    UNIT_ASSERT_VALUES_EQUAL(*string, "42");
+                }
             }
         }
     }
 
-    Y_UNIT_TEST(ManyJoinsWithDecimalRanges) {
+    Y_UNIT_TEST_TWIN(ManyJoinsWithDecimalRanges, CompilerOptimizations) {
         NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableCompilerOptimizations(CompilerOptimizations);
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);

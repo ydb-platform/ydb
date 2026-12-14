@@ -20,7 +20,10 @@ namespace NKikimr {
             TBridgePileId BridgePileId; // essentially an index into TBridgeInfo::Piles array
             TString Name; // textual name as written in config, may be empty
             NKikimrBridge::EPileType Type = NKikimrBridge::REGULAR;
+            NKikimrBridge::TBackupPileConfig Backup = {};
             ui64 AddedGeneration = 0;
+            ui64 BackupDefinitionGeneration = 0;
+            ui64 BackupConfigRevision = 0;
             bool IsFreeSlot = false; // slot of pile registry not taken by any pile; such pile has no name and no nodes
             std::vector<ui32> StaticNodeIds; // a sorted set of static node ids belonging to this very pile
             NKikimrBridge::TClusterState::EPileState State = {}; // state of this pile
@@ -217,26 +220,35 @@ namespace NKikimr {
         // are not stored.
         void RemoveGroupPile(NKikimrBridge::TGroupState *state, TBridgePileId bridgePileId);
 
-        // Pile implied for nodes without pile name and groups without pile id by the pile registry implied by bridge
-        // config: single-pile cluster (this is the case of the cluster converted from non-bridged one) has them in its
-        // only pile, multi-pile one has no implicit pile.
-        inline std::optional<size_t> GetImplicitPileIndex(size_t numPiles) {
-            return numPiles == 1 ? std::make_optional<size_t>(0) : std::nullopt;
-        }
-
+        // Pile of nodes without pile name and of groups without pile id, as the pile registry defines it
+        // (ImplicitPileId); invalid pile id when there is none.
         inline TBridgePileId GetImplicitPileId(const TBridgeInfo *bridgeInfo) {
             return bridgeInfo && bridgeInfo->ImplicitPile ? bridgeInfo->ImplicitPile->BridgePileId : TBridgePileId();
         }
 
-        // Resolve pile index of a node by its (optional) pile name against the list of configured pile names; node
-        // without pile name gets the implicit pile. Returns nullopt when pile can't be resolved. Pile indices obtained
-        // this way match pile ids only while the pile registry is the one implied by bridge config; use it only when
-        // there is no storage config (and thus no registry) available yet.
+        // Resolve pile index of a node by its (optional) pile name against the list of configured pile names, for use
+        // only when there is no storage config (and thus no pile registry) available yet. Pile indices obtained this
+        // way match pile ids only while the registry is the one implied by bridge config. The implicit pile is known
+        // only to the registry, so node without pile name is resolved only in single-pile config (where the only pile
+        // is the implicit one); otherwise it is up to the caller what to do with such node.
         std::optional<size_t> ResolvePileIndex(const NKikimrConfig::TBridgeConfig& bridgeConfig,
             const std::optional<TString>& pileName);
 
-        // Pile registry implied by bridge config (initial one, and the one of the cluster bridged before the registry
-        // was introduced): piles get their ids in config order, the only pile (if there is a single one) is implicit.
+        // Resolve pile index of this node at its startup, before it gets the pile registry, as ResolvePileIndex does.
+        // Dynamic node without pile name belongs to the implicit pile, that is the original pile of the cluster
+        // converted from non-bridged one, if it still exists (NodeBroker refuses such node otherwise). With several
+        // piles configured, the local config doesn't tell which one it is, so the node takes the slot the original pile
+        // got at the conversion (the pile keeps it while it stays in the config) until the storage config comes.
+        // Static node without pile name has to be in single-pile config.
+        std::optional<size_t> ResolveStartupPileIndex(const NKikimrConfig::TBridgeConfig& bridgeConfig,
+            const std::optional<TString>& pileName, bool isDynamicNode);
+
+        // Piles in config order. The only pile of single-pile config is the implicit one (this is the case of the
+        // cluster converted from non-bridged one); multi-pile config implies no implicit pile. A legacy registry
+        // contains only this name mapping.
+        NKikimrBridge::TPileRegistry MakePileNameRegistry(const NKikimrConfig::TBridgeConfig& bridgeConfig);
+
+        // Initial registry including the configured pile types and backup profiles.
         NKikimrBridge::TPileRegistry MakeImpliedPileRegistry(const NKikimrConfig::TBridgeConfig& bridgeConfig);
 
         // Resolve pile id of a node by its (optional) pile name against pile registry; node without pile name gets

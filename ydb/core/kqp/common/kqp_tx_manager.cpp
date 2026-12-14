@@ -643,6 +643,9 @@ public:
     }
 
     bool IsVolatile() const override {
+        if (CachedIsVolatile.has_value()) {
+            return *CachedIsVolatile;
+        }
         return AllowVolatile
             && !HasOlapTable()
             && !IsSingleShard()
@@ -792,6 +795,7 @@ public:
 
         // IsVolatile() may count all participants. Their membership is fixed during prepare.
         const bool isVolatile = IsVolatile();
+        CachedIsVolatile = isVolatile;
         for (auto& [shardId, shardInfo] : ShardsInfo) {
             if (!ParticipatesInCommit(shardInfo)) {
                 // Phantom shard holds no reads/writes/locks and does not take
@@ -997,6 +1001,7 @@ public:
 private:
     bool CollectOnly = false;
     ETransactionState State = ETransactionState::COLLECTING;
+    std::optional<bool> CachedIsVolatile;
 
     struct TShardInfo {
         EShardState State = EShardState::PROCESSING;

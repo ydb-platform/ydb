@@ -502,8 +502,10 @@ private:
 
         TDisjointSets connectedComponents(joinCondById.size());
         for (const auto& edge: edges) {
+            const auto& left = Relation(edge.Left);
+            const auto& right = Relation(edge.Right);
             for (const auto& [lhs, rhs]: Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
-                if (IsEqualNullsKey(lhs, rhs)) {
+                if (IsEqualNullsKey(lhs, rhs) || !HaveSameKeyType(left, lhs, right, rhs)) {
                     continue;
                 }
                 connectedComponents.UnionSets(idByJoinCond[lhs], idByJoinCond[rhs]);
@@ -566,6 +568,10 @@ private:
     }
 
 private:
+    const TRelOptimizerNode& Relation(const TNodeSet& side) const {
+        return static_cast<const TRelOptimizerNode&>(*Graph_.GetNodes()[GetLowestSetBit(side)].RelationOptimizerNode);
+    }
+
     TJoinHypergraph<TNodeSet>& Graph_;
 };
 

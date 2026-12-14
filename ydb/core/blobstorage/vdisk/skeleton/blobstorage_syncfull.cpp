@@ -177,6 +177,7 @@ namespace NKikimr {
                         return ERunStagesResult::Yield;
                     }
                     Y_VERIFY_S(pres & EmptyFlag, HullCtx->VCtx->VDiskLogPrefix);
+                    FullSnap->LogoBlobsSnap.Destroy();
                     LogoBlobFilter.BarriersEssence.Drop();
                     [[fallthrough]];
                 case NKikimrBlobStorage::Blocks:
@@ -188,6 +189,7 @@ namespace NKikimr {
                         return ERunStagesResult::Yield;
                     }
                     Y_VERIFY_S(pres & EmptyFlag, HullCtx->VCtx->VDiskLogPrefix);
+                    FullSnap->BlocksSnap.Destroy();
                     [[fallthrough]];
                 case NKikimrBlobStorage::Barriers:
                     Stage = NKikimrBlobStorage::Barriers;

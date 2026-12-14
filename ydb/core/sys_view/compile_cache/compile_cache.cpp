@@ -178,6 +178,10 @@ public:
     }
 
 private:
+    void OnEmptyScan() override {
+        ProceedToScan();
+    }
+
     void ProceedToScan() override {
         if (IsServerlessDatabase) {
             ReplyUnsupportedDatabase("serverless");
@@ -210,8 +214,8 @@ private:
             return;
         }
 
-        // if feature flag is not set -- return only for self node
-        if (!AppData()->FeatureFlags.GetEnableCompileCacheView()) {
+        // An empty scan only needs the local service's database eligibility check.
+        if (IsEmptyScan() || !AppData()->FeatureFlags.GetEnableCompileCacheView()) {
             PendingNodesInitialized = true;
             ui32 selfNodeId = SelfId().NodeId();
 
@@ -323,11 +327,6 @@ private:
     }
 
     void StartScan() {
-        if (IsEmptyRange) {
-            ReplyEmptyAndDie();
-            return;
-        }
-
         // Keep the node/tenant locality check separate from database type.
         if (TenantName != AppData()->TenantName) {
             ReplyErrorAndDie(Ydb::StatusIds::UNAVAILABLE, "Compile cache view is not available for this database");
@@ -352,6 +351,9 @@ private:
             auto kqpProxyId = NKqp::MakeKqpCompileServiceID(nodeId);
             auto req = std::make_unique<NKikimr::NKqp::TEvKqp::TEvListQueryCacheQueriesRequest>();
             req->Record.SetTenantName(TenantName);
+            if (IsEmptyScan()) {
+                req->Record.SetLimit(0);
+            }
             if (!ContinuationToken.empty()) {
                 req->Record.SetQueryIdStart(ContinuationToken);
                 req->Record.SetQueryIdStartInclusive(true);
@@ -566,7 +568,6 @@ private:
     TString ContinuationToken;
 
     bool PendingRequest = false;
-    bool IsEmptyRange = false;
     std::vector<ui32> MissingSchemaColumns;
     std::deque<ui32> PendingNodes;
     i64 FreeSpace = 0;

@@ -25,6 +25,21 @@ struct IStrategy {
     virtual void Proccess(NKikimrReplication::TReplicationConfig& config, const TString& owner) const = 0;
 };
 
+// Root kinds are not checked here: the source is another cluster, the controller checks them.
+bool QualifiesForSchemaSync(const NKikimrReplication::TReplicationConfig& config) {
+    using TConfig = NKikimrReplication::TReplicationConfig;
+    const auto& flags = AppData()->FeatureFlags;
+    const auto bootstrap = config.GetBootstrap();
+    return flags.GetEnableAsyncReplicationSchemaSync()
+        && flags.GetEnableAsyncReplicationSchemaChanges()
+        && config.GetConsistencySettings().HasRow()
+        && config.GetInitialScan()
+        && (bootstrap == TConfig::BOOTSTRAP_MODE_UNSPECIFIED || bootstrap == TConfig::BOOTSTRAP_MODE_SCAN)
+        && !config.GetSrcConnectionParams().GetEndpoint().empty()
+        && config.HasSpecific()
+        && config.GetSpecific().TargetsSize() > 0;
+}
+
 struct TReplicationStrategy : public IStrategy {
     TPathElement::EPathType GetPathType() const override {
         return TPathElement::EPathType::EPathTypeReplication;
@@ -546,6 +561,17 @@ public:
             desc.MutableConfig()->ClearInitialScan();
         } else if (!desc.GetConfig().HasInitialScan()) {
             desc.MutableConfig()->SetInitialScan(AppData()->ReplicationConfig.GetInitialScan());
+        }
+        if (QualifiesForSchemaSync(desc.GetConfig())) {
+            auto& schemaSync = *desc.MutableConfig()->MutableSchemaSync();
+            schemaSync.SetEnabled(true);
+            if (AppData()->FeatureFlags.GetEnableTopicReplication()) {
+                schemaSync.SetFollowTopics(true);
+            } else {
+                schemaSync.ClearFollowTopics();
+            }
+        } else {
+            desc.MutableConfig()->ClearSchemaSync();
         }
         // A switchover has nothing to wait for: its destination tables already hold the data.
         const bool startsWorking = desc.GetConfig().GetInitialScan()

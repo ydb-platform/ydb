@@ -11,6 +11,7 @@ ELSE()
 ENDIF()
 
 PEERDIR(
+    ydb/core/blobstorage/pdisk/metadata
     ydb/core/testlib/default
     ydb/core/util/actorsys_test
 )

@@ -1,5 +1,3 @@
-NO_BUILD_IF(SANITIZER_TYPE)
-
 G_BENCHMARK()
 
 SRCS(
@@ -9,5 +7,7 @@ SRCS(
 PEERDIR(
     yql/essentials/utils/json
 )
+
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
 
 END()

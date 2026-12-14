@@ -1,10 +1,12 @@
 #include "config.h"
 #include "group_geometry_info.h"
 
+#include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/nameservice.h>
 #include <ydb/core/blobstorage/base/data_center_states.h>
 #include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_state.h>
+#include <ydb/core/protos/blob_depot_config.pb.h>
 
 #include <array>
 #include <algorithm>
@@ -23,6 +25,12 @@ namespace NKikimr::NBsController {
             // Once the realm has an unknown or conflicting location, keep its name empty.
             realm->SetDataCenter("");
         }
+    }
+
+    bool TBlobStorageController::TStoragePoolInfo::ProvidesBackupChannels(const TBridgeInfo::TPile& pile) const {
+        return std::ranges::any_of(pile.Backup.GetChannelProfiles(), [&](const auto& profile) {
+            return profile.GetStoragePoolName() == Name;
+        });
     }
 
     TBlobStorageController::TStoragePoolInfo TBlobStorageController::ResolveStoragePoolForPile(
@@ -110,6 +118,14 @@ namespace NKikimr::NBsController {
         return std::nullopt;
     }
 
+    void TBlobStorageController::TConfigState::CheckStoragePoolName(const TString& name, bool forBackupPile) const {
+        for (const auto& [id, pool] : StoragePools.Get()) {
+            if (pool.Name == name && (forBackupPile || pool.BackupPileName)) {
+                throw TExError() << "a backup infrastructure pool requires a unique storage pool name: " << name;
+            }
+        }
+    }
+
     void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TDefineStoragePool& cmd, TStatus& status) {
         TBoxId boxId = cmd.GetBoxId();
         if (!cmd.HasBoxId()) {
@@ -163,14 +179,27 @@ namespace NKikimr::NBsController {
         // made ordinary ones after that
         const bool rollingBack = Self.IsBeingRolledBack();
         const bool defaultBridgeMode = BridgeInfo && !BridgeInfo->IsImplicit && !rollingBack;
+        TMaybe<TString> backupPileName = existing ? current->second.BackupPileName : Nothing();
+        if (cmd.HasBackupPileName()) {
+            if (existing && (!backupPileName || *backupPileName != cmd.GetBackupPileName())) {
+                throw TExError() << "a storage pool's backup pile ownership cannot be changed";
+            }
+            backupPileName = cmd.GetBackupPileName();
+        }
         const bool bridgeMode = existing ? current->second.BridgeMode
-            : cmd.HasBridgeMode() ? cmd.GetBridgeMode() : defaultBridgeMode;
+            : cmd.HasBridgeMode() ? cmd.GetBridgeMode() : defaultBridgeMode && !backupPileName;
         if (existing && cmd.HasBridgeMode() && cmd.GetBridgeMode() != bridgeMode) {
             throw TExError() << "can't change storage pool BridgeMode";
         } else if (!existing && bridgeMode && rollingBack) {
             throw TExError() << "new storage pool can't be a bridged one while the cluster is being rolled back";
         }
-        if (!existing && bridgeMode != defaultBridgeMode) {
+        if (backupPileName && bridgeMode) {
+            throw TExError() << "backup infrastructure requires an ordinary pool";
+        }
+        if (existing && backupPileName && current->second.Name != cmd.GetName()) {
+            throw TExError() << "a dedicated backup storage pool cannot be renamed";
+        }
+        if (!existing && !backupPileName && bridgeMode != defaultBridgeMode) {
             const auto& details = Self.StorageConfig
                 ? Self.StorageConfig->GetClusterStateDetails()
                 : NKikimrBridge::TClusterStateDetails::default_instance();
@@ -193,6 +222,13 @@ namespace NKikimr::NBsController {
 
         // Resolve the default only at creation; updates preserve the stored mode.
         storagePool.BridgeMode = bridgeMode;
+        storagePool.BackupPileName = backupPileName;
+        if (backupPileName && !storagePool.GetBackupPile(BridgeInfo.get())) {
+            throw TExError() << "unknown backup pile " << *backupPileName;
+        }
+        if (!existing || current->second.Name != storagePool.Name) {
+            CheckStoragePoolName(storagePool.Name, backupPileName.Defined());
+        }
 
         if (cmd.HasGeometry()) {
             storagePool.SetGroupGeometry(cmd.GetGeometry());
@@ -230,7 +266,13 @@ namespace NKikimr::NBsController {
         }
 
         for (const auto &item : cmd.GetPDiskFilter()) {
-            storagePool.PDiskFilters.insert(TStoragePoolInfo::TPDiskFilter::Parse(boxId, storagePoolId, item));
+            auto filter = TStoragePoolInfo::TPDiskFilter::Parse(boxId, storagePoolId, item);
+            if (backupPileName && filter.RequiredLocation) {
+                if (const auto pile = filter.RequiredLocation->GetBridgePileName(); pile && *pile != *backupPileName) {
+                    throw TExError() << "PDisk location selects a different pile than BackupPileName";
+                }
+            }
+            storagePool.PDiskFilters.insert(std::move(filter));
         }
 
         if (cmd.HasExistingGroups()) {
@@ -251,7 +293,7 @@ namespace NKikimr::NBsController {
             const TGroupInfo *group = Groups.Find(it->second);
             Y_ABORT_UNLESS(group);
             // inline pile keeps its own VDisks, so it must match the pool geometry like any physical group
-            if (group->BridgeGroupInfo && !group->IsInlinePile()) {
+            if ((group->BridgeGroupInfo && !group->IsInlinePile()) || group->IsBackupPileMember()) {
                 continue;
             }
             const auto [erasure, inserted] = erasures.try_emplace(group->BridgePileId);
@@ -278,7 +320,9 @@ namespace NKikimr::NBsController {
             }
             // retain some fields; TStoragePoolSettings are changed by UpdateStoragePoolSettings only
             storagePool.VDiskHeapAllocatorNumLeadingDisks = cur.VDiskHeapAllocatorNumLeadingDisks;
+            storagePool.VDiskFreshLogoBlobBTreeNumLeadingDisks = cur.VDiskFreshLogoBlobBTreeNumLeadingDisks;
             storagePool.TargetInvariant = cur.TargetInvariant;
+            storagePool.MinHugeBlobSizeInBytes = cur.MinHugeBlobSizeInBytes;
             cur = std::move(storagePool); // update existing storage pool
         }
         Fit.PoolsAndGroups.emplace(id, std::nullopt);
@@ -349,6 +393,13 @@ namespace NKikimr::NBsController {
             groups.push_back(it->second);
         }
 
+        if (const auto* pile = it->second.GetBackupPile(BridgeInfo.get());
+                pile && pile->State != NKikimrBridge::TClusterState::INACTIVE) {
+            if (!groups.empty() || it->second.ProvidesBackupChannels(*pile)) {
+                throw TExError() << "backup infrastructure pool is still in use by pile " << pile->Name;
+            }
+        }
+
         // parts of bridged groups go along with their bridge proxy groups
         DeleteGroupsWithBridgeParts(groups, [](TGroupId groupId) {
             throw TExError() << "GroupId# " << groupId << " not found";
@@ -384,6 +435,15 @@ namespace NKikimr::NBsController {
         }
         settings.MergeFrom(cmd.GetSettings());
 
+        if (const ui32 size = cmd.GetSettings().GetMinHugeBlobSizeInBytes()) {
+            if (size > MaxVMultiPutItemSize) {
+                throw TExError() << "MinHugeBlobSizeInBytes exceeds " << MaxVMultiPutItemSize;
+            }
+            if (!AppData()->FeatureFlags.GetEnablePerPoolHugeBlobSize()) {
+                throw TExError() << "EnablePerPoolHugeBlobSize is disabled";
+            }
+        }
+
         using NKikimrBlobStorage::TGroupState;
         if (cmd.GetSettings().HasTargetInvariant()) {
             if (it->second.ErasureSpecies != TErasureType::ErasureMirror3dc || it->second.BridgeMode) {
@@ -400,14 +460,30 @@ namespace NKikimr::NBsController {
         const TMaybe<ui32> numLeadingDisks = settings.HasVDiskHeapAllocatorNumLeadingDisks()
             ? MakeMaybe(settings.GetVDiskHeapAllocatorNumLeadingDisks())
             : Nothing();
-        bool heapSettingChanged = numLeadingDisks != it->second.VDiskHeapAllocatorNumLeadingDisks;
-        if (targetInvariant != it->second.TargetInvariant || heapSettingChanged) {
+        const TMaybe<ui32> btreeLeadingDisks = settings.HasVDiskFreshLogoBlobBTreeNumLeadingDisks()
+            ? MakeMaybe(settings.GetVDiskFreshLogoBlobBTreeNumLeadingDisks())
+            : Nothing();
+        const bool overridesChanged = numLeadingDisks != it->second.VDiskHeapAllocatorNumLeadingDisks
+            || btreeLeadingDisks != it->second.VDiskFreshLogoBlobBTreeNumLeadingDisks;
+        TMaybe<ui32> minHugeBlobSize;
+        if (const ui32 size = settings.GetMinHugeBlobSizeInBytes()) {
+            minHugeBlobSize = size;
+        }
+        const bool hugeBlobSizeChanged = minHugeBlobSize != it->second.MinHugeBlobSizeInBytes;
+        if (targetInvariant != it->second.TargetInvariant || overridesChanged || hugeBlobSizeChanged) {
             TStoragePoolInfo& pool = StoragePools.Unshare().at(id);
             pool.TargetInvariant = targetInvariant;
             pool.VDiskHeapAllocatorNumLeadingDisks = numLeadingDisks;
+            pool.VDiskFreshLogoBlobBTreeNumLeadingDisks = btreeLeadingDisks;
+            pool.MinHugeBlobSizeInBytes = minHugeBlobSize;
         }
-        if (heapSettingChanged) {
-            HeapAllocatorNumLeadingDisksChanged.insert(id);
+        if (overridesChanged) {
+            VDiskOverridesChanged.insert(id);
+        }
+        if (hugeBlobSizeChanged) {
+            ForEachStoragePoolGroup(id, [&](const TGroupInfo& group) {
+                GroupContentChanged.insert(group.ID);
+            });
         }
     }
 
@@ -419,6 +495,8 @@ namespace NKikimr::NBsController {
             throw TExError() << "StoragePoolId# " << id << " not found";
         } else if (it->second.DDisk) {
             throw TExError() << "can't change BridgeMode of DDisk pool";
+        } else if (it->second.BackupPileName) {
+            throw TExError() << "backup infrastructure storage pools must be ordinary";
         }
         const ui64 nextGen = CheckGeneration(cmd, StoragePools.Get(), id);
 
@@ -471,6 +549,9 @@ namespace NKikimr::NBsController {
                     " made bridged";
             } else if (!group.IsBridgeConversionCandidate()) {
                 return; // virtual group has its data in other groups
+            } else if (group.NeedsMirror3dcRecoveryBeforeBridgeConversion()) {
+                throw TExError() << "GroupId# " << group.ID
+                    << " must return to NORMAL with all realms included before it can be made bridged";
             }
             std::optional<TBridgePileId> pileId;
             for (const TVSlotInfo *vslot : group.VDisksInGroup) {
@@ -478,6 +559,9 @@ namespace NKikimr::NBsController {
                 if (!pile) {
                     throw TExError() << "GroupId# " << group.ID << " has VDisk on NodeId# " << vslot->VSlotId.NodeId
                         << " which belongs to no pile";
+                } else if (pile->Type == NKikimrBridge::BACKUP) {
+                    throw TExError() << "GroupId# " << group.ID << " has physical VDisks in backup pile " << pile->Name
+                        << " and cannot become an inline bridge member";
                 } else if (pileId && *pileId != pile->BridgePileId) {
                     throw TExError() << "GroupId# " << group.ID << " resides in several piles, it can't be made"
                         " bridged";
@@ -605,6 +689,11 @@ namespace NKikimr::NBsController {
                     (pileId != authorityPileId && pile->State != NKikimrBridge::TClusterState::SYNCHRONIZED) ||
                     !NBridge::PileStateTraits(pile->State).RequiresDataQuorum) {
                 throw TExError() << "GroupId# " << group.ID << " part in pile " << pile->Name << " is not synchronized";
+            } else if (const auto* member = pile->Type == NKikimrBridge::BACKUP
+                    ? Groups.Find(TGroupId::FromValue(part->GetGroupId())) : nullptr;
+                    member && member->IsBackupPileMemberAwaitingConfig()) {
+                throw TExError() << "GroupId# " << group.ID << " backup member in " << pile->Name
+                    << " is waiting for BlobDepot configuration";
             } else if (pileId == authorityPileId && !state.GetAuthorityPileId()) {
                 return; // the only part of the group
             }
@@ -804,6 +893,9 @@ namespace NKikimr::NBsController {
         if (origin.DDisk || target.DDisk) {
             throw TExError() << "can't move groups between DDisk pools";
         }
+        if (origin.BackupPileName || target.BackupPileName) {
+            throw TExError() << "cannot move groups to or from backup infrastructure storage pools";
+        }
         if (origin.BridgeMode != target.BridgeMode) {
             throw TExError() << "can't move groups between pools with different BridgeMode";
         }
@@ -902,16 +994,33 @@ namespace NKikimr::NBsController {
             throw TExError() << "StoragePoolId# " << poolId << " not found";
         }
 
-        auto& storagePoolGroups = StoragePoolGroups.Unshare();
-
-        // create a list of groups to be resized
-        const auto& m = cmd.GetGroupId();
         TVector<TGroupId> groups;
-        std::transform(m.begin(), m.end(), std::back_inserter(groups), [](ui32 id) { return TGroupId::FromValue(id); });
-        if (groups.empty()) {
+        if (cmd.GroupIdSize() == 0) {
+            const auto& storagePoolGroups = StoragePoolGroups.Get();
             for (auto it = storagePoolGroups.lower_bound({poolId, Min<TGroupId>()});
                     it != storagePoolGroups.end() && it->first == poolId; ++it) {
                 groups.push_back(it->second);
+            }
+        } else {
+            // An explicitly selected bridge group or part is resized together with all its members.
+            THashSet<TGroupId> listed;
+            for (const ui32 id : cmd.GetGroupId()) {
+                const TGroupId groupId = TGroupId::FromValue(id);
+                const TGroupInfo *group = Groups.Find(groupId);
+                if (!group || group->StoragePoolId != poolId) {
+                    throw TExError() << "GroupId# " << groupId << " not found in StoragePoolId# " << poolId;
+                }
+
+                const TGroupInfo *proxy = FindBridgeProxyGroup(*group);
+                const TGroupInfo& root = proxy ? *proxy : *group;
+                if (listed.insert(root.ID).second) {
+                    groups.push_back(root.ID);
+                    for (const TGroupId partId : GetBridgeParts(root)) {
+                        if (listed.insert(partId).second) {
+                            groups.push_back(partId);
+                        }
+                    }
+                }
             }
         }
 
@@ -1330,8 +1439,8 @@ namespace NKikimr::NBsController {
                 throw TExGroupNotFound(definition.GetGroupId());
             }
             if (group->ErasureSpecies != TErasureType::ErasureMirror3dc
-                    || StoragePools.Get().at(group->StoragePoolId).BridgeMode || group->VDisksInGroup.empty()
-                    || group->Topology->GetTotalFailRealmsNum() != 3) {
+                    || group->VDisksInGroup.empty() || group->Topology->GetTotalFailRealmsNum() != 3
+                    || !Self.AllowsMirror3dcStateManagement(*group, StoragePools.Get().at(group->StoragePoolId))) {
                 throw TExError() << "GroupId# " << groupId << " is not an ordinary mirror-3-dc group";
             }
             if (definition.HasExpectedGroupGeneration() && definition.GetExpectedGroupGeneration() != group->Generation) {
@@ -1375,9 +1484,8 @@ namespace NKikimr::NBsController {
         }
         for (TGroupId groupId : groups) {
             const TGroupInfo* group = Groups.Find(groupId);
-            bool isBridge = StoragePools.Get().at(group->StoragePoolId).BridgeMode;
-            bool isVirtualGroup = group->VDisksInGroup.empty();
-            if (group->ErasureSpecies != TErasureType::ErasureMirror3dc || isBridge || isVirtualGroup) {
+            if (group->ErasureSpecies != TErasureType::ErasureMirror3dc || group->VDisksInGroup.empty()
+                    || !Self.AllowsMirror3dcStateManagement(*group, StoragePools.Get().at(group->StoragePoolId))) {
                 continue;
             }
             if (group->Topology->GetTotalFailRealmsNum() != 3) {
@@ -1449,7 +1557,11 @@ namespace NKikimr::NBsController {
         // a bridge proxy group goes along with its parts (Hive and Console know proxy groups only)
         std::vector<TGroupId> groups;
         for (const ui32 groupId : cmd.GetGroupIds()) {
-            groups.push_back(TGroupId::FromValue(groupId));
+            const auto id = TGroupId::FromValue(groupId);
+            if (const auto *group = Groups.Find(id); group && StoragePools.Get().at(group->StoragePoolId).BackupPileName) {
+                throw TExError() << "backup infrastructure groups are removed with their pile";
+            }
+            groups.push_back(id);
         }
         DeleteGroupsWithBridgeParts(groups, [](TGroupId groupId) {
             throw TExGroupNotFound(groupId.GetRawId());

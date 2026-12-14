@@ -7,6 +7,7 @@
 #include <ydb/core/kqp/provider/generated_columns/default_column.h>
 #include <ydb/core/kqp/provider/generated_columns/generated_column.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
+#include <ydb/core/kqp/provider/yql_kikimr_provider.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/core/scheme/scheme_type_registry.h>
@@ -34,26 +35,6 @@ constexpr char ValidationTimeout[] = "KQP column expression validation timed out
 
 using TValidationInput = NKikimrKqp::TColumnExpressionValidationInput;
 using TColumn = NKikimrSchemeOp::TColumnDescription;
-
-const TTypeAnnotationNode* MakeColumnType(const TColumn& column,
-    const NScheme::TTypeInfo& typeInfo, TExprContext& ctx)
-{
-    const TTypeAnnotationNode* type = nullptr;
-    switch (typeInfo.GetTypeId()) {
-        case NScheme::NTypeIds::Pg:
-            return ctx.MakeType<TPgExprType>(NPg::PgTypeIdFromTypeDesc(typeInfo.GetPgTypeDesc()));
-        case NScheme::NTypeIds::Decimal: {
-            const auto& decimal = typeInfo.GetDecimalType();
-            type = ctx.MakeType<TDataExprParamsType>(EDataSlot::Decimal,
-                ToString(decimal.GetPrecision()), ToString(decimal.GetScale()));
-            break;
-        }
-        default:
-            type = ctx.MakeType<TDataExprType>(NUdf::GetDataSlot(typeInfo.GetTypeId()));
-            break;
-    }
-    return column.GetNotNull() ? type : ctx.MakeType<TOptionalExprType>(type);
-}
 
 struct TExpressionToValidate {
     const TColumn& Column;
@@ -88,7 +69,7 @@ TString CollectRowColumnTypes(const TValidationInput& input, const TKikimrConfig
             return error;
         }
 
-        const auto* type = MakeColumnType(column, typeInfo, ctx);
+        const auto* type = MakeKikimrColumnType(typeInfo, column.GetNotNull(), ctx);
         if (input.GeneratedSize()) {
             result.Items.push_back(ctx.MakeType<TItemExprType>(name, type));
         }

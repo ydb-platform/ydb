@@ -687,27 +687,7 @@ namespace {
     }
 
     const TTypeAnnotationNode* GetColumnTypeFromMetadata(const TKikimrColumnMetadata& column, TExprContext& ctx) {
-        const TTypeAnnotationNode* type;
-        switch (column.TypeInfo.GetTypeId()) {
-            case NKikimr::NScheme::NTypeIds::Pg: {
-                type = ctx.MakeType<TPgExprType>(NKikimr::NPg::PgTypeIdFromTypeDesc(column.TypeInfo.GetPgTypeDesc()));
-                break;
-            }
-            case NKikimr::NScheme::NTypeIds::Decimal: {
-                const NKikimr::NScheme::TDecimalType& decimal = column.TypeInfo.GetDecimalType();
-                type = ctx.MakeType<TDataExprParamsType>(EDataSlot::Decimal, ToString(decimal.GetPrecision()), ToString(decimal.GetScale()));
-                if (!column.NotNull)
-                    type = ctx.MakeType<TOptionalExprType>(type);
-                break;
-            }
-            default: {
-                type = ctx.MakeType<TDataExprType>(NKikimr::NUdf::GetDataSlot(column.Type));
-                if (!column.NotNull)
-                    type = ctx.MakeType<TOptionalExprType>(type);
-                break;
-            }
-        }
-        return type;
+        return MakeKikimrColumnType(column.TypeInfo, column.NotNull, ctx, column.Type);
     }
 
     bool ShouldPreserveDefaultExpression(const TExprBase& expression) {

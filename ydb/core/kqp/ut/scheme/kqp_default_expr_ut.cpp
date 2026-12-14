@@ -7,6 +7,8 @@
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/compile_service/kqp_column_expression_validation.h>
+#include <ydb/core/kqp/provider/yql_kikimr_provider.h>
+#include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/datashard/datashard.h>
@@ -21,6 +23,7 @@
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/library/yql/dq/transform/yql_common_dq_transform.h>
+#include <yql/essentials/parser/pg_wrapper/interface/type_desc.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_backup.h>
@@ -1035,6 +1038,33 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             const auto response = validate();
             UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST, response->Get()->Record.DebugString());
             UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(response->Get()->Record.GetIssues()), issue);
+        }
+    }
+
+    Y_UNIT_TEST(ColumnExpressionValidationColumnTypeConversion) {
+        using namespace NYql;
+        TExprContext ctx;
+        const NScheme::TTypeInfo ordinary(NScheme::NTypeIds::Uint64);
+        const NScheme::TTypeInfo decimal(NScheme::TDecimalType(22, 9));
+        const auto* pgDescription = NKikimr::NPg::TypeDescFromPgTypeName("pgint4");
+        UNIT_ASSERT(pgDescription);
+        const NScheme::TTypeInfo pg(pgDescription);
+        const auto* pgType = ctx.MakeType<TPgExprType>(NKikimr::NPg::PgTypeIdFromTypeDesc(pgDescription));
+        for (bool notNull : {false, true}) {
+            const auto nullable = [&](const TTypeAnnotationNode* type) -> const TTypeAnnotationNode* {
+                return notNull ? type : ctx.MakeType<TOptionalExprType>(type);
+            };
+            UNIT_ASSERT(MakeKikimrColumnType(ordinary, notNull, ctx)
+                == nullable(ctx.MakeType<TDataExprType>(EDataSlot::Uint64)));
+            UNIT_ASSERT(MakeKikimrColumnType(ordinary, notNull, ctx, "Uint32")
+                == nullable(ctx.MakeType<TDataExprType>(EDataSlot::Uint32)));
+            UNIT_ASSERT_EXCEPTION(MakeKikimrColumnType(ordinary, notNull, ctx, ""), yexception);
+            // Deliberately invalid ordinary names exercise the special-type branches.
+            const auto* decimalType = nullable(ctx.MakeType<TDataExprParamsType>(EDataSlot::Decimal, "22", "9"));
+            UNIT_ASSERT(MakeKikimrColumnType(decimal, notNull, ctx) == decimalType);
+            UNIT_ASSERT(MakeKikimrColumnType(decimal, notNull, ctx, "") == decimalType);
+            UNIT_ASSERT(MakeKikimrColumnType(pg, notNull, ctx) == pgType);
+            UNIT_ASSERT(MakeKikimrColumnType(pg, notNull, ctx, "") == pgType);
         }
     }
 

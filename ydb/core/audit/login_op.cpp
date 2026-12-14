@@ -24,7 +24,7 @@ void LogLoginOperationResult(const TString& сomponentName, const TString& peerN
         detailed_status = Ydb::StatusIds::StatusCode_IsValid(status)
             ? Ydb::StatusIds::StatusCode_Name(status)
             : ToString(static_cast<int>(status));
-        if (errorDetails) {
+        if (errorDetails && errorDetails != reason) {
             if (!fullReason.empty()) {
                 fullReason += ": ";
             }

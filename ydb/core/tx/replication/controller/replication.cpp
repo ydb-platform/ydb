@@ -1,6 +1,7 @@
 #include "lag_provider.h"
 #include "private_events.h"
 #include "replication.h"
+#include "schema_sync.h"
 #include "schema_sync_reporter.h"
 #include "schema_poller.h"
 #include "resource_id_resolver.h"
@@ -9,7 +10,11 @@
 #include "target_table.h"
 #include "target_topic.h"
 #include "target_transfer.h"
+<<<<<<< HEAD
 #include "tenant_resolver.h"
+=======
+#include "topic_mirror.h"
+>>>>>>> 8ec987aef3f (feat: follow topics in async replication schema sync (#62653))
 #include "util.h"
 
 #include <ydb/core/base/appdata.h>
@@ -217,12 +222,19 @@ class TReplication::TImpl: public TLagProvider {
         }
         for (const auto& [_, object] : SchemaSync.Objects) {
             if (object.State == ESchemaObjectState::Active) {
-                request.Known.push_back({object.SrcPath, object.SrcIdentity});
+                request.Known.push_back({object.SrcPath, object.SrcIdentity, object.Kind});
             }
         }
         request.SourceDatabase = Config.GetSrcConnectionParams().GetDatabase();
         request.KnownVersion = SchemaSync.Version;
         request.WalkDue = IsWalkDue(now);
+        request.FollowTopics = Config.GetSchemaSync().GetFollowTopics();
+        request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
+            == NKikimrReplication::TConsistencySettings::kRow;
+        if (request.FollowTopics) {
+            // The consumer name does not affect the check.
+            request.TopicMirrorError = TTopicMirrorSettings(Config.GetSrcConnectionParams(), "/", "replication").Error;
+        }
 
         SchemaRoundRequested = false;
         SchemaPollerRevision = CredentialsRevision;
@@ -932,6 +944,7 @@ std::optional<TString> TReplication::ReleaseHeldTarget(ui64 id) {
 
 void TReplication::DisableSchemaSync() {
     Impl->Config.MutableSchemaSync()->SetEnabled(false);
+    Impl->Config.MutableSchemaSync()->ClearFollowTopics();
 }
 
 void TReplication::ReportSchemaSyncFallback(const TActorContext& ctx) {

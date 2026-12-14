@@ -2,6 +2,7 @@
 #include "public_events.h"
 #include "dst_alterer.h"
 #include "dst_remover.h"
+#include "mirror_reader_factory_ut.h"
 #include "stream_remover.h"
 #include "topic_mirror.h"
 
@@ -40,6 +41,7 @@ namespace NKikimr::NReplication::NController {
 namespace {
 using namespace NTestHelpers;
 
+<<<<<<< HEAD
 class TMirrorReaderFactory : public NPQ::TPersQueueMirrorReaderFactory {
     class TReadSession final: public NYdb::NTopic::IReadSession {
         using TEvent = NYdb::NTopic::TReadSessionEvent::TEvent;
@@ -128,6 +130,8 @@ private:
     NThreading::TPromise<void> Resumed;
 };
 
+=======
+>>>>>>> 8ec987aef3f (feat: follow topics in async replication schema sync (#62653))
 class TTopicMirroringFixture {
     static constexpr const char* Consumer = "application";
     static constexpr const char* SourceTopic = "/Root/src/topic";
@@ -664,12 +668,12 @@ private:
 
 class TConsumerRemovalFixture {
 public:
-    TConsumerRemovalFixture() {
+    explicit TConsumerRemovalFixture(const TString& identity = {}) {
         Runtime.Initialize(TAppPrepare().Unwrap());
         Parent = Runtime.AllocateEdgeActor();
         Proxy = Runtime.AllocateEdgeActor();
         Remover = Runtime.Register(CreateStreamRemover(Parent, Proxy, 1, 1,
-            TReplication::ETargetKind::Topic, "/Root/topic", "consumer"));
+            TReplication::ETargetKind::Topic, "/Root/topic", "consumer", identity));
         Runtime.EnableScheduleForActor(Remover);
         Runtime.GrabEdgeEvent<TEvPrivate::TEvRequestDropStream>(Parent);
         Runtime.Send(Remover, Parent, new TEvPrivate::TEvAllowDropStream());
@@ -704,6 +708,63 @@ public:
             Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
             UNIT_ASSERT(Runtime.GetCurrentTime() - start >= TDuration::Seconds(10));
         }
+    }
+
+    // Answers the describe that precedes a drop with the topic created by the given tx.
+    void DescribeTopic(ui64 txId) {
+        const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(Proxy);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(request->Get()->GetArgs()), "/Root/topic");
+        Ydb::Topic::DescribeTopicResult proto;
+        proto.mutable_self()->mutable_created_at()->set_tx_id(txId);
+        proto.mutable_self()->mutable_created_at()->set_plan_step(1);
+        Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+            NYdb::NTopic::TDescribeTopicResult(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(proto))));
+    }
+
+    // Answers the SchemeShard lookup of the topic path with the topic created by the given tx.
+    void DescribePath(ui64 txId) {
+        const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(Proxy);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(request->Get()->GetArgs()), "/Root/topic");
+        NYdb::NScheme::TSchemeEntry topic;
+        topic.Name = "topic";
+        topic.Type = NYdb::NScheme::ESchemeEntryType::Topic;
+        topic.CreatedAt.TxId = txId;
+        Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvDescribePathResponse(
+            NYdb::NScheme::TDescribePathResult(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), topic)));
+    }
+
+    void DenyDescribe() {
+        Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(Proxy);
+        Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+            NYdb::NTopic::TDescribeTopicResult(NYdb::TStatus(NYdb::EStatus::SCHEME_ERROR, {}), {})));
+    }
+
+    // Answers the listing that confirms a topic with the one created by the given tx.
+    void ListTopic(ui64 txId) {
+        const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvListDirectoryRequest>(Proxy);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(request->Get()->GetArgs()), "/Root");
+        NYdb::NScheme::TSchemeEntry parent;
+        parent.Type = NYdb::NScheme::ESchemeEntryType::SubDomain;
+        NYdb::NScheme::TSchemeEntry topic;
+        topic.Name = "topic";
+        topic.Type = NYdb::NScheme::ESchemeEntryType::Topic;
+        topic.CreatedAt.TxId = txId;
+        Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvListDirectoryResponse(
+            NYdb::NScheme::TListDirectoryResult(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), parent, {topic})));
+    }
+
+    void ExpectDrop() {
+        Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
+    }
+
+    void Deny() {
+        Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
+        Reply(NYdb::EStatus::UNAUTHORIZED);
+    }
+
+    void CheckFinished() {
+        const auto result = Runtime.GrabEdgeEvent<TEvPrivate::TEvDropStreamResult>(Parent);
+        UNIT_ASSERT(result->Get()->IsSuccess());
     }
 
     void FinishWithMissingConsumer() {
@@ -980,6 +1041,33 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.DenyAndWaitForRetry();
         test.CheckAmbiguousAbsence();
         test.FinishWithMissingConsumer();
+    }
+
+    // A replacement at the source path does not hold the consumer: a denied alter of it does not stall cleanup.
+    Y_UNIT_TEST(ConsumerCleanupSkipsReplacementTopic) {
+        TConsumerRemovalFixture test("20");
+        test.DescribeTopic(20);
+        test.Deny();
+        test.DescribeTopic(40);
+        test.DescribePath(40);
+        test.CheckFinished();
+    }
+
+    // A stale describe of the previous topic is not taken for the followed one being gone.
+    Y_UNIT_TEST(ConsumerCleanupConfirmsStaleDescribe) {
+        TConsumerRemovalFixture test("40");
+        test.DescribeTopic(20);
+        test.DescribePath(40);
+        test.ExpectDrop();
+        test.FinishWithMissingConsumer();
+    }
+
+    // A replacement this account cannot describe is told apart by the listing.
+    Y_UNIT_TEST(ConsumerCleanupListsWhenTopicCannotBeDescribed) {
+        TConsumerRemovalFixture test("20");
+        test.DenyDescribe();
+        test.ListTopic(40);
+        test.CheckFinished();
     }
 
     Y_UNIT_TEST(ConsumerCleanupCanBeCancelledAfterFailure) {

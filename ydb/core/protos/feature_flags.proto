@@ -549,4 +549,9 @@ message TFeatureFlags {
     optional bool EnableWorkloadManagerBackupRestore = 425 [default = true];
     optional bool DisableScriptExecutionApi = 426 [default = false];
     optional bool EnableRebuildGlobalSyncIndexes = 427 [default = false];
+    optional bool EnableFulltextRegex = 428 [default = false];
+    // When enabled, the spilling service does not create a missing spilling root recursively: the root must
+    // exist before the node starts, otherwise the node fails. Only the session directory is created inside it.
+    // When disabled, a missing root is created on Linux; on other platforms the root must always exist.
+    optional bool EnableStrictSpillingRoot = 429 [default = false, (RequireRestart) = true];
 }

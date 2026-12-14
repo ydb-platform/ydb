@@ -5,12 +5,15 @@
 #include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/msgbus_pq.pb.h>
+#include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/tx/datashard/change_record.h>
 #include <ydb/core/tx/datashard/change_record_cdc_serializer.h>
 #include <ydb/library/aclib/user_context.h>
 #include <ydb/library/testlib/helpers.h>
+#include <ydb/public/api/protos/ydb_issue_message.pb.h>
+#include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
 #include <contrib/libs/zstd/include/zstd.h>
 
@@ -31,6 +34,25 @@ namespace NKikimr::NReplication::NService {
 using TFamily = NKikimrReplication::TSchemaChange::TFamily;
 
 namespace {
+
+NJson::TJsonValue SerializeChecksumRecord(TChangeRecord::EKind kind, const google::protobuf::Message& body) {
+    auto record = NDataShard::TChangeRecordBuilder(kind).WithOrder(1).WithBody(body.SerializeAsString()).Build();
+    THolder<NDataShard::IChangeRecordSerializer> serializer(NDataShard::CreateChangeRecordSerializer({
+        .StreamFormat = NKikimrSchemeOp::ECdcStreamFormatJson,
+        .StreamMode = NKikimrSchemeOp::ECdcStreamModeUpdate,
+    }));
+
+    NKikimrClient::TPersQueuePartitionRequest::TCmdWrite command;
+    serializer->Serialize(command, *record);
+    UNIT_ASSERT_VALUES_EQUAL(command.HasSchemaChange(), kind == TChangeRecord::EKind::CdcChecksumCheckpoint);
+
+    NKikimrPQClient::TDataChunk chunk;
+    UNIT_ASSERT(chunk.ParseFromString(command.HasSchemaChange() ? command.GetSchemaChange().GetData() : command.GetData()));
+
+    NJson::TJsonValue json;
+    UNIT_ASSERT(NJson::ReadJsonTree(chunk.GetData(), &json));
+    return json;
+}
 
 auto MakeIndexSchemaChangeRecord(TStringBuf indexes = {}) {
     TStringBuilder body;
@@ -156,7 +178,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             .StreamFormat = Debezium ? NKikimrSchemeOp::ECdcStreamFormatDebeziumJson : NKikimrSchemeOp::ECdcStreamFormatJson,
             .StreamMode = Debezium ? NKikimrSchemeOp::ECdcStreamModeNewAndOldImages : NKikimrSchemeOp::ECdcStreamModeUpdate,
         }));
-        const TString nested = R"({"array":[-0.0,{"negative":-0.0},0,0.0,-1,1.2345678901234567,true,null,18446744073709551615,-9223372036854775808],"escaped\"key":"-0\n\"\\"})";
+        const TString nested = R"({"array":[-0.0,{"negative":-0.0},0,0.0,-1,1.2345678901234567, 1.00000000000000025 ,1e+002,"1e+002",true,null,18446744073709551615,-9223372036854775808],"escaped\"key":"-0\n\"\\"})";
         const TString text = "-0\n\"\\строка";
         const auto writeScalar = [](const NJson::TJsonValue& value) {
             TStringStream out;
@@ -228,6 +250,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
                 UNIT_ASSERT_VALUES_EQUAL(NJson::WriteJson(json["payload"]["before"]), NJson::WriteJson(update));
             }
             UNIT_ASSERT_VALUES_EQUAL(update["text"].GetString(), text);
+            UNIT_ASSERT_STRING_CONTAINS(chunk.GetData(), R"(,1.00000000000000025,1e+002,"1e+002",)");
             const auto& array = update["json"]["array"];
             for (const auto* zero : {&array[0], &array[1]["negative"]}) {
                 UNIT_ASSERT_VALUES_EQUAL(zero->GetType(), NJson::JSON_DOUBLE);
@@ -238,6 +261,58 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             UNIT_ASSERT(NJson::ReadJsonTree(nested, &expectedNested));
             UNIT_ASSERT_VALUES_EQUAL(NJson::WriteJson(update["json"]), NJson::WriteJson(expectedNested));
         }
+    }
+
+    Y_UNIT_TEST_TWIN(JsonRowImages, Debezium) {
+        const NScheme::TTypeInfo keyType(NScheme::NTypeIds::Uint32);
+        auto schema = MakeIntrusive<NDataShard::TUserTable>();
+        schema->KeyColumnIds = {1};
+        schema->KeyColumnTypes = {keyType};
+        schema->Columns.emplace(1, NDataShard::TUserTable::TUserColumn(keyType, "", "key", true));
+        for (const auto& [tag, name] : {std::pair{2, "large"}, {3, "small"}}) {
+            schema->Columns.emplace(tag, NDataShard::TUserTable::TUserColumn(
+                NScheme::TTypeInfo(NScheme::NTypeIds::Json), "", name));
+        }
+
+        THolder<NDataShard::IChangeRecordSerializer> serializer(NDataShard::CreateChangeRecordSerializer({
+            .StreamFormat = Debezium ? NKikimrSchemeOp::ECdcStreamFormatDebeziumJson : NKikimrSchemeOp::ECdcStreamFormatJson,
+            .StreamMode = NKikimrSchemeOp::ECdcStreamModeNewAndOldImages,
+        }));
+        NKikimrChangeExchange::TDataChange body;
+        body.MutableKey()->AddTags(1);
+        body.MutableKey()->SetData(TSerializedCellVec::Serialize(TVector<TCell>{TCell::Make(ui32(1))}));
+        body.MutableUpsert();
+        const TString large = R"({ "n": 0, "n": 1.00000000000000025 })";
+        const auto image = [&](auto* image, TStringBuf small, bool reverse) {
+            const TCell largeCell(large.data(), large.size());
+            const TCell smallCell(small.data(), small.size());
+            image->AddTags(reverse ? 3 : 2);
+            image->AddTags(reverse ? 2 : 3);
+            image->SetData(TSerializedCellVec::Serialize(reverse
+                ? TVector<TCell>{smallCell, largeCell} : TVector<TCell>{largeCell, smallCell}));
+        };
+        image(body.MutableOldImage(), "2.0", false);
+        image(body.MutableNewImage(), "2.00", true);
+
+        auto source = NDataShard::TChangeRecordBuilder(NDataShard::TChangeRecord::EKind::CdcDataChange)
+            .WithOrder(1).WithSchema(schema).WithBody(body.SerializeAsString()).Build();
+        NKikimrClient::TPersQueuePartitionRequest::TCmdWrite command;
+        serializer->Serialize(command, *source);
+        NKikimrPQClient::TDataChunk chunk;
+        UNIT_ASSERT(chunk.ParseFromString(command.GetData()));
+        const TStringBuf data = chunk.GetData();
+        const size_t before = data.find(Debezium ? R"("before":{)" : R"("oldImage":{)");
+        const size_t after = data.find(Debezium ? R"("after":{)" : R"("newImage":{)");
+        UNIT_ASSERT(before != TStringBuf::npos && after != TStringBuf::npos);
+        const auto check = [](TStringBuf image, TStringBuf small) {
+            UNIT_ASSERT_STRING_CONTAINS(image, R"("large":{"n":1.00000000000000025})");
+            const auto offset = image.find(small);
+            UNIT_ASSERT(offset != TStringBuf::npos);
+            const auto delimiter = image.at(offset + small.size());
+            UNIT_ASSERT(delimiter == ',' || delimiter == '}');
+        };
+        check(data.SubStr(before, after > before ? after - before : TStringBuf::npos), R"("small":2.0)");
+        check(data.SubStr(after, before > after ? before - after : TStringBuf::npos), R"("small":2.00)");
     }
 
     Y_UNIT_TEST_QUAD(YsonRoundTrip, Reset, VirtualTimestamps) {
@@ -518,6 +593,48 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         }
     }
 
+    Y_UNIT_TEST(DataChangeJsonNumberTokens) {
+        auto schema = MakeIntrusive<TLightweightSchema>();
+        schema->KeyColumns.emplace_back(NScheme::NTypeIds::Uint64);
+        schema->ValueColumns["value"] = {2, NScheme::TTypeInfo(NScheme::NTypeIds::Json)};
+        schema->ValueColumns["count"] = {3, NScheme::TTypeInfo(NScheme::NTypeIds::Uint64)};
+        schema->ValueColumns["scalar"] = {4, NScheme::TTypeInfo(NScheme::NTypeIds::Json)};
+        for (const auto* op : {"update", "reset"}) {
+            auto record = TChangeRecordBuilder()
+                .WithBody(TStringBuilder() << R"({")" << op
+                    << R"(":{"value": { "x": 0, "x": [ -0, 1.00000000000000025, 1e+002, "1e+002" ] },)"
+                    << R"("count":18446744073709551615,"scalar":1,"scalar":2.00},"key":[1],"ts":[10,20]})")
+                .WithSchema(schema)
+                .Build();
+
+            TMemoryPool pool(256);
+            NKikimrTxDataShard::TEvApplyReplicationChanges::TChange change;
+            record->Serialize(change, pool);
+            const auto& updates = change.HasUpsert() ? change.GetUpsert() : change.GetReset();
+            const TSerializedCellVec values(updates.GetData());
+            UNIT_ASSERT_VALUES_EQUAL(record->GetStep(), 10);
+            UNIT_ASSERT_VALUES_EQUAL(record->GetTxId(), 20);
+            UNIT_ASSERT_VALUES_EQUAL(record->GetKey()[0].AsValue<ui64>(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(updates.TagsSize(), 3);
+            for (size_t i = 0; i < updates.TagsSize(); ++i) {
+                const auto& cell = values.GetCells()[i];
+                switch (updates.GetTags(i)) {
+                case 2:
+                    UNIT_ASSERT_VALUES_EQUAL(cell.AsBuf(), R"({"x":[-0,1.00000000000000025,1e+002,"1e+002"]})");
+                    break;
+                case 3:
+                    UNIT_ASSERT_VALUES_EQUAL(cell.AsValue<ui64>(), Max<ui64>());
+                    break;
+                case 4:
+                    UNIT_ASSERT_VALUES_EQUAL(cell.AsBuf(), "2.00");
+                    break;
+                default:
+                    UNIT_FAIL("Unexpected column");
+                }
+            }
+        }
+    }
+
     Y_UNIT_TEST(DataChangeIntegerTypes) {
         auto schema = MakeIntrusive<TLightweightSchema>();
         schema->KeyColumns.emplace_back(NScheme::NTypeIds::Uint64);
@@ -561,6 +678,136 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         UNIT_ASSERT_VALUES_EQUAL(record->GetKind(), TChangeRecord::EKind::CdcHeartbeat);
         UNIT_ASSERT_VALUES_EQUAL(record->GetStep(), 10);
         UNIT_ASSERT_VALUES_EQUAL(record->GetTxId(), 20);
+    }
+
+    Y_UNIT_TEST(ChecksumControlRoundTrip) {
+        NKikimrChangeExchange::TCdcChecksumCheckpoint checkpoint;
+        auto* metadata = checkpoint.MutableMeta();
+        metadata->MutableTableId()->SetOwnerId(42);
+        metadata->MutableTableId()->SetLocalId(17);
+        metadata->SetSnapshotStep(100);
+        metadata->SetSnapshotTxId(20);
+        metadata->SetAlgorithm("CityHash64");
+        metadata->SetAlgorithmVersion(1);
+        NKikimrChangeExchange::TCdcChecksumResult terminal;
+        *terminal.MutableMeta() = *metadata;
+        terminal.SetStatus(Ydb::StatusIds::SUCCESS);
+        terminal.MutableChecksum()->SetRowCount(7);
+        terminal.MutableChecksum()->SetHash("0123456789ABCDEF");
+        for (const bool result : {false, true}) {
+            const auto json = result
+                ? SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumResult, terminal)
+                : SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumCheckpoint, checkpoint);
+            const auto& value = json[result ? "checksum_result" : "checksum_checkpoint"];
+            for (const auto* removed : { "id", "table", "schema", "snapshot", "partitions", "partition_count", "version" }) {
+                UNIT_ASSERT(!value.Has(removed));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(value["ts"][0].GetUInteger(), 100);
+            UNIT_ASSERT_VALUES_EQUAL(value["ts"][1].GetUInteger(), 20);
+            auto record = TChangeRecordBuilder().WithBody(NJson::WriteJson(json)).Build();
+            UNIT_ASSERT_VALUES_EQUAL(record->GetKind(), result
+                ? TChangeRecord::EKind::CdcChecksumResult
+                : TChangeRecord::EKind::CdcChecksumCheckpoint);
+            UNIT_ASSERT_VALUES_EQUAL(record->GetStep(), 100);
+            UNIT_ASSERT_VALUES_EQUAL(record->GetTxId(), 20);
+            NKikimrReplication::TSchemaChange parsed;
+            TString error;
+            UNIT_ASSERT_C(record->TryGetSchemaChange(parsed, error), error);
+            UNIT_ASSERT_VALUES_EQUAL(parsed.HasChecksumCheckpoint(), !result);
+            UNIT_ASSERT(!(result ? parsed.GetChecksumResult().GetMeta() : parsed.GetChecksumCheckpoint().GetMeta()).HasTableId());
+            UNIT_ASSERT_VALUES_EQUAL(parsed.HasChecksumResult(), result);
+            if (result) {
+                UNIT_ASSERT_VALUES_EQUAL(value["status"].GetString(), "SUCCESS");
+                UNIT_ASSERT_VALUES_EQUAL(
+                    parsed.GetChecksumResult().GetChecksum().SerializeAsString(), terminal.GetChecksum().SerializeAsString());
+            }
+        }
+    }
+
+    Y_UNIT_TEST(RejectMalformedChecksumControls) {
+        NKikimrChangeExchange::TCdcChecksumResult control;
+        control.MutableMeta()->SetSnapshotStep(100);
+        control.MutableMeta()->SetSnapshotTxId(20);
+        control.SetStatus(Ydb::StatusIds::SUCCESS);
+        control.MutableChecksum()->SetHash("0123456789ABCDEF");
+        const auto valid = SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumResult, control);
+        for (ui32 mutation = 0; mutation < 13; ++mutation) {
+            auto json = valid;
+            auto& value = json["checksum_result"];
+            switch (mutation) {
+                case 0:
+                    value.EraseValue("algorithm_version");
+                    break;
+                case 1:
+                    value["ts"] = "100:20";
+                    break;
+                case 2:
+                    value["hash"] = "0123456789abcdef";
+                    break;
+                case 3: value["row_count"] = -1; break;
+            case 4: json["checksum_checkpoint"] = value; break;
+            case 5:
+                value["status"] = "STATUS_CODE_UNSPECIFIED";
+                break;
+            case 6:
+                value["status"] = 400000;
+                break;
+            case 7:
+                value["status"] = "UNKNOWN_STATUS";
+                break;
+            case 8:
+                value["ts"][0] = 0;
+                break;
+            case 9:
+                value["ts"][1] = -1;
+                break;
+            case 10:
+                value["algorithm"] = "UnknownHash";
+                break;
+            case 11:
+                value["algorithm_version"] = 2;
+                break;
+            case 12:
+                value["algorithm"] = "CityHash128"; // The hash is only 16 digits.
+                break;
+            }
+            auto record = TChangeRecordBuilder().WithBody(NJson::WriteJson(json)).Build();
+            NKikimrReplication::TSchemaChange parsed;
+            TString error;
+            UNIT_ASSERT(!record->TryGetSchemaChange(parsed, error));
+            UNIT_ASSERT(!error.empty());
+        }
+    }
+
+    Y_UNIT_TEST(ChecksumFailureStatuses) {
+        for (const auto status : {
+            Ydb::StatusIds::ABORTED,
+            Ydb::StatusIds::CANCELLED,
+            Ydb::StatusIds::TIMEOUT,
+            Ydb::StatusIds::UNAVAILABLE,
+            Ydb::StatusIds::PRECONDITION_FAILED,
+        }) {
+            NKikimrChangeExchange::TCdcChecksumResult control;
+            control.MutableMeta()->SetSnapshotStep(Max<ui64>());
+            control.MutableMeta()->SetSnapshotTxId(Max<ui64>());
+            control.SetStatus(status);
+            control.AddIssues()->set_message("Source checksum failed");
+            const auto json = SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumResult, control);
+            const auto& value = json["checksum_result"];
+            UNIT_ASSERT_VALUES_EQUAL(value["status"].GetString(), Ydb::StatusIds::StatusCode_Name(status));
+            UNIT_ASSERT(!value.Has("hash"));
+            UNIT_ASSERT(!value.Has("row_count"));
+            const auto record = TChangeRecordBuilder().WithBody(NJson::WriteJson(json)).Build();
+            NKikimrReplication::TSchemaChange schema;
+            TString error;
+            UNIT_ASSERT_C(record->TryGetSchemaChange(schema, error), error);
+            UNIT_ASSERT(schema.HasChecksumResult());
+            const auto& parsed = schema.GetChecksumResult();
+            UNIT_ASSERT_VALUES_EQUAL(parsed.GetStatus(), status);
+            UNIT_ASSERT_VALUES_EQUAL(parsed.GetMeta().GetSnapshotStep(), Max<ui64>());
+            UNIT_ASSERT_VALUES_EQUAL(parsed.GetMeta().GetSnapshotTxId(), Max<ui64>());
+            UNIT_ASSERT_VALUES_EQUAL(parsed.GetIssues(0).message(), "Source checksum failed");
+        }
     }
 
     Y_UNIT_TEST(SchemaChange) {

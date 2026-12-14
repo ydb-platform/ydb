@@ -1,5 +1,5 @@
-#include "controller_impl.h"
 #include "controller.h"
+#include "controller_impl.h"
 #include "dst_alterer.h"
 #include "dst_creator.h"
 #include "dst_schema_changer.h"
@@ -9,35 +9,37 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/testlib/tx_helpers.h>
-#include <ydb/core/protos/schemeshard/operations.pb.h>
-#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/replication/service/service.h>
-#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/tx/replication/ut_helpers/mock_service.h>
-#include <ydb/core/tx/replication/ut_helpers/test_env.h>
+#include <ydb/core/tx/replication/ut_helpers/test_replication.h>
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
+
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/executor_pool_base.h>
 #include <ydb/library/mkql_proto/protos/minikql.pb.h>
 #include <ydb/library/testlib/helpers.h>
 #include <ydb/public/api/protos/draft/ydb_replication.pb.h>
-#include <library/cpp/testing/unittest/registar.h>
 
+#include <library/cpp/testing/unittest/registar.h>
+#include <util/datetime/base.h>
 #include <util/generic/algorithm.h>
 #include <util/generic/scope.h>
 #include <util/string/builder.h>
-#include <util/string/join.h>
 #include <util/string/printf.h>
-#include <util/datetime/base.h>
 
 #include <atomic>
 #include <functional>
 #include <memory>
 
 namespace NKikimr::NReplication::NController {
+
+using namespace NTestHelpers;
 
 namespace {
 
@@ -108,43 +110,6 @@ NKikimrReplication::TSchemaChange MakeFamilySchemaChange(const TString& media) {
     archive->SetCompression(TFamily::COMPRESSION_LZ4);
     archive->SetCacheMode(TFamily::CACHE_MODE_REGULAR);
     return schema;
-}
-
-TEvService::TEvSchemaChangeReport* MakeSchemaChangeReport(
-        const TWorkerId& id, const NKikimrReplication::TSchemaChange& schema,
-        bool applied = false, bool completed = false)
-{
-    auto* event = new TEvService::TEvSchemaChangeReport();
-    id.Serialize(*event->Record.MutableWorker());
-    event->Record.MutableSchema()->CopyFrom(schema);
-    event->Record.SetApplied(applied);
-    event->Record.SetCompleted(completed);
-    return event;
-}
-
-bool WaitFor(const std::function<bool()>& predicate, ui32 attempts = 50,
-    TDuration delay = TDuration::MilliSeconds(100))
-{
-    for (ui32 attempt = 0; attempt < attempts; ++attempt) {
-        if (predicate()) {
-            return true;
-        }
-
-        Sleep(delay);
-    }
-
-    return false;
-}
-
-using TTestEnv = NTestHelpers::TEnv<>;
-
-void CompleteSchemaChange(TTestEnv& env, ui64 controllerId, const TWorkerId& worker,
-        const NKikimrReplication::TSchemaChange& schema)
-{
-    env.SendAsync(controllerId, MakeSchemaChangeReport(worker, schema, true));
-    env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
-    env.SendAsync(controllerId, MakeSchemaChangeReport(worker, schema, false, true));
-    env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
 }
 
 // TTestEnv uses real actor threads, so runtime observers cannot reliably
@@ -441,30 +406,6 @@ private:
     TVector<TAutoPtr<IEventHandle>> Pending;
 };
 
-class TWorkerStartCounter: public TDecorator {
-public:
-    TWorkerStartCounter(THolder<IActor> actor, TActorId notify, std::shared_ptr<std::atomic<ui32>> starts)
-        : TDecorator(std::move(actor))
-        , Notify(notify)
-        , Starts(std::move(starts))
-    {}
-
-    bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
-        if (ev->GetTypeRewrite() == TEvService::TEvRunWorker::EventType) {
-            ++*Starts;
-        } else if (ev->GetTypeRewrite() == TEvService::TEvHandshake::EventType) {
-            auto copy = MakeHolder<TEvService::TEvHandshake>();
-            copy->Record.CopyFrom(ev->Get<TEvService::TEvHandshake>()->Record);
-            ctx.Send(Notify, copy.Release());
-        }
-        return true;
-    }
-
-private:
-    const TActorId Notify;
-    const std::shared_ptr<std::atomic<ui32>> Starts;
-};
-
 class TRegisterGateInstaller : public TActorRunnableItem::TImpl<TRegisterGateInstaller> {
 public:
     explicit TRegisterGateInstaller(THolder<IActor> installer)
@@ -527,25 +468,6 @@ void InstallRunWorkerBlocker(TTestEnv& env, ui64 controllerId, const THashSet<TW
         });
 }
 
-struct TReplicationTestInfo {
-    ui64 ControllerId = 0;
-    TPathId PathId;
-    NKikimrReplication::TReplicationConfig Config;
-    ui32 Generation = 0;
-};
-
-void CreateSourceTable(TTestEnv& env, const TString& name) {
-    env.CreateTable("/Root", *NTestHelpers::MakeTableDescription(NTestHelpers::TTestTableDescription{
-        .Name = name,
-        .KeyColumns = {"key"},
-        .Columns = {
-            {.Name = "key", .Type = "Uint32"},
-            {.Name = "value", .Type = "Utf8"},
-        },
-        .ReplicationConfig = Nothing(),
-    }));
-}
-
 void AssertDestinationMode(
         TTestEnv& env,
         const TString& path,
@@ -553,23 +475,6 @@ void AssertDestinationMode(
 {
     const auto actual = env.GetDescription(path).GetPathDescription().GetTable().GetReplicationConfig().GetMode();
     UNIT_ASSERT_VALUES_EQUAL_C(actual, expected, "Destination replication mode differs: " << path);
-}
-
-NYdb::NTable::TTableClient CreateTableClient(TTestEnv& env) {
-    auto settings = NYdb::NTable::TClientSettings()
-        .DiscoveryEndpoint(env.GetEndpoint())
-        .Database(env.GetDatabase());
-    return NYdb::NTable::TTableClient(env.GetDriver(), settings);
-}
-
-NKikimrMiniKQL::TResult ReadControllerQuery(
-        TTestActorRuntime& runtime,
-        ui64 controllerId,
-        const TString& query)
-{
-    NKikimrMiniKQL::TResult result;
-    UNIT_ASSERT_VALUES_EQUAL(LocalQuery(runtime, controllerId, query, result), NKikimrProto::OK);
-    return result;
 }
 
 ui32 ReadPersistedStreamState(TTestActorRuntime& runtime, ui64 controllerId, const TWorkerId& worker) {
@@ -599,106 +504,6 @@ TReplication::EDstState ReadPersistedDstState(
     const auto result = ReadControllerQuery(runtime, controllerId, query);
     const auto& row = result.GetValue().GetStruct(0).GetOptional().GetOptional();
     return static_cast<TReplication::EDstState>(row.GetStruct(0).GetOptional().GetUint32());
-}
-
-NYdb::NTable::TSession CreateTableSession(TTestEnv& env, NYdb::NTable::TTableClient& client) {
-    std::optional<NYdb::NTable::TSession> session;
-    const auto status = env.RunCall([&] {
-        return client.RetryOperationSync([&](NYdb::NTable::TTableClient& tableClient) {
-            auto result = tableClient.CreateSession().GetValueSync();
-            if (!result.IsSuccess()) {
-                return result;
-            }
-
-            session = result.GetSession();
-            return result;
-        });
-    });
-    UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
-    return *session;
-}
-
-TReplicationTestInfo StartReplication(
-        TTestEnv& env,
-        int targetCount = 1,
-        const TString& token = "root@builtin",
-        bool globalConsistency = false, bool withIndex = false,
-        NKikimrSchemeOp::EIndexType indexType = NKikimrSchemeOp::EIndexTypeGlobal, bool mockService = true,
-        TMaybe<bool> initialScan = Nothing(),
-        std::shared_ptr<std::atomic<ui32>> workerStarts = {})
-{
-    NYdb::NTable::TTableClient client(env.GetDriver(), NYdb::NTable::TClientSettings()
-        .DiscoveryEndpoint(env.GetEndpoint())
-        .Database(env.GetDatabase()));
-    auto session = env.RunCall([&] {
-        auto result = client.CreateSession().GetValueSync();
-        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS, result.GetIssues().ToString());
-        return result.GetSession();
-    });
-    for (int i = 1; i <= targetCount; ++i) {
-        if (withIndex) {
-            const auto status = env.RunCall([&] {
-                return session.ExecuteSchemeQuery(Sprintf(R"(
-                    CREATE TABLE `/Root/table%i` (
-                        key Uint32, value Utf8, PRIMARY KEY (key),
-                        INDEX by_value GLOBAL %s ON (value)
-                    );
-                )", i, indexType == NKikimrSchemeOp::EIndexTypeGlobalAsync ? "ASYNC" : "SYNC")).GetValueSync();
-            });
-            UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
-        } else {
-            CreateSourceTable(env, Sprintf("table%i", i));
-        }
-    }
-
-    THolder<IActor> serviceActor(mockService
-        ? NTestHelpers::CreateReplicationMockService(env.GetSender())
-        : CreateReplicationService());
-    if (workerStarts) {
-        serviceActor.Reset(new TWorkerStartCounter(std::move(serviceActor), env.GetSender(), workerStarts));
-    }
-    const auto service = env.GetRuntime().Register(serviceActor.Release());
-    env.GetRuntime().RegisterService(MakeReplicationServiceId(env.GetRuntime().GetNodeId(0)), service);
-
-    TVector<TString> targets(::Reserve(targetCount));
-    for (int i = 1; i <= targetCount; ++i) {
-        targets.push_back(Sprintf("`/Root/table%i` AS `/Root/replica%i`", i, i));
-    }
-
-    TVector<TString> params = {Sprintf(R"(CONNECTION_STRING = "grpc://%s/?database=/Root")", env.GetEndpoint().c_str())};
-    if (token) {
-        params.push_back(Sprintf(R"(TOKEN = "%s")", token.c_str()));
-    }
-    if (globalConsistency) {
-        params.push_back(R"(CONSISTENCY_LEVEL = "GLOBAL")");
-        params.push_back(R"(COMMIT_INTERVAL = Interval("PT10S"))");
-    }
-    if (initialScan) {
-        params.push_back(TStringBuilder() << "INITIAL_SCAN = " << (*initialScan ? "TRUE" : "FALSE"));
-    }
-
-    const auto status = env.RunCall([&] {
-        return session.ExecuteSchemeQuery(Sprintf(R"(
-            CREATE ASYNC REPLICATION `replication` FOR %s WITH (%s);
-        )", JoinSeq(", ", targets).c_str(), JoinSeq(", ", params).c_str())).GetValueSync();
-    });
-    UNIT_ASSERT_VALUES_EQUAL_C(status.GetStatus(), NYdb::EStatus::SUCCESS, status.GetIssues().ToString());
-
-    const auto desc = env.GetDescription("/Root/replication").GetPathDescription().GetReplicationDescription();
-    TReplicationTestInfo info;
-    info.ControllerId = desc.GetControllerId();
-    info.PathId = env.GetPathId("/Root/replication");
-    info.Config.CopyFrom(desc.GetConfig());
-
-    if (mockService || workerStarts) {
-        const auto handshake = env.GetRuntime().GrabEdgeEvent<TEvService::TEvHandshake>(env.GetSender());
-        info.Generation = handshake->Get()->Record.GetController().GetGeneration();
-        if (mockService) {
-            env.SendAsync(info.ControllerId, new TEvService::TEvStatus());
-        }
-    }
-
-    return info;
 }
 
 void SendHeartbeat(TTestEnv& env, ui64 controllerId, const TWorkerId& worker, const TRowVersion& version) {
@@ -751,15 +556,6 @@ THashSet<TWorkerId> GrabReleasedWorkers(TTestEnv& env, ui32 count) {
     return released;
 }
 
-void AttachWorkers(TTestEnv& env, ui64 controllerId, std::initializer_list<TWorkerId> workers) {
-    auto status = MakeHolder<TEvService::TEvStatus>();
-    for (const auto& id : workers) {
-        id.Serialize(*status->Record.AddWorkers());
-    }
-
-    env.SendAsync(controllerId, status.Release());
-}
-
 std::pair<TWorkerId, TWorkerId> AttachBaseAndIndexWorkers(TTestEnv& env, const TReplicationTestInfo& info) {
     auto& runtime = env.GetRuntime();
     const auto first = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
@@ -769,21 +565,6 @@ std::pair<TWorkerId, TWorkerId> AttachBaseAndIndexWorkers(TTestEnv& env, const T
     const auto index = TWorkerId::Parse((firstIsIndex ? first : second)->Get()->Record.GetWorker());
     AttachWorkers(env, info.ControllerId, {base, index});
     return {base, index};
-}
-
-void WaitForAppliedSchemaBarrier(TTestEnv& env, ui64 controllerId, const TWorkerId& worker) {
-    constexpr ui32 AppliedPhase = 3;
-    const bool applied = WaitFor([&] {
-        NKikimrMiniKQL::TResult result;
-        UNIT_ASSERT_VALUES_EQUAL(LocalQuery(env.GetRuntime(), controllerId, Sprintf(R"((
-            (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
-            (return (AsList (SetResult 'Barrier (SelectRow 'Targets key '('SchemaBarrierPhase)))))
-        ))", worker.ReplicationId(), worker.TargetId()), result), NKikimrProto::OK);
-        const auto phase = result.GetValue().GetStruct(0).GetOptional().GetOptional()
-            .GetStruct(0).GetOptional().GetUint32();
-        return phase == AppliedPhase;
-    }, 100, TDuration::MilliSeconds(20));
-    UNIT_ASSERT_C(applied, "Schema barrier did not reach Applied");
 }
 
 NKikimrReplication::TIndexBuildState ReadIndexBuild(TTestEnv& env, ui64 controllerId, const TWorkerId& worker) {
@@ -886,22 +667,6 @@ struct TIndexBuildTestEnv: public TTestEnv {
         return Send<TEvService::TEvTxIdResult>(Info.ControllerId, std::move(event));
     }
 };
-
-TWorkerId RegisterSecondWorkerAndCompleteSet(TTestEnv& env, ui64 controllerId, const TWorkerId& first) {
-    const TWorkerId second(first.ReplicationId(), first.TargetId(), first.WorkerId() + 1);
-    auto run = MakeHolder<TEvService::TEvRunWorker>();
-    second.Serialize(*run->Record.MutableWorker());
-    env.SendAsync(controllerId, run.Release());
-    env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(first.ReplicationId(), first.TargetId()));
-    AttachWorkers(env, controllerId, {first, second});
-    return second;
-}
-
-TEvController::TEvDescribeReplicationResult::TPtr DescribeReplication(TTestEnv& env, const TReplicationTestInfo& info) {
-    auto request = MakeHolder<TEvController::TEvDescribeReplication>();
-    info.PathId.ToProto(request->Record.MutablePathId());
-    return env.Send<TEvController::TEvDescribeReplicationResult>(info.ControllerId, std::move(request));
-}
 
 THolder<TEvController::TEvAlterReplication> MakeAlterReplicationRequest(
         const TReplicationTestInfo& info, ui64 txId, bool sourceUnavailable = false)
@@ -1054,12 +819,6 @@ std::pair<TWorkerId, TWorkerId> AttachWorkersOfTwoTargets(TTestEnv& env, const T
     env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(first.ReplicationId(), first.TargetId()));
     DescribeReplication(env, info);
     return {first, second};
-}
-
-ui32 RestartController(TTestEnv& env, ui64 controllerId) {
-    env.SendAsync(controllerId, new TEvents::TEvPoisonPill());
-    const auto handshake = env.GetRuntime().GrabEdgeEvent<TEvService::TEvHandshake>(env.GetSender());
-    return handshake->Get()->Record.GetController().GetGeneration();
 }
 
 struct TSchemaAltererTestEnv {

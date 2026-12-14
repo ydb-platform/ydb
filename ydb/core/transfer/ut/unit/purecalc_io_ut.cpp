@@ -5,7 +5,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/events_common.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/read_events.h>
 
-#include <yql/essentials/public/purecalc/common/interface.h>
+#include <yql/essentials/public/purecalc/purecalc.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 

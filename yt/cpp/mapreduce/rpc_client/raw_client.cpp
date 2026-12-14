@@ -225,9 +225,7 @@ public:
         return Underlying_->IsAborted();
     }
 
-private:
-    const std::unique_ptr<IAbortableInputStream> Underlying_;
-
+protected:
     size_t DoRead(void* buf, size_t len) override
     {
         try {
@@ -235,6 +233,41 @@ private:
         } catch (TErrorException ex) {
             throw ToErrorResponse(std::move(ex));
         }
+    }
+
+private:
+    const std::unique_ptr<IAbortableInputStream> Underlying_;
+};
+
+class TSyncRpcTableInputStream
+    : public TSyncRpcInputStream
+{
+public:
+    TSyncRpcTableInputStream(
+        std::unique_ptr<IAbortableInputStream> stream,
+        NApi::IFormattedTableReaderPtr reader,
+        TYPath path)
+        : TSyncRpcInputStream(std::move(stream))
+        , Reader_(std::move(reader))
+        , Path_(std::move(path))
+    { }
+
+private:
+    const NApi::IFormattedTableReaderPtr Reader_;
+    const TYPath Path_;
+    bool TimingLogged_ = false;
+
+    size_t DoRead(void* buf, size_t len) override
+    {
+        auto bytesRead = TSyncRpcInputStream::DoRead(buf, len);
+        if (bytesRead == 0 && len > 0 && !TimingLogged_) {
+            TimingLogged_ = true;
+
+            YT_TLOG_DEBUG("RPC table read finished")
+                .With("Path", Path_)
+                .With("TimingStatistics", Reader_->GetTimingStatistics());
+        }
+        return bytesRead;
     }
 };
 
@@ -1387,12 +1420,12 @@ std::unique_ptr<IAbortableInputStream> TRpcRawClient::ReadTable(
 
     auto formatStream = WaitAndProcess(future);
 
-    auto asyncStream = CreateCopyingAdapter(std::move(formatStream));
+    auto asyncStream = CreateCopyingAdapter(formatStream);
     if (TConfig::Get()->UseHaltingResponse) {
         asyncStream = NYT::NDetail::CreateHaltingAsyncStream(std::move(asyncStream), TConfig::Get()->HaltingResponseBytesLimit);
     }
     auto stream = CreateAbortableInputStreamAdapter(std::move(asyncStream));
-    return std::make_unique<TSyncRpcInputStream>(std::move(stream));
+    return std::make_unique<TSyncRpcTableInputStream>(std::move(stream), std::move(formatStream), path.Path_);
 }
 
 std::unique_ptr<IAbortableInputStream> TRpcRawClient::ReadTablePartition(

@@ -236,9 +236,6 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
                 EraseIf(streams, [](const auto& stream) {
                     return !TTargetCdcTopic::IsUserStream(stream);
                 });
-                if (!streams.empty() && IsSwitchover(Config)) {
-                    return RejectTarget(*it, "SWITCHOVER cannot attach an existing user changefeed");
-                }
             }
 
             std::move(targets.begin(), targets.end(), std::back_inserter(ToAdd));
@@ -356,7 +353,7 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
             return;
         }
 
-        const bool registerChangefeeds = CdcOwner && AllowsTopicMirroring() && !IsSwitchover(Config);
+        const bool registerChangefeeds = CdcOwner && AllowsTopicMirroring();
         if (Failed.empty() && !Paths.empty() && registerChangefeeds) {
             return AllocateTxId();
         }

@@ -168,13 +168,7 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
             config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER);
         }
 
-        const auto result = DiscoverTable(std::move(table), config, !Switchover);
-        if (Switchover) {
-            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Failed.size(), 1);
-            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Failed.front().Error.GetIssues().ToOneLineString(), "SWITCHOVER");
-            return;
-        }
-
+        const auto result = DiscoverTable(std::move(table), config, true);
         UNIT_ASSERT(result->Get()->IsSuccess());
         const auto& targets = result->Get()->ToAdd;
         UNIT_ASSERT_VALUES_EQUAL(targets.size(), 1);

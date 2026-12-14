@@ -31,6 +31,7 @@ class TFeatureFlags;
 template <bool UseDatabase> class TEnv;
 
 TFeatureFlags TopicReplicationFlags();
+void AdminExec(TEnv<true>& env, const TString& query);
 void WaitForReplication(TEnv<true>& env, const std::function<bool()>& ready,
     const TString& description = "topic replication");
 

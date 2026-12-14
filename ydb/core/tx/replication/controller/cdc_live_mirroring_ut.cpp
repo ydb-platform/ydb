@@ -111,7 +111,7 @@ class TLiveCdcMirror {
 
 public:
     explicit TLiveCdcMirror(const TFeatureFlags& destinationFlags, ui32 feedPartitions = 1)
-        : Source(TopicReplicationFlags())
+        : Source(CdcReplicationFlags(true))
         , Destination(destinationFlags)
     {
         auto& runtime = Destination.GetRuntime();
@@ -202,7 +202,20 @@ public:
         const auto sourceFeedId = Source.GetPathId(SourceFeed);
         CreateReplication(Destination, Source.GetEndpoint());
         WaitForState(NKikimrReplication::TReplicationState::kError, "source feed has 2 partitions, destination table has 1");
+        DropWithAbsentStream(forceDone, sourceFeedId);
+    }
 
+    void SwitchoverWithoutDestinationStream(bool forceDone) {
+        const auto sourceFeedId = Source.GetPathId(SourceFeed);
+        Scheme(Destination, "CREATE TABLE `/Root/replica` (key Uint32, value Uint32, PRIMARY KEY (key));");
+        AdminExec(Destination, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/source` AS `/Root/replica`
+            WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
+                CONSISTENCY_LEVEL = "ROW", BOOTSTRAP = "SWITCHOVER");)", Source.GetEndpoint().c_str()));
+        WaitForState(NKikimrReplication::TReplicationState::kError, "CDC switchover requires an existing destination stream");
+        DropWithAbsentStream(forceDone, sourceFeedId);
+    }
+
+    void DropWithAbsentStream(bool forceDone, const TPathId& sourceFeedId) {
         if (forceDone) {
             Scheme(Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
             WaitForState(NKikimrReplication::TReplicationState::kDone);
@@ -316,6 +329,41 @@ public:
         CheckOffsets(3);
     }
 
+    void ReverseSwitchover() {
+        const auto feedId = Source.GetPathId(SourceFeed);
+        const auto topicId = Source.GetPathId(TString(SourceFeed) + "/streamImpl");
+        Source.GetRuntime().GetAppData().FeatureFlags.SetEnableClientModifications(false);
+        Scheme(Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+        WaitForState(NKikimrReplication::TReplicationState::kDone);
+        Scheme(Destination, "DROP ASYNC REPLICATION `/Root/replication`;");
+
+        auto& runtime = Source.GetRuntime();
+        runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), runtime.Register(CreateReplicationService()));
+        AdminExec(Source, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/reverse` FOR `/Root/replica` AS `/Root/source`
+            WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
+                CONSISTENCY_LEVEL = "ROW", BOOTSTRAP = "SWITCHOVER");)", Destination.GetEndpoint().c_str()));
+
+        WaitForReplication(Source, [&] {
+            const auto topic = Source.GetDescription(TString(SourceFeed) + "/streamImpl").GetPathDescription();
+            return topic.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom();
+        }, "reverse CDC mirror");
+
+        Execute(Destination, "UPSERT INTO `/Root/replica` (key, value) VALUES (3u, 30u);");
+        NYdb::NTopic::TTopicClient client(Destination.GetDriver());
+        const auto commit = client.CommitOffset(DestinationFeed, 0, Consumer, 2).GetValueSync();
+        UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
+        WaitForTopicOffsets(Source, SourceFeed, Consumer, [](const TTopicOffsets& offsets) {
+            return offsets.End == 3 && offsets.Committed == 2;
+        }, "reverse CDC data and offset");
+
+        UNIT_ASSERT_VALUES_EQUAL(Source.GetPathId(SourceFeed), feedId);
+        UNIT_ASSERT_VALUES_EQUAL(Source.GetPathId(TString(SourceFeed) + "/streamImpl"), topicId);
+        const auto records = ReadTopic(Source, SourceFeed, 3, 0);
+        UNIT_ASSERT_VALUES_EQUAL(records[2].Data, R"({"update":{"value":30},"key":[3]})");
+        UNIT_ASSERT(records[2].Producer.empty());
+        AdminExec(Source, "DROP ASYNC REPLICATION `/Root/reverse`;");
+    }
+
     void DropPreservesHistory(bool pauseFirst) {
         const TString topicPath = TString(DestinationFeed) + "/streamImpl";
         if (pauseFirst) {
@@ -360,6 +408,11 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
         test.DropAfterCdcCreationFailed(ForceDone);
     }
 
+    Y_UNIT_TEST_TWIN(DropAfterSwitchoverWithMissingFeed, ForceDone) {
+        TLiveCdcMirror test{CdcReplicationFlags(ForceDone)};
+        test.SwitchoverWithoutDestinationStream(ForceDone);
+    }
+
     Y_UNIT_TEST(InitialScanSkipsChangefeedsByDefault) {
         TLiveCdcMirror test{TopicReplicationFlags()};
         test.CheckTableReplicationWithoutChangefeed();
@@ -369,6 +422,12 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
         TLiveCdcMirror test(CdcReplicationFlags(/* handoff */ true));
         test.InitialScanAndMirror(/* global */ false);
         test.ForceDonePreservesHistory();
+    }
+
+    Y_UNIT_TEST(ReverseSwitchoverPreservesCdcTopicAndOffsets) {
+        TLiveCdcMirror test(CdcReplicationFlags(true));
+        test.InitialScanAndMirror(false);
+        test.ReverseSwitchover();
     }
 
     Y_UNIT_TEST_TWIN(DropPreservesMirroredCdcHistoryAndConsumerOffsetInGlobal, PauseFirst) {

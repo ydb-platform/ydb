@@ -482,18 +482,6 @@ public:
     }
 
 private:
-    static void AdminExec(TEnv<>& env, const TString& query) {
-        env.GetRuntime().GetAppData().AdministrationAllowedSIDs = {"root@builtin"};
-        NYdb::TDriver driver(NYdb::TDriverConfig()
-            .SetEndpoint(env.GetEndpoint())
-            .SetDatabase("/Root")
-            .SetAuthToken("root@builtin"));
-        NYdb::NTable::TTableClient client(driver);
-        auto session = client.CreateSession().GetValueSync().GetSession();
-        const auto result = session.ExecuteSchemeQuery(query).GetValueSync();
-        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-    }
-
     static NYdb::TStatus CommitConsumerOffset(TEnv<>& env, const TString& topic, ui64 offset, ui32 partitionId) {
         NYdb::NTopic::TTopicClient client(env.GetDriver());
         return client.CommitOffset(topic, partitionId, Consumer, offset).GetValueSync();

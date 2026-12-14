@@ -225,6 +225,9 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
 
     void HandleCdcStream(const NKikimrScheme::TEvDescribeSchemeResult& record) {
         if (record.GetStatus() == NKikimrScheme::StatusPathDoesNotExist) {
+            if (Cdc.Switchover) {
+                return Error(record.GetStatus(), "CDC switchover requires an existing destination stream", true);
+            }
             if (Cdc.Settings.StreamPathId || Cdc.Settings.TopicPathId) {
                 return Error(record.GetStatus(), record.GetReason());
             }
@@ -245,7 +248,7 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         TString error;
         if (!Cdc.CheckStream(record, SchemeShardId, Owner, error)) {
             const auto createTxId = record.GetPathDescription().GetSelf().GetCreateTxId();
-            const bool otherCreator = createTxId && createTxId != Cdc.InitialCreateTxId;
+            const bool otherCreator = !Cdc.Switchover && createTxId && createTxId != Cdc.InitialCreateTxId;
             return Error(NKikimrScheme::StatusPreconditionFailed, error, otherCreator);
         }
 
@@ -260,6 +263,11 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         TString error;
         if (!Cdc.CheckTopic(record, SchemeShardId, Owner, error)) {
             return Error(NKikimrScheme::StatusPreconditionFailed, error);
+        }
+
+        if (Cdc.NeedsDisable) {
+            Cdc.FillDisable(TxBody);
+            return ExecuteCdcTx();
         }
 
         if (Cdc.NeedsTopicSetup) {
@@ -448,7 +456,8 @@ public:
 
     TDstCdcCreator(const TActorId& parent, ui64 schemeShardId, const TString& database,
             const TPathId& replicationPathId, ui64 rid, ui64 tid,
-            EConsistencyLevel consistency, const NKikimrReplicationController::TCdcTarget& birth, const TString& consumer)
+            EConsistencyLevel consistency, const NKikimrReplicationController::TCdcTarget& birth,
+            const TString& consumer, bool switchover)
         : TDstCdcCreator(EMode::Attach, parent, schemeShardId, database, replicationPathId, rid, tid)
     {
         Consistency = consistency;
@@ -457,6 +466,8 @@ public:
         if (birth.HasStreamPathId()) {
             Cdc.Settings.StreamPathId = TPathId::FromProto(birth.GetStreamPathId());
         }
+        Cdc.Switchover = switchover;
+        Cdc.ActivateOnDetach = birth.GetActivateOnDetach();
         Cdc.InitialCreateTxId = birth.GetInitialCreateTxId();
         Definition = birth.GetDefinition();
         Topic = birth.GetTopicSetup();
@@ -524,7 +535,8 @@ IActor* TTargetCdcTopic::MakeDstCreator(const TActorContext& ctx, bool /*probeOn
     if (cdc.HasInitialCreateTxId()) {
         const auto consistency = ConvertConsistencyLevel(replication->GetConfig().GetConsistencySettings());
         return new TDstCdcCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetDatabase(),
-            replication->GetPathId(), replication->GetId(), GetId(), consistency, cdc, GetStreamConsumerName());
+            replication->GetPathId(), replication->GetId(), GetId(), consistency, cdc, GetStreamConsumerName(),
+            IsSwitchover(replication->GetConfig()));
     }
 
     const auto* table = replication->FindTarget(cdc.GetParentTargetId());

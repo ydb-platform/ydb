@@ -5,6 +5,7 @@
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/public/api/protos/draft/ydb_replication.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_replication.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/errors.h>
 
@@ -45,6 +46,18 @@ THolder<NKikimrSchemeOp::TPersQueueGroupDescription> MakeTopicDescription(const 
     auto result = MakeHolder<NKikimrSchemeOp::TPersQueueGroupDescription>();
     desc.SerializeTo(*result);
     return result;
+}
+
+void AdminExec(TEnv<true>& env, const TString& query) {
+    env.GetRuntime().GetAppData().AdministrationAllowedSIDs = {"root@builtin"};
+    NYdb::TDriver driver(NYdb::TDriverConfig()
+        .SetEndpoint(env.GetEndpoint())
+        .SetDatabase("/Root")
+        .SetAuthToken("root@builtin"));
+    NYdb::NTable::TTableClient client(driver);
+    auto session = client.CreateSession().GetValueSync().GetSession();
+    const auto result = session.ExecuteSchemeQuery(query).GetValueSync();
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 }
 
 TFeatureFlags TopicReplicationFlags() {

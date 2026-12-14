@@ -69,6 +69,7 @@ struct TCreatePartitionParams {
     // (FormHeadAndProceed empty-keys path).
     bool EmptyDataRangeOk = false;
     TMaybe<ui64> MirroredOffset;
+    TVector<std::pair<TString, NKikimrPQ::TMessageGroupInfo>> MessageGroups;
 };
 
 }
@@ -358,7 +359,8 @@ protected:
     void SendBlobReadResponse();
     void WaitInfoRangeRequest();
     void SendInfoRangeResponse(ui32 partition,
-                               const TVector<TCreateConsumerParams>& consumers);
+                               const TVector<TCreateConsumerParams>& consumers,
+                               const TVector<std::pair<TString, NKikimrPQ::TMessageGroupInfo>>& messageGroups = {});
     void WaitDataRangeRequest();
     void SendDataRangeResponse(ui32 partitionId,
                                ui64 begin, ui64 end, bool isHead);
@@ -435,6 +437,9 @@ protected:
     void WaitForCalcPredicateResult(ui64 txId, bool predicate);
 
     void RegisterChildBySplit(const NKikimrPQ::TPartitionKeyRange& childRange);
+    void RegisterMessageGroup(ui64 cookie, const TString& sourceId);
+    void SendSchemaChangeWrite(ui64 cookie, const TString& sourceId, ui64 seqNo, const TRowVersion& version);
+    i64 RequestMaxSeqNo(ui64 cookie, const TString& sourceId);
 
     // OldPlanStep*: partition meta ahead of commit (stale SerializedTx persist before TEvTxDone).
     static constexpr ui64 StaleReplayMetaPlanStep = 99999;
@@ -600,7 +605,7 @@ TPartition* TPartitionFixture::CreatePartition(const TCreatePartitionParams& par
             infoConsumers.insert(infoConsumers.end(),
                                  params.ExtraDiskConsumers.begin(),
                                  params.ExtraDiskConsumers.end());
-            SendInfoRangeResponse(params.Partition.InternalPartitionId, infoConsumers);
+            SendInfoRangeResponse(params.Partition.InternalPartitionId, infoConsumers, params.MessageGroups);
         }
 
         WaitDataRangeRequest();
@@ -1137,16 +1142,27 @@ void TPartitionFixture::WaitInfoRangeRequest()
 }
 
 void TPartitionFixture::SendInfoRangeResponse(ui32 partition,
-                                              const TVector<TCreateConsumerParams>& consumers)
+                                              const TVector<TCreateConsumerParams>& consumers,
+                                              const TVector<std::pair<TString, NKikimrPQ::TMessageGroupInfo>>& messageGroups)
 {
     auto event = MakeHolder<TEvKeyValue::TEvResponse>();
     event->Record.SetStatus(NMsgBusProxy::MSTATUS_OK);
 
     auto read = event->Record.AddReadRangeResult();
-    if (consumers.empty()) {
+    if (consumers.empty() && messageGroups.empty()) {
         read->SetStatus(NKikimrProto::NODATA);
     } else {
         read->SetStatus(NKikimrProto::OK);
+
+        for (const auto& [id, group] : messageGroups) {
+            auto pair = read->AddPair();
+            pair->SetStatus(NKikimrProto::OK);
+
+            NPQ::TKeyPrefix key(NPQ::TKeyPrefix::TypeInfo, TPartitionId(partition), NPQ::TKeyPrefix::MarkProtoSourceId);
+            key.Append(id.data(), id.size());
+            pair->SetKey(key.Data(), key.Size());
+            pair->SetValue(group.SerializeAsString());
+        }
 
         for (auto& c : consumers) {
             auto pair = read->AddPair();
@@ -1444,6 +1460,39 @@ void TPartitionFixture::RegisterChildBySplit(const NKikimrPQ::TPartitionKeyRange
     WaitCmdWrite();
     SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
     WaitProxyResponse({.Cookie = 2});
+}
+
+void TPartitionFixture::RegisterMessageGroup(ui64 cookie, const TString& sourceId)
+{
+    SendEvent(new TEvPQ::TEvRegisterMessageGroup(cookie, sourceId, Nothing(), 0, false));
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitProxyResponse({.Cookie = cookie});
+}
+
+void TPartitionFixture::SendSchemaChangeWrite(ui64 cookie, const TString& sourceId, ui64 seqNo, const TRowVersion& version)
+{
+    TEvPQ::TEvWrite::TMsg schemaChange{};
+    schemaChange.SourceId = sourceId;
+    schemaChange.SeqNo = seqNo;
+    schemaChange.TotalParts = 1;
+    schemaChange.Data = "schema change";
+    schemaChange.SchemaChangeVersion = version;
+    TVector<TEvPQ::TEvWrite::TMsg> msgs;
+    msgs.push_back(std::move(schemaChange));
+    SendEvent(new TEvPQ::TEvWrite(cookie, 0, "", Nothing(), std::move(msgs), true, std::nullopt,
+        TEvPQ::TEvWrite::EWriteExternalDeduplicationStatus::Unchecked));
+}
+
+i64 TPartitionFixture::RequestMaxSeqNo(ui64 cookie, const TString& sourceId)
+{
+    SendEvent(new TEvPQ::TEvGetMaxSeqNoRequest(cookie, {sourceId}));
+    auto event = Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvProxyResponse>(TDuration::Seconds(5));
+    UNIT_ASSERT(event);
+    UNIT_ASSERT_VALUES_EQUAL(event->Cookie, cookie);
+    const auto& result = event->Response->GetPartitionResponse().GetCmdGetMaxSeqNoResult();
+    UNIT_ASSERT_VALUES_EQUAL(result.SourceIdInfoSize(), 1);
+    return result.GetSourceIdInfo(0).GetSeqNo();
 }
 
 void TPartitionFixture::SendChangePartitionConfig(const TConfigParams& config)
@@ -2728,6 +2777,23 @@ NKikimrPQ::TPartitionKeyRange MakeKeyRange(TMaybe<ui64> fromBound, TMaybe<ui64> 
     return range;
 }
 
+NKikimrPQ::TMessageGroupInfo MakeExplicitMessageGroup() {
+    NKikimrPQ::TMessageGroupInfo group;
+    group.SetExplicit(true);
+    group.SetState(NKikimrPQ::TMessageGroupInfo::STATE_REGISTERED);
+    return group;
+}
+
+NKikimrPQ::TMessageGroupInfo MakeExplicitMessageGroup(const TRowVersion& schemaChangeVersion, ui64 schemaChangeSeqNo) {
+    auto group = MakeExplicitMessageGroup();
+    auto& schemaChange = *group.MutableLastSchemaChange();
+    schemaChange.SetStep(schemaChangeVersion.Step);
+    schemaChange.SetTxId(schemaChangeVersion.TxId);
+    schemaChange.SetData("schema change");
+    schemaChange.SetSeqNo(schemaChangeSeqNo);
+    return group;
+}
+
 NKikimrPQ::TMessageGroupInfo GetWrittenMessageGroup(const TEvKeyValue::TEvRequest& request, const TString& id) {
     const auto* write = FindIfPtr(request.Record.GetCmdWrite(), [&](const auto& cmd) {
         const auto& key = cmd.GetKey();
@@ -3729,6 +3795,127 @@ Y_UNIT_TEST_F(ShouldFailDeferredSchemaChangeWriteWhenPartitionBecomesInactive, T
     UNIT_ASSERT_C(error->ErrorCode == NPersQueue::NErrorCode::WRITE_ERROR_PARTITION_INACTIVE,
         "unexpected error code: " << (int)error->ErrorCode);
     UNIT_ASSERT(!Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvError>(TDuration::Seconds(1)));
+}
+
+Y_UNIT_TEST_F(ShouldPersistSeqNoInLastSchemaChangeWhenSchemaChangeWriteIsDeferred, TPartitionFixture)
+{
+    // given
+    CreatePartition();
+    RegisterMessageGroup(1, "ds1");
+    RegisterMessageGroup(2, "ds2");
+
+    // when
+    SendSchemaChangeWrite(3, "ds1", 5, TRowVersion(100, 0));
+
+    // then
+    auto write = Ctx->Runtime->GrabEdgeEvent<TEvKeyValue::TEvRequest>(TDuration::Seconds(5));
+    UNIT_ASSERT(write);
+    const auto ds1 = GetWrittenMessageGroup(*write, "ds1");
+    UNIT_ASSERT_VALUES_EQUAL(ds1.GetLastSchemaChange().GetSeqNo(), 5);
+    UNIT_ASSERT_VALUES_EQUAL(ds1.GetSeqNo(), 0);
+}
+
+Y_UNIT_TEST_F(ShouldNotRewriteDeferredSourcesWhenSchemaChangeIsEmitted, TPartitionFixture)
+{
+    // given
+    const TRowVersion version(100, 0);
+    CreatePartition();
+    RegisterMessageGroup(1, "ds1");
+    RegisterMessageGroup(2, "ds2");
+
+    SendSchemaChangeWrite(3, "ds1", 5, version);
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    UNIT_ASSERT(!Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvProxyResponse>(TDuration::Seconds(1)));
+
+    // when
+    SendSchemaChangeWrite(4, "ds2", 7, version);
+
+    // then
+    auto write = Ctx->Runtime->GrabEdgeEvent<TEvKeyValue::TEvRequest>(TDuration::Seconds(5));
+    UNIT_ASSERT(write);
+    const auto ids = GetWrittenMessageGroupIds(*write, 1);
+    UNIT_ASSERT_C(ids.Contains("ds2"), ids);
+    UNIT_ASSERT_C(!ids.Contains("ds1"), ids);
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitProxyResponse({.Cookie = 3, .SeqNo = 5});
+    WaitProxyResponse({.Cookie = 4, .SeqNo = 7});
+}
+
+Y_UNIT_TEST_F(ShouldAdvanceSeqNoOfSourceWithoutPendingReplyWhenEmittedSchemaChangeIsPersisted, TPartitionFixture)
+{
+    // given
+    const TRowVersion version(100, 0);
+    CreatePartition({.Begin = 0, .End = 10, .MessageGroups = {
+        {"ds1", MakeExplicitMessageGroup(version, 5)},
+        {"ds2", MakeExplicitMessageGroup()},
+    }});
+    UNIT_ASSERT_VALUES_EQUAL(RequestMaxSeqNo(1, "ds1"), 0);
+
+    // when
+    SendSchemaChangeWrite(2, "ds2", 7, version);
+
+    // then
+    UNIT_ASSERT(Ctx->Runtime->GrabEdgeEvent<TEvKeyValue::TEvRequest>(TDuration::Seconds(5)));
+    UNIT_ASSERT_VALUES_EQUAL(RequestMaxSeqNo(3, "ds1"), 0);
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitProxyResponse({.Cookie = 2, .SeqNo = 7});
+    UNIT_ASSERT_VALUES_EQUAL(RequestMaxSeqNo(4, "ds1"), 5);
+    UNIT_ASSERT_VALUES_EQUAL(RequestMaxSeqNo(5, "ds2"), 7);
+}
+
+Y_UNIT_TEST_F(ShouldAdvanceSeqNoOfReleasedSchemaChangesWhenPartitionIsLoaded, TPartitionFixture)
+{
+    // given
+    const TRowVersion committed(100, 0);
+    const TRowVersion pending(200, 0);
+
+    // when
+    CreatePartition({.Begin = 0, .End = 10, .MessageGroups = {
+        {"ds1", MakeExplicitMessageGroup(committed, 5)},
+        {"ds2", MakeExplicitMessageGroup(committed, 7)},
+        {"ds3", MakeExplicitMessageGroup(pending, 9)},
+    }});
+
+    // then
+    UNIT_ASSERT_VALUES_EQUAL(RequestMaxSeqNo(1, "ds1"), 5);
+    UNIT_ASSERT_VALUES_EQUAL(RequestMaxSeqNo(2, "ds2"), 7);
+    UNIT_ASSERT_VALUES_EQUAL(RequestMaxSeqNo(3, "ds3"), 0);
+}
+
+Y_UNIT_TEST_F(ShouldKeepNewerSeqNoWhenReleasedSchemaChangeIsLoaded, TPartitionFixture)
+{
+    // given
+    const TRowVersion version(100, 0);
+    auto ds1 = MakeExplicitMessageGroup(version, 5);
+    ds1.SetSeqNo(10);
+
+    // when
+    CreatePartition({.Begin = 0, .End = 10, .MessageGroups = {
+        {"ds1", ds1},
+        {"ds2", MakeExplicitMessageGroup(version, 7)},
+    }});
+
+    // then
+    UNIT_ASSERT_VALUES_EQUAL(RequestMaxSeqNo(1, "ds1"), 10);
+    UNIT_ASSERT_VALUES_EQUAL(RequestMaxSeqNo(2, "ds2"), 7);
+}
+
+Y_UNIT_TEST_F(ShouldAnswerRetriedSchemaChangeAsAlreadyWrittenWhenItWasReleasedBeforeLoad, TPartitionFixture)
+{
+    // given
+    const TRowVersion version(100, 0);
+    CreatePartition({.Begin = 0, .End = 10, .MessageGroups = {
+        {"ds1", MakeExplicitMessageGroup(version, 5)},
+        {"ds2", MakeExplicitMessageGroup(version, 7)},
+    }});
+
+    // when
+    SendSchemaChangeWrite(1, "ds1", 5, version);
+
+    // then
+    WaitProxyResponse({.Cookie = 1, .AlreadyWritten = true, .SeqNo = 5});
+    UNIT_ASSERT_VALUES_EQUAL(RequestMaxSeqNo(2, "ds1"), 5);
 }
 
 Y_UNIT_TEST_F(ReplicationDataSentOnlyForSessionStartAndChangedOffsets, TPartitionFixture)

@@ -525,6 +525,22 @@ TRowVersion TSourceIdStorage::GetCommittedSchemaChangeVersion() const {
     return SourceIdsBySchemaChange.begin()->first;
 }
 
+void TSourceIdStorage::AdvanceSeqNoToReleasedSchemaChanges(const TRowVersion& released) {
+    for (auto it = SourceIdsBySchemaChange.begin(); it != SourceIdsBySchemaChange.end() && it->first <= released; ++it) {
+        for (const auto& sourceId : it->second) {
+            auto jt = InMemorySourceIds.find(sourceId);
+            if (jt == InMemorySourceIds.end()) {
+                continue;
+            }
+
+            auto& info = jt->second;
+            if (info.LastSchemaChange && info.LastSchemaChange->Version <= released) {
+                info.SeqNo = Max(info.SeqNo, info.LastSchemaChange->SeqNo);
+            }
+        }
+    }
+}
+
 /// TSourceIdWriter
 TSourceIdWriter::TSourceIdWriter(ESourceIdFormat format)
     : Format(format)

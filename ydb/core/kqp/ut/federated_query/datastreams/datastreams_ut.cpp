@@ -597,7 +597,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
         const auto edge = runtime.AllocateEdgeActor();
         WaitFor(TEST_OPERATION_TIMEOUT, TStringBuilder() << "zero checkpoint for script " << executionId, [&](TString& error) {
             runtime.Register(CreateGetScriptExecutionPhysicalGraphActor(edge, TEST_DATABASE, TString{ executionId }));
-            const auto reply = runtime.GrabEdgeEvent<TEvGetScriptPhysicalGraphResponse>(edge, TEST_OPERATION_TIMEOUT);
+            const auto reply = runtime.template GrabEdgeEvent<TEvGetScriptPhysicalGraphResponse>(edge, TEST_OPERATION_TIMEOUT);
             UNIT_ASSERT_C(reply, "Empty graph response for script " << executionId);
             const auto& result = *reply->Get();
             UNIT_ASSERT_VALUES_EQUAL_C(result.Status, Ydb::StatusIds::SUCCESS, result.Issues.ToOneLineString());

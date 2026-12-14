@@ -46,6 +46,30 @@ class TestPDiskLocationFilter(unittest.TestCase):
         self.pdisk.BoxId = 2
         self.assertFalse(self.matches())
 
+    def test_all_additional_lists_must_match(self):
+        locations = self.pool.AdditionalPDiskFilters.add()
+        for dc in ('dc1', 'dc2'):
+            locations.Filters.add().Property.add().Location.DataCenter = dc
+        properties = self.pool.AdditionalPDiskFilters.add(Purpose=42)  # A second purpose from a newer controller.
+        properties.Filters.add().Property.add(Kind=7)
+        properties.Filters.add().Property.add().Location.Rack = 'rack1'
+        self.assertFalse(common.pdisk_matches_storage_pool(self.pdisk, self.pool))
+        self.location.Rack = 'rack1'
+        self.assertFalse(self.matches())
+        for dc in ('dc1', 'dc2'):
+            self.location.DataCenter = dc
+            self.assertTrue(self.matches())
+        self.location.Rack = 'other'
+        self.assertFalse(self.matches())
+        self.pdisk.Kind = 7
+        self.assertTrue(self.matches())
+        self.location.DataCenter = 'dc3'
+        self.assertFalse(self.matches())
+        self.pool.ClearField('AdditionalPDiskFilters')
+        self.assertTrue(self.matches())
+        self.pool.AdditionalPDiskFilters.add()
+        self.assertFalse(self.matches())
+
     def test_usage_excludes_disks_outside_location(self):
         self.location.DataCenter = 'dc1'
         self.required.DataCenter = 'dc1'

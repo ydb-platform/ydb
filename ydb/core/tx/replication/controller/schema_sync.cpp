@@ -55,6 +55,14 @@ TSchemaObject* TSchemaSyncState::FindByTargetId(ui64 targetId) {
     return FindObject(Objects, [&](const TSchemaObject& o) { return o.TargetId == targetId; });
 }
 
+bool IsIntervalDue(TInstant last, TInstant now, TDuration interval) {
+    return last > now || now >= last + interval;
+}
+
+bool IsBlockedRetryDue(const TSchemaObject& object, TInstant now) {
+    return now >= object.RetryAfter || object.RetryAfter > now + object.RetryDelay;
+}
+
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes) {
     if (!indexes || object.NotReplicatedIndexes == *indexes) {
         return false;
@@ -116,7 +124,9 @@ void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& obj
         NIceDb::TUpdate<Schema::SchemaObjects::Issue>(object.Issue),
         NIceDb::TUpdate<Schema::SchemaObjects::NotReplicatedIndexes>(JoinSeq("/", object.NotReplicatedIndexes)),
         NIceDb::TUpdate<Schema::SchemaObjects::Kind>(object.Kind),
-        NIceDb::TUpdate<Schema::SchemaObjects::PartitionCount>(object.PartitionCount));
+        NIceDb::TUpdate<Schema::SchemaObjects::PartitionCount>(object.PartitionCount),
+        NIceDb::TUpdate<Schema::SchemaObjects::RetryAfter>(object.RetryAfter.MicroSeconds()),
+        NIceDb::TUpdate<Schema::SchemaObjects::RetryDelay>(object.RetryDelay.MicroSeconds()));
 }
 
 void EraseSchemaObject(NIceDb::TNiceDb& db, ui64 rid, ui64 objectId) {

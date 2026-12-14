@@ -40,7 +40,7 @@ struct TSchemaObject {
     TVector<TString> NotReplicatedIndexes; // source indexes left out of the destination
     TReplication::ETargetKind Kind = TReplication::ETargetKind::Table;
     ui32 PartitionCount = 0; // topics: the last source partition count acted on
-    // Not persisted: a blocked join is retried with a growing delay.
+    // A blocked join is retried with a growing delay.
     TInstant RetryAfter;
     TDuration RetryDelay;
 };
@@ -60,6 +60,10 @@ struct TSchemaSyncState {
     TSchemaObject* FindByTargetId(ui64 targetId);
     void Serialize(NKikimrReplication::TSchemaSyncState& out) const; // Enabled not set here
 };
+
+// Wall-clock checks that a backward clock step cannot stall: a deadline beyond its interval is due.
+bool IsIntervalDue(TInstant last, TInstant now, TDuration interval);
+bool IsBlockedRetryDue(const TSchemaObject& object, TInstant now);
 
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes); // nullopt: unknown, keep
 void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& object);

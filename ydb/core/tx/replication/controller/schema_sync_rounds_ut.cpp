@@ -1,3 +1,4 @@
+#include "schema_sync.h"
 #include "schema_sync_ut_env.h"
 
 #include <ydb/core/protos/replication.pb.h>
@@ -130,6 +131,38 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_VALUES_UNEQUAL(desc.GetSchemaSync().GetLastWalkTime().ShortDebugString(), walk);
     }
 
+    // DDL elsewhere in the source database moves its version; such walks are throttled and the version is kept.
+    Y_UNIT_TEST(ExternalDdlWalkIsThrottled) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1});
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == "[]"; }, "initial set replicated");
+
+        TString walk;
+        ui32 quiet = 0;
+        env.WaitFor([&] {
+            const auto desc = env.WaitRound();
+            const auto current = desc.GetSchemaSync().GetLastWalkTime().ShortDebugString();
+            quiet = current == walk ? quiet + 1 : 0;
+            walk = current;
+            return quiet >= 3;
+        }, "idle rounds without a walk");
+        const auto version = env.Describe().GetSchemaSync().GetVersion();
+
+        auto& config = env.Destination.GetRuntime().GetAppData().ReplicationConfig;
+        config.SetSchemaSyncMinVersionWalkIntervalSeconds(3600);
+        env.Exec(env.Source, "CREATE TABLE `/Root/other` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        for (int i = 0; i < 3; ++i) {
+            const auto desc = env.WaitRound();
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetLastWalkTime().ShortDebugString(), walk, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetVersion(), version, desc.ShortDebugString());
+        }
+
+        config.SetSchemaSyncMinVersionWalkIntervalSeconds(1);
+        env.WaitFor([&] {
+            return env.WaitRound().GetSchemaSync().GetLastWalkTime().ShortDebugString() != walk;
+        }, "the held-back walk");
+        UNIT_ASSERT_GT(env.Describe().GetSchemaSync().GetVersion(), version);
+    }
+
     Y_UNIT_TEST(RootThatIsATableFallsBackToFixedSet) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1}, "/Root/src/t1");
         env.WaitFor([&] {
@@ -214,6 +247,39 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT(!env.Describe().HasSchemaSync());
         env.WaitFor([&] { return !StoredSchemaSync(env); }, "fallback reported after the restart");
         AlterSourceEndpoint(env);
+    }
+}
+
+Y_UNIT_TEST_SUITE(SchemaSyncClock) {
+    const TInstant Now = TInstant::Seconds(1'000'000);
+
+    Y_UNIT_TEST(IntervalDueSurvivesClockSteps) {
+        const auto interval = TDuration::Seconds(60);
+        UNIT_ASSERT(!IsIntervalDue(Now - TDuration::Seconds(30), Now, interval));
+        UNIT_ASSERT(IsIntervalDue(Now - interval, Now, interval));
+        UNIT_ASSERT(IsIntervalDue(TInstant::Zero(), Now, interval));
+        // The clock stepped back after the last walk.
+        UNIT_ASSERT(IsIntervalDue(Now + TDuration::Hours(1), Now, interval));
+        UNIT_ASSERT(IsIntervalDue(Now + TDuration::Days(1), Now, interval));
+    }
+
+    Y_UNIT_TEST(BlockedRetryDueSurvivesClockSteps) {
+        TSchemaObject object;
+        object.State = ESchemaObjectState::Blocked;
+        object.RetryDelay = TDuration::Seconds(30);
+        object.RetryAfter = Now + TDuration::Seconds(20);
+        UNIT_ASSERT(!IsBlockedRetryDue(object, Now));
+        object.RetryAfter = Now + object.RetryDelay;
+        UNIT_ASSERT(!IsBlockedRetryDue(object, Now));
+        object.RetryAfter = Now;
+        UNIT_ASSERT(IsBlockedRetryDue(object, Now));
+        // The clock stepped back after the object was blocked.
+        object.RetryAfter = Now + TDuration::Days(1);
+        UNIT_ASSERT(IsBlockedRetryDue(object, Now));
+        // A row written before the delay was persisted.
+        object.RetryAfter = TInstant::Zero();
+        object.RetryDelay = TDuration::Zero();
+        UNIT_ASSERT(IsBlockedRetryDue(object, Now));
     }
 }
 

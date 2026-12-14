@@ -194,6 +194,25 @@ void TPartitionSourceManager::TSourceManager::Update(TSchemaChangeInfo&& schemaC
     }
 }
 
+void TPartitionSourceManager::TSourceManager::AdvanceSeqNo(ui64 seqNo) {
+    if (Batch.SourceIdWriter.GetSourceIdsToDelete().contains(SourceId)) {
+        return;
+    }
+
+    const TSourceIdInfo* info = nullptr;
+    if (InWriter != WriteStorage().end()) {
+        info = &InWriter->second;
+    } else if (InMemory != MemoryStorage().end()) {
+        info = &InMemory->second;
+    }
+
+    if (info && seqNo > info->SeqNo) {
+        auto released = *info;
+        released.SeqNo = seqNo;
+        Batch.SourceIdWriter.RegisterSourceId(SourceId, std::move(released));
+    }
+}
+
 
 const TSourceIdMap& TPartitionSourceManager::TSourceManager::MemoryStorage() const {
     return Batch.GetManager().GetSourceIdStorage().GetInMemorySourceIds();

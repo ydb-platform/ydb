@@ -4,8 +4,11 @@
 #include <ydb/core/base/hive.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
+#include <ydb/core/blobstorage/syncer/group_state.h>
 #include <ydb/core/protos/blob_depot_config.pb.h>
 #include <ydb/library/testlib/helpers.h>
+
+#include <util/generic/scope.h>
 
 #include <algorithm>
 
@@ -892,6 +895,42 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
         checker.CheckAll();
     }
 
+    Y_UNIT_TEST(RepeatedConversionFinishWaitsForCommittedMarkerClear) {
+        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+        TEnvironmentSetup env(MakeUnbridgedSettings());
+        const ui32 groupId = CreatePoolAndGetGroup(env);
+        TDataChecker checker(env);
+        RollingRestartWithSinglePileBridgeConfig(env, checker, groupId);
+
+        TBscNotificationRetry retry(env, [](const auto& config) {
+            return config.GetPrevConfig().GetClusterStateDetails().GetBscConversionPending()
+                && !config.GetClusterStateDetails().GetBscConversionPending();
+        });
+        std::optional<ui64> conversionId;
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == NStorage::TEvNodeConfigInvokeOnRoot::EventType) {
+                const auto& request = ev->Get<NStorage::TEvNodeConfigInvokeOnRoot>()->Record;
+                if (request.HasNotifyBscConversionFinished()) {
+                    if (!conversionId) {
+                        conversionId = request.GetNotifyBscConversionFinished().GetBscConversionId();
+                    }
+                    retry.ObserveNotification(*ev);
+                }
+            }
+            return retry.Filter(nodeId, ev);
+        };
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+        auto res = ConvertToBridge(env);
+        UNIT_ASSERT_EQUAL_C(res.GetStatus(), TResult::OK, res.GetErrorReason());
+        WaitUntil(env, [&] { return retry.HasHeldWrites(); }, "pending flag clear waiting for commit", TDuration::Seconds(1));
+        UNIT_ASSERT(conversionId && *conversionId);
+        res = InvokeDistconf(env, [&](auto& request) {
+            request.MutableNotifyBscConversionFinished()->SetBscConversionId(*conversionId + 1);
+        });
+        UNIT_ASSERT_EQUAL_C(res.GetStatus(), TResult::OK, res.GetErrorReason());
+        retry.CheckRetryWaitsForCommit();
+    }
+
     Y_UNIT_TEST(ConvertStaticGroup) {
         TEnvironmentSetup env(MakeUnbridgedSettings());
         const ui32 groupId = CreatePoolAndGetGroup(env);
@@ -1320,6 +1359,21 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
         checker.CheckAll();
     }
 
+    void StartDecommit(TEnvironmentSetup& env, ui32 groupId) {
+        NKikimrBlobStorage::TConfigRequest request;
+        auto *cmd = request.AddCommand()->MutableDecommitGroups();
+        cmd->AddGroupIds(groupId);
+        cmd->SetDatabase(TStringBuilder() << '/' << env.Runtime->GetDomainsInfo()->GetDomain()->Name);
+        for (auto kind : {NKikimrBlobDepot::TChannelKind::System, NKikimrBlobDepot::TChannelKind::Data}) {
+            auto *prof = cmd->AddChannelProfiles();
+            prof->SetStoragePoolName("pool_2");
+            prof->SetChannelKind(kind);
+            prof->SetCount(2);
+        }
+        const auto response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+    }
+
     // group being decommitted is not converted, and BSC conversion is not finished until the decommission is over;
     // test environment has no SchemeCache, so decommission never goes beyond PENDING state, which is enough to block
     // the conversion: the group has both physical and virtual parts; then decommission is cancelled and the group
@@ -1363,20 +1417,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
             UNIT_FAIL("group not found");
         };
 
-        {
-            NKikimrBlobStorage::TConfigRequest request;
-            auto *cmd = request.AddCommand()->MutableDecommitGroups();
-            cmd->AddGroupIds(decommittedGroupId);
-            cmd->SetDatabase(TStringBuilder() << '/' << env.Runtime->GetDomainsInfo()->GetDomain()->Name);
-            for (auto kind : {NKikimrBlobDepot::TChannelKind::System, NKikimrBlobDepot::TChannelKind::Data}) {
-                auto *prof = cmd->AddChannelProfiles();
-                prof->SetStoragePoolName("pool_2");
-                prof->SetChannelKind(kind);
-                prof->SetCount(2);
-            }
-            const auto response = env.Invoke(request);
-            UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
-        }
+        StartDecommit(env, decommittedGroupId);
         env.Sim(TDuration::Seconds(10));
         checkDecommitStatus(NKikimrBlobStorage::TGroupDecommitStatus::PENDING);
         checker.Write(decommittedGroupId);
@@ -1416,6 +1457,83 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
         for (ui32 groupId : groups) {
             checker.Write(groupId);
         }
+        checker.CheckAll();
+    }
+
+    Y_UNIT_TEST(RecoverDecommittingGroupAfterControllerRestart) {
+        using TGroupState = NKikimrBlobStorage::TGroupState;
+        using TRealmState = NKikimrBlobStorage::TDataCenterState;
+        using TEvPropose = NGroupSyncer::TEvGroupState::TEvPropose;
+
+        TEnvironmentSetup env({
+            .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+            .LocationGenerator = [](ui32 nodeId) {
+                NActorsInterconnect::TNodeLocation location;
+                location.SetDataCenter(TStringBuilder() << "dc_" << (nodeId - 1) / 3);
+                location.SetRack(TStringBuilder() << "rack_" << nodeId);
+                location.SetUnit(TStringBuilder() << "unit_" << nodeId);
+                return TNodeLocation(location);
+            },
+            .SelfManagementConfig = true,
+            .AutomaticBootstrap = true,
+        });
+        const ui32 groupId = CreatePoolAndGetGroup(env);
+        CreateAnotherPool(env, 2);
+        env.Sim(TDuration::Seconds(30));
+
+        TDataChecker checker(env);
+        checker.Write(groupId);
+        RollingRestartWithSinglePileBridgeConfig(env, checker, groupId);
+        StartDecommit(env, groupId);
+        const auto result = ConvertToBridge(env);
+        UNIT_ASSERT_C(result.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK,
+            result.GetErrorReason());
+        WaitUntil(env, [&] { return ReadStoragePool(env, 1).GetBridgeMode(); }, "persisted pool BridgeMode");
+        UNIT_ASSERT(QueryStorageConfig(env).GetClusterStateDetails().GetBscConversionPending());
+        UNIT_ASSERT(!GetGroupInfo(env, groupId).HasBridgeProxyGroupId());
+
+        TEventHold recovery(env, [groupId](IEventHandle& ev) {
+            return ev.GetTypeRewrite() == TEvPropose::EventType && ev.Get<TEvPropose>()->GroupId == groupId
+                && ev.Get<TEvPropose>()->Next.State == TGroupState::NORMAL;
+        });
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            return recovery.Filter(nodeId, ev);
+        };
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+
+        // Recreate an older controller's persisted image: a bridged pool, but its physical group is still recovering.
+        NKikimrBlobStorage::TConfigRequest seed;
+        seed.SetIgnoreGroupFailModelChecks(true);
+        auto *group = seed.AddCommand()->MutableDefineGroupState()->AddGroups();
+        group->SetGroupId(groupId);
+        group->SetGroupState(TGroupState::DC_RECOVERY_INV1);
+        group->AddFailRealmStates(TRealmState::RECOVERING);
+        group->AddFailRealmStates(TRealmState::INCLUDED);
+        group->AddFailRealmStates(TRealmState::INCLUDED);
+        const auto seeded = env.Invoke(seed);
+        UNIT_ASSERT_C(seeded.GetSuccess(), seeded.GetErrorDescription());
+
+        env.RebootTablet(env.TabletId);
+        UNIT_ASSERT(ReadStoragePool(env, 1).GetBridgeMode());
+        const auto restored = GetGroupInfo(env, groupId);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(restored.GetMirror3dcState()),
+            static_cast<ui32>(TGroupState::DC_RECOVERY_INV1));
+        UNIT_ASSERT(!restored.HasBridgeProxyGroupId());
+
+        NKikimrBlobStorage::TConfigRequest cancel;
+        cancel.AddCommand()->MutableCancelVirtualGroup()->SetGroupId(groupId);
+        const auto cancelled = env.Invoke(cancel);
+        UNIT_ASSERT_C(cancelled.GetSuccess(), cancelled.GetErrorDescription());
+        UNIT_ASSERT(QueryStorageConfig(env).GetClusterStateDetails().GetBscConversionPending());
+
+        recovery.Release();
+        WaitUntil(env, [&] { return !QueryStorageConfig(env).GetClusterStateDetails().GetBscConversionPending(); },
+            "conversion after mirror-3-dc recovery");
+        const auto converted = GetGroupInfo(env, groupId);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(converted.GetMirror3dcState()),
+            static_cast<ui32>(TGroupState::NORMAL));
+        UNIT_ASSERT_VALUES_EQUAL(converted.GetBridgeProxyGroupId(), groupId);
+        checker.Write(groupId);
         checker.CheckAll();
     }
 

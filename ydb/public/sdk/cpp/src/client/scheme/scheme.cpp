@@ -88,6 +88,9 @@ TSchemeEntry::TSchemeEntry(const ::Ydb::Scheme::Entry& proto)
     , SizeBytes(proto.size_bytes())
     , CreatedAt(proto.created_at())
 {
+    if (proto.has_version()) {
+        Version = proto.version();
+    }
     PermissionToSchemeEntry(proto.effective_permissions(), &EffectivePermissions);
     PermissionToSchemeEntry(proto.permissions(), &Permissions);
 }

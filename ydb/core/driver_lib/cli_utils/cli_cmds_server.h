@@ -38,6 +38,7 @@ protected:
 private:
     NKikimrConfig::TAppConfig AppConfig;
     TKikimrRunConfig RunConfig;
+    TString BridgeFailoverAttemptFile;
 };
 
 } // namespace NKikimr::NDriverClient

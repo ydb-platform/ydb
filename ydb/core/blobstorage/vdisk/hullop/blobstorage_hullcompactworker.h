@@ -179,6 +179,9 @@ namespace NKikimr {
         // job through the same decisions and counts the SSTs it would write (PlanQuantum).
         bool Planned = false;
         bool PlanExceeded = false;
+        // A compaction that takes no new huge slots: a planned one, or one selected in emergency mode, whose selector
+        // counts the chunks it writes but not new heap chunks its huge slots could take.
+        bool NoNewHugeSlots = false;
         std::optional<TSstSpaceModel<TKey, TMemRec>> PlanSst;
         ui32 PlannedSsts = 0;
 
@@ -239,8 +242,7 @@ namespace NKikimr {
         TKey Key; // current key
         std::optional<TKey> PreviousKey; // previous key (nullopt for the first iteration)
 
-        TLevelIndexSnapshot *LevelSnap = nullptr;
-        std::optional<typename TLevelIndexSnapshot::TForwardIterator> LevelSnapIt;
+        typename TLevelIndexSnapshot::TForwardIterator* LevelSnapIt = nullptr;
 
     public:
         struct TStatistics {
@@ -358,10 +360,10 @@ namespace NKikimr {
         }
 
         void Prepare(THandoffMapPtr hmp, TIntrusivePtr<TBarriersSnapshot::TBarriersEssence> barriers,
-                TLevelIndexSnapshot *levelSnap) {
+                typename TLevelIndexSnapshot::TForwardIterator* levelSnapIt) {
             Hmp = std::move(hmp);
             Barriers = std::move(barriers);
-            LevelSnap = levelSnap;
+            LevelSnapIt = levelSnapIt;
             State = EState::GetNextItem;
         }
 
@@ -381,7 +383,7 @@ namespace NKikimr {
 
                             // iterator is valid and we have one more item to process; instruct merger whether we want
                             // data or not and proceed to TryProcessItem state
-                            It.PutToMerger(&IndexMerger);
+                            It.PutToMergerAndAdvance(&IndexMerger);
 
                             const bool haveToProcessItem = PreprocessItem();
                             if (!haveToProcessItem) {
@@ -623,6 +625,12 @@ namespace NKikimr {
         void SetPlanned() {
             Y_VERIFY_S(!IsFresh && State == EState::Invalid, HullCtx->VCtx->VDiskLogPrefix);
             Planned = true;
+            NoNewHugeSlots = true;
+        }
+
+        void SetNoNewHugeSlots() {
+            Y_VERIFY_S(State == EState::Invalid, HullCtx->VCtx->VDiskLogPrefix);
+            NoNewHugeSlots = true;
         }
 
         bool IsPlanExceeded() const {
@@ -637,7 +645,7 @@ namespace NKikimr {
                 Key = It.GetCurKey();
                 Y_VERIFY_S(!PreviousKey || *PreviousKey < Key, HullCtx->VCtx->VDiskLogPrefix
                     << "duplicate keys: " << PreviousKey->ToString() << " -> " << Key.ToString());
-                It.PutToMerger(&IndexMerger);
+                It.PutToMergerAndAdvance(&IndexMerger);
                 if (PreprocessItem()) {
                     PlanItem();
                 }
@@ -686,8 +694,7 @@ namespace NKikimr {
             NGc::TKeepStatus keep(true);
 
             if constexpr (LogoBlobs) {
-                if (!LevelSnapIt) {
-                    LevelSnapIt.emplace(HullCtx, LevelSnap);
+                if (!PreviousKey) {
                     LevelSnapIt->Seek(Key);
                 } else {
                     for (ui32 i = 0; i < 6 && LevelSnapIt->Valid() && LevelSnapIt->GetCurKey() < Key; ++i) {
@@ -704,7 +711,7 @@ namespace NKikimr {
                 const ui32 subsDoNotKeep = IndexMerger.GetNumDoNotKeepFlags();
 
                 IndexMerger.SetExternalDataStage();
-                LevelSnapIt->PutToMerger(&IndexMerger);
+                LevelSnapIt->PutToMergerAndAdvance(&IndexMerger);
 
                 const ui32 wholeKeep = IndexMerger.GetNumKeepFlags() - subsKeep; // they are counted too
                 const ui32 wholeDoNotKeep = IndexMerger.GetNumDoNotKeepFlags() - subsDoNotKeep; // so are they
@@ -732,9 +739,10 @@ namespace NKikimr {
                         {"wholeDoNotKeep", wholeDoNotKeep});
                 }
 
-                // A planned compaction takes no new huge slots: what would go there stays in place, and the plan
-                // counts it; what is already huge only stays huge.
-                IndexMerger.Finish(!Planned && HugeBlobCtx->IsHugeBlob(GType, id, MinHugeBlobInBytes), keep.KeepData);
+                // A compaction that takes no new huge slots writes a blob with inline parts inline, its huge parts
+                // included, as its plan or its selector counts; only a blob that is all huge stays in its slots.
+                IndexMerger.Finish(!NoNewHugeSlots && HugeBlobCtx->IsHugeBlob(GType, id, MinHugeBlobInBytes),
+                    keep.KeepData);
             } else if constexpr (std::is_same_v<TKey, TKeyBlock>) {
                 // One merged record per tablet; Max generation is the deletion tombstone and must stay.
                 keep = NGc::TKeepStatus(true);
@@ -758,6 +766,7 @@ namespace NKikimr {
             if (keep.KeepIndex) {
                 Hmp->Transform(Key, MemRec.emplace(IndexMerger.GetMemRec()), IndexMerger.GetDataMerger());
             }
+            Hmp->Next();
 
             if constexpr (LogoBlobs) {
                 CollectRemovedHugeBlobs(IndexMerger.GetDataMerger().GetDeletedHugeBlobs());
@@ -860,9 +869,7 @@ namespace NKikimr {
         void FinishItem() {
             // adjust previous key
             PreviousKey.emplace(Key);
-            // clear merger and on-disk record list and advance both iterators synchronously
             IndexMerger.Clear();
-            It.Next();
             MemRec.reset();
         }
 

@@ -347,7 +347,74 @@ struct TLocalReassignTest : public TSessionTest {
     bool ConsumerFirst = true;
 };
 
+// A planner-local producer has no channel quota manager. Its queued data must be
+// accounted when a consumer with a quota manager binds to the same local buffer.
+struct TLocalProducerWithoutQuotaTest : public TSessionTest {
+    bool Fails = false;
+
+    void Run() override {
+        Local = true;
+        Prepare();
+        Init();
+        ProducerSettings = TWorkerSettings{ .MessageCount = 5, .MinMessageSize = 100, .MaxMessageSize = 100 };
+        ProducerSettings.ExpectAbort = Fails;
+        ConsumerSettings = ProducerSettings;
+        if (Fails) {
+            InputQuotaManager->Limit = 100;
+            ConsumerSettings.PauseMessageIndex = 0;
+            ConsumerSettings.PauseDelayMs = 30000;
+        }
+        auto producer = Runtime->Register(new TProducerActor(Service0, 1, ProducerSettings, nullptr), NodeIndex0);
+        auto consumer = Runtime->Register(new TConsumerActor(Service0, 1, ConsumerSettings, InputQuotaManager), NodeIndex0);
+        Actors.insert(producer);
+        Actors.insert(consumer);
+        Runtime->Send(producer, Control0, new TEvTestPrivate::TEvStart(consumer), NodeIndex0, true);
+        UNIT_ASSERT_C(WaitFor([&]() {
+            auto& registry = Service0->LocalBufferRegistry;
+            std::lock_guard lock(registry->Mutex);
+            for (const auto& [info, weakBuffer] : registry->LocalBuffers) {
+                if (auto buffer = weakBuffer.lock()) {
+                    std::lock_guard bufferLock(buffer->Mutex);
+                    if (buffer->InflightBytes.load() == 506) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }, TDuration::Seconds(10)), "the unquoted producer did not queue its data");
+        UNIT_ASSERT_VALUES_EQUAL(InputQuotaManager->Allocated.load(), 0);
+        Runtime->Send(consumer, Control0, new TEvTestPrivate::TEvStart(producer), NodeIndex0, true);
+        if (Fails) {
+            for (ui32 i = 0; i < 2; ++i) {
+                const auto finished = WaitFinished(Control0, NodeIndex0, "a side");
+                UNIT_ASSERT_C(finished.Aborted && finished.Reason.Contains("OVERLOADED"), finished.Reason);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(InputQuotaManager->Rejected.load(), 1);
+        } else {
+            WaitFinishes(Control0, NodeIndex0, 2, "the channel");
+        }
+        UNIT_ASSERT_VALUES_EQUAL_C(ErrorCount, 0, ErrorDetails());
+        UNIT_ASSERT_VALUES_EQUAL(InputQuotaManager->Underflows.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(InputQuotaManager->Allocated.load(), Fails ? 0 : 506);
+        UNIT_ASSERT_VALUES_EQUAL(InputQuotaManager->Freed.load(), Fails ? 0 : 506);
+        CheckSensors();
+        Destroy();
+        CheckQuota();
+    }
+};
+
 Y_UNIT_TEST_SUITE(Channels20Quota) {
+
+    Y_UNIT_TEST(LocalBufferLateQuotaAllocationFails1n) {
+        TLocalProducerWithoutQuotaTest test;
+        test.Fails = true;
+        test.Run();
+    }
+
+    Y_UNIT_TEST(LocalBufferProducerWithoutQuotaBindsFirst1n) {
+        TLocalProducerWithoutQuotaTest test;
+        test.Run();
+    }
 
     Y_UNIT_TEST(OutputQuotaExceededAbortsProducer2n) {
         TOutputQuotaTest test;

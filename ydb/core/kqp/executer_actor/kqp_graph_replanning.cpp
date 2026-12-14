@@ -1,6 +1,7 @@
 #include "kqp_graph_replanning.h"
 
 #include <ydb/core/fq/libs/state/dq_stage_state_recovery_info.h>
+#include <ydb/core/protos/kqp_table_sink.pb.h>
 #include <ydb/library/yql/providers/pq/common/pq_partitions.h>
 #include <ydb/library/yql/providers/pq/proto/dq_io.pb.h>
 

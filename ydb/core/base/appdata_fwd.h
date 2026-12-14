@@ -181,7 +181,14 @@ namespace NPQ {
     class IPersQueueMirrorReaderFactory;
 }
 
+namespace NSysView {
+    class ISystemViewScanFactory;
+}
+
 namespace NSchemeShard {
+    namespace NSqlBackup {
+        class IProvider;
+    }
     class IOperationFactory;
 }
 
@@ -223,7 +230,9 @@ struct TAppData {
     const TFormatFactory* FormatFactory = nullptr;
     const NSQS::IEventsWriterFactory* SqsEventsWriterFactory = nullptr;
     const NSchemeShard::IOperationFactory *SchemeOperationFactory = nullptr;
+    const NSchemeShard::NSqlBackup::IProvider* SqlBackupProvider = nullptr;
     const NYamlConfig::IConfigSwissKnife *ConfigSwissKnife = nullptr;
+    const NSysView::ISystemViewScanFactory* SystemViewScanFactory = nullptr;
 
     using TPathNormalizerPtr = std::shared_ptr<const NPathAliasing::TPathNormalizer>;
     // Publish immutable snapshots without changing their ownership type in consumers.

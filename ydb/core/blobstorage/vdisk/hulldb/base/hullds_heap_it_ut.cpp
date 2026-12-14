@@ -32,6 +32,11 @@ namespace NKikimr {
         using TFreshAppendixIterator = TFreshAppendix::TIterator;
         using TFreshData = TFreshData<TKeyLogoBlob, TMemRecLogoBlob>;
         using TFreshDataPtr = std::shared_ptr<TFreshData>;
+        template <bool Forward>
+        using TAllSources = THeapIterator<TKeyLogoBlob, Forward,
+            TFreshSegmentSnapshot<TKeyLogoBlob, TMemRecLogoBlob>::TIndexIterator<Forward>,
+            TFreshAppendixIterator, TReadIterator, TMemIterator>;
+
         TTestContexts TestCtx(ChunkSize, CompWorthReadSize);
 
         static const ui32 Level0MaxSstsAtOnce = 8u;
@@ -168,18 +173,14 @@ namespace NKikimr {
             TMemIterator memIt(ptr.Get());
             THullCtxPtr hullCtx = TestCtx.GetHullCtx();
             TReadIterator readIt(hullCtx, ptrOrdered.Get());
-            THeapIterator<TKeyLogoBlob, TMemRecLogoBlob, true> heapIt;
+            TAllSources<true> heapIt;
 
             auto snapFreshAppendix = sampler.PrepareAppendixTreeSnap(hullCtx);
-            TFreshAppendixTreeSnap::TForwardIterator appendixTreeIt(hullCtx, &snapFreshAppendix);
-
             auto snapFreshData = sampler.PrepareFreshDataSnap({2, 5, 13, 17});
-            TFreshDataSnapshot<TKeyLogoBlob, TMemRecLogoBlob>::TForwardIterator freshDataIt(hullCtx, &snapFreshData);
-
-            memIt.PutToHeap(heapIt);
-            readIt.PutToHeap(heapIt);
-            appendixTreeIt.PutToHeap(heapIt);
-            freshDataIt.PutToHeap(heapIt);
+            heapIt.Add(memIt);
+            heapIt.Add(readIt);
+            snapFreshAppendix.AddToHeap(hullCtx, heapIt);
+            snapFreshData.AddToHeap(hullCtx, heapIt);
 
             heapIt.SeekToFirst();
             TStringStream str;
@@ -223,20 +224,16 @@ namespace NKikimr {
             TMemIterator memIt(ptr.Get());
             THullCtxPtr hullCtx = TestCtx.GetHullCtx();
             TReadIterator readIt(hullCtx, ptrOrdered.Get());
-            THeapIterator<TKeyLogoBlob, TMemRecLogoBlob, false> heapIt;
+            TAllSources<false> heapIt;
 
             auto snapFreshAppendix = sampler.PrepareAppendixTreeSnap(hullCtx);
-            TFreshAppendixTreeSnap::TBackwardIterator appendixTreeIt(hullCtx, &snapFreshAppendix);
-
             auto snapFreshData = sampler.PrepareFreshDataSnap({2, 5, 13, 17});
-            TFreshDataSnapshot<TKeyLogoBlob, TMemRecLogoBlob>::TBackwardIterator freshDataIt(hullCtx, &snapFreshData);
+            heapIt.Add(memIt);
+            heapIt.Add(readIt);
+            snapFreshAppendix.AddToHeap(hullCtx, heapIt);
+            snapFreshData.AddToHeap(hullCtx, heapIt);
 
-            memIt.PutToHeap(heapIt);
-            readIt.PutToHeap(heapIt);
-            appendixTreeIt.PutToHeap(heapIt);
-            freshDataIt.PutToHeap(heapIt);
-            auto key = CreateKey(100);
-            heapIt.Seek(key);
+            heapIt.Seek(CreateKey(100));
             TStringStream str;
             while (heapIt.Valid()) {
                 str << heapIt.GetCurKey().ToString();
@@ -267,39 +264,89 @@ namespace NKikimr {
             UNIT_ASSERT(!heapIt.Valid());
         }
 
-        template<typename TIterator>
-        void ForwardIterationBenchmark(TIterator &it, const char* description) {
-            THPTimer timer;
-            THeapIterator<TKeyLogoBlob, TMemRecLogoBlob, true> heapIt(&it);
-            heapIt.SeekToFirst();
-            while (heapIt.Valid()) {
-                heapIt.Next();
+        template <bool Forward>
+        void CheckMergeAndAdvance() {
+            TTestSampler sampler;
+            auto hullCtx = TestCtx.GetHullCtx();
+            auto fresh = sampler.PrepareFreshDataSnap({1, 2, 2, 3});
+            sampler.LoadAppendixTreeKeys({2, 4});
+            auto appendix = sampler.PrepareAppendixTreeSnap(hullCtx);
+            using TSegment = TFreshSegmentSnapshot<TKeyLogoBlob, TMemRecLogoBlob>;
+            using TIterator = std::conditional_t<Forward, typename TSegment::TForwardIterator,
+                typename TSegment::TBackwardIterator>;
+            TIterator it(hullCtx, &fresh);
+            appendix.AddToHeap(hullCtx, it);
+            it.Seek(CreateKey(2));
+            auto copy = it;
+
+            struct TMerger {
+                TVector<ui64> Versions;
+                static constexpr bool HaveToMergeData() { return false; }
+                void AddFromFresh(const TMemRecLogoBlob&, const TRope*, const TKeyLogoBlob& key, ui64 lsn) {
+                    UNIT_ASSERT(key == CreateKey(2));
+                    Versions.push_back(lsn);
+                }
+            };
+            if constexpr (Forward) {
+                auto lookup = it;
+                TMerger merger;
+                UNIT_ASSERT(!lookup.PutExactToMerger(CreateKey(5), &merger));
+                UNIT_ASSERT(lookup.PutExactToMerger(CreateKey(2), &merger));
+                UNIT_ASSERT_VALUES_EQUAL(merger.Versions, (TVector<ui64>{2, 3, 0}));
             }
-            STR << "HeapForwardIterator: " << timer.Passed() << "\n";
-            timer.Reset();
-            it.SeekToFirst();
-            while (it.Valid()) {
-                it.Next();
+            for (auto* reader : {&it, &copy}) {
+                TMerger merger;
+                UNIT_ASSERT(reader->Valid() && reader->GetCurKey() == CreateKey(2));
+                reader->PutToMergerAndAdvance(&merger);
+                UNIT_ASSERT_VALUES_EQUAL(merger.Versions, (TVector<ui64>{2, 3, 0}));
+                UNIT_ASSERT(reader->Valid() && reader->GetCurKey() == CreateKey(Forward ? 3 : 1));
+            }
+        }
+
+        Y_UNIT_TEST(ConsumeEqualKeysFromIndependentCopies) {
+            CheckMergeAndAdvance<true>();
+            CheckMergeAndAdvance<false>();
+        }
+
+        struct TCountRecords {
+            size_t Count = 0;
+            static constexpr bool HaveToMergeData() { return false; }
+            void AddFromFresh(const TMemRecLogoBlob&, const TRope*, const TKeyLogoBlob&, ui64) { ++Count; }
+            void AddFromSegment(const TMemRecLogoBlob&, const TDiskPart*, const TKeyLogoBlob&, ui64, const void*) { ++Count; }
+        };
+
+        template<typename TIterator>
+        void ForwardIterationBenchmark(TIterator& it, const char* description) {
+            THPTimer timer;
+            size_t keys = 0;
+            for (it.SeekToFirst(); it.Valid(); it.Next()) {
+                ++keys;
             }
             STR << description << ": " << timer.Passed() << "\n";
+            TCountRecords merger;
+            timer.Reset();
+            for (it.SeekToFirst(); it.Valid();) {
+                it.PutToMergerAndAdvance(&merger);
+            }
+            UNIT_ASSERT(merger.Count >= keys);
+            STR << "Merge and advance: " << timer.Passed() << "\n";
         }
 
         template<typename TIterator>
-        void BackwardIterationBenchmark(TIterator &it, const char* description, TKeyLogoBlob maxKey) {
+        void BackwardIterationBenchmark(TIterator& it, const char* description, TKeyLogoBlob maxKey) {
             THPTimer timer;
-            it.Seek(maxKey);
-            while (it.Valid()) {
-                it.Prev();
+            size_t keys = 0;
+            for (it.Seek(maxKey); it.Valid(); it.Prev()) {
+                ++keys;
             }
             STR << description << ": " << timer.Passed() << "\n";
-            THeapIterator<TKeyLogoBlob, TMemRecLogoBlob, false> heapIt(&it);
-
+            TCountRecords merger;
             timer.Reset();
-            heapIt.Seek(maxKey);
-            while (heapIt.Valid()) {
-                heapIt.Prev();
+            for (it.Seek(maxKey); it.Valid();) {
+                it.PutToMergerAndAdvance(&merger);
             }
-            STR << "HeapBackwardIterator: " << timer.Passed() << "\n";
+            UNIT_ASSERT(merger.Count >= keys);
+            STR << "Merge and advance: " << timer.Passed() << "\n";
         }
 
         Y_UNIT_TEST(HeapAppendixTreeForwardIteratorBenchmark) {

@@ -3,6 +3,7 @@
 #include "table_writer.h"
 #include "worker.h"
 
+#include <ydb/core/change_exchange/change_exchange.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
@@ -220,7 +221,7 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
         return ev;
     }
 
-    void CreateIndexBuildTable(TEnv<>& env) {
+    void CreateConsistentTable(TEnv<>& env) {
         env.CreateTable("/Root", *MakeTableDescription(TTestTableDescription{
             .Name = "Table",
             .KeyColumns = {"key"},
@@ -241,7 +242,7 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
 
     Y_UNIT_TEST(IndexBuildSwitchCheckpointAndReplay) {
         TEnv env;
-        CreateIndexBuildTable(env);
+        CreateConsistentTable(env);
 
         NKikimrReplication::TLocalTableWriterSettings settings;
         settings.SetIndexBuild(true);
@@ -280,9 +281,54 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
         UNIT_ASSERT_STRINGS_EQUAL(StripInPlace(afterCommit), "key = 1, value = direct\nkey = 2, value = local");
     }
 
+    Y_UNIT_TEST_TWIN(IndexBuildConsumesChecksumControls, AfterSwitch) {
+        TEnv env;
+        CreateConsistentTable(env);
+        NKikimrReplication::TLocalTableWriterSettings settings;
+        settings.SetIndexBuild(true);
+        if (AfterSwitch) {
+            settings.MutableIndexBuildProgress()->SetSwitchOffset(0);
+        }
+        auto writer = StartIndexBuildWriter(env, settings);
+        const TTopicMessage checkpoint({ 0, "", 0, {}, {}, nullptr, nullptr, 0, "", 3 },
+            R"({"checksum_checkpoint":{"ts":[200,1],"algorithm":"CityHash64","algorithm_version":1}})");
+        const auto skipped = env.Send<TEvService::TEvIndexBuildProgress>(writer, new TEvWorker::TEvData(0, "TestSource", { checkpoint }));
+        auto expected = settings.GetIndexBuildProgress();
+        expected.SetOffset(3);
+        UNIT_ASSERT_VALUES_EQUAL(skipped->Get()->Record.GetProgress().SerializeAsString(), expected.SerializeAsString());
+
+        // Replay the durable prefix, then consume the result and apply the following row in the same batch.
+        env.SendAsync(writer, new TEvents::TEvPoison());
+        *settings.MutableIndexBuildProgress() = skipped->Get()->Record.GetProgress();
+        writer = StartIndexBuildWriter(env, settings);
+        env.SendAsync(writer,
+            new TEvWorker::TEvData(0, "TestSource",
+                {
+                    checkpoint,
+                    TRecord(3, R"({"checksum_result":{"ts":[200,1],"algorithm":"CityHash64","algorithm_version":1,"status":"TIMEOUT"}})"),
+                    TRecord(4, R"({"key":[1],"update":{"value":"after"},"ts":[205,2]})"),
+                }));
+        if (AfterSwitch) {
+            const auto request = env.GetRuntime().GrabEdgeEvent<TEvService::TEvGetTxId>(env.GetSender());
+            UNIT_ASSERT_VALUES_EQUAL(request->Get()->Record.VersionsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(request->Get()->Record.GetVersions(0)), TRowVersion(205, 2));
+            env.SendAsync(writer, MakeTxIdResult({ { TRowVersion(210, 0), 123 } }));
+        } else {
+            TRowVersion(205, 2).ToProto(expected.MutableMaxVersion());
+        }
+        const auto applied = env.GetRuntime().GrabEdgeEvent<TEvService::TEvIndexBuildProgress>(env.GetSender());
+        expected.SetOffset(5);
+        UNIT_ASSERT_VALUES_EQUAL(applied->Get()->Record.GetProgress().SerializeAsString(), expected.SerializeAsString());
+        if (AfterSwitch) {
+            CommitWrites(env.GetRuntime(), { "/Root/Table" }, 123);
+        }
+        auto content = ReadShardedTable(env.GetRuntime(), "/Root/Table");
+        UNIT_ASSERT_STRINGS_EQUAL(StripInPlace(content), "key = 1, value = after");
+    }
+
     Y_UNIT_TEST(IndexBuildSeparatesLocalAndGlobalAssignmentsInFlight) {
         TEnv env;
-        CreateIndexBuildTable(env);
+        CreateConsistentTable(env);
 
         NKikimrReplication::TLocalTableWriterSettings settings;
         settings.SetIndexBuild(true);
@@ -377,6 +423,111 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
             TRecord(order++, R"({"resolved":[30,0]})"),
         }));
         env.GetRuntime().GrabEdgeEvent<TEvWorker::TEvPoll>(env.GetSender());
+    }
+
+    Y_UNIT_TEST(ShouldKeepSourceTransactionInOneCommitWhenVersionsInterleave) {
+        // given
+        TEnv env;
+        CreateConsistentTable(env);
+        const auto writer = env.GetRuntime().Register(CreateLocalTableWriter(
+            "/Root", env.GetPathId("/Root/Table"), EWriteMode::Consistent));
+        env.Send<TEvWorker::TEvHandshake>(writer, new TEvWorker::TEvHandshake());
+        env.Send<TEvService::TEvGetTxId>(writer, new TEvWorker::TEvData(0, "TestSource", {
+            TRecord(1, R"({"key":[1],"update":{"value":"first"},"ts":[5,9]})"),
+            TRecord(2, R"({"key":[2],"update":{"value":"second"},"ts":[15,7]})"),
+            TRecord(3, R"({"key":[3],"update":{"value":"first"},"ts":[5,9]})"),
+        }));
+        auto assignments = MakeTxIdResult({{TRowVersion(10, 0), 101}, {TRowVersion(20, 0), 102}});
+        TRowVersion(0, 0).ToProto(assignments->Record.MutableVersionTxIds(0)->MutableBegin());
+        TRowVersion(10, 0).ToProto(assignments->Record.MutableVersionTxIds(1)->MutableBegin());
+
+        // when
+        env.Send<TEvWorker::TEvPoll>(writer, std::move(assignments));
+
+        // then
+        CommitWrites(env.GetRuntime(), {"/Root/Table"}, 101);
+        auto rows = ReadShardedTable(env.GetRuntime(), "/Root/Table");
+        UNIT_ASSERT_STRINGS_EQUAL(StripInPlace(rows), "key = 1, value = first\nkey = 3, value = first");
+    }
+
+    Y_UNIT_TEST(ShouldRequestTxIdWhenCachedIntervalStartsAfterRecordVersion) {
+        // given
+        TEnv env;
+        CreateConsistentTable(env);
+        const auto writer = env.GetRuntime().Register(CreateLocalTableWriter(
+            "/Root", env.GetPathId("/Root/Table"), EWriteMode::Consistent));
+        env.Send<TEvWorker::TEvHandshake>(writer, new TEvWorker::TEvHandshake());
+        env.Send<TEvService::TEvGetTxId>(writer, new TEvWorker::TEvData(0, "TestSource", {
+            TRecord(1, R"({"key":[1],"update":{"value":"later"},"ts":[15,7]})"),
+        }));
+        auto later = MakeTxIdResult({{TRowVersion(20, 0), 102}});
+        TRowVersion(10, 0).ToProto(later->Record.MutableVersionTxIds(0)->MutableBegin());
+        env.Send<TEvWorker::TEvPoll>(writer, std::move(later));
+
+        // when
+        env.SendAsync(writer, new TEvWorker::TEvData(0, "TestSource", {
+            TRecord(2, R"({"key":[2],"update":{"value":"earlier"},"ts":[5,9]})"),
+        }));
+
+        // then
+        TAutoPtr<IEventHandle> next;
+        env.GetRuntime().GrabEdgeEvents<TEvService::TEvGetTxId, TEvWorker::TEvPoll>(next);
+        UNIT_ASSERT_VALUES_EQUAL(next->GetTypeRewrite(), TEvService::TEvGetTxId::EventType);
+    }
+
+    Y_UNIT_TEST(ShouldReleaseRecordsInTopicOrderWhenLaterIntervalIsAssignedFirst) {
+        // given
+        TEnv env(true, ERuntimeMode::Simulated);
+        CreateConsistentTable(env);
+        TVector<ui64> requested;
+        auto observer = env.GetRuntime().AddObserver<NChangeExchange::TEvChangeExchange::TEvRequestRecords>([&](auto& ev) {
+            for (const auto& record : ev->Get()->Records) {
+                requested.push_back(record.Order);
+            }
+        });
+        const auto writer = env.GetRuntime().Register(CreateLocalTableWriter(
+            "/Root", env.GetPathId("/Root/Table"), EWriteMode::Consistent));
+        env.Send<TEvWorker::TEvHandshake>(writer, new TEvWorker::TEvHandshake());
+        env.Send<TEvService::TEvGetTxId>(writer, new TEvWorker::TEvData(0, "TestSource", {
+            TRecord(1, R"({"key":[1],"update":{"value":"earlier"},"ts":[5,9]})"),
+            TRecord(2, R"({"key":[2],"update":{"value":"later"},"ts":[15,7]})"),
+        }));
+        auto later = MakeTxIdResult({{TRowVersion(20, 0), 102}});
+        TRowVersion(10, 0).ToProto(later->Record.MutableVersionTxIds(0)->MutableBegin());
+        env.SendAsync(writer, std::move(later));
+        auto earlier = MakeTxIdResult({{TRowVersion(10, 0), 101}});
+        TRowVersion(0, 0).ToProto(earlier->Record.MutableVersionTxIds(0)->MutableBegin());
+
+        // when
+        env.Send<TEvWorker::TEvPoll>(writer, std::move(earlier));
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(requested, TVector<ui64>({1, 2}));
+        CommitWrites(env.GetRuntime(), {"/Root/Table"}, 101);
+        auto rows = ReadShardedTable(env.GetRuntime(), "/Root/Table");
+        UNIT_ASSERT_STRINGS_EQUAL(StripInPlace(rows), "key = 1, value = earlier");
+    }
+
+    Y_UNIT_TEST(ShouldMatchRecordsInOffsetOrderWhenReplyHasNoIntervalBegin) {
+        // given
+        TEnv env;
+        CreateConsistentTable(env);
+        const auto writer = env.GetRuntime().Register(CreateLocalTableWriter(
+            "/Root", env.GetPathId("/Root/Table"), EWriteMode::Consistent));
+        env.Send<TEvWorker::TEvHandshake>(writer, new TEvWorker::TEvHandshake());
+        env.Send<TEvService::TEvGetTxId>(writer, new TEvWorker::TEvData(0, "TestSource", {
+            TRecord(1, R"({"key":[1],"update":{"value":"first"},"ts":[5,9]})"),
+            TRecord(2, R"({"key":[2],"update":{"value":"second"},"ts":[15,7]})"),
+            TRecord(3, R"({"key":[3],"update":{"value":"first"},"ts":[5,9]})"),
+        }));
+
+        // when
+        env.Send<TEvWorker::TEvPoll>(writer, MakeTxIdResult({{TRowVersion(10, 0), 101}, {TRowVersion(20, 0), 102}}));
+
+        // then
+        CommitWrites(env.GetRuntime(), {"/Root/Table"}, 101);
+        auto rows = ReadShardedTable(env.GetRuntime(), "/Root/Table");
+        UNIT_ASSERT_STRINGS_EQUAL(StripInPlace(rows), "key = 1, value = first");
     }
 
     Y_UNIT_TEST(WaitTxIds) {

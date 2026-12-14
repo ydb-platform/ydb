@@ -15,7 +15,6 @@ LIBRARY()
         SRCS(
             s3.cpp
             s3_delete.cpp
-            s3_retire.cpp
             s3_scan.cpp
             s3_upload.cpp
             s3_write.cpp
@@ -27,20 +26,22 @@ LIBRARY()
         blob_depot.cpp
         blob_depot.h
         config.cpp
-        s3_put_timeout.h
-        defs.h
         config.h
+        defs.h
         types.h
         wakeup_timer.h
         events.h
         schema.h
 
         agent.cpp
+        bridge_scan.cpp
         assimilator.cpp
         assimilator.h
         blob_depot_tablet.h
         blocks.cpp
         blocks.h
+        cooling_index.cpp
+        cooling_index.h
         coro_tx.cpp
         coro_tx.h
         data.cpp
@@ -58,6 +59,7 @@ LIBRARY()
         garbage_collection.h
         given_id_range.cpp
         group_metrics_exchange.cpp
+        hot_write_admission.cpp
         mon_main.cpp
         mon_main.h
         move_data.cpp

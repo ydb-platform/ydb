@@ -11,6 +11,7 @@
 #include <ydb/core/client/metadata/functions_metadata.h>
 #include <ydb/core/client/metadata/types_metadata.h>
 #include <ydb/core/client/minikql_compile/mkql_compile_service.h>
+#include <ydb/core/client/scheme_cache_lib/mkql_compile_service.h>
 #include <ydb/core/client/server/ic_nodes_cache_service.h>
 #include <ydb/core/client/server/msgbus_server.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
@@ -77,7 +78,6 @@
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/test_tablet/test_tablet.h>
 #include <ydb/core/testlib/basics/runtime.h>
-#include <ydb/core/tx/cdc_aggregator/tablet/tablet.h>
 #include <ydb/core/tx/columnshard/columnshard.h>
 #include <ydb/core/tx/columnshard/data_accessor/cache_policy/policy.h>
 #include <ydb/core/tx/columnshard/flow_control_manager/flow_control_manager_service.h>
@@ -1259,10 +1259,6 @@ namespace Tests {
         localConfig.TabletClassInfo[TTabletTypes::WasmCompileController] =
             TLocalConfig::TTabletClassInfo(new TTabletSetupInfo(
                 &NUdfStore::CreateWasmCompileController, TMailboxType::Revolving, appData.UserPoolId,
-                TMailboxType::Revolving, appData.SystemPoolId));
-        localConfig.TabletClassInfo[TTabletTypes::CdcAggregator] =
-            TLocalConfig::TTabletClassInfo(new TTabletSetupInfo(
-                &NCdcAggregator::CreateCdcAggregator, TMailboxType::Revolving, appData.UserPoolId,
                 TMailboxType::Revolving, appData.SystemPoolId));
     }
 

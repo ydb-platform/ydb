@@ -2,7 +2,12 @@
 
 #include "snapshot.h"
 
-#include <ydb/core/kqp/counters/kqp_counters.h>
+#include <library/cpp/monlib/dynamic_counters/counters.h>
+
+#include <util/system/mutex.h>
+#include <util/system/spinlock.h>
+
+#include <array>
 
 namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
 
@@ -34,6 +39,8 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
         std::atomic<ui64> CpuUsage = 0;
         std::atomic<ui64> CpuMaxDemand = 0;
         std::atomic<ui64> CpuThrottle = 0;
+
+        double CpuRemains = 0;
 
         std::atomic<ui64> CpuBurstUsage = 0;
         std::atomic<ui64> CpuBurstUsageResume = 0;
@@ -90,9 +97,9 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
         TSchedulableTaskList SchedulableTasks; // protected by TasksMutex
     };
 
-    class TPool : public TTreeElement, public NHdrf::TPool<ETreeType::DYNAMIC> {
+    class TPool : public TTreeElement, public NHdrf::TPool<ETreeType::DYNAMIC>, public std::enable_shared_from_this<TPool> {
     public:
-        TPool(const TPoolId& id, const TIntrusivePtr<TKqpCounters>& counters);
+        TPool(const TPoolId& id, const NMonitoring::TDynamicCounterPtr& counters);
 
         NSnapshot::TPool* TakeSnapshot() override;
 
@@ -108,16 +115,16 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
         }
 
     protected:
-        virtual NSnapshot::TPool* CreateSnapshot(const NStatic::TPoolPtr& pool) const;
+        virtual NSnapshot::TPool* CreateSnapshot(const NStatic::TPoolPtr& pool);
     };
 
     // The memory of the default pool is accounted, but not limited by the pool itself
     class TDefaultPool : public TPool {
     public:
-        TDefaultPool(const TPoolId& id, const TIntrusivePtr<TKqpCounters>& counters);
+        TDefaultPool(const TPoolId& id, const NMonitoring::TDynamicCounterPtr& counters);
 
     protected:
-        NSnapshot::TPool* CreateSnapshot(const NStatic::TPoolPtr& pool) const override;
+        NSnapshot::TPool* CreateSnapshot(const NStatic::TPoolPtr& pool) override;
     };
 
     class TDatabase : public TPool {
@@ -129,7 +136,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
 
     class TRoot : public TPool, public TSnapshotSwitch<NSnapshot::TRootPtr> {
     public:
-        explicit TRoot(const TIntrusivePtr<TKqpCounters>& counters);
+        explicit TRoot(const NMonitoring::TDynamicCounterPtr& counters, TTimeProviderPtr timeProvider = {});
 
         void AddDatabase(const TDatabasePtr& database);
         void RemoveDatabase(const TDatabaseId& databaseId);
@@ -146,6 +153,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
         }
 
     private:
+        const TTimeProviderPtr TimeProvider;
         NStatic::TRootPtr StaticTree = std::make_shared<const NStatic::TRoot>();
         struct {
             NMonitoring::TDynamicCounters::TCounterPtr TotalCpuLimit;

@@ -33,7 +33,7 @@ namespace NDeprecatedUserData {
     }
 
     void Parse(const TString& data, ui64& offset, ui32& gen, ui32& step, TString& session) {
-        AFL_ENSURE(sizeof(ui64) <= data.size());
+        YDB_LOG_ENSURE(sizeof(ui64) <= data.size());
 
         offset = *reinterpret_cast<const ui64*>(data.c_str());
         gen = 0;
@@ -56,7 +56,8 @@ TUserInfo::TUserInfo(
     const ui32 partition, const TString& session, ui64 partitionSession, ui32 gen, ui32 step, i64 offset,
     const ui64 readOffsetRewindSum, const TString& dcId, TInstant readFromTimestamp,
     const TString& dbPath, bool meterRead, const TActorId& pipeClient, bool anyCommits,
-    const std::optional<TString>& committedMetadata
+    const std::optional<TString>& committedMetadata,
+    bool exportCounters
 )
     : TUserInfoBase{user, readRuleGeneration, session, gen, step, offset, anyCommits, important, availabilityPeriod,
                     readFromTimestamp, partitionSession, pipeClient, {}, committedMetadata}
@@ -90,13 +91,17 @@ TUserInfo::TUserInfo(
             LabeledCounters = CreateProtobufTabletLabeledCounters<EClientLabeledCounters_descriptor>(
                 EscapeBadChars(user) + "||" + EscapeBadChars(topicConverter->GetClientsideName()), partition, dbPath);
 
-            SetupStreamCounters(streamCountersSubgroup);
+            if (exportCounters) {
+                SetupStreamCounters(streamCountersSubgroup);
+            }
         } else {
             LabeledCounters = CreateProtobufTabletLabeledCounters<EClientLabeledCounters_descriptor>(
                 user + "/" + (ImporantOrExtendedAvailabilityPeriod(*this) ? "1" : "0") + "/" + topicConverter->GetClientsideName(),
                 partition);
 
-            SetupTopicCounters(ctx, dcId, ToString<ui32>(partition));
+            if (exportCounters) {
+                SetupTopicCounters(ctx, dcId, ToString<ui32>(partition));
+            }
         }
     }
 }
@@ -166,14 +171,14 @@ void TUserInfo::ReadDone(const TActorContext& ctx, const TInstant& now, ui64 rea
         avg.Update(readSize, now);
     }
     AvgReadMessages.Update(readCount, now);
-    AFL_ENSURE(ActiveReads > 0);
+    YDB_LOG_ENSURE(ActiveReads > 0);
     --ActiveReads;
     UpdateReadingTimeAndState(endOffset, now);
     ReadTimestamp = now;
 }
 
 static TUserInfo::TPerPartitionCounters CreateDetailedMetricsForSubgroup(const TString& user, NMonitoring::TDynamicCounterPtr subgroup) {
-    AFL_ENSURE(subgroup);
+    YDB_LOG_ENSURE(subgroup);
 
     bool fcc = AppData()->PQConfig.GetTopicsAreFirstClassCitizen();
 
@@ -212,8 +217,18 @@ void TUserInfo::ResetDetailedMetrics() {
     PerPartitionCounters.clear();
 }
 
+void TUserInfo::ResetCounters() {
+    BytesRead = {};
+    MsgsRead = {};
+    BytesReadGrpc = {};
+    MsgsReadGrpc = {};
+    BytesReadFromDC.clear();
+    ReadTimeLag.reset();
+    Counter.ResetCounter();
+}
+
 void TUserInfo::SetupStreamCounters(NMonitoring::TDynamicCounterPtr subgroup) {
-    AFL_ENSURE(subgroup);
+    YDB_LOG_ENSURE(subgroup);
     TVector<std::pair<TString, TString>> subgroups;
     if (!NoConsumer) {
         subgroups.push_back({"consumer", MetricsConsumerName(User)});
@@ -342,9 +357,9 @@ TUsersInfoStorage::TUsersInfoStorage(
 }
 
 void TUsersInfoStorage::Init(TActorId tabletActor, TActorId partitionActor, const TActorContext& ctx) {
-    AFL_ENSURE(UsersInfo.empty());
-    AFL_ENSURE(!TabletActor);
-    AFL_ENSURE(!PartitionActor);
+    YDB_LOG_ENSURE(UsersInfo.empty());
+    YDB_LOG_ENSURE(!TabletActor);
+    YDB_LOG_ENSURE(!PartitionActor);
     TabletActor = tabletActor;
     PartitionActor = partitionActor;
 
@@ -358,8 +373,8 @@ void TUsersInfoStorage::Init(TActorId tabletActor, TActorId partitionActor, cons
 }
 
 void TUsersInfoStorage::ParseDeprecated(const TString& key, const TString& data, const TActorContext& ctx) {
-    AFL_ENSURE(key.size() >= TKeyPrefix::MarkedSize());
-    AFL_ENSURE(key[TKeyPrefix::MarkPosition()] == TKeyPrefix::MarkUserDeprecated);
+    YDB_LOG_ENSURE(key.size() >= TKeyPrefix::MarkedSize());
+    YDB_LOG_ENSURE(key[TKeyPrefix::MarkPosition()] == TKeyPrefix::MarkUserDeprecated);
     TString user = key.substr(TKeyPrefix::MarkedSize());
 
     TUserInfo* userInfo = GetIfExists(user);
@@ -372,7 +387,9 @@ void TUsersInfoStorage::ParseDeprecated(const TString& key, const TString& data,
     ui32 step = 0;
     TString session;
     NDeprecatedUserData::Parse(data, offset, gen, step, session);
-    AFL_ENSURE(offset <= (ui64)Max<i64>())("description", "Offset is too big")("offset", offset);
+    YDB_LOG_ENSURE(offset <= (ui64)Max<i64>(),
+        {"description", "Offset is too big"},
+        {"offset", offset});
 
     if (!userInfo) {
         Create(ctx, user, 0, false, TDuration::Zero(), session, 0, gen, step, static_cast<i64>(offset), 0, TInstant::Zero(), {}, false);
@@ -385,17 +402,19 @@ void TUsersInfoStorage::ParseDeprecated(const TString& key, const TString& data,
 }
 
 void TUsersInfoStorage::Parse(const TString& key, const TString& data, const TActorContext& ctx) {
-    AFL_ENSURE(key.size() >= TKeyPrefix::MarkedSize());
-    AFL_ENSURE(key[TKeyPrefix::MarkPosition()] == TKeyPrefix::MarkUser);
+    YDB_LOG_ENSURE(key.size() >= TKeyPrefix::MarkedSize());
+    YDB_LOG_ENSURE(key[TKeyPrefix::MarkPosition()] == TKeyPrefix::MarkUser);
     TString user = key.substr(TKeyPrefix::MarkedSize());
 
-    AFL_ENSURE(sizeof(ui64) <= data.size());
+    YDB_LOG_ENSURE(sizeof(ui64) <= data.size());
 
     NKikimrPQ::TUserInfo userData;
     bool res = userData.ParseFromString(data);
-    AFL_ENSURE(res);
+    YDB_LOG_ENSURE(res);
 
-    AFL_ENSURE(userData.GetOffset() <= (ui64)Max<i64>())("description", "Offset is too big")("offset", userData.GetOffset());
+    YDB_LOG_ENSURE(userData.GetOffset() <= (ui64)Max<i64>(),
+        {"description", "Offset is too big"},
+        {"offset", userData.GetOffset()});
     i64 offset = static_cast<i64>(userData.GetOffset());
 
     TUserInfo* userInfo = GetIfExists(user);
@@ -415,17 +434,18 @@ void TUsersInfoStorage::Parse(const TString& key, const TString& data, const TAc
         userInfo->ReadRuleGeneration = userData.GetReadRuleGeneration();
     }
     userInfo = GetIfExists(user);
-    AFL_ENSURE(userInfo);
+    YDB_LOG_ENSURE(userInfo);
     userInfo->Parsed = true;
 }
 
 void TUsersInfoStorage::Remove(const TString& user, const TActorContext&) {
     auto it = UsersInfo.find(user);
-    AFL_ENSURE(it != UsersInfo.end());
+    YDB_LOG_ENSURE(it != UsersInfo.end());
     if (ImporantOrExtendedAvailabilityPeriod(*it->second)) {
         UpdateImportantExtSlice(it->second.Get(), EImportantSliceAction::Remove);
     } else {
-        AFL_ENSURE(!ImportantExtUsersInfoSlice.contains(user))("user", user);
+        YDB_LOG_ENSURE(!ImportantExtUsersInfoSlice.contains(user),
+            {"user", user});
     }
     UsersInfo.erase(it);
 }
@@ -501,6 +521,9 @@ static bool DetailedMetricsAreEnabledForConsumer(const NKikimrPQ::TPQTabletConfi
 }
 
 TUsersInfoStorage::TDetailedCounterSubgroup TUsersInfoStorage::GetConsumerCounterSubgroup(const TActorContext& ctx, const NKikimrPQ::TPQTabletConfig_TConsumer& consumerConfig) const {
+    if (Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED) {
+        return {nullptr, consumerConfig.GetMonitoringProjectId()};
+    }
     if (!DetailedMetricsAreEnabledForConsumer(consumerConfig)) {
         return {nullptr, consumerConfig.GetMonitoringProjectId()};
     }
@@ -518,6 +541,19 @@ static TStackOnlyVec<::NMonitoring::TDynamicCounterPtr, 2> FilterDetailedMetrics
         }
     }
     return result;
+}
+
+void TUsersInfoStorage::SetupCounters(const TActorContext& ctx) {
+    const bool exportCounters = !Config.HasMetricsLevel() || Config.GetMetricsLevel() != METRICS_LEVEL_DISABLED;
+    for (auto&& [userName, userInfo] : GetAll()) {
+        if (!exportCounters) {
+            userInfo.ResetCounters();
+        } else if (AppData()->PQConfig.GetTopicsAreFirstClassCitizen()) {
+            userInfo.SetupStreamCounters(StreamCountersSubgroup);
+        } else {
+            userInfo.SetupTopicCounters(ctx, DCId, ToString(Partition));
+        }
+    }
 }
 
 void TUsersInfoStorage::SetupDetailedMetrics(const TActorContext& ctx) {
@@ -579,7 +615,8 @@ TIntrusivePtr<TUserInfo> TUsersInfoStorage::CreateUserInfo(const TActorContext& 
         ctx, StreamCountersSubgroup, FilterDetailedMetricsSubgroups(partitionSubgroup, consumerSubgroup),
         user, readRuleGeneration, important, availabilityPeriod, TopicConverter, Partition,
         session, partitionSessionId, gen, step, offset, readOffsetRewindSum, DCId, readFromTimestamp, DbPath,
-        meterRead, pipeClient, anyCommits, committedMetadata
+        meterRead, pipeClient, anyCommits, committedMetadata,
+        !Config.HasMetricsLevel() || Config.GetMetricsLevel() != METRICS_LEVEL_DISABLED
     );
     if (consumerConfig) {
         userInfo->Type = consumerConfig->GetType();
@@ -605,7 +642,7 @@ TUserInfo& TUsersInfoStorage::Create(
                                               gen, step, offset, readOffsetRewindSum, readFromTimestamp, pipeClient,
                                               anyCommits, committedMetadata);
     auto result = UsersInfo.emplace(user, userInfo);
-    AFL_ENSURE(result.second);
+    YDB_LOG_ENSURE(result.second);
     if (ImporantOrExtendedAvailabilityPeriod(*userInfo)) {
         UpdateImportantExtSlice(userInfo.Get(), EImportantSliceAction::Insert);
     }
@@ -617,11 +654,13 @@ void TUsersInfoStorage::UpdateImportantExtSlice(TUserInfo* userInfo, EImportantS
     switch (action) {
         using enum EImportantSliceAction;
         case Insert: {
-            AFL_ENSURE(ImportantExtUsersInfoSlice.emplace(userInfo->User, userInfo).second)("user", userInfo->User);
+            YDB_LOG_ENSURE(ImportantExtUsersInfoSlice.emplace(userInfo->User, userInfo).second,
+                {"user", userInfo->User});
             break;
         }
         case Remove: {
-            AFL_ENSURE(ImportantExtUsersInfoSlice.erase(userInfo->User) > 0)("user", userInfo->User);
+            YDB_LOG_ENSURE(ImportantExtUsersInfoSlice.erase(userInfo->User) > 0,
+                {"user", userInfo->User});
             break;
         }
     }

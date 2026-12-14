@@ -33,6 +33,9 @@ void TSchemeShard::TIndexBuilder::TTxBase::ApplyState(NTabletFlatExecutor::TTran
             state == TIndexBuildInfo::EState::Done) {
             buildInfo.EndTime = TAppData::TimeProvider->Now();
         }
+        if (buildInfo.State == TIndexBuildInfo::EState::Applying && state != buildInfo.State) {
+            Self->ClearHnswProbeAlias(buildInfo);
+        }
         buildInfo.State = state;
 
         NIceDb::TNiceDb db(txc.DB);
@@ -277,6 +280,7 @@ void TSchemeShard::TIndexBuilder::TTxBase::Fill(NKikimrIndexBuilder::TIndexBuild
     case TIndexBuildInfo::EState::AlterSequence:
     case TIndexBuildInfo::EState::AlterIndexTable:
     case TIndexBuildInfo::EState::PrepareValidation:
+    case TIndexBuildInfo::EState::PrepareVectorIndex:
         index.SetState(Ydb::Table::IndexBuildState::STATE_TRANSFERING_DATA);
         index.SetProgress(indexInfo.CalcProgressPercent());
         break;

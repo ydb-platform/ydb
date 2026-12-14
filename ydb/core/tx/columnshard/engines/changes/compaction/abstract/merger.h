@@ -210,11 +210,22 @@ public:
 class TMergingContext {
 private:
     std::vector<std::shared_ptr<NArrow::TGeneralContainer>> InputContainers;
+    std::vector<ISnapshotSchema::TPtr> PortionSchemas;
 
 public:
-    TMergingContext(const std::vector<std::shared_ptr<NArrow::TGeneralContainer>>& inputContainers)
+    TMergingContext(
+        const std::vector<std::shared_ptr<NArrow::TGeneralContainer>>& inputContainers, std::vector<ISnapshotSchema::TPtr> portionSchemas = {})
         : InputContainers(inputContainers)
+        , PortionSchemas(std::move(portionSchemas))
     {
+    }
+
+    const std::vector<std::shared_ptr<NArrow::TGeneralContainer>>& GetInputContainers() const {
+        return InputContainers;
+    }
+
+    const std::vector<ISnapshotSchema::TPtr>& GetPortionSchemas() const {
+        return PortionSchemas;
     }
 };
 
@@ -336,6 +347,11 @@ public:
         const TArrayImpl& GetCurrentDataChunk() const {
             YDB_LOG_VERIFY(CurrentArray);
             return *CurrentArray;
+        }
+
+        ui32 GetCurrentChunkIndex() const {
+            YDB_LOG_VERIFY(CurrentChunk);
+            return CurrentChunk->GetAddress().GetAddress(0).GetChunkIndex();
         }
 
         [[nodiscard]] bool MoveToPosition(const ui32 globalPosition) {

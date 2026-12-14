@@ -106,6 +106,7 @@ namespace NInterconnect {
                                 TABLEH() { str << "Clock skew"; }
                                 TABLEH() { str << "Scope id"; }
                                 TABLEH() { str << "Encryption"; }
+                                TABLEH() { str << "Compression"; }
                                 TABLEH() { str << "LastSessionDieTime"; }
                                 TABLEH() { str << "TotalOutputQueueSize"; }
                                 TABLEH() { str << "Connected"; }
@@ -139,6 +140,7 @@ namespace NInterconnect {
                                         const char *color = kv.second.Encryption != "none" ? "green" : "red";
                                         str << "<font color='" << color << "'>" << kv.second.Encryption << "</font>";
                                     }
+                                    TABLED() { str << kv.second.Compression; }
                                     TABLED() {
                                         if (kv.second.LastSessionDieTime != TInstant::Zero()) {
                                             str << kv.second.LastSessionDieTime;
@@ -192,6 +194,7 @@ namespace NInterconnect {
                     JSON(Ping, toString)
                     JSON(ClockSkew, id)
                     JSON(Encryption, id)
+                    JSON(Compression, id)
 #undef JSON
 
                     json[ToString(nodeId)] = item;

@@ -173,11 +173,23 @@ public:
 
         context.OnComplete.UnbindMsgFromPipe(OperationId, tabletId, txState->TargetPathId);
 
+        NIceDb::TNiceDb db(context.GetDB());
+        const auto& record = ev->Get()->Record;
+        auto alterData = context.SS->Replications.at(txState->TargetPathId)->AlterData;
+        Y_ABORT_UNLESS(alterData);
+        if (record.HasSchemaSyncEnabled() && !record.GetSchemaSyncEnabled()
+            && alterData->Description.GetConfig().GetSchemaSync().GetEnabled())
+        {
+            // The controller fell back to the fixed set of targets.
+            alterData->Description.MutableConfig()->MutableSchemaSync()->SetEnabled(false);
+            alterData->Description.MutableConfig()->MutableSchemaSync()->ClearFollowTopics();
+            context.SS->PersistReplicationAlter(db, txState->TargetPathId, *alterData);
+        }
+
         if (!txState->ShardsInProgress.empty()) {
             return false;
         }
 
-        NIceDb::TNiceDb db(context.GetDB());
         context.SS->ChangeTxState(db, OperationId, TTxState::Propose);
         context.OnComplete.ActivateTx(OperationId);
 
@@ -339,6 +351,18 @@ private:
                 conf.GetSrcConnectionParams().GetStaticCredentials().HasUser();
         };
 
+        if (desc.GetConfig().GetSchemaSync().GetEnabled() && newConf.HasSrcConnectionParams()) {
+            const auto& oldParams = desc.GetConfig().GetSrcConnectionParams();
+            const auto& newParams = newConf.GetSrcConnectionParams();
+            if ((newParams.HasEndpoint() && newParams.GetEndpoint() != oldParams.GetEndpoint())
+                || (newParams.HasDatabase() && newParams.GetDatabase() != oldParams.GetDatabase()))
+            {
+                result.SetError(NKikimrScheme::StatusInvalidParameter,
+                    "Cannot change the source endpoint or database of a replication with schema sync");
+                return false;
+            }
+        }
+
         if (newConf.HasSrcConnectionParams() && newConf.GetSrcConnectionParams().HasStaticCredentials()) {
             if (!isUserSet(newConf) && !(desc.HasConfig() && isUserSet(desc.GetConfig()))) {
                 result.SetError(NKikimrScheme::StatusInvalidParameter, "User is not set");
@@ -346,6 +370,13 @@ private:
             }
         }
         return true;
+    }
+
+    bool IsSchemaSyncFallback(const NKikimrSchemeOp::TReplicationDescription& op) const {
+        auto rest = op.GetConfig();
+        rest.ClearSchemaSync();
+        return Transaction.GetInternal() && !op.GetConfig().GetSchemaSync().GetEnabled()
+            && !rest.ByteSizeLong() && !op.HasAlterTransfer();
     }
 
 public:
@@ -437,7 +468,14 @@ public:
             return result;
         }
 
-        if (op.HasConfig() && !ValidateAlterConfig(*result, replication->Description, op.GetConfig())) {
+        // Only the controller reports its fallback to the fixed set of targets, in any state.
+        const bool schemaSyncFallback = op.HasConfig() && op.GetConfig().HasSchemaSync();
+        if (schemaSyncFallback && !IsSchemaSyncFallback(op)) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, "Schema sync can only be set when creating replication");
+            return result;
+        }
+
+        if (op.HasConfig() && !schemaSyncFallback && !ValidateAlterConfig(*result, replication->Description, op.GetConfig())) {
             return result;
         }
 
@@ -449,6 +487,12 @@ public:
 
         if (op.HasState()) {
             alterData->Description.MutableState()->CopyFrom(op.GetState());
+        }
+
+        if (schemaSyncFallback && alterData->Description.GetConfig().HasSchemaSync()) {
+            auto& schemaSync = *alterData->Description.MutableConfig()->MutableSchemaSync();
+            schemaSync.SetEnabled(false);
+            schemaSync.ClearFollowTopics();
         }
 
         if (op.HasConfig()) {

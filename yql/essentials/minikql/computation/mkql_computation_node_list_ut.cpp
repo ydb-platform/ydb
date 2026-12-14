@@ -6,7 +6,7 @@
 namespace NKikimr::NMiniKQL {
 Y_UNIT_TEST_SUITE(TestListRepresentation) {
 Y_UNIT_TEST(Test) {
-    TMemoryUsageInfo memInfo(TStringBuf("test"));
+    TMemoryUsageHolder memInfo(TStringBuf("test"));
     TScopedAlloc alloc(__LOCATION__);
     using TListType = TListRepresentation<ui32, 256>;
     TListType list1;

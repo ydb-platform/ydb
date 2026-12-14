@@ -56,6 +56,11 @@ void Fail(TInventoryResult& result, TStringBuf status) {
     result.Error = status;
 }
 
+void Fail(TDatabaseResult& result, TStringBuf status) {
+    result.Rpc.Success = false;
+    result.Rpc.Status = status;
+}
+
 struct TTokenFactory final : NYdb::ICredentialsProviderFactory {
     std::shared_ptr<TTokenSource> Source;
 
@@ -177,6 +182,47 @@ public:
         Clients.erase(endpoint);
     }
 
+    void ReadDatabases(TRpcRequest request, EYdbMethod method, TString database,
+        std::function<void(TDatabaseResult)> completed) override
+    {
+        TDatabaseResult base;
+        base.Rpc.Request = std::move(request);
+        base.Rpc.Method = method;
+        base.Database = database;
+        auto* client = Find(base.Rpc.Request);
+        if (!client) {
+            CompleteInvalid(std::move(base), std::move(completed));
+            return;
+        }
+        const auto timeout = Timing.ReadTimeout;
+        if (WireMethod(method) == EYdbMethod::DatabaseStorage) {
+            Launch(std::move(base), std::move(completed), [client, timeout] {
+                return client->Bridge.ListDatabaseSynchronization(NYdb::NBridge::TListDatabaseSynchronizationSettings()
+                    .OperationTimeout(timeout).ClientTimeout(timeout + DatabaseRpcDeadlineSlack));
+            }, DecodeDatabaseStorage);
+        } else if (WireMethod(method) == EYdbMethod::DatabaseList) {
+            Launch(std::move(base), std::move(completed), [client, timeout] {
+                return client->Cms.ListDatabases(NYdb::NCms::TListDatabasesSettings()
+                    .OperationTimeout(timeout).ClientTimeout(timeout + DatabaseRpcDeadlineSlack));
+            }, [](const auto& reply, TRpcResult rpc, const TRedactor& redactor) {
+                TDatabaseResult result;
+                result.Rpc = std::move(rpc);
+                FillStatus(result.Rpc, reply, redactor);
+                if (result.Rpc.Success) {
+                    result.Paths = reply.GetPaths();
+                }
+                return result;
+            });
+        } else {
+            Launch(std::move(base), std::move(completed), [client, timeout, database] {
+                return client->Cms.GetDatabaseStatus(Std(database), NYdb::NCms::TGetDatabaseStatusSettings()
+                    .OperationTimeout(timeout).ClientTimeout(timeout + DatabaseRpcDeadlineSlack));
+            }, [database](const auto& reply, TRpcResult rpc, const TRedactor& redactor) {
+                return DecodeDatabaseOwner(reply, std::move(rpc), redactor, database);
+            });
+        }
+    }
+
     void Discover(TRpcRequest request, std::function<void(TInventoryResult)> completed) override {
         TInventoryResult base;
         base.Rpc.Request = std::move(request);
@@ -263,12 +309,14 @@ private:
         TString Pile;
         NYdb::NBridge::TBridgeClient Bridge;
         NYdb::NMonitoring::TMonitoringClient Monitoring;
+        NYdb::NCms::TCmsClient Cms;
         NYdb::NConfig::TConfigClient Config;
 
         TClients(const NYdb::TDriver& driver, const TEndpoint& endpoint, const TString& pile)
             : Pile(pile)
             , Bridge(driver, MakePinnedClientSettings(endpoint))
             , Monitoring(driver, MakePinnedClientSettings(endpoint))
+            , Cms(driver, MakePinnedClientSettings(endpoint))
             , Config(driver, MakePinnedClientSettings(endpoint)) {
         }
     };
@@ -600,20 +648,36 @@ TInventoryResult DecodeInventoryResult(const NYdb::NDiscovery::TListEndpointsRes
     return decoded;
 }
 
-TString ToString(EYdbMethod method) {
+EYdbMethod WireMethod(EYdbMethod method) {
     switch (method) {
+        case EYdbMethod::DatabaseRecheck: return EYdbMethod::DatabaseStorage;
+        case EYdbMethod::DatabaseListRecheck: return EYdbMethod::DatabaseList;
+        case EYdbMethod::DatabaseOwnerRecheck: return EYdbMethod::DatabaseOwner;
+        default: return method;
+    }
+}
+
+TString ToString(EYdbMethod method) {
+    switch (WireMethod(method)) {
         case EYdbMethod::PlainState:
             return "get_cluster_state";
         case EYdbMethod::ConnectivityState:
             return "get_cluster_state_connectivity";
         case EYdbMethod::SelfCheck:
             return "self_check";
+        case EYdbMethod::DatabaseStorage:
+            return "list_database_synchronization";
+        case EYdbMethod::DatabaseList:
+            return "list_databases";
+        case EYdbMethod::DatabaseOwner:
+            return "get_database_status";
         case EYdbMethod::Inventory:
             return "endpoint_inventory";
         case EYdbMethod::Update:
             return "update_cluster_state";
+        default:
+            return "OTHER";
     }
-    return "OTHER";
 }
 
 TString SdkStatusName(NYdb::EStatus status) {
@@ -642,6 +706,66 @@ EMutationOutcome ClassifyUpdateOutcome(NYdb::EStatus status) {
         default:
             return EMutationOutcome::Ambiguous;
     }
+}
+
+TDatabaseResult DecodeDatabaseStorage(const NYdb::NBridge::TListDatabaseSynchronizationResult& result,
+    TRpcResult rpc, const TRedactor& redactor)
+{
+    TDatabaseResult decoded;
+    decoded.Rpc = std::move(rpc);
+    FillStatus(decoded.Rpc, result, redactor);
+    if (!decoded.Rpc.Success) {
+        return decoded;
+    }
+    auto storage = std::make_shared<TDatabaseStorage>();
+    storage->Generation = result.GetClusterStateGeneration();
+    storage->ObservedAt = result.GetObservedAt();
+    storage->SentAt = decoded.Rpc.SentAt;
+    for (const auto& row : result.GetDatabases()) {
+        if (!row.DatabasePath || row.DatabasePath->empty()) {
+            storage->Unattributed = true;
+            continue;
+        }
+        TDatabaseCopy copy;
+        switch (row.StorageMode) {
+            case NYdb::NBridge::EStorageMode::Ordinary: copy.Mode = EStorageMode::Ordinary; break;
+            case NYdb::NBridge::EStorageMode::Bridged: copy.Mode = EStorageMode::Bridged; break;
+            case NYdb::NBridge::EStorageMode::Mixed: copy.Mode = EStorageMode::Mixed; break;
+            default: break; // Preserve unknown storage modes as unspecified.
+        }
+        const auto& counts = row.Groups;
+        // Match the storage controller and Viewer aggregate precedence.
+        if (!counts.Required) {
+            copy.Sync = ESynchronizationStatus::NotRequired;
+        } else if (counts.Synced == counts.Required) {
+            copy.Sync = ESynchronizationStatus::Synced;
+        } else if (counts.Syncing) {
+            copy.Sync = ESynchronizationStatus::Syncing;
+        } else {
+            copy.Sync = counts.Unknown ? ESynchronizationStatus::Unknown : ESynchronizationStatus::Pending;
+        }
+        auto& copies = storage->Owners[TString(*row.DatabasePath)];
+        if (!copies.emplace(row.PileName, std::move(copy)).second) {
+            Fail(decoded, "AMBIGUOUS_DATABASE_STORAGE");
+            return decoded;
+        }
+    }
+    decoded.Storage = std::move(storage);
+    return decoded;
+}
+
+TDatabaseResult DecodeDatabaseOwner(const NYdb::NCms::TGetDatabaseStatusResult& result,
+    TRpcResult rpc, const TRedactor& redactor, const TString& database)
+{
+    TDatabaseResult decoded;
+    decoded.Rpc = std::move(rpc);
+    decoded.Database = database;
+    FillStatus(decoded.Rpc, result, redactor);
+    if (decoded.Rpc.Success && result.GetPath() == Std(database)) {
+        const auto* shared = std::get_if<NYdb::NCms::TServerlessResources>(&result.GetResourcesKind());
+        decoded.Owner = shared ? TString(shared->SharedDatabasePath) : database;
+    }
+    return decoded;
 }
 
 TStateResult DecodeStateResult(

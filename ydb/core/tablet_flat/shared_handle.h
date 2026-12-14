@@ -548,6 +548,14 @@ public:
         return Data_;
     }
 
+    static TSharedData SnapshotData(const TSharedPageRef& ref) {
+        Y_ENSURE(ref.IsUsed(), "Cannot pin pages not marked as used");
+        auto* handle = ref.GetHandle().Get();
+        auto data = handle->Pin();
+        handle->UnPin();
+        return data;
+    }
+
     const TSharedData* operator->() const {
         return &Data_;
     }

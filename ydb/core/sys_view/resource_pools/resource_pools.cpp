@@ -3,7 +3,7 @@
 #include <ydb/core/sys_view/common/common.h>
 #include <ydb/core/sys_view/common/events.h>
 #include <ydb/core/sys_view/common/registry.h>
-#include <ydb/core/sys_view/common/scan_actor_base_impl.h>
+#include <ydb/core/sys_view/scan/scan_actor_base_impl.h>
 
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/interconnect.h>
@@ -59,8 +59,13 @@ public:
     }
 
 private:
+    void OnEmptyScan() override {
+        ProceedToScan();
+    }
+
     void StartScan() final {
-        SendRequestToSchemeCache({ { ".metadata/workload_manager", "pools" } }, NSchemeCache::TSchemeCacheNavigate::OpList);
+        using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+        SendRequestToSchemeCache({ { ".metadata/workload_manager", "pools" } }, TNavigate::OpList);
     }
 
     void SendRequestToSchemeCache(const TVector<TVector<TString>>& pathsComponents, NSchemeCache::TSchemeCacheNavigate::EOp operation) {
@@ -146,12 +151,16 @@ private:
                     ReplyErrorAndDie(Ydb::StatusIds::UNAVAILABLE, TStringBuilder() << "Retry limit exceeded on scheme error: " << result.Status);
                     return;
                 case NSchemeCache::TSchemeCacheNavigate::EStatus::Ok:
-                    const auto& name = result.ResourcePoolInfo->Description.GetName();
-                    resourcePools[name] = result.ResourcePoolInfo;
+                    if (!IsEmptyScan()) {
+                        const auto& name = result.ResourcePoolInfo->Description.GetName();
+                        resourcePools[name] = result.ResourcePoolInfo;
+                    }
             }
         }
 
-        SendResponse(resourcePools);
+        if (!FinishIfEmpty()) {
+            SendResponse(resourcePools);
+        }
     }
 
     void SendResponse(const TMap<TString, TIntrusiveConstPtr<NSchemeCache::TSchemeCacheNavigate::TResourcePoolInfo>>& resourcePools) {

@@ -618,7 +618,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcGetStrategyTest) {
                 TMirror3dcGroupState{NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, TMirror3dcGroupState{NKikimrBlobStorage::TGroupState::DC_SOLO_INV1, {TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED, TDataCenterState::EXCLUDED}}, TMirror3dcGroupState{NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::RECOVERING, TDataCenterState::EXCLUDED}}}) {
             for (ui32 mask = 0; mask < 512; ++mask) {
                 TTest t(states);
-                const auto checker = TMirror3dcWriteQuorumChecker::TryCreate(*t.Info, t.Id.Hash());
+                const auto checker = t.Info->TryPrepareBlobQuorum(t.Id.Hash());
                 UNIT_ASSERT(checker);
                 TBlobStorageGroupInfo::TSubgroupVDisks failed(&t.Info->GetTopology());
                 for (ui32 disk = 0; disk < 9; ++disk) {
@@ -759,12 +759,12 @@ Y_UNIT_TEST_SUITE(TMirror3dcGetStrategyTest) {
             TTest legacy({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
             for (auto* test : {&current, &legacy}) {
                 THashMap<ui32, NActors::TNodeLocation> nodeLocations;
-                test->NodeLayout = MakeIntrusive<TNodeLayoutInfo>(self, test->Info, nodeLocations);
                 for (ui32 disk = 0; disk < 9; ++disk) {
                     auto& state = test->Blackboard[test->Id].Disks[disk];
                     state.IsSlow = mask & (1u << disk);
-                    test->NodeLayout->LocationPerOrderNumber[state.OrderNumber] = locations[disk];
+                    nodeLocations.emplace(test->Info->GetActorId(state.OrderNumber).NodeId(), locations[disk]);
                 }
+                test->NodeLayout = MakeIntrusive<TNodeLayoutInfo>(self, test->Info, nodeLocations);
             }
             UNIT_ASSERT(current.Run() == EStrategyOutcome::IN_PROGRESS);
             UNIT_ASSERT(legacy.Run(false, true) == EStrategyOutcome::IN_PROGRESS);

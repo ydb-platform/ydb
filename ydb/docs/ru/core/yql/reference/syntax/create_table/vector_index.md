@@ -11,7 +11,7 @@ CREATE TABLE `<table_name>` (
         USING vector_kmeans_tree
         ON ( <index_columns> )
         [COVER ( <cover_columns> )]
-        [WITH ( <parameter_name> = <parameter_value>[, ...])]
+        WITH ( <parameter_name> = <parameter_value>[, ...])
     [,   ...]
 )
 ```
@@ -25,6 +25,8 @@ CREATE TABLE `<table_name>` (
 * `<parameter_name>` и `<parameter_value>` - список параметров в формате ключ-значение:
 
 {% include [vector_index_parameters.md](../_includes/vector_index_parameters.md) %}
+
+В секции `WITH` необходимо указать ровно один из параметров `distance` или `similarity`.
 
 {% note warning %}
 

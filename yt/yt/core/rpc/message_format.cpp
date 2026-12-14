@@ -92,8 +92,9 @@ public:
         {
             TStdStringOutput output(ysonBuffer);
             // TODO(ignat): refactor TYsonFormatConfig, move it closer to YSON.
-            TYsonWriter writer{&output, EYsonFormat::Text};
+            TBufferedYsonWriter writer{&output, EYsonFormat::Text};
             ParseProtobuf(&writer, &stream, messageType);
+            writer.Flush();
         }
         return TSharedRef::FromString(std::move(ysonBuffer));
     }

@@ -115,6 +115,11 @@ Y_UNIT_TEST_SUITE(THttpCommands) {
             UNIT_ASSERT(!ParseCommand("/api/plans", "application/json", body, error));
             UNIT_ASSERT_VALUES_EQUAL(error.Status, 400);
         }
+        const auto confirmed = ParseCommand("/api/operations", "application/json",
+            R"({"request_id":"r","plan_id":"p","acknowledge_database_risk":true})", error);
+        UNIT_ASSERT(confirmed && confirmed->AcknowledgeDatabaseRisk);
+        UNIT_ASSERT(!ParseCommand("/api/operations", "application/json",
+            R"({"request_id":"r","plan_id":"p","acknowledge_database_risk":"true"})", error));
         const auto emptyPile = ParseCommand("/api/plans", "application/json",
             R"({"action":"rejoin","target_pile":"","snapshot_revision":"b"})", error);
         UNIT_ASSERT(emptyPile && emptyPile->Target && emptyPile->Target->empty());

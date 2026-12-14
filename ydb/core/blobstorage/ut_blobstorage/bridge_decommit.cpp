@@ -1,9 +1,8 @@
 #include "bridge_common.h"
 
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
+#include <ydb/core/blobstorage/ut_blobstorage/lib/scheme_cache_stub.h>
 #include <ydb/core/blob_depot/blob_depot_tablet.h>
-#include <ydb/core/protos/subdomains.pb.h>
-#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/library/testlib/helpers.h>
 
 #include <util/system/type_name.h>
@@ -15,49 +14,6 @@
 using namespace NBridgeTest;
 
 namespace {
-
-    // test environment has no SchemeCache, while BS_CONTROLLER resolves database of the decommitted group through it;
-    // this stub describes the root domain containing provided storage pools
-    class TSchemeCacheStub : public TActor<TSchemeCacheStub> {
-        const NKikimrSubDomains::TDomainDescription Description;
-
-    public:
-        TSchemeCacheStub(NKikimrSubDomains::TDomainDescription description)
-            : TActor(&TThis::StateFunc)
-            , Description(std::move(description))
-        {}
-
-        void Handle(TEvTxProxySchemeCache::TEvNavigateKeySet::TPtr ev) {
-            TAutoPtr<NSchemeCache::TSchemeCacheNavigate> request = ev->Get()->Request.Release();
-            for (auto& entry : request->ResultSet) {
-                entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
-                entry.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(Description);
-                auto domain = MakeIntrusive<NSchemeCache::TSchemeCacheNavigate::TDomainDescription>();
-                domain->Description = Description;
-                entry.DomainDescription = domain;
-            }
-            Send(ev->Sender, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request), 0, ev->Cookie);
-        }
-
-        STRICT_STFUNC(StateFunc,
-            hFunc(TEvTxProxySchemeCache::TEvNavigateKeySet, Handle)
-        )
-    };
-
-    void SetupSchemeCacheStub(TEnvironmentSetup& env) {
-        NKikimrSubDomains::TDomainDescription description;
-        auto *key = description.MutableDomainKey();
-        key->SetSchemeShard(env.Runtime->GetDomainsInfo()->GetDomain()->SchemeRoot);
-        key->SetPathId(1);
-        auto *pool = description.AddStoragePools();
-        pool->SetName(env.StoragePoolName);
-        pool->SetKind(env.StoragePoolName);
-
-        for (ui32 nodeId : env.Runtime->GetNodes()) {
-            env.Runtime->RegisterService(MakeSchemeCacheID(), env.Runtime->Register(new TSchemeCacheStub(description),
-                nodeId));
-        }
-    }
 
     NKikimrBlobStorage::TConfigResponse DecommitGroup(TEnvironmentSetup& env, ui32 groupId) {
         NKikimrBlobStorage::TConfigRequest request;
@@ -81,46 +37,6 @@ namespace {
         WaitUntil(env, [&] { return GetDecommitStatus(env, groupId) == expected; },
             TStringBuilder() << "decommit status " << NKikimrBlobStorage::TGroupDecommitStatus::E_Name(expected));
     }
-
-    // keeps events matching the predicate until released
-    class TEventHold {
-        TEnvironmentSetup& Env;
-        const std::function<bool(IEventHandle&)> Predicate;
-        bool Hold = true;
-        std::vector<std::pair<ui32, std::unique_ptr<IEventHandle>>> Held;
-
-    public:
-        TEventHold(TEnvironmentSetup& env, std::function<bool(IEventHandle&)> predicate)
-            : Env(env)
-            , Predicate(std::move(predicate))
-        {}
-
-        bool Filter(ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
-            if (Hold && Predicate(*ev)) {
-                Held.emplace_back(nodeId, std::move(ev));
-                return false;
-            }
-            return true;
-        }
-
-        bool HasHeld() const {
-            return !Held.empty();
-        }
-
-        void WaitForHeld() {
-            for (ui32 i = 0; i < 120 && Held.empty(); ++i) {
-                Env.Sim(TDuration::Seconds(1));
-            }
-            UNIT_ASSERT(!Held.empty());
-        }
-
-        void Release() {
-            Hold = false;
-            for (auto& [nodeId, ev] : std::exchange(Held, {})) {
-                ResendEvent(Env, nodeId, std::move(ev));
-            }
-        }
-    };
 
     // runtime has the only filter function, this one combines several filters
     class TFilterChain {

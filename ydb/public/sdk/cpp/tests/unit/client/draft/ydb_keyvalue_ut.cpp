@@ -71,6 +71,28 @@ Y_UNIT_TEST_SUITE(KeyValueClient) {
         UNIT_ASSERT_VALUES_EQUAL(actualHeader, "test-value");
     }
 
+    Y_UNIT_TEST(DropVolumeLabels) {
+        TFixture fixture;
+        Ydb::KeyValue::DropVolumeRequest actualRequest;
+        fixture.Service.Drop = [&](grpc::ServerContext*, const auto* request, auto* response) {
+            actualRequest = *request;
+            auto* operation = response->mutable_operation();
+            operation->set_ready(true);
+            operation->set_status(Ydb::StatusIds::SUCCESS);
+            return grpc::Status::OK;
+        };
+
+        const auto directorySettings = NScheme::TRemoveDirectorySettings()
+                                           .AddLabel("uid", "op-1")
+                                           .AddLabel("owner", "test");
+        const auto result = fixture.Client.DropVolume("/Root/volume", NKeyValue::TDropVolumeSettings(directorySettings)).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        const auto& labels = actualRequest.operation_params().labels();
+        UNIT_ASSERT_VALUES_EQUAL(labels.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(labels.at("uid"), "op-1");
+        UNIT_ASSERT_VALUES_EQUAL(labels.at("owner"), "test");
+    }
+
     Y_UNIT_TEST(DropVolumeSchemeError) {
         TFixture fixture;
         fixture.Service.Drop = [](auto*, const auto*, auto* response) {

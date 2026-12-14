@@ -1,4 +1,6 @@
 #include <ydb/core/kqp/executer_actor/kqp_graph_replanning.h>
+#include <ydb/core/protos/kqp_physical_types.pb.h>
+#include <ydb/core/protos/kqp_table_sink.pb.h>
 #include <ydb/library/yql/providers/pq/common/pq_partitions.h>
 #include <ydb/library/yql/providers/pq/proto/dq_io.pb.h>
 

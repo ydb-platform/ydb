@@ -1,5 +1,6 @@
 #pragma once
 #include "encryption.h"
+#include "table_checksum.h"
 
 #include <ydb/core/base/row_version.h>
 
@@ -11,6 +12,9 @@
 namespace NKikimr::NBackup {
 
 using TVirtualTimestamp = TRowVersion;
+
+TString SerializeTableChecksumFile(const TTableChecksum& checksum);
+TTableChecksum ParseTableChecksumFile(const TString& content);
 
 enum class EStorageType {
     YT,
@@ -41,9 +45,19 @@ struct TChangefeedMetadata {
     TString Name;
 };
 
+// One changefeed instance: a recreated feed keeps its name but not its creation version.
+struct TAsyncReplicationFeedMetadata {
+    TString Name;
+    ui64 CreateStep = 0;
+    ui64 CreateTxId = 0;
+};
+
+using TAsyncReplicationFeeds = std::optional<std::vector<TAsyncReplicationFeedMetadata>>;
+
 struct TIndexMetadata {
     TString ExportPrefix;
     TString ImplTablePrefix;
+    TAsyncReplicationFeeds AsyncReplicationFeeds;
 };
 
 struct TRateLimiterResourceMetadata {
@@ -74,6 +88,10 @@ public:
     void AddChangefeed(const TChangefeedMetadata& changefeed);
     const std::optional<std::vector<TChangefeedMetadata>>& GetChangefeeds() const;
 
+    void MarkAsyncReplicationFeedsKnown();
+    void AddAsyncReplicationFeed(const TAsyncReplicationFeedMetadata& feed);
+    const TAsyncReplicationFeeds& GetAsyncReplicationFeeds() const;
+
     void AddIndex(const TIndexMetadata& index);
     const std::optional<std::vector<TIndexMetadata>>& GetIndexes() const;
 
@@ -87,8 +105,14 @@ public:
     bool HasEnablePermissions() const;
     bool GetEnablePermissions() const;
 
+    void SetTableChecksum(const TTableChecksum& checksum);
+    const std::optional<TTableChecksum>& GetTableChecksum() const;
+    void SetTableChecksumEnabled(bool enabled);
+    bool IsTableChecksumEnabled() const;
+
     TString Serialize() const;
-    static TMetadata Deserialize(const TString& metadata);
+    static TMetadata Deserialize(const TString& metadata, bool readTableChecksum = false);
+    static TString WithTableChecksum(const TString& metadata, const TTableChecksum& checksum);
 
 private:
     TString ConsistencyKey;
@@ -102,6 +126,7 @@ private:
     // []: The export has no changefeeds
     // [...]: The export must have all changefeeds listed here
     std::optional<std::vector<TChangefeedMetadata>> Changefeeds;
+    TAsyncReplicationFeeds AsyncReplicationFeeds;
 
     // Indexes:
     // Undefined (previous versions): we don't know if we see the export with _materialized_ indexes or without them, so list suitable S3 files to find out all materialized indexes
@@ -123,6 +148,8 @@ private:
     // 0: The export has no permissions
     // 1: The export must have permissions file
     std::optional<bool> EnablePermissions;
+    std::optional<TTableChecksum> TableChecksum;
+    bool TableChecksumEnabled = false;
 };
 
 TString NormalizeItemPath(const TString& path);

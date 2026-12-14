@@ -226,7 +226,7 @@ Y_UNIT_TEST_SUITE(TDqPqInfoAggregatorTest) {
     Y_UNIT_TEST_F(TestRemoveSenderByUndelivered, TPqComputeActorTestFixture) {
         const auto liveClientId = Runtime.AllocateEdgeActor();
         const TString counterId("undelivered_counter");
-        const TActorId nonExistentSender(1, 0, 0, 0);
+        const TActorId nonExistentSender(Runtime.GetNodeId(), 0, 0, 0);
 
         SendValue(liveClientId, MakeSumValue(counterId, 1, 10));
         CheckResponse(liveClientId, counterId, 10, 1);

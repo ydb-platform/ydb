@@ -90,8 +90,7 @@ public:
         }
     }
 
-    std::optional<THttpResponse> Check(const NHttp::THttpIncomingRequest& request) const {
-        const NHttp::THeaders headers(request.Headers);
+    std::optional<THttpResponse> Check(const NHttp::THeaders& headers) const {
         if (headers.Headers.count("Host") != 1) {
             return Error(403, "HOST_NOT_ALLOWED");
         }
@@ -235,7 +234,8 @@ public:
 private:
     void Handle(NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPtr& event) {
         const auto& request = event->Get()->Request;
-        if (const auto error = RequestPolicy.Check(*request)) {
+        const NHttp::THeaders headers(request->Headers);
+        if (const auto error = RequestPolicy.Check(headers)) {
             Respond(NActors::TActivationContext::ActorSystem(), event->Sender, event->Cookie, request, *error);
             return;
         }
@@ -253,7 +253,7 @@ private:
         const auto snapshot = Snapshots->Read();
         Y_ENSURE(snapshot, "HTTP request before the seed snapshot");
         const auto response = RouteHttpRequest(request->Method, request->URL, *snapshot,
-            NActors::TActivationContext::Monotonic(), NActors::TActivationContext::Now());
+            NActors::TActivationContext::Monotonic(), NActors::TActivationContext::Now(), headers.Get("X-Skipper-Database-Revision"));
         Respond(NActors::TActivationContext::ActorSystem(), event->Sender, event->Cookie, request, response);
     }
 
@@ -359,7 +359,10 @@ std::optional<TControllerCommand> ParseCommand(TStringBuf path, TStringBuf conte
         }
     } else if (path == "/api/operations") {
         command.Kind = ECommandKind::Execute;
-        allowed = {"request_id", "plan_id"};
+        allowed = {"request_id", "plan_id", "acknowledge_database_risk"};
+        if (json.Has("acknowledge_database_risk") && !json["acknowledge_database_risk"].GetBoolean(&command.AcknowledgeDatabaseRisk)) {
+            return {};
+        }
         if (!string("request_id", command.RequestId) || !string("plan_id", command.PlanId)) {
             return {};
         }
@@ -376,7 +379,7 @@ std::optional<TControllerCommand> ParseCommand(TStringBuf path, TStringBuf conte
     return command;
 }
 
-THttpResponse RouteHttpRequest(TStringBuf method, TStringBuf target, const TSkipperSnapshot& snapshot, TMonotonic now, TInstant wallNow) {
+THttpResponse RouteHttpRequest(TStringBuf method, TStringBuf target, const TSkipperSnapshot& snapshot, TMonotonic now, TInstant wallNow, TStringBuf knownDatabaseRevision) {
     const bool head = method == "HEAD";
     if (method != "GET" && !head) {
         return Error(405, "METHOD_NOT_ALLOWED");
@@ -384,7 +387,7 @@ THttpResponse RouteHttpRequest(TStringBuf method, TStringBuf target, const TSkip
     const auto path = target.Before('?');
     THttpResponse response;
     if (path == "/api/state") {
-        response.Body = RenderStateJson(snapshot, now, wallNow);
+        response.Body = RenderStateJson(snapshot, now, wallNow, knownDatabaseRevision);
     } else if (path == "/") {
         response.ContentType = "text/html; charset=utf-8";
         response.Body = RenderPage(snapshot, now, wallNow);

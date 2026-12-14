@@ -64,8 +64,9 @@ TString CanonizeYson(TStringBuf yson)
     TString result;
     {
         TStringOutput out(result);
-        TYsonWriter writer(&out, EYsonFormat::Pretty, EYsonType::Node);
+        TBufferedYsonWriter writer(&out, EYsonFormat::Pretty, EYsonType::Node);
         ParseYsonStringBuffer(yson, EYsonType::Node, &writer);
+        writer.Flush();
     }
     return result;
 }
@@ -96,8 +97,9 @@ std::string ConvertYson(
         [&] (const TYsonServerToClientConverter& serverToClientConverter) {
             if (serverToClientConverter) {
                 TStringOutput out(convertedYson);
-                TYsonWriter writer(&out, EYsonFormat::Pretty);
+                TBufferedYsonWriter writer(&out, EYsonFormat::Pretty);
                 serverToClientConverter(MakeUnversionedStringValue(sourceYson), &writer);
+                writer.Flush();
             } else {
                 convertedYson = CanonizeYson(sourceYson);
             }

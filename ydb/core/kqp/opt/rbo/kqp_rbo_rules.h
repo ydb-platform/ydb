@@ -369,7 +369,8 @@ class TPushMapElementsThroughInputRule : public ISimplifiedRule {
  */
 class TPushFilterUnderMapRule : public ISimplifiedRule {
   public:
-    TPushFilterUnderMapRule() : ISimplifiedRule("Push filter under map", ERuleProperties::RequireParents) {}
+    TPushFilterUnderMapRule()
+        : ISimplifiedRule("Push filter under map", ERuleProperties::RequireParents | ERuleProperties::RequireOutputIUs) {}
 
     virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
     virtual TIntrusivePtr<IOperator> SimpleMatchAndApply(const TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;
@@ -459,7 +460,7 @@ class TPeepholePredicate : public ISimplifiedRule {
 class TPushRangesRule: public ISimplifiedRule {
 public:
     TPushRangesRule(NYql::EStorageType applicableTableType)
-        : ISimplifiedRule("Push ranges", ERuleProperties::RequireParents | ERuleProperties::RequireTypes)
+        : ISimplifiedRule("Push ranges", ERuleProperties::RequireParents | ERuleProperties::RequireTypes | ERuleProperties::RequireMetadata)
         , ApplicableTableType(applicableTableType) {
     }
 
@@ -475,6 +476,19 @@ class TSelectIndexForTopSortRule: public ISimplifiedRule {
 public:
     TSelectIndexForTopSortRule()
         : ISimplifiedRule("Select index for top sort", ERuleProperties::RequireParents) {
+    }
+
+    virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
+    virtual TIntrusivePtr<IOperator> SimpleMatchAndApply(const TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
+};
+
+/**
+ * Read the whole index named by VIEW for a read which neither the range pushdown nor a lookup join redirected to it.
+ */
+class TExpandViewIndexReadRule: public ISimplifiedRule {
+public:
+    TExpandViewIndexReadRule()
+        : ISimplifiedRule("Expand view index read") {
     }
 
     virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
@@ -564,7 +578,8 @@ class TPullUpMapOverCBORule : public ISimplifiedRule {
  */
 class TOptimizeCBOTreeRule : public ISimplifiedRule {
   public:
-    TOptimizeCBOTreeRule() : ISimplifiedRule("Optimize CBO tree", ERuleProperties::RequireParents | ERuleProperties::RequireStatistics) {}
+    TOptimizeCBOTreeRule()
+        : ISimplifiedRule("Optimize CBO tree", ERuleProperties::RequireParents | ERuleProperties::RequireTypes | ERuleProperties::RequireStatistics) {}
 
     virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
     virtual TIntrusivePtr<IOperator> SimpleMatchAndApply(const TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;

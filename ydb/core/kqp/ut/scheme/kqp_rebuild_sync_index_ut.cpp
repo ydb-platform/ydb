@@ -90,6 +90,21 @@ public:
         return TString(*ddl);
     }
 
+    void CheckDumpSchema() {
+        const auto result = Kikimr.RunCall([&] {
+            auto client = Kikimr.GetTableClient();
+            auto session = client.CreateSession().ExtractValueSync();
+            AssertSuccessResult(session);
+            return session.GetSession().DescribeTable(TablePath, NYdb::NTable::TDescribeTableSettings().RequestType("dump")).ExtractValueSync();
+        });
+        AssertSuccessResult(result);
+
+        Ydb::Table::CreateTableRequest schema;
+        result.GetTableDescription().SerializeTo(schema);
+        UNIT_ASSERT_VALUES_EQUAL(schema.indexes_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(schema.indexes(0).name(), "idx");
+    }
+
     NKikimrScheme::TEvDescribeSchemeResult DescribeIndexTable() {
         auto result = DescribeTable(&Kikimr.GetTestServer(), Runtime().AllocateEdgeActor(), IndexTablePath);
         UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrScheme::StatusSuccess);
@@ -214,6 +229,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         WaitForRebuildEvent(runtime, "rebuild snapshot scan", backfill, rebuild);
         const auto buildId = backfill.front()->Get()->Record.GetId();
         UNIT_ASSERT_VALUES_EQUAL(test.ReadCreateQuery(), originalDdl);
+        test.CheckDumpSchema();
 
         test.Execute(R"(UPDATE TestTable SET Tag = 20u, Value = "moved" WHERE Key = 1u;)");
         test.Execute("DELETE FROM TestTable WHERE Key = 2u;");
@@ -230,6 +246,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
 
         UNIT_ASSERT_VALUES_EQUAL(test.DescribeIndexTable().GetPathId(), originalId);
         UNIT_ASSERT_VALUES_EQUAL(test.ReadCreateQuery(), originalDdl);
+        test.CheckDumpSchema();
         test.CheckRows(R"(SELECT Key, COALESCE(Value, "") FROM TestTable VIEW idx WHERE Tag = 10u ORDER BY Key;)",
             R"([[3u;"covered"];[5u;"inserted"]])");
 

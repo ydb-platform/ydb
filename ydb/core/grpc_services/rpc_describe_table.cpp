@@ -336,6 +336,10 @@ private:
             record->MutableOptions()->SetReturnSetVal(true);
         }
 
+        if (Request_->GetRequestType().GetOrElse("") == "dump") {
+            record->MutableOptions()->SetOmitIndexRebuildReplacements(true);
+        }
+
         record->MutableOptions()->SetShowPrivateTable(ShowPrivatePath(path));
 
         ctx.Send(MakeTxProxyID(), navigateRequest.release());

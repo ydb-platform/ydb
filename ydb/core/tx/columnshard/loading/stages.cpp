@@ -64,6 +64,9 @@ bool TStoragesManagerInitializer::DoPrecharge(NTabletFlatExecutor::TTransactionC
     return (int)Schema::Precharge<Schema::BlobsToKeep>(db, txc.DB.GetScheme()) &
            (int)Schema::Precharge<Schema::BlobsToDelete>(db, txc.DB.GetScheme()) &
            (int)Schema::Precharge<Schema::BlobsToDeleteWT>(db, txc.DB.GetScheme()) &
+           (int)Schema::Precharge<Schema::TierBlobsDraft>(db, txc.DB.GetScheme()) &
+           (int)Schema::Precharge<Schema::TierBlobsToDelete>(db, txc.DB.GetScheme()) &
+           (int)Schema::Precharge<Schema::TierBlobsToDeleteWT>(db, txc.DB.GetScheme()) &
            (int)Schema::Precharge<Schema::SharedBlobIds>(db, txc.DB.GetScheme()) &
            (int)Schema::Precharge<Schema::BorrowedBlobIds>(db, txc.DB.GetScheme());
 }

@@ -1,5 +1,6 @@
 #include "controller_impl.h"
 #include "schema_sync.h"
+#include "util.h"
 
 #include <ydb/core/protos/replication.pb.h>
 
@@ -196,34 +197,26 @@ private:
         }
     }
 
-    // Never Block: that would remove the target and drop the destination topic.
-    void FailTopicTarget(NIceDb::TNiceDb& db, TSchemaObject& object, const TString& reason, const TActorContext& ctx) {
-        auto* target = Replication->FindTarget(object.TargetId);
-        if (!target || target->GetDstState() == TReplication::EDstState::Error
-            || target->GetDstState() == TReplication::EDstState::Removing)
-        {
+    void UpdateTopicIssue(NIceDb::TNiceDb& db, TSchemaObject& object, const TString& reason, const TActorContext& ctx) {
+        TString issue;
+        if (reason) {
+            issue = TStringBuilder() << "Source topic cannot be followed: " << reason;
+            TruncatedIssue(issue);
+        }
+        if (object.Issue == issue) {
             return;
         }
-        const auto rid = Replication->GetId();
-        target->SetDstState(TReplication::EDstState::Error);
-        target->SetIssue(TStringBuilder() << "Source topic cannot be followed: " << reason);
-        Self->SetReplicationError(*Replication, *target);
-        object.Issue = target->GetIssue();
-        PersistSchemaObject(db, rid, object);
-        db.Table<Schema::Targets>().Key(rid, target->GetId()).Update(
-            NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
-            NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
-        db.Table<Schema::Replications>().Key(rid).Update(
-            NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
-            NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
-        YDB_LOG_ERROR_CTX(ctx, "Source topic cannot be followed", {"rid", rid}, {"tid", target->GetId()},
-            {"srcPath", object.SrcPath}, {"reason", reason});
+        object.Issue = std::move(issue);
+        PersistSchemaObject(db, Replication->GetId(), object);
+        if (object.Issue) {
+            YDB_LOG_ERROR_CTX(ctx, "Source topic cannot be followed", {"rid", Replication->GetId()},
+                {"tid", object.TargetId}, {"srcPath", object.SrcPath}, {"reason", reason});
+        }
     }
 
     // The stored count is the one acted on: a restart re-runs the alter, which only adds up to it.
     void FollowPartitions(NIceDb::TNiceDb& db, TSchemaObject& object, const TSeenObject& seen, const TActorContext& ctx) {
-        if (object.Kind != TReplication::ETargetKind::Topic || seen.PartitionCount <= object.PartitionCount
-            || AppData()->FeatureFlags.GetEnableTopicSchemaReplication())
+        if (seen.PartitionCount <= object.PartitionCount || AppData()->FeatureFlags.GetEnableTopicSchemaReplication())
         {
             return;
         }
@@ -321,10 +314,11 @@ private:
                 }
                 if (!object.TargetId) {
                     retry.push_back(id);
-                } else if (seen->Issue) {
-                    FailTopicTarget(db, object, seen->Issue, ctx);
-                } else {
-                    FollowPartitions(db, object, *seen, ctx);
+                } else if (object.Kind == TReplication::ETargetKind::Topic && seen->Finished) {
+                    UpdateTopicIssue(db, object, seen->Issue, ctx);
+                    if (!seen->Issue) {
+                        FollowPartitions(db, object, *seen, ctx);
+                    }
                 }
                 continue;
             }

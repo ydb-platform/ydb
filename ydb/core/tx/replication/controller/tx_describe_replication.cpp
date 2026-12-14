@@ -1,6 +1,7 @@
 #include "controller_impl.h"
 #include "logging.h"
 #include "private_events.h"
+#include "schema_sync.h"
 #include "target_base.h"
 
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
@@ -318,10 +319,16 @@ public:
             }
         }
 
+        THashMap<ui64, TString> topicIssues;
         if (IsSchemaSync(replication->GetConfig())) {
             auto& schemaSync = *Result->Record.MutableSchemaSync();
             schemaSync.SetEnabled(true);
             replication->GetSchemaSync().Serialize(schemaSync);
+            for (const auto& [_, object] : replication->GetSchemaSync().Objects) {
+                if (object.Kind == TReplication::ETargetKind::Topic && object.State == ESchemaObjectState::Active && object.Issue) {
+                    topicIssues.emplace(object.TargetId, object.Issue);
+                }
+            }
         }
 
         using TInitialScanProgress = NYdb::NTable::TChangefeedDescription::TInitialScanProgress;
@@ -398,10 +405,16 @@ public:
             if (const auto lag = target->GetLag()) {
                 item.SetLagMilliSeconds(lag->MilliSeconds());
             }
-            if (target->GetIssue()) {
+            const auto addIssue = [&](const TString& message) {
                 auto& issue = *item.AddIssues();
                 issue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Error));
-                issue.set_message(target->GetIssue());
+                issue.set_message(message);
+            };
+            if (target->GetIssue()) {
+                addIssue(target->GetIssue());
+            }
+            if (const auto* issue = topicIssues.FindPtr(tid); issue && *issue != target->GetIssue()) {
+                addIssue(*issue);
             }
 
             const auto* stats = PrivEv ? PrivEv->Get()->Result.FindPtr(tid) : nullptr;

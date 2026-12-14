@@ -1274,6 +1274,51 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
         UNIT_ASSERT_VALUES_EQUAL(GetUtf8(details[0].at("ChunkDetails")), R"({"min":"null","max":"null"})");
     }
 
+    Y_UNIT_TEST(BloomBitsetIndexOnColumnAddedAfterData) {
+        TTieringTestHelper tieringHelper{true};
+        auto& helper = tieringHelper.GetTestHelper();
+        auto& controller = tieringHelper.GetCsController();
+        auto tableClient = helper.GetKikimr().GetTableClient();
+        const TString path = "/Root/bloom_bitset_added_column";
+
+        const auto create = helper.GetSession().ExecuteSchemeQuery(TStringBuilder()
+            << "CREATE TABLE `" << path << "` (id Uint64 NOT NULL, value Utf8, PRIMARY KEY(id)) "
+            << "PARTITION BY HASH(id) WITH (STORE=COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT=1);").GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(create.GetStatus(), NYdb::EStatus::SUCCESS, create.GetIssues().ToString());
+
+        controller->DisableBackground(NYDBTest::ICSController::EBackground::Compaction);
+        for (ui32 i = 1; i <= 2; ++i) {
+            helper.ExecuteQuery(TStringBuilder() << "UPSERT INTO `" << path << "` (id, value) VALUES (" << i << "ul, \"v" << i << "\");");
+        }
+
+        for (const TString& alterQuery : { TStringBuilder() << "ALTER TABLE `" << path << "` ADD COLUMN ts Uint64;",
+                 TStringBuilder() << "ALTER OBJECT `" << path << "` (TYPE TABLE) SET (ACTION=UPSERT_INDEX, NAME=bloom_ts, TYPE=BLOOM_FILTER, "
+                    << "FEATURES=`{\"column_name\":\"ts\",\"false_positive_probability\":0.01,\"bits_storage_type\":\"BITSET\"}`);" }) {
+            const auto alter = helper.GetSession().ExecuteSchemeQuery(alterQuery).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(alter.GetStatus(), NYdb::EStatus::SUCCESS, alter.GetIssues().ToString());
+        }
+
+        controller->EnableBackground(NYDBTest::ICSController::EBackground::Compaction);
+        CompactColumnTable(helper.GetKikimr(), path);
+
+        const auto indexChunks = ExecuteScanQuery(tableClient, TStringBuilder()
+            << "SELECT Rows FROM `" << path << "/.sys/primary_index_stats` "
+            << "WHERE Activity == 1 AND EntityName == \"bloom_ts\";");
+        UNIT_ASSERT(indexChunks.size() <= 1);
+        if (!indexChunks.empty()) {
+            UNIT_ASSERT_VALUES_EQUAL(GetUint64(indexChunks[0].at("Rows")), 2);
+        }
+
+        const ui64 indexUsesBefore = controller->GetIndexesSkippingOnSelect().Val() + controller->GetIndexesApprovedOnSelect().Val();
+        const auto rows = ExecuteScanQuery(tableClient, TStringBuilder()
+            << "SELECT id FROM `" << path << "` WHERE ts = 5ul;");
+        UNIT_ASSERT(rows.empty());
+        if (!indexChunks.empty()) {
+            const ui64 indexUsesAfter = controller->GetIndexesSkippingOnSelect().Val() + controller->GetIndexesApprovedOnSelect().Val();
+            UNIT_ASSERT(indexUsesAfter > indexUsesBefore);
+        }
+    }
+
     Y_UNIT_TEST(TieringViaIndex, ELocalIndexAsSchemeObject) {
         const bool localIndexAsSchemeObject = (Arg<0>() == ELocalIndexAsSchemeObject::SchemeObjectEnabled);
         TTieringTestHelper tieringHelper{localIndexAsSchemeObject};

@@ -1659,6 +1659,34 @@ bool TKqpStatisticsTransformer::BeforeLambdasUnmatched(const TExprNode::TPtr& in
     return true;
 }
 
+static void DropShufflingForChangedColumnTypes(const TExprNode::TPtr& projection, TKqpStatsStore& statsStore) {
+    const auto stats = statsStore.GetStats(projection.Get());
+    if (!stats || (!stats->LogicalOrderings.HasState() && !stats->ShuffledByColumns)) {
+        return;
+    }
+
+    const auto* inputType = GetSeqItemType(projection->Head().GetTypeAnn());
+    const auto* outputType = GetSeqItemType(projection->GetTypeAnn());
+    if (!inputType || !outputType || inputType->GetKind() != ETypeAnnotationKind::Struct || outputType->GetKind() != ETypeAnnotationKind::Struct) {
+        return;
+    }
+
+    const auto* inputRow = inputType->Cast<TStructExprType>();
+    const auto* outputRow = outputType->Cast<TStructExprType>();
+    for (const auto* column : outputRow->GetItems()) {
+        const auto* originalType = inputRow->FindItemType(column->GetName());
+        if (originalType && !IsSameAnnotation(*RemoveOptionalType(originalType), *RemoveOptionalType(column->GetItemType()))) {
+            // A projection can replace a partition key while keeping its name.
+            auto newStats = std::make_shared<TOptimizerStatistics>(*stats);
+            newStats->LogicalOrderings.RemoveState();
+            newStats->ShuffledByColumns = nullptr;
+            newStats->ShufflingOrderingIdx = -1;
+            statsStore.SetStats(projection.Get(), std::move(newStats));
+            return;
+        }
+    }
+}
+
 bool TKqpStatisticsTransformer::AfterLambdas(const TExprNode::TPtr& input, TExprContext& ctx) {
     Y_UNUSED(ctx);
     bool matched = true;
@@ -1666,6 +1694,9 @@ bool TKqpStatisticsTransformer::AfterLambdas(const TExprNode::TPtr& input, TExpr
         InferStatisticsForStage(input, KqpStats);
     } else if (TCoFlatMapBase::Match(input.Get())) {
         InferStatisticsForFlatMap(input, KqpStats);
+        DropShufflingForChangedColumnTypes(input, *KqpStats);
+    } else if (TCoMapBase::Match(input.Get())) {
+        DropShufflingForChangedColumnTypes(input, *KqpStats);
     } else {
         matched = false;
     }

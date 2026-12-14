@@ -897,7 +897,7 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         auto joinFinder = TFindJoinWithLabels(plan);
         auto join = joinFinder.Find({"t1", "t2"});
         UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (BlockHash)");
-        UNIT_ASSERT(!join.LhsShuffled);
+        UNIT_ASSERT(join.LhsShuffled);
         UNIT_ASSERT(join.RhsShuffled);
 
         UNIT_ASSERT(resultSets.size() == 1);
@@ -914,20 +914,63 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         {
             auto join = joinFinder.Find({"t1", "t2"});
             UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (BlockHash)");
-            UNIT_ASSERT(!join.LhsShuffled);
+            UNIT_ASSERT(join.LhsShuffled);
             UNIT_ASSERT(join.RhsShuffled);
         }
 
         {
             auto join = joinFinder.Find({"t1", "t2", "t3"});
             UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (BlockHash)");
-            UNIT_ASSERT(!join.LhsShuffled);
+            UNIT_ASSERT(join.LhsShuffled);
             UNIT_ASSERT(join.RhsShuffled);
         }
 
         UNIT_ASSERT(resultSets.size() == 1);
         auto resultSet = FormatResultSetYson(resultSets[0]);
         UNIT_ASSERT_EQUAL_C(resultSet, "[[1;1;1;1]]", resultSet);
+    }
+
+    Y_UNIT_TEST_TWIN(ShuffleEliminationDifferentJoinPredicateKeyTypeDecimal, UseBlockHashJoin) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        config.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
+        TKikimrRunner kikimr{TKikimrSettings(config)};
+        auto client = kikimr.GetQueryClient();
+        auto session = client.GetSession().GetValueSync().GetSession();
+        const auto schema = session.ExecuteQuery(R"(
+            CREATE TABLE `/Root/ints` (id Int64 NOT NULL, PRIMARY KEY (id))
+                PARTITION BY HASH(id) WITH (STORE = COLUMN, PARTITION_COUNT = 4);
+            CREATE TABLE `/Root/decimals` (id Int64 NOT NULL, k Decimal(22,2) NOT NULL, PRIMARY KEY (id))
+                PARTITION BY HASH(id) WITH (STORE = COLUMN, PARTITION_COUNT = 4);
+        )", NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+
+        const auto insertInts = session.ExecuteQuery(R"(
+            UPSERT INTO `/Root/ints` (id) VALUES
+                (1), (2), (3), (4), (5), (6), (7), (8),
+                (9), (10), (11), (12), (13), (14), (15), (16);
+        )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(insertInts.IsSuccess(), insertInts.GetIssues().ToString());
+        const auto insertDecimals = session.ExecuteQuery(R"(
+            UPSERT INTO `/Root/decimals` (id, k)
+            SELECT id, CAST(id AS Decimal(22,2)) FROM `/Root/ints`;
+        )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(insertDecimals.IsSuccess(), insertDecimals.GetIssues().ToString());
+
+        for (const bool eliminateShuffle : {false, true}) {
+            for (const TStringBuf leftInput : {"`/Root/ints`"sv, "(SELECT CAST(id AS Decimal(22,2)) AS id FROM `/Root/ints`)"sv}) {
+                const TString query = TStringBuilder()
+                    << "PRAGMA ydb.UseBlockHashJoin = '" << (UseBlockHashJoin ? "true" : "false") << "';\n"
+                    << "PRAGMA ydb.OptShuffleElimination = '" << (eliminateShuffle ? "true" : "false") << "';\n"
+                    << "PRAGMA ydb.CostBasedOptimizationLevel = '4';\n"
+                    << "PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinOrder(a b)';\n"
+                    << "SELECT COUNT(*) AS matches FROM " << leftInput
+                    << " AS a JOIN `/Root/decimals` AS b ON a.id = b.k;";
+                const auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).GetValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), TStringBuilder() << result.GetIssues().ToString() << "\n" << query);
+                UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), "[[16u]]", query);
+            }
+        }
     }
 
     Y_UNIT_TEST_TWIN(ShuffleEliminationManyKeysJoinPredicate, EnableSeparationComputeActorsFromRead) {

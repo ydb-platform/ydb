@@ -1591,6 +1591,20 @@ TExprBase DqBuildHashJoin(
     const auto [leftJoinKeys, rightJoinKeys] = GetJoinKeys(join, ctx);
     YQL_ENSURE(leftJoinKeys.size() == rightJoinKeys.size());
 
+    bool needsKeyConversion = false;
+    for (size_t i = 0; i < leftJoinKeys.size(); ++i) {
+        const auto* leftType = leftStructType->FindItemType(leftJoinKeys[i]);
+        const auto* rightType = rightStructType->FindItemType(rightJoinKeys[i]);
+        YQL_ENSURE(leftType && rightType, "Missed key column.");
+        if (!IsSameAnnotation(*RemoveOptionalType(leftType), *RemoveOptionalType(rightType))) {
+            needsKeyConversion = true;
+            break;
+        }
+    }
+
+    // Both sides must hash the converted keys in the same order.
+    shuffleElimination = shuffleElimination && !needsKeyConversion;
+
     bool badKey = false;
     const bool filter = joinType == "Inner"sv || joinType.ends_with("Semi");
     const bool leftKind = joinType.starts_with("Left"sv);
@@ -1615,7 +1629,7 @@ TExprBase DqBuildHashJoin(
             }
 
             if (commonType) {
-                if (!useBlockHashJoin) {
+                if (!useBlockHashJoin || needsKeyConversion) {
                     if (!IsSameAnnotation(*keyType1, *commonType)) {
                         TString rename = (TString("_yql_dq_key_left_") + ToString(i));
                         leftColumnRemap[leftJoinKeys[i].StringValue()] = rename;
@@ -1686,7 +1700,7 @@ TExprBase DqBuildHashJoin(
         bool canPushRightLambdaToStage = false;
 
         if (!remapLeft.empty()) {
-            auto lambda = PrepareJoinSide<true>(connLeft.Pos(), leftNames, leftJoinKeys, remapLeft, filter || rightKind, joinKeys, ctx);
+            auto lambda = PrepareJoinSide<true>(connLeft.Pos(), leftNames, leftJoinKeys, remapLeft, !useBlockHashJoin && (filter || rightKind), joinKeys, ctx);
             if (!IsDqDependsOnStageOutput(join.RightInput(), connLeft.Output().Stage(), FromString<ui32>(connLeft.Output().Index().Value()))) {
                 remaps.emplace_back(connLeft, std::move(lambda));
                 canPushLeftLambdaToStage = true;
@@ -1696,7 +1710,7 @@ TExprBase DqBuildHashJoin(
         }
 
         if (!remapRight.empty()) {
-            auto lambda = PrepareJoinSide<false>(connRight.Pos(), rightNames, rightJoinKeys, remapRight, filter || leftKind, joinKeys, ctx);
+            auto lambda = PrepareJoinSide<false>(connRight.Pos(), rightNames, rightJoinKeys, remapRight, !useBlockHashJoin && (filter || leftKind), joinKeys, ctx);
             if (!IsDqDependsOnStageOutput(join.RightInput(), connLeft.Output().Stage(), FromString<ui32>(connLeft.Output().Index().Value()))) {
                 remaps.emplace_back(connRight, std::move(lambda));
                 canPushRightLambdaToStage = true;
@@ -1761,6 +1775,21 @@ TExprBase DqBuildHashJoin(
                 return shuffleBy;
             };
 
+        auto fullShuffle = [&](const TVector<TCoAtom>& keys, const TModifyKeysList& remap) {
+            auto shuffleKeys = keys;
+            for (const auto& [oldKey, newKey, index, type] : remap) {
+                shuffleKeys[index] = newKey;
+            }
+            TExprNode::TListType result;
+            result.reserve(shuffleKeys.size());
+            for (const auto& key : shuffleKeys) {
+                result.push_back(ctx.NewList(join.Pos(), {key.Ptr()}));
+            }
+            return result;
+        };
+
+        auto leftShuffleBy = needsKeyConversion ? fullShuffle(leftJoinKeys, remapLeft) : remapShufflings(join.ShuffleLeftSideBy(), leftColumnRemap);
+        auto rightShuffleBy = needsKeyConversion ? fullShuffle(rightJoinKeys, remapRight) : remapShufflings(join.ShuffleRightSideBy(), rightColumnRemap);
         auto dqJoin =
             Build<TDqJoin>(ctx, join.Pos())
                 .InitFrom(join)
@@ -1768,16 +1797,16 @@ TExprBase DqBuildHashJoin(
                 .RightInput(connRight)
                 .JoinKeys(ctx.ChangeChildren(join.JoinKeys().Ref(), std::move(joinKeys)));
 
-        if (auto shuffleLeftSideBy = remapShufflings(join.ShuffleLeftSideBy(), leftColumnRemap); !shuffleLeftSideBy.empty()) {
+        if (!leftShuffleBy.empty()) {
             dqJoin
                 .ShuffleLeftSideBy()
-                    .Add(std::move(shuffleLeftSideBy))
+                    .Add(std::move(leftShuffleBy))
                 .Build();
         }
-        if (auto shuffleRightSideBy = remapShufflings(join.ShuffleRightSideBy(), rightColumnRemap); !shuffleRightSideBy.empty()) {
+        if (!rightShuffleBy.empty()) {
             dqJoin
                 .ShuffleRightSideBy()
-                    .Add(std::move(shuffleRightSideBy))
+                    .Add(std::move(rightShuffleBy))
                 .Build();
         }
 

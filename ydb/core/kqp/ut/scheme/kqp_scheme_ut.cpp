@@ -12039,7 +12039,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         UNIT_ASSERT_VALUES_EQUAL(desc.GetReplicationDescription().GetGlobalConsistency().GetCommitInterval(), TDuration::Seconds(1));
     }
 
-    Y_UNIT_TEST(AlterAsyncReplicationOAuthToIam) {
+    Y_UNIT_TEST_TWIN(AlterAsyncReplicationOAuthToIam, EnableTls) {
         TKikimrRunner kikimr(TKikimrSettings().SetUseRealThreads(false));
         auto session = kikimr.RunCall([&] {
             return kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
@@ -12065,15 +12065,25 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             UNIT_ASSERT(params.HasIamCredentials());
             UNIT_ASSERT_VALUES_EQUAL(params.GetIamCredentials().GetServiceAccountId(), "service-account-id");
             UNIT_ASSERT_VALUES_EQUAL(params.GetIamCredentials().GetInitialToken().GetTokenSecretName(), "/Root/initial-token-secret");
+            UNIT_ASSERT_VALUES_EQUAL(params.GetEnableSsl(), EnableTls);
+            UNIT_ASSERT_VALUES_EQUAL(params.GetCaCert(), EnableTls ? "new-ca" : "");
             params.Clear();
         };
-        execute(R"(
+        execute(Sprintf(R"(
             ALTER ASYNC REPLICATION `replication` SET (
+                %s
                 SERVICE_ACCOUNT_ID = 'service-account-id',
                 INITIAL_TOKEN_SECRET_PATH = '/Root/initial-token-secret'
             );
-        )");
+        )", EnableTls ? "CONNECTION_STRING = 'grpcs://localhost:2135/?database=/Root', CA_CERT = 'new-ca'," : ""));
         check();
+        for (const auto* setting : {"SERVICE_ACCOUNT_ID", "INITIAL_TOKEN", "INITIAL_TOKEN_SECRET_PATH"}) {
+            const auto query = Sprintf("ALTER ASYNC REPLICATION `replication` SET (%s = '');", setting);
+            const auto result = kikimr.RunCall([&] { return session.ExecuteSchemeQuery(query).GetValueSync(); });
+            UNIT_ASSERT(!result.IsSuccess());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), TStringBuilder() << setting << " must not be empty");
+            UNIT_ASSERT(!params.HasIamCredentials());
+        }
         execute("ALTER ASYNC REPLICATION `replication` SET (STATE = 'STANDBY');");
         check();
     }

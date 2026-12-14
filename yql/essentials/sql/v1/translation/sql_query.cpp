@@ -250,7 +250,27 @@ bool AsyncReplicationSettings(std::map<TString, TNodePtr>& out,
         }
     }
 
-    return VerifyAndAdjustSecretSettings(out, ctx.Context(), REPLICATION_AND_TRANSFER_SECRETS_SETTINGS, tablePathPrefix);
+    // Detect empty replacements before path expansion, but report conflicting
+    // secret names and paths first, as for other credential types.
+    TString emptyIamSetting;
+    if (!create) {
+        for (const auto* name : {"service_account_id", "initial_token", "initial_token_secret_name",
+                                 "initial_token_secret_path", "resource_id"}) {
+            if (const auto it = out.find(name); it != out.end() && it->second->GetLiteralValue().empty()) {
+                emptyIamSetting = name;
+                break;
+            }
+        }
+    }
+
+    if (!VerifyAndAdjustSecretSettings(out, ctx.Context(), REPLICATION_AND_TRANSFER_SECRETS_SETTINGS, tablePathPrefix)) {
+        return false;
+    }
+    if (!emptyIamSetting.empty()) {
+        ctx.Context().Error() << to_upper(emptyIamSetting) << " must not be empty";
+        return false;
+    }
+    return true;
 }
 
 bool AsyncReplicationTarget(std::vector<std::pair<TString, TString>>& out, TStringBuf prefixPath,

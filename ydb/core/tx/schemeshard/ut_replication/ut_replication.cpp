@@ -629,19 +629,19 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         ui64 TxId = 100;
         ui64 PathId;
 
-        TCredentialAlter() {
-            TestCreateReplication(Runtime, ++TxId, "/MyRoot", R"(
+        explicit TCredentialAlter(const TString& credentials = R"(OAuthToken { TokenSecretName: "/MyRoot/token" })") {
+            TestCreateReplication(Runtime, ++TxId, "/MyRoot", Sprintf(R"(
                 Name: "Replication"
                 Config {
                     SrcConnectionParams {
                         Endpoint: "localhost:2135"
                         Database: "/Source"
-                        OAuthToken { TokenSecretName: "/MyRoot/token" }
+                        %s
                     }
                     Specific { Targets { SrcPath: "/Source/Table" DstPath: "/MyRoot/Table" } }
                     ConsistencySettings { Global { CommitIntervalMilliSeconds: 15000 } }
                 }
-            )");
+            )", credentials.c_str()));
             Env.TestWaitNotification(Runtime, TxId);
             PathId = DescribePath(Runtime, "/MyRoot/Replication").GetPathDescription().GetSelf().GetPathId();
         }
@@ -703,6 +703,51 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         RebootTablet(test.Runtime, TTestTxConfig::SchemeShard, test.Runtime.AllocateEdgeActor());
         test.Alter("State { StandBy {} }");
         check(NKikimrReplication::TReplicationState::kStandBy);
+    }
+
+    Y_UNIT_TEST(AlterIamSourceRequiresInitialTokenForDiscovery) {
+        TCredentialAlter test(R"(IamCredentials { ServiceAccountId: "account" ResourceId: "original-cloud" })");
+        test.Alter("State { Paused {} }");
+        test.Credentials(R"(Endpoint: "localhost:2135")");
+        const auto before = test.Read().GetConfig().GetSrcConnectionParams();
+        UNIT_ASSERT_VALUES_EQUAL(before.GetIamCredentials().GetResourceId(), "original-cloud");
+        for (const auto* change : {R"(Endpoint: "other:2135")", R"(Database: "/Other")", "EnableSsl: true"}) {
+            test.Credentials(change, {{NKikimrScheme::StatusInvalidParameter, "INITIAL_TOKEN"}});
+            UNIT_ASSERT(test.Read().GetConfig().GetSrcConnectionParams().SerializeAsString() == before.SerializeAsString());
+        }
+        test.Credentials(R"(Endpoint: "other:2135" IamCredentials { InitialToken { TokenSecretName: "/MyRoot/initial" } })");
+        const auto updated = test.Read().GetConfig().GetSrcConnectionParams();
+        UNIT_ASSERT_VALUES_EQUAL(updated.GetEndpoint(), "other:2135");
+        UNIT_ASSERT(!updated.GetIamCredentials().HasResourceId());
+        UNIT_ASSERT_VALUES_EQUAL(updated.GetIamCredentials().GetInitialToken().GetTokenSecretName(), "/MyRoot/initial");
+    }
+
+    Y_UNIT_TEST(AlterIamSourceSwitchesToOAuth) {
+        TCredentialAlter test(R"(IamCredentials { ServiceAccountId: "account" ResourceId: "original-cloud" })");
+        test.Alter("State { Paused {} }");
+        test.Credentials(R"(Database: "/Other" OAuthToken { TokenSecretName: "/MyRoot/token" })");
+        const auto params = test.Read().GetConfig().GetSrcConnectionParams();
+        UNIT_ASSERT_VALUES_EQUAL(params.GetDatabase(), "/Other");
+        UNIT_ASSERT(params.HasOAuthToken());
+    }
+
+    Y_UNIT_TEST(AlterIamSourceTlsSettings) {
+        TCredentialAlter test;
+        test.Alter("State { Paused {} }");
+        test.Credentials(R"(CaCert: "new-ca")", {{NKikimrScheme::StatusInvalidParameter, "CA_CERT"}});
+        test.Credentials(R"(EnableSsl: true CaCert: "old-ca")");
+        test.Credentials(R"(CaCert: "new-ca" IamCredentials {
+            ServiceAccountId: "account" InitialToken { TokenSecretName: "/MyRoot/initial" }
+        })");
+        auto params = test.Read().GetConfig().GetSrcConnectionParams();
+        UNIT_ASSERT(params.HasIamCredentials());
+        UNIT_ASSERT(params.GetEnableSsl());
+        UNIT_ASSERT_VALUES_EQUAL(params.GetCaCert(), "new-ca");
+        test.Credentials("EnableSsl: false");
+        params = test.Read().GetConfig().GetSrcConnectionParams();
+        UNIT_ASSERT(!params.GetEnableSsl());
+        UNIT_ASSERT(!params.HasCaCert());
+        UNIT_ASSERT_VALUES_EQUAL(params.GetIamCredentials().GetInitialToken().GetTokenSecretName(), "/MyRoot/initial");
     }
 
     Y_UNIT_TEST(AlterPartialIamCredentials) {

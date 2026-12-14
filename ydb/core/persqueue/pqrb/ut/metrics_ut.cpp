@@ -1,30 +1,20 @@
-<<<<<<< HEAD
-=======
 #include <ydb/core/base/counters.h>
 #include <ydb/core/persqueue/common/percentiles.h>
 #include <ydb/core/persqueue/pqrb/read_balancer.h>
 #include <ydb/core/persqueue/public/constants.h>
->>>>>>> 0d1e5a6a0ab (Use inc/dec operation to avoid counters overwrite from YMQ and MLP  (#62538))
 #include <ydb/core/persqueue/pqrb/read_balancer__metrics.h>
 #include <ydb/core/persqueue/pqrb/read_balancer__sqs_metrics.h>
 #include <ydb/core/protos/pqconfig.pb.h>
-<<<<<<< HEAD
-=======
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/testlib/helpers.h>
->>>>>>> 0d1e5a6a0ab (Use inc/dec operation to avoid counters overwrite from YMQ and MLP  (#62538))
 
 #include <library/cpp/testing/unittest/registar.h>
 
 namespace NKikimr::NPQ {
 
-<<<<<<< HEAD
-Y_UNIT_TEST_SUITE(TPqrbMetrics) {
-
-=======
 namespace {
 
 class TRunMetricsTest : public TActorBootstrapped<TRunMetricsTest> {
@@ -184,7 +174,6 @@ Y_UNIT_TEST_TWIN(DisableMonitoringMetrics, initiallyDisabled) {
     UNIT_ASSERT(done);
 }
 
->>>>>>> 0d1e5a6a0ab (Use inc/dec operation to avoid counters overwrite from YMQ and MLP  (#62538))
 Y_UNIT_TEST(SqsMetricsApplicableRequiresExportFlagAndQueueName) {
     NKikimrPQ::TPQTabletConfig config;
     UNIT_ASSERT(!TTopicSqsMetricsHandler::IsApplicable(config));

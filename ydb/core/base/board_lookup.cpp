@@ -25,7 +25,6 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
     const EBoardLookupMode Mode;
     const bool Subscriber;
     TBoardRetrySettings BoardRetrySettings;
-    const TDuration LookupTimeout;
     ui64 ClusterStateGeneration;
     ui64 ClusterStateGuid;
 
@@ -197,14 +196,14 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
             if ((!Subscriber && AnyGroupStatsHasInfo()) ||
                     (Subscriber && AllStatsHasAndHasNoInfo())) {
                 if (Mode == EBoardLookupMode::SecondWithAllReplies && !AllStatsReplied() && !collectionTimedOut) {
-                    if (!LookupTimeout && !CollectingReplies) {
+                    if (!CollectingReplies) {
                         CollectingReplies = true;
                         Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
                     }
                     return;
                 }
                 auto reply = MakeHolder<TEvStateStorage::TEvBoardInfo>(
-                    TEvStateStorage::TEvBoardInfo::EStatus::Ok, Path, collectionTimedOut);
+                    TEvStateStorage::TEvBoardInfo::EStatus::Ok, Path);
                 reply->InfoEntries = std::move(Info);
                 Send(Owner, std::move(reply), 0, Cookie);
                 if (Subscriber) {
@@ -615,29 +614,24 @@ public:
 
     TBoardLookupActor(
         const TString &path, TActorId owner, EBoardLookupMode mode,
-        TBoardRetrySettings boardRetrySettings, ui64 cookie, TDuration lookupTimeout)
+        TBoardRetrySettings boardRetrySettings, ui64 cookie = 0)
         : Path(path)
         , Owner(owner)
         , Cookie(cookie)
         , Mode(mode)
         , Subscriber(Mode == EBoardLookupMode::Subscription)
         , BoardRetrySettings(std::move(boardRetrySettings))
-        , LookupTimeout(mode == EBoardLookupMode::SecondWithAllReplies ? lookupTimeout : TDuration{})
     {}
 
     void Bootstrap() {
         const TActorId proxyId = MakeStateStorageProxyID();
         Send(proxyId, new TEvStateStorage::TEvResolveBoard(Path, Subscriber), IEventHandle::FlagTrackDelivery);
-        if (LookupTimeout) {
-            Schedule(LookupTimeout, new TEvents::TEvWakeup());
-        }
         Become(&TThis::StateResolve);
     }
 
     STATEFN(StateResolve) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvStateStorage::TEvResolveReplicasList, Handle);
-            cFunc(TEvents::TEvWakeup::EventType, NotAvailable);
             cFunc(TEvents::TEvPoisonPill::EventType, PassAway);
             cFunc(TEvents::TEvUndelivered::EventType, NotAvailable);
         }
@@ -673,8 +667,8 @@ public:
 
 IActor* CreateBoardLookupActor(
         const TString &path, const TActorId &owner, EBoardLookupMode mode,
-        TBoardRetrySettings boardRetrySettings, ui64 cookie, TDuration lookupTimeout) {
-    return new TBoardLookupActor(path, owner, mode, std::move(boardRetrySettings), cookie, lookupTimeout);
+        TBoardRetrySettings boardRetrySettings, ui64 cookie) {
+    return new TBoardLookupActor(path, owner, mode, std::move(boardRetrySettings), cookie);
 }
 
 }

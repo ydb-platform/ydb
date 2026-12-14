@@ -518,19 +518,16 @@ struct TEvStateStorage {
 
         const EStatus Status;
         const TString Path;
-        const bool CollectionTimedOut;
         TMap<TActorId, TBoardInfoEntry> InfoEntries;
 
-        TEvBoardInfo(EStatus status, const TString &path, bool collectionTimedOut = false)
+        TEvBoardInfo(EStatus status, const TString &path)
             : Status(status)
             , Path(path)
-            , CollectionTimedOut(collectionTimedOut)
         {}
 
         TEvBoardInfo(const TEvBoardInfo &x)
             : Status(x.Status)
             , Path(x.Path)
-            , CollectionTimedOut(x.CollectionTimedOut)
             , InfoEntries(x.InfoEntries)
         {}
     };
@@ -641,7 +638,7 @@ enum class EBoardLookupMode {
     MajorityDoubleTime,
     Subscription,
     // Require two nonempty replies, collecting all available replicas before
-    // returning. By default a slow replica may delay the result by at most one second.
+    // returning. A slow replica may delay the result by at most one second.
     SecondWithAllReplies,
 };
 
@@ -671,8 +668,7 @@ IActor* CreateStateStorageBoardReplica(const TIntrusivePtr<TStateStorageInfo> &,
 IActor* CreateSchemeBoardReplica(const TIntrusivePtr<TStateStorageInfo>&, ui32);
 IActor* CreateBoardLookupActor(
     const TString &path, const TActorId &owner, EBoardLookupMode mode,
-    TBoardRetrySettings boardRetrySettings = {}, ui64 cookie = 0,
-    TDuration lookupTimeout = {});
+    TBoardRetrySettings boardRetrySettings = {}, ui64 cookie = 0);
 IActor* CreateBoardPublishActor(
     const TString &path, const TString &payload, const TActorId &owner, ui32 ttlMs, bool reg,
     TBoardRetrySettings boardRetrySettings = {});

@@ -54,6 +54,8 @@ struct TEvDiscovery {
         TString CachedMessage;
         TString CachedMessageSsl;
 
+        // The database whose board was used, which can be a shared resources database.
+        TString Database;
         TMap<TActorId, TEvStateStorage::TBoardInfoEntry> InfoEntries; // OwnerId -> Payload
         TBridgeInfo::TPtr BridgeInfo;
         TEvStateStorage::TEvBoardInfo::EStatus Status;
@@ -129,6 +131,9 @@ IActor* CreateDiscoverer(
     bool returnSerializedMessage,
     const TActorId& replyTo,
     const TActorId& cacheId, NDiscovery::TDiscoveryPoll poll = {});
+
+// One-shot node lookup for callers without a discovery cache.
+IActor* CreateDiscoverer(TLookupPathFunc f, const TString& database, const TActorId& replyTo);
 
 bool IsDiscoveryLongPollingEnabled();
 

@@ -9,11 +9,9 @@ SRCS(
 PEERDIR(
     library/cpp/json
     library/cpp/lwtrace
-    ydb/core/base
     ydb/core/kqp/common/compilation/protos
     ydb/core/kqp/common/simple
     ydb/core/protos
-    ydb/core/tx/scheme_cache
     ydb/core/util
     ydb/library/aclib
     ydb/library/actors/core

@@ -17,6 +17,7 @@ inline NActors::TActorId MakeKqpCompileServiceID(ui32 nodeId) {
     return NActors::TActorId(nodeId, TStringBuf(name, 12));
 }
 
+// Remote nodes without the validation event may already expose the Compile Service.
 inline NActors::TActorId MakeKqpColumnExpressionValidationID(ui32 nodeId) {
     const char name[12] = "kqp_valexpr";
     return NActors::TActorId(nodeId, TStringBuf(name, 12));

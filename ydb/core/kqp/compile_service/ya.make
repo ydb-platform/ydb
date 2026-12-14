@@ -30,7 +30,6 @@ PEERDIR(
     ydb/library/query_actor
     ydb/library/security
     ydb/library/ydb_issue
-    yql/essentials/providers/common/udf_resolve
 )
 
 YQL_LAST_ABI_VERSION()

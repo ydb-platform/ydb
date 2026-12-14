@@ -3,7 +3,7 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
-#include <ydb/core/kqp/host/kqp_translate.h>
+#include <ydb/core/kqp/host/kqp_host.h>
 #include <ydb/core/kqp/provider/generated_columns/default_column.h>
 #include <ydb/core/kqp/provider/generated_columns/generated_column.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
@@ -11,9 +11,7 @@
 #include <ydb/core/scheme/scheme_type_registry.h>
 #include <yql/essentials/core/yql_gc_transformer.h>
 #include <yql/essentials/core/yql_type_annotation.h>
-#include <yql/essentials/core/yql_user_data_storage.h>
 #include <yql/essentials/minikql/mkql_type_ops.h>
-#include <yql/essentials/providers/common/udf_resolve/yql_simple_udf_resolver.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
@@ -97,24 +95,6 @@ TString CollectRowColumnTypes(const NKikimrKqp::TColumnExpressionValidationInput
     }
 
     return {};
-}
-
-TIntrusivePtr<TTypeAnnotationContext> MakeValidationTypeContext(
-    const TKikimrConfiguration& config,
-    const IModuleResolver::TPtr& modules,
-    const NMiniKQL::IFunctionRegistry* registry)
-{
-    auto types = MakeIntrusive<TTypeAnnotationContext>();
-    types->LangVer = config.GetDefaultLangVer();
-    types->BackportMode = config.GetYqlBackportMode();
-    types->Modules = modules;
-    if (registry) {
-        types->UdfResolver = NCommon::CreateSimpleUdfResolver(registry);
-    }
-
-    types->UserDataStorage = MakeIntrusive<TUserDataStorage>(nullptr, TUserDataTable{}, nullptr, nullptr);
-    types->JsonQueryReturnsJsonDocument = true;
-    return types;
 }
 
 bool ValidateColumnExpression(const NKikimrKqp::TColumnExpressionValidationInput::TColumn& column, const TTypeAnnotationNode& type,
@@ -231,14 +211,13 @@ private:
         config->ApplyServiceConfig(TableServiceConfig);
         config->FreezeDefaults();
 
-        Ctx.NodesAllocationLimit = config->_KqpExprNodesAllocationLimit.Get().GetRef();
-        Ctx.StringsAllocationLimit = config->_KqpExprStringsAllocationLimit.Get().GetRef();
         Ctx.GcConfig.Settings.NodeCountThreshold = 0;
 
         const auto* appData = AppData();
         config->FeatureFlags = appData->FeatureFlags;
         const auto* registry = appData->FunctionRegistry;
-        Types = MakeValidationTypeContext(*config, Modules->ModuleResolver, registry);
+        Types = MakeIntrusive<TTypeAnnotationContext>();
+        InitKqpCompilationContexts(Ctx, *Types, *config, Modules->ModuleResolver, registry);
 
         TKqpTranslationSettingsBuilder builder(EKikimrQueryType::Query, cluster, {}, config->GetYqlBindingsMode(), nullptr);
         builder.SetFromConfig(*config);

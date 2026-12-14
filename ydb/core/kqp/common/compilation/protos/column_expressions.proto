@@ -44,9 +44,9 @@ message TColumnExpressionValidationResult {
 message TEvValidateColumnExpressionsRequest {
     optional TColumnExpressionValidationInput Input = 1;
     optional uint64 DeadlineMicros = 2;
-    // The operation actor stays the same across validation attempts.
+    // Defaults to the sender when the operation sends its own request.
     optional NActorsProto.TActorId Owner = 3;
-    // Verify the compute database for a compiler discovered through the board.
+    // Verify that a remotely selected compiler still serves this compute database.
     optional string ExpectedComputeDatabase = 4;
 }
 

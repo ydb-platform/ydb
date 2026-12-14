@@ -6,10 +6,6 @@
 
 #include <util/datetime/base.h>
 
-namespace NActors {
-class IActor;
-}
-
 namespace NKikimrSchemeOp {
 class TTableDescription;
 }
@@ -23,7 +19,6 @@ struct TEvValidateColumnExpressionsRequest
     TEvValidateColumnExpressionsRequest() = default;
 
     explicit TEvValidateColumnExpressionsRequest(const NKikimrSchemeOp::TTableDescription& schema, TInstant deadline = TInstant::Max());
-    TEvValidateColumnExpressionsRequest(const NKikimrKqp::TColumnExpressionValidationInput& input, TInstant deadline);
 };
 
 struct TEvValidateColumnExpressionsResponse
@@ -45,9 +40,6 @@ inline bool IsRetryableColumnExpressionValidationStatus(Ydb::StatusIds::StatusCo
         || status == Ydb::StatusIds::OVERLOADED
         || status == Ydb::StatusIds::TIMEOUT;
 }
-
-NActors::IActor* CreateColumnExpressionValidator(NActors::TActorId replyTo, TString database,
-    const NKikimrSchemeOp::TTableDescription& schema, TInstant deadline = TInstant::Max());
 
 NKikimrSchemeOp::TTableDescription MakeValidatedColumnDependencies(const NKikimrKqp::TColumnExpressionValidationResult& result);
 

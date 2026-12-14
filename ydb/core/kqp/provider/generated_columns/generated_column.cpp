@@ -60,6 +60,9 @@ bool ExpandGeneratedColumnLambdas(TExprNode::TPtr& lambda, TTypeAnnotationContex
 bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, const TGeneratedColumnValidation& validation, TRowUdfChecks& udfs,
     TExprContext& ctx, const TColumnExpressionSql& sql)
 {
+    if (sql.IsDeadlineExpired()) {
+        return false;
+    }
     // A row lambda has no provider I/O or query-level expression evaluation stages.
     const auto transform = NColumnExpression::StartColumnExpressionTransform(ctx, validation.Types);
 
@@ -74,8 +77,12 @@ bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, const TGeneratedColumnVali
     if (!row || !UpdateLambdaAllArgumentsTypes(lambda, {row}, ctx)) {
         return false;
     }
+    if (sql.IsDeadlineExpired()) {
+        return false;
+    }
     auto annotator = CreateTypeAnnotationTransformer(MakeColumnCallableAnnotator(validation, udfs), validation.Types);
     return InstantTransform(*annotator, lambda, ctx) == IGraphTransformer::TStatus::Ok
+        && !sql.IsDeadlineExpired()
         && NColumnExpression::CheckColumnExpressionMemoryBudget(*lambda, ctx, sql);
 }
 
@@ -156,7 +163,7 @@ TMaybe<TCompiledGeneratedColumn> ValidateGeneratedColumn(const TGeneratedColumnD
         return MakeIntrusive<TIssue>(TStringBuilder() << "Validating generated column " << column.Name);
     });
     auto lambda = NColumnExpression::CompileGeneratedProjection(column, sql, ctx);
-    if (!lambda) {
+    if (!lambda || sql.IsDeadlineExpired()) {
         return Nothing();
     }
 

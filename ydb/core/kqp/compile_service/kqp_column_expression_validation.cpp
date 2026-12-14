@@ -64,12 +64,15 @@ struct TRowColumnTypes {
 };
 
 TString CollectRowColumnTypes(const TValidationInput& input, const TKikimrConfiguration& config,
-    TExprContext& ctx, TRowColumnTypes& result)
+    TExprContext& ctx, TRowColumnTypes& result, TInstant deadline)
 {
     const auto* typeRegistry = AppData()->TypeRegistry;
     THashSet<TString> columnNames;
 
     const auto addColumn = [&](const TColumn& column, bool validate) -> TString {
+        if (TActivationContext::Now() >= deadline) {
+            return ValidationTimeout;
+        }
         const auto& name = column.GetName();
         if (!columnNames.insert(name).second) {
             return "Duplicate column: " + name;
@@ -244,6 +247,9 @@ private:
         config->Init(Settings->DefaultSettings.GetDefaultSettings(), cluster, Settings->Settings, false);
         config->ApplyServiceConfig(TableServiceConfig);
         config->FreezeDefaults();
+        if (TActivationContext::Now() >= Deadline) {
+            return false;
+        }
 
         Ctx.GcConfig.Settings.NodeCountThreshold = 0;
 
@@ -256,13 +262,20 @@ private:
         TKqpTranslationSettingsBuilder builder(EKikimrQueryType::Query, cluster, {}, config->GetYqlBindingsMode(), nullptr);
         builder.SetFromConfig(*config);
         Sql = {builder.Build(Ctx), builder.GetIsAmbiguityError(), Modules->ModuleResolver,
-            /*CheckStandaloneGeneratedExpression=*/true, /*EnforceMemoryBudget=*/true};
+            /*CheckStandaloneGeneratedExpression=*/true, /*EnforceMemoryBudget=*/true,
+            [this] { return TActivationContext::Now() >= Deadline; }};
 
-        if (auto error = CollectRowColumnTypes(Request->Get()->Record.GetInput(), *config, Ctx, Columns); error) {
+        if (TActivationContext::Now() >= Deadline) {
+            return false;
+        }
+        if (auto error = CollectRowColumnTypes(Request->Get()->Record.GetInput(), *config, Ctx, Columns, Deadline); error) {
             Ctx.AddError(TIssue(std::move(error)));
             return false;
         }
 
+        if (TActivationContext::Now() >= Deadline) {
+            return false;
+        }
         const auto* row = Ctx.MakeType<TStructExprType>(Columns.Items);
         Validation.emplace(*row, Columns.GeneratedColumnNames, *Types, registry,
             appData->FeatureFlags.GetDisablePgCompatibility());
@@ -273,7 +286,9 @@ private:
         const auto& expression = Columns.Expressions[NextExpression++];
         auto& resultColumn = *Result.AddColumns();
 
-        if (ValidateColumnExpression(expression, Sql, *Validation, Ctx, resultColumn)) {
+        if (ValidateColumnExpression(expression, Sql, *Validation, Ctx, resultColumn)
+            && TActivationContext::Now() < Deadline)
+        {
             // Start the collector at the configured zero threshold for each completed column.
             Gc->Rewind();
             TExprNode::TPtr output;

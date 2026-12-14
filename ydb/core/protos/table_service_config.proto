@@ -679,4 +679,15 @@ message TTableServiceConfig {
     optional bool EnableNewYqlParser = 162 [default = false, (InvalidateCompileCache) = true];
     // Enable optional compiler initialization, allocation and plan-finalization optimizations.
     optional bool EnableCompilerOptimizations = 163 [default = false, (InvalidateCompileCache) = true];
+    // Service safety envelopes, independent of tenant DDL schema limits. 4 MiB admits
+    // substantial schemas; 16K columns also bounds preprocessing for tiny columns.
+    // 32 MiB bounds decoded pending protobuf memory independently of the shared queue count.
+    // Reloaded limits apply to new admissions; lowering the pending budget does not
+    // evict existing requests, which release their original charges as they leave.
+    message TColumnExpressionValidationConfig {
+        optional uint64 MaxRequestBytes = 1 [default = 4194304];
+        optional uint32 MaxColumns = 2 [default = 16384];
+        optional uint64 MaxQueuedBytes = 3 [default = 33554432];
+    }
+    optional TColumnExpressionValidationConfig ColumnExpressionValidationConfig = 164;
 };

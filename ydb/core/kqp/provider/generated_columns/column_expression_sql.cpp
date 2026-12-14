@@ -540,6 +540,9 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
     const TColumnExpressionSql& sql,
     const TString* generatedBody, const TString* defaultColumn)
 {
+    if (sql.IsDeadlineExpired()) {
+        return nullptr;
+    }
     auto translationSettings = sql.Settings;
     translationSettings.Mode = NSQLTranslation::ESqlMode::LIMITED_VIEW;
     // Stored expressions use the same IN semantics across DDL, reads and writes.
@@ -569,11 +572,17 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
         }
     }
 
+    if (sql.IsDeadlineExpired()) {
+        return nullptr;
+    }
     NSQLTranslation::TTranslationSettings effectiveSettings = translationSettings;
     auto queryAst = defaultColumn
         ? TranslateDefaultExpression(sqlText, *defaultColumn, *translators.V1, translationSettings, maxTokens)
         : NSQLTranslation::SqlToYql(translators, sqlText, translationSettings, nullptr, nullptr, generatedBody ? &effectiveSettings : nullptr);
     ctx.IssueManager.RaiseIssues(queryAst.Issues);
+    if (sql.IsDeadlineExpired()) {
+        return nullptr;
+    }
     if (generatedBody) {
         TIssues issues;
         const bool valid = CheckGeneratedSqlCalls(*generatedBody, effectiveSettings, *translators.V1, issues);
@@ -583,7 +592,7 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
         }
     }
 
-    if (!queryAst.IsOk()) {
+    if (sql.IsDeadlineExpired() || !queryAst.IsOk()) {
         return nullptr;
     }
 
@@ -600,6 +609,9 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
         }
     }
 
+    if (sql.IsDeadlineExpired()) {
+        return nullptr;
+    }
     TExprNode::TPtr queryGraph;
     if (!CompileExpr(*root, queryGraph, ctx, sql.Modules.get(), nullptr)
         || !CheckColumnExpressionMemoryBudget(*queryGraph, ctx, sql))
@@ -607,6 +619,9 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
         return nullptr;
     }
 
+    if (sql.IsDeadlineExpired()) {
+        return nullptr;
+    }
     if (generatedBody && !CheckCompiledPgCalls(queryGraph, ctx)) {
         return nullptr;
     }

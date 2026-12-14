@@ -673,10 +673,13 @@ bool AnnotateDefaultColumnLambda(TExprNode::TPtr& lambda, const TStructExprType*
 {
     const auto transform = NColumnExpression::StartColumnExpressionTransform(ctx, types);
     // Expanding a nested lambda can replace the outer row argument.
-    return NColumnExpression::ExpandColumnLambdas(lambda, ctx, types)
+    return !sql.IsDeadlineExpired()
+        && NColumnExpression::ExpandColumnLambdas(lambda, ctx, types)
         && NColumnExpression::CheckColumnExpressionMemoryBudget(*lambda, ctx, sql)
         && UpdateLambdaAllArgumentsTypes(lambda, {rowType}, ctx)
+        && !sql.IsDeadlineExpired()
         && NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, types, disablePgCompatibility)
+        && !sql.IsDeadlineExpired()
         && NColumnExpression::CheckColumnExpressionMemoryBudget(*lambda, ctx, sql);
 }
 

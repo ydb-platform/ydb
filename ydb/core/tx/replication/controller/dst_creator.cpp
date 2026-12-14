@@ -481,9 +481,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         if (auto discoverer = std::exchange(ColumnExpressionDiscoverer, {})) {
             Send(discoverer, new TEvents::TEvPoisonPill);
         }
-        if (auto service = std::exchange(ColumnExpressionService, {})) {
-            Send(service, new NKqp::NPrivateEvents::TEvCancelColumnExpressionValidation, 0, RetryGeneration);
-        }
+        ColumnExpressionService = {};
         ColumnExpressionRequest.Reset();
     }
 

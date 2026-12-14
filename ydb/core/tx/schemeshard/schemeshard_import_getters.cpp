@@ -876,9 +876,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         if (auto discoverer = std::exchange(ColumnExpressionDiscoverer, {})) {
             Send(discoverer, new TEvents::TEvPoisonPill);
         }
-        if (auto service = std::exchange(ColumnExpressionService, {})) {
-            Send(service, new NKqp::NPrivateEvents::TEvCancelColumnExpressionValidation, 0, ColumnExpressionCookie);
-        }
+        ColumnExpressionService = {};
         ColumnExpressionRequest.Reset();
     }
 

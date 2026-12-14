@@ -4485,6 +4485,36 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             .GetDefaultFromExpression().GetExprText(), "RandomNumber(1) * 0ul + 42ul");
     }
 
+    Y_UNIT_TEST(ImportIgnoresColumnExpressionValidationResultAfterCancellation) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
+        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+        TPortManager ports;
+        const auto port = ports.GetPort();
+        TS3Mock s3(ColumnExpressionBackup(), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3.Start());
+
+        NActors::TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime);
+        constexpr ui64 importId = 100;
+        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
+        runtime.WaitFor("column expression validation requested", [&] { return !requests.empty(); });
+
+        TestCancelImport(runtime, importId + 1, "/MyRoot", importId);
+        env.TestWaitNotification(runtime, importId);
+
+        const auto getter = requests.front()->Sender;
+        const auto cookie = requests.front()->Cookie;
+        NActors::TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse> replies(runtime,
+            [getter, cookie](const auto& ev) { return ev->Recipient == getter && ev->Cookie == cookie; });
+        requests.Stop().Unblock();
+        runtime.WaitFor("late column expression validation result", [&] { return !replies.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        replies.Stop().Unblock();
+
+        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
+    }
+
     Y_UNIT_TEST(ColumnExpressionValidationStopsWhenImportBudgetExpires) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));

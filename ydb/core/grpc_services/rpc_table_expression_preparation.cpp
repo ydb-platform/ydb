@@ -103,9 +103,6 @@ public:
         if (Discoverer) {
             Send(Discoverer, new TEvents::TEvPoisonPill());
         }
-        if (Compiler) {
-            Send(Compiler, new TEvCancelColumnExpressionValidation(), 0, Cookie);
-        }
         TActorBootstrapped<TTableExpressionPreparation>::PassAway();
     }
 

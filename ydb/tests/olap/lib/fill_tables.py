@@ -33,6 +33,20 @@ LOGGER = logging.getLogger(__name__)
 SANDBOX_RESOURCE_API = 'https://sandbox.yandex-team.ru/api/v1.0/resource'
 
 
+def _run_idempotent(host, command):
+    # A timed-out SSH client can leave its command running on the server.
+    for attempt in range(1, 4):
+        try:
+            return execute_command(host, command, timeout=120)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+            if isinstance(exc, subprocess.CalledProcessError) and exc.returncode != 255:
+                raise
+            if attempt == 3 or is_localhost(host):
+                raise
+            LOGGER.warning('Retrying %s on %s after SSH failure (attempt %d/3): %s', command[0], host, attempt, exc)
+            sleep(2 * attempt)
+
+
 # Native generators can write more than one destination table per selection.
 GENERATOR_TABLES = {
     'tpch': {'order_line': ('orders', 'lineitem'), 'part_psupp': ('part', 'partsupp')},
@@ -131,6 +145,10 @@ def _normalize_cli_endpoint(endpoint: str) -> str:
     if ':' not in address:
         address += ':2135'
     return f'{scheme}://{address}'
+
+
+def _needs_untar(resource):
+    return not resource.get('multifile') and (resource.get('file_name') or '').endswith(('.tar', '.tar.gz', '.tgz', '.tar.zst'))
 
 
 def find_resources(workload: str, count: int) -> list[dict]:
@@ -232,7 +250,7 @@ class TableFiller:
                 if remote:
                     stack.enter_context(shared_ssh_connection(host))
                 directory = execute_command(
-                    target, ['mktemp', '-d', '/tmp/ydb-fill-tables.XXXXXXXX'], timeout=30,
+                    target, ['mktemp', '-d', '/tmp/ydb-fill-tables.XXXXXXXX'], timeout=120,
                 ).stdout.strip()
                 if not re.fullmatch(r'/tmp/ydb-fill-tables\.[A-Za-z0-9]{8}', directory):
                     raise RuntimeError(f'Unexpected temporary directory on {host}: {directory!r}')
@@ -241,7 +259,7 @@ class TableFiller:
                 if remote:
                     cli = f'{directory}/ydb'
                     copy_file(self.cli, host, cli, prepare_destination=False)
-                    execute_command(host, ['chmod', 'u+x', cli], timeout=30)
+                    _run_idempotent(host, ['chmod', 'u+x', cli])
                     if auth:
                         key_path = f'{directory}/credentials'
                         copy_file(auth[1], host, key_path, prepare_destination=False)
@@ -256,8 +274,8 @@ class TableFiller:
         finally:
             self.__dict__.pop('workers', None)
 
-    def _cleanup_worker(self, host, directory):
-        if directory in self._workers_with_unknown_import_status:
+    def _cleanup_worker(self, host, directory, worker_directory=None):
+        if (worker_directory or directory) in self._workers_with_unknown_import_status:
             LOGGER.warning('Preserving worker files on %s at %s because an import may still be using them', host, directory)
             return
         self._cleanup(host, directory)
@@ -265,7 +283,7 @@ class TableFiller:
     @staticmethod
     def _cleanup(host, directory):
         try:
-            result = execute_command(host, ['rm', '-rf', '--', directory], raise_on_error=False, timeout=30)
+            result = execute_command(host, ['rm', '-rf', '--', directory], raise_on_error=False, timeout=120)
             if result.exit_code != 0:
                 LOGGER.warning('Failed to remove %s on %s', directory, host or 'localhost')
         except (OSError, subprocess.TimeoutExpired):
@@ -335,21 +353,21 @@ class TableFiller:
         def exclude_bundled_data(path, names):
             return {'import'} if Path(path) == source and 'import' in names else set()
 
-        execute_command(host, ['test', '-d', data_path], timeout=30)
+        _run_idempotent(host, ['test', '-d', data_path])
         if remote:
             with TemporaryDirectory() as temp:
                 prepared = shutil.copytree(source, Path(temp) / 'suite', ignore=exclude_bundled_data)
                 copy_file(str(prepared), host, staged, prepare_destination=False)
         else:
             shutil.copytree(source, staged, ignore=exclude_bundled_data)
-        execute_command(host, ['ln', '-sT', '--', data_path, f'{staged}/import'], timeout=30)
+        execute_command(host, ['ln', '-sT', '--', data_path, f'{staged}/import'], timeout=120)
         return staged
 
     @staticmethod
     def _import_entries(host, path, max_depth):
-        result = execute_command(host, [
+        result = _run_idempotent(host, [
             'find', '-L', path, '-maxdepth', str(max_depth), '-printf', r'%y\0%s\0%p\0',
-        ], timeout=30)
+        ])
         fields = result.stdout.split('\0')
         return zip(fields[0::3], fields[1::3], map(Path, fields[2::3]))
 
@@ -384,6 +402,38 @@ class TableFiller:
             raise ValueError(f'No table import data on {host} in {import_path}')
         return selected or available
 
+    def _download_worker(self, worker, parts):
+        # Keep executables and credentials outside tmpfs (which may be mounted noexec).
+        if not worker.remote or not parts:
+            return worker
+        required = 0
+        for part in parts:
+            size = part.get('size')
+            if not isinstance(size, int) or size <= 0 or _needs_untar(part):
+                return worker
+            required += size
+
+        probe = ('stat -f -c "%T %a %S" /dev/shm && '
+                 "awk '/^MemAvailable:/ {print $2}' /proc/meminfo")
+        try:
+            fs, blocks, block_size, available_kib = _run_idempotent(worker.host, ['sh', '-c', probe]).stdout.split()
+            free = int(blocks) * int(block_size)
+            # Leave half of shared memory and three quarters of available RAM for other processes.
+            if fs != 'tmpfs' or required > min(free // 2, int(available_kib) * 1024 // 4):
+                LOGGER.info('Using disk on %s for %d bytes of input', worker.host, required)
+                return worker
+            directory = execute_command(
+                worker.host, ['mktemp', '-d', '/dev/shm/ydb-fill-tables.XXXXXXXX'], timeout=120,
+            ).stdout.strip()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            LOGGER.warning('Cannot use tmpfs on %s, using disk', worker.host, exc_info=True)
+            return worker
+        if not re.fullmatch(r'/dev/shm/ydb-fill-tables\.[A-Za-z0-9]{8}', directory):
+            raise RuntimeError(f'Unexpected tmpfs directory on {worker.host}: {directory!r}')
+        self._stack.callback(self._cleanup_worker, worker.host, directory, worker.directory)
+        LOGGER.info('Using %s on %s for %d bytes of input', directory, worker.host, required)
+        return replace(worker, directory=directory)
+
     @staticmethod
     def _download_resource(worker, run_id, resource):
         host = worker.host if worker.remote else 'localhost'
@@ -393,7 +443,7 @@ class TableFiller:
         data_path = f'{directory}/data'
         options = []
         if not resource.get('multifile'):
-            if name.endswith(('.tar', '.tar.gz', '.tgz', '.tar.zst')):
+            if _needs_untar(resource):
                 options.append('--untar')
             else:
                 data_path += f'/{name or resource_id}'
@@ -408,10 +458,10 @@ class TableFiller:
         if dataset.input_path and worker.remote:
             input_directory = f'{directory}/input'
             data_path = f'{input_directory}/{Path(dataset.input_path).name}'
-            execute_command(host, ['mkdir', '-p', input_directory], timeout=30)
+            _run_idempotent(host, ['mkdir', '-p', input_directory])
             copy_file(dataset.input_path, host, data_path, prepare_destination=False)
         else:
-            execute_command(host, ['mkdir', '-p', directory], timeout=30)
+            _run_idempotent(host, ['mkdir', '-p', directory])
             if not data_path:
                 data_path = os.path.abspath(dataset.input_path) if dataset.input_path else ''
         command = [worker.cli, '-e', worker.endpoint, '-d', self.database, *worker.auth,
@@ -636,6 +686,12 @@ class TableFiller:
                 raise ValueError(f'{option} for {location} must be a positive integer: {value!r}')
 
     def _prepare_inputs(self, datasets, resources, run_id):
+        download_workers = [
+            self._download_worker(worker, [
+                part for group in resources.values() for part in group[i::len(self.workers)]
+            ])
+            for i, worker in enumerate(self.workers)
+        ] if resources else []
         with ThreadPoolExecutor() as executor:
             downloads = {}
             parts = {}
@@ -650,7 +706,8 @@ class TableFiller:
                     if resource is not None:
                         key = (worker.directory, worker.host, resource['id'])
                         if key not in downloads:
-                            downloads[key] = executor.submit(self._download_resource, worker, run_id, resource)
+                            target = download_workers[part % len(self.workers)]
+                            downloads[key] = executor.submit(self._download_resource, target, run_id, resource)
                         download = downloads[key]
                     parts[index].append((worker, download))
 
@@ -686,7 +743,7 @@ class TableFiller:
             for workload in sorted({d.workload for d in datasets if d.needs_resources})
         }
         for worker in self.workers[:self.resource_parts] if resources else ():
-            execute_command(worker.host if worker.remote else 'localhost', ['ya', 'download', '--help'], timeout=30)
+            execute_command(worker.host if worker.remote else 'localhost', ['ya', 'download', '--help'], timeout=120)
         # A new namespace also allows successive fills using the same deployed CLI.
         run_id = uuid4().hex
         # Validate every replacement before any dataset can be cleared.

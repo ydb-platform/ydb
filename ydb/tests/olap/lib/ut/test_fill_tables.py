@@ -7,7 +7,7 @@ import pytest
 
 from ydb.tests.olap.lib.remote_execution import ExecutionResult
 
-from ydb.tests.olap.lib.fill_tables import TableFiller
+from ydb.tests.olap.lib.fill_tables import TableFiller, _run_idempotent
 from ydb.tests.olap.lib.ydb_cluster import YdbCluster
 
 
@@ -1041,3 +1041,49 @@ def test_sandbox_resource_search_selects_newest_per_part_across_pages(monkeypatc
     else:
         assert fill_tables.find_resources('clickbench', 2) == [second[0], first[0]]
     assert calls == [0, len(first)]
+
+
+@pytest.mark.parametrize('code, attempts', [(None, 3), (255, 3), (1, 1)])
+def test_idempotent_command_retry(monkeypatch, code, attempts):
+    calls = []
+
+    def fail(host, command, timeout):
+        calls.append(timeout)
+        if code is None:
+            raise subprocess.TimeoutExpired(command, timeout)
+        raise subprocess.CalledProcessError(code, command)
+
+    monkeypatch.setattr('ydb.tests.olap.lib.fill_tables.execute_command', fail)
+    monkeypatch.setattr('ydb.tests.olap.lib.fill_tables.sleep', lambda _: None)
+    monkeypatch.setattr('ydb.tests.olap.lib.fill_tables.is_localhost', lambda _: False)
+    with pytest.raises(subprocess.TimeoutExpired if code is None else subprocess.CalledProcessError):
+        _run_idempotent('worker', ['mkdir', '-p', '/tmp/test'])
+    assert calls == [120] * attempts
+
+
+@pytest.mark.parametrize('size, free, ram, use_shm', [
+    (1024, 4096, 8192, True),
+    (1024, 4095, 8192, False),
+    (1024, 4096, 7168, False),
+    (None, 4096, 8192, False),
+])
+def test_download_worker_tmpfs(monkeypatch, size, free, ram, use_shm):
+    from ydb.tests.olap.lib import fill_tables
+
+    worker = fill_tables.Worker('worker', '', '/tmp/worker', 'ydb', (), True)
+    directory = '/dev/shm/ydb-fill-tables.ABC12345'
+    removed = []
+
+    def execute(host, command, **kwargs):
+        if command[0] == 'sh':
+            return ExecutionResult(f'tmpfs {free} 1 {ram // 1024}', '', False, 0)
+        assert command[0] == 'mktemp'
+        return ExecutionResult(directory, '', False, 0)
+
+    monkeypatch.setattr(fill_tables, 'execute_command', execute)
+    with TableFiller('ydb') as filler:
+        monkeypatch.setattr(filler, '_cleanup', lambda host, path: removed.append(path))
+        target = filler._download_worker(worker, [{'size': size}, {'size': size}])
+        assert target.directory == (directory if use_shm else worker.directory)
+        assert filler._download_worker(worker, [{'size': 1, 'file_name': 'data.tar.gz'}]) == worker
+    assert removed == ([directory] if use_shm else [])

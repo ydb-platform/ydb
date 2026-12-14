@@ -10,6 +10,7 @@
 
 #include <contrib/libs/zstd/include/zstd.h>
 
+#include <util/generic/algorithm.h>
 #include <util/string/join.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
@@ -1011,6 +1012,7 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
             && !GlobalWriteTxs.GetAssignedTxIds().empty()
             && it->second.WriteTxIdsBeforeSchemaChange.empty(),
         .GlobalConsistency = global,
+        .SchemaSync = IsSchemaSync(replication->GetConfig()),
         .CancelledIndexes = std::move(cancelledIndexes),
     };
     const auto actorId = ctx.Register(CreateSchemaChangeDstAlterer(ctx.SelfID, replication->GetSchemeShardId(),
@@ -1283,7 +1285,7 @@ public:
             if (base && base->GetKind() == TReplication::ETargetKind::Table) {
                 Self->SaveNotReplicatedIndexes(db, key.first, *base, Event->Get()->NotReplicatedIndexes, ctx);
                 for (const auto& index : it->second.Schema.GetIndexes().GetItems()) {
-                    if (index.GetType() != "GlobalSync") {
+                    if (index.GetType() != "GlobalSync" || IsIn(Event->Get()->NotReplicatedIndexes, index.GetName())) {
                         continue;
                     }
 

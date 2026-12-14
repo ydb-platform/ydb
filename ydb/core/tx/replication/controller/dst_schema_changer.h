@@ -12,6 +12,7 @@ struct TSchemaChangeDstAlterSettings {
     ui64 TxId = 0;
     bool StopBeforeTableChange = false;
     bool GlobalConsistency = false;
+    bool SchemaSync = false;
     TString IndexName;
     ui64 SnapshotTxId = 0;
     bool CancelIndex = false;

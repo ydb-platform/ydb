@@ -1076,6 +1076,9 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             expression.SetWritable(writable);
             expression.SetStored(true);
             expression.SetExprText(writable ? "RandomNumber(1)" : "key + 1ul");
+            if (!writable) {
+                expression.AddDependencyColumnNames("previously_recorded_dependency");
+            }
         }
 
         const auto accepted = validate(wide);
@@ -1128,6 +1131,49 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto recovered = validate(oversized);
         UNIT_ASSERT_VALUES_EQUAL_C(recovered->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
             recovered->Get()->Record.DebugString());
+    }
+
+    Y_UNIT_TEST(ColumnExpressionValidationChecksDefaultWireContract) {
+        TCompileAdmissionTest test;
+        for (bool dependencies : {false, true}) {
+            auto request = TCompileAdmissionTest::MakeValidationRequest();
+            auto& expression = *request->Record.MutableInput()->MutableArbitraryDefaults(0)->MutableDefaultFromExpression();
+            if (dependencies) {
+                expression.AddDependencyColumnNames("unexpected");
+            } else {
+                expression.SetStored(false);
+            }
+            test.Runtime.Send(new IEventHandle(test.CompileService, test.Edge, request.Release(), 0, 17));
+            const auto response = test.ReceiveValidation();
+            UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 17u);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST);
+            UNIT_ASSERT(!response->Get()->Record.HasResult());
+            UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(response->Get()->Record.GetIssues()), dependencies
+                ? "DEFAULT expression column 'value0' cannot have dependencies"
+                : "Writable expression column 'value0' must be stored");
+        }
+
+        // The schema constructor normalizes old DEFAULT dependency metadata.
+        NKikimrSchemeOp::TTableDescription schema;
+        auto& column = *schema.AddColumns();
+        column.SetName("value");
+        column.SetType("Uint64");
+        auto& expression = *column.MutableDefaultFromExpression();
+        expression.SetWritable(true);
+        expression.SetStored(true);
+        expression.SetExprText("RandomNumber(1)");
+        expression.AddDependencyColumnNames("old_metadata");
+        auto request = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(schema);
+        UNIT_ASSERT_VALUES_EQUAL(request->Record.GetInput().GetArbitraryDefaults(0)
+            .GetDefaultFromExpression().DependencyColumnNamesSize(), 0);
+        test.Runtime.Send(new IEventHandle(test.CompileService, test.Edge, request.Release(), 0, 18));
+        const auto valid = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL(valid->Cookie, 18u);
+        UNIT_ASSERT_VALUES_EQUAL(valid->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        NKikimrSchemeOp::TTableDescription expected;
+        expected.AddColumns()->SetName("value");
+        expected.MutableColumns(0)->MutableDefaultFromExpression();
+        UNIT_ASSERT_VALUES_EQUAL(valid->Get()->Record.GetResult().SerializeAsString(), expected.SerializeAsString());
     }
 
     Y_UNIT_TEST_TWIN(ColumnExpressionValidationChecksWriteFlags, EnableIndexStreamWrite) {

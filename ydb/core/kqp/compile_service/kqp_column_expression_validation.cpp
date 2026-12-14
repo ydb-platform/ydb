@@ -107,6 +107,12 @@ TString CollectRowColumnTypes(const TValidationInput& input, const TKikimrConfig
         if (!expression.HasExprText() || expression.GetWritable() != writable) {
             return TStringBuilder() << "Invalid expression definition for column: " << name;
         }
+        if (writable && !expression.GetStored()) {
+            return TStringBuilder() << "Writable expression column '" << name << "' must be stored";
+        }
+        if (writable && expression.DependencyColumnNamesSize()) {
+            return TStringBuilder() << "DEFAULT expression column '" << name << "' cannot have dependencies";
+        }
         if (const auto reason = config.GetColumnExpressionConfigError(writable); !reason.empty()) {
             return TStringBuilder() << reason << ". Column: " << name;
         }

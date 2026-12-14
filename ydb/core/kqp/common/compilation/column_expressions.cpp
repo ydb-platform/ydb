@@ -38,6 +38,8 @@ NPrivateEvents::TEvValidateColumnExpressionsRequest::TEvValidateColumnExpression
         CopyColumnType(column, source);
         *column.MutableDefaultFromExpression() = definition;
         if (definition.GetWritable()) {
+            // DEFAULT has no row dependencies. Normalize schema metadata here;
+            // direct wire requests must already satisfy this invariant.
             column.MutableDefaultFromExpression()->ClearDependencyColumnNames();
         }
     }

@@ -103,10 +103,11 @@ TIntrusivePtr<IOperator> TOptimizeCBOTreeRule::SimpleMatchAndApply(const TIntrus
     TCBOSettings settings{
         .CBOTimeout = Config->CBOTimeout.Get().GetOrElse(NKikimr::NKqp::TCBOSettings{}.CBOTimeout),
         .CBOHardTimeout = Config->CBOHardTimeout.Get().GetOrElse(NKikimr::NKqp::TCBOSettings{}.CBOHardTimeout),
-        .ShuffleEliminationJoinNumCutoff = Config->ShuffleEliminationJoinNumCutoff.Get().GetOrElse(TDqSettings::TDefault::ShuffleEliminationJoinNumCutoff)
+        .ShuffleEliminationJoinNumCutoff = Config->ShuffleEliminationJoinNumCutoff.Get().GetOrElse(TDqSettings::TDefault::ShuffleEliminationJoinNumCutoff),
+        .ShuffleEliminationBothSides = Config->_KqpShuffleEliminationBothSides.Get().GetOrElse(false)
     };
 
-    bool enableShuffleElimination = ctx.KqpCtx.Config->OptShuffleElimination.Get().GetOrElse(ctx.KqpCtx.Config->GetDefaultEnableShuffleElimination());
+    const bool enableShuffleElimination = Config->GetEnableShuffleElimination();
 
     const bool canBuildShuffleCtx = rels.size() <= MaxShuffleEliminationRelationCount;
     std::optional<TShuffleEliminationContext> shuffleCtx;

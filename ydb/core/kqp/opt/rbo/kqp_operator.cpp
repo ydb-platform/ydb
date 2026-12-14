@@ -101,6 +101,14 @@ TOpReplicate::TOpReplicate(TIntrusivePtr<TReplicate> input, ui32 index)
     }
 }
 
+bool IsSharedReadPort(const IOperator& op) {
+    const auto* producer = &op;
+    while (producer->Kind == EOperator::Replicate) {
+        producer = CastOperator<TOpReplicate>(*producer).GetInput().Get();
+    }
+    return producer != &op && producer->Kind == EOperator::Source;
+}
+
 std::optional<ui32> GetReplicateOutputIndex(const IOperator& op) {
     const auto* input = &op;
     while (input->Kind != EOperator::Replicate) {
@@ -513,16 +521,65 @@ TIntrusivePtr<TOpJoin> TOpJoin::WithInputs(TIntrusivePtr<IOperator> left, TIntru
     return MakeIntrusive<TOpJoin>(std::move(left), std::move(right), Pos, JoinKind, std::move(keys), JoinFilters);
 }
 
-TOrderedIUs<> TOpJoin::GetInputShuffle(ui32 inputIndex) const {
-    const auto& shuffle = inputIndex == 0 ? Props.LeftShuffleBy : Props.RightShuffleBy;
-    if (shuffle) {
-        return *shuffle;
+std::pair<TOrderedIUs<>, TOrderedIUs<>> TOpJoin::GetInputPartitioning(bool allowReuse) const {
+    const bool requestLeft = Props.LeftShuffleBy && !Props.LeftShuffleBy->Items().empty();
+    const bool requestRight = Props.RightShuffleBy && !Props.RightShuffleBy->Items().empty();
+    const TOrderedIUs<> empty;
+    const auto& leftInput = allowReuse ? GetLeftInput()->Props.Metadata->ShuffledByColumns : empty;
+    const auto& rightInput = allowReuse ? GetRightInput()->Props.Metadata->ShuffledByColumns : empty;
+    const auto& left = requestLeft ? *Props.LeftShuffleBy : leftInput;
+    const auto& right = requestRight ? *Props.RightShuffleBy : rightInput;
+
+    // CBO can match an equivalent column through an alias. With no requested
+    // order on either side, derive the pair from the current join keys below.
+    if (Props.LeftShuffleBy && Props.RightShuffleBy && (requestLeft || requestRight) && left.Items().size() == right.Items().size()) {
+        return {left, right};
     }
-    TOrderedIUs<> keys;
+
+    // Translate all partition columns in order. With multiple equalities for
+    // one column, prefer the existing key on the other side, then the first match.
+    const auto translate = [&](const TOrderedIUs<>& from, const TOrderedIUs<>& to, bool fromLeft) {
+        TOrderedIUs<> result;
+        for (size_t i = 0; i < from.Items().size(); ++i) {
+            const auto id = from.Items()[i];
+            std::optional<TInfoUnitId> other;
+            for (const auto& key : JoinKeys.Items()) {
+                if ((fromLeft ? key.first : key.second) != id) {
+                    continue;
+                }
+                const auto match = fromLeft ? key.second : key.first;
+                if (i < to.Items().size() && to.Items()[i] == match) {
+                    other = match;
+                    break;
+                }
+                if (!other) {
+                    other = match;
+                }
+            }
+            if (!other) {
+                return TOrderedIUs<>{};
+            }
+            result.Append(*other);
+        }
+        return result;
+    };
+
+    // Prefer a requested order, then an existing left or right partitioning.
+    if (!requestRight) {
+        if (auto rhs = translate(left, right, true); !rhs.Items().empty()) {
+            return {left, std::move(rhs)};
+        }
+    }
+    if (auto lhs = translate(right, left, false); !lhs.Items().empty()) {
+        return {std::move(lhs), right};
+    }
+
+    TOrderedIUs<> lhs, rhs;
     for (const auto& key : JoinKeys.Items()) {
-        keys.Append(inputIndex == 0 ? key.first : key.second);
+        lhs.Append(key.first);
+        rhs.Append(key.second);
     }
-    return keys;
+    return {std::move(lhs), std::move(rhs)};
 }
 
 TJoinIUs::TPairs TOpJoin::GetAllKeys() const {

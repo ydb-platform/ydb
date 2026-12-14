@@ -564,6 +564,69 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT(map->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{id});
     }
 
+    Y_UNIT_TEST(SharedReadGatherClearsPartitioning) {
+        NTests::TIdTestContext f;
+        const auto id = f.Id("id");
+        auto read = f.Read({id});
+        read->Props.Metadata.emplace().ShuffledByColumns = {id};
+        auto hub = TReplicate::Create(read, f.Pos, f.Props.InfoUnitRegistry);
+        auto port = hub->AddOutput();
+        port->ComputeMetadata(f.RboCtx, f.Props);
+        UNIT_ASSERT(port->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{id});
+
+        auto map = f.Copies(port, {{f.Id(), id}});
+        auto filter = MakeIntrusive<TOpFilter>(port, f.Pos, f.Constant());
+        map->ComputeMetadata(f.RboCtx, f.Props);
+        filter->ComputeMetadata(f.RboCtx, f.Props);
+        UNIT_ASSERT(map->Props.Metadata->ShuffledByColumns.Items().empty());
+        UNIT_ASSERT(filter->Props.Metadata->ShuffledByColumns.Items().empty());
+    }
+
+    Y_UNIT_TEST(JoinPartitioningFromMetadata) {
+        NTests::TIdTestContext f;
+        f.Config->OptShuffleElimination = true;
+        auto& table = f.Tables->GetOrAddTable(f.KqpCtx.Cluster, "/Root", "/Root/table");
+        table.Metadata = MakeIntrusive<TKikimrTableMetadata>();
+        table.Metadata->DoesExist = true;
+        table.Metadata->Kind = EKikimrTableKind::Olap;
+        table.Metadata->PartitionedByColumns = {"b", "a"};
+
+        const auto a = f.Id("a"), b = f.Id("b"), c = f.Id("c");
+        const auto x = f.Id("a"), y = f.Id("b"), z = f.Id("c");
+        auto join = MakeIntrusive<TOpJoin>(f.Read({a, b, c}), f.Read({x, y, z}), f.Pos, "Inner",
+            TJoinIUs{{a, x}, {b, y}, {c, z}});
+        auto root = f.Root(join, {});
+        const auto check = [&](TOrderedIUs<> lhs, TOrderedIUs<> rhs) {
+            root->ComputePlanMetadata(f.RboCtx);
+            const auto [left, right] = join->GetInputPartitioning(f.Config->GetEnableShuffleElimination());
+            UNIT_ASSERT(left == lhs && right == rhs);
+            UNIT_ASSERT(join->Props.Metadata->ShuffledByColumns == lhs);
+        };
+
+        // Preserve the storage order and subset, independently of predicate order.
+        check({b, a}, {y, x});
+        check({b, a}, {y, x});
+        join->JoinKeys = TJoinIUs{{a, y}, {b, x}, {c, z}};
+        check({b, a}, {x, y});
+        UNIT_ASSERT(!join->Props.JoinAlgo && !join->Props.LeftShuffleBy && !join->Props.RightShuffleBy);
+
+        // Empty CBO requests still have to match the current key pairs.
+        join->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
+        join->Props.LeftShuffleBy.emplace();
+        join->Props.RightShuffleBy.emplace();
+        check({b, a}, {x, y});
+        join->JoinKeys = TJoinIUs{{a, x}, {b, y}, {c, z}};
+        check({b, a}, {y, x});
+
+        // CBO can preserve one side or request a different order on both.
+        join->Props.RightShuffleBy = TOrderedIUs<>{y, x};
+        check({b, a}, {y, x});
+        UNIT_ASSERT(join->Props.LeftShuffleBy->Items().empty());
+        join->Props.LeftShuffleBy = TOrderedIUs<>{a, b};
+        join->Props.RightShuffleBy = TOrderedIUs<>{x, y};
+        check({a, b}, {x, y});
+    }
+
     Y_UNIT_TEST(JoinShuffleReuseAfterCastsRequiresOrderedIds) {
         auto check = [](TVector<TString> partition, bool reuse, bool useAlias = false, EDataSlot rightType = EDataSlot::Int16) {
             NTests::TIdTestContext f;

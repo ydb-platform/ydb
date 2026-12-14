@@ -131,9 +131,8 @@ struct TPhysicalOpProps {
     std::optional<bool> UseBlockHashJoin;
     std::optional<double> Cost;
 
-    // CBO chooses the input shuffles. The cast stage finalizes them before stage assignment.
-    // std::nullopt means there was no explicit decision.
-    // Empty vector means shuffle is eliminated.
+    // Ordered partitioning requested by CBO. Empty preserves the input,
+    // std::nullopt lets the join choose. Stage assignment decides which exchanges are needed.
     std::optional<TOrderedIUs<>> LeftShuffleBy;
     std::optional<TOrderedIUs<>> RightShuffleBy;
     // Cached output information units
@@ -568,6 +567,9 @@ private:
     TMappedIUs<TInfoUnitId> Rebindings_;
     TUnorderedIUs InputIUs_;
 };
+
+// A separate consumer stage for a shared read gathers the port through UnionAll.
+bool IsSharedReadPort(const IOperator& op);
 
 // Follow same-stage unary inputs to a Replicate port, or return nullopt.
 // Its physical index is its rank among the hub's reachable logical port ordinals.
@@ -1154,8 +1156,8 @@ public:
 
     bool IsMarkJoin() const { return MarkOutput.has_value(); }
 
-    // Effective keys for a physical input. An empty list means no shuffle.
-    TOrderedIUs<> GetInputShuffle(ui32 inputIndex) const;
+    // Required partition keys at the join, regardless of how the inputs get there.
+    std::pair<TOrderedIUs<>, TOrderedIUs<>> GetInputPartitioning(bool allowReuse) const;
 
     // The join keys, then the mark keys: the key order of the physical join.
     TJoinIUs::TPairs GetAllKeys() const;

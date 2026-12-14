@@ -73,6 +73,22 @@ public:
         std::int64_t LeftJoinKeysShuffleOrderingIdx = TJoinOptimizerNodeInternal::NoOrdering;
         std::int64_t RightJoinKeysShuffleOrderingIdx = TJoinOptimizerNodeInternal::NoOrdering;
 
+        bool CanEliminateBothShuffles = false;
+
+        std::pair<bool, bool> GetShuffleReuse(TOptimizerStatistics& left, TOptimizerStatistics& right) const {
+            const auto matches = [](auto& orderings, i64 ordering, size_t keyCount) {
+                return orderings.ContainsShuffle(ordering) && orderings.GetShuffleHashFuncArgsCount() == static_cast<i64>(keyCount);
+            };
+            const bool reuseLeft = matches(left.LogicalOrderings, LeftJoinKeysShuffleOrderingIdx, LeftJoinKeys.size());
+            const bool reuseRight = matches(right.LogicalOrderings, RightJoinKeysShuffleOrderingIdx, RightJoinKeys.size());
+            if (reuseLeft && reuseRight && !CanEliminateBothShuffles) {
+                // Shuffle the smaller input when the join needs at least one exchange.
+                const bool shuffleLeft = left.ByteSize < right.ByteSize;
+                return {!shuffleLeft, shuffleLeft};
+            }
+            return {reuseLeft, reuseRight};
+        }
+
         // JoinKind may not be commutative, so we need to know which edge is original and which is reversed.
         bool IsReversed;
         int64_t ReversedEdgeId = -1;
@@ -185,6 +201,10 @@ public:
 
         TEdge reversedEdge = edge.CreateReversed(edgeId);
         AddEdgeImpl(reversedEdge);
+    }
+
+    const TRelOptimizerNode& GetRelation(const TString& label) const {
+        return static_cast<const TRelOptimizerNode&>(*Nodes_[NodeIdByRelationName_.at(label)].RelationOptimizerNode);
     }
 
     TNodeSet GetNodesByRelNames(const TVector<TString>& relationNames) {
@@ -590,7 +610,7 @@ public:
         , TableAliases_(tableAliases)
     {}
 
-    void Assign(TOrderingsStateMachine& fsm) {
+    void Assign(TOrderingsStateMachine& fsm, bool allowBothSides) {
         auto& edges = Graph_.GetEdges();
         auto& fdStorage = fsm.FDStorage;
 
@@ -605,7 +625,12 @@ public:
             e.RightJoinKeysShuffleOrderingIdx =
                 fdStorage.FindInterestingOrderingIdx(e.RightJoinKeys, TOrdering::EShuffle, TableAliases_);
 
+            e.CanEliminateBothShuffles = allowBothSides;
             for (const auto& [lhs, rhs]: Zip(e.LeftJoinKeys, e.RightJoinKeys)) {
+                // A cast changes the hashed value on at least one side.
+                if (e.CanEliminateBothShuffles && !HaveSameKeyType(Graph_.GetRelation(lhs.RelName), lhs, Graph_.GetRelation(rhs.RelName), rhs)) {
+                    e.CanEliminateBothShuffles = false;
+                }
                 auto fdIdx = fdStorage.FindFDIdx(lhs, rhs, TFunctionalDependency::EEquivalence, TableAliases_);
                 auto fdIdxRev = fdStorage.FindFDIdx(rhs, lhs, TFunctionalDependency::EEquivalence, TableAliases_);
                 e.FDs |= fsm.GetFDSet(fdIdx);

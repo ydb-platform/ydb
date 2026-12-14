@@ -31,8 +31,6 @@
 
 namespace NYdb::NConsoleClient {
 
-using namespace NFq;
-
 TCommandExperimental::TCommandExperimental()
     : TClientCommandTree("experimental", {"exp"}, "Experimental operations")
 {

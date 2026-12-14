@@ -18,6 +18,7 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/libs/fmt
     library/cpp/uri
     ydb/core/fq/libs/config
     ydb/core/fq/libs/events

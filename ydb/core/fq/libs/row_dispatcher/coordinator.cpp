@@ -14,6 +14,7 @@
 #include <ydb/library/actors/protos/actors.pb.h>
 #include <ydb/public/sdk/cpp/adapters/issue/issue.h>
 
+#include <util/string/join.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT ::NKikimrServices::FQ_ROW_DISPATCHER

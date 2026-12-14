@@ -161,9 +161,9 @@ void TMiniKqlExecutionActor::Bootstrap() {
             mkqlTx.MutableParams()->ClearProto();
             mkqlTx.MutableParams()->SetBin(bin);
         } catch (const yexception& e) {
-            RLOG_SQS_ERROR("Queue Error while making mkql execution request",
+            RLOG_SQS_ERROR("Error while making mkql execution request",
                 {"requestType", GetRequestType()},
-                {"#_TLogQueueName(QueuePath_)", TLogQueueName(QueuePath_)},
+                {"queue", TLogQueueName(QueuePath_)},
                 {"params", CurrentExceptionMessage()});
             // TODO Set error
             Send(Sender_, MakeHolder<TSqsEvents::TEvExecuted>(Cb_, ui64(0)));
@@ -222,10 +222,10 @@ void TMiniKqlExecutionActor::HandleCompile(TMiniKQLCompileServiceEvents::TEvComp
 
     if (!result.Errors.Empty()) {
         const TString errors = result.Errors.ToString();
-        RLOG_SQS_ERROR("Queue Errors while compiling program",
+        RLOG_SQS_ERROR("Errors while compiling program",
             {"requestType", GetRequestType()},
-            {"#_TLogQueueName(QueuePath_)", TLogQueueName(QueuePath_)},
-            {"program", errors},
+            {"queue", TLogQueueName(QueuePath_)},
+            {"errors", errors},
             {"text", MkqlProgramText_});
 
         bool retriableResolveError = false;
@@ -321,9 +321,9 @@ void TMiniKqlExecutionActor::HandleResponse(TResponse::TPtr& ev) {
         if (retryableError) {
             RLOG_SQS_WARN(GetRequestType() << " Queue " << TLogQueueName(QueuePath_) << " Retryable error in mkql execution result: " << response.Record);
         } else {
-            RLOG_SQS_ERROR("Queue Error in mkql execution",
+            RLOG_SQS_ERROR("Error in mkql execution",
                 {"requestType", GetRequestType()},
-                {"#_TLogQueueName(QueuePath_)", TLogQueueName(QueuePath_)},
+                {"queue", TLogQueueName(QueuePath_)},
                 {"result", response.Record});
         }
     } else {
@@ -342,9 +342,9 @@ void TMiniKqlExecutionActor::HandleResponse(TResponse::TPtr& ev) {
     const bool timeout = failed && RetryTimeoutExpired();
     if (retryableError && timeout) {
         INC_COUNTER(Counters_, TransactionRetryTimeouts);
-        RLOG_SQS_ERROR("Queue Can't retry. Timeout",
+        RLOG_SQS_ERROR("Can't retry. Timeout",
             {"requestType", GetRequestType()},
-            {"#_TLogQueueName(QueuePath_)", TLogQueueName(QueuePath_)});
+            {"queue", TLogQueueName(QueuePath_)});
     }
     if (retryableError && !timeout) {
         ScheduleRetry(false);

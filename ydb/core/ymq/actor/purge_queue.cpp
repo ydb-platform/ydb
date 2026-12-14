@@ -109,7 +109,7 @@ private:
         } else {
             RLOG_SQS_ERROR("Failed to set retention boundary for queue while purging",
                 {"queuePath", GetQueuePath()});
-            RLOG_SQS_ERROR("Request",
+            RLOG_SQS_ERROR("Request failed",
                 {"failed", record});
 
             MakeError(result, NErrors::INTERNAL_FAILURE);

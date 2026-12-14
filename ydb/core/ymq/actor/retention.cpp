@@ -58,7 +58,7 @@ void TRetentionActor::SetRetentionBoundary() {
             }
         } else {
             RLOG_SQS_ERROR("Failed to set retention boundary for queue",
-                {"#_TLogQueueName(QueuePath_)", TLogQueueName(QueuePath_)});
+                {"queue", TLogQueueName(QueuePath_)});
         }
 
         if (!UseCPUOptimization_) {

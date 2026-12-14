@@ -150,14 +150,13 @@ private:
                 Send(QueueLeader_, MakeHolder<TSqsEvents::TEvClearQueueAttributesCache>());
             } else {
                 auto message = "Untag queue query failed, conflicting query in parallel";
-                RLOG_SQS_ERROR("",
-                    {"message", message},
+                RLOG_SQS_ERROR(message,
                     {"record", record});
                 MakeError(result, NErrors::INTERNAL_FAILURE, message);
             }
         } else {
-            RLOG_SQS_ERROR("Tag queue query failed",
-                {"answer", record});
+            RLOG_SQS_ERROR("Tag queue query failed anser",
+                {"record", record});
             MakeError(result, NErrors::INTERNAL_FAILURE);
         }
         SendReplyAndDie();

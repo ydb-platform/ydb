@@ -10,6 +10,7 @@
 #include <library/cpp/http/misc/httpcodes.h>
 #include <library/cpp/json/json_value.h>
 #include <library/cpp/json/json_reader.h>
+#include <util/generic/algorithm.h>
 #include <util/generic/set.h>
 #include <util/stream/null.h>
 #include <util/string/join.h>
@@ -8636,6 +8637,40 @@ Y_UNIT_TEST_SUITE(Viewer) {
         NJson::ReadJsonTree(response, &jsonCfg, &json, /* throwOnError = */ true);
         auto resultSets = json["Databases"].GetArray();
         UNIT_ASSERT_EQUAL_C(1, resultSets.size(), response);
+    }
+
+    Y_UNIT_TEST(HttpHandlerRoutesRegisteredBeforeActorPages) {
+        TPortManager tp;
+        // Register Viewer ourselves so the observer sees its first route.
+        auto settings = TServerSettings(tp.GetPort())
+            .SetNodeCount(1)
+            .SetUseRealThreads(false)
+            .SetDomainName("Root")
+            .SetUseSectorMap(true)
+            .SetMonitoringPortOffset(tp.GetPort(8765));
+        TServer server(settings);
+        TTestActorRuntime& runtime = *server.GetRuntime();
+
+        TVector<TString> proxyRoutes;
+        auto observer = runtime.AddObserver<NHttp::TEvHttpProxy::TEvRegisterHandler>([&](auto& ev) {
+            proxyRoutes.push_back(ev->Get()->Path);
+        });
+        TKikimrRunConfig config(*settings.AppConfig);
+        runtime.Register(CreateViewer(config), 0);
+
+        auto assertRouteBeforePage = [&](const TString& handlerPath, const TString& pagePath) {
+            runtime.WaitFor(pagePath, [&] {
+                return FindIndex(proxyRoutes, pagePath) != NPOS;
+            }, TDuration::Seconds(10));
+            const size_t handlerPos = FindIndex(proxyRoutes, handlerPath);
+            const size_t pagePos = FindIndex(proxyRoutes, pagePath);
+            UNIT_ASSERT_C(handlerPos < pagePos,
+                handlerPath << " must precede " << pagePath << ": " << JoinSeq(", ", proxyRoutes));
+        };
+        assertRouteBeforePage("/viewer/capabilities", "/viewer");
+        assertRouteBeforePage("/viewer/json/capabilities", "/viewer");
+        assertRouteBeforePage("/viewer/v2/json/sysinfo", "/viewer/v2");
+        assertRouteBeforePage("/storage/groups", "/storage");
     }
 
     static const ui32 ROWS_N = 15;

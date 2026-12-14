@@ -617,6 +617,13 @@ public:
         });
     }
 
+    auto BlockComputeRouteCheck(const TString& database) {
+        return NActors::TBlockEvents<TEvTxProxySchemeCache::TEvNavigateKeySet>(Runtime, [database](const auto& ev) {
+            const auto& entries = ev->Get()->Request->ResultSet;
+            return !entries.empty() && entries.front().SyncVersion && CanonizePath(entries.front().Path) == database;
+        });
+    }
+
     void SendQuery(bool split = false) {
         const TIntrusiveConstPtr<NACLib::TUserToken> token = new NACLib::TUserToken("root@builtin", {});
         const auto gucSettings = std::make_shared<TGUCSettings>();
@@ -1499,6 +1506,83 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto assigned = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL_C(assigned->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
             assigned->Get()->Record.DebugString());
+    }
+
+    Y_UNIT_TEST_QUAD(ColumnExpressionValidationRechecksComputeRoute, UseShared, MappingChanged) {
+        using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+        using TMode = NKikimrSubDomains::EServerlessComputeResourcesMode;
+
+        TCompileAdmissionTest test;
+        const TString database = "/Root/Serverless";
+        const TString computeDatabase = UseShared ? TString("/Root") : database;
+        if constexpr (!UseShared) {
+            auto pool = MakeHolder<TEvTenantPool::TEvTenantPoolStatus>();
+            pool->Record.AddSlots()->SetAssignedTenant(database);
+            test.Runtime.Send(new IEventHandle(test.CompileServiceActor, test.Edge, pool.Release()));
+        }
+
+        auto checks = test.BlockComputeRouteCheck(database);
+        // A BAD_REQUEST from the old exclusive pool must also be discarded after a switch.
+        auto request = test.MakeValidationRequest(1, TInstant::Max(),
+            !UseShared && MappingChanged ? "'not a Uint64'" : "RandomNumber(1)");
+        request->Record.SetLogicalDatabase(database);
+        request->Record.SetExpectedComputeDatabase(computeDatabase);
+        test.Runtime.Send(new IEventHandle(test.CompileService, test.Edge, request.Release(), 0, 7));
+        test.Runtime.WaitFor("compute route rechecked after validation", [&] { return !checks.empty(); }, TDuration::Seconds(30));
+
+        const auto worker = checks.front()->Sender;
+        auto navigate = std::move(checks.front()->Get()->Request);
+        checks.clear();
+        const TPathId databaseId(1, 2);
+        const TPathId sharedId(1, 1);
+        auto& logical = navigate->ResultSet.front();
+        logical.Status = TNavigate::EStatus::Ok;
+        logical.Kind = TNavigate::KindExtSubdomain;
+        logical.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(databaseId, sharedId);
+        logical.DomainInfo->ServerlessComputeResourcesMode = UseShared != MappingChanged
+            ? TMode::EServerlessComputeResourcesModeShared : TMode::EServerlessComputeResourcesModeExclusive;
+        UNIT_ASSERT_VALUES_EQUAL(navigate->ResultSet.size(), UseShared ? 2u : 1u);
+        if constexpr (UseShared) {
+            auto& shared = navigate->ResultSet.back();
+            UNIT_ASSERT_VALUES_EQUAL(CanonizePath(shared.Path), computeDatabase);
+            shared.Status = TNavigate::EStatus::Ok;
+            shared.Kind = TNavigate::KindSubdomain;
+            shared.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(sharedId, sharedId);
+        }
+        test.Runtime.Send(worker, test.Edge, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(navigate.Release()));
+
+        const auto response = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 7u);
+        const auto& result = response->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), MappingChanged ? Ydb::StatusIds::UNAVAILABLE : Ydb::StatusIds::SUCCESS,
+            result.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(result.HasResult(), !MappingChanged);
+        if constexpr (MappingChanged) {
+            UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(result.GetIssues()), "compute mapping changed");
+        }
+    }
+
+    Y_UNIT_TEST(ColumnExpressionValidationTimesOutWaitingForComputeRoute) {
+        TCompileAdmissionTest test(1, 1, {}, 1000);
+        const TString database = "/Root/Serverless";
+        auto checks = test.BlockComputeRouteCheck(database);
+        auto bootstraps = test.BlockWorkerBootstraps();
+        Y_DEFER { bootstraps.Stop().Unblock(); };
+        auto request = test.MakeValidationRequest();
+        request->Record.SetLogicalDatabase(database);
+        request->Record.SetExpectedComputeDatabase("/Root");
+        test.Runtime.Send(new IEventHandle(test.CompileService, test.Edge, request.Release(), 0, 1));
+        test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
+        test.Runtime.EnableScheduleForActor(bootstraps.front()->GetRecipientRewrite());
+        bootstraps.Stop().Unblock();
+        test.Runtime.WaitFor("compute route recheck requested", [&] { return !checks.empty(); }, TDuration::Seconds(30));
+
+        test.Runtime.SimulateSleep(TDuration::Seconds(2));
+        const auto response = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::TIMEOUT);
+        test.SendValidation(2);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation()->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
     }
 
     Y_UNIT_TEST_TWIN(ColumnExpressionValidationFencesTenantReassignment, ReturnToOriginal) {

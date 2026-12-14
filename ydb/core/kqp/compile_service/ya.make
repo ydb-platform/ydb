@@ -26,6 +26,7 @@ PEERDIR(
     ydb/core/mind
     ydb/core/path_aliasing
     ydb/core/scheme
+    ydb/core/tx/scheme_cache
     ydb/core/ydb_convert
     ydb/library/actors/interconnect
     ydb/library/query_actor

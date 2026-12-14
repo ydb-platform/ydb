@@ -8,18 +8,6 @@
 
 namespace NKikimr::NIamDelegation {
 
-TIamDelegationSettings TIamDelegationSettings::FromConfig(const NKikimrProto::TIamDelegationConfig& iamConfig) {
-    TIamDelegationSettings settings;
-    settings.Config = iamConfig;
-    return settings;
-}
-
-TIamDelegationSettings TIamDelegationSettings::FromConfig(const NKikimrProto::TIamDelegationConfig& iamConfig, const NKikimrReplication::TReplicationDefaults& replicationDefaults) {
-    auto settings = FromConfig(iamConfig);
-    FillMissingIamDelegationSettingsFromReplication(replicationDefaults, settings.Config);
-    return settings;
-}
-
 namespace {
 
 bool CanUsePlaintext(const TString& endpoint) {
@@ -48,6 +36,18 @@ void CollectMissingIdentity(const TIamDelegationSettings& settings, TStringBuild
     }
 }
 
+}
+
+TIamDelegationSettings TIamDelegationSettings::FromConfig(const NKikimrProto::TIamDelegationConfig& iamConfig) {
+    TIamDelegationSettings settings;
+    settings.Config = iamConfig;
+    return settings;
+}
+
+TIamDelegationSettings TIamDelegationSettings::FromConfig(const NKikimrProto::TIamDelegationConfig& iamConfig, const NKikimrReplication::TReplicationDefaults& replicationDefaults) {
+    auto settings = FromConfig(iamConfig);
+    FillMissingIamDelegationSettingsFromReplication(replicationDefaults, settings.Config);
+    return settings;
 }
 
 TString TIamDelegationSettings::ValidateForDelegation() const {

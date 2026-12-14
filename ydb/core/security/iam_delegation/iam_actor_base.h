@@ -58,7 +58,7 @@ NActors::async<TString> GetIamCallToken(TIamCallCredentials& credentials, IMonot
 
 enum class EIamCallStage {
     BeforeDispatch,
-    MutationDispatched,
+    DelegationActionDispatched,
     Polling,
 };
 

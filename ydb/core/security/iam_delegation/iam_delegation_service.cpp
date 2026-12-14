@@ -100,7 +100,7 @@ TStringBuf OutcomeName(EDelegationOperationOutcome outcome) {
         case EDelegationOperationOutcome::Succeeded: return "Succeeded";
         case EDelegationOperationOutcome::Failed: return "Failed";
     }
-    Y_ABORT("Invalid IAM delegation outcome");
+    return "Invalid";
 }
 
 void LogResult(const EDelegationAction action, const TDelegationSpec& spec, const TDelegationResult& result,
@@ -157,12 +157,12 @@ TResponse& CheckedReply(IEventHandle* handle, const EDelegationAction action, TM
     auto* reply = handle && handle->GetTypeRewrite() == TResponse::EventType ? handle->Get<TResponse>() : nullptr;
     auto* undelivered = handle && handle->GetTypeRewrite() == TEvents::TEvUndelivered::EventType
         ? handle->Get<TEvents::TEvUndelivered>() : nullptr;
-    if (stage == EIamCallStage::MutationDispatched && undelivered && undelivered->SourceType == TRequest::EventType
+    if (stage == EIamCallStage::DelegationActionDispatched && undelivered && undelivered->SourceType == TRequest::EventType
         && !undelivered->Unsure && undelivered->Reason == TEvents::TEvUndelivered::ReasonActorUnknown)
     {
         progress.Outcome = EDelegationOperationOutcome::Failed;
     }
-    if (stage == EIamCallStage::MutationDispatched && reply) {
+    if (stage == EIamCallStage::DelegationActionDispatched && reply) {
         if (reply->Status.Ok() && !reply->Response.id().empty()) {
             progress.IamOperationId = reply->Response.id();
             progress.Outcome = EDelegationOperationOutcome::Accepted;
@@ -350,7 +350,7 @@ async<IEventHandle::TPtr> TIamDelegationService::Dispatch(TActorId client, THold
     const auto grpcNow = TMonotonic::Now();
     request->Deadline = GetIamGrpcDeadline(deadline, actorBefore, grpcNow, Now());
     const auto cookie = AllocateWaitCookie();
-    if (dispatchedStage == EIamCallStage::MutationDispatched) {
+    if (dispatchedStage == EIamCallStage::DelegationActionDispatched) {
         progress.Outcome = EDelegationOperationOutcome::Unknown;
     } else {
         if (progress.HasUnansweredPoll) {
@@ -406,13 +406,13 @@ async<std::optional<TOperation>> TIamDelegationService::SubmitDelegationAction(c
         FillBinding(spec, request->Request);
         request->Request.set_on_behalf_of_subject_id(subject);
         co_return co_await CallOnce<TControlEvents::TEvSetupDelegationResponse>(ServiceControlClient,
-            std::move(request), DelegationMethod(action), action, EIamCallStage::MutationDispatched,
+            std::move(request), DelegationMethod(action), action, EIamCallStage::DelegationActionDispatched,
             /* expectedOperationId */ {}, TMonotonic::Max(), progress);
     }
     auto request = MakeHolder<TControlEvents::TEvRevokeDelegationRequest>();
     FillBinding(spec, request->Request);
     co_return co_await CallOnce<TControlEvents::TEvRevokeDelegationResponse>(ServiceControlClient,
-        std::move(request), DelegationMethod(action), action, EIamCallStage::MutationDispatched,
+        std::move(request), DelegationMethod(action), action, EIamCallStage::DelegationActionDispatched,
         /* expectedOperationId */ {}, TMonotonic::Max(), progress);
 }
 

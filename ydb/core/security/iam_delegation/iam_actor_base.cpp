@@ -21,9 +21,9 @@ void CheckIamCallDeadline(TMonotonic now, TMonotonic deadline, EIamCallStage sta
     switch (stage) {
         case EIamCallStage::BeforeDispatch:
             throw TIamCallError(Ydb::StatusIds::TIMEOUT, EIamFailureKind::Transient) << "IAM request deadline exceeded before dispatch";
-        case EIamCallStage::MutationDispatched:
+        case EIamCallStage::DelegationActionDispatched:
             throw TIamCallError(Ydb::StatusIds::TIMEOUT) << "IAM response deadline exceeded"
-                << (outcome == EDelegationOperationOutcome::Unknown ? "; mutation outcome is unknown" : "");
+                << (outcome == EDelegationOperationOutcome::Unknown ? "; delegation outcome is unknown" : "");
         case EIamCallStage::Polling:
             throw TIamCallError(Ydb::StatusIds::TIMEOUT) << "IAM operation polling deadline exceeded";
     }

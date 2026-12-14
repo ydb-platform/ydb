@@ -528,7 +528,7 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
         UNIT_ASSERT_VALUES_EQUAL(f.Subscriptions, 1u);
     }
 
-    Y_UNIT_TEST(UndeliveredMutationIsNotReplayedAndLateRepliesAreIgnored) {
+    Y_UNIT_TEST(UndeliveredSetupIsNotReplayedAndLateRepliesAreIgnored) {
         TFixture f;
         f.Update();
         f.Setup();
@@ -687,7 +687,7 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
         f.Runtime.SimulateSleep(TDuration::MicroSeconds(1));
         f.Runtime.AdvanceCurrentTime(setupDeadline - f.Now() - TDuration::MilliSeconds(100));
         f.Until([&] { return !f.Setups.empty() || !f.Revokes.empty(); });
-        UNIT_ASSERT_C(f.Setups.empty(), "The older setup dispatched a mutation with only 100ms left");
+        UNIT_ASSERT_C(f.Setups.empty(), "The older request dispatched Setup with only 100ms left");
         auto revoke = f.Take(f.Revokes);
         f.AssertTransportBudget(revoke->Get<TControl::TEvRevokeDelegationRequest>()->Deadline,
             TIamDelegationSettings::RequestTimeout + TDuration::Seconds(1));
@@ -791,7 +791,7 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
         UNIT_ASSERT(f.Results.empty());
     }
 
-    Y_UNIT_TEST(LostMutationReplyIsNotResubmitted) {
+    Y_UNIT_TEST(SetupIsSentOnlyOnceWhenReplyIsLost) {
         TFixture f;
         f.Update();
         f.Setup();
@@ -919,7 +919,7 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
         UNIT_ASSERT(f.Setups.empty());
     }
 
-    Y_UNIT_TEST(PollRefusalRetainsTheAcceptedMutation) {
+    Y_UNIT_TEST(PollRefusalRetainsTheAcceptedOperationId) {
         {
             TFixture direct;
             direct.Update();
@@ -1071,7 +1071,7 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
         UNIT_ASSERT(expired.Result.IamOperationId.empty());
     }
 
-    Y_UNIT_TEST(CompletedOperationWithoutAResultDoesNotAcknowledgeTheMutation) {
+    Y_UNIT_TEST(CompletedOperationWithoutAResultLeavesSetupOutcomeUnknown) {
         TFixture f;
         f.Update();
         f.Setup();
@@ -1285,7 +1285,7 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
         UNIT_ASSERT(f.Revokes.empty());
     }
 
-    Y_UNIT_TEST(DelayedPollWakePreservesQueuedMutationReply) {
+    Y_UNIT_TEST(DelayedPollWakePreservesQueuedDelegationReply) {
         for (const auto action : {EDelegationAction::Setup, EDelegationAction::Revoke}) {
             TFixture f;
             f.BeginPolling();

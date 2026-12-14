@@ -9,6 +9,58 @@
 
 namespace NKikimr::NIamDelegation {
 
+namespace {
+
+constexpr size_t MaxIamFailureDetailsBytes = 64 * 1024;
+struct TIamFailureType {
+    TStringBuf Type;
+    EDelegationFailureReason Reason;
+};
+constexpr TIamFailureType SafeFailureTypes[] = {
+    {"SERVICE_NOT_FOUND", EDelegationFailureReason::ServiceNotFound},
+    {"BAD_RESOURCE_TYPE", EDelegationFailureReason::BadResourceType},
+    {"BAD_SERVICE_ACCOUNT_CLOUD", EDelegationFailureReason::WrongCloud},
+    {"SERVICE_NOT_ENABLED", EDelegationFailureReason::ServiceNotEnabled},
+    {"SYSTEM_FOLDER_NOT_FOUND", EDelegationFailureReason::SystemFolderNotFound},
+    {"AGENT_SA_NOT_FOUND", EDelegationFailureReason::AgentServiceAccountNotFound},
+    {"RESOURCE_CONTAINER_SETTINGS_NOT_FOUND", EDelegationFailureReason::ResourceContainerSettingsNotFound},
+    {"RESOURCE_CONTAINER_NOT_FOUND", EDelegationFailureReason::CloudNotFound},
+    {"SERVICE_ACCOUNT_NOT_FOUND", EDelegationFailureReason::ServiceAccountNotFound},
+    {"SUBJECT_NOT_FOUND", EDelegationFailureReason::SubjectNotDelegatable},
+    {"BAD_SUBJECT_TYPE", EDelegationFailureReason::BadSubjectType},
+};
+bool IsServiceNotEnabled(const google::protobuf::Any& detail) {
+    using TFailure = yandex::cloud::priv::iam::v1::ServiceRequiredFailure;
+    TFailure failure;
+    return detail.UnpackTo(&failure) && failure.reason() == TFailure::SERVICE_NOT_ENABLED;
+}
+
+TString ExplainFailureReasons(const TVector<EDelegationFailureReason>& reasons, TStringBuf method) {
+    TStringBuilder out;
+    for (const auto reason : reasons) {
+        if (reason == EDelegationFailureReason::AuthenticationFailed) {
+            out << "; " << NDiagnostics::AuthenticationFailed;
+            continue;
+        }
+        if (reason == EDelegationFailureReason::PermissionDenied) {
+            out << "; " << NDiagnostics::PermissionDenied;
+            if (const auto rights = NDiagnostics::RequiredRights(method); !rights.empty()) {
+                out << "; " << rights;
+            }
+            continue;
+        }
+        for (const auto& known : SafeFailureTypes) {
+            if (known.Reason == reason) {
+                out << "; " << known.Type << ": " << HintForIamFailureType(known.Type);
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+}
+
 bool IsRetryableGrpcStatus(const NYdbGrpc::TGrpcStatus& status) {
     if (status.InternalError) {
         return true;
@@ -51,32 +103,6 @@ TStringBuf HintForIamFailureType(TStringBuf type) {
         return "the user running the statement is not a subject a delegation can be made on behalf of";
     }
     return {};
-}
-
-namespace {
-constexpr size_t MaxIamFailureDetailsBytes = 64 * 1024;
-struct TIamFailureType {
-    TStringBuf Type;
-    EDelegationFailureReason Reason;
-};
-constexpr TIamFailureType SafeFailureTypes[] = {
-    {"SERVICE_NOT_FOUND", EDelegationFailureReason::ServiceNotFound},
-    {"BAD_RESOURCE_TYPE", EDelegationFailureReason::BadResourceType},
-    {"BAD_SERVICE_ACCOUNT_CLOUD", EDelegationFailureReason::WrongCloud},
-    {"SERVICE_NOT_ENABLED", EDelegationFailureReason::ServiceNotEnabled},
-    {"SYSTEM_FOLDER_NOT_FOUND", EDelegationFailureReason::SystemFolderNotFound},
-    {"AGENT_SA_NOT_FOUND", EDelegationFailureReason::AgentServiceAccountNotFound},
-    {"RESOURCE_CONTAINER_SETTINGS_NOT_FOUND", EDelegationFailureReason::ResourceContainerSettingsNotFound},
-    {"RESOURCE_CONTAINER_NOT_FOUND", EDelegationFailureReason::CloudNotFound},
-    {"SERVICE_ACCOUNT_NOT_FOUND", EDelegationFailureReason::ServiceAccountNotFound},
-    {"SUBJECT_NOT_FOUND", EDelegationFailureReason::SubjectNotDelegatable},
-    {"BAD_SUBJECT_TYPE", EDelegationFailureReason::BadSubjectType},
-};
-bool IsServiceNotEnabled(const google::protobuf::Any& detail) {
-    using TFailure = yandex::cloud::priv::iam::v1::ServiceRequiredFailure;
-    TFailure failure;
-    return detail.UnpackTo(&failure) && failure.reason() == TFailure::SERVICE_NOT_ENABLED;
-}
 }
 
 bool IsDelegationReferenceNotFound(const NYdbGrpc::TGrpcStatus& status) {
@@ -160,32 +186,6 @@ TVector<EDelegationFailureReason> ExtractIamFailureReasons(const NYdbGrpc::TGrpc
     }
     details.set_code(status.GRpcStatusCode);
     return ExtractIamFailureReasons(details);
-}
-
-namespace {
-TString ExplainFailureReasons(const TVector<EDelegationFailureReason>& reasons, TStringBuf method) {
-    TStringBuilder out;
-    for (const auto reason : reasons) {
-        if (reason == EDelegationFailureReason::AuthenticationFailed) {
-            out << "; " << NDiagnostics::AuthenticationFailed;
-            continue;
-        }
-        if (reason == EDelegationFailureReason::PermissionDenied) {
-            out << "; " << NDiagnostics::PermissionDenied;
-            if (const auto rights = NDiagnostics::RequiredRights(method); !rights.empty()) {
-                out << "; " << rights;
-            }
-            continue;
-        }
-        for (const auto& known : SafeFailureTypes) {
-            if (known.Reason == reason) {
-                out << "; " << known.Type << ": " << HintForIamFailureType(known.Type);
-                break;
-            }
-        }
-    }
-    return out;
-}
 }
 
 TString ExplainIamFailure(const google::rpc::Status& status, TStringBuf method) {

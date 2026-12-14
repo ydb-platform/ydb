@@ -262,7 +262,7 @@ Y_UNIT_TEST_SUITE(IamDelegationService) {
         UNIT_ASSERT_STRING_CONTAINS(result.Issues.ToOneLineString(), "YDB service is not enabled");
     }
 
-    Y_UNIT_TEST(AmbiguousMutationIsNotReplayed) {
+    Y_UNIT_TEST(AmbiguousSetupIsNotReplayed) {
         for (const auto status : {grpc::StatusCode::DEADLINE_EXCEEDED,
                 grpc::StatusCode::RESOURCE_EXHAUSTED, grpc::StatusCode::UNKNOWN,
                 grpc::StatusCode::INTERNAL, grpc::StatusCode::ABORTED}) {

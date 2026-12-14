@@ -62,8 +62,9 @@ public:
     }
 };
 
-// Before sending Setup or Revoke, the caller must verify that the authenticated
-// subject may change the secret and has access to the target service account and cloud.
+// Authorize the schema change before sending Setup or recording a revocation.
+// Setup passes the authenticated user's SubjectId to IAM.
+// Background revocation uses the persisted binding.
 struct TEvIamDelegation {
     enum EEv {
         EvSetupDelegation = EventSpaceBegin(TKikimrEvents::ES_IAM_DELEGATION),

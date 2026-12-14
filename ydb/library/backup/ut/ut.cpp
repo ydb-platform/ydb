@@ -834,6 +834,24 @@ Y_UNIT_TEST(UnknownOlapSortedReadPragma) {
     UNIT_ASSERT(!NBackup::IsUnknownOlapSortedReadPragma(""));
 }
 
+Y_UNIT_TEST(UnsupportedShowCreateStreamingQuery) {
+    const auto parseError = NIssue::TIssue("mismatched input 'STREAMING' expecting {EXTERNAL, TABLE, VIEW}");
+    NIssue::TIssue compilationError("Query compilation failed");
+    compilationError.AddSubIssue(MakeIntrusive<NIssue::TIssue>(parseError));
+    UNIT_ASSERT(NBackup::IsShowCreateStreamingQueryUnsupported(TStatus(EStatus::GENERIC_ERROR, { compilationError })));
+    UNIT_ASSERT(NBackup::IsShowCreateStreamingQueryUnsupported(TStatus(EStatus::BAD_REQUEST, { parseError })));
+    const NIssue::TIssue antlr3("Unexpected token 'STREAMING' : unexpected input : nothing is expected here\n");
+    const NIssue::TIssue antlr4("missing {TABLE, VIEW} at 'STREAMING'");
+    const NIssue::TIssue trailingToken("mismatched input 'QUERY' expecting {<EOF>, ';'}");
+    UNIT_ASSERT(NBackup::IsShowCreateStreamingQueryUnsupported(TStatus(EStatus::GENERIC_ERROR, { antlr3 })));
+    UNIT_ASSERT(NBackup::IsShowCreateStreamingQueryUnsupported(TStatus(EStatus::GENERIC_ERROR, { antlr4, trailingToken })));
+    UNIT_ASSERT(!NBackup::IsShowCreateStreamingQueryUnsupported(TStatus(EStatus::GENERIC_ERROR, { trailingToken })));
+    UNIT_ASSERT(NBackup::IsShowCreateStreamingQueryUnsupported(TStatus(EStatus::CLIENT_CALL_UNIMPLEMENTED, {})));
+    UNIT_ASSERT(NBackup::IsShowCreateStreamingQueryUnsupported(TStatus(EStatus::UNSUPPORTED, {})));
+    UNIT_ASSERT(!NBackup::IsShowCreateStreamingQueryUnsupported(TStatus(EStatus::UNAUTHORIZED, { parseError })));
+    UNIT_ASSERT(!NBackup::IsShowCreateStreamingQueryUnsupported(TStatus(EStatus::GENERIC_ERROR, { NIssue::TIssue("Metadata lookup failed") })));
+}
+
 Y_UNIT_TEST(UnknownFieldsHidden) {
     Ydb::Table::CreateTableRequest proto;
     proto.set_path("/my_db/my_table");

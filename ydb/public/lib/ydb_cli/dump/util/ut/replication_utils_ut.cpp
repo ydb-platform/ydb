@@ -89,6 +89,41 @@ Y_UNIT_TEST_SUITE(ReplicationDump) {
         duration->set_seconds(0);
         UNIT_ASSERT(!Query(proto).Contains("AVAILABILITY_PERIOD"));
     }
+
+    Y_UNIT_TEST(RestoreTransferWithCreateInLambda) {
+        const TString preamble = R"(-- user comment
+$mapper = ($msg) -> {
+    /* CREATE TRANSFER `copy` */
+    RETURN [<| k: $msg._offset, label: 'CREATE TRANSFER `copy`' |>];
+};
+)";
+        TString query = "-- database: \"/Root\"\n-- backup root: \"/Root/src\"\n" + preamble +
+                        "CREATE TRANSFER `copy` FROM `/Root/src/input` TO `/Root/src/output` USING $mapper;";
+        NYql::TIssues issues;
+        UNIT_ASSERT_C(RewriteCreateTransferQueryNoSecrets(query, "/Root", "/Root/dst", "/Root/dst/new`copy", issues), issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(
+            query, preamble + "CREATE TRANSFER `/Root/dst/new``copy` FROM `/Root/dst/input` TO `/Root/dst/output` USING $mapper;");
+    }
+
+    Y_UNIT_TEST(RestoreAsyncReplicationWithCreateInComment) {
+        const TString preamble = "-- CREATE ASYNC REPLICATION `copy`\n";
+        TString query = "-- database: \"/Root\"\n-- backup root: \"/Root/src\"\n" + preamble +
+                        "create async replication copy FOR `/Root/src/source` AS `/Root/src/target` WITH (CONSISTENCY_LEVEL = 'row');";
+        NYql::TIssues issues;
+        UNIT_ASSERT_C(RewriteCreateAsyncReplicationQueryNoSecrets(query, "/Root", "/Root/dst", "/Root/dst/new_copy", issues), issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(query,
+            preamble +
+                "create async replication `/Root/dst/new_copy` FOR `/Root/dst/source` AS `/Root/dst/target` WITH (CONSISTENCY_LEVEL = 'row');");
+    }
+
+    Y_UNIT_TEST(RestoreTransferRequiresTransferDeclaration) {
+        const TString original = "-- CREATE TRANSFER `copy`\nCREATE ASYNC REPLICATION `copy` FOR src AS dst WITH (CONSISTENCY_LEVEL = 'row');";
+        TString query = original;
+        NYql::TIssues issues;
+        UNIT_ASSERT(!RewriteCreateTransferQueryNoSecrets(query, "/Root", "/Root/dst", "/Root/dst/copy", issues));
+        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "Expected a CREATE statement");
+        UNIT_ASSERT_VALUES_EQUAL(query, original);
+    }
 }
 
 }

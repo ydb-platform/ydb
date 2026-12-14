@@ -48,4 +48,11 @@ bool RewriteCreateViewQuery(
     const TString& dbPath,
     NYql::TIssues& issues);
 
+bool RewriteCreateViewQueryWithDatabase(
+    TString& query,
+    const TString& restoreDatabase,
+    const TString& restoreRoot,
+    const TString& dbPath,
+    NYql::TIssues& issues);
+
 } // NYdb::NDump

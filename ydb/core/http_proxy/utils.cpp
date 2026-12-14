@@ -223,17 +223,47 @@ struct TQueueRequestTarget {
     TString Database;
 };
 
-// Java SDK v1 percent-encodes '/' inside a QueueUrl value (%2F) and leaves the
-// length delimiters in place. Lengths count decoded bytes, so decode once before
-// parsing. A second encoding pass would turn %252F into a literal %2F, which is
-// not a separator.
-TMaybe<TQueueRequestTarget> TryParseQueueRequestTarget(TStringBuf url) {
-    const TString decoded = UrlUnescapeRet(url.Before('?'));
-    auto parsed = NSqsTopic::ParseQueueUrlPath(decoded);
+TMaybe<TQueueRequestTarget> AcceptQueuePath(TString path) {
+    auto parsed = NSqsTopic::ParseQueueUrlPath(path);
     if (!parsed.has_value() || !parsed->Database.StartsWith('/')) {
         return {};
     }
-    return TQueueRequestTarget{decoded, std::move(parsed->Database)};
+    return TQueueRequestTarget{std::move(path), std::move(parsed->Database)};
+}
+
+// A field may contain a literal percent escape, such as the consumer "c%31".
+// That path already parses. Decoding it first turns the four bytes into "c1"
+// and the length check fails. Java SDK v1's Apache client only rewrites the
+// empty segment in "//" to "/%2F" after signing; other bytes stay as they are.
+// Try the raw path, then that transport rewrite, and only then a single decode.
+TString RestoreSdkDoubleSlash(TStringBuf path) {
+    const size_t pos = path.find("/%2F");
+    if (pos == TString::npos) {
+        return TString{path};
+    }
+    TString restored;
+    restored.reserve(path.size());
+    restored.append(path.Head(pos));
+    restored.append("//");
+    restored.append(path.Tail(pos + 4));
+    return restored;
+}
+
+TMaybe<TQueueRequestTarget> TryParseQueueRequestTarget(TStringBuf url) {
+    const TString raw{url.Before('?')};
+    if (auto parsed = AcceptQueuePath(raw)) {
+        return parsed;
+    }
+    if (TString restored = RestoreSdkDoubleSlash(raw); restored != raw) {
+        if (auto parsed = AcceptQueuePath(std::move(restored))) {
+            return parsed;
+        }
+    }
+    const TString decoded = UrlUnescapeRet(raw);
+    if (decoded == raw) {
+        return {};
+    }
+    return AcceptQueuePath(decoded);
 }
 
 } // namespace

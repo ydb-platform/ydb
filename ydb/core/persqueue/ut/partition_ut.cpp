@@ -435,8 +435,6 @@ protected:
     void WaitForCalcPredicateResult(ui64 txId, bool predicate);
 
     void RegisterChildBySplit(const NKikimrPQ::TPartitionKeyRange& childRange);
-    void RegisterMessageGroup(ui64 cookie, const TString& sourceId);
-    void SendSchemaChangeWrite(ui64 cookie, const TString& sourceId, ui64 seqNo);
 
     // OldPlanStep*: partition meta ahead of commit (stale SerializedTx persist before TEvTxDone).
     static constexpr ui64 StaleReplayMetaPlanStep = 99999;
@@ -1446,28 +1444,6 @@ void TPartitionFixture::RegisterChildBySplit(const NKikimrPQ::TPartitionKeyRange
     WaitCmdWrite();
     SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
     WaitProxyResponse({.Cookie = 2});
-}
-
-void TPartitionFixture::RegisterMessageGroup(ui64 cookie, const TString& sourceId)
-{
-    SendEvent(new TEvPQ::TEvRegisterMessageGroup(cookie, sourceId, Nothing(), 0, false));
-    WaitCmdWrite();
-    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
-    WaitProxyResponse({.Cookie = cookie});
-}
-
-void TPartitionFixture::SendSchemaChangeWrite(ui64 cookie, const TString& sourceId, ui64 seqNo)
-{
-    TEvPQ::TEvWrite::TMsg schemaChange{};
-    schemaChange.SourceId = sourceId;
-    schemaChange.SeqNo = seqNo;
-    schemaChange.TotalParts = 1;
-    schemaChange.Data = "schema change";
-    schemaChange.SchemaChangeVersion = TRowVersion(100, 0);
-    TVector<TEvPQ::TEvWrite::TMsg> msgs;
-    msgs.push_back(std::move(schemaChange));
-    SendEvent(new TEvPQ::TEvWrite(cookie, 0, "", Nothing(), std::move(msgs), true, std::nullopt,
-        TEvPQ::TEvWrite::EWriteExternalDeduplicationStatus::Unchecked));
 }
 
 void TPartitionFixture::SendChangePartitionConfig(const TConfigParams& config)
@@ -3752,94 +3728,6 @@ Y_UNIT_TEST_F(ShouldFailDeferredSchemaChangeWriteWhenPartitionBecomesInactive, T
     UNIT_ASSERT_VALUES_EQUAL(error->Cookie, 3);
     UNIT_ASSERT_C(error->ErrorCode == NPersQueue::NErrorCode::WRITE_ERROR_PARTITION_INACTIVE,
         "unexpected error code: " << (int)error->ErrorCode);
-    UNIT_ASSERT(!Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvError>(TDuration::Seconds(1)));
-}
-
-Y_UNIT_TEST_F(ShouldPersistSeqNoOfDeferredSchemaChangeWritesWhenSchemaChangeIsEmitted, TPartitionFixture)
-{
-    // given
-    CreatePartition();
-    RegisterMessageGroup(1, "ds1");
-    RegisterMessageGroup(2, "ds2");
-
-    SendSchemaChangeWrite(3, "ds1", 5);
-    auto deferred = Ctx->Runtime->GrabEdgeEvent<TEvKeyValue::TEvRequest>();
-    UNIT_ASSERT_VALUES_EQUAL(GetWrittenMessageGroup(*deferred, "ds1").GetSeqNo(), 0);
-    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
-    UNIT_ASSERT(!Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvProxyResponse>(TDuration::Seconds(1)));
-
-    // when
-    SendSchemaChangeWrite(4, "ds2", 7);
-
-    // then
-    auto write = Ctx->Runtime->GrabEdgeEvent<TEvKeyValue::TEvRequest>();
-    UNIT_ASSERT_VALUES_EQUAL(GetWrittenMessageGroup(*write, "ds1").GetSeqNo(), 5);
-    const auto ds2 = GetWrittenMessageGroup(*write, "ds2");
-    UNIT_ASSERT_VALUES_EQUAL(ds2.GetSeqNo(), 7);
-    UNIT_ASSERT(ds2.HasLastSchemaChange());
-    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
-    WaitProxyResponse({.Cookie = 3, .SeqNo = 5});
-    WaitProxyResponse({.Cookie = 4, .SeqNo = 7});
-}
-
-Y_UNIT_TEST_F(ShouldNotWriteSourceDeregisteredInBatchWhereSchemaChangeIsEmitted, TPartitionFixture)
-{
-    // given
-    CreatePartition();
-    RegisterMessageGroup(1, "ds1");
-    RegisterMessageGroup(2, "ds2");
-
-    SendSchemaChangeWrite(3, "ds1", 5);
-    WaitCmdWrite();
-
-    TVector<TEvPQ::TEvSplitMessageGroup::TDeregisterBody> parents;
-    parents.emplace_back("ds1");
-    TVector<TEvPQ::TEvSplitMessageGroup::TRegisterBody> children;
-    children.emplace_back("ds3", Nothing(), 0, false);
-    SendEvent(new TEvPQ::TEvSplitMessageGroup(4, std::move(parents), std::move(children)));
-    SendSchemaChangeWrite(5, "ds2", 7);
-    UNIT_ASSERT(!Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvProxyResponse>(TDuration::Seconds(1)));
-
-    // when
-    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
-
-    // then
-    auto write = Ctx->Runtime->GrabEdgeEvent<TEvKeyValue::TEvRequest>();
-    UNIT_ASSERT_VALUES_EQUAL(GetWrittenMessageGroup(*write, "ds2").GetSeqNo(), 7);
-    const auto ids = GetWrittenMessageGroupIds(*write, 1);
-    UNIT_ASSERT_C(!ids.Contains("ds1"), ids);
-    UNIT_ASSERT_C(ids.Contains("ds3"), ids);
-}
-
-Y_UNIT_TEST_F(ShouldAckDeferredSchemaChangeWriteWhenPartitionBecomesInactiveAfterSchemaChangeIsEmitted, TPartitionFixture)
-{
-    // given
-    const TPartitionId partition{1};
-    CreatePartition({.Partition = partition});
-    RegisterMessageGroup(1, "ds1");
-    RegisterMessageGroup(2, "ds2");
-
-    SendSchemaChangeWrite(3, "ds1", 5);
-    WaitCmdWrite();
-    SendSchemaChangeWrite(4, "ds2", 7);
-    UNIT_ASSERT(!Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvProxyResponse>(TDuration::Seconds(1)));
-
-    Config.SetVersion(Config.GetVersion() + 1);
-    auto* partitionConfig = Config.AddPartitions();
-    partitionConfig->SetPartitionId(partition.OriginalPartitionId);
-    partitionConfig->SetStatus(NKikimrPQ::ETopicPartitionStatus::Inactive);
-    SendEvent(new TEvPQ::TEvChangePartitionConfig(TopicConverter, Config));
-
-    // when
-    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
-
-    // then
-    WaitCmdWrite();
-    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
-    WaitProxyResponse({.Cookie = 3, .SeqNo = 5});
-    WaitProxyResponse({.Cookie = 4, .SeqNo = 7});
-    WaitCmdWrite();
-    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
     UNIT_ASSERT(!Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvError>(TDuration::Seconds(1)));
 }
 

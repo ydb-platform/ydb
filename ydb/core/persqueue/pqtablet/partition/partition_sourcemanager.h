@@ -52,7 +52,6 @@ public:
         void Update(ui64 seqNo, ui64 offset, TInstant timestamp, TMaybe<i16> producerEpoch = Nothing());
         void Update(THeartbeat&& heartbeat);
         void Update(TSchemaChangeInfo&& schemaChange);
-        void AdvanceSeqNo(ui64 seqNo);
 
     private:
         const TSourceIdMap& MemoryStorage() const;

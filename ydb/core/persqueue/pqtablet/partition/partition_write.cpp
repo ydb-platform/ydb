@@ -37,27 +37,6 @@ static const TDuration SubDomainQuotaWaitDurationMs = TDuration::Seconds(60);
 
 static constexpr NPersQueue::NErrorCode::EErrorCode InactivePartitionErrorCode = NPersQueue::NErrorCode::WRITE_ERROR_PARTITION_INACTIVE;
 
-namespace {
-
-void PersistReleasedSchemaChanges(
-    const std::deque<TMessage>& messages,
-    const TRowVersion& lastEmitted,
-    const TRowVersion& committed,
-    TPartitionSourceManager::TModificationBatch& sourceIdBatch)
-{
-    for (const auto& message : messages) {
-        if (!message.IsWrite()) {
-            continue;
-        }
-        const auto& msg = message.GetWrite().Msg;
-        if (msg.SchemaChangeVersion && IsSchemaChangeVersionReleased(*msg.SchemaChangeVersion, lastEmitted, committed)) {
-            sourceIdBatch.GetSource(msg.SourceId).AdvanceSeqNo(msg.SeqNo);
-        }
-    }
-}
-
-}
-
 void TPartition::ReplyOwnerOk(const TActorContext& ctx, const ui64 dst, const TString& cookie, ui64 seqNo, NWilson::TSpan& span) {
     LOG_D(
         "TPartition::ReplyOwnerOk");
@@ -2185,9 +2164,6 @@ void TPartition::EndAppendHeadWithNewWrites(const TActorContext& ctx)
             ExecRequest(scMsg, *Parameters, PersistRequest.Get());
 
             LastEmittedSchemaChange = schemaChange->Version;
-            const auto committedSchemaChange = SourceIdStorage.GetCommittedSchemaChangeVersion();
-            PersistReleasedSchemaChanges(PendingSchemaChangeResponses, LastEmittedSchemaChange, committedSchemaChange, *SourceIdBatch);
-            PersistReleasedSchemaChanges(Responses, LastEmittedSchemaChange, committedSchemaChange, *SourceIdBatch);
         }
     }
 

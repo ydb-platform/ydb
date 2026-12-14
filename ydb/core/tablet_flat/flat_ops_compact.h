@@ -268,9 +268,19 @@ namespace NTabletFlatExecutor {
 
         void EndKey()
         {
+            // Fulltext segments are merged only on final compaction. A non-final merge may
+            // rewrite a document's generation to a newer generation from another document in
+            // the same token, making it override an unseen (uncommitted or still in another
+            // part) delete/update with an intermediate generation.
+            if (!Conf->Params->IsFinal) {
+                ReplayKey(FtCurKey);
+                FtCurKey = {};
+                return;
+            }
+
             if (FtCurKey.Gen != FtGenMax) {
                 Y_ENSURE(!FtMergerStarted);
-                if (Conf->Params->IsFinal && !FtCurKey.IsMergeable(FtMinRowVersion)) {
+                if (!FtCurKey.IsMergeable(FtMinRowVersion)) {
                     ReplayKey(FtCurKey);
                 } else {
                     // Add current key to the per-token buffer
@@ -282,8 +292,8 @@ namespace NTabletFlatExecutor {
                 // The user may enable a feature flag and insert them into the fulltext index table
                 // manually, but then we assume he's OK with the fact he can easily break compaction
                 // and knows what he does.
-                if (FtTokenBuf.empty() || !FtCurKey.IsMergeable(FtMinRowVersion) || !Conf->Params->IsFinal && FtCurKey.IsErased()) {
-                    // Abort compaction with non-mergeable or erased gen==max keys - the user is modifying the table manually!
+                if (FtTokenBuf.empty() || !FtCurKey.IsMergeable(FtMinRowVersion)) {
+                    // Abort compaction with non-mergeable gen==max keys - the user is modifying the table manually!
                     // (We can't compact correctly because they may be interleaved with our output keys)
                     for (auto& key: FtTokenBuf) {
                         ReplayKey(key);
@@ -292,10 +302,6 @@ namespace NTabletFlatExecutor {
                     FtTokenBuf.clear();
                 } else if (FtCurKey.IsErased()) {
                     // Skip erased gen==max keys at the final level
-                } else if (!Conf->Params->IsFinal) {
-                    // Try to not break compaction if the user inserts valid rows with Gen==MAX:
-                    // either replay keys as is or merge them into deltas.
-                    FtTokenBuf.push_back(std::move(FtCurKey));
                 } else {
                     StartFulltextMerge();
                     const auto& ver = FtCurKey.Versions[0];

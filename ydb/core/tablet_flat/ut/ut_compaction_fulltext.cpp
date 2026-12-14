@@ -313,167 +313,6 @@ namespace {
 
 Y_UNIT_TEST_SUITE(TFulltextCompaction) {
 
-    Y_UNIT_TEST(NonFinalAddedOnly) {
-        auto lay = MakeFulltextLayout();
-
-        auto seg1 = MakeSegment({1, 5, 15});
-        auto seg2 = MakeSegment({10, 11, 20});
-        auto seg3 = MakeSegment({100, 200});
-        auto seg4 = MakeSegment({300, 400});
-        auto part = NTest::TPartCook(lay, { false, 4096 })
-            .Ver({50, 1}).AddN(TString("hello"), 100_u64, 15_u64, true, seg1)
-            .Ver({100, 1}).AddN(TString("hello"), 101_u64, 20_u64, true, seg2)
-            // erased key - should be skipped because it's mergeable
-            // (it just means some bad guy added and removed a delta segment)
-            .Ver({100, 1}).AddOpN(ERowOp::Erase, TString("hello"), 102_u64, 20_u64)
-            .Ver({80, 1}).AddN(TString("world"), 200_u64, 200_u64, true, seg3)
-            .Ver({90, 1}).AddN(TString("world"), 201_u64, 400_u64, true, seg4)
-            .Finish();
-
-        auto result = TFulltextCompaction(false /* non-final */).Do(part, {100, 1});
-        auto rows = ReadFulltextRows(result);
-
-        UNIT_ASSERT_VALUES_EQUAL(rows.size(), 2);
-
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].Token, "hello");
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].RowOp, ERowOp::Upsert);
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].Gen, 100); // max
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].MaxId, 20);
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].Added, true);
-        UNIT_ASSERT(rows[0].DocIds == (TVector<ui64>{1, 5, 10, 11, 15, 20}));
-
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].Token, "world");
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].RowOp, ERowOp::Upsert);
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].Gen, 200);
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].MaxId, 400);
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].Added, true);
-        UNIT_ASSERT(rows[1].DocIds == (TVector<ui64>{100, 200, 300, 400}));
-    }
-
-    Y_UNIT_TEST(NonFinalPrefixed) {
-        auto lay = MakePrefixedFulltextLayout();
-
-        auto seg1 = MakeSegment({1, 5, 15});
-        auto seg2 = MakeSegment({10, 11, 20});
-        auto seg3 = MakeSegment({100, 200});
-        auto seg4 = MakeSegment({300, 400});
-        auto part = NTest::TPartCook(lay, { false, 4096 })
-            .Ver({50, 1}).AddN(TString("hello"), 100_u64, 15_u64, true, seg1, TString("user1"))
-            .Ver({100, 1}).AddN(TString("hello"), 101_u64, 20_u64, true, seg2, TString("user1"))
-            .Ver({80, 1}).AddN(TString("hello"), 200_u64, 200_u64, true, seg3, TString("user2"))
-            .Ver({90, 1}).AddN(TString("hello"), 201_u64, 400_u64, true, seg4, TString("user2"))
-            .Finish();
-
-        auto result = TFulltextCompaction(false /* non-final */).Do(part, {100, 1});
-        auto rows = ReadFulltextRows(result);
-
-        UNIT_ASSERT_VALUES_EQUAL(rows.size(), 2);
-
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].Prefix, "user1");
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].Token, "hello");
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].RowOp, ERowOp::Upsert);
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].Gen, 100); // min
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].MaxId, 20);
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].Added, true);
-        UNIT_ASSERT(rows[0].DocIds == (TVector<ui64>{1, 5, 10, 11, 15, 20}));
-
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].Prefix, "user2");
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].Token, "hello");
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].RowOp, ERowOp::Upsert);
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].Gen, 200);
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].MaxId, 400);
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].Added, true);
-        UNIT_ASSERT(rows[1].DocIds == (TVector<ui64>{100, 200, 300, 400}));
-    }
-
-    Y_UNIT_TEST(NonMergeable) {
-        auto lay = MakeFulltextLayout();
-
-        auto seg1 = MakeSegment({1, 5, 15});
-        auto seg2 = MakeSegment({10, 11, 20});
-        auto seg3 = MakeSegment({2, 4, 50});
-        auto part = NTest::TPartCook(lay, { false, 4096 })
-            // non-mergeable erase
-            .Ver({101, 1}).AddOpN(ERowOp::Erase, TString("hello"), Max<ui64>()-3, 20_u64)
-            .Ver({100, 1}).AddN(TString("hello"), Max<ui64>()-2, 15_u64, true, seg1)
-            // non-mergeable delete
-            .Ver({101, 1}).AddN(TString("hello"), Max<ui64>()-1, 20_u64, false, seg2)
-            .Ver({100, 1}).AddN(TString("hello"), Max<ui64>(), 50_u64, true, seg3)
-            .Finish();
-
-        auto result = TFulltextCompaction(false).Do(part, {100, 1});
-        auto rows = ReadFulltextRows(result);
-
-        UNIT_ASSERT_VALUES_EQUAL(rows.size(), 3);
-
-        // non-mergeable erase preserved
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].Token, "hello");
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].RowOp, ERowOp::Erase);
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].Gen, Max<ui64>()-3);
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].MaxId, 20);
-        UNIT_ASSERT(rows[0].DocIds.empty());
-
-        // mergeable rows merged into a single insert
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].Token, "hello");
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].RowOp, ERowOp::Upsert);
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].Gen, Max<ui64>()-2);
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].MaxId, 50);
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].Added, true);
-        UNIT_ASSERT(rows[1].DocIds == (TVector<ui64>{1, 2, 4, 5, 15, 50}));
-
-        // non-mergeable delete preserved
-        UNIT_ASSERT_VALUES_EQUAL(rows[2].Token, "hello");
-        UNIT_ASSERT_VALUES_EQUAL(rows[2].RowOp, ERowOp::Upsert);
-        UNIT_ASSERT_VALUES_EQUAL(rows[2].Gen, Max<ui64>()-1);
-        UNIT_ASSERT_VALUES_EQUAL(rows[2].MaxId, 20);
-        UNIT_ASSERT_VALUES_EQUAL(rows[2].Added, false);
-        UNIT_ASSERT(rows[2].DocIds == (TVector<ui64>{10, 11, 20}));
-    }
-
-    Y_UNIT_TEST(NonMergeableBetweenAddDel) {
-        auto lay = MakeFulltextLayout();
-
-        auto seg1 = MakeSegment({1, 5, 15});
-        auto seg2 = MakeSegment({10, 11, 20});
-        auto seg3 = MakeSegment({2, 4, 50});
-        auto seg4 = MakeSegment({21, 30});
-        auto part = NTest::TPartCook(lay, { false, 4096 })
-            .Ver({100, 1}).AddN(TString("hello"), Max<ui64>()-3, 15_u64, false, seg1)
-            .Ver({101, 1}).AddN(TString("hello"), Max<ui64>()-2, 20_u64, true, seg2)
-            .Ver({100, 1}).AddN(TString("hello"), Max<ui64>()-1, 50_u64, true, seg3)
-            .Ver({100, 1}).AddN(TString("hello"), Max<ui64>(), 30_u64, true, seg4)
-            .Finish();
-
-        auto result = TFulltextCompaction(false).Do(part, {100, 1});
-        auto rows = ReadFulltextRows(result);
-
-        UNIT_ASSERT_VALUES_EQUAL(rows.size(), 3);
-
-        // deletes first
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].Token, "hello");
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].RowOp, ERowOp::Upsert);
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].Gen, Max<ui64>()-3);
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].MaxId, 15);
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].Added, false);
-        UNIT_ASSERT(rows[0].DocIds == (TVector<ui64>{1, 5, 15}));
-
-        // preserved row
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].Token, "hello");
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].RowOp, ERowOp::Upsert);
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].Gen, Max<ui64>()-2);
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].MaxId, 20);
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].Added, true);
-        UNIT_ASSERT(rows[1].DocIds == (TVector<ui64>{10, 11, 20}));
-
-        // merged additions
-        UNIT_ASSERT_VALUES_EQUAL(rows[2].Token, "hello");
-        UNIT_ASSERT_VALUES_EQUAL(rows[2].RowOp, ERowOp::Upsert);
-        UNIT_ASSERT_VALUES_EQUAL(rows[2].Gen, Max<ui64>()-1);
-        UNIT_ASSERT_VALUES_EQUAL(rows[2].MaxId, 50);
-        UNIT_ASSERT_VALUES_EQUAL(rows[2].Added, true);
-        UNIT_ASSERT(rows[2].DocIds == (TVector<ui64>{2, 4, 21, 30, 50}));
-    }
-
     Y_UNIT_TEST(NonMergeableMaxGenAbortsMerge) {
         auto lay = MakeFulltextLayout();
 
@@ -554,41 +393,6 @@ Y_UNIT_TEST_SUITE(TFulltextCompaction) {
         UNIT_ASSERT(rows[2].DocIds == (TVector<ui64>{2, 4, 50}));
     }
 
-    Y_UNIT_TEST(NonFinalWithDeletes) {
-        auto lay = MakeFulltextLayout();
-
-        auto segAdded1 = MakeSegment({1, 5, 10, 100});
-        auto segAdded2 = MakeSegment({101, 150, 200});
-        auto segRemoved1 = MakeSegment({5, 50});
-        auto segRemoved2 = MakeSegment({10, 150});
-
-        auto part = NTest::TPartCook(lay, { false, 4096 })
-            .Ver({100, 1}).AddN(TString("hello"), 10_u64, 100_u64, true, segAdded1)
-            .Ver({50, 1}).AddN(TString("hello"), 20_u64, 50_u64, false, segRemoved1)
-            .Ver({80, 1}).AddN(TString("hello"), 40_u64, 150_u64, false, segRemoved2)
-            // Assume the user is a bad guy and inserted a segment with gen=max manually
-            .Ver({60, 1}).AddN(TString("hello"), Max<ui64>(), 200_u64, true, segAdded2)
-            .Finish();
-
-        auto result = TFulltextCompaction(false /* non-final */).Do(part, {100, 1});
-        auto rows = ReadFulltextRows(result);
-
-        // Should produce exactly 2 rows: merged added + merged removed
-        UNIT_ASSERT_VALUES_EQUAL(rows.size(), 2);
-
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].Token, "hello");
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].Gen, 10);
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].MaxId, 50);
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].Added, false);
-        UNIT_ASSERT(rows[0].DocIds == (TVector<ui64>{50}));
-
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].Token, "hello");
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].Gen, 20);
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].MaxId, 200);
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].Added, true);
-        UNIT_ASSERT(rows[1].DocIds == (TVector<ui64>{1, 100, 101, 200}));
-    }
-
     Y_UNIT_TEST(FinalWithDeletes) {
         auto lay = MakeFulltextLayout();
 
@@ -635,57 +439,6 @@ Y_UNIT_TEST_SUITE(TFulltextCompaction) {
         UNIT_ASSERT(ReadFulltextRows(direct).empty());
         auto staged = TFulltextCompaction(true).Do(lay.RowScheme(), { &base, &partial }, {100, 1});
         UNIT_ASSERT_C(ReadFulltextRows(staged).empty(), "Partial compaction resurrected a deleted document");
-    }
-
-    Y_UNIT_TEST(NonFinalReAdd) {
-        auto lay = MakeFulltextLayout();
-
-        auto segAdded1 = MakeSegment({1, 5, 10});
-        auto segAdded2 = MakeSegment({10});
-        auto segRemoved1 = MakeSegment({10, 20});
-
-        auto part = NTest::TPartCook(lay, { false, 4096 })
-            .Ver({100, 1}).AddN(TString("hello"), 10_u64, 100_u64, true, segAdded1)
-            .Ver({50, 1}).AddN(TString("hello"), 20_u64, 50_u64, false, segRemoved1)
-            .Ver({60, 1}).AddN(TString("hello"), 30_u64, 200_u64, true, segAdded2)
-            .Finish();
-
-        auto result = TFulltextCompaction(false /* final */).Do(part, {100, 1});
-        auto rows = ReadFulltextRows(result);
-
-        UNIT_ASSERT_VALUES_EQUAL(rows.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].Token, "hello");
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].MaxId, 20);
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].Added, false);
-        UNIT_ASSERT(rows[0].DocIds == (TVector<ui64>{20}));
-
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].Token, "hello");
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].MaxId, 10);
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].Added, true);
-        UNIT_ASSERT(rows[1].DocIds == (TVector<ui64>{1, 5, 10}));
-    }
-
-    Y_UNIT_TEST(NonFinalMultipleSameSignCopies) {
-        auto lay = MakeFulltextLayout();
-        auto segment = MakeSegment({10});
-
-        // Two added copies of the same document: folding them into one segment would let a single
-        // later removal cancel a live document, so the token must be replayed as-is.
-        auto adds = NTest::TPartCook(lay, { false, 4096 })
-            .Ver({100, 1}).AddN(TString("hello"), 10_u64, 10_u64, true, segment)
-            .Ver({100, 1}).AddN(TString("hello"), 20_u64, 10_u64, true, segment)
-            .Finish();
-        auto addResult = TFulltextCompaction(false /* non-final */).Do(adds, {100, 1});
-        UNIT_ASSERT_VALUES_EQUAL(DocumentBalance(ReadFulltextRows(addResult), 10), 2);
-
-        // Same for two removed copies: collapsing them into one delete marker would lose one
-        // removal and could resurrect the document on the final level.
-        auto removes = NTest::TPartCook(lay, { false, 4096 })
-            .Ver({100, 1}).AddN(TString("hello"), 10_u64, 10_u64, false, segment)
-            .Ver({100, 1}).AddN(TString("hello"), 20_u64, 10_u64, false, segment)
-            .Finish();
-        auto removeResult = TFulltextCompaction(false /* non-final */).Do(removes, {100, 1});
-        UNIT_ASSERT_VALUES_EQUAL(DocumentBalance(ReadFulltextRows(removeResult), 10), -2);
     }
 
     Y_UNIT_TEST(NonFinalAbortPreservesResetPostings) {
@@ -777,9 +530,6 @@ Y_UNIT_TEST_SUITE(TFulltextCompaction) {
         UNIT_ASSERT_VALUES_EQUAL(DocumentBalance(partialRows, 51, "user1"), -1);
         UNIT_ASSERT_VALUES_EQUAL(DocumentBalance(partialRows, 51, "user2"), 1);
         UNIT_ASSERT_VALUES_EQUAL(DocumentBalance(partialRows, 52, "user2"), 1);
-        // The independent prefix still merges its disjoint additions normally.
-        UNIT_ASSERT_VALUES_EQUAL(partialRows.back().Prefix, "user2");
-        UNIT_ASSERT(partialRows.back().DocIds == (TVector<ui64>{51, 52}));
 
         auto direct = TFulltextCompaction(true).Do(lay.RowScheme(), { &base, &deltas }, {100, 1});
         auto staged = TFulltextCompaction(true).Do(lay.RowScheme(), { &base, &partial }, {100, 1});
@@ -790,56 +540,6 @@ Y_UNIT_TEST_SUITE(TFulltextCompaction) {
             UNIT_ASSERT_VALUES_EQUAL(rows[0].Added, true);
             UNIT_ASSERT(rows[0].DocIds == (TVector<ui64>{51, 52}));
         }
-    }
-
-    Y_UNIT_TEST(NonFinalMultipleParts) {
-        auto lay = MakeFulltextLayout();
-
-        auto seg1 = MakeSegment({1, 5, 10});
-        auto seg2 = MakeSegment({11, 20, 30});
-
-        auto part1 = NTest::TPartCook(lay, { false, 4096 }, {}, TEpoch::FromIndex(1))
-            .Ver({50, 1}).AddN(TString("hello"), 100_u64, 10_u64, true, seg1)
-            .Finish();
-
-        auto part2 = NTest::TPartCook(lay, { false, 4096 }, {}, TEpoch::FromIndex(2))
-            .Ver({100, 1}).AddN(TString("hello"), 101_u64, 30_u64, true, seg2)
-            .Finish();
-
-        auto result = TFulltextCompaction(false).Do(lay.RowScheme(), { &part1, &part2 }, {100, 1});
-        auto rows = ReadFulltextRows(result);
-
-        UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].Token, "hello");
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].MaxId, 30);
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].Added, true);
-        UNIT_ASSERT(rows[0].DocIds == (TVector<ui64>{1, 5, 10, 11, 20, 30}));
-    }
-
-    Y_UNIT_TEST(NonFinalGenSwapWhenNeeded) {
-        auto lay = MakeFulltextLayout();
-
-        auto segAdded = MakeSegment({10, 20});
-        auto segRemoved = MakeSegment({1, 5});
-
-        auto part = NTest::TPartCook(lay, { false, 4096 })
-            .Ver({100, 1}).AddN(TString("hello"), 30_u64, 20_u64, true, segAdded)
-            .Ver({100, 1}).AddN(TString("hello"), 50_u64, 20_u64, false, segRemoved)
-            .Finish();
-
-        auto result = TFulltextCompaction(false).Do(part, {100, 1});
-        auto rows = ReadFulltextRows(result);
-
-        UNIT_ASSERT_VALUES_EQUAL(rows.size(), 2);
-
-        // Removed should have smaller gen
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].Gen, 30);
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].Added, false);
-        UNIT_ASSERT(rows[0].DocIds == (TVector<ui64>{1, 5}));
-
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].Gen, 50);
-        UNIT_ASSERT_VALUES_EQUAL(rows[1].Added, true);
-        UNIT_ASSERT(rows[1].DocIds == (TVector<ui64>{10, 20}));
     }
 
     Y_UNIT_TEST(NonFinalKeepsBaseLayoutWithRemovedDelta) {
@@ -935,86 +635,35 @@ Y_UNIT_TEST_SUITE(TFulltextCompaction) {
         UNIT_ASSERT(rows[2].DocIds == (TVector<ui64>{21, 30}));
     }
 
-    Y_UNIT_TEST(NonFinalMergesBaseWithAddedDelta) {
+    Y_UNIT_TEST(NonFinalPreservesSegmentGenerations) {
         auto lay = MakeFulltextLayout();
 
-        auto seg1 = MakeSegment({1, 5});
-        auto seg2 = MakeSegment({11, 20});
+        // A is added at 100, B at 80. An uncommitted delete of A at 90 must win over A@100.
+        // A non-final compaction must not rewrite A with B's newer gen 80, otherwise A would
+        // override the delete when it commits.
+        auto segA = MakeSegment({1});
+        auto segB = MakeSegment({2});
         auto part = NTest::TPartCook(lay, { false, 4096 })
-            .Ver({100, 1}).AddN(TString("hello"), 30_u64, 20_u64, true, seg2)
-            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 10_u64, true, seg1)
+            .Ver({100, 1}).AddN(TString("hello"), 100_u64, 1_u64, true, segA)
+            .Ver({100, 1}).AddN(TString("hello"), 80_u64, 2_u64, true, segB)
             .Finish();
 
         auto result = TFulltextCompaction(false /* non-final */).Do(part, {100, 1});
         auto rows = ReadFulltextRows(result);
 
-        // A mergeable added delta lowers the output gen, so the merge is still performed
-        UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(rows.size(), 2);
+
         UNIT_ASSERT_VALUES_EQUAL(rows[0].Token, "hello");
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].Gen, 30);
-        UNIT_ASSERT_VALUES_EQUAL(rows[0].MaxId, 20);
+        UNIT_ASSERT_VALUES_EQUAL(rows[0].Gen, 80);
+        UNIT_ASSERT_VALUES_EQUAL(rows[0].MaxId, 2);
         UNIT_ASSERT_VALUES_EQUAL(rows[0].Added, true);
-        UNIT_ASSERT(rows[0].DocIds == (TVector<ui64>{1, 5, 11, 20}));
-    }
+        UNIT_ASSERT(rows[0].DocIds == (TVector<ui64>{2}));
 
-    Y_UNIT_TEST(KeepEraseMarkersDuringImportKeepsBaseLayout) {
-        auto lay = MakeFulltextLayout();
-
-        // As if the index data is restored from a backup in batches with KeepEraseMarkers set on the
-        // impl table, so every compaction is non-final. The base segment and the first batch of deltas
-        // arrive while the table is still incomplete. With a final compaction here the base segment
-        // would be re-split at FulltextMaxSegment and a second base segment (max_id = the delta's last
-        // doc id) would appear, which later intersects the base segments that arrive afterwards.
-        auto segBase = MakeSegment({10, 20, 30, 40});
-        auto segRemoved = MakeSegment({20});
-        auto segAdded = MakeSegment({1000, 2000, 3000});
-        auto part1 = NTest::TPartCook(lay, { false, 4096 }, {}, TEpoch::FromIndex(1))
-            .Ver({100, 1}).AddN(TString("hello"), 20_u64, 3000_u64, true, segAdded)
-            .Ver({100, 1}).AddN(TString("hello"), 30_u64, 40_u64, false, segRemoved)
-            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 40_u64, true, segBase)
-            .Finish();
-
-        // MaxSegment = 3 mimics the production 10000-document split
-        auto duringImport = TFulltextCompaction(false /* non-final, KeepEraseMarkers */, 3).Do(part1, {100, 1});
-        auto duringImportRows = ReadFulltextRows(duringImport);
-
-        // No base segments are produced: everything is folded into deltas
-        UNIT_ASSERT_VALUES_EQUAL(duringImportRows.size(), 2);
-        for (const auto& row : duringImportRows) {
-            UNIT_ASSERT_VALUES_EQUAL(row.Token, "hello");
-            UNIT_ASSERT_VALUES_EQUAL(row.RowOp, ERowOp::Upsert);
-            UNIT_ASSERT_VALUES_EQUAL(row.Added, true);
-            UNIT_ASSERT(row.Gen != UINT64_MAX);
-            UNIT_ASSERT_VALUES_EQUAL(row.Gen, 30);
-        }
-
-        UNIT_ASSERT_VALUES_EQUAL(duringImportRows[0].MaxId, 40);
-        UNIT_ASSERT(duringImportRows[0].DocIds == (TVector<ui64>{10, 30, 40}));
-
-        UNIT_ASSERT_VALUES_EQUAL(duringImportRows[1].MaxId, 3000);
-        UNIT_ASSERT(duringImportRows[1].DocIds == (TVector<ui64>{1000, 2000, 3000}));
-
-        // The rest of the import arrives: one more base segment, which lands between 40 and 3000 by key
-        auto segLate = MakeSegment({1200, 1300, 1500});
-        auto segDelta = MakeSegment({40});
-        auto part2 = NTest::TPartCook(lay, { false, 4096 }, {}, TEpoch::FromIndex(2))
-            .Ver({100, 1}).AddN(TString("hello"), 10_u64, 40_u64, true, segDelta)
-            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 1500_u64, true, segLate)
-            .Finish();
-
-        // After the import (KeepEraseMarkers is reset) a final compaction produces one consistent segment
-        auto finalEggs = TFulltextCompaction(true /* final */).Do(lay.RowScheme(), { &duringImport, &part2 }, {100, 1});
-        auto finalRows = ReadFulltextRows(finalEggs);
-
-        UNIT_ASSERT_VALUES_EQUAL(finalRows.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(finalRows[0].Token, "hello");
-        UNIT_ASSERT_VALUES_EQUAL(finalRows[0].Gen, UINT64_MAX);
-        UNIT_ASSERT_VALUES_EQUAL(finalRows[0].MaxId, 3000);
-        UNIT_ASSERT_VALUES_EQUAL(finalRows[0].Added, true);
-        UNIT_ASSERT(finalRows[0].DocIds == (TVector<ui64>{10, 30, 40, 1000, 1200, 1300, 1500, 2000, 3000}));
-
-        UNIT_ASSERT_VALUES_EQUAL(DocumentBalance(finalRows, 20), 0);
-        UNIT_ASSERT_VALUES_EQUAL(DocumentBalance(finalRows, 40), 1);
+        UNIT_ASSERT_VALUES_EQUAL(rows[1].Token, "hello");
+        UNIT_ASSERT_VALUES_EQUAL(rows[1].Gen, 100);
+        UNIT_ASSERT_VALUES_EQUAL(rows[1].MaxId, 1);
+        UNIT_ASSERT_VALUES_EQUAL(rows[1].Added, true);
+        UNIT_ASSERT(rows[1].DocIds == (TVector<ui64>{1}));
     }
 
 }

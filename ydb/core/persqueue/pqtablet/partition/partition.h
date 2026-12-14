@@ -1187,6 +1187,7 @@ private:
     TDeque<NKikimrPQ::TStatusResponse::TErrorMessage> Errors;
 
     THolder<TMirrorerInfo> Mirrorer;
+    TEvPQ::TEvPartitionScaleStatusChanged::TPtr PendingMirrorSplit;
 
     TInstant LastUsedStorageMeterTimestamp;
 

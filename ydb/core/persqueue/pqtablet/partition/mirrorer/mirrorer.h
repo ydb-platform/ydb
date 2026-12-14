@@ -121,8 +121,7 @@ public:
         bool isLocalDC,
         ui64 endOffset,
         const NKikimrPQ::TMirrorPartitionConfig& config,
-        const TTabletCountersBase& counters,
-        TMaybe<ui64> splitBootstrapEndOffset
+        const TTabletCountersBase& counters
     );
     void Bootstrap(const TActorContext& ctx);
     void Handle(TEvents::TEvPoisonPill::TPtr& ev, const TActorContext& ctx);
@@ -152,7 +151,6 @@ private:
     NPersQueue::TTopicConverterPtr TopicConverter;
     const ui32 Partition;
     const bool IsLocalDC;
-    TMaybe<ui64> SplitBootstrapEndOffset;
     ui64 EndOffset;
     ui64 ConfirmedEndOffset = 0;
     ui64 OffsetToRead;

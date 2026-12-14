@@ -465,7 +465,7 @@ public:
         UNIT_ASSERT_VALUES_EQUAL(config.GetReplicationSourceConsumer(), pausedOwner ? oldConsumer : TString());
     }
 
-    void CheckReverseSwitchover() {
+    void CheckReverseSwitchover(ui32 partitionId = 0, const TString& first = "first") {
         const auto pathId = Source.GetPathId(SourceTopic);
         Source.GetRuntime().GetAppData().FeatureFlags.SetEnableClientModifications(false);
         Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE');");
@@ -473,8 +473,8 @@ public:
         Exec("DROP ASYNC REPLICATION `/Root/replication`;");
         UNIT_ASSERT(Config().GetReplicationSourceConsumer().empty());
 
-        WriteDestination({"after-switchover"});
-        const auto commit = CommitDestinationConsumerOffset(1);
+        WriteDestination({"after-switchover"}, partitionId);
+        const auto commit = CommitDestinationConsumerOffset(1, partitionId);
         UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
 
         const auto endpoint = "[::1]" + Destination.GetEndpoint().substr(Destination.GetEndpoint().rfind(':'));
@@ -482,7 +482,7 @@ public:
             WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
                 CONSISTENCY_LEVEL = "ROW", BOOTSTRAP = "SWITCHOVER");)", endpoint.c_str()));
         Wait([&] {
-            const auto offsets = GetOffsets(Source, SourceTopic, Consumer);
+            const auto offsets = GetOffsets(Source, SourceTopic, Consumer, partitionId);
             return offsets.End == 2 && offsets.Committed == 1;
         }, "reverse topic replication and consumer offset");
 
@@ -492,7 +492,7 @@ public:
         const auto& config = desc.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
         UNIT_ASSERT(!config.GetPartitionConfig().HasMirrorFrom());
         UNIT_ASSERT(config.GetReplicationSourceConsumer().empty());
-        ReadBack(Source, SourceTopic, {"first", "after-switchover"}, 0, nullptr);
+        ReadBack(Source, SourceTopic, {first, "after-switchover"}, 0, nullptr, partitionId);
     }
 
     void WriteAndReadBack(const TString& payload, ui64 offset) {
@@ -818,7 +818,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');");
         test.WaitMirror(true);
         UNIT_ASSERT_VALUES_EQUAL(test.Config().GetReplicationSplitBootstrap().SplitsSize(), 3);
-        test.Done();
+        test.CheckReverseSwitchover(6, "before-bootstrap-6");
         UNIT_ASSERT(!test.Config().HasReplicationSplitBootstrap());
     }
 
@@ -859,7 +859,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
 
         TTopicClient client(env.GetDriver());
         auto writer = client.CreateWriteSession(TWriteSessionSettings().Path("/Root/topic").ProducerId("late-writer")
-            .Codec(ECodec::RAW).RetryPolicy(IRetryPolicy::GetNoRetryPolicy()));
+            .Codec(ECodec::RAW).RetryPolicy(NYdb::NTopic::IRetryPolicy::GetNoRetryPolicy()));
         NActors::TBlockEvents<TEvPQ::TEvWrite> queuedWrite(runtime);
         bool submitted = false;
         test.Wait([&] {
@@ -1400,6 +1400,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         TTestActorRuntime runtime;
         runtime.Initialize(TAppPrepare().Unwrap());
         const auto parent = runtime.AllocateEdgeActor();
+        const auto proxy = runtime.AllocateEdgeActor();
         const auto allocator = runtime.AllocateEdgeActor();
         const auto pipeCache = runtime.AllocateEdgeActor();
         runtime.RegisterService(MakeTxProxyID(), allocator);
@@ -1408,7 +1409,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         TTopicMirrorSettings mirror;
         mirror.Config->SetConsumer("mirror");
         const auto alterer = runtime.Register(CreateDstTopicAlterer(parent, destination.OwnerId,
-            1, 1, destination, TReplication::EState::Ready, std::move(mirror), true, TPathId(1, 3)));
+            1, 1, destination, TReplication::EState::Ready, std::move(mirror), true, TPathId(1, 3), 0, proxy));
 
         runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(allocator);
         NTxProxy::TTxProxyServices services;
@@ -1426,7 +1427,10 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         auto& description = *response->Record.MutablePathDescription();
         description.MutableSelf()->SetName("topic");
         auto* topic = description.MutablePersQueueGroup();
-        topic->AddPartitions()->SetPartitionId(0);
+        topic->SetTotalGroupCount(1);
+        auto* root = topic->AddPartitions();
+        root->SetPartitionId(0);
+        root->SetStatus(NKikimrPQ::ETopicPartitionStatus::Active);
         auto* config = topic->MutablePQTabletConfig();
         if constexpr (HasStrategy) {
             auto* strategy = config->MutablePartitionStrategy();
@@ -1435,6 +1439,14 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
             strategy->SetMaxPartitionCount(1);
         }
         runtime.Send(new IEventHandle(alterer, pipeCache, response.Release(), 0, describe->Cookie));
+
+        const auto sourceRequest = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(proxy);
+        Ydb::Topic::DescribeTopicResult source;
+        source.add_partitions()->set_active(true);
+        source.mutable_partitioning_settings()->mutable_auto_partitioning_settings()->set_strategy(HasStrategy
+            ? Ydb::Topic::AUTO_PARTITIONING_STRATEGY_SCALE_UP : Ydb::Topic::AUTO_PARTITIONING_STRATEGY_DISABLED);
+        runtime.Send(new IEventHandle(alterer, proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(source)), 0, sourceRequest->Cookie));
 
         const auto next = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
         UNIT_ASSERT_VALUES_EQUAL(next->Get()->Ev->Type(), NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction::EventType);

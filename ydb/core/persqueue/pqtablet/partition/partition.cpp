@@ -1471,31 +1471,51 @@ void TPartition::Handle(TEvPQ::TEvPartitionStatus::TPtr& ev, const TActorContext
 
 void TPartition::Handle(TEvPQ::TEvPartitionScaleStatusChanged::TPtr& ev, const TActorContext& ctx)
 {
-    const bool mirroredPartition = MirroringEnabled(Config);
-    const NKikimrPQ::TEvPartitionScaleStatusChanged& record = ev->Get()->Record;
-    if (mirroredPartition) {
-        if (record.HasParticipatingPartitions()) [[likely]] {
-            LOG_I(
-                "Got split-merge event",
-                {"fromMirrorer", ev->ToString()}
-            );
-
-            ScaleStatus = record.GetScaleStatus();
-            PartitionScaleParticipants.ConstructInPlace();
-            PartitionScaleParticipants->CopyFrom(record.GetParticipatingPartitions());
-            ctx.Send(TabletActorId, ev->Release());
-        } else {
-            LOG_W(
-                "Ignoring split-merge event from the mirrorer because it does not have participating partitions",
-                {"info", ev->ToString()}
-            );
-        }
-    } else {
-        LOG_W(
-            "Ignoring split-merge event because mirroring is",
-            {"disabled", ev->ToString()}
-        );
+    auto& record = ev->Get()->Record;
+    if (!MirroringEnabled(Config) || !record.HasParticipatingPartitions()) {
+        LOG_W("Ignoring split event without an active mirror or participants", {"event", ev->ToString()});
+        return;
     }
+
+    if (Config.HasReplicationSplitBootstrap()) {
+        if (ev->Sender != GetActiveMirrorer() || record.GetPartitionId() != Partition.InternalPartitionId
+            || Config.GetReplicationSourceConsumer() != Config.GetPartitionConfig().GetMirrorFrom().GetConsumer())
+        {
+            return;
+        }
+
+        // EOF supplies child IDs in arbitrary order. The source ranges determine left and right.
+        for (const auto& split : Config.GetReplicationSplitBootstrap().GetSplits()) {
+            if (split.GetParentId() != record.GetPartitionId()) {
+                continue;
+            }
+
+            const auto left = split.GetLeftChildId();
+            const auto right = split.GetRightChildId();
+            auto& children = *record.MutableParticipatingPartitions()->MutableChildPartitionIds();
+            const bool match = children.size() == 2
+                && ((children[0] == left && children[1] == right) || (children[0] == right && children[1] == left));
+            if (!match || PartitionGraph.GetPartition(left) || PartitionGraph.GetPartition(right)) {
+                LOG_E("Historical split conflicts with the partition graph", {"event", ev->ToString()});
+                return;
+            }
+            if (GetEndOffset() < split.GetParentEndOffset()) {
+                PendingMirrorSplit = std::move(ev);
+                return;
+            }
+
+            children.Set(0, left);
+            children.Set(1, right);
+            record.SetSplitBoundary(split.GetBoundary());
+            SplitBoundary = split.GetBoundary();
+            break;
+        }
+    }
+
+    ScaleStatus = record.GetScaleStatus();
+    PartitionScaleParticipants.ConstructInPlace();
+    PartitionScaleParticipants->CopyFrom(record.GetParticipatingPartitions());
+    ctx.Send(TabletActorId, ev->Release());
 }
 
 void TPartition::HandleOnInit(TEvPQ::TEvPartitionStatus::TPtr& ev, const TActorContext& ctx) {
@@ -5387,16 +5407,15 @@ TActorId TPartition::GetActiveMirrorer() const {
 }
 
 void TPartition::CreateMirrorerActor() {
-    const auto& mirror = Config.GetPartitionConfig().GetMirrorFrom();
-
-    Mirrorer = MakeHolder<TMirrorerInfo>(RegisterWithSameMailbox(CreateMirrorer(
-        TabletId, TabletActorId, SelfId(), TopicConverter, Partition.InternalPartitionId, IsLocalDC,
-        GetEndOffset(), mirror, TabletCounters, &Config)));
+    Mirrorer = MakeHolder<TMirrorerInfo>(
+        RegisterWithSameMailbox(CreateMirrorer(TabletId, TabletActorId, SelfId(), TopicConverter, Partition.InternalPartitionId, IsLocalDC, GetEndOffset(), Config.GetPartitionConfig().GetMirrorFrom(), TabletCounters))
+    );
 }
 
 void TPartition::DestroyMirrorer() {
     if (Mirrorer) {
         PendingReplicationData.reset();
+        PendingMirrorSplit.Reset();
         ReplicationDataNeedsApply = false;
         Send(Mirrorer->Actor, new TEvents::TEvPoisonPill());
         Mirrorer.Reset();
@@ -5406,6 +5425,10 @@ void TPartition::DestroyMirrorer() {
 void TPartition::NotifyMirrorerPersistDone() {
     if (Mirrorer) {
         Send(Mirrorer->Actor, new TEvPQ::TEvPersistDone(GetEndOffset()));
+        if (PendingMirrorSplit) {
+            auto split = std::move(PendingMirrorSplit);
+            Handle(split, ActorContext());
+        }
     }
 }
 

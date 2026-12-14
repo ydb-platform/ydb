@@ -269,7 +269,7 @@ TString BuildTopicSplitBootstrap(const NYdb::NTopic::TTopicDescription& descript
             split->SetParentId(id);
             split->SetLeftChildId(left->GetPartitionId());
             split->SetRightChildId(right->GetPartitionId());
-            split->SetBoundary(*boundary);
+            split->SetBoundary(boundary->data(), boundary->size());
             split->SetParentEndOffset(stats->GetEndOffset());
         }
     }

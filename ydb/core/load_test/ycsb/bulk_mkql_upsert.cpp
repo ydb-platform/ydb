@@ -227,11 +227,15 @@ private:
                 RequestType,
                 Target.GetTableName());
 
+            auto requestStr = request->ToString();
+            if (requestStr.size() > 64) {
+                requestStr = requestStr.substr(0, 64) + "...";
+            }
             YDB_LOG_TRACE_CTX(ctx, "Sends",
                 {"actorId", Id},
                 {"currentRow", CurrentRow},
                 {"batchSize", batchSize},
-                {"request", request->ToString()});
+                {"request", requestStr});
 
             NTabletPipe::SendData(ctx, Pipe, request.release());
 

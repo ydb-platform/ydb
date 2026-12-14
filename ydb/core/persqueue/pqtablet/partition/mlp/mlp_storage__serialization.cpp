@@ -530,8 +530,7 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
         ui64 offset = 0;
         for (auto diff : wal.GetDeletedFromSlowZone()) {
             offset += diff;
-            YDB_LOG_ENSURE(SlowMessages.contains(offset),
-                {"o", offset});
+            AFL_ENSURE(SlowMessages.find(offset) != SlowMessages.end())("o", offset);
             slowRemovals.push_back(offset);
         }
     }

@@ -7,6 +7,7 @@
 
 #include <functional>
 #include <unordered_set>
+#include <utility>
 
 namespace NYql {
 
@@ -15,10 +16,10 @@ struct TCredential {
     const TString Subcategory;
     const TString Content;
 
-    TCredential(const TString& category, const TString& subcategory, const TString& content)
-        : Category(category)
-        , Subcategory(subcategory)
-        , Content(content)
+    TCredential(TString category, TString subcategory, TString content)
+        : Category(std::move(category))
+        , Subcategory(std::move(subcategory))
+        , Content(std::move(content))
     {
     }
 };
@@ -26,6 +27,7 @@ struct TCredential {
 struct TUserCredentials {
     TString OauthToken;
     TString BlackboxSessionIdCookie;
+    TString QueryIdentityToken;
 };
 
 class TCredentials: public TThrRefBase {

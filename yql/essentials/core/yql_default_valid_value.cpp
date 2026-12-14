@@ -9,7 +9,8 @@ namespace {
 class TIsValidValueSupportedVisitor: public TTypeAnnotationVisitor {
 public:
     explicit TIsValidValueSupportedVisitor(const TTypeAnnotationNode* type)
-        : Type_(type) {
+        : Type_(type)
+    {
     }
 
     bool IsSupported() {
@@ -40,8 +41,8 @@ private:
 
     void Visit(const TTupleExprType& type) override {
         const auto& items = type.GetItems();
-        for (size_t i = 0; i < items.size(); ++i) {
-            if (!TIsValidValueSupportedVisitor(items[i]).IsSupported()) {
+        for (const auto* item : items) {
+            if (!TIsValidValueSupportedVisitor(item).IsSupported()) {
                 Result_ = false;
                 return;
             }
@@ -51,8 +52,8 @@ private:
 
     void Visit(const TStructExprType& type) override {
         const auto& items = type.GetItems();
-        for (size_t i = 0; i < items.size(); ++i) {
-            if (!TIsValidValueSupportedVisitor(items[i]->GetItemType()).IsSupported()) {
+        for (const auto* item : items) {
+            if (!TIsValidValueSupportedVisitor(item->GetItemType()).IsSupported()) {
                 Result_ = false;
                 return;
             }
@@ -179,7 +180,6 @@ private:
         Result_ = false; // YQL_ENSURE(false, "ScalarExprType is not supported.");
     }
 
-private:
     const TTypeAnnotationNode* Type_;
     bool Result_ = false;
 };
@@ -189,7 +189,8 @@ public:
     TValidValueNodeVisitor(const TTypeAnnotationNode* type, TExprContext& ctx, TPositionHandle pos)
         : Type_(type)
         , Ctx_(ctx)
-        , Pos_(pos) {
+        , Pos_(pos)
+    {
     }
 
     TExprNode::TPtr CreateDefaultValue() {
@@ -493,7 +494,6 @@ private:
         YQL_ENSURE(false, "DynamicLinearExprType is not supported.");
     }
 
-private:
     const TTypeAnnotationNode* Type_;
     TExprContext& Ctx_;
     TExprNode::TPtr Result_ = nullptr;

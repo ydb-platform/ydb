@@ -1,12 +1,16 @@
 PY3TEST()
 INCLUDE(${ARCADIA_ROOT}/ydb/tests/harness_dep.inc)
 
-TEST_SRCS(
-    test_disabled.py
-    test_obsolete.py
-)
+FORK_SUBTESTS()
 
-SIZE(SMALL)
+SIZE(MEDIUM)
+
+TEST_SRCS(
+    test_column_family_negative.py
+    test_disabled.py
+    test_incorrect.py
+    test_mixed.py
+)
 
 PEERDIR(
     ydb/tests/library

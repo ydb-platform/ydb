@@ -4,11 +4,37 @@
 #include "worker_factory.h"
 
 #include <yql/essentials/utils/log/log.h>
+#include <yql/essentials/public/udf/udf_static_registry.h>
 
 using namespace NYql;
 using namespace NYql::NPureCalc;
 
+namespace {
+TVector<NUserData::TUserData> ResolveResources(const TVector<NUserData::TUserData>& userData, const THashMap<TString, TString>& resources) {
+    auto result = userData;
+    for (auto& item : result) {
+        if (item.Disposition != NUserData::EDisposition::RESOURCE && item.Disposition != NUserData::EDisposition::RESOURCE_FILE) {
+            continue;
+        }
+        if (const auto* content = resources.FindPtr(item.Content)) {
+            if (item.Disposition == NUserData::EDisposition::RESOURCE) {
+                item.Name = item.Content;
+            }
+            item.Content = *content;
+            item.Disposition = NUserData::EDisposition::INLINE;
+        }
+    }
+    return result;
+}
+} // namespace
+
 TProgramFactory::TProgramFactory(const TProgramFactoryOptions& options)
+    : TProgramFactory(options, NYql::NUdf::GetStaticUdfLibraryList())
+{
+}
+
+TProgramFactory::TProgramFactory(const TProgramFactoryOptions& options, TArrayRef<const NYql::NUdf::TYqlUdfStaticLibrary* const> staticLibraries,
+                                 const THashMap<TString, TString>& resources)
     : Options_(options)
     , ExprOutputStream_(Options_.ExprOutputStream)
     , CountersProvider_(nullptr)
@@ -24,7 +50,7 @@ TProgramFactory::TProgramFactory(const TProgramFactoryOptions& options)
 
     NUserData::TUserData::UserDataToLibraries(Options_.UserData, Modules_);
 
-    UserData_ = GetYqlModuleResolver(ExprContext_, ModuleResolver_, Options_.UserData, {}, {});
+    UserData_ = GetYqlModuleResolver(ExprContext_, ModuleResolver_, ResolveResources(Options_.UserData, resources), {}, {});
 
     if (!ModuleResolver_) {
         auto issues = ExprContext_.IssueManager.GetIssues();
@@ -46,14 +72,13 @@ TProgramFactory::TProgramFactory(const TProgramFactoryOptions& options)
     }
 
     FuncRegistry_ = NKikimr::NMiniKQL::CreateFunctionRegistry(
-                        &NYql::NBacktrace::KikimrBackTrace, NKikimr::NMiniKQL::CreateBuiltinRegistry(), false, UDFsPaths)
+                        &NYql::NBacktrace::KikimrBackTrace, NKikimr::NMiniKQL::CreateBuiltinRegistry(), /*allowUdfPatch=*/false, UDFsPaths)
                         ->Clone();
 
-    NKikimr::NMiniKQL::FillStaticModules(*FuncRegistry_);
+    NKikimr::NMiniKQL::FillStaticModules(*FuncRegistry_, staticLibraries);
 }
 
-TProgramFactory::~TProgramFactory() {
-}
+TProgramFactory::~TProgramFactory() = default;
 
 void TProgramFactory::AddUdfModule(
     const TStringBuf& moduleName,
@@ -93,7 +118,8 @@ IPullStreamWorkerFactoryPtr TProgramFactory::MakePullStreamWorkerFactory(
         Options_.UseSystemColumns,
         Options_.UseWorkerPool,
         Options_.InternalSettings,
-        Options_.IssueReportTarget));
+        Options_.IssueReportTarget,
+        Options_.RemoveUnsupportedPragmas));
 }
 
 IPullListWorkerFactoryPtr TProgramFactory::MakePullListWorkerFactory(
@@ -123,7 +149,8 @@ IPullListWorkerFactoryPtr TProgramFactory::MakePullListWorkerFactory(
         Options_.UseSystemColumns,
         Options_.UseWorkerPool,
         Options_.InternalSettings,
-        Options_.IssueReportTarget));
+        Options_.IssueReportTarget,
+        Options_.RemoveUnsupportedPragmas));
 }
 
 IPushStreamWorkerFactoryPtr TProgramFactory::MakePushStreamWorkerFactory(
@@ -157,5 +184,6 @@ IPushStreamWorkerFactoryPtr TProgramFactory::MakePushStreamWorkerFactory(
         Options_.UseSystemColumns,
         Options_.UseWorkerPool,
         Options_.InternalSettings,
-        Options_.IssueReportTarget));
+        Options_.IssueReportTarget,
+        Options_.RemoveUnsupportedPragmas));
 }

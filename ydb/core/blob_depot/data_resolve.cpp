@@ -3,6 +3,8 @@
 #include "data_uncertain.h"
 #include "schema.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT BLOB_DEPOT
+
 namespace NKikimr::NBlobDepot {
 
     using TData = TBlobDepot::TData;
@@ -112,8 +114,12 @@ namespace NKikimr::NBlobDepot {
         {}
 
         bool Execute(TTransactionContext& txc, const TActorContext&) override {
-            STLOG(PRI_DEBUG, BLOB_DEPOT, BDT22, "TTxResolve::Execute", (Id, Self->GetLogId()),
-                (Sender, Request->Sender), (Cookie, Request->Cookie), (ItemIndex, ItemIndex));
+            YDB_LOG_DEBUG("TTxResolve::Execute",
+                {"marker", "BDT22"},
+                {"id", Self->GetLogId()},
+                {"sender", Request->Sender},
+                {"cookie", Request->Cookie},
+                {"itemIndex", ItemIndex});
 
             bool progress = false;
 
@@ -158,6 +164,7 @@ namespace NKikimr::NBlobDepot {
                     | (range.GetIncludeEnding() ? EScanFlags::INCLUDE_END : TScanFlags())
                     | (range.GetReverse() ? EScanFlags::REVERSE : TScanFlags());
                 Range->MaxKeys = range.GetMaxKeys();
+                Range->RequireValueChain = Self->Config.HasBridgeGroupGeneration();
             }
             auto callback = [&](const TKey& key, const TValue& value) {
                 IssueResponseItem(cookie, key, value, mustRestoreFirst);
@@ -186,9 +193,13 @@ namespace NKikimr::NBlobDepot {
         }
 
         void Complete(const TActorContext&) override {
-            STLOG(PRI_DEBUG, BLOB_DEPOT, BDT30, "TTxResolve::Complete", (Id, Self->GetLogId()),
-                (Sender, Request->Sender), (Cookie, Request->Cookie), (SuccessorTx, SuccessorTx),
-                (Uncertainties.size, Uncertainties.size()));
+            YDB_LOG_DEBUG("TTxResolve::Complete",
+                {"marker", "BDT30"},
+                {"id", Self->GetLogId()},
+                {"sender", Request->Sender},
+                {"cookie", Request->Cookie},
+                {"successorTx", SuccessorTx},
+                {"Uncertainties.size", Uncertainties.size()});
 
             Self->Data->CommitTrash(this);
 
@@ -208,6 +219,9 @@ namespace NKikimr::NBlobDepot {
                 item.SetCookie(*cookie);
             }
             item.SetKey(key.MakeBinaryKey());
+            if (Self->Config.HasBridgeGroupGeneration()) {
+                item.SetKeepState(value.KeepState);
+            }
             if (value.GoingToAssimilate && Self->Config.GetIsDecommittingGroup()) {
                 Y_ABORT_UNLESS(!value.UncertainWrite);
                 auto *out = item.AddValueChain();
@@ -215,25 +229,30 @@ namespace NKikimr::NBlobDepot {
                 LogoBlobIDFromLogoBlobID(key.GetBlobId(), out->MutableBlobId());
                 item.SetReliablyWritten(reliablyWritten);
             } else {
-                EnumerateBlobsForValueChain(value.ValueChain, Self->TabletID(), TOverloaded {
+                auto addRange = [&](ui32 begin, ui32 end, ui32 size) {
+                    auto *out = item.AddValueChain();
+                    if (begin) {
+                        out->SetSubrangeBegin(begin);
+                    }
+                    if (end != size) {
+                        out->SetSubrangeEnd(end);
+                    }
+                    return out;
+                };
+                const bool valid = EnumerateValueChainPayload(value.ValueChain, Self->TabletID(), TOverloaded {
                     [&](TLogoBlobID id, ui32 begin, ui32 end) {
-                        if (begin != end) {
-                            auto *out = item.AddValueChain();
-                            out->SetGroupId(Self->Info()->GroupFor(id.Channel(), id.Generation()));
-                            LogoBlobIDFromLogoBlobID(id, out->MutableBlobId());
-                            if (begin) {
-                                out->SetSubrangeBegin(begin);
-                            }
-                            if (end != id.BlobSize()) {
-                                out->SetSubrangeEnd(end);
-                            }
-                        }
+                        auto *out = addRange(begin, end, id.BlobSize());
+                        out->SetGroupId(Self->Info()->GroupFor(id.Channel(), id.Generation()));
+                        LogoBlobIDFromLogoBlobID(id, out->MutableBlobId());
                     },
-                    [&](TS3Locator locator) {
-                        auto *out = item.AddValueChain();
+                    [&](TS3Locator locator, ui32 begin, ui32 end) {
+                        auto *out = addRange(begin, end, locator.Len);
                         locator.ToProto(out->MutableS3Locator());
                     }
                 });
+                if (!valid) {
+                    item.SetErrorReason("invalid value chain range");
+                }
                 item.SetReliablyWritten(true);
             }
             if (value.Meta) {
@@ -242,11 +261,19 @@ namespace NKikimr::NBlobDepot {
 
             if (!ResolutionErrors.empty() && ResolutionErrors.contains(key.GetBlobId())) {
                 item.SetErrorReason("item resolution error");
+            }
+            if (item.HasErrorReason()) {
                 item.ClearValueChain();
             } else {
-                if (!item.ValueChainSize()) {
-                    STLOG(PRI_WARN, BLOB_DEPOT, BDT48, "empty ValueChain on Resolve", (Id, Self->GetLogId()),
-                        (Key, key), (Value, value), (Item, item), (Sender, Request->Sender), (Cookie, Request->Cookie));
+                if (!item.ValueChainSize() && !Self->Config.HasBridgeGroupGeneration()) {
+                    YDB_LOG_WARN("Empty ValueChain on Resolve",
+                        {"marker", "BDT48"},
+                        {"id", Self->GetLogId()},
+                        {"key", key},
+                        {"value", value},
+                        {"item", item},
+                        {"sender", Request->Sender},
+                        {"cookie", Request->Cookie});
                 }
                 if (item.GetValueVersion() != value.ValueVersion) {
                     item.SetValueVersion(value.ValueVersion);
@@ -261,8 +288,13 @@ namespace NKikimr::NBlobDepot {
     };
 
     void TData::Handle(TEvBlobDepot::TEvResolve::TPtr ev) {
-        STLOG(PRI_DEBUG, BLOB_DEPOT, BDT21, "TEvResolve", (Id, Self->GetLogId()), (Msg, ev->Get()->ToString()),
-            (Sender, ev->Sender), (Cookie, ev->Cookie), (LastAssimilatedBlobId, LastAssimilatedBlobId));
+        YDB_LOG_DEBUG("TEvResolve",
+            {"marker", "BDT21"},
+            {"id", Self->GetLogId()},
+            {"msg", ev->Get()->ToString()},
+            {"sender", ev->Sender},
+            {"cookie", ev->Cookie},
+            {"lastAssimilatedBlobId", LastAssimilatedBlobId});
 
         if (Self->Config.GetIsDecommittingGroup() && Self->DecommitState <= EDecommitState::BlobsFinished) {
             Self->RegisterWithSameMailbox(CreateResolveDecommitActor(ev));

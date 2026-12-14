@@ -12,7 +12,7 @@ IActor* CreateNodePersQueueL2Cache(const TCacheL2Parameters& params, TIntrusiveP
 void TPersQueueCacheL2::Bootstrap(const TActorContext& ctx)
 {
     TAppData * appData = AppData(ctx);
-    AFL_ENSURE(appData);
+    YDB_LOG_ENSURE(appData);
 
     auto mon = appData->Mon;
     if (mon) {
@@ -28,7 +28,8 @@ void TPersQueueCacheL2::Handle(TEvPqCache::TEvCacheL2Request::TPtr& ev, const TA
     THolder<TCacheL2Request> request(ev->Get()->Data.Release());
     ui64 tabletId = request->TabletId;
 
-    AFL_ENSURE(tabletId != 0)("d", "PQ L2. Empty tabletID in L2");
+    YDB_LOG_ENSURE(tabletId != 0,
+        {"d", "PQ L2. Empty tabletID in L2"});
 
     TouchBlobs(ctx, tabletId, request->RequestedBlobs);
     TouchBlobs(ctx, tabletId, request->ExpectedBlobs, false);
@@ -57,7 +58,8 @@ void TPersQueueCacheL2::SendResponses(const TActorContext& ctx, const THashMap<T
             resp->TabletId = key.TabletId;
         }
 
-        AFL_ENSURE(key.TabletId == resp->TabletId)("d", "PQ L2. Multiple topics in one PQ tablet.");
+        YDB_LOG_ENSURE(key.TabletId == resp->TabletId,
+            {"d", "PQ L2. Multiple topics in one PQ tablet."});
         resp->Removed.emplace_back(key.Partition, key.Offset, key.PartNo, key.Count, key.InternalPartsCount, key.Suffix, evicted);
 
         RetentionTime = now - evicted->GetAccessTime();
@@ -84,49 +86,61 @@ void TPersQueueCacheL2::Handle(TEvPqCache::TEvCacheKeysRequest::TPtr& ev, const 
 void TPersQueueCacheL2::AddBlobs(const TActorContext& ctx, ui64 tabletId, const TVector<TCacheBlobL2>& blobs,
                                  THashMap<TKey, TCacheValue::TPtr>& outEvicted)
 {
+    Y_UNUSED(ctx);
     ui32 numUnused = 0;
     for (const TCacheBlobL2& blob : blobs) {
-        AFL_ENSURE(blob.Value->GetDataSize())("d", "Trying to place empty blob into L2 cache");
+        YDB_LOG_ENSURE(blob.Value->GetDataSize(),
+            {"d", "Trying to place empty blob into L2 cache"});
 
         TKey key(tabletId, blob);
-        // PQ tablet could send some data twice (if it's restored after die)
-        if (Cache.FindWithoutPromote(key) != Cache.End()) {
-            LOG_WARN_S(ctx, NKikimrServices::PERSQUEUE, "PQ Cache (L2). Same blob insertion. " << key.ToString() << " size " << blob.Value->GetDataSize());
-            continue;
+        // PQ tablet could send some data twice (if it's restored after die) or rewrite
+        // the blob. L1 keeps the new value, so L2 has to keep the same one.
+        auto existing = Cache.FindWithoutPromote(key);
+        if (existing != Cache.End()) {
+            LOG_W("PQ Cache (L2). Same blob insertion. size",
+                {"key", key},
+                {"oldSize", (*existing)->GetDataSize()},
+                {"valueDataSize", blob.Value->GetDataSize()});
+            CurrentSize -= (*existing)->GetDataSize();
+            Cache.Erase(existing);
         }
 
-        AFL_ENSURE(CurrentSize <= Cache.Size() * MAX_BLOB_SIZE)
-            ("Key", key.ToString())
-            ("CurrentSize", CurrentSize)
-            ("Cache.Size", Cache.Size())
-            ("MAX_BLOB_SIZE", MAX_BLOB_SIZE);
+        YDB_LOG_ENSURE(CurrentSize <= Cache.Size() * MAX_BLOB_SIZE,
+            {"key", key},
+            {"currentSize", CurrentSize},
+            {"cacheSize", Cache.Size()},
+            {"maxBlobSize", MAX_BLOB_SIZE});
 
         CurrentSize += blob.Value->GetDataSize();
 
         // manualy manage LRU size
         while (CurrentSize > MaxSize) {
             auto oldest = Cache.FindOldest();
-            AFL_ENSURE(oldest != Cache.End())
-                ("Tablet", tabletId)
-                ("Cache.Size()", Cache.Size())
-                ("CurrentSize", CurrentSize)
-                ("MaxSize", MaxSize)
-                ("blob.Value->GetDataSize()", blob.Value->GetDataSize())
-                ("blobs.size()", blobs.size())
-                ("outEvicted.size()", outEvicted.size());
+            YDB_LOG_ENSURE(oldest != Cache.End(),
+                {"tablet", tabletId},
+                {"cacheSize", Cache.Size()},
+                {"currentSize", CurrentSize},
+                {"maxSize", MaxSize},
+                {"blobValueDataSize", blob.Value->GetDataSize()},
+                {"blobsSize", blobs.size()},
+                {"outEvictedSize", outEvicted.size()});
 
             TCacheValue::TPtr value = oldest.Value();
             outEvicted.emplace(oldest.Key(), value);
             if (value->GetAccessCount() == 0)
                 ++numUnused;
 
-            LOG_DEBUG_S(ctx, NKikimrServices::PERSQUEUE, "PQ Cache (L2). Evicting blob. " << oldest.Key().ToString() << " size " << value->GetDataSize());
+            LOG_D("PQ Cache (L2). Evicting blob. size",
+                {"key", oldest.Key()},
+                {"dataSize", value->GetDataSize()});
 
             CurrentSize -= value->GetDataSize();
             Cache.Erase(oldest);
         }
 
-        LOG_DEBUG_S(ctx, NKikimrServices::PERSQUEUE, "PQ Cache (L2). Adding blob. " << key.ToString() << " size " << blob.Value->GetDataSize());
+        LOG_D("PQ Cache (L2). Adding blob. size",
+            {"key", key},
+            {"valueDataSize", blob.Value->GetDataSize()});
 
         Cache.Insert(key, blob.Value);
     }
@@ -142,6 +156,7 @@ void TPersQueueCacheL2::AddBlobs(const TActorContext& ctx, ui64 tabletId, const 
 
 void TPersQueueCacheL2::RemoveBlobs(const TActorContext& ctx, ui64 tabletId, const TVector<TCacheBlobL2>& blobs)
 {
+    Y_UNUSED(ctx);
     ui32 numEvicted = 0;
     ui32 numUnused = 0;
     for (const TCacheBlobL2& blob : blobs) {
@@ -152,10 +167,13 @@ void TPersQueueCacheL2::RemoveBlobs(const TActorContext& ctx, ui64 tabletId, con
             numEvicted++;
             if ((*it)->GetAccessCount() == 0)
                 ++numUnused;
-            LOG_DEBUG_S(ctx, NKikimrServices::PERSQUEUE, "PQ Cache (L2). Removed. " << key.ToString() << " size " << (*it)->GetDataSize());
+            LOG_D("PQ Cache (L2). Removed. size",
+                {"key", key},
+                {"dataSize", (*it)->GetDataSize()});
             Cache.Erase(it);
         } else {
-            LOG_DEBUG_S(ctx, NKikimrServices::PERSQUEUE, "PQ Cache (L2). Miss in remove. " << key.ToString());
+            LOG_D("PQ Cache (L2). Miss in remove",
+                {"key", key});
         }
     }
 
@@ -171,6 +189,7 @@ void TPersQueueCacheL2::RemoveBlobs(const TActorContext& ctx, ui64 tabletId, con
 void TPersQueueCacheL2::RenameBlobs(const TActorContext& ctx, ui64 tabletId,
                                     const TVector<std::pair<TCacheBlobL2, TCacheBlobL2>>& blobs)
 {
+    Y_UNUSED(ctx);
     RenamedKeys += blobs.size();
 
     for (const auto& [oldBlob, newBlob] : blobs) {
@@ -181,16 +200,31 @@ void TPersQueueCacheL2::RenameBlobs(const TActorContext& ctx, ui64 tabletId,
             continue;
         }
 
-        TKey newKey(tabletId, newBlob);
-        Cache.Insert(newKey, *it);
+        TCacheValue::TPtr value = *it;
         Cache.Erase(it);
 
-        LOG_DEBUG_S(ctx, NKikimrServices::PERSQUEUE, "PQ Cache (L2). Renamed. old " << oldKey.ToString() << ", new " << newKey.ToString());
+        // The renamed body replaces whatever is cached under newKey.
+        TKey newKey(tabletId, newBlob);
+        auto dest = Cache.FindWithoutPromote(newKey);
+        if (dest != Cache.End()) {
+            CurrentSize -= (*dest)->GetDataSize();
+            Cache.Erase(dest);
+        }
+
+        Cache.Insert(newKey, std::move(value));
+
+        LOG_D("PQ Cache (L2). Renamed. old new",
+            {"oldKey", oldKey},
+            {"newKey", newKey});
     }
+
+    (*Counters.TotalSize) = CurrentSize;
+    (*Counters.TotalCount) = Cache.Size();
 }
 
 void TPersQueueCacheL2::TouchBlobs(const TActorContext& ctx, ui64 tabletId, const TVector<TCacheBlobL2>& blobs, bool isHit)
 {
+    Y_UNUSED(ctx);
     TInstant now = TAppData::TimeProvider->Now();
 
     for (const TCacheBlobL2& blob : blobs) {
@@ -198,9 +232,11 @@ void TPersQueueCacheL2::TouchBlobs(const TActorContext& ctx, ui64 tabletId, cons
         auto it = Cache.Find(key);
         if (it != Cache.End()) {
             (*it)->Touch(now);
-            LOG_DEBUG_S(ctx, NKikimrServices::PERSQUEUE, "PQ Cache (L2). Touched. " << key.ToString());
+            LOG_D("PQ Cache (L2). Touched",
+                {"key", key});
         } else {
-            LOG_DEBUG_S(ctx, NKikimrServices::PERSQUEUE, "PQ Cache (L2). Miss in touch. " << key.ToString());
+            LOG_D("PQ Cache (L2). Miss in touch",
+                {"key", key});
         }
     }
 
@@ -217,10 +253,15 @@ void TPersQueueCacheL2::TouchBlobs(const TActorContext& ctx, ui64 tabletId, cons
 
 void TPersQueueCacheL2::RegretBlobs(const TActorContext& ctx, ui64 tabletId, const TVector<TCacheBlobL2>& blobs)
 {
+    Y_UNUSED(ctx);
     for (const TCacheBlobL2& blob : blobs) {
-        LOG_DEBUG_S(ctx, NKikimrServices::PERSQUEUE, "PQ Cache (L2). Missed blob. tabletId '" << tabletId
-            << "' partition " << blob.Partition << " offset " << blob.Offset <<
-            " partno " << blob.PartNo << " count " << blob.Count << " parts_count " << blob.InternalPartsCount);
+        LOG_D("PQ Cache (L2). Missed blob. tabletId partition offset partno count parts_count",
+            {"tabletId", tabletId},
+            {"blobPartition", blob.Partition},
+            {"blobOffset", blob.Offset},
+            {"partNo", blob.PartNo},
+            {"blobCount", blob.Count},
+            {"internalPartsCount", blob.InternalPartsCount});
     }
 
     { // counters

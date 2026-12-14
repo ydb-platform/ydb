@@ -4,6 +4,8 @@
 #include "datashard_impl.h"
 #include "datashard_user_db.h"
 
+#include <ydb/library/aclib/user_context.h>
+
 #include <util/generic/vector.h>
 
 namespace NKikimr {
@@ -54,15 +56,26 @@ public:
         return false;
     }
 
+    bool NeedHistoricalPrecharge(const TTableId& tableId, TArrayRef<const TRawTypeValue> key) const override {
+        for (const auto& collector : Underlying) {
+            if (collector->NeedHistoricalPrecharge(tableId, key)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     bool OnUpdate(const TTableId& tableId, ui32 localTid, NTable::ERowOp rop,
         TArrayRef<const TRawTypeValue> key, TArrayRef<const NTable::TUpdateOp> updates,
-        const TRowVersion& writeVersion) override
+        const TRowVersion& writeVersion, TIntrusivePtr<NACLib::TUserContext> userCtx) override
     {
         Y_UNUSED(localTid);
+
         WriteVersion = writeVersion;
         WriteTxId = 0;
         for (auto& collector : Underlying) {
-            if (!collector->Collect(tableId, rop, key, updates)) {
+            if (!collector->Collect(tableId, rop, key, updates, userCtx)) {
                 return false;
             }
         }
@@ -72,12 +85,12 @@ public:
 
     bool OnUpdateTx(const TTableId& tableId, ui32 localTid, NTable::ERowOp rop,
         TArrayRef<const TRawTypeValue> key, TArrayRef<const NTable::TUpdateOp> updates,
-        ui64 writeTxId) override
+        ui64 writeTxId, TIntrusivePtr<NACLib::TUserContext> userCtx) override
     {
         Y_UNUSED(localTid);
         WriteTxId = writeTxId;
         for (auto& collector : Underlying) {
-            if (!collector->Collect(tableId, rop, key, updates)) {
+            if (!collector->Collect(tableId, rop, key, updates, userCtx)) {
                 return false;
             }
         }
@@ -111,7 +124,13 @@ public:
         WriteTxId = state.WriteTxId;
     }
 
-    void AddChange(const TTableId& tableId, const TPathId& pathId, TChangeRecord::EKind kind, const TDataChange& body) override {
+    void AddChange(
+        const TTableId& tableId,
+        const TPathId& pathId,
+        TChangeRecord::EKind kind,
+        const TDataChange& body,
+        TIntrusivePtr<NACLib::TUserContext> userCtx) override
+    {
         NIceDb::TNiceDb db(Db);
 
         Y_ENSURE(Self->IsUserTable(tableId), "Unknown table: " << tableId);
@@ -139,6 +158,7 @@ public:
             .WithSchemaVersion(userTable->GetTableSchemaVersion())
             .WithSchema(userTable) // used for debugging purposes
             .WithBody(body.SerializeAsString())
+            .WithUserCtx(userCtx)
             .Build();
 
         const auto& record = *recordPtr;
@@ -151,7 +171,7 @@ public:
                 .Step = record.GetStep(),
                 .TxId = record.GetTxId(),
                 .PathId = record.GetPathId(),
-                .BodySize = record.GetBody().size(),
+                .BodySize = record.GetBodySize(),
                 .TableId = record.GetTableId(),
                 .SchemaVersion = record.GetSchemaVersion(),
                 .LockId = record.GetLockId(),
@@ -178,7 +198,8 @@ IDataShardChangeCollector* CreateChangeCollector(
         IDataShardUserDb& userDb,
         IDataShardChangeGroupProvider& groupProvider,
         NTable::TDatabase& db,
-        const TUserTable& table)
+        const TUserTable& table,
+        EAsyncIndexKeySizePolicy indexKeySizePolicy)
 {
     const bool hasAsyncIndexes = table.HasAsyncIndexes();
     const bool hasCdcStreams = table.HasCdcStreams();
@@ -190,7 +211,7 @@ IDataShardChangeCollector* CreateChangeCollector(
     auto proxy = MakeHolder<TChangeCollectorProxy>(&dataShard, db, groupProvider);
 
     if (hasAsyncIndexes) {
-        proxy->AddUnderlying(MakeHolder<TAsyncIndexChangeCollector>(&dataShard, userDb, *proxy));
+        proxy->AddUnderlying(MakeHolder<TAsyncIndexChangeCollector>(&dataShard, userDb, *proxy, indexKeySizePolicy));
     }
 
     if (hasCdcStreams) {

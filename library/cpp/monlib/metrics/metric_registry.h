@@ -5,9 +5,6 @@
 
 #include <util/system/rwlock.h>
 
-#include <library/cpp/threading/light_rw_lock/lightrwlock.h>
-
-
 namespace NMonitoring {
 
     struct TMetricOpts {
@@ -166,6 +163,7 @@ namespace NMonitoring {
         TLazyCounter* LazyCounterWithOpts(TLabels labels, std::function<ui64()> supplier, TMetricOpts opts = {});
         TRate* Rate(TLabels labels);
         TRate* RateWithOpts(TLabels labels, TMetricOpts opts = {});
+        TRate* RateWithOpts(TLabels labels, TMetricOpts opts, ui32 startTimeSeconds);
         TLazyRate* LazyRate(TLabels labels, std::function<ui64()> supplier);
         TLazyRate* LazyRateWithOpts(TLabels labels, std::function<ui64()> supplier, TMetricOpts opts = {});
 
@@ -184,6 +182,11 @@ namespace NMonitoring {
                 TLabels labels,
                 IHistogramCollectorPtr collector,
                 TMetricOpts opts = {});
+        THistogram* HistogramRateWithOpts(
+            TLabels labels,
+            IHistogramCollectorPtr collector,
+            TMetricOpts opts,
+            ui32 startTimeSeconds);
 
         THistogram* HistogramCounter(
                 TLabels labels,
@@ -315,6 +318,7 @@ namespace NMonitoring {
         THashMap<ILabelsPtr, TMetricValue> Metrics_;
 
         TLabels CommonLabels_;
+        ui32 StartTimeSeconds_ = static_cast<ui32>(TInstant::Now().Seconds());
     };
 
     void WriteLabels(IMetricConsumer* consumer, const ILabels& labels);

@@ -1,6 +1,8 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
+    client_config.cpp
+    client_config.h
     downloader.cpp
     downloader.h
     exec_ctx.h
@@ -9,6 +11,9 @@ SRCS(
     map_builder.cpp
     query_cache.cpp
     query_cache.h
+    reduce_builder.h
+    reduce_builder-inl.h
+    reduce_builder.cpp
     session.h
     session.cpp
     transaction_cache.cpp
@@ -45,11 +50,10 @@ PEERDIR(
     yt/yql/providers/yt/provider
     yt/yql/providers/yt/common
     yt/yql/providers/yt/lib/hash
+    yt/yql/providers/yt/lib/qlfilter
     yt/yql/providers/yt/lib/res_pull
     yt/yql/providers/yt/lib/url_mapper
     yt/yql/providers/yt/lib/yson_helpers
 )
-
-YQL_LAST_ABI_VERSION()
 
 END()

@@ -69,19 +69,42 @@ public:
             return true;
         }
 
+        // Returns true if key was deleted from the hashmap
+        bool DropUnsafe(const K& key) {
+            return Map.erase(key) != 0;
+        }
+
         bool HasUnsafe(const K& key) const {
             typename TActualMap::const_iterator it = Map.find(key);
             return (it != Map.end());
         }
 
-        const V* TryGetUnsafe(const K& key) const {
+        template <typename TKey>
+        const V* TryGetUnsafe(const TKey& key) const {
             typename TActualMap::const_iterator it = Map.find(key);
             return it == Map.end() ? nullptr : &it->second;
         }
 
-        V* TryGetUnsafe(const K& key) {
+        template <typename TKey>
+        V* TryGetUnsafe(const TKey& key) {
             typename TActualMap::iterator it = Map.find(key);
             return it == Map.end() ? nullptr : &it->second;
+        }
+
+        template <typename Predicate>
+        void RetainUnsafe(Predicate predicate) {
+            typename TActualMap::iterator it = Map.begin();
+            while (it != Map.end()) {
+                if (predicate(*it)) {
+                    it++;
+                } else {
+                    Map.erase(it++);
+                }
+            }
+        }
+
+        size_t SizeUnsafe() const {
+            return Map.size();
         }
     };
 
@@ -177,9 +200,33 @@ public:
         return bucket.TryRemoveUnsafe(key, result);
     }
 
+    // Returns true if key was deleted from the hashmap
+    bool Drop(const K& key) {
+        TBucket& bucket = GetBucketForKey(key);
+        TBucketGuard guard(bucket.Mutex);
+        return bucket.DropUnsafe(key);
+    }
+
     bool Has(const K& key) const {
         const TBucket& bucket = GetBucketForKey(key);
         TBucketGuard guard(bucket.Mutex);
         return bucket.HasUnsafe(key);
+    }
+
+    template <typename Predicate>
+    void Retain(Predicate predicate) {
+        for (auto& bucket: Buckets) {
+            TBucketGuard guard(bucket.Mutex);
+            bucket.RetainUnsafe(predicate);
+        }
+    }
+
+    size_t ApproximateSize() const {
+        size_t total = 0;
+        for (const auto& bucket: Buckets) {
+            TBucketGuard guard(bucket.Mutex);
+            total += bucket.SizeUnsafe();
+        }
+        return total;
     }
 };

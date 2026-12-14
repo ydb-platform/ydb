@@ -2,6 +2,7 @@
 #include <ydb/public/sdk/cpp/src/client/persqueue_public/ut/ut_utils/test_server.h>
 
 #include <ydb/core/testlib/test_pq_client.h>
+#include <ydb/core/testlib/actor_helpers.h>
 #include <ydb/core/discovery/discovery.h>
 #include <ydb/core/grpc_services/grpc_endpoint.h>
 #include <ydb/core/base/statestorage.h>
@@ -11,6 +12,8 @@
 #include <ydb/core/kafka_proxy/actors/kafka_fetch_actor.h>
 #include <ydb/core/kafka_proxy/actors/kafka_metadata_actor.h>
 #include <ydb/core/discovery/discovery.h>
+#include <ydb/library/aclib/aclib.h>
+#include <ydb/library/testlib/helpers.h>
 
 
 using namespace NKikimr;
@@ -75,11 +78,17 @@ struct TMetarequestTestParams {
 };
 
 TMetarequestTestParams SetupServer(const TString shortTopicName, bool serverless = false) {
-    TStringBuilder fullTopicName;
-    fullTopicName << "rt3.dc1--" << shortTopicName;
+    const TString DbRoot = "/Root/LbAccount";
+    const TString Account = "account";
+    const TString DbPath = DbRoot + "/" + Account;
+    const TString fullTopicName = DbPath + "/" + shortTopicName;
+    const TString topicName = Account + "/" + shortTopicName;
     auto pm = MakeSimpleShared<TPortManager>();
     ui16 kafkaPort = pm->GetPort();
     auto serverSettings = NPersQueueTests::PQSettings(0).SetDomainName("Root").SetNodeCount(1);
+    serverSettings.PQConfig.MutablePQDiscoveryConfig()->SetLbUserDatabaseRoot(DbRoot);
+    serverSettings.PQConfig.SetTestDatabaseRoot(DbRoot);
+    serverSettings.PQConfig.SetTopicsAreFirstClassCitizen(false);
     serverSettings.AppConfig->MutableKafkaProxyConfig()->SetEnableKafkaProxy(true);
 
     serverSettings.AppConfig->MutableKafkaProxyConfig()->SetListeningPort(kafkaPort);
@@ -90,8 +99,11 @@ TMetarequestTestParams SetupServer(const TString shortTopicName, bool serverless
     NPersQueue::TTestServer server(serverSettings, true, {}, NActors::NLog::PRI_INFO, pm);
     server.EnableLogs({NKikimrServices::PERSQUEUE, NKikimrServices::PQ_FETCH_REQUEST});
 
-    server.AnnoyingClient->CreateTopic(fullTopicName, 1);
-    server.WaitInit(shortTopicName);
+    server.AnnoyingClient->MkDir("/Root", "LbAccount");
+    server.AnnoyingClient->MkDir("/Root/LbAccount", "account");
+
+    server.AnnoyingClient->CreateTopicNoLegacy(fullTopicName, 1, true, true, "dc1", {"user", "test-consumer"}, "account");
+    server.WaitInit(topicName);
 
     return {std::move(server), kafkaPort, serverSettings.AppConfig->GetKafkaProxyConfig(), fullTopicName};
 }
@@ -212,7 +224,7 @@ namespace NKafka::NTests {
             context->ConnectionId = edge;
             context->DatabasePath = "/Root";
             context->ResourceDatabasePath = "/Root";
-            context->UserToken = new NACLib::TUserToken("root@builtin", {});
+            context->Token.UserToken = new NACLib::TUserToken("root@builtin", {});
 
             TActorId actorId;
             if (fakeCacheId) {
@@ -273,7 +285,7 @@ namespace NKafka::NTests {
             auto* runtime = server.GetRuntime();
             auto edge = runtime->AllocateEdgeActor();
 
-            CreateMetarequestActor(edge, {NKikimr::JoinPath({"/Root/PQ/", topicName})}, runtime,
+            CreateMetarequestActor(edge, {topicName}, runtime,
                                    config);
 
             CheckKafkaMetaResponse(runtime, kafkaPort);
@@ -288,7 +300,7 @@ namespace NKafka::NTests {
             Ydb::Discovery::ListEndpointsResult leResult;
             auto fakeCache = runtime->Register(new TFakeDiscoveryCache(leResult, true));
             runtime->EnableScheduleForActor(fakeCache);
-            CreateMetarequestActor(edge, {NKikimr::JoinPath({"/Root/PQ/", topicName})}, runtime,
+            CreateMetarequestActor(edge, {topicName}, runtime,
                                    config, fakeCache);
 
             CheckKafkaMetaResponse(runtime, kafkaPort, true);
@@ -307,7 +319,7 @@ namespace NKafka::NTests {
             ep->set_node_id(runtime->GetNodeId(0));
             auto fakeCache = runtime->Register(new TFakeDiscoveryCache(leResult, false));
             runtime->EnableScheduleForActor(fakeCache);
-            CreateMetarequestActor(edge, {NKikimr::JoinPath({"/Root/PQ/", topicName})}, runtime,
+            CreateMetarequestActor(edge, {topicName}, runtime,
                                    config, fakeCache);
 
             std::vector<ui32> expectedNodeIds = {runtime->GetNodeId(0)};
@@ -333,7 +345,7 @@ namespace NKafka::NTests {
 
             auto fakeCache = runtime->Register(new TFakeDiscoveryCache(leResult, false));
             runtime->EnableScheduleForActor(fakeCache);
-            CreateMetarequestActor(edge, {NKikimr::JoinPath({"/Root/PQ/", topicName})}, runtime,
+            CreateMetarequestActor(edge, {topicName}, runtime,
                                    config, fakeCache);
 
             std::vector<ui32> expectedNodeIds = {runtime->GetNodeId(0), 10000, 10001};
@@ -359,7 +371,7 @@ namespace NKafka::NTests {
 
             auto fakeCache = runtime->Register(new TFakeDiscoveryCache(leResult, false));
             runtime->EnableScheduleForActor(fakeCache);
-            CreateMetarequestActor(edge, {NKikimr::JoinPath({"/Root/PQ/", topicName})}, runtime,
+            CreateMetarequestActor(edge, {topicName}, runtime,
                                    config, fakeCache);
 
             std::vector<ui32> expectedNodeIds = {runtime->GetNodeId(0), 10000};
@@ -390,7 +402,7 @@ namespace NKafka::NTests {
 
             auto fakeCache = runtime->Register(new TFakeDiscoveryCache(leResult, false));
             runtime->EnableScheduleForActor(fakeCache);
-            CreateMetarequestActor(edge, {NKikimr::JoinPath({"/Root/PQ/", topicName})}, runtime,
+            CreateMetarequestActor(edge, {topicName}, runtime,
                                    config, fakeCache);
 
             std::vector<ui32> expectedNodeIds = {0, runtime->GetNodeId(0), 10000};
@@ -417,7 +429,7 @@ namespace NKafka::NTests {
 
             auto fakeCache = runtime->Register(new TFakeDiscoveryCache(leResult, false));
             runtime->EnableScheduleForActor(fakeCache);
-            CreateMetarequestActor(edge, {NKikimr::JoinPath({"/Root/PQ/", topicName})}, runtime,
+            CreateMetarequestActor(edge, {topicName}, runtime,
                                    config, fakeCache);
 
             std::vector<ui32> expectedNodeIds = {0, runtime->GetNodeId(0)};
@@ -447,7 +459,7 @@ namespace NKafka::NTests {
 
             auto fakeCache = runtime->Register(new TFakeDiscoveryCache(leResult, false));
             runtime->EnableScheduleForActor(fakeCache);
-            CreateMetarequestActor(edge, {NKikimr::JoinPath({"/Root/PQ/", topicName})}, runtime,
+            CreateMetarequestActor(edge, {topicName}, runtime,
                                    config, fakeCache);
 
             std::vector<ui32> expectedNodeIds = {NKafka::ProxyNodeId};
@@ -461,8 +473,7 @@ namespace NKafka::NTests {
             auto* runtime = server.GetRuntime();
             auto edge = runtime->AllocateEdgeActor();
 
-            auto path = NKikimr::JoinPath({"/Root/PQ/", topicName});
-            CreateMetarequestActor(edge, {path, path}, runtime, config);
+            CreateMetarequestActor(edge, {topicName, topicName}, runtime, config);
 
             CheckKafkaMetaResponse(runtime, kafkaPort, false, 2);
         }
@@ -485,7 +496,7 @@ namespace NKafka::NTests {
             context->ConnectionId = edge;
             context->DatabasePath = "/Root";
             context->ResourceDatabasePath = "/Root";
-            context->UserToken = new NACLib::TUserToken("root@builtin", {});
+            context->Token.UserToken = new NACLib::TUserToken("root@builtin", {});
 
             auto* actor = new NKafka::TKafkaFetchActor(context, 1, TMessagePtr<TFetchRequestData>(std::make_shared<TBuffer>(), request));
             TActorId actorId = runtime->Register(actor);
@@ -499,7 +510,7 @@ namespace NKafka::NTests {
             auto* runtime = server.GetRuntime();
             auto edge = runtime->AllocateEdgeActor();
 
-            CreateFetchActor(edge, {NKikimr::JoinPath({"/Root/PQ/", topicName})}, runtime, config);
+            CreateFetchActor(edge, {topicName}, runtime, config);
 
             TAutoPtr<IEventHandle> handle;
             auto* ev = runtime->GrabEdgeEvent<TEvKafka::TEvResponse>(handle);
@@ -518,7 +529,7 @@ namespace NKafka::NTests {
             auto* runtime = server.GetRuntime();
             auto edge = runtime->AllocateEdgeActor();
 
-            auto [actorId, actor] = CreateFetchActor(edge, {NKikimr::JoinPath({"/Root/PQ/", topicName})}, runtime, config);
+            auto [actorId, actor] = CreateFetchActor(edge, {topicName}, runtime, config);
             Sleep(TDuration::MilliSeconds(500)); // wait actor will be created
 
             // emulate timeout
@@ -544,14 +555,25 @@ namespace NKafka::NTests {
     }
 
     Y_UNIT_TEST_SUITE(RequestUtilityActors) {
+        Y_UNIT_TEST_TWIN(TopicPathsRespectRelativePathsFlag, enableRelativePaths) {
+            TActorSystemStub actorSystem;
+            actorSystem.AppData.FeatureFlags.SetEnableRelativePaths(enableRelativePaths);
+            UNIT_ASSERT_VALUES_EQUAL(NKafka::NormalizePath("/Root/db", "topic"), "/Root/db/topic");
+            UNIT_ASSERT_VALUES_EQUAL(NKafka::NormalizePath("/Root/db", "Root/db/topic"),
+                "/Root/db/Root/db/topic");
+            UNIT_ASSERT_VALUES_EQUAL(NKafka::NormalizePath("/Root/db", "/Root/other/topic"),
+                enableRelativePaths ? "/Root/other/topic" : "/Root/db/Root/other/topic");
+            UNIT_ASSERT_VALUES_EQUAL(NKafka::GetTopicNameWithoutDb("/Root/db", "/Root/other/topic"),
+                enableRelativePaths ? "/Root/other/topic" : "Root/other/topic");
+        }
+
         Y_UNIT_TEST(DescribeConfigs) {
             auto [server, kafkaPort, config, topicName] = SetupServer("topic1");
 
             auto* runtime = server.GetRuntime();
             auto edge = runtime->AllocateEdgeActor();
 
-            auto path = NKikimr::JoinPath({"/Root/PQ/", topicName});
-            auto actor = new TKafkaDescribeTopicActor(edge, nullptr, path, "/Root");
+            auto actor = new TKafkaDescribeTopicActor(edge, nullptr, topicName, "/Root");
             auto actorId = runtime->Register(actor);
             runtime->EnableScheduleForActor(actorId);
             auto ev = runtime->GrabEdgeEvent<TEvKafka::TEvTopicDescribeResponse>();
@@ -559,6 +581,84 @@ namespace NKafka::NTests {
             Cerr << "Response: " << ev->Response.DebugString() << Endl;
             UNIT_ASSERT(ev->Status == EKafkaErrors::NONE_ERROR);
             UNIT_ASSERT_VALUES_EQUAL(ev->Response.partitioning_settings().min_active_partitions(), 1);
+        }
+    }
+
+    Y_UNIT_TEST_SUITE(KafkaContextAuthz) {
+        Y_UNIT_TEST(CopyCtorPreservesAuthFields) {
+            NKikimrConfig::TKafkaProxyConfig config;
+            config.SetTokenRecheckIntervalMs(500);
+            TContext original(config);
+            original.DatabasePath = "/Root";
+            original.RequireAuthentication = true;
+            original.Token.Ticket = "ticket";
+            original.Token.AuthDatabasePath = "/Root";
+            original.Token.PeerName = "127.0.0.1";
+            original.Token.Status = ETokenCheckStatus::Invalid;
+            original.Token.UserToken = new NACLib::TUserToken("user@builtin", TVector<TString>{});
+            original.ReadSession.BalancingMode = EBalancingMode::Server;
+
+            TContext copy(original);
+            UNIT_ASSERT_VALUES_EQUAL(copy.DatabasePath, "/Root");
+            UNIT_ASSERT_VALUES_EQUAL(copy.RequireAuthentication, true);
+            UNIT_ASSERT_VALUES_EQUAL(copy.Token.Ticket, "ticket");
+            UNIT_ASSERT_VALUES_EQUAL(copy.Token.AuthDatabasePath, "/Root");
+            UNIT_ASSERT_VALUES_EQUAL(copy.Token.PeerName, "127.0.0.1");
+            UNIT_ASSERT_EQUAL(copy.Token.Status, ETokenCheckStatus::Invalid);
+            UNIT_ASSERT(copy.Token.UserToken);
+            UNIT_ASSERT_VALUES_EQUAL(copy.Token.UserToken->GetUserSID(), "user@builtin");
+            UNIT_ASSERT_EQUAL(copy.ReadSession.BalancingMode, EBalancingMode::Native);
+        }
+
+        Y_UNIT_TEST(TokenRecheckEnabledRequiresPositiveIntervalAndTicket) {
+            NKikimrConfig::TKafkaProxyConfig disabledConfig;
+            disabledConfig.SetTokenRecheckIntervalMs(0);
+            TContext disabled(disabledConfig);
+            disabled.Token.Ticket = "ticket";
+            UNIT_ASSERT(!disabled.TokenRecheckEnabled());
+
+            NKikimrConfig::TKafkaProxyConfig enabledConfig;
+            enabledConfig.SetTokenRecheckIntervalMs(500);
+            TContext noTicket(enabledConfig);
+            UNIT_ASSERT(!noTicket.TokenRecheckEnabled());
+
+            TContext enabled(enabledConfig);
+            enabled.Token.Ticket = "ticket";
+            UNIT_ASSERT(enabled.TokenRecheckEnabled());
+        }
+
+        Y_UNIT_TEST(TokenUnusableErrorMapsInvalidAndUnavailable) {
+            NKikimrConfig::TKafkaProxyConfig config;
+            TContext ctx(config);
+            UNIT_ASSERT(!ctx.Token.UnusableError().has_value());
+
+            ctx.Token.Status = ETokenCheckStatus::Invalid;
+            UNIT_ASSERT_EQUAL(*ctx.Token.UnusableError(), EKafkaErrors::TOPIC_AUTHORIZATION_FAILED);
+
+            ctx.Token.Status = ETokenCheckStatus::Unavailable;
+            UNIT_ASSERT_EQUAL(*ctx.Token.UnusableError(), EKafkaErrors::BROKER_NOT_AVAILABLE);
+        }
+
+        Y_UNIT_TEST(GetUserSerializedTokenFallsBackToSerializeAsString) {
+            NKikimrConfig::TKafkaProxyConfig config;
+            auto ctx = std::make_shared<TContext>(config);
+            UNIT_ASSERT_VALUES_EQUAL(GetUserSerializedToken(ctx), "");
+
+            ctx->Token.UserToken = new NACLib::TUserToken("user@builtin", TVector<TString>{});
+            UNIT_ASSERT(ctx->Token.UserToken->GetSerializedToken().empty());
+            const TString serialized = GetUserSerializedToken(ctx);
+            UNIT_ASSERT(!serialized.empty());
+            UNIT_ASSERT_VALUES_EQUAL(serialized, ctx->Token.UserToken->SerializeAsString());
+        }
+
+        Y_UNIT_TEST(RememberTopicAclOkIsNotCopied) {
+            NKikimrConfig::TKafkaProxyConfig config;
+            TContext original(config);
+            original.RememberTopicAclOk("/Root/topic");
+            UNIT_ASSERT(original.HadTopicAclOk("/Root/topic"));
+
+            TContext copy(original);
+            UNIT_ASSERT(!copy.HadTopicAclOk("/Root/topic"));
         }
     }
 }

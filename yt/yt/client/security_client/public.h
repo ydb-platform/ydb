@@ -23,7 +23,6 @@ extern const NYPath::TYPath RootAccountCypressPath;
 extern const std::string TmpAccountName;
 extern const std::string SysAccountName;
 extern const std::string IntermediateAccountName;
-extern const std::string ChunkWiseAccountingMigrationAccountName;
 extern const std::string SequoiaAccountName;
 
 using NRpc::RootUserName;
@@ -53,7 +52,7 @@ extern const std::string AdminsGroupName;
 extern const std::string ReplicatorUserName;
 extern const std::string OwnerUserName;
 
-using TSecurityTag = TString;
+using TSecurityTag = std::string;
 constexpr int MaxSecurityTagLength = 128;
 
 DEFINE_ENUM(ESecurityAction,

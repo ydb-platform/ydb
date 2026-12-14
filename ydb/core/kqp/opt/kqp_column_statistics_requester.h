@@ -10,6 +10,8 @@
 
 namespace NKikimr::NKqp {
 
+class TCompileTrace;
+
 using namespace NYql;
 using namespace NYql::NNodes;
 
@@ -27,7 +29,8 @@ public:
         TKikimrTablesData& tables,
         const TString& cluster,
         const TString& database,
-        TActorSystem* actorSystem
+        TActorSystem* actorSystem,
+        std::function<TCompileTrace*()> getTrace = {}
     )
         : Config(config)
         , TypesCtx(typesCtx)
@@ -35,6 +38,7 @@ public:
         , Cluster(cluster)
         , Database(database)
         , ActorSystem(actorSystem)
+        , GetTrace(std::move(getTrace))
     {}
 
     // Main method of the transformer
@@ -61,7 +65,10 @@ private:
 
 private:
     TMaybe<std::pair<TString, TString>> GetTableAndColumnNames(const TCoMember& member);
-
+    TVector<std::pair<TString, TString>> GetEquiJoinConditions(const TCoEquiJoin& equiJoin);
+    void GetEquiJoinConditions(const TCoEquiJoinTuple& joinTuple, 
+        THashMap<TString, TExprNode::TPtr> & joinArgMap,
+        TVector<std::pair<TString, TString>> & result);
 private:
     THashMap<TExprNode::TPtr, TExprNode::TPtr> KqpTableByExprNode;
     THashMap<TString, THashSet<TString>> CMColumnsByTableName;
@@ -69,7 +76,7 @@ private:
 
     //////////////////////////////////////////////////////////////
     /* for waiting response with column statistics */
-    std::optional<TColumnStatisticsResponse> ColumnStatisticsResponse;
+    std::shared_ptr<TColumnStatisticsSharedState> SharedState;
     NThreading::TFuture<void> AsyncReadiness;
 
     //////////////////////////////////////////////////////////////
@@ -80,6 +87,7 @@ private:
     const TString Cluster;
     const TString Database;
     TActorSystem* ActorSystem;
+    std::function<TCompileTrace*()> GetTrace;
 };
 
 TAutoPtr<IGraphTransformer> CreateKqpColumnStatisticsRequester(
@@ -88,7 +96,8 @@ TAutoPtr<IGraphTransformer> CreateKqpColumnStatisticsRequester(
     TKikimrTablesData& tables,
     const TString& cluster,
     const TString& database,
-    TActorSystem* actorSystem
+    TActorSystem* actorSystem,
+    std::function<TCompileTrace*()> getTrace = {}
 );
 
 } // end of NKikimr::NKqp namespace

@@ -6,11 +6,13 @@
 #include <ydb/core/formats/arrow/arrow_batch_builder.h>
 #include <ydb/core/kqp/common/result_set_format/kqp_result_set_builders.h>
 #include <ydb/core/kqp/common/kqp_row_builder.h>
-#include <ydb/core/kqp/common/kqp_types.h>
+#include <ydb/core/scheme/mkql/type_info.h>
 
 #include <ydb/library/mkql_proto/mkql_proto.h>
 #include <ydb/library/yql/dq/runtime/dq_transport.h>
 #include <yql/essentials/core/yql_type_annotation.h>
+#include <yql/essentials/minikql/runtime_settings/runtime_settings.h>
+#include <yql/essentials/minikql/mkql_node.h>
 #include <yql/essentials/minikql/mkql_string_util.h>
 #include <yql/essentials/public/udf/udf_data_type.h>
 #include <yql/essentials/utils/yql_panic.h>
@@ -19,11 +21,28 @@
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
 
+#include <library/cpp/protobuf/util/walk.h>
+
 namespace NKikimr::NKqp {
 
 using namespace NKikimr::NMiniKQL;
 using namespace NYql;
 using namespace NYql::NUdf;
+
+void TQueryData::ValidateNoPgParameters(const NProtoBuf::Map<TBasicString<char>, Ydb::TypedValue>& params) {
+    for (const auto& [name, param] : params) {
+        if (param.type().has_type_id()) {
+            continue;
+        }
+        NProtoBuf::WalkReflection(param.type(), [&name](const NProtoBuf::Message& message, const NProtoBuf::FieldDescriptor* field) {
+            Y_ENSURE(field->containing_type() != Ydb::Type::descriptor() ||
+                field->number() != Ydb::Type::kPgTypeFieldNumber ||
+                !message.GetReflection()->HasField(message, field),
+                "PostgreSQL compatibility is disabled: parameter " << name << " has a PostgreSQL type");
+            return true;
+        });
+    }
+}
 
 TTypedUnboxedValue TKqpExecuterTxResult::GetUV(
     const NKikimr::NMiniKQL::TTypeEnvironment& typeEnv,
@@ -95,7 +114,7 @@ void TKqpExecuterTxResult::FillYdb(Ydb::ResultSet* ydbResult, const NFormats::TF
 
 TTxAllocatorState::TTxAllocatorState(const IFunctionRegistry* functionRegistry,
     TIntrusivePtr<ITimeProvider> timeProvider, TIntrusivePtr<IRandomProvider> randomProvider)
-    : Alloc(std::make_shared<NKikimr::NMiniKQL::TScopedAlloc>(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), functionRegistry->SupportsSizedAllocators()))
+    : Alloc(std::make_shared<NKikimr::NMiniKQL::TScopedAlloc>(__LOCATION__))
     , TypeEnv(*Alloc)
     , MemInfo("TQueryData")
     , HolderFactory(Alloc->Ref(), MemInfo, functionRegistry)
@@ -209,6 +228,8 @@ NKikimrMiniKQL::TResult* TQueryData::GetMkqlTxResult(const NKqpProto::TKqpPhyRes
 bool TQueryData::HasTrailingTxResult(const NKqpProto::TKqpPhyResultBinding& rb) {
     auto txIndex = rb.GetTxResultBinding().GetTxIndex();
     auto resultIndex = rb.GetTxResultBinding().GetResultIndex();
+
+    YQL_ENSURE(HasResult(txIndex, resultIndex));
     return TxResults[txIndex][resultIndex].HasTrailingResults();
 }
 
@@ -260,8 +281,15 @@ void TQueryData::ValidateParameter(const TString& name, const NKikimrMiniKQL::TT
     }
 
     if (!parameterType->IsSameType(*pType)) {
-        ythrow yexception() << "Parameter " << name
-            << " type mismatch, expected: " << *pType << ", actual: " << *parameterType;
+        TString incompatibility;
+        if (GetFirstTypeIncompatibility(pType, parameterType, "root", incompatibility) && incompatibility) {
+            // shorter message with the first actual incompatibility reported
+            ythrow yexception() << "Parameter " << name << " type mismatch: " << incompatibility;
+        } else {
+            // fallback to old option
+            ythrow yexception() << "Parameter " << name
+                << " type mismatch, expected: " << *pType << ", actual: " << *parameterType;
+        }
     }
 }
 
@@ -336,6 +364,36 @@ TQueryData::TTypedUnboxedValue* TQueryData::GetParameterUnboxedValuePtr(const TS
     return &it->second;
 }
 
+bool TQueryData::TryGetParameterAsString(const TString& name, TString& outValue, TString& outError) const {
+    auto it = UnboxedData.find(name);
+    if (it == UnboxedData.end()) {
+        outError = TStringBuilder() << "Parameter " << name << " is required";
+        return false;
+    }
+    TType* type = it->second.first;
+    // remove all optionals
+    NUdf::TUnboxedValue unboxedValue = it->second.second;
+    while (type->IsOptional()) {
+        type = static_cast<const TOptionalType*>(type)->GetItemType();
+        if (!unboxedValue.HasValue()) {
+            outError = TStringBuilder() << "Parameter " << name << " must not be NULL";
+            return false;
+        }
+        unboxedValue = unboxedValue.GetOptionalValue();
+    }
+
+    if (!type->IsData()) {
+        outError = TStringBuilder() << "Parameter " << name << " must be String or Utf8";
+        return false;
+    }
+    const auto schemeType = static_cast<const TDataType*>(type)->GetSchemeType();
+    if (schemeType != NUdf::TDataType<NUdf::TUtf8>::Id && schemeType != NUdf::TDataType<char*>::Id) {
+        outError = TStringBuilder() << "Parameter " << name << " must be String or Utf8";
+        return false;
+    }
+    outValue = TString(unboxedValue.AsStringRef());
+    return true;
+}
 
 const Ydb::TypedValue* TQueryData::GetParameterTypedValue(const TString& name) {
     if (UnboxedData.find(name) == UnboxedData.end())
@@ -438,7 +496,7 @@ NDqProto::TData TQueryData::GetShardParam(ui64 shardId, const TString& name) {
     }
 
     auto guard = TypeEnv().BindAllocator();
-    NDq::TDqDataSerializer dataSerializer{AllocState->TypeEnv, AllocState->HolderFactory, NDqProto::EDataTransportVersion::DATA_TRANSPORT_UV_PICKLE_1_0, EValuePackerVersion::V0};
+    NDq::TDqDataSerializer dataSerializer{AllocState->TypeEnv, AllocState->HolderFactory, NDqProto::EDataTransportVersion::DATA_TRANSPORT_UV_PICKLE_1_0, EValuePackerVersion::V0, DefaultDatumValidationMode};
     NDq::TDqSerializedBatch batch = dataSerializer.Serialize(it->second.Values.begin(), it->second.Values.end(), it->second.ItemType);
     YQL_ENSURE(!batch.IsOOB());
     return batch.Proto;

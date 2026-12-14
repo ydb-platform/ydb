@@ -23,9 +23,14 @@
 Команда / подкоманда | Краткое описание
 --- | ---
 admin cluster bootstrap | Инициализация подготовленного [кластера](../../../concepts/glossary.md#cluster)
+[admin cluster bridge convert](../commands/bridge/convert.md) | Преобразование обычного [кластера](../../../concepts/glossary.md#cluster) в [bridge](../../../concepts/bridge.md) с одним pile
+[admin cluster bridge destroy-pile](../commands/bridge/destroy-pile.md) | Удаление хранилища и данных отключённого [pile](../../../concepts/glossary.md#pile)
 [admin cluster bridge failover](../commands/bridge/failover.md) | Аварийное переключение при недоступности [pile](../../../concepts/glossary.md#pile)
+[admin cluster bridge join-pile (rejoin)](../commands/bridge/rejoin.md) | Подключение подготовленного [pile](../../../concepts/glossary.md#pile) или возврат после обслуживания
 [admin cluster bridge list](../commands/bridge/list.md) | Список состояния каждого [pile](../../../concepts/glossary.md#pile) в [режиме bridge](../../../concepts/bridge.md)
-[admin cluster bridge rejoin](../commands/bridge/rejoin.md) | Возвращение [pile](../../../concepts/glossary.md#pile) в [кластер](../../../concepts/glossary.md#cluster) после обслуживания или восстановления
+[admin cluster bridge provision-pile](../commands/bridge/provision-pile.md) | Подготовка хранилища нового [pile](../../../concepts/glossary.md#pile)
+[admin cluster bridge rollback](../commands/bridge/rollback.md) | Возврат преобразованного [кластера](../../../concepts/glossary.md#cluster) из режима bridge в обычный режим
+[admin cluster bridge set-database-mode](../commands/bridge/set-database-mode.md) | Переключение [базы данных](../../../concepts/glossary.md#database) между режимом bridge и обычным хранилищем
 [admin cluster bridge switchover](../commands/bridge/switchover.md) | Плановая смена `PRIMARY` [pile](../../../concepts/glossary.md#pile)
 [admin cluster bridge takedown](../commands/bridge/takedown.md) | Вывод [pile](../../../concepts/glossary.md#pile) из [кластера](../../../concepts/glossary.md#cluster) для обслуживания
 [admin cluster config fetch](../commands/configuration/cluster/fetch.md) | Получение текущей динамической конфигурации [кластера](../../../concepts/glossary.md#cluster)
@@ -99,9 +104,6 @@ debug ping | Проверка доступности {{ ydb-short-name }}
 [tools copy](../tools-copy.md) | Копирование [таблиц](../../../concepts/glossary.md#table)
 [tools dump](../export-import/tools-dump.md#schema-objects) | Выгрузка отдельных схемных объектов в файловую систему
 [tools infer csv](../tools-infer.md) | Генерация текста запроса `CREATE TABLE SQL` из CSV файла
-{% if ydb-cli == "ydb" %}
-[tools pg-convert](../../../postgresql/import.md#pg-convert) | Конвертация дампа PostgreSQL, полученного утилитой pg_dump, в формат, понятный YDB
-{% endif %}
 [tools rename](../commands/tools/rename.md) | Переименование строковых [таблиц](../../../concepts/glossary.md#row-oriented-table)
 [tools restore](../export-import/tools-restore.md#schema-objects) | Восстановление отдельных схемных объектов из файловой системы
 [topic create](../topic-create.md) | Создание [топика](../../../concepts/glossary.md#topic)
@@ -130,14 +132,14 @@ topic consumer describe | Описание [читателя](../../../concepts/
 [workload kv clean](../workload-kv.md#clean) | Удаление [таблиц](../../../concepts/glossary.md#table), созданных на этапе инициализации `Key-Value` нагрузки
 workload log init | Создание и инициализация [таблиц](../../../concepts/glossary.md#table) для `Log` нагрузки
 workload log import generator | Генератор случайных данных в `Log` нагрузке
-workload log run bulk_upsert | Массовая вставка случайных строк в [таблицу](../../../concepts/glossary.md#table) около текущего времени в `Log` нагрузке
+workload log run bulk-upsert | Массовая вставка случайных строк в [таблицу](../../../concepts/glossary.md#table) около текущего времени в `Log` нагрузке
 workload log run delete | Удаление случайных строк из [таблицы](../../../concepts/glossary.md#table) около текущего времени в `Log` нагрузке
 workload log run insert | Вставка случайных строк в [таблицу](../../../concepts/glossary.md#table) около текущего времени в `Log` нагрузке с помощью команды `INSERT`
 workload log run upsert | Вставка случайных строк в [таблицу](../../../concepts/glossary.md#table) около текущего времени в `Log` нагрузке с помощью команды `UPSERT`
 workload log run select | Выполнение набора аналитических запросов для анализа логов: подсчет записей, агрегация по уровням, сервисам и компонентам, анализ метаданных и временные диапазоны в `Log` нагрузке
 workload log clean | Удаление [таблиц](../../../concepts/glossary.md#table), созданных на этапе инициализации `Log` нагрузки
 workload mixed init | Создание и инициализация [таблиц](../../../concepts/glossary.md#table) для `Mixed` нагрузки
-workload mixed run bulk_upsert | Массовая вставка случайных строк в [таблицу](../../../concepts/glossary.md#table) около текущего времени с помощью команды `BULK_UPSERT` в `Mixed` нагрузке
+workload mixed run bulk-upsert | Массовая вставка случайных строк в [таблицу](../../../concepts/glossary.md#table) около текущего времени с помощью команды `BULK_UPSERT` в `Mixed` нагрузке
 workload mixed run insert | Вставка случайных строк в [таблицу](../../../concepts/glossary.md#table) около текущего времени с помощью команды `INSERT` в `Mixed` нагрузке
 workload mixed run upsert | Обновление случайных строк в [таблице](../../../concepts/glossary.md#table) около текущего времени с помощью команды `UPSERT` в `Mixed` нагрузке
 workload mixed run select | Выборка случайных строк из [таблицы](../../../concepts/glossary.md#table) в `Mixed` нагрузке
@@ -152,7 +154,7 @@ workload mixed clean | Удаление [таблиц](../../../concepts/glossar
 [workload stock run put-same-order](../commands/workload/stock.md#submit-same-order) | Отправка заказов с одинаковыми продуктами в `Stock` нагрузке
 [workload stock run rand-user-hist](../commands/workload/stock.md#get-random-customer-history) | Выборка заказов случайного клиента в `Stock` нагрузке
 [workload stock run user-hist](../commands/workload/stock.md#get-customer-history) | Выборка заказов 10000-го клиента в `Stock` нагрузке
-[workload stock clean](../commands/workload/stock.md#clean) | Удаление [таблиц](../../../concepts/glossary.md#table), созданных на этапе инициализации `Stock` нагрузки
+workload stock clean | Удаление [таблиц](../../../concepts/glossary.md#table), созданных на этапе инициализации `Stock` нагрузки
 [workload topic init](../workload-topic.md#init) | Создание и инициализация [топика](../../../concepts/glossary.md#topic) для `Topic` нагрузки
 [workload topic run full](../workload-topic.md#run-full) | Выполнение полной нагрузки на [топик](../../../concepts/glossary.md#topic) с одновременным чтением и записью сообщений в `Topic` нагрузке
 [workload topic run read](../workload-topic.md#run-read) | Выполнение нагрузки на чтение сообщений из [топика](../../../concepts/glossary.md#topic) в `Topic` нагрузке
@@ -178,4 +180,11 @@ workload vector init | Создание и инициализация [табл�
 workload vector run select | Получение топ-K векторов в `Vector` нагрузке
 workload vector run upsert | Upsert векторных строк в [таблицу](../../../concepts/glossary.md#table) в `Vector` нагрузке
 workload vector clean | Удаление [таблиц](../../../concepts/glossary.md#table), созданных на этапе инициализации `Vector` нагрузки
+[workload fulltext init](../workload-fulltext.md#init) | Создание и инициализация [таблиц](../../../concepts/glossary.md#table) для `Fulltext` нагрузки
+[workload fulltext import files](../workload-fulltext.md#load-files) | Импорт полнотекстовых данных из файлов в `Fulltext` нагрузке
+[workload fulltext import generator](../workload-fulltext.md#load-generator) | Генерация синтетических текстовых данных с помощью модели цепи Маркова в `Fulltext` нагрузке
+[workload fulltext run select](../workload-fulltext.md#run-select) | Выполнение полнотекстовых поисковых запросов в `Fulltext` нагрузке
+[workload fulltext run upsert](../workload-fulltext.md#run-upsert) | Вставка или обновление документов в [таблице](../../../concepts/glossary.md#table) в `Fulltext` нагрузке
+[workload fulltext clean](../workload-fulltext.md#cleanup) | Удаление [таблиц](../../../concepts/glossary.md#table), созданных на этапе инициализации `Fulltext` нагрузки
+[workload fulltext model](../workload-fulltext.md#model) | Построение модели цепи Маркова из текстового датасета для `Fulltext` нагрузки
 [yql](../yql.md) | Выполнение YQL-скрипта с поддержкой стриминга (команда устарела, используйте [`ydb sql`](../sql.md))

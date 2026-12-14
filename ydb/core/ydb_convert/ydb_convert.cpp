@@ -42,6 +42,23 @@ namespace {
         return true;
     }
 
+    void FillPermission(const NACLibProto::TACE& ace, Ydb::Scheme::Permissions* permission) {
+        permission->set_subject(ace.GetSID());
+        for (const auto& name : ConvertACLMaskToYdbPermissionNames(ace.GetAccessRight())) {
+            permission->add_permission_names(name);
+        }
+    }
+
+    void FillPermissionsField(
+        const NACLib::TACL& acl,
+        google::protobuf::RepeatedPtrField<Ydb::Scheme::Permissions>* permissions
+    ) {
+        Y_ENSURE(permissions);
+        for (const auto& ace : acl.GetACE()) {
+            FillPermission(ace, permissions->Add());
+        }
+    }
+
 } // anonymous namespace
 
 template<typename TOut>
@@ -814,18 +831,36 @@ void ConvertYdbValueToMiniKQLValue(const Ydb::Type& inputType,
     }
 }
 
-void ConvertAclToYdb(const TString& owner, const TString& acl, bool isContainer,
-    google::protobuf::RepeatedPtrField<Ydb::Scheme::Permissions>* permissions) {
-    const auto& securityObject = TSecurityObject(owner, acl, isContainer);
-    for (const auto& ace : securityObject.GetACL().GetACE()) {
-        auto entry = permissions->Add();
-        entry->set_subject(ace.GetSID());
-        auto str = ConvertACLMaskToYdbPermissionNames(ace.GetAccessRight());
-        for (auto n : str) {
-            entry->add_permission_names(n);
+void FillPermissionsFromAcl(
+    const NKikimrSchemeOp::TDirEntry& from,
+    const bool withEffectiveAcl,
+    Ydb::Scheme::Entry* to
+) {
+    Y_ENSURE(to);
+    const NACLib::TACL acl(from.GetACL());
+    FillPermissionsField(acl, to->mutable_permissions());
+    to->set_interrupt_permission_inheritance(acl.GetInterruptInheritance());
+
+    if (withEffectiveAcl) {
+        FillPermissionsField(NACLib::TACL(from.GetEffectiveACL()), to->mutable_effective_permissions());
+    }
+}
+
+void FillPermissionsFromAcl(
+    const NKikimrSchemeOp::TDirEntry& from,
+    const bool withEffectiveAcl,
+    Ydb::Scheme::ModifyPermissionsRequest* to
+) {
+    Y_ENSURE(!withEffectiveAcl);
+    const NACLib::TACL acl(from.GetACL());
+    for (const auto& ace : acl.GetACE()) {
+        if (ace.GetAccessType() == static_cast<ui32>(NACLib::EAccessType::Allow)) {
+            FillPermission(ace, to->add_actions()->mutable_grant());
         }
     }
-
+    if (acl.GetInterruptInheritance()) {
+        to->set_interrupt_inheritance(true);
+    }
 }
 
 using namespace NACLib;
@@ -879,7 +914,7 @@ const TString& GetAclName(const TString& name) {
 } // namespace
 
 const THashMap<TString, TACLAttrs> AccessMap_  = {
-    { YDB_DATABASE_CONNECT, TACLAttrs(EAccessRights::ConnectDatabase, EInheritanceType::InheritNone) },
+    { YDB_DATABASE_CONNECT, TACLAttrs(EAccessRights::ConnectDatabase) },
     { YDB_TABLES_MODIFY, TACLAttrs(EAccessRights(UpdateRow | EraseRow)) },
     { YDB_TABLES_READ, TACLAttrs(EAccessRights::SelectRow | EAccessRights::ReadAttributes) },
     { YDB_GENERIC_LIST, EAccessRights::GenericList},
@@ -938,6 +973,19 @@ TACLAttrs ConvertYdbPermissionNameToACLAttrs(const TString& name) {
             << "Unknown permission name: " << name;
     }
     return it->second;
+}
+
+// TODO: Remove this workaround after revisiting revoke semantics.
+// SQL/Scheme do not expose inheritance; matching it can leave older grants untouched.
+// Consider removing Allow ACEs by subject and exact mask, regardless of inheritance.
+// Decide whether Viewer follows this rule or retains explicit inheritance matching.
+void RevokeYdbPermission(const TString& name, const TString& sid, NACLib::TDiffACL& acl) {
+    const auto attrs = ConvertYdbPermissionNameToACLAttrs(name);
+    acl.RemoveAccess(NACLib::EAccessType::Allow, attrs.AccessMask, sid, attrs.InheritanceType);
+    if (attrs.AccessMask == NACLib::EAccessRights::ConnectDatabase) {
+        // CONNECT grants created before inheritance support must also be revoked.
+        acl.RemoveAccess(NACLib::EAccessType::Allow, attrs.AccessMask, sid, NACLib::EInheritanceType::InheritNone);
+    }
 }
 
 TVector<TString> ConvertACLMaskToYdbPermissionNames(ui32 mask) {
@@ -1010,9 +1058,7 @@ void ConvertDirectoryEntry(const NKikimrSchemeOp::TDirEntry& from, Ydb::Scheme::
     timestamp.set_tx_id(from.GetCreateTxId());
 
     if (processAcl) {
-        const bool isDir = from.GetPathType() == NKikimrSchemeOp::EPathTypeDir;
-        ConvertAclToYdb(from.GetOwner(), from.GetEffectiveACL(), isDir, to->mutable_effective_permissions());
-        ConvertAclToYdb(from.GetOwner(), from.GetACL(), isDir, to->mutable_permissions());
+        FillPermissionsFromAcl(from, /* withEffectiveAcl */ true, to);
     }
 }
 
@@ -1036,6 +1082,11 @@ void ConvertDirectoryEntry(const NKikimrSchemeOp::TPathDescription& from, Ydb::S
 
     default:
         break;
+    }
+
+    // Only the serving SchemeShard's root (local path id 1): older SchemeShards fill the counter on every path.
+    if (from.GetSelf().GetPathId() == 1 && from.GetDomainDescription().HasDatabaseSchemaVersion()) {
+        to->set_version(from.GetDomainDescription().GetDatabaseSchemaVersion());
     }
 }
 
@@ -1238,7 +1289,8 @@ bool CellFromProtoVal(const NScheme::TTypeInfo& type, i32 typmod, const Ydb::Val
     EXTRACT_VAL(Interval64, int64, i64);
     case NScheme::NTypeIds::Json :
     case NScheme::NTypeIds::Utf8 : {
-            TString v = val.Gettext_value();
+            // the cell must point into the proto value, not into a local copy of it
+            const TString& v = val.Gettext_value();
             c = TCell(v.data(), v.size());
             break;
         }
@@ -1264,7 +1316,7 @@ bool CellFromProtoVal(const NScheme::TTypeInfo& type, i32 typmod, const Ydb::Val
         break;
     }
     case NScheme::NTypeIds::Yson : {
-            TString v = val.Getbytes_value();
+            const TString& v = val.Getbytes_value();
             c = TCell(v.data(), v.size());
             break;
         }
@@ -1471,6 +1523,9 @@ bool FillACL(NKikimrSchemeOp::TModifyScheme& out,
 
     NACLib::TDiffACL diffACL;
     diffACL.ClearAccess();
+    // A present input describes the complete ACL state. Treat an omitted field as
+    // false and apply it explicitly.
+    diffACL.SetInterruptInheritance(in->interrupt_inheritance());
     for (const auto& action : in->actions()) {
         if (action.has_grant() && !FillAllowPermissions(diffACL, action.grant(), error)) {
             return false;
@@ -1502,6 +1557,16 @@ void FillOwner(NKikimrScheme::TEvModifySchemeTransaction& out,
         errStr = descr; \
         return false; \
     }
+
+bool TupleContainsPgType(const Ydb::Type& type) {
+    for (const auto& element : type.tuple_type().elements()) {
+        const auto& item = element.has_optional_type() ? element.optional_type().item() : element;
+        if (item.has_pg_type()) {
+            return true;
+        }
+    }
+    return false;
+}
 
 // NOTE: TCell's can reference memory from tupleValue
 bool CellsFromTuple(const Ydb::Type* tupleType,

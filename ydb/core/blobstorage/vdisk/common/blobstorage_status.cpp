@@ -22,6 +22,7 @@ namespace NKikimr {
         const TActorId NotifyId;
         const TInstant Now;
         const bool ReplDone;
+        const bool DurabilityReplDone;
         const bool IsReadOnly;
         unsigned Counter;
         std::unique_ptr<TEvBlobStorage::TEvVStatusResult> Result;
@@ -35,8 +36,7 @@ namespace NKikimr {
                 Result = std::make_unique<TEvBlobStorage::TEvVStatusResult>(NKikimrProto::RACE, SelfVDiskId, false,
                     false, false, IncarnationGuid);
                 SetRacingGroupInfo(record, Result->Record, GroupInfo);
-                LOG_DEBUG(ctx, BS_VDISK_OTHER, VDISKP(VCtx->VDiskLogPrefix, "TEvVStatusResult Request# {%s} Response# {%s}",
-                    SingleLineProto(record).data(), SingleLineProto(Result->Record).data()));
+                YDB_LOG_DEBUG_CTX_COMP(ctx, BS_VDISK_OTHER, VDISKP(VCtx->VDiskLogPrefix, "TEvVStatusResult Request# {%s} Response# {%s}", SingleLineProto(record).data(), SingleLineProto(Result->Record).data()));
                 SendVDiskResponse(ctx, Ev->Sender, Result.release(), Ev->Cookie, Ev->GetChannel(), VCtx, {});
                 Die(ctx);
                 return;
@@ -44,6 +44,7 @@ namespace NKikimr {
 
             Result = std::make_unique<TEvBlobStorage::TEvVStatusResult>(
                 NKikimrProto::OK, SelfVDiskId, true, ReplDone, IsReadOnly, IncarnationGuid);
+            Result->Record.SetDurabilityReplicated(DurabilityReplDone);
 
             const auto& oos = VCtx->GetOutOfSpaceState();
             Result->Record.SetStatusFlags(oos.GetGlobalStatusFlags().Flags);
@@ -71,8 +72,7 @@ namespace NKikimr {
 
             if (Counter == 0) {
                 ctx.Send(NotifyId, new TEvents::TEvGone());
-                LOG_DEBUG(ctx, BS_VDISK_GET,
-                    VDISKP(VCtx->VDiskLogPrefix, "TEvVStatusResult"));
+                YDB_LOG_DEBUG_CTX_COMP(ctx, BS_VDISK_GET, VDISKP(VCtx->VDiskLogPrefix, "TEvVStatusResult"));
                 SendVDiskResponse(ctx, Ev->Sender, Result.release(), Ev->Cookie, Ev->GetChannel(), VCtx, {});
                 Die(ctx);
             }
@@ -106,6 +106,7 @@ namespace NKikimr {
                 const TActorId &notifyId,
                 const TInstant &now,
                 bool replDone,
+                bool durabilityReplDone,
                 bool isReadOnly)
             : TActorBootstrapped<TStatusRequestHandler>()
             , VCtx(vctx)
@@ -120,6 +121,7 @@ namespace NKikimr {
             , NotifyId(notifyId)
             , Now(now)
             , ReplDone(replDone)
+            , DurabilityReplDone(durabilityReplDone)
             , IsReadOnly(isReadOnly)
             , Counter(0)
         {}
@@ -138,9 +140,10 @@ namespace NKikimr {
             const TActorId &notifyId,
             const TInstant &now,
             bool replDone,
+            bool durabilityReplDone,
             bool isReadOnly) {
         return new TStatusRequestHandler(vctx, skeletonId, syncerId, syncLogId, ifaceMonGroup, selfVDiskId,
-            incarnationGuid, groupInfo, ev, notifyId, now, replDone, isReadOnly);
+            incarnationGuid, groupInfo, ev, notifyId, now, replDone, durabilityReplDone, isReadOnly);
     }
 
 } // NKikimr

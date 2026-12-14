@@ -8,6 +8,9 @@
 #include <ydb/core/tx/columnshard/engines/scheme/index_info.h>
 #include <ydb/core/tx/columnshard/engines/storage/chunks/data.h>
 
+#include <util/generic/algorithm.h>
+#include <util/generic/size_literals.h>
+
 namespace NKikimr::NOlap {
 
 ui64 TPortionInfo::GetColumnRawBytes() const {
@@ -16,6 +19,40 @@ ui64 TPortionInfo::GetColumnRawBytes() const {
 
 ui64 TPortionInfo::GetColumnBlobBytes() const {
     return GetMeta().GetColumnBlobBytes();
+}
+
+bool TPortionInfo::HasBlobsInBlobStorage(const TIndexInfo& indexInfo) const {
+    using NBlobOperations::TGlobal;
+    if (IsDefaultTier(TGlobal::DefaultStorageId)) {
+        return true;
+    }
+    if (const auto& bsIndexBlobBytes = Meta.GetBsIndexBlobBytes(); bsIndexBlobBytes.has_value()) {
+        return *bsIndexBlobBytes != 0;
+    }
+    return AnyOf(indexInfo.GetEntityIds(), [&](const auto entityId) {
+        return GetEntityStorageId(entityId, indexInfo) == TGlobal::DefaultStorageId;
+    });
+}
+
+ui64 TPortionInfo::GetSmallBlobBytesInBlobStorage(const ui64 smallBlobThresholdBytes) const {
+    const TString& defaultStorageId = NBlobOperations::TGlobal::DefaultStorageId;
+
+    const ui64 columnBsBytes = IsDefaultTier(defaultStorageId) ? GetColumnBlobBytes() : 0;
+
+    ui64 indexBsBytes;
+    if (const auto& bsBytes = GetMeta().GetBsIndexBlobBytes(); bsBytes.has_value()) {
+        indexBsBytes = bsBytes.value();
+    } else {
+        // At the moment of introducing BsIndexBlobBytes, for all existing ydb installations, indices lived TOGETHER
+        // with the columns. So, if columns are in blob storage, all the indices are there too.
+        indexBsBytes = columnBsBytes ? GetIndexBlobBytes() : 0;
+    }
+
+    // The splitter guarantees that there can be only one small blob in blob storage for a portion.
+    // If both columns and indices are in blob storage, and their total size is less than the threshold,
+    // then they are packed into a single blob.
+    const ui64 totalBsBytes = columnBsBytes + indexBsBytes;
+    return totalBsBytes <= smallBlobThresholdBytes ? totalBsBytes : 0;
 }
 
 TString TPortionInfo::DebugString(const bool withDetails) const {
@@ -84,10 +121,20 @@ TConclusionStatus TPortionInfo::DeserializeFromProto(const NKikimrColumnShardDat
 }
 
 ISnapshotSchema::TPtr TPortionInfo::GetSchema(const TVersionedIndex& index) const {
-    AFL_VERIFY(SchemaVersion);
+    YDB_LOG_VERIFY(SchemaVersion);
     auto schema = index.GetSchemaVerified(SchemaVersion);
-    AFL_VERIFY(!!schema)("details", TStringBuilder() << "cannot find schema for version " << SchemaVersion);
+    YDB_LOG_VERIFY(!!schema,
+        {"details", TStringBuilder() << "cannot find schema for version " << SchemaVersion});
     return schema;
+}
+
+bool TPortionInfo::NeedSchemeActualization(const TVersionedIndex& index) const {
+    const auto& threshold = index.GetSchemeActualizationThreshold();
+    return threshold && GetSchemaVersionVerified() < *threshold;
+}
+
+ISnapshotSchema::TPtr TPortionInfo::GetRewriteSchema(const TVersionedIndex& index) const {
+    return NeedSchemeActualization(index) ? index.GetLastSchema() : GetSchema(index);
 }
 
 bool TPortionInfo::NeedShardingFilter(const TGranuleShardingInfo& shardingInfo) const {

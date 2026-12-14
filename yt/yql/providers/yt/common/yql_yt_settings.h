@@ -1,5 +1,6 @@
 #pragma once
 
+#include <yql/essentials/core/yql_type_annotation.h>
 #include <yql/essentials/providers/common/config/yql_dispatch.h>
 #include <yql/essentials/providers/common/config/yql_setting.h>
 #include <yql/essentials/ast/yql_expr.h>
@@ -30,6 +31,11 @@ enum class EQueryCacheMode {
 
 enum class EReleaseTempDataMode {
     Never       /* "never" */,
+    Immediate   /* "immediate" */,
+    Finish      /* "finish" */,
+};
+
+enum class EReleaseSnapshotLocksMode {
     Immediate   /* "immediate" */,
     Finish      /* "finish" */,
 };
@@ -88,6 +94,18 @@ enum class EConvertDynamicTablesToStatic {
     All             /* "all" */,
 };
 
+enum class EFuseMapToMapReduceMode {
+    Disable  /* "disable" */,
+    Normal   /* "normal" */,
+    Late     /* "late" */,
+};
+
+enum class ETmpSecurityMode {
+    Disable  /* "disable" */,
+    Auto     /* "auto" */,
+    Force    /* "force" */,
+};
+
 struct TYtSettings {
 private:
     static constexpr NCommon::EConfSettingType Static = NCommon::EConfSettingType::Static;
@@ -118,6 +136,13 @@ public:
     NCommon::TConfSetting<TString, StaticPerCluster> _QueryDumpFolder;
     NCommon::TConfSetting<TString, StaticPerCluster> _QueryDumpAccount;
     NCommon::TConfSetting<bool, StaticPerCluster> _EnableDynamicTablesWrite;
+    NCommon::TConfSetting<bool, StaticPerCluster> _EnableRLSTablesSupport;
+    NCommon::TConfSetting<TString, StaticPerCluster> _SecureTmpRoot;
+    NCommon::TConfSetting<bool, StaticPerCluster> _EnableQLFilter;
+    NCommon::TConfSetting<ui32, StaticPerCluster> QLFilterDepthLimit;
+    NCommon::TConfSetting<ui64, StaticPerCluster> NativeYtTypeCompatibility;
+    NCommon::TConfSetting<bool, StaticPerCluster> ApplyMaxJobCountToAll;
+    NCommon::TConfSetting<bool, StaticPerCluster> _IntermediateOutputRecalculation;
 
     // static global
     NCommon::TConfSetting<TString, Static> Auth;
@@ -125,6 +150,7 @@ public:
     NCommon::TConfSetting<bool, Static> KeepTempTables;
     NCommon::TConfSetting<ui32, Static> InflightTempTablesLimit;
     NCommon::TConfSetting<EReleaseTempDataMode, Static> ReleaseTempData;
+    NCommon::TConfSetting<EReleaseSnapshotLocksMode, Static> ReleaseSnapshotLocks;
     NCommon::TConfSetting<bool, Static> IgnoreYamrDsv;
     NCommon::TConfSetting<bool, Static> IgnoreWeakSchema;
     NCommon::TConfSetting<ui32, Static> InferSchema;
@@ -139,12 +165,14 @@ public:
     NCommon::TConfSetting<TDuration, Static> QueryCacheTtl;
     NCommon::TConfSetting<bool, Static> QueryCacheUseExpirationTimeout;
     NCommon::TConfSetting<bool, Static> QueryCacheUseForCalc;
+    NCommon::TConfSetting<bool, Static> QueryCacheReportProgress;
+    NCommon::TConfSetting<bool, Static> EnableProgressDataStatistics;
     NCommon::TConfSetting<ui32, Static> DefaultMaxJobFails;
     NCommon::TConfSetting<TString, Static> DefaultCluster;
     NCommon::TConfSetting<TDuration, Static> BinaryExpirationInterval;
     NCommon::TConfSetting<bool, Static> IgnoreTypeV3;
-    NCommon::TConfSetting<bool, Static> _UseMultisetAttributes;
     NCommon::TConfSetting<TDuration, Static> FileCacheTtl;
+    NCommon::TConfSetting<bool, Static> _EnableFileCacheLock;
     NCommon::TConfSetting<TString, Static> _ImpersonationUser;
     NCommon::TConfSetting<EInferSchemaMode, Static> InferSchemaMode;
     NCommon::TConfSetting<ui32, Static> BatchListFolderConcurrency;
@@ -163,6 +191,18 @@ public:
     NCommon::TConfSetting<ui32, Static> _QueryDumpFileCountPerOperationLimit;
     NCommon::TConfSetting<bool, Static> KeepWorldDepForFillOp;
     NCommon::TConfSetting<ui32, Static> CostBasedOptimizerPartial;
+    NCommon::TConfSetting<bool, Static> OmitInaccessibleRows;
+    NCommon::TConfSetting<NSize::TSize, Static> _MinJobStateSizeToPassViaFile;
+    NCommon::TConfSetting<TDuration, Static> _SecureTmpWaitForAclDelay;
+    NCommon::TConfSetting<ui32, Static> _SecureTmpWaitForAclMaxAttempts;
+    NCommon::TConfSetting<NYT::TNode, Static> _SecureTmpAttributes;
+    NCommon::TConfSetting<ETmpSecurityMode, Static> TmpSecurity;
+    NCommon::TConfSetting<bool, Static> _ParseExpressionColumns;
+    NCommon::TConfSetting<TDuration, Static> _SecureTmpTokenUsersAccessPeriod;
+    NCommon::TConfSetting<bool, Static> _FixEndlessLoopInDropIfExists;
+    NCommon::TConfSetting<bool, Static> _ForbidReservedColumns;
+    NCommon::TConfSetting<bool, Static> _ReplaceEmptyOpWithTouch;
+    NCommon::TConfSetting<bool, Static> _PruneSync;
 
     // Job runtime
     NCommon::TConfSetting<TString, Dynamic> Pool;
@@ -249,7 +289,6 @@ public:
     NCommon::TConfSetting<TString, Dynamic> IntermediateDataMedium;
     NCommon::TConfSetting<TString, Dynamic> PrimaryMedium;
     NCommon::TConfSetting<ui64, Dynamic> QueryCacheChunkLimit;
-    NCommon::TConfSetting<ui64, Dynamic> NativeYtTypeCompatibility;
     NCommon::TConfSetting<bool, Dynamic> _UseKeyBoundApi;
     NCommon::TConfSetting<TString, Dynamic> NetworkProject;
     NCommon::TConfSetting<bool, Dynamic> _EnableYtPartitioning;
@@ -257,6 +296,8 @@ public:
     NCommon::TConfSetting<bool, Dynamic> EnforceJobUtc;
     NCommon::TConfSetting<ui64, Static> _EnforceRegexpProbabilityFail;
     NCommon::TConfSetting<bool, Dynamic> UseRPCReaderInDQ;
+    NCommon::TConfSetting<bool, Dynamic> UseRPCWriterInDQ;
+    NCommon::TConfSetting<bool, Dynamic> PassOptLLVMToDqCodecs;
     NCommon::TConfSetting<size_t, Dynamic> DQRPCReaderInflight;
     NCommon::TConfSetting<TDuration, Dynamic> DQRPCReaderTimeout;
     NCommon::TConfSetting<TSet<TString>, Dynamic> BlockReaderSupportedTypes;
@@ -277,6 +318,7 @@ public:
     NCommon::TConfSetting<double, Static> JoinMergeUnsortedFactor; // (>=0.0)
     NCommon::TConfSetting<bool, Static> JoinMergeForce;
     NCommon::TConfSetting<NSize::TSize, Static> MapJoinLimit;
+    NCommon::TConfSetting<NSize::TSize, Static> BlockMapJoinLimit;
     NCommon::TConfSetting<ui64, Static> MapJoinShardMinRows;
     NCommon::TConfSetting<ui64, Static> MapJoinShardCount; // [1-10]
     NCommon::TConfSetting<bool, Static> MapJoinUseFlow;
@@ -285,13 +327,17 @@ public:
     NCommon::TConfSetting<ui64, Static> LookupJoinMaxRows;
     NCommon::TConfSetting<EConvertDynamicTablesToStatic, Static> ConvertDynamicTablesToStatic;
     NCommon::TConfSetting<bool, Static> KeepMergeWithDynamicInput;
+    NCommon::TConfSetting<bool, Static> BypassMergeWithInputSettings;
+    NCommon::TConfSetting<bool, Static> BypassIdentityMapWithSysColumns;
     NCommon::TConfSetting<NSize::TSize, Static> EvaluationTableSizeLimit;
     NCommon::TConfSetting<TSet<TString>, Static> DisableOptimizers;
     NCommon::TConfSetting<ui32, Static> MaxInputTables;
     NCommon::TConfSetting<ui32, Static> MaxInputTablesForSortedMerge;
     NCommon::TConfSetting<ui32, Static> MaxOutputTables;
     NCommon::TConfSetting<bool, Static> DisableFuseOperations;
-    NCommon::TConfSetting<bool, Static> EnableFuseMapToMapReduce;
+    NCommon::TConfSetting<bool, Static> LateFuseOperations;
+    NCommon::TConfSetting<bool, Static> EnableFuseMapToMapReduce; // Deprecated. Use FuseMapToMapReduceMode
+    NCommon::TConfSetting<EFuseMapToMapReduceMode, Static> FuseMapToMapReduce;
     NCommon::TConfSetting<NSize::TSize, Static> MaxExtraJobMemoryToFuseOperations;
     NCommon::TConfSetting<double, Static> MaxReplicationFactorToFuseOperations;
     NCommon::TConfSetting<ui32, Static> MaxOperationFiles;
@@ -316,8 +362,10 @@ public:
     NCommon::TConfSetting<bool, Static> UseTypeV2;
     NCommon::TConfSetting<bool, Static> UseNativeYtTypes;
     NCommon::TConfSetting<bool, Static> UseNativeDescSort;
+    NCommon::TConfSetting<bool, Static> _AllowNativeDescSort;
     NCommon::TConfSetting<bool, Static> UseIntermediateSchema;
     NCommon::TConfSetting<bool, Static> UseIntermediateStreams;
+    NCommon::TConfSetting<bool, Static> PassSqlFlagsForViewTranslation;
     NCommon::TConfSetting<bool, Static> UseFlow;
     NCommon::TConfSetting<ui16, Static> WideFlowLimit;
     NCommon::TConfSetting<bool, Static> UseSystemColumns;
@@ -337,6 +385,8 @@ public:
     NCommon::TConfSetting<ui64, Static> MaxKeyRangeCount;
     NCommon::TConfSetting<ui64, Static> MaxChunksForDqRead;
     NCommon::TConfSetting<bool, Static> JoinCommonUseMapMultiOut;
+    NCommon::TConfSetting<bool, Static> JoinCommonUseFlatPayload;
+    NCommon::TConfSetting<ui64, Static> JoinCommonFlatPayloadColumnLimit;
     NCommon::TConfSetting<bool, Static> UseAggPhases;
     NCommon::TConfSetting<bool, Static> UsePartitionsByKeysForFinalAgg;
     NCommon::TConfSetting<double, Static> MaxCpuUsageToFuseMultiOuts;
@@ -357,22 +407,26 @@ public:
     NCommon::TConfSetting<bool, Static> DontForceTransformForInputTables;
     NCommon::TConfSetting<bool, Static> _RequestOnlyRequiredAttrs;
     NCommon::TConfSetting<bool, Static> _CacheSchemaBySchemaId;
+    NCommon::TConfSetting<bool, Static> JoinCommonAnySideFirst;
 };
 
 EReleaseTempDataMode GetReleaseTempDataMode(const TYtSettings& settings);
+EReleaseSnapshotLocksMode GetReleaseSnapshotLocksMode(const TYtSettings& settings);
 EJoinCollectColumnarStatisticsMode GetJoinCollectColumnarStatisticsMode(const TYtSettings& settings);
-inline TString GetTablesTmpFolder(const TYtSettings& settings, const TString& cluster) {
-    return settings.TablesTmpFolder.Get(cluster).GetOrElse(settings.TmpFolder.Get(cluster).GetOrElse({}));
-}
 
-struct TYtConfiguration : public TYtSettings, public NCommon::TSettingDispatcher {
+using TSecureTmpStatePtr = std::shared_ptr<const std::atomic<bool>>;
+
+TString GetUserTablesTmpFolder(const TYtSettings& settings, const TString& cluster);
+TString GetTablesTmpFolder(const TYtSettings& settings, const TString& cluster, const TSecureTmpStatePtr& useSecureTmp, const TYqlOperationOptions& operationOptions);
+
+struct TYtConfiguration : public NCommon::TDispatcherAndSettings<TYtSettings> {
     using TPtr = TIntrusivePtr<TYtConfiguration>;
 
     TYtConfiguration(TTypeAnnotationContext& typeCtx, const TQContext& qContext = {});
     TYtConfiguration(const TYtConfiguration&) = delete;
 
-    template <class TProtoConfig, typename TFilter>
-    void Init(const TProtoConfig& config, const TFilter& filter, TTypeAnnotationContext& typeCtx) {
+    template <class TProtoConfig, typename TActivationPolicy>
+    void Init(const TProtoConfig& config, const TActivationPolicy& activationPolicy, TTypeAnnotationContext& typeCtx) {
         TVector<TString> clusters(Reserve(config.ClusterMappingSize()));
         for (auto& cluster: config.GetClusterMapping()) {
             clusters.push_back(cluster.GetName());
@@ -387,10 +441,11 @@ struct TYtConfiguration : public TYtSettings, public NCommon::TSettingDispatcher
         this->SetValidClusters(clusters);
 
         // Init settings from config
-        this->Dispatch(config.GetDefaultSettings(), filter);
+        this->DispatchWithActivationPolicy(config.GetDefaultSettings(), activationPolicy);
         for (auto& cluster: config.GetClusterMapping()) {
-            this->Dispatch(cluster.GetName(), cluster.GetSettings(), filter);
+            this->DispatchWithActivationPolicy(cluster.GetName(), cluster.GetSettings(), activationPolicy);
         }
+        this->ApplyProjectSettings(typeCtx.ProjectSettings);
         this->FreezeDefaults();
     }
 

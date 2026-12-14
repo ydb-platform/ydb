@@ -15,18 +15,20 @@ protected:
 
 public:
     virtual ~IActualizer() = default;
+
     void ExtractTasks(
         TTieringProcessContext& tasksContext, const TExternalTasksContext& externalContext, TInternalTasksContext& internalContext) {
         return DoExtractTasks(tasksContext, externalContext, internalContext);
     }
 
     void AddPortion(const std::shared_ptr<TPortionInfo>& info, const TAddExternalContext& context) {
-        AFL_VERIFY(info);
+        YDB_LOG_VERIFY(info);
         if (info->HasRemoveSnapshot()) {
             return;
         }
         return DoAddPortion(*info, context);
     }
+
     void RemovePortion(const ui64 portionId) {
         return DoRemovePortion(portionId);
     }

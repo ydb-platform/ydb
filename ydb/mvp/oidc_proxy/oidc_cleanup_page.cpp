@@ -1,6 +1,9 @@
-#include "openid_connect.h"
-#include "oidc_session_create.h"
 #include "oidc_cleanup_page.h"
+
+#include "oidc_session_create.h"
+#include "openid_connect.h"
+
+#define YDB_LOG_THIS_FILE_COMPONENT EService::MVP
 
 namespace NMVP::NOIDC {
 
@@ -9,7 +12,8 @@ THandlerCleanup::THandlerCleanup(const NActors::TActorId& sender,
                                  const NActors::TActorId& httpProxyId,
                                  const TOpenIdConnectSettings& settings,
                                  const TString& cookieName)
-    : Sender(sender)
+    : TMvpLogContextProvider(CreateMvpLogContext(request))
+    , Sender(sender)
     , Request(request)
     , HttpProxyId(httpProxyId)
     , Settings(settings)
@@ -17,11 +21,14 @@ THandlerCleanup::THandlerCleanup(const NActors::TActorId& sender,
 {}
 
 void THandlerCleanup::Bootstrap() {
-    BLOG_D("Clear cookie: (" << CookieName << ")");
+    YDB_LOG_DEBUG("Clear cookie",
+        {"logPrefix", GetLogPrefix()},
+        {"cookieName", CookieName});
 
     NHttp::THeadersBuilder responseHeaders;
     responseHeaders.Set("Set-Cookie", ClearSecureCookie(CookieName));
     SetCORS(Request, &responseHeaders);
+    SetRequestIdHeader(responseHeaders, GetRequestId());
 
     ReplyAndPassAway(Request->CreateResponse("200", "OK", responseHeaders));
 }
@@ -38,6 +45,11 @@ TCleanupPageHandler::TCleanupPageHandler(const NActors::TActorId& httpProxyId, c
 {}
 
 void TCleanupPageHandler::Handle(NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPtr event) {
+    const auto& request = event->Get()->Request;
+    if (request->Method == "OPTIONS") {
+        Send(event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(CreateOptionsResponse(request)));
+        return;
+    }
     Register(new THandlerCleanup(event->Sender, event->Get()->Request, HttpProxyId, Settings, CreateNameSessionCookie(Settings.ClientId)));
 }
 

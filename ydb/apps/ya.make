@@ -1,7 +1,8 @@
 RECURSE(
+    bridge_skipper
     dstool
     etcd_proxy
-    pgwire
     ydb
+    ydb/experimental
     ydbd
 )

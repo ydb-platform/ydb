@@ -2,6 +2,7 @@
 
 #include "transaction.h"
 
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/producer.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/common.h>
 
 #define INCLUDE_YDB_INTERNAL_H
@@ -12,6 +13,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
 #include <ydb/public/api/grpc/ydb_topic_v1.grpc.pb.h>
+#include <google/protobuf/util/time_util.h>
 
 namespace NYdb::inline Dev::NTopic {
 struct TOffsetsRange {
@@ -88,6 +90,9 @@ public:
         if (settings.SetRetentionPeriod_) {
             request.mutable_set_retention_period()->set_seconds(settings.SetRetentionPeriod_->Seconds());
         }
+        if (settings.SetContentBasedDeduplication_) {
+            request.set_set_content_based_deduplication(*settings.SetContentBasedDeduplication_);
+        }
         if (settings.SetSupportedCodecs_) {
             for (const auto& codec : *settings.SetSupportedCodecs_) {
                 request.mutable_set_supported_codecs()->add_codecs((static_cast<Ydb::Topic::Codec>(codec)));
@@ -98,6 +103,12 @@ public:
         }
         if (settings.SetPartitionWriteBurstBytes_) {
             request.set_set_partition_write_burst_bytes(*settings.SetPartitionWriteBurstBytes_);
+        }
+        if (settings.SetPartitionWriteSpeedMessagesPerSecond_) {
+            request.set_set_partition_write_speed_messages_per_second(*settings.SetPartitionWriteSpeedMessagesPerSecond_);
+        }
+        if (settings.SetPartitionWriteBurstMessages_) {
+            request.set_set_partition_write_burst_messages(*settings.SetPartitionWriteBurstMessages_);
         }
         if (settings.SetRetentionStorageMb_) {
             request.set_set_retention_storage_mb(*settings.SetRetentionStorageMb_);
@@ -278,6 +289,32 @@ public:
             TRpcRequestSettings::Make(settings));
     }
 
+    TAsyncStatus ResetOffset(const std::string& path, const std::string& consumerName,
+        const TResetOffsetSettings& settings)
+    {
+        Ydb::Topic::ResetOffsetRequest request = MakeOperationRequest<Ydb::Topic::ResetOffsetRequest>(settings);
+        request.set_path(TStringType{path});
+        request.set_consumer(TStringType{consumerName});
+        switch (settings.Position_) {
+            case TResetOffsetSettings::EPosition::Earliest:
+                request.mutable_earliest();
+                break;
+            case TResetOffsetSettings::EPosition::Latest:
+                request.mutable_latest();
+                break;
+            case TResetOffsetSettings::EPosition::FromWrittenAt:
+                *request.mutable_from_written_at()->mutable_written_at() =
+                    ::google::protobuf::util::TimeUtil::MillisecondsToTimestamp(settings.FromWrittenAt_.MilliSeconds());
+                break;
+            case TResetOffsetSettings::EPosition::Unspecified:
+                break;
+        }
+        return RunSimple<Ydb::Topic::V1::TopicService, Ydb::Topic::ResetOffsetRequest, Ydb::Topic::ResetOffsetResponse>(
+            std::move(request),
+            &Ydb::Topic::V1::TopicService::Stub::AsyncResetOffset,
+            TRpcRequestSettings::Make(settings));
+    }
+
     TAsyncStatus UpdateOffsetsInTransaction(const TTransactionId& tx,
                                             const std::vector<TTopicOffsets>& topics,
                                             const std::string& consumerName,
@@ -316,9 +353,15 @@ public:
     // Runtime API.
     std::shared_ptr<IReadSession> CreateReadSession(const TReadSessionSettings& settings);
     std::shared_ptr<ISimpleBlockingWriteSession> CreateSimpleWriteSession(const TWriteSessionSettings& settings);
-    std::shared_ptr<ISimpleBlockingKeyedWriteSession> CreateSimpleKeyedWriteSession(const TKeyedWriteSessionSettings& settings);
-    std::shared_ptr<IKeyedWriteSession> CreateKeyedWriteSession(const TKeyedWriteSessionSettings& settings);
-    std::shared_ptr<IWriteSession> CreateWriteSession(const TWriteSessionSettings& settings);
+    std::shared_ptr<IProducer> CreateProducer(const TProducerSettings& settings);
+
+    template<typename T>
+    std::shared_ptr<TTypedProducer<T>> CreateTypedProducer(const TProducerSettings& settings) {
+        auto producer = CreateProducer(settings);
+        return std::make_shared<TTypedProducer<T>>(producer);
+    }
+
+    std::shared_ptr<IWriteSession> CreateWriteSession(const TWriteSessionSettings& settings, bool closeOnInactivePartition = false);
 
     using IReadSessionConnectionProcessorFactory =
         ISessionConnectionProcessorFactory<Ydb::Topic::StreamReadMessage::FromClient,

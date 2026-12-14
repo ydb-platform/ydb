@@ -1,5 +1,7 @@
 #pragma once
 
+#include "client_common.h"
+
 #include <util/generic/string.h>
 
 namespace NYT::NApi {
@@ -7,6 +9,11 @@ namespace NYT::NApi {
 ////////////////////////////////////////////////////////////////////////////////
 
 void ValidateMaintenanceComment(TStringBuf comment);
+void ValidateMaintenanceType(EMaintenanceComponent component, EMaintenanceType type);
+
+////////////////////////////////////////////////////////////////////////////////
+
+TFuture<std::optional<std::string>> GetDataCenterByClient(const IClientPtr& client);
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -1,6 +1,7 @@
 #pragma once
-#include <library/cpp/monlib/dynamic_counters/counters.h>
 #include <ydb/library/signals/owner.h>
+
+#include <library/cpp/monlib/dynamic_counters/counters.h>
 #include <util/generic/hash.h>
 
 namespace NKikimr::NOlap::NResourceBroker::NSubscribe {
@@ -19,7 +20,6 @@ private:
     NMonitoring::TDynamicCounters::TCounterPtr ReplyBytes;
 
     YDB_READONLY_DEF(std::shared_ptr<NColumnShard::TValueAggregationClient>, BytesAllocated);
-    YDB_READONLY_DEF(std::shared_ptr<NColumnShard::TValueAggregationClient>, CountAllocated);
 
 public:
     TSubscriberTypeCounters(const TSubscriberCounters& owner, const TString& resourceType);
@@ -44,6 +44,7 @@ private:
     using TBase = NColumnShard::TCommonCountersOwner;
     THashMap<TString, std::shared_ptr<TSubscriberTypeCounters>> ResourceTypeCounters;
     TMutex Mutex;
+
 public:
     TSubscriberCounters()
         : TBase("ResourcesSubscriber")
@@ -53,4 +54,4 @@ public:
     std::shared_ptr<TSubscriberTypeCounters> GetTypeCounters(const TString& resourceType);
 };
 
-}
+}   // namespace NKikimr::NOlap::NResourceBroker::NSubscribe

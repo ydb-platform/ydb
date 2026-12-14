@@ -3,22 +3,43 @@
 #include "kqp_info_unit.h"
 #include "kqp_rbo_context.h"
 #include "kqp_plan_props.h"
-#include "kqp_operator.h"
+
+#include <algorithm>
 
 namespace NKikimr {
 namespace NKqp {
 
 using namespace NYql;
 
-TVector<TInfoUnit> IUSetDiff(TVector<TInfoUnit> left, TVector<TInfoUnit> right);
-TVector<TInfoUnit> IUSetIntersect(TVector<TInfoUnit> left, TVector<TInfoUnit> right);
-template <class T> void AddUnique(TVector<T>& toAdd, TVector<T>& target) {
-    for (const auto & e : toAdd) {
-        if (std::find(target.begin(), target.end(), e) == target.end()) {
-            target.push_back(e);
-        }
-    }
-}
+class IOperator;
+class TOpRoot;
+class TOpAggregate;
+class TExpression;
+
+// Transfer properties to a newly constructed root, rebind expressions in both
+// the operator graph and scalar subplans, then refresh outputs and parent links.
+// Expressions must not retain pointers to the previous owner after this call.
+void FinalizeRoot(TOpRoot& root, TPlanProps&& props);
+
+bool ReferencesUnresolvedSubplan(const TExpression& expr, const TPlanProps& props);
+// Ordered keys for a new aggregation shuffle, expressed in input/output column IDs.
+// Positions correspond; preserved input partitioning may use a different order or subset.
+TOrderedIUs<> GetAggregateInputShuffle(const TOpAggregate& aggregate);
+TOrderedIUs<> GetAggregateOutputShuffle(const TOpAggregate& aggregate);
+TOrderedIUs<> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, const TRBOContext& ctx);
+bool CanEliminateAggregateShuffle(const TOpAggregate& aggregate, const TRBOContext& ctx);
+
+bool JoinOutputsLeft(const TString& joinKind);
+bool JoinOutputsRight(const TString& joinKind);
+TString GetValidJoinKind(const TString& joinKind);
+
+bool SortMatchesKeyOrder(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen);
+// Whether a sort orders all its keys in one direction, as a datashard read in the key order (true) or in the reverse
+// order (false) returns rows; nothing if the sort has no keys or mixes the directions.
+std::optional<bool> GetKeyReadDirection(const TSortIUs& sortElements);
+
+bool IsCostBasedIndexSelectionEnabled(const NOpt::TKqpOptimizeContext& kqpCtx);
+bool IsCostBasedLookupJoinSelectionEnabled(const NOpt::TKqpOptimizeContext& kqpCtx);
 
 }
 }

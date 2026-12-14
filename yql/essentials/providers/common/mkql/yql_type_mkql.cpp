@@ -13,8 +13,7 @@
 #include <util/generic/vector.h>
 #include <util/string/cast.h>
 
-namespace NYql {
-namespace NCommon {
+namespace NYql::NCommon {
 
 namespace {
 
@@ -104,7 +103,7 @@ NKikimr::NMiniKQL::TType* BuildTypeImpl(const TTypeAnnotationNode& annotation, c
             if (!keyType || !payloadType) {
                 return nullptr;
             }
-            return typeBuilder.NewDictType(keyType, payloadType, false);
+            return typeBuilder.NewDictType(keyType, payloadType, /*multi=*/false);
         }
 
         case ETypeAnnotationKind::Type: {
@@ -217,7 +216,7 @@ NKikimr::NMiniKQL::TType* BuildTypeImpl(const TTypeAnnotationNode& annotation, c
             if (!itemType) {
                 return nullptr;
             }
-            return typeBuilder.NewLinearType(itemType, false);
+            return typeBuilder.NewLinearType(itemType, /*isDynamic=*/false);
         }
 
         case ETypeAnnotationKind::DynamicLinear: {
@@ -226,7 +225,7 @@ NKikimr::NMiniKQL::TType* BuildTypeImpl(const TTypeAnnotationNode& annotation, c
             if (!itemType) {
                 return nullptr;
             }
-            return typeBuilder.NewLinearType(itemType, true);
+            return typeBuilder.NewLinearType(itemType, /*isDynamic=*/true);
         }
 
         case ETypeAnnotationKind::Item:
@@ -525,5 +524,4 @@ ETypeAnnotationKind ConvertMiniKQLTypeKind(NKikimr::NMiniKQL::TType* type) {
     YQL_ENSURE(false, "Unknown kind");
 }
 
-} // namespace NCommon
-} // namespace NYql
+} // namespace NYql::NCommon

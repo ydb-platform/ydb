@@ -7,6 +7,8 @@
 #include <ydb/core/blobstorage/vdisk/synclog/phantom_flag_storage/phantom_flag_storage_snapshot.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/hull_ds_all_snap.h>
 
+#include <optional>
+
 using namespace NKikimrServices;
 
 namespace NKikimr {
@@ -38,10 +40,17 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     class THullSyncFullBase {
     protected:
+        enum class ERunStagesResult : ui8 {
+            PortionComplete,
+            Yield,
+            WaitForEvent,
+        };
+
+    protected:
         TIntrusivePtr<TVDiskConfig> Config;
         TIntrusivePtr<THullCtx> HullCtx;
         const TActorId ParentId;
-        THullDsSnap FullSnap;
+        std::optional<THullDsSnap> FullSnap;
 
         const TSyncState SyncState;
         const TVDiskID SelfVDiskId;
@@ -95,7 +104,8 @@ namespace NKikimr {
 
         static const ui32 EmptyFlag = 0x1;
         static const ui32 MsgFullFlag = 0x2;
-        static const ui32 LongProcessing = 0x4;
+        static const ui32 YieldedFlag = 0x4;
+        static const ui32 WaitFlag = 0x8;
 
         template <class TKey, class TMemRec, class TFilter>
         ui32 Process(
@@ -119,15 +129,16 @@ namespace NKikimr {
             // copy data until we have some space
             ui32 result = 0;
             while (it.Valid()) {
+                key = it.GetCurKey();
+
                 if (data->size() + NSyncLog::MaxRecFullSize > data->capacity()) {
                     return MsgFullFlag;
                 }
 
                 if (timer.Check()) {
-                    return LongProcessing;
+                    return YieldedFlag;
                 }
 
-                key = it.GetCurKey();
                 if (filter.Check(key, it.GetMemRec(), HullCtx->AllowKeepFlags, true /*allowGarbageCollection*/))
                     Serialize(data, key, it.GetMemRec());
                 it.Next();
@@ -143,13 +154,15 @@ namespace NKikimr {
         virtual ui32 ProcessPhantomFlags(TString* data) = 0;
         virtual NKikimrBlobStorage::EFullSyncProtocol GetProtocol() = 0;
 
-        bool RunStages() {
+        ERunStagesResult RunStages() {
             if (!Result) {
                 Result = std::make_unique<TEvBlobStorage::TEvVSyncFullResult>(NKikimrProto::OK, SelfVDiskId,
                         SyncState, CurrentEvent->Get()->Record.GetCookie(), TActivationContext::Now(),
                         IFaceMonGroup->SyncFullResMsgsPtr(), nullptr, CurrentEvent->GetChannel(),
-                        GetProtocol());
-                LogoBlobFilter.BuildBarriersEssence(FullSnap.BarriersSnap);
+                        GetProtocol(), HullCtx->VCtx->GetOutOfSpaceState().GetLocalStatusFlags());
+                if (Stage == NKikimrBlobStorage::LogoBlobs && !LogoBlobFilter.BarriersEssence) {
+                    LogoBlobFilter.BuildBarriersEssence(FullSnap->BarriersSnap);
+                }
             }
 
             TString* data = Result->Record.MutableData();
@@ -157,40 +170,46 @@ namespace NKikimr {
             switch (Stage) {
                 case NKikimrBlobStorage::LogoBlobs:
                     Stage = NKikimrBlobStorage::LogoBlobs;
-                    pres = Process(FullSnap.LogoBlobsSnap, KeyLogoBlob, LogoBlobFilter, data);
+                    pres = Process(FullSnap->LogoBlobsSnap, KeyLogoBlob, LogoBlobFilter, data);
                     if (pres & MsgFullFlag) {
                         break;
-                    } else if (pres & LongProcessing) {
-                        return false;
+                    } else if (pres & YieldedFlag) {
+                        return ERunStagesResult::Yield;
                     }
                     Y_VERIFY_S(pres & EmptyFlag, HullCtx->VCtx->VDiskLogPrefix);
+                    FullSnap->LogoBlobsSnap.Destroy();
+                    LogoBlobFilter.BarriersEssence.Drop();
                     [[fallthrough]];
                 case NKikimrBlobStorage::Blocks:
                     Stage = NKikimrBlobStorage::Blocks;
-                    pres = Process(FullSnap.BlocksSnap, KeyBlock, FakeFilter, data);
+                    pres = Process(FullSnap->BlocksSnap, KeyBlock, FakeFilter, data);
                     if (pres & MsgFullFlag) {
                         break;
-                    } else if (pres & LongProcessing) {
-                        return false;
+                    } else if (pres & YieldedFlag) {
+                        return ERunStagesResult::Yield;
                     }
                     Y_VERIFY_S(pres & EmptyFlag, HullCtx->VCtx->VDiskLogPrefix);
+                    FullSnap->BlocksSnap.Destroy();
                     [[fallthrough]];
                 case NKikimrBlobStorage::Barriers:
                     Stage = NKikimrBlobStorage::Barriers;
-                    pres = Process(FullSnap.BarriersSnap, KeyBarrier, FakeFilter, data);
+                    pres = Process(FullSnap->BarriersSnap, KeyBarrier, FakeFilter, data);
                     if (pres & MsgFullFlag) {
                         break;
-                    } else if (pres & LongProcessing) {
-                        return false;
+                    } else if (pres & YieldedFlag) {
+                        return ERunStagesResult::Yield;
                     }
                     Y_VERIFY_S(pres & EmptyFlag, HullCtx->VCtx->VDiskLogPrefix);
+                    FullSnap.reset();
                     [[fallthrough]];
                 case NKikimrBlobStorage::PhantomFlags:
                     pres = ProcessPhantomFlags(data);
                     if (pres & MsgFullFlag) {
                         break;
-                    } else if (pres & LongProcessing) {
-                        return false;
+                    } else if (pres & YieldedFlag) {
+                        return ERunStagesResult::Yield;
+                    } else if (pres & WaitFlag) {
+                        return ERunStagesResult::WaitForEvent;
                     }
                     Y_VERIFY_S(pres & EmptyFlag, HullCtx->VCtx->VDiskLogPrefix);
                     break;
@@ -217,7 +236,7 @@ namespace NKikimr {
             LogoBlobIDFromLogoBlobID(KeyLogoBlob.LogoBlobID(), Result->Record.MutableLogoBlobFrom());
             Result->Record.SetBlockTabletFrom(KeyBlock.TabletId);
             KeyBarrier.Serialize(*Result->Record.MutableBarrierFrom());
-            return true;
+            return ERunStagesResult::PortionComplete;
         }
 
     public:
@@ -274,15 +293,22 @@ namespace NKikimr {
         }
 
         void Run() {
-            bool portionCompleted = RunStages();
-            if (portionCompleted) {
+            ERunStagesResult portionCompleted = RunStages();
+            switch (portionCompleted) {
+            case ERunStagesResult::PortionComplete:
                 SendVDiskResponse(TActivationContext::AsActorContext(), CurrentEvent->Sender,
                         Result.release(), 0, HullCtx->VCtx, {});
                 // notify parent about death
                 Send(ParentId, new TEvents::TEvGone);
                 PassAway();
-            } else {
+                return;
+            case ERunStagesResult::WaitForEvent:
+                break;
+            case ERunStagesResult::Yield:
                 Schedule(TDuration::Zero(), new TEvents::TEvWakeup);
+                break;
+            default:
+                Y_ABORT();
             }
         }
 
@@ -329,11 +355,13 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     class THullSyncFullActorUnorderedDataProtocol : public THullSyncFullBase,
             public TActorBootstrapped<THullSyncFullActorUnorderedDataProtocol> {
+        static constexpr TDuration IdleTimeout = TDuration::Minutes(10);
+
     public:
         void Bootstrap() {
             ++FullSyncGroup->UnorderedDataProtocolActorsCreated();
-            Become(&TThis::StateInit);
-            Send(SyncLogActorId, new NSyncLog::TEvPhantomFlagStorageGetSnapshot);
+            Become(&TThis::StateFunc);
+            Run();
         }
 
         static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
@@ -375,26 +403,26 @@ namespace NKikimr {
                 data->reserve(Config->MaxResponseSize);
             }
 
-            // copy data until we have some space
-            ui32 result = 0;
-            for (; PhantomFlagIterator != PhantomFlagStorageSnapshot->Flags.end(); ++PhantomFlagIterator) {
+            // Drain the current batch.
+            while (!PhantomFlagsQueue.empty()) {
                 if (data->size() + NSyncLog::MaxRecFullSize > data->capacity()) {
                     return MsgFullFlag;
                 }
-
                 if (timer.Check()) {
-                    return LongProcessing;
+                    return YieldedFlag;
                 }
-
-                Serialize(data, *PhantomFlagIterator);
+                Serialize(data, PhantomFlagsQueue.front());
+                PhantomFlagsQueue.pop_front();
             }
 
-            // key points to the last seen key
-            if (PhantomFlagIterator == PhantomFlagStorageSnapshot->Flags.end()) {
-                result |= EmptyFlag;
+            // Queue drained.  If more batches are still coming, request the
+            // next one and yield until it arrives.
+            if (!StreamFinished) {
+                RequestNextSnapshotBatch();
+                return WaitFlag;
             }
 
-            return result;
+            return EmptyFlag;
         }
 
         NKikimrBlobStorage::EFullSyncProtocol GetProtocol() override {
@@ -407,46 +435,98 @@ namespace NKikimr {
         }
 
         void Run() {
-            bool portionCompleted = RunStages();
-            if (portionCompleted) {
+            switch (RunStages()) {
+            case ERunStagesResult::PortionComplete: {
                 bool finished = Result->Record.GetFinished();
                 // send reply
                 SendVDiskResponse(TActivationContext::AsActorContext(), CurrentEvent->Sender, Result.release(),
                         0, HullCtx->VCtx, {});
+                // Older requesters need idle cleanup even after the scan releases its Hull snapshot.
+                if (!finished && (FullSnap || !CurrentEvent->Get()->Record.HasSessionAttempt())) {
+                    const auto deadline = TActivationContext::Monotonic() + IdleTimeout;
+                    if (!IdleDeadline) {
+                        Schedule(deadline, new TEvCheckFullSyncIdle);
+                    }
+                    IdleDeadline = deadline;
+                    LastPageCookie = CurrentEvent->Get()->Record.GetCookie();
+                } else {
+                    IdleDeadline = {};
+                }
+                CurrentEvent.Reset();
                 // notify parent about death
                 if (finished) {
-                    Send(ParentId, new TEvents::TEvGone);
-                    ++FullSyncGroup->UnorderedDataProtocolActorsTerminated();
                     PassAway();
+                    return;
                 }
-            } else {
+                break;
+            }
+            case ERunStagesResult::Yield:
                 Schedule(TDuration::Zero(), new TEvents::TEvWakeup);
+                break;
+            case ERunStagesResult::WaitForEvent:
+                break;
+            default:
+                Y_ABORT();
             }
         }
 
+        void CheckIdle() {
+            if (!IdleDeadline || CurrentEvent) {
+                IdleDeadline = {};
+            } else if (TActivationContext::Monotonic() < IdleDeadline) {
+                Schedule(IdleDeadline, new TEvCheckFullSyncIdle);
+            } else {
+                IdleDeadline = {};
+                Send(ParentId, new TEvCheckFullSyncIdle, 0, LastPageCookie);
+            }
+        }
+
+        void HandlePoison() {
+            if (CurrentEvent) {
+                Result->Record.SetStatus(NKikimrProto::ERROR);
+                Result->Record.ClearData();
+                SendVDiskResponse(TActivationContext::AsActorContext(), CurrentEvent->Sender, Result.release(),
+                        CurrentEvent->Cookie, HullCtx->VCtx, {});
+            }
+            PassAway();
+        }
+
+        void PassAway() override {
+            Send(ParentId, new TEvents::TEvGone);
+            ++FullSyncGroup->UnorderedDataProtocolActorsTerminated();
+            TActorBootstrapped::PassAway();
+        }
+
         void Handle(NSyncLog::TEvPhantomFlagStorageGetSnapshotResult::TPtr& ev) {
-            PhantomFlagStorageSnapshot = std::move(ev->Get()->Snapshot);
-            PhantomFlagIterator = PhantomFlagStorageSnapshot->Flags.begin();
-            Become(&TThis::StateFunc);
+            auto* msg = ev->Get();
+            std::move(msg->Flags.begin(), msg->Flags.end(), std::back_inserter(PhantomFlagsQueue));
+            ProcessedChunks = std::move(msg->ProcessedChunks);
+            StreamFinished = msg->Eof;
             Run();
         }
 
-        STRICT_STFUNC(StateInit,
-            hFunc(NSyncLog::TEvPhantomFlagStorageGetSnapshotResult, Handle)
-            cFunc(TEvents::TEvPoisonPill::EventType, PassAway)
-            cFunc(TEvents::TEvWakeup::EventType, Run)
-        )
-
         STRICT_STFUNC(StateFunc,
+            hFunc(NSyncLog::TEvPhantomFlagStorageGetSnapshotResult, Handle)
             hFunc(TEvBlobStorage::TEvVSyncFull, Handle)
-            cFunc(TEvents::TEvPoisonPill::EventType, PassAway)
+            cFunc(TEvCheckFullSyncIdle::EventType, CheckIdle)
+            cFunc(TEvents::TEvPoisonPill::EventType, HandlePoison)
             cFunc(TEvents::TEvWakeup::EventType, Run)
         )
 
     private:
+        void RequestNextSnapshotBatch() {
+            auto req = std::make_unique<NSyncLog::TEvPhantomFlagStorageGetSnapshot>();
+            req->ProcessedChunks = ProcessedChunks;
+            Send(SyncLogActorId, req.release());
+        }
+
+    private:
         const TActorId SyncLogActorId;
-        std::optional<NSyncLog::TPhantomFlagStorageSnapshot> PhantomFlagStorageSnapshot;
-        NSyncLog::TPhantomFlags::iterator PhantomFlagIterator;
+        TMonotonic IdleDeadline;
+        ui64 LastPageCookie = 0;
+        std::deque<NSyncLog::TLogoBlobRec> PhantomFlagsQueue;
+        std::unordered_set<ui32> ProcessedChunks;
+        bool StreamFinished = false;
     };
 
     IActor *CreateHullSyncFullActorLegacyProtocol(

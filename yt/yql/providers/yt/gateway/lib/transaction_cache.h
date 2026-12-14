@@ -35,6 +35,7 @@ public:
         TString Cluster;
         TString Server;
         NYT::IClientPtr Client;
+        TString EffectiveUser;  // actual YT user for the used token
         NYT::ITransactionPtr Tx;
         NYT::ITransactionPtr ExternalTx;
         NYT::IClientBasePtr CacheTx;
@@ -55,6 +56,7 @@ public:
         NYT::ITransactionPtr LayersSnapshotTx;
         THashMap<TString, NYT::ITransactionPtr> CheckpointTxs;
         TString DefaultTmpFolder;
+        TSecureTmpStatePtr UseSecureTmp; // set for clusters with a configured secure tmp
         THashMap<std::tuple<TString, TString, TString>, std::vector<NYT::TRichYPath>> RangeCache;
         THashMap<TString, std::pair<std::vector<TString>, std::vector<std::exception_ptr>>> PartialRangeCache;
 
@@ -135,7 +137,7 @@ public:
         TMaybe<ui64> GetColumnarStat(NYT::TRichYPath ytPath) const;
         TMaybe<NYT::TTableColumnarStatistics> GetExtendedColumnarStat(NYT::TRichYPath ytPath) const;
 
-        void UpdateColumnarStat(NYT::TRichYPath ytPath, ui64 size);
+        void UpdateColumnarStat(NYT::TRichYPath ytPath, ui64 size, bool extended = false);
         void UpdateColumnarStat(NYT::TRichYPath ytPath, const NYT::TTableColumnarStatistics& columnStat, bool extended = false);
 
         std::pair<TString, NYT::TTransactionId> GetBinarySnapshot(TString remoteTmpFolder, const TString& md5, const TString& localPath, TDuration expirationInterval);
@@ -170,7 +172,7 @@ public:
         size_t ExternalTempTablesCount = 0;
     };
 
-    TTransactionCache(const TString& userName);
+    TTransactionCache(const TString& userName, const TSecureTmpStatePtr& useSecureTmp);
 
     TEntry::TPtr GetEntry(const TString& server);
     TEntry::TPtr GetOrCreateEntry(const TString& cluster, const TString& server, const TString& token, const TMaybe<TString>& impersonationUser, const TSpecProvider& specProvider, const TYtSettings::TConstPtr& config, IMetricsRegistryPtr metrics, bool createDumpTx = false);
@@ -185,6 +187,7 @@ private:
     TMutex Lock_;
     THashMap<TString, TEntry::TPtr> TxMap_;
     const TString UserName_;
+    const TSecureTmpStatePtr UseSecureTmp_;
 };
 
 } // NYql

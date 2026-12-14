@@ -2,6 +2,7 @@
 #include <ydb/core/tablet_flat/flat_scan_spent.h>
 #include <ydb/library/actors/core/actor.h>
 #include <ydb/library/actors/core/actor_coroutine.h>
+#include <ydb/core/split/split.h>
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/tablet_flat/flat_stat_table.h>
 #include <ydb/core/tablet_flat/flat_bio_stats.h>
@@ -33,8 +34,69 @@ struct TTableStatsCoroBuilderArgs {
     TInstant StatsUpdateTime;
 };
 
+class TPrivateStatsPageCache {
+public:
+    using TResultEvent = NSharedCache::TEvResult;
+
+    template <class THost>
+    const TSharedData* TryGetIndexPage(
+        THost& host, const TPart* part, const TPageLocation& location, NPage::TGroupId groupId) {
+        auto partStore = CheckedCast<const TPrivatePartStore*>(part);
+        auto info = partStore->PageCollections.at(part->IndexSlot(groupId)).Get();
+        Y_ENSURE(NPage::IsIndexPage(location.Type));
+
+        auto& partPages = Pages[info];
+        auto page = partPages.FindPtr(location.Offset);
+        if (page != nullptr) {
+            return page;
+        }
+
+        PagesSize += location.Size;
+        host.Send(MakeSharedPageCacheId(),
+            new NSharedCache::TEvRequest(NSharedCache::EPriority::Bkgr, info->PageCollection, { location }));
+
+        host.Interrupt();
+        auto ev = host.WaitForPageResult();
+        if (auto status = ev->Get()->Status; status != NKikimrProto::OK) {
+            host.FailPageFetch(status);
+        }
+        host.Resume();
+
+        for (auto& loaded : ev->Get()->Pages) {
+            partPages.emplace(loaded.Offset, TPinnedPageRef(loaded.Page).GetData());
+            PageRefs.emplace_back(std::move(loaded.Page));
+        }
+
+        page = partPages.FindPtr(location.Offset);
+        Y_ENSURE(page != nullptr);
+
+        return page;
+    }
+
+    ui64 GetLoadedSize() const noexcept {
+        return PagesSize;
+    }
+
+    bool HandleEvent(const IEventHandle& ev) {
+        return ev.GetTypeRewrite() == ui32(NSharedCache::EEv::EvUpdated);
+    }
+
+    template <class THost>
+    void Unregister(THost& host) {
+        host.Send(MakeSharedPageCacheId(), new NSharedCache::TEvUnregister);
+    }
+
+private:
+    THashMap<const NTabletFlatExecutor::TPrivatePageCache::TPageCollection*, THashMap<TPageOffset, TSharedData>> Pages;
+    TVector<TSharedPageRef> PageRefs;
+    ui64 PagesSize = 0;
+};
+
+template <class TPageCache>
 class TTableStatsCoroBuilder : public TActorCoroImpl, private IPages, TTableStatsCoroBuilderArgs {
 private:
+    friend TPageCache;
+    using TPageResultEvent = typename TPageCache::TResultEvent;
     using ECode = TDataShard::TEvPrivate::TEvBuildTableStatsError::ECode;
 
     static constexpr TDuration MaxCoroutineExecutionTime = TDuration::MilliSeconds(5);
@@ -71,7 +133,7 @@ public:
         }
 
         Send(MakeResourceBrokerID(), new TEvResourceBroker::TEvNotifyActorDied);
-        Send(MakeSharedPageCacheId(), new NSharedCache::TEvUnregister);
+        PageCache.Unregister(*this);
     }
 
     TResult Locate(const TMemTable*, ui64, ui32) override {
@@ -82,44 +144,27 @@ public:
         Y_ENSURE(false, "IPages::Locate(TPart*, ...) shouldn't be used here");
     }
 
-    const TSharedData* TryGetPage(const TPart* part, TPageId pageId, TGroupId groupId) override {
-        Y_ENSURE(groupId.IsMain(), "Unsupported column group");
+    const TSharedData* TryGetPage(const TPart*, const TPageLocation&, TGroupId) override {
+        Y_ENSURE(false, "IPages::TryGetPage(...) shouldn't be used here");
+    }
 
-        auto partStore = CheckedCast<const TPartStore*>(part);
-        auto info = partStore->PageCollections.at(groupId.Index).Get();
-        auto type = info->GetPageType(pageId);
-        Y_ENSURE(type == EPage::FlatIndex || type == EPage::BTreeIndex);
-
-        auto& partPages = Pages[part];
-        auto page = partPages.FindPtr(pageId);
-        if (page != nullptr) {
-            return page;
-        }
-
-        PagesSize += info->GetPageSize(pageId);
-        Send(MakeSharedPageCacheId(), new NSharedCache::TEvRequest(NSharedCache::EPriority::Bkgr, info->PageCollection, { pageId }));
-
-        Interrupt();
-        auto ev = WaitForSpecificEvent<NSharedCache::TEvResult>(&TTableStatsCoroBuilder::ProcessUnexpectedEvent);
-        if (auto status = ev->Get()->Status; status != NKikimrProto::OK) {
-            LOG_ERROR_S(GetActorContext(), NKikimrServices::TABLET_STATS_BUILDER, "Failed to build at datashard "
-                << TabletId << ", for tableId " << TableId << " requested pages but got " << status);
-            throw TExTableStatsError(ECode::FETCH_PAGE_FAILED, NKikimrProto::EReplyStatus_Name(status));
-        }
-        Resume();
-
-        for (auto& loaded : ev->Get()->Pages) {
-            partPages.emplace(pageId, TPinnedPageRef(loaded.Page).GetData());
-            PageRefs.emplace_back(std::move(loaded.Page));
-        }
-
-        page = partPages.FindPtr(pageId);
-        Y_ENSURE(page != nullptr);
-
-        return page;
+    const TSharedData* TryGetIndexPage(const TPart* part, const TPageLocation& location, TGroupId groupId) override {
+        return PageCache.TryGetIndexPage(*this, part, location, groupId);
     }
 
 private:
+    auto WaitForPageResult() {
+        return WaitForSpecificEvent<TPageResultEvent>(&TTableStatsCoroBuilder::ProcessUnexpectedEvent);
+    }
+
+    void FailPageFetch(NKikimrProto::EReplyStatus status) {
+        YDB_LOG_ERROR_CTX_COMP(GetActorContext(), NKikimrServices::TABLET_STATS_BUILDER, "Failed to build at datashard for table when requested pages",
+            {"tabletId", TabletId},
+            {"tableId", TableId},
+            {"status", status});
+        throw TExTableStatsError(ECode::FETCH_PAGE_FAILED, NKikimrProto::EReplyStatus_Name(status));
+    }
+
     void RunImpl() {
         ObtainResources();
 
@@ -154,23 +199,30 @@ private:
 
         Y_ASSERT(IndexSize == ev->Stats.IndexSize.Size);
 
-        LOG_INFO_S(GetActorContext(), NKikimrServices::TABLET_STATS_BUILDER, "Stats at datashard " << TabletId << ", for tableId " << TableId << ": "
-            << ev->Stats.ToString()
-            << " PartCount: " << ev->PartCount
-            << (ev->PartOwners.size() > 1 || ev->PartOwners.size() == 1 && *ev->PartOwners.begin() != TabletId ? ", with borrowed parts" : "")
-            << (ev->HasSchemaChanges ? ", with schema changes" : "")
-            << ", LoadedSize " << PagesSize << ", " << NFmt::Do(*Spent));
+        YDB_LOG_INFO_CTX_COMP(GetActorContext(), NKikimrServices::TABLET_STATS_BUILDER, "Stats at datashard for tableId LoadedSize",
+            {"tabletId", TabletId},
+            {"tableId", TableId},
+            {"stats", ev->Stats},
+            {"partCount", ev->PartCount},
+            {"hasBorrowedParts", (ev->PartOwners.size() > 1 || (ev->PartOwners.size() == 1 && *ev->PartOwners.begin() != TabletId))},
+            {"hasSchemaChanges", ev->HasSchemaChanges},
+            {"loadedSize", PageCache.GetLoadedSize()},
+            {"spent", NFmt::Do(*Spent)});
 
         Send(ReplyTo, ev.Release());
     }
 
     void ProcessUnexpectedEvent(TAutoPtr<IEventHandle> ev) {
+        if (PageCache.HandleEvent(*ev)) {
+            return;
+        }
         switch (ev->GetTypeRewrite()) {
             case TEvResourceBroker::EvTaskOperationError: {
                 const auto* msg = ev->CastAsLocal<TEvResourceBroker::TEvTaskOperationError>();
-                LOG_ERROR_S(GetActorContext(), NKikimrServices::TABLET_STATS_BUILDER, "Failed to allocate resource"
-                    << " error '" << msg->Status.Message << "'"
-                    << " at datashard " << TabletId << ", for tableId " << TableId);
+                YDB_LOG_ERROR_CTX_COMP(GetActorContext(), NKikimrServices::TABLET_STATS_BUILDER, "Failed to allocate resource",
+                    {"error", msg->Status.Message},
+                    {"tabletId", TabletId},
+                    {"tableId", TableId});
                 throw TExTableStatsError(ECode::RESOURCE_ALLOCATION_FAILED, msg->Status.Message);
             }
 
@@ -179,10 +231,6 @@ private:
                 Send(ev.Release());
                 break;
             }
-
-            case ui32(NKikimr::NSharedCache::EEv::EvUpdated):
-                // ignore shared cache Dropped events
-                break;
 
             case TEvents::TSystem::Poison:
                 throw TExTableStatsError(ECode::ACTOR_DIED, "Poisoned");
@@ -194,14 +242,15 @@ private:
     }
 
     void ObtainResources() {
-        Send(MakeResourceBrokerID(),
-            new TEvResourceBroker::TEvSubmitTask(
-                /* task id */ 1,
-                /* task name */ TStringBuilder() << "build-stats-table-" << TableId << "-tablet-" << TabletId,
-                /* cpu & memory */ {{ 1, 0 }},
-                /* task type */ "datashard_build_stats",
-                /* priority */ 5,
-                /* cookie */ nullptr));
+        auto submit = MakeHolder<TEvResourceBroker::TEvSubmitTask>(
+            /* task id */ 1,
+            /* task name */ TStringBuilder() << "build-stats-table-" << TableId << "-tablet-" << TabletId,
+            /* cpu & memory */ TResourceValues{{ 1, 0 }},
+            /* task type */ "datashard_build_stats",
+            /* priority */ 5,
+            /* cookie */ nullptr);
+        submit->SetOwner(TabletId);
+        Send(MakeResourceBrokerID(), submit.Release());
 
         auto ev = WaitForSpecificEvent<TEvResourceBroker::TEvResourceAllocated>(&TTableStatsCoroBuilder::ProcessUnexpectedEvent);
         auto msg = ev->Get();
@@ -218,12 +267,14 @@ private:
         CoroutineDeadline = GetCycleCountFast() + DurationToCycles(MaxCoroutineExecutionTime);
     }
 
-    THashMap<const TPart*, THashMap<TPageId, TSharedData>> Pages;
-    TVector<TSharedPageRef> PageRefs;
-    ui64 PagesSize = 0;
+    TPageCache PageCache;
     ui64 CoroutineDeadline;
     TAutoPtr<TSpent> Spent;
 };
+
+THolder<TActorCoroImpl> MakeTableStatsBuilder(TTableStatsCoroBuilderArgs args) {
+    return MakeHolder<TTableStatsCoroBuilder<TPrivateStatsPageCache>>(std::move(args));
+}
 
 class TDataShard::TTxGetTableStats : public NTabletFlatExecutor::TTransactionBase<TDataShard> {
 private:
@@ -238,6 +289,8 @@ public:
 
     TTxType GetTxType() const override { return TXTYPE_GET_TABLE_STATS; }
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         Y_UNUSED(ctx);
 
@@ -245,6 +298,20 @@ public:
 
         Result = new TEvDataShard::TEvGetTableStatsResult(Self->TabletID(), Self->PathOwnerId, tableId);
         Result->Record.SetFollowerId(Self->FollowerId());
+        if (Ev->Get()->Record.HasHnswIndexBuildId()) {
+            Result->Record.SetHnswIndexBuildId(Ev->Get()->Record.GetHnswIndexBuildId());
+            Result->Record.SetHnswProbeRound(Ev->Get()->Record.GetHnswProbeRound());
+            Result->Record.SetHnswStatisticsDisabled(Self->StatisticsDisabled);
+        }
+
+        const auto appData = AppData(ctx);
+        const bool dropHistogram = appData->FeatureFlags.GetEnableDataShardSplitHistogramOmission();
+        const bool selectSplitKey = dropHistogram || appData->FeatureFlags.GetEnableDataShardSplitKeySelection();
+        const bool sortHistogram = selectSplitKey || appData->FeatureFlags.GetEnableDataShardSplitHistogramSorting();
+
+        // Set split protocol version before anything else.
+        // Follower wouldn't know what table it serves until the first read.
+        FillSplitProtocolVersion(Result->Record.MutableTableStats(), sortHistogram, selectSplitKey, dropHistogram);
 
         const auto tableInfoIt = Self->TableInfos.find(tableId);
 
@@ -252,7 +319,72 @@ public:
             return true;
         }
 
-        const TUserTable& tableInfo = *(tableInfoIt->second);
+        const auto& request = Ev->Get()->Record;
+        if (request.HasHnswIndexBuildId() && !Self->IsFollower() && Self->State == TShardState::Ready) {
+            const auto& table = *tableInfoIt->second;
+            const bool matchingBuild = table.HnswInitialBuildId == request.GetHnswIndexBuildId();
+            if (request.GetHnswReleaseBuild() && matchingBuild) {
+                // Persist before acknowledging. Split children that inherit this
+                // schema must be able to rebuild without the coordinator.
+                auto updated = MakeIntrusive<TUserTable>(table);
+                NKikimrSchemeOp::TTableDescription schema;
+                updated->GetSchema(schema);
+                schema.ClearHnswInitialBuildId();
+                schema.ClearHnswInitialBuildDeadlineUs();
+                updated->HnswInitialBuildId = 0;
+                updated->HnswInitialBuildDeadline = TInstant::Zero();
+                updated->SetSchema(schema);
+                NIceDb::TNiceDb db(txc.DB);
+                Self->PersistUserTable(db, tableId, *updated);
+                Self->SetUserTable(TPathId(Self->PathOwnerId, tableId), updated);
+            } else if (request.GetHnswStartBuild() && appData->FeatureFlags.GetEnableHnswIndex()
+                    && (matchingBuild || !table.HnswInitialBuildId)) {
+                for (const auto& [indexId, metadata] : table.HnswIndexes) {
+                    if (metadata.Settings.vector_type() != Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT) {
+                        continue;
+                    }
+                    auto* entry = Self->GetOrCreateHnswIndexEntry(table.LocalTid, indexId);
+                    if (entry && entry->CoordinatedBuildId != request.GetHnswIndexBuildId()) {
+                        entry->CoordinatedBuildId = request.GetHnswIndexBuildId();
+                        Self->RequestHnswIndexBuild(table.LocalTid, metadata.VectorColumnTag, metadata.Settings, indexId);
+                    }
+                }
+            }
+        }
+        const TUserTable& tableInfo = *tableInfoIt->second;
+        if (request.HasHnswIndexBuildId()) {
+            Result->Record.SetShardState(Self->State);
+            bool building = false;
+            bool finished = !tableInfo.HnswIndexes.empty();
+            TString fallback;
+            for (const auto& [indexId, metadata] : tableInfo.HnswIndexes) {
+                const auto* entry = Self->FindHnswIndexEntry(tableInfo.LocalTid, indexId);
+                const bool active = entry && (entry->Building || entry->RebuildScheduled
+                    || (entry->InitialBuildAttemptsLeft && entry->NextScanAttemptAt != TInstant::Max()));
+                building |= active;
+                if (Self->GetHnswIndex(tableInfo.LocalTid, metadata.VectorColumnTag, metadata.Settings,
+                        false, TRowVersion::Max(), indexId)) {
+                    continue;
+                }
+                TString reason;
+                if (!appData->FeatureFlags.GetEnableHnswIndex()) {
+                    reason = "feature disabled";
+                } else if (Self->IsHnswCacheMemoryLimitKnown() && !Self->GetHnswCacheMemoryLimit()) {
+                    reason = "cache disabled";
+                } else if (entry && entry->CoordinatedBuildId == request.GetHnswIndexBuildId() && !active) {
+                    reason = "graph build finished without a graph";
+                }
+                finished &= !reason.empty();
+                if (!reason.empty()) {
+                    fallback = std::move(reason);
+                }
+            }
+            Result->Record.SetHnswBuildInProgress(building);
+            Result->Record.SetHnswBuildFinished(finished);
+            Result->Record.SetHnswFallbackReason(fallback);
+            Result->Record.SetHnswBuildReleased(!tableInfo.HnswInitialBuildId);
+            Result->Record.SetHnswStatsFresh(!tableInfo.StatsNeedUpdate && !tableInfo.StatsUpdateInProgress);
+        }
 
         // Return the key access sample if it has been collected no more
         // than 30 seconds ago or it has been active for at least 5 seconds
@@ -260,7 +392,6 @@ public:
         // NOTE: This must be done before calling EnableKeyAccessSampling()
         //       because this function resets StopKeyAccessSamplingAt and clears
         //       the current key access data (if available)
-        const auto appData = AppData(ctx);
         const auto currentTime = appData->TimeProvider->Now();
 
         const TDuration sampleMinCollection = TDuration::Seconds(
@@ -297,10 +428,7 @@ public:
             //       the split-by-load operation (and use the key access data)
             //       even if it did not want to do the split-by-load when sending
             //       the EvGetTableStats message
-            FillKeyAccessSample(
-                tableInfo.Stats.AccessStats,
-                *Result->Record.MutableTableStats()->MutableKeyAccessSample()
-            );
+            FillSplitByLoad(Result->Record.MutableTableStats(), tableInfo, sortHistogram, selectSplitKey, dropHistogram);
         }
 
         // Start collecting key samples or extend the duration of the active collection
@@ -330,12 +458,14 @@ public:
 
         if (ready) {
             const TStats& stats = tableInfo.Stats.DataStats;
+            const auto totalDataSize = stats.DataSize.Size + memSize;
             Result->Record.MutableTableStats()->SetIndexSize(stats.IndexSize.Size);
             Result->Record.MutableTableStats()->SetByKeyFilterSize(stats.ByKeyFilterSize);
-            Result->Record.MutableTableStats()->SetDataSize(stats.DataSize.Size + memSize);
+            Result->Record.MutableTableStats()->SetDataSize(totalDataSize);
             Result->Record.MutableTableStats()->SetRowCount(stats.RowCount + memRowCount);
-            FillHistogram(stats.DataSizeHistogram, *Result->Record.MutableTableStats()->MutableDataSizeHistogram());
             FillHistogram(stats.RowCountHistogram, *Result->Record.MutableTableStats()->MutableRowCountHistogram());
+
+            FillSplitBySize(Result->Record.MutableTableStats(), tableInfo, totalDataSize, selectSplitKey, dropHistogram);
 
             Result->Record.MutableTableStats()->SetPartCount(tableInfo.Stats.PartCount);
             Result->Record.MutableTableStats()->SetSearchHeight(tableInfo.Stats.SearchHeight);
@@ -351,13 +481,40 @@ public:
             for (const auto& pi : Self->SysTablesPartOwners) {
                 Result->Record.AddSysTablesPartOwners(pi);
             }
+
+            if (tableInfo.SpecialTableType == NKikimrSchemeOp::ESpecialTableType::ESpecialTableTypeFulltextCompact ||
+                tableInfo.SpecialTableType == NKikimrSchemeOp::ESpecialTableType::ESpecialTableTypeFulltextCompactRelevance) {
+                // For now, only allow to split compact fulltext index table by prefix + __ydb_token
+                const auto prefixSize = tableInfo.KeyColumnIds.size() - NTableIndex::NFulltext::CompactTableKeySize;
+                auto pb = Result->Record.MutableTableStats();
+                if (pb->GetSplitBySizeSuggestedKey().size()) {
+                    TSerializedCellVec key(pb->GetSplitBySizeSuggestedKey());
+                    if (key.GetCells().size() > prefixSize + 1) {
+                        pb->SetSplitBySizeSuggestedKey(TSerializedCellVec::Serialize(key.GetCells().Slice(0, prefixSize + 1)));
+                    }
+                }
+                if (pb->GetSplitByLoadSuggestedKey().size()) {
+                    TSerializedCellVec key(pb->GetSplitByLoadSuggestedKey());
+                    if (key.GetCells().size() > prefixSize + 1) {
+                        pb->SetSplitByLoadSuggestedKey(TSerializedCellVec::Serialize(key.GetCells().Slice(0, prefixSize + 1)));
+                    }
+                }
+            }
         }
 
         // Also return back the CPU usage data
         auto* resourceMetrics = Self->Executor()->GetResourceMetrics();
 
         if (resourceMetrics != nullptr) {
+            const TInstant now = AppData(ctx)->TimeProvider->Now();
+            resourceMetrics->CPU.Increment(0, now);
             resourceMetrics->Fill(*(Result->Record.MutableTabletMetrics()));
+            // Report split CPU usage only together with the total one, so that
+            // schemeshard can tell "not measured yet" from "no keyed load"
+            if (resourceMetrics->CPU.IsValueReady()) {
+                Result->Record.MutableTableStats()->SetCPUWithKeys(resourceMetrics->CPU.GetValueWithKeys());
+                Result->Record.MutableTableStats()->SetCPUWithoutKeys(resourceMetrics->CPU.GetValueWithoutKeys());
+            }
         }
 
         return true;
@@ -376,18 +533,76 @@ private:
         }
     }
 
-    static void FillKeyAccessSample(const TKeyAccessSample& s, NKikimrTableStats::THistogram& pb) {
-        for (const auto& k : s.GetSample()) {
-            auto bucket = pb.AddBuckets();
-            bucket->SetKey(k.first);
-            bucket->SetValue(1);
+    static void FillSplitProtocolVersion(NKikimrTableStats::TTableStats* pb, bool sortHistogram, bool selectSplitKey, bool dropHistogram) {
+        const ui32 protocolVersion = [&]() {
+            if (dropHistogram) {
+                return 3;
+            } else if (selectSplitKey) {
+                return 2;
+            } else if (sortHistogram) {
+                return 1;
+            } else {
+                return 0;
+            }
+        }();
+        pb->SetSplitProtocolVersion(protocolVersion);
+    }
+
+    static void FillSplitBySize(NKikimrTableStats::TTableStats* pb, const TUserTable& tableInfo, ui64 totalDataSize, bool selectSplitKey, bool dropHistogram) {
+        // Fill SplitBySizeSuggestedKey.
+        if (selectSplitKey) {
+            const auto& dataSizeHist = tableInfo.Stats.DataStats.DataSizeHistogram;
+            const auto splitBoundary = NSplitMerge::SelectShortestMedianKeyPrefix(dataSizeHist, totalDataSize, tableInfo.KeyColumnTypes);
+            pb->SetSplitBySizeSuggestedKey(TSerializedCellVec::Serialize(splitBoundary.GetCells()));
+        }
+        // Fill DataSizeHistogram.
+        if (!dropHistogram) {
+            const auto& dataSizeHist = tableInfo.Stats.DataStats.DataSizeHistogram;
+            FillHistogram(dataSizeHist, *pb->MutableDataSizeHistogram());
+        }
+    }
+
+    static void FillSplitByLoad(NKikimrTableStats::TTableStats* pb, const TUserTable& tableInfo, bool sortHistogram, bool selectSplitKey, bool dropHistogram) {
+        const auto& sample = tableInfo.Stats.AccessStats.GetSample();
+
+        // Fill nothing if there is no sample yet
+        if (sample.empty()) {
+            return;
+        }
+
+        NSplitMerge::TKeyAccessHistogram keysHist;
+        keysHist.reserve(sample.size());
+        for (const auto& [key, _] : sample) {
+            keysHist.emplace_back(std::make_pair(TSerializedCellVec(key), 1));
+        }
+
+        // Convert sample to a histogram with sorted, deduplicated entries with accumulated weights.
+        // Selection of split boundary also requires this, regardless of sortHistogram.
+        if (sortHistogram || selectSplitKey) {
+            NSplitMerge::MakeKeyAccessHistogram(keysHist, tableInfo.KeyColumnTypes);
+        }
+
+        // Fill KeyAccessSample
+        // NOTE: fill it before keyHist is converted to cumulative histogram
+        if (!dropHistogram) {
+            auto* keyAccessSample = pb->MutableKeyAccessSample();
+            for (const auto& [key, value] : keysHist) {
+                auto bucket = keyAccessSample->AddBuckets();
+                bucket->SetKey(TSerializedCellVec::Serialize(key.GetCells()));
+                bucket->SetValue(value);
+            }
+        }
+
+        // Select split boundary (key prefix) on top of that.
+        // Fill SplitByLoadSuggestedKey.
+        if (selectSplitKey) {
+            NSplitMerge::ConvertToCumulativeHistogram(keysHist);
+            const auto splitBoundary = NSplitMerge::SelectShortestMedianKeyPrefix(keysHist, tableInfo.KeyColumnTypes);
+            // NOTE: Field will be set to empty cellvec if split boundary cannot be found
+            pb->SetSplitByLoadSuggestedKey(TSerializedCellVec::Serialize(splitBoundary.GetCells()));
         }
     }
 };
-
-void TDataShard::Handle(TEvDataShard::TEvGetTableStats::TPtr& ev, const TActorContext& ctx) {
-    Executor()->Execute(new TTxGetTableStats(this, ev), ctx);
-}
 
 template <class TTables>
 void ListTableNames(const TTables& tables, TStringBuilder& names) {
@@ -405,18 +620,23 @@ void TDataShard::Handle(TEvPrivate::TEvBuildTableStatsResult::TPtr& ev, const TA
     ui64 tableId = ev->Get()->TableId;
 
     if (!TableInfos.contains(tableId)) {
-        LOG_INFO_S(ctx, NKikimrServices::TABLET_STATS_BUILDER, "Result dropped at datashard " << TabletID() << ", for tableId " << tableId
-            << ", but table is gone (moved ot dropped)");
+        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::TABLET_STATS_BUILDER, "Result dropped at datashard, but table is gone (moved or dropped)",
+            {"tabletId", TabletID()},
+            {"tableId", tableId});
         return;
     }
 
-    LOG_INFO_S(ctx, NKikimrServices::TABLET_STATS_BUILDER, "Result received at datashard " << TabletID() << ", for tableId " << tableId
-        << ": " << ev->Get()->Stats.ToString());
+    YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::TABLET_STATS_BUILDER, "Result received at datashard for tableId",
+        {"tabletId", TabletID()},
+        {"tableId", tableId},
+        {"stats", ev->Get()->Stats});
 
     const TUserTable& tableInfo = *TableInfos[tableId];
 
     if (!tableInfo.StatsUpdateInProgress) { // how can this happen?
-        LOG_ERROR_S(ctx, NKikimrServices::TABLET_STATS_BUILDER, "Unexpected async stats update at datashard " << TabletID() << ", for tableId " << tableId);
+        YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::TABLET_STATS_BUILDER, "Unexpected async stats update at datashard for tableId",
+            {"tabletId", TabletID()},
+            {"tableId", tableId});
     }
 
     tableInfo.Stats.DataStats = std::move(ev->Get()->Stats);
@@ -443,10 +663,11 @@ void TDataShard::Handle(TEvPrivate::TEvBuildTableStatsResult::TPtr& ev, const TA
         TStringBuilder names;
         ListTableNames(GetUserTables(), names);
 
-        LOG_ERROR_S(ctx, NKikimrServices::TX_DATASHARD, "Data size " << tableInfo.Stats.DataStats.DataSize.Size
-            << " is higher than threshold of " << (i64)HighDataSizeReportThresholdBytes
-            << " at datashard " << TabletID() << ", for tables " << names
-            << " consider reconfiguring table partitioning settings");
+        YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "Data size is higher than threshold, consider reconfiguring table partitioning settings",
+            {"dataSize", tableInfo.Stats.DataStats.DataSize.Size},
+            {"highDataSizeReportThresholdBytes", (i64)HighDataSizeReportThresholdBytes},
+            {"tabletId", TabletID()},
+            {"names", names});
     }
 }
 
@@ -455,9 +676,11 @@ void TDataShard::Handle(TEvPrivate::TEvBuildTableStatsError::TPtr& ev, const TAc
 
     auto msg = ev->Get();
 
-    LOG_ERROR_S(ctx, NKikimrServices::TABLET_STATS_BUILDER, "Stats rebuilt error '" << msg->Message
-        << "', code: " << ui32(msg->Code)
-        << " at datashard " << TabletID() << ", for tableId " << msg->TableId);
+    YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::TABLET_STATS_BUILDER, "Stats rebuilt error at datashard for tableId",
+        {"error", msg->Message},
+        {"code", ui32(msg->Code)},
+        {"tabletId", TabletID()},
+        {"tableId", msg->TableId});
 
     if (msg->Exception) {
         std::rethrow_exception(msg->Exception);
@@ -473,7 +696,6 @@ void TDataShard::Handle(TEvPrivate::TEvBuildTableStatsError::TPtr& ev, const TAc
 class TDataShard::TTxInitiateStatsUpdate : public NTabletFlatExecutor::TTransactionBase<TDataShard> {
 private:
     TEvDataShard::TEvGetTableStats::TPtr Ev;
-    TAutoPtr<TEvDataShard::TEvGetTableStatsResult> Result;
 
 public:
     TTxInitiateStatsUpdate(TDataShard* ds)
@@ -504,6 +726,8 @@ public:
             table.LastTableChangeTimestamp = ctx.Monotonic();
         }
     }
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         if (Self->State != TShardState::Ready)
@@ -541,9 +765,12 @@ public:
                 stats.SearchHeight = searchHeight;
                 stats.HasSchemaChanges = hasSchemaChanges;
 
-                LOG_INFO_S(ctx, NKikimrServices::TABLET_STATS_BUILDER, "Skipped at datashard " << Self->TabletID() << ", for tableId " << tableId << ": "
-                    << stats.DataStats.ToString() << " PartCount " << stats.PartCount
-                    << (stats.HasSchemaChanges ? ", with schema changes" : ""));
+                YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::TABLET_STATS_BUILDER, "Skipped",
+                    {"tabletId", Self->TabletID()},
+                    {"tableId", tableId},
+                    {"dataStats", stats.DataStats},
+                    {"partCount", stats.PartCount},
+                    {"hasSchemaChanges", (stats.HasSchemaChanges ? ", with schema changes" : "")});
 
                 continue;
             }
@@ -597,7 +824,7 @@ public:
                     shadowSubset->ColdParts.end());
             }
 
-            auto builder = new TActorCoro(MakeHolder<TTableStatsCoroBuilder>(
+            auto builder = new TActorCoro(MakeTableStatsBuilder(
                 TTableStatsCoroBuilderArgs{
                     .ReplyTo = ctx.SelfID,
                     .TabletId = Self->TabletID(),
@@ -634,6 +861,15 @@ public:
     }
 };
 
+void TDataShard::Handle(TEvDataShard::TEvGetTableStats::TPtr& ev, const TActorContext& ctx) {
+    if (ev->Get()->Record.HasHnswIndexBuildId() && !IsFollower() && !StatisticsDisabled) {
+        // Readiness must not depend on the periodic reporting interval. This
+        // transaction starts a builder only when the part statistics changed.
+        Executor()->Execute(new TTxInitiateStatsUpdate(this), ctx);
+    }
+    Executor()->Execute(new TTxGetTableStats(this, ev), ctx);
+}
+
 TDuration TDataShard::GetStatsReportInterval(const TAppData& appData) const {
     const auto& userTables = GetUserTables();
     const bool isBackup = !userTables.empty() && std::all_of(userTables.begin(), userTables.end(),
@@ -666,7 +902,8 @@ void TDataShard::UpdateTableStats(const TActorContext &ctx) {
 
     LastDbStatsUpdateTime = now;
 
-    LOG_INFO_S(ctx, NKikimrServices::TABLET_STATS_BUILDER, "UpdateTableStats at datashard " << TabletID());
+    YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::TABLET_STATS_BUILDER, "UpdateTableStats at datashard",
+        {"tabletId", TabletID()});
 
     Executor()->Execute(new TTxInitiateStatsUpdate(this), ctx);
 }
@@ -675,7 +912,8 @@ void TDataShard::CollectCpuUsage(const TActorContext &ctx) {
     auto* metrics = Executor()->GetResourceMetrics();
     TInstant now = AppData(ctx)->TimeProvider->Now();
 
-    // advance CPU usage collector to the current time and report very-very small usage
+    // Advance CPU usage collectors to the current time and report very small
+    // keyless usage from this bookkeeping operation.
     metrics->CPU.Increment(10, now);
     metrics->TryUpdate(ctx);
 
@@ -695,13 +933,14 @@ void TDataShard::CollectCpuUsage(const TActorContext &ctx) {
         TStringBuilder names;
         ListTableNames(GetUserTables(), names);
 
-        LOG_ERROR_S(ctx, NKikimrServices::TX_DATASHARD, "CPU usage " << cpuPercent
-                    << " is higher than threshold of " << (i64)CpuUsageReportThresholdPercent
-                    << " in-flight Tx: " << TxInFly()
-                    << " immediate Tx: " << ImmediateInFly()
-                    << " readIterators: " << ReadIteratorsInFly()
-                    << " at datashard: " << TabletID()
-                    << " table: " << names);
+        YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "CPU usage is higher than threshold",
+            {"cpuPercent", cpuPercent},
+            {"cpuUsageReportThresholdPercent", (i64)CpuUsageReportThresholdPercent},
+            {"inFlightTx", TxInFly()},
+            {"immediateTx", ImmediateInFly()},
+            {"readIterators", ReadIteratorsInFly()},
+            {"tabletId", TabletID()},
+            {"table", names});
     }
 }
 

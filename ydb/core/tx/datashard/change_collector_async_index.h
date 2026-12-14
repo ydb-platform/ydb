@@ -6,6 +6,10 @@
 #include <util/generic/hash_set.h>
 #include <util/generic/vector.h>
 
+namespace NACLib {
+    class TUserContext;
+}
+
 namespace NKikimr {
 namespace NDataShard {
 
@@ -42,17 +46,23 @@ class TAsyncIndexChangeCollector: public TBaseChangeCollector {
         TArrayRef<const NTable::TUpdateOp> updates);
 
     void Clear();
+    ui64 GetKeySize() const;
 
 public:
-    using TBaseChangeCollector::TBaseChangeCollector;
+    TAsyncIndexChangeCollector(TDataShard* self, IDataShardUserDb& userDb, IBaseChangeCollectorSink& sink,
+        EAsyncIndexKeySizePolicy keySizePolicy)
+        : TBaseChangeCollector(self, userDb, sink)
+        , KeySizePolicy(keySizePolicy)
+    {}
 
     void OnRestart() override;
     bool NeedToReadKeys() const override;
 
     bool Collect(const TTableId& tableId, NTable::ERowOp rop,
-        TArrayRef<const TRawTypeValue> key, TArrayRef<const NTable::TUpdateOp> updates) override;
+        TArrayRef<const TRawTypeValue> key, TArrayRef<const NTable::TUpdateOp> updates, TIntrusivePtr<NACLib::TUserContext> userCtx) override;
 
 private:
+    const EAsyncIndexKeySizePolicy KeySizePolicy;
     mutable THashMap<TTableId, TCachedTags> CachedTags;
 
     // reused between Collect() calls, cleared after every Clear() call

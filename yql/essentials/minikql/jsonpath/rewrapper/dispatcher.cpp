@@ -29,7 +29,7 @@ void AddLibrary(ui32 id, TCompiler compiler, TDeserializer deserializer) {
     if (GetModules()->size() < id) {
         GetModules()->resize(id);
     }
-    GetModules()->at(id - 1) = TLib{id, compiler, deserializer};
+    GetModules()->at(id - 1) = TLib{.Id = id, .Compiler = compiler, .Deserializer = deserializer};
 }
 
 } // namespace NRegistrator
@@ -49,7 +49,7 @@ bool Has(ui32 id) {
         return false;
     }
 
-    return NRegistrator::GetModules()->at(id).Id == id;
+    return NRegistrator::GetModules()->at(id - 1).Id == id;
 }
 
 IRePtr Deserialize(const TStringBuf& serializedRegex) {

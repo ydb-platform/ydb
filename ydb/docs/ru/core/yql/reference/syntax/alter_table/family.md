@@ -1,5 +1,11 @@
 # Создание и изменение групп колонок
 
+{% if oss == true and backend_name == "YDB" %}
+
+{% include [OLTP_only_allow_note](../../../../_includes/only_allow_for_oltp_note.md) %}
+
+{% endif %}
+
 Механизм {% if oss == true and backend_name == "YDB" %}[групп](../../../../concepts/datamodel/table.md#column-groups){% else %}групп{% endif %} колонок позволяет увеличить производительность операций неполного чтения строк путем разделения хранения колонок строковой таблицы на несколько групп. Наиболее часто используемый сценарий — организация хранения редко используемых атрибутов в отдельной группе колонок.
 
 
@@ -37,12 +43,6 @@ ALTER TABLE series_with_families
 
 ### Изменение типа хранилища
 
-{% if oss == true and backend_name == "YDB" %}
-
-{% include [OLTP_only_allow_note](../../../../_includes/only_allow_for_oltp_note.md) %}
-
-{% endif %}
-
 Приведённый ниже код для группы колонок `default` в таблице `series_with_families` сменит тип хранилища на `rot`:
 
 ```yql
@@ -57,39 +57,25 @@ ALTER TABLE series_with_families ALTER FAMILY default SET DATA "rot";
 
 ### Изменение кодека сжатия
 
-{% if oss == true and backend_name == "YDB" %}
+Параметр `COMPRESSION` принимает значения `"off"`, `"lz4"` и `"zstd"`. Параметр `COMPRESSION_LEVEL` принимает значения от `0` до `22` и поддерживается только для ZSTD. Если уровень не указан, сохраняется текущий уровень или используется `1`, если уровень ранее не был задан. Явное значение `0` выбирает уровень по умолчанию библиотеки ZSTD — `3`. При смене кодека на `"off"` или `"lz4"` уровень сбрасывается.
 
-{% include [codec_zstd_allow_for_olap_note](../../../../_includes/codec_zstd_allow_for_olap_note.md) %}
-
-{% endif %}
-
-Приведённый ниже код для группы колонок `default` в таблице `series_with_families` сменит кодек сжатия на `lz4`:
+Приведённый ниже код для группы колонок `default` в таблице `series_with_families` включит сжатие ZSTD с уровнем `5`:
 
 ```yql
-ALTER TABLE series_with_families ALTER FAMILY default SET COMPRESSION "lz4";
+ALTER TABLE series_with_families
+    ALTER FAMILY default SET COMPRESSION "zstd",
+    ALTER FAMILY default SET COMPRESSION_LEVEL 5;
 ```
 
-### Изменение уровня кодека сжатия
-
-{% if oss == true and backend_name == "YDB" %}
-
-{% include [OLAP_only_allow_note](../../../../_includes/only_allow_for_olap_note.md) %}
-
-{% endif %}
-
-Приведённый ниже код для группы колонок `default` в таблице `series_with_families` сменит уровень кодека сжатия, если он поддерживает различные уровни сжатия:
+Для группы, которая уже использует ZSTD, можно изменить только уровень:
 
 ```yql
-ALTER TABLE series_with_families ALTER FAMILY default SET COMPRESSION_LEVEL 5;
+ALTER TABLE series_with_families ALTER FAMILY default SET COMPRESSION_LEVEL 9;
 ```
+
+Подробнее см. в разделе [Сжатие в строковых таблицах](../../../../concepts/compression.md#row-oriented-tables).
 
 ### Изменение режима кэширования
-
-{% if oss == true and backend_name == "YDB" %}
-
-{% include [OLTP_only_allow_note](../../../../_includes/only_allow_for_oltp_note.md) %}
-
-{% endif %}
 
 При переключении режима кэширования на `in_memory` для существующей таблицы через команду `ALTER TABLE`, все страницы, которые ещё не находятся в памяти, будут подгружены автоматически.
 
@@ -101,4 +87,4 @@ ALTER TABLE series_with_families ALTER FAMILY default SET COMPRESSION_LEVEL 5;
 ALTER TABLE series_with_families ALTER FAMILY default SET CACHE_MODE "in_memory";
 ```
 
-Могут быть указаны все параметры группы колонок, описанные в команде [`CREATE TABLE`](../create_table/secondary_index.md)
+Могут быть указаны все параметры группы колонок, описанные в команде [`CREATE TABLE`](../create_table/family.md).

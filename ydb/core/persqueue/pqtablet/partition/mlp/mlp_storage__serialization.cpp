@@ -1,13 +1,17 @@
 #include "mlp_storage.h"
 
-#include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/library/actors/core/log.h>
 
 #include <library/cpp/packedtypes/longs.h>
+#include <util/generic/ymath.h>
 
 namespace NKikimr::NPQ::NMLP {
 
 namespace {
+
+ui64 ReceiveAttemptExpiryToSeconds(TInstant expiry) {
+    return CeilDiv<ui64>(expiry.MicroSeconds(), 1'000'000ULL);
+}
 
 struct TSnapshotMessage {
         union {
@@ -76,13 +80,23 @@ void VarintSerialize(TString& buffer, ui64 value) {
     VarintSerialize(buffer, static_cast<i64>(value));
 }
 
-void VarintDeserialize(const char*& data, i64& value) {
+void EnsureAvailable(const char* data, const char* end, size_t size) {
+    YDB_LOG_ENSURE(data <= end,
+        {"available", std::distance(data, end)});
+    YDB_LOG_ENSURE(static_cast<size_t>(end - data) >= size,
+        {"available", std::distance(data, end)},
+        {"required", size});
+}
+
+void VarintDeserialize(const char*& data, const char* end, i64& value) {
+    EnsureAvailable(data, end, 1);
+    EnsureAvailable(data, end, GetVarintSize(static_cast<ui8>(*data)));
     data += in_long(value, data);
 }
 
-void VarintDeserialize(const char*& data, ui64& value) {
+void VarintDeserialize(const char*& data, const char* end, ui64& value) {
     i64 tmp;
-    VarintDeserialize(data, tmp);
+    VarintDeserialize(data, end, tmp);
     value = tmp;
 }
 
@@ -91,20 +105,23 @@ struct TItemSerializer {
     void Serialize(TString& buffer, const TMsg& msg) {
         buffer.append(reinterpret_cast<const char*>(&msg), sizeof(TMsg));
     }
+    static_assert(std::is_trivially_copyable_v<TMsg>);
 };
 
 template<typename TMsg>
 struct TItemDeserializer {
     bool Deserialize(const char*& data, const char* end, TMsg& msg) {
-        if (data + sizeof(TMsg) > end) {
+        if (data == end) {
             return false;
         }
+        EnsureAvailable(data, end, sizeof(TMsg));
 
         memcpy(&msg, data, sizeof(TMsg));  // TODO BIGENDIAN/LOWENDIAN
         data += sizeof(TMsg);
 
         return true;
     }
+    static_assert(std::is_trivially_copyable_v<TMsg>);
 };
 
 template<>
@@ -129,18 +146,17 @@ struct TItemDeserializer<TSnapshotMessage> {
         if (data == end) {
             return false;
         }
-        AFL_ENSURE(data < end)("d", std::distance(end, data));
-
+        EnsureAvailable(data, end, sizeof(TSnapshotMessage::Common.Value));
         memcpy(&msg.Common.Value, data, sizeof(TSnapshotMessage::Common.Value));  // TODO BIGENDIAN/LOWENDIAN
         data += sizeof(TSnapshotMessage::Common.Value);
 
         ui64 delta;
-        VarintDeserialize(data, delta);
+        VarintDeserialize(data, end, delta);
         LastWriteTimestampDelta += delta;
         msg.WriteTimestampDelta = LastWriteTimestampDelta;
 
         if (msg.Common.Fields.Status == static_cast<ui32>(TStorage::EMessageStatus::Locked)) {
-            VarintDeserialize(data, msg.LockingTimestampMilliSecondsDelta);
+            VarintDeserialize(data, end, msg.LockingTimestampMilliSecondsDelta);
         }
 
         return true;
@@ -163,15 +179,15 @@ struct TItemDeserializer<TAddedMessage> {
     ui64 LastWriteTimestampDelta = 0;
 
     bool Deserialize(const char*& data, const char* end, TAddedMessage& msg) {
-        if (data + sizeof(msg.MessageGroup.Value) + 1 > end) {
+        if (data == end) {
             return false;
         }
-
+        EnsureAvailable(data, end, sizeof(msg.MessageGroup.Value));
         memcpy(&msg.MessageGroup.Value, data, sizeof(msg.MessageGroup.Value));  // TODO BIGENDIAN/LOWENDIAN
         data += sizeof(msg.MessageGroup.Value);
 
         ui64 delta;
-        VarintDeserialize(data, delta);
+        VarintDeserialize(data, end, delta);
         LastWriteTimestampDelta += delta;
         msg.WriteTimestampDelta = LastWriteTimestampDelta;
 
@@ -195,12 +211,11 @@ struct TItemDeserializer<TMessageChange> {
         if (data == end) {
             return false;
         }
-        AFL_ENSURE(data < end)("d", std::distance(end, data));
-
+        EnsureAvailable(data, end, sizeof(TMessageChange::Common.Value));
         memcpy(&msg.Common.Value, data, sizeof(TMessageChange::Common.Value));  // TODO BIGENDIAN/LOWENDIAN
         data += sizeof(TMessageChange::Common.Value);
         if (msg.Common.Fields.Status == static_cast<ui32>(TStorage::EMessageStatus::Locked)) {
-            VarintDeserialize(data, msg.LockingTimestampMilliSecondsDelta);
+            VarintDeserialize(data, end, msg.LockingTimestampMilliSecondsDelta);
         }
 
         return true;
@@ -224,14 +239,13 @@ struct TItemDeserializer<TDLQMessageV1> {
     ui64 LastSeqNo = 0;
 
     bool Deserialize(const char*& data, const char* end, TDLQMessageV1& msg) {
-        if (data + 2 > end) {
+        if (data == end) {
             return false;
         }
-
-        VarintDeserialize(data, msg.Offset);
+        VarintDeserialize(data, end, msg.Offset);
 
         ui64 delta;
-        VarintDeserialize(data, delta);
+        VarintDeserialize(data, end, delta);
         LastSeqNo += delta;
         msg.SeqNo = LastSeqNo;
 
@@ -301,15 +315,19 @@ struct TDeserializerWithOffset {
     }
 
     bool Next(ui64& offset, TMsg& message) {
-        if (Data >= End) {
+        if (Data == End) {
             return false;
         }
+        YDB_LOG_ENSURE(Data < End,
+            {"available", std::distance(Data, End)});
 
         ui64 delta;
-        VarintDeserialize(Data, delta);
+        VarintDeserialize(Data, End, delta);
         LastOffset += delta;
         offset = LastOffset;
 
+        YDB_LOG_ENSURE(Data < End,
+            {"reason", "missing item after offset"});
         return ItemDeserializer.Deserialize(Data, End, message);
     }
 };
@@ -335,9 +353,8 @@ void DeserializeMetrics(TMetrics& metrics, const NKikimrPQ::TMLPMetrics& storedM
 }
 
 bool TStorage::Initialize(const NKikimrPQ::TMLPStorageSnapshot& snapshot) {
-    AFL_ENSURE(snapshot.GetFormatVersion() == 1)("v", snapshot.GetFormatVersion());
-
-    Messages.resize(snapshot.GetMessages().length() / (sizeof(TSnapshotMessage::Common) + 1));
+    YDB_LOG_ENSURE(snapshot.GetFormatVersion() == 1,
+        {"v", snapshot.GetFormatVersion()});
 
     auto& meta = snapshot.GetMeta();
     FirstOffset = meta.GetFirstOffset();
@@ -349,7 +366,7 @@ bool TStorage::Initialize(const NKikimrPQ::TMLPStorageSnapshot& snapshot) {
     DeserializeMetrics(Metrics, snapshot.GetMetrics());
 
     auto fromSnapshot = [](const TSnapshotMessage& message) -> TMessage {
-        TMessage result = {
+        TMessageData result = {
             .Status = message.Common.Fields.Status,
             .Reserve = message.Common.Fields.Reserve,
             .ProcessingCount = message.Common.Fields.ProcessingCount,
@@ -366,38 +383,14 @@ bool TStorage::Initialize(const NKikimrPQ::TMLPStorageSnapshot& snapshot) {
             result.LockingTimestampSign = message.LockingTimestampMilliSecondsDelta < 0;
         }
 
-        return result;
+        return TMessage{std::move(result)};
     };
 
     {
-        bool moveUnlockedOffset = true;
-        bool moveUncommittedOffset = true;
-
         TDeserializer<TSnapshotMessage> deserializer(snapshot.GetMessages());
         TSnapshotMessage snapshot;
-        for (size_t i = 0; deserializer.Next(snapshot); ++i) {
-            auto message = fromSnapshot(snapshot);
-            if (i < Messages.size()) {
-                Messages[i] = message;
-            } else {
-                Messages.push_back(message);
-            }
-
-            const auto& messageStatus = message.GetStatus();
-            if (messageStatus == EMessageStatus::Locked && KeepMessageOrder && message.HasMessageGroupId) {
-                LockedMessageGroupsId.insert(message.MessageGroupIdHash);
-            }
-
-            moveUnlockedOffset = moveUnlockedOffset && messageStatus != EMessageStatus::Delayed && messageStatus != EMessageStatus::Unprocessed;
-            moveUncommittedOffset = moveUncommittedOffset && messageStatus != EMessageStatus::Unprocessed && messageStatus != EMessageStatus::DLQ && messageStatus != EMessageStatus::Locked;
-
-            if (moveUnlockedOffset) {
-                ++FirstUnlockedOffset;
-            }
-
-            if (moveUncommittedOffset) {
-                ++FirstUncommittedOffset;
-            }
+        while (deserializer.Next(snapshot)) {
+            Messages.push_back(fromSnapshot(snapshot));
         }
     }
 
@@ -407,10 +400,7 @@ bool TStorage::Initialize(const NKikimrPQ::TMLPStorageSnapshot& snapshot) {
         TSnapshotMessage snapshot;
         while (deserializer.Next(offset, snapshot)) {
             auto message = fromSnapshot(snapshot);
-            SlowMessages[offset] = message;
-            if (message.GetStatus() == EMessageStatus::Locked && KeepMessageOrder && message.HasMessageGroupId) {
-                LockedMessageGroupsId.insert(message.MessageGroupIdHash);
-            }
+            SlowMessages.insert_or_assign(offset, message);
         }
     }
 
@@ -426,11 +416,33 @@ bool TStorage::Initialize(const NKikimrPQ::TMLPStorageSnapshot& snapshot) {
         }
     }
 
+    for (const auto& externalLockedMessageGroupsId : snapshot.GetExternalLockedMessageGroupsId()) {
+        DoUpdateExternalLockedMessageGroupsId(externalLockedMessageGroupsId, true);
+    }
+
+    for (const auto& receiveAttempt : snapshot.GetReceiveAttempts()) {
+        ReceiveAttempts_[receiveAttempt.GetReceiveAttemptId()] = {
+            .Offsets = {receiveAttempt.GetOffsets().begin(), receiveAttempt.GetOffsets().end()},
+            .Expiry = TInstant::Seconds(receiveAttempt.GetExpirySeconds()),
+        };
+    }
+
+    BuildAndLinkMessageGroups();
     return true;
 }
 
+void TStorage::BuildAndLinkMessageGroups() {
+    YDB_LOG_ENSURE(MessageGroups.Groups.empty(),
+        {"size", MessageGroups.Groups.size()}); // multiple calls?
+    auto linkMessage = [this](ui64 offset, TMessage& message) {
+        UpdateMessageGroupForNewMessage(offset, message);
+    };
+    IterateAllMessagesInOrder(linkMessage);
+}
+
 bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
-    AFL_ENSURE(wal.GetFormatVersion() == 1)("v", wal.GetFormatVersion());
+    YDB_LOG_ENSURE(wal.GetFormatVersion() == 1,
+        {"v", wal.GetFormatVersion()});
 
     DeserializeMetrics(Metrics, wal.GetMetrics());
 
@@ -442,10 +454,6 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
 
     auto removeMessage = [this](const TMessage& message) {
         const auto& messageStatus = message.GetStatus();
-        if (messageStatus == EMessageStatus::Locked && KeepMessageOrder && message.HasMessageGroupId) {
-            LockedMessageGroupsId.erase(message.MessageGroupIdHash);
-        }
-
         if (messageStatus == EMessageStatus::DLQ) {
             DLQMessages.erase(FirstOffset);
         }
@@ -469,15 +477,17 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
 
             auto [message, slowZone] = GetMessageInt(offset);
             if (message) {
-                AFL_ENSURE(!slowZone)("o", offset);
-                SlowMessages[offset] = *message;
+                YDB_LOG_ENSURE(!slowZone,
+                    {"o", offset});
+                SlowMessages.insert_or_assign(offset, *message);
                 continue;
             }
 
             auto it = newMessages.find(offset);
-            AFL_ENSURE(it != newMessages.end())("o", offset);
+            YDB_LOG_ENSURE(it != newMessages.end(),
+                {"o", offset});
             auto& msg = it->second;
-            SlowMessages[offset] = TMessage{
+            TMessageData msgData = TMessageData{
                 .Status = static_cast<ui32>(EMessageStatus::Unprocessed),
                 .ProcessingCount = 0,
                 .DeadlineDelta = 0,
@@ -487,12 +497,15 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
                 .LockingTimestampMilliSecondsDelta = 0,
                 .LockingTimestampSign = 0,
             };
+            auto messageIt = SlowMessages.insert_or_assign(offset, TMessage{std::move(msgData)}).first;
+            UpdateMessageGroupForNewMessage(offset, messageIt->second);
         }
     }
 
     while (!Messages.empty() && FirstOffset < wal.GetFirstOffset()) {
         auto& message = Messages.front();
         if (!SlowMessages.contains(FirstOffset)) {
+            UpdateMessageGroupForRemovedMessage(FirstOffset, message);
             removeMessage(message);
         }
         Messages.pop_front();
@@ -508,7 +521,7 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
         TAddedMessage msg;
         while (deserializer.Next(offset, msg)) {
             if (offset >= GetLastOffset()) {
-                Messages.push_back({
+                Messages.emplace_back(TMessageData{
                     .Status = static_cast<ui32>(EMessageStatus::Unprocessed),
                     .ProcessingCount = 0,
                     .DeadlineDelta = 0,
@@ -518,6 +531,7 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
                     .LockingTimestampMilliSecondsDelta = 0,
                     .LockingTimestampSign = 0,
                 });
+                UpdateMessageGroupForNewMessage(offset, Messages.back());
             }
         }
     }
@@ -537,16 +551,12 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
             if (statusChanged) {
                 removeMessage(*message);
             }
-
+            UpdateMessageGroupOnMessageStatusChange(offset, *message, static_cast<EMessageStatus>(msg.Common.Fields.Status));
             message->Status = msg.Common.Fields.Status;
             message->DeadlineDelta = msg.Common.Fields.DeadlineDelta;
             message->ProcessingCount = msg.Common.Fields.ProcessingCount;
 
             if (statusChanged && message->GetStatus() == EMessageStatus::Locked) {
-                if (KeepMessageOrder && message->HasMessageGroupId) {
-                    LockedMessageGroupsId.insert(message->MessageGroupIdHash);
-                }
-
                 message->LockingTimestampMilliSecondsDelta = std::abs(msg.LockingTimestampMilliSecondsDelta);
                 message->LockingTimestampSign = msg.LockingTimestampMilliSecondsDelta < 0;
             }
@@ -558,7 +568,9 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
         for (auto diff : wal.GetDeletedFromSlowZone()) {
             offset += diff;
             auto it = SlowMessages.find(offset);
-            AFL_ENSURE(it != SlowMessages.end())("o", offset);
+            YDB_LOG_ENSURE(it != SlowMessages.end(),
+                {"o", offset});
+            UpdateMessageGroupForRemovedMessage(offset, it->second);
             removeMessage(it->second);
             SlowMessages.erase(it);
         }
@@ -569,7 +581,7 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
         if (it->first >= firstSlowOffset) {
             break;
         }
-
+        UpdateMessageGroupForRemovedMessage(it->first, it->second);
         removeMessage(it->second);
         it = SlowMessages.erase(it);
     }
@@ -578,10 +590,15 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
         if (wal.HasFirstDLQSeqNo()) {
             auto firstSeqNo = wal.GetFirstDLQSeqNo();
             while(!DLQQueue.empty() && DLQQueue.front().SeqNo < firstSeqNo) {
+                auto it = DLQMessages.find(DLQQueue.front().Offset);
+                if (it != DLQMessages.end() && it->second <= DLQQueue.front().SeqNo) {
+                    DLQMessages.erase(it);
+                }
                 DLQQueue.pop_front();
             }
         } else {
             DLQQueue.clear();
+            DLQMessages.clear();
         }
 
         TDeserializer<TDLQMessageV1> deserializer(wal.GetAddedToDLQMessages());
@@ -595,8 +612,19 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
         }
     }
 
-    FirstUncommittedOffset = std::max(FirstUncommittedOffset, FirstOffset);
-    FirstUnlockedOffset = std::max(FirstUnlockedOffset, FirstOffset);
+    for (const auto& externalLockedMessageGroupsId : wal.GetExternalLockedMessageGroupsId()) {
+        DoUpdateExternalLockedMessageGroupsId(externalLockedMessageGroupsId, true);
+    }
+
+    for (const auto& receiveAttemptId : wal.GetReceiveAttemptDeletes()) {
+        ReceiveAttempts_.erase(receiveAttemptId);
+    }
+    for (const auto& receiveAttempt : wal.GetReceiveAttemptUpserts()) {
+        ReceiveAttempts_[receiveAttempt.GetReceiveAttemptId()] = {
+            .Offsets = {receiveAttempt.GetOffsets().begin(), receiveAttempt.GetOffsets().end()},
+            .Expiry = TInstant::Seconds(receiveAttempt.GetExpirySeconds()),
+        };
+    }
 
     // Reset changes
     Batch = { this };
@@ -668,6 +696,20 @@ bool TStorage::SerializeTo(NKikimrPQ::TMLPStorageSnapshot& snapshot) {
         snapshot.SetDLQMessages(std::move(serializer.Buffer));
     }
 
+    if (KeepMessageOrder) {
+        for (const auto& info : ParentPartitionExternalLockInfo) {
+            auto* msg = snapshot.AddExternalLockedMessageGroupsId();
+            SerializeFullExternalLockedMessageGroupsIdTo(*msg, info);
+        }
+    }
+
+    for (const auto& [receiveAttemptId, attempt] : ReceiveAttempts_) {
+        auto* receiveAttempt = snapshot.AddReceiveAttempts();
+        receiveAttempt->SetReceiveAttemptId(receiveAttemptId);
+        receiveAttempt->MutableOffsets()->Assign(attempt.Offsets.begin(), attempt.Offsets.end());
+        receiveAttempt->SetExpirySeconds(ReceiveAttemptExpiryToSeconds(attempt.Expiry));
+    }
+
     return true;
 }
 
@@ -693,14 +735,23 @@ bool TStorage::TBatch::SerializeTo(NKikimrPQ::TMLPStorageWAL& wal) {
         TSerializerWithOffset<TAddedMessage> serializer;
         serializer.Reserve(NewMessageCount);
 
+        auto add = [&](ui64 offset, const TMessage& message) {
+            TAddedMessage msg;
+            msg.MessageGroup.Fields.HasMessageGroupId = message.HasMessageGroupId;
+            msg.MessageGroup.Fields.MessageGroupIdHash = message.MessageGroupIdHash;
+            msg.WriteTimestampDelta = message.WriteTimestampDelta;
+            serializer.Add(offset, msg);
+        };
+
+        // New messages that were moved to the slow zone within this batch
+        for (auto it = Storage->SlowMessages.lower_bound(FirstNewMessage.value()); it != Storage->SlowMessages.end(); ++it) {
+            add(it->first, it->second);
+        }
+
         for (size_t offset = std::max(FirstNewMessage.value(), Storage->FirstOffset); offset < lastOffset; ++offset) {
             auto [message, _] = Storage->GetMessage(offset);
             if (message) {
-                TAddedMessage msg;
-                msg.MessageGroup.Fields.HasMessageGroupId = message->HasMessageGroupId;
-                msg.MessageGroup.Fields.MessageGroupIdHash = message->MessageGroupIdHash;
-                msg.WriteTimestampDelta = message->WriteTimestampDelta;
-                serializer.Add(offset, msg);
+                add(offset, *message);
             }
         }
 
@@ -735,6 +786,8 @@ bool TStorage::TBatch::SerializeTo(NKikimrPQ::TMLPStorageWAL& wal) {
         auto firstSeqNo = Storage->DLQQueue.begin()->SeqNo;
         wal.SetFirstDLQSeqNo(firstSeqNo);
 
+        auto retentionDeadlineDelta = Storage->GetRetentionDeadlineDelta();
+
         TSerializer<TDLQMessageV1> serializer;
         for (auto [offset, seqNo] : AddedToDLQ) {
             if (seqNo < firstSeqNo) {
@@ -744,6 +797,14 @@ bool TStorage::TBatch::SerializeTo(NKikimrPQ::TMLPStorageWAL& wal) {
             if (it == Storage->DLQMessages.end() || it->second != seqNo) {
                 continue;
             }
+            auto [msg, _] = Storage->GetMessageInt(offset, EMessageStatus::DLQ);
+            if (!msg) {
+                continue;
+            }
+            if (retentionDeadlineDelta && msg->WriteTimestampDelta <= retentionDeadlineDelta.value()) {
+                continue;
+            }
+
             serializer.Add({
                 .Offset = offset,
                 .SeqNo = seqNo
@@ -770,7 +831,43 @@ bool TStorage::TBatch::SerializeTo(NKikimrPQ::TMLPStorageWAL& wal) {
         }
     }
 
+    if (!UpdateExternalLockedMessageGroupsId.empty()) {
+        for (const auto& info : Storage->ParentPartitionExternalLockInfo) {
+            if (!UpdateExternalLockedMessageGroupsId.contains(info.PartitionId)) {
+                continue;
+            }
+            auto* msg = wal.AddExternalLockedMessageGroupsId();
+            Storage->SerializeFullExternalLockedMessageGroupsIdTo(*msg, info);
+        }
+    }
+
+    for (const auto& receiveAttemptId : ReceiveAttemptDeletes) {
+        wal.AddReceiveAttemptDeletes(receiveAttemptId);
+    }
+    for (const auto& [receiveAttemptId, attempt] : ReceiveAttemptUpserts) {
+        auto* receiveAttempt = wal.AddReceiveAttemptUpserts();
+        receiveAttempt->SetReceiveAttemptId(receiveAttemptId);
+        receiveAttempt->MutableOffsets()->Assign(attempt.Offsets.begin(), attempt.Offsets.end());
+        receiveAttempt->SetExpirySeconds(ReceiveAttemptExpiryToSeconds(attempt.Expiry));
+    }
+
     return true;
+}
+
+void TStorage::SerializeFullExternalLockedMessageGroupsIdTo(NKikimrPQ::TExternalLockedMessageGroupsId& msg, const TParentPartitionExternalLockInfo& info) const {
+    Y_ASSERT(KeepMessageOrder);
+    msg.SetParentPartitionId(info.PartitionId);
+    msg.SetGeneration(info.TabletGeneration);
+    msg.SetConsumerGeneration(info.ConsumerGeneration);
+    msg.SetStep(info.ConsumerStep);
+    msg.SetMode(info.ReadWithKeepOrder);
+    if (info.ReadWithKeepOrder == NKikimrPQ::EReadWithKeepOrder::READ_WITH_KEEP_ORDER_BLACKLIST) {
+        auto* blacklist = msg.MutableFullBlacklist();
+        blacklist->MutableParentLockedMessageGroupsIdHash()->Reserve(info.LockedMessageGroupsIdSet.size());
+        for (const auto& messageGroupHash : info.LockedMessageGroupsIdSet) {
+            blacklist->AddParentLockedMessageGroupsIdHash(messageGroupHash);
+        }
+    }
 }
 
 } // namespace NKikimr::NPQ::NMLP

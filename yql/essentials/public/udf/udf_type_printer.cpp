@@ -3,8 +3,7 @@
 
 #include <util/generic/scope.h>
 
-namespace NYql {
-namespace NUdf {
+namespace NYql::NUdf {
 
 class TTypePrinter1: private TStubTypeVisitor {
 public:
@@ -28,9 +27,9 @@ protected:
     void OnTaggedImpl(const TType* baseType, TStringRef tag);
 
 private:
-    void OutStructPayload(ui32 membersCount, TStringRef* membersNames, const TType** membersTypes);
+    void OutStructPayload(ui32 membersCount, const TStringRef* membersNames, const TType** membersTypes);
     void OutTuplePayload(ui32 elementsCount, const TType** elementsTypes);
-    void OutEnumValues(ui32 membersCount, TStringRef* membersNames);
+    void OutEnumValues(ui32 membersCount, const TStringRef* membersNames);
 
 protected:
     const ITypeInfoHelper1& TypeHelper1_;
@@ -87,7 +86,6 @@ protected:
 private:
     void OnPgImpl(ui32 typeId);
 
-private:
     const ITypeInfoHelper2& TypeHelper2_;
 };
 #endif
@@ -170,7 +168,7 @@ void TTypePrinter1::OnStruct(ui32 membersCount, TStringRef* membersNames, const 
     *Output_ << '>';
 }
 
-void TTypePrinter1::OutStructPayload(ui32 membersCount, TStringRef* membersNames, const TType** membersTypes) {
+void TTypePrinter1::OutStructPayload(ui32 membersCount, const TStringRef* membersNames, const TType** membersTypes) {
     for (ui32 i = 0U; i < membersCount; ++i) {
         *Output_ << "'" << std::string_view(membersNames[i]) << "':";
         OutImpl(membersTypes[i]);
@@ -277,7 +275,7 @@ void TTypePrinter1::OnVariant(const TType* underlyingType) {
     *Output_ << '>';
 }
 
-void TTypePrinter1::OutEnumValues(ui32 membersCount, TStringRef* membersNames) {
+void TTypePrinter1::OutEnumValues(ui32 membersCount, const TStringRef* membersNames) {
     for (ui32 i = 0U; i < membersCount; ++i) {
         *Output_ << "'" << std::string_view(membersNames[i]) << '\'';
         if (i < membersCount - 1U) {
@@ -343,5 +341,4 @@ void TTypePrinter::Out(IOutputStream& o) const {
     p.Out(o);
 }
 
-} // namespace NUdf
-} // namespace NYql
+} // namespace NYql::NUdf

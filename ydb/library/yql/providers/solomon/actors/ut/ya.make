@@ -1,6 +1,6 @@
 UNITTEST_FOR(ydb/library/yql/providers/solomon/actors)
 
-IF (SANITIZER_TYPE OR WITH_VALGRIND)
+IF (SANITIZER_TYPE)
     SIZE(MEDIUM)
 ELSE()
     SIZE(SMALL)
@@ -9,6 +9,8 @@ ENDIF()
 INCLUDE(${ARCADIA_ROOT}/ydb/library/yql/tools/solomon_emulator/recipe/recipe.inc)
 
 SRCS(
+    dq_solomon_actors_util_ut.cpp
+    dq_solomon_metrics_queue_ut.cpp
     dq_solomon_write_actor_ut.cpp
     ut_helpers.cpp
 )
@@ -16,7 +18,6 @@ SRCS(
 PEERDIR(
     library/cpp/http/simple
     library/cpp/retry
-    ydb/core/testlib/basics
     ydb/library/testlib/solomon_helpers
     ydb/library/yql/providers/common/ut_helpers
     yql/essentials/minikql/computation/llvm16

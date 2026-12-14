@@ -111,10 +111,11 @@ namespace NLWTrace {
 
         // Shuttle was dropped from orbit
         TShuttlePtr Drop() {
+            auto ret = Detach(); // Detached from orbit on Drop
             UnlessDead([&] {
                 DoDrop();
             });
-            return Detach(); // Detached from orbit on Drop
+            return ret;
         }
 
         TShuttlePtr Detach() {
@@ -309,7 +310,9 @@ namespace NLWTrace {
                         if (shuttle->IsDead()) {
                             *ref = shuttle->Drop();
                         } else {
-                            result = result && shuttle->Fork(cHead);
+                            if (Y_UNLIKELY(!shuttle->Fork(cHead))) {
+                                result = false;
+                            }
                             ref = &shuttle->GetNext();
                         }
                     }

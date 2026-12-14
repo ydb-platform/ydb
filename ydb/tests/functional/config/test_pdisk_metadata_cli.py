@@ -1,15 +1,18 @@
 # -*- coding: utf-8 -*-
 import os
+import hashlib
 import json
+import pytest
 import requests
 import subprocess
 import tempfile
 import time
 import yaml
-import copy
 from hamcrest import assert_that
 import logging
 
+from google.protobuf import json_format, text_format
+from ydb.core.protos.blobstorage_distributed_config_pb2 import TPDiskMetadataRecord
 from ydb.tests.library.common.types import Erasure
 from ydb.tests.library.clients.kikimr_http_client import SwaggerClient
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
@@ -30,6 +33,65 @@ def run_cli(args, input_data=None, allow_nonzero=False):
     return res
 
 
+@pytest.mark.parametrize("accepted", [False, True], ids=["promise", "accept"])
+def test_ballot_metadata_round_trip(tmp_path, accepted):
+    disk = tmp_path / "pdisk"
+    with disk.open("wb") as f:
+        f.truncate(64 << 20)
+    record = TPDiskMetadataRecord()
+    base = record.CommittedStorageConfig
+    base.Generation = 41
+    base.Fingerprint = hashlib.sha1(base.SerializeToString()).digest()
+    record.PromisedBallot.Round = 7
+    record.PromisedBallot.RootId.RawX1 = 1
+    record.PromisedBallot.RootId.RawX2 = 1 << 32
+    if accepted:
+        proposed = record.ProposedStorageConfig
+        proposed.Generation = 42
+        proposed.PrevConfig.CopyFrom(base)
+        proposed.Fingerprint = hashlib.sha1(proposed.SerializeToString()).digest()
+        record.AcceptedBallot.CopyFrom(record.PromisedBallot)
+
+    src = tmp_path / "metadata.pb.txt"
+    metadata = ["admin", "blobstorage", "disk", "metadata"]
+    write = [*metadata, "write", str(disk), "--from-proto", str(src), "--validate-config"]
+    read = [*metadata, "read", str(disk), "--json"]
+
+    def read_record():
+        return json_format.Parse(run_cli(read).stdout, TPDiskMetadataRecord())
+
+    src.write_text(text_format.MessageToString(record))
+    for _ in range(2):
+        run_cli(write)
+        assert read_record() == record
+
+    config = tmp_path / "replacement.yaml"
+    config.write_text(yaml.safe_dump({"metadata": {"kind": "MainConfig", "version": 1, "cluster": ""}, "config": {}}))
+    if not accepted:
+        result = run_cli([*write, "--proposed-yaml", str(config)], allow_nonzero=True)
+        assert result.returncode != 0
+        assert "Cannot use --proposed-yaml with a promised ballot" in result.stderr, result.stderr
+        assert read_record() == record
+
+        base.Generation += 1
+        src.write_text(text_format.MessageToString(record))
+        run_cli([*write, "--committed-yaml", str(config)])
+        edited = read_record()
+        assert edited.PromisedBallot == record.PromisedBallot
+        updated = edited.CommittedStorageConfig
+        assert updated.Generation == base.Generation and updated.PrevConfig.Fingerprint == base.Fingerprint
+        assert updated.ConfigComposite
+        fingerprint = updated.Fingerprint
+        updated.ClearField("Fingerprint")
+        assert fingerprint == hashlib.sha1(updated.SerializeToString()).digest()
+        return
+    for modifier in (["--clear-proposed"], ["--proposed-yaml", str(config)], ["--committed-yaml", str(config)]):
+        result = run_cli([*write, *modifier], allow_nonzero=True)
+        assert result.returncode != 0, modifier
+        assert "with an accepted ballot" in result.stderr, result.stderr
+        assert read_record() == record, modifier
+
+
 class TestPDiskMetadata(object):
     metadata_section = {
         "kind": "MainConfig",
@@ -46,6 +108,38 @@ class TestPDiskMetadata(object):
             if not ok:
                 logging.debug("node %s distconf json: %s", node_id, body)
             assert_that(ok)
+
+    def check_clean_metadata(self, pdisk_path):
+        clean = run_cli([
+            "admin", "blobstorage", "disk", "metadata", "clean", pdisk_path,
+        ])
+        assert_that("PDisk metadata cleaned" in clean.stdout)
+
+        read = run_cli([
+            "admin", "blobstorage", "disk", "metadata", "read", pdisk_path,
+        ])
+        assert_that(read.returncode == 0)
+        assert_that("No PDisk metadata found" in read.stdout)
+
+        read_json = run_cli([
+            "admin", "blobstorage", "disk", "metadata", "read", pdisk_path, "--json",
+        ])
+        assert_that(json.loads(read_json.stdout) == {})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            yaml_path = os.path.join(tmp, "committed.yaml")
+            read_yaml = run_cli([
+                "admin", "blobstorage", "disk", "metadata", "read", pdisk_path,
+                "--committed-yaml", yaml_path,
+            ], allow_nonzero=True)
+            assert_that(read_yaml.returncode != 0)
+            assert_that("requested YAML files were not written" in (read_yaml.stdout + read_yaml.stderr))
+            assert_that(not os.path.exists(yaml_path))
+
+        clean_again = run_cli([
+            "admin", "blobstorage", "disk", "metadata", "clean", pdisk_path,
+        ])
+        assert_that("PDisk metadata cleaned" in clean_again.stdout)
 
     @classmethod
     def setup_class(cls):
@@ -148,6 +242,7 @@ class TestPDiskMetadata(object):
                 ], allow_nonzero=True)
                 assert_that(res.returncode != 0)
                 assert_that(("validation failed" in res.stdout) or ("validation failed" in res.stderr))
+                self.check_clean_metadata(pdisk_path_n1)
         finally:
             for n in self.cluster.nodes.values():
                 n.start()
@@ -177,9 +272,7 @@ class TestPDiskMetadata(object):
                            "--committed-yaml", yaml_path, "--json"])
             rec = json.loads(res.stdout)
 
-            old_committed = copy.deepcopy(rec.get("CommittedStorageConfig", {}))
-            old_generation = old_committed.get("Generation", 0)
-            old_committed.pop("PrevConfig", None)
+            old_committed = rec["CommittedStorageConfig"]
 
             with open(json_path, 'w') as f:
                 json.dump(rec, f)
@@ -207,12 +300,10 @@ class TestPDiskMetadata(object):
             rec_after = json.loads(res_after.stdout)
 
             new_committed = rec_after.get("CommittedStorageConfig", {})
-            new_prev = copy.deepcopy(new_committed.get("PrevConfig", {}))
-            new_prev.pop("PrevConfig", None)
-
-            assert_that(new_prev)
-            assert_that(new_prev.get("Generation") == old_generation)
-            assert_that(new_prev == old_committed)
-            assert_that("PrevConfig" not in new_prev or not new_prev.get("PrevConfig"))
+            assert_that(new_committed.get("PrevConfig") == {
+                "Generation": old_committed["Generation"],
+                "Fingerprint": old_committed["Fingerprint"],
+                "AllNodes": old_committed["AllNodes"],
+            })
             for n in self.cluster.nodes.values():
                 n.start()

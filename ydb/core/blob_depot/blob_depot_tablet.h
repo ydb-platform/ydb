@@ -5,8 +5,12 @@
 #include "types.h"
 #include "schema.h"
 #include "mon_main.h"
+#include "wakeup_timer.h"
 
+#include <ydb/core/blobstorage/base/utility.h>
+#include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/protos/blob_depot_config.pb.h>
+#include <ydb/core/util/token_bucket.h>
 
 namespace NKikimr::NTesting {
 
@@ -21,7 +25,7 @@ namespace NKikimr::NBlobDepot {
     struct TToken {};
 
     class TBlobDepot
-        : public TActor<TBlobDepot>
+        : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TBlobDepot>>
         , public TTabletExecutedFlat
     {
         struct TEvPrivate {
@@ -30,6 +34,8 @@ namespace NKikimr::NBlobDepot {
                 EvCommitCertainKeys,
                 EvDoGroupMetricsExchange,
                 EvKickSpaceMonitor,
+                EvRunHotWriteAdmission,
+                EvWakeHotWriteAdmission,
                 EvUpdateThroughputs,
                 EvDeliver,
                 EvJsonTimer,
@@ -37,8 +43,45 @@ namespace NKikimr::NBlobDepot {
                 EvUploadResult,
                 EvDeleteResult,
                 EvScanFound,
-                EvScanContinue,
+                EvDeleteThrottleWakeup,
+                EvPutThrottleWakeup,
+                EvMoveDataContinue,
+                EvMoveDataBlobCopied,
+                EvRunCooling,
+                EvResumeS3Scan,
+                EvCoolingTimer,
+                EvS3ProbeWakeup,
+                EvS3ProbeFinished,
             };
+        };
+
+    public:
+        struct TEvMoveDataContinue
+            : TEventLocal<TEvMoveDataContinue, TEvPrivate::EvMoveDataContinue>
+        {};
+
+        struct TEvMoveDataBlobCopied
+            : TEventLocal<TEvMoveDataBlobCopied, TEvPrivate::EvMoveDataBlobCopied>
+        {
+            enum class EResult {
+                OK,
+                NODATA,
+                YELLOW_STOP,
+            };
+            EResult Result;
+            NKikimrBlobDepot::TBlobLocator NewLocator;
+            TVector<ui32> YellowMoveChannels;
+            TVector<ui32> YellowStopChannels;
+
+            TEvMoveDataBlobCopied(EResult result,
+                    NKikimrBlobDepot::TBlobLocator newLocator,
+                    TVector<ui32>&& yellowMoveChannels,
+                    TVector<ui32>&& yellowStopChannels)
+                : Result(result)
+                , NewLocator(std::move(newLocator))
+                , YellowMoveChannels(std::move(yellowMoveChannels))
+                , YellowStopChannels(std::move(yellowStopChannels))
+            {}
         };
 
     public:
@@ -56,7 +99,20 @@ namespace NKikimr::NBlobDepot {
 
         static constexpr TDuration ExpirationTimeout = TDuration::Minutes(1);
 
+        // Upper bound on how many blob sequence numbers one TEvAllocateIds may claim; agents ask for 100 at a time
+        static constexpr ui32 MaxBlobSeqIdsPerAllocation = 1000;
+
         std::shared_ptr<TToken> Token = std::make_shared<TToken>();
+        TControlWrapper MaxLoadedTrashRecords = 1'000'000;
+
+        TControlWrapper S3MaxWritesInFlight = 32;
+        TControlWrapper S3MaxDeletesInFlight = 3;
+        TControlWrapper S3MaxObjectsToDeleteAtOnce = 10;
+
+        // EnableCollectByCompleteDeletionBlock, taken once at tablet start
+        bool DropBarriersOnTabletDeletion = false;
+
+        bool IsDataCoolingEnabled() const { return bool(CoolingIndex); }
 
         struct TAgent {
             struct TConnection {
@@ -66,8 +122,18 @@ namespace NKikimr::NBlobDepot {
             };
 
             std::optional<TConnection> Connection;
+            // Retained after disconnect to reject delayed registrations from older pipe servers.
+            ui64 LastConnectionSequence = 0;
             TInstant ExpirationTimestamp;
             std::optional<ui64> AgentInstanceId;
+            bool SupportsIdRangeExpiry = false;
+            ui64 HotWriteCreditBytes = 0;
+            TMonotonic LastHotWriteCreditRecall;
+
+            // Channel -> highest step whose blob sequence numbers were reclaimed while this agent was away. Handed
+            // to the agent in every TEvRegisterAgentResult (not just the first one after the expiry: the result may
+            // be lost with the pipe, and re-applying it is a no-op) and kept for the rest of this generation.
+            THashMap<ui8, ui32> ExpiredSteps;
 
             THashMap<ui8, TGivenIdRange> GivenIdRanges;
 
@@ -83,9 +149,19 @@ namespace NKikimr::NBlobDepot {
             float LastPushedApproximateFreeSpaceShare = 0.0f;
 
             THashSet<TS3Locator> S3WritesInFlight;
+
+            bool HasGivenIdRanges() const {
+                for (const auto& [channel, range] : GivenIdRanges) {
+                    if (!range.IsEmpty()) {
+                        return true;
+                    }
+                }
+                return false;
+            }
         };
 
         struct TPipeServerContext {
+            ui64 ConnectionSequence = 0;
             std::optional<ui32> NodeId; // as reported by RegisterAgent
             ui64 NextExpectedMsgId = 1;
             std::deque<std::unique_ptr<IEventHandle>> PostponeQ;
@@ -93,6 +169,7 @@ namespace NKikimr::NBlobDepot {
         };
 
         THashMap<TActorId, TPipeServerContext> PipeServers;
+        ui64 NextConnectionSequence = 0;
         THashMap<ui32, TAgent> Agents; // NodeId -> Agent
 
         struct TChannelKind : NBlobDepot::TChannelKind {
@@ -112,12 +189,27 @@ namespace NKikimr::NBlobDepot {
             std::set<ui64> AssimilatedBlobsInFlight;
             std::optional<TBlobSeqId> LastReportedLeastId;
 
-            // Obtain the least BlobSeqId that is not yet committed, but may be written by any agent
-            TBlobSeqId GetLeastExpectedBlobId(ui32 generation) {
-                const auto result = TBlobSeqId::FromSequentalNumber(Index, generation, Min(NextBlobSeqId,
+            // Ensure future allocations are strictly above the invalidated step.
+            void AdvanceNextBlobSeqId(ui32 generation, ui32 invalidatedStep) {
+                auto next = TBlobSeqId::FromSequentalNumber(Index, generation, NextBlobSeqId);
+                if (next.Step <= invalidatedStep) {
+                    next.Step = invalidatedStep + 1;
+                    next.Index = 0;
+                    NextBlobSeqId = next.ToSequentialNumber();
+                }
+            }
+
+            // Same as GetLeastExpectedBlobId, but without the monotonicity bookkeeping -- for monitoring only
+            TBlobSeqId PeekLeastExpectedBlobId(ui32 generation) const {
+                return TBlobSeqId::FromSequentalNumber(Index, generation, Min(NextBlobSeqId,
                     GivenIdRanges.IsEmpty() ? Max<ui64>() : GivenIdRanges.GetMinimumValue(),
                     SequenceNumbersInFlight.empty() ? Max<ui64>() : *SequenceNumbersInFlight.begin(),
                     AssimilatedBlobsInFlight.empty() ? Max<ui64>() : *AssimilatedBlobsInFlight.begin()));
+            }
+
+            // Obtain the least BlobSeqId that is not yet committed, but may be written by any agent
+            TBlobSeqId GetLeastExpectedBlobId(ui32 generation) {
+                const auto result = PeekLeastExpectedBlobId(generation);
                 // this value can't decrease, because it may lead to data loss
                 Y_VERIFY_S(!LastReportedLeastId || *LastReportedLeastId <= result,
                     "decreasing LeastExpectedBlobId"
@@ -147,15 +239,57 @@ namespace NKikimr::NBlobDepot {
         void Handle(TEvBlobDepot::TEvAllocateIds::TPtr ev);
         TAgent& GetAgent(const TActorId& pipeServerId);
         TAgent& GetAgent(ui32 nodeId);
-        void ResetAgent(TAgent& agent);
+        // Same as GetAgent(pipeServerId), but returns nullptr instead of aborting when the pipe server is already
+        // gone or has been superseded by a newer connection of the same agent
+        TAgent *FindAgent(const TActorId& pipeServerId);
+        void ResetAgent(ui32 nodeId, TAgent& agent);
+        void ScheduleCheckExpiredAgents();
+        void HandleCheckExpiredAgents();
+        void ExpireAgent(ui32 nodeId, TAgent& agent);
+        bool CheckExpiredAgentsScheduled = false;
         void Handle(TEvBlobDepot::TEvPushNotifyResult::TPtr ev);
         void OnSpaceColorChange(NKikimrBlobStorage::TPDiskSpaceColor::E spaceColor, float approximateFreeSpaceShare);
 
+        ui64 HotWriteCreditBytes = 0;
+        std::deque<TEvBlobDepot::TEvHotWriteCredit::TPtr> HotWriteCreditQueue;
+        std::map<TBlobSeqId, ui64> InternalHotWriteCredits;
+        // Smallest first so an unavailable large copy doesn't block another writer that fits.
+        std::map<std::pair<ui64, TActorId>, ui32> InternalHotWriteWaiters;
+        // Charged before the retry event is sent, then transferred to the allocated sequence.
+        std::map<TActorId, ui64> InternalHotWriteGrants;
+        bool PreferInternalHotWrite = true;
+        TTokenBucketBase<TMonotonic> HotWriteBucket;
+        bool HotWriteAdmissionScheduled = false;
+        TWakeupTimer HotWriteAdmissionTimer;
+
+        void Handle(TEvBlobDepot::TEvHotWriteCredit::TPtr ev);
+        bool IsHotWriteAdmissionEnabled() const;
+        ui64 GetHotWriteHeadroom() const;
+        ui64 GetHotWriteCoolingBytesNeeded() const;
+        void ScheduleHotWriteAdmission();
+        void RunHotWriteAdmission();
+        void WakeHotWriteAdmission(TAutoPtr<IEventHandle> ev);
+        void UpdateHotWriteWaiterCount();
+        void DropHotWriteCredits(TAgent& agent);
+        void RecallHotWriteCredits();
+        void RefreshHotWriteRate();
+        ui64 GetAvailableHotWriteBytes() const;
+        void ChargeHotWriteCredits(ui64 bytes);
+        void ReleaseHotWriteCredits(ui64 bytes);
+        void WaitForInternalHotWrite(ui64 bytes, TActorId actor, ui32 eventType);
+        bool CancelInternalHotWriteWait(ui64 bytes, TActorId actor);
+        void ReleaseInternalHotWriteGrant(TActorId actor);
+        void ReleaseInternalBlobSeqId(const TBlobSeqId& blobSeqId);
+        std::optional<TBlobSeqId> TryAllocateInternalBlobSeqId(TChannelInfo& channel, ui64 bytes, TActorId actor);
+        void ReleaseInternalHotWrite(const TBlobSeqId& id);
+
         void ProcessRegisterAgentQ();
 
-        bool ReadyForAgentQueries() const {
-            return Configured && (!Config.GetIsDecommittingGroup() || DecommitState >= EDecommitState::BlocksFinished);
+        bool ReadyForAgentQueries() const;
+        bool CheckBridgeGeneration(ui32 generation) const {
+            return !Config.HasBridgeGroupGeneration() || generation == Config.GetBridgeGroupGeneration();
         }
+        void Handle(TEvBlobDepot::TEvBridgeScan::TPtr ev);
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -166,14 +300,26 @@ namespace NKikimr::NBlobDepot {
         void DefaultSignalTabletActive(const TActorContext&) override {} // signalled explicitly after load is complete
 
         void OnActivateExecutor(const TActorContext&) override {
-            STLOG(PRI_DEBUG, BLOB_DEPOT, BDT24, "OnActivateExecutor", (Id, GetLogId()));
+            YDB_LOG_DEBUG_COMP(BLOB_DEPOT, "OnActivateExecutor",
+                {"marker", "BDT24"},
+                {"id", GetLogId()});
+            if (AppData()->Icb) {
+                auto& controls = AppData()->Icb->BlobDepotControls;
+                TControlBoard::RegisterSharedControl(MaxLoadedTrashRecords, controls.MaxLoadedTrashRecords);
+                TControlBoard::RegisterSharedControl(S3MaxWritesInFlight, controls.S3MaxWritesInFlight);
+                TControlBoard::RegisterSharedControl(S3MaxDeletesInFlight, controls.S3MaxDeletesInFlight);
+                TControlBoard::RegisterSharedControl(S3MaxObjectsToDeleteAtOnce, controls.S3MaxObjectsToDeleteAtOnce);
+            }
+            DropBarriersOnTabletDeletion = AppData()->FeatureFlags.GetEnableCollectByCompleteDeletionBlock();
             Executor()->RegisterExternalTabletCounters(TabletCountersPtr);
             TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_MODE_STARTING] = 1;
             ExecuteTxInitSchema();
         }
 
         void OnLoadFinished() {
-            STLOG(PRI_DEBUG, BLOB_DEPOT, BDT25, "OnLoadFinished", (Id, GetLogId()));
+            YDB_LOG_DEBUG_COMP(BLOB_DEPOT, "OnLoadFinished",
+                {"marker", "BDT25"},
+                {"id", GetLogId()});
             Become(&TThis::StateWork);
             SignalTabletActive(TActivationContext::AsActorContext());
         }
@@ -181,28 +327,34 @@ namespace NKikimr::NBlobDepot {
         void StartOperation() {
             JsonHandler.Setup(SelfId(), Executor()->Generation());
             InitChannelKinds();
+            InitDataCooling();
+            InitS3Manager();
             DoGroupMetricsExchange();
             ProcessRegisterAgentQ();
             KickSpaceMonitor();
             StartDataLoad();
             UpdateThroughputs();
-            InitS3Manager();
             TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_MODE_STARTING] = 0;
             TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_MODE_LOADING_KEYS] = 1;
         }
 
         void StartDataLoad();
         void OnDataLoadComplete();
+        void InitDataCooling();
 
         void OnDetach(const TActorContext&) override {
-            STLOG(PRI_DEBUG, BLOB_DEPOT, BDT26, "OnDetach", (Id, GetLogId()));
+            YDB_LOG_DEBUG_COMP(BLOB_DEPOT, "OnDetach",
+                {"marker", "BDT26"},
+                {"id", GetLogId()});
 
             // TODO: what does this callback mean
             PassAway();
         }
 
         void OnTabletDead(TEvTablet::TEvTabletDead::TPtr& /*ev*/, const TActorContext&) override {
-            STLOG(PRI_DEBUG, BLOB_DEPOT, BDT27, "OnTabletDead", (Id, GetLogId()));
+            YDB_LOG_DEBUG_COMP(BLOB_DEPOT, "OnTabletDead",
+                {"marker", "BDT27"},
+                {"id", GetLogId()});
             PassAway();
         }
 
@@ -244,6 +396,91 @@ namespace NKikimr::NBlobDepot {
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+        void MoveDataCompleted(const TActorContext& ctx) override;
+
+        struct TMoveDataState {
+            enum class EPhase {
+                Idle,
+                ScanningIndex,
+                CopyingBlob,
+                UpdatingIndex,
+                PreparingTrashCheck,
+                CheckingTrash,
+                Vacuum,
+            };
+
+            EPhase Phase = EPhase::Idle;
+            THashSet<ui32> Groups;
+            TActorId RequestSender;
+
+            static constexpr ui32 MaxMoveDataKeysPerTx = 10'000;
+
+            std::optional<TString> Key;
+            ui32 ValueChainIndex = 0;
+            ui32 ValueVersion = 0;
+
+            bool RecordTouched = false;
+            bool NeedsAnotherPass = false;
+
+            TLogoBlobID BlobId;
+            NKikimrBlobDepot::TBlobLocator BlobLocator;
+            NKikimrBlobDepot::TBlobLocator NewBlobLocator;
+            TBlobSeqId NewBlobSeqId;
+            THashMap<TLogoBlobID, NKikimrBlobDepot::TBlobLocator> BlobIdToNewLocator;
+            TSet<TBlobSeqId> ProtectedBlobSeqIds;
+            bool ApplyingIndexUpdate = false;
+
+            ui64 RecordsScanned = 0;
+
+            enum class ETrashStatus {
+                WaitingForGC,
+                Finished,
+            };
+            std::unordered_set<std::tuple<ui8, ui32>> ChannelGroups;
+
+            bool IsInProgress() const {
+                return Phase != EPhase::Idle;
+            }
+
+            ui64 GetCopyBytes() const {
+                return ui64(BlobLocator.GetTotalDataLen()) + BlobLocator.GetFooterLen();
+            }
+
+            void ScanFromCurrentKey(ui32 valueChainIndex = 0);
+
+            bool IsBlobMovingInProgress() const {
+                return Phase == EPhase::ScanningIndex ||
+                    Phase == EPhase::CopyingBlob ||
+                    Phase == EPhase::UpdatingIndex;
+            }
+        };
+
+        ui64 MoveDataOperationId = 0;
+        TMoveDataState MoveData;
+        TDeque<TEvTablet::TEvMoveData::TPtr> MoveDataRequestsQueue;
+        TActorId CopyBlobActorId;
+
+        void Handle(TEvTablet::TEvMoveData::TPtr ev);
+        void Handle(TEvMoveDataBlobCopied::TPtr ev);
+
+        bool ValidateMoveDataGroups(const THashSet<ui32>& moveDataGroups, const TActorId& sender) const;
+        bool NeedMoveBlob(const NKikimrBlobDepot::TBlobLocator& locator) const;
+        void StartMoveData(THashSet<ui32>&& moveDataGroups, const TActorId& sender);
+        void ContinueMoveData();
+        TMoveDataState::ETrashStatus GetTrashStatus();
+        void CheckTrash();
+        bool StartMoveDataBlobCopy();
+        void RestartMoveDataScan();
+        void ProcessMoveDataQueue();
+        void FinishMoveData(const TActorContext& ctx);
+        void CancelMoveData();
+
+        class TTxMoveDataScan;
+        class TTxMoveDataUpdateIndex;
+        class TMoveDataCopyActor;
+
+        ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
         void Execute(std::unique_ptr<NTabletFlatExecutor::TTransactionBase<TBlobDepot>> tx) {
             Executor()->Execute(tx.release(), TActivationContext::AsActorContext());
         }
@@ -255,6 +492,7 @@ namespace NKikimr::NBlobDepot {
         // Configuration
 
         bool Configured = false;
+        bool RestartingForConfigChange = false;
         NKikimrBlobDepot::TBlobDepotConfig Config;
 
         void Handle(TEvBlobDepot::TEvApplyConfig::TPtr ev);
@@ -276,6 +514,8 @@ namespace NKikimr::NBlobDepot {
 
         class TData;
         std::unique_ptr<TData> Data;
+        class TCoolingIndex;
+        std::unique_ptr<TCoolingIndex> CoolingIndex;
 
         void Handle(TEvBlobDepot::TEvCommitBlobSeq::TPtr ev);
         void Handle(TEvBlobDepot::TEvDiscardSpoiledBlobSeq::TPtr ev);
@@ -308,7 +548,7 @@ namespace NKikimr::NBlobDepot {
 
         bool OnRenderAppHtmlPage(NMon::TEvRemoteHttpInfo::TPtr ev, const TActorContext&) override;
 
-        void RenderMainPage(IOutputStream& s);
+        void RenderMainPage(IOutputStream& s, const TString& nonce);
         NJson::TJsonValue RenderJson(bool pretty);
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -364,6 +604,7 @@ namespace NKikimr::NBlobDepot {
         void Handle(TEvBlobStorage::TEvControllerGroupMetricsExchange::TPtr ev);
         void Handle(TEvBlobDepot::TEvPushMetrics::TPtr ev);
         void UpdateThroughputs(bool reschedule = true);
+        void UpdateAgentsBlockingGC();
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // Validation

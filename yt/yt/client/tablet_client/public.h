@@ -36,6 +36,8 @@ DEFINE_ENUM(ETabletState,
 constexpr ETabletState MinValidTabletState = ETabletState::Mounting;
 constexpr ETabletState MaxValidTabletState = ETabletState::FrozenMounting;
 
+constexpr int MaxTabletCount = 10'000;
+
 // Keep in sync with NRpcProxy::NProto::ETableReplicaMode.
 DEFINE_ENUM(ETableReplicaMode,
     ((Sync)           (0))
@@ -98,6 +100,15 @@ YT_DEFINE_ERROR_ENUM(
     ((TabletIsInIntermediateState)            (1744))
     ((HunkTabletStoreToggleConflict)          (1745))
     ((HunkStoreAllocationFailed)              (1746))
+    ((TabletResharded)                        (1747))
+    ((ReadOnlySmoothMovementStage)            (1748))
+    ((CellHasNoLeader)                        (1749))
+    ((TabletReplicationEraIsUnknown)          (1750))
+    ((ReplicationFenceConflict)               (1751))
+
+    // Test error codes.
+    ((TestingFailureBeforeWrite)              (1798))
+    ((TestingFailureAfterWrite)               (1799))
 );
 
 DEFINE_ENUM(EInMemoryMode,
@@ -117,6 +128,8 @@ extern const TTabletCellId NullTabletCellId;
 
 using TTabletId = NObjectClient::TObjectId;
 extern const TTabletId NullTabletId;
+
+using TReplicationStreamId = TTabletId;
 
 using TStoreId = NObjectClient::TObjectId;
 extern const TStoreId NullStoreId;
@@ -222,11 +235,6 @@ DEFINE_ENUM(ETabletActionState,
     ((AbortingSmoothMove)       (13))
 );
 
-DEFINE_ENUM(ETabletServiceFeatures,
-    ((WriteGenerations)         (0))
-    ((SharedWriteLocks)         (1))
-);
-
 DEFINE_ENUM(ERowMergerType,
     ((Legacy)               (0))
     ((Watermark)            (1))
@@ -245,6 +253,7 @@ DEFINE_ENUM(ESecondaryIndexKind,
     ((Unique)                   (2))
 );
 
+struct TUnfoldedColumns;
 struct TIndexInfo;
 
 DEFINE_ENUM(ETableToIndexCorrespondence,
@@ -267,6 +276,7 @@ DECLARE_REFCOUNTED_STRUCT(TTableMountInfo)
 DECLARE_REFCOUNTED_STRUCT(TTabletInfo)
 DECLARE_REFCOUNTED_STRUCT(TTableReplicaInfo)
 DECLARE_REFCOUNTED_STRUCT(ITableMountCache)
+DECLARE_REFCOUNTED_STRUCT(TReshardRedirectionHint)
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -52,6 +52,19 @@ namespace NTxMediator {
             str << "}";
             return str.Str();
         }
+
+        static TString DumpTxIds(const TVector<TTx>& v) {
+            TStringBuilder stream;
+            stream << '{';
+            for (auto it = v.begin(); it != v.end(); ++it) {
+                if (it != v.begin()) {
+                    stream << ", ";
+                }
+                stream << it->TxId;
+            }
+            stream << '}';
+            return std::move(stream);
+        }
     };
 
     struct TCoordinatorStep {
@@ -273,7 +286,7 @@ typedef ui64 TCoordinatorId;
 using NTabletFlatExecutor::ITransaction;
 using NActors::TActorContext;
 
-class TTxMediator : public TActor<TTxMediator>, public NTabletFlatExecutor::TTabletExecutedFlat {
+class TTxMediator : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TTxMediator>>, public NTabletFlatExecutor::TTabletExecutedFlat {
     struct TConfig {
         ui64 CoordinatorsVersion;
         TCoordinators::TPtr CoordinatorSeletor;

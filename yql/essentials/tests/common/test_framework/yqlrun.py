@@ -46,12 +46,15 @@ def safe_symlink(src, dst):
 class YQLRun(object):
 
     def __init__(self, udfs_dir=None, prov='yt', use_sql2yql=False, keep_temp=True, binary=None, gateway_config=None,
-                 fs_config=None, extra_args=[], cfg_dir=None, support_udfs=True, langver=None):
+                 fs_config=None, extra_args=[], cfg_dir=None, support_udfs=True, langver=None, fuzz_universal=False,
+                 patch_cfg_file=None, secure_params={}, udfs=None):
         if binary is None:
             self.yqlrun_binary = yql_utils.yql_binary_path(os.getenv('YQL_YQLRUN_PATH') or 'yql/tools/yqlrun/yqlrun')
         else:
             self.yqlrun_binary = binary
         self.extra_args = extra_args
+        # None loads the directory for legacy callers; an empty list loads no UDFs.
+        self.udfs = udfs
 
         try:
             self.sql2yql_binary = yql_utils.yql_binary_path(os.getenv('YQL_SQL2YQL_PATH') or 'yql/essentials/tools/sql2yql/sql2yql')
@@ -59,7 +62,13 @@ class YQLRun(object):
             self.sql2yql_binary = None
 
         try:
-            self.udf_resolver_binary = yql_utils.yql_binary_path(os.getenv('YQL_UDFRESOLVER_PATH') or 'yql/essentials/tools/udf_resolver/udf_resolver')
+            udf_resolver_path = os.getenv('YQL_UDFRESOLVER_PATH')
+            if udf_resolver_path:
+                self.udf_resolver_binary = yql_utils.yql_binary_path(udf_resolver_path)
+            else:
+                self.udf_resolver_binary = yql_utils.yql_binary_path_with_impl(
+                    'yql/essentials/tools/udf_resolver/udf_resolver'
+                )
         except Exception:
             self.udf_resolver_binary = None
 
@@ -83,6 +92,7 @@ class YQLRun(object):
             text_format.Merge(gateway_config, self.gateway_config)
 
         yql_utils.merge_default_gateway_cfg(cfg_dir or 'yql/essentials/cfg/tests', self.gateway_config)
+        yql_utils.merge_gateway_cfg_patch(patch_cfg_file, self.gateway_config)
 
         self.fs_config = file_storage_pb2.TFileStorageConfig()
 
@@ -102,6 +112,8 @@ class YQLRun(object):
             self.gateway_config.SqlCore.TranslationFlags.extend(flags)
 
         self.langver = langver
+        self.fuzz_universal = fuzz_universal
+        self.secure_params = secure_params
 
     def yql_exec(self, program=None, program_file=None, files=None, urls=None,
                  run_sql=False, verbose=False, check_error=True, tables=None, pretty_plan=True,
@@ -128,11 +140,16 @@ class YQLRun(object):
         syntax_version = yql_utils.get_syntax_version(program)
         ansi_lexer = yql_utils.ansi_lexer_enabled(program)
 
+        binary = self.yqlrun_binary
+
         if run_sql and self.use_sql2yql:
+            binary = self.sql2yql_binary
+
             orig_sql = program_file + '.orig_sql'
             shutil.copy2(program_file, orig_sql)
+
             cmd = [
-                self.sql2yql_binary,
+                binary,
                 orig_sql,
                 '--yql',
                 '--output=' + program_file,
@@ -142,6 +159,7 @@ class YQLRun(object):
                 cmd.append('--ansi-lexer')
             env = {
                 'YQL_DETERMINISTIC_MODE': '1',
+                'YQL_LINEAGE_CHECK': os.environ.get('YQL_LINEAGE_CHECK', '1'),
                 # XXX: Using UTC timezone is vital for deterministric
                 # behaviour of ClickHouse datetime machinery.
                 'TZ': 'UTC0'
@@ -192,7 +210,11 @@ class YQLRun(object):
             cmd += '--tmp-dir=%(res_dir)s ' % locals()
 
         if self.udfs_path is not None and "--test-partial-typecheck" not in self.extra_args:
-            cmd += '--udfs-dir=%(udfs_dir)s ' % locals()
+            if self.udfs is None:
+                cmd += '--udfs-dir=%(udfs_dir)s ' % locals()
+            else:
+                for path in yql_utils.get_udf_paths(self.udfs_path, self.udfs):
+                    cmd += '--udf={} '.format(path)
 
         if ansi_lexer:
             cmd += '--ansi-lexer '
@@ -209,8 +231,10 @@ class YQLRun(object):
         if self.extra_args:
             cmd += " ".join(self.extra_args) + " "
 
-        cmd += '--mounts=' + yql_utils.get_mount_config_file() + ' '
         cmd += '--validate-result-format '
+        cmd += '--fuzz-untyped-lambda '
+        if self.fuzz_universal:
+            cmd += '--fuzz-universal '
 
         if files:
             for f in files:
@@ -290,6 +314,9 @@ class YQLRun(object):
         if run_sql and not self.use_sql2yql:
             cmd += '--sql '
 
+        for name, value in self.secure_params.items():
+            cmd += '--custom-tokens %s=%s ' % (name, value)
+
         if parameters:
             parameters_file = res_file_path('params.yson')
             with open(parameters_file, 'w') as f:
@@ -301,6 +328,7 @@ class YQLRun(object):
 
         env = {
             'YQL_DETERMINISTIC_MODE': '1',
+            'YQL_LINEAGE_CHECK': os.environ.get('YQL_LINEAGE_CHECK', '1'),
             # XXX: Using UTC timezone is vital for deterministric
             # behaviour of ClickHouse datetime machinery.
             'TZ': 'UTC0'
@@ -322,18 +350,59 @@ class YQLRun(object):
             yql_utils.log('GDB launch command:')
             yql_utils.log('(cd "%s" && %s ya tool gdb --args %s)' % (res_dir, env_setters, cmd.replace(udfs_dir, debug_udfs_dir)))
 
-        proc_result = yatest.common.process.execute(cmd.strip().split(), check_exit_code=False, cwd=res_dir, env=env)
+        stderr_file = res_file_path('stderr.txt')
+        with open(stderr_file, 'w') as stderr:
+            proc_result = yatest.common.process.execute(
+                command=cmd.strip().split(),
+                stderr=stderr,
+                check_exit_code=False,
+                cwd=res_dir,
+                env=env,
+            )
+
         if proc_result.exit_code != 0 and check_error:
             with open(err_file, 'r') as f:
                 err_file_text = f.read()
+
             yql_utils.skip_on_ubsan_known_failure(err_file_text)
-            assert 0, \
-                'Command\n%(command)s\n finished with exit code %(code)d, stderr:\n\n%(stderr)s\n\nerror file:\n%(err_file)s' % {
-                    'command': cmd,
-                    'code': proc_result.exit_code,
-                    'stderr': proc_result.std_err,
-                    'err_file': err_file_text
-                }
+
+            with open(stderr_file, 'r') as f:
+                stderr_file_text = f.read()
+
+            def truncated(s, limit=8):
+                lines = s.split('\n')
+                if limit < len(lines):
+                    lines = ['..[snippet truncated]..'] + lines[-limit:]
+                return '\n'.join(lines)
+
+            err_file_text = truncated(err_file_text)
+            stderr_file_text = truncated(stderr_file_text)
+
+            assert False, (
+                'binary %(binary)s exited with code %(code)d\n'
+                '\n'
+                'Res    File: %(results_file)s\n'
+                'Opt    File: %(opt_file)s\n'
+                'Plan   File: %(plan_file)s\n'
+                'Err    File: %(err_file)s\n'
+                'StdErr File: %(stderr_file)s\n'
+                '\n'
+                '%(stderr_file_text)s\n'
+                '\n'
+                '%(err_file_text)s\n'
+                '\n'
+                'See a full command in a Log file below:'
+            ) % {
+                'binary': os.path.basename(binary),
+                'code': proc_result.exit_code,
+                'results_file': results_file,
+                'opt_file': opt_file,
+                'plan_file': plan_file,
+                'stderr_file': stderr_file,
+                'stderr_file_text': stderr_file_text,
+                'err_file': err_file,
+                'err_file_text': err_file_text,
+            }
 
         if os.path.exists(results_file) and os.stat(results_file).st_size == 0:
             os.unlink(results_file)  # kikimr yql-exec compatibility

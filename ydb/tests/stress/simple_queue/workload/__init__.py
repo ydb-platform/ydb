@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import copy
 import os
 import random
@@ -9,8 +9,6 @@ import threading
 import socket
 import collections
 import itertools
-import queue
-import traceback
 import ydb
 from ydb.tests.stress.common.instrumented_pools import InstrumentedQuerySessionPool
 from library.python.monlib.metric_registry import MetricRegistry
@@ -22,8 +20,8 @@ def random_string(size):
     return ''.join(random.choices(string.ascii_lowercase, k=size))
 
 
-def generate_blobs(count=32):
-    return [random_string(idx * BLOB_MIN_SIZE) for idx in range(1, count + 1)]
+def generate_blobs(count=32, blob_min_size=BLOB_MIN_SIZE):
+    return [random_string(idx * blob_min_size) for idx in range(1, count + 1)]
 
 
 class EventKind(object):
@@ -34,6 +32,9 @@ class EventKind(object):
     ADD_COLUMN_DEFAULT = 'add_column_default'
     DROP_COLUMN = 'drop_column'
 
+    SET_DEFAULT = 'set_default'
+    DROP_DEFAULT = 'drop_default'
+
     READ_TABLE = 'read_table'
 
     WRITE = 'write'
@@ -42,6 +43,8 @@ class EventKind(object):
 
     BATCH_UPDATE = 'batch_update'
     BATCH_DELETE = 'batch_delete'
+
+    COMPACT = 'compact_table'
 
     @classmethod
     def periodic_tasks_column(cls):
@@ -63,6 +66,8 @@ class EventKind(object):
         return (
             cls.ADD_COLUMN_DEFAULT,
             cls.DROP_COLUMN,
+            cls.SET_DEFAULT,
+            cls.DROP_DEFAULT,
         )
 
     @classmethod
@@ -74,6 +79,7 @@ class EventKind(object):
         return (
             cls.ADD_COLUMN,
             cls.DROP_TABLE,
+            cls.COMPACT,
         )
 
     @classmethod
@@ -85,6 +91,9 @@ class EventKind(object):
             cls.ADD_COLUMN_DEFAULT,
             cls.DROP_COLUMN,
 
+            cls.SET_DEFAULT,
+            cls.DROP_DEFAULT,
+
             cls.READ_TABLE,
 
             cls.FIND_OUTDATED,
@@ -94,6 +103,8 @@ class EventKind(object):
             cls.BATCH_DELETE,
             cls.BATCH_UPDATE,
 
+            cls.COMPACT,
+
             cls.CREATE_TABLE
         )
 
@@ -102,14 +113,10 @@ def get_table_description(table_name, mode, in_memory):
     if mode == "row":
         store_entry = "STORE = ROW,"
         ttl_entry = """TTL = Interval("PT240S") ON `timestamp` AS SECONDS,"""
-    elif mode == "column":
-        store_entry = "STORE = COLUMN,"
-        ttl_entry = ""
-    else:
-        raise RuntimeError("Unkown mode: {}".format(mode))
-
-    if in_memory:
-        families_entry = """
+        # Keep LZ4 compression for row tables only.
+        value_entry = "value Utf8 FAMILY lz4_family NOT NULL,"
+        if in_memory:
+            families_entry = """
             FAMILY default (
                 CACHE_MODE = "in_memory"
             ),
@@ -117,17 +124,26 @@ def get_table_description(table_name, mode, in_memory):
                 CACHE_MODE = "in_memory",
                 COMPRESSION = "lz4"
             ),"""
-    else:
-        families_entry = """
+        else:
+            families_entry = """
             FAMILY lz4_family (
                 COMPRESSION = "lz4"
             ),"""
+    elif mode == "column":
+        store_entry = "STORE = COLUMN,"
+        ttl_entry = ""
+        # Column tables do not support a FAMILY clause, so neither LZ4
+        # compression nor in_memory CACHE_MODE can be expressed here.
+        value_entry = "value Utf8 NOT NULL,"
+        families_entry = ""
+    else:
+        raise RuntimeError("Unkown mode: {}".format(mode))
 
     return f"""
         CREATE TABLE `{table_name}` (
             key Uint64 NOT NULL,
             `timestamp` Uint64 NOT NULL,
-            value Utf8 FAMILY lz4_family NOT NULL,
+            {value_entry}
             PRIMARY KEY (key),
             {families_entry}
             INDEX by_timestamp GLOBAL ON (`timestamp`)
@@ -225,25 +241,26 @@ class WorkloadStats(object):
 
 
 class YdbQueue(object):
-    def __init__(self, idx, database, stats, driver, pool, mode, in_memory):
-        self.working_dir = os.path.join(database, socket.gethostname().split('.')[0].replace('-', '_') + "_" + str(idx))
+    def __init__(self, idx, database, stats, driver, pool, mode, in_memory, blob_min_size=BLOB_MIN_SIZE, table_name=None):
+        self.working_dir = os.path.join(database, socket.gethostname().split('.')[0].replace('-', '_') + f"_{mode}_" + str(idx))
         self.copies_dir = os.path.join(self.working_dir, 'copies')
-        self.table_name = self.table_name_with_timestamp()
+        self.table_name = table_name if table_name is not None else self.table_name_with_timestamp()
         self.queries = {}
         self.pool = pool
         self.driver = driver
         self.stats = stats
-        self.blobs = generate_blobs(16)
+        self.blobs = generate_blobs(16, blob_min_size)
         self.blobs_iter = itertools.cycle(self.blobs)
         self.outdated_period = 60 * 2
         self.database = database
         self.ops = ydb.BaseRequestSettings().with_operation_timeout(19).with_timeout(20)
-        self.driver.scheme_client.make_directory(self.working_dir)
-        self.driver.scheme_client.make_directory(self.copies_dir)
+        self._make_directory(self.working_dir)
+        self._make_directory(self.copies_dir)
         self.mode = mode
         self.in_memory = in_memory
         print("Working dir %s" % self.working_dir)
-        self.prepare_new_queue(self.table_name)
+        if table_name is None:
+            self.prepare_new_queue(self.table_name)
         # a queue with tables to drop
         self.drop_queue = collections.deque()
         # a set with keys that are ready to be removed
@@ -251,6 +268,25 @@ class YdbQueue(object):
         self.outdated_keys_max_size = 50
         # a dict with table_name -> set of column ids
         self.alter_column_ids = dict()
+        # a dict with table_name -> set of column ids that currently have a DEFAULT expression
+        self.columns_with_default = dict()
+        # guards concurrent reads/writes of alter_column_ids and columns_with_default
+        self._lock = threading.Lock()
+
+    def _make_directory(self, path):
+        # Several workloads (or standalone instances) on the same host share this
+        # directory and may create it concurrently; schemeshard then reports a
+        # transient "path exists but creating right now" (Overloaded). make_directory
+        # is otherwise idempotent, so retry briefly until the concurrent create settles.
+        deadline = time.time() + 60
+        while True:
+            try:
+                self.driver.scheme_client.make_directory(path)
+                return
+            except ydb.issues.Overloaded:
+                if time.time() > deadline:
+                    raise
+                time.sleep(0.2)
 
     def table_name_with_timestamp(self, working_dir=None):
         if working_dir is not None:
@@ -270,7 +306,7 @@ class YdbQueue(object):
 
     def send_query(self, query, parameters, event_kind):
         try:
-            result_list = self.pool.execute_with_retries(query, parameters=parameters, retry_settings=ydb.RetrySettings(max_retries=0), settings=self.ops)
+            result_list = self.pool.execute_with_retries(query, parameters=parameters, retry_settings=ydb.RetrySettings(max_retries=0), settings=self.ops, operation_name=event_kind)
             self.update_stats(event_kind)
             return result_list
         except ydb.Error as e:
@@ -314,21 +350,14 @@ class YdbQueue(object):
 
     def generate_alter_column_id(self):
         val = random.randint(1, 100000)
-        while val in self.alter_column_ids.get(self.table_name, set()):
-            val = random.randint(1, 100000)
-        self.alter_column_ids.setdefault(self.table_name, set()).add(val)
+        with self._lock:
+            while val in self.alter_column_ids.get(self.table_name, set()):
+                val = random.randint(1, 100000)
+            self.alter_column_ids.setdefault(self.table_name, set()).add(val)
         return val
 
     def read_table(self):
-        it = self.send_query("SELECT `key` FROM `{}`".format(self.table_name), None, EventKind.READ_TABLE)
-        try:
-            while it is not None:
-                self.update_stats(EventKind.READ_TABLE)
-                it = next(it)
-        except ydb.Error as e:
-            self.stats.save_event(EventKind.READ_TABLE, e.status)
-        except StopIteration:
-            return
+        self.send_query("SELECT `key` FROM `{}`".format(self.table_name), None, EventKind.READ_TABLE)
 
     def remove_outdated(self):
         try:
@@ -352,7 +381,7 @@ class YdbQueue(object):
 
     def update_outdated_keys(self, resp):
         if resp is not None:
-            self.outdated_keys.append(resp.rows)
+            self.outdated_keys.append(resp[0].rows)
 
     def find_outdated(self):
         # ensure queue is not large enough
@@ -391,35 +420,78 @@ class YdbQueue(object):
         self.send_query(query=query, event_kind=EventKind.WRITE, parameters=parameters)
 
     def add_column(self):
+        val = self.generate_alter_column_id()
         query = "ALTER TABLE `{table_name}` ADD COLUMN column_{val} Utf8".format(
             table_name=self.table_name,
-            val=self.generate_alter_column_id(),
+            val=val,
         )
-
         self.send_query(query, parameters=None, event_kind=EventKind.ADD_COLUMN)
 
     def add_column_default(self):
+        col_id = self.generate_alter_column_id()
         query = "ALTER TABLE `{table_name}` ADD COLUMN column_{val} Utf8 NOT NULL DEFAULT '{default_value}'".format(
             table_name=self.table_name,
-            val=self.generate_alter_column_id(),
+            val=col_id,
             default_value=random_string(10),
         )
-
-        self.send_query(query, parameters=None, event_kind=EventKind.ADD_COLUMN_DEFAULT)
+        result = self.send_query(query, parameters=None, event_kind=EventKind.ADD_COLUMN_DEFAULT)
+        if result is not None:
+            with self._lock:
+                self.columns_with_default.setdefault(self.table_name, set()).add(col_id)
 
     def drop_column(self):
-        if len(self.alter_column_ids.get(self.table_name, set())) == 0:
+        with self._lock:
+            candidates = list(self.alter_column_ids.get(self.table_name, set()))
+        if not candidates:
             return
 
-        val = random.choice(list(self.alter_column_ids[self.table_name]))
-        self.alter_column_ids[self.table_name].remove(val)
-
+        val = random.choice(candidates)
         query = "ALTER TABLE `{table_name}` DROP COLUMN column_{val}".format(
             table_name=self.table_name,
             val=val,
         )
+        result = self.send_query(query, parameters=None, event_kind=EventKind.DROP_COLUMN)
+        if result is not None:
+            with self._lock:
+                self.alter_column_ids.get(self.table_name, set()).discard(val)
+                self.columns_with_default.get(self.table_name, set()).discard(val)
 
-        self.send_query(query, parameters=None, event_kind=EventKind.DROP_COLUMN)
+    def set_default(self):
+        with self._lock:
+            candidates = list(self.alter_column_ids.get(self.table_name, set()))
+        if not candidates:
+            return
+
+        val = random.choice(candidates)
+        query = "ALTER TABLE `{table_name}` ALTER COLUMN column_{val} SET DEFAULT '{default_value}'".format(
+            table_name=self.table_name,
+            val=val,
+            default_value=random_string(10),
+        )
+        result = self.send_query(query, parameters=None, event_kind=EventKind.SET_DEFAULT)
+        if result is not None:
+            with self._lock:
+                self.columns_with_default.setdefault(self.table_name, set()).add(val)
+
+    def drop_default(self):
+        with self._lock:
+            candidates = list(self.columns_with_default.get(self.table_name, set()))
+        if not candidates:
+            return
+
+        val = random.choice(candidates)
+        query = "ALTER TABLE `{table_name}` ALTER COLUMN column_{val} DROP DEFAULT".format(
+            table_name=self.table_name,
+            val=val,
+        )
+        result = self.send_query(query, parameters=None, event_kind=EventKind.DROP_DEFAULT)
+        if result is not None:
+            with self._lock:
+                self.columns_with_default.get(self.table_name, set()).discard(val)
+
+    def compact_table(self):
+        query = "ALTER TABLE `{}` COMPACT WITH (CASCADE = true)".format(self.table_name)
+        self.send_query(query, parameters=None, event_kind=EventKind.COMPACT)
 
     def drop_table(self):
         duplicates = set()
@@ -429,14 +501,7 @@ class YdbQueue(object):
                 continue
 
             duplicates.add(candidate)
-            session = self.pool.acquire()
-            try:
-                session.drop_table(candidate, settings=self.ops)
-                self.update_stats(EventKind.DROP_TABLE)
-            except ydb.Error as e:
-                self.stats.save_event(EventKind.DROP_TABLE, e.status)
-            finally:
-                self.pool.release(session)
+            self.send_query("DROP TABLE `{}`".format(candidate), None, EventKind.DROP_TABLE)
 
     def batch_update(self):
         blob = next(self.blobs_iter)
@@ -453,44 +518,31 @@ class YdbQueue(object):
         self.send_query("BATCH DELETE FROM `{}` WHERE `timestamp` <= $timestamp;".format(self.table_name), parameters, EventKind.BATCH_DELETE)
 
 
-class Workload:
-    def __init__(self, endpoint, database, duration, mode):
-        self.database = database
-        self.driver = ydb.Driver(ydb.DriverConfig(endpoint, database))
-        self.pool = InstrumentedQuerySessionPool(self.driver, size=200)
+class WorkloadWorker:
+    def __init__(self, workload, blob_min_size, table_names=None):
         self.round_size = 1000
-        self.duration = duration
-        self.delayed_events = queue.Queue()
-        self.workload_stats = WorkloadStats(*EventKind.list())
-        # TODO: run both modes in parallel?
-        self.mode = mode
-        self.ydb_queues = [
-            YdbQueue(idx, database, self.workload_stats, self.driver, self.pool, self.mode, False)
-            for idx in range(2)
-        ]
+        self.duration = workload.duration
+        self.workload_stats = workload.workload_stats
+        self.mode = workload.mode
+        self.stop_event = workload.stop_event
+        in_memory_modes = [False, False]
         if self.mode == "row":
-            self.ydb_queues.append(YdbQueue(len(self.ydb_queues), database, self.workload_stats, self.driver, self.pool, self.mode, True))
-        self.pool_semaphore = threading.BoundedSemaphore(value=100)
-        self.worker_exception = []
+            in_memory_modes.append(True)
+        self.ydb_queues = [
+            YdbQueue(idx, workload.database, self.workload_stats, workload.driver, workload.pool,
+                     self.mode, in_memory, blob_min_size, table_names[idx] if table_names is not None else None)
+            for idx, in_memory in enumerate(in_memory_modes)
+        ]
 
     def random_points(self, size=1):
         return set([random.randint(0, self.round_size) for _ in range(size)])
-
-    def wrapper(self, f):
-        try:
-            if len(self.worker_exception) == 0:
-                f()
-        except Exception as e:
-            self.worker_exception.append(traceback.format_exc(e))
-        finally:
-            self.pool_semaphore.release()
 
     def loop(self):
         started_at = time.time()
         round_id_it = itertools.count(start=1)
         queue_it = itertools.cycle(self.ydb_queues)
 
-        while time.time() - started_at < self.duration:
+        while not self.stop_event.is_set() and time.time() - started_at < self.duration:
 
             for ydb_queue in self.ydb_queues:
                 yield ydb_queue.list_working_dir
@@ -509,7 +561,7 @@ class Workload:
                 schedule.extend([(point, op) for point in self.random_points()])
 
             for op in EventKind.basic_schema_row() if self.mode == 'row' else EventKind.basic_schema_column():
-                schedule.extend([(point, op) for point in self.random_points(size=10)])
+                schedule.extend([(point, op) for point in self.random_points(size=30)])
 
             for op in EventKind.periodic_tasks_row() if self.mode == 'row' else EventKind.periodic_tasks_column():
                 schedule.extend([(point, op) for point in self.random_points(size=50)])
@@ -520,7 +572,7 @@ class Workload:
             print("Round schedule %s" % schedule)
             for step_id in range(self.round_size):
 
-                if time.time() - started_at > self.duration:
+                if self.stop_event.is_set() or time.time() - started_at > self.duration:
                     break
 
                 ydb_queue = next(queue_it)
@@ -540,20 +592,48 @@ class Workload:
                     schedule.popleft()
                     yield getattr(ydb_queue, op)
 
+    def start(self):
+        for operation in self.loop():
+            if self.stop_event.is_set():
+                break
+            operation()
+
+
+class Workload:
+    def __init__(self, endpoint, database, duration, mode, *, stop_event=None):
+        self.database = database
+        self.duration = duration
+        self.mode = mode
+        self.stop_event = stop_event if stop_event is not None else threading.Event()
+        self.workload_stats = WorkloadStats(*EventKind.list())
+        self.driver = ydb.Driver(ydb.DriverConfig(endpoint, database))
+        self.driver.wait(timeout=30, fail_fast=True)
+        self.pool = InstrumentedQuerySessionPool(self.driver, size=10, unique_suffix=mode)
+        self.workers = []
+        table_names = None
+        for blob_min_size in (128, 128, BLOB_MIN_SIZE, BLOB_MIN_SIZE):
+            worker = WorkloadWorker(self, blob_min_size, table_names)
+            self.workers.append(worker)
+            if table_names is None:
+                table_names = [ydb_queue.table_name for ydb_queue in worker.ydb_queues]
+
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
+        self.stop()
         self.pool.stop()
         self.driver.stop()
 
+    def stop(self):
+        self.stop_event.set()
+
     def start(self):
-        pool = ThreadPoolExecutor()
-        for lambda_call in self.loop():
-            if len(self.worker_exception) == 0:
-                self.pool_semaphore.acquire()
-                pool.submit(self.wrapper, lambda_call)
-            else:
-                assert False, f"Worker exceptions {self.worker_exception}"
-        pool.shutdown(wait=True)
+        with ThreadPoolExecutor(max_workers=len(self.workers)) as pool:
+            futures = [pool.submit(worker.start) for worker in self.workers]
+            try:
+                for future in as_completed(futures):
+                    future.result()
+            finally:
+                self.stop()
         self.workload_stats.print_stats()

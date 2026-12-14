@@ -1,5 +1,5 @@
 #include <ydb/core/tx/tiering/tier/object.h>
-#include <ydb/core/tx/tiering/tier/s3_uri.h>
+#include <ydb/core/util/s3_uri/s3_uri.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -42,6 +42,7 @@ Y_UNIT_TEST_SUITE(S3SettingsConversion) {
             SecretKey: "SId:secret-key"
             AccessKey: "SId:access-key"
             Region: "ru-central1"
+            UseVirtualAddressing: false
         )", &output));
         ValidateConversion(input, output);
     }
@@ -67,6 +68,7 @@ Y_UNIT_TEST_SUITE(S3SettingsConversion) {
             SecretKey: "SId:secret-key"
             AccessKey: "SId:access-key"
             Region: "ru-central1"
+            UseVirtualAddressing: false
         )", &output));
         ValidateConversion(input, output);
     }
@@ -77,7 +79,7 @@ Y_UNIT_TEST_SUITE(S3SettingsConversion) {
             "http://bucket.s3.yandexcloud.net:8080/my-folder/subfolder",
         };
         for (const auto& input : uris) {
-            NTiers::TS3Uri uri = NTiers::TS3Uri::ParseUri(input).DetachResult();
+            NS3::TS3Uri uri = NS3::TS3Uri::ParseUri(input).DetachResult();
             UNIT_ASSERT_STRINGS_EQUAL_C(uri.GetEndpoint(), "s3.yandexcloud.net:8080/my-folder/subfolder", input);
             UNIT_ASSERT_STRINGS_EQUAL_C(uri.GetBucket(), "bucket", input);
         }
@@ -89,7 +91,7 @@ Y_UNIT_TEST_SUITE(S3SettingsConversion) {
             "http://storage.yandexcloud.net:8080///my-folder/subfolder/bucket//",
         };
         for (const auto& input : uris) {
-            NTiers::TS3Uri uri = NTiers::TS3Uri::ParseUri(input).DetachResult();
+            NS3::TS3Uri uri = NS3::TS3Uri::ParseUri(input).DetachResult();
             UNIT_ASSERT_STRINGS_EQUAL_C(uri.GetEndpoint(), "storage.yandexcloud.net:8080/my-folder/subfolder", input);
             UNIT_ASSERT_STRINGS_EQUAL_C(uri.GetBucket(), "bucket", input);
         }
@@ -103,7 +105,7 @@ Y_UNIT_TEST_SUITE(S3SettingsConversion) {
             "http://bucket.my-s3.net/",
         };
         for (const auto& input : uris) {
-            NTiers::TS3Uri uri = NTiers::TS3Uri::ParseUri(input).DetachResult();
+            NS3::TS3Uri uri = NS3::TS3Uri::ParseUri(input).DetachResult();
             UNIT_ASSERT_STRINGS_EQUAL_C(uri.GetBucket(), "bucket", input);
         }
     }

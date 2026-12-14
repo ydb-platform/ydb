@@ -22,6 +22,7 @@ class TColumnSchema {
         YDB_ACCESSOR_DEF(TString, Name);
         YDB_ACCESSOR_DEF(NScheme::TTypeInfo, TypeInfo);
         YDB_FLAG_ACCESSOR(Nullable, true);
+        YDB_FLAG_ACCESSOR(DictionaryEncoding, false);
 
         std::optional<std::map<TString, TString>> ColumnCompression;
 
@@ -98,5 +99,10 @@ public:
     void RebootTablets(const TString& tableName);
     void WaitTabletDeletionInHive(ui64 tabletId, TDuration duration);
 };
+
+// Runs ALTER TABLE ... COMPACT on a standalone column table: returns once its shards have nothing left to merge.
+// Not for a table in a column store (the request is refused) and not for a planner other than tiling++ (it is answered
+// at once, nothing is compacted).
+void CompactColumnTable(TKikimrRunner& kikimr, const TString& tablePath, const TDuration timeout = TDuration::Seconds(60));
 }
 }

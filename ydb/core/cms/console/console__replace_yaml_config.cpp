@@ -7,7 +7,10 @@
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/library/yaml_config/yaml_config.h>
 #include <yql/essentials/public/issue/protos/issue_severity.pb.h>
+#include <yql/essentials/public/issue/yql_issue_message.h>
 #include <ydb/core/base/appdata.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CMS_CONFIGS
 
 namespace NKikimr::NConsole {
 
@@ -65,10 +68,11 @@ public:
         return MakeHolder<NActors::IEventHandle>(Sender, ctx.SelfID, ev.Release());
     }
 
-    void HandleError(const TString& error, const TActorContext& ctx) {
+    void HandleError(const TString& error, const TActorContext& ctx,
+            Ydb::StatusIds::StatusCode status = Ydb::StatusIds::BAD_REQUEST) {
         Error = true;
         auto ev = MakeHolder<TEvConsole::TEvGenericError>();
-        ev->Record.SetYdbStatus(Ydb::StatusIds::BAD_REQUEST);
+        ev->Record.SetYdbStatus(status);
         auto *issue = ev->Record.AddIssues();
         issue->set_severity(NYql::TSeverityIds::S_ERROR);
         issue->set_message(error);
@@ -109,15 +113,28 @@ public:
         TConfigsManager *self,
         TEvConsole::TEvSetYamlConfigRequest::TPtr &ev)
             : TTxReplaceYamlConfigBase(self, ev)
+            , ConsoleCommitContext(ev->Get()->ConsoleCommitContext)
     {
     }
 
     bool Execute(TTransactionContext &txc, const TActorContext &ctx) override
     {
+        if (ConsoleCommitContext) {
+            const auto& commit = *ConsoleCommitContext;
+            if (!Self->IsCurrentConfigSession(commit.Sender, commit.PipeServer)) {
+                HandleError("Console commit session is obsolete", ctx, Ydb::StatusIds::ABORTED);
+                return true;
+            }
+            if (Self->YamlVersion != commit.YamlVersion) {
+                HandleError("Console config changed while the commit was pending", ctx, Ydb::StatusIds::ABORTED);
+                return true;
+            }
+        }
+
         NIceDb::TNiceDb db(txc.DB);
 
         TUpdateConfigOpContext opCtx;
-        Self->ReplaceMainConfigMetadata(Config, false, opCtx);
+        Self->ReplaceMainConfigMetadata(Config, Force, opCtx);
         if (!Force) {
             Self->ValidateMainConfig(opCtx);
         }
@@ -134,6 +151,10 @@ public:
             Cluster = opCtx.Cluster;
             Modify = opCtx.UpdatedConfig != Self->MainYamlConfig || Self->YamlDropped;
 
+            // Snapshot unknown/deprecated fields detected at upload time so the UI can
+            // highlight them later without re-resolving the (expensive) config on each view.
+            BuildYamlConfigUnknownFields(opCtx.UnknownFields, opCtx.DeprecatedFields, UpdatedUnknownFields);
+
             if (IngressDatabase) {
                 WarnDatabaseBypass = true;
             }
@@ -146,7 +167,8 @@ public:
                     // set config dropped by default to support rollback to previous versions
                     // where new config layout is not supported
                     // it will lead to ignoring config from new versions
-                    .Update<Schema::YamlConfig::Dropped>(true);
+                    .Update<Schema::YamlConfig::Dropped>(true)
+                    .Update<Schema::YamlConfig::UnknownFields>(UpdatedUnknownFields.SerializeAsString());
 
                 /* Later we shift this boundary to support rollback and history */
                 db.Table<Schema::YamlConfig>().Key(Version)
@@ -157,8 +179,9 @@ public:
                 Error = true;
                 auto ev = MakeHolder<TEvConsole::TEvGenericError>();
                 ev->Record.SetYdbStatus(Ydb::StatusIds::BAD_REQUEST);
-                ErrorReason = "Unknown keys in config.";
                 Response = FillResponse(opCtx, ev, NYql::TSeverityIds::S_ERROR, ctx);
+                ErrorReason = NYql::IssuesFromMessageAsString(
+                    Response->Get<TEvConsole::TEvGenericError>()->Record.GetIssues());
             } else if (!Force) {
                 auto ev = MakeHolder<TEvConsole::TEvReplaceYamlConfigResponse>();
                 Response = FillResponse(opCtx, ev, NYql::TSeverityIds::S_WARNING, ctx);
@@ -176,7 +199,7 @@ public:
 
     void Complete(const TActorContext &ctx) override
     {
-        LOG_DEBUG(ctx, NKikimrServices::CMS_CONFIGS, "TTxReplaceMainYamlConfig Complete");
+        YDB_LOG_DEBUG_CTX(ctx, "TTxReplaceMainYamlConfig Complete");
 
         ctx.Send(Response.Release());
 
@@ -194,6 +217,7 @@ public:
 
             Self->YamlVersion = Version + 1;
             Self->MainYamlConfig = UpdatedMainConfig;
+            Self->MainYamlConfigUnknownFields = std::move(UpdatedUnknownFields);
             Self->YamlDropped = false;
 
             Self->VolatileYamlConfigs.clear();
@@ -237,9 +261,11 @@ public:
     }
 
 private:
+    const std::optional<TEvConsole::TEvSetYamlConfigRequest::TConsoleCommitContext> ConsoleCommitContext;
     ui32 Version;
     TString Cluster;
     TString UpdatedMainConfig;
+    NKikimrConsole::TYamlConfigUnknownFields UpdatedUnknownFields;
 };
 
 class TConfigsManager::TTxReplaceDatabaseYamlConfig
@@ -265,7 +291,7 @@ public:
         NIceDb::TNiceDb db(txc.DB);
 
         TUpdateDatabaseConfigOpContext opCtx;
-        Self->ReplaceDatabaseConfigMetadata(Config, false, opCtx);
+        Self->ReplaceDatabaseConfigMetadata(Config, Force, opCtx);
         if (!Force) {
             Self->ValidateDatabaseConfig(opCtx);
         }
@@ -307,7 +333,7 @@ public:
                 DoInternalAudit(txc, ctx);
 
                 db.Table<Schema::DatabaseYamlConfigs>().Key(TargetDatabase, Version + 1)
-                    .Update<Schema::DatabaseYamlConfigs::Config>(Config);
+                    .Update<Schema::DatabaseYamlConfigs::Config>(UpdatedDatabaseConfig);
 
                 /* Later we shift this boundary to support rollback and history */
                 db.Table<Schema::DatabaseYamlConfigs>().Key(TargetDatabase, Version)
@@ -318,8 +344,9 @@ public:
                 Error = true;
                 auto ev = MakeHolder<TEvConsole::TEvGenericError>();
                 ev->Record.SetYdbStatus(Ydb::StatusIds::BAD_REQUEST);
-                ErrorReason = "Unknown keys in config.";
                 Response = FillResponse(opCtx, ev, NYql::TSeverityIds::S_ERROR, ctx);
+                ErrorReason = NYql::IssuesFromMessageAsString(
+                    Response->Get<TEvConsole::TEvGenericError>()->Record.GetIssues());
             } else if (!Force) {
                 auto ev = MakeHolder<TEvConsole::TEvReplaceYamlConfigResponse>();
                 Response = FillResponse(opCtx, ev, NYql::TSeverityIds::S_WARNING, ctx);
@@ -359,7 +386,7 @@ public:
 
     void Complete(const TActorContext &ctx) override
     {
-        LOG_DEBUG(ctx, NKikimrServices::CMS_CONFIGS, "TTxReplaceDatabaseYamlConfig Complete");
+        YDB_LOG_DEBUG_CTX(ctx, "TTxReplaceDatabaseYamlConfig Complete");
 
         ctx.Send(Response.Release());
 

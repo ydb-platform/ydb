@@ -2,21 +2,31 @@
 
 #include <ydb/core/persqueue/events/events.h>
 #include <ydb/core/persqueue/public/describer/describer.h>
+#include <ydb/library/actors/core/actorsystem_fwd.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 #include <ydb/public/api/protos/ydb_topic.pb.h>
-#include <ydb/library/actors/core/actorsystem_fwd.h>
 
 namespace NACLib {
+
 class TUserToken;
-}
+
+} // namespace NACLib
 
 namespace NKikimr::NPQ::NMLP {
 
-enum EEv : ui32 {
+enum class EOperationResult : ui8 {
+    Success = 0,
+    NotFound = 1,
+    NotInFlight = 2,
+    Failed = 3,
+};
+
+enum class EEv : ui32 {
     EvReadResponse = InternalEventSpaceBegin(NPQ::NEvents::EServices::MLP),
     EvWriteResponse,
     EvChangeResponse,
     EvPurgeResponse,
+    EvDescribeResponse,
     EvEnd
 };
 
@@ -25,9 +35,15 @@ struct TMessageId {
     ui64 Offset;
 };
 
-struct TEvWriteResponse : public NActors::TEventLocal<TEvWriteResponse, EEv::EvWriteResponse> {
+struct TEvWriteResponse : public NActors::TEventLocal<TEvWriteResponse, static_cast<ui32>(EEv::EvWriteResponse)> {
+
+    // Not SUCCESS when the topic write mode rejected the whole request before any tablet call.
+    // Then Messages is empty: UNAVAILABLE is retryable, BAD_REQUEST is not.
+    Ydb::StatusIds::StatusCode Status = Ydb::StatusIds::SUCCESS;
+    TString ErrorDescription;
 
     NDescriber::EStatus DescribeStatus;
+    ui64 BalancerTabletId = 0;
 
     struct TMessage {
         size_t Index;
@@ -38,7 +54,7 @@ struct TEvWriteResponse : public NActors::TEventLocal<TEvWriteResponse, EEv::EvW
     std::vector<TMessage> Messages;
 };
 
-struct TEvReadResponse : public NActors::TEventLocal<TEvReadResponse, EEv::EvReadResponse> {
+struct TEvReadResponse : public NActors::TEventLocal<TEvReadResponse, static_cast<ui32>(EEv::EvReadResponse)> {
 
     TEvReadResponse(Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS, TString&& errorDescription = {})
         : Status(status)
@@ -48,20 +64,25 @@ struct TEvReadResponse : public NActors::TEventLocal<TEvReadResponse, EEv::EvRea
 
     Ydb::StatusIds::StatusCode Status;
     TString ErrorDescription;
+    ui64 BalancerTabletId = 0;
 
     struct TMessage {
         TMessageId MessageId;
         Ydb::Topic::Codec Codec;
         TString Data;
-        THashMap<TString, TString> MessageMetaAttributes;
         TInstant SentTimestamp;
         TString MessageGroupId;
+        TString MessageDeduplicationId;
+        std::optional<ui32> ApproximateReceiveCount;
+        std::optional<TInstant> ApproximateFirstReceiveTimestamp;
+        std::unordered_multimap<TString, TString> Attributes;
     };
     std::vector<TMessage> Messages;
+    TDuration WaitDuration; // How long the request waited in the partition for messages to appear
 };
 
 
-struct TEvChangeResponse : public NActors::TEventLocal<TEvChangeResponse, EEv::EvChangeResponse> {
+struct TEvChangeResponse : public NActors::TEventLocal<TEvChangeResponse, static_cast<ui32>(EEv::EvChangeResponse)> {
 
     TEvChangeResponse(Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS, TString&& errorDescription = {})
         : Status(status)
@@ -71,15 +92,16 @@ struct TEvChangeResponse : public NActors::TEventLocal<TEvChangeResponse, EEv::E
 
     Ydb::StatusIds::StatusCode Status;
     TString ErrorDescription;
+    ui64 BalancerTabletId = 0;
 
     struct TResult {
         TMessageId MessageId;
-        bool Success = false;
+        EOperationResult Status = EOperationResult::Failed;
     };
     std::vector<TResult> Messages;
 };
 
-struct TEvPurgeResponse : public NActors::TEventLocal<TEvPurgeResponse, EEv::EvPurgeResponse> {
+struct TEvPurgeResponse : public NActors::TEventLocal<TEvPurgeResponse, static_cast<ui32>(EEv::EvPurgeResponse)> {
 
     TEvPurgeResponse(Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS, TString&& errorDescription = {})
         : Status(status)
@@ -89,6 +111,22 @@ struct TEvPurgeResponse : public NActors::TEventLocal<TEvPurgeResponse, EEv::EvP
 
     Ydb::StatusIds::StatusCode Status;
     TString ErrorDescription;
+};
+
+struct TEvDescribeResponse : public NActors::TEventLocal<TEvDescribeResponse, static_cast<ui32>(EEv::EvDescribeResponse)> {
+    TEvDescribeResponse(Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS, TString&& errorDescription = {})
+        : Status(status)
+        , ErrorDescription(std::move(errorDescription))
+    {
+    }
+
+    Ydb::StatusIds::StatusCode Status;
+    TString ErrorDescription;
+
+    TInstant TopicCreated;
+    ui64 ApproximateMessageCount;
+    ui64 ApproximateDelayedMessageCount;
+    ui64 ApproximateLockedMessageCount;
 };
 
 
@@ -101,7 +139,7 @@ struct TWriterSettings {
         TString MessageBody;
         std::optional<TString> MessageGroupId;
         std::optional<TString> MessageDeduplicationId;
-        std::optional<TString> SerializedMessageAttributes;
+        std::unordered_multimap<TString, TString> Attributes;
         TDuration Delay;
     };
     std::vector<TMessage> Messages;
@@ -117,10 +155,14 @@ struct TReaderSettings {
     TString DatabasePath;
     TString TopicName;
     TString Consumer;
-    TDuration WaitTime = TDuration::Zero();
-    TDuration VisibilityTimeout = TDuration::Seconds(30);
+    std::optional<TDuration> WaitTime;
+    std::optional<TDuration> ProcessingTimeout;
     ui32 MaxNumberOfMessage = 1;
-    bool UncompressMessages = false;
+    std::vector<TString> SkipMessageGroups; // TODO remove after SQS migration was finished
+
+    // SQS FIFO receive-request-attempt-id replay. When set, repeated reads with the same
+    // attempt id within the configured period return the same messages.
+    TString ReceiveAttemptId;
 
     TIntrusiveConstPtr<NACLib::TUserToken> UserToken;
 };
@@ -177,5 +219,16 @@ struct TPurgerSettings {
 // Return TEvPurgeResponse
 IActor* CreatePurger(const NActors::TActorId& parentId, TPurgerSettings&& settings);
 
+// Return TEvDescribeResponse
+struct TDescribeSettings {
+    TString DatabasePath;
+    TString TopicName;
+    TString Consumer;
 
-} // NKikimr::NPQ::NMLP
+    TIntrusiveConstPtr<NACLib::TUserToken> UserToken;
+};
+
+// Return TEvDescribeResponse
+IActor* CreateDescriber(const NActors::TActorId& parentId, TDescribeSettings&& settings);
+
+} // namespace NKikimr::NPQ::NMLP

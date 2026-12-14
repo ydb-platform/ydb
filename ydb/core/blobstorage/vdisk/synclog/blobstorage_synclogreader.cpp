@@ -9,6 +9,8 @@
 #include <ydb/core/blobstorage/vdisk/common/vdisk_response.h>
 #include <ydb/core/blobstorage/base/vdisk_priorities.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT BS_SYNCLOG
+
 using namespace NKikimrServices;
 using namespace NKikimr::NSyncLog;
 
@@ -33,21 +35,20 @@ namespace NKikimr {
                                     ui64 syncedLsn,
                                     ui64 dbBirthLsn,
                                     const NSyncLog::TLogEssence *e,
-                                    std::function<TString()> reportInternals) {
-            // NOTE: we use dbBirthLsn to handle read requests, below I describe why.
-            //       After lost data recovery, we would like syncer to start with DbBirthLsn,
-            //       because there is no need to sync previous records (they are obtained during
-            //       full sync and other VDisks already have them). Unfortunately internal
-            //       SyncLog structures start from 0 (because there were no puts). We can update
-            //       these internal structure by committing a new entry point for SyncLog,
-            //       but we decided to use DbBirthLsn that we got from Syncer only for calculating
-            //       reply to read message. It seems simpler, no changes to db local recovery
-            //       process, no new records, just calculations.
+                                    std::function<TString()> reportInternals,
+                                    std::optional<ui64> confirmedLsnForReadAfter) {
+            // Recovery establishes DbBirthLsn as the logical SyncLog base and persists it
+            // through the keeper's entry point. Keep the explicit lower bound for older
+            // entry points and snapshots taken before the keeper applies the recovered base.
             ui64 logStartLsn = Max(e->LogStartLsn, dbBirthLsn + 1);
 
             // check that syncedLsn is enough to sync from log
             if (syncedLsn + 1 < logStartLsn) {
                 return TWhatsNextOutcome(EWnFullSync);
+            } else if (confirmedLsnForReadAfter && syncedLsn <= *confirmedLsnForReadAfter &&
+                    syncedLsn > Max(e->LastMemLsn, e->LastDiskLsn)) {
+                // A captured Hull baseline can cover a gap at the end of SyncLog.
+                return TWhatsNextOutcome(EWnDiskSynced);
             } else {
                 if (e->MemLogEmpty && e->DiskLogEmpty) {
                     // SyncLog is empty, we can only compare LogStartLsn with syncedLsn
@@ -156,21 +157,24 @@ namespace NKikimr {
 
             void Bootstrap(const TActorContext &ctx) {
                 Become(&TThis::StateInitFunc);
-                ctx.Send(KeeperId, new TEvSyncLogSnapshot());
+                const auto* request = Ev->Get();
+                const ui32 orderNumber = SlCtx->VCtx->Top->GetOrderNumber(TVDiskIdShort(SourceVDisk));
+                ctx.Send(KeeperId, new TEvSyncLogSnapshot(orderNumber, request->GetReadCursor().SyncedLsn,
+                        request->Record.HasReadAfter()));
             }
 
             void Finish(const TActorContext &ctx,
                         NKikimrProto::EReplyStatus status,
                         ui64 lsn,
                         bool finished) {
-                LOG_DEBUG(ctx, BS_SYNCLOG,
-                          VDISKP(SlCtx->VCtx->VDiskLogPrefix,
-                                "SYNCLOG REPLY: SourceVDisk# %s guid# %" PRIu64 " lsn# %" PRIu64,
-                                SourceVDisk.ToString().data(), static_cast<ui64>(VDiskIncarnationGuid), lsn));
+                YDB_LOG_DEBUG_CTX(ctx, VDISKP(SlCtx->VCtx->VDiskLogPrefix, "SYNCLOG REPLY: SourceVDisk# %s guid# %" PRIu64 " lsn# %" PRIu64, SourceVDisk.ToString().data(), static_cast<ui64>(VDiskIncarnationGuid), lsn));
 
                 auto result = std::make_unique<TEvBlobStorage::TEvVSyncResult>(status, SelfVDiskId,
                     TSyncState(VDiskIncarnationGuid, lsn), finished, SlCtx->VCtx->GetOutOfSpaceState().GetLocalStatusFlags(),
                     Now, SlCtx->IFaceMonGroup.SyncReadResMsgsPtr(), nullptr, Ev->GetChannel());
+                if (const auto& record = Ev->Get()->Record; record.HasReadAfter()) {
+                    *result->Record.MutableReadAfter() = record.GetReadAfter();
+                }
                 if (DiskReads) {
                     NKikimrBlobStorage::TEvVSyncResult::TStat *stat = nullptr;
                     stat = result->Record.MutableStat();
@@ -180,8 +184,9 @@ namespace NKikimr {
                     FragmentWriter.Finish(result->Record.MutableData());
                 }
 
-                SendVDiskResponse(ctx, Ev->Sender, result.release(), Ev->Cookie, SlCtx->VCtx, {});
+                // Queue the unlock before the peer can issue its next read.
                 ctx.Send(ParentId, new TEvSyncLogReadFinished(SourceVDisk));
+                SendVDiskResponse(ctx, Ev->Sender, result.release(), Ev->Cookie, SlCtx->VCtx, {});
                 Die(ctx);
             }
 
@@ -196,8 +201,11 @@ namespace NKikimr {
             {
                 const NKikimrBlobStorage::TEvVSync &record = ev->Record;
                 TStringStream str;
-                str << "syncState# " << SyncStateFromSyncState(record.GetSyncState()).ToString()
-                    << " dbBirthLsn# " << dbBirthLsn
+                str << "syncState# " << SyncStateFromSyncState(record.GetSyncState()).ToString();
+                if (record.HasReadAfter()) {
+                    str << " readAfter# " << ev->GetReadCursor().ToString();
+                }
+                str << " dbBirthLsn# " << dbBirthLsn
                     << " boundaries# " << slSnap->BoundariesToString()
                     << " sourceVDisk# " << VDiskIDFromVDiskID(record.GetSourceVDiskID())
                     << " targetVDisk# " << VDiskIDFromVDiskID(record.GetTargetVDiskID());
@@ -211,7 +219,7 @@ namespace NKikimr {
                     TStringStream str;
                     str << "SYNCLOG LOGIC ERROR: " << wno.Explanation
                         << " " << InternalsToString(Ev->Get(), SnapPtr.Get(), DbBirthLsn);
-                    LOG_ERROR(ctx, BS_SYNCLOG,  str.Str());
+                    YDB_LOG_ERROR_CTX(ctx, str.Str());
                     // Y_ABORT("%s", str.Str().data()); // TODO(alexvru): fix logic
                 }
                 Finish(ctx, NKikimrProto::ERROR, 0, true);
@@ -219,10 +227,7 @@ namespace NKikimr {
 
             void ProcessFullSyncOutcome(const TActorContext &ctx, const TWhatsNextOutcome &wno) {
                 Y_UNUSED(wno);
-                LOG_WARN(ctx, BS_SYNCLOG,
-                         VDISKP(SlCtx->VCtx->VDiskLogPrefix,
-                                "Handle(TEvSyncLogRead): FULL_RECOVER(no data); %s",
-                                InternalsToString(Ev->Get(), SnapPtr.Get(), DbBirthLsn).data()));
+                YDB_LOG_WARN_CTX(ctx, VDISKP(SlCtx->VCtx->VDiskLogPrefix, "Handle(TEvSyncLogRead): FULL_RECOVER(no data); %s", InternalsToString(Ev->Get(), SnapPtr.Get(), DbBirthLsn).data()));
                 ++SlCtx->CountersMonGroup.FullRecovery();
                 Finish(ctx, NKikimrProto::NODATA, DbBirthLsn, true);
             }
@@ -231,11 +236,7 @@ namespace NKikimr {
                                     const TWhatsNextOutcome &wno,
                                     ui64 syncedLsn) {
                 ++SlCtx->CountersMonGroup.NormalSync();
-                LOG_DEBUG(ctx, BS_SYNCLOG,
-                          VDISKP(SlCtx->VCtx->VDiskLogPrefix,
-                                "Handle(TEvSyncLogRead): OK; whatsNext# %s %s",
-                                Name2Str(wno.WhatsNext),
-                                InternalsToString(Ev->Get(), SnapPtr.Get(), DbBirthLsn).data()));
+                YDB_LOG_DEBUG_CTX(ctx, VDISKP(SlCtx->VCtx->VDiskLogPrefix, "Handle(TEvSyncLogRead): OK; whatsNext# %s %s", Name2Str(wno.WhatsNext), InternalsToString(Ev->Get(), SnapPtr.Get(), DbBirthLsn).data()));
 
                 switch (wno.WhatsNext) {
                     case EWnDiskSynced:
@@ -258,14 +259,16 @@ namespace NKikimr {
 
             void ProcessReadRequest(const TActorContext &ctx) {
                 const NKikimrBlobStorage::TEvVSync &record = Ev->Get()->Record;
-                TSyncState oldSyncState = SyncStateFromSyncState(record.GetSyncState());
-                ui64 syncedLsn = oldSyncState.SyncedLsn;
+                const ui64 syncedLsn = Ev->Get()->GetReadCursor().SyncedLsn;
 
                 // logic (what to do next)
                 TLogEssence e {};
                 SnapPtr->FillInLogEssence(&e);
+                const auto confirmedLsnForReadAfter = record.HasReadAfter()
+                    ? std::optional(SlCtx->LsnMngr->GetConfirmedLsnForSyncLog()) : std::nullopt;
                 auto ri = std::bind(InternalsToString, Ev->Get(), SnapPtr.Get(), DbBirthLsn);
-                TWhatsNextOutcome wno = WhatsNext(SlCtx->VCtx->VDiskLogPrefix, syncedLsn, DbBirthLsn, &e, ri);
+                TWhatsNextOutcome wno = WhatsNext(SlCtx->VCtx->VDiskLogPrefix, syncedLsn, DbBirthLsn, &e, ri,
+                        confirmedLsnForReadAfter);
 
                 // process outcome
                 if (wno.WhatsNext == EWnError) {

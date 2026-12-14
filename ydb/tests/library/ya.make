@@ -8,6 +8,7 @@ PY_SRCS(
     common/cms.py
     common/generators.py
     common/helpers.py
+    common/issues.py
     common/local_db_scheme.py
     common/msgbus_types.py
     common/protobuf.py
@@ -22,6 +23,7 @@ PY_SRCS(
     kv/__init__.py
     kv/helpers.py
     harness/__init__.py
+    harness/cluster_topology.py
     harness/daemon.py
     harness/kikimr_node_interface.py
     harness/kikimr_cluster_interface.py
@@ -80,6 +82,7 @@ PEERDIR(
     contrib/python/setuptools
     contrib/python/six
     ydb/public/sdk/python
+    library/python/port_manager
     library/python/svn_version
     library/python/testing/yatest_common
     ydb/core/protos
@@ -90,6 +93,7 @@ PEERDIR(
     ydb/public/sdk/python/enable_v3_new_behavior
     ydb/tests/library/wardens
     ydb/tests/library/clients
+    ydb/tools/cfg/config_yaml
     ydb/tests/oss/canonical
     ydb/tests/oss/ydb_sdk_import
 )
@@ -97,6 +101,7 @@ PEERDIR(
 END()
 
 RECURSE(
+    logbroker_federation
     compatibility
     stability
     clients
@@ -105,5 +110,6 @@ RECURSE(
     test_meta
     wardens
     sqs
+    sqs_topic
 )
 RECURSE_FOR_TESTS(ut)

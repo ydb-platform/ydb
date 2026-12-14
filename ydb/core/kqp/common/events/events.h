@@ -1,9 +1,11 @@
 #pragma once
 
 #include "query.h"
+#include <ydb/core/kqp/common/simple/current_query_stats.h>
 
 #include <ydb/core/kqp/common/simple/kqp_event_ids.h>
 #include <ydb/core/protos/kqp.pb.h>
+#include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/core/kqp/common/compilation/events.h>
 #include <ydb/core/kqp/common/shutdown/events.h>
 #include <ydb/public/api/protos/ydb_query.pb.h>
@@ -18,12 +20,32 @@
 namespace NKikimr::NKqp {
 
 struct TEvKqp {
+    struct TEvCurrentQueryStats : public TEventLocal<TEvCurrentQueryStats, TKqpEvents::EvCurrentQueryStats> {
+        TString SessionId;
+        ui64 RequestId;
+        ui64 SequenceNo;
+        TCurrentQueryStats::TPublishedSnapshot Stats;
+
+        TEvCurrentQueryStats(TString sessionId, ui64 requestId, ui64 sequenceNo, TCurrentQueryStats::TPublishedSnapshot stats)
+            : SessionId(std::move(sessionId))
+            , RequestId(requestId)
+            , SequenceNo(sequenceNo)
+            , Stats(stats)
+        {}
+    };
+
     using TEvQueryRequestRemote = NPrivateEvents::TEvQueryRequestRemote;
 
     using TEvQueryRequest = NPrivateEvents::TEvQueryRequest;
 
     struct TEvCloseSessionRequest : public TEventPB<TEvCloseSessionRequest,
         NKikimrKqp::TEvCloseSessionRequest, TKqpEvents::EvCloseSessionRequest> {};
+
+    struct TEvKillSessionRequest : public TEventPB<TEvKillSessionRequest,
+        NKikimrKqp::TEvKillSessionRequest, TKqpEvents::EvKillSessionRequest> {};
+
+    struct TEvKillSessionResponse : public TEventPB<TEvKillSessionResponse,
+        NKikimrKqp::TEvKillSessionResponse, TKqpEvents::EvKillSessionResponse> {};
 
     struct TEvCreateSessionRequest : public TEventPB<TEvCreateSessionRequest,
         NKikimrKqp::TEvCreateSessionRequest, TKqpEvents::EvCreateSessionRequest> {};
@@ -38,7 +60,6 @@ struct TEvKqp {
     using TEvCompileRequest = NPrivateEvents::TEvCompileRequest;
     using TEvRecompileRequest = NPrivateEvents::TEvRecompileRequest;
     using TEvCompileResponse = NPrivateEvents::TEvCompileResponse;
-    using TEvParseResponse = NPrivateEvents::TEvParseResponse;
     using TEvSplitResponse = NPrivateEvents::TEvSplitResponse;
     using TEvCompileInvalidateRequest = NPrivateEvents::TEvCompileInvalidateRequest;
 
@@ -137,12 +158,15 @@ struct TEvKqp {
         bool SaveQueryPhysicalGraph = false;
         std::optional<NKikimrKqp::TQueryPhysicalGraph> QueryPhysicalGraph;
         std::optional<TString> ExecutionId;
+        TString StreamingQueryOperationId;
         bool DisableDefaultTimeout = false;
         i64 Generation = 1;
         TString CheckpointId;
         TString StreamingQueryPath;
         TString CustomerSuppliedId;
+        TString WatermarkLateEventsPolicy;
         std::shared_ptr<NYql::NPq::NProto::StreamingDisposition> StreamingDisposition;
+        std::optional<TDuration> CheckpointInterval;
     };
 
     struct TEvScriptResponse : public TEventLocal<TEvScriptResponse, TKqpEvents::EvScriptResponse> {
@@ -175,23 +199,23 @@ struct TEvKqp {
     };
 
     struct TEvCancelScriptExecutionResponse : public TEventPB<TEvCancelScriptExecutionResponse, NKikimrKqp::TEvCancelScriptExecutionResponse, TKqpEvents::EvCancelScriptExecutionResponse> {
+        struct TInfo {
+            const bool ExecutionEntryExists = true;
+            const bool AlreadyStopped = false;
+        };
+
         TEvCancelScriptExecutionResponse() = default;
 
-        explicit TEvCancelScriptExecutionResponse(Ydb::StatusIds::StatusCode status, const NYql::TIssues& issues = {}) {
+        TEvCancelScriptExecutionResponse(Ydb::StatusIds::StatusCode status, TInfo&& info, const NYql::TIssues& issues = {}) {
             Record.SetStatus(status);
             NYql::IssuesToMessage(issues, Record.MutableIssues());
+            Record.SetAlreadyFinished(info.AlreadyStopped);
+            Record.SetExecutionEntryExists(info.ExecutionEntryExists);
         }
 
-        TEvCancelScriptExecutionResponse(Ydb::StatusIds::StatusCode status, const TString& message)
-            : TEvCancelScriptExecutionResponse(status, TextToIssues(message))
+        TEvCancelScriptExecutionResponse(Ydb::StatusIds::StatusCode status, TInfo&& info, const TString& message)
+            : TEvCancelScriptExecutionResponse(status, std::move(info), {NYql::TIssue(message)})
         {}
-
-    private:
-        static NYql::TIssues TextToIssues(const TString& message) {
-            NYql::TIssues issues;
-            issues.AddIssue(message);
-            return issues;
-        }
     };
 
     struct TEvUpdateDatabaseInfo : public TEventLocal<TEvUpdateDatabaseInfo, TKqpEvents::EvUpdateDatabaseInfo> {
@@ -232,6 +256,31 @@ struct TEvKqp {
     };
 
     struct TEvProxyPingResponse : public TEventLocal<TEvProxyPingResponse, TKqpEvents::EvProxyPingResponse> {
+    };
+
+    struct TCachedLevelTableData : public TAtomicRefCount<TCachedLevelTableData> {
+        TOwnedCellVecBatch BatchRows;
+        TCachedLevelTableData() = default;
+    };
+
+    using TCachedLevelTableDataPtr = TIntrusivePtr<TCachedLevelTableData>;
+
+    class IVectorIndexLevelsCache : public TThrRefBase {
+    public:
+        virtual TCachedLevelTableDataPtr Get(const TPathId& tableId, const TString& serializedKeys) = 0;
+        virtual void Put(const TPathId& tableId, const TString& serializedKeys, TCachedLevelTableDataPtr data) = 0;
+        virtual size_t Size() const = 0;
+        virtual size_t Bytes() const = 0;
+        virtual size_t MaxBytes() const = 0;
+    };
+
+    using IVectorIndexLevelsCachePtr = TIntrusivePtr<IVectorIndexLevelsCache>;
+
+    struct TEvGetVectorIndexLevelsCacheRequest : public TEventLocal<TEvGetVectorIndexLevelsCacheRequest, TKqpEvents::EvGetVectorIndexLevelsCacheRequest> {
+    };
+
+    struct TEvGetVectorIndexLevelsCacheResponse : public TEventLocal<TEvGetVectorIndexLevelsCacheResponse, TKqpEvents::EvGetVectorIndexLevelsCacheResponse> {
+        IVectorIndexLevelsCachePtr CachePtr;
     };
 };
 

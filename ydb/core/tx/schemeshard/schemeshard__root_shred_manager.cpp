@@ -1,6 +1,9 @@
-#include "schemeshard__shred_manager.h"
+#include "schemeshard__root_shred_manager.h"
 
+#include <ydb/core/base/counters.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr::NSchemeShard {
 
@@ -9,15 +12,15 @@ TRootShredManager::TStarter::TStarter(TRootShredManager* const manager)
 {}
 
 NOperationQueue::EStartStatus TRootShredManager::TStarter::StartOperation(const TPathId& pathId) {
-    return Manager->StartShred(pathId);
+    return Manager->StartShredOperation(pathId);
 }
 
-void TRootShredManager::TStarter::OnTimeout(const TPathId& pathId) {
-    Manager->OnTimeout(pathId);
+void TRootShredManager::TStarter::OnTimeout(const TPathId&) {
+    // Do not use
 }
 
 TRootShredManager::TRootShredManager(TSchemeShard* const schemeShard, const NKikimrConfig::TDataErasureConfig& config)
-    : TShredManager(schemeShard)
+    : SchemeShard(schemeShard)
     , Starter(this)
     , Queue(new TQueue(ConvertConfig(config), Starter))
     , ShredInterval(TDuration::Seconds(config.GetDataErasureIntervalSeconds()))
@@ -29,14 +32,20 @@ TRootShredManager::TRootShredManager(TSchemeShard* const schemeShard, const NKik
     const auto ctx = SchemeShard->ActorContext();
     ctx.RegisterWithSameMailbox(Queue);
 
-    LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-        "[RootShredManager] Created: Timeout# " << config.GetTimeoutSeconds()
-        << ", Rate# " << Queue->GetRate()
-        << ", InflightLimit# " << config.GetInflightLimit()
-        << ", ShredInterval# " << ShredInterval
-        << ", ShredBSCInterval# " << ShredBSCInterval
-        << ", CurrentWakeupInterval# " << CurrentWakeupInterval
-        << ", IsManualStartup# " << (IsManualStartup ? "true" : "false"));
+    TIntrusivePtr<NMonitoring::TDynamicCounters> rootCounters = AppData()->Counters;
+    TIntrusivePtr<NMonitoring::TDynamicCounters> schemeShardCounters = GetServiceCounters(rootCounters, "SchemeShard");
+    NMonitoring::TDynamicCounterPtr shredCounters = schemeShardCounters->GetSubgroup("subsystem", "RootShredTotal");
+    WaitingTenantsCounter = shredCounters->GetSubgroup("RootShred", "Waiting")->GetCounter("WaitingShredTenants", true);
+    RunningTenantsCounter = shredCounters->GetSubgroup("RootShred", "Running")->GetCounter("RunningShredTenants", true);
+    CompletedTenantsCounter = shredCounters->GetSubgroup("RootShred", "Completed")->GetCounter("CompletedShredTenants", true);
+
+    YDB_LOG_NOTICE_CTX(ctx, "[RootShredManager] Created",
+        {"inflightLimit", config.GetInflightLimit()},
+        {"shredInterval", ShredInterval},
+        {"shredBSCInterval", ShredBSCInterval},
+        {"currentWakeupInterval", CurrentWakeupInterval},
+        {"isManualStartup", IsManualStartup},
+    );
 }
 
 void TRootShredManager::UpdateConfig(const NKikimrConfig::TDataErasureConfig& config) {
@@ -49,83 +58,74 @@ void TRootShredManager::UpdateConfig(const NKikimrConfig::TDataErasureConfig& co
     IsManualStartup = (ShredInterval.Seconds() == 0 ? true : false);
 
     const auto ctx = SchemeShard->ActorContext();
-    LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-        "[RootShredManager] Config updated: Timeout# " << queueConfig.Timeout
-        << ", Rate# " << Queue->GetRate()
-        << ", InflightLimit# " << queueConfig.InflightLimit
-        << ", ShredInterval# " << ShredInterval
-        << ", ShredBSCInterval# " << ShredBSCInterval
-        << ", CurrentWakeupInterval# " << CurrentWakeupInterval
-        << ", IsManualStartup# " << (IsManualStartup ? "true" : "false"));
+    YDB_LOG_NOTICE_CTX(ctx, "[RootShredManager] Config updated",
+        {"inflightLimit", queueConfig.InflightLimit},
+        {"shredInterval", ShredInterval},
+        {"shredBSCInterval", ShredBSCInterval},
+        {"currentWakeupInterval", CurrentWakeupInterval},
+        {"isManualStartup", IsManualStartup},
+    );
 }
 
 void TRootShredManager::Start() {
-    TShredManager::Start();
     const auto ctx = SchemeShard->ActorContext();
-    LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-        "[RootShredManager] Start: Status# " << static_cast<ui32>(Status));
-
+    YDB_LOG_NOTICE_CTX(ctx, "[RootShredManager] Start",
+        {"generation", Generation},
+        {"status", Status},
+    );
     Queue->Start();
     if (Status == EShredStatus::UNSPECIFIED) {
-        SchemeShard->MarkFirstRunRootShredManager();
+        SchemeShard->InitRootShred();
         ScheduleShredWakeup();
     } else if (Status == EShredStatus::COMPLETED) {
         ScheduleShredWakeup();
     } else {
-        ClearOperationQueue();
         Continue();
     }
 }
 
 void TRootShredManager::Stop() {
-    TShredManager::Stop();
     const auto ctx = SchemeShard->ActorContext();
-    LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-        "[RootShredManager] Stop");
-
+    YDB_LOG_NOTICE_CTX(ctx, "[RootShredManager] Stop"
+    );
     Queue->Stop();
 }
 
-void TRootShredManager::ClearOperationQueue() {
+void TRootShredManager::StartShred(NIceDb::TNiceDb& db) {
     const auto ctx = SchemeShard->ActorContext();
-    LOG_TRACE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-        "[RootShredManager] Clear operation queue and active pipes");
-
+    ++Generation;
+    ++BscGeneration;
+    CleanupOldGenerationsOnShred(db);
     Queue->Clear();
     ActivePipes.clear();
-}
-
-void TRootShredManager::ClearWaitingShredRequests(NIceDb::TNiceDb& db) {
-    const auto ctx = SchemeShard->ActorContext();
-    LOG_TRACE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-        "[RootShredManager] Clear WaitingShredTenants: Size# " << WaitingShredTenants.size());
-
     for (const auto& [pathId, status] : WaitingShredTenants) {
         db.Table<Schema::WaitingShredTenants>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
     }
-    ClearWaitingShredRequests();
-}
-
-void TRootShredManager::ClearWaitingShredRequests() {
     WaitingShredTenants.clear();
-}
-
-void TRootShredManager::Run(NIceDb::TNiceDb& db) {
-    CounterShredOk = 0;
-    CounterShredTimeout = 0;
     Status = EShredStatus::IN_PROGRESS;
+    CompletedTenantsCounter->Set(SchemeShard->SubDomains.size());
+    WaitingTenantsCounter->Set(0);
+    RunningTenantsCounter->Set(0);
     StartTime = AppData(SchemeShard->ActorContext())->TimeProvider->Now();
     for (auto& [pathId, subdomain] : SchemeShard->SubDomains) {
-        auto path = TPath::Init(pathId, SchemeShard);
-        if (path->IsRoot()) {
-            continue;
-        }
         if (subdomain->GetTenantSchemeShardID() == InvalidTabletId) { // no tenant schemeshard
             continue;
         }
-        Enqueue(pathId);
-        WaitingShredTenants[pathId] = EShredStatus::IN_PROGRESS;
-        db.Table<Schema::WaitingShredTenants>().Key(pathId.OwnerId, pathId.LocalPathId).Update<Schema::WaitingShredTenants::Status>(WaitingShredTenants[pathId]);
+        if (Queue->Enqueue(pathId)) {
+            WaitingShredTenants[pathId] = EShredStatus::IN_PROGRESS;
+            WaitingTenantsCounter->Inc();
+            CompletedTenantsCounter->Dec();
+            db.Table<Schema::WaitingShredTenants>().Key(pathId.OwnerId, pathId.LocalPathId).Update<Schema::WaitingShredTenants::Status>(WaitingShredTenants[pathId]);
+            YDB_LOG_TRACE_CTX(ctx, "[RootShredManager] [Enqueue] Enqueued path",
+                {"pathId", pathId},
+                {"schemeshard", SchemeShard->TabletID()},
+            );
+        } else {
+            YDB_LOG_TRACE_CTX(ctx, "[RootShredManager] [Enqueue] Skipped or already exists path",
+                {"pathId", pathId},
+                {"schemeshard", SchemeShard->TabletID()},
+            );
+        }
     }
     if (WaitingShredTenants.empty()) {
         Status = EShredStatus::IN_PROGRESS_BSC;
@@ -133,229 +133,167 @@ void TRootShredManager::Run(NIceDb::TNiceDb& db) {
     db.Table<Schema::ShredGenerations>().Key(Generation).Update<Schema::ShredGenerations::Status,
                                                                       Schema::ShredGenerations::StartTime>(Status, StartTime.MicroSeconds());
 
-    const auto ctx = SchemeShard->ActorContext();
-    LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-        "[RootShredManager] Run: Queue.Size# " << Queue->Size()
-        << ", WaitingShredTenants.size# " << WaitingShredTenants.size()
-        << ", Status# " << static_cast<ui32>(Status));
+    YDB_LOG_NOTICE_CTX(ctx, "[RootShredManager] Run",
+        {"generation", Generation},
+        {"waitingShredTenants", WaitingShredTenants.size()},
+        {"status", Status},
+    );
 }
 
 void TRootShredManager::Continue() {
+    Queue->Clear();
+    ActivePipes.clear();
     if (Status == EShredStatus::IN_PROGRESS) {
         for (const auto& [pathId, status] : WaitingShredTenants) {
             if (status == EShredStatus::IN_PROGRESS) {
-                Enqueue(pathId);
+                Queue->Enqueue(pathId);
             }
         }
     } else if (Status == EShredStatus::IN_PROGRESS_BSC) {
         SendRequestToBSC();
     }
-
     const auto ctx = SchemeShard->ActorContext();
-    LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-        "[RootShredManager] Continue: Queue.Size# " << Queue->Size()
-        << ", Status# " << static_cast<ui32>(Status));
+    YDB_LOG_NOTICE_CTX(ctx, "[RootShredManager] Continue",
+        {"generation", Generation},
+        {"status", Status},
+    );
 }
 
 void TRootShredManager::ScheduleShredWakeup() {
     if (IsManualStartup || IsShredWakeupScheduled) {
         return;
     }
-
     const auto ctx = SchemeShard->ActorContext();
     ctx.Schedule(CurrentWakeupInterval, new TEvSchemeShard::TEvWakeupToRunShred);
     IsShredWakeupScheduled = true;
-
-    LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-        "[RootShredManager] ScheduleShredWakeup: Interval# " << CurrentWakeupInterval << ", Timestamp# " << AppData(ctx)->TimeProvider->Now());
+    YDB_LOG_NOTICE_CTX(ctx, "[RootShredManager] ScheduleShredWakeup: Next shred iteration will run",
+        {"nextRunAt", AppData(ctx)->TimeProvider->Now() + CurrentWakeupInterval},
+    );
 }
 
 void TRootShredManager::WakeupToRunShred(TEvSchemeShard::TEvWakeupToRunShred::TPtr& ev, const NActors::TActorContext& ctx) {
     Y_UNUSED(ev);
     IsShredWakeupScheduled = false;
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-        "[RootShredManager] WakeupToRunShred: Timestamp# " << AppData(ctx)->TimeProvider->Now());
-    SchemeShard->RunShred(true);
+    YDB_LOG_DEBUG_CTX(ctx, "[RootShredManager] WakeupToRunShred",
+        {"timestamp", AppData(ctx)->TimeProvider->Now()},
+    );
+    SchemeShard->RunRootShred();
 }
 
-NOperationQueue::EStartStatus TRootShredManager::StartShred(const TPathId& pathId) {
-    UpdateMetrics();
-
+NOperationQueue::EStartStatus TRootShredManager::StartShredOperation(const TPathId& pathId) {
     auto ctx = SchemeShard->ActorContext();
     auto it = SchemeShard->SubDomains.find(pathId);
     if (it == SchemeShard->SubDomains.end()) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "[RootShredManager] [Start] Failed to resolve subdomain info "
-            "for pathId# " << pathId
-            << " at schemeshard# " << SchemeShard->TabletID());
-
+        YDB_LOG_WARN_CTX(ctx, "[RootShredManager] [Start] Failed to resolve subdomain info for shred",
+            {"pathId", pathId},
+            {"schemeshard", SchemeShard->TabletID()},
+        );
         return NOperationQueue::EStartStatus::EOperationRemove;
     }
-
     const auto& tenantSchemeShardId = it->second->GetTenantSchemeShardID();
-
-    LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "[RootShredManager] [Start] Shred "
-        "for pathId# " << pathId
-        << ", tenant schemeshard# " << tenantSchemeShardId
-        << ", next wakeup# " << Queue->GetWakeupDelta()
-        << ", rate# " << Queue->GetRate()
-        << ", in queue# " << Queue->Size() << " tenants"
-        << ", running# " << Queue->RunningSize() << " tenants"
-        << " at schemeshard " << SchemeShard->TabletID());
-
+    YDB_LOG_NOTICE_CTX(ctx, "[RootShredManager] [Start] Shred",
+        {"pathId", pathId},
+        {"tenantSchemeShard", tenantSchemeShardId},
+        {"schemeshard", SchemeShard->TabletID()},
+    );
     std::unique_ptr<TEvSchemeShard::TEvTenantShredRequest> request(
         new TEvSchemeShard::TEvTenantShredRequest(Generation));
-
-    ActivePipes[pathId] = SchemeShard->PipeClientCache->Send(
-        ctx,
-        ui64(tenantSchemeShardId),
-        request.release());
-
+    ActivePipes[pathId] = SchemeShard->PipeClientCache->Send(ctx, ui64(tenantSchemeShardId), request.release());
+    WaitingTenantsCounter->Dec();
+    RunningTenantsCounter->Inc();
     return NOperationQueue::EStartStatus::EOperationRunning;
-}
-
-void TRootShredManager::OnTimeout(const TPathId& pathId) {
-    CounterShredTimeout++;
-    UpdateMetrics();
-
-    ActivePipes.erase(pathId);
-
-    auto ctx = SchemeShard->ActorContext();
-    if (!SchemeShard->SubDomains.contains(pathId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "[RootShredManager] [Timeout] Failed to resolve subdomain info "
-            "for path# " << pathId
-            << " at schemeshard# " << SchemeShard->TabletID());
-        return;
-    }
-
-    LOG_INFO_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "[RootShredManager] [Timeout] Shred timeouted "
-        "for pathId# " << pathId
-        << ", next wakeup in# " << Queue->GetWakeupDelta()
-        << ", rate# " << Queue->GetRate()
-        << ", in queue# " << Queue->Size() << " tenants"
-        << ", running# " << Queue->RunningSize() << " tenants"
-        << " at schemeshard " << SchemeShard->TabletID());
-
-    // retry
-    Enqueue(pathId);
-}
-
-void TRootShredManager::Enqueue(const TPathId& pathId) {
-    auto ctx = SchemeShard->ActorContext();
-
-    if (Queue->Enqueue(pathId)) {
-        LOG_TRACE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-            "[RootShredManager] [Enqueue] Enqueued pathId# " << pathId << " at schemeshard " << SchemeShard->TabletID());
-        UpdateMetrics();
-    } else {
-        LOG_TRACE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-            "[RootShredManager] [Enqueue] Skipped or already exists pathId# " << pathId << " at schemeshard " << SchemeShard->TabletID());
-    }
 }
 
 void TRootShredManager::HandleDisconnect(TTabletId tabletId, const TActorId& clientId, const TActorContext& ctx) {
     if (tabletId == BSC) {
-        LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-            "[RootShredManager] HandleDisconnect resend request to BSC at schemeshard " << SchemeShard->TabletID());
-
+        YDB_LOG_DEBUG_CTX(ctx, "[RootShredManager] HandleDisconnect resend request to BSC",
+            {"schemeshard", SchemeShard->TabletID()},
+        );
         SendRequestToBSC();
         return;
     }
-
     const auto shardIdx = SchemeShard->GetShardIdx(tabletId);
     if (!SchemeShard->ShardInfos.contains(shardIdx)) {
         return;
     }
-
     const auto& pathId = SchemeShard->ShardInfos.at(shardIdx).PathId;
-    if (!SchemeShard->TTLEnabledTables.contains(pathId)) {
-        return;
-    }
-
     const auto it = ActivePipes.find(pathId);
-    if (it == ActivePipes.end()) {
+    if (it == ActivePipes.end() || it->second != clientId) {
         return;
     }
-
-    if (it->second != clientId) {
-        return;
-    }
-
-    LOG_INFO_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "[RootShredManager] [Disconnect] Shred disconnect "
-        "to tablet: " << tabletId
-        << ", at schemeshard: " << SchemeShard->TabletID());
-
+    YDB_LOG_INFO_CTX(ctx, "[RootShredManager] [Disconnect] Shred disconnect",
+        {"tablet", tabletId},
+        {"schemeshard", SchemeShard->TabletID()},
+    );
     ActivePipes.erase(pathId);
-    StartShred(pathId);
+    WaitingTenantsCounter->Inc();
+    RunningTenantsCounter->Dec();
+    StartShredOperation(pathId);
 }
 
-void TRootShredManager::OnDone(const TPathId& pathId, NIceDb::TNiceDb& db) {
+void TRootShredManager::FinishShred(NIceDb::TNiceDb& db, const TPathId& pathId) {
     auto duration = Queue->OnDone(pathId);
-
     auto ctx = SchemeShard->ActorContext();
     if (!SchemeShard->SubDomains.contains(pathId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "[RootShredManager] [Finished] Failed to resolve subdomain info "
-            "for pathId# " << pathId
-            << " in# " << duration.MilliSeconds() << " ms"
-            << ", next wakeup in# " << Queue->GetWakeupDelta()
-            << ", rate# " << Queue->GetRate()
-            << ", in queue# " << Queue->Size() << " tenants"
-            << ", running# " << Queue->RunningSize() << " tenants"
-            << " at schemeshard " << SchemeShard->TabletID());
+        YDB_LOG_WARN_CTX(ctx, "[RootShredManager] [Finished] Failed to resolve subdomain info",
+            {"pathId", pathId},
+            {"durationMs", duration.MilliSeconds()},
+            {"schemeshard", SchemeShard->TabletID()},
+        );
     } else {
-        LOG_INFO_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "[RootShredManager] [Finished] Shred completed "
-            "for pathId# " << pathId
-            << " in# " << duration.MilliSeconds() << " ms"
-            << ", next wakeup# " << Queue->GetWakeupDelta()
-            << ", rate# " << Queue->GetRate()
-            << ", in queue# " << Queue->Size() << " tenants"
-            << ", running# " << Queue->RunningSize() << " tenants"
-            << " at schemeshard " << SchemeShard->TabletID());
+        YDB_LOG_INFO_CTX(ctx, "[RootShredManager] [Finished] Shred completed",
+            {"pathId", pathId},
+            {"durationMs", duration.MilliSeconds()},
+            {"schemeshard", SchemeShard->TabletID()},
+        );
     }
-
-    ActivePipes.erase(pathId);
+    bool wasRunning = ActivePipes.erase(pathId) > 0;
     auto it = WaitingShredTenants.find(pathId);
     if (it != WaitingShredTenants.end()) {
-        db.Table<Schema::WaitingShredTenants>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
         WaitingShredTenants.erase(it);
+        if (wasRunning) {
+            RunningTenantsCounter->Dec();
+        } else {
+            WaitingTenantsCounter->Dec();
+        }
+        CompletedTenantsCounter->Inc();
+        db.Table<Schema::WaitingShredTenants>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
     }
-
-    CounterShredOk++;
-    UpdateMetrics();
-
     if (WaitingShredTenants.empty()) {
-        LOG_INFO_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-            "[RootShredManager] Shred in tenants is completed. Send request to BS controller");
+        YDB_LOG_INFO_CTX(ctx, "[RootShredManager] Shred in tenants is completed. Send request to BS controller"
+        );
+        Queue->Clear();
+        ActivePipes.clear();
         Status = EShredStatus::IN_PROGRESS_BSC;
         db.Table<Schema::ShredGenerations>().Key(Generation).Update<Schema::ShredGenerations::Status>(Status);
     }
-}
-
-void TRootShredManager::OnDone(const TTabletId&, NIceDb::TNiceDb&) {
-    auto ctx = SchemeShard->ActorContext();
-    LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "[RootShredManager] [OnDone] Cannot execute in root schemeshard: " << SchemeShard->TabletID());
 }
 
 void TRootShredManager::ScheduleRequestToBSC() {
     if (IsRequestToBSCScheduled) {
         return;
     }
-
     auto ctx = SchemeShard->ActorContext();
     ctx.Schedule(ShredBSCInterval, new TEvSchemeShard::TEvWakeupToRunShredBSC);
     IsRequestToBSCScheduled = true;
+    YDB_LOG_NOTICE_CTX(ctx, "[RootShredManager] ScheduleRequestToBSC",
+        {"interval", ShredBSCInterval},
+    );
+}
 
-    LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-        "[RootShredManager] ScheduleRequestToBSC: Interval# " << ShredBSCInterval);
+void TRootShredManager::WakeupSendRequestToBSC() {
+    IsRequestToBSCScheduled = false;
+    SendRequestToBSC();
 }
 
 void TRootShredManager::SendRequestToBSC() {
     auto ctx = SchemeShard->ActorContext();
-    LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-        "[RootShredManager] SendRequestToBSC: Generation# " << Generation);
-
-    IsRequestToBSCScheduled = false;
+    YDB_LOG_NOTICE_CTX(ctx, "[RootShredManager] SendRequestToBSC",
+        {"generation", Generation},
+        {"bscGeneration", BscGeneration},
+    );
     std::unique_ptr<TEvBlobStorage::TEvControllerShredRequest> request(
-        new TEvBlobStorage::TEvControllerShredRequest(Generation));
+        new TEvBlobStorage::TEvControllerShredRequest(BscGeneration));
     SchemeShard->PipeClientCache->Send(ctx, MakeBSControllerID(), request.release());
 }
 
@@ -366,16 +304,17 @@ void TRootShredManager::Complete() {
     TDuration shredDuration = FinishTime - StartTime;
     if (shredDuration > ShredInterval) {
         if (!IsManualStartup) {
-            SchemeShard->RunShred(true);
+            SchemeShard->RunRootShred();
         }
     } else {
         CurrentWakeupInterval = ShredInterval - shredDuration;
         ScheduleShredWakeup();
     }
 
-    LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-        "[RootShredManager] Complete: Generation# " << Generation
-        << ", duration# " << shredDuration.Seconds() << " s");
+    YDB_LOG_NOTICE_CTX(ctx, "[RootShredManager] Complete",
+        {"generation", Generation},
+        {"durationSeconds", shredDuration.Seconds()},
+    );
 }
 
 bool TRootShredManager::Restore(NIceDb::TNiceDb& db) {
@@ -389,18 +328,23 @@ bool TRootShredManager::Restore(NIceDb::TNiceDb& db) {
         } else {
             Generation = 0;
             Status = EShredStatus::UNSPECIFIED;
+            TVector<ui64> generationsToCleanup;
             while (!rowset.EndOfSet()) {
                 ui64 generation = rowset.GetValue<Schema::ShredGenerations::Generation>();
+                generationsToCleanup.push_back(generation);
                 if (generation >= Generation) {
                     Generation = generation;
+                    BscGeneration = Generation;
                     StartTime = TInstant::FromValue(rowset.GetValue<Schema::ShredGenerations::StartTime>());
                     Status = rowset.GetValue<Schema::ShredGenerations::Status>();
                 }
-
                 if (!rowset.Next()) {
                     return false;
                 }
             }
+            // Max generation should not be removed.
+            std::erase(generationsToCleanup, Generation);
+
             if (Status == EShredStatus::UNSPECIFIED || Status == EShredStatus::COMPLETED) {
                 auto ctx = SchemeShard->ActorContext();
                 TDuration interval = AppData(ctx)->TimeProvider->Now() - StartTime;
@@ -410,10 +354,10 @@ bool TRootShredManager::Restore(NIceDb::TNiceDb& db) {
                     CurrentWakeupInterval = ShredInterval - interval;
                 }
             }
+
+            CleanupOldGenerationsOnRestore(db, generationsToCleanup);
         }
     }
-
-    ui32 numberShredTenantsInRunning = 0;
     {
         auto rowset = db.Table<Schema::WaitingShredTenants>().Range().Select();
         if (!rowset.IsReady()) {
@@ -431,26 +375,24 @@ bool TRootShredManager::Restore(NIceDb::TNiceDb& db) {
 
             EShredStatus status = rowset.GetValue<Schema::WaitingShredTenants::Status>();
             WaitingShredTenants[pathId] = status;
-            if (status == EShredStatus::IN_PROGRESS) {
-                numberShredTenantsInRunning++;
-            }
-
             if (!rowset.Next()) {
                 return false;
             }
         }
-        if (Status == EShredStatus::IN_PROGRESS && (WaitingShredTenants.empty() || numberShredTenantsInRunning == 0)) {
+        if (Status == EShredStatus::IN_PROGRESS && WaitingShredTenants.empty()) {
             Status = EShredStatus::IN_PROGRESS_BSC;
         }
     }
-
+    RunningTenantsCounter->Set(0);
+    WaitingTenantsCounter->Set(WaitingShredTenants.size());
+    CompletedTenantsCounter->Set(SchemeShard->SubDomains.size() - WaitingShredTenants.size());
     auto ctx = SchemeShard->ActorContext();
-    LOG_INFO_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-        "[RootShredManager] Restore: Generation# " << Generation
-        << ", Status# " << static_cast<ui32>(Status)
-        << ", WakeupInterval# " << CurrentWakeupInterval.Seconds() << " s"
-        << ", NumberShredTenantsInRunning# " << numberShredTenantsInRunning);
-
+    YDB_LOG_INFO_CTX(ctx, "[RootShredManager] Restore",
+        {"generation", Generation},
+        {"status", Status},
+        {"wakeupIntervalSeconds", CurrentWakeupInterval.Seconds()},
+        {"waitingShredTenants", WaitingShredTenants.size()},
+    );
     return true;
 }
 
@@ -458,7 +400,11 @@ bool TRootShredManager::Remove(const TPathId& pathId) {
     auto it = WaitingShredTenants.find(pathId);
     if (it != WaitingShredTenants.end()) {
         Queue->Remove(pathId);
-        ActivePipes.erase(pathId);
+        if (ActivePipes.erase(pathId)) {
+            RunningTenantsCounter->Dec();
+        } else {
+            WaitingTenantsCounter->Dec();
+        }
         WaitingShredTenants.erase(it);
 
         if (WaitingShredTenants.empty()) {
@@ -470,39 +416,40 @@ bool TRootShredManager::Remove(const TPathId& pathId) {
     return false;
 }
 
-bool TRootShredManager::Remove(const TShardIdx&) {
-    auto ctx = SchemeShard->ActorContext();
-    LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "[RootShredManager] [Remove] Cannot execute in root schemeshard: " << SchemeShard->TabletID());
-    return false;
-}
-
-void TRootShredManager::HandleNewPartitioning(const std::vector<TShardIdx>&, NIceDb::TNiceDb&) {
-    auto ctx = SchemeShard->ActorContext();
-    LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "[RootShredManager] [HandleNewPartitioning] Cannot execute in root schemeshard: " << SchemeShard->TabletID());
-}
-
-void TRootShredManager::SyncBscGeneration(NIceDb::TNiceDb& db, ui64 currentBscGeneration) {
-    db.Table<Schema::ShredGenerations>().Key(GetGeneration()).Delete();
-    SetGeneration(currentBscGeneration + 1);
-    db.Table<Schema::ShredGenerations>().Key(GetGeneration()).Update<Schema::ShredGenerations::Status,
-                                                                           Schema::ShredGenerations::StartTime>(GetStatus(), StartTime.MicroSeconds());
-}
-
-void TRootShredManager::UpdateMetrics() {
-    SchemeShard->TabletCounters->Simple()[COUNTER_SHRED_QUEUE_SIZE].Set(Queue->Size());
-    SchemeShard->TabletCounters->Simple()[COUNTER_SHRED_QUEUE_RUNNING].Set(Queue->RunningSize());
-    SchemeShard->TabletCounters->Simple()[COUNTER_SHRED_OK].Set(CounterShredOk);
-    SchemeShard->TabletCounters->Simple()[COUNTER_SHRED_TIMEOUT].Set(CounterShredTimeout);
-}
-
 TRootShredManager::TQueue::TConfig TRootShredManager::ConvertConfig(const NKikimrConfig::TDataErasureConfig& config) {
     TQueue::TConfig queueConfig;
     queueConfig.IsCircular = false;
-    queueConfig.MaxRate = config.GetMaxRate();
     queueConfig.InflightLimit = config.GetInflightLimit();
-    queueConfig.Timeout = TDuration::Seconds(config.GetTimeoutSeconds());
-
+    queueConfig.Timeout = TDuration::Zero(); // unlimited
     return queueConfig;
+}
+
+void TRootShredManager::CleanupOldGenerationsOnRestore(NIceDb::TNiceDb& db, const TVector<ui64>& generationsToCleanup) {
+    auto ctx = SchemeShard->ActorContext();
+
+    for (ui64 generation : generationsToCleanup) {
+        if (generation >= Generation) {
+            // This should never occur because of the way the collection is initialized. Nevertheless, throwing
+            // an assertion from non-core logic—which includes the obsolete record shredding mechanism—is risky,
+            // so only a warning is output.
+            YDB_LOG_WARN_CTX(ctx, "[RootShredManager] Restore: Invalid element in collection >= current shredding generation. Element will be skipped. This should never occur.",
+                {"generation", generation},
+                {"currentGeneration", Generation},
+            );
+        } else {
+            db.Table<Schema::ShredGenerations>().Key(generation).Delete();
+        }
+    }
+}
+
+void TRootShredManager::CleanupOldGenerationsOnShred(NIceDb::TNiceDb& db) {
+    if (Generation >= 2) {
+        // Generation - 2 is used in order not to remove record with max Generation that might be used within TRootShredManager::Restore
+        // to restore Generation property. Despite the fact that both removal and further update is performed within same transaction and thus
+        // there's no chance of a data loss in case of (Generation -1) removal and SchemaShard death after removal but before updating
+        // Schema::ShredGenerations with new value (Generation -2) is used for greater robustness.
+        db.Table<Schema::ShredGenerations>().Key(Generation - 2).Delete();
+    }
 }
 
 struct TSchemeShard::TTxShredManagerInit : public TSchemeShard::TRwTxBase {
@@ -513,17 +460,20 @@ struct TSchemeShard::TTxShredManagerInit : public TSchemeShard::TRwTxBase {
     TTxType GetTxType() const override { return TXTYPE_SHRED_INIT; }
 
     void DoExecute(TTransactionContext& txc, const TActorContext& ctx) override {
-        LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-            "TTxShredManagerInit Execute at schemeshard: " << Self->TabletID());
+        YDB_LOG_DEBUG_CTX(ctx, "TTxShredManagerInit Execute",
+            {"schemeshard", Self->TabletID()},
+        );
         NIceDb::TNiceDb db(txc.DB);
-        Self->ShredManager->SetStatus(EShredStatus::COMPLETED);
-        db.Table<Schema::ShredGenerations>().Key(0).Update<Schema::ShredGenerations::Status,
-                                                               Schema::ShredGenerations::StartTime>(Self->ShredManager->GetStatus(), AppData(ctx)->TimeProvider->Now().MicroSeconds());
+        auto& shredManager = Self->RootShredManager;
+        shredManager->SetStatus(EShredStatus::COMPLETED);
+        db.Table<Schema::ShredGenerations>().Key(shredManager->GetGeneration()).Update<Schema::ShredGenerations::Status,
+                                                               Schema::ShredGenerations::StartTime>(shredManager->GetStatus(), AppData(ctx)->TimeProvider->Now().MicroSeconds());
     }
 
     void DoComplete(const TActorContext& ctx) override {
-        LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-            "TTxShredManagerInit Complete at schemeshard: " << Self->TabletID());
+        YDB_LOG_DEBUG_CTX(ctx, "TTxShredManagerInit Complete",
+            {"schemeshard", Self->TabletID()},
+        );
     }
 };
 
@@ -532,54 +482,48 @@ NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxShredManagerInit() {
 }
 
 struct TSchemeShard::TTxRunShred : public TSchemeShard::TRwTxBase {
-    bool IsNewShred;
     bool NeedSendRequestToBSC = false;
 
-    TTxRunShred(TSelf *self, bool isNewShred)
+    TTxRunShred(TSelf *self)
         : TRwTxBase(self)
-        , IsNewShred(isNewShred)
     {}
 
     TTxType GetTxType() const override { return TXTYPE_RUN_SHRED; }
 
     void DoExecute(TTransactionContext& txc, const TActorContext& ctx) override {
-        LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    "TTxRunShred Execute at schemeshard: " << Self->TabletID());
+        YDB_LOG_DEBUG_CTX(ctx, "TTxRunShred Execute",
+            {"schemeshard", Self->TabletID()},
+        );
 
         NIceDb::TNiceDb db(txc.DB);
-        auto& shredManager = Self->ShredManager;
-        if (IsNewShred) {
-            shredManager->ClearOperationQueue();
-
-            shredManager->ClearWaitingShredRequests(db);
-            shredManager->IncGeneration();
-            shredManager->Run(db);
-        }
-        if (Self->ShredManager->GetStatus() == EShredStatus::IN_PROGRESS_BSC) {
+        auto& shredManager = Self->RootShredManager;
+        shredManager->StartShred(db);
+        if (shredManager->GetStatus() == EShredStatus::IN_PROGRESS_BSC) {
             NeedSendRequestToBSC = true;
         }
     }
 
     void DoComplete(const TActorContext& ctx) override {
-        LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-            "TTxRunShred Complete at schemeshard: " << Self->TabletID()
-            << ", NeedSendRequestToBSC# " << (NeedSendRequestToBSC ? "true" : "false"));
+        YDB_LOG_DEBUG_CTX(ctx, "TTxRunShred Complete",
+            {"schemeshard", Self->TabletID()},
+            {"needSendRequestToBSC", NeedSendRequestToBSC},
+        );
 
         if (NeedSendRequestToBSC) {
-            Self->ShredManager->SendRequestToBSC();
+            Self->RootShredManager->SendRequestToBSC();
         }
     }
 };
 
-NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxRunShred(bool isNewShred) {
-    return new TTxRunShred(this, isNewShred);
+NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxRunShred() {
+    return new TTxRunShred(this);
 }
 
 struct TSchemeShard::TTxCompleteShredTenant : public TSchemeShard::TRwTxBase {
     const TEvSchemeShard::TEvTenantShredResponse::TPtr Ev;
     bool NeedSendRequestToBSC = false;
 
-    TTxCompleteShredTenant(TSelf* self, const TEvSchemeShard::TEvTenantShredResponse::TPtr& ev)
+    TTxCompleteShredTenant(TSelf* self, TEvSchemeShard::TEvTenantShredResponse::TPtr& ev)
         : TRwTxBase(self)
         , Ev(std::move(ev))
     {}
@@ -587,15 +531,28 @@ struct TSchemeShard::TTxCompleteShredTenant : public TSchemeShard::TRwTxBase {
     TTxType GetTxType() const override { return TXTYPE_COMPLETE_SHRED_TENANT; }
 
     void DoExecute(TTransactionContext& txc, const TActorContext& ctx) override {
-        LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    "TTxCompleteShredTenant Execute at schemeshard: " << Self->TabletID());
+        YDB_LOG_DEBUG_CTX(ctx, "TTxCompleteShredTenant Execute",
+            {"schemeshard", Self->TabletID()},
+        );
 
         const auto& record = Ev->Get()->Record;
-        auto& manager = Self->ShredManager;
+        auto& shredManager = Self->RootShredManager;
         const ui64 completedGeneration = record.GetGeneration();
-        if (completedGeneration != manager->GetGeneration()) {
-            LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "TTxCompleteShredTenant Unknown generation#" << completedGeneration << ", Expected gen# " << manager->GetGeneration() << " at schemestard: " << Self->TabletID());
+        if (completedGeneration != shredManager->GetGeneration()) {
+            YDB_LOG_DEBUG_CTX(ctx, "TTxCompleteShredTenant Unknown generation",
+                {"completedGeneration", completedGeneration},
+                {"expectedGeneration", shredManager->GetGeneration()},
+                {"schemeshard", Self->TabletID()},
+            );
+            return;
+        }
+        if (shredManager->GetStatus() == EShredStatus::UNSPECIFIED ||
+            shredManager->GetStatus() == EShredStatus::IN_PROGRESS_BSC ||
+            shredManager->GetStatus() == EShredStatus::COMPLETED) {
+            YDB_LOG_DEBUG_CTX(ctx, "TTxCompleteShredTenant Generation marked as",
+                {"completedGeneration", completedGeneration},
+                {"status", shredManager->GetStatus()},
+            );
             return;
         }
 
@@ -603,18 +560,19 @@ struct TSchemeShard::TTxCompleteShredTenant : public TSchemeShard::TRwTxBase {
         auto pathId = TPathId(
             record.GetPathId().GetOwnerId(),
             record.GetPathId().GetLocalId());
-        manager->OnDone(pathId, db);
-        if (manager->GetStatus() == EShredStatus::IN_PROGRESS_BSC) {
+        shredManager->FinishShred(db, pathId);
+        if (shredManager->GetStatus() == EShredStatus::IN_PROGRESS_BSC) {
             NeedSendRequestToBSC = true;
         }
     }
 
     void DoComplete(const TActorContext& ctx) override {
-        LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-            "TTxCompleteShredTenant Complete at schemeshard: " << Self->TabletID()
-            << ", NeedSendRequestToBSC# " << (NeedSendRequestToBSC ? "true" : "false"));
+        YDB_LOG_DEBUG_CTX(ctx, "TTxCompleteShredTenant Complete",
+            {"schemeshard", Self->TabletID()},
+            {"needSendRequestToBSC", NeedSendRequestToBSC},
+        );
         if (NeedSendRequestToBSC) {
-            Self->ShredManager->SendRequestToBSC();
+            Self->RootShredManager->SendRequestToBSC();
         }
     }
 };
@@ -627,7 +585,7 @@ struct TSchemeShard::TTxCompleteShredBSC : public TSchemeShard::TRwTxBase {
     const TEvBlobStorage::TEvControllerShredResponse::TPtr Ev;
     bool NeedScheduleRequestToBSC = false;
 
-    TTxCompleteShredBSC(TSelf* self, const TEvBlobStorage::TEvControllerShredResponse::TPtr& ev)
+    TTxCompleteShredBSC(TSelf* self, TEvBlobStorage::TEvControllerShredResponse::TPtr& ev)
         : TRwTxBase(self)
         , Ev(std::move(ev))
     {}
@@ -635,37 +593,49 @@ struct TSchemeShard::TTxCompleteShredBSC : public TSchemeShard::TRwTxBase {
     TTxType GetTxType() const override { return TXTYPE_COMPLETE_SHRED_BSC; }
 
     void DoExecute(TTransactionContext& txc, const TActorContext& ctx) override {
-        LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-            "TTxCompleteShredBSC Execute at schemeshard: " << Self->TabletID());
+        YDB_LOG_DEBUG_CTX(ctx, "TTxCompleteShredBSC Execute",
+            {"schemeshard", Self->TabletID()},
+        );
 
         const auto& record = Ev->Get()->Record;
-        auto& manager = Self->ShredManager;
-        NIceDb::TNiceDb db(txc.DB);
-        if (ui64 currentBscGeneration = record.GetCurrentGeneration(); currentBscGeneration > manager->GetGeneration()) {
-            LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "TTxCompleteShredBSC Unknown generation#" << currentBscGeneration << ", Expected gen# " << manager->GetGeneration() << " at schemestard: " << Self->TabletID());
-            manager->SyncBscGeneration(db, currentBscGeneration);
-            manager->SendRequestToBSC();
+        auto& shredManager = Self->RootShredManager;
+        if (record.GetCurrentGeneration() < shredManager->GetBscGeneration()) {
             return;
         }
-
+        if (ui64 currentBscGeneration = record.GetCurrentGeneration(); currentBscGeneration > shredManager->GetBscGeneration()) {
+            YDB_LOG_DEBUG_CTX(ctx, "TTxCompleteShredBSC Unknown generation",
+                {"currentBscGeneration", currentBscGeneration},
+                {"expectedBscGeneration", shredManager->GetBscGeneration()},
+                {"schemeshard", Self->TabletID()},
+            );
+            shredManager->SetBscGeneration(currentBscGeneration + 1);
+            if (shredManager->GetStatus() == EShredStatus::IN_PROGRESS_BSC) {
+                shredManager->SendRequestToBSC();
+            }
+            return;
+        }
+        NIceDb::TNiceDb db(txc.DB);
         if (record.GetCompleted()) {
-            LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "TTxCompleteShredBSC: Data shred in BSC is completed");
-            manager->Complete();
-            db.Table<Schema::ShredGenerations>().Key(Self->ShredManager->GetGeneration()).Update<Schema::ShredGenerations::Status>(Self->ShredManager->GetStatus());
+            YDB_LOG_NOTICE_CTX(ctx, "TTxCompleteShredBSC: Data shred in BSC is completed"
+            );
+            shredManager->Complete();
+            db.Table<Schema::ShredGenerations>().Key(shredManager->GetGeneration()).Update<Schema::ShredGenerations::Status>(shredManager->GetStatus());
         } else {
-            LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "TTxCompleteShredBSC: Progress data shred in BSC " << static_cast<double>(record.GetProgress10k()) / 100 << "%");
+            YDB_LOG_NOTICE_CTX(ctx, "TTxCompleteShredBSC: Progress data shred in BSC",
+                {"progressPercent", static_cast<double>(record.GetProgress10k()) / 100},
+            );
             NeedScheduleRequestToBSC = true;
         }
     }
 
     void DoComplete(const TActorContext& ctx) override {
-        LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-            "TTxCompleteShredBSC Complete at schemeshard: " << Self->TabletID()
-            << ", NeedScheduleRequestToBSC# " << (NeedScheduleRequestToBSC ? "true" : "false"));
+        YDB_LOG_DEBUG_CTX(ctx, "TTxCompleteShredBSC Complete",
+            {"schemeshard", Self->TabletID()},
+            {"needScheduleRequestToBSC", NeedScheduleRequestToBSC},
+        );
 
         if (NeedScheduleRequestToBSC) {
-            Self->ShredManager->ScheduleRequestToBSC();
+            Self->RootShredManager->ScheduleRequestToBSC();
         }
     }
 };
@@ -675,3 +645,5 @@ NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxCompleteShredBSC(TEvBlo
 }
 
 } // NKikimr::NSchemeShard
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

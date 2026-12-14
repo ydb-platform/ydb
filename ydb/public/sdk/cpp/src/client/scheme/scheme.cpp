@@ -29,52 +29,6 @@ void TPermissions::SerializeTo(::Ydb::Scheme::Permissions& proto) const {
     }
 }
 
-TVirtualTimestamp::TVirtualTimestamp(uint64_t planStep, uint64_t txId)
-    : PlanStep(planStep)
-    , TxId(txId)
-{}
-
-TVirtualTimestamp::TVirtualTimestamp(const ::Ydb::VirtualTimestamp& proto)
-    : TVirtualTimestamp(proto.plan_step(), proto.tx_id())
-{}
-
-std::string TVirtualTimestamp::ToString() const {
-    TString result;
-    TStringOutput out(result);
-    Out(out);
-    return result;
-}
-
-void TVirtualTimestamp::Out(IOutputStream& out) const {
-    out << "{ plan_step: " << PlanStep
-      << ", tx_id: " << TxId
-      << " }";
-}
-
-bool TVirtualTimestamp::operator<(const TVirtualTimestamp& rhs) const {
-    return PlanStep < rhs.PlanStep && TxId < rhs.TxId;
-}
-
-bool TVirtualTimestamp::operator<=(const TVirtualTimestamp& rhs) const {
-    return PlanStep <= rhs.PlanStep && TxId <= rhs.TxId;
-}
-
-bool TVirtualTimestamp::operator>(const TVirtualTimestamp& rhs) const {
-    return PlanStep > rhs.PlanStep && TxId > rhs.TxId;
-}
-
-bool TVirtualTimestamp::operator>=(const TVirtualTimestamp& rhs) const {
-    return PlanStep >= rhs.PlanStep && TxId >= rhs.TxId;
-}
-
-bool TVirtualTimestamp::operator==(const TVirtualTimestamp& rhs) const {
-    return PlanStep == rhs.PlanStep && TxId == rhs.TxId;
-}
-
-bool TVirtualTimestamp::operator!=(const TVirtualTimestamp& rhs) const {
-    return !(*this == rhs);
-}
-
 static ESchemeEntryType ConvertProtoEntryType(::Ydb::Scheme::Entry::Type entry) {
     switch (entry) {
     case ::Ydb::Scheme::Entry::DIRECTORY:
@@ -93,6 +47,8 @@ static ESchemeEntryType ConvertProtoEntryType(::Ydb::Scheme::Entry::Type entry) 
         return ESchemeEntryType::BlockStoreVolume;
     case ::Ydb::Scheme::Entry::COORDINATION_NODE:
         return ESchemeEntryType::CoordinationNode;
+    case ::Ydb::Scheme::Entry::SOLOMON_VOLUME:
+        return ESchemeEntryType::SolomonVolume;
     case ::Ydb::Scheme::Entry::SEQUENCE:
         return ESchemeEntryType::Sequence;
     case ::Ydb::Scheme::Entry::REPLICATION:
@@ -117,6 +73,8 @@ static ESchemeEntryType ConvertProtoEntryType(::Ydb::Scheme::Entry::Type entry) 
         return ESchemeEntryType::Transfer;
     case ::Ydb::Scheme::Entry::STREAMING_QUERY:
         return ESchemeEntryType::StreamingQuery;
+    case ::Ydb::Scheme::Entry::SECRET:
+        return ESchemeEntryType::Secret;
     default:
         return ESchemeEntryType::Unknown;
     }
@@ -126,9 +84,13 @@ TSchemeEntry::TSchemeEntry(const ::Ydb::Scheme::Entry& proto)
     : Name(proto.name())
     , Owner(proto.owner())
     , Type(ConvertProtoEntryType(proto.type()))
+    , InterruptInheritance(proto.interrupt_permission_inheritance())
     , SizeBytes(proto.size_bytes())
     , CreatedAt(proto.created_at())
 {
+    if (proto.has_version()) {
+        Version = proto.version();
+    }
     PermissionToSchemeEntry(proto.effective_permissions(), &EffectivePermissions);
     PermissionToSchemeEntry(proto.permissions(), &Permissions);
 }
@@ -147,11 +109,16 @@ void TSchemeEntry::SerializeTo(::Ydb::Scheme::ModifyPermissionsRequest& request)
     for (const auto& permission : Permissions) {
         permission.SerializeTo(*request.mutable_actions()->Add()->mutable_grant());
     }
+    request.set_interrupt_inheritance(InterruptInheritance);
 }
 
 TModifyPermissionsSettings::TModifyPermissionsSettings(const ::Ydb::Scheme::ModifyPermissionsRequest& request) {
     if (request.clear_permissions()) {
         AddClearAcl();
+    }
+    // The request describes changes, so an omitted value leaves inheritance unchanged.
+    if (request.has_interrupt_inheritance()) {
+        AddInterruptInheritance(request.interrupt_inheritance());
     }
 
     for (const auto& action : request.actions()) {

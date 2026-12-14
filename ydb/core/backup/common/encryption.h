@@ -4,11 +4,15 @@
 
 #include <util/generic/buffer.h>
 #include <util/generic/maybe.h>
+#include <util/generic/size_literals.h>
 #include <util/generic/string.h>
 
 #include <vector>
 
 namespace NKikimr::NBackup {
+
+// Maximum size of data in a single encryption block.
+static constexpr size_t MAX_BLOCK_SIZE = 50_MB;
 
 TString NormalizeEncryptionAlgorithmName(const TString& name);
 
@@ -26,6 +30,7 @@ enum class EBackupFileType : unsigned char {
     TableData = 11,
     TableChangefeed = 12,
     TableTopic = 13,
+    TableChecksum = 14,
 
     // Topic
     TopicDescription = 10,
@@ -34,6 +39,7 @@ enum class EBackupFileType : unsigned char {
     // Coordination node
     CoordinationNodeCreate = 10,
     CoordinationNodeCreateRateLimiter = 11,
+    CoordinationNodeCreateSemaphore = 12,
 
     // Incomplete
     Incomplete = 10,
@@ -183,17 +189,21 @@ struct TEncryptionKey {
 // Has streaming interface
 class TEncryptedFileSerializer {
 public:
-    TEncryptedFileSerializer(TEncryptedFileSerializer&&) = default;
+    TEncryptedFileSerializer(TEncryptedFileSerializer&&) noexcept;
+    TEncryptedFileSerializer& operator=(TEncryptedFileSerializer&&) noexcept;
     TEncryptedFileSerializer(TString algorithm, TEncryptionKey key, TEncryptionIV iv);
     ~TEncryptedFileSerializer();
 
-    // Streaming interface
-    // File consists of blocks that contain MAC
-    // Block size should not be too big
-    // because whole block must be read before usage.
+    // Low-level interface: writes nonempty data as one encryption block.
+    // Prefer AddData() unless exact block boundaries are required (e.g. in format tests).
+    // Throws if data exceeds MAX_BLOCK_SIZE. last appends the end-of-file marker.
     TBuffer AddBlock(TStringBuf data, bool last);
 
-    // Helper that serializes the whole file at one time
+    // Appends data in blocks of at most MAX_BLOCK_SIZE. last finishes the file,
+    // including when data is empty.
+    TBuffer AddData(TStringBuf data, bool last);
+
+    // Helper that serializes the whole file at one time, splitting it into blocks up to MAX_BLOCK_SIZE.
     static TBuffer EncryptFullFile(TString algorithm, TEncryptionKey key, TEncryptionIV iv, TStringBuf data);
 
 private:

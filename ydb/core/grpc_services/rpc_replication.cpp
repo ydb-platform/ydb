@@ -47,7 +47,8 @@ private:
         auto ev = std::make_unique<TEvTxUserProxy::TEvNavigate>();
         SetAuthToken(ev, *TBase::Request_);
         SetDatabase(ev.get(), *TBase::Request_);
-        ev->Record.MutableDescribePath()->SetPath(TBase::GetProtoRequest()->path());
+        ev->Record.MutableDescribePath()->SetPath(
+            TBase::Request_->NormalizePath(TBase::GetProtoRequest()->path()));
 
         TBase::Send(MakeTxProxyID(), ev.release());
         TBase::Become(&TThis::StateDescribeScheme);
@@ -164,12 +165,9 @@ private:
         FillTransferDescription(result, record);
     }
 
-    static void BuildRequest(const Replication::DescribeReplicationRequest* from, NKikimrReplication::TEvDescribeReplication& to) {
+    template <typename TRequest>
+    static void BuildRequest(const TRequest* from, NKikimrReplication::TEvDescribeReplication& to) {
         to.SetIncludeStats(from->include_stats());
-    }
-
-    static void BuildRequest(const Replication::DescribeTransferRequest*, NKikimrReplication::TEvDescribeReplication&) {
-        // nop
     }
 
 private:

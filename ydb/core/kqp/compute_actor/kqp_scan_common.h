@@ -1,9 +1,11 @@
 #pragma once
 #include "kqp_compute_state.h"
 
+#include <ydb/library/actors/core/actorid.h>
 #include <ydb/library/actors/core/log_iface.h>
 #include <ydb/library/actors/core/actorsystem_fwd.h>
 
+#include <util/string/builder.h>
 
 namespace NKikimr::NKqp::NScanPrivate {
 
@@ -30,7 +32,7 @@ struct TScannedDataStats {
 
     void CompleteShard(TShardState::TPtr state) {
         auto it = ReadShardInfo.find(state->TabletId);
-        AFL_ENSURE(it != ReadShardInfo.end());
+        YDB_LOG_ENSURE(it != ReadShardInfo.end());
         auto& [currentRows, currentBytes] = it->second;
         TotalReadRows += currentRows;
         TotalReadBytes += currentBytes;

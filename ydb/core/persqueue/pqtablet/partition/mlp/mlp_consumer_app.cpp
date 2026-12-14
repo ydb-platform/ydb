@@ -36,8 +36,22 @@ void TConsumerActor::Handle(TEvPQ::TEvMLPConsumerMonRequest::TPtr& ev) {
                             PROPERTY("Last offset", Storage->GetLastOffset());
                             PROPERTY("Message counts", Storage->GetMessageCount());
                             PROPERTY("Keep message order", Storage->GetKeepMessageOrder() ? "Yes" : "No");
-                            PROPERTY("Locked message groups", Storage->GetLockedMessageGroupsId().size());
+                            PROPERTY("Locked message groups", Storage->GetLockedMessageGroupsIdSize());
                             PROPERTY("Free message groups", freeMessageGroups.size());
+                        }
+
+                        PROPERTIES("Queue") {
+                            PROPERTY("Read requests", ReadRequestsQueue.size());
+                            PROPERTY("Commit requests", CommitRequestsQueue.size());
+                            PROPERTY("Unlock requests", UnlockRequestsQueue.size());
+                            PROPERTY("Change message deadline requests", ChangeMessageDeadlineRequestsQueue.size());
+                            PROPERTY("Purge requests", PurgeRequestsQueue.size());
+                            PROPERTY("Update external locked message groups requests", UpdateExternalLockedMessageGroupsIdRequestsQueue.size());
+                            PROPERTY("Pending read requests", PendingReadQueue.size());
+                            PROPERTY("Pending commit requests", PendingCommitQueue.size());
+                            PROPERTY("Pending unlock requests", PendingUnlockQueue.size());
+                            PROPERTY("Pending change message deadline requests", PendingChangeMessageDeadlineQueue.size());
+                            PROPERTY("Pending purge requests", PendingPurgeQueue.size());
                         }
 
                         PROPERTIES("Total metrics") {
@@ -54,6 +68,7 @@ void TConsumerActor::Handle(TEvPQ::TEvMLPConsumerMonRequest::TPtr& ev) {
                             PROPERTY("Inflight unlocked count", metrics.UnprocessedMessageCount);
                             PROPERTY("Inflight locked count", metrics.LockedMessageCount);
                             PROPERTY("Inflight locked group count", metrics.LockedMessageGroupCount);
+                            PROPERTY("Inflight group count", metrics.InflightMessageGroupCount);
                             PROPERTY("Inflight delayed count", metrics.DelayedMessageCount);
                             PROPERTY("Inflight committed count", metrics.CommittedMessageCount);
                             PROPERTY("Inflight scheduled to DLQ count", metrics.DLQMessageCount);

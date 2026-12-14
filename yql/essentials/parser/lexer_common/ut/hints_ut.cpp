@@ -13,12 +13,14 @@ TSQLHints CollectHints(const TString& query) {
     NSQLTranslationV1::TLexers lexers;
     lexers.Antlr4 = NSQLTranslationV1::MakeAntlr4LexerFactory();
     bool ansi = false;
-    auto lexer = MakeLexer(lexers, ansi, true);
+    auto lexer = MakeLexer(lexers, ansi, /*antlr4=*/true);
     UNIT_ASSERT(lexer);
     TSQLHints result;
     NYql::TIssues issues;
     size_t maxErrors = 100;
-    UNIT_ASSERT(CollectSqlHints(*lexer, query, "", "", result, issues, maxErrors, false));
+    TParsedTokenList tokens;
+    UNIT_ASSERT(Tokenize(*lexer, query, "", tokens, issues, maxErrors));
+    UNIT_ASSERT(CollectSqlHints(tokens, "", "", result, issues, maxErrors, false));
     UNIT_ASSERT(issues.Empty());
     return result;
 }
@@ -32,8 +34,8 @@ Y_UNIT_TEST(Basic) {
     TString query = "/*+ some() */ SELECT /*+ foo(one) */ --+ bar(two)";
     auto hintsWithPos = CollectHints(query);
     UNIT_ASSERT(hintsWithPos.size() == 1);
-    NYql::TPosition pos = hintsWithPos.begin()->first;
-    TVector<TSQLHint> hints = hintsWithPos.begin()->second;
+    const NYql::TPosition& pos = hintsWithPos.begin()->first;
+    const TVector<TSQLHint>& hints = hintsWithPos.begin()->second;
 
     UNIT_ASSERT_EQUAL(pos.Row, 1);
     UNIT_ASSERT_EQUAL(pos.Column, 15);

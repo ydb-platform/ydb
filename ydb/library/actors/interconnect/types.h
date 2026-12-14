@@ -59,10 +59,23 @@ namespace NActors {
         bool UseExternalDataChannel = {};
         bool UseXxhash = {};
         bool UseXdcShuffle = {};
-        bool UseRdma = {};
+        bool UseKernelLiveness = {};
+        bool UseRdmaRead = {};
         bool ChecksumRdmaEvent = {};
+        bool AllowDisablingPayloadChecksums = {};
+        bool UseSessionV2 = {};
+        bool AllowRdmaSendReceive = {};
+        // ICv2 stream compression negotiated in the handshake (ZSTD is the only codec). XDC compression is
+        // set only when UseCompressionZstd is set and both peers agreed on it; it takes effect only with an
+        // active XDC socket.
+        bool UseCompressionZstd = {};
+        bool UseXdcCompression = {};
         TString AuthCN;
         NActors::TScopeId PeerScopeId;
+
+        const char* GetCompressionName() const {
+            return !UseCompressionZstd ? "none" : UseXdcCompression ? "zstd main+xdc" : "zstd main";
+        }
     };
 
 } // NActors

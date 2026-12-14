@@ -15,7 +15,6 @@
 
 #include <util/generic/hash_set.h>
 
-
 namespace NKikimrColumnShardDataSharingProto {
 class TPortionInfo;
 }
@@ -57,7 +56,8 @@ public:
         : Address(address)
         , RecordsCount(recordsCount)
         , RawBytes(rawBytesSize)
-        , BlobRange(blobRange) {
+        , BlobRange(blobRange)
+    {
     }
 };
 
@@ -75,8 +75,10 @@ class TPortionInfo {
 public:
     using TConstPtr = std::shared_ptr<const TPortionInfo>;
     using TPtr = std::shared_ptr<TPortionInfo>;
+    using TKey = NArrow::TSimpleRow;
+    using TKeyRef = NArrow::TSimpleRowRef;
     using TRuntimeFeatures = ui8;
-    enum class ERuntimeFeature : TRuntimeFeatures {
+    enum class ERuntimeFeature: TRuntimeFeatures {
         Optimized = 1 /* "optimized" */
     };
 
@@ -100,6 +102,7 @@ private:
     virtual void DoSaveMetaToDatabase(const std::vector<TUnifiedBlobId>& blobIds, NIceDb::TNiceDb& db) const = 0;
 
     virtual bool DoIsVisible(const TSnapshot& snapshot, const bool checkCommitSnapshot) const = 0;
+
     virtual TString DoDebugString(const bool /*withDetails*/) const {
         return "";
     }
@@ -109,6 +112,7 @@ public:
         bool operator()(const TPortionInfo::TConstPtr& left, const TPortionInfo::TConstPtr& right) const {
             return left->GetAddress() < right->GetAddress();
         }
+
         bool operator()(const TPortionInfo::TPtr& left, const TPortionInfo::TPtr& right) const {
             return left->GetAddress() < right->GetAddress();
         }
@@ -120,8 +124,10 @@ public:
 
     public:
         TReversablePortionAddressComparator(const bool reverse)
-            : Reverse(reverse) {
+            : Reverse(reverse)
+        {
         }
+
         bool operator()(const TPortionInfo::TConstPtr& left, const TPortionInfo::TConstPtr& right) const {
             if (!Reverse) {
                 return left->GetAddress() < right->GetAddress();
@@ -129,6 +135,7 @@ public:
                 return right->GetAddress() < left->GetAddress();
             }
         }
+
         bool operator()(const TPortionInfo::TPtr& left, const TPortionInfo::TPtr& right) const {
             if (!Reverse) {
                 return left->GetAddress() < right->GetAddress();
@@ -139,9 +146,9 @@ public:
     };
 
     void FullValidation() const {
-        AFL_VERIFY(PathId);
-        AFL_VERIFY(PortionId);
-        AFL_VERIFY(SchemaVersion);
+        YDB_LOG_VERIFY(PathId);
+        YDB_LOG_VERIFY(PortionId);
+        YDB_LOG_VERIFY(SchemaVersion);
         Meta.FullValidation();
     }
 
@@ -149,6 +156,8 @@ public:
 
     virtual EPortionType GetPortionType() const = 0;
     virtual bool IsCommitted() const = 0;
+    virtual bool IsAborted() const = 0;
+
     NPortion::TPortionInfoForCompaction GetCompactionInfo() const {
         return NPortion::TPortionInfoForCompaction(GetTotalBlobBytes(), GetMeta().IndexKeyStart(), GetMeta().IndexKeyEnd());
     }
@@ -166,8 +175,10 @@ public:
     virtual ~TPortionInfo() = default;
 
     TPortionInfo(TPortionMeta&& meta)
-        : Meta(std::move(meta)) {
+        : Meta(std::move(meta))
+    {
     }
+
     TPortionInfo(TPortionInfo&&) = default;
     TPortionInfo& operator=(TPortionInfo&&) = default;
 
@@ -214,7 +225,7 @@ public:
     }
 
     void SetRemoveSnapshot(const TSnapshot& snap) {
-        AFL_VERIFY(!HasRemoveSnapshot());
+        YDB_LOG_VERIFY(!HasRemoveSnapshot());
         RemoveSnapshot.Set(snap);
     }
 
@@ -358,12 +369,8 @@ public:
         }
     }
 
-    bool CheckForCleanup(const TSnapshot& snapshot) const {
-        return IsRemovedFor(snapshot);
-    }
-
-    bool CheckForCleanup() const {
-        return HasRemoveSnapshot();
+    virtual bool MayGetForScanAt(const TSnapshot& snapshot) const {
+        return !IsRemovedFor(snapshot);
     }
 
     TPortionAddress GetAddress() const {
@@ -383,7 +390,7 @@ public:
     }
 
     const TSnapshot& GetRemoveSnapshotVerified() const {
-        AFL_VERIFY(HasRemoveSnapshot());
+        YDB_LOG_VERIFY(HasRemoveSnapshot());
         return RemoveSnapshot.Get();
     }
 
@@ -400,15 +407,18 @@ public:
     }
 
     ui64 GetSchemaVersionVerified() const {
-        AFL_VERIFY(SchemaVersion);
+        YDB_LOG_VERIFY(SchemaVersion);
         return SchemaVersion;
     }
 
     bool IsVisible(const TSnapshot& snapshot, const bool checkCommitSnapshot = true) const {
         const bool visible = (!HasRemoveSnapshot() || snapshot < GetRemoveSnapshotVerified()) && DoIsVisible(snapshot, checkCommitSnapshot);
 
-        AFL_TRACE(NKikimrServices::TX_COLUMNSHARD)("event", "IsVisible")("analyze_portion", DebugString())("visible", visible)(
-            "snapshot", snapshot.DebugString());
+        YDB_LOG_TRACE_COMP(NKikimrServices::TX_COLUMNSHARD, "",
+            {"event", "IsVisible"},
+            {"analyzePortion", DebugString()},
+            {"visible", visible},
+            {"snapshot", snapshot.DebugString()});
         return visible;
     }
 
@@ -420,10 +430,24 @@ public:
         return Meta.IndexKeyEnd();
     }
 
+    NArrow::TSimpleRowRef IndexKeyStartRef() const {
+        return Meta.IndexKeyStartRef();
+    }
+
+    NArrow::TSimpleRowRef IndexKeyEndRef() const {
+        return Meta.IndexKeyEndRef();
+    }
+
     virtual const TSnapshot& RecordSnapshotMin(const std::optional<TSnapshot>& snapshotDefault = std::nullopt) const = 0;
     virtual const TSnapshot& RecordSnapshotMax(const std::optional<TSnapshot>& snapshotDefault = std::nullopt) const = 0;
 
     ISnapshotSchema::TPtr GetSchema(const TVersionedIndex& index) const;
+
+    // schema actualization: the stored version is below the index's threshold (not the resolved schema's version: with
+    // schema collapsing a collapsed version resolves to its surviving successor)
+    bool NeedSchemeActualization(const TVersionedIndex& index) const;
+    // the schema a rewrite of the portion writes: the latest when the portion needs actualization, its own otherwise
+    ISnapshotSchema::TPtr GetRewriteSchema(const TVersionedIndex& index) const;
 
     ui32 GetRecordsCount() const {
         return GetMeta().GetRecordsCount();
@@ -440,9 +464,15 @@ public:
     ui64 GetColumnRawBytes() const;
     ui64 GetColumnBlobBytes() const;
 
+    bool HasBlobsInBlobStorage(const TIndexInfo& indexInfo) const;
+
     ui64 GetTotalBlobBytes() const noexcept {
         return GetIndexBlobBytes() + GetColumnBlobBytes();
     }
+
+    // There can be at most one small blob in blob storage for a portion.
+    // If bytes = 0, the portion does not have a small blob in blob storage.
+    ui64 GetSmallBlobBytesInBlobStorage(const ui64 smallBlobThresholdBytes) const;
 
     ui64 GetTotalRawBytes() const {
         return GetColumnRawBytes() + GetIndexRawBytes();

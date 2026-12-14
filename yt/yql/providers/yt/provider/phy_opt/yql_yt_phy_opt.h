@@ -48,6 +48,8 @@ private:
 
     NNodes::TMaybeNode<NNodes::TExprBase> FillToMaterialize(NNodes::TExprBase node, TExprContext& ctx) const;
 
+    NNodes::TMaybeNode<NNodes::TExprBase> BypassPersistBeforePublish(NNodes::TExprBase node, TExprContext& ctx, const TGetParents& getParents) const;
+
     NNodes::TMaybeNode<NNodes::TExprBase> TakeOrSkip(NNodes::TExprBase node, TExprContext& ctx, const TGetParents& getParents) const;
 
     NNodes::TMaybeNode<NNodes::TExprBase> Extend(NNodes::TExprBase node, TExprContext& ctx) const;
@@ -55,6 +57,8 @@ private:
     NNodes::TMaybeNode<NNodes::TExprBase> Length(NNodes::TExprBase node, TExprContext& ctx) const;
 
     NNodes::TMaybeNode<NNodes::TExprBase> ResPull(NNodes::TExprBase node, TExprContext& ctx) const;
+
+    NNodes::TMaybeNode<NNodes::TExprBase> Alter(NNodes::TExprBase node, TExprContext& ctx) const;
 
     struct TRangeBuildResult {
         TVector<TString> Keys;
@@ -109,7 +113,12 @@ private:
     NNodes::TMaybeNode<NNodes::TExprBase> EquiJoin(NNodes::TExprBase node, TExprContext& ctx, const TGetParents& getParents) const;
 
     template <class TNodeType>
+    NNodes::TMaybeNode<NNodes::TExprBase> ConvertSpecificTablesToStatic(NNodes::TExprBase node, TExprContext& ctx, std::function<bool(const TYtTableMetaInfo::TPtr&)> tableChecker) const;
+
+    template <class TNodeType>
     NNodes::TMaybeNode<NNodes::TExprBase> ConvertDynamicTablesToStatic(NNodes::TExprBase node, TExprContext& ctx) const;
+
+    NNodes::TMaybeNode<NNodes::TExprBase> ConvertRLSTablesToStatic(NNodes::TExprBase node, TExprContext& ctx) const;
 
     NNodes::TMaybeNode<NNodes::TExprBase> EarlyMergeJoin(NNodes::TExprBase node, TExprContext& ctx) const;
 
@@ -139,6 +148,8 @@ private:
     NNodes::TMaybeNode<NNodes::TExprBase> PushDownKeyExtract(NNodes::TExprBase node, TExprContext& ctx) const;
 
     NNodes::TMaybeNode<NNodes::TExprBase> BypassMerge(NNodes::TExprBase node, TExprContext& ctx) const;
+
+    NNodes::TMaybeNode<NNodes::TExprBase> BypassIdentityMapWithSysColumns(NNodes::TExprBase node, TExprContext& ctx) const;
 
     NNodes::TMaybeNode<NNodes::TExprBase> BypassMergeBeforePublish(NNodes::TExprBase node, TExprContext& ctx) const;
 
@@ -171,12 +182,12 @@ private:
         return NNodes::TMaybeNode<TExpr>(YtCleanupWorld(node.Ptr(), ctx, State_));
     }
 
-    TMaybe<bool> CanFuseLambdas(const NNodes::TCoLambda& innerLambda, const NNodes::TCoLambda& outerLambda, TExprContext& ctx) const;
-
     NNodes::TExprBase RebuildKeyFilterAfterPushDown(NNodes::TExprBase filter, size_t usedKeysCount, TExprContext& ctx) const;
+
+    NNodes::TMaybeNode<NNodes::TExprBase> OptimizeAssumeConstraints(TPositionHandle pos, NNodes::TExprBase input, const TConstraintSet& constraints, TExprContext& ctx, const TGetParents& getParents) const;
 
 private:
     const TYtState::TPtr State_;
 };
 
-}  // namespace NYql
+} // namespace NYql

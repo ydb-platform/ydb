@@ -42,6 +42,7 @@ private:
     ui32 VMultiPutResponses = 0;
     NActors::NLog::EPriority ResultPriority = NActors::NLog::PRI_DEBUG;
     bool EnableRequestMod3x3ForMinLatecy = false;
+    bool EnableChecksumCalcAndValidation = false;
 
     const TEvBlobStorage::TEvPut::ETactic Tactic;
 
@@ -57,27 +58,36 @@ private:
         bool Replied = false;
         bool IssueKeepFlag = false;
         bool IgnoreBlock = false;
+        bool AlreadyEncrypted = false;
+        bool IsZeroEntry = false;
+        bool IsProxySubrequest = false;
         std::vector<std::pair<ui64, ui32>> ExtraBlockChecks;
+        TWriteSource WriteSource;
+        NKikimrBlobStorage::TDataKind::E DataKind = NKikimrBlobStorage::TDataKind::USER;
         NWilson::TSpan Span;
         std::shared_ptr<TEvBlobStorage::TExecutionRelay> ExecutionRelay;
         TInstant Deadline;
+        std::optional<TMessageRelevanceWatcher> ExternalRelevanceWatcher;
 
-        TBlobInfo(TLogoBlobID id, TRope&& buffer, TActorId recipient, ui64 cookie, NWilson::TTraceId traceId,
-                NLWTrace::TOrbit&& orbit, bool issueKeepFlag, bool ignoreBlock,
-                std::vector<std::pair<ui64, ui32>> extraBlockChecks, bool single,
-                std::shared_ptr<TEvBlobStorage::TExecutionRelay> executionRelay, TInstant deadline)
-            : BlobId(id)
-            , Buffer(std::move(buffer))
+        TBlobInfo(TEvBlobStorage::TEvPut&& msg, TActorId recipient, ui64 cookie, NWilson::TTraceId traceId, bool single)
+            : BlobId(msg.Id)
+            , Buffer(std::move(msg.Buffer))
             , BufferSize(Buffer.size())
             , Recipient(recipient)
             , Cookie(cookie)
-            , Orbit(std::move(orbit))
-            , IssueKeepFlag(issueKeepFlag)
-            , IgnoreBlock(ignoreBlock)
-            , ExtraBlockChecks(std::move(extraBlockChecks))
+            , Orbit(std::move(msg.Orbit))
+            , IssueKeepFlag(msg.IssueKeepFlag)
+            , IgnoreBlock(msg.IgnoreBlock)
+            , AlreadyEncrypted(msg.AlreadyEncrypted)
+            , IsZeroEntry(msg.IsZeroEntry)
+            , IsProxySubrequest(msg.IsProxySubrequest)
+            , ExtraBlockChecks(std::move(msg.ExtraBlockChecks))
+            , WriteSource(msg.WriteSource)
+            , DataKind(msg.DataKind)
             , Span(single ? NWilson::TSpan() : NWilson::TSpan(TWilson::BlobStorage, std::move(traceId), "DSProxy.Put.Blob"))
-            , ExecutionRelay(std::move(executionRelay))
-            , Deadline(deadline)
+            , ExecutionRelay(std::move(msg.ExecutionRelay))
+            , Deadline(msg.Deadline)
+            , ExternalRelevanceWatcher(std::move(msg.ExternalRelevanceWatcher))
         {}
 
         void Output(IOutputStream& s) const {
@@ -114,7 +124,7 @@ public:
     TPutImpl(const TIntrusivePtr<TBlobStorageGroupInfo> &info, const TIntrusivePtr<TGroupQueues> &state,
             TEvBlobStorage::TEvPut *ev, const TIntrusivePtr<TBlobStorageGroupProxyMon> &mon,
             bool enableRequestMod3x3ForMinLatecy, TActorId recipient, ui64 cookie, NWilson::TTraceId traceId,
-            const TAccelerationParams& accelerationParams)
+            const TAccelerationParams& accelerationParams, bool enableChecksumCalcAndValidation)
         : Info(info)
         , Blackboard(info, state, ev->HandleClass, NKikimrBlobStorage::EGetHandleClass::AsyncRead)
         , IsDone(1)
@@ -123,14 +133,13 @@ public:
         , ApproximateFreeSpaceShare(0.f)
         , Mon(mon)
         , EnableRequestMod3x3ForMinLatecy(enableRequestMod3x3ForMinLatecy)
+        , EnableChecksumCalcAndValidation(enableChecksumCalcAndValidation)
         , Tactic(ev->Tactic)
         , AccelerationParams(accelerationParams)
         , History(Info)
     {
         BlobMap.emplace(ev->Id, Blobs.size());
-        Blobs.emplace_back(ev->Id, std::move(ev->Buffer), recipient, cookie, std::move(traceId), std::move(ev->Orbit),
-            ev->IssueKeepFlag, ev->IgnoreBlock, std::move(ev->ExtraBlockChecks), true, std::move(ev->ExecutionRelay),
-            ev->Deadline);
+        Blobs.emplace_back(std::move(*ev), recipient, cookie, std::move(traceId), /*single=*/ true);
 
         auto& blob = Blobs.back();
         LWPROBE(DSProxyBlobPutTactics, blob.BlobId.TabletID(), Info->GroupID.GetRawId(), blob.BlobId.ToString(), Tactic,
@@ -140,7 +149,7 @@ public:
     TPutImpl(const TIntrusivePtr<TBlobStorageGroupInfo> &info, const TIntrusivePtr<TGroupQueues> &state,
             TBatchedVec<TEvBlobStorage::TEvPut::TPtr> &events, const TIntrusivePtr<TBlobStorageGroupProxyMon> &mon,
             NKikimrBlobStorage::EPutHandleClass putHandleClass, TEvBlobStorage::TEvPut::ETactic tactic,
-            bool enableRequestMod3x3ForMinLatecy, const TAccelerationParams& accelerationParams)
+            bool enableRequestMod3x3ForMinLatecy, const TAccelerationParams& accelerationParams, bool enableChecksumCalcAndValidation)
         : Info(info)
         , Blackboard(info, state, putHandleClass, NKikimrBlobStorage::EGetHandleClass::AsyncRead)
         , IsDone(events.size())
@@ -149,6 +158,7 @@ public:
         , ApproximateFreeSpaceShare(0.f)
         , Mon(mon)
         , EnableRequestMod3x3ForMinLatecy(enableRequestMod3x3ForMinLatecy)
+        , EnableChecksumCalcAndValidation(enableChecksumCalcAndValidation)
         , Tactic(tactic)
         , AccelerationParams(accelerationParams)
         , History(Info)
@@ -160,9 +170,7 @@ public:
             Y_ABORT_UNLESS(msg.HandleClass == putHandleClass);
             Y_ABORT_UNLESS(msg.Tactic == tactic);
             BlobMap.emplace(msg.Id, Blobs.size());
-            Blobs.emplace_back(msg.Id, std::move(msg.Buffer), ev->Sender, ev->Cookie, std::move(ev->TraceId),
-                std::move(msg.Orbit), msg.IssueKeepFlag, msg.IgnoreBlock, std::move(msg.ExtraBlockChecks), false,
-                std::move(msg.ExecutionRelay), msg.Deadline);
+            Blobs.emplace_back(std::move(msg), ev->Sender, ev->Cookie, std::move(ev->TraceId), /*single=*/ false);
 
             auto& blob = Blobs.back();
             LWPROBE(DSProxyBlobPutTactics, blob.BlobId.TabletID(), Info->GroupID.GetRawId(), blob.BlobId.ToString(), Tactic,
@@ -196,6 +204,9 @@ public:
             }
         }
     }
+
+    void FillInterpilePut(TEvInterpilePut& ev);
+    void ProcessInterpilePutResult(TEvInterpilePutResult& ev, TLogContext& logCtx, TPutResultVec& outPutResults);
 
     void PrepareReply(NKikimrProto::EReplyStatus status, TLogContext &logCtx, TString errorReason,
             TPutResultVec &outPutResults);
@@ -238,14 +249,14 @@ public:
             Y_ABORT_UNLESS(it == begin);
 
             const TVDiskID vdiskId = Info->GetVDiskId(it->first);
-            const bool checksumming = Blackboard.GroupQueues->ChecksumExpected(Info->GetTopology(), vdiskId,
+            const bool checksumming = EnableChecksumCalcAndValidation && Blackboard.GroupQueues->ChecksumExpected(Info->GetTopology(), vdiskId,
                 TGroupQueues::TVDisk::TQueues::VDiskQueueId(Blackboard.PutHandleClass));
 
             if (std::next(it) == end) { // TEvVPut
                 auto [orderNumber, ptr] = *it++;
                 TBlobInfo& blob = Blobs[ptr->BlobIdx];
                 auto ev = std::make_unique<TEvBlobStorage::TEvVPut>(ptr->Id, ptr->Buffer, vdiskId, false, nullptr,
-                    blob.Deadline, Blackboard.PutHandleClass, checksumming);
+                    blob.Deadline, Blackboard.PutHandleClass, checksumming, blob.WriteSource, blob.DataKind);
 
                 auto& record = ev->Record;
                 for (const auto& [tabletId, generation] : blob.ExtraBlockChecks) {
@@ -258,6 +269,9 @@ public:
                 }
                 if (blob.IgnoreBlock) {
                     record.SetIgnoreBlock(true);
+                }
+                if (blob.IsZeroEntry) {
+                    record.SetIsZeroEntry(true);
                 }
 
                 auto vput = History.CreateVPut(1, orderNumber);
@@ -276,6 +290,9 @@ public:
                 }
                 auto ev = std::make_unique<TEvBlobStorage::TEvVMultiPut>(vdiskId, deadline, Blackboard.PutHandleClass,
                     false);
+                if (Blackboard.GroupQueues->UsesPerPoolHugeBlobSize.load(std::memory_order_relaxed)) {
+                    ev->Record.SetUsesPerPoolHugeBlobSize(true);
+                }
 
                 ui8 orderNumber = it->first;
                 auto vput = History.CreateVPut(itemsCount, orderNumber);
@@ -283,7 +300,8 @@ public:
                     auto [orderNumber, ptr] = *it++;
                     TBlobInfo& blob = Blobs[ptr->BlobIdx];
                     ev->AddVPut(ptr->Id, TRcBuf(ptr->Buffer), nullptr, blob.IssueKeepFlag, blob.IgnoreBlock,
-                        &blob.ExtraBlockChecks, blob.Span.GetTraceId(), checksumming);
+                        blob.IsZeroEntry, &blob.ExtraBlockChecks, blob.Span.GetTraceId(), checksumming, blob.WriteSource,
+                        blob.DataKind);
                     HandoffPartsSent += ptr->IsHandoff;
                     vput.AddSubrequest(ptr->Id);
                 }
@@ -300,7 +318,7 @@ public:
     void ProcessResponse(TEvBlobStorage::TEvVPutResult& msg) {
         ++VPutResponses;
         ProcessResponseCommonPart(msg.Record);
-        ui32 orderNumber = Info->GetOrderNumber(TVDiskIdShort(VDiskIDFromVDiskID(msg.Record.GetVDiskID())));
+        ui32 orderNumber = GetOrderNumber(VDiskIDFromVDiskID(msg.Record.GetVDiskID()));
         ProcessResponseBlob(orderNumber, msg.Record);
         History.AddVPutResult(orderNumber, msg.Record.GetStatus(), msg.Record.GetErrorReason());
     }
@@ -308,7 +326,7 @@ public:
     void ProcessResponse(TEvBlobStorage::TEvVMultiPutResult& msg) {
         ++VMultiPutResponses;
         ProcessResponseCommonPart(msg.Record);
-        ui32 orderNumber = Info->GetOrderNumber(TVDiskIdShort(VDiskIDFromVDiskID(msg.Record.GetVDiskID())));
+        ui32 orderNumber = GetOrderNumber(VDiskIDFromVDiskID(msg.Record.GetVDiskID()));
         auto vputResult = History.CreateVPutResult(orderNumber, msg.Record.GetStatus(), msg.Record.GetErrorReason());
         for (const auto& item : msg.Record.GetItems()) {
             ProcessResponseBlob(orderNumber, item);
@@ -321,6 +339,22 @@ public:
         const auto it = BlobMap.find(id.FullID());
         Y_ABORT_UNLESS(it != BlobMap.end());
         return it->second;
+    }
+
+    ui32 GetOrderNumber(const TVDiskIdShort& vdiskId) const {
+        Y_ABORT_UNLESS(Info->GetTopology().IsValidId(vdiskId), "incorrect VDiskId# %s", vdiskId.ToString().data());
+        return Info->GetOrderNumber(vdiskId);
+    }
+
+    ui32 GetOrderNumber(const TVDiskID& vdiskId) const {
+        Y_ABORT_UNLESS(vdiskId.GroupID == Info->GroupID, "incorrect VDiskId# %s expected GroupId# %u",
+            vdiskId.ToString().data(), static_cast<unsigned>(Info->GroupID.GetRawId()));
+
+        // Old-generation replies may legitimately reach this path during a generation race; only
+        // the group identity and topology coordinates must match before mapping to an order number.
+        const TVDiskIdShort shortId(vdiskId);
+        Y_ABORT_UNLESS(Info->GetTopology().IsValidId(shortId), "incorrect VDiskId# %s", vdiskId.ToString().data());
+        return Info->GetOrderNumber(shortId);
     }
 
 protected:
@@ -352,7 +386,7 @@ protected:
             case NKikimrProto::OK:
             case NKikimrProto::ALREADY:
                 Blackboard.AddPutOkResponse(blobId, orderNumber);
-                WrittenBeyondBarrier[blobIdx] = record.GetWrittenBeyondBarrier();
+                WrittenBeyondBarrier[blobIdx] = WrittenBeyondBarrier[blobIdx] || record.GetWrittenBeyondBarrier();
                 break;
             default:
                 Y_ABORT("unexpected status# %s", NKikimrProto::EReplyStatus_Name(status).data());

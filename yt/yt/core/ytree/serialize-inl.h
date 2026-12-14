@@ -8,6 +8,7 @@
 
 #include <yt/yt/core/misc/error.h>
 #include <yt/yt/core/misc/collection_helpers.h>
+#include <yt/yt/core/misc/protobuf_helpers.h>
 
 #include <yt/yt/core/yson/stream.h>
 #include <yt/yt/core/yson/string.h>
@@ -19,6 +20,80 @@
 #include <optional>
 
 namespace NYT::NYTree {
+
+////////////////////////////////////////////////////////////////////////////////
+
+template <class T>
+struct TDefaultAssociativeContainerKeyTraits
+{
+    static bool Compare(const T& lhs, const T& rhs)
+    {
+        return lhs < rhs;
+    }
+
+    static std::string Serialize(const T& value)
+    {
+        return ToString(value);
+    }
+
+    static T Deserialize(TStringBuf key)
+    {
+        return FromString<T>(key);
+    }
+};
+
+template <class T>
+struct TAssociativeContainerKeyTraits
+    : public TDefaultAssociativeContainerKeyTraits<T>
+{ };
+
+template <class T>
+    requires(TEnumTraits<T>::IsEnum)
+struct TAssociativeContainerKeyTraits<T>
+    : public TDefaultAssociativeContainerKeyTraits<T>
+{
+    static std::string Serialize(const T& value)
+    {
+        return FormatEnum(value);
+    }
+
+    static T Deserialize(TStringBuf key)
+    {
+        return ParseEnum<T>(key);
+    }
+};
+
+template <>
+struct TAssociativeContainerKeyTraits<TGuid>
+    : public TDefaultAssociativeContainerKeyTraits<TGuid>
+{
+    static std::string Serialize(TGuid value)
+    {
+        return ToString(value);
+    }
+
+    static TGuid Deserialize(TStringBuf key)
+    {
+        return TGuid::FromString(key);
+    }
+};
+
+template <class T, class TTag, TStrongTypedefOptions Options>
+struct TAssociativeContainerKeyTraits<TStrongTypedef<T, TTag, Options>>
+    : public TDefaultAssociativeContainerKeyTraits<TStrongTypedef<T, TTag, Options>>
+{
+    using TValue = TStrongTypedef<T, TTag, Options>;
+
+    static std::string Serialize(const TValue& value)
+    {
+        return TAssociativeContainerKeyTraits<T>::Serialize(value.Underlying());
+    }
+
+    static TValue Deserialize(TStringBuf key)
+    {
+        return TValue(TAssociativeContainerKeyTraits<T>::Deserialize(key));
+    }
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -92,58 +167,17 @@ void SerializeSet(const T& items, NYson::IYsonConsumer* consumer)
     consumer->OnEndList();
 }
 
-template <class T, bool IsEnum = TEnumTraits<T>::IsEnum>
-struct TMapKeyHelper;
-
-template <class T>
-struct TMapKeyHelper<T, true>
-{
-    static void Serialize(const T& value, NYson::IYsonConsumer* consumer)
-    {
-        consumer->OnKeyedItem(FormatEnum(value));
-    }
-
-    static void Deserialize(T& value, const std::string& key)
-    {
-        value = ParseEnum<T>(key);
-    }
-};
-
-template <class T>
-struct TMapKeyHelper<T, false>
-{
-    static void Serialize(const T& value, NYson::IYsonConsumer* consumer)
-    {
-        consumer->OnKeyedItem(ToString(value));
-    }
-
-    static void Deserialize(T& value, const std::string& key)
-    {
-        value = FromString<T>(key);
-    }
-};
-
-template <>
-struct TMapKeyHelper<TGuid, false>
-{
-    static void Serialize(TGuid value, NYson::IYsonConsumer* consumer)
-    {
-        consumer->OnKeyedItem(ToString(value));
-    }
-
-    static void Deserialize(TGuid& value, const std::string& key)
-    {
-        value = TGuid::FromString(key);
-    }
-};
-
-
 template <class T>
 void SerializeMap(const T& items, NYson::IYsonConsumer* consumer)
 {
+    using TKeyTraits = TAssociativeContainerKeyTraits<typename T::key_type>;
+
+    auto sortedIts = GetSortedIterators(items, [] (const auto& lhs, const auto& rhs) {
+        return TKeyTraits::Compare(lhs.first, rhs.first);
+    });
     consumer->OnBeginMap();
-    for (auto it : GetSortedIterators(items)) {
-        TMapKeyHelper<typename T::key_type>::Serialize(it->first, consumer);
+    for (auto it : sortedIts) {
+        consumer->OnKeyedItem(TKeyTraits::Serialize(it->first));
         Serialize(it->second, consumer);
     }
     consumer->OnEndMap();
@@ -197,8 +231,7 @@ void DeserializeMap(T& value, INodePtr node)
         value.reserve(mapNode->GetChildCount());
     }
     for (const auto& [serializedKey, serializedItem] : mapNode->GetChildren()) {
-        typename T::key_type key;
-        TMapKeyHelper<typename T::key_type>::Deserialize(key, serializedKey);
+        auto key = TAssociativeContainerKeyTraits<typename T::key_type>::Deserialize(serializedKey);
         typename T::mapped_type item;
         Deserialize(item, serializedItem);
         value.emplace(std::move(key), std::move(item));
@@ -309,8 +342,9 @@ void WriteYson(
     NYson::EYsonFormat format,
     int indent)
 {
-    NYson::TYsonWriter writer(output, format, type, /*enableRaw*/ false, indent);
+    NYson::TBufferedYsonWriter writer(output, format, type, /*enableRaw*/ false, indent);
     Serialize(value, &writer);
+    writer.Flush();
 }
 
 template <class T>
@@ -356,7 +390,7 @@ void Serialize(T value, NYson::IYsonConsumer* consumer)
 {
     if constexpr (TEnumTraits<T>::IsBitEnum) {
         consumer->OnBeginList();
-        for (auto scalarValue : TEnumTraits<T>::GetDomainValues()) {
+        for (auto scalarValue : TEnumTraits<T>::template GetDomainValues</*AllowAmbiguousValues*/ true>()) {
             if (Any(value & scalarValue)) {
                 consumer->OnListItem();
                 consumer->OnStringScalar(FormatEnum(scalarValue));
@@ -472,7 +506,7 @@ template <class E, class T, E Min, E Max>
 void Serialize(const TEnumIndexedArray<E, T, Min, Max>& vector, NYson::IYsonConsumer* consumer)
 {
     consumer->OnBeginMap();
-    for (auto key : TEnumTraits<E>::GetDomainValues()) {
+    for (auto key : TEnumTraits<E>::template GetDomainValues</*AllowAmbiguousValues*/ true>()) {
         if (!vector.IsValidIndex(key)) {
             continue;
         }
@@ -503,7 +537,7 @@ void Serialize(
     const T& message,
     NYson::IYsonConsumer* consumer)
 {
-    consumer->OnStringScalar(message.SerializeAsStringOrThrow());
+    consumer->OnStringScalar(SerializeProtoToString(message));
 }
 
 template <class T, class TTag, TStrongTypedefOptions Options>
@@ -546,7 +580,7 @@ void Deserialize(T& value, INodePtr node)
             case ENodeType::List:
                 value = T();
                 for (const auto& item : node->AsList()->GetChildren()) {
-                    value |= ParseEnum<T>(item->GetValue<TString>());
+                    value |= ParseEnum<T>(item->GetValue<std::string>());
                 }
                 break;
             case ENodeType::String:
@@ -559,7 +593,7 @@ void Deserialize(T& value, INodePtr node)
     } else {
         switch (node->GetType()) {
             case ENodeType::String: {
-                value = ParseEnum<T>(node->GetValue<TString>());
+                value = ParseEnum<T>(node->GetValue<std::string>());
                 break;
             }
             case ENodeType::Int64: {
@@ -648,14 +682,17 @@ void Deserialize(google::protobuf::RepeatedField<T>& value, INodePtr node)
 template <class T>
 void Deserialize(TErrorOr<T>& error, NYTree::INodePtr node)
 {
-    TError& justError = error;
+    TError justError = error;
     Deserialize(justError, node);
-    if (error.IsOK()) {
+    if (justError.IsOK()) {
+        error = TErrorOr(T());
         auto mapNode = node->AsMap();
         auto valueNode = mapNode->FindChild("value");
         if (valueNode) {
             Deserialize(error.Value(), std::move(valueNode));
         }
+    } else {
+        error = std::move(justError);
     }
 }
 
@@ -716,6 +753,16 @@ void Deserialize(
     T& message,
     const INodePtr& node)
 {
+    if (node->GetType() == ENodeType::String) {
+        std::string string;
+        Deserialize(string, node);
+        if (!TryDeserializeProto(&message, TRef::FromString(string))) {
+            THROW_ERROR_EXCEPTION("Error parsing protobuf message from string")
+                .With("protobuf_type", message.GetTypeName());
+        }
+        return;
+    }
+
     NYson::TProtobufWriterOptions options;
     options.UnknownYsonFieldModeResolver = NYson::TProtobufWriterOptions::CreateConstantUnknownYsonFieldModeResolver(
         NYson::EUnknownYsonFieldsMode::Keep);
@@ -727,9 +774,8 @@ void Deserialize(
     T& message,
     const INodePtr& node)
 {
-    TString string;
-    Deserialize(string, node);
-    message.ParseFromStringOrThrow(string);
+    using TMessage = std::remove_cvref_t<decltype(T::default_instance())>;
+    Deserialize(static_cast<TMessage&>(message), node);
 }
 
 template <class T, class TTag, TStrongTypedefOptions Options>

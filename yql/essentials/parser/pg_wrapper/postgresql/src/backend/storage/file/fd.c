@@ -166,6 +166,9 @@ __thread bool		data_sync_retry = false;
 /* How SyncDataDirectory() should do its job. */
 __thread int			recovery_init_sync_method = RECOVERY_INIT_SYNC_METHOD_FSYNC;
 
+/* How data files should be bulk-extended with zeros. */
+__thread int			file_extend_method = DEFAULT_FILE_EXTEND_METHOD;
+
 /* Which kinds of files should be opened with PG_O_DIRECT. */
 __thread int			io_direct_flags;
 
@@ -519,7 +522,7 @@ retry:
 		{
 			int			elevel;
 
-			if (rc == EINTR)
+			if (errno == EINTR)
 				goto retry;
 
 			/*
@@ -642,6 +645,9 @@ retry:
 
 		if (rc != 0)
 		{
+			/* update errno for %m et al */
+			errno = rc;
+
 			/* don't error out, this is just a performance optimization */
 			ereport(WARNING,
 					(errcode_for_file_access(),
@@ -2045,7 +2051,7 @@ FilePrefetch(File file, off_t offset, off_t amount, uint32 wait_event_info)
 
 	returnCode = FileAccess(file);
 	if (returnCode < 0)
-		return returnCode;
+		return errno;
 
 retry:
 	pgstat_report_wait_start(wait_event_info);

@@ -7,17 +7,108 @@
 #include <ydb/core/protos/counters_datashard.pb.h>
 #include <ydb/core/tablet/tablet_counters.h>
 
+#include <ydb/library/actors/async/event.h>
+
 #include <library/cpp/cache/cache.h>
-#include <library/cpp/containers/absl_flat_hash/flat_hash_set.h>
+#include <library/cpp/containers/absl/flat_hash_set.h>
+#include <util/digest/multi.h>
 #include <util/generic/list.h>
 #include <util/generic/queue.h>
 #include <util/generic/set.h>
+
+#include <optional>
+#include <utility>
 
 #include <util/system/valgrind.h>
 #include <util/system/sanitizers.h>
 
 namespace NKikimr {
 namespace NDataShard {
+
+// One writer's position in a lock's uncommitted write chain
+struct TLockWriteSeqNum {
+    ui64 WriterIndex = 0;
+    ui64 WriteSeqNum = 0;
+};
+
+// A logical lock within one physical LockTxId (and table).
+struct TLockKey {
+    ui64 Owner = 0;
+    ui64 CreatedOn = 0;
+
+    bool operator==(const TLockKey&) const = default;
+};
+
+struct TLockKeyHash {
+    size_t operator()(const TLockKey& key) const {
+        return MultiHash(key.Owner, key.CreatedOn);
+    }
+};
+
+TString SerializeLockShardsPath(TConstArrayRef<ui64> path);
+TVector<ui64> DeserializeLockShardsPath(const TString& data);
+TString SerializeLockCreatedOnRange(const std::optional<TSerializedTableRange>& range);
+std::optional<TSerializedTableRange> DeserializeLockCreatedOnRange(const TString& data);
+
+struct TWriteSeqNumBranch {
+    TVector<ui64> ShardsPath;
+    ui64 WriteSeqNum = 0;
+    TString SerializedResult; // serialized NKikimrDataEvents::TWriteSeqNumResult
+};
+
+// Aggregate maximum for one WriterIndex, retained independently of branch GC.
+// The current chain also keeps its latest result here.
+struct TWriteSeqNumState {
+    ui64 WriterIndex = 0;
+    ui64 WriteSeqNum = 0;
+    TString SerializedResult; // latest current-chain result; empty if none
+    std::optional<ui64> GcWriteSeqNum;
+    TVector<TWriteSeqNumBranch> Branches;
+};
+
+// ELockFlags type safe enum
+
+enum class ELockFlags : ui64 {
+    None = 0,
+    Frozen = 1,
+    WholeShard = 2,
+    Persistent = 4,
+    Removed = 8,
+    Pessimistic = 16,
+    TrackingOnly = 32, // In-memory tracker for a transaction whose borrowed deltas are outside this shard.
+    PersistentMask = Frozen,
+};
+
+using ELockFlagsRaw = std::underlying_type<ELockFlags>::type;
+
+inline ELockFlags operator|(ELockFlags a, ELockFlags b) { return ELockFlags(ELockFlagsRaw(a) | ELockFlagsRaw(b)); }
+inline ELockFlags operator&(ELockFlags a, ELockFlags b) { return ELockFlags(ELockFlagsRaw(a) & ELockFlagsRaw(b)); }
+inline ELockFlags& operator|=(ELockFlags& a, ELockFlags b) { return a = a | b; }
+inline ELockFlags& operator&=(ELockFlags& a, ELockFlags b) { return a = a & b; }
+inline ELockFlags operator~(ELockFlags c) { return ELockFlags(~ELockFlagsRaw(c)); }
+inline bool operator!(ELockFlags c) { return ELockFlagsRaw(c) == 0; }
+
+// Info about an ancestor shard that originally held a persistent lock whose uncommitted
+// writes were transferred to this shard during split/merge.
+struct TAncestorLock {
+    static constexpr size_t MaxPerShard = 10'000;
+    static constexpr size_t MaxPaths = 32;
+    ui64 TabletId = 0;      // ancestor shard
+    ui64 CreatedOn = 0;
+
+    TLockKey GetKey() const { return {TabletId, CreatedOn}; }
+
+    ui32 Generation = 0;
+    ui64 Counter = 0;
+    TInstant CreationTime;
+    ELockFlags Flags = ELockFlags::None;
+    THashMap<ui64, TWriteSeqNumState> WriteSeqNumStates; // WriterIndex -> state
+    std::optional<TSerializedTableRange> CreatedOnRange; // Null means CreatedOn=self.
+
+    // Merge copies without folding sibling paths into their aggregate maximum.
+    // A mismatch leaves this copy unchanged.
+    bool Merge(const TAncestorLock& other, TString* error = nullptr);
+};
 
 class ILocksDb {
 protected:
@@ -38,10 +129,15 @@ public:
         ui64 Counter;
         ui64 CreateTs;
         ui64 Flags;
+        TVector<TWriteSeqNumState> WriteSeqNumStates;
+        ui64 VictimQuerySpanId = 0;
+        ui64 BreakerQuerySpanId = 0;
+        ui32 BreakerNodeId = 0;
 
         TVector<TLockRange> Ranges;
         TVector<ui64> Conflicts;
         TVector<ui64> VolatileDependencies;
+        TVector<TAncestorLock> AncestorLocks;
 
         // In-memory migration only (not persistent)
         TRowVersion BreakVersion = TRowVersion::Max();
@@ -50,19 +146,37 @@ public:
     };
 
     virtual bool HasChanges() const = 0;
+    virtual bool HasPendingAncestorGc(ui64) const { return false; }
 
     virtual bool Load(TVector<TLockRow>& rows) = 0;
 
-    // Returns true when a new lock may be added with the given lockId
+    // Check whether a new lock may be added with the given lockId.
     // Sometimes new lock cannot be added, e.g. when it had uncommitted changes
     // in the past, and adding anything with the same lockId would conflict
     // with previous decisions.
     virtual bool MayAddLock(ui64 lockId) = 0;
 
+    // A tracked transaction may reference borrowed data outside our slices, but
+    // existing commit/abort decisions still prohibit acquiring a logical lock.
+    virtual bool MayActivateLock(ui64 lockId) { return MayAddLock(lockId); }
+
     // Persist adding/removing a lock info
     virtual void PersistAddLock(ui64 lockId, ui32 lockNodeId, ui32 generation, ui64 counter, ui64 createTs, ui64 flags = 0) = 0;
     virtual void PersistLockCounter(ui64 lockId, ui64 counter) = 0;
     virtual void PersistLockFlags(ui64 lockId, ui64 flags) = 0;
+    virtual void PersistLockWriteSeqNum(ui64 lockId, ui64 writerIndex, ui64 writeSeqNum, const TString& serializedResult, std::optional<ui64> gcWriteSeqNum = std::nullopt) = 0;
+    virtual void PersistRemoveLockWriteSeqNum(ui64 lockId, ui64 writerIndex) = 0;
+    virtual void PersistAddAncestorLock(ui64 lockId, const TAncestorLock& lock) = 0;
+    virtual void PersistAncestorLockWriteSeqNum(ui64 lockId, TLockKey key, ui64 writerIndex, ui64 writeSeqNum, const TString& serializedResult, std::optional<ui64> gcWriteSeqNum = std::nullopt) = 0;
+    virtual void PersistAncestorLockBranch(ui64 lockId, TLockKey key, ui64 writerIndex, const TWriteSeqNumBranch& branch) = 0;
+    struct TAncestorGcTask {
+        ui64 LockId;
+        // A writer task removes branches only. A removed parent has one task for all its rows.
+        std::optional<std::tuple<ui64, ui64, ui64>> Writer; // Owner, CreatedOn, WriterIndex
+        auto operator<=>(const TAncestorGcTask&) const = default;
+    };
+    // Defer ancestor row deletion to bounded batches to limit redo in the caller's transaction.
+    virtual void ScheduleAncestorGc(TAncestorGcTask task) = 0;
     virtual void PersistRemoveLock(ui64 lockId) = 0;
 
     // Persist adding/removing info on locked ranges
@@ -80,6 +194,8 @@ public:
 
     // Schedules callback when changes are confirmed to be persistent
     virtual void OnPersistent(std::function<void()> callback) = 0;
+    // Undoes in-memory state when the database transaction is rolled back.
+    virtual void OnRollback(std::function<void()> callback) = 0;
 };
 
 class TLocksDataShard {
@@ -213,26 +329,6 @@ struct TPendingSubscribeLock {
     }
 };
 
-// ELockFlags type safe enum
-
-enum class ELockFlags : ui64 {
-    None = 0,
-    Frozen = 1,
-    WholeShard = 2,
-    Persistent = 4,
-    Removed = 8,
-    PersistentMask = Frozen,
-};
-
-using ELockFlagsRaw = std::underlying_type<ELockFlags>::type;
-
-inline ELockFlags operator|(ELockFlags a, ELockFlags b) { return ELockFlags(ELockFlagsRaw(a) | ELockFlagsRaw(b)); }
-inline ELockFlags operator&(ELockFlags a, ELockFlags b) { return ELockFlags(ELockFlagsRaw(a) & ELockFlagsRaw(b)); }
-inline ELockFlags& operator|=(ELockFlags& a, ELockFlags b) { return a = a | b; }
-inline ELockFlags& operator&=(ELockFlags& a, ELockFlags b) { return a = a & b; }
-inline ELockFlags operator~(ELockFlags c) { return ELockFlags(~ELockFlagsRaw(c)); }
-inline bool operator!(ELockFlags c) { return ELockFlagsRaw(c) == 0; }
-
 // ELockConflictFlags type safe enum
 
 enum class ELockConflictFlags : ui8 {
@@ -249,6 +345,17 @@ inline ELockConflictFlags& operator|=(ELockConflictFlags& a, ELockConflictFlags 
 inline ELockConflictFlags& operator&=(ELockConflictFlags& a, ELockConflictFlags b) { return a = a & b; }
 inline ELockConflictFlags operator~(ELockConflictFlags c) { return ELockConflictFlags(~ELockConflictFlagsRaw(c)); }
 inline bool operator!(ELockConflictFlags c) { return ELockConflictFlagsRaw(c) == 0; }
+
+struct TConflictLockInfo {
+    ELockConflictFlags Flags = ELockConflictFlags::None;
+    ui64 BreakerQuerySpanId = 0;
+
+    TConflictLockInfo() = default;
+    TConflictLockInfo(ELockConflictFlags flags, ui64 breakerQuerySpanId = 0)
+        : Flags(flags)
+        , BreakerQuerySpanId(breakerQuerySpanId)
+    {}
+};
 
 // ELockRangeFlags type safe enum
 
@@ -305,6 +412,9 @@ public:
     bool Empty() const {
         return !(
             IsPersistent() ||
+            IsPessimistic() ||
+            // A tracker must survive checks that add no logical lock state.
+            IsTrackingOnly() ||
             !ReadTables.empty() ||
             !WriteTables.empty() ||
             IsBroken());
@@ -328,11 +438,24 @@ public:
     bool IsBroken(const TRowVersion& at = TRowVersion::Max()) const { return GetCounter(at) == Max<ui64>(); }
     const std::optional<TRowVersion>& GetBreakVersion() const { return BreakVersion; }
 
+    void SetBreakerInfo(ui64 querySpanId, ui32 nodeId) {
+        if (BreakerQuerySpanId_ == 0 && querySpanId != 0) {
+            BreakerQuerySpanId_ = querySpanId;
+            BreakerNodeId_ = nodeId;
+        }
+    }
+    ui64 GetBreakerQuerySpanId() const { return BreakerQuerySpanId_; }
+    ui32 GetBreakerNodeId() const { return BreakerNodeId_; }
+    void ConsumeBreakerInfo() { BreakerConsumed_ = true; }
+    bool IsBreakerConsumed() const { return BreakerConsumed_; }
+
     size_t NumPoints() const { return Points.size(); }
     size_t NumRanges() const { return Ranges.size(); }
     bool IsShardLock() const { return !!(Flags & ELockFlags::WholeShard); }
     bool IsWriteLock() const { return !WriteTables.empty(); }
     bool IsPersistent() const { return !!(Flags & ELockFlags::Persistent); }
+    bool IsTrackingOnly() const { return !!(Flags & ELockFlags::TrackingOnly); }
+    void SetTrackingOnly(bool value);
     bool IsRemoved() const { return !!(Flags & ELockFlags::Removed); }
     bool HasUnpersistedRanges() const { return UnpersistedRanges; }
     //ui64 MemorySize() const { return 1; } // TODO
@@ -341,6 +464,8 @@ public:
 
     ui64 GetLockId() const { return LockId; }
     ui32 GetLockNodeId() const { return LockNodeId; }
+    ui64 GetVictimQuerySpanId() const { return VictimQuerySpanId; }
+    void SetVictimQuerySpanId(ui64 victimQuerySpanId) { VictimQuerySpanId = victimQuerySpanId; }
 
     TInstant GetCreationTime() const { return CreationTime; }
 
@@ -358,7 +483,8 @@ public:
 
     bool PersistRanges(ILocksDb* db);
 
-    bool AddConflict(TLockInfo* otherLock, ILocksDb* db);
+    bool AddConflict(TLockInfo* otherLock, ILocksDb* db, ui64 breakerQuerySpanId = 0);
+    // Dependencies use TVolatileTxInfo::TxId, not a physical id from CommitTxIds.
     bool AddVolatileDependency(ui64 txId, ILocksDb* db);
     bool PersistConflicts(ILocksDb* db);
     void CleanupConflicts();
@@ -381,10 +507,18 @@ public:
     template<class TCallback>
     void ForAllConflicts(TCallback&& callback, ELockConflictFlags mask) const {
         for (auto& pr : ConflictLocks) {
-            if (!!(pr.second & mask)) {
+            if (!!(pr.second.Flags & mask)) {
                 callback(pr.first);
             }
         }
+    }
+
+    ui64 GetConflictBreakerQuerySpanId(TLockInfo* otherLock) const {
+        auto it = ConflictLocks.find(otherLock);
+        if (it != ConflictLocks.end()) {
+            return it->second.BreakerQuerySpanId;
+        }
+        return 0;
     }
 
     template<class TCallback>
@@ -400,10 +534,62 @@ public:
     bool IsFrozen() const { return !!(Flags & ELockFlags::Frozen); }
     void SetFrozen(ILocksDb* db = nullptr);
 
+    bool IsPessimistic() const { return !!(Flags & ELockFlags::Pessimistic); }
+    void SetPessimistic() { Flags |= ELockFlags::Pessimistic; }
+
     bool IsPersisting() const { return WaitPersistentCounter > 0; }
     void AddWaitPersistentCallback(ILocksDb* db);
 
+    ui64 GetWriteSeqNum(ui64 writerIndex) const {
+        auto it = WriteSeqNumStates.find(writerIndex);
+        return it != WriteSeqNumStates.end() ? it->second.WriteSeqNum : 0;
+    }
+    std::optional<ui64> FindOtherWriter(ui64 writerIndex) const {
+        for (const auto& [idx, state] : WriteSeqNumStates) {
+            if (idx != writerIndex && state.WriteSeqNum != 0) {
+                return idx;
+            }
+        }
+        return std::nullopt;
+    }
+    TVector<TLockWriteSeqNum> GetWriteSeqNums() const {
+        TVector<TLockWriteSeqNum> result;
+        result.reserve(WriteSeqNumStates.size());
+        for (const auto& [idx, state] : WriteSeqNumStates) {
+            if (state.WriteSeqNum) {
+                result.push_back(TLockWriteSeqNum{idx, state.WriteSeqNum});
+            }
+        }
+        return result;
+    }
+    // TLock reports a single writer; DataShard enforces one writer per lock.
+    TLockWriteSeqNum GetLockWriteSeqNum() const {
+        auto seqs = GetWriteSeqNums();
+        return seqs.size() == 1 ? seqs[0] : TLockWriteSeqNum{};
+    }
+    bool SetWriteSeqNum(ui64 writerIndex, ui64 writeSeqNum, ILocksDb* db);
+
+    const TWriteSeqNumState* FindWriteSeqNumState(ui64 writerIndex) const {
+        auto it = WriteSeqNumStates.find(writerIndex);
+        return it != WriteSeqNumStates.end() ? &it->second : nullptr;
+    }
+    const THashMap<ui64, TWriteSeqNumState>& GetWriteSeqNumStates() const { return WriteSeqNumStates; }
+    bool SetWriteSeqNumWithGc(ui64 writerIndex, std::optional<ui64> freshWriteSeqNum, ui64 bound, ILocksDb& db);
+    void SetWriteSeqNumResult(ui64 writerIndex, TString serializedResult, ILocksDb* db = nullptr);
+
     static void AddWaitPersistentCallback(ILocksDb* db, TVector<TLockInfo::TPtr>&& locks);
+
+    const THashMap<TLockKey, TAncestorLock, TLockKeyHash>& GetAncestorLocks() const { return AncestorLocks; }
+    void AddAncestorLock(TAncestorLock lock);
+    void PersistAncestorLock(TAncestorLock lock, ILocksDb& db);
+    const TAncestorLock* FindAncestorLock(TLockKey key) const {
+        auto it = AncestorLocks.find(key);
+        return it != AncestorLocks.end() ? &it->second : nullptr;
+    }
+
+    void SetAncestorBranch(TLockKey key, ui64 writerIndex, const TWriteSeqNumBranch& branch, ILocksDb* db);
+    void SetAncestorBranchResult(TLockKey key, ui64 writerIndex, const TVector<ui64>& path,
+        ui64 writeSeqNum, const TString& serializedResult, ILocksDb* db);
 
 private:
     void MakeShardLock();
@@ -431,6 +617,7 @@ private:
     ui64 Counter;
     TInstant CreationTime;
     ELockFlags Flags = ELockFlags::None;
+    ui64 VictimQuerySpanId = 0;
     THashSet<TPathId> ReadTables;
     THashSet<TPathId> WriteTables;
     TVector<TPointKey> Points;
@@ -439,14 +626,22 @@ private:
     bool InBrokenLocks = false;
 
     std::optional<TRowVersion> BreakVersion;
+    ui64 BreakerQuerySpanId_ = 0;
+    ui32 BreakerNodeId_ = 0;
+    bool BreakerConsumed_ = false;
 
-    // A set of locks we must break on commit
-    THashMap<TLockInfo*, ELockConflictFlags> ConflictLocks;
+    THashMap<TLockInfo*, TConflictLockInfo> ConflictLocks;  // Locks to break on commit
     absl::flat_hash_set<ui64> VolatileDependencies;
     TVector<TPersistentRange> PersistentRanges;
 
     ui64 LastOpId = 0;
     ui64 WaitPersistentCounter = 0;
+    THashMap<ui64, TWriteSeqNumState> WriteSeqNumStates;
+    THashMap<TLockKey, TAncestorLock, TLockKeyHash> AncestorLocks;
+
+public:
+    TAsyncEvent OnBrokenEvent;
+    TAsyncEvent OnRemovedEvent;
 };
 
 struct TTableLocksReadListTag {};
@@ -475,7 +670,10 @@ public:
 
     TTableLocks(const TPathId& tableId)
         : TableId(tableId)
+        , RuntimeLocks(*this)
     {}
+
+    ~TTableLocks();
 
     template<class TTag>
     bool IsInList() const {
@@ -543,17 +741,161 @@ public:
         }
     }
 
+public:
+    class TRuntimeLockHolder;
+    class TRuntimeLockHolderList : public TIntrusiveList<TRuntimeLockHolder> {
+        friend TTableLocks;
+
+    public:
+        ~TRuntimeLockHolderList();
+
+    private:
+        THashMap<TLockInfo::TPtr, TRuntimeLockHolder*> LockTails;
+    };
+
+private:
+    class TRuntimeLockKeyComparator {
+    public:
+        using is_transparent = void;
+
+        TRuntimeLockKeyComparator(const TTableLocks& self)
+            : Self(self)
+        {}
+
+        bool operator()(TConstArrayRef<TCell> a, TConstArrayRef<TCell> b) const {
+            return Self.CompareRuntimeLockKeys(a, b) < 0;
+        }
+
+    private:
+        const TTableLocks& Self;
+    };
+
+    int CompareRuntimeLockKeys(TConstArrayRef<TCell> a, TConstArrayRef<TCell> b) const {
+        Y_ENSURE(a.size() <= KeyColumnTypes.size());
+        Y_ENSURE(b.size() <= KeyColumnTypes.size());
+        // Note: prefix is treated like a full range
+        // Note: we cannot really handle prefixes right now
+        return CompareTypedCellVectors(a.data(), b.data(), KeyColumnTypes.data(), std::min(a.size(), b.size()));
+    }
+
+private:
+    using TRuntimeLocks = std::map<TOwnedCellVec, TRuntimeLockHolderList, TRuntimeLockKeyComparator>;
+
+public:
+    class TRuntimeLockHolder
+        : private TIntrusiveListItem<TRuntimeLockHolder>
+    {
+        friend TTableLocks;
+        friend TIntrusiveList<TRuntimeLockHolder>;
+        friend TIntrusiveListItem<TRuntimeLockHolder>;
+
+    public:
+        TRuntimeLockHolder()
+            : Self(nullptr)
+        {}
+
+        ~TRuntimeLockHolder() {
+            Reset();
+        }
+
+        TRuntimeLockHolder(TRuntimeLockHolder&& rhs) noexcept
+            : Self(rhs.Self)
+            , Key(rhs.Key)
+            , Lock(std::move(rhs.Lock))
+        {
+            LinkBefore(&rhs);
+            rhs.Unlink();
+            rhs.Self = nullptr;
+            rhs.Lock = nullptr;
+            if (Self) {
+                Self->MovedRuntimeLock(Key, this, &rhs);
+            }
+        }
+
+        TRuntimeLockHolder& operator=(TRuntimeLockHolder&& rhs) {
+            if (this != &rhs) [[likely]] {
+                Reset();
+                Self = rhs.Self;
+                Key = rhs.Key;
+                Lock = std::move(rhs.Lock);
+                LinkBefore(&rhs);
+                rhs.Unlink();
+                rhs.Self = nullptr;
+                rhs.Lock = nullptr;
+                if (Self) {
+                    Self->MovedRuntimeLock(Key, this, &rhs);
+                }
+            }
+            return *this;
+        }
+
+        bool IsValid() const {
+            return Self && !Empty();
+        }
+
+        bool IsOwner() const {
+            if (IsValid()) {
+                Y_ENSURE(!Key->second.Empty());
+                return Key->second.Front() == this;
+            }
+
+            return false;
+        }
+
+        void Reset() {
+            if (Self && !Empty()) {
+                Self->RemoveRuntimeLock(Key, this);
+            }
+            Self = nullptr;
+        }
+
+        const TRuntimeLockHolder& Predecessor() const {
+            Y_ENSURE(IsValid());
+            Y_ENSURE(!IsOwner());
+            return *Prev()->Node();
+        }
+
+        const TLockInfo::TPtr& GetLock() const {
+            return Lock;
+        }
+
+    private:
+        TRuntimeLockHolder(TTableLocks* self, TRuntimeLocks::iterator key, TLockInfo::TPtr lock)
+            : Self(self)
+            , Key(key)
+            , Lock(std::move(lock))
+        {}
+
+    private:
+        TTableLocks* Self;
+        TRuntimeLocks::iterator Key;
+        TLockInfo::TPtr Lock;
+
+    public:
+        TAsyncEvent OnChangedEvent;
+    };
+
+    TRuntimeLockHolder AddRuntimeLock(TConstArrayRef<TCell> key, TLockInfo::TPtr lock);
+
+private:
+    void MovedRuntimeLock(TRuntimeLocks::iterator it, TRuntimeLockHolder* holder, TRuntimeLockHolder* was);
+    void RemoveRuntimeLock(TRuntimeLocks::iterator it, TRuntimeLockHolder* holder);
+
 private:
     const TPathId TableId;
     TVector<NScheme::TTypeInfo> KeyColumnTypes;
     TRangeTreap<TLockInfo*> Ranges;
     THashSet<TLockInfo*> ShardLocks;
     THashSet<TLockInfo*> WriteLocks;
+    TRuntimeLocks RuntimeLocks;
 };
+
+using TRuntimeLockHolder = TTableLocks::TRuntimeLockHolder;
 
 /// Owns and manages locks
 class TLockLocker {
     friend class TSysLocks;
+    friend class TLockInfo;
 
 public:
     /// Prevent unlimited locks count growth
@@ -596,6 +938,7 @@ public:
 
     ui64 LocksCount() const { return Locks.size(); }
     ui64 BrokenLocksCount() const { return BrokenLocksCount_; }
+    ui64 TrackingOnlyLocksCount() const { return TrackingOnlyLocksCount_; }
 
     void BreakLocks(TIntrusiveList<TLockInfo, TLockInfoBreakListTag>& locks, const TRowVersion& at);
     void ForceBreakLock(ui64 lockId);
@@ -673,6 +1016,8 @@ public:
             pr.second->Clear();
         }
         Locks.clear();
+        AncestorCount = 0;
+        TrackingOnlyLocksCount_ = 0;
         ShardLocks.clear();
         BrokenLocks.Clear();
         CleanupPending.clear();
@@ -704,6 +1049,8 @@ private:
     TIntrusiveList<TLockInfo, TLockInfoBrokenPersistentListTag> BrokenPersistentLocks;
     TIntrusiveList<TLockInfo, TLockInfoBrokenListTag> BrokenLocks;
     size_t BrokenLocksCount_ = 0;
+    size_t TrackingOnlyLocksCount_ = 0;
+    size_t AncestorCount = 0;
     // A queue of locks that need their ranges to be cleaned up
     TVector<ui64> CleanupPending;
     TPriorityQueue<TVersionedLockId> CleanupCandidates;
@@ -723,6 +1070,7 @@ private:
 
     TLockInfo::TPtr GetOrAddLock(ui64 lockId, ui32 lockNodeId);
     TLockInfo::TPtr AddLock(const ILocksDb::TLockRow& row);
+    TLockInfo::TPtr AddLockToPersist(ui64 lockId, ui32 lockNodeId);
     TLockInfo::TPtr RestoreInMemoryLock(const ILocksDb::TLockRow& row);
     void RemoveOneLock(ui64 lockId, ILocksDb* db = nullptr);
 
@@ -733,7 +1081,75 @@ private:
 struct TLocksUpdate {
     ui64 LockTxId = 0;
     ui32 LockNodeId = 0;
+    // The current query's SpanId. Used as VictimQuerySpanId on the lock and as initial BreakerQuerySpanId on conflicts.
+    ui64 QuerySpanId = 0;
+    // Optional explicit override for breaker attribution, otherwise resolved from conflict data or QuerySpanId.
+    ui64 BreakerQuerySpanId = 0;
+    bool BreakerQuerySpanIdExplicitlySet = false;
+    // QuerySpanId captured at the moment a lock break is first detected (AddBreakLock).
+    ui64 ConflictBreakerQuerySpanId = 0;
     TLockInfo::TPtr Lock;
+
+    struct TWriteSeqNumUpdate {
+        const ui64 WriterIndex;
+        enum class EStatus { Fresh, Duplicate, BadRequest, LocksBroken, WrongShardState, AncestorLimit };
+        struct TResult {
+            EStatus Status;
+            TString Error;
+            TString SerializedResult;
+        };
+        struct TBranchUpdate {
+            TLockKey Key;
+            TWriteSeqNumBranch Branch;
+        };
+
+        // Echoes include duplicates; only fresh operations produce branch updates.
+        THashMap<TLockKey, THashSet<TPathId>, TLockKeyHash> EchoLocks;
+        // Pending updates for both current and ancestor chains.
+        TVector<TBranchUpdate> Branches;
+        THashSet<TLockKey, TLockKeyHash> NewLocks;
+        std::optional<ui64> GcWriteSeqNum;
+        // ApplyLocks sets this only after publishing all prepared branch updates.
+        bool Applied = false;
+
+        // Validate and classify one operation, staging changes until ApplyLocks.
+        TResult StageOperation(const TLockInfo* lock, ui64 currentShard, TConstArrayRef<ui64> ancestors,
+            ui64 writeSeqNum, const TPathId& table);
+
+        explicit TWriteSeqNumUpdate(ui64 writerIndex, size_t availableAncestors = TAncestorLock::MaxPerShard)
+            : WriterIndex(writerIndex)
+            , AvailableAncestors(availableAncestors)
+        {}
+
+    private:
+        struct TSelectedLock {
+            TLockKey Key;
+            const TWriteSeqNumState* Original = nullptr;
+        };
+
+        // Select the first logical lock along the path, or stage its creation at WSN=1.
+        std::optional<TResult> SelectLogicalLock(const TLockInfo* lock, TConstArrayRef<ui64> path,
+            ui64 writeSeqNum, TSelectedLock& selected);
+        // Classify against staged history and collect fresh updates and lock echoes.
+        TResult ClassifyWriteSeqNum(const TLockInfo* lock, const TSelectedLock& selected,
+            TVector<ui64> path, ui64 writeSeqNum, const TPathId& table);
+
+        // Staging does not change the shard's quota. NewLocks tracks slots
+        // already claimed by earlier operations in this request.
+        const size_t AvailableAncestors;
+        THashMap<TLockKey, TWriteSeqNumState, TLockKeyHash> StagedStates;
+        bool SeenCurrent = false;
+    };
+
+    TMaybe<TWriteSeqNumUpdate> WriteSeqNumUpdate;
+
+    // Returns effective BreakerQuerySpanId: explicit override (commit path) if set,
+    // then conflict-derived SpanId (from AddBreakLock), then falls back to QuerySpanId.
+    ui64 GetEffectiveBreakerQuerySpanId() const {
+        if (BreakerQuerySpanId != 0) return BreakerQuerySpanId;
+        if (ConflictBreakerQuerySpanId != 0) return ConflictBreakerQuerySpanId;
+        return QuerySpanId;
+    }
 
     TStackVec<TPointKey, 4> PointLocks;
     TStackVec<TRangeKey, 4> RangeLocks;
@@ -761,7 +1177,8 @@ struct TLocksUpdate {
     ~TLocksUpdate();
 
     bool HasLocks() const {
-        return bool(AffectedTables) || bool(ReadConflictLocks) || bool(WriteConflictLocks);
+        return bool(AffectedTables) || bool(ReadConflictLocks) || bool(WriteConflictLocks)
+            || HasSeqNumEchoes();
     }
 
     void AddRangeLock(const TRangeKey& range) {
@@ -783,14 +1200,25 @@ struct TLocksUpdate {
 
     void AddBreakLock(TLockInfo* lock) {
         BreakLocks.PushBack(lock);
+        CaptureConflictBreakerQuerySpanId();
     }
 
     void AddBreakShardLocks(TTableLocks* table) {
         BreakShardLocks.PushBack(table);
+        CaptureConflictBreakerQuerySpanId();
     }
 
     void AddBreakRangeLocks(TTableLocks* table) {
         BreakRangeLocks.PushBack(table);
+        CaptureConflictBreakerQuerySpanId();
+    }
+
+    // Capture the current QuerySpanId as ConflictBreakerQuerySpanId
+    // the first time a lock break is detected during operation processing.
+    void CaptureConflictBreakerQuerySpanId() {
+        if (ConflictBreakerQuerySpanId == 0 && QuerySpanId != 0) {
+            ConflictBreakerQuerySpanId = QuerySpanId;
+        }
     }
 
     void FlattenBreakLocks() {
@@ -831,6 +1259,20 @@ struct TLocksUpdate {
     void BreakSetLocks() {
         BreakOwn = true;
     }
+
+    bool HasSeqNumEchoes() const {
+        if (!WriteSeqNumUpdate) {
+            return false;
+        }
+        return !WriteSeqNumUpdate->EchoLocks.empty();
+    }
+
+    bool HasSeqNumUpdates() const {
+        if (!WriteSeqNumUpdate) {
+            return false;
+        }
+        return !WriteSeqNumUpdate->Branches.empty();
+    }
 };
 
 struct TLocksCache {
@@ -857,6 +1299,9 @@ enum class EEnsureCurrentLock {
 
 /// /sys/locks table logic
 class TSysLocks {
+    // Publish the first logical state together with the database transaction.
+    void ActivateLock(TLockInfo& lock, ILocksDb& db);
+
 public:
     using TLocksTable = TSysTables::TLocksTable;
     using TLock = TLocksTable::TLock;
@@ -866,6 +1311,10 @@ public:
         : Self(new TLocksDataShardAdapter<T>(self))
         , Locker(self)
     {}
+
+    ui64 SelfShardId() const {
+        return Self->TabletID();
+    }
 
     void SetupUpdate(TLocksUpdate* update, ILocksDb* db = nullptr) {
         Y_ENSURE(!Update, "Cannot setup a recursive update");
@@ -907,10 +1356,12 @@ public:
 
     std::pair<TVector<TLock>, TVector<ui64>> ApplyLocks();
     ui64 ExtractLockTxId(const TArrayRef<const TCell>& syslockKey) const;
+    TVector<ui64> ExtractVictimQuerySpanIds(const TVector<ui64>& lockIds) const;
+    TMaybe<ui64> GetVictimQuerySpanIdForLock(ui64 lockTxId) const;
     TLock GetLock(const TArrayRef<const TCell>& syslockKey) const;
     void EraseLock(ui64 lockId);
     void EraseLock(const TArrayRef<const TCell>& syslockKey);
-    void CommitLock(const TArrayRef<const TCell>& syslockKey);
+    void CommitLock(ui64 lockId);
     void SetLock(const TTableId& tableId, const TArrayRef<const TCell>& key);
     void SetLock(const TTableId& tableId, const TTableRange& range);
     void SetWriteLock(const TTableId& tableId, const TArrayRef<const TCell>& key);
@@ -919,13 +1370,24 @@ public:
     void AddReadConflict(ui64 conflictId);
     void AddWriteConflict(ui64 conflictId);
     void AddWriteConflict(const TTableId& tableId, const TArrayRef<const TCell>& key);
+    // txId is TVolatileTxInfo::TxId, not a physical id from CommitTxIds.
     void AddVolatileDependency(ui64 txId);
     void BreakAllLocks(const TTableId& tableId);
+
+    struct TBreakLocksStats {
+        ui64 Broken = 0;
+        ui64 Preserved = 0;
+    };
+    // Same as BreakAllLocks, but the listed locks survive. Used by the unsafe truncate to spare
+    // the locks of the user transaction that issued it.
+    TBreakLocksStats BreakAllLocksExcept(const TTableId& tableId, TConstArrayRef<ui64> preserveLockIds);
     void BreakSetLocks();
     bool IsMyKey(const TArrayRef<const TCell>& key) const;
     bool HasCurrentWriteLock(const TTableId& tableId) const;
     bool HasCurrentWriteLocks() const;
     bool HasWriteLocks(const TTableId& tableId) const;
+
+    TRuntimeLockHolder AddRuntimeLock(const TTableId& tableId, TConstArrayRef<TCell> key);
 
     /**
      * Ensures current update has a valid lock pointer
@@ -942,6 +1404,7 @@ public:
 
     ui64 LocksCount() const { return Locker.LocksCount(); }
     ui64 BrokenLocksCount() const { return Locker.BrokenLocksCount(); }
+    ui64 TrackingOnlyLocksCount() const { return Locker.TrackingOnlyLocksCount(); }
 
     TLockInfo::TPtr GetRawLock(ui64 lockTxId) const {
         return Locker.GetLock(lockTxId);
@@ -971,6 +1434,9 @@ public:
     void UpdateCounters(ui64 counter);
 
     bool Load(ILocksDb& db);
+    void Load(TVector<ILocksDb::TLockRow> rows);
+    size_t AvailableAncestorLocks() const;
+    bool RejectAncestorLimit();
 
     /**
      * Restores in-memory lock state migrated from previous generations
@@ -997,16 +1463,43 @@ public:
         return Locker.GetRemovedLocks();
     }
 
+    TMaybe<ui64> GetCurrentBreakerQuerySpanId() const {
+        if (Update) {
+            ui64 effective = Update->GetEffectiveBreakerQuerySpanId();
+            if (effective != 0) {
+                return effective;
+            }
+        }
+        return Nothing();
+    }
+
+    // Override BreakerQuerySpanId for the current update.
+    void SetBreakerQuerySpanId(ui64 querySpanId) {
+        if (Update && querySpanId != 0) {
+            Update->BreakerQuerySpanId = querySpanId;
+            Update->BreakerQuerySpanIdExplicitlySet = true;
+        }
+    }
+
+    bool RestoreLockFromSplitSrc(ILocksDb::TLockRow&& row, ILocksDb& db, TString* error = nullptr);
+    void RestoreConflictFromSplitSrc(ui64 lockId, ui64 conflictId, ILocksDb& db);
+
 private:
     THolder<TLocksDataShard> Self;
+    // Retain a rejected LockId and its owner for ordinary lock cleanup.
+    TLockInfo::TPtr PersistBrokenLock(ui64 lockId, ui32 nodeId, ILocksDb& db);
     TLockLocker Locker;
     TLocksUpdate* Update = nullptr;
     TLocksCache* AccessLog = nullptr;
     TLocksCache* Cache = nullptr;
     ILocksDb* Db = nullptr;
 
-    TLock MakeLock(ui64 lockTxId, ui32 generation, ui64 counter, const TPathId& pathId, bool hasWrites) const;
-    TLock MakeAndLogLock(ui64 lockTxId, ui32 generation, ui64 counter, const TPathId& pathId, bool hasWrites) const;
+    TLock MakeLock(
+        ui64 lockTxId, ui64 shardId, ui64 createdOn, ui32 generation, ui64 counter,
+        const TPathId& pathId, bool hasWrites, TLockWriteSeqNum writeSeqNum) const;
+    TLock MakeAndLogLock(
+        ui64 lockTxId, ui64 shardId, ui32 generation, ui64 counter,
+        const TPathId& pathId, bool hasWrites, TLockWriteSeqNum writeSeqNum) const;
 
     static ui64 GetLockId(const TArrayRef<const TCell>& key) {
         ui64 lockId;

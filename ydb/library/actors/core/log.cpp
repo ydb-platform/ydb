@@ -79,6 +79,24 @@ namespace {
             return TLogRecord(Priority, Buf.Data(), Buf.Filled());
         }
     };
+
+    static const NActors::NStructuredLog::TJsonKeyValueWriter::TNameSet ReservedJsonKeyNames{
+        "@timestamp",
+        "@log_type",
+        "microseconds",
+        "host",
+        "cluster",
+        "database",
+        "node_id",
+        "priority",
+        "npriority",
+        "component",
+        "tag",
+        "revision",
+        "levelStr",
+        "location",
+        "message",
+    };
 }
 
 namespace NActors {
@@ -90,6 +108,7 @@ namespace NActors {
         , LogBackend(logBackend.Release())
         , Metrics(std::make_unique<TLoggerCounters>(counters))
         , LogBuffer(*Metrics, *Settings)
+        , StructuredJsonWriter(ReservedJsonKeyNames)
     {
     }
 
@@ -101,6 +120,7 @@ namespace NActors {
         , LogBackend(logBackend)
         , Metrics(std::make_unique<TLoggerCounters>(counters))
         , LogBuffer(*Metrics, *Settings)
+        , StructuredJsonWriter(ReservedJsonKeyNames)
     {
     }
 
@@ -112,6 +132,7 @@ namespace NActors {
         , LogBackend(logBackend.Release())
         , Metrics(std::make_unique<TLoggerMetrics>(metrics))
         , LogBuffer(*Metrics, *Settings)
+        , StructuredJsonWriter(ReservedJsonKeyNames)
     {
     }
 
@@ -123,6 +144,7 @@ namespace NActors {
         , LogBackend(logBackend)
         , Metrics(std::make_unique<TLoggerMetrics>(metrics))
         , LogBuffer(*Metrics, *Settings)
+        , StructuredJsonWriter(ReservedJsonKeyNames)
     {
     }
 
@@ -144,7 +166,8 @@ namespace NActors {
                 __FILE_NAME__,
                 __LINE__,
                 formatted,
-                false);
+                false,
+                {});
             Y_UNUSED(ok);
             va_end(params);
         }
@@ -181,7 +204,8 @@ namespace NActors {
                     __FILE_NAME__,
                     __LINE__,
                     message,
-                    false))
+                    false,
+                    {}))
             {
                 BecomeDefunct();
             }
@@ -214,6 +238,17 @@ namespace NActors {
     void TLoggerActor::HandleLogEvent(NLog::TEvLog::TPtr& ev, const NActors::TActorContext& ctx) {
         i64 delayMillisec = (ctx.Now() - ev->Get()->Stamp).MilliSeconds();
         WriteMessageStat(*ev->Get());
+
+        // Anyway, process record by sinks
+        const auto& eventData = *ev->Get();
+        OutputRecordToSinks(eventData.Stamp,
+            eventData.Level.ToPrio(),
+            eventData.Component,
+            eventData.FileName,
+            eventData.LineNumber,
+            eventData.Line,
+            eventData.StructuredMessage);
+
         if (Settings->AllowDrop) {
             if (PassedCount > 10 && delayMillisec > (i64)Settings->TimeThresholdMs || !LogBuffer.IsEmpty() || LogBuffer.CheckLogIgnoring()) {
                 if (LogBuffer.IsEmpty() && !LogBuffer.CheckLogIgnoring()) {
@@ -513,6 +548,39 @@ namespace NActors {
 
     constexpr size_t TimeBufSize = 512;
 
+    void TLoggerActor::OutputRecordToSinks(
+        TInstant time,
+        NLog::EPrio priority,
+        NLog::EComponent component,
+        const char* fileName,
+        ui64 lineNumber,
+        const TString& formatted,
+        const TMaybe<NStructuredLog::TStructuredMessage>& structuredMessage) noexcept
+        try {
+            auto sinks = Settings->Sinks.atomic_load();
+            if (!sinks || sinks->empty()) {
+                return;
+            }
+
+            NStructuredLog::TLogMessage message {
+                .Time = time,
+                .Priority = priority,
+                .Component = component,
+                .NodeId = Settings->NodeId,
+                .FileName = fileName,
+                .LineNumber = lineNumber,
+                .TextMessage = formatted,
+                .StructuredMessage = structuredMessage.GetOrElse({})};
+
+            for (auto& sink : *sinks) {
+                try {
+                    sink.second->Write(message);
+                } catch (...) {
+                }
+            }
+        }  catch (...) {
+        }
+
     bool TLoggerActor::OutputRecord(NLog::TEvLog *evLog) noexcept {
         return OutputRecord(
             evLog->Stamp,
@@ -521,7 +589,8 @@ namespace NActors {
             evLog->FileName,
             evLog->LineNumber,
             evLog->Line,
-            evLog->Json);
+            evLog->Json,
+            evLog->StructuredMessage);
     }
 
     bool TLoggerActor::OutputRecord(
@@ -531,9 +600,15 @@ namespace NActors {
         const char* fileName,
         ui64 lineNumber,
         const TString& formatted,
-        bool json) noexcept
+        bool json,
+        const TMaybe<NActors::NStructuredLog::TStructuredMessage>& structuredMessage) noexcept
     try {
         const auto logPrio = ::ELogPriority(ui16(priority));
+
+        TLogRecord::TMetaFlags metaFlags;
+        if (structuredMessage.Defined()) {
+            StructuredMetaWriter.Write(metaFlags, structuredMessage.GetRef());
+        }
 
         char buf[TimeBufSize];
         switch (Settings->Format) {
@@ -553,8 +628,14 @@ namespace NActors {
                     logRecord << ": " << fileName << ":" << lineNumber;
                 }
                 logRecord << ": " << formatted;
+
+                if (structuredMessage.Defined()) {
+                    logRecord << " ";
+                    StructuredTextWriter.Write(logRecord, structuredMessage.GetRef());
+                }
+
                 LogBackend->WriteData(
-                    TLogRecord(logPrio, logRecord.data(), logRecord.size()));
+                    TLogRecord(logPrio, logRecord.data(), logRecord.size(), metaFlags));
             } break;
 
             case NActors::NLog::TSettings::PLAIN_SHORT_FORMAT: {
@@ -562,8 +643,13 @@ namespace NActors {
                 logRecord
                     << Settings->ComponentName(component)
                     << ": " << formatted;
+
+                if (structuredMessage.Defined()) {
+                    logRecord << " ";
+                    StructuredTextWriter.Write(logRecord, structuredMessage.GetRef());
+                }
                 LogBackend->WriteData(
-                    TLogRecord(logPrio, logRecord.data(), logRecord.size()));
+                    TLogRecord(logPrio, logRecord.data(), logRecord.size(), metaFlags));
             } break;
 
             case NActors::NLog::TSettings::JSON_FORMAT: {
@@ -594,6 +680,10 @@ namespace NActors {
                     .WriteKey("revision")
                     .WriteInt(GetProgramSvnRevision());
 
+                if (Settings->AddLevelInJson) {
+                    j.WriteKey("levelStr").WriteString(PriorityToString(priority));
+                }
+
                 if (fileName) {
                     TStringBuilder location;
                     location << fileName << ":" << lineNumber;
@@ -607,12 +697,27 @@ namespace NActors {
                         j.UnsafeWritePair(formatted);
                     }
                 } else {
-                    j.WriteKey("message").WriteString(formatted);
+                    if (structuredMessage.Defined()) {
+                        if (Settings->EnableStructuredLogInJson) {
+                            j.WriteKey("message").WriteString(formatted);
+                            StructuredJsonWriter.Write(j, structuredMessage.GetRef(), true);
+                        } else {
+                            TStringBuilder messageText;
+                            messageText << formatted;
+                            messageText << " (";
+                            StructuredTextWriter.Write(messageText, structuredMessage.GetRef());
+                            messageText << ")";
+                            j.WriteKey("message").WriteString(messageText);
+                        }
+                    } else {
+                        j.WriteKey("message").WriteString(formatted);
+                    }
                 }
+
                 j.EndObject();
                 auto logRecord = j.Str();
                 LogBackend->WriteData(
-                    TLogRecord(logPrio, logRecord.data(), logRecord.size()));
+                    TLogRecord(logPrio, logRecord.data(), logRecord.size(), Settings->EnableStructuredLogInJson ? metaFlags : TLogRecord::TMetaFlags{}));
             } break;
         }
 
@@ -624,6 +729,16 @@ namespace NActors {
     void TLoggerActor::HandleLogEventDrop(const NLog::TEvLog::TPtr& ev) {
         WriteMessageStat(*ev->Get());
         Metrics->IncDroppedMsgs();
+
+        // Anyway, process record by sinks
+        const auto& eventData = *ev->Get();
+        OutputRecordToSinks(eventData.Stamp,
+            eventData.Level.ToPrio(),
+            eventData.Component,
+            eventData.FileName,
+            eventData.LineNumber,
+            eventData.Line,
+            eventData.StructuredMessage);
     }
 
     void TLoggerActor::HandleWakeup() {
@@ -734,154 +849,55 @@ namespace NActors {
         return new TCompositeLogBackend(std::move(underlyingBackends));
     }
 
-    class TLogContext: TNonCopyable {
-    private:
-        class TStackedContext {
-        private:
-            const TLogContextGuard* Guard;
-            std::optional<NLog::EComponent> Component;
-            mutable std::optional<TString> CurrentHeader;
-        public:
-            TStackedContext(const TLogContextGuard* guard, std::optional<NLog::EComponent>&& component)
-                : Guard(guard)
-                , Component(std::move(component))
-            {
+    [[noreturn]] void LogVerifyFailed(const char* condition, const TStringBuf& filename, ui64 lineNum,
+        const NActors::NStructuredLog::TStructuredMessage& addMessage) {
+        NActors::NStructuredLog::TStructuredMessage structuredMessage = NActors::NStructuredLog::TLogStack::GetTop();
+        YDB_LOG_UPDATE_MESSAGE(structuredMessage,
+            {"condition", condition},
+            {"file", filename},
+            {"line", lineNum},
+            addMessage);
 
-            }
-
-            ui64 GetId() const {
-                return Guard->GetId();
-            }
-
-            const std::optional<NLog::EComponent>& GetComponent() const {
-                return Component;
-            }
-
-            TString GetCurrentHeader() const {
-                if (!CurrentHeader) {
-                    CurrentHeader = Guard->GetResult();
-                }
-                return *CurrentHeader;
-            }
-        };
-
-        std::vector<TStackedContext> Stack;
-    public:
-        void Push(const TLogContextGuard& context) {
-            std::optional<NLog::EComponent> component;
-            if (Stack.empty() || context.GetComponent()) {
-                component = context.GetComponent();
-            } else {
-                component = Stack.back().GetComponent();
-            }
-            Stack.emplace_back(&context, std::move(component));
-        }
-
-        void Pop(const TLogContextGuard& context) {
-            Y_ABORT_UNLESS(Stack.size() && Stack.back().GetId() == context.GetId());
-            Stack.pop_back();
-        }
-
-        std::optional<NLog::EComponent> GetCurrentComponent() const {
-            if (Stack.empty()) {
-                return {};
-            }
-            return Stack.back().GetComponent();
-        }
-
-        TString GetCurrentHeader() {
-            TStringBuilder sb;
-            for (auto&& i : Stack) {
-                sb << i.GetCurrentHeader();
-            }
-            return sb;
-        }
-    };
-
-    namespace {
-        Y_POD_THREAD(ui64) GuardId;
-        Y_THREAD(TLogContext) TlsLogContext;
-
+        TStringBuilder textMessage;
+        textMessage << "Verify failed ";
+        NStructuredLog::TTextWriter().Write(textMessage, structuredMessage);
+        Y_ABORT("%s", textMessage.data());
     }
 
-    TLogContextGuard::~TLogContextGuard() {
-        TlsLogContext.Get().Pop(*this);
-    }
+    [[noreturn]] void LogEnsureFailed(const char* condition, const TStringBuf& filename, ui64 lineNum,
+        const NActors::NStructuredLog::TStructuredMessage& addMessage) {
+        // Construct structured message
+        NActors::NStructuredLog::TStructuredMessage structuredMessage = NActors::NStructuredLog::TLogStack::GetTop();
+        YDB_LOG_UPDATE_MESSAGE(structuredMessage,
+            {"condition", condition},
+            addMessage);
 
-    TLogContextGuard::TLogContextGuard(const TLogContextBuilder& builder)
-        : TBase(builder.GetResult())
-        , Component(builder.GetComponent())
-        , Id(++GuardId)
-    {
-        TlsLogContext.Get().Push(*this);
-    }
+        // Construct text message
+        TStringBuilder textMessage;
+        textMessage << "Ensure failed ";
+        NStructuredLog::TTextWriter().Write(textMessage, YDB_LOG_CREATE_MESSAGE(structuredMessage,
+            {"file", filename},
+            {"line", lineNum}));
 
-    int TLogContextGuard::GetCurrentComponent(const ::NActors::NLog::EComponent defComponent) {
-        return TlsLogContext.Get().GetCurrentComponent().value_or(defComponent);
-    }
-
-    TLogRecordConstructor::TLogRecordConstructor() {
-        TBase::WriteDirectly(TlsLogContext.Get().GetCurrentHeader());
-    }
-
-    TFormattedRecordWriter::TFormattedRecordWriter(::NActors::NLog::EPriority priority, ::NActors::NLog::EComponent component)
-        : ActorContext(NActors::TlsActivationContext ? &NActors::TlsActivationContext->AsActorContext() : nullptr)
-        , Priority(priority)
-        , Component(component) {
-        TBase::WriteDirectly(TlsLogContext.Get().GetCurrentHeader());
-    }
-
-    TFormattedRecordWriter::~TFormattedRecordWriter() {
-        if (ActorContext) {
-            ::NActors::MemLogAdapter(
-                *ActorContext,
-                Priority,
-                Component,
-                __FILE_NAME__,
-                __LINE__,
-                TBase::GetResult());
-        } else {
-            Cerr << "FALLBACK_ACTOR_LOGGING;priority=" << Priority << ";component=" << Component << ";" << TBase::GetResult() << Endl;
-        }
-    }
-
-    TVerifyFormattedRecordWriter::TVerifyFormattedRecordWriter(const TString& conditionText)
-        : ConditionText(conditionText) {
-        TBase::WriteDirectly(TlsLogContext.Get().GetCurrentHeader());
-        TBase::Write("verification", ConditionText);
-
-    }
-
-    TVerifyFormattedRecordWriter::~TVerifyFormattedRecordWriter() {
-        const TString data = TBase::GetResult();
-        Y_ABORT("%s", data.data());
-    }
-
-    TEnsureFormattedRecordWriter::TEnsureFormattedRecordWriter(const TString& conditionText)
-        : ConditionText(conditionText) {
-        TBase::WriteDirectly(TlsLogContext.Get().GetCurrentHeader());
-        TBase::Write("verification", ConditionText);
-
-    }
-
-    TEnsureFormattedRecordWriter::~TEnsureFormattedRecordWriter() noexcept(false) {
-        const TString data = TBase::GetResult();
+        // Log message
         if (NActors::TlsActivationContext) {
-            ::NActors::MemLogAdapter(
+            ::NActors::MemStructLogAdapter(
                 NActors::TlsActivationContext->AsActorContext(),
                 NLog::EPriority::PRI_ERROR,
                 0,
-                __FILE_NAME__,
-                __LINE__,
-                data);
+                filename.Data(),
+                lineNum,
+                "Ensure failed",
+                std::move(structuredMessage) );
         } else {
-            Cerr << "FALLBACK_EXCEPTION_LOGGING;component=EXCEPTION;" << data << Endl;
+            Cerr << "FALLBACK_EXCEPTION_LOGGING;component=EXCEPTION;" << textMessage.data() << Endl;
         }
+
+        // final action
         if (!std::uncaught_exceptions()) {
-            Y_ENSURE(false, data.data());
+            Y_ENSURE(false, textMessage.data());
         } else {
-            Y_ABORT("%s", data.data());
+            Y_ABORT("%s", textMessage.data());
         }
     }
-
 }

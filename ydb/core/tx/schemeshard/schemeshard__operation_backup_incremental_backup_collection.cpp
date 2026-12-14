@@ -4,10 +4,11 @@
 #include "schemeshard__operation_states.h"
 #include "schemeshard_impl.h"
 
-#define LOG_D(stream) LOG_DEBUG_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "[" << context.SS->TabletID() << "] " << stream)
-#define LOG_I(stream) LOG_INFO_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "[" << context.SS->TabletID() << "] " << stream)
-#define LOG_N(stream) LOG_NOTICE_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "[" << context.SS->TabletID() << "] " << stream)
-#define LOG_E(stream) LOG_ERROR_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "[" << context.SS->TabletID() << "] " << stream)
+#include <ydb/core/backup/common/omit_backup.h>
+
+#include <ydb/library/actors/core/log.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr::NSchemeShard {
 
@@ -28,13 +29,15 @@ std::optional<THashMap<TString, THashSet<TString>>> GetRequiredPaths<TTag>(
 template <>
 bool Rewrite(TTag, TTxTransaction& tx) {
     auto now = NBackup::ToX509String(TlsActivationContext->AsActorContext().Now());
-    tx.MutableBackupIncrementalBackupCollection()->SetTargetDir(now + "_incremental");
+    tx.MutableBackupIncrementalBackupCollection()->SetTargetDir(NBackup::IncrementalBackupDirName(now));
     return true;
 }
 
 } // namespace NOperation
 
 class TCreateLongIncrementalBackupOp : public TSubOperation {
+    virtual const char* Name() const override final { return "TCreateLongIncrementalBackupOp"; }
+
     static TTxState::ETxState NextState() {
         return TTxState::Propose;
     }
@@ -62,7 +65,9 @@ class TCreateLongIncrementalBackupOp : public TSubOperation {
 public:
     using TSubOperation::TSubOperation;
 
-    THolder<TProposeResponse> Propose(const TString&, TOperationContext& context) override {
+    THolder<TProposeResponse> Propose(const TString&, TProposeContext& context) override {
+        YDB_LOG_INFO_CTX(context.Ctx, "");
+
         const auto& workingDir = Transaction.GetWorkingDir();
         const auto& streamPathIds = Transaction.GetCreateLongIncrementalBackupOp().GetStreamPathIds();
 
@@ -125,15 +130,16 @@ public:
         return result;
     }
 
-    void AbortPropose(TOperationContext& context) override {
-        LOG_N("TCreateLongIncrementalBackupOp AbortPropose"
-            << ": opId# " << OperationId);
+    void AbortPropose(TProposeContext& context) override {
+        YDB_LOG_NOTICE_CTX(context.Ctx, "");
     }
 
     void AbortUnsafe(TTxId txId, TOperationContext& context) override {
-        LOG_N("TCreateLongIncrementalBackupOp AbortUnsafe"
-            << ": opId# " << OperationId
-            << ", txId# " << txId);
+        YDB_LOG_NOTICE_CTX(context.Ctx, "TCreateLongIncrementalBackupOp AbortUnsafe",
+            {"schemeshard", context.SS->TabletID()},
+            {"operationId", OperationId},
+            {"txId", txId},
+        );
         context.OnComplete.DoneOperation(OperationId);
     }
 };
@@ -176,7 +182,7 @@ TVector<ISubOperation::TPtr> CreateBackupIncrementalBackupCollection(TOperationI
     }
 
     Y_ABORT_UNLESS(context.SS->BackupCollections.contains(bcPath->PathId));
-    const auto& bc = context.SS->BackupCollections[bcPath->PathId];
+    const auto& bc = context.SS->BackupCollections.at(bcPath->PathId);
     bool incrBackupEnabled = bc->Description.HasIncrementalBackupConfig();
 
     if (!incrBackupEnabled) {
@@ -192,13 +198,20 @@ TVector<ISubOperation::TPtr> CreateBackupIncrementalBackupCollection(TOperationI
                 .IsResolved()
                 .NotDeleted()
                 .IsTable();
-            
+
             if (!checks) {
                 result = {CreateReject(opId, checks.GetStatus(), checks.GetError())};
                 return result;
             }
         }
-        
+
+        if (::NKikimr::NBackup::IsOmittedFromBackup(tablePath.Base()->UserAttrs->Attrs)) {
+            result = {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                << "Table " << item.GetPath() << " is marked with " << ::NKikimr::NBackup::OMIT_BACKUP_ATTRIBUTE
+                << " and cannot be backed up")};
+            return result;
+        }
+
         std::pair<TString, TString> paths;
         TString err;
         if (!TrySplitPathByDb(item.GetPath(), bcPath.GetDomainPathString(), paths, err)) {
@@ -246,52 +259,49 @@ TVector<ISubOperation::TPtr> CreateBackupIncrementalBackupCollection(TOperationI
                 if (childPath->PathType != NKikimrSchemeOp::EPathTypeTableIndex) {
                     continue;
                 }
-                
+
                 // Skip deleted indexes
                 if (childPath->Dropped()) {
                     continue;
                 }
 
-                // Get index info and filter for global sync only
-                auto indexInfo = context.SS->Indexes.at(childPathId);
-                if (indexInfo->Type != NKikimrSchemeOp::EIndexTypeGlobal) {
-                    continue;
-                }
+                if (!IsSupportedIndex(childPathId, context)) continue;
 
-                // Get index implementation table (single child of index)
+                // Get index implementation tables
                 auto indexPath = TPath::Init(childPathId, context.SS);
-                Y_ABORT_UNLESS(indexPath.Base()->GetChildren().size() == 1);
-                auto [implTableName, implTablePathId] = *indexPath.Base()->GetChildren().begin();
+                for (const auto& [implTableName, implTablePathId]: indexPath.Base()->GetChildren()) {
+                    // Build relative path to index impl table (relative to working dir)
+                    const TString indexImplTableRelPath = JoinPath({relativeItemPath, childName, implTableName});
 
-                // Build relative path to index impl table (relative to working dir)
-                TString indexImplTableRelPath = JoinPath({relativeItemPath, childName, implTableName});
+                    // Create AlterContinuousBackup for index impl table
+                    NKikimrSchemeOp::TModifyScheme modifyScheme;
+                    modifyScheme.SetWorkingDir(tx.GetWorkingDir());
+                    modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterContinuousBackup);
+                    modifyScheme.SetInternal(true);
 
-                // Create AlterContinuousBackup for index impl table
-                NKikimrSchemeOp::TModifyScheme modifyScheme;
-                modifyScheme.SetWorkingDir(tx.GetWorkingDir());
-                modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterContinuousBackup);
-                modifyScheme.SetInternal(true);
+                    auto& cb = *modifyScheme.MutableAlterContinuousBackup();
+                    cb.SetTableName(indexImplTableRelPath);  // Relative path: table1/index1/indexImplTable
 
-                auto& cb = *modifyScheme.MutableAlterContinuousBackup();
-                cb.SetTableName(indexImplTableRelPath);  // Relative path: table1/index1/indexImplTable
+                    auto& ib = *cb.MutableTakeIncrementalBackup();
 
-                auto& ib = *cb.MutableTakeIncrementalBackup();
-                // Destination: {backup_collection}/{timestamp}_inc/__ydb_backup_meta/indexes/{table_path}/{index_name}
-                TString dstPath = JoinPath({
-                    tx.GetBackupIncrementalBackupCollection().GetName(),
-                    tx.GetBackupIncrementalBackupCollection().GetTargetDir(),
-                    "__ydb_backup_meta",
-                    "indexes",
-                    relativeItemPath,  // Relative table path (e.g., "table1")
-                    childName          // Index name (e.g., "index1")
-                });
-                ib.SetDstPath(dstPath);
+                    TString dstPath = JoinPath({
+                        tx.GetBackupIncrementalBackupCollection().GetName(),
+                        tx.GetBackupIncrementalBackupCollection().GetTargetDir(),
+                        "__ydb_backup_meta",
+                        "indexes",
+                        relativeItemPath,
+                        childName,
+                        implTableName
+                    });
 
-                TPathId stream;
-                if (!CreateAlterContinuousBackup(opId, modifyScheme, context, result, stream)) {
-                    return result;
+                    ib.SetDstPath(dstPath);
+
+                    TPathId stream;
+                    if (!CreateAlterContinuousBackup(opId, modifyScheme, context, result, stream)) {
+                        return result;
+                    }
+                    streams.push_back(stream);
                 }
-                streams.push_back(stream);
             }
         }
     }
@@ -310,3 +320,5 @@ ISubOperation::TPtr CreateLongIncrementalBackupOp(TOperationId opId, TTxState::E
 }
 
 } // namespace NKikimr::NSchemeShard
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

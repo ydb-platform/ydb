@@ -8,7 +8,7 @@ namespace NKikimr::NOlap {
 
 void TCompactedPortionInfo::DoSaveMetaToDatabase(const std::vector<TUnifiedBlobId>& blobIds, NIceDb::TNiceDb& db) const {
     auto metaProto = GetMeta().SerializeToProto(blobIds, NPortion::EProduced::SPLIT_COMPACTED);
-    AFL_VERIFY(AppearanceSnapshot.Valid());
+    YDB_LOG_VERIFY(AppearanceSnapshot.Valid());
     auto* compactedProto = metaProto.MutableCompactedPortion();
     AppearanceSnapshot.SerializeToProto(*compactedProto->MutableAppearanceSnapshot());
     using IndexPortions = NColumnShard::Schema::IndexPortions;
@@ -20,8 +20,7 @@ void TCompactedPortionInfo::DoSaveMetaToDatabase(const std::vector<TUnifiedBlobI
             NIceDb::TUpdate<IndexPortions::CommitTxId>(0), NIceDb::TUpdate<IndexPortions::InsertWriteId>(0),
             NIceDb::TUpdate<IndexPortions::XPlanStep>(removeSnapshot ? removeSnapshot->GetPlanStep() : 0),
             NIceDb::TUpdate<IndexPortions::XTxId>(removeSnapshot ? removeSnapshot->GetTxId() : 0),
-            NIceDb::TUpdate<IndexPortions::MinSnapshotPlanStep>(1),
-            NIceDb::TUpdate<IndexPortions::MinSnapshotTxId>(1),
+            NIceDb::TUpdate<IndexPortions::MinSnapshotPlanStep>(1), NIceDb::TUpdate<IndexPortions::MinSnapshotTxId>(1),
             NIceDb::TUpdate<IndexPortions::Metadata>(metaProto.SerializeAsString()));
 }
 

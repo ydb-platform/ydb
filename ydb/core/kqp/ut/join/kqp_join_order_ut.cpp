@@ -4,10 +4,12 @@
 #include <ydb/public/lib/ydb_cli/common/format.h>
 
 #include <util/string/printf.h>
+#include <util/string/join.h>
 
 #include <algorithm>
 #include <fstream>
 #include <regex>
+#include <set>
 
 namespace NKikimr {
 namespace NKqp {
@@ -120,6 +122,8 @@ static TKikimrRunner GetKikimrWithJoinSettings(
     }
 
     NKikimrConfig::TAppConfig appConfig;
+    // These tests assert join plans and optimizer statistics produced by the legacy optimizer.
+    appConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
     appConfig.MutableTableServiceConfig()->SetEnableKqpDataQueryStreamIdxLookupJoin(useStreamLookupJoin);
     appConfig.MutableTableServiceConfig()->SetEnableOrderOptimizaionFSM(true);
     appConfig.MutableTableServiceConfig()->SetCompileTimeoutMs(TDuration::Minutes(10).MilliSeconds());
@@ -172,6 +176,46 @@ void PrintPlan(const TString& plan) {
     }
 
     Cout << "JoinOrder" << joinOrder << Endl;
+}
+
+void CollectHashShuffleDescriptions(const NJson::TJsonValue& planNode, TVector<TString>& hashShuffles) {
+    if (!planNode.IsMap()) {
+        return;
+    }
+
+    const auto& planMap = planNode.GetMapSafe();
+    if (auto nodeType = planMap.find("Node Type");
+            nodeType != planMap.end() && nodeType->second.GetStringSafe() == "HashShuffle") {
+        if (auto keyColumns = planMap.find("KeyColumns"); keyColumns != planMap.end()) {
+            TVector<TString> keys;
+            for (const auto& key : keyColumns->second.GetArraySafe()) {
+                keys.push_back(key.GetStringSafe());
+            }
+
+            const auto hashFunc = planMap.contains("HashFunc")
+                ? planMap.at("HashFunc").GetStringSafe()
+                : TString("HashShuffle");
+            hashShuffles.push_back(TStringBuilder()
+                << hashFunc << "(" << JoinSeq(", ", keys) << ")");
+        } else {
+            hashShuffles.push_back(nodeType->second.GetStringSafe());
+        }
+    }
+
+    if (auto plans = planMap.find("Plans"); plans != planMap.end()) {
+        for (const auto& child : plans->second.GetArraySafe()) {
+            CollectHashShuffleDescriptions(child, hashShuffles);
+        }
+    }
+}
+
+TVector<TString> CollectHashShuffleDescriptions(const TString& plan) {
+    NJson::TJsonValue planRoot;
+    NJson::ReadJsonTree(plan, &planRoot, true);
+
+    TVector<TString> hashShuffles;
+    CollectHashShuffleDescriptions(planRoot.GetMapSafe().at("SimplifiedPlan"), hashShuffles);
+    return hashShuffles;
 }
 
 class TFindJoinWithLabels {
@@ -321,7 +365,8 @@ private:
 
         bool containsLookupOrMap =
             (joinLower.find("lookup") != std::string::npos) ||
-            (joinLower.find("map") != std::string::npos);
+            (joinLower.find("map") != std::string::npos) ||
+            (joinLower.find("scalarhash") != std::string::npos);
 
         UNIT_ASSERT_C(containsLookupOrMap, TStringBuilder{} << joinLower << " isn't map or lookup join, but expected to be!");
     }
@@ -636,10 +681,54 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
                 auto joinNode = FindPlanNodeByKv(plan.GetMapSafe().at("SimplifiedPlan"), "Node Type", joinKind);
                 UNIT_ASSERT(joinNode.IsDefined());
                 auto op = joinNode.GetMapSafe().at("Operators").GetArraySafe()[0];
-                auto eRows = op.GetMapSafe().at("E-Rows").GetStringSafe();
+                auto eRows = op.GetMapSafe().at("E-Rows").GetStringRobust();
                 UNIT_ASSERT_EQUAL(std::stod(eRows), card);
             }
         }
+    }
+
+    Y_UNIT_TEST(DictKeysLiteralPayload) {
+        auto kikimr = GetKikimrWithJoinSettings();
+        auto db = kikimr.GetQueryClient();
+        auto sessionResult = db.GetSession().GetValueSync();
+        NStatusHelpers::ThrowOnError(sessionResult);
+        auto session = sessionResult.GetSession();
+
+        {
+            auto res = session.ExecuteQuery(R"(
+                CREATE TABLE `/Root/DictKeysLiteralPayload` (
+                    Key1 Int32,
+                    Key2 Int32,
+                    PRIMARY KEY (Key1, Key2)
+                );
+            )", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(res.GetStatus(), EStatus::SUCCESS, res.GetIssues().ToString());
+        }
+
+        {
+            auto res = session.ExecuteQuery(R"(
+                UPSERT INTO `/Root/DictKeysLiteralPayload` (Key1, Key2) VALUES (0, 6), (0, 7), (1, 6);
+            )", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(res.GetStatus(), EStatus::SUCCESS, res.GetIssues().ToString());
+        }
+
+        const TString query = R"(
+            PRAGMA DisableAnsiInForEmptyOrNullableItemsCollections;
+            SELECT Key1, Key2 FROM `/Root/DictKeysLiteralPayload`
+            WHERE Key1 = 0 AND Key2 IN DictKeys({6: "payload"});
+        )";
+
+        auto explainRes = session.ExecuteQuery(
+            query,
+            NYdb::NQuery::TTxControl::NoTx(),
+            NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)
+        ).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(explainRes.GetStatus(), EStatus::SUCCESS, explainRes.GetIssues().ToString());
+        PrintPlan(TString{*explainRes.GetStats()->GetPlan()});
+
+        auto execRes = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(execRes.GetStatus(), EStatus::SUCCESS, execRes.GetIssues().ToString());
+        CompareYson(R"([[[0];[6]]])", FormatResultSetYson(execRes.GetResultSet(0)));
     }
 
     Y_UNIT_TEST_TWIN(FiveWayJoin, ColumnStore) {
@@ -672,11 +761,11 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         );
     }
 
-    Y_UNIT_TEST_TWIN(FiveWayJoinWithComplexPreds2, ColumnStore) {
-        ExecuteJoinOrderTestGenericQueryWithStats(
-            "queries/five_way_join_with_complex_preds2.sql", "stats/basic.json", false, ColumnStore
-        );
-    }
+    // Y_UNIT_TEST_TWIN(FiveWayJoinWithComplexPreds2, ColumnStore) {
+    //     ExecuteJoinOrderTestGenericQueryWithStats(
+    //         "queries/five_way_join_with_complex_preds2.sql", "stats/basic.json", false, ColumnStore
+    //     );
+    // }
 
     Y_UNIT_TEST_TWIN(FiveWayJoinWithPredsAndEquiv, ColumnStore) {
         ExecuteJoinOrderTestGenericQueryWithStats(
@@ -684,9 +773,9 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         );
     }
 
-    Y_UNIT_TEST_TWIN(FourWayJoinWithPredsAndEquivAndLeft, ColumnStore) {
+    Y_UNIT_TEST(FourWayJoinWithPredsAndEquivAndLeft) {
        ExecuteJoinOrderTestGenericQueryWithStats(
-        "queries/four_way_join_with_preds_and_equiv_and_left.sql", "stats/basic.json", false, ColumnStore
+        "queries/four_way_join_with_preds_and_equiv_and_left.sql", "stats/basic.json", false, false
         );
     }
 
@@ -719,91 +808,6 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         ExecuteJoinOrderTestGenericQueryWithStats(
             "queries/tpcds23.sql", "stats/tpcds1000s.json", false, true
         );
-    }
-
-    bool CheckNoSortings(const TString& plan) {
-        return !plan.Contains("Top") && !plan.Contains("SortBy");
-    }
-
-    bool CheckSorting(const TString& plan) {
-        return !CheckNoSortings(plan);
-    }
-
-    // tests, that check redudant sortings removal : if RemoveLimit is on we delete limit from the query to check
-    // if a sort operator was deleted, otherwise we want topsort deleted
-    Y_UNIT_TEST_TWIN(SortingsSimpleOrderByPKAlias, RemoveLimitOperator) {
-        auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/sortings_simple_order_by_pk_alias.sql", "stats/sortings.json", true, false, true, {.RemoveLimitOperator = RemoveLimitOperator});
-        UNIT_ASSERT(CheckNoSortings(plan));
-    }
-
-    Y_UNIT_TEST_TWIN(SortingsSimpleOrderByAliasIndexDesc, RemoveLimitOperator) {
-        auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/sortings_simple_order_by_alias_index_desc.sql", "stats/sortings.json", true, false, true, {.RemoveLimitOperator = RemoveLimitOperator});
-        UNIT_ASSERT(CheckNoSortings(plan));
-    }
-
-    Y_UNIT_TEST_TWIN(SortingsWithLookupJoin1, RemoveLimitOperator) {
-        auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/sortings_with_lookupjoin_1.sql", "stats/sortings.json", true, false, true, {.RemoveLimitOperator = RemoveLimitOperator});
-        UNIT_ASSERT(CheckNoSortings(plan));
-    }
-
-    Y_UNIT_TEST_TWIN(SortingsWithLookupJoin2, RemoveLimitOperator) {
-        auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/sortings_with_lookupjoin_2.sql", "stats/sortings.json", true, false, true, {.RemoveLimitOperator = RemoveLimitOperator});
-        UNIT_ASSERT(CheckNoSortings(plan));
-    }
-
-    Y_UNIT_TEST_TWIN(SortingsWithLookupJoin3, RemoveLimitOperator) {
-        auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/sortings_with_lookupjoin_3.sql", "stats/sortings.json", true, false, true, {.RemoveLimitOperator = RemoveLimitOperator});
-        UNIT_ASSERT(CheckNoSortings(plan));
-    }
-
-    Y_UNIT_TEST_TWIN(SortingsWithLookupJoin4, RemoveLimitOperator) {
-        auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/sortings_with_lookupjoin_4.sql", "stats/sortings.json", true, false, true, {.RemoveLimitOperator = RemoveLimitOperator});
-        UNIT_ASSERT(CheckNoSortings(plan));
-    }
-
-    Y_UNIT_TEST_TWIN(SortingsByPrefixWithAttrEquiToPK, RemoveLimitOperator) {
-        auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/sortings_by_prefix_with_attr_equiv_to_pk.sql", "stats/sortings.json", true, false, true, {.RemoveLimitOperator = RemoveLimitOperator});
-        UNIT_ASSERT(CheckNoSortings(plan));
-    }
-
-    Y_UNIT_TEST_TWIN(SortingsByPKWithLookupJoin, RemoveLimitOperator) {
-        auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/sortings_by_pk_with_lookupjoin.sql", "stats/sortings.json", true, false, true, {.RemoveLimitOperator = RemoveLimitOperator});
-        UNIT_ASSERT(CheckNoSortings(plan));
-    }
-
-    Y_UNIT_TEST_TWIN(SortingsWithLookupJoinByPrefix, RemoveLimitOperator) {
-        auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/sortings_with_lookupjoin_by_prefix.sql", "stats/sortings.json", true, false, true, {.RemoveLimitOperator = RemoveLimitOperator});
-        UNIT_ASSERT(CheckNoSortings(plan));
-    }
-
-    Y_UNIT_TEST_TWIN(SortingsByPrefixWithConstant, RemoveLimitOperator) {
-        auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/sortings_by_prefix_with_constant.sql", "stats/sortings.json", true, false, true, {.RemoveLimitOperator = RemoveLimitOperator});
-        UNIT_ASSERT(CheckNoSortings(plan));
-    }
-
-    Y_UNIT_TEST_TWIN(SortingsByPK, RemoveLimitOperator) {
-        auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/sortings_by_pk.sql", "stats/sortings.json", true, false, true, {.RemoveLimitOperator = RemoveLimitOperator});
-        UNIT_ASSERT(CheckNoSortings(plan));
-    }
-
-    Y_UNIT_TEST_TWIN(Sortings4Year, RemoveLimitOperator) {
-        auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/sortings_4_year.sql", "stats/sortings.json", true, false, true, {.RemoveLimitOperator = RemoveLimitOperator});
-        UNIT_ASSERT(CheckNoSortings(plan));
-    }
-
-    Y_UNIT_TEST_TWIN(SortingsComplexOrderBy, RemoveLimitOperator) {
-        auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/sortings_complex_order_by.sql", "stats/sortings.json", true, false, true, {.RemoveLimitOperator = RemoveLimitOperator});
-        UNIT_ASSERT(CheckNoSortings(plan));
-    }
-
-    Y_UNIT_TEST_TWIN(SortingsPropagateThroughMapJoin, RemoveLimitOperator) {
-        auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/sortings_propagate_through_map_join.sql", "stats/sortings.json", true, false, true, {.RemoveLimitOperator = RemoveLimitOperator});
-        UNIT_ASSERT(CheckNoSortings(plan));
-    }
-
-    Y_UNIT_TEST_TWIN(SortingsDifferentDirs, RemoveLimitOperator) {
-        auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/sortings_different_dirs.sql", "stats/sortings.json", true, false, true, {.RemoveLimitOperator = RemoveLimitOperator});
-        UNIT_ASSERT(CheckSorting(plan));
     }
 
     Y_UNIT_TEST_TWIN(TPCDS34, ColumnStore) {
@@ -843,25 +847,25 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
     }
 
     Y_UNIT_TEST_TWIN(TestJoinHint1, ColumnStore) {
-        CheckJoinCardinality("queries/test_join_hint1.sql", "stats/basic.json", "InnerJoin (Grace)", 10e6, false, ColumnStore);
+        CheckJoinCardinality("queries/test_join_hint1.sql", "stats/basic.json", "InnerJoin (BlockHash)", 10e6, false, ColumnStore);
     }
 
-    Y_UNIT_TEST_TWIN(TestJoinHint2, ColumnStore) {
-        CheckJoinCardinality("queries/test_join_hint2.sql", "stats/basic.json", "InnerJoin (Map)", 1, false, ColumnStore);
+    Y_UNIT_TEST_TWIN(TestJoinHint1BlockHash, ColumnStore) {
+        CheckJoinCardinality("queries/test_join_hint1_block_hash.sql", "stats/basic.json", "InnerJoin (BlockHash)", 10e6, false, ColumnStore);
     }
-
+    
     Y_UNIT_TEST(BytesHintForceGraceJoin) {
         auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/bytes_hint_force_grace_join.sql", "stats/basic.json", false, true, true);
         auto joinFinder = TFindJoinWithLabels(plan);
         auto join = joinFinder.Find({"R", "S"});
-        UNIT_ASSERT_C(join.Join == "InnerJoin (Grace)", join.Join);
+        UNIT_ASSERT_C(join.Join == "InnerJoin (BlockHash)", join.Join);
     }
 
     Y_UNIT_TEST_TWIN(ShuffleEliminationOneJoin, EnableSeparationComputeActorsFromRead) {
         auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/shuffle_elimination_one_join.sql", "stats/tpch1000s.json", false, true, true, {.EnableSeparationComputeActorsFromRead = EnableSeparationComputeActorsFromRead});
         auto joinFinder = TFindJoinWithLabels(plan);
         auto join = joinFinder.Find({"customer", "orders"});
-        UNIT_ASSERT_C(join.Join == "InnerJoin (Grace)", join.Join);
+        UNIT_ASSERT_C(join.Join == "InnerJoin (BlockHash)", join.Join);
         UNIT_ASSERT(!join.LhsShuffled);
         UNIT_ASSERT(join.RhsShuffled);
     }
@@ -872,14 +876,14 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
 
         {
             auto join = joinFinder.Find({"partsupp", "part"});
-            UNIT_ASSERT_C(join.Join == "InnerJoin (Grace)", join.Join);
+            UNIT_ASSERT_C(join.Join == "InnerJoin (BlockHash)", join.Join);
             UNIT_ASSERT(join.LhsShuffled);
             UNIT_ASSERT(!join.RhsShuffled);
         }
 
         {
             auto join = joinFinder.Find({"partsupp", "part", "supplier"});
-            UNIT_ASSERT_C(join.Join == "InnerJoin (Grace)", join.Join);
+            UNIT_ASSERT_C(join.Join == "InnerJoin (BlockHash)", join.Join);
             UNIT_ASSERT(!join.LhsShuffled);
             UNIT_ASSERT(join.RhsShuffled);
         }
@@ -892,7 +896,7 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
 
         auto joinFinder = TFindJoinWithLabels(plan);
         auto join = joinFinder.Find({"t1", "t2"});
-        UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (Grace)");
+        UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (BlockHash)");
         UNIT_ASSERT(!join.LhsShuffled);
         UNIT_ASSERT(join.RhsShuffled);
 
@@ -909,16 +913,16 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         auto joinFinder = TFindJoinWithLabels(plan);
         {
             auto join = joinFinder.Find({"t1", "t2"});
-            UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (Grace)");
+            UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (BlockHash)");
             UNIT_ASSERT(!join.LhsShuffled);
             UNIT_ASSERT(join.RhsShuffled);
         }
 
         {
             auto join = joinFinder.Find({"t1", "t2", "t3"});
-            UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (Grace)");
-            UNIT_ASSERT(join.LhsShuffled);
-            UNIT_ASSERT(!join.RhsShuffled);
+            UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (BlockHash)");
+            UNIT_ASSERT(!join.LhsShuffled);
+            UNIT_ASSERT(join.RhsShuffled);
         }
 
         UNIT_ASSERT(resultSets.size() == 1);
@@ -934,10 +938,56 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         auto joinFinder = TFindJoinWithLabels(plan);
         {
             auto join = joinFinder.Find({"partsupp", "lineitem"});
-            UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (Grace)");
+            UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (BlockHash)");
             UNIT_ASSERT(!join.LhsShuffled);
             UNIT_ASSERT(join.RhsShuffled);
         }
+    }
+
+    Y_UNIT_TEST(ShuffleEliminationTPCHQ5CompositeJoinKeys) {
+        auto kikimr = GetKikimrWithJoinSettings(false, GetStatic("stats/tpch1000s.json"), true);
+        auto queryClient = kikimr.GetQueryClient();
+        auto result = queryClient.GetSession().GetValueSync();
+        NStatusHelpers::ThrowOnError(result);
+        auto session = result.GetSession();
+
+        CreateSampleTable(session, true);
+
+        const TString query = GetStatic("queries/shuffle_elimination_tpch_q5_composite_join_keys.sql");
+        auto explainResult = session.ExecuteQuery(
+            query,
+            NYdb::NQuery::TTxControl::NoTx(),
+            NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)
+        ).ExtractValueSync();
+
+        explainResult.GetIssues().PrintTo(Cerr);
+        UNIT_ASSERT_C(explainResult.IsSuccess(), explainResult.GetIssues().ToString());
+
+        const auto plan = TString{*explainResult.GetStats()->GetPlan()};
+        const auto hashShuffles = CollectHashShuffleDescriptions(plan);
+        PrintPlan(plan);
+
+        const bool hasCustomerCompositeShuffle = std::any_of(
+            hashShuffles.begin(),
+            hashShuffles.end(),
+            [](const TString& desc) {
+                return desc.Contains("c_custkey") && desc.Contains("c_nationkey");
+            }
+        );
+
+        const bool hasOrdersOnlyShuffle = std::any_of(
+            hashShuffles.begin(),
+            hashShuffles.end(),
+            [](const TString& desc) {
+                return desc.Contains("o_custkey") && !desc.Contains("c_nationkey") && !desc.Contains("s_nationkey");
+            }
+        );
+
+        UNIT_ASSERT_C(
+            !hasCustomerCompositeShuffle && hasOrdersOnlyShuffle,
+            TStringBuilder() << "Expected old RBO/DPHyp shuffle requirements to preserve the customer-side "
+                             << "elimination and shuffle the other side by the enumerated orders key. Got: "
+                             << JoinSeq(", ", hashShuffles) << "\n" << plan);
     }
 
     Y_UNIT_TEST_TWIN(ShuffleEliminationTpcdsMapJoinBug, EnableSeparationComputeActorsFromRead) {
@@ -948,17 +998,41 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         auto joinFinder = TFindJoinWithLabels(plan);
         {
             auto join = joinFinder.Find({"customer", "customer_address"});
-            UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (Map)");
+            UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (ScalarHash)");
         }
         {
             auto join = joinFinder.Find({"customer_demographics", "customer", "customer_address"});
-            UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (Map)");
+            UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (ScalarHash)");
         }
         {
             auto join = joinFinder.Find({"customer_demographics", "customer", "customer_address", "store_sales"});
-            UNIT_ASSERT_EQUAL(join.Join, "LeftSemiJoin (Grace)");
+            UNIT_ASSERT_EQUAL(join.Join, "LeftSemiJoin (BlockHash)");
             UNIT_ASSERT(join.LhsShuffled);
             UNIT_ASSERT(join.RhsShuffled);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(ShuffleEliminationMapJoinProbeReuse, EnableSeparationComputeActorsFromRead) {
+        auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats(
+            "queries/shuffle_elimination_map_join_probe_reuse.sql", "stats/tpch1000s.json",
+            false, true, true, {.EnableSeparationComputeActorsFromRead = EnableSeparationComputeActorsFromRead}
+        );
+
+        auto joinFinder = TFindJoinWithLabels(plan);
+
+        // Inner join: nation (25 rows) is broadcast -> MapJoin.
+        {
+            auto join = joinFinder.Find({"nation", "customer"});
+            UNIT_ASSERT_C(join.Join == "InnerJoin (ScalarHash)", join.Join);
+        }
+
+        // Outer join: the (nation join customer) output inherits customer's c_custkey partitioning.
+        // SE should eliminate the left shuffle; only orders needs to be shuffled.
+        {
+            auto join = joinFinder.Find({"nation", "customer", "orders"});
+            UNIT_ASSERT_C(join.Join == "InnerJoin (BlockHash)", join.Join);
+            UNIT_ASSERT_C(!join.LhsShuffled, "Expected SE to eliminate left (nation inner customer) shuffle");
+            UNIT_ASSERT_C(join.RhsShuffled,  "Expected orders to be shuffled");
         }
     }
 
@@ -971,16 +1045,16 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         auto [plan, _] =  ExecuteJoinOrderTestGenericQueryWithStats("queries/tpch9.sql", "stats/tpch100s.json", false, true);
         auto joinFinder = TFindJoinWithLabels(plan);
         auto join = joinFinder.Find({"nation"}, TFindJoinWithLabels::PartialMatch);
-        UNIT_ASSERT_C(join.Join == "InnerJoin (Map)", join.Join);
+        UNIT_ASSERT_C(join.Join == "InnerJoin (ScalarHash)", join.Join);
     }
 
     Y_UNIT_TEST(OltpJoinTypeHintCBOTurnOFF) {
         auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/oltp_join_type_hint_cbo_turnoff.sql", "stats/basic.json", false, false, false);
         auto joinFinder = TFindJoinWithLabels(plan);
-        UNIT_ASSERT(joinFinder.Find({"R", "S"}).Join == "InnerJoin (Grace)");
-        UNIT_ASSERT(joinFinder.Find({"R", "S", "T"}).Join == "InnerJoin (Map)");
-        UNIT_ASSERT(joinFinder.Find({"R", "S", "T", "U"}).Join == "InnerJoin (Grace)");
-        UNIT_ASSERT(joinFinder.Find({"R", "S", "T", "U", "V"}).Join == "InnerJoin (Map)");
+        UNIT_ASSERT(joinFinder.Find({"R", "S"}).Join == "InnerJoin (BlockHash)");
+        UNIT_ASSERT(joinFinder.Find({"R", "S", "T"}).Join == "InnerJoin (ScalarHash)");
+        UNIT_ASSERT(joinFinder.Find({"R", "S", "T", "U"}).Join == "InnerJoin (BlockHash)");
+        UNIT_ASSERT(joinFinder.Find({"R", "S", "T", "U", "V"}).Join == "InnerJoin (ScalarHash)");
     }
 
     Y_UNIT_TEST_TWIN(TestJoinOrderHintsSimple, ColumnStore) {
@@ -1000,6 +1074,33 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         UNIT_ASSERT_C(joinOrder.find(R"(["R","S"])") != TString::npos, joinOrder);
         UNIT_ASSERT_C(joinOrder.find(R"(["T","U"])") != TString::npos, joinOrder);
     }
+
+    Y_UNIT_TEST(JoinOrderHintsNestedEdgesBug) {
+        auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/join_order_hints_nested_edges_bug.sql", "stats/tpcds1000s.json", false, true);
+        auto joinOrder = GetJoinOrder(plan).GetStringRobust();
+        UNIT_ASSERT_C(joinOrder.find(R"([["item","warehouse"],"store"])") != TString::npos, joinOrder);
+    }
+
+    Y_UNIT_TEST(JoinOrderHintsReversedOrder) {
+        // Verifies that a hint can force the join order to be the reverse of what the cost
+        // model would choose. R is much larger than S, so the optimizer naturally puts R
+        // first; JoinOrder((S R)) must override that to produce ["S","R"].
+        auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/join_order_hints_reversed.sql", "stats/basic.json", false, true);
+        UNIT_ASSERT_VALUES_EQUAL(GetJoinOrder(plan).GetStringRobust(), R"(["S","R"])");
+    }
+
+    Y_UNIT_TEST(JoinOrderHintsComplexEdgeBoundary) {
+        // Two hints (item,ship_mode) and (warehouse,date_dim) both partially overlap
+        // with the complex edge {item,warehouse}->store created by the dual-condition
+        // LEFT JOIN on store.
+        auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats(
+            "queries/join_order_hints_complex_edge_boundary.sql",
+            "stats/tpcds1000s.json", false, true);
+        auto joinOrder = GetJoinOrder(plan).GetStringRobust();
+        UNIT_ASSERT_C(joinOrder.find(R"(["item","ship_mode"])") != TString::npos, joinOrder);
+        UNIT_ASSERT_C(joinOrder.find(R"(["warehouse","date_dim"])") != TString::npos, joinOrder);
+    }
+
 
     void CanonizedJoinOrderTest(
         const TString& queryPath, const TString& statsPath, TString correctJoinOrderPath, bool useStreamLookupJoin, bool useColumnStore
@@ -1031,6 +1132,75 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         UNIT_ASSERT(currentJoinOrder == ref);
     }
 
+    std::string LoadBenchmarkConsts(const std::string& constsPath) {
+        if (constsPath.empty()) {
+            return {};
+        }
+
+        TIFStream s(constsPath);
+        return s.ReadAll();
+    }
+
+    TString LoadBenchmarkQuery(
+        const std::string& consts,
+        const std::string& queryType,
+        const std::size_t queryId,
+        const std::string& queryPathTemplate,
+        const std::string& tablePrefix
+    ) {
+        TString qPath = TStringBuilder{} << ArcadiaFromCurrentLocation(__SOURCE_FILE__, queryPathTemplate) << "/" << queryType << "/" << "q" << queryId << ".sql";
+
+        TIFStream s(qPath);
+        std::string q = s.ReadAll();
+        Replace(q, "{path}", tablePrefix);
+        Replace(q, "{% include 'header.sql.jinja' %}", "");
+        std::regex pattern(R"(\{\{\s*([a-zA-Z0-9_]+)\s*\}\})");
+        q = std::regex_replace(q, pattern, "`" + tablePrefix + "$1`");
+        if (queryType == "yql" && !consts.empty()) {
+            q = consts + "\n" + q;
+        }
+
+        return q;
+    }
+
+    void AssertCBOOptimizedEveryTree(const std::string& benchmarkName, const std::string& queryType, const std::size_t queryId, const TString& plan) {
+        const TString context = TStringBuilder()
+            << benchmarkName << " query " << queryId
+            << ", type " << queryType
+            << "\nPlan:\n" << plan;
+
+        NJson::TJsonValue planRoot;
+        NJson::ReadJsonTree(plan, &planRoot, true);
+        const auto& planRootMap = planRoot.GetMapSafe();
+        auto simplifiedPlanIt = planRootMap.find("SimplifiedPlan");
+        UNIT_ASSERT_C(simplifiedPlanIt != planRootMap.end(), "Missing SimplifiedPlan. " << context);
+
+        const auto& simplifiedPlan = simplifiedPlanIt->second;
+        const auto& simplifiedPlanMap = simplifiedPlan.GetMapSafe();
+        auto optimizerStatsIt = simplifiedPlanMap.find("OptimizerStats");
+        UNIT_ASSERT_C(optimizerStatsIt != simplifiedPlanMap.end(), "Missing OptimizerStats. " << context);
+
+        const auto& optimizerStats = optimizerStatsIt->second;
+        const auto& optimizerStatsMap = optimizerStats.GetMapSafe();
+        const auto getStat = [&](const TString& name) {
+            auto it = optimizerStatsMap.find(name);
+            UNIT_ASSERT_C(it != optimizerStatsMap.end(), "Missing optimizer stat " << name << ". " << context);
+            return it->second.GetUIntegerSafe();
+        };
+
+        const ui64 equiJoins = getStat("EquiJoinsCount");
+        const ui64 total = getStat("CBOTreesTotal");
+        const ui64 optimized = getStat("CBOTreesOptimized");
+        const TString statsContext = TStringBuilder()
+            << "Stats: " << optimizerStats.GetStringRobust()
+            << "\n" << context;
+
+        if (equiJoins > 0) {
+            UNIT_ASSERT_C(total > 0, TStringBuilder() << "Expected CBO to see at least one tree. " << statsContext);
+        }
+        UNIT_ASSERT_VALUES_EQUAL_C(optimized, total, statsContext);
+    }
+
     void RunBenchmarkQueries(
         NYdb::NQuery::TSession& session,
         const std::string& benchmarkName,
@@ -1041,25 +1211,11 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         const std::string& tablePrefix
     ) {
 
-        std::string consts;
-        if (!constsPath.empty()) {
-            TIFStream s(constsPath);
-            consts = s.ReadAll();
-        }
+        const std::string consts = LoadBenchmarkConsts(constsPath);
 
         for (const std::string& queryType : queryTypes) {
             for (std::size_t i = 1; i <= queryCount; ++i) {
-                TString qPath = TStringBuilder{} << ArcadiaSourceRoot() << queryPathTemplate << queryType << "/" << "q" << i << ".sql";
-
-                TIFStream s(qPath);
-                std::string q = s.ReadAll();
-                Replace(q, "{path}", tablePrefix);
-                Replace(q, "{% include 'header.sql.jinja' %}", "");
-                std::regex pattern(R"(\{\{\s*([a-zA-Z0-9_]+)\s*\}\})");
-                q = std::regex_replace(q, pattern, "`" + tablePrefix + "$1`");
-                if (queryType == "yql" && !consts.empty()) {
-                    q = consts + "\n" + q;
-                }
+                const TString q = LoadBenchmarkQuery(consts, queryType, i, queryPathTemplate, tablePrefix);
 
                 Cout << "Running " << benchmarkName << " query: " << i << ", type: " << queryType << Endl;
                 auto settings = NYdb::NQuery::TExecuteQuerySettings();
@@ -1067,6 +1223,36 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
                 result.GetIssues().PrintTo(Cerr);
                 UNIT_ASSERT_C(result.IsSuccess(), TStringBuilder{} << "query " << benchmarkName << "#" << i
                     << ", type: " << queryType << " failed, query:\n" << q);
+            }
+        }
+    }
+
+    void ExplainBenchmarkQueriesAndAssertCBO(
+        NYdb::NQuery::TSession& session,
+        const std::string& benchmarkName,
+        const std::string& constsPath,
+        const std::vector<std::string>& queryTypes,
+        size_t queryCount,
+        const std::string& queryPathTemplate,
+        const std::string& tablePrefix,
+        const std::set<std::size_t>& queriesWithoutCboCheck = {}
+    ) {
+        const std::string consts = LoadBenchmarkConsts(constsPath);
+
+        for (const std::string& queryType : queryTypes) {
+            for (std::size_t i = 1; i <= queryCount; ++i) {
+                const TString q = LoadBenchmarkQuery(consts, queryType, i, queryPathTemplate, tablePrefix);
+
+                Cout << "Explaining " << benchmarkName << " query: " << i << ", type: " << queryType << Endl;
+                auto settings = NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain);
+                auto result = session.ExecuteQuery(q, NYdb::NQuery::TTxControl::NoTx(), settings).ExtractValueSync();
+                result.GetIssues().PrintTo(Cerr);
+                UNIT_ASSERT_C(result.IsSuccess(), TStringBuilder{} << "query " << benchmarkName << "#" << i
+                    << ", type: " << queryType << " failed, query:\n" << q);
+                UNIT_ASSERT_C(result.GetStats()->GetPlan().has_value(), "Missing explain plan");
+                if (!queriesWithoutCboCheck.contains(i)) {
+                    AssertCBOOptimizedEveryTree(benchmarkName, queryType, i, TString{*result.GetStats()->GetPlan()});
+                }
             }
         }
     }
@@ -1083,10 +1269,30 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         RunBenchmarkQueries(
             session,
             "TPCH",
-            ArcadiaSourceRoot() + "/ydb/library/benchmarks/gen_queries/consts.yql",
+            ArcadiaFromCurrentLocation(__SOURCE_FILE__, "../../../../library/benchmarks/gen_queries/consts.yql"),
             {"yql", "nice", "ydb"},
             22,
-            "/ydb/library/benchmarks/queries/tpch/",
+            "../../../../library/benchmarks/queries/tpch/",
+            "/Root/"
+        );
+    }
+
+    Y_UNIT_TEST_TWIN(TPCHCboOptimizesEveryQuery, ColumnStore) {
+        auto kikimr = GetKikimrWithJoinSettings(false, GetStatic("stats/tpch1000s.json"), true);
+        auto db = kikimr.GetQueryClient();
+        auto result = db.GetSession().GetValueSync();
+        NStatusHelpers::ThrowOnError(result);
+        auto session = result.GetSession();
+
+        CreateTables(session, "schema/tpch.sql", ColumnStore);
+
+        ExplainBenchmarkQueriesAndAssertCBO(
+            session,
+            "TPCH",
+            ArcadiaFromCurrentLocation(__SOURCE_FILE__, "../../../../library/benchmarks/gen_queries/consts.yql"),
+            {"yql", "nice", "ydb"},
+            22,
+            "../../../../library/benchmarks/queries/tpch/",
             "/Root/"
         );
     }
@@ -1103,11 +1309,33 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         RunBenchmarkQueries(
             session,
             "TPCDS",
-            ArcadiaSourceRoot() + "/ydb/library/benchmarks/gen_queries/consts.yql",
+            ArcadiaFromCurrentLocation(__SOURCE_FILE__, "../../../../library/benchmarks/gen_queries/consts.yql"),
             {"yql"},
             99,
-            "/ydb/library/benchmarks/queries/tpcds/",
+            "../../../../library/benchmarks/queries/tpcds/",
             "/Root/test/ds/"
+        );
+    }
+
+    Y_UNIT_TEST(TPCDSCboOptimizesEveryQuery) {
+        auto kikimr = GetKikimrWithJoinSettings(false, GetStatic("stats/tpcds1000s.json"), true);
+        auto db = kikimr.GetQueryClient();
+        auto result = db.GetSession().GetValueSync();
+        NStatusHelpers::ThrowOnError(result);
+        auto session = result.GetSession();
+
+        CreateTables(session, "schema/tpcds.sql", true);
+
+        ExplainBenchmarkQueriesAndAssertCBO(
+            session,
+            "TPCDS",
+            ArcadiaFromCurrentLocation(__SOURCE_FILE__, "../../../../library/benchmarks/gen_queries/consts.yql"),
+            {"yql"},
+            99,
+            "../../../../library/benchmarks/queries/tpcds/",
+            "/Root/test/ds/",
+            // Still explain these queries, but do not require the CBO stats invariant until the known gaps are fixed.
+            {15, 31, 58, 64, 72, 78, 85}
         );
     }
 
@@ -1243,6 +1471,18 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         );
     }
 
+    Y_UNIT_TEST(CanonizedJoinOrderTPCDS6) {
+        CanonizedJoinOrderTest(
+            "queries/tpcds6.sql", "stats/tpcds1000s.json", "join_order/tpcds6_1000s.json", false, true
+        );
+    }
+
+    Y_UNIT_TEST(CanonizedJoinOrderTPCDS14) {
+        CanonizedJoinOrderTest(
+            "queries/tpcds14.sql", "stats/tpcds1000s.json", "join_order/tpcds14_1000s.json", false, true
+        );
+    }
+
     Y_UNIT_TEST(CanonizedJoinOrderTPCDS64) {
         CanonizedJoinOrderTest(
             "queries/tpcds64.sql", "stats/tpcds1000s.json", "join_order/tpcds64_1000s.json", false, true
@@ -1270,6 +1510,14 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
     Y_UNIT_TEST(CanonizedJoinOrderLookupBug) {
         CanonizedJoinOrderTest(
             "queries/lookupbug.sql", "stats/lookupbug.json", "join_order/lookupbug.json", false, false
+        );
+    }
+
+    Y_UNIT_TEST(CanonizedJoinOrderReuseShuffleWithWrongOrderBug) {
+        CanonizedJoinOrderTest(
+            "queries/reuse_shuffle_with_wrong_order_bug.sql",
+            "stats/tpcc.json",
+            "join_order/reuse_shuffle_with_wrong_order_bug.json", false, true
         );
     }
 

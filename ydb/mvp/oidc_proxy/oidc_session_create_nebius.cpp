@@ -1,9 +1,14 @@
+#include "oidc_session_create_nebius.h"
+#include "openid_connect.h"
+
+#include <ydb/mvp/core/mvp_tokens.h>
+
 #include <ydb/library/actors/http/http.h>
 #include <ydb/library/security/util.h>
-#include <ydb/mvp/core/mvp_tokens.h>
-#include "openid_connect.h"
-#include "oidc_session_create_nebius.h"
+
 #include <library/cpp/string_utils/base64/base64.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT EService::MVP
 
 namespace NMVP::NOIDC {
 
@@ -61,10 +66,15 @@ void THandlerSessionCreateNebius::ProcessSessionToken(const NJson::TJsonValue& j
     expiresIn = std::min(expiresIn, static_cast<unsigned long long>(TDuration::Days(7).Seconds())); // clean cookies no less than once a week.
     TString sessionCookieName = CreateNameSessionCookie(Settings.ClientId);
     TString sessionCookieValue = Base64Encode(sessionToken);
-    BLOG_D("Set session cookie: (" << sessionCookieName << ": " << NKikimr::MaskTicket(sessionCookieValue) << ")");
+    YDB_LOG_DEBUG("Set session cookie",
+        {"logPrefix", GetLogPrefix()},
+        {"sessionCookieName", sessionCookieName},
+        {"sessionCookieValue", NKikimr::MaskTicket(sessionCookieValue)});
+
 
     NHttp::THeadersBuilder responseHeaders;
     SetCORS(Request, &responseHeaders);
+    SetRequestIdHeader(responseHeaders, GetRequestId());
     responseHeaders.Set("Set-Cookie", CreateSecureCookie(sessionCookieName, sessionCookieValue, expiresIn));
     responseHeaders.Set("Location", Context.GetRequestedAddress());
     ReplyAndPassAway(Request->CreateResponse("302", "Cookie set", responseHeaders));

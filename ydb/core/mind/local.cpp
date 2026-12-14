@@ -1,5 +1,6 @@
 #include "local.h"
 
+#include <ydb/core/protos/config.pb.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/hive.h>
@@ -7,6 +8,7 @@
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
+#include <ydb/core/tablet/resource_broker.h>
 #include <ydb/library/services/services.pb.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/scheme_board/scheme_board.h>
@@ -17,10 +19,14 @@
 #include <ydb/library/actors/core/log.h>
 
 #include <util/system/info.h>
+#include <util/generic/algorithm.h>
+#include <util/generic/hash.h>
 #include <util/string/vector.h>
 
 #include <unordered_map>
 #include <unordered_set>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::LOCAL
 
 template <>
 void Out<std::pair<ui64, ui32>>(IOutputStream& out, const std::pair<ui64, ui32>& p) {
@@ -43,7 +49,12 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
 
         static_assert(EvEnd < EventSpaceEnd(TEvents::ES_PRIVATE), "expect EvEnd < EventSpaceEnd(TEvents::ES_PRIVATE)");
 
-        struct TEvSendTabletMetrics : TEventLocal<TEvSendTabletMetrics, EvSendTabletMetrics> {};
+        struct TEvSendTabletMetrics : TEventLocal<TEvSendTabletMetrics, EvSendTabletMetrics> {
+            const ui64 Generation;
+            explicit TEvSendTabletMetrics(ui64 generation)
+                : Generation(generation)
+            {}
+        };
         struct TEvUpdateSystemUsage : TEventLocal<TEvUpdateSystemUsage, EvUpdateSystemUsage> {};
         struct TEvLocalDrainTimeout : TEventLocal<TEvLocalDrainTimeout, EvLocalDrainTimeout> {};
     };
@@ -73,7 +84,12 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
     };
 
     struct TOnlineTabletEntry : TTabletEntry {
-        NKikimrTabletBase::TMetrics ResourceValues;
+        NKikimrTabletBase::TMetrics ResourceValues; // changes not yet acknowledged by Hive, cleared on ack
+        // the tablet's last reported values as counted in TabletsCpuSum / TabletsMemSum / TabletsNetSum;
+        // kept apart from ResourceValues because that one is cleared once Hive acknowledges the batch
+        ui64 AccountedCpu = 0;
+        ui64 AccountedMem = 0;
+        ui64 AccountedNet = 0;
 
         TOnlineTabletEntry() = default;
         TOnlineTabletEntry(TTabletEntry& tablet)
@@ -93,6 +109,8 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
 
     TActorId BootQueue;
     ui32 HiveGeneration;
+    NKikimrLocal::THiveCapabilities HiveCapabilities;
+    NKikimrLocal::THiveSettings HiveSettings;
 
     TActorId KnownHiveLeader;
 
@@ -100,19 +118,56 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
     TInstant StartTime;
     std::unordered_map<TTabletId, TTabletEntry> InbootTablets;
     std::unordered_map<TTabletId, TOnlineTabletEntry> OnlineTablets;
-    std::unordered_map<TTabletId, ui32> UpdatedTabletMetrics;
+    struct TUpdatedTabletMetrics {
+        bool InFlight = false;
+        bool UpdatedAfterSend = false;
+    };
+    std::unordered_map<TTabletId, TUpdatedTabletMetrics> UpdatedTabletMetrics;
+    // Legacy ACKs identify tablets, but not batches or tablet incarnations.
+    // Keep their conservative counters across tablet death and replacement.
+    std::unordered_map<TTabletId, ui32> LegacyPendingTabletMetrics;
+    ui64 NextTabletMetricsCookie = 0;
+    ui64 TabletMetricsInFlightCookie = 0;
+    ui64 TabletMetricsScheduleGeneration = 0;
+    bool TabletMetricsAckCookiesSupported = false;
+    // Promotion keeps the same actor online as a follower and in boot as a
+    // leader, so each state needs its own reverse index.
+    THashMap<TActorId, TTabletId> InbootTabletsByActor;
+    THashMap<TActorId, TTabletId> OnlineTabletsByActor;
+
     bool SendTabletMetricsInProgress;
     TInstant SendTabletMetricsTime;
     TDuration LastSendTabletMetricsDuration = {};
     constexpr static TDuration TABLET_METRICS_BATCH_INTERVAL = TDuration::MilliSeconds(5000);
     constexpr static TDuration UPDATE_SYSTEM_USAGE_INTERVAL = TDuration::MilliSeconds(1000);
-    constexpr static TDuration DRAIN_NODE_TIMEOUT = TDuration::MilliSeconds(15000);
+    // running sums of the last reported CPU, Memory and Network over the tablets in OnlineTablets, updated
+    // when a tablet reports or leaves so that exporting them costs nothing per send; see SubtractFromTabletMetricsSums
+    ui64 TabletsCpuSum = 0;
+    ui64 TabletsMemSum = 0;
+    ui64 TabletsNetSum = 0;
     ui64 UserPoolUsage = 0; // (usage uS x threads) / sec
     ui64 UserPoolLimit = 0; // PotentialMaxThreadCount of UserPool
     ui64 MemUsage = 0;
     ui64 MemLimit = 0;
     double NodeUsage = 0;
-    double CpuUsage = 0; // Sum of CPU usage in all pools / Number of CPUs
+    double CpuUsage = 0; // Cores used by all pools of the actor system / cores available to the node
+
+    // Resource broker queue usage, reported to Hive as named resources
+    struct TQueueUsageValue {
+        ui64 Value = 0;
+        bool Transferable = true; // nothing is running yet
+
+        bool operator==(const TQueueUsageValue&) const = default;
+    };
+    // Usage reported for online tablets: tablet -> resource name -> value. Names stay (with zero value) after
+    // the usage is gone, and everything is resent periodically and on reconnect: Hive keeps a reported value
+    // until it is changed, so a lost update (e.g. acked by Hive but not persisted before its restart) has to be
+    // repaired by a resend.
+    std::unordered_map<TTabletId, THashMap<TString, TQueueUsageValue>> ReportedQueueUsage;
+    TInstant LastQueueUsageResend;
+    constexpr static TDuration QUEUE_USAGE_RESEND_INTERVAL = TDuration::Seconds(60);
+    // Queue limits (only for queues limited by CPU): resource name -> limit
+    TMap<TString, ui64> QueueLimits;
 
     bool SentDrainNode = false;
     bool DrainResultReceived = false;
@@ -120,11 +175,58 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
 
     TIntrusivePtr<TDrainProgress> LastDrainRequest;
 
+    // Retained cut-history events awaiting forwarding to Hive after reconnect.
+    // One event is kept per (tablet, channel, fromGeneration) tuple; a newer
+    // arrival for the same tuple replaces the stored one.  On reconnect a copy
+    // of each stored event is sent through the pipe; the master copy is kept
+    // for subsequent reconnects.  Hive sends no ack; TTxCutTabletHistory is a
+    // no-op for an already-erased entry, so replay-on-reconnect is safe.
+    // Memory is bounded by one tablet incarnation's cut entries (TEvTabletDead
+    // cleans up).
+    using TCutHistoryEvent = std::unique_ptr<TEvTablet::TEvCutTabletHistory>;
+    static constexpr size_t MaxRetainedCutHistoryPerTablet = 1024;
+    THashMap<ui64, TVector<TCutHistoryEvent>> RetainedCutHistory;
+
     NKikimrTabletBase::TMetrics ResourceLimit;
     TResourceProfilesPtr ResourceProfiles;
     TSharedQuotaPtr TxCacheQuota;
     ::NMonitoring::TDynamicCounterPtr Counters;
 
+    // Node usage counters, exported while Hive's CountersExportMode is at least LOCAL_PER_NODE_COUNTERS (see UpdateSettings).
+    // Labels: node_id, hive_id (one group per registrar: a node registers in several Hives).
+    struct TNodeUsageCounters {
+        using TCounterPtr = ::NMonitoring::TDynamicCounters::TCounterPtr;
+
+        // The node-wide values this node reports to Hive.
+        // These metrics are updated just before reporting to Hive.
+        //
+        // Naming conventions:
+        // - Node* - means that this metric is about the whole node, not only about tablets.
+        // - Tablets* - means that this metric includes only the resource usage reported by tablets.
+        TCounterPtr NodeUsagePercent; // TotalNodeUsage reported to Hive: max{pool usage among monitored pools (System,User,IC by default), node memory usage over memory limit (if the limit is known)}.
+        TCounterPtr NodeCpuUsagePercent; // TotalNodeCpuUsage reported to Hive: overall CPU usage by all pools of the actor system divided by the number of cores available to the node.
+        TCounterPtr NodeUserPoolUsageUs; // TotalResourceUsage.CPU in μs per second reported to Hive.
+        TCounterPtr NodeUserPoolLimitUs; // User pool limit in μs per second.
+        TCounterPtr NodeUsageUserPoolPercent; // Usage of user pool over ResourceMaximum.CPU, consistent with Hive's NodeUsageAvgCpuPercent.
+        TCounterPtr NodeMemUsageBytes; // TotalResourceUsage.Memory reported to Hive: overall memory usage taken from the allocator, without the shared cache if Hive excludes it.
+        TCounterPtr NodeMemLimitBytes; // Memory limit.
+        TCounterPtr NodeUsageMemPercent; // MemUsage over ResourceMaximum.Memory, consistent with Hive's NodeUsageAvgMemPercent.
+        TCounterPtr NodeResourceMaximumCpuUs; // ResourceMaximum reported to Hive.
+        TCounterPtr NodeResourceMaximumMemBytes; // ResourceMaximum reported to Hive.
+        TCounterPtr NodeResourceMaximumNetBytesPerSec; // ResourceMaximum reported to Hive.
+        // Sums of the last reported per-tablet metrics over the tablets online on this node, the raw material Hive sums up.
+        TCounterPtr TabletsUsageCpuUs;
+        TCounterPtr TabletsUsageMemBytes;
+        TCounterPtr TabletsUsageNetBytesPerSec;
+        // Percents over ResourceMaximum (0 if there is no maximum), consistent with Hive's metrics.
+        TCounterPtr TabletsUsageCpuPercent;
+        TCounterPtr TabletsUsageMemPercent;
+        TCounterPtr TabletsUsageNetPercent;
+    };
+    std::unique_ptr<TNodeUsageCounters> NodeUsageCounters;
+    ::NMonitoring::TDynamicCounterPtr LocalNodeCounters;
+
+    // Cumulative event counters for the node.
     ::NMonitoring::TDynamicCounters::TCounterPtr CounterStartAttempts;
     ::NMonitoring::TDynamicCounters::TCounterPtr CounterFollowerAttempts;
     ::NMonitoring::TDynamicCounters::TCounterPtr CounterRestored;
@@ -143,6 +245,23 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
     ::NMonitoring::TDynamicCounters::TCounterPtr CounterCancelDemotedByBS;
     ::NMonitoring::TDynamicCounters::TCounterPtr CounterCancelUnknownReason;
 
+    template <class TTablets>
+    static auto FindTabletByActor(TTablets& tablets, const THashMap<TActorId, TTabletId>& index, TActorId actor) {
+        auto it = index.find(actor);
+        if (it == index.end()) {
+            return tablets.end();
+        }
+        auto tablet = tablets.find(it->second);
+        Y_ABORT_UNLESS(tablet != tablets.end() && tablet->second.Tablet == actor);
+        return tablet;
+    }
+
+    template <class TTablets>
+    static void EraseTablet(TTablets& tablets, THashMap<TActorId, TTabletId>& index, typename TTablets::iterator it) {
+        index.erase(it->second.Tablet);
+        tablets.erase(it);
+    }
+
     static TTabletId LeaderId(TTabletId tabletId) {
         return {tabletId.first, 0};
     }
@@ -160,11 +279,14 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
             ctx.Send(xpair.second.Tablet, new TEvents::TEvPoisonPill());
         }
         OnlineTablets.clear();
+        OnlineTabletsByActor.clear();
+        TabletsCpuSum = TabletsMemSum = TabletsNetSum = 0;
 
         for (const auto &xpair : InbootTablets) {
             ctx.Send(xpair.second.Tablet, new TEvents::TEvPoisonPill());
         }
         InbootTablets.clear();
+        InbootTabletsByActor.clear();
 
         TActor::Die(ctx);
     }
@@ -179,10 +301,79 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         }
     }
 
+    // Called from the TEvPing handler only, which sends the status and the tablet metrics afterwards
+    void UpdateSettings(const NKikimrLocal::THiveSettings& settings, const TActorContext& ctx) {
+        // Replace the full snapshot. Apply individual settings here when added.
+        const bool previousTrackResourceBrokerUsage = HiveSettings.GetTrackResourceBrokerUsage();
+        HiveSettings.CopyFrom(settings);
+        if (HiveSettings.GetCountersExportMode() >= NKikimrConfig::THiveConfig::COUNTERS_EXPORT_MODE_LOCAL_PER_NODE_COUNTERS) {
+            CreateNodeUsageCounters(); // the values appear with the next metrics sent to Hive
+        } else {
+            NodeUsageCounters.reset();
+        }
+        if (previousTrackResourceBrokerUsage != HiveSettings.GetTrackResourceBrokerUsage()) {
+            if (HiveSettings.GetTrackResourceBrokerUsage()) {
+                StartQueueUsageTracking(ctx);
+            } else {
+                StopQueueUsageTracking(ctx);
+            }
+        }
+    }
+
+    void StartQueueUsageTracking(const TActorContext& ctx) {
+        YDB_LOG_INFO_CTX(ctx, "TLocalNodeRegistrar: resource broker usage tracking enabled");
+        // the next poll of the resource broker reports everything
+        LastQueueUsageResend = TInstant::Zero();
+    }
+
+    // The status and the tablet metrics are sent by the caller (TEvPing handler)
+    void StopQueueUsageTracking(const TActorContext& ctx) {
+        YDB_LOG_INFO_CTX(ctx, "TLocalNodeRegistrar: resource broker usage tracking disabled");
+        // Hive keeps reported values until they are changed: reset them. The names stay, for ResendQueueUsageZeros
+        for (auto& [tabletId, reported] : ReportedQueueUsage) {
+            for (auto& [name, value] : reported) {
+                if (value != TQueueUsageValue{}) {
+                    value = TQueueUsageValue{};
+                    ReportQueueUsage(tabletId, name, value);
+                }
+            }
+        }
+        QueueLimits.clear();
+    }
+
+    void CreateNodeUsageCounters() {
+        if (NodeUsageCounters) {
+            return;
+        }
+        NodeUsageCounters = std::make_unique<TNodeUsageCounters>();
+        TNodeUsageCounters& c = *NodeUsageCounters;
+        auto group = LocalNodeCounters->GetSubgroup("hive_id", ToString(HiveId));
+        c.NodeUsagePercent = group->GetExpiringCounter("Local_NodeUsagePercent");
+        c.NodeCpuUsagePercent = group->GetExpiringCounter("Local_NodeCpuUsagePercent");
+        c.NodeUserPoolUsageUs = group->GetExpiringCounter("Local_NodeUserPoolUsageUs");
+        c.NodeUserPoolLimitUs = group->GetExpiringCounter("Local_NodeUserPoolLimitUs");
+        c.NodeUsageUserPoolPercent = group->GetExpiringCounter("Local_NodeUsageUserPoolPercent");
+        c.NodeMemUsageBytes = group->GetExpiringCounter("Local_NodeMemUsageBytes");
+        c.NodeMemLimitBytes = group->GetExpiringCounter("Local_NodeMemLimitBytes");
+        c.NodeUsageMemPercent = group->GetExpiringCounter("Local_NodeUsageMemPercent");
+        c.NodeResourceMaximumCpuUs = group->GetExpiringCounter("Local_NodeResourceMaximumCpuUs");
+        c.NodeResourceMaximumMemBytes = group->GetExpiringCounter("Local_NodeResourceMaximumMemBytes");
+        c.NodeResourceMaximumNetBytesPerSec = group->GetExpiringCounter("Local_NodeResourceMaximumNetBytesPerSec");
+        c.TabletsUsageCpuUs = group->GetExpiringCounter("Local_TabletsUsageCpuUs");
+        c.TabletsUsageMemBytes = group->GetExpiringCounter("Local_TabletsUsageMemBytes");
+        c.TabletsUsageNetBytesPerSec = group->GetExpiringCounter("Local_TabletsUsageNetBytesPerSec");
+        c.TabletsUsageCpuPercent = group->GetExpiringCounter("Local_TabletsUsageCpuPercent");
+        c.TabletsUsageMemPercent = group->GetExpiringCounter("Local_TabletsUsageMemPercent");
+        c.TabletsUsageNetPercent = group->GetExpiringCounter("Local_TabletsUsageNetPercent");
+    }
+
     void TryToRegister(const TActorContext &ctx) {
-        LOG_DEBUG(ctx, NKikimrServices::LOCAL, "TLocalNodeRegistrar::TryToRegister");
+        YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar::TryToRegister");
 
         Y_DEBUG_ABORT_UNLESS(!HivePipeClient);
+
+        // A reconnect may reach an old Hive with no capability advertisement.
+        HiveCapabilities.Clear();
 
         // pipe client is in use for convenience, real info update come from EvPing
         NTabletPipe::TClientConfig pipeConfig;
@@ -195,6 +386,7 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         HivePipeClient = ctx.RegisterWithSameMailbox(NTabletPipe::CreateClient(ctx.SelfID, HiveId, pipeConfig));
 
         THolder<TEvLocal::TEvRegisterNode> request = MakeHolder<TEvLocal::TEvRegisterNode>(HiveId);
+        request->Record.MutableCapabilities();
         for (auto &domain: ServicedDomains) {
             *request->Record.AddServicedDomains() = NKikimrSubDomains::TDomainKey(domain);
         }
@@ -213,16 +405,25 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
 
         NTabletPipe::SendData(ctx, HivePipeClient, request.Release());
 
-        LOG_DEBUG_S(ctx, NKikimrServices::LOCAL, "TLocalNodeRegistrar::TryToRegister pipe to hive, pipe:" << HivePipeClient.ToString());
+        YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar::TryToRegister: registered pipe to hive",
+            {"hivePipeClient", HivePipeClient});
     }
 
     void HandlePipeDestroyed(const TActorContext &ctx) {
-        LOG_DEBUG_S(ctx, NKikimrServices::LOCAL, "TLocalNodeRegistrar HandlePipeDestroyed - DISCONNECTED");
+        YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar::HandlePipeDestroyed: disconnected from hive");
         HivePipeClient = TActorId();
         Connected = false;
+        TabletMetricsInFlightCookie = 0;
+        TabletMetricsAckCookiesSupported = false;
+        ++TabletMetricsScheduleGeneration; // Ignore timers from the old pipe.
+        SendTabletMetricsInProgress = false;
+        for (auto& [_, state] : UpdatedTabletMetrics) {
+            state.InFlight = false;
+        }
         TryToRegister(ctx);
         if (SentDrainNode && !DrainResultReceived) {
-            LOG_NOTICE_S(ctx, NKikimrServices::LOCAL, "TLocalNodeRegistrar: drain complete: hive pipe destroyed, hive id: " << HiveId);
+            YDB_LOG_NOTICE_CTX(ctx, "TLocalNodeRegistrar: drain complete, hive pipe destroyed",
+                {"hiveId", HiveId});
             DrainResultReceived = true;
             LastDrainRequest->OnReceive();
             UpdateEstimate();
@@ -257,14 +458,13 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
 
     void Handle(TEvTabletPipe::TEvClientConnected::TPtr &ev, const TActorContext &ctx) {
         TEvTabletPipe::TEvClientConnected *msg = ev->Get();
-        LOG_DEBUG_S(ctx, NKikimrServices::LOCAL, "TEvTabletPipe::TEvClientConnected {"
-                    << "TabletId=" << msg->TabletId
-                    << " Status=" << msg->Status
-                    << " ClientId=" << msg->ClientId << "}");
+        YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar::Handle TEvTabletPipe::TEvClientConnected",
+            {"tabletId", msg->TabletId},
+            {"status", msg->Status},
+            {"clientId", msg->ClientId});
         if (msg->ClientId != HivePipeClient)
             return;
         if (msg->Status == NKikimrProto::OK) {
-            SendTabletMetricsInProgress = false;
             return;
         }
         HandlePipeDestroyed(ctx);
@@ -272,16 +472,45 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
 
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr &ev, const TActorContext &ctx) {
         TEvTabletPipe::TEvClientDestroyed *msg = ev->Get();
-        LOG_DEBUG_S(ctx, NKikimrServices::LOCAL, "TEvTabletPipe::TEvClientDestroyed {"
-                    << "TabletId=" << msg->TabletId
-                    << " ClientId=" << msg->ClientId << "}");
+        YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar::Handle TEvTabletPipe::TEvClientDestroyed",
+            {"tabletId", msg->TabletId},
+            {"clientId", msg->ClientId});
         if (msg->ClientId != HivePipeClient)
             return;
         HandlePipeDestroyed(ctx);
     }
 
+    static void SetNamedResource(NKikimrTabletBase::TMetrics& metrics, const TString& name, ui64 value, bool transferable = true) {
+        NKikimrTabletBase::TNamedResource* resource = nullptr;
+        for (auto& r : *metrics.MutableNamedResources()) {
+            if (r.GetName() == name) {
+                resource = &r;
+                break;
+            }
+        }
+        if (resource == nullptr) {
+            resource = metrics.AddNamedResources();
+            resource->SetName(name);
+        }
+        resource->SetValue(value);
+        if (transferable) {
+            resource->ClearTransferable(); // the default
+        } else {
+            resource->SetTransferable(false);
+        }
+    }
+
     void FillResourceMaximum(NKikimrTabletBase::TMetrics* record) {
         record->CopyFrom(ResourceLimit);
+        for (const auto& [name, limit] : QueueLimits) {
+            bool overridden = false;
+            for (const auto& r : record->GetNamedResources()) {
+                overridden |= (r.GetName() == name);
+            }
+            if (!overridden) {
+                SetNamedResource(*record, name, limit);
+            }
+        }
         if (!record->HasCPU()) {
             if (UserPoolLimit != 0) {
                 record->SetCPU(UserPoolLimit);
@@ -294,10 +523,19 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
                 record->SetMemory(NSystemInfo::TotalMemorySize());
             }
         }
+        if (NodeUsageCounters) {
+            NodeUsageCounters->NodeResourceMaximumCpuUs->Set(record->GetCPU());
+            NodeUsageCounters->NodeResourceMaximumMemBytes->Set(record->GetMemory());
+            NodeUsageCounters->NodeResourceMaximumNetBytesPerSec->Set(record->GetNetwork());
+        }
+    }
+
+    static ui64 Percent(ui64 value, ui64 maximum) {
+        return maximum ? value * 100 / maximum : 0;
     }
 
     void SendStatusOk(const TActorContext &ctx) {
-        LOG_DEBUG_S(ctx, NKikimrServices::LOCAL, "TLocalNodeRegistrar SendStatusOk");
+        YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar::SendStatusOk");
         TAutoPtr<TEvLocal::TEvStatus> eventStatus = new TEvLocal::TEvStatus(TEvLocal::TEvStatus::StatusOk);
         auto& record = eventStatus->Record;
         record.SetStartTime(StartTime.GetValue());
@@ -306,13 +544,13 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
     }
 
     void Handle(TEvLocal::TEvReconnect::TPtr& ev, const TActorContext& ctx) {
-        LOG_DEBUG(ctx, NKikimrServices::LOCAL, "TLocalNodeRegistrar::Handle TEvLocal::TEvReconnect");
+        YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar::Handle TEvLocal::TEvReconnect");
         const TActorId& sender = ev->Sender;
         const NKikimrLocal::TEvReconnect& record = ev->Get()->Record;
         Y_ABORT_UNLESS(HiveId == record.GetHiveId());
         const ui32 hiveGen = record.GetHiveGeneration();
         if (hiveGen < HiveGeneration) {
-            LOG_DEBUG_S(ctx, NKikimrServices::LOCAL, "TLocalNodeRegistrar::Handle TEvLocal::TEvReconnect - outdated");
+            YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar::Handle TEvLocal::TEvReconnect - outdated");
             ctx.Send(sender, new TEvLocal::TEvStatus(TEvLocal::TEvStatus::StatusOutdated));
             return;
         }
@@ -324,16 +562,28 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
     }
 
     void Handle(TEvLocal::TEvPing::TPtr &ev, const TActorContext &ctx) {
-        LOG_DEBUG(ctx, NKikimrServices::LOCAL, "TLocalNodeRegistrar::Handle TEvLocal::TEvPing");
+        YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar::Handle TEvLocal::TEvPing");
         const TActorId &sender = ev->Sender;
         const NKikimrLocal::TEvPing &record = ev->Get()->Record;
         Y_ABORT_UNLESS(HiveId == record.GetHiveId());
 
         const ui32 hiveGen = record.GetHiveGeneration();
         if (hiveGen < HiveGeneration) {
-            LOG_DEBUG_S(ctx, NKikimrServices::LOCAL, "TLocalNodeRegistrar::Handle TEvLocal::TEvPing - outdated");
+            YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar::Handle TEvLocal::TEvPing - outdated");
             ctx.Send(sender, new TEvLocal::TEvStatus(TEvLocal::TEvStatus::StatusOutdated));
             return;
+        }
+
+        if (HiveGeneration && hiveGen > HiveGeneration) {
+            // The pipe may already be connecting to this Hive. Let it discard
+            // an obsolete retry delay without interrupting that connection.
+            HiveGeneration = hiveGen;
+            // Resync while BootQueue still identifies the previous Hive, so
+            // its in-flight boots are discarded before adopting the new one.
+            Connected = false;
+            if (HivePipeClient) {
+                ctx.Send(HivePipeClient, new TEvTabletPipe::TEvClientUpdateGeneration(hiveGen, sender));
+            }
         }
 
         if (!HivePipeClient) {
@@ -341,17 +591,36 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
             return;
         }
 
+        if (hiveGen != HiveGeneration || sender != BootQueue) {
+            HiveCapabilities.Clear();
+        }
+        if (record.HasCapabilities()) {
+            HiveCapabilities.CopyFrom(record.GetCapabilities());
+        }
+        // Updates also apply while connected; an ordinary ping changes nothing.
+        if (record.HasHiveSettings()) {
+            UpdateSettings(record.GetHiveSettings(), ctx);
+        }
+
         if (!Connected) {
             if (sender != BootQueue) {
                 for (const auto &x : InbootTablets)
                     ctx.Send(x.second.Tablet, new TEvents::TEvPoisonPill());
                 InbootTablets.clear();
+                InbootTabletsByActor.clear();
             }
 
             if (record.GetPurge()) {
-                for (const auto &x : OnlineTablets)
+                for (const auto &x : OnlineTablets) {
                     ctx.Send(x.second.Tablet, new TEvents::TEvPoisonPill());
+                    if (x.first.second == 0) { // leader
+                        RetainedCutHistory.erase(x.first.first);
+                    }
+                }
                 OnlineTablets.clear();
+                OnlineTabletsByActor.clear();
+                UpdatedTabletMetrics.clear();
+                TabletsCpuSum = TabletsMemSum = TabletsNetSum = 0;
             }
 
             ResourceProfiles = new TResourceProfiles;
@@ -380,10 +649,23 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
             NTabletPipe::SendData(ctx, HivePipeClient, eventSyncTablets.Release());
 
             Connected = true;
-            LOG_DEBUG_S(ctx, NKikimrServices::LOCAL, "TLocalNodeRegistrar TEvPing - CONNECTED");
+            if (HiveSettings.GetTrackResourceBrokerUsage()) {
+                LastQueueUsageResend = TInstant::Zero(); // resend all queue usage with the next update
+            } else {
+                ResendQueueUsageZeros(); // sent by ScheduleSendTabletMetrics below
+            }
+            YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar::Handle TEvLocal::TEvPing: connected to hive");
+            for (const auto& tabletEntries : RetainedCutHistory) {
+                for (const auto& e : tabletEntries.second) {
+                    NTabletPipe::SendData(ctx, HivePipeClient, new TEvTablet::TEvCutTabletHistory(e->Record));
+                }
+            }
         }
 
         HiveGeneration = hiveGen;
+        if (sender != BootQueue) {
+            LegacyPendingTabletMetrics.clear();
+        }
         BootQueue = sender;
 
         // we send status of the 'local' to become online and available for new tablets
@@ -396,7 +678,9 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         TTabletId leaderId = LeaderId(tabletId);
         TTabletEntry& leaderEntry = InbootTablets[leaderId];
         followerEntry.IsPromoting = true;
+        InbootTabletsByActor.erase(leaderEntry.Tablet);
         leaderEntry = followerEntry;
+        InbootTabletsByActor[leaderEntry.Tablet] = leaderId;
         leaderEntry.From = now;
         leaderEntry.BootMode = NKikimrLocal::EBootMode::BOOT_MODE_LEADER;
         leaderEntry.Generation = suggestedGen;
@@ -405,7 +689,12 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
 
     void FinishPromotion(TTabletId tabletId, TTabletEntry& entry) {
         TTabletId promotedTablet{tabletId.first, entry.PromotingFromFollower};
-        OnlineTablets.erase(promotedTablet);
+        UpdatedTabletMetrics.erase(promotedTablet);
+        auto it = OnlineTablets.find(promotedTablet);
+        if (it != OnlineTablets.end()) {
+            SubtractFromTabletMetricsSums(it->second);
+            EraseTablet(OnlineTablets, OnlineTabletsByActor, it);
+        }
         entry.IsPromoting = false;
         entry.PromotingFromFollower = 0;
     }
@@ -415,33 +704,33 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         TIntrusivePtr<TTabletStorageInfo> info(TabletStorageInfoFromProto(record.GetInfo()));
         info->HiveId = HiveId;
         TTabletId tabletId(info->TabletID, record.GetFollowerId());
-        LOG_DEBUG_S(ctx, NKikimrServices::LOCAL, "TLocalNodeRegistrar::Handle TEvLocal::TEvBootTablet tabletId:"
-                    << tabletId
-                    << (record.HasBootMode() && record.GetBootMode() == NKikimrLocal::EBootMode::BOOT_MODE_FOLLOWER ? ".Follower" : ".Leader")
-                    << " storage:"
-                    << info->ToString());
+        YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar::Handle TEvLocal::TEvBootTablet",
+            {"tabletId", tabletId},
+            {"bootMode", (record.HasBootMode() && record.GetBootMode() == NKikimrLocal::EBootMode::BOOT_MODE_FOLLOWER ? ".Follower" : ".Leader")},
+            {"storage", info->ToString()});
         Y_ABORT_UNLESS(!info->Channels.empty() && !info->Channels[0].History.empty());
         auto tabletType = info->TabletType;
         Y_ABORT_UNLESS(tabletType != TTabletTypes::TypeInvalid);
         ui32 suggestedGen = record.GetSuggestedGeneration();
 
         if (ev->Sender != BootQueue) {
-            LOG_NOTICE(ctx, NKikimrServices::LOCAL,
-                "TLocalNodeRegistrar: Handle TEvLocal::TEvBootTablet unexpected sender:%s",
-                ev->Sender.ToString().c_str());
+            YDB_LOG_NOTICE_CTX(ctx, "TLocalNodeRegistrar::Handle TEvLocal::TEvBootTablet: unexpected sender",
+                {"sender", ev->Sender});
             ctx.Send(ev->Sender, new TEvLocal::TEvTabletStatus(
                 TEvLocal::TEvTabletStatus::StatusBootQueueUnknown, tabletId, suggestedGen));
             return;
         }
 
-        LOG_DEBUG_S(ctx, NKikimrServices::LOCAL, "TLocalNodeRegistrar: Handle TEvLocal::TEvBootTablet tabletType:"
-                    << tabletType << " tabletId:" << tabletId << " suggestedGen:" << suggestedGen);
+        YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar::Handle TEvLocal::TEvBootTablet: booting tablet",
+            {"tabletType", tabletType},
+            {"tabletId", tabletId},
+            {"suggestedGen", suggestedGen});
 
         TMap<TTabletTypes::EType, TLocalConfig::TTabletClassInfo>::const_iterator it = Config->TabletClassInfo.find(tabletType);
         if (it == Config->TabletClassInfo.end()) {
-            LOG_ERROR_S(ctx, NKikimrServices::LOCAL,
-                       "TLocalNodeRegistrar: boot-tablet unknown tablet type: "
-                       << tabletType << " for tablet: " << tabletId);
+            YDB_LOG_ERROR_CTX(ctx, "TLocalNodeRegistrar::Handle TEvLocal::TEvBootTablet: unknown tablet type",
+                {"tabletType", tabletType},
+                {"tabletId", tabletId});
             ctx.Send(ev->Sender, new TEvLocal::TEvTabletStatus(
                 TEvLocal::TEvTabletStatus::StatusTypeUnknown, tabletId, suggestedGen));
             return;
@@ -455,19 +744,21 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
                     StartPromotion(tabletId, it->second, suggestedGen, ctx.Now());
                     ctx.Send(it->second.Tablet, new TEvTablet::TEvPromoteToLeader(suggestedGen, info));
                     MarkDeadTablet(it->first, 0, TEvLocal::TEvTabletStatus::StatusSupersededByLeader, TEvTablet::TEvTabletDead::ReasonError, ctx);
-                    LOG_DEBUG_S(ctx, NKikimrServices::LOCAL,
-                        "TLocalNodeRegistrar::Handle TEvLocal::TEvBootTablet follower tablet " << tabletId << " promoted to leader");
+                    YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar::Handle TEvLocal::TEvBootTablet follower tablet promoted to leader",
+                        {"tabletId", tabletId});
                     return;
                 }
                 ctx.Send(it->second.Tablet, new TEvTablet::TEvTabletStop(tabletId.first, TEvTablet::TEvTabletStop::ReasonStop));
-                OnlineTablets.erase(it);
+                UpdatedTabletMetrics.erase(tabletId);
+                SubtractFromTabletMetricsSums(it->second);
+                EraseTablet(OnlineTablets, OnlineTabletsByActor, it);
             }
         }
 
         if (record.GetBootMode() == NKikimrLocal::EBootMode::BOOT_MODE_LEADER && tabletId.second != 0) {
-            LOG_WARN_S(ctx, NKikimrServices::LOCAL,
-                       "TLocalNodeRegistrar: unsuccessful attempt to promote follower "
-                       << "tabletId: " << tabletId << " suggestedGen: " << suggestedGen);
+            YDB_LOG_WARN_CTX(ctx, "TLocalNodeRegistrar: unsuccessful attempt to promote follower",
+                {"tabletId", tabletId},
+                {"suggestedGen", suggestedGen});
             tabletId.second = 0; // we change tabletid to leader because it was unsuccessful attempt to boot leader, not a follower
             ctx.Send(ev->Sender, new TEvLocal::TEvTabletStatus(TEvLocal::TEvTabletStatus::StatusFailed, tabletId, suggestedGen));
             return;
@@ -478,6 +769,7 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
             ctx.Send(entry.Tablet, new TEvents::TEvPoisonPill());
         }
 
+        InbootTabletsByActor.erase(entry.Tablet);
         TTabletSetupInfo *setupInfo = it->second.SetupInfo.Get();
         switch (record.GetBootMode()) {
         case NKikimrLocal::BOOT_MODE_LEADER:
@@ -490,12 +782,14 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
             break;
         }
 
+        InbootTabletsByActor[entry.Tablet] = tabletId;
         entry.Generation = suggestedGen;
         entry.From = ctx.Now();
         entry.TabletType = tabletType;
         entry.BootMode = record.GetBootMode();
 
-        LOG_DEBUG_S(ctx, NKikimrServices::LOCAL, "TLocalNodeRegistrar::Handle TEvLocal::TEvBootTablet tabletId:" << tabletId << " tablet entry created");
+        YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar::Handle TEvLocal::TEvBootTablet tablet entry created",
+            {"tabletId", tabletId});
 
         if (record.GetBootMode() == NKikimrLocal::BOOT_MODE_FOLLOWER) {
             MarkRunningTablet(tabletId, suggestedGen, ctx);
@@ -507,7 +801,9 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         Y_ABORT_UNLESS(record.HasTabletId());
         TTabletId tabletId(record.GetTabletId(), record.GetFollowerId());
         ui32 generation(record.GetGeneration());
-        LOG_DEBUG_S(ctx, NKikimrServices::LOCAL, "TLocalNodeRegistrar: Handle TEvStopTablet TabletId:" << tabletId << " Generation:" << generation);
+        YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar::Handle TEvLocal::TEvStopTablet",
+            {"tabletId", tabletId},
+            {"generation", generation});
 
         auto onlineTabletIt = OnlineTablets.find(tabletId);
         if (onlineTabletIt != OnlineTablets.end()) {
@@ -528,7 +824,8 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         const NKikimrLocal::TEvDeadTabletAck &record = ev->Get()->Record;
         Y_ABORT_UNLESS(record.HasTabletId());
         TTabletId tabletId(record.GetTabletId(), record.GetFollowerId());
-        LOG_DEBUG_S(ctx, NKikimrServices::LOCAL, "TLocalNodeRegistrar: Handle TEvDeadTabletAck TabletId:" << tabletId);
+        YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar::Handle TEvLocal::TEvDeadTabletAck",
+            {"tabletId", tabletId});
     }
 
     void Handle(TEvLocal::TEvTabletMetrics::TPtr& ev, const TActorContext& ctx) {
@@ -539,12 +836,18 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
             const auto& metrics(msg->ResourceValues);
             auto before = it->second.ResourceValues.ByteSize();
             if (metrics.HasCPU()) {
+                TabletsCpuSum += metrics.GetCPU() - it->second.AccountedCpu;
+                it->second.AccountedCpu = metrics.GetCPU();
                 it->second.ResourceValues.SetCPU(metrics.GetCPU());
             }
             if (metrics.HasMemory()) {
+                TabletsMemSum += metrics.GetMemory() - it->second.AccountedMem;
+                it->second.AccountedMem = metrics.GetMemory();
                 it->second.ResourceValues.SetMemory(metrics.GetMemory());
             }
             if (metrics.HasNetwork()) {
+                TabletsNetSum += metrics.GetNetwork() - it->second.AccountedNet;
+                it->second.AccountedNet = metrics.GetNetwork();
                 it->second.ResourceValues.SetNetwork(metrics.GetNetwork());
             }
             if (metrics.HasStorage()) {
@@ -574,15 +877,24 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
                     it->second.ResourceValues.AddGroupWriteIops()->CopyFrom(v);
                 }
             }
+            for (const auto& v : metrics.GetNamedResources()) {
+                SetNamedResource(it->second.ResourceValues, v.GetName(), v.GetValue(), v.GetTransferable());
+            }
             auto after = it->second.ResourceValues.ByteSize();
-            if (after == 0 && before == 0) {
+            if (after == 0 && before == 0 && !UpdatedTabletMetrics.contains(tabletId)) {
                 return;
+            }
+            if (!TabletMetricsAckCookiesSupported) {
+                auto [legacy, inserted] = LegacyPendingTabletMetrics.emplace(tabletId, 1);
+                if (!inserted) {
+                    legacy->second = 2;
+                }
             }
             auto uit = UpdatedTabletMetrics.find(tabletId);
             if (uit == UpdatedTabletMetrics.end()) {
-                UpdatedTabletMetrics.emplace(tabletId, 1);
-            } else {
-                uit->second = 2;
+                UpdatedTabletMetrics.emplace(tabletId, TUpdatedTabletMetrics{});
+            } else if (uit->second.InFlight) {
+                uit->second.UpdatedAfterSend = true;
             }
             if (Connected) {
                 ScheduleSendTabletMetrics(ctx);
@@ -590,12 +902,25 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         }
     }
 
-    void Handle(TEvPrivate::TEvSendTabletMetrics::TPtr&, const TActorContext& ctx) {
+    void Handle(TEvPrivate::TEvSendTabletMetrics::TPtr& ev, const TActorContext& ctx) {
+        if (ev->Get()->Generation != TabletMetricsScheduleGeneration || TabletMetricsInFlightCookie != 0) {
+            return;
+        }
         if (Connected) {
             TAutoPtr<TEvHive::TEvTabletMetrics> event = new TEvHive::TEvTabletMetrics;
             NKikimrHive::TEvTabletMetrics& record = event->Record;
-            for (const auto& prTabletId : UpdatedTabletMetrics) {
-                AddTabletMetrics(prTabletId.first, record);
+            for (auto it = UpdatedTabletMetrics.begin(); it != UpdatedTabletMetrics.end();) {
+                if (!OnlineTablets.contains(it->first)) {
+                    it = UpdatedTabletMetrics.erase(it);
+                    continue;
+                }
+                AddTabletMetrics(it->first, record);
+                if (!TabletMetricsAckCookiesSupported) {
+                    LegacyPendingTabletMetrics.emplace(it->first, 1);
+                }
+                it->second.InFlight = true;
+                it->second.UpdatedAfterSend = false;
+                ++it;
             }
             if (UserPoolUsage != 0) {
                 record.MutableTotalResourceUsage()->SetCPU(UserPoolUsage);
@@ -606,7 +931,27 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
             record.SetTotalNodeUsage(NodeUsage);
             record.SetTotalNodeCpuUsage(CpuUsage);
             FillResourceMaximum(record.MutableResourceMaximum());
-            NTabletPipe::SendData(ctx, HivePipeClient, event.Release());
+            if (NodeUsageCounters) {
+                TNodeUsageCounters& c = *NodeUsageCounters;
+                const NKikimrTabletBase::TMetrics& maximum = record.GetResourceMaximum();
+                c.NodeUsagePercent->Set(NodeUsage * 100);
+                c.NodeCpuUsagePercent->Set(CpuUsage * 100);
+                c.NodeUserPoolUsageUs->Set(UserPoolUsage);
+                c.NodeUserPoolLimitUs->Set(UserPoolLimit);
+                c.NodeUsageUserPoolPercent->Set(Percent(UserPoolUsage, maximum.GetCPU()));
+                c.NodeMemUsageBytes->Set(MemUsage);
+                c.NodeMemLimitBytes->Set(MemLimit);
+                c.NodeUsageMemPercent->Set(Percent(MemUsage, maximum.GetMemory()));
+                c.TabletsUsageCpuUs->Set(TabletsCpuSum);
+                c.TabletsUsageMemBytes->Set(TabletsMemSum);
+                c.TabletsUsageNetBytesPerSec->Set(TabletsNetSum);
+                c.TabletsUsageCpuPercent->Set(Percent(TabletsCpuSum, maximum.GetCPU()));
+                c.TabletsUsageMemPercent->Set(Percent(TabletsMemSum, maximum.GetMemory()));
+                c.TabletsUsageNetPercent->Set(Percent(TabletsNetSum, maximum.GetNetwork()));
+            }
+            TabletMetricsInFlightCookie = ++NextTabletMetricsCookie;
+            Y_ABORT_UNLESS(TabletMetricsInFlightCookie != 0);
+            NTabletPipe::SendData(ctx, HivePipeClient, event.Release(), TabletMetricsInFlightCookie);
             SendTabletMetricsTime = ctx.Now();
         } else {
             SendTabletMetricsInProgress = false;
@@ -618,7 +963,7 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
             TDuration schedulePeriod = LastSendTabletMetricsDuration * 2 + TABLET_METRICS_BATCH_INTERVAL;
             schedulePeriod = Max(schedulePeriod, TABLET_METRICS_BATCH_INTERVAL);
             schedulePeriod = Min(schedulePeriod, TDuration::Seconds(60));
-            ctx.Schedule(schedulePeriod, new TEvPrivate::TEvSendTabletMetrics());
+            ctx.Schedule(schedulePeriod, new TEvPrivate::TEvSendTabletMetrics(++TabletMetricsScheduleGeneration));
             SendTabletMetricsInProgress = true;
         }
     }
@@ -634,22 +979,63 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         }
     }
 
+    // a tablet leaves OnlineTablets: its last reported metrics leave the sums
+    void SubtractFromTabletMetricsSums(const TOnlineTabletEntry& tablet) {
+        TabletsCpuSum -= tablet.AccountedCpu;
+        TabletsMemSum -= tablet.AccountedMem;
+        TabletsNetSum -= tablet.AccountedNet;
+    }
+
     void Handle(TEvLocal::TEvTabletMetricsAck::TPtr& ev, const TActorContext& ctx) {
         TEvLocal::TEvTabletMetricsAck* msg = ev->Get();
+        if (TabletMetricsInFlightCookie == 0 || ev->Sender != BootQueue) {
+            return;
+        }
+        const bool versioned = ev->Cookie != 0;
+        if (versioned ? ev->Cookie != TabletMetricsInFlightCookie : TabletMetricsAckCookiesSupported) {
+            return;
+        }
+        if (versioned && !TabletMetricsAckCookiesSupported) {
+            TabletMetricsAckCookiesSupported = true;
+            LegacyPendingTabletMetrics.clear();
+        }
         auto size = msg->Record.TabletIdSize();
         Y_ABORT_UNLESS(msg->Record.FollowerIdSize() == size);
         for (decltype(size) i = 0; i < size; ++i) {
             TTabletId tabletId(msg->Record.GetTabletId(i), msg->Record.GetFollowerId(i));
+            bool clear = false;
+            if (!versioned) {
+                auto legacy = LegacyPendingTabletMetrics.find(tabletId);
+                if (legacy == LegacyPendingTabletMetrics.end()) {
+                    continue;
+                }
+                clear = --legacy->second == 0;
+                if (clear) {
+                    LegacyPendingTabletMetrics.erase(legacy);
+                }
+            }
             auto uit = UpdatedTabletMetrics.find(tabletId);
-            if (uit != UpdatedTabletMetrics.end() && --uit->second == 0) {
+            if (uit == UpdatedTabletMetrics.end() || !uit->second.InFlight) {
+                continue;
+            }
+            auto& state = uit->second;
+            state.InFlight = false;
+            if (versioned) {
+                clear = !state.UpdatedAfterSend;
+            }
+            if (clear) {
                 UpdatedTabletMetrics.erase(uit);
                 auto it = OnlineTablets.find(tabletId);
                 if (it != OnlineTablets.end()) {
-                    TOnlineTabletEntry& tablet = it->second;
-                    tablet.ResourceValues.Clear();
+                    it->second.ResourceValues.Clear();
                 }
             }
         }
+        // A partial/empty ACK leaves unacknowledged snapshots pending for retry.
+        for (auto& [_, state] : UpdatedTabletMetrics) {
+            state.InFlight = false;
+        }
+        TabletMetricsInFlightCookie = 0;
         LastSendTabletMetricsDuration = ctx.Now() - SendTabletMetricsTime;
         SendTabletMetricsInProgress = false;
         if (!UpdatedTabletMetrics.empty()) {
@@ -661,13 +1047,135 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         static constexpr auto REQUIRED_FIELDS = std::to_array<i32>({
             NKikimrWhiteboard::TSystemStateInfo::kNumberOfCpusFieldNumber,
             NKikimrWhiteboard::TSystemStateInfo::kPoolStatsFieldNumber,
+            NKikimrWhiteboard::TSystemStateInfo::kCoresUsedFieldNumber,
+            NKikimrWhiteboard::TSystemStateInfo::kCoresTotalFieldNumber,
             NKikimrWhiteboard::TSystemStateInfo::kMemoryUsedInAllocFieldNumber,
             NKikimrWhiteboard::TSystemStateInfo::kMemoryLimitFieldNumber,
+            NKikimrWhiteboard::TSystemStateInfo::kSharedCacheStatsFieldNumber,
         });
         auto req = std::make_unique<NNodeWhiteboard::TEvWhiteboard::TEvSystemStateRequest>();
         req->Record.MutableFieldsRequired()->Assign(REQUIRED_FIELDS.begin(), REQUIRED_FIELDS.end());
         Send(NNodeWhiteboard::MakeNodeWhiteboardServiceId(SelfId().NodeId()), req.release());
+        if (HiveSettings.GetTrackResourceBrokerUsage()) {
+            Send(NResourceBroker::MakeResourceBrokerID(), new NResourceBroker::TEvResourceBroker::TEvQueueUsageRequest());
+        }
         Schedule(UPDATE_SYSTEM_USAGE_INTERVAL, new TEvPrivate::TEvUpdateSystemUsage());
+    }
+
+    // Queues the usage of a resource broker queue by an online tablet to be sent to Hive
+    bool ReportQueueUsage(const TTabletId& tabletId, const TString& name, const TQueueUsageValue& value) {
+        auto it = OnlineTablets.find(tabletId);
+        if (it == OnlineTablets.end()) {
+            return false;
+        }
+        SetNamedResource(it->second.ResourceValues, name, value.Value, value.Transferable);
+        // same bookkeeping as for TEvTabletMetrics
+        if (!TabletMetricsAckCookiesSupported) {
+            auto [legacy, inserted] = LegacyPendingTabletMetrics.emplace(tabletId, 1);
+            if (!inserted) {
+                legacy->second = 2;
+            }
+        }
+        auto uit = UpdatedTabletMetrics.find(tabletId);
+        if (uit == UpdatedTabletMetrics.end()) {
+            UpdatedTabletMetrics.emplace(tabletId, TUpdatedTabletMetrics{});
+        } else if (uit->second.InFlight) {
+            uit->second.UpdatedAfterSend = true;
+        }
+        return true;
+    }
+
+    // While the tracking is disabled, the zeros it left are resent on every connect (instead of the periodic
+    // resend): Hive acks metrics before it persists named resources (TTxProcessTabletMetrics), so a zero acked
+    // just before a Hive restart may be lost, and nothing else would ever repair it.
+    void ResendQueueUsageZeros() {
+        std::erase_if(ReportedQueueUsage, [&](const auto& item) { return !OnlineTablets.contains(item.first); });
+        for (const auto& [tabletId, reported] : ReportedQueueUsage) {
+            for (const auto& [name, value] : reported) {
+                ReportQueueUsage(tabletId, name, value);
+            }
+        }
+    }
+
+    void Handle(NResourceBroker::TEvResourceBroker::TEvQueueUsageResponse::TPtr& ev, const TActorContext& ctx) {
+        if (!HiveSettings.GetTrackResourceBrokerUsage()) {
+            return; // requested before the tracking was disabled
+        }
+        const auto& queues = ev->Get()->Queues;
+
+        TMap<TString, ui64> queueLimits;
+        std::unordered_map<TTabletId, THashMap<TString, TQueueUsageValue>> currentUsage;
+        for (const auto& queue : queues) {
+            TString name = NResourceBroker::MakeQueueResourceName(queue.Name);
+            if (queue.Limit != Max<ui64>()) {
+                queueLimits[name] = queue.Limit;
+            }
+            for (const auto& tablet : queue.Tablets) {
+                TTabletId tabletId(tablet.TabletId, tablet.FollowerId);
+                if (!OnlineTablets.contains(tabletId)) {
+                    continue; // will be reported once the tablet is online
+                }
+                currentUsage[tabletId][name] = TQueueUsageValue{
+                    .Value = tablet.Waiting + tablet.Running,
+                    .Transferable = tablet.Running == 0, // a move would restart running tasks
+                };
+            }
+        }
+
+        if (queueLimits != QueueLimits) {
+            QueueLimits = std::move(queueLimits);
+            YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar: resource broker queue limits changed");
+            if (Connected) {
+                SendStatusOk(ctx);
+            }
+        }
+
+        bool changed = false;
+        auto reportChange = [&](const TTabletId& tabletId, const TString& name, const TQueueUsageValue& value) {
+            changed |= ReportQueueUsage(tabletId, name, value);
+        };
+
+        // Tablets which went offline are forgotten, see also the (re)start of a tablet
+        std::erase_if(ReportedQueueUsage, [&](const auto& item) { return !OnlineTablets.contains(item.first); });
+
+        // Usage which disappeared becomes zero, but the name stays for the resend
+        for (auto& [tabletId, reported] : ReportedQueueUsage) {
+            auto current = currentUsage.find(tabletId);
+            for (auto& [name, value] : reported) {
+                if (current == currentUsage.end() || !current->second.contains(name)) {
+                    if (value != TQueueUsageValue{}) {
+                        value = TQueueUsageValue{};
+                        reportChange(tabletId, name, value);
+                    }
+                }
+            }
+        }
+
+        // New and changed usage
+        for (auto& [tabletId, usage] : currentUsage) {
+            auto& reported = ReportedQueueUsage[tabletId];
+            for (auto& [name, value] : usage) {
+                auto& prev = reported[name];
+                if (prev != value) {
+                    prev = value;
+                    reportChange(tabletId, name, value);
+                }
+            }
+        }
+
+        // Periodic resend of everything, including zeros
+        if (Connected && ctx.Now() - LastQueueUsageResend >= QUEUE_USAGE_RESEND_INTERVAL) {
+            LastQueueUsageResend = ctx.Now();
+            for (const auto& [tabletId, reported] : ReportedQueueUsage) {
+                for (const auto& [name, value] : reported) {
+                    reportChange(tabletId, name, value);
+                }
+            }
+        }
+
+        if (changed && Connected) {
+            ScheduleSendTabletMetrics(ctx);
+        }
     }
 
     void Handle(NNodeWhiteboard::TEvWhiteboard::TEvSystemStateResponse::TPtr& ev, const TActorContext& ctx) {
@@ -675,12 +1183,22 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         if (!record.GetSystemStateInfo().empty()) {
             const NKikimrWhiteboard::TSystemStateInfo& info = record.GetSystemStateInfo(0);
 
-            if (info.HasNumberOfCpus()) {
-                double cpuUsageSum = 0;
-                for (const auto& poolInfo : info.poolstats()) {
-                    cpuUsageSum += poolInfo.usage() * poolInfo.limit();
+            // NumberOfCpus is the whole machine when no cgroup CPU quota is visible, while the actor system may be
+            // configured for fewer cores (CoresTotal). The threads may also outnumber the CPUs, so take the lesser.
+            ui32 availableCores = info.GetNumberOfCpus();
+            if (info.GetCoresTotal() != 0 && (availableCores == 0 || info.GetCoresTotal() < availableCores)) {
+                availableCores = info.GetCoresTotal();
+            }
+            if (availableCores != 0) {
+                double coresUsed = 0;
+                if (info.HasCoresUsed()) {
+                    coresUsed = info.GetCoresUsed();
+                } else {
+                    for (const auto& poolInfo : info.poolstats()) {
+                        coresUsed += poolInfo.usage() * poolInfo.limit();
+                    }
                 }
-                CpuUsage = cpuUsageSum / info.GetNumberOfCpus();
+                CpuUsage = coresUsed / availableCores;
             }
 
             if (static_cast<ui32>(info.PoolStatsSize()) > AppData()->UserPoolId) {
@@ -692,6 +1210,10 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
             // Note: we use allocated memory because MemoryUsed(AnonRSS) has lag
             if (info.HasMemoryUsedInAlloc()) {
                 MemUsage = info.GetMemoryUsedInAlloc();
+                if (HiveSettings.GetExcludeSharedCacheFromNodeMemoryUsage()) {
+                    const ui64 sharedCache = info.GetSharedCacheStats().GetUsedBytes();
+                    MemUsage -= std::min(MemUsage, sharedCache);
+                }
             }
 
             double usage = 0;
@@ -699,7 +1221,7 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
             if (info.HasMemoryLimit()) {
                 if (MemLimit != info.GetMemoryLimit()) {
                     MemLimit = info.GetMemoryLimit();
-                    LOG_DEBUG_S(ctx, NKikimrServices::LOCAL, "TLocalNodeRegistrar MemoryLimit changed");
+                    YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar: memory limit changed");
                     if (Connected) {
                         SendStatusOk(ctx);
                     }
@@ -725,8 +1247,8 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         auto &info = ev->Get()->TenantInfo;
         ResourceLimit = info.ResourceLimit;
 
-        LOG_DEBUG_S(ctx, NKikimrServices::LOCAL, "Updated resoure limit: "
-                    << ResourceLimit.ShortDebugString());
+        YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar: updated resource limit",
+            {"resourceLimit", ResourceLimit.ShortDebugString()});
 
         UpdateCacheQuota();
 
@@ -737,16 +1259,20 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         auto inbootIt = InbootTablets.find(tabletId);
         if (inbootIt == InbootTablets.end())
             return;
-        LOG_DEBUG_S(ctx, NKikimrServices::LOCAL, "TLocalNodeRegistrar: tablet "
-                    << tabletId
-                    << " marked as running at generation "
-                    << generation);
+        YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar: tablet marked as running",
+            {"tabletId", tabletId},
+            {"generation", generation});
         NTabletPipe::SendData(ctx, HivePipeClient, new TEvLocal::TEvTabletStatus(TEvLocal::TEvTabletStatus::StatusOk, tabletId, generation));
         if (inbootIt->second.IsPromoting) {
             FinishPromotion(tabletId, inbootIt->second);
         }
-        OnlineTablets.emplace(tabletId, inbootIt->second);
-        InbootTablets.erase(inbootIt);
+        auto [onlineIt, inserted] = OnlineTablets.emplace(tabletId, inbootIt->second);
+        if (inserted) {
+            OnlineTabletsByActor[onlineIt->second.Tablet] = tabletId;
+        }
+        EraseTablet(InbootTablets, InbootTabletsByActor, inbootIt);
+        // Hive only has estimates for a (re)started tablet until it is reported, so everything has to be reported again
+        ReportedQueueUsage.erase(tabletId);
     }
 
     void Handle(TEvTablet::TEvRestored::TPtr &ev, const TActorContext&) {
@@ -762,40 +1288,83 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         TEvTablet::TEvReady *msg = ev->Get();
 
         const auto tabletId = msg->TabletID;
-        LOG_DEBUG_S(ctx, NKikimrServices::LOCAL, "TLocalNodeRegistrar: Handle TEvTablet::TEvReady tablet "
-                    << tabletId
-                    << " generation "
-                    << msg->Generation);
-        auto inbootIt = std::find_if(InbootTablets.begin(), InbootTablets.end(), [&](const auto& pr) -> bool {
-            return pr.second.Tablet == ev->Sender;
-        });
+        YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar::Handle TEvTablet::TEvReady: tablet ready",
+            {"tabletId", tabletId},
+            {"generation", msg->Generation});
+        auto inbootIt = FindTabletByActor(InbootTablets, InbootTabletsByActor, ev->Sender);
         if (inbootIt == InbootTablets.end())
             return;
         TTabletEntry &entry = inbootIt->second;
         if (msg->Generation < entry.Generation) {
-            LOG_WARN_S(ctx, NKikimrServices::LOCAL, "TLocalNodeRegistrar: Handle TEvTablet::TEvReady tablet "
-                       << tabletId
-                       << " ready with generation "
-                       << msg->Generation
-                       << " but we are waiting for generation "
-                       << entry.Generation
-                       << " - ignored");
+            YDB_LOG_WARN_CTX(ctx, "TLocalNodeRegistrar::Handle TEvTablet::TEvReady: unexpected generation, ignored",
+                {"tabletId", tabletId},
+                {"generation", msg->Generation},
+                {"expectedGeneration", entry.Generation});
             return;
         }
         MarkRunningTablet(inbootIt->first, msg->Generation, ctx);
     }
 
     void Handle(TEvTablet::TEvCutTabletHistory::TPtr &ev, const TActorContext &ctx) {
-        if (Connected) // must be 'connected' check
+        const auto& record = ev->Get()->Record;
+        const ui64 tabletId = record.GetTabletID();
+        const ui32 channel = record.GetChannel();
+        const ui32 fromGen = record.GetFromGeneration();
+        auto& entries = RetainedCutHistory[tabletId];
+        auto* existing = FindIfPtr(entries, [&](const TCutHistoryEvent& e) {
+            return e->Record.GetChannel() == channel && e->Record.GetFromGeneration() == fromGen;
+        });
+        if (Connected) {
+            // Keep a copy for future reconnects; the original goes to Hive now.
+            auto copy = std::make_unique<TEvTablet::TEvCutTabletHistory>(record);
+            if (existing) {
+                *existing = std::move(copy);
+            } else if (entries.size() < MaxRetainedCutHistoryPerTablet) {
+                entries.push_back(std::move(copy));
+            } else {
+                // The per-tablet buffer is capped because the tuple space is sender-controlled.
+                // On overflow the copy is not retained; the cut reaches Hive this time but will
+                // not be replayed on reconnect, so it must be re-derived after tablet restart.
+                YDB_LOG_WARN_CTX(ctx, "TLocalNodeRegistrar: retained cut-history overflow, dropping",
+                    {"tabletId", tabletId},
+                    {"channel", channel},
+                    {"fromGeneration", fromGen});
+            }
             NTabletPipe::SendData(ctx, HivePipeClient, ev.Get()->Release().Release());
+        } else {
+            // Not connected: move the event directly into the store (zero copy).
+            auto owned = TCutHistoryEvent(ev.Get()->Release().Release());
+            if (existing) {
+                *existing = std::move(owned);
+            } else if (entries.size() < MaxRetainedCutHistoryPerTablet) {
+                entries.push_back(std::move(owned));
+            } else {
+                // The per-tablet buffer is capped because the tuple space is sender-controlled.
+                // On overflow the request is dropped with a warning; the cut for this
+                // (channel, fromGeneration) entry is delivered to Hive only after the tablet
+                // restarts and re-derives it.
+                YDB_LOG_WARN_CTX(ctx, "TLocalNodeRegistrar: retained cut-history overflow, dropping",
+                    {"tabletId", tabletId},
+                    {"channel", channel},
+                    {"fromGeneration", fromGen});
+            }
+        }
     }
 
     void Handle(TEvTablet::TEvTabletDead::TPtr &ev, const TActorContext &ctx) {
         TEvTablet::TEvTabletDead *msg = ev->Get();
         const auto tabletId = msg->TabletID;
         const ui32 generation = msg->Generation;
-        LOG_DEBUG_S(ctx, NKikimrServices::LOCAL, "TLocalNodeRegistrar: Handle TEvTablet::TEvTabletDead tabletId:"
-                    << tabletId << " generation:" << generation << " reason:" << (ui32)msg->Reason);
+        // a poison pill is a requested stop and a demotion happens when a new instance takes over (e.g. on a tablet move),
+        // any other reason is a failure worth seeing in the node's log
+        const bool regularDeath = msg->Reason == TEvTablet::TEvTabletDead::ReasonPill
+            || msg->Reason == TEvTablet::TEvTabletDead::ReasonDemotedByStateStorage
+            || msg->Reason == TEvTablet::TEvTabletDead::ReasonDemotedByBlobStorage;
+        YDB_LOG_CTX(ctx, regularDeath ? PRI_DEBUG : PRI_NOTICE, "Tablet is dead",
+            {"nodeId", ctx.SelfID.NodeId()},
+            {"tabletId", tabletId},
+            {"generation", generation},
+            {"reason", msg->Reason});
 
         switch (msg->Reason) {
         case TEvTablet::TEvTabletDead::ReasonBootLocked:
@@ -840,9 +1409,7 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         }
 
         // known tablets should be in online-tablets or in inboot-tablets (with correct generation).
-        auto onlineIt = std::find_if(OnlineTablets.begin(), OnlineTablets.end(), [&](const auto& pr) -> bool {
-            return pr.second.Tablet == ev->Sender;
-        });
+        auto onlineIt = FindTabletByActor(OnlineTablets, OnlineTabletsByActor, ev->Sender);
         if (onlineIt != OnlineTablets.end()) { // from online list
             MarkDeadTablet(onlineIt->first, generation, TEvLocal::TEvTabletStatus::StatusFailed, msg->Reason, ctx);
             if (onlineIt->second.IsPromoting) {
@@ -850,20 +1417,26 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
                 auto inbootIt = InbootTablets.find(leader);
                 if (inbootIt != InbootTablets.end()) {
                     MarkDeadTablet(leader, inbootIt->second.Generation, TEvLocal::TEvTabletStatus::StatusFailed, msg->Reason, ctx);
+                    EraseTablet(InbootTablets, InbootTabletsByActor, inbootIt);
                 }
-                InbootTablets.erase(inbootIt);
             }
-            OnlineTablets.erase(onlineIt);
+            if (onlineIt->first.second == 0) { // leader
+                RetainedCutHistory.erase(onlineIt->first.first);
+            }
+            UpdatedTabletMetrics.erase(onlineIt->first);
+            SubtractFromTabletMetricsSums(onlineIt->second);
+            EraseTablet(OnlineTablets, OnlineTabletsByActor, onlineIt);
             UpdateEstimate();
             return;
         }
 
-        auto inbootIt = std::find_if(InbootTablets.begin(), InbootTablets.end(), [&](const auto& pr) -> bool {
-            return pr.second.Tablet == ev->Sender;
-        });
+        auto inbootIt = FindTabletByActor(InbootTablets, InbootTabletsByActor, ev->Sender);
         if (inbootIt != InbootTablets.end() && inbootIt->second.Generation <= generation) {
             MarkDeadTablet(inbootIt->first, generation, TEvLocal::TEvTabletStatus::StatusBootFailed, msg->Reason, ctx);
-            InbootTablets.erase(inbootIt);
+            if (inbootIt->first.second == 0) { // leader
+                RetainedCutHistory.erase(inbootIt->first.first);
+            }
+            EraseTablet(InbootTablets, InbootTabletsByActor, inbootIt);
             return;
         }
 
@@ -871,12 +1444,13 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
     }
 
     void HandlePoison(const TActorContext &ctx) {
-        LOG_DEBUG(ctx, NKikimrServices::LOCAL, "TLocalNodeRegistrar: HandlePoison");
+        YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar::HandlePoison");
         Die(ctx);
     }
 
     void HandleDrainNodeResult(TEvHive::TEvDrainNodeResult::TPtr &ev, const TActorContext &ctx) {
-        LOG_NOTICE_S(ctx, NKikimrServices::LOCAL, "Drain node result received. Online tablets: " << OnlineTablets.size());
+        YDB_LOG_NOTICE_CTX(ctx, "TLocalNodeRegistrar: drain node result received",
+            {"onlineTabletCount", OnlineTablets.size()});
         Y_ABORT_UNLESS(SentDrainNode);
         Y_UNUSED(ev);
         UpdateEstimate();
@@ -895,7 +1469,8 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
     }
 
     void HandleDrainTimeout(TEvPrivate::TEvLocalDrainTimeout::TPtr &ev, const TActorContext& ctx) {
-        LOG_NOTICE_S(ctx, NKikimrServices::LOCAL, "Drain node result received: timeout. Online tablets: " << OnlineTablets.size());
+        YDB_LOG_NOTICE_CTX(ctx, "TLocalNodeRegistrar: drain node result timed out",
+            {"onlineTabletCount", OnlineTablets.size()});
         Y_ABORT_UNLESS(SentDrainNode);
         Y_UNUSED(ev);
         UpdateEstimate();
@@ -906,12 +1481,14 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
     }
 
     void SendDrain(const TActorContext &ctx) {
-        LOG_NOTICE_S(ctx, NKikimrServices::LOCAL, "Send drain node to hive: " << HiveId << ". Online tablets: " << OnlineTablets.size());
+        YDB_LOG_NOTICE_CTX(ctx, "TLocalNodeRegistrar: send drain node request",
+            {"hiveId", HiveId},
+            {"onlineTabletCount", OnlineTablets.size()});
         SentDrainNode = true;
         LastDrainRequest->OnSend();
         UpdateEstimate();
         NTabletPipe::SendData(ctx, HivePipeClient, new TEvHive::TEvDrainNode(SelfId().NodeId()));
-        ctx.Schedule(DRAIN_NODE_TIMEOUT, new TEvPrivate::TEvLocalDrainTimeout());
+        ctx.Schedule(Config->DrainNodeTimeout, new TEvPrivate::TEvLocalDrainTimeout());
     }
 
     void HandleDrain(TEvLocal::TEvLocalDrainNode::TPtr &ev, const TActorContext &ctx) {
@@ -981,28 +1558,29 @@ public:
         TxCacheQuota = new TSharedQuota(Counters->GetCounter("UsedTxDataCache"),
                                         Counters->GetCounter("TxDataCacheSize"));
 
-        CounterStartAttempts = Counters->GetCounter("Local_StartAttempts", true);
-        CounterFollowerAttempts = Counters->GetCounter("Local_FollowerAttempts", true);
-        CounterRestored = Counters->GetCounter("Local_Restored", true);
-        CounterCancelLocked = Counters->GetCounter("Local_CancelLocked", true);
-        CounterCancelSSTimeout = Counters->GetCounter("Local_CancelSSTimeout", true);
-        CounterCancelRace = Counters->GetCounter("Local_CancelRace", true);
-        CounterCancelBootBSError = Counters->GetCounter("Local_CancelBootBSError", true);
-        CounterCancelOutdated = Counters->GetCounter("Local_CancelOutdated", true);
-        CounterCancelBootSSError = Counters->GetCounter("Local_CancelBootSSError", true);
-        CounterCancelPoisonPill = Counters->GetCounter("Local_CancelPoisonPill", true);
-        CounterCancelDemotedBySS = Counters->GetCounter("Local_CancelDemotedBySS", true);
-        CounterCancelBSError = Counters->GetCounter("Local_CancelBSError", true);
-        CounterCancelInconsistentCommit = Counters->GetCounter("Local_CancelInconsistentCommit", true);
-        CounterCancelIsolated = Counters->GetCounter("Local_CancelIsolated", true);
-        CounterCancelDemotedByBS = Counters->GetCounter("Local_CancelDemotedByBS", true);
-        CounterCancelUnknownReason = Counters->GetCounter("Local_CancelUnknownReason", true);
+        LocalNodeCounters = Counters->GetSubgroup("node_id", ToString(Owner.NodeId()));
+        CounterStartAttempts = LocalNodeCounters->GetCounter("Local_StartAttempts", true);
+        CounterFollowerAttempts = LocalNodeCounters->GetCounter("Local_FollowerAttempts", true);
+        CounterRestored = LocalNodeCounters->GetCounter("Local_Restored", true);
+        CounterCancelLocked = LocalNodeCounters->GetCounter("Local_CancelLocked", true);
+        CounterCancelSSTimeout = LocalNodeCounters->GetCounter("Local_CancelSSTimeout", true);
+        CounterCancelRace = LocalNodeCounters->GetCounter("Local_CancelRace", true);
+        CounterCancelBootBSError = LocalNodeCounters->GetCounter("Local_CancelBootBSError", true);
+        CounterCancelOutdated = LocalNodeCounters->GetCounter("Local_CancelOutdated", true);
+        CounterCancelBootSSError = LocalNodeCounters->GetCounter("Local_CancelBootSSError", true);
+        CounterCancelPoisonPill = LocalNodeCounters->GetCounter("Local_CancelPoisonPill", true);
+        CounterCancelDemotedBySS = LocalNodeCounters->GetCounter("Local_CancelDemotedBySS", true);
+        CounterCancelBSError = LocalNodeCounters->GetCounter("Local_CancelBSError", true);
+        CounterCancelInconsistentCommit = LocalNodeCounters->GetCounter("Local_CancelInconsistentCommit", true);
+        CounterCancelIsolated = LocalNodeCounters->GetCounter("Local_CancelIsolated", true);
+        CounterCancelDemotedByBS = LocalNodeCounters->GetCounter("Local_CancelDemotedByBS", true);
+        CounterCancelUnknownReason = LocalNodeCounters->GetCounter("Local_CancelUnknownReason", true);
 
         UpdateCacheQuota();
     }
 
     void Bootstrap(const TActorContext &ctx) {
-        LOG_DEBUG(ctx, NKikimrServices::LOCAL, "TLocalNodeRegistrar::Bootstrap");
+        YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar::Bootstrap");
         StartTime = ctx.Now();
         const TActorId wardenId = MakeBlobStorageNodeWardenID(SelfId().NodeId());
         if (IsBridgeMode(ctx)) {
@@ -1038,10 +1616,12 @@ public:
             HFunc(TEvLocal::TEvLocalDrainNode, HandleDrain);
             HFunc(TEvHive::TEvDrainNodeResult, HandleDrainNodeResult);
             HFunc(NNodeWhiteboard::TEvWhiteboard::TEvSystemStateResponse, Handle);
+            HFunc(NResourceBroker::TEvResourceBroker::TEvQueueUsageResponse, Handle);
             CFunc(TEvents::TSystem::PoisonPill, HandlePoison);
             default:
-                LOG_DEBUG(*TlsActivationContext, NKikimrServices::LOCAL, "TLocalNodeRegistrar: Unhandled in StateWork type: %" PRIx32
-                    " event: %s", ev->GetTypeRewrite(), ev->ToString().data());
+                YDB_LOG_DEBUG_CTX(*TlsActivationContext, "TLocalNodeRegistrar: Unhandled in StateWork",
+                    {"type", ev->GetTypeRewrite()},
+                    {"event", ev->ToString().data()});
                 break;
         }
     }
@@ -1110,9 +1690,10 @@ class TDomainLocal : public TActorBootstrapped<TDomainLocal> {
 
     void SendResolveRequest(const TRegistrationInfo &info, const TActorContext &ctx)
     {
-        LOG_DEBUG_S(ctx, NKikimrServices::LOCAL,
-                    LogPrefix << "Send resolve request for " << info.TenantName
-                    << " to schemeshard " << SchemeRoot);
+        YDB_LOG_DEBUG_CTX(ctx, "TDomainLocal::SendResolveRequest: send resolve request to schemeshard",
+            {"logPrefix", LogPrefix},
+            {"tenantName", info.TenantName},
+            {"schemeRoot", SchemeRoot});
 
         auto request = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeScheme>(info.TenantName);
         NTabletPipe::SendData(ctx.SelfID, SchemeShardPipe, request.Release());
@@ -1192,10 +1773,11 @@ class TDomainLocal : public TActorBootstrapped<TDomainLocal> {
         for (auto id : HiveIds) {
             RegisterLocalNode(info.TenantName, info.ResourceLimit, id, {domainKey}, ctx);
 
-            LOG_DEBUG_S(ctx, NKikimrServices::LOCAL,
-                        LogPrefix << "Binding to hive " << id <<
-                        " at domain " << info.DomainName <<
-                        " (allocated resources: " << info.ResourceLimit.ShortDebugString() << ")");
+            YDB_LOG_DEBUG_CTX(ctx, "TDomainLocal::RegisterAsDomain: binding tenant to hive",
+                {"logPrefix", LogPrefix},
+                {"hiveId", id},
+                {"domainName", info.DomainName},
+                {"resourceLimit", info.ResourceLimit.ShortDebugString()});
         }
     }
 
@@ -1215,27 +1797,31 @@ class TDomainLocal : public TActorBootstrapped<TDomainLocal> {
         const TActorId whiteboardServiceId(NNodeWhiteboard::MakeNodeWhiteboardServiceId(SelfId().NodeId()));
         Send(whiteboardServiceId, new NNodeWhiteboard::TEvWhiteboard::TEvSystemStateSetTenant(task.Info.TenantName));
         for (TTabletId hId : hiveIds) {
-            LOG_DEBUG_S(ctx, NKikimrServices::LOCAL,
-                        LogPrefix << "Binding tenant " << task.Info.TenantName
-                        << " to hive " << hId
-                        << " (allocated resources: " << task.Info.ResourceLimit.ShortDebugString() << ")");
+            YDB_LOG_DEBUG_CTX(ctx, "TDomainLocal::RegisterAsSubDomain: binding tenant to hive",
+                {"logPrefix", LogPrefix},
+                {"tenantName", task.Info.TenantName},
+                {"hiveId", hId},
+                {"resourceLimit", task.Info.ResourceLimit.ShortDebugString()});
             RegisterLocalNode(task.Info.TenantName, task.Info.ResourceLimit, hId, {domainKey}, ctx);
         }
     }
 
     void HandlePoison(const TActorContext &ctx)
     {
-        LOG_DEBUG_S(ctx, NKikimrServices::LOCAL, LogPrefix << "HandlePoison");
+        YDB_LOG_DEBUG_CTX(ctx, "TDomainLocal::HandlePoison",
+            {"logPrefix", LogPrefix});
 
         for (auto &pr : RunningTenants) {
             for (auto aid : pr.second.Locals) {
-                LOG_DEBUG_S(ctx, NKikimrServices::LOCAL,
-                            LogPrefix << "Send poison pill to local of " << pr.second.Info.TenantName);
+                YDB_LOG_DEBUG_CTX(ctx, "TDomainLocal: send poison pill to tenant local",
+                    {"logPrefix", LogPrefix},
+                    {"tenantName", pr.second.Info.TenantName});
                 ctx.Send(aid, new TEvents::TEvPoisonPill);
             }
             if (pr.second.Subscriber) {
-                LOG_DEBUG_S(ctx, NKikimrServices::LOCAL,
-                            LogPrefix << "Send poison pill to scheme subscriber of " << pr.second.Info.TenantName);
+                YDB_LOG_DEBUG_CTX(ctx, "TDomainLocal: send poison pill to scheme subscriber",
+                    {"logPrefix", LogPrefix},
+                    {"tenantName", pr.second.Info.TenantName});
                 ctx.Send(pr.second.Subscriber, new TEvents::TEvPoisonPill);
                 pr.second.Subscriber = TActorId();
             }
@@ -1251,9 +1837,10 @@ class TDomainLocal : public TActorBootstrapped<TDomainLocal> {
     {
         TEvTabletPipe::TEvClientConnected *msg = ev->Get();
 
-        LOG_DEBUG_S(ctx, NKikimrServices::LOCAL,
-                    LogPrefix << "TDomainLocal::TEvClientConnected for " << Domain
-                    << " shard " << msg->TabletId);
+        YDB_LOG_DEBUG_CTX(ctx, "TDomainLocal::Handle TEvTabletPipe::TEvClientConnected for shard",
+            {"logPrefix", LogPrefix},
+            {"domain", Domain},
+            {"tabletId", msg->TabletId});
 
         if (msg->Status != NKikimrProto::EReplyStatus::OK) {
             OpenPipe(ctx);
@@ -1268,8 +1855,9 @@ class TDomainLocal : public TActorBootstrapped<TDomainLocal> {
     {
         TEvTabletPipe::TEvClientDestroyed *msg = ev->Get();
 
-        LOG_DEBUG_S(ctx, NKikimrServices::LOCAL,
-                    LogPrefix << "TEvTabletPipe::TEvClientDestroyed from tablet " << msg->TabletId);
+        YDB_LOG_DEBUG_CTX(ctx, "TDomainLocal::Handle TEvTabletPipe::TEvClientDestroyed from tablet",
+            {"logPrefix", LogPrefix},
+            {"tabletId", msg->TabletId});
 
         OpenPipe(ctx);
     }
@@ -1278,13 +1866,15 @@ class TDomainLocal : public TActorBootstrapped<TDomainLocal> {
     {
         const NKikimrScheme::TEvDescribeSchemeResult &rec = ev->Get()->GetRecord();
 
-        LOG_DEBUG_S(ctx, NKikimrServices::LOCAL,
-                    LogPrefix << "HandleResolve from schemeshard " << SchemeRoot
-                    << ": " << rec.ShortDebugString());
+        YDB_LOG_DEBUG_CTX(ctx, "TDomainLocal::HandleResolve: received response from schemeshard",
+            {"logPrefix", LogPrefix},
+            {"schemeRoot", SchemeRoot},
+            {"schemeResult", rec.ShortDebugString()});
 
         if (!ResolveTasks.contains(rec.GetPath())) {
-            LOG_DEBUG_S(ctx, NKikimrServices::LOCAL,
-                        LogPrefix << "Missing task for " << rec.GetPath());
+            YDB_LOG_DEBUG_CTX(ctx, "TDomainLocal::HandleResolve: missing resolve task for path",
+                {"logPrefix", LogPrefix},
+                {"path", rec.GetPath()});
             return;
         }
 
@@ -1292,11 +1882,11 @@ class TDomainLocal : public TActorBootstrapped<TDomainLocal> {
 
         using EDescStatus = NKikimrScheme::EStatus;
         if (rec.GetStatus() != EDescStatus::StatusSuccess) {
-            LOG_ERROR_S(ctx, NKikimrServices::LOCAL,
-                        LogPrefix << " Receive TEvDescribeSchemeResult with bad status "
-                        << NKikimrScheme::EStatus_Name(rec.GetStatus()) <<
-                        " reason is <" << rec.GetReason() << ">" <<
-                        " while resolving subdomain " << task.Info.DomainName);
+            YDB_LOG_ERROR_CTX(ctx, "TDomainLocal::HandleResolve: scheme description failed while resolving subdomain",
+                {"logPrefix", LogPrefix},
+                {"schemeStatus", NKikimrScheme::EStatus_Name(rec.GetStatus())},
+                {"reason", rec.GetReason()},
+                {"domainName", task.Info.DomainName});
 
             SendStatus(rec.GetPath(), TEvLocal::TEvTenantStatus::UNKNOWN_TENANT,
                        rec.GetReason(), task.Senders, ctx);
@@ -1308,10 +1898,10 @@ class TDomainLocal : public TActorBootstrapped<TDomainLocal> {
         Y_ABORT_UNLESS(rec.GetPathDescription().HasSelf());
         if (rec.GetPathDescription().GetSelf().GetPathType() != NKikimrSchemeOp::EPathTypeSubDomain
             && rec.GetPathDescription().GetSelf().GetPathType() != NKikimrSchemeOp::EPathTypeExtSubDomain) {
-            LOG_CRIT_S(ctx, NKikimrServices::LOCAL,
-                       LogPrefix << " Resolve subdomain fail, requested path "
-                       << task.Info.DomainName << " has invalid path type "
-                       << NKikimrSchemeOp::EPathType_Name(rec.GetPathDescription().GetSelf().GetPathType()));
+            YDB_LOG_CRIT_CTX(ctx, "TDomainLocal::HandleResolve: invalid path type while resolving subdomain",
+                {"logPrefix", LogPrefix},
+                {"domainName", task.Info.DomainName},
+                {"pathType", NKikimrSchemeOp::EPathType_Name(rec.GetPathDescription().GetSelf().GetPathType())});
 
             SendStatus(rec.GetPath(), TEvLocal::TEvTenantStatus::UNKNOWN_TENANT,
                        rec.GetPath() + " is not a tenant path", task.Senders, ctx);
@@ -1347,8 +1937,10 @@ class TDomainLocal : public TActorBootstrapped<TDomainLocal> {
             THolder<IActor> subscriber(CreateSchemeBoardSubscriber(SelfId(), path, ESchemeBoardSubscriberDeletionPolicy::Majority));
             tenant.Subscriber = Register(subscriber.Release());
         } else {
-            LOG_WARN_S(ctx, NKikimrServices::LOCAL,
-                       LogPrefix << " Local tenant info not found, requested path " << task.Info.DomainName);
+            YDB_LOG_WARN_CTX(ctx, "TDomainLocal::HandleResolve: local tenant info not found for path",
+                {"logPrefix", LogPrefix},
+                {"domainName", task.Info.DomainName},
+                {"path", rec.GetPath()});
         }
     }
 
@@ -1365,10 +1957,11 @@ class TDomainLocal : public TActorBootstrapped<TDomainLocal> {
                     const auto &domainDesc = ev->Get()->DescribeSchemeResult.GetPathDescription().GetDomainDescription();
                     TVector<TSubDomainKey> servicedDomains = {TSubDomainKey(domainDesc.GetDomainKey())};
 
-                    LOG_DEBUG_S(ctx, NKikimrServices::LOCAL,
-                                LogPrefix << "Binding tenant " << tenant.Info.TenantName
-                                << " to hive " << hiveId
-                                << " (allocated resources: " << tenant.Info.ResourceLimit.ShortDebugString() << ")");
+                    YDB_LOG_DEBUG_CTX(ctx, "TDomainLocal::HandleSchemeBoard: binding tenant to hive",
+                        {"logPrefix", LogPrefix},
+                        {"tenantName", tenant.Info.TenantName},
+                        {"hiveId", hiveId},
+                        {"resourceLimit", tenant.Info.ResourceLimit.ShortDebugString()});
                     RegisterLocalNode(tenant.Info.TenantName, tenant.Info.ResourceLimit, hiveId, servicedDomains, ctx);
                     tenant.HiveIds.emplace(hiveId);
                 }
@@ -1440,7 +2033,8 @@ class TDomainLocal : public TActorBootstrapped<TDomainLocal> {
 
     void HandleDrain(TEvLocal::TEvLocalDrainNode::TPtr &ev, const TActorContext& ctx) {
         for(auto& hiveId: HiveIds) {
-            LOG_NOTICE_S(ctx, NKikimrServices::LOCAL, "Forward drain node to local, hive id: " << hiveId);
+            YDB_LOG_NOTICE_CTX(ctx, "TDomainLocal::HandleDrain: forward drain node request to local registrar",
+                {"hiveId", hiveId});
             ev->Get()->DrainProgress->OnSend();
             TActorId localRegistrarServiceId = MakeLocalRegistrarID(ctx.SelfID.NodeId(), hiveId);
             ctx.Send(localRegistrarServiceId, new TEvLocal::TEvLocalDrainNode(ev->Get()->DrainProgress));
@@ -1452,8 +2046,9 @@ class TDomainLocal : public TActorBootstrapped<TDomainLocal> {
     {
         auto &info = ev->Get()->TenantInfo;
 
-        LOG_DEBUG_S(ctx, NKikimrServices::LOCAL,
-                    LogPrefix << "Alter tenant " << info.TenantName);
+        YDB_LOG_DEBUG_CTX(ctx, "TDomainLocal::HandleTenant: alter tenant",
+            {"logPrefix", LogPrefix},
+            {"tenantName", info.TenantName});
 
         auto it = RunningTenants.find(info.TenantName);
         if (it != RunningTenants.end()) {
@@ -1487,7 +2082,8 @@ public:
 
     void Bootstrap(const TActorContext &ctx)
     {
-        LOG_DEBUG_S(ctx, NKikimrServices::LOCAL, LogPrefix << "Bootstrap");
+        YDB_LOG_DEBUG_CTX(ctx, "TDomainLocal::Bootstrap",
+            {"logPrefix", LogPrefix});
 
         Become(&TThis::StateWork);
     }
@@ -1530,14 +2126,14 @@ public:
     {}
 
     void HandlePoison(const TActorContext &ctx) {
-        LOG_DEBUG(ctx, NKikimrServices::LOCAL, "TLocal: HandlePoison");
+        YDB_LOG_DEBUG_CTX(ctx, "TLocal: HandlePoison");
         for (auto &pr : DomainLocals)
             ctx.Send(pr.second, new TEvents::TEvPoisonPill());
         Die(ctx);
     }
 
     void Bootstrap(const TActorContext &ctx) {
-        LOG_DEBUG(ctx, NKikimrServices::LOCAL, "TLocal::Bootstrap");
+        YDB_LOG_DEBUG_CTX(ctx, "TLocal::Bootstrap");
         Become(&TThis::StateWork);
     }
 
@@ -1546,7 +2142,8 @@ public:
         auto &domainsInfo = *AppData(ctx)->DomainsInfo;
         auto *domain = domainsInfo.GetDomainByName(domainName);
         if (!domain) {
-            LOG_ERROR_S(ctx, NKikimrServices::LOCAL, "Unknown domain " << domainName);
+            YDB_LOG_ERROR_CTX(ctx, "TLocal::ForwardToDomainLocal: unknown domain",
+                {"domainName", domainName});
             return false;
         }
 
@@ -1617,9 +2214,9 @@ public:
             HFunc(TEvLocal::TEvLocalDrainNode, HandleDrain);
 
         default:
-            ALOG_DEBUG(NKikimrServices::LOCAL,
-                        "TLocal: Unhandled in StateResolveSubDomain type: " <<  ev->GetTypeRewrite() <<
-                        " event: " << ev->ToString());
+            YDB_LOG_DEBUG("TLocal: Unhandled in StateResolveSubDomain",
+                {"type", ev->GetTypeRewrite()},
+                {"event", ev->ToString()});
             break;
         }
     }

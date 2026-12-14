@@ -2,8 +2,7 @@
 
 #include <util/generic/scope.h>
 
-namespace NKikimr {
-namespace NMiniKQL {
+namespace NKikimr::NMiniKQL {
 
 namespace {
 
@@ -45,7 +44,7 @@ NUdf::TUnboxedValuePod AppendString(const NUdf::TUnboxedValuePod value, const NU
                 if (str->Size() == valueRef.Size() + offset) {
                     if (str->TryExpandOn(ref.Size())) {
                         std::memcpy(str->Data() + offset + valueRef.Size(), ref.Data(), ref.Size());
-                        return NUdf::TUnboxedValuePod(NYql::NUdf::TStringValue(std::move(str)), newSize, offset);
+                        return NUdf::TUnboxedValuePod(NYql::NUdf::TStringValue(str), newSize, offset);
                     }
                 }
             }
@@ -203,5 +202,4 @@ NUdf::TUnboxedValuePod MakeStringNotFilled(ui32 size, ui32 pad)
     return NUdf::TUnboxedValuePod(NUdf::TStringValue(fullSize), size);
 }
 
-} // namespace NMiniKQL
-} // namespace NKikimr
+} // namespace NKikimr::NMiniKQL

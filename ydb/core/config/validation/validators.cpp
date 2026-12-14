@@ -1,15 +1,23 @@
 #include "validators.h"
 
 #include <ydb/core/base/statestorage.h>
+#include <ydb/core/blobstorage/base/infer_pdisk_slot_count_settings.h>
+#include <ydb/core/blobstorage/base/pdisk_config_validation.h>
 #include <ydb/core/config/protos/marker.pb.h>
+#include <ydb/core/path_aliasing/path_normalizer.h>
 #include <ydb/core/protos/blobstorage.pb.h>
 #include <ydb/core/protos/blobstorage_base.pb.h>
 #include <ydb/core/protos/blobstorage_disk.pb.h>
+#include <ydb/core/protos/feature_flags.pb.h>
 #include <ydb/core/util/pb.h>
 
+#include <library/cpp/logger/priority.h>
 #include <library/cpp/protobuf/json/util.h>
 
+#include <util/generic/algorithm.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/xrange.h>
+#include <util/generic/yexception.h>
 #include <util/string/builder.h>
 
 #include <map>
@@ -55,6 +63,16 @@ bool IsSame(const NKikimrBlobStorage::TVDiskID& lhs, const NKikimrBlobStorage::T
 bool IsSame(const NKikimrBlobStorage::TNodeWardenServiceSet::TVDisk& lhs, const NKikimrBlobStorage::TNodeWardenServiceSet::TVDisk& rhs) {
     return
         IsSame(lhs.GetVDiskID(), rhs.GetVDiskID()) && IsSame(lhs.GetVDiskLocation(), rhs.GetVDiskLocation());
+}
+
+bool ValidatePDiskConfig(const NKikimrBlobStorage::TPDiskConfig& config, const TString& context,
+        std::vector<TString>& msg) {
+    if (auto error = ::NKikimr::ValidatePDiskConfig(config, context)) {
+        msg.push_back(*error);
+        return false;
+    }
+
+    return true;
 }
 
 EValidationResult ValidateStaticGroup(const NKikimrConfig::TAppConfig& current, const NKikimrConfig::TAppConfig& proposed, std::vector<TString>& msg) {
@@ -171,7 +189,61 @@ EValidationResult ValidateStaticGroup(const NKikimrConfig::TAppConfig& current, 
 }
 
 
+template<class TValidate>
+static TString ValidateStateStorageGroups(const NKikimrConfig::TStateStorageConfig& config, TValidate validate) {
+    if (config.HasRing()) {
+        if (TString error = validate(config.GetRing(), "Ring")) {
+            return error;
+        }
+    }
+    for (ui32 i = 0; i < config.RingGroupsSize(); ++i) {
+        if (TString error = validate(config.GetRingGroups(i), TStringBuilder() << "RingGroups[" << i << ']')) {
+            return error;
+        }
+    }
+    return {};
+}
+
+static TString ValidateRingIndexPolicyPlacement(const NKikimrConfig::TStateStorageConfig::TRing& group, const TString& path) {
+    if (AnyOf(group.GetRing(), [](const auto& ring) { return ring.HasUseRingIndexForNodeSelection(); })) {
+        return TStringBuilder() << path << ": UseRingIndexForNodeSelection must be set on the ring group";
+    }
+    return {};
+}
+
+TString ValidateStateStorageConfigSelection(const NKikimrConfig::TStateStorageConfig& config) {
+    return ValidateStateStorageGroups(config, [](const auto& group, const TString& path) -> TString {
+        if (TString error = ValidateRingIndexPolicyPlacement(group, path)) {
+            return error;
+        }
+        const ui32 rings = group.RingSize() ? group.RingSize() : group.NodeSize();
+        if (!group.GetNToSelect() || group.GetNToSelect() > rings) {
+            return TStringBuilder() << path << ".NToSelect# " << group.GetNToSelect()
+                << " must be in [1, " << rings << "] (number of configured rings)";
+        }
+        return {};
+    });
+}
+
 EValidationResult ValidateStateStorageConfig(const NKikimrConfig::TAppConfig& proposed, std::vector<TString>& msg) {
+    const auto& domains = proposed.GetDomainsConfig();
+    for (const auto& config : domains.GetStateStorage()) {
+        if (TString error = ValidateStateStorageConfigSelection(config)) {
+            msg.push_back(TStringBuilder() << "StateStorage " << error);
+            return EValidationResult::Error;
+        }
+    }
+#define VALIDATE_SELECTION(NAME) \
+    if (domains.HasExplicit##NAME##Config()) { \
+        if (TString error = ValidateStateStorageConfigSelection(domains.GetExplicit##NAME##Config())) { \
+            msg.push_back(TStringBuilder() << #NAME << ' ' << error); \
+            return EValidationResult::Error; \
+        } \
+    }
+    VALIDATE_SELECTION(StateStorage)
+    VALIDATE_SELECTION(StateStorageBoard)
+    VALIDATE_SELECTION(SchemeBoard)
+#undef VALIDATE_SELECTION
     if (proposed.HasSelfManagementConfig()) {
         const auto& sm = proposed.GetSelfManagementConfig();
         if (sm.GetEnabled()) {
@@ -181,7 +253,6 @@ EValidationResult ValidateStateStorageConfig(const NKikimrConfig::TAppConfig& pr
     if (!proposed.HasDomainsConfig()) {
         return EValidationResult::Ok;
     }
-    const auto& domains = proposed.GetDomainsConfig();
     bool isExplicit = domains.HasExplicitStateStorageConfig() && domains.HasExplicitStateStorageBoardConfig() && domains.HasExplicitSchemeBoardConfig();
     if (!isExplicit) {
         if (domains.DomainSize() < 1) {
@@ -250,6 +321,61 @@ EValidationResult ValidateDatabaseConfig(const NKikimrConfig::TAppConfig& config
 }
 
 EValidationResult ValidateConfig(const NKikimrConfig::TAppConfig& config, std::vector<TString>& msg) {
+    try {
+        NPathAliasing::TPathNormalizer{config.GetResourcePathPrefixMapping()};
+    } catch (const yexception& e) {
+        msg = {e.what()};
+        return EValidationResult::Error;
+    }
+
+    if (config.GetFeatureFlags().GetSwitchToConfigV2() && config.HasGRpcConfig()
+        && config.GetGRpcConfig().GetStartGRpcProxy()) {
+        const auto& grpcConfig = config.GetGRpcConfig();
+        const auto hasEndpoint = [](const NKikimrConfig::TGRpcConfig& endpoint) {
+            return endpoint.GetPort() || endpoint.GetSslPort();
+        };
+        const auto hasConfigService = [&hasEndpoint](const NKikimrConfig::TGRpcConfig& endpoint) {
+            return hasEndpoint(endpoint)
+                   && (endpoint.GetServices().empty() || IsIn(endpoint.GetServices(), "config")
+                       || IsIn(endpoint.GetServicesEnabled(), "config"))
+                   && !IsIn(endpoint.GetServicesDisabled(), "config");
+        };
+        const bool hasGrpcEndpoint = hasEndpoint(grpcConfig) || AnyOf(grpcConfig.GetExtEndpoints(), hasEndpoint);
+        const bool hasConfigEndpoint = hasConfigService(grpcConfig)
+                                       || AnyOf(grpcConfig.GetExtEndpoints(), hasConfigService);
+        CHECK_ERR(!hasGrpcEndpoint || hasConfigEndpoint,
+                  "FeatureFlags.SwitchToConfigV2 requires the 'config' gRPC service on at least one endpoint; "
+                  "enable it in services/services_enabled and remove it from services_disabled for that endpoint");
+    }
+
+    CHECK_ERR(
+        config.GetNbsConfig().GetConsoleLogLevel() <= LOG_MAX_PRIORITY,
+        TStringBuilder() << "NbsConfig.ConsoleLogLevel: expected 0.."
+                         << static_cast<ui32>(LOG_MAX_PRIORITY) << ", got "
+                         << config.GetNbsConfig().GetConsoleLogLevel());
+
+    if (config.GetNbsConfig().GetNbsFrontendConfig().GetEnabled()) {
+        CHECK_ERR(
+            config.GetNbsConfig().GetEnabled(),
+            "NbsConfig.Enabled: expected true when "
+            "NbsConfig.NbsFrontendConfig.Enabled=true, got false");
+        CHECK_ERR(
+            config.HasGRpcConfig(),
+            "GRpcConfig: required when "
+            "NbsConfig.NbsFrontendConfig.Enabled=true, got missing");
+
+        const auto& grpcConfig = config.GetGRpcConfig();
+        CHECK_ERR(
+            grpcConfig.GetStartGRpcProxy(),
+            "GRpcConfig.StartGRpcProxy: expected true when "
+            "NbsConfig.NbsFrontendConfig.Enabled=true, got false");
+        CHECK_ERR(
+            grpcConfig.GetPort() >= 1 && grpcConfig.GetPort() <= 65535,
+            TStringBuilder()
+                << "GRpcConfig.Port: expected 1..65535 when "
+                   "NbsConfig.NbsFrontendConfig.Enabled=true, got "
+                << grpcConfig.GetPort());
+    }
     if (config.HasAuthConfig()) {
         NKikimr::NConfig::EValidationResult result = NKikimr::NConfig::ValidateAuthConfig(config.GetAuthConfig(), msg);
         if (result == NKikimr::NConfig::EValidationResult::Error) {
@@ -268,6 +394,61 @@ EValidationResult ValidateConfig(const NKikimrConfig::TAppConfig& config, std::v
             return EValidationResult::Error;
         }
     }
+    if (config.HasBlobStorageConfig()) {
+        const auto& blobStorageConfig = config.GetBlobStorageConfig();
+        if (blobStorageConfig.HasInferPDiskSlotCountSettings()) {
+            if (auto error = ValidateInferPDiskSlotCountSettings(
+                    blobStorageConfig.GetInferPDiskSlotCountSettings(),
+                    "BlobStorageConfig.InferPDiskSlotCountSettings")) {
+                msg.push_back(*error);
+                return EValidationResult::Error;
+            }
+        }
+        for (ui32 hostConfigIndex = 0; hostConfigIndex < blobStorageConfig.DefineHostConfigSize(); ++hostConfigIndex) {
+            const auto& hostConfig = blobStorageConfig.GetDefineHostConfig(hostConfigIndex);
+            if (hostConfig.HasDefaultHostPDiskConfig() && !ValidatePDiskConfig(
+                    hostConfig.GetDefaultHostPDiskConfig(),
+                    TStringBuilder() << "BlobStorageConfig.DefineHostConfig[" << hostConfigIndex
+                        << "].DefaultHostPDiskConfig",
+                    msg)) {
+                return EValidationResult::Error;
+            }
+            for (ui32 driveIndex = 0; driveIndex < hostConfig.DriveSize(); ++driveIndex) {
+                const auto& drive = hostConfig.GetDrive(driveIndex);
+                if (drive.HasPDiskConfig() && !ValidatePDiskConfig(
+                        drive.GetPDiskConfig(),
+                        TStringBuilder() << "BlobStorageConfig.DefineHostConfig[" << hostConfigIndex
+                            << "].Drive[" << driveIndex << "].PDiskConfig",
+                        msg)) {
+                    return EValidationResult::Error;
+                }
+            }
+        }
+        if (blobStorageConfig.HasServiceSet()) {
+            const auto& serviceSet = blobStorageConfig.GetServiceSet();
+            for (ui32 pdiskIndex = 0; pdiskIndex < serviceSet.PDisksSize(); ++pdiskIndex) {
+                const auto& pdisk = serviceSet.GetPDisks(pdiskIndex);
+                if (pdisk.HasPDiskConfig() && !ValidatePDiskConfig(
+                        pdisk.GetPDiskConfig(),
+                        TStringBuilder() << "BlobStorageConfig.ServiceSet.PDisks[" << pdiskIndex << "].PDiskConfig",
+                        msg)) {
+                    return EValidationResult::Error;
+                }
+            }
+        }
+    }
+    if (config.HasCompositeConveyorConfig()) {
+        auto result = ValidateCompositeConveyorConfig(config.GetCompositeConveyorConfig(), msg);
+        if (result == EValidationResult::Error) {
+            return result;
+        }
+    }
+    {
+        NKikimr::NConfig::EValidationResult result = NKikimr::NConfig::ValidateClientCertificateAuthorization(config, msg);
+        if (result == NKikimr::NConfig::EValidationResult::Error) {
+            return EValidationResult::Error;
+        }
+    }
     NKikimr::NConfig::EValidationResult result = NKikimr::NConfig::ValidateStateStorageConfig(config, msg);
     if (result == NKikimr::NConfig::EValidationResult::Error) {
         return EValidationResult::Error;
@@ -280,15 +461,102 @@ EValidationResult ValidateConfig(const NKikimrConfig::TAppConfig& config, std::v
 }
 
 
-TString ValidateStateStorageConfig(const char* name, const NKikimrConfig::TDomainsConfig::TStateStorage& oldSSConfig, const NKikimrConfig::TDomainsConfig::TStateStorage& newSSConfig) {
+enum class EStateStorageConfigRole {
+    Current,
+    Proposed,
+};
+
+static TString ValidateStateStorageStructure(const char* name, const NKikimrConfig::TStateStorageConfig& config,
+        EStateStorageConfigRole role) {
+    const char* configName = role == EStateStorageConfigRole::Proposed ? "New" : "Old";
+    constexpr size_t MaxRingCount = 1024;
+    constexpr size_t MaxNodeCount = 1024;
+    if (config.GetSSId() != 1) {
+        return TStringBuilder() << configName << ' ' << name << " configuration has invalid SSId";
+    }
+    if (config.HasRing() == (config.RingGroupsSize() > 0)) {
+        return TStringBuilder() << configName << ' ' << name
+            << " configuration must contain either Ring or RingGroups";
+    }
+
+    const auto validateRingGroup = [name, configName](
+            const NKikimrConfig::TStateStorageConfig::TRing& ringGroup) -> TString {
+        if (ringGroup.RingSize() && ringGroup.NodeSize()) {
+            return TStringBuilder() << configName << ' ' << name
+                << " Ring and Node are defined, use one of them";
+        }
+        if (ringGroup.RingSize() >= MaxRingCount) {
+            return TStringBuilder() << configName << ' ' << name << " has too many rings";
+        }
+        if (ringGroup.NodeSize() >= MaxNodeCount) {
+            return TStringBuilder() << configName << ' ' << name << " has too many nodes";
+        }
+        if (!ringGroup.RingSize() && !ringGroup.NodeSize()) {
+            return TStringBuilder() << configName << ' ' << name << " has empty ring group";
+        }
+        for (const auto& ring : ringGroup.GetRing()) {
+            if (ring.RingSize()) {
+                return TStringBuilder() << configName << ' ' << name << " has too deep nested ring declaration";
+            }
+            if (ring.HasRingGroupActorIdOffset()) {
+                return TStringBuilder() << configName << ' ' << name
+                    << " RingGroupActorIdOffset should be used in ring group level, not ring";
+            }
+            if (!ring.NodeSize()) {
+                return TStringBuilder() << configName << ' ' << name << " has empty ring";
+            }
+            if (ring.GetUseSingleNodeActorId() && ring.NodeSize() != 1) {
+                return TStringBuilder() << configName << ' ' << name
+                    << " ring with UseSingleNodeActorId must contain exactly one node";
+            }
+        }
+        return {};
+    };
+
+    if (config.HasRing()) {
+        return validateRingGroup(config.GetRing());
+    }
+    if (role == EStateStorageConfigRole::Proposed && config.GetRingGroups(0).GetWriteOnly()) {
+        return TStringBuilder() << configName << ' ' << name << " configuration first ring group is WriteOnly";
+    }
+    for (const auto& ringGroup : config.GetRingGroups()) {
+        if (TString error = validateRingGroup(ringGroup)) {
+            return error;
+        }
+    }
+    return {};
+}
+
+TString ValidateStateStorageConfigLayout(const char* name, const NKikimrConfig::TStateStorageConfig& config) {
+    if (TString error = ValidateStateStorageStructure(name, config, EStateStorageConfigRole::Proposed)) {
+        return error;
+    }
+    if (TString error = ValidateStateStorageConfigSelection(config)) {
+        return TStringBuilder() << "New " << name << ' ' << error;
+    }
+    return {};
+}
+
+TString ValidateStateStorageConfig(
+        const char* name, const NKikimrConfig::TStateStorageConfig& oldSSConfig,
+        const NKikimrConfig::TStateStorageConfig& newSSConfig, bool allowRingGroupReassignment) {
     if (!newSSConfig.HasRing() && newSSConfig.RingGroupsSize() == 0) {
         return TStringBuilder() << "New " << name << " configuration is not filled in";
     }
+    if (TString error = ValidateStateStorageStructure(name, newSSConfig, EStateStorageConfigRole::Proposed)) {
+        return error;
+    }
+    // Earlier configurations may carry an ignored nested field. Only check the proposal.
+    if (TString error = ValidateStateStorageGroups(newSSConfig, ValidateRingIndexPolicyPlacement)) {
+        return TStringBuilder() << "New " << name << ' ' << error;
+    }
+    if (oldSSConfig.HasRing() || oldSSConfig.RingGroupsSize()) {
+        if (TString error = ValidateStateStorageStructure(name, oldSSConfig, EStateStorageConfigRole::Current)) {
+            return error;
+        }
+    }
     if (!oldSSConfig.HasRing() && oldSSConfig.RingGroupsSize() == 0) {
         auto info = BuildStateStorageInfo(newSSConfig);
-        if (info->RingGroups[0].WriteOnly) {
-            return TStringBuilder() << "New " << name << " configuration first ring group is WriteOnly";
-        }
         for (auto &rg : info->RingGroups) {
             if (rg.NToSelect < 1 || rg.NToSelect > rg.Rings.size()) {
                 return TStringBuilder() << "New " << name << " configuration NToSelect has invalid value";
@@ -300,7 +568,8 @@ TString ValidateStateStorageConfig(const char* name, const NKikimrConfig::TDomai
                     disabledCnt++;
                 }
             }
-            if (disabledCnt > rg.NToSelect / 2 - 1) { // -1 ring for rolling restart
+            const ui32 maxDisabled = rg.NToSelect > 1 ? (rg.NToSelect - 2) / 2 : 0;
+            if (disabledCnt > maxDisabled) { // keep one ring available for rolling restart
                 return TStringBuilder() << "New " << name << " configuration disabled too many rings";
             }
         }
@@ -312,10 +581,8 @@ TString ValidateStateStorageConfig(const char* name, const NKikimrConfig::TDomai
         auto fromInfo = BuildStateStorageInfo(oldSSConfig);
         auto &fromInfoGroup = fromInfo->RingGroups[0];
         auto &toInfoGroup = toInfo->RingGroups[0];
-        if (fromInfoGroup.Rings.size() != toInfoGroup.Rings.size()
-            || fromInfoGroup.NToSelect != toInfoGroup.NToSelect
-            || toInfoGroup.WriteOnly) {
-             return TStringBuilder() << name << " NToSelect/rings differs or writeOnly"
+        if (!fromInfoGroup.SameSelectionParameters(toInfoGroup)) {
+             return TStringBuilder() << name << " ring group selection parameters differ"
                 << " from# " << SingleLineProto(oldSSConfig)
                 << " to# " << SingleLineProto(newSSConfig);
         }
@@ -331,7 +598,7 @@ TString ValidateStateStorageConfig(const char* name, const NKikimrConfig::TDomai
                     << " to# " << SingleLineProto(newSSConfig);
             }
         }
-        if (disabledCnt > fromInfoGroup.NToSelect / 2) {
+        if (disabledCnt > (fromInfoGroup.NToSelect - 1) / 2) {
             return TStringBuilder() << name << " configuration disabled too many rings"
                 << " from# " << SingleLineProto(oldSSConfig)
                 << " to# " << SingleLineProto(newSSConfig);
@@ -340,9 +607,6 @@ TString ValidateStateStorageConfig(const char* name, const NKikimrConfig::TDomai
     }
     if (newSSConfig.RingGroupsSize() < 1) {
         return TStringBuilder() << "New " << name << " configuration RingGroups is not filled in";
-    }
-    if (newSSConfig.GetRingGroups(0).GetWriteOnly()) {
-        return TStringBuilder() << "New " << name << " configuration first RingGroup is writeOnly";
     }
     for (auto& rg : newSSConfig.GetRingGroups()) {
         if (rg.RingSize() && rg.NodeSize()) {
@@ -369,11 +633,11 @@ TString ValidateStateStorageConfig(const char* name, const NKikimrConfig::TDomai
         TIntrusivePtr<TStateStorageInfo> oldSSInfo;
         newSSInfo = BuildStateStorageInfo(newSSConfig);
         oldSSInfo = BuildStateStorageInfo(oldSSConfig);
-        THashSet<TActorId> replicas;
+        THashSet<TActorId> newReplicas;
         for (auto& ringGroup : newSSInfo->RingGroups) {
             for (auto& ring : ringGroup.Rings) {
                 for (auto& node : ring.Replicas) {
-                    if (!replicas.insert(node).second) {
+                    if (!newReplicas.insert(node).second) {
                         return TStringBuilder() << name << " replicas ActorId intersection, specify"
                             " RingGroupActorIdOffset if you run multiple replicas on one node";
                     }
@@ -382,6 +646,36 @@ TString ValidateStateStorageConfig(const char* name, const NKikimrConfig::TDomai
         }
 
         Y_ABORT_UNLESS(newSSInfo->RingGroups.size() > 0 && oldSSInfo->RingGroups.size() > 0);
+
+        if (allowRingGroupReassignment) {
+            if (newSSInfo->RingGroups.size() != oldSSInfo->RingGroups.size()) {
+                return TStringBuilder() << name << " ring group count differs";
+            }
+            for (ui32 groupIndex : xrange(oldSSInfo->RingGroups.size())) {
+                const auto& oldGroup = oldSSInfo->RingGroups[groupIndex];
+                const auto& newGroup = newSSInfo->RingGroups[groupIndex];
+                if (!oldGroup.SameSelectionParameters(newGroup) || oldGroup.WriteOnly != newGroup.WriteOnly) {
+                    return TStringBuilder() << name << " ring group #" << groupIndex
+                        << " selection or writeOnly differs";
+                }
+                ui32 disabledCnt = 0;
+                for (ui32 ringIndex : xrange(oldGroup.Rings.size())) {
+                    const auto& oldRing = oldGroup.Rings[ringIndex];
+                    const auto& newRing = newGroup.Rings[ringIndex];
+                    const bool disabled = oldRing.IsDisabled || newRing.IsDisabled;
+                    disabledCnt += disabled;
+                    if ((oldGroup.WriteOnly || !disabled) && oldRing != newRing) {
+                        return TStringBuilder() << name << " ring group #" << groupIndex
+                            << " ring #" << ringIndex << " differs";
+                    }
+                }
+                if (disabledCnt > (oldGroup.NToSelect - 1) / 2) {
+                    return TStringBuilder() << name << " ring group #" << groupIndex
+                        << " configuration disabled too many rings";
+                }
+            }
+            return "";
+        }
 
         for (auto& newGroup : newSSInfo->RingGroups) {
             if (newGroup.WriteOnly) {
@@ -400,19 +694,21 @@ TString ValidateStateStorageConfig(const char* name, const NKikimrConfig::TDomai
             }
         }
         for (auto& oldGroup : oldSSInfo->RingGroups) {
-            if (oldGroup.WriteOnly) {
+            if (AnyOf(newSSInfo->RingGroups, [&](const auto& group) { return oldGroup.SameConfiguration(group); })) {
                 continue;
             }
-            bool found = false;
-            for (auto& rg : newSSInfo->RingGroups) {
-                if (oldGroup.SameConfiguration(rg)) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
+            if (!oldGroup.WriteOnly) {
                 return TStringBuilder() << "Can not delete not WriteOnly ring group. Make it WriteOnly before deletion old: "
                     << oldSSInfo->ToString() << " new: " << newSSInfo->ToString();
+            }
+            // A removed WriteOnly group must retire all its replica actors with it.
+            for (const auto& ring : oldGroup.Rings) {
+                for (const auto& replica : ring.Replicas) {
+                    if (newReplicas.contains(replica)) {
+                        return TStringBuilder() << name << " cannot reuse replica " << replica
+                            << " from a changed WriteOnly ring group; use a distinct RingGroupActorIdOffset";
+                    }
+                }
             }
         }
     } catch (const std::exception& e) {

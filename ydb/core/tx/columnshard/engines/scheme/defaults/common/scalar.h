@@ -1,22 +1,26 @@
 #pragma once
-#include <contrib/libs/apache/arrow/cpp/src/arrow/scalar.h>
 #include <ydb/core/scheme_types/scheme_type_info.h>
 #include <ydb/core/tx/columnshard/engines/scheme/defaults/protos/data.pb.h>
-#include <ydb/library/conclusion/status.h>
+
 #include <ydb/library/accessor/accessor.h>
+#include <ydb/library/conclusion/result.h>
+#include <ydb/library/conclusion/status.h>
+#include <ydb/public/api/protos/ydb_value.pb.h>
+
+#include <contrib/libs/apache/arrow/cpp/src/arrow/scalar.h>
 
 namespace NKikimr::NOlap {
 
 class TColumnDefaultScalarValue {
 private:
     YDB_READONLY_DEF(std::shared_ptr<arrow::Scalar>, Value);
+
 public:
     TColumnDefaultScalarValue() = default;
 
     TColumnDefaultScalarValue(const std::shared_ptr<arrow::Scalar>& val)
         : Value(val)
     {
-
     }
 
     TString DebugString() const;
@@ -34,7 +38,11 @@ public:
 
     NKikimrColumnShardColumnDefaults::TColumnDefault SerializeToProto() const;
     TConclusionStatus DeserializeFromProto(const NKikimrColumnShardColumnDefaults::TColumnDefault& proto);
+    void AlignToColumnType(const std::shared_ptr<arrow::DataType>& columnType);
     TConclusionStatus ParseFromString(const TString& value, const NScheme::TTypeInfo& type);
+    TConclusionStatus ParseFromTypedValue(const Ydb::TypedValue& value, const NScheme::TTypeInfo& type);
+    TConclusion<Ydb::TypedValue> SerializeToTypedValue(const NScheme::TTypeInfo& type) const;
+    TConclusionStatus ValidateForType(const NScheme::TTypeInfo& type) const;
 };
 
-}
+}   // namespace NKikimr::NOlap

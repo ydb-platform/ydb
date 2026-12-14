@@ -1,14 +1,13 @@
 #pragma once
 
-#include <yql/essentials/public/purecalc/common/interface.h>
+#include <yql/essentials/public/purecalc/interface/interface.h>
 #include <yql/essentials/public/purecalc/helpers/protobuf/schema_from_proto.h>
 
 #include <google/protobuf/message.h>
 
 #include <util/generic/maybe.h>
 
-namespace NYql {
-namespace NPureCalc {
+namespace NYql::NPureCalc {
 /**
  * Processing mode for working with raw protobuf message inputs.
  *
@@ -41,9 +40,8 @@ public:
     explicit TProtobufRawInputSpec(
         const google::protobuf::Descriptor& descriptor,
         const TMaybe<TString>& timestampColumn = Nothing(),
-        const TProtoSchemaOptions& options = {});
+        TProtoSchemaOptions options = {});
 
-public:
     const TVector<NYT::TNode>& GetSchemas() const override;
 
     /**
@@ -95,10 +93,9 @@ public:
     explicit TProtobufRawOutputSpec(
         const google::protobuf::Descriptor& descriptor,
         google::protobuf::MessageFactory* = nullptr,
-        const TProtoSchemaOptions& options = {},
+        TProtoSchemaOptions options = {},
         google::protobuf::Arena* arena = nullptr);
 
-public:
     const NYT::TNode& GetSchema() const override;
 
     /**
@@ -156,10 +153,9 @@ public:
     explicit TProtobufRawMultiOutputSpec(
         TVector<const google::protobuf::Descriptor*>,
         TMaybe<TVector<google::protobuf::MessageFactory*>> = {},
-        const TProtoSchemaOptions& options = {},
+        TProtoSchemaOptions options = {},
         TMaybe<TVector<google::protobuf::Arena*>> arenas = {});
 
-public:
     const NYT::TNode& GetSchema() const override;
 
     /**
@@ -250,5 +246,4 @@ struct TOutputSpecTraits<TProtobufRawMultiOutputSpec> {
     static TPullListReturnType ConvertPullListWorkerToOutputType(const TProtobufRawMultiOutputSpec&, TWorkerHolder<IPullListWorker>);
     static void SetConsumerToWorker(const TProtobufRawMultiOutputSpec&, IPushStreamWorker*, THolder<IConsumer<TOutputItemType>>);
 };
-} // namespace NPureCalc
-} // namespace NYql
+} // namespace NYql::NPureCalc

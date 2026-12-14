@@ -8,6 +8,9 @@ TEST_SRCS(
 )
 
 SIZE(MEDIUM)
+IF (SANITIZER_TYPE)
+    REQUIREMENTS(cpu:2)
+ENDIF()
 
 DEPENDS(
 )
@@ -17,7 +20,6 @@ PEERDIR(
     ydb/tests/oss/ydb_sdk_import
 )
 
-FORK_SUBTESTS()
 FORK_TEST_FILES()
 
 END()

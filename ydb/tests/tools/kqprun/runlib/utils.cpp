@@ -1,72 +1,30 @@
 #include "utils.h"
 
-#include <library/cpp/colorizer/colors.h>
-#include <library/cpp/json/json_reader.h>
-
-#include <util/stream/file.h>
-#include <util/string/builder.h>
-
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
 #include <ydb/core/blob_depot/mon_main.h>
+
 #include <ydb/public/lib/json_value/ydb_json_value.h>
 #include <ydb/public/lib/ydb_cli/common/format.h>
 #include <ydb/public/lib/ydb_cli/common/plan2svg.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
 
+#include <library/cpp/colorizer/colors.h>
+#include <library/cpp/json/json_reader.h>
+#include <util/stream/file.h>
+#include <util/string/builder.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
 namespace NKikimrRun {
 
-namespace {
-
-std::terminate_handler DefaultTerminateHandler;
-
-void TerminateHandler() {
-    NColorizer::TColors colors = NColorizer::AutoColors(Cerr);
-
-    Cerr << colors.Red() << "======= terminate() call stack ========" << colors.Default() << Endl;
-    FormatBackTrace(&Cerr);
-    if (const auto& backtrace = TBackTrace::FromCurrentException(); backtrace.size() > 0) {
-        Cerr << colors.Red() << "======== exception call stack =========" << colors.Default() << Endl;
-        backtrace.PrintTo(Cerr);
-    }
-    Cerr << colors.Red() << "=======================================" << colors.Default() << Endl;
-
-    if (DefaultTerminateHandler) {
-        DefaultTerminateHandler();
-    } else {
-        abort();
-    }
-}
-
-TString SignalToString(int signal) {
-#ifndef _unix_
-    return TStringBuilder() << "signal " << signal;
-#else
-    return strsignal(signal);
-#endif
-}
-
-void BackTraceSignalHandler(int signal) {
-    NColorizer::TColors colors = NColorizer::AutoColors(Cerr);
-
-    Cerr << colors.Red() << "======= " << SignalToString(signal) << " call stack ========" << colors.Default() << Endl;
-    FormatBackTrace(&Cerr);
-    Cerr << colors.Red() << "===============================================" << colors.Default() << Endl;
-
-    abort();
-}
-
-}  // anonymous namespace
-
-
 TRequestResult::TRequestResult()
     : Status(Ydb::StatusIds::STATUS_CODE_UNSPECIFIED)
-{}
+{
+}
 
 TRequestResult::TRequestResult(Ydb::StatusIds::StatusCode status, const NYql::TIssues& issues)
     : Status(status)
     , Issues(issues)
-{}
+{
+}
 
 TRequestResult::TRequestResult(Ydb::StatusIds::StatusCode status, const google::protobuf::RepeatedPtrField<Ydb::Issue::IssueMessage>& issues)
     : Status(status)
@@ -85,7 +43,8 @@ TString TRequestResult::ToString() const {
 TStatsPrinter::TStatsPrinter(NYdb::NConsoleClient::EDataFormat planFormat)
     : PlanFormat(planFormat)
     , StatProcessor(NFq::CreateStatProcessor("stat_full"))
-{}
+{
+}
 
 void TStatsPrinter::PrintPlan(const TString& plan, IOutputStream& output) const {
     if (!plan) {
@@ -116,7 +75,7 @@ void TStatsPrinter::PrintInProgressStatistics(const TString& plan, IOutputStream
 
     try {
         double cpuUsage = 0.0;
-        auto fullStat = StatProcessor->GetQueryStat(convertedPlan, cpuUsage, nullptr);
+        auto fullStat = StatProcessor->GetQueryStat(convertedPlan, cpuUsage, nullptr, nullptr);
         auto flatStat = StatProcessor->GetFlatStat(convertedPlan);
         auto publicStat = StatProcessor->GetPublicStat(fullStat);
 
@@ -129,12 +88,13 @@ void TStatsPrinter::PrintInProgressStatistics(const TString& plan, IOutputStream
 }
 
 void TStatsPrinter::PrintTimeline(const TString& plan, IOutputStream& output) {
-    TPlanVisualizer planVisualizer;
+    NPlan2Svg::TPlanVisualizer planVisualizer;
     planVisualizer.LoadPlans(plan);
     output.Write(planVisualizer.PrintSvg());
 }
 
-void TStatsPrinter::PrintStatistics(const TString& fullStat, const THashMap<TString, i64>& flatStat, const NFq::TPublicStat& publicStat, const TString& plan, IOutputStream& output) const {
+void TStatsPrinter::PrintStatistics(const TString& fullStat, const THashMap<TString, i64>& flatStat, const NFq::TPublicStat& publicStat,
+    const TString& plan, IOutputStream& output) const {
     output << "\nFlat statistics:" << Endl;
     for (const auto& [propery, value] : flatStat) {
         TString valueString = ToString(value);
@@ -184,7 +144,7 @@ void TStatsPrinter::PrintStatistics(const TString& fullStat, const THashMap<TStr
 }
 
 TString TStatsPrinter::FormatNumber(i64 number) {
-    struct TSeparator : public std::numpunct<char> {
+    struct TSeparator: public std::numpunct<char> {
         char do_thousands_sep() const final {
             return '.';
         }
@@ -203,7 +163,8 @@ TString TStatsPrinter::FormatNumber(i64 number) {
 TCachedPrinter::TCachedPrinter(const TString& output, TPrinter printer)
     : Output(output)
     , Printer(printer)
-{}
+{
+}
 
 void TCachedPrinter::Print(const TString& data, bool allowEmpty) {
     if ((!data && !allowEmpty) || (PrintedData && data == *PrintedData)) {
@@ -233,7 +194,8 @@ NKikimrServices::EServiceKikimr GetLogService(const TString& serviceName) {
     return service;
 }
 
-void ModifyLogPriorities(std::unordered_map<NKikimrServices::EServiceKikimr, NActors::NLog::EPriority> logPriorities, NKikimrConfig::TLogConfig& logConfig) {
+void ModifyLogPriorities(
+    std::unordered_map<NKikimrServices::EServiceKikimr, NActors::NLog::EPriority> logPriorities, NKikimrConfig::TLogConfig& logConfig) {
     for (auto& entry : *logConfig.MutableEntry()) {
         const auto it = logPriorities.find(GetLogService(entry.GetComponent()));
         if (it != logPriorities.end()) {
@@ -264,24 +226,16 @@ void InitLogSettings(const NKikimrConfig::TLogConfig& logConfig, NActors::TTestA
 
 TChoices<NActors::NLog::EPriority> GetLogPrioritiesMap(const TString& optionName) {
     return TChoices<NActors::NLog::EPriority>({
-        {"emerg", NActors::NLog::EPriority::PRI_EMERG},
-        {"alert", NActors::NLog::EPriority::PRI_ALERT},
-        {"crit", NActors::NLog::EPriority::PRI_CRIT},
-        {"error", NActors::NLog::EPriority::PRI_ERROR},
-        {"warn", NActors::NLog::EPriority::PRI_WARN},
-        {"notice", NActors::NLog::EPriority::PRI_NOTICE},
-        {"info", NActors::NLog::EPriority::PRI_INFO},
-        {"debug", NActors::NLog::EPriority::PRI_DEBUG},
-        {"trace", NActors::NLog::EPriority::PRI_TRACE},
-    }, optionName, false);
-}
-
-void SetupSignalActions() {
-    DefaultTerminateHandler = std::set_terminate(&TerminateHandler);
-
-    for (auto sig : {SIGFPE, SIGILL, SIGSEGV}) {
-        signal(sig, &BackTraceSignalHandler);
-    }
+                                                  { "emerg", NActors::NLog::EPriority::PRI_EMERG },
+                                                  { "alert", NActors::NLog::EPriority::PRI_ALERT },
+                                                  { "crit", NActors::NLog::EPriority::PRI_CRIT },
+                                                  { "error", NActors::NLog::EPriority::PRI_ERROR },
+                                                  { "warn", NActors::NLog::EPriority::PRI_WARN },
+                                                  { "notice", NActors::NLog::EPriority::PRI_NOTICE },
+                                                  { "info", NActors::NLog::EPriority::PRI_INFO },
+                                                  { "debug", NActors::NLog::EPriority::PRI_DEBUG },
+                                                  { "trace", NActors::NLog::EPriority::PRI_TRACE },
+                                              }, optionName, false);
 }
 
 void PrintResultSet(EResultOutputFormat format, IOutputStream& output, const Ydb::ResultSet& resultSet) {
@@ -316,4 +270,4 @@ void PrintResultSet(EResultOutputFormat format, IOutputStream& output, const Ydb
     }
 }
 
-}  // namespace NKikimrRun
+}   // namespace NKikimrRun

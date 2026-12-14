@@ -27,7 +27,7 @@ void TTopicWorkloadWriterProducer::SetWriteSession(std::shared_ptr<NYdb::NTopic:
 }
 
 void TTopicWorkloadWriterProducer::Send(const TInstant& createTimestamp,
-                                        std::optional<NYdb::NTable::TTransaction> transaction) {
+                                        NYdb::NTable::TTransaction* transaction) {
     Y_ASSERT(WriteSession_);
 
     TString data = GetGeneratedMessage();
@@ -40,8 +40,8 @@ void TTopicWorkloadWriterProducer::Send(const TInstant& createTimestamp,
     writeMessage.CreateTimestamp(createTimestamp);
     writeMessage.MessageMeta(std::move(meta));
 
-    if (transaction.has_value()) {
-        writeMessage.Tx(transaction.value());
+    if (transaction) {
+        writeMessage.Tx(*transaction);
     }
 
     WriteSession_->Write(std::move(*ContinuationToken_), std::move(writeMessage));
@@ -56,8 +56,9 @@ void TTopicWorkloadWriterProducer::Send(const TInstant& createTimestamp,
 }
 
 void TTopicWorkloadWriterProducer::Close() {
-    if (WriteSession_)
-        WriteSession_->Close(TDuration::Zero());
+    if (auto session = std::move(WriteSession_)) {
+        session->Close(TDuration::Zero());
+    }
 }
 
 
@@ -158,7 +159,7 @@ void TTopicWorkloadWriterProducer::HandleAckEvent(NYdb::NTopic::TWriteSessionEve
                       TStringBuilder() << "Unknown AckedMessageId " << AckedMessageId);
         }
 
-        auto inflightTime = (now - createTimestamp);
+        const auto inflightTime = (now - createTimestamp);
 
         StatsCollector_->AddWriterEvent(Params_.WriterIdx, {Params_.MessageSize, inflightTime.MilliSeconds(),
                                                           InflightMessagesCnt()});
@@ -180,18 +181,18 @@ void TTopicWorkloadWriterProducer::HandleSessionClosed(const NYdb::NTopic::TSess
         << ": got close event: " << event.DebugString());
 }
 
-bool TTopicWorkloadWriterProducer::ContinuationTokenDefined() {
+bool TTopicWorkloadWriterProducer::ContinuationTokenDefined() const {
     return !!ContinuationToken_;
 }
 
-ui64 TTopicWorkloadWriterProducer::GetCurrentMessageId() {
+ui64 TTopicWorkloadWriterProducer::GetCurrentMessageId() const {
     return MessageId_;
 }
 
-ui64 TTopicWorkloadWriterProducer::GetPartitionId() {
+ui64 TTopicWorkloadWriterProducer::GetPartitionId() const {
     return PartitionId_;
 }
 
-size_t TTopicWorkloadWriterProducer::InflightMessagesCnt() {
+size_t TTopicWorkloadWriterProducer::InflightMessagesCnt() const {
     return InflightMessagesCount_.load(std::memory_order_relaxed);
 }

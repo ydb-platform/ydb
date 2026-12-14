@@ -7,6 +7,8 @@
 #include "utils.h"
 
 #include <ydb/core/http_proxy/events.h>
+#include <ydb/core/persqueue/public/constants.h>
+#include <ydb/core/persqueue/public/schema/schema.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/ymq/base/limits.h>
 #include <ydb/core/ymq/error/error.h>
@@ -20,6 +22,7 @@
 #include <ydb/core/grpc_services/rpc_deferrable.h>
 #include <ydb/core/grpc_services/rpc_scheme_base.h>
 #include <ydb/core/protos/sqs.pb.h>
+#include <ydb/core/util/proto_duration.h>
 
 #include <ydb/public/api/protos/ydb_topic.pb.h>
 
@@ -29,7 +32,6 @@
 
 #include <ydb/public/api/grpc/draft/ydb_ymq_v1.pb.h>
 
-#include <ydb/core/client/server/grpc_base.h>
 #include <ydb/core/grpc_services/rpc_calls.h>
 
 #include <ydb/library/grpc/server/grpc_server.h>
@@ -37,8 +39,9 @@
 
 #include <ydb/core/persqueue/public/mlp/mlp.h>
 
-#include <ydb/library/actors/core/log.h>
 #include <ydb/services/sqs_topic/statuses.h>
+
+#include <ydb/library/actors/core/log.h>
 
 #include <library/cpp/json/json_writer.h>
 
@@ -79,58 +82,137 @@ namespace NKikimr::NSqsTopic::V1 {
             if (!Request_->GetDatabaseName()) {
                 return ReplyWithError(MakeError(NSQS::NErrors::INVALID_PARAMETER_VALUE, "Request without database is forbidden"));
             }
-            if (auto check = ValidateQueueName(QueueName); !check.has_value()) {
+            if (!AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()) {
+                return ReplyWithError(MakeError(NSQS::NErrors::UNSUPPORTED_OPERATION,
+                    "CreateQueue is not supported"));
+            }
+            if (auto check = ValidateQueueName(QueueName, true); !check.has_value()) {
                 return ReplyWithError(MakeError(NSQS::NErrors::INVALID_PARAMETER_VALUE, std::format("Invalid queue name: {}", check.error())));
             }
-            if (auto cc = ParseConsumerAttributes(request.attributes(), QueueName, ConsumerName, this->Database, EConsumerAttributeUsageTarget::Create); !cc.has_value()) {
+            if (auto cc = ParseQueueAttributes(request.attributes(), QueueName, ConsumerName, this->Database, EConsumerAttributeUsageTarget::Create); !cc.has_value()) {
                 return ReplyWithError(MakeError(NSQS::NErrors::INVALID_PARAMETER_VALUE, std::format("{}", cc.error())));
             } else {
-                ConsumerConfig = std::move(cc).value();
+                QueueAttributes = std::move(cc).value();
             }
-            if (auto check = ValidateLimits(ConsumerConfig); !check.has_value()) {
+            if (auto check = ValidateLimits(QueueAttributes); !check.has_value()) {
                 return ReplyWithError(MakeError(NSQS::NErrors::INVALID_PARAMETER_VALUE, std::format("{}", check.error())));
             }
-            SendDescribeProposeRequest(ctx);
+            DescribeTopic(NACLib::UpdateRow);
             Become(&TCreateQueueActor::StateWork);
         }
 
         void StateWork(TAutoPtr<IEventHandle>& ev) {
             switch (ev->GetTypeRewrite()) {
-                hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleCacheNavigateResponse);
-                HFunc(TEvTxUserProxy::TEvProposeTransactionStatus, Handle);
+                hFunc(NPQ::NSchema::TEvSchemaResponse, Handle);
                 default:
                     TBase::StateWork(ev);
             }
         }
 
-        void HandleCacheNavigateResponse(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
-            const NSchemeCache::TSchemeCacheNavigate* result = ev->Get()->Request.Get();
-            Y_ABORT_UNLESS(result->ResultSet.size() == 1);
-            const auto& response = result->ResultSet.front();
+        TTopicDescribePolicy GetTopicDescribePolicy() const {
+            return CreateQueueDescribePolicy();
+        }
 
-            if (response.Status == NSchemeCache::TSchemeCacheNavigate::EStatus::Ok) {
-                if (response.Kind != NSchemeCache::TSchemeCacheNavigate::KindTopic) {
-                    return ReplyWithError(MakeError(NSQS::NErrors::INVALID_PARAMETER_VALUE, TStringBuilder() << "Queue name used by another scheme object"));
-                }
-                Y_ABORT_UNLESS(response.PQGroupInfo);
-                PQGroup = response.PQGroupInfo->Description;
-                SelfInfo = response.Self->Info;
-
-                return HandleExistingTopic(ActorContext());
-            } else if (response.Status == NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown) {
-                return SendProposeRequest(ActorContext());
-            } else {
-                return ReplyWithError(MakeError(NSQS::NErrors::INTERNAL_FAILURE,
-                                                TStringBuilder() << "Failed to describe topic: " << response.Status));
+        void OnTopicDescribed(const NPQ::NDescriber::TTopicInfo& topicInfo) {
+            if (topicInfo.Status == NPQ::NDescriber::EStatus::NotFound) {
+                PendingAction_ = EPendingAction::CreateNewTopic;
+                this->ChargeRequestUnits(ActorContext());
+                return;
             }
+            PQGroup = topicInfo.Info->Description;
+            SelfInfo = topicInfo.Self->Info;
+            return HandleExistingTopic(ActorContext());
+        }
+
+        void CreateTopic() {
+            Ydb::Topic::CreateTopicRequest topicRequest;
+            topicRequest.set_path(TopicPath);
+
+            {
+                auto* partitioningSettings = topicRequest.mutable_partitioning_settings();
+                auto* autoPartitioning = partitioningSettings->mutable_auto_partitioning_settings();
+
+                autoPartitioning->set_strategy(::Ydb::Topic::AutoPartitioningStrategy::AUTO_PARTITIONING_STRATEGY_SCALE_UP);
+                partitioningSettings->set_min_active_partitions(DEFAULT_MIN_PARTITION_COUNT);
+                partitioningSettings->set_max_active_partitions(DEFAULT_MAX_PARTITION_COUNT);
+
+                auto* writeSpeed = autoPartitioning->mutable_partition_write_speed();
+                writeSpeed->set_up_utilization_percent(80);
+                writeSpeed->set_down_utilization_percent(20);
+                writeSpeed->mutable_stabilization_window()->set_seconds(30);
+            }
+
+            SetDuration(TOPIC_RETENTION_PERIOD, *topicRequest.mutable_retention_period());
+            topicRequest.set_partition_write_speed_bytes_per_second(1_MB);
+            topicRequest.mutable_supported_codecs()->add_codecs(Ydb::Topic::CODEC_RAW);
+
+            topicRequest.set_content_based_deduplication(QueueAttributes.ContentBasedDeduplication.GetOrElse(false));
+            if (QueueAttributes.FifoQueue) {
+                topicRequest.set_partition_write_speed_messages_per_second(NPQ::FIFO_PARTITION_WRITE_SPEED_MESSAGES_PER_SECOND);
+                topicRequest.set_partition_write_burst_messages(NPQ::FIFO_PARTITION_WRITE_BURST_MESSAGES);
+            }
+
+            AddConsumerToRequest(topicRequest.add_consumers());
+
+            this->RegisterWithSameMailbox(NPQ::NSchema::CreateCreateTopicActor(SelfId(), {
+                .Database = this->Database,
+                .PeerName = Request_->GetPeerName(),
+                .Request = std::move(topicRequest),
+                .UserToken = this->GetUserToken(),
+            }));
+        }
+
+        void AddConsumer() {
+            Ydb::Topic::AlterTopicRequest topicRequest;
+            topicRequest.set_path(TopicPath);
+
+            AddConsumerToRequest(topicRequest.add_add_consumers());
+
+            this->RegisterWithSameMailbox(NPQ::NSchema::CreateAlterTopicActor(SelfId(), {
+                .Database = this->Database,
+                .PeerName = Request_->GetPeerName(),
+                .Request = std::move(topicRequest),
+                .UserToken = this->GetUserToken(),
+            }));
+        }
+
+        void AddConsumerToRequest(Ydb::Topic::Consumer* consumer) {
+            consumer->set_name(ConsumerName);
+            auto* consumerType = consumer->mutable_shared_consumer_type();
+            consumerType->set_keep_messages_order(QueueAttributes.FifoQueue);
+            SetDuration(QueueAttributes.DefaultProcessingTimeout.GetOrElse(TDuration::Seconds(30)), *consumerType->mutable_default_processing_timeout());
+            SetDuration(QueueAttributes.ReceiveMessageDelay.GetOrElse(TDuration::Seconds(0)), *consumerType->mutable_receive_message_delay());
+            SetDuration(QueueAttributes.ReceiveMessageWaitTime.GetOrElse(TDuration::Seconds(0)), *consumerType->mutable_receive_message_wait_time());
+            SetDuration(
+                QueueAttributes.MessageRetentionPeriod.GetOrElse(DEFAULT_MESSAGE_RETENTION_PERIOD),
+                *consumer->mutable_availability_period());
+
+            consumerType->mutable_dead_letter_policy()->set_enabled(QueueAttributes.DeadLetterQueue.Defined() || QueueAttributes.MaxReceiveCount.Defined());
+            if (QueueAttributes.MaxReceiveCount.Defined()) {
+                consumerType->mutable_dead_letter_policy()->mutable_condition()->set_max_processing_attempts(*QueueAttributes.MaxReceiveCount);
+            }
+            if (QueueAttributes.DeadLetterQueue.Defined()) {
+                consumerType->mutable_dead_letter_policy()->mutable_move_action()->set_dead_letter_queue(*QueueAttributes.DeadLetterQueue);
+            }
+
+            (*consumer->mutable_attributes())["_sqs_read_request_attempt_id_period_ms"] = ToString(Cfg().GetGroupsReadAttemptIdsPeriodMs());
+        }
+
+        void Handle(NPQ::NSchema::TEvSchemaResponse::TPtr& ev) {
+            const auto* result = ev->Get();
+            if (result->Status != Ydb::StatusIds::SUCCESS) {
+                return ReplyWithError(MakeError(NSQS::NErrors::INTERNAL_FAILURE, result->ErrorMessage));
+            }
+            return ReplyAndDie(ActorContext());
         }
 
         void HandleExistingTopic(const TActorContext& ctx) {
             const auto& pqConfig = PQGroup.GetPQTabletConfig();
             const NKikimrPQ::TPQTabletConfig::TConsumer* foundConsumer = FindIfPtr(pqConfig.GetConsumers(), [this](const auto& c) { return c.GetName() == ConsumerName; });
             if (!foundConsumer) {
-                AddingConsumer = true;
-                return SendProposeRequest(ctx);
+                PendingAction_ = EPendingAction::AddConsumer;
+                this->ChargeRequestUnits(ctx);
+                return;
             }
 
             if (foundConsumer->GetType() != NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_MLP) {
@@ -139,120 +221,46 @@ namespace NKikimr::NSqsTopic::V1 {
                                                                  << "' exists but is not a shared consumer"));
             }
 
-            auto comparison = CompareWithExistingQueueAttributes(pqConfig, *foundConsumer, ConsumerConfig);
+            auto comparison = CompareWithExistingQueueAttributes(pqConfig, *foundConsumer, QueueAttributes);
             if (!comparison.has_value()) {
                 return ReplyWithError(MakeError(NSQS::NErrors::VALIDATION_ERROR,
                                                 TStringBuilder() << "Queue attributes mismatch: " << comparison.error()));
             }
 
-            return ReplyAndDie(ctx);
+            PendingAction_ = EPendingAction::ReplyExisting;
+            this->ChargeRequestUnits(ctx);
         }
 
-        static std::expected<void, std::string> ValidateQueueName(const TStringBuf name) {
-            if (name.empty()) {
-                return std::unexpected("empty");
-            }
-            for (char c : name) {
-                if (!IsAsciiAlnum(c) && c != '-' && c != '_' && c != '.') {
-                    return std::unexpected("invalid character");
-                }
-            }
-            return {};
-        }
-
-        void FillProposeRequest(TEvTxUserProxy::TEvProposeTransaction& proposal,
-                                const TActorContext& ctx,
-                                const TString& workingDir,
-                                const TString& name) {
-            NKikimrSchemeOp::TModifyScheme& modifyScheme(*proposal.Record.MutableTransaction()->MutableModifyScheme());
-            modifyScheme.SetWorkingDir(workingDir);
-
-            if (!AddingConsumer) {
-                Ydb::Topic::CreateTopicRequest topicRequest;
-                {
-                    auto* partitioningSettings = topicRequest.mutable_partitioning_settings();
-                    auto* autoPartitioning = partitioningSettings->mutable_auto_partitioning_settings();
-
-                    autoPartitioning->set_strategy(::Ydb::Topic::AutoPartitioningStrategy::AUTO_PARTITIONING_STRATEGY_SCALE_UP);
-                    partitioningSettings->set_min_active_partitions(DEFAULT_MIN_PARTITION_COUNT);
-                    partitioningSettings->set_max_active_partitions(DEFAULT_MAX_PARTITION_COUNT);
-                }
-
-                topicRequest.mutable_retention_period()->set_seconds(ConsumerConfig.MessageRetentionPeriod.GetOrElse(DEFAULT_MESSAGE_RETENTION_PERIOD).Seconds());
-                topicRequest.set_partition_write_speed_bytes_per_second(1_MB);
-                topicRequest.mutable_supported_codecs()->add_codecs(Ydb::Topic::CODEC_RAW);
-
-                auto pqDescr = modifyScheme.MutableCreatePersQueueGroup();
-                pqDescr->MutablePQTabletConfig()->AddConsumers()->CopyFrom(ConsumerConfig.Consumer);
-                TString error;
-                TYdbPqCodes codes = NKikimr::NGRpcProxy::V1::FillProposeRequestImpl(name, topicRequest, modifyScheme, AppData(ctx), error,
-                                                                                    workingDir, proposal.Record.GetDatabaseName());
-                if (codes.YdbCode != Ydb::StatusIds::SUCCESS) {
-                    return ReplyWithError(MakeError(NSQS::NErrors::INVALID_PARAMETER_VALUE, std::format("Invalid parameters: {}", error.ConstRef())));
-                }
-            } else {
-                modifyScheme.SetOperationType(NKikimrSchemeOp::EOperationType::ESchemeOpAlterPersQueueGroup);
-                {
-                    auto applyIf = modifyScheme.AddApplyIf();
-                    applyIf->SetPathId(SelfInfo.GetPathId());
-                    applyIf->SetPathVersion(SelfInfo.GetPathVersion());
-                }
-
-                Ydb::Topic::AlterTopicRequest topicRequest;
-                auto* pqDescr = modifyScheme.MutableAlterPersQueueGroup();
-                pqDescr->SetName(name);
-                pqDescr->MutablePQTabletConfig()->CopyFrom(PQGroup.GetPQTabletConfig());
-                pqDescr->MutablePQTabletConfig()->ClearPartitionKeySchema();
-                pqDescr->MutablePQTabletConfig()->AddConsumers()->CopyFrom(ConsumerConfig.Consumer);
-                TString error;
-                Ydb::StatusIds::StatusCode code = NKikimr::NGRpcProxy::V1::FillProposeRequestImpl(topicRequest, *pqDescr, AppData(ctx), error, false);
-                if (code != Ydb::StatusIds::SUCCESS) {
-                    return ReplyWithError(MakeError(NSQS::NErrors::INVALID_PARAMETER_VALUE, std::format("Invalid parameters: {}", error.ConstRef())));
-                }
-            }
-        }
-
-        void Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, const TActorContext& ctx) {
-            auto msg = ev->Get();
-            const auto status = static_cast<TEvTxUserProxy::TEvProposeTransactionStatus::EStatus>(msg->Record.GetStatus());
-
-            if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
-                if (msg->Record.GetSchemeShardStatus() == NKikimrScheme::EStatus::StatusAlreadyExists) {
-                    // Topic was created concurrently - describe it again
-                    if (RetryCount++ < 1) {
-                        return SendDescribeProposeRequest(ctx);
-                    } else {
-                        ReplyWithError(
-                            MakeError(NSQS::NErrors::INTERNAL_FAILURE, TStringBuilder() << "Queue already exists"));
-                    }
-                } else if (msg->Record.GetSchemeShardStatus() == NKikimrScheme::EStatus::StatusSuccess) {
-                    return ReplyAndDie(ctx);
-                }
-            }
-            return TBase::TBase::TBase::Handle(ev, ctx);
-        }
-
-
-    void OnNotifyTxCompletionResult(NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr& ev, const TActorContext& ctx) override {
-        Y_UNUSED(ev);
-        ReplyAndDie(ctx);
-    }
 
         void ReplyAndDie(const TActorContext& ctx) {
-            Ydb::Ymq::V1::CreateQueueResult result;
-
+            Result_.Clear();
             const TRichQueueUrl queueUrl{
                 .Database = this->Database,
                 .TopicPath = this->TopicPath,
                 .Consumer = this->ConsumerName,
-                .Fifo = QueueName.EndsWith(".fifo"),
+                .Fifo = QueueAttributes.FifoQueue,
             };
 
-            TString path = PackQueueUrlPath(queueUrl);
-            TString url = TStringBuilder() << GetEndpoint(Cfg()) << path;
-            result.set_queue_url(std::move(url));
+            TString url = MakeQueueUrl(queueUrl, Request_.get());
+            Result_.set_queue_url(std::move(url));
+            return ReplyWithResult(Ydb::StatusIds::SUCCESS, Result_, ctx);
+        }
 
-            return ReplyWithResult(Ydb::StatusIds::SUCCESS, result, ctx);
+        ui64 GetRUCost() override {
+            return NBilling::RoundRu(NBilling::DEFAULT_REQUEST_COST);
+        }
+
+        void OnRequestUnitsCharged(const TActorContext& ctx) {
+            switch (PendingAction_) {
+                case EPendingAction::CreateNewTopic:
+                    return CreateTopic();
+                case EPendingAction::AddConsumer:
+                    return AddConsumer();
+                case EPendingAction::ReplyExisting:
+                    return ReplyAndDie(ctx);
+                case EPendingAction::None:
+                    return ReplyWithError(MakeError(NSQS::NErrors::INTERNAL_FAILURE, "Failed to charge request units"));
+            }
         }
 
     protected:
@@ -261,13 +269,20 @@ namespace NKikimr::NSqsTopic::V1 {
         }
 
     private:
+        enum class EPendingAction {
+            None,
+            CreateNewTopic,
+            AddConsumer,
+            ReplyExisting,
+        };
+
         TString QueueName;
         TString ConsumerName;
-        TConsumerAttributes ConsumerConfig;
+        TQueueAttributes QueueAttributes;
+        Ydb::Ymq::V1::CreateQueueResult Result_;
         NKikimrSchemeOp::TDirEntry SelfInfo;
         NKikimrSchemeOp::TPersQueueGroupDescription PQGroup;
-        int RetryCount = 0;
-        bool AddingConsumer = false;
+        EPendingAction PendingAction_ = EPendingAction::None;
     };
 
     std::unique_ptr<NActors::IActor> CreateCreateQueueActor(NKikimr::NGRpcService::IRequestOpCtx* msg) {

@@ -4,7 +4,7 @@
 #include <ydb/core/formats/arrow/program/assign_internal.h>
 #include <ydb/core/formats/arrow/program/filter.h>
 #include <ydb/core/formats/arrow/program/projection.h>
-#include <ydb/core/formats/arrow/program/stream_logic.h>
+#include <ydb/core/formats/arrow/program/short_circuit_logic.h>
 #include <ydb/core/tx/columnshard/engines/scheme/abstract/index_info.h>
 
 #include <ydb/library/arrow_kernels/operations.h>
@@ -14,6 +14,10 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/cast.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/record_batch.h>
 #include <util/string/join.h>
+
+#include <ydb/library/actors/core/log.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
 namespace NKikimr::NArrow::NSSA {
 
@@ -37,18 +41,56 @@ TConclusion<std::shared_ptr<IStepFunction>> TProgramBuilder::MakeFunction(const 
 
     if (func.GetFunctionType() == NKikimrSSA::TProgram::EFunctionType::TProgram_EFunctionType_YQL_KERNEL) {
         if (func.GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::Equals) {
-            kernelLogic = std::make_shared<TLogicEquals>(false);
+            kernelLogic = std::make_shared<TCompareKernel>(false, TIndexCheckOperation::EOperation::Equals);
         } else if (func.GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::StringContains) {
             kernelLogic = std::make_shared<TLogicMatchString>(TIndexCheckOperation::EOperation::Contains, true, false);
         } else if (func.GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::StartsWith) {
             kernelLogic = std::make_shared<TLogicMatchString>(TIndexCheckOperation::EOperation::StartsWith, true, false);
         } else if (func.GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::EndsWith) {
             kernelLogic = std::make_shared<TLogicMatchString>(TIndexCheckOperation::EOperation::EndsWith, true, false);
+        } else if (func.GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::Less) {
+            kernelLogic = std::make_shared<TCompareKernel>(false, TIndexCheckOperation::EOperation::Less);
+        } else if (func.GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::LessOrEqual) {
+            kernelLogic = std::make_shared<TCompareKernel>(false, TIndexCheckOperation::EOperation::LessOrEqual);
+        } else if (func.GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::Greater) {
+            kernelLogic = std::make_shared<TCompareKernel>(false, TIndexCheckOperation::EOperation::Greater);
+        } else if (func.GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::GreaterOrEqual) {
+            kernelLogic = std::make_shared<TCompareKernel>(false, TIndexCheckOperation::EOperation::GreaterOrEqual);
         }
         auto kernelFunction = KernelsRegistry.GetFunction(func.GetKernelIdx());
         if (!kernelFunction) {
             return TConclusionStatus::Fail(
                 TStringBuilder() << "Unknown kernel for " << name.GetColumnName() << ";kernel_idx=" << func.GetKernelIdx());
+        }
+        if (func.GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::Coalesce) {
+            kernelLogic = std::make_shared<TCoalesceKernelLogic>(*kernelFunction->kernels().front());
+        } else if (kernelLogic->GetClassName() == TToStringKernel::GetClassNameStatic()) {
+            kernelLogic = TToStringKernel::Resolve(*kernelFunction);
+        }
+        if (PatternIndexHintsEnabled && func.HasPatternHint() && func.GetPatternHint().HasLike()) {
+            const auto& hint = func.GetPatternHint();
+            // The hint is advisory (ssa.proto): a shard that ignores it must return the same rows.
+            // An unset index reads as 0 and would bind the wrong column. An index past the arguments
+            // is a planner bug or a version skew, so it is ignored too, with a warning.
+            if (hint.HasArgumentIndex() && hint.GetArgumentIndex() >= arguments.size()) {
+                YDB_LOG_WARN("",
+                    {"event", "pattern_hint_ignored"},
+                    {"reason", "argument_index_out_of_range"},
+                    {"argument_index", hint.GetArgumentIndex()},
+                    {"arguments", arguments.size()},
+                    {"column", name.GetColumnName()});
+            } else if (hint.HasArgumentIndex()) {
+                const auto ngramSize = ColumnResolver.GetBloomNgramSize(arguments[hint.GetArgumentIndex()].GetColumnId(), hint.GetCaseSensitive());
+                if (ngramSize) {
+                    TPatternHintPolicy policy;
+                    policy.MinContainsLength = *ngramSize;
+                    auto hints = BuildLikeIndexHints(hint.GetLike().GetPattern(), hint.GetLike().GetEscape(), hint.GetCaseSensitive(),
+                        hint.GetArgumentIndex(), policy);
+                    if (!hints.empty()) {
+                        kernelLogic = std::make_shared<TLogicPatternMatch>(std::move(hints));
+                    }
+                }
+            }
         }
         return std::make_shared<TKernelFunction>(kernelFunction);
     }
@@ -77,17 +119,21 @@ TConclusion<std::shared_ptr<IStepFunction>> TProgramBuilder::MakeFunction(const 
 
     switch (func.GetId()) {
         case TId::FUNC_CMP_EQUAL:
-            kernelLogic = std::make_shared<TLogicEquals>(true);
+            kernelLogic = std::make_shared<TCompareKernel>(true, TIndexCheckOperation::EOperation::Equals);
             return std::make_shared<TSimpleFunction>(EOperation::Equal);
         case TId::FUNC_CMP_NOT_EQUAL:
             return std::make_shared<TSimpleFunction>(EOperation::NotEqual);
         case TId::FUNC_CMP_LESS:
+            kernelLogic = std::make_shared<TCompareKernel>(true, TIndexCheckOperation::EOperation::Less);
             return std::make_shared<TSimpleFunction>(EOperation::Less);
         case TId::FUNC_CMP_LESS_EQUAL:
+            kernelLogic = std::make_shared<TCompareKernel>(true, TIndexCheckOperation::EOperation::LessOrEqual);
             return std::make_shared<TSimpleFunction>(EOperation::LessEqual);
         case TId::FUNC_CMP_GREATER:
+            kernelLogic = std::make_shared<TCompareKernel>(true, TIndexCheckOperation::EOperation::Greater);
             return std::make_shared<TSimpleFunction>(EOperation::Greater);
         case TId::FUNC_CMP_GREATER_EQUAL:
+            kernelLogic = std::make_shared<TCompareKernel>(true, TIndexCheckOperation::EOperation::GreaterOrEqual);
             return std::make_shared<TSimpleFunction>(EOperation::GreaterEqual);
         case TId::FUNC_IS_NULL:
             return std::make_shared<TSimpleFunction>(EOperation::IsNull);
@@ -224,7 +270,7 @@ TConclusion<std::shared_ptr<TConstProcessor>> TProgramBuilder::MakeConstant(
         case TId::kBytes: {
             TString str = constant.GetBytes();
             return std::make_shared<TConstProcessor>(
-                std::make_shared<arrow::BinaryScalar>(std::make_shared<arrow::Buffer>((const ui8*)str.data(), str.size()), arrow::binary()),
+                std::make_shared<arrow::BinaryScalar>(arrow::Buffer::FromString(std::string(str.data(), str.size())) /* owning: str is a local copy */, arrow::binary()),
                 name.GetColumnId());
         }
         case TId::kText: {
@@ -310,12 +356,12 @@ TConclusionStatus TProgramBuilder::ReadAssign(
             if (assign.GetFunction().HasYqlOperationId() &&
                 assign.GetFunction().GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::And) {
                 auto processor =
-                    std::make_shared<TStreamLogicProcessor>(std::move(arguments), columnName.GetColumnId(), NKernels::EOperation::And);
+                    std::make_shared<TShortCircuitLogicProcessor>(std::move(arguments), columnName.GetColumnId(), NKernels::EOperation::And);
                 Builder.Add(processor);
             } else if (assign.GetFunction().HasYqlOperationId() &&
                        assign.GetFunction().GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::Or) {
                 auto processor =
-                    std::make_shared<TStreamLogicProcessor>(std::move(arguments), columnName.GetColumnId(), NKernels::EOperation::Or);
+                    std::make_shared<TShortCircuitLogicProcessor>(std::move(arguments), columnName.GetColumnId(), NKernels::EOperation::Or);
                 Builder.Add(processor);
             } else {
                 auto processor = TCalculationProcessor::Build(std::move(arguments), columnName.GetColumnId(), function.DetachResult(), kernelLogic);
@@ -428,8 +474,23 @@ TConclusionStatus TProgramBuilder::ReadGroupBy(const NKikimrSSA::TProgram::TGrou
     return TConclusionStatus::Success();
 }
 
+TConclusionStatus TProgramBuilder::ReadDistinct(const NKikimrSSA::TProgram::TDistinct& distinct) {
+    if (!distinct.HasKeyColumn() || !distinct.GetKeyColumn().HasId() || !distinct.GetKeyColumn().GetId()) {
+        return TConclusionStatus::Fail("Distinct: KeyColumn is not set");
+    }
+    GetColumnInfo(distinct.GetKeyColumn());
+    NAggregation::TWithKeysAggregationProcessor::TBuilder aggrBuilder;
+    aggrBuilder.AddKey(distinct.GetKeyColumn().GetId());
+    auto processor = aggrBuilder.Finish();
+    if (processor.IsFail()) {
+        return processor;
+    }
+    Builder.Add(processor.DetachResult());
+    return TConclusionStatus::Success();
+}
+
 TColumnInfo TProgramBuilder::GetColumnInfo(const NKikimrSSA::TProgram::TColumn& column) const {
-    AFL_VERIFY(column.HasId() && column.GetId());
+    YDB_LOG_VERIFY(column.HasId() && column.GetId());
     if (column.HasId() && column.GetId()) {
         const ui32 columnId = column.GetId();
         const TString name = ColumnResolver.GetColumnName(columnId, false);
@@ -445,7 +506,7 @@ TColumnInfo TProgramBuilder::GetColumnInfo(const NKikimrSSA::TProgram::TColumn& 
 }
 
 std::string TProgramBuilder::GenerateName(const NKikimrSSA::TProgram::TColumn& column) const {
-    AFL_VERIFY(column.HasId() && column.GetId());
+    YDB_LOG_VERIFY(column.HasId() && column.GetId());
     const auto name = ToString(column.GetId());
     return std::string(name.data(), name.size());
 }

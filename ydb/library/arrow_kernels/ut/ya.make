@@ -1,12 +1,8 @@
 UNITTEST_FOR(ydb/library/arrow_kernels)
 
-FORK_SUBTESTS()
-
-SPLIT_FACTOR(60)
-
-IF (SANITIZER_TYPE == "thread" OR WITH_VALGRIND)
+IF (SANITIZER_TYPE == "thread")
     SIZE(LARGE)
-    TAG(ya:fat)
+    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
     REQUIREMENTS(ram:16)
 ELSE()
     SIZE(MEDIUM)
@@ -14,6 +10,7 @@ ENDIF()
 
 PEERDIR(
     contrib/libs/apache/arrow
+    ydb/library/formats/arrow/helpers
 )
 
 ADDINCL(

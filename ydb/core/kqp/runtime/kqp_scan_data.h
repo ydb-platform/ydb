@@ -11,11 +11,12 @@
 #include <ydb/core/formats/arrow/permutations.h>
 #include <ydb/core/protos/table_service_config.pb.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
-#include <ydb/core/tablet_flat/flat_database.h>
+#include <ydb/core/tablet_flat/base/flat_row_eggs.h>
 
 #include <ydb/library/yql/dq/actors/protos/dq_stats.pb.h>
 #include <ydb/library/formats/arrow/validation/validation.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
+#include <yql/essentials/parser/pg_wrapper/interface/arrow.h>
 
 #include <ydb/library/actors/core/log.h>
 
@@ -94,23 +95,23 @@ public:
         : Batch(HandleBatch(mode, batch))
         , DataIndexes(std::move(dataIndexes))
     {
-        AFL_VERIFY(Batch);
-        AFL_VERIFY(Batch->num_rows());
+        YDB_LOG_VERIFY(Batch);
+        YDB_LOG_VERIFY(Batch->num_rows());
     }
 
     TBatchDataAccessor(const std::shared_ptr<arrow::Table>& batch,
         EBlockTrackingMode mode = NKikimrConfig::TTableServiceConfig::BLOCK_TRACKING_NONE)
         : Batch(HandleBatch(mode, batch)) {
-        AFL_VERIFY(Batch);
-        AFL_VERIFY(Batch->num_rows());
+        YDB_LOG_VERIFY(Batch);
+        YDB_LOG_VERIFY(Batch->num_rows());
 
     }
 
     TBatchDataAccessor(const std::shared_ptr<arrow::RecordBatch>& batch,
         EBlockTrackingMode mode = NKikimrConfig::TTableServiceConfig::BLOCK_TRACKING_NONE)
         : Batch(HandleBatch(mode, NArrow::TStatusValidator::GetValid(arrow::Table::FromRecordBatches({batch})))) {
-        AFL_VERIFY(Batch);
-        AFL_VERIFY(Batch->num_rows());
+        YDB_LOG_VERIFY(Batch);
+        YDB_LOG_VERIFY(Batch->num_rows());
 
     }
 
@@ -159,7 +160,8 @@ public:
 
         ui32 FillDataValues(NUdf::TUnboxedValue* const* result);
 
-        TScanData(const NKikimrTxDataShard::TKqpTransaction_TScanTaskMeta& meta, NYql::NDqProto::EDqStatsMode statsMode);
+        TScanData(const NKikimrTxDataShard::TKqpTransaction_TScanTaskMeta& meta, NYql::NDqProto::EDqStatsMode statsMode,
+            const TTypeEnvironment* typeEnv = nullptr);
 
         ~TScanData() = default;
 
@@ -276,8 +278,8 @@ public:
                 : IDataBatchReader(columns, systemColumns, resultColumns)
             {}
 
-            TRowBatchReader(const NKikimrTxDataShard::TKqpTransaction_TScanTaskMeta& meta)
-                : IDataBatchReader(meta)
+            TRowBatchReader(const NKikimrTxDataShard::TKqpTransaction_TScanTaskMeta& meta, const TTypeEnvironment* typeEnv = nullptr)
+                : IDataBatchReader(meta, typeEnv)
             {}
 
             ~TRowBatchReader() {
@@ -341,8 +343,8 @@ public:
                 : IDataBatchReader(columns, systemColumns, resultColumns)
             {}
 
-            TBlockBatchReader(const NKikimrTxDataShard::TKqpTransaction_TScanTaskMeta& meta)
-                : IDataBatchReader(meta)
+            TBlockBatchReader(const NKikimrTxDataShard::TKqpTransaction_TScanTaskMeta& meta, const TTypeEnvironment* typeEnv = nullptr)
+                : IDataBatchReader(meta, typeEnv)
             {}
 
             ~TBlockBatchReader() {
@@ -389,6 +391,7 @@ public:
             };
 
             TQueue<TBlockBatch> BlockBatches;
+            TVector<std::optional<NYql::TColumnConverter>> CachedPgConverters;
         };
 
         std::unique_ptr<IDataBatchReader> BatchReader;
@@ -405,7 +408,7 @@ public:
         const TSmallVec<TColumn>& columns, const TSmallVec<TColumn>& systemColumns, const TSmallVec<bool>& skipNullKeys);
 
     void AddTableScan(ui32 callableId, const NKikimrTxDataShard::TKqpTransaction_TScanTaskMeta& meta,
-        NYql::NDqProto::EDqStatsMode statsMode);
+        NYql::NDqProto::EDqStatsMode statsMode, const TTypeEnvironment* typeEnv = nullptr);
 
     TScanData& GetTableScan(ui32 callableId);
     TMap<ui32, TScanData>& GetTableScans();
@@ -423,7 +426,7 @@ private:
     TMap<ui32, TScanData> Scans;
 };
 
-TIntrusivePtr<IKqpTableReader> CreateKqpTableReader(TKqpScanComputeContext::TScanData& scanData, TInstant& startTs, bool& inputConsumed);
+TIntrusivePtr<IKqpTableReader> CreateKqpTableReader(TKqpScanComputeContext::TScanData& scanData, TInstant& startTs, ui64& inputsConsumed);
 
 } // namespace NMiniKQL
 } // namespace NKikimr

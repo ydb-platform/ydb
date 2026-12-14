@@ -13,14 +13,7 @@
 #include <util/generic/map.h>
 #include <util/generic/hash_set.h>
 
-#if defined BLOG_D || defined BLOG_I || defined BLOG_ERROR || defined BLOG_TRACE
-#error log macro definition clash
-#endif
-
-#define BLOG_D(stream) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::STATESTORAGE, stream)
-#define BLOG_I(stream) LOG_INFO_S(*TlsActivationContext, NKikimrServices::STATESTORAGE, stream)
-#define BLOG_W(stream) LOG_WARN_S(*TlsActivationContext, NKikimrServices::STATESTORAGE, stream)
-#define BLOG_ERROR(stream) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::STATESTORAGE, stream)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::STATESTORAGE
 
 namespace NKikimr {
 
@@ -232,7 +225,8 @@ class TStateStorageReplica : public TActorBootstrapped<TStateStorageReplica> {
 
     void Handle(TEvStateStorage::TEvReplicaLookup::TPtr &ev) {
         TEvStateStorage::TEvReplicaLookup *msg = ev->Get();
-        BLOG_D("Replica::Handle ev: " << msg->ToString());
+        YDB_LOG_DEBUG("Replica::Handle",
+            {"ev", msg->ToString()});
 
         CheckConfigVersion(ev->Sender, msg);
 
@@ -262,7 +256,8 @@ class TStateStorageReplica : public TActorBootstrapped<TStateStorageReplica> {
 
     void Handle(TEvStateStorage::TEvReplicaUpdate::TPtr &ev) {
         TEvStateStorage::TEvReplicaUpdate *msg = ev->Get();
-        BLOG_D("Replica::Handle ev: " << msg->ToString());
+        YDB_LOG_DEBUG("Replica::Handle",
+            {"ev", msg->ToString()});
 
         CheckConfigVersion(ev->Sender, msg);
 
@@ -309,7 +304,8 @@ class TStateStorageReplica : public TActorBootstrapped<TStateStorageReplica> {
 
     void Handle(TEvStateStorage::TEvReplicaCleanup::TPtr &ev) {
         const auto &record = ev->Get()->Record;
-        BLOG_D("Replica::Handle ev: " << ev->Get()->ToString());
+        YDB_LOG_DEBUG("Replica::Handle",
+            {"ev", ev->Get()->ToString()});
         const ui64 tabletId = record.GetTabletID();
         const TActorId proposedLeader = ActorIdFromProto(record.GetProposedLeader());
 
@@ -320,7 +316,8 @@ class TStateStorageReplica : public TActorBootstrapped<TStateStorageReplica> {
             return;
 
         if (tabletIt->second.Followers) {
-            BLOG_ERROR("trying to cleanup entry with attached followers. Suspicious! TabletId: " << tabletId);
+            YDB_LOG_ERROR("Trying to cleanup entry with attached followers. Suspicious!",
+                {"tabletId", tabletId});
             return;
         }
 
@@ -330,7 +327,8 @@ class TStateStorageReplica : public TActorBootstrapped<TStateStorageReplica> {
 
     void Handle(TEvStateStorage::TEvReplicaDelete::TPtr &ev) {
         TEvStateStorage::TEvReplicaDelete *msg = ev->Get();
-        BLOG_D("Replica::Handle ev: " << msg->ToString());
+        YDB_LOG_DEBUG("Replica::Handle",
+            {"ev", msg->ToString()});
         const ui64 tabletId = msg->Record.GetTabletID();
 
         CheckConfigVersion(ev->Sender, msg);
@@ -356,7 +354,11 @@ class TStateStorageReplica : public TActorBootstrapped<TStateStorageReplica> {
         ui64 msgGuid = msg->Record.GetClusterStateGuid();
         Y_ABORT_UNLESS(Info);
         if (Info->ClusterStateGeneration < msgGeneration || (Info->ClusterStateGeneration == msgGeneration && Info->ClusterStateGuid != msgGuid)) {
-            BLOG_D("Replica TEvNodeWardenNotifyConfigMismatch: Info->ClusterStateGeneration=" << Info->ClusterStateGeneration << " msgGeneration=" << msgGeneration <<" Info->ClusterStateGuid=" << Info->ClusterStateGuid << " msgGuid=" << msgGuid);
+            YDB_LOG_DEBUG("Replica TEvNodeWardenNotifyConfigMismatch",
+                {"clusterStateGeneration", Info->ClusterStateGeneration},
+                {"msgGeneration", msgGeneration},
+                {"clusterStateGuid", Info->ClusterStateGuid},
+                {"msgGuid", msgGuid});
             Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()),
                 new NStorage::TEvNodeWardenNotifyConfigMismatch(sender.NodeId(), msgGeneration, msgGuid));
         }
@@ -364,7 +366,8 @@ class TStateStorageReplica : public TActorBootstrapped<TStateStorageReplica> {
 
     void Handle(TEvStateStorage::TEvReplicaLock::TPtr &ev) {
         TEvStateStorage::TEvReplicaLock *msg = ev->Get();
-        BLOG_D("Replica::Handle ev: " << msg->ToString());
+        YDB_LOG_DEBUG("Replica::Handle",
+            {"ev", msg->ToString()});
         const ui64 tabletId = msg->Record.GetTabletID();
         const TActorId &sender = ev->Sender;
 
@@ -401,10 +404,11 @@ class TStateStorageReplica : public TActorBootstrapped<TStateStorageReplica> {
     void Handle(TEvStateStorage::TEvReplicaRegFollower::TPtr &ev) {
         const NKikimrStateStorage::TEvRegisterFollower &record = ev->Get()->Record;
 
-        BLOG_D("Replica::Handle received TEvReplicaRegFollower for tabletId " << record.GetTabletID()
-            << ", followerId " << ((record.HasFollowerId()) ? ToString(record.GetFollowerId()) : "UNSET")
-            << ", followerActorId " << record.GetFollower()
-            << ", followerTabletActorId " << record.GetFollowerTablet());
+        YDB_LOG_DEBUG("Replica::Handle received TEvReplicaRegFollower",
+            {"tabletId", record.GetTabletID()},
+            {"followerId", ((record.HasFollowerId()) ? ToString(record.GetFollowerId()) : "UNSET")},
+            {"followerActorId", record.GetFollower()},
+            {"followerTabletActorId", record.GetFollowerTablet()});
 
         CheckConfigVersion(ev->Sender, ev->Get());
         const ui64 tabletId = record.GetTabletID();
@@ -421,43 +425,45 @@ class TStateStorageReplica : public TActorBootstrapped<TStateStorageReplica> {
 
         auto insIt = x.Followers.emplace(ev->Sender, TFollowerEntryInfo(followerId, follower, tablet, isCandidate));
         TFollowerEntryInfo &followerInfo = insIt.first->second;
+        bool hasChanges = insIt.second;
 
         if (insIt.second == false) { // already known
             Y_ABORT_UNLESS(insIt.first->second.FollowerSys == follower);
 
-            const bool hasChanges =
+            hasChanges =
                 (followerInfo.FollowerId != followerId)
                 || (followerInfo.FollowerTablet != tablet)
                 || (followerInfo.Candidate != isCandidate);
 
-            if (!hasChanges)
-                return;
-
-            followerInfo.FollowerId = followerId;
-            followerInfo.Candidate = isCandidate;
-            followerInfo.FollowerTablet = tablet;
+            if (hasChanges) {
+                followerInfo.FollowerId = followerId;
+                followerInfo.Candidate = isCandidate;
+                followerInfo.FollowerTablet = tablet;
+            }
         } else { // new entry
             auto indIt = FollowerIndex[follower.NodeId()].insert(std::make_pair(tabletId, 1));
             if (indIt.second == false)
                 ++indIt.first->second;
-
-            // and now send ping to detect lost unreg event and subscribe to session
-            Send(ev->Sender, // ping replica guardian, not tablet as follower could be promoted to leader
-                new TEvTablet::TEvPing(tabletId, 0),
-                IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession,
-                tabletId);
         }
 
-        if (x.CurrentGuardian)
+        // Acknowledge updates and retries as well as new registrations. The
+        // guardian also uses the ping to clear its missing-replica status.
+        Send(ev->Sender, // ping replica guardian, not tablet as follower could be promoted to leader
+            new TEvTablet::TEvPing(tabletId, 0),
+            IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession,
+            tabletId);
+
+        if (hasChanges && x.CurrentGuardian)
             NotifyWithTabletInfo(x.CurrentGuardian, tabletId, 0, &x);
     }
 
     void Handle(TEvStateStorage::TEvReplicaUnregFollower::TPtr &ev) {
         const NKikimrStateStorage::TEvUnregisterFollower &record = ev->Get()->Record;
 
-        BLOG_D("Replica::Handle received TEvReplicaUnregFollower for tabletId " << record.GetTabletID()
-            << ", followerId " << ((record.HasFollowerId()) ? ToString(record.GetFollowerId()) : "UNSET")
-            << ", followerActorId " << record.GetFollower());
+        YDB_LOG_DEBUG("Replica::Handle received TEvReplicaUnregFollower",
+            {"tabletId", record.GetTabletID()},
+            {"followerId", ((record.HasFollowerId()) ? ToString(record.GetFollowerId()) : "UNSET")},
+            {"followerActorId", record.GetFollower()});
 
         const ui64 tabletId = record.GetTabletID();
         CheckConfigVersion(ev->Sender, ev->Get());
@@ -546,8 +552,9 @@ public:
             hFunc(TEvStateStorage::TEvUpdateGroupConfig, Handle);
 
             default:
-                BLOG_W("Replica::StateInit unexpected event type# " << ev->GetTypeRewrite()
-                    << " event: " << ev->ToString());
+                YDB_LOG_WARN("Replica::StateInit unexpected event",
+                    {"type", ev->GetTypeRewrite()},
+                    {"event", ev->ToString()});
                 break;
         }
     }

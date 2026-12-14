@@ -5,6 +5,8 @@
 
 #include <yt/yt/core/profiling/timing.h>
 
+#include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
+
 #include <util/random/shuffle.h>
 
 namespace NYT::NConcurrency {
@@ -53,7 +55,7 @@ void TFairThrottlerBucketConfig::Register(TRegistrar registrar)
     registrar.Parameter("guarantee", &TThis::Guarantee)
         .Default();
 
-    registrar.Parameter("relative_guaratee", &TThis::RelativeGuarantee)
+    registrar.Parameter("relative_guarantee", &TThis::RelativeGuarantee)
         .Default();
 }
 
@@ -244,10 +246,9 @@ public:
         request->Promise.OnCanceled(BIND(&TBucketThrottleRequest::Cancel, MakeWeak(request)));
         request->Promise.ToFuture().Subscribe(BIND(&TBucketThrottler::OnRequestComplete, MakeWeak(this), amount));
 
-        YT_LOG_DEBUG(
-            "Started waiting for throttler (Amount: %v, RequestId: %v)",
-            amount,
-            request->RequestId);
+        YT_TLOG_DEBUG("Started waiting for throttler")
+            .With("Amount", amount)
+            .With("RequestId", request->RequestId);
 
         auto guard = Guard(Lock_);
         Queue_.push_back(request);
@@ -258,10 +259,11 @@ public:
     {
         YT_VERIFY(amount >= 0);
 
+        auto sharedBucket = SharedBucket_.Acquire();
         auto available = Quota_.GetValue();
         auto globalAvailable = IsLimited()
             ? 0
-            : std::max<i64>(0, SharedBucket_->Limit.GetValue());
+            : std::max<i64>(0, sharedBucket->Limit.GetValue());
 
         if (amount > available + globalAvailable) {
             return false;
@@ -269,7 +271,7 @@ public:
 
         auto globalConsumed = std::clamp<i64>(amount - available, 0, globalAvailable);
         Quota_.Acquire(amount - globalConsumed);
-        SharedBucket_->Limit.Acquire(globalConsumed);
+        sharedBucket->Limit.Acquire(globalConsumed);
 
         ValueCounter_.Increment(amount);
         Usage_ += amount;
@@ -281,16 +283,17 @@ public:
     {
         YT_VERIFY(amount >= 0);
 
+        auto sharedBucket = SharedBucket_.Acquire();
         auto available = Quota_.GetValue();
         auto globalAvailable = IsLimited()
             ? 0
-            : std::max<i64>(0, SharedBucket_->Limit.GetValue());
+            : std::max<i64>(0, sharedBucket->Limit.GetValue());
 
         auto consumed = std::min(amount, available + globalAvailable);
 
         auto globalConsumed = std::clamp<i64>(consumed - available, 0, globalAvailable);
         Quota_.Acquire(consumed - globalConsumed);
-        SharedBucket_->Limit.Acquire(globalConsumed);
+        sharedBucket->Limit.Acquire(globalConsumed);
 
         ValueCounter_.Increment(consumed);
         Usage_ += consumed;
@@ -302,15 +305,16 @@ public:
     {
         YT_VERIFY(amount >= 0);
 
+        auto sharedBucket = SharedBucket_.Acquire();
         auto available = Quota_.GetValue();
         // NB: Shared bucket limit can get below zero because resource acquisition is racy.
         auto globalAvailable = IsLimited()
             ? 0
-            : std::max<i64>(0, SharedBucket_->Limit.GetValue());
+            : std::max<i64>(0, sharedBucket->Limit.GetValue());
 
         auto globalConsumed = std::clamp<i64>(amount - available, 0, globalAvailable);
         Quota_.Acquire(amount - globalConsumed);
-        SharedBucket_->Limit.Acquire(globalConsumed);
+        sharedBucket->Limit.Acquire(globalConsumed);
 
         ValueCounter_.Increment(amount);
         Usage_ += amount;
@@ -358,8 +362,9 @@ public:
 
     i64 GetAvailable() const override
     {
+        auto sharedBucket = SharedBucket_.Acquire();
         auto available = Quota_.GetValue();
-        auto globalAvailable = IsLimited() ? 0 : SharedBucket_->Limit.GetValue();
+        auto globalAvailable = IsLimited() ? 0 : sharedBucket->Limit.GetValue();
         return available + globalAvailable;
     }
 
@@ -466,6 +471,11 @@ public:
         }
     }
 
+    void SetSharedBucket(const TSharedBucketPtr& sharedBucket)
+    {
+        SharedBucket_.Store(sharedBucket);
+    }
+
     bool IsLimited() const
     {
         return Limited_.load();
@@ -473,7 +483,7 @@ public:
 
 private:
     const NLogging::TLogger Logger;
-    const TSharedBucketPtr SharedBucket_;
+    TAtomicIntrusivePtr<TSharedBucket> SharedBucket_;
     const NProfiling::TProfiler Profiler_;
     const NProfiling::TCounter ValueCounter_;
     const NProfiling::TCounter ReleasedCounter_;
@@ -491,7 +501,7 @@ private:
 
     std::atomic<TDuration> DistributionPeriod_{};
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, Lock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
     std::deque<TBucketThrottleRequestPtr> Queue_;
 
     void OnRequestComplete(i64 amount, const TError& /*error*/)
@@ -521,15 +531,12 @@ public:
         , SharedBucket_(New<TSharedBucket>(
             Config_->GlobalAccumulationTicks,
             Profiler_,
-            GetSharedBucketValue()))
+            GetSharedBucketValue(Ipc_)))
     {
-        if (Ipc_) {
-            Profiler_.AddFuncGauge("/leader", MakeStrong(this), [this] {
-                return IsLeader_.load();
-            });
-        } else {
-            IsLeader_ = true;
-        }
+        IsLeader_ = !Ipc_;
+        Profiler_.AddFuncGauge("/leader", MakeStrong(this), [this] {
+            return IsLeader_.load();
+        });
 
         Profiler_.AddFuncGauge("/total_limit", MakeStrong(this), [this] {
             auto guard = Guard(Lock_);
@@ -543,50 +550,44 @@ public:
         const std::string& name,
         TFairThrottlerBucketConfigPtr config) final
     {
-        if (!config) {
-            config = New<TFairThrottlerBucketConfig>();
-        }
-
         auto guard = Guard(Lock_);
-        if (auto it = Buckets_.find(name); it != Buckets_.end()) {
-            it->second.Throttler->Update(Config_, config);
-
-            it->second.Config = std::move(config);
-
-            return it->second.Throttler;
-        }
-
-        auto throttler = New<TBucketThrottler>(
-            Logger().WithTag("Bucket: %v", name),
-            Profiler_.WithTag("bucket", name),
-            SharedBucket_,
-            Config_);
-
-        throttler->Update(Config_, config);
-
-        IFairThrottlerIpcBucketPtr ipcBucket;
-        if (Ipc_) {
-            ipcBucket = Ipc_->CreateBucket();
-        }
-
-        Buckets_[name] = TBucket{
-            .Config = std::move(config),
-            .Throttler = throttler,
-            .IpcBucket = ipcBucket,
-        };
-
-        return throttler;
+        return CreateBucketThrottler(name, std::move(config), Config_, Ipc_, SharedBucket_);
     }
 
     void Reconfigure(
         TFairThrottlerConfigPtr config,
         const THashMap<std::string, TFairThrottlerBucketConfigPtr>& buckets) final
     {
-        for (const auto& [name, config] : buckets) {
-            CreateBucketThrottler(name, config);
+        auto guard = Guard(Lock_);
+        bool ipcChanged = Config_->IpcPath != config->IpcPath || Config_->UseShmem != config->UseShmem;
+        auto ipc = Ipc_;
+        auto sharedBucket = SharedBucket_;
+        if (ipcChanged) {
+            ipc = config->IpcPath
+                ? CreateFairThrottlerFileIpc(*config->IpcPath, config->UseShmem, Logger)
+                : nullptr;
+            sharedBucket = New<TSharedBucket>(
+                config->GlobalAccumulationTicks,
+                Profiler_,
+                GetSharedBucketValue(ipc));
         }
 
-        auto guard = Guard(Lock_);
+        auto bucketConfigs = buckets;
+        for (const auto& [name, bucket] : Buckets_) {
+            bucketConfigs.emplace(name, bucket.Config);
+        }
+        for (const auto& [name, bucketConfig] : bucketConfigs) {
+            CreateBucketThrottler(name, bucketConfig, config, ipc, sharedBucket);
+        }
+
+        Ipc_ = std::move(ipc);
+        SharedBucket_ = std::move(sharedBucket);
+        if (ipcChanged) {
+            IsLeader_ = !Ipc_;
+            YT_TLOG_INFO("Fair throttler IPC reconfigured")
+                .With("IpcPath", config->IpcPath)
+                .With("UseShmem", config->UseShmem);
+        }
         Config_ = std::move(config);
     }
 
@@ -603,27 +604,58 @@ private:
         IFairThrottlerIpcBucketPtr IpcBucket;
     };
 
-    // Protects all Config_ and Buckets_.
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, Lock_);
+    // Protects configuration, buckets, IPC state and limit updates.
+    YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
     TFairThrottlerConfigPtr Config_;
     THashMap<std::string, TBucket> Buckets_;
 
-    const IFairThrottlerIpcPtr Ipc_;
-    const TSharedBucketPtr SharedBucket_;
+    IFairThrottlerIpcPtr Ipc_;
+    TSharedBucketPtr SharedBucket_;
 
-    TAtomicValuePtr GetSharedBucketValue()
+    IThroughputThrottlerPtr CreateBucketThrottler(
+        const std::string& name,
+        TFairThrottlerBucketConfigPtr bucketConfig,
+        const TFairThrottlerConfigPtr& config,
+        const IFairThrottlerIpcPtr& ipc,
+        const TSharedBucketPtr& sharedBucket)
     {
-        return Ipc_
+        if (!bucketConfig) {
+            bucketConfig = New<TFairThrottlerBucketConfig>();
+        }
+
+        TBucket bucket;
+        auto it = Buckets_.find(name);
+        if (it != Buckets_.end()) {
+            bucket = it->second;
+        } else {
+            bucket.Throttler = New<TBucketThrottler>(
+                Logger().WithTag("Bucket", name),
+                Profiler_.WithTag("bucket", name),
+                sharedBucket,
+                config);
+        }
+        if (it == Buckets_.end() || sharedBucket != SharedBucket_) {
+            bucket.IpcBucket = ipc ? ipc->CreateBucket() : nullptr;
+            bucket.Throttler->SetSharedBucket(sharedBucket);
+        }
+        bucket.Config = std::move(bucketConfig);
+        bucket.Throttler->Update(config, bucket.Config);
+        auto throttler = bucket.Throttler;
+        Buckets_[name] = std::move(bucket);
+        return throttler;
+    }
+
+    TAtomicValuePtr GetSharedBucketValue(const IFairThrottlerIpcPtr& ipc)
+    {
+        return ipc
             ? TAtomicValuePtr(
-                &Ipc_->GetState()->Value,
-                [ipc = Ipc_] (auto /*ptr*/) { })
+                &ipc->GetState()->Value,
+                [ipc] (auto /*ptr*/) { })
             : nullptr;
     }
 
     void DoUpdateLeader()
     {
-        auto guard = Guard(Lock_);
-
         std::vector<double> weights;
         weights.reserve(Buckets_.size());
 
@@ -733,23 +765,21 @@ private:
 
         RefillFromSharedBucket();
 
-        YT_LOG_DEBUG("Fair throttler tick (SharedBucket: %v, TickLimit: %v, FreeQuota: %v, DroppedQuota: %v)",
-            SharedBucket_->Limit.GetValue(),
-            tickLimit, // How many bytes was distributed?
-            freeQuota, // How many bytes was left unconsumed?
-            droppedQuota);
+        YT_TLOG_DEBUG("Fair throttler tick")
+            .With("SharedBucket", SharedBucket_->Limit.GetValue())
+            .With("TickLimit", tickLimit)
+            .With("FreeQuota", freeQuota)
+            .With("DroppedQuota", droppedQuota);
 
-        YT_LOG_DEBUG("Fair throttler tick details (BucketIncome: %v, BucketUsage: %v, BucketDemands: %v, BucketQuota: %v)",
-            bucketIncome,
-            bucketUsage,
-            bucketDemands,
-            bucketQuota);
+        YT_TLOG_DEBUG("Fair throttler tick details")
+            .With("BucketIncome", bucketIncome)
+            .With("BucketUsage", bucketUsage)
+            .With("BucketDemands", bucketDemands)
+            .With("BucketQuota", bucketQuota);
     }
 
     void DoUpdateFollower()
     {
-        auto guard = Guard(Lock_);
-
         THashMap<std::string, i64> bucketIncome;
         THashMap<std::string, i64> bucketUsage;
         THashMap<std::string, i64> bucketDemands;
@@ -787,16 +817,16 @@ private:
 
         RefillFromSharedBucket();
 
-        YT_LOG_DEBUG("Fair throttler tick (SharedBucket: %v, InFlow: %v, OutFlow: %v)",
-            SharedBucket_->Limit.GetValue(),
-            inFlow,
-            outFlow);
+        YT_TLOG_DEBUG("Fair throttler tick")
+            .With("SharedBucket", SharedBucket_->Limit.GetValue())
+            .With("InFlow", inFlow)
+            .With("OutFlow", outFlow);
 
-        YT_LOG_DEBUG("Fair throttler tick details (BucketIncome: %v, BucketUsage: %v, BucketDemands: %v, BucketQuota: %v)",
-            bucketIncome,
-            bucketUsage,
-            bucketDemands,
-            bucketQuota);
+        YT_TLOG_DEBUG("Fair throttler tick details")
+            .With("BucketIncome", bucketIncome)
+            .With("BucketUsage", bucketUsage)
+            .With("BucketDemands", bucketDemands)
+            .With("BucketQuota", bucketQuota);
     }
 
     void RefillFromSharedBucket()
@@ -823,10 +853,12 @@ private:
 
     void UpdateLimits(TInstant at)
     {
+        auto guard = Guard(Lock_);
+
         if (!IsLeader_ && Ipc_->TryLock()) {
             IsLeader_ = true;
 
-            YT_LOG_DEBUG("Throttler is leader");
+            YT_TLOG_DEBUG("Throttler is leader");
         }
 
         if (IsLeader_) {
@@ -835,7 +867,6 @@ private:
             DoUpdateFollower();
         }
 
-        auto guard = Guard(Lock_);
         ScheduleLimitUpdate(at + Config_->DistributionPeriod);
     }
 
@@ -894,11 +925,11 @@ std::vector<i64> IFairThrottler::ComputeFairDistribution(
     for ( ; i < std::ssize(weights); ++i) {
         auto [targetShare, targetIndex] = queue[i];
 
-        YT_LOG_TRACE("Examining bucket (Index: %v, TargetShare: %v, RemainingWeight: %v, RemainingCapacity: %v)",
-            targetIndex,
-            targetShare,
-            remainingWeight,
-            remainingCapacity);
+        YT_TLOG_TRACE("Examining bucket")
+            .With("Index", targetIndex)
+            .With("TargetShare", targetShare)
+            .With("RemainingWeight", remainingWeight)
+            .With("RemainingCapacity", remainingCapacity);
 
         if (targetShare * remainingWeight >= static_cast<double>(remainingCapacity)) {
             break;
@@ -908,9 +939,9 @@ std::vector<i64> IFairThrottler::ComputeFairDistribution(
         remainingCapacity -= totalLimits[targetIndex];
         remainingWeight -= weights[targetIndex];
 
-        YT_LOG_TRACE("Satisfied demand (Index: %v, Capacity: %v)",
-            targetIndex,
-            totalLimits[targetIndex]);
+        YT_TLOG_TRACE("Satisfied demand")
+            .With("Index", targetIndex)
+            .With("Capacity", totalLimits[targetIndex]);
     }
 
     auto finalShare = Max<double>(remainingCapacity, 0l) / Max(remainingWeight, 0.01);
@@ -918,9 +949,9 @@ std::vector<i64> IFairThrottler::ComputeFairDistribution(
         auto bucketIndex = queue[j].second;
         totalLimits[bucketIndex] = weights[bucketIndex] * finalShare;
 
-        YT_LOG_TRACE("Distributed remains (Index: %v, Capacity: %v)",
-            bucketIndex,
-            totalLimits[bucketIndex]);
+        YT_TLOG_TRACE("Distributed remains")
+            .With("Index", bucketIndex)
+            .With("Capacity", totalLimits[bucketIndex]);
     }
 
     return totalLimits;

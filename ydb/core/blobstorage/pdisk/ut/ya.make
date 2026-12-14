@@ -2,14 +2,11 @@ UNITTEST_FOR(ydb/core/blobstorage/pdisk)
 
 FORK_SUBTESTS()
 
-IF (WITH_VALGRIND)
-    ENV(VALGRIND_OPTS=--max-stackframe=16000000)
-ENDIF()
-
-IF (SANITIZER_TYPE OR WITH_VALGRIND)
+REQUIREMENTS(cpu:1)
+IF (SANITIZER_TYPE)
     SPLIT_FACTOR(20)
     SIZE(LARGE)
-    TAG(ya:fat)
+    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
 ELSE()
     SIZE(MEDIUM)
 ENDIF()
@@ -35,15 +32,19 @@ ENDIF()
 
 SRCS(
     blobstorage_pdisk_blockdevice_ut.cpp
+    blobstorage_pdisk_compaction_arbiter_ut.cpp
     blobstorage_pdisk_crypto_ut.cpp
+    blobstorage_pdisk_device_overestimation_ut.cpp
     blobstorage_pdisk_log_cache_ut.cpp
     blobstorage_pdisk_restore_ut.cpp
+    blobstorage_pdisk_scheduler_ut.cpp
     blobstorage_pdisk_ut.cpp
     blobstorage_pdisk_ut_actions.cpp
     blobstorage_pdisk_ut_color_limits.cpp
     blobstorage_pdisk_ut_context.cpp
     blobstorage_pdisk_ut_env.cpp
     blobstorage_pdisk_ut_helpers.cpp
+    blobstorage_pdisk_ut_log_restart.cpp
     blobstorage_pdisk_ut_races.cpp
     blobstorage_pdisk_ut_run.cpp
     blobstorage_pdisk_ut_sectormap.cpp

@@ -8,7 +8,12 @@
 #include <ydb/library/formats/arrow/replace_key.h>
 #include <ydb/services/bg_tasks/abstract/interface.h>
 
+#include <functional>
+#include <optional>
+
 namespace NKikimr::NOlap::NStorageOptimizer::NLCBuckets {
+
+using TMayUsePortion = std::function<bool(const TPortionInfo::TConstPtr&)>;
 
 class TOrderedPortion {
 private:
@@ -17,7 +22,7 @@ private:
 
 public:
     const TPortionInfo::TConstPtr& GetPortion() const {
-        AFL_VERIFY(Portion);
+        YDB_LOG_VERIFY(Portion);
         return Portion;
     }
 
@@ -27,12 +32,14 @@ public:
 
     TOrderedPortion(const TPortionInfo::TConstPtr& portion)
         : Portion(portion)
-        , Start(portion->IndexKeyStart()) {
+        , Start(portion->IndexKeyStart())
+    {
     }
 
     TOrderedPortion(const TPortionInfo::TPtr& portion)
         : Portion(portion)
-        , Start(portion->IndexKeyStart()) {
+        , Start(portion->IndexKeyStart())
+    {
     }
 
     friend bool operator<(const NArrow::TSimpleRow& item, const TOrderedPortion& portion) {
@@ -54,7 +61,7 @@ public:
     }
 
     bool operator<(const TOrderedPortion& item) const {
-        AFL_VERIFY(Portion->GetPathId() == item.Portion->GetPathId());
+        YDB_LOG_VERIFY(Portion->GetPathId() == item.Portion->GetPathId());
         auto cmp = Start.CompareNotNull(item.Start);
         if (cmp == std::partial_ordering::equivalent) {
             return Portion->GetPortionId() < item.Portion->GetPortionId();
@@ -64,7 +71,7 @@ public:
     }
 
     bool operator==(const TOrderedPortion& item) const {
-        AFL_VERIFY(Portion->GetPathId() == item.Portion->GetPathId());
+        YDB_LOG_VERIFY(Portion->GetPathId() == item.Portion->GetPathId());
         return Portion->GetPortionId() == item.Portion->GetPortionId();
     }
 };
@@ -79,7 +86,8 @@ public:
     TChainAddress(const ui64 from, const ui64 to, const bool lastIsSeparator)
         : FromPortionId(from)
         , ToPortionId(to)
-        , LastIsSeparator(lastIsSeparator) {
+        , LastIsSeparator(lastIsSeparator)
+    {
     }
 
     bool operator<(const TChainAddress& item) const {
@@ -94,8 +102,8 @@ public:
 class TPortionsChain {
 private:
     std::vector<TPortionInfo::TConstPtr> Portions;
-
     TPortionInfo::TConstPtr NotIncludedNextPortion;
+    bool ConsistBlockedPortions;
 
 public:
     const std::vector<TPortionInfo::TConstPtr>& GetPortions() const {
@@ -106,25 +114,35 @@ public:
         return NotIncludedNextPortion;
     }
 
+    bool HasBlockedPortions() const {
+        return ConsistBlockedPortions;
+    }
+
     TChainAddress GetAddress() const {
         if (Portions.size()) {
             return TChainAddress(Portions.front()->GetPortionId(),
                 NotIncludedNextPortion ? NotIncludedNextPortion->GetPortionId() : Portions.back()->GetPortionId(), !!NotIncludedNextPortion);
         } else {
-            AFL_VERIFY(NotIncludedNextPortion);
+            YDB_LOG_VERIFY(NotIncludedNextPortion);
             return TChainAddress(NotIncludedNextPortion->GetPortionId(), NotIncludedNextPortion->GetPortionId(), true);
         }
     }
 
-    TPortionsChain(const std::vector<TPortionInfo::TConstPtr>& portions, const TPortionInfo::TConstPtr& notIncludedNextPortion)
+    TPortionsChain(const std::vector<TPortionInfo::TConstPtr>& portions, const TPortionInfo::TConstPtr& notIncludedNextPortion,
+        const bool consistBlockedPortions)
         : Portions(portions)
-        , NotIncludedNextPortion(notIncludedNextPortion) {
-        AFL_VERIFY(Portions.size() || !!NotIncludedNextPortion);
+        , NotIncludedNextPortion(notIncludedNextPortion)
+        , ConsistBlockedPortions(consistBlockedPortions)
+    {
+        YDB_LOG_VERIFY(Portions.size() || !!NotIncludedNextPortion || ConsistBlockedPortions);
     }
 };
 
 class TCompactionTaskData {
 private:
+    static constexpr ui64 DefaultMemoryUsageLimit = ((ui64)512) << 20;
+    static constexpr ui64 DefaultPortionsCountLimit = 10000;
+
     YDB_ACCESSOR_DEF(std::vector<TPortionInfo::TConstPtr>, Portions);
     const TPositiveControlInteger TargetCompactionLevel;
     std::shared_ptr<NCompaction::TGeneralCompactColumnEngineChanges::IMemoryPredictor> Predictor =
@@ -142,6 +160,8 @@ private:
     std::vector<TPortionsChain> Chains;
     std::optional<NArrow::TSimpleRow> StopSeparation;
     std::optional<ui64> ExpectedPortionSize;
+    ui64 MemoryUsageLimit = DefaultMemoryUsageLimit;
+    ui64 PortionsCountLimit = DefaultPortionsCountLimit;
 
 public:
     ui64 GetTargetCompactionLevel() const {
@@ -153,7 +173,7 @@ public:
     }
 
     void SetStopSeparation(const NArrow::TSimpleRow& point) {
-        AFL_VERIFY(!StopSeparation);
+        YDB_LOG_VERIFY(!StopSeparation);
         StopSeparation = point;
     }
 
@@ -174,13 +194,6 @@ public:
         } else {
             return Portions;
         }
-        auto moveIds = GetMovePortionIds();
-        for (auto&& i : Portions) {
-            if (!moveIds.contains(i->GetPortionId())) {
-                result.emplace_back(i);
-            }
-        }
-        return result;
     }
 
     std::vector<TPortionInfo::TConstPtr> GetMovePortions() const {
@@ -239,8 +252,8 @@ public:
     std::vector<NArrow::NMerger::TSortableBatchPosition> GetFinishPoints(const bool withMoved);
 
     void AddCurrentLevelPortion(const TPortionInfo::TConstPtr& portion, std::optional<TPortionsChain>&& chain, const bool repackMoved) {
-        AFL_VERIFY(UsedPortionIds.emplace(portion->GetPortionId()).second);
-        AFL_VERIFY(CurrentLevelPortionIds.emplace(portion->GetPortionId()).second);
+        YDB_LOG_VERIFY(UsedPortionIds.emplace(portion->GetPortionId()).second);
+        YDB_LOG_VERIFY(CurrentLevelPortionIds.emplace(portion->GetPortionId()).second);
         Portions.emplace_back(portion);
         CurrentLevelPortionsInfo.AddPortion(portion);
         if (repackMoved || (chain && chain->GetPortions().size())) {
@@ -255,13 +268,13 @@ public:
                 Chains.emplace_back(std::move(*chain));
                 for (auto&& i : Chains.back().GetPortions()) {
                     if (!UsedPortionIds.emplace(i->GetPortionId()).second) {
-                        AFL_VERIFY(NextLevelPortionIds.contains(i->GetPortionId()));
+                        YDB_LOG_VERIFY(NextLevelPortionIds.contains(i->GetPortionId()));
                         continue;
                     }
                     TargetLevelPortionsInfo.AddPortion(i);
                     Portions.emplace_back(i);
                     MemoryUsage = Predictor->AddPortion(i);
-                    AFL_VERIFY(NextLevelPortionIds.emplace(i->GetPortionId()).second);
+                    YDB_LOG_VERIFY(NextLevelPortionIds.emplace(i->GetPortionId()).second);
                 }
             }
         }
@@ -271,20 +284,24 @@ public:
         if (Portions.size() <= 1) {
             return true;
         }
-        return MemoryUsage < (((ui64)512) << 20) && CurrentLevelPortionsInfo.GetCount() + TargetLevelPortionsInfo.GetCount() < 10000 &&
-               Portions.size() < 10000;
+        return MemoryUsage < MemoryUsageLimit && CurrentLevelPortionsInfo.GetCount() + TargetLevelPortionsInfo.GetCount() < PortionsCountLimit &&
+               Portions.size() < PortionsCountLimit;
     }
 
-    TCompactionTaskData(const ui64 targetCompactionLevel, const std::optional<ui64> expectedPortionSize = std::nullopt)
+    TCompactionTaskData(const ui64 targetCompactionLevel, std::optional<ui64> compactionTaskMemoryLimit = std::nullopt,
+        std::optional<ui64> compactionTaskPortionsCountLimit = std::nullopt, const std::optional<ui64> expectedPortionSize = std::nullopt)
         : TargetCompactionLevel(targetCompactionLevel)
-        , ExpectedPortionSize(expectedPortionSize) {
+        , ExpectedPortionSize(expectedPortionSize)
+        , MemoryUsageLimit(compactionTaskMemoryLimit.value_or(DefaultMemoryUsageLimit))
+        , PortionsCountLimit(compactionTaskPortionsCountLimit.value_or(DefaultPortionsCountLimit))
+    {
     }
 };
 
 class IOverloadChecker {
 private:
     virtual bool DoIsOverloaded(const TSimplePortionsGroupInfo& portionsData) const = 0;
-    
+
     virtual bool DoIsHighPriority(const TSimplePortionsGroupInfo& portionsData) const = 0;
 
 public:
@@ -293,7 +310,7 @@ public:
     bool IsOverloaded(const TSimplePortionsGroupInfo& portionsData) const {
         return DoIsOverloaded(portionsData);
     }
-    
+
     bool IsHighPriority(const TSimplePortionsGroupInfo& portionsData) const {
         return DoIsHighPriority(portionsData);
     }
@@ -304,7 +321,7 @@ private:
     virtual bool DoIsOverloaded(const TSimplePortionsGroupInfo& /*portionsData*/) const override {
         return false;
     }
-    
+
     virtual bool DoIsHighPriority(const TSimplePortionsGroupInfo& /* portionsData */) const override {
         return false;
     }
@@ -314,20 +331,25 @@ class TLimitsOverloadChecker: public IOverloadChecker {
 private:
     const std::optional<ui64> PortionsCountLimit;
     const std::optional<ui64> PortionBlobsSizeLimit;
+
     virtual bool DoIsOverloaded(const TSimplePortionsGroupInfo& portionsData) const override {
         if (PortionsCountLimit && *PortionsCountLimit < (ui64)portionsData.GetCount()) {
-           AFL_ERROR(NKikimrServices::TX_COLUMNSHARD_WRITE)
-                   ("error", "overload: portions count limit")("value", (ui64)portionsData.GetCount())("limit", *PortionsCountLimit);
+            YDB_LOG_ERROR_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
+                {"error", "overload: portions count limit"},
+                {"value", (ui64)portionsData.GetCount()},
+                {"limit", *PortionsCountLimit});
             return true;
         }
         if (PortionBlobsSizeLimit && *PortionBlobsSizeLimit < (ui64)portionsData.GetBlobBytes()) {
-           AFL_ERROR(NKikimrServices::TX_COLUMNSHARD_WRITE)
-                   ("error", "overload: portion blobs size limit")("value", (ui64)portionsData.GetBlobBytes())("limit", *PortionBlobsSizeLimit);
+            YDB_LOG_ERROR_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
+                {"error", "overload: portion blobs size limit"},
+                {"value", (ui64)portionsData.GetBlobBytes()},
+                {"limit", *PortionBlobsSizeLimit});
             return true;
         }
         return false;
     }
-    
+
     virtual bool DoIsHighPriority(const TSimplePortionsGroupInfo& portionsData) const override {
         if (PortionsCountLimit && 0.7 * *PortionsCountLimit < (ui64)portionsData.GetCount()) {
             return true;
@@ -341,7 +363,8 @@ private:
 public:
     TLimitsOverloadChecker(const std::optional<ui64> portionsCountLimit, const std::optional<ui64> portionBlobsSizeLimit)
         : PortionsCountLimit(portionsCountLimit)
-        , PortionBlobsSizeLimit(portionBlobsSizeLimit) {
+        , PortionBlobsSizeLimit(portionBlobsSizeLimit)
+    {
     }
 };
 
@@ -352,8 +375,9 @@ private:
     virtual ui64 DoGetWeight(bool highPriority) const = 0;
     virtual TInstant DoGetWeightExpirationInstant() const = 0;
     virtual NArrow::NMerger::TIntervalPositions DoGetBucketPositions(const std::shared_ptr<arrow::Schema>& pkSchema) const = 0;
-    virtual std::vector<TCompactionTaskData> DoGetOptimizationTasks() const = 0;
-    virtual std::optional<TPortionsChain> DoGetAffectedPortions(const NArrow::TSimpleRow& from, const NArrow::TSimpleRow& to) const = 0;
+    virtual std::vector<TCompactionTaskData> DoGetOptimizationTasks(const TMayUsePortion& mayUsePortion) const = 0;
+    virtual std::optional<TPortionsChain> DoGetAffectedPortions(
+        const NArrow::TSimpleRow& from, const NArrow::TSimpleRow& to, const TMayUsePortion& mayUsePortion) const = 0;
     virtual ui64 DoGetAffectedPortionBytes(const NArrow::TSimpleRow& from, const NArrow::TSimpleRow& to) const = 0;
 
     virtual NJson::TJsonValue DoSerializeToJson() const {
@@ -388,20 +412,24 @@ public:
         return false;
     }
 
+    virtual std::optional<ui64> GetSkipLevelMinBlobSize() const {
+        return std::nullopt;
+    }
+
     const TSimplePortionsGroupInfo& GetPortionsInfo() const {
-        AFL_VERIFY(PortionsInfo);
+        YDB_LOG_VERIFY(PortionsInfo);
         return *PortionsInfo;
     }
 
     TSimplePortionsGroupInfo& MutablePortionsInfo() {
-        AFL_VERIFY(PortionsInfo);
+        YDB_LOG_VERIFY(PortionsInfo);
         return *PortionsInfo;
     }
 
     bool IsOverloaded() const {
         return NextLevel && OverloadChecker->IsOverloaded(GetPortionsInfo());
     }
-    
+
     bool IsHighPriority() const {
         return NextLevel && OverloadChecker->IsHighPriority(GetPortionsInfo());
     }
@@ -426,6 +454,7 @@ public:
 
     virtual ~IPortionsLevel() {
     }
+
     IPortionsLevel(const ui64 levelId, const std::shared_ptr<IPortionsLevel>& nextLevel,
         const std::shared_ptr<IOverloadChecker>& overloadChecker, const TLevelCounters levelCounters,
         const std::vector<std::shared_ptr<IPortionsSelector>>& selectors, const TString& defaultSelectorName)
@@ -433,18 +462,19 @@ public:
         , Selectors(selectors)
         , OverloadChecker(overloadChecker ? overloadChecker : std::make_shared<TNoOverloadChecker>())
         , LevelCounters(levelCounters)
-        , NextLevel(nextLevel) {
+        , NextLevel(nextLevel)
+    {
         SelectivePortionsInfo.resize(Selectors.size());
         ui32 idx = 0;
         for (auto&& i : selectors) {
             if (i->GetName() == defaultSelectorName) {
-                AFL_VERIFY(!DefaultPortionsSelector);
+                YDB_LOG_VERIFY(!DefaultPortionsSelector);
                 DefaultPortionsSelector = i;
                 PortionsInfo = &SelectivePortionsInfo[idx];
             }
             ++idx;
         }
-        AFL_VERIFY(DefaultPortionsSelector);
+        YDB_LOG_VERIFY(DefaultPortionsSelector);
     }
 
     virtual bool IsLocked(const std::shared_ptr<NDataLocks::TManager>& locksManager) const = 0;
@@ -475,8 +505,9 @@ public:
         return DoDebugString();
     }
 
-    std::optional<TPortionsChain> GetAffectedPortions(const NArrow::TSimpleRow& from, const NArrow::TSimpleRow& to) const {
-        return DoGetAffectedPortions(from, to);
+    std::optional<TPortionsChain> GetAffectedPortions(
+        const NArrow::TSimpleRow& from, const NArrow::TSimpleRow& to, const TMayUsePortion& mayUsePortion) const {
+        return DoGetAffectedPortions(from, to, mayUsePortion);
     }
 
     ui64 GetAffectedPortionBytes(const NArrow::TSimpleRow& from, const NArrow::TSimpleRow& to) const {
@@ -527,13 +558,9 @@ public:
         return DoGetBucketPositions(pkSchema);
     }
 
-    std::vector<TCompactionTaskData> GetOptimizationTasks() const {
-        AFL_VERIFY(NextLevel);
-        std::vector<TCompactionTaskData> result = DoGetOptimizationTasks();
-        AFL_VERIFY(!result.empty());
-        for (const auto& compactionTaskData: result) {
-            AFL_VERIFY(!compactionTaskData.IsEmpty());
-        }
+    std::vector<TCompactionTaskData> GetOptimizationTasks(const TMayUsePortion& mayUsePortion) const {
+        YDB_LOG_VERIFY(NextLevel);
+        std::vector<TCompactionTaskData> result = DoGetOptimizationTasks(mayUsePortion);
         return result;
     }
 };

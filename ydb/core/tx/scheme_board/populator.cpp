@@ -17,26 +17,53 @@
 #include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/actors/core/log.h>
 
-#include <util/digest/city.h>
+#include <array>
 
 #include <util/generic/hash.h>
 #include <util/generic/map.h>
+#include <util/generic/maybe.h>
 #include <util/generic/ptr.h>
 #include <util/generic/set.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 #include <util/generic/algorithm.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::SCHEME_BOARD_POPULATOR
+
 namespace NKikimr {
 namespace NSchemeBoard {
 
-#define SBP_LOG_T(stream) SB_LOG_T(SCHEME_BOARD_POPULATOR, "" << SelfId() << " " << stream)
-#define SBP_LOG_D(stream) SB_LOG_D(SCHEME_BOARD_POPULATOR, "" << SelfId() << " " << stream)
-#define SBP_LOG_N(stream) SB_LOG_N(SCHEME_BOARD_POPULATOR, "" << SelfId() << " " << stream)
-#define SBP_LOG_E(stream) SB_LOG_E(SCHEME_BOARD_POPULATOR, "" << SelfId() << " " << stream)
-#define SBP_LOG_CRIT(stream) SB_LOG_CRIT(SCHEME_BOARD_POPULATOR, "" << SelfId() << " " << stream)
-
 namespace {
+
+    struct TEvPrivate {
+        enum EEv {
+            EvPublicationComplete = EventSpaceBegin(TKikimrEvents::ES_PRIVATE),
+            EvRefreshUpdate,
+            EvEnd,
+        };
+
+        static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_PRIVATE));
+
+        struct TEvPublicationComplete: public TEventLocal<TEvPublicationComplete, EvPublicationComplete> {
+            const TPathId PathId;
+            const ui64 Version;
+            const ui64 Cookie;
+
+            TEvPublicationComplete(TPathId pathId, ui64 version, ui64 cookie)
+                : PathId(pathId)
+                , Version(version)
+                , Cookie(cookie)
+            {}
+        };
+
+        struct TEvRefreshUpdate: public TEventLocal<TEvRefreshUpdate, EvRefreshUpdate> {
+            THolder<NInternalEvents::TEvUpdateBuilder> Update;
+
+            explicit TEvRefreshUpdate(THolder<NInternalEvents::TEvUpdateBuilder> update)
+                : Update(std::move(update))
+            {}
+        };
+    };
 
     using TDelayedUpdates = TVector<THolder<IEventHandle>>;
 
@@ -91,7 +118,9 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
 
         if (msg->HasDescription()) {
             if (msg->Description.Status != NKikimrScheme::StatusSuccess) {
-                SBP_LOG_E("Ignore description: " << msg->Description.ToString());
+                YDB_LOG_ERROR("Ignore description",
+                    {"selfId", SelfId()},
+                    {"description", msg->Description});
             } else {
                 CurPathId = msg->Description.PathId;
                 update->SetDescribeSchemeResultSerialized(std::move(msg->Description.DescribeSchemeResultSerialized));
@@ -99,9 +128,10 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
         }
 
         if (msg->HasMigratedPath()) {
-            SBP_LOG_D("Ignore description of migrated path"
-                << ": owner# " << Owner
-                << ", localPathId# " << msg->MigratedPathId);
+            YDB_LOG_DEBUG("Ignore description of migrated path",
+                {"selfId", SelfId()},
+                {"owner", Owner},
+                {"localPathId", msg->MigratedPathId});
             // this path should be described by another owner (tenant schemeshard)
             auto& migratedLocalPathIds = *update->Record.MutableMigratedLocalPathIds();
             migratedLocalPathIds.SetBegin(msg->MigratedPathId);
@@ -118,44 +148,78 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
             BatchSize = 0;
         }
 
-        Send(Replica, std::move(update), IEventHandle::FlagTrackDelivery);
+        Send(Replica, std::move(update), IEventHandle::FlagTrackDelivery, FullSyncCookie);
     }
 
     void ResumeSync(const TPathId& fromPathId) {
         ProcessSync(nullptr, fromPathId);
     }
 
-    void EnqueueUpdate(NInternalEvents::TEvUpdate::TPtr& ev, bool canSend = false) {
-        const TPathId pathId = ev->Get()->GetPathId();
-        const auto& record = (static_cast<NInternalEvents::TEvUpdateBuilder*>(ev->Get()))->Record;
+    void EnqueueUpdate(THolder<NInternalEvents::TEvUpdateBuilder> update, TMaybe<ui64> publicationCookie, bool canSend) {
+        const TPathId pathId = update->GetPathId();
+        const auto& record = update->Record;
         const ui64 version = record.GetIsDeletion() ? Max<ui64>() : NSchemeBoard::GetPathVersion(record);
 
         if (canSend && UpdatesInFlight.size() < BatchSizeLimit) {
             bool needSend = true;
 
             auto it = UpdatesInFlight.find(pathId);
-            if (it != UpdatesInFlight.end() && !it->second.empty() && it->second.rbegin()->first >= version) {
+            if (it != UpdatesInFlight.end() && it->second.Version >= version) {
                 needSend = false;
             }
 
             it = UpdatesRequested.find(pathId);
             if (it != UpdatesRequested.end()) {
-                UpdatesInFlight[pathId].insert(it->second.begin(), it->second.end());
+                UpdatesInFlight[pathId].Merge(it->second);
                 UpdatesRequested.erase(it);
             }
 
-            UpdatesInFlight[pathId].emplace(version, ev->Cookie);
+            auto& pending = UpdatesInFlight[pathId];
+            pending.Version = Max(pending.Version, version);
+            if (publicationCookie) {
+                pending.AddPublication(version, *publicationCookie);
+            }
             if (needSend) {
-                Send(Replica, ev->Release().Release(), IEventHandle::FlagTrackDelivery, ev->Cookie);
+                // Publication cookies are retained in UpdatesInFlight. The
+                // replica only needs to echo the kind of update being ACKed.
+                Send(Replica, std::move(update), IEventHandle::FlagTrackDelivery, IncrementalUpdateCookie);
             }
         } else {
             auto it = UpdatesRequested.find(pathId);
             if (it != UpdatesRequested.end()) {
-                Updates[pathId].insert(it->second.begin(), it->second.end());
+                Updates[pathId].Merge(it->second);
                 UpdatesRequested.erase(it);
             }
 
-            Updates[pathId].emplace(version, ev->Cookie);
+            auto& pending = Updates[pathId];
+            pending.Version = Max(pending.Version, version);
+            if (publicationCookie) {
+                pending.AddPublication(version, *publicationCookie);
+            }
+        }
+    }
+
+    void EnqueueUpdate(NInternalEvents::TEvUpdate::TPtr& ev, bool canSend = false) {
+        auto update = THolder<NInternalEvents::TEvUpdateBuilder>(
+            static_cast<NInternalEvents::TEvUpdateBuilder*>(ev->Release().Release()));
+        EnqueueUpdate(std::move(update), TMaybe<ui64>(ev->Cookie), canSend);
+    }
+
+    void EnqueueUpdate(TEvPrivate::TEvRefreshUpdate::TPtr& ev, bool canSend = false) {
+        EnqueueUpdate(std::move(ev->Get()->Update), Nothing(), canSend);
+    }
+
+    void Handle(TEvPrivate::TEvRefreshUpdate::TPtr& ev) {
+        EnqueueUpdate(ev, true);
+    }
+
+    void Handle(TEvPrivate::TEvPublicationComplete::TPtr& ev) {
+        Y_ABORT_UNLESS(ev->Sender == Parent);
+        const auto* msg = ev->Get();
+        for (auto* updates : {&Updates, &UpdatesRequested, &UpdatesInFlight}) {
+            if (auto it = updates->find(msg->PathId); it != updates->end()) {
+                it->second.ForgetPublication(msg->Version, msg->Cookie);
+            }
         }
     }
 
@@ -165,15 +229,8 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
 
         auto it = UpdatesInFlight.find(pathId);
         if (it != UpdatesInFlight.end()) {
-            auto& versions = it->second;
-            TSet<ui64> txIds;
-
-            for (auto x = versions.begin(), end = versions.upper_bound(std::make_pair(version, Max<ui64>())); x != end;) {
-                txIds.insert(x->second);
-                versions.erase(x++);
-            }
-
-            if (versions.empty()) {
+            const auto txIds = it->second.AckVersion(version);
+            if (it->second.Versions.empty() && version >= it->second.Version) {
                 UpdatesInFlight.erase(it);
             }
 
@@ -197,7 +254,7 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
             return false;
         }
 
-        UpdatesRequested[it->first].insert(it->second.begin(), it->second.end());
+        UpdatesRequested[it->first].Merge(it->second);
         Send(Parent, new NInternalEvents::TEvRequestUpdate(it->first));
         Updates.erase(it);
 
@@ -206,7 +263,9 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
 
     void RequestUpdates() {
         auto move = [](auto& src, auto& dst) {
-            dst.insert(src.begin(), src.end());
+            for (const auto& [pathId, pending] : src) {
+                dst[pathId].Merge(pending);
+            }
             src.clear();
         };
 
@@ -218,10 +277,11 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
     template <typename TEvent, typename T>
     bool Check(TEvent& ev, T this_, T that, const TString& what) {
         if (this_ != that) {
-            SBP_LOG_E("Suspicious " << TypeName<TEvent>()
-                << ": sender# " << ev->Sender
-                << ", " << what << "# " << this_
-                << ", other " << what << "# " << that);
+            YDB_LOG_ERROR(TStringBuilder() << "Suspicious " << what,
+                {"selfId", SelfId()},
+                {"sender", ev->Sender},
+                {"expected", this_},
+                {"got", that});
             return false;
         }
 
@@ -239,8 +299,10 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
     }
 
     void Handle(NInternalEvents::TEvHandshakeResponse::TPtr& ev) {
-        SBP_LOG_D("Handle " << ev->Get()->ToString()
-            << ": sender# " << ev->Sender);
+        YDB_LOG_DEBUG("Handle",
+            {"selfId", SelfId()},
+            {"ev", ev->Get()->ToString()},
+            {"sender", ev->Sender});
 
         if (!CheckOwner(ev)) {
             return;
@@ -248,20 +310,24 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
 
         const ui64 generation = ev->Get()->Record.GetGeneration();
         if (generation > Generation) {
-            SBP_LOG_CRIT("Keep calm");
+            YDB_LOG_CRIT("Keep calm",
+                {"selfId", SelfId()});
             Become(&TThis::StateCalm);
         } else {
-            SBP_LOG_N("Successful handshake"
-                << ": replica# " << ev->Sender);
+            YDB_LOG_NOTICE("Successful handshake",
+                {"selfId", SelfId()},
+                {"replica", ev->Sender});
 
             if (generation < Generation) {
-                SBP_LOG_N("Start full sync"
-                    << ": replica# " << ev->Sender);
+                YDB_LOG_NOTICE("Start full sync",
+                    {"selfId", SelfId()},
+                    {"replica", ev->Sender});
                 ProcessSync();
             } else {
-                SBP_LOG_N("Resume sync"
-                    << ": replica# " << ev->Sender
-                    << ", fromPathId# " << LastAckedPathId.NextId());
+                YDB_LOG_NOTICE("Resume sync",
+                    {"selfId", SelfId()},
+                    {"replica", ev->Sender},
+                    {"fromPathId", LastAckedPathId.NextId()});
                 ResumeSync(LastAckedPathId.NextId());
             }
 
@@ -271,30 +337,36 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
     }
 
     void Handle(NInternalEvents::TEvDescribeResult::TPtr& ev) {
-        SBP_LOG_D("Handle " << ev->Get()->ToString()
-            << ": sender# " << ev->Sender);
+        YDB_LOG_DEBUG("Handle",
+            {"selfId", SelfId()},
+            {"ev", ev->Get()->ToString()},
+            {"sender", ev->Sender});
 
         ProcessSync(ev->Get());
     }
 
     void Handle(NInternalEvents::TEvUpdate::TPtr& ev) {
-        SBP_LOG_D("Handle " << ev->Get()->ToString()
-            << ": sender# " << ev->Sender
-            << ", cookie# " << ev->Cookie);
+        YDB_LOG_DEBUG("Handle",
+            {"selfId", SelfId()},
+            {"ev", ev->Get()->ToString()},
+            {"sender", ev->Sender},
+            {"cookie", ev->Cookie});
 
         EnqueueUpdate(ev, true);
     }
 
     void Handle(NSchemeshardEvents::TEvUpdateAck::TPtr& ev) {
-        SBP_LOG_D("Handle " << ev->Get()->ToString()
-            << ": sender# " << ev->Sender
-            << ", cookie# " << ev->Cookie);
+        YDB_LOG_DEBUG("Handle",
+            {"selfId", SelfId()},
+            {"ev", ev->Get()->ToString()},
+            {"sender", ev->Sender},
+            {"cookie", ev->Cookie});
 
         if (!CheckOwner(ev) || !CheckGeneration(ev)) {
             return;
         }
 
-        if (!ev->Cookie && ev->Get()->GetPathId() == CurPathId) {
+        if (ev->Cookie == FullSyncCookie && ev->Get()->GetPathId() == CurPathId) {
             LastAckedPathId = CurPathId;
 
             CurPathId = CurPathId.NextId();
@@ -305,8 +377,10 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
     }
 
     void Handle(NInternalEvents::TEvCommitResponse::TPtr& ev) {
-        SBP_LOG_D("Handle " << ev->Get()->ToString()
-            << ": sender# " << ev->Sender);
+        YDB_LOG_DEBUG("Handle",
+            {"selfId", SelfId()},
+            {"ev", ev->Get()->ToString()},
+            {"sender", ev->Sender});
 
         if (!CheckOwner(ev) || !CheckGeneration(ev)) {
             return;
@@ -337,7 +411,7 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
 
         auto fillUpdates = [limit, &response = response->Record](const auto& from, auto& to) {
             ui32 count = 0;
-            for (const auto& [pathId, versions] : from) {
+            for (const auto& [pathId, pending] : from) {
                 auto& update = *to.Add();
 
                 update.MutablePathId()->SetOwnerId(pathId.OwnerId);
@@ -346,7 +420,7 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
                 NKikimrSchemeBoardMon::TReplicaPopulatorResponse::TUpdateInfo::TVersionInfo* info = nullptr;
                 TMaybe<ui64> prevVersion;
 
-                for (const auto& [version, txId] : versions) {
+                for (const auto& [version, txId] : pending.Versions) {
                     if (!prevVersion || *prevVersion != version) {
                         info = update.AddVersions();
                     }
@@ -422,6 +496,8 @@ public:
         switch (ev->GetTypeRewrite()) {
             hFunc(NInternalEvents::TEvHandshakeResponse, Handle);
             hFunc(NInternalEvents::TEvUpdate, EnqueueUpdate);
+            hFunc(TEvPrivate::TEvRefreshUpdate, EnqueueUpdate);
+            hFunc(TEvPrivate::TEvPublicationComplete, Handle);
 
             hFunc(TSchemeBoardMonEvents::TEvInfoRequest, Handle);
 
@@ -436,6 +512,8 @@ public:
         switch (ev->GetTypeRewrite()) {
             hFunc(NInternalEvents::TEvDescribeResult, Handle);
             hFunc(NInternalEvents::TEvUpdate, Handle);
+            hFunc(TEvPrivate::TEvRefreshUpdate, Handle);
+            hFunc(TEvPrivate::TEvPublicationComplete, Handle);
             hFunc(NSchemeshardEvents::TEvUpdateAck, Handle);
             hFunc(NInternalEvents::TEvCommitResponse, Handle);
 
@@ -451,6 +529,8 @@ public:
     STATEFN(StateSleep) {
         switch (ev->GetTypeRewrite()) {
             hFunc(NInternalEvents::TEvUpdate, EnqueueUpdate);
+            hFunc(TEvPrivate::TEvRefreshUpdate, EnqueueUpdate);
+            hFunc(TEvPrivate::TEvPublicationComplete, Handle);
 
             hFunc(TSchemeBoardMonEvents::TEvInfoRequest, Handle);
 
@@ -461,6 +541,7 @@ public:
 
     STATEFN(StateCalm) {
         switch (ev->GetTypeRewrite()) {
+            hFunc(TEvPrivate::TEvPublicationComplete, Handle);
             hFunc(TSchemeBoardMonEvents::TEvInfoRequest, Handle);
 
             cFunc(TEvents::TEvPoisonPill::EventType, PassAway);
@@ -473,10 +554,50 @@ private:
     const ui64 Owner;
     const ui64 Generation;
 
-    // TPathId: [version; txId]
-    THashMap<TPathId, TSet<std::pair<ui64, ui64>>> Updates;
-    THashMap<TPathId, TSet<std::pair<ui64, ui64>>> UpdatesRequested;
-    THashMap<TPathId, TSet<std::pair<ui64, ui64>>> UpdatesInFlight;
+    struct TPendingUpdate {
+        ui64 Version = 0;
+        TSet<std::pair<ui64, ui64>> Versions;
+        TSet<std::pair<ui64, ui64>> VersionsByCookie;
+
+        void AddPublication(ui64 version, ui64 cookie) {
+            Versions.emplace(version, cookie);
+            VersionsByCookie.emplace(cookie, version);
+        }
+
+        void ForgetPublication(ui64 version, ui64 cookie) {
+            auto it = VersionsByCookie.lower_bound({cookie, 0});
+            while (it != VersionsByCookie.end() && it->first == cookie && it->second <= version) {
+                Versions.erase({it->second, cookie});
+                it = VersionsByCookie.erase(it);
+            }
+        }
+
+        TSet<ui64> AckVersion(ui64 version) {
+            TSet<ui64> cookies;
+            auto it = Versions.begin();
+            while (it != Versions.end() && it->first <= version) {
+                cookies.insert(it->second);
+                VersionsByCookie.erase({it->second, it->first});
+                it = Versions.erase(it);
+            }
+            return cookies;
+        }
+
+        void Merge(const TPendingUpdate& other) {
+            Version = Max(Version, other.Version);
+            Versions.insert(other.Versions.begin(), other.Versions.end());
+            VersionsByCookie.insert(other.VersionsByCookie.begin(), other.VersionsByCookie.end());
+        }
+    };
+
+    THashMap<TPathId, TPendingUpdate> Updates;
+    THashMap<TPathId, TPendingUpdate> UpdatesRequested;
+    THashMap<TPathId, TPendingUpdate> UpdatesInFlight;
+
+    // Transport cookies distinguish full-sync ACKs from live/catch-up ACKs.
+    // They are independent of the original publication cookie (which may be zero).
+    static constexpr ui64 FullSyncCookie = 0;
+    static constexpr ui64 IncrementalUpdateCookie = 1;
 
     // used during sync
     TPathId CurPathId;
@@ -490,8 +611,8 @@ class TPopulator: public TMonitorableActor<TPopulator> {
     TConstArrayRef<TActorId> SelectReplicas(TPathId pathId, TStringBuf path) {
         SelectionReplicaCache.clear();
 
-        const ui64 pathHash = CityHash64(path);
-        const ui64 idHash = pathId.Hash();
+        const ui64 pathKey = GetSchemeBoardSelectionKey(path);
+        const ui64 idKey = GetSchemeBoardSelectionKey(pathId);
 
         for (ui32 ringGroupIndex : xrange(GroupInfo->RingGroups.size())) {
             if (ShouldIgnore(GroupInfo->RingGroups[ringGroupIndex])) {
@@ -499,10 +620,10 @@ class TPopulator: public TMonitorableActor<TPopulator> {
             }
             TStateStorageInfo::TSelection selection;
 
-            GroupInfo->SelectReplicas(pathHash, &selection, ringGroupIndex);
+            GroupInfo->SelectReplicas(pathKey, &selection, ringGroupIndex);
             SelectionReplicaCache.insert(SelectionReplicaCache.end(), selection.begin(), selection.end());
 
-            GroupInfo->SelectReplicas(idHash, &selection, ringGroupIndex);
+            GroupInfo->SelectReplicas(idKey, &selection, ringGroupIndex);
             for (const TActorId& replica : selection) {
                 if (Find(SelectionReplicaCache, replica) == SelectionReplicaCache.end()) {
                     SelectionReplicaCache.emplace_back(replica);
@@ -517,38 +638,60 @@ class TPopulator: public TMonitorableActor<TPopulator> {
         }
     }
 
-    void Update(const TPathId pathId, const bool isDeletion, const ui64 cookie) {
-        auto it = Descriptions.find(pathId);
-        Y_ABORT_UNLESS(it != Descriptions.end());
+    void Update(const TPathId pathId, const bool isDeletion, const ui64 cookie, TStringBuf path) {
+        const auto* desc = Descriptions.FindPtr(pathId);
+        Y_ABORT_UNLESS(desc || isDeletion);
 
-        const TOpaquePathDescription& desc = it->second;
-
-        TConstArrayRef<TActorId> replicas = SelectReplicas(pathId, desc.Path);
+        // Replay sends the latest description, so use its current path too.
+        // Keep quorum routing in sync with the description actually sent.
+        // The saved publication route is needed after deletion.
+        auto& info = UpdateAcks.at(cookie);
+        auto& route = info.Paths.at(pathId);
+        const TStringBuf currentPath = desc ? TStringBuf(desc->Path) : path;
+        if (route.Path != currentPath) {
+            route.Path = currentPath;
+            route.MinAckVersion = Max(route.MinAckVersion, isDeletion ? Max<ui64>() : desc->PathVersion);
+            // Earlier ACKs describe the previous path, including those still
+            // in flight. Require fresh ACKs of the description sent below.
+            auto it = info.PathAcks.lower_bound({pathId, 0});
+            for (; it != info.PathAcks.end() && it->first.first == pathId; ++it) {
+                it->second.clear();
+            }
+        }
+        TConstArrayRef<TActorId> replicas = SelectReplicas(pathId, route.Path);
         for (const auto& replica : replicas) {
             const TActorId* replicaPopulator = ReplicaToReplicaPopulator.FindPtr(replica);
             Y_ABORT_UNLESS(replicaPopulator != nullptr);
 
-            auto update = MakeHolder<NInternalEvents::TEvUpdateBuilder>(Owner, Generation, desc, isDeletion);
+            auto update = desc
+                ? MakeHolder<NInternalEvents::TEvUpdateBuilder>(Owner, Generation, *desc, isDeletion)
+                : MakeHolder<NInternalEvents::TEvUpdateBuilder>(Owner, Generation, pathId);
             if (!isDeletion) {
-                update->SetDescribeSchemeResultSerialized(desc.DescribeSchemeResultSerialized);
+                update->SetDescribeSchemeResultSerialized(desc->DescribeSchemeResultSerialized);
             }
             update->Record.SetNeedAck(true);
 
+            if (Find(route.ReplicaPopulators, *replicaPopulator) == route.ReplicaPopulators.end()) {
+                route.ReplicaPopulators.push_back(*replicaPopulator);
+            }
             Send(*replicaPopulator, std::move(update), 0, cookie);
         }
     }
 
     void Handle(NInternalEvents::TEvRequestDescribe::TPtr& ev) {
-        SBP_LOG_D("Handle " << ev->Get()->ToString()
-            << ": sender# " << ev->Sender);
+        YDB_LOG_DEBUG("Handle",
+            {"selfId", SelfId()},
+            {"ev", ev->Get()->ToString()},
+            {"sender", ev->Sender});
 
         const TActorId replicaPopulator = ev->Sender;
         const TActorId replica = ev->Get()->Replica;
 
         if (ReplicaToReplicaPopulator[replica] != replicaPopulator) {
-            SBP_LOG_CRIT("Inconsistent replica populator"
-                << ": replica# " << replica
-                << ", replicaPopulator# " << replicaPopulator);
+            YDB_LOG_CRIT("Inconsistent replica populator",
+                {"selfId", SelfId()},
+                {"replica", replica},
+                {"replicaPopulator", replicaPopulator});
             return;
         }
 
@@ -618,7 +761,8 @@ class TPopulator: public TMonitorableActor<TPopulator> {
             deletedBegin = 1;
         }
 
-        if (deletedEnd <= deletedBegin) {
+        // the interval is inclusive, so [N; N] holds one deleted path and only end < begin is empty
+        if (deletedEnd < deletedBegin) {
             // if pushing migrated pathes hasn'n finished jet, we do not set up deteled ranges between them
             deletedBegin = 0;
             deletedEnd = 0;
@@ -634,8 +778,10 @@ class TPopulator: public TMonitorableActor<TPopulator> {
     }
 
     void Handle(NInternalEvents::TEvRequestUpdate::TPtr& ev) {
-        SBP_LOG_D("Handle " << ev->Get()->ToString()
-            << ": sender# " << ev->Sender);
+        YDB_LOG_DEBUG("Handle",
+            {"selfId", SelfId()},
+            {"ev", ev->Get()->ToString()},
+            {"sender", ev->Sender});
 
         const TPathId pathId = ev->Get()->PathId;
         THolder<NInternalEvents::TEvUpdateBuilder> update;
@@ -650,13 +796,15 @@ class TPopulator: public TMonitorableActor<TPopulator> {
         }
         update->Record.SetNeedAck(true);
 
-        Send(ev->Sender, std::move(update));
+        Send(ev->Sender, new TEvPrivate::TEvRefreshUpdate(std::move(update)));
     }
 
     void DelayUpdate(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
-        SBP_LOG_D("DelayUpdate " << ev->Get()->ToString()
-            << ": sender# " << ev->Sender
-            << ", cookie# " << ev->Cookie);
+        YDB_LOG_DEBUG("DelayUpdate",
+            {"selfId", SelfId()},
+            {"ev", ev->Get()->ToString()},
+            {"sender", ev->Sender},
+            {"cookie", ev->Cookie});
 
         DelayedUpdates.emplace_back(ev.Release());
     }
@@ -668,15 +816,17 @@ class TPopulator: public TMonitorableActor<TPopulator> {
         auto* msg = static_cast<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder*>(ev->Get());
         auto& record = msg->Record;
 
-        SBP_LOG_D("Handle TEvSchemeShard::TEvDescribeSchemeResult { " << record.ShortDebugString() << " }"
-            << ": sender# " << ev->Sender
-            << ", cookie# " << ev->Cookie
-            << ", event size# " << msg->GetCachedByteSize()
-            << ", preserialized size# " << msg->PreSerializedData.size()
-        );
+        YDB_LOG_DEBUG("Handle TEvSchemeShard::TEvDescribeSchemeResult",
+            {"selfId", SelfId()},
+            {"ev", record.ShortDebugString()},
+            {"sender", ev->Sender},
+            {"cookie", ev->Cookie},
+            {"eventSize", msg->GetCachedByteSize()},
+            {"preserializedSize", msg->PreSerializedData.size()});
 
         if (!record.HasStatus()) {
-            SBP_LOG_E("Description without status");
+            YDB_LOG_ERROR("Description without status",
+                {"selfId", SelfId()});
             return;
         }
 
@@ -684,20 +834,21 @@ class TPopulator: public TMonitorableActor<TPopulator> {
         const bool isDeletion = record.GetStatus() == NKikimrScheme::StatusPathDoesNotExist;
         const ui64 version = isDeletion ? Max<ui64>() : NSchemeBoard::GetPathVersion(record);
 
-        SBP_LOG_N("Update description"
-            << ": owner# " << Owner
-            << ", pathId# " << pathId
-            << ", cookie# " << ev->Cookie
-            << ", is deletion# " << (isDeletion ? "true" : "false")
-            << ", version: " << (isDeletion ? 0 : version)
-        );
+        YDB_LOG_NOTICE("Update description",
+            {"selfId", SelfId()},
+            {"owner", Owner},
+            {"pathId", pathId},
+            {"cookie", ev->Cookie},
+            {"isDeletion", (isDeletion ? "true" : "false")},
+            {"version", (isDeletion ? 0 : version)});
 
         if (isDeletion) {
-            if (!Descriptions.contains(pathId)) {
-                SBP_LOG_N("Immediate ack for deleted path"
-                    << ": sender# " << ev->Sender
-                    << ", cookie# " << ev->Cookie
-                    << ", pathId# " << pathId);
+            if (!Descriptions.contains(pathId) && record.GetPath().empty()) {
+                YDB_LOG_NOTICE("Immediate ack for deleted path",
+                    {"selfId", SelfId()},
+                    {"sender", ev->Sender},
+                    {"cookie", ev->Cookie},
+                    {"pathId", pathId});
 
                 auto ack = MakeHolder<NSchemeshardEvents::TEvUpdateAck>(Owner, Generation, pathId, Max<ui64>());
                 Send(ev->Sender, std::move(ack), 0, ev->Cookie);
@@ -710,90 +861,112 @@ class TPopulator: public TMonitorableActor<TPopulator> {
 
         auto it = UpdateAcks.find(ev->Cookie);
         if (it == UpdateAcks.end()) {
-            it = UpdateAcks.emplace(ev->Cookie, TUpdateAckInfo{ev->Sender, {}}).first;
+            it = UpdateAcks.emplace(ev->Cookie, TUpdateAckInfo{ev->Sender, {}, {}}).first;
         }
 
         it->second.AckTo = ev->Sender;
-        it->second.PathAcks.emplace(std::make_pair(pathId, version), TVector<ui32>(GroupInfo->RingGroups.size(), 0));
+        it->second.PathAcks.emplace(std::make_pair(pathId, version), THashSet<TActorId>{});
 
-        Update(pathId, isDeletion, ev->Cookie);
+        it->second.Paths.try_emplace(pathId);
+        Update(pathId, isDeletion, ev->Cookie, record.GetPath());
 
         if (isDeletion) {
             Descriptions.erase(pathId);
         }
     }
 
-    void ProcessReplicaAck(TVector<ui32>& ringGroupAcks, TActorId ackedReplica, TVector<bool>& ringGroupQuorums) const {
+    bool CheckQuorum(TPathId pathId, TStringBuf path, const THashSet<TActorId>& ackedPopulators) const {
+        const std::array keys = {GetSchemeBoardSelectionKey(path), GetSchemeBoardSelectionKey(pathId)};
         for (ui32 ringGroupIndex : xrange(GroupInfo->RingGroups.size())) {
             const auto& ringGroup = GroupInfo->RingGroups[ringGroupIndex];
-            for (const auto& ring : ringGroup.Rings) {
-                for (const auto& replica : ring.Replicas) {
-                    if (replica == ackedReplica) {
-                        ++ringGroupAcks[ringGroupIndex];
-                        if (IsMajorityReached(ringGroup, ringGroupAcks[ringGroupIndex])) {
-                            ringGroupQuorums[ringGroupIndex] = true;
-                        }
-                        break;
-                    }
+            if (ShouldIgnoreInQuorum(ringGroup)) {
+                continue;
+            }
+
+            TStateStorageInfo::TSelection selection;
+            for (ui64 key : keys) {
+                GroupInfo->SelectReplicas(key, &selection, ringGroupIndex);
+                ui32 acks = 0;
+                for (const auto& replica : selection) {
+                    const auto* populator = ReplicaToReplicaPopulator.FindPtr(replica);
+                    acks += populator && ackedPopulators.contains(*populator);
+                }
+                if (!IsMajorityReached(ringGroup, acks)) {
+                    return false;
                 }
             }
         }
-    }
-
-    bool CheckQuorum(TVector<ui32>& ringGroupAcks, TActorId ackedReplica) const {
-        TVector<bool> ringGroupQuorums(GroupInfo->RingGroups.size(), false);
-        for (ui32 ringGroupIndex : xrange(GroupInfo->RingGroups.size())) {
-            const auto& ringGroup = GroupInfo->RingGroups[ringGroupIndex];
-            ringGroupQuorums[ringGroupIndex] = ShouldIgnoreInQuorum(ringGroup) || IsMajorityReached(ringGroup, ringGroupAcks[ringGroupIndex]);
-        }
-        ProcessReplicaAck(ringGroupAcks, ackedReplica, ringGroupQuorums);
-        return Count(ringGroupQuorums, false) == 0;
+        return true;
     }
 
     void Handle(NSchemeshardEvents::TEvUpdateAck::TPtr& ev) {
         const auto& record = ev->Get()->Record;
 
-        SBP_LOG_D("Handle " << ev->Get()->ToString()
-            << ": sender# " << ev->Sender
-            << ", cookie# " << ev->Cookie);
+        YDB_LOG_DEBUG("Handle",
+            {"selfId", SelfId()},
+            {"ev", ev->Get()->ToString()},
+            {"sender", ev->Sender},
+            {"cookie", ev->Cookie});
 
         auto it = UpdateAcks.find(ev->Cookie);
         if (it == UpdateAcks.end()) {
-            SBP_LOG_D("Ack for unknown update (already acked?)"
-                << ": sender# " << ev->Sender
-                << ", cookie# " << ev->Cookie);
+            YDB_LOG_DEBUG("Ack for unknown update",
+                {"selfId", SelfId()},
+                {"sender", ev->Sender},
+                {"cookie", ev->Cookie},
+                {"reason", "already acked"});
             return;
         }
         TActorId* ackedReplica = ReplicaToReplicaPopulatorBackMap.FindPtr(ev->Sender);
         if (ackedReplica == nullptr) {
-            SBP_LOG_D("Ack from unknown replica (config changed?)"
-                << ": sender# " << ev->Sender
-                << ", cookie# " << ev->Cookie);
+            YDB_LOG_DEBUG("Ack from unknown replica",
+                {"selfId", SelfId()},
+                {"sender", ev->Sender},
+                {"cookie", ev->Cookie},
+                {"reason", "config changed"});
             return;
         }
         const TPathId pathId = ev->Get()->GetPathId();
         const ui64 version = record.GetVersion();
+        const auto* route = it->second.Paths.FindPtr(pathId);
+        if (!route || version < route->MinAckVersion) {
+            return;
+        }
 
         auto pathIt = it->second.PathAcks.lower_bound({pathId, 0});
         while (pathIt != it->second.PathAcks.end()
                && pathIt->first.first == pathId
                && pathIt->first.second <= version) {
-            if (CheckQuorum(pathIt->second, *ackedReplica)) {
-                SBP_LOG_N("Ack update"
-                    << ": ack to# " << it->second.AckTo
-                    << ", cookie# " << ev->Cookie
-                    << ", pathId# " << pathId
-                    << ", version# " << pathIt->first.second);
+            pathIt->second.insert(ev->Sender);
+            if (CheckQuorum(pathId, route->Path, pathIt->second)) {
+                YDB_LOG_NOTICE("Ack update",
+                    {"selfId", SelfId()},
+                    {"to", it->second.AckTo},
+                    {"cookie", ev->Cookie},
+                    {"pathId", pathId},
+                    {"version", pathIt->first.second});
 
                 auto ack = MakeHolder<NSchemeshardEvents::TEvUpdateAck>(Owner, Generation, pathId, pathIt->first.second);
                 Send(it->second.AckTo, std::move(ack), 0, ev->Cookie);
 
+                const ui64 completedVersion = pathIt->first.second;
                 auto eraseIt = pathIt;
                 ++pathIt;
                 it->second.PathAcks.erase(eraseIt);
 
-                if (it->second.PathAcks.empty()) {
-                    UpdateAcks.erase(it);
+                const auto pendingPath = it->second.PathAcks.lower_bound({pathId, 0});
+                const bool pathComplete = pendingPath == it->second.PathAcks.end() || pendingPath->first.first != pathId;
+                if (pathComplete || completedVersion < pendingPath->first.second) {
+                    const ui64 releaseVersion = pathComplete ? Max<ui64>() : completedVersion;
+                    for (const auto& replicaPopulator : route->ReplicaPopulators) {
+                        Send(replicaPopulator, new TEvPrivate::TEvPublicationComplete(pathId, releaseVersion, ev->Cookie));
+                    }
+                }
+                if (pathComplete) {
+                    it->second.Paths.erase(pathId);
+                    if (it->second.PathAcks.empty()) {
+                        UpdateAcks.erase(it);
+                    }
                     break;
                 }
             } else {
@@ -803,14 +976,17 @@ class TPopulator: public TMonitorableActor<TPopulator> {
     }
 
     void Handle(TEvStateStorage::TEvListSchemeBoardResult::TPtr& ev) {
-        SBP_LOG_D("Handle " << ev->Get()->ToString()
-            << ": sender# " << ev->Sender);
+        YDB_LOG_DEBUG("Handle",
+            {"selfId", SelfId()},
+            {"ev", ev->Get()->ToString()},
+            {"sender", ev->Sender});
 
         const auto& info = ev->Get()->Info;
 
         if (!info) {
             Y_ABORT_UNLESS(!GroupInfo);
-            SBP_LOG_E("Publish on unconfigured SchemeBoard");
+            YDB_LOG_ERROR("Publish on unconfigured SchemeBoard",
+                {"selfId", SelfId()});
             Become(&TThis::StateCalm);
             return;
         }
@@ -846,6 +1022,23 @@ class TPopulator: public TMonitorableActor<TPopulator> {
         }
 
         Become(&TThis::StateWork);
+
+        // Full synchronization does not acknowledge publication cookies.
+        // Replay unfinished publications to the current selection, including
+        // deletions whose descriptions have already been removed.
+        // Include existing children: a ring change can select a child that did
+        // not receive the original publication. Repeated updates and ACKs are
+        // idempotent, so resending to the whole current selection is safe.
+        for (const auto& [cookie, info] : UpdateAcks) {
+            TPathId previousPath;
+            for (const auto& [pathVersion, _] : info.PathAcks) {
+                const auto& pathId = pathVersion.first;
+                if (pathId != previousPath) {
+                    Update(pathId, !Descriptions.contains(pathId), cookie, info.Paths.at(pathId).Path);
+                    previousPath = pathId;
+                }
+            }
+        }
         ReplayUpdates(DelayedUpdates);
     }
 
@@ -883,7 +1076,7 @@ class TPopulator: public TMonitorableActor<TPopulator> {
                 pathAck.MutablePathId()->SetLocalPathId(pathIdVersion.first.LocalPathId);
 
                 pathAck.SetVersion(pathIdVersion.second);
-                pathAck.SetAcksCount(Accumulate(acksCount.begin(), acksCount.end(), 0));
+                pathAck.SetAcksCount(acksCount.size());
             }
 
             if (record.UpdateAcksSize() >= limit) {
@@ -914,7 +1107,8 @@ class TPopulator: public TMonitorableActor<TPopulator> {
     }
 
     void HandleUndelivered() {
-        SBP_LOG_E("Publish on unavailable SchemeBoard");
+        YDB_LOG_ERROR("Publish on unavailable SchemeBoard",
+            {"selfId", SelfId()});
         Become(&TThis::StateCalm);
     }
 
@@ -1021,7 +1215,16 @@ private:
 
     struct TUpdateAckInfo {
         TActorId AckTo;
-        TMap<std::pair<TPathId, ui64>, TVector<ui32>> PathAcks;
+        // ReplicaPopulator actor IDs identify the replica incarnations that acknowledged each publication.
+        TMap<std::pair<TPathId, ui64>, THashSet<TActorId>> PathAcks;
+        struct TPublicationRoute {
+            TString Path;
+            // ACKs of an older path must not satisfy the current route's quorum.
+            ui64 MinAckVersion = 0;
+            TVector<TActorId> ReplicaPopulators;
+        };
+        // Keep routing information until completion, even for deleted paths.
+        THashMap<TPathId, TPublicationRoute> Paths;
     };
 
     THashMap<ui64, TUpdateAckInfo> UpdateAcks; // ui64 is a cookie

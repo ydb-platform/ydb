@@ -6,9 +6,12 @@
 #include <util/generic/set.h>
 #include <yql/essentials/providers/common/provider/yql_provider_names.h>
 #include <yql/essentials/public/langver/yql_langver.h>
+#include <yql/essentials/public/sql_meta/statement_kind.h>
+#include <yql/essentials/public/udf_meta/udf_meta.h>
 
-namespace NYql {
-namespace NFastCheck {
+#include <cstddef>
+
+namespace NYql::NFastCheck {
 
 enum class ESyntax {
     SExpr,
@@ -34,10 +37,6 @@ struct TCheckFilter {
     TString CheckNameGlob;
 };
 
-struct TUdfFilter {
-    THashMap<TString, THashSet<TString>> Modules;
-};
-
 struct TChecksRequest {
     TString Program;
     TString File;
@@ -49,9 +48,13 @@ struct TChecksRequest {
     TLangVersion LangVer = MinLangVersion;
     bool IsAnsiLexer = false;
     EMode Mode = EMode::Default;
-    const TUdfFilter* UdfFilter = nullptr;
+    const TUdfMeta* UdfMeta = nullptr;
     TMaybe<TVector<TCheckFilter>> Filters;
     TString IssueReportTarget;
+    bool SuppressPrerequisiteIssues = false;
+    ui32 LimitStrictnessFactor = 1;
+    // Unset allows all kinds; an empty set allows only unclassified statements (queries, pragmas, etc.).
+    TMaybe<TSet<EStatementKind>> AllowedStatementKinds;
 };
 
 struct TCheckResponse {
@@ -64,9 +67,11 @@ struct TChecksResponse {
     TVector<TCheckResponse> Checks;
 };
 
+void PreloadIssues();
+TUdfMeta LoadUdfMeta(TStringBuf json);
+
 TVector<TCheckFilter> ParseChecks(const TString& checks);
 TSet<TString> ListChecks(const TMaybe<TVector<TCheckFilter>>& filters = Nothing());
 TChecksResponse RunChecks(const TChecksRequest& request);
 
-} // namespace NFastCheck
-} // namespace NYql
+} // namespace NYql::NFastCheck

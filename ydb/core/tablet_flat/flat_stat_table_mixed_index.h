@@ -21,8 +21,10 @@ inline bool BuildStatsMixedIndex(const TSubset& subset, TStats& stats, ui64 rowC
     // Make index iterators for all parts
     bool started = true;
     for (const auto& part : subset.Flatten) {
-        stats.IndexSize.Add(part->IndexesRawSize, part->Label.Channel());
-        stats.ByKeyFilterSize += part->ByKey ? part->ByKey->Raw.size() : 0;
+        AddIndexSize(stats.IndexSize, *part);
+        for (const auto& [_, bloom] : part->ByKeyPrefixes) {
+            if (bloom) stats.ByKeyFilterSize += bloom->Raw.size();
+        }
         TAutoPtr<TStatsScreenedPartIterator> iter = new TStatsScreenedPartIterator(part, env, subset.Scheme->Keys, part->Small, part->Large, 
             rowCountResolution / resolutionDivider, dataSizeResolution / resolutionDivider);
         auto ready = iter->Start();

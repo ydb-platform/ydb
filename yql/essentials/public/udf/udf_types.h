@@ -8,8 +8,7 @@
 
 struct ArrowSchema;
 
-namespace NYql {
-namespace NUdf {
+namespace NYql::NUdf {
 
 // opaque type info
 using TType = void;
@@ -293,31 +292,31 @@ protected:
 class ITypeVisitor: public ITypeVisitor5 {
 protected:
     using TBase = ITypeVisitor5;
-    ITypeVisitor(ui16 compatibilityVersion);
+    explicit ITypeVisitor(ui16 compatibilityVersion);
 };
 #elif UDF_ABI_COMPATIBILITY_VERSION_CURRENT >= UDF_ABI_COMPATIBILITY_VERSION(2, 21)
 class ITypeVisitor: public ITypeVisitor4 {
 protected:
     using TBase = ITypeVisitor4;
-    ITypeVisitor(ui16 compatibilityVersion);
+    explicit ITypeVisitor(ui16 compatibilityVersion);
 };
 #elif UDF_ABI_COMPATIBILITY_VERSION_CURRENT >= UDF_ABI_COMPATIBILITY_VERSION(2, 15)
 class ITypeVisitor: public ITypeVisitor3 {
 protected:
     using TBase = ITypeVisitor3;
-    ITypeVisitor(ui16 compatibilityVersion);
+    explicit ITypeVisitor(ui16 compatibilityVersion);
 };
 #elif UDF_ABI_COMPATIBILITY_VERSION_CURRENT >= UDF_ABI_COMPATIBILITY_VERSION(2, 13)
 class ITypeVisitor: public ITypeVisitor2 {
 protected:
     using TBase = ITypeVisitor2;
-    ITypeVisitor(ui16 compatibilityVersion);
+    explicit ITypeVisitor(ui16 compatibilityVersion);
 };
 #else
 class ITypeVisitor: public ITypeVisitor1 {
 protected:
     using TBase = ITypeVisitor1;
-    ITypeVisitor(ui16 compatibilityVersion);
+    explicit ITypeVisitor(ui16 compatibilityVersion);
 };
 #endif
 
@@ -330,7 +329,6 @@ class ITypeInfoHelper1 {
 public:
     using TPtr = TRefCountedPtr<ITypeInfoHelper1>;
 
-public:
     virtual ~ITypeInfoHelper1() = default;
 
     virtual ETypeKind GetTypeKind(const TType* type) const = 0;
@@ -372,7 +370,6 @@ class ITypeInfoHelper2: public ITypeInfoHelper1 {
 public:
     using TPtr = TRefCountedPtr<ITypeInfoHelper2>;
 
-public:
     virtual const TPgTypeDescription* FindPgTypeDescription(ui32 typeId) const = 0;
 };
 #endif
@@ -396,7 +393,6 @@ class ITypeInfoHelper3: public ITypeInfoHelper2 {
 public:
     using TPtr = TRefCountedPtr<ITypeInfoHelper3>;
 
-public:
     // returns nullptr if type isn't supported
     virtual IArrowType::TPtr MakeArrowType(const TType* type) const = 0;
     // The given ArrowSchema struct is released, even if this function fails.
@@ -409,7 +405,6 @@ class ITypeInfoHelper4: public ITypeInfoHelper3 {
 public:
     using TPtr = TRefCountedPtr<ITypeInfoHelper4>;
 
-public:
     virtual ui64 GetMaxBlockLength(const TType* type) const = 0;
     virtual ui64 GetMaxBlockBytes() const = 0;
 };
@@ -420,7 +415,6 @@ class ITypeInfoHelper5: public ITypeInfoHelper4 {
 public:
     using TPtr = TRefCountedPtr<ITypeInfoHelper5>;
 
-public:
     virtual void NotifyNotConsumedLinear(const TSourcePosition& pos) const = 0;
 };
 #endif
@@ -460,5 +454,4 @@ public:
 UDF_ASSERT_TYPE_SIZE(ITypeInfoHelper, 16);
 UDF_ASSERT_TYPE_SIZE(ITypeInfoHelper::TPtr, 8);
 
-} // namespace NUdf
-} // namespace NYql
+} // namespace NYql::NUdf

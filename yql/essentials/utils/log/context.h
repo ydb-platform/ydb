@@ -44,8 +44,7 @@
 
 class TLogElement;
 
-namespace NYql {
-namespace NLog {
+namespace NYql::NLog {
 
 namespace NImpl {
 
@@ -70,19 +69,18 @@ public:
         }
     }
 
-    virtual ~TLogContextListItem() {
-    }
+    virtual ~TLogContextListItem() = default;
 
-    const TString* begin() const {
+    [[nodiscard]] const TString* begin() const {
         auto* ptr = reinterpret_cast<const ui8*>(this);
         return reinterpret_cast<const TString*>(ptr + HeaderSize_);
     }
 
-    const TString* end() const {
+    [[nodiscard]] const TString* end() const {
         return begin() + NamesCount;
     }
 
-    bool HasNext() const {
+    [[nodiscard]] bool HasNext() const {
         return Next != this;
     }
 
@@ -125,7 +123,7 @@ public:
         HasSessionId_ = hasSessionId_;
     }
 
-    bool HasSessionId() const {
+    [[nodiscard]] bool HasSessionId() const {
         return HasSessionId_;
     }
 
@@ -275,5 +273,4 @@ private:
     TSourceLocation Location_;
 };
 
-} // namespace NLog
-} // namespace NYql
+} // namespace NYql::NLog

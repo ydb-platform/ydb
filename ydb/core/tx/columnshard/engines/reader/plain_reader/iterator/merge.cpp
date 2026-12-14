@@ -2,23 +2,26 @@
 #include "plain_read_data.h"
 #include "source.h"
 
+#include <ydb/core/formats/arrow/hash/calcer.h>
 #include <ydb/core/formats/arrow/program/collection.h>
 #include <ydb/core/formats/arrow/reader/result_builder.h>
 #include <ydb/core/formats/arrow/serializer/native.h>
 #include <ydb/core/tx/conveyor_composite/usage/service.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD_SCAN
+
 namespace NKikimr::NOlap::NReader::NPlain {
 
 std::optional<NArrow::NMerger::TCursor> TBaseMergeTask::DrainMergerLinearScan(const std::optional<ui32> resultBufferLimit) {
     std::optional<NArrow::NMerger::TCursor> lastResultPosition;
-    AFL_VERIFY(!ResultBatch);
+    YDB_LOG_VERIFY(!ResultBatch);
     auto rbBuilder = std::make_shared<NArrow::NMerger::TRecordBatchBuilder>(Context->GetProgramInputColumns()->GetSchema()->fields());
     rbBuilder->SetMemoryBufferLimit(resultBufferLimit);
     if (!Merger->DrainToControlPoint(*rbBuilder, MergingContext->GetIncludeFinish(), &lastResultPosition)) {
         if (Merger->IsEmpty()) {
             Merger = nullptr;
         } else {
-            AFL_VERIFY(rbBuilder->IsBufferExhausted());
+            YDB_LOG_VERIFY(rbBuilder->IsBufferExhausted());
         }
     } else {
         Merger = nullptr;
@@ -39,9 +42,9 @@ TConclusionStatus TBaseMergeTask::PrepareResultBatch() {
     const ui64 memorySizeBefore = NArrow::GetTableMemorySize(ResultBatch);
     {
         ResultBatch = NArrow::TColumnOperator().VerifyIfAbsent().Extract(ResultBatch, Context->GetProgramInputColumns()->GetColumnNamesVector());
-        AFL_VERIFY((ui32)ResultBatch->num_columns() == Context->GetProgramInputColumns()->GetColumnNamesVector().size());
+        YDB_LOG_VERIFY((ui32)ResultBatch->num_columns() == Context->GetProgramInputColumns()->GetColumnNamesVector().size());
         auto accessors = std::make_unique<NArrow::NAccessor::TAccessorsCollection>(ResultBatch, *Context->GetCommonContext()->GetResolver());
-        auto conclusion = Context->GetReadMetadata()->GetProgram().ApplyProgram(std::move(accessors), std::make_shared<NArrow::NSSA::TFakeDataSource>());
+        auto conclusion = Context->GetReadMetadata()->GetProgram().ApplyProgram(std::move(accessors));
         if (conclusion.IsFail()) {
             return conclusion;
         }
@@ -54,16 +57,22 @@ TConclusionStatus TBaseMergeTask::PrepareResultBatch() {
     }
     if (ResultBatch && ResultBatch->num_rows()) {
         const auto& shardingPolicy = Context->GetCommonContext()->GetComputeShardingPolicy();
-        if (NArrow::THashConstructor::BuildHashUI64(ResultBatch, shardingPolicy.GetColumnNames(), "__compute_sharding_hash")) {
+        if (NArrow::NHash::THashConstructor::BuildHashUI64(ResultBatch, shardingPolicy.GetColumnNames(), "__compute_sharding_hash")) {
             ShardedBatch = NArrow::TShardingSplitIndex::Apply(shardingPolicy.GetShardsCount(), ResultBatch, "__compute_sharding_hash");
         } else {
             ShardedBatch = NArrow::TShardedRecordBatch(ResultBatch);
         }
-        AFL_DEBUG(NKikimrServices::TX_COLUMNSHARD_SCAN)("event", "update_memory_merger")("before_data", dataSizeBefore)(
-            "before_memory", memorySizeBefore)("after_memory", NArrow::GetTableMemorySize(ResultBatch))(
-            "after_data", NArrow::GetTableDataSize(ResultBatch))("guard", AllocationGuard->GetMemory());
+        YDB_LOG_DEBUG("",
+            {"event", "update_memory_merger"},
+            {"beforeData", dataSizeBefore},
+            {"beforeMemory", memorySizeBefore},
+            {"afterMemory", NArrow::GetTableMemorySize(ResultBatch)},
+            {"afterData", NArrow::GetTableDataSize(ResultBatch)},
+            {"guard", AllocationGuard->GetMemory()});
         //        AllocationGuard->Update(NArrow::GetTableMemorySize(ResultBatch));
-        AFL_VERIFY(!!LastPK == !!ShardedBatch->GetRecordsCount())("lpk", !!LastPK)("sb", ShardedBatch->GetRecordsCount());
+        YDB_LOG_VERIFY(!!LastPK == !!ShardedBatch->GetRecordsCount(),
+            {"lpk", !!LastPK},
+            {"sb", ShardedBatch->GetRecordsCount()});
     } else {
         AllocationGuard = nullptr;
         ResultBatch = nullptr;
@@ -73,7 +82,9 @@ TConclusionStatus TBaseMergeTask::PrepareResultBatch() {
 }
 
 bool TBaseMergeTask::DoApply(IDataReader& indexedDataRead) {
-    AFL_DEBUG(NKikimrServices::TX_COLUMNSHARD_SCAN)("event", "DoApply")("interval_idx", MergingContext->GetIntervalIdx());
+    YDB_LOG_DEBUG("",
+        {"event", "DoApply"},
+        {"intervalIdx", MergingContext->GetIntervalIdx()});
     auto& reader = static_cast<TPlainReadData&>(indexedDataRead);
     auto copy = AllocationGuard;
     reader.MutableScanner().OnIntervalResult(std::move(copy), std::move(ShardedBatch), LastPK, std::move(Merger), IntervalIdx, reader);
@@ -87,8 +98,7 @@ bool TBaseMergeTask::DoOnAllocated(
         return false;
     }
     AllocationGuard = std::move(guard);
-    NConveyorComposite::TScanServiceOperator::SendTaskToExecute(
-        static_pointer_cast<TBaseMergeTask>(allocation), Context->GetCommonContext()->GetConveyorProcessId());
+    Context->GetCommonContext()->SendTaskToExecute(static_pointer_cast<TBaseMergeTask>(allocation));
     return true;
 }
 
@@ -122,11 +132,11 @@ TConclusion<bool> TStartMergeTask::DoExecuteImpl() {
             }
         }
         Sources.clear();
-        AFL_VERIFY(!!LastPK == (!!ResultBatch && ResultBatch->num_rows()));
+        YDB_LOG_VERIFY(!!LastPK == (!!ResultBatch && ResultBatch->num_rows()));
         return true;
     }
     TMemoryProfileGuard mGuard("SCAN_PROFILE::MERGE::COMMON", IS_DEBUG_LOG_ENABLED(NKikimrServices::TX_COLUMNSHARD_SCAN_MEMORY));
-    AFL_VERIFY(!Merger);
+    YDB_LOG_VERIFY(!Merger);
     Merger = Context->BuildMerger();
     {
         bool isEmpty = true;
@@ -139,7 +149,7 @@ TConclusion<bool> TStartMergeTask::DoExecuteImpl() {
                     NArrow::NMerger::TIterationOrder(Context->GetCommonContext()->IsReverse(), 0));
             }
         }
-        AFL_VERIFY(Merger->GetSourcesCount() <= Sources.size());
+        YDB_LOG_VERIFY(Merger->GetSourcesCount() <= Sources.size());
         if (Merger->GetSourcesCount() == 0 || isEmpty) {
             ResultBatch = nullptr;
             return true;
@@ -150,19 +160,23 @@ TConclusion<bool> TStartMergeTask::DoExecuteImpl() {
     const ui32 originalSourcesCount = Sources.size();
     Sources.clear();
 
-    AFL_DEBUG(NKikimrServices::TX_COLUMNSHARD_SCAN)("event", "DoExecute")("interval_idx", MergingContext->GetIntervalIdx());
+    YDB_LOG_DEBUG("",
+        {"event", "DoExecute"},
+        {"intervalIdx", MergingContext->GetIntervalIdx()});
     std::optional<NArrow::NMerger::TCursor> lastResultPosition;
     if (Merger->GetSourcesCount() == 1 && sourcesInMemory) {
         TMemoryProfileGuard mGuard("SCAN_PROFILE::MERGE::ONE", IS_DEBUG_LOG_ENABLED(NKikimrServices::TX_COLUMNSHARD_SCAN_MEMORY));
         ResultBatch = Merger->SingleSourceDrain(MergingContext->GetFinish(), MergingContext->GetIncludeFinish(), &lastResultPosition);
         if (ResultBatch) {
             Context->GetCommonContext()->GetCounters().OnLogScanInterval(ResultBatch->num_rows());
-            AFL_VERIFY(ResultBatch->schema()->Equals(Context->GetProgramInputColumns()->GetSchema()))("res", ResultBatch->schema()->ToString())(
-                "ctx", Context->GetProgramInputColumns()->GetSchema()->ToString());
+            YDB_LOG_VERIFY(ResultBatch->schema()->Equals(Context->GetProgramInputColumns()->GetSchema()),
+                {"res", ResultBatch->schema()->ToString()},
+                {"ctx", Context->GetProgramInputColumns()->GetSchema()->ToString()});
         }
         if (MergingContext->GetIncludeFinish() && originalSourcesCount == 1) {
-            AFL_VERIFY(Merger->IsEmpty())("merging_context_finish", MergingContext->GetFinish().DebugJson().GetStringRobust())(
-                "merger", Merger->DebugString());
+            YDB_LOG_VERIFY(Merger->IsEmpty(),
+                {"mergingContextFinish", MergingContext->GetFinish().DebugJson().GetStringRobust()},
+                {"merger", Merger->DebugString()});
         }
     } else {
         TMemoryProfileGuard mGuard("SCAN_PROFILE::MERGE::MANY", IS_DEBUG_LOG_ENABLED(NKikimrServices::TX_COLUMNSHARD_SCAN_MEMORY));
@@ -172,7 +186,7 @@ TConclusion<bool> TStartMergeTask::DoExecuteImpl() {
     if (lastResultPosition) {
         LastPK = lastResultPosition->ExtractSortingPosition(MergingContext->GetFinish().GetSortFields());
     }
-    AFL_VERIFY(!!LastPK == (!!ResultBatch && ResultBatch->num_rows()));
+    YDB_LOG_VERIFY(!!LastPK == (!!ResultBatch && ResultBatch->num_rows()));
     auto statusConclusion = PrepareResultBatch();
     if (statusConclusion.IsFail()) {
         return statusConclusion;
@@ -181,11 +195,12 @@ TConclusion<bool> TStartMergeTask::DoExecuteImpl() {
 }
 
 TStartMergeTask::TStartMergeTask(const std::shared_ptr<TMergingContext>& mergingContext, const std::shared_ptr<TSpecialReadContext>& readContext,
-    THashMap<ui32, std::shared_ptr<IDataSource>>&& sources)
+    THashMap<ui32, std::shared_ptr<const IDataSource>>&& sources)
     : TBase(mergingContext, readContext)
-    , Sources(std::move(sources)) {
+    , Sources(std::move(sources))
+{
     for (auto&& s : Sources) {
-        AFL_VERIFY(s.second->IsDataReady());
+        YDB_LOG_VERIFY(s.second->IsDataReady());
     }
     for (auto&& [_, i] : Sources) {
         if (!i->GetStageResult().IsEmpty()) {
@@ -200,7 +215,7 @@ TConclusion<bool> TContinueMergeTask::DoExecuteImpl() {
     if (lastResultPosition) {
         LastPK = lastResultPosition->ExtractSortingPosition(MergingContext->GetFinish().GetSortFields());
     }
-    AFL_VERIFY(!!LastPK == (!!ResultBatch && ResultBatch->num_rows()));
+    YDB_LOG_VERIFY(!!LastPK == (!!ResultBatch && ResultBatch->num_rows()));
     auto statusConclusion = PrepareResultBatch();
     if (statusConclusion.IsFail()) {
         return statusConclusion;

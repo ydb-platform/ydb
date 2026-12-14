@@ -1,6 +1,5 @@
-/* dqfile can not */
-/* hybridfile can not - missing langver support */
-/* custom error: :49:5: Error: No such column: o_year */
+$to_decimal_max_precision = ($x) -> { return cast($x as Decimal(35, 2)); };
+$to_decimal = ($x) -> { return cast($x as Decimal(12, 2)); };
 PRAGMA YqlSelect = 'force';
 PRAGMA AnsiImplicitCrossJoin;
 
@@ -9,30 +8,30 @@ SELECT
     Sum(
         CASE
             WHEN nation == 'BRAZIL' THEN volume
-            ELSE 0
+            ELSE $to_decimal(0)
         END
-    ) / (Sum(volume) + 1e-12) AS mkt_share
+    ) / (Sum(volume) + $to_decimal_max_precision("0.000000000001")) AS mkt_share
 FROM (
     SELECT
         DateTime::GetYear(CAST(o_orderdate AS Timestamp)) AS o_year,
-        l_extendedprice * (1 - l_discount) AS volume,
+        l_extendedprice * ($to_decimal(1) - l_discount) AS volume,
         n2.n_name AS nation
     FROM
-        `/Root/part` as part
+        `part` as part
     ,
-        `/Root/supplier` as supplier
+        `supplier` as supplier
     ,
-        `/Root/lineitem` as lineitem
+        `lineitem` as lineitem
     ,
-        `/Root/orders` as orders
+        `orders` as orders
     ,
-        `/Root/customer` as customer
+        `customer` as customer
     ,
-        `/Root/nation` AS n1
+        `nation` AS n1
     ,
-        `/Root/nation` AS n2
+        `nation` AS n2
     ,
-        `/Root/region` as region
+        `region` as region
     WHERE
         p_partkey == l_partkey
         AND s_suppkey == l_suppkey

@@ -20,6 +20,38 @@
 
 namespace NYdb::NFederatedTopic::NTests {
 
+void WriteMessages(std::shared_ptr<NPersQueue::NTests::TPersQueueYdbSdkTestSetup> setup, const TString& path, const TString& messageBase, size_t count) {
+    NPersQueue::TWriteSessionSettings writeSettings;
+    writeSettings.Path(path).MessageGroupId("src_id");
+    writeSettings.Codec(NPersQueue::ECodec::RAW);
+    IExecutor::TPtr executor = NPersQueue::CreateSyncExecutor();
+    writeSettings.CompressionExecutor(executor);
+
+    auto& pqClient = setup->GetPersQueueClient();
+    auto writeSession = pqClient.CreateSimpleBlockingWriteSession(writeSettings);
+
+    for (size_t i = 0; i < count; ++i) {
+        UNIT_ASSERT(writeSession->Write(messageBase + ToString(i)));
+    }
+    writeSession->Close();
+}
+
+void WriteMessages(std::shared_ptr<NPersQueue::NTests::TPersQueueYdbSdkTestSetup> setup, const TString& messageBase, size_t count) {
+    NPersQueue::TWriteSessionSettings writeSettings;
+    writeSettings.Path(setup->GetTestTopic()).MessageGroupId("src_id");
+    writeSettings.Codec(NPersQueue::ECodec::RAW);
+    IExecutor::TPtr executor = NPersQueue::CreateSyncExecutor();
+    writeSettings.CompressionExecutor(executor);
+
+    auto& pqClient = setup->GetPersQueueClient();
+    auto writeSession = pqClient.CreateSimpleBlockingWriteSession(writeSettings);
+
+    for (size_t i = 0; i < count; ++i) {
+        UNIT_ASSERT(writeSession->Write(messageBase + ToString(i)));
+    }
+    writeSession->Close();
+}
+
 Y_UNIT_TEST_SUITE(BasicUsage) {
 
     Y_UNIT_TEST(GetAllStartPartitionSessions) {
@@ -403,6 +435,52 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         ReadSession->Close(TDuration::MilliSeconds(10));
     }
 
+    Y_UNIT_TEST(SimpleDataHandlersAndGetEvent) {
+        auto setup = std::make_shared<NPersQueue::NTests::TPersQueueYdbSdkTestSetup>(TEST_CASE_NAME, false);
+        setup->Start(true, true);
+
+        const TString topic1 = setup->GetTestTopic();
+        const TString topic2 = setup->GetTestTopic() + "-second";
+        setup->CreateTopic(topic2, setup->GetLocalCluster());
+
+        auto driverConfig = NYdb::TDriverConfig()
+            .SetEndpoint(TStringBuilder() << "localhost:" << setup->GetGrpcPort())
+            .SetDatabase("/Root");
+        NYdb::TDriver driver(driverConfig);
+        NYdb::NFederatedTopic::TFederatedTopicClient client(driver);
+
+        TString messageBase = "hello-";
+        WriteMessages(setup, topic1, messageBase, 5);
+        WriteMessages(setup, topic2, messageBase + "t2-", 3);
+
+        TVector<TString> receivedMessages;
+        NYdb::NFederatedTopic::TFederatedReadSessionSettings settings;
+        settings
+            .ConsumerName("test-consumer")
+            .MaxMemoryUsageBytes(1_MB)
+            .AppendTopics(NYdb::NTopic::TTopicReadSettings(topic1))
+            .AppendTopics(NYdb::NTopic::TTopicReadSettings(topic2));
+
+        settings.EventHandlers_.SimpleDataHandlers(
+            [&receivedMessages](NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent& event) {
+                for (const auto& message: event.GetMessages()) {
+                    receivedMessages.push_back(TString(message.GetData()));
+                }
+            },
+            true  // commit on receive
+        );
+
+        auto session = client.CreateReadSession(settings);
+        std::jthread thread([&] {
+            Sleep(TDuration::Seconds(3));
+            UNIT_ASSERT(session->Close(TDuration::MilliSeconds(10)));
+        });
+
+        auto event = session->GetEvent(/* block = */true);
+        UNIT_ASSERT(event.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(receivedMessages.size(), 8);
+    }
+
     Y_UNIT_TEST(FallbackToSingleDbAfterBadRequest) {
         auto setup = std::make_shared<NPersQueue::NTests::TPersQueueYdbSdkTestSetup>(TEST_CASE_NAME, false);
         setup->Start(true, true);
@@ -486,18 +564,20 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         ui64 count = 300u;
 
         TString messageBase = "message----";
-        TVector<TString> sentMessages;
+        struct TReadState {
+            TVector<TString> SentMessages;
+            size_t TotalReceived = 0;
+            TAtomic Check = 1;
+        };
+        auto state = std::make_shared<TReadState>();
 
         for (auto i = 0u; i < count; i++) {
-            // sentMessages.emplace_back(messageBase * (i+1) + ToString(i));
-            sentMessages.emplace_back(messageBase * (10 * i + 1));
+            state->SentMessages.emplace_back(messageBase * (10 * i + 1));
         }
 
         NThreading::TPromise<void> checkedPromise = NThreading::NewPromise<void>();
-        auto totalReceived = 0u;
 
         auto f = checkedPromise.GetFuture();
-        TAtomic check = 1;
 
         // Create read session.
         NYdb::NFederatedTopic::TFederatedReadSessionSettings readSettings;
@@ -506,16 +586,17 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
             .MaxMemoryUsageBytes(1_MB)
             .AppendTopics(setup->GetTestTopic());
 
-        readSettings.FederatedEventHandlers_.SimpleDataHandlers([&](TReadSessionEvent::TDataReceivedEvent& ev) mutable {
+        readSettings.FederatedEventHandlers_.SimpleDataHandlers([state, checkedPromise](TReadSessionEvent::TDataReceivedEvent& ev) mutable {
             Cerr << ">>> event from dataHandler: " << DebugString(ev) << Endl;
-            Y_VERIFY_S(AtomicGet(check) != 0, "check is false");
+            Y_VERIFY_S(AtomicGet(state->Check) != 0, "check is false");
             auto& messages = ev.GetMessages();
             for (size_t i = 0u; i < messages.size(); ++i) {
                 auto& message = messages[i];
-                UNIT_ASSERT_VALUES_EQUAL(message.GetData(), sentMessages[totalReceived]);
-                totalReceived++;
+                UNIT_ASSERT_LT(state->TotalReceived, state->SentMessages.size());
+                UNIT_ASSERT_VALUES_EQUAL(message.GetData(), state->SentMessages[state->TotalReceived]);
+                state->TotalReceived++;
             }
-            if (totalReceived == sentMessages.size())
+            if (state->TotalReceived == state->SentMessages.size())
                 checkedPromise.SetValue();
         });
 
@@ -540,13 +621,13 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         auto session = client.CreateSimpleBlockingWriteSession(writeSettings);
 
         for (auto i = 0u; i < count; i++) {
-            auto res = session->Write(sentMessages[i]);
+            auto res = session->Write(state->SentMessages[i]);
             UNIT_ASSERT(res);
         }
 
         f.GetValueSync();
         ReadSession->Close();
-        AtomicSet(check, 0);
+        AtomicSet(state->Check, 0);
     }
 
     Y_UNIT_TEST(ReadMirrored) {
@@ -579,21 +660,24 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         ui64 count = 5u;
 
         TString messageBase = "message----";
-        TVector<TString> sentMessages;
-        std::unordered_set<TString> sentSet;
+        struct TReadState {
+            TVector<TString> SentMessages;
+            std::unordered_set<TString> SentSet;
+            size_t TotalReceived = 0;
+            TAtomic Check = 1;
+        };
+        auto state = std::make_shared<TReadState>();
 
         for (auto i = 0u; i < count; i++) {
-            sentMessages.emplace_back(messageBase * (10 * i + 1));
-            sentSet.emplace(sentMessages.back() + "-from-dc1");
-            sentSet.emplace(sentMessages.back() + "-from-dc2");
-            sentSet.emplace(sentMessages.back() + "-from-dc3");
+            state->SentMessages.emplace_back(messageBase * (10 * i + 1));
+            state->SentSet.emplace(state->SentMessages.back() + "-from-dc1");
+            state->SentSet.emplace(state->SentMessages.back() + "-from-dc2");
+            state->SentSet.emplace(state->SentMessages.back() + "-from-dc3");
         }
 
         NThreading::TPromise<void> checkedPromise = NThreading::NewPromise<void>();
-        auto totalReceived = 0u;
 
         auto f = checkedPromise.GetFuture();
-        TAtomic check = 1;
 
         // Create read session.
         NYdb::NFederatedTopic::TFederatedReadSessionSettings readSettings;
@@ -603,23 +687,27 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
             .MaxMemoryUsageBytes(16_MB)
             .AppendTopics(setup->GetTestTopic());
 
-        readSettings.FederatedEventHandlers_.SimpleDataHandlers([&](TReadSessionEvent::TDataReceivedEvent& ev) mutable {
+        // SetValue() may wake the test thread before the handler returns.
+        // Keep all callback state alive independently of the test scope.
+        const TString expectedTopicPath = "/" + setup->GetTestTopic();
+        readSettings.FederatedEventHandlers_.SimpleDataHandlers([state, checkedPromise, expectedTopicPath](TReadSessionEvent::TDataReceivedEvent& ev) mutable {
             Cerr << ">>> event from dataHandler: " << DebugString(ev) << Endl;
-            Y_VERIFY_S(AtomicGet(check) != 0, "check is false");
+            Y_VERIFY_S(AtomicGet(state->Check) != 0, "check is false");
             auto& messages = ev.GetMessages();
             Cerr << ">>> get " << messages.size() << " messages in this event" << Endl;
             for (size_t i = 0u; i < messages.size(); ++i) {
                 auto& message = messages[i];
                 UNIT_ASSERT(message.GetFederatedPartitionSession()->GetReadSourceDatabaseName() == "dc1");
-                UNIT_ASSERT(message.GetFederatedPartitionSession()->GetTopicPath() == setup->GetTestTopic());
+                // With /Root, the server returns account/topic; this test topic has an empty account.
+                UNIT_ASSERT_VALUES_EQUAL(message.GetFederatedPartitionSession()->GetTopicPath(), expectedTopicPath);
                 UNIT_ASSERT(message.GetData().ends_with(message.GetFederatedPartitionSession()->GetTopicOriginDatabaseName()));
 
-                UNIT_ASSERT(!sentSet.empty());
-                UNIT_ASSERT_C(sentSet.erase(TString{message.GetData()}), "no such element is sentSet: " + message.GetData());
-                totalReceived++;
+                UNIT_ASSERT(!state->SentSet.empty());
+                UNIT_ASSERT_C(state->SentSet.erase(TString{message.GetData()}), "no such element is sentSet: " + message.GetData());
+                state->TotalReceived++;
             }
-            if (totalReceived == 3 * sentMessages.size()) {
-                UNIT_ASSERT(sentSet.empty());
+            if (state->TotalReceived == 3 * state->SentMessages.size()) {
+                UNIT_ASSERT(state->SentSet.empty());
                 checkedPromise.SetValue();
             }
         });
@@ -646,7 +734,7 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
             auto session = client.CreateSimpleBlockingWriteSession(writeSettings);
 
             for (auto i = 0u; i < count; i++) {
-                auto res = session->Write(sentMessages[i] + "-from-dc1");
+                auto res = session->Write(state->SentMessages[i] + "-from-dc1");
                 UNIT_ASSERT(res);
             }
 
@@ -666,7 +754,7 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
             auto session = client.CreateSimpleBlockingWriteSession(writeSettings);
 
             for (auto i = 0u; i < count; i++) {
-                auto res = session->Write(sentMessages[i] + "-from-dc2");
+                auto res = session->Write(state->SentMessages[i] + "-from-dc2");
                 UNIT_ASSERT(res);
             }
 
@@ -686,7 +774,7 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
             auto session = client.CreateSimpleBlockingWriteSession(writeSettings);
 
             for (auto i = 0u; i < count; i++) {
-                auto res = session->Write(sentMessages[i] + "-from-dc3");
+                auto res = session->Write(state->SentMessages[i] + "-from-dc3");
                 UNIT_ASSERT(res);
             }
 
@@ -697,7 +785,7 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
 
         f.GetValueSync();
         ReadSession->Close();
-        AtomicSet(check, 0);
+        AtomicSet(state->Check, 0);
     }
 
     Y_UNIT_TEST(BasicWriteSession) {
@@ -739,6 +827,14 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         Y_ASSERT(readyToAcceptEvent);
         WriteSession->Write(std::move(readyToAcceptEvent->ContinuationToken), NTopic::TWriteMessage("hello"));
 
+        auto firstFlush = WriteSession->Flush();
+        auto secondFlush = WriteSession->Flush();
+        auto reentrantFlushPromise = NThreading::NewPromise<bool>();
+        auto reentrantFlush = reentrantFlushPromise.GetFuture();
+        firstFlush.Subscribe([WriteSession, reentrantFlushPromise](const NThreading::TFuture<bool>& result) mutable {
+            reentrantFlushPromise.TrySetValue(result.GetValue() && WriteSession->Flush().GetValueSync());
+        });
+
         WriteSession->WaitEvent().Wait(TDuration::Seconds(1));
         event = WriteSession->GetEvent(false);
         Y_ASSERT(event);
@@ -764,6 +860,13 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
 
         auto* acksEvent = std::get_if<NYdb::NTopic::TWriteSessionEvent::TAcksEvent>(&*event);
         Y_ASSERT(acksEvent);
+
+        UNIT_ASSERT_C(firstFlush.Wait(TDuration::Seconds(30)), "first flush timed out");
+        UNIT_ASSERT_C(secondFlush.Wait(TDuration::Seconds(30)), "second flush timed out");
+        UNIT_ASSERT_C(reentrantFlush.Wait(TDuration::Seconds(30)), "reentrant flush timed out");
+        UNIT_ASSERT(firstFlush.GetValue());
+        UNIT_ASSERT(secondFlush.GetValue());
+        UNIT_ASSERT(reentrantFlush.GetValue());
 
         WriteSession->Close(TDuration::MilliSeconds(10));
     }
@@ -849,7 +952,6 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
             auto* readyToAcceptEvent = std::get_if<NYdb::NTopic::TWriteSessionEvent::TReadyToAcceptEvent>(&*event);
             WriteSession->Write(std::move(readyToAcceptEvent->ContinuationToken), NTopic::TWriteMessage("hello-" + ToString(i)));
         }
-
         auto fdsRequest = fdsMock.WaitNextPendingRequest();
         fdsRequest.Result.SetValue(fdsMock.ComposeOkResultAvailableDatabases());
 
@@ -903,6 +1005,7 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
             auto* readyToAcceptEvent = std::get_if<NYdb::NTopic::TWriteSessionEvent::TReadyToAcceptEvent>(&*event);
             WriteSession->Write(std::move(readyToAcceptEvent->ContinuationToken), NTopic::TWriteMessage("hello-" + ToString(i)));
         }
+        auto flush = WriteSession->Flush();
 
         auto fdsRequest = fdsMock.WaitNextPendingRequest();
         fdsRequest.Result.SetValue(fdsMock.ComposeUnavailableResult());
@@ -910,7 +1013,8 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         // At this point the observer that federated write session works with should become stale, and the session closes.
         // No messages we have written and no federation discovery requests should be sent.
 
-        Sleep(TDuration::Seconds(3));
+        UNIT_ASSERT_C(flush.Wait(TDuration::Seconds(30)), "flush timed out");
+        UNIT_ASSERT(!flush.GetValue());
         UNIT_ASSERT(!fdsMock.GetNextPendingRequest().has_value());
         WriteSession->Close();
         UNIT_ASSERT_VALUES_EQUAL(acks, 0);
@@ -1399,7 +1503,6 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
             EnableDatabase(dbInfos, 1);
         }
     }
-
 }
 
 }

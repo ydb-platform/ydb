@@ -2,9 +2,13 @@
 #include "console_interaction.h"
 #include "group_geometry_info.h"
 
+#include <ydb/core/blobstorage/base/data_center_states.h>
+
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 
 #include <ydb/library/yaml_config/yaml_config.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT BS_CONTROLLER
 
 namespace NKikimr {
 namespace NBsController {
@@ -18,7 +22,8 @@ public:
     TTxType GetTxType() const override { return NBlobStorageController::TXTYPE_LOAD_EVERYTHING; }
 
     bool Execute(TTransactionContext &txc, const TActorContext&) override {
-        STLOG(PRI_DEBUG, BS_CONTROLLER, BSCTXLE01, "TTxLoadEverything Execute");
+        YDB_LOG_DEBUG("TTxLoadEverything Execute",
+            {"marker", "BSCTXLE01"});
 
         NIceDb::TNiceDb db(txc.DB);
 
@@ -39,12 +44,15 @@ public:
             auto boxStoragePool = db.Table<Schema::BoxStoragePool>().Range().Select();
             auto boxStoragePoolUser = db.Table<Schema::BoxStoragePoolUser>().Range().Select();
             auto boxStoragePoolPDiskFilter = db.Table<Schema::BoxStoragePoolPDiskFilter>().Range().Select();
+            auto boxStoragePoolPDiskFilterV2 = db.Table<Schema::BoxStoragePoolPDiskFilterV2>().Range().Select();
             auto groupStoragePool = db.Table<Schema::GroupStoragePool>().Range().Select();
             auto groupLatencies = db.Table<Schema::GroupLatencies>().Select();
             auto scrubState = db.Table<Schema::ScrubState>().Select();
             auto pdiskSerial = db.Table<Schema::DriveSerial>().Select();
+            auto backupPileS3Settings = db.Table<Schema::BackupPileS3Settings>().Select();
             auto blobDepotDeleteQueue = db.Table<Schema::BlobDepotDeleteQueue>().Select();
             auto bridgeSyncState = db.Table<Schema::BridgeSyncState>().Select();
+            auto databaseSpaceExhaustedPool = db.Table<Schema::DatabaseSpaceExhaustedPool>().Select();
             if (!state.IsReady()
                     || !nodes.IsReady()
                     || !disk.IsReady()
@@ -60,17 +68,21 @@ public:
                     || !boxStoragePool.IsReady()
                     || !boxStoragePoolUser.IsReady()
                     || !boxStoragePoolPDiskFilter.IsReady()
+                    || !boxStoragePoolPDiskFilterV2.IsReady()
                     || !groupStoragePool.IsReady()
                     || !groupLatencies.IsReady()
                     || !scrubState.IsReady()
                     || !pdiskSerial.IsReady()
+                    || !backupPileS3Settings.IsReady()
                     || !blobDepotDeleteQueue.IsReady()
-                    || !bridgeSyncState.IsReady()) {
+                    || !bridgeSyncState.IsReady()
+                    || !databaseSpaceExhaustedPool.IsReady()) {
                 return false;
             }
         }
 
         // State
+        Self->DataCenterStates.clear();
         {
             using T = Schema::State;
             auto state = db.Table<T>().Select();
@@ -94,6 +106,13 @@ public:
                 Self->GroupReservePart = state.GetValue<T::GroupReservePart>();
                 Self->MaxScrubbedDisksAtOnce = state.GetValue<T::MaxScrubbedDisksAtOnce>();
                 Self->PDiskSpaceColorBorder = state.GetValue<T::PDiskSpaceColorBorder>();
+                Self->DatabaseSpace.SetThresholds(state.GetValue<T::DatabaseSpaceBlockColor>(),
+                    state.GetValue<T::DatabaseSpaceUnblockColor>());
+                Self->BridgeSyncTotalRate = state.GetValue<T::BridgeSyncTotalRate>();
+                Self->BridgeSyncMaxSyncers = state.GetValue<T::BridgeSyncMaxSyncers>();
+                if (state.HaveValue<T::AppliedPileOverrides>()) {
+                    Self->AppliedPileOverrides = state.GetValue<T::AppliedPileOverrides>();
+                }
                 Self->GroupLayoutSanitizerEnabled = state.GetValue<T::GroupLayoutSanitizer>();
                 Self->AllowMultipleRealmsOccupation = state.GetValueOrDefault<T::AllowMultipleRealmsOccupation>();
                 Self->SysViewChangedSettings = true;
@@ -115,6 +134,12 @@ public:
                     Self->ShredState.OnLoad(state.GetValue<T::ShredState>());
                 }
                 Self->EnableConfigV2 = state.GetValue<T::EnableConfigV2>();
+                if (state.HaveValue<T::DataCenterStates>()) {
+                    auto states = ParseDataCenterStates(state.GetValue<T::DataCenterStates>());
+                    Y_VERIFY_S(states.has_value(), states.error());
+                    Self->HasDataCenterPolicy = true;
+                    Self->DataCenterStates = std::move(*states);
+                }
             }
         }
 
@@ -162,6 +187,13 @@ public:
                 return false;
             }
             while (vslot.IsValid()) {
+                if (vslot.HaveValue<Table::Mood>() && vslot.GetValue<Table::Mood>() == TMood::Delete) {
+                    if (!vslot.Next()) {
+                        return false;
+                    }
+                    continue;
+                }
+
                 const auto groupId = vslot.GetValue<Table::GroupID>();
                 auto& record = geometry[groupId];
 
@@ -192,7 +224,6 @@ public:
         // Group
         Self->GroupMap.clear();
         Self->GroupLookup.clear();
-        Self->OwnerIdIdxToGroup.clear();
         Self->IndexGroupSpeciesToGroup.clear();
         {
             using T = Schema::Group;
@@ -248,6 +279,9 @@ public:
                 OPTIONAL(BlobDepotConfig)
                 OPTIONAL(BlobDepotId)
                 OPTIONAL(ErrorReason)
+                OPTIONAL(NeedAlter)
+                OPTIONAL(BackupDesiredRevision)
+                OPTIONAL(BackupAppliedRevision)
 
                 if (groups.HaveValue<T::Metrics>()) {
                     const bool success = group.GroupMetrics.emplace().ParseFromString(groups.GetValue<T::Metrics>());
@@ -257,10 +291,22 @@ public:
                 if (groups.HaveValue<T::BridgeGroupInfo>()) {
                     group.BridgeGroupInfo.emplace(groups.GetValue<T::BridgeGroupInfo>());
                 }
+                if (groups.HaveValue<T::FailRealmStates>()) {
+                    const NKikimrBlobStorage::TFailRealmStates states = groups.GetValue<T::FailRealmStates>();
+                    if (states.HasGroupState()) {
+                        group.Mirror3dcState = states.GetGroupState();
+                    }
+                    if (states.StateSize()) {
+                        Y_ABORT_UNLESS(states.StateSize() == 3);
+                        group.FailRealmStates.emplace();
+                        for (ui32 realm = 0; realm < 3; ++realm) {
+                            (*group.FailRealmStates)[realm] = states.GetState(realm);
+                        }
+                    }
+                }
 
 #undef OPTIONAL
 
-                Self->OwnerIdIdxToGroup.emplace(groups.GetValue<T::Owner>(), groups.GetKey());
                 Self->IndexGroupSpeciesToGroup[group.GetGroupSpecies()].push_back(group.ID);
                 if (!groups.Next())
                     return false;
@@ -273,18 +319,61 @@ public:
                 || !NTableAdapter::FetchTable<Schema::Box>(db, Self, Self->Boxes)
                 || !NTableAdapter::FetchTable<Schema::BoxStoragePool>(db, Self, Self->StoragePools)
                 || !NTableAdapter::FetchTable<Schema::DriveSerial>(db, Self, Self->DrivesSerials)
+                || !NTableAdapter::FetchTable<Schema::BackupPileS3Settings>(db, Self, Self->BackupPileS3Settings)
                 || !NTableAdapter::FetchTable<Schema::BlobDepotDeleteQueue>(db, Self, Self->BlobDepotDeleteQueue)) {
             return false;
         }
-        for (const auto& [storagePoolId, storagePool] : Self->StoragePools) {
+        for (auto& [storagePoolId, storagePool] : Self->StoragePools) {
+            if (!storagePool.LoadPDiskFilters(db, storagePoolId)) {
+                return false;
+            }
             Self->SysViewChangedStoragePools.insert(storagePoolId);
+        }
+
+        const bool selfManagementConfigEnabled = Self->SelfManagementEnabled ||
+            (Self->StorageConfig && Self->StorageConfig->GetSelfManagementConfig().GetEnabled());
+
+        // when self-management is enabled, HostRecords is sourced from distconf and may no longer contain nodes
+        // that are still referenced by stale BoxHostV2 records in BSC's local database.
+        Self->StaleBoxHostKeys.clear();
+        auto resolveBoxHost = [&](const auto& host, const auto& value) -> std::optional<ui32> {
+            if (value.EnforcedNodeId) {
+                if (Self->HostRecords->GetHostId(*value.EnforcedNodeId)) {
+                    return *value.EnforcedNodeId;
+                }
+                return std::nullopt;
+            }
+            if (const auto& resolved = Self->HostRecords->ResolveNodeId(host)) {
+                return *resolved;
+            }
+            return std::nullopt;
+        };
+
+        if (selfManagementConfigEnabled) {
+            for (auto& [boxId, box] : Self->Boxes) {
+                for (auto it = box.Hosts.begin(); it != box.Hosts.end(); ) {
+                    const auto& [host, value] = *it;
+                    if (!resolveBoxHost(host, value)) {
+                        YDB_LOG_DEBUG("Skipping stale Box host for unresolvable node during load",
+                            {"marker", "BSCTXLE06"},
+                            {"boxId", boxId},
+                            {"fqdn", host.Fqdn},
+                            {"icPort", host.IcPort},
+                            {"enforcedNodeId", value.EnforcedNodeId});
+                        Self->StaleBoxHostKeys.emplace_back(host.BoxId, host.Fqdn, host.IcPort);
+                        it = box.Hosts.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
         }
 
         // create revmap
         std::map<std::tuple<TNodeId, TString>, TBoxId> driveToBox;
         for (const auto& [boxId, box] : Self->Boxes) {
             for (const auto& [host, value] : box.Hosts) {
-                const auto& nodeId = value.EnforcedNodeId ? value.EnforcedNodeId : Self->HostRecords->ResolveNodeId(host);
+                const auto nodeId = resolveBoxHost(host, value);
                 Y_VERIFY_S(nodeId, "HostKey# " << host.Fqdn << ":" << host.IcPort << " does not resolve to a node");
                 if (const auto it = Self->HostConfigs.find(value.HostConfigId); it != Self->HostConfigs.end()) {
                     for (const auto& [drive, info] : it->second.Drives) {
@@ -309,15 +398,16 @@ public:
 
         // PDisks
         Self->PDisks.clear();
+        Self->StalePDiskKeys.clear();
         {
             using T = Schema::PDisk;
             auto disks = db.Table<T>().Range().Select();
             if (!disks.IsReady())
                 return false;
             while (!disks.EndOfSet()) {
-                auto getOpt = [&](auto col) {
+                auto getOpt = [&]<template<typename> class TOptional>(auto col) {
                     using TCol = decltype(col);
-                    TMaybe<typename TCol::Type> res;
+                    TOptional<typename TCol::Type> res;
                     if (disks.HaveValue<TCol>()) {
                         res = disks.GetValue<TCol>();
                     }
@@ -331,6 +421,15 @@ public:
 
                 if (const auto& x = Self->HostRecords->GetHostId(disks.GetValue<T::NodeID>())) {
                     hostId = *x;
+                } else if (selfManagementConfigEnabled) {
+                    YDB_LOG_DEBUG("Skipping stale PDisk for unresolvable node during load",
+                        {"marker", "BSCTXLE07"},
+                        {"nodeId", disks.GetValue<T::NodeID>()},
+                        {"PDiskId", disks.GetValue<T::PDiskID>()});
+                    Self->StalePDiskKeys.emplace_back(disks.GetValue<T::NodeID>(), disks.GetValue<T::PDiskID>());
+                    if (!disks.Next())
+                        return false;
+                    continue;
                 } else {
                     Y_ABORT("unknown node NodeId# %" PRIu32, disks.GetValue<T::NodeID>());
                 }
@@ -349,7 +448,8 @@ public:
 
                 // construct PDisk item
                 Self->AddPDisk(disks.GetKey(), hostId, disks.GetValue<T::Path>(), disks.GetValue<T::Category>(),
-                    disks.GetValue<T::Guid>(), getOpt(T::SharedWithOs()), getOpt(T::ReadCentric()),
+                    disks.GetValue<T::Guid>(), getOpt.operator()<TMaybe>(T::SharedWithOs()),
+                    getOpt.operator()<TMaybe>(T::ReadCentric()), getOpt.operator()<std::optional>(T::DiskScope()),
                     disks.GetValueOrDefault<T::NextVSlotId>(), disks.GetValue<T::PDiskConfig>(), boxId,
                     Self->DefaultMaxSlots, disks.GetValue<T::Status>(), disks.GetValue<T::Timestamp>(),
                     disks.GetValue<T::DecommitStatus>(), disks.GetValue<T::Mood>(), disks.GetValue<T::ExpectedSerial>(),
@@ -373,7 +473,7 @@ public:
             while (!table.EndOfSet()) {
                 const TPDiskId pdiskId(table.GetValue<Table::NodeID>(), table.GetValue<Table::PDiskID>());
                 if (TPDiskInfo *pdisk = Self->FindPDisk(pdiskId)) {
-                    pdisk->Metrics = table.GetValueOrDefault<Table::Metrics>();
+                    pdisk->PersistedMetrics = pdisk->Metrics = table.GetValueOrDefault<Table::Metrics>();
                 } else {
                     pdiskMetricsToDelete.push_back(table.GetKey());
                 }
@@ -386,6 +486,7 @@ public:
         // VSlots
         const TMonotonic mono = TActivationContext::Monotonic();
         Self->VSlots.clear();
+        Self->StaleVSlotKeys.clear();
         {
             using T = Schema::VSlot;
             auto slot = db.Table<T>().Range().Select();
@@ -394,6 +495,15 @@ public:
             while (!slot.EndOfSet()) {
                 const TVSlotId& vslotId(slot.GetKey());
                 TPDiskInfo *pdisk = Self->FindPDisk(vslotId.ComprisingPDiskId());
+                if (!pdisk && selfManagementConfigEnabled) {
+                    YDB_LOG_DEBUG("Skipping stale VSlot for missing PDisk during load",
+                        {"marker", "BSCTXLE08"},
+                        {"VSlotId", vslotId});
+                    Self->StaleVSlotKeys.push_back(vslotId);
+                    if (!slot.Next())
+                        return false;
+                    continue;
+                }
                 Y_ABORT_UNLESS(pdisk);
 
                 const TGroupId groupId = slot.GetValue<T::GroupID>();
@@ -403,7 +513,8 @@ public:
                     slot.GetValue<T::GroupGeneration>(), slot.GetValue<T::Category>(), slot.GetValue<T::RingIdx>(),
                     slot.GetValue<T::FailDomainIdx>(), slot.GetValue<T::VDiskIdx>(), slot.GetValueOrDefault<T::Mood>(),
                     Self->FindGroup(groupId), &Self->VSlotReadyTimestampQ, slot.GetValue<T::LastSeenReady>(),
-                    slot.GetValue<T::ReplicationTime>(), slot.GetValueOrDefault<T::DDiskNumVChunksClaimed>(0));
+                    slot.GetValue<T::ReplicationTime>(), slot.GetValueOrDefault<T::DDiskNumVChunksClaimed>(0),
+                    slot.GetValueOrDefault<T::PersistentBufferRefs>(0));
                 if (x.LastSeenReady != TInstant::Zero()) {
                     Self->NotReadyVSlotIds.insert(x.VSlotId);
                 }
@@ -445,7 +556,7 @@ public:
                 const TVDiskID key(TGroupId::FromValue(table.GetValue<Table::GroupID>()), table.GetValue<Table::GroupGeneration>(),
                     table.GetValue<Table::Ring>(), table.GetValue<Table::FailDomain>(), table.GetValue<Table::VDisk>());
                 if (TVSlotInfo *slot = Self->FindVSlot(key)) {
-                    slot->Metrics = table.GetValueOrDefault<Table::Metrics>();
+                    slot->PersistedMetrics = slot->Metrics = table.GetValueOrDefault<Table::Metrics>();
                     slot->UpdateVDiskMetrics();
                 } else {
                     vdiskMetricsToDelete.push_back(table.GetKey());
@@ -476,7 +587,9 @@ public:
                         groupInfo->LatencyStats.GetFast = TDuration::MicroSeconds(groupLatencies.GetValue<Table::GetFastLatencyUs>());
                     }
                 } else {
-                    STLOG(PRI_ERROR, BS_CONTROLLER, BSCTXLE02, "Nonexistent group in GroupLatencies", (GroupId, groupId));
+                    YDB_LOG_ERROR("Nonexistent group in GroupLatencies",
+                        {"marker", "BSCTXLE02"},
+                        {"groupId", groupId});
                 }
 
                 if (!groupLatencies.Next()) {
@@ -501,6 +614,54 @@ public:
             group->StatusFlags = group->GetStorageStatusFlags();
             Self->StoragePoolStat->Update(TStoragePoolStat::ConvertId(group->StoragePoolId), std::nullopt, group->StatusFlags);
         }
+
+        // fill in correct relations between bridged groups before rebuilding database space state
+        for (auto& [proxyGroupId, proxyGroup] : Self->GroupMap) {
+            if (proxyGroup->BridgeGroupInfo) {
+                NBridge::ForEachGroupPile(proxyGroup->BridgeGroupInfo->GetBridgeGroupState(), [&](TBridgePileId bridgePileId,
+                        const NKikimrBridge::TGroupState::TPile& pile) {
+                    auto *group = Self->FindGroup(TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId));
+                    Y_ABORT_UNLESS(group);
+                    Y_ABORT_UNLESS(group->BridgePileId == bridgePileId);
+                    Y_ABORT_UNLESS(!group->BridgeProxyGroupId);
+                    group->BridgeProxyGroupId = proxyGroupId;
+                });
+            }
+        }
+
+        // database space state; the hysteresis latches are restored and evaluated against complete group counters
+        Self->DatabaseSpace.ResetState();
+        {
+            TDatabaseSpaceTracker::TBatch batch(Self->DatabaseSpace);
+            for (const auto& [id, info] : Self->StoragePools) {
+                Self->UpdateDatabaseSpacePool(id, info);
+            }
+            for (const auto& [groupId, group] : Self->GroupMap) {
+                Self->UpdateDatabaseSpaceGroup(*group);
+            }
+
+            using T = Schema::DatabaseSpaceExhaustedPool;
+            std::vector<TBoxStoragePoolId> gonePools;
+            auto table = db.Table<T>().Select();
+            if (!table.IsReady()) {
+                return false;
+            }
+            while (!table.EndOfSet()) {
+                const TBoxStoragePoolId poolId(table.GetValue<T::BoxId>(), table.GetValue<T::StoragePoolId>());
+                if (Self->StoragePools.contains(poolId)) {
+                    Self->DatabaseSpace.RestorePoolExhausted(poolId, true);
+                } else {
+                    gonePools.push_back(poolId); // must not happen, as the row is deleted along with the pool
+                }
+                if (!table.Next()) {
+                    return false;
+                }
+            }
+            for (const auto& [boxId, storagePoolId] : gonePools) {
+                db.Table<T>().Key(boxId, storagePoolId).Delete();
+            }
+        }
+        Self->CommitDatabaseSpaceChanges(db);
 
         // scrub state
         Self->ScrubState.Clear();
@@ -538,6 +699,12 @@ public:
                     .LastErrorTimestamp = bridgeSyncState.GetValue<Table::LastErrorTimestamp>(),
                     .FirstErrorTimestamp = bridgeSyncState.GetValue<Table::FirstErrorTimestamp>(),
                     .ErrorCount = bridgeSyncState.GetValue<Table::ErrorCount>(),
+                    // Estimates saved before the round was recorded cannot be attributed to the current rejoin.
+                    .EstimatedBytesToCopy = bridgeSyncState.HaveValue<Table::EstimateRound>() &&
+                            bridgeSyncState.HaveValue<Table::EstimatedBytesToCopy>()
+                        ? std::make_optional(bridgeSyncState.GetValue<Table::EstimatedBytesToCopy>())
+                        : std::nullopt,
+                    .EstimateRound = bridgeSyncState.GetValueOrDefault<Table::EstimateRound>(),
                 };
                 if (!bridgeSyncState.Next()) {
                     return false;
@@ -545,32 +712,18 @@ public:
             }
         }
 
-        THashMap<TBoxStoragePoolId, TGroupGeometryInfo> cache;
-
-        // fill in correct relations between bridged groups
-        for (auto& [proxyGroupId, proxyGroup] : Self->GroupMap) {
-            if (proxyGroup->BridgeGroupInfo) {
-                const auto& state = proxyGroup->BridgeGroupInfo->GetBridgeGroupState();
-                for (size_t i = 0; i < state.PileSize(); ++i) {
-                    const auto& pile = state.GetPile(i);
-                    auto *group = Self->FindGroup(TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId));
-                    Y_ABORT_UNLESS(group);
-                    Y_ABORT_UNLESS(group->BridgePileId == TBridgePileId::FromPileIndex(i));
-                    Y_ABORT_UNLESS(!group->BridgeProxyGroupId);
-                    group->BridgeProxyGroupId = proxyGroupId;
-                }
-            }
-        }
+        std::map<std::pair<TBoxStoragePoolId, TBridgePileId>, TGroupGeometryInfo> cache;
 
         // calculate group status for all groups
         for (auto& [id, group] : Self->GroupMap) {
             group->CalculateGroupStatus();
 
-            group->CalculateLayoutStatus(Self, group->Topology.get(), [&] {
-                const auto [it, inserted] = cache.try_emplace(group->StoragePoolId);
+            group->CalculateLayoutStatus(Self, [&] {
+                const auto [it, inserted] = cache.try_emplace(std::make_pair(group->StoragePoolId, group->BridgePileId));
                 if (inserted) {
-                    if (const auto jt = Self->StoragePools.find(it->first); jt != Self->StoragePools.end()) {
-                        it->second = TGroupGeometryInfo(group->Topology->GType, jt->second.GetGroupGeometry());
+                    if (const auto jt = Self->StoragePools.find(group->StoragePoolId); jt != Self->StoragePools.end()) {
+                        it->second = TGroupGeometryInfo::FromStoragePool(group->Topology->GType,
+                            Self->GetStoragePoolForPile(group->StoragePoolId, group->BridgePileId));
                     } else {
                         Y_DEBUG_ABORT();
                     }
@@ -626,9 +779,12 @@ public:
 
                 groupState = &jt->second->BridgeGroupInfo->GetBridgeGroupState();
             } else if (const auto it = Self->StaticGroups.find(targetGroupId); it != Self->StaticGroups.end()) {
-                if (!it->second.Info || !it->second.Info->Group || !it->second.Info->Group->HasBridgeProxyGroupId() ||
-                        !it->second.Info->Group->HasBridgePileId()) {
+                if (!it->second.Info || !it->second.Info->Group) {
                     Y_DEBUG_ABORT();
+                    return {};
+                } else if (!it->second.Info->Group->HasBridgeProxyGroupId() || !it->second.Info->Group->HasBridgePileId()) {
+                    // the inline pile has been removed along with its pile, the group is the bridge proxy one only now;
+                    // the entry could have been left if BSC has restarted before forgetting it
                     return {};
                 }
                 bridgePileId = TBridgePileId::FromProto(&it->second.Info->Group.value(),
@@ -647,10 +803,10 @@ public:
                 return {}; // group deleted
             }
 
-            if (groupState->PileSize() <= bridgePileId.GetPileIndex()) {
-                return {};
+            if (const auto *pile = NBridge::GetGroupPile(*groupState, bridgePileId)) {
+                return pile->GetStage();
             }
-            return groupState->GetPile(bridgePileId.GetPileIndex()).GetStage();
+            return {};
         };
 
         std::vector<TGroupId> groupsToErase;
@@ -667,15 +823,16 @@ public:
         // start syncers for unsynced groups
         for (const auto& [groupId, group] : Self->GroupMap) {
             if (group->BridgeGroupInfo) {
-                for (const auto& pile : group->BridgeGroupInfo->GetBridgeGroupState().GetPile()) {
+                NBridge::ForEachGroupPile(group->BridgeGroupInfo->GetBridgeGroupState(), [&](TBridgePileId,
+                        const NKikimrBridge::TGroupState::TPile& pile) {
                     if (pile.GetStage() != NKikimrBridge::TGroupState::SYNCED) {
                         const auto targetGroupId = TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId);
                         const auto [it, inserted] = Self->TargetGroupToSyncerState.try_emplace(targetGroupId, groupId,
                             targetGroupId);
                         Y_ABORT_UNLESS(inserted);
-                        Self->SyncersRequiringAction.PushBack(&it->second);
+                        Self->EnqueueSyncer(it->second);
                     }
-                }
+                });
             }
         }
 
@@ -708,12 +865,22 @@ public:
     }
 
     void Complete(const TActorContext&) override {
-        STLOG(PRI_DEBUG, BS_CONTROLLER, BSCTXLE03, "TTxLoadEverything Complete");
+        YDB_LOG_DEBUG("TTxLoadEverything Complete",
+            {"marker", "BSCTXLE03"});
         Self->LoadFinished();
+        if (Self->EnableConfigV2) {
+            Self->PendingV2MigrationCheck = true;
+        }
         if (!Self->SelfManagementEnabled) {
+            YDB_LOG_DEBUG("TTxLoadEverything StartConsoleInteraction",
+                {"marker", "BSCTXLE05"});
             Self->ConsoleInteraction->Start();
         }
-        STLOG(PRI_DEBUG, BS_CONTROLLER, BSCTXLE04, "TTxLoadEverything InitQueue processed");
+        if (!Self->StaleBoxHostKeys.empty() || !Self->StalePDiskKeys.empty() || !Self->StaleVSlotKeys.empty()) {
+            Self->Execute(Self->CreateTxCleanupStaleStorageEntries());
+        }
+        YDB_LOG_DEBUG("TTxLoadEverything InitQueue processed",
+            {"marker", "BSCTXLE04"});
     }
 };
 

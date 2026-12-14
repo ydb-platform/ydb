@@ -20,6 +20,7 @@
 #include <util/string/strip.h>
 #include <util/string/ascii.h>
 #include <util/charset/unidata.h>
+#include <util/generic/ylimits.h>
 
 using namespace NYql;
 using namespace NUdf;
@@ -280,7 +281,7 @@ struct TStringToStringMapper: public TOperationMixin<TStringToStringMapper<Funct
     static std::variant<TNoChangesTag, TString> Execute(TStringRef arg) {
         if (auto wide = UTF8ToWide(arg);
             static_cast<bool (*)(TUtf16String&, size_t pos, size_t count)>(Function)(wide, 0, TUtf16String::npos)) {
-            return WideToUTF8(std::move(wide));
+            return WideToUTF8(wide);
         } else {
             return TNoChangesTag{};
         }
@@ -646,7 +647,7 @@ DEFINE_UTF8_OPERATION_BIN_STRICT(TryToUint64, TToUint64Converter</*strict=*/true
 using TTmpVector = TSmallVec<TUnboxedValue, TUnboxedValue::TAllocator>;
 
 template <typename TIt>
-static void SplitToListImpl(
+void SplitToListImpl(
     const IValueBuilder* valueBuilder,
     const TUnboxedValue& input,
     const std::string_view::const_iterator from,
@@ -658,14 +659,15 @@ static void SplitToListImpl(
 }
 
 template <typename TIt>
-static void SplitToListImpl(
+void SplitToListImpl(
     const IValueBuilder* valueBuilder,
     const TUnboxedValue& input,
     const TUtf32String::const_iterator start,
     const TIt& it,
     TTmpVector& result) {
     const std::string_view& original = input.AsStringRef();
-    size_t charPos = 0U, bytePos = 0U;
+    size_t charPos = 0U;
+    size_t bytePos = 0U;
     for (const auto& elem : it) {
         for (const size_t next = std::distance(start, elem.TokenStart()); charPos < next; ++charPos) {
             bytePos += WideCharSize(original[bytePos]);
@@ -681,7 +683,7 @@ static void SplitToListImpl(
 }
 
 template <typename TIt, typename TStrIt>
-static void SplitToListImpl(
+void SplitToListImpl(
     const IValueBuilder* valueBuilder,
     const TUnboxedValue& input,
     const TStrIt from,
@@ -783,8 +785,17 @@ SIMPLE_UDF(TToCodePointList, TListType<ui32>(TAutoMap<TUtf8>)) {
 }
 
 SIMPLE_UDF(TFromCodePointList, TUtf8(TAutoMap<TListType<ui32>>)) {
+    constexpr size_t maxUtf8BytesPerRune = WideToUTF8BufferSize(1);
+    const auto validateRune = [](wchar32 rune) {
+        if (rune > 0x10FFFFU || (rune >= 0xD800U && rune <= 0xDFFFU)) {
+            throw yexception()
+                << "Unicode::FromCodePointList: invalid Unicode scalar value "
+                << static_cast<ui32>(rune);
+        }
+    };
+
     auto input = args[0];
-    if (auto elems = input.GetElements()) {
+    if (auto elems = input.GetElements(); elems && input.GetListLength() <= Max<ui32>() / maxUtf8BytesPerRune) {
         const auto elemCount = input.GetListLength();
         auto bufferSize = WideToUTF8BufferSize(elemCount);
         TTempBuf buffer(bufferSize);
@@ -793,9 +804,10 @@ SIMPLE_UDF(TFromCodePointList, TUtf8(TAutoMap<TListType<ui32>>)) {
         for (ui64 i = 0; i != elemCount; ++i) {
             const auto& item = elems[i];
             const wchar32 rune = item.Get<ui32>();
+            validateRune(rune);
             size_t written = 0;
             WideToUTF8(&rune, 1, bufferPtr, written);
-            Y_ENSURE(written <= 4);
+            Y_ENSURE(written <= maxUtf8BytesPerRune);
             bufferPtr += written;
             Y_ENSURE(bufferPtr <= bufferEnd);
         }
@@ -806,13 +818,17 @@ SIMPLE_UDF(TFromCodePointList, TUtf8(TAutoMap<TListType<ui32>>)) {
     buffer.reserve(TUnboxedValuePod::InternalBufferSize);
 
     const auto& iter = input.GetListIterator();
-    char runeBuffer[4] = {};
+    std::array<char, maxUtf8BytesPerRune> runeBuffer = {};
     for (NUdf::TUnboxedValue item; iter.Next(item);) {
         const wchar32 rune = item.Get<ui32>();
+        validateRune(rune);
         size_t written = 0;
-        WideToUTF8(&rune, 1, runeBuffer, written);
-        Y_ENSURE(written <= 4);
-        buffer.insert(buffer.end(), runeBuffer, runeBuffer + written);
+        WideToUTF8(&rune, 1, runeBuffer.data(), written);
+        Y_ENSURE(written <= maxUtf8BytesPerRune);
+        if (buffer.size() > Max<ui32>() - written) {
+            throw yexception() << "Unicode::FromCodePointList: UTF-8 string is too long";
+        }
+        buffer.insert(buffer.end(), runeBuffer.data(), runeBuffer.data() + written);
     }
 
     return valueBuilder->NewString(TStringRef(buffer.data(), buffer.size()));

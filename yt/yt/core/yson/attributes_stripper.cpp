@@ -34,7 +34,7 @@ public:
     void OnUint64Scalar(ui64 value) override
     {
         if (AttributesDepth_ == 0) {
-            Output_->OnInt64Scalar(value);
+            Output_->OnUint64Scalar(value);
         }
     }
 
@@ -128,9 +128,10 @@ private:
 TYsonString StripAttributes(const TYsonString& yson)
 {
     TStringStream outputStream;
-    TYsonWriter writer(&outputStream);
+    TBufferedYsonWriter writer(&outputStream);
     TYsonAttributesStripper stripper(&writer);
     ParseYsonStringBuffer(yson.AsStringBuf(), yson.GetType(), &stripper);
+    writer.Flush();
     return TYsonString(outputStream.Str(), yson.GetType());
 }
 

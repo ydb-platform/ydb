@@ -11,11 +11,23 @@ void ConfigureTableOpts(NLastGetopt::TOpts& opts, TTableOpts* tableOpts) {
         .StoreResult(&tableOpts->Name);
 }
 
+void ConfigureTablePartitioningOpts(NLastGetopt::TOpts& opts, TTablePartitioningOpts* partitioningOpts) {
+    opts.AddLongOption("min-partitions", "Table min partitions count (AUTO_PARTITIONING_MIN_PARTITIONS_COUNT)")
+        .DefaultValue(partitioningOpts->MinPartitions)
+        .StoreResult(&partitioningOpts->MinPartitions);
+    opts.AddLongOption("partition-size", "Table max partition size in MB (AUTO_PARTITIONING_PARTITION_SIZE_MB)")
+        .DefaultValue(partitioningOpts->PartitionSize)
+        .StoreResult(&partitioningOpts->PartitionSize);
+    opts.AddLongOption("auto-partition", "Table automatic partitioning by load (AUTO_PARTITIONING_BY_LOAD)")
+        .DefaultValue(partitioningOpts->AutoPartitioningByLoad ? 1 : 0)
+        .StoreResult(&partitioningOpts->AutoPartitioningByLoad);
+}
+
 void ConfigureVectorOpts(NLastGetopt::TOpts& opts, TVectorOpts* vectorOpts) {
     NColorizer::TColors colors = NYdb::NConsoleClient::AutoColors(Cout);
 
     {
-        const TVector<TString> vectorTypes = {"float", "int8", "uint8", "bit"};
+        const TVector<TString> vectorTypes = {"float", "float16", "bfloat16", "int8", "uint8", "float8_e4m3", "float8_e5m2", "uint4", "int4", "bit"};
 
         TStringBuilder builder;
         builder << "Type of vectors. Available options: ";

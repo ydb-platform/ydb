@@ -4,6 +4,29 @@
 
 namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
 
+namespace {
+
+// Resolve the exact node in one pinned policy version. If requested, also
+// collect the CPU limit of the existing prefix even when the leaf is missing.
+NStatic::TPoolPtr ResolveStaticPool(const TPool& pool, ui64* cpuLimit = nullptr) {
+    if (const auto* parent = pool.GetParent()) {
+        const auto node = NStatic::GetPool(ResolveStaticPool(*parent, cpuLimit), std::get<TPoolId>(pool.GetId()));
+        if (cpuLimit && node) {
+            *cpuLimit = Min(*cpuLimit, node->GetCpuLimit());
+        }
+        return node;
+    }
+    const auto* root = dynamic_cast<const TRoot*>(&pool);
+    Y_ENSURE(root, "Pool is not attached to the scheduler root");
+    const auto tree = root->GetStaticTree();
+    if (cpuLimit) {
+        *cpuLimit = Min(tree->TotalCpuLimit, tree->GetCpuLimit());
+    }
+    return tree;
+}
+
+} // namespace
+
 ///////////////////////////////////////////////////////////////////////////////
 // TTreeElement
 ///////////////////////////////////////////////////////////////////////////////
@@ -16,42 +39,94 @@ TPool* TTreeElement::GetParent() const {
 // TQuery
 ///////////////////////////////////////////////////////////////////////////////
 
-TQuery::TQuery(const TQueryId& id, const TDelayParams* delayParams, bool allowMinFairShare, const TStaticAttributes& attrs)
-    : NHdrf::TTreeElementBase<ETreeType::DYNAMIC>(id, attrs)
-    , TTreeElement(id, attrs)
-    , NHdrf::TQuery<ETreeType::DYNAMIC>(id, attrs)
+TQuery::TQuery(const TQueryId& id, const TDelayParams* delayParams, bool initializeCpuDemand)
+    : NHdrf::TTreeElementBase<ETreeType::DYNAMIC>(id)
+    , TTreeElement(id)
+    , NHdrf::TQuery<ETreeType::DYNAMIC>(id)
     , DelayParams(delayParams)
-    , AllowMinFairShare(allowMinFairShare)
+    , InitializeCpuDemand(initializeCpuDemand)
 {
 }
 
 NSnapshot::TQuery* TQuery::TakeSnapshot() {
-    auto* newQuery = new NSnapshot::TQuery(std::get<TQueryId>(GetId()), shared_from_this());
+    auto* newQuery = new NSnapshot::TQuery(shared_from_this());
 
-    // Take the average of original demand and actual demand, but keep at least 1 if original demand not zero.
-    const auto demand = Demand.load();
-    newQuery->Demand = (demand + ActualDemand.load()) >> 1;
-    if (newQuery->Demand == 0 && demand > 0) {
-        newQuery->Demand = 1;
+    newQuery->CpuMaxDemand = TakeCpuMaxDemand();
+
+    // The actual demand is smoothed with the one of the previous snapshot.
+    if (const auto prevQuery = GetSnapshot()) {
+        newQuery->PrevRawCpuActualDemand = prevQuery->RawCpuActualDemand;
     }
-    ActualDemand = 0;
 
-    // Update previous burst values and pass difference to new snapshot - to calculate adjusted satisfaction
-    const auto burstUsage = BurstUsage.load();
-    const auto burstUsageResume = BurstUsageResume.load();
-    const auto burstUsageExtra = BurstUsageExtra.load();
-    const auto burstThrottle = BurstThrottle.load();
-    newQuery->BurstUsage += burstUsage - PrevBurstUsage;
-    newQuery->BurstUsage += burstUsageResume - PrevBurstUsageResume;
-    newQuery->BurstUsage += burstUsageExtra - PrevBurstUsageExtra;
-    newQuery->BurstThrottle = burstThrottle - PrevBurstThrottle;
-    PrevBurstUsage = burstUsage;
-    PrevBurstUsageResume = burstUsageResume;
-    PrevBurstUsageExtra = burstUsageExtra;
-    PrevBurstThrottle = burstThrottle;
+    // Update previous burst values and pass difference to new snapshot - to calculate adjusted satisfaction and actual demand
+    const auto burstUsage = CpuBurstUsage.load() + CpuBurstUsageResume.load() + ReadBurstUsage.load();
+    const auto burstThrottle = CpuBurstThrottle.load();
+    newQuery->CpuBurstUsage = burstUsage - PrevCpuBurstUsage;
+    newQuery->CpuBurstThrottle = burstThrottle - PrevCpuBurstThrottle;
+    PrevCpuBurstUsage = burstUsage;
+    PrevCpuBurstThrottle = burstThrottle;
 
-    newQuery->Usage = Usage.load();
+    newQuery->CpuUsage = CpuUsage.load();
+    newQuery->CpuThrottle = CpuThrottle.load();
+
+    newQuery->MemoryDemand = MemoryDemand.load();
+
     return newQuery;
+}
+
+void TQuery::InitSnapshot(const NSnapshot::TPool& pool) {
+    auto snapshot = std::make_shared<NSnapshot::TQuery>(shared_from_this());
+
+    snapshot->CpuMaxDemand = TakeCpuMaxDemand();
+    snapshot->CpuFairShare = pool.CpuFairShare > 0 ? pool.CpuFairShare : GetAllowMinFairShare();
+    snapshot->MemoryFairShare = pool.MemoryFairShare;
+
+    SetSnapshot(snapshot);
+}
+
+TFullPoolId TQuery::GetFullPoolId() const {
+    auto* pool = GetParent();
+    Y_ENSURE(pool, "Query " << std::get<TQueryId>(GetId()) << " is not attached to a pool");
+
+    auto* database = pool;
+    while (auto* parent = database->GetParent()) {
+        if (parent->IsRoot()) {
+            break;
+        }
+        database = parent;
+    }
+
+    Y_ENSURE(database->GetParent(), "Pool " << std::get<TPoolId>(pool->GetId()) << " is not attached to a database");
+    Y_ENSURE(database != pool, "Query "
+        << std::get<TQueryId>(GetId()) << " is attached to database "
+        << std::get<TDatabaseId>(database->GetId()) << " instead of a pool");
+
+    return {
+        .DatabaseId = std::get<TDatabaseId>(database->GetId()),
+        .PoolId = std::get<TPoolId>(pool->GetId()),
+    };
+}
+
+bool TQuery::GetAllowMinFairShare() const {
+    return GetCpuLimit() > 0;
+}
+
+ui64 TQuery::GetCpuLimit() const {
+    ui64 limit = Infinity();
+    if (const auto* parent = GetParent()) {
+        ResolveStaticPool(*parent, &limit);
+    }
+    return limit;
+}
+
+ui64 TQuery::TakeCpuMaxDemand() {
+    const ui64 demand = CpuMaxDemand.load();
+    if (std::exchange(InitializeCpuDemand, false) && demand == 0) {
+        const ui64 limit = GetCpuLimit();
+        // An entirely unbounded policy has no finite headroom estimate; retain a one-slot start.
+        return limit == Infinity() ? 1 : limit;
+    }
+    return demand;
 }
 
 TSchedulableTaskList::iterator TQuery::AddTask(const TSchedulableTaskPtr& task) {
@@ -69,12 +144,11 @@ ui32 TQuery::ResumeTasks(ui32 count) {
     }
 
     count = std::min<ui32>(count, SchedulableTasks.size());
-    count = std::min<ui32>(count, Throttle);
+    count = std::min<ui32>(count, CpuThrottle);
 
     for (auto it = SchedulableTasks.begin(); run < count && it != SchedulableTasks.end();) {
         if (auto task = it->first.lock()) {
-            if (it->second) {
-                task->Resume();
+            if (it->second && task->TryResume()) {
                 ++run;
             }
             ++it;
@@ -87,65 +161,86 @@ ui32 TQuery::ResumeTasks(ui32 count) {
     return run;
 }
 
-void TQuery::UpdateActualDemand() {
-    auto demand = Usage + Throttle + 1;
-    auto actualDemand = ActualDemand.load();
-    while (actualDemand < demand && !ActualDemand.compare_exchange_weak(actualDemand, demand)) {}
-}
 
 ///////////////////////////////////////////////////////////////////////////////
 // TPool
 ///////////////////////////////////////////////////////////////////////////////
 
-TPool::TPool(const TPoolId& id, const TIntrusivePtr<TKqpCounters>& counters, const TStaticAttributes& attrs)
-    : NHdrf::TTreeElementBase<ETreeType::DYNAMIC>(id, attrs)
-    , TTreeElement(id, attrs)
-    , NHdrf::TPool<ETreeType::DYNAMIC>(id, attrs)
+TPool::TPool(const TPoolId& id, const NMonitoring::TDynamicCounterPtr& counters)
+    : NHdrf::TTreeElementBase<ETreeType::DYNAMIC>(id)
+    , TTreeElement(id)
+    , NHdrf::TPool<ETreeType::DYNAMIC>(id)
 {
     if (!counters) {
         return;
     }
 
-    auto group = counters->GetKqpCounters()->GetSubgroup("scheduler/pool", id);
+    auto group = counters->GetSubgroup("schedulerPool", id);
 
     // TODO: since counters don't support float-point values, then use CPU * 1'000'000 to account with microsecond precision
 
     Counters = TPoolCounters();
-    Counters->Satisfaction = group->GetCounter("Satisfaction", false); // snapshot
     Counters->Limit        = group->GetCounter("Limit",        false);
     Counters->Guarantee    = group->GetCounter("Guarantee",    false);
+    Counters->EffectiveGuarantee = group->GetCounter("EffectiveGuarantee", true); // snapshot
     Counters->Demand       = group->GetCounter("Demand",       false); // snapshot
+    Counters->ActualDemand = group->GetCounter("ActualDemand", true);  // snapshot
     Counters->InFlight     = group->GetCounter("InFlight",     false);
     Counters->Waiting      = group->GetCounter("Waiting",      false);
     Counters->Queries      = group->GetCounter("Queries",      false);
     Counters->Usage        = group->GetCounter("Usage",        true);
     Counters->UsageResume  = group->GetCounter("UsageResume",  true);
+    Counters->Read         = group->GetCounter("Read",         true);
     Counters->Throttle     = group->GetCounter("Throttle",     true);
     Counters->FairShare    = group->GetCounter("FairShare",    true);  // snapshot
-
-    Counters->InFlightExtra = group->GetCounter("InFlightExtra", false);
-    Counters->UsageExtra    = group->GetCounter("UsageExtra",    true);
 
     Counters->Delay = group->GetHistogram("Delay",
         NMonitoring::ExplicitHistogram({10, 10e2, 10e3, 10e4, 10e5, 10e6, 10e7}), true); // TODO: make from MinDelay to MaxDelay.
 
     Counters->AdjustedSatisfaction = group->GetCounter("AdjustedSatisfaction", true); // snapshot
+
+    Counters->MemoryLimit     = group->GetCounter("MemoryLimit",     false);
+    Counters->MemoryUsage     = group->GetCounter("MemoryUsage",     false);
+    Counters->MemoryDemand    = group->GetCounter("MemoryDemand",    false); // snapshot
+    Counters->MemoryFairShare = group->GetCounter("MemoryFairShare", false); // snapshot
+}
+
+NStatic::TPoolPtr TPool::GetStaticPool() const {
+    return ResolveStaticPool(*this);
+}
+
+TStaticAttributes TPool::GetConfiguredAttributes() const {
+    const auto pool = GetStaticPool();
+    return pool ? static_cast<const TStaticAttributes&>(*pool) : TStaticAttributes{};
 }
 
 NSnapshot::TPool* TPool::TakeSnapshot() {
-    auto* newPool = new NSnapshot::TPool(std::get<TPoolId>(GetId()), Counters, *this);
+    const auto staticPool = GetStaticPool();
+    auto* newPool = CreateSnapshot(staticPool);
+    if (staticPool) {
+        const auto* root = staticPool.get();
+        while (const auto* parent = root->GetParent()) {
+            root = parent;
+        }
+        if (!static_cast<const NStatic::TRoot*>(root)->SupportsGuarantees()) {
+            newPool->CpuGuarantee = 0;
+        }
+    }
+
+    newPool->MemoryUsage = MemoryUsage.load();
 
     if (Counters) {
-        Counters->Limit->Set(GetLimit() * 1'000'000);
-        Counters->Guarantee->Set(GetGuarantee() * 1'000'000);
-        Counters->InFlight->Set(Usage * 1'000'000);
-        Counters->Waiting->Set(Throttle * 1'000'000);
-        Counters->Usage->Set(BurstUsage);
-        Counters->UsageResume->Set(BurstUsageResume);
-        Counters->Throttle->Set(BurstThrottle);
-
-        Counters->InFlightExtra->Set(UsageExtra * 1'000'000);
-        Counters->UsageExtra->Set(BurstUsageExtra);
+        const auto& attrs = newPool->GetConfiguredAttributes();
+        Counters->Limit->Set(attrs.GetCpuLimit() * 1'000'000);
+        Counters->Guarantee->Set(attrs.GetCpuGuarantee() * 1'000'000);
+        Counters->InFlight->Set(CpuUsage * 1'000'000);
+        Counters->Waiting->Set(CpuThrottle * 1'000'000);
+        Counters->Usage->Set(CpuBurstUsage);
+        Counters->UsageResume->Set(CpuBurstUsageResume);
+        Counters->Read->Set(ReadBurstUsage);
+        Counters->Throttle->Set(CpuBurstThrottle);
+        Counters->MemoryLimit->Set(attrs.GetMemoryLimit());
+        Counters->MemoryUsage->Set(MemoryUsage.load());
     }
 
     if (IsLeaf()) {
@@ -164,18 +259,37 @@ NSnapshot::TPool* TPool::TakeSnapshot() {
     return newPool;
 }
 
+NSnapshot::TPool* TPool::CreateSnapshot(const NStatic::TPoolPtr& pool) {
+    return new NSnapshot::TPool(shared_from_this(), Counters, pool);
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// TDefaultPool
+///////////////////////////////////////////////////////////////////////////////
+
+TDefaultPool::TDefaultPool(const TPoolId& id, const NMonitoring::TDynamicCounterPtr& counters)
+    : NHdrf::TTreeElementBase<ETreeType::DYNAMIC>(id)
+    , TPool(id, counters)
+{
+}
+
+NSnapshot::TPool* TDefaultPool::CreateSnapshot(const NStatic::TPoolPtr& pool) {
+    return new NSnapshot::TDefaultPool(shared_from_this(), Counters, pool);
+}
+
 ///////////////////////////////////////////////////////////////////////////////
 // TDatabase
 ///////////////////////////////////////////////////////////////////////////////
 
-TDatabase::TDatabase(const TDatabaseId& id, const TStaticAttributes& attrs)
-    : NHdrf::TTreeElementBase<ETreeType::DYNAMIC>(id, attrs)
-    , TPool(id, {}, attrs)
+TDatabase::TDatabase(const TDatabaseId& id)
+    : NHdrf::TTreeElementBase<ETreeType::DYNAMIC>(id)
+    , TPool(id, {})
 {
 }
 
 NSnapshot::TDatabase* TDatabase::TakeSnapshot() {
-    auto* newDatabase = new NSnapshot::TDatabase(std::get<TDatabaseId>(GetId()), *this);
+    const auto staticPool = GetStaticPool();
+    auto* newDatabase = new NSnapshot::TDatabase(shared_from_this(), staticPool);
     ForEachChild<TPool>([&](TPool* pool, size_t) {
         newDatabase->AddPool(NSnapshot::TPoolPtr(pool->TakeSnapshot()));
     });
@@ -186,13 +300,15 @@ NSnapshot::TDatabase* TDatabase::TakeSnapshot() {
 // TRoot
 ///////////////////////////////////////////////////////////////////////////////
 
-TRoot::TRoot(TIntrusivePtr<TKqpCounters> counters)
+TRoot::TRoot(const NMonitoring::TDynamicCounterPtr& counters, TTimeProviderPtr timeProvider)
     : NHdrf::TTreeElementBase<ETreeType::DYNAMIC>("(ROOT)")
     , TPool("(ROOT)", {})
+    , TimeProvider(std::move(timeProvider))
 {
     Y_ASSERT(counters);
-    auto group = counters->GetKqpCounters();
-    Counters.TotalLimit = group->GetCounter("scheduler/TotalLimit", false);
+    auto group = counters;
+    Counters.TotalCpuLimit = group->GetCounter("scheduler/TotalLimit", false);
+    Counters.TotalMemoryLimit = group->GetCounter("scheduler/TotalMemoryLimit", false);
 }
 
 void TRoot::AddDatabase(const TDatabasePtr& database) {
@@ -208,15 +324,18 @@ TDatabasePtr TRoot::GetDatabase(const TDatabaseId& databaseId) const {
 }
 
 NSnapshot::TRoot* TRoot::TakeSnapshot() {
-    auto* newRoot = new NSnapshot::TRoot();
+    // The scheduler holds its tree lock until all children have captured the same static version.
+    const auto tree = GetStaticTree();
+    auto* newRoot = new NSnapshot::TRoot(shared_from_this(), tree, TimeProvider ? TimeProvider->Now() : TMonotonic::Now());
+    const ui64 totalCpuLimit = tree->TotalCpuLimit;
+    const ui64 totalMemoryLimit = tree->TotalMemoryLimit;
 
-    Counters.TotalLimit->Set(TotalLimit * 1'000'000);
+    Counters.TotalCpuLimit->Set(totalCpuLimit * 1'000'000);
+    Counters.TotalMemoryLimit->Set(totalMemoryLimit);
 
-    newRoot->TotalLimit = TotalLimit;
     ForEachChild<TDatabase>([&](TDatabase* database, size_t) {
         newRoot->AddDatabase(NSnapshot::TDatabasePtr(database->TakeSnapshot()));
     });
-
     return newRoot;
 }
 

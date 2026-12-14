@@ -11,7 +11,6 @@
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/mind/node_broker.h>
-#include <ydb/core/kqp/common/kqp.h>
 
 namespace NKikimr {
 namespace NMsgBusProxy {
@@ -169,16 +168,13 @@ public:
             HFunc(TEvInterconnect::TEvNodesInfo, Handle);
             CFunc(TEvTabletPipe::EvClientDestroyed, Undelivered);
             HFunc(TEvTabletPipe::TEvClientConnected, Handle);
+            CFunc(TEvents::TSystem::PoisonPill, TBase::Cancel);
         }
     }
 
 private:
     bool CheckAccess() {
-        if (TBase::IsTokenRequired()) {
-            return IsTokenAllowed(TBase::GetParsedToken().Get(), AppData()->RegisterDynamicNodeAllowedSIDs);
-        }
-        // if token is not required access is granted
-        return true;
+        return IsTokenAllowed(TBase::GetParsedToken().Get(), AppData()->RegisterDynamicNodeAllowedSIDs);
     }
 
     NKikimrClient::TNodeRegistrationRequest Request;

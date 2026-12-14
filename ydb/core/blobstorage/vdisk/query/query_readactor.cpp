@@ -1,9 +1,12 @@
 #include "query_readbatch.h"
 #include <ydb/core/blobstorage/base/vdisk_priorities.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
+#include <ydb/core/blobstorage/vdisk/common/vdisk_sector_sealing.h>
 #include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/library/actors/wilson/wilson_span.h>
 #include <util/generic/algorithm.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT BS_VDISK_GET
 
 using namespace NKikimrServices;
 
@@ -30,8 +33,10 @@ namespace NKikimr {
             Y_DEBUG_ABORT_UNLESS(!Result->GlueReads.empty());
 
             TReplQuoter::TPtr quoter;
+            NMonitoring::TDynamicCounters::TCounterPtr quoterThrottledCounter;
             if (IsRepl) {
                 quoter = Ctx->VCtx->ReplPDiskReadQuoter;
+                quoterThrottledCounter = Ctx->ReplMonGroup.ReplPDiskReadThrottledMicrosecondsPtr();
             }
 
             // make read requests
@@ -41,25 +46,25 @@ namespace NKikimr {
 
                 // create request
                 std::unique_ptr<NPDisk::TEvChunkRead> msg(new NPDisk::TEvChunkRead(Ctx->PDiskCtx->Dsk->Owner,
-                            Ctx->PDiskCtx->Dsk->OwnerRound, it->Part.ChunkIdx, it->Part.Offset, it->Part.Size,
-                            Priority, cookie));
+                    Ctx->PDiskCtx->Dsk->OwnerRound, it->Part.ChunkIdx, it->Part.Offset, it->Part.Size,
+                    Priority, cookie));
 
-                LOG_DEBUG(ctx, BS_VDISK_GET,
-                    VDISKP(Ctx->VCtx->VDiskLogPrefix, "GLUEREAD(%p): %s", this, msg->ToString().data()));
+                msg->BlobId = it->HugeBlobId;
+                // Whole raw sectors, to be checked and opened here rather than in the PDisk completion thread.
+                msg->RawSectors = UseRawSectorReads(*Ctx->PDiskCtx);
+
+                YDB_LOG_DEBUG_CTX(ctx, VDISKP(Ctx->VCtx->VDiskLogPrefix, "GLUEREAD(%p): %s", this, msg->ToString().data()));
 
                 // send request
                 TReplQuoter::QuoteMessage(quoter, std::make_unique<IEventHandle>(Ctx->PDiskCtx->PDiskId, SelfId(),
-                    msg.release(), 0, 0, nullptr, Span.GetTraceId()), it->Part.Size);
+                    msg.release(), 0, 0, nullptr, Span.GetTraceId()), it->Part.Size, 0, quoterThrottledCounter);
 
                 Counter++;
             }
         }
 
         void Finish(const TActorContext &ctx) {
-            LOG_DEBUG(ctx, BS_VDISK_GET,
-                VDISKP(Ctx->VCtx->VDiskLogPrefix, "GLUEREAD FINISHED(%p): actualReadN# %" PRIu32
-                    " origReadN# %" PRIu32, this, ui32(Result->GlueReads.size()),
-                    ui32(Result->DiskDataItemPtrs.size())));
+            YDB_LOG_DEBUG_CTX(ctx, VDISKP(Ctx->VCtx->VDiskLogPrefix, "GLUEREAD FINISHED(%p): actualReadN# %" PRIu32 " origReadN# %" PRIu32, this, ui32(Result->GlueReads.size()), ui32(Result->DiskDataItemPtrs.size())));
             ctx.Send(NotifyID, new TEvents::TEvCompleted);
             Span.EndOk();
             Die(ctx);
@@ -88,6 +93,7 @@ namespace NKikimr {
             NPDisk::TEvChunkReadResult *msg = ev->Get();
 
             TGlueRead *glueRead = static_cast<TGlueRead *>(msg->Cookie);
+            OpenRawSectors(*Ctx->PDiskCtx, *msg, glueRead->Part.Offset, glueRead->Part.Size, glueRead->HugeBlobId);
             glueRead->Data = std::move(msg->Data);
             glueRead->Success = status == NKikimrProto::OK;
 

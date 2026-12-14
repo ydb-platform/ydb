@@ -31,13 +31,13 @@ static int check_cqe(struct io_uring *ring, struct io_uring_cqe *cqe)
 
 	switch (cqe->user_data) {
 	case 1:
-		if (cqe->res != -ECONNRESET) {
+		if (cqe->res != -ECONNRESET && cqe->res != -ENETUNREACH) {
 			fprintf(stderr, "Unexpected connect: %d\n", cqe->res);
 			return T_EXIT_FAIL;
 		}
 		break;
 	case 2:
-		if (cqe->res) {
+		if (cqe->res && cqe->res != -ENOTCONN) {
 			fprintf(stderr, "Unexpected shutdown: %d\n", cqe->res);
 			return T_EXIT_FAIL;
 		}

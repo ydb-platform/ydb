@@ -4,19 +4,31 @@
 #include <ydb/core/kqp/common/simple/temp_tables.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/federated_query/kqp_federated_query_helpers.h>
-#include <ydb/core/kqp/host/kqp_translate.h>
 
 #include <util/system/spinlock.h>
 
+#include <optional>
+
 namespace NKikimr {
+namespace NPathAliasing {
+class TPathNormalizer;
+}
+
 namespace NKqp {
 
 class TKqpDbCounters;
 
 enum class ECompileActorAction {
     COMPILE,
-    PARSE,
     SPLIT,
+};
+
+// How a cache lookup participates in warmup observation-window accounting.
+// Default `None` is fail-safe: new call sites don't pollute counters.
+enum class EWarmupAttributionMode {
+    None,    // no side effects, no counters
+    Client,  // consume pending mark on hit (+inc hit/miss counters)
+    Warmup,  // mark uid on hit (validation), nothing else
 };
 
 class TKqpQueryCacheSnapshot {
@@ -65,11 +77,19 @@ private:
 // performance. Might consider RW lock again in future.
 class TKqpQueryCache: public TThrRefBase {
 public:
+    // Opens lazily on first non-warmup access with non-empty pending set,
+    // closes once after the duration (no timer, checked on access).
+    static constexpr TDuration WarmupObservationWindow = TDuration::Minutes(5);
+
     TKqpQueryCache(size_t size, TDuration ttl)
         : List(size)
         , Ttl(ttl) {}
 
-    bool Insert(const TKqpCompileResult::TConstPtr& compileResult, bool isEnableAstCache, bool isPerStatementExecution);
+    bool Insert(const TKqpCompileResult::TConstPtr& compileResult);
+
+    // Idempotent; no-op once the window is closed.
+    void MarkWarmupInsert(const TString& uid);
+
     void AttachReplayMessage(const TString uid, TString replayMessage);
 
     TString ReplayMessageByUid(const TString uid, TDuration timeout);
@@ -79,30 +99,37 @@ public:
         return FindByUidImpl(uid, promote);
     }
 
-    void Replace(const TKqpCompileResult::TConstPtr& compileResult);
+    bool Replace(const TKqpCompileResult::TConstPtr& compileResult);
 
     TKqpCompileResult::TConstPtr FindByQuery(const TKqpQueryId& query, bool promote) {
         TGuard<TAdaptiveLock> guard(Lock);
         return FindByQueryImpl(query, promote);
     }
 
-    // find by either uid or query
+    // find by either uid or query.
+    // warmupAttribution defaults to None so new callers don't pollute counters.
     TKqpCompileResult::TConstPtr Find(
         const TMaybe<TString>& uid,
         TMaybe<TKqpQueryId>& query,
+        bool disablePgCompatibility,
         TKqpTempTablesState::TConstPtr tempTablesState,
         bool promote,
         const NACLib::TSID& userSid,
         TIntrusivePtr<TKqpCounters> counters,
         TIntrusivePtr<TKqpDbCounters>& dbCounters,
         const TActorId& sender,
-        const TActorContext& ctx);
-
-    TKqpCompileResult::TConstPtr FindByAst(const TKqpQueryId& query, const NYql::TAstParseResult& ast, bool promote);
+        const TActorContext& ctx,
+        EWarmupAttributionMode warmupAttribution = EWarmupAttributionMode::None);
 
     bool EraseByUid(const TString& uid) {
         TGuard<TAdaptiveLock> guard(Lock);
         return EraseByUidImpl(uid);
+    }
+
+    bool EraseIfCurrent(const TKqpCompileResult::TConstPtr& compileResult) {
+        TGuard<TAdaptiveLock> guard(Lock);
+        const auto& uid = compileResult->Uid;
+        return FindByUidImpl(uid, false) == compileResult && EraseByUidImpl(uid);
     }
 
     size_t Size() const {
@@ -125,7 +152,7 @@ public:
     void Clear();
 
 private:
-    TKqpCompileResult::TConstPtr FindByUidImpl(const TString& uid, bool promote);
+    TKqpCompileResult::TConstPtr FindByUidImpl(const TString& uid, bool promote, std::optional<bool> disablePgCompatibility = std::nullopt);
     TKqpCompileResult::TConstPtr FindByQueryImpl(const TKqpQueryId& query, bool promote);
     bool EraseByUidImpl(const TString& uid);
 
@@ -133,16 +160,8 @@ private:
         return Index.size();
     }
 
+    void EraseQueryIndex(const TKqpCompileResult& compileResult);
     void InsertQuery(const TKqpCompileResult::TConstPtr& compileResult);
-
-    void InsertAst(const TKqpCompileResult::TConstPtr& compileResult) {
-        Y_ENSURE(compileResult->Query);
-        Y_ENSURE(compileResult->GetAst());
-
-        AstIndex.emplace(GetQueryIdWithAst(*compileResult->Query, *compileResult->GetAst()), compileResult->Uid);
-    }
-
-    TKqpQueryId GetQueryIdWithAst(const TKqpQueryId& query, const NYql::TAstParseResult& ast);
 
     void DecBytes(ui64 bytes) {
         if (bytes > ByteSize) {
@@ -171,12 +190,47 @@ private:
     TList List;
     THashSet<TItem, TItem::THash> Index;
     THashMap<TKqpQueryId, TString, THash<TKqpQueryId>> QueryIndex;
-    THashMap<TKqpQueryId, TString, THash<TKqpQueryId>> AstIndex;
     ui64 ByteSize = 0;
     TDuration Ttl;
 
     TKqpQueryCacheSnapshot Snapshot;
     TAdaptiveLock Lock;
+
+    // Guarded by Lock (except the two atomics below).
+    THashSet<TString> WarmupPendingHitUids;
+    TInstant WarmupWindowStart = TInstant::Zero();
+    bool WarmupWindowOpened = false;
+
+    // Lock-free fast-path: in steady state (window closed) accounting helpers
+    // bail out before touching Lock. Written under Lock, read without it.
+    TAtomic WarmupWindowClosedAtomic = 0;
+    TAtomic WarmupHasPendingAtomic = 0;
+
+    // Must be called under Lock. May transition open -> closed on expiry.
+    bool RefreshWarmupWindowStateImpl();
+
+    bool WarmupAccountingIsNoopFast() const {
+        return AtomicGet(WarmupWindowClosedAtomic) || !AtomicGet(WarmupHasPendingAtomic);
+    }
+
+    bool TryConsumeWarmupHitImpl(const TString& uid) {
+        if (!RefreshWarmupWindowStateImpl()) {
+            return false;
+        }
+        return WarmupPendingHitUids.erase(uid) != 0;
+    }
+    bool ShouldCountWarmupMissImpl() {
+        return RefreshWarmupWindowStateImpl();
+    }
+
+    void AccountWarmupHitImpl(
+        const TKqpCompileResult::TConstPtr& compileResult,
+        EWarmupAttributionMode mode,
+        const TIntrusivePtr<TKqpCounters>& counters);
+
+    void AccountWarmupMissImpl(
+        EWarmupAttributionMode mode,
+        const TIntrusivePtr<TKqpCounters>& counters);
 };
 
 using TKqpQueryCachePtr = TIntrusivePtr<TKqpQueryCache>;
@@ -200,6 +254,7 @@ IActor* CreateKqpCompileComputationPatternService(const NKikimrConfig::TTableSer
 
 IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstPtr& kqpSettings,
     const NKikimrConfig::TTableServiceConfig& tableServiceConfig,
+    const std::shared_ptr<const NPathAliasing::TPathNormalizer>& pathNormalizer,
     const NKikimrConfig::TQueryServiceConfig& queryServiceConfig,
     TIntrusivePtr<TModuleResolverState> moduleResolverState, TIntrusivePtr<TKqpCounters> counters,
     const TString& uid, const TKqpQueryId& query,
@@ -209,11 +264,10 @@ IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstP
     const TIntrusivePtr<TUserRequestContext>& userRequestContext, NWilson::TTraceId traceId = {},
     TKqpTempTablesState::TConstPtr tempTablesState = nullptr,
     ECompileActorAction compileAction = ECompileActorAction::COMPILE,
-    TMaybe<TQueryAst> queryAst = {},
     bool collectFullDiagnostics = false,
-    bool PerStatementResult = false,
     std::shared_ptr<NYql::TExprContext> ctx = nullptr,
-    NYql::TExprNode::TPtr expr = nullptr);
+    NYql::TExprNode::TPtr expr = nullptr,
+    bool usePessimisticLocks = false);
 
 IActor* CreateKqpCompileRequestActor(const TActorId& owner, const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, const TMaybe<TString>& uid,
     TMaybe<TKqpQueryId>&& query, bool keepInCache, const TInstant& deadline, TKqpDbCountersPtr dbCounters,

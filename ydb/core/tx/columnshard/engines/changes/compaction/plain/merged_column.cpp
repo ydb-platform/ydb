@@ -5,7 +5,7 @@ namespace NKikimr::NOlap::NCompaction {
 void TMergedColumn::AppendSlice(const std::shared_ptr<arrow::Array>& data, const ui32 startIndex, const ui32 length) {
     RecordsCount += length;
     Y_ABORT_UNLESS(data);
-    AFL_VERIFY(!Portion.AppendSlice(data, startIndex, length));
+    YDB_LOG_VERIFY(!Portion.AppendSlice(data, startIndex, length));
 }
 
 TColumnPortionResult TMergedColumn::BuildResult() {
@@ -13,4 +13,4 @@ TColumnPortionResult TMergedColumn::BuildResult() {
     return Portion;
 }
 
-}
+}   // namespace NKikimr::NOlap::NCompaction

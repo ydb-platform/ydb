@@ -1,86 +1,5 @@
 [
     {
-        "TableId": 17,
-        "TableName": "SubDomain",
-        "TableKey": [
-            1,
-            2
-        ],
-        "ColumnsAdded": [
-            {
-                "ColumnId": 1,
-                "ColumnName": "SchemeshardId",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 2,
-                "ColumnName": "PathId",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 3,
-                "ColumnName": "Path",
-                "ColumnType": "Utf8"
-            },
-            {
-                "ColumnId": 4,
-                "ColumnName": "Primary",
-                "ColumnType": "Bool"
-            },
-            {
-                "ColumnId": 5,
-                "ColumnName": "HiveId",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 6,
-                "ColumnName": "ServerlessComputeResourcesMode",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 7,
-                "ColumnName": "ScaleRecommenderPolicies",
-                "ColumnType": "String"
-            },
-            {
-                "ColumnId": 8,
-                "ColumnName": "Stopped",
-                "ColumnType": "Bool"
-            }
-        ],
-        "ColumnsDropped": [],
-        "ColumnFamilies": {
-            "0": {
-                "Columns": [
-                    1,
-                    2,
-                    3,
-                    4,
-                    5,
-                    6,
-                    7,
-                    8
-                ],
-                "RoomID": 0,
-                "Codec": 0,
-                "InMemory": false,
-                "Cache": 0,
-                "Small": 4294967295,
-                "Large": 4294967295
-            }
-        },
-        "Rooms": {
-            "0": {
-                "Main": 1,
-                "Outer": 1,
-                "Blobs": 1,
-                "ExternalBlobs": [
-                    1
-                ]
-            }
-        }
-    },
-    {
         "TableId": 0,
         "TableName": "State",
         "TableKey": [
@@ -137,44 +56,6 @@
         }
     },
     {
-        "TableId": 18,
-        "TableName": "BlockedOwner",
-        "TableKey": [
-            1
-        ],
-        "ColumnsAdded": [
-            {
-                "ColumnId": 1,
-                "ColumnName": "OwnerId",
-                "ColumnType": "Uint64"
-            }
-        ],
-        "ColumnsDropped": [],
-        "ColumnFamilies": {
-            "0": {
-                "Columns": [
-                    1
-                ],
-                "RoomID": 0,
-                "Codec": 0,
-                "InMemory": false,
-                "Cache": 0,
-                "Small": 4294967295,
-                "Large": 4294967295
-            }
-        },
-        "Rooms": {
-            "0": {
-                "Main": 1,
-                "Outer": 1,
-                "Blobs": 1,
-                "ExternalBlobs": [
-                    1
-                ]
-            }
-        }
-    },
-    {
         "TableId": 1,
         "TableName": "Tablet",
         "TableKey": [
@@ -182,19 +63,9 @@
         ],
         "ColumnsAdded": [
             {
-                "ColumnId": 116,
-                "ColumnName": "ObjectDomain",
-                "ColumnType": "String"
-            },
-            {
                 "ColumnId": 0,
                 "ColumnName": "ID",
                 "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 117,
-                "ColumnName": "SeizedByChild",
-                "ColumnType": "Bool"
             },
             {
                 "ColumnId": 1,
@@ -202,18 +73,8 @@
                 "ColumnType": "PairUi64Ui64"
             },
             {
-                "ColumnId": 118,
-                "ColumnName": "NeedToReleaseFromParent",
-                "ColumnType": "Bool"
-            },
-            {
                 "ColumnId": 2,
                 "ColumnName": "KnownGeneration",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 119,
-                "ColumnName": "ReassignReason",
                 "ColumnType": "Uint64"
             },
             {
@@ -222,74 +83,19 @@
                 "ColumnType": "Uint64"
             },
             {
-                "ColumnId": 120,
-                "ColumnName": "Statistics",
-                "ColumnType": "String"
-            },
-            {
                 "ColumnId": 4,
                 "ColumnName": "LeaderNode",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 121,
-                "ColumnName": "DataCentersPreference",
-                "ColumnType": "String"
-            },
-            {
-                "ColumnId": 5,
-                "ColumnName": "State",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 122,
-                "ColumnName": "AllowedDataCenterIds",
-                "ColumnType": "String"
-            },
-            {
-                "ColumnId": 123,
-                "ColumnName": "BalancerPolicy",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 7,
-                "ColumnName": "AllowedNodes",
-                "ColumnType": "String"
-            },
-            {
-                "ColumnId": 124,
-                "ColumnName": "StoppedByTenant",
-                "ColumnType": "Bool"
-            },
-            {
-                "ColumnId": 11,
-                "ColumnName": "ActorToNotify",
-                "ColumnType": "ActorID"
-            },
-            {
-                "ColumnId": 13,
-                "ColumnName": "Category",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 17,
-                "ColumnName": "AllowedDataCenters",
-                "ColumnType": "String"
-            },
-            {
-                "ColumnId": 18,
-                "ColumnName": "TabletStorageVersion",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 19,
-                "ColumnName": "ObjectID",
                 "ColumnType": "Uint64"
             },
             {
                 "ColumnId": 111,
                 "ColumnName": "ActorsToNotify",
                 "ColumnType": "String"
+            },
+            {
+                "ColumnId": 5,
+                "ColumnName": "State",
+                "ColumnType": "Uint64"
             },
             {
                 "ColumnId": 112,
@@ -302,6 +108,11 @@
                 "ColumnType": "Uint64"
             },
             {
+                "ColumnId": 7,
+                "ColumnName": "AllowedNodes",
+                "ColumnType": "String"
+            },
+            {
                 "ColumnId": 114,
                 "ColumnName": "LockedToActor",
                 "ColumnType": "String"
@@ -310,89 +121,132 @@
                 "ColumnId": 115,
                 "ColumnName": "LockedReconnectTimeout",
                 "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 116,
+                "ColumnName": "ObjectDomain",
+                "ColumnType": "String"
+            },
+            {
+                "ColumnId": 11,
+                "ColumnName": "ActorToNotify",
+                "ColumnType": "ActorID"
+            },
+            {
+                "ColumnId": 117,
+                "ColumnName": "SeizedByChild",
+                "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 118,
+                "ColumnName": "NeedToReleaseFromParent",
+                "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 13,
+                "ColumnName": "Category",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 119,
+                "ColumnName": "ReassignReason",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 120,
+                "ColumnName": "Statistics",
+                "ColumnType": "String"
+            },
+            {
+                "ColumnId": 121,
+                "ColumnName": "DataCentersPreference",
+                "ColumnType": "String"
+            },
+            {
+                "ColumnId": 17,
+                "ColumnName": "AllowedDataCenters",
+                "ColumnType": "String"
+            },
+            {
+                "ColumnId": 123,
+                "ColumnName": "BalancerPolicy",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 18,
+                "ColumnName": "TabletStorageVersion",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 124,
+                "ColumnName": "StoppedByTenant",
+                "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 19,
+                "ColumnName": "ObjectID",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 125,
+                "ColumnName": "NewAllowedDataCenterIds",
+                "ColumnType": "String"
+            },
+            {
+                "ColumnId": 126,
+                "ColumnName": "IsBackup",
+                "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 127,
+                "ColumnName": "ConfirmedStorageVersion",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 128,
+                "ColumnName": "BackupPileId",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 129,
+                "ColumnName": "BackupPileAddedGeneration",
+                "ColumnType": "Uint64"
             }
         ],
         "ColumnsDropped": [],
         "ColumnFamilies": {
             "0": {
                 "Columns": [
-                    116,
                     0,
-                    117,
                     1,
-                    118,
                     2,
-                    119,
                     3,
-                    120,
                     4,
-                    121,
-                    5,
-                    122,
-                    123,
-                    7,
-                    124,
-                    11,
-                    13,
-                    17,
-                    18,
-                    19,
                     111,
+                    5,
                     112,
                     113,
+                    7,
                     114,
-                    115
-                ],
-                "RoomID": 0,
-                "Codec": 0,
-                "InMemory": false,
-                "Cache": 0,
-                "Small": 4294967295,
-                "Large": 4294967295
-            }
-        },
-        "Rooms": {
-            "0": {
-                "Main": 1,
-                "Outer": 1,
-                "Blobs": 1,
-                "ExternalBlobs": [
-                    1
-                ]
-            }
-        }
-    },
-    {
-        "TableId": 19,
-        "TableName": "TabletOwners",
-        "TableKey": [
-            1,
-            2
-        ],
-        "ColumnsAdded": [
-            {
-                "ColumnId": 1,
-                "ColumnName": "Begin",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 2,
-                "ColumnName": "End",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 3,
-                "ColumnName": "OwnerId",
-                "ColumnType": "Uint64"
-            }
-        ],
-        "ColumnsDropped": [],
-        "ColumnFamilies": {
-            "0": {
-                "Columns": [
-                    1,
-                    2,
-                    3
+                    115,
+                    116,
+                    11,
+                    117,
+                    118,
+                    13,
+                    119,
+                    120,
+                    121,
+                    17,
+                    123,
+                    18,
+                    124,
+                    19,
+                    125,
+                    126,
+                    127,
+                    128,
+                    129
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -477,57 +331,6 @@
         }
     },
     {
-        "TableId": 20,
-        "TableName": "TabletAvailabilityRestrictions",
-        "TableKey": [
-            1,
-            2
-        ],
-        "ColumnsAdded": [
-            {
-                "ColumnId": 1,
-                "ColumnName": "Node",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 2,
-                "ColumnName": "TabletType",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 3,
-                "ColumnName": "MaxCount",
-                "ColumnType": "Uint64"
-            }
-        ],
-        "ColumnsDropped": [],
-        "ColumnFamilies": {
-            "0": {
-                "Columns": [
-                    1,
-                    2,
-                    3
-                ],
-                "RoomID": 0,
-                "Codec": 0,
-                "InMemory": false,
-                "Cache": 0,
-                "Small": 4294967295,
-                "Large": 4294967295
-            }
-        },
-        "Rooms": {
-            "0": {
-                "Main": 1,
-                "Outer": 1,
-                "Blobs": 1,
-                "ExternalBlobs": [
-                    1
-                ]
-            }
-        }
-    },
-    {
         "TableId": 3,
         "TableName": "TabletChannelGen",
         "TableKey": [
@@ -583,62 +386,6 @@
                     4,
                     5,
                     6
-                ],
-                "RoomID": 0,
-                "Codec": 0,
-                "InMemory": false,
-                "Cache": 0,
-                "Small": 4294967295,
-                "Large": 4294967295
-            }
-        },
-        "Rooms": {
-            "0": {
-                "Main": 1,
-                "Outer": 1,
-                "Blobs": 1,
-                "ExternalBlobs": [
-                    1
-                ]
-            }
-        }
-    },
-    {
-        "TableId": 21,
-        "TableName": "OperationsLog",
-        "TableKey": [
-            1
-        ],
-        "ColumnsAdded": [
-            {
-                "ColumnId": 1,
-                "ColumnName": "Index",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 2,
-                "ColumnName": "User",
-                "ColumnType": "String"
-            },
-            {
-                "ColumnId": 3,
-                "ColumnName": "Operation",
-                "ColumnType": "String"
-            },
-            {
-                "ColumnId": 4,
-                "ColumnName": "OperationTimestamp",
-                "ColumnType": "Uint64"
-            }
-        ],
-        "ColumnsDropped": [],
-        "ColumnFamilies": {
-            "0": {
-                "Columns": [
-                    1,
-                    2,
-                    3,
-                    4
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -749,68 +496,6 @@
                     11,
                     12,
                     13
-                ],
-                "RoomID": 0,
-                "Codec": 0,
-                "InMemory": false,
-                "Cache": 0,
-                "Small": 4294967295,
-                "Large": 4294967295
-            }
-        },
-        "Rooms": {
-            "0": {
-                "Main": 1,
-                "Outer": 1,
-                "Blobs": 1,
-                "ExternalBlobs": [
-                    1
-                ]
-            }
-        }
-    },
-    {
-        "TableId": 22,
-        "TableName": "BridgePile",
-        "TableKey": [
-            1
-        ],
-        "ColumnsAdded": [
-            {
-                "ColumnId": 1,
-                "ColumnName": "Id",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 2,
-                "ColumnName": "State",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 3,
-                "ColumnName": "IsPrimary",
-                "ColumnType": "Bool"
-            },
-            {
-                "ColumnId": 4,
-                "ColumnName": "IsPromoted",
-                "ColumnType": "Bool"
-            },
-            {
-                "ColumnId": 5,
-                "ColumnName": "Drain",
-                "ColumnType": "Bool"
-            }
-        ],
-        "ColumnsDropped": [],
-        "ColumnFamilies": {
-            "0": {
-                "Columns": [
-                    1,
-                    2,
-                    3,
-                    4,
-                    5
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -945,8 +630,8 @@
                 "ColumnType": "Bool"
             },
             {
-                "ColumnId": 12,
-                "ColumnName": "AllowedDataCenterIds",
+                "ColumnId": 13,
+                "ColumnName": "NewAllowedDataCenterIds",
                 "ColumnType": "String"
             }
         ],
@@ -965,7 +650,7 @@
                     9,
                     10,
                     11,
-                    12
+                    13
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -1217,6 +902,401 @@
                     3,
                     102,
                     4
+                ],
+                "RoomID": 0,
+                "Codec": 0,
+                "InMemory": false,
+                "Cache": 0,
+                "Small": 4294967295,
+                "Large": 4294967295
+            }
+        },
+        "Rooms": {
+            "0": {
+                "Main": 1,
+                "Outer": 1,
+                "Blobs": 1,
+                "ExternalBlobs": [
+                    1
+                ]
+            }
+        }
+    },
+    {
+        "TableId": 17,
+        "TableName": "SubDomain",
+        "TableKey": [
+            1,
+            2
+        ],
+        "ColumnsAdded": [
+            {
+                "ColumnId": 1,
+                "ColumnName": "SchemeshardId",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 2,
+                "ColumnName": "PathId",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 3,
+                "ColumnName": "Path",
+                "ColumnType": "Utf8"
+            },
+            {
+                "ColumnId": 4,
+                "ColumnName": "Primary",
+                "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 5,
+                "ColumnName": "HiveId",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 6,
+                "ColumnName": "ServerlessComputeResourcesMode",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 7,
+                "ColumnName": "ScaleRecommenderPolicies",
+                "ColumnType": "String"
+            },
+            {
+                "ColumnId": 8,
+                "ColumnName": "Stopped",
+                "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 9,
+                "ColumnName": "ShrinkingStoragePools",
+                "ColumnType": "Utf8"
+            }
+        ],
+        "ColumnsDropped": [],
+        "ColumnFamilies": {
+            "0": {
+                "Columns": [
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    8,
+                    9
+                ],
+                "RoomID": 0,
+                "Codec": 0,
+                "InMemory": false,
+                "Cache": 0,
+                "Small": 4294967295,
+                "Large": 4294967295
+            }
+        },
+        "Rooms": {
+            "0": {
+                "Main": 1,
+                "Outer": 1,
+                "Blobs": 1,
+                "ExternalBlobs": [
+                    1
+                ]
+            }
+        }
+    },
+    {
+        "TableId": 18,
+        "TableName": "BlockedOwner",
+        "TableKey": [
+            1
+        ],
+        "ColumnsAdded": [
+            {
+                "ColumnId": 1,
+                "ColumnName": "OwnerId",
+                "ColumnType": "Uint64"
+            }
+        ],
+        "ColumnsDropped": [],
+        "ColumnFamilies": {
+            "0": {
+                "Columns": [
+                    1
+                ],
+                "RoomID": 0,
+                "Codec": 0,
+                "InMemory": false,
+                "Cache": 0,
+                "Small": 4294967295,
+                "Large": 4294967295
+            }
+        },
+        "Rooms": {
+            "0": {
+                "Main": 1,
+                "Outer": 1,
+                "Blobs": 1,
+                "ExternalBlobs": [
+                    1
+                ]
+            }
+        }
+    },
+    {
+        "TableId": 19,
+        "TableName": "TabletOwners",
+        "TableKey": [
+            1,
+            2
+        ],
+        "ColumnsAdded": [
+            {
+                "ColumnId": 1,
+                "ColumnName": "Begin",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 2,
+                "ColumnName": "End",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 3,
+                "ColumnName": "OwnerId",
+                "ColumnType": "Uint64"
+            }
+        ],
+        "ColumnsDropped": [],
+        "ColumnFamilies": {
+            "0": {
+                "Columns": [
+                    1,
+                    2,
+                    3
+                ],
+                "RoomID": 0,
+                "Codec": 0,
+                "InMemory": false,
+                "Cache": 0,
+                "Small": 4294967295,
+                "Large": 4294967295
+            }
+        },
+        "Rooms": {
+            "0": {
+                "Main": 1,
+                "Outer": 1,
+                "Blobs": 1,
+                "ExternalBlobs": [
+                    1
+                ]
+            }
+        }
+    },
+    {
+        "TableId": 20,
+        "TableName": "TabletAvailabilityRestrictions",
+        "TableKey": [
+            1,
+            2
+        ],
+        "ColumnsAdded": [
+            {
+                "ColumnId": 1,
+                "ColumnName": "Node",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 2,
+                "ColumnName": "TabletType",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 3,
+                "ColumnName": "MaxCount",
+                "ColumnType": "Uint64"
+            }
+        ],
+        "ColumnsDropped": [],
+        "ColumnFamilies": {
+            "0": {
+                "Columns": [
+                    1,
+                    2,
+                    3
+                ],
+                "RoomID": 0,
+                "Codec": 0,
+                "InMemory": false,
+                "Cache": 0,
+                "Small": 4294967295,
+                "Large": 4294967295
+            }
+        },
+        "Rooms": {
+            "0": {
+                "Main": 1,
+                "Outer": 1,
+                "Blobs": 1,
+                "ExternalBlobs": [
+                    1
+                ]
+            }
+        }
+    },
+    {
+        "TableId": 21,
+        "TableName": "OperationsLog",
+        "TableKey": [
+            1
+        ],
+        "ColumnsAdded": [
+            {
+                "ColumnId": 1,
+                "ColumnName": "Index",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 2,
+                "ColumnName": "User",
+                "ColumnType": "String"
+            },
+            {
+                "ColumnId": 3,
+                "ColumnName": "Operation",
+                "ColumnType": "String"
+            },
+            {
+                "ColumnId": 4,
+                "ColumnName": "OperationTimestamp",
+                "ColumnType": "Uint64"
+            }
+        ],
+        "ColumnsDropped": [],
+        "ColumnFamilies": {
+            "0": {
+                "Columns": [
+                    1,
+                    2,
+                    3,
+                    4
+                ],
+                "RoomID": 0,
+                "Codec": 0,
+                "InMemory": false,
+                "Cache": 0,
+                "Small": 4294967295,
+                "Large": 4294967295
+            }
+        },
+        "Rooms": {
+            "0": {
+                "Main": 1,
+                "Outer": 1,
+                "Blobs": 1,
+                "ExternalBlobs": [
+                    1
+                ]
+            }
+        }
+    },
+    {
+        "TableId": 22,
+        "TableName": "BridgePile",
+        "TableKey": [
+            1
+        ],
+        "ColumnsAdded": [
+            {
+                "ColumnId": 1,
+                "ColumnName": "Id",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 2,
+                "ColumnName": "State",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 3,
+                "ColumnName": "IsPrimary",
+                "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 4,
+                "ColumnName": "IsPromoted",
+                "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 5,
+                "ColumnName": "Drain",
+                "ColumnType": "Bool"
+            }
+        ],
+        "ColumnsDropped": [],
+        "ColumnFamilies": {
+            "0": {
+                "Columns": [
+                    1,
+                    2,
+                    3,
+                    4,
+                    5
+                ],
+                "RoomID": 0,
+                "Codec": 0,
+                "InMemory": false,
+                "Cache": 0,
+                "Small": 4294967295,
+                "Large": 4294967295
+            }
+        },
+        "Rooms": {
+            "0": {
+                "Main": 1,
+                "Outer": 1,
+                "Blobs": 1,
+                "ExternalBlobs": [
+                    1
+                ]
+            }
+        }
+    },
+    {
+        "TableId": 23,
+        "TableName": "Group",
+        "TableKey": [
+            1
+        ],
+        "ColumnsAdded": [
+            {
+                "ColumnId": 1,
+                "ColumnName": "Id",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 2,
+                "ColumnName": "StoragePool",
+                "ColumnType": "Utf8"
+            },
+            {
+                "ColumnId": 3,
+                "ColumnName": "Status",
+                "ColumnType": "Uint32"
+            }
+        ],
+        "ColumnsDropped": [],
+        "ColumnFamilies": {
+            "0": {
+                "Columns": [
+                    1,
+                    2,
+                    3
                 ],
                 "RoomID": 0,
                 "Codec": 0,

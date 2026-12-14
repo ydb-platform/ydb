@@ -56,7 +56,7 @@ namespace NYql::NDqs {
                 [&typesCtx](const TExprNode::TPtr& inputExpr, TExprContext& ctx, IOptimizationContext&) {
                     TExprBase node{inputExpr};
                     PERFORM_RULE(DqPeepholeRewriteCrossJoin, node, ctx);
-                    PERFORM_RULE(DqPeepholeRewriteJoinDict, node, ctx);
+                    PERFORM_RULE(DqPeepholeRewriteJoinDict, node, ctx, typesCtx);
                     PERFORM_RULE(DqPeepholeRewriteMapJoinWithGraceCore, node, ctx);
                     PERFORM_RULE(DqPeepholeRewriteMapJoinWithMapCore, node, ctx);
                     PERFORM_RULE(DqPeepholeRewritePureJoin, node, ctx);
@@ -118,7 +118,7 @@ namespace NYql::NDqs {
             NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
             NKikimr::NMiniKQL::TTypeEnvironment env(alloc);
             NKikimr::NMiniKQL::TTypeBuilder typeBuilder(env);
-            NKikimr::NMiniKQL::TMemoryUsageInfo memInfo("Precompute");
+            NKikimr::NMiniKQL::TMemoryUsageHolder memInfo("Precompute");
             NKikimr::NMiniKQL::THolderFactory holderFactory(alloc.Ref(), memInfo);
 
             auto status = OptimizeExpr(input, output, [&](const TExprNode::TPtr& node, TExprContext& ctx) -> TExprNode::TPtr {

@@ -14,9 +14,14 @@ namespace NKikimr {
 class TBlobStorageGroupBlockRequest : public TBlobStorageGroupRequestActor {
     const ui64 TabletId;
     const ui32 Generation;
+    const std::optional<ui32> Version;
     const TInstant Deadline;
     const ui64 IssuerGuid;
+    const TWriteSource WriteSource;
+    const bool IsIdempotent;
     bool SeenAlready = false;
+    bool SeenObsoleteVersion = false;
+    ui32 ActualGeneration = 0;
 
     TGroupQuorumTracker QuorumTracker;
 
@@ -28,6 +33,8 @@ class TBlobStorageGroupBlockRequest : public TBlobStorageGroupRequestActor {
         Y_ABORT_UNLESS(record.HasVDiskID());
         const TVDiskID vdisk = VDiskIDFromVDiskID(record.GetVDiskID());
         const TVDiskIdShort shortId(ev->Cookie);
+        SeenObsoleteVersion |= record.GetIsTabletStorageInfoVersionObsolete();
+        ActualGeneration = Max(ActualGeneration, record.GetGeneration());
 
         Y_ABORT_UNLESS(shortId.FailRealm == vdisk.FailRealm &&
                 shortId.FailDomain == vdisk.FailDomain &&
@@ -57,9 +64,10 @@ class TBlobStorageGroupBlockRequest : public TBlobStorageGroupRequestActor {
     void Process(NKikimrProto::EReplyStatus status, const TVDiskID& vdisk, std::optional<ui64> incarnationGuid) {
         std::vector<TVDiskID> queryStatus, resend;
         if (status == NKikimrProto::ALREADY) {
-            // ALREADY means that newly arrived Block is the same or older than existing one; we treat it as ERROR here
-            // and reply with ALREADY only when no quorum could be obtained during the whole operation
-            SeenAlready = true;
+            SeenAlready = !IsIdempotent;
+            status = IsIdempotent ? NKikimrProto::OK : NKikimrProto::ERROR;
+        }
+        if (IsIdempotent && status == NKikimrProto::OK && !incarnationGuid) {
             status = NKikimrProto::ERROR;
         }
         switch (NKikimrProto::EReplyStatus newStatus = incarnationGuid
@@ -73,7 +81,8 @@ class TBlobStorageGroupBlockRequest : public TBlobStorageGroupRequestActor {
 
             case NKikimrProto::ERROR: {
                 TStringStream err;
-                newStatus = SeenAlready ? NKikimrProto::ALREADY : NKikimrProto::ERROR;
+                newStatus = SeenObsoleteVersion ? NKikimrProto::ERROR
+                    : SeenAlready ? NKikimrProto::ALREADY : NKikimrProto::ERROR;
                 err << "Status# " << NKikimrProto::EReplyStatus_Name(newStatus)
                     << " From# " << vdisk.ToString()
                     << " NodeId# " << Info->GetActorId(vdisk).NodeId()
@@ -97,6 +106,8 @@ class TBlobStorageGroupBlockRequest : public TBlobStorageGroupRequestActor {
     void ReplyAndDie(NKikimrProto::EReplyStatus status) override {
         std::unique_ptr<TEvBlobStorage::TEvBlockResult> result(new TEvBlobStorage::TEvBlockResult(status));
         result->ErrorReason = ErrorReason;
+        result->IsTabletStorageInfoVersionObsolete = status != NKikimrProto::OK && SeenObsoleteVersion;
+        result->ActualGeneration = ActualGeneration;
         DSP_LOG_LOG_S(PriorityForStatusResult(status), "DSPB04", "Result# " << result->Print(false));
         Mon->CountBlockResponseTime(TActivationContext::Monotonic() - RequestStartTime);
         return SendResponseAndDie(std::move(result));
@@ -110,13 +121,16 @@ class TBlobStorageGroupBlockRequest : public TBlobStorageGroupRequestActor {
             << " vdiskId# " << vdiskId
             << " node# " << Info->GetActorId(vdiskId).NodeId());
 
-        auto msg = std::make_unique<TEvBlobStorage::TEvVBlock>(TabletId, Generation, vdiskId, Deadline, IssuerGuid);
+        auto msg = std::make_unique<TEvBlobStorage::TEvVBlock>(TabletId, Generation, vdiskId, Deadline, WriteSource,
+            IssuerGuid, Version);
         SendToQueue(std::move(msg), cookie);
     }
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartBlock;
-        auto ev = std::make_unique<TEvBlobStorage::TEvBlock>(TabletId, Generation, Deadline, IssuerGuid);
+        auto ev = std::make_unique<TEvBlobStorage::TEvBlock>(TabletId, Generation, Deadline, IssuerGuid, WriteSource,
+            Version);
+        ev->IsIdempotent = IsIdempotent;
         ev->RestartCounter = counter;
         return ev;
     }
@@ -135,8 +149,11 @@ public:
         : TBlobStorageGroupRequestActor(params)
         , TabletId(params.Common.Event->TabletId)
         , Generation(params.Common.Event->Generation)
+        , Version(params.Common.Event->Version)
         , Deadline(params.Common.Event->Deadline)
         , IssuerGuid(params.Common.Event->IssuerGuid)
+        , WriteSource(params.Common.Event->WriteSource)
+        , IsIdempotent(params.Common.Event->IsIdempotent)
         , QuorumTracker(Info.Get())
     {}
 
@@ -150,7 +167,12 @@ public:
             << " RestartCounter# " << RestartCounter);
 
         for (const auto& vdisk : Info->GetVDisks()) {
-            SendBlockRequest(Info->GetVDiskId(vdisk.OrderNumber));
+            const auto vd = Info->GetVDiskId(vdisk.OrderNumber);
+            if (!Info->IsWriteTargetRealm(vd.FailRealm)) {
+                QuorumTracker.ExcludeDisk(vd);
+                continue;
+            }
+            SendBlockRequest(vd);
         }
 
         Become(&TBlobStorageGroupBlockRequest::StateWait);

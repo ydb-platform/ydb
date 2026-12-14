@@ -1,32 +1,278 @@
 name: Collect-analytics-fast-run
 on:
   schedule:
-    - cron: "*/30 * * * *"  # Every 30 min
+    - cron: "0,30 * * * *"  # Every 30 min
   workflow_dispatch:
     inputs:
       commit_sha:
         type: string
         default: ""
-        
+      workflow:
+        description: "GitHub job metrics: empty=default whitelist, all, or comma-separated workflow files"
+        type: string
+        default: ""
+      hours:
+        description: >-
+          Lookback hours (1..168). Used for workflow=all and cold start without cursor/watermark.
+          Named workflows with a saved cursor use cursor−30m (hours ignored). Schedule uses cursors.
+        type: string
+        default: "2"
+
+# One exporter at a time: overlapping runs can overwrite open_runs / cursors.
+# queue:max keeps a pending dispatch when the next cron arrives.
+# Long workflow=all → CLI; export_all does not rewrite open_runs/failed_runs.
+concurrency:
+  group: collect-analytics-fast
+  cancel-in-progress: false
+  queue: max
+
 defaults:
   run:
     shell: bash
+
 jobs:
   main:
     name: Checkout and setup
     runs-on: [ self-hosted, auto-provisioned, build-preset-analytic-node]
     steps:
-    - name: Checkout
-      uses: actions/checkout@v4
+    - name: Probe GitHub speed
+      if: vars.GH_PROXY_URL != ''
+      continue-on-error: true
+      env:
+        GH_PROXY_URL: ${{ vars.GH_PROXY_URL }}
+      shell: bash
+      run: &github_proxy_probe |
+        python3 - <<'PY'
+        from __future__ import annotations
+
+        import os
+        import re
+        import shutil
+        import signal
+        import subprocess
+        import sys
+        import tempfile
+        import time
+        from dataclasses import dataclass
+        from pathlib import Path
+
+        START_TIMEOUT = 45
+        SAMPLE_SECONDS = 15
+        STALL_SECONDS = 5
+        MIN_DIRECT_BPS = 1_000_000
+        REPO_URL = "https://github.com/ydb-platform/ydb.git"
+
+
+        @dataclass(frozen=True)
+        class Result:
+            size: int
+            bps: float | None
+            reason: str
+            failed: bool = False
+
+
+        def pack_size(directory):
+            pack_dir = directory / ".git/objects/pack"
+            largest = 0
+            for pattern in ("tmp_pack_*", "pack-*.pack"):
+                for path in pack_dir.glob(pattern):
+                    try:
+                        largest = max(largest, path.stat().st_size)
+                    except FileNotFoundError:
+                        pass  # Git may rename or remove the temporary pack while we sample.
+            return largest
+
+
+        def receive_finished(progress):
+            # "Receiving objects: 100%" can precede the pack checksum. Git starts
+            # resolving deltas only after reading and verifying it.
+            # pread doesn't move the child's write offset.
+            size = os.fstat(progress.fileno()).st_size
+            offset = max(0, size - 65536)
+            tail = os.pread(progress.fileno(), size - offset, offset)
+            return bool(re.search(rb"(?:^|[\r\n])Resolving deltas:", tail))
+
+
+        def probe(config):
+            with tempfile.TemporaryDirectory(prefix="gh-probe-") as temp_dir, tempfile.TemporaryFile() as progress:
+                directory = Path(temp_dir)
+                started = time.monotonic()
+                clone = subprocess.Popen(
+                    ["git", *config, "clone", "--depth", "1", "--no-tags", "--no-checkout",
+                     "--progress", REPO_URL, temp_dir],
+                    stdout=subprocess.DEVNULL, stderr=progress, start_new_session=True,
+                    env={**os.environ, "LC_ALL": "C"},
+                )
+                peak = baseline = 0
+                sample_start = last_growth = None
+
+                def receive_speed():
+                    if sample_start is not None and last_growth > sample_start:
+                        return (peak - baseline) / (last_growth - sample_start)
+                    return None
+
+                try:
+                    while True:
+                        status = clone.poll()
+                        size = pack_size(directory)
+                        now = time.monotonic()
+                        if size > peak:
+                            peak, last_growth = size, now
+                            if sample_start is None:
+                                sample_start, baseline = now, peak
+                        if status is not None:
+                            if status:
+                                return Result(peak, receive_speed() or 0, f"git error ({status})", failed=True)
+                            return Result(peak, receive_speed(), "clone completed")
+                        if sample_start is None:
+                            if now - started >= START_TIMEOUT:
+                                return Result(0, 0, "timeout waiting for pack", failed=True)
+                        elif now - sample_start >= SAMPLE_SECONDS:
+                            if receive_finished(progress):
+                                return Result(peak, receive_speed(), "pack received")
+                            bps = (peak - baseline) / (now - sample_start)
+                            if now - last_growth >= STALL_SECONDS:
+                                return Result(peak, bps, "pack stalled", failed=True)
+                            return Result(peak, bps, "sample completed")
+                        time.sleep(0.25)
+                finally:
+                    if clone.returncode is None:
+                        try:
+                            os.killpg(clone.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        clone.wait()
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+        def report(route, result):
+            speed = "speed not measured" if result.bps is None else f"{result.bps / 1e6:.2f} MB/s"
+            print(f"git pack {route}: {result.size} bytes, {speed} ({result.reason})")
+
+
+        def main(export_fetch_url):
+            proxy_url = os.environ.get("GH_PROXY_URL", "").rstrip("/")
+            if not proxy_url:
+                return
+
+            rewrite = f"url.{proxy_url}/https://github.com/.insteadOf"
+            direct = probe([])
+            report("GitHub", direct)
+            proxy = Result(0, None, "skipped")
+            use_proxy = False
+            if direct.failed or (direct.bps is not None and direct.bps < MIN_DIRECT_BPS):
+                proxy = probe(["-c", f"{rewrite}=https://github.com/"])
+                # A completed but unmeasured proxy is usable only if the direct route failed.
+                use_proxy = not proxy.failed and (direct.failed or (proxy.bps is not None and proxy.bps > direct.bps))
+            report("proxy", proxy)
+            print(f"use_proxy={str(use_proxy).lower()}")
+            with open(os.environ["GITHUB_ENV"], "a") as env:
+                print("GH_PROXY_MEASURED=1", file=env)
+                print(f"GH_PROXY_USED={str(use_proxy).lower()}", file=env)
+                print(f"GH_PROXY_DIRECT_MBPS={(direct.bps or 0) / 1e6:.2f}", file=env)
+                print(f"GH_PROXY_PROXY_MBPS={(proxy.bps or 0) / 1e6:.2f}", file=env)
+                print(f"GH_PROXY_PROXY_STATUS={proxy.reason}", file=env)
+                if not use_proxy:
+                    return
+                print("GIT_CONFIG_COUNT=1", file=env)
+                print(f"GIT_CONFIG_KEY_0={rewrite}", file=env)
+                print("GIT_CONFIG_VALUE_0=https://github.com/", file=env)
+                if export_fetch_url:
+                    print(f"GH_FETCH_PROXY_URL={proxy_url}", file=env)
+
+
+        if __name__ == "__main__":
+            main(sys.argv[1:] == ["--export-fetch-url"])
+        PY
+    - &analytics_checkout
+      name: Checkout
+      id: checkout
+      continue-on-error: ${{ vars.GH_PROXY_URL != '' }}
+      timeout-minutes: ${{ vars.GH_PROXY_URL != '' && 30 || 360 }}
+      uses: actions/checkout@v5
+      env:
+        GIT_TRACE: "1"
+        GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+        GIT_HTTP_LOW_SPEED_TIME: "60"
       with:
         ref: ${{ inputs.commit_sha }}
+    - &analytics_switch_checkout
+      name: Switch checkout route
+      id: switch_checkout_route
+      if: ${{ !cancelled() && steps.checkout.outcome == 'failure' && vars.GH_PROXY_URL != '' }}
+      env:
+        GH_PROXY_URL: ${{ vars.GH_PROXY_URL }}
+      run: |
+        cd "${RUNNER_TEMP}"
+        workspace="${GITHUB_WORKSPACE}"
+        # Timed-out actions/checkout can leave git alive after the Node step dies.
+        for name in git git-remote-http git-remote-https git-index-pack; do
+          for pid in $(pgrep -x "$name" || true); do
+            cwd=$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)
+            case "$cwd" in
+              "$workspace"|"$workspace"/*) kill -9 "$pid" 2>/dev/null || true ;;
+            esac
+          done
+        done
+        for _ in $(seq 1 50); do
+          left=
+          for name in git git-remote-http git-remote-https git-index-pack; do
+            for pid in $(pgrep -x "$name" || true); do
+              cwd=$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)
+              case "$cwd" in
+                "$workspace"|"$workspace"/*) left=1; kill -9 "$pid" 2>/dev/null || true ;;
+              esac
+            done
+          done
+          [ -z "$left" ] && break
+          sleep 0.1
+        done
+        find "$workspace" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+        if [[ "${GH_PROXY_USED:-}" == true ]]; then
+          echo "Retrying checkout directly from GitHub"
+          printf 'GIT_CONFIG_COUNT=0\nGH_PROXY_USED=false\nGH_FETCH_PROXY_URL=\n' >> "$GITHUB_ENV"
+        else
+          echo "Retrying checkout through the GitHub proxy"
+          {
+            echo "GIT_CONFIG_COUNT=1"
+            echo "GH_PROXY_USED=true"
+            printf 'GIT_CONFIG_KEY_0=url.%s/https://github.com/.insteadOf\n' "${GH_PROXY_URL%/}"
+            echo "GIT_CONFIG_VALUE_0=https://github.com/"
+            printf 'GH_FETCH_PROXY_URL=%s\n' "${GH_PROXY_URL%/}"
+          } >> "$GITHUB_ENV"
+        fi
+    - &analytics_retry_checkout
+      name: Retry checkout
+      if: steps.switch_checkout_route.outcome == 'success'
+      timeout-minutes: ${{ vars.GH_PROXY_URL != '' && 30 || 360 }}
+      uses: actions/checkout@v5
+      env:
+        GIT_TRACE: "1"
+        GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+        GIT_HTTP_LOW_SPEED_TIME: "60"
+      with:
+        ref: ${{ inputs.commit_sha }}
+    - &analytics_drop_proxy
+      name: Drop GitHub proxy
+      if: vars.GH_PROXY_URL != ''
+      shell: bash
+      run: |
+        {
+          echo "GIT_CONFIG_COUNT=0"
+          echo "GIT_CONFIG_KEY_0="
+          echo "GIT_CONFIG_VALUE_0="
+        } >> "$GITHUB_ENV"
     - name: Setup ydb access
       uses: ./.github/actions/setup_ci_ydb_service_account_key_file_credentials
       with:
         ci_ydb_service_account_key_file_credentials: ${{ secrets.CI_YDB_SERVICE_ACCOUNT_KEY_FILE_CREDENTIALS }}
+        ydb_qa_config: ${{ vars.YDB_QA_CONFIG }}
     - name: Install dependencies
       run: |
         python3 -m pip install ydb ydb[yc] codeowners pandas
+    - name: Collect testowners
+      continue-on-error: true
+      run: python3 .github/scripts/analytics/upload_testowners.py
     - name: Upload new test history to fast table
       continue-on-error: true
       run: python3 .github/scripts/analytics/test_history_fast.py
@@ -36,34 +282,135 @@ jobs:
     - name: Upload olap perfomance data mart
       continue-on-error: true
       run: python3 .github/scripts/analytics/data_mart_executor.py --query_path .github/scripts/analytics/data_mart_queries/perfomance_olap_mart.sql --table_path perfomance/olap/fast_results --store_type column --partition_keys Run_start_timestamp --primary_keys Run_start_timestamp Db Suite Test Branch --ttl_min 43200 --ttl_key Run_start_timestamp
+    - name: Upload pr-check statistics data mart
+      continue-on-error: true
+      run: python3 .github/scripts/analytics/data_mart_executor.py --query_path .github/scripts/analytics/data_mart_queries/pr_check_stats.sql --table_path analytics/pr_check_stats --store_type column --partition_keys date --primary_keys date
     - name: Export GitHub issues
       env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GITHUB_TOKEN: ${{ secrets.YDBOT_TOKEN }}
       continue-on-error: true
       run: python3 .github/scripts/analytics/export_issues_to_ydb.py
     - name: Export GitHub pull_requests
       env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GITHUB_TOKEN: ${{ secrets.YDBOT_TOKEN }}
       continue-on-error: true
       run: python3 .github/scripts/analytics/export_pull_requests_to_ydb.py
     - name: Upload GitHub issue mapping table
       continue-on-error: true
       run: python3 .github/scripts/analytics/github_issue_mapping.py
-    - name: Upload MUTED test monitor data mart with GitHub issue links
+    - name: Sync area to owner mapping (from owner_area_mapping.json)
       continue-on-error: true
-      run: python3 .github/scripts/analytics/data_mart_executor.py --query_path .github/scripts/analytics/data_mart_queries/test_muted_monitor_mart_with_issue.sql --table_path test_results/analytics/test_muted_monitor_mart --store_type column --partition_keys date_window branch build_type owner_team suite_folder --primary_keys date_window owner_team branch build_type suite_folder full_name --ttl_min 43200 --ttl_key date_window
-    - name: Upload FULL test monitor data mart
+      run: python3 .github/scripts/analytics/sync_area_to_owner_mapping.py
+    - name: Decide cleanup schedule (daily at 02:00 UTC)
+      id: cleanup_gate
+      run: |
+        if [ "$(date -u +%H)" = "02" ]; then
+          echo "run_cleanup=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "run_cleanup=false" >> "$GITHUB_OUTPUT"
+        fi
+    - name: Upload GitHub issues timeline data mart (after issues + area_to_owner_mapping)
       continue-on-error: true
-      run: python3 .github/scripts/analytics/data_mart_executor.py --query_path .github/scripts/analytics/data_mart_queries/test_monitor_mart.sql --table_path test_results/analytics/test_monitor_mart --store_type column --partition_keys date_window branch build_type owner_team suite_folder --primary_keys date_window owner_team branch build_type suite_folder full_name --ttl_min 43200 --ttl_key date_window
+      run: |
+        if [ "${{ steps.cleanup_gate.outputs.run_cleanup }}" = "true" ]; then
+          python3 .github/scripts/analytics/data_mart_executor.py --query_path .github/scripts/analytics/data_mart_queries/github_issues_timeline.sql --table_path test_results/analytics/github_issues_timeline --store_type column --partition_keys date --primary_keys date issue_number project_item_id --cleanup_window_key date --cleanup_window_interval '31 * Interval("P1D")'
+        else
+          python3 .github/scripts/analytics/data_mart_executor.py --query_path .github/scripts/analytics/data_mart_queries/github_issues_timeline.sql --table_path test_results/analytics/github_issues_timeline --store_type column --partition_keys date --primary_keys date issue_number project_item_id --cleanup_window_key date --cleanup_window_interval '0 * Interval("P1D")'
+        fi
+    - name: Upload GitHub issues bugs count by period (after github_issues_timeline)
+      continue-on-error: true
+      run: |
+        if [ "${{ steps.cleanup_gate.outputs.run_cleanup }}" = "true" ]; then
+          python3 .github/scripts/analytics/data_mart_executor.py --query_path .github/scripts/analytics/data_mart_queries/github_issues_bugs_count_by_period.sql --table_path test_results/analytics/github_issues_bugs_count_by_period --store_type column --partition_keys date_window area --primary_keys date_window area --cleanup_window_key date_window --cleanup_window_interval '365 * Interval("P1D")'
+        else
+          python3 .github/scripts/analytics/data_mart_executor.py --query_path .github/scripts/analytics/data_mart_queries/github_issues_bugs_count_by_period.sql --table_path test_results/analytics/github_issues_bugs_count_by_period --store_type column --partition_keys date_window area --primary_keys date_window area --cleanup_window_key date_window --cleanup_window_interval '0 * Interval("P1D")'
+        fi
+    - name: Upload muted tests with issue and area data mart
+      continue-on-error: true
+      run: |
+        if [ "${{ steps.cleanup_gate.outputs.run_cleanup }}" = "true" ]; then
+          python3 .github/scripts/analytics/data_mart_executor.py --query_path .github/scripts/analytics/data_mart_queries/muted_tests_with_issue_and_area.sql --table_path test_results/analytics/muted_tests_with_issue_and_area --store_type column --partition_keys date_window branch build_type --primary_keys date_window full_name branch build_type --cleanup_window_key date_window --cleanup_window_interval '365 * Interval("P1D")'
+        else
+          python3 .github/scripts/analytics/data_mart_executor.py --query_path .github/scripts/analytics/data_mart_queries/muted_tests_with_issue_and_area.sql --table_path test_results/analytics/muted_tests_with_issue_and_area --store_type column --partition_keys date_window branch build_type --primary_keys date_window full_name branch build_type --cleanup_window_key date_window --cleanup_window_interval '0 * Interval("P1D")'
+        fi
+    - name: Upload muted tests daily by team (pre-aggregation for BI)
+      continue-on-error: true
+      run: |
+        if [ "${{ steps.cleanup_gate.outputs.run_cleanup }}" = "true" ]; then
+          python3 .github/scripts/analytics/data_mart_executor.py --query_path .github/scripts/analytics/data_mart_queries/muted_tests_daily_by_team.sql --table_path test_results/analytics/muted_tests_daily_by_team --store_type column --partition_keys date_window branch build_type area --primary_keys date_window area branch build_type --cleanup_window_key date_window --cleanup_window_interval '365 * Interval("P1D")'
+        else
+          python3 .github/scripts/analytics/data_mart_executor.py --query_path .github/scripts/analytics/data_mart_queries/muted_tests_daily_by_team.sql --table_path test_results/analytics/muted_tests_daily_by_team --store_type column --partition_keys date_window branch build_type area --primary_keys date_window area branch build_type --cleanup_window_key date_window --cleanup_window_interval '0 * Interval("P1D")'
+        fi
     - name: Upload postcommit retry data mart
       continue-on-error: true
       run: python3 .github/scripts/analytics/data_mart_executor.py --query_path .github/scripts/analytics/data_mart_queries/datamart_postcommit_retry.sql --table_path test_results/test_results/analytics/postcommit_retry --store_type column --partition_keys postcommit_start_run_timestamp --primary_keys postcommit_start_run_timestamp commit --ttl_min 259200 --ttl_key postcommit_start_run_timestamp
     - name: Upload PR blocked by failed tests data mart
       continue-on-error: true
       run: python3 .github/scripts/analytics/data_mart_executor.py --query_path .github/scripts/analytics/data_mart_queries/pr_blocked_by_failed_tests_rich.sql --table_path test_results/analytics/pr_blocked_by_failed_tests_rich --store_type column --partition_keys last_run_timestamp --primary_keys last_run_timestamp full_name pr_number job_id
+    - name: Upload PR blocked by failed tests with PR info data mart
+      continue-on-error: true
+      run: python3 .github/scripts/analytics/data_mart_executor.py --query_path .github/scripts/analytics/data_mart_queries/pr_blocked_by_failed_tests_rich_with_pr_and_mute.sql --table_path test_results/analytics/pr_blocked_by_failed_tests_rich_with_pr_and_mute --store_type column --partition_keys last_run_timestamp --primary_keys last_run_timestamp full_name pr_number job_id
+    - name: Upload PR blocked by failed tests all runs on last commit (after rich_with_pr_and_mute)
+      continue-on-error: true
+      run: python3 .github/scripts/analytics/data_mart_executor.py --query_path .github/scripts/analytics/data_mart_queries/pr_blocked_by_failed_tests_rich_with_pr_and_mute_all_runs_on_last_commit.sql --table_path test_results/analytics/pr_blocked_by_failed_tests_rich_all_runs_on_last_commit --store_type column --partition_keys run_timestamp --primary_keys run_timestamp full_name pr_number branch job_id
     - name: Upload PR with test failures (any failures, 1 day)
       continue-on-error: true
-      run: python3 .github/scripts/analytics/data_mart_executor.py --query_path .github/scripts/analytics/data_mart_queries/pr_with_test_failures.sql --table_path test_results/analytics/pr_blocked_by_tests --store_type column --partition_keys last_run_timestamp --primary_keys last_run_timestamp full_name pr_number job_id
+      run: python3 .github/scripts/analytics/data_mart_executor.py --query_path .github/scripts/analytics/data_mart_queries/pr_with_test_failures.sql --table_path test_results/analytics/pr_blocked_by_tests --store_type column --partition_keys last_run_timestamp --primary_keys last_run_timestamp full_name pr_number job_id build_type
+    - name: Upload PR check failures by attempt (all jobs in window, is_last_run_in_pr flag)
+      continue-on-error: true
+      run: python3 .github/scripts/analytics/data_mart_executor.py --query_path .github/scripts/analytics/data_mart_queries/pr_check_failures_by_attempt.sql --table_path test_results/analytics/pr_check_failures_by_attempt --store_type column --partition_keys last_run_timestamp --primary_keys last_run_timestamp full_name pr_number branch job_id attempt_number build_type
+    - name: Upload PR failed in attempt but not run in next data mart
+      continue-on-error: true
+      run: python3 .github/scripts/analytics/data_mart_executor.py --query_path .github/scripts/analytics/data_mart_queries/pr_failed_in_attempt_but_not_run_in_next.sql --table_path test_results/analytics/pr_failed_in_attempt_but_not_run_in_next --store_type column --partition_keys last_run_timestamp --primary_keys last_run_timestamp full_name pr_number job_id gap_type
     - name: Upload Nemesis aggregate data mart
       continue-on-error: true
       run: python3 .github/scripts/analytics/data_mart_executor.py --query_path .github/scripts/analytics/data_mart_queries/stability_aggregate_mart.sql --table_path nemesis/aggregated_mart --store_type column --partition_keys RunTs --primary_keys RunTs Db Suite Test --ttl_min 43200 --ttl_key RunTs
+    - name: Upload mute latency data
+      continue-on-error: true
+      run: python3 .github/scripts/analytics/mute_latency_from_failure.py
+
+  github_job_metrics:
+    name: GitHub job metrics
+    runs-on: [ self-hosted, auto-provisioned, build-preset-analytic-node]
+    steps:
+    - name: Probe GitHub speed
+      if: vars.GH_PROXY_URL != ''
+      continue-on-error: true
+      env:
+        GH_PROXY_URL: ${{ vars.GH_PROXY_URL }}
+      shell: bash
+      run: *github_proxy_probe
+    - *analytics_checkout
+    - *analytics_switch_checkout
+    - *analytics_retry_checkout
+    - *analytics_drop_proxy
+    - name: Setup ydb access
+      uses: ./.github/actions/setup_ci_ydb_service_account_key_file_credentials
+      with:
+        ci_ydb_service_account_key_file_credentials: ${{ secrets.CI_YDB_SERVICE_ACCOUNT_KEY_FILE_CREDENTIALS }}
+        ydb_qa_config: ${{ vars.YDB_QA_CONFIG }}
+    - name: Install dependencies
+      run: python3 -m pip install ydb ydb[yc] PyYAML PyJWT cryptography
+    - name: Provision CI metrics tables
+      run: python3 .github/scripts/utils/analytics/github_actions/provision_tables.py
+    - name: Export GitHub job metrics
+      id: job_metrics
+      # Keep going so capacity can still snapshot; fail the job at the end if this failed.
+      continue-on-error: true
+      env:
+        GITHUB_TOKEN: ${{ secrets.YDBOT_TOKEN }}
+        # Empty → DEFAULT_METRICS_WORKFLOWS. Schedule must not fall back to 'all'.
+        CI_METRICS_WORKFLOW: ${{ github.event_name == 'workflow_dispatch' && inputs.workflow || '' }}
+        CI_METRICS_HOURS: ${{ github.event_name == 'workflow_dispatch' && inputs.hours || 2 }}
+      run: python3 .github/scripts/utils/analytics/github_actions/export_github_job_metrics.py --hours "$CI_METRICS_HOURS"
+    - name: Export runner capacity
+      if: ${{ !cancelled() }}
+      continue-on-error: true
+      env:
+        GITHUB_TOKEN: ${{ secrets.YDBOT_TOKEN }}
+      run: python3 .github/scripts/utils/analytics/github_actions/export_runner_capacity.py
+    - name: Fail if job metrics export failed
+      if: ${{ steps.job_metrics.outcome == 'failure' }}
+      run: |
+        echo "Export GitHub job metrics failed; see that step's log"
+        exit 1

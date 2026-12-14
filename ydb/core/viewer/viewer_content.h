@@ -37,9 +37,20 @@ public:
 
 public:
     void Bootstrap(const TActorContext& ctx) {
-        BuildRequestContext(&Event->Get()->Request, ContentRequestContext);
+        BuildRequestContext(&Event->Get()->Request, ContentRequestContext, Event->Get()->PathNormalizer.value_or(nullptr));
         if (!Event->Get()->UserToken.empty()) {
             ContentRequestContext.UserToken = Event->Get()->UserToken;
+        }
+        ContentRequestContext.Path = Strip(ContentRequestContext.Path);
+        if (ContentRequestContext.Path.empty()) {
+            ctx.Send(
+                Initiator,
+                new NMon::TEvHttpInfoRes(
+                    Viewer->GetHTTPBADREQUEST(Event->Get(), "text/plain", "Parameter 'path' is required"),
+                    0,
+                    NMon::IEvHttpInfoRes::EContentType::Custom));
+            Die(ctx);
+            return;
         }
         BrowseStarted = ctx.Now();
         ctx.RegisterWithSameMailbox(new TBrowse(Viewer, ctx.SelfID, ContentRequestContext.Path, Event->Get()->UserToken));
@@ -54,12 +65,13 @@ public:
 private:
     static void BuildRequestContext(
         const NMonitoring::IMonHttpRequest* httpRequest,
-        IViewer::TContentRequestContext& reqCtx) {
+        IViewer::TContentRequestContext& reqCtx,
+        const std::shared_ptr<const std::function<TString(TStringBuf)>>& normalizer) {
         if (!httpRequest) {
             return;
         }
 
-        const auto& params = httpRequest->GetParams();
+        const auto params = NormalizePathParameters(httpRequest->GetParams(), normalizer);
         auto post = httpRequest->GetPostContent();
 
         reqCtx.JsonSettings.EnumAsNumbers = !FromStringWithDefault<bool>(

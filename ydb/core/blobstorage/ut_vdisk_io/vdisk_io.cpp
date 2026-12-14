@@ -37,9 +37,9 @@ Y_UNIT_TEST_SUITE(VDiskIOTest) {
             auto device = rot->GetSubgroup("subsystem", "device");
             auto pDisk = rot->GetSubgroup("subsystem", "pdisk");
 
-            ui64 deviceWrites = device->FindCounter("DeviceWrites")->GetAtomic();
-            ui64 writesLog = pDisk->GetSubgroup("req", "WriteLog")->FindCounter("Requests")->GetAtomic();
-            ui64 writesHugeUser = pDisk->GetSubgroup("req", "WriteHugeUser")->FindCounter("Requests")->GetAtomic();
+            ui64 deviceWrites = AtomicGet(device->FindCounter("DeviceWrites")->GetAtomic());
+            ui64 writesLog = AtomicGet(pDisk->GetSubgroup("req", "WriteLog")->FindCounter("Requests")->GetAtomic());
+            ui64 writesHugeUser = AtomicGet(pDisk->GetSubgroup("req", "WriteHugeUser")->FindCounter("Requests")->GetAtomic());
 
             return std::make_tuple(deviceWrites, writesLog, writesHugeUser);
         };
@@ -61,8 +61,10 @@ Y_UNIT_TEST_SUITE(VDiskIOTest) {
             ui64 chunkWrite = 0;
 
             TTestActorRuntimeBase* r = env->GetRuntime();
+            const TActorId pdiskActorId = r->GetLocalServiceId(env->GetPDiskServiceId());
             auto holder = r->AddObserver([&](auto&& ev) {
-                if (ev->Recipient == env->GetPDiskServiceId()) {
+                const TActorId recipient = ev->GetRecipientRewrite();
+                if (recipient == env->GetPDiskServiceId() || recipient == pdiskActorId) {
                     if (ev->Type == NPDisk::TEvLog::EventType) {
                         ++logWrite;
                     } else if (ev->Type == NPDisk::TEvChunkWrite::EventType) {

@@ -1,5 +1,6 @@
 #include "cms_impl.h"
 #include "erasure_checkers.h"
+#include "ddisk_usage.h"
 #include "info_collector.h"
 #include "node_checkers.h"
 #include "scheme.h"
@@ -13,9 +14,11 @@
 #include <ydb/core/base/statestorage_impl.h>
 #include <ydb/core/base/ticket_parser.h>
 #include <ydb/core/base/domain.h>
+#include <ydb/core/base/services/blobstorage_service_id.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 #include <ydb/core/cms/console/config_helpers.h>
 #include <ydb/core/erasure/erasure.h>
+#include <ydb/core/protos/blobstorage_ddisk.pb.h>
 #include <ydb/core/protos/cms.pb.h>
 #include <ydb/core/protos/config_units.pb.h>
 #include <ydb/core/protos/counters_cms.pb.h>
@@ -29,10 +32,19 @@
 #include <library/cpp/time_provider/time_provider.h>
 
 #include <util/datetime/base.h>
+#include <util/generic/map.h>
 #include <util/generic/serialized_enum.h>
 #include <util/string/builder.h>
 #include <util/string/join.h>
+#include <util/string/printf.h>
+#include <util/str_stl.h>
 #include <util/system/hostname.h>
+
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CMS
 
 namespace NKikimr::NCms {
 
@@ -42,6 +54,40 @@ using namespace NKikimrCms;
 namespace {
 
 constexpr size_t MAX_ISSUES_TO_STORE = 100;
+
+using TUnavailableStateStorageRings =
+    TVector<std::pair<const TStateStorageRingInfo*, TStateStorageRingInfo::RingState>>;
+
+void AppendStateStorageRing(TStringBuilder& out, const TStateStorageRingInfo& ring, TStringBuf state = {}) {
+    TVector<ui32> nodes;
+    nodes.reserve(ring.Replicas.size());
+    for (const auto& node : ring.Replicas) {
+        nodes.push_back(node->NodeId);
+    }
+    std::sort(nodes.begin(), nodes.end());
+    out << ring.RingId << " (nodes: [" << JoinSeq(", ", nodes) << "]";
+    if (!state.empty()) {
+        out << ", state: " << state;
+    }
+    out << ")";
+}
+
+TString DescribeStateStorageRings(ui32 ringGroupId, const TStateStorageRingInfo& currentRing,
+    const TUnavailableStateStorageRings& unavailableRings)
+{
+    TStringBuilder details;
+    details << ". Ring group: " << ringGroupId << ". Requested ring: ";
+    AppendStateStorageRing(details, currentRing);
+    details << ". Unavailable rings: [";
+    for (size_t i = 0; i < unavailableRings.size(); ++i) {
+        if (i) {
+            details << ", ";
+        }
+        const auto& [ring, state] = unavailableRings[i];
+        AppendStateStorageRing(details, *ring, TStateStorageRingInfo::RingStateToString(state));
+    }
+    return details << "]";
+}
 
 TAction::TIssue ConvertIssue(const TReason& reason) {
     TAction::TIssue issue;
@@ -95,7 +141,7 @@ void TCms::OnActivateExecutor(const TActorContext &ctx)
 
 void TCms::OnDetach(const TActorContext &ctx)
 {
-    LOG_DEBUG(ctx, NKikimrServices::CMS, "TCms::OnDetach");
+    YDB_LOG_DEBUG_CTX(ctx, "TCms::OnDetach");
 
     Die(ctx);
 }
@@ -104,7 +150,8 @@ void TCms::OnTabletDead(TEvTablet::TEvTabletDead::TPtr &ev, const TActorContext 
 {
     Y_UNUSED(ev);
 
-    LOG_INFO(ctx, NKikimrServices::CMS, "OnTabletDead: %" PRIu64, TabletID());
+    YDB_LOG_INFO_CTX(ctx, "OnTabletDead",
+        {"tabletId", TabletID()});
 
     Die(ctx);
 }
@@ -326,6 +373,7 @@ bool TCms::CheckPermissionRequest(const TPermissionRequest &request,
 {
     static THashMap<EStatusCode, ui32> CodesRate = BuildCodesRateMap({
         TStatus::DISALLOW_TEMP,
+        TStatus::DISALLOW_TEMP_SYS_TABLET,
         TStatus::ERROR_TEMP,
         TStatus::DISALLOW,
         TStatus::WRONG_REQUEST,
@@ -359,10 +407,13 @@ bool TCms::CheckPermissionRequest(const TPermissionRequest &request,
         if (request.HasPriority()) {
             scheduled.SetPriority(request.GetPriority());
         }
+        if (request.HasMaxPermissionCount()) {
+            scheduled.SetMaxPermissionCount(request.GetMaxPermissionCount());
+        }
     }
 
-    LOG_INFO_S(ctx, NKikimrServices::CMS,
-                "Check request: " << request.ShortDebugString());
+    YDB_LOG_INFO_CTX(ctx, "Check request",
+        {"request", request.ShortDebugString()});
 
     switch (request.GetAvailabilityMode()) {
     case MODE_MAX_AVAILABILITY:
@@ -388,7 +439,25 @@ bool TCms::CheckPermissionRequest(const TPermissionRequest &request,
     auto point = ClusterInfo->PushRollbackPoint();
     size_t storedIssues = 0;
     size_t processedActions = 0;
-    for (const auto &action : request.GetActions()) {
+    const bool capEnabled = allowPartial && request.HasMaxPermissionCount();
+    const ui32 maxPermissions = capEnabled ? request.GetMaxPermissionCount() : 0;
+    bool capHit = capEnabled && maxPermissions == 0;
+
+    if (capHit) {
+        response.MutableStatus()->SetCode(TStatus::DISALLOW_TEMP);
+        response.MutableStatus()->SetReason(
+            "MaxPermissionCount cap exhausted: complete in-flight actions before requesting new ones");
+        response.SetDeadline((TActivationContext::Now() + State->Config.DefaultRetryTime).GetValue());
+    }
+    TVector<const TAction*> sysTabletDeferredActions;
+
+    enum class EActionResult {
+        Ok,
+        Stop,
+        CapHit,
+    };
+
+    auto processAction = [&](const TAction &action, bool allowDefer) -> EActionResult {
         TDuration permissionDuration = State->Config.DefaultPermissionDuration;
         if (request.HasDuration())
             permissionDuration = TDuration::MicroSeconds(request.GetDuration());
@@ -401,10 +470,12 @@ bool TCms::CheckPermissionRequest(const TPermissionRequest &request,
         opts.PartialPermissionAllowed = allowPartial;
         opts.Priority = request.GetPriority();
         opts.RequestId = requestId;
+        opts.CapEnabled = allowDefer && capEnabled;
 
         TErrorInfo error;
 
-        LOG_DEBUG(ctx, NKikimrServices::CMS, "Checking action: %s", action.ShortDebugString().data());
+        YDB_LOG_DEBUG_CTX(ctx, "Checking action",
+            {"action", action.ShortDebugString()});
 
         bool prepared = !request.GetEvictVDisks();
         if (!prepared) {
@@ -412,7 +483,7 @@ bool TCms::CheckPermissionRequest(const TPermissionRequest &request,
         }
 
         if (prepared && CheckAction(action, opts, error, ctx)) {
-            LOG_DEBUG(ctx, NKikimrServices::CMS, "Result: ALLOW");
+            YDB_LOG_DEBUG_CTX(ctx, "Result: ALLOW");
 
             auto *permission = response.AddPermissions();
             permission->MutableAction()->CopyFrom(action);
@@ -421,37 +492,102 @@ bool TCms::CheckPermissionRequest(const TPermissionRequest &request,
             AddPermissionExtensions(action, *permission);
 
             ClusterInfo->AddTempLocks(action, request.GetPriority(), requestId, &ctx);
-        } else {
-            LOG_DEBUG(ctx, NKikimrServices::CMS, "Result: %s (reason: %s)",
-                      ToString(error.Code).data(), error.Reason.GetMessage().data());
 
-            if (CodesRate[response.GetStatus().GetCode()] > CodesRate[error.Code]) {
-                response.MutableStatus()->SetCode(error.Code);
-                response.MutableStatus()->SetReason(error.Reason.GetMessage());
-                if (error.Code == TStatus::DISALLOW_TEMP
-                    || error.Code == TStatus::ERROR_TEMP)
-                    response.SetDeadline(error.Deadline.GetValue());
+            if (capEnabled && static_cast<ui32>(response.PermissionsSize()) >= maxPermissions) {
+                YDB_LOG_DEBUG_CTX(ctx, "MaxPermissionCount cap reached, deferring remaining actions",
+                    {"maxPermissions", maxPermissions});
+                return EActionResult::CapHit;
             }
-
-            if (schedule) {
-                auto *scheduledAction = scheduled.AddActions();
-                scheduledAction->CopyFrom(action);
-
-                // Limit stored issues to avoid overloading the local database
-                if (storedIssues < MAX_ISSUES_TO_STORE) {
-                    *scheduledAction->MutableIssue() = ConvertIssue(error.Reason);
-                    ++storedIssues;
-                } else {
-                    scheduledAction->ClearIssue();
-                }
-            }
-
-            if (!allowPartial)
-                break;
+            return EActionResult::Ok;
         }
+
+        if (allowDefer && error.Code == TStatus::DISALLOW_TEMP_SYS_TABLET) {
+            YDB_LOG_DEBUG_CTX(ctx, "Result: DISALLOW_TEMP_SYS_TABLET",
+                {"deferringAction", action.ShortDebugString().data()});
+            sysTabletDeferredActions.push_back(&action);
+            return EActionResult::Ok;
+        }
+
+        YDB_LOG_DEBUG_CTX(ctx, "Result",
+            {"error", ToString(error.Code)},
+            {"reason", error.Reason.GetMessage()});
+
+        if (CodesRate[response.GetStatus().GetCode()] > CodesRate[error.Code]) {
+            response.MutableStatus()->SetCode(error.Code);
+            response.MutableStatus()->SetReason(error.Reason.GetMessage());
+            if (error.Code == TStatus::DISALLOW_TEMP
+                || error.Code == TStatus::ERROR_TEMP)
+                response.SetDeadline(error.Deadline.GetValue());
+        }
+
+        if (schedule) {
+            auto *scheduledAction = scheduled.AddActions();
+            scheduledAction->CopyFrom(action);
+
+            // Limit stored issues to avoid overloading the local database
+            if (storedIssues < MAX_ISSUES_TO_STORE) {
+                *scheduledAction->MutableIssue() = ConvertIssue(error.Reason);
+                ++storedIssues;
+            } else {
+                scheduledAction->ClearIssue();
+            }
+        }
+
+        return allowPartial ? EActionResult::Ok : EActionResult::Stop;
+    };
+
+    for (const auto &action : request.GetActions()) {
+        if (capHit) {
+            break;
+        }
+
+        const EActionResult result = processAction(action, /* allowDefer = */ true);
+        if (result == EActionResult::Stop) {
+            break;
+        }
+        if (result == EActionResult::CapHit) {
+            capHit = true;
+        }
+
         ++processedActions;
     }
+
+    while (capEnabled && !capHit && !sysTabletDeferredActions.empty()) {
+        const TAction *deferredAction = sysTabletDeferredActions.back();
+        sysTabletDeferredActions.pop_back();
+        const EActionResult result = processAction(*deferredAction, /* allowDefer = */ false);
+        if (result == EActionResult::Stop) {
+            break;
+        }
+        if (result == EActionResult::CapHit) {
+            capHit = true;
+        }
+    }
+
     ClusterInfo->RollbackLocks(point);
+
+    auto scheduleTail = [&](const TAction &action) {
+        auto* scheduledAction = scheduled.MutableActions()->Add();
+        scheduledAction->CopyFrom(action);
+        scheduledAction->ClearIssue();
+    };
+
+    if (capHit && schedule && processedActions < static_cast<size_t>(request.ActionsSize())) {
+        const auto& allActions = request.GetActions();
+        auto* mutableActions = scheduled.MutableActions();
+        mutableActions->Reserve(mutableActions->size() + (allActions.size() - processedActions));
+        std::for_each(allActions.begin() + processedActions, allActions.end(), scheduleTail);
+        processedActions = allActions.size();
+    }
+
+    if (schedule && !sysTabletDeferredActions.empty()) {
+        auto* mutableActions = scheduled.MutableActions();
+        mutableActions->Reserve(mutableActions->size() + sysTabletDeferredActions.size());
+        std::for_each(sysTabletDeferredActions.begin(), sysTabletDeferredActions.end(),
+            [&scheduleTail](const TAction *deferredAction) {
+                scheduleTail(*deferredAction);
+            });
+    }
 
     // Handle partial permission and reject cases. Partial permission requires
     // removal of rejected action status. Reject means we have to clear all
@@ -586,7 +722,7 @@ bool TCms::CheckEvictVDisks(const TAction &action, TErrorInfo &error) const {
         return false;
     }
 
-    if (State->Config.SentinelConfig.EvictVDisksStatus.Empty()) {
+    if (State->Config.SentinelConfig.EvictVDisksStatus == EEvictVDisksStatus::Disabled) {
         error.Code = TStatus::ERROR;
         error.Reason = "Evict vdisks is disabled in Sentinel (self heal)";
         return false;
@@ -604,7 +740,24 @@ bool TCms::CheckEvictVDisks(const TAction &action, TErrorInfo &error) const {
     }
 
     for (const auto node : ClusterInfo->HostNodes(action.GetHost())) {
-        if (!node->VDisks.empty()) {
+        if (!node->HasCompleteVDiskState()) {
+            error.Code = TStatus::DISALLOW_TEMP;
+            error.Reason = TStringBuilder() << "Waiting for VDisk status from host " << action.GetHost() << " to confirm donor release";
+            return false;
+        }
+        if (!node->DonorVDisks.empty()) {
+            error.Code = TStatus::DISALLOW_TEMP;
+            error.Reason = TStringBuilder() << "Donor VDisks release from host " << action.GetHost() << " has not yet been completed";
+            return false;
+        }
+        for (const auto &vdiskId : node->VDisks) {
+            if (State->Config.HostDrainAllowStaticToRemain
+                    && ClusterInfo->GetSupportsStaticGroupDonorReporting()
+                    && TClusterInfo::IsStaticGroupVDisk(vdiskId))
+            {
+                continue;
+            }
+
             error.Code = TStatus::DISALLOW_TEMP;
             error.Reason = TStringBuilder() << "VDisks eviction from host " << action.GetHost() << " has not yet been completed";
             return false;
@@ -743,7 +896,8 @@ bool TCms::TryToLockStateStorageReplica(const TAction& action,
         return false;
     }
 
-    if (!ClusterInfo->IsStateStorageReplicaNode(node.NodeId)) {
+    const auto* replicaRings = ClusterInfo->FindStateStorageReplicaRings(node.NodeId);
+    if (!replicaRings) {
         return true;
     }
 
@@ -754,22 +908,47 @@ bool TCms::TryToLockStateStorageReplica(const TAction& action,
         return false;
     }
 
-    const ui32 ringGroupId = node.PileId.GetOrElse(0);
-    Y_ABORT_UNLESS(ringGroupId < ClusterInfo->StateStorageInfo->RingGroups.size());
+    const auto now = AppData(ctx)->TimeProvider->Now();
+    const TDuration duration = TDuration::MicroSeconds(action.GetDuration()) + opts.PermissionDuration;
+    for (const auto& [ringGroupId, ringId] : *replicaRings) {
+        if (ClusterInfo->StateStorageInfo->RingGroups[ringGroupId].WriteOnly) {
+            continue;
+        }
+        if (!CheckStateStorageRingGroup(ringGroupId, ringId, opts, now, duration, defaultDeadline, error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool TCms::CheckStateStorageRingGroup(ui32 ringGroupId,
+    ui32 currentRing,
+    const TActionOptions& opts,
+    TInstant now,
+    TDuration duration,
+    TInstant defaultDeadline,
+    TErrorInfo& error) const
+{
     const ui32 nToSelect = ClusterInfo->StateStorageInfo->RingGroups[ringGroupId].NToSelect;
-    const ui32 currentRing = ClusterInfo->GetRingId(node.NodeId);
     ui8 currentRingState = TStateStorageRingInfo::Unknown;
     bool hasRestartRingsByThisRequest = false;
     ui32 restartRings = 0;
     ui32 lockedRings = 0;
     ui32 disabledRings = 0;
-    auto now = AppData(ctx)->TimeProvider->Now();
-    TDuration duration = TDuration::MicroSeconds(action.GetDuration()) + opts.PermissionDuration;
+    const TStateStorageRingInfo* currentRingInfo = nullptr;
+    TUnavailableStateStorageRings unavailableRings;
     for (auto ringInfo : ClusterInfo->StateStorageRings[ringGroupId]) {
-        auto state = ringInfo->CountState(now, State->Config.DefaultRetryTime, duration, opts.RequestId);
-        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::CMS, "Ring: " << ringInfo->RingId
-                                                                 << "; State: " << TStateStorageRingInfo::RingStateToString(state));
-        
+        auto state = ringInfo->CountState(now, State->Config.DefaultRetryTime, duration, opts.RequestId,
+                                          State->Config.StateStorageRestartCooldown);
+        YDB_LOG_DEBUG("Dump ring",
+            {"ring", ringInfo->RingId},
+            {"state", TStateStorageRingInfo::RingStateToString(state)});
+
+        // Preserve request ownership in diagnostics before normalizing the state for counting.
+        if (state != TStateStorageRingInfo::Ok) {
+            unavailableRings.emplace_back(ringInfo.Get(), state);
+        }
+
         if (state == TStateStorageRingInfo::RestartByThisRequest) {
             hasRestartRingsByThisRequest = true;
             state = TStateStorageRingInfo::Restart;
@@ -780,6 +959,7 @@ bool TCms::TryToLockStateStorageReplica(const TAction& action,
                 return true;
             }
             currentRingState = state;
+            currentRingInfo = ringInfo.Get();
             continue;
         }
         switch (state) {
@@ -817,9 +997,10 @@ bool TCms::TryToLockStateStorageReplica(const TAction& action,
                     TStringBuilder() << "Too many unavailable state storage rings"
                     << ". Restarting rings: "
                     << (currentRingState == TStateStorageRingInfo::Restart ? restartRings : restartRings - 1)
-                    << ". Temporary (for a 2 minutes) locked rings: "
+                    << ". Temporarily locked rings (restart cooldown: " << State->Config.StateStorageRestartCooldown << "): "
                     << (currentRingState == TStateStorageRingInfo::Locked ? lockedRings + 1 : lockedRings)
-                    << ". Maximum allowed number of unavailable rings for this mode: " << maxAvailabilityLimit,
+                    << ". Maximum allowed number of unavailable rings for this mode: " << maxAvailabilityLimit
+                    << DescribeStateStorageRings(ringGroupId, *currentRingInfo, unavailableRings),
                     TReason::EType::TooManyUnavailableStateStorageRings
                 );
                 error.Deadline = defaultDeadline;
@@ -833,10 +1014,11 @@ bool TCms::TryToLockStateStorageReplica(const TAction& action,
                     TStringBuilder() << "Too many unavailable state storage rings"
                     << ". Restarting rings: "
                     << (currentRingState == TStateStorageRingInfo::Restart ? restartRings : restartRings - 1)
-                    << ". Temporary (for a 2 minutes) locked rings: "
+                    << ". Temporarily locked rings (restart cooldown: " << State->Config.StateStorageRestartCooldown << "): "
                     << (currentRingState == TStateStorageRingInfo::Locked ? lockedRings + 1 : lockedRings)
                     << ". Disabled rings: " << disabledRings
-                    << ". Maximum allowed number of unavailable rings for this mode: " << keepAvailableLimit,
+                    << ". Maximum allowed number of unavailable rings for this mode: " << keepAvailableLimit
+                    << DescribeStateStorageRings(ringGroupId, *currentRingInfo, unavailableRings),
                     TReason::EType::TooManyUnavailableStateStorageRings
                 );
                 error.Deadline = defaultDeadline;
@@ -850,7 +1032,7 @@ bool TCms::TryToLockStateStorageReplica(const TAction& action,
             if (maxAvailabilityOk) {
                 break;
             }
-            
+
             if (!hasRestartRingsByThisRequest) {
                 limit = keepAvailableLimit;
                 if (keepAvailableOk) {
@@ -863,9 +1045,10 @@ bool TCms::TryToLockStateStorageReplica(const TAction& action,
                 TStringBuilder() << "Too many unavailable state storage rings"
                 << ". Restarting rings: "
                 << (currentRingState == TStateStorageRingInfo::Restart ? restartRings : restartRings - 1)
-                << ". Temporary (for a 2 minutes) locked rings: "
+                << ". Temporarily locked rings (restart cooldown: " << State->Config.StateStorageRestartCooldown << "): "
                 << (currentRingState == TStateStorageRingInfo::Locked ? lockedRings + 1 : lockedRings)
-                << ". Maximum allowed number of unavailable rings for this mode: " << limit,
+                << ". Maximum allowed number of unavailable rings for this mode: " << limit
+                << DescribeStateStorageRings(ringGroupId, *currentRingInfo, unavailableRings),
                 TReason::EType::TooManyUnavailableStateStorageRings
             );
             error.Deadline = defaultDeadline;
@@ -891,7 +1074,12 @@ bool TCms::CheckSysTabletsNode(const TActionOptions &opts,
         return true;
     }
 
-    for (auto &tabletType : ClusterInfo->NodeToTabletTypes[node.NodeId]) {
+    auto it = ClusterInfo->NodeToTabletTypes.find(node.NodeId);
+    if (it == ClusterInfo->NodeToTabletTypes.end()) {
+        return true;
+    }
+
+    for (const auto &tabletType : it->second) {
         TNodeLockContext lockCtx(opts.Priority, opts.RequestId, opts.AvailabilityMode);
         if (!ClusterInfo->SysNodesCheckers[node.PileId.GetOrElse(0)][tabletType]->TryToLockNode(node.NodeId, lockCtx, error.Reason)) {
             error.Code = TStatus::DISALLOW_TEMP;
@@ -901,6 +1089,20 @@ bool TCms::CheckSysTabletsNode(const TActionOptions &opts,
     }
 
     return true;
+}
+
+void TCms::SortActionsBySysTabletPriority(
+    TPermissionRequest &request) const
+{
+    auto *actions = request.MutableActions();
+    auto pivot = std::partition(actions->begin(), actions->end(),
+        [this](const TAction &action) {
+            return !ClusterInfo->HostHasSysTablet(action.GetHost());
+        });
+    std::partition(pivot, actions->end(),
+        [this](const TAction &action) {
+            return !ClusterInfo->HostHasRunningSystemTablet(action.GetHost());
+        });
 }
 
 bool TCms::TryToLockNode(const TAction& action,
@@ -924,6 +1126,16 @@ bool TCms::TryToLockNode(const TAction& action,
     {
         error.Code = TStatus::DISALLOW_TEMP;
         error.Deadline = TActivationContext::Now() + State->Config.DefaultRetryTime;
+        return false;
+    }
+
+    if (opts.CapEnabled
+        && ClusterInfo->NodeHasRunningSystemTablet(node.NodeId))
+    {
+        error.Code = TStatus::DISALLOW_TEMP_SYS_TABLET;
+        error.Reason = TReason(
+            TStringBuilder() << "Node " << node.NodeId
+                << " has a running system tablet");
         return false;
     }
 
@@ -1114,11 +1326,11 @@ void TCms::AcceptPermissions(TPermissionResponse &resp, const TString &requestId
         auto &permission = *resp.MutablePermissions(i);
         permission.SetId(owner + "-p-" + ToString(State->NextPermissionId++));
         State->Permissions.emplace(permission.GetId(), TPermissionInfo(permission, requestId, owner, priority));
-        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::CMS, "Accepting permission"
-            << ": id# " << permission.GetId()
-            << ", requestId# " << requestId
-            << ", owner# " << owner
-            << ", priority# " << priority);
+        YDB_LOG_DEBUG("Accepting permission",
+            {"permissionId", permission.GetId()},
+            {"requestId", requestId},
+            {"owner", owner},
+            {"priority", priority});
         ClusterInfo->AddLocks(permission, requestId, owner, priority, &ctx);
 
         if (!check) {
@@ -1146,7 +1358,8 @@ void TCms::ScheduleCleanup(TInstant time, const TActorContext &ctx)
         && ScheduledCleanups.top() <= (time + TDuration::Seconds(1)))
         return;
 
-    LOG_DEBUG_S(ctx, NKikimrServices::CMS, "Schedule cleanup at " << time);
+    YDB_LOG_DEBUG_CTX(ctx, "Schedule cleanup",
+        {"time", time});
 
     ScheduledCleanups.push(time);
     ctx.Schedule(time - now, new TEvPrivate::TEvCleanupExpired);
@@ -1230,34 +1443,47 @@ void TCms::DoPermissionsCleanup(const TActorContext &ctx)
 
 void TCms::CleanupWalleTasks(const TActorContext &ctx)
 {
-    LOG_DEBUG_S(ctx, NKikimrServices::CMS, "Running CleanupWalleTasks");
+    YDB_LOG_DEBUG_CTX(ctx, "Running CleanupWalleTasks");
 
     // Wall-E tasks are updated separately from its request and
     // permissions which means we might have some Wall-E requests
     // not attached to Wall-E tasks and Wall-E tasks with no
     // request and permissions. Cleanup the mess here.
+
+    TVector<TString> permissionsToRemove;
+    THashSet<TString> requestsWithPermissions;
+    for (const auto &entry : State->Permissions) {
+        const auto &permission = entry.second;
+        if (permission.Owner == WALLE_CMS_USER
+            && !State->WalleRequests.contains(permission.RequestId))
+        {
+            permissionsToRemove.push_back(permission.PermissionId);
+            requestsWithPermissions.insert(permission.RequestId);
+        }
+    }
+
     TVector<TString> requestsToRemove;
     for (const auto &entry : State->ScheduledRequests) {
         const auto &request = entry.second;
         if (request.Owner == WALLE_CMS_USER
             && !State->WalleRequests.contains(request.RequestId))
+        {
+            if (request.Request.GetEvictVDisks() && requestsWithPermissions.contains(request.RequestId)) {
+                // TTxRemovePermissions also removes this eviction request and its host markers.
+                continue;
+            }
+
             requestsToRemove.push_back(request.RequestId);
+        }
+    }
+
+    if (!permissionsToRemove.empty()) {
+        Execute(CreateTxRemovePermissions(permissionsToRemove, nullptr, nullptr), ctx);
     }
 
     for (const auto &requestId : requestsToRemove) {
         Execute(CreateTxRemoveRequest(requestId, nullptr, nullptr), ctx);
     }
-
-    TVector<TString> permissionsToRemove;
-    for (const auto &entry : State->Permissions) {
-        const auto &permission = entry.second;
-        if (permission.Owner == WALLE_CMS_USER
-            && !State->WalleRequests.contains(permission.RequestId))
-            permissionsToRemove.push_back(permission.PermissionId);
-    }
-
-    if (!permissionsToRemove.empty())
-        Execute(CreateTxRemovePermissions(permissionsToRemove, nullptr, nullptr), ctx);
 
     RemoveEmptyTasks(ctx);
 
@@ -1274,7 +1500,8 @@ TVector<TString> TCms::FindEmptyTasks(const THashMap<TString, TTaskInfo> &tasks,
     for (const auto &entry : tasks) {
         const auto &task = entry.second;
         if (!State->ScheduledRequests.contains(task.RequestId) && task.Permissions.empty()) {
-            LOG_DEBUG(ctx, NKikimrServices::CMS, "Found empty task %s", task.TaskId.data());
+            YDB_LOG_DEBUG_CTX(ctx, "Found empty task",
+                {"taskId", task.TaskId});
             tasksToRemove.push_back(task.TaskId);
         }
     }
@@ -1292,7 +1519,7 @@ void TCms::RemoveEmptyTasks(const TActorContext &ctx)
 
 void TCms::Cleanup(const TActorContext &ctx)
 {
-    LOG_DEBUG(ctx, NKikimrServices::CMS, "TCms::Cleanup");
+    YDB_LOG_DEBUG_CTX(ctx, "TCms::Cleanup");
 
     NConsole::UnsubscribeViaConfigDispatcher(ctx, ctx.SelfID);
 
@@ -1370,8 +1597,8 @@ void TCms::GetPermission(TEvCms::TEvManagePermissionRequest::TPtr &ev, bool all,
     const auto &rec = ev->Get()->Record;
     const TString &user = rec.GetUser();
 
-    LOG_INFO(ctx, NKikimrServices::CMS, "Get %s permissions for %s",
-              all ? "all" : "selected", user.data());
+    YDB_LOG_INFO_CTX(ctx, TStringBuilder() << "Get " << (all ? "all" : "selected") << " permissions",
+        {"user", user});
 
     resp->Record.MutableStatus()->SetCode(TStatus::OK);
     if (all) {
@@ -1402,8 +1629,9 @@ void TCms::GetPermission(TEvCms::TEvManagePermissionRequest::TPtr &ev, bool all,
         }
     }
 
-    LOG_DEBUG(ctx, NKikimrServices::CMS, "Resulting status: %s %s",
-              TStatus::ECode_Name(resp->Record.GetStatus().GetCode()).data(), resp->Record.GetStatus().GetReason().data());
+    YDB_LOG_DEBUG_CTX(ctx, "Resulting status",
+        {"status", TStatus::ECode_Name(resp->Record.GetStatus().GetCode())},
+        {"reason", resp->Record.GetStatus().GetReason()});
 
     Reply(ev, std::move(resp), ctx);
 }
@@ -1414,8 +1642,10 @@ void TCms::RemovePermission(TEvCms::TEvManagePermissionRequest::TPtr &ev, bool d
     const auto &rec = ev->Get()->Record;
     const TString &user = rec.GetUser();
 
-    LOG_INFO(ctx, NKikimrServices::CMS, "User %s %s permissions %s",
-              user.data(), done ? "is done with" : "rejected", ToString(rec.GetPermissions()).data());
+    YDB_LOG_INFO_CTX(ctx, "User permissions are removed",
+        {"user", user},
+        {"outcome", done ? "done" : "rejected"},
+        {"permissions", ToString(rec.GetPermissions())});
 
     TVector<TString> ids;
     resp->Record.MutableStatus()->SetCode(TStatus::OK);
@@ -1437,8 +1667,9 @@ void TCms::RemovePermission(TEvCms::TEvManagePermissionRequest::TPtr &ev, bool d
         ids.push_back(id);
     }
 
-    LOG_DEBUG(ctx, NKikimrServices::CMS, "Resulting status: %s %s",
-              TStatus::ECode_Name(resp->Record.GetStatus().GetCode()).data(), resp->Record.GetStatus().GetReason().data());
+    YDB_LOG_DEBUG_CTX(ctx, "Resulting status",
+        {"status", TStatus::ECode_Name(resp->Record.GetStatus().GetCode())},
+        {"reason", resp->Record.GetStatus().GetReason()});
 
     if (!rec.GetDryRun() && resp->Record.GetStatus().GetCode() == TStatus::OK) {
         auto handle = new IEventHandle(ev->Sender, SelfId(), resp.Release(), 0, ev->Cookie);
@@ -1454,8 +1685,8 @@ void TCms::GetRequest(TEvCms::TEvManageRequestRequest::TPtr &ev, bool all, const
     const auto &rec = ev->Get()->Record;
     const TString &user = rec.GetUser();
 
-    LOG_INFO(ctx, NKikimrServices::CMS, "Get %s requests for %s",
-              all ? "all" : "selected", user.data());
+    YDB_LOG_INFO_CTX(ctx, TStringBuilder() << "Get " << (all ? "all" : "selected") << " requests",
+        {"user", user});
 
     resp->Record.MutableStatus()->SetCode(TStatus::OK);
     if (all) {
@@ -1480,8 +1711,9 @@ void TCms::GetRequest(TEvCms::TEvManageRequestRequest::TPtr &ev, bool all, const
         }
     }
 
-    LOG_DEBUG(ctx, NKikimrServices::CMS, "Resulting status: %s %s",
-              TStatus::ECode_Name(resp->Record.GetStatus().GetCode()).data(), resp->Record.GetStatus().GetReason().data());
+    YDB_LOG_DEBUG_CTX(ctx, "Resulting status",
+        {"status", TStatus::ECode_Name(resp->Record.GetStatus().GetCode())},
+        {"reason", resp->Record.GetStatus().GetReason()});
 
     Reply(ev, std::move(resp), ctx);
 }
@@ -1493,7 +1725,9 @@ void TCms::RemoveRequest(TEvCms::TEvManageRequestRequest::TPtr &ev, const TActor
     const TString &user = rec.GetUser();
     const TString &id = rec.GetRequestId();
 
-    LOG_INFO(ctx, NKikimrServices::CMS, "User %s removes request %s", user.data(), id.data());
+    YDB_LOG_INFO_CTX(ctx, "User removes request",
+        {"user", user},
+        {"requestId", id});
 
     resp->Record.MutableStatus()->SetCode(TStatus::OK);
     auto it = State->ScheduledRequests.find(id);
@@ -1515,8 +1749,9 @@ void TCms::RemoveRequest(TEvCms::TEvManageRequestRequest::TPtr &ev, const TActor
         }
     }
 
-    LOG_DEBUG(ctx, NKikimrServices::CMS, "Resulting status: %s %s",
-              TStatus::ECode_Name(resp->Record.GetStatus().GetCode()).data(), resp->Record.GetStatus().GetReason().data());
+    YDB_LOG_DEBUG_CTX(ctx, "Resulting status",
+        {"status", TStatus::ECode_Name(resp->Record.GetStatus().GetCode())},
+        {"reason", resp->Record.GetStatus().GetReason()});
 
     if (!rec.GetDryRun() && resp->Record.GetStatus().GetCode() == TStatus::OK) {
         auto handle = new IEventHandle(ev->Sender, SelfId(), resp.Release(), 0, ev->Cookie);
@@ -1573,8 +1808,8 @@ void TCms::ManuallyApproveRequest(TEvCms::TEvManageRequestRequest::TPtr &ev, con
             switch (ev->GetTypeRewrite()) {
                 hFunc(TEvCms::TEvPermissionResponse, Handle);
                 default:
-                    LOG_ERROR_S(*TlsActivationContext, NKikimrServices::CMS,
-                                "Unexpected event type: " << ev->GetTypeName());
+                    YDB_LOG_ERROR("Unexpected event",
+                        {"type", ev->GetTypeName()});
                     break;
             }
         }
@@ -1638,8 +1873,8 @@ void TCms::GetNotifications(TEvCms::TEvManageNotificationRequest::TPtr &ev, bool
     const auto &rec = ev->Get()->Record;
     const TString &user = rec.GetUser();
 
-    LOG_INFO(ctx, NKikimrServices::CMS, "Get %s notifications for %s",
-              all ? "all" : "selected", user.data());
+    YDB_LOG_INFO_CTX(ctx, TStringBuilder() << "Get " << (all ? "all" : "selected") << " notifications",
+        {"user", user});
 
     resp->Record.MutableStatus()->SetCode(TStatus::OK);
     if (all) {
@@ -1664,8 +1899,9 @@ void TCms::GetNotifications(TEvCms::TEvManageNotificationRequest::TPtr &ev, bool
         }
     }
 
-    LOG_DEBUG(ctx, NKikimrServices::CMS, "Resulting status: %s %s",
-              ToString(resp->Record.GetStatus().GetCode()).data(), resp->Record.GetStatus().GetReason().data());
+    YDB_LOG_DEBUG_CTX(ctx, "Resulting status",
+        {"status", ToString(resp->Record.GetStatus().GetCode())},
+        {"reason", resp->Record.GetStatus().GetReason()});
 
     Reply(ev, std::move(resp), ctx);
 }
@@ -1807,9 +2043,9 @@ void TCms::PersistNodeTenants(TTransactionContext& txc, const TActorContext& ctx
         auto row = db.Table<Schema::NodeTenant>().Key(nodeId);
         row.Update(NIceDb::TUpdate<Schema::NodeTenant::Tenant>(tenant));
 
-        LOG_TRACE(ctx, NKikimrServices::CMS,
-                  "Persist node %" PRIu32 " tenant '%s'",
-                  nodeId, tenant.data());
+        YDB_LOG_TRACE_CTX(ctx, "Persist tenant node",
+            {"nodeId", nodeId},
+            {"tenant", tenant});
     }
 }
 
@@ -1904,6 +2140,9 @@ void TCms::ProcessRequest(TAutoPtr<IEventHandle> &ev)
         HFuncTraced(TEvCms::TEvResetMarkerRequest, Handle);
         HFuncTraced(TEvCms::TEvSetMarkerRequest, Handle);
         HFuncTraced(TEvCms::TEvGetClusterInfoRequest, Handle);
+        HFuncTraced(TEvCms::TEvDDiskInfoGetRequest, Handle);
+        HFuncTraced(TEvCms::TEvDDiskTabletListRequest, Handle);
+        HFuncTraced(TEvCms::TEvDDiskDiskListRequest, Handle);
 
     default:
         Y_ABORT("Unexpected request type");
@@ -1912,7 +2151,10 @@ void TCms::ProcessRequest(TAutoPtr<IEventHandle> &ev)
 
 void TCms::OnBSCPipeDestroyed(const TActorContext &ctx)
 {
-    LOG_WARN(ctx, NKikimrServices::CMS, "BS Controller connection error");
+    YDB_LOG_WARN_CTX(ctx, "BS Controller connection error");
+
+    DDiskInfoRequestsInFlight = 0;
+    DDiskInfoRequestQueue = {};
 
     if (State->BSControllerPipe) {
         NTabletPipe::CloseClient(ctx, State->BSControllerPipe);
@@ -1921,6 +2163,714 @@ void TCms::OnBSCPipeDestroyed(const TActorContext &ctx)
 
     if (State->Sentinel)
         ctx.Send(State->Sentinel, new TEvSentinel::TEvBSCPipeDisconnected);
+
+    // Recreate the pipe here as well as on CMS activation. Otherwise a transient
+    // BSC restart leaves DDisk synchronization without a pipe forever. The
+    // ListTablets request sent from here is buffered by the pipe client until
+    // the connection is (re-)established, so we must not send it again from
+    // Handle(TEvClientConnected) once the pipe actually connects.
+    StartDDiskSync(ctx);
+}
+
+void TCms::StartDDiskSync(const TActorContext& ctx) {
+    if (!State->BSControllerPipe) {
+        NTabletPipe::TClientConfig config;
+        config.RetryPolicy = NTabletPipe::TClientRetryPolicy::WithRetries();
+        State->BSControllerPipe = Register(NTabletPipe::CreateClient(SelfId(), MakeBSControllerID(), config));
+    }
+
+    auto request = MakeHolder<TEvBlobStorage::TEvControllerDDiskInfoListTablets>();
+    NTabletPipe::SendData(ctx, State->BSControllerPipe, request.Release());
+}
+
+void TCms::Handle(TEvPrivate::TEvPersistDDiskInfo::TPtr& ev, const TActorContext& ctx) {
+    Execute(CreateTxPersistDDiskInfo(ev), ctx);
+}
+
+void TCms::QueueDDiskInfoRequest(ui64 tabletId, ui64 knownRevision, const TActorContext& ctx) {
+    auto request = MakeHolder<TEvBlobStorage::TEvControllerDDiskInfoGetTablet>();
+    request->Record.SetTabletId(tabletId);
+    request->Record.SetKnownRevision(knownRevision);
+    DDiskInfoRequestQueue.push(std::move(request));
+    SendQueuedDDiskInfoRequests(ctx);
+}
+
+void TCms::SendQueuedDDiskInfoRequests(const TActorContext& ctx) {
+    if (!State->BSControllerPipe) {
+        return;
+    }
+
+    while (DDiskInfoRequestsInFlight < MaxDDiskInfoRequestsInFlight && !DDiskInfoRequestQueue.empty()) {
+        auto request = std::move(DDiskInfoRequestQueue.front());
+        DDiskInfoRequestQueue.pop();
+        NTabletPipe::SendData(ctx, State->BSControllerPipe, request.Release());
+        ++DDiskInfoRequestsInFlight;
+    }
+}
+
+void TCms::Handle(TEvCms::TEvDDiskInfoListRequest::TPtr& ev, const TActorContext& ctx) {
+    auto response = MakeHolder<TEvCms::TEvDDiskInfoListResponse>();
+    response->Record.SetStatus(NKikimrProto::OK);
+    for (const auto& [tabletId, info] : State->DDiskInfo) {
+        auto* tablet = response->Record.AddTablets();
+        tablet->SetTabletId(tabletId);
+        tablet->SetRevision(info.Revision);
+        tablet->SetLastChangedAt(info.LastChangedAt.MicroSeconds());
+    }
+    ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
+}
+
+namespace {
+
+using TDDiskSample = NKikimrWhiteboard::TDDiskStateInfo;
+using TDDiskComponentStatus = TDDiskSample::EComponentStatus;
+using TDDiskTabletLayout = NKikimrBlobStorage::TEvControllerDDiskInfoGetTabletResult;
+
+auto DDiskKey(const NKikimrBlobStorage::NDDisk::TDDiskId& id) {
+    return std::tuple(id.GetNodeId(), id.GetPDiskId(), id.GetDDiskSlotId());
+}
+
+void FillDDiskMetadata(auto& disk, const TClusterInfo& cluster, const NKikimrBlobStorage::NDDisk::TDDiskId& id) {
+    const auto [nodeId, pdiskId, slotId] = DDiskKey(id);
+    const auto poolName = cluster.GetDDiskPoolName(nodeId, pdiskId, slotId);
+    if (!poolName.empty()) {
+        disk.SetStoragePoolName(poolName);
+    }
+    disk.SetPersistentBufferId(MakeBlobStoragePersistentBufferId(nodeId, pdiskId, slotId).ToString());
+}
+
+struct TResolvedPDiskState {
+    std::optional<EPDiskState> RawState = std::nullopt;
+    const char* NodeFailure = nullptr;
+
+    bool IsAvailable() const {
+        return !NodeFailure && (!RawState || IsPDiskStateUp(*RawState));
+    }
+
+    TString GetName() const {
+        if (RawState) {
+            return NKikimrBlobStorage::TPDiskState::E_Name(*RawState);
+        }
+        return NodeFailure ? NodeFailure : "Unknown";
+    }
+};
+
+TResolvedPDiskState ResolvePDiskState(const TClusterInfo& cluster, const NKikimrBlobStorage::NDDisk::TDDiskId& id) {
+    const auto pdisk = cluster.AllPDisks().FindPtr(TPDiskID(id.GetNodeId(), id.GetPDiskId()));
+    if (!pdisk) {
+        return {};
+    }
+    // A disconnected node can retain a stale PDisk report until it reconnects.
+    if (const auto node = cluster.AllNodes().FindPtr(id.GetNodeId())) {
+        switch ((*node)->State) {
+            case NKikimrCms::DOWN:
+                return {.NodeFailure = "NodeDown"};
+            case NKikimrCms::RESTART:
+                return {.NodeFailure = "NodeRestarting"};
+            default:
+                break;
+        }
+    }
+    return {.RawState = (*pdisk)->RawState};
+}
+
+std::optional<TDDiskComponentStatus> GetComponentStatus(const TDDiskSample* sample, bool pdiskAvailable, bool buffer) {
+    if (!pdiskAvailable) {
+        return TDDiskSample::Broken;
+    }
+    if (sample && buffer && sample->HasPersistentBufferStatus()) {
+        return sample->GetPersistentBufferStatus();
+    }
+    if (sample && !buffer && sample->HasDDiskStatus()) {
+        return sample->GetDDiskStatus();
+    }
+    return std::nullopt;
+}
+
+} // anonymous namespace
+
+void TCms::HandleDDiskInfoGet(TEvCms::TEvDDiskInfoGetRequest::TPtr& ev, const TActorContext& ctx) {
+    if (ev->Get()->Record.GetIncludeHealth()) {
+        EnqueueRequest(ev.Release(), ctx);
+    } else {
+        Handle(ev, ctx);
+    }
+}
+
+void TCms::Handle(TEvCms::TEvDDiskInfoGetRequest::TPtr& ev, const TActorContext& ctx) {
+    auto response = MakeHolder<TEvCms::TEvDDiskInfoGetResponse>();
+    const auto it = State->DDiskInfo.find(ev->Get()->Record.GetTabletId());
+    if (it == State->DDiskInfo.end()) {
+        response->Record.SetStatus(NKikimrProto::NOT_FOUND);
+        response->Record.SetTabletId(ev->Get()->Record.GetTabletId());
+        response->Record.SetErrorReason("DDisk snapshot is not available");
+    } else if (!response->Record.ParseFromString(it->second.State)) {
+        response->Record.Clear();
+        response->Record.SetStatus(NKikimrProto::ERROR);
+        response->Record.SetTabletId(ev->Get()->Record.GetTabletId());
+        response->Record.SetErrorReason("failed to parse persisted DDisk snapshot");
+    } else if (ev->Get()->Record.GetIncludeHealth()) {
+        if (!ClusterInfo || ClusterInfo->IsOutdated()) {
+            response->Record.Clear();
+            response->Record.SetStatus(NKikimrProto::NOTREADY);
+            response->Record.SetTabletId(ev->Get()->Record.GetTabletId());
+            response->Record.SetErrorReason("Cannot collect cluster state");
+        } else {
+            THashSet<std::tuple<ui32, ui32, ui32>> slots;
+            auto addSlots = [&](const auto& ids) {
+                for (const auto& id : ids) {
+                    const auto [nodeId, pdiskId, slotId] = DDiskKey(id);
+                    if ((!nodeId && !pdiskId) || !slots.emplace(nodeId, pdiskId, slotId).second) {
+                        continue;
+                    }
+                    auto& disk = *response->Record.AddSlots();
+                    if (const auto* sample = ClusterInfo->FindDDiskState(nodeId, pdiskId, slotId)) {
+                        disk.CopyFrom(*sample);
+                        disk.ClearDDiskPath();
+                    } else {
+                        disk.SetHasWhiteboardData(false);
+                    }
+                    disk.SetNodeId(nodeId);
+                    disk.SetPDiskId(pdiskId);
+                    disk.SetDDiskSlotId(slotId);
+                    FillDDiskMetadata(disk, *ClusterInfo, id);
+                    const auto pdisk = ResolvePDiskState(*ClusterInfo, id);
+                    disk.SetPDiskState(pdisk.GetName());
+                    if (!pdisk.IsAvailable()) {
+                        disk.SetDDiskStatus(TDDiskSample::Broken);
+                        disk.SetPersistentBufferStatus(TDDiskSample::Broken);
+                        disk.SetDDiskStatusReason(disk.GetPDiskState());
+                        disk.SetPersistentBufferStatusReason(disk.GetPDiskState());
+                    }
+                }
+            };
+            for (const auto& group : response->Record.GetGroups()) {
+                addSlots(group.GetDDiskId());
+                addSlots(group.GetPersistentBufferDDiskId());
+            }
+        }
+    }
+    ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
+}
+
+void TCms::Handle(TEvCms::TEvDDiskTabletListRequest::TPtr& ev, const TActorContext& ctx) {
+    // This request is routed through EnqueueRequest (see StateWork's
+    // FFunc(EvDDiskTabletListRequest, EnqueueRequest)), which triggers a
+    // fresh ClusterInfo collection before ProcessRequest() calls this
+    // handler -- consistent with how TEvClusterStateRequest/TEvPermissionRequest
+    // ensure up-to-date PDisk/node state. If collection failed, bail out
+    // instead of reporting availability computed from stale/missing ClusterInfo.
+    if (ClusterInfo->IsOutdated()) {
+        return ReplyWithError<TEvCms::TEvDDiskTabletListResponse>(
+            ev, TStatus::ERROR_TEMP, "Cannot collect cluster state", ctx);
+    }
+
+    const auto& request = ev->Get()->Record;
+    const TString filter = request.GetFilterTabletId();
+    const auto sortBy = request.GetSortBy();
+    const bool sortDescending = request.GetSortDescending();
+    const bool onlyProblems = request.GetOnlyProblems();
+    const bool groupsOnly = request.GetGroupsOnly();
+
+    struct TItem {
+        ui64 TabletId;
+        const TCmsDDiskInfo* Info;
+        ui32 GroupsCount = 0;
+        ui32 UnavailableDDisk = 0;
+        ui32 UnavailablePersistentBuffer = 0;
+        ui32 Degrade = 0;
+        std::optional<double> DiskUsage = std::nullopt;
+    };
+    // ID/time sorting needs snapshot counts only for the returned page.
+    const bool needsCountsBeforePaging = onlyProblems || request.GetGroupByDegrade()
+        || sortBy == NKikimrCms::DDISK_TABLET_SORT_BY_DEGRADE
+        || sortBy == NKikimrCms::DDISK_TABLET_SORT_BY_GROUPS_COUNT
+        || sortBy == NKikimrCms::DDISK_TABLET_SORT_BY_DISK_USAGE
+        || request.GetGroupBy() != NKikimrCms::DDISK_TABLET_GROUP_BY_NONE;
+    auto fillCounts = [&](TItem& item) {
+        TDDiskTabletLayout state;
+        if (state.ParseFromString(item.Info->State)) {
+            item.GroupsCount = state.GroupsSize();
+            bool completeUsage = true;
+            auto countUnavailable = [&](const auto& ids, bool buffer) {
+                ui32 unavailable = 0;
+                for (const auto& id : ids) {
+                    // Empty ids represent unallocated slots.
+                    if (!id.GetNodeId() && !id.GetPDiskId()) {
+                        continue;
+                    }
+                    const auto* sample = ClusterInfo->FindDDiskState(
+                        id.GetNodeId(), id.GetPDiskId(), id.GetDDiskSlotId());
+                    const bool pdiskAvailable = ResolvePDiskState(*ClusterInfo, id).IsAvailable();
+                    const auto status = GetComponentStatus(sample, pdiskAvailable, buffer);
+                    if (status && *status != TDDiskSample::Ready) {
+                        ++unavailable;
+                    }
+                    if (!buffer) {
+                        if (!pdiskAvailable || !sample || !sample->HasDDiskOccupancy()
+                                || !std::isfinite(sample->GetDDiskOccupancy()) || sample->GetDDiskOccupancy() < 0) {
+                            completeUsage = false;
+                        } else {
+                            item.DiskUsage = Max(item.DiskUsage.value_or(0), sample->GetDDiskOccupancy());
+                        }
+                    }
+                }
+                return unavailable;
+            };
+            for (const auto& group : state.GetGroups()) {
+                const auto disks = countUnavailable(group.GetDDiskId(), false);
+                const auto buffers = countUnavailable(group.GetPersistentBufferDDiskId(), true);
+                item.UnavailableDDisk += disks;
+                item.UnavailablePersistentBuffer += buffers;
+                item.Degrade = Max(item.Degrade, Max(disks, buffers));
+            }
+            if (!completeUsage) {
+                item.DiskUsage.reset();
+            }
+        }
+    };
+    // Zero is the unknown bucket; known bucket keys are shifted by one.
+    TMap<ui32, ui32, std::greater<ui32>> groupCounts;
+    auto groupName = [](ui32 key) -> TString {
+        return key ? ToString(key - 1) : TString("unknown");
+    };
+    TVector<TItem> items;
+    if (!groupsOnly) {
+        items.reserve(State->DDiskInfo.size());
+    }
+    ui32 foundCount = 0;
+    for (const auto& [tabletId, info] : State->DDiskInfo) {
+        if (!filter.empty() && !ToString(tabletId).Contains(filter)) {
+            continue;
+        }
+        TItem item{tabletId, &info};
+        if (needsCountsBeforePaging) {
+            fillCounts(item);
+        }
+        if (onlyProblems && !item.Degrade) {
+            continue;
+        }
+        if (request.GetGroupBy() != NKikimrCms::DDISK_TABLET_GROUP_BY_NONE) {
+            ui32 groupKey = 0;
+            if (request.GetGroupBy() == NKikimrCms::DDISK_TABLET_GROUP_BY_DEGRADE) {
+                groupKey = item.Degrade + 1;
+            } else if (item.DiskUsage) {
+                groupKey = static_cast<ui32>(Min(*item.DiskUsage, 1.0) * 10) * 10 + 1;
+            }
+            ++groupCounts[groupKey];
+            if (request.HasFilterGroup() && request.GetFilterGroup() != groupName(groupKey)) {
+                continue;
+            }
+        }
+        ++foundCount;
+        if (!groupsOnly) {
+            items.push_back(item);
+        }
+    }
+
+    auto response = MakeHolder<TEvCms::TEvDDiskTabletListResponse>();
+    response->Record.MutableStatus()->SetCode(NKikimrCms::TStatus::OK);
+    response->Record.SetTotalCount(foundCount);
+    response->Record.SetUnfilteredCount(State->DDiskInfo.size());
+    for (const auto& [key, count] : groupCounts) {
+        auto* group = response->Record.AddGroups();
+        group->SetName(groupName(key));
+        group->SetCount(count);
+    }
+    if (groupsOnly) {
+        ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
+        return;
+    }
+
+    // Keep unsigned keys so tablet ids with the high bit set retain their natural ordering.
+    TVector<std::pair<ui64, ui64>> keys;
+    keys.reserve(items.size());
+    for (const auto& item : items) {
+        switch (sortBy) {
+            case NKikimrCms::DDISK_TABLET_SORT_BY_LAST_CHANGED_AT:
+                keys.emplace_back(item.Info->LastChangedAt.MicroSeconds(), item.TabletId);
+                break;
+            case NKikimrCms::DDISK_TABLET_SORT_BY_DEGRADE:
+                keys.emplace_back(item.Degrade, item.TabletId);
+                break;
+            case NKikimrCms::DDISK_TABLET_SORT_BY_GROUPS_COUNT:
+                keys.emplace_back(item.GroupsCount, item.TabletId);
+                break;
+            case NKikimrCms::DDISK_TABLET_SORT_BY_TABLET_ID:
+            default:
+                keys.emplace_back(item.TabletId, item.TabletId);
+                break;
+        }
+    }
+    TVector<ui32> order(items.size());
+    std::iota(order.begin(), order.end(), 0);
+    // Sort by the requested key with tablet id as a deterministic tiebreaker.
+    std::stable_sort(order.begin(), order.end(), [&](ui32 a, ui32 b) -> bool {
+        if (request.GetGroupByDegrade() && items[a].Degrade != items[b].Degrade) {
+            return items[a].Degrade > items[b].Degrade;
+        }
+        if (sortBy == NKikimrCms::DDISK_TABLET_SORT_BY_DISK_USAGE) {
+            const auto& left = items[a].DiskUsage;
+            const auto& right = items[b].DiskUsage;
+            if (left.has_value() != right.has_value()) {
+                return left.has_value(); // Unknown usage follows known values in either direction.
+            }
+            if (left && *left != *right) {
+                return sortDescending ? *left > *right : *left < *right;
+            }
+        }
+        return sortDescending ? keys[b] < keys[a] : keys[a] < keys[b];
+    });
+    const ui32 offset = Min<ui32>(request.GetOffset(), items.size());
+    const ui32 limit = request.GetLimit();
+    // Compute in ui64 to avoid ui32 overflow when offset + limit would exceed
+    // the ui32 range (e.g. both close to Max<ui32>()).
+    const ui32 end = limit == 0 ? items.size() : Min<ui64>(static_cast<ui64>(offset) + limit, items.size());
+    for (ui32 i = offset; i < end; ++i) {
+        auto& item = items[order[i]];
+        if (!needsCountsBeforePaging) {
+            fillCounts(item);
+        }
+        auto* tablet = response->Record.AddTablets();
+        tablet->SetTabletId(item.TabletId);
+        if (ClusterInfo->HasTablet(item.TabletId)) {
+            const auto& diskId = ClusterInfo->Tablet(item.TabletId).NbsDiskId;
+            if (!diskId.empty()) {
+                tablet->SetDiskId(diskId);
+            }
+        }
+        tablet->SetRevision(item.Info->Revision);
+        tablet->SetLastChangedAt(item.Info->LastChangedAt.MicroSeconds());
+        tablet->SetGroupsCount(item.GroupsCount);
+        tablet->SetUnavailableDDiskCount(item.UnavailableDDisk);
+        tablet->SetUnavailablePersistentBufferCount(item.UnavailablePersistentBuffer);
+        tablet->SetDegrade(item.Degrade);
+        if (item.DiskUsage) {
+            tablet->SetDiskUsage(*item.DiskUsage);
+        }
+    }
+
+    ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
+}
+
+void TCms::Handle(TEvCms::TEvDDiskDiskListRequest::TPtr& ev, const TActorContext& ctx) {
+    // See the comment in the TEvDDiskTabletListRequest handler above: this
+    // request is routed through EnqueueRequest so ClusterInfo is freshly
+    // collected before we get here.
+    if (ClusterInfo->IsOutdated()) {
+        return ReplyWithError<TEvCms::TEvDDiskDiskListResponse>(
+            ev, TStatus::ERROR_TEMP, "Cannot collect cluster state", ctx);
+    }
+
+    const auto& request = ev->Get()->Record;
+    const TString diskFilter = request.GetFilterDiskId();
+    const TString tabletFilter = request.GetFilterTabletId();
+    const auto sortBy = request.GetSortBy();
+    const bool sortDescending = request.GetSortDescending();
+    const bool onlyProblems = request.GetOnlyProblems();
+    const bool inventory = request.GetInventory();
+    const bool includeComponentProblems = inventory || request.GetIncludeComponentProblems();
+    const bool groupsOnly = request.GetGroupsOnly();
+    const bool includeTabletIds = request.GetIncludeTabletIds() && !groupsOnly;
+    const bool groupByState = request.GetGroupBy() == NKikimrCms::DDISK_DISK_GROUP_BY_STATE;
+    const bool filterByTablet = request.HasTabletId() || !tabletFilter.empty();
+    if (inventory && !ClusterInfo->GetHasDDiskPools().has_value()) {
+        return ReplyWithError<TEvCms::TEvDDiskDiskListResponse>(
+            ev, TStatus::ERROR_TEMP, "Controller did not report DDisk inventory", ctx);
+    }
+
+    struct TTabletUsage {
+        std::optional<ui64> LastTablet;
+        ui32 Count = 0;
+        TVector<ui64> TabletIds;
+
+        void AddTablet(ui64 tabletId, bool includeIds) {
+            // A tablet is processed at once, even if several of its groups use this slot.
+            if (LastTablet != tabletId) {
+                LastTablet = tabletId;
+                ++Count;
+                if (includeIds) {
+                    TabletIds.push_back(tabletId);
+                }
+            }
+        }
+    };
+    struct TDiskUsage {
+        NKikimrBlobStorage::NDDisk::TDDiskId DiskId;
+        TTabletUsage DDisk;
+        TTabletUsage PersistentBuffer;
+        ui32 TabletCount = 0;
+        bool Available = true;
+        TString State;
+        const TDDiskSample* Sample = nullptr;
+        std::optional<TDDiskComponentStatus> DDiskStatus;
+        std::optional<TDDiskComponentStatus> PersistentBufferStatus;
+        std::optional<double> DDiskOccupancy;
+        std::optional<double> PersistentBufferOccupancy;
+    };
+
+    auto matchesLocation = [&](ui32 nodeId, ui32 pdiskId) {
+        return (!request.HasNodeId() || request.GetNodeId() == nodeId)
+            && (!request.HasPDiskId() || request.GetPDiskId() == pdiskId);
+    };
+    THashMap<std::tuple<ui32, ui32, ui32>, TDiskUsage> disks;
+    if (inventory) {
+        for (const auto& slot : ClusterInfo->GetDDiskSlots()) {
+            if (!matchesLocation(slot.GetNodeId(), slot.GetPDiskId())) {
+                continue;
+            }
+            auto& id = disks[{slot.GetNodeId(), slot.GetPDiskId(), slot.GetVSlotId()}].DiskId;
+            id.SetNodeId(slot.GetNodeId());
+            id.SetPDiskId(slot.GetPDiskId());
+            id.SetDDiskSlotId(slot.GetVSlotId());
+        }
+    }
+    auto addUsage = [&](const NKikimrBlobStorage::NDDisk::TDDiskId& id, ui64 tabletId, bool isPersistentBuffer) {
+        // An empty TDDiskId represents an unallocated slot in a persisted DBG layout.
+        if ((!id.GetNodeId() && !id.GetPDiskId()) || !matchesLocation(id.GetNodeId(), id.GetPDiskId())) {
+            return;
+        }
+        const auto key = DDiskKey(id);
+        const auto it = inventory ? disks.find(key) : disks.try_emplace(key).first;
+        if (it == disks.end()) {
+            return;
+        }
+        auto& usage = it->second;
+        usage.DiskId = id;
+        if (usage.DDisk.LastTablet != tabletId && usage.PersistentBuffer.LastTablet != tabletId) {
+            ++usage.TabletCount;
+        }
+        auto& target = isPersistentBuffer ? usage.PersistentBuffer : usage.DDisk;
+        target.AddTablet(tabletId, includeTabletIds);
+    };
+    auto collectUsage = [&](ui64 tabletId, const TCmsDDiskInfo& info) {
+        if (!tabletFilter.empty() && !ToString(tabletId).Contains(tabletFilter)) {
+            return;
+        }
+        NKikimrBlobStorage::TEvControllerDDiskInfoGetTabletResult state;
+        if (!state.ParseFromString(info.State)) {
+            return;
+        }
+        for (const auto& group : state.GetGroups()) {
+            for (const auto& id : group.GetDDiskId()) {
+                addUsage(id, tabletId, false);
+            }
+            for (const auto& id : group.GetPersistentBufferDDiskId()) {
+                addUsage(id, tabletId, true);
+            }
+        }
+    };
+    if (request.HasTabletId()) {
+        if (const auto it = State->DDiskInfo.find(request.GetTabletId()); it != State->DDiskInfo.end()) {
+            collectUsage(it->first, it->second);
+        }
+    } else if (!inventory || filterByTablet || !groupsOnly) {
+        for (const auto& [tabletId, info] : State->DDiskInfo) {
+            collectUsage(tabletId, info);
+        }
+    }
+
+    TVector<const TDiskUsage*> items;
+    if (!groupsOnly) {
+        items.reserve(disks.size());
+    }
+    TMap<TString, ui32> groupCounts;
+    ui32 unfilteredCount = 0;
+    ui32 foundCount = 0;
+    for (auto& entry : disks) {
+        auto& usage = entry.second;
+        if (filterByTablet && !usage.TabletCount) {
+            continue;
+        }
+        ++unfilteredCount;
+        const auto& id = usage.DiskId;
+        if (!diskFilter.empty() && !(TStringBuilder() << id.GetNodeId() << ":" << id.GetPDiskId()
+                << ":" << id.GetDDiskSlotId()).Contains(diskFilter)) {
+            continue;
+        }
+        const auto pdisk = ResolvePDiskState(*ClusterInfo, id);
+        usage.Available = pdisk.IsAvailable();
+        usage.Sample = ClusterInfo->FindDDiskState(id.GetNodeId(), id.GetPDiskId(), id.GetDDiskSlotId());
+        usage.DDiskStatus = GetComponentStatus(usage.Sample, usage.Available, false);
+        usage.PersistentBufferStatus = GetComponentStatus(usage.Sample, usage.Available, true);
+        const auto knownUnavailable = [](std::optional<TDDiskComponentStatus> status) {
+            return status && status != TDDiskSample::Ready;
+        };
+        const bool unavailableRole = ((inventory || usage.DDisk.Count) && knownUnavailable(usage.DDiskStatus))
+            || ((inventory || usage.PersistentBuffer.Count) && knownUnavailable(usage.PersistentBufferStatus));
+        if (onlyProblems && usage.Available && !(includeComponentProblems && unavailableRole)) {
+            continue;
+        }
+        usage.State = pdisk.GetName();
+        if (groupByState) {
+            ++groupCounts[usage.State];
+            if (request.HasFilterGroup() && request.GetFilterGroup() != usage.State) {
+                continue;
+            }
+        }
+        ++foundCount;
+        if (groupsOnly) {
+            continue;
+        }
+        if (const auto* space = usage.Sample; usage.Available && space) {
+            // PDisk quota reductions can make normalized occupancy exceed 100%.
+            const double ddiskOccupancy = space->GetDDiskOccupancy();
+            if ((inventory || usage.DDisk.Count) && space->HasDDiskOccupancy()
+                    && std::isfinite(ddiskOccupancy) && ddiskOccupancy >= 0) {
+                usage.DDiskOccupancy = ddiskOccupancy;
+            }
+            const double bufferOccupancy = space->GetPersistentBufferOccupancy();
+            if ((inventory || usage.PersistentBuffer.Count) && space->HasPersistentBufferOccupancy()
+                    && std::isfinite(bufferOccupancy) && bufferOccupancy >= 0 && bufferOccupancy <= 1) {
+                usage.PersistentBufferOccupancy = bufferOccupancy;
+            }
+        }
+        items.push_back(&usage);
+    }
+
+    auto response = MakeHolder<TEvCms::TEvDDiskDiskListResponse>();
+    response->Record.MutableStatus()->SetCode(NKikimrCms::TStatus::OK);
+    response->Record.SetTotalCount(foundCount);
+    response->Record.SetUnfilteredCount(unfilteredCount);
+    for (const auto& [name, count] : groupCounts) {
+        auto* group = response->Record.AddGroups();
+        group->SetName(name);
+        group->SetCount(count);
+    }
+    if (groupsOnly) {
+        ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
+        return;
+    }
+
+    const bool occupancySort = sortBy == NKikimrCms::DDISK_DISK_SORT_BY_DDISK_OCCUPANCY
+        || sortBy == NKikimrCms::DDISK_DISK_SORT_BY_PERSISTENT_BUFFER_OCCUPANCY;
+    if (!occupancySort) {
+        std::sort(items.begin(), items.end(), [&](const TDiskUsage* left, const TDiskUsage* right) {
+            if (sortBy == NKikimrCms::DDISK_DISK_SORT_BY_TABLETS_COUNT && left->TabletCount != right->TabletCount) {
+                return sortDescending ? left->TabletCount > right->TabletCount : left->TabletCount < right->TabletCount;
+            }
+            return sortDescending ? DDiskKey(right->DiskId) < DDiskKey(left->DiskId)
+                : DDiskKey(left->DiskId) < DDiskKey(right->DiskId);
+        });
+    }
+
+    TVector<ui32> page;
+    if (occupancySort) {
+        TVector<TDDiskOccupancySortKey> keys;
+        keys.reserve(items.size());
+        for (const auto* usage : items) {
+            const auto& id = usage->DiskId;
+            keys.push_back({id.GetNodeId(), id.GetPDiskId(), id.GetDDiskSlotId(),
+                sortBy == NKikimrCms::DDISK_DISK_SORT_BY_DDISK_OCCUPANCY
+                    ? usage->DDiskOccupancy : usage->PersistentBufferOccupancy});
+        }
+        page = SortAndPageDDiskOccupancy(keys, sortDescending, request.GetOffset(), request.GetLimit());
+    } else {
+        const ui32 offset = Min<ui32>(request.GetOffset(), items.size());
+        const ui32 limit = request.GetLimit();
+        const ui32 end = limit == 0 ? items.size() : Min<ui64>(ui64(offset) + limit, items.size());
+        page.resize(end - offset);
+        std::iota(page.begin(), page.end(), offset);
+    }
+    // Materialize protobuf records and tablet lists only for the selected page.
+    for (ui32 i : page) {
+        const auto* usage = items[i];
+        auto* disk = response->Record.AddDisks();
+        disk->MutableDiskId()->CopyFrom(usage->DiskId);
+        FillDDiskMetadata(*disk, *ClusterInfo, usage->DiskId);
+        disk->SetDDiskTabletCount(usage->DDisk.Count);
+        disk->SetPersistentBufferTabletCount(usage->PersistentBuffer.Count);
+        if (includeTabletIds) {
+            for (auto id : usage->DDisk.TabletIds) {
+                disk->AddDDiskTabletIds(id);
+            }
+            for (auto id : usage->PersistentBuffer.TabletIds) {
+                disk->AddPersistentBufferTabletIds(id);
+            }
+        }
+        disk->SetAvailable(usage->Available);
+        disk->SetState(usage->State);
+        if (usage->DDiskStatus) {
+            disk->SetDDiskStatus(*usage->DDiskStatus);
+            if (!usage->Available) {
+                disk->SetDDiskStatusReason(usage->State);
+            } else if (usage->Sample && usage->Sample->HasDDiskStatusReason()) {
+                disk->SetDDiskStatusReason(usage->Sample->GetDDiskStatusReason());
+            }
+        }
+        if (usage->PersistentBufferStatus) {
+            disk->SetPersistentBufferStatus(*usage->PersistentBufferStatus);
+            if (!usage->Available) {
+                disk->SetPersistentBufferStatusReason(usage->State);
+            } else if (usage->Sample && usage->Sample->HasPersistentBufferStatusReason()) {
+                disk->SetPersistentBufferStatusReason(usage->Sample->GetPersistentBufferStatusReason());
+            }
+        }
+        if (const auto* sample = usage->Sample; usage->Available && sample) {
+            if (sample->HasAllocatedSize()) {
+                disk->SetAllocatedSize(sample->GetAllocatedSize());
+            }
+            if (sample->HasAvailableSize()) {
+                disk->SetAvailableSize(sample->GetAvailableSize());
+            }
+            if (sample->HasTotalSize()) {
+                disk->SetTotalSize(sample->GetTotalSize());
+            }
+        }
+        if (usage->DDiskOccupancy) {
+            disk->SetDDiskOccupancy(*usage->DDiskOccupancy);
+        }
+        if (usage->PersistentBufferOccupancy) {
+            disk->SetPersistentBufferOccupancy(*usage->PersistentBufferOccupancy);
+        }
+    }
+
+    ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
+}
+
+void TCms::Handle(TEvBlobStorage::TEvControllerDDiskInfoListTabletsResult::TPtr& ev, const TActorContext& ctx) {
+    const auto& record = ev->Get()->Record;
+    if (record.GetStatus() != NKikimrProto::OK || !State->BSControllerPipe) {
+        return;
+    }
+
+    for (const auto& tablet : record.GetTablets()) {
+        const auto it = State->DDiskInfo.find(tablet.GetTabletId());
+        const bool isNewTablet = it == State->DDiskInfo.end();
+        const ui64 knownRevision = isNewTablet ? 0 : it->second.Revision;
+        if (isNewTablet || tablet.GetRevision() > knownRevision) {
+            QueueDDiskInfoRequest(tablet.GetTabletId(), knownRevision, ctx);
+        }
+    }
+}
+
+void TCms::Handle(TEvBlobStorage::TEvControllerDDiskInfoGetTabletResult::TPtr& ev, const TActorContext& ctx) {
+    // NOTE: The response arrives with ev->Sender set to the remote BS Controller
+    // tablet actor id (as delivered through the tablet pipe), not to the local
+    // pipe client actor id (State->BSControllerPipe). Do not compare against
+    // State->BSControllerPipe here, otherwise every response would be dropped.
+    if (DDiskInfoRequestsInFlight > 0) {
+        --DDiskInfoRequestsInFlight;
+    }
+    SendQueuedDDiskInfoRequests(ctx);
+
+    if (ev->Get()->Record.GetStatus() == NKikimrProto::OK) {
+        auto persist = MakeHolder<TEvPrivate::TEvPersistDDiskInfo>();
+        persist->Record.CopyFrom(ev->Get()->Record);
+        ctx.Send(SelfId(), persist.Release());
+    }
+}
+
+void TCms::Handle(TEvBlobStorage::TEvControllerDDiskInfoTabletRevisionChanged::TPtr& ev, const TActorContext& ctx) {
+    const auto& record = ev->Get()->Record;
+    const auto it = State->DDiskInfo.find(record.GetTabletId());
+    const ui64 knownRevision = it == State->DDiskInfo.end() ? 0 : it->second.Revision;
+
+    if (!State->BSControllerPipe || record.GetRevision() <= knownRevision) {
+        return;
+    }
+
+    QueueDDiskInfoRequest(record.GetTabletId(), knownRevision, ctx);
 }
 
 void TCms::Handle(TEvCms::TEvGetClusterInfoRequest::TPtr &ev, const TActorContext &ctx) {
@@ -1935,8 +2885,7 @@ void TCms::Handle(TEvPrivate::TEvClusterInfo::TPtr &ev, const TActorContext &ctx
     TabletCounters->Percentile()[COUNTER_LATENCY_INFO_COLLECTOR].IncrementFor((ctx.Now() - InfoCollectorStartTime).MilliSeconds());
 
     if (!ev->Get()->Success) {
-        LOG_NOTICE_S(ctx, NKikimrServices::CMS,
-                     "Couldn't collect cluster state.");
+        YDB_LOG_NOTICE_CTX(ctx, "Couldn't collect cluster state");
 
         if (!ClusterInfo) {
             State->ClusterInfo = new TClusterInfo;
@@ -2135,6 +3084,8 @@ void TCms::Handle(TEvCms::TEvPermissionRequest::TPtr &ev,
         }
     }
 
+    SortActionsBySysTabletPriority(rec);
+
     if (rec.GetEvictVDisks()) {
         for (const auto &action : rec.GetActions()) {
             if (State->HostMarkers.contains(action.GetHost())) {
@@ -2174,6 +3125,11 @@ void TCms::Handle(TEvCms::TEvPermissionRequest::TPtr &ev,
     } else {
         State->NextRequestId++;
         resp->Record.SetRequestId(reqId);
+
+        // Only pending actions or a granted permission need the eviction marker.
+        if (!scheduled.Request.ActionsSize() && !resp->Record.PermissionsSize()) {
+            scheduled.Request.ClearEvictVDisks();
+        }
 
         TAutoPtr<TRequestInfo> copy;
         if (scheduled.Request.ActionsSize() || scheduled.Request.GetEvictVDisks()) {
@@ -2242,6 +3198,22 @@ void TCms::Handle(TEvCms::TEvCheckRequest::TPtr &ev, const TActorContext &ctx)
 
     ClusterInfo->SetPriorityToCheck(request.Priority);
     request.Request.SetAvailabilityMode(rec.GetAvailabilityMode());
+
+    if (auto mit = State->MaintenanceRequests.find(rec.GetRequestId());
+        mit != State->MaintenanceRequests.end())
+    {
+        const auto &task = State->MaintenanceTasks.at(mit->second);
+        if (task.MaxInflightActions > 0) {
+            const ui32 aliveCount = task.Permissions.size();
+            const ui32 quota = task.MaxInflightActions > aliveCount
+                ? task.MaxInflightActions - aliveCount
+                : 0;
+            request.Request.SetMaxPermissionCount(quota);
+        } else {
+            request.Request.ClearMaxPermissionCount();
+        }
+    }
+
     bool ok = CheckPermissionRequest(request.Request, resp->Record, scheduled.Request, rec.GetRequestId(), ctx);
     ClusterInfo->ResetPriorityToCheck();
     ClusterInfo->LogManager.RollbackOperations();
@@ -2253,6 +3225,10 @@ void TCms::Handle(TEvCms::TEvCheckRequest::TPtr &ev, const TActorContext &ctx)
         TAutoPtr<TRequestInfo> copy;
         auto order = request.Order;
         auto priority = request.Priority;
+
+        if (!ok && request.Request.GetEvictVDisks() && !scheduled.Request.ActionsSize()) {
+            scheduled.Request.MutableActions()->CopyFrom(request.Request.GetActions());
+        }
 
         ClusterInfo->UnscheduleActions(request.RequestId);
         State->ScheduledRequests.erase(it);
@@ -2277,7 +3253,7 @@ void TCms::Handle(TEvCms::TEvCheckRequest::TPtr &ev, const TActorContext &ctx)
             AcceptPermissions(resp->Record, rec.GetRequestId(), user, priority, ctx, true);
 
         auto handle = new IEventHandle(ev->Sender, SelfId(), resp.Release(), 0, ev->Cookie);
-        Execute(CreateTxStorePermissions(std::move(ev->Release()), handle, user, rec.GetRequestId(), request.Priority, std::move(copy)), ctx);
+        Execute(CreateTxStorePermissions(std::move(ev->Release()), handle, user, rec.GetRequestId(), priority, std::move(copy)), ctx);
     }
 
     TabletCounters->Percentile()[COUNTER_LATENCY_CHECK_REQUEST].IncrementFor((TInstant::Now() - requestStartTime).MilliSeconds());
@@ -2399,8 +3375,8 @@ bool TCms::CheckNotification(const TNotification &notification,
     for (const auto &action : notification.GetActions()) {
         TErrorInfo error;
 
-        LOG_DEBUG(ctx, NKikimrServices::CMS, "Processing notification for action: %s",
-                  action.ShortDebugString().data());
+        YDB_LOG_DEBUG_CTX(ctx, "Processing notification for action",
+            {"action", action.ShortDebugString()});
 
         if (!IsValidNotificationAction(action, time, error, ctx)) {
             resp.MutableStatus()->SetCode(error.Code);
@@ -2426,8 +3402,8 @@ void TCms::Handle(TEvCms::TEvManageNotificationRequest::TPtr &ev, const TActorCo
 {
     auto &rec = ev->Get()->Record;
 
-    LOG_INFO(ctx, NKikimrServices::CMS, "Notification management request: %s",
-              rec.ShortDebugString().data());
+    YDB_LOG_INFO_CTX(ctx, "Notification management",
+        {"request", rec.ShortDebugString()});
 
     if (!rec.GetUser()) {
         return ReplyWithError<TEvCms::TEvManageNotificationResponse>(
@@ -2490,7 +3466,8 @@ void TCms::Handle(TEvCms::TEvRemoveWalleTask::TPtr &ev, const TActorContext &ctx
     if (State->WalleTasks.contains(id)) {
         auto &task = State->WalleTasks.find(id)->second;
         auto handle = new IEventHandle(ev->Sender, SelfId(), resp.Release(), 0, ev->Cookie);
-        if (State->ScheduledRequests.contains(task.RequestId)) {
+        auto request = State->ScheduledRequests.find(task.RequestId);
+        if (request != State->ScheduledRequests.end() && request->second.Request.ActionsSize()) {
             Execute(CreateTxRemoveRequest(task.RequestId, std::move(ev->Release()), handle), ctx);
         } else {
             TVector<TString> ids(task.Permissions.begin(), task.Permissions.end());
@@ -2531,6 +3508,20 @@ void TCms::Handle(TEvCms::TEvSetMarkerRequest::TPtr &ev, const TActorContext &ct
 void TCms::Handle(TEvCms::TEvGetLogTailRequest::TPtr &ev, const TActorContext &ctx)
 {
     Execute(CreateTxGetLogTail(ev), ctx);
+}
+
+void TCms::Handle(NStorage::TEvNodeConfigGetSelfHealState::TPtr &ev, const TActorContext &ctx)
+{
+    if (State->Sentinel) {
+        ctx.Send(ev->Forward(State->Sentinel));
+    } else if (!State->Config.SentinelConfig.Enable) {
+        auto response = std::make_unique<NStorage::TEvNodeConfigInvokeOnRootResult>();
+        response->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::ERROR);
+        response->Record.SetErrorReason("Sentinel is disabled");
+        ctx.Send(ev->Sender, response.release(), 0, ev->Cookie);
+    } else {
+        YDB_LOG_DEBUG("Sentinel is not ready for State Storage selfheal state refresh");
+    }
 }
 
 void TCms::Handle(TEvCms::TEvGetSentinelStateRequest::TPtr &ev, const TActorContext &ctx)
@@ -2574,9 +3565,9 @@ void TCms::Handle(TEvConsole::TEvReplaceConfigSubscriptionsResponse::TPtr &ev,
 {
     auto &rec = ev->Get()->Record;
     if (rec.GetStatus().GetCode() != Ydb::StatusIds::SUCCESS) {
-        LOG_ERROR_S(ctx, NKikimrServices::CMS,
-                    "Cannot subscribe for config updates: " << rec.GetStatus().GetCode()
-                    << " " << rec.GetStatus().GetReason());
+        YDB_LOG_ERROR_CTX(ctx, "Cannot subscribe for config updates",
+            {"status", rec.GetStatus().GetCode()},
+            {"reason", rec.GetStatus().GetReason()});
 
         SubscribeForConfig(ctx);
         return;
@@ -2584,8 +3575,8 @@ void TCms::Handle(TEvConsole::TEvReplaceConfigSubscriptionsResponse::TPtr &ev,
 
     ConfigSubscriptionId = rec.GetSubscriptionId();
 
-    LOG_DEBUG_S(ctx, NKikimrServices::CMS,
-                "Got config subscription id=" << ConfigSubscriptionId);
+    YDB_LOG_DEBUG_CTX(ctx, "Got config subscription",
+        {"id", ConfigSubscriptionId});
 }
 
 void TCms::Handle(TEvTabletPipe::TEvClientDestroyed::TPtr &ev,
@@ -2600,13 +3591,28 @@ void TCms::Handle(TEvTabletPipe::TEvClientConnected::TPtr &ev,
                   const TActorContext &ctx)
 {
     TEvTabletPipe::TEvClientConnected *msg = ev->Get();
-    if (msg->ClientId == State->BSControllerPipe && msg->Status != NKikimrProto::OK)
+    if (msg->ClientId != State->BSControllerPipe) {
+        return;
+    }
+
+    if (msg->Status != NKikimrProto::OK) {
         OnBSCPipeDestroyed(ctx);
+    } else {
+        // Do not call StartDDiskSync here: the pipe already exists (it was
+        // created either on CMS activation or in OnBSCPipeDestroyed) and the
+        // ListTablets request was already buffered by the pipe client and
+        // will be delivered now that the connection succeeded. Calling
+        // StartDDiskSync again would send a second, duplicate ListTablets
+        // request for every reconnect.
+        SendQueuedDDiskInfoRequests(ctx);
+    }
 }
 
 void TCms::Handle(::NKikimr::TEvNodeWardenStorageConfig::TPtr &ev, const TActorContext &ctx)
 {
     const auto& record = *ev->Get();
+
+    State->BridgeInfo = record.BridgeInfo;
 
     if (!record.Config || !record.Config->HasClusterState()) {
         return;

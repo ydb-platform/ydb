@@ -6,6 +6,9 @@
 @@ -355,1 +355,1 @@ std::shared_ptr<grpc::Channel> OtlpGrpcClient::MakeChannel(const OtlpGrpcClientO
 -  grpc_arguments.SetUserAgentPrefix(options.user_agent);
 +  grpc_arguments.SetUserAgentPrefix(TString{options.user_agent});
+@@ -450,1 +450,1 @@ void OtlpGrpcClient::PopulateChannelArguments(const OtlpGrpcClientOptions &optio
+-    grpc_arguments.SetServiceConfigJSON(service_config);
++    grpc_arguments.SetServiceConfigJSON(TString{service_config});
 @@ -453,5 +453,5 @@ std::unique_ptr<grpc::ClientContext> OtlpGrpcClient::MakeClientContext(
    for (auto &header : options.metadata)
    {

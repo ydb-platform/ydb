@@ -31,8 +31,6 @@ namespace NKikimr {
 
     namespace NSyncer {
 
-        class TSyncerJobTask;
-
         ////////////////////////////////////////////////////////////////////////
         // TPeerSyncState
         // This structure stores status of communication with other neighbor
@@ -98,6 +96,29 @@ namespace NKikimr {
 
     } // NSyncer
 
+    ////////////////////////////////////////////////////////////////////////////
+    // TEvSyncerFullSyncFinished
+    ////////////////////////////////////////////////////////////////////////////
+    struct TEvSyncerFullSyncFinished :
+            public TEventLocal<TEvSyncerFullSyncFinished, TEvBlobStorage::EvSyncerFullSyncFinished>
+    {
+        std::unordered_map<TVDiskID, NSyncer::TPeerSyncState> PeerSyncStates;
+    };
+
+    ////////////////////////////////////////////////////////////////////////////
+    // TEvSyncerFullSyncCancelled
+    ////////////////////////////////////////////////////////////////////////////
+    struct TEvSyncerFullSyncDiskCancelled :
+            public TEventLocal<TEvSyncerFullSyncDiskCancelled, TEvBlobStorage::EvSyncerFullSyncDiskCancelled>
+    {
+        TVDiskID VDiskId;
+        NSyncer::TPeerSyncState PeerSyncState;
+
+        TEvSyncerFullSyncDiskCancelled(const TVDiskID& vdiskId, const NSyncer::TPeerSyncState& peerSyncState)
+            : VDiskId(vdiskId)
+            , PeerSyncState(peerSyncState)
+        {}
+    };
 
     ////////////////////////////////////////////////////////////////////////////
     // TSyncNeighbors
@@ -159,10 +180,11 @@ namespace NKikimr {
         void Parse(IInputStream &str);
         void Parse(const TString &data);
         void Parse(const NKikimrVDiskData::TSyncerEntryPoint &pb);
-        void ApplyChanges(const TActorContext &ctx,
-                          const NSyncer::TSyncerJobTask *task,
-                          TDuration syncTimeInterval);
-        void RecoverLocally(const TVDiskIdShort &vdisk, const TSyncState &syncState);
+
+        void ApplyChanges(
+            const TVDiskID& vDiskId,
+            const NSyncer::TPeerSyncState& peerSyncState,
+            TDuration syncTimeInterval);
     };
 
     using TSyncNeighborsPtr = TIntrusivePtr<TSyncNeighbors>;
@@ -207,9 +229,7 @@ namespace NKikimr {
                     TContiguousSpan entryPoint);
 
 
-        // we call this func during local recovery to apply last changes from recovery log
-        // FIXME: looks like we MUST NOT call this function!!!!!!!!!!!!!!!!!!!!!!!!
-        void PutFromRecoveryLog(const TVDiskIdShort &vdisk, const TSyncState &syncState);
+        void PutFromRecoveryLog(const TVDiskIdShort& vdisk, const TSyncState& syncState, bool afterEntryPoint);
         TString Serialize(const TBlobStorageGroupInfo *info) const;
         void Serialize(TSyncerDataSerializer &s, const TBlobStorageGroupInfo *info) const;
         bool CheckCompatibility(TString& errorReason);

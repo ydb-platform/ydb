@@ -1,6 +1,6 @@
 Metadata-Version: 2.4
 Name: fonttools
-Version: 4.61.1
+Version: 4.65.0
 Summary: Tools to manipulate font files
 Home-page: http://github.com/fonttools/fonttools
 Author: Just van Rossum
@@ -258,7 +258,7 @@ are required to unlock the extra features named "ufo", etc.
 
   Simplify TrueType glyphs by merging overlapping contours and components.
 
-  * `skia-pathops <https://pypi.python.org/pypy/skia-pathops>`__: Python
+  * `skia-pathops <https://pypi.python.org/pypi/skia-pathops>`__: Python
     bindings for the Skia library's PathOps module, performing boolean
     operations on paths (union, intersection, etc.).
 
@@ -391,6 +391,189 @@ Have fun!
 
 Changelog
 ~~~~~~~~~
+
+4.65.0 (released 2026-09-10)
+----------------------------
+
+- [glyf] Add ``__iter__``, ``items`` and ``values`` methods to the ``glyf`` table
+  to make it more dict-like (#4156).
+- [feaLib] Escape the anonymous block tag when scanning for its terminator, so tags
+  containing regex metacharacters are matched literally (#4167).
+- [varLib] Strip directory components from ``<variable-font name="..."/>`` when
+  deriving the output filename in the ``varLib`` command line, so a designspace
+  cannot write outside the output directory (#4168).
+- [feaLib] Fix tracking of the current script and language across redundant
+  ``script`` statements. Rules following a ``script`` statement that names the
+  first declared language system no longer end up under the ``DFLT`` script, and
+  a ``script`` statement naming the already-current script still narrows the
+  language systems and terminates the current lookup while leaving the
+  ``lookupflag`` alone, matching makeotf (#1824, #2522, #4169).
+- [varLib.interpolatable] Escape glyph names in the HTML report (#4172).
+- [otlLib] Fix overflow handling when building contextual lookups: offset overflows
+  now raise ``OTLOffsetOverflowError`` instead of ``AttributeError`` so another
+  contextual format can be tried (regression from #3439). When all formats
+  overflow, split the ruleset in halves until it fits (#4171).
+
+4.64.0 (released 2026-08-31)
+----------------------------
+
+- [feaLib] Fix name-table parsing for multibyte Mac encodings (#1196, #4092).
+- [ttProgram] Also indent TrueType assembly following ``IDEF[ ]``, like function
+  definitions (#4093).
+- [subset] Keep East Asian spacing ``palt`` by default (#4094).
+- [subset] Bug fix for MATH table in which constructions for glyphs that are only
+  added during MATH closure were kept (#4096).
+- [ufoLib] Make glyph-to-group construction accessible outside of lookup function
+  (#4102).
+- [glyf] Use reverse glyph map for O(1) ``__setitem__`` membership (#4103).
+- [ttLib] Fix ``fixLookupOverFlows()`` reporting success when it had not promoted
+  any lookup to Extension, masking unresolvable overflows.
+- [ttLib] Add support for TrueType Collection version 2 (#4100).
+- [ttLib] Pin a single head.modified timestamp across ``TTCollection.save`` (#4111).
+- [ttLib] Give an actionable error when LookupList overflow is unrecoverable (#4109).
+- [ttLib] Add support for the AAT bitmap tables ``bhed``, ``bdat``, ``bloc``,
+  variants of ``head``, ``EBDT``, ``EBLC`` used in legacy Apple bitmap-only fonts
+  (#4115).
+- [ttLib] Check ``OS/2`` fsSelection/macStyle consistency against ``bhed`` as well
+  as ``head`` (#4118, #4119).
+- [misc.roundTools] Add types and documentation (#4123).
+- [varLib.instancer] Instance the ``BASE`` table (#4137).
+- [varLib.instancer] Fix Private-dict ``vsindex`` handling in ``instantiateCFF2``
+  (#4129, #4132).
+- [varLib.instancer] Fix crash instancing CFF2 fonts without a VariationStore
+  (#4130, #4131).
+- [sfnt] Raise ``TTLibError`` instead of ``AssertionError`` or ``struct.error``
+  when reading a font truncated within the table directory or a table entry
+  (#4147, #4149).
+- [misc.xmlWriter] Escape the ``]]>`` terminator inside CDATA sections, so an SVG
+  document containing it can no longer smuggle markup past a TTX round trip
+  (#4139).
+- [varLib.instancer] Implement avar2 partial-instancing: the avar version 2
+  ItemVariationStore is adjusted so that remaining axes behave the same after
+  limiting the designspace (#4045).
+- [feaLib] Add shorthand for the value at the default location in a variable
+  scalar: ``(100 wght=900:120)`` means ``(wght=400:100 wght=900:120)`` when the
+  wght default is 400 (#4024).
+- [cmap] Raise ``TTLibError`` for a truncated or out-of-bounds cmap subtable
+  header (#4151).
+- [designspaceLib] Reject conflicting duplicate inputs in axis maps instead of
+  silently keeping the last one (#4153).
+- [designspaceLib] Read an empty ``<lib>`` element as an empty lib instead of
+  raising ``IndexError`` (#4142, #4144).
+- [colorLib] Raise a legible error when a COLRv0 layer, or a COLRv1 PaintGlyph or
+  PaintColrGlyph, references a glyph missing from the glyphMap, instead of failing
+  obscurely later (#2629, #4141).
+- [cmap] Don't drop subtables in unsupported formats when compiling or dumping a
+  font read from binary (#4136).
+- [ttLib] Implement ``splitSinglePos`` so GPOS lookup type 1 offset overflows can
+  be recovered by splitting the subtable (#4091, #4108).
+- [cmap] Round-trip empty Macintosh format 2 subtables (#3663, #4117).
+- [glyf] Raise ``TTLibError`` instead of ``RecursionError`` when ``recalcBounds()``
+  hits a composite-component reference cycle (#3899, #4116).
+- [svgLib] Fix crash parsing an SVG path with consecutive closepath commands
+  (``Z Z``) (#4122).
+- [ttLib] Fix ``DefaultTable`` type annotations (#4126).
+- [ttLib] Add support for the ``EBSC`` (Embedded Bitmap Scaling) table (#4113).
+- [svgLib] Suppress spurious close segments caused by floating-point drift in
+  relative path commands (#3860, #4127).
+- [qu2cu] Fix ``TypeError`` in the Cython-compiled build when ``Qu2CuPen`` passes
+  tuple splines (#4160).
+- [mort] Add semantic decompilation, TTX, and compilation support for
+  rearrangement, contextual-substitution, ligature, and insertion subtables
+  (#4158, #4159, #4161).
+- [svgLib] Start a new subpath at the just-closed subpath's initial point when a
+  drawto command follows a closepath, per SVG spec (#4154, #4155).
+- [misc.filesystem] **SECURITY** Reject paths that resolve outside the filesystem
+  root: a malicious UFO could read arbitrary files via ``..`` components in
+  ``contents.plist``, and a crafted ``.ufoz`` could create files outside its
+  temporary mirror (#4124).
+- [ttLib] **SECURITY** Sanitise glyph names used as filenames in EBDT/CBDT
+  ``ttx -z extfile`` export, preventing arbitrary file writes from untrusted
+  fonts (#4128).
+- [misc.etree] **SECURITY** Don't resolve external XML entities in ``XMLParser``
+  when lxml is used, preventing XXE file disclosure on lxml < 5.0 (#4145).
+- [subset] Fully prune ``VARC`` auxiliary data: collect and remap variation
+  indices referenced by condition tables when subsetting the ``MultiVarStore``,
+  and drop the ``AxisIndicesList``, ``ConditionList``, and ``MultiVarStore``
+  when they end up empty (#4162).
+
+4.63.0 (released 2026-05-14)
+----------------------------
+
+- [ttLib] Add support for Apple Color Emoji ``bgcl`` table (#4065).
+- [ttLib] Add support for ``IFT`` and ``IFTX`` tables (Incremental Font Transfer,
+  PatchMapFormat2) (#4070, #4072).
+- [otData] Introduce ``FieldSpec`` dataclass for OpenType table schema definitions,
+  replacing raw tuples in ``otData.py`` (#4076).
+- [Feat] Show ``name`` table strings as comments next to label IDs in TTX output,
+  matching the convention used by ``fvar``, ``STAT``, ``trak`` (#4089).
+- [cu2qu] Fix Cython complex-division rounding difference in
+  ``split_cubic_into_three`` that could cause ±1 off-curve coordinate shifts
+  (#3928, #4083).
+- [designspaceLib] Fix ``map_backward`` for many-to-one (flat-segment) axis maps
+  that silently dropped entries via dict comprehension
+  (googlefonts/ufo2ft#978, #4085).
+- [OS/2] Fix ``setUnicodeRanges`` to accept reserved bits 123-127, restoring
+  round-trip with ``getUnicodeRanges`` and fixing ``recalcUnicodeRanges`` crash
+  in the subsetter (#4087, #4088).
+- [cython] Declare Cython extensions as free-threading compatible on Python 3.13+,
+  so that importing them on free-threaded Python no longer re-enables the GIL
+  (#4073, #4090).
+
+4.62.1 (released 2026-03-13)
+----------------------------
+
+- [feaLib] Extend contextual rule merging to all rule types: single subst, GSUB/GPOS
+  named lookups, ignore rules, and chained alternate subst (#4061).
+
+4.62.0 (released 2026-03-09)
+----------------------------
+
+- [diff] Add new ``fonttools diff`` command for comparing font files, imported from the
+  ``fdiff`` project and heavily reworked (#1190, #4007, #4009, #4011, #4013, #4019).
+- [feaLib] Fix ``VariableScalar`` interpolation bug with non-linear avar mappings. Also
+  decouple ``VariableScalar`` from compiled fonts, allowing it to work with designspace data
+  before compilation (#3938, #4054).
+- [feaLib] Fix ``VariableScalar`` axis ordering and iterative delta rounding to match fontc
+  behavior (#4053).
+- [feaLib] Merge chained multi subst rules with same context into a single subtable instead of
+  emitting one subtable per glyph (#4016, #4058).
+- [feaLib] Pass location to ``ConditionsetStatement`` to fix glyphsLib round-tripping
+  (fontra/fontra-glyphs#130, #4057).
+- [feaLib] Write ``0xFFFF`` instead of ``0`` for missing nameIDs in ``cv`` feature params
+  (#4010, #4012).
+- [cmap] Fix ``CmapSubtable.__lt__()`` ``TypeError`` on Python 3 when subtables share the
+  same encoding record, and add compile-time validation for unique encoding records (#4035,
+  #4055).
+- [svgLib] Skip non-element XML nodes (comments, processing instructions) when drawing SVG
+  paths (#4042, #4043).
+- [glifLib] Fix regression reading glyph outlines when ``glyphObject=None`` (#4030, #4031).
+- [pointPen] Fix ``SegmentToPointPen`` edge case: only remove a duplicate final point on
+  ``closePath()`` if it is an on-curve point (#4014, #4015).
+- [cffLib] **SECURITY** Replace ``eval()`` with ``safeEval()`` in ``parseBlendList()`` to
+  prevent arbitrary code execution from crafted TTX files (#4039, #4040).
+- [ttLib] Remove defunct Adobe SING Glyphlet tables (``META``, ``SING``, ``GMAP``, ``GPKG``)
+  (#4044).
+- [varLib.interpolatable] Various bugfixes: fix swapped nodeTypes assignment, duplicate
+  kink-detector condition, typos, CFF2 vsindex parsing, glyph existence check, and plot
+  helpers (#4046).
+- [varLib.models] Fix ``getSubModel`` not forwarding ``extrapolate``/``axisRanges``; check
+  location uniqueness after stripping zeros (#4047).
+- [varLib] Fix ``--variable-fonts`` filter in ``build_many``; remove dead code and fix
+  comments (#4048).
+- [avar] Preserve existing name table in build; keep ``unbuild`` return types consistent;
+  validate ``map`` CLI coordinates (#4051).
+- [cu2qu/qu2cu] Add input validation: reject non-positive tolerances, validate curve inputs
+  and list lengths (#4052).
+- [colorLib] Raise a clear ``ColorLibError`` when base glyphs are missing from glyphMap,
+  instead of a confusing ``KeyError`` (#4041).
+- [glyf] Remove unnecessary ``fvar`` table dependency (#4017).
+- [fvar/trak] Remove unnecessary ``name`` table dependency (#4018).
+- [ufoLib] Relax guideline validation to follow the updated spec (#3537, #3553).
+- [ttFont] Fix ``saveXML`` regression with empty table lists, clarify docstring (#4025, #4026,
+  #4056).
+- [setup.py] Link ``libm`` for Cython extensions using math functions (#4028, #4029).
+- Add typing annotations for ``DSIG``, ``DefaultTable``, ``ttProgram`` (#4033).
 
 4.61.1 (released 2025-12-12)
 ----------------------------

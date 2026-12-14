@@ -9,7 +9,7 @@ namespace NYql::NDqs {
 
 using namespace NKikimr::NMiniKQL;
 
-struct TSettingsHolder;
+class TSettingsHolder;
 
 class TParallelFileInputState: public IInputState {
 public:
@@ -89,15 +89,15 @@ private:
 class TDqYtReadWrapperRPC : public TDqYtReadWrapperBase<TDqYtReadWrapperRPC, TParallelFileInputState> {
 public:
 using TInputType = NYT::NConcurrency::IAsyncZeroCopyInputStreamPtr;
-    TDqYtReadWrapperRPC(const TComputationNodeFactoryContext& ctx, const TString& clusterName,
+    TDqYtReadWrapperRPC(const TComputationNodeFactoryContext& ctx, const TString& clusterUrl,
         const TString& token, const NYT::TNode& inputSpec, const NYT::TNode& samplingSpec,
         const TVector<ui32>& inputGroups, TType* itemType, const TVector<TString>& tableNames,
         TVector<std::pair<NYT::TRichYPath, NYT::TFormat>>&& tables,
         NKikimr::NMiniKQL::IStatsRegistry* jobStats, size_t inflight, size_t timeout,
-        const TVector<ui64>& tableOffsets)
-            : TDqYtReadWrapperBase<TDqYtReadWrapperRPC, TParallelFileInputState>(ctx, clusterName, token,
+        const TVector<ui64>& tableOffsets, const TString& optLLVM)
+            : TDqYtReadWrapperBase<TDqYtReadWrapperRPC, TParallelFileInputState>(ctx, clusterUrl, token,
                 inputSpec, samplingSpec, inputGroups, itemType, tableNames, std::move(tables), jobStats,
-                inflight, timeout, tableOffsets) {}
+                inflight, timeout, tableOffsets, optLLVM) {}
 
     void MakeState(TComputationContext& ctx, NUdf::TUnboxedValue& state) const;
 };

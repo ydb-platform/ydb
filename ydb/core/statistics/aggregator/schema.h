@@ -21,13 +21,14 @@ struct TAggregatorSchema : NIceDb::Schema {
         using TColumns = TableColumns<SchemeShardId, Stats>;
     };
 
-    struct ColumnStatistics : Table<3> {
-        struct ColumnTag      : Column<1, NScheme::NTypeIds::Uint32> {};
-        struct CountMinSketch : Column<2, NScheme::NTypeIds::String> {};
-
-        using TKey = TableKey<ColumnTag>;
-        using TColumns = TableColumns<ColumnTag, CountMinSketch>;
-    };
+    // deprecated: ColumnStatistics : Table<3>
+    // struct ColumnStatistics : Table<3> {
+    //     struct ColumnTag      : Column<1, NScheme::NTypeIds::Uint32> {};
+    //     struct CountMinSketch : Column<2, NScheme::NTypeIds::String> {};
+    //
+    //     using TKey = TableKey<ColumnTag>;
+    //     using TColumns = TableColumns<ColumnTag, CountMinSketch>;
+    // };
 
     struct ScheduleTraversals : Table<4> {
         struct OwnerId        : Column<1, NScheme::NTypeIds::Uint64> {};
@@ -35,6 +36,8 @@ struct TAggregatorSchema : NIceDb::Schema {
         struct LastUpdateTime : Column<3, NScheme::NTypeIds::Timestamp> {};
         struct SchemeShardId  : Column<4, NScheme::NTypeIds::Uint64> {};
         struct IsColumnTable  : Column<5, NScheme::NTypeIds::Bool> {};
+        struct LastAnalyzeRowUpdates : Column<6, NScheme::NTypeIds::Uint64> {};
+        struct LastAnalyzeRowDeletes : Column<7, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<OwnerId, LocalPathId>;
         using TColumns = TableColumns<
@@ -42,7 +45,9 @@ struct TAggregatorSchema : NIceDb::Schema {
             LocalPathId,
             LastUpdateTime,
             SchemeShardId,
-            IsColumnTable
+            IsColumnTable,
+            LastAnalyzeRowUpdates,
+            LastAnalyzeRowDeletes
         >;
     };
 
@@ -53,13 +58,19 @@ struct TAggregatorSchema : NIceDb::Schema {
         struct Types          : Column<2, NScheme::NTypeIds::String> {};
         struct CreatedAt      : Column<3, NScheme::NTypeIds::Uint64> {};
         struct DatabaseName   : Column<4, NScheme::NTypeIds::String> {};
+        struct ReplyToActorId : Column<5, NScheme::NTypeIds::ActorId>{};
+        struct EndTime        : Column<6, NScheme::NTypeIds::Uint64> {};
+        struct State          : Column<7, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<OperationId>;
         using TColumns = TableColumns<
             OperationId,
             Types,
             CreatedAt,
-            DatabaseName
+            DatabaseName,
+            ReplyToActorId,
+            EndTime,
+            State
         >;
     };
 
@@ -69,6 +80,8 @@ struct TAggregatorSchema : NIceDb::Schema {
         struct LocalPathId    : Column<3, NScheme::NTypeIds::Uint64> {};
         struct ColumnTags     : Column<4, NScheme::NTypeIds::String> {};
         struct Status         : Column<5, NScheme::NTypeIds::Uint64> {};
+        struct Path           : Column<6, NScheme::NTypeIds::String> {};
+        struct SampleRate     : Column<7, NScheme::NTypeIds::Double> {};
 
         using TKey = TableKey<OperationId, OwnerId, LocalPathId>;
         using TColumns = TableColumns<
@@ -76,18 +89,32 @@ struct TAggregatorSchema : NIceDb::Schema {
             OwnerId,
             LocalPathId,
             ColumnTags,
-            Status
+            Status,
+            Path,
+            SampleRate
         >;
+    };
+
+    struct ActiveTraversals : Table<8> {
+        struct OwnerId     : Column<1, NScheme::NTypeIds::Uint64> {};
+        struct LocalPathId : Column<2, NScheme::NTypeIds::Uint64> {};
+        struct OperationId : Column<3, NScheme::NTypeIds::String> {};
+        struct DatabaseName : Column<4, NScheme::NTypeIds::String> {};
+        struct StartTime   : Column<5, NScheme::NTypeIds::Timestamp> {};
+
+        using TKey = TableKey<OwnerId, LocalPathId>;
+        using TColumns = TableColumns<OwnerId, LocalPathId, OperationId, DatabaseName, StartTime>;
     };
 
     using TTables = SchemaTables<
         SysParams,
         BaseStatistics,
-        ColumnStatistics,
+//      ColumnStatistics,
         ScheduleTraversals,
 //      ForceTraversals,
         ForceTraversalOperations,
-        ForceTraversalTables
+        ForceTraversalTables,
+        ActiveTraversals
     >;
 
     using TSettings = SchemaSettings<
@@ -96,7 +123,7 @@ struct TAggregatorSchema : NIceDb::Schema {
     >;
 
     static constexpr ui64 SysParam_Database = 1;
-    static constexpr ui64 SysParam_TraversalStartKey = 2;
+    // deprecated 2 (SysParam_TraversalStartKey)
     // deprecated 3
     static constexpr ui64 SysParam_TraversalTableOwnerId = 4;
     static constexpr ui64 SysParam_TraversalTableLocalPathId = 5;
@@ -105,9 +132,10 @@ struct TAggregatorSchema : NIceDb::Schema {
     // deprecated 8
     static constexpr ui64 SysParam_TraversalStartTime = 9;
     // deprecated 10
-    static constexpr ui64 SysParam_TraversalIsColumnTable = 11;
-    static constexpr ui64 SysParam_GlobalTraversalRound = 12;
+    // deprecated 11 (SysParam_TraversalIsColumnTable)
+    // deprecated 12 (SysParam_GlobalTraversalRound)
     static constexpr ui64 SysParam_TraversalTableDatabase = 13;
+    static constexpr ui64 SysParam_ForceTraversalOperationId = 14;
 };
 
 } // NKikimr::NStat

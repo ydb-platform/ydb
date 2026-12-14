@@ -1,6 +1,8 @@
 #pragma once
 
+#include "build_info.h"
 #include "common.h"
+#include "oidc_options.h"
 #include "client_command_options.h"
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
@@ -17,9 +19,9 @@
 #include <util/system/info.h>
 #include <string>
 #include <functional>
+#include <optional>
 
-namespace NYdb {
-namespace NConsoleClient {
+namespace NYdb::NConsoleClient {
 
 struct TCommandFlags {
     bool Dangerous = false;
@@ -47,6 +49,7 @@ public:
     TString Name;
     TVector<TString> Aliases;
     TString Description;
+    TString CompletionDescription;
     bool Visible = true;
     bool Hidden = false;
     bool Dangerous = false;
@@ -76,6 +79,7 @@ public:
 
     public:
         using TCredentialsGetter = std::function<std::shared_ptr<ICredentialsProviderFactory>(const TClientCommand::TConfig&)>;
+        using TUsageInfoGetter = std::function<TString(const std::vector<TString>&)>;
 
         class TArgSetting {
         public:
@@ -139,9 +143,10 @@ public:
         bool UsePerChannelTcpConnection = false;
         TString Oauth2KeyFile;
         TString Oauth2KeyParams;
+        TOidcCliOptions Oidc;
 
         ui32 VerbosityLevel = 0;
-        size_t HelpCommandVerbosiltyLevel = 1; // No options -h or one - 1, -hh - 2, -hhh - 3 etc
+        size_t HelpCommandVerbosityLevel = 1; // No options -h or one - 1, -hh - 2, -hhh - 3 etc
 
         bool JsonUi64AsText = false;
         bool JsonBinaryAsBase64 = false;
@@ -177,37 +182,22 @@ public:
         bool OnlyExplicitProfile = false;
         bool AssumeYes = false;
         std::optional<std::string> StorageUrl = std::nullopt;
-
-        // AI configuration
         bool EnableAiInteractive = false;
-        std::vector<TAiPresetConfig> AiPredefinedProfiles;
-        std::function<TAiTokenConfig()> AiTokenGetter;
+        bool EnableInteractiveTransactions = false;
+        TUsageInfoGetter UsageInfoGetter;
+
+        // Filled by ValidateAndRun to point at the leaf command being executed
+        const TClientCommand* ActiveLeafCommand = nullptr;
+        // If non-empty, overrides the computed ydb-cli-... build info tag
+        TString BuildInfoCommandTag;
+
+        std::function<TYdbCliBuildInfo()> BuildInfoProvider;
+        const TYdbCliBuildInfo& GetBuildInfo();
 
         TCredentialsGetter CredentialsGetter;
         std::shared_ptr<ICredentialsProviderFactory> SingletonCredentialsProviderFactory = nullptr;
 
-        TConfig(int argc, char** argv)
-            : ArgC(argc)
-            , ArgV(argv)
-            , InitialArgC(argc)
-            , InitialArgV(argv)
-            , Opts(nullptr)
-            , ParseResult(nullptr)
-            , HelpCommandVerbosiltyLevel(ParseHelpCommandVerbosilty(argc, argv))
-            , TabletId(0)
-        {
-            CredentialsGetter = [](const TClientCommand::TConfig& config) {
-                if (config.SecurityToken) {
-                    return CreateOAuthCredentialsProviderFactory(config.SecurityToken);
-                }
-                if (config.UseOauth2TokenExchange) {
-                    if (config.Oauth2KeyFile) {
-                        return CreateOauth2TokenExchangeFileCredentialsProviderFactory(config.Oauth2KeyFile, config.IamEndpoint);
-                    }
-                }
-                return CreateInsecureCredentialsProviderFactory();
-            };
-        }
+        TConfig(int argc, char** argv);
 
         std::shared_ptr<ICredentialsProviderFactory> GetSingletonCredentialsProviderFactory();
 
@@ -215,7 +205,7 @@ public:
             return HasArgs({ "--help" }) || HasArgs({ "-h" }) || HasArgs({ "-?" }) || HasArgs({ "--help-ex" });
         }
 
-        static size_t ParseHelpCommandVerbosilty(int argc, char** argv);
+        static size_t ParseHelpCommandVerbosity(int argc, char** argv);
 
         bool IsVerbose() const {
             return VerbosityLevel > 0;
@@ -284,61 +274,23 @@ public:
             throw TNeedToExitWithCode(EXIT_FAILURE);
         }
 
-        TDriverConfig CreateDriverConfig() {
-            auto driverConfig = TDriverConfig()
-                .SetEndpoint(Address)
-                .SetDatabase(Database)
-                .SetCredentialsProviderFactory(GetSingletonCredentialsProviderFactory())
-                .SetUsePerChannelTcpConnection(UsePerChannelTcpConnection);
+        // Build a driver config WITHOUT any CLI build info; the underlying
+        // driver will only carry the default SDK build info.
+        // Use this method only if you want to use the driver without the CLI build info intentionally.
+        TDriverConfig CreateDriverConfig();
 
-            if (UseAllNodes) {
-                driverConfig.SetBalancingPolicy(TBalancingPolicy::UseAllNodes());
-            }
+        // Build a driver config and append CLI build info plus a command tag.
+        // If buildInfoCommandTag is empty, the tag is derived from the active
+        // command chain via GetBuildInfoCommandTag().
+        TDriverConfig CreateDriverConfigWithBuildInfo(const TString& buildInfoCommandTag = "");
 
-            if (EnableSsl) {
-                driverConfig.UseSecureConnection(CaCerts);
-            }
+        TString GetBuildInfoCommandTag() const;
 
-            if (IsNetworkIntensive) {
-                size_t networkThreadNum = GetNetworkThreadNum();
-                driverConfig.SetNetworkThreadsNum(networkThreadNum);
-            }
-
-            if (SkipDiscovery) {
-                driverConfig.SetDiscoveryMode(EDiscoveryMode::Off);
-            }
-
-            driverConfig.UseClientCertificate(ClientCert, ClientCertPrivateKey);
-
-            return driverConfig;
-        }
-
-        size_t GetNetworkThreadNum() {
-            if (IsNetworkIntensive) {
-                size_t cpuCount = NSystemInfo::CachedNumberOfCpus();
-                if (cpuCount >= 64) {
-                    // doubtfully there is a reason to have more. Even this is too much.
-                    return 32;
-                } else if (cpuCount >= 32 && cpuCount < 64) {
-                    // leave the half of CPUs to the client's logic
-                    return cpuCount / 2;
-                } else if (cpuCount > 16 && cpuCount < 32) {
-                    // Originally here we had a constant value 16.
-                    // To not break things this heuristic tries to use this constant as well.
-                    return 16;
-                } else if (cpuCount == 16) {
-                    // Again originally here we had a constant value 16.
-                    // But it seems a bad idea to create 16 network threads if we have just 16 cores.
-                    // To not break things here we return slightly more than 16 / 2, but not 16.
-                    return 12;
-                } else if (cpuCount >= 4 && cpuCount < 16) {
-                    return cpuCount / 2;
-                }
-            }
-            return 1; // TODO: check default
-        }
+        size_t GetNetworkThreadNum() const;
 
     private:
+        std::optional<TYdbCliBuildInfo> CachedBuildInfo_;
+
         size_t GetParamsCount() {
             size_t result = 0;
             bool optionArgument = false;
@@ -411,6 +363,7 @@ public:
     virtual ~TClientCommand() {}
 
     virtual int Process(TConfig& config);
+    void PrepareOptions(TConfig& config, bool validate = true);
     virtual void Prepare(TConfig& config);
     /*
       This method will be called after all child
@@ -426,6 +379,7 @@ public:
         Dangerous |= flags.Dangerous;
         OnlyExplicitProfile |= flags.OnlyExplicitProfile;
     }
+    virtual TClientCommand* FindNextCommand(TString cmd) const;
 
     enum RenderEntryType {
         BEGIN,
@@ -446,6 +400,10 @@ public:
     void MarkDangerous();
     void UseOnlyExplicitProfile();
 
+    const TString& GetCompletionDescription() const {
+        return CompletionDescription ? CompletionDescription : Description;
+    }
+
 protected:
     virtual void Config(TConfig& config);
     virtual void SaveParseResult(TConfig& config);
@@ -465,6 +423,9 @@ private:
     void CheckForExecutableOptions(TConfig& config);
 
     constexpr static int DESCRIPTION_ALIGNMENT = 28;
+
+    friend class TYdbCommandAutoCompletionWrapper;
+    friend class TYdbCommandTreeAutoCompletionWrapper;
 };
 
 class TClientCommandTree : public TClientCommand {
@@ -496,6 +457,7 @@ protected:
             cmd->PropagateFlags(TCommandFlags{.Dangerous = Dangerous, .OnlyExplicitProfile = OnlyExplicitProfile});
         }
     }
+    TClientCommand* FindNextCommand(TString cmd) const override;
 
     TClientCommand* SelectedCommand;
 
@@ -503,6 +465,8 @@ protected:
 
     TMap<TString, std::unique_ptr<TClientCommand>> SubCommands;
     TMap<TString, TString> Aliases;
+
+    friend class TYdbCommandTreeAutoCompletionWrapper;
 };
 
 class TCommandWithPath {
@@ -521,5 +485,4 @@ protected:
     TString TopicName;
 };
 
-}
-}
+} // namespace NYdb::NConsoleClient

@@ -1,6 +1,8 @@
 #include "actor.h"
 #include "debug.h"
 #include "actorsystem.h"
+#include "cpu_manager.h"
+#include "events.h"
 #include "executor_thread.h"
 #include <ydb/library/actors/util/datetime.h>
 
@@ -16,6 +18,9 @@
 
 
 namespace NActors {
+#ifdef Y_HAVE_FAST_POD_TLS
+    constinit
+#endif
     Y_POD_THREAD(TThreadContext*) TlsThreadContext(nullptr);
     thread_local TActivationContext *TActivationContextHolder::Value = nullptr;
     TActivationContextHolder TlsActivationContext;
@@ -65,6 +70,10 @@ namespace NActors {
         queue->Queue_.PushBack(item);
     }
 
+    void TActorRunnableQueue::Cancel(TActorRunnableItem* item) noexcept {
+        item->Unlink();
+    }
+
     void TActorRunnableQueue::Execute() noexcept {
         while (!Queue_.Empty()) {
             TActorRunnableItem* item = Queue_.PopFront();
@@ -78,6 +87,16 @@ namespace NActors {
 
     bool IActor::Send(TAutoPtr<IEventHandle> ev) const noexcept {
         return TActivationContext::Send(ev);
+    }
+
+    bool IActor::SendActorLivenessCheck(const TActorId& target, ui64 cookie) const noexcept {
+        return Send(new IEventHandle(
+            TEvents::TSystem::CheckActorLiveness,
+            TEvents::TEvCheckActorLiveness::RequestFlags,
+            target,
+            SelfId(),
+            nullptr,
+            cookie));
     }
 
     bool IActor::Send(const TActorId& recipient, IEventBase* ev, ui32 flags, ui64 cookie, NWilson::TTraceId traceId) const noexcept {
@@ -148,6 +167,26 @@ namespace NActors {
 
     double TActivationContext::GetCurrentEventTicksAsSeconds() {
         return NHPTimer::GetSeconds(GetCurrentEventTicks());
+    }
+
+    NHPTimer::STime TActivationContext::GetCurrentEventEnqueuedTimestampTs() {
+        Y_ABORT_UNLESS(TlsThreadContext);
+        return TlsThreadContext->EventEnqueuedTimestampTs();
+    }
+
+    NHPTimer::STime TActivationContext::GetCurrentMailboxScheduledTimestampTs() {
+        Y_ABORT_UNLESS(TlsThreadContext);
+        return TlsThreadContext->MailboxScheduledTimestampTs();
+    }
+
+    ui64 TActivationContext::GetCurrentEventDeliveryTimeUs() {
+        Y_ABORT_UNLESS(TlsThreadContext);
+        return TlsThreadContext->EventDeliveryTimeUs();
+    }
+
+    ui64 TActivationContext::GetCurrentActivationTimeUs() {
+        Y_ABORT_UNLESS(TlsThreadContext);
+        return TlsThreadContext->ActivationTimeUs();
     }
 
     void TActivationContext::EnableMailboxStats() {
@@ -307,17 +346,25 @@ namespace NActors {
         return NHPTimer::GetSeconds(ElapsedTicks);
     }
 
-    bool IActor::HandleResumeRunnable(TAutoPtr<IEventHandle>& ev) {
-        if (ev->GetTypeRewrite() == TEvents::TSystem::ResumeRunnable) {
-            auto* msg = ev->Get<TEvents::TEvResumeRunnable>();
-            auto* item = msg->Item;
-            if (item != nullptr) {
-                msg->Item = nullptr;
-                item->Run(this);
-            }
-            return true;
+    void IActor::HandleCheckActorLiveness(TAutoPtr<IEventHandle>& ev) {
+        TActivationContext::Send(new IEventHandle(
+            TEvents::TSystem::ActorAlive,
+            0,
+            ev->Sender,
+            ev->Recipient,
+            nullptr,
+            ev->Cookie,
+            nullptr,
+            std::move(ev->TraceId)));
+    }
+
+    void IActor::HandleResumeRunnable(TAutoPtr<IEventHandle>& ev) {
+        auto* msg = ev->Get<TEvents::TEvResumeRunnable>();
+        auto* item = msg->Item;
+        if (item != nullptr) {
+            msg->Item = nullptr;
+            item->Run(this);
         }
-        return false;
     }
 
     bool IActor::HandleRegisteredEvent(TAutoPtr<IEventHandle>& ev) {
@@ -345,25 +392,54 @@ namespace NActors {
 
         TActorRunnableQueue queue(this);
 
+        if (!HasExceptionHandler()) {
+            // Do not catch and rethrow fatal exceptions: unwinding to this catch
+            // would remove the original actor frames before terminate captures them.
+            DispatchEvent(ev);
+            return;
+        }
+
         try {
-            if (!HandleResumeRunnable(ev) && !HandleRegisteredEvent(ev)) {
-                (this->*StateFunc_)(ev);
-            }
+            DispatchEvent(ev);
         } catch (...) {
             if (!OnUnhandledExceptionSafe(std::current_exception())) {
-                throw;
+                RethrowUnhandledException();
             }
         }
     }
 
-    bool IActor::OnUnhandledExceptionSafe(const std::exception_ptr& excPtr) {
-        auto* handler = dynamic_cast<IActorExceptionHandler*>(this);
-        if (!handler) {
-            return false;
-        }
+    void IActor::RethrowUnhandledException() {
+        throw;
+    }
 
+    void IActor::DispatchEvent(TAutoPtr<IEventHandle>& ev) {
+        if (ev->Flags & IEventHandle::FlagSystemMessage) {
+            switch (ev->GetTypeRewrite()) {
+                case TEvents::TSystem::ResumeRunnable:
+                    // ResumeRunnable is local-only and legitimate senders
+                    // always provide its in-process event object.
+                    if (ev->HasEvent()) {
+                        HandleResumeRunnable(ev);
+                    }
+                    break;
+                case TEvents::TSystem::CheckActorLiveness:
+                    HandleCheckActorLiveness(ev);
+                    break;
+                default:
+                    // System messages must never reach actor
+                    // awaiters or user state functions. Event flags are
+                    // controlled by senders, so unknown values are ignored
+                    // instead of terminating the actor system.
+                    break;
+            }
+        } else if (!HandleRegisteredEvent(ev)) {
+            (this->*StateFunc_)(ev);
+        }
+    }
+
+    bool IActor::OnUnhandledExceptionSafe(const std::exception_ptr& excPtr) {
         try {
-            return handler->OnUnhandledException(excPtr);
+            return OnUnhandledException(excPtr);
         } catch (const std::exception& handleExc) {
             Cerr << "OnUnhandledException throws unhandled exception "
                 << TypeName(handleExc) << ": " << handleExc.what() << Endl

@@ -1,10 +1,10 @@
 #pragma once
 
 #include "interface.h"
+#include <library/cpp/logger/backend.h>
 
-namespace NYql {
-namespace NPureCalc {
+namespace NYql::NPureCalc {
 void InitLogging(const TLoggingOptions& options);
+void InitLogging(ELogPriority level, THolder<TLogBackend> backend);
 void EnsureLoggingInitialized();
-} // namespace NPureCalc
-} // namespace NYql
+} // namespace NYql::NPureCalc

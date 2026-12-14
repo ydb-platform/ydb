@@ -27,7 +27,9 @@ private:
         return "";
     }
     virtual bool DoIsEqualWithSameTypeTo(const IConstructor& item) const = 0;
-    virtual TString DoSerializeToString(const std::shared_ptr<IChunkedArray>& columnData, const TChunkConstructionData& externalInfo) const = 0;
+
+    virtual TBlobWithAdditionalAccessorData DoSerializeToBlobAndMeta(
+        const std::shared_ptr<IChunkedArray>& columnData, const TChunkConstructionData& externalInfo) const = 0;
 
     virtual TConclusion<std::shared_ptr<IChunkedArray>> DoConstruct(
         const std::shared_ptr<NArrow::NAccessor::IChunkedArray>& originalArray, const TChunkConstructionData& externalInfo) const = 0;
@@ -43,7 +45,8 @@ public:
 
     virtual ~IConstructor() = default;
 
-    TString SerializeToString(const std::shared_ptr<IChunkedArray>& columnData, const TChunkConstructionData& externalInfo) const;
+    TBlobWithAdditionalAccessorData SerializeToBlobAndMeta(
+        const std::shared_ptr<IChunkedArray>& columnData, const TChunkConstructionData& externalInfo) const;
 
     bool IsEqualWithSameTypeTo(const IConstructor& item) const {
         return DoIsEqualWithSameTypeTo(item);
@@ -64,7 +67,7 @@ public:
 
     TConclusion<std::shared_ptr<IChunkedArray>> Construct(
         const std::shared_ptr<IChunkedArray>& originalArray, const TChunkConstructionData& externalInfo) const {
-        AFL_VERIFY(originalArray);
+        YDB_LOG_VERIFY(originalArray);
         if (originalArray->GetType() == GetType()) {
             return originalArray;
         } else {
@@ -72,8 +75,9 @@ public:
             if (result.IsFail()) {
                 return result;
             }
-            AFL_VERIFY(result.GetResult()->GetRecordsCount() == originalArray->GetRecordsCount())("result", result.GetResult()->GetRecordsCount())(
-                                                      "original", originalArray->GetRecordsCount());
+            YDB_LOG_VERIFY(result.GetResult()->GetRecordsCount() == originalArray->GetRecordsCount(),
+                {"result", result.GetResult()->GetRecordsCount()},
+                {"original", originalArray->GetRecordsCount()});
             return result;
         }
     }
@@ -113,14 +117,15 @@ public:
         }
     }
 
-    TString SerializeToString(const std::shared_ptr<IChunkedArray>& batch, const TChunkConstructionData& externalInfo) const {
-        AFL_VERIFY(!!GetObjectPtr());
-        return GetObjectPtr()->SerializeToString(batch, externalInfo);
+    TBlobWithAdditionalAccessorData SerializeToBlobAndMeta(
+        const std::shared_ptr<IChunkedArray>& batch, const TChunkConstructionData& externalInfo) const {
+        YDB_LOG_VERIFY(!!GetObjectPtr());
+        return GetObjectPtr()->SerializeToBlobAndMeta(batch, externalInfo);
     }
 
     TConclusion<std::shared_ptr<IChunkedArray>> DeserializeFromString(
         const TString& originalData, const TChunkConstructionData& externalInfo) const {
-        AFL_VERIFY(!!GetObjectPtr());
+        YDB_LOG_VERIFY(!!GetObjectPtr());
         return GetObjectPtr()->DeserializeFromString(originalData, externalInfo);
     }
 

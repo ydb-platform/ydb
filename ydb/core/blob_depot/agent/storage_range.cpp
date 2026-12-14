@@ -1,5 +1,7 @@
 #include "agent_impl.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT BLOB_DEPOT_AGENT
+
 namespace NKikimr::NBlobDepot {
 
     template<>
@@ -8,21 +10,32 @@ namespace NKikimr::NBlobDepot {
         class TRangeQuery : public TBlobStorageQuery<TEvBlobStorage::TEvRange> {
             struct TRead {
                 TLogoBlobID Id;
+                NKikimrBlobDepot::EKeepState KeepState;
             };
 
             std::unique_ptr<TEvBlobStorage::TEvRangeResult> Response;
             ui32 ReadsInFlight = 0;
-            std::map<TLogoBlobID, TString> FoundBlobs;
+            std::map<TLogoBlobID, TEvBlobStorage::TEvRangeResult::TResponse> FoundBlobs;
             std::vector<TRead> Reads;
             bool Reverse = false;
+            bool ResolveFinished = false;
             bool Finished = false;
 
         public:
             using TBlobStorageQuery::TBlobStorageQuery;
 
             void Initiate() override {
-                BDEV_QUERY(BDEV21, "TEvRange_new", (U.TabletId, Request.TabletId), (U.From, Request.From), (U.To, Request.To),
-                    (U.MustRestoreFirst, Request.MustRestoreFirst), (U.IndexOnly, Request.IsIndexOnly));
+                YDB_LOG_TRACE_COMP(BLOB_DEPOT_EVENTS, "TEvRange_new",
+                    {"marker", "BDEV21"},
+                    {"VG", Agent.VirtualGroupId},
+                    {"BDT", Agent.TabletId},
+                    {"G", Agent.BlobDepotGeneration},
+                    {"Q", QueryId},
+                    {"U.TabletId", Request.TabletId},
+                    {"U.From", Request.From},
+                    {"U.To", Request.To},
+                    {"U.MustRestoreFirst", Request.MustRestoreFirst},
+                    {"U.IndexOnly", Request.IsIndexOnly});
 
                 Response = std::make_unique<TEvBlobStorage::TEvRangeResult>(NKikimrProto::OK, Request.From, Request.To,
                     TGroupId::FromValue(Agent.VirtualGroupId));
@@ -45,6 +58,7 @@ namespace NKikimr::NBlobDepot {
                 range->SetReverse(Reverse);
                 item->SetTabletId(Request.TabletId);
                 item->SetMustRestoreFirst(Request.MustRestoreFirst);
+                SetResolveParameters(resolve, Request.DataKind);
 
                 Agent.Issue(std::move(resolve), this, nullptr);
             }
@@ -66,8 +80,11 @@ namespace NKikimr::NBlobDepot {
             }
 
             void HandleResolveResult(ui64 id, TRequestContext::TPtr context, NKikimrBlobDepot::TEvResolveResult& msg) {
-                STLOG(PRI_DEBUG, BLOB_DEPOT_AGENT, BDA47, "HandleResolveResult", (AgentId, Agent.LogId),
-                    (QueryId, GetQueryId()), (Msg, msg));
+                YDB_LOG_DEBUG("HandleResolveResult",
+                    {"marker", "BDA47"},
+                    {"agentId", Agent.LogId},
+                    {"queryId", GetQueryId()},
+                    {"msg", msg});
 
                 if (msg.GetStatus() != NKikimrProto::OK && msg.GetStatus() != NKikimrProto::OVERRUN) {
                     return EndWithError(msg.GetStatus(), msg.GetErrorReason());
@@ -80,12 +97,15 @@ namespace NKikimr::NBlobDepot {
                     if (key.HasErrorReason()) {
                         return EndWithError(NKikimrProto::ERROR, TStringBuilder() << "failed to resolve blob# " << id
                             << ": " << key.GetErrorReason());
-                    } else if (Request.IsIndexOnly) {
-                        FoundBlobs.try_emplace(id);
+                    } else if (Request.IsIndexOnly && !(Agent.ManagedBridgeChild && Request.MustRestoreFirst)) {
+                        if (!Agent.ManagedBridgeChild || key.ValueChainSize()) {
+                            FoundBlobs.try_emplace(id, id, TString(), key.GetKeepState() == NKikimrBlobDepot::Keep,
+                                key.GetKeepState() == NKikimrBlobDepot::DoNotKeep);
+                        }
                     } else if (key.ValueChainSize()) {
                         const ui64 tag = key.HasCookie() ? key.GetCookie() : Reads.size();
                         if (tag == Reads.size()) {
-                            Reads.push_back(TRead{id});
+                            Reads.push_back(TRead{id, key.GetKeepState()});
                         } else {
                             Y_ABORT_UNLESS(Reads[tag].Id == id);
                         }
@@ -98,6 +118,7 @@ namespace NKikimr::NBlobDepot {
                             tag,
                             {},
                             key.GetKey(),
+                            Request.DataKind,
                         };
                         ++ReadsInFlight;
                         TString error;
@@ -111,6 +132,7 @@ namespace NKikimr::NBlobDepot {
                 if (msg.GetStatus() == NKikimrProto::OVERRUN) {
                     Agent.RegisterRequest(id, this, std::move(context), {}, true);
                 } else {
+                    ResolveFinished = true;
                     CheckAndFinish();
                 }
             }
@@ -124,7 +146,9 @@ namespace NKikimr::NBlobDepot {
                 const bool success = std::visit(TOverloaded{
                     [&](TReadOutcome::TOk& ok) {
                         Y_ABORT_UNLESS(ok.Data.size() == read.Id.BlobSize());
-                        const bool inserted = FoundBlobs.try_emplace(read.Id, ok.Data.ConvertToString()).second;
+                        const bool inserted = FoundBlobs.try_emplace(read.Id, read.Id,
+                            Request.IsIndexOnly ? TString() : ok.Data.ConvertToString(),
+                            read.KeepState == NKikimrBlobDepot::Keep, read.KeepState == NKikimrBlobDepot::DoNotKeep).second;
                         Y_VERIFY_S(inserted, "AgentId# " << Agent.LogId << " QueryId# " << GetQueryId()
                             << " duplicate BlobId# " << read.Id << " received");
                         return true;
@@ -147,10 +171,10 @@ namespace NKikimr::NBlobDepot {
             }
 
             void CheckAndFinish() {
-                if (!ReadsInFlight && !Finished) {
-                    for (auto& [id, buffer] : FoundBlobs) {
-                        Y_VERIFY_S(buffer.size() == Request.IsIndexOnly ? 0 : id.BlobSize(), "Id# " << id << " Buffer.size# " << buffer.size());
-                        Response->Responses.emplace_back(id, std::move(buffer));
+                if (ResolveFinished && !ReadsInFlight && !Finished) {
+                    for (auto& [id, item] : FoundBlobs) {
+                        Y_ABORT_UNLESS(item.Buffer.size() == (Request.IsIndexOnly ? 0 : id.BlobSize()));
+                        Response->Responses.emplace_back(std::move(item));
                     }
                     if (Reverse) {
                         std::reverse(Response->Responses.begin(), Response->Responses.end());
@@ -163,15 +187,36 @@ namespace NKikimr::NBlobDepot {
             void EndWithSuccess() {
                 if (IS_LOG_PRIORITY_ENABLED(NLog::PRI_TRACE, NKikimrServices::BLOB_DEPOT_EVENTS)) {
                     for (const auto& r : Response->Responses) {
-                        BDEV_QUERY(BDEV22, "TEvRange_item", (BlobId, r.Id), (Buffer.size, r.Buffer.size()));
+                        YDB_LOG_TRACE_COMP(BLOB_DEPOT_EVENTS, "TEvRange_item",
+                            {"marker", "BDEV22"},
+                            {"VG", Agent.VirtualGroupId},
+                            {"BDT", Agent.TabletId},
+                            {"G", Agent.BlobDepotGeneration},
+                            {"Q", QueryId},
+                            {"blobId", r.Id},
+                            {"Buffer.size", r.Buffer.size()});
                     }
-                    BDEV_QUERY(BDEV14, "TEvRange_end", (Status, NKikimrProto::OK), (ErrorReason, ""));
+                    YDB_LOG_TRACE_COMP(BLOB_DEPOT_EVENTS, "TEvRange_end",
+                        {"marker", "BDEV14"},
+                        {"VG", Agent.VirtualGroupId},
+                        {"BDT", Agent.TabletId},
+                        {"G", Agent.BlobDepotGeneration},
+                        {"Q", QueryId},
+                        {"status", NKikimrProto::OK},
+                        {"errorReason", ""});
                 }
                 TBlobStorageQuery::EndWithSuccess(std::move(Response));
             }
 
             void EndWithError(NKikimrProto::EReplyStatus status, const TString& errorReason) {
-                BDEV_QUERY(BDEV15, "TEvRange_end", (Status, status), (ErrorReason, errorReason));
+                YDB_LOG_TRACE_COMP(BLOB_DEPOT_EVENTS, "TEvRange_end",
+                    {"marker", "BDEV15"},
+                    {"VG", Agent.VirtualGroupId},
+                    {"BDT", Agent.TabletId},
+                    {"G", Agent.BlobDepotGeneration},
+                    {"Q", QueryId},
+                    {"status", status},
+                    {"errorReason", errorReason});
                 TBlobStorageQuery::EndWithError(status, errorReason);
             }
 

@@ -7,9 +7,11 @@ PY_SRCS (
 
 TEST_SRCS(
     test_restarts.py
+    test_analyze.py
 )
 
 SIZE(MEDIUM)
+REQUIREMENTS(cpu:1)
 
 DEPENDS(
 )
@@ -21,6 +23,6 @@ PEERDIR(
 )
 
 FORK_SUBTESTS()
-FORK_TEST_FILES()
+SPLIT_FACTOR(5)
 
 END()

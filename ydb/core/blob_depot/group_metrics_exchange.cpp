@@ -2,6 +2,8 @@
 #include "data.h"
 #include "space_monitor.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT BLOB_DEPOT
+
 namespace NKikimr::NBlobDepot {
 
     void TBlobDepot::DoGroupMetricsExchange() {
@@ -25,7 +27,10 @@ namespace NKikimr::NBlobDepot {
     }
 
     void TBlobDepot::Handle(TEvBlobStorage::TEvControllerGroupMetricsExchange::TPtr ev) {
-        STLOG(PRI_DEBUG, BLOB_DEPOT, BDT58, "TEvControllerGroupMetricsExchange", (Id, GetLogId()), (Msg, ev->Get()->Record));
+        YDB_LOG_DEBUG("TEvControllerGroupMetricsExchange",
+            {"marker", "BDT58"},
+            {"id", GetLogId()},
+            {"msg", ev->Get()->Record});
 
         if (Config.HasVirtualGroupId()) {
             auto response = std::make_unique<TEvBlobStorage::TEvControllerGroupMetricsExchange>();
@@ -51,11 +56,13 @@ namespace NKikimr::NBlobDepot {
 
             std::unordered_set<ui32> processedDataGroups;
 
+            bool complete = !Info()->Channels.empty();
             for (const auto& channel : Info()->Channels) {
                 if (auto *entry = channel.LatestEntry(); entry && channel.Channel < Channels.size()) {
                     TChannelInfo& ch = Channels[channel.Channel];
                     if (const auto it = metrics.find(entry->GroupID); it != metrics.end()) {
                         const auto& p = it->second->GetGroupParameters();
+                        complete &= p.HasSpaceColor();
                         switch (ch.ChannelKind) {
                             case NKikimrBlobDepot::TChannelKind::System:
                                 systemColor = Max(systemColor, p.GetSpaceColor());
@@ -77,8 +84,17 @@ namespace NKikimr::NBlobDepot {
                             case NKikimrBlobDepot::TChannelKind::Log:
                                 break;
                         }
+                    } else {
+                        complete = false;
                     }
+                } else {
+                    complete = false;
                 }
+            }
+
+            const auto color = processedDataGroups.empty() ? systemColor : Max(systemColor, dataColor);
+            if (complete) {
+                params->SetSpaceColor(color);
             }
 
             auto *wb = record.MutableWhiteboardUpdate();
@@ -93,23 +109,34 @@ namespace NKikimr::NBlobDepot {
             }
 
             params->SetAllocatedSize(Data->GetTotalStoredDataSize());
-            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), response.release());
 
             // TODO(alexvru): use a better approach
-            const double approximateFreeSpaceShare = (double)params->GetAvailableSize() / (params->GetAvailableSize() +
-                params->GetAllocatedSize());
+            const double available = static_cast<double>(params->GetAvailableSize());
+            const double allocated = static_cast<double>(params->GetAllocatedSize());
+            const double denom = available + allocated;
+            const float approximateFreeSpaceShare = denom ? static_cast<float>(available / denom) : 0.0f;
 
-            SpaceMonitor->SetSpaceColor(dataColor, approximateFreeSpaceShare); // the best data channel space color works for the whole depot
+            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), response.release());
+            if (complete) {
+                SpaceMonitor->SetSpaceColor(color, approximateFreeSpaceShare);
+            }
         }
     }
 
     void TBlobDepot::Handle(TEvBlobDepot::TEvPushMetrics::TPtr ev) {
         const auto& record = ev->Get()->Record;
-        BytesRead += record.GetBytesRead();
-        BytesWritten += record.GetBytesWritten();
-        if (Config.HasVirtualGroupId()) {
+        if (record.HasBytesRead()) {
+            BytesRead += record.GetBytesRead();
+        }
+
+        if (record.HasBytesWritten()) {
+            BytesWritten += record.GetBytesWritten();
+        }
+
+        if (Config.HasVirtualGroupId() && (record.HasBytesRead() || record.HasBytesWritten())) {
             MetricsQ.emplace_back(TActivationContext::Monotonic(), BytesRead, BytesWritten);
         }
+
         UpdateThroughputs(false);
     }
 
@@ -144,9 +171,24 @@ namespace NKikimr::NBlobDepot {
         }
 
         if (reschedule) {
+            UpdateAgentsBlockingGC();
             TActivationContext::Schedule(Window, new IEventHandle(TEvPrivate::EvUpdateThroughputs, 0,
                 SelfId(), {}, nullptr, 0));
         }
+    }
+
+    // Disconnected agents with outstanding blob sequence ranges can pin GetLeastExpectedBlobId and delay trash
+    // collection. TEvPrivate::EvCheckExpiredAgents periodically reclaims those ranges after ExpirationTimeout if
+    // the agent supports id range expiry; otherwise the ranges remain reserved. Count all disconnected agents
+    // with outstanding ranges, including those still waiting for expiration.
+    void TBlobDepot::UpdateAgentsBlockingGC() {
+        ui64 count = 0;
+        for (const auto& [nodeId, agent] : Agents) {
+            if (!agent.Connection && agent.HasGivenIdRanges()) {
+                ++count;
+            }
+        }
+        TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_AGENTS_BLOCKING_GC] = count;
     }
 
 } // NKikimr::NBlobDepot

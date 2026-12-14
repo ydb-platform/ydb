@@ -2,7 +2,6 @@ PY3TEST()
 ENV(YDB_HARD_MEMORY_LIMIT_BYTES="107374182400")
 
 TEST_SRCS(
-    test_clean.py
     test_clickbench.py
     #test_workload_simple_queue.py
     #test_workload_oltp.py
@@ -10,18 +9,25 @@ TEST_SRCS(
     test_diff_processing.py
     test_upload.py
     test_import_csv.py
-    test_default_path.py
-    test_workload_manager.py
+    test_tpch_wm.py
+    test_wm_oltp.py
+    test_wm_oltp_tpch.py
+    test_wm_oltp_adhoc.py
+    test_clickbench_wm.py
+    test_tpcc_sdk.py
+    test_tpcc_legacy.py
 )
 
-IF (SANITIZER_TYPE OR WITH_VALGRIND)
+FORK_TEST_FILES()
+
+IF (SANITIZER_TYPE)
+    REQUIREMENTS(ram:80 cpu:1)
     SIZE(LARGE)
-    TAG(ya:fat)
+    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
 ELSE()
+    REQUIREMENTS(ram:16 cpu:1)
     SIZE(MEDIUM)
 ENDIF()
-
-REQUIREMENTS(ram:16)
 
 ENV(YDB_ENABLE_COLUMN_TABLES="true")
 INCLUDE(${ARCADIA_ROOT}/ydb/tests/harness_dep.inc)
@@ -34,6 +40,7 @@ ENV(OLTP_WORKLOAD_BINARY="ydb/tests/stress/oltp_workload/oltp_workload")
 
 PEERDIR(
     ydb/tests/functional/tpc/lib
+    ydb/tests/workload_manager/common
 )
 
 DEPENDS(
@@ -46,7 +53,8 @@ DATA(
     arcadia/ydb/tests/functional/clickbench/data/hits.csv
     arcadia/ydb/tests/functional/tpc/data
 )
-
-FORK_TEST_FILES()
-REQUIREMENTS(ram:28)
 END()
+
+RECURSE_ROOT_RELATIVE(
+    ydb/tests/functional/ydb_cli/workload
+)

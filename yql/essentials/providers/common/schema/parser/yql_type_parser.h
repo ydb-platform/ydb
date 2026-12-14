@@ -9,16 +9,21 @@
 #include <util/generic/strbuf.h>
 #include <util/stream/output.h>
 
-namespace NYql {
-namespace NCommon {
+#include <functional>
+#include <utility>
+
+namespace NYql::NCommon {
+
+using TPgCategoryProvider = std::function<char(TStringBuf)>;
 
 class TYqlTypeYsonSaverBase {
 public:
-    typedef NYson::TYsonConsumerBase TConsumer;
+    using TConsumer = NYson::TYsonConsumerBase;
 
-    TYqlTypeYsonSaverBase(TConsumer& writer, bool extendedForm)
+    TYqlTypeYsonSaverBase(TConsumer& writer, bool extendedForm, TPgCategoryProvider pgCategoryProvider)
         : Writer_(writer)
         , ExtendedForm_(extendedForm)
+        , PgCategoryProvider_(std::move(pgCategoryProvider))
     {
     }
 
@@ -38,18 +43,18 @@ protected:
     void SaveDataTypeParams(const TStringBuf& dataType, const TStringBuf& paramOne, const TStringBuf& paramTwo);
     void SaveResourceType(const TStringBuf& tag);
 
-protected:
     NYson::TYsonConsumerBase& Writer_;
     const bool ExtendedForm_;
+    const TPgCategoryProvider PgCategoryProvider_;
 };
 
 template <typename TDerived>
 class TYqlTypeYsonSaverImpl: public TYqlTypeYsonSaverBase {
-    typedef TYqlTypeYsonSaverImpl<TDerived> TSelf;
+    using TSelf = TYqlTypeYsonSaverImpl<TDerived>;
 
 public:
-    TYqlTypeYsonSaverImpl(TConsumer& writer, bool extendedForm)
-        : TYqlTypeYsonSaverBase(writer, extendedForm)
+    TYqlTypeYsonSaverImpl(TConsumer& writer, bool extendedForm, TPgCategoryProvider pgCategoryProvider)
+        : TYqlTypeYsonSaverBase(writer, extendedForm, std::move(pgCategoryProvider))
     {
     }
 
@@ -65,7 +70,7 @@ protected:
         Writer_.OnListItem();
         Writer_.OnStringScalar(taggedType.GetTag());
         Writer_.OnListItem();
-        TSelf baseType(Writer_, ExtendedForm_);
+        TSelf baseType(Writer_, ExtendedForm_, PgCategoryProvider_);
         baseType.Save(taggedType.GetBaseType());
         Writer_.OnEndList();
     }
@@ -81,7 +86,7 @@ protected:
             Writer_.OnListItem();
             Writer_.OnStringScalar(structType.GetMemberName(i));
             Writer_.OnListItem();
-            TSelf value(Writer_, ExtendedForm_);
+            TSelf value(Writer_, ExtendedForm_, PgCategoryProvider_);
             value.Save(structType.GetMemberType(i));
             Writer_.OnEndList();
         }
@@ -93,7 +98,7 @@ protected:
     void SaveListType(const TListType& listType) {
         SaveTypeHeader("ListType");
         Writer_.OnListItem();
-        TSelf item(Writer_, ExtendedForm_);
+        TSelf item(Writer_, ExtendedForm_, PgCategoryProvider_);
         item.Save(listType.GetItemType());
         Writer_.OnEndList();
     }
@@ -102,7 +107,7 @@ protected:
     void SaveStreamType(const TStreamType& streamType) {
         SaveTypeHeader("StreamType");
         Writer_.OnListItem();
-        TSelf item(Writer_, ExtendedForm_);
+        TSelf item(Writer_, ExtendedForm_, PgCategoryProvider_);
         item.Save(streamType.GetItemType());
         Writer_.OnEndList();
     }
@@ -111,7 +116,7 @@ protected:
     void SaveOptionalType(const TOptionalType& optionalType) {
         SaveTypeHeader("OptionalType");
         Writer_.OnListItem();
-        TSelf item(Writer_, ExtendedForm_);
+        TSelf item(Writer_, ExtendedForm_, PgCategoryProvider_);
         item.Save(optionalType.GetItemType());
         Writer_.OnEndList();
     }
@@ -120,7 +125,7 @@ protected:
     void SaveLinearType(const TLinearType& linearType) {
         SaveTypeHeader("LinearType");
         Writer_.OnListItem();
-        TSelf item(Writer_, ExtendedForm_);
+        TSelf item(Writer_, ExtendedForm_, PgCategoryProvider_);
         item.Save(linearType.GetItemType());
         Writer_.OnEndList();
     }
@@ -129,7 +134,7 @@ protected:
     void SaveDynamicLinearType(const TLinearType& linearType) {
         SaveTypeHeader("DynamicLinearType");
         Writer_.OnListItem();
-        TSelf item(Writer_, ExtendedForm_);
+        TSelf item(Writer_, ExtendedForm_, PgCategoryProvider_);
         item.Save(linearType.GetItemType());
         Writer_.OnEndList();
     }
@@ -138,10 +143,10 @@ protected:
     void SaveDictType(const TDictType& dictType) {
         SaveTypeHeader("DictType");
         Writer_.OnListItem();
-        TSelf key(Writer_, ExtendedForm_);
+        TSelf key(Writer_, ExtendedForm_, PgCategoryProvider_);
         key.Save(dictType.GetKeyType());
         Writer_.OnListItem();
-        TSelf val(Writer_, ExtendedForm_);
+        TSelf val(Writer_, ExtendedForm_, PgCategoryProvider_);
         val.Save(dictType.GetPayloadType());
         Writer_.OnEndList();
     }
@@ -153,7 +158,7 @@ protected:
         Writer_.OnBeginList();
         for (ui32 i = 0, e = tupleType.GetElementsCount(); i < e; ++i) {
             Writer_.OnListItem();
-            TSelf element(Writer_, ExtendedForm_);
+            TSelf element(Writer_, ExtendedForm_, PgCategoryProvider_);
             element.Save(tupleType.GetElementType(i));
         }
         Writer_.OnEndList();
@@ -181,7 +186,7 @@ protected:
         Writer_.OnListItem();
         Writer_.OnBeginList();
         Writer_.OnListItem();
-        TSelf ret(Writer_, ExtendedForm_);
+        TSelf ret(Writer_, ExtendedForm_, PgCategoryProvider_);
         ret.Save(callableType.GetReturnType());
         Writer_.OnEndList();
         // args
@@ -191,7 +196,7 @@ protected:
             Writer_.OnListItem();
             Writer_.OnBeginList();
             Writer_.OnListItem();
-            TSelf arg(Writer_, ExtendedForm_);
+            TSelf arg(Writer_, ExtendedForm_, PgCategoryProvider_);
             arg.Save(callableType.GetArgumentType(i));
             if (!callableType.GetArgumentName(i).empty()) {
                 Writer_.OnListItem();
@@ -214,7 +219,7 @@ protected:
     void SaveVariantType(const TVariantType& variantType) {
         SaveTypeHeader("VariantType");
         Writer_.OnListItem();
-        TSelf item(Writer_, ExtendedForm_);
+        TSelf item(Writer_, ExtendedForm_, PgCategoryProvider_);
         item.Save(variantType.GetUnderlyingType());
         Writer_.OnEndList();
     }
@@ -223,7 +228,7 @@ protected:
     void SaveBlockType(const TBlockType& blockType) {
         SaveTypeHeader("BlockType");
         Writer_.OnListItem();
-        TSelf item(Writer_, ExtendedForm_);
+        TSelf item(Writer_, ExtendedForm_, PgCategoryProvider_);
         item.Save(blockType.GetItemType());
         Writer_.OnEndList();
     }
@@ -232,7 +237,7 @@ protected:
     void SaveScalarType(const TScalarType& scalarType) {
         SaveTypeHeader("ScalarType");
         Writer_.OnListItem();
-        TSelf item(Writer_, ExtendedForm_);
+        TSelf item(Writer_, ExtendedForm_, PgCategoryProvider_);
         item.Save(scalarType.GetItemType());
         Writer_.OnEndList();
     }
@@ -440,7 +445,7 @@ TMaybe<typename TLoader::TType> DoLoadTypeFromYson(TLoader& loader, const NYT::T
         TVector<TString> argNames;
         TVector<ui64> argFlags;
         for (auto& item : node[3].AsList()) {
-            if (!item.IsList() || item.AsList().size() < 1 || item.AsList().size() > 3) {
+            if (!item.IsList() || item.AsList().empty() || item.AsList().size() > 3) {
                 loader.Error("Invalid callable type scheme");
                 return Nothing();
             }
@@ -504,7 +509,6 @@ TMaybe<typename TLoader::TType> DoLoadTypeFromYson(TLoader& loader, const NYT::T
     return Nothing();
 }
 
-bool ParseYson(NYT::TNode& res, const TStringBuf yson, IOutputStream& err);
+bool ParseYson(NYT::TNode& res, TStringBuf yson, IOutputStream& err);
 
-} // namespace NCommon
-} // namespace NYql
+} // namespace NYql::NCommon

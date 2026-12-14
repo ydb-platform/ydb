@@ -7,7 +7,13 @@
 #include <contrib/libs/apache/arrow/cpp/src/parquet/arrow/reader.h>
 #include <contrib/libs/apache/arrow/cpp/src/parquet/file_reader.h>
 
+#include <util/generic/yexception.h>
 #include <util/stream/file.h>
+#include <util/system/fstat.h>
+
+#ifdef _unix_
+#include <sys/stat.h>
+#endif
 
 namespace NYdbWorkload {
 
@@ -96,19 +102,21 @@ public:
         TVector<TString> lines;
         lines.reserve(Owner.Owner.Params.BulkSize);
         ui64 readBytes = 0;
+        ui64 position;
+        const bool trackLines = Owner.SizeUnit == EPortionSizeUnit::Line;
         with_lock(Lock) {
             TString line;
-            if (Owner.Owner.StateProcessor && Owner.Owner.StateProcessor->GetState().contains(Path)) {
-                auto position = Owner.Owner.StateProcessor->GetState().at(Path).Position;
+            const auto checkpoint = Owner.Owner.StateProcessor ? Owner.Owner.StateProcessor->GetPosition(Path) : std::nullopt;
+            if (checkpoint) {
                 switch (Owner.SizeUnit) {
                     case EPortionSizeUnit::Byte:
-                        while(position > ReadBytes) {
-                            ReadBytes += Decompressor->Skip(position - ReadBytes);
+                        while (*checkpoint > ReadBytes) {
+                            ReadBytes += Decompressor->Skip(*checkpoint - ReadBytes);
                         }
                         break;
                     case EPortionSizeUnit::Line:
                         TString line;
-                        while (position > ReadLines) {
+                        while (*checkpoint > ReadLines) {
                             if (auto read = Decompressor->ReadLine(line)) {
                                 ReadBytes += read;
                             } else {
@@ -120,6 +128,7 @@ public:
 
                 }
             }
+            position = trackLines ? ReadLines : ReadBytes;
             while (const auto read = Decompressor->ReadLine(line)) {
                 readBytes += read;
                 lines.emplace_back(line);
@@ -127,6 +136,8 @@ public:
                     break;
                 }
             }
+            ReadBytes += readBytes;
+            ReadLines += lines.size();
         }
         if (lines.empty()) {
             return {};
@@ -139,24 +150,13 @@ public:
             data << Header << Endl;
         }
         data << JoinSeq("\n", lines) << Endl;
-        const auto position = ReadBytes;
-        ReadBytes += readBytes;
-        ReadLines += lines.size();
-        auto getSize = [this, &readBytes, &lines](){
-            switch (Owner.SizeUnit) {
-                case EPortionSizeUnit::Byte:
-                    return readBytes;
-                case EPortionSizeUnit::Line:
-                    return lines.size();
-            }
-        };
         return MakeIntrusive<TDataPortionWithState>(
             Owner.Owner.StateProcessor.Get(),
             Owner.Owner.Params.GetFullTableName(Owner.TablePath.c_str()),
             Path,
             TDataPortion::TCsv(std::move(data), Foramt),
             position,
-            getSize()
+            trackLines ? lines.size() : readBytes
         );
     }
 
@@ -210,8 +210,9 @@ public:
         std::shared_ptr<arrow::RecordBatch> batchToSend;
         ui64 position = 0;
         with_lock(Lock) {
-            if (Owner.Owner.StateProcessor && Owner.Owner.StateProcessor->GetState().contains(Path)) {
-                auto positionInState = Owner.Owner.StateProcessor->GetState().at(Path).Position;
+            const auto savedPosition = Owner.Owner.StateProcessor ? Owner.Owner.StateProcessor->GetPosition(Path) : std::nullopt;
+            if (savedPosition) {
+                const auto positionInState = *savedPosition;
                 if (positionInState >= Size) {
                     return {};
                 }
@@ -269,14 +270,26 @@ private:
 
 void TWorkloadDataInitializerBase::TDataGenerator::AddFile(const TFsPath& path) {
     const auto name = path.GetName();
-    if (name.EndsWith(".tsv") || name.EndsWith(".tsv.gz")) {
+    const bool tsv = name.EndsWith(".tsv") || name.EndsWith(".tsv.gz");
+    const bool csv = name.EndsWith(".csv") || name.EndsWith(".csv.gz");
+    const TFileStat stat(path);
+    bool isFifo = false;
+#ifdef _unix_
+    isFifo = (csv || tsv) && S_ISFIFO(stat.Mode);
+#endif
+    if (!stat.IsFile() && !isFifo) {
+        throw yexception() << "Expected an import file: " << path;
+    }
+    if (tsv) {
         Files.push_back(MakeIntrusive<TTsvFile>(*this, path));
-    } else if (name.EndsWith(".csv") || name.EndsWith(".csv.gz")) {
+    } else if (csv) {
         Files.push_back(MakeIntrusive<TCsvFile>(*this, path));
 #if not defined(_win32_)
     } else if (name.EndsWith(".parquet")) {
         Files.push_back(MakeIntrusive<TParquetFile>(*this, path));
 #endif
+    } else {
+        throw yexception() << "Unsupported import file: " << path;
     }
     ++FilesCount;
 }

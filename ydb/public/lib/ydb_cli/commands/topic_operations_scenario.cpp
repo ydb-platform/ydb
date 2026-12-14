@@ -1,10 +1,14 @@
 #include "topic_readwrite_scenario.h"
 
+#include <ydb/public/lib/ydb_cli/common/scoped_driver.h>
+
 #include <ydb/public/lib/ydb_cli/commands/topic_workload/topic_workload_defines.h>
 #include <ydb/public/lib/ydb_cli/commands/topic_workload/topic_workload_describe.h>
 #include <ydb/public/lib/ydb_cli/commands/topic_workload/topic_workload_reader.h>
 #include <ydb/public/lib/ydb_cli/commands/topic_workload/topic_workload_keyed_writer.h>
 #include <ydb/public/lib/ydb_cli/commands/topic_workload/topic_workload_writer.h>
+#include <ydb/public/lib/ydb_cli/commands/topic_workload/topic_workload_configurator.h>
+#include <ydb/public/lib/ydb_cli/commands/topic_workload/topic_workload_params.h>
 #include <ydb/public/lib/ydb_cli/commands/ydb_common.h>
 #include <ydb/public/lib/ydb_cli/common/log.h>
 
@@ -52,6 +56,19 @@ void TTopicOperationsScenario::EnsureRatesIsValid() const
     Y_ENSURE_EX(BytesPerSec >= 0, TMisuseException() << "--bytes-per-sec should be non negative.");
 }
 
+void TTopicOperationsScenario::EnsureCodecOptionsAreValid() const
+{
+    if (BatchInnerCodecStr.empty()) {
+        return;
+    }
+
+    if ((NTopic::ECodec)Codec != NTopic::ECodec::KAFKA_BATCH) {
+        throw TMisuseException() << "--batch-inner-codec can be set only when --codec is kafka-batch";
+    }
+
+    TCommandWorkloadTopicParams::StrToBatchInnerCodec(BatchInnerCodecStr);
+}
+
 TString TTopicOperationsScenario::GetReadOnlyTableName() const
 {
     return TableName + "-ro";
@@ -81,9 +98,9 @@ void TTopicOperationsScenario::InitLog(TConfig& config)
 
 void TTopicOperationsScenario::InitDriver(TConfig& config)
 {
-    Driver =
-        std::make_unique<NYdb::TDriver>(TYdbCommand::CreateDriver(config,
-                                                                  std::unique_ptr<TLogBackend>(MakeLogBackend(config.VerbosityLevel).Release())));
+    Driver = std::make_unique<TScopedDriver>(TYdbCommand::CreateDriver(
+        config,
+        std::unique_ptr<TLogBackend>(MakeLogBackend(config.VerbosityLevel).Release())));
 }
 
 void TTopicOperationsScenario::InitStatsCollector()
@@ -205,6 +222,10 @@ void TTopicOperationsScenario::CreateTopic(const TString& topic,
         settings.AddAttribute("_cleanup_policy", "compact");
     }
 
+    if (PartitionsPerTablet.Defined()) {
+        settings.AddAttribute("_partitions_per_tablet", ToString(*PartitionsPerTablet));
+    }
+
     for (unsigned consumerIdx = 0; consumerIdx < consumerCount; ++consumerIdx) {
         settings
             .BeginAddConsumer(TCommandWorkloadTopicDescribe::GenerateConsumerName(ConsumerPrefix, consumerIdx))
@@ -253,6 +274,8 @@ void TTopicOperationsScenario::StartConsumerThreads(std::vector<std::future<void
                 .CommitPeriodMs = TxCommitIntervalMs != 0 ? TxCommitIntervalMs : CommitPeriodSeconds * 1000, // seconds to ms conversion,
                 .CommitMessages = CommitMessages,
                 .MaxMemoryUsageBytes = ConsumerMaxMemoryUsageBytes,
+                .PartitionMaxInflightBytes = PartitionMaxInflightBytes,
+                .DirectRead = DirectRead,
             };
 
             threads.push_back(std::async([readerParams = std::move(readerParams)]() { TTopicWorkloadReader::RetryableReaderLoop(readerParams); }));
@@ -278,6 +301,11 @@ void TTopicOperationsScenario::StartProducerThreads(std::vector<std::future<void
     bool useAutoPartitioning = NYdb::NTopic::EAutoPartitioningStrategy::Disabled != describeTopicResult.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy();
 
     auto count = std::make_shared<std::atomic_uint>();
+    TMaybe<ui32> batchInnerCodec;
+    if (!BatchInnerCodecStr.empty()) {
+        batchInnerCodec = TCommandWorkloadTopicParams::StrToBatchInnerCodec(BatchInnerCodecStr);
+    }
+
     for (ui32 writerIdx = 0; writerIdx < ProducerThreadCount; ++writerIdx) {
         TTopicWorkloadWriterParams writerParams{
             .TotalSec = TotalSec.Seconds(),
@@ -298,7 +326,9 @@ void TTopicOperationsScenario::StartProducerThreads(std::vector<std::future<void
             .PartitionSeed = partitionSeed,
             .Direct = Direct,
             .Codec = Codec,
+            .BatchInnerCodec = batchInnerCodec,
             .UseTransactions = UseTransactions,
+            .TrackProducerIdInTx = !NoTrackProducerIdInTx,
             .UseAutoPartitioning = useAutoPartitioning,
             .CommitIntervalMs = TxCommitIntervalMs != 0 ? TxCommitIntervalMs : CommitPeriodSeconds * 1000, // seconds to ms conversion
             .CommitMessages = CommitMessages,
@@ -307,6 +337,10 @@ void TTopicOperationsScenario::StartProducerThreads(std::vector<std::future<void
             .KeyCount = KeyCount,
             .KeySeed = writerIdx,
             .MaxMemoryUsageBytes = ProducerMaxMemoryUsageBytes,
+            .BatchFlushInterval = BatchFlushInterval,
+            .BatchFlushSizeBytes = BatchFlushSizeBytes,
+            .BatchFlushMessageCount = BatchFlushMessageCount,
+            .SdkProducerAsyncExecutionMode = SdkProducerAsyncExecutionMode,
         };
 
         if (KeyedWrites) {
@@ -326,6 +360,48 @@ void TTopicOperationsScenario::StartProducerThreads(std::vector<std::future<void
     while (*count != ProducerThreadCount) {
         Sleep(TDuration::MilliSeconds(10));
     }
+}
+
+void TTopicOperationsScenario::StartConfiguratorThread(std::vector<std::future<void>>& threads,
+                                                       const TString& database)
+{
+    if (!ConfigConsumerCount) {
+        return;
+    }
+
+    TTopicWorkloadConfiguratorParams params{
+        .TotalSec = TotalSec.Seconds(),
+        .WarmupSec = WarmupSec.Seconds(),
+        .Driver = *Driver,
+        .Log = Log,
+        .ErrorFlag = ErrorFlag,
+        .Database = database,
+        .TopicName = TopicName,
+        .ConsumerCount = ConfigConsumerCount
+    };
+    threads.push_back(std::async([params = std::move(params)]() { TTopicWorkloadWriterWorker::RetryableConfiguratorLoop(params); }));
+}
+
+void TTopicOperationsScenario::StartDescriberThread(std::vector<std::future<void>>& threads,
+                                                    const TString& database)
+{
+    if (!NeedDescribeTopic && DescribeConsumerName.empty()) {
+        return;
+    }
+
+    TTopicWorkloadDescriberParams params{
+        .TotalSec = TotalSec.Seconds(),
+        .WarmupSec = WarmupSec.Seconds(),
+        .Driver = *Driver,
+        .Log = Log,
+        .ErrorFlag = ErrorFlag,
+        .Database = database,
+        .TopicName = TopicName,
+        .ConsumerName = DescribeConsumerName,
+        .NeedDescribeTopic = NeedDescribeTopic,
+        .NeedDescribeConsumer = !DescribeConsumerName.empty()
+    };
+    threads.push_back(std::async([params = std::move(params)]() { TTopicWorkloadWriterWorker::RetryableDescriberLoop(params); }));
 }
 
 void TTopicOperationsScenario::JoinThreads(const std::vector<std::future<void>>& threads)
@@ -368,6 +444,24 @@ bool TTopicOperationsScenario::AnyOutgoingMessages() const
     WRITE_LOG(Log, ELogPriority::TLOG_EMERG, "No messages were written.");
 
     return false;
+}
+
+void TTopicOperationsScenario::ConfigMetadataMonitoringOptions(TClientCommand::TConfig& config)
+{
+    config.Opts->AddLongOption("configure-consumers", "Number of consumers to continuously add and remove from the topic")
+        .Optional()
+        .Hidden()
+        .DefaultValue(0)
+        .StoreResult(&ConfigConsumerCount);
+    config.Opts->AddLongOption("describe-topic", "Continuously call DescribeTopic method to monitor topic metadata")
+        .Optional()
+        .Hidden()
+        .DefaultValue(false)
+        .StoreTrue(&NeedDescribeTopic);
+    config.Opts->AddLongOption("describe-consumer", "Consumer name for which DescribeConsumer method will be called continuously")
+        .Optional()
+        .Hidden()
+        .StoreResult(&DescribeConsumerName);
 }
 
 }

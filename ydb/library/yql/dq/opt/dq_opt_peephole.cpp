@@ -10,12 +10,33 @@
 
 #include <util/generic/size_literals.h>
 #include <util/generic/bitmap.h>
+#include <util/generic/hash_set.h>
 
 namespace NYql::NDq {
 
 using namespace NYql::NNodes;
 
 namespace {
+
+void AssignJoinKeyColumn(
+    TExprNode::TPtr& keyAtom,
+    TStringBuf keyName,
+    ui32 keyIndex,
+    const TTypeAnnotationNode* keyType,
+    const TTypeAnnotationNode* dryType,
+    ui32 inputWidth,
+    THashSet<ui32>& seenKeyIndexes,
+    std::vector<std::pair<TString, const TTypeAnnotationNode*>>& convertedItems,
+    TExprContext& ctx)
+{
+    const bool duplicateKey = !seenKeyIndexes.insert(keyIndex).second;
+    if (keyType->Equals(*dryType) && !duplicateKey) {
+        keyAtom = ctx.NewAtom(keyAtom->Pos(), ctx.GetIndexAsString(keyIndex));
+    } else {
+        keyAtom = ctx.NewAtom(keyAtom->Pos(), ctx.GetIndexAsString(inputWidth + convertedItems.size()));
+        convertedItems.emplace_back(TString(keyName), dryType);
+    }
+}
 
 inline std::string_view GetTableLabel(const TExprBase& node) {
     static const std::string_view empty;
@@ -33,6 +54,33 @@ inline TString GetColumnName(std::string_view label, const TItemExprType *key) {
     }
 
     return ToString(key->GetName());
+}
+
+std::optional<ui32> FindJoinKeyIndex(const TStructExprType* itemType, TStringBuf keyName,
+    std::string_view tableLabel, bool leftSide, std::optional<ui32> keyPosition = std::nullopt) {
+    if (auto idx = itemType->FindItem(keyName)) {
+        return *idx;
+    }
+    if (!tableLabel.empty()) {
+        if (keyName.StartsWith(tableLabel) && keyName.size() > tableLabel.size() && keyName[tableLabel.size()] == '.') {
+            auto shortName = keyName.substr(tableLabel.size() + 1);
+            if (auto idx = itemType->FindItem(shortName)) {
+                return *idx;
+            }
+        }
+        TString prefixed = TString(tableLabel) + "." + TString(keyName);
+        if (auto idx = itemType->FindItem(prefixed)) {
+            return *idx;
+        }
+    }
+    if (keyPosition) {
+        const char* prefix = leftSide ? "_yql_dq_key_left_" : "_yql_dq_key_right_";
+        TString remappedName = TString(prefix) + ToString(*keyPosition);
+        if (auto idx = itemType->FindItem(remappedName)) {
+            return *idx;
+        }
+    }
+    return std::nullopt;
 }
 
 std::pair<TExprNode::TListType, TExprNode::TListType> JoinKeysToAtoms(TExprContext& ctx, const TDqJoinBase& join,
@@ -548,7 +596,7 @@ TExprNode::TPtr UnpackJoinedData(const TStructExprType* leftRowType, const TStru
 
 } //anonymous namespace end
 
-NNodes::TExprBase DqPeepholeRewriteJoinDict(const NNodes::TExprBase& node, TExprContext& ctx) {
+NNodes::TExprBase DqPeepholeRewriteJoinDict(const NNodes::TExprBase& node, TExprContext& ctx, TTypeAnnotationContext& typesCtx) {
     if (!node.Maybe<TDqPhyJoinDict>()) {
         return node;
     }
@@ -585,7 +633,7 @@ NNodes::TExprBase DqPeepholeRewriteJoinDict(const NNodes::TExprBase& node, TExpr
         } else if (rightKind){
             keyTypeItems.emplace_back(JoinDryKeyType(keyType2, keyType1, optKey, ctx));
         } else {
-            keyTypeItems.emplace_back(CommonType<true>(node.Pos(), DryType(keyType1, optKey, ctx), DryType(keyType2, optKey, ctx), ctx));
+            keyTypeItems.emplace_back(CommonType<true>(node.Pos(), DryType(keyType1, optKey, ctx), DryType(keyType2, optKey, ctx), ctx, typesCtx));
             optKey = optKey && !filter;
         }
         badKey = !keyTypeItems.back();
@@ -864,6 +912,198 @@ NNodes::TExprBase DqPeepholeRewriteLength(const NNodes::TExprBase& node, TExprCo
         .Done();
 }
 
+namespace {
+
+struct THashJoinCoreInputs {
+    TExprNode::TPtr LeftWideFlow;
+    TExprNode::TPtr RightWideFlow;
+    TExprNode::TListType LeftKeyColumns;
+    TExprNode::TListType RightKeyColumns;
+    std::vector<TString> FullColNames;
+    TVector<ui32> Keep;
+    ui32 TotalColumns = 0;
+};
+
+// Wide row layout of the join output: [L base][L converted][R base][R converted]
+THashJoinCoreInputs PrepareHashJoinCoreInputs(const TDqJoinBase& join, TExprContext& ctx) {
+    const auto pos = join.Pos();
+    THashJoinCoreInputs result;
+
+    const TString leftTableLabel(GetTableLabel(join.LeftLabel()));
+    const TString rightTableLabel(GetTableLabel(join.RightLabel()));
+
+    auto [leftKeyColumnNodes, rightKeyColumnNodes] = JoinKeysToAtoms(ctx, join, leftTableLabel, rightTableLabel);
+
+    const auto itemTypeLeft = GetSequenceItemType(join.LeftInput(), false, ctx)->Cast<TStructExprType>();
+    const auto itemTypeRight = GetSequenceItemType(join.RightInput(), false, ctx)->Cast<TStructExprType>();
+    const bool withRight = join.JoinType().Value() != "LeftOnly" && join.JoinType().Value() != "LeftSemi";
+
+    for (const auto* item : itemTypeLeft->GetItems()) {
+        TString name(item->GetName());
+        if (leftTableLabel) {
+            name = leftTableLabel + "." + name;
+        }
+        result.FullColNames.push_back(name);
+    }
+
+    if (withRight) {
+        for (const auto* item : itemTypeRight->GetItems()) {
+            TString name(item->GetName());
+            if (rightTableLabel) {
+                name = rightTableLabel + "." + name;
+            }
+            result.FullColNames.push_back(name);
+        }
+    }
+
+    std::vector<std::pair<TString, const TTypeAnnotationNode*>> leftConvertedItems;
+    std::vector<std::pair<TString, const TTypeAnnotationNode*>> rightConvertedItems;
+    THashSet<ui32> seenLeftKeyIndexes;
+    THashSet<ui32> seenRightKeyIndexes;
+
+    // Process key types and conversions (similar to GraceJoin / New RBO logic).
+    YQL_ENSURE(leftKeyColumnNodes.size() == rightKeyColumnNodes.size());
+    for (auto i = 0U; i < leftKeyColumnNodes.size(); ++i) {
+
+        auto leftName = leftKeyColumnNodes[i]->Content();
+        auto leftIndex = FindJoinKeyIndex(itemTypeLeft, leftName, leftTableLabel, true, i);
+        YQL_ENSURE(leftIndex, "Left join key column '" << leftName << "' not found in left input type (left label: '" << leftTableLabel << "')");
+        const auto keyTypeLeft = itemTypeLeft->GetItems()[*leftIndex]->GetItemType();
+
+        auto rightName = rightKeyColumnNodes[i]->Content();
+        auto rightIndex = FindJoinKeyIndex(itemTypeRight, rightName, rightTableLabel, false, i);
+        YQL_ENSURE(rightIndex, "Right join key column '" << rightName << "' not found in right input type (right label: '" << rightTableLabel << "')");
+        const auto keyTypeRight = itemTypeRight->GetItems()[*rightIndex]->GetItemType();
+
+        bool hasOptional = false;
+        auto dryType = JoinDryKeyType(keyTypeLeft, keyTypeRight, hasOptional, ctx);
+
+        const TString leftMemberName(itemTypeLeft->GetItems()[*leftIndex]->GetName());
+        const TString rightMemberName(itemTypeRight->GetItems()[*rightIndex]->GetName());
+        AssignJoinKeyColumn(leftKeyColumnNodes[i], leftMemberName, *leftIndex, keyTypeLeft, dryType,
+                            itemTypeLeft->GetSize(), seenLeftKeyIndexes, leftConvertedItems, ctx);
+        AssignJoinKeyColumn(rightKeyColumnNodes[i], rightMemberName, *rightIndex, keyTypeRight, dryType,
+                            itemTypeRight->GetSize(), seenRightKeyIndexes, rightConvertedItems, ctx);
+    }
+
+    result.LeftWideFlow = ExpandJoinInput(*itemTypeLeft,
+        ctx.NewCallable(join.LeftInput().Pos(), "ToFlow", {join.LeftInput().Ptr()}),
+        ctx, leftConvertedItems, pos);
+    result.RightWideFlow = ExpandJoinInput(*itemTypeRight,
+        ctx.NewCallable(join.RightInput().Pos(), "ToFlow", {join.RightInput().Ptr()}),
+        ctx, rightConvertedItems, pos);
+    result.LeftKeyColumns = std::move(leftKeyColumnNodes);
+    result.RightKeyColumns = std::move(rightKeyColumnNodes);
+
+    const ui32 leftBase = itemTypeLeft->GetSize();
+    const ui32 leftConv = leftConvertedItems.size();
+    const ui32 rightBase = withRight ? itemTypeRight->GetSize() : 0;
+    const ui32 rightConv = withRight ? rightConvertedItems.size() : 0;
+    result.TotalColumns = leftBase + leftConv + rightBase + rightConv;
+
+    result.Keep.reserve(result.FullColNames.size());
+    for (ui32 i = 0; i < leftBase; ++i) {
+        result.Keep.push_back(i);
+    }
+    const ui32 rightStart = leftBase + leftConv;
+    for (ui32 i = 0; i < rightBase; ++i) {
+        result.Keep.push_back(rightStart + i);
+    }
+    return result;
+}
+
+TExprNode::TPtr NarrowHashJoinCoreOutput(TExprNode::TPtr&& wideFlow, const THashJoinCoreInputs& inputs,
+    TPositionHandle pos, TExprContext& ctx)
+{
+    return ctx.Builder(pos)
+        .Callable("NarrowMap")
+            .Add(0, std::move(wideFlow))
+            .Lambda(1)
+                .Params("output", inputs.TotalColumns)
+                .Callable("AsStruct")
+                    .Do([&](TExprNodeBuilder& parent) -> TExprNodeBuilder& {
+                        ui32 i = 0U;
+                        for (const auto& colName : inputs.FullColNames) {
+                            parent.List(i)
+                                .Atom(0, colName)
+                                .Arg(1, "output", inputs.Keep[i])
+                            .Seal();
+                            i++;
+                        }
+                        return parent;
+                    })
+                .Seal()
+            .Seal()
+        .Seal()
+        .Build();
+}
+
+bool HasBlockChannelInput(const TExprBase& input) {
+    const TExprNode* current = input.Raw();
+    while (current) {
+        if (const auto type = current->GetTypeAnn(); type && IsWideSequenceBlockType(*type)) {
+            return true;
+        }
+        if (!current->IsCallable() || !current->ChildrenSize()) {
+            break;
+        }
+        const auto callableName = current->Content();
+        if (callableName == "WideFromBlocks"sv) {
+            return true;
+        }
+        if (callableName == "WideToBlocks"sv) {
+            return false;
+        }
+        if (callableName != "ToFlow"sv
+            && callableName != "FromFlow"sv
+            && callableName != "NarrowMap"sv
+            && callableName != "ExpandMap"sv
+            && callableName != "WideMap"sv)
+        {
+            break;
+        }
+        current = current->Child(0);
+    }
+    return false;
+}
+
+} // anonymous namespace
+
+TExprBase DqPeepholeChooseHashJoin(const TExprBase& node, TExprContext& ctx) {
+    if (!node.Maybe<TDqPhyHashJoin>()) {
+        return node;
+    }
+    const auto join = node.Cast<TDqPhyHashJoin>();
+
+    const bool useBlocks = HasBlockChannelInput(join.LeftInput()) && HasBlockChannelInput(join.RightInput());
+    return TExprBase(ctx.RenameNode(join.Ref(), useBlocks
+        ? TDqPhyBlockHashJoin::CallableName()
+        : TDqPhyScalarHashJoin::CallableName()));
+}
+
+TExprBase DqPeepholeRewriteScalarHashJoin(const TExprBase& node, TExprContext& ctx) {
+    if (!node.Maybe<TDqPhyScalarHashJoin>()) {
+        return node;
+    }
+    const auto join = node.Cast<TDqPhyScalarHashJoin>();
+    const auto pos = join.Pos();
+
+    auto inputs = PrepareHashJoinCoreInputs(join, ctx);
+
+    auto joinCore = Build<TDqScalarHashJoinCore>(ctx, pos)
+        .LeftInput(inputs.LeftWideFlow)
+        .RightInput(inputs.RightWideFlow)
+        .JoinKind(join.JoinType())
+        .LeftKeyColumns(ctx.NewList(pos, std::move(inputs.LeftKeyColumns)))
+        .RightKeyColumns(ctx.NewList(pos, std::move(inputs.RightKeyColumns)))
+        .LeftKeysColumnNames(join.LeftJoinKeyNames())
+        .RightKeysColumnNames(join.RightJoinKeyNames())
+        .Settings(join.Settings())
+        .Done();
+
+    return TExprBase(NarrowHashJoinCoreOutput(joinCore.Ptr(), inputs, pos, ctx));
+}
+
 TExprBase DqPeepholeRewriteBlockHashJoin(const TExprBase& node, TExprContext& ctx) {
     if (!node.Maybe<TDqPhyBlockHashJoin>()) {
         return node;
@@ -871,96 +1111,18 @@ TExprBase DqPeepholeRewriteBlockHashJoin(const TExprBase& node, TExprContext& ct
     const auto blockHashJoin = node.Cast<TDqPhyBlockHashJoin>();
     const auto pos = blockHashJoin.Pos();
 
-    // Extract table labels from TDqJoinBase API
-    const TString leftTableLabel(GetTableLabel(blockHashJoin.LeftLabel()));
-    const TString rightTableLabel(GetTableLabel(blockHashJoin.RightLabel()));
-
-    // Extract key columns using TDqJoinBase API
-    auto [leftKeyColumnNodes, rightKeyColumnNodes] = JoinKeysToAtoms(ctx, blockHashJoin, leftTableLabel, rightTableLabel);
-
-    const auto itemTypeLeft = GetSequenceItemType(blockHashJoin.LeftInput(), false, ctx)->Cast<TStructExprType>();
-    const auto itemTypeRight = GetSequenceItemType(blockHashJoin.RightInput(), false, ctx)->Cast<TStructExprType>();
-
-    TExprNode::TListType leftRenames, rightRenames;
-    std::vector<TString> fullColNames;
-    ui32 outputIndex = 0;
-
-    // Build renames and full column names for left side
-    for (auto i = 0u; i < itemTypeLeft->GetSize(); i++) {
-        TString name(itemTypeLeft->GetItems()[i]->GetName());
-        if (leftTableLabel) {
-            name = leftTableLabel + "." + name;
-        }
-        fullColNames.push_back(name);
-        leftRenames.emplace_back(ctx.NewAtom(pos, ctx.GetIndexAsString(i)));
-        leftRenames.emplace_back(ctx.NewAtom(pos, ctx.GetIndexAsString(outputIndex++)));
-    }
-
-    // Build renames and full column names for right side
-    if (blockHashJoin.JoinType().Value() != "LeftOnly" && blockHashJoin.JoinType().Value() != "LeftSemi") {
-        for (auto i = 0u; i < itemTypeRight->GetSize(); i++) {
-            TString name(itemTypeRight->GetItems()[i]->GetName());
-            if (rightTableLabel) {
-                name = rightTableLabel + "." + name;
-            }
-            fullColNames.push_back(name);
-            rightRenames.emplace_back(ctx.NewAtom(pos, ctx.GetIndexAsString(i)));
-            rightRenames.emplace_back(ctx.NewAtom(pos, ctx.GetIndexAsString(outputIndex++)));
-        }
-    }
-
-    std::vector<std::pair<TString, const TTypeAnnotationNode*>> leftConvertedItems;
-    std::vector<std::pair<TString, const TTypeAnnotationNode*>> rightConvertedItems;
-
-    // Process key types and conversions (similar to GraceJoin logic)
-    YQL_ENSURE(leftKeyColumnNodes.size() == rightKeyColumnNodes.size());
-    for (auto i = 0U; i < leftKeyColumnNodes.size(); ++i) {
-
-        auto leftName = leftKeyColumnNodes[i]->Content();
-        auto leftIndex = itemTypeLeft->FindItem(leftName);
-        YQL_ENSURE(leftIndex);
-        const auto keyTypeLeft = itemTypeLeft->GetItems()[*leftIndex]->GetItemType();
-
-        auto rightName = rightKeyColumnNodes[i]->Content();
-        auto rightIndex = itemTypeRight->FindItem(rightName);
-        YQL_ENSURE(rightIndex);
-        const auto keyTypeRight = itemTypeRight->GetItems()[*rightIndex]->GetItemType();
-
-        bool hasOptional = false;
-        auto dryType = JoinDryKeyType(keyTypeLeft, keyTypeRight, hasOptional, ctx);
-
-        if (keyTypeLeft->Equals(*dryType)) {
-            leftKeyColumnNodes[i] = ctx.NewAtom(leftKeyColumnNodes[i]->Pos(), ctx.GetIndexAsString(*leftIndex));
-        } else {
-            leftKeyColumnNodes[i] = ctx.NewAtom(leftKeyColumnNodes[i]->Pos(), ctx.GetIndexAsString(itemTypeLeft->GetSize() + leftConvertedItems.size()));
-            leftConvertedItems.emplace_back(leftName, dryType);
-        }
-        if (keyTypeRight->Equals(*dryType)) {
-            rightKeyColumnNodes[i] = ctx.NewAtom(rightKeyColumnNodes[i]->Pos(), ctx.GetIndexAsString(*rightIndex));
-        } else {
-            rightKeyColumnNodes[i] = ctx.NewAtom(rightKeyColumnNodes[i]->Pos(), ctx.GetIndexAsString(itemTypeRight->GetSize() + rightConvertedItems.size()));
-            rightConvertedItems.emplace_back(rightName, dryType);
-        }
-    }
-
-    // Expand inputs to wide flows (using ExpandJoinInput like GraceJoin)
-    auto leftWideFlow = ExpandJoinInput(*itemTypeLeft,
-        ctx.NewCallable(blockHashJoin.LeftInput().Pos(), "ToFlow", {blockHashJoin.LeftInput().Ptr()}),
-        ctx, leftConvertedItems, pos);
-    auto rightWideFlow = ExpandJoinInput(*itemTypeRight,
-        ctx.NewCallable(blockHashJoin.RightInput().Pos(), "ToFlow", {blockHashJoin.RightInput().Ptr()}),
-        ctx, rightConvertedItems, pos);
+    auto inputs = PrepareHashJoinCoreInputs(blockHashJoin, ctx);
 
     // Convert wide flows to wide streams
     auto leftInput = ctx.Builder(pos)
         .Callable("FromFlow")
-            .Add(0, std::move(leftWideFlow))
+            .Add(0, std::move(inputs.LeftWideFlow))
         .Seal()
         .Build();
 
     auto rightInput = ctx.Builder(pos)
         .Callable("FromFlow")
-            .Add(0, std::move(rightWideFlow))
+            .Add(0, std::move(inputs.RightWideFlow))
         .Seal()
         .Build();
 
@@ -986,14 +1148,16 @@ TExprBase DqPeepholeRewriteBlockHashJoin(const TExprBase& node, TExprContext& ct
             .Build();
     }
 
-    // Build block hash join - now inputs are guaranteed to be blocks
     auto blockJoinCore = ctx.Builder(pos)
         .Callable("BlockHashJoinCore")
             .Add(0, std::move(leftInput))
             .Add(1, std::move(rightInput))
             .Add(2, blockHashJoin.JoinType().Ptr())
-            .Add(3, ctx.NewList(pos, std::move(leftKeyColumnNodes)))
-            .Add(4, ctx.NewList(pos, std::move(rightKeyColumnNodes)))
+            .Add(3, ctx.NewList(pos, std::move(inputs.LeftKeyColumns)))
+            .Add(4, ctx.NewList(pos, std::move(inputs.RightKeyColumns)))
+            .Add(5, blockHashJoin.LeftJoinKeyNames().Ptr())
+            .Add(6, blockHashJoin.RightJoinKeyNames().Ptr())
+            .Add(7, blockHashJoin.Settings().Ptr())
         .Seal()
         .Build();
 
@@ -1007,51 +1171,16 @@ TExprBase DqPeepholeRewriteBlockHashJoin(const TExprBase& node, TExprContext& ct
             .Build();
     }
 
-    // Wide row layout: [L base][L converted][R base][R converted]
-    const ui32 leftBase = itemTypeLeft->GetSize();
-    const ui32 leftConv = leftConvertedItems.size();
-    const ui32 rightBase = (blockHashJoin.JoinType().Value() != "LeftOnly" && blockHashJoin.JoinType().Value() != "LeftSemi")
-        ? itemTypeRight->GetSize() : 0;
-    const ui32 rightConv = (blockHashJoin.JoinType().Value() != "LeftOnly" && blockHashJoin.JoinType().Value() != "LeftSemi")
-        ? rightConvertedItems.size() : 0;
-    const ui32 totalColumns = leftBase + leftConv + rightBase + rightConv;
-
-    TVector<ui32> keep;
-    keep.reserve(fullColNames.size());
-    for (ui32 i = 0; i < leftBase; ++i) keep.push_back(i);
-    const ui32 rightStart = leftBase + leftConv;
-    for (ui32 i = 0; i < rightBase; ++i) keep.push_back(rightStart + i);
-
-    // Structure the result using NarrowMap (complete processing)
-    auto result = ctx.Builder(pos)
-        .Callable("NarrowMap")
-            .Callable(0, "ToFlow")
-                .Add(0, std::move(wideResult))
-            .Seal()
-            .Lambda(1)
-                .Params("output", totalColumns)
-                .Callable("AsStruct")
-                    .Do([&](TExprNodeBuilder& parent) -> TExprNodeBuilder& {
-                        ui32 i = 0U;
-                        for (const auto& colName : fullColNames) {
-                            parent.List(i)
-                                .Atom(0, colName)
-                                .Arg(1, "output", keep[i])
-                            .Seal();
-                            i++;
-                        }
-                        return parent;
-                    })
-                .Seal()
-            .Seal()
-        .Seal()
-        .Build();
-
-    return TExprBase(result);
+    return TExprBase(NarrowHashJoinCoreOutput(ctx.NewCallable(pos, "ToFlow", {std::move(wideResult)}), inputs, pos, ctx));
 }
 
-NNodes::TExprBase DqPeepholeRewriteWideCombiner(const NNodes::TExprBase& node, TExprContext& ctx, const bool rewritingFinalAggregator, const bool useBlocks)
-{
+NNodes::TExprBase DqPeepholeRewriteWideCombiner(
+    const NNodes::TExprBase& node,
+    TExprContext& ctx,
+    const bool rewritingFinalAggregator,
+    const bool useBlocks,
+    const bool exportTypeInfo
+) {
     if (!node.Maybe<TCoWideCombiner>()) {
         return node;
     }
@@ -1093,10 +1222,33 @@ NNodes::TExprBase DqPeepholeRewriteWideCombiner(const NNodes::TExprBase& node, T
         outputIsFlow = *outputKind;
     }
 
+    auto expandTypeAnnFromNode = [&](const NNodes::TExprBase& src) -> TExprNode::TPtr {
+        if (const TTypeAnnotationNode* typeAnn; src.Ptr() && (typeAnn = src.Ptr()->GetTypeAnn())) {
+            return ExpandType(node.Pos(), *typeAnn, ctx);
+        } else {
+            return ctx.NewList(node.Pos(), {});
+        }
+    };
+
+    auto exportTypeAnnotations = [&](TDqPhyHashCombine& dest, const NNodes::TExprBase& input) -> void {
+        if (!exportTypeInfo) {
+            return;
+        }
+
+        auto children = dest.Ptr()->ChildrenList();
+        TExprNode::TListType typeInfos;
+        typeInfos.push_back(expandTypeAnnFromNode(input));
+        typeInfos.push_back(expandTypeAnnFromNode(wideCombiner.KeyExtractor()));
+        typeInfos.push_back(expandTypeAnnFromNode(wideCombiner.InitHandler()));
+        typeInfos.push_back(expandTypeAnnFromNode(dest));
+        children.push_back(ctx.NewList(node.Pos(), std::move(typeInfos)));
+        dest.Ptr()->ChangeChildrenInplace(std::move(children));
+    };
+
     bool inputIsBlocks = false;
 
     if (simpleReplace) {
-        return Build<TDqPhyHashCombine>(ctx, node.Pos())
+        auto dqPhyCombine = Build<TDqPhyHashCombine>(ctx, node.Pos())
             .Input(wideCombiner.Input())
             .MemLimit(wideCombiner.MemLimit())
             .KeyExtractor(copyLambda(wideCombiner.KeyExtractor()))
@@ -1104,6 +1256,8 @@ NNodes::TExprBase DqPeepholeRewriteWideCombiner(const NNodes::TExprBase& node, T
             .UpdateHandler(copyLambda(wideCombiner.UpdateHandler()))
             .FinishHandler(copyLambda(wideCombiner.FinishHandler()))
         .Done();
+        exportTypeAnnotations(dqPhyCombine, wideCombiner.Input());
+        return dqPhyCombine;
     }
 
     while (input->IsCallable()) {
@@ -1137,6 +1291,8 @@ NNodes::TExprBase DqPeepholeRewriteWideCombiner(const NNodes::TExprBase& node, T
         .UpdateHandler(copyLambda(wideCombiner.UpdateHandler()))
         .FinishHandler(copyLambda(wideCombiner.FinishHandler()))
     .Done();
+
+    exportTypeAnnotations(dqPhyCombine, wrappedInput);
 
     auto dqPhyCombinePtr = dqPhyCombine.Ptr();
 
@@ -1176,18 +1332,18 @@ NNodes::TExprBase DqPeepholeRewriteWideCombiner(const NNodes::TExprBase& node, T
     return NNodes::TExprBase(dqPhyCombinePtr);
 }
 
-NNodes::TExprBase DqPeepholeRewriteWideCombinerToDqHashAggregator(const NNodes::TExprBase& node, TExprContext& ctx, const bool useBlocks) {
+NNodes::TExprBase DqPeepholeRewriteWideCombinerToDqHashAggregator(const NNodes::TExprBase& node, TExprContext& ctx, const bool useBlocks, const bool exportTypeInfo) {
     if (!node.Maybe<TCoWideCombiner>()) {
         return node;
     }
-    return DqPeepholeRewriteWideCombiner(node, ctx, true, useBlocks);
+    return DqPeepholeRewriteWideCombiner(node, ctx, true, useBlocks, exportTypeInfo);
 }
 
-NNodes::TExprBase DqPeepholeRewriteWideCombinerToDqHashCombiner(const NNodes::TExprBase& node, TExprContext& ctx, const bool useBlocks) {
+NNodes::TExprBase DqPeepholeRewriteWideCombinerToDqHashCombiner(const NNodes::TExprBase& node, TExprContext& ctx, const bool useBlocks, const bool exportTypeInfo) {
     if (!node.Maybe<TCoWideCombiner>()) {
         return node;
     }
-    return DqPeepholeRewriteWideCombiner(node, ctx, false, useBlocks);
+    return DqPeepholeRewriteWideCombiner(node, ctx, false, useBlocks, exportTypeInfo);
 } // namespace NYql::NDq
 
 }

@@ -1,11 +1,16 @@
 #pragma once
 
 #include <ydb/core/kafka_proxy/kafka_events.h>
+#include <ydb/core/kafka_proxy/kafka_consumer_protocol.h>
 #include <ydb/core/kafka_proxy/kafka_messages.h>
 #include <ydb/core/kafka_proxy/kafka_topic_partition.h>
 #include <ydb/core/kafka_proxy/actors/actors.h>
 
+#include <util/network/socket.h>
 #include <util/system/tempfile.h>
+
+#include <memory>
+#include <string_view>
 
 using namespace NKafka;
 
@@ -50,17 +55,29 @@ class TKafkaTestClient {
     public:
         TKafkaTestClient(ui16 port, const TString clientName = "TestClient");
 
+        // Connects over TLS and presents a client certificate (mTLS)
+        TKafkaTestClient(ui16 port, std::string_view clientCertPem, std::string_view clientKeyPem,
+                         std::string_view caCertPem, const TString clientName = "TestClient");
+        ~TKafkaTestClient();
+
+        void SetSocketTimeout(ui32 seconds);
+
+        SOCKET GetRawSocket() const {
+            return (SOCKET)Socket;
+        }
+
         template <std::derived_from<TApiMessage> T>
         void WriteToSocket(TRequestHeaderData& header, T& request) {
-            Write(So, &header, &request);
+            Write(*So, &header, &request);
         }
 
         template <std::derived_from<TApiMessage> T>
         TMessagePtr<T> ReadResponse(TRequestHeaderData& header) {
-            return Read<T>(Si, &header);
+            return Read<T>(*Si, &header);
         }
 
         TMessagePtr<TApiVersionsResponseData> ApiVersions(bool silent = false);
+        TMessagePtr<TApiVersionsResponseData> ApiVersionsAtVersion(TKafkaVersion version, bool silent = false);
 
         TMessagePtr<TMetadataResponseData> Metadata(const TVector<TString>& topics = {}, bool allowAutoTopicCreation = true);
 
@@ -74,11 +91,15 @@ class TKafkaTestClient {
 
         TMessagePtr<TInitProducerIdResponseData> InitProducerId(const std::optional<TString>& transactionalId = {}, ui64 txnTimeoutMs = 1000);
 
-        TMessagePtr<TOffsetCommitResponseData> OffsetCommit(TString groupId, std::unordered_map<TString, std::vector<NKafka::TEvKafka::PartitionConsumerOffset>> topicToConsumerOffsets);
-
+        TMessagePtr<TOffsetCommitResponseData> OffsetCommit(TString groupId,
+                            std::unordered_map<TString, std::vector<NKafka::TEvKafka::PartitionConsumerOffset>> topicToConsumerOffsets,
+                            std::optional<i32> generationId = std::nullopt);
+        
         TMessagePtr<TProduceResponseData> Produce(const TString& topicName, ui32 partition, const TKafkaRecordBatch& batch);
 
         TMessagePtr<TProduceResponseData> Produce(const TString& topicName, const std::vector<std::pair<ui32, TKafkaRecordBatch>>& msgs, const std::optional<TString>& transactionalId = {});
+
+        TMessagePtr<TProduceResponseData> Produce(const TString& topicName, ui32 partition, const TKafkaBytes& records);
 
         TMessagePtr<TProduceResponseData> Produce(const TTopicPartition& topicPartition,
                                                   const std::vector<std::pair<TString, TString>>& keyValueMessages,
@@ -93,9 +114,9 @@ class TKafkaTestClient {
 
         TMessagePtr<TProduceResponseData> ReadLastResult(i32 customCorrelationId = -1);
 
-        TMessagePtr<TListOffsetsResponseData> ListOffsets(std::vector<std::pair<i32,i64>>& partitions, const TString& topic);
+        TMessagePtr<TListOffsetsResponseData> ListOffsets(std::vector<std::pair<i32,i64>>& partitions, const TString& topic, i8 isolationLevel = 0);
 
-        TMessagePtr<TJoinGroupResponseData> JoinGroup(std::vector<TString>& topics, TString& groupId, TString protocolName, i32 heartbeatTimeout = 1000000);
+        TMessagePtr<TJoinGroupResponseData> JoinGroup(std::vector<TString>& topics, TString& groupId, TString protocolName, i32 heartbeatTimeout = 1000000, bool emptyMetadata = false);
 
         TMessagePtr<TSyncGroupResponseData> SyncGroup(TString& memberId, ui64 generationId, TString& groupId, std::vector<NKafka::TSyncGroupRequestData::TSyncGroupRequestAssignment> assignments, TString& protocolName);
 
@@ -127,8 +148,10 @@ class TKafkaTestClient {
 
         TMessagePtr<TDescribeGroupsResponseData> DescribeGroups(const std::vector<std::optional<TString>>& groups);
 
+        TMessagePtr<TFindCoordinatorResponseData> FindCoordinator(const TString& key, i8 keyType = 0);
+
         TMessagePtr<TFetchResponseData> Fetch(const std::vector<std::pair<TKafkaUuid, std::vector<i32>>>& topics, i64 offset = 0);
-        TMessagePtr<TFetchResponseData> Fetch(const std::vector<std::pair<TString, std::vector<i32>>>& topics, i64 offset = 0);
+        TMessagePtr<TFetchResponseData> Fetch(const std::vector<std::pair<TString, std::vector<i32>>>& topics, i64 offset = 0, i8 isolationLevel = 0);
         void ValidateNoDataInTopics(const std::vector<std::pair<TString, std::vector<i32>>>& topics, i64 offset = 0);
 
         TMessagePtr<TCreateTopicsResponseData> CreateTopics(std::vector<TTopicConfig> topicsToCreate, bool validateOnly = false);
@@ -164,18 +187,23 @@ class TKafkaTestClient {
 
     protected:
         ui32 NextCorrelation();
-        void Write(TSocketOutput& so, TApiMessage* request, TKafkaVersion version, bool silent = false);
-        void Write(TSocketOutput& so, TRequestHeaderData* header, TApiMessage* request, bool silent = false);
+        void Write(IOutputStream& so, TApiMessage* request, TKafkaVersion version, bool silent = false);
+        void Write(IOutputStream& so, TRequestHeaderData* header, TApiMessage* request, bool silent = false);
         template <std::derived_from<TApiMessage> T>
-        TMessagePtr<T> Read(TSocketInput& si, TRequestHeaderData* requestHeader);
+        TMessagePtr<T> Read(IInputStream& si, TRequestHeaderData* requestHeader);
         void Print(const TBuffer& buffer);
         void FillTopicsFromJoinGroupMetadata(TKafkaBytes& metadata, THashSet<TString>& topics);
 
     private:
+        struct TSslConnection;
+
         TNetworkAddress Addr;
         TSocket Socket;
-        TSocketOutput So;
-        TSocketInput Si;
+        TSocketOutput PlainSo;
+        TSocketInput PlainSi;
+        IOutputStream* So;
+        IInputStream* Si;
+        std::unique_ptr<TSslConnection> Ssl;
 
         ui32 Correlation;
         TString ClientName;

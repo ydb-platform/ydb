@@ -11,6 +11,7 @@ PEERDIR(
 SRCS(
     codec.cpp
     codec_detail.cpp
+    xor_codec.cpp
 )
 
 IF (OPENSOURCE)
@@ -20,6 +21,12 @@ ELSE()
 ENDIF()
 
 END()
+
+IF (NOT OPENSOURCE)
+    RECURSE(
+        benchmark
+    )
+ENDIF()
 
 RECURSE_FOR_TESTS(
     unittests

@@ -30,8 +30,10 @@ NBoot::TLoadBlobs::TLoadBlobs(IStep *owner, NPageCollection::TLargeGlobId largeG
     Logic->LoadEntry(this);
 }
 
-TExecutorBootLogic::TExecutorBootLogic(IOps *ops, const TActorId &self, ui64 bootAttempt, TTabletStorageInfo *info, ui64 maxBytesInFly)
+TExecutorBootLogic::TExecutorBootLogic(IOps *ops, IExecutorPageCache& pageCache, const TActorId &self,
+    ui64 bootAttempt, TTabletStorageInfo *info, ui64 maxBytesInFly)
     : Ops(ops)
+    , PageCache(pageCache)
     , SelfId(self)
     , BootAttempt(bootAttempt)
     , Info(info)
@@ -44,6 +46,8 @@ TExecutorBootLogic::TExecutorBootLogic(IOps *ops, const TActorId &self, ui64 boo
 
 TExecutorBootLogic::~TExecutorBootLogic()
 {
+    PageCacheWaiter.Drop();
+    CancelMetadataLoads();
     LoadBlobQueue.Clear();
 
     Loads.clear();
@@ -112,6 +116,18 @@ TExecutorBootLogic::EOpResult TExecutorBootLogic::ReceiveBoot(
 
     if (msg->DependencyGraph) {
         StartLeaseWaiter(BootTimestamp, *msg->DependencyGraph);
+
+        for (const auto &entry : msg->DependencyGraph->Entries) {
+            for (const auto &blobId : entry.References) {
+                SeenBlob(blobId);
+            }
+            for (const auto &blobId : entry.GcDiscovered) {
+                SeenBlob(blobId);
+            }
+            for (const auto &blobId : entry.GcLeft) {
+                SeenBlob(blobId);
+            }
+        }
     }
 
     Steps->Spawn<NBoot::TStages>(std::move(msg->DependencyGraph), nullptr);
@@ -149,13 +165,27 @@ void TExecutorBootLogic::PrepareEnv(bool follower, ui32 gen, TExecutorCaches cac
         auto &steppedCookieAllocatorFactory = *(State().SteppedCookieAllocatorFactory = new NBoot::TSteppedCookieAllocatorFactory(*Info, gen));
 
         State().Waste = new NSnap::TWaste(gen);
-        Result().GcLogic = new TExecutorGCLogic(Info, steppedCookieAllocatorFactory.Sys(TCookie::EIdx::GCExt));
+        Result().GcLogic = new TExecutorGCLogic(Info, steppedCookieAllocatorFactory.Sys(TCookie::EIdx::GCExt), AppData()->FeatureFlags);
         Result().Alter = new TLogicAlter(steppedCookieAllocatorFactory.Sys(TCookie::EIdx::Alter));
         Result().Loans = new TExecutorBorrowLogic(steppedCookieAllocatorFactory.Sys(TCookie::EIdx::Loan));
         Result().Comp = new TCompactionLogicState();
 
         /* The rest of ... are produced on TStages::FinalizeLogicObjects() */
     }
+}
+
+void TExecutorBootLogic::WaitForPageCache(NBoot::TStages* step) {
+    auto request = PageCache.Protocol().MakeReadyRequest();
+    if (!request) {
+        step->HandlePageCacheReady();
+        return;
+    }
+    if (MetadataCancelled) {
+        return;
+    }
+    Y_ENSURE(!PageCacheWaiter, "Page-cache readiness is already pending");
+    PageCacheWaiter = step;
+    Ops->Send(NSharedCache::MakeSharedPageCacheId(), request.Release(), 0, BootAttempt);
 }
 
 void TExecutorBootLogic::LoadEntry(TIntrusivePtr<NBoot::TLoadBlobs> entry) {
@@ -174,21 +204,51 @@ void TExecutorBootLogic::LoadEntry(TIntrusivePtr<NBoot::TLoadBlobs> entry) {
     for (const auto &blobId : entry->Blobs()) {
         EntriesToLoad[blobId] = entry;
         LoadBlobQueue.Enqueue(blobId, group, this);
+        SeenBlob(blobId);
     }
 }
 
-NBoot::TSpawned TExecutorBootLogic::LoadPages(NBoot::IStep *step, NTable::TLoader::TFetch&& fetch) {
+bool TExecutorBootLogic::LoadMetadata(NBoot::IStep* step, ui32 slot, const NPageCollection::TLargeGlobId& descriptor,
+    const void* request, THolder<NActors::IEventBase> event)
+{
+    if (MetadataCancelled) {
+        return false;
+    }
+    Y_ENSURE(MetadataLoads.emplace(request, TMetadataLoad{ TIntrusivePtr<NBoot::IStep>(step), slot }).second);
+    TVector<TLogoBlobID> blobs;
+    descriptor.MaterializeTo(blobs);
+    for (const auto& blob : blobs) {
+        SeenBlob(blob);
+    }
+    Ops->Send(NSharedCache::MakeSharedPageCacheId(), event.Release(), 0, BootAttempt);
+    return true;
+}
+
+void TExecutorBootLogic::UpdateMetadata(THolder<NActors::IEventBase> event)
+{
+    Ops->Send(NSharedCache::MakeSharedPageCacheId(), event.Release());
+}
+
+void TExecutorBootLogic::CancelMetadataLoads() noexcept {
+    MetadataCancelled = true;
+    decltype(MetadataLoads) loads;
+    loads.swap(MetadataLoads);
+    for (const auto& [_, load] : loads) {
+        load.Step->CancelMetadata();
+    }
+}
+
+NBoot::TSpawned TExecutorBootLogic::LoadPages(
+    NBoot::IStep *step, NTable::TLoader& loader, NTable::TLoader::TFetch&& fetch) {
     auto success = Loads.insert(std::make_pair(fetch.PageCollection.Get(), step)).second;
 
     Y_ENSURE(success, "IPageCollection queued twice for loading");
 
+    SeenBlob(fetch.PageCollection->Label());
+
     Ops->Send(
         NSharedCache::MakeSharedPageCacheId(),
-        new NSharedCache::TEvRequest(
-            NBlockIO::EPriority::Fast,
-            std::move(fetch.PageCollection),
-            std::move(fetch.Pages),
-            BootAttempt),
+        loader.MakeRequest(NBlockIO::EPriority::Fast, std::move(fetch), BootAttempt).Release(),
         0, (ui64)ERequestTypeCookie::BootLogic);
 
     return NBoot::TSpawned(true);
@@ -264,20 +324,61 @@ void TExecutorBootLogic::OnBlobLoaded(const TLogoBlobID& id, TString body, uintp
     Steps->Execute();
 }
 
+void TExecutorBootLogic::SeenBlob(const TLogoBlobID& id) {
+    if (Result().GcLogic) {
+        Result().GcLogic->HistoryCutter.SeenBlob(id);
+    }
+}
+
 TExecutorBootLogic::EOpResult TExecutorBootLogic::Receive(::NActors::IEventHandle &ev)
 {
-    if (auto *msg = ev.CastAsLocal<TEvBlobStorage::TEvGetResult>()) {
+    if (PageCache.Protocol().EventKind(ev.GetTypeRewrite()) == EPageCacheEvent::Ready) {
+        if (MetadataCancelled || ev.Cookie != BootAttempt || !PageCacheWaiter) {
+            return OpResultUnhandled;
+        }
+        PageCacheWaiter.Get()->HandlePageCacheReady();
+        PageCacheWaiter.Drop();
+        Steps->Execute();
+    } else if (auto *msg = ev.CastAsLocal<TEvBlobStorage::TEvGetResult>()) {
         if (!LoadBlobQueue.ProcessResult(msg))
             return OpResultBroken;
 
-    } else if (auto *msg = ev.CastAsLocal<NSharedCache::TEvResult>()) {
+    } else if (TPageCacheMetadataResult metadata; PageCache.Protocol().ReadMetadataResult(ev, metadata)) {
+        if (MetadataCancelled || ev.Cookie != BootAttempt) {
+            return OpResultUnhandled;
+        }
+        const auto it = MetadataLoads.find(metadata.Request);
+        if (it == MetadataLoads.end()) {
+            return OpResultUnhandled;
+        }
+        auto load = std::move(it->second);
+        MetadataLoads.erase(it);
+        try {
+            if (load.Step->HandleMetadata(load.Slot, metadata, *ev.GetBase()) == NTable::EMetadataLoadResult::Error) {
+                if (metadata.Status == NKikimrProto::NODATA) {
+                    GetServiceCounters(AppData()->Counters, "tablets")->GetCounter("alerts_boot_nodata", true)->Inc();
+                }
+                load.Step->CancelMetadata();
+                CancelMetadataLoads();
+                return OpResultBroken;
+            }
+        } catch (...) {
+            load.Step->CancelMetadata();
+            CancelMetadataLoads();
+            throw;
+        }
+        load.Step.Drop();
+        Steps->Execute();
+    } else if (PageCache.Protocol().EventKind(ev.GetTypeRewrite()) == EPageCacheEvent::Result) {
         if (ERequestTypeCookie(ev.Cookie) != ERequestTypeCookie::BootLogic)
             return OpResultUnhandled;
 
-        if (msg->Cookie != BootAttempt)
+        auto& event = *ev.GetBase();
+        const auto msg = PageCache.Protocol().ReadResult(event);
+        if (msg.Cookie != BootAttempt)
             return OpResultUnhandled;
 
-        auto it = Loads.find(msg->PageCollection.Get());
+        auto it = Loads.find(msg.PageCollection);
         if (it == Loads.end()) // could receive outdated results
             return OpResultUnhandled;
 
@@ -285,11 +386,11 @@ TExecutorBootLogic::EOpResult TExecutorBootLogic::Receive(::NActors::IEventHandl
         auto step = std::move(it->second);
         Loads.erase(it);
 
-        if (msg->Status == NKikimrProto::NODATA) {
+        if (msg.Status == NKikimrProto::NODATA) {
             GetServiceCounters(AppData()->Counters, "tablets")->GetCounter("alerts_boot_nodata", true)->Inc();
         }
 
-        if (!step->HandleBio(*msg))
+        if (!step->HandleBio(msg, event))
             return OpResultBroken;
 
         step.Drop();
@@ -309,10 +410,40 @@ TExecutorBootLogic::EOpResult TExecutorBootLogic::Receive(::NActors::IEventHandl
 
 TAutoPtr<NBoot::TResult> TExecutorBootLogic::ExtractState() {
     Y_ENSURE(Result_->Database, "Looks like booting hasn't been done");
+    if (Result_->GcLogic && Result_->GcLogic->IsCutHistoryEnabled()) {
+        for (const auto& [tableId, table] : Result_->Database->GetScheme().Tables) {
+            for (const auto& part : Result_->Database->GetTableParts(tableId)) {
+                if (!part) {
+                    continue;
+                }
+                if (part->Blobs) {
+                    for (const auto& glob : **(part->Blobs)) {
+                        SeenBlob(glob.Logo);
+                    }
+                }
+                if (const auto* partStore = part.As<const NTable::TPartStore>()) {
+                    for (ui32 slot : xrange(partStore->GetPageCollectionCount())) {
+                        SeenBlob(partStore->GetPageCollection(slot)->Label());
+                    }
+                }
+            }
+            if (!Result_->Database->GetTableColdParts(tableId).empty()) {
+                for (const auto& [_, room] : table.Rooms) {
+                    Result().GcLogic->HistoryCutter.BecomeUncertain(room.Main);
+                    for (auto channel : room.Blobs) {
+                        Result().GcLogic->HistoryCutter.BecomeUncertain(channel);
+                    }
+                    Result().GcLogic->HistoryCutter.BecomeUncertain(room.Outer);
+                }
+            }
+        }
+    }
     return Result_;
 }
 
 void TExecutorBootLogic::Cancel() {
+    PageCacheWaiter.Drop();
+    CancelMetadataLoads();
     if (LeaseWaiter) {
         Ops->Send(LeaseWaiter, new TEvents::TEvPoison);
     }
@@ -326,8 +457,7 @@ void TExecutorBootLogic::FollowersSyncComplete() {
 
 TExecutorCaches TExecutorBootLogic::DetachCaches() {
     if (Result_) {
-        for (auto &x : Result().PageCollections)
-            State().PageCollections[x->Id] = x;
+        PageCache.MergeForRestart(State().PageCollections, Result().PageCollections.Get());
     }
     return TExecutorCaches{
         .PageCollections = std::move(State().PageCollections),

@@ -43,6 +43,7 @@ namespace NKikimr::NBsController {
         TBackoffTimer MakeSessionBackoffTimer{1, 1000};
         TInstant ValidationTimeout;
         ui64 ExpectedValidationTimeoutCookie = 0;
+        ui64 ValidationRequestCookie = Max<ui64>(); // the cookie the validation of the replacement going on was asked with
         TBackoffTimer GetBlockBackoff{1, 1000};
         ui32 BlockedGeneration = 0;
         bool Working = false;
@@ -53,6 +54,7 @@ namespace NKikimr::NBsController {
 
         std::optional<TString> PendingYamlConfig;
         bool AllowUnknownFields = false;
+        bool IsDryRun = false;
         std::optional<std::optional<TString>> PendingStorageYamlConfig;
         std::optional<ui64> ExpectedYamlConfigVersion;
 
@@ -65,6 +67,7 @@ namespace NKikimr::NBsController {
 
         void MakeCommitToConsole(TString& config, ui32 configVersion);
         void MakeGetBlock();
+        void MaybeDisableConfigV2();
 
         void CommitConfig();
         void IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::EStatus status,

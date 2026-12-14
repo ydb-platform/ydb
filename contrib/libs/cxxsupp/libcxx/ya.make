@@ -17,9 +17,9 @@ LICENSE(
 
 LICENSE_TEXTS(.yandex_meta/licenses.list.txt)
 
-VERSION(2025-01-14)
+VERSION(2025-06-20)
 
-ORIGINAL_SOURCE(https://github.com/llvm/llvm-project/archive/576b53801fc3d721602ae0d8377af9950f356000.tar.gz)
+ORIGINAL_SOURCE(https://github.com/llvm/llvm-project/archive/7157f33c6c88143acb8bc02bc26a0d6786136419.tar.gz)
 
 ADDINCL(
     GLOBAL contrib/libs/cxxsupp/libcxx/include
@@ -28,7 +28,13 @@ ADDINCL(
 
 CXXFLAGS(-D_LIBCPP_BUILDING_LIBRARY)
 
+IF (CXX_MODULES)
+    NAMED_CPP_MODULE(std_module/std.cppm std)
+ENDIF()
+
 IF (OS_ANDROID)
+    SET(CXX_RT "libcxxabi")
+ELSEIF (OS_ZEPHYR)
     SET(CXX_RT "libcxxabi")
 ELSEIF (OS_IOS)
     SET(CXX_RT "libcxxabi_dynamic")
@@ -87,10 +93,16 @@ IF (CXX_RT == "libcxxrt")
         -DLIBCXXRT
     )
 ELSEIF (CXX_RT == "libcxxabi")
-    PEERDIR(
-        contrib/libs/cxxsupp/builtins
-        contrib/libs/cxxsupp/libcxxabi
-    )
+    IF (OS_ZEPHYR)
+        PEERDIR(
+            contrib/libs/cxxsupp/libcxxabi
+        )
+    ELSE()
+        PEERDIR(
+            contrib/libs/cxxsupp/builtins
+            contrib/libs/cxxsupp/libcxxabi
+        )
+    ENDIF()
     ADDINCL(
         GLOBAL contrib/libs/cxxsupp/libcxxabi/include
     )
@@ -102,8 +114,8 @@ ELSEIF (CXX_RT == "libcxxabi_dynamic")
     CFLAGS(
         -DLIBCXX_BUILDING_LIBCXXABI
     )
+# Do nothing, proper runtime will be linked by the means /MT* flags in build/ymake.core.conf
 ELSEIF (CXX_RT == "msvcrt")
-    # Do nothing, proper runtime will be linked by the means /MT* flags in build/ymake.core.conf
 ELSE()
     MESSAGE(FATAL_ERROR "Unexpected CXX_RT value: ${CXX_RT}")
 ENDIF()
@@ -133,12 +145,6 @@ SRCS(
     src/error_category.cpp
     src/exception.cpp
     src/expected.cpp
-    src/filesystem/directory_entry.cpp
-    src/filesystem/directory_iterator.cpp
-    src/filesystem/filesystem_clock.cpp
-    src/filesystem/filesystem_error.cpp
-    src/filesystem/operations.cpp
-    src/filesystem/path.cpp
     src/fstream.cpp
     src/functional.cpp
     src/future.cpp
@@ -172,6 +178,17 @@ SRCS(
     src/vector.cpp
     src/verbose_abort.cpp
 )
+
+IF (NOT OS_ZEPHYR)
+    SRCS(
+        src/filesystem/directory_entry.cpp
+        src/filesystem/directory_iterator.cpp
+        src/filesystem/filesystem_clock.cpp
+        src/filesystem/filesystem_error.cpp
+        src/filesystem/operations.cpp
+        src/filesystem/path.cpp
+    )
+ENDIF()
 
 IF (NOT OS_WINDOWS)
     SRCS(

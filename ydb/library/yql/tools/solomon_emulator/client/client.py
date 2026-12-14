@@ -24,10 +24,8 @@ def _do_request(method, url, json=None):
     return retry_call(_do_request_inner, fkwargs={"method": method, "url": url, "json": json}, tries=max_tries, delay=2)
 
 
-def config_solomon(response_code):
-    url = "{url}/config".format(
-        url=get_api_url())
-    _do_request("POST", url, {"response_code": response_code})
+def config_solomon(response_code):  # deprecated
+    pass
 
 
 def cleanup_emulator():
@@ -36,10 +34,8 @@ def cleanup_emulator():
 
 def cleanup_solomon(project, cluster, service):
     url = "{url}/cleanup?project={project}&cluster={cluster}&service={service}".format(
-        url=get_api_url(),
-        project=project,
-        cluster=cluster,
-        service=service)
+        url=get_api_url(), project=project, cluster=cluster, service=service
+    )
     _do_request("POST", url)
 
 
@@ -49,10 +45,8 @@ def cleanup_monitoring(folderId, service):
 
 def add_solomon_metrics(project, cluster, service, metrics):
     url = "{url}/metrics/post?project={project}&cluster={cluster}&service={service}".format(
-        url=get_api_url(),
-        project=project,
-        cluster=cluster,
-        service=service)
+        url=get_api_url(), project=project, cluster=cluster, service=service
+    )
     _do_request("POST", url, metrics)
 
 
@@ -60,14 +54,30 @@ def add_monitoring_metrics(folderId, service, metrics):
     return add_solomon_metrics(folderId, folderId, service, metrics)
 
 
+def fail_solomon_push(project, cluster, service, count=1):
+    """Make the emulator answer the next ``count`` pushes to the shard with a retriable error."""
+    url = "{url}/fail/push?project={project}&cluster={cluster}&service={service}&count={count}".format(
+        url=get_api_url(), project=project, cluster=cluster, service=service, count=count
+    )
+    _do_request("POST", url)
+
+
 def get_solomon_metrics(project, cluster, service):
     url = "{url}/metrics/get?project={project}&cluster={cluster}&service={service}".format(
-        url=get_api_url(),
-        project=project,
-        cluster=cluster,
-        service=service)
-    return sorted(_do_request("GET", url).json(), key=lambda x : x['ts'])
+        url=get_api_url(), project=project, cluster=cluster, service=service
+    )
+    return sorted(_do_request("GET", url).json(), key=lambda x: x['ts'])
 
 
 def get_monitoring_metrics(folderId, service):
     return get_solomon_metrics(folderId, folderId, service)
+
+
+def get_api_calls_count():
+    url = "{}/api/calls".format(get_api_url())
+    return _do_request("GET", url).json()["api_calls"]
+
+
+def cleanup_api_calls():
+    url = "{}/cleanup/api/calls".format(get_api_url())
+    _do_request("POST", url)

@@ -2,6 +2,8 @@
 #include "collector_counters.h"
 
 #include <ydb/library/actors/core/actorsystem.h>
+#include <ydb/library/actors/core/subsystems/stats.h>
+#include <ydb/library/actors/core/subsystems/allocation_cache.h>
 #include <util/generic/vector.h>
 
 namespace NActors {
@@ -16,6 +18,7 @@ private:
 
     TVector<TExecutorPoolCounters> PoolCounters;
     TActorSystemCounters ActorSystemCounters;
+    std::vector<TAllocationCacheFamilyStats> AllocationCacheStats;
 
 public:
     TImpl(ui32 intervalSec, const TActorSystemSetup& setup, NMonitoring::TDynamicCounterPtr counters)
@@ -35,6 +38,7 @@ public:
     }
 
     void Wakeup(TEvents::TEvWakeup::TPtr &ev, const TActorContext &ctx, TStatsCollectingActor* actor) {
+        auto& statsSubSystem = GetActorSystemStats(*ctx.ActorSystem());
         auto *event = ev->Get();
         if (event->Tag == 0) {
             StartOfCollecting = ctx.Now();
@@ -44,13 +48,19 @@ public:
             TVector<TExecutorThreadStats> stats;
             TVector<TExecutorThreadStats> sharedStats;
             TExecutorPoolStats poolStats;
-            ctx.ActorSystem()->GetPoolStats(poolId, poolStats, stats, sharedStats);
+            statsSubSystem.GetPoolStats(poolId, poolStats, stats, sharedStats);
             SetAggregatedCounters(PoolCounters[poolId], poolStats, stats, sharedStats);
             ctx.Schedule(TDuration::MilliSeconds(1), new TEvents::TEvWakeup(poolId + 1));
             return;
         }
-        THarmonizerStats harmonizerStats = ctx.ActorSystem()->GetHarmonizerStats();
+        THarmonizerStats harmonizerStats;
+        statsSubSystem.GetHarmonizerStats(harmonizerStats);
+        AllocationCacheStats.clear();
+        if (const auto* cacheSystem = ctx.ActorSystem()->GetSubSystem<TAllocationCacheSubSystem>()) {
+            cacheSystem->GetFamilyStats(&AllocationCacheStats);
+        }
         ActorSystemCounters.Set(harmonizerStats);
+        ActorSystemCounters.SetAllocationCacheStats(AllocationCacheStats);
         actor->OnWakeup(ctx);
         ctx.Schedule(TDuration::Seconds(IntervalSec) - (ctx.Now() - StartOfCollecting), new TEvents::TEvWakeup(0));
     }

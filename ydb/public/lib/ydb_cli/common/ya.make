@@ -2,12 +2,16 @@ LIBRARY(common)
 
 SRCS(
     aws.cpp
+    build_info.cpp
     cert_format_converter.cpp
     client_command_options.cpp
     colors.cpp
     command.cpp
     command_utils.cpp
     common.cpp
+    completion_generator.cpp
+    completion_graph_json.cpp
+    completion.cpp
     config.cpp
     log.cpp
     csv_parser.cpp
@@ -19,9 +23,15 @@ SRCS(
     ftxui.cpp
     interactive.cpp
     interruptable.cpp
+    lazy_driver.cpp
+    local_paths.cpp
+    markdown.cpp
     normalize_path.cpp
+    oidc.cpp
+    oidc_config.cpp
+    oidc_options.cpp
+    oidc_token_cache.cpp
     parameter_stream.cpp
-    parameters.cpp
     pg_dump_parser.cpp
     pretty_table.cpp
     print_operation.cpp
@@ -31,13 +41,18 @@ SRCS(
     progress_indication.cpp
     query_stats.cpp
     query_utils.cpp
+    scheme_query_utils.cpp
+    tx_mode_utils.cpp
     recursive_list.cpp
     recursive_remove.cpp
     retry_func.cpp
     root.cpp
+    scoped_driver.cpp
+    scheme_path_completer.cpp
     scheme_printers.cpp
     sys.cpp
     tabbed_table.cpp
+    utf8_utils.cpp
     waiting_bar.cpp
     ydb_path.cpp
     ydb_updater.cpp
@@ -52,7 +67,7 @@ PEERDIR(
     contrib/restricted/patched/replxx
     library/cpp/getopt
     library/cpp/http/simple
-    library/cpp/json/writer
+    library/cpp/json
     library/cpp/logger
     library/cpp/regex/pcre
     library/cpp/string_utils/csv
@@ -66,27 +81,28 @@ PEERDIR(
     ydb/public/sdk/cpp/src/client/query
     ydb/public/sdk/cpp/src/client/result
     ydb/public/sdk/cpp/src/client/scheme
+    ydb/public/sdk/cpp/src/client/secret
     ydb/public/sdk/cpp/src/client/table
     ydb/public/sdk/cpp/src/client/topic
     ydb/public/sdk/cpp/src/client/types
     ydb/public/sdk/cpp/src/client/types/credentials
     ydb/public/sdk/cpp/src/client/types/credentials/oauth2_token_exchange
+    ydb/public/sdk/cpp/src/client/types/credentials/oidc
     ydb/public/sdk/cpp/src/client/types/status
     ydb/library/arrow_parquet
+    ydb/library/naming_conventions
     ydb/library/plan2svg
+    ydb/library/sql_identifier
     ydb/library/yverify_stream
     ydb/public/lib/ydb_cli/common/ini_config
-    ydb/public/lib/ydb_cli/common/yql_parser
 )
 
 GENERATE_ENUM_SERIALIZATION(formats.h)
-GENERATE_ENUM_SERIALIZATION(parameters.h)
 
 END()
 
 RECURSE(
     ini_config
-    yql_parser
 )
 
 RECURSE_FOR_TESTS(

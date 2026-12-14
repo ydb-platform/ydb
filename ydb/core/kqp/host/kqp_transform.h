@@ -1,24 +1,44 @@
 #pragma once
 
-#include <ydb/core/kqp/common/kqp_tx_info.h>
-
+#include <ydb/core/kqp/common/compile_cache/types.h>
 #include <ydb/core/kqp/provider/yql_kikimr_expr_nodes.h>
-#include <ydb/core/kqp/provider/yql_kikimr_provider.h>
+#include <ydb/core/protos/kqp_stats.pb.h>
+#include <ydb/library/actors/core/actorid.h>
 
-#include <yql/essentials/core/yql_graph_transformer.h>
 #include <yql/essentials/utils/log/log.h>
 
-namespace NKikimr {
-namespace NKqp {
+#include <library/cpp/json/writer/json_value.h>
+
+#include <util/generic/maybe.h>
+#include <util/generic/ptr.h>
+
+#include <optional>
+
+namespace NYql {
+
+struct TKikimrConfiguration;
+struct TKikimrQueryContext;
+class TKikimrTablesData;
+class TExprNode;
+
+} // namespace NYql
+
+namespace NKqpProto {
+
+class TKqpPhyQuery;
+
+} // namespace NKqpProto
+
+namespace NKikimr::NKqp {
+
+class IRBOPlanObserver;
+struct TNativeQuery;
 
 struct TKqlTransformContext : TThrRefBase {
-    TKqlTransformContext(NYql::TKikimrConfiguration::TPtr& config, TIntrusivePtr<NYql::TKikimrQueryContext> queryCtx,
-        TIntrusivePtr<NYql::TKikimrTablesData> tables)
-        : Config(config)
-        , QueryCtx(queryCtx)
-        , Tables(tables) {}
+    TKqlTransformContext(const TIntrusivePtr<NYql::TKikimrConfiguration>& config, TIntrusivePtr<NYql::TKikimrQueryContext> queryCtx,
+        TIntrusivePtr<NYql::TKikimrTablesData> tables);
 
-    NYql::TKikimrConfiguration::TPtr Config;
+    TIntrusivePtr<NYql::TKikimrConfiguration> Config;
     TIntrusivePtr<NYql::TKikimrQueryContext> QueryCtx;
     TIntrusivePtr<NYql::TKikimrTablesData> Tables;
     NActors::TActorId ReplyTarget;
@@ -26,16 +46,20 @@ struct TKqlTransformContext : TThrRefBase {
     NKqpProto::TKqpStatsQuery QueryStats;
     std::shared_ptr<const NKqpProto::TKqpPhyQuery> PhysicalQuery;
 
-    NYql::TExprNode::TPtr ExplainTransformerInput; // Explain transformer must work after other transformers, but use input before peephole
+    TIntrusivePtr<NYql::TExprNode> ExplainTransformerInput; // Explain transformer must work after other transformers, but use input before peephole
+    std::optional<NJson::TJsonValue> PlanJson; // JSON plan for the new optimizer
+    TOptimizerCacheOutput CacheOutput;
+    // Serialized NKikimrKqpRbo::TPreCboSnapshot captured by the new RBO, if the plan supports one.
+    std::optional<TString> PreCboSnapshot;
     TMaybe<NYql::NNodes::TKiDataQueryBlocks> DataQueryBlocks;
+    std::shared_ptr<IRBOPlanObserver> RBOPlanObserver;
 
-    void Reset() {
-        ReplyTarget = {};
-        QueryStats = {};
-        PhysicalQuery = nullptr;
-        ExplainTransformerInput = nullptr;
-        DataQueryBlocks = Nothing();
-    }
+    // Frontend input survives runner output resets and owns its RBO roots.
+    std::shared_ptr<TNativeQuery> NativeQuery;
+    TMaybe<bool> FrontendKeepInCache;
+    TMaybe<TString> FrontendCommandTag;
+
+    void Reset();
 };
 
 class TLogExprTransformer {
@@ -65,5 +89,4 @@ private:
 // Saves current input into TKqlTransformContext::ExplainTransformerInput
 TAutoPtr<NYql::IGraphTransformer> CreateSaveExplainTransformerInput(TKqlTransformContext& transformCtx);
 
-} // namespace NKqp
-} // namespace NKikimr
+} // namespace NKikimr::NKqp

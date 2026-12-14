@@ -2,8 +2,8 @@
 
 #include <ydb/core/resource_pools/resource_pool_settings.h>
 #include <ydb/core/protos/kqp.pb.h>
-#include <ydb/core/kqp/common/result_set_format/kqp_result_set_format_settings.h>
-#include <ydb/core/kqp/common/kqp_user_request_context.h>
+#include <ydb/core/kqp/common/result_set_format/settings/settings.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/common/simple/kqp_event_ids.h>
 #include <ydb/core/grpc_services/base/iface.h>
 #include <ydb/core/grpc_services/cancelation/cancelation_event.h>
@@ -12,8 +12,15 @@
 #include <ydb/public/api/protos/ydb_query.pb.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
 #include <ydb/library/aclib/aclib.h>
+#include <ydb/library/aclib/user_context.h>
 #include <ydb/library/actors/core/event_pb.h>
 #include <ydb/library/actors/core/event_local.h>
+
+#include <memory>
+
+namespace NKikimr::NWorkloadManager {
+class ISessionUpdater;
+}
 
 namespace NKikimr::NKqp::NPrivateEvents {
 
@@ -89,6 +96,8 @@ public:
         Record.MutableRequest()->SetUsePublicResponseDataFormat(true);
     }
 
+    TEvQueryRequest(TIntrusivePtr<NACLib::TUserContext> userCtx);
+
     bool IsSerializable() const override {
         return true;
     }
@@ -98,6 +107,8 @@ public:
     const TString& GetDatabase() const {
         return RequestCtx ? Database : Record.GetRequest().GetDatabase();
     }
+
+    TIntrusivePtr<NACLib::TUserContext> GetUserCtx();
 
     const std::shared_ptr<NGRpcService::IRequestCtxMtSafe>& GetRequestCtx() const {
         return RequestCtx;
@@ -121,6 +132,14 @@ public:
 
     bool HasKafkaApiOperations() const {
         return Record.GetRequest().HasKafkaApiOperations();
+    }
+
+    bool HasDeferredPublication() const {
+        return Record.GetRequest().HasDeferredPublication();
+    }
+
+    const ::NKikimrKqp::TTopicDeferredPublicationRequest& GetDeferredPublication() const {
+        return Record.GetRequest().GetDeferredPublication();
     }
 
     bool GetKeepSession() const {
@@ -234,6 +253,8 @@ public:
         return Record.GetRequestType();
     }
 
+    TMaybe<TString> GetMvccVersion() const;
+
     const TIntrusiveConstPtr<NACLib::TUserToken>& GetUserToken() const {
         if (RequestCtx && RequestCtx->GetInternalToken()) {
             return RequestCtx->GetInternalToken();
@@ -253,6 +274,14 @@ public:
         }
 
         return Record.GetRequest().GetClientAddress();
+    }
+
+    TString GetApplicationName() const {
+        if (RequestCtx) {
+            return "";  // gRPC path carries app name via the session, not the query request
+        }
+
+        return Record.GetRequest().GetApplicationName();
     }
 
     const ::google::protobuf::Map<TProtoStringType, ::Ydb::TypedValue>& GetYdbParameters() const {
@@ -291,6 +320,11 @@ public:
         return RequestCtx ? RequestCtx->IsInternalCall() : Record.GetRequest().GetIsInternalCall();
     }
 
+    bool GetIsWarmupCompilation() const {
+        // RequestCtx is set only if request came from grpc, warmup is internal operation
+        return RequestCtx ? false : Record.GetRequest().GetIsWarmupCompilation();
+    }
+
     ui64 GetParametersSize() const {
         if (ParametersSize > 0) {
             return ParametersSize;
@@ -306,6 +340,10 @@ public:
 
     bool GetCollectDiagnostics() const {
         return Record.GetRequest().GetCollectDiagnostics();
+    }
+
+    bool GetCollectAffectedRows() const {
+        return Record.GetRequest().GetCollectAffectedRows();
     }
 
     ui32 CalculateSerializedSize() const override {
@@ -333,6 +371,14 @@ public:
 
     TIntrusivePtr<TUserRequestContext> GetUserRequestContext() const {
         return UserRequestContext;
+    }
+
+    void SetWmSessionUpdater(const std::shared_ptr<NWorkloadManager::ISessionUpdater>& wmSessionUpdater) {
+        WmSessionUpdater = wmSessionUpdater;
+    }
+
+    std::shared_ptr<NWorkloadManager::ISessionUpdater> GetWmSessionUpdater() const {
+        return WmSessionUpdater;
     }
 
     void SetProgressStatsPeriod(TDuration progressStatsPeriod) {
@@ -420,14 +466,6 @@ public:
         QueryPhysicalGraph = std::make_shared<const NKikimrKqp::TQueryPhysicalGraph>(std::move(queryPhysicalGraph));
     }
 
-    void SetGeneration(i64 generation) {
-        Generation = generation;
-    }
-
-    i64 GetGeneration() const {
-        return Generation;
-    }
-
     void SetDisableDefaultTimeout(bool disableDefaultTimeout) {
         DisableDefaultTimeout = disableDefaultTimeout;
     }
@@ -437,6 +475,8 @@ public:
     }
 
     mutable NKikimrKqp::TEvQueryRequest Record;
+    std::optional<bool> DisablePgCompatibility;
+    bool ParentReportsSysViewStats = false; // Local subquery whose execution stats are included in its parent's report.
 
 private:
     void PrepareRemote() const;
@@ -450,6 +490,7 @@ private:
     TString Database;
     TString DatabaseId;
     TString SessionId;
+    TIntrusivePtr<NACLib::TUserContext> UserCtx;
     TString YqlText;
     TString QueryId;
     TString PoolId;
@@ -469,8 +510,8 @@ private:
     std::optional<NFormats::TArrowFormatSettings> ArrowFormatSettings;
     bool SaveQueryPhysicalGraph = false;  // Used only in execute script queries
     std::shared_ptr<const NKikimrKqp::TQueryPhysicalGraph> QueryPhysicalGraph;
-    i64 Generation = 0;
     bool DisableDefaultTimeout = false;
+    std::shared_ptr<NWorkloadManager::ISessionUpdater> WmSessionUpdater;
 };
 
 struct TEvDataQueryStreamPart: public TEventPB<TEvDataQueryStreamPart,
@@ -491,10 +532,12 @@ struct TEvQueryResponse: public TEventPBWithArena<TEvQueryResponse, NKikimrKqp::
     using TBaseEv = TEventPBWithArena<TEvQueryResponse, NKikimrKqp::TEvQueryResponse, TKqpEvents::EvQueryResponse> ;
     using TBaseEv::TEventPBBase;
 
-    TEvQueryResponse() = default;
-    explicit TEvQueryResponse(TIntrusivePtr<NActors::TProtoArenaHolder> arena)
-        : TEventPBBase(arena ? std::move(arena) : MakeIntrusive<NActors::TProtoArenaHolder>())
-    {}
+    TEvQueryResponse();
+    explicit TEvQueryResponse(TIntrusivePtr<NActors::TProtoArenaHolder> arena);
+    ~TEvQueryResponse() override;
+
+    // Local worker-to-session statistics when the client did not request them.
+    std::unique_ptr<NKqpProto::TKqpStatsQuery> WorkerStats;
 };
 
 } // namespace NKikimr::NKqp

@@ -12,31 +12,18 @@
 #include <ydb/core/tx/data_events/payload_helper.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 
+#include <ydb/library/aclib/user_context.h>
 #include <ydb/library/actors/util/memory_track.h>
 
-#if defined LOG_T || \
-    defined LOG_D || \
-    defined LOG_I || \
-    defined LOG_N || \
-    defined LOG_W || \
-    defined LOG_E || \
-    defined LOG_C
-    #error log macro redefinition
-#endif
+#include <algorithm>
 
-#define LOG_T(stream) LOG_TRACE_S(*TlsActivationContext, NKikimrServices::TX_DATASHARD, stream)
-#define LOG_D(stream) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::TX_DATASHARD, stream)
-#define LOG_I(stream) LOG_INFO_S(*TlsActivationContext, NKikimrServices::TX_DATASHARD, stream)
-#define LOG_N(stream) LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::TX_DATASHARD, stream)
-#define LOG_W(stream) LOG_WARN_S(*TlsActivationContext, NKikimrServices::TX_DATASHARD, stream)
-#define LOG_E(stream) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::TX_DATASHARD, stream)
-#define LOG_C(stream) LOG_CRIT_S(*TlsActivationContext, NKikimrServices::TX_DATASHARD, stream)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
 
 namespace NKikimr {
 namespace NDataShard {
 
 TValidatedWriteTx::TValidatedWriteTx(TDataShard* self, ui64 globalTxId, TInstant receivedAt, const NEvents::TDataEvents::TEvWrite& ev,
-        bool mvccSnapshotRead)
+        const NWilson::TTraceId& traceId, bool mvccSnapshotRead)
     : KeyValidator(*self)
     , TabletId(self->TabletID())
     , IsImmediate(ev.Record.GetTxMode() == NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE)
@@ -65,17 +52,33 @@ TValidatedWriteTx::TValidatedWriteTx(TDataShard* self, ui64 globalTxId, TInstant
         LockMode = TDataShardUserDb::ELockMode(record.GetLockMode());
     }
 
+    if (record.HasCollectAffectedRows()) {
+        CollectAffectedRows = record.GetCollectAffectedRows();
+    }
+
     OverloadSubscribe = record.HasOverloadSubscribe() ? record.GetOverloadSubscribe() : std::optional<ui64>{};
+
+    PreserveLockTxIds.assign(record.GetPreserveLockTxIds().begin(), record.GetPreserveLockTxIds().end());
 
     NKikimrTxDataShard::TKqpTransaction::TDataTaskMeta meta;
 
-    LOG_T("Parsing write transaction for " << globalTxId << " at " << TabletId << ", record: " << record.ShortDebugString());
+    YDB_LOG_TRACE("Parsing write transaction",
+        {"globalTxId", globalTxId},
+        {"tabletId", TabletId},
+        {"record", record.ShortDebugString()});
 
     Operations.reserve(record.operations().size());
     for (const auto& recordOperation : record.operations()) {
+        const auto& tableId = recordOperation.GetTableId();
+        if (tableId.GetOwnerId() != self->GetPathOwnerId()) {
+            ErrCode = NKikimrTxDataShard::TError::BAD_ARGUMENT;
+            ErrStr = TStringBuilder() << "Table '" << tableId.GetOwnerId() << ":" << tableId.GetTableId()
+                << "' doesn't exist at shard " << TabletId;
+            return;
+        }
         TValidatedWriteTxOperation validatedOperation;
 
-        auto [errCode, errStr] = validatedOperation.ParseOperation(ev, recordOperation, self->TableInfos, TabletId, KeyValidator);
+        auto [errCode, errStr] = validatedOperation.ParseOperation(ev, recordOperation, self->TableInfos, TabletId, KeyValidator, traceId);
         if (errCode != NKikimrTxDataShard::TError::OK) {
             ErrCode = errCode;
             ErrStr = std::move(errStr);
@@ -87,7 +90,8 @@ TValidatedWriteTx::TValidatedWriteTx(TDataShard* self, ui64 globalTxId, TInstant
 
     if (record.HasLocks()) {
         KqpLocks = record.GetLocks();
-        KqpSetTxLocksKeys(record.GetLocks(), self->SysLocksTable(), KeyValidator);
+        const bool allowAncestorLocks = AppData()->FeatureFlags.GetEnableDataShardLocksTransferOnSplit();
+        KqpSetTxLocksKeys(record.GetLocks(), self->SysLocksTable(), KeyValidator, allowAncestorLocks);
     }
     KeyValidator.GetInfo().SetLoaded();
 }
@@ -96,7 +100,37 @@ TValidatedWriteTx::~TValidatedWriteTx() {
     NActors::NMemory::TLabel<MemoryLabelValidatedDataTx>::Sub(TxSize);
 }
 
-std::tuple<NKikimrTxDataShard::TError::EKind, TString> TValidatedWriteTxOperation::ParseOperation(const NEvents::TDataEvents::TEvWrite& ev, const NKikimrDataEvents::TEvWrite::TOperation& recordOperation, const TUserTable::TTableInfos& tableInfos, ui64 tabletId, TKeyValidator& keyValidator) {
+bool TValidatedWriteTx::IsReadOnlyPrepare(const TSysLocks& sysLocks) const {
+    if (!Ready() || IsImmediate || HasOperations() || LockTxId != 0) {
+        return false;
+    }
+    if (!KqpLocks || KqpLocks->GetOp() != NKikimrDataEvents::TKqpLocks::Commit || KqpLocks->LocksSize() == 0) {
+        return true;
+    }
+
+    const auto& sendingShards = KqpLocks->GetSendingShards();
+    if (std::find(sendingShards.begin(), sendingShards.end(), sysLocks.SelfShardId()) == sendingShards.end()) {
+        return false;
+    }
+    const auto& receivingShards = KqpLocks->GetReceivingShards();
+    if (std::find(receivingShards.begin(), receivingShards.end(), sysLocks.SelfShardId()) != receivingShards.end()) {
+        return false;
+    }
+
+    const bool allowAncestorLocks = AppData()->FeatureFlags.GetEnableDataShardLocksTransferOnSplit();
+    for (const auto& lockProto : KqpLocks->GetLocks()) {
+        if (lockProto.GetDataShard() != sysLocks.SelfShardId() && !allowAncestorLocks) {
+            return false;
+        }
+        const auto lock = sysLocks.GetRawLock(lockProto.GetLockId());
+        if (lockProto.GetHasWrites() || (lock && lock->IsWriteLock())) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::tuple<NKikimrTxDataShard::TError::EKind, TString> TValidatedWriteTxOperation::ParseOperation(const NEvents::TDataEvents::TEvWrite& ev, const NKikimrDataEvents::TEvWrite::TOperation& recordOperation, const TUserTable::TTableInfos& tableInfos, ui64 tabletId, TKeyValidator& keyValidator, const NWilson::TTraceId& traceId) {
     OperationType = recordOperation.GetType();
     switch (OperationType) {
         case NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT:
@@ -106,6 +140,7 @@ std::tuple<NKikimrTxDataShard::TError::EKind, TString> TValidatedWriteTxOperatio
         case NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPDATE:
         case NKikimrDataEvents::TEvWrite::TOperation::OPERATION_INCREMENT:
         case NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT_INCREMENT:
+        case NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UNSAFE_TRUNCATE:
             break;
         default:
             return {NKikimrTxDataShard::TError::BAD_ARGUMENT, TStringBuilder() << OperationType << " operation is not supported now"};
@@ -113,9 +148,9 @@ std::tuple<NKikimrTxDataShard::TError::EKind, TString> TValidatedWriteTxOperatio
 
     ColumnIds = {recordOperation.GetColumnIds().begin(), recordOperation.GetColumnIds().end()};
     DefaultFilledColumnCount = recordOperation.GetDefaultFilledColumnCount();
-    
-    if (DefaultFilledColumnCount != 0 && 
-        OperationType != NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT) 
+
+    if (DefaultFilledColumnCount != 0 &&
+        OperationType != NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT)
     {
         return {NKikimrTxDataShard::TError::BAD_ARGUMENT, TStringBuilder() << OperationType << " doesn't support DefaultFilledColumnsIds"};
     }
@@ -124,12 +159,29 @@ std::tuple<NKikimrTxDataShard::TError::EKind, TString> TValidatedWriteTxOperatio
 
     auto tableInfoPtr = tableInfos.FindPtr(tableIdRecord.GetTableId());
     if (!tableInfoPtr)
-        return {NKikimrTxDataShard::TError::SCHEME_ERROR, TStringBuilder() << "Table '" << tableIdRecord.GetTableId() << "' doesn't exist."};
+        return {NKikimrTxDataShard::TError::SCHEME_CHANGED, TStringBuilder() << "Table '" << tableIdRecord.GetTableId() << "' doesn't exist."};
 
     const TUserTable& tableInfo = *tableInfoPtr->Get();
 
     if (tableInfo.GetTableSchemaVersion() != 0 && tableIdRecord.GetSchemaVersion() != tableInfo.GetTableSchemaVersion())
         return {NKikimrTxDataShard::TError::SCHEME_CHANGED, TStringBuilder() << "Table '" << tableInfo.Path << "' scheme changed."};
+
+    if (OperationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UNSAFE_TRUNCATE) {
+        // An unsafe truncate wipes the whole table on this shard, so it carries neither payload nor
+        // columns and registers no key ranges. Conflicts are covered by the GlobalWriter flag
+        // instead, see TPipeline::BuildOperation.
+        if (!ColumnIds.empty())
+            return {NKikimrTxDataShard::TError::BAD_ARGUMENT, "Unsafe truncate operation doesn't support column ids"};
+
+        if (recordOperation.HasPayloadIndex())
+            return {NKikimrTxDataShard::TError::BAD_ARGUMENT, "Unsafe truncate operation doesn't support payload"};
+
+        TableId = TTableId(tableIdRecord.GetOwnerId(), tableIdRecord.GetTableId(), tableIdRecord.GetSchemaVersion());
+        UserCtx = NACLib::TUserContextBuilder()
+            .DeserializeFromEvent(ev, traceId)
+            .Build();
+        return {NKikimrTxDataShard::TError::OK, {}};
+    }
 
     if (recordOperation.GetPayloadFormat() != NKikimrDataEvents::FORMAT_CELLVEC)
         return {NKikimrTxDataShard::TError::BAD_ARGUMENT, TStringBuilder() << "Only FORMAT_CELLVEC is supported now. Got: " << recordOperation.GetPayloadFormat()};
@@ -157,10 +209,15 @@ std::tuple<NKikimrTxDataShard::TError::EKind, TString> TValidatedWriteTxOperatio
         if (!col)
             return {NKikimrTxDataShard::TError::SCHEME_ERROR, TStringBuilder() << "Missing column with id " << columnTag};
 
-        if (col->NotNull) {
+        if (col->NotNull || col->SetNotNullInProgress) {
             for (ui32 rowIdx = 0; rowIdx < Matrix.GetRowCount(); ++rowIdx) {
                 const TCell& cell = Matrix.GetCell(rowIdx, colIdx);
                 if (cell.IsNull()) {
+                    if (col->SetNotNullInProgress) {
+                        return {NKikimrTxDataShard::TError::BAD_ARGUMENT, TStringBuilder()
+                            << "NULL value is not allowed for column " << columnTag
+                            << ": `SET NOT NULL` operation is currently in progress for this column"};
+                    }
                     return {NKikimrTxDataShard::TError::BAD_ARGUMENT, TStringBuilder() << "NULL value for NON NULL column " << columnTag};
                 }
             }
@@ -173,7 +230,12 @@ std::tuple<NKikimrTxDataShard::TError::EKind, TString> TValidatedWriteTxOperatio
         // at this stage, so we skip the check for UPSERT.
         auto columnIdsSet = THashSet<ui32>(ColumnIds.begin(), ColumnIds.end());
         for (const auto& [id, column] : tableInfo.Columns) {
-            if (column.NotNull && !columnIdsSet.contains(id)) {
+            if ((column.NotNull || column.SetNotNullInProgress) && !columnIdsSet.contains(id)) {
+                if (column.SetNotNullInProgress) {
+                    return {NKikimrTxDataShard::TError::BAD_ARGUMENT, TStringBuilder()
+                        << "Missing inserted values for column " << id
+                        << ": `SET NOT NULL` operation is currently in progress for this column"};
+                }
                 return {NKikimrTxDataShard::TError::BAD_ARGUMENT, TStringBuilder() << "Missing inserted values for NON NULL column " << id};
             }
         }
@@ -196,10 +258,10 @@ std::tuple<NKikimrTxDataShard::TError::EKind, TString> TValidatedWriteTxOperatio
                 return {NKikimrTxDataShard::TError::BAD_ARGUMENT, TStringBuilder() << "Row cell size of " << cell.Size() << " bytes is larger than the allowed threshold " << NLimits::MaxWriteValueSize};
         }
     }
-    
+
     if (DefaultFilledColumnCount + tableInfo.KeyColumnIds.size() > ColumnIds.size()) {
-        return {NKikimrTxDataShard::TError::BAD_ARGUMENT, TStringBuilder() << "Column count mismatch: DefaultFilledColumnCount " << 
-                                                                            DefaultFilledColumnCount << " is bigger than count of data columns " << 
+        return {NKikimrTxDataShard::TError::BAD_ARGUMENT, TStringBuilder() << "Column count mismatch: DefaultFilledColumnCount " <<
+                                                                            DefaultFilledColumnCount << " is bigger than count of data columns " <<
                                                                             ColumnIds.size() - tableInfo.KeyColumnIds.size()};
     }
 
@@ -215,7 +277,7 @@ std::tuple<NKikimrTxDataShard::TError::EKind, TString> TValidatedWriteTxOperatio
                 case NScheme::NTypeIds::Uint8:
                 case NScheme::NTypeIds::Int8:
                 case NScheme::NTypeIds::Uint16:
-                case NScheme::NTypeIds::Int16: 
+                case NScheme::NTypeIds::Int16:
                 case NScheme::NTypeIds::Uint32:
                 case NScheme::NTypeIds::Int32:
                 case NScheme::NTypeIds::Uint64:
@@ -228,8 +290,21 @@ std::tuple<NKikimrTxDataShard::TError::EKind, TString> TValidatedWriteTxOperatio
     }
     TableId = TTableId(tableIdRecord.GetOwnerId(), tableIdRecord.GetTableId(), tableIdRecord.GetSchemaVersion());
 
-    SetTxKeys(tableInfo, tabletId, keyValidator);
+    if (recordOperation.HasWriteSeqNum()) {
+        WriteSeqNum.WriterIndex = recordOperation.GetWriteSeqNum().GetWriterIndex();
+        WriteSeqNum.WriteSeqNum = recordOperation.GetWriteSeqNum().GetWriteSeqNum();
+    }
 
+    Ancestors.assign(recordOperation.GetAncestors().begin(), recordOperation.GetAncestors().end());
+    if (!Ancestors.empty() && !recordOperation.HasWriteSeqNum()) {
+        return {NKikimrTxDataShard::TError::BAD_ARGUMENT, TStringBuilder()
+            << "Retrying operation with Ancestors requires WriteSeqNum"};
+    }
+
+    SetTxKeys(tableInfo, tabletId, keyValidator);
+    UserCtx = NACLib::TUserContextBuilder()
+        .DeserializeFromEvent(ev, traceId)
+        .Build();
     return {NKikimrTxDataShard::TError::OK, {}};
 }
 
@@ -247,6 +322,8 @@ TVector<TKeyValidator::TColumnWriteMeta> TValidatedWriteTxOperation::GetColumnWr
 
 void TValidatedWriteTxOperation::SetTxKeys(const TUserTable& tableInfo, ui64 tabletId, TKeyValidator& keyValidator)
 {
+    bool isErase = GetOperationType() == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_DELETE;
+
     auto columnsWrites = GetColumnWrites();
 
     TVector<TCell> keyCells;
@@ -254,11 +331,13 @@ void TValidatedWriteTxOperation::SetTxKeys(const TUserTable& tableInfo, ui64 tab
     {
         Matrix.GetSubmatrix(rowIdx, rowIdx, 0, tableInfo.KeyColumnIds.size() - 1, keyCells);
 
-        LOG_T("Table " << tableInfo.Path << ", shard: " << tabletId << ", "
-            << "write point " << DebugPrintPoint(tableInfo.KeyColumnTypes, keyCells, *AppData()->TypeRegistry));
+        YDB_LOG_TRACE("Table write point",
+            {"tablePath", tableInfo.Path},
+            {"shard", tabletId},
+            {"writePoint", DebugPrintPoint(tableInfo.KeyColumnTypes, keyCells, *AppData()->TypeRegistry)});
 
         TTableRange tableRange(keyCells);
-        keyValidator.AddWriteRange(TableId, tableRange, tableInfo.KeyColumnTypes, columnsWrites, false);
+        keyValidator.AddWriteRange(TableId, tableRange, tableInfo.KeyColumnTypes, columnsWrites, isErase);
     }
 }
 
@@ -275,7 +354,7 @@ ui32 TValidatedWriteTx::ExtractKeys(const NTable::TScheme& scheme, bool allowErr
     } else {
         Y_ENSURE(isValid, "Validation errors: " << ErrStr);
     }
-    
+
     return KeysCount();
 }
 
@@ -316,6 +395,7 @@ ui64 TValidatedWriteTxOperation::ComputeTxSize() const {
     ui64 txSize = sizeof(TValidatedWriteTxOperation);
     txSize += Matrix.GetBuffer().size();
     txSize += ColumnIds.size() * sizeof(ui32);
+    txSize += Ancestors.size() * sizeof(ui64);
     return txSize;
 }
 
@@ -341,7 +421,7 @@ TWriteOperation* TWriteOperation::TryCastWriteOperation(TOperation::TPtr op)
 {
     if (!op->IsWriteTx())
         return nullptr;
-    
+
     TWriteOperation* writeOp = dynamic_cast<TWriteOperation*>(op.Get());
     Y_ENSURE(writeOp);
     return writeOp;
@@ -359,7 +439,7 @@ TWriteOperation::TWriteOperation(const TBasicOpInfo& op, ui64 tabletId)
     TrackMemory();
 }
 
-TWriteOperation::TWriteOperation(const TBasicOpInfo& op, NEvents::TDataEvents::TEvWrite::TPtr&& ev, TDataShard* self)
+TWriteOperation::TWriteOperation(const TBasicOpInfo& op, NEvents::TDataEvents::TEvWrite::TPtr&& ev, TDataShard* self, const NWilson::TTraceId& traceId)
     : TWriteOperation(op, self->TabletID())
 {
     Recipient = ev->Recipient;
@@ -371,6 +451,7 @@ TWriteOperation::TWriteOperation(const TBasicOpInfo& op, NEvents::TDataEvents::T
 
     Orbit = std::move(evPtr->MoveOrbit());
     WriteRequest.reset(evPtr.Release());
+    WriteRequestTraceId = traceId.Clone();
 
     BuildWriteTx(self);
 
@@ -464,6 +545,7 @@ bool TWriteOperation::TrySetTxBody(const TString& txBody) {
     }
 
     WriteRequest.reset(writeRequest);
+    WriteRequestTraceId = NWilson::TTraceId();
     return true;
 }
 
@@ -475,6 +557,7 @@ void TWriteOperation::SetTxBody(const TString& txBody) {
 void TWriteOperation::ClearTxBody() {
     UntrackMemory();
     WriteRequest.reset();
+    WriteRequestTraceId = NWilson::TTraceId();
     TrackMemory();
 }
 
@@ -482,7 +565,7 @@ bool TWriteOperation::BuildWriteTx(TDataShard* self)
 {
     if (!WriteTx) {
         Y_ENSURE(WriteRequest);
-        WriteTx = std::make_shared<TValidatedWriteTx>(self, GetGlobalTxId(), GetReceivedAt(), *WriteRequest, IsMvccSnapshotRead());
+        WriteTx = std::make_shared<TValidatedWriteTx>(self, GetGlobalTxId(), GetReceivedAt(), *WriteRequest, WriteRequestTraceId, IsMvccSnapshotRead());
     }
     return bool(WriteTx);
 }
@@ -506,7 +589,9 @@ void TWriteOperation::ReleaseTxData(NTabletFlatExecutor::TTxMemoryProviderBase& 
     LocksCache().Locks.clear();
     ArtifactFlags = 0;
 
-    LOG_D("tx " << GetTxId() << " at " << TabletId << " released its data");
+    YDB_LOG_DEBUG("Tx at tablet released its data",
+        {"txId", GetTxId()},
+        {"tabletId", TabletId});
 }
 
 void TWriteOperation::DbStoreLocksAccessLog(NTable::TDatabase& txcDb)
@@ -518,8 +603,11 @@ void TWriteOperation::DbStoreLocksAccessLog(NTable::TDatabase& txcDb)
     using TLocksVector = TVector<TSysTables::TLocksTable::TPersistentLock>;
     TLocksVector vec;
     vec.reserve(LocksAccessLog().Locks.size());
-    for (auto& pr : LocksAccessLog().Locks)
-        vec.emplace_back(pr.second);
+    for (const auto& [lockId, lock] : LocksAccessLog().Locks) {
+        // Raw artifacts represent current-shard /sys/locks reads only.
+        Y_ENSURE(lock.CreatedOn == lock.DataShard);
+        vec.emplace_back(lock);
+    }
 
     // Historically C++ column type was TVector<TLock>
     const char* vecDataStart = reinterpret_cast<const char*>(vec.data());
@@ -527,7 +615,10 @@ void TWriteOperation::DbStoreLocksAccessLog(NTable::TDatabase& txcDb)
     TStringBuf vecData(vecDataStart, vecDataSize);
     db.Table<Schema::TxArtifacts>().Key(GetTxId()).Update(NIceDb::TUpdate<Schema::TxArtifacts::Locks>(vecData));
 
-    LOG_T("Storing " << vec.size() << " locks for txid=" << GetTxId() << " at " << TabletId);
+    YDB_LOG_TRACE("Storing locks",
+        {"locksCount", vec.size()},
+        {"txId", GetTxId()},
+        {"tabletId", TabletId});
 }
 
 void TWriteOperation::DbStoreArtifactFlags(NTable::TDatabase& txcDb)
@@ -537,7 +628,10 @@ void TWriteOperation::DbStoreArtifactFlags(NTable::TDatabase& txcDb)
     NIceDb::TNiceDb db(txcDb);
     db.Table<Schema::TxArtifacts>().Key(GetTxId()).Update<Schema::TxArtifacts::Flags>(ArtifactFlags);
 
-    LOG_T("Storing artifactflags=" << ArtifactFlags << " for txid=" << GetTxId() << " at " << TabletId);
+    YDB_LOG_TRACE("Storing artifactflags for tx",
+        {"artifactflags", ArtifactFlags},
+        {"txId", GetTxId()},
+        {"tabletId", TabletId});
 }
 
 ui64 TWriteOperation::GetMemoryConsumption() const {
@@ -572,6 +666,7 @@ ERestoreDataStatus TWriteOperation::RestoreTxData(TDataShard* self, NTable::TDat
         bool ok = self->TransQueue.LoadTxDetails(niceDb, GetTxId(), Target, txBody, locks, ArtifactFlags);
         if (!ok) {
             WriteRequest.reset();
+            WriteRequestTraceId = NWilson::TTraceId();
             ArtifactFlags = 0;
             return ERestoreDataStatus::Restart;
         }
@@ -587,8 +682,8 @@ ERestoreDataStatus TWriteOperation::RestoreTxData(TDataShard* self, NTable::TDat
         LocksCache().Locks[lock.LockId] = lock;
 
     bool extractKeys = WriteTx->IsTxInfoLoaded();
-
-    WriteTx = std::make_shared<TValidatedWriteTx>(self, GetGlobalTxId(), GetReceivedAt(), *WriteRequest, IsMvccSnapshotRead());
+    KeyedWithoutValidation = HasUserTableKeys();
+    WriteTx = std::make_shared<TValidatedWriteTx>(self, GetGlobalTxId(), GetReceivedAt(), *WriteRequest, WriteRequestTraceId, IsMvccSnapshotRead());
     if (WriteTx->Ready() && extractKeys) {
         WriteTx->ExtractKeys(db.GetScheme(), true);
     }
@@ -599,7 +694,9 @@ ERestoreDataStatus TWriteOperation::RestoreTxData(TDataShard* self, NTable::TDat
 
     ReleasedTxDataSize = 0;
 
-    LOG_D("tx " << GetTxId() << " at " << self->TabletID() << " restored its data");
+    YDB_LOG_DEBUG("Tx at tablet restored its data",
+        {"txId", GetTxId()},
+        {"tabletId", self->TabletID()});
 
     return ERestoreDataStatus::Ok;
 }
@@ -610,7 +707,7 @@ void TWriteOperation::BuildExecutionPlan(bool loaded)
 
     TVector<EExecutionUnitKind> plan;
 
-    if (IsImmediate()) 
+    if (IsImmediate())
     {
         Y_ENSURE(!loaded);
         plan.push_back(EExecutionUnitKind::CheckWrite);
@@ -737,7 +834,8 @@ bool TWriteOperation::OnStopping(TDataShard& self, const TActorContext& ctx) {
                                    << " is restarting";
 
             auto result = NEvents::TDataEvents::TEvWriteResult::BuildError(TabletId, GetTxId(), rejectStatus, rejectReason);
-            LOG_N(rejectReason);
+            YDB_LOG_NOTICE("Reject tx",
+                {"rejectReason", rejectReason});
 
             ctx.Send(GetTarget(), result.release(), 0, GetCookie());
 
@@ -803,7 +901,10 @@ void TWriteOperation::UntrackMemory() const {
 void TWriteOperation::SetError(const NKikimrDataEvents::TEvWriteResult::EStatus& status, const TString& errorMsg) {
     SetAbortedFlag();
     WriteResult = NEvents::TDataEvents::TEvWriteResult::BuildError(TabletId, GetTxId(), status, errorMsg);
-    LOG_I("Write transaction " << GetTxId() << " at " << TabletId << " has an error: " << errorMsg);
+    YDB_LOG_INFO("Write transaction has an error",
+        {"txId", GetTxId()},
+        {"tabletId", TabletId},
+        {"error", errorMsg});
 }
 
 void TWriteOperation::SetWriteResult(std::unique_ptr<NEvents::TDataEvents::TEvWriteResult>&& writeResult) {
@@ -816,3 +917,6 @@ void TWriteOperation::SetWriteResult(std::unique_ptr<NEvents::TDataEvents::TEvWr
 Y_DECLARE_OUT_SPEC(, NKikimr::NDataShard::TWriteOperation, stream, tx) {
     stream << '[' << tx.GetStep() << ':' << tx.GetTxId() << ']';
 }
+
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

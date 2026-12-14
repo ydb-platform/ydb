@@ -21,6 +21,7 @@
 #include <util/string/cast.h>
 #include <vector>
 
+#include <grpc/impl/channel_arg_names.h>
 #include <grpc/impl/compression_types.h>
 #include <grpc/support/log.h>
 #include <grpcpp/grpcpp.h>
@@ -215,6 +216,19 @@ void ChannelArguments::SetChannelArgs(grpc_channel_args* channel_args) const {
   if (channel_args->num_args > 0) {
     channel_args->args = const_cast<grpc_arg*>(&args_[0]);
   }
+}
+
+void ChannelArguments::SetSslTargetNameOverride(const TString& name) {
+  SetString(GRPC_SSL_TARGET_NAME_OVERRIDE_ARG, name);
+}
+
+TString ChannelArguments::GetSslTargetNameOverride() const {
+  for (unsigned int i = 0; i < args_.size(); i++) {
+    if (TString(GRPC_SSL_TARGET_NAME_OVERRIDE_ARG) == args_[i].key) {
+      return args_[i].value.string;
+    }
+  }
+  return "";
 }
 
 }  // namespace grpc

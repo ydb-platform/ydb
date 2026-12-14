@@ -92,6 +92,12 @@ inline void IBoxedValue1::UnlockRef(i32 prev) noexcept {
 // TBoxedValueAccessor
 //////////////////////////////////////////////////////////////////////////////
 
+inline bool TBoxedValueAccessor::CheckPodSafety(const TUnboxedValuePod& lhs, const TUnboxedValuePod& rhs) {
+    bool isEq = std::memcmp(&rhs, &lhs, sizeof(TUnboxedValuePod)) == 0;
+    bool isNotComplex = !rhs.IsBoxed() && !rhs.IsString();
+    return isEq || isNotComplex;
+}
+
 inline bool TBoxedValueAccessor::HasFastListLength(const IBoxedValue& value) {
     Y_DEBUG_ABORT_UNLESS(value.IsCompatibleTo(MakeAbiCompatibilityVersion(2, 0)));
     return value.HasFastListLength();
@@ -214,7 +220,11 @@ inline TUnboxedValue TBoxedValueAccessor::GetVariantItem(const IBoxedValue& valu
 
 inline EFetchStatus TBoxedValueAccessor::Fetch(IBoxedValue& value, TUnboxedValue& result) {
     Y_DEBUG_ABORT_UNLESS(value.IsCompatibleTo(MakeAbiCompatibilityVersion(2, 0)));
-    return value.Fetch(result);
+    const TUnboxedValuePod savedResult(static_cast<const TUnboxedValuePod&>(result));
+    const auto ret = value.Fetch(result);
+    Y_DEBUG_ABORT_UNLESS(ret == EFetchStatus::Ok || CheckPodSafety(savedResult, static_cast<const TUnboxedValuePod&>(result)),
+                         "Fetch() returned non-Ok status but replaced result to non-trivial value, IBoxedValue dynamic type: %s", typeid(value).name());
+    return ret;
 }
 
 inline bool TBoxedValueAccessor::Skip(IBoxedValue& value) {
@@ -224,17 +234,28 @@ inline bool TBoxedValueAccessor::Skip(IBoxedValue& value) {
 
 inline bool TBoxedValueAccessor::Next(IBoxedValue& value, TUnboxedValue& result) {
     Y_DEBUG_ABORT_UNLESS(value.IsCompatibleTo(MakeAbiCompatibilityVersion(2, 0)));
-    return value.Next(result);
+    const TUnboxedValuePod savedResult(static_cast<const TUnboxedValuePod&>(result));
+    const auto ret = value.Next(result);
+    Y_DEBUG_ABORT_UNLESS(ret || CheckPodSafety(savedResult, static_cast<const TUnboxedValuePod&>(result)),
+                         "Next() returned false but replaced result to non-trivial value, IBoxedValue dynamic type: %s", typeid(value).name());
+    return ret;
 }
 
 inline bool TBoxedValueAccessor::NextPair(IBoxedValue& value, TUnboxedValue& key, TUnboxedValue& payload) {
     Y_DEBUG_ABORT_UNLESS(value.IsCompatibleTo(MakeAbiCompatibilityVersion(2, 0)));
-    return value.NextPair(key, payload);
+    const TUnboxedValuePod savedKey(static_cast<const TUnboxedValuePod&>(key));
+    const TUnboxedValuePod savedPayload(static_cast<const TUnboxedValuePod&>(payload));
+    const auto ret = value.NextPair(key, payload);
+    Y_DEBUG_ABORT_UNLESS(ret || CheckPodSafety(savedKey, static_cast<const TUnboxedValuePod&>(key)),
+                         "NextPair() returned false but replaced key to non-trivial value, IBoxedValue dynamic type: %s", typeid(value).name());
+    Y_DEBUG_ABORT_UNLESS(ret || CheckPodSafety(savedPayload, static_cast<const TUnboxedValuePod&>(payload)),
+                         "NextPair() returned false but replaced payload to non-trivial value, IBoxedValue dynamic type: %s", typeid(value).name());
+    return ret;
 }
 
 inline void TBoxedValueAccessor::Apply(IBoxedValue& value, IApplyContext& context) {
     Y_DEBUG_ABORT_UNLESS(value.IsCompatibleTo(MakeAbiCompatibilityVersion(2, 0)));
-    return value.Apply(context);
+    value.Apply(context);
 }
 
 #if UDF_ABI_COMPATIBILITY_VERSION_CURRENT >= UDF_ABI_COMPATIBILITY_VERSION(2, 3)
@@ -262,7 +283,7 @@ inline void TBoxedValueAccessor::Load(IBoxedValue& value, const TStringRef& stat
 #if UDF_ABI_COMPATIBILITY_VERSION_CURRENT >= UDF_ABI_COMPATIBILITY_VERSION(2, 11)
 inline void TBoxedValueAccessor::Push(IBoxedValue& value, const TUnboxedValuePod& data) {
     Y_DEBUG_ABORT_UNLESS(value.IsCompatibleTo(MakeAbiCompatibilityVersion(2, 11)));
-    return value.Push(data);
+    value.Push(data);
 }
 #endif
 
@@ -303,7 +324,7 @@ Y_FORCE_INLINE TUnboxedValue::TUnboxedValue(const TUnboxedValuePod& value) noexc
 }
 
 Y_FORCE_INLINE TUnboxedValue::TUnboxedValue(TUnboxedValuePod&& value) noexcept
-    : TUnboxedValuePod(std::move(value))
+    : TUnboxedValuePod(value)
 {
     value.Raw = TRaw(); // NOLINT(bugprone-use-after-move)
     Ref();
@@ -340,7 +361,7 @@ Y_FORCE_INLINE TUnboxedValue& TUnboxedValue::operator=(TUnboxedValue&& value) no
 }
 
 Y_FORCE_INLINE TUnboxedValuePod TUnboxedValue::Release() noexcept {
-    const TUnboxedValuePod value(std::move(*static_cast<TUnboxedValuePod*>(this)));
+    const TUnboxedValuePod value(*static_cast<TUnboxedValuePod*>(this));
     Raw = TRaw();
     value.ReleaseRef();
     return value;
@@ -407,7 +428,7 @@ inline bool TUnboxedValuePod::HasFastListLength() const {
 #if UDF_ABI_COMPATIBILITY_VERSION_CURRENT >= UDF_ABI_COMPATIBILITY_VERSION(2, 11)
 inline void TUnboxedValuePod::Push(const TUnboxedValuePod& value) const {
     UDF_VERIFY(IsBoxed(), "Value is not a list");
-    return TBoxedValueAccessor::Push(*Raw.Boxed.Value, value);
+    TBoxedValueAccessor::Push(*Raw.Boxed.Value, value);
 }
 #endif
 
@@ -544,7 +565,7 @@ inline TUnboxedValue TUnboxedValuePod::GetVariantItem() const {
     if (Raw.GetIndex()) {
         TUnboxedValuePod item(*this);
         item.Raw.Simple.Meta &= 0x3;
-        return std::move(item);
+        return item;
     }
     UDF_VERIFY(IsBoxed(), "Value is not a variant");
     return TBoxedValueAccessor::GetVariantItem(*Raw.Boxed.Value);
@@ -592,7 +613,7 @@ inline bool TUnboxedValuePod::NextPair(TUnboxedValue& key, TUnboxedValue& payloa
 
 inline void TUnboxedValuePod::Apply(IApplyContext& context) const {
     UDF_VERIFY(IsBoxed(), "Value is not boxed");
-    return TBoxedValueAccessor::Apply(*Raw.Boxed.Value, context);
+    TBoxedValueAccessor::Apply(*Raw.Boxed.Value, context);
 }
 
 #if UDF_ABI_COMPATIBILITY_VERSION_CURRENT >= UDF_ABI_COMPATIBILITY_VERSION(2, 3)
@@ -613,7 +634,7 @@ inline TUnboxedValue TUnboxedValuePod::Save() const {
 
 inline void TUnboxedValuePod::Load(const TStringRef& state) {
     UDF_VERIFY(IsBoxed(), "Value is not boxed");
-    return TBoxedValueAccessor::Load(*Raw.Boxed.Value, state);
+    TBoxedValueAccessor::Load(*Raw.Boxed.Value, state);
 }
 #endif
 
@@ -641,9 +662,11 @@ inline bool TUnboxedValuePod::Load2(const TUnboxedValue& value) {
 Y_FORCE_INLINE void TUnboxedValuePod::Ref() const noexcept {
     switch (Raw.GetMarkers()) {
         case EMarkers::String:
-            return Raw.String.Value->Ref();
+            Raw.String.Value->Ref();
+            return;
         case EMarkers::Boxed:
-            return Raw.Boxed.Value->Ref();
+            Raw.Boxed.Value->Ref();
+            return;
         default:
             return;
     }
@@ -652,9 +675,11 @@ Y_FORCE_INLINE void TUnboxedValuePod::Ref() const noexcept {
 Y_FORCE_INLINE void TUnboxedValuePod::UnRef() const noexcept {
     switch (Raw.GetMarkers()) {
         case EMarkers::String:
-            return Raw.String.Value->UnRef();
+            Raw.String.Value->UnRef();
+            return;
         case EMarkers::Boxed:
-            return Raw.Boxed.Value->UnRef();
+            Raw.Boxed.Value->UnRef();
+            return;
         default:
             return;
     }
@@ -663,9 +688,11 @@ Y_FORCE_INLINE void TUnboxedValuePod::UnRef() const noexcept {
 Y_FORCE_INLINE void TUnboxedValuePod::ReleaseRef() const noexcept {
     switch (Raw.GetMarkers()) {
         case EMarkers::String:
-            return Raw.String.Value->ReleaseRef();
+            Raw.String.Value->ReleaseRef();
+            return;
         case EMarkers::Boxed:
-            return Raw.Boxed.Value->ReleaseRef();
+            Raw.Boxed.Value->ReleaseRef();
+            return;
         default:
             return;
     }
@@ -674,9 +701,11 @@ Y_FORCE_INLINE void TUnboxedValuePod::ReleaseRef() const noexcept {
 Y_FORCE_INLINE void TUnboxedValuePod::DeleteUnreferenced() const noexcept {
     switch (Raw.GetMarkers()) {
         case EMarkers::String:
-            return Raw.String.Value->DeleteUnreferenced();
+            Raw.String.Value->DeleteUnreferenced();
+            return;
         case EMarkers::Boxed:
-            return Raw.Boxed.Value->DeleteUnreferenced();
+            Raw.Boxed.Value->DeleteUnreferenced();
+            return;
         default:
             return;
     }
@@ -696,9 +725,11 @@ Y_FORCE_INLINE i32 TUnboxedValuePod::LockRef() const noexcept {
 Y_FORCE_INLINE void TUnboxedValuePod::UnlockRef(i32 prev) const noexcept {
     switch (Raw.GetMarkers()) {
         case EMarkers::String:
-            return Raw.String.Value->UnlockRef(prev);
+            Raw.String.Value->UnlockRef(prev);
+            return;
         case EMarkers::Boxed:
-            return Raw.Boxed.Value->UnlockRef(prev);
+            Raw.Boxed.Value->UnlockRef(prev);
+            return;
         default:
             return;
     }
@@ -750,8 +781,8 @@ inline bool TUnboxedValuePod::Get<bool>() const {
 }
 
 template <>
-inline bool TUnboxedValuePod::GetOrDefault<bool>(bool def) const {
-    return EMarkers::Empty == Raw.GetMarkers() ? def : bool(Raw.Simple.ui8_);
+inline bool TUnboxedValuePod::GetOrDefault<bool>(bool ifEmpty) const {
+    return EMarkers::Empty == Raw.GetMarkers() ? ifEmpty : bool(Raw.Simple.ui8_);
 }
 
 template <>
@@ -768,7 +799,7 @@ inline TUnboxedValuePod::TUnboxedValuePod(bool value)
 
 inline NYql::NDecimal::TInt128 TUnboxedValuePod::GetInt128() const {
     UDF_VERIFY(EMarkers::Empty != Raw.GetMarkers(), "Value is empty.");
-    auto v = *reinterpret_cast<const NYql::NDecimal::TInt128*>(&Raw);
+    auto v = ReadUnaligned<NYql::NDecimal::TInt128>(&Raw);
     const auto p = reinterpret_cast<ui8*>(&v);
     p[0xF] = (p[0xE] & 0x80) ? 0xFF : 0x00;
     return v;
@@ -776,7 +807,7 @@ inline NYql::NDecimal::TInt128 TUnboxedValuePod::GetInt128() const {
 
 inline NYql::NDecimal::TUint128 TUnboxedValuePod::GetUint128() const {
     UDF_VERIFY(EMarkers::Empty != Raw.GetMarkers(), "Value is empty.");
-    auto v = *reinterpret_cast<const NYql::NDecimal::TUint128*>(&Raw);
+    auto v = ReadUnaligned<NYql::NDecimal::TUint128>(&Raw);
     const auto p = reinterpret_cast<ui8*>(&v);
     p[0xF] = (p[0xE] & 0x80) ? 0xFF : 0x00;
     return v;
@@ -784,13 +815,13 @@ inline NYql::NDecimal::TUint128 TUnboxedValuePod::GetUint128() const {
 
 inline TUnboxedValuePod::TUnboxedValuePod(NYql::NDecimal::TInt128 value)
 {
-    *reinterpret_cast<NYql::NDecimal::TInt128*>(&Raw) = value;
+    WriteUnaligned<NYql::NDecimal::TInt128>(&Raw, value);
     Raw.Simple.Meta = static_cast<ui8>(EMarkers::Embedded);
 }
 
 inline TUnboxedValuePod::TUnboxedValuePod(NYql::NDecimal::TUint128 value)
 {
-    *reinterpret_cast<NYql::NDecimal::TUint128*>(&Raw) = value;
+    WriteUnaligned<NYql::NDecimal::TUint128>(&Raw, value);
     Raw.Simple.Meta = static_cast<ui8>(EMarkers::Embedded);
 }
 
@@ -877,6 +908,7 @@ inline bool TUnboxedValuePod::IsSpecial() const {
 inline TStringRef TUnboxedValuePod::AsStringRef() const& {
     switch (Raw.GetMarkers()) {
         case EMarkers::Embedded:
+            Y_DEBUG_ABORT_UNLESS(Raw.Embedded.Size <= TUnboxedValuePod::InternalBufferSize);
             return {Raw.Embedded.Buffer, Raw.Embedded.Size};
         case EMarkers::String:
             return {Raw.String.Value->Data() + (Raw.String.Offset & 0xFFFFFF), Raw.String.Size};

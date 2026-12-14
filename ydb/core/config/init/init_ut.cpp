@@ -2,14 +2,16 @@
 #include "mock.h"
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/folder/tempdir.h>
 #include <util/system/tempfile.h>
 #include <util/stream/output.h>
 #include <ydb/core/config/init/init.h>
 #include <ydb/core/config/validation/validators.h>
-#include <ydb/library/yaml_config/yaml_config.h>
+#include <ydb/public/lib/ydb_cli/common/common.h>
 
 using namespace NKikimr;
 using namespace NKikimr::NConfig;
+using NYdb::NConsoleClient::TInitializationException;
 
 Y_UNIT_TEST_SUITE(Init) {
     Y_UNIT_TEST(TWithDefaultParser) {
@@ -54,6 +56,54 @@ Y_UNIT_TEST_SUITE(Init) {
             UNIT_ASSERT_EXCEPTION(parse(), NLastGetopt::TUsageException);
         }
     }
+
+    Y_UNIT_TEST(DefaultErrorCollectorPreservesStructuredErrorCode) {
+        auto errorCollector = MakeDefaultErrorCollector();
+
+        try {
+            errorCollector->Fatal("Failed to parse protobuf file: broken.pb", "YDBE-10024");
+            UNIT_FAIL("Expected exception");
+        } catch (const TInitializationException& e) {
+            UNIT_ASSERT_C(e.HasErrorCode(), "error code missing");
+            UNIT_ASSERT_VALUES_EQUAL(*e.GetErrorCode(), "YDBE-10024");
+            UNIT_ASSERT_VALUES_EQUAL(TString(e.what()), "Failed to parse protobuf file: broken.pb");
+        }
+    }
+
+    Y_UNIT_TEST(LoadBootstrapConfigReportsStructuredParseError) {
+        TProtoConfigFileProviderMock protoConfigFileProvider;
+        protoConfigFileProvider.SavedFiles["broken.pb"] = "not a protobuf";
+        auto errorCollector = MakeDefaultErrorCollector();
+        NKikimrConfig::TAppConfig appConfig;
+
+        try {
+            LoadBootstrapConfig(protoConfigFileProvider, *errorCollector, {"broken.pb"}, appConfig);
+            UNIT_FAIL("Expected exception");
+        } catch (const TInitializationException& e) {
+            UNIT_ASSERT_C(e.HasErrorCode(), "error code missing");
+            UNIT_ASSERT_VALUES_EQUAL(*e.GetErrorCode(), "YDBE-10024");
+            TString msg = e.what();
+            UNIT_ASSERT_C(msg.StartsWith("Failed to parse protobuf file \"broken.pb\": "), msg);
+            UNIT_ASSERT_C(msg.Contains("line 1, column 5"), msg);
+            UNIT_ASSERT_C(msg.Contains("has no field named \"not\""), msg);
+        }
+    }
+
+    Y_UNIT_TEST(LoadBootstrapConfigReportsMissingFileError) {
+        auto protoConfigFileProvider = MakeDefaultProtoConfigFileProvider();
+        auto errorCollector = MakeDefaultErrorCollector();
+        NKikimrConfig::TAppConfig appConfig;
+        const TString missingPath = "/tmp/ydb_init_ut_missing.pb";
+
+        try {
+            LoadBootstrapConfig(*protoConfigFileProvider, *errorCollector, {missingPath}, appConfig);
+            UNIT_FAIL("Expected exception");
+        } catch (const TInitializationException& e) {
+            UNIT_ASSERT_C(e.HasErrorCode(), "error code missing");
+            UNIT_ASSERT_VALUES_EQUAL(*e.GetErrorCode(), "YDBE-10025");
+            UNIT_ASSERT_VALUES_EQUAL(TString(e.what()), "File /tmp/ydb_init_ut_missing.pb does not exist");
+        }
+    }
 }
 
 namespace {
@@ -85,13 +135,13 @@ void PreFillArgs(std::vector<TString>& args, const TString& configPath) {
     args.push_back(configPath);
 }
 
-NKikimrConfig::TAppConfig TransformConfig(const std::vector<TString>& args, std::unique_ptr<NConfig::IEnv> envMock) {
+NKikimrConfig::TAppConfig RunConfigurator(const std::vector<TString>& args, NConfig::IEnv& env,
+        NConfig::INodeBrokerClient& nodeBrokerClient, NConfig::IDynConfigClient& dynConfigClient,
+        NConfig::TConfigsDispatcherInitInfo& configsDispatcherInitInfo) {
     auto errorCollector = NConfig::MakeDefaultErrorCollector();
     auto protoConfigFileProvider = NConfig::MakeDefaultProtoConfigFileProvider();
     auto configUpdateTracer = NConfig::MakeDefaultConfigUpdateTracer();
     auto memLogInit = NConfig::MakeNoopMemLogInitializer();
-    auto nodeBrokerClient = NConfig::MakeNoopNodeBrokerClient();
-    auto dynConfigClient = NConfig::MakeNoopDynConfigClient();
     auto configClient = NConfig::MakeNoopConfigClient();
     auto logger = NConfig::MakeNoopInitLogger();
 
@@ -100,10 +150,10 @@ NKikimrConfig::TAppConfig TransformConfig(const std::vector<TString>& args, std:
         *protoConfigFileProvider,
         *configUpdateTracer,
         *memLogInit,
-        *nodeBrokerClient,
-        *dynConfigClient,
+        nodeBrokerClient,
+        dynConfigClient,
         *configClient,
-        *envMock,
+        env,
         *logger,
     };
     auto initCfg = NConfig::MakeDefaultInitialConfigurator(deps);
@@ -130,7 +180,6 @@ NKikimrConfig::TAppConfig TransformConfig(const std::vector<TString>& args, std:
     TBasicKikimrServicesMask servicesMask;
     bool tinyMode;
     TString clusterName;
-    NConfig::TConfigsDispatcherInitInfo configsDispatcherInitInfo;
 
     initCfg->Apply(
         appConfig,
@@ -145,6 +194,13 @@ NKikimrConfig::TAppConfig TransformConfig(const std::vector<TString>& args, std:
     return appConfig;
 }
 
+NKikimrConfig::TAppConfig TransformConfig(const std::vector<TString>& args, std::unique_ptr<NConfig::IEnv> envMock) {
+    TNodeBrokerClientMock nodeBroker;
+    TDynConfigClientMock console;
+    TConfigsDispatcherInitInfo dispatcher;
+    return RunConfigurator(args, *envMock, nodeBroker, console, dispatcher);
+}
+
 std::unique_ptr<NConfig::IEnv> GetEnvMock(const TString& hostName = "localhost", const TString& fqdnHostName = "localhost") {
     auto envMock = std::make_unique<NConfig::TEnvMock>();
     envMock->SavedHostName = hostName;
@@ -153,6 +209,114 @@ std::unique_ptr<NConfig::IEnv> GetEnvMock(const TString& hostName = "localhost",
 }
 
 } // namespace
+
+Y_UNIT_TEST_SUITE(InitStructuredErrors) {
+    Y_UNIT_TEST(ParseSeedNodesReportsMissingFileError) {
+        TTempFileHandle configFile = CreateConfigFile("this content is never parsed");
+        const TString missingSeedNodesPath = configFile.Name() + ".missing";
+        TVector<TString> args;
+        PreFillArgs(args, configFile.Name());
+        args.push_back("--seed-nodes");
+        args.push_back(missingSeedNodesPath);
+
+        try {
+            Y_UNUSED(TransformConfig(args, GetEnvMock()));
+            UNIT_FAIL("Expected exception");
+        } catch (const TInitializationException& e) {
+            UNIT_ASSERT_C(e.HasErrorCode(), "error code missing");
+            UNIT_ASSERT_VALUES_EQUAL(*e.GetErrorCode(), "YDBE-10018");
+            UNIT_ASSERT_VALUES_EQUAL(TString(e.what()), TStringBuilder() << "Seed nodes file not found: " << missingSeedNodesPath);
+        }
+    }
+}
+
+Y_UNIT_TEST_SUITE(DynamicNodeNameservice) {
+    struct TRegistrationResult : INodeRegistrationResult {
+        NKikimrConfig::TStaticNameserviceConfig Nameservice;
+
+        void Apply(NKikimrConfig::TAppConfig& appConfig, ui32& nodeId, TKikimrScopeId&, TString&) const override {
+            nodeId = 50005;
+            appConfig.MutableDynamicNodeConfig()->MutableNodeInfo()->SetNodeId(nodeId);
+            appConfig.MutableNameserviceConfig()->MutableNode()->CopyFrom(Nameservice.GetNode());
+        }
+    };
+
+    struct TConsoleResult : IConfigurationResult {
+        NKikimrConfig::TAppConfig Config;
+        std::optional<TString> MainYaml;
+
+        const NKikimrConfig::TAppConfig& GetConfig() const override { return Config; }
+        const std::optional<TString>& GetMainYamlConfig() const override { return MainYaml; }
+        TMap<ui64, TString> GetVolatileYamlConfigs() const override { return {}; }
+        bool HasDatabaseYamlConfig() const override { return false; }
+        const TString& GetDatabaseYamlConfig() const override { return Default<TString>(); }
+    };
+
+    Y_UNIT_TEST(StorageYamlBridgeUsesRegisteredNodesAtStartup) {
+        auto registration = std::make_shared<TRegistrationResult>();
+        UNIT_ASSERT(ParsePBFromString(R"(
+            Node { NodeId: 1 InterconnectHost: "static-1" Port: 19001 Location { BridgePileName: "original" } }
+            Node { NodeId: 2 InterconnectHost: "static-2" Port: 19001 Location { BridgePileName: "added" } }
+        )", &registration->Nameservice));
+        TNodeBrokerClientMock nodeBroker;
+        nodeBroker.SavedResult = registration;
+        auto response = std::make_shared<TConsoleResult>();
+        UNIT_ASSERT(ParsePBFromString(R"(
+            ClusterUUID: "cluster-uuid"
+            Node { NodeId: 1 WalleLocation { DataCenter: "BRO" } }
+        )", response->Config.MutableNameserviceConfig()));
+        response->MainYaml = R"(
+metadata: {kind: MainConfig, cluster: test, version: 1}
+config: {}
+)";
+        TDynConfigClientMock console;
+        console.SavedResult = response;
+
+        TTempDir configDir;
+        TFileOutput((configDir.Path() / CONFIG_NAME).GetPath()).Write(*response->MainYaml);
+        TFileOutput((configDir.Path() / STORAGE_CONFIG_NAME).GetPath()).Write(R"(
+metadata: {kind: StorageConfig, cluster: test, version: 1}
+config:
+  bridge_config:
+    piles: [{name: original}, {name: added}]
+  hosts:
+    - host: bootstrap-host
+      location: {bridge_pile_name: original}
+  host_configs:
+    - nvme: [/dev/disk1]
+)");
+        TConfigsDispatcherInitInfo dispatcher;
+        const auto config = RunConfigurator({
+            "server", "--config-dir", configDir.Name(), "--node-broker", "static-1:2135",
+            "--ic-port", "19002", "--tenant", "/Root/db", "--bridge-pile-name", "added",
+        }, *GetEnvMock(), nodeBroker, console, dispatcher);
+
+        auto expected = registration->Nameservice;
+        expected.SetClusterUUID(response->Config.GetNameserviceConfig().GetClusterUUID());
+        UNIT_ASSERT_VALUES_EQUAL(config.GetBridgeConfig().PilesSize(), 2);
+        UNIT_ASSERT_NO_DIFF(expected.DebugString(), config.GetNameserviceConfig().DebugString());
+        UNIT_ASSERT(dispatcher.DebugInfo);
+        const auto& updates = dispatcher.DebugInfo->InitInfo.at(NKikimrConsole::TConfigItem::NameserviceConfigItem).Updates;
+        const auto hasUpdate = [&](TConfigItemInfo::EUpdateKind kind) {
+            return AnyOf(updates, [kind](const auto& update) { return update.Kind == kind; });
+        };
+        UNIT_ASSERT(hasUpdate(TConfigItemInfo::EUpdateKind::ReplaceConfigWithConsoleProto));
+        UNIT_ASSERT(hasUpdate(TConfigItemInfo::EUpdateKind::NameserviceNodesFromNodeRegistration));
+    }
+
+    Y_UNIT_TEST(YamlNameserviceWithoutConsoleItemIsTracedAsYaml) {
+        NKikimrConfig::TAppConfig yaml;
+        yaml.SetYamlConfigEnabled(true);
+        yaml.MutableNameserviceConfig()->AddNode()->SetNodeId(1);
+        auto tracer = MakeDefaultConfigUpdateTracer();
+        GetActualDynConfig(yaml, {}, *tracer);
+
+        const auto trace = tracer->Dump();
+        const auto& updates = trace.at(NKikimrConsole::TConfigItem::NameserviceConfigItem).Updates;
+        UNIT_ASSERT_VALUES_EQUAL(updates.size(), 1);
+        UNIT_ASSERT(updates.front().Kind == TConfigItemInfo::EUpdateKind::ReplaceConfigWithConsoleYaml);
+    }
+}
 
 
 Y_UNIT_TEST_SUITE(StaticNodeSelectorsInit) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "minmax_utils.h"
 
 #include <ydb/library/accessor/accessor.h>
 #include <ydb/library/accessor/validator.h>
@@ -14,7 +15,7 @@
 #include <util/string/builder.h>
 
 namespace NKikimr::NScheme {
-    class TTypeInfo;
+class TTypeInfo;
 }
 
 namespace NKikimr::NArrow::NSerialization {
@@ -31,19 +32,10 @@ namespace NKikimr::NArrow::NAccessor {
 class TColumnLoader;
 class IChunkedArray;
 
-class TChunkedArraySerialized {
-private:
-    YDB_READONLY_DEF(std::shared_ptr<IChunkedArray>, Array);
-    YDB_READONLY_DEF(TString, SerializedData);
-
-public:
-    TChunkedArraySerialized(const std::shared_ptr<IChunkedArray>& array, const TString& serializedData);
-};
-
 class IChunkedArray {
 public:
-// PERSISTENT ENUM!!. DONT CHANGE ELEMENT'S IDS
-    enum class EType : ui8 {
+    // PERSISTENT ENUM!!. DONT CHANGE ELEMENT'S IDS
+    enum class EType: ui8 {
         Undefined = 0,
         Array = 1,
         ChunkedArray = 2,
@@ -82,8 +74,9 @@ public:
         TCommonChunkAddress(const ui64 start, const ui64 finish, const ui64 index)
             : StartPosition(start)
             , FinishPosition(finish)
-            , ChunkIndex(index) {
-            AFL_VERIFY(FinishPosition > StartPosition);
+            , ChunkIndex(index)
+        {
+            YDB_LOG_VERIFY(FinishPosition > StartPosition);
         }
     };
 
@@ -101,7 +94,9 @@ public:
         }
 
         ui32 GetLocalIndex(const ui32 global) const {
-            AFL_VERIFY(Contains(global))("pos", global)("start", GlobalStartPosition);
+            YDB_LOG_VERIFY(Contains(global),
+                {"pos", global},
+                {"start", GlobalStartPosition});
             return global - GlobalStartPosition;
         }
 
@@ -114,13 +109,13 @@ public:
         }
 
         const TCommonChunkAddress& GetAddress(const ui32 index) const {
-            AFL_VERIFY(index < Addresses.size());
+            YDB_LOG_VERIFY(index < Addresses.size());
             return Addresses[index];
         }
 
         void Add(const TCommonChunkAddress& address) {
             if (Addresses.size()) {
-                AFL_VERIFY(address.GetFinishPosition() <= Addresses.back().GetLength());
+                YDB_LOG_VERIFY(address.GetFinishPosition() <= Addresses.back().GetLength());
             }
             Addresses.emplace_back(address);
             GlobalStartPosition += address.GetStartPosition();
@@ -128,7 +123,7 @@ public:
         }
 
         const TCommonChunkAddress& GetLastAddress() const {
-            AFL_VERIFY(Addresses.size());
+            YDB_LOG_VERIFY(Addresses.size());
             return Addresses.back();
         }
 
@@ -150,10 +145,11 @@ public:
     public:
         TFullChunkedArrayAddress(const std::shared_ptr<IChunkedArray>& arr, TAddressChain&& address)
             : Array(arr)
-            , Address(std::move(address)) {
-            AFL_VERIFY(Address.GetSize());
-            AFL_VERIFY(Array);
-            AFL_VERIFY(Array->GetRecordsCount());
+            , Address(std::move(address))
+        {
+            YDB_LOG_VERIFY(Address.GetSize());
+            YDB_LOG_VERIFY(Array);
+            YDB_LOG_VERIFY(Array->GetRecordsCount());
         }
     };
 
@@ -169,14 +165,16 @@ public:
 
         TLocalChunkedArrayAddress(const std::shared_ptr<IChunkedArray>& arr, const TCommonChunkAddress& address)
             : Array(arr)
-            , Address(address) {
-            AFL_VERIFY(arr);
-            AFL_VERIFY(address.GetLength() == (ui32)arr->GetRecordsCount());
+            , Address(address)
+        {
+            YDB_LOG_VERIFY(arr);
+            YDB_LOG_VERIFY(address.GetLength() == (ui32)arr->GetRecordsCount());
         }
 
         TLocalChunkedArrayAddress(const std::shared_ptr<IChunkedArray>& arr, const ui32 start, const ui32 chunkIdx)
             : Array(arr)
-            , Address(TCommonChunkAddress(start, start + TValidator::CheckNotNull(arr)->GetRecordsCount(), chunkIdx)) {
+            , Address(TCommonChunkAddress(start, start + TValidator::CheckNotNull(arr)->GetRecordsCount(), chunkIdx))
+        {
         }
     };
 
@@ -194,9 +192,10 @@ public:
 
         TFullDataAddress(const std::shared_ptr<arrow::Array>& arr, TAddressChain&& address)
             : Array(arr)
-            , Address(std::move(address)) {
-            AFL_VERIFY(Array);
-            AFL_VERIFY(Address.GetSize());
+            , Address(std::move(address))
+        {
+            YDB_LOG_VERIFY(Array);
+            YDB_LOG_VERIFY(Address.GetSize());
         }
     };
 
@@ -214,13 +213,15 @@ public:
 
         TLocalDataAddress(const std::shared_ptr<arrow::Array>& arr, const ui32 start, const ui32 chunkIdx)
             : Array(arr)
-            , Address(start, start + TValidator::CheckNotNull(arr)->length(), chunkIdx) {
+            , Address(start, start + TValidator::CheckNotNull(arr)->length(), chunkIdx)
+        {
         }
 
         TLocalDataAddress(const std::shared_ptr<arrow::Array>& arr, const TCommonChunkAddress& address)
             : Array(arr)
-            , Address(address) {
-            AFL_VERIFY(address.GetLength() == (ui32)arr->length());
+            , Address(address)
+        {
+            YDB_LOG_VERIFY(address.GetLength() == (ui32)arr->length());
         }
     };
 
@@ -240,9 +241,10 @@ public:
 
         TAddress(const std::shared_ptr<arrow::Array>& arr, const ui64 position)
             : Array(arr)
-            , Position(position) {
-            AFL_VERIFY(!!Array);
-            AFL_VERIFY(position < (ui32)Array->length());
+            , Position(position)
+        {
+            YDB_LOG_VERIFY(!!Array);
+            YDB_LOG_VERIFY(position < (ui32)Array->length());
         }
 
         const std::partial_ordering Compare(const TAddress& item) const;
@@ -262,10 +264,13 @@ private:
     virtual std::optional<bool> DoCheckOneValueAccessor(std::shared_ptr<arrow::Scalar>& /*value*/) const {
         return std::nullopt;
     }
+    virtual std::optional<bool> DoHasNulls() const {
+        return std::nullopt;
+    }
 
     virtual TLocalChunkedArrayAddress DoGetLocalChunkedArray(
         const std::optional<TCommonChunkAddress>& /*chunkCurrent*/, const ui64 /*position*/) const {
-        AFL_VERIFY(false);
+        YDB_LOG_VERIFY(false);
         return TLocalChunkedArrayAddress(nullptr, 0, 0);
     }
     virtual TLocalDataAddress DoGetLocalData(const std::optional<TCommonChunkAddress>& chunkCurrent, const ui64 position) const = 0;
@@ -274,6 +279,9 @@ private:
     virtual ui32 DoGetValueRawBytes() const = 0;
     virtual std::shared_ptr<IChunkedArray> DoApplyFilter(const TColumnFilter& filter) const;
     virtual void DoVisitValues(const TValuesSimpleVisitor& visitor) const = 0;
+    virtual void DoVisitDistinctValues(const TValuesSimpleVisitor& visitor) const {
+        DoVisitValues(visitor);
+    }
 
 protected:
     virtual std::shared_ptr<arrow::ChunkedArray> GetChunkedArrayTrivial() const;
@@ -286,7 +294,7 @@ protected:
     TLocalChunkedArrayAddress GetLocalChunkedArray(const std::optional<TCommonChunkAddress>& chunkCurrent, const ui64 position) const {
         return DoGetLocalChunkedArray(chunkCurrent, position);
     }
-    virtual std::shared_ptr<arrow::Scalar> DoGetMaxScalar() const = 0;
+    virtual TMinMax DoGetMinMaxScalars() const = 0;
 
     template <class TCurrentPosition, class TChunkAccessor>
     void SelectChunk(const std::optional<TCurrentPosition>& chunkCurrent, const ui64 position, const TChunkAccessor& accessor) const {
@@ -299,7 +307,7 @@ protected:
                 } else if (position == chunkCurrent->GetFinishPosition() && chunkCurrent->GetChunkIndex() + 1 < accessor.GetChunksCount()) {
                     return accessor.OnArray(chunkCurrent->GetChunkIndex() + 1, position);
                 }
-                AFL_VERIFY(chunkCurrent->GetChunkIndex() < accessor.GetChunksCount());
+                YDB_LOG_VERIFY(chunkCurrent->GetChunkIndex() < accessor.GetChunksCount());
                 startIndex = chunkCurrent->GetChunkIndex();
                 idx = chunkCurrent->GetStartPosition();
             }
@@ -311,7 +319,7 @@ protected:
                 idx = nextIdx;
             }
         } else {
-            AFL_VERIFY(chunkCurrent->GetChunkIndex() > 0);
+            YDB_LOG_VERIFY(chunkCurrent->GetChunkIndex() > 0);
             if (position + 1 == chunkCurrent->GetStartPosition()) {
                 const ui32 chunkIndex = chunkCurrent->GetChunkIndex() - 1;
                 return accessor.OnArray(chunkIndex, chunkCurrent->GetStartPosition() - accessor.GetChunkLength(chunkIndex));
@@ -319,7 +327,9 @@ protected:
 
             ui64 idx = chunkCurrent->GetStartPosition();
             for (i32 i = chunkCurrent->GetChunkIndex() - 1; i >= 0; --i) {
-                AFL_VERIFY(idx >= accessor.GetChunkLength(i))("idx", idx)("length", accessor.GetChunkLength(i));
+                YDB_LOG_VERIFY(idx >= accessor.GetChunkLength(i),
+                    {"idx", idx},
+                    {"length", accessor.GetChunkLength(i)});
                 const ui64 nextIdx = idx - accessor.GetChunkLength(i);
                 if (nextIdx <= position && position < idx) {
                     return accessor.OnArray(i, nextIdx);
@@ -337,9 +347,17 @@ protected:
         if (chunkCurrent) {
             chunkCurrentInfo << chunkCurrent->DebugString();
         }
-        AFL_VERIFY(recordsCountChunks == GetRecordsCount())("pos", position)("count", GetRecordsCount())("chunks_map", sb)(
-            "chunk_current", chunkCurrentInfo)("chunks_count", recordsCountChunks);
-        AFL_VERIFY(false)("pos", position)("count", GetRecordsCount())("chunks_map", sb)("chunk_current", chunkCurrentInfo);
+        YDB_LOG_VERIFY(recordsCountChunks == GetRecordsCount(),
+            {"pos", position},
+            {"count", GetRecordsCount()},
+            {"chunksMap", sb},
+            {"chunkCurrent", chunkCurrentInfo},
+            {"chunksCount", recordsCountChunks});
+        YDB_LOG_VERIFY(false,
+            {"pos", position},
+            {"count", GetRecordsCount()},
+            {"chunksMap", sb},
+            {"chunkCurrent", chunkCurrentInfo});
     }
 
     virtual std::shared_ptr<arrow::ChunkedArray> DoGetChunkedArray(const TColumnConstructionContext& context) const;
@@ -351,8 +369,20 @@ public:
         return true;
     }
 
+    // nullopt: no check available; false: has more than one value; true: all rows have one value.
+    // Only on true the value is defined: it is non-null and may be an Arrow NULL scalar.
+    // NULL is considered a distinct value.
     std::optional<bool> CheckOneValueAccessor(std::shared_ptr<arrow::Scalar>& value) const {
-        return DoCheckOneValueAccessor(value);
+        const auto result = DoCheckOneValueAccessor(value);
+        if (result && *result) {
+            YDB_LOG_VERIFY(value);
+        }
+        return result;
+    }
+
+    // nullopt: cannot cheaply determine, unknown; false: no null values; true: at least one null
+    std::optional<bool> HasNulls() const {
+        return DoHasNulls();
     }
 
     virtual bool HasSubColumnData(const TString& /*subColumnName*/) const {
@@ -366,9 +396,16 @@ public:
         DoVisitValues(visitor);
     }
 
+    // Optimized version of VisitValues for consumers that do not care about order, positions and duplicate
+    // multiplicity. For implementations that do not have an optimized version it is the same as VisitValues.
+    // Null values are visited if present.
+    void VisitDistinctValues(const TValuesSimpleVisitor& visitor) const {
+        DoVisitDistinctValues(visitor);
+    }
+
     template <class TResult, class TActor>
     static std::optional<TResult> VisitDataOwners(const std::shared_ptr<IChunkedArray>& arr, const TActor& actor) {
-        AFL_VERIFY(arr);
+        YDB_LOG_VERIFY(arr);
         std::optional<IChunkedArray::TFullChunkedArrayAddress> arrCurrent;
         for (ui32 currentIndex = 0; currentIndex < arr->GetRecordsCount();) {
             arrCurrent = arr->GetArray(arrCurrent, currentIndex, arr);
@@ -398,7 +435,9 @@ public:
     }
 
     TLocalDataAddress GetLocalData(const std::optional<TCommonChunkAddress>& chunkCurrent, const ui64 position) const {
-        AFL_VERIFY(position < GetRecordsCount())("position", position)("records_count", GetRecordsCount());
+        YDB_LOG_VERIFY(position < GetRecordsCount(),
+            {"position", position},
+            {"recordsCount", GetRecordsCount()});
         return DoGetLocalData(chunkCurrent, position);
     }
 
@@ -409,8 +448,9 @@ public:
 
     public:
         TReader(const std::shared_ptr<IChunkedArray>& data)
-            : ChunkedArray(data) {
-            AFL_VERIFY(ChunkedArray);
+            : ChunkedArray(data)
+        {
+            YDB_LOG_VERIFY(ChunkedArray);
         }
 
         ui64 GetRecordsCount() const {
@@ -426,27 +466,18 @@ public:
     };
 
     std::shared_ptr<arrow::Scalar> GetScalar(const ui32 index) const {
-        AFL_VERIFY(index < GetRecordsCount());
+        YDB_LOG_VERIFY(index < GetRecordsCount());
         return DoGetScalar(index);
     }
 
-    template <class TSerializer>
-    std::vector<TChunkedArraySerialized> SplitBySizes(
-        const TSerializer& serialize, const TString& fullSerializedData, const std::vector<ui64>& splitSizes) {
-        const std::vector<ui32> recordsCount = NSplitter::TSimilarPacker::SizesToRecordsCount(GetRecordsCount(), fullSerializedData, splitSizes);
-        std::vector<TChunkedArraySerialized> result;
-        ui32 currentStartIndex = 0;
-        for (auto&& i : recordsCount) {
-            std::shared_ptr<IChunkedArray> slice = ISlice(currentStartIndex, i);
-            result.emplace_back(slice, serialize(slice));
-            currentStartIndex += i;
-        }
-        return result;
+    std::shared_ptr<arrow::Scalar> GetMaxScalar() const {
+        YDB_LOG_VERIFY(GetRecordsCount());
+        return GetMinMaxScalars().Max();
     }
 
-    std::shared_ptr<arrow::Scalar> GetMaxScalar() const {
-        AFL_VERIFY(GetRecordsCount());
-        return DoGetMaxScalar();
+    TMinMax GetMinMaxScalars() const {
+        YDB_LOG_VERIFY(GetRecordsCount());
+        return DoGetMinMaxScalars();
     }
 
     std::optional<ui64> GetRawSize() const {
@@ -455,7 +486,7 @@ public:
 
     ui64 GetRawSizeVerified() const {
         auto result = GetRawSize();
-        AFL_VERIFY(result);
+        YDB_LOG_VERIFY(result);
         return *result;
     }
 
@@ -465,10 +496,15 @@ public:
 
     std::shared_ptr<arrow::ChunkedArray> Slice(const ui32 offset, const ui32 count) const;
     std::shared_ptr<IChunkedArray> ISlice(const ui32 offset, const ui32 count) const {
-        AFL_VERIFY(offset + count <= GetRecordsCount())("offset", offset)("count", count)("records", GetRecordsCount());
+        YDB_LOG_VERIFY(offset + count <= GetRecordsCount(),
+            {"offset", offset},
+            {"count", count},
+            {"records", GetRecordsCount()});
         auto result = DoISlice(offset, count);
-        AFL_VERIFY(result);
-        AFL_VERIFY(result->GetRecordsCount() == count)("records", result->GetRecordsCount())("count", count);
+        YDB_LOG_VERIFY(result);
+        YDB_LOG_VERIFY(result->GetRecordsCount() == count,
+            {"records", result->GetRecordsCount()},
+            {"count", count});
         return result;
     }
 
@@ -482,7 +518,7 @@ public:
             case EType::Dictionary:
                 return true;
             case EType::Undefined:
-                AFL_VERIFY(false);
+                YDB_LOG_VERIFY(false);
             case EType::SerializedChunkedArray:
             case EType::CompositeChunkedArray:
                 return false;
@@ -522,7 +558,8 @@ public:
     IChunkedArray(const ui64 recordsCount, const EType type, const std::shared_ptr<arrow::DataType>& dataType)
         : DataType(dataType)
         , RecordsCount(recordsCount)
-        , Type(type) {
+        , Type(type)
+    {
     }
 };
 

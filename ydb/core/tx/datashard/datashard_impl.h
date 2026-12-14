@@ -3,10 +3,12 @@
 #include "datashard.h"
 #include "cdc_stream_heartbeat.h"
 #include "cdc_stream_scan.h"
+#include "build_index/build_index_scan_manager.h"
 #include "change_exchange.h"
 #include "change_record.h"
 #include "change_record_cdc_serializer.h"
 #include "conflicts_cache.h"
+#include "datashard__lock_rows.h"
 #include "datashard_outreadset.h"
 #include "datashard_pipeline.h"
 #include "datashard_repl_offsets.h"
@@ -19,7 +21,13 @@
 #include "datashard_trans_queue.h"
 #include "datashard_user_table.h"
 #include "datashard_write.h"
+#include "hnsw_index/hnsw_index.h"
+#include "hnsw_index/hnsw_index_build_actor.h"
+#include "hnsw_index/hnsw_memory_tracker.h"
+#include "hnsw/cache/cache.h"
 #include "incr_restore_scan.h"
+#include "datashard_tli.h"
+#include "multi_txids.h"
 #include "progress_queue.h"
 #include "read_iterator.h"
 #include "reject_reason.h"
@@ -38,6 +46,7 @@
 #include <ydb/library/ydb_issue/issue_helpers.h>
 #include <ydb/core/change_exchange/change_exchange.h>
 #include <ydb/core/engine/mkql_engine_flat_host.h>
+#include <ydb/core/kqp/runtime/scheduler/fwd.h>
 #include <ydb/core/statistics/events.h>
 #include <ydb/core/tablet/pipe_tracker.h>
 #include <ydb/core/tablet/tablet_exception.h>
@@ -49,6 +58,7 @@
 #include <ydb/core/tablet_flat/flat_page_iface.h>
 #include <ydb/core/tx/long_tx_service/public/events.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/tx/sequenceproxy/public/events.h>
 #include <ydb/core/protos/tx.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/protos/subdomains.pb.h>
@@ -58,12 +68,21 @@
 
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
+#include <ydb/library/actors/async/async.h>
+#include <ydb/library/actors/async/continuation.h>
+#include <ydb/library/actors/async/event.h>
+#include <ydb/library/actors/async/low_priority.h>
 #include <ydb/library/actors/interconnect/interconnect.h>
 #include <ydb/library/actors/wilson/wilson_span.h>
 #include <ydb/library/actors/wilson/wilson_trace.h>
 #include <ydb/library/wilson_ids/wilson.h>
 
 #include <util/string/join.h>
+
+
+namespace NACLib {
+    class TUserContext;
+}
 
 namespace NKikimr {
 namespace NDataShard {
@@ -147,7 +166,7 @@ class IDataShardInMemoryStateActor;
 
 ///
 class TDataShard
-    : public TActor<TDataShard>
+    : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TDataShard>>
     , public NTabletFlatExecutor::TTabletExecutedFlat
 {
     class TTxStopGuard;
@@ -156,6 +175,7 @@ class TDataShard
     class TTxInitRestored;
     class TTxInitSchema;
     class TTxInitSchemaDefaults;
+    class TTxSyncSchemeOnFollower;
     class TTxPlanStep;
     class TTxPlanPredictedTxs;
     class TTxProgressResendRS;
@@ -178,6 +198,7 @@ class TDataShard
     class TTxSplitSnapshotComplete;
     class TTxSplitReplicationSourceOffsets;
     class TTxSplitTransferSnapshot;
+    class TTxSplitLastSnapshotReceived;
     class TTxSplitTransferSnapshotAck;
     class TTxSplitPartitioningChanged;
     class TTxStoreTablePath;
@@ -194,6 +215,7 @@ class TDataShard
     class TTxReadContinue;
     class TTxReadColumns;
     class TTxStoreScanState;
+    class TTxPublishChecksumResult;
     class TTxRefreshVolatileSnapshot;
     class TTxDiscardVolatileSnapshot;
     class TTxCleanupRemovedSnapshots;
@@ -204,6 +226,7 @@ class TDataShard
     class TTxGetS3DownloadInfo;
     class TTxStoreS3DownloadInfo;
     class TTxS3UploadRows;
+    class TTxS3DirectWriteFinish;
     class TTxObjectStorageListing;
     class TTxGetRemovedRowVersions;
     class TTxCompactBorrowed;
@@ -212,6 +235,7 @@ class TDataShard
     class TTxRemoveLock;
     class TTxGetOpenTxs;
     class TTxRemoveLockChangeRecords;
+    class TTxAncestorGc;
     class TTxVolatileTxCommit;
     class TTxVolatileTxAbort;
     class TTxCdcStreamScanRun;
@@ -234,24 +258,33 @@ class TDataShard
 
     class TTxHandleSafeKqpScan;
     class TTxHandleSafeBuildIndexScan;
+    class TTxHandleBuildIndexScanProgress;
     class TTxHandleSafeValidateUniqueIndexScan;
     class TTxHandleSafeSampleKScan;
     class TTxHandleSafeLocalKMeansScan;
     class TTxHandleSafePrefixKMeansScan;
+    class TTxHandleSafeDeltaKMeansScan;
     class TTxHandleSafeFilterKMeansScan;
     class TTxHandleSafeReshuffleKMeansScan;
     class TTxHandleSafeRecomputeKMeansScan;
     class TTxHandleSafeStatisticsScan;
     class TTxHandleSafeBuildFulltextIndexScan;
     class TTxHandleSafeBuildFulltextDictScan;
+    class TTxHandleSafeValidateRowConditionScan;
 
     class TTxMediatorStateRestored;
+
+    class TTxLockRows;
+    class TLockRowsTxObserver;
+    class TLockRowsNotifyWaitGuard;
+    class TTxMultiTxIdCleanup;
 
     void HandleMonIndexPage(NMon::TEvRemoteHttpInfo::TPtr& ev);
     void HandleMonVolatileTxs(NMon::TEvRemoteHttpInfo::TPtr& ev);
     void HandleMonVolatileTxs(NMon::TEvRemoteHttpInfo::TPtr& ev, ui64 txId);
     void HandleMonCleanupBorrowedParts(NMon::TEvRemoteHttpInfo::TPtr& ev);
     void HandleMonResetSchemaVersion(NMon::TEvRemoteHttpInfo::TPtr& ev);
+    void HandleMonSendReadSetToSelf(NMon::TEvRemoteHttpInfo::TPtr ev, const TActorContext &ctx);
 
     friend class TDataShardInMemoryRestoreActor;
     friend class TDataShardInMemoryStateActor;
@@ -261,6 +294,8 @@ class TDataShard
     friend class TScanTransactionProcessor;
     friend class TDataShardEngineHost;
     friend class TExecuteKqpScanTxUnit;
+    friend class TAlterTableUnit;
+    friend class TFinalizeBuildIndexUnit;
     friend class TTableScan;
     friend class TKqpScan;
 
@@ -279,10 +314,15 @@ class TDataShard
     friend class TConflictsCache;
     friend class TCdcStreamScanManager;
     friend class TCdcStreamHeartbeatManager;
+    friend class TBuildIndexScanManager;
     friend class TReplicationSourceOffsetsClient;
     friend class TReplicationSourceOffsetsServer;
+    friend class TMultiTxIdManager;
 
+    template <class TPageCache>
     friend class TTableStatsCoroBuilder;
+    friend class THnswIndexBuildActor;
+    friend class THnswIndexBuildUnit;
     friend class TReadTableScan;
     friend class TWaitForStreamClearanceUnit;
     friend class TBuildIndexScan;
@@ -295,7 +335,6 @@ class TDataShard
     friend class TS3DownloadsManager;
     template <typename TSettings> friend class TS3Downloader;
     template <typename T> friend class TBackupRestoreUnitBase;
-    friend class TCreateIncrementalRestoreSrcUnit;
     friend struct TSetupSysLocks;
     friend class TDataShardLocksDb;
 
@@ -303,6 +342,7 @@ class TDataShard
 
     class TTxPersistSubDomainPathId;
     class TTxPersistSubDomainOutOfSpace;
+    class TTxPersistSubDomainTablesMetricsLevel;
 
     class TTxRequestChangeRecords;
     class TTxRemoveChangeRecords;
@@ -357,6 +397,11 @@ class TDataShard
             EvTableStatsError,
             EvRemoveSchemaSnapshots,
             EvBlockFailPointUnblock,
+            EvAdvanceSequencesTimeout,
+            EvHnswIndexBuildResult,
+            EvRebuildHnswIndex,
+            EvStartHnswSnapshotScan,
+            EvHnswSnapshotFinished,
             EvEnd
         };
 
@@ -381,6 +426,16 @@ class TDataShard
 
         struct TEvPeriodicWakeup : public TEventLocal<TEvPeriodicWakeup, EvPeriodicWakeup> {};
 
+        struct TEvAdvanceSequencesTimeout
+            : public TEventLocal<TEvAdvanceSequencesTimeout, EvAdvanceSequencesTimeout>
+        {
+            explicit TEvAdvanceSequencesTimeout(ui64 pendingId)
+                : PendingId(pendingId)
+            {}
+
+            const ui64 PendingId;
+        };
+
         struct TEvBuildTableStatsResult : public TEventLocal<TEvBuildTableStatsResult, EvAsyncTableStats> {
             ui64 TableId = -1;
             TInstant StatsUpdateTime;
@@ -391,6 +446,48 @@ class TDataShard
             ui64 MemDataSize = 0;
             ui64 SearchHeight = 0;
             bool HasSchemaChanges = false;
+        };
+
+        struct TEvRebuildHnswIndex : public TEventLocal<TEvRebuildHnswIndex, EvRebuildHnswIndex> {
+            explicit TEvRebuildHnswIndex(ui32 localTid, bool initialBuild = false, TPathId indexId = {}, std::optional<TRowVersion> waitingBase = {})
+                : LocalTid(localTid), IndexId(indexId), InitialBuild(initialBuild), WaitingBase(waitingBase) {}
+            ui32 LocalTid;
+            TPathId IndexId;
+            bool InitialBuild;
+            std::optional<TRowVersion> WaitingBase;
+        };
+
+        struct TEvStartHnswSnapshotScan : public TEventLocal<TEvStartHnswSnapshotScan, EvStartHnswSnapshotScan> {
+            ui32 LocalTid = 0;
+            TPathId IndexId;
+            TUserTable::TCPtr Table;
+            TRowVersion BaseVersion;
+            ui64 BuildToken = 0;
+            THnswSnapshotScanCallback Finish;
+            std::shared_ptr<THnswSnapshotScanControl> Control;
+        };
+
+        struct TEvHnswSnapshotFinished : public TEventLocal<TEvHnswSnapshotFinished, EvHnswSnapshotFinished> {
+            ui32 LocalTid = 0;
+            TPathId IndexId;
+            ui64 BuildToken = 0;
+            ui64 MemoryOwner = 0;
+            THnswSnapshotScanResult Result;
+        };
+
+        struct TEvHnswIndexBuildResult : public TEventLocal<TEvHnswIndexBuildResult, EvHnswIndexBuildResult> {
+            ui32 LocalTid = 0;
+            TPathId IndexId;
+            ui32 VectorColumnTag = 0;
+            ui64 RowCountAtBuild = 0;
+            ui64 BuildToken = 0;
+            ui64 MemoryOwner = 0;
+            TRowVersion BaseVersion = TRowVersion::Min();
+            Ydb::Table::VectorIndexSettings Settings;
+            std::shared_ptr<void> MemoryReservation;
+            std::shared_ptr<NDataShard::THnswIndex> Index;
+            TString Error;
+            bool BelowMinRows = false;
         };
 
         struct TEvBuildTableStatsError : public TEventLocal<TEvBuildTableStatsError, EvTableStatsError> {
@@ -573,8 +670,6 @@ class TDataShard
 
         struct TEvPlanPredictedTxs : public TEventLocal<TEvPlanPredictedTxs, EvPlanPredictedTxs> {};
 
-        struct TEvStatisticsScanFinished : public TEventLocal<TEvStatisticsScanFinished, EvStatisticsScanFinished> {};
-
         struct TEvRemoveSchemaSnapshots : public TEventLocal<TEvRemoveSchemaSnapshots, EvRemoveSchemaSnapshots> {};
 
         struct TEvBlockFailPointUnblock : public TEventLocal<TEvBlockFailPointUnblock, EvBlockFailPointUnblock> {
@@ -692,10 +787,21 @@ class TDataShard
             struct Error :          Column<10, NScheme::NTypeIds::String> { using Type = TString; };
             struct DataSize :       Column<11, NScheme::NTypeIds::Uint64> {}; // Bytes
             struct Rows :           Column<12, NScheme::NTypeIds::Uint64> {};
+            struct DataDigest : Column<13, NScheme::NTypeIds::String> {
+                using Type = TString;
+            };
 
             using TKey = TableKey<TxId>;
             using TColumns = TableColumns<TxId, Operation, Source, SourceTablet,
-                MinStep, MaxStep, PlanStep, ReadOnly, Success, Error, DataSize, Rows>;
+                MinStep,
+                MaxStep,
+                PlanStep,
+                ReadOnly,
+                Success,
+                Error,
+                DataSize,
+                Rows,
+                DataDigest>;
         };
 
         // Here we persist snapshots metadata to preserve it across Src datashard restarts
@@ -756,9 +862,10 @@ class TDataShard
             struct UploadId :        Column<2, NScheme::NTypeIds::String> { using Type = TString; };
             struct Status :          Column<3, NScheme::NTypeIds::Uint8> { using Type = TS3Upload::EStatus; static constexpr Type Default = TS3Upload::EStatus::UploadParts; };
             struct Error :           Column<4, NScheme::NTypeIds::Utf8> { using Type = TString; };
+            struct PendingDataDigest : Column<5, NScheme::NTypeIds::String> { using Type = TString; };
 
             using TKey = TableKey<TxId>;
-            using TColumns = TableColumns<TxId, UploadId, Status, Error>;
+            using TColumns = TableColumns<TxId, UploadId, Status, Error, PendingDataDigest>;
         };
 
         // deprecated
@@ -835,9 +942,11 @@ class TDataShard
             struct Kind :  Column<2, NScheme::NTypeIds::Uint8> { using Type = TChangeRecord::EKind; };
             struct Body :  Column<3, NScheme::NTypeIds::String> { using Type = TString; };
             struct Source :  Column<4, NScheme::NTypeIds::Uint8> { using Type = TChangeRecord::ESource; };
+            struct UserSID :  Column<5, NScheme::NTypeIds::Utf8> { using Type = TString; };
+            struct UserTraceId :  Column<6, NScheme::NTypeIds::String> { using Type = TString; };
 
             using TKey = TableKey<Order>;
-            using TColumns = TableColumns<Order, Kind, Body, Source>;
+            using TColumns = TableColumns<Order, Kind, Body, Source, UserSID, UserTraceId>;
         };
 
         struct ChangeSenders : Table<19> {
@@ -983,9 +1092,11 @@ class TDataShard
             struct Kind :       Column<3, NScheme::NTypeIds::Uint8> { using Type = TChangeRecord::EKind; };
             struct Body :       Column<4, NScheme::NTypeIds::String> { using Type = TString; };
             struct Source :     Column<5, NScheme::NTypeIds::Uint8> { using Type = TChangeRecord::ESource; };
+            struct UserSID :    Column<6, NScheme::NTypeIds::Utf8> { using Type = TString; };
+            struct UserTraceId :  Column<7, NScheme::NTypeIds::String> { using Type = TString; };
 
             using TKey = TableKey<LockId, LockOffset>;
-            using TColumns = TableColumns<LockId, LockOffset, Kind, Body, Source>;
+            using TColumns = TableColumns<LockId, LockOffset, Kind, Body, Source, UserSID, UserTraceId>;
         };
 
         // Maps [Order ... Order+N-1] change records in the shard order
@@ -1091,6 +1202,96 @@ class TDataShard
             >;
         };
 
+        struct MultiTxIds : Table<37> {
+            struct MultiTxId : Column<1, NScheme::NTypeIds::Uint64> {};
+            struct LockedRowsCount : Column<2, NScheme::NTypeIds::Uint64> {};
+            struct Flags : Column<3, NScheme::NTypeIds::Uint64> {};
+
+            using TKey = TableKey<MultiTxId>;
+            using TColumns = TableColumns<MultiTxId, LockedRowsCount, Flags>;
+        };
+
+        struct MultiTxIdGraph : Table<38> {
+            struct EdgeId : Column<1, NScheme::NTypeIds::Uint64> {};
+            struct MultiTxId : Column<2, NScheme::NTypeIds::Uint64> {};
+            struct NestedTxId : Column<3, NScheme::NTypeIds::Uint64> {};
+            struct NestedLockMode : Column<4, NScheme::NTypeIds::Uint8> { using Type = NTable::ELockMode; };
+
+            using TKey = TableKey<EdgeId>;
+            using TColumns = TableColumns<EdgeId, MultiTxId, NestedTxId, NestedLockMode>;
+        };
+        struct IndexBuildScans : Table<39> {
+            struct BuildId : Column<1, NScheme::NTypeIds::Uint64> {};
+            struct SeqNoGeneration : Column<2, NScheme::NTypeIds::Uint64> {};
+            struct SeqNoRound : Column<3, NScheme::NTypeIds::Uint64> {};
+            struct ResponseType : Column<4, NScheme::NTypeIds::Uint32> {};
+            struct FinalProgressRecord : Column<5, NScheme::NTypeIds::String> {};
+
+            using TKey = TableKey<BuildId, SeqNoGeneration, SeqNoRound>;
+            using TColumns = TableColumns<BuildId, SeqNoGeneration, SeqNoRound, ResponseType, FinalProgressRecord>;
+        };
+
+        // Per-writer uncommitted write seq num.
+        struct LockWriteSeqNums : Table<40> {
+            struct LockId : Column<1, NScheme::NTypeIds::Uint64> {};
+            struct WriterIndex : Column<2, NScheme::NTypeIds::Uint64> {};
+            struct WriteSeqNum : Column<3, NScheme::NTypeIds::Uint64> {};
+            struct WriteResult : Column<4, NScheme::NTypeIds::String> {};
+            struct GcWriteSeqNum : Column<5, NScheme::NTypeIds::Uint64> {};
+
+            using TKey = TableKey<LockId, WriterIndex>;
+            using TColumns = TableColumns<LockId, WriterIndex, WriteSeqNum, WriteResult, GcWriteSeqNum>;
+        };
+
+        // Legacy table ids remain reserved and must not be reused.
+        static constexpr ui32 LegacyAncestorShardsLocksTableId = 41;
+        static constexpr ui32 LegacyAncestorLockWriteSeqNumsTableId = 42;
+
+        // Ancestor shards that hold the original persistent lock for transferred (split/merge) uncommitted writes.
+        struct AncestorShardsLocksV2 : Table<44> {
+            struct LockId          : Column<1, NScheme::NTypeIds::Uint64> {};
+            struct TabletId        : Column<2, NScheme::NTypeIds::Uint64> {};  // ancestor shard
+            struct Generation      : Column<3, NScheme::NTypeIds::Uint32> {};
+            struct Counter         : Column<4, NScheme::NTypeIds::Uint64> {};
+            struct CreateTimestamp : Column<5, NScheme::NTypeIds::Uint64> {};
+            struct Flags           : Column<6, NScheme::NTypeIds::Uint64> {};
+            struct CreatedOn : Column<7, NScheme::NTypeIds::Uint64> {};
+            struct CreatedOnRange : Column<8, NScheme::NTypeIds::String> {};
+
+            using TKey = TableKey<LockId, TabletId, CreatedOn>;
+            using TColumns = TableColumns<LockId, TabletId, CreatedOn, Generation, Counter, CreateTimestamp, Flags, CreatedOnRange>;
+        };
+
+        using AncestorShardsLocks = AncestorShardsLocksV2;
+
+        struct AncestorLockWriteSeqNumsV2 : Table<45> {
+            struct LockId      : Column<1, NScheme::NTypeIds::Uint64> {};
+            struct TabletId    : Column<2, NScheme::NTypeIds::Uint64> {};
+            struct WriterIndex : Column<3, NScheme::NTypeIds::Uint64> {};
+            struct WriteSeqNum : Column<4, NScheme::NTypeIds::Uint64> {};
+            struct WriteResult : Column<5, NScheme::NTypeIds::String> {};
+            struct CreatedOn : Column<6, NScheme::NTypeIds::Uint64> {};
+            struct GcWriteSeqNum : Column<7, NScheme::NTypeIds::Uint64> {};
+
+            using TKey = TableKey<LockId, TabletId, CreatedOn, WriterIndex>;
+            using TColumns = TableColumns<LockId, TabletId, CreatedOn, WriterIndex, WriteSeqNum, WriteResult, GcWriteSeqNum>;
+        };
+
+        using AncestorLockWriteSeqNums = AncestorLockWriteSeqNumsV2;
+
+        struct AncestorLockBranches : Table<43> {
+            struct LockId : Column<1, NScheme::NTypeIds::Uint64> {};
+            struct Owner : Column<2, NScheme::NTypeIds::Uint64> {};
+            struct CreatedOn : Column<3, NScheme::NTypeIds::Uint64> {};
+            struct WriterIndex : Column<4, NScheme::NTypeIds::Uint64> {};
+            struct ShardsPath : Column<5, NScheme::NTypeIds::String> {};
+            struct WriteSeqNum : Column<6, NScheme::NTypeIds::Uint64> {};
+            struct WriteResult : Column<7, NScheme::NTypeIds::String> {};
+
+            using TKey = TableKey<LockId, Owner, CreatedOn, WriterIndex, ShardsPath>;
+            using TColumns = TableColumns<LockId, Owner, CreatedOn, WriterIndex, ShardsPath, WriteSeqNum, WriteResult>;
+        };
+
         using TTables = SchemaTables<Sys, UserTables, TxMain, TxDetails, InReadSets, OutReadSets, PlanQueue,
             DeadlineQueue, SchemaOperations, SplitSrcSnapshots, SplitDstReceivedSnapshots, TxArtifacts, ScanProgress,
             Snapshots, S3Uploads, S3Downloads, ChangeRecords, ChangeRecordDetails, ChangeSenders, S3UploadedParts,
@@ -1099,7 +1300,8 @@ class TDataShard
             UserTablesStats, SchemaSnapshots, Locks, LockRanges, LockConflicts,
             LockChangeRecords, LockChangeRecordDetails, ChangeRecordCommits,
             TxVolatileDetails, TxVolatileParticipants, CdcStreamScans,
-            LockVolatileDependencies, CdcStreamHeartbeats>;
+            LockVolatileDependencies, CdcStreamHeartbeats, MultiTxIds, MultiTxIdGraph, IndexBuildScans,
+            LockWriteSeqNums, AncestorShardsLocks, AncestorLockWriteSeqNums, AncestorLockBranches>;
 
         // These settings are persisted on each Init. So we use empty settings in order not to overwrite what
         // was changed by the user
@@ -1171,6 +1373,10 @@ class TDataShard
 
             Sys_VacuumCompletedGeneration = 47,
 
+            Sys_SubDomainTablesMetricsLevel = 48,
+            Sys_DatabaseFreeze = 49,
+            Sys_LocksFormatVersion = 50,
+
             // reserved
             SysPipeline_Flags = 1000,
             SysPipeline_LimitActiveTx,
@@ -1184,6 +1390,7 @@ class TDataShard
         static_assert(ESysTableKeys::SysMvcc_ImmediateWriteEdgeStep == 39, "SysMvcc_ImmediateWriteEdgeStep changed its value");
         static_assert(ESysTableKeys::SysMvcc_ImmediateWriteEdgeTxId == 40, "SysMvcc_ImmediateWriteEdgeTxId changed its value");
         static_assert(ESysTableKeys::Sys_LastLoanTableTid == 41, "Sys_LastLoanTableTid changed its value");
+        static_assert(ESysTableKeys::Sys_SubDomainTablesMetricsLevel == 48, "Sys_SubDomainTablesMetricsLevel changed its value");
 
         static constexpr ui64 MinLocalTid = TSysTables::SysTableMAX + 1; // 1000
 
@@ -1261,6 +1468,13 @@ class TDataShard
     void ProposeTransaction(TEvDataShard::TEvProposeTransaction::TPtr &&ev, const TActorContext &ctx);
     void Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActorContext& ctx);
     void ProposeTransaction(NEvents::TDataEvents::TEvWrite::TPtr&& ev, const TActorContext& ctx);
+    void CheckLockRowsRejectAll();
+    bool CheckLockRowsReject(TLockRowsRequestState& state);
+    TLockInfo::TPtr FindValidLockOwner(ui64 lockId);
+    void HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr ev);
+    void HandleLockRowsCancel(NEvents::TDataEvents::TEvLockRowsCancel::TPtr& ev);
+    void HandleLockRowsDeadlock(TEvLongTxService::TEvWaitingLockDeadlock::TPtr& ev);
+    void StartLockRowsBrokenWatcher(TLockRowsRequestId requestId, TTableId tableId, TLockInfo::TPtr lock);
     void Handle(TEvTxProcessing::TEvPlanStep::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvTxProcessing::TEvReadSet::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvTxProcessing::TEvReadSetAck::TPtr &ev, const TActorContext &ctx);
@@ -1293,6 +1507,8 @@ class TDataShard
     void Handle(TEvDataShard::TEvGetTableStats::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvBuildTableStatsResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvBuildTableStatsError::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvHnswIndexBuildResult::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvHnswSnapshotFinished::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContext& ctx);
     void HandleSafe(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvUploadRowsRequest::TPtr& ev, const TActorContext& ctx);
@@ -1316,6 +1532,7 @@ class TDataShard
     void Handle(TEvDataShard::TEvGetReadTableStreamStateRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvGetRSInfoRequest::TPtr& ev);
     void Handle(TEvDataShard::TEvGetSlowOpProfilesRequest::TPtr& ev);
+    void Handle(TEvDataShard::TEvPublishChecksumResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvRefreshVolatileSnapshotRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvDiscardVolatileSnapshotRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvMigrateSchemeShardRequest::TPtr& ev, const TActorContext& ctx);
@@ -1325,9 +1542,17 @@ class TDataShard
     void Handle(TEvDataShard::TEvGetS3DownloadInfo::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvStoreS3DownloadInfo::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvS3UploadRowsRequest::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvDataShard::TEvS3DirectWriteBegin::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvDataShard::TEvS3DirectWriteFinish::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvDataShard::TEvS3DirectWriteAbort::TPtr& ev, const TActorContext& ctx);
+    bool IsActiveDirectImport(ui64 txId, ui64 tableId, const TActorId& sender);
+    TString CheckDirectImportSpace();
+    void AbortDirectImportsForSpace();
     void Handle(TEvDataShard::TEvObjectStorageListingRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, const TActorContext& ctx);
     void HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvDataShard::TEvBuildIndexProgressResponse::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvDataShard::TEvIncrementalRestoreSrcCreateRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvValidateUniqueIndexRequest::TPtr& ev, const TActorContext& ctx);
     void HandleSafe(TEvDataShard::TEvValidateUniqueIndexRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvSampleKRequest::TPtr& ev, const TActorContext& ctx);
@@ -1340,21 +1565,22 @@ class TDataShard
     void HandleSafe(TEvDataShard::TEvLocalKMeansRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvPrefixKMeansRequest::TPtr& ev, const TActorContext& ctx);
     void HandleSafe(TEvDataShard::TEvPrefixKMeansRequest::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvDataShard::TEvDeltaKMeansRequest::TPtr& ev, const TActorContext& ctx);
+    void HandleSafe(TEvDataShard::TEvDeltaKMeansRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvFilterKMeansRequest::TPtr& ev, const TActorContext& ctx);
     void HandleSafe(TEvDataShard::TEvFilterKMeansRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvBuildFulltextIndexRequest::TPtr& ev, const TActorContext& ctx);
     void HandleSafe(TEvDataShard::TEvBuildFulltextIndexRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvBuildFulltextDictRequest::TPtr& ev, const TActorContext& ctx);
     void HandleSafe(TEvDataShard::TEvBuildFulltextDictRequest::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvDataShard::TEvValidateRowConditionRequest::TPtr& ev, const TActorContext& ctx);
+    void HandleSafe(TEvDataShard::TEvValidateRowConditionRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvCdcStreamScanRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvCdcStreamScanRegistered::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvCdcStreamScanProgress::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvAsyncJobComplete::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvRestartOperation::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvBlockFailPointUnblock::TPtr& ev, const TActorContext& ctx);
-    void Handle(NStat::TEvStatistics::TEvStatisticsRequest::TPtr& ev, const TActorContext& ctx);
-    void HandleSafe(NStat::TEvStatistics::TEvStatisticsRequest::TPtr& ev, const TActorContext& ctx);
-    void Handle(TEvPrivate::TEvStatisticsScanFinished::TPtr& ev, const TActorContext& ctx);
 
     void Handle(TEvDataShard::TEvCancelBackup::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvDataShard::TEvCancelRestore::TPtr &ev, const TActorContext &ctx);
@@ -1380,6 +1606,9 @@ class TDataShard
     // change sending
     void Handle(NChangeExchange::TEvChangeExchange::TEvRequestRecords::TPtr& ev, const TActorContext& ctx);
     void Handle(NChangeExchange::TEvChangeExchange::TEvRemoveRecords::TPtr& ev, const TActorContext& ctx);
+    void WaitChangeRecordsVisibility(const TActorId& recipient, ui64 order, ui64 step);
+    void ActivateChangeRecordsWaitingVisibility(const TActorContext& ctx);
+    void PromoteCdcReadVisibility(const TRowVersion& version);
     void ScheduleRequestChangeRecords(const TActorContext& ctx);
     void ScheduleRemoveChangeRecords(const TActorContext& ctx);
     void Handle(TEvPrivate::TEvRequestChangeRecords::TPtr& ev, const TActorContext& ctx);
@@ -1401,6 +1630,8 @@ class TDataShard
     void Handle(TEvDataShard::TEvGetCompactTableStats::TPtr& ev, const TActorContext& ctx);
 
     void Handle(TEvDataShard::TEvApplyReplicationChanges::TPtr& ev, const TActorContext& ctx);
+    void Handle(NSequenceProxy::TEvSequenceProxy::TEvAdvanceSequenceResult::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvAdvanceSequencesTimeout::TPtr& ev, const TActorContext& ctx);
 
     void Handle(TEvLongTxService::TEvLockStatus::TPtr& ev, const TActorContext& ctx);
 
@@ -1414,8 +1645,6 @@ class TDataShard
 
     void Handle(TEvPrivate::TEvRemoveSchemaSnapshots::TPtr& ev, const TActorContext& ctx);
 
-    void Handle(TEvIncrementalRestoreScan::TEvFinished::TPtr& ev, const TActorContext& ctx);
-
     void Handle(TEvDataShard::TEvVacuum::TPtr& ev, const TActorContext& ctx);
 
     void HandleByReplicationSourceOffsetsServer(STATEFN_SIG);
@@ -1423,10 +1652,14 @@ class TDataShard
     void DoPeriodicTasks(const TActorContext &ctx);
     void DoPeriodicTasks(TEvPrivate::TEvPeriodicWakeup::TPtr&, const TActorContext &ctx);
 
-    TDuration GetDataTxCompleteLag()
+    // Reports the identity of this shard's primary user table to the node's tablet counters
+    // aggregator, so detailed metrics can attribute the executor's counter deltas to a table.
+    void SendTableInfoToCountersAggregator(const TActorContext &ctx);
+
+    TDuration GetTxCompleteLag()
     {
         ui64 mediatorTime = MediatorTimeCastEntry ? MediatorTimeCastEntry->Get(TabletID()) : 0;
-        return TDuration::MilliSeconds(Pipeline.GetDataTxCompleteLag(mediatorTime));
+        return TDuration::MilliSeconds(Pipeline.GetTxCompleteLag(mediatorTime));
     }
     TDuration GetScanTxCompleteLag()
     {
@@ -1486,8 +1719,10 @@ class TDataShard
     NTabletFlatExecutor::ITransaction* CreateTxInitRestored(THashMap<ui64, TOperation::TPtr> migratedTxs);
     NTabletFlatExecutor::ITransaction* CreateTxInitSchema();
     NTabletFlatExecutor::ITransaction* CreateTxInitSchemaDefaults();
+    NTabletFlatExecutor::ITransaction* CreateTxSyncSchemeOnFollower();
     NTabletFlatExecutor::ITransaction* CreateTxSchemaChanged(TEvDataShard::TEvSchemaChangedResult::TPtr& ev);
     NTabletFlatExecutor::ITransaction* CreateTxStartSplit();
+    NTabletFlatExecutor::ITransaction* CreateTxSplitLastSnapshotReceived(bool readyPersisted = false);
     NTabletFlatExecutor::ITransaction* CreateTxSplitSnapshotComplete(TIntrusivePtr<TSplitSnapshotContext> snapContext);
     NTabletFlatExecutor::ITransaction* CreateTxSplitPartitioningChanged(THashMap<TActorId, THashSet<ui64>>&& waiters);
     NTabletFlatExecutor::ITransaction* CreateTxInitiateBorrowedPartsReturn();
@@ -1501,9 +1736,16 @@ public:
         return NKikimrServices::TActivity::TX_DATASHARD_ACTOR;
     }
 
+    static constexpr ui32 HnswIndexBuildResultEvent = TEvPrivate::EvHnswIndexBuildResult;
+
     TDataShard(const TActorId &tablet, TTabletStorageInfo *info);
     ~TDataShard();
 
+    void CancelS3DirectWrite(ui64 txId);
+
+    const TS3Download* FindS3Download(ui64 txId) const {
+        return S3Downloads.Find(txId);
+    }
 
     void PrepareAndSaveOutReadSets(ui64 step,
                                    ui64 txId,
@@ -1541,7 +1783,7 @@ public:
     void SendResult(const TActorContext &ctx, TOutputOpData::TResultPtr &result, const TActorId &target, ui64 step, ui64 txId,
         NWilson::TTraceId traceId);
     void SendWriteResult(const TActorContext& ctx, std::unique_ptr<NEvents::TDataEvents::TEvWriteResult>& result, const TActorId& target, ui64 step, ui64 txId,
-        NWilson::TTraceId traceId);
+        NWilson::TTraceId traceId, ui64 cookie);
 
     void FillSplitTrajectory(ui64 origin, NKikimrTx::TBalanceTrackList& tracks);
 
@@ -1597,9 +1839,40 @@ public:
         return State == TShardState::Frozen;
     }
 
+    bool IsDatabaseFrozen() const {
+        return DatabaseFreeze.GetStage() != NKikimrTxDataShard::TDatabaseFreezeState::OPEN;
+    }
+
+    bool IsUserTableWriteBlocked() const {
+        return IsStateFrozen() || IsDatabaseFrozen();
+    }
+
+    bool CanReceiveChangeRecords() const {
+        return State == TShardState::Ready
+            && DatabaseFreeze.GetStage() < NKikimrTxDataShard::TDatabaseFreezeState::DRAIN_CDC;
+    }
+
+    bool IsDatabaseWriteBlocked(const TOperation* op) const;
+    bool HasDatabaseFreezeWrites() const;
+    bool HasDatabaseFreezeIndexRecords() const;
+    bool HasDatabaseFreezeCdcScans() const;
+    void Handle(TEvDataShard::TEvDatabaseFreeze::TPtr& ev, const TActorContext& ctx);
+    class TTxDatabaseFreeze;
+
     bool IsReplicated() const {
         for (const auto& [_, info] : TableInfos) {
             if (info->IsReplicated()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool IsImportingReplica() const {
+        for (const auto& [_, info] : TableInfos) {
+            if (info->IsReplicated() &&
+                info->ReplicationConfig.ImportState == NKikimrSchemeOp::TTableReplicationConfig::IMPORTING)
+            {
                 return true;
             }
         }
@@ -1629,7 +1902,7 @@ public:
     ui64 TxPlanned() const { return TransQueue.TxPlanned(); }
     ui64 TxPlanWaiting() const { return TransQueue.TxPlanWaiting(); }
     ui64 ImmediateInFly() const { return Pipeline.ImmediateInFly(); }
-    ui64 TxWaiting() const { return Pipeline.WaitingTxs() + Pipeline.WaitingReadIterators(); }
+    ui64 TxWaiting() const { return Pipeline.WaitingTxs() + Pipeline.WaitingReadIterators() + Pipeline.WaitingCoroutinesCount(); }
 
     // note that not part of ImmediateInFly() to not block scheme ops:
     // we rather abort iterator if scheme changes between iterations
@@ -1681,19 +1954,211 @@ public:
     }
 
     void RemoveUserTable(const TPathId& tableId, ILocksDb* locksDb) {
+        // Collect lock IDs before removal for TLI logging
+        TVector<ui64> locksToInvalidate;
+        const auto& allLocks = SysLocks.GetLocks();
+        for (const auto& [lockId, lockInfo] : allLocks) {
+            if (lockInfo->GetReadTables().contains(tableId) || lockInfo->GetWriteTables().contains(tableId)) {
+                locksToInvalidate.push_back(lockId);
+            }
+        }
+        if (!locksToInvalidate.empty()) {
+            auto victimQuerySpanIds = SysLocks.ExtractVictimQuerySpanIds(locksToInvalidate);
+            NKikimr::NDataIntegrity::LogLocksBroken(TlsActivationContext->AsActorContext(), TabletID(),
+                "Schema change: table removed invalidated locks",
+                locksToInvalidate, Nothing(), victimQuerySpanIds);
+        }
+
         SysLocks.RemoveSchema(tableId, locksDb);
         Pipeline.GetDepTracker().RemoveSchema(tableId);
+        if (auto it = TableInfos.find(tableId.LocalPathId); it != TableInfos.end()) {
+            InvalidateHnswTable(it->second->LocalTid);
+            HnswIndexCache.erase(it->second->LocalTid);
+        }
         TableInfos.erase(tableId.LocalPathId);
     }
 
-    void AddUserTable(const TPathId& tableId, TUserTable::TPtr tableInfo, ILocksDb* locksDb = nullptr) {
-        if (locksDb) {
-            SysLocks.RemoveSchema(tableId, locksDb);
+    void SetUserTable(const TPathId& tableId, TUserTable::TPtr tableInfo) {
+        const bool replacing = TableInfos.contains(tableId.LocalPathId);
+        if (auto it = TableInfos.find(tableId.LocalPathId); it != TableInfos.end()) {
+            ReconcileHnswIndexes(*it->second, *tableInfo);
         }
         TableInfos[tableId.LocalPathId] = tableInfo;
         SysLocks.UpdateSchema(tableId, tableInfo->KeyColumnTypes);
         Pipeline.GetDepTracker().UpdateSchema(tableId, *tableInfo);
+        if (replacing && !tableInfo->HnswIndexes.empty()) {
+            ScheduleHnswInitialBuilds();
+        }
     }
+
+    void AddUserTable(const TPathId& tableId, TUserTable::TPtr tableInfo) {
+        SetUserTable(tableId, tableInfo);
+    }
+
+    void ReplaceUserTable(const TPathId& tableId, TUserTable::TPtr tableInfo, ILocksDb& locksDb) {
+        SysLocks.RemoveSchema(tableId, &locksDb);
+        SetUserTable(tableId, tableInfo);
+    }
+
+    // An omitted identity is supported only for a table with one local index.
+    std::shared_ptr<NDataShard::THnswIndex> GetHnswIndex(ui32 localTid, ui32 vectorColumnTag,
+        const Ydb::Table::VectorIndexSettings& settings, bool useCachedHnswParameters,
+        TRowVersion readVersion = TRowVersion::Max(), TPathId indexId = {}) const;
+
+    void RegisterHnswCacheLookup(ui32 localTid, bool hit, TPathId indexId = {}) {
+        if (auto* entry = GetOrCreateHnswIndexEntry(localTid, indexId)) {
+            if (hit) { ++entry->CacheHits; } else { ++entry->CacheMisses; }
+        }
+    }
+
+    enum class EHnswFallback { UnsupportedRead, PartialRange, Candidates };
+    void RegisterHnswFallback(ui32 localTid, EHnswFallback reason, TPathId indexId = {}) {
+        if (auto* entry = GetOrCreateHnswIndexEntry(localTid, indexId)) {
+            switch (reason) {
+                case EHnswFallback::UnsupportedRead: ++entry->UnsupportedReads; break;
+                case EHnswFallback::PartialRange: ++entry->RangeFallbacks; break;
+                case EHnswFallback::Candidates: ++entry->CandidateFallbacks; break;
+            }
+        }
+    }
+
+    void RequestHnswIndexBuild(ui32 localTid, ui32 vectorColumnTag,
+        const Ydb::Table::VectorIndexSettings& settings, TPathId indexId);
+    bool TryStartHnswIndexBuild(ui32 localTid, ui32 vectorColumnTag,
+        const Ydb::Table::VectorIndexSettings& settings,
+        TRowVersion baseVersion = TRowVersion::Min(), TPathId indexId = {});
+    ui64 GetHnswBuildToken(ui32 localTid, TPathId indexId = {}) const;
+    bool IsHnswBuildCurrent(ui32 localTid, ui64 token, TPathId indexId = {}) const;
+
+    struct THnswIndexStats {
+        bool Ready = false;
+        bool Building = false;
+        ui64 MemoryBytes = 0;
+        ui64 CacheHits = 0;
+        ui64 CacheMisses = 0;
+        ui64 Rebuilds = 0;
+        ui64 Builds = 0;
+        ui64 UnsupportedReads = 0;
+        ui64 RangeFallbacks = 0;
+        ui64 CandidateFallbacks = 0;
+    };
+    std::optional<THnswIndexStats> GetHnswIndexStats(ui32 localTid, TPathId indexId) const;
+
+    void InvalidateHnswIndex(ui32 localTid, TPathId indexId = {});
+    void InvalidateHnswTable(ui32 localTid);
+    void ReconcileHnswIndexes(const TUserTable& before, const TUserTable& after);
+    void InvalidateHnswIndexes();
+    void PruneHnswIndexes();
+    void UpdateHnswSnapshotPin(const TSnapshotKey& snapshot, bool add);
+    std::vector<TRowVersion> GetHnswReadVersions(ui32 localTid) const;
+    void ScheduleHnswRebuild(ui32 localTid, TPathId indexId = {});
+    bool IsHnswInitialBuildDeferred(const TUserTable& table, TPathId indexId) const;
+    void ScheduleHnswInitialBuilds();
+    void CheckHnswBuildGates(const TActorContext& ctx);
+    TInstant NextHnswBuildGateCheck;
+    void TrackHnswOpenTransactions(ui32 localTid, const NTable::TDatabase& db, TPathId indexId = {});
+    TRowVersion GetHnswBuildVersion() const;
+    void StartHnswSnapshotScan(ui32 localTid, TUserTable::TCPtr table, TRowVersion base,
+        TTransactionContext& txc, THnswSnapshotScanCallback finish = {}, TPathId indexId = {},
+        std::shared_ptr<THnswSnapshotScanControl> control = {});
+    void Handle(TEvPrivate::TEvRebuildHnswIndex::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvStartHnswSnapshotScan::TPtr& ev, const TActorContext& ctx);
+    class TTxRebuildHnswIndex;
+
+    void DeferHnswIndexBuild(ui32 localTid, TDuration delay, TPathId indexId = {}, bool keepDemand = false) {
+        if (auto* entry = FindHnswIndexEntry(localTid, indexId)) {
+            entry->Building = false;
+            entry->BuildReadPin.reset();
+            const ui64 desired = HnswCacheMemoryTracker ? HnswCacheMemoryTracker->GetDemand(entry->MemoryOwner) : 0;
+            entry->RetryMemoryBytes = Max(entry->RetryMemoryBytes, desired > Max<ui64>() / 2 ? Max<ui64>() : desired * 2);
+            if (HnswCacheMemoryTracker && !keepDemand) {
+                HnswCacheMemoryTracker->ResetDemand(entry->MemoryOwner);
+            }
+            entry->NextScanAttemptAt = AppData()->TimeProvider->Now() + delay;
+        }
+    }
+
+    void DisableHnswIndexBuild(ui32 localTid, TPathId indexId = {}) {
+        indexId = ResolveHnswIndexId(localTid, indexId);
+        EraseIf(HnswBuildQueue, [&](const auto& queued) { return queued.first == localTid && queued.second == indexId; });
+        if (auto* entry = FindHnswIndexEntry(localTid, indexId)) {
+            entry->Building = false;
+            entry->BuildReadPin.reset();
+            entry->NextScanAttemptAt = TInstant::Max();
+            if (HnswCacheMemoryTracker) { HnswCacheMemoryTracker->ResetDemand(entry->MemoryOwner); }
+        }
+    }
+
+    ui64 GetHnswCacheMemoryLimit() {
+        if (!HnswCacheMemoryTracker) {
+            HnswCacheMemoryTracker = std::make_shared<THnswCacheMemoryTracker>();
+        }
+        if (!HnswCacheRegistrationComplete && !HnswCacheRegistrationPending && AppData()->FeatureFlags.GetEnableHnswIndex()) {
+            HnswCacheRegistrationPending = true;
+            Send(MakeHnswCacheId(), new TEvHnswCache::TEvRegister(),
+                NActors::IEventHandle::FlagTrackDelivery);
+        }
+        return HnswCacheMemoryTracker->GetLimit();
+    }
+
+    bool IsHnswCacheMemoryLimitKnown() const {
+        return HnswCacheMemoryTracker && HnswCacheMemoryTracker->HasLimit();
+    }
+
+    std::shared_ptr<void> TryReserveHnswCacheMemory(ui64 bytes, ui64 owner = 0) {
+        GetHnswCacheMemoryLimit();
+        return TryReserveHnswMemory(HnswCacheMemoryTracker, bytes, owner);
+    }
+
+    void PublishHnswGraph(ui32 localTid, const TPathId& indexId);
+    void Handle(TEvHnswCache::TEvRegistered::TPtr& ev, const TActorContext&) {
+        HnswCacheRegistrationPending = false;
+        auto& tracker = ev->Get()->Tracker;
+        if (!tracker) {
+            // The feature was disabled while registration was in flight.
+            return;
+        }
+        // Transfer requests made while waiting for the shared tracker.
+        Y_ENSURE(HnswCacheMemoryTracker && !HnswCacheMemoryTracker->GetUsed());
+        ForEachHnswIndexEntry([&](ui32, const TPathId&, auto& entry) {
+            if (const ui64 demand = HnswCacheMemoryTracker->GetDemand(entry.MemoryOwner)) {
+                tracker->Request(demand, entry.MemoryOwner);
+            }
+        });
+        HnswCacheMemoryTracker = std::move(tracker);
+        HnswCacheRegistrationComplete = true;
+    }
+
+    void Handle(TEvHnswCache::TEvEvictIdleGraph::TPtr& ev, const TActorContext&);
+
+    void Handle(NMemory::TEvConsumerLimit::TPtr&, const TActorContext&) {
+        Y_ENSURE(HnswCacheMemoryTracker);
+        // The service installs grants before notifying clients. A delayed tablet
+        // notification must never overwrite a newer node-wide grant.
+        const ui64 limit = HnswCacheMemoryTracker->GetLimit();
+        const ui64 previousLimit = std::exchange(HnswLastMemoryLimit, limit);
+        ForEachHnswIndexEntry([&](ui32 localTid, const TPathId& indexId, auto& entry) {
+            const bool rearmed = RearmHnswBuildAfterEviction(entry);
+            if ((rearmed || limit > previousLimit) && entry.InitialBuildAttemptsLeft
+                    && entry.NextScanAttemptAt != TInstant::Max()) {
+                ScheduleHnswRebuild(localTid, indexId);
+            }
+        });
+        EvictHnswIndexesToLimit();
+    }
+
+    void EvictHnswIndexesToLimit();
+
+    void SetHnswIndex(ui32 localTid, std::shared_ptr<NDataShard::THnswIndex> index,
+        std::shared_ptr<void> memoryReservation, ui64 rowCountAtBuild = 0,
+        ui32 vectorColumnTag = 0, const Ydb::Table::VectorIndexSettings& settings = {},
+        TRowVersion baseVersion = TRowVersion::Min(), ui64 buildToken = 0, TPathId indexId = {});
+    void UpdateHnswIndex(ui32 localTid, NTable::ERowOp rowOp,
+        TConstArrayRef<TCell> keyCells, TArrayRef<const NIceDb::TUpdateOp> ops,
+        NTable::TDatabase& db, TRowVersion version, ui64 writeTxId = 0, TPathId indexId = {});
+    void CommitHnswIndexChanges(ui32 localTid, ui64 txId, TRowVersion version, NTable::TDatabase& db, TPathId indexId = {});
+    void AbortHnswIndexChanges(ui32 localTid, ui64 txId, NTable::TDatabase& db, TPathId indexId = {});
+    void ApplyHnswIndexChange(ui32 localTid, TString key, THnswIndexChanges::TVersion change, TPathId indexId = {});
 
     bool IsUserTable(const TTableId& tableId) const {
         return (TableInfos.find(tableId.PathId.LocalPathId) != TableInfos.end())
@@ -1837,6 +2302,7 @@ public:
     void DelayS3UploadRows(TEvDataShard::TEvS3UploadRowsRequest::TPtr& ev);
     void OnRejectProbabilityRelaxed() override;
     void OnFollowersCountChanged() override;
+    void OnFollowerDataUpdated() override;
     ui64 GetMemoryUsage() const override;
 
     bool HasPipeServer(const TActorId& pipeServerId);
@@ -1923,6 +2389,19 @@ public:
         return SubDomainOutOfSpace;
     }
 
+    NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel GetSubDomainTablesMetricsLevel() const
+    {
+        return SubDomainTablesMetricsLevel;
+    }
+
+    NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel GetEffectiveMetricsLevel(const TUserTable& table) const
+    {
+        const auto tableLevel = table.GetDetailedMetricsLevel();
+        return tableLevel != NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelUnspecified
+            ? tableLevel
+            : SubDomainTablesMetricsLevel;
+    }
+
     ui64 GetExecutorStep() const
     {
         return Executor()->Step();
@@ -1989,6 +2468,9 @@ public:
     ui64 AllocateChangeRecordOrder(NIceDb::TNiceDb& db, ui64 count = 1);
     ui64 AllocateChangeRecordGroup(NIceDb::TNiceDb& db);
     ui64 GetNextChangeRecordLockOffset(ui64 lockId);
+    void FillUserCtxColumns(TIntrusivePtr<NACLib::TUserContext> userCtx, TString& userSID, TString& userTraceId);
+    IDataShardChangeCollector::TChange PersistChecksumRecord(NIceDb::TNiceDb& db, TChangeRecord::EKind kind, TRowVersion version,
+        const TPathId& tableId, ui64 schemaVersion, const TPathId& streamId, TString body);
     void PersistChangeRecord(NIceDb::TNiceDb& db, const TChangeRecord& record);
     bool HasLockChangeRecords(ui64 lockId) const;
     void CommitLockChangeRecords(NIceDb::TNiceDb& db, ui64 lockId, ui64 group, const TRowVersion& rowVersion, TVector<IDataShardChangeCollector::TChange>& collected);
@@ -2009,6 +2491,7 @@ public:
     bool LoadLockChangeRecords(NIceDb::TNiceDb& db);
     bool LoadChangeRecordCommits(NIceDb::TNiceDb& db, TVector<IDataShardChangeCollector::TChange>& records);
     void ScheduleRemoveLockChanges(ui64 lockId);
+    void ScheduleAncestorGc(ILocksDb::TAncestorGcTask task);
     void ScheduleRemoveAbandonedLockChanges();
     void ScheduleRemoveSchemaSnapshot(const TSchemaSnapshotKey& key);
     void ScheduleRemoveAbandonedSchemaSnapshots();
@@ -2021,6 +2504,15 @@ public:
 
     static void PersistSchemeTxResult(NIceDb::TNiceDb &db, const TSchemaOperation& op);
     void NotifySchemeshard(const TActorContext& ctx, ui64 txId = 0);
+    void SendPendingBuildIndexFinalResponses(const TActorContext& ctx);
+
+    // Sends the incremental-restore shard progress event via the SchemeShard pipe.
+    void SendIncrementalRestoreShardProgress(
+        const TActorContext& ctx, ui64 tabletId,
+        THolder<TEvDataShard::TEvIncrementalRestoreShardProgress> event)
+    {
+        SendViaSchemeshardPipe(ctx, tabletId, SchemeShardPipe, std::move(event));
+    }
 
     TThrRefBase* GetDataShardSysTables() { return DataShardSysTables.Get(); }
 
@@ -2040,9 +2532,19 @@ public:
     TCdcStreamScanManager& GetCdcStreamScanManager() { return CdcStreamScanManager; }
     const TCdcStreamScanManager& GetCdcStreamScanManager() const { return CdcStreamScanManager; }
 
+    TBuildIndexScanManager& GetBuildIndexScanManager() { return BuildIndexScanManager; }
+    const TBuildIndexScanManager& GetBuildIndexScanManager() const { return BuildIndexScanManager; }
+
+    void ClearPendingBuildIndexFinalResponse(ui64 buildId) {
+        PendingBuildIndexFinalResponses.erase(buildId);
+    }
+
     TCdcStreamHeartbeatManager& GetCdcStreamHeartbeatManager() { return CdcStreamHeartbeatManager; }
     const TCdcStreamHeartbeatManager& GetCdcStreamHeartbeatManager() const { return CdcStreamHeartbeatManager; }
     void EmitHeartbeats();
+
+    TMultiTxIdManager& GetMultiTxIdManager() { return MultiTxIdManager; }
+    const TMultiTxIdManager& GetMultiTxIdManager() const { return MultiTxIdManager; }
 
     template <typename... Args>
     bool PromoteCompleteEdge(Args&&... args) {
@@ -2196,6 +2698,9 @@ public:
         Y_ENSURE(type != ELogThrottlerType::LAST);
         return LogThrottlers[type];
     };
+
+    async<ui64> AllocateGlobalTxId();
+    void RecycleGlobalTxId(ui64 txId);
 
     void OnTableCreated(TTransactionContext& txc, const TActorContext& ctx);
 
@@ -2355,10 +2860,11 @@ private:
                 return size;
             };
 
-            LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD,
-                            "Sending snapshot for split opId " << ev->Record.GetOperationCookie()
-                            << " from datashard " << ev->Record.GetSrcTabletId()
-                            << " to datashard " << dstTabletId << " size " << fnCalcTotalSize(*ev));
+            YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "Sending snapshot for split op from srcTablet to dstTablet",
+                {"operationId", ev->Record.GetOperationCookie()},
+                {"srcTabletId", ev->Record.GetSrcTabletId()},
+                {"dstTabletId", dstTabletId},
+                {"totalSize", fnCalcTotalSize(*ev)});
 
             NTabletPipe::SendData(ctx, PipesToDstShards[dstTabletId], ev.Release());
         }
@@ -2429,9 +2935,9 @@ private:
             auto ev = MakeHolder<TEvChangeExchange::TEvActivateSender>();
             ev->Record.SetOrigin(Origin);
 
-            LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, "Activate change sender"
-                << ": origin# " << ev->Record.GetOrigin()
-                << ", dst# " << dstTabletId);
+            YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "Activate change sender",
+                {"origin", ev->Record.GetOrigin()},
+                {"dst", dstTabletId});
 
             NTabletPipe::SendData(ctx, PipesToDstShards[dstTabletId], ev.Release());
         }
@@ -2506,7 +3012,8 @@ private:
 
         void DoSplit(const TActorContext& ctx) {
             Y_ENSURE(DstTabletIds);
-            Worker = ctx.Register(CreateChangeExchangeSplit(Self, TVector<ui64>(DstTabletIds.begin(), DstTabletIds.end())));
+            Worker = ctx.Register(CreateChangeExchangeSplit(Self, TVector<ui64>(DstTabletIds.begin(), DstTabletIds.end()),
+                *Self->SrcSplitDescription));
             Acked = false;
         }
 
@@ -2563,6 +3070,7 @@ private:
 
         TActorId InterconnectSession;
         THashMap<TActorId, TOverloadSubscriber> OverloadSubscribers;
+        TIntrusiveList<TLockRowsRequestState, TLockRowsRequestPipeServerListTag> LockRowsRequests;
     };
 
     using TPipeServers = THashMap<TActorId, TPipeServerInfo>;
@@ -2576,20 +3084,28 @@ private:
 
     class TProposeQueue : private TTxProgressIdempotentScalarQueue<TEvPrivate::TEvDelayedProposeTransaction> {
     public:
-        struct TItem : public TMoveOnly {
+        // TItem is heap-allocated and owned by TProposeQueue (via TIntrusiveList).
+        // Using an intrusive list allows O(1) removal from an arbitrary position,
+        // which is needed to physically remove cancelled items immediately in Cancel().
+        struct TItem : public TIntrusiveListItem<TItem> {
             TItem(TAutoPtr<IEventHandle>&& event, TInstant receivedAt, ui64 tieBreakerIndex)
                 : Event(std::move(event))
                 , ReceivedAt(receivedAt)
                 , TieBreakerIndex(tieBreakerIndex)
-                , Next(nullptr)
-                , Cancelled(false)
+                , NextForTxId(nullptr)
             { }
+
+            TItem(const TItem&) = delete;
+            TItem& operator=(const TItem&) = delete;
+            TItem(TItem&&) = delete;
+            TItem& operator=(TItem&&) = delete;
 
             TAutoPtr<IEventHandle> Event;
             TInstant ReceivedAt;
             ui64 TieBreakerIndex;
-            TItem* Next;
-            bool Cancelled;
+            // Linked list of items with the same txId within Items.
+            // N.B. there should almost always be exactly one propose per txId.
+            TItem* NextForTxId;
         };
 
         struct TItemList {
@@ -2597,14 +3113,23 @@ private:
             TItem* Last = nullptr;
         };
 
+        ~TProposeQueue() {
+            // Items are heap-allocated; destroy all of them.
+            while (!Items.Empty()) {
+                delete Items.PopFront();
+            }
+        }
+
         void Enqueue(TAutoPtr<IEventHandle> event, TInstant receivedAt, ui64 tieBreakerIndex, const TActorContext& ctx) {
-            TItem* item = &Items.emplace_back(std::move(event), receivedAt, tieBreakerIndex);
+            TItem* item = new TItem(std::move(event), receivedAt, tieBreakerIndex);
+            Items.PushBack(item);
+            ++Count;
 
             const ui64 txId = NEvWrite::TConvertor::GetTxId(item->Event);
 
             auto& links = TxIds[txId];
             if (Y_UNLIKELY(links.Last)) {
-                links.Last->Next = item;
+                links.Last->NextForTxId = item;
             } else {
                 links.First = item;
             }
@@ -2613,65 +3138,85 @@ private:
             Progress(ctx);
         }
 
-        TItem Dequeue() {
-            TItem* first = &Items.front();
+        // Removes the front item from the queue and transfers ownership to the caller.
+        THolder<TItem> Dequeue() {
+            Y_ENSURE(!Items.Empty());
+            TItem* first = Items.Front();
             const ui64 txId = NEvWrite::TConvertor::GetTxId(first->Event);
 
             auto it = TxIds.find(txId);
             Y_ENSURE(it != TxIds.end() && it->second.First == first,
-                "Consistency check: proposed txId " << txId << " in deque, but not in hashmap");
+                "Consistency check: proposed txId " << txId << " in list, but not in hashmap");
 
             // N.B. there should almost always be exactly one propose per txId
-            it->second.First = first->Next;
+            it->second.First = first->NextForTxId;
             if (Y_LIKELY(it->second.First == nullptr)) {
                 TxIds.erase(it);
             } else {
-                first->Next = nullptr;
+                first->NextForTxId = nullptr;
             }
 
-            TItem item = std::move(*first);
-            Items.pop_front();
-            return item;
+            first->Unlink();
+            --Count;
+            return THolder<TItem>(first);
         }
 
-        void Cancel(ui64 txId) {
+        // Physically removes all items with the given txId from the queue and calls
+        // onCancelled(item) for each one before deleting it.  Items are removed in
+        // O(1) per item (intrusive list unlink), so the total cost is O(k) where k
+        // is the number of items with this txId (almost always 1).
+        // The HasInFly slot is intentionally NOT released here: if the cancelled item
+        // was at the head of the queue the already-scheduled TEvDelayedProposeTransaction
+        // will arrive and find either the next non-cancelled item or an empty queue.
+        template <typename TOnCancelled>
+        void Cancel(ui64 txId, TOnCancelled&& onCancelled) {
             auto it = TxIds.find(txId);
             if (it != TxIds.end()) {
-                auto* item = it->second.First;
+                TItem* item = it->second.First;
                 while (item) {
-                    item->Cancelled = true;
-                    item = item->Next;
+                    TItem* next = item->NextForTxId;
+                    item->Unlink();
+                    --Count;
+                    THolder<TItem> holder(item);
+                    onCancelled(*holder);  // now Size() is accurate
+                    item = next;
                 }
+                TxIds.erase(it);
             }
         }
 
         void Ack(const TActorContext& ctx) {
             Reset(ctx);
-            if (Items) {
+            if (!Items.Empty()) {
                 Progress(ctx);
             }
         }
 
         explicit operator bool() const {
-            return bool(Items);
+            return !Items.Empty();
         }
 
         size_t Size() const {
-            return Items.size();
+            return Count;
         }
 
     private:
-        TDeque<TItem> Items;
+        TIntrusiveList<TItem> Items;
         THashMap<ui64, TItemList> TxIds;
+        size_t Count = 0;
     };
 
     TProposeQueue ProposeQueue;
     TVector<THolder<IEventHandle>> DelayedProposeQueue;
+    TAsyncEvent DelayedProposeCoroutines;
+
+    void SendCancelledProposeReply(const TProposeQueue::TItem& item, const TActorContext& ctx);
 
     TActorId PersistentPipeCache;
     NTabletPipe::TClientRetryPolicy SchemeShardPipeRetryPolicy;
     TActorId SchemeShardPipe;   // For notifications about schema changes
     TActorId StateReportPipe;   // For notifications about shard state changes
+    TActorId BuildIndexPipe;   // For notifications about index build
     ui64 PathOwnerId; // TabletID of the schmemeshard that allocated the TPathId(ownerId,localId)
     ui64 CurrentSchemeShardId; // TabletID of SchemeShard wich manages the path right now
     ui64 LastKnownMediator;
@@ -2692,13 +3237,24 @@ private:
     std::optional<TPathId> SubDomainPathId;
     std::optional<TPathId> WatchingSubDomainPathId;
     bool SubDomainOutOfSpace = false;
+    NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel SubDomainTablesMetricsLevel =
+        NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelUnspecified;
 
     THashSet<TActorId> Actors;
     TLoanReturnTracker LoanReturnTracker;
     TFollowerState FollowerState;
+    // Set when the leader's changes have reached the follower since the last periodic sync
+    bool SyncSchemeOnFollowerNeeded = false;
+    bool SyncSchemeOnFollowerPending = false;
 
+    // Non-persistent flag that is set just after we waited for all pending transactions to finish
+    // and are starting the split.
+    bool SplitStarted = false;
     bool SplitSnapshotStarted;      // Non-persistent flag that is used to restart snapshot in case of datashard restart
     TSplitSrcSnapshotSender SplitSrcSnapshotSender;
+    // Persistent write-only locks collected during split to transfer to dst shards.
+    // Populated in TTxStartSplit when all remaining locks are qualifying (persistent, no reads).
+    TVector<NKikimrTxDataShard::TSplitSrcLockInfo> SrcLocksToTransfer;
     // TODO: make this persitent
     THashSet<ui64> ReceiveSnapshotsFrom;
     ui64 DstSplitOpId;
@@ -2735,9 +3291,135 @@ private:
     TInstant StopKeyAccessSamplingAt;
 
     TUserTable::TTableInfos TableInfos;  // tableId -> local table info
+    NKikimrTxDataShard::TDatabaseFreezeState DatabaseFreeze;
+    THashSet<ui64> DatabaseFreezeAcceptedTxIds;
+    // Local write transactions from construction through Complete(), including
+    // queued requests and requests that finish with an error.
+    ui64 DatabaseFreezeLocalWrites = 0;
+
+    // Independent graphs, journals and build state keyed by local table and
+    // logical index path id. Multiple indexes may use the same embedding column.
+    //
+    // Committed leader writes maintain versioned per-key deltas. Followers
+    // retain the scan path until graph replication and readiness are implemented.
+    struct THnswIndexCacheEntry {
+        TString GraphKey;
+        static constexpr ui64 PendingTransactionBytes = 256;
+        ui32 LocalTid = 0;
+        std::shared_ptr<NDataShard::THnswIndex> Index;
+        ui64 RowCountAtBuild = 0;
+        ui64 IndexSchemaVersion = 0;
+        ui64 MemoryOwner = 0;
+        ui32 VectorColumnTag = 0;
+        Ydb::Table::VectorIndexSettings Settings;
+        std::shared_ptr<THnswIndexChanges> Changes = CreateTabletHnswChanges();
+        TMap<TRowVersion, std::shared_ptr<void>> SnapshotReadPins;
+        std::shared_ptr<void> BuildReadPin;
+        std::vector<std::shared_ptr<THnswIndex>> Retained;
+        std::vector<std::weak_ptr<THnswIndex>> Generations;
+        THashMap<ui64, THashMap<TString, THnswIndexChanges::TVersion>> Pending;
+        THashMap<ui64, std::shared_ptr<void>> PendingReservations;
+        THashSet<ui64> UntrackedTransactions;
+        TRowVersion BuildVersion = TRowVersion::Min();
+        ui64 BuildToken = 0;
+        ui64 ScanId = 0;
+        TActorId BuildActor;
+        std::shared_ptr<std::atomic<bool>> CancelBuild;
+        bool OpenTransactionsTracked = false;
+        ui64 RetryMemoryBytes = 4 * 1024 * 1024;
+        ui64 EvictedMemoryBytes = 0;
+        ui32 InitialBuildAttemptsLeft = 0;
+        ui64 CoordinatedBuildId = 0;
+        bool RebuildScheduled = false;
+        bool Building = false;
+        TInstant NextScanAttemptAt;
+        ui64 CacheHits = 0;
+        ui64 CacheMisses = 0;
+        ui64 Rebuilds = 0;
+        ui64 Builds = 0;
+        ui64 UnsupportedReads = 0;
+        ui64 RangeFallbacks = 0;
+        ui64 CandidateFallbacks = 0;
+    };
+    ui64 NextHnswBuildToken = 0;
+    static constexpr size_t MaxConcurrentHnswBuilds = 2;
+    THashSet<ui64> HnswBuildsInFlight;
+    TVector<std::pair<ui32, TPathId>> HnswBuildQueue;
+    using THnswTableIndexes = THashMap<TPathId, THnswIndexCacheEntry>;
+    THashMap<ui32, THnswTableIndexes> HnswIndexCache;
+
+    TPathId ResolveHnswIndexId(ui32 localTid, TPathId indexId) const {
+        if (indexId) { return indexId; }
+        for (const auto& [_, table] : TableInfos) {
+            if (table->LocalTid == localTid && table->HnswIndexes.size() == 1) {
+                return table->HnswIndexes.begin()->first;
+            }
+        }
+        return {};
+    }
+
+    const TUserTable::THnswIndexInfo* FindHnswIndexInfo(ui32 localTid, TPathId indexId) const {
+        indexId = ResolveHnswIndexId(localTid, indexId);
+        for (const auto& [_, table] : TableInfos) {
+            if (table->LocalTid == localTid) { return table->HnswIndexes.FindPtr(indexId); }
+        }
+        return nullptr;
+    }
+
+    THnswIndexCacheEntry* GetOrCreateHnswIndexEntry(ui32 localTid, TPathId indexId) {
+        indexId = ResolveHnswIndexId(localTid, indexId);
+        if (!FindHnswIndexInfo(localTid, indexId)) { return nullptr; }
+        auto& entry = HnswIndexCache[localTid][indexId];
+        entry.LocalTid = localTid;
+        if (!entry.MemoryOwner) {
+            entry.MemoryOwner = THnswCacheMemoryTracker::AllocateOwner();
+            RefreshHnswSnapshotPins(entry);
+        }
+        return &entry;
+    }
+
+    bool RearmHnswBuildAfterEviction(THnswIndexCacheEntry& entry);
+    void EvictHnswIndex(ui32 localTid, const TPathId& indexId, THnswIndexCacheEntry& entry, ui64 bytes);
+
+    THnswIndexCacheEntry* FindHnswIndexEntry(ui32 localTid, TPathId indexId) {
+        auto table = HnswIndexCache.find(localTid);
+        return table == HnswIndexCache.end() ? nullptr : table->second.FindPtr(ResolveHnswIndexId(localTid, indexId));
+    }
+
+    const THnswIndexCacheEntry* FindHnswIndexEntry(ui32 localTid, TPathId indexId) const {
+        auto table = HnswIndexCache.find(localTid);
+        return table == HnswIndexCache.end() ? nullptr : table->second.FindPtr(ResolveHnswIndexId(localTid, indexId));
+    }
+
+    template <class TCallback>
+    void ForEachHnswIndexEntry(TCallback&& callback) {
+        for (auto& [localTid, indexes] : HnswIndexCache) {
+            for (auto& [indexId, entry] : indexes) { callback(localTid, indexId, entry); }
+        }
+    }
+
+    void InvalidateHnswIndexEntry(THnswIndexCacheEntry& entry);
+    void ResetHnswIndexChanges(THnswIndexCacheEntry& entry);
+    void RefreshHnswSnapshotPins(THnswIndexCacheEntry& entry);
+    std::shared_ptr<THnswCacheMemoryTracker> HnswCacheMemoryTracker;
+    ui64 HnswLastMemoryLimit = 0;
+    bool HnswCacheRegistrationComplete = false;
+    bool HnswCacheRegistrationPending = false;
+    ui64 NextHnswGraphId = 0;
     TTransQueue TransQueue;
     TOutReadSets OutReadSets;
     TPipeline Pipeline;
+
+    // Replication batches waiting for their sequences to be advanced: applying data before the
+    // sequence has moved past it could hand out values which are already in the table.
+    struct TPendingApplyReplicationChanges {
+        TEvDataShard::TEvApplyReplicationChanges::TPtr Ev;
+        THashSet<ui64> Cookies;
+    };
+    THashMap<ui64, TPendingApplyReplicationChanges> PendingApplyReplicationChanges; // by pending id
+    THashMap<ui64, ui64> AdvanceSequenceCookies; // advance cookie -> pending id
+    ui64 NextApplyReplicationChangesId = 1;
+    ui64 NextAdvanceSequenceCookie = 1;
     TSysLocks SysLocks;
 
     TSnapshotManager SnapshotManager;
@@ -2746,6 +3428,9 @@ private:
     TConflictsCache ConflictsCache;
     TCdcStreamScanManager CdcStreamScanManager;
     TCdcStreamHeartbeatManager CdcStreamHeartbeatManager;
+    TMultiTxIdManager MultiTxIdManager;
+    TBuildIndexScanManager BuildIndexScanManager;
+    THashMap<ui64, THolder<TEvDataShard::TEvBuildIndexProgressResponse>> PendingBuildIndexFinalResponses;
 
     TReplicationSourceOffsetsServerLink ReplicationSourceOffsetsServer;
 
@@ -2753,6 +3438,14 @@ private:
 
     TS3UploadsManager S3Uploads;
     TS3DownloadsManager S3Downloads;
+
+    // The shard owns the reservation even while the begin reply is in flight.
+    struct TDirectImportSession {
+        TActorId Actor;
+        ui64 TableId;
+        ui32 Step;
+    };
+    THashMap<ui64, TDirectImportSession> DirectImports;
 
     // Initial state
     struct TInitialState {
@@ -2810,6 +3503,7 @@ private:
     ui64 CoordinatorPrevReadStepMax = Max<ui64>();
 
     TVector<THolder<IEventHandle>> MediatorStateWaitingMsgs;
+    TAsyncEvent MediatorStateWaitingCoroutines;
     bool MediatorStateWaiting = false;
     bool MediatorStateRestoreTxPending = false;
 
@@ -2920,6 +3614,7 @@ private:
 
     struct TEnqueuedRecordTag {};
     struct TEnqueuedRecord: public TIntrusiveListItem<TEnqueuedRecord, TEnqueuedRecordTag> {
+        TPathId PathId;
         ui64 BodySize;
         TPathId TableId;
         ui64 SchemaVersion;
@@ -2948,12 +3643,14 @@ private:
             : TEnqueuedRecord(record.BodySize, record.TableId, record.SchemaVersion,
                 record.CreatedAt(), record.LockId, record.LockOffset)
         {
+            PathId = record.PathId;
         }
 
         explicit TEnqueuedRecord(const TChangeRecord& record)
-            : TEnqueuedRecord(record.GetBody().size(), record.GetTableId(), record.GetSchemaVersion(),
+            : TEnqueuedRecord(record.GetBodySize(), record.GetTableId(), record.GetSchemaVersion(),
                 record.GetApproximateCreationDateTime(), record.GetLockId(), record.GetLockOffset())
         {
+            PathId = record.GetPathId();
         }
     };
 
@@ -2965,7 +3662,14 @@ private:
     THashSet<ui64> ReceiveActivationsFrom;
 
     // out
+    struct TChangeRecordsVisibilityWait {
+        ui64 Order;
+        ui64 Step;
+    };
+
     THashMap<TActorId, TSet<TRequestedRecord>> ChangeRecordsRequested;
+    // One barrier for the first blocked record; later records remain requested.
+    THashMap<TActorId, TChangeRecordsVisibilityWait> ChangeRecordsWaitingVisibility;
     TSet<ui64> ChangeRecordsToRemove; // ui64 is order
     bool RequestChangeRecordsInFly = false;
     bool RemoveChangeRecordsInFly = false;
@@ -2998,6 +3702,10 @@ private:
     THashMap<ui64, TUncommittedLockChangeRecords> LockChangeRecords; // ui64 is lock id
     THashMap<ui64, TCommittedLockChangeRecords> CommittedLockChangeRecords; // ui64 is lock id
     TVector<ui64> PendingLockChangeRecordsToRemove;
+    // Tasks to delete ancestor rows, including the task currently being processed.
+    // Keep each task until its last batch commits so a new lock cannot reuse the
+    // same LockId while GC can still delete rows under that ID.
+    TSet<ILocksDb::TAncestorGcTask> PendingAncestorGc;
     TVector<TSchemaSnapshotKey> PendingSchemaSnapshotsToGc;
 
     // in
@@ -3062,6 +3770,9 @@ private:
     TReadIteratorsLocalMap ReadIteratorsByLocalReadId;
     THashMap<TActorId, TReadIteratorSession> ReadIteratorSessions;
 
+    THashMap<TLockRowsRequestId, TLockRowsRequestState> LockRowsRequests;
+    THashMap<ui64, TLockRowsRequestState*> LockRowsWaitRequests;
+
     NTable::ITransactionObserverPtr BreakWriteConflictsTxObserver;
 
     bool UpdateFollowerReadEdgePending = false;
@@ -3072,12 +3783,62 @@ private:
 
     std::vector<TTrivialLogThrottler> LogThrottlers = {ELogThrottlerType::LAST, TDuration::Seconds(1)};
 
-    ui32 StatisticsScanTableId = 0;
-    ui64 StatisticsScanId = 0;
-
     ui64 CurrentVacuumGeneration = 0;
 
+    // Cache for tracking recent writes for TLI breaker linkage in deferred lock creation scenarios
+    // Maps (MvccVersion) -> QuerySpanId for writes that may have broken locks
+    // Used when InvisibleRowSkips are detected to identify the breaker
+    static constexpr size_t MaxRecentWritesForTli = 10000;
+    struct TRecentWriteForTli {
+        TRowVersion WriteVersion;
+        ui64 QuerySpanId;
+        ui32 SenderNodeId;  // Node where the breaker's SessionActor ran (where TNodeQueryTextCache is populated)
+    };
+    TDeque<TRecentWriteForTli> RecentWritesForTli;
+
+    TAsyncLowPriorityQueue LowPriorityQueue;
+
+    struct TGlobalTxIdAwaiter : public TIntrusiveListItem<TGlobalTxIdAwaiter> {
+        TAsyncContinuation<ui64> Continuation;
+    };
+    TIntrusiveList<TGlobalTxIdAwaiter> GlobalTxIdAwaiters;
+    TVector<ui64> GlobalTxIdCache;
+
+    NKqp::NScheduler::TSchedulableReadFactoryPtr SchedulableReadFactory;
+
 public:
+    struct TBreakerInfo {
+        ui64 QuerySpanId;
+        ui32 SenderNodeId;
+    };
+
+    // Add a recent write entry for TLI breaker tracking
+    void AddRecentWriteForTli(const TRowVersion& writeVersion, ui64 querySpanId, ui32 senderNodeId) {
+        if (querySpanId == 0) {
+            return; // Don't track writes without QuerySpanId
+        }
+        // Keep the cache bounded
+        while (RecentWritesForTli.size() >= MaxRecentWritesForTli) {
+            RecentWritesForTli.pop_front();
+        }
+        RecentWritesForTli.push_back({writeVersion, querySpanId, senderNodeId});
+    }
+
+    // Find breaker info (QuerySpanId + SenderNodeId) for writes that happened after a given read version
+    TVector<TBreakerInfo> FindBreakerInfoForTli(const TRowVersion& readVersion) const {
+        TVector<TBreakerInfo> result;
+        // Iterate from newest to oldest for efficiency
+        for (auto it = RecentWritesForTli.rbegin(); it != RecentWritesForTli.rend(); ++it) {
+            if (it->WriteVersion > readVersion) {
+                result.push_back({it->QuerySpanId, it->SenderNodeId});
+            } else {
+                // Since writes are added in order, older writes won't match
+                break;
+            }
+        }
+        return result;
+    }
+
     auto& GetLockChangeRecords() {
         return LockChangeRecords;
     }
@@ -3126,8 +3887,9 @@ protected:
     using TTabletExecutedFlat::Enqueue;
 
     void Enqueue(STFUNC_SIG) override {
-        ALOG_WARN(NKikimrServices::TX_DATASHARD, "TDataShard::StateInit unhandled event type: " << ev->GetTypeRewrite()
-                           << " event: " << ev->ToString());
+        YDB_LOG_WARN_COMP(NKikimrServices::TX_DATASHARD, "TDataShard::StateInit unhandled event",
+            {"type", ev->GetTypeRewrite()},
+            {"event", ev->ToString()});
     }
 
     // In this state we are not handling external pipes to datashard tablet (it's just another init phase)
@@ -3142,10 +3904,20 @@ protected:
             HFuncTraced(TEvPrivate::TEvRemoveSchemaSnapshots, Handle);
             HFunc(TEvPrivate::TEvBuildTableStatsResult, Handle);
             HFunc(TEvPrivate::TEvBuildTableStatsError, Handle);
+            HFunc(TEvPrivate::TEvHnswIndexBuildResult, Handle);
+            HFunc(TEvPrivate::TEvHnswSnapshotFinished, Handle);
+            HFunc(TEvPrivate::TEvRebuildHnswIndex, Handle);
+            HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
+            HFunc(TEvHnswCache::TEvRegistered, Handle);
+            HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
+            HFunc(NMemory::TEvConsumerLimit, Handle);
+            HFunc(TEvents::TEvUndelivered, Handle);
+            HFunc(TEvLongTxService::TEvLockStatus, Handle);
         default:
             if (!HandleDefaultEvents(ev, SelfId())) {
-                ALOG_WARN(NKikimrServices::TX_DATASHARD, "TDataShard::StateInactive unhandled event type: " << ev->GetTypeRewrite()
-                           << " event: " << ev->ToString());
+                YDB_LOG_WARN_COMP(NKikimrServices::TX_DATASHARD, "TDataShard::StateInactive unhandled event",
+                    {"type", ev->GetTypeRewrite()},
+                    {"event", ev->ToString()});
             }
             break;
         }
@@ -3157,6 +3929,7 @@ protected:
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvents::TEvGone, Handle);
             HFuncTraced(TEvDataShard::TEvGetShardState, Handle);
+            HFuncTraced(TEvDataShard::TEvDatabaseFreeze, Handle);
             HFuncTraced(TEvDataShard::TEvSchemaChangedResult, Handle);
             HFuncTraced(TEvDataShard::TEvStateChangedResult, Handle);
             HFuncTraced(TEvDataShard::TEvProposeTransaction, Handle);
@@ -3169,6 +3942,9 @@ protected:
             HFuncTraced(TEvDataShard::TEvGetS3DownloadInfo, Handle);
             HFuncTraced(TEvDataShard::TEvStoreS3DownloadInfo, Handle);
             HFuncTraced(TEvDataShard::TEvS3UploadRowsRequest, Handle);
+            HFuncTraced(TEvDataShard::TEvS3DirectWriteBegin, Handle);
+            HFuncTraced(TEvDataShard::TEvS3DirectWriteFinish, Handle);
+            HFuncTraced(TEvDataShard::TEvS3DirectWriteAbort, Handle);
             HFuncTraced(TEvDataShard::TEvObjectStorageListingRequest, Handle);
             HFuncTraced(TEvDataShard::TEvMigrateSchemeShardRequest, Handle);
             HFuncTraced(TEvTxProcessing::TEvPlanStep, Handle);
@@ -3208,6 +3984,13 @@ protected:
             HFunc(TEvDataShard::TEvGetTableStats, Handle);
             HFunc(TEvPrivate::TEvBuildTableStatsResult, Handle);
             HFunc(TEvPrivate::TEvBuildTableStatsError, Handle);
+            HFunc(TEvPrivate::TEvHnswIndexBuildResult, Handle);
+            HFunc(TEvPrivate::TEvHnswSnapshotFinished, Handle);
+            HFunc(TEvPrivate::TEvRebuildHnswIndex, Handle);
+            HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
+            HFunc(TEvHnswCache::TEvRegistered, Handle);
+            HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
+            HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvDataShard::TEvKqpScan, Handle);
             HFunc(TEvDataShard::TEvUploadRowsRequest, Handle);
             HFunc(TEvDataShard::TEvEraseRowsRequest, Handle);
@@ -3222,6 +4005,9 @@ protected:
             hFunc(TEvDataShard::TEvReadScanFinished, Handle);
             HFunc(TEvDataShard::TEvReadColumnsRequest, Handle);
             HFunc(NEvents::TDataEvents::TEvWrite, Handle);
+            hFunc(NEvents::TDataEvents::TEvLockRows, HandleLockRowsRequest);
+            hFunc(NEvents::TDataEvents::TEvLockRowsCancel, HandleLockRowsCancel);
+            hFunc(TEvLongTxService::TEvWaitingLockDeadlock, HandleLockRowsDeadlock);
             hFunc(TEvDataShard::TEvGetInfoRequest, Handle);
             hFunc(TEvDataShard::TEvListOperationsRequest, Handle);
             hFunc(TEvDataShard::TEvGetDataHistogramRequest, Handle);
@@ -3231,18 +4017,23 @@ protected:
             HFunc(TEvDataShard::TEvGetReadTableStreamStateRequest, Handle);
             hFunc(TEvDataShard::TEvGetRSInfoRequest, Handle);
             hFunc(TEvDataShard::TEvGetSlowOpProfilesRequest, Handle);
+            HFunc(TEvDataShard::TEvPublishChecksumResult, Handle);
             HFunc(TEvDataShard::TEvRefreshVolatileSnapshotRequest, Handle);
             HFunc(TEvDataShard::TEvDiscardVolatileSnapshotRequest, Handle);
             HFuncTraced(TEvDataShard::TEvBuildIndexCreateRequest, Handle);
+            HFunc(TEvDataShard::TEvBuildIndexProgressResponse, Handle);
+            HFuncTraced(TEvDataShard::TEvIncrementalRestoreSrcCreateRequest, Handle);
             HFuncTraced(TEvDataShard::TEvValidateUniqueIndexRequest, Handle);
             HFunc(TEvDataShard::TEvSampleKRequest, Handle);
             HFunc(TEvDataShard::TEvReshuffleKMeansRequest, Handle);
             HFunc(TEvDataShard::TEvRecomputeKMeansRequest, Handle);
             HFunc(TEvDataShard::TEvLocalKMeansRequest, Handle);
             HFunc(TEvDataShard::TEvPrefixKMeansRequest, Handle);
+            HFunc(TEvDataShard::TEvDeltaKMeansRequest, Handle);
             HFunc(TEvDataShard::TEvFilterKMeansRequest, Handle);
             HFunc(TEvDataShard::TEvBuildFulltextIndexRequest, Handle);
             HFunc(TEvDataShard::TEvBuildFulltextDictRequest, Handle);
+            HFunc(TEvDataShard::TEvValidateRowConditionRequest, Handle);
             HFunc(TEvDataShard::TEvCdcStreamScanRequest, Handle);
             HFunc(TEvPrivate::TEvCdcStreamScanRegistered, Handle);
             HFunc(TEvPrivate::TEvCdcStreamScanProgress, Handle);
@@ -3272,6 +4063,8 @@ protected:
             HFunc(TEvDataShard::TEvCompactTable, Handle);
             HFunc(TEvDataShard::TEvGetCompactTableStats, Handle);
             HFunc(TEvDataShard::TEvApplyReplicationChanges, Handle);
+            HFunc(NSequenceProxy::TEvSequenceProxy::TEvAdvanceSequenceResult, Handle);
+            HFunc(TEvPrivate::TEvAdvanceSequencesTimeout, Handle);
             fFunc(TEvDataShard::EvGetReplicationSourceOffsets, HandleByReplicationSourceOffsetsServer);
             fFunc(TEvDataShard::EvReplicationSourceOffsetsAck, HandleByReplicationSourceOffsetsServer);
             fFunc(TEvDataShard::EvReplicationSourceOffsetsCancel, HandleByReplicationSourceOffsetsServer);
@@ -3280,14 +4073,13 @@ protected:
             HFuncTraced(TEvPrivate::TEvRemoveLockChangeRecords, Handle);
             HFunc(TEvPrivate::TEvConfirmReadonlyLease, Handle);
             HFunc(TEvPrivate::TEvPlanPredictedTxs, Handle);
-            HFunc(NStat::TEvStatistics::TEvStatisticsRequest, Handle);
-            HFunc(TEvPrivate::TEvStatisticsScanFinished, Handle);
             HFuncTraced(TEvPrivate::TEvRemoveSchemaSnapshots, Handle);
-            HFunc(TEvIncrementalRestoreScan::TEvFinished, Handle);
             HFunc(TEvDataShard::TEvVacuum, Handle);
             default:
                 if (!HandleDefaultEvents(ev, SelfId())) {
-                    ALOG_WARN(NKikimrServices::TX_DATASHARD, "TDataShard::StateWork unhandled event type: " << ev->GetTypeRewrite() << " event: " << ev->ToString());
+                    YDB_LOG_WARN_COMP(NKikimrServices::TX_DATASHARD, "TDataShard::StateWork unhandled event",
+                        {"type", ev->GetTypeRewrite()},
+                        {"event", ev->ToString()});
                 }
                 break;
         }
@@ -3314,12 +4106,22 @@ protected:
             hFunc(TEvDataShard::TEvGetInfoRequest, Handle);
             HFunc(TEvDataShard::TEvGetTableStats, Handle);
             HFuncTraced(TEvPrivate::TEvPeriodicWakeup, DoPeriodicTasks);
+            HFunc(TEvPrivate::TEvAdvanceSequencesTimeout, Handle);
             HFunc(TEvPrivate::TEvBuildTableStatsResult, Handle);
             HFunc(TEvPrivate::TEvBuildTableStatsError, Handle);
+            HFunc(TEvPrivate::TEvHnswIndexBuildResult, Handle);
+            HFunc(TEvPrivate::TEvHnswSnapshotFinished, Handle);
+            HFunc(TEvPrivate::TEvRebuildHnswIndex, Handle);
+            HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
+            HFunc(TEvHnswCache::TEvRegistered, Handle);
+            HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
+            HFunc(NMemory::TEvConsumerLimit, Handle);
+            HFunc(TEvents::TEvUndelivered, Handle);
         default:
             if (!HandleDefaultEvents(ev, SelfId())) {
-                ALOG_WARN(NKikimrServices::TX_DATASHARD, "TDataShard::StateWorkAsFollower unhandled event type: " << ev->GetTypeRewrite()
-                           << " event: " << ev->ToString());
+                YDB_LOG_WARN_COMP(NKikimrServices::TX_DATASHARD, "TDataShard::StateWorkAsFollower unhandled event",
+                    {"type", ev->GetTypeRewrite()},
+                    {"event", ev->ToString()});
             }
             break;
         }
@@ -3327,20 +4129,27 @@ protected:
 
     void Die(const TActorContext &ctx) override;
 
-    void SendViaSchemeshardPipe(const TActorContext &ctx, ui64 tabletId, THolder<TEvDataShard::TEvSchemaChanged> event) {
+    template <class TEvent>
+    void SendViaSchemeshardPipe(const TActorContext &ctx, ui64 tabletId, TActorId& pipe, THolder<TEvent> event) {
         Y_ENSURE(tabletId);
         Y_ENSURE(CurrentSchemeShardId == tabletId);
 
-        if (!SchemeShardPipe) {
+        if (!pipe) {
             NTabletPipe::TClientConfig clientConfig;
-            SchemeShardPipe = ctx.Register(NTabletPipe::CreateClient(ctx.SelfID, tabletId, clientConfig));
+            pipe = ctx.Register(NTabletPipe::CreateClient(ctx.SelfID, tabletId, clientConfig));
         }
-        NTabletPipe::SendData(ctx, SchemeShardPipe, event.Release());
+        NTabletPipe::SendData(ctx, pipe, event.Release());
+    }
+
+    void SendViaSchemeshardPipe(const TActorContext &ctx, ui64 tabletId, THolder<TEvDataShard::TEvSchemaChanged> event) {
+        SendViaSchemeshardPipe(ctx, tabletId, SchemeShardPipe, std::move(event));
     }
 
     void ReportState(const TActorContext &ctx, ui32 state) {
-        LOG_INFO_S(ctx, NKikimrServices::TX_DATASHARD, TabletID() << " Reporting state " << DatashardStateName(State)
-                    << " to schemeshard " << CurrentSchemeShardId);
+        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "Reporting state to schemeshard",
+            {"tabletId", TabletID()},
+            {"state", DatashardStateName(State)},
+            {"currentSchemeShardId", CurrentSchemeShardId});
         Y_ENSURE(state != TShardState::Offline || !HasSharedBlobs(),
                  "Datashard " << TabletID() << " tried to go offline while having shared blobs");
         if (!StateReportPipe) {
@@ -3373,15 +4182,17 @@ protected:
 
             // Don't report stats until they are build for the first time
             if (!ti.Stats.StatsUpdateTime && !IsFollower()) {
-                LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, "SendPeriodicTableStats at datashard " << TabletID()
-                            << ", for tableId " << tableId << ", but no stats yet"
-                );
+                YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "SendPeriodicTableStats at datashard for tableId but no stats yet",
+                    {"tabletId", TabletID()},
+                    {"tableId", tableId});
                 continue;
             }
 
             if (!DbStatsReportPipe) {
-                LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, "SendPeriodicTableStats register new pipe at datashard " << TabletID()
-                    << " FollowerId " << FollowerId() << ", TableInfos size = " << TableInfos.size());
+                YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "SendPeriodicTableStats register new pipe at datashard",
+                    {"tabletId", TabletID()},
+                    {"followerId", FollowerId()},
+                    {"tableInfosCount", TableInfos.size()});
 
                 NTabletPipe::TClientConfig clientConfig;
                 DbStatsReportPipe = ctx.Register(NTabletPipe::CreateClient(ctx.SelfID, CurrentSchemeShardId, clientConfig));
@@ -3461,7 +4272,14 @@ protected:
             ev->Record.MutableTableStats()->SetRangeReads(TabletCounters->Cumulative()[COUNTER_ENGINE_HOST_SELECT_RANGE].Get());
             ev->Record.MutableTableStats()->SetRangeReadRows(TabletCounters->Cumulative()[COUNTER_ENGINE_HOST_SELECT_RANGE_ROWS].Get());
             if (resourceMetrics != nullptr) {
+                resourceMetrics->CPU.Increment(0, now);
                 resourceMetrics->Fill(*ev->Record.MutableTabletMetrics());
+                // Report split CPU usage only together with the total one, so that
+                // schemeshard can tell "not measured yet" from "no keyed load"
+                if (resourceMetrics->CPU.IsValueReady()) {
+                    ev->Record.MutableTableStats()->SetCPUWithKeys(resourceMetrics->CPU.GetValueWithKeys());
+                    ev->Record.MutableTableStats()->SetCPUWithoutKeys(resourceMetrics->CPU.GetValueWithoutKeys());
+                }
             }
 
             ev->Record.MutableTableStats()->SetLocksAcquired(TabletCounters->Cumulative()[COUNTER_LOCKS_ACQUIRED].Get());
@@ -3474,7 +4292,10 @@ protected:
             if (DstSplitDescription)
                 ev->Record.SetIsDstSplit(true);
 
-            LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, "TEvPeriodicTableStats from datashard " << TabletID() << ", FollowerId " << FollowerId() << ", tableId " << tableId);
+            YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "TEvPeriodicTableStats from datashard",
+                {"tabletId", TabletID()},
+                {"followerId", FollowerId()},
+                {"tableId", tableId});
             NTabletPipe::SendData(ctx, DbStatsReportPipe, ev.Release());
         }
 
@@ -3504,15 +4325,16 @@ NKikimrTxDataShard::TError::EKind ConvertErrCode(NMiniKQL::IEngineFlat::EResult 
 Ydb::StatusIds::StatusCode ConvertToYdbStatusCode(NKikimrTxDataShard::TError::EKind);
 
 template <class T>
-void SetStatusError(T &rec,
-                    Ydb::StatusIds::StatusCode status,
-                    const TString &msg,
-                    ui32 severity = NYql::TSeverityIds::S_ERROR)
+auto* SetStatusError(T &rec,
+                     Ydb::StatusIds::StatusCode status,
+                     const TString &msg,
+                     ui32 severity = NYql::TSeverityIds::S_ERROR)
 {
     rec.MutableStatus()->SetCode(status);
     auto *issue = rec.MutableStatus()->AddIssues();
     issue->set_severity(severity);
     issue->set_message(msg);
+    return issue;
 }
 
 void SendViaSession(const TActorId& sessionId,

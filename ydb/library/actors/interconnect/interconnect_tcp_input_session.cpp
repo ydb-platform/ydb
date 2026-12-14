@@ -1,14 +1,25 @@
 #include "interconnect_tcp_session.h"
 #include "interconnect_tcp_proxy.h"
+#include "v2_event_serializer.h"
+#include "xdc_limits.h"
 #include "rdma/events.h"
 #include "rdma/mem_pool.h"
 #include <ydb/library/actors/core/probes.h>
 #include <ydb/library/actors/util/datetime.h>
 
+#include <google/protobuf/arena.h>
+
+#include <cstddef>
 #include <variant>
+
+#define YDB_LOG_THIS_FILE_COMPONENT ::NActorsServices::INTERCONNECT_SESSION
+
+#define YDB_LOG_THIS_FILE_COMPONENT ::NActorsServices::INTERCONNECT_SESSION
 
 namespace NActors {
     LWTRACE_USING(ACTORLIB_PROVIDER);
+
+    static constexpr size_t RdmaReadCredArenaSize = 512;
 
     void TReceiveContext::TPerChannelContext::PrepareCatchBuffer() {
         size_t bytesToCatch = FetchOffset;
@@ -42,11 +53,14 @@ namespace NActors {
         }
     }
 
-    void TReceiveContext::TPerChannelContext::FetchBuffers(ui16 channel, size_t numBytes,
+    int TReceiveContext::TPerChannelContext::FetchBuffers(ui16 channel, size_t numBytes,
             std::deque<std::tuple<ui16, TMutableContiguousSpan>>& outQ) {
         Y_DEBUG_ABORT_UNLESS(numBytes);
         auto it = XdcBuffers.begin() + FetchIndex;
         for (;;) {
+            if (it == XdcBuffers.end()) {
+                return -1;
+            }
             Y_DEBUG_ABORT_UNLESS(it != XdcBuffers.end());
             const TMutableContiguousSpan span = it->SubSpan(FetchOffset, numBytes);
             outQ.emplace_back(channel, span);
@@ -61,19 +75,18 @@ namespace NActors {
                 break;
             }
         }
+        return 0;
     }
 
-    static bool NeedReallocateRdma(const NInterconnect::NRdma::TMemRegionSlice& region) {
-        // More complex logic here...
-
-        return !region.Empty();
+    static bool NeedReallocateRdma(const NInterconnect::NRdma::TMemRegionSlice& region, ui32 copySizeThreshold) {
+        return !region.Empty() && region.GetSize() < copySizeThreshold;
     }
 
-    static void ReallocPayload(TRope& rope) {
+    static void ReallocPayload(TRope& rope, ui32 copySizeThreshold) {
         for (TRope::TIterator it = rope.Begin(); it != rope.End(); ++it) {
             TRcBuf& chunk = it.GetChunk();
             const auto& region = NInterconnect::NRdma::TryExtractFromRcBuf(chunk);
-            if (NeedReallocateRdma(region)) {
+            if (NeedReallocateRdma(region, copySizeThreshold)) {
                 chunk = TRcBuf::Copy(chunk.GetContiguousSpan(), chunk.Headroom(), chunk.Tailroom());
             }
         }
@@ -88,9 +101,8 @@ namespace NActors {
         // In most cases we will have one wr per cred
         std::unique_ptr<IIbVerbsBuilder> verbsBuilder = CreateIbVerbsBuilder(creds.CredsSize());
 
-        ui32 mrOffset = 0;
-
-        auto curMemReg = pendingEvent.RdmaBuffers.front();
+        // Resume writing at the offset saved when credentials for this payload were split across RDMA_READ commands.
+        ui32 mrOffset = pendingEvent.RdmaBufferOffset;
 
         TMonotonic curTime = TMonotonic::Now();
         auto reply = [notify, channel, curTime](NActors::TActorSystem* as, TEvRdmaIoDone* ioDone) {
@@ -103,19 +115,35 @@ namespace NActors {
             return TRdmaReadReqOk{};
         }
 
+        if (pendingEvent.RdmaBuffers.empty()) {
+            return TRdmaReadReqFormatError{};
+        }
+
+        auto curMemReg = pendingEvent.RdmaBuffers.front();
+
         for (const auto& cred : creds.GetCreds()) {
 
             ui32 credOffset = 0;
-            NActorsInterconnect::TRdmaCred credCopy = cred;
+            struct {
+                ui64 Address;
+                ui64 Size;
+                ui32 Rkey;
+            } credCopy {
+                .Address = cred.GetAddress(),
+                .Size = cred.GetSize(),
+                .Rkey = cred.GetRkey(),
+            };
             do {
-                Y_DEBUG_ABORT_UNLESS(!pendingEvent.RdmaBuffers.empty());
+                if (pendingEvent.RdmaBuffers.empty() || mrOffset >= curMemReg.GetSize()) {
+                    return TRdmaReadReqFormatError{};
+                }
 
-                credCopy.SetAddress(cred.GetAddress() + credOffset);
-                credCopy.SetSize(std::min(cred.GetSize() - credOffset, (ui64)curMemReg.GetSize() - mrOffset));
+                credCopy.Address = cred.GetAddress() + credOffset;
+                credCopy.Size = std::min(cred.GetSize() - credOffset, (ui64)curMemReg.GetSize() - mrOffset);
 
                 // We need to capture qp to guarantee it will be alive until we have rdma reads inflight
                 // QP is part of TRdmaReadContext which is captured here
-                auto cb = [readCtx = pendingEvent.RdmaReadContext, size=credCopy.GetSize(), reply, curMemReg](NActors::TActorSystem* as, TEvRdmaIoDone* ioDone) {
+                auto cb = [readCtx = pendingEvent.RdmaReadContext, size=credCopy.Size, reply, curMemReg](NActors::TActorSystem* as, TEvRdmaIoDone* ioDone) {
                     if (!ioDone->IsSuccess()) {
                         reply(as, ioDone);
                         return;
@@ -134,14 +162,14 @@ namespace NActors {
                 verbsBuilder->AddReadVerb(
                     reinterpret_cast<char*>(curMemReg.GetAddr()) + mrOffset,
                     curMemReg.GetLKey(pendingEvent.RdmaReadContext->Qp->GetDeviceIndex()),
-                    reinterpret_cast<void*>(credCopy.GetAddress()),
-                    credCopy.GetRkey(),
-                    credCopy.GetSize(),
+                    reinterpret_cast<void*>(credCopy.Address),
+                    credCopy.Rkey,
+                    credCopy.Size,
                     std::move(cb)
                 );
 
-                mrOffset += credCopy.GetSize();
-                credOffset += credCopy.GetSize(); 
+                mrOffset += credCopy.Size;
+                credOffset += credCopy.Size;
 
                 if (mrOffset == curMemReg.GetSize()) {  // section finished
                     pendingEvent.RdmaBuffers.pop_front();
@@ -154,6 +182,8 @@ namespace NActors {
                 }
             } while (credOffset < cred.GetSize());
         }
+
+        pendingEvent.RdmaBufferOffset = mrOffset;
 
         auto err = cq->DoWrBatchAsync(pendingEvent.RdmaReadContext->Qp, std::move(verbsBuilder));
         if (err) {
@@ -197,24 +227,29 @@ namespace NActors {
         }
     }
 
-    TInputSessionTCP::TInputSessionTCP(const TActorId& sessionId, TIntrusivePtr<NInterconnect::TStreamSocket> socket,
-            TIntrusivePtr<NInterconnect::TStreamSocket> xdcSocket, TIntrusivePtr<TReceiveContext> context,
-            TInterconnectProxyCommon::TPtr common, std::shared_ptr<IInterconnectMetrics> metrics, ui32 nodeId,
-            ui64 lastConfirmed, TDuration deadPeerTimeout, TSessionParams params,
+    TInputSessionTCP::TInputSessionTCP(TInterconnectProxyCommon::TPtr common,
             NInterconnect::NRdma::TQueuePair::TPtr qp, NInterconnect::NRdma::ICq::TPtr cq)
-        : SessionId(sessionId)
-        , Socket(std::move(socket))
-        , XdcSocket(std::move(xdcSocket))
-        , Context(std::move(context))
+        : TActor<TInputSessionTCP>(&TInputSessionTCP::WorkingState)
         , Common(std::move(common))
-        , NodeId(nodeId)
-        , Params(std::move(params))
         , RdmaQp(std::move(qp))
         , RdmaCq(std::move(cq))
-        , ConfirmedByInput(lastConfirmed)
-        , Metrics(std::move(metrics))
-        , DeadPeerTimeout(deadPeerTimeout)
     {
+    }
+
+    void TInputSessionTCP::StartRecieve(const TActorId& sessionId, TIntrusivePtr<NInterconnect::TStreamSocket> socket,
+            TIntrusivePtr<NInterconnect::TStreamSocket> xdcSocket, TIntrusivePtr<TReceiveContext> context,
+            std::shared_ptr<IInterconnectMetrics> metrics, ui32 nodeId, ui64 lastConfirmed,
+            TDuration deadPeerTimeout, TSessionParams params) {
+        SessionId = sessionId;
+        Socket = std::move(socket);
+        XdcSocket = std::move(xdcSocket);
+        Context = std::move(context);
+        NodeId = nodeId;
+        Params = std::move(params);
+        ConfirmedByInput = lastConfirmed;
+        Metrics = std::move(metrics);
+        DeadPeerTimeout = deadPeerTimeout;
+
         Y_ABORT_UNLESS(Context);
         Y_ABORT_UNLESS(Socket);
         Y_ABORT_UNLESS(SessionId);
@@ -241,34 +276,127 @@ namespace NActors {
         InputTrafficArray.fill(0);
 
         XXH3_64bits_reset(&XxhashXdcState);
-    }
 
-    void TInputSessionTCP::Bootstrap() {
-        SetPrefix(Sprintf("InputSession %s [node %" PRIu32 "]", SelfId().ToString().data(), NodeId));
-        Become(&TThis::WorkingState, DeadPeerTimeout, new TEvCheckDeadPeer);
+        SetPrefix(YDB_LOG_CREATE_MESSAGE(
+                {"selfActorKind", "InputSession"},
+                {"selfActorId", SelfId()},
+                {"nodeId", NodeId}));
+
+        // Dead-peer watchdog and session-side periodic ping are a single logical user-space liveness mechanism.
+        // They must be switched off together; otherwise one actor may still assume legacy liveness while the
+        // other already relies on kernel keepalive/user-timeout.
+        //
+        // UseKernelLivenessMode() intentionally mirrors the condition in TInterconnectSessionTCP.
+        if (!UseKernelLivenessMode()) {
+            Schedule(DeadPeerTimeout, new TEvCheckDeadPeer);
+        }
         if (RdmaQp) {
-            LOG_DEBUG_IC_SESSION("ICRDMA", "InputSession created, rdma qp num: %d", RdmaQp->GetQpNum());
+            YDB_LOG_DEBUG("InputSession created, rdma qp",
+                {"logPrefix", LogPrefix},
+                {"marker", "ICRDMA"},
+                {"num", RdmaQp->GetQpNum()});
         } else {
-            LOG_DEBUG_IC_SESSION("ICIS01", "InputSession created");
+            YDB_LOG_DEBUG("InputSession created",
+                {"logPrefix", LogPrefix},
+                {"marker", "ICIS01"});
         }
         LastReceiveTimestamp = TActivationContext::Monotonic();
+        OnStartRecieveReady();
         TActivationContext::Send(new IEventHandle(EvResumeReceiveData, 0, SelfId(), {}, nullptr, 0));
     }
 
+    void TInputSessionTCP::OnStartRecieveReady() {
+    }
+
+
+
+    TInterconnectSessionRdma::TInterconnectSessionRdma(
+        TInterconnectProxyTCP* const proxy,
+        NInterconnect::NRdma::TQueuePair::TPtr rdmaQp,
+        NInterconnect::NRdma::ICq::TPtr rdmaCq)
+        : TInputSessionTCP(proxy->Common, std::move(rdmaQp), std::move(rdmaCq))
+    {
+        UnsafeBecome(&TInterconnectSessionRdma::SyncStateFunc);
+    };
+
+    bool TInterconnectSessionRdma::ToSyncMode(TActorId syncActor, NInterconnect::NRdma::ICq::TPtr& cq) noexcept {
+        ui32 qpNum = RdmaQp->GetQpNum();
+        if (!cq->RegisterQpAsync(qpNum, SelfId())) {
+            return false;
+        }
+        SyncActor = syncActor;
+        DeregisterCb = [cq, qpNum]() {
+            cq->DeregisterQpAsync(qpNum);
+        };
+        return true;
+    }
+
+    void TInterconnectSessionRdma::ToTransitionMode() noexcept {
+        Become(&TInterconnectSessionRdma::TransitionStateFunc);
+    }
+
+    void TInterconnectSessionRdma::PassAway() {
+        if (auto deregister = std::exchange(DeregisterCb, {})) {
+            deregister();
+        }
+        TInputSessionTCP::PassAway();
+    }
+
+    void TInterconnectSessionRdma::AbortPreInit() noexcept {
+        RdmaQp->ToErrorState();
+        PassAway();
+    }
+
+    void TInterconnectSessionRdma::HandleSrqSyncState(NInterconnect::NRdma::TEvRdmaIoReceiveDone::TPtr& ev) {
+        TlsActivationContext->Send(ev->Forward(SyncActor));
+    }
+
+    void TInterconnectSessionRdma::OnStartRecieveReady() {
+        Become(&TInterconnectSessionRdma::TransitionStateFunc);
+        TActivationContext::Send(new IEventHandle(EvProcessEarlyRdmaRecvs, 0, SelfId(), {}, nullptr, 0));
+    }
+
+    void TInterconnectSessionRdma::ProcessEarlyRdmaRecvs() {
+        while (!EarlyRdmaRecvs.empty()) {
+            auto pending = std::move(EarlyRdmaRecvs.front());
+            EarlyRdmaRecvs.pop_front();
+            if (!ProcessWorkingEvent(pending)) {
+                return;
+            }
+        }
+        Become(&TInterconnectSessionRdma::WorkingState);
+    }
+
+    void TInterconnectSessionRdma::HandleSrqTransitionState(NInterconnect::NRdma::TEvRdmaIoReceiveDone::TPtr& ev) {
+        EarlyRdmaRecvs.emplace_back(ev.Release());
+    }
+
     STATEFN(TInputSessionTCP::WorkingState) {
+        ProcessWorkingEvent(ev);
+    }
+
+    bool TInputSessionTCP::ProcessWorkingEvent(TAutoPtr<IEventHandle>& ev) {
         std::unique_ptr<IEventBase> termEv;
 
         if (Context->Terminated) {
-            return PassAway();
+            PassAway();
+            return false;
         }
 
+        const bool poisonPill = ev->GetTypeRewrite() == TEvents::TSystem::PoisonPill;
         try {
             WorkingStateImpl(ev);
         } catch (const TExReestablishConnection& ex) {
-            LOG_DEBUG_IC_SESSION("ICIS09", "ReestablishConnection, reason# %s", ex.Reason.ToString().data());
+            YDB_LOG_DEBUG("ReestablishConnection",
+                {"logPrefix", LogPrefix},
+                {"marker", "ICIS09"},
+                {"reason", ex.Reason});
             termEv = std::make_unique<TEvSocketDisconnect>(std::move(ex.Reason));
         } catch (const TExDestroySession& ex) {
-            LOG_DEBUG_IC_SESSION("ICIS13", "DestroySession, reason# %s", ex.Reason.ToString().data());
+            YDB_LOG_DEBUG("DestroySession",
+                {"logPrefix", LogPrefix},
+                {"marker", "ICIS13"},
+                {"reason", ex.Reason});
             termEv.reset(TInterconnectSessionTCP::NewEvTerminate(std::move(ex.Reason)));
         }
 
@@ -277,12 +405,15 @@ namespace NActors {
             Send(SessionId, termEv.release());
             PassAway();
             Socket.Reset();
+            return false;
         }
+
+        return !poisonPill;
     }
 
     void TInputSessionTCP::CloseInputSession() {
         CloseInputSessionRequested = true;
-        ReceiveData();
+        ReceiveDataTCP(true);
     }
 
     void TInputSessionTCP::Handle(TEvPollerReady::TPtr ev) {
@@ -305,7 +436,7 @@ namespace NActors {
             Metrics->IncSpuriousReadWakeups();
         }
 
-        ReceiveData();
+        ReceiveDataTCP(!UseRdmaSendReceiveTransport() || msg->Socket == Socket);
 
         if (Params.Encryption && writeBlocked && ev->Sender != SessionId) {
             Send(SessionId, ev->Release().Release());
@@ -319,13 +450,16 @@ namespace NActors {
         } else if (msg->Socket == XdcSocket) {
             XdcPollerToken = std::move(msg->PollerToken);
         }
-        ReceiveData();
+        ReceiveDataTCP(!UseRdmaSendReceiveTransport() || msg->Socket == Socket);
     }
 
     void TInputSessionTCP::Handle(NInterconnect::NRdma::TEvRdmaReadDone::TPtr& ev) {
         if (!ev->Get()->Event->IsSuccess()) {
-            LOG_ERROR_IC_SESSION("ICRDMA", "Rdma IO failed, err source: %s, code %d",
-                ev->Get()->Event->GetErrSource().data(), ev->Get()->Event->GetErrCode());
+            YDB_LOG_ERROR("Rdma IO failed",
+                {"logPrefix", LogPrefix},
+                {"marker", "ICRDMA"},
+                {"source", ev->Get()->Event->GetErrSource().data()},
+                {"errCode", ev->Get()->Event->GetErrCode()});
             throw TExDestroySession({TDisconnectReason::RdmaError()});
         }
         TMonotonic cur = TMonotonic::Now();
@@ -334,11 +468,41 @@ namespace NActors {
         ProcessEvents(GetPerChannelContext(ev->Get()->Channel));
     }
 
-    void TInputSessionTCP::ReceiveData() {
+    void TInputSessionTCP::ReceiveDataMainChannelRdma(NInterconnect::NRdma::TEvRdmaIoReceiveDone::TPtr& ev) {
+        if (!ev->Get()->IsSuccess()) {
+            YDB_LOG_ERROR("RDMA RECEIVE failed",
+                {"logPrefix", LogPrefix},
+                {"marker", "ICRDMA"},
+                {"source", ev->Get()->GetErrSource().data()},
+                {"errCode", ev->Get()->GetErrCode()});
+            throw TExDestroySession({TDisconnectReason::RdmaError()});
+        }
+
+        auto& received = std::get<NInterconnect::NRdma::TEvRdmaIoReceiveDone::TSuccess>(ev->Get()->Record).Buf;
+        const size_t bytes = received.GetSize();
+        if (bytes) {
+            IncomingData.Insert(IncomingData.End(), std::move(received));
+            Metrics->AddTotalBytesRead(bytes);
+            BytesRdmaRecieved += bytes;
+            LastReceiveTimestamp = TActivationContext::Monotonic();
+        }
+
+        ReceiveDataTCP(false);
+    }
+
+    void TInputSessionTCP::ReceiveDataTCP() {
+        ReceiveDataTCP(!UseRdmaSendReceiveTransport());
+    }
+
+    void TInputSessionTCP::ReceiveDataTCP(bool readMainChannel) {
+        ReadMainChannelRequested |= readMainChannel;
+
         TTimeLimit limit(GetMaxCyclesPerEvent());
         ui64 numDataBytes = 0;
 
-        LOG_DEBUG_IC_SESSION("ICIS02", "ReceiveData called");
+        YDB_LOG_DEBUG("ReceiveData called",
+            {"logPrefix", LogPrefix},
+            {"marker", "ICIS02"});
 
         bool enoughCpu = true;
         bool progress = false;
@@ -378,7 +542,13 @@ namespace NActors {
             }
 
             // try to read more data into buffers
-            progress |= ReadMore();
+            if (ReadMainChannelRequested) {
+                if (ReadMore()) {
+                    progress = true;
+                } else {
+                    ReadMainChannelRequested = false;
+                }
+            }
             progress |= ReadXdc(&numDataBytes);
 
             if (!progress) { // no progress was made during this iteration
@@ -447,12 +617,16 @@ namespace NActors {
                 Checksum = Crc32cExtendMSanCompatible(0, &header, sizeof(header)); // start calculating checksum now
             }
             if (!PayloadSize && Checksum != ChecksumExpected) {
-                LOG_ERROR_IC_SESSION("ICIS10", "payload checksum error");
+                YDB_LOG_ERROR("Payload checksum error",
+                    {"logPrefix", LogPrefix},
+                    {"marker", "ICIS10"});
                 throw TExReestablishConnection{TDisconnectReason::ChecksumError()};
             }
         }
         if (PayloadSize >= 65536) {
-            LOG_CRIT_IC_SESSION("ICIS07", "payload is way too big");
+            YDB_LOG_CRIT("Payload is way too big",
+                {"logPrefix", LogPrefix},
+                {"marker", "ICIS07"});
             throw TExDestroySession{TDisconnectReason::FormatError()};
         }
         if (ConfirmedByInput < confirm) {
@@ -461,7 +635,11 @@ namespace NActors {
                 ui64 sendTime = AtomicGet(Context->ControlPacketSendTimer);
                 TDuration duration = CyclesToDuration(GetCycleCountFast() - sendTime);
                 const auto durationUs = duration.MicroSeconds();
-                Metrics->UpdatePingTimeHistogram(durationUs);
+                if (UseRdmaSendReceiveTransport()) {
+                    Metrics->UpdatePingTimeRdmaHistogram(durationUs);
+                } else {
+                    Metrics->UpdatePingTimeHistogram(durationUs);
+                }
                 PingQ.push_back(duration);
                 if (PingQ.size() > 16) {
                     PingQ.pop_front();
@@ -474,13 +652,13 @@ namespace NActors {
             const ui64 expectedMax = Context->LastProcessedSerial + 1;
             Y_DEBUG_ABORT_UNLESS(expectedMin <= expectedMax);
             if (CurrentSerial ? serial != CurrentSerial + 1 : (serial == 0 || serial > expectedMin)) {
-                LOG_CRIT_IC_SESSION("ICIS06", "%s", TString(TStringBuilder()
-                        << "packet serial number mismatch"
-                        << " Serial# " << serial
-                        << " ExpectedMin# " << expectedMin
-                        << " ExpectedMax# " << expectedMax
-                        << " CurrentSerial# " << CurrentSerial
-                    ).data());
+                YDB_LOG_CRIT("Packet serial number mismatch",
+                    {"logPrefix", LogPrefix},
+                    {"marker", "ICIS06"},
+                    {"serial", serial},
+                    {"expectedMin", expectedMin},
+                    {"expectedMax", expectedMax},
+                    {"currentSerial", CurrentSerial});
                 throw TExDestroySession{TDisconnectReason::FormatError()};
             }
             IgnorePayload = serial != expectedMax;
@@ -523,7 +701,9 @@ namespace NActors {
                 Checksum = XXH3_64bits_digest(&XxhashState);
             }
             if (Checksum != ChecksumExpected) { // validate payload checksum
-                LOG_ERROR_IC_SESSION("ICIS04", "payload checksum error");
+                YDB_LOG_ERROR("Payload checksum error",
+                    {"logPrefix", LogPrefix},
+                    {"marker", "ICIS04"});
                 throw TExReestablishConnection{TDisconnectReason::ChecksumError()};
             }
         }
@@ -531,10 +711,15 @@ namespace NActors {
             // extract channel part header from the payload stream
             TChannelPart part;
             if (!Payload.ExtractFrontPlain(&part, sizeof(part))) {
-                LOG_CRIT_IC_SESSION("ICIS14", "missing TChannelPart header in payload");
+                YDB_LOG_CRIT("Missing TChannelPart header in payload",
+                    {"logPrefix", LogPrefix},
+                    {"marker", "ICIS14"});
                 throw TExDestroySession{TDisconnectReason::FormatError()};
             } else if (Payload.GetSize() < part.Size) {
-                LOG_CRIT_IC_SESSION("ICIS08", "payload format error ChannelPart# %s", part.ToString().data());
+                YDB_LOG_CRIT("Payload format error",
+                    {"logPrefix", LogPrefix},
+                    {"marker", "ICIS08"},
+                    {"channelPart", part});
                 throw TExDestroySession{TDisconnectReason::FormatError()};
             }
 
@@ -557,7 +742,9 @@ namespace NActors {
                 TEventDescr2 v2;
 
                 if (part.Size != sizeof(v2)) {
-                    LOG_CRIT_IC_SESSION("ICIS11", "incorrect last part of an event");
+                    YDB_LOG_CRIT("Incorrect last part of an event",
+                        {"logPrefix", LogPrefix},
+                        {"marker", "ICIS11"});
                     throw TExDestroySession{TDisconnectReason::FormatError()};
                 }
 
@@ -648,7 +835,7 @@ namespace NActors {
         }
     }
 
-    TRcBuf TInputSessionTCP::AllocateRcBuf(ui64 size, ui64 headroom, ui64 tailroom, bool isRdma) {
+    TRcBuf TInputSessionTCP::AllocateRcBuf(ui64 size, ui64 headroom, ui64 tailroom, ui64 alignment, bool isRdma) {
         if (isRdma) {
             Y_ABORT_UNLESS(Common->RdmaMemPool, "RdmaMemPool is not initialized");
             auto buffer = Common->RdmaMemPool->AllocRcBuf(size + headroom + tailroom, NInterconnect::NRdma::IMemPool::EMPTY);
@@ -659,7 +846,7 @@ namespace NActors {
             buffer->TrimBack(size);
             return buffer.value();
         } else {
-            return TRcBuf::Uninitialized(size, headroom, tailroom);
+            return AllocateXdcSectionBuffer(size, headroom, tailroom, alignment);
         }
     }
 
@@ -677,23 +864,48 @@ namespace NActors {
                     const ui64 tailroom = NInterconnect::NDetail::DeserializeNumber(&ptr, end);
                     const ui64 alignment = NInterconnect::NDetail::DeserializeNumber(&ptr, end);
                     if (headroom == Max<ui64>() || size == Max<ui64>() || tailroom == Max<ui64>() || alignment == Max<ui64>()) {
-                        LOG_CRIT_IC_SESSION("ICIS00", "XDC command format error");
+                        YDB_LOG_CRIT("XDC command format error",
+                            {"logPrefix", LogPrefix},
+                            {"marker", "ICIS00"});
+                        throw TExDestroySession{TDisconnectReason::FormatError()};
+                    }
+                    if (!IsXdcSectionGeometryInRange(size, headroom, tailroom, alignment)) {
+                        YDB_LOG_CRIT("XDC section geometry out of range",
+                            {"logPrefix", LogPrefix},
+                            {"marker", "ICIS20"},
+                            {"size", size},
+                            {"headroom", headroom},
+                            {"tailroom", tailroom},
+                            {"alignment", alignment});
                         throw TExDestroySession{TDisconnectReason::FormatError()};
                     }
 
                     if (!IgnorePayload) { // process command if packet is being applied
                         auto& pendingEvent = context.PendingEvents.back();
+                        if (!FitsXdcDeclaredLimit(size, pendingEvent.DeclaredSize, EventMaxByteSize)) {
+                            YDB_LOG_CRIT("XDC declared size exceeds the maximum event size",
+                                {"logPrefix", LogPrefix},
+                                {"marker", "ICIS21"},
+                                {"declaredSize", pendingEvent.DeclaredSize},
+                                {"size", size});
+                            throw TExDestroySession{TDisconnectReason::FormatError()};
+                        }
+                        pendingEvent.DeclaredSize += size;
                         const bool isInline = cmd == EXdcCommand::DECLARE_SECTION_INLINE;
+                        const bool isRdma = cmd == EXdcCommand::DECLARE_SECTION_RDMA;
                         pendingEvent.SerializationInfo.Sections.push_back(TEventSectionInfo{headroom, size, tailroom,
-                            alignment, isInline});
+                            alignment, isInline, isRdma});
 
                         Y_ABORT_UNLESS(!isInline || Params.UseXdcShuffle);
                         if (!isInline) {
                             // allocate buffer and push it into the payload
-                            const bool isRdma = cmd == EXdcCommand::DECLARE_SECTION_RDMA;
-                            auto buffer = AllocateRcBuf(size, headroom, tailroom, isRdma);
+                            auto buffer = AllocateRcBuf(size, headroom, tailroom, alignment, isRdma);
                             if (!buffer) {
-                                LOG_CRIT_IC_SESSION("ICRDMA", "Unable to allocate rcbuf for section, sz: %d, use_rdma: %d", size, isRdma);
+                                YDB_LOG_CRIT("Unable to allocate rcbuf for section",
+                                    {"logPrefix", LogPrefix},
+                                    {"marker", "ICRDMA"},
+                                    {"sz", size},
+                                    {"useRdma", isRdma});
                                 throw TExDestroySession{TDisconnectReason::FormatError()};
                             }
                             if (isRdma) {
@@ -719,22 +931,33 @@ namespace NActors {
                     continue;
                 }
 
-                case EXdcCommand::PUSH_DATA: {
-                    const size_t cmdLen = sizeof(ui16) + (Params.Encryption ? 0 : sizeof(ui32));
+                case EXdcCommand::PUSH_DATA:
+                case EXdcCommand::PUSH_DATA_NO_CHECKSUMS: {
+                    const size_t cmdLen = sizeof(ui16) + ((Params.Encryption || (cmd == EXdcCommand::PUSH_DATA_NO_CHECKSUMS)) ? 0 : sizeof(ui32));
                     if (static_cast<size_t>(end - ptr) < cmdLen) {
-                        LOG_CRIT_IC_SESSION("ICIS18", "XDC command format error");
+                        YDB_LOG_CRIT("XDC command format error",
+                            {"logPrefix", LogPrefix},
+                            {"marker", "ICIS18"});
                         throw TExDestroySession{TDisconnectReason::FormatError()};
                     }
 
                     const ui16 size = ReadUnaligned<ui16>(ptr);
                     if (!size) {
-                        LOG_CRIT_IC_SESSION("ICIS03", "XDC empty payload");
+                        YDB_LOG_CRIT("XDC empty payload",
+                            {"logPrefix", LogPrefix},
+                            {"marker", "ICIS03"});
                         throw TExDestroySession{TDisconnectReason::FormatError()};
                     }
 
+                    // HandleXdcChecksum is noop if Params.Encryption is set
                     if (!Params.Encryption) {
-                        const ui32 checksumExpected = ReadUnaligned<ui32>(ptr + sizeof(ui16));
-                        XdcChecksumQ.emplace_back(size, checksumExpected);
+                        if (cmd == EXdcCommand::PUSH_DATA) {
+                            const ui32 checksumExpected = ReadUnaligned<ui32>(ptr + sizeof(ui16));
+                            XdcChecksumQ.emplace_back(size, checksumExpected);
+                        }
+                        else {
+                            XdcChecksumQ.emplace_back(size, std::nullopt);
+                        }
                     }
 
                     // account channel and number of bytes in XDC for this packet
@@ -750,7 +973,12 @@ namespace NActors {
                         XdcCatchStream.Markup.emplace_back(channel, apply, size);
                     } else {
                         // find buffers and acquire data buffer pointers
-                        context.FetchBuffers(channel, size, XdcInputQ);
+                        if (context.FetchBuffers(channel, size, XdcInputQ) == -1) {
+                            YDB_LOG_CRIT("FetchBuffers: end of buffers",
+                                {"logPrefix", LogPrefix},
+                                {"marker", "ICIS28"});
+                            throw TExDestroySession{TDisconnectReason::FormatError()};
+                        }
                     }
 
                     ptr += cmdLen;
@@ -758,10 +986,13 @@ namespace NActors {
                     continue;
                 }
 
-                case NActors::EXdcCommand::RDMA_READ: {
+                case NActors::EXdcCommand::RDMA_READ:
+                case NActors::EXdcCommand::RDMA_READ_NO_CHECKSUMS: {
                     using namespace NInterconnect::NRdma;
                     if (!RdmaQp || !RdmaCq) {
-                        LOG_CRIT_IC_SESSION("ICIS22", "unexpected XDC RDMA_READ command without RDMA QP");
+                        YDB_LOG_CRIT("Unexpected XDC RDMA_READ command without RDMA QP",
+                            {"logPrefix", LogPrefix},
+                            {"marker", "ICIS22"});
                         throw TExDestroySession{TDisconnectReason::FormatError()};
                     }
                     TQueuePair& qp = *RdmaQp.get();
@@ -770,54 +1001,79 @@ namespace NActors {
                     // allows to prevent such situations
                     TQueuePair::TQpState res = qp.GetState(false);
                     if (std::holds_alternative<TQueuePair::TQpErr>(res)) {
-                        LOG_ERROR_IC_SESSION("ICRDMA", "unable to get qp state, %d err is: %s",
-                            qp.GetQpNum(), std::get<TQueuePair::TQpErr>(res).Err);
+                        YDB_LOG_ERROR("Unable to get qp state",
+                            {"logPrefix", LogPrefix},
+                            {"marker", "ICRDMA"},
+                            {"qpNum", qp.GetQpNum()},
+                            {"err", std::get<TQueuePair::TQpErr>(res).Err});
                         throw TExDestroySession{TDisconnectReason::RdmaError()};
                     }
                     TQueuePair::TQpS* qpState = std::get_if<TQueuePair::TQpS>(&res);
                     Y_ABORT_UNLESS(qpState);
                     if (!TQueuePair::IsRtsState(*qpState)) {
-                        LOG_ERROR_IC_SESSION("ICRDMA", "qp is not ready, unable to submit rdma READ, %d state is: %d",
-                            qp.GetQpNum(), qpState->State);
+                        YDB_LOG_ERROR("Qp is not ready, unable to submit rdma READ",
+                            {"logPrefix", LogPrefix},
+                            {"marker", "ICRDMA"},
+                            {"qpNum", qp.GetQpNum()},
+                            {"state", qpState->State});
                         throw TExDestroySession{TDisconnectReason::RdmaError()};
                     }
 
                     if (ptr + sizeof(ui16) > end) {
-                        LOG_CRIT_IC_SESSION("ICRDMA", "XDC command format error, no cred size");
+                        YDB_LOG_CRIT("XDC command format error, no cred size",
+                            {"logPrefix", LogPrefix},
+                            {"marker", "ICRDMA"});
                         throw TExDestroySession{TDisconnectReason::FormatError()};
                     }
 
                     const ui16 credsSerializedSize = ReadUnaligned<ui16>(ptr);
                     ptr += sizeof(ui16);
                     if (!credsSerializedSize) {
-                        LOG_CRIT_IC_SESSION("ICRDMA", "XDC RDMA_READ command with zero size");
+                        YDB_LOG_CRIT("XDC RDMA_READ command with zero size",
+                            {"logPrefix", LogPrefix},
+                            {"marker", "ICRDMA"});
                         throw TExDestroySession{TDisconnectReason::FormatError()};
                     }
 
                     if (ptr + credsSerializedSize + sizeof(ui32) > end) {
-                        LOG_CRIT_IC_SESSION("ICRDMA", "XDC command format error, invalid cred data");
+                        YDB_LOG_CRIT("XDC command format error, invalid cred data",
+                            {"logPrefix", LogPrefix},
+                            {"marker", "ICRDMA"});
                         throw TExDestroySession{TDisconnectReason::FormatError()};
                     }
 
-                    NActorsInterconnect::TRdmaCreds creds;
-                    Y_ABORT_UNLESS(creds.ParseFromArray(ptr, credsSerializedSize));
+                    alignas(std::max_align_t) char credsBuffer[RdmaReadCredArenaSize];
+                    google::protobuf::Arena arena(credsBuffer, sizeof(credsBuffer));
+                    auto* creds = google::protobuf::Arena::CreateMessage<NActorsInterconnect::TRdmaCreds>(&arena);
+                    Y_ABORT_UNLESS(creds->ParseFromArray(ptr, credsSerializedSize));
                     ptr += credsSerializedSize;
-                    if (Params.ChecksumRdmaEvent) {
-                        context.PendingEvents.back().RdmaCheckSum = ReadUnaligned<ui32>(ptr);
+
+                    if (cmd == EXdcCommand::RDMA_READ && Params.ChecksumRdmaEvent) {
+                        context.PendingEvents.back().RdmaReadCumulativeCheckSum = ReadUnaligned<ui32>(ptr);
                     } else {
-                        context.PendingEvents.back().RdmaCheckSum = 0;
+                        context.PendingEvents.back().RdmaReadCumulativeCheckSum = std::nullopt;
                     }
+
                     ptr += sizeof(ui32);
-                    auto err = context.ScheduleRdmaReadRequests(creds, RdmaCq, SelfId(), channel);
-                    if (std::holds_alternative<ICq::TBusy>(err)) {
-                        LOG_CRIT_IC_SESSION("ICIS20", "RDMA_READ error: can not allocate cq work request: busy");
+                    auto err = context.ScheduleRdmaReadRequests(*creds, RdmaCq, SelfId(), channel);
+                    if (std::holds_alternative<TReceiveContext::TPerChannelContext::TRdmaReadReqFormatError>(err)) {
+                        YDB_LOG_CRIT("RDMA_READ error: invalid receive buffer state",
+                            {"logPrefix", LogPrefix},
+                            {"marker", "ICIS22"});
+                        throw TExDestroySession{TDisconnectReason::FormatError()};
+                    } else if (std::holds_alternative<ICq::TBusy>(err)) {
+                        YDB_LOG_CRIT("RDMA_READ error: can not allocate cq work request: busy",
+                            {"logPrefix", LogPrefix},
+                            {"marker", "ICIS20"});
                         throw TExDestroySession{TDisconnectReason::RdmaError()};
                     } else if (std::holds_alternative<ICq::TErr>(err)) {
-                        LOG_CRIT_IC_SESSION("ICIS21", "RDMA_READ error: can not allocate cq work request: error");
+                        YDB_LOG_CRIT("RDMA_READ error: can not allocate cq work request: error",
+                            {"logPrefix", LogPrefix},
+                            {"marker", "ICIS21"});
                         throw TExDestroySession{TDisconnectReason::RdmaError()};
                     }
                     auto& packet = InboundPacketQ.back();
-                    for (const auto& cred : creds.GetCreds()) {
+                    for (const auto& cred : creds->GetCreds()) {
                         RdmaBytesReadScheduled += cred.GetSize();
                         RdmaWrReadScheduled++;
                         packet.RdmaUnreadBytes += cred.GetSize();
@@ -826,7 +1082,9 @@ namespace NActors {
                 }
             }
 
-            LOG_CRIT_IC_SESSION("ICIS15", "unexpected XDC command");
+            YDB_LOG_CRIT("Unexpected XDC command",
+                {"logPrefix", LogPrefix},
+                {"marker", "ICIS15"});
             throw TExDestroySession{TDisconnectReason::FormatError()};
         }
     }
@@ -846,33 +1104,84 @@ namespace NActors {
                 ProcessInboundPacketQ(0,0);
             }
 
+            std::optional<ui32> rdmaReadChecksum;
+            if (pendingEvent.RdmaReadCumulativeCheckSum) {
+                XXH3_state_t state;
+                XXH3_64bits_reset(&state);
+
+                auto externalIt = pendingEvent.ExternalPayload.Begin();
+                auto consumeExternal = [&externalIt](size_t size, XXH3_state_t* checksumState) {
+                    while (size) {
+                        Y_ABORT_UNLESS(externalIt.Valid());
+                        const size_t len = Min(size, externalIt.ContiguousSize());
+                        if (checksumState) {
+                            XXH3_64bits_update(checksumState, externalIt.ContiguousData(), len);
+                        }
+                        externalIt += len;
+                        size -= len;
+                    }
+                };
+
+                for (const auto& section : pendingEvent.SerializationInfo.Sections) {
+                    if (!section.IsInline) {
+                        consumeExternal(section.Size, section.IsRdmaCapable ? &state : nullptr);
+                    }
+                }
+
+                rdmaReadChecksum = XXH3_64bits_digest(&state);
+            }
+
             // create aggregated payload
             TRope payload;
             if (!pendingEvent.SerializationInfo.Sections.empty()) {
                 // unshuffle inline and external payloads into single event content
+                auto flushAccumulated = [&](TRope*& prev, size_t& accumSize) {
+                    if (accumSize) {
+                        prev->ExtractFront(accumSize, &payload);
+                        accumSize = 0;
+                    }
+                };
+
                 TRope *prev = nullptr;
                 size_t accumSize = 0;
                 for (const auto& s : pendingEvent.SerializationInfo.Sections) {
                     TRope *rope = s.IsInline
                         ? &pendingEvent.InternalPayload
                         : &pendingEvent.ExternalPayload;
-                    if (rope != prev) {
-                        if (accumSize) {
-                            prev->ExtractFront(accumSize, &payload);
+
+                    if (s.IsInline && s.Alignment > 1 && s.Size) {
+                        flushAccumulated(prev, accumSize);
+                        auto it = rope->Begin();
+                        const bool alreadyAligned = it.Valid()
+                            && it.ContiguousSize() >= s.Size
+                            && reinterpret_cast<uintptr_t>(it.ContiguousData()) % s.Alignment == 0;
+                        if (alreadyAligned) {
+                            rope->ExtractFront(s.Size, &payload);
+                        } else {
+                            // Headroom/tailroom are already handled when the section buffer is allocated; merging only
+                            // sees the serialized bytes of size s.Size and must preserve alignment for inline sections.
+                            TRcBuf buffer = AllocateRcBuf(s.Size, s.Headroom, s.Tailroom, s.Alignment, false);
+                            const bool success = rope->ExtractFrontPlain(buffer.GetDataMut(), s.Size);
+                            Y_ABORT_UNLESS(success);
+                            payload.Insert(payload.End(), TRope(std::move(buffer)));
                         }
-                        prev = rope;
-                        accumSize = 0;
+                    } else {
+                        if (rope != prev) {
+                            flushAccumulated(prev, accumSize);
+                            prev = rope;
+                        }
+                        accumSize += s.Size;
                     }
-                    accumSize += s.Size;
                 }
-                if (accumSize) {
-                    prev->ExtractFront(accumSize, &payload);
-                }
+                flushAccumulated(prev, accumSize);
 
                 if (pendingEvent.InternalPayload || pendingEvent.ExternalPayload) {
-                    LOG_CRIT_IC_SESSION("ICIS19", "unprocessed payload remains after shuffling"
-                        " Type# 0x%08" PRIx32 " InternalPayload.size# %zu ExternalPayload.size# %zu",
-                        descr.Type, pendingEvent.InternalPayload.size(), pendingEvent.ExternalPayload.size());
+                    YDB_LOG_CRIT("Unprocessed payload remains after shuffling",
+                        {"logPrefix", LogPrefix},
+                        {"marker", "ICIS19"},
+                        {"descrType", descr.Type},
+                        {"internalPayloadSize", pendingEvent.InternalPayload.size()},
+                        {"externalPayloadSize", pendingEvent.ExternalPayload.size()});
                     Y_DEBUG_ABORT_UNLESS(false);
                     throw TExReestablishConnection{TDisconnectReason::FormatError()};
                 }
@@ -887,8 +1196,12 @@ namespace NActors {
 
 #if IC_FORCE_HARDENED_PACKET_CHECKS
             if (descr.Len != payload.GetSize()) {
-                LOG_CRIT_IC_SESSION("ICIS17", "event length mismatch Type# 0x%08" PRIx32 " received# %zu expected# %" PRIu32,
-                    descr.Type, payload.GetSize(), descr.Len);
+                YDB_LOG_CRIT("Event length mismatch",
+                    {"logPrefix", LogPrefix},
+                    {"marker", "ICIS17"},
+                    {"descrType", descr.Type},
+                    {"expected", payload.GetSize()},
+                    {"descrLen", descr.Len});
                 throw TExReestablishConnection{TDisconnectReason::ChecksumError()};
             }
 #endif
@@ -898,24 +1211,26 @@ namespace NActors {
                 for (const auto&& [data, size] : payload) {
                     checksum = Crc32cExtendMSanCompatible(checksum, data, size);
                 }
-            } else if (pendingEvent.RdmaCheckSum) {
-                XXH3_state_t state;
-                XXH3_64bits_reset(&state);
-                for (const auto&& [data, size] : payload) {
-                    XXH3_64bits_update(&state, data, size);
+                if (checksum != descr.Checksum) {
+                    YDB_LOG_CRIT("Event checksum error",
+                        {"logPrefix", LogPrefix},
+                        {"marker", "ICIS05"},
+                        {"descrType", descr.Type});
+                    throw TExReestablishConnection{TDisconnectReason::ChecksumError()};
                 }
-                checksum = XXH3_64bits_digest(&state);
             }
-            ui32 expectedChecksum = descr.Checksum ?: pendingEvent.RdmaCheckSum;
-            if (expectedChecksum) {
-                if (checksum != expectedChecksum) {
-                    LOG_CRIT_IC_SESSION("ICIS05", "event checksum error Type# 0x%08" PRIx32, descr.Type);
+            if (rdmaReadChecksum) {
+                if (*rdmaReadChecksum != *pendingEvent.RdmaReadCumulativeCheckSum) {
+                    YDB_LOG_CRIT("Event rdma checksum error",
+                        {"logPrefix", LogPrefix},
+                        {"marker", "ICIS05"},
+                        {"descrType", descr.Type});
                     throw TExReestablishConnection{TDisconnectReason::ChecksumError()};
                 }
             }
             pendingEvent.SerializationInfo.IsExtendedFormat = descr.Flags & IEventHandle::FlagExtendedFormat;
 
-            ReallocPayload(payload);
+            ReallocPayload(payload, Common->Settings.RdmaPayloadCopySizeThreshold);
 
             auto ev = std::make_unique<IEventHandle>(SessionId,
                 descr.Type,
@@ -927,12 +1242,24 @@ namespace NActors {
                 Params.PeerScopeId,
                 std::move(descr.TraceId));
             if (Common->EventFilter && !Common->EventFilter->CheckIncomingEvent(*ev, Common->LocalScopeId)) {
-                LOG_CRIT_IC_SESSION("ICIC03", "Event dropped due to scope error LocalScopeId# %s PeerScopeId# %s Type# 0x%08" PRIx32,
-                    ScopeIdToString(Common->LocalScopeId).data(), ScopeIdToString(Params.PeerScopeId).data(), descr.Type);
+                Metrics->IncScopeErrors();
+                YDB_LOG_CRIT("Event dropped due to scope error",
+                    {"logPrefix", LogPrefix},
+                    {"marker", "ICIC03"},
+                    {"peerNodeId", NodeId},
+                    {"peer", Metrics->GetHumanFriendlyPeerHostName().data()},
+                    {"localScopeId", ScopeIdToString(Common->LocalScopeId).data()},
+                    {"peerScopeId", ScopeIdToString(Params.PeerScopeId).data()},
+                    {"descrType", descr.Type});
                 ev.reset();
             }
             if (ev) {
-                TActivationContext::Send(ev.release());
+                // Give the direct-session interface a chance to consume the event via a registered
+                // receiver; otherwise fall back to normal actor-system delivery.
+                TAutoPtr<IEventHandle> evPtr(ev.release());
+                if (!Context->DirectSession->DeliverIncoming(evPtr)) {
+                    TActivationContext::Send(evPtr.Release());
+                }
             }
         }
     }
@@ -964,7 +1291,12 @@ namespace NActors {
                 } while (recvres == -EINTR);
             }
 
-            LOG_DEBUG_IC_SESSION("ICIS12", "Read recvres# %zd num# %zu err# %s", recvres, num, err.data());
+            YDB_LOG_DEBUG("Read",
+                {"logPrefix", LogPrefix},
+                {"marker", "ICIS12"},
+                {"recvres", recvres},
+                {"num", num},
+                {"err", err.data()});
 
             if (recvres <= 0 || CloseInputSessionRequested) {
                 if ((-recvres != EAGAIN && -recvres != EWOULDBLOCK) || CloseInputSessionRequested) {
@@ -972,7 +1304,13 @@ namespace NActors {
                         : recvres == 0 ? "connection closed by peer"
                         : err ? err
                         : Sprintf("socket: %s", strerror(-recvres));
-                    LOG_NOTICE_NET(NodeId, "%s", message.data());
+
+                    YDB_LOG_NOTICE_COMP(::NActorsServices::INTERCONNECT_NETWORK, message,
+                        {"logPrefix", LogPrefix},
+                        {"selfNodeId", ::NActors::TActivationContext::AsActorContext().SelfID.NodeId()},
+                        {"peerNodeId", NodeId},
+                    );
+
                     throw TExReestablishConnection{CloseInputSessionRequested ? TDisconnectReason::Debug() :
                         recvres == 0 ? TDisconnectReason::EndOfStream() : TDisconnectReason::FromErrno(-recvres)};
                 } else if (token && !*readPending) {
@@ -1229,21 +1567,27 @@ namespace NActors {
             Y_DEBUG_ABORT_UNLESS(!XdcChecksumQ.empty());
             auto& [size, expected] = XdcChecksumQ.front();
             const size_t n = Min<size_t>(size, span.size());
-            if (Params.UseXxhash) {
-                XXH3_64bits_update(&XxhashXdcState, span.data(), n);
-            } else {
-                XdcCurrentChecksum = Crc32cExtendMSanCompatible(XdcCurrentChecksum, span.data(), n);
+            if (expected) {
+                if (Params.UseXxhash) {
+                    XXH3_64bits_update(&XxhashXdcState, span.data(), n);
+                } else {
+                    XdcCurrentChecksum = Crc32cExtendMSanCompatible(XdcCurrentChecksum, span.data(), n);
+                }
             }
             span = span.SubSpan(n, Max<size_t>());
             size -= n;
             if (!size) {
-                if (Params.UseXxhash) {
-                    XdcCurrentChecksum = XXH3_64bits_digest(&XxhashXdcState);
-                    XXH3_64bits_reset(&XxhashXdcState);
-                }
-                if (XdcCurrentChecksum != expected) {
-                    LOG_ERROR_IC_SESSION("ICIS16", "payload checksum error");
-                    throw TExReestablishConnection{TDisconnectReason::ChecksumError()};
+                if (expected) {
+                    if (Params.UseXxhash) {
+                        XdcCurrentChecksum = XXH3_64bits_digest(&XxhashXdcState);
+                        XXH3_64bits_reset(&XxhashXdcState);
+                    }
+                    if (XdcCurrentChecksum != *expected) {
+                        YDB_LOG_ERROR("Payload checksum error",
+                            {"logPrefix", LogPrefix},
+                            {"marker", "ICIS16"});
+                        throw TExReestablishConnection{TDisconnectReason::ChecksumError()};
+                    }
                 }
                 XdcChecksumQ.pop_front();
                 XdcCurrentChecksum = 0;
@@ -1261,14 +1605,16 @@ namespace NActors {
     }
 
     void TInputSessionTCP::PassAway() {
-        Metrics->SetClockSkewMicrosec(0);
-        TActorBootstrapped::PassAway();
+        if (Metrics) {
+            Metrics->SetClockSkewMicrosec(0);
+        }
+        TActor<TInputSessionTCP>::PassAway();
     }
 
     void TInputSessionTCP::HandleCheckDeadPeer() {
         const TMonotonic now = TActivationContext::Monotonic();
         if (now >= LastReceiveTimestamp + DeadPeerTimeout) {
-            ReceiveData();
+            ReceiveDataTCP();
             if (Socket && now >= LastReceiveTimestamp + DeadPeerTimeout) {
                 // nothing has changed, terminate session
                 throw TExDestroySession{TDisconnectReason::DeadPeer()};
@@ -1286,7 +1632,11 @@ namespace NActors {
         const auto pingUs = ping.MicroSeconds();
         Context->PingRTT_us = pingUs;
         NewPingProtocol = true;
-        Metrics->UpdatePingTimeHistogram(pingUs);
+        if (UseRdmaSendReceiveTransport()) {
+            Metrics->UpdatePingTimeRdmaHistogram(pingUs);
+        } else {
+            Metrics->UpdatePingTimeHistogram(pingUs);
+        }
     }
 
     void TInputSessionTCP::HandleClock(TInstant clock) {
@@ -1349,6 +1699,7 @@ namespace NActors {
                             MON_VAR(PacketsReadFromSocket)
                             MON_VAR(DataPacketsReadFromSocket)
                             MON_VAR(IgnoredDataPacketsFromSocket)
+                            MON_VAR(BytesRdmaRecieved)
 
                             MON_VAR(BytesReadFromXdcSocket)
                             MON_VAR(XdcSections)

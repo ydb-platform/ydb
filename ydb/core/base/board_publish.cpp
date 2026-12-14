@@ -10,13 +10,7 @@
 
 #include <util/generic/map.h>
 
-#if defined BLOG_D || defined BLOG_I || defined BLOG_ERROR
-#error log macro definition clash
-#endif
-
-#define BLOG_D(stream) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BOARD_PUBLISH, stream)
-#define BLOG_I(stream) LOG_INFO_S(*TlsActivationContext, NKikimrServices::BOARD_PUBLISH, stream)
-#define BLOG_ERROR(stream) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BOARD_PUBLISH, stream)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BOARD_PUBLISH
 
 namespace NKikimr {
 
@@ -45,7 +39,7 @@ class TBoardReplicaPublishActor : public TActorBootstrapped<TBoardReplicaPublish
     void NotAvailableUnsubscribe() {
         if (Replica.NodeId() != SelfId().NodeId())
             Send(TActivationContext::InterconnectProxy(Replica.NodeId()), new TEvents::TEvUnsubscribe());
-        Send(PublishActor, new TEvents::TEvGone());
+        Send(PublishActor, new TEvStateStorage::TEvPublishActorGone(Replica));
         PassAway();
     }
 
@@ -65,11 +59,10 @@ public:
     {}
 
     void Bootstrap() {
-        // Note: we don't track delivery, and instead treat undelivery as some
-        // form of silent "permanent" failure, waiting for disconnection. On
-        // disconnection we assume the node may be restarted with a new
-        // configuration and the actor become valid.
-        Send(Replica, new TEvStateStorage::TEvReplicaBoardPublish(Path, Payload, 0, true, PublishActor, ClusterStateGeneration, ClusterStateGuid), IEventHandle::FlagSubscribeOnSession, ++Round);
+        Send(Replica,
+            new TEvStateStorage::TEvReplicaBoardPublish(Path, Payload, 0, true, PublishActor, ClusterStateGeneration, ClusterStateGuid),
+            IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession,
+            ++Round);
 
         Become(&TThis::StatePublish);
     }
@@ -79,6 +72,7 @@ public:
             cFunc(TEvents::TEvPoisonPill::EventType, Cleanup);
             cFunc(TEvInterconnect::TEvNodeDisconnected::EventType, NotAvailable); // no cleanup on node disconnect
             cFunc(TEvStateStorage::TEvReplicaShutdown::EventType, NotAvailableUnsubscribe);
+            cFunc(TEvents::TEvUndelivered::EventType, NotAvailableUnsubscribe);
         }
     }
 };
@@ -151,7 +145,7 @@ class TBoardPublishActor : public TActorBootstrapped<TBoardPublishActor> {
     }
 
     void HandleUndelivered() {
-        BLOG_ERROR("publish on unavailable statestorage board service");
+        YDB_LOG_ERROR("Publish on unavailable statestorage board service");
         Become(&TThis::StateCalm);
     }
 
@@ -160,7 +154,7 @@ class TBoardPublishActor : public TActorBootstrapped<TBoardPublishActor> {
 
         if (msg->ReplicaGroups.empty() || msg->ReplicaGroups[0].Replicas.empty()) {
             Y_ABORT_UNLESS(ReplicaPublishActors.empty());
-            BLOG_ERROR("publish on unconfigured statestorage board service");
+            YDB_LOG_ERROR("Publish on unconfigured statestorage board service");
         } else {
             ClusterStateGeneration = msg->ClusterStateGeneration;
             ClusterStateGuid = msg->ClusterStateGuid;

@@ -6,13 +6,16 @@
 #include <ydb/library/actors/core/actor.h>
 #include <ydb/library/actors/http/http.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT EService::MVP
+
 namespace NMVP::NOIDC {
 
 THandlerSessionServiceCheck::THandlerSessionServiceCheck(const NActors::TActorId& sender,
                                                          const NHttp::THttpIncomingRequestPtr& request,
                                                          const NActors::TActorId& httpProxyId,
                                                          const TOpenIdConnectSettings& settings)
-    : Sender(sender)
+    : TMvpLogContextProvider(CreateMvpLogContext(request))
+    , Sender(sender)
     , Request(request)
     , HttpProxyId(httpProxyId)
     , Settings(settings)
@@ -21,8 +24,8 @@ THandlerSessionServiceCheck::THandlerSessionServiceCheck(const NActors::TActorId
 
 void THandlerSessionServiceCheck::Bootstrap(const NActors::TActorContext& ctx) {
     Send(Sender, new NHttp::TEvHttpProxy::TEvSubscribeForCancel(), NActors::IEventHandle::FlagTrackDelivery);
-    if (!ProtectedPage.CheckRequestedHost(Settings)) {
-        return ReplyAndPassAway(CreateResponseForbiddenHost(Request, ProtectedPage));
+    if (!ProtectedPage.IsHttpSchemeAllowed() || !ProtectedPage.IsRequestedHostAllowed(Settings.AllowedProxyHosts)) {
+        return ReplyAndPassAway(CreateResponseForbiddenHost(Request, ProtectedPage, GetRequestId()));
     }
     NHttp::THeaders headers(Request->Headers);
     TStringBuf authHeader = headers.Get(AUTHORIZATION_HEADER);
@@ -35,7 +38,9 @@ void THandlerSessionServiceCheck::Bootstrap(const NActors::TActorContext& ctx) {
 
 void THandlerSessionServiceCheck::HandleProxy(NHttp::TEvHttpProxy::TEvHttpIncomingResponse::TPtr event) {
     if (event->Get()->Response != nullptr) {
-        BLOG_D("Incoming response for protected resource: " << event->Get()->Response->Status);
+        YDB_LOG_DEBUG("Incoming response for protected resource",
+            {"logPrefix", GetLogPrefix()},
+            {"status", event->Get()->Response->Status});
         if (NeedSendSecureHttpRequest(event->Get()->Response)) {
             NHttp::THttpIncomingResponsePtr response = std::move(event->Get()->Response);
             return SendSecureHttpRequest(response);
@@ -48,27 +53,39 @@ void THandlerSessionServiceCheck::HandleProxy(NHttp::TEvHttpProxy::TEvHttpIncomi
 void THandlerSessionServiceCheck::HandleIncompleteProxy(NHttp::TEvHttpProxy::TEvHttpIncompleteIncomingResponse::TPtr event) {
     if (event->Get()->Response != nullptr) {
         NHttp::THttpIncomingResponsePtr response = std::move(event->Get()->Response);
-        BLOG_D("Incoming incomplete response for protected resource: " << response->Status);
+        YDB_LOG_DEBUG("Incoming incomplete response for protected resource",
+            {"logPrefix", GetLogPrefix()},
+            {"status", response->Status});
 
+        // Do not add X-Request-Id to streaming response headers for now.
+        // This path forwards an incomplete upstream response without rebuilding headers.
         StreamResponse = Request->CreateResponseString(response->AsString());
         StreamConnection = event->Sender;
 
         Send(Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(StreamResponse));
     } else {
         static constexpr size_t MAX_LOGGED_SIZE = 1024;
-        BLOG_D("Can not process incomplete request to protected resource:\n" << event->Get()->Request->GetObfuscatedData().substr(0, MAX_LOGGED_SIZE));
-        ReplyAndPassAway(CreateResponseForNotExistingResponseFromProtectedResource(Request, "Failed to process streaming response"));
+        YDB_LOG_DEBUG("Can not process incomplete request to protected resource",
+            {"logPrefix", GetLogPrefix()},
+            {"requestObfuscatedData", event->Get()->Request->GetObfuscatedData().substr(0, MAX_LOGGED_SIZE)});
+
+        ReplyAndPassAway(CreateResponseForNotExistingResponseFromProtectedResource(Request, "Failed to process streaming response", GetRequestId()));
     }
 }
 
 void THandlerSessionServiceCheck::HandleDataChunk(NHttp::TEvHttpProxy::TEvHttpIncomingDataChunk::TPtr event) {
     if (event->Get()->Error) {
-        BLOG_D("Incoming data chunk for protected resource error: " << event->Get()->Error);
+        YDB_LOG_DEBUG("Incoming data chunk for protected resource",
+            {"logPrefix", GetLogPrefix()},
+            {"error", event->Get()->Error});
         Send(Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingDataChunk(event->Get()->Error));
         return PassAway();
     }
 
-    BLOG_D("Incoming data chunk for protected resource: " << event->Get()->Data.size() << " bytes");
+    YDB_LOG_DEBUG("Incoming data chunk for protected resource",
+        {"logPrefix", GetLogPrefix()},
+        {"chunkSizeBytes", event->Get()->Data.size()});
+
     NHttp::THttpOutgoingDataChunkPtr dataChunk;
     if (event->Get()->IsEndOfData()) {
         dataChunk = StreamResponse->CreateIncompleteDataChunk();
@@ -85,7 +102,9 @@ void THandlerSessionServiceCheck::HandleDataChunk(NHttp::TEvHttpProxy::TEvHttpIn
 }
 
 void THandlerSessionServiceCheck::HandleCancelled() {
-    BLOG_D("Connection closed");
+    YDB_LOG_DEBUG("Connection closed",
+        {"logPrefix", GetLogPrefix()});
+
     if (StreamConnection) {
         Send(StreamConnection, new NActors::TEvents::TEvPoisonPill());
     }
@@ -116,11 +135,13 @@ TDuration THandlerSessionServiceCheck::GetRequestTimeout() const {
 }
 
 void THandlerSessionServiceCheck::ForwardUserRequest(TStringBuf authHeader, bool secure) {
-    BLOG_D("Forward user request bypass OIDC");
+    YDB_LOG_DEBUG("Forward user request bypass OIDC",
+        {"logPrefix", GetLogPrefix()});
 
     auto timeout = GetRequestTimeout();
     ExtensionManager = MakeHolder<TExtensionManager>(Sender, Settings, ProtectedPage, TString(authHeader));
     ExtensionManager->SetExtensionTimeout(timeout);
+    ExtensionManager->SetLogContext(GetLogContext());
     ExtensionManager->ArrangeExtensions(Request);
 
     TProxiedRequestParams params(Request, authHeader, secure, ProtectedPage, Settings);
@@ -140,7 +161,9 @@ void THandlerSessionServiceCheck::ForwardUserRequest(TStringBuf authHeader, bool
 
 void THandlerSessionServiceCheck::SendSecureHttpRequest(const NHttp::THttpIncomingResponsePtr& response) {
     NHttp::THttpOutgoingRequestPtr request = response->GetRequest();
-    BLOG_D("Try to send request to HTTPS port");
+    YDB_LOG_DEBUG("Try to send request to HTTPS port",
+        {"logPrefix", GetLogPrefix()});
+
     NHttp::THeadersBuilder headers {request->Headers};
     ForwardUserRequest(headers.Get(AUTHORIZATION_HEADER), true);
 }

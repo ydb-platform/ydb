@@ -33,14 +33,10 @@ public:
   KeyValueStringTokenizer(
       nostd::string_view str,
       const KeyValueStringTokenizerOptions &opts = KeyValueStringTokenizerOptions()) noexcept
-      : str_(str), opts_(opts), index_(0)
+      : str_(str), opts_(opts)
   {}
 
-  static nostd::string_view GetDefaultKeyOrValue()
-  {
-    static std::string default_str = "";
-    return default_str;
-  }
+  static nostd::string_view GetDefaultKeyOrValue() { return ""; }
 
   // Returns next key value in the string header
   // @param valid_kv : if the found kv pair is valid or not
@@ -91,8 +87,8 @@ public:
       }
       else
       {
-        key   = list_member.substr(0, key_end_pos);
-        value = list_member.substr(key_end_pos + 1);
+        key   = StringUtil::Substr(list_member, 0, key_end_pos);
+        value = StringUtil::Substr(list_member, key_end_pos + 1);
       }
 
       index_ = end + 2;
@@ -129,7 +125,7 @@ public:
 private:
   nostd::string_view str_;
   KeyValueStringTokenizerOptions opts_;
-  size_t index_;
+  size_t index_{};
 };
 
 // Class to store fixed size array of key-value pairs of string type
@@ -140,7 +136,8 @@ public:
   class Entry
   {
   public:
-    Entry() : key_(nullptr), value_(nullptr) {}
+    Entry()  = default;
+    ~Entry() = default;
 
     // Copy constructor
     Entry(const Entry &copy)
@@ -150,16 +147,20 @@ public:
     }
 
     // Copy assignment operator
-    Entry &operator=(Entry &other)
+    Entry &operator=(const Entry &other)
     {
+      if (this == &other)
+      {
+        return *this;
+      }
       key_   = CopyStringToPointer(other.key_.get());
       value_ = CopyStringToPointer(other.value_.get());
       return *this;
     }
 
     // Move contructor and assignment operator
-    Entry(Entry &&other)            = default;
-    Entry &operator=(Entry &&other) = default;
+    Entry(Entry &&other) noexcept            = default;
+    Entry &operator=(Entry &&other) noexcept = default;
 
     // Creates an Entry for a given key-value pair.
     Entry(nostd::string_view key, nostd::string_view value)
@@ -187,17 +188,17 @@ public:
     nostd::unique_ptr<const char[]> CopyStringToPointer(nostd::string_view str)
     {
       char *temp = new char[str.size() + 1];
-      memcpy(temp, str.data(), str.size());
+      std::memcpy(temp, str.data(), str.size());
       temp[str.size()] = '\0';
       return nostd::unique_ptr<const char[]>(temp);
     }
   };
 
   // Maintain the number of entries in entries_.
-  size_t num_entries_;
+  size_t num_entries_{};
 
   // Max size of allocated array
-  size_t max_num_entries_;
+  size_t max_num_entries_{};
 
   // Store entries in a C-style array to avoid using std::array or std::vector.
   nostd::unique_ptr<Entry[]> entries_;
@@ -205,18 +206,14 @@ public:
 public:
   // Create Key-value list of given size
   // @param size : Size of list.
-  KeyValueProperties(size_t size) noexcept
-      : num_entries_(0), max_num_entries_(size), entries_(new Entry[size])
-  {}
+  KeyValueProperties(size_t size) noexcept : max_num_entries_(size), entries_(new Entry[size]) {}
 
   // Create Empty Key-Value list
-  KeyValueProperties() noexcept : num_entries_(0), max_num_entries_(0), entries_(nullptr) {}
+  KeyValueProperties() noexcept = default;
 
   template <class T, class = typename std::enable_if<detail::is_key_value_iterable<T>::value>::type>
   KeyValueProperties(const T &keys_and_values) noexcept
-      : num_entries_(0),
-        max_num_entries_(keys_and_values.size()),
-        entries_(new Entry[max_num_entries_])
+      : max_num_entries_(keys_and_values.size()), entries_(new Entry[max_num_entries_])
   {
     for (auto &e : keys_and_values)
     {
@@ -260,6 +257,19 @@ public:
       {
         const auto &entry_value = entry.GetValue();
         value                   = std::string(entry_value.data(), entry_value.size());
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Returns whether an entry for `key` exists
+  bool HasKey(nostd::string_view key) const noexcept
+  {
+    for (size_t i = 0; i < num_entries_; i++)
+    {
+      if ((entries_.get())[i].GetKey() == key)
+      {
         return true;
       }
     }

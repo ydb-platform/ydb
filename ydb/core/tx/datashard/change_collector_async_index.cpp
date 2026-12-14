@@ -3,6 +3,7 @@
 #include "datashard_user_db.h"
 
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
+#include <ydb/library/aclib/user_context.h>
 
 namespace NKikimr {
 namespace NDataShard {
@@ -68,9 +69,11 @@ bool TAsyncIndexChangeCollector::NeedToReadKeys() const {
 }
 
 bool TAsyncIndexChangeCollector::Collect(const TTableId& tableId, ERowOp rop,
-        TArrayRef<const TRawTypeValue> key, TArrayRef<const TUpdateOp> updates)
+        TArrayRef<const TRawTypeValue> key, TArrayRef<const TUpdateOp> updates,
+        TIntrusivePtr<NACLib::TUserContext> userCtx)
 {
     Y_ENSURE(Self->IsUserTable(tableId), "Unknown table: " << tableId);
+    Y_UNUSED(userCtx);
 
     auto userTable = Self->GetUserTables().at(tableId.PathId.LocalPathId);
     Y_ENSURE(key.size() == userTable->KeyColumnIds.size(), "Count doesn't match"
@@ -127,7 +130,10 @@ bool TAsyncIndexChangeCollector::Collect(const TTableId& tableId, ERowOp rop,
                 }
             }
 
-            if (needDeletion) {
+            // An oversized intermediate key was never sent to the index. Sending
+            // its deletion would fail the key size check on the receiving shard.
+            if (needDeletion && (KeySizePolicy == EAsyncIndexKeySizePolicy::Reject
+                    || GetKeySize() <= NLimits::MaxWriteKeySize)) {
                 Persist(tableId, pathId, ERowOp::Erase, KeyVals, {});
             }
 
@@ -164,12 +170,26 @@ bool TAsyncIndexChangeCollector::Collect(const TTableId& tableId, ERowOp rop,
                 }
             }
 
-            ui64 sizeOfKey = 0;
-            for (auto x : KeyVals) {
-                sizeOfKey += x.Value.Size();
-            }
-
-            if (sizeOfKey > NLimits::MaxWriteKeySize) {
+            if (GetKeySize() > NLimits::MaxWriteKeySize) {
+                if (KeySizePolicy == EAsyncIndexKeySizePolicy::SkipOversizedIntermediateKeys
+                        && rop == ERowOp::Upsert && generateDeletions) {
+                    // Replaying a partial update over a newer snapshot can mix
+                    // index columns from different source versions. Keep applying
+                    // base changes, but omit this key until it becomes valid.
+                    ui64 explicitKeySize = 0;
+                    bool hasInheritedColumn = false;
+                    for (const auto& value : KeyVals) {
+                        if (userTable->Columns.at(value.Tag).IsKey || updatedTagToPos.contains(value.Tag)) {
+                            explicitKeySize += value.Value.Size();
+                        } else {
+                            hasInheritedColumn = true;
+                        }
+                    }
+                    if (hasInheritedColumn && explicitKeySize <= NLimits::MaxWriteKeySize) {
+                        Clear();
+                        return;
+                    }
+                }
                 throw TKeySizeConstraintException();
             }
 
@@ -199,6 +219,14 @@ bool TAsyncIndexChangeCollector::Collect(const TTableId& tableId, ERowOp rop,
     });
 
     return true;
+}
+
+ui64 TAsyncIndexChangeCollector::GetKeySize() const {
+    ui64 size = 0;
+    for (const auto& value : KeyVals) {
+        size += value.Value.Size();
+    }
+    return size;
 }
 
 auto TAsyncIndexChangeCollector::CacheTags(const TTableId& tableId) const {
@@ -266,8 +294,9 @@ void TAsyncIndexChangeCollector::Persist(const TTableId& tableId, const TPathId&
         TArrayRef<const TRawTypeValue> key, TArrayRef<const TTag> keyTags, TArrayRef<const TUpdateOp> updates)
 {
     NKikimrChangeExchange::TDataChange body;
-    Serialize(body, rop, key, keyTags, updates);
-    Sink.AddChange(tableId, pathId, TChangeRecord::EKind::AsyncIndex, body);
+    SerializeUpdates(body, rop, key, keyTags, updates);
+    Sink.AddChange(tableId, pathId, TChangeRecord::EKind::AsyncIndex, body,
+        NACLib::TUserContextBuilder().WithUserSID(BUILTIN_ACL_CDC_WITHOUT_USER_SID).Build());
 }
 
 void TAsyncIndexChangeCollector::Clear() {

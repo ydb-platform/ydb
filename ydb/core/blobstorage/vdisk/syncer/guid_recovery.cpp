@@ -6,6 +6,8 @@
 
 #include <ydb/library/actors/core/interconnect.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT BS_SYNCER
+
 using namespace NKikimrServices;
 using namespace NKikimr::NSync;
 
@@ -361,16 +363,24 @@ namespace NKikimr {
                 return counter;
             }
 
-            bool GotQuorum() const {
-                return QuorumTracker.HasQuorum();
+            void RestartSurvey(const TBlobStorageGroupInfo& info) {
+                Top = info.PickTopology();
+                QuorumTracker.ResetTopology(info);
+                for (auto& peer : Neighbors) {
+                    peer.Get() = {};
+                }
+            }
+
+            bool GotQuorum(const TBlobStorageGroupInfo& info) const {
+                return QuorumTracker.HasQuorum(info);
             }
 
 
             // calculates final decision
-            TDecision ReachAVerdict() const {
-                Y_VERIFY_S(QuorumTracker.HasQuorum(), VDiskLogPrefix);
+            TDecision ReachAVerdict(const TBlobStorageGroupInfo& info) const {
+                Y_VERIFY_S(QuorumTracker.HasQuorum(info), VDiskLogPrefix);
 
-                TVDiskQuorumDecision quorumDecision = VDiskQuorumDecision();
+                TVDiskQuorumDecision quorumDecision = VDiskQuorumDecision(info);
                 if (quorumDecision.IsInconsistent) {
                     return TDecision::Inconsistency(quorumDecision.Explanation);
                 }
@@ -387,13 +397,13 @@ namespace NKikimr {
         private:
             const TString VDiskLogPrefix;
             const TVDiskIdShort Self;
-            const std::shared_ptr<TBlobStorageGroupInfo::TTopology> Top;
+            std::shared_ptr<TBlobStorageGroupInfo::TTopology> Top;
             const TLocalSyncerState LocallyRecoveredState;
             NSync::TVDiskNeighbors<TNeighborVDiskState> Neighbors;
             NSync::TQuorumTracker QuorumTracker;
             TSublog<> Sublog;
 
-            TVDiskQuorumDecision VDiskQuorumDecision() const {
+            TVDiskQuorumDecision VDiskQuorumDecision(const TBlobStorageGroupInfo& info) const {
                 // analyze obtained results
                 // via finalQuorum we calculate if we got quorum of fail domains of Final State
                 TQuorumTracker finalQuorum(Self, Top, true); // include my faildomain
@@ -434,7 +444,7 @@ namespace NKikimr {
                     }
                     Y_VERIFY_S(size == 1, VDiskLogPrefix);
                     const TVDiskEternalGuid guid = finalGuidMap.begin()->first;
-                    if (finalQuorum.HasQuorum()) {
+                    if (finalQuorum.HasQuorum(info)) {
                         return TVDiskQuorumDecision::Final(guid);
                     } else {
                         auto step = EFirstRunStep::ACTION_WriteFinalToQuorum;
@@ -643,8 +653,7 @@ namespace NKikimr {
             // Ask Guid from other VDisks
             ////////////////////////////////////////////////////////////////////////
             void Bootstrap(const TActorContext &ctx) {
-                LOG_INFO(ctx, BS_SYNCER,
-                         VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidRecoveryActor: START"));
+                YDB_LOG_INFO_CTX(ctx, VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidRecoveryActor: START"));
                 SUBLOGLINE(NotifyId, ctx, { stream << "GuidRecovery: START"; });
 
                 // run Obtain VDisk Guid proxy for every VDisk in the group
@@ -666,6 +675,13 @@ namespace NKikimr {
                                             const TActorContext &ctx) {
                 // save new Group Info
                 GInfo = ev->Get()->NewInfo;
+
+                if (GInfo->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
+                    DecisionMaker.AbandomOngoingRequests(ctx);
+                    DecisionMaker.RestartSurvey(*GInfo);
+                    Bootstrap(ctx);
+                    return;
+                }
 
                 // reconfigure every proxy that hasn't returned a value yet
                 const TString& logPrefix = VCtx->VDiskLogPrefix;
@@ -698,20 +714,22 @@ namespace NKikimr {
                 SUBLOGLINE(NotifyId, ctx, {
                     stream << "GuidRecovery: ObtainedFromPeer: " << msg->ToString();
                 });
+                if (GInfo->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
+                        && msg->VDiskId.GroupGeneration != GInfo->GroupGeneration) {
+                    return;
+                }
                 DecisionMaker.SetResponse(msg->VDiskId, msg->Guid, msg->State);
-                if (DecisionMaker.GotQuorum()) {
+                if (DecisionMaker.GotQuorum(*GInfo)) {
                     // kill actors that didn't respond
                     DecisionMaker.AbandomOngoingRequests(ctx);
                     // reach a verdict and save it
-                    Decision = std::make_unique<TDecision>(DecisionMaker.ReachAVerdict());
+                    Decision = std::make_unique<TDecision>(DecisionMaker.ReachAVerdict(*GInfo));
 
                     // log result of guid recovery
                     auto pri = NActors::NLog::PRI_INFO;
                     if (Decision->BadDecision())
                         pri = NActors::NLog::PRI_ERROR;
-                    LOG_LOG(ctx, pri, BS_SYNCER,
-                            VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidRecoveryActor: DECISION: %s",
-                                  Decision->ToString().data()));
+                    YDB_LOG_CTX(ctx, pri, VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidRecoveryActor: DECISION: %s", Decision->ToString().data()));
                     SUBLOGLINE(NotifyId, ctx, {
                         stream << "GuidRecovery: DECISION: " << Decision->ToString();
                     });
@@ -763,8 +781,7 @@ namespace NKikimr {
                 auto pri = NActors::NLog::PRI_INFO;
                 if (outcome.BadDecision())
                     pri = NActors::NLog::PRI_ERROR;
-                LOG_LOG(ctx, pri, BS_SYNCER,
-                        VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidRecoveryActor: FINISH: %s", outcome.ToString().data()));
+                YDB_LOG_CTX(ctx, pri, VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidRecoveryActor: FINISH: %s", outcome.ToString().data()));
                 SUBLOGLINE(NotifyId, ctx, {
                     stream << "GuidRecovery: FINISH: " << outcome.ToString();
                 });
@@ -779,15 +796,17 @@ namespace NKikimr {
             void FirstRunPhase(const TActorContext &ctx, EFirstRunStep f) {
                 if (ReadOnly) {
                     const TString explanation = "unable to establish new GUID while in read-only";
-                    LOG_WARN(ctx, BS_SYNCER,
-                        VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidRecoveryActor: %s", explanation.data()));
+                    YDB_LOG_WARN_CTX(ctx, VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidRecoveryActor: %s", explanation.data()));
                     *Decision = TDecision::Inconsistency(explanation);
                     Finish(ctx, *Decision);
                     return;
                 }
                 auto guid = Decision->GetGuid();
+                // Publishing an existing GUID must not mark lost data recovered or reset DbBirthLsn.
+                const auto mode = Decision->GetDecision() == EDecision::FirstRun
+                    ? EFirstRunMode::Initialize : EFirstRunMode::PublishOnly;
                 Become(&TThis::WaitForFirstRunStateFunc);
-                FirstRunActorId = ctx.Register(CreateVDiskGuidFirstRunActor(VCtx, GInfo, CommitterId, ctx.SelfID, f, guid));
+                FirstRunActorId = ctx.Register(CreateVDiskGuidFirstRunActor(VCtx, GInfo, CommitterId, ctx.SelfID, mode, f, guid));
                 Phase = PhaseFirstRun;
             }
 

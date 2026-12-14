@@ -1,11 +1,13 @@
 #include "yql_yt_op_tracker.h"
 
 #include <yql/essentials/providers/common/provider/yql_provider_names.h>
+#include <yql/essentials/utils/log/log.h>
 
 #include <yt/cpp/mapreduce/interface/operation.h>
 #include <yt/cpp/mapreduce/interface/job_statistics.h>
 
 #include <util/datetime/base.h>
+#include <util/string/builder.h>
 #include <util/system/guard.h>
 #include <util/system/yassert.h>
 
@@ -63,6 +65,104 @@ const static TStringBuf CUSTOM_STATISTICS[] = {
     "Udf_AppliesCount",
 };
 
+THashMap<TString, i64> GetProgressDataStatistics(
+    const NYT::TJobStatistics& operationStatistic,
+    const NYT::TOperationAttributes& attributes,
+    bool final)
+{
+    if (!attributes.Type) {
+        return {};
+    }
+    using NYT::ETaskName;
+    using NYT::EOperationType;
+    TVector<NYT::TTaskName> inputTasks;
+    TVector<NYT::TTaskName> outputTasks;
+    switch (*attributes.Type) {
+        case EOperationType::Map:
+            inputTasks = outputTasks = {ETaskName::Map, ETaskName::OrderedMap};
+            break;
+        case EOperationType::Reduce:
+        case EOperationType::JoinReduce:
+            inputTasks = outputTasks = {ETaskName::SortedReduce, ETaskName::JoinReduce};
+            break;
+        case EOperationType::Merge:
+            inputTasks = outputTasks = {ETaskName::SortedMerge, ETaskName::OrderedMerge, ETaskName::UnorderedMerge};
+            break;
+        case EOperationType::MapReduce:
+            inputTasks = {ETaskName::PartitionMap0, ETaskName::Partition0};
+            outputTasks = {ETaskName::PartitionReduce, ETaskName::SortedReduce};
+            break;
+        case EOperationType::Sort: {
+            inputTasks = {ETaskName::Partition0, ETaskName::SimpleSort};
+            outputTasks = {ETaskName::FinalSort, ETaskName::SortedMerge, ETaskName::UnorderedMerge};
+            // Simple sort can either write the result or feed sorted_merge. Its
+            // job statistics alone cannot distinguish these plans while running.
+            if (final) {
+                bool hasSortedMerge = false;
+                const auto mergeStatistics = operationStatistic.TaskName({ETaskName::SortedMerge});
+                for (const auto& name : mergeStatistics.GetStatisticsNames()) {
+                    if (mergeStatistics.GetStatistics(name).Count()) {
+                        hasSortedMerge = true;
+                        break;
+                    }
+                }
+                if (!hasSortedMerge) {
+                    outputTasks.emplace_back(ETaskName::SimpleSort);
+                }
+            }
+            break;
+        }
+        default:
+            return {};
+    }
+
+    const auto inputStatistics = operationStatistic.TaskName(std::move(inputTasks));
+    const auto outputStatistics = operationStatistic.TaskName(std::move(outputTasks));
+    const auto mapperStatistics = operationStatistic.TaskName({ETaskName::PartitionMap0});
+
+    THashMap<TString, i64> counters;
+    if (inputStatistics.HasStatistics("data/input/uncompressed_data_size")) {
+        if (auto sum = inputStatistics.GetStatistics("data/input/uncompressed_data_size").Sum()) {
+            counters["input_bytes"] = *sum;
+        }
+    }
+    if (inputStatistics.HasStatistics("data/input/row_count")) {
+        if (auto sum = inputStatistics.GetStatistics("data/input/row_count").Sum()) {
+            counters["input_rows"] = *sum;
+        }
+    }
+
+    if (!attributes.BriefSpec || !attributes.BriefSpec->HasKey("output_table_paths")) {
+        return counters;
+    }
+    // Brief spec truncates the list, but preserves its full size in @count.
+    const auto& outputTableAttributes = (*attributes.BriefSpec)["output_table_paths"].GetAttributes();
+    if (!outputTableAttributes.HasKey("count")) {
+        return counters;
+    }
+    const auto outputCount = outputTableAttributes["count"].AsInt64();
+    const auto addOutputStatistics = [&] (i64 outputIndex, TStringBuf metric, TStringBuf counter) {
+        const TString name = TStringBuilder() << "data/output/" << outputIndex << "/" << metric;
+        if (!operationStatistic.HasStatistics(name)) {
+            return;
+        }
+        if (auto sum = outputStatistics.GetStatistics(name).Sum()) {
+            counters[TString(counter)] += *sum;
+        }
+
+        if (*attributes.Type == EOperationType::MapReduce && outputIndex > 0) {
+            if (auto sum = mapperStatistics.GetStatistics(name).Sum()) {
+                counters[TString(counter)] += *sum;
+            }
+        }
+    };
+    for (i64 outputIndex = 0; outputIndex < outputCount; ++outputIndex) {
+        addOutputStatistics(outputIndex, "uncompressed_data_size", "output_bytes");
+        addOutputStatistics(outputIndex, "row_count", "output_rows");
+    }
+    return counters;
+}
+
 TOperationTracker::TOperationTracker()
     : Thread_(TThread::TParams{Tracker, (void*)this}.SetName("yt_op_tracker"))
 {
@@ -77,12 +177,15 @@ TOperationTracker::~TOperationTracker() {
 void TOperationTracker::Stop() {
     if (Running_) {
         Running_ = false;
+        StopEvent_.Signal();
         Thread_.Join();
     }
 }
 
 TFuture<void> TOperationTracker::MakeOperationWaiter(const NYT::IOperationPtr& operation, TMaybe<ui32> publicId,
-    const TString& ytServer, const TString& ytClusterName, const TOperationProgressWriter& progressWriter, const TStatWriter& statWriter)
+    const TString& ytServer, const TString& ytClusterName, const TOperationProgressWriter& progressWriter,
+    const TStatWriter& statWriter, std::function<void(NYT::TOperationId)> onOperationStarted,
+    bool isExternalProgress, bool enableProgressDataStatistics)
 {
     auto future = operation->GetStartedFuture().Apply([operation](const auto& f) {
         f.GetValue();
@@ -91,13 +194,24 @@ TFuture<void> TOperationTracker::MakeOperationWaiter(const NYT::IOperationPtr& o
     if (!publicId) {
         return future;
     }
+    YQL_CLOG(INFO, ProviderYt) << "Tracking progress for publicId=" << *publicId;
+
 
     TOperationProgress progress(TString(YtProviderName), *publicId,
         TOperationProgress::EState::InProgress);
 
     std::shared_ptr<TString> lastRetriableErrorStatus = std::make_shared<TString>();
 
-    auto checker = [future, operation, ytServer, progress, progressWriter, ytClusterName, jobStatisticsUpdateTimer = TInstant::Now(), lastRetriableErrorStatus] () mutable {
+    operation->GetStartedFuture().Subscribe([operation, onOperationStarted](const TFuture<void> &){
+        auto id = operation->GetId();
+        onOperationStarted(id);
+    });
+
+    auto checker = [
+        future, operation, ytServer, progress, progressWriter, ytClusterName, enableProgressDataStatistics,
+        jobStatisticsUpdateTimer = TInstant::Now(), lastRetriableErrorStatus, isExternalProgress,
+        cachedDataStatistics = THashMap<TString, i64>{}
+    ] () mutable {
         bool done = future.Wait(TDuration::Zero());
 
         if (!done) {
@@ -105,18 +219,27 @@ TFuture<void> TOperationTracker::MakeOperationWaiter(const NYT::IOperationPtr& o
             bool writeProgress = true;
             progress.Alerts.clear();
             if (operation->IsStarted()) {
-                if (!progress.RemoteId) {
-                    progress.RemoteId = ytServer + "/" + GetGuidAsString(operation->GetId());
+                if (isExternalProgress) {
+                    if (!progress.WaitingRemoteId) {
+                        progress.WaitingRemoteId = ytServer + "/" + GetGuidAsString(operation->GetId());
+                    }
+                } else {
+                    if (!progress.RemoteId) {
+                        progress.RemoteId = ytServer + "/" + GetGuidAsString(operation->GetId());
+                    }
                 }
 
-                auto attributes = operation->GetAttributes(
-                                                NYT::TGetOperationOptions()
-                                                    .AttributeFilter(
-                                                        NYT::TOperationAttributeFilter()
-                                                            .Add(NYT::EOperationAttribute::Alerts)
-                                                            .Add(NYT::EOperationAttribute::State)
-                                                            .Add(NYT::EOperationAttribute::BriefProgress)
-                                            ));
+                const bool updateJobStatistics = TInstant::Now() - jobStatisticsUpdateTimer >= TDuration::Minutes(1);
+                auto attributeFilter = NYT::TOperationAttributeFilter()
+                    .Add(NYT::EOperationAttribute::Alerts)
+                    .Add(NYT::EOperationAttribute::State)
+                    .Add(NYT::EOperationAttribute::BriefProgress);
+                if (updateJobStatistics && enableProgressDataStatistics) {
+                    attributeFilter
+                        .Add(NYT::EOperationAttribute::Type)
+                        .Add(NYT::EOperationAttribute::BriefSpec);
+                }
+                auto attributes = operation->GetAttributes(NYT::TGetOperationOptions().AttributeFilter(attributeFilter));
 
                 if (auto alerts = attributes.Alerts) {
                     for (const auto& [alertType, ytError] : *alerts) {
@@ -130,25 +253,31 @@ TFuture<void> TOperationTracker::MakeOperationWaiter(const NYT::IOperationPtr& o
                     progress.Alerts.push_back(TOperationProgress::TAlert{"start_error", *lastRetriableErrorStatus});
                 }
 
-                if (TInstant::Now() - jobStatisticsUpdateTimer >= TDuration::Minutes(1)) {
+                if (updateJobStatistics) {
                     auto operationStatistic = operation->GetJobStatistics();
+                    if (enableProgressDataStatistics) {
+                        auto progressStatistic = operationStatistic.JobState({NYT::EJobState::Running, NYT::EJobState::Completed});
+                        cachedDataStatistics = GetProgressDataStatistics(progressStatistic, attributes, false);
+                    }
 
                     if (operationStatistic.HasStatistics("data/input/data_weight") && operationStatistic.HasStatistics("data/output/0/data_weight")) {
-                        auto inputSize = *operationStatistic.GetStatistics("data/input/data_weight").Sum();
-                        auto outputSize = 0;
-                        size_t i = 0;
-                        while (true) {
-                            TStringBuilder key;
-                            key << "data/output/" << i << "/data_weight";
-                            if (!operationStatistic.HasStatistics(key)) break;
-                            outputSize += *operationStatistic.GetStatistics(key).Sum();
-                            i++;
-                        }
+                        if (auto inputOperationStatisticSum = operationStatistic.GetStatistics("data/input/data_weight").Sum()) {
+                            auto inputSize = *inputOperationStatisticSum;
+                            auto outputSize = 0;
+                            size_t i = 0;
+                            while (true) {
+                                TStringBuilder key;
+                                key << "data/output/" << i << "/data_weight";
+                                if (!operationStatistic.HasStatistics(key)) break;
+                                outputSize += operationStatistic.GetStatistics(key).Sum().GetOrElse(0);
+                                i++;
+                            }
 
-                        if (inputSize != 0 && outputSize / inputSize >= 20) {
-                            progress.Alerts.push_back(
-                                TOperationProgress::TAlert{"data_explosion", TStringBuilder() << "Total output/input ratio: " << outputSize / inputSize << "x"}
-                            );
+                            if (inputSize != 0 && outputSize / inputSize >= 20) {
+                                progress.Alerts.push_back(
+                                    TOperationProgress::TAlert{"data_explosion", TStringBuilder() << "Total output/input ratio: " << outputSize / inputSize << "x"}
+                                );
+                            }
                         }
                     }
                     jobStatisticsUpdateTimer = TInstant::Now();
@@ -164,6 +293,9 @@ TFuture<void> TOperationTracker::MakeOperationWaiter(const NYT::IOperationPtr& o
                     progress.Counters->Failed = briefProgress->Failed;
                     progress.Counters->Lost = briefProgress->Lost;
                     progress.Counters->Pending = briefProgress->Pending;
+                    if (enableProgressDataStatistics) {
+                        progress.Counters->Custom = cachedDataStatistics;
+                    }
                     stage = "Running";
                 } else {
                     auto state = attributes.State;
@@ -188,7 +320,7 @@ TFuture<void> TOperationTracker::MakeOperationWaiter(const NYT::IOperationPtr& o
                 }
                 stage = status;
             }
-            if (!stage.empty() && stage != progress.Stage.first) {
+            if (!stage.empty() && stage != progress.Stage.first && !isExternalProgress) {
                 progress.Stage = TOperationProgress::TStage{stage, TInstant::Now()};
                 writeProgress = true;
             }
@@ -205,16 +337,21 @@ TFuture<void> TOperationTracker::MakeOperationWaiter(const NYT::IOperationPtr& o
     }
 
     // Make a final progress write
-    return future.Apply([operation, progress, progressWriter, statWriter, ytServer, ytClusterName, lastRetriableErrorStatus] (const TFuture<void>& f) mutable {
+    return future.Apply([
+        operation, progress, progressWriter, statWriter, ytServer, ytClusterName, lastRetriableErrorStatus,
+        enableProgressDataStatistics
+    ] (const TFuture<void>& f) mutable {
         f.GetValue();
 
-        auto attributes = operation->GetAttributes(
-                                NYT::TGetOperationOptions()
-                                    .AttributeFilter(
-                                        NYT::TOperationAttributeFilter()
-                                            .Add(NYT::EOperationAttribute::Alerts)
-                                            .Add(NYT::EOperationAttribute::BriefProgress)
-                            ));
+        auto attributeFilter = NYT::TOperationAttributeFilter()
+            .Add(NYT::EOperationAttribute::Alerts)
+            .Add(NYT::EOperationAttribute::BriefProgress);
+        if (enableProgressDataStatistics) {
+            attributeFilter
+                .Add(NYT::EOperationAttribute::Type)
+                .Add(NYT::EOperationAttribute::BriefSpec);
+        }
+        auto attributes = operation->GetAttributes(NYT::TGetOperationOptions().AttributeFilter(attributeFilter));
 
         if (auto alerts = attributes.Alerts) {
             for (const auto& [alertType, ytError] : *alerts) {
@@ -228,8 +365,8 @@ TFuture<void> TOperationTracker::MakeOperationWaiter(const NYT::IOperationPtr& o
             progress.Alerts.push_back(TOperationProgress::TAlert{"start_error", *lastRetriableErrorStatus});
         }
 
+        progress.Counters.ConstructInPlace();
         if (auto briefProgress = attributes.BriefProgress) {
-            progress.Counters.ConstructInPlace();
             progress.Counters->Completed = briefProgress->Completed;
             progress.Counters->Running = briefProgress->Running;
             progress.Counters->Total = briefProgress->Total;
@@ -239,6 +376,9 @@ TFuture<void> TOperationTracker::MakeOperationWaiter(const NYT::IOperationPtr& o
             progress.Counters->Pending = briefProgress->Pending;
         }
         auto operationStatistic = operation->GetJobStatistics();
+        if (enableProgressDataStatistics) {
+            progress.Counters->Custom = GetProgressDataStatistics(operationStatistic, attributes, true);
+        }
 
         TVector<TOperationStatistics::TEntry> statEntries;
         for (auto statName : YT_STATISTICS) {
@@ -283,6 +423,7 @@ void TOperationTracker::Tracker() {
                     activeOps.push_back(op);
                 }
             } catch (...) {
+                YQL_CLOG(ERROR, ProviderYt) << "Operation tracker failed: " << CurrentExceptionMessage();
             }
             if (!Running_) {
                 break;
@@ -295,7 +436,7 @@ void TOperationTracker::Tracker() {
             RunningOperations_.insert(RunningOperations_.end(), activeOps.begin(), activeOps.end());
         }
 
-        Sleep(TDuration::Seconds(1));
+        StopEvent_.WaitT(TDuration::Seconds(1));
     }
 }
 

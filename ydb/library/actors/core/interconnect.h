@@ -7,7 +7,13 @@
 #include <util/string/cast.h>
 #include <util/string/builder.h>
 
+#include <memory>
+
 namespace NActors {
+    // Defined in ydb/library/actors/interconnect/interconnect_direct_session.h; forward declared here to
+    // avoid a dependency from actors/core onto actors/interconnect. Only referenced through shared_ptr.
+    class IDirectSession;
+
     class TNodeLocation {
     public:
         struct TKeys {
@@ -17,6 +23,8 @@ namespace NActors {
                 Module = 20,
                 Rack = 30,
                 Unit = 40,
+                // value 50 is used for PDisk domain mapping
+                // DiskScope = 50,
             };
         };
 
@@ -101,6 +109,17 @@ namespace NActors {
                 : std::nullopt;
         }
 
+        // The data_center item alone (unlike GetDataCenterId(), which also includes the bridge pile name); unset
+        // when it is missing or empty. A legacy-only location yields the label packed into DataCenterNum, the same
+        // one GetDataCenterId() reports for it.
+        std::optional<TString> GetDataCenter() const {
+            auto comp = [](const auto& p, TKeys::E value) { return p.first < value; };
+            const auto it = std::lower_bound(Items.begin(), Items.end(), TKeys::DataCenter, comp);
+            return it != Items.end() && it->first == TKeys::DataCenter && it->second
+                ? std::make_optional(it->second)
+                : std::nullopt;
+        }
+
         bool HasKey(TKeys::E key) const {
             auto comp = [](const auto& p, TKeys::E value) { return p.first < value; };
             const auto it = std::lower_bound(Items.begin(), Items.end(), key, comp);
@@ -179,7 +198,15 @@ namespace NActors {
                 : NodeId(node)
             {
             }
+            TEvNodeConnected(ui32 node, std::shared_ptr<IDirectSession> directSession) noexcept
+                : NodeId(node)
+                , DirectSession(std::move(directSession))
+            {
+            }
             const ui32 NodeId;
+            // Set only for TInterconnectSessionTCPv2 sessions; carries a thread-safe direct send/receive
+            // interface that bypasses the actor system. Null for classic (v1) sessions.
+            std::shared_ptr<IDirectSession> DirectSession;
         };
 
         struct TEvNodeDisconnected: public TEventLocal<TEvNodeDisconnected, EvNodeDisconnected> {
@@ -195,11 +222,13 @@ namespace NActors {
 
         struct TEvListNodes: public TEventLocal<TEvListNodes, EvListNodes> {
             const bool SubscribeToStaticNodeChanges = false;
+            const bool OnlyAliveDynamicNodes = true;
 
             TEvListNodes() = default;
 
-            TEvListNodes(bool subscribeToStaticNodeChanges)
+            TEvListNodes(bool subscribeToStaticNodeChanges, bool onlyAliveDynamicNodes = true)
                 : SubscribeToStaticNodeChanges(subscribeToStaticNodeChanges)
+                , OnlyAliveDynamicNodes(onlyAliveDynamicNodes)
             {}
         };
 

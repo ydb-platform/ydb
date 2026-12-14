@@ -2,11 +2,12 @@ UNITTEST_FOR(ydb/core/blobstorage/groupinfo)
 
 FORK_SUBTESTS()
 
-IF (WITH_VALGRIND)
-    SIZE(LARGE)
-    TAG(ya:fat)
+IF (SANITIZER_TYPE)
+    SIZE(MEDIUM)
+    REQUIREMENTS(cpu:4)
 ELSE()
     SIZE(MEDIUM)
+    REQUIREMENTS(cpu:4)
 ENDIF()
 
 PEERDIR(
@@ -20,7 +21,10 @@ PEERDIR(
 
 SRCS(
     blobstorage_groupinfo_iter_ut.cpp
+    blobstorage_groupinfo_mirror3dc_state_ut.cpp
+    blobstorage_groupinfo_mirror3dc_write_quorum_ut.cpp
     blobstorage_groupinfo_ut.cpp
+    blobstorage_groupinfo_widelayout_ut.cpp
 )
 
 IF (BUILD_TYPE != "DEBUG")

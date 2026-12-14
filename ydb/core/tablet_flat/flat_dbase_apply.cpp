@@ -1,8 +1,13 @@
 #include "flat_dbase_apply.h"
+#include "flat_tier_predicate.h"
 #include "util_fmt_abort.h"
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 
 #include <ydb/core/base/localdb.h>
+#include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
+
+#include <contrib/libs/zstd/include/zstd.h>
 
 namespace NKikimr {
 namespace NTable {
@@ -24,6 +29,127 @@ namespace {
     private:
         bool Value = false;
     };
+
+    // No default case: the compiler warns (-Wswitch) about a new enum value until it is listed
+
+    bool IsValid(NPage::ECodec codec) {
+        switch (codec) {
+            case NPage::ECodec::Plain:
+            case NPage::ECodec::LZ4:
+            case NPage::ECodec::ZSTD:
+                return true;
+        }
+        return false;
+    }
+
+    bool IsValid(NPage::ECache cache) {
+        switch (cache) {
+            case NPage::ECache::None:
+            case NPage::ECache::Once:
+            case NPage::ECache::Ever:
+                return true;
+        }
+        return false;
+    }
+
+    bool IsValid(NPage::ECacheMode cacheMode) {
+        switch (cacheMode) {
+            case NPage::ECacheMode::Regular:
+            case NPage::ECacheMode::TryKeepInMemory:
+                return true;
+        }
+        return false;
+    }
+
+    // Page settings of a family or a tier are checked before narrowing a proto value to the enum,
+    // so that an out of range value is not truncated to a valid one
+    template <typename TEnum>
+    TEnum PageSettingFromProto(ui32 value, TStringBuf error) {
+        const TEnum result = static_cast<TEnum>(value);
+        Y_ENSURE(static_cast<ui32>(result) == value && IsValid(result), error << " " << value);
+        return result;
+    }
+
+    NPage::ECodec CodecFromProto(ui32 value) {
+        return PageSettingFromProto<NPage::ECodec>(value, "Invalid page encoding code value");
+    }
+
+    NPage::ECache CacheFromProto(ui32 value) {
+        return PageSettingFromProto<NPage::ECache>(value, "Invalid pages cache policy value");
+    }
+
+    NPage::ECacheMode CacheModeFromProto(ui32 value) {
+        return PageSettingFromProto<NPage::ECacheMode>(value, "Invalid cache mode value");
+    }
+
+    void ValidateTieringGenerations(const TTieringPolicy& tieringPolicy, const TCompactionPolicy& compactionPolicy) {
+        THashSet<ui32> tiers;
+        for (const ui32 tier : compactionPolicy.GetTierIds()) {
+            tiers.insert(tier);
+        }
+        for (const auto& rule : tieringPolicy.Rules) {
+            Y_ENSURE(tiers.contains(rule.TierId),
+                "Tiering policy refers to tier " << rule.TierId << " that has no compaction generation");
+        }
+    }
+
+    /**
+     * Checks the dropped families and the tiering policy of a SetTable record
+     * against the resulting families, policy and existing compaction generations,
+     * so that an invalid record is rejected before it changes anything.
+     * Returns the policy set by the record, if any.
+     */
+    std::optional<TTieringPolicy> ValidateTiering(const TScheme::TTableInfo& tableInfo, const TAlterRecord& delta) {
+        // TAlter writes every change as a separate record, so a record never both sets and resets the policy
+        Y_ENSURE(!delta.HasTieringPolicy() || !delta.GetResetTieringPolicy(),
+            "Tiering policy is both set and reset in one record");
+
+        // Tiers of the policy are families of the table
+        THashSet<ui32> families;
+        for (const auto& it : tableInfo.Families) {
+            families.insert(it.first);
+        }
+
+        for (const ui32 family : delta.GetDropFamilies()) {
+            Y_ENSURE(family != TColumn::LeaderFamily, "Cannot drop the leader family");
+            for (const auto& [id, column] : tableInfo.Columns) {
+                Y_ENSURE(column.Family != family, "Cannot drop family " << family << " of column " << id);
+            }
+            families.erase(family);
+        }
+
+        std::optional<TTieringPolicy> newPolicy;
+        if (delta.HasTieringPolicy()) {
+            newPolicy = TieringPolicyFromProto(delta.GetTieringPolicy());
+            TTierPredicate::Validate(*newPolicy);
+
+            const auto* column = tableInfo.Columns.FindPtr(newPolicy->ColumnTag);
+            Y_ENSURE(column, "Tiering column " << newPolicy->ColumnTag << " does not exist");
+            TTierPredicate::ValidateColumn(*newPolicy, column->PType);
+
+            // Rules never target the default tier (checked by TTierPredicate::Validate)
+            for (const auto& rule : newPolicy->Rules) {
+                Y_ENSURE(families.contains(rule.TierId),
+                    "Tiering policy refers to tier " << rule.TierId << " that is not a family of the table");
+            }
+            ValidateTieringGenerations(*newPolicy, *tableInfo.CompactionPolicy);
+        } else if (tableInfo.TieringPolicy && !delta.GetResetTieringPolicy()) {
+            for (const auto& rule : tableInfo.TieringPolicy->Rules) {
+                Y_ENSURE(families.contains(rule.TierId),
+                    "Cannot drop family " << rule.TierId << " used by the tiering policy as a tier");
+            }
+            ValidateTieringGenerations(*tableInfo.TieringPolicy, *tableInfo.CompactionPolicy);
+        }
+
+        for (const ui32 family : delta.GetDropFamilies()) {
+            for (size_t index = 0; index < tableInfo.CompactionPolicy->Generations.size(); ++index) {
+                Y_ENSURE(tableInfo.CompactionPolicy->Generations[index].TierId.value_or(0) != family,
+                    "Cannot drop family " << family << " used by compaction generation " << index + 1);
+            }
+        }
+
+        return newPolicy;
+    }
 }
 
 TSchemeModifier::TSchemeModifier(TScheme &scheme, TSchemeRollbackState *rollbackState)
@@ -47,7 +173,8 @@ bool TSchemeModifier::Apply(const TAlterRecord &delta)
         TCell null;
 
         if (delta.HasDefault()) {
-            auto raw = delta.GetDefault();
+            // the cell points into the proto's string; a copy would die at the end of this block
+            const auto& raw = delta.GetDefault();
 
             null = TCell(raw.data(), raw.size());
         }
@@ -60,22 +187,20 @@ bool TSchemeModifier::Apply(const TAlterRecord &delta)
             typeInfoProto = NKikimr::NScheme::DefaultDecimalProto();
         }
         changes |= AddColumnWithTypeInfo(table, delta.GetColumnName(), delta.GetColumnId(),
-            delta.GetColumnType(), typeInfoProto, delta.GetNotNull(), delta.GetIsSensitive(), null);
+            delta.GetColumnType(), typeInfoProto, delta.GetNotNull(), delta.GetIsSensitive(), null, delta.GetSetNotNullInProgress());
     } else if (action == TAlterRecord::DropColumn) {
         changes |= DropColumn(table, delta.GetColumnId());
     } else if (action == TAlterRecord::AddColumnToKey) {
         changes |= AddColumnToKey(table, delta.GetColumnId());
     } else if (action == TAlterRecord::AddFamily) {
         auto &tableInfo = *Table(table);
-        if (!tableInfo.Families.contains(delta.GetFamilyId())) {
+        auto it = tableInfo.Families.find(delta.GetFamilyId());
+        if (it == tableInfo.Families.end()) {
             PreserveTable(table);
+            it = tableInfo.Families.try_emplace(delta.GetFamilyId(), delta.GetIsNamedTier()).first;
             changes |= true;
         }
-        auto &family = tableInfo.Families[delta.GetFamilyId()];
-
-        const ui32 room = delta.GetRoomId();
-
-        changes |= ChangeTableSetting(table, family.Room, room);
+        changes |= ChangeTableSetting(table, it->second.Room, delta.GetRoomId());
 
     } else if (action == TAlterRecord::SetFamily) {
         auto &tableInfo = *Table(table);
@@ -85,33 +210,53 @@ bool TSchemeModifier::Apply(const TAlterRecord &delta)
         }
         auto &family = tableInfo.Families[delta.GetFamilyId()];
 
-        auto codec = delta.HasCodec() ? ECodec(delta.GetCodec()) :family.Codec;
-
-        Y_ENSURE(ui32(codec) <= 1, "Invalid page encoding code value");
+        auto codec = delta.HasCodec() ? CodecFromProto(delta.GetCodec()) : family.Codec;
+        ui32 codecLevel = family.CodecLevel;
+        if (delta.HasCodecLevel()) {
+            codecLevel = delta.GetCodecLevel();
+        } else if (delta.HasCodec()) {
+            codecLevel = 1;
+        }
+        Y_ENSURE(codecLevel <= static_cast<ui32>(ZSTD_maxCLevel()), "Invalid page compression level " << codecLevel);
+        Y_ENSURE(codec == NPage::ECodec::ZSTD || codecLevel == 1,
+            "Compression level is only supported for ZSTD");
 
         // FIXME: for now these changes will affect old parts on boot only (see RequestInMemPagesForPartStore)
         bool ever = delta.HasInMemory() && delta.GetInMemory();
         auto cache = ever ? ECache::Ever : family.Cache;
 
-        cache = delta.HasCache() ? ECache(delta.GetCache()) : cache;
+        cache = delta.HasCache() ? CacheFromProto(delta.GetCache()) : cache;
+        if (cache == ECache::Ever && delta.GetFamilyId() != 0) {
+            for (const auto& generation : tableInfo.CompactionPolicy->Generations) {
+                Y_ENSURE(generation.TierId.value_or(0) != delta.GetFamilyId(),
+                    "Legacy in-memory cache is not supported for non-default tier " << delta.GetFamilyId());
+            }
+        }
         ui32 small = delta.HasSmall() ? delta.GetSmall() : family.Small;
         ui32 large = delta.HasLarge() ? delta.GetLarge() : family.Large;
 
-        auto cacheMode = delta.HasCacheMode() ? ECacheMode(delta.GetCacheMode()) : family.CacheMode;
-        Y_ENSURE(ui32(cacheMode) <= 1, "Invalid cache mode value");
+        auto cacheMode = delta.HasCacheMode() ? CacheModeFromProto(delta.GetCacheMode()) : family.CacheMode;
         if (family.CacheMode != cacheMode) {
             ChangeTableSetting(table, tableInfo.PendingCacheModeChange, true);
         }
 
-        Y_ENSURE(ui32(cache) <= 2, "Invalid pages cache policy value");
         if (family.Cache != cache && cache == ECache::Ever) {
             ChangeTableSetting(table, tableInfo.PendingCacheEnable, true);
         }
         changes |= ChangeTableSetting(table, family.Cache, cache);
         changes |= ChangeTableSetting(table, family.Codec, codec);
+        changes |= ChangeTableSetting(table, family.CodecLevel, codecLevel);
         changes |= ChangeTableSetting(table, family.Small, small);
         changes |= ChangeTableSetting(table, family.Large, large);
         changes |= ChangeTableSetting(table, family.CacheMode, cacheMode);
+        if (family.IsNamedTier) {
+            if (delta.HasKeyIndexInDescriptor()) {
+                changes |= ChangeTableSetting(table, family.KeyIndexInDescriptor, delta.GetKeyIndexInDescriptor());
+            }
+            if (delta.HasGroupIndexesInDescriptor()) {
+                changes |= ChangeTableSetting(table, family.GroupIndexesInDescriptor, delta.GetGroupIndexesInDescriptor());
+            }
+        }
     } else if (action == TAlterRecord::AddColumnToFamily) {
         changes |= AddColumnToFamily(table, delta.GetColumnId(), delta.GetFamilyId());
     } else if (action == TAlterRecord::SetRoom) {
@@ -147,9 +292,47 @@ bool TSchemeModifier::Apply(const TAlterRecord &delta)
     } else if (action == TAlterRecord::SetTable) {
         auto &tableInfo = *Table(table);
 
+        // The policy set by the record, if any
+        const std::optional<TTieringPolicy> tieringPolicy = ValidateTiering(tableInfo, delta);
+
         if (delta.HasByKeyFilter()) {
-            bool enabled = delta.GetByKeyFilter();
-            changes |= ChangeTableSetting(table, tableInfo.ByKeyFilter, enabled);
+            // Legacy: convert ByKeyFilter bool to a prefix entry for full key
+            using TPrefix = TScheme::TTableInfo::TByKeyFilterPrefix;
+            ui32 keyCount = tableInfo.KeyColumns.size();
+            auto prefixes = tableInfo.ByKeyFilterPrefixes;
+            if (delta.GetByKeyFilter()) {
+                auto it = std::lower_bound(prefixes.begin(), prefixes.end(), TPrefix{keyCount, 0});
+                if (it == prefixes.end() || it->PrefixLength != keyCount) {
+                    prefixes.insert(it, TPrefix{keyCount, DefaultBloomFilterFpp});
+                }
+            } else {
+                auto it = std::lower_bound(prefixes.begin(), prefixes.end(), TPrefix{keyCount, 0});
+                if (it != prefixes.end() && it->PrefixLength == keyCount) {
+                    prefixes.erase(it);
+                }
+            }
+            changes |= ChangeTableSetting(table, tableInfo.ByKeyFilterPrefixes, prefixes);
+        }
+
+        if (delta.ByKeyFilterPrefixesSize() > 0) {
+            using TPrefix = TScheme::TTableInfo::TByKeyFilterPrefix;
+            ui32 keyCount = tableInfo.KeyColumns.size();
+            TMap<ui32, double> prefixMap;
+            for (const auto& p : delta.GetByKeyFilterPrefixes()) {
+                ui32 len = p.GetPrefixLength();
+                if (len > 0) {
+                    Y_ENSURE(len <= keyCount,
+                        "Bloom filter prefix " << len << " exceeds key column count " << keyCount);
+                    double fpp = p.HasFalsePositiveProbability() ? p.GetFalsePositiveProbability() : DefaultBloomFilterFpp;
+                    Y_ENSURE(fpp > 0.0 && fpp < 1.0, "Bloom filter FalsePositiveProbability " << fpp << " out of range (0, 1)");
+                    prefixMap[len] = fpp;
+                }
+            }
+            TVector<TPrefix> prefixes;
+            for (const auto& [len, fpp] : prefixMap) {
+                prefixes.push_back(TPrefix{len, fpp});
+            }
+            changes |= ChangeTableSetting(table, tableInfo.ByKeyFilterPrefixes, prefixes);
         }
 
         if (delta.HasEraseCacheEnabled()) {
@@ -166,6 +349,24 @@ bool TSchemeModifier::Apply(const TAlterRecord &delta)
         if (delta.HasColdBorrow()) {
             bool enabled = delta.GetColdBorrow();
             changes |= ChangeTableSetting(table, tableInfo.ColdBorrow, enabled);
+        }
+
+        if (delta.HasSpecialTableType()) {
+            ui32 type = delta.GetSpecialTableType();
+            changes |= ChangeTableSetting(table, tableInfo.SpecialTableType, type);
+        }
+
+        // Tiering changes and dropped families are validated by ValidateTiering above
+        if (tieringPolicy || delta.GetResetTieringPolicy()) {
+            changes |= ChangeTableSetting(table, tableInfo.TieringPolicy, tieringPolicy);
+        }
+
+        for (const ui32 family : delta.GetDropFamilies()) {
+            if (tableInfo.Families.contains(family)) {
+                PreserveTable(table);
+                tableInfo.Families.erase(family);
+                changes |= true;
+            }
         }
 
     } else if (action == TAlterRecord::UpdateExecutorInfo) {
@@ -265,14 +466,14 @@ bool TSchemeModifier::DropTable(ui32 id)
     return false;
 }
 
-bool TSchemeModifier::AddColumn(ui32 tid, const TString &name, ui32 id, ui32 type, bool notNull, bool isSensitive, TCell null)
+bool TSchemeModifier::AddColumn(ui32 tid, const TString &name, ui32 id, ui32 type, bool notNull, bool isSensitive, TCell null, bool setNotNullInProgress)
 {
     Y_ENSURE(!NScheme::NTypeIds::IsParametrizedType(type));
-    return AddColumnWithTypeInfo(tid, name, id, type, {}, notNull, isSensitive, null);
+    return AddColumnWithTypeInfo(tid, name, id, type, {}, notNull, isSensitive, null, setNotNullInProgress);
 }
 
 bool TSchemeModifier::AddColumnWithTypeInfo(ui32 tid, const TString &name, ui32 id, ui32 type,
-        const std::optional<NKikimrProto::TTypeInfo>& typeInfoProto, bool notNull, bool isSensitive, TCell null)
+        const std::optional<NKikimrProto::TTypeInfo>& typeInfoProto, bool notNull, bool isSensitive, TCell null, bool setNotNullInProgress)
 {
     auto *table = Table(tid);
 
@@ -322,6 +523,9 @@ bool TSchemeModifier::AddColumnWithTypeInfo(ui32 tid, const TString &name, ui32 
 
         bool changes = false;
         // We check if some properties have changed in the new scheme and update them if needed
+        if (it->second.SetNotNullInProgress != setNotNullInProgress) {
+            changes |= ChangeTableSetting(tid, it->second.SetNotNullInProgress, setNotNullInProgress);
+        }
         if (it->second.IsSensitive != isSensitive) {
             changes |= ChangeTableSetting(tid, it->second.IsSensitive, isSensitive);
         }
@@ -343,7 +547,7 @@ bool TSchemeModifier::AddColumnWithTypeInfo(ui32 tid, const TString &name, ui32 
         return true;
     }
 
-    auto pr = table->Columns.emplace(id, TColumn(name, id, typeInfo, pgTypeMod, notNull, isSensitive));
+    auto pr = table->Columns.emplace(id, TColumn(name, id, typeInfo, pgTypeMod, notNull, isSensitive, setNotNullInProgress));
     Y_ENSURE(pr.second);
     it = pr.first;
     table->ColumnNames.emplace(name, id);
@@ -358,6 +562,8 @@ bool TSchemeModifier::DropColumn(ui32 tid, ui32 id)
     auto *table = Table(tid);
     auto it = table->Columns.find(id);
     if (it != table->Columns.end()) {
+        Y_ENSURE(!table->TieringPolicy || table->TieringPolicy->ColumnTag != id,
+            "Cannot drop column " << id << " used by the tiering policy");
         PreserveTable(tid);
         table->ColumnNames.erase(it->second.Name);
         table->Columns.erase(it);
@@ -416,6 +622,19 @@ bool TSchemeModifier::SetCompactionPolicy(ui32 tid, const NKikimrCompaction::TCo
 {
     auto *table = Table(tid);
     TIntrusiveConstPtr<TCompactionPolicy> policy(new TCompactionPolicy(proto));
+    TString err;
+    Y_ENSURE(NLocalDb::ValidateCompactionPolicy(*policy, err), "Invalid compaction policy: " << err);
+    for (size_t index = 0; index < policy->Generations.size(); ++index) {
+        const ui32 tier = policy->Generations[index].TierId.value_or(0);
+        Y_ENSURE(table->Families.contains(tier),
+            "Compaction generation " << index + 1 << " refers to tier " << tier
+                << " that is not a family of the table");
+        Y_ENSURE(tier == 0 || table->Families.at(tier).Cache != ECache::Ever,
+            "Legacy in-memory cache is not supported for non-default tier " << tier);
+    }
+    if (table->TieringPolicy) {
+        ValidateTieringGenerations(*table->TieringPolicy, *policy);
+    }
     if (table->CompactionPolicy && *(table->CompactionPolicy) == *policy)
         return false;
     PreserveTable(tid);

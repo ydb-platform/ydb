@@ -18,6 +18,7 @@ struct TTaskInfo {
     bool HasSingleCompositeActionGroup = false;
     TInstant CreateTime;
     TInstant LastRefreshTime;
+    ui32 MaxInflightActions = 0;
 
     TString ToString() const {
         return TStringBuilder() << "{"
@@ -28,8 +29,15 @@ struct TTaskInfo {
             << " HasSingleCompositeActionGroup: " << HasSingleCompositeActionGroup
             << " CreateTime: " << CreateTime
             << " LastRefreshTime: " << LastRefreshTime
+            << " MaxInflightActions: " << MaxInflightActions
             << " }";
     }
+};
+
+struct TCmsDDiskInfo {
+    ui64 Revision = 0;
+    TInstant LastChangedAt;
+    TString State;
 };
 
 struct TCmsState : public TAtomicRefCount<TCmsState> {
@@ -52,6 +60,9 @@ struct TCmsState : public TAtomicRefCount<TCmsState> {
     THashMap<TString, TTaskInfo> MaintenanceTasks;
     THashMap<TString, TString> MaintenanceRequests;
 
+    // Last successfully fetched Direct Block Group state, keyed by tablet id.
+    THashMap<ui64, TCmsDDiskInfo> DDiskInfo;
+
     // CMS config.
     TCmsConfig Config;
     // CMS config proto cache
@@ -64,6 +75,10 @@ struct TCmsState : public TAtomicRefCount<TCmsState> {
     // pointer to CMS state.
     TClusterInfoPtr ClusterInfo;
     THashMap<ui32, TString> InitialNodeTenants; // would be applyed to ClusterInfo at first update
+
+    // Piles of the bridged cluster along with their states, as the local node warden knows them; null until it reports
+    // them, and when the cluster has no bridge config.
+    TBridgeInfo::TPtr BridgeInfo;
 
     // Static info.
     ui64 CmsTabletId = 0;

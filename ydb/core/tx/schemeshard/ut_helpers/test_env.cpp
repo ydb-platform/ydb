@@ -2,6 +2,7 @@
 
 #include "helpers.h"
 
+#include <ydb/core/base/backtrace.h>
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/core/blockstore/core/blockstore.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
@@ -9,22 +10,32 @@
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/proxy_service/kqp_proxy_service.h>
 #include <ydb/core/kqp/rm_service/kqp_rm_service.h>
+#include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
 #include <ydb/core/metering/metering.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
+#include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
+#include <ydb/core/tx/schemeshard/schemeshard_set_column_constraint.h>
 #include <ydb/core/tx/sequenceproxy/sequenceproxy.h>
 #include <ydb/core/tx/tx_allocator/txallocator.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/core/test_tablet/test_tablet.h>
 
 #include <ydb/services/metadata/ds_table/service.h>
 
+#include <ydb/library/actors/core/log.h>
+
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/system/env.h>
 
-bool NSchemeShardUT_Private::TTestEnv::ENABLE_SCHEMESHARD_LOG = true;
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
+
+// Enable verbose diagnostics without rebuilding the tests.
+bool NSchemeShardUT_Private::TTestEnv::ENABLE_SCHEMESHARD_LOG = GetEnv("ENABLE_SCHEMESHARD_LOG") == "1";
 static const bool ENABLE_DATASHARD_LOG = false;
 static const bool ENABLE_COORDINATOR_MEDIATOR_LOG = false;
 static const bool ENABLE_SCHEMEBOARD_LOG = false;
@@ -36,11 +47,11 @@ using namespace NKikimr;
 using namespace NSchemeShard;
 
 // BlockStoreVolume mock for testing schemeshard
-class TFakeBlockStoreVolume : public TActor<TFakeBlockStoreVolume>, public NTabletFlatExecutor::TTabletExecutedFlat {
+class TFakeBlockStoreVolume : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFakeBlockStoreVolume>>, public NTabletFlatExecutor::TTabletExecutedFlat {
 public:
     TFakeBlockStoreVolume(const TActorId& tablet, TTabletStorageInfo* info)
-        : TActor(&TThis::StateInit)
-          , TTabletExecutedFlat(info, tablet,  new NMiniKQL::TMiniKQLFactory)
+        : TTabletActor(&TThis::StateInit)
+        , TTabletExecutedFlat(info, tablet,  new NMiniKQL::TMiniKQLFactory)
     {}
 
     void DefaultSignalTabletActive(const TActorContext&) override {
@@ -85,10 +96,45 @@ private:
     }
 };
 
-class TFakeFileStore : public TActor<TFakeFileStore>, public NTabletFlatExecutor::TTabletExecutedFlat {
+// BlockStorePartitionDirect mock for testing schemeshard
+class TFakeBlockStorePartitionDirect : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFakeBlockStorePartitionDirect>>, public NTabletFlatExecutor::TTabletExecutedFlat {
+public:
+    TFakeBlockStorePartitionDirect(const TActorId& tablet, TTabletStorageInfo* info)
+        : TTabletActor(&TThis::StateInit)
+        , TTabletExecutedFlat(info, tablet,  new NMiniKQL::TMiniKQLFactory)
+    {}
+
+    void DefaultSignalTabletActive(const TActorContext&) override {
+        // must be empty
+    }
+
+    void OnActivateExecutor(const TActorContext& ctx) override {
+        Become(&TThis::StateWork);
+        SignalTabletActive(ctx);
+    }
+
+    void OnDetach(const TActorContext& ctx) override {
+        Die(ctx);
+    }
+
+    void OnTabletDead(TEvTablet::TEvTabletDead::TPtr& ev, const TActorContext& ctx) override {
+        Y_UNUSED(ev);
+        Die(ctx);
+    }
+
+    STFUNC(StateInit) {
+        StateInitImpl(ev, SelfId());
+    }
+
+    STFUNC(StateWork) {
+        HandleDefaultEvents(ev, SelfId());
+    }
+};
+
+class TFakeFileStore : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFakeFileStore>>, public NTabletFlatExecutor::TTabletExecutedFlat {
 public:
     TFakeFileStore(const TActorId& tablet, TTabletStorageInfo* info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet,  new NMiniKQL::TMiniKQLFactory)
     {}
 
@@ -194,8 +240,9 @@ private:
             const auto pipeActor = found->first;
             const auto txId = found->second;
 
-            LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                        "tests -- TTxNotificationSubscriber for txId " << txId << ": disconnected from schemeshard, resend EvNotifyTxCompletion");
+            YDB_LOG_DEBUG_CTX(ctx, "tests -- TTxNotificationSubscriber for txId: disconnected from schemeshard, resend EvNotifyTxCompletion",
+                {"txId", txId},
+            );
 
             // Remove entry from the tx-pipe mapping. Pipe actor has already died.
             PipeToTx.erase(pipeActor);
@@ -209,8 +256,9 @@ private:
     void Handle(TEvSchemeShard::TEvNotifyTxCompletion::TPtr &ev, const TActorContext &ctx) {
         ui64 txId = ev->Get()->Record.GetTxId();
 
-        LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    "tests -- TTxNotificationSubscriber for txId " << txId << ": send EvNotifyTxCompletion");
+        YDB_LOG_DEBUG_CTX(ctx, "tests -- TTxNotificationSubscriber for txId: send EvNotifyTxCompletion",
+            {"txId", txId},
+        );
 
         // Add txId, add waiter, recreate pipe and send notification request
 
@@ -226,8 +274,9 @@ private:
     void Handle(TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr &ev, const TActorContext &ctx) {
         ui64 txId = ev->Get()->Record.GetTxId();
 
-        LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    "tests -- TTxNotificationSubscriber for txId " << txId << ": got EvNotifyTxCompletionResult");
+        YDB_LOG_DEBUG_CTX(ctx, "tests -- TTxNotificationSubscriber for txId: got EvNotifyTxCompletionResult",
+            {"txId", txId},
+        );
 
         if (!SchemeTxWaiters.contains(txId))
             return;
@@ -235,8 +284,10 @@ private:
         // Notify all waiters, forget txId, drop pipe
 
         for (TActorId waiter : SchemeTxWaiters[txId]) {
-            LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                        "tests -- TTxNotificationSubscriber for txId " << txId <<": satisfy waiter " << waiter);
+            YDB_LOG_DEBUG_CTX(ctx, "tests -- TTxNotificationSubscriber for txId: satisfy waiter",
+                {"txId", txId},
+                {"waiter", waiter},
+            );
             ctx.Send(waiter, new TEvSchemeShard::TEvNotifyTxCompletionResult(txId));
         }
         SchemeTxWaiters.erase(txId);
@@ -255,8 +306,9 @@ private:
     }
 
     void SendToSchemeshard(ui64 txId, const TActorContext &ctx) {
-        LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-            "tests -- TTxNotificationSubscriber, SendToSchemeshard, txId " << txId);
+        YDB_LOG_DEBUG_CTX(ctx, "tests -- TTxNotificationSubscriber, SendToSchemeshard",
+            {"txId", txId},
+        );
 
         // NOTE: the only reason why we should send every EvNotifyTxCompletion to schemeshard
         // with a separate pipe is to avoid out-of-order reception of 2 events on the schemeshard side:
@@ -334,8 +386,7 @@ private:
     {
         Y_UNUSED(ctx);
 
-        LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    "tests -- TFakeMetering got TEvMetering::TEvWriteMeteringJson");
+        YDB_LOG_DEBUG_CTX(ctx, "tests -- TFakeMetering got TEvMetering::TEvWriteMeteringJson");
 
         const auto* msg = ev->Get();
 
@@ -344,10 +395,10 @@ private:
 
     void HandleUnexpectedEvent(STFUNC_SIG)
     {
-        ALOG_DEBUG(NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    "TFakeMetering:"
-                        << " unhandled event type: " << ev->GetTypeRewrite()
-                        << " event: " << ev->ToString());
+        YDB_LOG_DEBUG("TFakeMetering: unhandled event",
+            {"eventType", ev->GetTypeRewrite()},
+            {"event", ev->ToString()},
+        );
     }
 
 private:
@@ -548,14 +599,23 @@ void SetupKqpProxy(TTestActorRuntime& runtime, ui32 nodeIdx) {
     NKikimrConfig::TTableServiceConfig tableServiceConfig;
     SetupKqpResourceManager(runtime, tableServiceConfig, nodeIdx);
 
+    // Used by KqpComputeSchedulerService
+    {
+        NKikimrConfig::TAppConfig appConfig;
+        auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        runtime.GetAppData(nodeIdx).KqpComputeScheduler = NKqp::CreateKqpComputeScheduler(counters, appConfig);
+    }
+
     NKikimrConfig::TLogConfig logConfig;
     NKikimrConfig::TQueryServiceConfig queryServiceConfig;
     auto federatedQuerySetupFactory = std::make_shared<NKqp::TKqpFederatedQuerySetupFactoryNoop>();
 
+    NKikimrConfig::TTliConfig tliConfig;
     IActor* kqpProxyService = NKqp::CreateKqpProxyService(
         logConfig,
         tableServiceConfig,
         queryServiceConfig,
+        tliConfig,
         {}, // kqp settings
         nullptr, // query replay factory
         nullptr, // kqp proxy shared resources
@@ -573,7 +633,12 @@ NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime& runtime, const TTe
     , HiveState(new TFakeHiveState)
     , CoordinatorState(new TFakeCoordinator::TState)
     , ChannelsCount(opts.NChannels_)
+    , SchemeShardLogPriority(opts.SchemeShardLogPriority_)
 {
+    EnableYDBBacktraceFormat();
+    // Fresh test clusters reuse table path ids and must not share schema caches.
+    NOlap::TSchemaCachesManager::DropCaches();
+
     ui64 hive = TTestTxConfig::Hive;
     ui64 schemeRoot = TTestTxConfig::SchemeShard;
     ui64 coordinator = TTestTxConfig::Coordinator;
@@ -590,32 +655,53 @@ NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime& runtime, const TTe
     app.SetEnablePqBilling(opts.EnablePqBilling_);
     app.SetEnableBackgroundCompaction(opts.EnableBackgroundCompaction_);
     app.SetEnableBorrowedSplitCompaction(opts.EnableBorrowedSplitCompaction_);
+    if (opts.EnableSplitMergeDemandTracking_) {
+        app.FeatureFlags.SetEnableSplitMergeDemandTracking(*opts.EnableSplitMergeDemandTracking_);
+    }
     app.FeatureFlags.SetEnablePublicApiExternalBlobs(true);
     app.FeatureFlags.SetEnableTableDatetime64(true);
     app.FeatureFlags.SetEnableAddUniqueIndex(true);
+    app.FeatureFlags.SetEnableOnlineAddUniqueIndex(true);
     app.FeatureFlags.SetEnableFulltextIndex(true);
+    app.FeatureFlags.SetEnableFulltextIndexPrefix(opts.EnableFulltextIndexPrefix_);
+    app.FeatureFlags.SetEnableFulltextIndexRowId(opts.EnableFulltextIndexRowId_);
+    if (opts.EnableCompactFulltextIndex_) {
+        app.FeatureFlags.SetEnableCompactFulltextIndex(*opts.EnableCompactFulltextIndex_);
+    }
+    if (opts.EnableFulltextIndexTtl_) {
+        app.FeatureFlags.SetEnableFulltextIndexTtl(*opts.EnableFulltextIndexTtl_);
+    }
+    app.FeatureFlags.SetEnableSuperLemmer(opts.EnableSuperLemmer_);
+    app.FeatureFlags.SetEnableJsonIndex(true);
+    app.FeatureFlags.SetEnableSetColumnConstraint(true);
     app.FeatureFlags.SetEnableColumnStore(true);
+    app.FeatureFlags.SetEnableColumnStatistics(true);
     app.FeatureFlags.SetEnableStrictAclCheck(opts.EnableStrictAclCheck_);
+    app.FeatureFlags.SetDisableFileStoreSSDSystemSpaceAccounting(opts.DisableFileStoreSSDSystemSpaceAccounting_);
     app.SetEnableMoveIndex(opts.EnableMoveIndex_);
+    app.SetEnableRebuildIndex(opts.EnableRebuildIndex_);
     app.SetEnableChangefeedInitialScan(opts.EnableChangefeedInitialScan_);
+    app.SetEnableCdcKeyRangePartitioning(opts.EnableCdcKeyRangePartitioning_);
     app.SetEnableNotNullDataColumns(opts.EnableNotNullDataColumns_);
     app.SetEnableAlterDatabaseCreateHiveFirst(opts.EnableAlterDatabaseCreateHiveFirst_);
     app.SetEnableTopicDiskSubDomainQuota(opts.EnableTopicDiskSubDomainQuota_);
-    app.SetEnableTopicSplitMerge(opts.EnableTopicSplitMerge_);
+    app.FeatureFlags.SetEnableTopicMessageLevelParallelism(opts.EnableTopicMessageLevelParallelism_.value_or(false));
     app.SetEnableChangefeedDynamoDBStreamsFormat(opts.EnableChangefeedDynamoDBStreamsFormat_);
     app.SetEnableChangefeedDebeziumJsonFormat(opts.EnableChangefeedDebeziumJsonFormat_);
     app.SetEnableTablePgTypes(opts.EnableTablePgTypes_);
+    if (opts.DisablePgCompatibility_) {
+        app.FeatureFlags.SetDisablePgCompatibility(*opts.DisablePgCompatibility_);
+    }
     app.SetEnableServerlessExclusiveDynamicNodes(opts.EnableServerlessExclusiveDynamicNodes_);
     app.SetEnableAddColumsWithDefaults(opts.EnableAddColumsWithDefaults_);
+    app.SetEnableCsDefaultValues(opts.EnableCsDefaultValues_);
     app.SetEnableReplaceIfExistsForExternalEntities(opts.EnableReplaceIfExistsForExternalEntities_);
     app.SetEnableChangefeedsOnIndexTables(opts.EnableChangefeedsOnIndexTables_);
     app.SetEnableTieringInColumnShard(opts.EnableTieringInColumnShard_);
     app.SetEnableParameterizedDecimal(opts.EnableParameterizedDecimal_);
-    app.SetEnableTopicAutopartitioningForCDC(opts.EnableTopicAutopartitioningForCDC_);
     app.SetEnableBackupService(opts.EnableBackupService_);
     app.SetEnableChecksumsExport(opts.EnableChecksumsExport_);
     app.SetEnableReplication(opts.EnableReplication_);
-    app.SetEnableTopicTransfer(opts.EnableTopicTransfer_);
     app.SetEnablePermissionsExport(opts.EnablePermissionsExport_);
     app.SetEnableLocalDBBtreeIndex(opts.EnableLocalDBBtreeIndex_);
     app.SetEnableSystemNamesProtection(opts.EnableSystemNamesProtection_);
@@ -636,12 +722,22 @@ NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime& runtime, const TTe
         app.SchemeShardConfig.SetStatsBatchTimeoutMs(0);
     }
 
+    app.FeatureFlags.SetEnableDataShardSplitHistogramSorting(opts.EnableDataShardSplitHistogramSorting_);
+    app.FeatureFlags.SetEnableDataShardSplitKeySelection(opts.EnableDataShardSplitKeySelection_);
+    app.FeatureFlags.SetEnableDataShardSplitHistogramOmission(opts.EnableDataShardSplitHistogramOmission_);
+
     app.FeatureFlags.SetEnableConditionalEraseResponseBatching(opts.EnableConditionalEraseResponseBatching_);
     if (opts.CondEraseResponseBatchSize_) {
         app.SchemeShardConfig.SetCondEraseResponseBatchSize(*opts.CondEraseResponseBatchSize_);
     }
     if (opts.CondEraseResponseBatchMaxTimeMs_) {
         app.SchemeShardConfig.SetCondEraseResponseBatchMaxTimeMs(*opts.CondEraseResponseBatchMaxTimeMs_);
+    }
+    if (opts.MaxBuildIndexShardsInFlight_) {
+        app.SchemeShardConfig.SetMaxBuildIndexShardsInFlight(*opts.MaxBuildIndexShardsInFlight_);
+    }
+    if (opts.MaxStoredIndexBuilds_) {
+        app.SchemeShardConfig.SetMaxStoredIndexBuilds(*opts.MaxStoredIndexBuilds_);
     }
 
     // graph settings
@@ -758,6 +854,15 @@ NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime &runtime, ui32 ncha
 {
 }
 
+void NSchemeShardUT_Private::TTestEnv::SetVerboseLogPriority(TTestActorRuntime& runtime,
+        NActors::NLog::EComponent component, NActors::NLog::EPriority verbosePriority) {
+    if (!ENABLE_SCHEMESHARD_LOG && component == NKikimrServices::FLAT_TX_SCHEMESHARD) {
+        return;
+    }
+
+    runtime.SetLogPriority(component, ENABLE_SCHEMESHARD_LOG ? verbosePriority : NActors::NLog::PRI_NOTICE);
+}
+
 void NSchemeShardUT_Private::TTestEnv::SetupLogging(TTestActorRuntime &runtime) {
     runtime.SetLogPriority(NKikimrServices::PERSQUEUE, NActors::NLog::PRI_ERROR);
     runtime.SetLogPriority(NKikimrServices::PERSQUEUE_READ_BALANCER, NActors::NLog::PRI_ERROR);
@@ -771,16 +876,17 @@ void NSchemeShardUT_Private::TTestEnv::SetupLogging(TTestActorRuntime &runtime) 
     runtime.SetLogPriority(NKikimrServices::PIPE_SERVER, NActors::NLog::PRI_ERROR);
     runtime.SetLogPriority(NKikimrServices::TABLET_MAIN, NActors::NLog::PRI_ERROR);
     runtime.SetLogPriority(NKikimrServices::TABLET_RESOLVER, NActors::NLog::PRI_ERROR);
-    runtime.SetLogPriority(NKikimrServices::TX_PROXY, NActors::NLog::PRI_DEBUG);
+    runtime.SetLogPriority(NKikimrServices::TX_PROXY, NActors::NLog::PRI_NOTICE);
     runtime.SetLogPriority(NKikimrServices::HIVE, NActors::NLog::PRI_ERROR);
     runtime.SetLogPriority(NKikimrServices::SCHEME_BOARD_POPULATOR, NActors::NLog::PRI_ERROR);
     runtime.SetLogPriority(NKikimrServices::SCHEME_BOARD_REPLICA, NActors::NLog::PRI_ERROR);
 
 
-    runtime.SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_NOTICE);
+    runtime.SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, SchemeShardLogPriority);
     runtime.SetLogPriority(NKikimrServices::SCHEMESHARD_DESCRIBE, NActors::NLog::PRI_NOTICE);
     runtime.SetLogPriority(NKikimrServices::BUILD_INDEX, NActors::NLog::PRI_NOTICE);
     if (ENABLE_SCHEMESHARD_LOG) {
+        runtime.SetLogPriority(NKikimrServices::TX_PROXY, NActors::NLog::PRI_DEBUG);
         runtime.SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_DEBUG);
         runtime.SetLogPriority(NKikimrServices::SCHEMESHARD_DESCRIBE, NActors::NLog::PRI_DEBUG);
         runtime.SetLogPriority(NKikimrServices::BUILD_INDEX, NActors::NLog::PRI_TRACE);
@@ -1003,13 +1109,21 @@ void NSchemeShardUT_Private::TTestEnv::SimulateSleep(NActors::TTestActorRuntime 
 std::function<NActors::IActor *(const NActors::TActorId &, NKikimr::TTabletStorageInfo *)> NSchemeShardUT_Private::TTestEnv::GetTabletCreationFunc(ui32 type) {
     switch (type) {
     case TTabletTypes::BlockStoreVolume:
+    case TTabletTypes::BlockStoreVolumeDirect:
         return [](const TActorId& tablet, TTabletStorageInfo* info) {
             return new TFakeBlockStoreVolume(tablet, info);
+        };
+    case TTabletTypes::BlockStorePartitionDirect:
+        return [](const TActorId& tablet, TTabletStorageInfo* info) {
+            return new TFakeBlockStorePartitionDirect(tablet, info);
         };
     case TTabletTypes::FileStore:
         return [](const TActorId& tablet, TTabletStorageInfo* info) {
             return new TFakeFileStore(tablet, info);
         };
+    case TTabletTypes::TestShard:
+        return &NKikimr::NTestShard::CreateTestShard;
+
     default:
         return nullptr;
     }
@@ -1148,6 +1262,7 @@ NSchemeShardUT_Private::TTestWithReboots::TTestWithReboots(bool killOnCommit, NS
     NoRebootEventTypes.insert(TEvIndexBuilder::EvGetRequest);
     NoRebootEventTypes.insert(TEvIndexBuilder::EvCancelRequest);
     NoRebootEventTypes.insert(TEvIndexBuilder::EvForgetRequest);
+    NoRebootEventTypes.insert(TEvSetColumnConstraint::EvCreateRequest);
 }
 
 void NSchemeShardUT_Private::TTestWithReboots::Run(std::function<void (TTestActorRuntime &, bool &)> testScenario) {
@@ -1245,13 +1360,15 @@ void NSchemeShardUT_Private::TTestWithReboots::RestoreLogging() {
 }
 
 NSchemeShardUT_Private::TTestEnv* NSchemeShardUT_Private::TTestWithReboots::CreateTestEnv() {
-    return new TTestEnv(*Runtime, GetTestEnvOptions().RunFakeConfigDispatcher(true));
+    return new TTestEnv(*Runtime, GetTestEnvOptions()
+        .RunFakeConfigDispatcher(true)
+        .SchemeShardLogPriority(NActors::NLog::PRI_NOTICE));
 }
 
 
 
 void NSchemeShardUT_Private::TTestWithReboots::Prepare(const TString &dispatchName, std::function<void (TTestActorRuntime &)> setup, bool &outActiveZone) {
-    Cdbg << Endl << "=========== RUN: "<< dispatchName << " ===========" << Endl;
+    Cdbg << Endl << "======" << TInstant::Now() << "===== RUN: "<< dispatchName << " ===========" << Endl;
 
     outActiveZone = false;
 
@@ -1266,7 +1383,10 @@ void NSchemeShardUT_Private::TTestWithReboots::Prepare(const TString &dispatchNa
 
     TxId = 1000;
 
-    TestMkDir(*Runtime, TxId++, "/MyRoot", "DirA");
+    if (CreateDefaultDirectory) {
+        TestMkDir(*Runtime, TxId, "/MyRoot", "DirA");
+    }
+    ++TxId;
 
     // This allows tablet resolver to detect deleted tablets
     EnableTabletResolverScheduling();
@@ -1307,3 +1427,5 @@ NSchemeShardUT_Private::TTestEnvOptions NSchemeShardUT_Private::TTestWithReboots
             .EnableMoveIndex(true)
             ;
 }
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

@@ -1,10 +1,15 @@
-#include "create_table_formatter.h"
-#include "create_view_formatter.h"
+#include "formatters/create_external_data_source_formatter.h"
+#include "create_external_table_formatter.h"
+#include "formatters/create_streaming_query_formatter.h"
+#include "formatters/create_table_formatter.h"
+#include "formatters/create_view_formatter.h"
 #include "show_create.h"
+
+#include <ydb/core/kqp/common/simple/temp_tables.h>
 
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/scheme/scheme_pathid.h>
-#include <ydb/core/sys_view/common/scan_actor_base_impl.h>
+#include <ydb/core/sys_view/scan/scan_actor_base_impl.h>
 #include <ydb/core/sys_view/common/registry.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
@@ -13,6 +18,8 @@
 
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::SYSTEM_VIEWS
 
 
 namespace NKikimr {
@@ -29,6 +36,12 @@ TString ToString(NKikimrSchemeOp::EPathType pathType) {
             return "Table";
         case NKikimrSchemeOp::EPathTypeView:
             return "View";
+        case NKikimrSchemeOp::EPathTypeExternalDataSource:
+            return "ExternalDataSource";
+        case NKikimrSchemeOp::EPathTypeExternalTable:
+            return "ExternalTable";
+        case NKikimrSchemeOp::EPathTypeStreamingQuery:
+            return "StreamingQuery";
         default:
             Y_ENSURE(false, "No user-friendly name for a path type: " << pathType);
             return "";
@@ -50,9 +63,9 @@ bool RewriteTemporaryTablePath(const TString& database, TString& tablePath, TStr
     return true;
 }
 
-class TShowCreate : public TScanActorWithoutBackPressure<TShowCreate>, public NActors::IActorExceptionHandler {
+class TShowCreate : public NActors::TActorWithExceptionHandler<TScanActorWithoutBackPressure<TShowCreate>> {
 public:
-    using TBase = TScanActorWithoutBackPressure<TShowCreate>;
+    using TBase = NActors::TActorWithExceptionHandler<TScanActorWithoutBackPressure<TShowCreate>>;
 
     static constexpr auto ActorActivityType() {
         return NKikimrServices::TActivity::KQP_SYSTEM_VIEW_SCAN;
@@ -72,8 +85,8 @@ public:
             hFunc(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult, Handle);
             sFunc(NKqp::TEvKqpCompute::TEvScanDataAck, HandleAck);
             default:
-                LOG_CRIT(*TlsActivationContext, NKikimrServices::SYSTEM_VIEWS,
-                    "NSysView::TScanActorBase: unexpected event 0x%08" PRIx32, ev->GetTypeRewrite());
+                YDB_LOG_CRIT_CTX(*TlsActivationContext, "NSysView::TScanActorBase: unexpected event",
+                    {"eventType", ev->GetTypeRewrite()});
         }
     }
 
@@ -83,8 +96,8 @@ public:
             hFunc(NSequenceProxy::TEvSequenceProxy::TEvGetSequenceResult, Handle);
             sFunc(NKqp::TEvKqpCompute::TEvScanDataAck, HandleAck);
             default:
-                LOG_CRIT(*TlsActivationContext, NKikimrServices::SYSTEM_VIEWS,
-                    "NSysView::TScanActorBase: unexpected event 0x%08" PRIx32, ev->GetTypeRewrite());
+                YDB_LOG_CRIT_CTX(*TlsActivationContext, "NSysView::TScanActorBase: unexpected event",
+                    {"eventType", ev->GetTypeRewrite()});
         }
     }
 
@@ -103,11 +116,12 @@ private:
 
         AllowedByLimiter = true;
 
-        LOG_INFO_S(TlsActivationContext->AsActorContext(), NKikimrServices::SYSTEM_VIEWS,
-            "Scan prepared, actor: " << TBase::SelfId());
+        YDB_LOG_INFO("TShowCreateScan::ProceedToScan: scan prepared",
+            {"actorId", TBase::SelfId()});
 
-        ProceedToScan();
-        return;
+        if (!FinishIfEmpty()) {
+            ProceedToScan();
+        }
     }
 
     bool OnUnhandledException(const std::exception_ptr& exception) override {
@@ -118,6 +132,8 @@ private:
         } catch (const TFormatFail& ex) {
             ReplyErrorAndDie(ex.Status, ex.Error);
             return true;
+        } catch (const std::exception& ex) {
+            return OnUnhandledException(ex);
         }
 
         return false;
@@ -129,12 +145,6 @@ private:
     }
 
     void StartScan() final {
-        if (!AppData()->FeatureFlags.GetEnableShowCreate()) {
-            ReplyErrorAndDie(Ydb::StatusIds::SCHEME_ERROR,
-                TStringBuilder() << "Sys view 'show_create' is not supported");
-            return;
-        }
-
         const auto& cellsFrom = TableRange.From.GetCells();
 
         if (cellsFrom.size() != 2 || cellsFrom[0].IsNull() || cellsFrom[1].IsNull()) {
@@ -158,7 +168,7 @@ private:
         Path = cellsFrom[0].AsBuf();
         PathType = cellsFrom[1].AsBuf();
 
-        if (!IsIn({"Table", "View"}, PathType)) {
+        if (!IsIn({"Table", "View", "ExternalDataSource", "ExternalTable", "StreamingQuery"}, PathType)) {
             return ReplyErrorAndDie(Ydb::StatusIds::BAD_REQUEST, TStringBuilder()
                 << "Unsupported path type: " << PathType
             );
@@ -265,6 +275,9 @@ private:
                     case NKikimrSchemeOp::EPathTypeTable:
                     case NKikimrSchemeOp::EPathTypeColumnTable:
                     case NKikimrSchemeOp::EPathTypeView:
+                    case NKikimrSchemeOp::EPathTypeExternalDataSource:
+                    case NKikimrSchemeOp::EPathTypeExternalTable:
+                    case NKikimrSchemeOp::EPathTypeStreamingQuery:
                         break;
 
                     default: {
@@ -334,7 +347,8 @@ private:
                         }
 
                         TCreateTableFormatter formatter;
-                        auto formatterResult = formatter.Format(tablePath, Path, columnTableDesc, temporary);
+                        auto formatterResult = formatter.Format(tablePath, Path, columnTableDesc, temporary,
+                            AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject());
                         if (formatterResult.IsSuccess()) {
                             path = tablePath;
                             createQuery = formatterResult.ExtractOut();
@@ -350,6 +364,37 @@ private:
 
                         TCreateViewFormatter formatter;
                         auto formatterResult = formatter.Format(*path, Path, description);
+                        if (formatterResult.IsSuccess()) {
+                            createQuery = formatterResult.ExtractOut();
+                        } else {
+                            return ReplyErrorAndDie(formatterResult.GetStatus(), formatterResult.GetError());
+                        }
+                        break;
+                    }
+                    case NKikimrSchemeOp::EPathTypeExternalDataSource: {
+                        const auto& description = pathDescription.GetExternalDataSourceDescription();
+                        path = pathPair.second;
+
+                        TCreateExternalDataSourceFormatter formatter;
+                        auto formatterResult = formatter.Format(*path, description, pathDescription.GetSelf());
+                        if (formatterResult.IsSuccess()) {
+                            createQuery = formatterResult.ExtractOut();
+                        } else {
+                            return ReplyErrorAndDie(formatterResult.GetStatus(), formatterResult.GetError());
+                        }
+                        break;
+                    }
+                    case NKikimrSchemeOp::EPathTypeStreamingQuery: {
+                        path = pathPair.second;
+                        createQuery = FormatCreateStreamingQuery(*path, pathDescription.GetStreamingQueryDescription());
+                        break;
+                    }
+                    case NKikimrSchemeOp::EPathTypeExternalTable: {
+                        const auto& description = pathDescription.GetExternalTableDescription();
+                        path = pathPair.second;
+
+                        TCreateExternalTableFormatter formatter;
+                        auto formatterResult = formatter.Format(*path, description, pathDescription.GetSelf());
                         if (formatterResult.IsSuccess()) {
                             createQuery = formatterResult.ExtractOut();
                         } else {

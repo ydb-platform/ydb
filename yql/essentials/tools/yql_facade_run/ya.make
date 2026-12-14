@@ -1,16 +1,18 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     yql_facade_run.cpp
 )
 
 PEERDIR(
+    yql/essentials/core/project_settings/convert
     yql/essentials/providers/pg/provider
     yql/essentials/providers/common/provider
     yql/essentials/providers/common/proto
     yql/essentials/providers/common/udf_resolve
     yql/essentials/providers/common/gateways_utils
     yql/essentials/core/file_storage
+    yql/essentials/core/file_storage/impl
     yql/essentials/core/file_storage/proto
     yql/essentials/core/file_storage/defs
     yql/essentials/core/url_lister/interface
@@ -37,7 +39,7 @@ PEERDIR(
     yql/essentials/utils/log
     yql/essentials/protos
     yql/essentials/sql/settings
-    yql/essentials/sql/v1/complete/check
+    yql/essentials/sql/v1/ide/completion/check
     yql/essentials/sql/v1/format
     yql/essentials/sql/v1/format/check
     yql/essentials/sql/v1/lexer/check
@@ -45,7 +47,7 @@ PEERDIR(
     yql/essentials/sql/v1/lexer/antlr4_ansi
     yql/essentials/sql/v1/proto_parser/antlr4
     yql/essentials/sql/v1/proto_parser/antlr4_ansi
-    yql/essentials/sql/v1
+    yql/essentials/sql/v1/translation
     yql/essentials/sql
     yql/essentials/public/langver
     yql/essentials/core/langver
@@ -59,7 +61,5 @@ PEERDIR(
 
     contrib/libs/protobuf
 )
-
-YQL_LAST_ABI_VERSION()
 
 END()

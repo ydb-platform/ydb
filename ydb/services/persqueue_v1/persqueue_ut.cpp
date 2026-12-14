@@ -9,6 +9,7 @@
 #include <ydb/services/persqueue_v1/ut/functions_executor_wrapper.h>
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/grpc_services/local_rpc/local_rpc_bi_streaming.h>
 #include <ydb/core/mon/mon.h>
 #include <ydb/core/testlib/test_pq_client.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
@@ -17,6 +18,7 @@
 #include <ydb/core/tablet/tablet_counters_aggregator.h>
 
 #include <ydb/library/aclib/aclib.h>
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/public/sdk/cpp/src/library/persqueue/obfuscate/obfuscate.h>
 #include <ydb/library/persqueue/tests/counters.h>
 #include <ydb/library/persqueue/topic_parser/topic_parser.h>
@@ -31,6 +33,7 @@
 
 #include <util/string/join.h>
 #include <util/system/sanitizers.h>
+#include <util/generic/algorithm.h>
 #include <util/generic/guid.h>
 
 #include <grpcpp/client_context.h>
@@ -46,7 +49,12 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/coordination/coordination.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/rate_limiter/rate_limiter.h>
+
 #include <thread>
+#include <mutex>
+#include <atomic>
 
 
 namespace NKikimr::NPersQueueTests {
@@ -565,6 +573,9 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         server.EnablePQLogs({ NKikimrServices::KQP_PROXY }, NLog::EPriority::PRI_EMERG);
         server.EnablePQLogs({ NKikimrServices::FLAT_TX_SCHEMESHARD }, NLog::EPriority::PRI_ERROR);
 
+        const TString databaseName = "/" + server.GetServerSettings().DomainName;
+        rcontext.AddMetadata(NYdb::YDB_DATABASE_HEADER, databaseName);
+
         auto readStream = StubP_->StreamRead(&rcontext);
         UNIT_ASSERT(readStream);
 
@@ -963,6 +974,14 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             });
         }
 
+        // Cancel the control session stream: unblocks a pending Read on it
+        // (used to join the background reader thread on any exit path).
+        void CancelControlSession() {
+            if (ControlContext) {
+                ControlContext->TryCancel();
+            }
+        }
+
         void Connect(TPersQueueV1TestServer& server) {
             grpc::ChannelArguments args;
             args.SetMaxReceiveMessageSize(64_MB);
@@ -1011,7 +1030,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             ui64 PartitionId;
         };
 
-        TAssignInfo GetNextAssign(const TString& topic, ui64 prevGeneration=0) {
+        TAssignInfo GetNextAssign(const TString& topic, ui64 prevGeneration=0, ui64 readOffset=0, ui64 commitOffset=0, ui64 maxOffset=0) {
             // Get StartPartitionSessionRequest, send StartPartitionSessionResponse.
 
             Cerr << "Get next assign id\n";
@@ -1032,6 +1051,12 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
 
                 Topic::StreamReadMessage::FromClient req;
                 req.mutable_start_partition_session_response()->set_partition_session_id(result.AssignId);
+                if (readOffset)
+                    req.mutable_start_partition_session_response()->set_read_offset(readOffset);
+                if (commitOffset)
+                    req.mutable_start_partition_session_response()->set_commit_offset(commitOffset);
+                if (maxOffset)
+                    req.mutable_start_partition_session_response()->set_max_offset(maxOffset);
                 if (!ControlStream->Write(req)) {
                     ythrow yexception() << "write fail";
                 }
@@ -1225,6 +1250,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             req.mutable_init_request()->add_topics_read_settings()->set_path(topic);
             req.mutable_init_request()->set_consumer(consumer);
             req.mutable_init_request()->set_session_id(SessionId);
+            Cerr << "Send direct read init request: " << req.ShortDebugString() << Endl;
             if (!DirectStream->Write(req)) {
                 ythrow yexception() << "write fail";
             }
@@ -1571,6 +1597,189 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
                                   << " startOffset = " << resp.Range.first << " endOffset = " << resp.Range.second << Endl);
         UNIT_ASSERT_VALUES_EQUAL(endOffset, resp.Range.first);
         UNIT_ASSERT_VALUES_EQUAL(resp.Range.second, 2);
+    }
+
+    Y_UNIT_TEST(DirectReadCorrectMaxOffsetOnRestart) {
+        TPersQueueV1TestServer server{{.CheckACL=true, .NodeCount=1}};
+        SET_LOCALS;
+        TString topicPath{"acc/topic1"};
+        TString oldPath{"/Root/PQ/rt3.dc1--acc--topic1"};
+        TDirectReadTestSetup setup{server};
+
+        {
+            // 1. Write 10 messages.
+            Cerr << (TStringBuilder() << "XXXXX Write 10 messages" << Endl);
+            setup.DoWrite(pqClient->GetDriver(), topicPath, 10_KB, 10);
+        }
+
+        Cerr << (TStringBuilder() << "XXXXX InitControlSession" << Endl);
+        setup.InitControlSession(topicPath, 1_MB);
+
+        Cerr << "XXXXX GetNextAssign\n";
+        auto assignRes = setup.GetNextAssign(topicPath, 0, /*read_offset*/5, /*commit_offset*/2, /*max_offset*/8);
+        UNIT_ASSERT_VALUES_EQUAL(assignRes.PartitionId, 0);
+        auto assignId = assignRes.AssignId;
+
+        Cerr << (TStringBuilder() << "XXXXX InitDirectSession" << Endl);
+        setup.InitDirectSession(topicPath);
+
+        // Send StartDirectReadPartitionSessionRequest, get StartDirectReadPartitionSessionResponse
+        setup.SendReadSessionAssign(assignId, assignRes.Generation);
+
+        // 2. Read the message back. It should contain 4 messages from 5 to 8 (inclusive).
+        Cerr << "XXXXX ReadDataNoAck\n";
+        auto resp = setup.ReadDataNoAck(assignId, 1);
+        auto startOffset = resp.Range.first;
+        auto endOffset = resp.Range.second;
+        Cerr << (TStringBuilder() << "XXXXX startOffset = " << startOffset << " endOffset = " << endOffset << Endl);
+        UNIT_ASSERT_VALUES_EQUAL(5, startOffset);
+        UNIT_ASSERT_VALUES_EQUAL(8 + 1, endOffset);
+
+        // The end_partition_session event for the exhausted max_offset window
+        // is deferred by the server until all in-flight direct reads are
+        // acked. This test deliberately leaves direct read 1 un-acked so the
+        // batch is re-delivered after the tablet restart, so no EOF arrives
+        // here and none must be expected.
+        Cerr << "XXXXX Kill tablet\n";
+        auto pathDescr = server.Server->AnnoyingClient->Ls(oldPath)->Record.GetPathDescription().GetPersQueueGroup();
+        auto tabletId = pathDescr.GetPartitions(0).GetTabletId();
+        server.Server->AnnoyingClient->KillTablet(*(server.Server->CleverServer), tabletId);
+        Cerr << "XXXXX ExpectDestroyPartitionSession\n";
+        setup.ExpectDestroyPartitionSession(assignId);
+
+        Cerr << "XXXXX Sleep 1 seconds\n";
+        Sleep(TDuration::Seconds(1));
+
+        Cerr << "XXXXX GetNextAssign\n";
+        auto nextAssignRes = setup.GetNextAssign(topicPath, assignRes.Generation);
+        assignId = nextAssignRes.AssignId;
+
+        Cerr << "XXXXX Sleep 2 seconds\n";
+        Sleep(TDuration::Seconds(2));
+
+        Cerr << "XXXXX SendReadSessionAssign\n";
+        setup.SendReadSessionAssign(assignId, nextAssignRes.Generation);
+
+        Cerr << "XXXXX Sleep 3 seconds\n";
+        Sleep(TDuration::Seconds(3));
+
+        Cerr << "XXXXX ReadDataNoAck direct_read_id = 1\n";
+        resp = setup.ReadDataNoAck(assignId, 1);
+        Cerr << (TStringBuilder() << "XXXXX grpcByteSize = " << resp.Response.ByteSize() << " bytes_size = " << resp.Response.direct_read_response().bytes_size()
+                                  << " startOffset = " << resp.Range.first << " endOffset = " << resp.Range.second << Endl);
+        UNIT_ASSERT_VALUES_EQUAL(startOffset, resp.Range.first);
+        UNIT_ASSERT_VALUES_EQUAL(endOffset, resp.Range.second);
+
+
+    }
+
+    Y_UNIT_TEST(DirectReadMaxOffsetEndPartitionSessionDeferredUntilAck) {
+        TPersQueueV1TestServer server{{.CheckACL=true, .NodeCount=1}};
+        SET_LOCALS;
+        TString topicPath{"acc/topic1"};
+        TDirectReadTestSetup setup{server};
+
+        Cerr << (TStringBuilder() << "XXXXX Write 10 messages" << Endl);
+        setup.DoWrite(pqClient->GetDriver(), topicPath, 10_KB, 10);
+
+        Cerr << (TStringBuilder() << "XXXXX InitControlSession" << Endl);
+        setup.InitControlSession(topicPath, 1_MB);
+
+        Cerr << "XXXXX GetNextAssign\n";
+        auto assignRes = setup.GetNextAssign(topicPath, 0, /*read_offset*/0, /*commit_offset*/0, /*max_offset*/4);
+        auto assignId = assignRes.AssignId;
+
+        Cerr << "XXXXX InitDirectSession\n";
+        setup.InitDirectSession(topicPath);
+        setup.SendReadSessionAssign(assignId, assignRes.Generation);
+
+        // Exhaust the max_offset window with an un-acked batch [0, 5)
+        // (offset 4 is the last one below/at the window bound).
+        Cerr << "XXXXX ReadDataNoAck\n";
+        auto resp = setup.ReadDataNoAck(assignId, 1);
+        UNIT_ASSERT_VALUES_EQUAL(resp.Range.first, 0);
+        UNIT_ASSERT_VALUES_EQUAL(resp.Range.second, 5);
+
+        // The end_partition_session for the exhausted window goes to the
+        // control stream. Pump it from a background thread, because the
+        // deferred-EOF check below needs a bounded wait.
+        std::mutex controlMsgsMutex;
+        TVector<Ydb::Topic::StreamReadMessage::FromServer> controlMsgs;
+        std::atomic<bool> eofSeen{false};
+        std::thread controlReader([&]() {
+            while (true) {
+                Ydb::Topic::StreamReadMessage::FromServer r;
+                if (!setup.ControlStream->Read(&r)) {
+                    return;
+                }
+                bool msgIsEof = r.server_message_case() == Ydb::Topic::StreamReadMessage::FromServer::kEndPartitionSession;
+                {
+                    std::lock_guard lock(controlMsgsMutex);
+                    controlMsgs.push_back(std::move(r));
+                }
+                if (msgIsEof) {
+                    eofSeen.store(true);
+                    return;
+                }
+            }
+        });
+
+        // RAII: cancel the control session and join the reader thread on any
+        // exit path, including a failed UNIT_ASSERT (otherwise the blocked
+        // Read leaves a joinable thread behind and the framework aborts on
+        // the test teardown).
+        struct TControlReaderJoinGuard {
+            TDirectReadTestSetup& Setup;
+            std::thread& Thread;
+            bool Joined = false;
+
+            ~TControlReaderJoinGuard() {
+                Join();
+            }
+
+            void Join() {
+                if (!Joined) {
+                    Joined = true;
+                    Setup.CancelControlSession();
+                    Thread.join();
+                }
+            }
+        } controlReaderGuard{setup, controlReader};
+
+        // While the direct read is not acked, the EOF must be deferred: no
+        // control stream messages at all are expected in this window (nothing
+        // else is in flight, so any message seen here is the bug).
+        Sleep(TDuration::Seconds(3));
+        {
+            std::lock_guard lock(controlMsgsMutex);
+            UNIT_ASSERT_C(controlMsgs.empty(),
+                "Unexpected control stream message while direct read is un-acked: expected deferred end_partition_session");
+        }
+
+        // Acks go over the control stream; concurrent Write from the main
+        // thread with the background Read is the intended gRPC usage. The
+        // server must flush the deferred EOF to the control stream once the
+        // last in-flight direct read is acked.
+        Cerr << "XXXXX Send direct read ack\n";
+        Ydb::Topic::StreamReadMessage::FromClient ackReq;
+        auto& ack = *ackReq.mutable_direct_read_ack();
+        ack.set_partition_session_id(assignId);
+        ack.set_direct_read_id(1);
+        UNIT_ASSERT(setup.ControlStream->Write(ackReq));
+
+        auto deadline = TInstant::Now() + TDuration::Seconds(10);
+        while (!eofSeen.load() && TInstant::Now() < deadline) {
+            Sleep(TDuration::MilliSeconds(100));
+        }
+        UNIT_ASSERT_C(eofSeen.load(), "Timed out waiting for end_partition_session after the direct read ack");
+
+        {
+            std::lock_guard lock(controlMsgsMutex);
+            UNIT_ASSERT_VALUES_EQUAL(controlMsgs.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(controlMsgs[0].end_partition_session().partition_session_id(), assignId);
+        }
+
+        controlReaderGuard.Join();
     }
 
     Y_UNIT_TEST(DirectReadBadCases) {
@@ -1920,6 +2129,8 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         server.EnablePQLogs({ NKikimrServices::KQP_PROXY }, NLog::EPriority::PRI_EMERG);
         server.EnablePQLogs({ NKikimrServices::FLAT_TX_SCHEMESHARD }, NLog::EPriority::PRI_ERROR);
 
+        const TString databaseName = "/" + server.GetServerSettings().DomainName;
+        rcontext.AddMetadata(NYdb::YDB_DATABASE_HEADER, databaseName);
         rcontext.AddMetadata("x-ydb-auth-ticket", "user@" BUILTIN_ACL_DOMAIN);
 
         std::vector<std::pair<std::string, std::vector<std::string>>> permissions;
@@ -2058,18 +2269,248 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
 
     }
 
-    Y_UNIT_TEST(TopicServiceCommitOffset) {
-        TPersQueueV1TestServer server;
-        SET_LOCALS;
-        MAKE_INSECURE_STUB(Ydb::Topic::V1::TopicService);
-        server.EnablePQLogs({ NKikimrServices::PQ_METACACHE, NKikimrServices::PQ_READ_PROXY });
-        server.EnablePQLogs({ NKikimrServices::KQP_PROXY }, NLog::EPriority::PRI_EMERG);
-        server.EnablePQLogs({ NKikimrServices::FLAT_TX_SCHEMESHARD }, NLog::EPriority::PRI_ERROR);
-        server.EnablePQLogs({ NKikimrServices::PERSQUEUE }, NLog::EPriority::PRI_DEBUG);
+    THolder<NPersQueue::TTestServer> SetupLbFederationServer() {
+        const TString dbRoot = "/Root/LbAccount";
+        auto settings = PQSettings(0).SetDomainName("Root").SetNodeCount(1);
+        settings.PQConfig.MutablePQDiscoveryConfig()->SetLbUserDatabaseRoot(dbRoot);
+        settings.PQConfig.SetTestDatabaseRoot(dbRoot);
+        settings.PQConfig.SetTopicsAreFirstClassCitizen(false);
 
-        auto driver = pqClient->GetDriver();
+        auto server = MakeHolder<NPersQueue::TTestServer>(settings, true);
+        server->EnableLogs({ NKikimrServices::PQ_READ_PROXY, NKikimrServices::PQ_WRITE_PROXY });
+        server->AnnoyingClient->MkDir("/Root", "LbAccount");
+        server->AnnoyingClient->MkDir("/Root/LbAccount", "account");
+        return server;
+    }
+
+    THolder<NPersQueue::TTestServer> SetupLbFederationServerWithTopic(
+            const TString& shortTopicName, ui64 partsCount,
+            const std::vector<TString>& consumers = {"user"})
+    {
+        auto server = SetupLbFederationServer();
+        server->AnnoyingClient->CreateTopicNoLegacy(
+            "/Root/LbAccount/account/" + shortTopicName, partsCount,
+            /*doWait=*/true, /*canWrite=*/true, "dc1", consumers, "account");
+        server->WaitInit("account/" + shortTopicName);
+        return server;
+    }
+
+    Y_UNIT_TEST_QUAD(ClientDataWrites, enableClientModifications, topicProtocol) {
+        auto settings = PQSettings();
+        settings.PQConfig.SetTopicsAreFirstClassCitizen(true);
+        settings.PQConfig.SetUseSrcIdMetaMappingInFirstClass(false);
+
+        NPersQueue::TTestServer server(settings);
+        const TString topic = "/Root/PQ/client-data-writes";
+        server.AnnoyingClient->CreateTopicNoLegacy(topic, 1);
+
+        // The test server populates its cluster configuration tables through SQL during initialization.
+        server.CleverServer->GetRuntime()->GetAppData().FeatureFlags.SetEnableClientModifications(enableClientModifications);
+        auto channel = grpc::CreateChannel("localhost:" + ToString(server.GrpcPort), grpc::InsecureChannelCredentials());
+
+        for (size_t size : {size_t(16), size_t(600 * 1024)}) {
+            grpc::ClientContext context;
+            context.AddMetadata("x-ydb-database", "/Root");
+            context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(30));
+
+            auto stream = [&] {
+                if constexpr (topicProtocol) {
+                    return Ydb::Topic::V1::TopicService::NewStub(channel)->StreamWrite(&context);
+                } else {
+                    return Ydb::PersQueue::V1::PersQueueService::NewStub(channel)->StreamingWrite(&context);
+                }
+            }();
+
+            std::conditional_t<topicProtocol, Ydb::Topic::StreamWriteMessage::FromClient,
+                Ydb::PersQueue::V1::StreamingWriteClientMessage> request;
+            std::conditional_t<topicProtocol, Ydb::Topic::StreamWriteMessage::FromServer,
+                Ydb::PersQueue::V1::StreamingWriteServerMessage> response;
+
+            auto* init = request.mutable_init_request();
+            init->set_message_group_id(ToString(size));
+
+            if constexpr (topicProtocol) {
+                init->set_path(topic);
+                init->set_producer_id(ToString(size));
+            } else {
+                init->set_topic(topic);
+            }
+
+            UNIT_ASSERT(stream->Write(request));
+            UNIT_ASSERT(stream->Read(&response));
+            UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::SUCCESS, response.ShortDebugString());
+
+            request.Clear();
+            auto* write = request.mutable_write_request();
+            const TString data(size, 'x');
+
+            if constexpr (topicProtocol) {
+                write->set_codec(Ydb::Topic::CODEC_RAW);
+                for (ui32 i = 1; i <= 2; ++i) {
+                    auto* message = write->add_messages();
+                    message->set_seq_no(i);
+                    message->set_data(data);
+                    message->set_uncompressed_size(size);
+                }
+            } else {
+                for (ui32 i = 1; i <= 2; ++i) {
+                    write->add_sequence_numbers(i);
+                    write->add_message_sizes(size);
+                    write->add_created_at_ms(TInstant::Now().MilliSeconds());
+                    write->add_sent_at_ms(TInstant::Now().MilliSeconds());
+                    write->add_blocks_offsets(i - 1);
+                    write->add_blocks_part_numbers(0);
+                    write->add_blocks_message_counts(1);
+                    write->add_blocks_uncompressed_sizes(size);
+                    write->add_blocks_headers(TString(1, '\0'));
+                    write->add_blocks_data(data);
+                }
+            }
+
+            UNIT_ASSERT(stream->Write(request));
+            UNIT_ASSERT(stream->Read(&response));
+            UNIT_ASSERT_VALUES_EQUAL_C(response.status(),
+                enableClientModifications ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::PRECONDITION_FAILED,
+                response.ShortDebugString());
+
+            if (!enableClientModifications) {
+                UNIT_ASSERT_STRING_CONTAINS(response.ShortDebugString(), "Client data writes are disabled");
+            }
+
+            context.TryCancel();
+        }
+    }
+
+    Y_UNIT_TEST_QUAD(ClientModificationsStreamOffsets, enableClientModifications, topicProtocol) {
+        for (bool initialCommit : {false, true}) {
+            auto server = SetupLbFederationServerWithTopic("topic1", 1, {"user"});
+            const TString topic = "account/topic1";
+
+            NYdb::TDriver driver(NYdb::TDriverConfig()
+                .SetEndpoint(TStringBuilder() << "localhost:" << server->GrpcPort).SetDatabase("/Root"));
+
+            auto writer = CreateSimpleWriter(driver, topic, "source");
+            UNIT_ASSERT(writer->Write(TString(initialCommit ? 600 * 1024 : 16, 'x'), 1));
+            UNIT_ASSERT(writer->Close(TDuration::Seconds(10)));
+
+            server->CleverServer->GetRuntime()->GetAppData().FeatureFlags.SetEnableClientModifications(enableClientModifications);
+            auto channel = grpc::CreateChannel("localhost:" + ToString(server->GrpcPort), grpc::InsecureChannelCredentials());
+
+            grpc::ClientContext context;
+            context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(30));
+            auto stream = [&] {
+                if constexpr (topicProtocol) {
+                    return Ydb::Topic::V1::TopicService::NewStub(channel)->StreamRead(&context);
+                } else {
+                    return Ydb::PersQueue::V1::PersQueueService::NewStub(channel)->MigrationStreamingRead(&context);
+                }
+            }();
+
+            std::conditional_t<topicProtocol, Ydb::Topic::StreamReadMessage::FromClient,
+                Ydb::PersQueue::V1::MigrationStreamingReadClientMessage> request;
+            std::conditional_t<topicProtocol, Ydb::Topic::StreamReadMessage::FromServer,
+                Ydb::PersQueue::V1::MigrationStreamingReadServerMessage> response;
+
+            auto* init = request.mutable_init_request();
+            init->set_consumer("user");
+            if constexpr (topicProtocol) {
+                init->add_topics_read_settings()->set_path(topic);
+            } else {
+                init->add_topics_read_settings()->set_topic(topic);
+                init->set_ranges_mode(true);
+            }
+            UNIT_ASSERT(stream->Write(request));
+            UNIT_ASSERT(stream->Read(&response));
+            UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::SUCCESS, response.ShortDebugString());
+            UNIT_ASSERT(stream->Read(&response));
+            UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::SUCCESS, response.ShortDebugString());
+
+            request.Clear();
+
+            ui64 assignId;
+            if constexpr (topicProtocol) {
+                assignId = response.start_partition_session_request().partition_session().partition_session_id();
+                auto* start = request.mutable_start_partition_session_response();
+                start->set_partition_session_id(assignId);
+
+                if (initialCommit) {
+                    start->set_read_offset(1);
+                    start->set_commit_offset(1);
+                }
+            } else {
+                assignId = response.assigned().assign_id();
+                auto* start = request.mutable_start_read();
+                start->set_assign_id(assignId);
+
+                if (initialCommit) {
+                    start->set_read_offset(1);
+                    start->set_commit_offset(1);
+                }
+            }
+            UNIT_ASSERT(stream->Write(request));
+
+            if (!initialCommit) {
+                request.Clear();
+
+                if constexpr (topicProtocol) {
+                    request.mutable_read_request()->set_bytes_size(2_MB);
+                } else {
+                    request.mutable_read();
+                }
+
+                UNIT_ASSERT(stream->Write(request));
+                UNIT_ASSERT(stream->Read(&response));
+                UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::SUCCESS, response.ShortDebugString());
+                request.Clear();
+
+                if constexpr (topicProtocol) {
+                    auto* commit = request.mutable_commit_offset_request()->add_commit_offsets();
+                    commit->set_partition_session_id(assignId);
+                    auto* range = commit->add_offsets();
+                    range->set_start(0);
+                    range->set_end(1);
+                } else {
+                    auto* range = request.mutable_commit()->add_offset_ranges();
+                    range->set_assign_id(assignId);
+                    range->set_start_offset(0);
+                    range->set_end_offset(1);
+                }
+
+                UNIT_ASSERT(stream->Write(request));
+            }
+
+            if (!enableClientModifications || !initialCommit) {
+                UNIT_ASSERT(stream->Read(&response));
+
+                if (enableClientModifications) {
+                    UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::SUCCESS, response.ShortDebugString());
+                } else {
+                    UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::PRECONDITION_FAILED, response.ShortDebugString());
+                    UNIT_ASSERT_STRING_CONTAINS(response.ShortDebugString(), "Consumer offset commits are disabled");
+                }
+            }
+
+            context.TryCancel();
+            stream->Finish();
+        }
+    }
+
+    Y_UNIT_TEST(TopicServiceCommitOffset) {
+        auto server = SetupLbFederationServerWithTopic("topic1", 1, {"user"});
+        server->EnableLogs({ NKikimrServices::PQ_METACACHE, NKikimrServices::PQ_READ_PROXY });
+        server->EnableLogs({ NKikimrServices::KQP_PROXY }, NLog::EPriority::PRI_EMERG);
+        server->EnableLogs({ NKikimrServices::FLAT_TX_SCHEMESHARD }, NLog::EPriority::PRI_ERROR);
+        server->EnableLogs({ NKikimrServices::PERSQUEUE }, NLog::EPriority::PRI_DEBUG);
+
+        const TString topicPath = "account/topic1";
+
+        auto Channel_ = grpc::CreateChannel("localhost:" + ToString(server->GrpcPort), grpc::InsecureChannelCredentials());
+
+        NYdb::TDriverConfig driverCfg;
+        driverCfg.SetEndpoint(TStringBuilder() << "localhost:" << server->GrpcPort).SetDatabase("/Root");
+        NYdb::TDriver driver(driverCfg);
         {
-            auto writer = CreateSimpleWriter(*driver, "acc/topic1", "source");
+            auto writer = CreateSimpleWriter(driver, topicPath, "source");
             for (int i = 1; i < 17; ++i) {
                 bool res = writer->Write("valuevaluevalue" + ToString(i), i);
                 UNIT_ASSERT(res);
@@ -2081,6 +2522,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         auto TopicStubP_ = Ydb::Topic::V1::TopicService::NewStub(Channel_);
 
         grpc::ClientContext readContext;
+        readContext.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(30));
         auto readStream = TopicStubP_ -> StreamRead(&readContext);
         UNIT_ASSERT(readStream);
 
@@ -2090,7 +2532,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             Ydb::Topic::StreamReadMessage::FromClient req;
             Ydb::Topic::StreamReadMessage::FromServer resp;
 
-            req.mutable_init_request()->add_topics_read_settings()->set_path("acc/topic1");
+            req.mutable_init_request()->add_topics_read_settings()->set_path(topicPath);
 
             req.mutable_init_request()->set_consumer("user");
 
@@ -2105,7 +2547,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             // await and confirm StartPartitionSessionRequest from server
             UNIT_ASSERT(readStream->Read(&resp));
             UNIT_ASSERT(resp.server_message_case() == Ydb::Topic::StreamReadMessage::FromServer::kStartPartitionSessionRequest);
-            UNIT_ASSERT_VALUES_EQUAL(resp.start_partition_session_request().partition_session().path(), "acc/topic1");
+            UNIT_ASSERT_VALUES_EQUAL(resp.start_partition_session_request().partition_session().path(), topicPath);
             UNIT_ASSERT(resp.start_partition_session_request().partition_session().partition_id() == 0);
             UNIT_ASSERT(resp.start_partition_session_request().committed_offset() == 0);
 
@@ -2139,7 +2581,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             Ydb::Topic::CommitOffsetRequest req;
             Ydb::Topic::CommitOffsetResponse resp;
 
-            req.set_path("/Root/PQ/rt3.dc1--acc--topic1");
+            req.set_path(topicPath);
             req.set_consumer("user");
             req.set_offset(5);
             grpc::ClientContext rcontext;
@@ -2158,38 +2600,112 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
 
             req.mutable_read_request()->set_bytes_size(10000);
 
-            // auto commit = req.mutable_commit_offset_request()->add_commit_offsets();
-            // commit->set_partition_session_id(assignId);
-
-            // auto offsets = commit->add_offsets();
-            // offsets->set_start(0);
-            // offsets->set_end(7);
-
-            if (!readStream->Write(req)) {
-                ythrow yexception() << "write fail";
-            }
-
-            UNIT_ASSERT(readStream->Read(&resp));
-            Cerr << "=== Got response (expect session expired): " << resp.ShortDebugString() << Endl;
+            // Strict CommitOffset kills the read session. The proxy may already
+            // have closed the stream with SESSION_EXPIRED (HasData invalidation),
+            // in which case Write fails; that is a valid race, not a product error.
+            const bool wrote = readStream->Write(req);
+            UNIT_ASSERT_C(readStream->Read(&resp),
+                TStringBuilder() << "expected a stream response after CommitOffset, wrote=" << wrote);
+            Cerr << "=== Got response (expect session expired, wrote=" << wrote << "): "
+                 << resp.ShortDebugString() << Endl;
             UNIT_ASSERT_VALUES_EQUAL(resp.status(), Ydb::StatusIds::SESSION_EXPIRED);
         }
     }
 
-    Y_UNIT_TEST(TopicServiceCommitOffsetBadOffsets) {
-        TPersQueueV1TestServer server;
-        SET_LOCALS;
-        MAKE_INSECURE_STUB(Ydb::Topic::V1::TopicService);
-        server.EnablePQLogs({ NKikimrServices::PQ_METACACHE, NKikimrServices::PQ_READ_PROXY });
-        server.EnablePQLogs({ NKikimrServices::KQP_PROXY }, NLog::EPriority::PRI_EMERG);
-        server.EnablePQLogs({ NKikimrServices::FLAT_TX_SCHEMESHARD }, NLog::EPriority::PRI_ERROR);
-        server.EnablePQLogs({ NKikimrServices::PERSQUEUE }, NLog::EPriority::PRI_DEBUG);
+    // CommitOffset while the partition actor is waiting for data via HasData must close the
+    // stream with SESSION_EXPIRED without the client sending another Read.
+    Y_UNIT_TEST(TopicServiceCommitOffsetWhileWaitingForData) {
+        auto server = SetupLbFederationServerWithTopic("topic_wait_hasdata", 1, {"user"});
+        server->EnableLogs({ NKikimrServices::PQ_METACACHE, NKikimrServices::PQ_READ_PROXY });
+        server->EnableLogs({ NKikimrServices::KQP_PROXY }, NLog::EPriority::PRI_EMERG);
+        server->EnableLogs({ NKikimrServices::FLAT_TX_SCHEMESHARD }, NLog::EPriority::PRI_ERROR);
+        server->EnableLogs({ NKikimrServices::PERSQUEUE }, NLog::EPriority::PRI_DEBUG);
 
+        const TString topicPath = "account/topic_wait_hasdata";
+
+        auto Channel_ = grpc::CreateChannel("localhost:" + ToString(server->GrpcPort), grpc::InsecureChannelCredentials());
+        auto TopicStubP_ = Ydb::Topic::V1::TopicService::NewStub(Channel_);
+
+        grpc::ClientContext readContext;
+        readContext.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(30));
+        auto readStream = TopicStubP_->StreamRead(&readContext);
+        UNIT_ASSERT(readStream);
+
+        // Empty topic: after StartPartitionSession the partition actor enters WaitForData / HasData.
+        {
+            Ydb::Topic::StreamReadMessage::FromClient req;
+            Ydb::Topic::StreamReadMessage::FromServer resp;
+
+            req.mutable_init_request()->add_topics_read_settings()->set_path(topicPath);
+            req.mutable_init_request()->set_consumer("user");
+
+            if (!readStream->Write(req)) {
+                ythrow yexception() << "write fail";
+            }
+            UNIT_ASSERT(readStream->Read(&resp));
+            UNIT_ASSERT(resp.server_message_case() == Ydb::Topic::StreamReadMessage::FromServer::kInitResponse);
+
+            UNIT_ASSERT(readStream->Read(&resp));
+            UNIT_ASSERT(resp.server_message_case() == Ydb::Topic::StreamReadMessage::FromServer::kStartPartitionSessionRequest);
+            UNIT_ASSERT_VALUES_EQUAL(resp.start_partition_session_request().partition_session().path(), topicPath);
+
+            const i64 assignId = resp.start_partition_session_request().partition_session().partition_session_id();
+            req.Clear();
+            req.mutable_start_partition_session_response()->set_partition_session_id(assignId);
+            req.mutable_start_partition_session_response()->set_read_offset(0);
+            if (!readStream->Write(req)) {
+                ythrow yexception() << "write fail";
+            }
+        }
+
+        // Let HasData reach the tablet and stay pending (no data on empty topic).
+        Sleep(TDuration::Seconds(1));
+
+        {
+            Ydb::Topic::CommitOffsetRequest req;
+            Ydb::Topic::CommitOffsetResponse resp;
+
+            req.set_path(topicPath);
+            req.set_consumer("user");
+            req.set_offset(0);
+            grpc::ClientContext rcontext;
+
+            auto status = TopicStubP_->CommitOffset(&rcontext, req, &resp);
+
+            Cerr << resp << "\n";
+            UNIT_ASSERT(status.ok());
+            UNIT_ASSERT_VALUES_EQUAL(resp.operation().status(), Ydb::StatusIds::SUCCESS);
+        }
+
+        {
+            Ydb::Topic::StreamReadMessage::FromServer resp;
+            UNIT_ASSERT(readStream->Read(&resp));
+            Cerr << "=== Got response (expect session expired via HasData invalidate): "
+                 << resp.ShortDebugString() << Endl;
+            UNIT_ASSERT_VALUES_EQUAL(resp.status(), Ydb::StatusIds::SESSION_EXPIRED);
+            UNIT_ASSERT_GE(resp.issues_size(), 1);
+            UNIT_ASSERT_STRING_CONTAINS(resp.issues(0).message(), "no such session");
+        }
+    }
+
+    Y_UNIT_TEST(TopicServiceCommitOffsetBadOffsets) {
+        auto server = SetupLbFederationServer();
+        server->EnableLogs({ NKikimrServices::PQ_METACACHE, NKikimrServices::PQ_READ_PROXY });
+        server->EnableLogs({ NKikimrServices::KQP_PROXY }, NLog::EPriority::PRI_EMERG);
+        server->EnableLogs({ NKikimrServices::FLAT_TX_SCHEMESHARD }, NLog::EPriority::PRI_ERROR);
+        server->EnableLogs({ NKikimrServices::PERSQUEUE }, NLog::EPriority::PRI_DEBUG);
+
+        const TString topicPath = "account/topic2";
+        const TString fullTopicPath = "/Root/LbAccount/account/topic2";
+
+        auto Channel_ = grpc::CreateChannel("localhost:" + ToString(server->GrpcPort), grpc::InsecureChannelCredentials());
         auto TopicStubP_ = Ydb::Topic::V1::TopicService::NewStub(Channel_);
 
         {
             Ydb::Topic::CreateTopicRequest request;
             Ydb::Topic::CreateTopicResponse response;
-            request.set_path(TStringBuilder() << "/Root/PQ/rt3.dc1--acc--topic2");
+            request.set_path(fullTopicPath);
+            (*request.mutable_attributes())["_federation_account"] = "account";
 
             request.set_retention_storage_mb(1);
 
@@ -2206,13 +2722,15 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             Cerr << response << "\n" << res << "\n";
             UNIT_ASSERT_VALUES_EQUAL(response.operation().status(), Ydb::StatusIds::SUCCESS);
 
-            server.Server->AnnoyingClient->WaitTopicInit("acc/topic2");
-            server.Server->AnnoyingClient->AddTopic("acc/topic2");
+            server->AnnoyingClient->WaitTopicInit(topicPath);
+            server->AnnoyingClient->AddTopic(fullTopicPath, "dc1");
         }
 
-        auto driver = pqClient->GetDriver();
+        NYdb::TDriverConfig driverCfg;
+        driverCfg.SetEndpoint(TStringBuilder() << "localhost:" << server->GrpcPort).SetDatabase("/Root");
+        NYdb::TDriver driver(driverCfg);
         {
-            auto writer = CreateSimpleWriter(*driver, "acc/topic2", "source", /*partitionGroup=*/{}, /*codec=*/{"raw"});
+            auto writer = CreateSimpleWriter(driver, topicPath, "source", /*partitionGroup=*/{}, /*codec=*/{"raw"});
             TString blob{1_MB, 'x'};
             for (int i = 1; i <= 20; ++i) {
                 bool res = writer->Write(blob + ToString(i), i);
@@ -2226,8 +2744,8 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         {
             using namespace NYdb::NTopic;
             auto settings = TDescribeTopicSettings().IncludeStats(true);
-            auto client = TTopicClient(server.Server->GetDriver());
-            auto desc = client.DescribeTopic("/Root/PQ/rt3.dc1--acc--topic2", settings)
+            auto client = TTopicClient(driver);
+            auto desc = client.DescribeTopic(fullTopicPath, settings)
                             .ExtractValueSync()
                             .GetTopicDescription();
             Cerr << ">>>Describe result: partitions count is " << desc.GetTotalPartitionsCount() << Endl;
@@ -2244,7 +2762,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
                 .EndAddConsumer()
                 .BeginAddConsumer("second-consumer").Important(true)
                 .EndAddConsumer();
-            auto res = client.AlterTopic("/Root/PQ/rt3.dc1--acc--topic2", alterSettings);
+            auto res = client.AlterTopic(fullTopicPath, alterSettings);
             res.Wait();
             Cerr << res.GetValue().IsSuccess() << " " << res.GetValue().GetIssues().ToString() << "\n";
             UNIT_ASSERT(res.GetValue().IsSuccess());
@@ -2256,7 +2774,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             Ydb::Topic::CommitOffsetRequest req;
             Ydb::Topic::CommitOffsetResponse resp;
 
-            req.set_path("/Root/PQ/rt3.dc1--acc--topic2");
+            req.set_path(topicPath);
             req.set_consumer("first-consumer");
             req.set_offset(25);
 
@@ -2274,7 +2792,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             Ydb::Topic::CommitOffsetRequest req;
             Ydb::Topic::CommitOffsetResponse resp;
 
-            req.set_path("/Root/PQ/rt3.dc1--acc--topic2");
+            req.set_path(topicPath);
             req.set_consumer("first-consumer");
             req.set_offset(3);
 
@@ -2292,7 +2810,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             Ydb::Topic::CommitOffsetRequest req;
             Ydb::Topic::CommitOffsetResponse resp;
 
-            req.set_path("/Root/PQ/rt3.dc1--acc--topic2");
+            req.set_path(topicPath);
             req.set_consumer("first-consumer");
             req.set_offset(18);
 
@@ -2311,7 +2829,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             Ydb::Topic::CommitOffsetRequest req;
             Ydb::Topic::CommitOffsetResponse resp;
 
-            req.set_path("/Root/PQ/rt3.dc1--acc--topic2");
+            req.set_path(topicPath);
             req.set_consumer("second-consumer");
             req.set_offset(18);
 
@@ -2329,7 +2847,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             Ydb::Topic::CommitOffsetRequest req;
             Ydb::Topic::CommitOffsetResponse resp;
 
-            req.set_path("/Root/PQ/rt3.dc1--acc--topic2");
+            req.set_path(topicPath);
             req.set_consumer("second-consumer");
             req.set_offset(3);
 
@@ -2347,7 +2865,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             Ydb::Topic::CommitOffsetRequest req;
             Ydb::Topic::CommitOffsetResponse resp;
 
-            req.set_path("/Root/PQ/rt3.dc1--acc--topic2");
+            req.set_path(topicPath);
             req.set_consumer("second-consumer");
             req.set_offset(25);
 
@@ -2717,6 +3235,172 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         UNIT_ASSERT(readStream->Read(&resp));
         Cerr << "Got read response " << resp << "\n";
         UNIT_ASSERT_C(resp.server_message_case() == Ydb::Topic::StreamReadMessage::FromServer::kReadResponse, resp);
+    }
+
+    enum class ECustomCodecsMode {
+        None,
+        Known,
+        Mixed,
+        CustomOnly,
+    };
+
+    static  TVector<i32> GetCustomCodecs(ECustomCodecsMode customCodecsMode) {
+        TVector<i32> customCodecs;
+        switch (customCodecsMode) {
+            case ECustomCodecsMode::None:
+                break;
+            case ECustomCodecsMode::Known:
+                customCodecs = {Ydb::Topic::CODEC_RAW, Ydb::Topic::CODEC_ZSTD};
+                break;
+            case ECustomCodecsMode::Mixed:
+                customCodecs = {Ydb::Topic::CODEC_RAW, Ydb::Topic::CODEC_CUSTOM + 5, Ydb::Topic::CODEC_ZSTD, Ydb::Topic::CODEC_CUSTOM + 7};
+                break;
+            case ECustomCodecsMode::CustomOnly:
+                customCodecs = {Ydb::Topic::CODEC_CUSTOM, Ydb::Topic::CODEC_CUSTOM + 1};
+                break;
+        }
+        return customCodecs;
+    }
+
+    static void TopicServiceCustomCodecsInInitResponse(const ECustomCodecsMode customCodecsMode) {
+        NPersQueue::TTestServer server;
+        server.EnableLogs({NKikimrServices::PQ_READ_PROXY});
+
+        auto channel = grpc::CreateChannel("localhost:" + ToString(server.GrpcPort), grpc::InsecureChannelCredentials());
+        auto topicStub = Ydb::Topic::V1::TopicService::NewStub(channel);
+
+        const TString topicShortName = "acc/custom-codecs-topic";
+        TVector<i32> customCodecs = GetCustomCodecs(customCodecsMode);
+        {
+            Ydb::Topic::CreateTopicRequest request;
+            Ydb::Topic::CreateTopicResponse response;
+            request.set_path("/Root/PQ/rt3.dc1--acc--custom-codecs-topic");
+            request.mutable_partitioning_settings()->set_min_active_partitions(1);
+            for (const auto codec : customCodecs) {
+                request.mutable_supported_codecs()->add_codecs(static_cast<Ydb::Topic::Codec>(codec));
+            }
+            request.add_consumers()->set_name("user");
+
+            grpc::ClientContext rcontext;
+            auto status = topicStub->CreateTopic(&rcontext, request, &response);
+            UNIT_ASSERT(status.ok());
+            UNIT_ASSERT_VALUES_EQUAL(response.operation().status(), Ydb::StatusIds::SUCCESS);
+
+            server.AnnoyingClient->WaitTopicInit(topicShortName);
+            server.AnnoyingClient->AddTopic(topicShortName);
+        }
+
+        grpc::ClientContext wcontext;
+        auto writeStream = topicStub->StreamWrite(&wcontext);
+        UNIT_ASSERT(writeStream);
+
+        Ydb::Topic::StreamWriteMessage::FromClient req;
+        Ydb::Topic::StreamWriteMessage::FromServer resp;
+        req.mutable_init_request()->set_path(topicShortName);
+        req.mutable_init_request()->set_producer_id("producer");
+        req.mutable_init_request()->set_message_group_id("producer");
+
+        UNIT_ASSERT(writeStream->Write(req));
+        UNIT_ASSERT(writeStream->Read(&resp));
+        Cerr << "===Got init response: " << resp.ShortDebugString() << Endl;
+        UNIT_ASSERT_VALUES_EQUAL(resp.status(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(resp.server_message_case() == Ydb::Topic::StreamWriteMessage::FromServer::kInitResponse);
+
+        const auto& initCodecs = resp.init_response().supported_codecs().codecs();
+        TVector<i32> gotCodecs(initCodecs.begin(), initCodecs.end());
+        Sort(customCodecs);
+        Sort(gotCodecs);
+        UNIT_ASSERT_VALUES_EQUAL_C(gotCodecs, customCodecs, resp.init_response().ShortDebugString());
+    }
+
+    Y_UNIT_TEST(TopicServiceCustomCodecsInInitResponseNone) {
+        TopicServiceCustomCodecsInInitResponse(ECustomCodecsMode::None);
+    }
+
+    Y_UNIT_TEST(TopicServiceCustomCodecsInInitResponseKnown) {
+        TopicServiceCustomCodecsInInitResponse(ECustomCodecsMode::Known);
+    }
+
+    Y_UNIT_TEST(TopicServiceCustomCodecsInInitResponseMixed) {
+        TopicServiceCustomCodecsInInitResponse(ECustomCodecsMode::Mixed);
+    }
+
+    Y_UNIT_TEST(TopicServiceCustomCodecsInInitResponseCustomOnly) {
+        TopicServiceCustomCodecsInInitResponse(ECustomCodecsMode::CustomOnly);
+    }
+
+    static void PersQueueServiceCustomCodecsInInitResponse(const ECustomCodecsMode customCodecsMode) {
+        NPersQueue::TTestServer server;
+        server.EnableLogs({NKikimrServices::PQ_WRITE_PROXY});
+
+        auto channel = grpc::CreateChannel("localhost:" + ToString(server.GrpcPort), grpc::InsecureChannelCredentials());
+        auto topicStub = Ydb::Topic::V1::TopicService::NewStub(channel);
+        auto pqStub = Ydb::PersQueue::V1::PersQueueService::NewStub(channel);
+
+        const TString topicShortName = "acc/custom-codecs-topic-pqv1";
+        TVector<i32> customCodecs = GetCustomCodecs(customCodecsMode);
+        {
+            Ydb::Topic::CreateTopicRequest request;
+            Ydb::Topic::CreateTopicResponse response;
+            request.set_path("/Root/PQ/rt3.dc1--acc--custom-codecs-topic-pqv1");
+            request.mutable_partitioning_settings()->set_min_active_partitions(1);
+            for (const auto codec : customCodecs) {
+                request.mutable_supported_codecs()->add_codecs(static_cast<Ydb::Topic::Codec>(codec));
+            }
+            request.add_consumers()->set_name("user");
+
+            grpc::ClientContext rcontext;
+            auto status = topicStub->CreateTopic(&rcontext, request, &response);
+            UNIT_ASSERT(status.ok());
+            UNIT_ASSERT_VALUES_EQUAL(response.operation().status(), Ydb::StatusIds::SUCCESS);
+
+            server.AnnoyingClient->WaitTopicInit(topicShortName);
+            server.AnnoyingClient->AddTopic(topicShortName);
+        }
+
+        grpc::ClientContext wcontext;
+        auto writeStream = pqStub->StreamingWrite(&wcontext);
+        UNIT_ASSERT(writeStream);
+
+        Ydb::PersQueue::V1::StreamingWriteClientMessage req;
+        Ydb::PersQueue::V1::StreamingWriteServerMessage resp;
+        req.mutable_init_request()->set_topic(topicShortName);
+        req.mutable_init_request()->set_message_group_id("producer");
+
+        UNIT_ASSERT(writeStream->Write(req));
+        UNIT_ASSERT(writeStream->Read(&resp));
+        Cerr << "===Got init response: " << resp.ShortDebugString() << Endl;
+        UNIT_ASSERT_VALUES_EQUAL(resp.status(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(resp.server_message_case() == Ydb::PersQueue::V1::StreamingWriteServerMessage::kInitResponse);
+
+        TVector<i32> expectedCodecs;
+        for (const auto codec : customCodecs) {
+            if (Ydb::PersQueue::V1::Codec_IsValid(codec)) {
+                expectedCodecs.push_back(codec);
+            }
+        }
+
+        const auto& initCodecs = resp.init_response().supported_codecs();
+        TVector<i32> gotCodecs(initCodecs.begin(), initCodecs.end());
+        Sort(expectedCodecs);
+        Sort(gotCodecs);
+        UNIT_ASSERT_VALUES_EQUAL_C(gotCodecs, expectedCodecs, resp.init_response().ShortDebugString());
+    }
+
+    Y_UNIT_TEST(PersQueueServiceCustomCodecsInInitResponseNone) {
+        PersQueueServiceCustomCodecsInInitResponse(ECustomCodecsMode::None);
+    }
+
+    Y_UNIT_TEST(PersQueueServiceCustomCodecsInInitResponseKnown) {
+        PersQueueServiceCustomCodecsInInitResponse(ECustomCodecsMode::Known);
+    }
+
+    Y_UNIT_TEST(PersQueueServiceCustomCodecsInInitResponseMixed) {
+        PersQueueServiceCustomCodecsInInitResponse(ECustomCodecsMode::Mixed);
+    }
+
+    Y_UNIT_TEST(PersQueueServiceCustomCodecsInInitResponseCustomOnly) {
+        PersQueueServiceCustomCodecsInInitResponse(ECustomCodecsMode::CustomOnly);
     }
 
     Y_UNIT_TEST(SetupWriteSession) {
@@ -3252,23 +3936,41 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
 
     // expects that L2 size is 32Mb
     Y_UNIT_TEST(Cache) {
-        NPersQueue::TTestServer server(PQSettings(0).SetDomainName("Root").SetGrpcMaxMessageSize(48_MB));
-        server.AnnoyingClient->CreateTopic(DEFAULT_TOPIC_NAME, 1, 8_MB, 86400);
+        auto settings = PQSettings(0).SetDomainName("Root").SetGrpcMaxMessageSize(48_MB);
+        settings.PQConfig.MutableCompactionConfig()->SetBlobsCount(1);
+        settings.PQConfig.MutableCompactionConfig()->SetMaxBlobsCount(1);
+        settings.PQConfig.MutableCompactionConfig()->SetMaxWTimeLagSec(1);
+        settings.PQConfig.MutableCompactionConfig()->SetBlobsSize(1_MB);
+        NPersQueue::TTestServer server(settings);
+        // LowWatermark is not expressible via Topic API; msgbus create keeps 8MB.
+        server.AnnoyingClient->CreateTopicViaMsgBus(
+            TRequestCreatePQ(DEFAULT_TOPIC_NAME, 1, 0, 86400, 8_MB));
 
         server.EnableLogs({ NKikimrServices::FLAT_TX_SCHEMESHARD, NKikimrServices::PERSQUEUE });
 
         TString value(1_MB, 'x');
-        for (ui32 i = 0; i < 32; ++i)
+        for (ui32 i = 0; i < 32; ++i) {
             server.AnnoyingClient->WriteToPQ({DEFAULT_TOPIC_NAME, 0, "source1", i}, value);
+        }
 
         Cerr << ">>>>> 1" << Endl << Flush;
         auto info0 = server.AnnoyingClient->ReadFromPQ({DEFAULT_TOPIC_NAME, 0, 0, 16, "user"}, 16);
         Cerr << ">>>>> 2" << Endl << Flush;
         auto info16 = server.AnnoyingClient->ReadFromPQ({DEFAULT_TOPIC_NAME, 0, 16, 16, "user"}, 16);
 
-        UNIT_ASSERT_VALUES_EQUAL(info0.BlobsFromCache, 1);
-        UNIT_ASSERT_VALUES_EQUAL(info16.BlobsFromCache, 1);
-        UNIT_ASSERT_VALUES_EQUAL(info0.BlobsFromDisk + info16.BlobsFromDisk, 3);
+        auto readAfterCompaction = [&]() {
+            auto res = info0.BlobsFromCache == 2 && info16.BlobsFromCache == 1 && (info0.BlobsFromDisk + info16.BlobsFromDisk == 2);
+            if (!res) {
+                Cerr << "info0, from cache: " << info0.BlobsFromCache << ", info16 from cache: " << info16.BlobsFromCache << ", info0 from disk: " << info0.BlobsFromDisk << ", info16 from disk: " << info16.BlobsFromDisk << Endl << Flush;
+            }
+            return res;
+        };
+
+        auto readBeforeCompaction = [&]() {
+            return info0.BlobsFromCache == 1 && info16.BlobsFromCache == 1 && (info0.BlobsFromDisk + info16.BlobsFromDisk == 3);
+        };
+
+        UNIT_ASSERT(readAfterCompaction() || readBeforeCompaction());
 
         for (ui32 i = 0; i < 8; ++i)
             server.AnnoyingClient->WriteToPQ({DEFAULT_TOPIC_NAME, 0, "source1", 32+i}, value);
@@ -3318,7 +4020,12 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
     }
 
     Y_UNIT_TEST(CacheHead) {
-        NPersQueue::TTestServer server(PQSettings(0).SetDomainName("Root").SetGrpcMaxMessageSize(16_MB));
+        auto settings = PQSettings(0).SetDomainName("Root").SetGrpcMaxMessageSize(16_MB);
+        settings.PQConfig.MutableCompactionConfig()->SetBlobsCount(1);
+        settings.PQConfig.MutableCompactionConfig()->SetMaxBlobsCount(1);
+        settings.PQConfig.MutableCompactionConfig()->SetMaxWTimeLagSec(1);
+        settings.PQConfig.MutableCompactionConfig()->SetBlobsSize(1_MB);
+        NPersQueue::TTestServer server(settings);
         server.AnnoyingClient->CreateTopic(DEFAULT_TOPIC_NAME, 1, 6_MB, 86400);
 
         server.EnableLogs({ NKikimrServices::FLAT_TX_SCHEMESHARD, NKikimrServices::PERSQUEUE });
@@ -3333,15 +4040,16 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
 
             ui64 offset = seqNo;
             TString value(blobSize, 'a');
-            for (ui32 i = 0; i < count; ++i)
+            for (ui32 i = 0; i < count; ++i) {
                 server.AnnoyingClient->WriteToPQ({DEFAULT_TOPIC_NAME, 0, "source1", seqNo++}, value);
+            }
 
             auto info_half1 = server.AnnoyingClient->ReadFromPQ({DEFAULT_TOPIC_NAME, 0, offset, half, "user1"}, half);
             auto info_half2 = server.AnnoyingClient->ReadFromPQ({DEFAULT_TOPIC_NAME, 0, offset, half, "user1"}, half);
 
             UNIT_ASSERT(info_half1.BlobsFromCache > 0);
             UNIT_ASSERT(info_half2.BlobsFromCache > 0);
-            UNIT_ASSERT_VALUES_EQUAL(info_half1.BlobsFromDisk, 1); //Because of async compaction
+            UNIT_ASSERT_VALUES_EQUAL(info_half1.BlobsFromDisk, 0);
             UNIT_ASSERT_VALUES_EQUAL(info_half2.BlobsFromDisk, 0);
         }
     }
@@ -3567,10 +4275,10 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         writer.Write(SHORT_TOPIC_NAME, {"valuevaluevalue1"}, true, TString()); // Fail if user set empty token
         writer.Write(SHORT_TOPIC_NAME, {"valuevaluevalue1"}, true, "topic1@" BUILTIN_ACL_DOMAIN);
 
-        auto driver = server.AnnoyingClient->GetDriver();
+        const auto& driver = server.GetDriver();
 
 
-        ModifyTopicACL(driver, "/Root/PQ/" + DEFAULT_TOPIC_NAME, {{"topic1@" BUILTIN_ACL_DOMAIN, {"ydb.generic.write"}}});
+        ModifyTopicACL(&driver, "/Root/PQ/" + DEFAULT_TOPIC_NAME, {{"topic1@" BUILTIN_ACL_DOMAIN, {"ydb.generic.write"}}});
 
 
         writer2.Write(SHORT_TOPIC_NAME, {"valuevaluevalue1"}, false, "topic1@" BUILTIN_ACL_DOMAIN);
@@ -3581,7 +4289,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             std::shared_ptr<NYdb::ICredentialsProviderFactory> creds = std::make_shared<TTestCredentialsProviderFactory>("topic1@" BUILTIN_ACL_DOMAIN);
             dynamic_cast<TTestCredentialsProviderFactory*>(creds.get())->SetToken("topic1@" BUILTIN_ACL_DOMAIN);
 
-            auto writer = CreateWriter(*driver, SHORT_TOPIC_NAME, "123", {}, {}, {}, creds);
+            auto writer = CreateWriter(driver, SHORT_TOPIC_NAME, "123", {}, {}, {}, creds);
 
             auto msg = writer->GetEvent(true);
             UNIT_ASSERT(msg); // ReadyToAcceptEvent
@@ -3651,9 +4359,9 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
 
         server.CleverServer->GetRuntime()->GetAppData().PQConfig.SetRequireCredentialsInNewProtocol(true);
 
-        auto driver = server.AnnoyingClient->GetDriver();
+        const auto& driver = server.GetDriver();
 
-        ModifyTopicACL(driver, "/Root/PQ/" + topic2, {{"1@" BUILTIN_ACL_DOMAIN, {"ydb.generic.read"}},
+        ModifyTopicACL(&driver, "/Root/PQ/" + topic2, {{"1@" BUILTIN_ACL_DOMAIN, {"ydb.generic.read"}},
                                                       {"2@" BUILTIN_ACL_DOMAIN, {"ydb.generic.read"}},
                                                       {"user1@" BUILTIN_ACL_DOMAIN, {"ydb.generic.read"}},
                                                       {"user2@" BUILTIN_ACL_DOMAIN, {"ydb.generic.read"}}});
@@ -3672,7 +4380,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         writer.Read(shortTopic2Name, "user5", ticket1, true, false, true);
         writer.Read(shortTopic2Name, "user5", ticket2, true, false, true);
 
-        ModifyTopicACL(driver, "/Root/PQ/" + topic2, {{"user3@" BUILTIN_ACL_DOMAIN, {"ydb.generic.read"}}});
+        ModifyTopicACL(&driver, "/Root/PQ/" + topic2, {{"user3@" BUILTIN_ACL_DOMAIN, {"ydb.generic.read"}}});
 
 
         Cerr << "==== Writer - read\n";
@@ -3727,6 +4435,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             request.set_get_only_original(true);
             request.add_topics()->set_path(shortTopic2Name);
             grpc::ClientContext rcontext;
+            rcontext.AddMetadata("x-ydb-database", "/Root");
             if (i == 0) {
                 rcontext.AddMetadata("x-ydb-auth-ticket", "user_without_rights@" BUILTIN_ACL_DOMAIN);
             }
@@ -3841,6 +4550,83 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         //
         auto msg = reader->GetEvent(false);
         UNIT_ASSERT(!msg);
+    }
+
+    Y_UNIT_TEST(BalancerDisconnectWithFailedReleaseWrite) {
+        using TStreamContext = NRpcService::TLocalRpcBiStreamingCtx<
+            Ydb::Topic::StreamReadMessage::FromClient, Ydb::Topic::StreamReadMessage::FromServer>;
+
+        class TFailReleaseStreamContext : public TStreamContext {
+        public:
+            TFailReleaseStreamContext(const TActorSystem* actorSystem, TActorId owner,
+                                      TPromise<ui32> releaseAttemptsOnDestruction)
+                : TStreamContext(actorSystem, owner, {.Database = "/Root"})
+                , ReleaseAttemptsOnDestruction(std::move(releaseAttemptsOnDestruction))
+            {}
+
+            ~TFailReleaseStreamContext() override {
+                ReleaseAttemptsOnDestruction.SetValue(ReleaseAttempts);
+            }
+
+            bool Write(Ydb::Topic::StreamReadMessage::FromServer&& message,
+                       const grpc::WriteOptions& options) override {
+                if (message.has_stop_partition_session_request()) {
+                    ++ReleaseAttempts;
+                    return false;
+                }
+                return TStreamContext::Write(std::move(message), options);
+            }
+
+        private:
+            TPromise<ui32> ReleaseAttemptsOnDestruction;
+            ui32 ReleaseAttempts = 0;
+        };
+
+        NPersQueue::TTestServer server;
+        server.AnnoyingClient->CreateTopic(DEFAULT_TOPIC_NAME, 1);
+        auto* runtime = server.CleverServer->GetRuntime();
+        const auto edge = runtime->AllocateEdgeActor();
+        const auto timeout = TDuration::Seconds(10);
+        auto destroyed = NewPromise<ui32>();
+
+        runtime->Send(new IEventHandle(NGRpcProxy::V1::GetPQReadServiceActorID(), edge,
+            new NGRpcService::TEvStreamTopicReadRequest(
+                MakeIntrusive<TFailReleaseStreamContext>(runtime->GetActorSystem(0), edge, destroyed))));
+
+        auto attached = runtime->GrabEdgeEvent<TStreamContext::TRpcEvents::TEvActorAttached>(edge, timeout);
+        UNIT_ASSERT(attached);
+        const auto session = attached->Get()->RpcActor;
+        UNIT_ASSERT(runtime->GrabEdgeEvent<TStreamContext::TRpcEvents::TEvReadRequest>(edge, timeout));
+
+        auto init = MakeHolder<TStreamContext::TEvReadFinished>();
+        init->Success = true;
+        init->Record.mutable_init_request()->set_consumer("shared/user");
+        init->Record.mutable_init_request()->add_topics_read_settings()->set_path(TString(SHORT_TOPIC_NAME));
+        runtime->Send(new IEventHandle(session, edge, init.Release()));
+
+        auto acknowledgeWrite = [&] {
+            auto result = MakeHolder<TStreamContext::TEvWriteFinished>();
+            result->Success = true;
+            runtime->Send(new IEventHandle(session, edge, result.Release()));
+        };
+
+        using TEvWriteRequest = TStreamContext::TRpcEvents::TEvWriteRequest;
+        auto initResponse = runtime->GrabEdgeEvent<TEvWriteRequest>(edge, timeout);
+        UNIT_ASSERT(initResponse);
+        UNIT_ASSERT(initResponse->Get()->Message.has_init_response());
+        acknowledgeWrite();
+
+        auto assignment = runtime->GrabEdgeEvent<TEvWriteRequest>(edge, timeout);
+        UNIT_ASSERT(assignment);
+        UNIT_ASSERT(assignment->Get()->Message.has_start_partition_session_request());
+        acknowledgeWrite();
+
+        server.AnnoyingClient->RestartBalancerTablet(runtime, DEFAULT_TOPIC_NAME);
+
+        // The stream context is destroyed with the session after the handler returns.
+        auto result = destroyed.GetFuture();
+        UNIT_ASSERT(result.Wait(timeout));
+        UNIT_ASSERT_VALUES_EQUAL(result.GetValue(), 1);
     }
 
     Y_UNIT_TEST(CheckKillBalancer) {
@@ -5274,7 +6060,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
     }
 
     Y_UNIT_TEST(TestUncompressedSize) {
-        TRateLimiterTestSetup setup(NKikimrPQ::TPQConfig::TQuotingConfig::USER_PAYLOAD_SIZE);
+        TRateLimiterTestSetup setup;
 
         setup.CreateTopic("account/topic");
 
@@ -5318,7 +6104,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
     }
 
     Y_UNIT_TEST(TestReadQuotasSimple) {
-        TRateLimiterTestSetup setup(NKikimrPQ::TPQConfig::TQuotingConfig::USER_PAYLOAD_SIZE, 1000, 1000, true);
+        TRateLimiterTestSetup setup(1000, 1000, true);
 
         const TString topicPath = "acc/topic1";
         const TString consumerPath = "acc2/reader1";
@@ -5366,7 +6152,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         if (NSan::ASanIsOn()) {
             return;
         }
-        TRateLimiterTestSetup setup(NKikimrPQ::TPQConfig::TQuotingConfig::USER_PAYLOAD_SIZE, 1000, 1000, true);
+        TRateLimiterTestSetup setup(1000, 1000, true);
 
         const TString topicPath = "acc/topic1";
         const TString consumerPath = "acc2/reader1"; // don't create kesus resources
@@ -5653,9 +6439,11 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
 
     Y_UNIT_TEST(SchemeOperationsTest) {
         NPersQueue::TTestServer server;
-        server.EnableLogs({NKikimrServices::PQ_READ_PROXY, NKikimrServices::BLACKBOX_VALIDATOR });
+        server.EnableLogs({NKikimrServices::PQ_READ_PROXY, NKikimrServices::BLACKBOX_VALIDATOR, NKikimrServices::PQ_SCHEMA});
         TString topic1 = "rt3.dc1--acc--topic1";
         TString topic3 = "rt3.dc1--acc--topic3";
+        TString topic5 = "rt3.dc1--acc--topic5";
+        TString topicWithMessageLimits = "rt3.dc1--acc--topic-with-message-limits";
         server.AnnoyingClient->CreateTopic(topic1, 1);
         server.AnnoyingClient->CreateTopic(DEFAULT_TOPIC_NAME, 1);
         server.AnnoyingClient->CreateConsumer("user");
@@ -5676,6 +6464,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             request.set_path(TStringBuilder() << "/Root/PQ/" << topic3);
 
             grpc::ClientContext rcontext;
+            rcontext.AddMetadata("x-ydb-database", "/Root");
             rcontext.AddMetadata("x-ydb-auth-ticket", "user@" BUILTIN_ACL_DOMAIN);
 
             auto status = TopicStubP_->CreateTopic(&rcontext, request, &response);
@@ -5704,6 +6493,8 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             (*request.mutable_attributes())["_max_partition_storage_size"] = "1000";
             request.set_partition_write_speed_bytes_per_second(1000);
             request.set_partition_write_burst_bytes(1000);
+            request.set_partition_write_speed_messages_per_second(100000);
+            request.set_partition_write_burst_messages(50000);
 
             request.mutable_supported_codecs()->add_codecs(Ydb::Topic::CODEC_RAW);
             request.mutable_supported_codecs()->add_codecs(Ydb::Topic::CODEC_ZSTD);
@@ -5728,6 +6519,41 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
 
         }
 
+        {
+            Ydb::Topic::CreateTopicRequest request;
+            Ydb::Topic::CreateTopicResponse response;
+            request.set_path(TStringBuilder() << "/Root/PQ/" << topicWithMessageLimits);
+
+            request.mutable_partitioning_settings()->set_min_active_partitions(1);
+            request.mutable_retention_period()->set_seconds(TDuration::Days(1).Seconds());
+            request.set_partition_write_speed_bytes_per_second(1000);
+            request.set_partition_write_burst_bytes(1000);
+            request.set_partition_write_speed_messages_per_second(120);
+
+            grpc::ClientContext rcontext;
+            auto status = TopicStubP_->CreateTopic(&rcontext, request, &response);
+
+            UNIT_ASSERT(status.ok());
+            Ydb::Topic::CreateTopicResult res;
+            response.operation().result().UnpackTo(&res);
+            Cerr << response << "\n" << res << "\n";
+            UNIT_ASSERT_VALUES_EQUAL(response.operation().status(), Ydb::StatusIds::SUCCESS);
+            server.AnnoyingClient->AddTopic(topicWithMessageLimits);
+
+            Ydb::Topic::DescribeTopicRequest describeRequest;
+            Ydb::Topic::DescribeTopicResponse describeResponse;
+            describeRequest.set_path(TStringBuilder() << "/Root/PQ/" << topicWithMessageLimits);
+
+            grpc::ClientContext describeContext;
+            status = TopicStubP_->DescribeTopic(&describeContext, describeRequest, &describeResponse);
+            UNIT_ASSERT(status.ok());
+            Ydb::Topic::DescribeTopicResult describeResult;
+            describeResponse.operation().result().UnpackTo(&describeResult);
+            UNIT_ASSERT_VALUES_EQUAL(describeResponse.operation().status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(describeResult.partition_write_speed_messages_per_second(), 120);
+            UNIT_ASSERT_VALUES_EQUAL(describeResult.partition_write_burst_messages(), 120);
+        }
+
 
         auto driver = server.AnnoyingClient->GetDriver();
 
@@ -5743,6 +6569,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             Ydb::Topic::AlterTopicResponse response;
 
             grpc::ClientContext rcontext;
+            rcontext.AddMetadata("x-ydb-database", "/Root");
             if (auth)
                 rcontext.AddMetadata("x-ydb-auth-ticket", "user@" BUILTIN_ACL_DOMAIN);
 
@@ -5752,7 +6579,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             Ydb::Topic::AlterTopicResult res;
             response.operation().result().UnpackTo(&res);
             Cerr << response << "\n" << res << "\n";
-            UNIT_ASSERT_VALUES_EQUAL(response.operation().status(), statusCode);
+            UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), statusCode, response.operation().DebugString());
         };
 
         Ydb::Topic::AlterTopicRequest request;
@@ -5774,6 +6601,8 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         request.mutable_set_supported_codecs()->add_codecs(Ydb::Topic::CODEC_CUSTOM + 5);
 
         request.set_set_partition_write_speed_bytes_per_second(123);
+        request.set_set_partition_write_speed_messages_per_second(80000);
+        request.set_set_partition_write_burst_messages(40000);
         (*request.mutable_alter_attributes())["_max_partition_storage_size"] = "234";
         rr->set_name("consumer");
 
@@ -5867,14 +6696,15 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
       ExplicitChannelProfiles {
         PoolKind: "test"
       }
-      SourceIdMaxCounts: 6000000
+      WriteSpeedInMessagesPerSecond: 80000
+      BurstSizeInMessages: 40000
+      SourceIdMaxCounts: 100000
     }
     Version: 6
     LocalDC: true
     RequireAuthWrite: true
     RequireAuthRead: false
     Producer: "acc"
-    Ident: "acc"
     Topic: "topic3"
     DC: "dc1"
     FormatVersion: 0
@@ -5911,6 +6741,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
       Important: true
       Type: CONSUMER_TYPE_STREAMING
     }
+    ContentBasedDeduplication: false
   }
   ErrorCode: OK
 }
@@ -5926,6 +6757,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             Ydb::Topic::DescribeTopicResponse response;
             request.set_path(TStringBuilder() << "/Root/PQ/" << topic3);
             grpc::ClientContext rcontext;
+            rcontext.AddMetadata("x-ydb-database", "/Root");
             rcontext.AddMetadata("x-ydb-auth-ticket", "user@" BUILTIN_ACL_DOMAIN);
 
             auto status = TopicStubP_->DescribeTopic(&rcontext, request, &response);
@@ -6075,7 +6907,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             Ydb::Topic::DropTopicResult res;
             response.operation().result().UnpackTo(&res);
             Cerr << response << "\n" << res << "\n";
-            UNIT_ASSERT_VALUES_EQUAL(response.operation().status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS, response.ShortDebugString());
             server.AnnoyingClient->RemoveTopic(topic3);
         }
 
@@ -6091,7 +6923,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             Ydb::Topic::DropTopicResult res;
             response.operation().result().UnpackTo(&res);
             Cerr << response << "\n" << res << "\n";
-            UNIT_ASSERT_VALUES_EQUAL(response.operation().status(), Ydb::StatusIds::SCHEME_ERROR);
+            UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SCHEME_ERROR, response.ShortDebugString());
         }
 
         server.AnnoyingClient->CreateTopic("rt3.dc1--acc--topic5", 1); //ensure creation
@@ -6435,7 +7267,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             settings.PQConfig.AddClientServiceType()->SetName("SecondType");
         }
         NPersQueue::TTestServer server(settings);
-        server.EnableLogs({ NKikimrServices::PQ_READ_PROXY, NKikimrServices::BLACKBOX_VALIDATOR });
+        server.EnableLogs({ NKikimrServices::PQ_READ_PROXY, NKikimrServices::PQ_SCHEMA, NKikimrServices::BLACKBOX_VALIDATOR });
 
         std::unique_ptr<Ydb::PersQueue::V1::PersQueueService::Stub> pqStub;
 
@@ -6545,7 +7377,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             CreateTopicResult res;
             response.operation().result().UnpackTo(&res);
             Cerr << response << "\n" << res << "\n";
-            UNIT_ASSERT_VALUES_EQUAL(response.operation().status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS, response.operation().ShortDebugString());
         }
         checkDescribe({
             {.ConsumerName = "acc/consumer1", .ServiceType = "data-streams", .Important = true, .AvailabilityPeriod = TDuration::Zero()},
@@ -6846,6 +7678,8 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
     }
 
     Y_UNIT_TEST(ReadRuleServiceTypeMigration) {
+        // Describe fill for consumers without ServiceType is unit-tested in
+        // TResolveConsumerServiceTypeTest. Here: default type + alter/add/remove via PQv1.
         TServerSettings settings = PQSettings(0);
         {
             settings.PQConfig.MutableDefaultClientServiceType()->SetName("default_type");
@@ -7013,115 +7847,9 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         }
     }
 
-    Y_UNIT_TEST(ReadRuleServiceTypeMigrationWithDisallowDefault) {
-        TServerSettings settings = PQSettings(0);
-        {
-            settings.PQConfig.MutableDefaultClientServiceType()->SetName("default_type");
-            settings.PQConfig.AddClientServiceType()->SetName("MyGreatType");
-            settings.PQConfig.AddClientServiceType()->SetName("AnotherType");
-            settings.PQConfig.AddClientServiceType()->SetName("SecondType");
-            settings.PQConfig.SetDisallowDefaultClientServiceType(true);
-        }
-        NPersQueue::TTestServer server(settings);
-
-        server.EnableLogs({ NKikimrServices::PQ_READ_PROXY, NKikimrServices::BLACKBOX_VALIDATOR });
-
-        const ui32 topicsCount = 4;
-        for (ui32 i = 1; i <= topicsCount; ++i) {
-            TRequestCreatePQ createTopicRequest(TStringBuilder() << "rt3.dc1--topic_" << i, 1);
-            createTopicRequest.ReadRules.push_back("acc@user1");
-            createTopicRequest.ReadRules.push_back("acc@user2");
-            createTopicRequest.ReadRules.push_back("acc@user3");
-            server.AnnoyingClient->CreateTopic(createTopicRequest);
-        }
-
-        std::unique_ptr<Ydb::PersQueue::V1::PersQueueService::Stub> pqStub;
-        {
-            std::shared_ptr<grpc::Channel> channel = grpc::CreateChannel("localhost:" + ToString(server.GrpcPort), grpc::InsecureChannelCredentials());
-            pqStub = Ydb::PersQueue::V1::PersQueueService::NewStub(channel);
-        }
-
-        auto doAlter = [&](
-            const TString& topic,
-            const TVector<std::pair<TString, TString>>& readRules,
-            Ydb::StatusIds::StatusCode statusCode = Ydb::StatusIds::SUCCESS
-        ) {
-            AlterTopicRequest request;
-            AlterTopicResponse response;
-            request.set_path(topic);
-            auto props = request.mutable_settings();
-            props->set_partitions_count(1);
-            props->set_supported_format(Ydb::PersQueue::V1::TopicSettings::FORMAT_BASE);
-            props->set_retention_period_ms(TDuration::Days(1).MilliSeconds());
-            for (auto rrInfo : readRules) {
-                auto rr = props->add_read_rules();
-                rr->set_supported_format(Ydb::PersQueue::V1::TopicSettings::Format(1));
-                rr->set_consumer_name(rrInfo.first);
-                rr->set_service_type(rrInfo.second);
-            }
-
-            grpc::ClientContext rcontext;
-            auto status = pqStub->AlterTopic(&rcontext, request, &response);
-
-            UNIT_ASSERT(status.ok());
-            CreateTopicResult res;
-            response.operation().result().UnpackTo(&res);
-            Cerr << response << "\n" << res << "\n";
-            UNIT_ASSERT_VALUES_EQUAL(response.operation().status(), statusCode);
-        };
-
-        auto checkDescribe = [&](
-            const TString& topic,
-            const TVector<std::pair<TString, TString>>& readRules,
-            Ydb::StatusIds::StatusCode statusCode = Ydb::StatusIds::SUCCESS
-        ) {
-            DescribeTopicRequest request;
-            DescribeTopicResponse response;
-            request.set_path(topic);
-            grpc::ClientContext rcontext;
-
-            auto status = pqStub->DescribeTopic(&rcontext, request, &response);
-            UNIT_ASSERT(status.ok());
-            DescribeTopicResult res;
-            response.operation().result().UnpackTo(&res);
-            Cerr << response << "\n" << res << "\n";
-            UNIT_ASSERT_VALUES_EQUAL(response.operation().status(), statusCode);
-            if (statusCode == Ydb::StatusIds::SUCCESS) {
-                UNIT_ASSERT_VALUES_EQUAL(res.settings().read_rules().size(), readRules.size());
-                for (ui64 i = 0; i < readRules.size(); ++i) {
-                    const auto& rr = res.settings().read_rules(i);
-                    UNIT_ASSERT_EQUAL(rr.consumer_name(), readRules[i].first);
-                    UNIT_ASSERT_EQUAL(rr.service_type(), readRules[i].second);
-                }
-            }
-        };
-        checkDescribe(
-            "/Root/PQ/rt3.dc1--topic_1",
-            {},
-            Ydb::StatusIds::INTERNAL_ERROR
-        );
-        {
-            doAlter(
-                "/Root/PQ/rt3.dc1--topic_2",
-                {
-                    {"acc/new_user", "MyGreatType"},
-                    {"acc/user2", "SecondType"},
-                    {"acc/user3", "AnotherType"},
-                    {"acc/user4", "AnotherType"}
-                }
-            );
-            checkDescribe(
-                "/Root/PQ/rt3.dc1--topic_2",
-                {
-                    {"acc/new_user", "MyGreatType"},
-                    {"acc/user2", "SecondType"},
-                    {"acc/user3", "AnotherType"},
-                    {"acc/user4", "AnotherType"}
-                }
-            );
-        }
-    }
-
+    // Legacy "empty ServiceType in tablet config + DisallowDefault → describe INTERNAL_ERROR"
+    // is covered by TResolveConsumerServiceTypeTest in ydb/core/ydb_convert/ut.
+    // Create/alter with explicit types under DisallowDefault: ReadRuleDisallowDefaultServiceType.
 
     void TestReadRuleServiceTypePasswordImpl(bool forcePassword)
     {
@@ -7392,6 +8120,260 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
     Y_UNIT_TEST(DefaultMeteringMode) {
         DefaultMeteringMode(false);
         DefaultMeteringMode(true);
+    }
+
+    // Complete end-to-end test: write to a topic via the Topics API and observe the
+    // resulting billing record (schema "ydb.serverless.requests.v1") produced by the
+    // Kesus rate-accounting subsystem.
+    //
+    // Path exercised:
+    //   TopicClient write session (StreamWrite, RLSWITCH(RuTopic))
+    //     -> gRPC check actor selects ruRlTopicConfig, reads DB user-attributes
+    //        serverless_rt_coordination_node_path + serverless_rt_topic_resource_ru
+    //        and calls SetRlPath()
+    //     -> write session (TRlHelpers) with MeteringMode == REQUEST_UNITS acquires RU
+    //        against the coordination-node resource
+    //     -> Kesus TRateAccounting (OnDemand.Enabled) emits a TBillRecord and sends
+    //        TEvWriteMeteringJson to MakeMeteringServiceID()
+    Y_UNIT_TEST(BillingRequestUnits) {
+        // Use a metering file to capture billing records emitted by the Kesus
+        // accounting actor. The TMeteringSink sends TEvWriteMeteringJson to the
+        // named metering service actor (YDB_METER), which is only registered when
+        // SetMeteringFilePath is configured.
+        auto meteringFile = MakeHolder<TTempFileHandle>();
+
+        TServerSettings serverSettings = PQSettings(0);
+        serverSettings.PQConfig.SetTopicsAreFirstClassCitizen(true);
+        serverSettings.PQConfig.SetRoot("/" + serverSettings.DomainName);
+        serverSettings.PQConfig.SetDatabase("/" + serverSettings.DomainName);
+        serverSettings.PQConfig.MutableBillingMeteringConfig()->SetEnabled(true);
+        serverSettings.PQConfig.MutableQuotingConfig()->SetQuotaWaitDurationMs(100);
+
+        serverSettings.SetMeteringFilePath(meteringFile->Name());
+        NPersQueue::TTestServer server(serverSettings);
+
+        server.EnableLogs({
+            NKikimrServices::PQ_WRITE_PROXY,
+            NKikimrServices::QUOTER_SERVICE,
+            NKikimrServices::QUOTER_PROXY,
+            NKikimrServices::KESUS_PROXY,
+            NKikimrServices::KESUS_PROXY_SERVICE,
+            NKikimrServices::KESUS_TABLET,
+            NKikimrServices::METERING_WRITER
+        }, NActors::NLog::PRI_DEBUG);
+
+        const TString coordinationNodePath = "/Root/RtCoordNode";
+        const TString resourcePath = "write_quota";
+        const TString topicPath = "billed-topic";
+        const TString DEFAULT_CLOUD_ID = "somecloud";
+        const TString DEFAULT_FOLDER_ID = "somefolder";
+
+        NYdb::TDriverConfig driverCfg;
+        driverCfg.SetEndpoint(TStringBuilder() << "localhost:" << server.GrpcPort)
+                 .SetDatabase("/" + serverSettings.DomainName)
+                 .SetAuthToken("root@builtin");
+        NYdb::TDriver driver(driverCfg);
+        // 1. Tell the database which coordination-node resource backs topic RU billing.
+        //    The gRPC request-check actor reads these database user attributes and, for
+        //    RuTopic-mode requests (StreamWrite), builds the rate-limiter path via
+        //    MakeRlPath() using the "serverless_rt_coordination_node_path" and
+        //    "serverless_rt_topic_resource_ru" keys. That RlPath propagates into the
+        //    write session actor's TRlContext, enabling RU quota acquisition/metering.
+        {
+            TClient alterClient(server.ServerSettings);
+            UNIT_ASSERT_VALUES_EQUAL(NMsgBusProxy::MSTATUS_OK,
+                alterClient.AlterUserAttributes("/", "Root",
+                    {
+                        {"serverless_rt_coordination_node_path", coordinationNodePath},
+                        {"serverless_rt_topic_resource_ru", resourcePath},
+                        {"cloud_id", DEFAULT_CLOUD_ID},
+                        {"database_id", "root"}
+                    }));
+            Sleep(TDuration::Seconds(5));
+        }
+
+        // 2. Create the coordination node and the metered resource with OnDemand billing.
+        {
+            NYdb::NCoordination::TClient coordinationClient(driver);
+            auto res = coordinationClient.CreateNode(coordinationNodePath).ExtractValueSync();
+            UNIT_ASSERT_C(res.IsSuccess(), res.GetIssues().ToString());
+        }
+        {
+            using namespace NYdb::NRateLimiter;
+            NYdb::NRateLimiter::TRateLimiterClient rateLimiterClient(driver);
+
+            const TString metricFieldsJson = TStringBuilder()
+                << R"({"version":"version",)"
+                << R"("schema":"ydb.serverless.requests.v1",)"
+                << R"("cloud_id":")" << DEFAULT_CLOUD_ID << R"(",)"
+                << R"("folder_id":")" << DEFAULT_FOLDER_ID << R"(",)"
+                << R"("resource_id":"/Root/)" << topicPath << R"(",)"
+                << R"("source_id":"mysource"})";
+
+            auto res = rateLimiterClient.CreateResource(coordinationNodePath, resourcePath,
+                TCreateResourceSettings()
+                    .MaxUnitsPerSecond(1000.0)
+                    // OnDemand accounting bucket capacity is
+                    //   OvershootCoefficient(default 1.1) * MaxUnitsPerSecond * PrefetchCoefficient.
+                    // For a root resource PrefetchCoefficient is NOT defaulted (only inherited from a
+                    // parent), so leaving it unset yields a zero-capacity OnDemand bucket and all the
+                    // consumption is classified as "overshoot" (which we don't meter) instead of
+                    // "ondemand" - no bill would ever be emitted. Set it explicitly (mirrors the
+                    // tablet-level reference test TestQuoterAccountResourcesOnDemand).
+                    .PrefetchCoefficient(300.0)
+                    // Accounting/billing time grid (mapped into the Kesus TAccountingConfig):
+                    //   ReportPeriod -> report_period_ms   (how often the quoter reports consumption)
+                    //   MeterPeriod  -> AccountPeriodMs     (accounting granularity)
+                    //   CollectPeriod-> collect_period_sec  (how far accounting lags wall clock)
+                    //   OnDemand.BillingPeriod -> billing_period_sec (bill cell width)
+                    // These MUST be small so that, within the test lifetime, accounting time
+                    // advances past whole billing cells and flushes bills while the session is
+                    // still reporting. The Kesus billing period is clamped to a minimum of 2s
+                    // (TimeGridForPeriod), so BillingPeriod must be >= 2s to avoid a grid reset.
+                    // Values mirror the reference tablet test TestQuoterAccountResourcesOnDemand.
+                    .MeteringConfig(TMeteringConfig()
+                        .Enabled(true)
+                        .ReportPeriod(std::chrono::milliseconds(1000))
+                        .MeterPeriod(std::chrono::milliseconds(1000))
+                        .CollectPeriod(std::chrono::seconds(2))
+                        .OnDemand(TMetric()
+                            .Enabled(true)
+                            .BillingPeriod(std::chrono::seconds(2))
+                            .MetricFieldsJson(metricFieldsJson))
+                        .Provisioned(TMetric()
+                            .Enabled(true)
+                            .BillingPeriod(std::chrono::seconds(2))
+                            .MetricFieldsJson(metricFieldsJson))
+                        .Overshoot(TMetric()
+                            .Enabled(true)
+                            .BillingPeriod(std::chrono::seconds(2))
+                            .MetricFieldsJson(metricFieldsJson)))
+            ).ExtractValueSync();
+            UNIT_ASSERT_C(res.IsSuccess(), res.GetIssues().ToString());
+            Sleep(TDuration::Seconds(5));
+        }
+
+        // 3. Create a topic that meters in request units.
+        {
+            using namespace NYdb::NTopic;
+            auto topicClient = TTopicClient(driver);
+            auto res = topicClient.CreateTopic(topicPath, TCreateTopicSettings()
+                .MeteringMode(EMeteringMode::RequestUnits)
+                .BeginAddConsumer("reader").EndAddConsumer()
+            ).ExtractValueSync();
+            UNIT_ASSERT_C(res.IsSuccess(), res.GetIssues().ToString());
+        }
+        server.WaitInit(topicPath);
+
+        // 4. Write data to consume request units (WRITE_BLOCK_SIZE == 4KB per RU).
+        //    Spread the writes over many accounting/billing periods (with pauses between
+        //    batches) so the Kesus OnDemand accounting history accumulates non-zero
+        //    consumption across several complete billing periods.
+        //
+        //    IMPORTANT timing subtlety: the Kesus accounting lags real time by CollectPeriod
+        //    (2s), and TBillingMetric::SendBill (rate_accounting.cpp) only flushes an
+        //    accumulated 2s billing cell once accounting time advances into a *strictly
+        //    later* cell. The resource stops ticking its accounting as soon as the write
+        //    session disconnects, so the tail periods never flush. We therefore keep the
+        //    session writing across enough billing periods that earlier cells are flushed
+        //    *while the session is still active*.
+        const ui32 numBatches = 4;
+         using namespace NYdb::NTopic;
+        auto topicClient = TTopicClient(driver);
+        TWriteSessionSettings wSettings;
+        wSettings.Path(topicPath);
+        wSettings.ProducerId("srcId");
+        wSettings.DirectWriteToPartition(false);
+        wSettings.Codec(ECodec::RAW);
+        auto writer = topicClient.CreateSimpleBlockingWriteSession(wSettings);
+        Sleep(TDuration::MilliSeconds(5000));
+        for (ui32 batch = 0; batch < numBatches; ++batch) {
+            TString payload = NUnitTest::RandomString(5_KB, std::rand());
+            Sleep(TDuration::MilliSeconds(500));
+
+            UNIT_ASSERT(writer->Write(payload));
+        }
+        Sleep(TDuration::Seconds(2));
+
+        // 5. Read data back.
+        //    Billing on the read path is driven by TReadSessionActor via NPQ::TRlHelpers:
+        //    it acquires init quota (IsQuotaRequired) and per-response data quota
+        //    (CalcRuConsumption + MaybeRequestQuota), which reports RU consumption to the
+        //    same Kesus resource used for writes (serverless_rt_topic_resource_ru).
+        //
+        //    Same timing subtlety as writes: the read-consumption cells only flush once
+        //    accounting time advances into a strictly later billing cell *while the resource
+        //    is still active/reporting*. A tight read burst followed by an immediate session
+        //    close would leave the read cells unaccounted. We therefore keep the read session
+        //    open and pace the reads across several billing periods so earlier read cells are
+        //    flushed while the session is still alive.
+
+        TReadSessionSettings rSettings;
+        rSettings.ConsumerName("reader").AppendTopics({topicPath});
+        auto readSession = topicClient.CreateReadSession(rSettings);
+
+        ui32 totalMessages = 0;
+        Cerr << "Start reads" << Endl;
+        while (totalMessages < numBatches) {
+            auto ev = readSession->GetEvent(true);
+            UNIT_ASSERT(ev.has_value());
+
+            auto spsEv = std::get_if<NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent>(&*ev);
+            if (spsEv) {
+                spsEv->Confirm();
+                Cerr << "Got start stream event" << Endl;
+                continue;
+            }
+            auto dataEv = std::get_if<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent>(&*ev);
+            UNIT_ASSERT(dataEv);
+            const auto& messages = dataEv->GetMessages();
+            totalMessages += messages.size();
+            Cerr << "Got data event with total " << messages.size() << " messages, current total messages: " << totalMessages << Endl;
+        }
+
+        Sleep(TDuration::Seconds(5));
+
+        // 6. Read the metering file and find our billing record.
+        //    The metering writer actor (registered via SetMeteringFilePath) writes each
+        //    TEvWriteMeteringJson as a single JSON line to the file.
+        if (meteringFile->IsOpen()) {
+            meteringFile->Flush();
+            meteringFile->Close();
+        }
+        auto input = TFileInput(TFile(meteringFile->Name(), RdOnly | OpenExisting));
+
+        TString line;
+        bool found = false;
+        while (input.ReadLine(line)) {
+            Cerr << "Metering file line: " << line << Endl;
+            NJson::TJsonValue lineJson;
+            if (!NJson::ReadJsonTree(line, &lineJson)) {
+                continue;
+            }
+            auto& map = lineJson.GetMap();
+            if (map.contains("schema") &&
+                map.at("schema").GetString() == "ydb.serverless.requests.v1") {
+
+                UNIT_ASSERT_C(!line.empty(), "No billing record with schema 'ydb.serverless.requests.v1' found in the metering file");
+                Cerr << "Captured bill record: " << line << Endl;
+
+                NJson::TJsonValue json;
+                UNIT_ASSERT(NJson::ReadJsonTree(line, &json));
+
+                UNIT_ASSERT_VALUES_EQUAL(json["schema"].GetString(), "ydb.serverless.requests.v1");
+                UNIT_ASSERT_VALUES_EQUAL(json["cloud_id"].GetString(), DEFAULT_CLOUD_ID);
+                UNIT_ASSERT_VALUES_EQUAL(json["folder_id"].GetString(), DEFAULT_FOLDER_ID);
+                UNIT_ASSERT_VALUES_EQUAL(json["resource_id"].GetString(), TString("/Root/") + topicPath);
+                UNIT_ASSERT_VALUES_EQUAL(json["source_id"].GetString(), "mysource");
+                UNIT_ASSERT_VALUES_EQUAL(json["usage"]["unit"].GetString(), "request_unit");
+                UNIT_ASSERT_C(json["usage"]["quantity"].GetInteger() > 0,
+                    "Expected a positive billed quantity, got: " << line);
+                found = true;
+            }
+        }
+        UNIT_ASSERT_C(found, "No billing record with schema 'ydb.serverless.requests.v1' found in the metering file");
+
+        writer->Close(TDuration::Seconds(30));
     }
 
     Y_UNIT_TEST(ConsumerAdvancedMonitoringSettings) {
@@ -7809,15 +8791,39 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         return std::move(driver);
     }
 
-    Y_UNIT_TEST(MessageMetadata) {
-        NPersQueue::TTestServer server;
-        server.CleverServer->GetRuntime()->GetAppData().FeatureFlags.SetEnableTopicMessageMeta(true);
-        TString topicFullName = "rt3.dc1--topic1";
-        auto driver = SetupTestAndGetDriver(server, topicFullName);
+    // Modern (first-class citizen) variant of SetupTestAndGetDriver: the topic is
+    // addressed by its absolute path and created without the legacy
+    // "rt3.dc1--" naming.
+    THolder<NYdb::TDriver> SetupTestAndGetDriverNoLegacy(
+            NPersQueue::TTestServer& server, const TString& topicPath, ui64 partsCount = 1
+    ) {
+        NYdb::TDriverConfig driverCfg;
+        driverCfg.SetEndpoint(TStringBuilder() << "localhost:" << server.GrpcPort);
+        auto driver = MakeHolder<NYdb::TDriver>(driverCfg);
 
+        server.EnableLogs({ NKikimrServices::PQ_READ_PROXY, NKikimrServices::PQ_WRITE_PROXY});
+        server.EnableLogs({ NKikimrServices::KQP_PROXY}, NActors::NLog::PRI_EMERG);
+
+        server.AnnoyingClient->CreateTopicNoLegacy(topicPath, partsCount);
         auto topicClient = NYdb::NTopic::TTopicClient(*driver);
+        auto alterSettings = NYdb::NTopic::TAlterTopicSettings();
+        alterSettings.BeginAddConsumer("debug");
+        auto alterRes = topicClient.AlterTopic(topicPath, alterSettings).GetValueSync();
+        UNIT_ASSERT(alterRes.IsSuccess());
+        return std::move(driver);
+    }
 
-        NYdb::NTopic::TWriteSessionSettings wSettings {topicFullName, "srcId", "srcId"};
+    Y_UNIT_TEST(MessageMetadata) {
+        auto server = SetupLbFederationServerWithTopic("topic1", 1, {"user", "debug"});
+        const TString topicPath = "account/topic1";
+
+        NYdb::TDriverConfig driverCfg;
+        driverCfg.SetEndpoint(TStringBuilder() << "localhost:" << server->GrpcPort).SetDatabase("/Root");
+        NYdb::TDriver driver(driverCfg);
+
+        auto topicClient = NYdb::NTopic::TTopicClient(driver);
+
+        NYdb::NTopic::TWriteSessionSettings wSettings {topicPath, "srcId", "srcId"};
         wSettings.DirectWriteToPartition(false);
         auto writer = topicClient.CreateSimpleBlockingWriteSession(wSettings);
         std::vector<std::pair<std::string, std::string>> metadata = {{"key1", "val1"}, {"key2", "val2"}};
@@ -7833,7 +8839,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         writer->Write("Somedata3");
         writer->Close();
         NYdb::NTopic::TReadSessionSettings rSettings;
-        rSettings.ConsumerName("debug").AppendTopics({topicFullName});
+        rSettings.ConsumerName("debug").AppendTopics({topicPath});
         auto readSession = topicClient.CreateReadSession(rSettings);
 
         auto ev = readSession->GetEvent(true);
@@ -7906,21 +8912,22 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
     }
 
     Y_UNIT_TEST(DisableDeduplication) {
-        NPersQueue::TTestServer server;
-        TString topicFullName = "rt3.dc1--topic1";
-        auto driver = SetupTestAndGetDriver(server, topicFullName, 3);
+        auto server = SetupLbFederationServerWithTopic("topic1", 3, {"user", "debug"});
+        const TString topicPath = "account/topic1";
 
-        auto topicClient = NYdb::NTopic::TTopicClient(*driver);
+        NYdb::TDriverConfig driverCfg;
+        driverCfg.SetEndpoint(TStringBuilder() << "localhost:" << server->GrpcPort).SetDatabase("/Root");
+        NYdb::TDriver driver(driverCfg);
+
+        auto topicClient = NYdb::NTopic::TTopicClient(driver);
         NYdb::NTopic::TWriteSessionSettings wSettings;
-        wSettings.Path(topicFullName).DeduplicationEnabled(false);
+        wSettings.Path(topicPath).DeduplicationEnabled(false);
         wSettings.DirectWriteToPartition(false);
 
         TVector<std::shared_ptr<NYdb::NTopic::ISimpleBlockingWriteSession>> writers;
-        for (auto i = 0u; i < 3; i++) {
+        for (auto i = 0u; i < 9; i++) {
             auto writer = topicClient.CreateSimpleBlockingWriteSession(wSettings);
-            for (auto j = 0u; j < 3; j++) {
-                writer->Write(TString("MyData") + ToString(i) + ToString(j));
-            }
+            writer->Write(TString("MyData") + ToString(i));
             writers.push_back(writer);
         }
 
@@ -7929,7 +8936,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         }
 
         NYdb::NTopic::TReadSessionSettings rSettings;
-        rSettings.ConsumerName("debug").AppendTopics({topicFullName});
+        rSettings.ConsumerName("debug").AppendTopics({topicPath});
         auto readSession = topicClient.CreateReadSession(rSettings);
 
         THashSet<ui64> partitions;
@@ -8084,20 +9091,35 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
 
     Y_UNIT_TEST(ReadWithoutConsumerFederation) {
         const ui32 partititonsCount = 5;
-        const auto topic = "rt3.dc1--topic2";
+        const TString shortTopicName = "topic2";
+        const TString DbRoot = "/Root/LbAccount";
+        const TString Account = "account";
+        const TString DbPath = DbRoot + "/" + Account;
+        const TString fullTopicName = DbPath + "/" + shortTopicName;
+        const TString topicName = Account + "/" + shortTopicName;
 
-        TPersQueueV1TestServer server;
-        server.Server->AnnoyingClient->CreateTopic(topic, partititonsCount);
+        auto settings = PQSettings(0).SetDomainName("Root").SetNodeCount(1);
+        settings.PQConfig.MutablePQDiscoveryConfig()->SetLbUserDatabaseRoot(DbRoot);
+        settings.PQConfig.SetTestDatabaseRoot(DbRoot);
+        settings.PQConfig.SetTopicsAreFirstClassCitizen(false);
+
+        NPersQueue::TTestServer server(settings, true);
+        server.EnableLogs({ NKikimrServices::PQ_READ_PROXY, NKikimrServices::PQ_WRITE_PROXY });
+        server.AnnoyingClient->MkDir("/Root", "LbAccount");
+        server.AnnoyingClient->MkDir("/Root/LbAccount", "account");
+        server.AnnoyingClient->CreateTopicNoLegacy(fullTopicName, partititonsCount, true, true, "dc1", {"user", "test-consumer"}, "account");
+        server.WaitInit(topicName);
 
         NACLib::TDiffACL acl;
         acl.AddAccess(NACLib::EAccessType::Allow, NACLib::GenericFull, "user@" BUILTIN_ACL_DOMAIN);
-        server.Server->AnnoyingClient->ModifyACL("/Root/PQ", topic, acl.SerializeAsString());
+        server.AnnoyingClient->ModifyACL(DbPath, shortTopicName, acl.SerializeAsString());
 
+        NYdb::NPersQueue::TPersQueueClient persQueueClient(server.GetDriver());
         auto writeSettings = NYdb::NPersQueue::TWriteSessionSettings()
-            .Path(topic)
+            .Path(topicName)
             .MessageGroupId("src_id");
 
-        auto writer = server.PersQueueClient->CreateSimpleBlockingWriteSession(writeSettings);
+        auto writer = persQueueClient.CreateSimpleBlockingWriteSession(writeSettings);
 
         auto res = writer->Write("some_data");
         UNIT_ASSERT(res);
@@ -8106,10 +9128,11 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         std::shared_ptr<grpc::Channel> Channel_;
         std::unique_ptr<Ydb::Topic::V1::TopicService::Stub> StubP_;
 
-        Channel_ = grpc::CreateChannel("localhost:" + ToString(server.Server->GrpcPort), grpc::InsecureChannelCredentials());
+        Channel_ = grpc::CreateChannel("localhost:" + ToString(server.GrpcPort), grpc::InsecureChannelCredentials());
         StubP_ = Ydb::Topic::V1::TopicService::NewStub(Channel_);
 
         grpc::ClientContext rcontext;
+        rcontext.AddMetadata("x-ydb-database", "/Root");
         rcontext.AddMetadata("x-ydb-auth-ticket", "user@" BUILTIN_ACL_DOMAIN);
         auto readStream = StubP_->StreamRead(&rcontext);
         UNIT_ASSERT(readStream);
@@ -8118,7 +9141,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             Ydb::Topic::StreamReadMessage::FromClient  req;
             Ydb::Topic::StreamReadMessage::FromServer resp;
             auto topicReadSettings = req.mutable_init_request()->add_topics_read_settings();
-            topicReadSettings->set_path(topic);
+            topicReadSettings->set_path(topicName);
             for (ui32 i = 0; i < partititonsCount; i++) {
                 topicReadSettings->add_partition_ids(i);
             }
@@ -8392,7 +9415,6 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         settings.PQConfig.SetTopicsAreFirstClassCitizen(true);
         settings.PQConfig.SetRoot("/Root");
         settings.PQConfig.SetDatabase("/Root");
-        settings.SetEnableTopicServiceTx(true);
         NPersQueue::TTestServer server{settings, true};
 
         server.EnableLogs({ NKikimrServices::PERSQUEUE }, NActors::NLog::PRI_INFO);
@@ -8560,7 +9582,9 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             bool res = writer->Close(TDuration::Seconds(10));
             UNIT_ASSERT(res);
         }
-        {
+        for (bool pass = false; !pass; ) {
+            pass = true;
+            Sleep(TDuration::MilliSeconds(100));
             using namespace NYdb::NTopic;
             auto settings = TDescribeTopicSettings().IncludeStats(true);
             auto client = TTopicClient(server.Server->GetDriver());
@@ -8585,6 +9609,10 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
                     UNIT_ASSERT_VALUES_EQUAL(stats.value().GetStartOffset(), 0);
                     UNIT_ASSERT_VALUES_EQUAL(stats.value().GetEndOffset(), nMsg);
                 } else {
+                    if (stats.value().GetStartOffset() == 0) {
+                        pass = false;
+                        continue; // wait for compaction & cleanup
+                    }
                     UNIT_ASSERT_GT(stats.value().GetStartOffset(),  0);
                     UNIT_ASSERT_VALUES_EQUAL(stats.value().GetEndOffset(), nMsg);
                 }
@@ -8637,7 +9665,426 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
 
     Y_UNIT_TEST(ConsumerAvailabilityPeriod) {
         TestConsumerAvailabilityPeriod(true);
+    }
+
+    Y_UNIT_TEST(ConsumerAvailabilityPeriodCleanup) {
         TestConsumerAvailabilityPeriod(false);
+    }
+
+    // Waits for the next read session event with a timeout, so a test failure
+    // does not hang indefinitely, and returns it.
+    std::optional<NYdb::NTopic::TReadSessionEvent::TEvent> GetEventWithTimeout(
+        NYdb::NTopic::IReadSession& readSession,
+        TDuration timeout = TDuration::Seconds(5))
+    {
+        UNIT_ASSERT_C(readSession.WaitEvent().Wait(timeout), "Timed out waiting for a read session event");
+        return readSession.GetEvent(false);
+    }
+
+    // Result of reading from a session: the collected message payloads and
+    // whether the end of the partition session (EOF) was reached.
+    struct TReadResult {
+        TVector<TString> Messages;
+        bool EndOfPartition = false;
+    };
+
+    // Reads events from the session until `count` messages are collected
+    // (messages may arrive batched in several events) or the end of the
+    // partition session (EOF) is reached, whichever comes first. The EOF event
+    // may arrive interleaved with the data events and also as a separate event
+    // right after the last data event, so a test that expects the read window
+    // to be exhausted polls for it with a separate ReadMessages(session, 0)
+    // call: it returns zero messages and the EOF flag, or times out (failing
+    // the test) if no event arrives. Returns the collected messages and
+    // whether EOF was reached; the caller asserts on the result.
+    TReadResult ReadMessages(NYdb::NTopic::IReadSession& readSession, size_t count) {
+        TReadResult result;
+        while (!result.EndOfPartition
+               && (count == 0 || result.Messages.size() < count)) {
+            auto ev = GetEventWithTimeout(readSession);
+            UNIT_ASSERT(ev.has_value());
+            if (auto* dataEv = std::get_if<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent>(&*ev)) {
+                for (const auto& msg : dataEv->GetMessages()) {
+                    result.Messages.push_back(TString(msg.GetData()));
+                }
+            } else if (std::get_if<NYdb::NTopic::TReadSessionEvent::TEndPartitionSessionEvent>(&*ev)) {
+                result.EndOfPartition = true;
+            } else {
+                UNIT_ASSERT_C(false, "Unexpected read session event");
+            }
+        }
+        return result;
+    }
+
+    // Opens a read session for the "debug" consumer and confirms the partition
+    // session with the given read/commit/max offsets (max_offset is
+    // inclusive). Returns the session; the caller reads from it with
+    // ReadMessages and asserts on the results.
+    std::shared_ptr<NYdb::NTopic::IReadSession> CreateReadSessionWithMaxOffset(
+        NYdb::NTopic::TTopicClient& topicClient,
+        const TString& topicFullName,
+        std::optional<ui64> readOffset,
+        std::optional<ui64> commitOffset,
+        std::optional<ui64> maxOffset)
+    {
+        NYdb::NTopic::TReadSessionSettings rSettings;
+        rSettings.ConsumerName("debug").AppendTopics({topicFullName});
+        auto readSession = topicClient.CreateReadSession(rSettings);
+
+        auto ev = GetEventWithTimeout(*readSession);
+        UNIT_ASSERT(ev.has_value());
+        auto spsEv = std::get_if<NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent>(&*ev);
+        UNIT_ASSERT(spsEv);
+        spsEv->Confirm(readOffset, commitOffset, maxOffset);
+
+        return readSession;
+    }
+
+    Y_UNIT_TEST(ReadCommitMaxOffset) {
+        TServerSettings settings = PQSettings(0);
+        settings.PQConfig.SetTopicsAreFirstClassCitizen(true);
+        NPersQueue::TTestServer server(settings);
+        TString topicPath = "/Root/PQ/topic1";
+        auto driver = SetupTestAndGetDriverNoLegacy(server, topicPath);
+
+        auto topicClient = NYdb::NTopic::TTopicClient(*driver);
+
+        NYdb::NTopic::TWriteSessionSettings wSettings {topicPath, "srcId", "srcId"};
+        wSettings.DirectWriteToPartition(false);
+        auto writer = topicClient.CreateSimpleBlockingWriteSession(wSettings);
+        for (int i = 1; i <= 10; ++i) {
+            auto res = writer->Write("Message_" + ToString(i), i);
+            UNIT_ASSERT(res);
+        }
+        auto res = writer->Close();
+        UNIT_ASSERT(res);
+
+        auto readSession = CreateReadSessionWithMaxOffset(
+            topicClient, topicPath,
+            /*readOffset=*/4, /*commitOffset=*/3, /*maxOffset=*/6); //inclusive
+        const auto result = ReadMessages(*readSession, 3);
+        UNIT_ASSERT_VALUES_EQUAL(result.Messages.size(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(result.Messages[0], "Message_5");
+        UNIT_ASSERT_VALUES_EQUAL(result.Messages[1], "Message_6");
+        UNIT_ASSERT_VALUES_EQUAL(result.Messages[2], "Message_7");
+        // max_offset reached: the partition session must terminate.
+        const auto eof = ReadMessages(*readSession, 0);
+        UNIT_ASSERT(eof.EndOfPartition);
+    }
+
+    // Writes with explicit offsets (gaps) through the raw msgbus protocol
+    // (WriteToPQ), which supports only legacy topic addressing - hence the
+    // legacy "rt3.dc1--" topic naming and a non-first-class-citizen server.
+    Y_UNIT_TEST(ReadCommitMaxOffsetWithGaps) {
+        NPersQueue::TTestServer server;
+        TString topicFullName = "rt3.dc1--topic1";
+        auto driver = SetupTestAndGetDriver(server, topicFullName);
+
+        auto topicClient = NYdb::NTopic::TTopicClient(*driver);
+
+        auto write = [&](TRequestWritePQ& writeRequest, const TString& data, const TMaybe<i64>& writeOffset = {}) {
+            NKikimrPQClient::TDataChunk dataChunk;
+            dataChunk.SetCreateTime(42);
+            dataChunk.SetSeqNo(++writeRequest.SeqNo);
+            dataChunk.SetData(data);
+
+            TString serialized;
+            UNIT_ASSERT(dataChunk.SerializeToString(&serialized));
+            server.AnnoyingClient->WriteToPQ(writeRequest, serialized, "", NMsgBusProxy::MSTATUS_OK, NMsgBusProxy::MSTATUS_OK, writeOffset);
+        };
+
+        TRequestWritePQ writeRequest = {topicFullName, 0, NPQ::NSourceIdEncoding::Decode("srcId"), 0};
+        // write 10 messages
+        for (ui64 i = 1; i <= 10; ++i) {
+            write(writeRequest, "Message_" + ToString(i));
+        }
+
+        // write one message with offset gap - offset = 20
+        write(writeRequest, "Message_21", 20);
+        //  write the rest
+        for (ui64 i = 22; i <= 30; ++i) {
+            write(writeRequest, "Message_" + ToString(i));
+        }
+
+        // set max offset in the gap - should get back messages 8, 9, 10
+        {
+            auto readSession = CreateReadSessionWithMaxOffset(
+                topicClient, topicFullName,
+                /*readOffset=*/7, /*commitOffset=*/3, /*maxOffset=*/12); //inclusive
+            const auto result = ReadMessages(*readSession, 3);
+            UNIT_ASSERT_VALUES_EQUAL(result.Messages.size(), 3u);
+            UNIT_ASSERT_VALUES_EQUAL(result.Messages[0], "Message_8");
+            UNIT_ASSERT_VALUES_EQUAL(result.Messages[1], "Message_9");
+            UNIT_ASSERT_VALUES_EQUAL(result.Messages[2], "Message_10");
+            // max_offset reached: the partition session must terminate.
+            const auto eof = ReadMessages(*readSession, 0);
+            UNIT_ASSERT(eof.EndOfPartition);
+        }
+
+        // set read offset before the gap, max offset after the gap - should get back messages 10, 21, 22
+        {
+            auto readSession = CreateReadSessionWithMaxOffset(
+                topicClient, topicFullName,
+                /*readOffset=*/9, /*commitOffset=*/3, /*maxOffset=*/21); //inclusive
+            const auto result = ReadMessages(*readSession, 3);
+            UNIT_ASSERT_VALUES_EQUAL(result.Messages.size(), 3u);
+            UNIT_ASSERT_VALUES_EQUAL(result.Messages[0], "Message_10");
+            UNIT_ASSERT_VALUES_EQUAL(result.Messages[1], "Message_21");
+            UNIT_ASSERT_VALUES_EQUAL(result.Messages[2], "Message_22");
+            // max_offset reached: the partition session must terminate.
+            const auto eof = ReadMessages(*readSession, 0);
+            UNIT_ASSERT(eof.EndOfPartition);
+        }
+
+    }
+
+    // max_offset reached must terminate the partition session: the client receives
+    // TEndPartitionSessionEvent instead of the server staying silent. The read
+    // balancer is not notified (the partition is alive), so the partition stays
+    // locked to the session until it is closed; a second session of the same
+    // consumer can read the partition only after the first session is closed.
+    // This test writes with explicit offsets (gaps) through the raw msgbus
+    // protocol (WriteToPQ), which supports only legacy topic addressing, so it
+    // keeps the legacy "rt3.dc1--" topic naming and a non-first-class-citizen
+    // server - like ReadCommitMaxOffsetWithGaps below.
+    Y_UNIT_TEST(SendsEndPartitionSessionOnMaxOffsetReached) {
+        NPersQueue::TTestServer server;
+        TString topicFullName = "rt3.dc1--topic1";
+        auto driver = SetupTestAndGetDriver(server, topicFullName);
+
+        auto topicClient = NYdb::NTopic::TTopicClient(*driver);
+
+        auto write = [&](TRequestWritePQ& writeRequest, const TString& data, const TMaybe<i64>& writeOffset = {}) {
+            NKikimrPQClient::TDataChunk dataChunk;
+            dataChunk.SetCreateTime(42);
+            dataChunk.SetSeqNo(++writeRequest.SeqNo);
+            dataChunk.SetData(data);
+
+            TString serialized;
+            UNIT_ASSERT(dataChunk.SerializeToString(&serialized));
+            server.AnnoyingClient->WriteToPQ(writeRequest, serialized, "", NMsgBusProxy::MSTATUS_OK, NMsgBusProxy::MSTATUS_OK, writeOffset);
+        };
+
+        // Write messages at offsets 0..3, then a gap at offsets 4..6, then messages at offsets 7..9.
+        TRequestWritePQ writeRequest = {topicFullName, 0, NPQ::NSourceIdEncoding::Decode("srcId"), 0};
+        for (ui64 i = 1; i <= 4; ++i) {
+            write(writeRequest, "Message_" + ToString(i));
+        }
+        // Write one message with an offset gap - offset = 7 (offsets 4..6 are missing).
+        write(writeRequest, "Message_8", 7);
+        for (ui64 i = 9; i <= 10; ++i) {
+            write(writeRequest, "Message_" + ToString(i));
+        }
+
+        // First session: max_offset = 4 lies inside the gap. Reading from 0 returns
+        // messages 1..4 (offsets 0..3), then the partition is exhausted and the
+        // server must terminate the partition session.
+        {
+            auto readSession = CreateReadSessionWithMaxOffset(
+                topicClient, topicFullName,
+                /*readOffset=*/0, /*commitOffset=*/0, /*maxOffset=*/4); //inclusive
+            const auto result = ReadMessages(*readSession, 4);
+            UNIT_ASSERT_VALUES_EQUAL(result.Messages.size(), 4u);
+            for (size_t i = 0; i < 4; ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(result.Messages[i], "Message_" + ToString(i + 1));
+            }
+            // max_offset reached: the partition session must terminate.
+            const auto eof = ReadMessages(*readSession, 0);
+            UNIT_ASSERT(eof.EndOfPartition);
+            // Close the session to release the partition: it stays locked to
+            // the session until the session is closed.
+            readSession.reset();
+        }
+
+        // A new session with a different (higher) max_offset must be able to read the
+        // messages past the gap.
+        {
+            auto readSession = CreateReadSessionWithMaxOffset(
+                topicClient, topicFullName,
+                /*readOffset=*/7, /*commitOffset=*/0, /*maxOffset=*/9); //inclusive
+            const auto result = ReadMessages(*readSession, 3);
+            UNIT_ASSERT_VALUES_EQUAL(result.Messages.size(), 3u);
+            UNIT_ASSERT_VALUES_EQUAL(result.Messages[0], "Message_8");
+            UNIT_ASSERT_VALUES_EQUAL(result.Messages[1], "Message_9");
+            UNIT_ASSERT_VALUES_EQUAL(result.Messages[2], "Message_10");
+            // max_offset reached: the partition session must terminate.
+            const auto eof = ReadMessages(*readSession, 0);
+            UNIT_ASSERT(eof.EndOfPartition);
+        }
+    }
+
+    // max_offset greater than the partition end offset: the read window is not
+    // exhausted, so the behaviour must match the case without max_offset - all
+    // available data is read, no end_partition_session is sent, and the session
+    // keeps receiving new data as it is written (the partition stays assigned to
+    // the session, see the read balancer README).
+    Y_UNIT_TEST(MaxOffsetBeyondEndOffsetBehavesAsWithoutMaxOffset) {
+        TServerSettings settings = PQSettings(0);
+        settings.PQConfig.SetTopicsAreFirstClassCitizen(true);
+        NPersQueue::TTestServer server(settings);
+        TString topicPath = "/Root/PQ/topic1";
+        auto driver = SetupTestAndGetDriverNoLegacy(server, topicPath);
+
+        auto topicClient = NYdb::NTopic::TTopicClient(*driver);
+
+        NYdb::NTopic::TWriteSessionSettings wSettings {topicPath, "srcId", "srcId"};
+        wSettings.DirectWriteToPartition(false);
+        auto writer = topicClient.CreateSimpleBlockingWriteSession(wSettings);
+        for (int i = 1; i <= 10; ++i) {
+            auto res = writer->Write("Message_" + ToString(i), i);
+            UNIT_ASSERT(res);
+        }
+
+        // max_offset far beyond the end offset (10): the window is not exhausted,
+        // so no end_partition_session is sent and the session stays alive.
+        auto readSession = CreateReadSessionWithMaxOffset(
+            topicClient, topicPath,
+            /*readOffset=*/0, /*commitOffset=*/0, /*maxOffset=*/100); //inclusive
+        const auto result = ReadMessages(*readSession, 10);
+        UNIT_ASSERT_VALUES_EQUAL(result.Messages.size(), 10u);
+        for (size_t i = 0; i < 10; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(result.Messages[i], "Message_" + ToString(i + 1));
+        }
+        // The window is not exhausted: no EOF must arrive with the data.
+        UNIT_ASSERT(!result.EndOfPartition);
+
+        // New data written to the partition is delivered to the same session.
+        for (int i = 11; i <= 12; ++i) {
+            auto res = writer->Write("Message_" + ToString(i), i);
+            UNIT_ASSERT(res);
+        }
+        const auto tail = ReadMessages(*readSession, 2);
+        UNIT_ASSERT_VALUES_EQUAL(tail.Messages.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(tail.Messages[0], "Message_11");
+        UNIT_ASSERT_VALUES_EQUAL(tail.Messages[1], "Message_12");
+        UNIT_ASSERT(!tail.EndOfPartition);
+
+        auto res = writer->Close();
+        UNIT_ASSERT(res);
+    }
+
+    // Regression for the partition-id-only lookup: in a session subscribed to
+    // several topics, a max_offset exhaustion on one topic's partition must end
+    // that topic's partition session, not another topic's partition that happens
+    // to have the same partition id (both topics here have a single partition 0).
+    Y_UNIT_TEST(MultiTopicMaxOffsetEndsCorrectPartition) {
+        TServerSettings settings = PQSettings(0);
+        settings.PQConfig.SetTopicsAreFirstClassCitizen(true);
+        NPersQueue::TTestServer server(settings);
+        TString topic1 = "/Root/PQ/topic1";
+        TString topic2 = "/Root/PQ/topic2";
+        auto driver = SetupTestAndGetDriverNoLegacy(server, topic1);
+
+        // Create the second topic with the same "debug" consumer.
+        server.AnnoyingClient->CreateTopicNoLegacy(topic2, 1);
+        {
+            auto topicClient = NYdb::NTopic::TTopicClient(*driver);
+            auto alterSettings = NYdb::NTopic::TAlterTopicSettings();
+            alterSettings.BeginAddConsumer("debug");
+            auto alterRes = topicClient.AlterTopic(topic2, alterSettings).GetValueSync();
+            UNIT_ASSERT(alterRes.IsSuccess());
+        }
+
+        auto topicClient = NYdb::NTopic::TTopicClient(*driver);
+
+        for (const auto& t : {topic1, topic2}) {
+            NYdb::NTopic::TWriteSessionSettings wSettings {t, "srcId", "srcId"};
+            wSettings.DirectWriteToPartition(false);
+            auto writer = topicClient.CreateSimpleBlockingWriteSession(wSettings);
+            for (int i = 1; i <= 10; ++i) {
+                UNIT_ASSERT(writer->Write("Message_" + ToString(i), i));
+            }
+            UNIT_ASSERT(writer->Close());
+        }
+
+        NYdb::NTopic::TReadSessionSettings rSettings;
+        rSettings.ConsumerName("debug");
+        rSettings.AppendTopics(NYdb::NTopic::TTopicReadSettings(topic1));
+        rSettings.AppendTopics(NYdb::NTopic::TTopicReadSettings(topic2));
+        auto readSession = topicClient.CreateReadSession(rSettings);
+
+        // The SDK may report the topic path in a normalized form; match the
+        // short name to tell the two topics apart.
+        auto isTopic1 = [&](const std::string& path) { return TString(path).EndsWith("topic1"); };
+
+        // Both partitions have id 0. Collect their start events and confirm;
+        // exhaust the read window on topic1 only.
+        ui64 assignIdTopic1 = 0;
+        ui64 assignIdTopic2 = 0;
+        for (int i = 0; i < 20 && (assignIdTopic1 == 0 || assignIdTopic2 == 0); ++i) {
+            auto ev = GetEventWithTimeout(*readSession);
+            UNIT_ASSERT(ev.has_value());
+            auto spsEv = std::get_if<NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent>(&*ev);
+            if (!spsEv) {
+                continue;
+            }
+            const auto& ps = spsEv->GetPartitionSession();
+            if (isTopic1(ps->GetTopicPath())) {
+                assignIdTopic1 = ps->GetPartitionSessionId();
+                spsEv->Confirm(/*readOffset=*/0, /*commitOffset=*/0, /*maxOffset=*/4);
+            } else {
+                assignIdTopic2 = ps->GetPartitionSessionId();
+                spsEv->Confirm();
+            }
+        }
+        UNIT_ASSERT(assignIdTopic1 != 0);
+        UNIT_ASSERT(assignIdTopic2 != 0);
+        UNIT_ASSERT(assignIdTopic1 != assignIdTopic2);
+
+        // Read until topic1's partition session ends and topic2 delivered all data.
+        bool sawEndTopic1 = false;
+        size_t endCount = 0;
+        size_t messagesTopic2 = 0;
+        for (int i = 0; i < 50 && !(sawEndTopic1 && messagesTopic2 >= 10); ++i) {
+            auto ev = GetEventWithTimeout(*readSession);
+            UNIT_ASSERT(ev.has_value());
+            if (auto* dataEv = std::get_if<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent>(&*ev)) {
+                if (!isTopic1(dataEv->GetPartitionSession()->GetTopicPath())) {
+                    messagesTopic2 += dataEv->GetMessages().size();
+                }
+            } else if (auto* endEv = std::get_if<NYdb::NTopic::TReadSessionEvent::TEndPartitionSessionEvent>(&*ev)) {
+                ++endCount;
+                const auto& ps = endEv->GetPartitionSession();
+                // The exhausted partition must be topic1's, not topic2's.
+                UNIT_ASSERT_VALUES_EQUAL(ps->GetPartitionSessionId(), assignIdTopic1);
+                UNIT_ASSERT(isTopic1(ps->GetTopicPath()));
+                sawEndTopic1 = true;
+            }
+        }
+
+        UNIT_ASSERT(sawEndTopic1);
+        UNIT_ASSERT_VALUES_EQUAL(endCount, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(messagesTopic2, 10u);
+    }
+
+    // The read window may already be exhausted when the partition session starts
+    // (readOffset == max_offset + 1 - the inclusive window is already fully read).
+    // The server must still send end_partition_session
+    // instead of silently starting a read that can never deliver data.
+    Y_UNIT_TEST(MaxOffsetExhaustedOnFirstReadSendsEndPartitionSession) {
+        TServerSettings settings = PQSettings(0);
+        settings.PQConfig.SetTopicsAreFirstClassCitizen(true);
+        NPersQueue::TTestServer server(settings);
+        TString topicPath = "/Root/PQ/topic1";
+        auto driver = SetupTestAndGetDriverNoLegacy(server, topicPath);
+
+        auto topicClient = NYdb::NTopic::TTopicClient(*driver);
+
+        NYdb::NTopic::TWriteSessionSettings wSettings {topicPath, "srcId", "srcId"};
+        wSettings.DirectWriteToPartition(false);
+        auto writer = topicClient.CreateSimpleBlockingWriteSession(wSettings);
+        for (int i = 1; i <= 10; ++i) {
+            UNIT_ASSERT(writer->Write("Message_" + ToString(i), i));
+        }
+        UNIT_ASSERT(writer->Close());
+
+        // readOffset == maxOffset + 1: the window is exhausted before any read.
+        auto readSession = CreateReadSessionWithMaxOffset(
+            topicClient, topicPath,
+            /*readOffset=*/6, /*commitOffset=*/0, /*maxOffset=*/5); //inclusive
+        const auto eof = ReadMessages(*readSession, 0);
+        UNIT_ASSERT(eof.EndOfPartition);
+        UNIT_ASSERT_VALUES_EQUAL(eof.Messages.size(), 0u);
     }
 }
 }

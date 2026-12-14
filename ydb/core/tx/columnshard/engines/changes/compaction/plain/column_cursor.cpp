@@ -1,4 +1,5 @@
 #include "column_cursor.h"
+
 #include <ydb/library/formats/arrow/validation/validation.h>
 
 namespace NKikimr::NOlap::NCompaction {
@@ -30,7 +31,7 @@ bool TPortionColumnCursor::Fetch(TMergedColumn& column) {
         }
 
         if (currentStart < RecordIndexFinish) {
-            AFL_VERIFY(CurrentChunk);
+            YDB_LOG_VERIFY(CurrentChunk);
             Y_ABORT_UNLESS(RecordIndexFinish < CurrentChunk->GetAddress().GetGlobalFinishPosition());
             column.AppendSlice(
                 CurrentChunk->GetArray(), CurrentChunk->GetAddress().GetLocalIndex(currentStart), RecordIndexFinish - currentStart);
@@ -56,4 +57,4 @@ bool TPortionColumnCursor::Next(const ui32 portionRecordIdx, TMergedColumn& colu
     return true;
 }
 
-}
+}   // namespace NKikimr::NOlap::NCompaction

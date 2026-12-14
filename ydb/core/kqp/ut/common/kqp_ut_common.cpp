@@ -1,12 +1,16 @@
 #include "kqp_ut_common.h"
 
 #include <ydb/core/base/backtrace.h>
+#include <ydb/core/base/tablet_pipe.h>
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/fq/libs/checkpointing/checkpoint_coordinator.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/kqp/provider/yql_kikimr_results.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/library/testlib/common/test_utils.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
 #include <yql/essentials/core/yql_data_provider.h>
@@ -16,40 +20,113 @@
 #include <yql/essentials/utils/backtrace/backtrace.h>
 #include <yql/essentials/utils/yql_panic.h>
 
+#include <library/cpp/logger/backend.h>
+#include <library/cpp/logger/record.h>
 #include <library/cpp/testing/common/env.h>
+
+#include <util/system/mutex.h>
+
+#include <memory>
+#include <type_traits>
 
 namespace NKikimr {
 namespace NKqp {
 
-namespace {
+void RestartSchemeShardAndSyncCache(TTestActorRuntime& runtime, const TString& tablePath) {
+    const auto sender = runtime.AllocateEdgeActor();
+    NTabletPipe::TClientConfig pipeConfig;
+    pipeConfig.RetryPolicy = NTabletPipe::TClientRetryPolicy::WithRetries();
 
-void TerminateHandler() {
-    Cerr << "======= terminate() call stack ========" << Endl;
-    FormatBackTrace(&Cerr);
-    if (const auto& backtrace = TBackTrace::FromCurrentException(); backtrace.size() > 0) {
-        Cerr << "======== exception call stack =========" << Endl;
-        backtrace.PrintTo(Cerr);
-    }
-    Cerr << "=======================================" << Endl;
+    auto connect = [&](TDuration timeout) {
+        const auto pipe = runtime.Register(
+            NTabletPipe::CreateClient(sender, Tests::SchemeRoot, pipeConfig));
+        auto connected = runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvClientConnected>(
+            sender, timeout);
+        UNIT_ASSERT_C(connected, "timed out connecting to SchemeShard");
+        UNIT_ASSERT_VALUES_EQUAL(connected->Get()->TabletId, Tests::SchemeRoot);
+        UNIT_ASSERT_VALUES_EQUAL(connected->Get()->ClientId, pipe);
+        UNIT_ASSERT_VALUES_EQUAL(connected->Get()->Status, NKikimrProto::OK);
+        return std::pair(pipe, connected->Get()->Generation);
+    };
 
-    if (std::current_exception()) {
-        Cerr << "Uncaught exception: " << CurrentExceptionMessage() << Endl;
-    } else {
-        Cerr << "Terminate for unknown reason (no current exception)" << Endl;
-    }
+    const auto [oldPipe, oldGeneration] = connect(TDuration::Seconds(30));
+    runtime.Send(MakePipePerNodeCacheID(false), sender,
+        new TEvPipeCache::TEvForward(
+            new TEvents::TEvPoisonPill(), Tests::SchemeRoot, false));
 
-    abort();
+    auto destroyed = runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvClientDestroyed>(
+        sender, TDuration::Seconds(30));
+    UNIT_ASSERT_C(destroyed, "timed out waiting for SchemeShard shutdown");
+    UNIT_ASSERT_VALUES_EQUAL(destroyed->Get()->TabletId, Tests::SchemeRoot);
+    UNIT_ASSERT_VALUES_EQUAL(destroyed->Get()->ClientId, oldPipe);
+
+    const auto [newPipe, newGeneration] = connect(TDuration::Seconds(30));
+    UNIT_ASSERT_C(newGeneration > oldGeneration,
+        "SchemeShard generation did not change after restart: " << oldGeneration);
+    runtime.Send(new IEventHandle(newPipe, sender, new TEvents::TEvPoisonPill()));
+
+    auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
+    auto& entry = request->ResultSet.emplace_back();
+    entry.Path = SplitPath(TString(tablePath));
+    entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpTable;
+    entry.SyncVersion = true;
+    runtime.Send(MakeSchemeCacheID(), sender,
+        new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
+
+    auto response = runtime.GrabEdgeEventRethrow<
+        TEvTxProxySchemeCache::TEvNavigateKeySetResult>(sender, TDuration::Seconds(30));
+    UNIT_ASSERT(response);
+    UNIT_ASSERT_VALUES_EQUAL(response->Get()->Request->ResultSet.size(), 1u);
+    UNIT_ASSERT_VALUES_EQUAL(response->Get()->Request->ResultSet.front().Status,
+        NSchemeCache::TSchemeCacheNavigate::EStatus::Ok);
 }
 
-void BackTraceSignalHandler(int signal) {
-    Cerr << "======= Signal " << signal << " call stack ========" << Endl;
-    FormatBackTrace(&Cerr);
-    Cerr << "===============================================" << Endl;
+struct TCapturedLog::TState {
+    explicit TState(bool appendNewline)
+        : AppendNewline(appendNewline)
+    {
+    }
 
-    abort();
+    TMutex Mutex;
+    TString Buffer;
+    const bool AppendNewline;
+};
+
+class TCapturedLog::TSynchronizedStreamLogBackend final : public TLogBackend {
+public:
+    explicit TSynchronizedStreamLogBackend(std::shared_ptr<TState> state)
+        : State_(std::move(state))
+    {
+    }
+
+    void WriteData(const TLogRecord& rec) override {
+        TGuard<TMutex> guard(State_->Mutex);
+        State_->Buffer.append(rec.Data, rec.Len);
+        if (State_->AppendNewline) {
+            State_->Buffer.push_back('\n');
+        }
+    }
+
+    void ReopenLog() override {
+    }
+
+private:
+    const std::shared_ptr<TState> State_;
+};
+
+TCapturedLog::TCapturedLog(bool appendNewline)
+    : State_(std::make_shared<TState>(appendNewline))
+{
 }
 
-} // anonymous namespace
+TString TCapturedLog::Snapshot() const {
+    TGuard<TMutex> guard(State_->Mutex);
+    return State_->Buffer;
+}
+
+THolder<TLogBackend> TCapturedLog::CreateBackend() const {
+    return MakeHolder<TSynchronizedStreamLogBackend>(State_);
+}
 
 using namespace NYdb::NTable;
 
@@ -108,21 +185,8 @@ NMiniKQL::IFunctionRegistry* UdfFrFactory(const NScheme::TTypeRegistry& typeRegi
     return funcRegistry.Release();
 }
 
-TTestLogSettings& TTestLogSettings::AddLogPriority(NKikimrServices::EServiceKikimr service, NLog::EPriority priority) {
-    if (!Freeze) {
-        LogPriorities.emplace(service, priority);
-    }
-
-    return *this;
-}
-
 TKikimrRunner::TKikimrRunner(const TKikimrSettings& settings) {
-    EnableYDBBacktraceFormat();
-
-    std::set_terminate(&TerminateHandler);
-    for (auto sig : {SIGFPE, SIGILL, SIGSEGV}) {
-        signal(sig, &BackTraceSignalHandler);
-    }
+    NTestUtils::SetupSignalHandlers();
 
     auto mbusPort = PortManager.GetPort();
     auto grpcPort = PortManager.GetPort();
@@ -150,6 +214,10 @@ TKikimrRunner::TKikimrRunner(const TKikimrSettings& settings) {
     ServerSettings->SetDomainName(settings.DomainRoot);
     ServerSettings->SetKqpSettings(effectiveKqpSettings);
     ServerSettings->SetVerbose(settings.Verbose);
+    for (const auto& storagePoolType : settings.StoragePoolTypes) {
+        ServerSettings->AddStoragePoolType(storagePoolType);
+    }
+    ServerSettings->SetDynamicNodeCount(settings.DynamicNodeCount);
 
     NKikimrConfig::TAppConfig appConfig = settings.AppConfig;
     appConfig.MutableColumnShardConfig()->SetDisabledOnSchemeShard(false);
@@ -177,12 +245,13 @@ TKikimrRunner::TKikimrRunner(const TKikimrSettings& settings) {
     ServerSettings->SetEnableNotNullColumns(true);
     ServerSettings->SetEnableMoveIndex(true);
     ServerSettings->SetUseRealThreads(settings.UseRealThreads);
+    ServerSettings->SetUseRealInterconnect(settings.UseRealInterconnect);
     ServerSettings->SetEnableTablePgTypes(true);
-    ServerSettings->SetEnablePgSyntax(true);
     ServerSettings->S3ActorsFactory = settings.S3ActorsFactory;
     ServerSettings->Controls = settings.Controls;
     ServerSettings->SetEnableForceFollowers(settings.EnableForceFollowers);
     ServerSettings->SetEnableScriptExecutionBackgroundChecks(settings.EnableScriptExecutionBackgroundChecks);
+    ServerSettings->SetNeedStatsCollectors(settings.NeedsStatsCollectors);
 
     if (!settings.FeatureFlags.HasEnableOlapCompression()) {
         ServerSettings->SetEnableOlapCompression(true);
@@ -193,8 +262,17 @@ TKikimrRunner::TKikimrRunner(const TKikimrSettings& settings) {
         ServerSettings->SetEnableMockOnSingleNode(false);
     }
 
-    if (settings.LogStream) {
-        ServerSettings->SetLogBackend(new TStreamLogBackend(settings.LogStream));
+    if (settings.LogCapture) {
+        auto makeBackend = [capture = *settings.LogCapture]() {
+            return capture.CreateBackend().Release();
+        };
+        if (settings.NodeCount > 1) {
+            ServerSettings->SetLoggerInitializer([makeBackend](NActors::TTestActorRuntime& runtime) {
+                runtime.SetLogBackendFactory(makeBackend);
+            });
+        } else {
+            ServerSettings->SetLogBackend(makeBackend());
+        }
     }
 
     if (settings.InitFederatedQuerySetupFactory) {
@@ -207,7 +285,11 @@ TKikimrRunner::TKikimrRunner(const TKikimrSettings& settings) {
         ServerSettings->SetDescribeSchemaSecretsServiceFactory(settings.DescribeSchemaSecretsServiceFactory);
     }
 
-    Server.Reset(MakeHolder<Tests::TServer>(*ServerSettings));
+    if (settings.QueryReplayBackendFactory) {
+        ServerSettings->SetQueryReplayBackendFactory(settings.QueryReplayBackendFactory);
+    }
+
+    Server.Reset(MakeIntrusive<Tests::TServer>(*ServerSettings));
 
     if (settings.GrpcServerOptions) {
         auto options = settings.GrpcServerOptions;
@@ -237,6 +319,33 @@ TKikimrRunner::TKikimrRunner(const TKikimrSettings& settings) {
     CountersRoot = settings.CountersRoot;
 
     Initialize(settings);
+}
+
+TString TKikimrRunner::CreateDatabase(const TString& name, const TString& storagePoolType, const TVector<std::pair<TString, TString>>& attributes, ui32 nodesCount, TDuration timeout, bool acceptIfExists) {
+    TString databasePath = TStringBuilder() << CanonizePath(ServerSettings->DomainName) << "/" << name;
+
+    Ydb::Cms::CreateDatabaseRequest request;
+    request.set_path(databasePath);
+
+    for (auto& [attrName, attrValue] : attributes) {
+        request.mutable_attributes()->emplace(attrName, attrValue);
+    }
+
+    auto& storage = *request.mutable_resources()->add_storage_units();
+    storage.set_unit_kind(storagePoolType);
+    storage.set_count(1);
+
+    if (!Tenants) {
+        Tenants = MakeHolder<Tests::TTenants>(Server);
+    }
+    Tenants->CreateTenant(std::move(request), nodesCount, timeout, acceptIfExists);
+
+    // Setup discovery
+    for (auto nodeIdx : Tenants->List(databasePath)) {
+        GetTestServer().EnableGRpc(PortManager.GetPort(), nodeIdx, databasePath);
+    }
+
+    return databasePath;
 }
 
 TKikimrRunner::TKikimrRunner(const TVector<NKikimrKqp::TKqpSetting>& kqpSettings, const TString& authToken,
@@ -620,48 +729,6 @@ void TKikimrRunner::CreateSampleTables() {
     driver.Stop(true);
 }
 
-static TMaybe<NActors::NLog::EPriority> ParseLogLevel(const TString& level) {
-    static const THashMap<TString, NActors::NLog::EPriority> levels = {
-        { "TRACE", NActors::NLog::PRI_TRACE },
-        { "DEBUG", NActors::NLog::PRI_DEBUG },
-        { "INFO", NActors::NLog::PRI_INFO },
-        { "NOTICE", NActors::NLog::PRI_NOTICE },
-        { "WARN", NActors::NLog::PRI_WARN },
-        { "ERROR", NActors::NLog::PRI_ERROR },
-        { "CRIT", NActors::NLog::PRI_CRIT },
-        { "ALERT", NActors::NLog::PRI_ALERT },
-        { "EMERG", NActors::NLog::PRI_EMERG },
-    };
-
-    TString l = level;
-    l.to_upper();
-    const auto levelIt = levels.find(l);
-    if (levelIt != levels.end()) {
-        return levelIt->second;
-    } else {
-        Cerr << "Failed to parse test log level [" << level << "]" << Endl;
-        return Nothing();
-    }
-}
-
-bool TKikimrRunner::SetupLogLevelFromTestParam(NKikimrServices::EServiceKikimr service) {
-    if (const TString paramForService = GetTestParam(TStringBuilder() << "KQP_LOG_" << NKikimrServices::EServiceKikimr_Name(service))) {
-        if (const TMaybe<NActors::NLog::EPriority> level = ParseLogLevel(paramForService)) {
-            Server->GetRuntime()->SetLogPriority(service, *level);
-            return true;
-        }
-    }
-
-    if (const TString commonParam = GetTestParam("KQP_LOG")) {
-        if (const TMaybe<NActors::NLog::EPriority> level = ParseLogLevel(commonParam)) {
-            Server->GetRuntime()->SetLogPriority(service, *level);
-            return true;
-        }
-    }
-
-    return false;
-}
-
 void TKikimrRunner::Initialize(const TKikimrSettings& settings) {
     // You can enable logging for these services in test using test option:
     // `--test-param KQP_LOG=<level>`
@@ -669,21 +736,7 @@ void TKikimrRunner::Initialize(const TKikimrSettings& settings) {
     // For example:
     // --test-param KQP_LOG=TRACE
     // --test-param KQP_LOG_FLAT_TX_SCHEMESHARD=debug
-    auto descriptor = NKikimrServices::EServiceKikimr_descriptor();
-    for (i32 i = 0; i < descriptor->value_count(); ++i) {
-        const auto service = static_cast<NKikimrServices::EServiceKikimr>(descriptor->value(i)->number());
-        if (SetupLogLevelFromTestParam(service)) {
-            continue;
-        }
-
-        if (const auto& logSettings = settings.LogSettings) {
-            if (const auto it = logSettings->LogPriorities.find(service); it != logSettings->LogPriorities.end()) {
-                Server->GetRuntime()->SetLogPriority(service, it->second);
-            } else {
-                Server->GetRuntime()->SetLogPriority(service, settings.LogSettings->DefaultLogPriority);
-            }
-        }
-    }
+    NTestUtils::SetupLogLevel(*Server->GetRuntime(), settings.LogSettings, "KQP");
 
     RunCall([this, domain = settings.DomainRoot]{
         this->Client->InitRootScheme(domain);
@@ -704,7 +757,10 @@ void TKikimrRunner::Initialize(const TKikimrSettings& settings) {
         // but does require explicit EAccessRights::GenericFull rights.
         // The order is important here, because grants from anonymous user are possible
         // only while AdministrationAllowedSIDs is empty (which means that anyone is an admin).
-        this->Client->TestGrant("/", settings.DomainRoot, settings.AuthToken, NACLib::EAccessRights::GenericFull);
+        RunCall([&] {
+            this->Client->TestGrant("/", settings.DomainRoot, settings.AuthToken, NACLib::EAccessRights::GenericFull);
+            return true;
+        });
         Server->GetRuntime()->GetAppData().AdministrationAllowedSIDs.push_back(settings.AuthToken);
     }
 }
@@ -716,8 +772,67 @@ TString ReformatYson(const TString& yson) {
     return output.Str();
 }
 
+static void SplitYsonListAtTopLevel(const TString& yson, std::vector<TString>& items) {
+    int depth = 0;
+    char inQuote = 0;
+    bool escape = false;
+    size_t start = 0;
+    const size_t len = yson.size();
+    for (size_t i = 0; i < len; ++i) {
+        const char c = yson[i];
+        if (inQuote) {
+            if (escape) {
+                escape = false;
+            } else if (c == '\\' && (inQuote == '"' || inQuote == '\'')) {
+                escape = true;
+            } else if (c == inQuote) {
+                inQuote = 0;
+            }
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            inQuote = c;
+            continue;
+        }
+        if (c == '[') {
+            if (depth == 0) {
+                start = i + 1;
+            }
+            ++depth;
+            continue;
+        }
+        if (c == ']') {
+            if (depth == 1) {
+                TString item = yson.substr(start, i - start);
+                items.push_back(StripString(item));
+            }
+            --depth;
+            continue;
+        }
+        if (c == ';' && depth == 1) {
+            TString item = yson.substr(start, i - start);
+            items.push_back(StripString(item));
+            start = i + 1;
+        }
+    }
+}
+
+TString SortYsonList(const TString& yson) {
+    std::vector<TString> items;
+    SplitYsonListAtTopLevel(yson, items);
+    std::sort(items.begin(), items.end());
+    return "[" + JoinSeq(";", items) + "]";
+}
+
 void CompareYson(const TString& expected, const TString& actual, const TString& message) {
     UNIT_ASSERT_VALUES_EQUAL_C(ReformatYson(expected), ReformatYson(actual), message);
+}
+
+void CompareYsonUnordered(const TString& expected, const TString& actual, const TString& message) {
+    UNIT_ASSERT_VALUES_EQUAL_C(
+        ReformatYson(SortYsonList(expected)),
+        ReformatYson(SortYsonList(actual)),
+        message);
 }
 
 void CompareYson(const TString& expected, const NKikimrMiniKQL::TResult& actual, const TString& message) {
@@ -771,6 +886,50 @@ bool HasIssue(const NYdb::NIssue::TIssues& issues, ui32 code,
     }
 
     return hasIssue;
+}
+
+namespace {
+
+template <typename TIssues>
+TIssues FilterRboFallbackIssues(const TIssues& issues) {
+    using TIssue = std::decay_t<decltype(*issues.begin())>;
+    const auto filter = [](auto&& self, const TIssue& issue) -> TIntrusivePtr<TIssue> {
+        const bool isInfo = static_cast<ui32>(issue.GetSeverity()) == NYql::TSeverityIds::S_INFO;
+        if (isInfo && issue.GetCode() == NYql::DEFAULT_ERROR
+            && TStringBuf(issue.GetMessage()).StartsWith("Compilation with the new RBO failed: ")) {
+            return {};
+        }
+
+        auto filtered = MakeIntrusive<TIssue>();
+        filtered->CopyWithoutSubIssues(issue);
+        for (const auto& child : issue.GetSubIssues()) {
+            if (auto remaining = self(self, *child)) {
+                filtered->AddSubIssue(std::move(remaining));
+            }
+        }
+        if (isInfo && !issue.GetSubIssues().empty() && filtered->GetSubIssues().empty()) {
+            return {};
+        }
+        return filtered;
+    };
+
+    TIssues filtered;
+    for (const auto& issue : issues) {
+        if (auto remaining = filter(filter, issue)) {
+            filtered.AddIssue(*remaining);
+        }
+    }
+    return filtered;
+}
+
+} // namespace
+
+NYql::TIssues IssuesWithoutRboFallback(const NYql::TIssues& issues) {
+    return FilterRboFallbackIssues(issues);
+}
+
+NYdb::NIssue::TIssues IssuesWithoutRboFallback(const NYdb::NIssue::TIssues& issues) {
+    return FilterRboFallbackIssues(issues);
 }
 
 void PrintQueryStats(const TDataQueryResult& result) {
@@ -828,6 +987,11 @@ void AssertTableStats(const Ydb::TableStats::QueryStats& stats, TStringBuf table
 }
 
 void AssertTableStats(const TDataQueryResult& result, TStringBuf table, const TExpectedTableStats& expectedStats) {
+    auto stats = NYdb::TProtoAccessor::GetProto(*result.GetStats());
+    return AssertTableStats(stats, table, expectedStats);
+}
+
+void AssertTableStats(const NYdb::NQuery::TExecuteQueryResult& result, TStringBuf table, const TExpectedTableStats& expectedStats) {
     auto stats = NYdb::TProtoAccessor::GetProto(*result.GetStats());
     return AssertTableStats(stats, table, expectedStats);
 }
@@ -1844,7 +2008,7 @@ NJson::TJsonValue GetDetailedJoinOrderImpl(const NJson::TJsonValue& opt, const T
     auto op = opt.GetMapSafe().at("Operators").GetArraySafe()[0];
     res["op_name"] = op.GetMapSafe().at("Name").GetStringSafe();
     if (params.IncludeOptimizerEstimation && op.GetMapSafe().contains("E-Rows")) {
-        res["e-size"] = op.GetMapSafe().at("E-Rows").GetStringSafe();
+        res["e-size"] = op.GetMapSafe().at("E-Rows").GetStringRobust();
     }
 
 
@@ -1942,7 +2106,7 @@ TTestExtEnv::TTestExtEnv(TTestExtEnv::TEnvSettings envSettings) {
     Tenants = MakeHolder<Tests::TTenants>(Server);
 
     Endpoint = "localhost:" + ToString(grpcPort);
-    DriverConfig = NYdb::TDriverConfig().SetEndpoint(Endpoint);
+    DriverConfig = NYdb::TDriverConfig().SetEndpoint(Endpoint).SetDatabase("/Root");
     Driver = MakeHolder<NYdb::TDriver>(DriverConfig);
 }
 
@@ -1972,12 +2136,37 @@ Tests::TClient& TTestExtEnv::GetClient() const {
     return *Client;
 }
 
+const TString& TTestExtEnv::GetEndpoint() const {
+    return Endpoint;
+}
+
 void CheckOwner(TSession& session, const TString& path, const TString& name) {
     TDescribeTableResult describe = session.DescribeTable(path).GetValueSync();
     UNIT_ASSERT_VALUES_EQUAL(describe.GetStatus(), NYdb::EStatus::SUCCESS);
     auto tableDesc = describe.GetTableDescription();
     const auto& currentOwner = tableDesc.GetOwner();
     UNIT_ASSERT_VALUES_EQUAL_C(name, currentOwner, "name is not currentOwner");
+}
+
+void WaitForProxy(const TKikimrRunner& kikimr, const TString& subject) {
+    auto driver = NYdb::TDriver(NYdb::TDriverConfig()
+        .SetEndpoint(kikimr.GetEndpoint())
+        .SetDatabase("/Root")
+        .SetAuthToken(subject));
+
+    NYdb::NQuery::TQueryClient client(driver);
+    while (true) {
+        auto result = client.ExecuteScript("SELECT 1").ExtractValueSync();
+        NYdb::EStatus scriptStatus = result.Status().GetStatus();
+        UNIT_ASSERT_C(
+            scriptStatus == NYdb::EStatus::UNAVAILABLE ||
+            scriptStatus == NYdb::EStatus::SUCCESS ||
+            scriptStatus == NYdb::EStatus::UNAUTHORIZED,
+            result.Status().GetIssues().ToString());
+        if (scriptStatus == NYdb::EStatus::SUCCESS)
+            return;
+        Sleep(TDuration::Seconds(1));
+    };
 }
 
 } // namspace NKqp

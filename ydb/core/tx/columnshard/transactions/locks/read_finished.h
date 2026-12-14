@@ -1,5 +1,6 @@
 #pragma once
 #include "abstract.h"
+
 #include <ydb/core/tx/columnshard/common/path_id.h>
 
 namespace NKikimr::NOlap::NTxInteractions {
@@ -24,7 +25,7 @@ public:
         : PathId(pathId)
         , Conflicts(conflicts)
     {
-        AFL_VERIFY(PathId);
+        YDB_LOG_VERIFY(PathId);
     }
 };
 

@@ -24,8 +24,8 @@
 #include <utility>
 
 #include "y_absl/strings/string_view.h"
-#include "upb/arena.h"
-#include "upb/def.h"
+#include "upb/mem/arena.h"
+#include "upb/reflection/def.h"
 
 #include "src/core/ext/xds/xds_common_types.h"
 #include "src/core/lib/gprpp/validation_errors.h"
@@ -49,7 +49,7 @@ class XdsClusterSpecifierPluginImpl {
       ValidationErrors* errors) const = 0;
 };
 
-class XdsRouteLookupClusterSpecifierPlugin
+class XdsRouteLookupClusterSpecifierPlugin final
     : public XdsClusterSpecifierPluginImpl {
   y_absl::string_view ConfigProtoName() const override;
 
@@ -60,7 +60,7 @@ class XdsRouteLookupClusterSpecifierPlugin
       ValidationErrors* errors) const override;
 };
 
-class XdsClusterSpecifierPluginRegistry {
+class XdsClusterSpecifierPluginRegistry final {
  public:
   XdsClusterSpecifierPluginRegistry();
 

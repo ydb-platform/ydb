@@ -18,6 +18,7 @@
 #include <util/system/sysstat.h>
 
 #include <functional>
+#include <utility>
 
 using namespace NKikimr;
 using namespace NUdf;
@@ -126,7 +127,6 @@ private:
         return (Buffer_.Data() + pos);
     }
 
-private:
     TBuffer Buffer_;
 
     bool Finished_;
@@ -143,7 +143,6 @@ public:
     const char* DefaultInputDelimiter = "\n";
     const char* DefaultOutputDelimiter = "\n";
 
-public:
     TUnboxedValue InputStreamObj;
     TString CommandLine;
     TUnboxedValue ArgumentsList;
@@ -174,7 +173,7 @@ class TStringListBufferedInputStream: public IInputStream {
 public:
     TStringListBufferedInputStream(TUnboxedValue rowsStream, const TString& delimiter, size_t bufferSizeBytes,
                                    TThreadSyncData& syncData, TSourcePosition pos)
-        : RowsStream_(rowsStream)
+        : RowsStream_(std::move(rowsStream))
         , Delimiter_(delimiter)
         , SyncData_(syncData)
         , Pos_(pos)
@@ -311,7 +310,6 @@ private:
         return EFetchStatus::Ok;
     }
 
-private:
     enum class EReadMode {
         Start,
         String,
@@ -455,7 +453,6 @@ private:
         }
     }
 
-private:
     class MatcherCallback: public TKMPStreamMatcher<char>::ICallback {
     public:
         explicit MatcherCallback(bool& hasMatch)
@@ -474,7 +471,6 @@ private:
         bool& HasMatch_;
     };
 
-private:
     TString Delimiter_;
     TStringListBufferedInputStream& InputStream_;
     TThreadSyncData& SyncData_;
@@ -490,8 +486,8 @@ private:
 
 class TStreamingOutputListIterator {
 public:
-    TStreamingOutputListIterator(const TStreamingParams& params, const IValueBuilder* valueBuilder, TSourcePosition pos)
-        : StreamingParams_(params)
+    TStreamingOutputListIterator(TStreamingParams params, const IValueBuilder* valueBuilder, TSourcePosition pos)
+        : StreamingParams_(std::move(params))
         , ValueBuilder_(valueBuilder)
         , Pos_(pos)
     {
@@ -595,7 +591,6 @@ private:
         return !!ShellCommand_;
     }
 
-private:
     TStreamingParams StreamingParams_;
     const IValueBuilder* ValueBuilder_;
     TSourcePosition Pos_;
@@ -611,8 +606,8 @@ private:
 
 class TStreamingOutput: public TBoxedValue {
 public:
-    TStreamingOutput(const TStreamingParams& params, const IValueBuilder* valueBuilder, TSourcePosition pos)
-        : StreamingParams_(params)
+    TStreamingOutput(TStreamingParams params, const IValueBuilder* valueBuilder, TSourcePosition pos)
+        : StreamingParams_(std::move(params))
         , ValueBuilder_(valueBuilder)
         , Pos_(pos)
     {
@@ -800,7 +795,7 @@ public:
             bool typesOnly = (flags & TFlags::TypesOnly);
 
             auto optionalStringType = builder.Optional()->Item<char*>().Build();
-            auto rowType = builder.Struct(1)->AddField("Data", TDataType<char*>::Id, nullptr).Build();
+            auto rowType = builder.Struct(1)->AddField("Data", TDataType<char*>::Id, /*index=*/nullptr).Build();
             auto rowsType = builder.Stream()->Item(rowType).Build();
             auto stringListType = builder.List()->Item(TDataType<char*>::Id).Build();
             auto optionalStringListType = builder.Optional()->Item(stringListType).Build();

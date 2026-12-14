@@ -1,21 +1,30 @@
 #pragma once
 
-#include <library/cpp/testing/unittest/registar.h>
-
 #include <ydb/core/fq/libs/row_dispatcher/format_handler/parsers/parser_base.h>
 
-#include <ydb/core/testlib/actors/test_runtime.h>
+#include <ydb/library/actors/testlib/test_runtime.h>
 
+#include <library/cpp/testing/unittest/registar.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
+
+#include <functional>
 
 namespace NFq::NRowDispatcher::NTests {
 
 static constexpr TDuration WAIT_TIMEOUT = TDuration::Seconds(20);
 
-class TBaseFixture : public NUnitTest::TBaseFixture, public TTypeParser {
+class TFormatHandlerTestRuntime: public NActors::TTestActorRuntimeBase {
+public:
+    TFormatHandlerTestRuntime();
+
+protected:
+    void InitNodeImpl(TNodeDataBase* node, size_t nodeIndex) override;
+};
+
+class TBaseFixture: public NUnitTest::TBaseFixture, public TTypeParser {
 public:
     // Helper classes for checking serialized rows in multi type format
-    class ICell : public TThrRefBase {
+    class ICell: public TThrRefBase {
     public:
         using TPtr = TIntrusivePtr<ICell>;
 
@@ -44,7 +53,8 @@ public:
 
         template <typename TIterator>
         TBatch(const TIterator& begin, const TIterator& end)
-            : Rows{begin, end} {
+            : Rows{ begin, end }
+        {
         }
 
         TBatch& AddRow(TRow row);
@@ -57,30 +67,31 @@ public:
     TBaseFixture();
 
 public:
-    virtual void SetUp(NUnitTest::TTestContext& ctx) override;
-    virtual void TearDown(NUnitTest::TTestContext& ctx) override;
+    void SetUp(NUnitTest::TTestContext& ctx) override;
+    void TearDown(NUnitTest::TTestContext& ctx) override;
 
 public:
     void CheckMessageBatch(TRope serializedBatch, const TBatch& expectedBatch) const;
 
-    static NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent::TMessage GetMessage(ui64 offset, const TString& data);
+    static TMessageStreamRecord GetRecord(ui64 offset, const TString& data);
 
 public:
-    NKikimr::NMiniKQL::TMemoryUsageInfo MemoryInfo;
+    NKikimr::NMiniKQL::TMemoryUsageHolder MemoryInfo;
     std::unique_ptr<NKikimr::NMiniKQL::THolderFactory> HolderFactory;
-    NActors::TTestActorRuntime Runtime;
+
+protected:
+    TFormatHandlerTestRuntime Runtime;
 
 private:
-    // Like NKikimr::TActorSystemStub but with Runtime as actor system in tls context
-    // it enables logging in unit test thread
-    // and using NActors::TActivationContext::ActorSystem() method
     std::unique_ptr<NActors::TMailbox> Mailbox;
     std::unique_ptr<NActors::TExecutorThread> ExecutorThread;
     std::unique_ptr<NActors::TActorContext> ActorCtx;
-    NActors::TActivationContext* PrevActorCtx;
+    NActors::TActivationContext* PrevActorCtx = nullptr;
 };
 
-NActors::IActor* CreatePurecalcCompileServiceMock(NActors::TActorId owner);
+void WaitFor(TDuration timeout, const TString& description, std::function<bool()> predicate);
+
+NActors::IActor* CreatePurecalcCompileServiceMock(NActors::TActorId owner, const TDuration& responseDelay = {});
 
 void CheckSuccess(const TStatus& status);
 void CheckError(const TStatus& status, TStatusCode expectedStatusCode, const TString& expectedMessage);
@@ -91,4 +102,4 @@ TValue CheckSuccess(TValueStatus<TValue> valueStatus) {
     return valueStatus.DetachResult();
 }
 
-}  // namespace NFq::NRowDispatcher::NTests
+}   // namespace NFq::NRowDispatcher::NTests

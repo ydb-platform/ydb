@@ -1,87 +1,22 @@
 #include "kqp_stage_graph.h"
 
+#include <yql/essentials/utils/log/log.h>
+
+#include <util/generic/guid.h>
+
+namespace NKikimr::NKqp {
+
 namespace {
+
 using namespace NKikimr;
 using namespace NKqp;
 using namespace NYql;
 using namespace NNodes;
 
-void DFS(int vertex, TVector<int> &sortedStages, THashSet<int> &visited, const THashMap<int, TVector<int>> &stageInputs) {
-    visited.emplace(vertex);
-
-    for (auto u : stageInputs.at(vertex)) {
-        if (!visited.contains(u)) {
-            DFS(u, sortedStages, visited, stageInputs);
-        }
-    }
-
-    sortedStages.push_back(vertex);
-}
-
-TExprNode::TPtr AddRenames(TExprNode::TPtr input, const TStageGraph::TSourceStageTraits& sourceStagesTraits, TExprContext& ctx) {
-    if (sourceStagesTraits.Renames.empty()) {
-        return input;
-    }
-
-    TVector<TExprBase> items;
-    auto arg = Build<TCoArgument>(ctx, input->Pos()).Name("arg").Done().Ptr();
-
-    for (const auto& rename : sourceStagesTraits.Renames) {
-        // clang-format off
-        auto tuple = Build<TCoNameValueTuple>(ctx, input->Pos())
-            .Name().Build(rename.second.GetFullName())
-            .Value<TCoMember>()
-                .Struct(arg)
-                .Name().Build(rename.first)
-            .Build()
-        .Done();
-        // clang-format on
-        items.push_back(tuple);
-    }
-
-    // clang-format off
-    return Build<TCoMap>(ctx, input->Pos())
-        .Input(input)
-        .Lambda<TCoLambda>()
-            .Args({arg})
-            .Body<TCoAsStruct>()
-                .Add(items)
-            .Build()
-        .Build()
-    .Done().Ptr();
-    // clang-format on
-}
-
-TExprNode::TPtr BuildSourceStage(TExprNode::TPtr dqsource, TExprContext &ctx) {
-    auto arg = Build<TCoArgument>(ctx, dqsource->Pos()).Name("arg").Done().Ptr();
-    // clang-format off
-    return Build<TDqPhyStage>(ctx, dqsource->Pos())
-        .Inputs()
-            .Add({dqsource})
-        .Build()
-        .Program()
-            .Args({arg})
-            .Body(arg)
-        .Build()
-        .Settings().Build()
-    .Done().Ptr();
-    // clang-format on
-}
-
-}
-
-namespace NKikimr {
-namespace NKqp {
-
-using namespace NYql;
-using namespace NNodes;
+} // anonymous namespace
 
 template <typename DqConnectionType>
-TExprNode::TPtr TConnection::BuildConnectionImpl(TExprNode::TPtr inputStage, TPositionHandle pos, TExprNode::TPtr& newStage, TExprContext& ctx) {
-    if (FromSourceStageStorageType == NYql::EStorageType::RowStorage) {
-        inputStage = BuildSourceStage(inputStage, ctx);
-        newStage = inputStage;
-    }
+TExprNode::TPtr TConnection::BuildConnectionImpl(TExprNode::TPtr inputStage, TPositionHandle pos, TExprContext& ctx) const {
     // clang-format off
     return Build<DqConnectionType>(ctx, pos)
         .Output()
@@ -92,36 +27,24 @@ TExprNode::TPtr TConnection::BuildConnectionImpl(TExprNode::TPtr inputStage, TPo
     // clang-format on
 }
 
-TExprNode::TPtr TBroadcastConnection::BuildConnection(TExprNode::TPtr inputStage, TPositionHandle pos, TExprNode::TPtr& newStage, TExprContext& ctx) {
-    return BuildConnectionImpl<TDqCnBroadcast>(inputStage, pos, newStage, ctx);
+TExprNode::TPtr TBroadcastConnection::BuildConnection(TExprNode::TPtr inputStage, TPositionHandle pos, TExprContext& ctx, const TPhysicalNames&) const {
+    return BuildConnectionImpl<TDqCnBroadcast>(inputStage, pos, ctx);
 }
 
-TExprNode::TPtr TMapConnection::BuildConnection(TExprNode::TPtr inputStage, TPositionHandle pos, TExprNode::TPtr& newStage, TExprContext& ctx) {
-    return BuildConnectionImpl<TDqCnMap>(inputStage, pos, newStage, ctx);
+TExprNode::TPtr TMapConnection::BuildConnection(TExprNode::TPtr inputStage, TPositionHandle pos, TExprContext& ctx, const TPhysicalNames&) const {
+    return BuildConnectionImpl<TDqCnMap>(inputStage, pos, ctx);
 }
 
-TExprNode::TPtr TUnionAllConnection::BuildConnection(TExprNode::TPtr inputStage, TPositionHandle pos, TExprNode::TPtr &newStage,
-                                                     TExprContext &ctx) {
-    return BuildConnectionImpl<TDqCnUnionAll>(inputStage, pos, newStage, ctx);
+TExprNode::TPtr TUnionAllConnection::BuildConnection(TExprNode::TPtr inputStage, TPositionHandle pos, TExprContext& ctx, const TPhysicalNames&) const {
+    return Parallel ? BuildConnectionImpl<TDqCnParallelUnionAll>(inputStage, pos, ctx) : BuildConnectionImpl<TDqCnUnionAll>(inputStage, pos, ctx);
 }
 
-TExprNode::TPtr TShuffleConnection::BuildConnection(TExprNode::TPtr inputStage, TPositionHandle pos, TExprNode::TPtr& newStage,
-                                                    TExprContext& ctx) {
-    if (FromSourceStageStorageType == NYql::EStorageType::RowStorage) {
-        inputStage = BuildSourceStage(inputStage, ctx);
-        newStage = inputStage;
-    }
+TExprNode::TPtr TShuffleConnection::BuildConnection(TExprNode::TPtr inputStage, TPositionHandle pos, TExprContext& ctx, const TPhysicalNames& names) const {
+    Y_ENSURE(HashFuncType, "Hash function type must be assigned before building a shuffle connection.");
 
     TVector<TCoAtom> keyColumns;
-    for (const auto& k : Keys) {
-        TString columnName;
-        if (FromSourceStageStorageType != NYql::EStorageType::NA || k.GetAlias() == "") {
-            columnName = k.GetColumnName();
-        } else {
-            columnName = k.GetFullName();
-        }
-        auto atom = Build<TCoAtom>(ctx, pos).Value(columnName).Done();
-        keyColumns.push_back(atom);
+    for (const auto id : Keys.Items()) {
+        keyColumns.emplace_back(Build<TCoAtom>(ctx, pos).Value(names.Get(id)).Done());
     }
 
     // clang-format off
@@ -133,23 +56,19 @@ TExprNode::TPtr TShuffleConnection::BuildConnection(TExprNode::TPtr inputStage, 
         .KeyColumns()
             .Add(keyColumns)
         .Build()
+        .UseSpilling().Build(UseSpilling)
+        .HashFunc().Build(ToString(*HashFuncType))
     .Done().Ptr();
     // clang-format on
 }
 
-TExprNode::TPtr TMergeConnection::BuildConnection(TExprNode::TPtr inputStage, TPositionHandle pos, TExprNode::TPtr& newStage,
-                                                  TExprContext& ctx) {
-    if (FromSourceStageStorageType == NYql::EStorageType::RowStorage) {
-        inputStage = BuildSourceStage(inputStage, ctx);
-        newStage = inputStage;
-    }
-
+TExprNode::TPtr TMergeConnection::BuildConnection(TExprNode::TPtr inputStage, TPositionHandle pos, TExprContext& ctx, const TPhysicalNames& names) const {
     TVector<TExprNode::TPtr> sortColumns;
-    for (const auto& sortElement : Order) {
+    for (const auto& [id, order] : Order.Items()) {
         // clang-format off
         sortColumns.push_back(Build<TDqSortColumn>(ctx, pos)
-            .Column<TCoAtom>().Build(sortElement.SortColumn.GetFullName())
-            .SortDirection().Build(sortElement.Ascending ? TTopSortSettings::AscendingSort : TTopSortSettings::DescendingSort)
+            .Column<TCoAtom>().Build(names.Get(id))
+            .SortDirection().Build(order.Ascending ? TTopSortSettings::AscendingSort : TTopSortSettings::DescendingSort)
             .Done().Ptr());
         // clang-format on
     }
@@ -167,40 +86,278 @@ TExprNode::TPtr TMergeConnection::BuildConnection(TExprNode::TPtr inputStage, TP
     // clang-format on
 }
 
-TExprNode::TPtr TSourceConnection::BuildConnection(TExprNode::TPtr inputStage, TPositionHandle pos, TExprNode::TPtr &newStage,
-                                                   TExprContext &ctx) {
+TExprNode::TPtr TSourceConnection::BuildConnection(TExprNode::TPtr inputStage, TPositionHandle pos, TExprContext& ctx, const TPhysicalNames&) const {
     Y_UNUSED(pos);
-    Y_UNUSED(newStage);
     Y_UNUSED(ctx);
     return inputStage;
 }
 
-std::pair<TExprNode::TPtr, TExprNode::TPtr> TStageGraph::GenerateStageInput(int& stageInputCounter, TExprNode::TPtr& node,
-                                                                            TExprContext& ctx, int fromStage) {
-    TString inputName = "input_arg" + std::to_string(stageInputCounter++);
-    YQL_CLOG(TRACE, CoreDq) << "Created stage argument " << inputName;
-    auto arg = Build<TCoArgument>(ctx, node->Pos()).Name(inputName).Done().Ptr();
-    auto output = arg;
-
-    if (IsSourceStage(fromStage)) {
-        output = AddRenames(arg, SourceStageRenames.at(fromStage), ctx);
-    }
-
-    return std::make_pair(arg, output);
+TExprNode::TPtr TStreamLookupConnection::BuildConnection(TExprNode::TPtr inputStage, TPositionHandle pos, TExprContext& ctx, const TPhysicalNames&) const {
+    Y_ENSURE(InputType, "Stream lookup input type has not been set");
+    // clang-format off
+    return Build<TKqpCnStreamLookup>(ctx, pos)
+        .Output()
+            .Stage(inputStage)
+            .Index().Build(ToString(OutputIndex))
+        .Build()
+        .Table(Table)
+        .Columns(Columns)
+        .InputType(InputType)
+        .Settings(Settings)
+    .Done().Ptr();
+    // clang-format on
 }
 
-void TStageGraph::TopologicalSort() {
-    TVector<int> sortedStages;
-    THashSet<int> visited;
+TExprNode::TPtr TSequencerConnection::BuildConnection(TExprNode::TPtr inputStage, TPositionHandle pos,
+    TExprContext& ctx, const TPhysicalNames&) const {
+    return Build<TKqpCnSequencer>(ctx, pos)
+        .Output().Stage(inputStage).Index().Build(ToString(OutputIndex)).Build()
+        .Table(Table)
+        .Columns(Columns)
+        .DefaultConstraintColumns(GeneratedColumns)
+        .InputItemType(InputType)
+        .Done().Ptr();
+}
 
-    for (auto id : StageIds) {
-        if (!visited.contains(id)) {
-            DFS(id, sortedStages, visited, StageInputs);
+TStage& TStageGraph::AddStage() {
+    auto stage = std::make_unique<TStage>();
+    Y_ENSURE(IdAllocator_, "Cannot add stages to a moved-from graph");
+    stage->Id_ = IdAllocator_->Next_++;
+    stage->Guid_ = CreateGuidAsString();
+    auto& result = *stage;
+    Stages_.emplace(result.Id(), std::move(stage));
+    StageOrder_.push_back(&result);
+    Incoming_.emplace(result.Id(), TVector<const TStageEdge*>{});
+    Outgoing_.emplace(result.Id(), TVector<const TStageEdge*>{});
+    return result;
+}
+
+TStage& TStageGraph::AddSourceStage(NYql::EStorageType storage) {
+    Y_ENSURE(storage != NYql::EStorageType::NA, "Source storage must be specified");
+    auto& stage = AddStage();
+    stage.StorageType_ = storage;
+    return stage;
+}
+
+TStage& TStageGraph::AddSinkStage(TExprNode::TPtr settings) {
+    Y_ENSURE(settings, "Sink settings must be specified");
+    auto& stage = AddStage();
+    stage.SinkSettings_ = std::move(settings);
+    return stage;
+}
+
+void TStageGraph::SetIdAllocator(std::shared_ptr<TStageIdAllocator> allocator) {
+    Y_ENSURE(Stages_.empty(), "Stage IDs must be reserved before graph construction");
+    Y_ENSURE(allocator, "Stage ID allocator must be specified");
+    IdAllocator_ = std::move(allocator);
+}
+
+const TStage& TStageGraph::GetStage(TStageId id) const {
+    const auto it = Stages_.find(id);
+    Y_ENSURE(it != Stages_.end(), "Unknown stage " << id);
+    return *it->second;
+}
+
+TStageEdge& TStageGraph::GetEdge(TStageEdgeId id) {
+    const auto index = static_cast<ui32>(id);
+    Y_ENSURE(index < Edges_.size(), "Unknown stage edge " << index);
+    return *Edges_[index];
+}
+
+TVector<TStageEdge*> TStageGraph::Edges() {
+    const auto& edges = std::as_const(*this).Edges();
+    TVector<TStageEdge*> result;
+    result.reserve(edges.size());
+    for (const auto* edge : edges) {
+        result.push_back(&GetEdge(edge->Id()));
+    }
+    return result;
+}
+
+TVector<TStageEdge*> TStageGraph::IncomingEdges(const TStage& stage) {
+    const auto& edges = std::as_const(*this).IncomingEdges(stage);
+    TVector<TStageEdge*> result;
+    result.reserve(edges.size());
+    for (const auto* edge : edges) {
+        result.push_back(&GetEdge(edge->Id()));
+    }
+    return result;
+}
+
+TVector<TStageEdge*> TStageGraph::OutgoingEdges(const TStage& stage) {
+    const auto& edges = std::as_const(*this).OutgoingEdges(stage);
+    TVector<TStageEdge*> result;
+    result.reserve(edges.size());
+    for (const auto* edge : edges) {
+        result.push_back(&GetEdge(edge->Id()));
+    }
+    return result;
+}
+
+TVector<TStageEdge*> TStageGraph::EdgesBetween(const TStage& producer, const TStage& consumer) {
+    const auto& edges = std::as_const(*this).EdgesBetween(producer, consumer);
+    TVector<TStageEdge*> result;
+    result.reserve(edges.size());
+    for (const auto* edge : edges) {
+        result.push_back(&GetEdge(edge->Id()));
+    }
+    return result;
+}
+
+TStageEdge* TStageGraph::FindUniqueEdge(const TStage& producer, const TStage& consumer) {
+    const auto* edge = std::as_const(*this).FindUniqueEdge(producer, consumer);
+    return edge ? &GetEdge(edge->Id()) : nullptr;
+}
+
+const TStageEdge& TStageGraph::GetEdge(TStageEdgeId id) const {
+    const auto index = static_cast<ui32>(id);
+    Y_ENSURE(index < Edges_.size(), "Unknown stage edge " << index);
+    return *Edges_[index];
+}
+
+void TStageGraph::CheckStage(const TStage& stage) const {
+    Y_ENSURE(&GetStage(stage.Id()) == &stage, "Stage belongs to another graph");
+}
+
+TStage& TStageGraph::MutableStage(const TStage& stage) {
+    CheckStage(stage);
+    return *Stages_.at(stage.Id());
+}
+
+
+const TVector<const TStageEdge*>& TStageGraph::IncomingEdges(const TStage& stage) const {
+    CheckStage(stage);
+    return Incoming_.at(stage.Id());
+}
+
+const TVector<const TStageEdge*>& TStageGraph::OutgoingEdges(const TStage& stage) const {
+    CheckStage(stage);
+    return Outgoing_.at(stage.Id());
+}
+
+const TVector<const TStageEdge*>& TStageGraph::EdgesBetween(const TStage& producer, const TStage& consumer) const {
+    CheckStage(producer);
+    CheckStage(consumer);
+    const auto it = Between_.find(std::make_pair(producer.Id(), consumer.Id()));
+    static const TVector<const TStageEdge*> empty;
+    return it == Between_.end() ? empty : it->second;
+}
+
+const TStageEdge* TStageGraph::FindUniqueEdge(const TStage& producer, const TStage& consumer) const {
+    const auto& edges = EdgesBetween(producer, consumer);
+    return edges.size() == 1 ? edges.front() : nullptr;
+}
+
+ui32 TStageGraph::RegisterOutput(const TStage& stage, ui32 index) {
+    auto& owned = MutableStage(stage);
+    Y_ENSURE(index != Max<ui32>(), "Stage output index overflow");
+    owned.Outputs_.insert(index);
+    owned.NextOutput_ = Max(owned.NextOutput_, index + 1);
+    return index;
+}
+
+ui32 TStageGraph::AllocateOutput(const TStage& stage) {
+    return RegisterOutput(stage, MutableStage(stage).NextOutput_);
+}
+
+ui32 TStageGraph::GetOutput(const TStage& stage, ui32 index) const {
+    CheckStage(stage);
+    Y_ENSURE(stage.Outputs_.contains(index), "Unknown stage output " << index);
+    return index;
+}
+
+TStageEdge& TStageGraph::Connect(const TStage& producer, const TStage& consumer, TIntrusivePtr<TConnection> connection) {
+    CheckStage(producer);
+    CheckStage(consumer);
+    Y_ENSURE(connection, "Connection settings must be specified");
+    RegisterOutput(producer, connection->GetOutputIndex());
+    auto edge = std::unique_ptr<TStageEdge>(new TStageEdge(
+        static_cast<TStageEdgeId>(Edges_.size()), producer, consumer, connection->Clone()));
+    auto& result = *edge;
+    Edges_.push_back(std::move(edge));
+    EdgeOrder_.push_back(&result);
+    Outgoing_.at(producer.Id()).push_back(&result);
+    Incoming_.at(consumer.Id()).push_back(&result);
+    Between_[std::make_pair(producer.Id(), consumer.Id())].push_back(&result);
+    return result;
+}
+
+void TStageEdge::ReplaceConnection(TIntrusivePtr<TConnection> connection) {
+    Y_ENSURE(connection, "Connection settings must be specified");
+    Y_ENSURE(connection->GetOutputIndex() == OutputIndex(), "Replacing a connection must preserve its output index");
+    Connection_ = connection->Clone();
+}
+
+void TStageEdge::SetShuffleHashFunction(NDq::EHashShuffleFuncType type) {
+    auto* shuffle = dynamic_cast<TShuffleConnection*>(Connection_.Get());
+    Y_ENSURE(shuffle, "Edge is not a hash shuffle");
+    shuffle->HashFuncType = type;
+}
+
+void TStageEdge::SetStreamLookupInputType(TExprNode::TPtr type) {
+    auto* lookup = dynamic_cast<TStreamLookupConnection*>(Connection_.Get());
+    Y_ENSURE(lookup, "Edge is not a stream lookup");
+    lookup->SetInputType(std::move(type));
+}
+
+TVector<const TStage*> TStageGraph::OrderAcyclicStages() const {
+    THashMap<TStageId, size_t> pending;
+    TVector<const TStage*> order;
+    order.reserve(StageOrder_.size());
+    // Seed the ready queue in stage creation order. Appending newly ready stages
+    // while visiting outgoing edges in insertion order makes the result repeatable.
+    for (const auto* stage : StageOrder_) {
+        const auto count = Incoming_.at(stage->Id()).size();
+        pending.emplace(stage->Id(), count);
+        if (!count) {
+            order.push_back(stage);
         }
     }
-
-    StageIds = sortedStages;
+    for (size_t i = 0; i < order.size(); ++i) {
+        for (const auto* edge : Outgoing_.at(order[i]->Id())) {
+            // Count edges, not distinct producers: parallel inputs must each
+            // discharge the dependency counted in Incoming_ above.
+            if (--pending.at(edge->Consumer().Id()) == 0) {
+                order.push_back(&edge->Consumer());
+            }
+        }
+    }
+    return order;
 }
 
+TVector<const TStage*> TStageGraph::TopologicalOrder() const {
+    auto order = OrderAcyclicStages();
+    Y_DEBUG_ABORT_UNLESS(order.size() == StageOrder_.size(), "Stage graph contains a cycle");
+    return order;
 }
+
+bool TStageGraph::ContainsCycles() const {
+    return OrderAcyclicStages().size() != StageOrder_.size();
 }
+
+bool TStageGraph::IsConnected() const {
+    if (StageOrder_.empty()) {
+        return false;
+    }
+    THashSet<TStageId> visited{StageOrder_.front()->Id()};
+    TVector<const TStage*> pending{StageOrder_.front()};
+    auto visit = [&](const TStage& stage) {
+        if (visited.insert(stage.Id()).second) {
+            pending.push_back(&stage);
+        }
+    };
+    // Walk both directions for weak connectivity. The visited set also makes
+    // this diagnostic safe on malformed cyclic graphs and parallel connections.
+    for (size_t i = 0; i < pending.size(); ++i) {
+        const auto id = pending[i]->Id();
+        for (const auto* edge : Incoming_.at(id)) {
+            visit(edge->Producer());
+        }
+        for (const auto* edge : Outgoing_.at(id)) {
+            visit(edge->Consumer());
+        }
+    }
+    return visited.size() == StageOrder_.size();
+}
+
+} // namespace NKikimr::NKqp

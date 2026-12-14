@@ -151,9 +151,9 @@ public:
 
     void Set(size_t bitIndex, bool value = true)
     {
-        if (Chunks_.size() * NBitmapDetail::Bits < bitIndex + 1) {
-            Chunks_.resize(NBitmapDetail::GetByteSize(bitIndex + 1), 0);
+        if (BitSize_ < bitIndex + 1) {
             BitSize_ = bitIndex + 1;
+            Chunks_.resize(GetByteSize(), 0);
         }
 
         TMutableBitmap(Chunks_.data()).Set(bitIndex, value);
@@ -184,7 +184,7 @@ public:
 
     size_t GetByteSize() const
     {
-        return AlignUp(Chunks_.size() * sizeof(TByte), NBitmapDetail::SerializationAlignment);
+        return AlignUp(NBitmapDetail::GetByteSize(BitSize_), NBitmapDetail::SerializationAlignment);
     }
 
     size_t GetMemoryUsage() const
@@ -250,7 +250,7 @@ public:
     TCompactBitmap& operator=(const TCompactBitmap& other) = delete;
 
     TCompactBitmap(TCompactBitmap&& other) noexcept;
-    TCompactBitmap& operator=(TCompactBitmap&& other);
+    TCompactBitmap& operator=(TCompactBitmap&& other) noexcept;
 
     void Initialize(int bitSize);
     void CopyFrom(const TCompactBitmap& other, int bitSize);

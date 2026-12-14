@@ -43,28 +43,32 @@ class TVersionedIndex;
 
 class TPortionEvictionFeatures {
 private:
-    YDB_READONLY_DEF(std::shared_ptr<ISnapshotSchema>, CurrentScheme);
-    YDB_READONLY_DEF(std::shared_ptr<ISnapshotSchema>, TargetScheme);
+    YDB_READONLY(ui64, PortionSchemaVersion, 0);   // stored in the portion
+    // the portion's resolved schema, its blobs are read with it (newer than the stored version after a schema collapse)
+    YDB_READONLY_DEF(std::shared_ptr<ISnapshotSchema>, ReadScheme);
+    YDB_READONLY_DEF(std::shared_ptr<ISnapshotSchema>, TargetScheme);   // the rewrite writes with it
     std::optional<TString> TargetTierName;
     const TString CurrentTierName;
     std::optional<NActualizer::TRWAddress> RWAddress;
 
 public:
-    TPortionEvictionFeatures(const std::shared_ptr<ISnapshotSchema>& currentScheme, const std::shared_ptr<ISnapshotSchema>& targetScheme,
-        const TString& currentTierName)
-        : CurrentScheme(currentScheme)
+    TPortionEvictionFeatures(const ui64 portionSchemaVersion, const std::shared_ptr<ISnapshotSchema>& readScheme,
+        const std::shared_ptr<ISnapshotSchema>& targetScheme, const TString& currentTierName)
+        : PortionSchemaVersion(portionSchemaVersion)
+        , ReadScheme(readScheme)
         , TargetScheme(targetScheme)
-        , CurrentTierName(currentTierName) {
-        AFL_VERIFY(CurrentTierName);
+        , CurrentTierName(currentTierName)
+    {
+        YDB_LOG_VERIFY(CurrentTierName);
     }
 
     const TString& GetTargetTierName() const {
-        AFL_VERIFY(TargetTierName);
+        YDB_LOG_VERIFY(TargetTierName);
         return *TargetTierName;
     }
 
     void SetTargetTierName(const TString& value) {
-        AFL_VERIFY(!TargetTierName);
+        YDB_LOG_VERIFY(!TargetTierName);
         TargetTierName = value;
     }
 
@@ -86,9 +90,9 @@ public:
 
     NActualizer::TRWAddress GetRWAddress() {
         if (!RWAddress) {
-            AFL_VERIFY(TargetTierName);
-            RWAddress = NActualizer::TRWAddress(CurrentScheme->GetIndexInfo().GetUsedStorageIds(CurrentTierName),
-                TargetScheme->GetIndexInfo().GetUsedStorageIds(*TargetTierName));
+            YDB_LOG_VERIFY(TargetTierName);
+            RWAddress = NActualizer::TRWAddress(
+                ReadScheme->GetIndexInfo().GetUsedStorageIds(CurrentTierName), TargetScheme->GetIndexInfo().GetUsedStorageIds(*TargetTierName));
         }
         return *RWAddress;
     }
@@ -100,10 +104,10 @@ public:
         if (CurrentTierName != TargetTierName) {
             return true;
         }
-        if (CurrentScheme->GetVersion() != TargetScheme->GetVersion()) {
+        if (PortionSchemaVersion != TargetScheme->GetVersion()) {
             return true;
         }
-        AFL_VERIFY(false);
+        YDB_LOG_VERIFY(false);
         return false;
     }
 };
@@ -118,15 +122,18 @@ public:
     TFinalizationContext(ui64& lastGranuleId, ui64& lastPortionId, const TSnapshot& snapshot)
         : LastGranuleId(&lastGranuleId)
         , LastPortionId(&lastPortionId)
-        , Snapshot(snapshot) {
+        , Snapshot(snapshot)
+    {
     }
 
     ui64 NextGranuleId() {
         return ++(*LastGranuleId);
     }
+
     ui64 NextPortionId() {
         return ++(*LastPortionId);
     }
+
     const TSnapshot& GetSnapshot() const {
         return Snapshot;
     }
@@ -145,9 +152,11 @@ class TChangesFinishContext {
 public:
     const bool FinishedSuccessfully = true;
     const TString ErrorMessage;
+
     TChangesFinishContext(const TString& errorMessage)
         : FinishedSuccessfully(false)
-        , ErrorMessage(errorMessage) {
+        , ErrorMessage(errorMessage)
+    {
     }
 
     TChangesFinishContext() = default;
@@ -164,6 +173,7 @@ public:
     const TDuration Duration;
     TColumnEngineForLogs& EngineLogs;
     const TSnapshot Snapshot;
+
     TWriteIndexCompleteContext(const TActorContext& actorContext, const ui32 blobsWritten, const ui64 bytesWritten, const TDuration d,
         TColumnEngineForLogs& engineLogs, const TSnapshot& snapshot)
         : ActorContext(actorContext)
@@ -171,7 +181,8 @@ public:
         , BytesWritten(bytesWritten)
         , Duration(d)
         , EngineLogs(engineLogs)
-        , Snapshot(snapshot) {
+        , Snapshot(snapshot)
+    {
     }
 };
 
@@ -185,7 +196,8 @@ public:
         const TVersionedIndex& schemaVersions, const NColumnShard::TIndexationCounters& counters, const NOlap::TSnapshot& lastCommittedTx)
         : SchemaVersions(schemaVersions)
         , Counters(counters)
-        , LastCommittedTx(lastCommittedTx) {
+        , LastCommittedTx(lastCommittedTx)
+    {
     }
 
     std::shared_ptr<TFilteredSnapshotSchema> BuildResultFiltered(
@@ -218,7 +230,7 @@ public:
                     }
                 }
             }
-            AFL_VERIFY(dataColumnIds.size() <= resultSchema->GetColumnsCount());
+            YDB_LOG_VERIFY(dataColumnIds.size() <= resultSchema->GetColumnsCount());
             if (dataColumnIds.contains((ui32)IIndexInfo::ESpecialColumn::DELETE_FLAG)) {
                 pkColumnIds.emplace((ui32)IIndexInfo::ESpecialColumn::DELETE_FLAG);
             }
@@ -229,7 +241,8 @@ public:
         {
             seqDataColumnIds = dataColumnIds;
             for (auto&& i : pkColumnIds) {
-                AFL_VERIFY(seqDataColumnIds.erase(i))("id", i);
+                YDB_LOG_VERIFY(seqDataColumnIds.erase(i),
+                    {"id", i});
             }
         }
         return resultFiltered;
@@ -244,8 +257,9 @@ private:
 
 public:
     TDataAccessorsInitializationContext(const std::shared_ptr<const TVersionedIndex>& versionedIndex)
-        : VersionedIndex(versionedIndex) {
-        AFL_VERIFY(VersionedIndex);
+        : VersionedIndex(versionedIndex)
+    {
+        YDB_LOG_VERIFY(VersionedIndex);
     }
 };
 
@@ -262,16 +276,21 @@ protected:
     virtual NDataLocks::ELockCategory GetLockCategory() const = 0;
     virtual void DoDebugString(TStringOutput& out) const = 0;
     virtual void DoCompile(TFinalizationContext& context) = 0;
+
     virtual void DoOnAfterCompile(const TFinalizationContext& /*context*/) {
     }
+
     virtual void DoWriteIndexOnExecute(NColumnShard::TColumnShard* self, TWriteIndexContext& context) = 0;
     virtual void DoWriteIndexOnComplete(NColumnShard::TColumnShard* self, TWriteIndexCompleteContext& context) = 0;
     virtual void DoOnFinish(NColumnShard::TColumnShard& self, TChangesFinishContext& context) = 0;
+
     virtual bool NeedConstruction() const {
         return true;
     }
+
     virtual void DoStart(NColumnShard::TColumnShard& context) = 0;
     virtual TConclusionStatus DoConstructBlobs(TConstructionContext& context) noexcept = 0;
+
     virtual void OnAbortEmergency() {
     }
 
@@ -281,6 +300,7 @@ protected:
 
     virtual ui64 DoCalcMemoryForUsage() const = 0;
     virtual std::shared_ptr<NDataLocks::ILock> DoBuildDataLock() const = 0;
+
     std::shared_ptr<NDataLocks::ILock> BuildDataLock() const {
         return DoBuildDataLock();
     }
@@ -296,7 +316,7 @@ public:
     }
 
     void SetActivityFlag(const std::shared_ptr<const TAtomicCounter>& flag) {
-        AFL_VERIFY(!ActivityFlag);
+        YDB_LOG_VERIFY(!ActivityFlag);
         ActivityFlag = flag;
     }
 
@@ -305,12 +325,12 @@ public:
     }
 
     const TPortionDataAccessor& GetPortionDataAccessor(const ui64 portionId) const {
-        AFL_VERIFY(FetchedDataAccessors);
+        YDB_LOG_VERIFY(FetchedDataAccessors);
         return FetchedDataAccessors->GetPortionAccessorVerified(portionId);
     }
 
     std::vector<TPortionDataAccessor> GetPortionDataAccessors(const std::vector<TPortionInfo::TConstPtr>& portions) const {
-        AFL_VERIFY(FetchedDataAccessors);
+        YDB_LOG_VERIFY(FetchedDataAccessors);
         std::vector<TPortionDataAccessor> result;
         for (auto&& i : portions) {
             result.emplace_back(GetPortionDataAccessor(i->GetPortionId()));
@@ -319,7 +339,7 @@ public:
     }
 
     void SetFetchedDataAccessors(TDataAccessorsResult&& result, const TDataAccessorsInitializationContext& context) {
-        AFL_VERIFY(!FetchedDataAccessors);
+        YDB_LOG_VERIFY(!FetchedDataAccessors);
         FetchedDataAccessors = std::move(result);
         OnDataAccessorsInitialized(context);
     }
@@ -354,7 +374,8 @@ public:
 
     TColumnEngineChanges(const std::shared_ptr<IStoragesManager>& storagesManager, const NBlobOperations::EConsumer consumerId)
         : StateGuard(NChanges::TChangesCounters::GetStageCounters(consumerId))
-        , BlobsAction(storagesManager, consumerId) {
+        , BlobsAction(storagesManager, consumerId)
+    {
     }
 
     TConclusionStatus ConstructBlobs(TConstructionContext& context) noexcept;
@@ -387,6 +408,7 @@ public:
         //        Y_ABORT_UNLESS(result.size());
         return result;
     }
+
     virtual TString TypeString() const = 0;
     TString DebugString() const;
 

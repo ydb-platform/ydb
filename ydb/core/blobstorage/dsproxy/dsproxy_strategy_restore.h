@@ -65,15 +65,18 @@ public:
             << " optimisticState# " << TBlobStorageGroupInfo::BlobStateToString(*optimisticState));
     }
 
-    std::optional<EStrategyOutcome> SetErrorForUnrecoverableOptimistic(TBlobStorageGroupInfo::EBlobState optimisticState,
-            TBlobState& state, const TBlobStorageGroupInfo& info) {
+    std::optional<EStrategyOutcome> SetErrorForUnrecoverableOptimistic(TLogContext &logCtx,
+            TBlobStorageGroupInfo::EBlobState optimisticState,
+            TBlobState& state, const TBlobStorageGroupInfo& info, const TIntrusivePtr<TGroupQueues>& groupQueues) {
         switch (optimisticState) {
-            case TBlobStorageGroupInfo::EBS_DISINTEGRATED:
+            case TBlobStorageGroupInfo::EBS_DISINTEGRATED: {
+                LogDisintegrated(logCtx, "BPX01", "restore", state, info, groupQueues);
                 return EStrategyOutcome::Error(TStringBuilder() << "TRestoreStrategy saw optimisticState# "
                         << TBlobStorageGroupInfo::BlobStateToString(optimisticState)
                         << " GroupId# " << info.GroupID
                         << " BlobId# " << state.Id
                         << " Reported ErrorReasons# " << state.ReportProblems(info));
+            }
             case TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY:
             case TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY:
             case TBlobStorageGroupInfo::EBS_RECOVERABLE_DOUBTED:
@@ -116,19 +119,19 @@ public:
             }
         }
 
-        const auto& quorumChecker = info.GetQuorumChecker();
-        const TBlobStorageGroupInfo::TSubgroupVDisks failed(&info.GetTopology());
-        if (quorumChecker.GetBlobState(present, failed) == TBlobStorageGroupInfo::EBS_FULL) {
+        const auto& topology = info.GetTopology();
+        const TBlobStorageGroupInfo::TSubgroupVDisks failed(&topology);
+        if (info.GetBlobState(state.Id.Hash(), present, failed) == TBlobStorageGroupInfo::EBS_FULL) {
             state.WholeSituation = TBlobState::ESituation::Present;
             return EStrategyOutcome::DONE;
-        } else if (quorumChecker.GetBlobState(presentOrSent, failed) == TBlobStorageGroupInfo::EBS_FULL) {
+        } else if (info.GetBlobState(state.Id.Hash(), presentOrSent, failed) == TBlobStorageGroupInfo::EBS_FULL) {
             return EStrategyOutcome::IN_PROGRESS;
         }
 
         // Look at the current layout and set the status if possible
         TBlobStorageGroupInfo::EBlobState optimisticState = TBlobStorageGroupInfo::EBS_DISINTEGRATED;
         EvaluateRestoreLayout(logCtx, state, info, &optimisticState);
-        if (auto res = SetErrorForUnrecoverableOptimistic(optimisticState, state, info)) {
+        if (auto res = SetErrorForUnrecoverableOptimistic(logCtx, optimisticState, state, info, blackboard.GroupQueues)) {
             return *res;
         }
 

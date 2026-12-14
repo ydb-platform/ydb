@@ -21,12 +21,14 @@ arcanum:
           - name: fbp_team
             assign: 999
             ship: 0
+            ignore_self_ship: false
       # Если изменения от кого-то стороннего, то ревью на FBP
       - authors: "!ya_make:developer"
         reviewers:
           name: fbp_team
           assign: 999
           ship: 1
+          ignore_self_ship: false
 
 
 ci:
@@ -60,5 +62,8 @@ ci:
                 redirect_stderr_to_stdout: true
                 stdout_ci_badge: true
               cmd_line: |
-                set -ex
-                grep -r 'TS_USE_PREBUILT_NOTS_TOOL=yes' $ARCADIA_PATH/build/conf/ts/ts.conf
+                set -x
+                if grep -r 'TS_USE_PREBUILT_NOTS_TOOL=no' $ARCADIA_PATH/build/conf/ts/ts.conf; then
+                  echo "TS_USE_PREBUILT_NOTS_TOOL=no found in ts.conf"
+                  exit 1
+                fi

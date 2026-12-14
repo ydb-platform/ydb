@@ -19,6 +19,21 @@ TEST(OperationIdTest, ConvertKindOnly) {
     ASSERT_EQ(newProto.GetProto().data_size(), 0);
 }
 
+TEST(OperationIdTest, ReassignTablets) {
+    NKikimr::NOperationId::TOperationId id;
+    id.SetKind(NKikimr::NOperationId::TOperationId::REASSIGN_TABLETS);
+    id.AddOptionalValue("hive_id", "72075186224037888");
+    id.AddOptionalValue("hive_generation", "3");
+    id.AddOptionalValue("reassign_id", "123");
+    const auto encoded = id.ToString();
+    ASSERT_EQ(encoded, "ydb://reassigntablets/17?hive_id=72075186224037888&hive_generation=3&reassign_id=123");
+    const NKikimr::NOperationId::TOperationId decoded(encoded);
+    ASSERT_EQ(decoded.GetKind(), id.GetKind());
+    ASSERT_EQ(*decoded.GetValue("hive_id").at(0), "72075186224037888");
+    ASSERT_EQ(*decoded.GetValue("hive_generation").at(0), "3");
+    ASSERT_EQ(*decoded.GetValue("reassign_id").at(0), "123");
+}
+
 TEST(OperationIdTest, PreparedQueryIdCompatibleFormatter) {
     Ydb::TOperationId opId;
     opId.set_kind(Ydb::TOperationId::PREPARED_QUERY_ID);
@@ -117,6 +132,18 @@ TEST(OperationIdTest, ConvertKindAndValues) {
         ASSERT_EQ(data.key(), "txId");
         ASSERT_EQ(data.value(), "42");
     }
+}
+
+TEST(OperationIdTest, AddOptionalValueUpdatesIndex) {
+    NKikimr::NOperationId::TOperationId operationId;
+
+    operationId.AddOptionalValue("key", "value1");
+    operationId.AddOptionalValue("key", "value2");
+
+    const auto& values = operationId.GetValue("key");
+    ASSERT_EQ(values.size(), 2);
+    ASSERT_EQ(*values[0], "value1");
+    ASSERT_EQ(*values[1], "value2");
 }
 
 TEST(OperationIdTest, InvalidOperationId) {

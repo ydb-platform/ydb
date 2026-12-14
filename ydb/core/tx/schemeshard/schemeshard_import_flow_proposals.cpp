@@ -1,20 +1,84 @@
 #include "schemeshard_import_flow_proposals.h"
 #include "schemeshard_import_helpers.h"
 
+#include "index/index_utils.h"
 #include "schemeshard_path_describer.h"
 #include "schemeshard_xxport__helpers.h"
 
+#include <algorithm>
+
+#include <ydb/core/base/auth.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/table_index.h>
+#include <ydb/core/persqueue/public/schema/schema_propose.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/fs_settings.pb.h>
+#include <ydb/core/tx/schemeshard/index/index_utils.h>
+#include <ydb/core/ydb_convert/kesus_description.h>
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/topic_description.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
 
-#include <ydb/services/lib/actors/pq_schema_actor.h>
+#include <google/protobuf/util/time_util.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::IMPORT
 
 namespace NKikimr {
 namespace NSchemeShard {
+
+NKikimrCompaction::TCompactionPolicy GetIndexImplTableCompactionPolicy(
+    const NKikimrSchemeOp::TPartitionConfig& basePartitionConfig)
+{
+    NKikimrCompaction::TCompactionPolicy result;
+    if (basePartitionConfig.HasCompactionPolicy()) {
+        result = basePartitionConfig.GetCompactionPolicy();
+    } else if (basePartitionConfig.HasNamedCompactionPolicy() &&
+        AppData()->DomainsInfo->NamedCompactionPolicies.contains(basePartitionConfig.GetNamedCompactionPolicy()))
+    {
+        AppData()->DomainsInfo->NamedCompactionPolicies.at(
+            basePartitionConfig.GetNamedCompactionPolicy())->Serialize(result);
+    } else {
+        AppData()->DomainsInfo->GetDefaultUserTablePolicy()->Serialize(result);
+    }
+    return result;
+}
+
+THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateKesusPropose(
+    TSchemeShard* ss,
+    TTxId txId,
+    const TImportInfo& importInfo,
+    ui32 itemIdx,
+    TString& error
+) {
+    error.clear();
+    const auto& item = importInfo.Items.at(itemIdx);
+    Y_ABORT_UNLESS(item.Kesus);
+
+    const TPath domainPath = TPath::Init(importInfo.DomainPathId, ss);
+    std::pair<TString, TString> wdAndPath;
+    if (!TrySplitPathByDb(item.DstPathName, domainPath.PathString(), wdAndPath, error)) {
+        return nullptr;
+    }
+
+    auto propose = MakeModifySchemeTransaction(ss, txId, importInfo);
+    auto& record = propose->Record;
+    auto& modifyScheme = *record.AddTransaction();
+    modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateKesus);
+    // Let the scheme operation create missing directories from the relative name.
+    modifyScheme.SetWorkingDir(wdAndPath.first);
+    modifyScheme.SetInternal(true);
+    // Let the common import handler resume an already existing creation.
+    modifyScheme.SetFailOnExist(false);
+    FillKesusDescription(*modifyScheme.MutableKesus(), item.Kesus->node().config(), wdAndPath.second);
+    modifyScheme.MutableKesus()->MutableConfig()->clear_path();
+
+    FillOwner(record, item.Permissions);
+    record.SetOwner(ChooseAppropriateOwner(record, AppData()));
+    if (!FillACL(modifyScheme, item.Permissions, error)) {
+        return nullptr;
+    }
+    return propose;
+}
 
 static bool FillDefaultValues(
     const NKikimr::NSchemeShard::TImportInfo::TItem& item,
@@ -42,12 +106,112 @@ static bool FillDefaultValues(
     return true;
 }
 
+namespace {
+
+// Returns true if the materialized impl tables of `indexDesc` from the backup can be restored into
+// the index as it would be created in this database. Returns false (and fills `error`) when they
+// cannot - for example when a backup of a compact fulltext index is restored with
+// EnableCompactFulltextIndex off. Such an index must not be materialized.
+bool CheckIndexMaterializationCompatible(
+    const NKikimrSchemeOp::TTableDescription& baseTable,
+    const NKikimrSchemeOp::TIndexCreationConfig& indexDesc,
+    const TImportInfo::TItem& item,
+    TString& error
+) {
+    THashMap<TString, NKikimrSchemeOp::TTableDescription> expected;
+    for (auto& tbl: NTableIndex::CalcIndexImplTables(baseTable, indexDesc)) {
+        expected[tbl.GetName()] = std::move(tbl);
+    }
+
+    const TString indexPrefix = TStringBuilder() << indexDesc.GetName() << "/";
+    for (const auto& [metadata, scheme] : item.MaterializedIndexes) {
+        if (!metadata.ImplTablePrefix.StartsWith(indexPrefix)) {
+            continue;
+        }
+
+        const TString implTableName = metadata.ImplTablePrefix.substr(indexPrefix.size());
+        auto expectedIt = expected.find(implTableName);
+        if (expectedIt == expected.end()) {
+            error = TStringBuilder() << "materialized index '" << indexDesc.GetName()
+                << "' has an impl table '" << implTableName << "' unexpected in this database";
+            return false;
+        }
+
+        NKikimrSchemeOp::TTableDescription backupDesc;
+        Ydb::StatusIds::StatusCode status;
+        TString parseError;
+        if (!FillColumnDescription(backupDesc, scheme.columns(), status, error)) {
+            error = TStringBuilder() << "cannot parse the materialized scheme of '" << metadata.ImplTablePrefix
+                << "': " << parseError;
+            return false;
+        }
+        backupDesc.MutableKeyColumnNames()->CopyFrom(scheme.primary_key());
+
+        google::protobuf::util::MessageDifferencer diff;
+        // TypeId is redundant with Type, and the backup scheme is parsed without it.
+        diff.IgnoreField(NKikimrSchemeOp::TColumnDescription::descriptor()->FindFieldByName("TypeId"));
+        if (!std::equal(backupDesc.GetColumns().begin(), backupDesc.GetColumns().end(),
+                expectedIt->second.GetColumns().begin(), [&](const auto& a, const auto& b) { return diff.Compare(a, b); }) ||
+            !std::equal(backupDesc.GetKeyColumnNames().begin(), backupDesc.GetKeyColumnNames().end(),
+                expectedIt->second.GetKeyColumnNames().begin())) {
+            error = TStringBuilder() << "materialized index '" << indexDesc.GetName()
+                << "' has a scheme incompatible with this database";
+            return false;
+        }
+    }
+
+    return true;
+}
+
+} // namespace
+
+static void StampAsyncReplicationFeeds(NKikimrSchemeOp::TTableReplicationConfig& config,
+        const NBackup::TAsyncReplicationFeeds& feeds)
+{
+    if (!feeds) {
+        return;
+    }
+    config.SetSnapshotFeedsKnown(true);
+    for (const auto& feed : *feeds) {
+        auto& out = *config.AddSnapshotReplicationFeeds();
+        out.SetName(feed.Name);
+        out.SetCreateStep(feed.CreateStep);
+        out.SetCreateTxId(feed.CreateTxId);
+    }
+}
+
+// Index implementation tables are created with their base table's replication config, so one stamp
+// serves all of them: the table's own feeds plus every exported index's. Each feed name belongs to
+// exactly one target, so a sibling's feed can never satisfy another target's check.
+static void StampSnapshotProvenance(NKikimrSchemeOp::TTableReplicationConfig& config,
+        const NBackup::TMetadata& metadata)
+{
+    config.ClearSnapshotSourceDatabase();
+    config.ClearSnapshotReplicationFeeds();
+    config.ClearSnapshotFeedsKnown();
+
+    if (const auto& database = metadata.GetSourceDatabase()) {
+        config.SetSnapshotSourceDatabase(database);
+    }
+
+    NBackup::TAsyncReplicationFeeds feeds = metadata.GetAsyncReplicationFeeds();
+    if (feeds && metadata.GetIndexes()) {
+        for (const auto& index : *metadata.GetIndexes()) {
+            if (index.AsyncReplicationFeeds) {
+                feeds->insert(feeds->end(), index.AsyncReplicationFeeds->begin(), index.AsyncReplicationFeeds->end());
+            }
+        }
+    }
+    StampAsyncReplicationFeeds(config, feeds);
+}
+
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
     TSchemeShard* ss,
     TTxId txId,
     const TImportInfo& importInfo,
     ui32 itemIdx,
-    TString& error
+    TString& error,
+    TVector<TString>& indexesToBuild
 ) {
     Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
     const auto& item = importInfo.Items.at(itemIdx);
@@ -77,7 +241,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
 
         Y_ABORT_UNLESS(ss->TableProfilesLoaded);
         Ydb::StatusIds::StatusCode status;
-        if (!FillColumnTableDescription(modifyScheme, *item.Table, status, error)) {
+        if (!FillColumnTableDescription(modifyScheme, *item.Table, status, error,
+                item.Metadata.GetSourceDatabase(), CanonizePath(ss->RootPathElements))) {
             return nullptr;
         }
     } else {
@@ -92,10 +257,110 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
             return nullptr;
         }
 
-        if (!NeedToBuildIndexes(importInfo, itemIdx) && !FillIndexDescription(indexedTable, *item.Table, status, error)) {
+        if (!NeedToBuildIndexes(importInfo, itemIdx) && !FillIndexDescription(indexedTable, *item.Table,
+                ss->EnableCompactFulltextIndex, status, error)) {
             return nullptr;
         }
-        
+
+        // Indexes whose materialized data in the backup does not fit the layout created in this
+        // database (e.g. a compact fulltext index restored with EnableCompactFulltextIndex off) are
+        // not created materialized here. Instead they are left out of the create request and built
+        // from the restored table data afterwards (see PrepareNextBuildableIndex).
+        if (indexedTable.IndexDescriptionSize()) {
+            const auto& baseTable = indexedTable.GetTableDescription();
+
+            // An index is materialized if the backup has impl tables for it. Before the impl-table
+            // items are created this is known from the downloaded schemes; afterwards (and after a
+            // restart) - from the already created impl-table child items.
+            THashSet<TString> materializedIndexes;
+            if (item.MaterializedIndexes.empty()) {
+                const TString prefix = TStringBuilder() << item.DstPathName << "/";
+                for (ui32 childIdx : item.ChildItems) {
+                    if (childIdx >= importInfo.Items.size()) {
+                        continue;
+                    }
+                    const TString& childPath = importInfo.Items[childIdx].DstPathName;
+                    if (!childPath.StartsWith(prefix)) {
+                        continue;
+                    }
+                    const auto start = prefix.size();
+                    const auto end = childPath.find('/', start);
+                    materializedIndexes.insert(childPath.substr(start, end == TString::npos ? end : end - start));
+                }
+            } else {
+                for (const auto& [metadata, scheme] : item.MaterializedIndexes) {
+                    auto pos = metadata.ImplTablePrefix.find('/');
+                    materializedIndexes.insert(pos == TStringBuf::npos ? metadata.ImplTablePrefix : metadata.ImplTablePrefix.substr(0, pos));
+                }
+            }
+
+            std::vector<NKikimrSchemeOp::TIndexCreationConfig> compatible;
+            compatible.reserve(indexedTable.IndexDescriptionSize());
+            for (const auto& indexDesc : indexedTable.GetIndexDescription()) {
+                TString indexError;
+                bool ok = materializedIndexes.contains(indexDesc.GetName());
+                if (ok && !item.MaterializedIndexes.empty()) {
+                    ok = CheckIndexMaterializationCompatible(baseTable, indexDesc, item, indexError);
+                }
+                if (ok) {
+                    compatible.push_back(indexDesc);
+                } else {
+                    indexesToBuild.push_back(indexDesc.GetName());
+                    YDB_LOG_WARN("TImport: will build an index instead of restoring it",
+                        {"index", indexDesc.GetName()},
+                        {"reason", indexError},
+                    );
+                }
+            }
+            if (compatible.size() != static_cast<size_t>(indexedTable.IndexDescriptionSize())) {
+                auto* descs = indexedTable.MutableIndexDescription();
+                descs->Clear();
+                for (auto& desc : compatible) {
+                    *descs->Add() = desc;
+                }
+            }
+        }
+
+        if (item.ReplicationConfig) {
+            auto config = *item.ReplicationConfig;
+            config.SetImportState(NKikimrSchemeOp::TTableReplicationConfig::IMPORTING);
+            StampSnapshotProvenance(config, item.Metadata);
+            *tableDesc.MutableReplicationConfig() = config;
+            for (auto& index : *indexedTable.MutableIndexDescription()) {
+                if (!NTableIndex::HasReplicatedImplTables(NTableIndex::GetIndexType(index))) {
+                    continue;
+                }
+
+                for (auto& implTable : *index.MutableIndexImplTableDescriptions()) {
+                    *implTable.MutableReplicationConfig() = config;
+                }
+            }
+        }
+
+        // The index data is imported in batches, so the gen==max segments of a token may be incomplete
+        // for a while. A final compaction would re-split them in a new order that may then intersect
+        // the segments imported later, breaking the max_id ordering the reader relies on. Keep the
+        // imported layout until the import is finished (the import finalize resets the flag).
+        bool hasCompactFulltextIndex = false;
+        for (const auto& index : indexedTable.GetIndexDescription()) {
+            hasCompactFulltextIndex = hasCompactFulltextIndex
+                || NTableIndex::IsCompactFulltextIndex(NTableIndex::GetIndexType(index));
+        }
+        if (hasCompactFulltextIndex) {
+            auto implPolicy = GetIndexImplTableCompactionPolicy(tableDesc.GetPartitionConfig());
+            implPolicy.SetKeepEraseMarkers(true);
+
+            for (auto& index : *indexedTable.MutableIndexDescription()) {
+                if (!NTableIndex::IsCompactFulltextIndex(NTableIndex::GetIndexType(index))) {
+                    continue;
+                }
+
+                for (auto& implTable : *index.MutableIndexImplTableDescriptions()) {
+                    implTable.MutablePartitionConfig()->MutableCompactionPolicy()->CopyFrom(implPolicy);
+                }
+            }
+        }
+
         if (!FillDefaultValues(item, indexedTable, error)) {
             return nullptr;
         }
@@ -105,6 +370,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
         record.SetOwner(*importInfo.UserSID);
     }
     FillOwner(record, item.Permissions);
+
+    record.SetOwner(ChooseAppropriateOwner(record, AppData()));
 
     if (!FillACL(modifyScheme, item.Permissions, error)) {
         return nullptr;
@@ -120,7 +387,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
     ui32 itemIdx
 ) {
     TString unused;
-    return CreateTablePropose(ss, txId, importInfo, itemIdx, unused);
+    TVector<TString> unusedIndexesToBuild;
+    return CreateTablePropose(ss, txId, importInfo, itemIdx, unused, unusedIndexesToBuild);
 }
 
 template <typename TPath>
@@ -137,7 +405,7 @@ static NKikimrSchemeOp::TTableDescription GetTableDescription(TSchemeShard* ss, 
     Y_ABORT_UNLESS(record.HasPathDescription());
     const auto& pathDesc = record.GetPathDescription();
     Y_ABORT_UNLESS(pathDesc.HasTable() || pathDesc.HasColumnTableDescription());
-    
+
     if (pathDesc.HasColumnTableDescription()) {
         NKikimrSchemeOp::TTableDescription result;
         const auto& columnTable = pathDesc.GetColumnTableDescription();
@@ -170,6 +438,7 @@ static NKikimrSchemeOp::TTableDescription RebuildTableDescription(
     const Ydb::Table::CreateTableRequest& scheme
 ) {
     NKikimrSchemeOp::TTableDescription tableDesc;
+    tableDesc.Clear();
     tableDesc.MutableKeyColumnNames()->CopyFrom(src.GetKeyColumnNames());
     tableDesc.MutableKeyColumnIds()->CopyFrom(src.GetKeyColumnIds());
 
@@ -186,7 +455,26 @@ static NKikimrSchemeOp::TTableDescription RebuildTableDescription(
         tableDesc.MutableColumns()->Add()->CopyFrom(src.GetColumns(it->second));
     }
 
+    for (const auto& stat : scheme.statistics()) {
+        FillMultiColumnStatistics(*tableDesc.AddMultiColumnStatistics(), stat);
+    }
+
     return tableDesc;
+}
+
+template <typename TSettings>
+void FillRestoreEncryptionSettings(
+    NKikimrSchemeOp::TRestoreTask& task,
+    const TSettings& settings,
+    const TImportInfo::TItem& item)
+{
+    if (settings.has_encryption_settings()) {
+        auto& taskEncryptionSettings = *task.MutableEncryptionSettings();
+        *taskEncryptionSettings.MutableSymmetricKey() = settings.encryption_settings().symmetric_key();
+        if (item.ExportItemIV) {
+            taskEncryptionSettings.SetIV(item.ExportItemIV->GetBinaryString());
+        }
+    }
 }
 
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> RestoreTableDataPropose(
@@ -219,15 +507,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> RestoreTableDataPropose(
     case TImportInfo::EKind::S3:
         {
             auto settings = importInfo.GetS3Settings();
-            
-            if (settings.has_encryption_settings()) {
-                auto& taskEncryptionSettings = *task.MutableEncryptionSettings();
-                *taskEncryptionSettings.MutableSymmetricKey() = settings.encryption_settings().symmetric_key();
-                if (item.ExportItemIV) {
-                    taskEncryptionSettings.SetIV(item.ExportItemIV->GetBinaryString());
-                }
-            }
-
+            FillRestoreEncryptionSettings(task, settings, item);
             task.SetNumberOfRetries(settings.number_of_retries());
             auto& restoreSettings = *task.MutableS3Settings();
             restoreSettings.SetEndpoint(settings.endpoint());
@@ -257,6 +537,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> RestoreTableDataPropose(
     case TImportInfo::EKind::FS:
         {
             auto settings = importInfo.GetFsSettings();
+            FillRestoreEncryptionSettings(task, settings, item);
             task.SetNumberOfRetries(settings.number_of_retries());
             auto& restoreSettings = *task.MutableFSSettings();
             restoreSettings.SetBasePath(settings.base_path());
@@ -353,6 +634,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
 
     auto& modifyScheme = *record.AddTransaction();
     modifyScheme.SetOperationType(NKikimrSchemeOp::EOperationType::ESchemeOpCreateCdcStream);
+    modifyScheme.SetInternal(true);
     auto& cdcStream = *modifyScheme.MutableCreateCdcStream();
 
     const TPath dstPath = TPath::Init(item.DstPathId, ss);
@@ -373,9 +655,9 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
     Y_ABORT_UNLESS(!tableDesc.GetKeyColumnIds().empty());
     const auto& keyId = tableDesc.GetKeyColumnIds()[0];
     bool isPartitioningAvailable = false;
-    
+
     // Explicit specification of the number of partitions when creating CDC
-    // is possible only if the first component of the primary key 
+    // is possible only if the first component of the primary key
     // of the source table is Uint32 or Uint64
     for (const auto& column : tableDesc.GetColumns()) {
         if (column.GetId() == keyId) {
@@ -394,6 +676,11 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
             } else if (minActivePartitions == 0) {
                 minActivePartitions = 1;
             }
+            if (minActivePartitions > Max<ui32>()) {
+                // Internal fields are uint32, a larger value would silently truncate.
+                error = TStringBuilder() << "min_active_partitions must not exceed " << Max<ui32>();
+                return nullptr;
+            }
             cdcStream.SetTopicPartitions(minActivePartitions);
         }
 
@@ -407,7 +694,16 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
                 error = "maxActivePartitions must be >= 0";
                 return nullptr;
             } else if (maxActivePartitions == 0) {
-                maxActivePartitions = 50;
+                // Unset max keeps the historical ceiling of 50, but never
+                // below the requested min. The effective value is
+                // materialized on the wire so older schemeshards keep
+                // accepting the request during a rolling upgrade.
+                maxActivePartitions = std::max<i64>(cdcStream.GetTopicPartitions(), 50);
+            }
+            if (maxActivePartitions > Max<ui32>()) {
+                // Internal fields are uint32, a larger value would silently truncate.
+                error = TStringBuilder() << "max_active_partitions must not exceed " << Max<ui32>();
+                return nullptr;
             }
             cdcStream.SetMaxPartitionCount(maxActivePartitions);
         }
@@ -421,6 +717,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateConsumersPropose(
     const TImportInfo& importInfo,
     TImportInfo::TItem& item
 ) {
+    using google::protobuf::util::TimeUtil;
+
     Y_ABORT_UNLESS(item.NextChangefeedIdx < item.Changefeeds.GetChangefeeds().size());
 
     const auto& importChangefeedTopic = item.Changefeeds.GetChangefeeds()[item.NextChangefeedIdx];
@@ -459,6 +757,38 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateConsumersPropose(
         if (consumer.important()) {
             addedConsumer.SetImportant(true);
         }
+
+        addedConsumer.SetAvailabilityPeriodMs(TimeUtil::DurationToMilliseconds(consumer.availability_period()));
+        if (consumer.has_shared_consumer_type()) {
+            const auto& sharedConsumerType = consumer.shared_consumer_type();
+            addedConsumer.SetType(::NKikimrPQ::TPQTabletConfig_EConsumerType::TPQTabletConfig_EConsumerType_CONSUMER_TYPE_MLP);
+            addedConsumer.SetKeepMessageOrder(sharedConsumerType.keep_messages_order());
+            addedConsumer.SetDefaultProcessingTimeoutSeconds(TimeUtil::DurationToSeconds(sharedConsumerType.default_processing_timeout()));
+            addedConsumer.SetDefaultDelayMessageTimeMs(TimeUtil::DurationToMilliseconds(sharedConsumerType.receive_message_delay()));
+            addedConsumer.SetDefaultReceiveMessageWaitTimeMs(TimeUtil::DurationToMilliseconds(sharedConsumerType.receive_message_wait_time()));
+            const auto& deadLetterPolicy = sharedConsumerType.dead_letter_policy();
+
+            if (sharedConsumerType.has_dead_letter_policy() && deadLetterPolicy.enabled()) {
+                const auto& deadLetterPolicy = sharedConsumerType.dead_letter_policy();
+                addedConsumer.SetDeadLetterPolicyEnabled(true);
+                if (deadLetterPolicy.has_condition()) {
+                    addedConsumer.SetMaxProcessingAttempts(deadLetterPolicy.condition().max_processing_attempts());
+                }
+
+                if (deadLetterPolicy.has_move_action()) {
+                    addedConsumer.SetDeadLetterPolicy(::NKikimrPQ::TPQTabletConfig_EDeadLetterPolicy::TPQTabletConfig_EDeadLetterPolicy_DEAD_LETTER_POLICY_MOVE);
+                    addedConsumer.SetDeadLetterQueue(deadLetterPolicy.move_action().dead_letter_queue());
+                } else if (deadLetterPolicy.has_delete_action()) {
+                    addedConsumer.SetDeadLetterPolicy(::NKikimrPQ::TPQTabletConfig_EDeadLetterPolicy::TPQTabletConfig_EDeadLetterPolicy_DEAD_LETTER_POLICY_DELETE);
+                } else {
+                    addedConsumer.SetDeadLetterPolicy(::NKikimrPQ::TPQTabletConfig_EDeadLetterPolicy::TPQTabletConfig_EDeadLetterPolicy_DEAD_LETTER_POLICY_UNSPECIFIED);
+                }
+            } else {
+                addedConsumer.SetDeadLetterPolicyEnabled(false);
+            }
+        } else {
+            addedConsumer.SetType(::NKikimrPQ::TPQTabletConfig_EConsumerType::TPQTabletConfig_EConsumerType_CONSUMER_TYPE_STREAMING);
+        }
     }
 
     return propose;
@@ -475,23 +805,22 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTopicPropose(
     const auto& item = importInfo.Items.at(itemIdx);
     Y_ABORT_UNLESS(item.Topic);
 
-    auto propose = MakeModifySchemeTransaction(ss, txId, importInfo);
-    auto& record = propose->Record;
-
-    auto& modifyScheme = *record.AddTransaction();
-
     const TPath domainPath = TPath::Init(importInfo.DomainPathId, ss);
+    const TString database = domainPath.PathString();
+
     std::pair<TString, TString> wdAndPath;
-    if (!TrySplitPathByDb(item.DstPathName, domainPath.PathString(), wdAndPath, error)) {
+    if (!TrySplitPathByDb(item.DstPathName, database, wdAndPath, error)) {
         return nullptr;
     }
 
-    modifyScheme.SetWorkingDir(wdAndPath.first);
+    const auto& [workingDir, name] = wdAndPath;
 
-    auto codes =
-        NGRpcProxy::V1::FillProposeRequestImpl(wdAndPath.second, *item.Topic, modifyScheme, AppData(), error, wdAndPath.first);
+    auto propose = MakeModifySchemeTransaction(ss, txId, importInfo);
+    auto& record = propose->Record;
+    auto& modifyScheme = *record.AddTransaction();
 
-    if (codes.YdbCode != Ydb::StatusIds::SUCCESS) {
+    if (auto result = NPQ::NSchema::ProposeCreateTopic(modifyScheme, *item.Topic, database, workingDir, name); !result) {
+        error = std::move(result.GetErrorMessage());
         return nullptr;
     }
 

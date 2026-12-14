@@ -24,17 +24,6 @@ namespace NYdb::NConsoleClient {
 
 const TString AuthNode = "authentication";
 
-TCommandConfig::TCommandConfig()
-    : TClientCommandTree("config", {}, "Manage YDB CLI configuration")
-{
-    AddCommand(std::make_unique<TCommandProfile>());
-    AddCommand(std::make_unique<TCommandConnectionInfo>());
-}
-
-void TCommandConfig::Config(TConfig& config) {
-    TClientCommandTree::Config(config);
-}
-
 TCommandProfile::TCommandProfile()
     : TClientCommandTree("profile", {}, "Manage configuration profiles")
 {
@@ -97,7 +86,7 @@ namespace {
 
         auto selectedIdx = RunFtxuiMenu("Please choose profile to configure", options);
         if (!selectedIdx) {
-            Cout << "Cancelled." << Endl;
+            Cout << Endl << "Cancelled." << Endl;
             exit(EXIT_SUCCESS);
         }
 
@@ -117,7 +106,7 @@ namespace {
             if (result) {
                 profileName = *result;
             } else {
-                Cout << "Cancelled." << Endl;
+                Cout << Endl << "Cancelled." << Endl;
                 exit(EXIT_SUCCESS);
             }
         } else {
@@ -154,18 +143,18 @@ namespace {
         profile->SetValue(AuthNode, authValue);
     }
 
-    void SetAuthMethod(const TString& id, const TString& fullName, std::shared_ptr<IProfile> profile, const TString& profileName) {
+    void SetAuthMethod(const TString& id, const TString& fullName, std::shared_ptr<IProfile> profile, const TString& profileName, bool hideInput) {
         TString title = TStringBuilder() << "Please enter " << fullName << " (" << id << ")";
-        auto newValue = RunFtxuiInput(title);
+        auto newValue = hideInput ? RunFtxuiPasswordInput(title) : RunFtxuiInput(title);
         if (!newValue) {
-            Cout << "Cancelled." << Endl;
+            Cout << Endl << "Cancelled." << Endl;
             return;
         }
         if (*newValue) {
             PutAuthMethod(profile, id, *newValue);
-            Cout << "Saved " << fullName << " for profile \"" << profileName << "\"." << Endl;
+            Cout << Endl << "Saved " << fullName << " for profile \"" << profileName << "\"." << Endl;
         } else {
-            Cout << "Empty value not saved." << Endl;
+            Cout << Endl << "Empty value not saved." << Endl;
         }
     }
 
@@ -195,6 +184,12 @@ namespace {
     }
 
     std::string TryBlurValue(const TString& authMethod, const TString& value) {
+        if (authMethod == "oidc-access-token-file" || authMethod == "oidc-client-secret-file") {
+            return "***";
+        }
+        if (authMethod.StartsWith("oidc-")) {
+            return value;
+        }
         if (!IsStdoutInteractive() || authMethod == "sa-key-file" || authMethod == "token-file" || authMethod == "yc-token-file" || authMethod == "oauth2-key-file") {
             return value;
         }
@@ -215,10 +210,20 @@ namespace {
             auto authValue = profile->GetValue(AuthNode);
             TString authMethod = authValue["method"].as<TString>();
             Cout << "  " << authMethod;
-            if (authMethod == "ydb-token" || authMethod == "oauth2-key-file" || authMethod == "iam-token"
+            if (authMethod == "ydb-token" || authMethod == "oauth2-key-file" || authMethod == "oidc-config" || authMethod == "iam-token"
                 || authMethod == "yc-token" || authMethod == "sa-key-file"
                 || authMethod == "token-file" || authMethod == "yc-token-file") {
                 Cout << ": " << TryBlurValue(authMethod, authValue["data"].as<TString>());
+            } else if (authMethod == "oidc") {
+                const auto data = authValue["data"];
+                if (data.IsMap()) {
+                    for (const char* key : {"issuer", "flow", "client_id", "client_secret_file", "access_token_file", "scope", "cache_path"}) {
+                        const auto value = data[key];
+                        if (value.IsDefined() && value.IsScalar()) {
+                            Cout << Endl << "    " << key << ": " << value.as<TString>();
+                        }
+                    }
+                }
             } else if (authMethod == "static-credentials") {
                 auto authData = authValue["data"];
                 if (authData) {
@@ -273,6 +278,7 @@ int TCommandConnectionInfo::Run(TConfig& config) {
 }
 
 void TCommandConnectionInfo::PrintInfo(TConfig& config) {
+    config.Oidc.Print(Cout);
     if (config.Address) {
         Cout << "endpoint: " << config.Address << Endl;
     }
@@ -395,6 +401,13 @@ void TCommandProfileCommon::GetOptionsFromStdin() {
         {"database", Database},
         {"token-file", TokenFile},
         {"oauth2-key-file", Oauth2KeyFile},
+        {"oidc-config", Oidc.ConfigFile},
+        {"oidc-issuer", Oidc.Issuer},
+        {"oidc-flow", Oidc.Flow},
+        {"oidc-client-id", Oidc.ClientId},
+        {"oidc-client-secret-file", Oidc.ClientSecretFile},
+        {"oidc-access-token-file", Oidc.AccessTokenFile},
+        {"oidc-cache-path", Oidc.CachePath},
         {"yc-token-file", YcTokenFile},
         {"iam-token-file", IamTokenFile},
         {"sa-key-file", SaKeyFile},
@@ -425,6 +438,19 @@ void TCommandProfileCommon::GetOptionsFromStdin() {
                 throw TMisuseException() << "You entered too many \"anonymous-auth\" options.";
             }
             AnonymousAuth = true;
+            continue;
+        }
+
+        if (trimmedLine.StartsWith("oidc-scope:")) {
+            TString scope;
+            Strip(trimmedLine.substr(TStringBuf("oidc-scope:").size()), scope);
+            if (scope.empty()) {
+                throw TMisuseException() << "oidc-scope must not be empty";
+            }
+            if (!Oidc.Scope.empty()) {
+                Oidc.Scope += ' ';
+            }
+            Oidc.Scope += scope;
             continue;
         }
 
@@ -478,10 +504,10 @@ void TCommandProfileCommon::ConfigureProfile(const TString& profileName, std::sh
             query << ")";
             if (AskYesNoFtxui(query, /* defaultAnswer */ true)) {
                 profileManager->SetActiveProfile(profileName);
-                Cout << "Profile \"" << profileName << "\" is now active." << Endl;
+                Cout << Endl << "Profile \"" << profileName << "\" is now active." << Endl;
             }
         }
-        Cout << "Profile \"" << profileName << "\" configured successfully." << Endl;
+        Cout << Endl << "Profile \"" << profileName << "\" configured successfully." << Endl;
     }
 }
 
@@ -524,7 +550,7 @@ void TCommandProfileCommon::SetupProfileSetting(const TString& name, const TStri
             }
             if (*input) {
                 profile->SetValue(name, *input);
-                Cout << "Saved " << name << " \"" << *input << "\" for profile \"" << profileName << "\"." << Endl;
+                Cout << Endl << "Saved " << name << " \"" << *input << "\" for profile \"" << profileName << "\"." << Endl;
             }
             break;
         }
@@ -563,41 +589,41 @@ void TCommandProfileCommon::SetupProfileAuthentication(bool existingProfile, con
     if (config.UseIamAuth) {
         options.push_back("Use IAM token\t(iam-token) cloud.yandex.ru/docs/iam/concepts/authorization/iam-token");
         actions.push_back([&profile, &profileName]() {
-            SetAuthMethod("iam-token", "IAM token", profile, profileName);
+            SetAuthMethod("iam-token", "IAM token", profile, profileName, /* hideInput */ true);
         });
 
         options.push_back("Use OAuth token of a Yandex Passport user\t(yc-token) cloud.yandex.ru/docs/iam/concepts/authorization/oauth-token");
         actions.push_back([&profile, &profileName]() {
-            SetAuthMethod("yc-token", "OAuth token of a Yandex Passport user", profile, profileName);
+            SetAuthMethod("yc-token", "OAuth token of a Yandex Passport user", profile, profileName, /* hideInput */ true);
         });
 
         options.push_back("Use OAuth 2.0 token exchange credentials\t(oauth2-key-file)");
         actions.push_back([&profile, &profileName]() {
-            SetAuthMethod("oauth2-key-file", "OAuth 2.0 RFC8693 token exchange credentials parameters json file", profile, profileName);
+            SetAuthMethod("oauth2-key-file", "OAuth 2.0 RFC8693 token exchange credentials parameters json file", profile, profileName, /* hideInput */ false);
         });
 
         options.push_back("Use metadata service on a virtual machine\t(use-metadata-credentials) cloud.yandex.ru/docs/compute/operations/vm-connect/auth-inside-vm");
         actions.push_back([&profile, &profileName]() {
             PutAuthMethodWithoutPars(profile, "use-metadata-credentials");
-            Cout << "Metadata service authentication enabled for profile \"" << profileName << "\"." << Endl;
+            Cout << Endl << "Metadata service authentication enabled for profile \"" << profileName << "\"." << Endl;
         });
 
         options.push_back("Use service account key file\t(sa-key-file) cloud.yandex.ru/docs/iam/operations/iam-token/create-for-sa");
         actions.push_back([&profile, &profileName]() {
-            SetAuthMethod("sa-key-file", "Path to service account key file", profile, profileName);
+            SetAuthMethod("sa-key-file", "Path to service account key file", profile, profileName, /* hideInput */ false);
         });
     }
     if (config.UseAccessToken) {
         options.push_back("Set new access token\t(ydb-token)");
         actions.push_back([&profile, &profileName]() {
-            SetAuthMethod("ydb-token", "YDB token", profile, profileName);
+            SetAuthMethod("ydb-token", "YDB token", profile, profileName, /* hideInput */ true);
         });
     }
 
     options.push_back("Set anonymous authentication");
     actions.push_back([&profile, &profileName]() {
         PutAuthMethodWithoutPars(profile, "anonymous-auth");
-        Cout << "Anonymous authentication enabled for profile \"" << profileName << "\"." << Endl;
+        Cout << Endl << "Anonymous authentication enabled for profile \"" << profileName << "\"." << Endl;
     });
 
     options.push_back("Don't save authentication data\t(environment variables can be used)");
@@ -613,7 +639,7 @@ void TCommandProfileCommon::SetupProfileAuthentication(bool existingProfile, con
             description << "Use current settings\t" << method;
             if (method == "iam-token" || method == "yc-token" || method == "ydb-token") {
                 description << ": " << BlurSecret(authValue["data"].as<TString>());
-            } else if (method == "sa-key-file" || method == "token-file" || method == "yc-token-file" || method == "oauth2-key-file") {
+            } else if (method == "sa-key-file" || method == "token-file" || method == "yc-token-file" || method == "oauth2-key-file" || method == "oidc-config") {
                 description << ": " << authValue["data"].as<TString>();
             }
             options.push_back(description);
@@ -638,6 +664,8 @@ bool TCommandProfileCommon::SetAuthFromCommandLine(std::shared_ptr<IProfile> pro
         PutAuthMethod(profile, "token-file", TokenFile);
     } else if (Oauth2KeyFile) {
         PutAuthMethod(profile, "oauth2-key-file", Oauth2KeyFile);
+    } else if (Oidc.IsConfigured()) {
+        profile->SetValue(AuthNode, Oidc.MakeProfileAuth());
     } else if (IamTokenFile) {
         // no error here, we take the iam-token-file option as just a token-file authentication
         PutAuthMethod(profile, "token-file", IamTokenFile);
@@ -658,8 +686,15 @@ bool TCommandProfileCommon::SetAuthFromCommandLine(std::shared_ptr<IProfile> pro
 }
 
 void TCommandProfileCommon::ValidateAuth() {
+    if (Oidc.HasOptions()) {
+        try {
+            Oidc.MakeConfig();
+        } catch (const std::exception& error) {
+            throw TMisuseException() << error.what();
+        }
+    }
     size_t authMethodCount =
-            (bool) (TokenFile) + (bool) (Oauth2KeyFile) +
+            (bool) (TokenFile) + (bool) (Oauth2KeyFile) + Oidc.HasOptions() +
             (bool) (IamTokenFile) +
             (bool) (YcTokenFile) + UseMetadataCredentials +
             (bool) (SaKeyFile) + AnonymousAuth +
@@ -672,6 +707,9 @@ void TCommandProfileCommon::ValidateAuth() {
     if (authMethodCount > 1) {
         TStringBuilder str;
         str << authMethodCount << " authentication methods were provided via options:";
+        if (Oidc.HasOptions()) {
+            str << " OIDC";
+        }
         if (TokenFile) {
             str << " TokenFile (" << TokenFile << ")";
         }
@@ -705,7 +743,7 @@ void TCommandProfileCommon::ValidateAuth() {
 }
 
 bool TCommandProfileCommon::AnyProfileOptionInCommandLine() {
-    return Endpoint || Database || TokenFile || Oauth2KeyFile ||
+    return Endpoint || Database || TokenFile || Oauth2KeyFile || Oidc.HasOptions() ||
            IamTokenFile || YcTokenFile ||
            SaKeyFile || UseMetadataCredentials || User ||
            PasswordFile || IamEndpoint || AnonymousAuth || CaCertsFile ||
@@ -726,6 +764,7 @@ void TCommandProfileCommon::Config(TConfig& config) {
     opts.AddLongOption('e', "endpoint", "Endpoint to save in the profile").RequiredArgument("STRING").StoreResult(&Endpoint);
     opts.AddLongOption('d', "database", "Database to save in the profile").RequiredArgument("PATH").StoreResult(&Database);
 
+    AddOidcOptions(opts, Oidc, true);
     opts.AddLongOption("token-file", "Access token file").RequiredArgument("PATH").StoreResult(&TokenFile);
     if (config.UseOauth2TokenExchange) {
         opts.AddLongOption("oauth2-key-file", "OAuth 2.0 RFC8693 token exchange credentials parameters json file").RequiredArgument("PATH").StoreResult(&Oauth2KeyFile);
@@ -1125,7 +1164,7 @@ void TCommandUpdateProfile::Config(TConfig& config) {
 
 void TCommandUpdateProfile::ValidateNoOptions() {
     size_t authMethodCount =
-            (bool) (TokenFile) + (bool) (Oauth2KeyFile) +
+            (bool) (TokenFile) + (bool) (Oauth2KeyFile) + Oidc.HasOptions() +
             (bool) (IamTokenFile) +
             (bool) (YcTokenFile) + UseMetadataCredentials +
             (bool) (SaKeyFile) + AnonymousAuth +

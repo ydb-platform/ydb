@@ -2,8 +2,6 @@ UNITTEST_FOR(ydb/library/mkql_proto)
 
 ALLOCATOR(J)
 
-FORK_SUBTESTS()
-
 SIZE(MEDIUM)
 
 SRCS(
@@ -13,7 +11,7 @@ SRCS(
 PEERDIR(
     ydb/library/mkql_proto/ut/helpers
     yql/essentials/public/udf/service/exception_policy
-    ydb/core/yql_testlib
+    yql/essentials/sql/pg_dummy
 )
 
 YQL_LAST_ABI_VERSION()

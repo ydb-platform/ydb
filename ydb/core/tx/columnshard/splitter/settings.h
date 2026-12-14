@@ -1,20 +1,20 @@
 #pragma once
 
 #include <ydb/library/accessor/accessor.h>
-
 #include <ydb/library/actors/core/log.h>
 
-#include <util/system/types.h>
 #include <util/generic/hash.h>
-#include <util/generic/string.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/string.h>
+#include <util/system/types.h>
+
 #include <set>
 
 namespace NKikimr::NOlap::NSplitter {
 
 class TSplitSettings {
 private:
-// DefaultMaxBlobSize - 2 * DefaultMinBlobSize have to been enought to "guarantee" records count > 1 through blobs splitting
+    // DefaultMaxBlobSize - 2 * DefaultMinBlobSize have to been enought to "guarantee" records count > 1 through blobs splitting
     static const inline i64 DefaultMaxBlobSize = 8 * 1024 * 1024;
     static const inline i64 DefaultMinBlobSize = 3 * 1024 * 1024;
     static const inline i64 DefaultBlobSizeTolerance = 64 * 1024;
@@ -78,22 +78,25 @@ private:
     YDB_READONLY_DEF(TString, Name);
     YDB_READONLY_DEF(TSplitSettings, SplitSettings);
     YDB_READONLY_DEF(std::set<ui32>, EntityIds);
+
 public:
     TGroupFeatures(const TString& name, const TSplitSettings& settings, std::set<ui32>&& entities)
         : Name(name)
         , SplitSettings(settings)
-        , EntityIds(std::move(entities)) {
-        AFL_VERIFY(!!Name);
+        , EntityIds(std::move(entities))
+    {
+        YDB_LOG_VERIFY(!!Name);
     }
 
     TGroupFeatures(const TString& name, const TSplitSettings& settings)
         : Name(name)
-        , SplitSettings(settings) {
-        AFL_VERIFY(!!Name);
+        , SplitSettings(settings)
+    {
+        YDB_LOG_VERIFY(!!Name);
     }
 
     void AddEntity(const ui32 entityId) {
-        AFL_VERIFY(EntityIds.emplace(entityId).second);
+        YDB_LOG_VERIFY(EntityIds.emplace(entityId).second);
     }
 
     bool IsEmpty() const {
@@ -110,15 +113,18 @@ private:
     THashMap<TString, TGroupFeatures> GroupEntities;
     THashSet<ui32> UsedEntityIds;
     TGroupFeatures DefaultGroupFeatures;
+
 public:
     TEntityGroups(const TGroupFeatures& defaultGroup)
-        : DefaultGroupFeatures(defaultGroup) {
-        AFL_VERIFY(DefaultGroupFeatures.IsEmpty())("problem", "default group cannot be not empty");
+        : DefaultGroupFeatures(defaultGroup)
+    {
+        YDB_LOG_VERIFY(DefaultGroupFeatures.IsEmpty(),
+            {"problem", "default group cannot be not empty"});
     }
 
     TEntityGroups(const TSplitSettings& splitSettings, const TString& name)
-        : DefaultGroupFeatures(name, splitSettings) {
-
+        : DefaultGroupFeatures(name, splitSettings)
+    {
     }
 
     const TGroupFeatures& GetDefaultGroupFeatures() const {
@@ -131,13 +137,13 @@ public:
 
     TGroupFeatures& RegisterGroup(const TString& groupName, const TSplitSettings& settings) {
         auto it = GroupEntities.find(groupName);
-        AFL_VERIFY(it == GroupEntities.end());
+        YDB_LOG_VERIFY(it == GroupEntities.end());
         return GroupEntities.emplace(groupName, TGroupFeatures(groupName, settings)).first->second;
     }
 
     TGroupFeatures& MutableGroupVerified(const TString& groupName) {
         auto it = GroupEntities.find(groupName);
-        AFL_VERIFY(it != GroupEntities.end());
+        YDB_LOG_VERIFY(it != GroupEntities.end());
         return it->second;
     }
 
@@ -152,9 +158,9 @@ public:
 
     void Add(TGroupFeatures&& features, const TString& groupName) {
         for (auto&& i : features.GetEntityIds()) {
-            AFL_VERIFY(UsedEntityIds.emplace(i).second);
+            YDB_LOG_VERIFY(UsedEntityIds.emplace(i).second);
         }
-        AFL_VERIFY(GroupEntities.emplace(groupName, std::move(features)).second);
+        YDB_LOG_VERIFY(GroupEntities.emplace(groupName, std::move(features)).second);
     }
 
     THashMap<TString, TGroupFeatures>::const_iterator begin() const {
@@ -165,4 +171,4 @@ public:
         return GroupEntities.end();
     }
 };
-}
+}   // namespace NKikimr::NOlap::NSplitter

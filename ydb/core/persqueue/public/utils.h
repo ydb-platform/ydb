@@ -1,11 +1,26 @@
 #pragma once
 
-#include <deque>
-#include <util/datetime/base.h>
-#include <util/string/builder.h>
 #include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
+#include <ydb/public/api/protos/draft/persqueue_error_codes.pb.h>
+#include <ydb/public/api/protos/ydb_status_codes.pb.h>
+
+#include <util/datetime/base.h>
+#include <util/string/builder.h>
+
+#include <functional>
+#include <memory>
+#include <optional>
+#include <set>
+#include <unordered_map>
+#include <vector>
+
+namespace NKikimrPQ {
+
+class TUpdateBalancerConfig;
+
+} // namespace NKikimrPQ
 
 namespace NKikimr::NPQ {
 
@@ -13,7 +28,18 @@ ui64 TopicPartitionReserveSize(const NKikimrPQ::TPQTabletConfig& config);
 ui64 TopicPartitionReserveThroughput(const NKikimrPQ::TPQTabletConfig& config);
 
 bool MirroringEnabled(const NKikimrPQ::TPQTabletConfig& config);
+bool ReplicationEnabled(const NKikimrPQ::TPQTabletConfig& config);
 bool SplitMergeEnabled(const NKikimrPQ::TPQTabletConfig& config);
+
+// Empty when writes are allowed. WRITE_UNAVAILABLE is retryable, WRITE_PROHIBITED is not.
+struct TWriteModeError {
+    NPersQueue::NErrorCode::EErrorCode Code;
+    Ydb::StatusIds::StatusCode Status;
+    TString Reason;
+};
+
+std::optional<TWriteModeError> GetWriteModeError(const NKikimrPQ::TPQTabletConfig& config);
+std::optional<TWriteModeError> GetWriteModeError(NKikimrPQ::TPQTabletConfig::EWriteMode writeMode);
 
 size_t CountActivePartitions(const ::google::protobuf::RepeatedPtrField< ::NKikimrPQ::TPQTabletConfig_TPartition >& partitions);
 
@@ -23,12 +49,20 @@ TString SourceIdHash(const TString& sourceId);
 
 void Migrate(NKikimrPQ::TPQTabletConfig& config);
 
+TString NormalizeDlqTopicPath(const TString& dlq, const TString& database);
+
 bool HasConsumer(const NKikimrPQ::TPQTabletConfig& config, const TString& consumerName);
 const NKikimrPQ::TPQTabletConfig::TConsumer* GetConsumer(const NKikimrPQ::TPQTabletConfig& config, const TString& consumerName);
 NKikimrPQ::TPQTabletConfig::TConsumer* GetConsumer(NKikimrPQ::TPQTabletConfig& config, const TString& consumerName);
 size_t ConsumerCount(const NKikimrPQ::TPQTabletConfig& config);
 
 const NKikimrPQ::TPQTabletConfig::TPartition* GetPartitionConfig(const NKikimrPQ::TPQTabletConfig& config, const ui32 partitionId);
+
+// Read quota entry (per consumer or, for CLIENTID_WITHOUT_CONSUMER, for reading a partition without a consumer)
+// stored in TPartitionConfig.ReadQuota keyed by ClientId.
+const NKikimrPQ::TPartitionConfig::TReadQuota* GetReadQuota(const NKikimrPQ::TPQTabletConfig& config, const TString& clientId);
+NKikimrPQ::TPartitionConfig::TReadQuota* GetOrAddReadQuota(NKikimrPQ::TPQTabletConfig& config, const TString& clientId);
+void ClearReadQuotaExceptWithoutConsumer(NKikimrPQ::TPQTabletConfig& config);
 
 // The graph of split-merge operations.
 class TPartitionGraph {
@@ -40,12 +74,13 @@ public:
         Node() = default;
         Node(Node&&) = default;
         Node(ui32 id, ui64 tabletId);
-        Node(ui32 id, ui64 tabletId, const TString& from, const TString& to);
+        Node(ui32 id, ui64 tabletId, const TString& from, const TString& to, TInstant creationTime);
 
         ui32 Id;
         ui64 TabletId;
         TString From;
         TString To;
+        TInstant CreationTime;
 
         // Direct parents of this node
         std::vector<Node*> DirectParents;
@@ -74,6 +109,7 @@ public:
 
     TString DebugString() const;
 
+    std::vector<ui32> GetRootPartitions() const;
 private:
     std::unordered_map<ui32, Node> Partitions;
 };
@@ -85,22 +121,6 @@ TPartitionGraph MakePartitionGraph(const NKikimrSchemeOp::TPersQueueGroupDescrip
 TPartitionGraph::TPtr MakeSharedPartitionGraph(const NKikimrPQ::TPQTabletConfig& config);
 TPartitionGraph::TPtr MakeSharedPartitionGraph(const NKikimrSchemeOp::TPersQueueGroupDescription& config);
 
-class TLastCounter {
-    static constexpr size_t MaxValueCount = 2;
-
-public:
-    void Use(const TString& value, const TInstant& now);
-    size_t Count(const TInstant& expirationTime);
-    const TString& LastValue() const;
-
-private:
-    struct Data {
-        TInstant LastUseTime;
-        TString Value;
-    };
-    std::deque<Data> Values;
-};
-
 Y_PURE_FUNCTION bool PreciseReadFromTimestampBehaviourEnabled(const NKikimr::TAppData& appData);
 
-} // NKikimr::NPQ
+} // namespace NKikimr::NPQ

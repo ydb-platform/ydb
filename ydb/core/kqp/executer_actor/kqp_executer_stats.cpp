@@ -1,5 +1,6 @@
 #include "kqp_executer_stats.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/protos/kqp_stats.pb.h>
 
 namespace NKikimr::NKqp {
@@ -7,7 +8,7 @@ namespace NKikimr::NKqp {
 using namespace NYql;
 using namespace NYql::NDq;
 
-ui64 ExportAggStats(std::vector<ui64>& data, NYql::NDqProto::TDqStatsAggr& stats);
+ui64 ExportAggStats(std::vector<ui64>& data, NYql::NDqProto::TDqStatsAggr& stats, ui64 scale = 1);
 
 ui64 NonZeroMin(ui64 a, ui64 b) {
     return (b == 0) ? a : ((a == 0 || a > b) ? b : a);
@@ -22,12 +23,21 @@ void TMinStats::Resize(ui32 count) {
 
 void TMinStats::SetNonZero(ui32 index, ui64 value) {
     if (value) {
-        AFL_ENSURE(index < Values.size());
+        YDB_LOG_ENSURE(index < Values.size());
         auto maybeMin = Values[index] == MinValue;
         Values[index] = value;
         if (maybeMin) {
             MinValue = ExportMinStats(Values);
         }
+    }
+}
+
+void TMinStats::Set(ui32 index, ui64 value) {
+    YDB_LOG_ENSURE(index < Values.size());
+    auto maybeMin = Values[index] == MinValue;
+    Values[index] = value;
+    if (maybeMin) {
+        MinValue = ExportMinStats(Values);
     }
 }
 
@@ -37,7 +47,7 @@ void TMaxStats::Resize(ui32 count) {
 
 void TMaxStats::SetNonZero(ui32 index, ui64 value) {
     if (value) {
-        AFL_ENSURE(index < Values.size());
+        YDB_LOG_ENSURE(index < Values.size());
         auto isMonotonic = value >= Values[index];
         Values[index] = value;
         MaxValue = isMonotonic ? (value > MaxValue ? value : MaxValue) : ExportMaxStats(Values);
@@ -50,7 +60,7 @@ void TSumStats::Resize(ui32 count) {
 
 void TSumStats::SetNonZero(ui32 index, ui64 value) {
     if (value) {
-        AFL_ENSURE(index < Values.size());
+        YDB_LOG_ENSURE(index < Values.size());
         Sum += value;
         Sum -= Values[index];
         Values[index] = value;
@@ -58,7 +68,7 @@ void TSumStats::SetNonZero(ui32 index, ui64 value) {
 }
 
 ui64 TSumStats::ExportAggStats(NYql::NDqProto::TDqStatsAggr& stats) {
-    return NKikimr::NKqp::ExportAggStats(Values, stats);
+    return NKikimr::NKqp::ExportAggStats(Values, stats, Scale);
 }
 
 ui64 TTimeSeriesStats::ExportAggStats(ui64 baseTimeMs, NYql::NDqProto::TDqStatsAggr& stats) {
@@ -73,7 +83,7 @@ void TTimeSeriesStats::ExportHistory(ui64 baseTimeMs, NYql::NDqProto::TDqStatsAg
         for (auto& h : History) {
             auto& item = *stats.AddHistory();
             item.SetTimeMs((h.first <= baseTimeMs) ? 0 : (h.first - baseTimeMs));
-            item.SetValue(h.second);
+            item.SetValue(h.second / Scale);
         }
     }
 }
@@ -115,6 +125,7 @@ void TTimeSeriesStats::Pack() {
 
         if (HistorySampleCount == 1) {
             History.front() = History.back();
+            History.resize(1);
             return;
         }
         if (HistorySampleCount == 2) {
@@ -162,12 +173,12 @@ void TPartitionedStats::ResizeByParts(ui32 partCount, ui32 taskCount) {
 
 void TPartitionedStats::SetNonZeroAggSum(ui32 taskIndex, ui32 partIndex, ui64 value, bool recordTimeSeries) {
     if (value) {
-        AFL_ENSURE(partIndex < Parts.size());
+        YDB_LOG_ENSURE(partIndex < Parts.size());
         auto& part = Parts[partIndex];
         auto delta = value - part[taskIndex];
-        AFL_ENSURE(taskIndex < part.size());
+        YDB_LOG_ENSURE(taskIndex < part.size());
         part[taskIndex] = value;
-        AFL_ENSURE(partIndex < Values.size());
+        YDB_LOG_ENSURE(partIndex < Values.size());
         Values[partIndex] += delta;
         Sum += delta;
         if (recordTimeSeries) {
@@ -178,11 +189,11 @@ void TPartitionedStats::SetNonZeroAggSum(ui32 taskIndex, ui32 partIndex, ui64 va
 
 void TPartitionedStats::SetNonZeroAggMin(ui32 taskIndex, ui32 partIndex, ui64 value, bool recordTimeSeries) {
     if (value) {
-        AFL_ENSURE(partIndex < Parts.size());
+        YDB_LOG_ENSURE(partIndex < Parts.size());
         auto& part = Parts[partIndex];
-        AFL_ENSURE(taskIndex < part.size());
+        YDB_LOG_ENSURE(taskIndex < part.size());
         part[taskIndex] = value;
-        AFL_ENSURE(partIndex < Values.size());
+        YDB_LOG_ENSURE(partIndex < Values.size());
         if (Values[partIndex] == 0 || value < Values[partIndex]) {
             // Min/Max is related to Parts[] only, Values[] should kepp count Sum as well
             Sum = Sum + value - Values[partIndex];
@@ -196,11 +207,11 @@ void TPartitionedStats::SetNonZeroAggMin(ui32 taskIndex, ui32 partIndex, ui64 va
 
 void TPartitionedStats::SetNonZeroAggMax(ui32 taskIndex, ui32 partIndex, ui64 value, bool recordTimeSeries) {
     if (value) {
-        AFL_ENSURE(partIndex < Parts.size());
+        YDB_LOG_ENSURE(partIndex < Parts.size());
         auto& part = Parts[partIndex];
-        AFL_ENSURE(taskIndex < part.size());
+        YDB_LOG_ENSURE(taskIndex < part.size());
         part[taskIndex] = value;
-        AFL_ENSURE(partIndex < Values.size());
+        YDB_LOG_ENSURE(partIndex < Values.size());
         if (value > Values[partIndex]) {
             // Min/Max is related to Parts[] only, Values[] should kepp count Sum as well
             Sum = Sum + value - Values[partIndex];
@@ -234,6 +245,76 @@ void TTimeMultiSeriesStats::SetNonZero(TPartitionedStats& stats, ui32 taskIndex,
         case EPartitionedAggKind::PartitionedAggMax:
             stats.SetNonZeroAggMax(taskIndex, it->second, value, recordTimeSeries);
             break;
+    }
+}
+
+template <typename T>
+void THistoryStats<T>::Append(T value) {
+    Value = value;
+    AppendHistory();
+}
+
+template <typename T>
+void THistoryStats<T>::AppendHistory() {
+    if (HistorySampleCount) {
+        auto nowMs = Now().MilliSeconds();
+
+        if (!History.empty() && History.back().first == nowMs) {
+            History.back().second = Value;
+            return;
+        }
+/* // seems to be very CPU consuming
+        if (History.size() > 1 && History.back().second == Values && History[History.size() - 2].second == Values) {
+            History.back().first = nowMs;
+            return;
+        }
+*/
+        History.emplace_back(nowMs, Value);
+        if (History.size() >= HistorySampleCount * 2) {
+            Pack();
+        }
+
+    }
+}
+
+template <typename T>
+void THistoryStats<T>::Pack() {
+    if (HistorySampleCount == 0) {
+        History.clear();
+        return;
+    }
+    if (History.size() > HistorySampleCount) {
+
+        if (HistorySampleCount == 1) {
+            History.front() = History.back();
+            History.resize(1);
+            return;
+        }
+        if (HistorySampleCount == 2) {
+            History[1] = History.back();
+            History.resize(2);
+            return;
+        }
+
+        std::vector<std::pair<ui64, T>> history;
+        ui32 count = History.size();
+        ui32 delta = count - HistorySampleCount;
+        ui64 minTime = History.front().first;
+        ui64 maxTime = History.back().first;
+        ui64 deltaTime = (maxTime - minTime) / (HistorySampleCount - 1);
+        bool first = true;
+        ui64 nextTime = minTime;
+        for (auto& h : History) {
+            if (!first && delta && ((h.first < nextTime) || (delta + 1 == count))) {
+                delta--;
+            } else {
+                history.push_back(h);
+                nextTime += deltaTime;
+                first = false;
+            }
+            count--;
+        }
+        History.swap(history);
     }
 }
 
@@ -334,6 +415,7 @@ void TTableStats::Resize(ui32 taskCount) {
     EraseRows.resize(taskCount);
     EraseBytes.resize(taskCount);
     AffectedPartitions.resize(taskCount);
+    AffectedRows.resize(taskCount);
 }
 
 void TOperatorStats::Resize(ui32 taskCount) {
@@ -343,7 +425,7 @@ void TOperatorStats::Resize(ui32 taskCount) {
 
 void TStageExecutionStats::Resize(ui32 taskCount) {
 
-    AFL_ENSURE((taskCount & 3) == 0);
+    YDB_LOG_ENSURE((taskCount & 3) == 0);
 
     CpuTimeUs.Resize(taskCount);
     SourceCpuTimeUs.resize(taskCount);
@@ -387,14 +469,16 @@ void TStageExecutionStats::Resize(ui32 taskCount) {
 
     for (auto& [_, m] : Mkql) m.resize(taskCount);
 
+    MemoryUsage.Resize(taskCount);
     MaxMemoryUsage.Resize(taskCount);
     Finished.resize(taskCount);
+    TaskNodeId.resize(taskCount);
 }
 
 void TStageExecutionStats::SetHistorySampleCount(ui32 historySampleCount) {
     HistorySampleCount = historySampleCount;
     CpuTimeUs.HistorySampleCount = historySampleCount;
-    MaxMemoryUsage.HistorySampleCount = historySampleCount;
+    MemoryUsage.HistorySampleCount = historySampleCount;
 
     WaitInputTimeUs.HistorySampleCount = historySampleCount;
     WaitOutputTimeUs.HistorySampleCount = historySampleCount;
@@ -417,7 +501,7 @@ inline void SetNonZero(ui64& target, ui64 source) {
 }
 
 inline void SetNonZero(std::vector<ui64>& vector, ui32 index, ui64 value) {
-    AFL_ENSURE(index < vector.size());
+    YDB_LOG_ENSURE(index < vector.size());
     SetNonZero(vector[index], value);
 }
 
@@ -449,19 +533,31 @@ ui64 TStageExecutionStats::UpdateAsyncStats(ui32 index, TAsyncStats& aggrAsyncSt
     aggrAsyncStats.WaitTimeUs.SetNonZero(index, asyncStats.GetWaitTimeUs());
     SetNonZero(aggrAsyncStats.WaitPeriods, index, asyncStats.GetWaitPeriods());
     if (firstMessageMs && lastMessageMs > firstMessageMs) {
-        AFL_ENSURE(index < aggrAsyncStats.ActiveTimeUs.size());
+        YDB_LOG_ENSURE(index < aggrAsyncStats.ActiveTimeUs.size());
         aggrAsyncStats.ActiveTimeUs[index] = lastMessageMs - firstMessageMs;
     }
 
     return baseTimeMs;
 }
 
-ui64 TStageExecutionStats::UpdateStats(const NYql::NDqProto::TDqTaskStats& taskStats, NYql::NDqProto::EComputeState state, ui64 maxMemoryUsage, ui64 durationUs) {
+void TStageExecutionStats::SetTaskNode(ui32 index, ui32 nodeId) {
+    YDB_LOG_ENSURE(index < TaskNodeId.size());
+    if (nodeId && !TaskNodeId[index]) {
+        TaskNodeId[index] = nodeId;
+        auto& node = Nodes[nodeId];
+        node.Tasks++;
+        if (Finished[index]) {
+            node.Finished++;
+        }
+    }
+}
+
+ui64 TStageExecutionStats::UpdateStats(ui32 nodeId, const NYql::NDqProto::TDqTaskStats& taskStats, NYql::NDqProto::EComputeState state, ui64 memoryUsage, ui64 maxMemoryUsage, ui64 durationUs) {
     auto taskId = taskStats.GetTaskId();
     auto it = Task2Index.find(taskId);
     ui64 baseTimeMs = 0;
 
-    AFL_ENSURE(TaskCount >= Task2Index.size());
+    YDB_LOG_ENSURE(TaskCount >= Task2Index.size());
 
     ui32 index;
     if (it == Task2Index.end()) {
@@ -475,10 +571,15 @@ ui64 TStageExecutionStats::UpdateStats(const NYql::NDqProto::TDqTaskStats& taskS
         index = it->second;
     }
 
+    SetTaskNode(index, nodeId);
+
     if (state == NYql::NDqProto::COMPUTE_STATE_FINISHED) {
         if (!Finished[index]) {
             Finished[index] = true;
             FinishedCount++;
+            if (auto taskNodeId = TaskNodeId[index]) {
+                Nodes[taskNodeId].Finished++;
+            }
         }
     }
 
@@ -508,8 +609,8 @@ ui64 TStageExecutionStats::UpdateStats(const NYql::NDqProto::TDqTaskStats& taskS
     SetNonZero(DurationUs, index, durationUs);
     WaitInputTimeUs.SetNonZero(index, taskStats.GetWaitInputTimeUs());
     WaitOutputTimeUs.SetNonZero(index, taskStats.GetWaitOutputTimeUs());
-    CurrentWaitInputTimeUs.SetNonZero(index, taskStats.GetCurrentWaitInputTimeUs());
-    CurrentWaitOutputTimeUs.SetNonZero(index, taskStats.GetCurrentWaitOutputTimeUs());
+    CurrentWaitInputTimeUs.Set(index, taskStats.GetCurrentWaitInputTimeUs());
+    CurrentWaitOutputTimeUs.Set(index, taskStats.GetCurrentWaitOutputTimeUs());
 
     auto updateTimeMs = taskStats.GetUpdateTimeMs();
     UpdateTimeMs = std::max(UpdateTimeMs, updateTimeMs);
@@ -531,6 +632,7 @@ ui64 TStageExecutionStats::UpdateStats(const NYql::NDqProto::TDqTaskStats& taskS
         SetNonZero(aggrTableStats.EraseRows, index, tableStat.GetEraseRows());
         SetNonZero(aggrTableStats.EraseBytes, index, tableStat.GetEraseBytes());
         SetNonZero(aggrTableStats.AffectedPartitions, index, tableStat.GetAffectedPartitions());
+        SetNonZero(aggrTableStats.AffectedRows, index, tableStat.GetAffectedRows());
     }
 
     for (auto& sourceStat : taskStats.GetSources()) {
@@ -647,32 +749,71 @@ ui64 TStageExecutionStats::UpdateStats(const NYql::NDqProto::TDqTaskStats& taskS
                 continue;
             }
 
-            AFL_ENSURE(stats);
-            AFL_ENSURE(index < stats->size());
+            YDB_LOG_ENSURE(stats);
+            YDB_LOG_ENSURE(index < stats->size());
             (*stats)[index] = value;
         }
     }
 
+    MemoryUsage.SetNonZero(index, memoryUsage);
     MaxMemoryUsage.SetNonZero(index, maxMemoryUsage);
 
     return baseTimeMs;
 }
 
-bool TStageExecutionStats::IsDeadlocked(ui64 deadline) {
+bool TStageExecutionStats::IsDeadlocked(ui64 deadline) const {
+    /*
+        Deadlocked stage criterion:
+
+        1. Stage is not finished yet
+        2. Stage does not produce any output, finish status and does not schedule continuation events from MKQL for a long time
+        3. All stage sources has no any data extraction attempts for a long time
+        4. Stage have input channels sets and for each channels set stage does not extract any data from it for a long time
+           (1, 2, 3, 4 => for correct program, at least one input channel set permanently empty and does not receive any data)
+        5. All input stages for each input channels set are one of:
+           - Finished for a long time
+           - Waiting for sending data (has overflow buffer) for all output channels sets and sinks for a long time
+             (except merge channel set, there must be overflow for all output channels in such set)
+           - Deadlocked
+
+        Notice, that from criterion above follow that we must hit one of cases:
+
+        - There is some non full input channel that does not receive data, but input stage has some data to send into this channel
+          => hanging in sending channel data between stages / major network problem between nodes
+        - Part of stage input channels got checkpoint barrier and there is some channel/source `X` without checkpoint barrier on top of it
+          and stage does not read data from `X`
+          => checkpointing contract violation
+        - Stage does not read data from any input channel/source and produce `Yield` for a long time
+          => DQ program contract violation
+
+        N.B. criterion may not detect cases when:
+        1. Only one channel between some two tasks is hanging and cannot send data
+        2. Deadlock due to diamond-shaped dependence of two stages with incompatible inputs read ordering
+    */
+
+    // Checking only CurrentWaitInputTimeUs may lead to false-positive detection due to missing:
+    // - Output producing with active input reading (returns `Yield` + produces some data)
+    // - Long spilling in MKQL node
+    // - Reading sources / channels without producing data (e. g. GROUP BY HOP with long window)
     if (CurrentWaitInputTimeUs.MinValue < deadline || InputStages.empty()) {
         return false;
     }
 
     for (auto stat : InputStages) {
         if (stat->IsFinished()) {
-            if (stat->MaxFinishTimeMs == 0) {
-                stat->MaxFinishTimeMs = ExportMaxStats(stat->FinishTimeMs);
-            }
-            if (stat->UpdateTimeMs < stat->MaxFinishTimeMs || stat->UpdateTimeMs - stat->MaxFinishTimeMs < deadline) {
+            auto nowMs = TInstant::Now().MilliSeconds();
+            // N.B. does not support graph with checkpoints, where stage continue stats sending after finish
+            if (nowMs < stat->UpdateTimeMs || (nowMs - stat->UpdateTimeMs) * 1000 < deadline) {
                 return false;
             }
         } else {
-            if (stat->CurrentWaitOutputTimeUs.MinValue < deadline) {
+            // Checking only CurrentWaitOutputTimeUs may lead to false-positive is stage have multiple
+            // output channels sets / sinks / merge channel, in this case large output wait time may be reason
+            // of slow sending data into other stage (not current one)
+            //
+            // N.B. call !stat->IsDeadlocked() lead to exponential complexity of IsDeadlocked function on graphs with diamond-shaped dependencies
+            // (possible with spilling)
+            if (stat->CurrentWaitOutputTimeUs.MinValue < deadline && !stat->IsDeadlocked(deadline)) {
                 return false;
             }
         }
@@ -680,8 +821,86 @@ bool TStageExecutionStats::IsDeadlocked(ui64 deadline) {
     return true;
 }
 
-bool TStageExecutionStats::IsFinished() {
+bool TStageExecutionStats::IsFinished() const {
     return FinishedCount == Task2Index.size();
+}
+
+void TNodeExecutionStats::Resize(ui32 taskCount) {
+    Finished.resize(taskCount);
+    CpuTimeUs.Resize(taskCount);
+    MemoryUsage.Resize(taskCount);
+    MaxMemoryUsage.Resize(taskCount);
+    InputBytes.Resize(taskCount);
+    OutputBytes.Resize(taskCount);
+    ResultBytes.Resize(taskCount);
+    IngressBytes.Resize(taskCount);
+    EgressBytes.Resize(taskCount);
+    SpillingComputeBytes.Resize(taskCount);
+    SpillingChannelBytes.Resize(taskCount);
+    SpillingComputeTimeUs.Resize(taskCount);
+    SpillingChannelTimeUs.Resize(taskCount);
+}
+
+void TNodeExecutionStats::SetHistorySampleCount(ui32 historySampleCount) {
+    CpuTimeUs.HistorySampleCount = historySampleCount;
+    MemoryUsage.HistorySampleCount = historySampleCount;
+    InputBytes.HistorySampleCount = historySampleCount;
+    OutputBytes.HistorySampleCount = historySampleCount;
+    ResultBytes.HistorySampleCount = historySampleCount;
+    IngressBytes.HistorySampleCount = historySampleCount;
+    EgressBytes.HistorySampleCount = historySampleCount;
+    SpillingComputeBytes.HistorySampleCount = historySampleCount;
+    SpillingChannelBytes.HistorySampleCount = historySampleCount;
+    SpillingComputeTimeUs.HistorySampleCount = historySampleCount;
+    SpillingChannelTimeUs.HistorySampleCount = historySampleCount;
+    GlobalMemoryUsage.HistorySampleCount = historySampleCount;
+}
+
+void TNodeExecutionStats::UpdateStats(const NYql::NDqProto::TDqTaskStats& taskStats, NYql::NDqProto::EComputeState state, ui64 memoryUsage, ui64 maxMemoryUsage) {
+    auto taskId = taskStats.GetTaskId();
+    auto [it, inserted] = Task2Index.try_emplace(taskId, Task2Index.size());
+    if (inserted) {
+        if (Task2Index.size() > TaskCount) {
+            TaskCount += 4;
+            Resize(TaskCount);
+        }
+    }
+    auto index = it->second;
+
+    if (state == NYql::NDqProto::COMPUTE_STATE_FINISHED) {
+        if (!Finished[index]) {
+            Finished[index] = true;
+            FinishedCount++;
+        }
+    }
+
+    CpuTimeUs.SetNonZero(index, taskStats.GetCpuTimeUs());
+    MemoryUsage.SetNonZero(index, memoryUsage);
+    MaxMemoryUsage.SetNonZero(index, maxMemoryUsage);
+    InputBytes.SetNonZero(index, taskStats.GetInputBytes());
+    OutputBytes.SetNonZero(index, taskStats.GetOutputBytes());
+    ResultBytes.SetNonZero(index, taskStats.GetResultBytes());
+    IngressBytes.SetNonZero(index, taskStats.GetIngressBytes());
+    EgressBytes.SetNonZero(index, taskStats.GetEgressBytes());
+    SpillingComputeBytes.SetNonZero(index, taskStats.GetSpillingComputeWriteBytes());
+    SpillingChannelBytes.SetNonZero(index, taskStats.GetSpillingChannelWriteBytes());
+    SpillingComputeTimeUs.SetNonZero(index, taskStats.GetSpillingComputeReadTimeUs() + taskStats.GetSpillingComputeWriteTimeUs());
+    SpillingChannelTimeUs.SetNonZero(index, taskStats.GetSpillingChannelReadTimeUs() + taskStats.GetSpillingChannelWriteTimeUs());
+}
+
+void TNodeExecutionStats::UpdateStats(const NYql::NDqProto::TEvNodeState& state) {
+    GlobalMemoryUsage.Append(TGlobalMemoryUsage{
+        .MemPhysicalUsage = state.GetMemPhysicalUsage(),
+        .MemSysAllocated = state.GetMemSysAllocated(),
+        .MemSysFragmented = state.GetMemSysFragmented(),
+        .MemArrowDefault = state.GetMemArrowDefault(),
+        .MemMkqlAllocated = state.GetMemMkqlAllocated(),
+        .MemMkqlFreeList = state.GetMemMkqlFreeList(),
+        .InputInflightBytes = state.GetInputInflightBytes(),
+        .OutputInflightBytes = state.GetOutputInflightBytes(),
+        .LocalInflightBytes = state.GetLocalInflightBytes(),
+        .MemQueryAllocated = state.GetMemQueryAllocated(),
+    });
 }
 
 void TQueryTableStats::Resize(ui32 taskCount) {
@@ -724,7 +943,7 @@ NDqProto::TDqStageStats* GetOrCreateStageStats(const NYql::NDq::TStageId& stageI
     const TKqpTasksGraph& tasksGraph, NDqProto::TDqExecutionStats& execStats)
 {
     auto& stageInfo = tasksGraph.GetStageInfo(stageId);
-    auto& stageProto = stageInfo.Meta.Tx.Body->GetStages(stageId.StageId);
+    auto& stageProto = stageInfo.Meta.GetStage(stageId);
 
     for (auto& stage : *execStats.MutableStages()) {
         if (stage.GetStageGuid() == stageProto.GetStageGuid()) {
@@ -814,7 +1033,7 @@ void TQueryExecutionStats::Prepare() {
                 auto& info = TasksGraph->GetStageInfo(stageStats.StageId);
                 auto& stage = info.Meta.GetStage(info.Id);
                 for (const auto& input : stage.GetInputs()) {
-                    auto& peerStageStats = StageStats[NYql::NDq::TStageId(stageStats.StageId.TxId, input.GetStageIndex())];
+                    auto& peerStageStats = StageStats[TasksGraph->MakeStageId(stageStats.StageId.TxId, input.GetStageIndex())];
                     stageStats.InputStages.push_back(&peerStageStats);
                     stageStats.Input.emplace(peerStageStats.StageId.StageId, 0);
                     peerStageStats.OutputStages.push_back(&stageStats);
@@ -848,7 +1067,7 @@ void TQueryExecutionStats::FillStageDurationUs(NYql::NDqProto::TDqStageStats& st
 }
 
 ui64 TQueryExecutionStats::EstimateCollectMem() {
-    ui64 result = 0;
+    ui64 result = CollectCurrentQueryStats ? CurrentTaskStats.capacity() * sizeof(TCurrentTaskStats) : 0;
     for (auto& [_, stageStat] : StageStats) {
         result += stageStat.EstimateMem();
     }
@@ -859,9 +1078,28 @@ ui64 TQueryExecutionStats::EstimateFinishMem() {
     return Result->ByteSizeLong();
 }
 
-void TQueryExecutionStats::AddDatashardPrepareStats(NKikimrQueryStats::TTxStats&& txStats) {
+void TQueryExecutionStats::CollectLockStats(const NKikimrQueryStats::TTxStats& txStats) {
     LocksBrokenAsBreaker += txStats.GetLocksBrokenAsBreaker();
     LocksBrokenAsVictim += txStats.GetLocksBrokenAsVictim();
+    if (txStats.GetLocksBrokenAsBreaker() > 0) {
+        for (ui64 id : txStats.GetBreakerQuerySpanIds()) {
+            BreakerQuerySpanIds.push_back(id);
+        }
+    }
+    if (txStats.DeferredBreakerQuerySpanIdsSize() > 0) {
+        for (size_t i = 0; i < static_cast<size_t>(txStats.DeferredBreakerQuerySpanIdsSize()); ++i) {
+            if (txStats.GetDeferredBreakerQuerySpanIds(i) != 0) {
+                DeferredBreakers.push_back({
+                    txStats.GetDeferredBreakerQuerySpanIds(i),
+                    i < static_cast<size_t>(txStats.DeferredBreakerNodeIdsSize()) ? txStats.GetDeferredBreakerNodeIds(i) : 0u
+                });
+            }
+        }
+    }
+}
+
+void TQueryExecutionStats::AddDatashardPrepareStats(NKikimrQueryStats::TTxStats&& txStats) {
+    CollectLockStats(txStats);
 
     ui64 cpuUs = txStats.GetComputeCpuTimeUsec();
     for (const auto& perShard : txStats.GetPerShardStats()) {
@@ -875,15 +1113,13 @@ void TQueryExecutionStats::AddDatashardPrepareStats(NKikimrQueryStats::TTxStats&
 void TQueryExecutionStats::AddDatashardStats(NYql::NDqProto::TDqComputeActorStats&& stats,
     NKikimrQueryStats::TTxStats&& txStats, TDuration collectLongTaskStatsTimeout)
 {
-    LocksBrokenAsBreaker += txStats.GetLocksBrokenAsBreaker();
-    LocksBrokenAsVictim += txStats.GetLocksBrokenAsVictim();
+    CollectLockStats(txStats);
 
-    UpdateTaskStats(0, stats, &txStats, NYql::NDqProto::COMPUTE_STATE_FINISHED, collectLongTaskStatsTimeout);
+    UpdateTaskStats(0, 0, stats, &txStats, NYql::NDqProto::COMPUTE_STATE_FINISHED, collectLongTaskStatsTimeout);
 }
 
 void TQueryExecutionStats::AddDatashardStats(NKikimrQueryStats::TTxStats&& txStats) {
-    LocksBrokenAsBreaker += txStats.GetLocksBrokenAsBreaker();
-    LocksBrokenAsVictim += txStats.GetLocksBrokenAsVictim();
+    CollectLockStats(txStats);
 
     ui64 datashardCpuTimeUs = 0;
     for (const auto& perShard : txStats.GetPerShardStats()) {
@@ -901,13 +1137,30 @@ void TQueryExecutionStats::AddBufferStats(NYql::NDqProto::TDqTaskStats&& taskSta
     if (taskStats.GetExtra().UnpackTo(&extraStats)) {
         LocksBrokenAsBreaker += extraStats.GetLockStats().GetBrokenAsBreaker();
         LocksBrokenAsVictim += extraStats.GetLockStats().GetBrokenAsVictim();
+        for (auto id : extraStats.GetLockStats().GetBreakerQuerySpanIds()) {
+            if (id != 0) {
+                BreakerQuerySpanIds.push_back(id);
+            }
+        }
+        {
+            const auto& deferredIds = extraStats.GetLockStats().GetDeferredBreakerQuerySpanIds();
+            const auto& deferredNodeIds = extraStats.GetLockStats().GetDeferredBreakerNodeIds();
+            for (size_t i = 0; i < static_cast<size_t>(deferredIds.size()); ++i) {
+                if (deferredIds[i] != 0) {
+                    DeferredBreakers.push_back({
+                        deferredIds[i],
+                        i < static_cast<size_t>(deferredNodeIds.size()) ? deferredNodeIds[i] : 0u
+                    });
+                }
+            }
+        }
     }
     UpdateStorageTables(taskStats, nullptr);
 }
 
 void TQueryExecutionStats::UpdateQueryTables(const NYql::NDqProto::TDqTaskStats& taskStats, NKikimrQueryStats::TTxStats* txStats) {
     auto index = taskStats.GetTaskId() - 1;
-    AFL_ENSURE(index < TaskCount);
+    YDB_LOG_ENSURE(index < TaskCount);
     for (auto& tableStat : taskStats.GetTables()) {
         auto tablePath = tableStat.GetTablePath();
         auto [it, _] = Tables.try_emplace(tablePath, TaskCount4);
@@ -918,6 +1171,7 @@ void TQueryExecutionStats::UpdateQueryTables(const NYql::NDqProto::TDqTaskStats&
         queryTableStats.WriteBytes.SetNonZero(index, tableStat.GetWriteBytes());
         queryTableStats.EraseRows.SetNonZero(index, tableStat.GetEraseRows());
         queryTableStats.EraseBytes.SetNonZero(index, tableStat.GetEraseBytes());
+        queryTableStats.AffectedRows.SetNonZero(index, tableStat.GetAffectedRows());
 
         if (txStats) {
             auto& tableShards = TableShards[tablePath];
@@ -966,6 +1220,10 @@ void TQueryExecutionStats::UpdateStorageTables(const NYql::NDqProto::TDqTaskStat
         queryTableStats.StorageStats.WriteBytes += tableStat.GetWriteBytes();
         queryTableStats.StorageStats.EraseRows += tableStat.GetEraseRows();
         queryTableStats.StorageStats.EraseBytes += tableStat.GetEraseBytes();
+        if (tableStat.HasAffectedRows()) {
+            queryTableStats.StorageStats.AffectedRows =
+                queryTableStats.StorageStats.AffectedRows.value_or(0) + tableStat.GetAffectedRows();
+        }
         if (txStats) {
             auto& tableShards = TableShards[tablePath];
             for (const auto& perShard : txStats->GetPerShardStats()) {
@@ -978,19 +1236,54 @@ void TQueryExecutionStats::UpdateStorageTables(const NYql::NDqProto::TDqTaskStat
     }
 }
 
-void TQueryExecutionStats::UpdateTaskStats(ui64 taskId, const NYql::NDqProto::TDqComputeActorStats& stats, NKikimrQueryStats::TTxStats* txStats,
+void TQueryExecutionStats::UpdateTaskStats(ui32 nodeId, ui64 taskId, const NYql::NDqProto::TDqComputeActorStats& stats, NKikimrQueryStats::TTxStats* txStats,
     NYql::NDqProto::EComputeState state, TDuration collectLongTaskStatsTimeout) {
 
     if (taskId) {
-        AFL_ENSURE(stats.GetTasks().size() == 1);
-        AFL_ENSURE(stats.GetTasks(0).GetTaskId() == taskId);
+        if (CollectCurrentQueryStats) {
+            YDB_LOG_ENSURE(taskId <= TaskCount);
+            CurrentTaskStats.resize(TaskCount);
+            auto& current = CurrentTaskStats[taskId - 1];
+            CurrentMemoryBytes -= current.MemoryBytes;
+            current.MemoryBytes = state == NDqProto::COMPUTE_STATE_EXECUTING
+                ? stats.GetMemoryUsage() : 0;
+            CurrentMemoryBytes += current.MemoryBytes;
+        }
+        // CA may fail before SetTaskRunner (e.g. WASM compartment acquire);
+        // FillStats then sends empty Tasks. Do not ENSURE — that would mask
+        // the real failure issues from COMPUTE_STATE_FAILURE.
+        if (stats.GetTasks().empty()) {
+            return;
+        }
+        YDB_LOG_ENSURE(stats.GetTasks().size() == 1);
+        YDB_LOG_ENSURE(stats.GetTasks(0).GetTaskId() == taskId);
+        if (CollectCurrentQueryStats) {
+            auto readIngressBytes = stats.GetTasks(0).GetIngressBytes();
+            if (!CollectFullStats(StatsMode) && TasksGraph) {
+                const auto& task = TasksGraph->GetTask(taskId);
+                const auto& stage = TasksGraph->GetStageInfo(task.StageId);
+                if (task.Meta.ScanTask && (stage.Meta.IsDatashard() || stage.Meta.IsOlap())) {
+                    // Scan compute actors include scan bytes in IngressBytes only in FULL/PROFILE.
+                    // BASIC already carries the same counter in table stats.
+                    for (const auto& table : stats.GetTasks(0).GetTables()) {
+                        if (table.GetTablePath() == stage.Meta.TablePath) {
+                            readIngressBytes += table.GetReadBytes();
+                        }
+                    }
+                }
+            }
+            auto& current = CurrentTaskStats[taskId - 1];
+            CurrentReadIngressBytes -= current.ReadIngressBytes;
+            current.ReadIngressBytes = std::max(current.ReadIngressBytes, readIngressBytes);
+            CurrentReadIngressBytes += current.ReadIngressBytes;
+        }
     }
 
     for (auto& taskStats : stats.GetTasks()) {
         auto taskId = taskStats.GetTaskId();
-        // AFL_ENSURE(taskId > 0);
+        // YDB_LOG_ENSURE(taskId > 0);
         auto index = taskId ? taskId - 1 : 0;
-        AFL_ENSURE(index < TaskCount);
+        YDB_LOG_ENSURE(index < TaskCount);
 
         ComputeCpuTimeUs.SetNonZero(index, taskStats.GetCpuTimeUs());
         if (taskId == 0) {
@@ -1005,6 +1298,21 @@ void TQueryExecutionStats::UpdateTaskStats(ui64 taskId, const NYql::NDqProto::TD
             if (taskStats.GetExtra().UnpackTo(&extraStats)) {
                 LocksBrokenAsBreaker += extraStats.GetLockStats().GetBrokenAsBreaker();
                 LocksBrokenAsVictim += extraStats.GetLockStats().GetBrokenAsVictim();
+                for (auto id : extraStats.GetLockStats().GetBreakerQuerySpanIds()) {
+                    if (id != 0) {
+                        BreakerQuerySpanIds.push_back(id);
+                    }
+                }
+                const auto& deferredIds = extraStats.GetLockStats().GetDeferredBreakerQuerySpanIds();
+                const auto& deferredNodeIds = extraStats.GetLockStats().GetDeferredBreakerNodeIds();
+                for (size_t i = 0; i < static_cast<size_t>(deferredIds.size()); ++i) {
+                    if (deferredIds[i] != 0) {
+                        DeferredBreakers.push_back({
+                            deferredIds[i],
+                            i < static_cast<size_t>(deferredNodeIds.size()) ? deferredNodeIds[i] : 0u
+                        });
+                    }
+                }
             }
         }
 
@@ -1022,23 +1330,35 @@ void TQueryExecutionStats::UpdateTaskStats(ui64 taskId, const NYql::NDqProto::TD
                     stageStats.TaskCount = 4;
                     stageStats.Resize(4);
                 }
-                BaseTimeMs = NonZeroMin(BaseTimeMs, stageStats.UpdateStats(taskStats, state, stats.GetMaxMemoryUsage(), stats.GetDurationUs()));
+                BaseTimeMs = NonZeroMin(BaseTimeMs, stageStats.UpdateStats(nodeId, taskStats, state, stats.GetMemoryUsage(), stats.GetMaxMemoryUsage(), stats.GetDurationUs()));
 
-                constexpr ui64 deadline = 600'000'000; // 10m
-                if (stageStats.CurrentWaitOutputTimeUs.MinValue > deadline) {
-                    for (auto stat : stageStats.OutputStages) {
-                        if (stat->IsDeadlocked(deadline)) {
-                            DeadlockedStageId = stat->StageId.StageId;
-                            break;
+                if (DeadlockTimeoutUs) {
+                    if (stageStats.CurrentWaitOutputTimeUs.MinValue > DeadlockTimeoutUs) {
+                        for (auto stat : stageStats.OutputStages) {
+                            if (stat->IsDeadlocked(DeadlockTimeoutUs)) {
+                                DeadlockedStageId = stat->StageId.StageId;
+                                break;
+                            }
                         }
+                    } else if (stageStats.IsDeadlocked(DeadlockTimeoutUs)) {
+                        DeadlockedStageId = stageStats.StageId.StageId;
                     }
-                } else if (stageStats.IsDeadlocked(deadline)) {
-                    DeadlockedStageId = stageStats.StageId.StageId;
                 }
 
-                if (CollectProfileStats(StatsMode)) {
+                if (nodeId)
+                {
+                    auto [it, inserted] = NodeStats.try_emplace(nodeId);
+                    TNodeExecutionStats& nodeStats = it->second;
+                    if (inserted) {
+                        nodeStats.NodeId = nodeId;
+                        nodeStats.SetHistorySampleCount(HistorySampleCount);
+                    }
+                    nodeStats.UpdateStats(taskStats, state, stats.GetMemoryUsage(), stats.GetMaxMemoryUsage());
+                }
+
+                /* if (CollectProfileStats(StatsMode)) {
                     stageStats.ComputeActors[taskId].CopyFrom(stats);
-                } else {
+                } else */ {
                     auto taskDuration = TDuration::MilliSeconds(
                         taskStats.GetStartTimeMs() != 0 && taskStats.GetFinishTimeMs() >= taskStats.GetStartTimeMs()
                         ? taskStats.GetFinishTimeMs() - taskStats.GetStartTimeMs()
@@ -1056,11 +1376,21 @@ void TQueryExecutionStats::UpdateTaskStats(ui64 taskId, const NYql::NDqProto::TD
     }
 }
 
+void TQueryExecutionStats::UpdateNodeStats(ui32 nodeId, const NYql::NDqProto::TEvNodeState& state) {
+    auto [it, inserted] = NodeStats.try_emplace(nodeId);
+    TNodeExecutionStats& nodeStats = it->second;
+    if (inserted) {
+        nodeStats.NodeId = nodeId;
+        nodeStats.SetHistorySampleCount(HistorySampleCount);
+    }
+    nodeStats.UpdateStats(state);
+}
+
 // SIMD-friendly aggregations are below. Compiler is able to vectorize sum/count, but needs help with min/max
 
 ui64 ExportMinStats(std::vector<ui64>& data) {
 
-    AFL_ENSURE((data.size() & 3) == 0);
+    YDB_LOG_ENSURE((data.size() & 3) == 0);
 
     ui64 min4[4] = {0, 0, 0, 0};
 
@@ -1079,7 +1409,7 @@ ui64 ExportMinStats(std::vector<ui64>& data) {
 
 ui64 ExportMaxStats(std::vector<ui64>& data) {
 
-    AFL_ENSURE((data.size() & 3) == 0);
+    YDB_LOG_ENSURE((data.size() & 3) == 0);
 
     ui64 max4[4] = {0, 0, 0, 0};
 
@@ -1096,9 +1426,9 @@ ui64 ExportMaxStats(std::vector<ui64>& data) {
     return max01 > max23 ? max01 : max23;
 }
 
-void ExportAggStats(std::vector<ui64>& data, NYql::NDqProto::TDqStatsMinMax& stats) {
+void ExportAggStats(std::vector<ui64>& data, NYql::NDqProto::TDqStatsMinMax& stats, ui64 scale = 1) {
 
-    AFL_ENSURE((data.size() & 3) == 0);
+    YDB_LOG_ENSURE((data.size() & 3) == 0);
 
     ui64 count = 0;
     ui64 min4[4] = {0, 0, 0, 0};
@@ -1122,16 +1452,16 @@ void ExportAggStats(std::vector<ui64>& data, NYql::NDqProto::TDqStatsMinMax& sta
     if (count) {
         ui64 min01 = min4[0] ? (min4[1] ? (min4[0] < min4[1] ? min4[0] : min4[1]) : min4[0]) : min4[1];
         ui64 min23 = min4[2] ? (min4[3] ? (min4[2] < min4[3] ? min4[2] : min4[3]) : min4[2]) : min4[3];
-        stats.SetMin(min01 ? (min23 ? (min01 < min23 ? min01 : min23) : min01) : min23);
+        stats.SetMin((min01 ? (min23 ? (min01 < min23 ? min01 : min23) : min01) : min23) / scale);
         ui64 max01 = max4[0] > max4[1] ? max4[0] : max4[1];
         ui64 max23 = max4[2] > max4[3] ? max4[2] : max4[3];
-        stats.SetMax(max01 > max23 ? max01 : max23);
+        stats.SetMax((max01 > max23 ? max01 : max23) / scale);
     }
 }
 
-void ExportOffsetAggStats(std::vector<ui64>& data, NYql::NDqProto::TDqStatsAggr& stats, ui64 offset) {
+void ExportOffsetAggStats(std::vector<ui64>& data, NYql::NDqProto::TDqStatsAggr& stats, ui64 offset, ui64 scale = 1) {
 
-    AFL_ENSURE((data.size() & 3) == 0);
+    YDB_LOG_ENSURE((data.size() & 3) == 0);
 
     ui64 count = 0;
     ui64 sum = 0;
@@ -1164,19 +1494,19 @@ void ExportOffsetAggStats(std::vector<ui64>& data, NYql::NDqProto::TDqStatsAggr&
 
     if (count) {
         stats.SetCnt(count);
-        stats.SetSum(sum);
+        stats.SetSum(sum / scale);
         ui64 min01 = min4[0] ? (min4[1] ? (min4[0] < min4[1] ? min4[0] : min4[1]) : min4[0]) : min4[1];
         ui64 min23 = min4[2] ? (min4[3] ? (min4[2] < min4[3] ? min4[2] : min4[3]) : min4[2]) : min4[3];
-        stats.SetMin(min01 ? (min23 ? (min01 < min23 ? min01 : min23) : min01) : min23);
+        stats.SetMin((min01 ? (min23 ? (min01 < min23 ? min01 : min23) : min01) : min23) / scale);
         ui64 max01 = max4[0] > max4[1] ? max4[0] : max4[1];
         ui64 max23 = max4[2] > max4[3] ? max4[2] : max4[3];
-        stats.SetMax(max01 > max23 ? max01 : max23);
+        stats.SetMax((max01 > max23 ? max01 : max23) / scale);
     }
 }
 
-ui64 ExportAggStats(std::vector<ui64>& data, NYql::NDqProto::TDqStatsAggr& stats) {
+ui64 ExportAggStats(std::vector<ui64>& data, NYql::NDqProto::TDqStatsAggr& stats, ui64 scale) {
 
-    AFL_ENSURE((data.size() & 3) == 0);
+    YDB_LOG_ENSURE((data.size() & 3) == 0);
 
     ui64 count = 0;
     ui64 sum = 0;
@@ -1204,13 +1534,13 @@ ui64 ExportAggStats(std::vector<ui64>& data, NYql::NDqProto::TDqStatsAggr& stats
 
     if (count) {
         stats.SetCnt(count);
-        stats.SetSum(sum);
+        stats.SetSum(sum / scale);
         ui64 min01 = min4[0] ? (min4[1] ? (min4[0] < min4[1] ? min4[0] : min4[1]) : min4[0]) : min4[1];
         ui64 min23 = min4[2] ? (min4[3] ? (min4[2] < min4[3] ? min4[2] : min4[3]) : min4[2]) : min4[3];
-        stats.SetMin(min01 ? (min23 ? (min01 < min23 ? min01 : min23) : min01) : min23);
+        stats.SetMin((min01 ? (min23 ? (min01 < min23 ? min01 : min23) : min01) : min23) / scale);
         ui64 max01 = max4[0] > max4[1] ? max4[0] : max4[1];
         ui64 max23 = max4[2] > max4[3] ? max4[2] : max4[3];
-        stats.SetMax(max01 > max23 ? max01 : max23);
+        stats.SetMax((max01 > max23 ? max01 : max23) / scale);
     }
 
     return sum;
@@ -1256,6 +1586,64 @@ void TQueryExecutionStats::ExportAggAsyncBufferStats(TAsyncBufferStats& data, NY
     stats.SetLocalBytes(ExportAggStats(data.LocalBytes));
 }
 
+TCurrentQueryResources TQueryExecutionStats::GetCurrentQueryResources() const {
+    TCurrentQueryResources result;
+    result.CpuTimeUs = StorageCpuTimeUs + ComputeCpuTimeUs.Sum;
+    result.ComputeMemoryBytes = CurrentMemoryBytes;
+    result.ReadIngressBytes = CurrentReadIngressBytes;
+    return result;
+}
+
+TCurrentExecStatsReport TQueryExecutionStats::TakeCurrentStats(bool finished) {
+    auto current = GetCurrentQueryResources();
+    if (finished) {
+        current.ComputeMemoryBytes = 0;
+    }
+    return {current, ++CurrentStatsSequenceNo};
+}
+
+void TQueryExecutionStats::ExportAggExecStats(TAggExecStat* metrics) {
+    if (!metrics) {
+        return;
+    }
+    metrics->CpuTimeMs = GetCpuTimeUs() / 1000;
+    metrics->DurationSeconds = (TInstant::Now().MicroSeconds() - StartTs.MicroSeconds()) / 1000000;
+
+    ui64 memoryUsageBytes = 0;
+    ui64 tasksCount = 0;
+    ui64 inputBytes = 0;
+    ui64 outputBytes = 0;
+    ui64 hopInputEventsCount = 0;
+    ui64 hopLateEventsCount = 0;
+
+    for (const auto& [stageId, stageStat] : StageStats) {
+        memoryUsageBytes += stageStat.MaxMemoryUsage.Sum;
+        tasksCount += stageStat.Task2Index.size();
+        for (auto b : stageStat.IngressBytes) {
+            inputBytes += b;
+        }
+        for (auto b : stageStat.EgressBytes) {
+            outputBytes += b;
+        }
+        if (const auto it = stageStat.Mkql.find("MultiHop_InputEventsCount"); it != stageStat.Mkql.end()) {
+            for (auto value : it->second) {
+                hopInputEventsCount += value;
+            }
+        }
+        if (const auto it = stageStat.Mkql.find("MultiHop_LateThrownEventsCount"); it != stageStat.Mkql.end()) {
+            for (auto value : it->second) {
+                hopLateEventsCount += value;
+            }
+        }
+    }
+    metrics->MemoryUsageBytes = memoryUsageBytes;
+    metrics->TasksCount = tasksCount;
+    metrics->InputBytes = inputBytes;
+    metrics->OutputBytes = outputBytes;
+    metrics->HopInputEventsCount = hopInputEventsCount;
+    metrics->HopLateEventsCount = hopLateEventsCount;
+}
+
 void TQueryExecutionStats::ExportExecStats(NYql::NDqProto::TDqExecutionStats& stats) {
     switch (StatsMode) {
         case Ydb::Table::QueryStatsCollection::STATS_COLLECTION_PROFILE:
@@ -1264,20 +1652,36 @@ void TQueryExecutionStats::ExportExecStats(NYql::NDqProto::TDqExecutionStats& st
             THashMap<ui32, NDqProto::TDqStageStats*> protoStages;
 
             for (auto& [stageId, stagetype] : TasksGraph->GetStagesInfo()) {
-                if (stageId.TxId == 0) {
-                    protoStages.emplace(stageId.StageId, GetOrCreateStageStats(stageId, *TasksGraph, stats));
-                }
+                protoStages.emplace(stageId.StageId, GetOrCreateStageStats(stageId, *TasksGraph, stats));
             }
 
             for (auto& [stageId, stageStat] : StageStats) {
-                auto& stageStats = *protoStages[stageStat.StageId.StageId];
+                auto it = protoStages.find(stageStat.StageId.StageId);
+                YQL_ENSURE(it != protoStages.end());
+                auto& stageStats = *it->second;
                 stageStats.SetTotalTasksCount(stageStat.Task2Index.size());
                 stageStats.SetFinishedTasksCount(stageStat.FinishedCount);
+
+                // Tasks that have not sent stats yet are attributed to the node their compute actor was started on
+                for (auto& [taskId, index] : stageStat.Task2Index) {
+                    if (taskId && !stageStat.TaskNodeId[index]) {
+                        if (const auto& computeActorId = TasksGraph->GetTask(taskId).ComputeActorId) {
+                            stageStat.SetTaskNode(index, computeActorId.NodeId());
+                        }
+                    }
+                }
+                for (auto& [nodeId, node] : stageStat.Nodes) {
+                    auto& nodeStats = *stageStats.AddNodes();
+                    nodeStats.SetNodeId(nodeId);
+                    nodeStats.SetTasks(node.Tasks);
+                    nodeStats.SetFinished(node.Finished);
+                }
 
                 stageStats.SetBaseTimeMs(BaseTimeMs);
                 stageStat.CpuTimeUs.ExportAggStats(BaseTimeMs, *stageStats.MutableCpuTimeUs());
                 ExportAggStats(stageStat.SourceCpuTimeUs, *stageStats.MutableSourceCpuTimeUs());
-                stageStat.MaxMemoryUsage.ExportAggStats(BaseTimeMs, *stageStats.MutableMaxMemoryUsage());
+                stageStat.MaxMemoryUsage.ExportAggStats(*stageStats.MutableMaxMemoryUsage());
+                stageStat.MemoryUsage.ExportAggStats(BaseTimeMs, *stageStats.MutableMemoryUsageMB());
 
                 ExportAggStats(stageStat.InputRows, *stageStats.MutableInputRows());
                 ExportAggStats(stageStat.InputBytes, *stageStats.MutableInputBytes());
@@ -1315,6 +1719,9 @@ void TQueryExecutionStats::ExportExecStats(NYql::NDqProto::TDqExecutionStats& st
                     ExportAggStats(t.EraseRows, *table.MutableEraseRows());
                     ExportAggStats(t.EraseBytes, *table.MutableEraseBytes());
                     table.SetAffectedPartitions(ExportAggStats(t.AffectedPartitions));
+                    if (TasksGraph->GetMeta().CollectAffectedRows) {
+                        table.SetAffectedRows(ExportAggStats(t.AffectedRows));
+                    }
                 }
                 for (auto& [id, i] : stageStat.Ingress) {
                     ExportAggAsyncBufferStats(i, (*stageStats.MutableIngress())[id]);
@@ -1367,13 +1774,49 @@ void TQueryExecutionStats::ExportExecStats(NYql::NDqProto::TDqExecutionStats& st
                 }
             }
 
+            if (CollectProfileStats(StatsMode)) {
+                for (auto& [nodeId, nodeStat] : NodeStats) {
+                    auto& nodeStats = *stats.AddNodes();
+                    nodeStats.SetNodeId(nodeId);
+                    nodeStats.SetTotalTasksCount(nodeStat.Task2Index.size());
+                    nodeStats.SetFinishedTasksCount(nodeStat.FinishedCount);
+                    nodeStats.SetBaseTimeMs(BaseTimeMs);
+                    nodeStat.CpuTimeUs.ExportAggStats(BaseTimeMs, *nodeStats.MutableCpuTimeUs());
+                    nodeStat.MaxMemoryUsage.ExportAggStats(*nodeStats.MutableMaxMemoryUsage());
+                    nodeStat.MemoryUsage.ExportAggStats(BaseTimeMs, *nodeStats.MutableMemoryUsageMB());
+                    nodeStat.InputBytes.ExportAggStats(BaseTimeMs, *nodeStats.MutableInputBytes());
+                    nodeStat.OutputBytes.ExportAggStats(BaseTimeMs, *nodeStats.MutableOutputBytes());
+                    nodeStat.ResultBytes.ExportAggStats(BaseTimeMs, *nodeStats.MutableResultBytes());
+                    nodeStat.IngressBytes.ExportAggStats(BaseTimeMs, *nodeStats.MutableIngressBytes());
+                    nodeStat.EgressBytes.ExportAggStats(BaseTimeMs, *nodeStats.MutableEgressBytes());
+                    nodeStat.SpillingComputeBytes.ExportAggStats(BaseTimeMs, *nodeStats.MutableSpillingComputeBytes());
+                    nodeStat.SpillingChannelBytes.ExportAggStats(BaseTimeMs, *nodeStats.MutableSpillingChannelBytes());
+                    nodeStat.SpillingComputeTimeUs.ExportAggStats(BaseTimeMs, *nodeStats.MutableSpillingComputeTimeUs());
+                    nodeStat.SpillingChannelTimeUs.ExportAggStats(BaseTimeMs, *nodeStats.MutableSpillingChannelTimeUs());
+                    for (const auto& [time, usage] : nodeStat.GlobalMemoryUsage.History) {
+                        auto& stats = *nodeStats.AddGlobalMemoryUsageMB();
+                        stats.SetTimeMs((time <= BaseTimeMs) ? 0 : (time - BaseTimeMs));
+                        stats.SetMemPhysicalUsage((usage.MemPhysicalUsage + 512_KB) / 1_MB);
+                        stats.SetMemSysAllocated((usage.MemSysAllocated + 512_KB) / 1_MB);
+                        stats.SetMemSysFragmented((usage.MemSysAllocated * usage.MemSysFragmented / 100 + 512_KB) / 1_MB);
+                        stats.SetMemArrowDefault((usage.MemArrowDefault + 512_KB) / 1_MB);
+                        stats.SetMemMkqlAllocated((usage.MemMkqlAllocated + 512_KB) / 1_MB);
+                        stats.SetMemMkqlFreeList((usage.MemMkqlFreeList + 512_KB) / 1_MB);
+                        stats.SetInputInflightBytes((usage.InputInflightBytes + 512_KB) / 1_MB);
+                        stats.SetOutputInflightBytes((usage.OutputInflightBytes + 512_KB) / 1_MB);
+                        stats.SetLocalInflightBytes((usage.LocalInflightBytes + 512_KB) / 1_MB);
+                        stats.SetMemQueryAllocated((usage.MemQueryAllocated + 512_KB) / 1_MB);
+                    }
+                }
+            }
+
             stats.SetExecuterCpuTimeUs(ExecuterCpuTime.MicroSeconds());
             stats.SetStartTimeMs(StartTs.MilliSeconds());
             stats.SetFinishTimeMs(FinishTs.MilliSeconds());
         }
             [[fallthrough]];
         case Ydb::Table::QueryStatsCollection::STATS_COLLECTION_BASIC:
-            stats.SetCpuTimeUs(StorageCpuTimeUs + ComputeCpuTimeUs.Sum);
+            stats.SetCpuTimeUs(GetCpuTimeUs());
             stats.SetDurationUs(TInstant::Now().MicroSeconds() - StartTs.MicroSeconds());
             [[fallthrough]];
         case Ydb::Table::QueryStatsCollection::STATS_COLLECTION_NONE:
@@ -1392,44 +1835,22 @@ void TQueryExecutionStats::ExportExecStats(NYql::NDqProto::TDqExecutionStats& st
         tableAggr.SetWriteBytes(t.StorageStats.WriteBytes + t.WriteBytes.Sum);
         tableAggr.SetEraseRows(t.StorageStats.EraseRows + t.EraseRows.Sum);
         tableAggr.SetEraseBytes(t.StorageStats.EraseBytes + t.EraseBytes.Sum);
+        if (TasksGraph->GetMeta().CollectAffectedRows) {
+            tableAggr.SetAffectedRows(t.StorageStats.AffectedRows.value_or(0) + t.AffectedRows.Sum);
+        }
         tableAggr.SetAffectedPartitions(t.StorageStats.AffectedPartitions +
             (t.AffectedPartitionsUniqueCount ? t.AffectedPartitionsUniqueCount : t.AffectedPartitions.Sum)
         );
     }
 
     ExtraStats.SetAffectedShards(AffectedShards.size());
+    // Executer TxId, so that query stats can be matched with LWTrace records.
+    // It is 0 for literal-only execution (such phases never reach shards).
+    // Gated by EnableTxIdInStats feature flag.
+    if (AppData()->FeatureFlags.GetEnableTxIdInStats() && TasksGraph && TasksGraph->GetMeta().TxId) {
+        ExtraStats.SetTxId(TasksGraph->GetMeta().TxId);
+    }
     stats.MutableExtra()->PackFrom(ExtraStats);
-}
-
-TTableStat& TTableStat::operator +=(const TTableStat& rhs) {
-    Rows += rhs.Rows;
-    Bytes += rhs.Bytes;
-    return *this;
-}
-
-TTableStat& TTableStat::operator -=(const TTableStat& rhs) {
-    Rows -= rhs.Rows;
-    Bytes -= rhs.Bytes;
-    return *this;
-}
-
-TProgressStatEntry& TProgressStatEntry::operator +=(const TProgressStatEntry& rhs) {
-    ComputeTime += rhs.ComputeTime;
-    ReadIOStat += rhs.ReadIOStat;
-
-    return *this;
-}
-
-TTableStat CalcSumTableReadStat(const TProgressStatEntry& entry) {
-    return entry.ReadIOStat;
-}
-
-TDuration CalcCumComputeTime(const TProgressStatEntry& entry) {
-    return entry.ComputeTime;
-}
-
-void TProgressStatEntry::Out(IOutputStream& o) const {
-    o << "ComputeTime: " << ComputeTime << " ReadRows: " << ReadIOStat.Rows << " ReadBytes: " << ReadIOStat.Bytes;
 }
 
 void TProgressStat::Set(const NDqProto::TDqComputeActorStats& stats) {
@@ -1456,8 +1877,11 @@ void TProgressStat::Update() {
     Cur = TEntry();
 }
 
-TBatchOperationExecutionStats::TBatchOperationExecutionStats(Ydb::Table::QueryStatsCollection::Mode statsMode)
-    : StatsMode(statsMode) {}
+TBatchOperationExecutionStats::TBatchOperationExecutionStats(Ydb::Table::QueryStatsCollection::Mode statsMode,
+        bool collectAffectedRows)
+    : StatsMode(statsMode)
+    , CollectAffectedRows(collectAffectedRows)
+{}
 
 void TBatchOperationExecutionStats::TakeExecStats(NYql::NDqProto::TDqExecutionStats&& stats) {
     for (const auto& tableStat : stats.GetTables()) {
@@ -1468,6 +1892,9 @@ void TBatchOperationExecutionStats::TakeExecStats(NYql::NDqProto::TDqExecutionSt
         tableStats.WriteBytes += tableStat.GetWriteBytes();
         tableStats.EraseRows += tableStat.GetEraseRows();
         tableStats.EraseBytes += tableStat.GetEraseBytes();
+        if (tableStat.HasAffectedRows()) {
+            tableStats.AffectedRows = tableStats.AffectedRows.value_or(0) + tableStat.GetAffectedRows();
+        }
     }
 
     CpuTimeUs += stats.GetCpuTimeUs();
@@ -1503,6 +1930,9 @@ void TBatchOperationExecutionStats::ExportExecStats(NYql::NDqProto::TDqExecution
         tableAggr.SetWriteBytes(tableStats.WriteBytes);
         tableAggr.SetEraseRows(tableStats.EraseRows);
         tableAggr.SetEraseBytes(tableStats.EraseBytes);
+        if (CollectAffectedRows) {
+            tableAggr.SetAffectedRows(tableStats.AffectedRows.value_or(0));
+        }
 
         // TODO: it is not correct for indexImplTables
         tableAggr.SetAffectedPartitions(AffectedPartitions.size());

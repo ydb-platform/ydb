@@ -23,6 +23,7 @@ private:
     std::optional<ui32> ColumnBlobBytes;
     std::optional<ui32> IndexRawBytes;
     std::optional<ui32> IndexBlobBytes;
+    std::optional<ui32> BsIndexBlobBytes;
     std::optional<ui32> NumSlices;
 
     std::optional<ui32> DeletionsCount;
@@ -37,18 +38,18 @@ public:
     TPortionMetaConstructor(const TPortionMeta& meta);
 
     const NArrow::TFirstLastSpecialKeys& GetFirstAndLastPK() const {
-        AFL_VERIFY(FirstAndLastPK);
+        YDB_LOG_VERIFY(FirstAndLastPK);
         return *FirstAndLastPK;
     }
 
     ui64 GetTotalBlobBytes() const {
-        AFL_VERIFY(ColumnBlobBytes);
-        AFL_VERIFY(IndexBlobBytes);
+        YDB_LOG_VERIFY(ColumnBlobBytes);
+        YDB_LOG_VERIFY(IndexBlobBytes);
         return *ColumnBlobBytes + *IndexBlobBytes;
     }
 
     ui32 GetSlices() const {
-        AFL_VERIFY(NumSlices);
+        YDB_LOG_VERIFY(NumSlices);
         return *NumSlices;
     }
 
@@ -57,6 +58,7 @@ public:
     }
 
     void SetTierName(const TString& tierName);
+
     void ResetTierName(const TString& tierName) {
         TierName.reset();
         SetTierName(tierName);

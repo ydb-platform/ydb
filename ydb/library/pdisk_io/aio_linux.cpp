@@ -1,4 +1,5 @@
 #include "aio.h"
+#include "aio_completion.h"
 #include "buffers.h"
 
 //#include <ydb/core/blobstorage/base/wilson_events.h>
@@ -14,7 +15,7 @@
 #undef RWF_APPEND
 
 #if !defined(_musl_)
-#include <liburing.h>
+#include "liburing_compat.h"
 #endif
 #include <libaio.h>
 #if !defined(_musl_)
@@ -159,7 +160,7 @@ public:
         int ret = io_destroy(IoContext);
         if (ret < 0) {
             switch (-ret) {
-                case EFAULT: 
+                case EFAULT:
                     result = EIoResult::BadAddress;
                     break;
                 case EINVAL:
@@ -168,7 +169,7 @@ public:
                 case ENOSYS:
                     result = EIoResult::FunctionNotImplemented;
                     break;
-                default: 
+                default:
                     Y_FAIL_S(PDiskInfo << " unexpected error in io_destroy, error# " << -ret << " strerror# " << strerror(-ret));
             }
         }
@@ -206,7 +207,8 @@ public:
 
             events[i].Operation = op;
 
-            events[i].Result = RetErrnoToContextError(ioEvents[i].res, "ioEvents[].res");
+            events[i].Result = RetErrnoToContextError(
+                NDetail::CheckIoCompletion(ioEvents[i].res, op->GetSize()), "ioEvents[].res");
 
             events[i].Operation->ExecCallback(&events[i]);
 
@@ -252,7 +254,7 @@ public:
         io_prep_pwrite(cb, static_cast<FHANDLE>(*File), const_cast<void*>(source), size, offset);
     }
 
-    void PreparePTrim(IAsyncIoOperation *op, size_t size, size_t offset) override {
+    void PreparePTrim(IAsyncIoOperation *op, ui64 size, ui64 offset) override {
         PreparePWrite(op, nullptr, size, offset);
         static_cast<TAsyncIoOperation*>(op)->IsTrim = true;
     }
@@ -297,7 +299,12 @@ public:
     int LockFile() {
         int ret = -1;
         errno = EWOULDBLOCK;
-        int retry = 2;
+        int retry = 5;
+
+        // Note, that previous process incarnation might still hold the
+        // lock to finish its I/O (especially when we use io_uring without SQPOLL).
+        // Even after waitpid() has returned for that process, lock is still held
+        // until all I/O is either cancelled or finished
         while (ret == -1 && errno == EWOULDBLOCK && retry > 0) {
             errno = 0;
             ret = File->Flock(LOCK_EX | LOCK_NB);
@@ -529,7 +536,8 @@ public:
         for (auto i = 0u; i < numEvents; ++i) {
             auto *op = reinterpret_cast<TAsyncIoOperationLiburing*>(io_uring_cqe_get_data(&cqes[i]));
             events[i].Operation = op;
-            events[i].Result = RetErrnoToContextError(cqes[i].res, "cqes[]->res");
+            events[i].Result = RetErrnoToContextError(
+                NDetail::CheckIoCompletion(cqes[i].res, op->GetSize()), "cqes[]->res");
             events[i].Operation->ExecCallback(&events[i]);
         }
 
@@ -583,7 +591,7 @@ public:
         tOp->DataOffset = offset;
     }
 
-    void PreparePTrim(IAsyncIoOperation *op, size_t size, size_t offset) override {
+    void PreparePTrim(IAsyncIoOperation *op, ui64 size, ui64 offset) override {
         PreparePWrite(op, nullptr, size, offset);
         static_cast<TAsyncIoOperationLiburing*>(op)->IsTrim = true;
     }

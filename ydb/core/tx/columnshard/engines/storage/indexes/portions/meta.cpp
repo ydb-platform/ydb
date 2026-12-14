@@ -2,24 +2,39 @@
 
 #include <ydb/core/formats/arrow/size_calcer.h>
 #include <ydb/core/tx/columnshard/engines/scheme/index_info.h>
+#include <ydb/core/tx/columnshard/engines/scheme/versions/abstract_scheme.h>
 #include <ydb/core/tx/columnshard/engines/storage/chunks/data.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
 namespace NKikimr::NOlap::NIndexes {
 
 TConclusion<std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>>> TIndexByColumns::DoBuildIndexOptional(
     const THashMap<ui32, std::vector<std::shared_ptr<IPortionDataChunk>>>& data, const ui32 recordsCount, const TIndexInfo& indexInfo) const {
-    AFL_VERIFY(Serializer);
-    AFL_VERIFY(data.size());
+    YDB_LOG_VERIFY(Serializer);
+    YDB_LOG_VERIFY(data.size());
     std::vector<TChunkedColumnReader> columnReaders;
     for (auto&& i : ColumnIds) {
         auto it = data.find(i);
         if (it == data.end()) {
-            AFL_WARN(NKikimrServices::TX_COLUMNSHARD)("event", "index_data_absent")("column_id", i)("index_name", GetIndexName())(
-                "index_id", GetIndexId());
-            // Possible situation during a merge operation when a column is added to the table in the new schema
-            // indexData can't be empty in this case, because merger saves it, so set it to 0 (skip all values)
-            TString indexData(1, '\0');
-            return std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>>({ std::make_shared<NChunks::TPortionIndexChunk>(TChunkAddress(GetIndexId(), 0), recordsCount, indexData.size(), indexData) });
+            YDB_LOG_WARN("",
+                {"event", "index_data_absent"},
+                {"columnId", i},
+                {"indexName", GetIndexName()},
+                {"indexId", GetIndexId()});
+            // The column was added to the table after these rows were written (compaction of old portions).
+            const auto fill = indexInfo.GetColumnExternalDefaultValueVerified(i);
+            if (fill) {
+                auto constChunks = ISnapshotSchema::BuildAbsentColumnPortionChunks(indexInfo, i, fill, recordsCount);
+                if (constChunks.IsFail()) {
+                    return TConclusionStatus::Fail(constChunks.GetErrorMessage());
+                }
+                columnReaders.emplace_back(constChunks.DetachResult(), indexInfo.GetColumnLoaderVerified(i));
+                continue;
+            }
+            const TString indexData = DoBuildAbsentColumnIndexData(i, indexInfo);
+            return std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>>(
+                { std::make_shared<NChunks::TPortionIndexChunk>(TChunkAddress(GetIndexId(), 0), recordsCount, indexData.size(), indexData) });
         }
         columnReaders.emplace_back(it->second, indexInfo.GetColumnLoaderVerified(i));
     }

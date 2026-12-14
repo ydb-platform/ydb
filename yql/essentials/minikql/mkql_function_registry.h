@@ -2,12 +2,14 @@
 
 #include "mkql_function_metadata.h"
 
+#include <yql/essentials/minikql/runtime_settings/runtime_settings.h>
 #include <yql/essentials/public/langver/yql_langver.h>
 #include <yql/essentials/public/udf/udf_counter.h>
 #include <yql/essentials/public/udf/udf_registrator.h>
 #include <yql/essentials/public/udf/udf_type_builder.h>
 
 #include <util/generic/ptr.h>
+#include <util/generic/array_ref.h>
 #include <util/generic/vector.h>
 #include <util/generic/maybe.h>
 #include <util/generic/hash.h>
@@ -30,18 +32,15 @@
 //////////////////////////////////////////////////////////////////////////////
 class IOutputStream;
 
-namespace NKikimr {
-namespace NMiniKQL {
+namespace NKikimr::NMiniKQL {
 class IMutableFunctionRegistry;
 class TTypeEnvironment;
 struct TFunctionTypeInfo;
 class TStatus;
 class TType;
-} // namespace NMiniKQL
-} // namespace NKikimr
+} // namespace NKikimr::NMiniKQL
 
-namespace NKikimr {
-namespace NMiniKQL {
+namespace NKikimr::NMiniKQL {
 
 using TUdfModuleRemappings = THashMap<TString, TString>; // old => new
 using TUdfModulePathsMap = THashMap<TString, TString>;   // module name => udf path
@@ -51,7 +50,7 @@ using TUdfModulePathsMap = THashMap<TString, TString>;   // module name => udf p
 //////////////////////////////////////////////////////////////////////////////
 class IFunctionRegistry: public TThrRefBase {
 public:
-    typedef TIntrusivePtr<IFunctionRegistry> TPtr;
+    using TPtr = TIntrusivePtr<IFunctionRegistry>;
 
     ~IFunctionRegistry() override = default;
 
@@ -61,6 +60,7 @@ public:
 
     virtual TStatus FindFunctionTypeInfo(
         NYql::TLangVersion langver,
+        const NYql::TRuntimeSettings& runtimeSettings,
         const TTypeEnvironment& env,
         NUdf::ITypeInfoHelper::TPtr typeInfoHelper,
         NUdf::ICountersProvider* countersProvider,
@@ -85,15 +85,18 @@ public:
 
     virtual TIntrusivePtr<IMutableFunctionRegistry> Clone() const = 0;
 
+    virtual TVector<NUdf::TUnwindFrameCallback> GetUnwindFrameCallbacks() const {
+        return {};
+    }
+
     struct TFunctionProperties {
         bool IsTypeAwareness = false;
+        TMaybe<TString> PolyArgs;
     };
 
-    typedef std::map<TString, TFunctionProperties> TFunctionsMap;
+    using TFunctionsMap = std::map<TString, TFunctionProperties>;
 
     virtual TFunctionsMap GetModuleFunctions(const TStringBuf& moduleName) const = 0;
-
-    virtual bool SupportsSizedAllocators() const = 0;
 };
 
 //////////////////////////////////////////////////////////////////////////////
@@ -140,7 +143,8 @@ bool SplitModuleAndFuncName(
 TString FullName(const TStringBuf& module, const TStringBuf& func);
 
 inline TStringBuf ModuleName(const TStringBuf& name) {
-    TStringBuf moduleName, _;
+    TStringBuf moduleName;
+    TStringBuf _;
     if (SplitModuleAndFuncName(name, moduleName, _)) {
         return moduleName;
     }
@@ -149,7 +153,13 @@ inline TStringBuf ModuleName(const TStringBuf& name) {
 
 const TStringBuf StaticModulePrefix(TStringBuf("<static>::"));
 
-void FillStaticModules(IMutableFunctionRegistry& registry);
+using TStaticUdfLibrariesGetter = const NYql::NUdf::TYqlUdfStaticLibrary* const* (*)(size_t* count);
 
-} // namespace NMiniKQL
-} // namespace NKikimr
+// Register before starting runtime workers. The callback and descriptors must
+// outlive the runtime; repeated registration must use the same callback.
+void SetStaticUdfLibrariesGetter(TStaticUdfLibrariesGetter getter);
+
+void FillStaticModules(IMutableFunctionRegistry& registry, bool skipLoaded = false);
+void FillStaticModules(IMutableFunctionRegistry& registry, TArrayRef<const NYql::NUdf::TYqlUdfStaticLibrary* const> libraries, bool skipLoaded = false);
+
+} // namespace NKikimr::NMiniKQL

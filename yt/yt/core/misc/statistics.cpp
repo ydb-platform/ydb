@@ -1,13 +1,20 @@
 #include "statistics.h"
 
+#include <yt/yt/core/phoenix/type_def.h>
+
 #include "statistic_path.h"
 
 #include <yt/yt/core/ypath/token.h>
 #include <yt/yt/core/ypath/tokenizer.h>
 
+#include <yt/yt/core/yson/parser.h>
+#include <yt/yt/core/yson/writer.h>
+
 #include <yt/yt/core/ytree/fluent.h>
 #include <yt/yt/core/ytree/helpers.h>
 #include <yt/yt/core/ytree/serialize.h>
+
+#include <library/cpp/yt/string/stream.h>
 
 namespace NYT {
 
@@ -58,16 +65,16 @@ void TSummary::Reset()
     Last_ = std::nullopt;
 }
 
-void TSummary::Persist(const TStreamPersistenceContext& context)
+void TSummary::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Persist;
-
-    Persist(context, Sum_);
-    Persist(context, Count_);
-    Persist(context, Min_);
-    Persist(context, Max_);
-    Persist(context, Last_);
+    PHOENIX_REGISTER_FIELD(1, Sum_);
+    PHOENIX_REGISTER_FIELD(2, Count_);
+    PHOENIX_REGISTER_FIELD(3, Min_);
+    PHOENIX_REGISTER_FIELD(4, Max_);
+    PHOENIX_REGISTER_FIELD(5, Last_);
 }
+
+PHOENIX_DEFINE_TYPE(TSummary);
 
 void Serialize(const TSummary& summary, IYsonConsumer* consumer)
 {
@@ -139,7 +146,7 @@ void TStatistics::ProcessNodeWithCallback(const TStatisticPath& path, const NYTr
 
         case ENodeType::Map:
             for (const auto& [key, child] : sample->AsMap()->GetChildren()) {
-                callback(path / TStatisticPathLiteral(TString(key)), child);
+                callback(path / TStatisticPathLiteral(std::string(key)), child);
             }
             break;
 
@@ -147,7 +154,7 @@ void TStatistics::ProcessNodeWithCallback(const TStatisticPath& path, const NYTr
             THROW_ERROR_EXCEPTION(
                 "Invalid statistics type: expected map or integral type but found sample of type %Qlv",
                 sample->GetType())
-                << TErrorAttribute("sample", sample);
+                .With("sample", sample);
     }
 }
 
@@ -170,7 +177,7 @@ TStatistics::TSummaryRange TStatistics::GetRangeByPrefix(const TStatisticPath& p
     // lower_bound is equivalent to upper_bound in this case, but upper_bound is semantically better.
     auto begin = Data().upper_bound(prefix);
     // This will effectively return an iterator to the first path not starting with "`prefix`/".
-    auto end = Data().lower_bound(ParseStatisticPath(prefix.Path() + TString(TChar(Delimiter + 1))).ValueOrThrow());
+    auto end = Data().lower_bound(ParseStatisticPath(prefix.Path() + std::string(1, TChar(Delimiter + 1))).ValueOrThrow());
     return TSummaryRange(begin, end);
 }
 
@@ -180,12 +187,13 @@ void TStatistics::RemoveRangeByPrefix(const TStatisticPath& prefixPath)
     Data_.erase(range.begin(), range.end());
 }
 
-void TStatistics::Persist(const TStreamPersistenceContext& context)
+// NB: Timestamp_ is not registered; it is only used by the YSON representation.
+void TStatistics::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Persist;
-
-    Persist(context, Data_);
+    PHOENIX_REGISTER_FIELD(1, Data_);
 }
+
+PHOENIX_DEFINE_TYPE(TStatistics);
 
 void Serialize(const TStatistics& statistics, IYsonConsumer* consumer)
 {
@@ -201,9 +209,61 @@ void Serialize(const TStatistics& statistics, IYsonConsumer* consumer)
     SerializeStatisticPathsMap<TSummary>(
         statistics.Data(),
         consumer,
-        [] (const TSummary& summary, IYsonConsumer* consumer) {
+        [] (const TStatisticPath&, const TSummary& summary, IYsonConsumer* consumer) {
             Serialize(summary, consumer);
         });
+}
+
+namespace {
+
+////////////////////////////////////////////////////////////////////////////////
+
+bool IsSummaryFieldName(TStringBuf name)
+{
+    return name == "sum" || name == "count" || name == "min" || name == "max" || name == "last";
+}
+
+bool CanSerializeAsScalar(const TStatisticPath& path, const TSummary& summary)
+{
+    if (IsSummaryFieldName(path.Back())) {
+        return false;
+    }
+
+    auto last = summary.GetLast();
+    return summary.GetCount() == 1 &&
+        last &&
+        summary.GetSum() == summary.GetMin() &&
+        summary.GetSum() == summary.GetMax() &&
+        summary.GetSum() == *last;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace
+
+TYsonString SerializeCompactStatistics(const TStatistics& statistics)
+{
+    std::string data;
+    TStdStringOutput output(data);
+    TBufferedYsonWriter writer(&output);
+    if (auto timestamp = statistics.GetTimestamp()) {
+        writer.OnBeginAttributes();
+        writer.OnKeyedItem("timestamp");
+        NYTree::Serialize(*timestamp, &writer);
+        writer.OnEndAttributes();
+    }
+    SerializeStatisticPathsMap<TSummary>(
+        statistics.Data(),
+        &writer,
+        [] (const TStatisticPath& path, const TSummary& summary, IYsonConsumer* consumer) {
+            if (CanSerializeAsScalar(path, summary)) {
+                consumer->OnInt64Scalar(summary.GetSum());
+            } else {
+                Serialize(summary, consumer);
+            }
+        });
+    writer.Flush();
+    return TYsonString(std::move(data));
 }
 
 // Helper function for GetNumericValue.
@@ -217,7 +277,7 @@ i64 GetNumericValue(const TStatistics& statistics, const TStatisticPath& path)
     auto value = FindNumericValue(statistics, path);
     if (!value) {
         THROW_ERROR_EXCEPTION("Statistics is not present")
-            << TErrorAttribute("requested_path", path);
+            .With("requested_path", path);
     } else {
         return *value;
     }
@@ -236,8 +296,8 @@ std::optional<TSummary> FindSummary(const TStatistics& statistics, const TStatis
     if (iterator != data.end() && iterator->first != path &&
         iterator->first.StartsWith(path))
     {
-        THROW_ERROR_EXCEPTION("Invalid statistics type: cannot get summary since it is a map") <<
-            TErrorAttribute("requested_path", path);
+        THROW_ERROR_EXCEPTION("Invalid statistics type: cannot get summary since it is a map")
+            .With("requested_path", path);
     } else if (iterator == data.end() || iterator->first != path) {
         return std::nullopt;
     } else {
@@ -253,6 +313,10 @@ class TStatisticsBuildingConsumer
     , public IBuildingYsonConsumer<TStatistics>
 {
 public:
+    explicit TStatisticsBuildingConsumer(bool allowSingletons = false)
+        : AllowSingletons_(allowSingletons)
+    { }
+
     void OnStringScalar(TStringBuf value) override
     {
         if (!AtAttributes_) {
@@ -265,6 +329,15 @@ public:
     {
         if (AtAttributes_) {
             THROW_ERROR_EXCEPTION("Timestamp should have string type");
+        }
+        if (AllowSingletons_ && !IsSummaryFieldName(LastKey_)) {
+            auto path = CurrentPath_ / TStatisticPathLiteral(LastKey_);
+            TSummary summary(value, /*count*/ 1, value, value, value);
+            auto [it, inserted] = CheckedEmplaceStatistic(Statistics_.Data_, path, summary);
+            if (!inserted) {
+                it->second = summary;
+            }
+            return;
         }
         bool isFieldKnown = true;
         AtSummaryMap_ = true;
@@ -364,7 +437,10 @@ public:
             if (!LastFound_) {
                 CurrentSummary_.Last_ = std::nullopt;
             }
-            Statistics_.Data_[CurrentPath_] = CurrentSummary_;
+            auto [it, inserted] = CheckedEmplaceStatistic(Statistics_.Data_, CurrentPath_, CurrentSummary_);
+            if (!inserted) {
+                it->second = CurrentSummary_;
+            }
             FilledSummaryFields_ = 0;
             LastFound_ = false;
             AtSummaryMap_ = false;
@@ -391,12 +467,14 @@ public:
         AtAttributes_ = false;
     }
 
-    TStatistics Finish() override
+    TStatistics Finish() && override
     {
-        return Statistics_;
+        return std::move(Statistics_);
     }
 
 private:
+    const bool AllowSingletons_;
+
     TStatistics Statistics_;
 
     TStatisticPath CurrentPath_;
@@ -405,7 +483,7 @@ private:
     i64 FilledSummaryFields_ = 0;
     bool LastFound_ = false;
 
-    TString LastKey_;
+    std::string LastKey_;
 
     bool FirstMapOpen_ = false;
     bool AtSummaryMap_ = false;
@@ -416,6 +494,14 @@ void CreateBuildingYsonConsumer(std::unique_ptr<IBuildingYsonConsumer<TStatistic
 {
     YT_VERIFY(ysonType == EYsonType::Node);
     *buildingConsumer = std::make_unique<TStatisticsBuildingConsumer>();
+}
+
+TStatistics ParseCompactStatistics(TYsonStringBuf yson)
+{
+    YT_VERIFY(yson.GetType() == EYsonType::Node);
+    TStatisticsBuildingConsumer consumer(/*allowSingletons*/ true);
+    ParseYsonStringBuffer(yson.AsStringBuf(), yson.GetType(), &consumer);
+    return std::move(consumer).Finish();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

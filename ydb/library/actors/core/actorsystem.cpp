@@ -1,4 +1,6 @@
 #include "defs.h"
+#include "subsystems/allocation_cache.h"
+#include <ydb/library/actors/core/subsystems/async_frame_cache.h>
 #include "debug.h"
 #include "activity_guard.h"
 #include "actorsystem.h"
@@ -13,10 +15,13 @@
 #include "log.h"
 #include "probes.h"
 #include "ask.h"
+#include "subsystems/stats.h"
 #include "thread_context.h"
 #include <ydb/library/actors/util/affinity.h>
 #include <ydb/library/actors/util/datetime.h>
+#include <ydb/library/actors/interconnect/events_local.h>
 #include <util/generic/hash.h>
+#include <util/system/backtrace.h>
 #include <util/system/rwlock.h>
 #include <util/random/random.h>
 #include <ydb/library/actors/interconnect/rdma/mem_pool.h>
@@ -24,7 +29,60 @@
 
 namespace NActors {
 
+
+    namespace {
+        template<class TCallback>
+        void ForEachSubSystem(
+                TSubSystems& subsystems,
+                const std::vector<size_t>& order,
+                TCallback&& callback) {
+            for (const size_t index : order) {
+                callback(*subsystems[index]);
+            }
+        }
+
+        template<class TCallback>
+        void ForEachSubSystemReverse(
+                TSubSystems& subsystems,
+                const std::vector<size_t>& order,
+                TCallback&& callback) {
+            for (auto it = order.rbegin(); it != order.rend(); ++it) {
+                callback(*subsystems[*it]);
+            }
+        }
+    }
+
     LWTRACE_USING(ACTORLIB_PROVIDER);
+
+    namespace {
+        ui32 ExtractCurrentSenderActivityIndex() {
+            if (!TlsActivationContext) {
+                return Max<ui32>();
+            }
+
+            const TActorContext& ctx = TActivationContext::AsActorContext();
+            if (IActor* actor = ctx.Mailbox.FindActor(ctx.SelfID.LocalId())) {
+                return actor->GetActivityType().GetIndex();
+            }
+            if (IActor* actor = ctx.Mailbox.FindAlias(ctx.SelfID.LocalId())) {
+                return actor->GetActivityType().GetIndex();
+            }
+            return Max<ui32>();
+        }
+
+        TString ExtractForwardedEventTypeName(const IEventHandle& ev) {
+            if (ev.HasEvent()) {
+                return ev.GetTypeName();
+            }
+            return Sprintf("0x%08" PRIx32, ev.Type);
+        }
+
+        TString ExtractCurrentStackTrace() {
+            TBackTrace backTrace;
+            backTrace.Capture();
+            return backTrace.PrintToString();
+        }
+    } // namespace
 
     TActorSetupCmd::TActorSetupCmd()
         : MailboxType(TMailboxType::HTSwap)
@@ -121,6 +179,19 @@ namespace NActors {
         , LoggerSettings0(loggerSettings)
     {
         ServiceMap.Reset(new TServiceMap());
+        SubSystems = std::move(SystemSetup->SubSystems);
+        if (!GetSubSystem<TAllocationCacheSubSystem>()) {
+            RegisterSubSystem(std::unique_ptr<TAllocationCacheSubSystem>(new TAllocationCacheSubSystem));
+        }
+        if (!GetSubSystem<TAsyncFrameCache>()) {
+            RegisterSubSystem(std::make_unique<TAsyncFrameCache>());
+        }
+        if (!GetSubSystem<TActorSystemStatsSubSystem>()) {
+            RegisterSubSystem(MakeActorSystemStatsSubSystem(CpuManager.Get()));
+        }
+        for (auto& callback : SystemSetup->OnActorSystemCreated) {
+            callback(this);
+        }
     }
 
     TActorSystem::~TActorSystem() {
@@ -230,6 +301,32 @@ namespace NActors {
         if (Y_UNLIKELY(!ev))
             return false;
 
+        if (Y_UNLIKELY(ev->Flags & IEventHandle::FlagSystemMessage)) {
+            switch (ev->Type) {
+                case TEvents::TSystem::CheckActorLiveness: {
+                    const TActorId recipient = ev->GetRecipientRewrite();
+                    const ui32 recipientNodeId = recipient.NodeId();
+                    if (recipientNodeId != NodeId && recipientNodeId != 0) {
+                        // TODO: Support distributed actor liveness checks
+                        // through interconnect. Liveness events are local-only
+                        // for now.
+                        return Send(std::make_unique<IEventHandle>(
+                            TEvents::TSystem::ActorLivenessUnsure,
+                            0,
+                            ev->Sender,
+                            recipient,
+                            nullptr,
+                            ev->Cookie,
+                            nullptr,
+                            std::move(ev->TraceId)));
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+
         TInternalActorTypeGuard<EInternalActorSystemActivity::ACTOR_SYSTEM_SEND, false> activityGuard;
 #ifdef USE_ACTOR_CALLSTACK
         ev->Callstack.TraceIfEmpty();
@@ -250,7 +347,32 @@ namespace NActors {
             Y_ENSURE(ev->Recipient == recipient,
                 "Event rewrite from " << ev->Recipient << " to " << recipient << " would be lost via interconnect");
             recipient = InterconnectProxy(recpNodeId);
-            ev->Rewrite(TEvInterconnect::EvForward, recipient);
+            if (ev->Flags & IEventHandle::FlagSubscribeOnSession) {
+                const TActorId originalRecipient = ev->Recipient;
+                const TActorId sender = ev->Sender;
+                const ui64 cookie = ev->Cookie;
+                const ui32 flags = ev->Flags & ~IEventHandle::FlagSubscribeOnSession;
+                const TActorId forwardOnNondeliveryRecipient = ev->GetForwardOnNondeliveryRecipient();
+                const TActorId* forwardOnNondelivery = forwardOnNondeliveryRecipient
+                    ? &forwardOnNondeliveryRecipient
+                    : nullptr;
+                auto traceId = ev->TraceId.Clone();
+                const ui32 activityIndex = ExtractCurrentSenderActivityIndex();
+                const bool collectTrace = SystemSetup->InterconnectCollectSubscriptionStackTrace;
+                const TString eventTypeName = collectTrace
+                    ? ExtractForwardedEventTypeName(*ev)
+                    : TString();
+                const TString stackTrace = collectTrace
+                    ? ExtractCurrentStackTrace()
+                    : TString();
+                auto wrapped = std::make_unique<IEventHandle>(originalRecipient, sender,
+                    new TEvForwardSubscribeSession(ev.release(), activityIndex, eventTypeName, stackTrace),
+                    flags, cookie, forwardOnNondelivery, std::move(traceId));
+                wrapped->Rewrite(TEvForwardSubscribeSession::EventType, recipient);
+                ev = std::move(wrapped);
+            } else {
+                ev->Rewrite(TEvInterconnect::EvForward, recipient);
+            }
         }
         if (recipient.IsService()) {
             TActorId target = ServiceMap->LookupLocal(recipient);
@@ -360,9 +482,10 @@ namespace NActors {
     }
 
     TActorId TActorSystem::InterconnectProxy(ui32 destinationNode) const {
-        if (destinationNode < InterconnectCount)
+        // Sparse startup tables may have no proxy for a node added later.
+        if (destinationNode < InterconnectCount && Interconnect[destinationNode])
             return Interconnect[destinationNode];
-        else if (destinationNode != NodeId)
+        else if (destinationNode && destinationNode != NodeId)
             return MakeInterconnectProxyId(destinationNode);
         else
             return TActorId();
@@ -396,22 +519,18 @@ namespace NActors {
         return ServiceMap->RegisterLocalService(serviceId, actorId);
     }
 
-    void TActorSystem::GetPoolStats(ui32 poolId, TExecutorPoolStats& poolStats, TVector<TExecutorThreadStats>& statsCopy) const {
-        CpuManager->GetPoolStats(poolId, poolStats, statsCopy);
-    }
-
-    void TActorSystem::GetPoolStats(ui32 poolId, TExecutorPoolStats& poolStats, TVector<TExecutorThreadStats>& statsCopy, TVector<TExecutorThreadStats>& sharedStatsCopy) const {
-        CpuManager->GetPoolStats(poolId, poolStats, statsCopy, sharedStatsCopy);
-    }
-
-    THarmonizerStats TActorSystem::GetHarmonizerStats() const {
-        return CpuManager->GetHarmonizerStats();
-
-    }
-
     void TActorSystem::Start() {
         ACTORLIB_DEBUG(EDebugLevel::ActorSystem, "TActorSystem::Start");
         Y_ABORT_UNLESS(!StartExecuted.exchange(true));
+
+        auto subSystemOrder = ResolveSubSystemDependencies(SubSystems);
+        Y_ABORT_UNLESS(subSystemOrder.has_value(),
+            "cyclic actor subsystem dependency detected");
+        SubSystemOrder = std::move(*subSystemOrder);
+
+        ForEachSubSystem(SubSystems, SubSystemOrder, [this](ISubSystem& subsystem) {
+            subsystem.OnBeforeStart(*this);
+        });
 
         ScheduleQueue.Reset(new NSchedulerQueue::TQueueType());
         TVector<NSchedulerQueue::TReader*> scheduleReaders;
@@ -448,9 +567,14 @@ namespace NActors {
         }
 
         Scheduler->PrepareStart();
+        ExecutorThreadsPrepared = true;
         CpuManager->Start();
         Send(MakeSchedulerActorId(), new TEvSchedulerInitialize(scheduleReaders, &CurrentTimestamp, &CurrentMonotonic));
         Scheduler->Start();
+
+        ForEachSubSystem(SubSystems, SubSystemOrder, [this](ISubSystem& subsystem) {
+            subsystem.OnAfterStart(*this);
+        });
         ACTORLIB_DEBUG(EDebugLevel::ActorSystem, "TActorSystem::Start: started");
     }
 
@@ -461,6 +585,10 @@ namespace NActors {
             return;
         }
 
+        ForEachSubSystemReverse(SubSystems, SubSystemOrder, [this](ISubSystem& subsystem) {
+            subsystem.OnBeforeStop(*this);
+        });
+
         for (auto&& fn : std::exchange(DeferredPreStop, {})) {
             fn();
         }
@@ -469,6 +597,10 @@ namespace NActors {
         CpuManager->PrepareStop();
         Scheduler->Stop();
         CpuManager->Shutdown();
+
+        ForEachSubSystemReverse(SubSystems, SubSystemOrder, [this](ISubSystem& subsystem) {
+            subsystem.OnAfterStop(*this);
+        });
         ACTORLIB_DEBUG(EDebugLevel::ActorSystem, "TActorSystem::Stop: stopped");
     }
 
@@ -484,12 +616,35 @@ namespace NActors {
         ACTORLIB_DEBUG(EDebugLevel::ActorSystem, "TActorSystem::Cleanup: cleaned up");
     }
 
-    void TActorSystem::GetExecutorPoolState(i16 poolId, TExecutorPoolState &state) const {
-        CpuManager->GetExecutorPoolState(poolId, state);
+    float TActorSystem::GetPoolMaxThreadsCount(ui32 poolId) const {
+        return CpuManager->GetExecutorPool(poolId)->GetMaxThreadCount();
     }
 
-    void TActorSystem::GetExecutorPoolStates(std::vector<TExecutorPoolState> &states) const {
-        CpuManager->GetExecutorPoolStates(states);
+    std::optional<TCpuMask> TActorSystem::GetExecutorPoolAffinity(ui32 poolId) const {
+        return CpuManager->GetExecutorPoolAffinity(poolId);
+    }
+
+    TVector<IExecutorPool*> TActorSystem::GetBasicExecutorPools() const {
+        return CpuManager->GetBasicExecutorPools();
+    }
+
+    void TActorSystem::PrepareExecutorThread(TThreadContext* context) {
+        Y_ABORT_UNLESS(!ExecutorThreadsPrepared, "executor contexts must be prepared before threads start");
+        ForEachSubSystem(SubSystems, SubSystemOrder, [context](ISubSystem& subsystem) {
+            subsystem.OnExecutorThreadPrepare(context);
+        });
+    }
+
+    void TActorSystem::InitializeExecutorThread(TThreadContext* context) {
+        ForEachSubSystem(SubSystems, SubSystemOrder, [context](ISubSystem& subsystem) {
+            subsystem.OnExecutorThreadStart(context);
+        });
+    }
+
+    void TActorSystem::CleanupExecutorThread(TThreadContext* context) {
+        ForEachSubSystemReverse(SubSystems, SubSystemOrder, [context](ISubSystem& subsystem) {
+            subsystem.OnExecutorThreadStop(context);
+        });
     }
 
 }

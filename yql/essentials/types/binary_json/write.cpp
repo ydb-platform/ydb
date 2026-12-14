@@ -1,19 +1,14 @@
 #include "write.h"
+#include "write_internal.h"
 
-#include <contrib/libs/simdjson/include/simdjson/dom/array-inl.h>
-#include <contrib/libs/simdjson/include/simdjson/dom/document-inl.h>
-#include <contrib/libs/simdjson/include/simdjson/dom/element-inl.h>
-#include <contrib/libs/simdjson/include/simdjson/dom/object-inl.h>
-#include <contrib/libs/simdjson/include/simdjson/dom/parser-inl.h>
-#include <contrib/libs/simdjson/include/simdjson/ondemand.h>
-#include <library/cpp/containers/absl_flat_hash/flat_hash_map.h>
+#include <contrib/libs/simdjson/include/simdjson.h>
+#include <library/cpp/containers/absl/flat_hash_map.h>
 #include <library/cpp/json/json_reader.h>
 #include <util/generic/algorithm.h>
 #include <util/generic/map.h>
 #include <util/generic/set.h>
 #include <util/generic/stack.h>
 #include <util/generic/vector.h>
-#include <yql/essentials/minikql/dom/node.h>
 #include <yql/essentials/utils/parse_double.h>
 
 #include <cmath>
@@ -40,7 +35,6 @@ namespace NKikimr::NBinaryJson {
  */
 
 using namespace NJson;
-using namespace NYql::NDom;
 
 namespace {
 
@@ -498,60 +492,6 @@ private:
     bool AllowInf_;
 };
 
-void DomToJsonIndex(const NUdf::TUnboxedValue& value, TBinaryJsonCallbacks& callbacks) {
-    switch (GetNodeType(value)) {
-        case ENodeType::String:
-            callbacks.OnString(value.AsStringRef());
-            break;
-        case ENodeType::Bool:
-            callbacks.OnBoolean(value.Get<bool>());
-            break;
-        case ENodeType::Int64:
-            callbacks.OnInteger(value.Get<i64>());
-            break;
-        case ENodeType::Uint64:
-            callbacks.OnUInteger(value.Get<ui64>());
-            break;
-        case ENodeType::Double:
-            callbacks.OnDouble(value.Get<double>());
-            break;
-        case ENodeType::Entity:
-            callbacks.OnNull();
-            break;
-        case ENodeType::List: {
-            callbacks.OnOpenArray();
-
-            if (value.IsBoxed()) {
-                const auto it = value.GetListIterator();
-                TUnboxedValue current;
-                while (it.Next(current)) {
-                    DomToJsonIndex(current, callbacks);
-                }
-            }
-
-            callbacks.OnCloseArray();
-            break;
-        }
-        case ENodeType::Dict:
-        case ENodeType::Attr: {
-            callbacks.OnOpenMap();
-
-            if (value.IsBoxed()) {
-                const auto it = value.GetDictIterator();
-                TUnboxedValue key;
-                TUnboxedValue value;
-                while (it.NextPair(key, value)) {
-                    callbacks.OnMapKey(key.AsStringRef());
-                    DomToJsonIndex(value, callbacks);
-                }
-            }
-
-            callbacks.OnCloseMap();
-            break;
-        }
-    }
-}
-
 template <typename TOnDemandValue>
     requires std::is_same_v<TOnDemandValue, simdjson::ondemand::value> || std::is_same_v<TOnDemandValue, simdjson::ondemand::document>
 [[nodiscard]] simdjson::error_code SimdJsonToJsonIndex(TOnDemandValue& value, TBinaryJsonCallbacks& callbacks) {
@@ -657,77 +597,6 @@ template <typename TOnDemandValue>
 #undef RETURN_IF_NOT_SUCCESS
 }
 
-// unused, left for performance comparison
-[[nodiscard]] [[maybe_unused]] simdjson::error_code SimdJsonToJsonIndexImpl(const simdjson::dom::element& value, TBinaryJsonCallbacks& callbacks) {
-#define RETURN_IF_NOT_SUCCESS(status)              \
-    if (Y_UNLIKELY(status != simdjson::SUCCESS)) { \
-        return status;                             \
-    }
-
-    switch (value.type()) {
-        case simdjson::dom::element_type::STRING: {
-            std::string_view v;
-            RETURN_IF_NOT_SUCCESS(value.get(v));
-            callbacks.OnString(v);
-            break;
-        }
-        case simdjson::dom::element_type::BOOL: {
-            bool v;
-            RETURN_IF_NOT_SUCCESS(value.get(v));
-            callbacks.OnBoolean(v);
-            break;
-        }
-        case simdjson::dom::element_type::INT64: {
-            int64_t v;
-            RETURN_IF_NOT_SUCCESS(value.get(v));
-            callbacks.OnInteger(v);
-            break;
-        }
-        case simdjson::dom::element_type::UINT64: {
-            uint64_t v;
-            RETURN_IF_NOT_SUCCESS(value.get(v));
-            callbacks.OnUInteger(v);
-            break;
-        }
-        case simdjson::dom::element_type::DOUBLE: {
-            double v;
-            RETURN_IF_NOT_SUCCESS(value.get(v));
-            callbacks.OnDouble(v);
-            break;
-        }
-        case simdjson::dom::element_type::NULL_VALUE:
-            callbacks.OnNull();
-            break;
-        case simdjson::dom::element_type::ARRAY: {
-            callbacks.OnOpenArray();
-
-            simdjson::dom::array v;
-            RETURN_IF_NOT_SUCCESS(value.get(v));
-            for (const auto& item : v) {
-                RETURN_IF_NOT_SUCCESS(SimdJsonToJsonIndexImpl(item, callbacks));
-            }
-
-            callbacks.OnCloseArray();
-            break;
-        }
-        case simdjson::dom::element_type::OBJECT: {
-            callbacks.OnOpenMap();
-
-            simdjson::dom::object v;
-            RETURN_IF_NOT_SUCCESS(value.get(v));
-            for (const auto& item : v) {
-                callbacks.OnMapKey(item.key);
-                RETURN_IF_NOT_SUCCESS(SimdJsonToJsonIndexImpl(item.value, callbacks));
-            }
-
-            callbacks.OnCloseMap();
-            break;
-        }
-    }
-    return simdjson::SUCCESS;
-#undef RETURN_IF_NOT_SUCCESS
-}
-
 void SerializeEntryCursorToBinaryJson(TBinaryJsonCallbacks& callbacks, const NBinaryJson::TEntryCursor& value) {
     switch (value.GetType()) {
         case NBinaryJson::EEntryType::BoolFalse:
@@ -812,9 +681,9 @@ std::variant<TBinaryJson, TString> SerializeToBinaryJson(const TStringBuf json, 
     return SerializeToBinaryJsonImpl(json, allowInf);
 }
 
-TBinaryJson SerializeToBinaryJson(const NUdf::TUnboxedValue& value) {
+TBinaryJson SerializeToBinaryJson(const TJsonEmitter& emit) {
     TBinaryJsonCallbacks callbacks(/* throwException */ false, /* allowInf */ false);
-    DomToJsonIndex(value, callbacks);
+    emit(callbacks);
     TBinaryJsonSerializer serializer(std::move(callbacks).GetResult());
     return std::move(serializer).Serialize();
 }

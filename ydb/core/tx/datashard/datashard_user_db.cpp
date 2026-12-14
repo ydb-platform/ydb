@@ -1,10 +1,17 @@
 #include "datashard_user_db.h"
 
 #include "datashard_impl.h"
+#include <ydb/core/base/fulltext.h>
 #include <ydb/core/io_formats/cell_maker/cell_maker.h>
 #include <ydb/core/tx/data_events/payload_helper.h>
 
+#include <ydb/library/aclib/user_context.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
+
 namespace NKikimr::NDataShard {
+
+using NTableIndex::NFulltext::TGen;
 
 TDataShardUserDb::TDataShardUserDb(TDataShard& self, NTable::TDatabase& db, ui64 globalTxId, const TRowVersion& mvccVersion, NMiniKQL::TEngineHostCounters& counters, TInstant now)
     : Self(self)
@@ -59,6 +66,8 @@ NTable::EReady TDataShardUserDb::SelectRow(
         GetReadTxObserver(tableId));
 
     if (LockMode != ELockMode::OptimisticSnapshotIsolation && stats.InvisibleRowSkips > 0) {
+        // In PessimisticNone lock mode this shouldn't happen, but we still
+        // break the lock to avoid data corruption.
         if (LockTxId) {
             Self.SysLocksTable().BreakSetLocks();
         }
@@ -83,6 +92,13 @@ ui64 CalculateKeyBytes(const TArrayRef<const TRawTypeValue> key) {
     ui64 bytes = 0ull;
     for (const TRawTypeValue& value : key)
         bytes += value.IsEmpty() ? 1ull : value.Size();
+    return bytes;
+};
+
+ui64 CalculateKeyBytes(const TArrayRef<const TCell> key) {
+    ui64 bytes = 0ull;
+    for (const TCell& value : key)
+        bytes += value.IsNull() ? 1ull : value.Size();
     return bytes;
 };
 
@@ -117,7 +133,8 @@ void TDataShardUserDb::UpsertRow(
     const TTableId& tableId,
     const TArrayRef<const TRawTypeValue> key,
     const TArrayRef<const NIceDb::TUpdateOp> ops,
-    const ui32 DefaultFilledColumnCount
+    const ui32 DefaultFilledColumnCount,
+    TIntrusivePtr<NACLib::TUserContext> userCtx
 )
 {
     auto localTableId = Self.GetLocalTableId(tableId);
@@ -125,13 +142,14 @@ void TDataShardUserDb::UpsertRow(
 
     auto opsWithoutNoNeedDefault = RemoveDefaultColumnsIfNeeded(tableId, key, ops, DefaultFilledColumnCount);
 
-    UpsertRow(tableId, key, opsWithoutNoNeedDefault);
+    UpsertRow(tableId, key, opsWithoutNoNeedDefault, userCtx);
 }
 
 void TDataShardUserDb::UpsertRow(
     const TTableId& tableId,
     const TArrayRef<const TRawTypeValue> key,
-    const TArrayRef<const NIceDb::TUpdateOp> ops
+    const TArrayRef<const NIceDb::TUpdateOp> ops,
+    TIntrusivePtr<NACLib::TUserContext> userCtx
 )
 {
     auto localTableId = Self.GetLocalTableId(tableId);
@@ -175,10 +193,10 @@ void TDataShardUserDb::UpsertRow(
         if (specUpdates.ColIdUpdateNo != Max<ui32>()) {
             addExtendedOp(specUpdates.ColIdUpdateNo, specUpdates.UpdateNo);
         }
-        UpsertRowInt(NTable::ERowOp::Upsert, tableId, localTableId, key, extendedOps);
+        UpsertRowInt(NTable::ERowOp::Upsert, tableId, localTableId, key, extendedOps, userCtx);
         IncreaseUpdateCounters(key, extendedOps);
     } else {
-        UpsertRowInt(NTable::ERowOp::Upsert, tableId, localTableId, key, ops);
+        UpsertRowInt(NTable::ERowOp::Upsert, tableId, localTableId, key, ops, userCtx);
         IncreaseUpdateCounters(key, ops);
     }
 }
@@ -186,12 +204,13 @@ void TDataShardUserDb::UpsertRow(
 void TDataShardUserDb::ReplaceRow(
     const TTableId& tableId,
     const TArrayRef<const TRawTypeValue> key,
-    const TArrayRef<const NIceDb::TUpdateOp> ops)
+    const TArrayRef<const NIceDb::TUpdateOp> ops,
+    TIntrusivePtr<NACLib::TUserContext> userCtx)
 {
     auto localTableId = Self.GetLocalTableId(tableId);
     Y_ENSURE(localTableId != 0, "Unexpected ReplaceRow for an unknown table");
 
-    UpsertRowInt(NTable::ERowOp::Reset, tableId, localTableId, key, ops);
+    UpsertRowInt(NTable::ERowOp::Reset, tableId, localTableId, key, ops, userCtx);
 
     IncreaseUpdateCounters(key, ops);
 }
@@ -199,7 +218,8 @@ void TDataShardUserDb::ReplaceRow(
 void TDataShardUserDb::InsertRow(
     const TTableId& tableId,
     const TArrayRef<const TRawTypeValue> key,
-    const TArrayRef<const NIceDb::TUpdateOp> ops)
+    const TArrayRef<const NIceDb::TUpdateOp> ops,
+    TIntrusivePtr<NACLib::TUserContext> userCtx)
 {
     auto localTableId = Self.GetLocalTableId(tableId);
     Y_ENSURE(localTableId != 0, "Unexpected InsertRow for an unknown table");
@@ -211,7 +231,7 @@ void TDataShardUserDb::InsertRow(
         throw TUniqueConstrainException();
     }
 
-    UpsertRowInt(NTable::ERowOp::Upsert, tableId, localTableId, key, ops);
+    UpsertRowInt(NTable::ERowOp::Upsert, tableId, localTableId, key, ops, userCtx);
 
     IncreaseUpdateCounters(key, ops);
 }
@@ -219,13 +239,14 @@ void TDataShardUserDb::InsertRow(
 void TDataShardUserDb::UpdateRow(
     const TTableId& tableId,
     const TArrayRef<const TRawTypeValue> key,
-    const TArrayRef<const NIceDb::TUpdateOp> ops)
+    const TArrayRef<const NIceDb::TUpdateOp> ops,
+    TIntrusivePtr<NACLib::TUserContext> userCtx)
 {
     auto localTableId = Self.GetLocalTableId(tableId);
     Y_ENSURE(localTableId != 0, "Unexpected UpdateRow for an unknown table");
 
     if (!RowExists(tableId, key)) {
-        if (LockTxId && LockMode != ELockMode::OptimisticSnapshotIsolation) {
+        if (LockTxId && LockMode == ELockMode::Optimistic) {
             // We don't perform an update, but this key may be modified later
             // by a different transaction. Make sure we set the read lock to
             // guard against that.
@@ -237,7 +258,7 @@ void TDataShardUserDb::UpdateRow(
         return;
     }
 
-    UpsertRowInt(NTable::ERowOp::Upsert, tableId, localTableId, key, ops);
+    UpsertRowInt(NTable::ERowOp::Upsert, tableId, localTableId, key, ops, userCtx);
 
     IncreaseSelectCounters(key);
     IncreaseUpdateCounters(key, ops);
@@ -247,7 +268,8 @@ void TDataShardUserDb::IncrementRow(
     const TTableId& tableId,
     const TArrayRef<const TRawTypeValue> key,
     const TArrayRef<const NIceDb::TUpdateOp> ops,
-    bool insertMissing)
+    bool insertMissing,
+    TIntrusivePtr<NACLib::TUserContext> userCtx)
 {
     auto localTableId = Self.GetLocalTableId(tableId);
     Y_ENSURE(localTableId != 0, "Unexpected incrementRow for an unknown table");
@@ -262,7 +284,7 @@ void TDataShardUserDb::IncrementRow(
 
     if (currentRow.Size() == 0) {
         if (insertMissing) {
-            UpsertRowInt(NTable::ERowOp::Upsert, tableId, localTableId, key, ops);
+            UpsertRowInt(NTable::ERowOp::Upsert, tableId, localTableId, key, ops, userCtx);
             IncreaseUpdateCounters(key, ops);
         }
         return;
@@ -288,20 +310,27 @@ void TDataShardUserDb::IncrementRow(
         newOps[i] = NIceDb::TUpdateOp(ops[i].Tag, ops[i].Op, rawTypeValue);
     }
 
-    UpsertRowInt(NTable::ERowOp::Upsert, tableId, localTableId, key, newOps);
+    UpsertRowInt(NTable::ERowOp::Upsert, tableId, localTableId, key, newOps, userCtx);
 
     IncreaseUpdateCounters(key, ops);
 }
 
 void TDataShardUserDb::EraseRow(
     const TTableId& tableId,
-    const TArrayRef<const TRawTypeValue> key)
+    const TArrayRef<const TRawTypeValue> key,
+    TIntrusivePtr<NACLib::TUserContext> userCtx)
 {
     auto localTableId = Self.GetLocalTableId(tableId);
     Y_ENSURE(localTableId != 0, "Unexpected UpdateRow for an unknown table");
 
+    // CollectAffectedRows only adds an extra read to determine whether the
+    // row existed; it must not affect writes, locks, or conflict checks.
+    const bool rowExists =
+        (LockMode == ELockMode::OptimisticSnapshotIsolation || CollectAffectedRows)
+        && RowExists(tableId, key);
+
     if (LockMode == ELockMode::OptimisticSnapshotIsolation) {
-        if (!RowExists(tableId, key)) {
+        if (!rowExists) {
             // Don't perform write for keys which don't exist, SnapshotRW
             // transaction may break otherwise even when not actually
             // performing operations from the user's viewpoint
@@ -309,22 +338,37 @@ void TDataShardUserDb::EraseRow(
         }
     }
 
-    UpsertRowInt(NTable::ERowOp::Erase, tableId, localTableId, key, {});
+    UpsertRowInt(NTable::ERowOp::Erase, tableId, localTableId, key, {}, userCtx);
 
     ui64 keyBytes = CalculateKeyBytes(key);
 
     Counters.NEraseRow++;
     Counters.EraseRowBytes += keyBytes + 8;
+
+    if (CollectAffectedRows && rowExists) {
+        Counters.NAffectedRows = Counters.NAffectedRows.value_or(0) + 1;
+    }
+    if (rowExists) {
+        // rowExists can only be true when RowExists() was actually executed
+        // (see the CollectAffectedRows / OptimisticSnapshotIsolation gate
+        // above); that existence check is a real read, account it.
+        IncreaseSelectCounters(key);
+    }
 }
 
 bool TDataShardUserDb::PrechargeRow(
     const TTableId& tableId,
-    const TArrayRef<const TRawTypeValue> key)
+    const TArrayRef<const TRawTypeValue> key,
+    bool needsMvccRead)
 {
     auto localTableId = Self.GetLocalTableId(tableId);
     Y_ENSURE(localTableId != 0, "Unexpected PrechargeRow for an unknown table");
 
-    return Db.Precharge(localTableId, key, key, {}, 0, Max<ui64>(), Max<ui64>()).Ready;
+    // Finite version enables precharging history pages that we may need for
+    // reading from a snapshot.
+    const auto version = needsMvccRead ? MvccVersion : TRowVersion::Max();
+    return Db.Precharge(localTableId, key, key, {}, 0, Max<ui64>(), Max<ui64>(),
+        NTable::EDirection::Forward, version).Ready;
 }
 
 void TDataShardUserDb::IncreaseUpdateCounters(
@@ -336,10 +380,24 @@ void TDataShardUserDb::IncreaseUpdateCounters(
 
     Counters.NUpdateRow++;
     Counters.UpdateRowBytes += keyBytes + valueBytes;
+
+    if (CollectAffectedRows) {
+        Counters.NAffectedRows = Counters.NAffectedRows.value_or(0) + 1;
+    }
 }
 
 void TDataShardUserDb::IncreaseSelectCounters(
-    const TArrayRef<const TRawTypeValue> key) 
+    const TArrayRef<const TRawTypeValue> key)
+{
+    ui64 keyBytes = CalculateKeyBytes(key);
+
+    Counters.NSelectRow++;
+    Counters.SelectRowRows++;
+    Counters.SelectRowBytes += keyBytes;
+}
+
+void TDataShardUserDb::IncreaseSelectCounters(
+    const TArrayRef<const TCell> key)
 {
     ui64 keyBytes = CalculateKeyBytes(key);
 
@@ -353,16 +411,20 @@ void TDataShardUserDb::UpsertRowInt(
     const TTableId& tableId,
     ui64 localTableId,
     const TArrayRef<const TRawTypeValue> key,
-    const TArrayRef<const NIceDb::TUpdateOp> ops)
+    const TArrayRef<const NIceDb::TUpdateOp> ops,
+    TIntrusivePtr<NACLib::TUserContext> userCtx)
 {
     TSmallVec<TCell> keyCells = ConvertTableKeys(key);
 
-    CheckWriteConflicts(tableId, keyCells);
+    const TUserTable& tableInfo = *Self.GetUserTables().at(tableId.PathId.LocalPathId);
+    TConstArrayRef<TCell> uniqueKey = GetUniqueIndexKey(keyCells, tableInfo.UniqueIndexKeySize);
+
+    CheckWriteConflicts(tableId, uniqueKey);
 
     if (LockTxId) {
-        Self.SysLocksTable().SetWriteLock(tableId, keyCells);
+        Self.SysLocksTable().SetWriteLock(tableId, uniqueKey);
     } else {
-        Self.SysLocksTable().BreakLocks(tableId, keyCells);
+        Self.SysLocksTable().BreakLocks(tableId, uniqueKey);
     }
     Self.SetTableUpdateTime(tableId, Now);
 
@@ -370,15 +432,17 @@ void TDataShardUserDb::UpsertRowInt(
 
     const ui64 writeTxId = GetWriteTxId(tableId);
     if (writeTxId == 0) {
-        if (collector && !collector->OnUpdate(tableId, localTableId, rowOp, key, ops, MvccVersion))
+        if (collector && !collector->OnUpdate(tableId, localTableId, rowOp, key, ops, MvccVersion, userCtx))
             throw TNotReadyTabletException();
 
         Db.Update(localTableId, rowOp, key, ops, MvccVersion);
+        Self.UpdateHnswIndex(localTableId, rowOp, keyCells, ops, Db, MvccVersion, writeTxId);
     } else {
-        if (collector && !collector->OnUpdateTx(tableId, localTableId, rowOp, key, ops, writeTxId))
+        if (collector && !collector->OnUpdateTx(tableId, localTableId, rowOp, key, ops, writeTxId, userCtx))
             throw TNotReadyTabletException();
 
         Db.UpdateTx(localTableId, rowOp, key, ops, writeTxId);
+        Self.UpdateHnswIndex(localTableId, rowOp, keyCells, ops, Db, MvccVersion, writeTxId);
     }
 
     if (VolatileTxId) {
@@ -502,18 +566,21 @@ void TDataShardUserDb::CommitChanges(const TTableId& tableId, ui64 lockId) {
 
     if (!Db.HasOpenTx(localTid, lockId)) {
         if (Db.HasRemovedTx(localTid, lockId)) {
-            LOG_CRIT_S(*TlsActivationContext, NKikimrServices::TX_DATASHARD,
-                "Committing removed changes lockId# " << lockId << " tid# " << localTid << " shard# " << Self.TabletID());
+            YDB_LOG_CRIT("Committing removed changes",
+                {"lockId", lockId},
+                {"tid", localTid},
+                {"shard", Self.TabletID()});
             Self.IncCounter(COUNTER_REMOVED_COMMITTED_TXS);
         }
         return;
     }
 
     if (auto lock = Self.SysLocksTable().GetRawLock(lockId); lock && !VolatileCommitOrdered) {
-        lock->ForAllVolatileDependencies([this](ui64 txId) {
-            auto* info = Self.GetVolatileTxManager().FindByCommitTxId(txId);
+        lock->ForAllVolatileDependencies([this](ui64 dependencyTxId) {
+            auto& manager = Self.GetVolatileTxManager();
+            auto* info = manager.FindByTxId(dependencyTxId);
             if (info && info->State != EVolatileTxState::Aborting) {
-                if (VolatileDependencies.insert(txId).second) {
+                if (VolatileDependencies.insert(info->TxId).second) {
                     EnsureVolatileTxId();
                 }
             }
@@ -521,12 +588,15 @@ void TDataShardUserDb::CommitChanges(const TTableId& tableId, ui64 lockId) {
     }
 
     if (VolatileTxId) {
-        LOG_TRACE_S(*TlsActivationContext, NKikimrServices::TX_DATASHARD, "Scheduling commit of lockId# " << lockId << " in localTid# " << localTid << " shard# " << Self.TabletID());
+        YDB_LOG_TRACE("Scheduling commit",
+            {"lockId", lockId},
+            {"localTid", localTid},
+            {"shard", Self.TabletID()});
         if (VolatileCommitTxIds.insert(lockId).second) {
             // Update TxMap to include the new commit
             auto it = TxMaps.find(tableId.PathId);
             if (it != TxMaps.end()) {
-                it->second->Add(lockId, MvccVersion);
+                it->second->Add(lockId, TRowVersion::Min());
             }
         }
         // Note for AI agents: we don't add lockId to CommittedTxIds because
@@ -534,8 +604,12 @@ void TDataShardUserDb::CommitChanges(const TTableId& tableId, ui64 lockId) {
         return;
     }
 
-    LOG_TRACE_S(*TlsActivationContext, NKikimrServices::TX_DATASHARD, "Committing changes lockId# " << lockId << " in localTid# " << localTid << " shard# " << Self.TabletID());
+    YDB_LOG_TRACE("Committing changes",
+        {"lockId", lockId},
+        {"localTid", localTid},
+        {"shard", Self.TabletID()});
     Db.CommitTx(localTid, lockId, MvccVersion);
+    Self.CommitHnswIndexChanges(localTid, lockId, MvccVersion, Db);
     Self.GetConflictsCache().GetTableCache(localTid).RemoveUncommittedWrites(lockId, Db);
     CommittedTxIds.insert(lockId);
 
@@ -548,8 +622,15 @@ void TDataShardUserDb::CommitChanges(const TTableId& tableId, ui64 lockId) {
 }
 
 void TDataShardUserDb::AddCommitTxId(const TTableId& tableId, ui64 txId) {
-    auto* dynamicTxMap = static_cast<NTable::TDynamicTransactionMap*>(GetReadTxMap(tableId).Get());
-    dynamicTxMap->Add(txId, MvccVersion);
+    auto& txMap = TxMaps[tableId.PathId];
+    if (!txMap) {
+        GetReadTxMap(tableId);
+        if (!txMap) {
+            txMap = new NTable::TDynamicTransactionMap(Self.GetVolatileTxManager().GetTxMap());
+        }
+    }
+    auto* dynamicTxMap = static_cast<NTable::TDynamicTransactionMap*>(txMap.Get());
+    dynamicTxMap->Add(txId, TRowVersion::Min());
 }
 
 class TLockedReadTxObserver: public NTable::ITransactionObserver {
@@ -564,11 +645,13 @@ public:
     }
 
     void OnSkipCommitted(const TRowVersion&) override {
-        // We already use InvisibleRowSkips for these
+        // Select uses stats.InvisibleRowSkips for these, IterateRange uses our InvisibleRowSkips
+        ConflictChecker.AddInvisibleRowSkip();
     }
 
     void OnSkipCommitted(const TRowVersion&, ui64) override {
-        // We already use InvisibleRowSkips for these
+        // Select uses stats.InvisibleRowSkips for these, IterateRange uses our InvisibleRowSkips
+        ConflictChecker.AddInvisibleRowSkip();
     }
 
     void OnApplyCommitted(const TRowVersion& rowVersion) override {
@@ -597,11 +680,13 @@ public:
     }
 
     void OnSkipCommitted(const TRowVersion&) override {
-        // We already use InvisibleRowSkips for these
+        // Select uses stats.InvisibleRowSkips for these, IterateRange uses our InvisibleRowSkips
+        ConflictChecker.AddInvisibleRowSkip();
     }
 
     void OnSkipCommitted(const TRowVersion&, ui64) override {
-        // We already use InvisibleRowSkips for these
+        // Select uses stats.InvisibleRowSkips for these, IterateRange uses our InvisibleRowSkips
+        ConflictChecker.AddInvisibleRowSkip();
     }
 
     void OnApplyCommitted(const TRowVersion& rowVersion) override {
@@ -725,7 +810,7 @@ private:
     bool SelfFound = false;
 };
 
-void TDataShardUserDb::CheckWriteConflicts(const TTableId& tableId, TArrayRef<const TCell> keyCells) {
+void TDataShardUserDb::CheckWriteConflicts(const TTableId& tableId, TConstArrayRef<const TCell> keyCells) {
     auto localTableId = Self.GetLocalTableId(tableId);
     Y_ENSURE(localTableId != 0, "Unexpected CheckWriteConflicts for an unknown table");
 
@@ -788,10 +873,7 @@ void TDataShardUserDb::CheckWriteConflicts(const TTableId& tableId, TArrayRef<co
 
     // We are not actually interested in the row version, we only need to
     // detect uncommitted transaction skips on the path to that version.
-    auto res = Db.SelectRowVersion(
-        localTableId, keyCells, /* readFlags */ 0,
-        nullptr, txObserver
-    );
+    auto res = Db.SelectRowVersionByKeyPrefix(localTableId, keyCells, txObserver);
 
     if (res.Ready == NTable::EReady::Page) {
         if (mustFindConflicts || LockTxId) {
@@ -830,6 +912,14 @@ void TDataShardUserDb::CheckWriteConflicts(const TTableId& tableId, TArrayRef<co
             throw TLockedWriteLimitException();
         }
     }
+
+    if (res.LockTxId != 0) {
+        if (LockTxId) {
+            AddWriteConflict(res.LockTxId);
+        } else {
+            BreakWriteConflict(res.LockTxId);
+        }
+    }
 }
 
 void TDataShardUserDb::AddWriteConflict(ui64 txId) {
@@ -853,6 +943,8 @@ void TDataShardUserDb::AddWriteConflict(ui64 txId) {
         if (info->State != EVolatileTxState::Aborting) {
             Self.SysLocksTable().AddVolatileDependency(info->TxId);
         }
+    } else if (auto* entry = Self.GetMultiTxIdManager().FindMultiTxId(txId)) {
+        Self.GetMultiTxIdManager().AddWriteConflict(entry);
     } else {
         Self.SysLocksTable().AddWriteConflict(txId);
         if (LockMode == ELockMode::OptimisticSnapshotIsolation) {
@@ -913,6 +1005,8 @@ bool TDataShardUserDb::BreakWriteConflict(ui64 txId) {
             EnsureVolatileTxId();
             VolatileDependencies.insert(info->TxId);
         }
+    } else if (auto* entry = Self.GetMultiTxIdManager().FindMultiTxId(txId)) {
+        Self.GetMultiTxIdManager().BreakMultiTxId(entry);
     } else {
         // Break uncommitted locks from other transactions
         Self.SysLocksTable().BreakLock(txId);
@@ -948,7 +1042,7 @@ ui64 TDataShardUserDb::GetWriteTxId(const TTableId& tableId) {
             // Update TxMap to include the new commit
             auto it = TxMaps.find(tableId.PathId);
             if (it != TxMaps.end()) {
-                it->second->Add(VolatileTxId, MvccVersion);
+                it->second->Add(VolatileTxId, TRowVersion::Min());
             }
         }
         // Note for AI agents: we don't add VolatileTxId to CommittedTxIds
@@ -971,7 +1065,15 @@ NTable::ITransactionMapPtr TDataShardUserDb::GetReadTxMap(const TTableId& tableI
         // We need tx map to see committed volatile tx changes
         VolatileTxId && !VolatileCommitTxIds.empty() ||
         // We need tx map when current lock has uncommitted changes
-        LockTxId && Self.SysLocksTable().HasCurrentWriteLock(tableId)
+        LockTxId && Self.SysLocksTable().HasCurrentWriteLock(tableId) ||
+        // In SnapshotIsolation mode we need tx map to see changes committed by our
+        // own locks earlier in this EvWrite (immediate commit path). Those deltas
+        // remain in the localdb under their original LockTxId; without a TxMap entry
+        // they are only visible at MvccVersion, which may be newer than SnapshotVersion.
+        // Mapping them to TRowVersion::Min() makes them visible at any snapshot.
+        LockMode == ELockMode::OptimisticSnapshotIsolation && !CommittedTxIds.empty() ||
+        // Keep transaction IDs added to this table's map visible on later reads.
+        TxMaps.contains(tableId.PathId)
     );
 
     if (!needTxMap) {
@@ -986,9 +1088,18 @@ NTable::ITransactionMapPtr TDataShardUserDb::GetReadTxMap(const TTableId& tableI
             // Uncommitted changes are visible in all possible snapshots
             txMap->Add(LockTxId, TRowVersion::Min());
         } else if (VolatileTxId) {
-            // We want committed volatile changes to be visible at the write version
+            // Own volatile commit-time writes must be visible at any snapshot,
+            // same as LockTxId.
             for (ui64 commitTxId : VolatileCommitTxIds) {
-                txMap->Add(commitTxId, MvccVersion);
+                txMap->Add(commitTxId, TRowVersion::Min());
+            }
+        }
+        if (LockMode == ELockMode::OptimisticSnapshotIsolation) {
+            // Make immediately committed lock changes visible at any snapshot.
+            // This allows commit-time writes (e.g. DELETE in the same EvWrite as the
+            // lock commit) to see rows committed by the lock via RowExists checks.
+            for (ui64 txId : CommittedTxIds) {
+                txMap->Add(txId, TRowVersion::Min());
             }
         }
     }
@@ -1023,6 +1134,10 @@ NTable::ITransactionObserverPtr TDataShardUserDb::GetReadTxObserver(const TTable
     }
 
     return ptr;
+}
+
+void TDataShardUserDb::AddInvisibleRowSkip() {
+    InvisibleRowSkips++;
 }
 
 void TDataShardUserDb::AddReadConflict(ui64 txId) {
@@ -1090,3 +1205,7 @@ const NMiniKQL::TEngineHostCounters& TDataShardUserDb::GetCounters() const {
 }
 
 } // namespace NKikimr::NDataShard
+
+
+#undef YDB_LOG_THIS_FILE_COMPONENT
+

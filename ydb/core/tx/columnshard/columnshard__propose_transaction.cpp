@@ -2,8 +2,11 @@
 #include "columnshard_private_events.h"
 #include "columnshard_schema.h"
 
+#include <ydb/library/actors/struct_log/log_stack.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
 #include <ydb/library/yql/dq/actors/dq.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
 namespace NKikimr::NColumnShard {
 
@@ -15,12 +18,14 @@ private:
     TEvColumnShard::TEvProposeTransaction::TPtr Ev;
     std::shared_ptr<TTxController::ITransactionOperator> TxOperator;
     std::optional<TTxController::TTxInfo> TxInfo;
+    bool ProcessingParamsSaved = false;
 
 public:
     TTxProposeTransaction(TColumnShard* self, TEvColumnShard::TEvProposeTransaction::TPtr& ev)
         : TBase(self)
-        , Ev(ev) {
-        AFL_VERIFY(!!Ev);
+        , Ev(ev)
+    {
+        YDB_LOG_VERIFY(!!Ev);
     }
 
     virtual bool Execute(TTransactionContext& txc, const TActorContext& /* ctx */) override {
@@ -33,12 +38,15 @@ public:
         const auto txKind = record.GetTxKind();
         const ui64 txId = record.GetTxId();
         const auto& txBody = record.GetTxBody();
-        NActors::TLogContextGuard lGuard =
-            NActors::TLogContextBuilder::Build()("tablet_id", Self->TabletID())("tx_id", txId)("this", (ui64)this);
+        YDB_LOG_CREATE_CONTEXT(
+            {"tabletId", Self->TabletID()},
+            {"txId", txId},
+            {"this", (ui64)this});
 
         if (!Self->ProcessingParams && record.HasProcessingParams()) {
             Self->ProcessingParams.emplace().CopyFrom(record.GetProcessingParams());
             Schema::SaveSpecialProtoValue(db, Schema::EValueIds::ProcessingParams, *Self->ProcessingParams);
+            ProcessingParamsSaved = true;
         }
 
         if (record.HasSchemeShardId()) {
@@ -46,12 +54,14 @@ public:
                 Self->CurrentSchemeShardId = record.GetSchemeShardId();
                 Schema::SaveSpecialValue(db, Schema::EValueIds::CurrentSchemeShardId, Self->CurrentSchemeShardId);
             } else {
-                AFL_VERIFY(Self->CurrentSchemeShardId == record.GetSchemeShardId());
+                YDB_LOG_VERIFY(Self->CurrentSchemeShardId == record.GetSchemeShardId());
             }
             if (txKind == NKikimrTxColumnShard::TX_KIND_SCHEMA) {
                 if (record.HasSubDomainPathId()) {
                     ui64 subDomainPathId = record.GetSubDomainPathId();
-                    AFL_DEBUG(NKikimrServices::TX_COLUMNSHARD)("event", "propose")("subdomain_id", subDomainPathId);
+                    YDB_LOG_DEBUG("",
+                        {"event", "propose"},
+                        {"subdomainId", subDomainPathId});
                     Self->SpaceWatcher->PersistSubDomainPathId(subDomainPathId, txc);
                     Self->SpaceWatcher->StartWatchingSubDomainPathId();
                 } else {
@@ -71,44 +81,54 @@ public:
                 msgSeqNo = SeqNoFromProto(schemaTxBody.GetSeqNo());
             }
         }
-        TxInfo.emplace(txKind, txId, Ev->Get()->GetSource(), Self->GetProgressTxController().GetAllowedStep(), Ev->Cookie, msgSeqNo);
+        TxInfo.emplace(txKind, txId, Ev->Get()->GetSource(), Self->GetSnapshotOrdering().GetMinStepForTxProposal(), Ev->Cookie, msgSeqNo);
         TxOperator = Self->GetProgressTxController().StartProposeOnExecute(*TxInfo, txBody, txc);
         return true;
     }
 
     virtual void Complete(const TActorContext& ctx) override {
         auto& record = Proto(Ev->Get());
-        AFL_VERIFY(!!TxOperator);
-        AFL_VERIFY(!!TxInfo);
+        YDB_LOG_VERIFY(!!TxOperator);
+        YDB_LOG_VERIFY(!!TxInfo);
         const ui64 txId = record.GetTxId();
-        NActors::TLogContextGuard lGuard = NActors::TLogContextBuilder::Build()("tablet_id", Self->TabletID())(
-            "request_tx", TxInfo->DebugString())("this", (ui64)this)("op_tx", TxOperator->GetTxInfo().DebugString());
+        YDB_LOG_CREATE_CONTEXT(
+            {"tabletId", Self->TabletID()},
+            {"requestTx", TxInfo->DebugString()},
+            {"this", (ui64)this},
+            {"opTx", TxOperator->GetTxInfo().DebugString()});
 
-        Self->TryRegisterMediatorTimeCast();
+        if (ProcessingParamsSaved) {
+            Self->StartupTimeline.OnMediatorTimeRegistrationStarted();
+            Self->MediatorTime.Register(*Self->ProcessingParams, ctx);
+        }
 
         if (TxOperator->IsFail()) {
             TxOperator->SendReply(*Self, ctx);
             return;
         }
-        auto internalOp = Self->GetProgressTxController().GetTxOperatorOptional(txId);
+        auto internalOp = Self->GetProgressTxController().GetTxOperator(txId, ETxOperatorStatus::InProgress, /*optional*/ true);
         if (!internalOp) {
-            AFL_WARN(NKikimrServices::TX_COLUMNSHARD)("event", "removed tx operator");
+            YDB_LOG_WARN("",
+                {"event", "removed tx operator"});
             return;
         }
-        NActors::TLogContextGuard lGuardTx =
-            NActors::TLogContextBuilder::Build()("int_op_tx", internalOp->GetTxInfo().DebugString())("int_this", (ui64)internalOp.get());
+        ::NActors::NStructuredLog::TLogStack::TLogGuard ydblogContextGuard2;
+        YDB_LOG_UPDATE_CONTEXT(
+            {"intOpTx", internalOp->GetTxInfo().DebugString()},
+            {"intThis", (ui64)internalOp.get()});
         if (!internalOp->CheckTxInfoForReply(*TxInfo)) {
-            AFL_WARN(NKikimrServices::TX_COLUMNSHARD)("event", "deprecated tx operator");
+            YDB_LOG_WARN("",
+                {"event", "deprecated tx operator"});
             return;
         }
 
-        AFL_DEBUG(NKikimrServices::TX_COLUMNSHARD)("event", "actual tx operator");
+        YDB_LOG_DEBUG("",
+            {"event", "actual tx operator"});
         if (internalOp->IsAsync()) {
             Self->GetProgressTxController().StartProposeOnComplete(*internalOp, ctx);
         } else {
             Self->GetProgressTxController().FinishProposeOnComplete(*internalOp, ctx);
         }
-
     }
 
     TTxType GetTxType() const override {
@@ -116,10 +136,28 @@ public:
     }
 
 private:
-
 };
 
 void TColumnShard::Handle(TEvColumnShard::TEvProposeTransaction::TPtr& ev, const TActorContext& ctx) {
+    const auto& record = ev->Get()->Record;
+    const auto txKind = record.GetTxKind();
+    if (txKind == NKikimrTxColumnShard::TX_KIND_BACKUP || txKind == NKikimrTxColumnShard::TX_KIND_RESTORE) {
+        // The completion result of a backup/restore is persisted per table (LastCompletedBackupTransaction) and the tx
+        // operator is removed when the operation finishes. So a propose for such tx is a stale duplicate: SchemeShard has
+        // already received PREPARED and planned the tx, it ignores TEvProposeTransactionResult at that stage and asks for
+        // the result with TEvNotifyTxCompletion. Registering a new operator here would never be planned again and would
+        // hide the persisted result from TEvNotifyTxCompletion, so the message is dropped.
+        if (const auto* completedTx = LastCompletedBackupTransactionsByTxId.FindPtr(record.GetTxId())) {
+            YDB_LOG_WARN("",
+                {"event", "ignore_propose_of_completed_backup_restore"},
+                {"tabletId", TabletID()},
+                {"txId", record.GetTxId()},
+                {"txKind", NKikimrTxColumnShard::ETransactionKind_Name(txKind)},
+                {"success", completedTx->GetOpResult().GetSuccess()},
+                {"explain", completedTx->GetOpResult().GetExplain()});
+            return;
+        }
+    }
     Execute(new TTxProposeTransaction(this, ev), ctx);
 }
 

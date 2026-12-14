@@ -4,6 +4,7 @@
 #include "sigset.h"
 
 #include <util/folder/dirut.h>
+#include <util/charset/wide.h>
 #include <util/generic/algorithm.h>
 #include <util/generic/buffer.h>
 #include <util/generic/vector.h>
@@ -533,10 +534,11 @@ void TShellCommand::TImpl::StartProcess(TShellCommand::TImpl::TPipes& pipes) {
     TString cmd = Options_.UseShell ? "cmd /A /Q /S /C \"" + qcmd + "\"" : qcmd;
     // winapi can modify command text, copy it
 
-    Y_ENSURE_EX(cmd.size() < MAX_COMMAND_LINE, yexception() << "Command is too long (length=" << cmd.size() << ")");
+    const auto wideCommand = UTF8ToWide(cmd);
+    Y_ENSURE_EX(wideCommand.size() < MAX_COMMAND_LINE, yexception() << "Command is too long (length=" << wideCommand.size() << ")");
     TTempArray<wchar_t> cmdcopy(MAX_COMMAND_LINE);
-    Copy(cmd.data(), cmd.data() + cmd.size(), cmdcopy.Data());
-    *(cmdcopy.Data() + cmd.size()) = 0;
+    Copy(wideCommand.begin(), wideCommand.end(), cmdcopy.Data());
+    *(cmdcopy.Data() + wideCommand.size()) = 0;
 
     const wchar_t* cwd = NULL;
     std::wstring cwdBuff;
@@ -780,11 +782,16 @@ void TShellCommand::TImpl::Run() {
     qargv.push_back(nullptr);
 
     TVector<TString> envHolder;
+    envHolder.reserve(Options_.Environment.size());
+    for (const auto& [name, value] : Options_.Environment) {
+        envHolder.emplace_back(name + '=' + value);
+    }
+
     TVector<char*> envp;
-    if (!Options_.Environment.empty()) {
-        for (auto& env : Options_.Environment) {
-            envHolder.emplace_back(env.first + '=' + env.second);
-            envp.push_back(const_cast<char*>(envHolder.back().data()));
+    if (!envHolder.empty()) {
+        envp.reserve(envHolder.size() + 1);
+        for (auto& env : envHolder) {
+            envp.push_back(const_cast<char*>(env.data()));
         }
         envp.push_back(nullptr);
     }

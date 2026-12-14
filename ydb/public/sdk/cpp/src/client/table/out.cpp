@@ -54,6 +54,18 @@ Y_DECLARE_OUT_SPEC(, NYdb::NTable::TVectorIndexSettings::EVectorType, stream, va
         switch (value) {
         case NYdb::NTable::TVectorIndexSettings::EVectorType::Float:
             return "float";
+        case NYdb::NTable::TVectorIndexSettings::EVectorType::Float16:
+            return "float16";
+        case NYdb::NTable::TVectorIndexSettings::EVectorType::BFloat16:
+            return "bfloat16";
+        case NYdb::NTable::TVectorIndexSettings::EVectorType::Float8E4M3:
+            return "float8_e4m3";
+        case NYdb::NTable::TVectorIndexSettings::EVectorType::Float8E5M2:
+            return "float8_e5m2";
+        case NYdb::NTable::TVectorIndexSettings::EVectorType::Uint4:
+            return "uint4";
+        case NYdb::NTable::TVectorIndexSettings::EVectorType::Int4:
+            return "int4";
         case NYdb::NTable::TVectorIndexSettings::EVectorType::Uint8:
             return "uint8";
         case NYdb::NTable::TVectorIndexSettings::EVectorType::Int8:
@@ -73,6 +85,10 @@ Y_DECLARE_OUT_SPEC(, NYdb::NTable::TVectorIndexSettings, stream, value) {
         "{ " << value.Metric << 
         ", vector_type: " << value.VectorType << 
         ", vector_dimension: " << value.VectorDimension  << 
+        ", min_rows: " << value.MinRows <<
+        ", M: " << value.M <<
+        ", ef_construction: " << value.EfConstruction <<
+        ", delta_rows: " << value.DeltaRows <<
         " }";
 }
 
@@ -83,21 +99,8 @@ Y_DECLARE_OUT_SPEC(, NYdb::NTable::TKMeansTreeSettings, stream, value) {
         ", levels: " << value.Levels << 
         ", overlap_clusters: " << value.OverlapClusters << 
         ", overlap_ratio: " << value.OverlapRatio << 
+        ", autoupdate: " << value.AutoUpdate.value_or(true) <<
         " }";
-}
-
-Y_DECLARE_OUT_SPEC(, NYdb::NTable::TFulltextIndexSettings::ELayout, stream, value) {
-    switch (value) {
-        case NYdb::NTable::TFulltextIndexSettings::ELayout::Flat:
-            stream << "flat";
-            break;
-        case NYdb::NTable::TFulltextIndexSettings::ELayout::FlatRelevance:
-            stream << "flat_relevance";
-            break;
-        case NYdb::NTable::TFulltextIndexSettings::ELayout::Unspecified:
-            stream << "unspecified";
-            break;
-    }
 }
 
 Y_DECLARE_OUT_SPEC(, NYdb::NTable::TFulltextIndexSettings::ETokenizer, stream, value) {
@@ -110,6 +113,9 @@ Y_DECLARE_OUT_SPEC(, NYdb::NTable::TFulltextIndexSettings::ETokenizer, stream, v
             break;
         case NYdb::NTable::TFulltextIndexSettings::ETokenizer::Keyword:
             stream << "keyword";
+            break;
+        case NYdb::NTable::TFulltextIndexSettings::ETokenizer::Alphanumeric:
+            stream << "alphanumeric";
             break;
         case NYdb::NTable::TFulltextIndexSettings::ETokenizer::Unspecified:
             stream << "unspecified";
@@ -149,6 +155,12 @@ Y_DECLARE_OUT_SPEC(, NYdb::NTable::TFulltextIndexSettings::TAnalyzers, stream, v
     if (value.FilterLengthMax.has_value()) {
         stream << ", filter_length_max: " << *value.FilterLengthMax;
     }
+    if (value.UseFilterSnowball.has_value()) {
+        stream << ", use_filter_snowball: " << (*value.UseFilterSnowball ? "true" : "false");
+    }
+    if (value.UseFilterSuperLemmer.has_value()) {
+        stream << ", use_filter_superlemmer: " << (*value.UseFilterSuperLemmer ? "true" : "false");
+    }
     stream << " }";
 }
 
@@ -164,9 +176,9 @@ Y_DECLARE_OUT_SPEC(, NYdb::NTable::TFulltextIndexSettings::TColumnAnalyzers, str
 }
 
 Y_DECLARE_OUT_SPEC(, NYdb::NTable::TFulltextIndexSettings, stream, value) {
-    stream << "{ layout: " << value.Layout.value_or(NYdb::NTable::TFulltextIndexSettings::ELayout::Unspecified);
+    stream << "{";
     if (!value.Columns.empty()) {
-        stream << ", columns: [";
+        stream << " columns: [";
         for (size_t i = 0; i < value.Columns.size(); ++i) {
             if (i > 0) stream << ", ";
             stream << value.Columns[i];

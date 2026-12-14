@@ -35,11 +35,11 @@ struct TYsonSourceTraits
     static void Advance(T& source)
         requires false;
 
-    template <CStdVector TVector, class TFiller>
+    template <NMpl::CStdVector TVector, class TFiller>
     static void FillVector(T& source, TVector& vector, TFiller filler)
         requires false;
 
-    template <CAnyMap TMap, class TFiller>
+    template <NMpl::CMapping TMap, class TFiller>
     static void FillMap(T& source, TMap& map, TFiller filler)
         requires false;
 };
@@ -143,16 +143,12 @@ struct IYsonStructMeta
     virtual void LoadStruct(
         TYsonStructBase* target,
         INodePtr node,
-        bool postprocess,
-        bool setDefaults,
-        const std::function<NYPath::TYPath()>& pathGetter) const = 0;
+        const TYsonStructLoadOptions& options) const = 0;
 
     virtual void LoadStruct(
         TYsonStructBase* target,
         NYson::TYsonPullParserCursor* cursor,
-        bool postprocess,
-        bool setDefaults,
-        const std::function<NYPath::TYPath()>& pathGetter) const = 0;
+        const TYsonStructLoadOptions& options) const = 0;
 
     virtual IMapNodePtr GetRecursiveUnrecognized(const TYsonStructBase* target) const = 0;
 
@@ -196,16 +192,12 @@ public:
     void LoadStruct(
         TYsonStructBase* target,
         INodePtr node,
-        bool postprocess,
-        bool setDefaults,
-        const std::function<NYPath::TYPath()>& pathGetter) const override;
+        const TYsonStructLoadOptions& options) const override;
 
     void LoadStruct(
         TYsonStructBase* target,
         NYson::TYsonPullParserCursor* cursor,
-        bool postprocess,
-        bool setDefaults,
-        const std::function<NYPath::TYPath()>& pathGetter) const override;
+        const TYsonStructLoadOptions& options) const override;
 
     IMapNodePtr GetRecursiveUnrecognized(const TYsonStructBase* target) const override;
 

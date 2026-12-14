@@ -11,21 +11,22 @@ using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TString BuildYsonAndGetResult(std::function<void(TFluentAny&)> build, std::optional<int> limit = std::nullopt)
+std::string BuildYsonAndGetResult(std::function<void(TFluentAny&)> build, std::optional<int> limit = std::nullopt)
 {
     TStringStream yson;
-    TYsonWriter writer(&yson, EYsonFormat::Text);
+    TBufferedYsonWriter writer(&yson, EYsonFormat::Text);
     TListVerbLazyYsonConsumer consumer(&writer, limit);
     auto fluent = BuildYsonFluently(&consumer);
 
     build(fluent);
+    writer.Flush();
 
     return yson.Str();
 }
 
-TEST(TListVerbLazyYsonConsumerTest, TestSimple)
+TEST(TListVerbLazyYsonConsumerTest, Simple)
 {
-    TString actual = BuildYsonAndGetResult([] (TFluentAny& fluent) {
+    std::string actual = BuildYsonAndGetResult([] (TFluentAny& fluent) {
         fluent
             .BeginMap()
                 .Item("a").Value("x")
@@ -36,9 +37,9 @@ TEST(TListVerbLazyYsonConsumerTest, TestSimple)
     EXPECT_EQ("[\"a\";\"b\";]", actual);
 }
 
-TEST(TListVerbLazyYsonConsumerTest, TestLimit)
+TEST(TListVerbLazyYsonConsumerTest, Limit)
 {
-    TString actual = BuildYsonAndGetResult([] (TFluentAny& fluent) {
+    std::string actual = BuildYsonAndGetResult([] (TFluentAny& fluent) {
         fluent
             .BeginMap()
                 .Item("a").Value("x")
@@ -51,9 +52,9 @@ TEST(TListVerbLazyYsonConsumerTest, TestLimit)
     EXPECT_EQ("[\"a\";\"b\";\"c\";]", actual);
 }
 
-TEST(TListVerbLazyYsonConsumerTest, TestNestedMap)
+TEST(TListVerbLazyYsonConsumerTest, NestedMap)
 {
-    TString actual = BuildYsonAndGetResult([] (TFluentAny& fluent) {
+    std::string actual = BuildYsonAndGetResult([] (TFluentAny& fluent) {
         fluent
             .BeginMap()
                 .Item("a").Value("x")
@@ -66,7 +67,7 @@ TEST(TListVerbLazyYsonConsumerTest, TestNestedMap)
     EXPECT_EQ("[\"a\";\"b\";]", actual);
 }
 
-TEST(TListVerbLazyYsonConsumerTest, TestThrowOnNonMapNode)
+TEST(TListVerbLazyYsonConsumerTest, ThrowOnNonMapNode)
 {
     EXPECT_THROW(BuildYsonAndGetResult([] (TFluentAny fluent) { fluent.Value("a"); }), std::exception);
     EXPECT_THROW(BuildYsonAndGetResult([] (TFluentAny fluent) { fluent.Value(1); }), std::exception);
@@ -77,9 +78,9 @@ TEST(TListVerbLazyYsonConsumerTest, TestThrowOnNonMapNode)
     EXPECT_THROW(BuildYsonAndGetResult([] (TFluentAny fluent) { fluent.BeginList(); }), std::exception);
 }
 
-TEST(TListVerbLazyYsonConsumerTest, TestIgnoreAttributes)
+TEST(TListVerbLazyYsonConsumerTest, IgnoreAttributes)
 {
-    TString actual = BuildYsonAndGetResult([] (TFluentAny& fluent) {
+    std::string actual = BuildYsonAndGetResult([] (TFluentAny& fluent) {
         fluent
             .BeginAttributes()
                 .Item("attr1").Value("v1")
@@ -97,7 +98,7 @@ TEST(TListVerbLazyYsonConsumerTest, TestIgnoreAttributes)
                 .EndMap()
             .EndMap();
     });
-    auto expected = std::vector<TString>{"a", "b"};
+    auto expected = std::vector<std::string>{"a", "b"};
     EXPECT_EQ("[\"a\";\"b\";]", actual);
 }
 

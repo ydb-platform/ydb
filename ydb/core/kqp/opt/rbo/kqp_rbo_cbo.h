@@ -1,11 +1,30 @@
+#pragma once
+
 #include "kqp_operator.h"
 #include <ydb/core/kqp/opt/rbo/kqp_rbo.h>
 
+namespace NKikimr::NKqp {
+
+// A CBO column is named by its decimal ID, as in expression members, and
+// qualified by the relation of the CBO leaf that outputs it.
+inline TJoinColumn MakeCBOColumn(const TString& relation, TInfoUnitId id) {
+    return TJoinColumn(relation, ToString(id));
+}
+
+inline TInfoUnitId GetCBOColumnId(const TJoinColumn& column) {
+    TInfoUnitId id;
+    Y_ENSURE(TryFromString(column.AttributeName, id) && id != TUnorderedIUs::InvalidBit,
+        "CBO column " << column.RelName << "." << column.AttributeName << " is not an RBO ID");
+    return id;
+}
+
+} // namespace NKikimr::NKqp
+
 namespace NKikimr::NKqp::NOpt {
 
-struct TRBORelOptimizerNode : public NYql::TRelOptimizerNode {
+struct TRBORelOptimizerNode : public TRelOptimizerNode {
 
-    TRBORelOptimizerNode(TVector<TString> labels, NYql::TOptimizerStatistics stats, std::shared_ptr<IOperator> op) :
+    TRBORelOptimizerNode(TVector<TString> labels, TOptimizerStatistics stats, TIntrusivePtr<IOperator> op) :
         TRelOptimizerNode(labels[0], std::move(stats)),
         _Labels(labels),
         Op(op)
@@ -20,7 +39,7 @@ struct TRBORelOptimizerNode : public NYql::TRelOptimizerNode {
             stream << "    ";
         }
         stream << "Rels: ";
-        
+
         for (auto r : _Labels ) {
             stream << r << ", ";
         }
@@ -33,24 +52,47 @@ struct TRBORelOptimizerNode : public NYql::TRelOptimizerNode {
     }
 
     TVector<TString> _Labels;
-    std::shared_ptr<IOperator> Op;
+    TIntrusivePtr<IOperator> Op;
 };
 
 struct TRBOProviderContext : public TKqpProviderContext {
-    TRBOProviderContext(const TKqpOptimizeContext& kqpCtx, const int optLevel) : TKqpProviderContext(kqpCtx, optLevel) {}
+    TRBOProviderContext(const TKqpOptimizeContext& kqpCtx, const int optLevel, bool useBlockHashJoin, const TColumnLineage& lineage,
+                        TExprContext& exprCtx, NYql::TTypeAnnotationContext* typeCtx = nullptr)
+        : TKqpProviderContext(kqpCtx, optLevel, useBlockHashJoin)
+        , Lineage(lineage)
+        , ExprCtx(exprCtx)
+        , TypeCtx(typeCtx)
+    {}
 
     virtual bool IsJoinApplicable(
-        const std::shared_ptr<NYql::IBaseOptimizerNode>& left, 
-        const std::shared_ptr<NYql::IBaseOptimizerNode>& right, 
-        const TVector<NYql::NDq::TJoinColumn>& leftJoinKeys, 
-        const TVector<NYql::NDq::TJoinColumn>& rightJoinKeys,
-        NYql::EJoinAlgoType joinAlgo,  
-        NYql::EJoinKind joinKind
-    ) override {
-        if (joinAlgo == EJoinAlgoType::LookupJoin || joinAlgo == EJoinAlgoType::LookupJoinReverse) {
-            return false;
-        }
-        return TKqpProviderContext::IsJoinApplicable(left, right, leftJoinKeys, rightJoinKeys, joinAlgo, joinKind);
-    }
+        const std::shared_ptr<IBaseOptimizerNode>& left,
+        const std::shared_ptr<IBaseOptimizerNode>& right,
+        const TVector<TJoinColumn>& leftJoinKeys,
+        const TVector<TJoinColumn>& rightJoinKeys,
+        NKqp::EJoinAlgoType joinAlgo,
+        EJoinKind joinKind
+    ) override;
+
+    // With cost-based lookup join, a lookup join costs the lookups of its left rows in the 
+    //  target IsJoinApplicable chose, instead of the right side
+    virtual TOptimizerStatistics ComputeJoinStats(
+        const TOptimizerStatistics& leftStats,
+        const TOptimizerStatistics& rightStats,
+        const TVector<TJoinColumn>& leftJoinKeys,
+        const TVector<TJoinColumn>& rightJoinKeys,
+        EJoinAlgoType joinAlgo,
+        EJoinKind joinKind,
+        TCardinalityHints::TCardinalityHint* maybeHint = nullptr) const override;
+
+    const TColumnLineage& Lineage;
+    // Resolves the names of the columns to check the types of the join keys
+    TExprContext& ExprCtx;
+    // Column statistics for the lookup costs, if any; the lookup join chooser builds the points of prefixes with it
+    NYql::TTypeAnnotationContext* TypeCtx;
+
+private:
+    // The cost per left row of the target IsJoinApplicable chose, by the right join keys and the join kind. The solver
+    // computes the stats of a join right after checking it is applicable, and the target does not depend on the left side.
+    THashMap<TString, double> LookupCostPerLeftRow;
 };
 }

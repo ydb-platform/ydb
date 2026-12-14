@@ -5,6 +5,8 @@
 
 #include <util/string/escape.h>
 
+#include <utility>
+
 namespace NSQLTranslation {
 
 using NYql::TPosition;
@@ -31,8 +33,8 @@ namespace {
 
 class TTokenProcessor {
 public:
-    TTokenProcessor(const TString& queryFile, TSQLHints& hints, bool utf8Aware)
-        : QueryFile_(queryFile)
+    TTokenProcessor(TString queryFile, TSQLHints& hints, bool utf8Aware)
+        : QueryFile_(std::move(queryFile))
         , Hints_(hints)
         , Utf8Aware_(utf8Aware)
     {
@@ -42,7 +44,7 @@ public:
         return TPosition(token.LinePos + 1, token.Line, QueryFile_);
     }
 
-    void ProcessToken(TParsedToken&& token) {
+    void ProcessToken(const TParsedToken& token) {
         if (token.Name == "EOF") {
             return;
         }
@@ -77,10 +79,16 @@ private:
 
 } // namespace
 
-bool CollectSqlHints(ILexer& lexer, const TString& query, const TString& queryName,
+bool CollectSqlHints(const TParsedTokenList& tokens, const TString& queryName,
                      const TString& queryFile, TSQLHints& hints, NYql::TIssues& issues, size_t maxErrors, bool utf8Aware) {
+    Y_UNUSED(queryName);
+    Y_UNUSED(issues);
+    Y_UNUSED(maxErrors);
     TTokenProcessor tp(queryFile, hints, utf8Aware);
-    return lexer.Tokenize(query, queryName, [&tp](TParsedToken&& token) { tp.ProcessToken(std::move(token)); }, issues, maxErrors);
+    for (const auto& token : tokens) {
+        tp.ProcessToken(token);
+    }
+    return true;
 }
 
 } // namespace NSQLTranslation

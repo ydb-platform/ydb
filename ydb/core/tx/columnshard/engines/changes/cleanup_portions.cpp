@@ -6,6 +6,8 @@
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
 #include <ydb/core/tx/columnshard/engines/portions/data_accessor.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
+
 namespace NKikimr::NOlap {
 
 void TCleanupPortionsColumnEngineChanges::DoDebugString(TStringOutput& out) const {
@@ -18,7 +20,7 @@ void TCleanupPortionsColumnEngineChanges::DoDebugString(TStringOutput& out) cons
 }
 
 void TCleanupPortionsColumnEngineChanges::DoWriteIndexOnExecute(NColumnShard::TColumnShard* self, TWriteIndexContext& context) {
-    AFL_VERIFY(FetchedDataAccessors);
+    YDB_LOG_VERIFY(FetchedDataAccessors);
     PortionsToRemove.ApplyOnExecute(self, context, *FetchedDataAccessors);
 
     THashSet<TInternalPathId> pathIds;
@@ -32,7 +34,7 @@ void TCleanupPortionsColumnEngineChanges::DoWriteIndexOnExecute(NColumnShard::TC
 
     for (auto&& p : PortionsToDrop) {
         const auto& accessor = FetchedDataAccessors->GetPortionAccessorVerified(p->GetPortionId());
-        accessor.RemoveFromDatabase(context.DBWrapper);
+        context.EngineLogs.GetGranuleVerified(p->GetPathId()).ErasePortionOnExecute(context.DBWrapper, accessor);
         accessor.FillBlobIdsByStorage(blobIdsByStorage, context.EngineLogs.GetVersionedIndex());
         pathIds.emplace(p->GetPathId());
     }
@@ -42,13 +44,24 @@ void TCleanupPortionsColumnEngineChanges::DoWriteIndexOnExecute(NColumnShard::TC
             action->DeclareRemove((TTabletId)self->TabletID(), b);
         }
     }
+
+    if (PortionsToDrop.size() && self->LastCleanupSnapshot < MinSnapshotForNewReads) {
+        self->LastCleanupSnapshot = MinSnapshotForNewReads;
+        NIceDb::TNiceDb db(*context.DB);
+        NColumnShard::Schema::SaveSpecialValue(
+            db, NColumnShard::Schema::EValueIds::LastCleanupSnapshotStep, self->LastCleanupSnapshot.GetPlanStep());
+        NColumnShard::Schema::SaveSpecialValue(
+            db, NColumnShard::Schema::EValueIds::LastCleanupSnapshotTxId, self->LastCleanupSnapshot.GetTxId());
+    }
 }
 
 void TCleanupPortionsColumnEngineChanges::DoWriteIndexOnComplete(NColumnShard::TColumnShard* self, TWriteIndexCompleteContext& context) {
     PortionsToRemove.ApplyOnComplete(self, context, *FetchedDataAccessors);
     for (auto& portionInfo : PortionsToDrop) {
         if (!context.EngineLogs.ErasePortion(*portionInfo)) {
-            AFL_WARN(NKikimrServices::TX_COLUMNSHARD)("event", "Cannot erase portion")("portion", portionInfo->DebugString());
+            YDB_LOG_WARN("",
+                {"event", "Cannot erase portion"},
+                {"portion", portionInfo->DebugString()});
         }
     }
     if (self) {

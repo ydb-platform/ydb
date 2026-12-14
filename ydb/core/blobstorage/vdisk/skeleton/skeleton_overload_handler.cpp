@@ -3,6 +3,7 @@
 #include <ydb/core/blobstorage/vdisk/hulldb/base/blobstorage_hullsatisfactionrank.h>
 #include <ydb/core/blobstorage/vdisk/hullop/blobstorage_hull.h>
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
+#include <ydb/core/retro_tracing_impl/spans/lazy_retro_span.h>
 #include <ydb/core/util/queue_inplace.h>
 #include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/library/actors/wilson/wilson_span.h>
@@ -16,7 +17,7 @@ namespace NKikimr {
         struct TItem {
             std::unique_ptr<IEventHandle> Ev;
             ui64 Size = 0;
-            NWilson::TSpan Span;
+            TLazyRetroSpan Span;
 
             TItem() = default;
 
@@ -463,12 +464,9 @@ namespace NKikimr {
         }
 
         if (AppData()->FeatureFlags.GetEnableVDiskThrottling()) {
-            auto snapshot = Hull->GetSnapshot(); // THullDsSnap
-            auto& logoBlobsSnap = snapshot.LogoBlobsSnap; // TLogoBlobsSnapshot
-            auto& sliceSnap = logoBlobsSnap.SliceSnap; // TLevelSliceSnapshot
-
-            ui64 sstCount = sliceSnap.GetLevel0SstsNum();
-            ui64 dataInplacedSize = logoBlobsSnap.AllLevelsDataInplaced;
+            const auto& logoBlobs = *Hull->GetHullDs()->LogoBlobs;
+            const ui64 sstCount = logoBlobs.CurSlice->Level0CurSstsNum();
+            const ui64 dataInplacedSize = logoBlobs.GetAllLevelsDataInplaced();
             float occupancy = 1.f - VCtx->GetOutOfSpaceState().GetFreeSpaceShare();
 
             auto now = ctx.Now();

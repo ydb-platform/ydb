@@ -1,4 +1,5 @@
 #include "worker.h"
+#include "worker_abi.h"
 #include "compile_mkql.h"
 
 #include <yql/essentials/ast/yql_expr.h>
@@ -17,8 +18,10 @@
 #include <yql/essentials/minikql/computation/mkql_computation_node.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_impl.h>
+#include <yql/essentials/minikql/computation/mkql_external_node_invalidator.h>
 #include <yql/essentials/providers/common/mkql/yql_provider_mkql.h>
 #include <yql/essentials/providers/common/mkql/yql_type_mkql.h>
+#include <yql/essentials/providers/common/schema/mkql/yql_mkql_schema.h>
 
 #include <library/cpp/random_provider/random_provider.h>
 #include <library/cpp/time_provider/time_provider.h>
@@ -46,14 +49,16 @@ TWorkerGraph::TWorkerGraph(
     ui64 nativeYtTypeFlags,
     TMaybe<ui64> deterministicTimeProviderSeed,
     TLangVersion langver,
-    bool insideEvaluation)
-    : ScopedAlloc(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), funcRegistry.SupportsSizedAllocators())
+    bool insideEvaluation,
+    NYql::TRuntimeSettings::TConstPtr runtimeSettings)
+    : ScopedAlloc(__LOCATION__)
     , Env(ScopedAlloc)
     , FuncRegistry(funcRegistry)
     , RandomProvider(CreateDefaultRandomProvider())
     , TimeProvider(deterministicTimeProviderSeed ? CreateDeterministicTimeProvider(*deterministicTimeProviderSeed) : CreateDefaultTimeProvider())
     , LLVMSettings(LLVMSettings)
     , NativeYtTypeFlags(nativeYtTypeFlags)
+    , RuntimeSettings(std::move(runtimeSettings))
 {
     // Build the root MKQL node
     NCommon::TMemoizedTypesMap typeMemoization;
@@ -76,7 +81,7 @@ TWorkerGraph::TWorkerGraph(
 
     // Setup struct types
 
-    NKikimr::NMiniKQL::TProgramBuilder pgmBuilder(Env, FuncRegistry, false, langver);
+    NKikimr::NMiniKQL::TProgramBuilder pgmBuilder(Env, FuncRegistry, /*voidWithEffects=*/false, langver);
     for (ui32 i = 0; i < inputsCount; ++i) {
         const auto* type = static_cast<NKikimr::NMiniKQL::TStructType*>(NCommon::BuildType(TPositionHandle(), *inputTypes[i], pgmBuilder, typeMemoization));
         const auto* originalType = type;
@@ -155,11 +160,12 @@ TWorkerGraph::TWorkerGraph(
         NKikimr::NUdf::EValidatePolicy::Exception,
         LLVMSettings,
         NKikimr::NMiniKQL::EGraphPerProcess::Multi,
-        nullptr,
+        /*stats=*/nullptr,
         countersProvider,
-        nullptr,
-        nullptr,
-        langver);
+        /*secureParamsProvider=*/nullptr,
+        /*logProvider=*/nullptr,
+        langver,
+        RuntimeSettings);
 
     ComputationPattern = NKikimr::NMiniKQL::MakeComputationPattern(
         explorer,
@@ -169,8 +175,26 @@ TWorkerGraph::TWorkerGraph(
 
     ComputationGraph = ComputationPattern->Clone(
         computationPatternOpts.ToComputationOptions(*RandomProvider, *TimeProvider));
-
     ComputationGraph->Prepare();
+    TVector<NKikimr::NMiniKQL::IComputationExternalNode*> externalNodes;
+    // Here is a problem, because invalidation of SelfNodes and Caches is not enough.
+    // We must invalidate all nodes that "depend" on SelfNodes.
+    // By "depend" we mean that these nodes somehow by some code flow can store values from SelfNodes.
+    // But now there is no way to do this.
+    //
+    // So here we invalidate all external nodes to prevent only small subset of problems that we found by tests.
+    for (const auto& node : ComputationGraph->GetNodes()) {
+        if (dynamic_cast<NKikimr::NMiniKQL::IComputationExternalNode*>(node.Get())) {
+            externalNodes.push_back(static_cast<NKikimr::NMiniKQL::IComputationExternalNode*>(node.Get()));
+        }
+    }
+    for (auto* selfNode : SelfNodes) {
+        if (selfNode) {
+            externalNodes.push_back(selfNode);
+        }
+    }
+
+    ExternalNodeInvalidator = NKikimr::NMiniKQL::TComputationExternalNodeInvalidator(externalNodes);
 
     // Scoped alloc acquires itself on construction. We need to release it before returning control to user.
     // Note that scoped alloc releases itself on destruction so it is no problem if the above code throws.
@@ -183,7 +207,7 @@ TWorkerGraph::~TWorkerGraph() {
 }
 
 template <typename TBase>
-TWorker<TBase>::TWorker(
+TWorkerImpl<TBase>::TWorkerImpl(
     TWorkerFactoryPtr factory,
     const TExprNode::TPtr& exprRoot,
     TExprContext& exprCtx,
@@ -199,21 +223,65 @@ TWorker<TBase>::TWorker(
     NKikimr::NUdf::ICountersProvider* countersProvider,
     ui64 nativeYtTypeFlags,
     TMaybe<ui64> deterministicTimeProviderSeed,
-    TLangVersion langver)
+    TLangVersion langver,
+    NYql::TRuntimeSettings::TConstPtr runtimeSettings)
     : WorkerFactory_(std::move(factory))
     , Graph_(exprRoot, exprCtx, serializedProgram, funcRegistry, userData,
              inputTypes, originalInputTypes, rawInputTypes, outputType, rawOutputType,
-             LLVMSettings, countersProvider, nativeYtTypeFlags, deterministicTimeProviderSeed, langver, false)
+             LLVMSettings, countersProvider, nativeYtTypeFlags, deterministicTimeProviderSeed, langver, /*insideEvaluation=*/false,
+             std::move(runtimeSettings))
 {
 }
 
 template <typename TBase>
-inline ui32 TWorker<TBase>::GetInputsCount() const {
+inline ui32 TWorkerImpl<TBase>::GetInputsCount() const {
     return Graph_.InputTypes.size();
 }
 
 template <typename TBase>
-inline const NKikimr::NMiniKQL::TStructType* TWorker<TBase>::GetInputType(ui32 inputIndex, bool original) const {
+void TWorkerImpl<TBase>::InitializeAbi() {
+    auto& api = static_cast<NAbi::TWorkerV1&>(*this);
+    api.Allocator = NKikimr::NMiniKQL::MakeAllocatorApi(Graph_.ScopedAlloc);
+    api.AllocatorScope = {&Graph_.ScopedAlloc,
+                          [](void* context) noexcept {
+                              static_cast<NKikimr::NMiniKQL::TScopedAlloc*>(context)->Acquire();
+                          },
+                          [](void* context) noexcept { static_cast<NKikimr::NMiniKQL::TScopedAlloc*>(context)->Release(); }};
+    api.MemoryUsage = &GetGraph().GetMemInfo();
+    api.ValueBuilder = GetGraph().GetContext().Builder;
+    api.TypeInfoHelper = GetGraph().GetContext().TypeInfoHelper.Get();
+    api.InputsCount = Graph_.InputTypes.size();
+    api.NativeYtTypeFlags = Graph_.NativeYtTypeFlags;
+    api.LLVMSettings = {.Data = Graph_.LLVMSettings.data(), .Size = Graph_.LLVMSettings.size()};
+    api.ScopedAlloc = &Graph_.ScopedAlloc;
+    api.Graph = Graph_.ComputationGraph.Get();
+    api.FunctionRegistry = &Graph_.FuncRegistry;
+    api.TypeEnvironment = &Graph_.Env;
+    api.RuntimeSettings = Graph_.RuntimeSettings.Get();
+    InitializeAbiTypes();
+    using TConcrete = std::conditional_t<std::is_same_v<TBase, IPullStreamWorker>, TPullStreamWorker,
+                                         std::conditional_t<std::is_same_v<TBase, IPullListWorker>, TPullListWorker, TPushStreamWorker>>;
+    auto& worker = static_cast<TConcrete&>(*this);
+    InitializeWorkerOperations(worker);
+    InitializeWorkerTypes(worker);
+    InitializeWorkerMode(worker);
+}
+
+template <typename TBase>
+void TWorkerImpl<TBase>::InitializeAbiTypes() {
+    auto& api = static_cast<NAbi::TWorkerV1&>(*this);
+    AbiInputTypes_.assign(Graph_.InputTypes.begin(), Graph_.InputTypes.end());
+    AbiOriginalInputTypes_.assign(Graph_.OriginalInputTypes.begin(), Graph_.OriginalInputTypes.end());
+    AbiRawInputTypes_.assign(Graph_.RawInputTypes.begin(), Graph_.RawInputTypes.end());
+    api.InputTypes = AbiInputTypes_.data();
+    api.OriginalInputTypes = AbiOriginalInputTypes_.data();
+    api.RawInputTypes = AbiRawInputTypes_.data();
+    api.OutputType = Graph_.OutputType;
+    api.RawOutputType = Graph_.RawOutputType;
+}
+
+template <typename TBase>
+inline const NKikimr::NMiniKQL::TStructType* TWorkerImpl<TBase>::GetInputType(ui32 inputIndex, bool original) const {
     const auto& container = original ? Graph_.OriginalInputTypes : Graph_.InputTypes;
 
     YQL_ENSURE(inputIndex < container.size(), "invalid input index (" << inputIndex << ") in GetInputType call");
@@ -222,7 +290,7 @@ inline const NKikimr::NMiniKQL::TStructType* TWorker<TBase>::GetInputType(ui32 i
 }
 
 template <typename TBase>
-inline const NKikimr::NMiniKQL::TStructType* TWorker<TBase>::GetInputType(bool original) const {
+inline const NKikimr::NMiniKQL::TStructType* TWorkerImpl<TBase>::GetInputType(bool original) const {
     const auto& container = original ? Graph_.OriginalInputTypes : Graph_.InputTypes;
 
     YQL_ENSURE(container.size() == 1, "GetInputType() can be used only for single-input programs");
@@ -231,110 +299,108 @@ inline const NKikimr::NMiniKQL::TStructType* TWorker<TBase>::GetInputType(bool o
 }
 
 template <typename TBase>
-inline const NKikimr::NMiniKQL::TStructType* TWorker<TBase>::GetRawInputType(ui32 inputIndex) const {
+inline const NKikimr::NMiniKQL::TStructType* TWorkerImpl<TBase>::GetRawInputType(ui32 inputIndex) const {
     const auto& container = Graph_.RawInputTypes;
     YQL_ENSURE(inputIndex < container.size(), "invalid input index (" << inputIndex << ") in GetInputType call");
     return container[inputIndex];
 }
 
 template <typename TBase>
-inline const NKikimr::NMiniKQL::TStructType* TWorker<TBase>::GetRawInputType() const {
+inline const NKikimr::NMiniKQL::TStructType* TWorkerImpl<TBase>::GetRawInputType() const {
     const auto& container = Graph_.RawInputTypes;
     YQL_ENSURE(container.size() == 1, "GetInputType() can be used only for single-input programs");
     return container[0];
 }
 
 template <typename TBase>
-inline const NKikimr::NMiniKQL::TType* TWorker<TBase>::GetOutputType() const {
+inline const NKikimr::NMiniKQL::TType* TWorkerImpl<TBase>::GetOutputType() const {
     return Graph_.OutputType;
 }
 
 template <typename TBase>
-inline const NKikimr::NMiniKQL::TType* TWorker<TBase>::GetRawOutputType() const {
+inline const NKikimr::NMiniKQL::TType* TWorkerImpl<TBase>::GetRawOutputType() const {
     return Graph_.RawOutputType;
 }
 
 template <typename TBase>
-NYT::TNode TWorker<TBase>::MakeInputSchema(ui32 inputIndex) const {
+NYT::TNode TWorkerImpl<TBase>::MakeInputSchema(ui32 inputIndex) const {
     auto p = WorkerFactory_.lock();
     YQL_ENSURE(p, "Access to destroyed worker factory");
     return p->MakeInputSchema(inputIndex);
 }
 
 template <typename TBase>
-NYT::TNode TWorker<TBase>::MakeInputSchema() const {
+NYT::TNode TWorkerImpl<TBase>::MakeInputSchema() const {
     auto p = WorkerFactory_.lock();
     YQL_ENSURE(p, "Access to destroyed worker factory");
     return p->MakeInputSchema();
 }
 
 template <typename TBase>
-NYT::TNode TWorker<TBase>::MakeOutputSchema() const {
+NYT::TNode TWorkerImpl<TBase>::MakeOutputSchema() const {
     auto p = WorkerFactory_.lock();
     YQL_ENSURE(p, "Access to destroyed worker factory");
     return p->MakeOutputSchema();
 }
 
 template <typename TBase>
-NYT::TNode TWorker<TBase>::MakeOutputSchema(ui32) const {
+NYT::TNode TWorkerImpl<TBase>::MakeOutputSchema(ui32) const {
     auto p = WorkerFactory_.lock();
     YQL_ENSURE(p, "Access to destroyed worker factory");
     return p->MakeOutputSchema();
 }
 
 template <typename TBase>
-NYT::TNode TWorker<TBase>::MakeOutputSchema(TStringBuf) const {
+NYT::TNode TWorkerImpl<TBase>::MakeOutputSchema(TStringBuf) const {
     auto p = WorkerFactory_.lock();
     YQL_ENSURE(p, "Access to destroyed worker factory");
     return p->MakeOutputSchema();
 }
 
 template <typename TBase>
-NYT::TNode TWorker<TBase>::MakeFullOutputSchema() const {
-    auto p = WorkerFactory_.lock();
-    YQL_ENSURE(p, "Access to destroyed worker factory");
-    return p->MakeFullOutputSchema();
+NYT::TNode TWorkerImpl<TBase>::MakeFullOutputSchema() const {
+    return NCommon::TypeToYsonNode(GetOutputType());
 }
 
 template <typename TBase>
-inline NKikimr::NMiniKQL::TScopedAlloc& TWorker<TBase>::GetScopedAlloc() {
+inline NKikimr::NMiniKQL::TScopedAlloc& TWorkerImpl<TBase>::GetScopedAlloc() {
     return Graph_.ScopedAlloc;
 }
 
 template <typename TBase>
-inline NKikimr::NMiniKQL::IComputationGraph& TWorker<TBase>::GetGraph() {
+inline NKikimr::NMiniKQL::IComputationGraph& TWorkerImpl<TBase>::GetGraph() {
     return *Graph_.ComputationGraph;
 }
 
 template <typename TBase>
 inline const NKikimr::NMiniKQL::IFunctionRegistry&
-TWorker<TBase>::GetFunctionRegistry() const {
+TWorkerImpl<TBase>::GetFunctionRegistry() const {
     return Graph_.FuncRegistry;
 }
 
 template <typename TBase>
 inline NKikimr::NMiniKQL::TTypeEnvironment&
-TWorker<TBase>::GetTypeEnvironment() {
+TWorkerImpl<TBase>::GetTypeEnvironment() {
     return Graph_.Env;
 }
 
 template <typename TBase>
-inline const TString& TWorker<TBase>::GetLLVMSettings() const {
+inline const TString& TWorkerImpl<TBase>::GetLLVMSettings() const {
     return Graph_.LLVMSettings;
 }
 
 template <typename TBase>
-inline ui64 TWorker<TBase>::GetNativeYtTypeFlags() const {
+inline ui64 TWorkerImpl<TBase>::GetNativeYtTypeFlags() const {
     return Graph_.NativeYtTypeFlags;
 }
 
 template <typename TBase>
-ITimeProvider* TWorker<TBase>::GetTimeProvider() const {
+ITimeProvider* TWorkerImpl<TBase>::GetTimeProvider() const {
     return Graph_.TimeProvider.Get();
 }
 
 template <typename TBase>
-void TWorker<TBase>::Release() {
+void TWorkerImpl<TBase>::Release() {
     if (auto p = WorkerFactory_.lock()) {
         p->ReturnWorker(this);
     } else {
@@ -343,18 +409,14 @@ void TWorker<TBase>::Release() {
 }
 
 template <typename TBase>
-void TWorker<TBase>::Invalidate() {
+void TWorkerImpl<TBase>::Invalidate() {
     auto& ctx = Graph_.ComputationGraph->GetContext();
-    for (const auto* selfNode : Graph_.SelfNodes) {
-        if (selfNode) {
-            selfNode->InvalidateValue(ctx);
-        }
-    }
+    Graph_.ExternalNodeInvalidator.InvalidateMutables(ctx);
     Graph_.ComputationGraph->InvalidateCaches();
 }
 
 template <typename TBase>
-void TWorker<TBase>::CheckState(bool finish) {
+void TWorkerImpl<TBase>::CheckState(bool finish) {
     PrepareCheckState(finish);
     if (finish) {
         Graph_.ComputationGraph->Invalidate();
@@ -424,7 +486,7 @@ void TPullStreamWorker::Release() {
         }
     }
     HasInput_.clear();
-    TWorker<IPullStreamWorker>::Release();
+    TWorkerImpl<IPullStreamWorker>::Release();
 }
 
 TPullListWorker::~TPullListWorker() {
@@ -500,7 +562,7 @@ void TPullListWorker::Release() {
         }
     }
     HasInput_.clear();
-    TWorker<IPullListWorker>::Release();
+    TWorkerImpl<IPullListWorker>::Release();
 }
 
 void TPullListWorker::PrepareCheckState(bool finish) {
@@ -521,7 +583,6 @@ private:
 public:
     using TCustomListValue::TCustomListValue;
 
-public:
     void SetValue(NKikimr::NUdf::TUnboxedValue&& value) {
         Value_ = std::move(value);
         HasValue_ = true;
@@ -629,26 +690,24 @@ void TPushStreamWorker::OnFinish() {
 
 void TPushStreamWorker::Release() {
     with_lock (GetScopedAlloc()) {
-        Consumer_.Destroy();
+        Consumer_.reset();
         if (SelfNode_) {
             SelfNode_->SetValue(Graph_.ComputationGraph->GetContext(), NKikimr::NUdf::TUnboxedValue::Invalid());
         }
         SelfNode_ = nullptr;
     }
     Finished_ = false;
-    TWorker<IPushStreamWorker>::Release();
+    TWorkerImpl<IPushStreamWorker>::Release();
 }
 
 void TPushStreamWorker::PrepareCheckState(bool finish) {
     Y_UNUSED(finish);
 }
 
-namespace NYql {
-namespace NPureCalc {
-template class TWorker<IPullStreamWorker>;
+namespace NYql::NPureCalc {
+template class TWorkerImpl<IPullStreamWorker>;
 
-template class TWorker<IPullListWorker>;
+template class TWorkerImpl<IPullListWorker>;
 
-template class TWorker<IPushStreamWorker>;
-} // namespace NPureCalc
-} // namespace NYql
+template class TWorkerImpl<IPushStreamWorker>;
+} // namespace NYql::NPureCalc

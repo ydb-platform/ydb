@@ -3,8 +3,11 @@
 #include "defs.h"
 #include "blob_depot_tablet.h"
 #include "closed_interval_set.h"
+#include "coro_tx.h"
 
 #include <util/generic/hash_multi_map.h>
+
+#include <map>
 
 namespace NKikimr::NBlobDepot {
 
@@ -276,6 +279,8 @@ namespace NKikimr::NBlobDepot {
             bool GoingToAssimilate = false;
             ui32 ValueVersion = 0;
             bool UncertainWrite = false;
+            ui32 HotWriteGeneration = 0;
+            ui64 HotWriteSequence = 0;
 
             TValue() = default;
             TValue(TValue&&) = default;
@@ -293,6 +298,8 @@ namespace NKikimr::NBlobDepot {
                 , GoingToAssimilate(proto.GetGoingToAssimilate())
                 , ValueVersion(proto.GetValueVersion())
                 , UncertainWrite(uncertainWrite)
+                , HotWriteGeneration(proto.GetHotWriteGeneration())
+                , HotWriteSequence(proto.GetHotWriteSequence())
             {}
 
             explicit TValue(const NKikimrBlobDepot::TEvCommitBlobSeq::TItem& item) {
@@ -346,6 +353,10 @@ namespace NKikimr::NBlobDepot {
                 if (ValueVersion != proto->GetValueVersion()) {
                     proto->SetValueVersion(ValueVersion);
                 }
+                if (HotWriteSequence) {
+                    proto->SetHotWriteGeneration(HotWriteGeneration);
+                    proto->SetHotWriteSequence(HotWriteSequence);
+                }
             }
 
             static bool Validate(const NKikimrBlobDepot::TEvCommitBlobSeq::TItem& item);
@@ -384,9 +395,29 @@ namespace NKikimr::NBlobDepot {
                     Public != other.Public ||
                     GoingToAssimilate != other.GoingToAssimilate ||
                     ValueVersion != other.ValueVersion ||
-                    UncertainWrite != other.UncertainWrite;
+                    UncertainWrite != other.UncertainWrite ||
+                    HotWriteGeneration != other.HotWriteGeneration ||
+                    HotWriteSequence != other.HotWriteSequence;
             }
         };
+
+        enum class ETrashLoadState {
+            Complete,
+            NeedMore,
+            Loading,
+        };
+
+        static constexpr const char *TrashLoadStateToString(ETrashLoadState state) {
+            switch (state) {
+                case ETrashLoadState::Complete:
+                    return "complete";
+                case ETrashLoadState::NeedMore:
+                    return "need more";
+                case ETrashLoadState::Loading:
+                    return "loading";
+            }
+            return "unknown";
+        }
 
         enum EScanFlags : ui32 {
             INCLUDE_BEGIN = 1,
@@ -401,6 +432,7 @@ namespace NKikimr::NBlobDepot {
             TKey End;
             TScanFlags Flags = {};
             ui64 MaxKeys = 0;
+            bool RequireValueChain = false;
             ui32 PrechargeRows = 0;
             ui64 PrechargeBytes = 0;
 #ifndef NDEBUG
@@ -458,14 +490,55 @@ namespace NKikimr::NBlobDepot {
         std::map<TKey, TValue> Data;
         TClosedIntervalSet<TKey> LoadedKeys; // keys that are already scanned and loaded in the local database
         THashMap<TLogoBlobID, ui32> RefCountBlobs;
-        THashMap<TS3Locator, ui32> RefCountS3;
+        struct TS3PartialReferences {
+            std::map<TKey, ui32> Keys;
+            THashMap<std::pair<ui32, ui32>, ui32> Ranges;
+            ui32 RefCount = 0;
+            ui64 LiveBytes = 0;
+        };
+
+        struct TS3References {
+            ui32 Len;
+            ui32 RefCount = 0;
+            std::unique_ptr<TS3PartialReferences> Partial;
+
+            ui64 GetLiveBytes() const {
+                if (!RefCount) {
+                    return 0;
+                }
+                return !Partial || Partial->RefCount < RefCount ? Len : Partial->LiveBytes;
+            }
+
+            TS3Locator GetLocator(const TS3ObjectKey& key) const {
+                return {.Len = Len, .Generation = key.first, .KeyId = key.second};
+            }
+        };
+
+        THashMap<TS3ObjectKey, TS3References> RefCountS3;
+        std::map<TS3ObjectKey, ui32> PendingS3RefChecks;
+        THashMap<TS3ObjectKey, TInstant> PublishedRetriedS3Puts;
+        bool S3ReferencesLoaded = false;
+        void CheckPendingS3References(NTabletFlatExecutor::TTransactionContext& txc, void* cookie);
+        enum class ES3ReferenceAction { Add, Remove, Discard };
+        void UpdateS3Reference(const TKey& key, const NKikimrBlobDepot::TValueChain& link, TS3Locator locator,
+            ES3ReferenceAction action,
+            std::vector<TS3ObjectKey>* unreferenced = nullptr);
+        template<typename TLocal>
+        bool AccountValueChain(const TKey& key, const TValueChain& chain, ES3ReferenceAction action,
+            TLocal&& accountLocal, std::vector<TS3ObjectKey>* unreferenced = nullptr);
+        void UpdateS3Counters();
         THashMap<std::tuple<ui8, ui32>, TRecordsPerChannelGroup> RecordsPerChannelGroup;
         std::optional<TLogoBlobID> LastAssimilatedBlobId;
         THashSet<std::tuple<ui8, ui32>> AlreadyCutHistory;
         ui64 TotalStoredDataSize = 0;
         ui64 TotalStoredTrashSize = 0;
         ui64 InFlightTrashSize = 0;
+        ui64 HotBytesPendingTrashCommit = 0;
         ui64 TotalS3DataSize = 0;
+        ui64 TotalS3LiveBytes = 0;
+        ui64 NextHotWriteSequence = 1;
+
+        void SetHotWriteOrder(TValue& value);
 
         ui64 LoadRestartTx = 0;
         ui64 LoadRunSuccessorTx = 0;
@@ -474,11 +547,19 @@ namespace NKikimr::NBlobDepot {
         ui64 LoadRestartTxCycles = 0;
         ui64 LoadRunSuccessorTxCycles = 0;
         ui64 LoadTotalCycles = 0;
+        ui64 LoadedTrashRecords = 0;
+
+        ETrashLoadState TrashLoadState = ETrashLoadState::Loading;
+        TString TrashLoadFrom;
 
         friend class TGroupAssimilator;
 
         THashMultiMap<void*, TLogoBlobID> InFlightTrashBlobs; // being committed, but not yet confirmed
-        THashMultiMap<void*, TS3Locator> InFlightTrashS3; // being committed, but not yet confirmed
+        struct TS3TrashItem {
+            TS3Locator Locator;
+            bool WatchForLatePut;
+        };
+        THashMultiMap<void*, TS3TrashItem> InFlightTrashS3; // being committed, but not yet confirmed
         THashSet<TLogoBlobID> AllInFlightTrashBlobs;
 
         class TTxIssueGC;
@@ -552,8 +633,12 @@ namespace NKikimr::NBlobDepot {
                 }
                 while (rowset.IsValid()) {
                     TKey key = TKey::FromBinaryKey(rowset.GetKey(), Data->Self->Config);
-                    STLOG(PRI_TRACE, BLOB_DEPOT, BDT46, "ScanRange.Load", (Id, Data->Self->GetLogId()), (Left, left),
-                        (Right, right), (Key, key));
+                    YDB_LOG_TRACE_COMP(BLOB_DEPOT, "ScanRange.Load",
+                        {"marker", "BDT46"},
+                        {"id", Data->Self->GetLogId()},
+                        {"left", left},
+                        {"right", right},
+                        {"key", key});
                     if (left < key && key < right) {
                         TValue* const value = Data->AddDataOnLoad(key, rowset.template GetValue<Schema::Data::Value>(),
                             rowset.template GetValueOrDefault<Schema::Data::UncertainWrite>());
@@ -585,8 +670,13 @@ namespace NKikimr::NBlobDepot {
 
         template<typename TCallback>
         bool ScanRange(TScanRange& range, NTabletFlatExecutor::TTransactionContext *txc, bool *progress, TCallback&& callback) {
-            STLOG(PRI_TRACE, BLOB_DEPOT, BDT76, "ScanRange", (Id, Self->GetLogId()), (Begin, range.Begin), (End, range.End),
-                (Flags, range.Flags), (MaxKeys, range.MaxKeys));
+            YDB_LOG_TRACE_COMP(BLOB_DEPOT, "ScanRange",
+                {"marker", "BDT76"},
+                {"id", Self->GetLogId()},
+                {"begin", range.Begin},
+                {"end", range.End},
+                {"flags", range.Flags},
+                {"maxKeys", range.MaxKeys});
 
             const bool reverse = range.Flags & EScanFlags::REVERSE;
             TLoadRangeFromDB loader{this, range, progress};
@@ -599,6 +689,9 @@ namespace NKikimr::NBlobDepot {
 #ifndef NDEBUG
                 Y_ABORT_UNLESS(range.KeysInRange.insert(key).second); // ensure that the generated key is unique
 #endif
+                if (range.RequireValueChain && value.ValueChain.empty()) {
+                    return true;
+                }
                 if (!callback(key, value) || !--range.MaxKeys) {
                     return false; // scan aborted by user or finished scanning the required range
                 } else {
@@ -610,8 +703,14 @@ namespace NKikimr::NBlobDepot {
             const auto& from = reverse ? TKey::Min() : range.Begin;
             const auto& to = reverse ? range.End : TKey::Max();
             LoadedKeys.EnumInRange(from, to, reverse, [&](const TKey& left, const TKey& right, bool isRangeLoaded) {
-                STLOG(PRI_TRACE, BLOB_DEPOT, BDT83, "ScanRange.Step", (Id, Self->GetLogId()), (Left, left), (Right, right),
-                    (IsRangeLoaded, isRangeLoaded), (From, from), (To, to));
+                YDB_LOG_TRACE_COMP(BLOB_DEPOT, "ScanRange.Step",
+                    {"marker", "BDT83"},
+                    {"id", Self->GetLogId()},
+                    {"left", left},
+                    {"right", right},
+                    {"isRangeLoaded", isRangeLoaded},
+                    {"from", from},
+                    {"to", to});
                 if (!isRangeLoaded) {
                     // we have to load range (left, right), not including both ends
                     Y_ABORT_UNLESS(txc && progress);
@@ -681,10 +780,19 @@ namespace NKikimr::NBlobDepot {
         void UpdateKey(const TKey& key, const NKikimrBlobDepot::TEvCommitBlobSeq::TItem& item,
             NTabletFlatExecutor::TTransactionContext& txc, void *cookie);
 
+        bool ReplaceValueForCooling(const TKey& key, ui32 expectedVersion, const TValueChain& expectedChain,
+            TValueChain replacement, NTabletFlatExecutor::TTransactionContext& txc, void *cookie);
+
         void BindToBlob(const TKey& key, TBlobSeqId blobSeqId, bool keep, bool doNotKeep,
             NTabletFlatExecutor::TTransactionContext& txc, void *cookie);
 
-        void AddToS3Trash(TS3Locator locator, NTabletFlatExecutor::TTransactionContext& txc, void *cookie);
+        void TrackPublishedRetriedPut(TS3Locator locator, TInstant retireAt);
+        enum class ES3PutOutcome { NotStored, Stored, MayArriveLate };
+        void FinishS3Put(TS3Locator locator, ES3PutOutcome outcome, bool published,
+            NTabletFlatExecutor::TTransactionContext& txc, void *cookie);
+        void DiscardAgentS3Puts(std::vector<TS3Locator> locators, ES3PutOutcome outcome);
+        void AddToS3Trash(TS3Locator locator, NTabletFlatExecutor::TTransactionContext& txc, void *cookie,
+            TInstant retireAt = {});
 
         void MakeKeyCertain(const TKey& key);
         void HandleCommitCertainKeys();
@@ -698,6 +806,20 @@ namespace NKikimr::NBlobDepot {
         void AddTrashOnLoad(TLogoBlobID id);
         void AddGenStepOnLoad(ui8 channel, ui32 groupId, TGenStep issuedGenStep, TGenStep confirmedGenStep);
 
+        enum class EMoveDataReplaceResult {
+            Replaced,
+            KeyChanged,
+            KeyMissing,
+        };
+
+        EMoveDataReplaceResult ReplaceLocatorForMoveData(const TKey& key, ui32 valueChainIndex,
+            ui32 expectedValueVersion, const NKikimrBlobDepot::TBlobLocator& oldLocator,
+            const NKikimrBlobDepot::TBlobLocator& newLocator,
+            NTabletFlatExecutor::TTransactionContext& txc, void *cookie);
+
+        std::unordered_set<std::tuple<ui8, ui32>> PrepareCheckTrash(const THashSet<ui32>& groups);
+        bool IsBlobReferenced(TLogoBlobID id) const;
+
         bool UpdateKeepState(TKey key, EKeepState keepState, NTabletFlatExecutor::TTransactionContext& txc, void *cookie);
         void DeleteKey(const TKey& key, NTabletFlatExecutor::TTransactionContext& txc, void *cookie);
         void CommitTrash(void *cookie);
@@ -707,13 +829,16 @@ namespace NKikimr::NBlobDepot {
         void OnCommitConfirmedGC(ui8 channel, ui32 groupId, std::vector<TLogoBlobID> trashDeleted);
         bool OnBarrierShift(ui64 tabletId, ui8 channel, bool hard, TGenStep previous, TGenStep current, ui32& maxItems,
             NTabletFlatExecutor::TTransactionContext& txc, void *cookie);
+        // Drop every key of a completely deleted tablet (Max<ui32>() block), on all channels at once;
+        // returns false when it ran out of maxItems and has to be called again.
+        bool OnTabletDeleted(ui64 tabletId, ui32& maxItems, NTabletFlatExecutor::TTransactionContext& txc,
+            void *cookie);
         void CollectTrashByHardBarrier(ui8 channel, ui32 groupId, TGenStep hardGenStep,
             const std::function<bool(TLogoBlobID)>& callback);
         void OnCommitHardGC(ui8 channel, ui32 groupId, TGenStep hardGenStep);
         void TrimChannelHistory(ui8 channel, ui32 groupId, std::vector<TLogoBlobID> trashDeleted);
 
         void AddFirstMentionedBlob(TLogoBlobID id);
-        void AddFirstMentionedBlob(TS3Locator locator);
         void AccountBlob(TLogoBlobID id, bool add);
 
         bool CanBeCollected(TBlobSeqId id) const;
@@ -726,7 +851,7 @@ namespace NKikimr::NBlobDepot {
                 callback(key, value);
             }
             for (const auto& [key, value] : RefCountS3) {
-                callback(key, value);
+                callback(value.GetLocator(key), value.RefCount);
             }
         }
 
@@ -740,21 +865,29 @@ namespace NKikimr::NBlobDepot {
             }
         }
 
+        enum class ELoadTrashResult {
+            NotReady,
+            BatchFull,
+            Complete,
+        };
+
         void StartLoad();
-        bool LoadTrash(NTabletFlatExecutor::TTransactionContext& txc, TString& from, bool& progress);
-        bool LoadTrashS3(NTabletFlatExecutor::TTransactionContext& txc, TS3Locator& from, bool& progress);
+        ELoadTrashResult LoadTrash(NTabletFlatExecutor::TTransactionContext& txc, TString& from, bool& progress);
         void OnLoadComplete();
         bool IsLoaded() const { return Loaded; }
         bool IsKeyLoaded(const TKey& key) const { return Loaded || LoadedKeys[key]; }
+        bool IsTrashFullyLoaded() const;
+
+        ETrashLoadState GetTrashLoadState() const;
+        ui64 GetLoadedTrashRecords() const;
 
         bool EnsureKeyLoaded(const TKey& key, NTabletFlatExecutor::TTransactionContext& txc, bool *progress = nullptr);
 
         template<typename TRecord>
         bool LoadMissingKeys(const TRecord& record, NTabletFlatExecutor::TTransactionContext& txc);
 
-        std::optional<TString> CheckKeyAgainstBarrier(const TKey& key);
+        std::optional<TString> CheckKeyAgainstBarrier(const TKey& key, bool issueKeep = false);
 
-        bool IsUseful(const TS3Locator& locator) const;
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -778,7 +911,11 @@ namespace NKikimr::NBlobDepot {
         ui64 GetTotalStoredDataSize() const { return TotalStoredDataSize; }
         ui64 GetTotalStoredTrashSize() const { return TotalStoredTrashSize; }
         ui64 GetInFlightTrashSize() const { return InFlightTrashSize; }
+        ui64 GetHotBytesPendingTrashCommit() const { return HotBytesPendingTrashCommit; }
         ui64 GetTotalS3DataSize() const { return TotalS3DataSize; }
+        ui64 GetTotalS3LiveBytes() const { return TotalS3LiveBytes; }
+        bool IsS3ObjectReferenced(const TS3Locator& locator) const;
+        const std::map<TKey, ui32>& GetS3PartialKeys(const TS3ObjectKey& key) const;
 
         void RenderMainPage(IOutputStream& s);
 
@@ -801,6 +938,18 @@ namespace NKikimr::NBlobDepot {
             TGenStep confirmedGenStep);
 
         void ExecuteHardGC(ui8 channel, ui32 groupId, TGenStep hardGenStep);
+
+        bool IssueLoadTrashBatch();
+        void OnLoadTrashBatchComplete(ELoadTrashResult result);
+
+        class TLoadCycleAccounting;
+        template<typename TTable, typename F>
+        void LoadS3Table(TCoroTx::TContextBase& tx, TLoadCycleAccounting& accounting, F&& process);
+
+        void FinishLoadTx(TLoadCycleAccounting& accounting, TCoroTx::TContextBase& tx);
+        void RunLoadSuccessorTx(TLoadCycleAccounting& accounting, TCoroTx::TContextBase& tx);
+        void RestartLoadTx(TLoadCycleAccounting& accounting, TCoroTx::TContextBase& tx, bool progress);
+        ELoadTrashResult RunLoadTrashLoop(TCoroTx::TContextBase& tx, TLoadCycleAccounting& accounting, TString& from);
     };
 
     Y_DECLARE_OPERATORS_FOR_FLAGS(TBlobDepot::TData::TScanFlags);

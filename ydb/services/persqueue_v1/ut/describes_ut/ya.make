@@ -6,9 +6,10 @@ ADDINCL(
 
 FORK_SUBTESTS()
 
-IF (SANITIZER_TYPE == "thread" OR WITH_VALGRIND)
+REQUIREMENTS(cpu:1)
+IF (SANITIZER_TYPE == "thread")
     SIZE(LARGE)
-    TAG(ya:fat)
+    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
     REQUIREMENTS(ram:32)
 ELSE()
     SIZE(MEDIUM)
@@ -20,11 +21,11 @@ SRCS(
 )
 
 PEERDIR(
-    ydb/core/testlib/default
     ydb/core/client/server
-    ydb/services/persqueue_v1
-    ydb/public/sdk/cpp/src/client/persqueue_public/ut/ut_utils
+    ydb/core/persqueue/public/describer
+    ydb/core/testlib/default
     ydb/public/api/grpc
+    ydb/public/sdk/cpp/src/client/persqueue_public/ut/ut_utils
 )
 
 YQL_LAST_ABI_VERSION()

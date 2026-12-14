@@ -29,10 +29,10 @@ Y_UNIT_TEST_SUITE(TPipeCacheTest) {
         };
     };
 
-    class TCustomTablet : public TActor<TCustomTablet>, public NTabletFlatExecutor::TTabletExecutedFlat {
+    class TCustomTablet : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TCustomTablet>>, public NTabletFlatExecutor::TTabletExecutedFlat {
     public:
         TCustomTablet(const TActorId& tablet, TTabletStorageInfo* info)
-            : TActor(&TThis::StateInit)
+            : TTabletActor(&TThis::StateInit)
             , TTabletExecutedFlat(info, tablet, nullptr)
         { }
 
@@ -174,6 +174,12 @@ Y_UNIT_TEST_SUITE(TPipeCacheTest) {
             [](const TActorId& tablet, TTabletStorageInfo* info) {
                 return new TCustomTablet(tablet, info);
             });
+
+        {
+            TDispatchOptions options;
+            options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTablet::EvBoot, 1));
+            runtime.DispatchEvents(options);
+        }
 
         auto config = MakeIntrusive<TPipePerNodeCacheConfig>();
         auto cacheActor = runtime.Register(CreatePipePerNodeCache(config));

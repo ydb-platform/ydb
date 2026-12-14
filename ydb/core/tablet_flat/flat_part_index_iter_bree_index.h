@@ -18,7 +18,7 @@ class TPartGroupBtreeIndexIter : public IPartGroupIndexIter {
     using TBtreeIndexMeta = NPage::TBtreeIndexMeta;
 
     struct TNodeState {
-        TPageId PageId;
+        TPageRef Ref;
         TRowId BeginRowId;
         TRowId EndRowId;
         TCellsIterable BeginKey;
@@ -26,8 +26,13 @@ class TPartGroupBtreeIndexIter : public IPartGroupIndexIter {
         std::optional<TBtreeIndexNode> Node;
         std::optional<TRecIdx> Pos;
 
-        TNodeState(TPageId pageId, TRowId beginRowId, TRowId endRowId, TCellsIterable beginKey, TCellsIterable endKey)
-            : PageId(pageId)
+        TNodeState(
+                const TPageRef& ref,
+                TRowId beginRowId,
+                TRowId endRowId,
+                TCellsIterable beginKey,
+                TCellsIterable endKey)
+            : Ref(ref)
             , BeginRowId(beginRowId)
             , EndRowId(endRowId)
             , BeginKey(beginKey)
@@ -115,12 +120,13 @@ public:
         , GroupId(groupId)
         , GroupInfo(Part->Scheme->GetLayout(GroupId))
         , Meta(Part->IndexPages.GetBTree(GroupId))
-        , State(Reserve(Meta.LevelCount + 1))
+        , State(Reserve(Meta.LevelCount() + 1))
     {
         const static TCellsIterable EmptyKey(static_cast<const char*>(nullptr), TColumns());
-        State.emplace_back(Meta.GetPageId(), 0, GetEndRowId(), EmptyKey, EmptyKey);
+        TPageRef root = Meta.HasRootV2() ? TPageRef(Meta.RootV2) : TPageRef(Meta.RootV1PageId());
+        State.emplace_back(root, 0, GetEndRowId(), EmptyKey, EmptyKey);
     }
-    
+
     EReady Seek(TRowId rowId) override {
         if (rowId >= GetEndRowId()) {
             return Exhaust();
@@ -180,7 +186,7 @@ public:
     EReady Next() override {
         Y_ENSURE(!IsExhausted());
 
-        if (Meta.LevelCount == 0) {
+        if (Meta.LevelCount() == 0) {
             return Exhaust();
         }
 
@@ -194,7 +200,7 @@ public:
             PushNextState(*State.back().Pos + 1);
         }
 
-        for (ui32 level : xrange<ui32>(State.size() - 1, Meta.LevelCount)) {
+        for (ui32 level : xrange<ui32>(State.size() - 1, Meta.LevelCount())) {
             if (!TryLoad(State[level])) {
                 // exiting with an intermediate state
                 Y_DEBUG_ABORT_UNLESS(!IsLeaf() && !IsExhausted());
@@ -211,7 +217,7 @@ public:
     EReady Prev() override {
         Y_ENSURE(!IsExhausted());
 
-        if (Meta.LevelCount == 0) {
+        if (Meta.LevelCount() == 0) {
             return Exhaust();
         }
 
@@ -225,7 +231,7 @@ public:
             PushNextState(*State.back().Pos - 1);
         }
 
-        for (ui32 level : xrange<ui32>(State.size() - 1, Meta.LevelCount)) {
+        for (ui32 level : xrange<ui32>(State.size() - 1, Meta.LevelCount())) {
             if (!TryLoad(State[level])) {
                 // exiting with an intermediate state
                 Y_DEBUG_ABORT_UNLESS(!IsLeaf() && !IsExhausted());
@@ -249,9 +255,13 @@ public:
         return Meta.GetRowCount();
     }
 
-    TPageId GetPageId() const override {
+    TPageLocation GetLocation() const override {
+        return ResolvePageLocation(Part, *GetStoredPageRef(), GroupId);
+    }
+
+    const TPageRef* GetStoredPageRef() const override {
         Y_ENSURE(IsLeaf());
-        return State.back().PageId;
+        return &State.back().Ref;
     }
 
     TRowId GetRowId() const override {
@@ -298,7 +308,7 @@ private:
             State[0].Pos = { };
         }
 
-        for (ui32 level : xrange<ui32>(State.size() - 1, Meta.LevelCount)) {
+        for (ui32 level : xrange<ui32>(State.size() - 1, Meta.LevelCount())) {
             auto &state = State[level];
             Y_DEBUG_ABORT_UNLESS(seek.BelongsTo(state));
             if (!TryLoad(state)) {
@@ -307,7 +317,7 @@ private:
                 return EReady::Page;
             }
             auto pos = seek.Do(state);
-            
+
             PushNextState(pos);
         }
 
@@ -320,7 +330,7 @@ private:
     bool IsRoot() const noexcept {
         return State.size() == 1;
     }
-    
+
     bool IsExhausted() const noexcept {
         return State[0].Pos == Max<TRecIdx>();
     }
@@ -328,7 +338,7 @@ private:
     bool IsLeaf() const noexcept {
         // Note: it is possible to have 0 levels in B-Tree
         // so we may have exhausted state with leaf (data) node
-        return State.size() == Meta.LevelCount + 1 && !IsExhausted();
+        return State.size() == Meta.LevelCount() + 1 && !IsExhausted();
     }
 
     EReady Exhaust() {
@@ -344,15 +354,14 @@ private:
         Y_ENSURE(pos < current.Node->GetChildrenCount(), "Should point to some child");
         current.Pos.emplace(pos);
 
-        auto& child = current.Node->GetShortChild(pos);
-
-        TPageId pageId = child.GetPageId();
-        TRowId beginRowId = pos ? current.Node->GetShortChild(pos - 1).GetRowCount() : current.BeginRowId;
-        TRowId endRowId = child.GetRowCount();
+        bool isLeafLevel = State.size() == Meta.LevelCount();
+        auto ref = current.Node->GetChild(pos, isLeafLevel);
+        TRowId beginRowId = pos ? current.Node->GetChildRowCount(pos - 1) : current.BeginRowId;
+        TRowId endRowId = current.Node->GetChildRowCount(pos);
         TCellsIterable beginKey = pos ? current.Node->GetKeyCellsIterable(pos - 1, GroupInfo.ColsKeyIdx) : current.BeginKey;
         TCellsIterable endKey = pos < current.Node->GetKeysCount() ? current.Node->GetKeyCellsIterable(pos, GroupInfo.ColsKeyIdx) : current.EndKey;
-        
-        State.emplace_back(pageId, beginRowId, endRowId, beginKey, endKey);
+
+        State.emplace_back(ref, beginRowId, endRowId, beginKey, endKey);
     }
 
     bool TryLoad(TNodeState& state) {
@@ -360,9 +369,12 @@ private:
             return true;
         }
 
-        auto page = Env->TryGetPage(Part, state.PageId, {});
+        const auto* location = std::get_if<TPageLocation>(&state.Ref);
+        const auto* page = location
+            ? Env->TryGetIndexPage(Part, *location, GroupId)
+            : Env->TryGetIndexPageById(Part, std::get<TPageId>(state.Ref), GroupId);
         if (page) {
-            state.Node.emplace(*page);
+            state.Node.emplace(*page, Meta.HasRootV2());
             return true;
         }
         return false;

@@ -3,19 +3,39 @@
 #include <ydb/core/blobstorage/vdisk/common/blobstorage_dblogcutter.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
 
+#include <deque>
+#include <optional>
+#include <utility>
+
 namespace NKikimr {
 
 class TMetadataActor : public TActor<TMetadataActor> {
-    TIntrusivePtr<TMetadataContext> MetadataCtx;
+    TIntrusivePtr<TVDiskLogContext> LogCtx;
     NKikimrVDiskData::TMetadataEntryPoint MetadataEntryPoint;
 
+    struct TPendingCommit {
+        TActorId Sender;
+        ui64 Cookie;
+        std::optional<NKikimrVDiskData::TElectionState> ElectionState;
+    };
+
     ui64 CurEntryPointLsn = 0;
-    TActorId CommitNotifyId;
+    ui64 DeferredCutLsn = 0;
+    std::deque<TPendingCommit> PendingCommits;
     bool CommitInFlight = false;
+    std::optional<TPendingCommit> InFlightCommit;
 
     void WriteEntryPoint() {
         if (CommitInFlight) {
             return;
+        }
+
+        if (!PendingCommits.empty()) {
+            InFlightCommit = std::move(PendingCommits.front());
+            PendingCommits.pop_front();
+            if (InFlightCommit->ElectionState) {
+                MetadataEntryPoint.MutableElection()->CopyFrom(*InFlightCommit->ElectionState);
+            }
         }
 
         NPDisk::TCommitRecord commitRecord;
@@ -24,52 +44,62 @@ class TMetadataActor : public TActor<TMetadataActor> {
         TRcBuf data(TRcBuf::Uninitialized(MetadataEntryPoint.ByteSizeLong()));
         const bool success = MetadataEntryPoint.SerializeToArray(
                 reinterpret_cast<uint8_t*>(data.UnsafeGetDataMut()), data.GetSize());
-        Y_VERIFY_S(success, MetadataCtx->VCtx->VDiskLogPrefix);
+        Y_VERIFY_S(success, LogCtx->VCtx->VDiskLogPrefix);
 
-        TLsnSeg seg = MetadataCtx->LsnMngr->AllocLsnForLocalUse();
+        TLsnSeg seg = LogCtx->LsnMngr->AllocLsnForLocalUse();
 
-        auto msg = std::make_unique<NPDisk::TEvLog>(MetadataCtx->PDiskCtx->Dsk->Owner,
-            MetadataCtx->PDiskCtx->Dsk->OwnerRound, TLogSignature::SignatureMetadata,
-            commitRecord, data, seg, nullptr);
+        auto msg = std::make_unique<NPDisk::TEvLog>(LogCtx->PDiskCtx->Dsk->Owner,
+            LogCtx->PDiskCtx->Dsk->OwnerRound, TLogSignature::SignatureMetadata,
+            commitRecord, data, seg, nullptr, TWriteSource::MetadataCommit,
+            NPDisk::TEvLog::TCallback());
 
-        Send(MetadataCtx->LoggerId, msg.release());
+        Send(LogCtx->LoggerId, msg.release());
 
         CommitInFlight = true;
     }
 
     void Handle(TEvCommitVDiskMetadata::TPtr& ev) {
-        if (!AppData()->FeatureFlags.GetEnableTinyDisks()) {
-            Send(ev->Sender, new TEvCommitVDiskMetadataDone);
+        if (!LogCtx->WriteMetadata) {
+            const auto status = ev->Get()->ElectionState ? NKikimrProto::ERROR : NKikimrProto::OK;
+            Send(ev->Sender, new TEvCommitVDiskMetadataDone(status), 0, ev->Cookie);
             return;
         }
 
-        CommitNotifyId = ev->Sender;
+        PendingCommits.push_back({ev->Sender, ev->Cookie, ev->Get()->ElectionState});
         WriteEntryPoint();
     }
 
     void Handle(NPDisk::TEvLogResult::TPtr& ev) {
-        CHECK_PDISK_RESPONSE(MetadataCtx->VCtx, ev, TActivationContext::AsActorContext());
+        CHECK_PDISK_RESPONSE(LogCtx->VCtx, ev, TActivationContext::AsActorContext());
 
         CommitInFlight = false;
+        auto inFlightCommit = std::exchange(InFlightCommit, std::nullopt);
 
         if (ev->Get()->Status == NKikimrProto::OK) {
             CurEntryPointLsn = ev->Get()->Results.back().Lsn;
-            if (CommitNotifyId) {
-                Send(CommitNotifyId, new TEvCommitVDiskMetadataDone);
-                CommitNotifyId = {};
+            if (inFlightCommit) {
+                Send(inFlightCommit->Sender, new TEvCommitVDiskMetadataDone(NKikimrProto::OK), 0,
+                    inFlightCommit->Cookie);
             }
-            Send(MetadataCtx->LogCutterId, new TEvVDiskCutLog(TEvVDiskCutLog::Metadata, CurEntryPointLsn));
+            Send(LogCtx->LogCutterId, new TEvVDiskCutLog(TEvVDiskCutLog::Metadata, CurEntryPointLsn));
+            if (!PendingCommits.empty() || CurEntryPointLsn < DeferredCutLsn) {
+                WriteEntryPoint();
+            }
         }
     }
 
     void Handle(NPDisk::TEvCutLog::TPtr& ev) {
-        if (!AppData()->FeatureFlags.GetEnableTinyDisks()) {
+        const ui64 lsn = ev->Get()->FreeUpToLsn;
+        if (!LogCtx->WriteMetadata || CurEntryPointLsn >= lsn) {
             return;
         }
 
-        if (CurEntryPointLsn < ev->Get()->FreeUpToLsn) {
-            WriteEntryPoint();
+        // An election write may already have its LSN when PDisk requests a later cut.
+        // Keep the highest such request until a subsequent entry point covers it.
+        if ((InFlightCommit && InFlightCommit->ElectionState) || CurEntryPointLsn < DeferredCutLsn) {
+            DeferredCutLsn = Max(DeferredCutLsn, lsn);
         }
+        WriteEntryPoint();
     }
 
     void HandlePoison(TEvents::TEvPoisonPill::TPtr& /*ev*/, const TActorContext& /*ctx*/) {
@@ -90,18 +120,18 @@ public:
         return NKikimrServices::TActivity::BS_VDISK_METADATA_ACTOR;
     }
 
-    TMetadataActor(TIntrusivePtr<TMetadataContext> metadataCtx,
+    TMetadataActor(const TIntrusivePtr<TVDiskLogContext>& logCtx,
             NKikimrVDiskData::TMetadataEntryPoint metadataEntryPoint)
         : TActor(&TThis::StateFunc)
-        , MetadataCtx(std::move(metadataCtx))
-        , MetadataEntryPoint(std::move(metadataEntryPoint))
+        , LogCtx(logCtx)
+        , MetadataEntryPoint(metadataEntryPoint)
     {}
 };
 
-IActor *CreateMetadataActor(TIntrusivePtr<TMetadataContext>& metadataCtx,
+IActor *CreateMetadataActor(const TIntrusivePtr<TVDiskLogContext>& logCtx,
         NKikimrVDiskData::TMetadataEntryPoint metadataEntryPoint)
 {
-    return new TMetadataActor(metadataCtx, std::move(metadataEntryPoint));
+    return new TMetadataActor(logCtx, metadataEntryPoint);
 }
 
 } // NKikimr

@@ -1,10 +1,16 @@
 #include "hive_impl.h"
 #include "hive_log.h"
 
+#include <util/generic/scope.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::HIVE
+
 namespace NKikimr {
 namespace NHive {
 
 class TTxLoadEverything : public TTransactionBase<THive> {
+    THive::TLoadSideEffects SideEffects;
+
 public:
     TTxLoadEverything(THive *hive)
         : TBase(hive)
@@ -13,18 +19,34 @@ public:
     TTxType GetTxType() const override { return NHive::TXTYPE_LOAD_EVERYTHING; }
 
     bool Execute(TTransactionContext &txc, const TActorContext&) override {
-        BLOG_NOTICE("THive::TTxLoadEverything::Execute");
+        YDB_LOG_NOTICE("THive::TTxLoadEverything::Execute",
+            {"logPrefix", GetLogPrefix()});
+
+        SideEffects.Reset(Self->SelfId());
+        SideEffects.WaitQueueRequested = false;
+        SideEffects.ResourceReactionRequested = false;
+        Y_ABORT_UNLESS(!Self->LoadSideEffects);
+        Self->LoadSideEffects = &SideEffects;
+        Y_DEFER { Self->LoadSideEffects = nullptr; };
 
         TAppData* appData = AppData();
         TDomainsInfo* domainsInfo = appData->DomainsInfo.Get();
         TTabletId rootHiveId = domainsInfo->GetHive();
         bool isRootHive = (rootHiveId == Self->TabletID());
+        const bool bridgeMode = IsBridgeMode(TActivationContext::AsActorContext());
 
         NIceDb::TNiceDb db(txc.DB);
 
+        Self->DataCenters.clear();
+        Self->PendingFollowerUpdates.Updates.clear();
+        Self->ProcessFollowerUpdatesScheduled = false;
+        Self->StopTenantTabletsQueue = {};
+        Self->ResumeTenantTabletsQueue = {};
         Self->Nodes.clear();
+        Self->NodeSegments.clear();
         Self->TabletCategories.clear();
         Self->Tablets.clear();
+        Self->BootAttempts.clear();
         Self->OwnerToTablet.clear();
         Self->ObjectToTabletMetrics.clear();
         Self->TabletTypeToTabletMetrics.clear();
@@ -35,6 +57,18 @@ public:
         Self->Domains.clear();
         Self->BlockedOwners.clear();
         Self->BridgePiles.clear();
+        Self->RecentNodeEvents.Clear();
+        Self->RecentTabletEvents.Clear();
+
+        Self->ResetTotalResourceValues();
+        Self->TabletCounters->Simple()[NHive::COUNTER_NODES_DOWN].Set(0);
+        Self->TabletCounters->Simple()[NHive::COUNTER_NODES_FROZEN].Set(0);
+
+        for (const auto& [_, node] : Self->NodesInfo) {
+            if (auto dcId = node.Location.GetDataCenterId()) {
+                Self->DataCenters.try_emplace(dcId);
+            }
+        }
 
         Self->Domains[Self->RootDomainKey].Path = Self->RootDomainName;
         Self->Domains[Self->RootDomainKey].HiveId = rootHiveId;
@@ -59,6 +93,7 @@ public:
             auto availabilityRowset = db.Table<Schema::TabletAvailabilityRestrictions>().Select();
             auto operationsRowset = db.Table<Schema::OperationsLog>().Select();
             auto bridgePileRowset = db.Table<Schema::BridgePile>().Select();
+            auto groupRowset = db.Table<Schema::Group>().Select();
             if (!tabletRowset.IsReady()
                     || !tabletChannelRowset.IsReady()
                     || !tabletChannelGenRowset.IsReady()
@@ -76,7 +111,8 @@ public:
                     || !categoryRowset.IsReady()
                     || !availabilityRowset.IsReady()
                     || !operationsRowset.IsReady()
-                    || !bridgePileRowset.IsReady())
+                    || !bridgePileRowset.IsReady()
+                    || !groupRowset.IsReady())
                 return false;
         }
 
@@ -191,7 +227,7 @@ public:
         if (Self->CurrentConfig.HasWarmUpEnabled()) {
             Self->WarmUp = Self->CurrentConfig.GetWarmUpEnabled();
         } else {
-            if (IsBridgeMode(TActivationContext::AsActorContext())) {
+            if (bridgeMode) {
                 Self->WarmUp = false;
             } else {
                 Self->WarmUp = Self->CurrentConfig.GetWarmUpEnabled() && !Self->AreWeRootHive();
@@ -235,13 +271,19 @@ public:
 
             // remove after upgrade vvvv
             if (ownerId != TSequencer::NO_OWNER && Self->Keeper.GetOwner(seq.Begin) == TSequencer::NO_OWNER) {
-                BLOG_W("THive::TTxLoadEverything fixing TabletOwners for " << seq << " to " << ownerId);
+                YDB_LOG_WARN("THive::TTxLoadEverything fixing tablet owners for orphaned sequence",
+                    {"logPrefix", GetLogPrefix()},
+                    {"seq", seq},
+                    {"ownerId", ownerId});
                 Self->Keeper.AddOwnedSequence(ownerId, seq);
                 db.Table<Schema::TabletOwners>().Key(seq.Begin, seq.End).Update<Schema::TabletOwners::OwnerId>(ownerId);
             }
 
             if (ownerId == TSequencer::NO_OWNER && !isRootHive && Self->Keeper.GetOwner(seq.Begin) == TSequencer::NO_OWNER) {
-                BLOG_W("THive::TTxLoadEverything fixing TabletOwners for " << seq << " to " << Self->TabletID());
+                YDB_LOG_WARN("THive::TTxLoadEverything fixing tablet owners for orphaned sequence",
+                    {"logPrefix", GetLogPrefix()},
+                    {"seq", seq},
+                    {"selfTabletId", Self->TabletID()});
                 Self->Keeper.AddOwnedSequence(Self->TabletID(), seq);
                 db.Table<Schema::TabletOwners>().Key(seq.Begin, seq.End).Update<Schema::TabletOwners::OwnerId>(Self->TabletID());
             }
@@ -252,7 +294,9 @@ public:
             }
         }
 
-        BLOG_NOTICE("THive::TTxLoadEverything loaded " << numSequences << " sequences");
+        YDB_LOG_NOTICE("THive::TTxLoadEverything loaded sequences",
+            {"logPrefix", GetLogPrefix()},
+            {"numSequences", numSequences});
 
         auto tabletTypeAllowedMetrics = db.Table<Schema::TabletTypeMetrics>().Select();
         if (!tabletTypeAllowedMetrics.IsReady())
@@ -292,11 +336,14 @@ public:
                     domain.SetScaleRecommenderPolicies(domainRowset.GetValue<Schema::SubDomain::ScaleRecommenderPolicies>());
                 }
                 domain.Stopped = domainRowset.GetValueOrDefault<Schema::SubDomain::Stopped>();
+                domain.ParseShrinkingPools(domainRowset.GetValueOrDefault<Schema::SubDomain::ShrinkingStoragePools>());
 
                 if (!domainRowset.Next())
                     return false;
             }
-            BLOG_NOTICE("THive::TTxLoadEverything loaded " << numSubDomains << " subdomains");
+            YDB_LOG_NOTICE("THive::TTxLoadEverything loaded subdomains",
+                {"logPrefix", GetLogPrefix()},
+                {"numSubDomains", numSubDomains});
         }
 
         {
@@ -310,7 +357,9 @@ public:
                 if (!blockedOwnerRowset.Next())
                     return false;
             }
-            BLOG_NOTICE("THive::TTxLoadEverything loaded " << numBlockedOwners << " blocked owners");
+            YDB_LOG_NOTICE("THive::TTxLoadEverything loaded blocked owners",
+                {"logPrefix", GetLogPrefix()},
+                {"numBlockedOwners", numBlockedOwners});
         }
 
         {
@@ -320,17 +369,28 @@ public:
                 return false;
             }
             while (!bridgePileRowset.EndOfSet()) {
-                ++numPiles;
                 TBridgePileId pileId = TBridgePileId::FromLocalDb(bridgePileRowset.GetValue<Schema::BridgePile::Id>());
+                if (!bridgeMode) {
+                    // left from the time the cluster was prepared for bridge mode, before it was rolled back
+                    db.Table<Schema::BridgePile>().Key(pileId.GetLocalDb()).Delete();
+                    if (!bridgePileRowset.Next()) {
+                        return false;
+                    }
+                    continue;
+                }
+                ++numPiles;
                 auto& pileInfo = Self->GetPile(pileId);
                 pileInfo.State = bridgePileRowset.GetValue<Schema::BridgePile::State>();
                 pileInfo.IsPrimary = bridgePileRowset.GetValue<Schema::BridgePile::IsPrimary>();
                 pileInfo.IsPromoted = bridgePileRowset.GetValue<Schema::BridgePile::IsPromoted>();
+                pileInfo.Drain = bridgePileRowset.GetValueOrDefault<Schema::BridgePile::Drain>();
                 if (!bridgePileRowset.Next()) {
                     return false;
                 }
             }
-            BLOG_NOTICE("THive::TTxLoadEverything loaded " << numPiles << " bridge piles");
+            YDB_LOG_NOTICE("THive::TTxLoadEverything loaded bridge piles",
+                {"logPrefix", GetLogPrefix()},
+                {"numPiles", numPiles});
         }
 
         {
@@ -343,19 +403,7 @@ public:
                 TNodeId nodeId = nodeRowset.GetValue<Schema::Node::ID>();
                 TNodeInfo& node = Self->Nodes.emplace(std::piecewise_construct, std::tuple<TNodeId>(nodeId), std::tuple<TNodeId, THive&>(nodeId, *Self)).first->second;
                 node.Local = nodeRowset.GetValue<Schema::Node::Local>();
-                node.SetDown(nodeRowset.GetValue<Schema::Node::Down>());
-                node.SetFreeze(nodeRowset.GetValue<Schema::Node::Freeze>());
-                node.Drain = nodeRowset.GetValueOrDefault<Schema::Node::Drain>();
-                node.DrainInitiators = nodeRowset.GetValueOrDefault<Schema::Node::DrainInitiators>();
-                node.ServicedDomains = nodeRowset.GetValueOrDefault<Schema::Node::ServicedDomains>();
-                node.Statistics = nodeRowset.GetValueOrDefault<Schema::Node::Statistics>();
                 node.Name = nodeRowset.GetValueOrDefault<Schema::Node::Name>();
-                node.BecomeUpOnRestart = nodeRowset.GetValueOrDefault<Schema::Node::BecomeUpOnRestart>(false);
-                if (node.BecomeUpOnRestart) {
-                    // If a node must become up on restart, it must have been down
-                    // That was not persisted to avoid issues with downgrades
-                    node.SetDown(true);
-                }
                 if (nodeRowset.HaveValue<Schema::Node::Location>()) {
                     auto location = nodeRowset.GetValue<Schema::Node::Location>();
                     if (location.HasDataCenter()) {
@@ -363,12 +411,37 @@ public:
                         node.LocationAcquired = true;
                     }
                 }
-                node.DrainSeqNo = nodeRowset.GetValueOrDefault<Schema::Node::DrainSeqNo>();
-                node.BridgePileId = TBridgePileId::FromLocalDb(nodeRowset.GetValueOrDefault<Schema::Node::BridgePileId>());
+                node.ServicedDomains = nodeRowset.GetValueOrDefault<Schema::Node::ServicedDomains>();
                 if (!node.ServicedDomains) {
                     node.ServicedDomains = { Self->RootDomainKey };
                 }
                 node.LastSeenServicedDomains = node.ServicedDomains; // to keep Down and Freeze flags on restarts
+                node.BridgePileId = TBridgePileId::FromLocalDb(nodeRowset.GetValueOrDefault<Schema::Node::BridgePileId>());
+                if (node.BridgePileId && !bridgeMode) {
+                    // the cluster has been prepared for bridge mode and rolled back; piles are not used without bridge
+                    // mode, and the ones nodes had then would split balancing segments with nodes registered later
+                    node.BridgePileId = {};
+                    db.Table<Schema::Node>().Key(nodeId).UpdateToNull<Schema::Node::BridgePileId>();
+                } else if (const auto implicitPileId = NBridge::GetImplicitPileId(Self->BridgeInfo.get());
+                        !node.BridgePileId && implicitPileId) {
+                    // node was registered before the cluster got its single-pile bridge config (it is being converted into
+                    // bridged one), so it implicitly belongs to the only pile; its Local may survive Hive restart and
+                    // register again without the change of actor id, so the pile is assigned here
+                    node.BridgePileId = implicitPileId;
+                    db.Table<Schema::Node>().Key(nodeId).Update<Schema::Node::BridgePileId>(node.BridgePileId.GetLocalDb());
+                }
+                node.Drain = nodeRowset.GetValueOrDefault<Schema::Node::Drain>();
+                node.DrainInitiators = nodeRowset.GetValueOrDefault<Schema::Node::DrainInitiators>();
+                node.Statistics = nodeRowset.GetValueOrDefault<Schema::Node::Statistics>();
+                node.SetDown(nodeRowset.GetValue<Schema::Node::Down>(), EHiveEventReason::LoadedFromDatabase);
+                node.SetFreeze(nodeRowset.GetValue<Schema::Node::Freeze>(), EHiveEventReason::LoadedFromDatabase);
+                node.BecomeUpOnRestart = nodeRowset.GetValueOrDefault<Schema::Node::BecomeUpOnRestart>(false);
+                if (node.BecomeUpOnRestart) {
+                    // If a node must become up on restart, it must have been down
+                    // That was not persisted to avoid issues with downgrades
+                    node.SetDown(true, EHiveEventReason::LoadedFromDatabase);
+                }
+                node.DrainSeqNo = nodeRowset.GetValueOrDefault<Schema::Node::DrainSeqNo>();
                 if (!(bool)node.Local) {
                     // it's safe to call here, because there is no any tablets in the node yet
                     node.BecomeDisconnected();
@@ -376,13 +449,18 @@ public:
                 if (Self->TryToDeleteNode(&node)) {
                     // node is deleted from hashmap
                     db.Table<Schema::Node>().Key(nodeId).Delete();
-                } else if (node.IsUnknown() && node.LocationAcquired) {
-                    Self->AddRegisteredDataCentersNode(node.Location.GetDataCenterId(), node.Id);
+                } else {
+                    if (node.IsUnknown() && node.LocationAcquired) {
+                        Self->AddRegisteredDataCentersNode(node.Location.GetDataCenterId(), node.Id);
+                    }
+                    Self->UpdateNodeSegments(&node);
                 }
                 if (!nodeRowset.Next())
                     return false;
             }
-            BLOG_NOTICE("THive::TTxLoadEverything loaded " << numNodes << " nodes");
+            YDB_LOG_NOTICE("THive::TTxLoadEverything loaded nodes",
+                {"logPrefix", GetLogPrefix()},
+                {"numNodes", numNodes});
         }
 
         {
@@ -399,7 +477,9 @@ public:
                 if (!categoryRowset.Next())
                     return false;
             }
-            BLOG_NOTICE("THive::TTxLoadEverything loaded " << numTabletCategories << " tablet categories");
+            YDB_LOG_NOTICE("THive::TTxLoadEverything loaded tablet categories",
+                {"logPrefix", GetLogPrefix()},
+                {"numTabletCategories", numTabletCategories});
         }
 
         if (auto systemCategoryId = Self->CurrentConfig.GetSystemTabletCategoryId(); systemCategoryId != 0 && Self->TabletCategories.empty()) {
@@ -435,15 +515,11 @@ public:
                 Self->ObjectToTabletMetrics[tablet.ObjectId].IncreaseCount();
                 Self->TabletTypeToTabletMetrics[tablet.Type].IncreaseCount();
                 tablet.NodeFilter.AllowedNodes = tabletRowset.GetValue<Schema::Tablet::AllowedNodes>();
-                if (tabletRowset.HaveValue<Schema::Tablet::AllowedDataCenters>()) {
-                    // this is priority format due to migration issues; when migration is complete, this code will
-                    // be removed
-                    for (const ui32 dcId : tabletRowset.GetValue<Schema::Tablet::AllowedDataCenters>()) {
-                        tablet.NodeFilter.AllowedDataCenters.push_back(DataCenterToString(dcId));
-                    }
-                } else {
-                    tablet.NodeFilter.AllowedDataCenters = tabletRowset.GetValueOrDefault<Schema::Tablet::AllowedDataCenterIds>();
-                }
+                tablet.NodeFilter.BackupPileId = TBridgePileId::FromLocalDb(
+                    tabletRowset.GetValueOrDefault<Schema::Tablet::BackupPileId>());
+                tablet.NodeFilter.BackupPileAddedGeneration =
+                    tabletRowset.GetValueOrDefault<Schema::Tablet::BackupPileAddedGeneration>();
+                tablet.NodeFilter.AllowedDataCenters = tabletRowset.GetValueOrDefault<Schema::Tablet::NewAllowedDataCenterIds>();
                 tablet.DataCentersPreference = tabletRowset.GetValueOrDefault<Schema::Tablet::DataCentersPreference>();
                 TVector<TSubDomainKey> allowedDomains = tabletRowset.GetValueOrDefault<Schema::Tablet::AllowedDomains>();
                 TSubDomainKey objectDomain = TSubDomainKey(tabletRowset.GetValueOrDefault<Schema::Tablet::ObjectDomain>());
@@ -474,15 +550,21 @@ public:
                 tablet.LockedToActor = tabletRowset.GetValueOrDefault<Schema::Tablet::LockedToActor>();
                 tablet.LockedReconnectTimeout = TDuration::MilliSeconds(tabletRowset.GetValueOrDefault<Schema::Tablet::LockedReconnectTimeout>());
                 if (tablet.LockedToActor) {
+                    if (tablet.NodeId != 0) {
+                        // A lock suppresses local execution; discard stale placement from older versions.
+                        tablet.NodeId = 0;
+                        db.Table<Schema::Tablet>().Key(tabletId).Update<Schema::Tablet::LeaderNode>(0);
+                    }
                     TNodeId nodeId = tablet.LockedToActor.NodeId();
                     auto it = Self->Nodes.find(nodeId);
                     if (it == Self->Nodes.end()) {
                         // Tablet was locked to a node that had no local service
                         it = Self->Nodes.emplace(std::piecewise_construct, std::tuple<TNodeId>(nodeId), std::tuple<TNodeId, THive&>(nodeId, *Self)).first;
+                        Self->UpdateNodeSegments(&it->second);
                     }
                     it->second.LockedTablets.insert(&tablet);
                     if (Self->CurrentConfig.GetLockedTabletsSendMetrics()) {
-                        tablet.BecomeUnknown(tablet.Hive.FindNode(tablet.LockedToActor.NodeId()));
+                        tablet.BecomeUnknown(&it->second);
                     }
                 }
 
@@ -491,6 +573,7 @@ public:
                 tablet.ChannelProfileReassignReason = tabletRowset.GetValueOrDefault<Schema::Tablet::ReassignReason>();
                 tablet.Statistics = tabletRowset.GetValueOrDefault<Schema::Tablet::Statistics>();
                 tablet.StoppedByTenant = tabletRowset.GetValueOrDefault<Schema::Tablet::StoppedByTenant>();
+                tablet.IsBackup = tabletRowset.GetValueOrDefault<Schema::Tablet::IsBackup>();
 
                 TDomainInfo* domain = Self->FindDomain(objectDomain);
                 if (domain) {
@@ -502,26 +585,35 @@ public:
                 }
 
                 if (tablet.NodeId == 0) {
-                    tablet.BecomeStopped();
+                    if (tablet.IsDeleting()
+                            || !tablet.LockedToActor
+                            || !Self->CurrentConfig.GetLockedTabletsSendMetrics())
+                    {
+                        tablet.BecomeStopped(EHiveEventReason::LoadedFromDatabase);
+                    }
                 } else {
                     auto it = Self->Nodes.find(tablet.NodeId);
                     if (it != Self->Nodes.end() && it->second.IsUnknown()) {
                         tablet.BecomeUnknown(&it->second);
                     } else {
                         tablet.NodeId = 0;
-                        tablet.BecomeStopped();
+                        tablet.BecomeStopped(EHiveEventReason::LoadedFromDatabase);
                     }
                 }
                 tablet.InitTabletMetrics();
 
                 tablet.TabletStorageInfo.Reset(new TTabletStorageInfo(tabletId, tablet.Type));
                 tablet.TabletStorageInfo->Version = tabletRowset.GetValueOrDefault<Schema::Tablet::TabletStorageVersion>();
+                tablet.ConfirmedStorageVersion =
+                    tabletRowset.GetValueOrDefault<Schema::Tablet::ConfirmedStorageVersion>();
                 tablet.TabletStorageInfo->TenantPathId = tablet.GetTenant();
 
                 if (!tabletRowset.Next())
                     return false;
             }
-            BLOG_NOTICE("THive::TTxLoadEverything loaded " << numTablets << " tablets");
+            YDB_LOG_NOTICE("THive::TTxLoadEverything loaded tablets",
+                {"logPrefix", GetLogPrefix()},
+                {"numTablets", numTablets});
         }
 
         {
@@ -560,8 +652,10 @@ public:
                 if (!tabletChannelRowset.Next())
                     return false;
             }
-            BLOG_NOTICE("THive::TTxLoadEverything loaded " << numTabletChannels << " tablet/channel pairs ("
-                    << numMissingTablets << " for missing tablets)");
+            YDB_LOG_NOTICE("THive::TTxLoadEverything loaded tablet channel pairs",
+                {"logPrefix", GetLogPrefix()},
+                {"numTabletChannels", numTabletChannels},
+                {"numMissingTablets", numMissingTablets});
         }
 
         {
@@ -584,7 +678,8 @@ public:
                         tablet->TabletStorageInfo->Channels.emplace_back();
                         tablet->TabletStorageInfo->Channels.back().Channel = tablet->TabletStorageInfo->Channels.size() - 1;
                     }
-                    TTabletChannelInfo::THistoryEntry entry(generationId, groupId, timestamp);
+                    ui32 version = tabletChannelGenRowset.GetValueOrDefault<Schema::TabletChannelGen::Version>();
+                    TTabletChannelInfo::THistoryEntry entry(generationId, groupId, timestamp, version);
                     auto deletedAtGeneration = tabletChannelGenRowset.GetValueOrDefault<Schema::TabletChannelGen::DeletedAtGeneration>();
                     if (deletedAtGeneration) {
                         tablet->DeletedHistory.emplace(channelId, entry, deletedAtGeneration);
@@ -598,14 +693,18 @@ public:
                 if (!tabletChannelGenRowset.Next())
                     return false;
             }
-            BLOG_NOTICE("THive::TTxLoadEverything loaded " << numTabletChannelHistories << " tablet/channel history items ("
-                    << numMissingTablets << " for missing tablets)");
+            YDB_LOG_NOTICE("THive::TTxLoadEverything loaded tablet channel history items",
+                {"logPrefix", GetLogPrefix()},
+                {"numTabletChannelHistories", numTabletChannelHistories},
+                {"numMissingTablets", numMissingTablets});
         }
 
         for (auto& [tabletId, tabletInfo] : Self->Tablets) {
             tabletInfo.AcquireAllocationUnits();
         }
-        BLOG_NOTICE("THive::TTxLoadEverything initialized allocation units for " << Self->Tablets.size() << " tablets");
+        YDB_LOG_NOTICE("THive::TTxLoadEverything initialized allocation units for tablets",
+            {"logPrefix", GetLogPrefix()},
+            {"tabletsCount", Self->Tablets.size()});
 
         {
             size_t numTabletFollowerGroups = 0;
@@ -624,18 +723,9 @@ public:
                     followerGroup.AllowLeaderPromotion = tabletFollowerGroupRowset.GetValueOrDefault<Schema::TabletFollowerGroup::AllowLeaderPromotion>();
                     followerGroup.AllowClientRead = tabletFollowerGroupRowset.GetValueOrDefault<Schema::TabletFollowerGroup::AllowClientRead>();
                     followerGroup.NodeFilter.AllowedNodes = tabletFollowerGroupRowset.GetValueOrDefault<Schema::TabletFollowerGroup::AllowedNodes>();
+                    followerGroup.NodeFilter.AllowedDataCenters = tabletFollowerGroupRowset.GetValueOrDefault<Schema::TabletFollowerGroup::NewAllowedDataCenterIds>();
 
-                    if (tabletFollowerGroupRowset.HaveValue<Schema::TabletFollowerGroup::AllowedDataCenters>()) {
-                        // this is priority format due to migration issues; when migration is complete, this code will
-                        // be removed
-                        for (const ui32 dcId : tabletFollowerGroupRowset.GetValue<Schema::TabletFollowerGroup::AllowedDataCenters>()) {
-                            followerGroup.NodeFilter.AllowedDataCenters.push_back(DataCenterToString(dcId));
-                        }
-                    } else {
-                        followerGroup.NodeFilter.AllowedDataCenters = tabletFollowerGroupRowset.GetValueOrDefault<Schema::TabletFollowerGroup::AllowedDataCenterIds>();
-                    }
-
-                    followerGroup.RequireAllDataCenters = tabletFollowerGroupRowset.GetValueOrDefault<Schema::TabletFollowerGroup::RequireAllDataCenters>();
+                    followerGroup.SetRequireAllDataCenters(tabletFollowerGroupRowset.GetValueOrDefault<Schema::TabletFollowerGroup::RequireAllDataCenters>());
                     followerGroup.LocalNodeOnly = tabletFollowerGroupRowset.GetValueOrDefault<Schema::TabletFollowerGroup::LocalNodeOnly>();
                     followerGroup.FollowerCountPerDataCenter = tabletFollowerGroupRowset.GetValueOrDefault<Schema::TabletFollowerGroup::FollowerCountPerDataCenter>();
                     followerGroup.RequireDifferentNodes = tabletFollowerGroupRowset.GetValueOrDefault<Schema::TabletFollowerGroup::RequireDifferentNodes>();
@@ -651,8 +741,10 @@ public:
                 if (!tabletFollowerGroupRowset.Next())
                     return false;
             }
-            BLOG_NOTICE("THive::TTxLoadEverything loaded " << numTabletFollowerGroups << " tablet follower groups ("
-                    << numMissingTablets << " for missing tablets)");
+            YDB_LOG_NOTICE("THive::TTxLoadEverything loaded tablet follower groups",
+                {"logPrefix", GetLogPrefix()},
+                {"numTabletFollowerGroups", numTabletFollowerGroups},
+                {"numMissingTablets", numMissingTablets});
         }
 
         {
@@ -674,17 +766,18 @@ public:
                     follower.Statistics = tabletFollowerRowset.GetValueOrDefault<Schema::TabletFollowerTablet::Statistics>();
                     if (tabletFollowerRowset.HaveValue<Schema::TabletFollowerTablet::DataCenter>()) {
                         auto dc = tabletFollowerRowset.GetValue<Schema::TabletFollowerTablet::DataCenter>();
-                        follower.NodeFilter.AllowedDataCenters = {dc};
+                        follower.NodeFilter.AllowedDataCenters.Clear();
+                        follower.NodeFilter.AllowedDataCenters.AddDataCenter(dc);
                         Self->DataCenters[dc].Followers[{tabletId, followerGroup.Id}].push_back(std::prev(tablet->Followers.end()));
                     }
                     if (nodeId == 0) {
-                        follower.BecomeStopped();
+                        follower.BecomeStopped(EHiveEventReason::LoadedFromDatabase);
                     } else {
                         auto it = Self->Nodes.find(nodeId);
                         if (it != Self->Nodes.end() && it->second.IsUnknown()) {
                             follower.BecomeUnknown(&it->second);
                         } else {
-                            follower.BecomeStopped();
+                            follower.BecomeStopped(EHiveEventReason::LoadedFromDatabase);
                         }
                     }
                     follower.InitTabletMetrics();
@@ -694,8 +787,10 @@ public:
                 if (!tabletFollowerRowset.Next())
                     return false;
             }
-            BLOG_NOTICE("THive::TTxLoadEverything loaded " << numTabletFollowers << " tablet followers ("
-                    << numMissingTablets << " for missing tablets)");
+            YDB_LOG_NOTICE("THive::TTxLoadEverything loaded tablet followers",
+                {"logPrefix", GetLogPrefix()},
+                {"numTabletFollowers", numTabletFollowers},
+                {"numMissingTablets", numMissingTablets});
         }
 
         // Compatability: some per-dc followers do not have their datacenter set - try to set it now
@@ -715,9 +810,9 @@ public:
                 auto groupFollowersIters = std::views::iota(tablet.Followers.begin(), tablet.Followers.end()) | std::views::filter(filterGroup);
                 std::vector<TDataCenterInfo::TFollowerIter> followersWithoutDc;
                 for (auto followerIt : groupFollowersIters) {
-                    auto& allowedDc = followerIt->NodeFilter.AllowedDataCenters;
+                    auto& allowedDc = *followerIt->NodeFilter.AllowedDataCenters.MutableDataCenter();
                     if (allowedDc.size() == 1) {
-                        --dataCentersToCover[allowedDc.front()];
+                        --dataCentersToCover[allowedDc[0]];
                         continue;
                     }
                     bool ok = false;
@@ -726,9 +821,10 @@ public:
                         auto& cnt = dataCentersToCover[dc];
                         if (cnt > 0) {
                             --cnt;
-                            allowedDc = {dc};
                             Self->DataCenters[dc].Followers[{tabletId, groupId}].push_back(followerIt);
                             Self->PendingFollowerUpdates.Update({tabletId, followerIt->Id}, dc);
+                            allowedDc.Clear();
+                            allowedDc.Add(std::move(dc));
                             ok = true;
                         }
                     }
@@ -744,7 +840,8 @@ public:
                     if (dcIt == dataCentersToCover.end()) {
                         break;
                     }
-                    follower->NodeFilter.AllowedDataCenters = {dcIt->first};
+                    follower->NodeFilter.AllowedDataCenters.Clear();
+                    follower->NodeFilter.AllowedDataCenters.AddDataCenter(dcIt->first);
                     Self->DataCenters[dcIt->first].Followers[{tabletId, groupId}].push_back(follower);
                     Self->PendingFollowerUpdates.Update(follower->GetFullTabletId(), dcIt->first);
                     --dcIt->second;
@@ -769,7 +866,7 @@ public:
                         leaderOrFollower->MutableResourceMetricsAggregates().MaximumCPU.InitializeFrom(metricsRowset.GetValueOrDefault<Schema::Metrics::MaximumCPU>());
                         leaderOrFollower->MutableResourceMetricsAggregates().MaximumMemory.InitializeFrom(metricsRowset.GetValueOrDefault<Schema::Metrics::MaximumMemory>());
                         leaderOrFollower->MutableResourceMetricsAggregates().MaximumNetwork.InitializeFrom(metricsRowset.GetValueOrDefault<Schema::Metrics::MaximumNetwork>());
-                        leaderOrFollower->UsageImpact = metricsRowset.GetValueOrDefault<Schema::Metrics::UsageImpact>();
+                        leaderOrFollower->SetUsageImpact(metricsRowset.GetValueOrDefault<Schema::Metrics::UsageImpact>());
                         // do not reorder
                         leaderOrFollower->UpdateResourceUsage(metricsRowset.GetValueOrDefault<Schema::Metrics::ProtoMetrics>());
                     }
@@ -779,8 +876,10 @@ public:
                 if (!metricsRowset.Next())
                     return false;
             }
-            BLOG_NOTICE("THive::TTxLoadEverything loaded " << numMetrics << " metrics ("
-                    << numMissingTablets << " for missing tablets)");
+            YDB_LOG_NOTICE("THive::TTxLoadEverything loaded tablet metrics",
+                {"logPrefix", GetLogPrefix()},
+                {"numMetrics", numMetrics},
+                {"numMissingTablets", numMissingTablets});
         }
 
         {
@@ -805,8 +904,28 @@ public:
                     return false;
                 }
             }
-            BLOG_NOTICE("THive::TTxLoadEverything loaded " << numRestrictions << " tablet availability restrictions ("
-                        << numMissingNodes << " for missing nodes)");
+            YDB_LOG_NOTICE("THive::TTxLoadEverything loaded tablet availability restrictions",
+                {"logPrefix", GetLogPrefix()},
+                {"numRestrictions", numRestrictions},
+                {"numMissingNodes", numMissingNodes});
+        }
+
+        {
+            auto groupRowset = db.Table<Schema::Group>().Select();
+            if (!groupRowset.IsReady()) {
+                return false;
+            }
+            while (!groupRowset.EndOfSet()) {
+                TStorageGroupId groupId = groupRowset.GetValue<Schema::Group::Id>();
+                TString storagePoolName = groupRowset.GetValue<Schema::Group::StoragePool>();
+                auto& storagePool = Self->GetStoragePool(storagePoolName);
+                if (groupRowset.GetValue<Schema::Group::Status>() == EGroupState::Inactive) {
+                    storagePool.InactiveGroups.insert(groupId);
+                }
+                if (!groupRowset.Next()) {
+                    return false;
+                }
+            }
         }
 
         size_t numDeletedNodes = 0;
@@ -824,12 +943,16 @@ public:
                     }
                 }
                 db.Table<Schema::Node>().Key(itNode->first).Delete();
+                Self->RemoveNodeFromSegments(&itNode->second);
                 itNode = Self->Nodes.erase(itNode);
             } else {
                 ++itNode;
             }
         }
-        BLOG_NOTICE("THive::TTxLoadEverything deleted " << numDeletedNodes << " unnecessary nodes << (and " << numDeletedRestrictions << " restrictions for them)");
+        YDB_LOG_NOTICE("THive::TTxLoadEverything deleted unnecessary nodes and their restrictions",
+            {"logPrefix", GetLogPrefix()},
+            {"numDeletedNodes", numDeletedNodes},
+            {"numDeletedRestrictions", numDeletedRestrictions});
 
         TTabletId nextTabletId = Max(maxTabletId + 1, Self->NextTabletId);
 
@@ -844,7 +967,10 @@ public:
         if (isRootHive) {
             if (numSequences == 0) {
                 ui64 freeSequenceIdx = 0;
-                BLOG_D("THive::TTxLoadEverything Self->NextTabletId = " << Self->NextTabletId << " NextTabletId = " << nextTabletId);
+                YDB_LOG_DEBUG("THive::TTxLoadEverything initializing free tablet id sequences",
+                    {"logPrefix", GetLogPrefix()},
+                    {"storedNextTabletId", Self->NextTabletId},
+                    {"computedNextTabletId", nextTabletId});
                 if (nextTabletId < TABLET_ID_BLACKHOLE_BEGIN) {
                     TSequencer::TOwnerType owner(TSequencer::NO_OWNER, freeSequenceIdx++);
                     TSequencer::TSequence sequence({0x10000, std::max<TTabletId>(nextTabletId, 0x10000), TABLET_ID_BLACKHOLE_BEGIN});
@@ -866,19 +992,27 @@ public:
 
         if (numSequences != 0) {
             std::vector<TSequencer::TOwnerType> modified;
-            BLOG_D("THive::TTxLoadEverything NextElement = " << Self->Sequencer.GetNextElement() << " NextTabletId = " << nextTabletId);
+            YDB_LOG_DEBUG("THive::TTxLoadEverything equalizing next tablet id with sequencer",
+                {"logPrefix", GetLogPrefix()},
+                {"nextElement", Self->Sequencer.GetNextElement()},
+                {"nextTabletId", nextTabletId});
             while (Self->Sequencer.GetNextElement() < nextTabletId) {
                 TSequencer::TElementType element = Self->Sequencer.AllocateElement(modified);
                 SortUnique(modified);
                 if (element == TSequencer::NO_ELEMENT) {
-                    BLOG_ERROR("THive::TTxLoadEverything - unable to equalize NextTabletId " << nextTabletId << " - could not allocate free element");
+                    YDB_LOG_ERROR("THive::TTxLoadEverything unable to equalize next tablet id, could not allocate free element",
+                        {"logPrefix", GetLogPrefix()},
+                        {"nextTabletId", nextTabletId});
                     break;
                 }
             }
             if (!modified.empty()) {
                 for (auto owner : modified) {
                     auto sequence = Self->Sequencer.GetSequence(owner);
-                    BLOG_CRIT("THive::TTxLoadEverything - equalizing sequence " << owner << " to " << sequence);
+                    YDB_LOG_CRIT("THive::TTxLoadEverything equalizing sequencer state",
+                        {"logPrefix", GetLogPrefix()},
+                        {"ownerId", owner.first}, {"ownerIdx", owner.second},
+                        {"sequence", sequence});
                     db.Table<Schema::Sequences>()
                             .Key(owner)
                             .Update<Schema::Sequences::Begin, Schema::Sequences::Next, Schema::Sequences::End>(sequence.Begin, sequence.Next, sequence.End);
@@ -886,14 +1020,29 @@ public:
             }
         }
 
+        if (SideEffects.WaitQueueRequested) {
+            SideEffects.Callback([hive = Self] { hive->ProcessWaitQueue(); });
+        }
+        if (SideEffects.ResourceReactionRequested) {
+            SideEffects.Callback([hive = Self] { hive->ReactToResourceChange(); });
+        }
+        if (SideEffects.LocalSettingsChanged) {
+            SideEffects.Callback([hive = Self] { hive->UpdateLocalSettings(); });
+        }
         return true;
     }
 
     void Complete(const TActorContext& ctx) override {
-        BLOG_NOTICE("THive::TTxLoadEverything::Complete " << Self->DatabaseConfig.ShortDebugString());
+        YDB_LOG_NOTICE("THive::TTxLoadEverything::Complete",
+            {"logPrefix", GetLogPrefix()},
+            {"databaseConfig", Self->DatabaseConfig.ShortDebugString()});
         ui64 tabletsTotal = 0;
         for (auto it = Self->Tablets.begin(); it != Self->Tablets.end(); ++it) {
             ++tabletsTotal;
+            if (it->second.ChannelProfileNewGroup.any()) {
+                it->second.IsMarkedForReassign = true;
+                Self->UpdateCounterTabletsReassigning(+1);
+            }
             for (const TTabletInfo& follower : it->second.Followers) {
                 ++tabletsTotal;
                 if (follower.IsLeader()) {
@@ -912,6 +1061,7 @@ public:
         Self->TabletCounters->Simple()[NHive::COUNTER_NODES_TOTAL].Set(Self->ExpectedNodes);
         Self->UpdateCounterTabletChannelHistorySize();
         Self->MigrationState = NKikimrHive::EMigrationState::MIGRATION_READY;
+        SideEffects.Complete(ctx, Self->Requests);
         ctx.Send(Self->SelfId(), new TEvPrivate::TEvBootTablets());
 
         if (!Self->PendingFollowerUpdates.Empty()) {
@@ -919,9 +1069,10 @@ public:
             Self->ProcessFollowerUpdatesScheduled = true;
         }
 
-        for (const auto& [dcId, dcInfo] : Self->DataCenters) {
-            if (!dcInfo.IsRegistered()) {
-                Self->Schedule(TDuration::Seconds(1), new TEvPrivate::TEvUpdateDataCenterFollowers(dcId));
+        for (auto& [dcId, dcInfo] : Self->DataCenters) {
+            if (!dcInfo.IsRegistered() && !dcInfo.UpdateScheduled && !dcInfo.Followers.empty()) {
+                dcInfo.UpdateScheduled = true;
+                Self->Schedule(Self->GetDataCenterChangeReactionPeriod(), new TEvPrivate::TEvUpdateDataCenterFollowers(dcId));
             }
         }
 
@@ -934,6 +1085,21 @@ public:
 
         for (auto it = Self->Nodes.begin(); it != Self->Nodes.end(); ++it) {
             Self->ScheduleUnlockTabletExecution(it->second, NKikimrHive::LOCK_LOST_REASON_HIVE_RESTART);
+        }
+
+        for (const auto& [_, domainInfo] : Self->Domains) {
+            for (const auto& pool : domainInfo.ShrinkingStoragePools) {
+                auto& poolInfo = Self->GetStoragePool(pool);
+                if (domainInfo.HiveId && Self->AreWeRootHive()) {
+                    poolInfo.NeedShrinkFromTenant = true;
+                }
+                if (poolInfo.InactiveGroups.empty()) {
+                    Self->StartShrinkPool(poolInfo);
+                } else {
+                    poolInfo.GroupsToRemove.assign(poolInfo.InactiveGroups.begin(), poolInfo.InactiveGroups.end());
+                    poolInfo.ResumeShrinkOnRefresh = true;
+                }
+            }
         }
     }
 };

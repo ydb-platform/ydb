@@ -1,6 +1,6 @@
 #include "fiber.h"
 
-#include "execution_stack.h"
+#include "pooled_execution_stack.h"
 
 #include <yt/yt/core/profiling/timing.h>
 
@@ -10,7 +10,9 @@
 
 #include <yt/yt/library/profiling/producer.h>
 
-#include <library/cpp/yt/threading/fork_aware_spin_lock.h>
+#include <library/cpp/yt/threading/execution_stack.h>
+
+#include <library/cpp/yt/system/fork_aware_spin_lock.h>
 
 #include <library/cpp/yt/memory/leaky_ref_counted_singleton.h>
 
@@ -129,7 +131,7 @@ private:
     TFiberStack<NDetail::TFiberRegisterTag> RegisterQueue_;
     TFiberStack<NDetail::TFiberUnregisterTag> UnregisterQueue_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TForkAwareSpinLock, Lock_);
+    YT_DECLARE_SPIN_LOCK(TForkAwareSpinLock, Lock_);
     TFiber::TFiberList Fibers_;
 
 // NB(arkady-e1ppa): This shutdown logic
@@ -281,7 +283,7 @@ TInstant TFiberIntrospectionBase::GetWaitingSince() const
 {
     // Locked by introspector
     YT_VERIFY(GetState() == EFiberState::Introspecting);
-    return WaitingSince_;
+    return CpuInstantToInstant(WaitingSince_);
 }
 
 TFls* TFiberIntrospectionBase::GetFls()
@@ -311,7 +313,7 @@ void TFiberIntrospectionBase::OnCallbackExecutionFinished()
 
 void TFiberIntrospectionBase::SetWaiting()
 {
-    WaitingSince_ = CpuInstantToInstant(GetApproximateCpuInstant());
+    WaitingSince_ = GetApproximateCpuInstant();
 
     // Release lock that should be acquired by running fiber.
     YT_VERIFY(State_.load(std::memory_order::relaxed) == EFiberState::Running);
@@ -332,7 +334,7 @@ std::optional<TDuration> TFiberIntrospectionBase::SetRunning()
     auto observed = GetState();
     std::optional<NProfiling::TWallTimer> lockedTimer;
 
-    do {
+    while (true) {
         // NB(arkady-e1ppa): We expect SetRunning to have
         // either SetIdle, SetWaiting or Ctor in HB relation to this call.
         // If we have SetIdle in HB relation then we must
@@ -354,11 +356,15 @@ std::optional<TDuration> TFiberIntrospectionBase::SetRunning()
             continue;
         }
         // TryAcquire lock.
-    } while (!State_.compare_exchange_weak(
-        observed,
-        EFiberState::Running,
-        std::memory_order::acquire,
-        std::memory_order::relaxed));
+        if (State_.compare_exchange_weak(
+            observed,
+            EFiberState::Running,
+            std::memory_order::acquire,
+            std::memory_order::relaxed))
+        {
+            break;
+        }
+    }
 
     return lockedTimer.has_value()
         ? std::optional(lockedTimer->GetElapsedTime())
@@ -411,10 +417,9 @@ void TFiber::ReleaseFiber(TFiber* fiber)
 void TFiber::SetRunning()
 {
     if (auto delay = TFiberBase::SetRunning()) {
-        YT_LOG_WARNING(
-            "Fiber execution was delayed due to introspection (FiberId: %x, Delay: %v)",
-            GetFiberId(),
-            *delay);
+        YT_TLOG_WARNING("Fiber execution was delayed due to introspection")
+            .WithFormat("FiberId", "%x", GetFiberId())
+            .With("Delay", *delay);
     }
 }
 
@@ -434,7 +439,7 @@ void TFiber::ReadFibers(TFunctionView<void(TFiberList&)> callback)
 }
 
 TFiber::TFiber(EExecutionStackKind stackKind)
-    : Stack_(CreateExecutionStack(stackKind))
+    : Stack_(GetPooledExecutionStack(stackKind))
     , MachineContext_({
         .TrampoLine = this,
         .Stack = TArrayRef(static_cast<char*>(Stack_->GetStack()), Stack_->GetSize()),

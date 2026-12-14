@@ -2,12 +2,10 @@ UNITTEST()
 
 IF (SANITIZER_TYPE == "thread")
     SIZE(LARGE)
-    TAG(ya:fat)
+    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
 ELSE()
     SIZE(MEDIUM)
 ENDIF()
-
-FORK_SUBTESTS()
 
 SRCS(
     result_ut.cpp

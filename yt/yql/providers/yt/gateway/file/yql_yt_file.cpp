@@ -1,6 +1,8 @@
 #include "yql_yt_file.h"
 #include "yql_yt_file_mkql_compiler.h"
 #include "yql_yt_file_comp_nodes.h"
+#include "yql_yt_file_row_count.h"
+#include "yql_yt_file_text_yson.h"
 
 #include <yql/essentials/providers/common/mkql/yql_provider_mkql.h>
 #include <yql/essentials/providers/common/provider/yql_provider.h>
@@ -113,6 +115,7 @@ struct TSession {
         , KeepTempTables_(keepTempTables)
         , InflightTempTablesLimit_(Max<ui32>())
         , ConfigInitDone_(false)
+        , UseSecureTmp_(std::make_shared<std::atomic<bool>>(false))
     {
     }
 
@@ -157,6 +160,7 @@ struct TSession {
     bool ConfigInitDone_;
 
     THashMap<TString, THashSet<TString>> TempTables_;
+    const TSecureTmpStatePtr UseSecureTmp_;
 };
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -165,9 +169,13 @@ struct TFileYtLambdaBuilder: public TLambdaBuilder {
     TFileYtLambdaBuilder(TScopedAlloc& alloc, const TSession& /*session*/,
         TIntrusivePtr<IFunctionRegistry> customFunctionRegistry,
         const NUdf::ISecureParamsProvider* secureParamsProvider,
-        TLangVersion langver)
+        TLangVersion langver,
+        TRuntimeSettings::TConstPtr runtimeSettings,
+        NUdf::EBridgeMode bridgeMode = NUdf::EBridgeMode::None,
+        TString bridgeBinaryPath = {}
+    )
         : TLambdaBuilder(customFunctionRegistry.Get(), alloc, nullptr, CreateDeterministicRandomProvider(1), CreateDeterministicTimeProvider(10000000),
-          nullptr, nullptr, secureParamsProvider, nullptr, langver)
+          nullptr, nullptr, secureParamsProvider, nullptr, langver, runtimeSettings, bridgeMode, std::move(bridgeBinaryPath))
         , CustomFunctionRegistry_(customFunctionRegistry)
     {}
 
@@ -179,7 +187,7 @@ struct TFileYtLambdaBuilder: public TLambdaBuilder {
 class TFileTransformProvider : public TSimpleFileTransformProvider {
 public:
     TFileTransformProvider(const TYtFileServices::TPtr& services, const TUserDataTable& userDataBlocks)
-        : TSimpleFileTransformProvider(services->GetFunctionRegistry(), userDataBlocks)
+        : TSimpleFileTransformProvider(services->GetFunctionRegistry(), userDataBlocks, services->GetFileStorage())
         , ExtraArgs(std::make_shared<THashMap<TString, TRuntimeNode>>())
     {
     }
@@ -212,7 +220,7 @@ public:
         }
 
         if (name == TYtTableContent::CallableName()) {
-            return [name](NMiniKQL::TCallable& callable, const TTypeEnvironment& env) {
+            return [](NMiniKQL::TCallable& callable, const TTypeEnvironment& env) {
                 TCallableBuilder callableBuilder(env,
                     TStringBuilder() << TYtTableContent::CallableName() << "File",
                     callable.GetType()->GetReturnType(), false);
@@ -224,7 +232,7 @@ public:
         }
 
         if (name == "YtTableInput") {
-            return [this, name](NMiniKQL::TCallable& callable, const TTypeEnvironment& env) {
+            return [this](NMiniKQL::TCallable& callable, const TTypeEnvironment& env) {
                 TCallableBuilder callableBuilder(env, "YtTableInputFile", callable.GetType()->GetReturnType(), false);
                 for (ui32 i: xrange(callable.GetInputsCount())) {
                     callableBuilder.Add(callable.GetInput(i));
@@ -238,7 +246,7 @@ public:
         }
 
         if (name == "YtTableInputNoCtx") {
-            return [name](NMiniKQL::TCallable& callable, const TTypeEnvironment& env) {
+            return [](NMiniKQL::TCallable& callable, const TTypeEnvironment& env) {
                 TCallableBuilder callableBuilder(env, "YtTableInputNoCtxFile", callable.GetType()->GetReturnType(), false);
                 for (ui32 i: xrange(callable.GetInputsCount())) {
                     callableBuilder.Add(callable.GetInput(i));
@@ -248,7 +256,7 @@ public:
         }
 
         if (name == "YtUngroupingList") {
-            return [this, name](NMiniKQL::TCallable& callable, const TTypeEnvironment& env) {
+            return [this](NMiniKQL::TCallable& callable, const TTypeEnvironment& env) {
                 TCallableBuilder callableBuilder(env, "YtUngroupingListFile", callable.GetType()->GetReturnType(), false);
                 for (ui32 i: xrange(callable.GetInputsCount())) {
                     callableBuilder.Add(callable.GetInput(i));
@@ -365,14 +373,21 @@ public:
             for (const TTableReq& req: options.Tables()) {
 
                 auto path = Services_->GetTablePath(req.Cluster(), req.Table(), req.Anonymous());
-                const bool exists = NFs::Exists(path) && !ShouldEmulateOutputForMultirun(req);
+                const bool exists = (NFs::Exists(path) || NFs::Exists(path + ".part.0")) && !ShouldEmulateOutputForMultirun(req);
+                const bool isLink = TFsPath(path).IsSymlink();
 
                 res.Data.emplace_back();
 
                 res.Data.back().WriteLock = HasModifyIntents(req.Intents());
+                // The file gateway emulates protection; it does not acquire YT locks.
+                res.Data.back().SymlinkLock = !options.ReadOnly()
+                    && HasSymlinkIntents(req.Intents());
+                res.Data.back().ReferenceLock = !options.ReadOnly() && (exists || isLink)
+                    && req.Intents().HasFlags(TYtTableIntent::Referenced);
 
                 TYtTableMetaInfo::TPtr metaData = new TYtTableMetaInfo;
                 metaData->DoesExist = exists;
+                metaData->IsLink = isLink;
                 res.Data.back().Meta = metaData;
 
                 if (exists) {
@@ -447,14 +462,14 @@ public:
                 if (auto filter = options.Filter()) {
                     auto exprCtx = options.ExprCtx();
                     YQL_ENSURE(exprCtx);
-                    TScopedAlloc alloc(__LOCATION__, TAlignedPagePoolCounters(),
-                        Services_->GetFunctionRegistry()->SupportsSizedAllocators());
+                    TScopedAlloc alloc(__LOCATION__);
                     alloc.SetLimit(options.Config()->DefaultCalcMemoryLimit.Get().GetOrElse(0));
                     auto secureParamsProvider = MakeSimpleSecureParamsProvider(options.SecureParams());
                     TVector<TFileLinkPtr> externalFiles;
                     TFileYtLambdaBuilder builder(alloc, *session,
                         MakeFunctionRegistry(*Services_->GetFunctionRegistry(), options.UserDataBlocks(),
-                        Services_->GetFileStorage(), externalFiles), secureParamsProvider.get(), options.LangVer());
+                        Services_->GetFileStorage(), externalFiles), secureParamsProvider.get(), options.LangVer(), options.RuntimeSettings(),
+                        options.BridgeMode(), options.BridgeBinaryPath());
                     TProgramBuilder pgmBuilder(builder.GetTypeEnvironment(), *Services_->GetFunctionRegistry());
 
                     TVector<TRuntimeNode> strings;
@@ -670,11 +685,15 @@ public:
                 res.OutTableStats = ExecuteTouch(options.Config(), *session, TYtTouch(node));
                 res.SetSuccess();
             }
+            else if (TYtCreateSymlink::Match(node.Get())) {
+                ExecuteCreateSymlink(TYtCreateSymlink(node));
+                res.SetSuccess();
+            }
             else if (TYtOutputOpBase::Match(node.Get())) {
                 res.OutTableStats = ExecuteOpWithOutput(*session, node, ctx, std::move(options));
                 res.SetSuccess();
             }
-            else if (TYtDropTable::Match(node.Get())) {
+            else if (TYtDropTable::Match(node.Get()) || TYtDropSymlink::Match(node.Get())) {
                 ExecuteDrop(node);
                 res.SetSuccess();
             }
@@ -730,9 +749,8 @@ public:
             outSpec = NYT::TNode::CreateMap()(TString{YqlIOSpecTables}, std::move(outSpec));
 
             auto content = Services_->GetTableContent(tableInfo.Name);
-            TScopedAlloc alloc(__LOCATION__, TAlignedPagePoolCounters(),
-                Services_->GetFunctionRegistry()->SupportsSizedAllocators());
-            TMemoryUsageInfo memInfo("Stat");
+            TScopedAlloc alloc(__LOCATION__);
+            TMemoryUsageHolder memInfo("Stat");
             TTypeEnvironment env(alloc);
             NKikimr::NMiniKQL::TTypeBuilder typeBuilder(env);
             THolderFactory holderFactory(alloc.Ref(), memInfo, Services_->GetFunctionRegistry());
@@ -780,14 +798,14 @@ public:
         // TODO: fixme
         try {
             TSession* session = GetSession(options);
-            TScopedAlloc alloc(__LOCATION__, TAlignedPagePoolCounters(),
-                Services_->GetFunctionRegistry()->SupportsSizedAllocators());
+            TScopedAlloc alloc(__LOCATION__);
             alloc.SetLimit(options.Config()->DefaultCalcMemoryLimit.Get().GetOrElse(0));
             auto secureParamsProvider = MakeSimpleSecureParamsProvider(options.SecureParams());
             TVector<TFileLinkPtr> externalFiles;
             TFileYtLambdaBuilder builder(alloc, *session,
                 MakeFunctionRegistry(*Services_->GetFunctionRegistry(), options.UserDataBlocks(),
-                Services_->GetFileStorage(), externalFiles), secureParamsProvider.get(), options.LangVer());
+                Services_->GetFileStorage(), externalFiles), secureParamsProvider.get(), options.LangVer(), options.RuntimeSettings(),
+                options.BridgeMode(), options.BridgeBinaryPath());
             auto nodeFactory = GetYtFileFullFactory(Services_);
             for (auto& node: nodes) {
                 auto data = builder.BuildLambda(*MkqlCompiler_, node, ctx);
@@ -831,13 +849,12 @@ public:
 
             append = append && NFs::Exists(destFilePath);
 
-            TScopedAlloc alloc(__LOCATION__, TAlignedPagePoolCounters(),
-                Services_->GetFunctionRegistry()->SupportsSizedAllocators());
+            TScopedAlloc alloc(__LOCATION__);
             alloc.SetLimit(options.Config()->DefaultCalcMemoryLimit.Get().GetOrElse(0));
             TVector<TFileLinkPtr> externalFiles;
             TFileYtLambdaBuilder builder(alloc, *session,
                 MakeFunctionRegistry(*Services_->GetFunctionRegistry(), {}, Services_->GetFileStorage(), externalFiles),
-                nullptr, UnknownLangVersion);
+                nullptr, UnknownLangVersion, MakeRuntimeSettings());
 
             TProgramBuilder pgmBuilder(builder.GetTypeEnvironment(), builder.GetFunctionRegistry());
             TMkqlBuildContext ctx(*MkqlCompiler_, pgmBuilder, exprCtx);
@@ -894,18 +911,45 @@ public:
             ThrowNonConsumedLinear(*compGraph);
             YQL_ENSURE(1 == outTableContent.size());
 
-            {
+            ui64 publishedRowCount = 0;
+            TString srcFilePath = Services_->GetTmpTablePath(GetOutTable(publish.Input().Item(0)).Cast<TYtOutTable>().Name().Value());
+            const i64 numParts = NFile::ReadSplittedPartsCount(srcFilePath);
+            const bool copyParts = numParts > 0 && publish.Input().Size() == 1 && !append;
+
+            if (copyParts) {
+                // Part files are already formatted — hardlink or copy them directly.
+                for (i64 p = 0; p < numParts; ++p) {
+                    NFs::HardLinkOrCopy(
+                        srcFilePath + ".part." + ToString(p),
+                        destFilePath + ".part." + ToString(p));
+                }
+                if (Services_->GetWriteOutputRowCount()) {
+                    const TString srcAttrPath = srcFilePath + ".attr";
+                    if (NFs::Exists(srcAttrPath)) {
+                        TIFStream input(srcAttrPath);
+                        const auto srcAttrs = NYT::NodeFromYsonStream(&input);
+                        if (srcAttrs.HasKey("row_count")) {
+                            publishedRowCount = static_cast<ui64>(srcAttrs["row_count"].AsInt64());
+                        }
+                    }
+                }
+            } else {
                 TMemoryInput in(outTableContent.front());
                 TOFStream of(destFilePath);
                 TDoubleHighPrecisionYsonWriter writer(&of, ::NYson::EYsonType::ListFragment);
-                NYson::TYsonParser parser(&writer, &in, ::NYson::EYsonType::ListFragment);
-                parser.Parse();
+                if (Services_->GetWriteOutputRowCount()) {
+                    auto counting = NFile::MakeRowCountingYsonConsumer(&writer, publishedRowCount);
+                    NYson::TYsonParser parser(counting.get(), &in, ::NYson::EYsonType::ListFragment);
+                    parser.Parse();
+                } else {
+                    NYson::TYsonParser parser(&writer, &in, ::NYson::EYsonType::ListFragment);
+                    parser.Parse();
+                }
             }
 
             {
                 NYT::TNode attrs = NYT::TNode::CreateMap();
                 NYT::TNode destAttrs = NYT::TNode::CreateMap();
-                TString srcFilePath = Services_->GetTmpTablePath(GetOutTable(publish.Input().Item(0)).Cast<TYtOutTable>().Name().Value());
                 if (NFs::Exists(srcFilePath + ".attr")) {
                     TIFStream input(srcFilePath + ".attr");
                     attrs = NYT::NodeFromYsonStream(&input);
@@ -914,10 +958,13 @@ public:
                     TIFStream input(destFilePath + ".attr");
                     destAttrs = NYT::NodeFromYsonStream(&input);
                 }
+                if (!copyParts) {
+                    attrs.AsMap().erase("splitted");
+                }
 
-                const auto nativeYtTypeCompatibility = options.Config()->NativeYtTypeCompatibility.Get(cluster).GetOrElse(NTCF_LEGACY);
+                const auto nativeYtTypeCompatibility = GetNativeYtTypeCompatibility(cluster, *options.Config());
                 const bool rowSpecCompactForm = options.Config()->UseYqlRowSpecCompactForm.Get().GetOrElse(DEFAULT_ROW_SPEC_COMPACT_FORM);
-                dstRowSpec->FillAttrNode(attrs[YqlRowSpecAttribute], nativeYtTypeCompatibility, rowSpecCompactForm);
+                dstRowSpec->FillAttrNode(attrs[YqlRowSpecAttribute], rowSpecCompactForm);
                 NYT::TNode columnGroupsSpec;
                 if (options.Config()->OptimizeFor.Get(cluster).GetOrElse(NYT::OF_LOOKUP_ATTR) != NYT::OF_LOOKUP_ATTR) {
                     if (auto setting = NYql::GetSetting(publish.Settings().Ref(), EYtSettingType::ColumnGroups)) {
@@ -990,13 +1037,45 @@ public:
                 }
 
                 if (auto ua = NYql::GetSetting(publish.Settings().Ref(), EYtSettingType::UserAttrs)) {
-                    const NYT::TNode mapNode = NYT::NodeFromYsonString(ua->Tail().Content());
+                    TString content;
+                    if (ua->Tail().IsCallable("Nothing")) {
+                        YQL_LOG_CTX_THROW TErrorException(TIssuesIds::DEFAULT_ERROR)
+                            << "Failed to parse user attributes Yson: String evaluated to null";
+                    }
+                    if (ua->Tail().IsCallable("String")) {
+                        YQL_ENSURE(ua->Tail().ChildrenSize() == 1);
+                        YQL_ENSURE(ua->Tail().Head().IsAtom());
+                        content = ua->Tail().Head().Content();
+                    } else if (ua->Tail().IsCallable("Just")) {
+                        YQL_ENSURE(ua->Tail().ChildrenSize() == 1);
+                        YQL_ENSURE(ua->Tail().Head().IsCallable("String"));
+                        YQL_ENSURE(ua->Tail().Head().ChildrenSize() == 1);
+                        YQL_ENSURE(ua->Tail().Head().Head().IsAtom());
+                        content = ua->Tail().Head().Head().Content();
+                    } else {
+                        YQL_ENSURE(ua->Tail().IsAtom());
+                        content = ua->Tail().Content();
+                    }
+                    NYT::TNode mapNode;
+                    try {
+                        mapNode = NYT::NodeFromYsonString(content);
+                    } catch (const ::NYson::TYsonException& e) {
+                        YQL_LOG_CTX_THROW TErrorException(TIssuesIds::DEFAULT_ERROR)
+                            << "Failed to parse user attributes Yson: " << e.what();
+                    }
+                    if (!mapNode.IsMap()) {
+                        YQL_LOG_CTX_THROW TErrorException(TIssuesIds::DEFAULT_ERROR)
+                            << "Failed to parse user attributes Yson: Expected Yson map, got " << mapNode.GetType();
+                    }
                     const auto& map = mapNode.AsMap();
                     for (auto it = map.cbegin(); it != map.cend(); ++it) {
                         attrs[it->first] = it->second;
                     }
                 }
 
+                if (Services_->GetWriteOutputRowCount()) {
+                    attrs["row_count"] = static_cast<i64>(publishedRowCount);
+                }
                 TOFStream ofAttr(destFilePath + ".attr");
                 ofAttr.Write(NYT::NodeToYsonString(attrs, NYson::EYsonFormat::Pretty));
             }
@@ -1023,6 +1102,12 @@ public:
         return MakeFuture(res);
     }
 
+    TFuture<TUnlockTablesResult> UnlockTables(TUnlockTablesOptions&& /*options*/) final {
+        TUnlockTablesResult res;
+        res.SetSuccess();
+        return MakeFuture(res);
+    }
+
     TFuture<TDropTrackablesResult> DropTrackables(TDropTrackablesOptions&& options) final {
         TDropTrackablesResult res;
         try {
@@ -1033,7 +1118,7 @@ public:
                 return MakeFuture(res);
             }
 
-            for (const auto& i : options.Pathes()) {
+            for (const auto& i : options.Paths()) {
 
                 const TString& cluster = i.Cluster;
                 const TString& path = i.Path;
@@ -1071,6 +1156,10 @@ public:
     }
 
     TString GetClusterServer(const TString& cluster) const final {
+        return cluster;
+    }
+
+    TString GetClusterYtName(const TString& cluster) const final {
         return cluster;
     }
 
@@ -1114,9 +1203,9 @@ public:
             for (auto& a: options.OutTable().Meta->Attrs) {
                 attrs[a.first] = a.second;
             }
-            const auto nativeYtTypeCompatibility = options.Config()->NativeYtTypeCompatibility.Get(TString{cluster}).GetOrElse(NTCF_LEGACY);
+            const auto nativeYtTypeCompatibility = GetNativeYtTypeCompatibility(cluster, *options.Config());
             const bool rowSpecCompactForm = options.Config()->UseYqlRowSpecCompactForm.Get().GetOrElse(DEFAULT_ROW_SPEC_COMPACT_FORM);
-            options.OutTable().RowSpec->FillAttrNode(attrs[YqlRowSpecAttribute], nativeYtTypeCompatibility, rowSpecCompactForm);
+            options.OutTable().RowSpec->FillAttrNode(attrs[YqlRowSpecAttribute], rowSpecCompactForm);
             NYT::TNode rowSpecYson;
             options.OutTable().RowSpec->FillCodecNode(rowSpecYson);
             attrs["schema"] = RowSpecToYTSchema(rowSpecYson, nativeYtTypeCompatibility).ToNode();
@@ -1159,7 +1248,7 @@ public:
         auto res = TGetTablePartitionsResult();
         TVector<NYT::TRichYPath> paths;
         for (const auto& pathInfo: options.Paths()) {
-            const TString tmpFolder = GetTablesTmpFolder(*options.Config(), pathInfo->Table->Cluster);
+            const TString tmpFolder = GetTablesTmpFolder(*options.Config(), pathInfo->Table->Cluster, GetSession(options)->UseSecureTmp_, {});
             const auto tablePath = TransformPath(tmpFolder, pathInfo->Table->Name, pathInfo->Table->IsTemp, options.SessionId());
             NYT::TRichYPath richYtPath{NYT::AddPathPrefix(tablePath, NYT::TConfig::Get()->Prefix)};
             pathInfo->FillRichYPath(richYtPath);  // n.b. throws exception, if there is no RowSpec (we assume it is always there)
@@ -1276,17 +1365,55 @@ private:
     }
 
     static void LoadTableStatInfo(const TString& path, TYtTableStatInfo& info) {
-        NYT::TNode inputList = LoadTableContent(path);
-        info.RecordsCount = inputList.AsList().size();
+        NYT::TNode attrs = LoadTableAttrs(path);
+
+        const TMaybe<i64> numParts = attrs.HasKey("splitted")
+            ? TMaybe<i64>(attrs["splitted"].AsInt64())
+            : Nothing();
+
+        if (attrs.HasKey("row_count")) {
+            info.RecordsCount = attrs["row_count"].AsInt64();
+        } else {
+            NYT::TNode inputList = LoadTableContent(path, numParts);
+            info.RecordsCount = inputList.AsList().size();
+        }
         if (!info.IsEmpty()) {
-            info.DataSize = TFileStat(path).Size;
-            info.ChunkCount = 1;
+            if (numParts.Defined()) {
+                i64 totalSize = 0;
+                for (i64 p = 0; p < *numParts; ++p) {
+                    totalSize += static_cast<i64>(TFileStat(path + ".part." + ToString(p)).Size);
+                }
+                info.DataSize = totalSize;
+                info.ChunkCount = *numParts;
+            } else {
+                info.DataSize = TFileStat(path).Size;
+                info.ChunkCount = 1;
+            }
         }
     }
 
-    static NYT::TNode LoadTableContent(const TString& path) {
+
+    // numParts: when Defined, use the provided count directly (caller already has attrs loaded);
+    // when Nothing, read the .attr file to detect splitted format.
+    static NYT::TNode LoadTableContent(const TString& path, TMaybe<i64> numParts = Nothing()) {
         NYT::TNode inputList = NYT::TNode::CreateList();
-        if (TFileStat(path).Size) {
+        if (!numParts.Defined()) {
+            const i64 n = NFile::ReadSplittedPartsCount(path);
+            if (n > 0) {
+                numParts = n;
+            }
+        }
+        if (numParts.Defined()) {
+            for (i64 p = 0; p < *numParts; ++p) {
+                const TString partPath = path + ".part." + ToString(p);
+                if (TFileStat(partPath).Size) {
+                    TIFStream input(partPath);
+                    NYT::TNodeBuilder builder(&inputList);
+                    NYson::TYsonParser parser(&builder, &input, ::NYson::EYsonType::ListFragment);
+                    parser.Parse();
+                }
+            }
+        } else if (TFileStat(path).Size) {
             TIFStream input(path);
             NYT::TNodeBuilder builder(&inputList);
             NYson::TYsonParser parser(&builder, &input, ::NYson::EYsonType::ListFragment);
@@ -1298,14 +1425,14 @@ private:
     bool ExecuteResult(TSession& session, NYson::TYsonWriter& writer, TExprBase input, TExprContext& exprCtx,
         TResOrPullOptions&& options, const TVector<TString>& columns) const
     {
-        TScopedAlloc alloc(__LOCATION__, TAlignedPagePoolCounters(),
-            Services_->GetFunctionRegistry()->SupportsSizedAllocators());
+        TScopedAlloc alloc(__LOCATION__);
         alloc.SetLimit(options.Config()->DefaultCalcMemoryLimit.Get().GetOrElse(0));
         auto secureParamsProvider = MakeSimpleSecureParamsProvider(options.SecureParams());
         TVector<TFileLinkPtr> externalFiles;
         TFileYtLambdaBuilder builder(alloc, session,
             MakeFunctionRegistry(*Services_->GetFunctionRegistry(), options.UserDataBlocks(),
-            Services_->GetFileStorage(), externalFiles), secureParamsProvider.get(), options.LangVer());
+            Services_->GetFileStorage(), externalFiles), secureParamsProvider.get(), options.LangVer(), options.RuntimeSettings(),
+            options.BridgeMode(), options.BridgeBinaryPath());
         auto data = builder.BuildLambda(*MkqlCompiler_, input.Ptr(), exprCtx);
         auto transform = TFileTransformProvider(Services_, options.UserDataBlocks());
         data = builder.TransformAndOptimizeProgram(data, transform);
@@ -1377,16 +1504,17 @@ private:
             outTableInfos.back().Name = name;
         }
 
-        TFsQueryCacheItem queryCacheItem(*options.Config(), cluster, Services_->GetTmpDir(), options.OperationHash(), outTablePaths);
+        TFsQueryCacheItem queryCacheItem(*options.Config(), cluster, Services_->GetTmpDir(), options.OperationHash(),
+             outTablePaths, options.OutputHash());
         if (!queryCacheItem.Lookup(FakeQueue_)) {
-            TScopedAlloc alloc(__LOCATION__, TAlignedPagePoolCounters(),
-                Services_->GetFunctionRegistry()->SupportsSizedAllocators());
+            TScopedAlloc alloc(__LOCATION__);
             alloc.SetLimit(options.Config()->DefaultCalcMemoryLimit.Get().GetOrElse(0));
             auto secureParamsProvider = MakeSimpleSecureParamsProvider(options.SecureParams());
             TVector<TFileLinkPtr> externalFiles;
             TFileYtLambdaBuilder builder(alloc, session,
                 MakeFunctionRegistry(*Services_->GetFunctionRegistry(), options.UserDataBlocks(), Services_->GetFileStorage(),
-                externalFiles), secureParamsProvider.get(), options.LangVer());
+                externalFiles), secureParamsProvider.get(), options.LangVer(), options.RuntimeSettings(),
+                options.BridgeMode(), options.BridgeBinaryPath());
             auto data = builder.BuildLambda(*MkqlCompiler_, node, exprCtx);
             auto transform = TFileTransformProvider(Services_, options.UserDataBlocks());
             data = builder.TransformAndOptimizeProgram(data, transform);
@@ -1408,7 +1536,6 @@ private:
             TYtTableStatInfo::TPtr statInfo = MakeIntrusive<TYtTableStatInfo>();
             statInfo->Id = outTableInfos[i].Name;
             LoadTableStatInfo(outTablePaths.at(i), *statInfo);
-
             outStat.emplace_back(statInfo->Id, statInfo);
         }
         return outStat;
@@ -1426,8 +1553,8 @@ private:
 
             TYtTableStatInfo::TPtr statInfo = MakeIntrusive<TYtTableStatInfo>();
             statInfo->Id = name;
-            LoadTableStatInfo(Services_->GetTmpTablePath(name), *statInfo);
-
+            const TString touchPath = Services_->GetTmpTablePath(name);
+            LoadTableStatInfo(touchPath, *statInfo);
             outStat.emplace_back(statInfo->Id, statInfo);
         }
 
@@ -1457,13 +1584,34 @@ private:
     }
 
     void ExecuteDrop(const TExprNode::TPtr& node) const {
-        TYtDropTable op(node);
+        TYtIsolatedOpBase op(node);
         auto table = op.Table();
         bool isAnonymous = NYql::HasSetting(table.Settings().Ref(), EYtSettingType::Anonymous);
         auto path = Services_->GetTablePath(op.DataSink().Cluster().Value(), table.Name().Value(), isAnonymous);
 
         NFs::Remove(path);
         NFs::Remove(path + ".attr");
+    }
+
+    void ExecuteCreateSymlink(TYtCreateSymlink op) const {
+        const auto cluster = op.DataSink().Cluster().Value();
+        const auto link = op.Table();
+        const auto target = op.Target();
+        const auto linkPath = Services_->GetTablePath(cluster, link.Name().Value(),
+            NYql::HasSetting(link.Settings().Ref(), EYtSettingType::Anonymous));
+        const auto targetPath = Services_->GetTablePath(cluster, target.Name().Value(),
+            NYql::HasSetting(target.Settings().Ref(), EYtSettingType::Anonymous));
+        const auto mode = NYql::GetSetting(op.Settings().Ref(), EYtSettingType::Mode);
+        const bool ignoreExisting = mode
+            && FromString<EYtWriteMode>(mode->Tail().Content()) == EYtWriteMode::CreateSymlinkIfNotExists;
+        if (TFsPath(linkPath).Exists() || TFsPath(linkPath).IsSymlink()) {
+            YQL_ENSURE(ignoreExisting, "" << link.Name().StringValue().Quote() << " already exists.");
+            return;
+        }
+
+        YQL_ENSURE(NFs::SymLink(targetPath, linkPath), "Failed to create symlink " << linkPath.Quote());
+        YQL_ENSURE(NFs::SymLink(targetPath + ".attr", linkPath + ".attr"),
+            "Failed to create symlink " << (linkPath + ".attr").Quote());
     }
 
     void WriteOutTables(TLambdaBuilder& builder, const TYtSettings::TConstPtr& config, TSession& session, const TString& cluster,
@@ -1493,14 +1641,21 @@ private:
     {
         auto outPath = Services_->GetTmpTablePath(outTableInfo.Name);
         session.DeleteAtFinalize(config, cluster, outPath);
+
+        ui64 rowCount = 0;
         if (binaryYson) {
             TMemoryInput in(binaryYson);
             TOFStream of(outPath);
             TDoubleHighPrecisionYsonWriter writer(&of, ::NYson::EYsonType::ListFragment);
-            NYson::TYsonParser parser(&writer, &in, ::NYson::EYsonType::ListFragment);
-            parser.Parse();
-        }
-        else {
+            if (Services_->GetWriteOutputRowCount()) {
+                auto counting = NFile::MakeRowCountingYsonConsumer(&writer, rowCount);
+                NYson::TYsonParser parser(counting.get(), &in, ::NYson::EYsonType::ListFragment);
+                parser.Parse();
+            } else {
+                NYson::TYsonParser parser(&writer, &in, ::NYson::EYsonType::ListFragment);
+                parser.Parse();
+            }
+        } else {
             YQL_ENSURE(TFile(outPath, CreateAlways | WrOnly).IsOpen(), "Failed to create " << outPath.Quote() << " file");
         }
 
@@ -1509,14 +1664,17 @@ private:
             for (auto& a: outTableInfo.Meta->Attrs) {
                 attrs[a.first] = a.second;
             }
-            const auto nativeYtTypeCompatibility = config->NativeYtTypeCompatibility.Get(cluster).GetOrElse(NTCF_LEGACY);
+            const auto nativeYtTypeCompatibility = GetNativeYtTypeCompatibility(cluster, *config);
             const bool rowSpecCompactForm = config->UseYqlRowSpecCompactForm.Get().GetOrElse(DEFAULT_ROW_SPEC_COMPACT_FORM);
             const bool optimizeForScan = config->OptimizeFor.Get(cluster).GetOrElse(NYT::EOptimizeForAttr::OF_LOOKUP_ATTR) != NYT::EOptimizeForAttr::OF_LOOKUP_ATTR;
-            outTableInfo.RowSpec->FillAttrNode(attrs[YqlRowSpecAttribute], nativeYtTypeCompatibility, rowSpecCompactForm);
+            outTableInfo.RowSpec->FillAttrNode(attrs[YqlRowSpecAttribute], rowSpecCompactForm);
             NYT::TNode rowSpecYson;
             outTableInfo.RowSpec->FillCodecNode(rowSpecYson);
 
             attrs["schema"] = RowSpecToYTSchema(rowSpecYson, nativeYtTypeCompatibility, optimizeForScan ? outTableInfo.GetColumnGroups() : NYT::TNode{}).ToNode();
+            if (Services_->GetWriteOutputRowCount()) {
+                attrs["row_count"] = static_cast<i64>(rowCount);
+            }
             TOFStream ofAttr(outPath + ".attr");
             NYson::TYsonWriter writer(&ofAttr, NYson::EYsonFormat::Pretty, ::NYson::EYsonType::Node);
             NYT::TNodeVisitor visitor(&writer);
@@ -1662,6 +1820,13 @@ private:
 
     NThreading::TFuture<IYtGateway::TDownloadTableResult> DownloadTable(TDownloadTableOptions&&) override {
         return MakeFuture<IYtGateway::TDownloadTableResult>();
+    }
+
+    NThreading::TFuture<TUploadFilesToCacheResult> UploadFilesToCache(TUploadFilesToCacheOptions&& options) override {
+        TUploadFilesToCacheResult res;
+        res.SetSuccess();
+        res.Files = options.Files();
+        return MakeFuture(std::move(res));
     }
 
     IYtTokenResolver::TPtr GetYtTokenResolver() const override {

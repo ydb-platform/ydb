@@ -15,7 +15,6 @@ ENDIF()
 PEERDIR(
     ydb/library/actors/core
     library/cpp/json/writer
-    ydb/core/blobstorage
     ydb/core/protos
     ydb/core/tx/columnshard/hooks/abstract
     ydb/core/tx/schemeshard
@@ -25,6 +24,7 @@ PEERDIR(
     ydb/public/api/protos
     ydb/services/bg_tasks/abstract
     ydb/services/metadata
+    ydb/services/scheme_secret
 )
 
 YQL_LAST_ABI_VERSION()

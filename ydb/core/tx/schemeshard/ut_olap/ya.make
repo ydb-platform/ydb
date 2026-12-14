@@ -4,9 +4,9 @@ FORK_SUBTESTS()
 
 SPLIT_FACTOR(10)
 
-IF (SANITIZER_TYPE == "thread" OR WITH_VALGRIND)
+IF (SANITIZER_TYPE == "thread")
     SIZE(LARGE)
-    TAG(ya:fat)
+    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
 ELSE()
     SIZE(MEDIUM)
 ENDIF()
@@ -15,7 +15,8 @@ PEERDIR(
     library/cpp/getopt
     library/cpp/regex/pcre
     library/cpp/svnversion
-    ydb/core/testlib/default
+    ydb/core/testlib/pg
+    ydb/core/kqp/compute_actor
     ydb/core/formats
     ydb/core/tx
     ydb/core/tx/columnshard
@@ -27,8 +28,11 @@ PEERDIR(
 
 YQL_LAST_ABI_VERSION()
 
+GENERATE_ENUM_SERIALIZATION(ut_olap_enums.h)
+
 SRCS(
     ut_olap.cpp
+    ut_olap_schema_entity_id.cpp
 )
 
 END()

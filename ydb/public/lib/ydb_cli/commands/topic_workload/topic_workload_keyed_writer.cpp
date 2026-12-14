@@ -5,6 +5,8 @@
 #include <util/generic/overloaded.h>
 #include <util/generic/guid.h>
 
+#include <string>
+
 namespace NYdb::NConsoleClient {
 
 TTopicWorkloadKeyedWriterWorker::TTopicWorkloadKeyedWriterWorker(const TTopicWorkloadKeyedWriterParams& params)
@@ -66,18 +68,6 @@ TInstant TTopicWorkloadKeyedWriterWorker::GetExpectedCurrMessageCreationTimestam
     );
 }
 
-void TTopicWorkloadKeyedWriterWorker::WaitTillNextMessageExpectedCreateTimeAndContinuationToken(
-    std::shared_ptr<TTopicWorkloadKeyedWriterProducer> producer)
-{
-    auto now = Now();
-    TDuration timeToNextMessage = Params.BytesPerSec == 0 ? TDuration::Zero() :
-        GetExpectedCurrMessageCreationTimestamp() - now;
-
-    if (timeToNextMessage > TDuration::Zero() || !producer->HasContinuationTokens()) {
-        producer->WaitForContinuationToken(timeToNextMessage);
-    }
-}
-
 void TTopicWorkloadKeyedWriterWorker::Process(TInstant endTime)
 {
     NYdb::NConsoleClient::NTopicWorkloadWriterInternal::ProcessWriterLoopCommon(
@@ -89,8 +79,8 @@ void TTopicWorkloadKeyedWriterWorker::Process(TInstant endTime)
         TxSupport,
         WaitForCommitTx,
         endTime,
-        [](const std::shared_ptr<TTopicWorkloadKeyedWriterProducer>& producer) {
-            return producer->HasContinuationTokens();
+        [](const std::shared_ptr<TTopicWorkloadKeyedWriterProducer>&) {
+            return true;
         },
         [this]() {
             return GetCreateTimestampForNextMessage();
@@ -134,15 +124,24 @@ std::shared_ptr<TTopicWorkloadKeyedWriterProducer> TTopicWorkloadKeyedWriterWork
     auto autoPartitioningStrategy = describeResult.GetTopicDescription().GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy();
     auto isAutoPartitioningEnabled = autoPartitioningStrategy != NTopic::EAutoPartitioningStrategy::Unspecified && autoPartitioningStrategy != NTopic::EAutoPartitioningStrategy::Disabled;
 
-    NYdb::NTopic::TKeyedWriteSessionSettings settings;
+    NYdb::NTopic::TProducerSettings settings;
     settings.Codec((NYdb::NTopic::ECodec)Params.Codec);
+    if (Params.BatchInnerCodec.Defined()) {
+        settings.BatchInnerCodec((NYdb::NTopic::ECodec)*Params.BatchInnerCodec);
+    }
     settings.Path(Params.TopicName);
-    settings.SessionId(SessionId);
     settings.ProducerIdPrefix(producerId);
+    settings.MaxBlockTimeout(TDuration::Max());
+    settings.BatchFlushInterval(Params.BatchFlushInterval);
+    if (Params.BatchFlushSizeBytes.has_value()) {
+        settings.BatchFlushSizeBytes(Params.BatchFlushSizeBytes.value());
+    }
+    settings.BatchFlushMessageCount(Params.BatchFlushMessageCount);
+    settings.AsyncExecutionMode(Params.SdkProducerAsyncExecutionMode);
     settings.PartitionChooserStrategy(
         isAutoPartitioningEnabled ?
-        NYdb::NTopic::TKeyedWriteSessionSettings::EPartitionChooserStrategy::Bound :
-        NYdb::NTopic::TKeyedWriteSessionSettings::EPartitionChooserStrategy::Hash);
+        NYdb::NTopic::TProducerSettings::EPartitionChooserStrategy::Bound :
+        NYdb::NTopic::TProducerSettings::EPartitionChooserStrategy::KafkaHash);
     if (Params.MaxMemoryUsageBytes.has_value()) {
         settings.MaxMemoryUsage(Params.MaxMemoryUsageBytes.value());
     }
@@ -156,7 +155,11 @@ std::shared_ptr<TTopicWorkloadKeyedWriterProducer> TTopicWorkloadKeyedWriterWork
 
     settings.DirectWriteToPartition(Params.Direct);
 
-    producer->SetWriteSession(topicClient.CreateKeyedWriteSession(settings));
+    if (Params.UseTransactions) {
+        settings.SetTrackProducerIdInTx(Params.TrackProducerIdInTx);
+    }
+
+    producer->SetProducer(topicClient.CreateProducer(settings));
     return producer;
 }
 
@@ -221,6 +224,9 @@ void TTopicWorkloadKeyedWriterWorker::TryCommitTx(TInstant& commitTime)
         WaitForCommitTx,
         [](const TInstant&, const TInstant&, size_t) {
             // Keyed writer: keep the previous behavior (no extra debug logging).
+        },
+        [this] {
+            return InflightMessagesEmpty();
         }
     );
 }

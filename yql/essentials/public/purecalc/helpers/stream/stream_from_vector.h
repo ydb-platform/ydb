@@ -1,9 +1,8 @@
 #pragma once
 
-#include <yql/essentials/public/purecalc/common/interface.h>
+#include <yql/essentials/public/purecalc/interface/interface.h>
 
-namespace NYql {
-namespace NPureCalc {
+namespace NYql::NPureCalc {
 namespace NPrivate {
 template <typename T>
 class TVectorStream final: public IStream<T*> {
@@ -18,7 +17,6 @@ public:
     {
     }
 
-public:
     T* Fetch() override {
         if (I_ >= Data_.size()) {
             return nullptr;
@@ -36,5 +34,4 @@ template <typename T>
 THolder<IStream<T*>> StreamFromVector(TVector<T> data) {
     return MakeHolder<NPrivate::TVectorStream<T>>(std::move(data));
 }
-} // namespace NPureCalc
-} // namespace NYql
+} // namespace NYql::NPureCalc

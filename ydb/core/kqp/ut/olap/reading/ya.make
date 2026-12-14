@@ -3,7 +3,7 @@ UNITTEST_FOR(ydb/core/kqp)
 FORK_SUBTESTS()
 SPLIT_FACTOR(150)
 
-IF (SANITIZER_TYPE OR WITH_VALGRIND)
+IF (SANITIZER_TYPE)
     SIZE(LARGE)
     INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
 ELSE()
@@ -11,7 +11,9 @@ ELSE()
 ENDIF()
 
 SRCS(
+    limit_ut.cpp
     simple_reader_ut.cpp
+    sorted_read_ut.cpp
     sparsed_ut.cpp
 )
 

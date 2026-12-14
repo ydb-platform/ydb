@@ -4,7 +4,7 @@
 #include <ydb/library/actors/core/interconnect.h>
 #include <ydb/core/sys_view/common/events.h>
 #include <ydb/core/sys_view/common/registry.h>
-#include <ydb/core/sys_view/common/scan_actor_base_impl.h>
+#include <ydb/core/sys_view/scan/scan_actor_base_impl.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/common/events/events.h>
@@ -14,6 +14,8 @@
 #include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/actors/interconnect/interconnect.h>
 #include <ydb/library/actors/core/hfunc.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::SYSTEM_VIEWS
 
 namespace NKikimr::NSysView {
 
@@ -89,6 +91,40 @@ public:
             insert({TSchema::UserSID::ColumnId, [] (const TNodeInfo& info, ui32) {   // 14
                 return TCell(info.GetUserSID().data(), info.GetUserSID().size());
             }});
+
+            insert({TSchema::WmPoolId::ColumnId, [] (const TNodeInfo& info, ui32) {   // 17
+                return info.HasWmPoolId() ? TCell(info.GetWmPoolId().data(), info.GetWmPoolId().size()) : TCell();
+            }});
+
+            // Columns 18/19/20 are deprecated and always NULL, reserved for a future removal.
+            insert({TSchema::WmState::ColumnId,     [] (const TNodeInfo&, ui32) { return TCell(); }});  // 18
+            insert({TSchema::WmEnterTime::ColumnId, [] (const TNodeInfo&, ui32) { return TCell(); }});  // 19
+            insert({TSchema::WmExitTime::ColumnId,  [] (const TNodeInfo&, ui32) { return TCell(); }});  // 20
+
+            insert({TSchema::TraceId::ColumnId, [] (const TNodeInfo& info, ui32) {  // 21
+                return info.HasTraceId() ? TCell(info.GetTraceId().data(), info.GetTraceId().size()) : TCell();
+            }});
+
+            insert({TSchema::WmClassifiedBy::ColumnId, [] (const TNodeInfo& info, ui32) {  // 22
+                return info.HasWmClassifiedBy() ? TCell(info.GetWmClassifiedBy().data(), info.GetWmClassifiedBy().size()) : TCell();
+            }});
+
+            insert({TSchema::DurationUs::ColumnId, [] (const TNodeInfo& info, ui32) {
+                return info.HasDurationUs() ? TCell::Make<ui64>(info.GetDurationUs()) : TCell();
+            }});
+
+            insert({TSchema::CpuTimeUs::ColumnId, [] (const TNodeInfo& info, ui32) {
+                return info.HasCpuTimeUs() ? TCell::Make<ui64>(info.GetCpuTimeUs()) : TCell();
+            }});
+
+            insert({TSchema::ComputeMemoryBytes::ColumnId, [] (const TNodeInfo& info, ui32) {
+                return info.HasComputeMemoryBytes() ? TCell::Make<ui64>(info.GetComputeMemoryBytes()) : TCell();
+            }});
+
+            insert({TSchema::ReadIngressBytesRate::ColumnId, [] (const TNodeInfo& info, ui32) {
+                return info.HasReadIngressBytesRate() ? TCell::Make<ui64>(info.GetReadIngressBytesRate()) : TCell();
+            }});
+
         }
     };
 
@@ -135,12 +171,16 @@ public:
             hFunc(NKqp::TEvKqp::TEvListSessionsResponse, Handle);
             hFunc(NKqp::TEvKqp::TEvListProxyNodesResponse, Handle);
             default:
-                LOG_CRIT(*TlsActivationContext, NKikimrServices::SYSTEM_VIEWS,
-                    "NSysView::TSessionsScan: unexpected event 0x%08" PRIx32, ev->GetTypeRewrite());
+                YDB_LOG_CRIT_CTX(*TlsActivationContext, "NSysView::TSessionsScan: unexpected event",
+                    {"eventType", ev->GetTypeRewrite()});
         }
     }
 
 private:
+    void OnEmptyScan() override {
+        ProceedToScan();
+    }
+
     void ProceedToScan() override {
         Become(&TSessionsScan::StateScan);
         if (!MissingSchemaColumns.empty()) {
@@ -159,6 +199,9 @@ private:
             return;
         }
 
+        if (FinishIfEmpty()) {
+            return;
+        }
         if (AckReceived) {
             StartScan();
         }
@@ -198,8 +241,9 @@ private:
 
             req->Record.SetFreeSpace(FreeSpace);
 
-            LOG_DEBUG_S(TlsActivationContext->AsActorContext(), NKikimrServices::SYSTEM_VIEWS,
-                "Send request to node, node_id="  << nodeId << ", request: " << req->Record.ShortDebugString());
+            YDB_LOG_DEBUG("TSessionsScan::StartScan: sending list sessions request to node",
+                {"nodeId", nodeId},
+                {"request", req->Record.ShortDebugString()});
 
             Send(kqpProxyId, req.release(), 0, nodeId);
             PendingRequest = true;
@@ -229,8 +273,8 @@ private:
     void Undelivered(TEvents::TEvUndelivered::TPtr& ev) {
         if (ev->Get()->SourceType == NKqp::TKqpEvents::EvListSessionsRequest) {
             ui32 nodeId = ev->Cookie;
-            LOG_INFO_S(TlsActivationContext->AsActorContext(), NKikimrServices::SYSTEM_VIEWS,
-                "Received undelivered response for node_id: " << nodeId);
+            YDB_LOG_INFO("TSessionsScan::Undelivered: list sessions response undelivered",
+                {"nodeId", nodeId});
             StartScan();
         }
     }

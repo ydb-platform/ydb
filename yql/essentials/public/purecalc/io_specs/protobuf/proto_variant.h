@@ -1,6 +1,6 @@
 #pragma once
 
-#include <yql/essentials/public/purecalc/common/interface.h>
+#include <yql/essentials/public/purecalc/interface/interface.h>
 
 #include <array>
 
@@ -28,7 +28,7 @@ public:
     }
 
 private:
-    typedef TProtoMultiOutput<T...> (*initfunc)(google::protobuf::Message*);
+    using initfunc = TProtoMultiOutput<T...> (*)(google::protobuf::Message*);
 
     template <size_t... I>
     inline std::array<initfunc, sizeof...(T)> BuildInitFuncs(std::index_sequence<I...>) {
@@ -47,7 +47,6 @@ public:
     {
     }
 
-public:
     TProtoMultiOutput<T...> Fetch() override {
         auto&& oldItem = OldStream_->Fetch();
         return this->InitFuncs_[oldItem.first](oldItem.second);
@@ -65,7 +64,6 @@ public:
     {
     }
 
-public:
     void OnObject(TProtoRawMultiOutput oldItem) override {
         OldConsumer_->OnObject(this->InitFuncs_[oldItem.first](oldItem.second));
     }

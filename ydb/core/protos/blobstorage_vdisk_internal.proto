@@ -77,6 +77,10 @@ message THullDbEntryPoint {
     optional uint32 HullCompLevel0MaxSstsAtOnce = 5;
     optional uint32 HullCompSortedPartsNum = 6;
 
+    // Stripe-heap allocations (variable-size extents). Removed parts are still listed
+    // in RemovedHugeBlobs and dispatched by chunk ownership at recovery.
+    optional TDiskPartVec AllocatedStripeBlobs = 7;
+
     // obsolete field
     repeated TUncommittedRemovedHugeBlob UncommittedRemovedHugeBlobs = 3;
 };
@@ -204,6 +208,21 @@ message TAddBulkSstRecoveryLogRec {
 ////////////////////////////////////////////////////////////////////////////////
 // TSyncLogEntryPoint -- entry point for SyncLog
 ////////////////////////////////////////////////////////////////////////////////
+message TPhantomFlagStorageData {
+    message TPhantomFlagStorageChunk {
+        optional uint32 ChunkIdx = 1;
+        optional uint32 DataSize = 2;
+    };
+
+    repeated TPhantomFlagStorageChunk Chunks = 1;
+    optional uint32 ChunkSize = 2;
+};
+
+message TSyncLogChunkPendingExtraction {
+    optional uint32 ChunkIdx = 1;
+    optional uint32 UsedPagesNum = 2;
+};
+
 message TSyncLogEntryPoint {
     // HEADER
     // PDisk guid for additional check
@@ -223,6 +242,10 @@ message TSyncLogEntryPoint {
     repeated uint32 ChunksToDeleteDelayed = 20;
     // opaque DiskRecLog serialized bytes
     optional bytes DiskRecLogSerialized = 21;
+
+    optional TPhantomFlagStorageData PhantomFlagStorageData = 22;
+    // SyncLog chunks pending DoNotKeep flag extraction; owned by SyncLogKeeper.
+    repeated TSyncLogChunkPendingExtraction ChunksToExtract = 23;
 };
 
 message TScrubState {
@@ -248,6 +271,8 @@ message THullHugeRecoveryLogPos {
     optional uint64 HugeBlobLoggedLsn = 3;
     optional uint64 LogoBlobsDbSlotDelLsn = 4;
     optional uint64 EntryPointLsn = 5;
+    optional uint64 BlocksDbSlotDelLsn = 6;
+    optional uint64 BarriersDbSlotDelLsn = 7;
 }
 
 message THugeKeeperHeap {
@@ -273,14 +298,47 @@ message THugeKeeperHeap {
     optional uint32 FreeChunksReservation = 7;
 }
 
+message THugeKeeperStripeHeap {
+    optional uint32 ChunkSize = 1;
+    optional uint32 AppendBlockSize = 2;
+    repeated uint32 ChunkIds = 3 [packed = true];
+}
+
 message THugeKeeperEntryPoint {
     optional THullHugeRecoveryLogPos LogPos = 1;
     optional THugeKeeperHeap Heap = 2;
+    optional THugeKeeperStripeHeap StripeHeap = 3;
+}
+
+message TElectionState {
+    optional uint32 GroupId = 1;
+    optional uint32 GroupGeneration = 2;
+    optional uint64 CurrentTerm = 3;
+    optional NKikimrBlobStorage.TVDiskID VotedFor = 4;
+    optional fixed64 CandidateRunGuid = 5;
 }
 
 message TMetadataEntryPoint {
-    optional bool IsTinyDisk = 1;
+    reserved 1;
     optional uint32 HullCompLevel0MaxSstsAtOnce = 2;
     optional uint32 HullCompSortedPartsNum = 3;
-    optional uint32 HugeBlobOverhead = 4;
+    reserved 4;
+    optional TElectionState Election = 5;
+}
+
+message TChunkKeeperEntryPoint {
+    enum ESubsystem {
+        // reserved for test purposes
+        Test1 = 1;
+        Test2 = 2;
+
+        PhantomFlagStorage = 10;
+    };
+
+    message TChunk {
+        optional uint32 ChunkIdx = 1;
+        optional uint32 Subsystem = 2;
+    }
+
+    repeated TChunk Chunks = 1;
 }

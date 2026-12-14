@@ -29,8 +29,8 @@ protected:
         TChunkedBatchReader& reader, const ui32 recordsCount) const override;
 
     virtual bool DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) override {
-        AFL_VERIFY(TBase::DoDeserializeFromProto(proto));
-        AFL_VERIFY(proto.HasCountMinSketch());
+        YDB_LOG_VERIFY(TBase::DoDeserializeFromProto(proto));
+        YDB_LOG_VERIFY(proto.HasCountMinSketch());
         auto& sketch = proto.GetCountMinSketch();
         for (auto&& i : sketch.GetColumnIds()) {
             AddColumnId(i);
@@ -47,6 +47,7 @@ protected:
 
 public:
     TIndexMeta() = default;
+
     TIndexMeta(const ui32 indexId, const TString& indexName, const TString& storageId, const bool inheritPortionStorage, const ui32 columnId)
         : TBase(indexId, indexName, columnId, storageId, inheritPortionStorage, std::make_shared<TDefaultDataExtractor>())
     {

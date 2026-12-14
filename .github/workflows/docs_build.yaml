@@ -1,24 +1,30 @@
 name: Build documentation
 
+# Keep triggers in every supported branch; execute the build from main.
 on:
-  pull_request_target:
-    paths: 
-    - 'ydb/docs/**'
+  pull_request:
+    paths:
+      - 'ydb/docs/**'
+      - 'ydb/**/*.proto'
+      - 'yql/**/*.proto'
+      - 'library/**/*.proto'
+      - 'contrib/libs/protobuf/**/*.proto'
+      - 'ydb/library/actors/core/executor_pool_basic_feature_flags.h'
+      - '.github/workflows/docs_build.yaml'
+      - '.github/workflows/docs_build_core.yaml'
+      - '.github/workflows/docs_release.yaml'
+      - '.github/workflows/docs_release_core.yaml'
+  workflow_dispatch:
+    inputs:
+      pull_number:
+        description: 'Pull Request number to build documentation'
+        required: true
+        type: string
 
 jobs:
   build-docs:
-    concurrency:
-      group: docs-build-${{ github.event.pull_request.number }}
-      cancel-in-progress: true
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-      - name: Build
-        uses: diplodoc-platform/docs-build-action@v3
-        with:
-          revision: "pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}"
-          src-root: "./ydb/docs"
-          cli-version: stable
+    permissions:
+      contents: read
+    uses: ydb-platform/ydb/.github/workflows/docs_build_core.yaml@main
+    with:
+      pull_number: ${{ inputs.pull_number || '' }}

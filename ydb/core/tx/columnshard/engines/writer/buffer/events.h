@@ -23,10 +23,11 @@ public:
         const NArrow::TContainerWithIndexes<arrow::RecordBatch>& recordBatch, const std::shared_ptr<NOlap::TWritingContext>& context)
         : WriteData(writeData)
         , RecordBatch(recordBatch)
-        , Context(context) {
-        AFL_VERIFY(!!WriteData);
-        AFL_VERIFY(!!RecordBatch);
-        AFL_VERIFY(!!Context);
+        , Context(context)
+    {
+        YDB_LOG_VERIFY(!!WriteData);
+        YDB_LOG_VERIFY(!!RecordBatch);
+        YDB_LOG_VERIFY(!!Context);
     }
 };
 

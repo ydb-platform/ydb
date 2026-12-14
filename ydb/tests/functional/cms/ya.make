@@ -13,11 +13,12 @@ SPLIT_FACTOR(10)
 
 IF (SANITIZER_TYPE)
     REQUIREMENTS(ram:16 cpu:4)
+ELSE()
+    REQUIREMENTS(cpu:2)
 ENDIF()
-
 IF (SANITIZER_TYPE == "thread")
     SIZE(LARGE)
-    TAG(ya:fat)
+    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
 ELSE()
     SIZE(MEDIUM)
 ENDIF()
@@ -33,6 +34,5 @@ PEERDIR(
 )
 
 FORK_SUBTESTS()
-FORK_TEST_FILES()
 
 END()

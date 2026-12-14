@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ydb/core/scheme/scheme_tablecell.h>
+
 #include <yql/essentials/public/decimal/yql_decimal.h>
 #include <yql/essentials/public/decimal/yql_wide_int.h>
 
@@ -9,6 +10,7 @@
 // forward declarations
 namespace NKikimrPQ {
     class TPartitionKeyRange;
+    class TPQTabletConfig;
 }
 
 namespace NKikimr {
@@ -137,5 +139,10 @@ private:
 
 }; // TPartitionKeyRange
 
-} // NPQ
-} // NKikimr
+bool Intersects(const TPartitionKeyRange& lhs, const TPartitionKeyRange& rhs, TConstArrayRef<NScheme::TTypeInfo> keyTypes);
+
+TVector<NScheme::TTypeInfo> MakePartitionKeyTypes(const NKikimrPQ::TPQTabletConfig& tabletConfig);
+
+} // namespace NKikimr::NPQ
+
+} // namespace NKikimr

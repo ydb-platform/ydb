@@ -5,7 +5,8 @@
 
 namespace NKikimr::NOlap {
 class TGranuleMeta;
-}
+class TColumnEngineForLogs;
+}   // namespace NKikimr::NOlap
 
 namespace NKikimr::NOlap::NLoading {
 
@@ -24,16 +25,18 @@ public:
     }
 
     TPortionDataAccessors(TColumnChunkLoadContextV2::TBuildInfo&& buildInfo)
-        : BuildInfo(std::move(buildInfo)) {
+        : BuildInfo(std::move(buildInfo))
+    {
     }
 };
 
 class TPortionsLoadContext {
 private:
     THashMap<ui64, TPortionDataAccessors> Constructors;
+
     TPortionDataAccessors& MutableConstructorVerified(const ui64 portionId) {
         auto it = Constructors.find(portionId);
-        AFL_VERIFY(it != Constructors.end());
+        YDB_LOG_VERIFY(it != Constructors.end());
         return it->second;
     }
 
@@ -50,8 +53,9 @@ public:
         auto& constructor = MutableConstructorVerified(chunk.GetPortionId());
         constructor.MutableIndexes().emplace_back(std::move(chunk));
     }
+
     void Add(TColumnChunkLoadContextV2&& chunk) {
-        AFL_VERIFY(Constructors.emplace(chunk.GetPortionId(), chunk.CreateBuildInfo()).second);
+        YDB_LOG_VERIFY(Constructors.emplace(chunk.GetPortionId(), chunk.CreateBuildInfo()).second);
     }
 };
 
@@ -61,39 +65,42 @@ private:
 
     const std::shared_ptr<IBlobGroupSelector> DsGroupSelector;
     TGranuleMeta* Self = nullptr;
-    const TVersionedIndex* VersionedIndex;
+    TColumnEngineForLogs* Engine = nullptr;
 
     virtual bool DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) override;
     virtual bool DoPrecharge(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) override;
 
 public:
-    TGranuleOnlyPortionsReader(const TString& name, const TVersionedIndex* versionedIndex, TGranuleMeta* self,
-        const std::shared_ptr<IBlobGroupSelector>& dsGroupSelector)
+    TGranuleOnlyPortionsReader(
+        const TString& name, TGranuleMeta* self, TColumnEngineForLogs* engine, const std::shared_ptr<IBlobGroupSelector>& dsGroupSelector)
         : TBase(name)
         , DsGroupSelector(dsGroupSelector)
         , Self(self)
-        , VersionedIndex(versionedIndex) {
-        AFL_VERIFY(!!DsGroupSelector);
-        AFL_VERIFY(VersionedIndex);
-        AFL_VERIFY(Self);
+        , Engine(engine)
+    {
+        YDB_LOG_VERIFY(!!DsGroupSelector);
+        YDB_LOG_VERIFY(Self);
+        YDB_LOG_VERIFY(Engine);
     }
 };
 
-class TGranuleFinishCommonLoading: public ITxReader {
+class TGranuleOptimizerLoading: public ITxReader {
 private:
     using TBase = ITxReader;
     TGranuleMeta* Self = nullptr;
-    bool Started = false;
+
     virtual bool DoPrecharge(NTabletFlatExecutor::TTransactionContext& /*txc*/, const TActorContext& /*ctx*/) override {
         return true;
     }
+
     virtual bool DoExecute(NTabletFlatExecutor::TTransactionContext& /*txc*/, const TActorContext& /*ctx*/) override;
 
 public:
-    TGranuleFinishCommonLoading(const TString& name, TGranuleMeta* self)
+    TGranuleOptimizerLoading(const TString& name, TGranuleMeta* self)
         : TBase(name)
-        , Self(self) {
-        AFL_VERIFY(Self);
+        , Self(self)
+    {
+        YDB_LOG_VERIFY(Self);
     }
 };
 
@@ -114,21 +121,24 @@ public:
         , DsGroupSelector(dsGroupSelector)
         , Self(self)
         , VersionedIndex(versionedIndex)
-        , Context(context) {
-        AFL_VERIFY(!!DsGroupSelector);
-        AFL_VERIFY(VersionedIndex);
-        AFL_VERIFY(Self);
-        AFL_VERIFY(Context);
+        , Context(context)
+    {
+        YDB_LOG_VERIFY(!!DsGroupSelector);
+        YDB_LOG_VERIFY(VersionedIndex);
+        YDB_LOG_VERIFY(Self);
+        YDB_LOG_VERIFY(Context);
     }
 };
 
 class TGranuleStartAccessorsLoading: public IGranuleTxReader {
 private:
     using TBase = IGranuleTxReader;
+
     virtual bool DoExecute(NTabletFlatExecutor::TTransactionContext& /*txc*/, const TActorContext& /*ctx*/) override {
         Context->Clear();
         return true;
     }
+
     virtual bool DoPrecharge(NTabletFlatExecutor::TTransactionContext& /*txc*/, const TActorContext& /*ctx*/) override {
         return true;
     }
@@ -163,6 +173,7 @@ class TGranuleFinishAccessorsLoading: public IGranuleTxReader {
 private:
     using TBase = IGranuleTxReader;
     virtual bool DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) override;
+
     virtual bool DoPrecharge(NTabletFlatExecutor::TTransactionContext& /*txc*/, const TActorContext& /*ctx*/) override {
         return true;
     }

@@ -19,6 +19,13 @@ public:
     void Bootstrap();
     void PassAway() override;
 
+protected:
+    TStructuredMessage BuildLogPrefix() const override {
+        return YDB_LOG_CREATE_MESSAGE(
+            {"topic", Settings.TopicName},
+            {"consumer", Settings.Consumer});
+    }
+
 private:
 
     void DoDescribe();
@@ -46,11 +53,12 @@ private:
     const TReaderSettings Settings;
 
     TActorId ChildActorId;
-    ui64 ReadBalancerTabletId;
+    TIntrusiveConstPtr<NSchemeCache::TSchemeCacheNavigate::TPQGroupInfo> Info;
+    const NKikimrPQ::TPQTabletConfig::TConsumer* ConsumerConfig;
     ui32 PartitionId;
     ui64 PQTabletId;
 
-    TBackoff Backoff = TBackoff(5); // TODO retries
+    TBackoff Backoff = TBackoff(5);
     ui64 Cookie = 1;
 };
 

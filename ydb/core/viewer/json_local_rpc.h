@@ -99,6 +99,8 @@ public:
         }
     }
 
+    virtual void PrepareResponse(NJson::TJsonValue&) {}
+
     virtual bool ValidateRequest(TRequestProtoType& request) {
         using google::protobuf::Descriptor;
         using google::protobuf::Reflection;
@@ -203,6 +205,7 @@ public:
             }
 
             if (!status || status->IsSuccess()) {
+                PrepareResponse(body);
                 return ReplyAndPassAway(GetHTTPOKJSON(body));
             } else {
                 if (status) {
@@ -212,7 +215,7 @@ public:
                     TStringStream stream;
                     NJson::WriteJson(&stream, &json);
                     if (status->GetStatus() == NYdb::EStatus::UNAUTHORIZED) {
-                        return ReplyAndPassAway(GetHTTPFORBIDDEN("application/json", stream.Str()), message);
+                        return ReplyAndPassAway(GETHTTPACCESSDENIED("application/json", stream.Str()), message);
                     } else {
                         return ReplyAndPassAway(GetHTTPBADREQUEST("application/json", stream.Str()), message);
                     }

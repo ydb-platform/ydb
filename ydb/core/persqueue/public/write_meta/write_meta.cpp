@@ -3,7 +3,6 @@
 #include <ydb/core/persqueue/public/codecs/pqv1.h>
 #include <ydb/library/actors/core/log.h>
 
-
 namespace NKikimr {
 
 
@@ -32,13 +31,13 @@ TString GetSerializedData(const NYdb::NPersQueue::TReadSessionEvent::TDataReceiv
     proto.SetSeqNo(message.GetSeqNo(0));
     proto.SetCreateTime(message.GetCreateTime(0).MilliSeconds());
     auto codec = NPQ::FromV1Codec(message.GetCodec());
-    AFL_ENSURE(codec);
+    YDB_LOG_ENSURE(codec);
     proto.SetCodec(codec.value());
     proto.SetData(TString{message.GetData()});
 
     TString str;
     bool res = proto.SerializeToString(&str);
-    AFL_ENSURE(res);
+    YDB_LOG_ENSURE(res);
     return str;
 }
 
@@ -69,7 +68,7 @@ TString GetSerializedData(const NYdb::NTopic::TReadSessionEvent::TDataReceivedEv
 
     TString str;
     bool res = proto.SerializeToString(&str);
-    AFL_ENSURE(res);
+    YDB_LOG_ENSURE(res);
     return str;
 }
 
@@ -81,5 +80,4 @@ NKikimrPQClient::TDataChunk GetDeserializedData(const TString& string) {
     return proto;
 }
 
-} // NKikimr
-
+} // namespace NKikimr

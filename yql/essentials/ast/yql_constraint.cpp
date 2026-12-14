@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <utility>
 
 namespace NYql {
 
@@ -97,8 +98,8 @@ const TTypeAnnotationNode* TPartOfConstraintBase::GetSubTypeByPath(const TPathTy
 
 bool TPartOfConstraintBase::HasDuplicates(const TSetOfSetsType& sets) {
     for (auto ot = sets.cbegin(); sets.cend() != ot; ++ot) {
-        for (auto it = sets.cbegin(); sets.cend() != it; ++it) {
-            if (ot->size() < it->size() && std::all_of(ot->cbegin(), ot->cend(), [it](const TPathType& path) { return it->contains(path); })) {
+        for (const auto& set : sets) {
+            if (ot->size() < set.size() && std::all_of(ot->cbegin(), ot->cend(), [&set](const TPathType& path) { return set.contains(path); })) {
                 return true;
             }
         }
@@ -130,7 +131,7 @@ NYT::TNode TPartOfConstraintBase::SetOfSetsToNode(const TPartOfConstraintBase::T
     return std::accumulate(sets.cbegin(), sets.cend(),
                            NYT::TNode::CreateList(),
                            [](NYT::TNode node, const TSetType& s) {
-                               return std::move(node).Add(TPartOfConstraintBase::SetToNode(s, true));
+                               return std::move(node).Add(TPartOfConstraintBase::SetToNode(s, /*withShortcut=*/true));
                            });
 }
 
@@ -164,6 +165,15 @@ TPartOfConstraintBase::TSetOfSetsType TPartOfConstraintBase::NodeToSetOfSets(TEx
         sets.insert_unique(NodeToSet(ctx, s));
     }
     return sets;
+}
+
+TPartOfConstraintBase::TPathType TPartOfConstraintBase::GetSimplePath(const TPartOfConstraintBase::TSetType& set) {
+    for (const auto& p : set) {
+        if (p.size() == 1) {
+            return p;
+        }
+    }
+    return set.empty() ? TPathType{} : set.front();
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -246,6 +256,33 @@ bool TConstraintSet::FilterConstraints(const TPredicate& predicate) {
 
 namespace {
 
+ui64 AddPathToHash(ui64 hash, const TPartOfConstraintBase::TPathType& path) {
+    for (const auto& part : path) {
+        hash = MurmurHash(part.data(), part.size(), hash);
+    }
+    const ui64 separator = path.size();
+    return MurmurHash(&separator, sizeof(separator), hash);
+}
+
+ui64 AddPathSetToHash(ui64 hash, const TPartOfConstraintBase::TSetType& paths) {
+    const auto size = paths.size();
+    hash = MurmurHash<ui64>(&size, sizeof(size), hash);
+    for (const auto& path : paths) {
+        hash = AddPathToHash(hash, path);
+    }
+    return hash;
+}
+
+ui64 AddSetOfSetsToHash(ui64 hash, const TPartOfConstraintBase::TSetOfSetsType& sets) {
+    const auto size = sets.size();
+    hash = MurmurHash<ui64>(&size, sizeof(size), hash);
+    for (const auto& set : sets) {
+        YQL_ENSURE(!set.empty());
+        hash = AddPathSetToHash(hash, set);
+    }
+    return hash;
+}
+
 size_t GetElementsCount(const TTypeAnnotationNode* type) {
     if (type) {
         switch (type->GetKind()) {
@@ -295,7 +332,7 @@ std::deque<std::string_view> GetAllItemTypeFields(const TTypeAnnotationNode* typ
 
 TPartOfConstraintBase::TSetOfSetsType MakeFullSet(const TPartOfConstraintBase::TSetType& keys) {
     TPartOfConstraintBase::TSetOfSetsType sets;
-    sets.reserve(sets.size());
+    sets.reserve(keys.size());
     for (const auto& key : keys) {
         sets.insert_unique(TPartOfConstraintBase::TSetType{key});
     }
@@ -308,14 +345,15 @@ TPartOfConstraintBase::TSetOfSetsType MakeFullSet(const TPartOfConstraintBase::T
 
 TSortedConstraintNode::TSortedConstraintNode(TExprContext& ctx, TContainerType&& content)
     : TConstraintWithFieldsT(ctx, Name())
-    , Content_(std::move(content))
+    , Content_(content)
 {
     YQL_ENSURE(!Content_.empty());
+    const auto size = Content_.size();
+    Hash_ = MurmurHash<ui64>(&size, sizeof(size), Hash_);
     for (const auto& c : Content_) {
         YQL_ENSURE(!c.first.empty());
-        for (const auto& path : c.first) {
-            Hash_ = std::accumulate(path.cbegin(), path.cend(), c.second ? Hash_ : ~Hash_, [](ui64 hash, const std::string_view& field) { return MurmurHash<ui64>(field.data(), field.size(), hash); });
-        }
+        Hash_ = MurmurHash<ui64>(&c.second, sizeof(c.second), Hash_);
+        Hash_ = AddPathSetToHash(Hash_, c.first);
     }
 }
 
@@ -326,6 +364,7 @@ TSortedConstraintNode::TSortedConstraintNode(TExprContext& ctx, const NYT::TNode
 
 TSortedConstraintNode::TContainerType TSortedConstraintNode::NodeToContainer(TExprContext& ctx, const NYT::TNode& serialized) {
     TSortedConstraintNode::TContainerType sorted;
+    sorted.reserve(serialized.AsList().size());
     try {
         for (const auto& pair : serialized.AsList()) {
             TPartOfConstraintBase::TSetType set = TPartOfConstraintBase::NodeToSet(ctx, pair.AsList().front());
@@ -337,6 +376,8 @@ TSortedConstraintNode::TContainerType TSortedConstraintNode::NodeToContainer(TEx
     return sorted;
 }
 
+// TODO(YQL-20095): Explore real problem to fix this.
+// NOLINTNEXTLINE(bugprone-exception-escape)
 TSortedConstraintNode::TSortedConstraintNode(TSortedConstraintNode&&) = default;
 
 bool TSortedConstraintNode::Equals(const TConstraintNode& node) const {
@@ -406,7 +447,7 @@ NYT::TNode TSortedConstraintNode::ToYson() const {
     return std::accumulate(Content_.cbegin(), Content_.cend(),
                            NYT::TNode::CreateList(),
                            [](NYT::TNode node, const std::pair<TSetType, bool>& pair) {
-                               return std::move(node).Add(NYT::TNode::CreateList().Add(TPartOfConstraintBase::SetToNode(pair.first, false)).Add(pair.second));
+                               return std::move(node).Add(NYT::TNode::CreateList().Add(TPartOfConstraintBase::SetToNode(pair.first, /*withShortcut=*/false)).Add(pair.second));
                            });
 }
 
@@ -473,10 +514,10 @@ const TSortedConstraintNode* TSortedConstraintNode::MakeCommon(const std::vector
     }
 
     std::optional<TContainerType> content;
-    for (size_t i = 0U; i < constraints.size(); ++i) {
-        if (constraints[i]->GetConstraint<TEmptyConstraintNode>()) {
+    for (const auto* constraint : constraints) {
+        if (constraint->GetConstraint<TEmptyConstraintNode>()) {
             ; // just ignore this input with any other constraints
-        } else if (const auto sort = constraints[i]->GetConstraint<TSortedConstraintNode>()) {
+        } else if (const auto sort = constraint->GetConstraint<TSortedConstraintNode>()) {
             const auto& nextContent = sort->GetContent();
             if (content) {
                 const auto size = std::min(content->size(), nextContent.size());
@@ -550,8 +591,8 @@ const TSortedConstraintNode* TSortedConstraintNode::CutPrefix(size_t newPrefixLe
     return ctx.MakeConstraint<TSortedConstraintNode>(std::move(content));
 }
 
-const TConstraintWithFieldsNode* TSortedConstraintNode::DoFilterFields(TExprContext& ctx, const TPathFilter& filter) const {
-    if (!filter) {
+const TConstraintWithFieldsNode* TSortedConstraintNode::DoFilterFields(TExprContext& ctx, const TPathFilter& predicate) const {
+    if (!predicate) {
         return this;
     }
 
@@ -561,7 +602,7 @@ const TConstraintWithFieldsNode* TSortedConstraintNode::DoFilterFields(TExprCont
         TSetType newSet;
         newSet.reserve(item.first.size());
         for (const auto& path : item.first) {
-            if (filter(path)) {
+            if (predicate(path)) {
                 newSet.insert_unique(path);
             }
         }
@@ -683,7 +724,7 @@ TSortedConstraintNode::DoGetSimplifiedForType(const TTypeAnnotationNode& type, T
                     }
 
                     if (ssize_t(GetElementsCount(subType)) == std::distance(from, it)) {
-                        *from = std::make_pair(TPartOfConstraintBase::TSetType{std::move(prefix)}, from->second);
+                        *from = std::make_pair(TPartOfConstraintBase::TSetType{prefix}, from->second);
                         ++from;
                         it = content.erase(from, it);
                         changed = setChanged = true;
@@ -708,14 +749,7 @@ TChoppedConstraintNode::TChoppedConstraintNode(TExprContext& ctx, TSetOfSetsType
 {
     YQL_ENSURE(!Sets_.empty());
     YQL_ENSURE(!HasDuplicates(Sets_));
-    const auto size = Sets_.size();
-    Hash_ = MurmurHash<ui64>(&size, sizeof(size), Hash_);
-    for (const auto& set : Sets_) {
-        YQL_ENSURE(!set.empty());
-        for (const auto& path : set) {
-            Hash_ = std::accumulate(path.cbegin(), path.cend(), Hash_, [](ui64 hash, const std::string_view& field) { return MurmurHash<ui64>(field.data(), field.size(), hash); });
-        }
-    }
+    Hash_ = AddSetOfSetsToHash(Hash_, Sets_);
 }
 
 TChoppedConstraintNode::TChoppedConstraintNode(TExprContext& ctx, const TSetType& keys)
@@ -734,7 +768,7 @@ TChoppedConstraintNode::TSetOfSetsType TChoppedConstraintNode::NodeToSets(TExprC
     } catch (...) {
         YQL_ENSURE(false, "Cannot deserialize " << Name() << " constraint: " << CurrentExceptionMessage());
     }
-    Y_UNREACHABLE();
+    YQL_ENSURE(false, "Unreachable");
 }
 
 TChoppedConstraintNode::TChoppedConstraintNode(TChoppedConstraintNode&& constr) = default;
@@ -902,7 +936,7 @@ TChoppedConstraintNode::DoFilterFields(TExprContext& ctx, const TPathFilter& pre
             return nullptr;
         };
 
-        chopped.insert_unique(std::move(newSet));
+        chopped.insert_unique(newSet);
     }
     return ctx.MakeConstraint<TChoppedConstraintNode>(std::move(chopped));
 }
@@ -928,7 +962,7 @@ TChoppedConstraintNode::DoRenameFields(TExprContext& ctx, const TPathReduce& red
             return nullptr;
         }
 
-        chopped.insert_unique(std::move(newSet));
+        chopped.insert_unique(newSet);
     }
 
     return ctx.MakeConstraint<TChoppedConstraintNode>(std::move(chopped));
@@ -983,7 +1017,7 @@ TChoppedConstraintNode::DoGetComplicatedForType(const TTypeAnnotationNode& type,
                 for (auto& path : paths) {
                     path.back() = fields.front();
                 }
-                it = sets.insert_unique(std::move(paths)).first;
+                it = sets.insert_unique(paths).first;
             }
         }
     }
@@ -1018,7 +1052,7 @@ TChoppedConstraintNode::DoGetSimplifiedForType(const TTypeAnnotationNode& type, 
                 }
 
                 if (ssize_t(GetElementsCount(GetSubTypeByPath(prefix, rowType))) == std::distance(from, it)) {
-                    *from++ = TPartOfConstraintBase::TSetType{std::move(prefix)};
+                    *from++ = TPartOfConstraintBase::TSetType{prefix};
                     it = sets.erase(from, it);
                     changed = setChanged = true;
                 }
@@ -1078,12 +1112,12 @@ TUniqueConstraintNodeBase<Distinct>::MakeCommonContent(const TContentType& one, 
                         set.reserve(std::min(setOne.size(), setTwo.size()));
                         std::set_intersection(setOne.cbegin(), setOne.cend(), setTwo.cbegin(), setTwo.cend(), std::back_inserter(set));
                         if (!set.empty()) {
-                            sets.insert_unique(std::move(set));
+                            sets.insert_unique(set);
                         }
                     }
                 }
                 if (sets.size() == setsOne.size()) {
-                    both.insert_unique(std::move(sets));
+                    both.insert_unique(sets);
                 }
             }
         }
@@ -1102,12 +1136,7 @@ TUniqueConstraintNodeBase<Distinct>::TUniqueConstraintNodeBase(TExprContext& ctx
     for (const auto& sets : Content_) {
         YQL_ENSURE(!sets.empty());
         YQL_ENSURE(!TConstraintWithFieldsNode::HasDuplicates(sets));
-        for (const auto& set : sets) {
-            YQL_ENSURE(!set.empty());
-            for (const auto& path : set) {
-                TBase::Hash_ = std::accumulate(path.cbegin(), path.cend(), TBase::Hash_, [](ui64 hash, const std::string_view& field) { return MurmurHash<ui64>(field.data(), field.size(), hash); });
-            }
-        }
+        TBase::Hash_ = AddSetOfSetsToHash(TBase::Hash_, sets);
     }
 }
 
@@ -1346,9 +1375,9 @@ TUniqueConstraintNodeBase<Distinct>::DoFilterFields(TExprContext& ctx, const TPa
                 TPartOfConstraintBase::TSetType newSet;
                 newSet.reserve(set.size());
                 std::copy_if(set.cbegin(), set.cend(), std::back_inserter(newSet), predicate);
-                newSets.insert_unique(std::move(newSet));
+                newSets.insert_unique(newSet);
             });
-            content.insert_unique(std::move(newSets));
+            content.insert_unique(newSets);
         }
     }
     return content.empty() ? nullptr : ctx.MakeConstraint<TUniqueConstraintNodeBase>(std::move(content));
@@ -1374,11 +1403,11 @@ TUniqueConstraintNodeBase<Distinct>::DoRenameFields(TExprContext& ctx, const TPa
                 newSet.insert_unique(newPaths.cbegin(), newPaths.cend());
             }
             if (!newSet.empty()) {
-                newSets.insert_unique(std::move(newSet));
+                newSets.insert_unique(newSet);
             }
         }
         if (sets.size() == newSets.size()) {
-            content.insert_unique(std::move(newSets));
+            content.insert_unique(newSets);
         }
     }
     return content.empty() ? nullptr : ctx.MakeConstraint<TUniqueConstraintNodeBase>(std::move(content));
@@ -1442,7 +1471,7 @@ TUniqueConstraintNodeBase<Distinct>::DoGetComplicatedForType(const TTypeAnnotati
                     for (auto& path : paths) {
                         path.back() = fields.front();
                     }
-                    it = sets.insert_unique(std::move(paths)).first;
+                    it = sets.insert_unique(paths).first;
                 }
             }
         }
@@ -1529,13 +1558,17 @@ TPartOfConstraintNode<TOriginalConstraintNode>::TPartOfConstraintNode(TExprConte
     , Mapping_(std::move(mapping))
 {
     YQL_ENSURE(!Mapping_.empty());
+    const auto size = Mapping_.size();
+    TBase::Hash_ = MurmurHash<ui64>(&size, sizeof(size), TBase::Hash_);
     for (const auto& part : Mapping_) {
         YQL_ENSURE(!part.second.empty());
         const auto hash = part.first->GetHash();
         TBase::Hash_ = MurmurHash<ui64>(&hash, sizeof(hash), TBase::Hash_);
+        const auto partSize = part.second.size();
+        TBase::Hash_ = MurmurHash<ui64>(&partSize, sizeof(partSize), TBase::Hash_);
         for (const auto& item : part.second) {
-            TBase::Hash_ = std::accumulate(item.first.cbegin(), item.first.cend(), TBase::Hash_, [](ui64 hash, const std::string_view& field) { return MurmurHash<ui64>(field.data(), field.size(), hash); });
-            TBase::Hash_ = std::accumulate(item.second.cbegin(), item.second.cend(), TBase::Hash_, [](ui64 hash, const std::string_view& field) { return MurmurHash<ui64>(field.data(), field.size(), hash); });
+            TBase::Hash_ = AddPathToHash(TBase::Hash_, item.first);
+            TBase::Hash_ = AddPathToHash(TBase::Hash_, item.second);
         }
     }
 }
@@ -1676,8 +1709,8 @@ TPartOfConstraintNode<TOriginalConstraintNode>::DoFilterFields(TExprContext& ctx
 
 template <class TOriginalConstraintNode>
 const TPartOfConstraintBase*
-TPartOfConstraintNode<TOriginalConstraintNode>::DoRenameFields(TExprContext& ctx, const TPartOfConstraintBase::TPathReduce& rename) const {
-    if (!rename) {
+TPartOfConstraintNode<TOriginalConstraintNode>::DoRenameFields(TExprContext& ctx, const TPartOfConstraintBase::TPathReduce& reduce) const {
+    if (!reduce) {
         return this;
     }
 
@@ -1687,7 +1720,7 @@ TPartOfConstraintNode<TOriginalConstraintNode>::DoRenameFields(TExprContext& ctx
         map.reserve(part.second.size());
 
         for (const auto& item : part.second) {
-            for (auto& path : rename(item.first)) {
+            for (auto& path : reduce(item.first)) {
                 map.insert_unique(std::make_pair(std::move(path), item.second));
             }
         }
@@ -1783,8 +1816,8 @@ TPartOfConstraintNode<TOriginalConstraintNode>::MakeCommon(const std::vector<con
 
     bool first = true;
     TMapType mapping;
-    for (size_t i = 0; i < constraints.size(); ++i) {
-        const auto part = constraints[i]->GetConstraint<TPartOfConstraintNode>();
+    for (const auto* constraint : constraints) {
+        const auto part = constraint->GetConstraint<TPartOfConstraintNode>();
         if (!part) {
             return nullptr;
         }
@@ -1839,13 +1872,18 @@ TPartOfConstraintNode<TOriginalConstraintNode>::GetCommonMapping(const TOriginal
     }
 
     if (complete) {
-        auto& part = mapping[complete];
-        for (const auto& path : complete->GetFullSet()) {
-            auto key = path;
-            if (!field.empty()) {
-                key.emplace_front(field);
+        const auto fullSet = complete->GetFullSet();
+        // Do not create an empty mapping[complete] entry for a field-less constraint:
+        // it has no origin path that can be represented by a PartOf mapping.
+        if (!fullSet.empty()) {
+            auto& part = mapping[complete];
+            for (const auto& path : fullSet) {
+                auto key = path;
+                if (!field.empty()) {
+                    key.emplace_front(field);
+                }
+                part.insert_unique(std::make_pair(key, path));
             }
-            part.insert_unique(std::make_pair(key, path));
         }
     }
 
@@ -1993,9 +2031,308 @@ const TEmptyConstraintNode* TEmptyConstraintNode::MakeCommon(const std::vector<c
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-TVarIndexConstraintNode::TVarIndexConstraintNode(TExprContext& ctx, const TMapType& mapping)
+TStreamingConstraintNode::TStreamingConstraintNode(TExprContext& ctx)
+    : TConstraintWithFieldsT(ctx, Name())
+{
+}
+
+TStreamingConstraintNode::TStreamingConstraintNode(TExprContext& ctx, TPartOfConstraintBase::TPathType eventTime)
+    : TStreamingConstraintNode(ctx, std::move(eventTime), TSetType{})
+{
+}
+
+TStreamingConstraintNode::TStreamingConstraintNode(TExprContext& ctx, TPathType eventTime, TSetType eventTimePaths)
+    : TConstraintWithFieldsT(ctx, Name())
+    , EventTime_(std::move(eventTime))
+    , EventTimePaths_(std::move(eventTimePaths))
+{
+    InitEventTime(ctx);
+}
+
+void TStreamingConstraintNode::InitEventTime(TExprContext& ctx) {
+    for (auto& part : *EventTime_) {
+        part = ctx.AppendString(part);
+    }
+    EventTimePaths_.insert_unique(*EventTime_);
+    for (auto& path : EventTimePaths_) {
+        for (auto& part : path) {
+            part = ctx.AppendString(part);
+        }
+    }
+
+    Hash_ = AddPathToHash(Hash_, *EventTime_);
+    for (const auto& path : EventTimePaths_) {
+        if (path != *EventTime_) {
+            Hash_ = AddPathToHash(Hash_, path);
+        }
+    }
+}
+
+TStreamingConstraintNode::TStreamingConstraintNode(TExprContext& ctx, const NYT::TNode& serialized)
+    : TConstraintWithFieldsT(ctx, Name())
+{
+    if (serialized.IsEntity()) {
+        return;
+    }
+
+    try {
+        if (serialized.IsMap()) {
+            YQL_ENSURE(serialized.AsMap().size() == 2U);
+            EventTime_ = NodeToPath(ctx, serialized["event_time"]);
+            YQL_ENSURE(serialized["aliases"].IsList());
+            for (const auto& alias : serialized["aliases"].AsList()) {
+                EventTimePaths_.insert_unique(NodeToPath(ctx, alias));
+            }
+            YQL_ENSURE(EventTimePaths_.contains(*EventTime_));
+        } else {
+            YQL_ENSURE(serialized.IsList() || serialized.IsString());
+            EventTime_ = NodeToPath(ctx, serialized);
+        }
+        InitEventTime(ctx);
+    } catch (...) {
+        YQL_ENSURE(false, "Cannot deserialize " << Name() << " constraint: " << CurrentExceptionMessage());
+    }
+}
+
+bool TStreamingConstraintNode::Equals(const TConstraintNode& node) const {
+    if (this == &node) {
+        return true;
+    }
+    if (GetHash() != node.GetHash() || GetName() != node.GetName()) {
+        return false;
+    }
+    const auto that = dynamic_cast<const TStreamingConstraintNode*>(&node);
+    return that && EventTime_ == that->EventTime_ && EventTimePaths_ == that->EventTimePaths_;
+}
+
+bool TStreamingConstraintNode::Includes(const TConstraintNode& node) const {
+    const auto that = dynamic_cast<const TStreamingConstraintNode*>(&node);
+    return that && std::includes(EventTimePaths_.cbegin(), EventTimePaths_.cend(),
+                                 that->EventTimePaths_.cbegin(), that->EventTimePaths_.cend());
+}
+
+const TStreamingConstraintNode* TStreamingConstraintNode::MakeCommon(const TStreamingConstraintNode* other, TExprContext& ctx) const {
+    if (!other) {
+        return nullptr;
+    }
+    if (this == other) {
+        return this;
+    }
+
+    TSetType paths;
+    std::set_intersection(EventTimePaths_.cbegin(), EventTimePaths_.cend(),
+                          other->EventTimePaths_.cbegin(), other->EventTimePaths_.cend(),
+                          std::back_inserter(paths));
+    if (paths.empty()) {
+        return ctx.MakeConstraint<TStreamingConstraintNode>();
+    }
+    const auto canonical = EventTime_ && paths.contains(*EventTime_) ? *EventTime_ : paths.front();
+    return ctx.MakeConstraint<TStreamingConstraintNode>(canonical, std::move(paths));
+}
+
+void TStreamingConstraintNode::Out(IOutputStream& out) const {
+    TConstraintNode::Out(out);
+    if (EventTime_.Defined()) {
+        out.Write('(');
+        out.Write(JoinSeq(';', *EventTime_));
+        for (const auto& path : EventTimePaths_) {
+            if (path != *EventTime_) {
+                out.Write('|');
+                out.Write(JoinSeq(';', path));
+            }
+        }
+        out.Write(')');
+    }
+}
+
+void TStreamingConstraintNode::ToJson(NJson::TJsonWriter& out) const {
+    if (!EventTime_.Defined()) {
+        out.Write(true);
+    } else if (EventTimePaths_.size() == 1U) {
+        out.Write(JoinSeq(';', *EventTime_));
+    } else {
+        out.OpenArray();
+        for (const auto& path : EventTimePaths_) {
+            out.Write(JoinSeq(';', path));
+        }
+        out.CloseArray();
+    }
+}
+
+NYT::TNode TStreamingConstraintNode::ToYson() const {
+    if (!EventTime_.Defined()) {
+        return NYT::TNode::CreateEntity();
+    }
+    if (EventTimePaths_.size() == 1U) {
+        return PathToNode(*EventTime_);
+    }
+
+    auto res = NYT::TNode::CreateMap();
+    res["event_time"] = PathToNode(*EventTime_);
+    res["aliases"] = SetToNode(EventTimePaths_, /*withShortcut=*/false);
+    return res;
+}
+
+bool TStreamingConstraintNode::IsApplicableToType(const TTypeAnnotationNode& type) const {
+    if (type.GetKind() == ETypeAnnotationKind::Tuple) {
+        if (EventTime_.Defined()) {
+            return false;
+        }
+        for (const auto* item : type.Cast<TTupleExprType>()->GetItems()) {
+            if (!IsIn({ETypeAnnotationKind::List, ETypeAnnotationKind::Stream, ETypeAnnotationKind::Flow}, item->GetKind())) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (!IsIn({ETypeAnnotationKind::List, ETypeAnnotationKind::Stream, ETypeAnnotationKind::Flow}, type.GetKind())) {
+        return false;
+    }
+
+    const auto& itemType = GetSeqItemType(type);
+    return std::all_of(EventTimePaths_.cbegin(), EventTimePaths_.cend(), [&itemType](const TPathType& path) {
+        return TPartOfConstraintBase::GetSubTypeByPath(path, itemType);
+    });
+}
+
+TPartOfConstraintBase::TSetType TStreamingConstraintNode::GetFullSet() const {
+    return EventTimePaths_;
+}
+
+void TStreamingConstraintNode::FilterUncompleteReferences(TSetType& references) const {
+    for (auto it = references.cbegin(); it != references.cend();) {
+        if (IsEventTimePath(*it)) {
+            ++it;
+        } else {
+            it = references.erase(it);
+        }
+    }
+}
+
+const TConstraintWithFieldsNode* TStreamingConstraintNode::DoFilterFields(TExprContext& ctx, const TPathFilter& predicate) const {
+    if (!EventTime_.Defined() || !predicate) {
+        return this;
+    }
+    TSetType paths;
+    std::copy_if(EventTimePaths_.cbegin(), EventTimePaths_.cend(), std::back_inserter(paths), predicate);
+    if (paths == EventTimePaths_) {
+        return this;
+    }
+    if (paths.empty()) {
+        return ctx.MakeConstraint<TStreamingConstraintNode>();
+    }
+    const auto canonical = paths.contains(*EventTime_) ? *EventTime_ : paths.front();
+    return ctx.MakeConstraint<TStreamingConstraintNode>(canonical, std::move(paths));
+}
+
+const TConstraintWithFieldsNode* TStreamingConstraintNode::DoRenameFields(TExprContext& ctx, const TPathReduce& reduce) const {
+    if (!EventTime_.Defined() || !reduce) {
+        return this;
+    }
+
+    const auto canonicalPaths = reduce(*EventTime_);
+    TSetType paths;
+    for (const auto& path : EventTimePaths_) {
+        for (const auto& renamed : reduce(path)) {
+            paths.insert_unique(renamed);
+        }
+    }
+    if (paths.empty()) {
+        return ctx.MakeConstraint<TStreamingConstraintNode>();
+    }
+
+    TPathType canonical;
+    if (paths.contains(*EventTime_)) {
+        canonical = *EventTime_;
+    } else if (!canonicalPaths.empty()) {
+        // Multiple destinations of the canonical event-time path are proven
+        // aliases of the same value. Preserve all of them and select a representative.
+        canonical = canonicalPaths.front();
+    } else if (paths.size() == 1U) {
+        canonical = paths.front();
+    } else {
+        // Keep the existing conservative rule for an ambiguous rename without
+        // the canonical path. Proven aliases can still survive a projection.
+        return ctx.MakeConstraint<TStreamingConstraintNode>();
+    }
+    return ctx.MakeConstraint<TStreamingConstraintNode>(std::move(canonical), std::move(paths));
+}
+
+const TConstraintWithFieldsNode* TStreamingConstraintNode::DoGetComplicatedForType(const TTypeAnnotationNode&, TExprContext&) const {
+    return this;
+}
+
+const TConstraintWithFieldsNode* TStreamingConstraintNode::DoGetSimplifiedForType(const TTypeAnnotationNode& type, TExprContext& ctx) const {
+    if (!IsIn({ETypeAnnotationKind::Tuple, ETypeAnnotationKind::List, ETypeAnnotationKind::Stream, ETypeAnnotationKind::Flow}, type.GetKind())) {
+        return this;
+    }
+    if (type.GetKind() == ETypeAnnotationKind::Tuple) {
+        return IsApplicableToType(type) ? this : ctx.MakeConstraint<TStreamingConstraintNode>();
+    }
+    const auto& itemType = GetSeqItemType(type);
+    return DoFilterFields(ctx, [&itemType](const TPathType& path) {
+        return TPartOfConstraintBase::GetSubTypeByPath(path, itemType);
+    });
+}
+
+template <>
+const TPartOfStreamingConstraintNode*
+TPartOfStreamingConstraintNode::MakeCommon(const std::vector<const TConstraintSet*>& constraints, TExprContext& ctx) {
+    bool first = true;
+    TMapType mapping;
+    for (const auto* constraint : constraints) {
+        // An empty result produces no values whose event-time lineage must agree.
+        if (constraint->GetConstraint<TEmptyConstraintNode>()) {
+            continue;
+        }
+
+        const auto part = constraint->GetConstraint<TPartOfStreamingConstraintNode>();
+        if (!part) {
+            return nullptr;
+        }
+        if (first) {
+            mapping = part->GetColumnMapping();
+            first = false;
+        } else {
+            const auto& nextMapping = part->GetColumnMapping();
+            for (auto it = mapping.begin(); mapping.end() != it;) {
+                const auto next = nextMapping.find(it->first);
+                if (nextMapping.cend() == next) {
+                    it = mapping.erase(it);
+                    continue;
+                }
+
+                TPartType result;
+                std::set_intersection(
+                    it->second.cbegin(), it->second.cend(),
+                    next->second.cbegin(), next->second.cend(),
+                    std::back_inserter(result),
+                    [](const TPartType::value_type& c1, const TPartType::value_type& c2) {
+                        return c1 < c2;
+                    });
+                if (result.empty()) {
+                    it = mapping.erase(it);
+                } else {
+                    it->second = std::move(result);
+                    ++it;
+                }
+            }
+        }
+        if (mapping.empty()) {
+            return nullptr;
+        }
+    }
+
+    return mapping.empty() ? nullptr : ctx.MakeConstraint<TPartOfStreamingConstraintNode>(std::move(mapping));
+}
+
+template class TPartOfConstraintNode<TStreamingConstraintNode>;
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+TVarIndexConstraintNode::TVarIndexConstraintNode(TExprContext& ctx, TMapType mapping)
     : TConstraintNode(ctx, Name())
-    , Mapping_(mapping)
+    , Mapping_(std::move(mapping))
 {
     Hash_ = MurmurHash<ui64>(Mapping_.data(), Mapping_.size() * sizeof(TMapType::value_type), Hash_);
     YQL_ENSURE(!Mapping_.empty());
@@ -2010,6 +2347,7 @@ TVarIndexConstraintNode::TVarIndexConstraintNode(TExprContext& ctx, size_t mapIt
     : TConstraintNode(ctx, Name())
 {
     YQL_ENSURE(mapItemsCount > 0);
+    Mapping_.reserve(mapItemsCount);
     for (size_t i = 0; i < mapItemsCount; ++i) {
         Mapping_.push_back(std::make_pair(i, i));
     }
@@ -2131,8 +2469,8 @@ const TVarIndexConstraintNode* TVarIndexConstraintNode::MakeCommon(const std::ve
     }
 
     TVarIndexConstraintNode::TMapType mapping;
-    for (size_t i = 0; i < constraints.size(); ++i) {
-        if (auto varIndex = constraints[i]->GetConstraint<TVarIndexConstraintNode>()) {
+    for (const auto* constraint : constraints) {
+        if (auto varIndex = constraint->GetConstraint<TVarIndexConstraintNode>()) {
             mapping.insert(varIndex->GetIndexMapping().begin(), varIndex->GetIndexMapping().end());
         }
     }
@@ -2149,7 +2487,7 @@ TMultiConstraintNode::TMultiConstraintNode(TExprContext& ctx, TMapType&& items)
     : TConstraintNode(ctx, Name())
     , Items_(std::move(items))
 {
-    YQL_ENSURE(Items_.size());
+    YQL_ENSURE(!Items_.empty());
     for (auto& item : Items_) {
         Hash_ = MurmurHash<ui64>(&item.first, sizeof(item.first), Hash_);
         for (auto c : item.second.GetAllConstraints()) {
@@ -2373,7 +2711,8 @@ const TMultiConstraintNode* TMultiConstraintNode::MakeCommon(const std::vector<c
 
 const TMultiConstraintNode* TMultiConstraintNode::FilterConstraints(TExprContext& ctx, const TConstraintSet::TPredicate& predicate) const {
     auto items = Items_;
-    bool hasContent = false, hasChanges = false;
+    bool hasContent = false;
+    bool hasChanges = false;
     for (auto& item : items) {
         hasChanges = hasChanges || item.second.FilterConstraints(predicate);
         hasContent = hasContent || item.second;
@@ -2387,12 +2726,12 @@ const TMultiConstraintNode* TMultiConstraintNode::FilterConstraints(TExprContext
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 template <>
-void Out<NYql::TPartOfConstraintBase::TPathType>(IOutputStream& out, const NYql::TPartOfConstraintBase::TPathType& path) {
-    if (path.empty()) {
+void Out<NYql::TPartOfConstraintBase::TPathType>(IOutputStream& out, const NYql::TPartOfConstraintBase::TPathType& value) {
+    if (value.empty()) {
         out.Write('/');
     } else {
         bool first = true;
-        for (const auto& c : path) {
+        for (const auto& c : value) {
             if (first) {
                 first = false;
             } else {
@@ -2404,10 +2743,10 @@ void Out<NYql::TPartOfConstraintBase::TPathType>(IOutputStream& out, const NYql:
 }
 
 template <>
-void Out<NYql::TPartOfConstraintBase::TSetType>(IOutputStream& out, const NYql::TPartOfConstraintBase::TSetType& c) {
+void Out<NYql::TPartOfConstraintBase::TSetType>(IOutputStream& out, const NYql::TPartOfConstraintBase::TSetType& value) {
     out.Write('{');
     bool first = true;
-    for (const auto& path : c) {
+    for (const auto& path : value) {
         if (first) {
             first = false;
         } else {
@@ -2419,10 +2758,10 @@ void Out<NYql::TPartOfConstraintBase::TSetType>(IOutputStream& out, const NYql::
 }
 
 template <>
-void Out<NYql::TPartOfConstraintBase::TSetOfSetsType>(IOutputStream& out, const NYql::TPartOfConstraintBase::TSetOfSetsType& c) {
+void Out<NYql::TPartOfConstraintBase::TSetOfSetsType>(IOutputStream& out, const NYql::TPartOfConstraintBase::TSetOfSetsType& value) {
     out.Write('{');
     bool first = true;
-    for (const auto& path : c) {
+    for (const auto& path : value) {
         if (first) {
             first = false;
         } else {
@@ -2434,66 +2773,76 @@ void Out<NYql::TPartOfConstraintBase::TSetOfSetsType>(IOutputStream& out, const 
 }
 
 template <>
-void Out<NYql::TConstraintNode>(IOutputStream& out, const NYql::TConstraintNode& c) {
-    c.Out(out);
+void Out<NYql::TConstraintNode>(IOutputStream& out, const NYql::TConstraintNode& value) {
+    value.Out(out);
 }
 
 template <>
-void Out<NYql::TConstraintSet>(IOutputStream& out, const NYql::TConstraintSet& s) {
-    s.Out(out);
+void Out<NYql::TConstraintSet>(IOutputStream& out, const NYql::TConstraintSet& value) {
+    value.Out(out);
 }
 
 template <>
-void Out<NYql::TSortedConstraintNode>(IOutputStream& out, const NYql::TSortedConstraintNode& c) {
-    c.Out(out);
+void Out<NYql::TSortedConstraintNode>(IOutputStream& out, const NYql::TSortedConstraintNode& value) {
+    value.Out(out);
 }
 
 template <>
-void Out<NYql::TChoppedConstraintNode>(IOutputStream& out, const NYql::TChoppedConstraintNode& c) {
-    c.Out(out);
+void Out<NYql::TChoppedConstraintNode>(IOutputStream& out, const NYql::TChoppedConstraintNode& value) {
+    value.Out(out);
 }
 
 template <>
-void Out<NYql::TUniqueConstraintNode>(IOutputStream& out, const NYql::TUniqueConstraintNode& c) {
-    c.Out(out);
+void Out<NYql::TUniqueConstraintNode>(IOutputStream& out, const NYql::TUniqueConstraintNode& value) {
+    value.Out(out);
 }
 
 template <>
-void Out<NYql::TDistinctConstraintNode>(IOutputStream& out, const NYql::TDistinctConstraintNode& c) {
-    c.Out(out);
+void Out<NYql::TDistinctConstraintNode>(IOutputStream& out, const NYql::TDistinctConstraintNode& value) {
+    value.Out(out);
 }
 
 template <>
-void Out<NYql::TPartOfSortedConstraintNode>(IOutputStream& out, const NYql::TPartOfSortedConstraintNode& c) {
-    c.Out(out);
+void Out<NYql::TPartOfSortedConstraintNode>(IOutputStream& out, const NYql::TPartOfSortedConstraintNode& value) {
+    value.Out(out);
 }
 
 template <>
-void Out<NYql::TPartOfChoppedConstraintNode>(IOutputStream& out, const NYql::TPartOfChoppedConstraintNode& c) {
-    c.Out(out);
+void Out<NYql::TPartOfChoppedConstraintNode>(IOutputStream& out, const NYql::TPartOfChoppedConstraintNode& value) {
+    value.Out(out);
 }
 
 template <>
-void Out<NYql::TPartOfUniqueConstraintNode>(IOutputStream& out, const NYql::TPartOfUniqueConstraintNode& c) {
-    c.Out(out);
+void Out<NYql::TPartOfUniqueConstraintNode>(IOutputStream& out, const NYql::TPartOfUniqueConstraintNode& value) {
+    value.Out(out);
 }
 
 template <>
-void Out<NYql::TPartOfDistinctConstraintNode>(IOutputStream& out, const NYql::TPartOfDistinctConstraintNode& c) {
-    c.Out(out);
+void Out<NYql::TPartOfDistinctConstraintNode>(IOutputStream& out, const NYql::TPartOfDistinctConstraintNode& value) {
+    value.Out(out);
 }
 
 template <>
-void Out<NYql::TEmptyConstraintNode>(IOutputStream& out, const NYql::TEmptyConstraintNode& c) {
-    c.Out(out);
+void Out<NYql::TPartOfStreamingConstraintNode>(IOutputStream& out, const NYql::TPartOfStreamingConstraintNode& value) {
+    value.Out(out);
 }
 
 template <>
-void Out<NYql::TVarIndexConstraintNode>(IOutputStream& out, const NYql::TVarIndexConstraintNode& c) {
-    c.Out(out);
+void Out<NYql::TEmptyConstraintNode>(IOutputStream& out, const NYql::TEmptyConstraintNode& value) {
+    value.Out(out);
 }
 
 template <>
-void Out<NYql::TMultiConstraintNode>(IOutputStream& out, const NYql::TMultiConstraintNode& c) {
-    c.Out(out);
+void Out<NYql::TVarIndexConstraintNode>(IOutputStream& out, const NYql::TVarIndexConstraintNode& value) {
+    value.Out(out);
+}
+
+template <>
+void Out<NYql::TMultiConstraintNode>(IOutputStream& out, const NYql::TMultiConstraintNode& value) {
+    value.Out(out);
+}
+
+template <>
+void Out<NYql::TStreamingConstraintNode>(IOutputStream& out, const NYql::TStreamingConstraintNode& value) {
+    value.Out(out);
 }

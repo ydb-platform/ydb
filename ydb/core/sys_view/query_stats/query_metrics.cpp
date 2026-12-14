@@ -1,7 +1,7 @@
 #include "query_metrics.h"
 
 #include <ydb/core/sys_view/common/events.h>
-#include <ydb/core/sys_view/common/processor_scan.h>
+#include <ydb/core/sys_view/scan/processor_scan.h>
 #include <ydb/core/sys_view/common/registry.h>
 
 namespace NKikimr::NSysView {
@@ -84,8 +84,12 @@ THolder<NActors::IActor> CreateQueryMetricsScan(const NActors::TActorId& ownerId
         ui32
     >;
 
+    const auto statsType = sysViewInfo.GetType() == NKikimrSysView::EQueryMetricsOneHour
+        ? NKikimrSysView::METRICS_ONE_HOUR
+        : NKikimrSysView::METRICS_ONE_MINUTE;
+
     return MakeHolder<TQueryMetricsScan>(ownerId, scanId, database, sysViewInfo, tableRange, columns,
-        NKikimrSysView::METRICS_ONE_MINUTE);
+        statsType);
 }
 
 } // NKikimr::NSysView

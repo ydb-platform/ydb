@@ -111,6 +111,15 @@ namespace NKikimr {
         void GetOwnedChunks(TSet<TChunkIdx>& chunks) const {
             Segs->GetOwnedChunks(chunks);
         }
+
+        void ResolveStripeSsts(const THashSet<TChunkIdx>& stripeChunks) {
+            Segs->ResolveStripeSsts(stripeChunks);
+        }
+
+        template<typename TCallback>
+        void ForEachStripeExtent(const THashSet<TChunkIdx>& stripeChunks, TCallback&& callback) const {
+            Segs->ForEachStripeExtent(stripeChunks, callback);
+        }
     };
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -163,6 +172,15 @@ namespace NKikimr {
 
         void GetOwnedChunks(TSet<TChunkIdx>& chunks) const {
             Segs->GetOwnedChunks(chunks);
+        }
+
+        void ResolveStripeSsts(const THashSet<TChunkIdx>& stripeChunks) {
+            Segs->ResolveStripeSsts(stripeChunks);
+        }
+
+        template<typename TCallback>
+        void ForEachStripeExtent(const THashSet<TChunkIdx>& stripeChunks, TCallback&& callback) const {
+            Segs->ForEachStripeExtent(stripeChunks, callback);
         }
 
         void OutputHtml(ui32 &index, ui32 level, IOutputStream &str, TIdxDiskPlaceHolder::TInfo &sum) const {
@@ -365,6 +383,23 @@ namespace NKikimr {
             }
         }
 
+        // Bulk formed segments are excluded on purpose: they are produced by repl, which never writes into the
+        // stripe heap.
+        void ResolveStripeSsts(const THashSet<TChunkIdx>& stripeChunks) {
+            Level0.ResolveStripeSsts(stripeChunks);
+            for (auto& level : SortedLevels) {
+                level.ResolveStripeSsts(stripeChunks);
+            }
+        }
+
+        template<typename TCallback>
+        void ForEachStripeExtent(const THashSet<TChunkIdx>& stripeChunks, TCallback&& callback) const {
+            Level0.ForEachStripeExtent(stripeChunks, callback);
+            for (const auto& level : SortedLevels) {
+                level.ForEachStripeExtent(stripeChunks, callback);
+            }
+        }
+
         // iterator through sorted levels (doesn't include Level0)
         class TSortedLevelsIter;
         // iterator through ssts (all SortedLevels)
@@ -372,8 +407,10 @@ namespace NKikimr {
         // iterator through ssts (Level0 + SortedLevels)
         class TSstIterator;
 
-        class TForwardIterator;
-        class TBackwardIterator;
+        template <bool Forward>
+        class TIterator;
+        using TForwardIterator = TIterator<true>;
+        using TBackwardIterator = TIterator<false>;
     };
 
     extern template struct TLevelSlice<TKeyLogoBlob, TMemRecLogoBlob>;
@@ -466,8 +503,12 @@ namespace NKikimr {
 
         class TSstIterator;
         class TSortedLevelsIter;
-        class TForwardIterator;
-        class TBackwardIterator;
+        using TReadIterator = typename TOrderedLevelSegments<TKey, TMemRec>::TReadIterator;
+        using TForwardIterator = THeapIterator<TKey, true, TReadIterator>;
+        using TBackwardIterator = THeapIterator<TKey, false, TReadIterator>;
+
+        template <class THeap>
+        void AddToHeap(const THullCtxPtr& hullCtx, THeap& heap) const;
     };
 
     extern template class TLevelSliceSnapshot<TKeyLogoBlob, TMemRecLogoBlob>;

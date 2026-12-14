@@ -24,8 +24,7 @@ private:
         THashMap<TActorId, THashMap<NColumnShard::TEvPrivate::TEvAskColumnData::TPortionRequest, std::set<ui32>>> columns;
         for (const auto& [consumer, addresses] : objectAddressesByConsumer) {
             for (const auto& address : addresses) {
-                AFL_VERIFY(
-                columns[address.GetTabletActorId()]
+                YDB_LOG_VERIFY(columns[address.GetTabletActorId()]
                        [NColumnShard::TEvPrivate::TEvAskColumnData::TPortionRequest(address.GetInternalPortionAddress(), consumer)]
                            .emplace(address.GetColumnId()).second);
             }
@@ -35,6 +34,7 @@ private:
                 tablet, std::make_unique<NColumnShard::TEvPrivate::TEvAskColumnData>(std::move(request), selfPtr), 0, cookie);
         }
     }
+
     virtual void DoOnReceiveData(const TSourceId sourceId, THashMap<TAddress, TObject>&& objectAddresses, THashSet<TAddress>&& removedAddresses,
         THashMap<TAddress, TString>&& errorAddresses) const override {
         NActors::TActivationContext::Send(

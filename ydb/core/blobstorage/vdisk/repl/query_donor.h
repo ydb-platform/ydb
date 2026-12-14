@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ydb/core/blobstorage/vdisk/common/vdisk_query_result.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_response.h>
 
 namespace NKikimr {
@@ -29,7 +30,8 @@ namespace NKikimr {
         void Bootstrap(const TActorId& parentId) {
             ParentId = parentId;
             Become(&TThis::StateFunc);
-            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_VDISK_GET, SelfId() << " starting Donor-mode query");
+            YDB_LOG_DEBUG_COMP(NKikimrServices::BS_VDISK_GET, "Starting Donor-mode query",
+                {"selfId", SelfId()});
 
             const auto& result = Result->Record;
             UnresolvedItems.Reserve(result.ResultSize());
@@ -74,8 +76,10 @@ namespace NKikimr {
             }
 
             if (action) {
-                LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_VDISK_GET, SelfId() << " sending " << query->ToString()
-                    << " to " << queueActorId);
+                YDB_LOG_DEBUG_COMP(NKikimrServices::BS_VDISK_GET, "Sending",
+                    {"selfId", SelfId()},
+                    {"query", query->ToString()},
+                    {"queueActorId", queueActorId});
                 Send(queueActorId, query.release(), IEventHandle::FlagTrackDelivery);
             } else {
                 PassAway();
@@ -83,17 +87,22 @@ namespace NKikimr {
         }
 
         void Handle(TEvBlobStorage::TEvVGetResult::TPtr ev) {
-            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_VDISK_GET, SelfId() << " received " << ev->Get()->ToString());
+            YDB_LOG_DEBUG_COMP(NKikimrServices::BS_VDISK_GET, "Received",
+                {"selfId", SelfId()},
+                {"event", ev->Get()->ToString()});
             auto& result = Result->Record;
             for (const auto& item : ev->Get()->Record.GetResult()) {
                 const ui64 index = item.GetCookie();
                 Y_DEBUG_ABORT_UNLESS(UnresolvedItems[index]);
 
-                if (item.GetStatus() == NKikimrProto::OK /* || item.GetStatus() == NKikimrProto::ERROR */) {
-                    auto *res = result.MutableResult(index);
+                auto *res = result.MutableResult(index);
 
+                if (item.GetStatus() == NKikimrProto::OK) {
+                    const bool keep = res->GetKeep();
+                    const bool doNotKeep = res->GetDoNotKeep();
                     std::optional<ui64> cookie = res->HasCookie() ? std::make_optional(res->GetCookie()) : std::nullopt;
                     res->CopyFrom(item);
+                    MergeVGetKeepFlags(*res, keep, doNotKeep);
                     res->ClearPayload();
                     if (ev->Get()->HasBlob(item)) {
                         Result->SetBlobData(*res, ev->Get()->GetBlobData(item));
@@ -104,16 +113,17 @@ namespace NKikimr {
                         res->ClearCookie();
                     }
 
-                    if (res->GetStatus() == NKikimrProto::OK) {
-                        UnresolvedItems[index] = false;
-                    }
+                    UnresolvedItems[index] = false;
+                } else {
+                    MergeVGetKeepFlags(*res, item.GetKeep(), item.GetDoNotKeep());
                 }
             }
             Step();
         }
 
         void PassAway() override {
-            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_VDISK_GET, SelfId() << " finished query");
+            YDB_LOG_DEBUG_COMP(NKikimrServices::BS_VDISK_GET, "Finished query",
+                {"selfId", SelfId()});
             Send(ParentId, new TEvents::TEvGone);
             SendVDiskResponse(TActivationContext::AsActorContext(), Sender, Result.release(), Cookie, VCtx, Query->Record.GetHandleClass());
             TActorBootstrapped::PassAway();

@@ -11,8 +11,16 @@ namespace NKikimr {
 
 namespace NAux {
 
-// Class that incapsulates protobuf options parsing for app counters
-template <const NProtoBuf::EnumDescriptor* AppCountersDesc()>
+/**
+ * The holder for parsed application counter definitions from .proto files.
+ *
+ * @tparam AppCountersDesc The function, which returns the enum description to parse
+ * @tparam ParseSourceCounters Indicates whether to parse the SourceCounters fields
+ */
+template <
+    const NProtoBuf::EnumDescriptor* AppCountersDesc(),
+    bool ParseSourceCounters = false
+>
 struct TAppParsedOpts {
 public:
     const size_t Size;
@@ -22,6 +30,16 @@ protected:
     TVector<TVector<TTabletPercentileCounter::TRangeDef>> Ranges;
     TVector<TTabletPercentileCounter::TRangeDef> AppGlobalRanges;
     TVector<bool> Integral;
+
+    TVector<bool> LeaderOnly;
+
+    /**
+     * The list of source counters for each enum value.
+     *
+     * @note Each entry is guaranteed to be not empty, if ParseSourceCounters is true.
+     */
+    TVector<TVector<TSourceCounter>> SourceCounters;
+
 public:
     explicit TAppParsedOpts(const size_t diff = 0)
         : Size(AppCountersDesc()->value_count() + diff)
@@ -30,6 +48,12 @@ public:
         NamesStrings.reserve(Size);
         Names.reserve(Size);
         Ranges.reserve(Size);
+        Integral.reserve(Size);
+        LeaderOnly.reserve(Size);
+
+        if constexpr (ParseSourceCounters) {
+            SourceCounters.reserve(Size);
+        }
 
         // Parse protobuf options for enum values for app counters
         for (int i = 0; i < appDesc->value_count(); i++) {
@@ -40,6 +64,15 @@ public:
                 NamesStrings.emplace_back(); // empty name
                 Ranges.emplace_back(); // empty ranges
                 Integral.push_back(false);
+                LeaderOnly.push_back(false);
+
+                Y_ABORT_UNLESS(
+                    !ParseSourceCounters,
+                    "ParseSourceCounters is set, but the counter '%s' (value %d) is not defined using CounterOpts",
+                    vdesc->full_name().c_str(),
+                    vdesc->number()
+                );
+
                 continue;
             }
             const TCounterOptions& co = vdesc->options().GetExtension(CounterOpts);
@@ -55,6 +88,26 @@ public:
             NamesStrings.emplace_back(nameString);
             Ranges.push_back(ParseRanges(co));
             Integral.push_back(co.GetIntegral());
+            LeaderOnly.push_back(co.GetLeaderOnly());
+
+            if constexpr (ParseSourceCounters) {
+                // Parse SourceCounters but make sure there is always at least one
+                Y_ABORT_UNLESS(
+                    co.SourceCountersSize() != 0,
+                    "ParseSourceCounters is set, but the counter '%s' (value %d) does not define SourceCounters",
+                    vdesc->full_name().c_str(),
+                    vdesc->number()
+                );
+
+                TVector<TSourceCounter> allSourceCounters;
+                allSourceCounters.reserve(co.SourceCountersSize());
+
+                for (const auto& counter : co.GetSourceCounters()) {
+                    allSourceCounters.emplace_back(counter);
+                }
+
+                SourceCounters.emplace_back(std::move(allSourceCounters));
+            }
         }
 
         // Make plain strings out of Strokas to fullfil interface of TTabletCountersBase
@@ -88,6 +141,31 @@ public:
     virtual bool GetIntegral(size_t idx) const {
         Y_ABORT_UNLESS(idx < Size);
         return Integral[idx];
+    }
+
+    /**
+     * @return Whether the counter at idx is meaningful only on leaders
+     *         (TCounterOptions::LeaderOnly, step 09.5)
+     */
+    virtual bool GetLeaderOnly(size_t idx) const {
+        Y_ABORT_UNLESS(idx < Size);
+        return LeaderOnly[idx];
+    }
+
+    /**
+     * Return the source counters for the given enum index.
+     *
+     * @warning This function can be called only if ParseSourceCounters is set.
+     *
+     * @param index The enum index for which to retrieve the source counters
+     *
+     * @return The corresponding source counters
+     */
+    const TVector<TSourceCounter>& GetSourceCounters(size_t index) const {
+        Y_ABORT_UNLESS(ParseSourceCounters);
+        Y_ABORT_UNLESS(index < Size);
+
+        return SourceCounters[index];
     }
 
 protected:
@@ -126,6 +204,7 @@ private:
     using TBase::Names;
     using TBase::Ranges;
     using TBase::Integral;
+    using TBase::LeaderOnly;
     using TBase::AppGlobalRanges;
     TVector<TTabletPercentileCounter::TRangeDef> TxGlobalRanges;
 public:
@@ -144,7 +223,9 @@ public:
             TTxType txType = tt->number();
             Y_ABORT_UNLESS((int)txType == tt->index(), "tx type '%s' number (%d) != index (%d)",
                    tt->full_name().c_str(), txType, tt->index());
-            Y_ABORT_UNLESS(tt->options().HasExtension(TxTypeOpts), "tx type '%s' number (%d) is missing TxTypeOpts",
+            // A deprecated tx type may omit TxTypeOpts: its counters stay unnamed and are not exported
+            const bool hasTxTypeOpts = tt->options().HasExtension(TxTypeOpts);
+            Y_ABORT_UNLESS(hasTxTypeOpts || tt->options().deprecated(), "tx type '%s' number (%d) is missing TxTypeOpts and is not deprecated",
                     tt->full_name().c_str(), txType);
             const TTxTypeOptions& tto = tt->options().GetExtension(TxTypeOpts);
             TString txPrefix = tto.GetName() + "/";
@@ -152,10 +233,11 @@ public:
                 const NProtoBuf::EnumValueDescriptor* v = txDesc->value(i);
                 Y_ABORT_UNLESS(v->number() == v->index(), "counter '%s' number (%d) != index (%d)",
                        v->full_name().c_str(), v->number(), v->index());
-                if (!v->options().HasExtension(CounterOpts)) {
+                if (!hasTxTypeOpts || !v->options().HasExtension(CounterOpts)) {
                     NamesStrings.emplace_back(); // empty name
                     Ranges.emplace_back(); // empty ranges
                     Integral.push_back(false);
+                    LeaderOnly.push_back(false);
                     continue;
                 }
                 const TCounterOptions& co = v->options().GetExtension(CounterOpts);
@@ -165,6 +247,7 @@ public:
                 NamesStrings.push_back(TBase::GetFilePrefix(typesDesc->file()) + txPrefix + co.GetName());
                 Ranges.push_back(TBase::ParseRanges(co));
                 Integral.push_back(co.GetIntegral());
+                LeaderOnly.push_back(co.GetLeaderOnly());
             }
         }
         // Make plain strings out of Strokas to fullfil interface of TTabletCountersBase
@@ -248,10 +331,21 @@ TParsedOpts<AppCountersDesc, TxCountersDesc, TxTypesDesc>* GetOpts() {
     return Singleton<TParsedOpts<AppCountersDesc, TxCountersDesc, TxTypesDesc>>();
 }
 
-template <const NProtoBuf::EnumDescriptor* AppCountersDesc()>
-TAppParsedOpts<AppCountersDesc>* GetAppOpts() {
+/**
+ * Create the singleton, which holds the parsed options for the given counters enum.
+ *
+ * @tparam AppCountersDesc The function, which returns the enum description to parse
+ * @tparam ParseSourceCounters Indicates whether to parse the SourceCounters fields
+ *
+ * @return The singleton with the parsed options for the given counters enum
+ */
+template <
+    const NProtoBuf::EnumDescriptor* AppCountersDesc(),
+    bool ParseSourceCounters = false
+>
+TAppParsedOpts<AppCountersDesc, ParseSourceCounters>* GetAppOpts() {
     // Use singleton to avoid thread-safety issues and parse enum descriptor once
-    return Singleton<TAppParsedOpts<AppCountersDesc>>();
+    return Singleton<TAppParsedOpts<AppCountersDesc, ParseSourceCounters>>();
 }
 
 template <class T1, class T2>

@@ -6,8 +6,7 @@
 #include <yql/essentials/minikql/mkql_alloc.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
 
-namespace NYql {
-namespace NCommon {
+namespace NYql::NCommon {
 
 IUdfResolver::TPtr CreateSimpleUdfResolver(
     const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
@@ -16,7 +15,7 @@ IUdfResolver::TPtr CreateSimpleUdfResolver(
 bool LoadFunctionsMetadata(const TVector<IUdfResolver::TFunction*>& functions,
                            const NKikimr::NMiniKQL::IFunctionRegistry& functionRegistry,
                            NUdf::ITypeInfoHelper::TPtr typeInfoHelper,
-                           TExprContext& ctx, NUdf::ELogLevel logLevel);
+                           TExprContext& ctx, NUdf::ELogLevel logLevel,
+                           const NUdf::ISecureParamsProvider* secureParamsProvider);
 
-} // namespace NCommon
-} // namespace NYql
+} // namespace NYql::NCommon

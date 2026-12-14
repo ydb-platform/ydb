@@ -5,6 +5,8 @@
 
 #include <util/stream/buffer.h>
 
+#include <format>
+
 using namespace NSkiff;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -12,7 +14,7 @@ using namespace NSkiff;
 template<>
 void Out<TSkiffSchema>(IOutputStream& s, const TSkiffSchema& schema)
 {
-    s << "TSkiffSchema:" << GetShortDebugString(schema.shared_from_this());
+    s << "TSkiffSchema:" << GetShortDebugString(schema.shared_from_this(), /*includeNames*/ true);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -92,7 +94,33 @@ Y_UNIT_TEST_SUITE(TSkiffSchemaTestSuite) {
         schema4->SetName("kek");
         hashes.insert(THash<NSkiff::TSkiffSchema>()(*schema4));
 
-        UNIT_ASSERT_VALUES_EQUAL(hashes.size(), 8);
+        hashes.insert(THash<NSkiff::TSkiffSchema>()(*CreateStringFixedSchema(3)));
+        hashes.insert(THash<NSkiff::TSkiffSchema>()(*CreateStringFixedSchema(4)));
+
+        UNIT_ASSERT_VALUES_EQUAL(hashes.size(), 10);
+    }
+
+    Y_UNIT_TEST(TestStringFixedEqual)
+    {
+        std::shared_ptr<TSkiffSchema> schema1 = CreateStringFixedSchema(3);
+        std::shared_ptr<TSkiffSchema> schema2 = CreateStringFixedSchema(3);
+        UNIT_ASSERT_VALUES_EQUAL(*schema1, *schema2);
+        UNIT_ASSERT_VALUES_EQUAL(GetShortDebugString(schema1), "string_fixed(3)");
+
+        schema1->SetName("schema");
+        UNIT_ASSERT_VALUES_UNEQUAL(*schema1, *schema2);
+    }
+
+    Y_UNIT_TEST(TestStringFixedSizeRange)
+    {
+        UNIT_ASSERT_NO_EXCEPTION(CreateStringFixedSchema(MaxStringLength));
+
+        for (i64 size : {i64{-1}, MaxStringLength + 1}) {
+            UNIT_ASSERT_EXCEPTION_CONTAINS(
+                CreateStringFixedSchema(size),
+                TSkiffException,
+                std::format("\"string_fixed\" size {} is out of range [0, 4294967295]", size));
+        }
     }
 
     Y_UNIT_TEST(TestDifferent)
@@ -137,10 +165,33 @@ Y_UNIT_TEST_SUITE(TSkiffSchemaTestSuite) {
         });
         schemas.push_back(schema6);
 
+        schemas.push_back(CreateStringFixedSchema(3));
+        schemas.push_back(CreateStringFixedSchema(4));
+
         for (size_t i = 0; i < schemas.size(); ++i) {
             for (size_t j = i + 1; j < schemas.size(); ++j) {
                 UNIT_ASSERT_VALUES_UNEQUAL(*schemas[i], *schemas[j]);
             }
+        }
+    }
+
+    Y_UNIT_TEST(Clone)
+    {
+        TSkiffSchemaList schemas;
+        schemas.push_back(CreateSimpleTypeSchema(EWireType::Uint64)->SetName("schema"));
+        UNIT_ASSERT(std::dynamic_pointer_cast<TSimpleTypeSchema>(schemas.back()->Clone()));
+        schemas.push_back(CreateTupleSchema({
+            CreateSimpleTypeSchema(EWireType::Int64),
+            CreateSimpleTypeSchema(EWireType::String32),
+        })->SetName("schema"));
+        schemas.push_back(CreateStringFixedSchema(8)->SetName("schema"));
+
+        for (const auto& schema : schemas) {
+            auto clonedSchema = schema->Clone();
+            UNIT_ASSERT_VALUES_EQUAL(*schema, *clonedSchema);
+
+            clonedSchema->SetName("cloned_schema");
+            UNIT_ASSERT_VALUES_EQUAL(schema->GetName(), "schema");
         }
     }
 }

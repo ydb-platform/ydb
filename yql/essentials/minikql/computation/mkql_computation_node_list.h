@@ -5,8 +5,7 @@
 
 #include <yql/essentials/public/udf/udf_value.h>
 
-namespace NKikimr {
-namespace NMiniKQL {
+namespace NKikimr::NMiniKQL {
 template <typename T>
 struct TListChunk {
 private:
@@ -138,12 +137,7 @@ public:
         {
         }
 
-        TIterator& operator=(const TIterator& other)
-        {
-            Owner = other.Owner;
-            Position = other.Position;
-            return *this;
-        }
+        TIterator& operator=(const TIterator& other) = default;
 
         bool AtEnd() const {
             return Position == Owner->End_;
@@ -185,12 +179,7 @@ public:
         {
         }
 
-        TReverseIterator& operator=(const TReverseIterator& other)
-        {
-            Owner_ = other.Owner_;
-            Position_ = other.Position_;
-            return *this;
-        }
+        TReverseIterator& operator=(const TReverseIterator& other) = default;
 
         bool AtEnd() const {
             return Position_ == Owner_->Begin_;
@@ -434,5 +423,4 @@ private:
 
 using TDefaultListRepresentation = TListRepresentation<NUdf::TUnboxedValue>;
 
-} // namespace NMiniKQL
-} // namespace NKikimr
+} // namespace NKikimr::NMiniKQL

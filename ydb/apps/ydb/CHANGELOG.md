@@ -1,3 +1,93 @@
+* `ydb admin cluster config replace --dry-run` now validates a main cluster configuration without asking for confirmation.
+* Added `ydb -y admin cluster bridge set-s3-keys --pile <name> --from-stdin` to install or rotate a backup pile’s S3 keys.
+* `ydb scheme describe` shows the schema sync section of an asynchronous replication: last round, object count, objects that are not active with their kind (table or topic) and paths that are not replicated.
+* `ydb admin cluster bridge list` now shows tables with synchronization counts and current operations. Use `-A` (`--all`) to show all table columns or `--columns` to select and order columns in `pretty` and `csv`. `--detailed` is an alias for `-A`. On bridged clusters, the default `piles` view requests the administrator-only database synchronization summary in every format and returns an error if access is denied. If the server lacks the summary RPC, the default view succeeds with a warning. Explicit summary columns and `-A` require that RPC. `DatabasesSync` counts synced databases out of those requiring synchronization on the pile (`0/0` when none do). All formats use the same status and mode names.
+* `ydb admin cluster bridge set-database-mode` now accepts `non-bridged` as the preferred name for ordinary storage, including with `--retain-pile`. The `--mode` filter in `ydb admin cluster bridge list databases` also accepts `non-bridged`. Both commands accept `ordinary` as an alias.
+* Added pile types and counts of backup members awaiting configuration to `ydb admin cluster bridge list --detailed`. The detailed `groups` view shows virtual group and BlobDepot tablet IDs, provisioning state and errors, and desired and applied configuration revisions. Group JSON reports `blob_depot_id` as a decimal string.
+* Include external data sources when expanding objects for `export s3`, `export nfs`, and `import s3`.
+* Fixed crashes and hangs in `ydb import file parquet` for `LargeString` and `LargeBinary` columns, batches with zero data size, and rows exceeding `--batch-bytes`.
+* `ydb tools restore` now returns `BAD_REQUEST` for any destination path containing a standalone `..` component, such as `--path /Root/old/../copy`. Use `--path /Root/copy` for that destination.
+* `ydb scheme rmdir --recursive` now correctly removes objects whose paths contain backticks or backslashes.
+
+## 2.36.0 ##
+
+* Added support for relative database paths in CLI commands. Workload and backup commands still require an absolute database path.
+* Fixed `ydb import s3` stripping trailing dots from destination table names.
+* Fixed `ydb export s3` and `ydb export nfs` incorrectly excluding absolute `--include` paths when using a relative database name. Empty `--exclude` patterns are now rejected.
+* Workload cleanup now rejects paths ending in a standalone `.` even when followed by trailing slashes.
+* `ydb tools dump` now prefetches the next result part while writing the current part of a column-oriented table to CSV.
+* On servers that support `PRAGMA kikimr.OptEnableOlapSortedRead`, `ydb tools dump` uses it to reduce server memory used to sort large column-oriented tables during a dump.
+* Added support for exporting table data in Apache Parquet format with the `ydb export s3` command. Added the `--file-format` option to select the data file format and `--parquet-row-group-size` to set the number of rows per Parquet row group.
+* `ydb operation get` displays returned operation data even when the operation status indicates failure, while retaining a nonzero exit code. When metadata is unavailable, pretty output shows only common operation fields.
+* Cluster administration commands that allow omitting `--database` now reject tenant paths. Specify a root domain such as `/Root`, or omit the connection database.
+* `ydb scheme rmdir --recursive` now removes objects in parallel. Added `--in-flight` option to set the maximum number of objects removed at the same time (default: 16).
+* Workload imports with `--file-output-path` now skip database post-import actions such as index building and statistics collection.
+* Fixed a crash when searching documentation in interactive AI mode.
+* `export s3`, `export nfs` and `export yt` now honor `__omit_backup = "true"`; `tools dump` honors it for tables and changefeeds. S3 export/import now skip async replication changefeeds.
+* Added `ydb admin cluster bridge rollback` to roll a converted cluster back to ordinary mode. `ydb admin cluster bridge list piles` shows its progress.
+* Added `--expected-generation` option to `ydb admin cluster bridge update` to apply a cluster state update only if the cluster state still has the given generation.
+* Added `piles`, `databases`, and `groups` views to `ydb admin cluster bridge list` for synchronization diagnostics.
+* Added `ydb admin cluster bridge set-database-mode` to enable or disable bridge mode for the database selected with `--database-path`. Use `bridged` or `ordinary` as the required mode argument, and optionally `--retain-pile` with `ordinary`.
+* Added `ydb admin cluster bridge destroy-pile` command to destroy a DISCONNECTED pile along with all its data.
+* Added `ydb admin cluster bridge provision-pile` command to provision a pile listed in the bridge config in a running bridged cluster.
+* Renamed `ydb admin cluster bridge rejoin` to `ydb admin cluster bridge join-pile`; `rejoin` remains available as an alias.
+
+## 2.35.0 ##
+
+* Added `--skip-storage-pool-conversion` option to `ydb admin cluster bridge convert` to leave existing storage pools and their groups non-bridged when converting a cluster into a bridged one; only static storage groups are converted then.
+* Added pending pile operation information to the output of `ydb admin cluster bridge list`.
+* Added `INACTIVE` pile state to the output of `ydb admin cluster bridge list`.
+* Added recursive removal of Solomon (KeyValue) volumes, resource pools, and backup collections in `ydb scheme rmdir --recursive`.
+* Fixed `ydb scheme rmdir --recursive` skipping directories whose names start with `~`.
+* Fixed `ydb tools dump` and `ydb tools restore` skipping user directories whose names start with `~`; temporary directories starting with `~backup_` or `export-` remain excluded.
+
+## 2.34.0 ##
+
+* Fixed `ydb scheme rmdir --recursive` failing when a directory contains schema secrets.
+* Added the `ydb admin cluster bridge convert` command to convert a non-bridged cluster into a bridged one with a single pile; `ydb admin cluster bridge list` now shows whether this conversion is still in progress.
+* Added support for repeating `--pile` in `ydb admin cluster bridge failover` to disconnect multiple failed piles in one operation.
+* Added OIDC authentication with static tokens, client credentials and device authorization, configurable through `--oidc-config` YAML files, direct `--oidc-*` options, environment variables and connection profiles.
+* Fixed incorrect progress, speed, ETA, and final read statistics in `ydb import file parquet`.
+* Fixed false canonical result mismatches for empty optional `String` and `Utf8` values in `ydb workload ... run --check-canonical`.
+* Fixed a memory leak when closing producers in `ydb workload topic run write|full`.
+* Sped up local YAML selector validation in `ydb admin cluster config replace` and `ydb admin database config replace` by resolving independent sections separately and merging equivalent states.
+* Added support for column-oriented (OLAP) tables to the `ydb tools dump` and `ydb tools restore` commands. `--import-data` is not supported for column tables and automatically falls back to `--bulk-upsert`.
+* Fixed `ydb tools restore` failing on `Float` and `Double` NaN/infinity values in local backups, and added file, line, column, and value context to parsing errors.
+* Added support for `--format svg` plan format to `ydb sql` command when used with `--explain` or `--explain-analyze` options
+* Added `--content-based-deduplication` option to `ydb topic create` and `ydb topic alter` commands.
+* Added `--aws-sdk-log` option to `ydb workload sqs run read|write` commands.
+* Added support for the new `setnotnull` operation in the `ydb operation` subcommands.
+
+## 2.33.0 ##
+
+* The `ydb` interactive AI mode can now search the YDB documentation.
+
+## 2.32.0 ##
+
+* Added `--no-consumer` option to `ydb topic read` command.
+* Added an AI mode to the `ydb` interactive mode. Press Ctrl+T to switch to it.
+* Added `--codec kafka-batch`, `--batch-inner-codec`, `--batch-flush-interval`, `--batch-flush-size`, and `--batch-flush-message-count` options to `ydb workload topic run write|full` commands.
+* `ydb scheme describe` now prints a human-readable description for external data sources (source type, location, auth method, database, properties and creation time) instead of empty output.
+* Added `--partition-max-inflight-bytes` option to `ydb topic workload`
+* Added `--partition-write-speed-mps` and `--partition-write-burst-messages` options to `ydb topic create` and `ydb topic alter` commands.
+* Added CPU Time statistics to benchmarks run commands.
+* `ydb sql`: add `--resource-pool` option
+* `ydb` interactive mode add `SET resource_pool` command
+* Added `ydb workload fulltext` command to make load testing and measure quality of fulltext indexes.
+
+## 2.31.0 ##
+
+* Added `--stats` option to `ydb workload * run` benchmarks to enable extended execution stats collection (e.g. `--stats profile`).
+
+## 2.30.0 ##
+
+* Added the `direct-read` option to the `ydb workload topic` command
+* Added the `ydb config completion` command to generate shell completion scripts for bash and zsh.
+* Added the `ydb export nfs` and `ydb import nfs` commands, allowing users to create and restore backups directly to/from a shared NFS directory mounted on every host in the cluster.
+* Added `--compact` option to `ydb workload tpcc import` command.
+* When a profile is explicitly specified with the `-p`/`--profile` option, the active profile is no longer used: all options are taken only from the specified profile, environment variables, and command line. This avoids confusion when the chosen profile was unexpectedly supplemented with settings from the active profile.
+* Added `--tx-mode` option to `ydb workload * run` benchmark commands, allowing to set the transaction mode (e.g. `no-tx`, `serializable-rw`, `snapshot-rw`).
+* Added support for the new compaction operation in the `ydb operation` subcommands.
 
 ## 2.29.0 ##
 

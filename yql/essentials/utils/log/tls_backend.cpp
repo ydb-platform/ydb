@@ -2,10 +2,10 @@
 
 #include <util/system/tls.h>
 
-namespace NYql {
-namespace NLog {
+namespace NYql::NLog {
 namespace {
 
+// NOLINTNEXTLINE(readability-static-definition-in-anonymous-namespace)
 Y_POD_STATIC_THREAD(TLogBackend*) CurrentBackend;
 
 } // namespace
@@ -44,5 +44,4 @@ ELogPriority TTlsLogBackend::FiltrationLevel() const {
     return LOG_MAX_PRIORITY;
 }
 
-} // namespace NLog
-} // namespace NYql
+} // namespace NYql::NLog

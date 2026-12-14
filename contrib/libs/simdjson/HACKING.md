@@ -23,7 +23,7 @@ Build Quickstart
 For non-Windows system,
 
 ```bash
-cmake -B -D SIMDJSON_DEVELOPER_MODE=ON ..
+cmake -B build -D SIMDJSON_DEVELOPER_MODE=ON .
 cmake --build build
 ctest --test-dir build
 ```
@@ -31,6 +31,9 @@ ctest --test-dir build
 It is similar for Visual Studio users, please see the CMake or Visual Studio documentation.
 
 By default the library is built in Release mode.
+
+IPO available through `-D CMAKE_INTERPROCEDURAL_OPTIMIZATION=ON`.
+Option is unavailable for a shared library under Visual Studio, where we turn it back off and warn. (MSVC incompatibility)
 
 
 Assertions and development checks
@@ -62,7 +65,7 @@ During development, if you system supports it, we recommend configuring
 the project with `-D SIMDJSON_SANITIZE=ON`.
 
 ```bash
-cmake -B -D SIMDJSON_SANITIZE=ON -D SIMDJSON_DEVELOPER_MODE=ON ..
+cmake -B build -D SIMDJSON_SANITIZE=ON -D SIMDJSON_DEVELOPER_MODE=ON .
 cmake --build build
 ctest --test-dir build
 ```
@@ -107,8 +110,52 @@ Developer mode is forced to be on when the `CI` environment variable is set to
 a value that CMake recognizes as "on", which is set to `true` in all of the CI
 workflows used by simdjson.
 
+### Offline builds
+
+The developer build downloads its dependencies at configure time: the
+[CPM.cmake](https://github.com/cpm-cmake/CPM.cmake) package manager itself, the
+[simdjson-data](https://github.com/simdjson/simdjson-data) test files, the
+[counters](https://github.com/lemire/counters) library (used by most
+benchmarks), plus optional ones such as Google Benchmark and the competing
+JSON libraries. To build and run the tests without network access (e.g., when
+packaging simdjson for a distribution), pass `-D SIMDJSON_ALLOW_DOWNLOADS=OFF`:
+nothing is downloaded, and
+
+- the simdjson-data test files are taken from `CPM_simdjson-data_SOURCE` if set,
+  else from `dependencies/.cache/simdjson-data` if present (an extracted copy at
+  the commit given in `dependencies/CMakeLists.txt`). Without them, the tests that
+  need them are skipped (`NEEDS_DATA` in `add_cpp_test`) and the others still run;
+- an installed counters is used if found (e.g., through `CMAKE_PREFIX_PATH`);
+  otherwise, the benchmarks that need it are skipped;
+- the Google Benchmark and competition benchmarks are disabled.
+
+```
+cmake -B build -D SIMDJSON_DEVELOPER_MODE=ON -D SIMDJSON_ALLOW_DOWNLOADS=OFF
+```
+
+The `Ubuntu 24.04 CI Offline` workflow (`.github/workflows/ubuntu24-offline.yml`)
+checks these setups, including the one of the FreeBSD port.
+
 Directory Structure and Source
 ------------------------------
+
+Before diving into the directory structure, here are key concepts used in the codebase:
+
+- **Amalgamated File**: A file that is conditionally included in the amalgamation process. These are wrapped in `#ifndef SIMDJSON_CONDITIONAL_INCLUDE` blocks and are included based on the target implementation (e.g., ARM64, x86). They include implementation-specific files (e.g., `arm64.h`) and generic files (e.g., under `generic/`). Amalgamated files have associated dependency files (`dependencies.h`) to track includes.
+
+- **Amalgamator File**: A file that orchestrates the inclusion of amalgamated files. Examples: `arm64.h`, `arm64/implementation.h`, `generic/amalgamated.h`. These are not themselves amalgamated but control conditional inclusions.
+
+- **Free Dependency File**: A top-level header that is always included unconditionally. These do not have dependency files and represent the public API (e.g., main headers).
+
+- **Implementation-Specific File**: A file tied to a specific CPU architecture or instruction set (e.g., `arm64/`, `haswell/`). These must be amalgamated.
+
+- **Generic File**: A shared file (under `generic/` or `simdjson/generic/`) that contains common code included once per implementation.
+
+- **Builtin File**: Special files under `simdjson/builtin/` that handle the builtin implementation, a fallback/default implementation used when no optimized implementation is available.
+
+- **Conditional Include Block**: A section wrapped in `#ifndef SIMDJSON_CONDITIONAL_INCLUDE` for editor-only or implementation-specific content.
+
+The script `singleheader/amalgation_helper.py` will generate an HTML report which you can use to visualize the status of each file.
 
 simdjson's source structure, from the top level, looks like this:
 
@@ -133,6 +180,12 @@ simdjson's source structure, from the top level, looks like this:
     * simdjson/generic/ondemand/*.h: individual On-Demand classes, generically written.
       * simdjson/generic/ondemand/dependencies.h: dependencies on common, non-implementation-specific simdjson classes. This will be included before including amalgamated.h.
       * simdjson/generic/ondemand/amalgamated.h: all generic ondemand classes for an implementation.
+  * simdjson/builder.h: the `simdjson::builder` namespace. Includes all public builder classes.
+    * simdjson/builtin/builder.h: the `simdjson::builtin::builder` namespace.
+    * simdjson/arm64|fallback|haswell|icelake|ppc64|westmere/builder.h: the `simdjson::<implementation>::builder` namespace. Builder compiled for the specific implementation.
+    * simdjson/generic/builder/*.h: individual Builder classes, generically written.
+      * simdjson/generic/builder/dependencies.h: dependencies on common, non-implementation-specific simdjson classes. This will be included before including amalgamated.h.
+      * simdjson/generic/builder/amalgamated.h: all generic builder classes for an implementation.
 * **src:** The source files for non-inlined functionality (e.g. the architecture-specific parser
   implementations).
   * simdjson.cpp: A "main source" that includes all implementation files from src/. This is
@@ -147,6 +200,7 @@ Other important files and directories:
 * **.github/workflows:** Definitions for GitHub Actions (CI).
 * **singleheader:** Contains generated `simdjson.h` and `simdjson.cpp` that we release. The files `singleheader/simdjson.h` and `singleheader/simdjson.cpp` should never be edited by hand.
 * **singleheader/amalgamate.py:** Generates `singleheader/simdjson.h` and `singleheader/simdjson.cpp` for release (python script). If you add a new implementation (e.g., rvv), you need to edit this file (IMPLEMENTATIONS).
+* **singleheader/amalgation_helper.py:** Generates and `amalgamation_report.html` that helps you understand the status of each file.
 * **benchmark:** This is where we do benchmarking. Benchmarking is core to every change we make; the
   cardinal rule is don't regress performance without knowing exactly why, and what you're trading
   for it. Many of our benchmarks are microbenchmarks. We are effectively doing controlled scientific experiments for the purpose of understanding what affects our performance. So we simplify as much as possible. We try to avoid irrelevant factors such as page faults, interrupts, unnecessary system calls. We recommend checking the performance as follows:
@@ -166,6 +220,13 @@ Other important files and directories:
   ./benchmark/bench_parse_call
   ```
   The last line becomes `./benchmark/Release/bench_parse_call.exe` under Windows. Under Windows, you can also build with the clang compiler by adding `-T ClangCL` to the call to `cmake ..`: `cmake -T ClangCL ..`.
+  Other Google Benchmark targets cover specific code paths. Select cases with `--benchmark_filter`:
+  - `bench_small_documents`: many tiny documents (single numbers or atoms, short strings, objects, arrays), DOM and On-Demand;
+  - `bench_stream_formats`: `parse_many`/`iterate_many` in every stream format, including white space between documents and small batches;
+  - `bench_number_serialization`: `string_builder::append` of integers and floating-point values, and `to_string` of number-heavy DOM documents;
+  - `bench_builder_arrays` (C++20): `string_builder::append` and `to_json` of integer, floating-point and string arrays;
+  - `bench_from` (C++20): `simdjson::from<T>()` on scalars, strings and flat arrays, next to On-Demand;
+  - `bench_vector_deserialize` (C++20): `get<std::vector<T>>()` for trivial types, strings and user-defined types.
 * **fuzz:** The source for fuzz testing. This lets us explore important edge and middle cases
 * **fuzz:** The source for fuzz testing. This lets us explore important edge and middle cases
   automatically, and is run in CI.
@@ -177,11 +238,9 @@ Other important files and directories:
 * **jsonexamples:** A wide spread of useful, real-world JSON files with different characteristics
   and sizes.
 * **test:** The tests are here. basictests.cpp and errortests.cpp are the primary ones.
-* **tools:** Source for executables that can be distributed with simdjson. Some examples:
-  * `json2json mydoc.json` parses the document, constructs a model and then dumps back the result to standard output.
-  * `json2json -d mydoc.json` parses the document, constructs a model and then dumps model (as a tape) to standard output. The tape format is described in the accompanying file `tape.md`.
-  * `minify mydoc.json` minifies the JSON document, outputting the result to standard output. Minifying means to remove the unneeded white space characters.
-  * `jsonpointer mydoc.json <jsonpath> <jsonpath> ... <jsonpath>` parses the document, constructs a model and then processes a series of [JSON Pointer paths](https://tools.ietf.org/html/rfc6901). The result is itself a JSON document.
+* **tools:** Source for the `sjmin` command-line tool, which minifies a JSON document
+  (`sjmin mydoc.json`). Its manual page is `man/sjmin.1`. It is built in developer mode,
+  or with `-D SIMDJSON_BUILD_TOOLS=ON`, which also installs it with its manual page.
 
 
 > **Don't modify the files in singleheader/ directly; these are automatically generated.**
@@ -349,6 +408,17 @@ Furthermore, if you have installed LLVM clang on Windows, for example as a compo
 - `cd build`
 - `cmake -T ClangCL ..`
 - `cmake --build . --config Release`
+
+### The `max` and `min` macros
+
+The `<windows.h>` header defines `max` and `min` as function-like macros unless `NOMINMAX` is defined. Users include it before simdjson, and some of our tests and tools include it too. Yes, it was a bad move on Microsoft's part, but we need to live with it. A call such as `std::numeric_limits<uint64_t>::max()` or `std::max(a, b)` is then expanded by the preprocessor and fails to compile (MSVC: `C4003`, `C2589`; clang-cl: `too few arguments provided to function-like macro invocation`). Put the name in parentheses so that it is not a macro invocation:
+
+```cpp
+uint64_t m = (std::numeric_limits<uint64_t>::max)();
+size_t n = (std::min)(a, b);
+```
+
+This applies to the public headers, the sources, the tests, and the benchmarks. Non-Windows builds do not catch the mistake. To check locally, compile with `-include` a file that defines `#define max(a,b) (((a)>(b))?(a):(b))` and the same for `min`.
 
 ## Various References
 

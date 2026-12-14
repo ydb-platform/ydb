@@ -38,6 +38,7 @@ class TllTieringTestBase(object):
             ydb_path = yatest.common.build_path(os.environ.get("YDB_DRIVER_BINARY"))
             logger.info(yatest.common.execute([ydb_path, "-V"], wait=True).stdout.decode("utf-8"))
             config = KikimrConfigGenerator(
+                disabled_feature_flags=["disable_old_secret_creation", "disable_old_secrets"],
                 extra_feature_flags={
                     "enable_external_data_sources": True,
                     "enable_write_portions_on_insert": True,
@@ -64,6 +65,13 @@ class TllTieringTestBase(object):
                     available_external_data_sources=["ObjectStorage"]
                 )
             )
+            # Explicit registry timing for predictable min-read-snapshot progression in
+            # tiering tests. Total delay is 1+1+1+10 = 13s.
+            config.yaml_config["long_tx_service_config"] = {
+                "local_snapshot_promotion_time_seconds": 1,
+                "snapshots_exchange_interval_seconds": 1,
+                "snapshots_registry_update_interval_seconds": 1,
+            }
             cls.cluster = KiKiMR(config)
             cls.cluster.start()
             node = cls.cluster.nodes[1]

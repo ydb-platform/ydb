@@ -4,7 +4,7 @@
 
 #include <library/cpp/yt/compact_containers/compact_vector.h>
 
-#include <library/cpp/yt/threading/rw_spin_lock.h>
+#include <library/cpp/yt/system/rw_spin_lock.h>
 
 namespace NYT {
 
@@ -53,18 +53,16 @@ public:
 
     //! Runs all handlers in the list.
     //! The return values (if any) are ignored.
-    template <class... TCallArgs>
-    void Fire(TCallArgs&&... args) const;
+    void Fire(const TArgs&... args) const;
 
     //! Runs all handlers in the list and clears the list.
     //! The return values (if any) are ignored.
-    template <class... TCallArgs>
-    void FireAndClear(TCallArgs&&... args);
+    void FireAndClear(const TArgs&... args);
 
 private:
     std::atomic<bool> Empty_ = true;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, SpinLock_);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, SpinLock_);
     using TCallbackVector = TCompactVector<TCallback, 4>;
     TCallbackVector Callbacks_;
 };
@@ -100,8 +98,7 @@ public:
 
     //! Runs all handlers in the list.
     //! The return values (if any) are ignored.
-    template <class... TCallArgs>
-    void Fire(TCallArgs&&... args) const;
+    void Fire(const TArgs&... args) const;
 
 private:
     using TCallbackVector = TCompactVector<TCallback, 4>;
@@ -163,7 +160,7 @@ public:
     bool IsFired() const;
 
 private:
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, SpinLock_);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, SpinLock_);
     std::atomic<bool> Fired_ = false;
     using TCallbackVector = TCompactVector<TCallback, 4>;
     TCallbackVector Callbacks_;

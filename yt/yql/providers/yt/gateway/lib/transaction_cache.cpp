@@ -1,4 +1,5 @@
 #include "transaction_cache.h"
+#include "client_config.h"
 #include "yt_helpers.h"
 
 #include <yt/cpp/mapreduce/common/helpers.h>
@@ -115,10 +116,14 @@ void TTransactionCache::TEntry::Finalize(const TString& clusterName, bool commit
 
     if (DumpTx) {
         YQL_CLOG(INFO, ProviderYt) << (commitDumpTx ? "Commiting" : "Aborting") << " dump tx " << GetGuidAsString(DumpTx->GetId())  << " on " << clusterName;
-        if (commitDumpTx) {
-            DumpTx->Commit();
-        } else {
-            DumpTx->Abort();
+        try {
+            if (commitDumpTx) {
+                DumpTx->Commit();
+            } else {
+                DumpTx->Abort();
+            }
+        } catch (...) {
+            YQL_CLOG(WARN, ProviderYt) << CurrentExceptionMessage();
         }
     }
 }
@@ -155,6 +160,7 @@ TMaybe<NYT::TTableColumnarStatistics> TTransactionCache::TEntry::GetExtendedColu
     }
 
     NYT::TTableColumnarStatistics res;
+    res.LegacyChunksDataWeight = p->ColumnarStat.LegacyChunksDataWeight;
     for (auto& column: columns) {
         if (p->ExtendedStatColumns.count(column) == 0) {
             return Nothing();
@@ -169,7 +175,7 @@ TMaybe<NYT::TTableColumnarStatistics> TTransactionCache::TEntry::GetExtendedColu
     return res;
 }
 
-void TTransactionCache::TEntry::UpdateColumnarStat(NYT::TRichYPath ytPath, ui64 size) {
+void TTransactionCache::TEntry::UpdateColumnarStat(NYT::TRichYPath ytPath, ui64 size, bool extended) {
     YQL_ENSURE(ytPath.Columns_.Defined());
     TVector<TString> columns(std::move(ytPath.Columns_->Parts_));
     ytPath.Columns_.Clear();
@@ -177,6 +183,10 @@ void TTransactionCache::TEntry::UpdateColumnarStat(NYT::TRichYPath ytPath, ui64 
 
     auto guard = Guard(Lock_);
     auto& cacheEntry = StatisticsCache[cacheKey];
+    if (extended) {
+        cacheEntry.ExtendedStatColumns.clear();
+        std::copy(columns.begin(), columns.end(), std::inserter(cacheEntry.ExtendedStatColumns, cacheEntry.ExtendedStatColumns.end()));
+    }
     cacheEntry.ColumnarStat.LegacyChunksDataWeight = size;
     for (auto& c: cacheEntry.ColumnarStat.ColumnDataWeight) {
         c.second = 0;
@@ -404,13 +414,14 @@ TVector<std::pair<TString, ui64>> TTransactionCache::TEntry::GetLayersSnapshot(c
 }
 
 void TTransactionCache::TEntry::CreateDefaultTmpFolder() {
-    if (DefaultTmpFolder) {
+    if (DefaultTmpFolder && (!UseSecureTmp || !UseSecureTmp->load())) {
         Client->Create(DefaultTmpFolder, NYT::NT_MAP, NYT::TCreateOptions().Recursive(true).IgnoreExisting(true));
     }
 }
 
-TTransactionCache::TTransactionCache(const TString& userName)
+TTransactionCache::TTransactionCache(const TString& userName, const TSecureTmpStatePtr& useSecureTmp)
    : UserName_(userName)
+   , UseSecureTmp_(useSecureTmp)
 {}
 
 TTransactionCache::TEntry::TPtr TTransactionCache::GetEntry(const TString& server) {
@@ -445,11 +456,12 @@ TTransactionCache::TEntry::TPtr TTransactionCache::GetOrCreateEntry(const TStrin
         createdEntry = MakeIntrusive<TEntry>();
         createdEntry->Cluster = cluster;
         createdEntry->Server = server;
-        auto createClientOptions = TCreateClientOptions().Token(token);
+        auto createClientOptions = TCreateClientOptions().Token(token).Config(CreateYtClientConfig(*config));
         if (impersonationUser) {
             createClientOptions = createClientOptions.ImpersonationUser(*impersonationUser);
         }
         createdEntry->Client = CreateClient(server, createClientOptions);
+        createdEntry->EffectiveUser = createdEntry->Client->WhoAmI().Login;
         createdEntry->TransactionSpec = specProvider();
         if (externalTx) {
             try {
@@ -464,7 +476,7 @@ TTransactionCache::TEntry::TPtr TTransactionCache::GetOrCreateEntry(const TStrin
         }
         createdEntry->CacheTx = createdEntry->Client;
         createdEntry->CacheTtl = config->QueryCacheTtl.Get().GetOrElse(TDuration::Days(7));
-        const TString tmpFolder = GetTablesTmpFolder(*config, cluster);
+        const TString tmpFolder = GetUserTablesTmpFolder(*config, cluster);
         if (!tmpFolder.empty()) {
             auto fullTmpFolder = AddPathPrefix(tmpFolder, NYT::TConfig::Get()->Prefix);
             bool existsGlobally = createdEntry->Client->Exists(fullTmpFolder);
@@ -477,6 +489,9 @@ TTransactionCache::TEntry::TPtr TTransactionCache::GetOrCreateEntry(const TStrin
             }
         } else {
             createdEntry->DefaultTmpFolder = NYT::AddPathPrefix("tmp/yql/" + UserName_, NYT::TConfig::Get()->Prefix);
+            if (config->_SecureTmpRoot.Get(cluster)) {
+                createdEntry->UseSecureTmp = UseSecureTmp_;
+            }
         }
         if (createDumpTx) {
             createdEntry->DumpTx = createdEntry->Client->StartTransaction(TStartTransactionOptions().Attributes(createdEntry->TransactionSpec));

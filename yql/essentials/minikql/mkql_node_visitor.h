@@ -8,13 +8,11 @@
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 #include <functional>
 
-namespace NKikimr {
-namespace NMiniKQL {
+namespace NKikimr::NMiniKQL {
 
 class INodeVisitor {
 public:
-    virtual ~INodeVisitor() {
-    }
+    virtual ~INodeVisitor() = default;
     virtual void Visit(TTypeType& node) = 0;
     virtual void Visit(TVoidType& node) = 0;
     virtual void Visit(TNullType& node) = 0;
@@ -137,7 +135,6 @@ class TExploringNodeVisitor: public INodeVisitor {
 public:
     using TNodesVec = TStackVec<TNode*, 2>;
 
-public:
     void Visit(TTypeType& node) override;
     void Visit(TVoidType& node) override;
     void Visit(TNullType& node) override;
@@ -187,7 +184,6 @@ public:
 private:
     void AddChildNode(TNode* parent, TNode& child);
 
-private:
     std::vector<TNode*> NodeList_;
     std::vector<TNode*>* Stack_ = nullptr;
     bool BuildConsumersMap_ = false;
@@ -195,11 +191,10 @@ private:
 };
 
 class TTypeEnvironment;
-typedef std::function<TRuntimeNode(TCallable& callable, const TTypeEnvironment& env)> TCallableVisitFunc;
-typedef std::function<TCallableVisitFunc(const TInternName& name)> TCallableVisitFuncProvider;
+using TCallableVisitFunc = std::function<TRuntimeNode(TCallable& callable, const TTypeEnvironment& env)>;
+using TCallableVisitFuncProvider = std::function<TCallableVisitFunc(const TInternName& name)>;
 
 TRuntimeNode SinglePassVisitCallables(TRuntimeNode root, TExploringNodeVisitor& explorer,
                                       const TCallableVisitFuncProvider& funcProvider, const TTypeEnvironment& env, bool inPlace, bool& wereChanges);
 
-} // namespace NMiniKQL
-} // namespace NKikimr
+} // namespace NKikimr::NMiniKQL

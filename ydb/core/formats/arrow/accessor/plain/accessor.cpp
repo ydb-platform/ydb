@@ -13,9 +13,9 @@ std::optional<ui64> TTrivialArray::DoGetRawSize() const {
     return NArrow::GetArrayDataSize(Array);
 }
 
-std::shared_ptr<arrow::Scalar> TTrivialArray::DoGetMaxScalar() const {
-    auto minMaxPos = NArrow::FindMinMaxPosition(Array);
-    return NArrow::TStatusValidator::GetValid(Array->GetScalar(minMaxPos.second));
+
+TMinMax TTrivialArray::DoGetMinMaxScalars() const {
+    return TMinMax::Compute(Array);
 }
 
 ui32 TTrivialArray::DoGetValueRawBytes() const {
@@ -32,9 +32,9 @@ void TTrivialArray::Reallocate() {
 
 std::shared_ptr<arrow::Array> TTrivialArray::BuildArrayFromOptionalScalar(
     const std::shared_ptr<arrow::Scalar>& scalar, const std::shared_ptr<arrow::DataType>& typePtr) {
-    AFL_VERIFY(!!typePtr);
+    YDB_LOG_VERIFY(!!typePtr);
     if (scalar) {
-        AFL_VERIFY(scalar->type->id() == typePtr->id());
+        YDB_LOG_VERIFY(scalar->type->id() == typePtr->id());
         return BuildArrayFromScalar(scalar);
     } else {
         return TStatusValidator::GetValid(arrow::MakeArrayOfNull(typePtr, 1));
@@ -58,7 +58,8 @@ private:
 public:
     TChunkAccessor(const std::shared_ptr<arrow::ChunkedArray>& chunkedArray, std::optional<IChunkedArray::TLocalDataAddress>& result)
         : ChunkedArray(chunkedArray)
-        , Result(&result) {
+        , Result(&result)
+    {
     }
     ui64 GetChunksCount() const {
         return (ui64)ChunkedArray->num_chunks();
@@ -78,7 +79,7 @@ IChunkedArray::TLocalDataAddress TTrivialChunkedArray::DoGetLocalData(
     std::optional<IChunkedArray::TLocalDataAddress> result;
     TChunkAccessor accessor(Array, result);
     SelectChunk(chunkCurrent, position, accessor);
-    AFL_VERIFY(result);
+    YDB_LOG_VERIFY(result);
     return *result;
 }
 
@@ -90,21 +91,10 @@ std::optional<ui64> TTrivialChunkedArray::DoGetRawSize() const {
     return result;
 }
 
-std::shared_ptr<arrow::Scalar> TTrivialChunkedArray::DoGetMaxScalar() const {
-    std::shared_ptr<arrow::Scalar> result;
-    for (auto&& i : Array->chunks()) {
-        if (!i->length()) {
-            continue;
-        }
-        auto minMaxPos = NArrow::FindMinMaxPosition(i);
-        auto scalarCurrent = NArrow::TStatusValidator::GetValid(i->GetScalar(minMaxPos.second));
-        if (!result || ScalarCompare(result, scalarCurrent) < 0) {
-            result = scalarCurrent;
-        }
-    }
-
-    return result;
+TMinMax TTrivialChunkedArray::DoGetMinMaxScalars() const {
+    return TMinMax::Compute(Array);
 }
+
 
 ui32 TTrivialChunkedArray::DoGetValueRawBytes() const {
     ui32 result = 0;

@@ -3,8 +3,7 @@
 #include "udf_type_size_check.h"
 #include <library/cpp/deprecated/atomic/atomic.h>
 
-namespace NYql {
-namespace NUdf {
+namespace NYql::NUdf {
 
 class TCounter {
 public:
@@ -53,7 +52,6 @@ private:
         return *reinterpret_cast<TAtomic*>(Ptr_);
     }
 
-private:
     i64* Ptr_;
 };
 
@@ -116,5 +114,4 @@ public:
 
 UDF_ASSERT_TYPE_SIZE(ICountersProvider, 8);
 
-} // namespace NUdf
-} // namespace NYql
+} // namespace NYql::NUdf

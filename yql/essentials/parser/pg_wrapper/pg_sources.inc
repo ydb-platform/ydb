@@ -325,6 +325,7 @@ SRCS(
     postgresql/src/backend/libpq/auth.c
     postgresql/src/backend/libpq/auth-sasl.c
     postgresql/src/backend/libpq/auth-scram.c
+    postgresql/src/backend/libpq/be-fe-helpers.c
     postgresql/src/backend/libpq/be-fsstubs.c
     postgresql/src/backend/libpq/be-secure.c
     postgresql/src/backend/libpq/be-secure-common.c
@@ -802,6 +803,7 @@ SRCS(
     postgresql/src/port/strerror.c
     postgresql/src/port/tar.c
     postgresql/src/port/thread.c
+    postgresql/src/port/timingsafe_bcmp.c
     postgresql/src/timezone/localtime.c
     postgresql/src/timezone/pgtz.c
     postgresql/src/timezone/strftime.c

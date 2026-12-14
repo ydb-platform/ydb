@@ -6,6 +6,9 @@
 
 #include <ydb/core/tablet/tablet_exception.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
+#include <ydb/library/actors/core/log.h>
+
+#include <library/cpp/containers/absl/btree_map.h>
 
 namespace NKikimr {
 namespace NPQ {
@@ -29,12 +32,15 @@ struct TPersQueueReadBalancer::TTxInit : public ITransaction {
             auto partsRowset = db.Table<Schema::Partitions>().Range().Select();
             auto groupsRowset = db.Table<Schema::Groups>().Range().Select();
             auto tabletsRowset = db.Table<Schema::Tablets>().Range().Select();
+            auto receiveAttemptsRowset = db.Table<Schema::ReceiveAttemptPartitions>().Range().Select();
 
-            if (!dataRowset.IsReady() || !partsRowset.IsReady() || !groupsRowset.IsReady() || !tabletsRowset.IsReady())
+            if (!dataRowset.IsReady() || !partsRowset.IsReady() || !groupsRowset.IsReady() || !tabletsRowset.IsReady()
+                || !receiveAttemptsRowset.IsReady())
                 return false;
 
             while (!dataRowset.EndOfSet()) { //found out topic info
-                AFL_ENSURE(!Self->Inited)("tablet_id", Self->TabletID());
+                YDB_LOG_ENSURE(!Self->Inited,
+                    {"tabletId", Self->TabletID()});
                 Self->PathId  = dataRowset.GetValue<Schema::Data::PathId>();
                 Self->Topic   = dataRowset.GetValue<Schema::Data::Topic>();
                 Self->Path    = dataRowset.GetValue<Schema::Data::Path>();
@@ -51,10 +57,14 @@ struct TPersQueueReadBalancer::TTxInit : public ITransaction {
                 TString config = dataRowset.GetValueOrDefault<Schema::Data::Config>("");
                 if (!config.empty()) {
                     bool res = Self->TabletConfig.ParseFromString(config);
-                    AFL_ENSURE(res)("tablet_id", Self->TabletID())("path", Self->Path)("topic", Self->Topic);
+                    YDB_LOG_ENSURE(res,
+                        {"tabletId", Self->TabletID()},
+                        {"path", Self->Path},
+                        {"topic", Self->Topic});
 
                     Migrate(Self->TabletConfig);
                     Self->PartitionGraph = MakePartitionGraph(Self->TabletConfig);
+                    Self->UpdateActivePartitions();
 
                     if (SplitMergeEnabled(Self->TabletConfig)) {
                         // TODO DatabasePath is not initialized yet
@@ -67,7 +77,7 @@ struct TPersQueueReadBalancer::TTxInit : public ITransaction {
                     return false;
             }
 
-            std::map<ui32, TPersQueueReadBalancer::TPartitionInfo> partitionsInfo;
+            absl::btree_map<ui32, TPersQueueReadBalancer::TPartitionInfo> partitionsInfo;
             while (!partsRowset.EndOfSet()) { //found out tablets for partitions
                 ++Self->NumActiveParts;
                 ui32 part = partsRowset.GetValue<Schema::Partitions::Partition>();
@@ -80,7 +90,7 @@ struct TPersQueueReadBalancer::TTxInit : public ITransaction {
                 if (!partsRowset.Next())
                     return false;
             }
-            Self->PartitionsInfo.insert(partitionsInfo.rbegin(), partitionsInfo.rend());
+            Self->PartitionsInfo.insert(partitionsInfo.begin(), partitionsInfo.end());
 
             Self->TotalGroups = Self->PartitionsInfo.size();
 
@@ -96,11 +106,27 @@ struct TPersQueueReadBalancer::TTxInit : public ITransaction {
                     return false;
             }
 
+            while (!receiveAttemptsRowset.EndOfSet()) {
+                Self->MLPBalancer->RestoreReceiveAttemptPartition(
+                    receiveAttemptsRowset.GetValue<Schema::ReceiveAttemptPartitions::Consumer>(),
+                    receiveAttemptsRowset.GetValue<Schema::ReceiveAttemptPartitions::ReceiveAttemptId>(),
+                    receiveAttemptsRowset.GetValue<Schema::ReceiveAttemptPartitions::PartitionId>(),
+                    TInstant::Seconds(receiveAttemptsRowset.GetValue<Schema::ReceiveAttemptPartitions::Expiry>())
+                );
+                if (!receiveAttemptsRowset.Next())
+                    return false;
+            }
+
             Self->Generation = txc.Generation;
         } catch (const TNotReadyTabletException&) {
             return false;
         } catch (...) {
-        Y_ABORT("there must be no leaked exceptions");
+            YDB_LOG_ENSURE(false,
+                {"reason", "there must be no leaked exceptions"},
+                {"exception", CurrentExceptionMessage()},
+                {"tabletId", Self->TabletID()},
+                {"path", Self->Path},
+                {"topic", Self->Topic});
         }
         return true;
     }

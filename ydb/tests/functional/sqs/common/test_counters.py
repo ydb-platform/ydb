@@ -54,14 +54,23 @@ class TestSqsCountersFeatures(KikimrSqsTestBase):
         self._sqs_api.get_queue_attributes(queue_url)
 
         counters = self._get_sqs_counters()
-        counter_labels = {
+        base_labels = {
             'subsystem': 'core',
             'user': self._username,
             'queue': self.queue_name,
-            'sensor': 'TransactionsCount',
         }
-        counter = self._get_counter_value(counters, counter_labels, None)
-        assert_that(counter, none())
+        if not self._is_topic_migration_finished():
+            transaction_counter_labels = {**base_labels, 'sensor': 'TransactionsCount'}
+            counter = self._get_counter_value(counters, transaction_counter_labels, None)
+            assert_that(counter, none())
+
+        detailed_counter_labels = {
+            **base_labels,
+            'queue': 'total' if switch_user else self.queue_name,
+            'sensor': 'GetConfiguration_Duration',
+        }
+        detailed_counter = self._get_counter(counters, detailed_counter_labels)
+        assert_that(detailed_counter, none())
 
         if switch_user:
             deadline = int((time.time() + 600) * 1000)
@@ -70,13 +79,22 @@ class TestSqsCountersFeatures(KikimrSqsTestBase):
         else:
             self.enable_detailed_queue_counters()
 
-        time.sleep(2)  # Wait attributes/settings cache time
+        def assert_detailed_counters(counters):
+            self._sqs_api.get_queue_attributes(queue_url)
+            detailed_counter = self._get_counter(counters, detailed_counter_labels)
+            assert_that(detailed_counter, not_(none()))
+            assert any(bucket > 0 for bucket in detailed_counter['hist']['buckets'])
+
+        self._wait_for_sqs_counters(assert_detailed_counters)
         self._sqs_api.send_message(queue_url, 'data')
 
-        counters = self._get_sqs_counters()
-        counter = self._get_counter_value(counters, counter_labels, None)
-        assert_that(counter, not_(none()))
-        assert_that(counter, greater_than(0))
+        if not self._is_topic_migration_finished():
+            def assert_transaction_counter(counters):
+                counter = self._get_counter_value(counters, transaction_counter_labels, None)
+                assert_that(counter, not_(none()))
+                assert_that(counter, greater_than(0))
+
+            self._wait_for_sqs_counters(assert_transaction_counter)
 
     def test_disables_user_counters(self):
         self._sqs_api.list_queues()  # init user's structure in server
@@ -156,6 +174,9 @@ class TestSqsCountersFeatures(KikimrSqsTestBase):
 
     @pytest.mark.parametrize('switch_user', argvalues=[True, False], ids=['user', 'queue'])
     def test_aggregates_transaction_counters(self, switch_user):
+        if self._is_topic_migration_stage():
+            pytest.skip('Transaction counters are not applicable on topic path')
+
         queue_url = self._create_queue_and_assert(self.queue_name)
         self._sqs_api.send_message(queue_url, 'data')
 

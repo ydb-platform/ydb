@@ -13,7 +13,7 @@ class IRowWriter {
 public:
     virtual ~IRowWriter() = default;
 
-    // NOTE: This method must copy cells data to its own strorage
+    // The cells point into the batch and the converter's pool: valid only during the call.
     virtual void AddRow(const TConstArrayRef<TCell>& cells) = 0;
 };
 
@@ -56,6 +56,11 @@ private:
     template <>
     TCell MakeCell<arrow::Decimal128Array>(const std::shared_ptr<arrow::Array>& column, i64 row) {
         return MakeCellFromView<arrow::Decimal128Array>(column, row);
+    }
+
+    template <>
+    TCell MakeCell<arrow::FixedSizeBinaryArray>(const std::shared_ptr<arrow::Array>& column, i64 row) {
+        return MakeCellFromView<arrow::FixedSizeBinaryArray>(column, row);
     }
 
 public:

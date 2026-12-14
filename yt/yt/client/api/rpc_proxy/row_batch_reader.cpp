@@ -5,9 +5,11 @@
 
 #include <yt/yt/client/table_client/name_table.h>
 
+#include <yt_proto/yt/client/api/rpc_proxy/proto/api_service.pb.h>
+
 #include <yt/yt/core/concurrency/async_stream_helpers.h>
 
-#include <yt_proto/yt/client/api/rpc_proxy/proto/api_service.pb.h>
+#include <yt/yt/core/rpc/dispatcher.h>
 
 namespace NYT::NApi::NRpcProxy {
 
@@ -26,19 +28,23 @@ TRowBatchReader::TRowBatchReader(
     YT_VERIFY(Underlying_);
 
     RowsFuture_ = GetRows();
+    StopWaitTimerOnReady(ReadyEvent_);
     ReadyEvent_.TrySetFrom(RowsFuture_);
 }
 
 IUnversionedRowBatchPtr TRowBatchReader::Read(const TRowBatchReadOptions& options)
 {
+    auto readTimerGuard = NProfiling::TTimerGuard(&ReadTimer_);
+
     StoredRows_.clear();
 
-    if (!ReadyEvent_.IsSet() || !ReadyEvent_.Get().IsOK()) {
+    if (!ReadyEvent_.IsSet() || !ReadyEvent_.GetOrCrash().IsOK()) {
         return CreateEmptyUnversionedRowBatch();
     }
 
     if (!Finished_) {
         ReadyEvent_ = NewPromise<void>();
+        StopWaitTimerOnReady(ReadyEvent_);
     }
 
     std::vector<TUnversionedRow> rows;
@@ -47,12 +53,12 @@ IUnversionedRowBatchPtr TRowBatchReader::Read(const TRowBatchReadOptions& option
 
     while (RowsFuture_ &&
         RowsFuture_.IsSet() &&
-        RowsFuture_.Get().IsOK() &&
+        RowsFuture_.GetOrCrash().IsOK() &&
         !Finished_ &&
         std::ssize(rows) < options.MaxRowsPerRead &&
         dataWeight < options.MaxDataWeightPerRead)
     {
-        const auto& currentRows = RowsFuture_.Get().Value();
+        const auto& currentRows = RowsFuture_.GetOrCrash().Value();
 
         if (currentRows.Empty()) {
             ReadyEvent_.Set();
@@ -88,7 +94,12 @@ IUnversionedRowBatchPtr TRowBatchReader::Read(const TRowBatchReadOptions& option
 
 TFuture<void> TRowBatchReader::GetReadyEvent() const
 {
-    return ReadyEvent_;
+    auto readyEvent = ReadyEvent_.ToFuture();
+    auto guard = Guard(WaitTimerLock_);
+    if (!readyEvent.IsSet()) {
+        WaitTimer_.StartIfNotActive();
+    }
+    return readyEvent;
 }
 
 const TNameTablePtr& TRowBatchReader::GetNameTable() const
@@ -104,6 +115,8 @@ TFuture<TSharedRange<TUnversionedRow>> TRowBatchReader::GetRows()
             if (!this_) {
                 THROW_ERROR_EXCEPTION(NYT::EErrorCode::Canceled, "Reader destroyed");
             }
+
+            auto decodeTimerGuard = NProfiling::TTimerGuard(&DecodeTimer_);
 
             NProto::TRowsetDescriptor descriptor;
             NProto::TRowsetStatistics statistics;
@@ -137,11 +150,37 @@ TFuture<TSharedRange<TUnversionedRow>> TRowBatchReader::GetRows()
                 }));
             }
             return MakeFuture(std::move(rows));
-        }));
+        }).AsyncVia(NRpc::TDispatcher::Get()->GetHeavyInvoker()));
 }
 
 void TRowBatchReader::ApplyStatistics(const NProto::TRowsetStatistics& /*statistics*/)
 { }
+
+TDuration TRowBatchReader::GetWaitTime() const
+{
+    auto guard = Guard(WaitTimerLock_);
+    return WaitTimer_.GetElapsedTime();
+}
+
+TDuration TRowBatchReader::GetReadTime() const
+{
+    return ReadTimer_.GetElapsedTime();
+}
+
+TDuration TRowBatchReader::GetDecodeTime() const
+{
+    return DecodeTimer_.GetElapsedTime();
+}
+
+void TRowBatchReader::StopWaitTimerOnReady(const TPromise<void>& readyEvent)
+{
+    readyEvent.ToFuture().Subscribe(BIND([weakThis = MakeWeak(this)] (const TError& /*error*/) {
+        if (auto this_ = weakThis.Lock()) {
+            auto guard = Guard(this_->WaitTimerLock_);
+            this_->WaitTimer_.Stop();
+        }
+    }));
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -1,20 +1,29 @@
 #include "schemeshard_impl.h"
-#include "schemeshard_login_helper.h"
+#include "index/index_build_info.h"
+#include "schemeshard_generated_column_utils.h"
+#include "schemeshard__local_index_migration.h"
 #include "schemeshard_svp_migration.h"
+#include "schemeshard_operation_registry.h"
 
 #include "olap/bg_tasks/adapter/adapter.h"
 #include "olap/bg_tasks/events/global.h"
+#include "olap/operations/local_index_helpers.h"
 #include "schemeshard.h"
-#include "schemeshard__shred_manager.h"
+#include "schemeshard__root_shred_manager.h"
+#include "schemeshard__tenant_shred_manager.h"
 #include "schemeshard_svp_migration.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/logoblob.h>
+#include <ydb/core/base/metadata.h>
+#include <ydb/core/base/path.h>
 #include <ydb/core/base/tx_processing.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/keyvalue/keyvalue_events.h>
 #include <ydb/core/protos/auth.pb.h>
 #include <ydb/core/protos/feature_flags.pb.h>
+#include <ydb/core/protos/fs_settings.pb.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/schemeshard_config.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>  // for TStoragePoolsStats
@@ -23,10 +32,12 @@
 #include <ydb/core/statistics/service/service.h>
 #include <ydb/core/sys_view/common/path.h>
 #include <ydb/core/sys_view/common/resolver.h>
-#include <ydb/core/sys_view/partition_stats/partition_stats.h>
+#include <ydb/core/sys_view/partition_stats/collector/collector.h>
 #include <ydb/core/tablet/tablet_counters_aggregator.h>
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
+#include <ydb/core/test_tablet/events.h>
 #include <ydb/core/tx/columnshard/bg_tasks/events/events.h>
 #include <ydb/core/tx/scheme_board/events_schemeshard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_path.h>
@@ -41,6 +52,8 @@
 #include <util/random/random.h>
 #include <util/system/byteorder.h>
 #include <util/system/unaligned_mem.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr {
 namespace NSchemeShard {
@@ -87,6 +100,17 @@ struct TDirectoryEntry {
     TString Owner;
     TMaybe<NKikimrSysView::ESysViewType> SysViewType;
 };
+
+void ProjectTierFamilies(NKikimrSchemeOp::TPartitionConfig& config) {
+    for (const auto& tier : config.GetTiers()) {
+        auto* family = config.AddColumnFamilies();
+        family->CopyFrom(tier.GetFamily());
+        // Tier names belong to SchemeShard's tier namespace, not to the
+        // namespace of column families exposed in the DataShard schema.
+        family->ClearName();
+    }
+    config.ClearTiers();
+}
 
 }   // anonymous namespace
 
@@ -183,6 +207,175 @@ void TSchemeShard::CollectSysViewUpdates(const TActorContext& ctx) {
     }
 }
 
+void TSchemeShard::CollectLocalIndexMigrations(const TActorContext& ctx) {
+    if (!AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject()) {
+        return;
+    }
+
+    TVector<TLocalIndexMigrationItem> items;
+
+    for (const auto& tablePathId : ColumnTables.GetAllPathIds()) {
+        const auto tableInfo = ColumnTables.GetVerifiedPtr(tablePathId);
+        if (!tableInfo->IsStandalone()) {
+            continue;
+        }
+
+        const auto& schema = tableInfo->Description.GetSchema();
+        if (schema.IndexesSize() == 0) {
+            continue;
+        }
+
+        const TPathElement::TPtr tablePath = PathsById.at(tablePathId);
+        const auto columnIdToName = NOlap::BuildColumnIdToNameMap(schema);
+        const TString workingDir = TPath::Init(tablePathId, this).PathString();
+
+        YDB_LOG_INFO_CTX(ctx, "LocalIndexMigrator: processing table",
+            {"table", workingDir},
+            {"indexCount", schema.IndexesSize()},
+        );
+
+        for (const auto& indexProto : schema.GetIndexes()) {
+            const TString& indexName = indexProto.GetName();
+
+            // Skip indexes that already exist as live scheme-object children.
+            if (const TPathId* childId = tablePath->FindChild(indexName)) {
+                const auto& child = PathsById.at(*childId);
+                if (child->IsTableIndex() && !child->Dropped()) {
+                    YDB_LOG_INFO_CTX(ctx, "LocalIndexMigrator: skipping index (already exists as scheme object)",
+                        {"index", indexName},
+                    );
+                    continue;
+                }
+            }
+
+
+            NKikimrSchemeOp::TIndexCreationConfig indexConfig;
+            if (!NOlap::ConvertOlapIndexToCreationConfig(indexProto, columnIdToName, indexConfig)) {
+                YDB_LOG_ERROR_CTX(ctx, "LocalIndexMigrator skip index: failed to build creation config",
+                    {"table", workingDir},
+                    {"index", indexName},
+                );
+                continue;
+            }
+
+            YDB_LOG_INFO_CTX(ctx, "LocalIndexMigrator: adding index",
+                {"table", workingDir},
+                {"index", indexName},
+            );
+            items.emplace_back(TLocalIndexMigrationItem{
+                .WorkingDir = workingDir,
+                .IndexConfig = std::move(indexConfig),
+            });
+        }
+    }
+
+    // Row tables: legacy prefix bloom filters live as nameless ByKeyFilterPrefixes in the
+    // partition config. Synthesize a named TTableIndex scheme object per prefix.
+    for (const auto& [tablePathId, tableInfo] : Tables) {
+        const auto& partitionConfig = tableInfo->PartitionConfig();
+        if (partitionConfig.ByKeyFilterPrefixesSize() == 0) {
+            continue;
+        }
+
+        const TPathElement::TPtr tablePath = PathsById.at(tablePathId);
+        if (tablePath->Dropped() || !tablePath->IsTable()) {
+            continue;
+        }
+        const TPath path = TPath::Init(tablePathId, this);
+        if (!path.IsCommonSensePath()) {
+            // Skip index impl tables and other non-user tables.
+            continue;
+        }
+
+        // Ordered primary-key column names.
+        TVector<TString> pkColumns;
+        pkColumns.reserve(tableInfo->KeyColumnIds.size());
+        for (ui32 colId : tableInfo->KeyColumnIds) {
+            auto colIt = tableInfo->Columns.find(colId);
+            if (colIt == tableInfo->Columns.end()) {
+                break;
+            }
+            pkColumns.push_back(colIt->second.Name);
+        }
+
+        const TString workingDir = path.PathString();
+
+        for (const auto& prefix : partitionConfig.GetByKeyFilterPrefixes()) {
+            const ui32 prefixLen = prefix.GetPrefixLength();
+            if (prefixLen == 0 || prefixLen > pkColumns.size()) {
+                continue;
+            }
+
+            // Idempotency: skip if a local bloom index over this prefix already exists.
+            bool alreadyExists = false;
+            for (const auto& [childName, childPathId] : tablePath->GetChildren()) {
+                const auto& child = PathsById.at(childPathId);
+                if (child->Dropped() || !child->IsTableIndex()) {
+                    continue;
+                }
+                auto indexIt = Indexes.find(childPathId);
+                if (indexIt == Indexes.end()
+                    || indexIt->second->Type != NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
+                    continue;
+                }
+                const auto& indexKeys = indexIt->second->IndexKeys;
+                if (indexKeys.size() == prefixLen
+                    && std::equal(indexKeys.begin(), indexKeys.end(), pkColumns.begin())) {
+                    alreadyExists = true;
+                    break;
+                }
+            }
+            if (alreadyExists) {
+                continue;
+            }
+
+            NKikimrSchemeOp::TIndexCreationConfig indexConfig;
+            for (ui32 i = 0; i < prefixLen; ++i) {
+                indexConfig.AddKeyColumnNames(pkColumns[i]);
+            }
+            // Legacy prefixes have no name. Use a deterministic convention
+            // "idx_bloom_<prefixLen>" to keep the name stable.
+            const TString name = TStringBuilder() << "idx_bloom_" << prefixLen;
+            if (tablePath->FindChild(name)) {
+                YDB_LOG_NOTICE_CTX(ctx, "CollectLocalIndexMigrations: skipping row bloom prefix (name already taken)",
+                    {"table", workingDir},
+                    {"name", name},
+                    {"prefixLength", prefixLen},
+                );
+                continue;
+            }
+            indexConfig.SetName(name);
+            indexConfig.SetType(NKikimrSchemeOp::EIndexTypeLocalBloomFilter);
+            indexConfig.SetState(NKikimrSchemeOp::EIndexStateReady);
+            indexConfig.MutableBloomFilterDescription()->SetFalsePositiveProbability(
+                prefix.HasFalsePositiveProbability()
+                    ? prefix.GetFalsePositiveProbability()
+                    : NTable::DefaultBloomFilterFpp);
+
+            YDB_LOG_INFO_CTX(ctx, "CollectLocalIndexMigrations: adding row bloom index",
+                {"table", workingDir},
+                {"name", name},
+            );
+            items.emplace_back(TLocalIndexMigrationItem{
+                .WorkingDir = workingDir,
+                .IndexConfig = std::move(indexConfig),
+                .IsColumnTable = false,
+            });
+        }
+    }
+
+    if (items.empty()) {
+        YDB_LOG_NOTICE_CTX(ctx, "LocalIndexMigrator: no indexes to migrate");
+        return;
+    }
+
+    YDB_LOG_NOTICE_CTX(ctx, "LocalIndexMigrator: starting migrator",
+        {"indexCount", items.size()},
+    );
+
+    LocalIndexMigratorId = ctx.RegisterWithSameMailbox(CreateLocalIndexMigrator(static_cast<TTabletId>(TabletID()), SelfId(), this, std::move(items)).Release());
+}
+
 void TSchemeShard::ActivateAfterInitialization(const TActorContext& ctx, TActivationOpts&& opts) {
     TPathId subDomainPathId = GetCurrentSubDomainPathId();
     TSubDomainInfo::TPtr domainPtr = ResolveDomainInfo(subDomainPathId);
@@ -195,6 +388,9 @@ void TSchemeShard::ActivateAfterInitialization(const TActorContext& ctx, TActiva
     Send(SysPartitionStatsCollector, evInit.Release());
 
     Execute(CreateTxInitPopulator(std::move(opts.DelayPublications)), ctx);
+
+    DatabaseSpaceSubscriptionsActive = true;
+    UpdateDatabaseSpaceSubscriptions();
 
     if (opts.TablesToClean) {
         Execute(CreateTxCleanTables(std::move(opts.TablesToClean)), ctx);
@@ -216,6 +412,8 @@ void TSchemeShard::ActivateAfterInitialization(const TActorContext& ctx, TActiva
     ResumeImports(opts.ImportsIds, ctx);
     ResumeCdcStreamScans(opts.CdcStreamScans, ctx);
     ResumeIncrementalBackups(opts.IncrementalBackupIds, ctx);
+    ResumeFullBackups(opts.FullBackupIds, ctx);
+    ResumeStreamingQueriesOperations(opts.StreamingQueriesOperations);
 
     ParentDomainLink.SendSync(ctx);
 
@@ -234,9 +432,24 @@ void TSchemeShard::ActivateAfterInitialization(const TActorContext& ctx, TActiva
 
     ctx.Send(TxAllocatorClient, MakeHolder<TEvTxAllocatorClient::TEvAllocate>(InitiateCachedTxIdsCount));
 
+    // Start local index migration if feature flag is enabled
+    // This ensures migration starts even if we don't receive a new TEvAllocateResult
+    YDB_LOG_INFO_CTX(ctx, "ActivateAfterInitialization: checking local index migration",
+        {"featureFlag", AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject()},
+        {"localIndexMigrationStarted", LocalIndexMigrationStarted},
+    );
+    if (AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject() && !LocalIndexMigrationStarted) {
+        LocalIndexMigrationStarted = true;
+        CollectLocalIndexMigrations(ctx);
+    }
+
+    StartIndexShadowDataRepair(ctx, std::move(opts.TablesWithShadowData));
+
     InitializeStatistics(ctx);
 
     SubscribeToTempTableOwners();
+
+    InitializeTablePartitionsFormatSweep();
 
     Become(&TThis::StateWork);
 }
@@ -256,6 +469,7 @@ void TSchemeShard::InitializeTabletMigrations() {
         bool createSVP = false;
         bool createSA = false;
         bool createBCT = false;
+        bool createWCC = false;
 
         if (subdomain->GetTenantSysViewProcessorID() == InvalidTabletId) {
             createSVP = true;
@@ -268,27 +482,37 @@ void TSchemeShard::InitializeTabletMigrations() {
             createSA = true;
         }
 
-        if (AppData()->FeatureFlags.GetEnableBackupService() && subdomain->GetTenantBackupControllerID() == InvalidTabletId) {
-            createBCT = true;
+        // NOTE: BackupController tablet is not created eagerly anymore.
+        // It is a placeholder with no real functionality, and its eager creation
+        // blocks tenant databases in PENDING state during initial configuration.
+
+        // Serverless databases share the resource database's dinodes, so the
+        // compile controller belongs to that database, not to them.
+        if (EnableWasmCompileController &&
+            !IsServerlessDomainGlobal(pathId, subdomain) &&
+            subdomain->GetTenantWasmCompileControllerID() == InvalidTabletId)
+        {
+            createWCC = true;
         }
 
-        if (!createSVP && !createSA && !createBCT) {
+        if (!createSVP && !createSA && !createBCT && !createWCC) {
             continue;
         }
 
         auto workingDir = path.Parent().PathString();
         auto dbName = path.LeafName();
-        TMigrationInfo migration{workingDir, dbName, createSVP, createSA, createBCT};
+        TMigrationInfo migration{workingDir, dbName, createSVP, createSA, createBCT, createWCC};
         migrations.push(std::move(migration));
 
-        LOG_INFO_S(TlsActivationContext->AsActorContext(), NKikimrServices::FLAT_TX_SCHEMESHARD,
-            "TabletMigrator - creating tablets"
-            << ", working dir: " << workingDir
-            << ", db name: " << dbName
-            << ", create SVP: " << createSVP
-            << ", create SA: " << createSA
-            << ", create BCT: " << createBCT
-            << ", at schemeshard: " << TabletID());
+        YDB_LOG_INFO("TabletMigrator - creating tablets",
+            {"workingDir", workingDir},
+            {"dbName", dbName},
+            {"createSVP", createSVP},
+            {"createSA", createSA},
+            {"createBCT", createBCT},
+            {"createWCC", createWCC},
+            {"schemeshard", TabletID()},
+        );
     }
 
     if (migrations.empty()) {
@@ -427,6 +651,10 @@ TTxId TSchemeShard::GetCachedTxId(const TActorContext &ctx) {
     return txId;
 }
 
+void TSchemeShard::ReturnTxIdToCache(const TTxId txId) {
+    CachedTxIds.push_back(txId);
+}
+
 EAttachChildResult TSchemeShard::AttachChild(TPathElement::TPtr child) {
     Y_ABORT_UNLESS(PathsById.contains(child->ParentPathId));
     TPathElement::TPtr parent = PathsById.at(child->ParentPathId);
@@ -434,13 +662,13 @@ EAttachChildResult TSchemeShard::AttachChild(TPathElement::TPtr child) {
     if (!parent->GetChildren().contains(child->Name)) {
         parent->AddChild(child->Name, child->PathId, true);
 
-        LOG_DEBUG_S(TlsActivationContext->AsActorContext(), NKikimrServices::FLAT_TX_SCHEMESHARD,
-                     "AttachChild: child attached as only one child to the parent"
-                         << ", parent id: " << parent->PathId
-                         << ", parent name: " << parent->Name
-                         << ", child name: " << child->Name
-                         << ", child id: " << child->PathId
-                         << ", at schemeshard: " << TabletID());
+        YDB_LOG_DEBUG("AttachChild: child attached as only one child to the parent",
+            {"parentId", parent->PathId},
+            {"parentName", parent->Name},
+            {"childId", child->PathId},
+            {"childName", child->Name},
+            {"schemeshard", TabletID()},
+        );
 
         return EAttachChildResult::AttachedAsOnlyOne;
     }
@@ -463,16 +691,17 @@ EAttachChildResult TSchemeShard::AttachChild(TPathElement::TPtr child) {
         parent->AddChild(child->Name, child->PathId, true);
     }
 
-    LOG_DEBUG_S(TlsActivationContext->AsActorContext(), NKikimrServices::FLAT_TX_SCHEMESHARD,
-                 "AttachChild: decision is: " << decision
-                     << ", parent id: " << parent->PathId
-                     << ", parent name: " << parent->Name
-                     << ", child name: " << child->Name
-                     << ", prev child id: " << prevChild->PathId
-                     << ", child id: " << child->PathId
-                     << ", prev order: " << prevChildOrder.ToString()
-                     << ", child order: " << childOrder.ToString()
-                     << ", at schemeshard: " << TabletID());
+    YDB_LOG_DEBUG("AttachChild",
+        {"decision", decision},
+        {"parentName", parent->Name},
+        {"parentId", parent->PathId},
+        {"childName", child->Name},
+        {"prevChildId", prevChild->PathId},
+        {"childId", child->PathId},
+        {"prevOrder", prevChildOrder.ToString()},
+        {"childOrder", childOrder.ToString()},
+        {"schemeshard", TabletID()},
+    );
 
     return decision;
 }
@@ -519,36 +748,39 @@ TMessageSeqNo TSchemeShard::NextRound() {
 }
 
 void TSchemeShard::Clear() {
+    HasOrphanPlaceholders = false;
+
+    // disarm ref handles: the whole state resets, PathsById clears first
+    for (auto& [opId, txState] : TxInFlight) {
+        txState.DisarmPathRefs();
+    }
+    // ParentRefHeld bits die with their path elements below; nothing to disarm.
+    for (auto& [pathId, ref] : OwnDbRefs) {
+        ref.DetachWithoutRelease();
+    }
+    OwnDbRefs.clear();
+    for (auto& [txId, pub] : Publications) {
+        for (auto& [key, ref] : pub.Paths) {
+            ref.DetachWithoutRelease();
+        }
+    }
+    for (auto& [txId, operation] : Operations) {
+        for (auto& [key, ref] : operation->Publications) {
+            ref.DetachWithoutRelease();
+        }
+    }
+
     PathsById.clear();
 
-    Tables.clear();
+    for (auto* selfRefMap : DbRefMaps) {
+        selfRefMap->clear();
+    }
+
     TTLEnabledTables.clear();
-
-    Indexes.clear();
-    CdcStreams.clear();
-    Sequences.clear();
-    Replications.clear();
-    BlobDepots.clear();
-
     TablesWithSnapshots.clear();
     SnapshotTables.clear();
     SnapshotsStepIds.clear();
-
     LockedPaths.clear();
-
-    Topics.clear();
-    RtmrVolumes.clear();
-    SolomonVolumes.clear();
-    SubDomains.clear();
-    BlockStoreVolumes.clear();
-    FileStoreInfos.clear();
-    KesusInfos.clear();
-    OlapStores.clear();
-    ExternalTables.clear();
-    ExternalDataSources.clear();
-    Views.clear();
-    SysViews.clear();
-    Secrets.clear();
 
     ColumnTables = { };
     BackgroundSessionsManager = std::make_shared<NKikimr::NOlap::NBackground::TSessionsManager>(
@@ -576,8 +808,15 @@ void TSchemeShard::Clear() {
         UpdateBorrowedCompactionQueueMetrics();
     }
 
-    if (ShredManager) {
-        ShredManager->Clear();
+    if (ForcedCompactionQueue) {
+        ForcedCompactionQueue->Clear();
+    }
+
+    if (RootShredManager) {
+        RootShredManager->Clear();
+    }
+    if (TenantShredManager) {
+        TenantShredManager->Clear();
     }
 
     ClearTempDirsState();
@@ -594,22 +833,44 @@ void TSchemeShard::Clear() {
     TabletCounters->Percentile()[COUNTER_SHARDS_WITH_ROW_DELETES].Clear();
 }
 
+void TSchemeShard::AcquireOwnDbRef(const TPathId& pathId, TRefLabel reason) {
+    const bool inserted = OwnDbRefs.emplace(pathId, TPathDbRef(this, pathId, reason)).second;
+    Y_VERIFY_S(inserted, "Duplicate self db ref, pathId: " << pathId << ", reason: " << reason.c_str());
+}
+
+void TSchemeShard::ReleaseOwnDbRef(const TPathId& pathId) {
+    OwnDbRefs.erase(pathId);
+}
+
 void TSchemeShard::IncrementPathDbRefCount(const TPathId& pathId, const TStringBuf& debug) {
+    if (IsBeingDestroyed) {
+        return;
+    }
     auto it = PathsById.find(pathId);
     Y_VERIFY_DEBUG_S(it != PathsById.end(), "pathId: " << pathId << " debug: " << debug);
     if (it != PathsById.end()) {
-        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::FLAT_TX_SCHEMESHARD, "IncrementPathDbRefCount reason " << debug << " for pathId " << pathId << " was " << it->second->DbRefCount);
+        YDB_LOG_DEBUG("IncrementPathDbRefCount",
+            {"pathId", pathId},
+            {"reason", debug},
+            {"prevRefCount", it->second->DbRefCount},
+        );
         size_t newRefCount = ++it->second->DbRefCount;
         Y_DEBUG_ABORT_UNLESS(newRefCount > 0);
     }
 }
 
 void TSchemeShard::DecrementPathDbRefCount(const TPathId& pathId, const TStringBuf& debug) {
+    if (IsBeingDestroyed) {
+        return;
+    }
     auto it = PathsById.find(pathId);
     Y_VERIFY_DEBUG_S(it != PathsById.end(), "pathId " << pathId << " " << debug);
     if (it != PathsById.end()) {
-        // FIXME: not all references are accounted right now
-        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::FLAT_TX_SCHEMESHARD, "DecrementPathDbRefCount reason " << debug << " for pathId " << pathId << " was " << it->second->DbRefCount);
+        YDB_LOG_DEBUG("DecrementPathDbRefCount",
+            {"pathId", pathId},
+            {"prevRefCount", it->second->DbRefCount},
+            {"reason", debug},
+        );
         Y_DEBUG_ABORT_UNLESS(it->second->DbRefCount > 0);
         if (it->second->DbRefCount > 0) {
             size_t newRefCount = --it->second->DbRefCount;
@@ -625,6 +886,58 @@ void TSchemeShard::DecrementPathDbRefCount(const TPathId& pathId, const TStringB
                 }
             }
         }
+    }
+}
+
+void TSchemeShard::DebugCheckDbRefIntegrity() const {
+    auto pathExists = [this](const TPathId& id) { return PathsById.contains(id); };
+    for (const auto* selfRefMap : DbRefMaps) {
+        selfRefMap->DebugCheckConsistency(pathExists);
+    }
+
+    // Reconcile each path's DbRefCount against its actual references (self-ref maps,
+    // parent/self refs, tx states, publications, shards). A mismatch means a bad rollback.
+    THashMap<TPathId, ui64> counted;
+    auto bumpId = [&](const TPathId& id) {
+        ++counted[id];
+    };
+    auto bump = [&](const TPathDbRef& ref) {
+        if (ref) {
+            bumpId(ref.GetPathId());
+        }
+    };
+    for (const auto* selfRefMap : DbRefMaps) {
+        selfRefMap->DebugForEachRef(bumpId);
+    }
+    for (const auto& [id, path] : PathsById) {
+        if (path->ParentRefHeld) {
+            bumpId(path->ParentPathId);
+        }
+    }
+    for (const auto& [id, ref] : OwnDbRefs) {
+        bump(ref);
+    }
+    for (const auto& [opId, txState] : TxInFlight) {
+        bump(txState.TargetPathRef);
+        bump(txState.SourcePathRef);
+    }
+    for (const auto& [txId, pub] : Publications) {
+        for (const auto& [key, ref] : pub.Paths) {
+            bump(ref);
+        }
+    }
+    for (const auto& [txId, operation] : Operations) {
+        for (const auto& [key, ref] : operation->Publications) {
+            bump(ref);
+        }
+    }
+    for (const auto& [shardIdx, shardInfo] : ShardInfos) {
+        ++counted[shardInfo.PathId];
+    }
+    for (const auto& [id, path] : PathsById) {
+        Y_VERIFY_DEBUG_S(path->DbRefCount == counted.Value(id, 0),
+            "DbRefCount mismatch for pathId " << id << ": stored " << path->DbRefCount
+                << " vs counted " << counted.Value(id, 0));
     }
 }
 
@@ -755,9 +1068,10 @@ void TSchemeShard::ClearDescribePathCaches(const TPathElement::TPtr node, bool f
     } else if (node->PathType == NKikimrSchemeOp::EPathType::EPathTypeTable) {
         Y_ABORT_UNLESS(Tables.contains(node->PathId));
         TTableInfo::TPtr tabletInfo = Tables.at(node->PathId);
-        tabletInfo->PreserializedTablePartitions.clear();
-        tabletInfo->PreserializedTablePartitionsNoKeys.clear();
-        tabletInfo->PreserializedTableSplitBoundaries.clear();
+        tabletInfo->PreserializedTablePartitionsChunks.clear();
+        tabletInfo->PreserializedTablePartitionsNoKeysChunks.clear();
+        tabletInfo->PreserializedTableSplitBoundariesChunks.clear();
+        tabletInfo->PreserializedTablePartitionStatsElems.clear();
     }
 }
 
@@ -833,18 +1147,11 @@ bool TSchemeShard::GetBindingsRooms(
 
     THashMap<ChannelsKey, ui32, decltype(keyHasher)> roomByChannels;
 
-    for (const auto& family : partitionConfig.GetColumnFamilies()) {
-        if (family.GetId() == 0) {
-            continue; // already handled
-        }
-        if (!family.HasStorageConfig()) {
-            continue; // will use the default room
-        }
-
+    auto bindRoom = [&](ui32 familyId, const NKikimrSchemeOp::TStorageConfig& storage) {
         TStorageRoom newRoom(rooms.size());
         if (!ApplyStorageConfig(
                 storagePools,
-                family.GetStorageConfig(),
+                storage,
                 channelsBinding,
                 reverseBinding,
                 newRoom,
@@ -856,15 +1163,15 @@ bool TSchemeShard::GetBindingsRooms(
         ui32 dataChannel = newRoom.GetChannel(NKikimrStorageSettings::TChannelPurpose::Data, primaryData);
         TSet<ui32> externalChannels = newRoom.GetExternalChannels(0);
         if (dataChannel == primaryData && externalChannels == primaryExternals) {
-            continue; // will use the default room
+            return true; // will use the default room
         }
 
         ChannelsKey cookie = { externalChannels, dataChannel };
 
         auto it = roomByChannels.find(cookie);
         if (it != roomByChannels.end()) {
-            familyRooms[family.GetId()] = it->second;
-            continue;
+            familyRooms[familyId] = it->second;
+            return true;
         }
 
         auto& room = rooms.emplace_back(rooms.size());
@@ -877,7 +1184,27 @@ bool TSchemeShard::GetBindingsRooms(
             }
         }
         roomByChannels[cookie] = room.GetId();
-        familyRooms[family.GetId()] = room.GetId();
+        familyRooms[familyId] = room.GetId();
+        return true;
+    };
+
+    for (const auto& family : partitionConfig.GetColumnFamilies()) {
+        if (family.GetId() != 0 && family.HasStorageConfig() &&
+            !bindRoom(family.GetId(), family.GetStorageConfig())) {
+            return false;
+        }
+    }
+    for (const auto& tier : partitionConfig.GetTiers()) {
+        const auto& family = tier.GetFamily();
+        if (family.HasStorageConfig() && !bindRoom(family.GetId(), family.GetStorageConfig())) {
+            return false;
+        }
+    }
+    // Channel 255 is reserved by the local DB cookie allocator.
+    if (channelsBinding.size() > TLogoBlobID::MaxChannel) {
+        errorMsg = TStringBuilder() << "Table storage requires " << channelsBinding.size()
+            << " channels, maximum is " << TLogoBlobID::MaxChannel;
+        return false;
     }
 
     return true;
@@ -885,13 +1212,13 @@ bool TSchemeShard::GetBindingsRooms(
 
 bool TSchemeShard::GetBindingsRoomsChanges(
         const TPathId domainId,
-        const TVector<TTableShardInfo>& partitions,
+        const TVector<TTableShardInfo*>& partitions,
         const NKikimrSchemeOp::TPartitionConfig& partitionConfig,
         TBindingsRoomsChanges& changes,
         TString& errStr)
 {
-    for (const auto& shard : partitions) {
-        const auto& shardInfo = ShardInfos.at(shard.ShardIdx);
+    for (const auto* shard : partitions) {
+        const auto& shardInfo = ShardInfos.at(shard->ShardIdx);
         if (!shardInfo.BindedChannels) {
             // Shard has no existing channel bindings, better leave untouched!
             continue;
@@ -1479,6 +1806,9 @@ bool TSchemeShard::CheckApplyIf(const NKikimrSchemeOp::TModifyScheme& scheme, TS
                         case NKikimrSchemeOp::EPathType::EPathTypeStreamingQuery:
                             actualVersion = pathVersion.GetStreamingQueryVersion();
                             break;
+                        case NKikimrSchemeOp::EPathType::EPathTypeTestShardSet:
+                            actualVersion = pathVersion.GetTestShardSetVersion();
+                            break;
                         default:
                             actualVersion = pathVersion.GetGeneralVersion();
                             break;
@@ -1598,14 +1928,14 @@ bool TSchemeShard::CheckLocks(const TPathId pathId, const TTxId lockTxId, TStrin
     return true;
 }
 
-bool TSchemeShard::CheckInFlightLimit(TTxState::ETxType txType, TString& errStr) const {
+bool TSchemeShard::CheckInFlightLimit(TTxState::ETxType txType, TString& errStr, ui64 count) const {
     auto it = InFlightLimits.find(txType);
     if (it == InFlightLimits.end()) {
         return true;
     }
 
-    if (it->second != 0 && TabletCounters->Simple()[TxTypeInFlightCounter(txType)].Get() >= it->second) {
-        errStr = TStringBuilder() << "the limit of operations with type " << TTxState::TypeName(txType)
+    if (it->second != 0 && TabletCounters->Simple()[TxTypeInFlightCounter(txType)].Get() + count > it->second) {
+        errStr = TStringBuilder() << "the limit of operations with tx type " << TTxState::TypeName(txType)
             << " has been exceeded"
             << ", limit: " << it->second;
         return false;
@@ -1622,13 +1952,14 @@ bool TSchemeShard::CheckInFlightLimit(NKikimrSchemeOp::EOperationType opType, TS
     return true;
 }
 
-bool TSchemeShard::CanCreateSnapshot(const TPathId& tablePathId, TTxId txId, NKikimrScheme::EStatus& status, TString& errStr) const {
+bool TSchemeShard::CanCreateSingleSnapshot(const TPathId& tablePathId, TTxId txId, NKikimrScheme::EStatus& status, TString& errStr) const {
     auto it = TablesWithSnapshots.find(tablePathId);
-    if (it == TablesWithSnapshots.end()) {
+    if (it == TablesWithSnapshots.end() || it->second.empty()) {
         return true;
     }
 
-    const auto& snapshotTxId = it->second;
+    const auto& snapshots = it->second;
+    TTxId snapshotTxId = snapshots.contains(txId) ? txId : *snapshots.begin();
     TStepId snapshotStepId;
 
     if (auto sit = SnapshotsStepIds.find(snapshotTxId); sit != SnapshotsStepIds.end()) {
@@ -1638,15 +1969,14 @@ bool TSchemeShard::CanCreateSnapshot(const TPathId& tablePathId, TTxId txId, NKi
     if (txId == snapshotTxId) {
         status = NKikimrScheme::StatusAlreadyExists;
         errStr = TStringBuilder()
-            << "Snapshot with the same txId already presents for table"
+            << "Snapshot with the same txId already present for table"
             << ", tableId:" << tablePathId
-            << ", txId: " << txId
-            << ", snapshotTxId: " << snapshotTxId
+            << ", snapshotTxId: " << txId
             << ", snapshotStepId: " << snapshotStepId;
     } else {
         status = NKikimrScheme::StatusSchemeError;
         errStr = TStringBuilder()
-            << "Snapshot with another txId already presents for table, only one snapshot is allowed for table for now"
+            << "Snapshot with another txId already present for table, only one snapshot is allowed for table for now"
             << ", tableId:" << tablePathId
             << ", txId: " << txId
             << ", snapshotTxId: " << snapshotTxId
@@ -1654,6 +1984,47 @@ bool TSchemeShard::CanCreateSnapshot(const TPathId& tablePathId, TTxId txId, NKi
     }
 
     return false;
+}
+
+bool TSchemeShard::HasTableSnapshot(const TPathId& tablePathId) const {
+    auto it = TablesWithSnapshots.find(tablePathId);
+    return it != TablesWithSnapshots.end() && !it->second.empty();
+}
+
+bool TSchemeShard::HasTableSnapshot(const TPathId& tablePathId, TTxId txId) const {
+    auto it = TablesWithSnapshots.find(tablePathId);
+    return it != TablesWithSnapshots.end() && it->second.find(txId) != it->second.end();
+}
+
+TTxId TSchemeShard::GetSingleTableSnapshot(const TPathId& tablePathId) const {
+    auto it = TablesWithSnapshots.find(tablePathId);
+    Y_ABORT_UNLESS(it != TablesWithSnapshots.end() && it->second.size() == 1,
+        "Table %s should have exactly 1 snapshot", tablePathId.ToString().data());
+    return *it->second.begin();
+}
+
+void TSchemeShard::AddTableSnapshot(const TPathId& tablePathId, TTxId txId) {
+    TablesWithSnapshots[tablePathId].insert(txId);
+    SnapshotTables[txId].insert(tablePathId);
+}
+
+void TSchemeShard::RemoveTableSnapshot(const TPathId& tablePathId, TTxId txId) {
+    if (auto it = TablesWithSnapshots.find(tablePathId); it != TablesWithSnapshots.end()) {
+        it->second.erase(txId);
+        if (it->second.empty()) {
+            TablesWithSnapshots.erase(it);
+        }
+    }
+
+    if (auto it = SnapshotTables.find(txId); it != SnapshotTables.end()) {
+        it->second.erase(tablePathId);
+        if (it->second.empty()) {
+            SnapshotTables.erase(it);
+            SnapshotsStepIds.erase(txId);
+        }
+    } else {
+        SnapshotsStepIds.erase(txId);
+    }
 }
 
 TShardIdx TSchemeShard::ReserveShardIdxs(ui64 count) {
@@ -1719,6 +2090,7 @@ TPathElement::EPathState TSchemeShard::CalcPathState(TTxState::ETxType txType, T
     case TTxState::TxMkDir:
     case TTxState::TxCreateTable:
     case TTxState::TxCopyTable:
+    case TTxState::TxReadOnlyCopyColumnTable:
     case TTxState::TxCreatePQGroup:
     case TTxState::TxCreateSubDomain:
     case TTxState::TxCreateExtSubDomain:
@@ -1728,6 +2100,7 @@ TPathElement::EPathState TSchemeShard::CalcPathState(TTxState::ETxType txType, T
     case TTxState::TxCreateSolomonVolume:
     case TTxState::TxCreateRtmrVolume:
     case TTxState::TxCreateTableIndex:
+    case TTxState::TxCreateLocalIndex:
     case TTxState::TxCreateOlapStore:
     case TTxState::TxCreateColumnTable:
     case TTxState::TxCreateCdcStream:
@@ -1746,6 +2119,7 @@ TPathElement::EPathState TSchemeShard::CalcPathState(TTxState::ETxType txType, T
     case TTxState::TxCreateLongIncrementalBackupOp:
     case TTxState::TxCreateSecret:
     case TTxState::TxCreateStreamingQuery:
+    case TTxState::TxCreateTestShardSet:
         return TPathElement::EPathState::EPathStateCreate;
     case TTxState::TxAlterPQGroup:
     case TTxState::TxAlterTable:
@@ -1757,10 +2131,13 @@ TPathElement::EPathState TSchemeShard::CalcPathState(TTxState::ETxType txType, T
     case TTxState::TxAlterExtSubDomainCreateHive:
     case TTxState::TxAlterUserAttributes:
     case TTxState::TxInitializeBuildIndex:
+    case TTxState::TxPrepareIndexValidation:
+    case TTxState::TxPrepareVectorIndex:
     case TTxState::TxFinalizeBuildIndex:
     case TTxState::TxCreateLock:
     case TTxState::TxDropLock:
     case TTxState::TxAlterTableIndex:
+    case TTxState::TxAlterLocalIndex:
     case TTxState::TxAlterSolomonVolume:
     case TTxState::TxDropTableIndexAtMainTable:
     case TTxState::TxAlterOlapStore:
@@ -1800,6 +2177,7 @@ TPathElement::EPathState TSchemeShard::CalcPathState(TTxState::ETxType txType, T
     case TTxState::TxDropKesus:
     case TTxState::TxDropSolomonVolume:
     case TTxState::TxDropTableIndex:
+    case TTxState::TxDropLocalIndex:
     case TTxState::TxDropOlapStore:
     case TTxState::TxDropColumnTable:
     case TTxState::TxDropCdcStream:
@@ -1818,6 +2196,7 @@ TPathElement::EPathState TSchemeShard::CalcPathState(TTxState::ETxType txType, T
     case TTxState::TxDropSysView:
     case TTxState::TxDropSecret:
     case TTxState::TxDropStreamingQuery:
+    case TTxState::TxDropTestShardSet:
         return TPathElement::EPathState::EPathStateDrop;
     case TTxState::TxBackup:
         return TPathElement::EPathState::EPathStateBackup;
@@ -1839,6 +2218,7 @@ TPathElement::EPathState TSchemeShard::CalcPathState(TTxState::ETxType txType, T
         Y_UNREACHABLE();
     case TTxState::TxMoveTable:
     case TTxState::TxMoveTableIndex:
+    case TTxState::TxMoveLocalIndex:
     case TTxState::TxMoveSequence:
     case TTxState::TxRotateCdcStream:
         return TPathElement::EPathState::EPathStateCreate;
@@ -1847,6 +2227,11 @@ TPathElement::EPathState TSchemeShard::CalcPathState(TTxState::ETxType txType, T
         return TPathElement::EPathState::EPathStateOutgoingIncrementalRestore;
     case TTxState::TxIncrementalRestoreFinalize:
         return TPathElement::EPathState::EPathStateAlter; // Finalization is an alter operation to normalize path states
+    case TTxState::TxCreateFullBackupOp:
+        // The control op must not flip the backup-collection path to
+        // EPathStateCreate; concurrent-backup exclusion is enforced via
+        // BCPathToFullBackup, not path-state.
+        return oldState;
     }
     return oldState;
 }
@@ -1964,9 +2349,15 @@ void TSchemeShard::PersistTableIndexAlterData(NIceDb::TNiceDb& db, const TPathId
 }
 
 void TSchemeShard::PersistTableIndexAlterVersion(NIceDb::TNiceDb& db, const TPathId& pathId, const TTableIndexInfo::TPtr indexInfo) {
-    db.Table<Schema::TableIndex>().Key(pathId.LocalPathId).Update(
-        NIceDb::TUpdate<Schema::TableIndex::AlterVersion>(indexInfo->AlterVersion)
-    );
+    if (IsLocalId(pathId)) {
+        db.Table<Schema::TableIndex>().Key(pathId.LocalPathId).Update(
+            NIceDb::TUpdate<Schema::TableIndex::AlterVersion>(indexInfo->AlterVersion)
+        );
+    } else {
+        db.Table<Schema::MigratedTableIndex>().Key(pathId.OwnerId, pathId.LocalPathId).Update(
+            NIceDb::TUpdate<Schema::MigratedTableIndex::AlterVersion>(indexInfo->AlterVersion)
+        );
+    }
 }
 
 void TSchemeShard::PersistCdcStream(NIceDb::TNiceDb& db, const TPathId& pathId) {
@@ -1991,7 +2382,12 @@ void TSchemeShard::PersistCdcStream(NIceDb::TNiceDb& db, const TPathId& pathId) 
         NIceDb::TUpdate<Schema::CdcStream::ResolvedTimestampsIntervalMs>(alterData->ResolvedTimestamps.MilliSeconds()),
         NIceDb::TUpdate<Schema::CdcStream::SchemaChanges>(alterData->SchemaChanges),
         NIceDb::TUpdate<Schema::CdcStream::AwsRegion>(alterData->AwsRegion),
-        NIceDb::TUpdate<Schema::CdcStream::State>(alterData->State)
+        NIceDb::TUpdate<Schema::CdcStream::State>(alterData->State),
+        NIceDb::TUpdate<Schema::CdcStream::UserSIDs>(alterData->UserSIDs),
+        NIceDb::TUpdate<Schema::CdcStream::TraceIds>(alterData->TraceIds),
+        NIceDb::TUpdate<Schema::CdcStream::Compression>(alterData->Compression),
+        NIceDb::TUpdate<Schema::CdcStream::CompressionLevel>(alterData->CompressionLevel),
+        NIceDb::TUpdate<Schema::CdcStream::PartitioningMode>(alterData->PartitioningMode)
     );
 
     db.Table<Schema::CdcStreamAlterData>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
@@ -2018,7 +2414,12 @@ void TSchemeShard::PersistCdcStreamAlterData(NIceDb::TNiceDb& db, const TPathId&
         NIceDb::TUpdate<Schema::CdcStreamAlterData::ResolvedTimestampsIntervalMs>(alterData->ResolvedTimestamps.MilliSeconds()),
         NIceDb::TUpdate<Schema::CdcStreamAlterData::SchemaChanges>(alterData->SchemaChanges),
         NIceDb::TUpdate<Schema::CdcStreamAlterData::AwsRegion>(alterData->AwsRegion),
-        NIceDb::TUpdate<Schema::CdcStreamAlterData::State>(alterData->State)
+        NIceDb::TUpdate<Schema::CdcStreamAlterData::State>(alterData->State),
+        NIceDb::TUpdate<Schema::CdcStreamAlterData::UserSIDs>(alterData->UserSIDs),
+        NIceDb::TUpdate<Schema::CdcStreamAlterData::TraceIds>(alterData->TraceIds),
+        NIceDb::TUpdate<Schema::CdcStreamAlterData::Compression>(alterData->Compression),
+        NIceDb::TUpdate<Schema::CdcStreamAlterData::CompressionLevel>(alterData->CompressionLevel),
+        NIceDb::TUpdate<Schema::CdcStreamAlterData::PartitioningMode>(alterData->PartitioningMode)
     );
 }
 
@@ -2042,7 +2443,6 @@ void TSchemeShard::PersistRemoveCdcStream(NIceDb::TNiceDb &db, const TPathId& pa
     }
 
     CdcStreams.erase(pathId);
-    DecrementPathDbRefCount(pathId);
 }
 
 void TSchemeShard::PersistAlterUserAttributes(NIceDb::TNiceDb& db, TPathId pathId) {
@@ -2129,6 +2529,19 @@ void TSchemeShard::PersistUserAttributes(NIceDb::TNiceDb& db, TPathId pathId,
     }
 }
 
+void TSchemeShard::PersistRemoveUserAttributesAlter(NIceDb::TNiceDb& db, TPathElement::TPtr pathElement) {
+    if (pathElement->UserAttrs->AlterData) {
+        const TPathId& pathId = pathElement->PathId;
+        for (const auto& name : pathElement->UserAttrs->AlterData->Attrs | std::views::keys) {
+            if (IsLocalId(pathId)) {
+                db.Table<Schema::UserAttributesAlterData>().Key(pathId.LocalPathId, name).Delete();
+            } else {
+                db.Table<Schema::MigratedUserAttributesAlterData>().Key(pathId.OwnerId, pathId.LocalPathId, name).Delete();
+            }
+        }
+        pathElement->UserAttrs->AlterData.Reset();
+    }
+}
 
 void TSchemeShard::PersistLastTxId(NIceDb::TNiceDb& db, const TPathElement::TPtr path) {
     if (path->PathId.OwnerId == TabletID()) {
@@ -2195,6 +2608,12 @@ void TSchemeShard::PersistRemovePath(NIceDb::TNiceDb& db, const TPathElement::TP
         }
     }
 
+    // Defensively clean up any pending UserAttributesAlterData rows that may have been left
+    // orphaned if the path was dropped while AlterUserAttributes was still in progress.
+    // Normally DropNode() takes care of this, but PersistRemovePath is the final removal
+    // point and must guarantee no dangling rows survive path deletion.
+    PersistRemoveUserAttributesAlter(db, path);
+
     if (IsLocalId(path->PathId)) {
         db.Table<Schema::Paths>().Key(path->PathId.LocalPathId).Delete();
     } else {
@@ -2206,9 +2625,18 @@ void TSchemeShard::PersistRemovePath(NIceDb::TNiceDb& db, const TPathElement::TP
     Y_DEBUG_ABORT_UNLESS(itParent != PathsById.end());
     if (itParent != PathsById.end()) {
         itParent->second->RemoveChild(path->Name, path->PathId);
-        Y_ABORT_UNLESS(itParent->second->AllChildrenCount > 0);
-        --itParent->second->AllChildrenCount;
-        DecrementPathDbRefCount(path->ParentPathId, "remove path");
+        // placeholders are never attached to their parent and never counted
+        if (!path->IsOrphanPlaceholder) {
+            Y_ABORT_UNLESS(itParent->second->AllChildrenCount > 0);
+            --itParent->second->AllChildrenCount;
+        }
+    }
+
+    // Release the parent ref last: the subdomain-cleanup trigger checks DbRefCount
+    // and AllChildrenCount together, so the child's AllChildrenCount decrement must land first.
+    if (path->ParentRefHeld) {
+        DecrementPathDbRefCount(path->ParentPathId, "child path row");
+        path->ParentRefHeld = false;
     }
 }
 
@@ -2244,7 +2672,8 @@ void PersistSchemeLimitsImpl(NIceDb::TNiceDb& db, const TPathId& pathId, const T
         NIceDb::TUpdate<typename PersistentTable::TableCdcStreamsLimit>(limits.MaxTableCdcStreams),
         NIceDb::TUpdate<typename PersistentTable::ExportsLimit>(limits.MaxExports),
         NIceDb::TUpdate<typename PersistentTable::ImportsLimit>(limits.MaxImports),
-        NIceDb::TUpdate<typename PersistentTable::ColumnTableColumnsLimit>(limits.MaxColumnTableColumns)
+        NIceDb::TUpdate<typename PersistentTable::ColumnTableColumnsLimit>(limits.MaxColumnTableColumns),
+        NIceDb::TUpdate<typename PersistentTable::TiersLimit>(limits.MaxTiers)
     );
 }
 
@@ -2318,6 +2747,7 @@ void TSchemeShard::PersistSubDomainAlter(NIceDb::TNiceDb& db, const TPathId& pat
     }
     PersistSubDomainAuditSettingsAlter(db, pathId, subDomain);
     PersistSubDomainServerlessComputeResourcesModeAlter(db, pathId, subDomain);
+    PersistSubDomainTablesMetricsLevelAlter(db, pathId, subDomain);
 
     for (auto shardIdx: subDomain.GetPrivateShards()) {
         db.Table<Schema::SubDomainShardsAlterData>().Key(pathId.LocalPathId, shardIdx.GetLocalId()).Update();
@@ -2388,6 +2818,7 @@ void TSchemeShard::PersistSubDomain(NIceDb::TNiceDb& db, const TPathId& pathId, 
 
     PersistSubDomainAuditSettings(db, pathId, subDomain);
     PersistSubDomainServerlessComputeResourcesMode(db, pathId, subDomain);
+    PersistSubDomainTablesMetricsLevel(db, pathId, subDomain);
 
     db.Table<Schema::SubDomainsAlterData>().Key(pathId.LocalPathId).Delete();
 
@@ -2432,7 +2863,9 @@ void TSchemeShard::PersistSubDomainState(NIceDb::TNiceDb& db, const TPathId& pat
 
     db.Table<Schema::SubDomains>().Key(pathId.LocalPathId).Update(
             NIceDb::TUpdate<Schema::SubDomains::StateVersion>(subDomain.GetDomainStateVersion()),
-            NIceDb::TUpdate<Schema::SubDomains::DiskQuotaExceeded>(subDomain.GetDiskQuotaExceeded()));
+            NIceDb::TUpdate<Schema::SubDomains::DiskQuotaExceeded>(subDomain.GetDiskQuotaExceeded()),
+            NIceDb::TUpdate<Schema::SubDomains::SmallBlobsQuotaExceeded>(subDomain.GetSmallBlobsQuotaExceeded()),
+            NIceDb::TUpdate<Schema::SubDomains::StorageSpaceExhausted>(subDomain.GetStorageSpaceExhausted()));
 }
 
 void TSchemeShard::PersistSubDomainSchemeQuotas(NIceDb::TNiceDb& db, const TPathId& pathId, const TSubDomainInfo& subDomain) {
@@ -2463,6 +2896,14 @@ void TSchemeShard::PersistSubDomainSchemeQuotas(NIceDb::TNiceDb& db, const TPath
 void TSchemeShard::PersistRemoveSubDomain(NIceDb::TNiceDb& db, const TPathId& pathId) {
     Y_ABORT_UNLESS(IsLocalId(pathId));
 
+    db.Table<Schema::DatabaseFreezes>().Key(pathId.LocalPathId).Delete();
+    DatabaseFreezeStates.erase(pathId);
+    DatabaseFreezeProgress.erase(pathId);
+    if (const auto worker = DatabaseFreezeWorkers.find(pathId); worker != DatabaseFreezeWorkers.end()) {
+        Send(worker->second, new TEvents::TEvPoisonPill);
+        DatabaseFreezeWorkers.erase(worker);
+    }
+
     auto it = SubDomains.find(pathId);
     if (it != SubDomains.end()) {
         TSubDomainInfo::TPtr subDomain = it->second;
@@ -2484,13 +2925,16 @@ void TSchemeShard::PersistRemoveSubDomain(NIceDb::TNiceDb& db, const TPathId& pa
             db.Table<Schema::StoragePools>().Key(pathId.LocalPathId, pool.GetName(), pool.GetKind()).Delete();
         }
 
-        if (ShredManager->Remove(pathId)) {
+        if (RootShredManager && RootShredManager->Remove(pathId)) {
+            db.Table<Schema::ShredGenerations>().Key(RootShredManager->GetGeneration()).Update<Schema::ShredGenerations::Status>(RootShredManager->GetStatus());
             db.Table<Schema::WaitingShredTenants>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
         }
 
+        subDomain->ApplyStorageSpaceExhausted(false, this); // keep the counter right, as nothing will clear it now
+
         db.Table<Schema::SubDomains>().Key(pathId.LocalPathId).Delete();
-        SubDomains.erase(it);
-        DecrementPathDbRefCount(pathId);
+        SubDomains.erase(pathId);
+        UpdateDatabaseSpaceSubscriptions();
     }
 }
 
@@ -2533,6 +2977,22 @@ void TSchemeShard::PersistSubDomainServerlessComputeResourcesModeAlter(NIceDb::T
                                                                        const TSubDomainInfo& subDomain) {
     const auto& serverlessComputeResourcesMode = subDomain.GetServerlessComputeResourcesMode();
     PersistSubDomainServerlessComputeResourcesModeImpl<Schema::SubDomainsAlterData>(db, pathId, serverlessComputeResourcesMode);
+}
+
+template <class Table>
+void PersistSubDomainTablesMetricsLevelImpl(NIceDb::TNiceDb& db, const TPathId& pathId, ETablesMetricsLevel value) {
+    using Field = typename Table::TablesMetricsLevel;
+    db.Table<Table>().Key(pathId.LocalPathId).Update(NIceDb::TUpdate<Field>(value));
+}
+
+void TSchemeShard::PersistSubDomainTablesMetricsLevel(NIceDb::TNiceDb& db, const TPathId& pathId,
+                                                      const TSubDomainInfo& subDomain) {
+    PersistSubDomainTablesMetricsLevelImpl<Schema::SubDomains>(db, pathId, subDomain.GetTablesMetricsLevel());
+}
+
+void TSchemeShard::PersistSubDomainTablesMetricsLevelAlter(NIceDb::TNiceDb& db, const TPathId& pathId,
+                                                           const TSubDomainInfo& subDomain) {
+    PersistSubDomainTablesMetricsLevelImpl<Schema::SubDomainsAlterData>(db, pathId, subDomain.GetTablesMetricsLevel());
 }
 
 void TSchemeShard::PersistACL(NIceDb::TNiceDb& db, const TPathElement::TPtr path) {
@@ -2615,7 +3075,13 @@ void TSchemeShard::PersistTxState(NIceDb::TNiceDb& db, const TOperationId opId) 
     Y_ABORT_UNLESS(txState.TxType != TTxState::TxInvalid);
     Y_ABORT_UNLESS(txState.State != TTxState::Invalid);
     TString extraData;
-    if (txState.TxType == TTxState::TxSplitTablePartition || txState.TxType == TTxState::TxMergeTablePartition) {
+    if (txState.TxType == TTxState::TxDropReplication || txState.TxType == TTxState::TxDropReplicationCascade) {
+        if (txState.ReplicationSourceCleanup != NKikimrReplication::SOURCE_CLEANUP_POLICY_DROP) {
+            NKikimrSchemeOp::TDrop drop;
+            drop.SetReplicationSourceCleanup(txState.ReplicationSourceCleanup);
+            Y_ABORT_UNLESS(drop.SerializeToString(&extraData));
+        }
+    } else if (txState.TxType == TTxState::TxSplitTablePartition || txState.TxType == TTxState::TxMergeTablePartition) {
         Y_ABORT_UNLESS(txState.SplitDescription, "Split Tx must have non-empty split description");
         bool serializeRes = txState.SplitDescription->SerializeToString(&extraData);
         Y_ABORT_UNLESS(serializeRes);
@@ -2633,7 +3099,7 @@ void TSchemeShard::PersistTxState(NIceDb::TNiceDb& db, const TOperationId opId) 
 
         TTableInfo::TPtr tableInfo = Tables.at(pathId);
         extraData = tableInfo->SerializeAlterExtraData();
-    } else if (txState.TxType == TTxState::TxCopyTable) {
+    } else if (txState.TxType == TTxState::TxCopyTable || txState.TxType == TTxState::TxReadOnlyCopyColumnTable) {
         NKikimrSchemeOp::TGenericTxInFlyExtraData proto;
         txState.CdcPathId.ToProto(proto.MutableTxCopyTableExtraData()->MutableCdcPathId());
         if (txState.TargetPathTargetState) {
@@ -2677,7 +3143,8 @@ void TSchemeShard::PersistTxState(NIceDb::TNiceDb& db, const TOperationId opId) 
                 NIceDb::TUpdate<Schema::TxInFlightV2::SourceLocalPathId>(txState.SourcePathId.LocalPathId),
                 NIceDb::TUpdate<Schema::TxInFlightV2::SourceOwnerId>(txState.SourcePathId.OwnerId),
                 NIceDb::TUpdate<Schema::TxInFlightV2::NeedUpdateObject>(txState.NeedUpdateObject),
-                NIceDb::TUpdate<Schema::TxInFlightV2::NeedSyncHive>(txState.NeedSyncHive)
+                NIceDb::TUpdate<Schema::TxInFlightV2::NeedSyncHive>(txState.NeedSyncHive),
+                NIceDb::TUpdate<Schema::TxInFlightV2::LoadSplitLineage>(txState.LoadSplitLineage)
                 );
 
     for (const auto& shardOp : txState.Shards) {
@@ -2699,8 +3166,11 @@ void TSchemeShard::ChangeTxState(NIceDb::TNiceDb& db, const TOperationId opId, T
 
     const auto& ctx = TActivationContext::AsActorContext();
 
-    LOG_INFO_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "Change state for txid " << opId << " "
-                 << NKikimr::NSchemeShard::TxStateName(TxInFlight[opId].State) << " -> " << NKikimr::NSchemeShard::TxStateName(newState));
+    YDB_LOG_INFO_CTX(ctx, "Change state for txid",
+        {"txId", opId},
+        {"from", NKikimr::NSchemeShard::TxStateName(TxInFlight[opId].State)},
+        {"to", NKikimr::NSchemeShard::TxStateName(newState)},
+    );
 
     FindTx(opId)->State = newState;
     db.Table<Schema::TxInFlightV2>().Key(opId.GetTxId(), opId.GetSubTxId()).Update(
@@ -2749,15 +3219,33 @@ void TSchemeShard::PersistChannelsBinding(NIceDb::TNiceDb& db, const TShardIdx s
     }
 }
 
-void TSchemeShard::PersistTablePartitioning(NIceDb::TNiceDb& db, const TPathId pathId, const TTableInfo::TPtr tableInfo) {
-    for (ui64 pi = 0; pi < tableInfo->GetPartitions().size(); ++pi) {
-        const auto& partition = tableInfo->GetPartitions()[pi];
-        if (IsLocalId(pathId) && IsLocalId(partition.ShardIdx)) {
+void TSchemeShard::PersistTablePartitioningVersion(NIceDb::TNiceDb& db, const TPathId pathId, const TTableInfo::TPtr tableInfo) {
+    if (IsLocalId(pathId)) {
+        db.Table<Schema::Tables>().Key(pathId.LocalPathId).Update(
+            NIceDb::TUpdate<Schema::Tables::PartitioningVersion>(++tableInfo->PartitioningVersion));
+    } else {
+        db.Table<Schema::MigratedTables>().Key(pathId.OwnerId, pathId.LocalPathId).Update(
+            NIceDb::TUpdate<Schema::MigratedTables::PartitioningVersion>(++tableInfo->PartitioningVersion));
+    }
+}
+
+void TSchemeShard::PersistTablePartitioning(NIceDb::TNiceDb& db, const TPathId pathId, const TTableInfo::TPtr tableInfo, ui64 startIdx) {
+    for (ui64 pi = startIdx; pi < tableInfo->GetPartitions().size(); ++pi) {
+        const auto* partition = tableInfo->GetPartitions()[pi];
+        if (tableInfo->PartitionsInShardIdxFormat) {
+            db.Table<Schema::TablePartitionsByShardIdx>()
+                .Key(pathId.OwnerId, pathId.LocalPathId,
+                     partition->ShardIdx.GetOwnerId(), partition->ShardIdx.GetLocalId())
+                .Update(
+                    NIceDb::TUpdate<Schema::TablePartitionsByShardIdx::RangeEnd>(partition->EndOfRange),
+                    NIceDb::TUpdate<Schema::TablePartitionsByShardIdx::LastCondErase>(partition->LastCondErase.GetValue()),
+                    NIceDb::TUpdate<Schema::TablePartitionsByShardIdx::NextCondErase>(partition->NextCondErase.GetValue()));
+        } else if (IsLocalId(pathId) && IsLocalId(partition->ShardIdx)) {
             db.Table<Schema::TablePartitions>().Key(pathId.LocalPathId, pi).Update(
-                NIceDb::TUpdate<Schema::TablePartitions::RangeEnd>(partition.EndOfRange),
-                NIceDb::TUpdate<Schema::TablePartitions::DatashardIdx>(partition.ShardIdx.GetLocalId()),
-                NIceDb::TUpdate<Schema::TablePartitions::LastCondErase>(partition.LastCondErase.GetValue()),
-                NIceDb::TUpdate<Schema::TablePartitions::NextCondErase>(partition.NextCondErase.GetValue()));
+                NIceDb::TUpdate<Schema::TablePartitions::RangeEnd>(partition->EndOfRange),
+                NIceDb::TUpdate<Schema::TablePartitions::DatashardIdx>(partition->ShardIdx.GetLocalId()),
+                NIceDb::TUpdate<Schema::TablePartitions::LastCondErase>(partition->LastCondErase.GetValue()),
+                NIceDb::TUpdate<Schema::TablePartitions::NextCondErase>(partition->NextCondErase.GetValue()));
         } else {
             if (IsLocalId(pathId)) {
                 // Incompatible change 1:
@@ -2767,11 +3255,11 @@ void TSchemeShard::PersistTablePartitioning(NIceDb::TNiceDb& db, const TPathId p
                 BumpIncompatibleChanges(db, 1);
             }
             db.Table<Schema::MigratedTablePartitions>().Key(pathId.OwnerId, pathId.LocalPathId, pi).Update(
-                NIceDb::TUpdate<Schema::MigratedTablePartitions::RangeEnd>(partition.EndOfRange),
-                NIceDb::TUpdate<Schema::MigratedTablePartitions::OwnerShardIdx>(partition.ShardIdx.GetOwnerId()),
-                NIceDb::TUpdate<Schema::MigratedTablePartitions::LocalShardIdx>(partition.ShardIdx.GetLocalId()),
-                NIceDb::TUpdate<Schema::MigratedTablePartitions::LastCondErase>(partition.LastCondErase.GetValue()),
-                NIceDb::TUpdate<Schema::MigratedTablePartitions::NextCondErase>(partition.NextCondErase.GetValue()));
+                NIceDb::TUpdate<Schema::MigratedTablePartitions::RangeEnd>(partition->EndOfRange),
+                NIceDb::TUpdate<Schema::MigratedTablePartitions::OwnerShardIdx>(partition->ShardIdx.GetOwnerId()),
+                NIceDb::TUpdate<Schema::MigratedTablePartitions::LocalShardIdx>(partition->ShardIdx.GetLocalId()),
+                NIceDb::TUpdate<Schema::MigratedTablePartitions::LastCondErase>(partition->LastCondErase.GetValue()),
+                NIceDb::TUpdate<Schema::MigratedTablePartitions::NextCondErase>(partition->NextCondErase.GetValue()));
         }
     }
     if (IsLocalId(pathId)) {
@@ -2783,98 +3271,246 @@ void TSchemeShard::PersistTablePartitioning(NIceDb::TNiceDb& db, const TPathId p
     }
 }
 
-void TSchemeShard::PersistTablePartitioningDeletion(NIceDb::TNiceDb& db, const TPathId pathId, const TTableInfo::TPtr tableInfo) {
+void TSchemeShard::PersistTablePartitioningDeletion(NIceDb::TNiceDb& db, const TPathId pathId, const TTableInfo::TPtr tableInfo, ui64 startIdx) {
     const auto& partitions = tableInfo->GetPartitions();
-    for (ui64 pi = 0; pi < partitions.size(); ++pi) {
-        if (IsLocalId(pathId)) {
-            db.Table<Schema::TablePartitions>().Key(pathId.LocalPathId, pi).Delete();
+    for (ui64 pi = startIdx; pi < partitions.size(); ++pi) {
+        if (tableInfo->PartitionsInShardIdxFormat) {
+            const auto& partition = partitions[pi];
+            db.Table<Schema::TablePartitionsByShardIdx>()
+                .Key(pathId.OwnerId, pathId.LocalPathId,
+                     partition->ShardIdx.GetOwnerId(), partition->ShardIdx.GetLocalId())
+                .Delete();
+            db.Table<Schema::TablePartitionStatsByShardIdx>()
+                .Key(pathId.OwnerId, pathId.LocalPathId,
+                     partition->ShardIdx.GetOwnerId(), partition->ShardIdx.GetLocalId())
+                .Delete();
+        } else {
+            if (IsLocalId(pathId)) {
+                db.Table<Schema::TablePartitions>().Key(pathId.LocalPathId, pi).Delete();
+            }
+            db.Table<Schema::MigratedTablePartitions>().Key(pathId.OwnerId, pathId.LocalPathId, pi).Delete();
         }
-        db.Table<Schema::MigratedTablePartitions>().Key(pathId.OwnerId, pathId.LocalPathId, pi).Delete();
         db.Table<Schema::TablePartitionStats>().Key(pathId.OwnerId, pathId.LocalPathId, pi).Delete();
     }
 }
 
-void TSchemeShard::PersistTablePartitionCondErase(NIceDb::TNiceDb& db, const TPathId& pathId, ui64 id, const TTableInfo::TPtr tableInfo) {
-    const auto& partition = tableInfo->GetPartitions()[id];
-
-    if (IsLocalId(pathId) && IsLocalId(partition.ShardIdx)) {
+void TSchemeShard::PersistTablePartitionCondErase(NIceDb::TNiceDb& db, const TPathId& pathId, const TTableShardInfo* partition, const TTableInfo::TPtr tableInfo) {
+    const ui64 id = partition->Position;
+    if (tableInfo->PartitionsInShardIdxFormat) {
+        db.Table<Schema::TablePartitionsByShardIdx>()
+            .Key(pathId.OwnerId, pathId.LocalPathId,
+                 partition->ShardIdx.GetOwnerId(), partition->ShardIdx.GetLocalId())
+            .Update(
+                NIceDb::TUpdate<Schema::TablePartitionsByShardIdx::LastCondErase>(partition->LastCondErase.GetValue()),
+                NIceDb::TUpdate<Schema::TablePartitionsByShardIdx::NextCondErase>(partition->NextCondErase.GetValue()));
+    } else if (IsLocalId(pathId) && IsLocalId(partition->ShardIdx)) {
         db.Table<Schema::TablePartitions>().Key(pathId.LocalPathId, id).Update(
-            NIceDb::TUpdate<Schema::TablePartitions::LastCondErase>(partition.LastCondErase.GetValue()),
-            NIceDb::TUpdate<Schema::TablePartitions::NextCondErase>(partition.NextCondErase.GetValue()));
+            NIceDb::TUpdate<Schema::TablePartitions::LastCondErase>(partition->LastCondErase.GetValue()),
+            NIceDb::TUpdate<Schema::TablePartitions::NextCondErase>(partition->NextCondErase.GetValue()));
     } else {
         if (IsLocalId(pathId)) {
             // Incompatible change 1 (see above)
             BumpIncompatibleChanges(db, 1);
         }
         db.Table<Schema::MigratedTablePartitions>().Key(pathId.OwnerId, pathId.LocalPathId, id).Update(
-            NIceDb::TUpdate<Schema::MigratedTablePartitions::LastCondErase>(partition.LastCondErase.GetValue()),
-            NIceDb::TUpdate<Schema::MigratedTablePartitions::NextCondErase>(partition.NextCondErase.GetValue()));
+            NIceDb::TUpdate<Schema::MigratedTablePartitions::LastCondErase>(partition->LastCondErase.GetValue()),
+            NIceDb::TUpdate<Schema::MigratedTablePartitions::NextCondErase>(partition->NextCondErase.GetValue()));
     }
 }
 
-void TSchemeShard::PersistTablePartitionStats(NIceDb::TNiceDb& db, const TPathId& tableId, ui64 partitionId, const TPartitionStats& stats) {
-    if (!AppData()->FeatureFlags.GetEnablePersistentPartitionStats()) {
-        return;
+void TSchemeShard::PersistTablePartitioningByShardIdxDelete(NIceDb::TNiceDb& db, const TPathId pathId, const TTableInfo::TPtr tableInfo, const TVector<TShardIdx>& srcShardIdxs) {
+    for (const TShardIdx& idx : srcShardIdxs) {
+        db.Table<Schema::TablePartitionsByShardIdx>()
+            .Key(pathId.OwnerId, pathId.LocalPathId, idx.GetOwnerId(), idx.GetLocalId())
+            .Delete();
+        db.Table<Schema::TablePartitionStatsByShardIdx>()
+            .Key(pathId.OwnerId, pathId.LocalPathId, idx.GetOwnerId(), idx.GetLocalId())
+            .Delete();
+    }
+    // TablePartitionStats is position-keyed: use Position for O(k) lookup.
+    for (const TShardIdx& idx : srcShardIdxs) {
+        const auto* p = tableInfo->GetPartitionStore().FindPtr(idx);
+        Y_ABORT_UNLESS(p);
+        db.Table<Schema::TablePartitionStats>()
+            .Key(pathId.OwnerId, pathId.LocalPathId, p->Position)
+            .Delete();
+    }
+}
+
+void TSchemeShard::PersistTablePartitioningByShardIdxInsert(NIceDb::TNiceDb& db, const TPathId pathId, const TTableInfo::TPtr tableInfo, ui64 srcFirstIdx, ui64 kAdded) {
+    const auto& partitions = tableInfo->GetPartitions();
+    for (ui64 i = srcFirstIdx; i < srcFirstIdx + kAdded; ++i) {
+        const auto* p = partitions[i];
+        db.Table<Schema::TablePartitionsByShardIdx>()
+            .Key(pathId.OwnerId, pathId.LocalPathId, p->ShardIdx.GetOwnerId(), p->ShardIdx.GetLocalId())
+            .Update(
+                NIceDb::TUpdate<Schema::TablePartitionsByShardIdx::RangeEnd>(p->EndOfRange),
+                NIceDb::TUpdate<Schema::TablePartitionsByShardIdx::LastCondErase>(p->LastCondErase.GetValue()),
+                NIceDb::TUpdate<Schema::TablePartitionsByShardIdx::NextCondErase>(p->NextCondErase.GetValue()));
+        PersistTablePartitionStats(db, pathId, p->ShardIdx, tableInfo);
+    }
+}
+
+void TSchemeShard::PersistTablePartitioningInFormat(NIceDb::TNiceDb& db, const TPathId pathId, const TTableInfo::TPtr tableInfo, bool shardIdxFormat) {
+    Y_ABORT_UNLESS(tableInfo->PartitionsInShardIdxFormat != shardIdxFormat,
+        "PersistTablePartitioningInFormat called when format already matches target"
+    );
+
+    const auto& partitions = tableInfo->GetPartitions();
+    for (ui64 pi = 0; pi < partitions.size(); ++pi) {
+        const auto* p = partitions[pi];
+
+        if (shardIdxFormat) {
+            // position -> shardidx
+            db.Table<Schema::TablePartitionsByShardIdx>()
+                .Key(pathId.OwnerId, pathId.LocalPathId, p->ShardIdx.GetOwnerId(), p->ShardIdx.GetLocalId())
+                .Update(
+                    NIceDb::TUpdate<Schema::TablePartitionsByShardIdx::RangeEnd>(p->EndOfRange),
+                    NIceDb::TUpdate<Schema::TablePartitionsByShardIdx::LastCondErase>(p->LastCondErase.GetValue()),
+                    NIceDb::TUpdate<Schema::TablePartitionsByShardIdx::NextCondErase>(p->NextCondErase.GetValue())
+                );
+            if (IsLocalId(pathId)) {
+                db.Table<Schema::TablePartitions>().Key(pathId.LocalPathId, pi).Delete();
+            }
+            db.Table<Schema::MigratedTablePartitions>().Key(pathId.OwnerId, pathId.LocalPathId, pi).Delete();
+            db.Table<Schema::TablePartitionStats>().Key(pathId.OwnerId, pathId.LocalPathId, pi).Delete();
+        } else {
+            // shardidx -> position
+            if (IsLocalId(pathId) && IsLocalId(p->ShardIdx)) {
+                db.Table<Schema::TablePartitions>().Key(pathId.LocalPathId, pi).Update(
+                    NIceDb::TUpdate<Schema::TablePartitions::RangeEnd>(p->EndOfRange),
+                    NIceDb::TUpdate<Schema::TablePartitions::DatashardIdx>(p->ShardIdx.GetLocalId()),
+                    NIceDb::TUpdate<Schema::TablePartitions::LastCondErase>(p->LastCondErase.GetValue()),
+                    NIceDb::TUpdate<Schema::TablePartitions::NextCondErase>(p->NextCondErase.GetValue())
+                );
+            } else {
+                if (IsLocalId(pathId)) {
+                    BumpIncompatibleChanges(db, 1);
+                }
+                db.Table<Schema::MigratedTablePartitions>().Key(pathId.OwnerId, pathId.LocalPathId, pi).Update(
+                    NIceDb::TUpdate<Schema::MigratedTablePartitions::RangeEnd>(p->EndOfRange),
+                    NIceDb::TUpdate<Schema::MigratedTablePartitions::OwnerShardIdx>(p->ShardIdx.GetOwnerId()),
+                    NIceDb::TUpdate<Schema::MigratedTablePartitions::LocalShardIdx>(p->ShardIdx.GetLocalId()),
+                    NIceDb::TUpdate<Schema::MigratedTablePartitions::LastCondErase>(p->LastCondErase.GetValue()),
+                    NIceDb::TUpdate<Schema::MigratedTablePartitions::NextCondErase>(p->NextCondErase.GetValue())
+                );
+            }
+            db.Table<Schema::TablePartitionsByShardIdx>()
+                .Key(pathId.OwnerId, pathId.LocalPathId, p->ShardIdx.GetOwnerId(), p->ShardIdx.GetLocalId())
+                .Delete();
+            db.Table<Schema::TablePartitionStatsByShardIdx>()
+                .Key(pathId.OwnerId, pathId.LocalPathId, p->ShardIdx.GetOwnerId(), p->ShardIdx.GetLocalId())
+                .Delete();
+        }
+    }
+}
+
+TSchemeShard::EFormatSwitchStatus TSchemeShard::SwitchTablePartitionsFormat(NIceDb::TNiceDb& db, TPathId pathId, bool shardIdxFormat) {
+    auto* tableInfoPtr = Tables.FindPtr(pathId);
+    if (!tableInfoPtr) {
+        return EFormatSwitchStatus::NotATable;
+    }
+    auto& tableInfo = *tableInfoPtr;
+    if (tableInfo->PartitionsInShardIdxFormat == shardIdxFormat) {
+        return EFormatSwitchStatus::AlreadyDone;
+    }
+    if (TPath::Init(pathId, this).IsUnderOperation()) {
+        return EFormatSwitchStatus::Busy;
     }
 
-    auto persistedStats = db.Table<Schema::TablePartitionStats>().Key(tableId.OwnerId, tableId.LocalPathId, partitionId);
-    persistedStats.Update(
-        NIceDb::TUpdate<Schema::TablePartitionStats::SeqNoGeneration>(stats.SeqNo.Generation),
-        NIceDb::TUpdate<Schema::TablePartitionStats::SeqNoRound>(stats.SeqNo.Round),
+    PersistTablePartitioningInFormat(db, pathId, tableInfo, shardIdxFormat);
+    tableInfo->PartitionsInShardIdxFormat = shardIdxFormat;
+    // Re-write stats rows in the new format (PersistAllTablePartitionStats is a
+    // no-op when EnablePersistentPartitionStats is off).
+    PersistAllTablePartitionStats(db, pathId, tableInfo, 0);
 
-        NIceDb::TUpdate<Schema::TablePartitionStats::RowCount>(stats.RowCount),
-        NIceDb::TUpdate<Schema::TablePartitionStats::DataSize>(stats.DataSize),
-        NIceDb::TUpdate<Schema::TablePartitionStats::IndexSize>(stats.IndexSize),
-        NIceDb::TUpdate<Schema::TablePartitionStats::ByKeyFilterSize>(stats.ByKeyFilterSize),
+    auto prevFormatCounter = shardIdxFormat ? COUNTER_FORMAT_POSITION_TABLE_COUNT : COUNTER_FORMAT_SHARDIDX_TABLE_COUNT;
+    auto nextFormatCounter = shardIdxFormat ? COUNTER_FORMAT_SHARDIDX_TABLE_COUNT : COUNTER_FORMAT_POSITION_TABLE_COUNT;
 
-        NIceDb::TUpdate<Schema::TablePartitionStats::LastAccessTime>(stats.LastAccessTime.GetValue()),
-        NIceDb::TUpdate<Schema::TablePartitionStats::LastUpdateTime>(stats.LastUpdateTime.GetValue()),
+    TabletCounters->Simple()[prevFormatCounter].Sub(1);
+    TabletCounters->Simple()[nextFormatCounter].Add(1);
 
-        NIceDb::TUpdate<Schema::TablePartitionStats::ImmediateTxCompleted>(stats.ImmediateTxCompleted),
-        NIceDb::TUpdate<Schema::TablePartitionStats::PlannedTxCompleted>(stats.PlannedTxCompleted),
-        NIceDb::TUpdate<Schema::TablePartitionStats::TxRejectedByOverload>(stats.TxRejectedByOverload),
-        NIceDb::TUpdate<Schema::TablePartitionStats::TxRejectedBySpace>(stats.TxRejectedBySpace),
-        NIceDb::TUpdate<Schema::TablePartitionStats::TxCompleteLag>(stats.TxCompleteLag.GetValue()),
-        NIceDb::TUpdate<Schema::TablePartitionStats::InFlightTxCount>(stats.InFlightTxCount),
+    return EFormatSwitchStatus::Ok;
+}
 
-        NIceDb::TUpdate<Schema::TablePartitionStats::RowUpdates>(stats.RowUpdates),
-        NIceDb::TUpdate<Schema::TablePartitionStats::RowDeletes>(stats.RowDeletes),
-        NIceDb::TUpdate<Schema::TablePartitionStats::RowReads>(stats.RowReads),
-        NIceDb::TUpdate<Schema::TablePartitionStats::RangeReads>(stats.RangeReads),
-        NIceDb::TUpdate<Schema::TablePartitionStats::RangeReadRows>(stats.RangeReadRows),
+namespace {
 
-        NIceDb::TUpdate<Schema::TablePartitionStats::CPU>(stats.GetCurrentRawCpuUsage()),
-        NIceDb::TUpdate<Schema::TablePartitionStats::Memory>(stats.Memory),
-        NIceDb::TUpdate<Schema::TablePartitionStats::Network>(stats.Network),
-        NIceDb::TUpdate<Schema::TablePartitionStats::Storage>(stats.Storage),
-        NIceDb::TUpdate<Schema::TablePartitionStats::ReadThroughput>(stats.ReadThroughput),
-        NIceDb::TUpdate<Schema::TablePartitionStats::WriteThroughput>(stats.WriteThroughput),
-        NIceDb::TUpdate<Schema::TablePartitionStats::ReadIops>(stats.ReadIops),
-        NIceDb::TUpdate<Schema::TablePartitionStats::WriteIops>(stats.WriteIops),
+// Both Schema::TablePartitionStats and Schema::TablePartitionStatsByShardIdx
+// expose identically-named columns; templating on the table type lets us write
+// the field block once.
+template <typename T, typename TRow>
+void WritePartitionStatsRow(TRow& row, const TPartitionStats& stats) {
+    row.Update(
+        NIceDb::TUpdate<typename T::SeqNoGeneration>(stats.SeqNo.Generation),
+        NIceDb::TUpdate<typename T::SeqNoRound>(stats.SeqNo.Round),
 
-        NIceDb::TUpdate<Schema::TablePartitionStats::SearchHeight>(stats.SearchHeight),
-        NIceDb::TUpdate<Schema::TablePartitionStats::FullCompactionTs>(stats.FullCompactionTs),
-        NIceDb::TUpdate<Schema::TablePartitionStats::MemDataSize>(stats.MemDataSize),
+        NIceDb::TUpdate<typename T::RowCount>(stats.RowCount),
+        NIceDb::TUpdate<typename T::DataSize>(stats.DataSize),
+        NIceDb::TUpdate<typename T::IndexSize>(stats.IndexSize),
+        NIceDb::TUpdate<typename T::ByKeyFilterSize>(stats.ByKeyFilterSize),
 
-        NIceDb::TUpdate<Schema::TablePartitionStats::LocksAcquired>(stats.LocksAcquired),
-        NIceDb::TUpdate<Schema::TablePartitionStats::LocksWholeShard>(stats.LocksWholeShard),
-        NIceDb::TUpdate<Schema::TablePartitionStats::LocksBroken>(stats.LocksBroken)
+        NIceDb::TUpdate<typename T::LastAccessTime>(stats.LastAccessTime.GetValue()),
+        NIceDb::TUpdate<typename T::LastUpdateTime>(stats.LastUpdateTime.GetValue()),
+
+        NIceDb::TUpdate<typename T::ImmediateTxCompleted>(stats.ImmediateTxCompleted),
+        NIceDb::TUpdate<typename T::PlannedTxCompleted>(stats.PlannedTxCompleted),
+        NIceDb::TUpdate<typename T::TxRejectedByOverload>(stats.TxRejectedByOverload),
+        NIceDb::TUpdate<typename T::TxRejectedBySpace>(stats.TxRejectedBySpace),
+        NIceDb::TUpdate<typename T::TxCompleteLag>(stats.TxCompleteLag.GetValue()),
+        NIceDb::TUpdate<typename T::InFlightTxCount>(stats.InFlightTxCount),
+
+        NIceDb::TUpdate<typename T::RowUpdates>(stats.RowUpdates),
+        NIceDb::TUpdate<typename T::RowDeletes>(stats.RowDeletes),
+        NIceDb::TUpdate<typename T::RowReads>(stats.RowReads),
+        NIceDb::TUpdate<typename T::RangeReads>(stats.RangeReads),
+        NIceDb::TUpdate<typename T::RangeReadRows>(stats.RangeReadRows),
+
+        NIceDb::TUpdate<typename T::CPU>(stats.GetCurrentRawCpuUsage()),
+        NIceDb::TUpdate<typename T::Memory>(stats.Memory),
+        NIceDb::TUpdate<typename T::Network>(stats.Network),
+        NIceDb::TUpdate<typename T::Storage>(stats.Storage),
+        NIceDb::TUpdate<typename T::ReadThroughput>(stats.ReadThroughput),
+        NIceDb::TUpdate<typename T::WriteThroughput>(stats.WriteThroughput),
+        NIceDb::TUpdate<typename T::ReadIops>(stats.ReadIops),
+        NIceDb::TUpdate<typename T::WriteIops>(stats.WriteIops),
+
+        NIceDb::TUpdate<typename T::SearchHeight>(stats.SearchHeight),
+        NIceDb::TUpdate<typename T::FullCompactionTs>(stats.FullCompactionTs),
+        NIceDb::TUpdate<typename T::MemDataSize>(stats.MemDataSize),
+
+        NIceDb::TUpdate<typename T::LocksAcquired>(stats.LocksAcquired),
+        NIceDb::TUpdate<typename T::LocksWholeShard>(stats.LocksWholeShard),
+        NIceDb::TUpdate<typename T::LocksBroken>(stats.LocksBroken)
     );
 
     if (!stats.StoragePoolsStats.empty()) {
-        NKikimrTableStats::TStoragePoolsStats protobufRepresentation;
-        for (const auto& [poolKind, storagePoolStats] : stats.StoragePoolsStats) {
-            auto* poolUsage = protobufRepresentation.MutablePoolsUsage()->Add();
+        NKikimrTableStats::TStoragePoolsStats proto;
+        for (const auto& [poolKind, poolStats] : stats.StoragePoolsStats) {
+            auto* poolUsage = proto.MutablePoolsUsage()->Add();
             poolUsage->SetPoolKind(poolKind);
-            poolUsage->SetDataSize(storagePoolStats.DataSize);
-            poolUsage->SetIndexSize(storagePoolStats.IndexSize);
+            poolUsage->SetDataSize(poolStats.DataSize);
+            poolUsage->SetIndexSize(poolStats.IndexSize);
         }
-        TString serializedStoragePoolsStats;
-        Y_ABORT_UNLESS(protobufRepresentation.SerializeToString(&serializedStoragePoolsStats));
-        persistedStats.Update(NIceDb::TUpdate<Schema::TablePartitionStats::StoragePoolsStats>(serializedStoragePoolsStats));
+        TString serialized;
+        Y_ABORT_UNLESS(proto.SerializeToString(&serialized));
+        row.Update(NIceDb::TUpdate<typename T::StoragePoolsStats>(serialized));
     } else {
-        persistedStats.Update(NIceDb::TNull<Schema::TablePartitionStats::StoragePoolsStats>());
+        row.Update(NIceDb::TNull<typename T::StoragePoolsStats>());
     }
+}
+
+} // namespace
+
+void TSchemeShard::PersistTablePartitionStatsByPosition(NIceDb::TNiceDb& db, const TPathId& tableId, ui64 partitionId, const TPartitionStats& stats) {
+    using T = Schema::TablePartitionStats;
+    auto row = db.Table<T>().Key(tableId.OwnerId, tableId.LocalPathId, partitionId);
+    WritePartitionStatsRow<T>(row, stats);
+}
+
+void TSchemeShard::PersistTablePartitionStatsByShardIdx(NIceDb::TNiceDb& db, const TPathId& tableId, const TShardIdx& shardIdx, const TPartitionStats& stats) {
+    using T = Schema::TablePartitionStatsByShardIdx;
+    auto row = db.Table<T>().Key(tableId.OwnerId, tableId.LocalPathId, shardIdx.GetOwnerId(), shardIdx.GetLocalId());
+    WritePartitionStatsRow<T>(row, stats);
 }
 
 void TSchemeShard::PersistTablePartitionStats(NIceDb::TNiceDb& db, const TPathId& tableId, const TShardIdx& shardIdx, const TTableInfo::TPtr tableInfo) {
@@ -2882,34 +3518,44 @@ void TSchemeShard::PersistTablePartitionStats(NIceDb::TNiceDb& db, const TPathId
         return;
     }
 
-    const auto& shardToPartition = tableInfo->GetShard2PartitionIdx();
-    if (!shardToPartition.contains(shardIdx)) {
+    const TTableShardInfo* p = tableInfo->GetPartitionStore().FindPtr(shardIdx);
+    if (!p) {
         return;
     }
 
     const auto& tableStats = tableInfo->GetStats();
-    if (!tableStats.PartitionStats.contains(shardIdx)) {
+    const auto* statsPtr = tableStats.PartitionStats.FindPtr(shardIdx);
+    if (!statsPtr) {
         return;
     }
 
-    const ui64 partitionId = shardToPartition.at(shardIdx);
-    const auto& stats = tableStats.PartitionStats.at(shardIdx);
-    PersistTablePartitionStats(db, tableId, partitionId, stats);
+    if (tableInfo->PartitionsInShardIdxFormat) {
+        PersistTablePartitionStatsByShardIdx(db, tableId, shardIdx, *statsPtr);
+    } else {
+        PersistTablePartitionStatsByPosition(db, tableId, p->Position, *statsPtr);
+    }
 }
 
-void TSchemeShard::PersistTablePartitionStats(NIceDb::TNiceDb& db, const TPathId& tableId, const TTableInfo::TPtr tableInfo) {
+void TSchemeShard::PersistAllTablePartitionStats(NIceDb::TNiceDb& db, const TPathId& tableId, const TTableInfo::TPtr tableInfo, ui64 startIdx) {
     if (!AppData()->FeatureFlags.GetEnablePersistentPartitionStats()) {
         return;
     }
 
     const auto& tableStats = tableInfo->GetStats();
+    const auto& partitions = tableInfo->GetPartitions();
+    const bool byShardIdx = tableInfo->PartitionsInShardIdxFormat;
 
-    for (const auto& [shardIdx, pi] : tableInfo->GetShard2PartitionIdx()) {
-        if (!tableStats.PartitionStats.contains(shardIdx)) {
+    for (ui64 pi = startIdx; pi < partitions.size(); ++pi) {
+        const TShardIdx shardIdx = partitions[pi]->ShardIdx;
+        const auto* statsPtr = tableStats.PartitionStats.FindPtr(shardIdx);
+        if (!statsPtr) {
             continue;
         }
-
-        PersistTablePartitionStats(db, tableId, pi, tableStats.PartitionStats.at(shardIdx));
+        if (byShardIdx) {
+            PersistTablePartitionStatsByShardIdx(db, tableId, shardIdx, *statsPtr);
+        } else {
+            PersistTablePartitionStatsByPosition(db, tableId, pi, *statsPtr);
+        }
     }
 }
 
@@ -2979,6 +3625,12 @@ void TSchemeShard::PersistTableAltered(NIceDb::TNiceDb& db, const TPathId pathId
         Y_PROTOBUF_SUPPRESS_NODISCARD tableInfo->TTLSettings().SerializeToString(&ttlSettings);
     }
 
+    TString detailedMetricsSettings;
+    if (tableInfo->HasDetailedMetricsSettings()) {
+        Y_PROTOBUF_SUPPRESS_NODISCARD tableInfo->GetDetailedMetricsSettings()
+            .SerializeToString(&detailedMetricsSettings);
+    }
+
     TString replicationConfig;
     if (tableInfo->HasReplicationConfig()) {
         Y_PROTOBUF_SUPPRESS_NODISCARD tableInfo->ReplicationConfig().SerializeToString(&replicationConfig);
@@ -2987,6 +3639,13 @@ void TSchemeShard::PersistTableAltered(NIceDb::TNiceDb& db, const TPathId pathId
     TString incrementalBackupConfig;
     if (tableInfo->HasIncrementalBackupConfig()) {
         Y_PROTOBUF_SUPPRESS_NODISCARD tableInfo->IncrementalBackupConfig().SerializeToString(&incrementalBackupConfig);
+    }
+
+    TString statistics;
+    if (tableInfo->HasMultiColumnStatistics()) {
+        NKikimrSchemeOp::TTableDescription statisticsHolder;
+        statisticsHolder.MutableMultiColumnStatistics()->CopyFrom(tableInfo->MultiColumnStatistics());
+        Y_PROTOBUF_SUPPRESS_NODISCARD statisticsHolder.SerializeToString(&statistics);
     }
 
     if (pathId.OwnerId == TabletID()) {
@@ -3002,7 +3661,10 @@ void TSchemeShard::PersistTableAltered(NIceDb::TNiceDb& db, const TPathId pathId
             NIceDb::TUpdate<Schema::Tables::ReplicationConfig>(replicationConfig),
             NIceDb::TUpdate<Schema::Tables::IsTemporary>(tableInfo->IsTemporary),
             NIceDb::TUpdate<Schema::Tables::OwnerActorId>(tableInfo->OwnerActorId.ToString()),
-            NIceDb::TUpdate<Schema::Tables::OwnerActorId>(incrementalBackupConfig));
+            NIceDb::TUpdate<Schema::Tables::IncrementalBackupConfig>(incrementalBackupConfig),
+            NIceDb::TUpdate<Schema::Tables::DetailedMetricsSettings>(detailedMetricsSettings),
+            NIceDb::TUpdate<Schema::Tables::MultiColumnStatistics>(statistics)
+        );
     } else {
         db.Table<Schema::MigratedTables>().Key(pathId.OwnerId, pathId.LocalPathId).Update(
             NIceDb::TUpdate<Schema::MigratedTables::NextColId>(tableInfo->NextColumnId),
@@ -3016,7 +3678,10 @@ void TSchemeShard::PersistTableAltered(NIceDb::TNiceDb& db, const TPathId pathId
             NIceDb::TUpdate<Schema::MigratedTables::ReplicationConfig>(replicationConfig),
             NIceDb::TUpdate<Schema::MigratedTables::IsTemporary>(tableInfo->IsTemporary),
             NIceDb::TUpdate<Schema::MigratedTables::OwnerActorId>(tableInfo->OwnerActorId.ToString()),
-            NIceDb::TUpdate<Schema::MigratedTables::OwnerActorId>(incrementalBackupConfig));
+            NIceDb::TUpdate<Schema::MigratedTables::IncrementalBackupConfig>(incrementalBackupConfig),
+            NIceDb::TUpdate<Schema::MigratedTables::DetailedMetricsSettings>(detailedMetricsSettings),
+            NIceDb::TUpdate<Schema::MigratedTables::MultiColumnStatistics>(statistics)
+        );
     }
 
     for (auto col : tableInfo->Columns) {
@@ -3039,7 +3704,8 @@ void TSchemeShard::PersistTableAltered(NIceDb::TNiceDb& db, const TPathId pathId
                 NIceDb::TUpdate<Schema::Columns::DefaultKind>(cinfo.DefaultKind),
                 NIceDb::TUpdate<Schema::Columns::DefaultValue>(cinfo.DefaultValue),
                 NIceDb::TUpdate<Schema::Columns::NotNull>(cinfo.NotNull),
-                NIceDb::TUpdate<Schema::Columns::IsBuildInProgress>(cinfo.IsBuildInProgress));
+                NIceDb::TUpdate<Schema::Columns::IsBuildInProgress>(cinfo.IsBuildInProgress),
+                NIceDb::TUpdate<Schema::Columns::SetNotNullInProgress>(cinfo.SetNotNullInProgress));
 
             db.Table<Schema::ColumnAlters>().Key(pathId.LocalPathId, colId).Delete();
         } else {
@@ -3054,7 +3720,8 @@ void TSchemeShard::PersistTableAltered(NIceDb::TNiceDb& db, const TPathId pathId
                 NIceDb::TUpdate<Schema::MigratedColumns::DefaultKind>(cinfo.DefaultKind),
                 NIceDb::TUpdate<Schema::MigratedColumns::DefaultValue>(cinfo.DefaultValue),
                 NIceDb::TUpdate<Schema::MigratedColumns::NotNull>(cinfo.NotNull),
-                NIceDb::TUpdate<Schema::MigratedColumns::IsBuildInProgress>(cinfo.IsBuildInProgress));
+                NIceDb::TUpdate<Schema::MigratedColumns::IsBuildInProgress>(cinfo.IsBuildInProgress),
+                NIceDb::TUpdate<Schema::MigratedColumns::SetNotNullInProgress>(cinfo.SetNotNullInProgress));
         }
         db.Table<Schema::MigratedColumnAlters>().Key(pathId.OwnerId, pathId.LocalPathId, colId).Delete();
     }
@@ -3099,7 +3766,8 @@ void TSchemeShard::PersistAddAlterTable(NIceDb::TNiceDb& db, TPathId pathId, con
                 NIceDb::TUpdate<Schema::ColumnAlters::DefaultKind>(cinfo.DefaultKind),
                 NIceDb::TUpdate<Schema::ColumnAlters::DefaultValue>(cinfo.DefaultValue),
                 NIceDb::TUpdate<Schema::ColumnAlters::NotNull>(cinfo.NotNull),
-                NIceDb::TUpdate<Schema::ColumnAlters::IsBuildInProgress>(cinfo.IsBuildInProgress));
+                NIceDb::TUpdate<Schema::ColumnAlters::IsBuildInProgress>(cinfo.IsBuildInProgress),
+                NIceDb::TUpdate<Schema::ColumnAlters::SetNotNullInProgress>(cinfo.SetNotNullInProgress));
         } else {
             db.Table<Schema::MigratedColumnAlters>().Key(pathId.OwnerId, pathId.LocalPathId, colId).Update(
                 NIceDb::TUpdate<Schema::MigratedColumnAlters::ColName>(cinfo.Name),
@@ -3112,7 +3780,8 @@ void TSchemeShard::PersistAddAlterTable(NIceDb::TNiceDb& db, TPathId pathId, con
                 NIceDb::TUpdate<Schema::MigratedColumnAlters::DefaultKind>(cinfo.DefaultKind),
                 NIceDb::TUpdate<Schema::MigratedColumnAlters::DefaultValue>(cinfo.DefaultValue),
                 NIceDb::TUpdate<Schema::MigratedColumnAlters::NotNull>(cinfo.NotNull),
-                NIceDb::TUpdate<Schema::MigratedColumnAlters::IsBuildInProgress>(cinfo.IsBuildInProgress));
+                NIceDb::TUpdate<Schema::MigratedColumnAlters::IsBuildInProgress>(cinfo.IsBuildInProgress),
+                NIceDb::TUpdate<Schema::MigratedColumnAlters::SetNotNullInProgress>(cinfo.SetNotNullInProgress));
         }
     }
 }
@@ -3145,8 +3814,7 @@ void TSchemeShard::PersistRemovePersQueueGroup(NIceDb::TNiceDb& db, TPathId path
             }
         }
 
-        Topics.erase(it);
-        DecrementPathDbRefCount(pathId);
+        Topics.erase(pathId);
     }
 
     db.Table<Schema::PersQueueGroups>().Key(pathId.LocalPathId).Delete();
@@ -3161,8 +3829,7 @@ void TSchemeShard::PersistAddPersQueueGroupAlter(NIceDb::TNiceDb& db, TPathId pa
         NIceDb::TUpdate<Schema::PersQueueGroupAlters::MaxPQPerShard>(alterData->MaxPartsPerTablet),
         NIceDb::TUpdate<Schema::PersQueueGroupAlters::AlterVersion>(alterData->AlterVersion),
         NIceDb::TUpdate<Schema::PersQueueGroupAlters::TotalGroupCount>(alterData->TotalGroupCount),
-        NIceDb::TUpdate<Schema::PersQueueGroupAlters::NextPartitionId>(alterData->NextPartitionId),
-        NIceDb::TUpdate<Schema::PersQueueGroupAlters::BootstrapConfig>(alterData->BootstrapConfig));
+        NIceDb::TUpdate<Schema::PersQueueGroupAlters::NextPartitionId>(alterData->NextPartitionId));
 }
 
 void TSchemeShard::PersistRemovePersQueueGroupAlter(NIceDb::TNiceDb& db, TPathId pathId) {
@@ -3188,6 +3855,11 @@ void TSchemeShard::PersistPersQueue(NIceDb::TNiceDb &db, TPathId pathId, TShardI
                 NIceDb::TUpdate<Schema::PersQueues::Status>(partitionInfo.Status),
                 NIceDb::TUpdate<Schema::PersQueues::Parent>(parent),
                 NIceDb::TUpdate<Schema::PersQueues::AdjacentParent>(adjacentParent));
+
+    if (partitionInfo.CreationTimestamp) {
+        db.Table<Schema::PersQueues>().Key(pathId.LocalPathId, partitionInfo.PqId).Update(
+            NIceDb::TUpdate<Schema::PersQueues::CreationTimestampSeconds>(partitionInfo.CreationTimestamp.Seconds()));
+    }
 
     if (partitionInfo.KeyRange) {
         if (partitionInfo.KeyRange->FromBound) {
@@ -3223,6 +3895,15 @@ void TSchemeShard::PersistRtmrVolume(NIceDb::TNiceDb &db, TPathId pathId, const 
     }
 }
 
+void TSchemeShard::PersistExternalTable(NIceDb::TNiceDb &db, TPathId pathId) {
+    Y_ABORT_UNLESS(IsLocalId(pathId));
+    const auto it = ExternalTables.find(pathId);
+    Y_ABORT_UNLESS(it != ExternalTables.end());
+    const auto info = it->second;
+    Y_ABORT_UNLESS(info);
+    PersistExternalTable(db, pathId, info);
+}
+
 void TSchemeShard::PersistExternalTable(NIceDb::TNiceDb &db, TPathId pathId, const TExternalTableInfo::TPtr externalTableInfo) {
     Y_ABORT_UNLESS(IsLocalId(pathId));
 
@@ -3252,7 +3933,8 @@ void TSchemeShard::PersistExternalTable(NIceDb::TNiceDb &db, TPathId pathId, con
             NIceDb::TUpdate<Schema::MigratedColumns::DefaultKind>(cinfo.DefaultKind),
             NIceDb::TUpdate<Schema::MigratedColumns::DefaultValue>(cinfo.DefaultValue),
             NIceDb::TUpdate<Schema::MigratedColumns::NotNull>(cinfo.NotNull),
-            NIceDb::TUpdate<Schema::MigratedColumns::IsBuildInProgress>(cinfo.IsBuildInProgress));
+            NIceDb::TUpdate<Schema::MigratedColumns::IsBuildInProgress>(cinfo.IsBuildInProgress),
+            NIceDb::TUpdate<Schema::MigratedColumns::SetNotNullInProgress>(cinfo.SetNotNullInProgress));
     }
 }
 
@@ -3268,10 +3950,18 @@ void TSchemeShard::PersistRemoveExternalTable(NIceDb::TNiceDb& db, TPathId pathI
         }
 
         ExternalTables.erase(pathId);
-        DecrementPathDbRefCount(pathId);
     }
 
     db.Table<Schema::ExternalTable>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
+}
+
+void TSchemeShard::PersistExternalDataSource(NIceDb::TNiceDb &db, TPathId pathId) {
+    Y_ABORT_UNLESS(IsLocalId(pathId));
+    const auto it = ExternalDataSources.find(pathId);
+    Y_ABORT_UNLESS(it != ExternalDataSources.end());
+    const auto info = it->second;
+    Y_ABORT_UNLESS(info);
+    PersistExternalDataSource(db, pathId, info);
 }
 
 void TSchemeShard::PersistExternalDataSource(NIceDb::TNiceDb &db, TPathId pathId, const TExternalDataSourceInfo::TPtr externalDataSourceInfo) {
@@ -3293,35 +3983,42 @@ void TSchemeShard::PersistRemoveExternalDataSource(NIceDb::TNiceDb& db, TPathId 
     Y_ABORT_UNLESS(IsLocalId(pathId));
     if (ExternalDataSources.contains(pathId)) {
         ExternalDataSources.erase(pathId);
-        DecrementPathDbRefCount(pathId);
     }
 
     db.Table<Schema::ExternalDataSource>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
 }
 
-void TSchemeShard::PersistExternalDataSourceReference(NIceDb::TNiceDb& db, TPathId pathId, const TPath& referrer) {
+void TSchemeShard::AddExternalDataSourceReference(TPathId pathId, const TPath& referrer) {
     auto findSource = ExternalDataSources.FindPtr(pathId);
     Y_ABORT_UNLESS(findSource);
     auto* ref = (*findSource)->ExternalTableReferences.AddReferences();
     ref->SetPath(referrer.PathString());
     referrer->PathId.ToProto(ref->MutablePathId());
-    db.Table<Schema::ExternalDataSource>()
-        .Key(pathId.OwnerId, pathId.LocalPathId)
-        .Update(
-            NIceDb::TUpdate<Schema::ExternalDataSource::ExternalTableReferences>{ (*findSource)->ExternalTableReferences.SerializeAsString() });
 }
 
-void TSchemeShard::PersistRemoveExternalDataSourceReference(NIceDb::TNiceDb& db, TPathId pathId, TPathId referrer) {
+void TSchemeShard::RemoveExternalDataSourceReference(TPathId pathId, TPathId referrer) {
     auto findSource = ExternalDataSources.FindPtr(pathId);
     Y_ABORT_UNLESS(findSource);
     EraseIf(*(*findSource)->ExternalTableReferences.MutableReferences(),
         [referrer](const NKikimrSchemeOp::TExternalTableReferences::TReference& reference) {
             return TPathId::FromProto(reference.GetPathId()) == referrer;
         });
+}
+
+void TSchemeShard::PersistExternalDataSourceReference(NIceDb::TNiceDb& db, TPathId pathId, const TPath& referrer) {
+    AddExternalDataSourceReference(pathId, referrer);
     db.Table<Schema::ExternalDataSource>()
         .Key(pathId.OwnerId, pathId.LocalPathId)
         .Update(
-            NIceDb::TUpdate<Schema::ExternalDataSource::ExternalTableReferences>{ (*findSource)->ExternalTableReferences.SerializeAsString() });
+            NIceDb::TUpdate<Schema::ExternalDataSource::ExternalTableReferences>{ ExternalDataSources.at(pathId)->ExternalTableReferences.SerializeAsString() });
+}
+
+void TSchemeShard::PersistRemoveExternalDataSourceReference(NIceDb::TNiceDb& db, TPathId pathId, TPathId referrer) {
+    RemoveExternalDataSourceReference(pathId, referrer);
+    db.Table<Schema::ExternalDataSource>()
+        .Key(pathId.OwnerId, pathId.LocalPathId)
+        .Update(
+            NIceDb::TUpdate<Schema::ExternalDataSource::ExternalTableReferences>{ ExternalDataSources.at(pathId)->ExternalTableReferences.SerializeAsString() });
 }
 
 void TSchemeShard::PersistView(NIceDb::TNiceDb &db, TPathId pathId) {
@@ -3346,7 +4043,7 @@ void TSchemeShard::PersistView(NIceDb::TNiceDb &db, TPathId pathId) {
 void TSchemeShard::PersistRemoveView(NIceDb::TNiceDb& db, TPathId pathId) {
     Y_ABORT_UNLESS(IsLocalId(pathId));
     if (const auto view = Views.find(pathId); view != Views.end()) {
-        Views.erase(view);
+        Views.erase(pathId);
     }
     db.Table<Schema::View>().Key(pathId.LocalPathId).Delete();
 }
@@ -3372,10 +4069,19 @@ void TSchemeShard::PersistSysView(NIceDb::TNiceDb& db, TPathId pathId) {
 void TSchemeShard::PersistRemoveSysView(NIceDb::TNiceDb& db, TPathId pathId) {
     Y_ABORT_UNLESS(IsLocalId(pathId));
     if (const auto sysView = SysViews.find(pathId); sysView != SysViews.end()) {
-        SysViews.erase(sysView);
+        SysViews.erase(pathId);
     }
 
     db.Table<Schema::SysView>().Key(pathId.LocalPathId).Delete();
+}
+
+void TSchemeShard::PersistResourcePool(NIceDb::TNiceDb& db, TPathId pathId) {
+    Y_ABORT_UNLESS(IsLocalId(pathId));
+    const auto it = ResourcePools.find(pathId);
+    Y_ABORT_UNLESS(it != ResourcePools.end());
+    const auto info = it->second;
+    Y_ABORT_UNLESS(info);
+    PersistResourcePool(db, pathId, info);
 }
 
 void TSchemeShard::PersistResourcePool(NIceDb::TNiceDb& db, TPathId pathId, const TResourcePoolInfo::TPtr resourcePool) {
@@ -3392,7 +4098,6 @@ void TSchemeShard::PersistRemoveResourcePool(NIceDb::TNiceDb& db, TPathId pathId
     Y_ABORT_UNLESS(IsLocalId(pathId));
     if (ResourcePools.contains(pathId)) {
         ResourcePools.erase(pathId);
-        DecrementPathDbRefCount(pathId);
     }
 
     db.Table<Schema::ResourcePool>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
@@ -3410,9 +4115,8 @@ void TSchemeShard::PersistBackupCollection(NIceDb::TNiceDb& db, TPathId pathId, 
 void TSchemeShard::PersistRemoveBackupCollection(NIceDb::TNiceDb& db, TPathId pathId) {
     Y_ABORT_UNLESS(IsLocalId(pathId));
     if (BackupCollections.contains(pathId)) {
-        UnregisterBackupCollectionTables(BackupCollections[pathId]);
+        UnregisterBackupCollectionTables(BackupCollections.at(pathId));
         BackupCollections.erase(pathId);
-        DecrementPathDbRefCount(pathId);
     }
 
     db.Table<Schema::BackupCollection>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
@@ -3479,7 +4183,6 @@ void TSchemeShard::PersistSecretRemove(NIceDb::TNiceDb& db, TPathId pathId) {
     }
 
     Secrets.erase(pathId);
-    DecrementPathDbRefCount(pathId);
     db.Table<Schema::Secrets>().Key(pathId.LocalPathId).Delete();
 }
 
@@ -3529,18 +4232,90 @@ void TSchemeShard::PersistStreamingQuery(NIceDb::TNiceDb& db, TPathId pathId) {
 
     db.Table<Schema::StreamingQueryState>().Key(pathId.OwnerId, pathId.LocalPathId).Update(
         NIceDb::TUpdate<Schema::StreamingQueryState::AlterVersion>{streamingQuery->AlterVersion},
-        NIceDb::TUpdate<Schema::StreamingQueryState::Properties>{streamingQuery->Properties.SerializeAsString()}
+        NIceDb::TUpdate<Schema::StreamingQueryState::Properties>{streamingQuery->Properties.SerializeAsString()},
+        NIceDb::TUpdate<Schema::StreamingQueryState::OperationOwnerActorId>{streamingQuery->OperationOwnerActorId}
     );
 }
 
 void TSchemeShard::PersistRemoveStreamingQuery(NIceDb::TNiceDb& db, TPathId pathId) {
     Y_ABORT_UNLESS(IsLocalId(pathId));
     if (const auto it = StreamingQueries.find(pathId); it != StreamingQueries.end()) {
-        StreamingQueries.erase(it);
-        DecrementPathDbRefCount(pathId);
+        StreamingQueries.erase(pathId);
     }
 
     db.Table<Schema::StreamingQueryState>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
+}
+
+void TSchemeShard::ResumeStreamingQueriesOperations(const TVector<TPathId>& ids) {
+    for (const auto& id : ids) {
+        const auto streamingQueryIt = StreamingQueries.find(id);
+        Y_ABORT_UNLESS(streamingQueryIt != StreamingQueries.end());
+        const auto streamingQuery = streamingQueryIt->second;
+        Y_ABORT_UNLESS(streamingQuery);
+        Y_ABORT_UNLESS(streamingQuery->OperationOwnerActorId);
+
+        const auto path = TPath::Init(id, this);
+        auto ev = MakeHolder<NMetadata::NProvider::TEvTrackOperationCompletion>();
+        ev->SetTypeId("STREAMING_QUERY");
+        ev->SetPathId(id);
+        ev->SetRequestGeneration(Generation());
+        ev->SetObjectGeneration(streamingQuery->AlterVersion);
+        ev->SetOperationOwner(streamingQuery->OperationOwnerActorId);
+        ev->SetSchemeTxId(ui64(path.Base()->LastTxId));
+        for (const auto& [key, value] : streamingQuery->Properties.GetProperties()) {
+            ev->MutableProperties().emplace(key, value);
+        }
+
+        const auto database = path.GetDomainPathString();
+        ev->SetDatabase(database);
+        ev->SetDatabaseId(CreateDatabaseId(database, path.DomainInfo()->GetResourcesDomainId() != path.GetDomainKey(), path.GetDomainKey()));
+
+        std::pair<TString, TString> splitPath;
+        TString error;
+        Y_ABORT_UNLESS(TrySplitPathByDb(path.PathString(), database, splitPath, error), "%s", error.c_str());
+        ev->SetObjectId(std::move(splitPath.second));
+
+        Send(NMetadata::NProvider::MakeServiceId(SelfId().NodeId()), std::move(ev));
+    }
+}
+
+void TSchemeShard::PersistTestShardSet(NIceDb::TNiceDb& db, TPathId pathId) {
+    Y_ABORT_UNLESS(IsLocalId(pathId));
+
+    const auto path = PathsById.find(pathId);
+    Y_ABORT_UNLESS(path != PathsById.end());
+    Y_ABORT_UNLESS(path->second && path->second->IsTestShardSet());
+
+    const auto testShardSetIt = TestShardSets.find(pathId);
+    Y_ABORT_UNLESS(testShardSetIt != TestShardSets.end());
+    const auto testShardSet = testShardSetIt->second;
+    Y_ABORT_UNLESS(testShardSet);
+
+    NKikimrSchemeOp::TTestShardSetDescription description;
+    for (const auto& [shardIdx, tabletId] : testShardSet->TestShards) {
+        auto* shardDesc = description.AddShards();
+        shardDesc->SetShardIdx(ui64(shardIdx.GetLocalId()));
+        shardDesc->SetTabletId(ui64(tabletId));
+    }
+    TString serializedTestShards;
+    Y_ABORT_UNLESS(description.SerializeToString(&serializedTestShards));
+
+    TString serializedCmdInitialize;
+    Y_ABORT_UNLESS(testShardSet->CmdInitialize.SerializeToString(&serializedCmdInitialize));
+
+    db.Table<Schema::TestShardSet>().Key(pathId.LocalPathId).Update(
+        NIceDb::TUpdate<Schema::TestShardSet::AlterVersion>(testShardSet->AlterVersion),
+        NIceDb::TUpdate<Schema::TestShardSet::TestShards>(serializedTestShards),
+        NIceDb::TUpdate<Schema::TestShardSet::CmdInitialize>(serializedCmdInitialize)
+    );
+}
+
+void TSchemeShard::PersistRemoveTestShardSet(NIceDb::TNiceDb& db, TPathId pathId) {
+    Y_ABORT_UNLESS(IsLocalId(pathId));
+    if (const auto it = TestShardSets.find(pathId); it != TestShardSets.end()) {
+        TestShardSets.erase(pathId);
+    }
+    db.Table<Schema::TestShardSet>().Key(pathId.LocalPathId).Delete();
 }
 
 void TSchemeShard::PersistRemoveRtmrVolume(NIceDb::TNiceDb &db, TPathId pathId) {
@@ -3554,8 +4329,7 @@ void TSchemeShard::PersistRemoveRtmrVolume(NIceDb::TNiceDb &db, TPathId pathId) 
             db.Table<Schema::RTMRPartitions>().Key(pathId.LocalPathId, partition.second->ShardIdx.GetLocalId()).Delete();
         }
 
-        RtmrVolumes.erase(it);
-        DecrementPathDbRefCount(pathId);
+        RtmrVolumes.erase(pathId);
     }
 
     db.Table<Schema::RtmrVolumes>().Key(pathId.LocalPathId).Delete();
@@ -3603,8 +4377,7 @@ void TSchemeShard::PersistRemoveSolomonVolume(NIceDb::TNiceDb &db, TPathId pathI
             db.Table<Schema::SolomonPartitions>().Key(pathId.LocalPathId, part.first.GetLocalId()).Delete();
         }
 
-        SolomonVolumes.erase(it);
-        DecrementPathDbRefCount(pathId);
+        SolomonVolumes.erase(pathId);
     }
 
     db.Table<Schema::SolomonVolumes>().Key(pathId.LocalPathId).Delete();
@@ -3668,6 +4441,12 @@ void TSchemeShard::PersistUpdateNextShardIdx(NIceDb::TNiceDb& db) const {
                 NIceDb::TUpdate<Schema::SysParams::Value>(ToString(NextLocalShardIdx)));
 }
 
+void TSchemeShard::BumpDatabaseSchemaVersion(NIceDb::TNiceDb& db) {
+    ++DatabaseSchemaVersion;
+    db.Table<Schema::SysParams>().Key(Schema::SysParam_DatabaseSchemaVersion).Update(
+        NIceDb::TUpdate<Schema::SysParams::Value>(ToString(DatabaseSchemaVersion)));
+}
+
 void TSchemeShard::PersistParentDomain(NIceDb::TNiceDb& db, TPathId parentDomain) const {
     db.Table<Schema::SysParams>().Key(Schema::SysParam_ParentDomainSchemeShard).Update(
         NIceDb::TUpdate<Schema::SysParams::Value>(ToString(parentDomain.OwnerId)));
@@ -3723,6 +4502,19 @@ void TSchemeShard::PersistShardPathId(NIceDb::TNiceDb& db, TShardIdx shardIdx, T
             NIceDb::TUpdate<Schema::MigratedShards::OwnerPathId>(pathId.OwnerId),
             NIceDb::TUpdate<Schema::MigratedShards::LocalPathId>(pathId.LocalPathId));
     }
+}
+
+void TSchemeShard::PersistAddSharedShard(NIceDb::TNiceDb& db, TShardIdx shardIdx, TPathId pathId) {
+    db.Table<Schema::SharedShards>().Key(shardIdx.GetLocalId(), pathId.OwnerId, pathId.LocalPathId).Update();
+}
+
+void TSchemeShard::PersistRemoveSharedShard(NIceDb::TNiceDb& db, TShardIdx shardIdx, TPathId pathId) {
+    db.Table<Schema::SharedShards>().Key(shardIdx.GetLocalId(), pathId.OwnerId, pathId.LocalPathId).Delete();
+}
+
+void TSchemeShard::PersistSharedShardTx(NIceDb::TNiceDb& db, TShardIdx shardIdx, TPathId pathId, TTxId txId) {
+    db.Table<Schema::SharedShards>().Key(shardIdx.GetLocalId(), pathId.OwnerId, pathId.LocalPathId).Update(
+        NIceDb::TUpdate<Schema::SharedShards::LastTxId>(ui64(txId)));
 }
 
 void TSchemeShard::PersistDeleteAdopted(NIceDb::TNiceDb& db, TShardIdx shardIdx) {
@@ -3840,6 +4632,7 @@ void TSchemeShard::PersistBackupSettings(
 
     PERSIST_BACKUP_SETTINGS(YTSettings)
     PERSIST_BACKUP_SETTINGS(S3Settings)
+    PERSIST_BACKUP_SETTINGS(FSSettings)
 
 #undef PERSIST_BACKUP_SETTINGS
 }
@@ -3953,7 +4746,6 @@ void TSchemeShard::PersistRemoveBlockStoreVolume(NIceDb::TNiceDb& db, TPathId pa
 
         BlockStoreVolumes.erase(pathId);
 
-        DecrementPathDbRefCount(pathId);
     }
 
     db.Table<Schema::BlockStoreVolumes>().Key(pathId.LocalPathId).Delete();
@@ -4008,7 +4800,6 @@ void TSchemeShard::PersistRemoveFileStoreInfo(NIceDb::TNiceDb& db, TPathId pathI
         }
 
         FileStoreInfos.erase(pathId);
-        DecrementPathDbRefCount(pathId);
     }
 
     db.Table<Schema::FileStoreInfos>()
@@ -4064,7 +4855,6 @@ void TSchemeShard::PersistOlapStoreRemove(NIceDb::TNiceDb& db, TPathId pathId, b
 
     db.Table<Schema::OlapStores>().Key(pathId.LocalPathId).Delete();
     OlapStores.erase(pathId);
-    DecrementPathDbRefCount(pathId);
 }
 
 void TSchemeShard::PersistOlapStoreAlter(NIceDb::TNiceDb& db, TPathId pathId, const TOlapStoreInfo& storeInfo)
@@ -4087,6 +4877,16 @@ void TSchemeShard::PersistColumnTable(NIceDb::TNiceDb& db, TPathId pathId, const
     if (tableInfo.IsStandalone()) {
         tableInfoCopy.Description.MutableSchema()->SetEngine(NKikimrSchemeOp::COLUMN_ENGINE_REPLACING_TIMESERIES);
     }
+
+    // Keep multi-column statistics out of the Description blob
+    TString serializedStatistics;
+    {
+        NKikimrSchemeOp::TColumnTableDescription statisticsHolder;
+        statisticsHolder.MutableMultiColumnStatistics()->CopyFrom(tableInfoCopy.Description.GetMultiColumnStatistics());
+        Y_ABORT_UNLESS(statisticsHolder.SerializeToString(&serializedStatistics));
+        tableInfoCopy.Description.ClearMultiColumnStatistics();
+    }
+
     Y_ABORT_UNLESS(tableInfoCopy.Description.SerializeToString(&serialized));
     Y_ABORT_UNLESS(tableInfoCopy.Description.GetSharding().SerializeToString(&serializedSharding));
 
@@ -4094,7 +4894,8 @@ void TSchemeShard::PersistColumnTable(NIceDb::TNiceDb& db, TPathId pathId, const
         db.Table<Schema::ColumnTablesAlters>().Key(pathId.LocalPathId).Update(
             NIceDb::TUpdate<Schema::ColumnTablesAlters::AlterVersion>(tableInfo.AlterVersion),
             NIceDb::TUpdate<Schema::ColumnTablesAlters::Description>(serialized),
-            NIceDb::TUpdate<Schema::ColumnTablesAlters::Sharding>(serializedSharding));
+            NIceDb::TUpdate<Schema::ColumnTablesAlters::Sharding>(serializedSharding),
+            NIceDb::TUpdate<Schema::ColumnTablesAlters::MultiColumnStatistics>(serializedStatistics));
         if (tableInfo.AlterBody) {
             TString serializedAlterBody;
             Y_ABORT_UNLESS(tableInfo.AlterBody->SerializeToString(&serializedAlterBody));
@@ -4111,7 +4912,9 @@ void TSchemeShard::PersistColumnTable(NIceDb::TNiceDb& db, TPathId pathId, const
         db.Table<Schema::ColumnTables>().Key(pathId.LocalPathId).Update(
             NIceDb::TUpdate<Schema::ColumnTables::AlterVersion>(tableInfo.AlterVersion),
             NIceDb::TUpdate<Schema::ColumnTables::Description>(serialized),
-            NIceDb::TUpdate<Schema::ColumnTables::Sharding>(serializedSharding));
+            NIceDb::TUpdate<Schema::ColumnTables::Sharding>(serializedSharding),
+            NIceDb::TUpdate<Schema::ColumnTables::IsReadOnly>(tableInfo.IsReadOnly),
+            NIceDb::TUpdate<Schema::ColumnTables::MultiColumnStatistics>(serializedStatistics));
         if (tableInfo.StandaloneSharding) {
             TString serializedOwnedShards;
             Y_ABORT_UNLESS(tableInfo.StandaloneSharding->SerializeToString(&serializedOwnedShards));
@@ -4125,7 +4928,14 @@ void TSchemeShard::UpdateDiskSpaceUsage(NIceDb::TNiceDb& db, TPathId pathId, con
     auto subDomainId = ResolvePathIdForDomain(pathId);
     auto subDomainInfo = ResolveDomainInfo(pathId);
     subDomainInfo->AggrDiskSpaceUsage(this, newPartitionStats, oldPartitionStats);
-    if (subDomainInfo->CheckDiskSpaceQuotas(this)) {
+
+    const i64 smallBlobsBytesDelta = static_cast<i64>(newPartitionStats.SmallBlobsVolumeBytes)
+        - static_cast<i64>(oldPartitionStats.SmallBlobsVolumeBytes);
+    const i64 smallBlobsCountDelta = static_cast<i64>(newPartitionStats.SmallBlobsCount)
+        - static_cast<i64>(oldPartitionStats.SmallBlobsCount);
+    subDomainInfo->AggrSmallBlobsUsage(this, smallBlobsBytesDelta, smallBlobsCountDelta);
+
+    if (subDomainInfo->CheckQuotas(this)) {
         PersistSubDomainState(db, subDomainId, *subDomainInfo);
         // Publish is done in a separate transaction, so we may call this directly
         TDeque<TPathId> toPublish;
@@ -4134,7 +4944,7 @@ void TSchemeShard::UpdateDiskSpaceUsage(NIceDb::TNiceDb& db, TPathId pathId, con
     }
 }
 
-void TSchemeShard::PersistColumnTableRemove(NIceDb::TNiceDb& db, TPathId pathId, const TActorContext &ctx)
+void TSchemeShard::PersistColumnTableRemove(NIceDb::TNiceDb& db, TPathId pathId, const TActorContext &ctx, bool skipStatsUpdate)
 {
     Y_ABORT_UNLESS(IsLocalId(pathId));
     auto tablePtr = ColumnTables.at(pathId);
@@ -4155,11 +4965,23 @@ void TSchemeShard::PersistColumnTableRemove(NIceDb::TNiceDb& db, TPathId pathId,
         storeInfo->ColumnTables.erase(pathId);
     }
 
-    UpdateDiskSpaceUsage(db, pathId, TPartitionStats(), tableInfo.GetStats().Aggregated, ctx);
+    if (!skipStatsUpdate) {
+        UpdateDiskSpaceUsage(db, pathId, TPartitionStats(), tableInfo.GetStats().Aggregated, ctx);
+    }
+
+    ClearBackupRestoreHistory(db, pathId, tableInfo.BackupHistory);
+    ClearBackupRestoreHistory(db, pathId, tableInfo.RestoreHistory);
+
+    if (IsLocalId(pathId)) {
+        db.Table<Schema::BackupSettings>().Key(pathId.LocalPathId).Delete();
+    }
+    db.Table<Schema::MigratedBackupSettings>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
+
+    db.Table<Schema::RestoreTasks>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
 
     db.Table<Schema::ColumnTables>().Key(pathId.LocalPathId).Delete();
     ColumnTables.Drop(pathId);
-    DecrementPathDbRefCount(pathId);
+    ReleaseOwnDbRef(pathId);
 
     auto ev = MakeHolder<NSysView::TEvSysView::TEvRemoveTable>(GetDomainKey(pathId), pathId);
     Send(SysPartitionStatsCollector, ev.Release());
@@ -4220,7 +5042,6 @@ void TSchemeShard::PersistSequenceRemove(NIceDb::TNiceDb& db, TPathId pathId)
 
     db.Table<Schema::Sequences>().Key(pathId.LocalPathId).Delete();
     Sequences.erase(pathId);
-    DecrementPathDbRefCount(pathId);
 }
 
 void TSchemeShard::PersistSequenceAlter(NIceDb::TNiceDb& db, TPathId pathId, const TSequenceInfo& sequenceInfo)
@@ -4286,7 +5107,6 @@ void TSchemeShard::PersistReplicationRemove(NIceDb::TNiceDb& db, TPathId pathId)
     }
 
     Replications.erase(pathId);
-    DecrementPathDbRefCount(pathId);
     db.Table<Schema::Replications>().Key(pathId.LocalPathId).Delete();
 }
 
@@ -4383,7 +5203,6 @@ void TSchemeShard::PersistRemoveKesusInfo(NIceDb::TNiceDb& db, TPathId pathId)
         }
 
         KesusInfos.erase(pathId);
-        DecrementPathDbRefCount(pathId);
     }
 
     if (IsLocalId(pathId)) {
@@ -4398,6 +5217,23 @@ void TSchemeShard::PersistRevertedMigration(NIceDb::TNiceDb& db, TPathId pathId,
     db.Table<Schema::RevertedMigrations>().Key(pathId.LocalPathId, abandonedSchemeShardId).Update();
 }
 
+void TSchemeShard::ClearBackupRestoreHistory(NIceDb::TNiceDb& db, TPathId pathId, const TMap<TTxId, TTableInfo::TBackupRestoreResult>& history) {
+    for (const auto& [txId, result] : history) {
+        for (const auto& [shard, _] : result.ShardStatuses) {
+            if (IsLocalId(shard)) {
+                db.Table<Schema::ShardBackupStatus>().Key(txId, shard.GetLocalId()).Delete();
+            }
+            db.Table<Schema::MigratedShardBackupStatus>().Key(txId, shard.GetOwnerId(), shard.GetLocalId()).Delete();
+            db.Table<Schema::TxShardStatus>().Key(txId, shard.GetOwnerId(), shard.GetLocalId()).Delete();
+        }
+
+        if (IsLocalId(pathId)) {
+            db.Table<Schema::CompletedBackups>().Key(pathId.LocalPathId, txId, result.CompletionDateTime).Delete();
+        }
+        db.Table<Schema::MigratedCompletedBackups>().Key(pathId.OwnerId, pathId.LocalPathId, txId, result.CompletionDateTime).Delete();
+    }
+}
+
 void TSchemeShard::PersistRemoveTable(NIceDb::TNiceDb& db, TPathId pathId, const TActorContext& ctx)
 {
     Y_ABORT_UNLESS(PathsById.contains(pathId));
@@ -4408,29 +5244,8 @@ void TSchemeShard::PersistRemoveTable(NIceDb::TNiceDb& db, TPathId pathId, const
     }
     const TTableInfo::TPtr tableInfo = Tables.at(pathId);
 
-    auto clearHistory = [&](const TMap<TTxId, TTableInfo::TBackupRestoreResult>& history) {
-        for (auto& bItem: history) {
-            TTxId txId = bItem.first;
-            const auto& result = bItem.second;
-
-            for (auto& sItem: result.ShardStatuses) {
-                auto shard = sItem.first;
-                if (IsLocalId(shard)) {
-                    db.Table<Schema::ShardBackupStatus>().Key(txId, shard.GetLocalId()).Delete();
-                }
-                db.Table<Schema::MigratedShardBackupStatus>().Key(txId, shard.GetOwnerId(), shard.GetLocalId()).Delete();
-                db.Table<Schema::TxShardStatus>().Key(txId, shard.GetOwnerId(), shard.GetLocalId()).Delete();
-            }
-
-            if (IsLocalId(pathId)) {
-                db.Table<Schema::CompletedBackups>().Key(pathId.LocalPathId, txId, result.CompletionDateTime).Delete();
-            }
-            db.Table<Schema::MigratedCompletedBackups>().Key(pathId.OwnerId, pathId.LocalPathId, txId, result.CompletionDateTime).Delete();
-        }
-    };
-
-    clearHistory(tableInfo->BackupHistory);
-    clearHistory(tableInfo->RestoreHistory);
+    ClearBackupRestoreHistory(db, pathId, tableInfo->BackupHistory);
+    ClearBackupRestoreHistory(db, pathId, tableInfo->RestoreHistory);
 
     if (IsLocalId(pathId)) {
         db.Table<Schema::BackupSettings>().Key(pathId.LocalPathId).Delete();
@@ -4457,14 +5272,26 @@ void TSchemeShard::PersistRemoveTable(NIceDb::TNiceDb& db, TPathId pathId, const
     }
 
     for (ui32 pNo = 0; pNo < tableInfo->GetPartitions().size(); ++pNo) {
-        if (pathId.OwnerId == TabletID()) {
-            db.Table<Schema::TablePartitions>().Key(pathId.LocalPathId, pNo).Delete();
+        const auto* shardInfo = tableInfo->GetPartitions().at(pNo);
+
+        if (tableInfo->PartitionsInShardIdxFormat) {
+            db.Table<Schema::TablePartitionsByShardIdx>()
+                .Key(pathId.OwnerId, pathId.LocalPathId,
+                     shardInfo->ShardIdx.GetOwnerId(), shardInfo->ShardIdx.GetLocalId())
+                .Delete();
+            db.Table<Schema::TablePartitionStatsByShardIdx>()
+                .Key(pathId.OwnerId, pathId.LocalPathId,
+                     shardInfo->ShardIdx.GetOwnerId(), shardInfo->ShardIdx.GetLocalId())
+                .Delete();
+        } else {
+            if (pathId.OwnerId == TabletID()) {
+                db.Table<Schema::TablePartitions>().Key(pathId.LocalPathId, pNo).Delete();
+            }
+            db.Table<Schema::MigratedTablePartitions>().Key(pathId.OwnerId, pathId.LocalPathId, pNo).Delete();
         }
-        db.Table<Schema::MigratedTablePartitions>().Key(pathId.OwnerId, pathId.LocalPathId, pNo).Delete();
         db.Table<Schema::TablePartitionStats>().Key(pathId.OwnerId, pathId.LocalPathId, pNo).Delete();
 
-        const auto& shardInfo = tableInfo->GetPartitions().at(pNo);
-        if (auto& lag = shardInfo.LastCondEraseLag) {
+        if (auto& lag = shardInfo->LastCondEraseLag) {
             TabletCounters->Percentile()[COUNTER_NUM_SHARDS_BY_TTL_LAG].DecrementFor(lag->Seconds());
             lag.Clear();
         }
@@ -4489,16 +5316,18 @@ void TSchemeShard::PersistRemoveTable(NIceDb::TNiceDb& db, TPathId pathId, const
         TabletCounters->Simple()[COUNTER_TTL_ENABLED_TABLE_COUNT].Sub(1);
     }
 
-    if (TablesWithSnapshots.contains(pathId)) {
-        const TTxId snapshotId = TablesWithSnapshots.at(pathId);
-        PersistDropSnapshot(db, snapshotId, pathId);
+    if (tableInfo->PartitionsInShardIdxFormat) {
+        TabletCounters->Simple()[COUNTER_FORMAT_SHARDIDX_TABLE_COUNT].Sub(1);
+    } else {
+        TabletCounters->Simple()[COUNTER_FORMAT_POSITION_TABLE_COUNT].Sub(1);
+    }
 
-        TablesWithSnapshots.erase(pathId);
-        SnapshotTables.at(snapshotId).erase(pathId);
-        if (SnapshotTables.at(snapshotId).empty()) {
-            SnapshotTables.erase(snapshotId);
+    if (auto it = TablesWithSnapshots.find(pathId); it != TablesWithSnapshots.end()) {
+        const TVector<TTxId> snapshotIds(it->second.begin(), it->second.end());
+        for (const TTxId snapshotId : snapshotIds) {
+            PersistDropSnapshot(db, snapshotId, pathId);
+            RemoveTableSnapshot(pathId, snapshotId);
         }
-        SnapshotsStepIds.erase(snapshotId);
     }
 
     if (!tableInfo->IsBackup && !tableInfo->IsShardsStatsDetached()) {
@@ -4506,12 +5335,11 @@ void TSchemeShard::PersistRemoveTable(NIceDb::TNiceDb& db, TPathId pathId, const
     }
 
     // sanity check: by this time compaction queue and metrics must be updated already
-    for (const auto& p: tableInfo->GetPartitions()) {
-        OnShardRemoved(p.ShardIdx);
+    for (const auto& shardIdx : tableInfo->GetPartitionStore() | std::views::keys) {
+        OnShardRemoved(shardIdx);
     }
 
     Tables.erase(pathId);
-    DecrementPathDbRefCount(pathId, "remove table");
 
     auto ev = MakeHolder<NSysView::TEvSysView::TEvRemoveTable>(GetDomainKey(pathId), pathId);
     Send(SysPartitionStatsCollector, ev.Release());
@@ -4556,7 +5384,6 @@ void TSchemeShard::PersistRemoveTableIndex(NIceDb::TNiceDb &db, TPathId pathId)
     }
     db.Table<Schema::MigratedTableIndex>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
     Indexes.erase(pathId);
-    DecrementPathDbRefCount(pathId);
 }
 
 void TSchemeShard::PersistAddTableShardPartitionConfig(NIceDb::TNiceDb& db, TShardIdx shardIdx, const NKikimrSchemeOp::TPartitionConfig& config)
@@ -4574,8 +5401,7 @@ void TSchemeShard::PersistAddTableShardPartitionConfig(NIceDb::TNiceDb& db, TSha
 }
 
 void TSchemeShard::PersistPublishingPath(NIceDb::TNiceDb& db, TTxId txId, TPathId pathId, ui64 version) {
-    IncrementPathDbRefCount(pathId, "publish path");
-
+    // DbRefCount reference is owned by the publication container entry
     if (pathId.OwnerId == TabletID()) {
         db.Table<Schema::PublishingPaths>()
             .Key(txId, pathId.LocalPathId, version)
@@ -4588,8 +5414,7 @@ void TSchemeShard::PersistPublishingPath(NIceDb::TNiceDb& db, TTxId txId, TPathI
 }
 
 void TSchemeShard::PersistRemovePublishingPath(NIceDb::TNiceDb& db, TTxId txId, TPathId pathId, ui64 version) {
-    DecrementPathDbRefCount(pathId, "remove publishing");
-
+    // DbRefCount reference is released by the publication container entry erase
     if (pathId.OwnerId == TabletID()) {
         db.Table<Schema::PublishingPaths>()
             .Key(txId, pathId.LocalPathId, version)
@@ -4609,6 +5434,13 @@ void TSchemeShard::PersistLongIncrementalRestoreOp(NIceDb::TNiceDb& db, const NK
         .Key(op.GetTxId())
         .Update(
             NIceDb::TUpdate<Schema::IncrementalRestoreOperations::Operation>(data));
+    PersistedIncrementalRestoreOps[op.GetTxId()] = TPathId(
+        op.GetBackupCollectionPathId().GetOwnerId(), op.GetBackupCollectionPathId().GetLocalId());
+}
+
+void TSchemeShard::PersistRemoveLongIncrementalRestoreOp(NIceDb::TNiceDb& db, ui64 operationId) {
+    db.Table<Schema::IncrementalRestoreOperations>().Key(operationId).Delete();
+    PersistedIncrementalRestoreOps.erase(operationId);
 }
 
 TTabletId TSchemeShard::GetGlobalHive() const {
@@ -4900,6 +5732,13 @@ NKikimrSchemeOp::TPathVersion TSchemeShard::GetPathVersion(const TPath& path) co
                 generalVersion += result.GetStreamingQueryVersion();
                 break;
             }
+            case NKikimrSchemeOp::EPathType::EPathTypeTestShardSet: {
+                const auto it = TestShardSets.find(pathId);
+                Y_ABORT_UNLESS(it != TestShardSets.end());
+                result.SetTestShardSetVersion(it->second->AlterVersion);
+                generalVersion += result.GetTestShardSetVersion();
+                break;
+            }
 
             case NKikimrSchemeOp::EPathType::EPathTypeSecret: {
                 auto it = Secrets.find(pathId);
@@ -4973,13 +5812,18 @@ TActorId TSchemeShard::TPipeClientFactory::CreateClient(const TActorContext& ctx
     return clientId;
 }
 
+TSchemeShard::~TSchemeShard() {
+    IsBeingDestroyed = true;
+}
+
 TSchemeShard::TSchemeShard(const TActorId &tablet, TTabletStorageInfo *info)
-    : TActor(&TThis::StateInit)
+    : TTabletActor(&TThis::StateInit)
     , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
     , AllowConditionalEraseOperations(1, 0, 1)
     , AllowServerlessStorageBilling(0, 0, 1)
     , DisablePublicationsOfDropping(0, 0, 1)
     , FillAllocatePQ(0, 0, 1)
+    , TolerateOrphanedPaths(0, 0, 1)
     , SplitSettings()
     , IsReadOnlyMode(false)
     , ParentDomainLink(this)
@@ -4991,6 +5835,7 @@ TSchemeShard::TSchemeShard(const TActorId &tablet, TTabletStorageInfo *info)
     , PipeTracker(*PipeClientCache)
     , BackgroundCompactionStarter(this)
     , BorrowedCompactionStarter(this)
+    , ForcedCompactionStarter(this)
     , BackgroundCleaningStarter(this)
     , ShardDeleter(info->TabletID)
     , TableStatsQueue(this,
@@ -5013,8 +5858,7 @@ TSchemeShard::TSchemeShard(const TActorId &tablet, TTabletStorageInfo *info)
         }), {
             .AttemptThreshold = AppData()->AuthConfig.GetAccountLockout().GetAttemptThreshold(),
             .AttemptResetDuration = AppData()->AuthConfig.GetAccountLockout().GetAttemptResetDuration()
-        },
-        IsLoginCacheEnabled, {})
+        })
 {
     TabletCountersPtr.Reset(new TProtobufTabletCounters<
                             ESimpleCounters_descriptor,
@@ -5053,9 +5897,6 @@ NTabletPipe::TClientConfig TSchemeShard::GetPipeClientConfig() {
     return config;
 }
 
-bool TSchemeShard::IsLoginCacheEnabled() {
-    return AppData()->FeatureFlags.GetEnableLoginCache();
-}
 
 void TSchemeShard::FillTableSchemaVersion(ui64 tableSchemaVersion, NKikimrSchemeOp::TTableDescription* tableDescr) const {
     tableDescr->SetTableSchemaVersion(tableSchemaVersion);
@@ -5075,10 +5916,17 @@ void TSchemeShard::Die(const TActorContext &ctx) {
     ctx.Send(SchemeBoardPopulator, new TEvents::TEvPoisonPill());
     ctx.Send(TxAllocatorClient, new TEvents::TEvPoisonPill());
     ctx.Send(SysPartitionStatsCollector, new TEvents::TEvPoisonPill());
-    ctx.Send(LoginHelper, new TEvents::TEvPoisonPill());
+
+    ctx.Send(StatsParserActorId, new TEvents::TEvPoisonPill());
 
     if (TabletMigrator) {
         ctx.Send(TabletMigrator, new TEvents::TEvPoisonPill());
+    }
+    if (LocalIndexMigratorId) {
+        ctx.Send(LocalIndexMigratorId, new TEvents::TEvPoisonPill());
+    }
+    if (IndexShadowDataRepairerId) {
+        ctx.Send(IndexShadowDataRepairerId, new TEvents::TEvPoisonPill());
     }
     for (TActorId schemeUploader : RunningExportSchemeUploaders) {
         ctx.Send(schemeUploader, new TEvents::TEvPoisonPill());
@@ -5089,11 +5937,16 @@ void TSchemeShard::Die(const TActorContext &ctx) {
     for (TActorId schemeQueryExecutor : RunningImportSchemeQueryExecutors) {
         ctx.Send(schemeQueryExecutor, new TEvents::TEvPoisonPill());
     }
+    for (TActorId restorer : RunningImportKesusRestorers) {
+        ctx.Send(restorer, new TEvents::TEvPoisonPill());
+    }
     for (TActorId continuousBackupCleaner : RunningContinuousBackupCleaners) {
         ctx.Send(continuousBackupCleaner, new TEvents::TEvPoisonPill());
     }
 
     IndexBuildPipes.Shutdown(ctx);
+    SetColumnConstraintPipes.Shutdown(ctx);
+    IncrementalRestorePipes.Shutdown(ctx);
     CdcStreamScanPipes.Shutdown(ctx);
     ShardDeleter.Shutdown(ctx);
     ParentDomainLink.Shutdown(ctx);
@@ -5102,6 +5955,8 @@ void TSchemeShard::Die(const TActorContext &ctx) {
         NTabletPipe::CloseClient(SelfId(), SAPipeClientId);
     }
 
+    UnsubscribeFromDatabaseSpace();
+
     PipeClientCache->Detach(ctx);
 
     if (BackgroundCompactionQueue)
@@ -5109,6 +5964,10 @@ void TSchemeShard::Die(const TActorContext &ctx) {
 
     if (BorrowedCompactionQueue) {
         BorrowedCompactionQueue->Shutdown(ctx);
+    }
+
+    if (ForcedCompactionQueue) {
+        ForcedCompactionQueue->Shutdown(ctx);
     }
 
     ClearTempDirsState();
@@ -5142,25 +6001,35 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     EnableBackgroundCompactionServerless = appData->FeatureFlags.GetEnableBackgroundCompactionServerless();
     EnableBorrowedSplitCompaction = appData->FeatureFlags.GetEnableBorrowedSplitCompaction();
     EnableMoveIndex = appData->FeatureFlags.GetEnableMoveIndex();
+    EnableRebuildIndex = appData->FeatureFlags.GetEnableRebuildIndex();
     EnableAlterDatabaseCreateHiveFirst = appData->FeatureFlags.GetEnableAlterDatabaseCreateHiveFirst();
     EnableStatistics = appData->FeatureFlags.GetEnableStatistics();
+    EnableWasmCompileController = appData->FeatureFlags.GetEnableWasmCompileController();
     EnableServerlessExclusiveDynamicNodes = appData->FeatureFlags.GetEnableServerlessExclusiveDynamicNodes();
     EnableAddColumsWithDefaults = appData->FeatureFlags.GetEnableAddColumsWithDefaults();
     EnableReplaceIfExistsForExternalEntities = appData->FeatureFlags.GetEnableReplaceIfExistsForExternalEntities();
     EnableTempTables = appData->FeatureFlags.GetEnableTempTables();
     EnableInitialUniqueIndex = appData->FeatureFlags.GetEnableUniqConstraint();
     EnableAddUniqueIndex = appData->FeatureFlags.GetEnableAddUniqueIndex();
+    EnableOnlineAddUniqueIndex = appData->FeatureFlags.GetEnableOnlineAddUniqueIndex();
+    EnableConsistentVectorIndexBuild = appData->FeatureFlags.GetEnableConsistentVectorIndexBuild();
+    EnableHnswIndex = appData->FeatureFlags.GetEnableHnswIndex();
     EnableFulltextIndex = appData->FeatureFlags.GetEnableFulltextIndex();
+    EnableCompactFulltextIndex = appData->FeatureFlags.GetEnableCompactFulltextIndex();
+    EnableJsonIndex = appData->FeatureFlags.GetEnableJsonIndex();
     EnableResourcePoolsOnServerless = appData->FeatureFlags.GetEnableResourcePoolsOnServerless();
     EnableExternalDataSourcesOnServerless = appData->FeatureFlags.GetEnableExternalDataSourcesOnServerless();
     EnableShred = appData->FeatureFlags.GetEnableDataErasure();
     EnableExternalSourceSchemaInference = appData->FeatureFlags.GetEnableExternalSourceSchemaInference();
+    EnableVectorIndexTtl = appData->FeatureFlags.GetEnableVectorIndexTtl();
 
     ConfigureCompactionQueues(appData->CompactionConfig, ctx);
     ConfigureStatsBatching(appData->SchemeShardConfig, ctx);
     ConfigureStatsOperations(appData->SchemeShardConfig, ctx);
     MaxCdcInitialScanShardsInFlight = appData->SchemeShardConfig.GetMaxCdcInitialScanShardsInFlight();
     MaxRestoreBuildIndexShardsInFlight = appData->SchemeShardConfig.GetMaxRestoreBuildIndexShardsInFlight();
+    MaxBuildIndexShardsInFlight = appData->SchemeShardConfig.GetMaxBuildIndexShardsInFlight();
+    MaxStoredIndexBuilds = appData->SchemeShardConfig.GetMaxStoredIndexBuilds();
     ConfigureCondErase(appData->SchemeShardConfig, ctx);
 
     SendStatsIntervalSecondsDedicated = appData->StatisticsConfig.GetBaseStatsSendIntervalSecondsDedicated();
@@ -5178,6 +6047,7 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     TControlBoard::RegisterSharedControl(AllowConditionalEraseOperations, icb.SchemeShardControls.AllowConditionalEraseOperations);
     TControlBoard::RegisterSharedControl(DisablePublicationsOfDropping, icb.SchemeShardControls.DisablePublicationsOfDropping);
     TControlBoard::RegisterSharedControl(FillAllocatePQ, icb.SchemeShardControls.FillAllocatePQ);
+    TControlBoard::RegisterSharedControl(TolerateOrphanedPaths, icb.SchemeShardControls.TolerateOrphanedPaths);
 
     TControlBoard::RegisterSharedControl(MaxCommitRedoMB, icb.TabletControls.MaxCommitRedoMB);
 
@@ -5195,16 +6065,18 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
 
     SysPartitionStatsCollector = Register(NSysView::CreatePartitionStatsCollector().Release());
 
+    StatsParserActorId = Register(CreateStatsParserActor(SelfId()));
+
     SplitSettings.Register(appData->Icb);
 
     BackupSettings.Register(appData->Icb);
+
+    IncrementalRestoreSettings.Register(appData->Icb);
 
     Executor()->RegisterExternalTabletCounters(TabletCountersPtr);
     Execute(CreateTxInitSchema(), ctx);
 
     SubscribeConsoleConfigs(ctx);
-
-    LoginHelper = Register(CreateLoginHelper(this->LoginProvider).Release());
 }
 
 // This is overriden as noop in order to activate the table only at the end of Init transaction
@@ -5214,7 +6086,11 @@ void TSchemeShard::DefaultSignalTabletActive(const TActorContext &ctx) {
 }
 
 void TSchemeShard::Cleanup(const TActorContext &ctx) {
-    Y_UNUSED(ctx);
+    for (const auto& [_, worker] : DatabaseFreezeWorkers) {
+        ctx.Send(worker, new TEvents::TEvPoisonPill);
+    }
+    DatabaseFreezeWorkers.clear();
+    DatabaseFreezeProgress.clear();
 }
 
 void TSchemeShard::Enqueue(STFUNC_SIG) {
@@ -5233,6 +6109,11 @@ void TSchemeShard::StateInit(STFUNC_SIG) {
         HFuncTraced(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse, Handle);
         HFunc(NConsole::TEvConsole::TEvConfigNotificationRequest, Handle);
         HFunc(TEvPrivate::TEvConsoleConfigsTimeout, Handle);
+
+        // These may arrive during StateInit after a reboot; re-dispatch happens in TTxInit.
+        IgnoreFunc(TEvDataShard::TEvIncrementalRestoreShardProgress);
+        IgnoreFunc(TEvTabletPipe::TEvClientConnected);
+        IgnoreFunc(TEvTabletPipe::TEvClientDestroyed);
 
     default:
         StateInitImpl(ev, SelfId());
@@ -5262,7 +6143,7 @@ void TSchemeShard::StateConfigure(STFUNC_SIG) {
         HFuncTraced(TEvSchemeShard::TEvNotifyTxCompletion, Handle);
         HFuncTraced(TEvSchemeShard::TEvCancelTx, Handle);
 
-        //pipes mgs
+        //pipes msg
         HFuncTraced(TEvTabletPipe::TEvClientConnected, Handle);
         HFuncTraced(TEvTabletPipe::TEvClientDestroyed, Handle);
         HFuncTraced(TEvTabletPipe::TEvServerConnected, Handle);
@@ -5275,10 +6156,10 @@ void TSchemeShard::StateConfigure(STFUNC_SIG) {
 
     default:
         if (!HandleDefaultEvents(ev, SelfId())) {
-            ALOG_WARN(NKikimrServices::FLAT_TX_SCHEMESHARD,
-                       "StateConfigure:"
-                           << " unhandled event type: " << ev->GetTypeRewrite()
-                           << " event: " << ev->ToString());
+            YDB_LOG_WARN("StateConfigure: unhandled event",
+                {"eventType", ev->GetTypeRewrite()},
+                {"event", ev->ToString()},
+            );
         }
     }
 }
@@ -5351,6 +6232,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvDataShard::TEvConditionalEraseRowsResponse, Handle);
 
         HFuncTraced(TEvPrivate::TEvServerlessStorageBilling, Handle);
+        HFuncTraced(TEvPrivate::TEvProgressTablePartitionsFormatSweep, Handle);
 
         HFuncTraced(NSysView::TEvSysView::TEvGetPartitionStats, Handle);
 
@@ -5370,6 +6252,8 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvSchemeShard::TEvProcessingRequest, Handle);
 
         HFuncTraced(TEvSchemeShard::TEvUpdateTenantSchemeShard, Handle);
+        HFuncTraced(TEvSchemeShard::TEvDatabaseFreeze, Handle);
+        HFuncTraced(TEvSchemeShard::TEvDatabaseFreezeResult, Handle);
 
         HFuncTraced(NSchemeBoard::NSchemeshardEvents::TEvUpdateAck, Handle);
 
@@ -5381,7 +6265,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvPersQueue::TEvProposeTransactionResult, Handle);
         HFuncTraced(TEvBlobDepot::TEvApplyConfigResult, Handle);
 
-        //pipes mgs
+        //pipes msg
         HFuncTraced(TEvTabletPipe::TEvClientConnected, Handle);
         HFuncTraced(TEvTabletPipe::TEvClientDestroyed, Handle);
         HFuncTraced(TEvTabletPipe::TEvServerConnected, Handle);
@@ -5397,6 +6281,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(NBackground::TEvListRequest, Handle);
         HFuncTraced(TEvPrivate::TEvExportSchemeUploadResult, Handle);
         HFuncTraced(TEvPrivate::TEvExportUploadMetadataResult, Handle);
+        HFuncTraced(TEvPrivate::TEvExportCompletionUploadResult, Handle);
 
         // namespace NImport {
         HFuncTraced(TEvImport::TEvCreateImportRequest, Handle);
@@ -5408,6 +6293,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvPrivate::TEvImportSchemeReady, Handle);
         HFuncTraced(TEvPrivate::TEvImportSchemaMappingReady, Handle);
         HFuncTraced(TEvPrivate::TEvImportSchemeQueryResult, Handle);
+        HFuncTraced(TEvPrivate::TEvImportKesusResult, Handle);
         // } // NImport
 
         // namespace NBackup {
@@ -5425,28 +6311,52 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvBackup::TEvGetBackupCollectionRestoreRequest, Handle);
         HFuncTraced(TEvBackup::TEvForgetBackupCollectionRestoreRequest, Handle);
         HFuncTraced(TEvBackup::TEvListBackupCollectionRestoresRequest, Handle);
+
+        HFuncTraced(TEvBackup::TEvGetFullBackupRequest, Handle);
+        HFuncTraced(TEvBackup::TEvForgetFullBackupRequest, Handle);
+        HFuncTraced(TEvBackup::TEvListFullBackupsRequest, Handle);
+        HFuncTraced(TEvPrivate::TEvFullBackupItemDone, Handle);
         // } // NBackup
 
 
         //namespace NIndexBuilder {
+        HFuncTraced(TEvSetColumnConstraint::TEvCreateRequest, Handle);
+        HFuncTraced(TEvSetColumnConstraint::TEvGetRequest, Handle);
+        HFuncTraced(TEvSetColumnConstraint::TEvListRequest, Handle);
+        HFuncTraced(TEvSetColumnConstraint::TEvForgetRequest, Handle);
+        HFuncTraced(TEvSetColumnConstraint::TEvCancelRequest, Handle);
+        HFuncTraced(TEvDataShard::TEvValidateRowConditionResponse, Handle);
         HFuncTraced(TEvIndexBuilder::TEvCreateRequest, Handle);
         HFuncTraced(TEvIndexBuilder::TEvGetRequest, Handle);
+        HFuncTraced(TEvIndexBuilder::TEvCheckHnswBuildGate, Handle);
         HFuncTraced(TEvIndexBuilder::TEvCancelRequest, Handle);
         HFuncTraced(TEvIndexBuilder::TEvForgetRequest, Handle);
         HFuncTraced(TEvIndexBuilder::TEvListRequest, Handle);
         HFuncTraced(TEvDataShard::TEvBuildIndexProgressResponse, Handle);
         HFuncTraced(TEvPrivate::TEvIndexBuildingMakeABill, Handle);
+        HFuncTraced(TEvPrivate::TEvProgressHnswIndexBuild, Handle);
         HFuncTraced(TEvDataShard::TEvSampleKResponse, Handle);
         HFuncTraced(TEvDataShard::TEvReshuffleKMeansResponse, Handle);
         HFuncTraced(TEvDataShard::TEvRecomputeKMeansResponse, Handle);
         HFuncTraced(TEvDataShard::TEvFilterKMeansResponse, Handle);
         HFuncTraced(TEvDataShard::TEvLocalKMeansResponse, Handle);
+        HFuncTraced(TEvDataShard::TEvDeltaKMeansResponse, Handle);
         HFuncTraced(TEvDataShard::TEvPrefixKMeansResponse, Handle);
         HFuncTraced(TEvIndexBuilder::TEvUploadSampleKResponse, Handle);
         HFuncTraced(TEvDataShard::TEvValidateUniqueIndexResponse, Handle);
         HFuncTraced(TEvDataShard::TEvBuildFulltextIndexResponse, Handle);
         HFuncTraced(TEvDataShard::TEvBuildFulltextDictResponse, Handle);
+        HFuncTraced(TEvIndexBuilder::TEvGetIndexStatsResponse, Handle);
         // } // NIndexBuilder
+
+        // namespace NForcedCompaction {
+        HFuncTraced(TEvForcedCompaction::TEvCreateRequest, Handle);
+        HFuncTraced(TEvForcedCompaction::TEvGetRequest, Handle);
+        HFuncTraced(TEvForcedCompaction::TEvCancelRequest, Handle);
+        HFuncTraced(TEvForcedCompaction::TEvForgetRequest, Handle);
+        HFuncTraced(TEvForcedCompaction::TEvListRequest, Handle);
+        HFuncTraced(TEvPrivate::TEvProgressForcedCompaction, Handle);
+        // } // NForcedCompaction
 
         //namespace NCdcStreamScan {
         HFuncTraced(TEvPrivate::TEvRunCdcStreamScan, Handle);
@@ -5456,7 +6366,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         //namespace NIncrementalRestore {
         HFuncTraced(TEvPrivate::TEvRunIncrementalRestore, Handle);
         HFuncTraced(TEvPrivate::TEvProgressIncrementalRestore, Handle);
-        HFuncTraced(TEvDataShard::TEvIncrementalRestoreResponse, Handle);
+        HFuncTraced(TEvDataShard::TEvIncrementalRestoreShardProgress, Handle);
         // } // NIncrementalRestore
 
         // namespace NLongRunningCommon {
@@ -5481,15 +6391,17 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvPrivate::TEvCleanDroppedPaths, Handle);
         HFuncTraced(TEvPrivate::TEvCleanDroppedSubDomains, Handle);
         HFuncTraced(TEvPrivate::TEvSubscribeToShardDeletion, Handle);
+        HFuncTraced(TEvPrivate::TEvMoveShardToStoragePool, Handle);
 
         // Test-only notification
         IgnoreFunc(TEvPrivate::TEvTestNotifySubdomainCleanup);
 
         HFuncTraced(TEvPrivate::TEvPersistTableStats, Handle);
+        HFuncTraced(TEvPrivate::TEvPeriodicTableStatsParsed, Handle);
+        HFuncTraced(TEvPrivate::TEvRevisitSplitMerge, Handle);
         HFuncTraced(TEvPrivate::TEvPersistTopicStats, Handle);
 
         HFuncTraced(TEvSchemeShard::TEvLogin, Handle);
-        HFuncTraced(TEvPrivate::TEvLoginFinalize, Handle);
         HFuncTraced(TEvSchemeShard::TEvListUsers, Handle);
 
         HFuncTraced(TEvDataShard::TEvProposeTransactionAttachResult, Handle);
@@ -5502,7 +6414,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvPrivate::TEvRetryNodeSubscribe, Handle);
 
         // shred
-        HFuncTraced(TEvSchemeShard::TEvWakeupToRunShred, ShredManager->WakeupToRunShred);
+        HFuncTraced(TEvSchemeShard::TEvWakeupToRunShred, Handle);
         HFuncTraced(TEvSchemeShard::TEvTenantShredRequest, Handle);
         HFuncTraced(TEvDataShard::TEvVacuumResult, Handle);
         HFuncTraced(TEvKeyValue::TEvVacuumResponse, Handle);
@@ -5513,15 +6425,20 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvBlobStorage::TEvControllerShredResponse, Handle);
         HFuncTraced(TEvSchemeShard::TEvWakeupToRunShredBSC, Handle);
 
+        // storage space state
+        HFuncTraced(TEvBlobStorage::TEvControllerDatabaseSpaceState, Handle);
+
+        HFuncTraced(NKikimr::NTestShard::TEvControlResponse, Handle);
+
         HFuncTraced(TEvPersQueue::TEvOffloadStatus, Handle);
         HFuncTraced(TEvPrivate::TEvContinuousBackupCleanerResult, Handle);
 
     default:
         if (!HandleDefaultEvents(ev, SelfId())) {
-            ALOG_WARN(NKikimrServices::FLAT_TX_SCHEMESHARD,
-                       "StateWork:"
-                           << " unhandled event type: " << ev->GetTypeRewrite()
-                           << " event: " << ev->ToString());
+            YDB_LOG_WARN("StateWork: unhandled event",
+                {"eventType", ev->GetTypeRewrite()},
+                {"event", ev->ToString()},
+            );
         }
         break;
     }
@@ -5533,10 +6450,10 @@ void TSchemeShard::BrokenState(STFUNC_SIG) {
         HFuncTraced(TEvTablet::TEvTabletDead, HandleTabletDead);
     default:
         if (!HandleDefaultEvents(ev, SelfId())) {
-            ALOG_WARN(NKikimrServices::FLAT_TX_SCHEMESHARD,
-                       "BrokenState:"
-                           << " unhandled event type: " << ev->GetTypeRewrite()
-                           << " event: " << ev->ToString());
+            YDB_LOG_WARN("BrokenState: unhandled event",
+                {"eventType", ev->GetTypeRewrite()},
+                {"event", ev->ToString()},
+            );
         }
         break;
     }
@@ -5548,6 +6465,9 @@ void TSchemeShard::DeleteSplitOp(TOperationId operationId, TTxState& txState) {
     TTableInfo::TPtr tableInfo = *Tables.FindPtr(txState.TargetPathId);
     Y_ABORT_UNLESS(tableInfo);
     tableInfo->FinishSplitMergeOp(operationId);
+
+    // A split/merge slot just freed -- let the fair scheduler hand it to a waiting table (edge-triggered).
+    ScheduleSplitMergeRevisit(TActivationContext::AsActorContext());
 }
 
 bool TSchemeShard::ShardIsUnderSplitMergeOp(const TShardIdx& idx) const {
@@ -5584,15 +6504,13 @@ TTxState &TSchemeShard::CreateTx(TOperationId opId, TTxState::ETxType txType, TP
     TTxState& txState = TxInFlight[opId];
     txState = TTxState(txType, targetPath, sourcePath);
     TabletCounters->Simple()[TxTypeInFlightCounter(txType)].Add(1);
-    IncrementPathDbRefCount(targetPath, "transaction target path");
-    if (sourcePath) {
-        IncrementPathDbRefCount(sourcePath, "transaction source path");
-    }
-    LOG_DEBUG_S(TActivationContext::AsActorContext(), NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    "CreateTx for txid " << opId
-                    << " type: " << TTxState::TypeName(txType)
-                    << " target path: " << targetPath
-                    << " source path: " << sourcePath);
+    txState.AcquirePathRefs(this);
+    YDB_LOG_DEBUG("CreateTx for txid",
+        {"txId", opId},
+        {"type", TTxState::TypeName(txType)},
+        {"targetPath", targetPath},
+        {"sourcePath", sourcePath},
+    );
     return txState;
 }
 
@@ -5616,8 +6534,9 @@ void TSchemeShard::RemoveTx(const TActorContext &ctx, NIceDb::TNiceDb &db, TOper
         return;
     }
 
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "RemoveTx for txid " << opId);
-    auto pathId = txState->TargetPathId;
+    YDB_LOG_DEBUG_CTX(ctx, "RemoveTx for txid",
+        {"txId", opId},
+    );
 
     PersistRemoveTx(db, opId, *txState);
     TabletCounters->Simple()[TxTypeInFlightCounter(txState->TxType)].Sub(1);
@@ -5628,10 +6547,7 @@ void TSchemeShard::RemoveTx(const TActorContext &ctx, NIceDb::TNiceDb &db, TOper
         TabletCounters->Cumulative()[TxTypeFinishedCounter(txState->TxType)].Increment(1);
     }
 
-    DecrementPathDbRefCount(pathId, "remove txstate target path");
-    if (txState->SourcePathId) {
-        DecrementPathDbRefCount(txState->SourcePathId, "remove txstate source path");
-    }
+    // TargetPathRef/SourcePathRef are released by TxInFlight.erase below
 
     // Check if this operation is part of an incremental restore and notify completion
     if (TxIdToIncrementalRestore.contains(opId.GetTxId())) {
@@ -5658,19 +6574,21 @@ void TSchemeShard::ExamineTreeVFS(TPathId nodeId, std::function<void (TPathEleme
     TPathElement::TPtr node = PathsById.at(nodeId);
     Y_ABORT_UNLESS(node);
 
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "ExamineTreeVFS visit path id " << nodeId <<
-                " name: " << node->Name <<
-                " type: " << NKikimrSchemeOp::EPathType_Name(node->PathType) <<
-                " state: " << NKikimrSchemeOp::EPathState_Name(node->PathState) <<
-                " stepDropped: " << node->StepDropped <<
-                " droppedTxId: " << node->DropTxId <<
-                " parent: " << node->ParentPathId);
+    YDB_LOG_DEBUG_CTX(ctx, "ExamineTreeVFS visit path",
+        {"pathId", nodeId},
+        {"name", node->Name},
+        {"type", NKikimrSchemeOp::EPathType_Name(node->PathType)},
+        {"state", NKikimrSchemeOp::EPathState_Name(node->PathState)},
+        {"stepDropped", node->StepDropped},
+        {"droppedTxId", node->DropTxId},
+        {"parentPathId", node->ParentPathId},
+    );
 
     // node dropped and no hidden tx is in fly
     if (node->Dropped() && !Operations.contains(node->DropTxId)) {
-        LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    "ExamineTreeVFS skip path id " << nodeId);
+        YDB_LOG_DEBUG_CTX(ctx, "ExamineTreeVFS skip path",
+            {"pathId", nodeId},
+        );
 
         if (node->IsTable()) { //lets check indexes
             for (auto childrenIt: node->GetChildren()) {
@@ -5680,8 +6598,9 @@ void TSchemeShard::ExamineTreeVFS(TPathId nodeId, std::function<void (TPathEleme
         return;
     }
 
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "ExamineTreeVFS run path id: " << nodeId);
+    YDB_LOG_DEBUG_CTX(ctx, "ExamineTreeVFS run path",
+        {"pathId", nodeId},
+    );
 
     func(node);
 
@@ -5842,8 +6761,19 @@ void TSchemeShard::UncountNode(TPathElement::TPtr node) {
     case TPathElement::EPathType::EPathTypeSecret:
         TabletCounters->Simple()[COUNTER_SECRET_COUNT].Sub(1);
         break;
-    case TPathElement::EPathType::EPathTypeStreamingQuery:
+    case TPathElement::EPathType::EPathTypeStreamingQuery: {
         TabletCounters->Simple()[COUNTER_STREAMING_QUERY_COUNT].Sub(1);
+        const auto it = StreamingQueries.find(node->PathId);
+        if (it != StreamingQueries.end()) {
+            const auto& props = it->second->Properties.GetProperties();
+            if (const auto runIt = props.find("run"); runIt != props.end() && runIt->second == "true") {
+                TabletCounters->Simple()[COUNTER_RUNNING_STREAMING_QUERY_COUNT].Sub(1);
+            }
+        }
+        break;
+    }
+    case TPathElement::EPathType::EPathTypeTestShardSet:
+        TabletCounters->Simple()[COUNTER_TEST_SHARD_SET_COUNT].Sub(1);
         break;
     case TPathElement::EPathType::EPathTypeInvalid:
         Y_ABORT("impossible path type");
@@ -5851,8 +6781,9 @@ void TSchemeShard::UncountNode(TPathElement::TPtr node) {
 }
 
 void TSchemeShard::MarkAsMigrated(TPathElement::TPtr node, const TActorContext &ctx) {
-    LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-               "Mark as Migrated path id " << node->PathId);
+    YDB_LOG_WARN_CTX(ctx, "Mark as Migrated path",
+        {"pathId", node->PathId},
+    );
 
     Y_ABORT_UNLESS(!node->Dropped());
     Y_VERIFY_S(PathsById.contains(ResolvePathIdForDomain(node)),
@@ -5871,9 +6802,10 @@ void TSchemeShard::MarkAsMigrated(TPathElement::TPtr node, const TActorContext &
 }
 
 void TSchemeShard::MarkAsDropping(TPathElement::TPtr node, TTxId txId, const TActorContext &ctx) {
-    LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Mark as Dropping path id " << node->PathId <<
-                " by tx: " << txId);
+    YDB_LOG_WARN_CTX(ctx, "Mark as Dropping path",
+        {"txId", txId},
+        {"pathId", node->PathId},
+    );
     if (!node->Dropped()) {
         node->PathState = TPathElement::EPathState::EPathStateDrop;
         node->DropTxId = txId;
@@ -5939,11 +6871,24 @@ void TSchemeShard::DropNode(TPathElement::TPtr node, TStepId step, TTxId txId, N
             // and all operations have been completed.
             break;
         case TPathElement::EPathType::EPathTypeBlobDepot:
-            Y_ABORT("not implemented");
+            AbortUnimplementedSchemeOperation<NKikimrSchemeOp::ESchemeOpDropBlobDepot>();
+        case TPathElement::EPathType::EPathTypeTestShardSet:
+            PersistRemoveTestShardSet(db, node->PathId);
+            break;
+        case TPathElement::EPathType::EPathTypeStreamingQuery:
+            PersistRemoveStreamingQuery(db, node->PathId);
+            break;
         default:
             // not all path types support removal
             break;
     }
+
+    // If there was a pending AlterUserAttributes in progress when the path was dropped,
+    // the UserAttributesAlterData rows in the local DB must be cleaned up explicitly.
+    // PersistUserAttributes(..., nullptr) only removes UserAttributes rows and returns early
+    // without touching UserAttributesAlterData, which would leave them orphaned and cause
+    // a Y_VERIFY_S crash in ReadEverything on restart.
+    PersistRemoveUserAttributesAlter(db, node);
 
     PersistUserAttributes(db, node->PathId, node->UserAttrs, nullptr);
 }
@@ -5968,12 +6913,36 @@ TString TSchemeShard::FillBackupTxBody(TPathId pathId, const NKikimrSchemeOp::TB
     return txBody;
 }
 
+void TSchemeShard::Handle(TEvDataShard::TEvCompactTableResult::TPtr &ev, const TActorContext &ctx) {
+    switch (static_cast<ECompactionType>(ev->Cookie)) {
+    case ECompactionType::Unspecified: // Backward compatibility for 0, handle like both Background and Forced.
+        // For background compaction, it doesn't matter who started compaction.
+        HandleBackgroundCompactionResult(ev, ctx);
+        // For forced compaction, shards without a known compact operation will be ignored.
+        HandleForcedCompactionResult(ev, ctx);
+        break;
+    case ECompactionType::Background:
+        HandleBackgroundCompactionResult(ev, ctx);
+        break;
+    case ECompactionType::Forced:
+        HandleForcedCompactionResult(ev, ctx);
+        break;
+    default:
+        YDB_LOG_WARN_CTX(ctx, "Got TEvDataShard::TEvCompactTableResult with unknown cookie",
+            {"cookie", ev->Cookie},
+            {"tablet", ev->Get()->Record.GetTabletId()},
+            {"schemeshard", TabletID()},
+        );
+        break;
+    }
+}
+
 void TSchemeShard::Handle(TEvDataShard::TEvSchemaChanged::TPtr& ev, const TActorContext &ctx) {
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Handle TEvSchemaChanged"
-                    << ", tabletId: " << TabletID()
-                    << ", at schemeshard: " << TabletID()
-                    << ", message: " << ev->Get()->Record.ShortDebugString());
+    YDB_LOG_DEBUG_CTX(ctx, "Handle TEvSchemaChanged",
+        {"tablet", TabletID()},
+        {"message", ev->Get()->Record.ShortDebugString()},
+        {"schemeshard", TabletID()},
+    );
 
     const auto txId = TTxId(ev->Get()->Record.GetTxId());
     const auto tableId = TTabletId(ev->Get()->Record.GetOrigin());
@@ -5981,10 +6950,11 @@ void TSchemeShard::Handle(TEvDataShard::TEvSchemaChanged::TPtr& ev, const TActor
     TActorId ackTo = ev->Get()->GetSource();
 
     if (!Operations.contains(txId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvDataShard::TEvSchemaChanged"
-                   << " for unknown txId " <<  txId
-                   << " message# " << ev->Get()->Record.DebugString());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvDataShard::TEvSchemaChanged for unknown txId",
+            {"txId", txId},
+            {"message", ev->Get()->Record.DebugString()},
+            {"schemeshard", TabletID()},
+        );
 
         auto event = MakeHolder<TEvDataShard::TEvSchemaChangedResult>(ui64(txId));
         ctx.Send(ackTo, event.Release());
@@ -5993,10 +6963,11 @@ void TSchemeShard::Handle(TEvDataShard::TEvSchemaChanged::TPtr& ev, const TActor
 
     auto partId = Operations.at(txId)->FindRelatedPartByTabletId(tableId, ctx);
     if (partId == InvalidSubTxId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvDataShard::TEvSchemaChanged"
-                   << " for unknown part in txId: " <<  txId
-                   << " message# " << ev->Get()->Record.DebugString());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvDataShard::TEvSchemaChanged for unknown part in txId",
+            {"txId", txId},
+            {"message", ev->Get()->Record.DebugString()},
+            {"schemeshard", TabletID()},
+        );
 
         auto event = MakeHolder<TEvDataShard::TEvSchemaChangedResult>(ui64(txId));
         ctx.Send(ackTo, event.Release());
@@ -6007,10 +6978,10 @@ void TSchemeShard::Handle(TEvDataShard::TEvSchemaChanged::TPtr& ev, const TActor
 }
 
 void TSchemeShard::Handle(TEvDataShard::TEvStateChanged::TPtr &ev, const TActorContext &ctx) {
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Handle TEvStateChanged"
-                    << ", at schemeshard: " << TabletID()
-                    << ", message: " << ev->Get()->Record.ShortDebugString());
+    YDB_LOG_DEBUG_CTX(ctx, "Handle TEvStateChanged",
+        {"message", ev->Get()->Record.ShortDebugString()},
+        {"schemeshard", TabletID()},
+    );
 
     Execute(CreateTxShardStateChanged(ev), ctx);
 }
@@ -6020,10 +6991,11 @@ void TSchemeShard::Handle(TEvDataShard::TEvInitSplitMergeDestinationAck::TPtr& e
     const auto txId = TTxId(ev->Get()->Record.GetOperationCookie());
     const auto tabletId = TTabletId(ev->Get()->Record.GetTabletId());
     if (!Operations.contains(txId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got InitSplitMergeDestinationAck"
-                   << " for unknown txId " << txId
-                   << " datashard " << tabletId);
+        YDB_LOG_WARN_CTX(ctx, "Got InitSplitMergeDestinationAck for unknown txId",
+            {"txId", txId},
+            {"datashard", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -6034,10 +7006,11 @@ void TSchemeShard::Handle(TEvDataShard::TEvSplitAck::TPtr& ev, const TActorConte
     const auto txId = TTxId(ev->Get()->Record.GetOperationCookie());
     const auto tabletId = TTabletId(ev->Get()->Record.GetTabletId());
     if (!Operations.contains(txId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got SplitAck"
-                   << " for unknown txId " << txId
-                   << " datashard " << tabletId);
+        YDB_LOG_WARN_CTX(ctx, "Got SplitAck for unknown txId",
+            {"txId", txId},
+            {"datashard", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -6048,10 +7021,11 @@ void TSchemeShard::Handle(TEvDataShard::TEvSplitPartitioningChangedAck::TPtr& ev
     const auto txId = TTxId(ev->Get()->Record.GetOperationCookie());
     const auto tabletId = TTabletId(ev->Get()->Record.GetTabletId());
     if (!Operations.contains(txId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvSplitPartitioningChangedAck"
-                   << " for unknown txId " << txId
-                   << " datashard " << tabletId);
+        YDB_LOG_WARN_CTX(ctx, "Got TEvSplitPartitioningChangedAck for unknown txId",
+            {"txId", txId},
+            {"datashard", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -6072,7 +7046,7 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvInitRootShard::TPtr& ev, const TAct
 
 void TSchemeShard::Handle(NKikimr::NOlap::NBackground::TEvRemoveSession::TPtr& ev, const TActorContext& ctx) {
     auto txRemove = BackgroundSessionsManager->TxRemove(ev->Get()->GetClassName(), ev->Get()->GetIdentifier());
-    AFL_VERIFY(!!txRemove);
+    YDB_LOG_VERIFY(!!txRemove);
     Execute(txRemove.release(), ctx);
 }
 
@@ -6093,10 +7067,10 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvModifySchemeTransaction::TPtr &ev, 
 
         ctx.Send(ev->Sender, result.Release());
 
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Schema modification rejected because of ReadOnly mode"
-                       << ", at tablet: " << selfId
-                       << " txid: " << txId);
+        YDB_LOG_WARN_CTX(ctx, "Schema modification rejected because of ReadOnly mode",
+            {"txId", txId},
+            {"schemeshard", selfId},
+        );
         return;
     }
 
@@ -6105,10 +7079,10 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvModifySchemeTransaction::TPtr &ev, 
 
 void TSchemeShard::Handle(TEvSchemeShard::TEvProcessingRequest::TPtr& ev, const TActorContext& ctx) {
     const auto processor = ev->Get()->RestoreProcessor();
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-        "TSchemeShard::Handle"
-        << ", at schemeshard: " << TabletID()
-        << ", processor: " << (processor ? processor->DebugString() : "nullptr"));
+    YDB_LOG_DEBUG_CTX(ctx, "TSchemeShard::Handle TEvProcessingRequest",
+        {"processor", (processor ? processor->DebugString() : "nullptr")},
+        {"schemeshard", TabletID()},
+    );
     if (processor) {
         NKikimrScheme::TEvProcessingResponse result;
         processor->Process(*this, result);
@@ -6121,9 +7095,10 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvProcessingRequest::TPtr& ev, const 
 void TSchemeShard::Handle(TEvPrivate::TEvProgressOperation::TPtr &ev, const TActorContext &ctx) {
     const auto txId = TTxId(ev->Get()->TxId);
     if (!Operations.contains(txId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvPrivate::TEvProgressOperation"
-                   << " for unknown txId " << txId);
+        YDB_LOG_WARN_CTX(ctx, "Got TEvPrivate::TEvProgressOperation for unknown txId",
+            {"txId", txId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -6135,21 +7110,22 @@ void TSchemeShard::Handle(TEvDataShard::TEvProposeTransactionAttachResult::TPtr&
 {
     const auto txId = TTxId(ev->Get()->Record.GetTxId());
     if (!Operations.contains(txId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvDataShard::TEvProposeTransactionAttachResult"
-                   << " for unknown txId: " << txId
-                   << " message: " << ev->Get()->Record.ShortDebugString());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvDataShard::TEvProposeTransactionAttachResult for unknown txId",
+            {"txId", txId},
+            {"message", ev->Get()->Record.ShortDebugString()},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
     auto tabletId = TTabletId(ev->Get()->Record.GetTabletId());
     TSubTxId partId = Operations.at(txId)->FindRelatedPartByTabletId(tabletId, ctx);
     if (partId == InvalidSubTxId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvDataShard::TEvProposeTransactionAttachResult but partId is unknown"
-                       << ", for txId: " << txId
-                       << ", tabletId: " << tabletId
-                       << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvDataShard::TEvProposeTransactionAttachResult but partId is unknown",
+            {"txId", txId},
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -6160,11 +7136,11 @@ void TSchemeShard::Handle(TEvTabletPipe::TEvClientConnected::TPtr &ev, const TAc
     const auto tabletId = TTabletId(ev->Get()->TabletId);
     const TActorId clientId = ev->Get()->ClientId;
 
-    LOG_TRACE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Handle TEvClientConnected"
-                    << ", tabletId: " << tabletId
-                    << ", status: " << NKikimrProto::EReplyStatus_Name(ev->Get()->Status)
-                    << ", at schemeshard: " << TabletID());
+    YDB_LOG_TRACE_CTX(ctx, "Handle TEvClientConnected, connect to tablet",
+        {"tablet", tabletId},
+        {"status", NKikimrProto::EReplyStatus_Name(ev->Get()->Status)},
+        {"schemeshard", TabletID()},
+    );
 
     Y_ABORT_UNLESS(ev->Get()->Leader);
 
@@ -6174,6 +7150,17 @@ void TSchemeShard::Handle(TEvTabletPipe::TEvClientConnected::TPtr &ev, const TAc
 
     if (IndexBuildPipes.Has(clientId)) {
         Execute(CreatePipeRetry(IndexBuildPipes.GetOwnerId(clientId), IndexBuildPipes.GetTabletId(clientId)), ctx);
+        return;
+    }
+
+    if (SetColumnConstraintPipes.Has(clientId)) {
+        Execute(CreatePipeRetrySetColumnConstraint(SetColumnConstraintPipes.GetOwnerId(clientId), SetColumnConstraintPipes.GetTabletId(clientId)), ctx);
+        return;
+    }
+
+    if (IncrementalRestorePipes.Has(clientId)) {
+        RetryIncrementalRestorePipe(IncrementalRestorePipes.GetOwnerId(clientId),
+                                    IncrementalRestorePipes.GetTabletId(clientId), ctx);
         return;
     }
 
@@ -6197,14 +7184,17 @@ void TSchemeShard::Handle(TEvTabletPipe::TEvClientConnected::TPtr &ev, const TAc
         return;
     }
 
-    LOG_INFO_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-               "Failed to connect"
-                   << ", to tablet: " << tabletId
-                   << ", at schemeshard: " << TabletID());
+    YDB_LOG_INFO_CTX(ctx, "Failed to connect to tablet",
+        {"tablet", tabletId},
+        {"schemeshard", TabletID()},
+    );
 
     BorrowedCompactionHandleDisconnect(tabletId, clientId);
     ConditionalEraseHandleDisconnect(tabletId, clientId, ctx);
-    ShredManager->HandleDisconnect(tabletId, clientId, ctx);
+    if (IsDomainSchemeShard) {
+        RootShredManager->HandleDisconnect(tabletId, clientId, ctx);
+    }
+    TenantShredManager->HandleDisconnect(tabletId, clientId, ctx);
     RestartPipeTx(tabletId, ctx);
 }
 
@@ -6212,24 +7202,36 @@ void TSchemeShard::Handle(TEvTabletPipe::TEvServerConnected::TPtr &ev, const TAc
     Y_UNUSED(ev);
     Y_UNUSED(ctx);
 
-    LOG_TRACE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Pipe server connected"
-                    << ", at tablet: " << ev->Get()->TabletId);
+    YDB_LOG_TRACE_CTX(ctx, "Pipe server connected",
+        {"tablet", ev->Get()->TabletId},
+        {"schemeshard", TabletID()},
+    );
 }
 
 void TSchemeShard::Handle(TEvTabletPipe::TEvClientDestroyed::TPtr &ev, const TActorContext &ctx) {
     const auto tabletId = TTabletId(ev->Get()->TabletId);
     const TActorId clientId = ev->Get()->ClientId;
 
-    LOG_TRACE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Client pipe"
-                    << ", to tablet: " << tabletId
-                    << ", from:" << TabletID() << " is reset");
+    YDB_LOG_TRACE_CTX(ctx, "Client pipe is reset",
+        {"tablet", tabletId},
+        {"schemeshard", TabletID()},
+    );
 
     PipeClientCache->OnDisconnect(ev);
 
     if (IndexBuildPipes.Has(clientId)) {
         Execute(CreatePipeRetry(IndexBuildPipes.GetOwnerId(clientId), IndexBuildPipes.GetTabletId(clientId)), ctx);
+        return;
+    }
+
+    if (SetColumnConstraintPipes.Has(clientId)) {
+        Execute(CreatePipeRetrySetColumnConstraint(SetColumnConstraintPipes.GetOwnerId(clientId), SetColumnConstraintPipes.GetTabletId(clientId)), ctx);
+        return;
+    }
+
+    if (IncrementalRestorePipes.Has(clientId)) {
+        RetryIncrementalRestorePipe(IncrementalRestorePipes.GetOwnerId(clientId),
+                                    IncrementalRestorePipes.GetTabletId(clientId), ctx);
         return;
     }
 
@@ -6255,35 +7257,42 @@ void TSchemeShard::Handle(TEvTabletPipe::TEvClientDestroyed::TPtr &ev, const TAc
 
     BorrowedCompactionHandleDisconnect(tabletId, clientId);
     ConditionalEraseHandleDisconnect(tabletId, clientId, ctx);
-    ShredManager->HandleDisconnect(tabletId, clientId, ctx);
+    if (IsDomainSchemeShard) {
+        RootShredManager->HandleDisconnect(tabletId, clientId, ctx);
+    }
+    TenantShredManager->HandleDisconnect(tabletId, clientId, ctx);
     RestartPipeTx(tabletId, ctx);
 }
 
-void TSchemeShard::Handle(TEvTabletPipe::TEvServerDisconnected::TPtr &, const TActorContext &ctx) {
-    LOG_TRACE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Server pipe is reset"
-                    << ", at schemeshard: " << TabletID());
+void TSchemeShard::Handle(TEvTabletPipe::TEvServerDisconnected::TPtr &ev, const TActorContext &ctx) {
+    YDB_LOG_TRACE_CTX(ctx, "Server pipe is reset",
+        {"tablet", ev->Get()->TabletId},
+        {"schemeshard", TabletID()},
+    );
 }
 
 void TSchemeShard::Handle(TEvSchemeShard::TEvSyncTenantSchemeShard::TPtr& ev, const TActorContext& ctx) {
     const auto& record = ev->Get()->Record;
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "Handle TEvSyncTenantSchemeShard, at schemeshard: " << TabletID()
-        << ", msg: " << record.ShortDebugString()
+    YDB_LOG_DEBUG_CTX(ctx, "Handle TEvSyncTenantSchemeShard",
+        {"message", record.ShortDebugString()},
+        {"schemeshard", TabletID()},
     );
-    Y_VERIFY_S(IsDomainSchemeShard, "unexpected message: schemeshard: " << TabletID() << " mgs: " << record.DebugString());
+    Y_VERIFY_S(IsDomainSchemeShard, "unexpected message: schemeshard: " << TabletID() << " msg: " << record.DebugString());
 
     const TPathId pathId(record.GetDomainSchemeShard(), record.GetDomainPathId());
 
     if (!SubDomains.contains(pathId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "Handle TEvSyncTenantSchemeShard, at schemeshard: " << TabletID()
-            << ", ignore spurious message from dropped subdomain's schemeshard (partial cleanup)" << pathId
+        YDB_LOG_WARN_CTX(ctx, "Handle TEvSyncTenantSchemeShard: ignore spurious message from dropped subdomain's schemeshard (partial cleanup)",
+            {"subdomainPathId", pathId},
+            {"schemeshard", TabletID()},
         );
         return;
     }
 
     if (!PathsById.contains(pathId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "Handle TEvSyncTenantSchemeShard, at schemeshard: " << TabletID()
-            << ", ignore spurious message from dropped subdomain's schemeshard (full cleanup)" << pathId
+        YDB_LOG_WARN_CTX(ctx, "Handle TEvSyncTenantSchemeShard: ignore spurious message from dropped subdomain's schemeshard (full cleanup)",
+            {"subdomainPathId", pathId},
+            {"schemeshard", TabletID()},
         );
         return;
     }
@@ -6293,8 +7302,9 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvSyncTenantSchemeShard::TPtr& ev, co
         // but before being able to begin subdomain cleanup. Then, if tenant schemeshard tablet is still alive,
         // it will detect disconnect error in pipe-to-parent, re-establish connection and send TEvSyncTenantSchemeShard.
         // Root schemeshard should ignore it and should not register dropped subdomain in subdomain links again.
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "Handle TEvSyncTenantSchemeShard, at schemeshard: " << TabletID()
-            << ", ignore spurious message from dropped subdomain's schemeshard (pre cleanup)" << pathId
+        YDB_LOG_WARN_CTX(ctx, "Handle TEvSyncTenantSchemeShard: ignore spurious message from dropped subdomain's schemeshard (pre cleanup)",
+            {"subdomainPathId", pathId},
+            {"schemeshard", TabletID()},
         );
         return;
     }
@@ -6306,22 +7316,22 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvSyncTenantSchemeShard::TPtr& ev, co
 
 void TSchemeShard::Handle(TEvSchemeShard::TEvUpdateTenantSchemeShard::TPtr& ev, const TActorContext& ctx) {
     const auto& record = ev->Get()->Record;
-    LOG_INFO_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-               "Handle TEvUpdateTenantSchemeShard"
-                   << ", at schemeshard: " << TabletID()
-                   << ", msg: " << record.ShortDebugString());
-    Y_VERIFY_S(!IsDomainSchemeShard, "unexpected message: schemeshard: " << TabletID() << " mgs: " << record.DebugString());
+    YDB_LOG_INFO_CTX(ctx, "Handle TEvUpdateTenantSchemeShard",
+        {"message", record.ShortDebugString()},
+        {"schemeshard", TabletID()},
+    );
+    Y_VERIFY_S(!IsDomainSchemeShard, "unexpected message: schemeshard: " << TabletID() << " msg: " << record.DebugString());
 
     Execute(CreateTxUpdateTenant(ev), ctx);
 }
 
 void TSchemeShard::Handle(NSchemeBoard::NSchemeshardEvents::TEvUpdateAck::TPtr& ev, const TActorContext& ctx) {
     const auto& record = ev->Get()->Record;
-    LOG_INFO_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-               "Handle TEvUpdateAck"
-                   << ", at schemeshard: " << TabletID()
-                   << ", msg: " << record.ShortDebugString()
-                   << ", cookie: " << ev->Cookie);
+    YDB_LOG_INFO_CTX(ctx, "Handle TEvUpdateAck",
+        {"message", record.ShortDebugString()},
+        {"cookie", ev->Cookie},
+        {"schemeshard", TabletID()},
+    );
 
     const auto pathId = TPathId(ev->Get()->Record.GetPathOwnerId(), ev->Get()->Record.GetLocalPathId());
     if (DelayedInitTenantReply && DelayedInitTenantDestination && pathId == RootPathId()) {
@@ -6336,10 +7346,10 @@ void TSchemeShard::Handle(NSchemeBoard::NSchemeshardEvents::TEvUpdateAck::TPtr& 
     }
 
     if (!Operations.contains(txId) && !Publications.contains(txId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvUpdateAck"
-                   << " for unknown txId " << txId
-                   << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvUpdateAck for unknown txId",
+            {"txId", txId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -6351,19 +7361,19 @@ void TSchemeShard::Handle(TEvTxProcessing::TEvPlanStep::TPtr &ev, const TActorCo
 }
 
 void TSchemeShard::Handle(TEvHive::TEvCreateTabletReply::TPtr &ev, const TActorContext &ctx) {
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Handle TEvCreateTabletReply"
-                << " at schemeshard: " << TabletID()
-                << " message: " << ev->Get()->Record.ShortDebugString());
+    YDB_LOG_DEBUG_CTX(ctx, "Handle TEvCreateTabletReply",
+        {"schemeshard", TabletID()},
+        {"message", ev->Get()->Record.ShortDebugString()},
+    );
 
     auto shardIdx = TShardIdx(ev->Get()->Record.GetOwner(),
                               TLocalShardIdx(ev->Get()->Record.GetOwnerIdx()));
 
     if (!ShardInfos.contains(shardIdx)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvCreateTabletReply"
-                   << " for unknown shard idx " <<  shardIdx
-                   << " tabletId " << ev->Get()->Record.GetTabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvCreateTabletReply for unknown shard idx",
+            {"shardIdx", shardIdx},
+            {"tablet", ev->Get()->Record.GetTabletID()},
+        );
         return;
     }
 
@@ -6371,23 +7381,23 @@ void TSchemeShard::Handle(TEvHive::TEvCreateTabletReply::TPtr &ev, const TActorC
     const auto txId = shardInfo.CurrentTxId;
 
     if (!Operations.contains(txId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvCreateTabletReply"
-                   << " for unknown txId: " << txId
-                   << ", shardIdx: " << shardIdx
-                   << ", tabletId: " << ev->Get()->Record.GetTabletID()
-                   << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvCreateTabletReply for unknown txId",
+            {"txId", txId},
+            {"shardIdx", shardIdx},
+            {"tablet", ev->Get()->Record.GetTabletID()},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
     TSubTxId partId = Operations.at(txId)->FindRelatedPartByShardIdx(shardIdx, ctx);
     if (partId == InvalidSubTxId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvCreateTabletReply but partId in unknown"
-                       << ", for txId: " << txId
-                       << ", shardIdx: " << shardIdx
-                       << ", tabletId: " << ev->Get()->Record.GetTabletID()
-                       << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvCreateTabletReply but partId is unknown",
+            {"txId", txId},
+            {"shardIdx", shardIdx},
+            {"tablet", ev->Get()->Record.GetTabletID()},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -6398,10 +7408,10 @@ void TSchemeShard::Handle(TEvHive::TEvAdoptTabletReply::TPtr &ev, const TActorCo
     auto shardIdx = MakeLocalId(TLocalShardIdx(ev->Get()->Record.GetOwnerIdx()));      // internal id
 
     if (!ShardInfos.contains(shardIdx)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvAdoptTabletReply"
-                   << " for unknown shard idx " <<  shardIdx
-                   << " tabletId " << ev->Get()->Record.GetTabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvAdoptTabletReply for unknown shard idx",
+            {"shardIdx", shardIdx},
+            {"tablet", ev->Get()->Record.GetTabletID()},
+        );
         return;
     }
 
@@ -6409,11 +7419,11 @@ void TSchemeShard::Handle(TEvHive::TEvAdoptTabletReply::TPtr &ev, const TActorCo
     const auto txId = shardInfo.CurrentTxId;
 
     if (!Operations.contains(txId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvAdoptTabletReply"
-                   << " for unknown txId " << txId
-                   << " shardIdx " << shardIdx
-                   << " tabletId " << ev->Get()->Record.GetTabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvAdoptTabletReply for unknown txId",
+            {"txId", txId},
+            {"shardIdx", shardIdx},
+            {"tablet", ev->Get()->Record.GetTabletID()},
+        );
 
         return;
     }
@@ -6422,10 +7432,10 @@ void TSchemeShard::Handle(TEvHive::TEvAdoptTabletReply::TPtr &ev, const TActorCo
 }
 
 void TSchemeShard::Handle(TEvHive::TEvDeleteTabletReply::TPtr &ev, const TActorContext &ctx) {
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Free tablet reply"
-                    << ", message: " << ev->Get()->Record.ShortDebugString()
-                    << ", at schemeshard: " << TabletID());
+    YDB_LOG_DEBUG_CTX(ctx, "Free tablet reply",
+        {"message", ev->Get()->Record.ShortDebugString()},
+        {"schemeshard", TabletID()},
+    );
 
     Execute(CreateTxDeleteTabletReply(ev), ctx);
 }
@@ -6433,20 +7443,20 @@ void TSchemeShard::Handle(TEvHive::TEvDeleteTabletReply::TPtr &ev, const TActorC
 void TSchemeShard::Handle(TEvHive::TEvDeleteOwnerTabletsReply::TPtr &ev, const TActorContext &ctx) {
     auto& record = ev->Get()->Record;
 
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Free owner tablets reply"
-                    << ", message: " << record.ShortDebugString()
-                    << ", at schemeshard: " << TabletID());
+    YDB_LOG_DEBUG_CTX(ctx, "Free owner tablets reply",
+        {"message", record.ShortDebugString()},
+        {"schemeshard", TabletID()},
+    );
 
     const auto txId = TTxId(record.GetTxId());
 
     if (!Operations.contains(txId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvDeleteOwnerTabletsReply"
-                       << " for unknown txId " << txId
-                       << " ownerID " << record.GetOwner()
-                       << " form hive " << record.GetOrigin()
-                       << " at schemeshard " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvDeleteOwnerTabletsReply for unknown txId",
+            {"txId", txId},
+            {"ownerId", record.GetOwner()},
+            {"hive", record.GetOrigin()},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -6456,19 +7466,19 @@ void TSchemeShard::Handle(TEvHive::TEvDeleteOwnerTabletsReply::TPtr &ev, const T
 void TSchemeShard::Handle(TEvHive::TEvUpdateTabletsObjectReply::TPtr &ev, const TActorContext &ctx) {
     auto& record = ev->Get()->Record;
 
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Update tablets object reply"
-                    << ", message: " << record.ShortDebugString()
-                    << ", at schemeshard: " << TabletID());
+    YDB_LOG_DEBUG_CTX(ctx, "Update tablets object reply",
+        {"message", record.ShortDebugString()},
+        {"schemeshard", TabletID()},
+    );
 
     const auto txId = TTxId(record.GetTxId());
     const auto partId = TSubTxId(record.GetTxPartId());
 
     if (!Operations.contains(txId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvUpdateTabletsObjectReply"
-                       << " for unknown txId " << txId
-                       << " at schemeshard " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvUpdateTabletsObjectReply for unknown txId",
+            {"txId", txId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -6478,28 +7488,28 @@ void TSchemeShard::Handle(TEvHive::TEvUpdateTabletsObjectReply::TPtr &ev, const 
 void TSchemeShard::Handle(TEvHive::TEvUpdateDomainReply::TPtr &ev, const TActorContext &ctx) {
     const auto& record = ev->Get()->Record;
 
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Update domain reply"
-                    << ", message: " << record.ShortDebugString()
-                    << ", at schemeshard: " << TabletID());
+    YDB_LOG_DEBUG_CTX(ctx, "Update domain reply",
+        {"message", record.ShortDebugString()},
+        {"schemeshard", TabletID()},
+    );
 
     const auto txId = TTxId(record.GetTxId());
     if (!Operations.contains(txId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvUpdateDomainReply"
-                       << " for unknown txId " << txId
-                       << " at schemeshard " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvUpdateDomainReply for unknown txId",
+            {"txId", txId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
     const auto tabletId = TTabletId(record.GetOrigin());
     const auto partId = Operations.at(txId)->FindRelatedPartByTabletId(tabletId, ctx);
     if (partId == InvalidSubTxId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvHive::TEvUpdateDomainReply but partId is unknown"
-                       << ", for txId: " << txId
-                       << ", tabletId: " << tabletId
-                       << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvHive::TEvUpdateDomainReply but partId is unknown",
+            {"txId", txId},
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -6510,21 +7520,21 @@ void TSchemeShard::Handle(TEvPersQueue::TEvDropTabletReply::TPtr &ev, const TAct
 
     const auto txId = TTxId(ev->Get()->Record.GetTxId());
     if (!Operations.contains(txId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvPersQueue::TEvDropTabletReply"
-                   << " for unknown txId " << txId
-                   << ", message: " << ev->Get()->Record.ShortDebugString());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvPersQueue::TEvDropTabletReply for unknown txId",
+            {"txId", txId},
+            {"message", ev->Get()->Record.ShortDebugString()},
+        );
         return;
     }
 
     auto tabletId = TTabletId(ev->Get()->Record.GetTabletId());
     TSubTxId partId = Operations.at(txId)->FindRelatedPartByTabletId(tabletId, ctx);
     if (partId == InvalidSubTxId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvPersQueue::TEvDropTabletReply but partId is unknown"
-                       << ", for txId: " << txId
-                       << ", tabletId: " << tabletId
-                       << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvPersQueue::TEvDropTabletReply but partId is unknown",
+            {"txId", txId},
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -6535,21 +7545,21 @@ void TSchemeShard::Handle(TEvPersQueue::TEvUpdateConfigResponse::TPtr& ev, const
 {
     const TTxId txId(ev->Get()->Record.GetTxId());
     if (!Operations.contains(txId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvPersQueue::TEvUpdateConfigResponse"
-                   << " for unknown txId " << txId
-                   << " message " << ev->Get()->Record.ShortDebugString());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvPersQueue::TEvUpdateConfigResponse for unknown txId",
+            {"txId", txId},
+            {"message", ev->Get()->Record.ShortDebugString()},
+        );
         return;
     }
 
     const TTabletId tabletId(ev->Get()->Record.GetOrigin());
     const TSubTxId partId = Operations.at(txId)->FindRelatedPartByTabletId(tabletId, ctx);
     if (partId == InvalidSubTxId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvUpdateConfigResponse but partId is unknown"
-                       << ", for txId: " << txId
-                       << ", tabletId: " << tabletId
-                       << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvUpdateConfigResponse but partId is unknown",
+            {"txId", txId},
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -6560,21 +7570,21 @@ void TSchemeShard::Handle(TEvPersQueue::TEvProposeTransactionResult::TPtr& ev, c
 {
     const TTxId txId(ev->Get()->Record.GetTxId());
     if (!Operations.contains(txId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvPersQueue::TEvProposeTransactionResult"
-                   << " for unknown txId " << txId
-                   << " message " << ev->Get()->Record.ShortDebugString());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvPersQueue::TEvProposeTransactionResult for unknown txId",
+            {"txId", txId},
+            {"message", ev->Get()->Record.ShortDebugString()},
+        );
         return;
     }
 
     const TTabletId tabletId(ev->Get()->Record.GetOrigin());
     const TSubTxId partId = Operations.at(txId)->FindRelatedPartByTabletId(tabletId, ctx);
     if (partId == InvalidSubTxId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvProposeTransactionResult but partId is unknown"
-                       << ", for txId: " << txId
-                       << ", tabletId: " << tabletId
-                       << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvProposeTransactionResult but partId is unknown",
+            {"txId", txId},
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -6585,84 +7595,84 @@ void TSchemeShard::Handle(TEvBlobDepot::TEvApplyConfigResult::TPtr& ev, const TA
     const TTxId txId(ev->Get()->Record.GetTxId());
     const TTabletId tabletId(ev->Get()->Record.GetTabletId());
     if (const auto it = Operations.find(txId); it == Operations.end()) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-           "Got TEvBlobDepot::TEvApplyConfigResult"
-           << " for unknown txId " << txId
-           << " message " << ev->Get()->Record.ShortDebugString());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvBlobDepot::TEvApplyConfigResult for unknown txId",
+            {"txId", txId},
+            {"message", ev->Get()->Record.ShortDebugString()},
+        );
     } else if (const TSubTxId partId = it->second->FindRelatedPartByTabletId(tabletId, ctx); partId == InvalidSubTxId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-           "Got TEvBlobDepot::TEvApplyConfigResult but partId is unknown"
-               << ", for txId: " << txId
-               << ", tabletId: " << tabletId
-               << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvBlobDepot::TEvApplyConfigResult but partId is unknown",
+            {"txId", txId},
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
     } else {
         Execute(CreateTxOperationReply(TOperationId(txId, partId), ev), ctx);
     }
 }
 
 void TSchemeShard::Handle(TEvColumnShard::TEvProposeTransactionResult::TPtr &ev, const TActorContext &ctx) {
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Handle TEvProposeTransactionResult"
-                << ", at schemeshard: " << TabletID()
-                << ", message: " << ev->Get()->Record.ShortDebugString());
+    YDB_LOG_DEBUG_CTX(ctx, "Handle TEvProposeTransactionResult",
+        {"schemeshard", TabletID()},
+        {"message", ev->Get()->Record.ShortDebugString()},
+    );
 
     const auto txId = TTxId(ev->Get()->Record.GetTxId());
     if (!Operations.contains(txId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvColumnShard::TEvProposeTransactionResult for unknown txId, ignore it"
-                       << ", txId: " << txId
-                       << ", message: " << ev->Get()->Record.ShortDebugString()
-                       << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvColumnShard::TEvProposeTransactionResult for unknown txId, ignore it",
+            {"txId", txId},
+            {"message", ev->Get()->Record.ShortDebugString()},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
     auto tabletId = TTabletId(ev->Get()->Record.GetOrigin());
     TSubTxId partId = Operations.at(txId)->FindRelatedPartByTabletId(tabletId, ctx);
     if (partId == InvalidSubTxId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvProposeTransactionResult but partId in unknown"
-                       << ", for txId: " << txId
-                       << ", tabletId: " << tabletId
-                       << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvProposeTransactionResult but partId is unknown",
+            {"txId", txId},
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
     Execute(CreateTxOperationReply(TOperationId(txId, partId), ev), ctx);
 }
 
 void TSchemeShard::Handle(TEvColumnShard::TEvNotifyTxCompletionResult::TPtr &ev, const TActorContext &ctx) {
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Handle TEvNotifyTxCompletionResult"
-                << ", at schemeshard: " << TabletID()
-                << ", message: " << ev->Get()->Record.ShortDebugString());
+    YDB_LOG_DEBUG_CTX(ctx, "Handle TEvNotifyTxCompletionResult",
+        {"schemeshard", TabletID()},
+        {"message", ev->Get()->Record.ShortDebugString()},
+    );
 
     const auto txId = TTxId(ev->Get()->Record.GetTxId());
     if (!Operations.contains(txId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvColumnShard::TEvNotifyTxCompletionResult for unknown txId, ignore it"
-                       << ", txId: " << txId
-                       << ", message: " << ev->Get()->Record.ShortDebugString()
-                       << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvColumnShard::TEvNotifyTxCompletionResult for unknown txId, ignore it",
+            {"txId", txId},
+            {"message", ev->Get()->Record.ShortDebugString()},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
     auto tabletId = TTabletId(ev->Get()->Record.GetOrigin());
     TSubTxId partId = Operations.at(txId)->FindRelatedPartByTabletId(tabletId, ctx);
     if (partId == InvalidSubTxId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvNotifyTxCompletionResult but partId in unknown"
-                       << ", for txId: " << txId
-                       << ", tabletId: " << tabletId
-                       << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvNotifyTxCompletionResult but partId is unknown",
+            {"txId", txId},
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
     Execute(CreateTxOperationReply(TOperationId(txId, partId), ev), ctx);
 }
 
 void TSchemeShard::Handle(NSequenceShard::TEvSequenceShard::TEvCreateSequenceResult::TPtr &ev, const TActorContext &ctx) {
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Handle TEvCreateSequenceResult"
-                << ", at schemeshard: " << TabletID()
-                << ", message: " << ev->Get()->Record.ShortDebugString());
+    YDB_LOG_DEBUG_CTX(ctx, "Handle TEvCreateSequenceResult",
+        {"schemeshard", TabletID()},
+        {"message", ev->Get()->Record.ShortDebugString()},
+    );
 
     TTxId txId = TTxId(ev->Get()->Record.GetTxId());
     TSubTxId partId = TSubTxId(ev->Get()->Record.GetTxPartId());
@@ -6670,10 +7680,10 @@ void TSchemeShard::Handle(NSequenceShard::TEvSequenceShard::TEvCreateSequenceRes
 }
 
 void TSchemeShard::Handle(NSequenceShard::TEvSequenceShard::TEvDropSequenceResult::TPtr &ev, const TActorContext &ctx) {
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Handle TEvDropSequenceResult"
-                << ", at schemeshard: " << TabletID()
-                << ", message: " << ev->Get()->Record.ShortDebugString());
+    YDB_LOG_DEBUG_CTX(ctx, "Handle TEvDropSequenceResult",
+        {"schemeshard", TabletID()},
+        {"message", ev->Get()->Record.ShortDebugString()},
+    );
 
     TTxId txId = TTxId(ev->Get()->Record.GetTxId());
     TSubTxId partId = TSubTxId(ev->Get()->Record.GetTxPartId());
@@ -6681,10 +7691,10 @@ void TSchemeShard::Handle(NSequenceShard::TEvSequenceShard::TEvDropSequenceResul
 }
 
 void TSchemeShard::Handle(NSequenceShard::TEvSequenceShard::TEvUpdateSequenceResult::TPtr &ev, const TActorContext &ctx) {
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Handle TEvUpdateSequenceResult"
-                << ", at schemeshard: " << TabletID()
-                << ", message: " << ev->Get()->Record.ShortDebugString());
+    YDB_LOG_DEBUG_CTX(ctx, "Handle TEvUpdateSequenceResult",
+        {"schemeshard", TabletID()},
+        {"message", ev->Get()->Record.ShortDebugString()},
+    );
 
     TTxId txId = TTxId(ev->Get()->Record.GetTxId());
     TSubTxId partId = TSubTxId(ev->Get()->Record.GetTxPartId());
@@ -6692,10 +7702,10 @@ void TSchemeShard::Handle(NSequenceShard::TEvSequenceShard::TEvUpdateSequenceRes
 }
 
 void TSchemeShard::Handle(NSequenceShard::TEvSequenceShard::TEvFreezeSequenceResult::TPtr &ev, const TActorContext &ctx) {
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Handle TEvFreezeSequenceResult"
-                << ", at schemeshard: " << TabletID()
-                << ", message: " << ev->Get()->Record.ShortDebugString());
+    YDB_LOG_DEBUG_CTX(ctx, "Handle TEvFreezeSequenceResult",
+        {"schemeshard", TabletID()},
+        {"message", ev->Get()->Record.ShortDebugString()},
+    );
 
     TTxId txId = TTxId(ev->Get()->Record.GetTxId());
     TSubTxId partId = TSubTxId(ev->Get()->Record.GetTxPartId());
@@ -6703,10 +7713,10 @@ void TSchemeShard::Handle(NSequenceShard::TEvSequenceShard::TEvFreezeSequenceRes
 }
 
 void TSchemeShard::Handle(NSequenceShard::TEvSequenceShard::TEvRestoreSequenceResult::TPtr &ev, const TActorContext &ctx) {
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Handle TEvRestoreSequenceResult"
-                << ", at schemeshard: " << TabletID()
-                << ", message: " << ev->Get()->Record.ShortDebugString());
+    YDB_LOG_DEBUG_CTX(ctx, "Handle TEvRestoreSequenceResult",
+        {"schemeshard", TabletID()},
+        {"message", ev->Get()->Record.ShortDebugString()},
+    );
 
     TTxId txId = TTxId(ev->Get()->Record.GetTxId());
     TSubTxId partId = TSubTxId(ev->Get()->Record.GetTxPartId());
@@ -6714,10 +7724,10 @@ void TSchemeShard::Handle(NSequenceShard::TEvSequenceShard::TEvRestoreSequenceRe
 }
 
 void TSchemeShard::Handle(NSequenceShard::TEvSequenceShard::TEvRedirectSequenceResult::TPtr &ev, const TActorContext &ctx) {
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Handle TEvRedirectSequenceResult"
-                << ", at schemeshard: " << TabletID()
-                << ", message: " << ev->Get()->Record.ShortDebugString());
+    YDB_LOG_DEBUG_CTX(ctx, "Handle TEvRedirectSequenceResult",
+        {"schemeshard", TabletID()},
+        {"message", ev->Get()->Record.ShortDebugString()},
+    );
 
     TTxId txId = TTxId(ev->Get()->Record.GetTxId());
     TSubTxId partId = TSubTxId(ev->Get()->Record.GetTxPartId());
@@ -6725,10 +7735,10 @@ void TSchemeShard::Handle(NSequenceShard::TEvSequenceShard::TEvRedirectSequenceR
 }
 
 void TSchemeShard::Handle(NSequenceShard::TEvSequenceShard::TEvGetSequenceResult::TPtr &ev, const TActorContext &ctx) {
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Handle TEvGetSequenceResult"
-                << ", at schemeshard: " << TabletID()
-                << ", message: " << ev->Get()->Record.ShortDebugString());
+    YDB_LOG_DEBUG_CTX(ctx, "Handle TEvGetSequenceResult",
+        {"schemeshard", TabletID()},
+        {"message", ev->Get()->Record.ShortDebugString()},
+    );
 
     TTxId txId = TTxId(ev->Get()->Record.GetTxId());
     TSubTxId partId = TSubTxId(ev->Get()->Record.GetTxPartId());
@@ -6736,10 +7746,10 @@ void TSchemeShard::Handle(NSequenceShard::TEvSequenceShard::TEvGetSequenceResult
 }
 
 void TSchemeShard::Handle(NReplication::TEvController::TEvCreateReplicationResult::TPtr &ev, const TActorContext &ctx) {
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Handle TEvCreateReplicationResult"
-                << ", at schemeshard: " << TabletID()
-                << ", message: " << ev->Get()->Record.ShortDebugString());
+    YDB_LOG_DEBUG_CTX(ctx, "Handle TEvCreateReplicationResult",
+        {"schemeshard", TabletID()},
+        {"message", ev->Get()->Record.ShortDebugString()},
+    );
 
     const auto txId = TTxId(ev->Get()->Record.GetOperationId().GetTxId());
     const auto partId = TSubTxId(ev->Get()->Record.GetOperationId().GetPartId());
@@ -6747,10 +7757,10 @@ void TSchemeShard::Handle(NReplication::TEvController::TEvCreateReplicationResul
 }
 
 void TSchemeShard::Handle(NReplication::TEvController::TEvAlterReplicationResult::TPtr &ev, const TActorContext &ctx) {
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Handle TEvAlterReplicationResult"
-                << ", at schemeshard: " << TabletID()
-                << ", message: " << ev->Get()->Record.ShortDebugString());
+    YDB_LOG_DEBUG_CTX(ctx, "Handle TEvAlterReplicationResult",
+        {"schemeshard", TabletID()},
+        {"message", ev->Get()->Record.ShortDebugString()},
+    );
 
     const auto txId = TTxId(ev->Get()->Record.GetOperationId().GetTxId());
     const auto partId = TSubTxId(ev->Get()->Record.GetOperationId().GetPartId());
@@ -6758,10 +7768,10 @@ void TSchemeShard::Handle(NReplication::TEvController::TEvAlterReplicationResult
 }
 
 void TSchemeShard::Handle(NReplication::TEvController::TEvDropReplicationResult::TPtr &ev, const TActorContext &ctx) {
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Handle TEvDropReplicationResult"
-                << ", at schemeshard: " << TabletID()
-                << ", message: " << ev->Get()->Record.ShortDebugString());
+    YDB_LOG_DEBUG_CTX(ctx, "Handle TEvDropReplicationResult",
+        {"schemeshard", TabletID()},
+        {"message", ev->Get()->Record.ShortDebugString()},
+    );
 
     const auto txId = TTxId(ev->Get()->Record.GetOperationId().GetTxId());
     const auto partId = TSubTxId(ev->Get()->Record.GetOperationId().GetPartId());
@@ -6769,29 +7779,29 @@ void TSchemeShard::Handle(NReplication::TEvController::TEvDropReplicationResult:
 }
 
 void TSchemeShard::Handle(TEvDataShard::TEvProposeTransactionResult::TPtr &ev, const TActorContext &ctx) {
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Handle TEvProposeTransactionResult"
-                << ", at schemeshard: " << TabletID()
-                << ", message: " << ev->Get()->Record.ShortDebugString());
+    YDB_LOG_DEBUG_CTX(ctx, "Handle TEvProposeTransactionResult",
+        {"schemeshard", TabletID()},
+        {"message", ev->Get()->Record.ShortDebugString()},
+    );
 
     const auto txId = TTxId(ev->Get()->Record.GetTxId());
     if (!Operations.contains(txId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvDataShard::TEvProposeTransactionResult for unknown txId, ignore it"
-                       << ", txId: " << txId
-                       << ", message: " << ev->Get()->Record.ShortDebugString()
-                       << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvDataShard::TEvProposeTransactionResult for unknown txId, ignore it",
+            {"txId", txId},
+            {"message", ev->Get()->Record.ShortDebugString()},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
     auto tabletId = TTabletId(ev->Get()->Record.GetOrigin());
     TSubTxId partId = Operations.at(txId)->FindRelatedPartByTabletId(tabletId, ctx);
     if (partId == InvalidSubTxId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvProposeTransactionResult but partId in unknown"
-                       << ", for txId: " << txId
-                       << ", tabletId: " << tabletId
-                       << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvProposeTransactionResult but partId is unknown",
+            {"txId", txId},
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
     Execute(CreateTxOperationReply(TOperationId(txId, partId), ev), ctx);
@@ -6803,20 +7813,20 @@ void TSchemeShard::Handle(TEvSubDomain::TEvConfigureStatus::TPtr &ev, const TAct
 
     TOperationId opId = RouteIncoming(tabletId, ctx);
     if (!opId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvSubDomain::TEvConfigureStatus,"
-                       << " no route has found by tabletId " << tabletId
-                       << " message " << ev->Get()->Record.ShortDebugString());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvSubDomain::TEvConfigureStatus: no route has found by tabletId",
+            {"tablet", tabletId},
+            {"message", ev->Get()->Record.ShortDebugString()},
+        );
         return;
     }
     Y_ABORT_UNLESS(opId.GetTxId());
 
     if (opId.GetSubTxId() == InvalidSubTxId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvSubDomain::TEvConfigureStatus but partId in unknown"
-                       << ", for txId: " << opId.GetTxId()
-                       << ", tabletId: " << tabletId
-                       << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvSubDomain::TEvConfigureStatus but partId is unknown",
+            {"txId", opId.GetTxId()},
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -6826,21 +7836,22 @@ void TSchemeShard::Handle(TEvSubDomain::TEvConfigureStatus::TPtr &ev, const TAct
 void TSchemeShard::Handle(TEvBlockStore::TEvUpdateVolumeConfigResponse::TPtr& ev, const TActorContext& ctx) {
     const auto txId = TTxId(ev->Get()->Record.GetTxId());
     if (!Operations.contains(txId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvBlockStore::TEvUpdateVolumeConfigResponse"
-                   << " for unknown txId " << txId
-                   << " tabletId " << ev->Get()->Record.GetOrigin());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvBlockStore::TEvUpdateVolumeConfigResponse for unknown txId",
+            {"txId", txId},
+            {"tablet", ev->Get()->Record.GetOrigin()},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
     auto tabletId = TTabletId(ev->Get()->Record.GetOrigin());
     auto partId = Operations.at(txId)->FindRelatedPartByTabletId(tabletId, ctx);
     if (partId == InvalidSubTxId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvUpdateVolumeConfigResponse but partId in unknown"
-                       << ", for txId: " << txId
-                       << ", tabletId: " << tabletId
-                       << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvUpdateVolumeConfigResponse but partId is unknown",
+            {"txId", txId},
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -6850,21 +7861,22 @@ void TSchemeShard::Handle(TEvBlockStore::TEvUpdateVolumeConfigResponse::TPtr& ev
 void TSchemeShard::Handle(TEvFileStore::TEvUpdateConfigResponse::TPtr& ev, const TActorContext& ctx) {
     const auto txId = TTxId(ev->Get()->Record.GetTxId());
     if (!Operations.contains(txId)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-            "Got TEvFileStore::TEvUpdateConfigResponse"
-                << " for unknown txId " << txId
-                << " tabletId " << ev->Get()->Record.GetOrigin());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvFileStore::TEvUpdateConfigResponse for unknown txId",
+            {"txId", txId},
+            {"tablet", ev->Get()->Record.GetOrigin()},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
     auto tabletId = TTabletId(ev->Get()->Record.GetOrigin());
     auto partId = Operations.at(txId)->FindRelatedPartByTabletId(tabletId, ctx);
     if (partId == InvalidSubTxId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-            "Got TEvUpdateVolumeConfigResponse but partId in unknown"
-                << ", for txId: " << txId
-                << ", tabletId: " << tabletId
-                << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvUpdateVolumeConfigResponse but partId is unknown",
+            {"txId", txId},
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -6877,20 +7889,21 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvInitTenantSchemeShardResult::TPtr& 
 
     TOperationId opId = RouteIncoming(tabletId, ctx);
     if (!opId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvSchemeShard::TEvInitTenantSchemeShardResult"
-                       << " no route has found by tabletId " << tabletId
-                       << " message " << ev->Get()->Record.ShortDebugString());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvSchemeShard::TEvInitTenantSchemeShardResult: no route has found by tabletId",
+            {"tablet", tabletId},
+            {"message", ev->Get()->Record.ShortDebugString()},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
     Y_ABORT_UNLESS(opId.GetTxId());
 
     if (opId.GetSubTxId() == InvalidSubTxId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvSubDomain::TEvConfigureStatus but partId in unknown"
-                       << ", for txId: " << opId.GetTxId()
-                       << ", tabletId: " << tabletId
-                       << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvSubDomain::TEvConfigureStatus but partId is unknown",
+            {"txId", opId.GetTxId()},
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -6903,20 +7916,21 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvPublishTenantAsReadOnlyResult::TPtr
 
     TOperationId opId = RouteIncoming(tabletId, ctx);
     if (!opId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvSchemeShard::TEvPublishTenantAsReadOnlyResult"
-                       << " no route has found by tabletId " << tabletId
-                       << " message " << ev->Get()->Record.ShortDebugString());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvSchemeShard::TEvPublishTenantAsReadOnlyResult: no route has found by tabletId",
+            {"tablet", tabletId},
+            {"message", ev->Get()->Record.ShortDebugString()},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
     Y_ABORT_UNLESS(opId.GetTxId());
 
     if (opId.GetSubTxId() == InvalidSubTxId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvSchemeShard::TEvPublishTenantAsReadOnlyResult but partId in unknown"
-                       << ", for txId: " << opId.GetTxId()
-                       << ", tabletId: " << tabletId
-                       << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvSchemeShard::TEvPublishTenantAsReadOnlyResult but partId is unknown",
+            {"txId", opId.GetTxId()},
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -6929,20 +7943,21 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvPublishTenantResult::TPtr& ev, cons
 
     TOperationId opId = RouteIncoming(tabletId, ctx);
     if (!opId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvSchemeShard::TEvPublishTenantResult"
-                       << " no route has found by tabletId " << tabletId
-                       << " message " << ev->Get()->Record.ShortDebugString());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvSchemeShard::TEvPublishTenantResult: no route has found by tabletId",
+            {"tablet", tabletId},
+            {"message", ev->Get()->Record.ShortDebugString()},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
     Y_ABORT_UNLESS(opId.GetTxId());
 
     if (opId.GetSubTxId() == InvalidSubTxId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got TEvSchemeShard::TEvPublishTenantResult but partId in unknown"
-                       << ", for txId: " << opId.GetTxId()
-                       << ", tabletId: " << tabletId
-                       << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got TEvSchemeShard::TEvPublishTenantResult but partId is unknown",
+            {"txId", opId.GetTxId()},
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -6957,20 +7972,21 @@ void TSchemeShard::Handle(NKesus::TEvKesus::TEvSetConfigResult::TPtr& ev, const 
 
     TOperationId opId = RouteIncoming(tabletId, ctx);
     if (!opId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got NKesus::TEvKesus::TEvSetConfigResult"
-                       << " no route has found by tabletId " << tabletId
-                       << " message " << ev->Get()->Record.ShortDebugString());
+        YDB_LOG_WARN_CTX(ctx, "Got NKesus::TEvKesus::TEvSetConfigResult: no route has found by tabletId",
+            {"tablet", tabletId},
+            {"message", ev->Get()->Record.ShortDebugString()},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
     Y_ABORT_UNLESS(opId.GetTxId());
 
     if (opId.GetSubTxId() == InvalidSubTxId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Got NKesus::TEvKesus::TEvSetConfigResult but partId in unknown"
-                       << ", for txId: " << opId.GetTxId()
-                       << ", tabletId: " << tabletId
-                       << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Got NKesus::TEvKesus::TEvSetConfigResult but partId is unknown",
+            {"txId", opId.GetTxId()},
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -7001,11 +8017,11 @@ TOperationId TSchemeShard::RouteIncoming(TTabletId tabletId, const TActorContext
 void TSchemeShard::RestartPipeTx(TTabletId tabletId, const TActorContext& ctx) {
     for (auto item : PipeTracker.FindTx(ui64(tabletId))) {
         auto txId = TTxId(item);
-        LOG_INFO_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    "Transaction " << txId
-                    << " reset current state at schemeshard " << TabletID()
-                    << " because pipe to tablet " << tabletId
-                    << " disconnected");
+        YDB_LOG_INFO_CTX(ctx, "Transaction reset current state because pipe to tablet disconnected",
+            {"txId", txId},
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
 
         if (!Operations.contains(txId)) {
             continue;
@@ -7015,11 +8031,11 @@ void TSchemeShard::RestartPipeTx(TTabletId tabletId, const TActorContext& ctx) {
 
         if (!operation->PipeBindedMessages.contains(tabletId)) {
             for (ui64 pipeTrackerCookie : PipeTracker.FindCookies(ui64(txId), ui64(tabletId))) {
-                LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                            "Pipe attached message is not found, ignore event"
-                                << ", opId:" << TOperationId(txId, pipeTrackerCookie)
-                                << ", tableId: " << tabletId
-                                << ", at schemeshardId: " << TabletID());
+                YDB_LOG_DEBUG_CTX(ctx, "Pipe attached message is not found, ignore event",
+                    {"opId", TOperationId(txId, pipeTrackerCookie)},
+                    {"tablet", tabletId},
+                    {"schemeshard", TabletID()},
+                );
             }
             continue;
         }
@@ -7028,15 +8044,16 @@ void TSchemeShard::RestartPipeTx(TTabletId tabletId, const TActorContext& ctx) {
             TPipeMessageId msgCookie = item.first;
             TOperation::TPreSerializedMessage& msg = item.second;
 
-            LOG_INFO_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                        "Pipe attached message is found and resent into the new pipe"
-                            << ", opId:" << msg.OpId
-                            << ", dst tableId: " << tabletId
-                            << ", msg type: " << msg.Type
-                            << ", msg cookie: " << msgCookie
-                            << ", at schemeshardId: " << TabletID());
+            YDB_LOG_INFO_CTX(ctx, "Pipe attached message is found and resent into the new pipe",
+                {"opId", msg.OpId},
+                {"tablet", tabletId},
+                {"msgType", msg.Type},
+                {"msgCookie", msgCookie},
+                {"schemeshard", TabletID()},
+            );
 
-            PipeClientCache->Send(ctx, ui64(tabletId),  msg.Type, msg.Data, msgCookie.second);
+            // msg.Materialize() is idempotent
+            PipeClientCache->Send(ctx, ui64(tabletId),  msg.Type, msg.Materialize(), msgCookie.second);
         }
     }
 }
@@ -7046,14 +8063,8 @@ void TSchemeShard::Handle(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorContext
 }
 
 void TSchemeShard::Handle(TEvSchemeShard::TEvCancelTx::TPtr& ev, const TActorContext& ctx) {
-    if (IsReadOnlyMode) {
-        LOG_ERROR_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Ignoring message TEvSchemeShard::TEvCancelTx" <<
-                   " reason# schemeshard in readonly" <<
-                   " schemeshard# " << TabletID());
-        return;
-    }
-
+    // Read-only mode rejects new schema operations, but existing backups and
+    // restores must still be cancellable so exports and imports can finish.
     Execute(CreateTxOperationPropose(ev), ctx);
 }
 
@@ -7067,11 +8078,10 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvPublishTenant::TPtr &ev, const TAct
 
 void TSchemeShard::Handle(TEvSchemeShard::TEvMigrateSchemeShard::TPtr &ev, const TActorContext &ctx) {
     if (InitState != TTenantInitState::Inprogress) {
-        LOG_ERROR_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    "Ignoring message TEvSchemeShard::TEvMigrateSchemeShard:" <<
-                        " reason# schemeshard not in TTenantInitState::Inprogress state" <<
-                        " state is " << (ui64) InitState <<
-                        " schemeshard# " << TabletID());
+        YDB_LOG_ERROR_CTX(ctx, "Ignoring message TEvSchemeShard::TEvMigrateSchemeShard: schemeshard not in TTenantInitState::Inprogress state",
+            {"tenantInitState", (ui64) InitState},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
     Execute(CreateTxMigrate(ev), ctx);
@@ -7083,10 +8093,10 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvMigrateSchemeShardResult::TPtr &ev,
 
     auto opId = RouteIncoming(tabletId, ctx);
     if (!opId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "unable to resolve operation by tabletID: " << tabletId <<
-                       " ignore TEvSubDomain::TEvMigrateSchemeShardResult " <<
-                       ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Unable to resolve operation by tabletID, ignore TEvSubDomain::TEvMigrateSchemeShardResult",
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -7101,10 +8111,10 @@ void TSchemeShard::Handle(TEvDataShard::TEvMigrateSchemeShardResponse::TPtr &ev,
 
     auto opId = RouteIncoming(tabletId, ctx);
     if (!opId) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "unable to resolve operation by tabletID: " << tabletId <<
-                       " ignore TEvDataShard::TEvMigrateSchemeShardResponse " <<
-                       ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Unable to resolve operation by tabletID, ignore TEvDataShard::TEvMigrateSchemeShardResponse",
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -7118,8 +8128,9 @@ void TSchemeShard::ScheduleConditionalEraseRun(const TActorContext& ctx) {
 }
 
 void TSchemeShard::Handle(TEvPrivate::TEvRunConditionalErase::TPtr& ev, const TActorContext& ctx) {
-    LOG_INFO_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "Handle: TEvRunConditionalErase"
-        << ", at schemeshard: " << TabletID());
+    YDB_LOG_INFO_CTX(ctx, "Handle: TEvRunConditionalErase",
+        {"schemeshard", TabletID()},
+    );
 
     Execute(CreateTxRunConditionalErase(ev), ctx);
 }
@@ -7130,10 +8141,13 @@ bool TSchemeShard::ProcessPendingConditionalEraseResponseBatch(const TInstant& n
     const bool completeByTime = (batchAge >= CondEraseResponseBatchMaxTime);
 
     if (PendingCondEraseResponses.size() > 0 && (completeBySize || completeByTime)) {
-        LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "Conditional erase flush pending response batch (by " << (completeBySize ? "size" : "time") << ")"
-            << ", batch size " << PendingCondEraseResponses.size() << "/" << CondEraseResponseBatchSize
-            << ", batch age " << batchAge << "/" << CondEraseResponseBatchMaxTime
-            << ", at schemeshard: " << TabletID()
+        YDB_LOG_DEBUG_CTX(ctx, "Conditional erase, flush pending response batch",
+            {"flushReason", (completeBySize ? "size" : "time")},
+            {"batchSize", PendingCondEraseResponses.size()},
+            {"batchSizeLimit", CondEraseResponseBatchSize},
+            {"batchAge", batchAge},
+            {"batchAgeLimit", CondEraseResponseBatchMaxTime},
+            {"schemeshard", TabletID()},
         );
 
         Execute(CreateTxScheduleConditionalErase(std::move(PendingCondEraseResponses), PendingCondEraseResponsesStartTime), ctx);
@@ -7151,8 +8165,9 @@ void TSchemeShard::Handle(TEvPrivate::TEvFlushConditionalEraseBatch::TPtr& ev, c
         return;
     }
 
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "Handle: TEvFlushConditionalEraseBatch"
-        << ", at schemeshard: " << TabletID());
+    YDB_LOG_DEBUG_CTX(ctx, "Handle: TEvFlushConditionalEraseBatch",
+        {"schemeshard", TabletID()},
+    );
 
     // This ensures incomplete batches don't get stuck indefinitely
     // The batch's Complete() will also trigger TTxRunConditionalErase for affected tables
@@ -7165,24 +8180,27 @@ void TSchemeShard::Handle(TEvDataShard::TEvConditionalEraseRowsResponse::TPtr& e
     const TShardIdx shardIdx = GetShardIdx(tabletId);
 
     if (!ShardInfos.contains(shardIdx)) {
-        LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "Unable to resolve shard info"
-            << ": tabletId: " << tabletId
-            << ", at schemeshard: " << TabletID());
+        YDB_LOG_WARN_CTX(ctx, "Unable to resolve shard info",
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
     // ACCEPTED and PARTIAL are handled here, outside a local transaction, since
     // neither causes state changes and TTL response processing is a performance bottleneck.
     if (record.GetStatus() == NKikimrTxDataShard::TEvConditionalEraseRowsResponse::ACCEPTED) {
-        LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "Conditional erase accepted"
-            << ": tabletId: " << tabletId
-            << ", at schemeshard: " << TabletID());
+        YDB_LOG_DEBUG_CTX(ctx, "Conditional erase accepted",
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
     if (record.GetStatus() == NKikimrTxDataShard::TEvConditionalEraseRowsResponse::PARTIAL) {
-        LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "Conditional erase already running"
-            << ": tabletId: " << tabletId
-            << ", at schemeshard: " << TabletID());
+        YDB_LOG_DEBUG_CTX(ctx, "Conditional erase already running",
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
         return;
     }
 
@@ -7200,13 +8218,14 @@ void TSchemeShard::Handle(TEvDataShard::TEvConditionalEraseRowsResponse::TPtr& e
 
     if (batchingEnabled) {
         if (!ProcessPendingConditionalEraseResponseBatch(now, ctx)) {
-            LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "Conditional erase finished"
-                << ", tabletId: " << tabletId
-                << ", status: " << record.GetStatus()
-                << ", batch size " << PendingCondEraseResponses.size() << "/" << CondEraseResponseBatchSize
-                << ", batch age " << (now - PendingCondEraseResponsesStartTime) << "/" << CondEraseResponseBatchMaxTime
-                << ", enqueued"
-                << ", at schemeshard: " << TabletID()
+            YDB_LOG_DEBUG_CTX(ctx, "Conditional erase finished on tablet, response batched",
+                {"tablet", tabletId},
+                {"status", record.GetStatus()},
+                {"batchSize", PendingCondEraseResponses.size()},
+                {"batchSizeLimit", CondEraseResponseBatchSize},
+                {"batchAge", (now - PendingCondEraseResponsesStartTime)},
+                {"batchAgeLimit", CondEraseResponseBatchMaxTime},
+                {"schemeshard", TabletID()},
             );
 
             // for the new batch schedule end of time event
@@ -7230,10 +8249,10 @@ void TSchemeShard::Handle(TEvPrivate::TEvServerlessStorageBilling::TPtr &, const
 }
 
 void TSchemeShard::Handle(TEvTxAllocatorClient::TEvAllocateResult::TPtr& ev, const TActorContext& ctx) {
-    LOG_INFO_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Handle: TEvAllocateResult"
-                   << ": Cookie# " << ev->Cookie
-                   << ", at schemeshard: " << TabletID());
+    YDB_LOG_INFO_CTX(ctx, "Handle: TEvAllocateResult",
+        {"cookie", ev->Cookie},
+        {"schemeshard", TabletID()},
+    );
 
     const ui64 id = ev->Cookie;
     if (0 == id) {
@@ -7246,30 +8265,42 @@ void TSchemeShard::Handle(TEvTxAllocatorClient::TEvAllocateResult::TPtr& ev, con
             CollectSysViewUpdates(ctx);
         }
 
+        if (AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject() && !LocalIndexMigrationStarted) {
+            LocalIndexMigrationStarted = true;
+            CollectLocalIndexMigrations(ctx);
+        }
+
         return;
     } else if (Exports.contains(id)) {
         return Execute(CreateTxProgressExport(ev), ctx);
     } else if (Imports.contains(id)) {
         return Execute(CreateTxProgressImport(ev), ctx);
     } else if (IncrementalRestoreStates.contains(id)) {
-        return Execute(CreateTxProgressIncrementalRestore(ev, ctx), ctx);
+        return Execute(CreateTxProgressIncrementalRestoreAllocateResult(ev), ctx);
     } else if (IndexBuilds.contains(TIndexBuildId(id))) {
         return Execute(CreateTxReply(ev), ctx);
+    } else if (SetColumnConstraintOperations.contains(TIndexBuildId(id))) {
+        return Execute(CreateTxReplyAllocateSetColumnConstraint(ev), ctx);
     }
 
-    LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-               "no able to determine destination for message TEvAllocateResult: "
-                   << " Cookie: " << id
-                   << ", at schemeshard: " << TabletID());
+    YDB_LOG_WARN_CTX(ctx, "Unable to determine destination for message TEvAllocateResult",
+        {"cookie", id},
+        {"schemeshard", TabletID()},
+    );
 }
 
 void TSchemeShard::Handle(TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& ev, const TActorContext& ctx) {
-    LOG_INFO_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Handle: TEvModifySchemeTransactionResult"
-                   << ": txId# " << ev->Get()->Record.GetTxId()
-                   << ", status# " << ev->Get()->Record.GetStatus());
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Message:\n" << ev->Get()->Record.ShortDebugString());
+    {
+        YDB_LOG_CREATE_CONTEXT(
+            {"txId", ev->Get()->Record.GetTxId()},
+            {"status", ev->Get()->Record.GetStatus()},
+            {"schemeshard", TabletID()},
+        );
+        YDB_LOG_INFO_CTX(ctx, "Handle TEvModifySchemeTransactionResult");
+        YDB_LOG_DEBUG_CTX(ctx, "Handle TEvModifySchemeTransactionResult",
+            {"message", ev->Get()->Record.ShortDebugString()},
+        );
+    }
 
     const auto txId = TTxId(ev->Get()->Record.GetTxId());
 
@@ -7281,23 +8312,30 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr
         return Execute(CreateTxProgressIncrementalRestore(ev, ctx), ctx);
     } else if (TxIdToIndexBuilds.contains(txId)) {
         return Execute(CreateTxReply(ev), ctx);
+    } else if (TxIdToSetColumnConstraintOperations.contains(txId)) {
+        return Execute(CreateTxReplyModifySetColumnConstraint(ev), ctx);
     } else if (BackgroundCleaningTxToDirPathId.contains(txId)) {
         return HandleBackgroundCleaningTransactionResult(ev);
     }
 
-    LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-               "no able to determine destination for message TEvModifySchemeTransactionResult: "
-                   << " txId: " << txId
-                   << ", at schemeshard: " << TabletID());
+    YDB_LOG_WARN_CTX(ctx, "Unable to determine destination for message TEvModifySchemeTransactionResult",
+        {"txId", txId},
+        {"schemeshard", TabletID()},
+    );
 }
 
 void TSchemeShard::Handle(TEvIndexBuilder::TEvCreateResponse::TPtr& ev, const TActorContext& ctx) {
-    LOG_INFO_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "Handle: TEvIndexBuilder::TEvCreateResponse"
-                   << ": txId# " << ev->Get()->Record.GetTxId()
-                   << ", status# " << ev->Get()->Record.GetStatus());
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Message:\n" << ev->Get()->Record.ShortDebugString());
+    {
+        YDB_LOG_CREATE_CONTEXT(
+            {"txId", ev->Get()->Record.GetTxId()},
+            {"status", ev->Get()->Record.GetStatus()},
+            {"schemeshard", TabletID()},
+        );
+        YDB_LOG_INFO_CTX(ctx, "Handle TEvIndexBuilder::TEvCreateResponse");
+        YDB_LOG_DEBUG_CTX(ctx, "Handle TEvIndexBuilder::TEvCreateResponse",
+            {"message", ev->Get()->Record.ShortDebugString()},
+        );
+    }
 
     const auto txId = TTxId(ev->Get()->Record.GetTxId());
 
@@ -7305,10 +8343,10 @@ void TSchemeShard::Handle(TEvIndexBuilder::TEvCreateResponse::TPtr& ev, const TA
         return Execute(CreateTxProgressImport(ev), ctx);
     }
 
-    LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-               "no able to determine destination for message TEvIndexBuilder::TEvCreateResponse: "
-                   << " txId: " << txId
-                   << ", at schemeshard: " << TabletID());
+    YDB_LOG_WARN_CTX(ctx, "Unable to determine destination for message TEvIndexBuilder::TEvCreateResponse",
+        {"txId", txId},
+        {"schemeshard", TabletID()},
+    );
 }
 
 void TSchemeShard::Handle(TEvSchemeShard::TEvNotifyTxCompletionRegistered::TPtr&, const TActorContext&) {
@@ -7316,11 +8354,16 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvNotifyTxCompletionRegistered::TPtr&
 }
 
 void TSchemeShard::Handle(TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr& ev, const TActorContext& ctx) {
-    LOG_INFO_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-               "Handle: TEvNotifyTxCompletionResult"
-                   << ": txId# " << ev->Get()->Record.GetTxId());
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Message:\n" << ev->Get()->Record.ShortDebugString());
+    {
+        YDB_LOG_CREATE_CONTEXT(
+            {"txId", ev->Get()->Record.GetTxId()},
+            {"schemeshard", TabletID()},
+        );
+        YDB_LOG_INFO_CTX(ctx, "Handle TEvNotifyTxCompletionResult");
+        YDB_LOG_DEBUG_CTX(ctx, "Handle TEvNotifyTxCompletionResult",
+            {"message", ev->Get()->Record.ShortDebugString()},
+        );
+    }
 
     const auto txId = TTxId(ev->Get()->Record.GetTxId());
     bool executed = false;
@@ -7337,8 +8380,16 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr& ev,
         Execute(CreateTxProgressIncrementalRestore(txId, ctx), ctx);
         executed = true;
     }
-    if (TxIdToIndexBuilds.contains(txId)) {
+    if (TxIdToIndexBuilds.contains(txId) || TxIdToDependentIndexBuild.contains(txId)) {
         Execute(CreateTxReply(txId), ctx);
+        executed = true;
+    }
+    if (FullBackups.contains(ui64(txId))) {
+        // Control op completed; finalize the tracked record.
+        Execute(CreateTxFullBackupProgress(ui64(txId)), ctx);
+    }
+    if (TxIdToSetColumnConstraintOperations.contains(txId) || TxIdToDependentSetColumnConstraint.contains(txId)) {
+        Execute(CreateTxReplyCompletedSetColumnConstraint(txId), ctx);
         executed = true;
     }
     if (BackgroundCleaningTxToDirPathId.contains(txId)) {
@@ -7350,19 +8401,23 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr& ev,
         return;
     }
 
-    LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-               "no able to determine destination for message TEvNotifyTxCompletionResult: "
-                   << " txId: " << txId
-                   << ", at schemeshard: " << TabletID());
+    YDB_LOG_WARN_CTX(ctx, "Unable to determine destination for message TEvNotifyTxCompletionResult",
+        {"txId", txId},
+        {"schemeshard", TabletID()},
+    );
 }
 
 void TSchemeShard::Handle(TEvSchemeShard::TEvCancelTxResult::TPtr& ev, const TActorContext& ctx) {
-    LOG_INFO_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-               "Handle: TEvCancelTxResult"
-                   << ": Cookie: " << ev->Cookie
-                   << ", at schemeshard: " << TabletID());
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Message:\n" << ev->Get()->Record.ShortDebugString());
+    {
+        YDB_LOG_CREATE_CONTEXT(
+            {"cookie", ev->Cookie},
+            {"schemeshard", TabletID()},
+        );
+        YDB_LOG_INFO_CTX(ctx, "Handle TEvCancelTxResult");
+        YDB_LOG_DEBUG_CTX(ctx, "Handle TEvCancelTxResult",
+            {"message", ev->Get()->Record.ShortDebugString()},
+        );
+    }
 
     const ui64 id = ev->Cookie;
     if (Exports.contains(id)) {
@@ -7371,29 +8426,33 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvCancelTxResult::TPtr& ev, const TAc
         return Execute(CreateTxCancelImportAck(ev), ctx);
     }
 
-    LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-               "no able to determine destination for message TEvCancelTxResult"
-                   << ": Cookie: " << id
-                   << ", at schemeshard: " << TabletID());
+    YDB_LOG_WARN_CTX(ctx, "Unable to determine destination for message TEvCancelTxResult",
+        {"cookie", id},
+        {"schemeshard", TabletID()},
+    );
 }
 
 void TSchemeShard::Handle(TEvIndexBuilder::TEvCancelResponse::TPtr& ev, const TActorContext& ctx) {
-    LOG_INFO_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-               "Handle: TEvIndexBuilder::TEvCancelResponse"
-                   << ": Cookie: " << ev->Cookie
-                   << ", at schemeshard: " << TabletID());
-    LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Message:\n" << ev->Get()->Record.ShortDebugString());
+    {
+        YDB_LOG_CREATE_CONTEXT(
+            {"cookie", ev->Cookie},
+            {"schemeshard", TabletID()},
+        );
+        YDB_LOG_INFO_CTX(ctx, "Handle TEvCancelResponse");
+        YDB_LOG_DEBUG_CTX(ctx, "Handle TEvCancelResponse",
+            {"message", ev->Get()->Record.ShortDebugString()},
+        );
+    }
 
     const ui64 id = ev->Cookie;
     if (Imports.contains(id)) {
         return Execute(CreateTxCancelImportAck(ev), ctx);
     }
 
-    LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-               "no able to determine destination for message TEvIndexBuilder::TEvCancelResponse"
-                   << ": Cookie: " << id
-                   << ", at schemeshard: " << TabletID());
+    YDB_LOG_WARN_CTX(ctx, "Unable to determine destination for message TEvIndexBuilder::TEvCancelResponse",
+        {"cookie", id},
+        {"schemeshard", TabletID()},
+    );
 }
 
 void TSchemeShard::FillSeqNo(NKikimrTxDataShard::TFlatSchemeTransaction& tx, TMessageSeqNo seqNo) {
@@ -7405,6 +8464,76 @@ void TSchemeShard::FillSeqNo(NKikimrTxColumnShard::TSchemaTxBody& tx, TMessageSe
     tx.MutableSeqNo()->SetGeneration(seqNo.Generation);
     tx.MutableSeqNo()->SetRound(seqNo.Round);
 }
+
+namespace {
+
+// The owning index is the source of truth for posting-table settings and the
+// embedding column. Use the assigned table column id, including during creation.
+void FillHnswPostingTableDescription(const TSchemeShard& ss, TPathId tableId,
+        bool pendingIndex, NKikimrSchemeOp::TTableDescription* tableDescr) {
+    const auto& path = ss.PathsById.at(tableId);
+    if (path->Name != NTableIndex::NKMeans::PostingTable) {
+        return;
+    }
+    const auto indexIt = ss.Indexes.find(path->ParentPathId);
+    if (indexIt == ss.Indexes.end()) {
+        return;
+    }
+    // This metadata is derived from the owning index. In particular, a copied
+    // posting table must not retain a graph identity from the source table.
+    tableDescr->ClearLocalHnswIndex();
+    tableDescr->ClearHnswInitialBuildId();
+    tableDescr->ClearHnswInitialBuildDeadlineUs();
+    const auto index = pendingIndex && indexIt->second->AlterData
+        ? indexIt->second->AlterData : indexIt->second;
+    if (index->Type != NKikimrSchemeOp::EIndexTypeGlobalHnsw || index->IndexKeys.empty()) {
+        return;
+    }
+    const auto* hnsw = std::get_if<NKikimrSchemeOp::THnswIndexDescription>(
+        &index->SpecializedIndexDescription);
+    if (!hnsw) {
+        return;
+    }
+    const auto& table = ss.Tables.at(tableId);
+    for (const auto& [columnId, column] : table->Columns) {
+        if (column.Name != index->IndexKeys.back() || column.IsDropped()) {
+            continue;
+        }
+        auto* description = tableDescr->MutableLocalHnswIndex();
+        path->ParentPathId.ToProto(description->MutableIndexId());
+        description->SetSchemaVersion(index->AlterVersion);
+        *description->MutableHnswIndexDescription() = *hnsw;
+        description->MutableHnswIndexDescription()->SetEmbeddingColumnId(columnId);
+        break;
+    }
+
+    if (!tableDescr->HasLocalHnswIndex() || !AppData()->FeatureFlags.GetEnableHnswIndex()
+            || hnsw->GetSettings().settings().vector_type() != Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT) {
+        return;
+    }
+    const auto& indexPath = ss.PathsById.at(path->ParentPathId);
+    for (const auto& [buildId, build] : ss.IndexBuilds) {
+        if (build->IndexType != NKikimrSchemeOp::EIndexTypeGlobalHnsw
+                || build->State != TIndexBuildInfo::EState::Applying
+                || !build->HnswWaitStartedAt || build->TablePathId != indexPath->ParentPathId) {
+            continue;
+        }
+        const bool replaced = build->SubState == TIndexBuildInfo::ESubState::RebuildReplacing
+            && build->ApplyTxDone && build->IndexName == indexPath->Name;
+        if (build->GetBuildIndexName() != indexPath->Name && !replaced) {
+            continue;
+        }
+        const auto timeout = TDuration::Seconds(AppData()->SchemeShardConfig.GetHnswIndexBuildWaitTimeoutSeconds());
+        const auto deadline = build->HnswWaitStartedAt + timeout;
+        if (timeout && AppData()->TimeProvider->Now() < deadline) {
+            tableDescr->SetHnswInitialBuildId(ui64(buildId));
+            tableDescr->SetHnswInitialBuildDeadlineUs(deadline.MicroSeconds());
+        }
+        break;
+    }
+}
+
+} // namespace
 
 TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, TMessageSeqNo seqNo) const {
     Y_VERIFY_S(Tables.contains(pathId), "Unknown table " << pathId);
@@ -7418,7 +8547,7 @@ TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, T
 
     NKikimrTxDataShard::TFlatSchemeTransaction tx;
     FillSeqNo(tx, seqNo);
-    auto proto = tx.MutableAlterTable();
+    auto* proto = tx.MutableAlterTable();
     FillTableSchemaVersion(alterData->AlterVersion, proto);
     proto->SetName(path->Name);
 
@@ -7427,6 +8556,11 @@ TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, T
 
     for (const auto& col : alterData->Columns) {
         const TTableInfo::TColumn& colInfo = col.second;
+        // A VIRTUAL generated column never reached the datashards, so neither its addition nor
+        // its drop may be sent there (the datashard verifies that a dropped column exists locally)
+        if (IsVirtualGeneratedColumn(colInfo)) {
+            continue;
+        }
         if (colInfo.IsDropped()) {
             auto descr = proto->AddDropColumns();
             descr->SetName(colInfo.Name);
@@ -7446,6 +8580,12 @@ TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, T
                 *descr->MutableTypeInfo() = *columnType.TypeInfo;
             }
             descr->SetFamily(colInfo.Family);
+            descr->SetNotNull(colInfo.NotNull);
+            descr->SetSetNotNullInProgress(colInfo.SetNotNullInProgress);
+            descr->SetIsBuildInProgress(colInfo.IsBuildInProgress);
+            if (colInfo.DefaultKind == ETableColumnDefaultKind::FromSequence) {
+                descr->SetDefaultFromSequence(colInfo.DefaultValue);
+            }
         }
     }
 
@@ -7454,11 +8594,16 @@ TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, T
     }
 
     proto->MutablePartitionConfig()->CopyFrom(alterData->PartitionConfigCompatible());
+    ProjectTierFamilies(*proto->MutablePartitionConfig());
 
     if (auto* patch = tableInfo->PerShardPartitionConfig.FindPtr(shardIdx)) {
         ApplyPartitionConfigStoragePatch(
             *proto->MutablePartitionConfig(),
             *patch);
+    }
+
+    if (alterData->TableDescriptionFull.Defined()) {
+        *proto->MutableActivateCdcStreams() = alterData->TableDescriptionFull->GetActivateCdcStreams();
     }
 
     if (alterData->TableDescriptionFull.Defined() && alterData->TableDescriptionFull->HasReplicationConfig()) {
@@ -7472,6 +8617,19 @@ TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, T
     } else if (tableInfo->HasIncrementalBackupConfig()) {
         proto->MutableIncrementalBackupConfig()->CopyFrom(tableInfo->IncrementalBackupConfig());
     }
+
+    // The alter body is a delta, but DataShard reads its METRICS_LEVEL override
+    // out of whatever this message carries, so the effective settings have to be
+    // restated on every alter: the pending change if there is one (including an
+    // explicit drop, which arrives as NotConfigured), otherwise the current one.
+    if (alterData->TableDescriptionFull.Defined() && alterData->TableDescriptionFull->HasDetailedMetricsSettings()) {
+        proto->MutableDetailedMetricsSettings()->CopyFrom(alterData->TableDescriptionFull->GetDetailedMetricsSettings());
+    } else if (tableInfo->HasDetailedMetricsSettings()) {
+        proto->MutableDetailedMetricsSettings()->MutableConfigured()->CopyFrom(tableInfo->GetDetailedMetricsSettings());
+    }
+
+    // Refresh derived metadata when index settings have been resolved or changed.
+    FillHnswPostingTableDescription(*this, pathId, true, proto);
 
     TString txBody;
     Y_PROTOBUF_SUPPRESS_NODISCARD tx.SerializeToString(&txBody);
@@ -7563,6 +8721,11 @@ void TSchemeShard::FillTableDescriptionForShardIdx(
         tinfo->TableDescription.SetPath(PathToString(pinfo));
     }
     tableDescr->CopyFrom(tinfo->TableDescription);
+    if (tableDescr->HasPartitionConfig()) {
+        ProjectTierFamilies(*tableDescr->MutablePartitionConfig());
+    }
+
+    FillHnswPostingTableDescription(*this, tableId, newTable, tableDescr);
 
     if (rangeBegin.empty()) {
         // First partition starts with <NULL, NULL, ..., NULL> key
@@ -7665,14 +8828,14 @@ void TSchemeShard::FillTableDescription(TPathId tableId, ui32 partitionIdx, ui64
     const TTableInfo::TPtr tinfo = Tables.at(tableId);
 
     TString rangeBegin = (partitionIdx != 0)
-        ? tinfo->GetPartitions()[partitionIdx-1].EndOfRange
+        ? tinfo->GetPartitions()[partitionIdx-1]->EndOfRange
         : TString();
-    TString rangeEnd = tinfo->GetPartitions()[partitionIdx].EndOfRange;
+    TString rangeEnd = tinfo->GetPartitions()[partitionIdx]->EndOfRange;
 
     // For uniform partitioning we include range start and exclude range end
     FillTableDescriptionForShardIdx(
         tableId,
-        tinfo->GetPartitions()[partitionIdx].ShardIdx,
+        tinfo->GetPartitions()[partitionIdx]->ShardIdx,
         tableDescr,
         std::move(rangeBegin),
         std::move(rangeEnd),
@@ -7756,7 +8919,8 @@ void TSchemeShard::SetPartitioning(TPathId pathId, TTableInfo::TPtr tableInfo, T
     shardIndices.reserve(newPartitioning.size());
     for (auto& info : newPartitioning) {
         shardIndices.push_back(
-            std::make_pair(ui64(info.ShardIdx.GetOwnerId()), ui64(info.ShardIdx.GetLocalId())));
+            std::make_pair(ui64(info.ShardIdx.GetOwnerId()), ui64(info.ShardIdx.GetLocalId()))
+        );
     }
 
     auto path = TPath::Init(pathId, this);
@@ -7764,37 +8928,112 @@ void TSchemeShard::SetPartitioning(TPathId pathId, TTableInfo::TPtr tableInfo, T
     ev->ShardIndices.swap(shardIndices);
     Send(SysPartitionStatsCollector, ev.Release());
 
+    tableInfo->SetPartitioning(std::move(newPartitioning));
+
+    // report TTableInfo::VerifyConsistency() time
+    TabletCounters->Cumulative()[COUNTER_TABLE_PARTITIONS_CONSISTENCY_CHECK_TIME_NS].Increment(tableInfo->LastVerifyConsistencyTime);
+}
+
+void TSchemeShard::MovePartitioning(TPathId pathId, TTableInfo::TPtr tableInfo, TVector<TTableShardInfo>&& newPartitioning) {
+    TVector<std::pair<ui64, ui64>> shardIndices;
+    shardIndices.reserve(newPartitioning.size());
+    for (auto& info : newPartitioning) {
+        shardIndices.push_back(
+            std::make_pair(ui64(info.ShardIdx.GetOwnerId()), ui64(info.ShardIdx.GetLocalId()))
+        );
+    }
+    auto path = TPath::Init(pathId, this);
+    auto ev = MakeHolder<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString());
+    ev->ShardIndices.swap(shardIndices);
+    Send(SysPartitionStatsCollector, ev.Release());
+
     if (!tableInfo->IsBackup) {
-        // partitions updated:
-        // 1. We need to remove some parts from compaction queues.
-        // 2. We need to add new ones to the queues. Since we can safely enqueue already
-        // enqueued parts, we simple enqueue each part in newPartitioning
-        THashSet<TShardIdx> newPartitioningSet;
-        newPartitioningSet.reserve(newPartitioning.size());
-        const auto& oldPartitioning = tableInfo->GetPartitions();
-
-        TInstant now = AppData()->TimeProvider->Now();
-        for (const auto& p: newPartitioning) {
-            if (!oldPartitioning.empty())
-                newPartitioningSet.insert(p.ShardIdx);
-
-            const auto& partitionStats = tableInfo->GetStats().PartitionStats;
+        const auto& partitionStats = tableInfo->GetStats().PartitionStats;
+        const TInstant now = AppData()->TimeProvider->Now();
+        for (const auto& p : newPartitioning) {
             auto it = partitionStats.find(p.ShardIdx);
             if (it != partitionStats.end()) {
                 EnqueueBackgroundCompaction(p.ShardIdx, it->second);
                 UpdateShardMetrics(p.ShardIdx, it->second, now);
             }
         }
+        // No OnShardRemoved — same physical shards, just a new path.
+    }
 
-        for (const auto& p: oldPartitioning) {
-            if (!newPartitioningSet.contains(p.ShardIdx)) {
-                // note that queues might not contain the shard
-                OnShardRemoved(p.ShardIdx);
+    tableInfo->MovePartitioning(std::move(newPartitioning));
+
+    // report TTableInfo::VerifyConsistency() time
+    TabletCounters->Cumulative()[COUNTER_TABLE_PARTITIONS_CONSISTENCY_CHECK_TIME_NS].Increment(tableInfo->LastVerifyConsistencyTime);
+}
+
+void TSchemeShard::CopyPartitioning(TPathId pathId, TTableInfo::TPtr tableInfo, TVector<TTableShardInfo>&& newPartitioning) {
+    TVector<std::pair<ui64, ui64>> shardIndices;
+    shardIndices.reserve(newPartitioning.size());
+    for (auto& info : newPartitioning) {
+        shardIndices.push_back(
+            std::make_pair(ui64(info.ShardIdx.GetOwnerId()), ui64(info.ShardIdx.GetLocalId()))
+        );
+    }
+    auto path = TPath::Init(pathId, this);
+    auto ev = MakeHolder<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString());
+    ev->ShardIndices.swap(shardIndices);
+    Send(SysPartitionStatsCollector, ev.Release());
+
+    if (!tableInfo->IsBackup) {
+        for (const auto& shardIdx : tableInfo->GetPartitionStore() | std::views::keys) {
+            OnShardRemoved(shardIdx); // note that queues might not contain the shard
+        }
+        // No EnqueueBackgroundCompaction — new shards have no stats yet.
+    }
+
+    tableInfo->CopyPartitioning(std::move(newPartitioning));
+
+    // report TTableInfo::VerifyConsistency() time
+    TabletCounters->Cumulative()[COUNTER_TABLE_PARTITIONS_CONSISTENCY_CHECK_TIME_NS].Increment(tableInfo->LastVerifyConsistencyTime);
+}
+
+void TSchemeShard::ApplySplitMerge(
+    TPathId pathId,
+    TTableInfo::TPtr tableInfo,
+    TVector<TTableShardInfo>&& dstPartitions,
+    const TVector<TShardIdx>& removedShards,
+    ui64 splitStartIdx,
+    bool trackSplitMergeDemand,
+    bool loadSplitLineage
+) {
+    const TInstant now = AppData()->TimeProvider->Now();
+    if (!tableInfo->IsBackup) {
+        for (const TShardIdx& shardIdx : removedShards) {
+            OnShardRemoved(shardIdx);
+        }
+        // New dst shards have no stats yet; they are enqueued on their first EvPeriodicTableStats.
+        const auto& partitionStats = tableInfo->GetStats().PartitionStats;
+        for (const auto& dst : dstPartitions) {
+            auto it = partitionStats.find(dst.ShardIdx);
+            if (it != partitionStats.end()) {
+                EnqueueBackgroundCompaction(dst.ShardIdx, it->second);
+                UpdateShardMetrics(dst.ShardIdx, it->second, now);
             }
         }
     }
 
-    tableInfo->SetPartitioning(std::move(newPartitioning));
+    tableInfo->ApplySplitMerge(std::move(dstPartitions), removedShards, splitStartIdx, now,
+        trackSplitMergeDemand, loadSplitLineage);
+
+    // report TTableInfo::VerifyConsistency() time
+    TabletCounters->Cumulative()[COUNTER_TABLE_PARTITIONS_CONSISTENCY_CHECK_TIME_NS].Increment(tableInfo->LastVerifyConsistencyTime);
+
+    TVector<std::pair<ui64, ui64>> shardIndices;
+    shardIndices.reserve(tableInfo->GetPartitions().size());
+    for (const auto* info : tableInfo->GetPartitions()) {
+        shardIndices.push_back(
+            std::make_pair(ui64(info->ShardIdx.GetOwnerId()), ui64(info->ShardIdx.GetLocalId()))
+        );
+    }
+    auto path = TPath::Init(pathId, this);
+    auto ev = MakeHolder<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString());
+    ev->ShardIndices.swap(shardIndices);
+    Send(SysPartitionStatsCollector, ev.Release());
 }
 
 void TSchemeShard::OnShardRemoved(const TShardIdx& shardIdx) {
@@ -7869,7 +9108,7 @@ void TSchemeShard::SubscribeConsoleConfigs(const TActorContext &ctx) {
 }
 
 void TSchemeShard::Handle(TEvPrivate::TEvConsoleConfigsTimeout::TPtr&, const TActorContext& ctx) {
-    LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "Cannot get console configs");
+    YDB_LOG_WARN_CTX(ctx, "Cannot get console configs");
     LoadTableProfiles(nullptr, ctx);
 }
 
@@ -7877,11 +9116,15 @@ void TSchemeShard::Handle(TEvents::TEvUndelivered::TPtr& ev, const TActorContext
     if (CheckOwnerUndelivered(ev)) {
         return;
     }
-    LOG_WARN_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "Cannot subscribe to console configs");
+    YDB_LOG_WARN_CTX(ctx, "Cannot subscribe to console configs");
     LoadTableProfiles(nullptr, ctx);
 }
 
 void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TAppConfig& appConfig, const TActorContext& ctx) {
+    YDB_LOG_CREATE_CONTEXT(
+        {"schemeshard", TabletID()},
+    );
+
     if (appConfig.HasFeatureFlags()) {
         ApplyConsoleConfigs(appConfig.GetFeatureFlags(), ctx);
     }
@@ -7907,6 +9150,8 @@ void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TAppConfig& appConfi
         ConfigureStatsOperations(schemeShardConfig, ctx);
         MaxCdcInitialScanShardsInFlight = schemeShardConfig.GetMaxCdcInitialScanShardsInFlight();
         MaxRestoreBuildIndexShardsInFlight = schemeShardConfig.GetMaxRestoreBuildIndexShardsInFlight();
+        MaxBuildIndexShardsInFlight = schemeShardConfig.GetMaxBuildIndexShardsInFlight();
+        MaxStoredIndexBuilds = schemeShardConfig.GetMaxStoredIndexBuilds();
         ConfigureCondErase(schemeShardConfig, ctx);
     }
 
@@ -7938,11 +9183,10 @@ void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TAppConfig& appConfi
 
 void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TFeatureFlags& featureFlags, const TActorContext& ctx) {
     if (featureFlags.GetAllowServerlessStorageBillingForSchemeShard() != (bool)AllowServerlessStorageBilling) {
-        LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                     "ApplyConsoleConfigs: AllowServerlessStorageBillingForSchemeShard has been changed"
-                     << ", schemeshardId: " << SelfTabletId()
-                     << ", old: " << (bool)AllowServerlessStorageBilling
-                     << ", new: " << (bool)featureFlags.GetAllowServerlessStorageBillingForSchemeShard());
+        YDB_LOG_NOTICE_CTX(ctx, "ApplyConsoleConfigs: AllowServerlessStorageBillingForSchemeShard has been changed",
+            {"oldValue", (bool)AllowServerlessStorageBilling},
+            {"newValue", (bool)featureFlags.GetAllowServerlessStorageBillingForSchemeShard()},
+        );
         AllowServerlessStorageBilling = (i64)featureFlags.GetAllowServerlessStorageBillingForSchemeShard();
     }
 
@@ -7950,8 +9194,10 @@ void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TFeatureFlags& featu
     EnableBackgroundCompactionServerless = featureFlags.GetEnableBackgroundCompactionServerless();
     EnableBorrowedSplitCompaction = featureFlags.GetEnableBorrowedSplitCompaction();
     EnableMoveIndex = featureFlags.GetEnableMoveIndex();
+    EnableRebuildIndex = featureFlags.GetEnableRebuildIndex();
     EnableAlterDatabaseCreateHiveFirst = featureFlags.GetEnableAlterDatabaseCreateHiveFirst();
     EnableStatistics = featureFlags.GetEnableStatistics();
+    EnableWasmCompileController = featureFlags.GetEnableWasmCompileController();
     EnableServerlessExclusiveDynamicNodes = featureFlags.GetEnableServerlessExclusiveDynamicNodes();
     EnableAddColumsWithDefaults = featureFlags.GetEnableAddColumsWithDefaults();
     EnableTempTables = featureFlags.GetEnableTempTables();
@@ -7959,20 +9205,26 @@ void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TFeatureFlags& featu
     EnableResourcePoolsOnServerless = featureFlags.GetEnableResourcePoolsOnServerless();
     EnableInitialUniqueIndex = featureFlags.GetEnableUniqConstraint();
     EnableAddUniqueIndex = featureFlags.GetEnableAddUniqueIndex();
+    EnableConsistentVectorIndexBuild = featureFlags.GetEnableConsistentVectorIndexBuild();
+    EnableHnswIndex = featureFlags.GetEnableHnswIndex();
     EnableFulltextIndex = featureFlags.GetEnableFulltextIndex();
+    EnableCompactFulltextIndex = featureFlags.GetEnableCompactFulltextIndex();
+    EnableJsonIndex = featureFlags.GetEnableJsonIndex();
     EnableExternalDataSourcesOnServerless = featureFlags.GetEnableExternalDataSourcesOnServerless();
     EnableShred = featureFlags.GetEnableDataErasure();
     EnableExternalSourceSchemaInference = featureFlags.GetEnableExternalSourceSchemaInference();
+    EnableVectorIndexTtl = featureFlags.GetEnableVectorIndexTtl();
 }
 
 void TSchemeShard::ConfigureStatsBatching(const NKikimrConfig::TSchemeShardConfig& config, const TActorContext& ctx) {
     StatsBatchTimeout = TDuration::MilliSeconds(config.GetStatsBatchTimeoutMs());
     StatsMaxBatchSize = config.GetStatsMaxBatchSize();
     StatsMaxExecuteTime = TDuration::MilliSeconds(config.GetStatsMaxExecuteMs());
-    LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                 "StatsBatching config: StatsBatchTimeout# " << StatsBatchTimeout
-                 << ", StatsMaxBatchSize# " << StatsMaxBatchSize
-                 << ", StatsMaxExecuteTime# " << StatsMaxExecuteTime);
+    YDB_LOG_NOTICE_CTX(ctx, "StatsBatching config",
+        {"statsBatchTimeout", StatsBatchTimeout},
+        {"statsMaxBatchSize", StatsMaxBatchSize},
+        {"statsMaxExecuteTime", StatsMaxExecuteTime},
+    );
 }
 
 void TSchemeShard::ConfigureStatsOperations(const NKikimrConfig::TSchemeShardConfig& config, const TActorContext& ctx) {
@@ -7987,14 +9239,14 @@ void TSchemeShard::ConfigureStatsOperations(const NKikimrConfig::TSchemeShardCon
         auto defaultInFlightLimit = inFlightCounterConfig.GetInFlightLimit();
         InFlightLimits[TTxState::ETxType::TxSplitTablePartition] = defaultInFlightLimit;
         InFlightLimits[TTxState::ETxType::TxMergeTablePartition] = defaultInFlightLimit;
-        LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    "OperationsProcessing config: using default configuration");
+        YDB_LOG_NOTICE_CTX(ctx, "OperationsProcessing config, using default configuration");
     }
 
     for (auto it = InFlightLimits.begin(); it != InFlightLimits.end(); ++it) {
-        LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    "OperationsProcessing config: type " << TTxState::TypeName(it->first)
-                    << ", limit " << it->second);
+        YDB_LOG_NOTICE_CTX(ctx, "OperationsProcessing config, in-flight limit for tx type",
+            {"txType", TTxState::TypeName(it->first)},
+            {"limit", it->second},
+        );
     }
 }
 
@@ -8012,6 +9264,12 @@ void TSchemeShard::ConfigureCompactionQueues(
         ConfigureBorrowedCompactionQueue(compactionConfig.GetBorrowedCompactionConfig(), ctx);
     } else {
         ConfigureBorrowedCompactionQueue(NKikimrConfig::TCompactionConfig::TBorrowedCompactionConfig(), ctx);
+    }
+
+    if (compactionConfig.HasForcedCompactionConfig()) {
+        ConfigureForcedCompactionQueue(compactionConfig.GetForcedCompactionConfig(), ctx);
+    } else {
+        ConfigureForcedCompactionQueue(NKikimrConfig::TCompactionConfig::TForcedCompactionConfig(), ctx);
     }
 }
 
@@ -8050,15 +9308,16 @@ void TSchemeShard::ConfigureBackgroundCompactionQueue(
         ctx.RegisterWithSameMailbox(BackgroundCompactionQueue);
     }
 
-    LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                 "BackgroundCompactionQueue configured: Timeout# " << compactionConfig.Timeout
-                 << ", compact single parted# " << (queueConfig.CompactSinglePartedShards ? "yes" : "no")
-                 << ", Rate# " << BackgroundCompactionQueue->GetRate()
-                 << ", WakeupInterval# " << compactionConfig.WakeupInterval
-                 << ", RoundInterval# " << compactionConfig.RoundInterval
-                 << ", InflightLimit# " << compactionConfig.InflightLimit
-                 << ", MinCompactionRepeatDelaySeconds# " << compactionConfig.MinOperationRepeatDelay
-                 << ", MaxRate# " << compactionConfig.MaxRate);
+    YDB_LOG_NOTICE_CTX(ctx, "BackgroundCompactionQueue configured",
+        {"timeout", compactionConfig.Timeout},
+        {"compactSingleParted", (queueConfig.CompactSinglePartedShards ? "yes" : "no")},
+        {"rate", BackgroundCompactionQueue->GetRate()},
+        {"wakeupInterval", compactionConfig.WakeupInterval},
+        {"roundInterval", compactionConfig.RoundInterval},
+        {"inflightLimit", compactionConfig.InflightLimit},
+        {"minCompactionRepeatDelay", compactionConfig.MinOperationRepeatDelay},
+        {"maxRate", compactionConfig.MaxRate},
+    );
 }
 
 void TSchemeShard::ConfigureBorrowedCompactionQueue(
@@ -8082,11 +9341,51 @@ void TSchemeShard::ConfigureBorrowedCompactionQueue(
         ctx.RegisterWithSameMailbox(BorrowedCompactionQueue);
     }
 
-    LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                 "BorrowedCompactionQueue configured: Timeout# " << compactionConfig.Timeout
-                 << ", Rate# " << BorrowedCompactionQueue->GetRate()
-                 << ", WakeupInterval# " << compactionConfig.WakeupInterval
-                 << ", InflightLimit# " << compactionConfig.InflightLimit);
+    YDB_LOG_NOTICE_CTX(ctx, "BorrowedCompactionQueue configured",
+        {"timeout", compactionConfig.Timeout},
+        {"rate", BorrowedCompactionQueue->GetRate()},
+        {"wakeupInterval", compactionConfig.WakeupInterval},
+        {"inflightLimit", compactionConfig.InflightLimit},
+    );
+}
+
+void TSchemeShard::ConfigureForcedCompactionQueue(
+    const NKikimrConfig::TCompactionConfig::TForcedCompactionConfig& config,
+    const TActorContext &ctx)
+{
+    TForcedCompactionQueue::TConfig compactionConfig;
+
+    compactionConfig.IsCircular = false;
+    compactionConfig.Timeout = TDuration::Seconds(config.GetTimeoutSeconds());
+    compactionConfig.MinWakeupInterval = TDuration::MilliSeconds(config.GetMinWakeupIntervalMs());
+    compactionConfig.InflightLimit = config.GetInflightLimit();
+    compactionConfig.MaxRate = config.GetMaxRate();
+
+    if (ForcedCompactionQueue) {
+        ForcedCompactionQueue->UpdateConfig(compactionConfig);
+    } else {
+        ForcedCompactionQueue = new TForcedCompactionQueue(
+            compactionConfig,
+            ForcedCompactionStarter);
+        ctx.RegisterWithSameMailbox(ForcedCompactionQueue);
+    }
+
+    ForcedCompactionPersistBatchSize = config.GetPersistBatchSize();
+    ForcedCompactionPersistBatchMaxTime = TDuration::MilliSeconds(config.GetPersistBatchMaxTimeMs());
+
+    ForcedCompactionStoredOperationsLimit = config.GetStoredOperationsLimit();
+    ForcedCompactionAutoForgetOperations = config.GetAutoForgetOperations();
+
+    YDB_LOG_NOTICE_CTX(ctx, "ForcedCompactionQueue configured",
+        {"timeout", compactionConfig.Timeout},
+        {"rate", ForcedCompactionQueue->GetRate()},
+        {"wakeupInterval", compactionConfig.WakeupInterval},
+        {"inflightLimit", compactionConfig.InflightLimit},
+        {"persistBatchSize", ForcedCompactionPersistBatchSize},
+        {"persistBatchMaxTime", ForcedCompactionPersistBatchMaxTime},
+        {"storedOperationsLimit", ForcedCompactionStoredOperationsLimit},
+        {"autoForgetOperations", ForcedCompactionAutoForgetOperations},
+    );
 }
 
 void TSchemeShard::ConfigureBackgroundCleaningQueue(
@@ -8114,11 +9413,12 @@ void TSchemeShard::ConfigureBackgroundCleaningQueue(
         ctx.RegisterWithSameMailbox(BackgroundCleaningQueue);
     }
 
-    LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                 "BackgroundCleaningQueue configured: Timeout# " << cleaningConfig.Timeout
-                 << ", Rate# " << BackgroundCleaningQueue->GetRate()
-                 << ", WakeupInterval# " << cleaningConfig.WakeupInterval
-                 << ", InflightLimit# " << cleaningConfig.InflightLimit);
+    YDB_LOG_NOTICE_CTX(ctx, "BackgroundCleaningQueue configured",
+        {"timeout", cleaningConfig.Timeout},
+        {"rate", BackgroundCleaningQueue->GetRate()},
+        {"wakeupInterval", cleaningConfig.WakeupInterval},
+        {"inflightLimit", cleaningConfig.InflightLimit},
+    );
 }
 
 void TSchemeShard::ConfigureLoginProvider(
@@ -8145,14 +9445,15 @@ void TSchemeShard::ConfigureLoginProvider(
         return result;
     };
 
-    LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                 "PasswordComplexity for LoginProvider configured: MinLength# " << passwordComplexity.MinLength
-                 << ", MinLowerCaseCount# " << passwordComplexity.MinLowerCaseCount
-                 << ", MinUpperCaseCount# " << passwordComplexity.MinUpperCaseCount
-                 << ", MinNumbersCount# " << passwordComplexity.MinNumbersCount
-                 << ", MinSpecialCharsCount# " << passwordComplexity.MinSpecialCharsCount
-                 << ", SpecialChars# " << getSpecialChars()
-                 << ", CanContainUsername# " << (passwordComplexity.CanContainUsername ? "true" : "false"));
+    YDB_LOG_NOTICE_CTX(ctx, "PasswordComplexity for LoginProvider configured",
+        {"minLength", passwordComplexity.MinLength},
+        {"minLowerCaseCount", passwordComplexity.MinLowerCaseCount},
+        {"minUpperCaseCount", passwordComplexity.MinUpperCaseCount},
+        {"minNumbersCount", passwordComplexity.MinNumbersCount},
+        {"minSpecialCharsCount", passwordComplexity.MinSpecialCharsCount},
+        {"specialChars", getSpecialChars()},
+        {"canContainUsername", (passwordComplexity.CanContainUsername ? "true" : "false")},
+    );
 }
 
 void TSchemeShard::ConfigureAccountLockout(
@@ -8166,9 +9467,10 @@ void TSchemeShard::ConfigureAccountLockout(
 
     LoginProvider.UpdateAccountLockout(accountLockoutInitializer);
 
-    LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                 "AccountLockout configured: AttemptThreshold# " << accountLockoutInitializer.AttemptThreshold
-                 << ", AttemptResetDuration# " << accountLockoutInitializer.AttemptResetDuration);
+    YDB_LOG_NOTICE_CTX(ctx, "AccountLockout configured",
+        {"attemptThreshold", accountLockoutInitializer.AttemptThreshold},
+        {"attemptResetDuration", accountLockoutInitializer.AttemptResetDuration},
+    );
 }
 
 void TSchemeShard::ConfigureExternalSources(
@@ -8176,6 +9478,18 @@ void TSchemeShard::ConfigureExternalSources(
     const TActorContext& ctx) {
     const auto& hostnamePatterns = config.GetHostnamePatterns();
     const auto& availableExternalDataSources = config.GetAvailableExternalDataSources();
+    std::set<NYql::EDatabaseType> availableTypes;
+    for (const auto& type : availableExternalDataSources) {
+        // YdbTopics is a legacy configuration alias, not a valid EDS type.
+        if (type == "YdbTopics") {
+            availableTypes.insert(NYql::EDatabaseType::Ydb);
+        } else if (const auto databaseType = NYql::DatabaseTypeFromString(type)) {
+            availableTypes.insert(*databaseType);
+        } else {
+            YDB_LOG_WARN_CTX(ctx, "Unknown external data source type, ignoring it",
+                {"sourceType", type});
+        }
+    }
     ExternalSourceFactory = NExternalSource::CreateExternalSourceFactory(
         std::vector<TString>(hostnamePatterns.begin(), hostnamePatterns.end()),
         nullptr,
@@ -8184,12 +9498,13 @@ void TSchemeShard::ConfigureExternalSources(
         EnableExternalSourceSchemaInference,
         config.GetS3().GetAllowLocalFiles(),
         config.GetAllExternalDataSourcesAreAvailable(),
-        std::set<TString>(availableExternalDataSources.cbegin(), availableExternalDataSources.cend())
+        availableTypes
     );
 
-    LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-        "ExternalSources configured: HostnamePatterns# " << Join(", ", hostnamePatterns)
-        << ", AvailableExternalDataSources# " << Join(", ", availableExternalDataSources));
+    YDB_LOG_NOTICE_CTX(ctx, "ExternalSources configured",
+        {"hostnamePatterns", Join(", ", hostnamePatterns)},
+        {"availableExternalDataSources", Join(", ", availableExternalDataSources)},
+    );
 }
 
 void TSchemeShard::ConfigureCondErase(const NKikimrConfig::TSchemeShardConfig& config, const TActorContext &ctx) {
@@ -8199,10 +9514,10 @@ void TSchemeShard::ConfigureCondErase(const NKikimrConfig::TSchemeShardConfig& c
         std::max(ui32(1), std::min(ui32(1000), config.GetCondEraseResponseBatchMaxTimeMs()))
     );
 
-    LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "ConditionalErase configured"
-        << ": ShardsInFlight (for table) " << MaxTTLShardsInFlight
-        << ", BatchSize " << CondEraseResponseBatchSize
-        << ", BatchMaxTime " << CondEraseResponseBatchMaxTime
+    YDB_LOG_NOTICE_CTX(ctx, "Conditional erase configured",
+        {"shardsInFlight", MaxTTLShardsInFlight},
+        {"batchSize", CondEraseResponseBatchSize},
+        {"batchMaxTime", CondEraseResponseBatchMaxTime},
     );
 }
 
@@ -8223,26 +9538,34 @@ void TSchemeShard::StartStopCompactionQueues() {
     }
 
     BorrowedCompactionQueue->Start();
+
+    if (ForcedCompactionQueue) {
+        ForcedCompactionQueue->Start();
+    }
 }
 
 void TSchemeShard::Handle(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse::TPtr &, const TActorContext &ctx) {
-     LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                  "Subscription to Console has been set up"
-                  << ", schemeshardId: " << SelfTabletId());
+    YDB_LOG_NOTICE_CTX(ctx, "Subscription to Console has been set up",
+        {"schemeshard", TabletID()},
+    );
 }
 
 void TSchemeShard::Handle(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr &ev, const TActorContext &ctx) {
     auto &rec = ev->Get()->Record;
 
-    LOG_INFO_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-               "Got new config: " << rec.GetConfig().ShortDebugString());
+    YDB_LOG_INFO_CTX(ctx, "Got new config",
+        {"config", rec.GetConfig().ShortDebugString()},
+        {"schemeshard", TabletID()},
+    );
 
     ApplyConsoleConfigs(rec.GetConfig(), ctx);
 
     auto resp = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationResponse>(rec);
 
-    LOG_TRACE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "Send TEvConfigNotificationResponse: " << resp->Record.ShortDebugString());
+    YDB_LOG_TRACE_CTX(ctx, "Send TEvConfigNotificationResponse",
+        {"message", resp->Record.ShortDebugString()},
+        {"schemeshard", TabletID()},
+    );
 
     ctx.Send(ev->Sender, resp.Release(), 0, ev->Cookie);
 }
@@ -8291,8 +9614,8 @@ void TSchemeShard::ChangeDiskSpaceTopicsTotalBytes(ui64 value) {
     TabletCounters->Simple()[COUNTER_DISK_SPACE_TOPICS_TOTAL_BYTES].Set(value);
 }
 
-void TSchemeShard::ChangeDiskSpaceQuotaExceeded(i64 delta) {
-    TabletCounters->Simple()[COUNTER_DISK_SPACE_QUOTA_EXCEEDED].Add(delta);
+void TSchemeShard::ChangeSimpleCounter(ESimpleCounters counter, i64 delta) {
+    TabletCounters->Simple()[counter].Add(delta);
 }
 
 void TSchemeShard::ChangeDiskSpaceHardQuotaBytes(i64 delta) {
@@ -8309,6 +9632,30 @@ void TSchemeShard::AddDiskSpaceSoftQuotaBytes(EUserFacingStorageType storageType
     } else if (storageType == EUserFacingStorageType::Hdd) {
         TabletCounters->Simple()[COUNTER_DISK_SPACE_SOFT_QUOTA_BYTES_ON_HDD].Add(addend);
     }
+}
+
+void TSchemeShard::ChangeSmallBlobsVolumeBytes(i64 delta) {
+    TabletCounters->Simple()[COUNTER_SMALL_BLOBS_VOLUME_BYTES].Add(delta);
+}
+
+void TSchemeShard::ChangeSmallBlobsCount(i64 delta) {
+    TabletCounters->Simple()[COUNTER_SMALL_BLOBS_COUNT].Add(delta);
+}
+
+void TSchemeShard::ChangeSmallBlobsVolumeHardQuotaBytes(i64 delta) {
+    TabletCounters->Simple()[COUNTER_SMALL_BLOBS_VOLUME_HARD_QUOTA_BYTES].Add(delta);
+}
+
+void TSchemeShard::ChangeSmallBlobsVolumeSoftQuotaBytes(i64 delta) {
+    TabletCounters->Simple()[COUNTER_SMALL_BLOBS_VOLUME_SOFT_QUOTA_BYTES].Add(delta);
+}
+
+void TSchemeShard::ChangeSmallBlobsCountHardQuota(i64 delta) {
+    TabletCounters->Simple()[COUNTER_SMALL_BLOBS_COUNT_HARD_QUOTA].Add(delta);
+}
+
+void TSchemeShard::ChangeSmallBlobsCountSoftQuota(i64 delta) {
+    TabletCounters->Simple()[COUNTER_SMALL_BLOBS_COUNT_SOFT_QUOTA].Add(delta);
 }
 
 void TSchemeShard::ChangePathCount(i64 delta) {
@@ -8339,21 +9686,33 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvLogin::TPtr &ev, const TActorContex
     Execute(CreateTxLogin(ev), ctx);
 }
 
-void TSchemeShard::Handle(TEvPrivate::TEvLoginFinalize::TPtr &ev, const TActorContext &ctx) {
-    Execute(CreateTxLoginFinalize(ev), ctx);
-}
-
 void TSchemeShard::Handle(TEvSchemeShard::TEvListUsers::TPtr &ev, const TActorContext &ctx) {
     Execute(CreateTxListUsers(ev), ctx);
 }
 
-void TSchemeShard::Handle(TEvSchemeShard::TEvShredInfoRequest::TPtr& ev, const TActorContext& ctx) {
-    LOG_DEBUG_S(TlsActivationContext->AsActorContext(), NKikimrServices::FLAT_TX_SCHEMESHARD,
-        "Handle TEvShredInfoRequest, at schemeshard: " << TabletID());
+void TSchemeShard::Handle(TEvSchemeShard::TEvWakeupToRunShred::TPtr &ev, const TActorContext &ctx) {
+    if (!IsDomainSchemeShard) {
+        YDB_LOG_WARN_CTX(ctx, "Cannot handle EvWakeupToRunShred in tenant schemeshard",
+            {"schemeshard", TabletID()},
+        );
+        return;
+    }
+    RootShredManager->WakeupToRunShred(ev, ctx);
+}
 
+void TSchemeShard::Handle(TEvSchemeShard::TEvShredInfoRequest::TPtr& ev, const TActorContext& ctx) {
+    YDB_LOG_DEBUG("Handle TEvShredInfoRequest",
+        {"schemeshard", TabletID()},
+    );
+    if (!IsDomainSchemeShard) {
+        YDB_LOG_WARN_CTX(ctx, "Cannot handle EvShredInfoRequest in tenant schemeshard",
+            {"schemeshard", TabletID()},
+        );
+        return;
+    }
     NKikimrScheme::TEvShredInfoResponse::EStatus status = NKikimrScheme::TEvShredInfoResponse::UNSPECIFIED;
 
-    switch (ShredManager->GetStatus()) {
+    switch (RootShredManager->GetStatus()) {
     case EShredStatus::UNSPECIFIED:
         status = NKikimrScheme::TEvShredInfoResponse::UNSPECIFIED;
         break;
@@ -8367,16 +9726,23 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvShredInfoRequest::TPtr& ev, const T
         status = NKikimrScheme::TEvShredInfoResponse::IN_PROGRESS_BSC;
         break;
     }
-    ctx.Send(ev->Sender, new TEvSchemeShard::TEvShredInfoResponse(ShredManager->GetGeneration(), status));
+    ctx.Send(ev->Sender, new TEvSchemeShard::TEvShredInfoResponse(RootShredManager->GetGeneration(), status));
 }
 
-void TSchemeShard::Handle(TEvSchemeShard::TEvShredManualStartupRequest::TPtr&, const TActorContext&) {
-    RunShred(true);
+void TSchemeShard::Handle(TEvSchemeShard::TEvShredManualStartupRequest::TPtr&, const TActorContext& ctx) {
+    if (!IsDomainSchemeShard) {
+        YDB_LOG_WARN_CTX(ctx, "Cannot handle EvShredManualStartupRequest in tenant schemeshard",
+            {"schemeshard", TabletID()},
+        );
+        return;
+    }
+    RunRootShred();
 }
 
 void TSchemeShard::Handle(TEvSchemeShard::TEvTenantShredRequest::TPtr& ev, const TActorContext& ctx) {
-    LOG_DEBUG_S(TlsActivationContext->AsActorContext(), NKikimrServices::FLAT_TX_SCHEMESHARD,
-        "Handle TEvTenantShredRequest, at schemeshard: " << TabletID());
+    YDB_LOG_DEBUG("Handle TEvTenantShredRequest",
+        {"schemeshard", TabletID()},
+    );
     Execute(CreateTxRunTenantShred(ev), ctx);
 }
 
@@ -8393,23 +9759,81 @@ void TSchemeShard::Handle(TEvPrivate::TEvAddNewShardToShred::TPtr& ev, const TAc
 }
 
 void TSchemeShard::Handle(TEvSchemeShard::TEvTenantShredResponse::TPtr& ev, const TActorContext& ctx) {
+    if (!IsDomainSchemeShard) {
+        YDB_LOG_WARN_CTX(ctx, "Cannot handle EvTenantShredResponse in tenant schemeshard",
+            {"schemeshard", TabletID()},
+        );
+        return;
+    }
     Execute(CreateTxCompleteShredTenant(ev), ctx);
 }
 
 void TSchemeShard::Handle(TEvBlobStorage::TEvControllerShredResponse::TPtr& ev, const TActorContext& ctx) {
-    LOG_DEBUG_S(TlsActivationContext->AsActorContext(), NKikimrServices::FLAT_TX_SCHEMESHARD,
-        "Handle TEvControllerShredResponse, at schemeshard: " << TabletID());
+    YDB_LOG_DEBUG("Handle TEvControllerShredResponse",
+        {"schemeshard", TabletID()},
+    );
+    if (!IsDomainSchemeShard) {
+        YDB_LOG_WARN_CTX(ctx, "Cannot handle EvControllerShredResponse in tenant schemeshard",
+            {"schemeshard", TabletID()},
+        );
+        return;
+    }
     Execute(CreateTxCompleteShredBSC(ev), ctx);
 }
 
-void TSchemeShard::Handle(TEvSchemeShard::TEvWakeupToRunShredBSC::TPtr&, const TActorContext&) {
-    ShredManager->SendRequestToBSC();
+void TSchemeShard::Handle(TEvSchemeShard::TEvWakeupToRunShredBSC::TPtr&, const TActorContext& ctx) {
+    if (!IsDomainSchemeShard) {
+        YDB_LOG_WARN_CTX(ctx, "Cannot handle EvWakeupToRunShredBSC in tenant schemeshard",
+            {"schemeshard", TabletID()},
+        );
+        return;
+    }
+    RootShredManager->WakeupSendRequestToBSC();
+}
+
+void TSchemeShard::Handle(NKikimr::NTestShard::TEvControlResponse::TPtr& ev, const TActorContext& ctx) {
+    YDB_LOG_DEBUG_CTX(ctx, "Handle TEvControlResponse",
+        {"schemeshard", TabletID()},
+        {"message", ev->Get()->Record.ShortDebugString()},
+    );
+
+    auto tabletId = TTabletId(ev->Get()->Record.GetTabletId());
+    auto shardIdx = GetShardIdx(tabletId);
+    if (shardIdx == InvalidShardIdx) {
+        YDB_LOG_WARN_CTX(ctx, "Got TEvControlResponse for unknown tabletId, ignore it",
+            {"tablet", tabletId},
+            {"message", ev->Get()->Record.ShortDebugString()},
+            {"schemeshard", TabletID()},
+        );
+        return;
+    }
+
+    const auto txId = ShardInfos.at(shardIdx).CurrentTxId;
+    if (!Operations.contains(txId)) {
+        YDB_LOG_WARN_CTX(ctx, "Got TEvControlResponse for unknown txId, ignore it",
+            {"txId", txId},
+            {"message", ev->Get()->Record.ShortDebugString()},
+            {"schemeshard", TabletID()},
+        );
+        return;
+    }
+
+    TSubTxId partId = Operations.at(txId)->FindRelatedPartByTabletId(tabletId, ctx);
+    if (partId == InvalidSubTxId) {
+        YDB_LOG_WARN_CTX(ctx, "Got TEvControlResponse but partId is unknown",
+            {"txId", txId},
+            {"tablet", tabletId},
+            {"schemeshard", TabletID()},
+        );
+        return;
+    }
+    Execute(CreateTxOperationReply(TOperationId(txId, partId), ev), ctx);
 }
 
 void TSchemeShard::Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev, const TActorContext&) {
-    LOG_DEBUG_S(TlsActivationContext->AsActorContext(), NKikimrServices::STATISTICS,
-        "Handle TEvTxProxySchemeCache::TEvNavigateKeySetResult"
-        << ", at schemeshard: " << TabletID());
+    YDB_LOG_DEBUG_COMP(NKikimrServices::STATISTICS, "Handle TEvTxProxySchemeCache::TEvNavigateKeySetResult",
+        {"schemeshard", TabletID()},
+    );
 
     using TNavigate = NSchemeCache::TSchemeCacheNavigate;
     std::unique_ptr<TNavigate> request(ev->Get()->Request.Release());
@@ -8423,18 +9847,20 @@ void TSchemeShard::Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& 
 
     if (entry.DomainInfo->Params.HasStatisticsAggregator()) {
         StatisticsAggregatorId = TTabletId(entry.DomainInfo->Params.GetStatisticsAggregator());
-        LOG_DEBUG_S(TlsActivationContext->AsActorContext(), NKikimrServices::STATISTICS,
-            "Handle TEvTxProxySchemeCache::TEvNavigateKeySetResult, StatisticsAggregatorId=" << StatisticsAggregatorId
-            << ", at schemeshard: " << TabletID());
+        YDB_LOG_DEBUG_COMP(NKikimrServices::STATISTICS, "Handle TEvTxProxySchemeCache::TEvNavigateKeySetResult",
+            {"statisticsAggregator", StatisticsAggregatorId},
+            {"schemeshard", TabletID()},
+        );
         ConnectToSA();
     }
 }
 
 void TSchemeShard::Handle(TEvPrivate::TEvSendBaseStatsToSA::TPtr&, const TActorContext& ctx) {
     TDuration delta = SendBaseStatsToSA();
-    LOG_DEBUG_S(TlsActivationContext->AsActorContext(), NKikimrServices::STATISTICS,
-        "Schedule next SendBaseStatsToSA in " << delta
-        << ", at schemeshard: " << TabletID());
+    YDB_LOG_DEBUG_COMP(NKikimrServices::STATISTICS, "Schedule next SendBaseStatsToSA",
+        {"intervalSeconds", delta},
+        {"schemeshard", TabletID()},
+    );
     ctx.Schedule(delta, new TEvPrivate::TEvSendBaseStatsToSA());
 }
 
@@ -8443,7 +9869,8 @@ void TSchemeShard::InitializeStatistics(const TActorContext& ctx) {
     // Give table shards some time to report statistics. This is not required for correctness,
     // but if we tried to send the statistics right away, info for all paths would probably
     // be incomplete.
-    ctx.Schedule(TDuration::Seconds(30), new TEvPrivate::TEvSendBaseStatsToSA());
+    const auto initialDelay = AppData()->StatisticsConfig.GetBaseStatsSendInitialDelaySeconds();
+    ctx.Schedule(TDuration::Seconds(initialDelay), new TEvPrivate::TEvSendBaseStatsToSA());
 }
 
 void TSchemeShard::ResolveSA() {
@@ -8463,9 +9890,10 @@ void TSchemeShard::ResolveSA() {
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(navigate.release()));
     } else {
         StatisticsAggregatorId = subDomainInfo->GetTenantStatisticsAggregatorID();
-        LOG_DEBUG_S(TlsActivationContext->AsActorContext(), NKikimrServices::STATISTICS,
-            "ResolveSA(), StatisticsAggregatorId=" << StatisticsAggregatorId
-            << ", at schemeshard: " << TabletID());
+        YDB_LOG_DEBUG_COMP(NKikimrServices::STATISTICS, "ResolveSA()",
+            {"statisticsAggregator", StatisticsAggregatorId},
+            {"schemeshard", TabletID()},
+        );
         ConnectToSA();
     }
 }
@@ -8475,9 +9903,9 @@ void TSchemeShard::ConnectToSA() {
         return;
 
     if (!StatisticsAggregatorId) {
-        LOG_DEBUG_S(TlsActivationContext->AsActorContext(), NKikimrServices::STATISTICS,
-            "ConnectToSA(), no StatisticsAggregatorId"
-            << ", at schemeshard: " << TabletID());
+        YDB_LOG_DEBUG_COMP(NKikimrServices::STATISTICS, "ConnectToSA(), no StatisticsAggregator tablet",
+            {"schemeshard", TabletID()},
+        );
         return;
     }
     auto policy = NTabletPipe::TClientRetryPolicy::WithRetries();
@@ -8489,12 +9917,10 @@ void TSchemeShard::ConnectToSA() {
 
     NTabletPipe::SendData(SelfId(), SAPipeClientId, connect.release());
 
-    LOG_DEBUG_S(TlsActivationContext->AsActorContext(), NKikimrServices::STATISTICS,
-        "ConnectToSA()"
-        << ", pipe client id: " << SAPipeClientId
-        << ", at schemeshard: " << TabletID()
-        << ", StatisticsAggregatorId: " << StatisticsAggregatorId
-        << ", at schemeshard: " << TabletID()
+    YDB_LOG_DEBUG_COMP(NKikimrServices::STATISTICS, "ConnectToSA()",
+        {"pipeClientId", SAPipeClientId},
+        {"statisticsAggregator", StatisticsAggregatorId},
+        {"schemeshard", TabletID()},
     );
 }
 
@@ -8506,14 +9932,15 @@ TDuration TSchemeShard::SendBaseStatsToSA() {
     if (!SAPipeClientId) {
         ResolveSA();
         if (!StatisticsAggregatorId) {
-            LOG_DEBUG_S(TlsActivationContext->AsActorContext(), NKikimrServices::STATISTICS,
-                "SendBaseStatsToSA(), no StatisticsAggregatorId"
-                << ", at schemeshard: " << TabletID());
+            YDB_LOG_DEBUG_COMP(NKikimrServices::STATISTICS, "SendBaseStatsToSA(), no StatisticsAggregator tablet",
+                {"schemeshard", TabletID()},
+            );
             return TDuration::Seconds(30);
         } else {
-            LOG_DEBUG_S(TlsActivationContext->AsActorContext(), NKikimrServices::STATISTICS,
-                "SendBaseStatsToSA(), StatisticsAggregatorId=" << StatisticsAggregatorId
-                << ", at schemeshard: " << TabletID());
+            YDB_LOG_DEBUG_COMP(NKikimrServices::STATISTICS, "SendBaseStatsToSA()",
+                {"statisticsAggregator", StatisticsAggregatorId},
+                {"schemeshard", TabletID()},
+            );
         }
     }
 
@@ -8531,6 +9958,8 @@ TDuration TSchemeShard::SendBaseStatsToSA() {
         entryPathId->SetOwnerId(pathId.OwnerId);
         entryPathId->SetLocalId(pathId.LocalPathId);
         entry->SetRowCount(areStatsFull ? aggregated.RowCount : 0);
+        entry->SetRowUpdates(areStatsFull ? aggregated.RowUpdates : 0);
+        entry->SetRowDeletes(areStatsFull ? aggregated.RowDeletes : 0);
         entry->SetBytesSize(areStatsFull ? aggregated.DataSize : 0);
         entry->SetIsColumnTable(false);
         entry->SetAreStatsFull(areStatsFull);
@@ -8565,6 +9994,8 @@ TDuration TSchemeShard::SendBaseStatsToSA() {
         entryPathId->SetOwnerId(pathId.OwnerId);
         entryPathId->SetLocalId(pathId.LocalPathId);
         entry->SetRowCount(areStatsFull ? aggregated.RowCount : 0);
+        entry->SetRowUpdates(areStatsFull ? aggregated.RowUpdates : 0);
+        entry->SetRowDeletes(areStatsFull ? aggregated.RowDeletes : 0);
         entry->SetBytesSize(areStatsFull ? aggregated.DataSize : 0);
         entry->SetIsColumnTable(true);
         entry->SetAreStatsFull(areStatsFull);
@@ -8576,10 +10007,10 @@ TDuration TSchemeShard::SendBaseStatsToSA() {
     }
 
     if (!count) {
-        LOG_DEBUG_S(TlsActivationContext->AsActorContext(), NKikimrServices::STATISTICS,
-            "SendBaseStatsToSA() No tables to send"
-            << ", at schemeshard: " << TabletID());
-        return TDuration::Seconds(30);
+        YDB_LOG_DEBUG_COMP(NKikimrServices::STATISTICS, "SendBaseStatsToSA(): no tables to send",
+            {"schemeshard", TabletID()},
+        );
+        return TDuration::Seconds(Max<ui32>(1, AppData()->StatisticsConfig.GetBaseStatsSendInitialDelaySeconds()));
     }
 
     record.SetAreAllStatsFull(incompleteCount == 0);
@@ -8593,11 +10024,11 @@ TDuration TSchemeShard::SendBaseStatsToSA() {
 
     NTabletPipe::SendData(SelfId(), SAPipeClientId, event.release());
 
-    LOG_DEBUG_S(TlsActivationContext->AsActorContext(), NKikimrServices::STATISTICS,
-        "SendBaseStatsToSA()"
-        << ", path count: " << count
-        << ", paths with incomplete stats: " << incompleteCount
-        << ", at schemeshard: " << TabletID());
+    YDB_LOG_DEBUG_COMP(NKikimrServices::STATISTICS, "SendBaseStatsToSA()",
+        {"pathCount", count},
+        {"incompleteStatsPathCount", incompleteCount},
+        {"schemeshard", TabletID()},
+    );
 
     if (IsServerlessDomain(SubDomains.at(RootPathId()))) {
         // In serverless subdomains several schemeshards send stats to a single SA
@@ -8612,37 +10043,44 @@ TDuration TSchemeShard::SendBaseStatsToSA() {
     }
 }
 
-THolder<TShredManager> TSchemeShard::CreateShredManager(const NKikimrConfig::TDataErasureConfig& config) {
-    if (IsDomainSchemeShard) {
-        return MakeHolder<TRootShredManager>(this, config);
-    } else {
-        return MakeHolder<TTenantShredManager>(this, config);
-    }
-}
-
 void TSchemeShard::ConfigureShredManager(const NKikimrConfig::TDataErasureConfig& config) {
-    if (ShredManager) {
-        ShredManager->UpdateConfig(config);
+    if (IsDomainSchemeShard) {
+        if (RootShredManager) {
+            RootShredManager->UpdateConfig(config);
+        } else {
+            RootShredManager = MakeHolder<TRootShredManager>(this, config);
+        }
+    }
+    if (TenantShredManager) {
+        TenantShredManager->UpdateConfig(config);
     } else {
-        ShredManager = CreateShredManager(config);
+        TenantShredManager = MakeHolder<TTenantShredManager>(this, config);
     }
 }
 
 void TSchemeShard::StartStopShred() {
     if (EnableShred) {
-        ShredManager->Start();
+        if (IsDomainSchemeShard) {
+            RootShredManager->Start();
+        }
+        TenantShredManager->Start();
     } else {
-        ShredManager->Stop();
+        if (IsDomainSchemeShard) {
+            RootShredManager->Stop();
+        }
+        TenantShredManager->Stop();
     }
 }
 
-void TSchemeShard::MarkFirstRunRootShredManager() {
+void TSchemeShard::InitRootShred() {
     Execute(CreateTxShredManagerInit(), this->ActorContext());
 }
 
-void TSchemeShard::RunShred(bool isNewShred) {
-    Execute(CreateTxRunShred(isNewShred), this->ActorContext());
+void TSchemeShard::RunRootShred() {
+    Execute(CreateTxRunShred(), this->ActorContext());
 }
 
 } // namespace NSchemeShard
 } // namespace NKikimr
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

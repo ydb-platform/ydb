@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 import ydb
-from ydb.tests.stress.common.instrumented_pools import InstrumentedSessionPool
+from ydb.tests.stress.common.instrumented_pools import InstrumentedSessionPool, InstrumentedQuerySessionPool
 import json
 import logging
 import time
@@ -9,6 +9,7 @@ import random
 import string
 from ydb.tests.library.clients.kikimr_client import kikimr_client_factory
 from ydb.tests.library.common.protobuf_ss import SchemeDescribeRequest
+from ydb.core.protos.statistics_pb2 import TTableSummaryStatistics
 
 ydb.interceptor.monkey_patch_event_handler()
 
@@ -75,7 +76,8 @@ class Workload(object):
                 CREATE TABLE `{table_name}` (
                 id    Int64 NOT NULL,
                 value Int64,
-                PRIMARY KEY(id)
+                PRIMARY KEY(id),
+                STATISTICS cms_multi ON (id, value) WITH (COUNT_MIN_SKETCH)
                 )
                 PARTITION BY HASH(id)
                 WITH (
@@ -121,7 +123,13 @@ class Workload(object):
         return self.driver.table_client.scan_query(f"SELECT count(*) FROM `{table_name}`").next().result_set.rows[0][0]
 
     def statistics_count(self, table_statistics, path_id):
-        query = f"SELECT count(*) FROM `{table_statistics}` WHERE local_path_id = {path_id}"
+        # The traversal fence also has an empty column_tags key, with Uint32::Max as its reserved type.
+        query = (f"SELECT count(*) FROM `{table_statistics}` WHERE local_path_id = {path_id} "
+                 "AND stat_type != 4294967295u AND column_tags NOT LIKE '%,%'")
+        return self.driver.table_client.scan_query(query).next().result_set.rows[0][0]
+
+    def statistics_multi_count(self, table_statistics, path_id):
+        query = f"SELECT count(*) FROM `{table_statistics}` WHERE local_path_id = {path_id} AND column_tags LIKE '%,%'"
         return self.driver.table_client.scan_query(query).next().result_set.rows[0][0]
 
     def analyze(self, table_path):
@@ -129,8 +137,75 @@ class Workload(object):
             session.execute_scheme(f"ANALYZE `{table_path}`")
         self.run_query_ignore_errors(callee)
 
+        # Check for background operations after ANALYZE
+        max_retries = 5
+        retry_delay = 2  # seconds
+        for attempt in range(max_retries):
+            try:
+                self.check_background_operations(table_path)
+                break
+            except AssertionError:
+                if attempt == max_retries - 1:
+                    # Last attempt failed, re-raise the error
+                    raise
+                logger.warning(f"[{table_path}] Background operations check failed (attempt {attempt + 1}/{max_retries}), retrying...")
+                time.sleep(retry_delay)
+
+    def check_background_operations(self, table_path):
+        """Check for background ANALYZE operations using operation client."""
+        # Try to list operations - this tests the background operation functionality
+        request = ydb._apis.ydb_operation.ListOperationsRequest(kind="analyze")
+        list_result = self.driver(request, ydb._apis.OperationService.Stub, "ListOperations")
+        operations = getattr(list_result, "operations", [])
+        logger.info(f"[{table_path}] Found {len(operations)} background operations")
+
+        # Check if any analyze operations are present - they should be in the list
+        analyze_operations_found = False
+        for op in operations:
+            if hasattr(op, 'metadata') and op.metadata.type_url:
+                metadata = ydb._apis.ydb_table.AnalyzeMetadata()
+                op.metadata.Unpack(metadata)
+                state = ydb._apis.ydb_table.AnalyzeState.State.Name(metadata.state) if metadata.HasField('state') else "UNKNOWN"
+                logger.info(f"[{table_path}] Operation {op.id}: state={state}, progress={metadata.progress}")
+                if metadata.paths or metadata.done_paths:
+                    analyze_operations_found = True
+                    logger.info(f"[{table_path}] Found ANALYZE operation {op.id} with state={state}")
+
+        # Assert that ANALYZE operations are present in the background operations list
+        assert analyze_operations_found, \
+            f"[{table_path}] ANALYZE operation must be present in background operations list after ANALYZE command"
+        logger.info(f"[{table_path}] ✓ ANALYZE operation successfully found in background operations list")
+
+    def analyzed_row_count(self, table_statistics, owner_id, path_id):
+        # EStatType::TABLE_SUMMARY = 4. ANALYZE saves the full scan's exact
+        # count in data; sampled_data and the planner's SIMPLE stats may differ.
+        query = (f"SELECT data FROM `{table_statistics}` "
+                 f"WHERE owner_id = {owner_id}ul AND local_path_id = {path_id}ul "
+                 "AND stat_type = 4u AND column_tags = ''")
+        for part in self.driver.table_client.scan_query(query):
+            for row in part.result_set.rows:
+                if row[0] is not None:
+                    summary = TTableSummaryStatistics()
+                    summary.ParseFromString(row[0])
+                    if summary.HasField("RowCount"):
+                        return summary.RowCount
+        return None
+
+    def wait_for_analyzed_row_count(self, table_statistics, owner_id, path_id,
+                                    expected_count, trace_id, timeout=120, poll_interval=5):
+        deadline = time.monotonic() + timeout
+        actual = None
+        while time.monotonic() < deadline:
+            actual = self.analyzed_row_count(table_statistics, owner_id, path_id)
+            if actual == expected_count:
+                return actual
+            logger.info(f"[{trace_id}] ANALYZE row count is not ready yet: {actual}, expected={expected_count}")
+            time.sleep(poll_interval)
+        raise Exception(f"[{trace_id}] ANALYZE row count for '{owner_id}:{path_id}' "
+                        f"did not become {expected_count} within {timeout} seconds; last count: {actual}")
+
     def get_planner_row_count_estimate(self, table_name):
-        with ydb.QuerySessionPool(self.driver) as session_pool:
+        with InstrumentedQuerySessionPool(self.driver) as session_pool:
             res = session_pool.explain_with_retries(f"SELECT count(*) FROM {table_name}")
             logger.debug(f"SELECT count explain: {res}")
             explain = json.loads(res)
@@ -151,7 +226,7 @@ class Workload(object):
     def execute(self):
         table_name = table_name_with_prefix(self.table_prefix)
         table_path = self.database + "/" + table_name
-        table_statistics = ".metadata/_statistics"
+        table_statistics = ".metadata/statistics_v2"
         trace_id = random_string(5)
 
         try:
@@ -166,6 +241,7 @@ class Workload(object):
                 SchemeDescribeRequest(table_path).protobuf,
                 method='SchemeDescribe'
             )
+            owner_id = scheme.PathDescription.Self.SchemeshardId
             path_id = scheme.PathDescription.Self.PathId
             logger.info(f"[{trace_id}] table '{table_name}' path id: {path_id}")
 
@@ -175,27 +251,33 @@ class Workload(object):
             if count != self.batch_count * self.batch_size:
                 raise Exception(f"[{trace_id}] the number of rows in the '{table_name}' does not match the expected")
 
-            logger.info(f"[{trace_id}] waiting to receive information about the table '{table_name}' from scheme shard")
-            time.sleep(300)
-
             logger.info(f"[{trace_id}] analyze '{table_name}'")
             self.analyze(table_path)
 
             count = self.statistics_count(table_statistics, path_id)
-            logger.info(f"[{trace_id}] number of rows in statistics table '{table_statistics}' {count}")
+            logger.info(f"[{trace_id}] number of single-column (and tag-less) rows in statistics table '{table_statistics}' {count}")
             if count == 0:
-                raise Exception(f"[{trace_id}] statistics table '{table_statistics}' is empty")
+                raise Exception(f"[{trace_id}] statistics table '{table_statistics}' has no single-column (or tag-less) stats")
 
-            planner_rc = self.get_planner_row_count_estimate(table_name)
-            if planner_rc != self.batch_count * self.batch_size:
-                raise Exception(
-                    f"[{trace_id}] row count planner estimate for '{table_name}': {planner_rc}"
-                    f" does not match the expected value: {self.batch_count * self.batch_size}")
+            multi_count = self.statistics_multi_count(table_statistics, path_id)
+            logger.info(f"[{trace_id}] number of multi-column rows in statistics table '{table_statistics}' {multi_count}")
+            if multi_count == 0:
+                raise Exception(f"[{trace_id}] statistics table '{table_statistics}' has no multi-column stats")
+
+            expected_count = self.batch_count * self.batch_size
+            self.wait_for_analyzed_row_count(table_statistics, owner_id, path_id, expected_count, trace_id)
+            # The planner reads asynchronously propagated SIMPLE statistics,
+            # which count physical column-store rows during compaction. They
+            # are estimates, not ANALYZE's exact logical row count.
+            planner_count = self.get_planner_row_count_estimate(table_name)
+            logger.info(f"[{trace_id}] ANALYZE row count: {expected_count}; planner estimate: {planner_count}")
         except Exception as e:
             logger.error(f"[{trace_id}] {type(e)}, {e}")
+            raise
 
-        logger.info(f"[{trace_id}] drop table '{table_name}'")
-        self.drop_table(table_path)
+        finally:
+            logger.info(f"[{trace_id}] drop table '{table_name}'")
+            self.drop_table(table_path)
 
     def run(self):
         started_at = time.time()

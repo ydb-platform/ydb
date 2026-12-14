@@ -1,7 +1,8 @@
 #include "context.h"
+
 #include <ydb/core/tx/columnshard/common/limits.h>
-#include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 #include <ydb/core/tx/columnshard/data_locks/manager/manager.h>
+#include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 
 namespace NKikimr::NOlap::NActualizer {
 
@@ -16,7 +17,6 @@ TTieringProcessContext::TTieringProcessContext(const ui64 memoryUsageLimit, cons
     , ActualInstant(TlsActivationContext ? AppData()->TimeProvider->Now() : TInstant::Now())
     , DataLocksManager(dataLocksManager)
 {
-
 }
 
 TTieringProcessContext::EAddPortionResult TTieringProcessContext::AddPortion(
@@ -25,14 +25,19 @@ TTieringProcessContext::EAddPortionResult TTieringProcessContext::AddPortion(
         return EAddPortionResult::PORTION_LOCKED;
     }
     if (DataLocksManager->IsLocked(*info, NDataLocks::ELockCategory::Actualization)) {
+        Counters.OnActualizationSkipRWProgress();
         return EAddPortionResult::PORTION_LOCKED;
     }
 
     const auto buildNewTask = [&]() {
-        return TTaskConstructor(TTTLColumnEngineChanges::BuildMemoryPredictor(), std::make_shared<TTTLColumnEngineChanges>(features.GetRWAddress(), SaverContext));
+        return TTaskConstructor(
+            TTTLColumnEngineChanges::BuildMemoryPredictor(), std::make_shared<TTTLColumnEngineChanges>(features.GetRWAddress(), SaverContext));
     };
     auto it = Tasks.find(features.GetRWAddress());
     if (it == Tasks.end()) {
+        if (!Controller->IsNewTaskAvailable(features.GetRWAddress(), 0)) {
+            return EAddPortionResult::TASK_LIMIT_EXCEEDED;
+        }
         std::vector<TTaskConstructor> tasks = { buildNewTask() };
         it = Tasks.emplace(features.GetRWAddress(), std::move(tasks)).first;
     }
@@ -57,20 +62,24 @@ TTieringProcessContext::EAddPortionResult TTieringProcessContext::AddPortion(
     }
     it->second.back().TakePortionInTx(info, VersionedIndex);
     if (features.GetTargetTierName() == NTiering::NCommon::DeleteTierName) {
-        AFL_VERIFY(dWait);
+        YDB_LOG_VERIFY(dWait);
         Counters.OnPortionToDrop(info->GetTotalBlobBytes(), *dWait);
         it->second.back().GetTask()->AddPortionToRemove(info);
-        AFL_VERIFY(!it->second.back().GetTask()->GetPortionsToEvictCount())("rw", features.GetRWAddress().DebugString())("f", it->first.DebugString());
+        YDB_LOG_VERIFY(!it->second.back().GetTask()->GetPortionsToEvictCount(),
+            {"rw", features.GetRWAddress().DebugString()},
+            {"f", it->first.DebugString()});
     } else {
         if (!dWait) {
-            AFL_VERIFY(features.GetCurrentScheme()->GetVersion() < features.GetTargetScheme()->GetVersion());
+            YDB_LOG_VERIFY(features.GetPortionSchemaVersion() < features.GetTargetScheme()->GetVersion());
         } else {
             Counters.OnPortionToEvict(info->GetTotalBlobBytes(), *dWait);
         }
         it->second.back().GetTask()->AddPortionToEvict(info, std::move(features));
-        AFL_VERIFY(!it->second.back().GetTask()->GetPortionsToRemove().HasPortions())("rw", features.GetRWAddress().DebugString())("f", it->first.DebugString());
+        YDB_LOG_VERIFY(!it->second.back().GetTask()->GetPortionsToRemove().HasPortions(),
+            {"rw", features.GetRWAddress().DebugString()},
+            {"f", it->first.DebugString()});
     }
     return EAddPortionResult::SUCCESS;
 }
 
-}
+}   // namespace NKikimr::NOlap::NActualizer

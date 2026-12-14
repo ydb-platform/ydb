@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ydb/core/kqp/common/result_set_format/kqp_result_set_format_settings.h>
+#include <ydb/core/kqp/common/result_set_format/settings/settings.h>
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 #include <yql/essentials/core/yql_data_provider.h>
 #include <yql/essentials/public/udf/udf_data_type.h>
@@ -11,7 +11,7 @@
 
 #include <library/cpp/random_provider/random_provider.h>
 #include <library/cpp/time_provider/time_provider.h>
-#include <library/cpp/containers/absl_flat_hash/flat_hash_map.h>
+#include <library/cpp/containers/absl/flat_hash_map.h>
 
 #include <util/generic/ptr.h>
 #include <util/generic/guid.h>
@@ -169,7 +169,7 @@ class TTxAllocatorState: public TTimeAndRandomProvider {
 public:
     std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> Alloc;
     NKikimr::NMiniKQL::TTypeEnvironment TypeEnv;
-    NKikimr::NMiniKQL::TMemoryUsageInfo MemInfo;
+    NKikimr::NMiniKQL::TMemoryUsageHolder MemInfo;
     NKikimr::NMiniKQL::THolderFactory HolderFactory;
 
     using TPtr = std::shared_ptr<TTxAllocatorState>;
@@ -252,6 +252,7 @@ public:
         NMiniKQL::TTypeEnvironment& txTypeEnv);
     void CreateKqpValueMap(const TKqpPhyTxHolder::TConstPtr& tx);
 
+    static void ValidateNoPgParameters(const NProtoBuf::Map<TBasicString<char>, Ydb::TypedValue>& params);
     void ParseParameters(const google::protobuf::Map<TBasicString<char>, Ydb::TypedValue>& params);
 
     TTypedUnboxedValue GetTxResult(ui32 txIndex, ui32 resultIndex);
@@ -264,6 +265,9 @@ public:
     TTypedUnboxedValue& GetParameterUnboxedValue(const TString& name);
     TTypedUnboxedValue* GetParameterUnboxedValuePtr(const TString& name);
     const Ydb::TypedValue* GetParameterTypedValue(const TString& name);
+
+    // Returns true and sets outValue if parameter exists and has type String/Utf8; otherwise sets outError and returns false.
+    bool TryGetParameterAsString(const TString& name, TString& outValue, TString& outError) const;
 
     NYql::NDqProto::TData SerializeParamValue(const TString& name);
     void Clear();
@@ -289,6 +293,12 @@ public:
     void Terminate(const char* message) const final;
 };
 
+
+bool GetFirstTypeIncompatibility(
+    const NMiniKQL::TType* expected,
+    const NMiniKQL::TType* actual,
+    TStringBuf path,
+    TString& incompatibility);
 
 
 } // namespace NKikimr::NKqp

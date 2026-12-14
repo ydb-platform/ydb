@@ -1,7 +1,8 @@
 #pragma once
-#include <ydb/library/accessor/accessor.h>
-#include <ydb/core/tx/columnshard/bg_tasks/abstract/status_channel.h>
 #include <ydb/core/tx/columnshard/bg_tasks/abstract/session.h>
+#include <ydb/core/tx/columnshard/bg_tasks/abstract/status_channel.h>
+
+#include <ydb/library/accessor/accessor.h>
 
 namespace NKikimr::NOlap::NBackground {
 
@@ -11,6 +12,7 @@ private:
     YDB_READONLY_DEF(std::optional<NActors::TActorId>, ActorId);
     YDB_READONLY_DEF(TStatusChannelContainer, ChannelContainer);
     YDB_READONLY_DEF(TSessionLogicContainer, LogicContainer);
+
 public:
     TSessionInfoReport GetSessionInfoForReport() const {
         return TSessionInfoReport(Identifier, LogicContainer.GetClassName(), LogicContainer->IsFinished());
@@ -38,6 +40,9 @@ public:
         if (!LogicContainer.DeserializeFromString(record.GetLogicDescription())) {
             return TConclusionStatus::Fail("cannot parse logic description");
         }
+        if (!LogicContainer) {
+            return TConclusionStatus::Fail("logic container is empty after deserialization");
+        }
         if (!LogicContainer->DeserializeProgressFromString(record.GetProgress())) {
             return TConclusionStatus::Fail("cannot parse progress");
         }
@@ -54,24 +59,27 @@ public:
     bool IsRunning() const {
         return !!ActorId;
     }
-    
+
     ISessionLogic::TStatus GetStatus() const {
         return LogicContainer->GetStatus();
     }
 
     const NActors::TActorId& GetActorIdVerified() const {
-        AFL_VERIFY(!!ActorId);
+        YDB_LOG_VERIFY(!!ActorId);
         return *ActorId;
     }
 
     void StartActor(const TStartContext& startContext) {
-        AFL_VERIFY(!ActorId);
+        YDB_LOG_VERIFY(!ActorId);
         std::unique_ptr<NActors::IActor> actor = LogicContainer->CreateActor(startContext);
         ActorId = NActors::TActivationContext::AsActorContext().Register(actor.release());
     }
 
     void FinishActor() {
-        AFL_VERIFY(!!ActorId);
+        // Stop() or an earlier completion may have already requested actor shutdown.
+        if (!ActorId) {
+            return;
+        }
         NActors::TActivationContext::AsActorContext().Send(*ActorId, new NActors::TEvents::TEvPoisonPill);
         ActorId.reset();
     }
@@ -83,10 +91,10 @@ public:
         , ChannelContainer(channel)
         , LogicContainer(logic)
     {
-        AFL_VERIFY(!!Identifier);
-        AFL_VERIFY(!!ChannelContainer);
-        AFL_VERIFY(!!LogicContainer);
+        YDB_LOG_VERIFY(!!Identifier);
+        YDB_LOG_VERIFY(!!ChannelContainer);
+        YDB_LOG_VERIFY(!!LogicContainer);
     }
 };
 
-}
+}   // namespace NKikimr::NOlap::NBackground

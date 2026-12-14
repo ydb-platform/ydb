@@ -14,8 +14,12 @@
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/wilson/wilson_span.h>
+#include <ydb/library/protobuf_printer/security_json_printer.h>
 #include <ydb/library/wilson_ids/wilson.h>
 #include <library/cpp/protobuf/json/proto2json.h>
+
+#include <span>
+#include <unordered_set>
 
 namespace NKikimr::NViewer {
 
@@ -47,7 +51,9 @@ protected:
     i32 DataRequests = 0; // how many requests we wait to process data
     bool PassedAway = false;
     bool ReplySent = false;
+    std::optional<bool> StrictDatabaseOnlyRequest; // lazily calculated by IsStrictDatabaseOnlyRequest()
     bool UseCache = false;
+    bool CheckDatabase = true;
     TDuration CachedDataMaxAge;
     TString Error;
     i32 MaxRequestsInFlight = 200;
@@ -98,7 +104,7 @@ protected:
             Response = std::move(response);
         }
 
-        bool Set(std::shared_ptr<T>&& response) {
+        bool Set(std::shared_ptr<T>&& response, bool updateCache = true) {
             constexpr bool hasErrorCheck = requires(const T& r) {TViewerPipeClient::IsSuccess(r);};
             constexpr bool hasUpdateCache = requires(std::shared_ptr<T>&& r) {TEvViewer::TEvUpdateSharedCacheTabletResponse(r);};
             if constexpr (hasErrorCheck) {
@@ -110,7 +116,9 @@ protected:
                 Span.EndOk();
             }
             if constexpr (hasUpdateCache) {
-                TActivationContext::Send(MakeViewerID(TActivationContext::ActorSystem()->NodeId), std::make_unique<TEvViewer::TEvUpdateSharedCacheTabletResponse>(response));
+                if (updateCache) {
+                    TActivationContext::Send(MakeViewerID(TActivationContext::ActorSystem()->NodeId), std::make_unique<TEvViewer::TEvUpdateSharedCacheTabletResponse>(response));
+                }
             }
             if (IsDone()) {
                 return false;
@@ -119,8 +127,8 @@ protected:
             return true;
         }
 
-        bool Set(TAutoPtr<TEventHandle<T>>&& response) {
-            return Set(std::shared_ptr<T>(response->Release().Release()));
+        bool Set(TAutoPtr<TEventHandle<T>>&& response, bool updateCache = true) {
+            return Set(std::shared_ptr<T>(response->Release().Release()), updateCache);
         }
 
         bool Error(const TString& error) {
@@ -244,6 +252,9 @@ protected:
             response.Span.Attribute("target_node_id", nodeId);
         }
         SendRequest(whiteboardServiceId, ev, flags, nodeId, response.Span.GetTraceId());
+        if (flags & IEventHandle::FlagSubscribeOnSession) {
+            SubscriptionNodeIds.push_back(nodeId);
+        }
         return response;
     }
 
@@ -302,15 +313,16 @@ protected:
     [[nodiscard]] TRequestResponse<TEvBlobStorage::TEvControllerConfigResponse> RequestBSControllerPDiskRestart(ui32 nodeId, ui32 pdiskId, bool force = false);
     [[nodiscard]] TRequestResponse<TEvBlobStorage::TEvControllerConfigResponse> RequestBSControllerVDiskEvict(ui32 groupId, ui32 groupGeneration, ui32 failRealmIdx, ui32 failDomainIdx, ui32 vdiskIdx, bool force = false);
     [[nodiscard]] TRequestResponse<NSysView::TEvSysView::TEvGetPDisksResponse> RequestBSControllerPDiskInfo(ui32 nodeId, ui32 pdiskId);
-    [[nodiscard]] TRequestResponse<NSysView::TEvSysView::TEvGetVSlotsResponse> RequestBSControllerVDiskInfo(ui32 nodeId, ui32 pdiskId);
+    [[nodiscard]] TRequestResponse<NSysView::TEvSysView::TEvGetVSlotsResponse> RequestBSControllerVDiskInfo(
+        ui32 nodeId, ui32 pdiskId, bool includeDDiskPoolNames = false);
     [[nodiscard]] TRequestResponse<NSysView::TEvSysView::TEvGetGroupsResponse> RequestBSControllerGroups();
     [[nodiscard]] TRequestResponse<NSysView::TEvSysView::TEvGetStoragePoolsResponse> RequestBSControllerPools();
-    [[nodiscard]] TRequestResponse<NSysView::TEvSysView::TEvGetVSlotsResponse> RequestBSControllerVSlots();
+    [[nodiscard]] TRequestResponse<NSysView::TEvSysView::TEvGetVSlotsResponse> RequestBSControllerVSlots(bool includeDDiskPoolNames);
     [[nodiscard]] TRequestResponse<NSysView::TEvSysView::TEvGetPDisksResponse> RequestBSControllerPDisks();
     [[nodiscard]] TRequestResponse<NSysView::TEvSysView::TEvGetStorageStatsResponse> RequestBSControllerStorageStats();
     [[nodiscard]] TRequestResponse<NSysView::TEvSysView::TEvGetGroupsResponse> MakeCachedRequestBSControllerGroups();
     [[nodiscard]] TRequestResponse<NSysView::TEvSysView::TEvGetStoragePoolsResponse> MakeCachedRequestBSControllerPools();
-    [[nodiscard]] TRequestResponse<NSysView::TEvSysView::TEvGetVSlotsResponse> MakeCachedRequestBSControllerVSlots();
+    [[nodiscard]] TRequestResponse<NSysView::TEvSysView::TEvGetVSlotsResponse> MakeCachedRequestBSControllerVSlots(bool includeDDiskPoolNames = false);
     [[nodiscard]] TRequestResponse<NSysView::TEvSysView::TEvGetPDisksResponse> MakeCachedRequestBSControllerPDisks();
     [[nodiscard]] TRequestResponse<NSysView::TEvSysView::TEvGetStorageStatsResponse> MakeCachedRequestBSControllerStorageStats();
     [[nodiscard]] TRequestResponse<TEvBlobStorage::TEvControllerConfigResponse> RequestBSControllerPDiskUpdateStatus(const NKikimrBlobStorage::TUpdateDriveStatus& driveStatus, bool force = false);
@@ -322,6 +334,7 @@ protected:
 
     [[nodiscard]] TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResult> MakeRequestSchemeCacheNavigate(const TString& path, ui64 cookie = 0);
     [[nodiscard]] TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResult> MakeRequestSchemeCacheNavigate(TPathId pathId, ui64 cookie = 0);
+    [[nodiscard]] TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResult> MakeRequestSchemeCacheNavigateWithoutToken(TPathId pathId, ui64 cookie = 0);
     [[nodiscard]] TRequestResponse<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult> MakeRequestSchemeShardDescribe(TTabletId schemeShardId, const TString& path, const NKikimrSchemeOp::TDescribeOptions& options = {}, ui64 cookie = 0);
     [[nodiscard]] TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResult> MakeRequestSchemeCacheNavigateWithToken(
         const TString& path, ui32 access, ui64 cookie = 0);
@@ -333,19 +346,33 @@ protected:
     TRequestResponse<TEvStateStorage::TEvBoardInfo> MakeRequestStateStorageEndpointsLookup(const TString& path, ui64 cookie = 0);
     std::vector<TNodeId> GetNodesFromBoardReply(TEvStateStorage::TEvBoardInfo::TPtr& ev);
     std::vector<TNodeId> GetNodesFromBoardReply(const TEvStateStorage::TEvBoardInfo& ev);
+    // Returns real database nodes only when the database endpoints lookup has succeeded,
+    // otherwise it returns 0 - a sentinel for the current node.
     std::vector<TNodeId> GetDatabaseNodes();
     bool IsDatabaseRequest() const;
+    bool AreDatabaseNodesKnown() const;
+
+    // Such a user is allowed to see the information about its own database only
+    bool IsStrictDatabaseOnlyRequest();
+    TString GetUserSID() const;
+
+    // Denies the request unless every given node belongs to the requested database. If the database
+    // nodes are unknown, the request is denied too. Returns true if "Access Denied" response has been already sent.
+    bool DenyRequestIfNodesAreOutOfDatabase(std::span<const TNodeId> nodeIds);
+
     void InitConfig(const TCgiParameters& params);
     void InitConfig(const TRequestSettings& settings);
-    void BuildParamsFromJson(TStringBuf data);
-    void BuildParamsFromFormData(TStringBuf data);
+    TString RestorePath(const TString& path, TStringBuf parameter = "path") const;
+    void BuildParamsFromJson(TStringBuf data, bool pathList = false);
+    void BuildParamsFromFormData(TStringBuf data, bool pathList = false);
     void SetupTracing(const TString& handlerName);
+    bool RequireAdminIfForce(bool& force, TStringBuf forceParamName = "force");
     void ApplyForceMode(TEvBlobStorage::TEvControllerConfigRequest& request);
 
     template<typename TJson>
     void Proto2Json(const NProtoBuf::Message& proto, TJson& json) {
         try {
-            NProtobufJson::Proto2Json(proto, json, Proto2JsonConfig);
+            NKikimr::SecureProto2Json(proto, json, Proto2JsonConfig);
         }
         catch (const std::exception& e) {
             json = TStringBuilder() << "error converting " << proto.GetTypeName() << " to json: " << e.what();
@@ -378,20 +405,23 @@ protected:
     TString GetHTTPBADREQUEST(TString contentType = {}, TString response = {});
     TString GetHTTPNOTFOUND(TString contentType = {}, TString response = {});
     TString GetHTTPINTERNALERROR(TString contentType = {}, TString response = {});
-    TString GetHTTPFORBIDDEN(TString contentType = {}, TString response = {});
+    TString GETHTTPACCESSDENIED(TString contentType = {}, TString response = {});
     TString MakeForward(const std::vector<ui32>& nodes);
 
     void RequestDone(i32 requests = 1);
     void CacheRequestDone();
     void CancelAllRequests();
+    void Cancelled();
     void AddEvent(const TString& name);
     void Handle(TEvTabletPipe::TEvClientConnected::TPtr& ev);
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev);
+    void Undelivered(TEvents::TEvUndelivered::TPtr& ev);
     void HandleResolveDatabase(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev);
     void HandleResolveResource(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev);
     void HandleResolve(TEvStateStorage::TEvBoardInfo::TPtr& ev);
     STATEFN(StateResolveDatabase);
     STATEFN(StateResolveResource);
+    STATEFN(StateWork);
     void RedirectToDatabase(const TString& database);
     bool NeedToRedirect(bool checkDatabaseAuth = true);
     void HandleTimeout();

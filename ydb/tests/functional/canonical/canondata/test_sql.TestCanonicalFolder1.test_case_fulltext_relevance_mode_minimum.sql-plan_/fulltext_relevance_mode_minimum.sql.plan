@@ -52,6 +52,7 @@
                                                         "DefaultOperator": "\"and\"",
                                                         "Index": "fulltext_relevance_idx",
                                                         "Inputs": [],
+                                                        "ItemsLimit": "\"1001\"",
                                                         "Name": "ReadFullTextIndex",
                                                         "Query": "\"cats dogs\"",
                                                         "QueryColumns": "Text",
@@ -82,5 +83,21 @@
         "type": "query",
         "version": "0.2"
     },
-    "tables": []
+    "tables": [
+        {
+            "name": "/local/base_fulltext_relevance_mode_minimum_sql_plan/FullTextTable",
+            "reads": [
+                {
+                    "columns": [
+                        "Key",
+                        "Text"
+                    ],
+                    "lookup_by": [
+                        "Key"
+                    ],
+                    "type": "Lookup"
+                }
+            ]
+        }
+    ]
 }

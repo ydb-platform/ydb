@@ -1,3 +1,4 @@
+#include "cdc_stream_key_range.h"
 #include "change_exchange.h"
 #include "change_exchange_impl.h"
 #include "change_record.h"
@@ -7,11 +8,13 @@
 #include <ydb/core/change_exchange/change_sender.h>
 #include <ydb/core/change_exchange/change_sender_monitoring.h>
 #include <ydb/core/change_exchange/util.h>
+#include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/tx/scheme_cache/helpers.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/library/aclib/user_context.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/log.h>
@@ -19,23 +22,61 @@
 
 #include <library/cpp/json/json_writer.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CHANGE_EXCHANGE
+
 namespace NKikimr::NDataShard {
 
 using namespace NPQ;
 using ESenderType = TEvChangeExchange::ESenderType;
 
-class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderPartition> {
-    TStringBuf GetLogPrefix() const {
-        if (!LogPrefix) {
-            LogPrefix = TStringBuilder()
-                << "[CdcChangeSenderPartition]"
-                << "[" << DataShard.TabletId << ":" << DataShard.Generation << "]"
-                << "[" << PartitionId << "]"
-                << "[" << ShardId << "]"
-                << SelfId() /* contains brackets */ << " ";
-        }
+static THolder<IChangeRecordSerializer> CreateCdcStreamSerializer(const TUserTable::TCdcStream& stream, ui64 shardId) {
+    return THolder<IChangeRecordSerializer>(CreateChangeRecordSerializer({
+        .StreamFormat = stream.Format,
+        .StreamMode = stream.Mode,
+        .AwsRegion = stream.AwsRegion.GetOrElse(AppData()->AwsCompatibilityConfig.GetAwsRegion()),
+        .VirtualTimestamps = stream.VirtualTimestamps,
+        .ShardId = shardId,
+        .UserSIDs = stream.UserSIDs,
+        .TraceIds = stream.TraceIds,
+        .Compression = stream.Compression,
+        .CompressionLevel = stream.CompressionLevel,
+        .WriteRowKeys = stream.PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange,
+    }));
+}
 
-        return LogPrefix.GetRef();
+namespace {
+
+TVector<ui64> MakeIntersectingPartitionIds(const TVector<TKeyDesc::TPartitionInfo>& partitions,
+        const TSerializedTableRange& shardKeyRange, TConstArrayRef<NScheme::TTypeInfo> keyTypes)
+{
+    const auto shardRange = MakeKeyRange(shardKeyRange.From, shardKeyRange.To);
+    TVector<ui64> partitionIds;
+    TPartitionKeyRange partitionRange;
+    for (const auto& partition : partitions) {
+        partitionRange.ToBound.Clear();
+        if (partition.Range && !partition.Range->EndKeyPrefix.GetCells().empty()) {
+            partitionRange.ToBound = partition.Range->EndKeyPrefix;
+        }
+        if (NPQ::Intersects(partitionRange, shardRange, keyTypes)) {
+            partitionIds.push_back(partition.ShardId);
+        }
+        partitionRange.FromBound = partitionRange.ToBound;
+    }
+    return partitionIds;
+}
+
+} // anonymous
+
+class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderPartition> {
+
+    NActors::NStructuredLog::TStructuredMessage GetLogPrefix() const {
+        return YDB_LOG_CREATE_MESSAGE(
+            {"actorClassName", "CdcChangeSenderPartition"},
+            {"selfId", SelfId()},
+            {"tabletId", DataShard.TabletId},
+            {"generation", DataShard.Generation},
+            {"partitionId", PartitionId},
+            {"shardId", ShardId});
     }
 
     /// Init
@@ -50,6 +91,8 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
     }
 
     STATEFN(StateInit) {
+        YDB_LOG_CREATE_CONTEXT(GetLogPrefix(),
+            {"actorState", "StateInit"});
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvPartitionWriter::TEvInitResult, Handle);
         default:
@@ -58,11 +101,13 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
     }
 
     void Handle(TEvPartitionWriter::TEvInitResult::TPtr& ev) {
-        LOG_D("Handle " << ev->Get()->ToString());
+        YDB_LOG_DEBUG("Handle",
+            {"eventDetails", ev->Get()->ToString()});
 
         const auto& result = *ev->Get();
         if (!result.IsSuccess()) {
-            LOG_E("Error at 'Init': " << result.GetError().ToString());
+            YDB_LOG_ERROR("CDC partition writer initialization failed",
+                {"initErrorMessage", result.GetError()});
             return Leave();
         }
 
@@ -83,6 +128,8 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
     /// WaitingRecords
 
     STATEFN(StateWaitingRecords) {
+        YDB_LOG_CREATE_CONTEXT(GetLogPrefix(),
+            {"actorState", "StateWaitingRecords"});
         switch (ev->GetTypeRewrite()) {
             hFunc(NChangeExchange::TEvChangeExchange::TEvRecords, Handle);
             sFunc(TEvPartitionWriter::TEvWriteResponse, Lost);
@@ -91,24 +138,9 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
         }
     }
 
-    class TSerializer: public NChangeExchange::TBaseVisitor {
-        IChangeRecordSerializer& Serializer;
-        NKikimrClient::TPersQueuePartitionRequest::TCmdWrite& Cmd;
-
-    public:
-        explicit TSerializer(IChangeRecordSerializer& serializer, NKikimrClient::TPersQueuePartitionRequest::TCmdWrite& cmd)
-            : Serializer(serializer)
-            , Cmd(cmd)
-        {
-        }
-
-        void Visit(const TChangeRecord& record) override {
-            Serializer.Serialize(Cmd, record);
-        }
-    };
-
     void Handle(NChangeExchange::TEvChangeExchange::TEvRecords::TPtr& ev) {
-        LOG_D("Handle " << ev->Get()->ToString());
+        YDB_LOG_DEBUG("Handle",
+            {"eventDetails", ev->Get()->ToString()});
         NKikimrClient::TPersQueueRequest request;
 
         for (auto recordPtr : ev->Get()->Records) {
@@ -123,8 +155,7 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
             cmd.SetSourceId(NSourceIdEncoding::EncodeSimple(SourceId));
             cmd.SetIgnoreQuotaDeadline(true);
 
-            TSerializer serializer(*Serializer, cmd);
-            record.Accept(serializer);
+            Serializer->Serialize(cmd, record);
 
             Pending.push_back(seqNo);
         }
@@ -148,6 +179,8 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
     }
 
     STATEFN(StateWrite) {
+        YDB_LOG_CREATE_CONTEXT(GetLogPrefix(),
+            {"actorState", "StateWrite"});
         switch (ev->GetTypeRewrite()) {
             IgnoreFunc(TEvPartitionWriter::TEvWriteAccepted);
             hFunc(TEvPartitionWriter::TEvWriteResponse, Handle);
@@ -157,26 +190,28 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
     }
 
     void Handle(TEvPartitionWriter::TEvWriteResponse::TPtr& ev) {
-        LOG_D("Handle " << ev->Get()->ToString());
+        YDB_LOG_DEBUG("Handle",
+            {"eventDetails", ev->Get()->ToString()});
 
         const auto& result = *ev->Get();
         if (!result.IsSuccess()) {
-            LOG_E("Error at 'Write': " << result.DumpError());
+            YDB_LOG_ERROR("CDC partition writer write failed",
+                {"writeErrorMessage", result.DumpError()});
             return Leave();
         }
 
         const auto& response = result.Record.GetPartitionResponse();
         if (response.GetCookie() != Cookie) {
-            LOG_E("Cookie mismatch"
-                << ": expected# " << Cookie
-                << ", got# " << response.GetCookie());
+            YDB_LOG_ERROR("PersQueue write cookie mismatch",
+                {"expectedCookie", Cookie},
+                {"actualCookie", response.GetCookie()});
             return Leave();
         }
 
         if (response.CmdWriteResultSize() != Pending.size()) {
-            LOG_E("Write result size mismatch"
-                << ": expected# " << Pending.size()
-                << ", got# " << response.CmdWriteResultSize());
+            YDB_LOG_ERROR("PersQueue write result count mismatch",
+                {"expectedCount", Pending.size()},
+                {"actualCount", response.CmdWriteResultSize()});
             return Leave();
         }
 
@@ -189,9 +224,9 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
                 continue;
             }
 
-            LOG_E("SeqNo mismatch"
-                << ": expected# " << expected
-                << ", got# " << got);
+            YDB_LOG_ERROR("PersQueue sequence number mismatch",
+                {"expectedSeqNo", expected},
+                {"actualSeqNo", got});
             return Leave();
         }
 
@@ -201,16 +236,20 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
     void Handle(NMon::TEvRemoteHttpInfo::TPtr& ev) {
         using namespace NChangeExchange;
 
+        const auto tabletAppPath = AppData()->FeatureFlags.GetEnableTabletDevUiSecurePath()
+            ? ETabletAppPath::Secure
+            : ETabletAppPath::Plain;
+
         TStringStream html;
 
         HTML(html) {
-            Header(html, "CdcStream partition change sender", DataShard.TabletId);
+            Header(html, "CdcStream partition change sender", DataShard.TabletId, tabletAppPath);
 
-            SimplePanel(html, "Info", [this](IOutputStream& html) {
+            SimplePanel(html, "Info", [this, tabletAppPath](IOutputStream& html) {
                 HTML(html) {
                     DL_CLASS("dl-horizontal") {
                         TermDesc(html, "PartitionId", PartitionId);
-                        TermDescLink(html, "ShardId", ShardId, TabletPath(ShardId));
+                        TermDescLink(html, "ShardId", ShardId, TabletPath(ShardId, tabletAppPath));
                         TermDesc(html, "SourceId", SourceId);
                         TermDesc(html, "Writer", Writer);
                         TermDesc(html, "MaxSeqNo", MaxSeqNo);
@@ -225,7 +264,7 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
     }
 
     void Disconnected() {
-        LOG_D("Disconnected");
+        YDB_LOG_DEBUG("PersQueue pipe disconnected during initialization");
 
         if (CurrentStateFunc() != static_cast<TReceiveFunc>(&TThis::StateInit)) {
             return Leave();
@@ -236,7 +275,7 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
     }
 
     void Lost() {
-        LOG_W("Lost");
+        YDB_LOG_WARN("CDC stream partition change sender lost");
         Leave();
     }
 
@@ -272,21 +311,18 @@ public:
         , PartitionId(partitionId)
         , ShardId(shardId)
         , SourceId(ToString(DataShard.TabletId))
-        , Serializer(CreateChangeRecordSerializer({
-            .StreamFormat = stream.Format,
-            .StreamMode = stream.Mode,
-            .AwsRegion = stream.AwsRegion.GetOrElse(AppData()->AwsCompatibilityConfig.GetAwsRegion()),
-            .VirtualTimestamps = stream.VirtualTimestamps,
-            .ShardId = DataShard.TabletId,
-        }))
+        , Serializer(CreateCdcStreamSerializer(stream, DataShard.TabletId))
     {
     }
 
     void Bootstrap() {
+        YDB_LOG_CREATE_CONTEXT(GetLogPrefix());
         Init();
     }
 
     STATEFN(StateBase) {
+        YDB_LOG_CREATE_CONTEXT(GetLogPrefix(),
+            {"actorState", "StateBase"});
         switch (ev->GetTypeRewrite()) {
             sFunc(TEvPartitionWriter::TEvDisconnected, Disconnected);
             hFunc(NMon::TEvRemoteHttpInfo, Handle);
@@ -302,7 +338,6 @@ private:
     const ui64 ShardId;
     const TString SourceId;
     THolder<IChangeRecordSerializer> Serializer;
-    mutable TMaybe<TString> LogPrefix;
 
     TActorId Writer;
     i64 MaxSeqNo = 0;
@@ -351,15 +386,11 @@ class TCdcChangeSenderMain
     , public NChangeExchange::IChangeSenderFactory
     , private NSchemeCache::TSchemeCacheHelpers
 {
-    TStringBuf GetLogPrefix() const {
-        if (!LogPrefix) {
-            LogPrefix = TStringBuilder()
-                << "[CdcChangeSenderMain]"
-                << "[" << DataShard.TabletId << ":" << DataShard.Generation << "]"
-                << SelfId() /* contains brackets */ << " ";
-        }
-
-        return LogPrefix.GetRef();
+    NActors::NStructuredLog::TStructuredMessage GetLogPrefix() const {
+        return YDB_LOG_CREATE_MESSAGE(
+            {"actorClassName", "CdcChangeSenderMain"},
+            {"selfId", SelfId()},
+            {"tabletId", DataShard.TabletId});
     }
 
     bool IsResolvingCdcStream() const {
@@ -385,18 +416,23 @@ class TCdcChangeSenderMain
         }
     }
 
-    void Retry() {
-        Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+    static constexpr TDuration ResolveRetryInterval = TDuration::Seconds(1);
+
+    template <typename T>
+    void Retry(T delay) {
+        Schedule(delay, new TEvents::TEvWakeup());
     }
 
     void LogCritAndRetry(const TString& error) {
-        LOG_C(error);
-        Retry();
+        YDB_LOG_CRIT("Critical error during change exchange operation, retrying",
+            {"errorMessage", error});
+        Retry(ResolveRetryInterval);
     }
 
     void LogWarnAndRetry(const TString& error) {
-        LOG_W(error);
-        Retry();
+        YDB_LOG_WARN("Recoverable error during change exchange operation, retrying",
+            {"errorMessage", error});
+        Retry(ResolveRetryInterval);
     }
 
     template <typename CheckFunc, typename FailFunc, typename T, typename... Args>
@@ -453,6 +489,8 @@ class TCdcChangeSenderMain
     }
 
     STATEFN(StateResolveCdcStream) {
+        YDB_LOG_CREATE_CONTEXT(GetLogPrefix(),
+            {"actorState", "StateResolveCdcStream"});
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleCdcStream);
             sFunc(TEvents::TEvWakeup, ResolveCdcStream);
@@ -464,8 +502,8 @@ class TCdcChangeSenderMain
     void HandleCdcStream(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
         const auto& result = ev->Get()->Request;
 
-        LOG_D("Handle TEvTxProxySchemeCache::TEvNavigateKeySetResult"
-            << ": result# " << (result ? result->ToString(*AppData()->TypeRegistry) : "nullptr"));
+        YDB_LOG_DEBUG("Handle TEvTxProxySchemeCache::TEvNavigateKeySetResult",
+            {"navigateResult", (result ? result->ToString(*AppData()->TypeRegistry) : "nullptr")});
 
         if (!CheckNotEmpty(result)) {
             return;
@@ -494,7 +532,7 @@ class TCdcChangeSenderMain
         }
 
         if (entry.Self && entry.Self->Info.GetPathState() == NKikimrSchemeOp::EPathStateDrop) {
-            LOG_D("Stream is planned to drop, waiting for the EvRemoveSender command");
+            YDB_LOG_DEBUG("CDC stream is planned to drop, waiting for remove sender command");
 
             RemoveRecords();
             KillSenders();
@@ -523,6 +561,8 @@ class TCdcChangeSenderMain
     }
 
     STATEFN(StateResolveTopic) {
+        YDB_LOG_CREATE_CONTEXT(GetLogPrefix(),
+            {"actorState", "StateResolveTopic"});
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleTopic);
             sFunc(TEvents::TEvWakeup, ResolveCdcStream);
@@ -534,8 +574,8 @@ class TCdcChangeSenderMain
     void HandleTopic(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
         const auto& result = ev->Get()->Request;
 
-        LOG_D("Handle TEvTxProxySchemeCache::TEvNavigateKeySetResult"
-            << ": result# " << (result ? result->ToString(*AppData()->TypeRegistry) : "nullptr"));
+        YDB_LOG_DEBUG("Handle TEvTxProxySchemeCache::TEvNavigateKeySetResult",
+            {"navigateResult", (result ? result->ToString(*AppData()->TypeRegistry) : "nullptr")});
 
         if (!CheckNotEmpty(result)) {
             return;
@@ -563,8 +603,15 @@ class TCdcChangeSenderMain
             return;
         }
 
+        if (Stream.PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange && !entry.PQGroupInfo->Schema) {
+            return LogCritAndRetry("Empty schema for key range partitioning");
+        }
+
         const auto topicVersion = entry.Self->Info.GetVersion().GetGeneralVersion();
         if (TopicVersion && TopicVersion == topicVersion) {
+            // PQ may have retired a partition before SchemeCache received the new layout.
+            // Recreate the writer now and space out lookups if it fails again.
+            EarliestLayoutRefresh = TActivationContext::Monotonic() + ResolveRetryInterval;
             CreateSenders();
             return Become(&TThis::StateMain);
         }
@@ -582,12 +629,18 @@ class TCdcChangeSenderMain
         }
 
         const bool topicAutoPartitioning = IsTopicAutoPartitioningEnabled(pqConfig.GetPartitionStrategy().GetPartitionStrategyType());
-        Y_ENSURE(topicAutoPartitioning || entry.PQGroupInfo->Schema);
+        if (!topicAutoPartitioning && !entry.PQGroupInfo->Schema) {
+            return LogWarnAndRetry("Empty schema and disabled auto-partitioning");
+        }
+
         KeyDesc = NKikimr::TKeyDesc::CreateMiniKeyDesc(entry.PQGroupInfo->Schema);
         Y_ENSURE(entry.PQGroupInfo->Partitioning);
-        KeyDesc->Partitioning = std::make_shared<TVector<NKikimr::TKeyDesc::TPartitionInfo>>(entry.PQGroupInfo->Partitioning);
+        KeyDesc->Partitioning = std::make_shared<TPartitioning>(entry.PQGroupInfo->Partitioning);
 
-        if (topicAutoPartitioning) {
+        const bool shouldUseKeyRangePartitioning = ShouldUseKeyRangePartitioning(Stream.PartitioningMode, entry.PQGroupInfo->Schema);
+        if (shouldUseKeyRangePartitioning) {
+            SetPartitionResolver(CreateDefaultPartitionResolver(*KeyDesc.Get()));
+        } else if (topicAutoPartitioning) {
             Y_ENSURE(entry.PQGroupInfo->PartitionChooser);
             SetPartitionResolver(new TBoundaryPartitionResolver(entry.PQGroupInfo->PartitionChooser));
         } else if (NKikimrSchemeOp::ECdcStreamFormatProto == Stream.Format) {
@@ -596,7 +649,10 @@ class TCdcChangeSenderMain
             SetPartitionResolver(new TMd5PartitionResolver(KeyDesc->GetPartitions().size()));
         }
 
-        CreateSenders(NChangeExchange::MakePartitionIds(*KeyDesc->Partitioning));
+        EarliestLayoutRefresh = TMonotonic::Zero();
+        CreateSenders(shouldUseKeyRangePartitioning
+            ? MakeIntersectingPartitionIds(KeyDesc->GetPartitions(), ShardKeyRange, entry.PQGroupInfo->Schema)
+            : NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions()));
         Become(&TThis::StateMain);
     }
 
@@ -611,7 +667,12 @@ class TCdcChangeSenderMain
     }
 
     void Resolve() override {
-        ResolveCdcStream();
+        if (TActivationContext::Monotonic() >= EarliestLayoutRefresh) {
+            return ResolveCdcStream();
+        }
+
+        Become(&TThis::StateResolveCdcStream);
+        Retry(EarliestLayoutRefresh);
     }
 
     bool IsResolved() const override {
@@ -625,32 +686,38 @@ class TCdcChangeSenderMain
     }
 
     void Handle(NChangeExchange::TEvChangeExchange::TEvEnqueueRecords::TPtr& ev) {
-        LOG_D("Handle " << ev->Get()->ToString());
+        YDB_LOG_DEBUG("Handle",
+            {"eventDetails", ev->Get()->ToString()});
         EnqueueRecords(std::move(ev->Get()->Records));
     }
 
     void Handle(NChangeExchange::TEvChangeExchange::TEvRecords::TPtr& ev) {
-        LOG_D("Handle " << ev->Get()->ToString());
+        YDB_LOG_DEBUG("Handle",
+            {"eventDetails", ev->Get()->ToString()});
         ProcessRecords(std::move(ev->Get()->Records));
     }
 
     void Handle(NChangeExchange::TEvChangeExchange::TEvForgetRecords::TPtr& ev) {
-        LOG_D("Handle " << ev->Get()->ToString());
+        YDB_LOG_DEBUG("Handle",
+            {"eventDetails", ev->Get()->ToString()});
         ForgetRecords(std::move(ev->Get()->Records));
     }
 
     void Handle(NChangeExchange::TEvChangeExchangePrivate::TEvReady::TPtr& ev) {
-        LOG_D("Handle " << ev->Get()->ToString());
+        YDB_LOG_DEBUG("Handle",
+            {"eventDetails", ev->Get()->ToString()});
         OnReady(ev->Get()->PartitionId);
     }
 
     void Handle(NChangeExchange::TEvChangeExchangePrivate::TEvGone::TPtr& ev) {
-        LOG_D("Handle " << ev->Get()->ToString());
+        YDB_LOG_DEBUG("Handle",
+            {"eventDetails", ev->Get()->ToString()});
         OnGone(ev->Get()->PartitionId);
     }
 
     void Handle(TEvChangeExchange::TEvRemoveSender::TPtr& ev) {
-        LOG_D("Handle " << ev->Get()->ToString());
+        YDB_LOG_DEBUG("Handle",
+            {"eventDetails", ev->Get()->ToString()});
         Y_ENSURE(ev->Get()->PathId == GetChangeSenderIdentity());
 
         RemoveRecords();
@@ -658,7 +725,8 @@ class TCdcChangeSenderMain
     }
 
     void AutoRemove(NChangeExchange::TEvChangeExchange::TEvEnqueueRecords::TPtr& ev) {
-        LOG_D("Handle " << ev->Get()->ToString());
+        YDB_LOG_DEBUG("Handle",
+            {"eventDetails", ev->Get()->ToString()});
         RemoveRecords(std::move(ev->Get()->Records));
     }
 
@@ -676,11 +744,15 @@ public:
         return NKikimrServices::TActivity::CHANGE_SENDER_CDC_ACTOR_MAIN;
     }
 
-    explicit TCdcChangeSenderMain(const TDataShardId& dataShard, const TPathId& streamPathId)
+    explicit TCdcChangeSenderMain(
+            const TDataShardId& dataShard,
+            const TPathId& streamPathId,
+            const TSerializedTableRange& shardKeyRange)
         : TActorBootstrapped()
         , TChangeSender(this, this, this, this, dataShard.ActorId)
         , StreamPathId(streamPathId)
         , DataShard(dataShard)
+        , ShardKeyRange(shardKeyRange)
         , TopicVersion(0)
     {
     }
@@ -694,6 +766,8 @@ public:
     }
 
     STFUNC(StateBase) {
+        YDB_LOG_CREATE_CONTEXT(GetLogPrefix(),
+            {"actorState", "StateBase"});
         switch (ev->GetTypeRewrite()) {
             hFunc(NChangeExchange::TEvChangeExchange::TEvEnqueueRecords, Handle);
             hFunc(NChangeExchange::TEvChangeExchange::TEvRecords, Handle);
@@ -707,6 +781,8 @@ public:
     }
 
     STFUNC(StatePendingRemove) {
+        YDB_LOG_CREATE_CONTEXT(GetLogPrefix(),
+            {"actorState", "StatePendingRemove"});
         switch (ev->GetTypeRewrite()) {
             hFunc(NChangeExchange::TEvChangeExchange::TEvEnqueueRecords, AutoRemove);
             hFunc(TEvChangeExchange::TEvRemoveSender, Handle);
@@ -718,18 +794,26 @@ public:
 private:
     const TPathId StreamPathId;
     const TDataShardId DataShard;
-    mutable TMaybe<TString> LogPrefix;
+    const TSerializedTableRange ShardKeyRange;
 
     TUserTable::TCdcStream Stream;
     TPathId TopicPathId;
     ui64 TopicVersion;
+    TMonotonic EarliestLayoutRefresh;
     THolder<NKikimr::TKeyDesc> KeyDesc;
     THashMap<ui32, ui64> PartitionToShard;
 
 }; // TCdcChangeSenderMain
 
-IActor* CreateCdcStreamChangeSender(const TDataShardId& dataShard, const TPathId& streamPathId) {
-    return new TCdcChangeSenderMain(dataShard, streamPathId);
+IActor* CreateCdcStreamChangeSender(
+    const TDataShardId& dataShard,
+    const TPathId& streamPathId,
+    const TSerializedTableRange& shardKeyRange)
+{
+    return new TCdcChangeSenderMain(dataShard, streamPathId, shardKeyRange);
 }
 
 }
+
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

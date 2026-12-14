@@ -16,7 +16,7 @@ namespace NInterconnect::NRdma {
 namespace NRdmaTest {
 
 inline void GTestSkip() {
-    GTEST_SKIP() << "Skipping all rdma tests for suit, set \""
+    GTEST_SKIP() << "Skipping all rdma tests for suite, set \""
                  << RdmaTestEnvSwitchName << "\" env if it is RDMA compatible";
 }
 
@@ -36,7 +36,8 @@ enum class EReadResult {
     READ_ERR
 };
 
-std::tuple<THolder<NActors::TTestActorRuntimeBase>, NInterconnect::NRdma::TRdmaCtx*> PrepareTestRuntime(TString defIp);
+std::tuple<THolder<NActors::TTestActorRuntimeBase>, NInterconnect::NRdma::TRdmaCtx*> PrepareTestRuntime(
+    TString defIp, bool useRealThreads = true);
 
 std::shared_ptr<TLocalRdmaStuff> InitLocalRdmaStuff(TString bindTo, NInterconnect::NRdma::ECqMode cqMode);
 
@@ -68,4 +69,3 @@ protected:
         }
     }
 };
-

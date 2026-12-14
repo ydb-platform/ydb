@@ -9,8 +9,7 @@
 
 #include <math.h>
 
-namespace NYql {
-namespace NUdf {
+namespace NYql::NUdf {
 
 #define CONST_FUNCS(XX)                             \
     XX(Pi, M_PI)                                    \
@@ -25,7 +24,7 @@ namespace NUdf {
     XX(Abs, Abs)                \
     XX(Acos, acos)              \
     XX(Asin, asin)              \
-    XX(Asinh, asin)             \
+    XX(Asinh, asinh)            \
     XX(Atan, atan)              \
     XX(Cbrt, cbrt)              \
     XX(Ceil, ceil)              \
@@ -33,6 +32,8 @@ namespace NUdf {
     XX(Cosh, cosh)              \
     XX(Erf, Erf)                \
     XX(Exp, exp)                \
+    XX(Expm1, expm1)            \
+    XX(Log1p, log1p)            \
     XX(Exp2, Exp2)              \
     XX(Fabs, fabs)              \
     XX(Floor, std::floor)       \
@@ -133,5 +134,4 @@ extern "C" UDF_ALWAYS_INLINE void NearbyIntIR(const IBoxedValue* /*pThis*/, TUnb
     *result = val ? TUnboxedValuePod(*val) : TUnboxedValuePod();
 }
 
-} // namespace NUdf
-} // namespace NYql
+} // namespace NYql::NUdf

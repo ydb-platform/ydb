@@ -5,6 +5,12 @@
 
 namespace NKikimr::NReplication::NController {
 
+class ITargetBaseStats: public TReplication::ITargetStats {
+protected:
+    virtual bool UpdateWithSingleStatsItem(ui64 workerId, ui64 key, i64 value) = 0;
+    virtual void RemoveWorker(ui64 workerId) = 0;
+};
+
 class TTargetBase
     : public TReplication::ITarget
     , public TLagProvider
@@ -20,10 +26,12 @@ protected:
     }
 
     bool HasWorkers() const;
+    bool HasWorker(ui64 id) const;
     void RemoveWorkers(const TActorContext& ctx);
+    const NKikimrReplication::TReplicationLocationConfig& GetLocation() const;
 
 public:
-    struct TConfigBase : public IConfig {
+    struct TConfigBase: public IConfig {
         using TPtr = std::shared_ptr<TConfigBase>;
 
         TConfigBase(ETargetKind kind, const TString& srcPath, const TString& dstPath);
@@ -31,6 +39,7 @@ public:
         ETargetKind GetKind() const override;
         const TString& GetSrcPath() const override;
         const TString& GetDstPath() const override;
+        bool GetSrcIsImpl() const override;
 
     private:
         const ETargetKind Kind;
@@ -43,6 +52,8 @@ public:
 
     ui64 GetId() const override;
     ETargetKind GetKind() const override;
+    bool IsIndexBuild() const override { return IndexBuild; }
+    void SetIndexBuild(bool value) override { IndexBuild = value; }
 
     const IConfig::TPtr& GetConfig() const override;
     const TString& GetSrcPath() const override;
@@ -50,6 +61,9 @@ public:
 
     EDstState GetDstState() const override;
     void SetDstState(const EDstState value) override;
+
+    bool IsExpectedDstCreator(const TActorId& actorId) const override;
+    bool IsExpectedDstAlterer(const TActorId& actorId) const override;
 
     const TPathId& GetDstPathId() const override;
     void SetDstPathId(const TPathId& value) override;
@@ -62,6 +76,9 @@ public:
     EStreamState GetStreamState() const override;
     void SetStreamState(EStreamState value) override;
 
+    std::optional<bool> GetStreamSchemaChanges() const override;
+    void SetStreamSchemaChanges(bool value) override;
+
     const TString& GetIssue() const override;
     void SetIssue(const TString& value) override;
 
@@ -69,7 +86,8 @@ public:
     void RemoveWorker(ui64 id) override;
     TVector<ui64> GetWorkers() const override;
     void UpdateLag(ui64 workerId, TDuration lag) override;
-    const TMaybe<TDuration> GetLag() const override;
+    void InvalidateLag(ui64 workerId) override;
+    const std::optional<TDuration> GetLag() const override;
 
     void Progress(const TActorContext& ctx) override;
     void Shutdown(const TActorContext& ctx) override;
@@ -77,22 +95,27 @@ public:
 
     void UpdateConfig(const NKikimrReplication::TReplicationConfig&) override;
 
+    TString GetSrcIndexPath() const override;
+
 private:
     TReplication* const Replication;
-    const ui64 Id;
     const ETargetKind Kind;
+    const ui64 Id;
 
     EDstState DstState = EDstState::Creating;
     TPathId DstPathId;
     TString StreamName;
     TString StreamConsumerName;
     EStreamState StreamState = EStreamState::Ready;
+    std::optional<bool> StreamSchemaChanges;
     TString Issue;
+    bool IndexBuild = false;
 
     TActorId DstCreator;
     TActorId DstAlterer;
     TActorId DstRemover;
     TActorId WorkerRegistar;
+    TActorId WorkerRegistarProxy;
     THashMap<ui64, TWorker> Workers;
     bool PendingRemoveWorkers = false;
 

@@ -16,10 +16,12 @@ public:
     bool operator==(const TDataSnapshotInterval& item) const = default;
 
     TDataSnapshotInterval() = default;
+
     TDataSnapshotInterval(const std::optional<TInstant>& start, const std::optional<TInstant>& finish)
         : StartInstant(start)
-        , FinishInstant(finish) {
-        AFL_VERIFY(!StartInstant || !FinishInstant || *StartInstant <= *FinishInstant);
+        , FinishInstant(finish)
+    {
+        YDB_LOG_VERIFY(!StartInstant || !FinishInstant || *StartInstant <= *FinishInstant);
     }
 
     TConclusionStatus DeserializeFromJson(const NJson::TJsonValue& jsonValue) {
@@ -86,7 +88,8 @@ private:
 public:
     TSnapshotPortionsSelector(const TDataSnapshotInterval& dataSnapshotInterval, const TString& name)
         : TBase(name)
-        , DataSnapshotInterval(dataSnapshotInterval) {
+        , DataSnapshotInterval(dataSnapshotInterval)
+    {
     }
 };
 

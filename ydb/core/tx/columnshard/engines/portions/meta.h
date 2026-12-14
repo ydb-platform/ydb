@@ -68,6 +68,7 @@ private:
     YDB_READONLY(ui32, IndexRawBytes, 0);
     YDB_READONLY(ui32, IndexBlobBytes, 0);
     YDB_READONLY(ui32, NumSlices, 1);
+    YDB_READONLY_DEF(std::optional<ui32>, BsIndexBlobBytes);
 
     friend class TPortionMetaConstructor;
     friend class TPortionInfo;
@@ -83,6 +84,9 @@ public:
 
     NArrow::TSimpleRow IndexKeyEnd() const;
 
+    NArrow::TSimpleRowRef IndexKeyStartRef() const;
+    NArrow::TSimpleRowRef IndexKeyEndRef() const;
+
     NArrow::TSimpleRowViewV0 IndexKeyViewStart() const;
     NArrow::TSimpleRowViewV0 IndexKeyViewEnd() const;
     const std::shared_ptr<arrow::Schema>& GetPkSchema() const;
@@ -97,9 +101,8 @@ public:
 
     ui64 GetDataSize() const;
 
-    NKikimrTxColumnShard::TIndexPortionMeta
-    SerializeToProto(const std::vector<TUnifiedBlobId>& blobIds,
-                     const NPortion::EProduced produced) const;
+    NKikimrTxColumnShard::TIndexPortionMeta SerializeToProto(
+        const std::vector<TUnifiedBlobId>& blobIds, const NPortion::EProduced produced) const;
 
     TString DebugString() const;
 };

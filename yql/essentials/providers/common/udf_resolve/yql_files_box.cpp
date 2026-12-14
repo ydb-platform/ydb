@@ -8,8 +8,7 @@
 #include <util/system/sysstat.h>
 #include <util/folder/dirut.h>
 
-namespace NYql {
-namespace NCommon {
+namespace NYql::NCommon {
 
 TFilesBox::TFilesBox(TFsPath dir, TRandGuid randGuid)
     : Dir_(std::move(dir))
@@ -51,6 +50,7 @@ TString TFilesBox::MakeLinkFrom(const TString& source, const TString& filename) 
         }
         Mapping_.emplace(source, path);
     }
+    Links_.push_back(path);
     return path;
 }
 
@@ -58,8 +58,13 @@ TString TFilesBox::GetDir() const {
     return Dir_;
 }
 
+const TVector<TString>& TFilesBox::GetLinks() const {
+    return Links_;
+}
+
 void TFilesBox::Destroy() {
     Mapping_.clear();
+    Links_.clear();
     Dir_.ForceDelete();
 }
 
@@ -83,5 +88,4 @@ THolder<TFilesBox> CreateFilesBox(const TFsPath& baseDir) {
     return MakeHolder<TFilesBox>(std::move(path), std::move(randGuid));
 }
 
-} // namespace NCommon
-} // namespace NYql
+} // namespace NYql::NCommon

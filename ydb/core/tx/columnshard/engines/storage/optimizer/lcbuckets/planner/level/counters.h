@@ -18,7 +18,8 @@ public:
 
     TLevelAgents(const ui32 levelId, NColumnShard::TCommonCountersOwner& baseOwner)
         : LevelId(levelId)
-        , Portions(std::make_shared<TPortionCategoryCounterAgents>(baseOwner, "level=" + ::ToString(LevelId))) {
+        , Portions(std::make_shared<TPortionCategoryCounterAgents>(baseOwner, "level=" + ::ToString(LevelId)))
+    {
     }
 };
 
@@ -29,14 +30,15 @@ private:
 
 public:
     TGlobalCounters()
-        : TBase("LeveledCompactionOptimizer") {
+        : TBase("LeveledCompactionOptimizer")
+    {
         for (ui32 i = 0; i <= 10; ++i) {
             Levels.emplace_back(std::make_shared<TLevelAgents>(i, *this));
         }
     }
 
     static std::shared_ptr<TLevelAgents> GetLevelAgents(const ui32 levelId) {
-        AFL_VERIFY(levelId < Singleton<TGlobalCounters>()->Levels.size());
+        YDB_LOG_VERIFY(levelId < Singleton<TGlobalCounters>()->Levels.size());
         return Singleton<TGlobalCounters>()->Levels[levelId];
     }
 
@@ -48,8 +50,10 @@ public:
 class TLevelCounters {
 public:
     const std::shared_ptr<TPortionCategoryCounters> Portions;
+
     TLevelCounters(const ui32 levelId)
-        : Portions(TGlobalCounters::BuildPortionsCounter(levelId)) {
+        : Portions(TGlobalCounters::BuildPortionsCounter(levelId))
+    {
     }
 };
 
@@ -64,17 +68,19 @@ public:
     }
 
     const TLevelCounters& GetLevelCounters(const ui32 levelIdx) const {
-        AFL_VERIFY(levelIdx < Levels.size())("idx", levelIdx)("count", Levels.size());
+        YDB_LOG_VERIFY(levelIdx < Levels.size(),
+            {"idx", levelIdx},
+            {"count", Levels.size()});
         return Levels[levelIdx];
     }
 
     void AddPortion(const ui32 levelId, const std::shared_ptr<TPortionInfo>& portion) {
-        AFL_VERIFY(levelId < Levels.size());
+        YDB_LOG_VERIFY(levelId < Levels.size());
         Levels[levelId].Portions->AddPortion(portion);
     }
 
     void RemovePortion(const ui32 levelId, const std::shared_ptr<TPortionInfo>& portion) {
-        AFL_VERIFY(levelId < Levels.size());
+        YDB_LOG_VERIFY(levelId < Levels.size());
         Levels[levelId].Portions->RemovePortion(portion);
     }
 };

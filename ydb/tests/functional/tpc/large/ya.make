@@ -12,10 +12,14 @@ IF (SANITIZER_TYPE != "memory" AND SANITIZER_TYPE != "thread")
 ENDIF()
 
 SIZE(LARGE)
-TAG(ya:fat)
 
+IF (SANITIZER_TYPE)
+    REQUIREMENTS(ram:16 cpu:4)
+ELSE()
+    REQUIREMENTS(ram:16 cpu:2)
+ENDIF()
 
-REQUIREMENTS(ram:16)
+INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
 
 ENV(YDB_ENABLE_COLUMN_TABLES="true")
 INCLUDE(${ARCADIA_ROOT}/ydb/tests/harness_dep.inc)
@@ -31,6 +35,7 @@ DEPENDS(
     ydb/apps/ydb
 )
 
+FORK_TESTS()
 FORK_TEST_FILES()
 
 END()

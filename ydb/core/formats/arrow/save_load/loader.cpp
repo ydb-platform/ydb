@@ -20,27 +20,30 @@ TColumnLoader::TColumnLoader(const NSerialization::TSerializerContainer& seriali
     , ResultField(resultField)
     , DefaultValue(defaultValue)
     , ColumnId(columnId) {
-    AFL_VERIFY(!!AccessorConstructor);
-    AFL_VERIFY(ResultField);
-    AFL_VERIFY(Serializer);
+    YDB_LOG_VERIFY(!!AccessorConstructor);
+    YDB_LOG_VERIFY(ResultField);
+    YDB_LOG_VERIFY(Serializer);
 }
 
 const std::shared_ptr<arrow::Field>& TColumnLoader::GetField() const {
     return ResultField;
 }
 
-TChunkConstructionData TColumnLoader::BuildAccessorContext(const ui32 recordsCount, const std::optional<ui32>& notNullCount) const {
-    return TChunkConstructionData(recordsCount, DefaultValue, ResultField->type(), Serializer.GetObjectPtr(), notNullCount);
+TChunkConstructionData TColumnLoader::BuildAccessorContext(const ui32 recordsCount, const std::optional<ui32>& notNullCount,
+    std::shared_ptr<IAdditionalAccessorData> additionalAccessorData) const {
+    return TChunkConstructionData(recordsCount, DefaultValue, ResultField->type(), Serializer.GetObjectPtr(), notNullCount, std::move(additionalAccessorData));
 }
 
 TConclusion<std::shared_ptr<IChunkedArray>> TColumnLoader::ApplyConclusion(
-    const TString& dataStr, const ui32 recordsCount, const std::optional<ui32>& notNullCount) const {
-    return BuildAccessor(dataStr, BuildAccessorContext(recordsCount, notNullCount));
+    const TString& dataStr, const ui32 recordsCount, const std::optional<ui32>& notNullCount,
+    std::shared_ptr<IAdditionalAccessorData> additionalAccessorData) const {
+    return BuildAccessor(dataStr, BuildAccessorContext(recordsCount, notNullCount, std::move(additionalAccessorData)));
 }
 
 std::shared_ptr<IChunkedArray> TColumnLoader::ApplyVerified(
-    const TString& dataStr, const ui32 recordsCount, const std::optional<ui32>& notNullCount) const {
-    return BuildAccessor(dataStr, BuildAccessorContext(recordsCount, notNullCount)).DetachResult();
+    const TString& dataStr, const ui32 recordsCount, const std::optional<ui32>& notNullCount,
+    std::shared_ptr<IAdditionalAccessorData> additionalAccessorData) const {
+    return BuildAccessor(dataStr, BuildAccessorContext(recordsCount, notNullCount, std::move(additionalAccessorData))).DetachResult();
 }
 
 TConclusion<std::shared_ptr<IChunkedArray>> TColumnLoader::BuildAccessor(

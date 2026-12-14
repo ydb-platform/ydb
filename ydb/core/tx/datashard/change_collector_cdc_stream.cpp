@@ -3,6 +3,7 @@
 #include "datashard_user_db.h"
 
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
+#include <ydb/library/aclib/user_context.h>
 
 namespace NKikimr {
 namespace NDataShard {
@@ -17,30 +18,6 @@ namespace {
 
         for (TPos pos = 0; pos < key.size(); ++pos) {
             result.emplace_back(key.at(pos).AsRef());
-        }
-
-        return result;
-    }
-
-    auto MakeValueTags(const TMap<TTag, TUserTable::TUserColumn>& columns) {
-        TVector<TTag> result(Reserve(columns.size() - 1));
-
-        for (const auto& [tag, column] : columns) {
-            if (!column.IsKey) {
-                result.push_back(tag);
-            }
-        }
-
-        return result;
-    }
-
-    auto MakeValueTypes(const TMap<TTag, TUserTable::TUserColumn>& columns) {
-        TVector<NScheme::TTypeInfo> result(Reserve(columns.size() - 1));
-
-        for (const auto& [_, column] : columns) {
-            if (!column.IsKey) {
-                result.push_back(column.Type);
-            }
         }
 
         return result;
@@ -115,6 +92,30 @@ namespace {
 
 void TCdcStreamChangeCollector::OnRestart() {
     TBaseChangeCollector::OnRestart();
+    CachedValueSchema.Clear();
+    CachedNeedToReadKeys.Clear();
+}
+
+const TCdcStreamChangeCollector::TValueSchema& TCdcStreamChangeCollector::GetValueSchema(const TUserTable::TCPtr& table) {
+    if (!CachedValueSchema || CachedValueSchema->Table != table || CachedValueSchema->Version != table->GetTableSchemaVersion()) {
+        auto& schema = CachedValueSchema.ConstructInPlace();
+        // Column changes replace TUserTable. Keep it alive to identify the schema,
+        // and also check its version to handle schema version resets.
+        schema.Table = table;
+        schema.Version = table->GetTableSchemaVersion();
+        const auto valueCount = table->Columns.size() - table->KeyColumnIds.size();
+        schema.Tags.reserve(valueCount);
+        schema.Types.reserve(valueCount);
+        for (const auto& [tag, column] : table->Columns) {
+            schema.HasBuildInProgressColumns |= column.IsBuildInProgress;
+            if (!column.IsKey && !column.IsBuildInProgress) {
+                schema.Tags.push_back(tag);
+                schema.Types.push_back(column.Type);
+            }
+        }
+    }
+
+    return *CachedValueSchema;
 }
 
 bool TCdcStreamChangeCollector::NeedToReadKeys() const {
@@ -124,9 +125,16 @@ bool TCdcStreamChangeCollector::NeedToReadKeys() const {
 
     bool value = false;
     for (const auto& [_, tableInfo] : Self->GetUserTables()) {
-        for (const auto& [_, streamInfo] : tableInfo->CdcStreams) {
+        for (const auto& [pathId, streamInfo] : tableInfo->CdcStreams) {
             if (streamInfo.State == NKikimrSchemeOp::ECdcStreamStateDisabled) {
                 continue;
+            }
+
+            // Initial scans read the snapshot regardless of the stream mode.
+            if (streamInfo.State == NKikimrSchemeOp::ECdcStreamStateScan &&
+                Self->GetCdcStreamScanManager().Has(pathId))
+            {
+                value = true;
             }
 
             switch (streamInfo.Mode) {
@@ -148,16 +156,46 @@ bool TCdcStreamChangeCollector::NeedToReadKeys() const {
     return *CachedNeedToReadKeys;
 }
 
+bool TCdcStreamChangeCollector::NeedHistoricalPrecharge(const TTableId& tableId, TArrayRef<const TRawTypeValue> key) const {
+    const auto& userTable = *Self->GetUserTables().at(tableId.PathId.LocalPathId);
+    Y_ENSURE(key.size() == userTable.KeyColumnTypes.size());
+    TMaybe<TVector<TCell>> keyCells;
+
+    // Only initial CDC snapshot reads beyond the persisted scan progress
+    // need historical precharge.
+    for (const auto& [pathId, stream] : userTable.CdcStreams) {
+        if (stream.State != NKikimrSchemeOp::ECdcStreamStateScan) {
+            continue;
+        }
+        if (const auto* info = Self->GetCdcStreamScanManager().Get(pathId)) {
+            if (!info->LastKey) {
+                return true;
+            }
+            const auto& lastKeyCells = info->LastKey->GetCells();
+            if (!keyCells) {
+                keyCells = MakeKeyCells(key);
+            }
+            Y_ENSURE(keyCells->size() == lastKeyCells.size());
+            if (CompareTypedCellVectors(keyCells->data(), lastKeyCells.data(),
+                    userTable.KeyColumnTypes.data(), key.size()) > 0)
+            {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
 bool TCdcStreamChangeCollector::Collect(const TTableId& tableId, ERowOp rop,
-        TArrayRef<const TRawTypeValue> key, TArrayRef<const TUpdateOp> updates)
+        TArrayRef<const TRawTypeValue> key, TArrayRef<const TUpdateOp> updates, TIntrusivePtr<NACLib::TUserContext> userCtx)
 {
     Y_ENSURE(Self->IsUserTable(tableId), "Unknown table: " << tableId);
 
     auto userTable = Self->GetUserTables().at(tableId.PathId.LocalPathId);
     const auto& keyTags = userTable->KeyColumnIds;
     const auto& keyTypes = userTable->KeyColumnTypes;
-    const auto valueTags = MakeValueTags(userTable->Columns);
-    const auto valueTypes = MakeValueTypes(userTable->Columns);
+    TMaybe<TVector<TCell>> keyCells;
 
     Y_ENSURE(key.size() == keyTags.size(), "Count doesn't match"
         << ": key# " << key.size()
@@ -181,10 +219,26 @@ bool TCdcStreamChangeCollector::Collect(const TTableId& tableId, ERowOp rop,
             continue; // do not generate change record at all
         case NKikimrSchemeOp::ECdcStreamStateScan:
             if (const auto* info = Self->GetCdcStreamScanManager().Get(pathId)) {
+                if (info->LastKey) {
+                    const auto& lastKeyCells = info->LastKey->GetCells();
+                    if (!keyCells) {
+                        keyCells = MakeKeyCells(key);
+                    }
+
+                    Y_ENSURE(keyCells->size() == lastKeyCells.size());
+                    Y_ENSURE(keyCells->size() == keyTypes.size());
+
+                    if (CompareTypedCellVectors(keyCells->data(), lastKeyCells.data(), keyTypes.data(), keyCells->size()) <= 0) {
+                        // This prefix is already covered by persisted scan progress.
+                        // Only the ordinary change record below is needed.
+                        break;
+                    }
+                }
+
                 snapshotVersion = info->SnapshotVersion;
 
                 TSelectStats stats;
-                const auto stateAtSnapshot = GetState(tableId, key, valueTags, stats, info->SnapshotVersion);
+                const auto stateAtSnapshot = GetState(tableId, key, GetValueSchema(userTable).Tags, stats, info->SnapshotVersion);
                 if (!stateAtSnapshot) {
                     return false;
                 }
@@ -192,21 +246,8 @@ bool TCdcStreamChangeCollector::Collect(const TTableId& tableId, ERowOp rop,
                 const auto state = stateAtSnapshot->GetRowState();
                 const bool presentInSnapshot = (state == ERowOp::Upsert || state == ERowOp::Reset);
 
-                if (!presentInSnapshot || stats.InvisibleRowSkips) {
-                    // just generate change record
-                } else if (!info->LastKey) {
+                if (presentInSnapshot && !stats.InvisibleRowSkips) {
                     initialState = stateAtSnapshot;
-                } else {
-                    const auto& lastKeyCells = info->LastKey->GetCells();
-                    const auto keyCells = MakeKeyCells(key);
-
-                    Y_ENSURE(keyCells.size() == lastKeyCells.size());
-                    Y_ENSURE(keyCells.size() == keyTypes.size());
-
-                    const int cmp = CompareTypedCellVectors(keyCells.data(), lastKeyCells.data(), keyTypes.data(), keyCells.size());
-                    if (cmp > 0) {
-                        initialState = stateAtSnapshot;
-                    }
                 }
             } else {
                 // nop, scan is completed
@@ -219,13 +260,16 @@ bool TCdcStreamChangeCollector::Collect(const TTableId& tableId, ERowOp rop,
         if (initialState) {
             Y_ENSURE(snapshotVersion.Defined());
             TVersionContext ctx(Sink, *snapshotVersion);
+            const auto& valueSchema = GetValueSchema(userTable);
+            const auto& valueTags = valueSchema.Tags;
+            const auto& valueTypes = valueSchema.Types;
 
             switch (stream.Mode) {
             case NKikimrSchemeOp::ECdcStreamModeKeysOnly:
-                Persist(tableId, pathId, ERowOp::Upsert, key, keyTags, {});
+                Persist(tableId, pathId, ERowOp::Upsert, key, keyTags, {}, userCtx);
                 break;
             case NKikimrSchemeOp::ECdcStreamModeUpdate:
-                Persist(tableId, pathId, ERowOp::Upsert, key, keyTags, MakeUpdates(**initialState, valueTags, valueTypes));
+                Persist(tableId, pathId, ERowOp::Upsert, key, keyTags, MakeUpdates(**initialState, valueTags, valueTypes), userCtx);
                 break;
             case NKikimrSchemeOp::ECdcStreamModeRestoreIncrBackup: {
                 Y_ENSURE(false, "Invariant violation: source table must be locked before restore.");
@@ -233,10 +277,10 @@ bool TCdcStreamChangeCollector::Collect(const TTableId& tableId, ERowOp rop,
             }
             case NKikimrSchemeOp::ECdcStreamModeNewImage:
             case NKikimrSchemeOp::ECdcStreamModeNewAndOldImages:
-                Persist(tableId, pathId, ERowOp::Upsert, key, keyTags, nullptr, &*initialState, valueTags);
+                Persist(tableId, pathId, ERowOp::Upsert, key, keyTags, nullptr, &*initialState, valueTags, userCtx);
                 break;
             case NKikimrSchemeOp::ECdcStreamModeOldImage:
-                Persist(tableId, pathId, ERowOp::Upsert, key, keyTags, &*initialState, nullptr, valueTags);
+                Persist(tableId, pathId, ERowOp::Upsert, key, keyTags, &*initialState, nullptr, valueTags, userCtx);
                 break;
             default:
                 Y_ENSURE(false, "Invalid stream mode: " << static_cast<ui32>(stream.Mode));
@@ -245,31 +289,33 @@ bool TCdcStreamChangeCollector::Collect(const TTableId& tableId, ERowOp rop,
 
         switch (stream.Mode) {
         case NKikimrSchemeOp::ECdcStreamModeKeysOnly:
-            Persist(tableId, pathId, rop, key, keyTags, {});
+            Persist(tableId, pathId, rop, key, keyTags, {}, userCtx);
             break;
         case NKikimrSchemeOp::ECdcStreamModeUpdate:
-            Persist(tableId, pathId, rop, key, keyTags, updates);
+            Persist(tableId, pathId, rop, key, keyTags, updates, userCtx);
             break;
         case NKikimrSchemeOp::ECdcStreamModeRestoreIncrBackup:
             Y_ENSURE(false, "Invariant violation: source table must be locked before restore.");
         case NKikimrSchemeOp::ECdcStreamModeNewImage:
         case NKikimrSchemeOp::ECdcStreamModeOldImage:
-        case NKikimrSchemeOp::ECdcStreamModeNewAndOldImages:
+        case NKikimrSchemeOp::ECdcStreamModeNewAndOldImages: {
+            const auto& valueTags = GetValueSchema(userTable).Tags;
             if (const auto oldState = GetState(tableId, key, valueTags)) {
                 if (stream.Mode == NKikimrSchemeOp::ECdcStreamModeOldImage) {
-                    Persist(tableId, pathId, rop, key, keyTags, NullIfErased(&*oldState), nullptr, valueTags);
+                    Persist(tableId, pathId, rop, key, keyTags, NullIfErased(&*oldState), nullptr, valueTags, userCtx);
                 } else {
                     const auto newState = PatchState(*oldState, rop, MakeTagToPos(valueTags), MappedUpdates(updates));
                     if (stream.Mode == NKikimrSchemeOp::ECdcStreamModeNewImage) {
-                        Persist(tableId, pathId, rop, key, keyTags, nullptr, NullIfErased(&newState), valueTags);
+                        Persist(tableId, pathId, rop, key, keyTags, nullptr, NullIfErased(&newState), valueTags, userCtx);
                     } else {
-                        Persist(tableId, pathId, rop, key, keyTags, NullIfErased(&*oldState), NullIfErased(&newState), valueTags);
+                        Persist(tableId, pathId, rop, key, keyTags, NullIfErased(&*oldState), NullIfErased(&newState), valueTags, userCtx);
                     }
                 }
             } else {
                 return false;
             }
             break;
+        }
         default:
             Y_ENSURE(false, "Invalid stream mode: " << static_cast<ui32>(stream.Mode));
         }
@@ -333,20 +379,31 @@ TRowState TCdcStreamChangeCollector::PatchState(const TRowState& oldState, ERowO
 }
 
 void TCdcStreamChangeCollector::Persist(const TTableId& tableId, const TPathId& pathId, ERowOp rop,
-        TArrayRef<const TRawTypeValue> key, TArrayRef<const TTag> keyTags, TArrayRef<const TUpdateOp> updates)
+        TArrayRef<const TRawTypeValue> key, TArrayRef<const TTag> keyTags, TArrayRef<const TUpdateOp> updates,
+        TIntrusivePtr<NACLib::TUserContext> userCtx)
 {
     NKikimrChangeExchange::TDataChange body;
-    Serialize(body, rop, key, keyTags, updates);
-    Sink.AddChange(tableId, pathId, TChangeRecord::EKind::CdcDataChange, body);
+    const auto table = Self->GetUserTables().at(tableId.PathId.LocalPathId);
+
+    if (!updates.empty() && GetValueSchema(table).HasBuildInProgressColumns) {
+        SerializeUpdates(body, rop, key, keyTags, updates, [&](TTag tag) {
+            return !table->Columns.at(tag).IsBuildInProgress;
+        });
+    } else {
+        SerializeUpdates(body, rop, key, keyTags, updates);
+    }
+
+    Sink.AddChange(tableId, pathId, TChangeRecord::EKind::CdcDataChange, body, userCtx);
 }
 
 void TCdcStreamChangeCollector::Persist(const TTableId& tableId, const TPathId& pathId, ERowOp rop,
         TArrayRef<const TRawTypeValue> key, TArrayRef<const TTag> keyTags,
-        const TRowState* oldState, const TRowState* newState, TArrayRef<const TTag> valueTags)
+        const TRowState* oldState, const TRowState* newState, TArrayRef<const TTag> valueTags,
+        TIntrusivePtr<NACLib::TUserContext> userCtx)
 {
     NKikimrChangeExchange::TDataChange body;
-    Serialize(body, rop, key, keyTags, oldState, newState, valueTags);
-    Sink.AddChange(tableId, pathId, TChangeRecord::EKind::CdcDataChange, body);
+    SerializeImages(body, rop, key, keyTags, oldState, newState, valueTags);
+    Sink.AddChange(tableId, pathId, TChangeRecord::EKind::CdcDataChange, body, userCtx);
 }
 
 } // NDataShard

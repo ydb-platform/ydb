@@ -6,6 +6,7 @@
 #include <util/generic/maybe.h>
 
 #include <variant>
+#include <ydb/library/actors/core/log.h>
 
 
 namespace NKikimr::NPQ {
@@ -22,6 +23,7 @@ struct TWriteMsg {
     std::optional<ui64> InitialSeqNo;
     bool Internal = false;
     bool DeduplicatedByMessageId = false;
+    TActorId MirrorerActor = {};
 };
 
 struct TOwnershipMsg {
@@ -99,7 +101,9 @@ struct TMessage {
         case 4:
             return std::get<4>(Body).Cookie;
         default:
-            Y_ABORT("unreachable");
+            YDB_LOG_ENSURE(false,
+                {"reason", "unreachable"},
+                {"index", Body.index()});
         }
     }
 
@@ -108,11 +112,11 @@ struct TMessage {
             return Body.index() == i; \
         } \
         const auto& Get##name() const { \
-            AFL_ENSURE(Is##name()); \
+            YDB_LOG_ENSURE(Is##name()); \
             return std::get<i>(Body); \
         } \
         auto& Get##name() { \
-            AFL_ENSURE(Is##name()); \
+            YDB_LOG_ENSURE(Is##name()); \
             return std::get<i>(Body); \
         }
 
@@ -127,7 +131,7 @@ struct TMessage {
     size_t GetWriteSize() const {
         if (IsWrite()) {
             auto& w = GetWrite();
-            return w.Msg.SourceId.size() + w.Msg.Data.size();
+            return w.Msg.GetPayloadSize();
         } else {
             return 0;
         }

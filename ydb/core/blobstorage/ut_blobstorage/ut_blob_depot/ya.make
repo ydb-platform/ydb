@@ -1,6 +1,6 @@
 UNITTEST_FOR(ydb/core/blobstorage/ut_blobstorage)
 
-    IF (SANITIZER_TYPE OR WITH_VALGRIND)
+    IF (SANITIZER_TYPE)
         SIZE(MEDIUM)
     ELSE()
         SIZE(SMALL)
@@ -8,6 +8,7 @@ UNITTEST_FOR(ydb/core/blobstorage/ut_blobstorage)
 
     SRCS(
         blob_depot.cpp
+        blob_depot_move_data.cpp
         blob_depot_test_functions.cpp
         blob_depot_event_managers.cpp
     )
@@ -15,5 +16,19 @@ UNITTEST_FOR(ydb/core/blobstorage/ut_blobstorage)
     PEERDIR(
         ydb/core/blobstorage/ut_blobstorage/lib
     )
+
+    IF (OS_WINDOWS)
+        CFLAGS(
+            -DKIKIMR_DISABLE_S3_OPS
+        )
+    ELSE()
+        PEERDIR(
+            ydb/core/wrappers/ut_helpers
+            ydb/library/actors/http
+            ydb/library/aws_init
+        )
+    ENDIF()
+
+    YQL_LAST_ABI_VERSION()
 
 END()

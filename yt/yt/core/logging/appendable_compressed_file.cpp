@@ -32,6 +32,9 @@ public:
             })))
         , MaxBlockSize_(Codec_->GetMaxBlockSize())
         , File_(std::move(file))
+    { }
+
+    void InitializeRefCounted()
     {
         i64 fileSize = File_.GetLength();
         OutputPosition_ = Codec_->Repair(&File_);
@@ -61,7 +64,7 @@ private:
     i64 WrittenBuffersCount_ = 0;
 
     // These fields are read and updated under FlushSpinLock_.
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, FlushSpinLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, FlushSpinLock_);
     i64 BuffersToFlushCount_ = 0;
     i64 CompressedBuffersCount_ = 0;
     TPromise<void> ReadyToFlushEvent_;
@@ -177,10 +180,10 @@ private:
             })
                 .AsyncVia(SerializedInvoker_));
 
-        // We use .Get() here instead of WaitFor() here to ensure that this method doesn't do context switches.
+        // We use BlockingGet() here instead of WaitFor() here to ensure that this method doesn't do context switches.
         // Otherwise, flush events in TLogManager may intersect, because another event could start while we are
         // waiting in WaitFor().
-        auto outputBuffer = asyncOutputBuffer.Get().ValueOrThrow();
+        auto outputBuffer = asyncOutputBuffer.BlockingGet().ValueOrThrow();
         File_.Pwrite(outputBuffer.Data(), outputBuffer.Size(), OutputPosition_);
         OutputPosition_ += outputBuffer.Size();
     }

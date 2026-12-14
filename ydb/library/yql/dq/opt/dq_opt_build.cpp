@@ -370,13 +370,21 @@ public:
         for (const auto& root : queryRoots) {
             TNodeMap<ui32> stageUsages;
 
-            VisitExpr(root.Ptr(), filter, [addStageConsumer, &stageUsages](const TExprNode::TPtr& node) {
+            VisitExpr(root.Ptr(), filter, [addStageConsumer, &stageUsages, &consumersMap](const TExprNode::TPtr& node) {
                 if (auto maybeOutput = TMaybeNode<TDqOutput>(node)) {
                     auto output = maybeOutput.Cast();
 
                     if (output.Stage().Maybe<TDqStage>()) {
                         addStageConsumer(output.Stage(), FromString<ui32>(output.Index().Value()), output);
                         stageUsages[output.Stage().Raw()]++;
+
+                        if (output.Stage().Outputs()
+                                && output.Stage().Outputs().Cast().Size() == 1
+                                && TDqTransform::Match(output.Stage().Outputs().Cast().Item(0).Raw())) {
+                            YQL_ENSURE(stageUsages[output.Stage().Raw()] == 1);
+                            YQL_ENSURE(consumersMap[output.Stage().Raw()].Consumers.size() == 1);
+                            YQL_ENSURE(consumersMap[output.Stage().Raw()].ConsumersCount == 1);
+                        }
                     }
                 }
 
@@ -384,11 +392,17 @@ public:
                     if (const auto stage = maybeStage.Cast(); const auto maybeOutputs = stage.Outputs()) {
                         const auto outputs = maybeOutputs.Cast();
                         for (size_t i = 0; i < outputs.Size(); ++i) {
-                            const auto output = outputs.Item(i);
-                            addStageConsumer(stage, FromString<ui32>(output.Index().Value()), TStageConsumersInfo::TAsyncOutput{
-                                .Output = output,
-                                .OutputIndex = i,
-                            });
+                            auto output = outputs.Item(i);
+                            if (TDqTransform::Match(output.Raw())) {
+                                // Don't count output transform as consumer
+                                YQL_ENSURE(outputs.Size() == 1);
+                                YQL_ENSURE(stageUsages[stage.Raw()] <= 1);
+                            } else {
+                                addStageConsumer(stage, FromString<ui32>(output.Index().Value()), TStageConsumersInfo::TAsyncOutput{
+                                    .Output = output,
+                                    .OutputIndex = i,
+                                });
+                            }
                         }
                     }
                 }
@@ -687,14 +701,19 @@ TDqPhyStage RebuildStageInputsAsWide(const TDqPhyStage& stage, TExprContext& ctx
                     builder.Add<TCoAtom>().Build(ToString(idx));
                 }
 
-                newInputs.push_back(Build<TDqCnHashShuffle>(ctx, conn.Pos())
+                auto newShuffle = Build<TDqCnHashShuffle>(ctx, conn.Pos())
                     .Output<TDqOutput>()
                         .InitFrom(conn.Output())
                         .Stage(newStage)
                     .Build()
                     .KeyColumns(builder.Build().Value())
-                    .UseSpilling(shuffle.UseSpilling())
-                    .Done().Ptr());
+                    .UseSpilling(shuffle.UseSpilling());
+
+                if (shuffle.HashFunc().IsValid()) {
+                    newShuffle.HashFunc(shuffle.HashFunc().Cast());
+                }
+
+                newInputs.push_back(newShuffle.Done().Ptr());
             } else if (conn.Maybe<TDqCnMerge>()) {
                 auto merge = conn.Maybe<TDqCnMerge>().Cast();
                 auto builder = Build<TDqSortColumnList>(ctx, merge.SortColumns().Pos());
@@ -891,12 +910,13 @@ bool CanRebuildForWideBlockChannelOutput(bool forceBlocks, const TDqOutput& outp
 
 TDqPhyStage RebuildStageOutputAsWideBlock(const TDqPhyStage& stage, TExprContext& ctx)
 {
+    const TCoLambda program(ctx.DeepCopyLambda(stage.Program().Ref()));
     return Build<TDqPhyStage>(ctx, stage.Pos())
         .InitFrom(stage)
         .Program()
-            .Args(stage.Program().Args())
+            .Args(program.Args())
             .Body<TCoWideToBlocks>()
-                .Input(stage.Program().Body())
+                .Input(program.Body())
             .Build()
         .Build()
         .Done();

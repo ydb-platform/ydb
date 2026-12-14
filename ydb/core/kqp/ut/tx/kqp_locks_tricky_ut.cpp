@@ -32,10 +32,9 @@ using NYql::TExprNode;
 
 Y_UNIT_TEST_SUITE(KqpLocksTricky) {
 
-    Y_UNIT_TEST_TWIN(TestNoLocksIssue, withSink) {
+    Y_UNIT_TEST(TestNoLocksIssue) {
         TKikimrSettings settings;
         settings.SetUseRealThreads(false);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableOltpSink(withSink);
 
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
@@ -130,9 +129,8 @@ Y_UNIT_TEST_SUITE(KqpLocksTricky) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(TestNoLocksIssueInteractiveTx, withSink) {
+    Y_UNIT_TEST(TestNoLocksIssueInteractiveTx) {
         TKikimrSettings settings = TKikimrSettings().SetUseRealThreads(false);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableOltpSink(withSink);
 
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
@@ -249,9 +247,9 @@ Y_UNIT_TEST_SUITE(KqpLocksTricky) {
         }
     }
 
-    Y_UNIT_TEST(TestNoWrite) {
+    Y_UNIT_TEST_TWIN(TestNoWrite, EnableIndexStreamWrite) {
         TKikimrSettings settings = TKikimrSettings().SetUseRealThreads(false);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableOltpSink(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(EnableIndexStreamWrite);
 
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
@@ -332,7 +330,6 @@ Y_UNIT_TEST_SUITE(KqpLocksTricky) {
 
     Y_UNIT_TEST(TestSnapshotIfInsertRead) {
         TKikimrSettings settings = TKikimrSettings().SetUseRealThreads(false);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableOltpSink(true);
 
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
@@ -405,7 +402,6 @@ Y_UNIT_TEST_SUITE(KqpLocksTricky) {
 
     Y_UNIT_TEST_TWIN(TestSecondaryIndexWithoutSnapshot, StreamIndex) {
         TKikimrSettings settings = TKikimrSettings().SetUseRealThreads(false);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableOltpSink(true);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(StreamIndex);
 
         TKikimrRunner kikimr(settings);
@@ -458,9 +454,8 @@ Y_UNIT_TEST_SUITE(KqpLocksTricky) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(TestSnapshotWithDependentReads, UseSink) {
+    Y_UNIT_TEST(TestSnapshotWithDependentReads) {
         TKikimrSettings settings = TKikimrSettings().SetUseRealThreads(false);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
 
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
@@ -562,6 +557,171 @@ Y_UNIT_TEST_SUITE(KqpLocksTricky) {
 
             auto result = runtime.WaitFuture(future);
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::ABORTED, result.GetIssues().ToString());        
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(TestSnapshotWithOnlineRO, AllowInconsistentReads) {
+        TKikimrSettings settings = TKikimrSettings().SetUseRealThreads(false);
+
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); });
+        auto upsertSession = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); });
+
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        NYdb::NTable::TExecDataQuerySettings execSettings;
+        execSettings.CollectQueryStats(ECollectQueryStatsMode::Basic);
+
+        {
+            const TString query(Q1_(R"(
+                SELECT Value FROM `/Root/KeyValue` WHERE Key = 1u;
+                SELECT Value FROM `/Root/KeyValue2` WHERE Key = "One";
+            )"));
+
+            auto grab = [&](TAutoPtr<IEventHandle> &ev) -> auto {
+                if (ev->GetTypeRewrite() == NKikimr::TEvDataShard::TEvRead::EventType) {
+                    auto* evRead = ev->Get<NKikimr::TEvDataShard::TEvRead>();
+                    UNIT_ASSERT((evRead->Record.GetSnapshot().GetStep() == 0) == AllowInconsistentReads);
+                    UNIT_ASSERT((evRead->Record.GetSnapshot().GetTxId() == 0) == AllowInconsistentReads);
+                }
+
+                return TTestActorRuntime::EEventAction::PROCESS;
+            };
+
+
+            runtime.SetObserverFunc(grab);
+
+            auto future = kikimr.RunInThreadPool([&]{
+                auto txc = TTxControl::BeginTx(TTxSettings::OnlineRO(
+                    TTxOnlineSettings().AllowInconsistentReads(AllowInconsistentReads))).CommitTx();
+                return session.ExecuteDataQuery(query, txc, execSettings).ExtractValueSync();
+            });
+
+            auto result = runtime.WaitFuture(future);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(TestSnapshotWithOnlineROOneShard, AllowInconsistentReads) {
+        TKikimrSettings settings = TKikimrSettings().SetUseRealThreads(false);
+
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); });
+        auto upsertSession = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); });
+
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        NYdb::NTable::TExecDataQuerySettings execSettings;
+        execSettings.CollectQueryStats(ECollectQueryStatsMode::Basic);
+
+        {
+            const TString query(Q1_(R"(
+                SELECT Value FROM `/Root/KeyValue` WHERE Key = 1u;
+                SELECT Value FROM `/Root/KeyValue` WHERE Key = 1u;
+            )"));
+
+            auto grab = [&](TAutoPtr<IEventHandle> &ev) -> auto {
+                if (ev->GetTypeRewrite() == NKikimr::TEvDataShard::TEvRead::EventType) {
+                    auto* evRead = ev->Get<NKikimr::TEvDataShard::TEvRead>();
+                    UNIT_ASSERT((evRead->Record.GetSnapshot().GetStep() == 0));
+                    UNIT_ASSERT((evRead->Record.GetSnapshot().GetTxId() == 0));
+                }
+
+                return TTestActorRuntime::EEventAction::PROCESS;
+            };
+
+            runtime.SetObserverFunc(grab);
+
+            auto future = kikimr.RunInThreadPool([&]{
+                auto txc = TTxControl::BeginTx(TTxSettings::OnlineRO(
+                    TTxOnlineSettings().AllowInconsistentReads(AllowInconsistentReads))).CommitTx();
+                return session.ExecuteDataQuery(query, txc, execSettings).ExtractValueSync();
+            });
+
+            auto result = runtime.WaitFuture(future);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+        }
+    }
+
+    Y_UNIT_TEST(LockIssueWithImmediateEffectsOnEffectlessTx) {
+        TKikimrSettings settings = TKikimrSettings().SetUseRealThreads(false);
+        settings.SetEnableForceImmediateEffectsExecution(true);
+
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); });
+        auto writeSession = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); });
+
+        NYdb::NTable::TExecDataQuerySettings execSettings;
+        execSettings.CollectQueryStats(ECollectQueryStatsMode::Basic);
+
+        {
+            auto schemeResult = kikimr.RunCall([&] {
+                return session.ExecuteSchemeQuery(R"(
+                    CREATE TABLE `/Root/OneShard` (
+                        Key Uint32 NOT NULL,
+                        Value String,
+                        PRIMARY KEY (Key)
+                    );
+                )").GetValueSync();
+            });
+            UNIT_ASSERT_VALUES_EQUAL_C(schemeResult.GetStatus(), EStatus::SUCCESS, schemeResult.GetIssues().ToString());
+
+            auto fillResult = kikimr.RunCall([&] {
+                auto txc = TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx();
+                return session.ExecuteDataQuery(Q1_(R"(
+                    UPSERT INTO `/Root/OneShard` (Key, Value) VALUES (1u, "one"), (2u, "two");
+                )"), txc, execSettings).ExtractValueSync();
+            });
+            UNIT_ASSERT_VALUES_EQUAL_C(fillResult.GetStatus(), EStatus::SUCCESS, fillResult.GetIssues().ToString());
+        }
+
+        std::optional<NYdb::NTable::TTransaction> tx;
+
+        {
+            auto lockResult = kikimr.RunCall([&] {
+                auto txc = TTxControl::BeginTx(TTxSettings::SerializableRW());
+                return session.ExecuteDataQuery(Q1_(R"(
+                    SELECT Value FROM `/Root/OneShard` WHERE Key = 1u;
+                )"), txc, execSettings).ExtractValueSync();
+            });
+            UNIT_ASSERT_VALUES_EQUAL_C(lockResult.GetStatus(), EStatus::SUCCESS, lockResult.GetIssues().ToString());
+            UNIT_ASSERT_C(lockResult.GetTransaction().has_value(), lockResult.GetIssues().ToString());
+            tx.emplace(*lockResult.GetTransaction());
+        }
+
+        {
+            auto breakResult = kikimr.RunCall([&] {
+                auto txc = TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx();
+                return writeSession.ExecuteDataQuery(Q1_(R"(
+                    UPSERT INTO `/Root/OneShard` (Key, Value) VALUES (1u, "changed");
+                )"), txc, execSettings).ExtractValueSync();
+            });
+            UNIT_ASSERT_VALUES_EQUAL_C(breakResult.GetStatus(), EStatus::SUCCESS, breakResult.GetIssues().ToString());
+        }
+
+        {
+            auto poisonResult = kikimr.RunCall([&] {
+                auto txc = TTxControl::Tx(*tx);
+                return session.ExecuteDataQuery(Q1_(R"(
+                    UPDATE `/Root/OneShard` SET Value = "other" WHERE Key > 100u;
+                )"), txc, execSettings).ExtractValueSync();
+            });
+            UNIT_ASSERT_VALUES_EQUAL_C(poisonResult.GetStatus(), EStatus::SUCCESS, poisonResult.GetIssues().ToString());
+        }
+
+        {
+            auto crashResult = kikimr.RunCall([&] {
+                auto txc = TTxControl::Tx(*tx);
+                return session.ExecuteDataQuery(Q1_(R"(
+                    SELECT Value FROM `/Root/OneShard` WHERE Key = 2u;
+                )"), txc, execSettings).ExtractValueSync();
+            });
+            UNIT_ASSERT_VALUES_EQUAL_C(crashResult.GetStatus(), EStatus::ABORTED, crashResult.GetIssues().ToString());
+            UNIT_ASSERT_C(HasIssue(crashResult.GetIssues(), NYql::TIssuesIds::KIKIMR_LOCKS_INVALIDATED,
+                [](const auto& issue) {
+                    return issue.GetMessage().contains("/Root/OneShard");
+                }), crashResult.GetIssues().ToString());
         }
     }
 }

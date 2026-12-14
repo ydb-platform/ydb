@@ -1,18 +1,15 @@
 UNITTEST_FOR(ydb/core/kqp)
 
 FORK_SUBTESTS()
-SPLIT_FACTOR(50)
+SPLIT_FACTOR(30)
 
-IF (SANITIZER_TYPE OR WITH_VALGRIND)
-    SIZE(LARGE)
-    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
-ELSE()
-    SIZE(MEDIUM)
-ENDIF()
+REQUIREMENTS(cpu:1)
+SIZE(MEDIUM)
 
 SRCS(
     kqp_flowcontrol_ut.cpp
     kqp_scan_ut.cpp
+    kqp_snapshot_ranges_ut.cpp
     kqp_split_ut.cpp
     kqp_point_consolidation_ut.cpp
 )

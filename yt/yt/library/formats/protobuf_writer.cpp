@@ -133,7 +133,7 @@ public:
             TableIndexColumnId_ = nameTable->GetIdOrRegisterName(TableIndexColumnName);
         } catch (const std::exception& ex) {
             THROW_ERROR_EXCEPTION("Failed to add system columns to name table for protobuf writer")
-                << ex;
+                .With(ex);
         }
     }
 
@@ -188,6 +188,7 @@ public:
 
         YT_VERIFY(InsideRow_);
         Writer_.OnEndMap();
+        Writer_.Flush();
         InsideRow_ = false;
     }
 
@@ -239,7 +240,7 @@ private:
     TUnversionedValueYsonWriter* Converter_ = nullptr;
 
     TBlobOutput OutputStream_;
-    TYsonWriter Writer_;
+    TBufferedYsonWriter Writer_;
 
     bool InsideRow_ = false;
 
@@ -265,7 +266,7 @@ public:
 
     Y_FORCE_INLINE void OnString(TStringBuf value, const TProtobufWriterTypePtr& type)
     {
-        if (Y_UNLIKELY(!type->EnumerationDescription)) {
+        if (!type->EnumerationDescription) [[unlikely]] {
             THROW_ERROR_EXCEPTION("Enumeration description not found");
         }
         if (SuppressUnknownValueError_) {
@@ -318,7 +319,7 @@ Y_FORCE_INLINE void WriteProtobufEnum(
             : "<unknown>";
     };
 
-    if (Y_UNLIKELY(!visitor.InRange_)) {
+    if (!visitor.InRange_) [[unlikely]] {
         if (visitor.SuppressUnknownValueError_) {
             return;
         } else {
@@ -406,7 +407,7 @@ Y_FORCE_INLINE void WriteProtobufField(
 void ValidateYsonCursorType(const TYsonPullParserCursor* cursor, EYsonItemType expected)
 {
     auto actual = cursor->GetCurrent().GetType();
-    if (Y_UNLIKELY(actual != expected)) {
+    if (actual != expected) [[unlikely]] {
         THROW_ERROR_EXCEPTION("Protobuf writing error: bad YSON item, expected %Qlv, actual %Qlv",
             expected,
             actual);
@@ -476,7 +477,7 @@ private:
 
 void ValidateUnversionedValueType(const TUnversionedValue& value, EValueType type)
 {
-    if (Y_UNLIKELY(value.Type != type)) {
+    if (value.Type != type) [[unlikely]] {
         THROW_ERROR_EXCEPTION("Invalid protobuf storage type: expected %Qlv, got %Qlv",
             type,
             value.Type);
@@ -580,8 +581,6 @@ class TWriterImpl
 {
 private:
     using TMessageSize = ui32;
-    std::vector<TBlobOutput> EmbeddedBuffers;
-    TProtobufWriterFormatDescriptionPtr FormatDescription;
 
 public:
     TWriterImpl(
@@ -589,14 +588,15 @@ public:
         const TNameTablePtr& nameTable,
         const TProtobufWriterFormatDescriptionPtr& description,
         const TYsonConverterConfig& config)
-        : EmbeddedBuffers(description->GetTableDescription(0).Embeddings.size())
-        , FormatDescription(description)
+        : FormatDescription(description)
+        , EmbeddedBuffers_(GetMaxEmbeddingsSize(description))
         , OtherColumnsWriter_(schemas, nameTable, description, config)
     { }
 
     void SetTableIndex(i64 tableIndex)
     {
         OtherColumnsWriter_.SetTableIndex(tableIndex);
+        TableIndex_ = tableIndex;
     }
 
     Y_FORCE_INLINE void OnBeginRow(TZeroCopyWriterWithGaps* writer)
@@ -643,7 +643,7 @@ public:
     Y_FORCE_INLINE void OnValue(TUnversionedValue value, const TProtobufWriterFieldDescription& fieldDescription)
     {
         if (fieldDescription.ParentEmbeddingIndex != TProtobufWriterEmbeddingDescription::InvalidIndex) {
-            TZeroCopyWriterWithGaps writer(&EmbeddedBuffers[fieldDescription.ParentEmbeddingIndex]);
+            TZeroCopyWriterWithGaps writer(&EmbeddedBuffers_[fieldDescription.ParentEmbeddingIndex]);
             DoOnValue(&writer, value, fieldDescription);
         } else {
             DoOnValue(Writer_, value, fieldDescription);
@@ -654,11 +654,11 @@ public:
     {
         if (MatchesCompositeType(fieldDescription)) {
             ValidateUnversionedValueType(value, EValueType::Composite);
-            TMemoryInput input(value.Data.String, value.Length);
+            TMemoryInput input(value.AsStringBuf());
             TYsonPullParser parser(&input, EYsonType::Node);
             auto maxVarIntSize = GetMaxVarIntSizeOfProtobufSizeOfComplexType();
             Traverse(writer, fieldDescription, &parser, maxVarIntSize);
-        } else if (Y_UNLIKELY(MatchesEnumerateType(fieldDescription))) {
+        } else if (MatchesEnumerateType(fieldDescription)) [[unlikely]] {
             WriteProtobufEnum(writer,
                 fieldDescription,
                 TUnversionedValueExtractor(value));
@@ -684,13 +684,13 @@ public:
     Y_FORCE_INLINE void OnEndRow()
     {
         TZeroCopyWriterWithGaps* writer = Writer_;
-        auto& embeddings = FormatDescription->GetTableDescription(0).Embeddings;
+        auto& embeddings = FormatDescription->GetTableDescription(TableIndex_).Embeddings;
 
         int parentEmbeddingIndex = 0;
 
-        std::function<int(int)> EmitMessage = [&] (int parentEmbeddingIndex) {
+        std::function<int(int)> emitMessage = [&] (int parentEmbeddingIndex) {
             auto& embeddingDescription = embeddings[parentEmbeddingIndex];
-            auto& blob = EmbeddedBuffers[parentEmbeddingIndex];
+            auto& blob = EmbeddedBuffers_[parentEmbeddingIndex];
 
             int myParentEmbeddingIndex = parentEmbeddingIndex;
 
@@ -701,7 +701,7 @@ public:
                 blob.Clear();
                 parentEmbeddingIndex++;
                 while (parentEmbeddingIndex < std::ssize(embeddings) && embeddings[parentEmbeddingIndex].ParentEmbeddingIndex == myParentEmbeddingIndex) {
-                    parentEmbeddingIndex = EmitMessage(parentEmbeddingIndex);
+                    parentEmbeddingIndex = emitMessage(parentEmbeddingIndex);
                 }
             });
             return parentEmbeddingIndex;
@@ -709,7 +709,7 @@ public:
 
         while (parentEmbeddingIndex < std::ssize(embeddings)) {
             YT_VERIFY(embeddings[parentEmbeddingIndex].ParentEmbeddingIndex == TProtobufWriterEmbeddingDescription::InvalidIndex);
-            parentEmbeddingIndex = EmitMessage(parentEmbeddingIndex);
+            parentEmbeddingIndex = emitMessage(parentEmbeddingIndex);
         }
 
         OtherColumnsWriter_.OnEndRow();
@@ -800,7 +800,7 @@ private:
             WriteVarUint32(writer, fieldDescription.WireTag);
             WriteWithSizePrefix(writer, maxVarIntSize, [&] {
                 while (!parser->IsEndList()) {
-                    if (Y_UNLIKELY(MatchesEnumerateType(fieldDescription))) {
+                    if (MatchesEnumerateType(fieldDescription)) [[unlikely]] {
                         WriteProtobufEnum(writer,
                             fieldDescription,
                             TYsonValueExtractor(parser));
@@ -890,11 +890,24 @@ private:
         parser->ParseEndList();
     }
 
+    static ssize_t GetMaxEmbeddingsSize(const TProtobufWriterFormatDescriptionPtr& description)
+    {
+        ssize_t maxSize = 0;
+        for (int i = 0; i < description->GetTableCount(); ++i) {
+            maxSize = std::max(maxSize, std::ssize(description->GetTableDescription(i).Embeddings));
+        }
+        return maxSize;
+    }
+
 private:
+    const TProtobufWriterFormatDescriptionPtr FormatDescription;
+
+    std::vector<TBlobOutput> EmbeddedBuffers_;
     TOtherColumnsWriter OtherColumnsWriter_;
     TZeroCopyWriterWithGaps* Writer_;
     TZeroCopyWriterWithGaps::TGapPosition MessageSizeGapPosition_;
     ui64 TotalWrittenSizeBefore_;
+    i64 TableIndex_ = 0;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -959,7 +972,7 @@ private:
                 } catch (const std::exception& ex) {
                     THROW_ERROR_EXCEPTION("Error writing value of field %Qv",
                         fieldDescription->Name)
-                        << ex;
+                        .With(ex);
                 }
             }
             WriterImpl_.OnEndRow();
@@ -1078,7 +1091,7 @@ ISchemalessFormatWriterPtr CreateWriterForProtobuf(
             controlAttributesConfig,
             keyColumnCount);
     } catch (const std::exception& ex) {
-        THROW_ERROR_EXCEPTION(NFormats::EErrorCode::InvalidFormat, "Failed to parse config for protobuf format") << ex;
+        THROW_ERROR_EXCEPTION(NFormats::EErrorCode::InvalidFormat, "Failed to parse config for protobuf format").With(ex);
     }
 }
 

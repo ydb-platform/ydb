@@ -15,9 +15,26 @@
 #include <util/generic/queue.h>
 #include <util/generic/deque.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT BS_REPL
+
 using namespace NKikimrServices;
 
 namespace NKikimr {
+
+    namespace NRepl {
+        TDuration EstimateReplicationTimeOfArrival(ui64 workAtBegin, ui64 workAtEnd,
+                TInstant timeAtBegin, TInstant timeAtEnd) {
+            if (workAtBegin <= workAtEnd || timeAtEnd <= timeAtBegin) {
+                return {};
+            }
+
+            const double workPerSecond = (workAtBegin - workAtEnd) / (timeAtEnd - timeAtBegin).SecondsFloat();
+            const TDuration estimate = TDuration::Seconds(workAtEnd / workPerSecond);
+
+            // Whiteboard publishes the estimate in a uint32 seconds field.
+            return estimate.Seconds() <= Max<ui32>() ? estimate : TDuration::Zero();
+        }
+    }
 
     ////////////////////////////////////////////////////////////////////////////
     // Internal Repl messages
@@ -178,7 +195,9 @@ namespace NKikimr {
         TActorId ReplJobActorId;
         std::list<std::optional<TDonorQueueItem>> DonorQueue;
         std::deque<std::pair<TVDiskID, TDonorQueueActors>> Donors;
-        std::set<TVDiskID> ConnectedPeerDisks, ConnectedDonorDisks;
+        // peers are tracked by their position in the group, as their generation changes with the group's one
+        std::set<TVDiskIdShort> ConnectedPeerDisks;
+        std::set<TVDiskID> ConnectedDonorDisks;
         TEvResumeForce *ResumeForceToken = nullptr;
         TInstant ReplicationEndTime;
         bool UnrecoveredNonphantomBlobs = false;
@@ -263,13 +282,20 @@ namespace NKikimr {
 
         void Handle(TEvProxyQueueState::TPtr ev) {
             const TVDiskID& vdiskId = ev->Get()->VDiskId;
-            auto& set = vdiskId.GroupGeneration == ReplCtx->GInfo->GroupGeneration
-                ? ConnectedPeerDisks
-                : ConnectedDonorDisks;
-            if (ev->Get()->IsConnected) {
-                set.insert(vdiskId);
+            // A peer queue keeps reporting after a generation change, possibly with the VDiskId of the previous
+            // generation, so tell peers from donors by the queue actor rather than by the generation.
+            const TVDiskIdShort shortId(vdiskId);
+            const auto it = QueueActorMapPtr->find(shortId);
+            if (it != QueueActorMapPtr->end() && it->second == ev->Sender) {
+                if (ev->Get()->IsConnected) {
+                    ConnectedPeerDisks.insert(shortId);
+                } else {
+                    ConnectedPeerDisks.erase(shortId);
+                }
+            } else if (ev->Get()->IsConnected) {
+                ConnectedDonorDisks.insert(vdiskId);
             } else {
-                set.erase(vdiskId);
+                ConnectedDonorDisks.erase(vdiskId);
             }
             if (ResumeForceToken) { // if the process is blocked by number of available queues, try to kick it
                 ResumeIfReady();
@@ -281,8 +307,10 @@ namespace NKikimr {
         }
 
         void StartReplication() {
-            STLOG(PRI_DEBUG, BS_REPL, BSVR14, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "REPL START"));
-            STLOG(PRI_DEBUG, BS_REPL, BSVR15, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "QUANTUM START"));
+            YDB_LOG_DEBUG(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "REPL START"),
+                {"marker", "BSVR14"});
+            YDB_LOG_DEBUG(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "QUANTUM START"),
+                {"marker", "BSVR15"});
 
             LastReplStart = TAppData::TimeProvider->Now();
             ReplCtx->MonGroup.ReplUnreplicatedVDisks() = 1;
@@ -290,6 +318,7 @@ namespace NKikimr {
             ReplCtx->MonGroup.ReplWorkUnitsDone() = 0;
             ReplCtx->MonGroup.ReplItemsRemaining() = 0;
             ReplCtx->MonGroup.ReplItemsDone() = 0;
+            ReplCtx->MonGroup.ReplIsHoldingToken() = false;
             Y_VERIFY_S(NextMinHugeBlobInBytes, ReplCtx->VCtx->VDiskLogPrefix);
             ReplCtx->MinHugeBlobInBytes = NextMinHugeBlobInBytes;
             UnrecoveredNonphantomBlobs = false;
@@ -313,7 +342,9 @@ namespace NKikimr {
                     State = AwaitToken;
                     Y_VERIFY_S(!RequestedReplicationToken, ReplCtx->VCtx->VDiskLogPrefix);
                     if (RequestedReplicationToken) {
-                        STLOG(PRI_CRIT, BS_REPL, BSVR38, ReplCtx->VCtx->VDiskLogPrefix << "excessive replication token requested");
+                        YDB_LOG_CRIT("Excessive replication token requested",
+                            {"marker", "BSVR38"},
+                            {"VDiskLogPrefix", ReplCtx->VCtx->VDiskLogPrefix});
                         break;
                     }
                     RequestedReplicationToken = true;
@@ -336,6 +367,7 @@ namespace NKikimr {
             Y_VERIFY_S(RequestedReplicationToken, ReplCtx->VCtx->VDiskLogPrefix);
             RequestedReplicationToken = false;
             HoldingReplicationToken = true;
+            ReplCtx->MonGroup.ReplIsHoldingToken() = true;
 
             // switch to replication state
             Transition(AwaitToken, Replication);
@@ -377,6 +409,15 @@ namespace NKikimr {
                 donor.PDiskId, donor.VSlotId, donor.VDiskId));
         }
 
+        void HandleNonPhantomsRemain(STFUNC_SIG) {
+            Y_VERIFY_S(ev->Sender == ReplJobActorId &&
+                ev->Cookie == static_cast<ui64>(EReplDone::NonPhantomsRemain), ReplCtx->VCtx->VDiskLogPrefix);
+            if (!std::exchange(UnrecoveredNonphantomBlobs, true)) {
+                TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvReplDone, 0, ReplCtx->SkeletonId,
+                    SelfId(), nullptr, static_cast<ui64>(EReplDone::NonPhantomsRemain)));
+            }
+        }
+
         void Handle(TEvReplFinished::TPtr &ev) {
             Y_VERIFY_S(ev->Sender == ReplJobActorId, ReplCtx->VCtx->VDiskLogPrefix);
             ReplJobActorId = {};
@@ -388,7 +429,9 @@ namespace NKikimr {
             TEvReplFinished *msg = ev->Get();
             TEvReplFinished::TInfoPtr info = msg->Info;
             TInstant now = TAppData::TimeProvider->Now();
-            STLOG(PRI_DEBUG, BS_REPL, BSVR16, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "QUANTUM COMPLETED"), (Info, *info));
+            YDB_LOG_DEBUG(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "QUANTUM COMPLETED"),
+                {"marker", "BSVR16"},
+                {"info", *info});
             LastReplQuantumEnd = now;
 
             UnrecoveredNonphantomBlobs |= info->UnrecoveredNonphantomBlobs;
@@ -469,8 +512,9 @@ namespace NKikimr {
             TDuration timeRemaining;
 
             if (finished) {
-                STLOG(PRI_DEBUG, BS_REPL, BSVR17, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "REPL COMPLETED"),
-                    (BlobsToReplicate, BlobsToReplicatePtr->GetNumItems()));
+                YDB_LOG_DEBUG(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "REPL COMPLETED"),
+                    {"marker", "BSVR17"},
+                    {"blobsToReplicate", BlobsToReplicatePtr->GetNumItems()});
                 LastReplEnd = now;
 
                 if (State == WaitQueues || State == Replication) {
@@ -479,6 +523,7 @@ namespace NKikimr {
                     Y_DEBUG_ABORT_UNLESS(!RequestedReplicationToken);
                     Y_DEBUG_ABORT_UNLESS(HoldingReplicationToken);
                     HoldingReplicationToken = false;
+                    ReplCtx->MonGroup.ReplIsHoldingToken() = false;
                 }
                 ResetReplProgressTimer(true);
 
@@ -487,11 +532,13 @@ namespace NKikimr {
                     // try again for unreplicated blobs in some future
                     State = Relaxation;
                     Schedule(ReplCtx->VDiskCfg->ReplTimeInterval, new TEvents::TEvWakeup);
-                    if (!UnrecoveredNonphantomBlobs) {
-                        // semi-finished replication -- we have only phantom-like unreplicated blobs
-                        TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvReplDone, 0, ReplCtx->SkeletonId,
-                            SelfId(), nullptr, 1));
-                    }
+                    // report outcome of every pass as the remaining blobs may become phantom-like or not depending on
+                    // the state of other disks of the group
+                    const EReplDone outcome = UnrecoveredNonphantomBlobs
+                        ? EReplDone::NonPhantomsRemain
+                        : EReplDone::OnlyPhantomsRemain; // semi-finished replication
+                    TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvReplDone, 0, ReplCtx->SkeletonId,
+                        SelfId(), nullptr, static_cast<ui64>(outcome)));
                 } else {
                     // no more blobs to replicate; replication will not resume
                     State = Finished;
@@ -502,11 +549,13 @@ namespace NKikimr {
                     ReplCtx->MonGroup.ReplWorkUnitsDone() = 0;
                     ReplCtx->MonGroup.ReplItemsRemaining() = 0;
                     ReplCtx->MonGroup.ReplItemsDone() = 0;
+                    ReplCtx->MonGroup.ReplIsHoldingToken() = false;
                     TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvReplDone, 0, ReplCtx->SkeletonId,
-                        SelfId(), nullptr, 0));
+                        SelfId(), nullptr, static_cast<ui64>(EReplDone::Finished)));
                 }
             } else {
-                STLOG(PRI_DEBUG, BS_REPL, BSVR18, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "QUANTUM START"));
+                YDB_LOG_DEBUG(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "QUANTUM START"),
+                    {"marker", "BSVR18"});
                 RunRepl(info->KeyPos);
                 timeRemaining = EstimateTimeOfArrival();
             }
@@ -529,9 +578,10 @@ namespace NKikimr {
             }
 
             const auto& donor = DonorQueue.front();
-            STLOG(PRI_DEBUG, BS_REPL, BSVR32, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "TReplScheduler::RunRepl"),
-                (From, from), (Donor, donor ? TString(TStringBuilder() << "{VDiskId# " << donor->VDiskId << " VSlotId# " <<
-                donor->NodeId << ":" << donor->PDiskId << ":" << donor->VSlotId << "}") : "generic"));
+            YDB_LOG_DEBUG(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "TReplScheduler::RunRepl"),
+                {"marker", "BSVR32"},
+                {"from", from},
+                {"donor", donor ? TString(TStringBuilder() << "{VDiskId# " << donor->VDiskId << " VSlotId# " <<                 donor->NodeId << ":" << donor->PDiskId << ":" << donor->VSlotId << "}") : "generic"});
             ReplJobActorId = Register(CreateReplJobActor(ReplCtx, SelfId(), from, QueueActorMapPtr,
                 BlobsToReplicatePtr, UnreplicatedBlobsPtr, donor ? std::make_optional(std::make_pair(
                 donor->VDiskId, donor->QueueActors.AsyncReadQueueActorId)) : std::nullopt, std::move(UnreplicatedBlobRecords),
@@ -583,13 +633,7 @@ namespace NKikimr {
             const TInstant timeAtBegin = first->Start;
             const TInstant timeAtEnd = last->End;
 
-            if (workAtBegin < workAtEnd || timeAtEnd < timeAtBegin) {
-                return {}; // can't evaluate
-            }
-
-            const double workPerSecond = (workAtBegin - workAtEnd) / (timeAtEnd - timeAtBegin).SecondsFloat();
-
-            return TDuration::Seconds(workAtEnd / workPerSecond);
+            return NRepl::EstimateReplicationTimeOfArrival(workAtBegin, workAtEnd, timeAtBegin, timeAtEnd);
         }
 
         void ResetReplProgressTimer(bool finish) {
@@ -725,7 +769,9 @@ namespace NKikimr {
             } else {
                 Y_DEBUG_ABORT_UNLESS(!RequestedReplicationToken && !HoldingReplicationToken);
                 if (RequestedReplicationToken || HoldingReplicationToken) {
-                    STLOG(PRI_CRIT, BS_REPL, BSVR37, ReplCtx->VCtx->VDiskLogPrefix << "stuck replication token");
+                    YDB_LOG_CRIT("Stuck replication token",
+                        {"marker", "BSVR37"},
+                        {"VDiskLogPrefix", ReplCtx->VCtx->VDiskLogPrefix});
                 }
             }
 
@@ -740,6 +786,7 @@ namespace NKikimr {
         STRICT_STFUNC(StateRepl,
             cFunc(TEvReplToken::EventType, HandleReplToken)
             hFunc(TEvReplStarted, Handle)
+            fFunc(TEvBlobStorage::EvReplDone, HandleNonPhantomsRemain)
             hFunc(TEvReplFinished, Handle)
             hFunc(NMon::TEvHttpInfo, Handle)
             cFunc(TEvents::TSystem::Poison, PassAway)

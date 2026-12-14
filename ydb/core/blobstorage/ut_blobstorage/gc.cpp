@@ -1,7 +1,92 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
+#include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_barrier.h>
 #include <ydb/core/util/lz4_data_generator.h>
 
 Y_UNIT_TEST_SUITE(GarbageCollection) {
+    void TestCompleteDeletionBlock(bool dropBarriers) {
+        TEnvironmentSetup env({
+            .VDiskReplPausedAtStart = true,
+            .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+        });
+        auto& runtime = env.Runtime;
+        for (ui32 nodeId : runtime->GetNodes()) {
+            runtime->GetNode(nodeId)->AppData->FeatureFlags.SetEnableCollectByCompleteDeletionBlock(dropBarriers);
+        }
+        env.CreateBoxAndPool(1, 1);
+        const auto info = env.GetGroupInfo(env.GetGroups().front());
+
+        const TString data = FastGenDataForLZ4(1000);
+        const TLogoBlobID id(1, 1, 1, 0, data.size(), 0);
+        const TLogoBlobID part(id, 1);
+        const auto vdiskId = info->GetVDiskInSubgroup(0, id.Hash());
+        const auto vdisk = info->GetActorId(vdiskId);
+        const auto [nodeId, pdiskId, vslotId] = DecomposeVDiskServiceId(vdisk);
+
+        // Lose the only copy of the part. Its owner learns the ingress again through sync.
+        env.PutBlob(vdiskId, part, data);
+        env.WaitForSync(info, id);
+        env.CheckBlob(vdisk, vdiskId, part, data);
+        env.StopNode(nodeId);
+        env.PDiskMockStates.at({nodeId, pdiskId}).Reset();
+        runtime->GetNode(nodeId)->AppData->FeatureFlags.SetEnableCollectByCompleteDeletionBlock(dropBarriers);
+        env.StartNode(nodeId);
+        env.WaitForSync(info, id);
+        env.CheckBlob(vdisk, vdiskId, part, data, NKikimrProto::NOT_YET);
+
+        const auto edge = runtime->AllocateEdgeActor(1);
+        const ui32 max = Max<ui32>();
+        runtime->WrapInActorContext(edge, [&] {
+            SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvBlock(id.TabletID(), max, TInstant::Max()));
+        });
+        UNIT_ASSERT_VALUES_EQUAL(env.WaitForEdgeActorEvent<TEvBlobStorage::TEvBlockResult>(edge, false)->Get()->Status,
+            NKikimrProto::OK);
+        env.Sim(TDuration::Seconds(10));
+        env.CheckBlob(vdisk, vdiskId, part, data, NKikimrProto::NODATA);
+
+        runtime->WrapInActorContext(edge, [&] {
+            SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvCollectGarbage(id.TabletID(), max, max,
+                id.Channel(), true, max, max, nullptr, nullptr, TInstant::Max(), false, true));
+        });
+        UNIT_ASSERT_VALUES_EQUAL(env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCollectGarbageResult>(edge)->Get()->Status,
+            NKikimrProto::OK);
+        env.Sim(TDuration::Seconds(10));
+        for (const auto& disk : info->GetVDisks()) {
+            env.SyncQuery<TEvCompactVDiskResult, TEvCompactVDisk>(info->GetActorId(disk.VDiskIdShort),
+                Mask(EHullDbType::Blocks) | Mask(EHullDbType::Barriers));
+        }
+
+        // Restart with barrier removal disabled. The LogoBlobs index still contains the missing part.
+        env.StopNode(nodeId);
+        runtime->GetNode(nodeId)->AppData->FeatureFlags.SetEnableCollectByCompleteDeletionBlock(false);
+        env.StartNode(nodeId);
+        env.Sim(TDuration::Seconds(10));
+        const TKeyBarrier barrier(id.TabletID(), id.Channel(), max, max, true);
+        env.WithQueueId(vdiskId, NKikimrBlobStorage::GetFastRead, [&](TActorId queue) {
+            auto res = env.SyncQuery<TEvBlobStorage::TEvVGetBarrierResult, TEvBlobStorage::TEvVGetBarrier>(queue,
+                vdiskId, barrier, barrier, nullptr, false);
+            UNIT_ASSERT_VALUES_EQUAL(res->Record.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(res->Record.KeysSize(), dropBarriers ? 0 : 1);
+        });
+        UNIT_ASSERT(env.Dump(vdisk, vdiskId).Contains(id.ToString()));
+        env.CheckBlob(vdisk, vdiskId, part, data, NKikimrProto::NODATA);
+
+        runtime->Send(new IEventHandle(TEvBlobStorage::EvCommenceRepl, 0, vdisk, {}, nullptr, 0), nodeId);
+        env.Sim(TDuration::Minutes(2));
+        auto status = env.SyncQuery<TEvBlobStorage::TEvVStatusResult, TEvBlobStorage::TEvVStatus>(vdisk, vdiskId);
+        UNIT_ASSERT_VALUES_EQUAL(status->Record.GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT(status->Record.GetReplicated());
+        env.CompactVDisk(vdisk);
+        UNIT_ASSERT(!env.Dump(vdisk, vdiskId).Contains(id.ToString()));
+    }
+
+    Y_UNIT_TEST(CompleteDeletionBlockSurvivesBarrierRemovalRollback) {
+        TestCompleteDeletionBlock(true);
+    }
+
+    Y_UNIT_TEST(CompleteDeletionBlockRetainsHardBarrierWhenDisabled) {
+        TestCompleteDeletionBlock(false);
+    }
+
     Y_UNIT_TEST(EmptyGcCmd) {
         TEnvironmentSetup env({
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
@@ -46,7 +131,7 @@ Y_UNIT_TEST_SUITE(GarbageCollection) {
         runtime->WrapInActorContext(edge, [&] {
             SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvCollectGarbage(tabletId, recordGeneration,
                 perGenerationCounter, channel, true, collectGeneration, collectStep, nullptr, nullptr, TInstant::Max(),
-                false, false));
+                false, TWriteSource::Unknown, false));
         });
         {
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCollectGarbageResult>(edge);

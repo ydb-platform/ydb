@@ -7,11 +7,23 @@
 #include <ydb/core/blobstorage/nodewarden/distconf.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_impl.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT BS_CONTROLLER
+
 namespace NKikimr::NBsController {
+
+    namespace {
+        NKikimrConfig::TAppConfig ParseStoredConfig(const TString& yaml) {
+            const auto json = NYaml::Yaml2Json(YAML::Load(yaml), true);
+            NKikimrConfig::TAppConfig appConfig;
+            NYaml::Parse(json, NYaml::GetJsonToProtoConfig(true), appConfig, true);
+            return appConfig;
+        }
+    }
 
     void TBlobStorageController::StartConsoleInteraction() {
         ConsoleInteraction = std::make_unique<TConsoleInteraction>(*this);
-        STLOG(PRI_DEBUG, BS_CONTROLLER, BSC22, "Console interaction started");
+        YDB_LOG_DEBUG("Console interaction started",
+            {"marker", "BSC22"});
     }
 
     TBlobStorageController::TConsoleInteraction::TConsoleInteraction(TBlobStorageController& controller)
@@ -28,7 +40,8 @@ namespace NKikimr::NBsController {
         }
         auto pipe = NTabletPipe::CreateClient(Self.SelfId(), MakeConsoleID(), NTabletPipe::TClientRetryPolicy::WithRetries());
         ConsolePipe = Self.Register(pipe);
-        STLOG(PRI_DEBUG, BS_CONTROLLER, BSC18, "Console connection service started");
+        YDB_LOG_DEBUG("Console connection service started",
+            {"marker", "BSC18"});
         auto proposeConfigEv = std::make_unique<TEvBlobStorage::TEvControllerProposeConfigRequest>();
         if (Self.YamlConfig) {
             const auto& [yaml, configVersion, yamlReturnedByFetch] = *Self.YamlConfig;
@@ -45,8 +58,14 @@ namespace NKikimr::NBsController {
     }
 
     void TBlobStorageController::TConsoleInteraction::Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev) {
-        STLOG(PRI_DEBUG, BS_CONTROLLER, BSC33, "Console pipe destroyed", (ConsolePipe, ConsolePipe),
-            (ClientId, ev->Get()->ClientId), (Working, Working));
+        if (ConsolePipe != ev->Get()->ClientId) {
+            return;
+        }
+        YDB_LOG_DEBUG("Console pipe destroyed",
+            {"marker", "BSC33"},
+            {"consolePipe", ConsolePipe},
+            {"clientId", ev->Get()->ClientId},
+            {"working", Working});
         ConsolePipe = {};
         if (Working) {
             if (ClientId) {
@@ -57,8 +76,36 @@ namespace NKikimr::NBsController {
         }
     }
 
+    void TBlobStorageController::TConsoleInteraction::MaybeDisableConfigV2() {
+        if (!Self.PendingV2MigrationCheck) {
+            return;
+        }
+        Self.PendingV2MigrationCheck = false;
+
+        // check if switch_to_config_v2 is set in the committed YAML config
+        bool switchToConfigV2 = false;
+        if (Self.YamlConfig) {
+            try {
+                const auto& [yaml, configVersion, yamlReturnedByFetch] = *Self.YamlConfig;
+                NKikimrConfig::TAppConfig appConfig = ParseStoredConfig(yamlReturnedByFetch);
+                switchToConfigV2 = appConfig.GetFeatureFlags().GetSwitchToConfigV2();
+            } catch (const std::exception& ex) {
+                YDB_LOG_ERROR("Failed to parse YAML config for V2 migration check",
+                    {"marker", "BSC43"},
+                    {"errorReason", ex.what()});
+            }
+        }
+
+        if (!switchToConfigV2) {
+            YDB_LOG_INFO("Disabling EnableConfigV2 as SwitchToConfigV2 is not set in YAML config",
+                {"marker", "BSC44"});
+            Self.Execute(Self.CreateTxUpdateEnableConfigV2(false));
+        }
+    }
+
     void TBlobStorageController::TConsoleInteraction::MakeGetBlock() {
-        STLOG(PRI_DEBUG, BS_CONTROLLER, BSC34, "Issuing GetBlock for BSC");
+        YDB_LOG_DEBUG("Issuing GetBlock for BSC",
+            {"marker", "BSC34"});
         auto ev = std::make_unique<TEvBlobStorage::TEvGetBlock>(Self.TabletID(), TInstant::Max());
         auto bsProxyEv = CreateEventForBSProxy(Self.SelfId(), Self.Info()->GroupFor(0, Self.Executor()->Generation()),
             ev.release(), 0);
@@ -71,27 +118,40 @@ namespace NKikimr::NBsController {
         }
 
         auto& record = ev->Get()->Record;
-        STLOG(PRI_DEBUG, BS_CONTROLLER, BSC19, "Console proposed config response", (Response, record));
+        YDB_LOG_DEBUG("Console proposed config response",
+            {"marker", "BSC19"},
+            {"response", record});
 
         if (!Self.EnableConfigV2 && !PendingReplaceRequest) {
+            YDB_LOG_DEBUG("Skipping Console propose response due disabled ConfigV2 and no pending replace",
+                {"marker", "BSC49"},
+                {"enableConfigV2", Self.EnableConfigV2},
+                {"hasPendingReplaceRequest", static_cast<bool>(PendingReplaceRequest)},
+                {"status", record.GetStatus()},
+                {"consoleConfigVersion", record.GetConsoleConfigVersion()});
             return;
         }
 
         auto overwriteConfig = [&] {
             TString yamlReturnedByFetch = record.GetYAML();
             if (!yamlReturnedByFetch) {
+                MaybeDisableConfigV2();
                 return; // no yaml config stored in Console
             }
             try {
-                NKikimrConfig::TAppConfig appConfig = NYaml::Parse(yamlReturnedByFetch);
+                NKikimrConfig::TAppConfig appConfig = ParseStoredConfig(yamlReturnedByFetch);
                 NKikimrBlobStorage::TStorageConfig storageConfig;
                 TString temp;
                 if (!NKikimr::NStorage::DeriveStorageConfig(appConfig, &storageConfig, &temp)) {
-                    STLOG(PRI_ERROR, BS_CONTROLLER, BSC21, "failed to derive storage config from one stored in Console",
-                        (ErrorReason, temp), (AppConfig, appConfig));
+                    YDB_LOG_ERROR("Failed to derive storage config from one stored in Console",
+                        {"marker", "BSC21"},
+                        {"errorReason", temp},
+                        {"appConfig", appConfig});
                 } else if (auto errorReason = NKikimr::NStorage::ValidateConfig(storageConfig)) {
-                    STLOG(PRI_ERROR, BS_CONTROLLER, BSC23, "failed to validate StorageConfig",
-                        (ErrorReason, errorReason), (StorageConfig, storageConfig));
+                    YDB_LOG_ERROR("Failed to validate StorageConfig",
+                        {"marker", "BSC23"},
+                        {"errorReason", errorReason},
+                        {"storageConfig", storageConfig});
                 } else {
                     // try to obtain original config, without version incremented
                     TString yaml;
@@ -102,20 +162,26 @@ namespace NKikimr::NBsController {
                     }
 
                     TYamlConfig yamlConfig(std::move(yaml), version, std::move(yamlReturnedByFetch));
+                    YDB_LOG_DEBUG("Committing config during overwriteConfig",
+                        {"marker", "BSC50"});
                     Self.Execute(Self.CreateTxCommitConfig(std::move(yamlConfig), std::nullopt,
                         std::move(storageConfig), std::nullopt, nullptr, std::nullopt,
                         std::nullopt));
                     CommitInProgress = true;
+                    MaybeDisableConfigV2();
                 }
             } catch (const std::exception& ex) {
-                STLOG(PRI_ERROR, BS_CONTROLLER, BSC26, "failed to parse config obtained from Console",
-                    (ErrorReason, ex.what()), (Yaml, yamlReturnedByFetch));
+                YDB_LOG_ERROR("Failed to parse config obtained from Console",
+                    {"marker", "BSC26"},
+                    {"errorReason", ex.what()},
+                    {"yaml", yamlReturnedByFetch});
             }
         };
 
         switch (record.GetStatus()) {
             case NKikimrBlobStorage::TEvControllerProposeConfigResponse::HashMismatch:
-                STLOG(PRI_CRIT, BS_CONTROLLER, BSC25, "Config hash mismatch.");
+                YDB_LOG_CRIT("Config hash mismatch",
+                    {"marker", "BSC25"});
                 Y_DEBUG_ABORT();
                 break;
 
@@ -123,20 +189,23 @@ namespace NKikimr::NBsController {
                 if (record.GetProposedConfigVersion() + 1 < record.GetConsoleConfigVersion()) {
                     // console has a newer config, possibly updated during older version of server running
                     if (Self.StorageYamlConfig) {
-                        STLOG(PRI_ERROR, BS_CONTROLLER, BSC30, "Console has newer config, but BSC has dedicated storage"
-                            " yaml config section, config not updated");
+                        YDB_LOG_ERROR("Console has newer config, but BSC has dedicated storage yaml config section, config not updated",
+                            {"marker", "BSC30"});
                     } else if (record.HasYAML()) {
                         overwriteConfig();
                     } else {
-                        STLOG(PRI_ERROR, BS_CONTROLLER, BSC32, "Console has newer config, but no yaml was returned");
+                        YDB_LOG_ERROR("Console has newer config, but no yaml was returned",
+                            {"marker", "BSC32"});
                     }
                 } else {
-                    STLOG(PRI_CRIT, BS_CONTROLLER, BSC31, "Console has older config version than BSC");
+                    YDB_LOG_CRIT("Console has older config version than BSC",
+                        {"marker", "BSC31"});
                     Y_DEBUG_ABORT();
                 }
                 break;
 
             case NKikimrBlobStorage::TEvControllerProposeConfigResponse::CommitIsNotNeeded:
+                MaybeDisableConfigV2();
                 break;
 
             case NKikimrBlobStorage::TEvControllerProposeConfigResponse::CommitIsNeeded:
@@ -149,15 +218,24 @@ namespace NKikimr::NBsController {
                 break;
 
             case NKikimrBlobStorage::TEvControllerProposeConfigResponse::ReverseCommit:
+                YDB_LOG_DEBUG("Doing reverse commit",
+                    {"marker", "BSC45"});
                 if (PendingReplaceRequest) {
+                    YDB_LOG_DEBUG("ReverseCommit status received when BSC has PendingReplaceRequest",
+                        {"marker", "BSC47"});
                     ExpectedYamlConfigVersion.emplace(record.GetConsoleConfigVersion());
                     Handle(PendingReplaceRequest);
                     PendingReplaceRequest.Reset();
                 } else if (!Self.YamlConfig && !Self.StorageYamlConfig) {
+                    YDB_LOG_DEBUG("Overwriting config",
+                        {"marker", "BSC46"});
                     overwriteConfig();
                 } else {
-                    STLOG(PRI_CRIT, BS_CONTROLLER, BSC29, "ReverseCommit status received when BSC has YamlConfig/StorageYamlConfig",
-                        (YamlConfig, Self.YamlConfig), (StorageYamlConfig, Self.StorageYamlConfig), (Record,  record));
+                    YDB_LOG_CRIT("ReverseCommit status received when BSC has YamlConfig/StorageYamlConfig",
+                        {"marker", "BSC29"},
+                        {"yamlConfig", Self.YamlConfig},
+                        {"storageYamlConfig", Self.StorageYamlConfig},
+                        {"record", record});
                     Y_DEBUG_ABORT();
                 }
                 break;
@@ -184,7 +262,10 @@ namespace NKikimr::NBsController {
     }
 
     void TBlobStorageController::TConsoleInteraction::Stop() {
-        STLOG(PRI_DEBUG, BS_CONTROLLER, BSC35, "Stopping console interaction", (ConsolePipe, ConsolePipe), (Working, Working));
+        YDB_LOG_DEBUG("Stopping console interaction",
+            {"marker", "BSC35"},
+            {"consolePipe", ConsolePipe},
+            {"working", Working});
         if (ConsolePipe) {
             NTabletPipe::CloseClient(Self.SelfId(), ConsolePipe);
             ConsolePipe = {};
@@ -196,7 +277,9 @@ namespace NKikimr::NBsController {
         if (!Working) {
             return;
         }
-        STLOG(PRI_DEBUG, BS_CONTROLLER, BSC20, "Console commit config response", (Response, ev->Get()->Record));
+        YDB_LOG_DEBUG("Console commit config response",
+            {"marker", "BSC20"},
+            {"response", ev->Get()->Record});
         auto& record = ev->Get()->Record;
         switch (auto status = record.GetStatus()) {
             case NKikimrBlobStorage::TEvControllerConsoleCommitResponse::SessionMismatch:
@@ -205,11 +288,13 @@ namespace NKikimr::NBsController {
                 break;
 
             case NKikimrBlobStorage::TEvControllerConsoleCommitResponse::NotCommitted:
-                STLOG(PRI_CRIT, BS_CONTROLLER, BSC28, "Console config not committed");
+                YDB_LOG_CRIT("Console config not committed",
+                    {"marker", "BSC28"});
                 Y_DEBUG_ABORT_S(record.GetErrorReason()); // FIXME: fails here on force
                 break;
 
             case NKikimrBlobStorage::TEvControllerConsoleCommitResponse::Committed:
+                MaybeDisableConfigV2();
                 if (ClientId) {
                     IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::Success);
                 }
@@ -221,23 +306,32 @@ namespace NKikimr::NBsController {
     }
 
     void TBlobStorageController::TConsoleInteraction::Handle(TEvBlobStorage::TEvControllerReplaceConfigRequest::TPtr &ev) {
-        STLOG(PRI_DEBUG, BS_CONTROLLER, BSC24, "Console replace config request", (Request, ev->Get()->Record));
+        YDB_LOG_DEBUG("Console replace config request",
+            {"marker", "BSC24"},
+            {"request", ev->Get()->Record});
 
         auto& record = ev->Get()->Record;
 
         const bool reasonOngoingCommit = CommitInProgress || (ClientId && ClientId != ev->Sender);
         if (!ConsolePipe || reasonOngoingCommit || (!Self.EnableConfigV2 && !record.GetSwitchEnableConfigV2())) {
-            // reply to newly came query
-            const TActorId temp = std::exchange(ClientId, ev->Sender);
+            // reply to newly came query; the state of the request going on, if any, stays as it is
+            auto reject = [&](NKikimrBlobStorage::TEvControllerReplaceConfigResponse::EStatus status, TString errorReason,
+                    bool disabledConfigV2 = false) {
+                auto resp = std::make_unique<TEvBlobStorage::TEvControllerReplaceConfigResponse>(status,
+                    std::move(errorReason));
+                if (disabledConfigV2) {
+                    resp->Record.SetDisabledConfigV2(true);
+                }
+                Self.Send(ev->Sender, resp.release());
+            };
             if (!ConsolePipe) {
-                IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::SessionClosed,
+                reject(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::SessionClosed,
                     "connection to Console tablet terminated");
             } else if (reasonOngoingCommit) {
-                IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::OngoingCommit, "ongoing commit");
+                reject(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::OngoingCommit, "ongoing commit");
             } else {
-                IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest, "configuration v2 is disabled", true);
+                reject(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest, "configuration v2 is disabled", true);
             }
-            ClientId = temp;
             return;
         }
 
@@ -269,6 +363,8 @@ namespace NKikimr::NBsController {
         if (!Self.EnableConfigV2 && !PendingReplaceRequest) {
             Y_ABORT_UNLESS(SwitchEnableConfigV2);
             Y_ABORT_UNLESS(*SwitchEnableConfigV2);
+            YDB_LOG_DEBUG("Switching to configuration v2 with ReplaceConfig",
+                {"marker", "BSC48"});
             if (!ConsolePipe) {
                 return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::SessionClosed,
                     "connection to Console tablet terminated");
@@ -327,12 +423,11 @@ namespace NKikimr::NBsController {
             }
         }
 
+        AllowUnknownFields = record.GetAllowUnknownFields();
+        IsDryRun = record.GetDryRun();
+
         if (record.HasClusterYaml()) {
             PendingYamlConfig.emplace(record.GetClusterYaml());
-
-            // don't need to reset them explicitly
-            // every time we get new request we just replace them
-            AllowUnknownFields = record.GetAllowUnknownFields();
 
             if (Self.YamlConfig && PendingYamlConfig == std::get<0>(*Self.YamlConfig)) {
                 PendingYamlConfig.reset(); // no cluster yaml config changed
@@ -403,12 +498,18 @@ namespace NKikimr::NBsController {
         validateConfigEv->Record.SetYAML(record.GetClusterYaml());
         validateConfigEv->Record.SetAllowUnknownFields(record.GetAllowUnknownFields());
         validateConfigEv->Record.SetBypassMetadataChecks(record.GetBypassMetadataChecks());
-        STLOG(PRI_DEBUG, BS_CONTROLLER, BSC36, "Sending TEvControllerValidateConfigRequest to console",
-            (ConsolePipe, ConsolePipe));
-        NTabletPipe::SendData(Self.SelfId(), ConsolePipe, validateConfigEv.release());
+        YDB_LOG_DEBUG("Sending TEvControllerValidateConfigRequest to console",
+            {"marker", "BSC36"},
+            {"consolePipe", ConsolePipe});
+        // the reply comes with the cookie of the request, so a late one is told from the reply to a newer request
+        ValidationRequestCookie = ExpectedValidationTimeoutCookie;
+        NTabletPipe::SendData(Self.SelfId(), ConsolePipe, validateConfigEv.release(), ExpectedValidationTimeoutCookie);
     }
 
     void TBlobStorageController::TConsoleInteraction::Handle(TEvBlobStorage::TEvControllerFetchConfigRequest::TPtr &ev) {
+        YDB_LOG_DEBUG("Received TEvControllerFetchConfigRequest",
+            {"marker", "BSC51"},
+            {"enableConfigV2", Self.EnableConfigV2});
         const auto& record = ev->Get()->Record;
         auto response = std::make_unique<TEvBlobStorage::TEvControllerFetchConfigResponse>();
         if (!Self.EnableConfigV2) {
@@ -439,13 +540,20 @@ namespace NKikimr::NBsController {
 
     void TBlobStorageController::TConsoleInteraction::HandleValidationTimeout(TAutoPtr<IEventHandle>& ev) {
         Y_ABORT_UNLESS(ValidationTimeout); // sanity check
-        ValidationTimeout = {};
 
-        if (ev->Cookie == ExpectedValidationTimeoutCookie) {
+        // the replacement going on still waits for Console to validate it
+        const bool pending = ClientId && ValidationRequestCookie == ExpectedValidationTimeoutCookie;
+        if (ev->Cookie == ExpectedValidationTimeoutCookie || (pending && ValidationTimeout <= TActivationContext::Now())) {
+            // the timer of a finished request may come late, after the deadline of the one going on
+            ValidationTimeout = {};
             IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::ValidationTimeout, "validation timeout");
-        } else if (ValidationTimeout) {
+        } else if (pending) {
+            // the timer of a finished request; the one going on now relies on it for its deadline, as no timer of
+            // its own was scheduled while this one was
             TActivationContext::Schedule(ValidationTimeout, new IEventHandle(TEvPrivate::EvValidationTimeout, 0,
                 Self.SelfId(), TActorId(), nullptr, ExpectedValidationTimeoutCookie));
+        } else {
+            ValidationTimeout = {};
         }
     }
 
@@ -468,14 +576,28 @@ namespace NKikimr::NBsController {
 
     void TBlobStorageController::TConsoleInteraction::ProcessDryRunResponse(bool success, TString errorReason) {
         if (success) {
-            CommitConfig();
+            if (IsDryRun) {
+                IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::Success);
+            } else {
+                CommitConfig();
+            }
         } else {
             IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest, std::move(errorReason));
         }
     }
 
     void TBlobStorageController::TConsoleInteraction::Handle(TEvBlobStorage::TEvControllerValidateConfigResponse::TPtr &ev) {
-        STLOG(PRI_DEBUG, BS_CONTROLLER, BSC27, "Console validate config response", (Response, ev->Get()->Record));
+        YDB_LOG_DEBUG("Console validate config response",
+            {"marker", "BSC27"},
+            {"response", ev->Get()->Record});
+        if (ev->Cookie != ExpectedValidationTimeoutCookie || !ClientId) {
+            // the request it replies to has timed out, a newer one may be going on
+            YDB_LOG_DEBUG("Late console validate config response ignored",
+                {"marker", "BSC56"},
+                {"cookie", ev->Cookie},
+                {"expectedCookie", ExpectedValidationTimeoutCookie});
+            return;
+        }
         ++ExpectedValidationTimeoutCookie; // spoil validation timeout cookie to prevent event from firing
         using TResponseProto = NKikimrBlobStorage::TEvControllerReplaceConfigResponse;
         auto& record = ev->Get()->Record;
@@ -552,6 +674,11 @@ namespace NKikimr::NBsController {
 
             PendingCommitState.emplace();
             PendingCommitState->YamlConfig = std::move(yamlConfig);
+            if (storageConfig) {
+                if (auto error = Self.ValidateStoragePoolPileOverrides(*storageConfig)) {
+                    throw TExError(*error);
+                }
+            }
             PendingCommitState->StorageConfig = std::move(storageConfig);
             PendingCommitState->ExpectedStorageYamlConfigVersion = expectedStorageYamlConfigVersion;
 
@@ -583,9 +710,13 @@ namespace NKikimr::NBsController {
     void TBlobStorageController::TConsoleInteraction::Handle(TEvBlobStorage::TEvGetBlockResult::TPtr& ev) {
         auto* msg = ev->Get();
 
-        STLOG(PRI_DEBUG, BS_CONTROLLER, BSC37, "TEvGetBlockResult received", (ConsolePipe, ConsolePipe),
-            (Working, Working), (Status, msg->Status), (BlockedGeneration, msg->BlockedGeneration),
-            (Generation, Self.Executor()->Generation()));
+        YDB_LOG_DEBUG("TEvGetBlockResult received",
+            {"marker", "BSC37"},
+            {"consolePipe", ConsolePipe},
+            {"working", Working},
+            {"status", msg->Status},
+            {"blockedGeneration", msg->BlockedGeneration},
+            {"generation", Self.Executor()->Generation()});
 
         if (!Working) {
             return;

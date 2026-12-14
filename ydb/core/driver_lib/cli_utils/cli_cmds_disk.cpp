@@ -1,6 +1,7 @@
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_tools.h>
 #include <ydb/core/blobstorage/pdisk/metadata/blobstorage_pdisk_metadata.h>
 #include <ydb/core/util/random.h>
+#include <ydb/public/lib/ydb_cli/common/colors.h>
 #include "cli.h"
 #include "cli_cmds.h"
 #include <ydb/core/protos/blobstorage_distributed_config.pb.h>
@@ -10,6 +11,41 @@
 
 namespace NKikimr {
 namespace NDriverClient {
+
+namespace {
+
+NPDisk::TMainKey MakeMetadataMainKey(const TVector<NPDisk::TKey>& keys) {
+    NPDisk::TMainKey mainKey;
+    for (const auto& key : keys) {
+        mainKey.Keys.push_back(key);
+    }
+    mainKey.Initialize();
+    return mainKey;
+}
+
+void PrintDiskOpenError(const TString& path, const TString& details) {
+    if (details.Contains("Permission denied")) {
+        Cerr << "Cannot open disk '" << path << "': permission denied." << Endl;
+        Cerr << "Try running the command with sudo." << Endl;
+        return;
+    }
+
+    if (details.Contains("No such file or directory")) {
+        Cerr << "Cannot open disk '" << path << "': no such file or directory." << Endl;
+        Cerr << "Check that <PATH> points to an existing disk device." << Endl;
+        return;
+    }
+
+    if (details.Contains("can't flock") || details.Contains("Resource temporarily unavailable")) {
+        Cerr << "Cannot lock disk '" << path << "': the disk is already in use." << Endl;
+        Cerr << "Stop YDB or any other process using this disk, then try again." << Endl;
+        return;
+    }
+
+    Cerr << "Failed to clear YDB metadata from disk '" << path << "': " << details << Endl;
+}
+
+} // anonymous namespace
 
 class TClientCommandDiskInfo : public TClientCommand {
 public:
@@ -117,6 +153,7 @@ public:
     TString Path;
     NSize::TSize DiskSize;
     NSize::TSize ChunkSize;
+    NSize::TSize PhysicalChunkSize;
     NSize::TSize SectorSize;
     ui64 Guid;
     TVector<NPDisk::TKey> MainKeyTmp;
@@ -128,6 +165,7 @@ public:
         MainKey = {};
         DiskSize = 0;
         ChunkSize = 128 << 20;
+        PhysicalChunkSize = 0;
         SectorSize = 4 << 10;
         Guid = 0;
         IsErasureEncode = false;
@@ -140,6 +178,11 @@ public:
             "kikimr needs chunks of at least 32 MiB, but was designed to work with 128 MiB chunks in mind.\n"
             "It is not recommended to format disks with more than 64000 chunks.")
             .OptionalArgument("BYTES").StoreResult(&ChunkSize);
+        config.Opts->AddLongOption("physical-chunk-size", "physical chunk size to set (supports K/M/G/T suffixes)\n"
+            "unlike --chunk-size, this is the space a chunk occupies on the device, including the per-sector\n"
+            "PDisk metadata; the user-accessible size is derived from it and is slightly smaller.\n"
+            "Mutually exclusive with --chunk-size, must be a multiple of 2 MiB and of the sector size.")
+            .OptionalArgument("BYTES").StoreResult(&PhysicalChunkSize);
         config.Opts->AddLongOption('s', "sector-size", "sector size to set (suppords K/M/G/T suffixes, default = 4k)\n"
             "you must specify here the actual sector size of the physical device!")
             .OptionalArgument("BYTES").StoreResult(&SectorSize);
@@ -178,6 +221,16 @@ public:
         if (!hasMainOption && !hasMasterOption && !hasKOption)
             ythrow yexception() << "missing main-key param";
 
+        if (config.ParseResult->Has("physical-chunk-size") &&
+                (config.ParseResult->Has("chunk-size") || config.ParseResult->Has('c'))) {
+            ythrow yexception() << "chunk-size and physical-chunk-size are mutually exclusive";
+        }
+        if (config.ParseResult->Has("physical-chunk-size") &&
+                (!PhysicalChunkSize || PhysicalChunkSize.GetValue() > Max<ui32>())) {
+            ythrow yexception() << "physical-chunk-size must be non-zero and fit in uint32, got "
+                << PhysicalChunkSize.GetValue();
+        }
+
         for (auto& key : MainKeyTmp) {
             MainKey.Keys.push_back(key);
         }
@@ -186,6 +239,9 @@ public:
     virtual int Run(TConfig&) override {
         TFormatOptions options;
         options.IsErasureEncodeUserLog = IsErasureEncode;
+        if (PhysicalChunkSize) {
+            options.PhysicalChunkSizeBytes = static_cast<ui32>(PhysicalChunkSize.GetValue());
+        }
         FormatPDisk(Path, DiskSize, SectorSize, ChunkSize, Guid, ChunkKey, LogKey, SysLogKey,
                 MainKey.Keys.back(), TextMessage, options);
         return 0;
@@ -195,7 +251,7 @@ public:
 class TClientCommandDiskObliterate : public TClientCommand {
 public:
     TClientCommandDiskObliterate()
-        : TClientCommand("obliterate", {}, "Obliterate local disk, so it will be self-formatted on startup")
+        : TClientCommand("obliterate", {}, "Clear YDB metadata from the disk, so YDB can format the disk again on startup")
     {}
 
     TString Path;
@@ -203,7 +259,42 @@ public:
     virtual void Config(TConfig& config) override {
         TClientCommand::Config(config);
         config.SetFreeArgsNum(1);
-        SetFreeArgTitle(0, "<PATH>", "Disk device path");
+        SetFreeArgTitle(0, "<PATH>", "Path to the block device");
+    }
+
+    void Prepare(TConfig& config) override {
+        config.ArgsSettings = TConfig::TArgSettings();
+        Opts.SetHelpCommandVerbosityLevel(config.HelpCommandVerbosityLevel);
+        config.Opts = &Opts;
+        Config(config);
+        SetCustomUsage(config);
+        try {
+            SaveParseResult(config);
+        } catch (const NLastGetopt::TUsageException& e) {
+            const TString message = e.what();
+            if (!message.Contains("free args")) {
+                throw;
+            }
+
+            if (config.ArgC <= 1) {
+                Cerr << "Missing required argument <PATH>." << Endl << Endl;
+            } else {
+                Cerr << "Specify exactly one disk device path." << Endl << Endl;
+            }
+
+            config.PrintHelpAndExit();
+        }
+        config.ParseResult = ParseResult.get();
+        Parse(config);
+    }
+
+    void SetCustomUsage(TConfig& config) override {
+        TStringBuilder fullName;
+        for (const auto& parent : config.ParentCommands) {
+            fullName << parent.Name << " ";
+        }
+        fullName << config.ArgV[0] << " <PATH>";
+        config.Opts->SetCustomUsage(fullName);
     }
 
     virtual void Parse(TConfig& config) override {
@@ -215,7 +306,7 @@ public:
         try {
             ObliterateDisk(Path);
         } catch (const yexception& e) {
-            Cerr << "Error, what# " << e.what() << Endl;
+            PrintDiskOpenError(Path, e.what());
             return 1;
         }
         return 0;
@@ -233,7 +324,6 @@ public:
     NPDisk::TMainKey MainKey;
     TString CommittedYamlPath;
     TString ProposedYamlPath;
-    TString PrevYamlPath;
     bool JsonOut = false;
 
     void Config(TConfig& config) override {
@@ -246,8 +336,6 @@ public:
             .Optional().RequiredArgument("PATH").StoreResult(&CommittedYamlPath);
         config.Opts->AddLongOption("proposed-yaml", "Extract ProposedStorageConfig.ConfigComposite to file")
             .Optional().RequiredArgument("PATH").StoreResult(&ProposedYamlPath);
-        config.Opts->AddLongOption("prev-yaml", "Extract CommittedStorageConfig.PrevConfig.ConfigComposite to file")
-            .Optional().RequiredArgument("PATH").StoreResult(&PrevYamlPath);
         config.Opts->AddLongOption("json", "Print metadata as JSON to stdout")
             .Optional().StoreTrue(&JsonOut);
     }
@@ -255,25 +343,34 @@ public:
     void Parse(TConfig& config) override {
         TClientCommand::Parse(config);
         Path = config.ParseResult->GetFreeArgs()[0];
-        MainKey = {};
-        for (auto& key : MainKeyTmp) {
-            MainKey.Keys.push_back(key);
-        }
-        if (MainKey.Keys.empty()) {
-            MainKey.Initialize();
-        } else {
-            MainKey.IsInitialized = true;
-        }
+        MainKey = MakeMetadataMainKey(MainKeyTmp);
     }
 
     int Run(TConfig& /*config*/) override {
-        auto rec = ReadPDiskMetadata(Path, MainKey);
-        if (rec.ByteSizeLong() == 0) {
-            Cerr << "Failed to read PDisk metadata from: " << Path << Endl;
+        const bool requestedYaml = !CommittedYamlPath.empty() || !ProposedYamlPath.empty();
+
+        std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> metadata;
+        try {
+            metadata = ReadPDiskMetadata(Path, MainKey);
+        } catch (const yexception& ex) {
+            Cerr << "Failed to read PDisk metadata from '" << Path << "': " << ex.what() << Endl;
             return EXIT_FAILURE;
         }
 
-        const bool requestedYaml = !CommittedYamlPath.empty() || !ProposedYamlPath.empty() || !PrevYamlPath.empty();
+        if (!metadata || metadata->ByteSizeLong() == 0) {
+            const char* message = metadata ? "PDisk metadata is empty: " : "No PDisk metadata found: ";
+            if (requestedYaml) {
+                Cerr << message << Path << "; requested YAML files were not written" << Endl;
+                return EXIT_FAILURE;
+            }
+            if (JsonOut) {
+                Cout << "{}" << Endl;
+            } else {
+                Cout << message << Path << Endl;
+            }
+            return EXIT_SUCCESS;
+        }
+        const auto& rec = *metadata;
 
         auto decomposeToFile = [&](const TString& outPath, const char* label, auto getComposite, bool hasComposite) -> bool {
             if (outPath.empty()) {
@@ -306,11 +403,6 @@ public:
         if (!decomposeToFile(ProposedYamlPath, "ProposedStorageConfig.ConfigComposite",
                 [&]{ return rec.GetProposedStorageConfig().GetConfigComposite(); },
                 rec.HasProposedStorageConfig() && rec.GetProposedStorageConfig().HasConfigComposite())) {
-            return EXIT_FAILURE;
-        }
-        if (!decomposeToFile(PrevYamlPath, "CommittedStorageConfig.PrevConfig.ConfigComposite",
-                [&]{ return rec.GetCommittedStorageConfig().GetPrevConfig().GetConfigComposite(); },
-                rec.HasCommittedStorageConfig() && rec.GetCommittedStorageConfig().HasPrevConfig() && rec.GetCommittedStorageConfig().GetPrevConfig().HasConfigComposite())) {
             return EXIT_FAILURE;
         }
 
@@ -352,7 +444,6 @@ public:
     TString JsonFile;
     TString CommittedYamlPath;
     TString ProposedYamlPath;
-    TString PrevYamlPath;
     TVector<NPDisk::TKey> MainKeyTmp;
     NPDisk::TMainKey MainKey;
     bool ClearProposed = false;
@@ -375,7 +466,7 @@ public:
             .Optional().StoreTrue(&ClearProposed);
         config.Opts->AddLongOption("validate-config", "Validate storage configs before writing")
             .Optional().StoreTrue(&ValidateCfg);
-        config.Opts->AddLongOption("auto-prev", "Automatically save current CommittedStorageConfig to PrevConfig when applying new committed-yaml")
+        config.Opts->AddLongOption("auto-prev", "Record the current committed configuration as the parent when applying new committed-yaml")
             .Optional().StoreTrue(&AutoPrev);
         config.Opts->AddLongOption('k', "main-key", "Encryption main-key to use for metadata operations").RequiredArgument("NUM")
             .Optional().AppendTo(&MainKeyTmp);
@@ -384,15 +475,7 @@ public:
     void Parse(TConfig& config) override {
         TClientCommand::Parse(config);
         Path = config.ParseResult->GetFreeArgs()[0];
-        MainKey = {};
-        for (auto& key : MainKeyTmp) {
-            MainKey.Keys.push_back(key);
-        }
-        if (MainKey.Keys.empty()) {
-            MainKey.Initialize();
-        } else {
-            MainKey.IsInitialized = true;
-        }
+        MainKey = MakeMetadataMainKey(MainKeyTmp);
     }
 
     int Run(TConfig& /*config*/) override {
@@ -427,6 +510,15 @@ public:
             return EXIT_FAILURE;
         }
 
+        if (rec.HasAcceptedBallot() && (ClearProposed || !ProposedYamlPath.empty() || !CommittedYamlPath.empty())) {
+            Cerr << "Cannot use --clear-proposed, --proposed-yaml or --committed-yaml with an accepted ballot" << Endl;
+            return EXIT_FAILURE;
+        }
+        if (rec.HasPromisedBallot() && !ProposedYamlPath.empty()) {
+            Cerr << "Cannot use --proposed-yaml with a promised ballot" << Endl;
+            return EXIT_FAILURE;
+        }
+
         auto applyYaml = [&](const TString& path, const char* label, auto* cfg) -> bool {
             if (path.empty()) {
                 return true;
@@ -446,19 +538,19 @@ public:
         };
 
         if (AutoPrev && !CommittedYamlPath.empty() && rec.HasCommittedStorageConfig()) {
-            auto oldCommitted = rec.GetCommittedStorageConfig();
-            *rec.MutableCommittedStorageConfig()->MutablePrevConfig() = oldCommitted;
+            auto& committed = *rec.MutableCommittedStorageConfig();
+            NStorage::SetStorageConfigParent(committed, committed);
         }
 
-        if (!applyYaml(CommittedYamlPath, "committed", rec.MutableCommittedStorageConfig())) {
-            return EXIT_FAILURE;
+        if (!CommittedYamlPath.empty()) {
+            if (!applyYaml(CommittedYamlPath, "committed", rec.MutableCommittedStorageConfig())) {
+                return EXIT_FAILURE;
+            }
         }
-        if (!applyYaml(ProposedYamlPath, "proposed", rec.MutableProposedStorageConfig())) {
-            return EXIT_FAILURE;
-        }
-
-        if (rec.HasCommittedStorageConfig() && rec.GetCommittedStorageConfig().HasPrevConfig()) {
-            rec.MutableCommittedStorageConfig()->MutablePrevConfig()->ClearPrevConfig();
+        if (!ProposedYamlPath.empty()) {
+            if (!applyYaml(ProposedYamlPath, "proposed", rec.MutableProposedStorageConfig())) {
+                return EXIT_FAILURE;
+            }
         }
 
         if (ClearProposed) {
@@ -481,8 +573,45 @@ public:
         }
 
         try {
-            WritePDiskMetadata(Path, rec, MainKey);
+            WritePDiskMetadata(Path, rec, MainKey, !CommittedYamlPath.empty());
             Cout << "OK" << Endl;
+            return EXIT_SUCCESS;
+        } catch (const yexception& ex) {
+            Cerr << ex.what() << Endl;
+            return EXIT_FAILURE;
+        }
+    }
+};
+
+class TClientCommandDiskMetadataClean : public TClientCommand {
+public:
+    TClientCommandDiskMetadataClean()
+        : TClientCommand("clean", {}, "Clean PDisk metadata")
+    {}
+
+    TString Path;
+    TVector<NPDisk::TKey> MainKeyTmp;
+    NPDisk::TMainKey MainKey;
+
+    void Config(TConfig& config) override {
+        TClientCommand::Config(config);
+        config.SetFreeArgsNum(1);
+        SetFreeArgTitle(0, "<PATH>", "PDisk device path");
+        config.Opts->AddLongOption('k', "main-key", "Encryption main-key to use while cleaning metadata")
+            .RequiredArgument("NUM").Optional().AppendTo(&MainKeyTmp);
+    }
+
+    void Parse(TConfig& config) override {
+        TClientCommand::Parse(config);
+        Path = config.ParseResult->GetFreeArgs()[0];
+        MainKey = MakeMetadataMainKey(MainKeyTmp);
+    }
+
+    int Run(TConfig& /*config*/) override {
+        try {
+            const NKikimrBlobStorage::TPDiskMetadataRecord emptyRecord;
+            WritePDiskMetadata(Path, emptyRecord, MainKey);
+            Cout << "PDisk metadata cleaned: " << Path << Endl;
             return EXIT_SUCCESS;
         } catch (const yexception& ex) {
             Cerr << ex.what() << Endl;
@@ -498,6 +627,7 @@ public:
     {
         AddCommand(std::make_unique<TClientCommandDiskMetadataRead>());
         AddCommand(std::make_unique<TClientCommandDiskMetadataWrite>());
+        AddCommand(std::make_unique<TClientCommandDiskMetadataClean>());
     }
 };
 

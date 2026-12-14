@@ -1,5 +1,6 @@
 #include <yql/essentials/providers/common/gateways_utils/gateways_utils.h>
 #include <yql/tools/yqlrun/lib/yqlrun_lib.h>
+#include <yql/tools/yqlrun/lib/yqlrun_lib_spark.h>
 #include <yql/tools/yqlrun/http/yql_server.h>
 
 #include <yql/essentials/providers/common/udf_resolve/yql_outproc_udf_resolver.h>
@@ -15,7 +16,7 @@
 #include <yql/essentials/parser/pg_wrapper/interface/parser.h>
 #include <yql/essentials/parser/pg_catalog/catalog.h>
 #include <yql/essentials/protos/pg_ext.pb.h>
-#include <yql/essentials/core/file_storage/file_storage.h>
+#include <yql/essentials/core/file_storage/impl/file_storage.h>
 #include <yql/essentials/core/file_storage/proto/file_storage.pb.h>
 #include <yql/essentials/core/services/mounts/yql_mounts.h>
 #include <yql/essentials/core/facade/yql_facade.h>
@@ -25,7 +26,7 @@
 #include <yql/essentials/core/yql_library_compiler.h>
 #include <yql/essentials/ast/yql_expr.h>
 #include <yql/essentials/sql/sql.h>
-#include <yql/essentials/sql/v1/sql.h>
+#include <yql/essentials/sql/v1/translation/sql.h>
 #include <yql/essentials/sql/v1/lexer/antlr4/lexer.h>
 #include <yql/essentials/sql/v1/lexer/antlr4_ansi/lexer.h>
 #include <yql/essentials/sql/v1/proto_parser/antlr4/proto_parser.h>
@@ -70,16 +71,16 @@ private:
     char Delim;
 };
 
-void CommonInit(const NLastGetopt::TOptsParseResult& res, const TString& udfResolverPath, bool filterSysCalls,
+void CommonInit(const NLastGetopt::TOptsParseResult& res, NCommon::TOutProcUdfResolverOptions resolverOptions,
     const TVector<TString>& udfsPaths, TFileStoragePtr fileStorage,
     IUdfResolver::TPtr& udfResolver, IFunctionRegistry::TPtr funcRegistry, TUdfIndex::TPtr& udfIndex) {
 
     if (fileStorage && res.Has("scan-udfs")) {
-        if (!udfResolverPath) {
+        if (!resolverOptions.ResolverPath) {
             ythrow yexception() << "udf-resolver path must be specified when use 'scan-udfs'";
         }
 
-        udfResolver = NCommon::CreateOutProcUdfResolver(funcRegistry.Get(), fileStorage, udfResolverPath, {}, {}, filterSysCalls, {});
+        udfResolver = NCommon::CreateOutProcUdfResolver(funcRegistry.Get(), fileStorage, std::move(resolverOptions));
 
         Cerr << TInstant::Now().ToStringLocalUpToSeconds() << " Udf scanning started for " << udfsPaths.size() << " udfs ..." << Endl;
         THoldingFileStorage storage(fileStorage);
@@ -92,8 +93,8 @@ void CommonInit(const NLastGetopt::TOptsParseResult& res, const TString& udfReso
         return;
     }
 
-    udfResolver = fileStorage && udfResolverPath
-        ? NCommon::CreateOutProcUdfResolver(funcRegistry.Get(), fileStorage, udfResolverPath, {}, {}, false, {})
+    udfResolver = fileStorage && resolverOptions.ResolverPath
+        ? NCommon::CreateOutProcUdfResolver(funcRegistry.Get(), fileStorage, std::move(resolverOptions))
         : NCommon::CreateSimpleUdfResolver(funcRegistry.Get(), fileStorage, true);
 }
 
@@ -124,11 +125,11 @@ int RunUI(int argc, const char* argv[])
     TString udfsDir;
     TString mountConfig;
     TVector<TString> filesMappingList;
-    TString udfResolverPath;
-    bool udfResolverFilterSyscalls = false;
+    NCommon::TOutProcUdfResolverOptions udfResolverOptions;
     TString gatewaysCfgFile;
     TString fsCfgFile;
     TString pgExtConfig;
+    std::shared_ptr<NSparkTool::TSparkSettings> sparkSettings;
 
     THashMap<TString, TString> clusterMapping;
     clusterMapping["plato"] = YtProviderName;
@@ -139,23 +140,26 @@ int RunUI(int argc, const char* argv[])
     opts.AddLongOption("udfs-dir", "Load all shared libraries with UDFs found in given directory").StoreResult(&udfsDir);
     opts.AddLongOption('m', "mounts", "Mount points config file.").StoreResult(&mountConfig);
     opts.AddLongOption('f', "file", "name@path").AppendTo(&filesMappingList);
-    opts.AddLongOption("udf-resolver", "Path to udf-resolver").Optional().RequiredArgument("PATH").StoreResult(&udfResolverPath);
+    opts.AddLongOption("udf-resolver", "Path to udf-resolver").Optional().RequiredArgument("PATH").StoreResult(&udfResolverOptions.ResolverPath);
     opts.AddLongOption("udf-resolver-filter-syscalls", "Filter syscalls in udf resolver")
         .Optional()
         .NoArgument()
-        .SetFlag(&udfResolverFilterSyscalls);
+        .SetFlag(&udfResolverOptions.FilterSysCalls);
     opts.AddLongOption("scan-udfs", "Scan specified udfs with external udf resolver to use static function registry").NoArgument();
     opts.AddLongOption('C', "cluster", "set cluster to service mapping").RequiredArgument("name@service").Handler(new TStoreMappingFunctor(&clusterMapping));
     opts.AddLongOption("gateways-cfg", "gateways configuration file").Optional().RequiredArgument("FILE").StoreResult(&gatewaysCfgFile);
     opts.AddLongOption("fs-cfg", "fs configuration file").Optional().RequiredArgument("FILE").StoreResult(&fsCfgFile);
     opts.AddLongOption("pg-ext", "pg extensions config file").StoreResult(&pgExtConfig);
     opts.AddLongOption("sql-flags", "SQL translator pragma flags").SplitHandler(&sqlFlags, ',');
+    InitSparkSettings(sparkSettings);
+    AddSparkOptions(opts, sparkSettings, /*withSyntax=*/false);
 
     TServerConfig config;
     config.SetAssetsPath("http/www");
     config.InitCliOptions(opts);
     NLastGetopt::TOptsParseResult res(&opts, argc, argv);
     config.ParseFromCli(res);
+    ValidateSparkSettings(sparkSettings);
 
     TUserDataTable userData;
     for (auto& s : filesMappingList) {
@@ -186,6 +190,11 @@ int RunUI(int argc, const char* argv[])
 
     NPg::GetSqlLanguageParser()->Freeze();
 
+    NSQLTranslation::TExtendedSqlFlags extendedSqlFlags;
+    for (const auto& flag : sqlFlags) {
+        extendedSqlFlags[flag] = {};
+    }
+
     THolder<TGatewaysConfig> gatewaysConfig;
     if (!gatewaysCfgFile.empty()) {
         gatewaysConfig = ParseProtoConfig<TGatewaysConfig>(gatewaysCfgFile);
@@ -193,7 +202,8 @@ int RunUI(int argc, const char* argv[])
             return -1;
         }
 
-        TGatewaySQLFlags::FromTesting(*gatewaysConfig).CollectAllTo(sqlFlags);
+        extendedSqlFlags = TGatewaySQLFlags::FromTesting(*gatewaysConfig)
+                               .ToMap(std::move(extendedSqlFlags));
     }
 
     THolder<TFileStorageConfig> fsConfig;
@@ -212,14 +222,20 @@ int RunUI(int argc, const char* argv[])
     auto funcRegistry = CreateFunctionRegistry(&NYql::NBacktrace::KikimrBackTrace, CreateBuiltinRegistry(), false, udfsPaths);
     TUdfIndex::TPtr udfIndex;
 
-    CommonInit(res, udfResolverPath, udfResolverFilterSyscalls, udfsPaths, fileStorage, udfResolver, funcRegistry, udfIndex);
+    CommonInit(res, std::move(udfResolverOptions), udfsPaths, fileStorage, udfResolver, funcRegistry, udfIndex);
 
     NSQLTranslationV1::TLexers lexers;
     lexers.Antlr4 = NSQLTranslationV1::MakeAntlr4LexerFactory();
     lexers.Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiLexerFactory();
     NSQLTranslationV1::TParsers parsers;
-    parsers.Antlr4 = NSQLTranslationV1::MakeAntlr4ParserFactory();
-    parsers.Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiParserFactory();
+    parsers.Antlr4 = NSQLTranslationV1::MakeAntlr4ParserFactory(
+        /*isAmbiguityError=*/true,
+        /*isAmbiguityDebugging=*/false,
+        /*maxParseTreeDepth=*/NSQLTranslation::SQL_MAX_PARSE_TREE_DEPTH);
+    parsers.Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiParserFactory(
+        /*isAmbiguityError=*/true,
+        /*isAmbiguityDebugging=*/false,
+        /*maxParseTreeDepth=*/NSQLTranslation::SQL_MAX_PARSE_TREE_DEPTH);
 
     NSQLTranslation::TTranslators translators(
         nullptr,
@@ -242,7 +258,12 @@ int RunUI(int argc, const char* argv[])
             return -1;
         }
 
-        moduleResolver = std::make_shared<TModuleResolver>(translators, std::move(modules), ctx.NextUniqueId, clusterMapping, sqlFlags);
+        moduleResolver = std::make_shared<TModuleResolver>(
+            translators,
+            std::move(modules),
+            ctx.NextUniqueId,
+            clusterMapping,
+            extendedSqlFlags);
     } else {
         if (!GetYqlDefaultModuleResolver(ctx, moduleResolver, clusterMapping)) {
             Cerr << "Errors loading default YQL libraries:" << Endl;
@@ -268,12 +289,17 @@ int RunUI(int argc, const char* argv[])
     NLog::YqlLogger().SetComponentLevel(NLog::EComponent::CoreEval, NLog::ELevel::DEBUG);
     NLog::YqlLogger().SetComponentLevel(NLog::EComponent::CorePeepHole, NLog::ELevel::DEBUG);
 
+    NSQLTranslation::TTranslatorsRegistry translatorsRegistry;
+    AddSparkTranslator(translatorsRegistry, sparkSettings);
+
     auto server = CreateYqlServer(config,
                 funcRegistry.Get(), udfIndex, ctx.NextUniqueId,
                 userData,
                 std::move(gatewaysConfig),
                 sqlFlags,
-                moduleResolver, udfResolver, fileStorage);
+                moduleResolver, udfResolver, fileStorage, std::move(translatorsRegistry),
+                Nothing()
+    );
     server->Start();
     server->Wait();
 

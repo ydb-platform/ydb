@@ -1,5 +1,7 @@
 PY3_LIBRARY()
 
+STYLE_PYTHON()
+
 PY_SRCS(
     custom_hooks.py
     fq_client.py
@@ -11,6 +13,7 @@ PY_SRCS(
 
 PEERDIR(
     contrib/python/requests
+    library/python/port_manager
     library/python/retry
     library/python/testing/yatest_common
     yql/essentials/providers/common/proto

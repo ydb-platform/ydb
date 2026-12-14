@@ -9,6 +9,8 @@
 
 namespace NKikimr {
 
+    struct TEvProxyQueueState;
+
     constexpr ui32 TypicalDisksInGroup = 32;
     constexpr ui32 TypicalFailDomainsInGroup = 8;
     constexpr ui32 TypicalDisksInFailDomain = 4;
@@ -23,20 +25,19 @@ namespace NKikimr {
                     TIntrusivePtr<NBackpressure::TFlowRecord> FlowRecord;
                     struct AtomicParameter : public std::atomic<bool> {
                         AtomicParameter& operator=(const AtomicParameter& other) {
-                            store(other.load());
+                            store(other.load(std::memory_order_acquire), std::memory_order_release);
                             return *this;
                         }
 
                         AtomicParameter(const AtomicParameter& other) {
-                            store(other.load());
+                            store(other.load(std::memory_order_acquire), std::memory_order_release);
                         }
 
                         AtomicParameter() {
-                            store(false);
+                            store(false, std::memory_order_release);
                         }
-                    } ExtraBlockChecksSupport, Checksumming;
+                    } ExtraBlockChecksSupport, Checksumming, IsConnected;
                     std::shared_ptr<const TCostModel> CostModel = nullptr;
-                    volatile bool IsConnected = false;
                 };
                 TQueue PutTabletLog;
                 TQueue PutAsyncBlob;
@@ -141,6 +142,13 @@ namespace NKikimr {
 
             TQueues Queues;
             std::shared_ptr<const TCostModel> CostModel;
+            TMonotonic CutoffObservedAt;
+
+            void PublishCutoff(ui32 cutoff) {
+                Queues.ForEachQueue([&](const auto& queue) {
+                    queue.FlowRecord->ProxyMinHugeBlobInBytes.store(cutoff, std::memory_order_relaxed);
+                });
+            }
 
             TString ToString() const {
                 return TStringBuilder() << "{Queues# " << Queues.ToString() << "}";
@@ -170,6 +178,7 @@ namespace NKikimr {
         TStackVec<TFailDomain, TypicalFailDomainsInGroup> FailDomains;
         TStackVec<TVDisk*, TypicalDisksInGroup> DisksByOrderNumber;
         std::shared_ptr<const TCostModel> CostModel;
+        std::atomic<bool> UsesPerPoolHugeBlobSize{false};
 
         TGroupQueues(const TBlobStorageGroupInfo::TTopology& topology)
             : FailDomains(topology.GetTotalFailDomainsNum())
@@ -186,13 +195,18 @@ namespace NKikimr {
         }
 
         void Send(const IActor& actor, const TBlobStorageGroupInfo::TTopology& topology, std::unique_ptr<IEventBase> event,
-                ui64 cookie, NWilson::TTraceId traceId, const TVDiskID vdiskId, NKikimrBlobStorage::EVDiskQueueId queueId) {
+                ui64 cookie, bool userChecksumming, NWilson::TTraceId traceId, const TVDiskID vdiskId,
+                NKikimrBlobStorage::EVDiskQueueId queueId) {
             auto& queues = FailDomains[topology.GetFailDomainOrderNumber(vdiskId)].VDisks[vdiskId.VDisk].Queues;
             TActorId queueActorId = queues.GetQueue(queueId).ActorId;
-            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_PROXY, "Send to queueActorId# " << queueActorId
-                << " " << TypeName(*event) << "# " << event->ToString() << " cookie# " << cookie);
-            TActivationContext::Send(new IEventHandle(queueActorId, actor.SelfId(), event.release(), 0, cookie, nullptr,
-                std::move(traceId)));
+            YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PROXY, "Send",
+                {"toQueueActorId", queueActorId},
+                {"typeName", TypeName(*event)},
+                {"event", event->ToString()},
+                {"cookie", cookie});
+            TActivationContext::Send(new IEventHandle(queueActorId, actor.SelfId(), event.release(),
+                userChecksumming ? IEventHandle::FlagDisablePayloadChecksums : 0,
+                cookie, nullptr, std::move(traceId)));
         }
 
         bool ChecksumExpected(const TBlobStorageGroupInfo::TTopology& topology, TVDiskID vdiskId,
@@ -244,10 +258,9 @@ namespace NKikimr {
         TGroupSessions(const TIntrusivePtr<TBlobStorageGroupInfo>& info, const TBSProxyContextPtr& bspctx,
             const TActorId& monActor, const TActorId& proxyActor, bool useActorSystemTimeInBSQueue);
         void Poison();
-        bool GoodToGo(const TBlobStorageGroupInfo::TTopology& topology, bool waitForAllVDisks);
-        void QueueConnectUpdate(ui32 orderNumber, NKikimrBlobStorage::EVDiskQueueId queueId, bool connected,
-            bool extraBlockChecksSupport, bool checksumming, std::shared_ptr<const TCostModel> costModel,
-            const TBlobStorageGroupInfo::TTopology& topology);
+        bool GoodToGo(const TBlobStorageGroupInfo& info, bool waitForAllVDisks);
+        void EnablePerPoolHugeBlobSize();
+        void QueueConnectUpdate(ui32 orderNumber, const TEvProxyQueueState& state, const TBlobStorageGroupInfo::TTopology& topology);
         ui32 GetNumUnconnectedDisks();
         ui32 GetMinHugeBlobInBytes() const;
     };
@@ -257,9 +270,11 @@ namespace NKikimr {
 
     struct TEvProxySessionsState : TEventLocal<TEvProxySessionsState, TEvBlobStorage::EvProxySessionsState> {
         TIntrusivePtr<TGroupQueues> GroupQueues;
+        bool IsDormant;
 
-        TEvProxySessionsState(const TIntrusivePtr<TGroupQueues>& groupQueues)
+        TEvProxySessionsState(const TIntrusivePtr<TGroupQueues>& groupQueues, bool isDormant = false)
             : GroupQueues(groupQueues)
+            , IsDormant(isDormant)
         {}
     };
 

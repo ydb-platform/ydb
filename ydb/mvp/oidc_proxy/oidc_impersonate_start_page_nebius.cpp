@@ -1,11 +1,17 @@
-#include <library/cpp/string_utils/base64/base64.h>
-#include <ydb/library/actors/http/http.h>
-#include <ydb/library/security/util.h>
+#include "oidc_impersonate_start_page_nebius.h"
+
+#include "oidc_session_create.h"
+#include "openid_connect.h"
+
 #include <ydb/mvp/core/mvp_log.h>
 #include <ydb/mvp/core/mvp_tokens.h>
-#include "openid_connect.h"
-#include "oidc_session_create.h"
-#include "oidc_impersonate_start_page_nebius.h"
+
+#include <ydb/library/actors/http/http.h>
+#include <ydb/library/security/util.h>
+
+#include <library/cpp/string_utils/base64/base64.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT EService::MVP
 
 namespace NMVP::NOIDC {
 
@@ -13,14 +19,16 @@ THandlerImpersonateStart::THandlerImpersonateStart(const NActors::TActorId& send
                                                    const NHttp::THttpIncomingRequestPtr& request,
                                                    const NActors::TActorId& httpProxyId,
                                                    const TOpenIdConnectSettings& settings)
-    : Sender(sender)
+    : TMvpLogContextProvider(CreateMvpLogContext(request))
+    , Sender(sender)
     , Request(request)
     , HttpProxyId(httpProxyId)
     , Settings(settings)
 {}
 
 void THandlerImpersonateStart::Bootstrap() {
-    BLOG_D("Start impersonation process");
+    YDB_LOG_DEBUG("Start impersonation process",
+        {"logPrefix", GetLogPrefix()});
 
     NHttp::TUrlParameters urlParameters(Request->URL);
     TString serviceAccountId = urlParameters["service_account_id"];
@@ -46,7 +54,8 @@ void THandlerImpersonateStart::Bootstrap() {
 }
 
 void THandlerImpersonateStart::RequestImpersonatedToken(TString& sessionToken, TString& serviceAccountId) {
-    BLOG_D("Request impersonated token");
+    YDB_LOG_DEBUG("Request impersonated token",
+        {"logPrefix", GetLogPrefix()});
     NHttp::THttpOutgoingRequestPtr httpRequest = NHttp::THttpOutgoingRequest::CreateRequestPost(Settings.GetImpersonateEndpointURL());
     httpRequest->Set<&NHttp::THttpRequest::ContentType>("application/x-www-form-urlencoded");
 
@@ -86,18 +95,24 @@ void THandlerImpersonateStart::ProcessImpersonatedToken(const NJson::TJsonValue&
     expiresIn = std::min(expiresIn, static_cast<unsigned long long>(TDuration::Days(7).Seconds())); // clean cookies no less than once a week.
     TString impersonatedCookieName = CreateNameImpersonatedCookie(Settings.ClientId);
     TString impersonatedCookieValue = Base64Encode(impersonatedToken);
-    BLOG_D("Set impersonated cookie: (" << impersonatedCookieName << ": " << NKikimr::MaskTicket(impersonatedCookieValue) << ")");
+    YDB_LOG_DEBUG("Set impersonated cookie",
+        {"logPrefix", GetLogPrefix()},
+        {"impersonatedCookieName", impersonatedCookieName},
+        {"impersonatedCookieValue", NKikimr::MaskTicket(impersonatedCookieValue)});
 
     NHttp::THeadersBuilder responseHeaders;
     responseHeaders.Set("Set-Cookie", CreateSecureCookie(impersonatedCookieName, impersonatedCookieValue, expiresIn));
     SetCORS(Request, &responseHeaders);
+    SetRequestIdHeader(responseHeaders, GetRequestId());
     ReplyAndPassAway(Request->CreateResponse("200", "OK", responseHeaders));
 }
 
 void THandlerImpersonateStart::Handle(NHttp::TEvHttpProxy::TEvHttpIncomingResponse::TPtr event) {
     if (event->Get()->Error.empty() && event->Get()->Response) {
         NHttp::THttpIncomingResponsePtr response = std::move(event->Get()->Response);
-        BLOG_D("Incoming response from authorization server: " << response->Status);
+        YDB_LOG_DEBUG("Incoming response from authorization server",
+            {"logPrefix", GetLogPrefix()},
+            {"status", response->Status});
         if (response->Status == "200") {
             NJson::TJsonValue jsonValue;
             NJson::TJsonReaderConfig jsonConfig;
@@ -112,6 +127,7 @@ void THandlerImpersonateStart::Handle(NHttp::TEvHttpProxy::TEvHttpIncomingRespon
                 responseHeaders.Set("Content-Type", headers.Get("Content-Type"));
             }
             SetCORS(Request, &responseHeaders);
+            SetRequestIdHeader(responseHeaders, GetRequestId());
             return ReplyAndPassAway(Request->CreateResponse(response->Status, response->Message, responseHeaders, response->Body));
         }
     }
@@ -128,6 +144,7 @@ void THandlerImpersonateStart::ReplyBadRequestAndPassAway(const TString& errorMe
     NHttp::THeadersBuilder responseHeaders;
     responseHeaders.Set("Content-Type", "text/plain");
     SetCORS(Request, &responseHeaders);
+    SetRequestIdHeader(responseHeaders, GetRequestId());
     ReplyAndPassAway(Request->CreateResponse("400", "Bad Request", responseHeaders, errorMessage));
 }
 
@@ -138,6 +155,11 @@ TImpersonateStartPageHandler::TImpersonateStartPageHandler(const NActors::TActor
 {}
 
 void TImpersonateStartPageHandler::Handle(NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPtr event) {
+    const auto& request = event->Get()->Request;
+    if (request->Method == "OPTIONS") {
+        Send(event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(CreateOptionsResponse(request)));
+        return;
+    }
     Register(new THandlerImpersonateStart(event->Sender, event->Get()->Request, HttpProxyId, Settings));
 }
 

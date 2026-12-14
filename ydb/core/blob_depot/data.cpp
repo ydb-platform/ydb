@@ -1,7 +1,10 @@
 #include "data.h"
+#include "coro_tx.h"
 #include "data_uncertain.h"
 #include "garbage_collection.h"
 #include "s3.h"
+
+#define YDB_LOG_THIS_FILE_COMPONENT BLOB_DEPOT
 
 namespace NKikimr::NBlobDepot {
 
@@ -20,6 +23,18 @@ namespace NKikimr::NBlobDepot {
 
     TData::~TData()
     {}
+
+    bool TData::IsTrashFullyLoaded() const {
+        return TrashLoadState == ETrashLoadState::Complete;
+    }
+
+    TData::ETrashLoadState TData::GetTrashLoadState() const {
+        return TrashLoadState;
+    }
+
+    ui64 TData::GetLoadedTrashRecords() const {
+        return LoadedTrashRecords;
+    }
 
     bool TData::TValue::Validate(const NKikimrBlobDepot::TEvCommitBlobSeq::TItem& item) {
         if (!item.HasBlobLocator()) {
@@ -74,6 +89,22 @@ namespace NKikimr::NBlobDepot {
         return true;
     }
 
+    template<typename TLocal>
+    bool TData::AccountValueChain(const TKey& key, const TValueChain& chain, ES3ReferenceAction action,
+            TLocal&& accountLocal, std::vector<TS3ObjectKey>* unreferenced) {
+        bool hasS3References = false;
+        for (const auto& link : chain) {
+            EnumerateBlobsForValueChainItem(link, Self->TabletID(), TOverloaded{
+                accountLocal,
+                [&](TS3Locator locator) {
+                    hasS3References = true;
+                    UpdateS3Reference(key, link, locator, action, unreferenced);
+                }
+            });
+        }
+        return hasS3References;
+    }
+
     template<typename T, typename... TArgs>
     bool TData::UpdateKey(TKey key, NTabletFlatExecutor::TTransactionContext& txc, void *cookie, const char *reason,
             T&& callback, TArgs&&... args) {
@@ -83,8 +114,11 @@ namespace NKikimr::NBlobDepot {
             Self->BarrierServer->GetBlobBarrierRelation(*id, &underSoft, &underHard);
         }
         if (underHard && !Data.contains(key)) {
-            STLOG(PRI_DEBUG, BLOB_DEPOT, BDT59, "UpdateKey: key under hard barrier, will not be created",
-                (Id, Self->GetLogId()), (Key, key), (Reason, reason));
+            YDB_LOG_DEBUG("UpdateKey: key under hard barrier, will not be created",
+                {"marker", "BDT59"},
+                {"id", Self->GetLogId()},
+                {"key", key},
+                {"reason", reason});
             return false; // no such key existed and will not be created as it hits the barrier
         }
 
@@ -97,11 +131,15 @@ namespace NKikimr::NBlobDepot {
             auto& [key, value] = *it;
 
             std::vector<TLogoBlobID> deleteBlobs;
-            std::vector<TS3Locator> deleteS3;
+            std::vector<TS3ObjectKey> deleteS3;
+            bool hasS3References = false;
 
+            const ui32 oldHotGeneration = value.HotWriteGeneration;
+            const ui64 oldHotSequence = value.HotWriteSequence;
             const bool uncertainWriteBefore = value.UncertainWrite;
             const bool wasUncertain = value.IsWrittenUncertainly();
             const bool wasGoingToAssimilate = value.GoingToAssimilate;
+            const ui32 valueVersionBefore = value.ValueVersion;
 
             const ui32 generation = Self->Executor()->Generation();
 
@@ -117,10 +155,8 @@ namespace NKikimr::NBlobDepot {
                         Y_ABORT_UNLESS(rc != Max<ui32>());
                     }
                 };
-                EnumerateBlobsForValueChain(value.ValueChain, Self->TabletID(), TOverloaded{
-                    [&](TLogoBlobID id, ui32, ui32) { dropRefCount(RefCountBlobs, id, deleteBlobs); },
-                    [&](TS3Locator locator) { dropRefCount(RefCountS3, locator, deleteS3); }
-                });
+                hasS3References = AccountValueChain(key, value.ValueChain, ES3ReferenceAction::Remove,
+                    [&](TLogoBlobID id, ui32, ui32) { dropRefCount(RefCountBlobs, id, deleteBlobs); }, &deleteS3);
             }
 
             EUpdateOutcome outcome = callback(value, inserted);
@@ -141,9 +177,16 @@ namespace NKikimr::NBlobDepot {
                     case EUpdateOutcome::DROP:      return "DROP";
                 }
             };
-            STLOG(PRI_DEBUG, BLOB_DEPOT, BDT60, "UpdateKey", (Id, Self->GetLogId()), (Key, key), (Reason, reason),
-                (Outcome, outcomeToString()), (UnderSoft, underSoft), (Inserted, inserted), (Value, value),
-                (UncertainWriteBefore, uncertainWriteBefore));
+            YDB_LOG_DEBUG("UpdateKey",
+                {"marker", "BDT60"},
+                {"id", Self->GetLogId()},
+                {"key", key},
+                {"reason", reason},
+                {"outcome", outcomeToString()},
+                {"underSoft", underSoft},
+                {"inserted", inserted},
+                {"value", value},
+                {"uncertainWriteBefore", uncertainWriteBefore});
 
             auto returnRefCount = [&](auto& map, auto&& key, auto& deleteQ) {
                 const auto [it, inserted] = map.try_emplace(std::move(key));
@@ -158,31 +201,28 @@ namespace NKikimr::NBlobDepot {
                 return inserted;
             };
 
-            EnumerateBlobsForValueChain(value.ValueChain, Self->TabletID(), TOverloaded{
-                [&](TLogoBlobID id, ui32, ui32) {
-                    if (returnRefCount(RefCountBlobs, id, deleteBlobs)) {
-                        auto makeValueChain = [&] {
-                            TStringStream s;
-                            s << '{';
-                            for (bool first = true; const auto& item : value.ValueChain) {
-                                s << (std::exchange(first, false) ? "" : " ") << SingleLineProto(item);
-                            }
-                            s << '}';
-                            return s.Str();
-                        };
-                        Y_VERIFY_S(!CanBeCollected(TBlobSeqId::FromLogoBlobId(id)), "BlobId# " << id
-                            << " ValueChain# " << makeValueChain());
-                        Y_VERIFY_DEBUG_S(id.Generation() == generation, "BlobId# " << id << " Generation# " << generation);
-                        Y_VERIFY_DEBUG_S(Self->Channels[id.Channel()].GetLeastExpectedBlobId(generation) <= TBlobSeqId::FromLogoBlobId(id),
-                            "LeastExpectedBlobId# " << Self->Channels[id.Channel()].GetLeastExpectedBlobId(generation)
-                            << " Id# " << id
-                            << " Generation# " << generation);
-                    }
-                },
-                [&](TS3Locator locator) {
-                    returnRefCount(RefCountS3, locator, deleteS3);
+            const auto accountLocalBlob = [&](TLogoBlobID id, ui32, ui32) {
+                if (returnRefCount(RefCountBlobs, id, deleteBlobs)) {
+                    auto makeValueChain = [&] {
+                        TStringStream s;
+                        s << '{';
+                        for (bool first = true; const auto& item : value.ValueChain) {
+                            s << (std::exchange(first, false) ? "" : " ") << SingleLineProto(item);
+                        }
+                        s << '}';
+                        return s.Str();
+                    };
+                    Y_VERIFY_S(!CanBeCollected(TBlobSeqId::FromLogoBlobId(id)), "BlobId# " << id
+                        << " ValueChain# " << makeValueChain());
+                    Y_VERIFY_DEBUG_S(id.Generation() == generation, "BlobId# " << id << " Generation# " << generation);
+                    Y_VERIFY_DEBUG_S(Self->Channels[id.Channel()].GetLeastExpectedBlobId(generation) <= TBlobSeqId::FromLogoBlobId(id),
+                        "LeastExpectedBlobId# " << Self->Channels[id.Channel()].GetLeastExpectedBlobId(generation)
+                        << " Id# " << id
+                        << " Generation# " << generation);
                 }
-            });
+            };
+            const auto s3Action = outcome != EUpdateOutcome::DROP ? ES3ReferenceAction::Add : ES3ReferenceAction::Discard;
+            hasS3References |= AccountValueChain(key, value.ValueChain, s3Action, accountLocalBlob, &deleteS3);
 
             NIceDb::TNiceDb db(txc.DB);
 
@@ -196,6 +236,7 @@ namespace NKikimr::NBlobDepot {
 
                 const size_t size = id.BlobSize();
                 InFlightTrashSize += size;
+                HotBytesPendingTrashCommit += size;
                 Self->TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_IN_FLIGHT_TRASH_SIZE] = InFlightTrashSize;
                 TotalStoredDataSize -= size;
                 Self->TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_TOTAL_STORED_DATA_SIZE] = TotalStoredDataSize;
@@ -207,17 +248,34 @@ namespace NKikimr::NBlobDepot {
                 return false; // keep this blob in deletion queue
             };
 
-            auto filterS3 = [&](TS3Locator locator) {
-                const auto it = RefCountS3.find(locator);
+            auto filterS3 = [&](const TS3ObjectKey& objectKey) {
+                const auto it = RefCountS3.find(objectKey);
                 Y_ABORT_UNLESS(it != RefCountS3.end());
-                if (it->second) {
+                if (it->second.RefCount) {
                     return true;
                 }
 
+                const auto locator = it->second.GetLocator(objectKey);
                 RefCountS3.erase(it);
                 TotalS3DataSize -= locator.Len;
+                if (!S3ReferencesLoaded) {
+                    // Recovery may still find a retried PUT or another owner of this pack.
+                    // Record the candidate in the same transaction as the mapping change.
+                    if (PendingS3RefChecks.emplace(objectKey, locator.Len).second) {
+                        db.Table<Schema::TrashS3>().Key(objectKey.first, objectKey.second).Update(
+                            NIceDb::TUpdate<Schema::TrashS3::Len>(locator.Len),
+                            NIceDb::TUpdate<Schema::TrashS3::CheckReferences>(true));
+                    }
+                    return true;
+                }
 
-                BDEV(BDEV27, "delete_S3", (BDT, Self->TabletID()), (Key, key), (Locator, locator));
+                YDB_LOG_TRACE_COMP(BLOB_DEPOT_EVENTS, "Delete_S3",
+                    {"marker", "BDEV27"},
+                    {"BDT", Self->TabletID()},
+                    {"key", key},
+                    {"locator", locator});
+                // A confirmed last release supersedes any outstanding startup check for the pack.
+                PendingS3RefChecks.erase(objectKey);
                 AddToS3Trash(locator, txc, cookie);
                 return false; // keep this blob in deletion queue
             };
@@ -239,9 +297,46 @@ namespace NKikimr::NBlobDepot {
                 UncertaintyResolver->DropBlobs(deleteBlobs);
             }
 
-            auto& counters = Self->TabletCounters->Simple();
-            counters[NKikimrBlobDepot::COUNTER_TOTAL_S3_DATA_OBJECTS] = RefCountS3.size();
-            counters[NKikimrBlobDepot::COUNTER_TOTAL_S3_DATA_SIZE] = TotalS3DataSize;
+            if (hasS3References) {
+                UpdateS3Counters();
+            }
+            const bool mappingChanged = outcome == EUpdateOutcome::DROP || value.ValueVersion != valueVersionBefore;
+            if (Self->CoolingIndex) {
+                if (mappingChanged) {
+                    Self->CoolingIndex->UpdateSourceRetry(key, outcome == EUpdateOutcome::DROP ? nullptr : &value);
+                }
+                if (inserted || mappingChanged ||
+                        oldHotGeneration != value.HotWriteGeneration || oldHotSequence != value.HotWriteSequence) {
+                    if (!inserted) {
+                        Self->CoolingIndex->RemoveHotKey(key, oldHotGeneration, oldHotSequence);
+                    }
+                    if (outcome != EUpdateOutcome::DROP) {
+                        Self->CoolingIndex->AddHotKey(key, value);
+                    }
+                }
+            }
+
+            if (outcome != EUpdateOutcome::NO_CHANGE &&
+                    Self->MoveData.IsBlobMovingInProgress() &&
+                    !Self->MoveData.ApplyingIndexUpdate) {
+                const TString binaryKey = key.MakeBinaryKey();
+                if (Self->MoveData.Key && *Self->MoveData.Key == binaryKey &&
+                        Self->MoveData.BlobLocator.HasBlobSeqId() && mappingChanged) {
+                    Self->MoveData.RecordTouched = true;
+                    if (Self->CancelInternalHotWriteWait(Self->MoveData.GetCopyBytes(), Self->SelfId())) {
+                        Self->Send(Self->SelfId(), new TEvMoveDataContinue);
+                    }
+                }
+                if (outcome != EUpdateOutcome::DROP && !Self->MoveData.NeedsAnotherPass &&
+                        (inserted || value.ValueVersion != valueVersionBefore)) {
+                    for (const auto& item : value.ValueChain) {
+                        if (item.HasBlobLocator() && Self->NeedMoveBlob(item.GetBlobLocator())) {
+                            Self->MoveData.NeedsAnotherPass = true;
+                            break;
+                        }
+                    }
+                }
+            }
 
             auto row = NIceDb::TNiceDb(txc.DB).Table<Schema::Data>().Key(key.MakeBinaryKey());
             switch (outcome) {
@@ -265,7 +360,11 @@ namespace NKikimr::NBlobDepot {
                             });
                             return locators;
                         };
-                        BDEV(BDEV28, "change_key", (BDT, Self->TabletID()), (Key, key), (Locators, makeLocators()));
+                        YDB_LOG_TRACE_COMP(BLOB_DEPOT_EVENTS, "Change_key",
+                            {"marker", "BDEV28"},
+                            {"BDT", Self->TabletID()},
+                            {"key", key},
+                            {"locators", makeLocators()});
                     }
                     row.template Update<Schema::Data::Value>(value.SerializeToString());
                     if (inserted || uncertainWriteBefore != value.UncertainWrite) {
@@ -277,7 +376,6 @@ namespace NKikimr::NBlobDepot {
                     }
                     if (wasUncertain && !value.IsWrittenUncertainly()) {
                         UncertaintyResolver->MakeKeyCertain(key);
-                        Self->S3Manager->OnKeyWritten(key, value.ValueChain);
                     }
                     if (wasGoingToAssimilate != value.GoingToAssimilate) {
                         const i64 sign = value.GoingToAssimilate - wasGoingToAssimilate;
@@ -299,9 +397,20 @@ namespace NKikimr::NBlobDepot {
         return it != Data.end() ? &it->second : nullptr;
     }
 
+    void TData::SetHotWriteOrder(TValue& value) {
+        if (Self->Config.GetS3BackendSettings().HasAsyncMode()) {
+            value.HotWriteGeneration = Self->Executor()->Generation();
+            value.HotWriteSequence = NextHotWriteSequence++;
+        }
+    }
+
     void TData::UpdateKey(const TKey& key, const NKikimrBlobDepot::TEvCommitBlobSeq::TItem& item,
             NTabletFlatExecutor::TTransactionContext& txc, void *cookie) {
-        STLOG(PRI_DEBUG, BLOB_DEPOT, BDT10, "UpdateKey", (Id, Self->GetLogId()), (Key, key), (Item, item));
+        YDB_LOG_DEBUG("UpdateKey",
+            {"marker", "BDT10"},
+            {"id", Self->GetLogId()},
+            {"key", key},
+            {"item", item});
         Y_ABORT_UNLESS(IsKeyLoaded(key));
         UpdateKey(key, txc, cookie, "UpdateKey", [&](TValue& value, bool inserted) {
             if (!inserted) { // update value items
@@ -312,13 +421,121 @@ namespace NKikimr::NBlobDepot {
                 value.GoingToAssimilate = false;
             }
 
+            value.HotWriteGeneration = 0;
+            value.HotWriteSequence = 0;
+            if (item.HasBlobLocator()) {
+                SetHotWriteOrder(value);
+            }
+
             return EUpdateOutcome::CHANGE;
         }, item);
     }
 
+    bool TData::ReplaceValueForCooling(const TKey& key, ui32 expectedVersion, const TValueChain& expectedChain,
+            TValueChain replacement, NTabletFlatExecutor::TTransactionContext& txc, void *cookie) {
+        const TValue *value = FindKey(key);
+        if (!value || value->GoingToAssimilate || value->IsWrittenUncertainly() || value->ValueVersion != expectedVersion ||
+                !IsSameValueChain(value->ValueChain, expectedChain) || CheckKeyAgainstBarrier(key)) {
+            return false;
+        }
+
+        return UpdateKey(key, txc, cookie, "ReplaceValueForCooling", [&](TValue& value, bool inserted) {
+            Y_ABORT_UNLESS(!inserted && !replacement.empty());
+            value.ValueChain = std::move(replacement);
+            ++value.ValueVersion;
+            value.HotWriteGeneration = 0;
+            value.HotWriteSequence = 0;
+            // A recent in-memory confirmation may still have a pending UncertainWrite column update.
+            NIceDb::TNiceDb(txc.DB).Table<Schema::Data>().Key(key.MakeBinaryKey()).UpdateToNull<Schema::Data::UncertainWrite>();
+            return EUpdateOutcome::CHANGE;
+        });
+    }
+
+    TData::EMoveDataReplaceResult TData::ReplaceLocatorForMoveData(const TKey& key, ui32 valueChainIndex,
+            ui32 expectedValueVersion, const NKikimrBlobDepot::TBlobLocator& oldLocator,
+            const NKikimrBlobDepot::TBlobLocator& newLocator,
+            NTabletFlatExecutor::TTransactionContext& txc, void *cookie) {
+        Y_ABORT_UNLESS(IsKeyLoaded(key));
+
+        YDB_LOG_DEBUG("ReplaceLocatorForMoveData",
+            {"marker", "BDT11"},
+            {"id", Self->GetLogId()},
+            {"key", key},
+            {"valueChainIndex", valueChainIndex},
+            {"expectedValueVersion", expectedValueVersion});
+
+        const TValue *value = FindKey(key);
+        if (!value) {
+            return EMoveDataReplaceResult::KeyMissing;
+        }
+
+        auto locatorEquals = [](const NKikimrBlobDepot::TBlobLocator& left,
+                const NKikimrBlobDepot::TBlobLocator& right) {
+            TString leftSerialized;
+            TString rightSerialized;
+            Y_ABORT_UNLESS(left.SerializeToString(&leftSerialized));
+            Y_ABORT_UNLESS(right.SerializeToString(&rightSerialized));
+            return leftSerialized == rightSerialized;
+        };
+
+        if (value->ValueVersion != expectedValueVersion ||
+                valueChainIndex >= static_cast<ui32>(value->ValueChain.size()) ||
+                !value->ValueChain[valueChainIndex].HasBlobLocator() ||
+                !locatorEquals(value->ValueChain[valueChainIndex].GetBlobLocator(), oldLocator)) {
+            return EMoveDataReplaceResult::KeyChanged;
+        }
+
+        Y_ABORT_UNLESS(RefCountBlobs.contains(Self->MoveData.BlobId));
+        bool multipleRefs = RefCountBlobs[Self->MoveData.BlobId] > 1;
+
+        Self->MoveData.ApplyingIndexUpdate = true;
+
+        const bool changed = UpdateKey(key, txc, cookie, "ReplaceLocatorForMoveData",
+            [&](TValue& mutableValue, bool inserted) {
+                Y_ABORT_UNLESS(!inserted);
+                Y_ABORT_UNLESS(mutableValue.ValueVersion == expectedValueVersion);
+                Y_ABORT_UNLESS(valueChainIndex < static_cast<ui32>(mutableValue.ValueChain.size()));
+                auto& item = mutableValue.ValueChain[valueChainIndex];
+                Y_ABORT_UNLESS(item.HasBlobLocator());
+                Y_ABORT_UNLESS(locatorEquals(item.GetBlobLocator(), oldLocator));
+                item.MutableBlobLocator()->CopyFrom(newLocator);
+                ++mutableValue.ValueVersion;
+                return EUpdateOutcome::CHANGE;
+            });
+        Y_ABORT_UNLESS(changed);
+
+        Self->MoveData.ApplyingIndexUpdate = false;
+
+        if (multipleRefs) {
+            Self->MoveData.BlobIdToNewLocator.try_emplace(Self->MoveData.BlobId, newLocator);
+        }
+
+        return EMoveDataReplaceResult::Replaced;
+    }
+
+    bool TData::IsBlobReferenced(TLogoBlobID id) const {
+        return RefCountBlobs.contains(id);
+    }
+
+    std::unordered_set<std::tuple<ui8, ui32>> TData::PrepareCheckTrash(const THashSet<ui32>& groups) {
+        std::unordered_set<std::tuple<ui8, ui32>> channelGroups;
+        for (const auto& [key, _] : RecordsPerChannelGroup) {
+            const auto groupId = std::get<1>(key);
+            if (groups.contains(groupId)) {
+                channelGroups.insert(key);
+            }
+        }
+        return channelGroups;
+    }
+
     void TData::BindToBlob(const TKey& key, TBlobSeqId blobSeqId, bool keep, bool doNotKeep, NTabletFlatExecutor::TTransactionContext& txc, void *cookie) {
-        STLOG(PRI_DEBUG, BLOB_DEPOT, BDT49, "BindToBlob", (Id, Self->GetLogId()), (Key, key), (BlobSeqId, blobSeqId),
-            (Keep, keep), (DoNotKeep, doNotKeep));
+        YDB_LOG_DEBUG("BindToBlob",
+            {"marker", "BDT49"},
+            {"id", Self->GetLogId()},
+            {"key", key},
+            {"blobSeqId", blobSeqId},
+            {"keep", keep},
+            {"doNotKeep", doNotKeep});
         Y_ABORT_UNLESS(IsKeyLoaded(key));
         UpdateKey(key, txc, cookie, "BindToBlob", [&](TValue& value, bool /*inserted*/) {
             EUpdateOutcome outcome = EUpdateOutcome::NO_CHANGE;
@@ -338,18 +555,75 @@ namespace NKikimr::NBlobDepot {
                 locator->SetFooterLen(0);
                 value.GoingToAssimilate = false;
                 ++value.ValueVersion;
+                SetHotWriteOrder(value);
                 outcome = EUpdateOutcome::CHANGE;
             }
             return outcome;
         });
     }
 
-    void TData::AddToS3Trash(TS3Locator locator, NTabletFlatExecutor::TTransactionContext& txc, void *cookie) {
-        NIceDb::TNiceDb(txc.DB).Table<Schema::TrashS3>().Key(locator.Generation, locator.KeyId)
-            .Update<Schema::TrashS3::Len>(locator.Len);
+    void TData::TrackPublishedRetriedPut(TS3Locator locator, TInstant retireAt) {
+        const bool inserted = PublishedRetriedS3Puts.emplace(locator.GetObjectKey(), retireAt).second;
+        Y_ABORT_UNLESS(inserted);
+    }
+
+    void TData::FinishS3Put(TS3Locator locator, ES3PutOutcome outcome, bool published,
+            NTabletFlatExecutor::TTransactionContext& txc, void *cookie) {
+        NIceDb::TNiceDb db(txc.DB);
+        auto stage = db.Table<Schema::CoolingS3Puts>().Key(locator.Generation, locator.KeyId);
+        // Dispatch can outlast the original staging window. Cover late attempts from this PUT.
+        const TInstant retireAt = outcome == ES3PutOutcome::MayArriveLate ? Self->S3Manager->GetPutWatchRetireAt() : TInstant();
+        if (published && retireAt) {
+            stage.Update(NIceDb::TUpdate<Schema::CoolingS3Puts::Len>(locator.Len),
+                NIceDb::TUpdate<Schema::CoolingS3Puts::RetireAt>(retireAt),
+                NIceDb::TUpdate<Schema::CoolingS3Puts::Published>(true));
+            TrackPublishedRetriedPut(locator, retireAt);
+        } else if (!retireAt) {
+            stage.Delete();
+        }
+        if (!published && outcome != ES3PutOutcome::NotStored) {
+            AddToS3Trash(locator, txc, cookie, retireAt);
+        }
+    }
+
+    void TData::DiscardAgentS3Puts(std::vector<TS3Locator> locators, ES3PutOutcome outcome) {
+        if (locators.empty()) {
+            return;
+        }
+        Self->Execute(std::make_unique<TCoroTx>(Self, TTokens{{Self->Token}},
+            [this, locators = std::move(locators), outcome](TCoroTx::TContextBase& tx) {
+                NIceDb::TNiceDb db(tx.GetTxc()->DB);
+                for (const auto& locator : locators) {
+                    if (outcome == ES3PutOutcome::NotStored) {
+                        db.Table<Schema::TrashS3>().Key(locator.Generation, locator.KeyId).Delete();
+                    } else {
+                        const TInstant retireAt = outcome == ES3PutOutcome::MayArriveLate
+                            ? Self->S3Manager->GetPutWatchRetireAt() : TInstant();
+                        AddToS3Trash(locator, *tx, &tx, retireAt);
+                    }
+                }
+                tx.FinishTx();
+                CommitTrash(&tx);
+            }));
+    }
+
+    void TData::AddToS3Trash(TS3Locator locator, NTabletFlatExecutor::TTransactionContext& txc, void *cookie,
+            TInstant retireAt) {
+        NIceDb::TNiceDb db(txc.DB);
+        auto trash = db.Table<Schema::TrashS3>().Key(locator.Generation, locator.KeyId);
+        if (auto it = PublishedRetriedS3Puts.find(locator.GetObjectKey()); it != PublishedRetriedS3Puts.end()) {
+            retireAt = it->second;
+            PublishedRetriedS3Puts.erase(it);
+        }
+        if (retireAt) {
+            Self->S3Manager->EnqueuePutWatch(locator, retireAt, txc);
+        }
+        trash.Update(NIceDb::TUpdate<Schema::TrashS3::Len>(locator.Len),
+            NIceDb::TUpdate<Schema::TrashS3::CheckReferences>(false),
+            NIceDb::TUpdate<Schema::TrashS3::UnfinishedAgentPut>(false));
         InFlightTrashSize += locator.Len;
         Self->TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_IN_FLIGHT_TRASH_SIZE] = InFlightTrashSize;
-        InFlightTrashS3.emplace(cookie, locator);
+        InFlightTrashS3.emplace(cookie, TS3TrashItem{locator, bool(retireAt)});
     }
 
     void TData::MakeKeyCertain(const TKey& key) {
@@ -391,6 +665,7 @@ namespace NKikimr::NBlobDepot {
             }
 
             void Complete(const TActorContext&) override {
+                Self->S3Manager->MaybeScheduleCooling();
                 if (Self->Data->KeysMadeCertain.empty()) {
                     Self->Data->CommitCertainKeysScheduled = false;
                 } else {
@@ -426,7 +701,11 @@ namespace NKikimr::NBlobDepot {
         const bool success = proto.ParseFromString(value);
         Y_ABORT_UNLESS(success);
 
-        STLOG(PRI_DEBUG, BLOB_DEPOT, BDT79, "AddDataOnLoad", (Id, Self->GetLogId()), (Key, key), (Value, proto));
+        YDB_LOG_DEBUG("AddDataOnLoad",
+            {"marker", "BDT79"},
+            {"id", Self->GetLogId()},
+            {"key", key},
+            {"value", proto});
 
         // we can only add key that is not loaded before; if key exists, it MUST have been loaded from the dataset
         const auto [it, inserted] = Data.try_emplace(std::move(key), std::move(proto), uncertainWrite);
@@ -437,10 +716,13 @@ namespace NKikimr::NBlobDepot {
                 AddFirstMentionedBlob(key);
             }
         };
-        EnumerateBlobsForValueChain(it->second.ValueChain, Self->TabletID(), TOverloaded{
-            [&](TLogoBlobID id, ui32, ui32) { addRefCount(RefCountBlobs, id); },
-            [&](TS3Locator locator) { addRefCount(RefCountS3, locator); }
-        });
+        if (AccountValueChain(it->first, it->second.ValueChain, ES3ReferenceAction::Add,
+                [&](TLogoBlobID id, ui32, ui32) { addRefCount(RefCountBlobs, id); })) {
+            UpdateS3Counters();
+        }
+        if (Self->CoolingIndex) {
+            Self->CoolingIndex->AddHotKey(it->first, it->second);
+        }
         if (it->second.GoingToAssimilate) {
             Self->TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_BYTES_TO_DECOMMIT] += it->first.GetBlobId().BlobSize();
         }
@@ -483,6 +765,7 @@ namespace NKikimr::NBlobDepot {
         if (const auto [it, inserted] = record.Trash.insert(id); !inserted) {
             return; // the same situation: this item has just been inserted into the set
         }
+        ++LoadedTrashRecords;
         AccountBlob(id, true);
         TotalStoredTrashSize += id.BlobSize();
         Self->TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_TOTAL_STORED_TRASH_SIZE] = TotalStoredTrashSize;
@@ -499,8 +782,12 @@ namespace NKikimr::NBlobDepot {
     bool TData::UpdateKeepState(TKey key, EKeepState keepState, NTabletFlatExecutor::TTransactionContext& txc, void *cookie) {
         Y_ABORT_UNLESS(IsKeyLoaded(key));
         return UpdateKey(std::move(key), txc, cookie, "UpdateKeepState", [&](TValue& value, bool inserted) {
-             STLOG(PRI_DEBUG, BLOB_DEPOT, BDT51, "UpdateKeepState", (Id, Self->GetLogId()), (Key, key),
-                (KeepState, keepState), (Value, value));
+             YDB_LOG_DEBUG("UpdateKeepState",
+                 {"marker", "BDT51"},
+                 {"id", Self->GetLogId()},
+                 {"key", key},
+                 {"keepState", keepState},
+                 {"value", value});
              if (inserted) {
                 return EUpdateOutcome::CHANGE;
              } else if (value.KeepState < keepState) {
@@ -513,7 +800,10 @@ namespace NKikimr::NBlobDepot {
     }
 
     void TData::DeleteKey(const TKey& key, NTabletFlatExecutor::TTransactionContext& txc, void *cookie) {
-        STLOG(PRI_DEBUG, BLOB_DEPOT, BDT14, "DeleteKey", (Id, Self->GetLogId()), (Key, key));
+        YDB_LOG_DEBUG("DeleteKey",
+            {"marker", "BDT14"},
+            {"id", Self->GetLogId()},
+            {"key", key});
         UpdateKey(key, txc, cookie, "DeleteKey", [&](TValue&, bool inserted) {
             Y_ABORT_UNLESS(!inserted);
             return EUpdateOutcome::DROP;
@@ -553,11 +843,16 @@ namespace NKikimr::NBlobDepot {
                 return s.Str();
             };
 
-            STLOG(PRI_DEBUG, BLOB_DEPOT, BDT13, "Trim", (Id, Self->GetLogId()), (AgentId, agent.Connection->NodeId),
-                (Id, ev->Cookie), (Channel, int(channelIndex)), (InvalidatedStep, invalidatedStep),
-                (GivenIdRanges, channel.GivenIdRanges),
-                (Agent.GivenIdRanges, agent.GivenIdRanges[channelIndex]),
-                (WritesInFlight, makeWritesInFlight()));
+            YDB_LOG_DEBUG("Trim",
+                {"marker", "BDT13"},
+                {"id", Self->GetLogId()},
+                {"agentId", agent.Connection->NodeId},
+                {"cookie", ev->Cookie},
+                {"channel", int(channelIndex)},
+                {"invalidatedStep", invalidatedStep},
+                {"givenIdRanges", channel.GivenIdRanges},
+                {"Agent.GivenIdRanges", agent.GivenIdRanges[channelIndex]},
+                {"writesInFlight", makeWritesInFlight()});
 
             // sanity check -- ensure that current writes in flight would be conserved when processing garbage
             for (auto it = begin; it != writesInFlight.end() && it->Channel == channelIndex; ++it) {
@@ -584,8 +879,15 @@ namespace NKikimr::NBlobDepot {
 
     bool TData::OnBarrierShift(ui64 tabletId, ui8 channel, bool hard, TGenStep previous, TGenStep current, ui32& maxItems,
             NTabletFlatExecutor::TTransactionContext& txc, void *cookie) {
-        STLOG(PRI_DEBUG, BLOB_DEPOT, BDT18, "OnBarrierShift", (Id, Self->GetLogId()), (TabletId, tabletId),
-            (Channel, int(channel)), (Hard, hard), (Previous, previous), (Current, current), (MaxItems, maxItems));
+        YDB_LOG_DEBUG("OnBarrierShift",
+            {"marker", "BDT18"},
+            {"id", Self->GetLogId()},
+            {"tabletId", tabletId},
+            {"channel", int(channel)},
+            {"hard", hard},
+            {"previous", previous},
+            {"current", current},
+            {"maxItems", maxItems});
 
         Y_ABORT_UNLESS(Loaded);
 
@@ -618,8 +920,48 @@ namespace NKikimr::NBlobDepot {
         return finished;
     }
 
+    bool TData::OnTabletDeleted(ui64 tabletId, ui32& maxItems, NTabletFlatExecutor::TTransactionContext& txc,
+            void *cookie) {
+        YDB_LOG_DEBUG("OnTabletDeleted",
+            {"marker", "BDT85"},
+            {"id", Self->GetLogId()},
+            {"tabletId", tabletId},
+            {"maxItems", maxItems});
+
+        Y_ABORT_UNLESS(Loaded);
+
+        // the whole tablet is gone, so this covers all of its channels in a single scan
+        const TData::TKey first(TLogoBlobID(tabletId, 0, 0, 0, 0, 0));
+        const TData::TKey last(TLogoBlobID(tabletId, Max<ui32>(), Max<ui32>(), TLogoBlobID::MaxChannel,
+            TLogoBlobID::MaxBlobSize, TLogoBlobID::MaxCookie, TLogoBlobID::MaxPartId, TLogoBlobID::MaxCrcMode));
+
+        bool finished = true;
+        TScanRange r{first, last, TData::EScanFlags::INCLUDE_BEGIN | TData::EScanFlags::INCLUDE_END};
+        std::vector<TKey> keysToDelete;
+        ScanRange(r, nullptr, nullptr, [&](auto& key, auto& /*value*/) {
+            // a complete deletion is a hard barrier, so Keep flags do not save anything here
+            if (maxItems) {
+                keysToDelete.push_back(key);
+                --maxItems;
+            } else {
+                finished = false;
+                return false;
+            }
+            return true;
+        });
+
+        for (const TKey& key : keysToDelete) {
+            DeleteKey(key, txc, cookie);
+        }
+
+        return finished;
+    }
+
     void TData::AddFirstMentionedBlob(TLogoBlobID id) {
-        STLOG(PRI_DEBUG, BLOB_DEPOT, BDT80, "AddFirstMentionedBlob", (Id, Self->GetLogId()), (BlobId, id));
+        YDB_LOG_DEBUG("AddFirstMentionedBlob",
+            {"marker", "BDT80"},
+            {"id", Self->GetLogId()},
+            {"blobId", id});
         auto& record = GetRecordsPerChannelGroup(id);
         const auto [_, inserted] = record.Used.insert(id);
         Y_ABORT_UNLESS(inserted);
@@ -628,15 +970,102 @@ namespace NKikimr::NBlobDepot {
         Self->TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_TOTAL_STORED_DATA_SIZE] = TotalStoredDataSize;
     }
 
-    void TData::AddFirstMentionedBlob(TS3Locator locator) {
+    void TData::UpdateS3Reference(const TKey& key, const NKikimrBlobDepot::TValueChain& link, TS3Locator locator,
+            ES3ReferenceAction action, std::vector<TS3ObjectKey>* unreferenced) {
+        const auto objectKey = locator.GetObjectKey();
+        const auto [it, inserted] = RefCountS3.try_emplace(objectKey, TS3References{.Len = locator.Len});
+        auto& object = it->second;
+        Y_ABORT_UNLESS(object.Len == locator.Len);
+        if (inserted) {
+            Y_ABORT_UNLESS(action != ES3ReferenceAction::Remove);
+            TotalS3DataSize += locator.Len;
+        }
+
+        const ui64 previousLiveBytes = object.GetLiveBytes();
+        if (action == ES3ReferenceAction::Add) {
+            ++object.RefCount;
+        } else if (action == ES3ReferenceAction::Remove) {
+            Y_ABORT_UNLESS(object.RefCount);
+            --object.RefCount;
+        }
+
+        const bool trackOwners = action != ES3ReferenceAction::Discard && Self->CoolingIndex &&
+            Self->CoolingIndex->IsRepackingEnabled();
+        const auto range = GetValueChainRange(link, object.Len);
+        if (action != ES3ReferenceAction::Discard && range && range->first != range->second &&
+                (range->first || range->second < object.Len)) {
+            const auto [begin, end] = *range;
+            if (action == ES3ReferenceAction::Add) {
+                if (!object.Partial) {
+                    object.Partial = std::make_unique<TS3PartialReferences>();
+                }
+                auto& partial = *object.Partial;
+                ++partial.RefCount;
+                if (trackOwners) {
+                    ++partial.Keys[key];
+                }
+                // Pack ranges are disjoint. Identical references share the same bytes.
+                if (!partial.Ranges[*range]++) {
+                    partial.LiveBytes += end - begin;
+                }
+            } else {
+                Y_ABORT_UNLESS(object.Partial);
+                auto& partial = *object.Partial;
+                const auto rangeIt = partial.Ranges.find(*range);
+                Y_ABORT_UNLESS(rangeIt != partial.Ranges.end());
+                if (!--rangeIt->second) {
+                    partial.Ranges.erase(rangeIt);
+                    partial.LiveBytes -= end - begin;
+                }
+                if (trackOwners) {
+                    const auto keyIt = partial.Keys.find(key);
+                    Y_ABORT_UNLESS(keyIt != partial.Keys.end());
+                    if (!--keyIt->second) {
+                        partial.Keys.erase(keyIt);
+                    }
+                }
+                if (!--partial.RefCount) {
+                    object.Partial.reset();
+                }
+            }
+        }
+
+        const ui64 liveBytes = object.GetLiveBytes();
+        TotalS3LiveBytes = TotalS3LiveBytes - previousLiveBytes + liveBytes;
+        if (trackOwners) {
+            Self->CoolingIndex->UpdateObjectOccupancy(objectKey, object.Len, liveBytes);
+        }
+        if (!object.RefCount) {
+            Y_ABORT_UNLESS(unreferenced);
+            unreferenced->push_back(objectKey);
+        }
+    }
+
+    void TData::UpdateS3Counters() {
         auto& counters = Self->TabletCounters->Simple();
         counters[NKikimrBlobDepot::COUNTER_TOTAL_S3_DATA_OBJECTS] = RefCountS3.size();
-        counters[NKikimrBlobDepot::COUNTER_TOTAL_S3_DATA_SIZE] = TotalS3DataSize += locator.Len;
+        counters[NKikimrBlobDepot::COUNTER_TOTAL_S3_DATA_SIZE] = TotalS3DataSize;
+        counters[NKikimrBlobDepot::COUNTER_S3_LIVE_RANGE_BYTES] = TotalS3LiveBytes;
+    }
+
+    bool TData::IsS3ObjectReferenced(const TS3Locator& locator) const {
+        Y_DEBUG_ABORT_UNLESS(IsLoaded());
+        return RefCountS3.contains(locator.GetObjectKey());
+    }
+
+    const std::map<TData::TKey, ui32>& TData::GetS3PartialKeys(const TS3ObjectKey& key) const {
+        const auto& object = RefCountS3.at(key);
+        Y_ABORT_UNLESS(object.Partial);
+        return object.Partial->Keys;
     }
 
     void TData::AccountBlob(TLogoBlobID id, bool add) {
         // account record
-        STLOG(PRI_DEBUG, BLOB_DEPOT, BDT81, "AccountBlob", (Id, Self->GetLogId()), (BlobId, id), (Add, add));
+        YDB_LOG_DEBUG("AccountBlob",
+            {"marker", "BDT81"},
+            {"id", Self->GetLogId()},
+            {"blobId", id},
+            {"add", add});
         const ui32 groupId = Self->Info()->GroupFor(id.Channel(), id.Generation());
         auto& groupStat = Self->Groups[groupId];
         if (add) {
@@ -667,6 +1096,7 @@ namespace NKikimr::NBlobDepot {
         Y_ABORT_UNLESS(usedIt != Used.end());
         const bool inserted = Trash.insert(Used.extract(usedIt)).inserted;
         Y_DEBUG_ABORT_UNLESS(inserted);
+        ++self->LoadedTrashRecords;
         self->TotalStoredTrashSize += id.BlobSize();
         self->Self->TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_TOTAL_STORED_TRASH_SIZE] = self->TotalStoredTrashSize;
     }
@@ -683,6 +1113,8 @@ namespace NKikimr::NBlobDepot {
 
     void TData::TRecordsPerChannelGroup::DeleteTrashRecord(TData *self, std::set<TLogoBlobID>::iterator& it) {
         self->AccountBlob(*it, false);
+        Y_ABORT_UNLESS(self->LoadedTrashRecords);
+        --self->LoadedTrashRecords;
         self->TotalStoredTrashSize -= it->BlobSize();
         self->Self->TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_TOTAL_STORED_TRASH_SIZE] = self->TotalStoredTrashSize;
         it = Trash.erase(it);
@@ -699,7 +1131,15 @@ namespace NKikimr::NBlobDepot {
     }
 
     void TData::TRecordsPerChannelGroup::CollectIfPossible(TData *self) {
-        if (!CollectGarbageRequestsInFlight && self->Loaded && Collectible(self)) {
+        if (CollectGarbageRequestsInFlight || !self->Loaded) {
+            return;
+        }
+
+        if (Trash.empty() && self->TrashLoadState == ETrashLoadState::NeedMore && self->IssueLoadTrashBatch()) {
+            return;
+        }
+
+        if (Collectible(self)) {
             self->HandleTrash(*this);
         }
     }
@@ -787,19 +1227,22 @@ namespace NKikimr::NBlobDepot {
 
         TTabletStorageInfo *info = Self->Info();
         THashMap<TLogoBlobID, ui32> refcountBlobs;
-        THashMap<TS3Locator, ui32> refcountS3;
+        THashMap<TS3ObjectKey, ui32> refcountS3;
         for (const auto& [key, value] : Data) {
             EnumerateBlobsForValueChain(value.ValueChain, info->TabletID, TOverloaded{
                 [&](TLogoBlobID id, ui32, ui32) {
                     ++refcountBlobs[id];
                 },
                 [&](TS3Locator locator) {
-                    ++refcountS3[locator];
+                    ++refcountS3[locator.GetObjectKey()];
                 }
             });
         }
         Y_ABORT_UNLESS(RefCountBlobs == refcountBlobs);
-        Y_ABORT_UNLESS(RefCountS3 == refcountS3);
+        Y_ABORT_UNLESS(RefCountS3.size() == refcountS3.size());
+        for (const auto& [key, count] : refcountS3) {
+            Y_ABORT_UNLESS(RefCountS3.at(key).RefCount == count);
+        }
 
         for (const auto& [cookie, id] : InFlightTrashBlobs) {
             const bool inserted = refcountBlobs.try_emplace(id).second;
@@ -807,8 +1250,9 @@ namespace NKikimr::NBlobDepot {
             Y_ABORT_UNLESS(AllInFlightTrashBlobs.contains(id));
         }
 
-        for (const auto& [cookie, locator] : InFlightTrashS3) {
-            const bool inserted = refcountS3.try_emplace(locator).second;
+        for (const auto& [cookie, item] : InFlightTrashS3) {
+            const auto& locator = item.Locator;
+            const bool inserted = refcountS3.try_emplace(locator.GetObjectKey()).second;
             Y_ABORT_UNLESS(inserted);
         }
 
@@ -826,11 +1270,6 @@ namespace NKikimr::NBlobDepot {
         }
         Y_ABORT_UNLESS(used.empty());
 #endif
-    }
-
-    bool TData::IsUseful(const TS3Locator& locator) const {
-        Y_DEBUG_ABORT_UNLESS(IsLoaded());
-        return RefCountS3.contains(locator);
     }
 
 } // NKikimr::NBlobDepot

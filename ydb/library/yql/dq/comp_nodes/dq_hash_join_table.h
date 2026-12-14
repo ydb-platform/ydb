@@ -1,6 +1,5 @@
 #pragma once
 #include "type_utils.h"
-#include <util/string/printf.h>
 #include <ydb/library/yql/dq/comp_nodes/hash_join_utils/block_layout_converter.h>
 #include <ydb/library/yql/dq/comp_nodes/hash_join_utils/neumann_hash_table.h>
 #include <yql/essentials/minikql/comp_nodes/mkql_rh_hash.h>
@@ -31,7 +30,7 @@ class TStdJoinTable {
     void Add(TSizedTuple tuple) {
         MKQL_ENSURE(BuiltTable.empty(), "JoinTable is built already");
         MKQL_ENSURE(std::ssize(tuple) == TupleSize,
-                    Sprintf("tuple size promise(%i) vs actual(%i) mismatch", TupleSize, std::ssize(tuple)));
+                    TStringBuilder() << "tuple size promise(" << TupleSize << ") vs actual(" << std::ssize(tuple) << ") mismatch");
         for (int idx = 0; idx < TupleSize; ++idx) {
             Tuples.push_back(tuple[idx]);
         }
@@ -87,15 +86,27 @@ class TStdJoinTable {
 class TNeumannJoinTable : public NNonCopyable::TMoveOnly {
   public:
 
-    TNeumannJoinTable(const NPackedTuple::TTupleLayout* layout)
+    TNeumannJoinTable(const NPackedTuple::TTupleLayout* layout, bool trackUsed = false)
         : Table_(layout)
+        , RowWidth_(layout->TotalRowSize)
+        , TrackUsed_(trackUsed)
     {
         MKQL_ENSURE(Empty(), "table should be empty by default");
     }
 
     void BuildWith(IBlockLayoutConverter::TPackResult data) {
         BuildData_ = std::move(data);
-        Table_.Build(BuildData_.PackedTuples.data(), BuildData_.Overflow.data(), BuildData_.NTuples);
+        MKQL_ENSURE(BuildData_.NTuples >= 0 && BuildData_.NTuples <= std::numeric_limits<int>::max(),
+                    TStringBuilder() << "NTuples (" << BuildData_.NTuples << ") exceeds int range");
+        MKQL_ENSURE(
+            BuildData_.PackedTuples.size() >= static_cast<size_t>(BuildData_.NTuples) * RowWidth_,
+            TStringBuilder() << "NTuples (" << BuildData_.NTuples << ") exceeds PackedTuples capacity ("
+                             << BuildData_.PackedTuples.size() << " bytes, row width " << RowWidth_ << ")");
+        Table_.Build(BuildData_.PackedTuples.data(), BuildData_.Overflow.data(),
+                     BuildData_.NTuples);
+        if (TrackUsed_ && BuildData_.NTuples > 0) {
+            Used_.resize(BuildData_.NTuples, 0);
+        }
     }
 
 
@@ -103,22 +114,122 @@ class TNeumannJoinTable : public NNonCopyable::TMoveOnly {
         return Table_.Empty();
     }
 
-    i64 RequiredMemoryForBuild(i64 nTuples) const {
+    const IBlockLayoutConverter::TPackResult& BuildData() const {
+        return BuildData_;
+    }
+
+    ui64 RequiredMemoryForBuild(int nTuples) const {
         return Table_.RequiredMemoryForBuild(nTuples);
     }
 
-    void Lookup(TSingleTuple row, std::invocable<TSingleTuple> auto consume) const {
-        if (Empty()){
+    void PrefetchDirectory(const ui8* packed) const {
+        if (!Empty()) {
+            Table_.PrefetchDirectory(packed);
+        }
+    }
+
+    void PrefetchBuffer(const ui8* packed) const {
+        if (!Empty()) {
+            Table_.PrefetchBuffer(packed);
+        }
+    }
+
+    void PrefetchTuple(const ui8* packed) const {
+        if (!Empty()) {
+            Table_.PrefetchTuple(packed);
+        }
+    }
+
+    // resumeIndex is where the scan of this probe continues, 0 once every match was consumed
+    bool Lookup(TSingleTuple row, size_t& resumeIndex, std::invocable<TSingleTuple> auto consume,
+                std::predicate auto isFull) {
+        if (Empty()) {
+            resumeIndex = 0;
+            return true;
+        }
+        bool full = false;
+        Table_.Apply(row.PackedData, row.OverflowBegin, resumeIndex, [&](const ui8* packed) {
+            consume(TSingleTuple{packed, BuildData_.Overflow.data()});
+            full = isFull();
+            return !full;
+        });
+        if (full) {
+            return false;
+        }
+        resumeIndex = 0;
+        return true;
+    }
+
+    // Stops on the first accepted match. Semi/only joins only need existence, so
+    // walking the rest of a duplicate chain is wasted work.
+    bool LookupAny(TSingleTuple row, std::predicate<TSingleTuple> auto accept) {
+        if (Empty()) {
+            return false;
+        }
+        bool found = false;
+        Table_.Apply(row.PackedData, row.OverflowBegin, [&](const ui8* packed) {
+            found = accept(TSingleTuple{packed, BuildData_.Overflow.data()});
+            return !found;
+        });
+        return found;
+    }
+
+    bool ForEachFrom(size_t& resumeIndex, std::invocable<TSingleTuple> auto consume,
+                     std::predicate auto isFull) const {
+        const size_t nTuples = static_cast<size_t>(BuildData_.NTuples);
+        for (; resumeIndex < nTuples; ++resumeIndex) {
+            consume(TSingleTuple{
+                BuildData_.PackedTuples.data() + resumeIndex * RowWidth_,
+                BuildData_.Overflow.data()
+            });
+            if (isFull()) {
+                ++resumeIndex;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Call only after the pair is accepted, including join filters. Marking inside Lookup would
+    // treat filter-rejected matches as used and drop them from unmatched Left/LeftOnly output.
+    void MarkUsed(TSingleTuple tuple) {
+        if (!TrackUsed_) {
             return;
         }
-        Table_.Apply(row.PackedData, row.OverflowBegin, [consume, this](const ui8* tuplePackedData) {
-            consume(TSingleTuple{tuplePackedData, BuildData_.Overflow.data()});
-        });
+        const size_t index = Table_.IndexOfPackedRow(tuple.PackedData);
+        MKQL_ENSURE(index < Used_.size(), "used-tracking index out of bounds");
+        Used_[index] = 1;
+    }
+
+    // Scans tuples whose used flag equals `used`, starting at `resumeIndex`. Stops as soon as isFull
+    // reports the output is full, so a large table is drained across several calls. Returns true when
+    // the whole table has been scanned, otherwise leaves resumeIndex pointing at the next tuple.
+    bool ForEachWhereUsed(bool used, size_t& resumeIndex, std::invocable<TSingleTuple> auto consume,
+                          std::predicate auto isFull) const {
+        MKQL_ENSURE(TrackUsed_, "ForEachWhereUsed called but not tracking used tuples");
+        const size_t nTuples = static_cast<size_t>(BuildData_.NTuples);
+        for (; resumeIndex < nTuples; ++resumeIndex) {
+            if (bool(Used_[resumeIndex]) != used) {
+                continue;
+            }
+            consume(TSingleTuple{
+                Table_.PackedRow(resumeIndex),
+                BuildData_.Overflow.data()
+            });
+            if (isFull()) {
+                ++resumeIndex;
+                return false;
+            }
+        }
+        return true;
     }
 
   private:
     IBlockLayoutConverter::TPackResult BuildData_;
     NKikimr::NMiniKQL::NPackedTuple::TNeumannHashTable<false, false> Table_;
+    size_t RowWidth_ = 0;
+    bool TrackUsed_ = false;
+    TMKQLVector<ui8> Used_;
 };
 
 } // namespace NKikimr::NMiniKQL::NJoinTable

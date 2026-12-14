@@ -3,28 +3,32 @@
 #include <optional>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullds_heap_it.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT BS_VDISK_SCRUB
+
 namespace NKikimr {
 
     void TScrubCoroImpl::ScrubHugeBlobs() {
         TLevelIndexSnapshot::TBackwardIterator iter(Snap->HullCtx, &Snap->LogoBlobsSnap);
-        THeapIterator<TKeyLogoBlob, TMemRecLogoBlob, false> heapIt(&iter);
+
         if (State->HasBlobId()) {
             const TLogoBlobID& id = LogoBlobIDFromLogoBlobID(State->GetBlobId());
-            STLOGX(GetActorContext(), PRI_INFO, BS_VDISK_SCRUB, VDS19, VDISKP(LogPrefix, "resuming huge blob scrubbing"),
-                (Id, id));
-            heapIt.Seek(id);
-            if (heapIt.Valid() && heapIt.GetCurKey() == id) {
-                heapIt.Prev(); // skip already processed blob
+            YDB_LOG_INFO_CTX(GetActorContext(), VDISKP(LogPrefix, "resuming huge blob scrubbing"),
+                {"marker", "VDS19"},
+                {"id", id});
+            iter.Seek(id);
+            if (iter.Valid() && iter.GetCurKey() == id) {
+                iter.Prev(); // skip already processed blob
             }
         } else {
-            STLOGX(GetActorContext(), PRI_INFO, BS_VDISK_SCRUB, VDS20, VDISKP(LogPrefix, "starting huge blob scrubbing"));
-            heapIt.SeekToLast();
+            YDB_LOG_INFO_CTX(GetActorContext(), VDISKP(LogPrefix, "starting huge blob scrubbing"),
+                {"marker", "VDS20"});
+            iter.SeekToLast();
         }
 
-        auto readHugeBlob = [&](const TDiskPart& location) {
+        auto readHugeBlob = [&](const TDiskPart& location, TLogoBlobID blobId) {
             ++MonGroup.HugeBlobsRead();
             MonGroup.HugeBlobBytesRead() += location.Size;
-            return Read(location);
+            return Read(location, blobId);
         };
 
         auto essence = GetBarriersEssence();
@@ -32,7 +36,7 @@ namespace NKikimr {
 
         const TInstant startTime = TActorCoroImpl::Now();
         bool timeout = false;
-        heapIt.Walk(std::nullopt, &merger, [&](TKeyLogoBlob key, auto *merger) -> bool {
+        iter.Walk(std::nullopt, &merger, [&](TKeyLogoBlob key, auto *merger) -> bool {
             const auto status = essence->Keep(key, merger->GetMemRec(), {}, Snap->HullCtx->AllowKeepFlags,
                 true /*allowGarbageCollection*/);
             const TLogoBlobID& id = key.LogoBlobID();

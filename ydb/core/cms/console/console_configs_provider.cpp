@@ -10,6 +10,11 @@
 #include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/yaml_config/yaml_config.h>
 
+#include <util/stream/str.h>
+#include <util/ysaveload.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CMS_CONFIGS
+
 namespace NKikimr::NConsole {
 
 namespace {
@@ -37,8 +42,8 @@ public:
 
     void Die(const TActorContext &ctx) override
     {
-        LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TTabletConfigSender(" << Subscription->Id << ") Die");
+        YDB_LOG_TRACE_CTX(ctx, "TTabletConfigSender Die",
+            {"subscriptionId", Subscription->Id});
 
         if (Pipe)
             NTabletPipe::CloseClient(ctx, Pipe);
@@ -74,16 +79,16 @@ public:
         Subscription->CurrentConfigId.Serialize(*request->Record.MutableConfigId());
         request->Record.MutableConfig()->CopyFrom(Subscription->CurrentConfig);
 
-        LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TTabletConfigSender(" << Subscription->Id << ") send TEvConfigNotificationRequest: "
-                    << request->Record.ShortDebugString());
+        YDB_LOG_TRACE_CTX(ctx, "TTabletConfigSender Send",
+            {"subscriptionId", Subscription->Id},
+            {"ev", request->Record.ShortDebugString()});
 
         NTabletPipe::SendData(ctx, Pipe, request.Release(), Subscription->Cookie);
     }
 
     void Bootstrap(const TActorContext &ctx) {
-        LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TTabletConfigSender(" << Subscription->Id << ") Bootstrap");
+        YDB_LOG_DEBUG_CTX(ctx, "TTabletConfigSender Bootstrap",
+            {"subscriptionId", Subscription->Id});
         Become(&TThis::StateWork);
 
         SendNotifyRequest(ctx);
@@ -103,24 +108,24 @@ public:
 
     void Handle(TEvents::TEvPoisonPill::TPtr &/*ev*/, const TActorContext &ctx)
     {
-        LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TTabletConfigSender(" << Subscription->Id << ") die to poison pill");
+        YDB_LOG_DEBUG_CTX(ctx, "TTabletConfigSender die to poison pill",
+            {"subscriptionId", Subscription->Id});
         ctx.Send(OwnerId, new TConfigsProvider::TEvPrivate::TEvSenderDied(Subscription));
         Die(ctx);
     }
 
     void Handle(TConfigsProvider::TEvPrivate::TEvNotificationTimeout::TPtr &/*ev*/, const TActorContext &ctx)
     {
-        LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TTabletConfigSender(" << Subscription->Id << ") die to timeout");
+        YDB_LOG_DEBUG_CTX(ctx, "TTabletConfigSender die to timeout",
+            {"subscriptionId", Subscription->Id});
         ctx.Send(OwnerId, new TConfigsProvider::TEvPrivate::TEvNotificationTimeout(Subscription));
         Die(ctx);
     }
 
     void Handle(TEvTabletPipe::TEvClientConnected::TPtr& ev, const TActorContext& ctx) {
-        LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TTabletConfigSender(" << Subscription->Id << ") connection "
-                    << ((ev->Get()->Status == NKikimrProto::OK) ? "established" : "failed"));
+        YDB_LOG_DEBUG_CTX(ctx, "TTabletConfigSender connection status",
+            {"subscriptionId", Subscription->Id},
+            {"status", ((ev->Get()->Status == NKikimrProto::OK) ? "established" : "failed")});
 
         if (ev->Get()->Status != NKikimrProto::OK) {
             OnPipeDestroyed(ctx);
@@ -128,8 +133,8 @@ public:
     }
 
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& /*ev*/, const TActorContext& ctx) {
-        LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TTabletConfigSender(" << Subscription->Id << ") TEvTabletPipe::TEvClientDestroyed");
+        YDB_LOG_DEBUG_CTX(ctx, "TTabletConfigSender TEvTabletPipe::TEvClientDestroyed",
+            {"subscriptionId", Subscription->Id});
 
         OnPipeDestroyed(ctx);
     }
@@ -176,8 +181,8 @@ public:
 
     void Die(const TActorContext &ctx) override
     {
-        LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TServiceConfigSender(" << Subscription->Id << ") Die");
+        YDB_LOG_TRACE_CTX(ctx, "TServiceConfigSender Die",
+            {"subscriptionId", Subscription->Id});
 
         auto nodeId = Subscription->Subscriber.ServiceId.NodeId();
         ctx.Send(TActivationContext::InterconnectProxy(nodeId),
@@ -192,9 +197,9 @@ public:
         Subscription->CurrentConfigId.Serialize(*request->Record.MutableConfigId());
         request->Record.MutableConfig()->CopyFrom(Subscription->CurrentConfig);
 
-        LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TServiceConfigSender(" << Subscription->Id << ") send TEvConfigNotificationRequest: "
-                    << request->Record.ShortDebugString());
+        YDB_LOG_TRACE_CTX(ctx, "TServiceConfigSender Send",
+            {"subscriptionId", Subscription->Id},
+            {"ev", request->Record.ShortDebugString()});
 
         ctx.Send(Subscription->Subscriber.ServiceId, request.Release(),
                  IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession,
@@ -204,8 +209,8 @@ public:
     }
 
     void Bootstrap(const TActorContext &ctx) {
-        LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TServiceConfigSender(" << Subscription->Id << ") Bootstrap");
+        YDB_LOG_DEBUG_CTX(ctx, "TServiceConfigSender Bootstrap",
+            {"subscriptionId", Subscription->Id});
         Become(&TThis::StateWork);
 
         SendNotifyRequest(ctx);
@@ -225,9 +230,8 @@ public:
 
     void Handle(TEvents::TEvPoisonPill::TPtr &/*ev*/, const TActorContext &ctx)
     {
-        LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TServiceConfigSender(" << Subscription->Id
-                    << ") die to poison pill");
+        YDB_LOG_DEBUG_CTX(ctx, "TServiceConfigSender die to poison pill",
+            {"subscriptionId", Subscription->Id});
         ctx.Send(OwnerId, new TConfigsProvider::TEvPrivate::TEvSenderDied(Subscription));
         Die(ctx);
     }
@@ -237,10 +241,9 @@ public:
         RetryInterval += RetryInterval;
         RetryInterval = Min(RetryInterval, TDuration::Minutes(1));
 
-        LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TServiceConfigSender(" << Subscription->Id
-                    << ") undelivered notification (retry in "
-                    << RetryInterval.Seconds() << " seconds)");
+        YDB_LOG_DEBUG_CTX(ctx, "TServiceConfigSender undelivered notification",
+            {"subscriptionId", Subscription->Id},
+            {"retryInterval", RetryInterval.Seconds()});
 
         if (!ScheduledRetry) {
             ctx.Schedule(RetryInterval, new TEvents::TEvWakeup);
@@ -253,10 +256,9 @@ public:
         RetryInterval += RetryInterval;
         RetryInterval = Min(RetryInterval, TDuration::Minutes(1));
 
-        LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TServiceConfigSender(" << Subscription->Id
-                    << ") disconnected (retry in "
-                    << RetryInterval.Seconds() << " seconds)");
+        YDB_LOG_DEBUG_CTX(ctx, "TServiceConfigSender disconnected",
+            {"subscriptionId", Subscription->Id},
+            {"retryInterval", RetryInterval.Seconds()});
 
         if (!ScheduledRetry) {
             ctx.Schedule(RetryInterval, new TEvents::TEvWakeup);
@@ -266,8 +268,8 @@ public:
 
     void Handle(TConfigsProvider::TEvPrivate::TEvNotificationTimeout::TPtr &/*ev*/, const TActorContext &ctx)
     {
-        LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TServiceConfigSender(" << Subscription->Id << ") die to timeout");
+        YDB_LOG_DEBUG_CTX(ctx, "TServiceConfigSender die to timeout",
+            {"subscriptionId", Subscription->Id});
         ctx.Send(OwnerId, new TConfigsProvider::TEvPrivate::TEvNotificationTimeout(Subscription));
         Die(ctx);
     }
@@ -308,8 +310,8 @@ public:
     }
 
     void Bootstrap(const TActorContext &ctx) {
-        LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TSubscriptionClientSender(" << Subscription->Subscriber.ToString() << ") send TEvConfigSubscriptionResponse");
+        YDB_LOG_TRACE_CTX(ctx, "TSubscriptionClientSender send TEvConfigSubscriptionResponse",
+            {"subscriber", Subscription->Subscriber});
 
         Send(Subscription->Subscriber, new TEvConsole::TEvConfigSubscriptionResponse(Subscription->Generation, Ydb::StatusIds::SUCCESS),
              IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession);
@@ -336,17 +338,15 @@ public:
 
     void Handle(TEvents::TEvPoisonPill::TPtr &/*ev*/, const TActorContext &ctx)
     {
-        LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TSubscriptionClientSender(" << Subscription->Subscriber.ToString() << ") received poison pill, "
-                                                 << "will die.");
+        YDB_LOG_DEBUG_CTX(ctx, "TSubscriptionClientSender received poison pill, will die",
+            {"subscriber", Subscription->Subscriber});
         Die(ctx);
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr &/*ev*/, const TActorContext &ctx)
     {
-        LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TSubscriptionClientSender(" << Subscription->Subscriber.ToString() << ") received undelivered notification, "
-                                            << "will disconnect.");
+        YDB_LOG_DEBUG_CTX(ctx, "TSubscriptionClientSender received undelivered notification, will disconnect",
+            {"subscriber", Subscription->Subscriber});
 
         Send(OwnerId, new TConfigsProvider::TEvPrivate::TEvWorkerDisconnected(Subscription));
         Die(ctx);
@@ -354,16 +354,15 @@ public:
 
     void Handle(TEvents::TEvWakeup::TPtr &/*ev*/, const TActorContext &ctx)
     {
-        LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TSubscriptionClientSender(" << Subscription->Subscriber.ToString() << ") received wake up");
+        YDB_LOG_DEBUG_CTX(ctx, "TSubscriptionClientSender received wake up",
+            {"subscriber", Subscription->Subscriber});
         Send(OwnerId, new TConfigsProvider::TEvPrivate::TEvWorkerCoolDown(Subscription));
     }
 
     void Handle(TEvInterconnect::TEvNodeDisconnected::TPtr &/*ev*/, const TActorContext &ctx)
     {
-        LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TSubscriptionClientSender(" << Subscription->Subscriber.ToString() << ") received node disconnected notification, "
-                                                 << "will disconnect.");
+        YDB_LOG_DEBUG_CTX(ctx, "TSubscriptionClientSender received node disconnected notification, will disconnect",
+            {"subscriber", Subscription->Subscriber});
 
         Send(OwnerId, new TConfigsProvider::TEvPrivate::TEvWorkerDisconnected(Subscription));
         Die(ctx);
@@ -374,9 +373,9 @@ public:
         TAutoPtr<NConsole::TEvConsole::TEvConfigSubscriptionNotification> notification = ev->Release();
         notification.Get()->Record.SetOrder(NextOrder++);
 
-        LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TSubscriptionClientSender(" << Subscription->Subscriber.ToString() << ") send TEvConfigSubscriptionNotificationRequest: "
-                                                 << notification.Get()->Record.ShortDebugString());
+        YDB_LOG_TRACE_CTX(ctx, "TSubscriptionClientSender send",
+            {"subscriber", Subscription->Subscriber},
+            {"ev", notification.Get()->Record.ShortDebugString()});
 
         const float mbytes = notification.Get()->GetCachedByteSize() / 1'000'000.f;
         Schedule(TDuration::MilliSeconds(100) * mbytes, new TEvents::TEvWakeup());
@@ -395,7 +394,7 @@ protected:
 
 void TConfigsProvider::Bootstrap(const TActorContext &ctx)
 {
-    LOG_DEBUG(ctx, NKikimrServices::CMS_CONFIGS, "TConfigsProvider::Bootstrap");
+    YDB_LOG_DEBUG_CTX(ctx, "TConfigsProvider::Bootstrap");
 
     NActors::TMon *mon = AppData()->Mon;
     if (mon) {
@@ -418,21 +417,47 @@ void TConfigsProvider::Die(const TActorContext &ctx)
 
 void TConfigsProvider::ClearState()
 {
+    ClearNodeConfigCache();
+    NodeConfigCacheRegistry.Reset();
+    NodeConfigCacheValidatorStates.clear();
     ConfigIndex.Clear();
     SubscriptionIndex.Clear();
+}
+
+void TConfigsProvider::ClearNodeConfigCache()
+{
+    NodeConfigCache.Clear();
+    *Counters.NodeConfigCacheBytes = 0;
+    *Counters.NodeConfigCacheEntries = 0;
+}
+
+TConfigsProvider::TValidatorStates TConfigsProvider::GetValidatorStates(const TValidatorsRegistry::TPtr& registry)
+{
+    TValidatorStates states;
+    if (registry) {
+        for (const auto& [_, validator] : registry->GetValidators()) {
+            states.emplace_back(validator, validator->GetState());
+        }
+    }
+    return states;
 }
 
 void TConfigsProvider::ApplyConfigModifications(const TConfigModifications &modifications,
                                                 const TActorContext &ctx)
 {
-    LOG_TRACE(ctx, NKikimrServices::CMS_CONFIGS, "TConfigsProvider: applying config midifications");
+    YDB_LOG_TRACE_CTX(ctx, "TConfigsProvider: applying config midifications");
+
+    if (!modifications.IsEmpty()) {
+        ClearNodeConfigCache();
+    }
 
     TSubscriptionSet subscriptions;
     TInMemorySubscriptionSet inMemorySubscriptions;
 
     for (auto &[id, _] : modifications.RemovedItems) {
         auto item = ConfigIndex.GetItem(id);
-        LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS, "TConfigsProvider: remove " << item->ToString());
+        YDB_LOG_TRACE_CTX(ctx, "TConfigsProvider: remove",
+            {"item", item->ToString()});
         ConfigIndex.RemoveItem(id);
         SubscriptionIndex.CollectAffectedSubscriptions(item->UsageScope, item->Kind, subscriptions);
         InMemoryIndex.CollectAffectedSubscriptions(item->UsageScope, item->Kind, inMemorySubscriptions);
@@ -440,10 +465,12 @@ void TConfigsProvider::ApplyConfigModifications(const TConfigModifications &modi
     for (auto &pr : modifications.ModifiedItems) {
         auto item = ConfigIndex.GetItem(pr.first);
 
-        LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS, "TConfigsProvider: remove modified " << item->ToString());
+        YDB_LOG_TRACE_CTX(ctx, "TConfigsProvider: remove modified",
+            {"item", item->ToString()});
         ConfigIndex.RemoveItem(pr.first);
 
-        LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS, "TConfigsProvider: add modified " << pr.second->ToString());
+        YDB_LOG_TRACE_CTX(ctx, "TConfigsProvider: add modified",
+            {"item", pr.second->ToString()});
         ConfigIndex.AddItem(pr.second);
 
         SubscriptionIndex.CollectAffectedSubscriptions(item->UsageScope, item->Kind, subscriptions);
@@ -454,7 +481,8 @@ void TConfigsProvider::ApplyConfigModifications(const TConfigModifications &modi
         }
     }
     for (auto item : modifications.AddedItems) {
-        LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS, "TConfigsProvider: add new " << item->ToString());
+        YDB_LOG_TRACE_CTX(ctx, "TConfigsProvider: add new",
+            {"item", item->ToString()});
         ConfigIndex.AddItem(item);
         SubscriptionIndex.CollectAffectedSubscriptions(item->UsageScope, item->Kind, subscriptions);
         InMemoryIndex.CollectAffectedSubscriptions(item->UsageScope, item->Kind, inMemorySubscriptions);
@@ -467,14 +495,14 @@ void TConfigsProvider::ApplyConfigModifications(const TConfigModifications &modi
 void TConfigsProvider::ApplySubscriptionModifications(const TSubscriptionModifications &modifications,
                                                       const TActorContext &ctx)
 {
-    LOG_TRACE(ctx, NKikimrServices::CMS_CONFIGS, "TConfigsProvider: applying subscription midifications");
+    YDB_LOG_TRACE_CTX(ctx, "TConfigsProvider: applying subscription midifications");
 
     TSubscriptionSet subscriptions;
 
     for (auto &id : modifications.RemovedSubscriptions) {
         auto subscription = SubscriptionIndex.GetSubscription(id);
-        LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TConfigsProvider: remove subscription " << subscription->ToString());
+        YDB_LOG_TRACE_CTX(ctx, "TConfigsProvider: remove subscription",
+            {"subscription", subscription->ToString()});
         if (subscription->Worker) {
             ctx.Send(subscription->Worker, new TEvents::TEvPoisonPill);
             subscription->Worker = TActorId();
@@ -482,25 +510,23 @@ void TConfigsProvider::ApplySubscriptionModifications(const TSubscriptionModific
         SubscriptionIndex.RemoveSubscription(id);
     }
     for (auto &subscription : modifications.AddedSubscriptions) {
-        LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TConfigsProvider: add subscription " << subscription->ToString());
+        YDB_LOG_TRACE_CTX(ctx, "TConfigsProvider: add subscription",
+            {"subscription", subscription->ToString()});
         SubscriptionIndex.AddSubscription(subscription);
         subscriptions.insert(subscription);
     }
     for (auto &pr : modifications.ModifiedLastProvided) {
-        LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TConfigsProvider: update last provided config for subscription"
-                    << " id=" << pr.first
-                    << " lastprovidedconfig=" << pr.second.ToString());
+        YDB_LOG_TRACE_CTX(ctx, "TConfigsProvider: update last provided config for subscription",
+            {"subscriptionId", pr.first},
+            {"lastProvidedConfig", pr.second});
         auto subscription = SubscriptionIndex.GetSubscription(pr.first);
         subscription->LastProvidedConfig = pr.second;
         subscriptions.insert(subscription);
     }
     for (auto &pr : modifications.ModifiedCookies) {
-        LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TConfigsProvider: update cookie for subscription"
-                    << " id=" << pr.first
-                    << " cookie=" << pr.second);
+        YDB_LOG_TRACE_CTX(ctx, "TConfigsProvider: update cookie for subscription",
+            {"subscriptionId", pr.first},
+            {"cookie", pr.second});
         auto subscription = SubscriptionIndex.GetSubscription(pr.first);
         subscription->Cookie = pr.second;
         if (subscription->Worker) {
@@ -570,9 +596,8 @@ void TConfigsProvider::RemoveSubscription(const TActorId& subscriber) {
 void TConfigsProvider::CheckSubscription(TSubscription::TPtr subscription,
                                          const TActorContext &ctx)
 {
-    LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                "TConfigsProvider: check if update is required for subscription"
-                << " id=" << subscription->Id);
+    YDB_LOG_TRACE_CTX(ctx, "TConfigsProvider: check if update is required for subscription",
+        {"subscriptionId", subscription->Id});
 
     auto config = ConfigIndex.BuildConfig(subscription->NodeId, subscription->Host,
                                           subscription->Tenant, subscription->NodeType,
@@ -588,34 +613,30 @@ void TConfigsProvider::CheckSubscription(TSubscription::TPtr subscription,
     }
 
     if (subscription->LastProvidedConfig == configId) {
-        LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TConfigsProvider: no changes found for subscription"
-                    << " id=" << subscription->Id);
+        YDB_LOG_TRACE_CTX(ctx, "TConfigsProvider: no changes found for subscription",
+            {"subscriptionId", subscription->Id});
         return;
     }
 
     if (configId != subscription->CurrentConfigId) {
         if (subscription->Worker) {
-            LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                        "TConfigsProvider: killing outdated worker for subscription"
-                        << " id=" << subscription->Id);
+            YDB_LOG_TRACE_CTX(ctx, "TConfigsProvider: killing outdated worker for subscription",
+                {"subscriptionId", subscription->Id});
             ctx.Send(subscription->Worker, new TEvents::TEvPoisonPill);
             return;
         }
 
-        LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TConfigsProvider: new config found for subscription"
-                    << " id=" << subscription->Id
-                    << " configid=" << configId.ToString());
+        YDB_LOG_TRACE_CTX(ctx, "TConfigsProvider: new config found for subscription",
+            {"subscriptionId", subscription->Id},
+            {"configId", configId});
 
         subscription->CurrentConfigId = std::move(configId);
         subscription->CurrentConfig.Clear();
         config->ComputeConfig(subscription->CurrentConfig);
     }
 
-    LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                "TConfigsProvider: create new worker to update config for subscription"
-                << " id=" << subscription->Id);
+    YDB_LOG_TRACE_CTX(ctx, "TConfigsProvider: create new worker to update config for subscription",
+        {"subscriptionId", subscription->Id});
 
     IActor *worker;
     if (subscription->Subscriber.ServiceId)
@@ -628,9 +649,9 @@ void TConfigsProvider::CheckSubscription(TSubscription::TPtr subscription,
 bool TConfigsProvider::CheckSubscription(TInMemorySubscription::TPtr subscription,
                                          const TActorContext &ctx)
 {
-    LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                "TConfigsProvider: check if update is required for volatile subscription"
-                    << " " << subscription->Subscriber.ToString() << ":" << subscription->Generation);
+    YDB_LOG_TRACE_CTX(ctx, "TConfigsProvider: check if update is required for volatile subscription",
+        {"subscriber", subscription->Subscriber},
+        {"generation", subscription->Generation});
 
     auto config = ConfigIndex.BuildConfig(subscription->NodeId, subscription->Host,
                                           subscription->Tenant, subscription->NodeType,
@@ -704,16 +725,16 @@ bool TConfigsProvider::CheckSubscription(TInMemorySubscription::TPtr subscriptio
     }
 
     if (affectedKinds.empty() && !yamlChanged && subscription->FirstUpdateSent) {
-        LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TConfigsProvider: no changes found for subscription"
-                        << " " << subscription->Subscriber.ToString() << ":" << subscription->Generation);
+        YDB_LOG_TRACE_CTX(ctx, "TConfigsProvider: no changes found for subscription",
+            {"subscriber", subscription->Subscriber},
+            {"generation", subscription->Generation});
         return false;
     }
 
-    LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                "TConfigsProvider: new config found for subscription"
-                    << " " << subscription->Subscriber.ToString() << ":" << subscription->Generation
-                    << " version=" << version.ShortDebugString());
+    YDB_LOG_TRACE_CTX(ctx, "TConfigsProvider: new config found for subscription",
+        {"subscriber", subscription->Subscriber},
+        {"generation", subscription->Generation},
+        {"version", version.ShortDebugString()});
 
     subscription->LastProvided.Swap(&version);
 
@@ -745,8 +766,7 @@ bool TConfigsProvider::CheckSubscription(TInMemorySubscription::TPtr subscriptio
     subscription->VolatileYamlConfigHashes = VolatileYamlConfigHashes;
 
     if (auto it = DatabaseYamlConfigs.find(subscription->Tenant); it != DatabaseYamlConfigs.end()) {
-        // FIXME: handle version change correctly, instead of always sending on first update
-        if (!subscription->DatabaseYamlConfigVersion || *subscription->DatabaseYamlConfigVersion != it->second.Version || !subscription->FirstUpdateSent) {
+        if (!subscription->DatabaseYamlConfigVersion || *subscription->DatabaseYamlConfigVersion != it->second.Version) {
             subscription->DatabaseYamlConfigVersion = it->second.Version;
             request->Record.SetDatabaseYamlConfig(it->second.Config);
         } else {
@@ -829,9 +849,9 @@ void TConfigsProvider::Handle(TEvConsole::TEvConfigSubscriptionRequest::TPtr &ev
     auto existing = InMemoryIndex.GetSubscription(subscriber);
     if (existing) {
         if (existing->Generation >= rec.GetGeneration()) {
-            LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                        "TConfigsProvider received stale subscription request "
-                        << subscriber.ToString() << ":" << rec.GetGeneration());
+            YDB_LOG_DEBUG_CTX(ctx, "TConfigsProvider received stale subscription request",
+                {"subscriber", subscriber},
+                {"generation", rec.GetGeneration()});
             return;
         }
 
@@ -867,9 +887,9 @@ void TConfigsProvider::Handle(TEvConsole::TEvConfigSubscriptionRequest::TPtr &ev
 
     InMemoryIndex.AddSubscription(subscription);
 
-    LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                "TConfigsProvider registered new subscription "
-                << subscriber.ToString() << ":" << rec.GetGeneration());
+    YDB_LOG_DEBUG_CTX(ctx, "TConfigsProvider registered new subscription",
+        {"subscriber", subscriber},
+        {"generation", rec.GetGeneration()});
 
     subscription->Worker = RegisterWithSameMailbox(new TSubscriptionClientSender(subscription, SelfId()));
 
@@ -884,9 +904,9 @@ void TConfigsProvider::Handle(TEvConsole::TEvConfigSubscriptionCanceled::TPtr &e
 
     auto subscription = InMemoryIndex.GetSubscription(subscriber);
     if (!subscription || subscription->Generation > rec.GetGeneration()) {
-        LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TConfigsProvider received stale subscription canceled request "
-                    << subscriber.ToString() << ":" << rec.GetGeneration());
+        YDB_LOG_DEBUG_CTX(ctx, "TConfigsProvider received stale subscription canceled request",
+            {"subscriber", subscriber},
+            {"generation", rec.GetGeneration()});
         return;
     }
 
@@ -906,8 +926,9 @@ void TConfigsProvider::Handle(TEvPrivate::TEvWorkerDisconnected::TPtr &ev, const
 
         Send(subscription->Subscriber, new TEvConsole::TEvConfigSubscriptionCanceled(subscription->Generation));
 
-        LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS, "TConfigsProvider removed subscription "
-                    << subscription->Subscriber<< ":" << subscription->Generation << " (subscription worker died)");
+        YDB_LOG_DEBUG_CTX(ctx, "TConfigsProvider removed subscription (subscription worker died)",
+            {"subscriber", subscription->Subscriber},
+            {"generation", subscription->Generation});
     }
 
     ProcessScheduledUpdates(ctx);
@@ -953,8 +974,8 @@ void TConfigsProvider::Handle(TEvConsole::TEvCheckConfigUpdatesRequest::TPtr &ev
         }
     }
 
-    LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                "Send TEvCheckConfigUpdatesResponse: " << response->Record.ShortDebugString());
+    YDB_LOG_TRACE_CTX(ctx, "Send",
+        {"ev", response->Record.ShortDebugString()});
 
     ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
 }
@@ -1046,8 +1067,8 @@ void TConfigsProvider::Handle(TEvConsole::TEvGetConfigItemsRequest::TPtr &ev, co
     for (auto &item : items)
         item->Serialize(*response->Record.AddConfigItems());
 
-    LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                "Send TEvGetConfigItemsResponse: " << response->Record.ShortDebugString());
+    YDB_LOG_TRACE_CTX(ctx, "Send",
+        {"ev", response->Record.ShortDebugString()});
 
     ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
 }
@@ -1058,16 +1079,14 @@ void TConfigsProvider::Handle(TEvConsole::TEvConfigNotificationResponse::TPtr &e
     auto subscription = SubscriptionIndex.GetSubscription(rec.GetSubscriptionId());
     // Subscription was removed
     if (!subscription) {
-        LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "Config notification response for missing subscription id="
-                    << rec.GetSubscriptionId());
+        YDB_LOG_DEBUG_CTX(ctx, "Config notification response for missing subscription",
+            {"subscriptionId", rec.GetSubscriptionId()});
         return;
     }
     // Service was restarted.
     if (ev->Cookie != subscription->Cookie) {
-        LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "Config notification response cookie mismatch for"
-                    << " subscription id=" << rec.GetSubscriptionId());
+        YDB_LOG_DEBUG_CTX(ctx, "Config notification response cookie mismatch for subscription",
+            {"subscriptionId", rec.GetSubscriptionId()});
         Y_ABORT_UNLESS(subscription->Subscriber.ServiceId);
         return;
     }
@@ -1094,8 +1113,8 @@ void TConfigsProvider::Handle(TEvConsole::TEvGetConfigSubscriptionRequest::TPtr 
         resp->Record.MutableSubscription()->SetId(id);
     }
 
-    LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                "Send TEvGetConfigSubscriptionResponse: " << resp->Record.ShortDebugString());
+    YDB_LOG_TRACE_CTX(ctx, "Send",
+        {"ev", resp->Record.ShortDebugString()});
 
     ctx.Send(ev->Sender, resp.Release(), 0, ev->Cookie);
 }
@@ -1117,8 +1136,8 @@ void TConfigsProvider::Handle(TEvConsole::TEvGetNodeConfigItemsRequest::TPtr &ev
     for (auto &item : items)
         item->Serialize(*response->Record.AddConfigItems());
 
-    LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                "Send TEvGetNodeConfigItemsResponse: " << response->Record.ShortDebugString());
+    YDB_LOG_TRACE_CTX(ctx, "Send",
+        {"ev", response->Record.ShortDebugString()});
 
     ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
 }
@@ -1127,18 +1146,53 @@ void TConfigsProvider::Handle(TEvConsole::TEvGetNodeConfigRequest::TPtr &ev, con
 {
     auto &rec = ev->Get()->Record;
 
-    auto response = MakeHolder<TEvConsole::TEvGetNodeConfigResponse>();
-    response->Record.MutableStatus()->SetCode(Ydb::StatusIds::SUCCESS);
-
     THashSet<ui32> kinds;
     for (auto &kind : rec.GetItemKinds())
         kinds.insert(kind);
 
     auto config = ConfigIndex.GetNodeConfig(rec.GetNode(), kinds);
+    const bool serveYaml = rec.HasServeYaml() && rec.GetServeYaml() &&
+        rec.HasYamlApiVersion() && rec.GetYamlApiVersion() == 1;
+    const bool hasDatabaseYaml = serveYaml && DatabaseYamlConfigs.contains(rec.GetNode().GetTenant());
+    TString key;
+    TStringOutput keyStream(key);
+    Save(&keyStream, serveYaml);
+    Save(&keyStream, hasDatabaseYaml);
+    if (hasDatabaseYaml) {
+        Save(&keyStream, rec.GetNode().GetTenant());
+    }
+    // Preserve kind boundaries and merge order, including the response's version order.
+    for (const auto& [kind, items] : config->ConfigItems) {
+        Save(&keyStream, kind);
+        Save(&keyStream, items.size());
+        for (const auto& item : items) {
+            Save(&keyStream, item->Id);
+            Save(&keyStream, item->Generation);
+        }
+    }
+
+    auto registry = Config.EnableValidationOnNodeConfigRequest ? TValidatorsRegistry::Instance() : nullptr;
+    auto validatorStates = GetValidatorStates(registry);
+    if (registry != NodeConfigCacheRegistry || validatorStates != NodeConfigCacheValidatorStates) {
+        ClearNodeConfigCache();
+        NodeConfigCacheRegistry = registry;
+        NodeConfigCacheValidatorStates = std::move(validatorStates);
+    }
+
+    if (auto it = NodeConfigCache.Find(key); it != NodeConfigCache.End()) {
+        ++*Counters.NodeConfigCacheHits;
+        YDB_LOG_TRACE_CTX(ctx, "Send cached node config");
+        ctx.Send(new IEventHandle(TEvConsole::EvGetNodeConfigResponse, 0,
+            ev->Sender, ctx.SelfID, it->Data, ev->Cookie));
+        return;
+    }
+    ++*Counters.NodeConfigCacheMisses;
+
+    auto response = MakeHolder<TEvConsole::TEvGetNodeConfigResponse>();
+    response->Record.MutableStatus()->SetCode(Ydb::StatusIds::SUCCESS);
     config->ComputeConfig(*response->Record.MutableConfig(), true);
 
-    if (Config.EnableValidationOnNodeConfigRequest) {
-        auto registry = TValidatorsRegistry::Instance();
+    if (registry) {
         TVector<Ydb::Issue::IssueMessage> issues;
         if (!registry->CheckConfig({}, response->Record.GetConfig(), issues)) {
             response->Record.ClearConfig();
@@ -1154,10 +1208,10 @@ void TConfigsProvider::Handle(TEvConsole::TEvGetNodeConfigRequest::TPtr &ev, con
         }
     }
 
-    LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                "Send TEvGetNodeConfigResponse: " << response->Record.ShortDebugString());
+    YDB_LOG_TRACE_CTX(ctx, "Send",
+        {"ev", response->Record.ShortDebugString()});
 
-    if (rec.HasServeYaml() && rec.GetServeYaml() && rec.HasYamlApiVersion() && rec.GetYamlApiVersion() == 1) {
+    if (serveYaml) {
         response->Record.SetMainYamlConfig(MainYamlConfig);
 
         for (auto &[id, config] : VolatileYamlConfigs) {
@@ -1171,7 +1225,26 @@ void TConfigsProvider::Handle(TEvConsole::TEvGetNodeConfigRequest::TPtr &ev, con
         }
     }
 
-    ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
+    const size_t keySize = key.capacity() + sizeof(TCachedNodeConfig);
+    const bool validatorsUnchanged = !registry ||
+        (registry == TValidatorsRegistry::Instance() && GetValidatorStates(registry) == NodeConfigCacheValidatorStates);
+    if (validatorsUnchanged && keySize < MAX_NODE_CONFIG_CACHE_BYTES &&
+        response->CalculateSerializedSize() <= MAX_NODE_CONFIG_CACHE_BYTES - keySize) {
+        TAllocChunkSerializer serializer;
+        Y_ABORT_UNLESS(response->SerializeToArcadiaStream(&serializer));
+        auto data = serializer.Release(response->CreateSerializationInfo(false));
+        const size_t entrySize = keySize + data->GetSize();
+        if (NodeConfigCache.Size() >= MAX_NODE_CONFIG_CACHE_ENTRIES) {
+            NodeConfigCache.Erase(NodeConfigCache.FindOldest());
+        }
+        NodeConfigCache.Insert(std::move(key), TCachedNodeConfig{data, entrySize});
+        *Counters.NodeConfigCacheBytes = NodeConfigCache.TotalSize();
+        *Counters.NodeConfigCacheEntries = NodeConfigCache.Size();
+        ctx.Send(new IEventHandle(TEvConsole::EvGetNodeConfigResponse, 0,
+            ev->Sender, ctx.SelfID, std::move(data), ev->Cookie));
+    } else {
+        ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
+    }
 }
 
 void TConfigsProvider::Handle(TEvConsole::TEvListConfigSubscriptionsRequest::TPtr &ev, const TActorContext &ctx)
@@ -1191,8 +1264,8 @@ void TConfigsProvider::Handle(TEvConsole::TEvListConfigSubscriptionsRequest::TPt
             pr.second->Serialize(*response->Record.AddSubscriptions());
     }
 
-    LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                "Send TEvListConfigSubscriptionsResponse: " << response->Record.ShortDebugString());
+    YDB_LOG_TRACE_CTX(ctx, "Send",
+        {"ev", response->Record.ShortDebugString()});
 
     ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
 }
@@ -1201,22 +1274,19 @@ void TConfigsProvider::Handle(TEvPrivate::TEvNotificationTimeout::TPtr &ev, cons
 {
     auto subscription = ev->Get()->Subscription;
 
-    LOG_ERROR_S(ctx, NKikimrServices::CMS_CONFIGS,
-                "Couldn't deliver config notification for subscription "
-                << subscription->ToString() );
+    YDB_LOG_ERROR_CTX(ctx, "Couldn't deliver config notification for subscription",
+        {"subscription", subscription->ToString()});
 
     // Subscription was removed
     if (!SubscriptionIndex.GetSubscription(subscription->Id)) {
-        LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "Config notification timeout for missing subscription id="
-                    << subscription->Id);
+        YDB_LOG_DEBUG_CTX(ctx, "Config notification timeout for missing subscription",
+            {"subscriptionId", subscription->Id});
         return;
     }
     // Worker has changed.
     if (ev->Sender != subscription->Worker) {
-        LOG_ERROR_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "Config notification timeout from unexpected worker for"
-                    << " subscription id=" << subscription->Id);
+        YDB_LOG_ERROR_CTX(ctx, "Config notification timeout from unexpected worker for subscription",
+            {"subscriptionId", subscription->Id});
         return;
     }
     subscription->Worker = TActorId();
@@ -1228,16 +1298,14 @@ void TConfigsProvider::Handle(TEvPrivate::TEvSenderDied::TPtr &ev, const TActorC
     auto subscription = ev->Get()->Subscription;
     // Subscription was removed
     if (!SubscriptionIndex.GetSubscription(subscription->Id)) {
-        LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "Config sender died for missing subscription id="
-                    << subscription->Id);
+        YDB_LOG_DEBUG_CTX(ctx, "Config sender died for missing subscription",
+            {"subscriptionId", subscription->Id});
         return;
     }
     // Worker has changed.
     if (ev->Sender != subscription->Worker) {
-        LOG_ERROR_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "Unexpected config sender died for"
-                    << " subscription id=" << subscription->Id);
+        YDB_LOG_ERROR_CTX(ctx, "Unexpected config sender died for subscription",
+            {"subscriptionId", subscription->Id});
         return;
     }
     subscription->Worker = TActorId();
@@ -1247,12 +1315,14 @@ void TConfigsProvider::Handle(TEvPrivate::TEvSenderDied::TPtr &ev, const TActorC
 void TConfigsProvider::Handle(TEvPrivate::TEvSetConfig::TPtr &ev, const TActorContext &ctx)
 {
     Y_UNUSED(ctx);
+    ClearNodeConfigCache();
     Config = std::move(ev->Get()->Config);
 }
 
 void TConfigsProvider::Handle(TEvPrivate::TEvSetConfigs::TPtr &ev, const TActorContext &ctx)
 {
     Y_UNUSED(ctx);
+    ClearNodeConfigCache();
     Y_ABORT_UNLESS(ConfigIndex.IsEmpty());
     for (auto &pr : ev->Get()->ConfigItems)
         ConfigIndex.AddItem(pr.second);
@@ -1272,8 +1342,8 @@ void TConfigsProvider::Handle(TEvPrivate::TEvUpdateConfigs::TPtr &ev, const TAct
 {
     auto &event = ev->Get()->Event;
     if (event) {
-        LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TConfigsProvider send: " << ev->ToString());
+        YDB_LOG_TRACE_CTX(ctx, "Send",
+            {"ev", ev->ToString()});
         ctx.Send(event.Release());
     }
 
@@ -1284,8 +1354,8 @@ void TConfigsProvider::Handle(TEvPrivate::TEvUpdateSubscriptions::TPtr &ev, cons
 {
     auto &event = ev->Get()->Event;
     if (event) {
-        LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TConfigsProvider send: " << ev->ToString());
+        YDB_LOG_TRACE_CTX(ctx, "Send",
+            {"ev", ev->ToString()});
         ctx.Send(event.Release());
     }
 
@@ -1293,6 +1363,7 @@ void TConfigsProvider::Handle(TEvPrivate::TEvUpdateSubscriptions::TPtr &ev, cons
 }
 
 void TConfigsProvider::Handle(TEvPrivate::TEvUpdateYamlConfig::TPtr &ev, const TActorContext &ctx) {
+    ClearNodeConfigCache();
     DatabaseYamlConfigs = ev->Get()->DatabaseYamlConfigs;
     if (!ev->Get()->ChangedDatabase) {
         MainYamlConfig = ev->Get()->MainYamlConfig;

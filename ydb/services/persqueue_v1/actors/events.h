@@ -5,6 +5,7 @@
 #include <ydb/core/base/events.h>
 #include <ydb/core/grpc_services/rpc_calls_topic.h>
 #include <ydb/core/protos/pqconfig.pb.h>
+#include <ydb/core/persqueue/public/cluster_tracker/cluster_tracker.h>
 #include <ydb/core/persqueue/public/key.h>
 #include <ydb/core/persqueue/public/counters/percentile_counter.h>
 #include <ydb/core/tx/scheme_board/events.h>
@@ -15,25 +16,16 @@
 #include <ydb/services/lib/actors/type_definitions.h>
 
 #include <util/generic/guid.h>
+#include <util/generic/hash.h>
+#include <util/generic/maybe.h>
 
 namespace NKikimr::NGRpcProxy::V1 {
 
 using namespace Ydb;
 
-// unused?
-// struct TCommitCookie {
-//     ui64 AssignId;
-//     ui64 Cookie;
-// };
-
 struct TLocalResponseBase {
     Ydb::StatusIds::StatusCode Status;
     NYql::TIssues Issues;
-};
-
-
-struct TAlterTopicResponse : public TLocalResponseBase {
-    NKikimrSchemeOp::TModifyScheme ModifyScheme;
 };
 
 struct TEvPQProxy {
@@ -90,7 +82,10 @@ struct TEvPQProxy {
         EvReadingFinished,
         EvAlterTopicResponse,
         EvParentCommitedToFinish,
-        EvEnd
+        EvUpdateReadMetrics,
+        EvReadWindowExhausted,
+        EvDieIfAccountDisabled,
+        EvEnd,
     };
 
 
@@ -124,34 +119,6 @@ struct TEvPQProxy {
         { }
 
         const ui64 Cookie;
-    };
-
-    struct TEvScheduleUpdateClusters : public NActors::TEventLocal<TEvScheduleUpdateClusters, EvScheduleUpdateClusters> {
-        TEvScheduleUpdateClusters()
-        { }
-    };
-
-
-    struct TEvUpdateClusters : public NActors::TEventLocal<TEvUpdateClusters, EvUpdateClusters> {
-        TEvUpdateClusters(const TString& localCluster, bool enabled, const TVector<TString>& clusters)
-            : LocalCluster(localCluster)
-            , Enabled(enabled)
-            , Clusters(clusters)
-        { }
-
-        const TString LocalCluster;
-        const bool Enabled;
-        const TVector<TString> Clusters;
-    };
-
-    struct TEvQueryCompiled : public NActors::TEventLocal<TEvQueryCompiled, EvQueryCompiled> {
-        TEvQueryCompiled(const TString& selectQ, const TString& updateQ, const TString& deleteQ)
-            : SelectQ(selectQ)
-            , UpdateQ(updateQ)
-            , DeleteQ(deleteQ)
-        { }
-
-        const TString SelectQ, UpdateQ, DeleteQ;
     };
 
     struct TEvWriteInit : public NActors::TEventLocal<TEvWriteInit, EvWriteInit> {
@@ -375,17 +342,19 @@ struct TEvPQProxy {
     };
 
     struct TEvStartRead : public NActors::TEventLocal<TEvStartRead, EvStartRead> {
-        TEvStartRead(ui64 id, ui64 readOffset, const TMaybe<ui64>& commitOffset, bool verifyReadOffset)
+        TEvStartRead(ui64 id, ui64 readOffset, const TMaybe<ui64>& commitOffset, bool verifyReadOffset, const TMaybe<ui64>& maxOffset)
             : AssignId(id)
             , ReadOffset(readOffset)
             , CommitOffset(commitOffset)
             , VerifyReadOffset(verifyReadOffset)
+            , MaxOffset(maxOffset)
         { }
 
         const ui64 AssignId;
         ui64 ReadOffset;
         TMaybe<ui64> CommitOffset;
         bool VerifyReadOffset;
+        TMaybe<ui64> MaxOffset;
     };
 
     struct TEvReleased : public NActors::TEventLocal<TEvReleased, EvReleased> {
@@ -406,6 +375,7 @@ struct TEvPQProxy {
         const ui64 AssignId;
     };
 
+    struct TEvUpdateReadMetrics : public NActors::TEventLocal<TEvUpdateReadMetrics, EvUpdateReadMetrics> {};
 
     struct TEvCommitDone : public NActors::TEventLocal<TEvCommitDone, EvCommitDone> {
         explicit TEvCommitDone(const ui64 assignId, const ui64 startCookie, const ui64 lastCookie, const ui64 offset, const ui64 endOffset, const bool readingFinishedSent)
@@ -447,17 +417,19 @@ struct TEvPQProxy {
 
     struct TEvLockPartition : public NActors::TEventLocal<TEvLockPartition, EvLockPartition> {
         explicit TEvLockPartition(const ui64 readOffset, const TMaybe<ui64>& commitOffset, bool verifyReadOffset,
-                                   bool startReading)
+                                   bool startReading, const TMaybe<ui64>& maxOffset)
             : ReadOffset(readOffset)
             , CommitOffset(commitOffset)
             , VerifyReadOffset(verifyReadOffset)
             , StartReading(startReading)
+            , MaxOffset(maxOffset)
         { }
 
         ui64 ReadOffset;
         TMaybe<ui64> CommitOffset;
         bool VerifyReadOffset;
         bool StartReading;
+        TMaybe<ui64> MaxOffset;
     };
 
 
@@ -477,23 +449,39 @@ struct TEvPQProxy {
 
 
     struct TEvDieCommand : public NActors::TEventLocal<TEvDieCommand, EvDieCommand> {
-        TEvDieCommand(const TString& reason, const PersQueue::ErrorCode::ErrorCode errorCode)
+        TEvDieCommand(const TString& reason, const PersQueue::ErrorCode::ErrorCode errorCode,
+                NPQ::NClusterTracker::TClustersList::TConstPtr clustersList = {})
             : Reason(reason)
+            , ErrorCode(errorCode)
+            , ClustersList(std::move(clustersList))
+        { }
+
+        TString Reason;
+        PersQueue::ErrorCode::ErrorCode ErrorCode;
+        NPQ::NClusterTracker::TClustersList::TConstPtr ClustersList;
+    };
+
+    struct TEvDieIfAccountDisabled : public NActors::TEventLocal<TEvDieIfAccountDisabled, EvDieIfAccountDisabled> {
+        TEvDieIfAccountDisabled(const TString& account, const TString& reason, const PersQueue::ErrorCode::ErrorCode errorCode)
+            : Account(account)
+            , Reason(reason)
             , ErrorCode(errorCode)
         { }
 
+        TString Account;
         TString Reason;
         PersQueue::ErrorCode::ErrorCode ErrorCode;
     };
 
     struct TEvPartitionStatus : public NActors::TEventLocal<TEvPartitionStatus, EvPartitionStatus> {
         TEvPartitionStatus(const TPartitionId& partition,
-                           const ui64 offset, const ui64 endOffset, const ui64 writeTimestampEstimateMs, ui64 nodeId, ui64 generation,
+                           const ui64 offset, TMaybe<ui64> retainedStartOffset, const ui64 endOffset, const ui64 writeTimestampEstimateMs, ui64 nodeId, ui64 generation,
                            const TExplicitType<bool> clientHasAnyCommits,
                            const TExplicitType<ui64> readOffset,
                            const TExplicitType<bool> init = true)
             : Partition(partition)
             , Offset(offset)
+            , RetainedStartOffset(std::move(retainedStartOffset))
             , EndOffset(endOffset)
             , ClientHasAnyCommits(clientHasAnyCommits)
             , WriteTimestampEstimateMs(writeTimestampEstimateMs)
@@ -505,6 +493,7 @@ struct TEvPQProxy {
 
         TPartitionId Partition;
         ui64 Offset;
+        TMaybe<ui64> RetainedStartOffset;
         ui64 EndOffset;
         bool ClientHasAnyCommits;
         ui64 WriteTimestampEstimateMs;
@@ -652,9 +641,10 @@ struct TEvPQProxy {
     };
 
     struct TEvReadingFinished : public TEventLocal<TEvReadingFinished, EvReadingFinished> {
-        TEvReadingFinished(const TString& topic, ui32 partitionId, bool first, std::vector<ui32>&& adjacentPartitionIds, std::vector<ui32> childPartitionIds, ui64 endOffset)
+        TEvReadingFinished(const TString& topic, ui32 partitionId, ui64 assignId, bool first, std::vector<ui32>&& adjacentPartitionIds, std::vector<ui32> childPartitionIds, ui64 endOffset)
             : Topic(topic)
             , PartitionId(partitionId)
+            , AssignId(assignId)
             , FirstMessage(first)
             , AdjacentPartitionIds(std::move(adjacentPartitionIds))
             , ChildPartitionIds(std::move(childPartitionIds))
@@ -663,6 +653,7 @@ struct TEvPQProxy {
 
         TString Topic;
         ui32 PartitionId;
+        ui64 AssignId;
         bool FirstMessage;
 
         std::vector<ui32> AdjacentPartitionIds;
@@ -671,9 +662,21 @@ struct TEvPQProxy {
         ui64 EndOffset;
     };
 
-    struct TEvAlterTopicResponse : public TEventLocal<TEvAlterTopicResponse, EvAlterTopicResponse>
-                                 , public TLocalResponseBase {
-        TAlterTopicResponse Response;
+    // Reading stopped because the client's max_offset was reached. Unlike
+    // TEvReadingFinished this does NOT mean the partition is closed by
+    // auto-partitioning: the partition is still alive and writable. The read
+    // balancer must not be notified; the partition stays locked to the session
+    // until the session is closed.
+    struct TEvReadWindowExhausted : public TEventLocal<TEvReadWindowExhausted, EvReadWindowExhausted> {
+        TEvReadWindowExhausted(const TString& topic, ui32 partitionId, ui64 assignId)
+            : Topic(topic)
+            , PartitionId(partitionId)
+            , AssignId(assignId)
+        {}
+
+        TString Topic;
+        ui32 PartitionId;
+        ui64 AssignId;
     };
 };
 
@@ -691,34 +694,5 @@ struct TLocalRequestBase {
     TString Token;
 
 };
-
-struct TGetPartitionsLocationRequest : public TLocalRequestBase {
-    TGetPartitionsLocationRequest() = default;
-    TGetPartitionsLocationRequest(const TString& topic, const TString& database, const TString& token, const TVector<ui32>& partitionIds)
-        : TLocalRequestBase(topic, database, token)
-        , PartitionIds(partitionIds)
-    {}
-
-    TVector<ui32> PartitionIds;
-
-};
-
-struct TAlterTopicRequest : public TLocalRequestBase {
-    TAlterTopicRequest(Ydb::Topic::AlterTopicRequest&& request, const TString& workDir, const TString& name,
-                       const TString& database, const TString& token, bool missingOk)
-        : TLocalRequestBase(request.path(), database, token)
-        , Request(std::move(request))
-        , WorkingDir(workDir)
-        , Name(name)
-        , MissingOk(missingOk)
-    {}
-
-    Ydb::Topic::AlterTopicRequest Request;
-    TString WorkingDir;
-    TString Name;
-    bool MissingOk;
-};
-
-
 
 }

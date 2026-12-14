@@ -1,4 +1,5 @@
 #include <ydb/core/transfer/ut/common/transfer_common.h>
+#include <ydb/library/testlib/common/test_utils.h>
 
 using namespace NReplicationTest;
 
@@ -60,7 +61,7 @@ Y_UNIT_TEST_SUITE(Transfer)
                         |>
                     ];
                 };
-        )", MainTestCase::CreateTransferSettings::WithExpectedError(TStringBuilder() << "Path does not exist"));
+        )", MainTestCase::CreateTransferSettings::WithExpectedError(TStringBuilder() << "Path `/local/" << testCase.TableName << "` does not exist"));
 
         testCase.DropTopic();
     }
@@ -96,14 +97,18 @@ Y_UNIT_TEST_SUITE(Transfer)
                 )
             )", testCase.TransferName.data(), testCase.TopicName.data(), testCase.TableName.data()));
 
-        testCase.CheckTransferStateError("DNS resolution failed for grp§c://localhost:2135");
+        const auto transfer = testCase.CheckTransferState(TTransferDescription::EState::Error);
+        const auto issues = transfer.GetErrorState().GetIssues().ToOneLineString();
+        // DNS resolver implementations use different error messages.
+        UNIT_ASSERT_STRING_CONTAINS(issues, "TRANSPORT_UNAVAILABLE");
+        UNIT_ASSERT_STRING_CONTAINS(issues, "grp§c://localhost:2135");
 
         testCase.DropTransfer();
         testCase.DropTable();
         testCase.DropTopic();
     }
 
-    Y_UNIT_TEST(ConnectionString_BadDNSName)
+    Y_UNIT_TEST(ConnectionString_MissingDNSNameCanBeDropped)
     {
         MainTestCase testCase;
 
@@ -134,9 +139,14 @@ Y_UNIT_TEST_SUITE(Transfer)
                 )
             )", testCase.TransferName.data(), testCase.TopicName.data(), testCase.TableName.data()));
 
-        testCase.CheckTransferStateError("Grpc error response on endpoint domain-not-exists-localhost.com.moc:2135");
+        // A missing DNS name is recoverable. Running does not mean source
+        // discovery completed; DROP must also work while bootstrap is pending.
+        testCase.CheckTransferState(TTransferDescription::EState::Running);
 
         testCase.DropTransfer();
+        const auto description = testCase.DescribeTransfer();
+        UNIT_ASSERT_VALUES_EQUAL_C(description.GetStatus(), EStatus::SCHEME_ERROR,
+            description.GetIssues().ToOneLineString());
         testCase.DropTable();
         testCase.DropTopic();
     }
@@ -486,6 +496,49 @@ Y_UNIT_TEST_SUITE(Transfer)
         CheckCommittedOffset(false);
     }
 
+    void CheckCommittedOffsetEmptyBatch(bool local)
+    {
+        MainTestCase testCase;
+
+        testCase.CreateTable(R"(
+                CREATE TABLE `%s` (
+                    Key Uint64 NOT NULL,
+                    Message Utf8,
+                    PRIMARY KEY (Key)
+                )  WITH (
+                    STORE = ROW
+                );
+            )");
+        testCase.CreateTopic(1);
+        testCase.CreateTransfer(R"(
+                $l = ($x) -> {
+                    $json = CAST($x._data AS JSON);
+                    return IF (JSON_EXISTS($json, "$.update"), [
+                        <|
+                            Key:CAST($x._offset AS Uint64),
+                            Message:CAST($x._data AS Utf8)
+                        |>
+                    ], []);
+                };
+        )", MainTestCase::CreateTransferSettings::WithLocalTopic(local));
+
+        testCase.Write({"Message-1"});
+
+        testCase.CheckCommittedOffset(0, 1);
+
+        testCase.DropTransfer();
+        testCase.DropTable();
+        testCase.DropTopic();
+    }
+
+    Y_UNIT_TEST(CheckCommittedOffsetEmptyBatch_Local) {
+        CheckCommittedOffsetEmptyBatch(true);
+    }
+
+    Y_UNIT_TEST(CheckCommittedOffsetEmptyBatch_Remote) {
+        CheckCommittedOffsetEmptyBatch(false);
+    }
+
     Y_UNIT_TEST(DropTransfer)
     {
         MainTestCase testCase;
@@ -688,7 +741,7 @@ Y_UNIT_TEST_SUITE(Transfer)
 
         auto d = testCase.DescribeTransfer();
         UNIT_ASSERT_VALUES_EQUAL(d.GetTransferDescription().GetState(), TTransferDescription::EState::Error);
-        UNIT_ASSERT_VALUES_EQUAL(d.GetTransferDescription().GetSrcPath(), TStringBuilder() << "local/" << testCase.TopicName);
+        UNIT_ASSERT_VALUES_EQUAL(d.GetTransferDescription().GetSrcPath(), TStringBuilder() << "/local/" << testCase.TopicName);
         UNIT_ASSERT_VALUES_EQUAL(d.GetTransferDescription().GetDstPath(), TStringBuilder() << "/local/" << testCase.TableName);
 
         testCase.DropTransfer();
@@ -1167,7 +1220,7 @@ Y_UNIT_TEST_SUITE(Transfer)
                         |>
                     ];
                 };
-            )", MainTestCase::CreateTransferSettings::WithExpectedError("Path does not exist"));
+            )", MainTestCase::CreateTransferSettings::WithExpectedError(TStringBuilder() << "Path `/local/" << testCase.TableName << "` does not exist"));
 
         testCase.DropTopic();
     }
@@ -1449,7 +1502,9 @@ Y_UNIT_TEST_SUITE(Transfer)
             )", MainTestCase::CreateTransferSettings::WithDirectory("/local"));
 
         testCase.Write({"Message-1"});
-        testCase.CheckTransferStateError(" unknown table");
+        testCase.CheckResult({{
+            _C("Message", TString("Message-1"))
+        }});
 
         testCase.DropTransfer();
         testCase.DropTopic();
@@ -1484,7 +1539,10 @@ Y_UNIT_TEST_SUITE(Transfer)
             MainTestCase::CreateTransferSettings::WithDirectory("/local"));
 
         testCase.Write({"Message-1"});
-        testCase.CheckTransferStateError(" unknown table");
+
+        testCase.CheckResult({{
+            _C("Message", TString("Message-1"))
+        }});
 
         testCase.DropTransfer();
         testCase.DropTopic();
@@ -1822,5 +1880,116 @@ Y_UNIT_TEST_SUITE(Transfer)
         MessageField_Partition("ROW", true);
     }
 
-}
+    Y_UNIT_TEST(CheckCurrentDateTime) {
+        MainTestCase testCase(std::nullopt, "ROW");
 
+        testCase.CreateTable(R"(
+                CREATE TABLE `%s` (
+                    Key Uint64 NOT NULL,
+                    Message DateTime,
+                    PRIMARY KEY (Key)
+                )  WITH (
+                    STORE = %s
+                );
+            )");
+        testCase.CreateTopic(1);
+        testCase.CreateTransfer(R"(
+                $l = ($x) -> {
+                    return [
+                        <|
+                            Key:$x._offset,
+                            Message: CurrentUtcDatetime($x._partition, $x._offset)
+                        |>
+                    ];
+                };
+            )");
+
+        testCase.Write({"Message-1"});
+        testCase.CheckResult({
+            {_C("Key", ui64(0))},
+        });
+        Sleep(TDuration::Seconds(1)); // move current time forward
+        testCase.Write({"Message-2"});
+
+        struct TValueChecker : public IChecker {
+            void Assert(const std::string& msg, const ::Ydb::Value& value) override {
+                Cerr << (TStringBuilder() <<value.ShortDebugString() << Endl);
+                if (!First) {
+                    First = value.uint32_value();
+                    return;
+                }
+
+                auto second = value.uint32_value();
+                UNIT_ASSERT_LT_C(*First, second, TStringBuilder() << msg << " Message timestamp is not increasing: " << *First << " < " << second);
+            }
+
+            std::optional<ui32> First;
+        };
+
+        auto checker = std::make_shared<TValueChecker>();
+        testCase.CheckResult({
+            {{"Message", checker}},
+            {{"Message", checker}},
+        });
+
+        testCase.DropTransfer();
+        testCase.DropTable();
+        testCase.DropTopic();
+    }
+
+    Y_UNIT_TEST(RetentionGapDoesNotFailTransfer) {
+        MainTestCase testCase(std::nullopt, "ROW");
+        testCase.CreateTable(R"(
+            CREATE TABLE `%s` (
+                Key Uint64 NOT NULL,
+                Message Utf8,
+                PRIMARY KEY (Key)
+            ) WITH (STORE = %s);
+        )");
+        testCase.CreateTopic(1);
+        testCase.ExecuteDDL(Sprintf("ALTER TOPIC `%s` SET (RETENTION_PERIOD = Interval('PT1S'));", testCase.TopicName.data()));
+        testCase.CreateTransfer(R"(
+            $l = ($x) -> { return [<| Key:$x._offset, Message:CAST($x._data AS Utf8) |>]; };
+        )");
+        testCase.PauseTransfer();
+        testCase.CheckTransferState(TTransferDescription::EState::Paused);
+
+        testCase.Write({"expired-0"});
+        testCase.Write({"expired-1"});
+        ui64 startOffset = 0;
+        NTestUtils::WaitFor(TDuration::Seconds(10), "topic retention", [&] {
+            const auto description = testCase.DescribeTopic();
+            const auto& partitions = description.GetTopicDescription().GetPartitions();
+            UNIT_ASSERT_VALUES_EQUAL(partitions.size(), 1);
+            UNIT_ASSERT(partitions.front().GetPartitionStats());
+            startOffset = partitions.front().GetPartitionStats()->GetStartOffset();
+            return startOffset > 0;
+        }, TDuration::MilliSeconds(100));
+
+        const auto consumer = testCase.DescribeConsumer();
+        const auto& consumerPartitions = consumer.GetConsumerDescription().GetPartitions();
+        UNIT_ASSERT_VALUES_EQUAL(consumerPartitions.size(), 1);
+        UNIT_ASSERT(consumerPartitions.front().GetPartitionConsumerStats());
+        UNIT_ASSERT_LT(consumerPartitions.front().GetPartitionConsumerStats()->GetCommittedOffset(), startOffset);
+
+        testCase.ExecuteDDL(Sprintf("ALTER TOPIC `%s` SET (RETENTION_PERIOD = Interval('PT1H'));", testCase.TopicName.data()));
+        testCase.Write({"retained"});
+        testCase.ResumeTransfer();
+
+        bool copied = false;
+        TTransferDescription::EState state = TTransferDescription::EState::Paused;
+        const TExpectations expected = {{_C("Message", TString("retained"))}};
+        NTestUtils::WaitFor(TDuration::Seconds(10), "transfer to process retained message", [&] {
+            copied = testCase.DoRead(expected).first == 1;
+            state = testCase.DescribeTransfer().GetTransferDescription().GetState();
+            return copied || state == TTransferDescription::EState::Error;
+        }, TDuration::MilliSeconds(100));
+        UNIT_ASSERT_VALUES_EQUAL_C(state, TTransferDescription::EState::Running,
+            testCase.DescribeTransfer().GetTransferDescription().GetErrorState().GetIssues().ToOneLineString());
+        testCase.CheckResult(expected);
+
+        testCase.DropTransfer();
+        testCase.DropTable();
+        testCase.DropTopic();
+    }
+}

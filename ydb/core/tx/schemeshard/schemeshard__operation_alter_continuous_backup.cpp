@@ -64,6 +64,9 @@ void DoCreateIncrBackupTable(const TOperationId& opId, const TPath& dst, NKikimr
     
     for (auto& column : *desc.MutableColumns()) {
         column.SetNotNull(false);
+        if (column.HasDefaultFromSequence()) {
+            column.ClearDefaultFromSequence();
+        }
     }
     
     auto* changeMetadataCol = desc.AddColumns();
@@ -72,7 +75,7 @@ void DoCreateIncrBackupTable(const TOperationId& opId, const TPath& dst, NKikimr
     changeMetadataCol->SetNotNull(false);
     // TODO: cleanup all sequences
 
-    result.push_back(CreateNewTable(NextPartId(opId, result), outTx));
+    result.push_back(CreateNewTable(NextPartId(opId, result), outTx, {}, /*allowPgForBackup*/ true));
 }
 
 bool CreateAlterContinuousBackup(TOperationId opId, const TTxTransaction& tx, TOperationContext& context, TVector<ISubOperation::TPtr>& result, TPathId& outStream) {
@@ -189,9 +192,9 @@ bool CreateAlterContinuousBackup(TOperationId opId, const TTxTransaction& tx, TO
         boundaries.reserve(partitions.size() - 1);
 
         for (ui32 i = 0; i < partitions.size(); ++i) {
-            const auto& partition = partitions.at(i);
+            const auto* partition = partitions.at(i);
             if (i != partitions.size() - 1) {
-                boundaries.push_back(partition.EndOfRange);
+                boundaries.push_back(partition->EndOfRange);
             }
         }
 

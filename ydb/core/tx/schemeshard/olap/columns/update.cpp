@@ -5,10 +5,8 @@
 #include <ydb/core/scheme_types/scheme_type_registry.h>
 #include <ydb/core/formats/arrow/serializer/abstract.h>
 #include <ydb/core/formats/arrow/arrow_helpers.h>
-
-extern "C" {
-#include <yql/essentials/parser/pg_wrapper/postgresql/src/include/catalog/pg_type_d.h>
-}
+#include <ydb/core/formats/arrow/accessor/common/const.h>
+#include <ydb/core/protos/config.pb.h>
 
 namespace NKikimr::NSchemeShard {
 
@@ -27,6 +25,30 @@ bool IsValidColumnNameForColumnTable(const TString& name) {
             [](char c) { return std::isalnum(c) || c == '_' || c == '-' || c == '@'; });
 }
 
+TConclusion<NOlap::TColumnDefaultScalarValue> ParseDefaultScalar(
+    const NKikimrColumnShardColumnDefaults::TColumnDefault& proto, const NScheme::TTypeInfo& type, const TString& typeName) {
+    NOlap::TColumnDefaultScalarValue result;
+    if (const auto conclusion = result.DeserializeFromProto(proto); conclusion.IsFail()) {
+        return conclusion;
+    }
+    if (!result.GetValue()) {
+        return TConclusionStatus::Fail("Default value is not supported for type " + typeName + " in column tables");
+    }
+    const auto arrowType = NArrow::GetArrowType(type);
+    if (!arrowType.ok()) {
+        return TConclusionStatus::Fail(arrowType.status().ToString());
+    }
+    result.AlignToColumnType(*arrowType);
+    if (!result.IsCompatibleType(*arrowType)) {
+        return TConclusionStatus::Fail("Default value of type " + result.GetValue()->type->ToString() + " does not match column type " +
+                                       typeName + " (" + (*arrowType)->ToString() + ")");
+    }
+    if (const auto validated = result.ValidateForType(type); validated.IsFail()) {
+        return validated;
+    }
+    return result;
+}
+
 }
 
 bool TOlapColumnDiff::ParseFromRequest(const NKikimrSchemeOp::TOlapColumnDiff& columnSchema, IErrorCollector& errors) {
@@ -41,16 +63,46 @@ bool TOlapColumnDiff::ParseFromRequest(const NKikimrSchemeOp::TOlapColumnDiff& c
     if (columnSchema.HasDefaultValue()) {
         DefaultValue = columnSchema.GetDefaultValue();
     }
-    if (columnSchema.HasDataAccessorConstructor()) {
-        if (!AccessorConstructor.DeserializeFromProto(columnSchema.GetDataAccessorConstructor())) {
-            errors.AddError("cannot parse accessor constructor from proto");
+    if (columnSchema.HasDefaultScalar() && columnSchema.GetDropDefault()) {
+        errors.AddError("Cannot set and drop default value of column '" + Name + "' in one request");
+        return false;
+    }
+    if (columnSchema.HasDefaultScalar()) {
+        NOlap::TColumnDefaultScalarValue scalar;
+        auto conclusion = scalar.DeserializeFromProto(columnSchema.GetDefaultScalar());
+        if (conclusion.IsFail()) {
+            errors.AddError(conclusion.GetErrorMessage());
             return false;
         }
+        DefaultScalar = std::move(scalar);
+    }
+    if (columnSchema.HasDropDefault()) {
+        DropDefault = columnSchema.GetDropDefault();
+    }
+    if (columnSchema.HasDataAccessorConstructor()) {
+        const auto& dacProto = columnSchema.GetDataAccessorConstructor();
+        if (dacProto.GetClassName() == NArrow::NAccessor::TGlobalConst::UndefinedAccessorName) {
+            AccessorConstructor.emplace();
+        } else {
+            NArrow::NAccessor::TRequestedConstructorContainer container;
+            if (!container.DeserializeFromProto(dacProto)) {
+                errors.AddError("cannot parse accessor constructor from proto");
+                return false;
+            }
+            AccessorConstructor = std::move(container);
+        }
+    } else {
+        AccessorConstructor = std::nullopt;
     }
 
     if (columnSchema.HasColumnFamilyName()) {
         ColumnFamilyName = columnSchema.GetColumnFamilyName();
     }
+
+    if (columnSchema.HasNotNull()) {
+        NotNull = columnSchema.GetNotNull();
+    }
+
     if (columnSchema.HasSerializer()) {
         Serializer = NArrow::NSerialization::TSerializerContainer();
         if (columnSchema.GetSerializer().HasClassName()) {
@@ -60,10 +112,7 @@ bool TOlapColumnDiff::ParseFromRequest(const NKikimrSchemeOp::TOlapColumnDiff& c
             }
         }
     }
-    if (!DictionaryEncoding.DeserializeFromProto(columnSchema.GetDictionaryEncoding())) {
-        errors.AddError("cannot parse dictionary encoding diff from proto");
-        return false;
-    }
+
     return true;
 }
 
@@ -99,14 +148,6 @@ bool TOlapColumnBase::ParseFromRequest(const NKikimrSchemeOp::TOlapColumnDescrip
             Serializer = serializer;
         }
     }
-    if (columnSchema.HasDictionaryEncoding()) {
-        auto settings = NArrow::NDictionary::TEncodingSettings::BuildFromProto(columnSchema.GetDictionaryEncoding());
-        if (!settings) {
-            errors.AddError("Cannot parse dictionary compression info: " + settings.GetErrorMessage());
-            return false;
-        }
-        DictionaryEncoding = *settings;
-    }
 
     if (columnSchema.HasTypeId()) {
         errors.AddError(TStringBuilder() << "Cannot set TypeId for column '" << Name << ", use Type");
@@ -125,16 +166,9 @@ bool TOlapColumnBase::ParseFromRequest(const NKikimrSchemeOp::TOlapColumnDescrip
         return false;
     }
 
-    if (Type.GetTypeId() == NScheme::NTypeIds::Pg) {
-        if (!IsAllowedPgType(NPg::PgTypeIdFromTypeDesc(Type.GetPgTypeDesc()))) {
-            errors.AddError(TStringBuilder() << "Type '" << TypeName << "' specified for column '" << Name << "' is not supported");
-            return false;
-        }
-    } else {
-        if (!IsAllowedType(Type.GetTypeId())) {
-            errors.AddError(TStringBuilder() << "Type '" << TypeName << "' specified for column '" << Name << "' is not supported");
-            return false;
-        }
+    if (Type.GetTypeId() == NScheme::NTypeIds::Pg || !IsAllowedType(Type.GetTypeId())) {
+        errors.AddError(TStringBuilder() << "Type '" << TypeName << "' specified for column '" << Name << "' is not supported for column tables");
+        return false;
     }
 
     auto arrowTypeResult = NArrow::GetArrowType(Type);
@@ -143,17 +177,42 @@ bool TOlapColumnBase::ParseFromRequest(const NKikimrSchemeOp::TOlapColumnDescrip
         errors.AddError(TStringBuilder() << "Column '" << Name << "': " << arrowTypeStatus.ToString());
         return false;
     }
+
+    if (columnSchema.HasDataAccessorConstructor()) {
+        const auto& dacProto = columnSchema.GetDataAccessorConstructor();
+        if (dacProto.GetClassName() != NArrow::NAccessor::TGlobalConst::UndefinedAccessorName) {
+            if (dacProto.GetClassName() == NArrow::NAccessor::TGlobalConst::DictionaryAccessorName) {
+                if (!IsAllowedDictionaryType(Type.GetTypeId())) {
+                    errors.AddError(NKikimrScheme::StatusSchemeError, TStringBuilder()
+                        << "DICTIONARY encoding is not supported for type '" << TypeName << "' of column '" << Name << "'");
+                    return false;
+                }
+            }
+            if (!AccessorConstructor.DeserializeFromProto(dacProto)) {
+                errors.AddError("cannot parse accessor constructor from proto");
+                return false;
+            }
+        }
+    }
+
+    if (columnSchema.HasCreatedDefaultValue()) {
+        errors.AddError("CreatedDefaultValue is not allowed to be set externally");
+        return false;
+    }
     if (columnSchema.HasDefaultValue()) {
-        auto conclusion = DefaultValue.DeserializeFromProto(columnSchema.GetDefaultValue());
-        if (conclusion.IsFail()) {
-            errors.AddError(conclusion.GetErrorMessage());
+        if (!AppData()->FeatureFlags.GetEnableCsDefaultValues() && !AppData()->FeatureFlags.GetEnableSparsedColumns()) {
+            errors.AddError("Default values for column tables are disabled");
             return false;
         }
-        if (!DefaultValue.IsCompatibleType(*arrowTypeResult)) {
-            errors.AddError(
-                "incompatible types for default write: def" + DefaultValue.DebugString() + ", col:" + (*arrowTypeResult)->ToString());
+        auto parsed = ParseDefaultScalar(columnSchema.GetDefaultValue(), Type, TypeName);
+        if (parsed.IsFail()) {
+            errors.AddError(parsed.GetErrorMessage());
             return false;
         }
+        DefaultValue = parsed.DetachResult();
+        CreatedDefaultValue = DefaultValue;
+    } else {
+        CreatedDefaultValue = NOlap::TColumnDefaultScalarValue();
     }
     return true;
 }
@@ -171,14 +230,23 @@ void TOlapColumnBase::ParseFromLocalDB(const NKikimrSchemeOp::TOlapColumnDescrip
     auto arrowType = NArrow::TStatusValidator::GetValid(NArrow::GetArrowType(Type));
     if (columnSchema.HasDefaultValue()) {
         DefaultValue.DeserializeFromProto(columnSchema.GetDefaultValue()).Validate();
-        AFL_VERIFY(DefaultValue.IsCompatibleType(arrowType));
+        DefaultValue.AlignToColumnType(arrowType);
+        YDB_LOG_VERIFY(DefaultValue.IsCompatibleType(arrowType) || DefaultValue.IsEmpty());
+    }
+    if (columnSchema.HasCreatedDefaultValue()) {
+        NOlap::TColumnDefaultScalarValue created;
+        created.DeserializeFromProto(columnSchema.GetCreatedDefaultValue()).Validate();
+        created.AlignToColumnType(arrowType);
+        CreatedDefaultValue = std::move(created);
+    } else if (DefaultValue.GetValue()) {
+        CreatedDefaultValue = DefaultValue;
     }
     if (columnSchema.HasColumnFamilyId()) {
         // TODO: do something?
     }
     if (columnSchema.HasSerializer()) {
         NArrow::NSerialization::TSerializerContainer serializer;
-        AFL_VERIFY(serializer.DeserializeFromProto(columnSchema.GetSerializer()));
+        YDB_LOG_VERIFY(serializer.DeserializeFromProto(columnSchema.GetSerializer()));
         Serializer = serializer;
     } else if (columnSchema.HasCompression()) {
         NArrow::NSerialization::TSerializerContainer serializer;
@@ -187,13 +255,8 @@ void TOlapColumnBase::ParseFromLocalDB(const NKikimrSchemeOp::TOlapColumnDescrip
     }
     if (columnSchema.HasDataAccessorConstructor()) {
         NArrow::NAccessor::TConstructorContainer container;
-        AFL_VERIFY(container.DeserializeFromProto(columnSchema.GetDataAccessorConstructor()));
+        YDB_LOG_VERIFY(container.DeserializeFromProto(columnSchema.GetDataAccessorConstructor()));
         AccessorConstructor = container;
-    }
-    if (columnSchema.HasDictionaryEncoding()) {
-        auto settings = NArrow::NDictionary::TEncodingSettings::BuildFromProto(columnSchema.GetDictionaryEncoding());
-        Y_ABORT_UNLESS(settings.IsSuccess());
-        DictionaryEncoding = *settings;
     }
     if (columnSchema.HasNotNull()) {
         NotNullFlag = columnSchema.GetNotNull();
@@ -207,16 +270,24 @@ void TOlapColumnBase::Serialize(NKikimrSchemeOp::TOlapColumnDescription& columnS
     columnSchema.SetType(TypeName);
     columnSchema.SetNotNull(NotNullFlag);
     columnSchema.SetStorageId(StorageId);
-    *columnSchema.MutableDefaultValue() = DefaultValue.SerializeToProto();
+    if (DefaultValue.GetValue()) {
+        *columnSchema.MutableDefaultValue() = DefaultValue.SerializeToProto();
+    } else {
+        columnSchema.ClearDefaultValue();
+    }
+    if (CreatedDefaultValue) {
+        *columnSchema.MutableCreatedDefaultValue() = CreatedDefaultValue->SerializeToProto();
+    } else {
+        columnSchema.ClearCreatedDefaultValue();
+    }
 
     if (Serializer) {
         Serializer.SerializeToProto(*columnSchema.MutableSerializer());
     }
     if (AccessorConstructor) {
         *columnSchema.MutableDataAccessorConstructor() = AccessorConstructor.SerializeToProto();
-    }
-    if (DictionaryEncoding) {
-        *columnSchema.MutableDictionaryEncoding() = DictionaryEncoding->SerializeToProto();
+    } else {
+        columnSchema.ClearDataAccessorConstructor();
     }
 
     auto columnType = NScheme::ProtoColumnTypeFromTypeInfoMod(Type, "");
@@ -228,20 +299,70 @@ void TOlapColumnBase::Serialize(NKikimrSchemeOp::TOlapColumnDescription& columnS
 
 bool TOlapColumnBase::ApplyDiff(const TOlapColumnDiff& diffColumn, IErrorCollector& errors) {
     Y_ABORT_UNLESS(GetName() == diffColumn.GetName());
+    const bool sqlDefaultChange = diffColumn.GetDefaultScalar() || diffColumn.GetDropDefault().value_or(false);
+    const bool currentSparsed = AccessorConstructor &&
+        AccessorConstructor.GetClassName() == NArrow::NAccessor::TGlobalConst::SparsedDataAccessorName;
+    bool targetSparsed = currentSparsed;
+    if (diffColumn.GetAccessorConstructor()) {
+        const auto& requested = *diffColumn.GetAccessorConstructor();
+        if (!requested || !requested.GetObjectPtr()) {
+            targetSparsed = false;
+        } else {
+            targetSparsed = requested.GetObjectPtr()->GetClassName() == NArrow::NAccessor::TGlobalConst::SparsedDataAccessorName;
+        }
+    }
+    if (sqlDefaultChange && (currentSparsed || targetSparsed)) {
+        errors.AddError("Changing default value of a sparsed column is not supported");
+        return false;
+    }
+    if (diffColumn.GetDefaultValue() && IsKeyColumn()) {
+        errors.AddError("Default value is not supported for primary key columns in column tables");
+        return false;
+    }
+    if (diffColumn.GetDefaultValue() && !AppData()->FeatureFlags.GetEnableSparsedColumns()) {
+        errors.AddError("DEFAULT_VALUE in ALTER OBJECT requires sparsed columns, but sparsed columns are disabled");
+        return false;
+    }
+    if (sqlDefaultChange && !AppData()->FeatureFlags.GetEnableCsDefaultValues()) {
+        errors.AddError("Default values for column tables are disabled");
+        return false;
+    }
+    if (diffColumn.GetDefaultScalar() && !CreatedDefaultValue) {
+        CreatedDefaultValue = NOlap::TColumnDefaultScalarValue();
+    }
+    if (diffColumn.GetDropDefault().value_or(false)) {
+        DefaultValue = NOlap::TColumnDefaultScalarValue();
+    }
+    if (diffColumn.GetDefaultScalar()) {
+        auto parsed = ParseDefaultScalar(diffColumn.GetDefaultScalar()->SerializeToProto(), Type, TypeName);
+        if (parsed.IsFail()) {
+            errors.AddError(parsed.GetErrorMessage());
+            return false;
+        }
+        DefaultValue = parsed.DetachResult();
+    }
     if (diffColumn.GetDefaultValue()) {
         auto conclusion = DefaultValue.ParseFromString(*diffColumn.GetDefaultValue(), Type);
         if (conclusion.IsFail()) {
             errors.AddError(conclusion.GetErrorMessage());
             return false;
         }
-    }
-    if (!!diffColumn.GetAccessorConstructor()) {
-        auto conclusion = diffColumn.GetAccessorConstructor()->BuildConstructor();
-        if (conclusion.IsFail()) {
-            errors.AddError(conclusion.GetErrorMessage());
-            return false;
+        if (!CreatedDefaultValue) {
+            CreatedDefaultValue = DefaultValue;
         }
-        AccessorConstructor = conclusion.DetachResult();
+    }
+    if (diffColumn.GetAccessorConstructor()) {
+        const auto& requested = *diffColumn.GetAccessorConstructor();
+        if (!requested) {
+            AccessorConstructor = NArrow::NAccessor::TConstructorContainer();
+        } else {
+            auto conclusion = requested.GetObjectPtr()->BuildConstructor();
+            if (conclusion.IsFail()) {
+                errors.AddError(conclusion.GetErrorMessage());
+                return false;
+            }
+            AccessorConstructor = conclusion.DetachResult();
+        }
     }
     if (diffColumn.GetStorageId()) {
         StorageId = *diffColumn.GetStorageId();
@@ -251,6 +372,19 @@ bool TOlapColumnBase::ApplyDiff(const TOlapColumnDiff& diffColumn, IErrorCollect
             << "Column FAMILY is not supported for column tables");
         return false;
     }
+    if (diffColumn.GetNotNull().has_value()) {
+        if (*diffColumn.GetNotNull()) {
+            errors.AddError(NKikimrScheme::StatusSchemeError, TStringBuilder()
+                << "SET NOT NULL is not supported for column tables (column '" << Name << "')");
+            return false;
+        }
+        if (IsKeyColumn()) {
+            errors.AddError(NKikimrScheme::StatusSchemeError, TStringBuilder()
+                << "Cannot drop NOT NULL from primary key column '" << Name << "'");
+            return false;
+        }
+        NotNullFlag = false;
+    }
     if (diffColumn.GetSerializer()) {
         if (*diffColumn.GetSerializer()) {
             Serializer = *diffColumn.GetSerializer();
@@ -259,13 +393,14 @@ bool TOlapColumnBase::ApplyDiff(const TOlapColumnDiff& diffColumn, IErrorCollect
         }
     }
 
-    {
-        auto result = diffColumn.GetDictionaryEncoding().Apply(DictionaryEncoding);
-        if (!result) {
-            errors.AddError("Cannot merge dictionary encoding info: " + result.GetErrorMessage());
+    if (AccessorConstructor && AccessorConstructor.GetClassName() == NArrow::NAccessor::TGlobalConst::DictionaryAccessorName) {
+        if (!IsAllowedDictionaryType(Type.GetTypeId())) {
+            errors.AddError(NKikimrScheme::StatusSchemeError, TStringBuilder()
+                << "DICTIONARY encoding is not supported for type '" << TypeName << "' of column '" << Name << "'");
             return false;
         }
     }
+
     return true;
 }
 
@@ -274,29 +409,7 @@ bool TOlapColumnBase::IsAllowedType(ui32 typeId) {
         return false;
     }
 
-    switch (typeId) {
-        case NYql::NProto::Interval:
-        case NYql::NProto::DyNumber:
-        case NYql::NProto::Uuid:
-            return false;
-        default:
-            break;
-    }
     return true;
-}
-
-bool TOlapColumnBase::IsAllowedPgType(ui32 pgTypeId) {
-    switch (pgTypeId) {
-        case INT2OID:
-        case INT4OID:
-        case INT8OID:
-        case FLOAT4OID:
-        case FLOAT8OID:
-            return true;
-        default:
-            break;
-    }
-    return false;
 }
 
 bool TOlapColumnBase::IsAllowedPkType(ui32 typeId) {
@@ -319,7 +432,37 @@ bool TOlapColumnBase::IsAllowedPkType(ui32 typeId) {
         case NYql::NProto::Datetime64:
         case NYql::NProto::Timestamp64:
         case NYql::NProto::Interval64:
+        case NYql::NProto::Interval:
         case NYql::NProto::Decimal:
+        case NYql::NProto::DyNumber:
+        case NYql::NProto::Uuid:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool TOlapColumnBase::IsAllowedDictionaryType(ui32 typeId) {
+    switch (typeId) {
+        case NYql::NProto::Bool:
+        case NYql::NProto::Int8:
+        case NYql::NProto::Uint8:
+        case NYql::NProto::Int16:
+        case NYql::NProto::Uint16:
+        case NYql::NProto::Int32:
+        case NYql::NProto::Uint32:
+        case NYql::NProto::Int64:
+        case NYql::NProto::Uint64:
+        case NYql::NProto::Float:
+        case NYql::NProto::Double:
+        case NYql::NProto::String:
+        case NYql::NProto::Utf8:
+        case NYql::NProto::Date:
+        case NYql::NProto::Datetime:
+        case NYql::NProto::Timestamp:
+        case NYql::NProto::Interval:
+        case NYql::NProto::Uuid:
+        case NYql::NProto::DyNumber:
             return true;
         default:
             return false;

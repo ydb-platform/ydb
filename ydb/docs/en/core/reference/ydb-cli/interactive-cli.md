@@ -29,6 +29,7 @@ The interactive query execution mode in {{ ydb-short-name }} CLI offers the foll
 * [Query history](#query-history)
 * [Auto completion](#auto-completion)
 * [Special commands](#spec-commands)
+* [AI assistant mode](#ai-assistant)
 
 ## Syntax highlighting {#syntax-highlighting}
 
@@ -54,6 +55,7 @@ You can use these hotkeys while working in the interactive mode:
 | `Down arrow`  | Shows the next query from history.                                        |
 | `TAB`         | Completes the current word based on YQL syntax.                           |
 | `CTRL + R`    | Searches for a query in history containing a specified substring.         |
+| `CTRL + T`    | Switches between YQL and AI modes.                                        |
 | `CTRL + D`    | Exits interactive mode.                                                   |
 
 ## Query history {#query-history}
@@ -103,7 +105,7 @@ Special commands are CLI-specific commands and are not part of the YQL syntax. T
 | Command                  | Description                                                                                                                                                                      |
 |--------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `SET param = value`      | Sets the value of the [internal variable](#internal-vars) `param` to `value`.                                                                                                    |
-| `EXPLAIN query-text`     | Outputs the query plan for `query-text`. Equivalent to the command [ydb table query explain](commands/explain-plan.md#explain-plan).                                             |
+| `EXPLAIN query-text`     | Outputs the query plan for `query-text`. Equivalent to the command [ydb table query explain](commands/explain-plan.md#query-execution-plans).                                             |
 | `EXPLAIN AST query-text` | Outputs the query plan for `query-text` along with the [AST](commands/explain-plan.md). Equivalent to the command [ydb table query explain --ast](commands/explain-plan.md#ast). |
 
 ### List of internal variables {#internal-vars}
@@ -169,3 +171,9 @@ ResultSet
          TotalDurationMs: 0
          TotalOutputRows: 1
 ```
+
+## AI assistant mode {#ai-assistant}
+
+The interactive mode includes an AI assistant mode — a conversational agent powered by a large language model that helps you explore the database structure, write and run YQL queries, search the documentation, and invoke {{ ydb-short-name }} CLI commands. To switch between YQL and AI modes, press `Ctrl + T` or use the `/switch` command.
+
+For more details, see [AI assistant mode](interactive-cli-ai.md).

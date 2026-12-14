@@ -4,8 +4,10 @@
 
 #include <ydb/core/base/row_version.h>
 #include <ydb/core/base/tablet_types.h>
+#include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/protos/subdomains.pb.h>
+#include <ydb/core/protos/table_metrics_settings.pb.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 
 #include <util/generic/fwd.h>
@@ -45,6 +47,7 @@ struct TSchemeLimits {
     ui64 MaxTableKeyColumns = 30;
     ui64 MaxTableIndices = 20;
     ui64 MaxTableCdcStreams = 5;
+    ui64 MaxTiers = 36;
     ui64 MaxShards = 200*1000; // In each database
     ui64 MaxShardsInPath = 35*1000; // In each path in database
     ui64 MaxConsistentCopyTargets = MaxObjectsInBackup;
@@ -55,6 +58,10 @@ struct TSchemeLimits {
     // export & import
     ui64 MaxExports = 10;
     ui64 MaxImports = 10;
+
+    ui64 GetMaxTieringRules() const {
+        return MaxTiers < Max<ui64>() ? MaxTiers + 1 : MaxTiers;
+    }
 
     static TSchemeLimits FromProto(const NKikimrSubDomains::TSchemeLimits& proto);
     void MergeFromProto(const NKikimrSubDomains::TSchemeLimits& proto);
@@ -116,6 +123,7 @@ enum class ETableColumnDefaultKind : ui32 {
     None = 0,
     FromSequence = 1,
     FromLiteral = 2,
+    FromExpression = 3,
 };
 
 enum class EAttachChildResult : ui32 {
@@ -140,6 +148,8 @@ enum class EAttachChildResult : ui32 {
 };
 
 using EServerlessComputeResourcesMode = NKikimrSubDomains::EServerlessComputeResourcesMode;
+
+using ETablesMetricsLevel = NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel;
 
 struct TTempDirsState {
 

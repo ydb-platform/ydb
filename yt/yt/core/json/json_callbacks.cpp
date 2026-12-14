@@ -14,6 +14,39 @@ using namespace NYson;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+// Errors are thrown out of line to keep the frames of the recursive ConsumeNode small.
+
+[[noreturn]] Y_NO_INLINE void ThrowNestingLevelLimitExceeded(int nestingLevelLimit)
+{
+    THROW_ERROR_EXCEPTION("JSON nesting level limit exceeded")
+        .With("nesting_level_limit", nestingLevelLimit);
+}
+
+[[noreturn]] Y_NO_INLINE void ThrowSingleDollarKey(TStringBuf key)
+{
+    THROW_ERROR_EXCEPTION(
+        "Key \"%v\" starts with single \"$\"; use \"$%v\" "
+        "to encode this key in JSON format",
+        key,
+        key);
+}
+
+[[noreturn]] Y_NO_INLINE void ThrowAttributesWithoutValue()
+{
+    THROW_ERROR_EXCEPTION("Found key \"$attributes\" without key \"$value\"");
+}
+
+[[noreturn]] Y_NO_INLINE void ThrowAttributesNotMap()
+{
+    THROW_ERROR_EXCEPTION("Value of \"$attributes\" must be a map");
+}
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 TJsonCallbacksBuildingNodesImpl::TJsonCallbacksBuildingNodesImpl(
     IYsonConsumer* consumer,
     NYson::EYsonType ysonType,
@@ -83,6 +116,7 @@ void TJsonCallbacksBuildingNodesImpl::OnEntity()
 void TJsonCallbacksBuildingNodesImpl::OnBeginList()
 {
     AccountMemory(0);
+    ValidateRawNestingLevel();
     OnItemStarted();
     TreeBuilder_->OnBeginList();
     Stack_.push_back(EJsonCallbacksNodeType::List);
@@ -98,6 +132,7 @@ void TJsonCallbacksBuildingNodesImpl::OnEndList()
 void TJsonCallbacksBuildingNodesImpl::OnBeginMap()
 {
     AccountMemory(0);
+    ValidateRawNestingLevel();
     OnItemStarted();
     TreeBuilder_->OnBeginMap();
     Stack_.push_back(EJsonCallbacksNodeType::Map);
@@ -105,7 +140,7 @@ void TJsonCallbacksBuildingNodesImpl::OnBeginMap()
 
 void TJsonCallbacksBuildingNodesImpl::OnKeyedItem(TStringBuf key)
 {
-    AccountMemory(sizeof(key.size()));
+    AccountMemory(key.size());
     TreeBuilder_->OnKeyedItem(Utf8Transcoder_.Decode(key));
 }
 
@@ -126,6 +161,18 @@ void TJsonCallbacksBuildingNodesImpl::AccountMemory(i64 memory)
             MemoryLimit_);
     }
     ConsumedMemory_ += memory;
+}
+
+void TJsonCallbacksBuildingNodesImpl::ValidateRawNestingLevel() const
+{
+    // The logical nesting level is checked in ConsumeNode, but only after the whole tree
+    // has been built; destroying a tree that is too deep overflows the stack. Bound the raw
+    // JSON depth early. Each "$attributes" map adds one raw level without adding a logical
+    // one, so a document without ignored keys never has more than
+    // 2 * (NestingLevelLimit_ + 1) - 1 enclosing containers.
+    if (std::ssize(Stack_) >= 2 * (static_cast<i64>(NestingLevelLimit_) + 1)) {
+        ThrowNestingLevelLimitExceeded(NestingLevelLimit_);
+    }
 }
 
 void TJsonCallbacksBuildingNodesImpl::OnItemStarted()
@@ -151,8 +198,7 @@ void TJsonCallbacksBuildingNodesImpl::OnItemFinished()
 void TJsonCallbacksBuildingNodesImpl::ConsumeNode(INodePtr node, int nestingLevel)
 {
     if (NestingLevelLimit_ > 0 && nestingLevel > NestingLevelLimit_) {
-        THROW_ERROR_EXCEPTION("JSON nesting level limit exceeded")
-            << TErrorAttribute("nesting_level_limit", NestingLevelLimit_);
+        ThrowNestingLevelLimitExceeded(NestingLevelLimit_);
     }
     switch (node->GetType()) {
         case ENodeType::Int64:
@@ -191,11 +237,7 @@ void TJsonCallbacksBuildingNodesImpl::ConsumeMapFragment(IMapNodePtr map, int ne
         auto adjustedKey = TStringBuf(key);
         if (AttributesMode_ != EJsonAttributesMode::Never && IsSpecialJsonKey(adjustedKey)) {
             if (adjustedKey.size() < 2 || key[1] != '$') {
-                THROW_ERROR_EXCEPTION(
-                    "Key \"%v\" starts with single \"$\"; use \"$%v\" "
-                    "to encode this key in JSON format",
-                    adjustedKey,
-                    adjustedKey);
+                ThrowSingleDollarKey(adjustedKey);
             }
             adjustedKey = adjustedKey.substr(1);
         }
@@ -211,7 +253,7 @@ void TJsonCallbacksBuildingNodesImpl::ConsumeNode(IMapNodePtr map, int nestingLe
         auto attributes = map->FindChild("$attributes");
         if (attributes) {
             if (attributes->GetType() != ENodeType::Map) {
-                THROW_ERROR_EXCEPTION("Value of \"$attributes\" must be a map");
+                ThrowAttributesNotMap();
             }
             Consumer_->OnBeginAttributes();
             ConsumeMapFragment(attributes->AsMap(), nestingLevel);
@@ -221,90 +263,96 @@ void TJsonCallbacksBuildingNodesImpl::ConsumeNode(IMapNodePtr map, int nestingLe
         auto type = map->FindChild("$type");
 
         if (type) {
-            if (type->GetType() != ENodeType::String) {
-                THROW_ERROR_EXCEPTION("Value of \"$type\" must be a string");
-            }
-            auto typeString = type->AsString()->GetValue();
-            ENodeType expectedType;
-            if (typeString == "string") {
-                expectedType = ENodeType::String;
-            } else if (typeString == "int64") {
-                expectedType = ENodeType::Int64;
-            } else if (typeString == "uint64") {
-                expectedType = ENodeType::Uint64;
-            } else if (typeString == "double") {
-                expectedType = ENodeType::Double;
-            } else if (typeString == "boolean") {
-                expectedType = ENodeType::Boolean;
-            } else {
-                THROW_ERROR_EXCEPTION("Unexpected \"$type\" value %Qv", typeString);
-            }
-
-            if (node->GetType() == expectedType) {
-                ConsumeNode(node, nestingLevel);
-            } else if (node->GetType() == ENodeType::String) {
-                auto nodeAsString = node->AsString()->GetValue();
-                switch (expectedType) {
-                    case ENodeType::Int64:
-                        Consumer_->OnInt64Scalar(FromString<i64>(nodeAsString));
-                        break;
-                    case ENodeType::Uint64:
-                        Consumer_->OnUint64Scalar(FromString<ui64>(nodeAsString));
-                        break;
-                    case ENodeType::Double:
-                        Consumer_->OnDoubleScalar(FromString<double>(nodeAsString));
-                        break;
-                    case ENodeType::Boolean: {
-                        if (nodeAsString == "true") {
-                            Consumer_->OnBooleanScalar(true);
-                        } else if (nodeAsString == "false") {
-                            Consumer_->OnBooleanScalar(false);
-                        } else {
-                            THROW_ERROR_EXCEPTION("Invalid boolean string %Qv", nodeAsString);
-                        }
-                        break;
-                    }
-                    default:
-                        YT_ABORT();
-                        break;
-                }
-            } else if (node->GetType() == ENodeType::Int64) {
-                auto nodeAsInt = node->AsInt64()->GetValue();
-                switch (expectedType) {
-                    case ENodeType::Int64:
-                        Consumer_->OnInt64Scalar(nodeAsInt);
-                        break;
-                    case ENodeType::Uint64:
-                        Consumer_->OnUint64Scalar(nodeAsInt);
-                        break;
-                    case ENodeType::Double:
-                        Consumer_->OnDoubleScalar(nodeAsInt);
-                        break;
-                    case ENodeType::Boolean:
-                    case ENodeType::String:
-                        THROW_ERROR_EXCEPTION("Type mismatch in JSON")
-                            << TErrorAttribute("expected_type", expectedType)
-                            << TErrorAttribute("actual_type", node->GetType());
-                        break;
-                    default:
-                        YT_ABORT();
-                        break;
-                }
-            } else {
-                THROW_ERROR_EXCEPTION("Type mismatch in JSON")
-                    << TErrorAttribute("expected_type", expectedType)
-                    << TErrorAttribute("actual_type", node->GetType());
-            }
+            ConsumeTypedValue(node, type, nestingLevel);
         } else {
             ConsumeNode(node, nestingLevel);
         }
     } else {
         if (map->FindChild("$attributes")) {
-            THROW_ERROR_EXCEPTION("Found key \"$attributes\" without key \"$value\"");
+            ThrowAttributesWithoutValue();
         }
         Consumer_->OnBeginMap();
         ConsumeMapFragment(map, nestingLevel);
         Consumer_->OnEndMap();
+    }
+}
+
+// Kept out of line: typed values are scalars, so this function is not a part of the deep recursion.
+Y_NO_INLINE void TJsonCallbacksBuildingNodesImpl::ConsumeTypedValue(const INodePtr& node, const INodePtr& type, int nestingLevel)
+{
+    if (type->GetType() != ENodeType::String) {
+        THROW_ERROR_EXCEPTION("Value of \"$type\" must be a string");
+    }
+    auto typeString = type->AsString()->GetValue();
+    ENodeType expectedType;
+    if (typeString == "string") {
+        expectedType = ENodeType::String;
+    } else if (typeString == "int64") {
+        expectedType = ENodeType::Int64;
+    } else if (typeString == "uint64") {
+        expectedType = ENodeType::Uint64;
+    } else if (typeString == "double") {
+        expectedType = ENodeType::Double;
+    } else if (typeString == "boolean") {
+        expectedType = ENodeType::Boolean;
+    } else {
+        THROW_ERROR_EXCEPTION("Unexpected \"$type\" value %Qv", typeString);
+    }
+
+    if (node->GetType() == expectedType) {
+        ConsumeNode(node, nestingLevel);
+    } else if (node->GetType() == ENodeType::String) {
+        auto nodeAsString = node->AsString()->GetValue();
+        switch (expectedType) {
+            case ENodeType::Int64:
+                Consumer_->OnInt64Scalar(FromString<i64>(nodeAsString));
+                break;
+            case ENodeType::Uint64:
+                Consumer_->OnUint64Scalar(FromString<ui64>(nodeAsString));
+                break;
+            case ENodeType::Double:
+                Consumer_->OnDoubleScalar(FromString<double>(nodeAsString));
+                break;
+            case ENodeType::Boolean: {
+                if (nodeAsString == "true") {
+                    Consumer_->OnBooleanScalar(true);
+                } else if (nodeAsString == "false") {
+                    Consumer_->OnBooleanScalar(false);
+                } else {
+                    THROW_ERROR_EXCEPTION("Invalid boolean string %Qv", nodeAsString);
+                }
+                break;
+            }
+            default:
+                YT_ABORT();
+                break;
+        }
+    } else if (node->GetType() == ENodeType::Int64) {
+        auto nodeAsInt = node->AsInt64()->GetValue();
+        switch (expectedType) {
+            case ENodeType::Int64:
+                Consumer_->OnInt64Scalar(nodeAsInt);
+                break;
+            case ENodeType::Uint64:
+                Consumer_->OnUint64Scalar(nodeAsInt);
+                break;
+            case ENodeType::Double:
+                Consumer_->OnDoubleScalar(nodeAsInt);
+                break;
+            case ENodeType::Boolean:
+            case ENodeType::String:
+                THROW_ERROR_EXCEPTION("Type mismatch in JSON")
+                    .With("expected_type", expectedType)
+                    .With("actual_type", node->GetType());
+                break;
+            default:
+                YT_ABORT();
+                break;
+        }
+    } else {
+        THROW_ERROR_EXCEPTION("Type mismatch in JSON")
+            .With("expected_type", expectedType)
+            .With("actual_type", node->GetType());
     }
 }
 

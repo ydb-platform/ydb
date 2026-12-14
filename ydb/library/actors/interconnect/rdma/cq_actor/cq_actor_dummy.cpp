@@ -14,7 +14,8 @@ class TCqActorDummy: public TInterconnectLoggingBase, public TActorBootstrapped<
 
 public:
     TCqActorDummy()
-        : TInterconnectLoggingBase("CqActor")
+        : TInterconnectLoggingBase(YDB_LOG_CREATE_MESSAGE(
+            {"selfActorKind", "CqActor"}))
     {}
 
     static constexpr IActor::EActivityType ActorActivityType() {
@@ -35,7 +36,7 @@ public:
     }
 };
 
-NActors::IActor* CreateCqActor(int /*maxCqe*/, int /*maxWr*/, ECqMode, NMonitoring::TDynamicCounters* /*counters*/) {
+NActors::IActor* CreateCqActor(const TRdmaRuntimeParams&, ECqMode, NMonitoring::TDynamicCounters* /*counters*/) {
     return new TCqActorDummy();
 }
 

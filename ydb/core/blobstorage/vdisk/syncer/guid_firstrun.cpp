@@ -7,6 +7,8 @@
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
 #include <library/cpp/random_provider/random_provider.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT BS_SYNCER
+
 using namespace NKikimrServices;
 using namespace NKikimr::NSync;
 using namespace NKikimr::NSyncer;
@@ -106,15 +108,19 @@ namespace NKikimr {
         TVDiskGuidFirstRunState(const TString& logPrefix,
                                 const TVDiskIdShort &self,
                                 const std::shared_ptr<TBlobStorageGroupInfo::TTopology> &top,
+                                EFirstRunMode mode,
                                 EFirstRunStep step,
                                 TVDiskEternalGuid guid)
             : VDiskLogPrefix(logPrefix)
             , Neighbors(self, top)
             , QuorumTracker(self, top, true)
+            , Mode(mode)
             , Step(step)
             , Guid(guid)
         {
             Y_VERIFY_S(IsAction(Step), VDiskLogPrefix);
+            Y_VERIFY_S(Mode != EFirstRunMode::PublishOnly || Step == EFirstRunStep::ACTION_WriteFinalToQuorum,
+                VDiskLogPrefix);
         }
 
         void GenerateGuid() {
@@ -131,9 +137,9 @@ namespace NKikimr {
         }
 
         // true if we got quorum and can switch to the next step, false otherwise
-        bool SetResultForWriteInProgress(const TVDiskID &vdisk,
+        bool SetResultForWriteInProgress(const TBlobStorageGroupInfo& info, const TVDiskID &vdisk,
                                          TAliveProxyNotifier abandonProxy) {
-            return SetResult(vdisk,
+            return SetResult(info, vdisk,
                              abandonProxy,
                              EFirstRunStep::STATE__WaitProgressWrittenToQuorum,
                              EFirstRunStep::ACTION_WriteSelectedLocally);
@@ -159,11 +165,13 @@ namespace NKikimr {
         }
 
         // true if we got quorum and can switch to the next step, false otherwise
-        bool SetResultForWriteFinal(const TVDiskID &vdisk, TAliveProxyNotifier abandonProxy) {
-            return SetResult(vdisk,
+        bool SetResultForWriteFinal(const TBlobStorageGroupInfo& info, const TVDiskID &vdisk, TAliveProxyNotifier abandonProxy) {
+            return SetResult(info, vdisk,
                              abandonProxy,
                              EFirstRunStep::STATE__WaitFinalWrittenToQuorum,
-                             EFirstRunStep::ACTION_WriteFinalLocally);
+                             Mode == EFirstRunMode::PublishOnly
+                                 ? EFirstRunStep::STATE__Terminated
+                                 : EFirstRunStep::ACTION_WriteFinalLocally);
         }
 
         void RunWriteFinalLocally() {
@@ -176,6 +184,20 @@ namespace NKikimr {
             Y_VERIFY_S(Step == EFirstRunStep::STATE__WaitFinalWrittenLocally,
                     VDiskLogPrefix << "Step# " << EFirstRunStepToStr(Step));
             Step = EFirstRunStep::STATE__Terminated;
+        }
+
+        void ResetQuorum(const TBlobStorageGroupInfo& info) {
+            QuorumTracker.ResetTopology(info);
+        }
+
+        void RestartWrites(const TBlobStorageGroupInfo& info) {
+            ResetQuorum(info);
+            if (Step == EFirstRunStep::STATE__WaitProgressWrittenToQuorum) {
+                Step = EFirstRunStep::ACTION_WriteInProgressToQuorum;
+            } else {
+                Y_ABORT_UNLESS(Step == EFirstRunStep::STATE__WaitFinalWrittenToQuorum);
+                Step = EFirstRunStep::ACTION_WriteFinalToQuorum;
+            }
         }
 
         EFirstRunStep GetStep() const {
@@ -202,6 +224,7 @@ namespace NKikimr {
         const TString VDiskLogPrefix;
         NSync::TVDiskNeighbors<TVDiskState> Neighbors;
         NSync::TQuorumTracker QuorumTracker;
+        const EFirstRunMode Mode;
         EFirstRunStep Step;
         TVDiskEternalGuid Guid;
 
@@ -225,10 +248,14 @@ namespace NKikimr {
             Step = nextStep;
         }
 
-        bool SetResult(const TVDiskID &vdisk,
+        bool SetResult(const TBlobStorageGroupInfo& info, const TVDiskID &vdisk,
                        TAliveProxyNotifier abandonProxy,
                        EFirstRunStep curStep,
                        EFirstRunStep nextStep) {
+            if (info.Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
+                    && vdisk.GroupGeneration != info.GroupGeneration) {
+                return false;
+            }
             Y_VERIFY_S(Step == curStep, VDiskLogPrefix <<
                     "Step# " << EFirstRunStepToStr(Step) << " curStep# " << EFirstRunStepToStr(curStep));
             Y_VERIFY_S(Neighbors[vdisk].VDiskIdShort == vdisk, VDiskLogPrefix);
@@ -238,7 +265,7 @@ namespace NKikimr {
             QuorumTracker.Update(vdisk);
 
             // switch to next step if we got quorum
-            if (QuorumTracker.HasQuorum()) {
+            if (QuorumTracker.HasQuorum(info)) {
                 NotifyAliveProxies(abandonProxy);
                 Step = nextStep;
                 return true;
@@ -281,9 +308,7 @@ namespace NKikimr {
         void Bootstrap(const TActorContext &ctx) {
             // depending on our progress
             auto startStep = FirstRunState.GetStep();
-            LOG_DEBUG(ctx, BS_SYNCER,
-                      VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidFirstRunActor: START; step# %s",
-                            EFirstRunStepToStr(startStep)));
+            YDB_LOG_DEBUG_CTX(ctx, VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidFirstRunActor: START; step# %s", EFirstRunStepToStr(startStep)));
             SUBLOGLINE(NotifyId, ctx, { stream << "FirstRun: START; step# " << startStep; });
 
             switch (startStep) {
@@ -312,9 +337,7 @@ namespace NKikimr {
         void GenerateGuid(const TActorContext &ctx) {
             FirstRunState.GenerateGuid();
 
-            LOG_DEBUG(ctx, BS_SYNCER,
-                      VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidFirstRunActor: GenerateGuid; guid# %s",
-                            FirstRunState.GetGuid().ToString().data()));
+            YDB_LOG_DEBUG_CTX(ctx, VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidFirstRunActor: GenerateGuid; guid# %s", FirstRunState.GetGuid().ToString().data()));
             SUBLOGLINE(NotifyId, ctx, {
                 stream << "FirstRun: GenerateGuid; guid# " << FirstRunState.GetGuid();
             });
@@ -326,8 +349,7 @@ namespace NKikimr {
         // WRITE GUID IN PROGRESS TO QUORUM
         ////////////////////////////////////////////////////////////////////////
         void WriteGuidInProgressToQuorum(const TActorContext &ctx) {
-            LOG_DEBUG(ctx, BS_SYNCER,
-                      VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidFirstRunActor: WriteGuidInProgressToQuorum"));
+            YDB_LOG_DEBUG_CTX(ctx, VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidFirstRunActor: WriteGuidInProgressToQuorum"));
             SUBLOGLINE(NotifyId, ctx, { stream << "FirstRun: WriteGuidInProgressToQuorum"; });
 
             // run proxy for every VDisk in the group
@@ -348,9 +370,7 @@ namespace NKikimr {
         }
 
         void HandleInProgressWritten(TEvVDiskGuidWritten::TPtr &ev, const TActorContext &ctx) {
-            LOG_DEBUG(ctx, BS_SYNCER,
-                      VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidFirstRunActor: HandleInProgressWritten: msg# %s",
-                            ev->Get()->ToString().data()));
+            YDB_LOG_DEBUG_CTX(ctx, VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidFirstRunActor: HandleInProgressWritten: msg# %s", ev->Get()->ToString().data()));
             SUBLOGLINE(NotifyId, ctx, {
                 stream << "FirstRun: InProgressGuidWritten; msg# " << ev->Get()->ToString();
             });
@@ -363,7 +383,7 @@ namespace NKikimr {
             };
 
             auto msg = ev->Get();
-            bool enough = FirstRunState.SetResultForWriteInProgress(msg->VDiskId, abandonProxy);
+            bool enough = FirstRunState.SetResultForWriteInProgress(*GInfo, msg->VDiskId, abandonProxy);
             if (enough) {
                 WriteSelectedLocally(ctx);
             }
@@ -379,8 +399,7 @@ namespace NKikimr {
         // WRITE SELECTED GUID LOCALLY
         ////////////////////////////////////////////////////////////////////////
         void WriteSelectedLocally(const TActorContext &ctx) {
-            LOG_DEBUG(ctx, BS_SYNCER,
-                      VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidFirstRunActor: WriteSelectedLocally"));
+            YDB_LOG_DEBUG_CTX(ctx, VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidFirstRunActor: WriteSelectedLocally"));
             SUBLOGLINE(NotifyId, ctx, { stream << "FirstRun: WriteSelectedLocally"; });
 
             FirstRunState.RunWriteSelectedLocally();
@@ -410,8 +429,7 @@ namespace NKikimr {
         // WRITE FINAL GUID TO QUORUM
         ////////////////////////////////////////////////////////////////////////
         void WriteFinalGuidToQuorum(const TActorContext &ctx) {
-            LOG_DEBUG(ctx, BS_SYNCER,
-                      VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidFirstRunActor: WriteFinalGuidToQuorum"));
+            YDB_LOG_DEBUG_CTX(ctx, VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidFirstRunActor: WriteFinalGuidToQuorum"));
             SUBLOGLINE(NotifyId, ctx, { stream << "FirstRun: WriteFinalGuidToQuorum"; });
 
             // run proxy for every VDisk in the group
@@ -432,9 +450,7 @@ namespace NKikimr {
         }
 
         void HandleFinalWritten(TEvVDiskGuidWritten::TPtr &ev, const TActorContext &ctx) {
-            LOG_DEBUG(ctx, BS_SYNCER,
-                      VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidFirstRunActor: HandleFinalWritten: msg# %s",
-                            ev->Get()->ToString().data()));
+            YDB_LOG_DEBUG_CTX(ctx, VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidFirstRunActor: HandleFinalWritten: msg# %s", ev->Get()->ToString().data()));
             SUBLOGLINE(NotifyId, ctx, {
                 stream << "FirstRun: FinalGuidWritten; msg# " << ev->Get()->ToString();
             });
@@ -447,9 +463,13 @@ namespace NKikimr {
             };
 
             auto msg = ev->Get();
-            bool enough = FirstRunState.SetResultForWriteFinal(msg->VDiskId, abandonProxy);
+            bool enough = FirstRunState.SetResultForWriteFinal(*GInfo, msg->VDiskId, abandonProxy);
             if (enough) {
-                WriteFinalLocally(ctx);
+                if (FirstRunState.GetStep() == EFirstRunStep::STATE__Terminated) {
+                    Finish(ctx);
+                } else {
+                    WriteFinalLocally(ctx);
+                }
             }
         }
 
@@ -463,8 +483,7 @@ namespace NKikimr {
         // WRITE FINAL GUID LOCALLY
         ////////////////////////////////////////////////////////////////////////
         void WriteFinalLocally(const TActorContext &ctx) {
-            LOG_DEBUG(ctx, BS_SYNCER,
-                      VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidFirstRunActor: WriteFinalLocally"));
+            YDB_LOG_DEBUG_CTX(ctx, VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidFirstRunActor: WriteFinalLocally"));
             SUBLOGLINE(NotifyId, ctx, { stream << "FirstRun: WriteFinalLocally"; });
 
             FirstRunState.RunWriteFinalLocally();
@@ -499,8 +518,7 @@ namespace NKikimr {
             auto guid = FirstRunState.GetGuid();
             Y_VERIFY_S(guid, VCtx->VDiskLogPrefix);
             ctx.Send(NotifyId, new TEvSyncerGuidFirstRunDone(guid));
-            LOG_DEBUG(ctx, BS_SYNCER,
-                      VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidFirstRunActor: FINISH"));
+            YDB_LOG_DEBUG_CTX(ctx, VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidFirstRunActor: FINISH"));
             SUBLOGLINE(NotifyId, ctx, { stream << "FirstRun: FINISH"; });
             Die(ctx);
         }
@@ -534,13 +552,27 @@ namespace NKikimr {
         ////////////////////////////////////////////////////////////////////////
         void HandleNoProxies(TEvVGenerationChange::TPtr &ev, const TActorContext &ctx) {
             Y_UNUSED(ctx);
-            // save new Group Info
             GInfo = ev->Get()->NewInfo;
+            if (GInfo->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
+                FirstRunState.ResetQuorum(*GInfo);
+            }
         }
 
         void HandleWhileProxiesRunning(TEvVGenerationChange::TPtr &ev, const TActorContext &ctx) {
             // save new Group Info
             GInfo = ev->Get()->NewInfo;
+            if (GInfo->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
+                FirstRunState.NotifyAliveProxies([&ctx](TVDiskState& peer) {
+                    ctx.Send(peer.ProxyId, new NActors::TEvents::TEvPoisonPill());
+                });
+                FirstRunState.RestartWrites(*GInfo);
+                if (FirstRunState.GetStep() == EFirstRunStep::ACTION_WriteInProgressToQuorum) {
+                    WriteGuidInProgressToQuorum(ctx);
+                } else {
+                    WriteFinalGuidToQuorum(ctx);
+                }
+                return;
+            }
             // reconfigure alive proxies
             const TString& logPrefix = VCtx->VDiskLogPrefix;
             auto reconfigureProxy = [&ctx, &ev, &logPrefix] (TVDiskState& x) {
@@ -560,6 +592,7 @@ namespace NKikimr {
                                 TIntrusivePtr<TBlobStorageGroupInfo> info,
                                 const TActorId &committerId,
                                 const TActorId &notifyId,
+                                EFirstRunMode mode,
                                 EFirstRunStep startStep,
                                 TVDiskEternalGuid guid)
             : TActorBootstrapped<TVDiskGuidFirstRunActor>()
@@ -567,7 +600,7 @@ namespace NKikimr {
             , GInfo(std::move(info))
             , CommitterId(committerId)
             , NotifyId(notifyId)
-            , FirstRunState(VCtx->VDiskLogPrefix, VCtx->ShortSelfVDisk, GInfo->PickTopology(), startStep, guid)
+            , FirstRunState(VCtx->VDiskLogPrefix, VCtx->ShortSelfVDisk, GInfo->PickTopology(), mode, startStep, guid)
         {}
     };
 
@@ -575,9 +608,10 @@ namespace NKikimr {
                                          TIntrusivePtr<TBlobStorageGroupInfo> info,
                                          const TActorId &committerId,
                                          const TActorId &notifyId,
+                                         EFirstRunMode mode,
                                          EFirstRunStep startStep,
                                          TVDiskEternalGuid guid) {
-        return new TVDiskGuidFirstRunActor(std::move(vctx), std::move(info), committerId, notifyId, startStep, guid);
+        return new TVDiskGuidFirstRunActor(std::move(vctx), std::move(info), committerId, notifyId, mode, startStep, guid);
     }
 
 } // NKikimr

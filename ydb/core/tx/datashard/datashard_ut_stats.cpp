@@ -1,6 +1,10 @@
+#include "conflicts_cache.h"
+#include "datashard_active_transaction.h"
 #include "datashard_ut_common_kqp.h"
 #include <ydb/core/tablet_flat/shared_cache_counters.h>
+#include <ydb/core/tablet_flat/shared_cache_events.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
+#include <ydb/core/tx/schemeshard/ut_helpers/helpers_flags_n.h>  // for Y_UNIT_TEST_FLAGS_N
 #include <ydb/core/tablet_flat/shared_sausagecache.h>
 #include <ydb/core/tablet_flat/test/libs/table/test_make.h>
 #include <ydb/core/testlib/actors/block_events.h>
@@ -190,7 +194,7 @@ Y_UNIT_TEST_SUITE(DataShardStats) {
         }
     }
 
-    Y_UNIT_TEST(HistogramStatsCorrect) {
+    Y_UNIT_TEST_FLAGS_N(HistogramStatsCorrect, bool EnableDataShardSplitHistogramSorting, bool EnableDataShardSplitKeySelection, bool EnableDataShardSplitHistogramOmission) {
         const auto gDbStatsDataSizeResolutionBefore = NDataShard::gDbStatsDataSizeResolution;
         const auto gDbStatsRowCountResolutionBefore = NDataShard::gDbStatsRowCountResolution;
         NDataShard::gDbStatsDataSizeResolution = 1; // by page stats
@@ -199,7 +203,12 @@ Y_UNIT_TEST_SUITE(DataShardStats) {
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetEnableDataShardSplitHistogramSorting(EnableDataShardSplitHistogramSorting)
+            .SetEnableDataShardSplitKeySelection(EnableDataShardSplitKeySelection)
+            .SetEnableDataShardSplitHistogramOmission(EnableDataShardSplitHistogramOmission)
+        ;
+        serverSettings.AppConfig->MutableDataShardConfig()->SetStatsReportIntervalSeconds(1);
 
         TServer::TPtr server = new TServer(serverSettings);
         auto& runtime = *server->GetRuntime();
@@ -246,9 +255,15 @@ Y_UNIT_TEST_SUITE(DataShardStats) {
         {
             auto stats = GetTableStats(runtime, shard1, tableId1.PathId.LocalPathId);
 
-            auto dataSizeHistogram = ReadHistogram(stats.GetDataSizeHistogram());
-            TVector<std::pair<ui64, ui64>> expectedDataSizeHistogram = {{475, 7145}, {950, 14290}, {1425, 21435}, {1900, 28580}};
-            UNIT_ASSERT_VALUES_EQUAL(expectedDataSizeHistogram, dataSizeHistogram);
+            if (EnableDataShardSplitHistogramOmission) {
+                UNIT_ASSERT_VALUES_EQUAL(stats.HasDataSizeHistogram(), false);
+            } else {
+                auto dataSizeHistogram = ReadHistogram(stats.GetDataSizeHistogram());
+                TVector<std::pair<ui64, ui64>> expectedDataSizeHistogram = {{475, 7145}, {950, 14290}, {1425, 21435}, {1900, 28580}};
+                UNIT_ASSERT_VALUES_EQUAL(expectedDataSizeHistogram, dataSizeHistogram);
+            }
+
+            UNIT_ASSERT_VALUES_EQUAL(EnableDataShardSplitKeySelection || EnableDataShardSplitHistogramOmission, stats.HasSplitBySizeSuggestedKey());
 
             auto rowCountHistogram = ReadHistogram(stats.GetRowCountHistogram());
             TVector<std::pair<ui64, ui64>> expectedRowCountHistogram = {{475, 475}, {950, 950}, {1425, 1425}, {1900, 1900}};
@@ -930,8 +945,18 @@ Y_UNIT_TEST_SUITE(DataShardStats) {
      *
      * @param[in] testFollower If true, use the follower for testing (the leader otherwise)
      */
-    void VerifyKeySampleCollection(bool testFollower) {
+    void VerifyKeySampleCollection(bool testFollower, bool EnableDataShardSplitHistogramSorting, bool EnableDataShardSplitKeySelection) {
         const ui64 followerId = (testFollower) ? 1 : 0;
+
+        const ui32 expectedSplitProtocolVersion = [&]() {
+            if (EnableDataShardSplitKeySelection) {
+                return 2;
+            } else if (EnableDataShardSplitHistogramSorting) {
+                return 1;
+            } else {
+                return 0;
+            }
+        }();
 
         // Create a table with a single follower
         Cerr << "TEST Creating a sample table" << Endl;
@@ -939,7 +964,11 @@ Y_UNIT_TEST_SUITE(DataShardStats) {
         auto serverSettings = TServerSettings(TPortManager().GetPort(2134))
             .SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetEnableForceFollowers(true);
+            .SetEnableForceFollowers(true)
+            .SetEnableDataShardSplitHistogramSorting(EnableDataShardSplitHistogramSorting)
+            .SetEnableDataShardSplitKeySelection(EnableDataShardSplitKeySelection)
+            .SetEnableDataShardSplitHistogramOmission(false)
+        ;
 
         auto datashardConfig = serverSettings.AppConfig->MutableDataShardConfig();
 
@@ -975,7 +1004,8 @@ Y_UNIT_TEST_SUITE(DataShardStats) {
         UpsertRows(server, senderActorId, 1, 100);
 
         // Before the key sample collection is active, send some reads
-        // for some keys - they should be ignored in subsequent key samples
+        // for some keys - they should be ignored in subsequent key samples.
+        // NOTE: also a follower will not be initialized until the first read
         {
             auto result = KqpSimpleExec(
                 runtime,
@@ -1025,7 +1055,13 @@ Y_UNIT_TEST_SUITE(DataShardStats) {
 
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetFollowerId(), followerId, msg);
             UNIT_ASSERT_VALUES_UNEQUAL_C(result.GetTabletMetrics().GetCPU(), 0, msg);
-            UNIT_ASSERT_C(result.GetTableStats().GetKeyAccessSample().GetBuckets().empty(), msg);
+            UNIT_ASSERT_C(result.GetTableStats().HasCPUWithKeys(), msg);
+            UNIT_ASSERT_C(result.GetTableStats().HasCPUWithoutKeys(), msg);
+            UNIT_ASSERT_VALUES_UNEQUAL_C(result.GetTableStats().GetCPUWithKeys(), 0, msg);
+
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetTableStats().GetSplitProtocolVersion(), expectedSplitProtocolVersion, msg);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetTableStats().HasKeyAccessSample(), false, msg);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetTableStats().HasSplitByLoadSuggestedKey(), false, msg);
         }
 
         // TEST 2: Send EvGetTableStats with the collectKeySample flag set to activate
@@ -1054,7 +1090,12 @@ Y_UNIT_TEST_SUITE(DataShardStats) {
 
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetFollowerId(), followerId, msg);
             UNIT_ASSERT_VALUES_UNEQUAL_C(result.GetTabletMetrics().GetCPU(), 0, msg);
-            UNIT_ASSERT_C(result.GetTableStats().GetKeyAccessSample().GetBuckets().empty(), msg);
+            UNIT_ASSERT_C(result.GetTableStats().HasCPUWithKeys(), msg);
+            UNIT_ASSERT_C(result.GetTableStats().HasCPUWithoutKeys(), msg);
+
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetTableStats().GetSplitProtocolVersion(), expectedSplitProtocolVersion, msg);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetTableStats().HasKeyAccessSample(), false, msg);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetTableStats().HasSplitByLoadSuggestedKey(), false, msg);
         }
 
         // Send some additional reads for new keys - they should be captured
@@ -1104,7 +1145,10 @@ Y_UNIT_TEST_SUITE(DataShardStats) {
 
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetFollowerId(), followerId, msg);
             UNIT_ASSERT_VALUES_UNEQUAL_C(result.GetTabletMetrics().GetCPU(), 0, msg);
-            UNIT_ASSERT_C(result.GetTableStats().GetKeyAccessSample().GetBuckets().empty(), msg);
+
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetTableStats().GetSplitProtocolVersion(), expectedSplitProtocolVersion, msg);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetTableStats().HasKeyAccessSample(), false, msg);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetTableStats().HasSplitByLoadSuggestedKey(), false, msg);
         }
 
         // Wait for the collection statistics to be accumulated
@@ -1150,6 +1194,9 @@ Y_UNIT_TEST_SUITE(DataShardStats) {
             };
 
             UNIT_ASSERT_VALUES_EQUAL_C(keyAccessSample, expectedKeyAccessSample, msg);
+
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetTableStats().GetSplitProtocolVersion(), expectedSplitProtocolVersion, msg);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetTableStats().HasSplitByLoadSuggestedKey(), EnableDataShardSplitKeySelection, msg);
         }
 
         // TEST 5: Send EvGetTableStats with the collectKeySample flag set to extend
@@ -1424,22 +1471,277 @@ Y_UNIT_TEST_SUITE(DataShardStats) {
 
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetFollowerId(), followerId, msg);
             UNIT_ASSERT_VALUES_UNEQUAL_C(result.GetTabletMetrics().GetCPU(), 0, msg);
-            UNIT_ASSERT_C(result.GetTableStats().GetKeyAccessSample().GetBuckets().empty(), msg);
+
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetTableStats().GetSplitProtocolVersion(), expectedSplitProtocolVersion, msg);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetTableStats().HasKeyAccessSample(), false, msg);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetTableStats().HasSplitByLoadSuggestedKey(), false, msg);
         }
     }
 
     /**
      * Verify that the key sample collection works correctly for the leader.
      */
-    Y_UNIT_TEST(CollectKeySampleLeader) {
-        VerifyKeySampleCollection(false /* testFollower */);
+    Y_UNIT_TEST_FLAGS_N(CollectKeySampleLeader, bool EnableDataShardSplitHistogramSorting, bool EnableDataShardSplitKeySelection) {
+        VerifyKeySampleCollection(false /* testFollower */, EnableDataShardSplitHistogramSorting, EnableDataShardSplitKeySelection);
     }
 
     /**
      * Verify that the key sample collection works correctly for the follower.
      */
-    Y_UNIT_TEST(CollectKeySampleFollower) {
-        VerifyKeySampleCollection(true /* testFollower */);
+    Y_UNIT_TEST_FLAGS_N(CollectKeySampleFollower, bool EnableDataShardSplitHistogramSorting, bool EnableDataShardSplitKeySelection) {
+        VerifyKeySampleCollection(true /* testFollower */, EnableDataShardSplitHistogramSorting, EnableDataShardSplitKeySelection);
+    }
+
+    // Verify that TableStats.SplitByLoadSuggestedKey is set but empty when split boundary can't be selected from the data.
+    Y_UNIT_TEST_FLAGS_N(SplitByLoadSuggestedKeyIsEmptyOnNotEnoughData, bool Follower, bool EnableDataShardSplitHistogramOmission) {
+        const ui64 followerId = (Follower ? 1 : 0);
+
+        const ui32 collectionMinInterval = 5;
+        const ui32 collectionMaxInterval = 30;
+        const ui32 collectionValidInterval = 15;
+
+        auto serverSettings = TServerSettings(TPortManager().GetPort(2134))
+            .SetDomainName("Root")
+            .SetUseRealThreads(false)
+            .SetEnableForceFollowers(true)
+            .SetEnableDataShardSplitHistogramSorting(true)
+            .SetEnableDataShardSplitKeySelection(true)
+            .SetEnableDataShardSplitHistogramOmission(EnableDataShardSplitHistogramOmission)
+        ;
+
+        const ui32 expectedSplitProtocolVersion = (EnableDataShardSplitHistogramOmission ? 3 : 2);
+
+        {
+            auto datashardConfig = serverSettings.AppConfig->MutableDataShardConfig();
+            datashardConfig->SetKeyAccessSampleCollectionMinIntervalSeconds(collectionMinInterval);
+            datashardConfig->SetKeyAccessSampleCollectionMaxIntervalSeconds(collectionMaxInterval);
+            datashardConfig->SetKeyAccessSampleValidityIntervalSeconds(collectionValidInterval);
+        }
+
+        TServer::TPtr server = new TServer(serverSettings);
+        auto& runtime = *(server->GetRuntime());
+        auto senderActorId = runtime.AllocateEdgeActor();
+
+        runtime.SetLogPriority(NKikimrServices::TX_DATASHARD, NLog::PRI_TRACE);
+
+        InitRoot(server, senderActorId);
+
+        // Create a table with a single follower
+        Cerr << "TEST Creating a sample table" << Endl;
+
+        auto [shards, tableId] = CreateShardedTable(
+            server,
+            senderActorId,
+            "/Root",
+            "table-1",
+            TShardedTableOptions()
+                .Followers(1)
+        );
+
+        const auto shardId = shards.at(0);
+
+        // Populate it with some fake data
+        Cerr << "TEST Populating the table with test data" << Endl;
+        UpsertRows(server, senderActorId, 1, 100);
+
+        auto readSingleKey = [&](ui32 key) {
+            for (auto i : xrange(3)) {
+                Y_UNUSED(i);
+                auto result = KqpSimpleExec(
+                    runtime,
+                    Sprintf("SELECT key FROM `/Root/table-1` WHERE (key = %u)", key),
+                    Follower /* staleRo */,
+                    "/Root"
+                );
+
+                UNIT_ASSERT_VALUES_EQUAL(
+                    result,
+                    Sprintf("{ items { uint32_value: %u } }", key)
+                );
+            }
+        };
+
+        if (Follower) {
+            Cerr << "TEST Read the follower to initialize" << Endl;
+            // Read from the follower to make it know the table it serves.
+            readSingleKey(10);
+        }
+
+        // Send EvGetTableStats with the collectKeySample flag set to activate
+        // the collection of the key access statistics.
+        //
+        // EXPECTED RESULT: No suggested split key in the EvGetTableStatsResult response
+        // because the collection has not been running long enough
+        const auto collectionStartTime = runtime.GetCurrentTime();
+
+        {
+            const TString msg = (
+                "TEST EvGetTableStats(collectKeySample=true) "
+                "to activate the key collection"
+            );
+
+            Cerr << msg << Endl;
+
+            auto result = SendEvTableStats(
+                runtime,
+                senderActorId,
+                shardId,
+                tableId.PathId.LocalPathId,
+                true /* collectKeySample */,
+                Follower /* toFollower */
+            );
+
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetFollowerId(), followerId, msg);
+
+            const auto& tableStats = result.GetTableStats();
+            UNIT_ASSERT_VALUES_EQUAL_C(tableStats.GetSplitProtocolVersion(), expectedSplitProtocolVersion, msg);
+
+            UNIT_ASSERT_VALUES_EQUAL_C(tableStats.HasKeyAccessSample(), false, msg);
+
+            UNIT_ASSERT_VALUES_EQUAL_C(tableStats.HasSplitByLoadSuggestedKey(), false, msg);
+        }
+
+        // Send reads for a single key -- they should be captured in the key access sample.
+        readSingleKey(12);
+
+        // Wait for the collection statistics to be accumulated
+        //
+        // NOTE: This is exactly min interval + 1 seconds from the moment
+        // the key collection was started to ignore the time
+        // spent on executing the above SELECT queries
+        runtime.SimulateSleep(
+            TDuration::Seconds(collectionMinInterval + 1)
+                - (runtime.GetCurrentTime() - collectionStartTime)
+        );
+
+        // Send EvGetTableStats after the minimal collection time has passed.
+        //
+        // EXPECTED RESULT: The key access sample in the EvGetTableStatsResult response
+        // is populated, split key present but is empty as it can't be selected
+        // from a single key access histogram.
+        {
+            const TString msg = (
+                "TEST EvGetTableStats(collectKeySample=false) "
+                "after first key reads"
+            );
+
+            Cerr << msg << Endl;
+
+            auto result = SendEvTableStats(
+                runtime,
+                senderActorId,
+                shardId,
+                tableId.PathId.LocalPathId,
+                true /* collectKeySample */,
+                Follower /* toFollower */
+            );
+
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetFollowerId(), followerId, msg);
+
+            const auto& tableStats = result.GetTableStats();
+            UNIT_ASSERT_VALUES_EQUAL_C(tableStats.GetSplitProtocolVersion(), expectedSplitProtocolVersion, msg);
+
+            UNIT_ASSERT_VALUES_EQUAL_C(tableStats.HasKeyAccessSample(), !EnableDataShardSplitHistogramOmission, msg);
+            if (!EnableDataShardSplitHistogramOmission) {
+                const auto keyAccessSample = ReadHistogram(tableStats.GetKeyAccessSample());
+                const TVector<std::pair<ui64, ui64>> expectedKeyAccessSample = {
+                    {12, 3},
+                };
+                UNIT_ASSERT_VALUES_EQUAL_C(keyAccessSample, expectedKeyAccessSample, msg);
+            }
+
+            UNIT_ASSERT_VALUES_EQUAL_C(tableStats.HasSplitByLoadSuggestedKey(), true, msg);
+            UNIT_ASSERT_VALUES_EQUAL_C(tableStats.GetSplitByLoadSuggestedKey().empty(), true, msg);
+        }
+
+        // Send additional reads for a second single key.
+        readSingleKey(14);
+
+        // Send EvGetTableStats to get updated stats, stats collection is still active.
+        //
+        // EXPECTED RESULT: The key access sample in the EvGetTableStatsResult response
+        // is updated, split key present but is empty as it still can't be selected
+        // from a two key access histogram.
+        {
+            const TString msg = (
+                "TEST EvGetTableStats(collectKeySample=false) "
+                "after second key reads"
+            );
+
+            Cerr << msg << Endl;
+
+            auto result = SendEvTableStats(
+                runtime,
+                senderActorId,
+                shardId,
+                tableId.PathId.LocalPathId,
+                true /* collectKeySample */,
+                Follower /* toFollower */
+            );
+
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetFollowerId(), followerId, msg);
+
+            const auto& tableStats = result.GetTableStats();
+            UNIT_ASSERT_VALUES_EQUAL_C(tableStats.GetSplitProtocolVersion(), expectedSplitProtocolVersion, msg);
+
+            UNIT_ASSERT_VALUES_EQUAL_C(tableStats.HasKeyAccessSample(), !EnableDataShardSplitHistogramOmission, msg);
+            if (!EnableDataShardSplitHistogramOmission) {
+                const auto keyAccessSample = ReadHistogram(tableStats.GetKeyAccessSample());
+                const TVector<std::pair<ui64, ui64>> expectedKeyAccessSample = {
+                    {12, 3},
+                    {14, 3},
+                };
+                UNIT_ASSERT_VALUES_EQUAL_C(keyAccessSample, expectedKeyAccessSample, msg);
+            }
+
+            UNIT_ASSERT_VALUES_EQUAL_C(tableStats.HasSplitByLoadSuggestedKey(), true, msg);
+            UNIT_ASSERT_VALUES_EQUAL_C(tableStats.GetSplitByLoadSuggestedKey().empty(), true, msg);
+        }
+
+        // Send additional reads for a third single key.
+        readSingleKey(16);
+
+        // Send EvGetTableStats to get updated stats, stats collection is still active.
+        //
+        // EXPECTED RESULT: The key access sample in the EvGetTableStatsResult response
+        // is updated, split key present and is non empty as 3 entries is enough to
+        // select a split key from.
+        {
+            const TString msg = (
+                "TEST EvGetTableStats(collectKeySample=false) "
+                "after third key reads"
+            );
+
+            Cerr << msg << Endl;
+
+            auto result = SendEvTableStats(
+                runtime,
+                senderActorId,
+                shardId,
+                tableId.PathId.LocalPathId,
+                true /* collectKeySample */,
+                Follower /* toFollower */
+            );
+
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetFollowerId(), followerId, msg);
+
+            const auto& tableStats = result.GetTableStats();
+            UNIT_ASSERT_VALUES_EQUAL_C(tableStats.GetSplitProtocolVersion(), expectedSplitProtocolVersion, msg);
+
+            UNIT_ASSERT_VALUES_EQUAL_C(tableStats.HasKeyAccessSample(), !EnableDataShardSplitHistogramOmission, msg);
+            if (!EnableDataShardSplitHistogramOmission) {
+                const auto keyAccessSample = ReadHistogram(tableStats.GetKeyAccessSample());
+                const TVector<std::pair<ui64, ui64>> expectedKeyAccessSample = {
+                    {12, 3},
+                    {14, 3},
+                    {16, 3},
+                };
+                UNIT_ASSERT_VALUES_EQUAL_C(keyAccessSample, expectedKeyAccessSample, msg);
+            }
+
+            UNIT_ASSERT_VALUES_EQUAL_C(tableStats.HasSplitByLoadSuggestedKey(), true, msg);
+            UNIT_ASSERT_VALUES_EQUAL_C(tableStats.GetSplitByLoadSuggestedKey().empty(), false, msg);
+        }
     }
 
     /**
@@ -1516,6 +1818,373 @@ Y_UNIT_TEST_SUITE(DataShardStats) {
      */
     Y_UNIT_TEST(GetInfoFollower) {
         VerifyGetInfo(true /* testFollower */);
+    }
+
+    /**
+     * Send the EvGetTableStats message to the leader and return the reported table stats.
+     *
+     * Verifies that CPUWithKeys and CPUWithoutKeys are reported if and only if
+     * the total CPU usage is reported, so that schemeshard can tell
+     * "not measured yet" from "no load of operations with keys".
+     *
+     * @param[in] expectReady If true, the CPU usage must be already measured
+     */
+    NKikimrTableStats::TTableStats GetCpuUsageStats(
+        TTestActorRuntime& runtime,
+        TActorId sender,
+        ui64 shardId,
+        ui64 tableId,
+        const TString& label,
+        bool expectReady = true
+    ) {
+        auto result = SendEvTableStats(runtime, sender, shardId, tableId, false /* collectKeySample */, false /* toFollower */);
+        const auto& tableStats = result.GetTableStats();
+        const bool hasCpu = result.GetTabletMetrics().HasCPU();
+
+        UNIT_ASSERT_VALUES_EQUAL_C(tableStats.HasCPUWithKeys(), hasCpu, label);
+        UNIT_ASSERT_VALUES_EQUAL_C(tableStats.HasCPUWithoutKeys(), hasCpu, label);
+        if (hasCpu) {
+            UNIT_ASSERT_VALUES_EQUAL_C(
+                result.GetTabletMetrics().GetCPU(),
+                tableStats.GetCPUWithKeys() + tableStats.GetCPUWithoutKeys(),
+                label);
+        }
+        if (expectReady) {
+            UNIT_ASSERT_C(hasCpu, label);
+        }
+
+        Cerr << "TEST " << label
+            << ": CPU=" << result.GetTabletMetrics().GetCPU()
+            << ", CPUWithKeys=" << tableStats.GetCPUWithKeys()
+            << ", CPUWithoutKeys=" << tableStats.GetCPUWithoutKeys()
+            << Endl;
+
+        return tableStats;
+    }
+
+    /**
+     * Upload rows with keys [firstKey, lastKey] directly via the raw EvUploadRowsRequest
+     * protocol (TTxUploadRows), bypassing KQP/TxProxy entirely.
+     */
+    void UploadRows(
+        TServer::TPtr server,
+        TActorId sender,
+        ui64 shardId,
+        const TString& tableName,
+        ui32 firstKey,
+        ui32 lastKey,
+        ui32 rowsPerRequest
+    ) {
+        auto& runtime = *server->GetRuntime();
+
+        auto [tables, ownerId] = GetTables(server, shardId);
+        const auto& userTable = tables.at(tableName);
+        const auto& description = userTable.GetDescription();
+
+        std::set<ui32> keyColumnIds(
+            description.GetKeyColumnIds().begin(),
+            description.GetKeyColumnIds().end()
+        );
+
+        for (ui32 chunkStart = firstKey; chunkStart <= lastKey; chunkStart += rowsPerRequest) {
+            auto request = std::make_unique<TEvDataShard::TEvUploadRowsRequest>();
+            auto& record = request->Record;
+            record.SetTableId(userTable.GetPathId());
+
+            auto& rowScheme = *record.MutableRowScheme();
+            for (const auto& column : description.GetColumns()) {
+                if (!keyColumnIds.contains(column.GetId())) {
+                    rowScheme.AddValueColumnIds(column.GetId());
+                }
+            }
+            for (auto columnId : keyColumnIds) {
+                rowScheme.AddKeyColumnIds(columnId);
+            }
+
+            const ui32 chunkEnd = std::min(chunkStart + rowsPerRequest, lastKey + 1);
+            for (ui32 key = chunkStart; key < chunkEnd; ++key) {
+                TVector<TCell> keyCells(keyColumnIds.size(), TCell::Make(key));
+                TVector<TCell> valueCells(description.ColumnsSize() - keyColumnIds.size(), TCell::Make(key));
+
+                auto& row = *record.AddRows();
+                row.SetKeyColumns(TSerializedCellVec::Serialize(keyCells));
+                row.SetValueColumns(TSerializedCellVec::Serialize(valueCells));
+            }
+
+            runtime.SendToPipe(shardId, sender, request.release(), 0, GetPipeConfigWithRetries());
+
+            auto ev = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvUploadRowsResponse>(sender);
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetStatus(), 0);
+        }
+    }
+
+    /**
+     * Verify that UPSERT and SELECT contribute to CPUWithKeys and that the
+     * measured load decays toward the idle baseline once user requests stop.
+     */
+    Y_UNIT_TEST(CpuUsageAttributedToKeyedOperations) {
+        TPortManager pm;
+        TServerSettings serverSettings(pm.GetPort(2134));
+        serverSettings.SetDomainName("Root")
+            .SetUseRealThreads(false);
+
+        TServer::TPtr server = new TServer(serverSettings);
+        auto& runtime = *server->GetRuntime();
+        auto sender = runtime.AllocateEdgeActor();
+
+        InitRoot(server, sender);
+
+        auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", 1);
+        const auto shardId = shards.at(0);
+
+        auto sampleStats = [&](const TString& label) {
+            return GetCpuUsageStats(runtime, sender, shardId, tableId.PathId.LocalPathId, label);
+        };
+
+        // Right after the start the total CPU usage is not measured yet,
+        // so the split one must not be reported either.
+        GetCpuUsageStats(runtime, sender, shardId, tableId.PathId.LocalPathId, "right after start", false /* expectReady */);
+
+        // Let the shard settle down (past the first decaying-average window)
+        // before taking the initial, mostly idle sample.
+        runtime.SimulateSleep(TDuration::Seconds(20));
+        auto idleBefore = sampleStats("idle before any load");
+
+        // A plain UPSERT is a keyed write (goes through TTxWrite/TTxProposeTransactionBase
+        // with HasUserTableKeys()).
+        UpsertRows(server, sender, 1, 500);
+        runtime.SimulateSleep(TDuration::Seconds(20));
+        auto afterWrite = sampleStats("after a keyed UPSERT");
+
+        UNIT_ASSERT_GT(afterWrite.GetCPUWithKeys(), idleBefore.GetCPUWithKeys());
+        UNIT_ASSERT_GT(afterWrite.GetCPUWithKeys(), afterWrite.GetCPUWithoutKeys());
+
+        // A plain SELECT by key range is a keyed read (goes through the read
+        // iterator: TTxReadViaPipeline/TTxReadContinue).
+        auto selectResult = KqpSimpleExec(
+            runtime,
+            "SELECT COUNT(*) FROM `/Root/table-1` WHERE key >= 1 AND key <= 500"
+        );
+        Y_UNUSED(selectResult);
+        runtime.SimulateSleep(TDuration::Seconds(20));
+        auto afterRead = sampleStats("after a keyed SELECT");
+
+        UNIT_ASSERT_GT(afterRead.GetCPUWithKeys(), afterRead.GetCPUWithoutKeys());
+
+        runtime.SimulateSleep(TDuration::Seconds(60));
+        auto idleAfter = sampleStats("idle after the load stopped");
+
+        UNIT_ASSERT_LT(idleAfter.GetCPUWithKeys(), afterRead.GetCPUWithKeys());
+    }
+
+    Y_UNIT_TEST(DeferredWriteConflictsAreKeyedOperations) {
+        TConflictsCache::TTxFindWriteConflicts tx(nullptr, 1);
+        const NTabletFlatExecutor::ITransaction& transaction = tx;
+        UNIT_ASSERT(transaction.IsKeyedOperation());
+    }
+
+    Y_UNIT_TEST(DistributedEraseKeepsCpuClassificationAfterUnloadingKeys) {
+        for (bool hasKeys : {false, true}) {
+            TActiveTransaction tx(TBasicOpInfo(EOperationKind::DistributedErase, 0, 0, TInstant::Zero(), 1));
+            UNIT_ASSERT(tx.HasUserTableKeys()); // the payload is not loaded yet
+
+            NKikimrTxDataShard::TDistributedEraseTransaction body;
+            auto* rows = body.MutableEraseRowsRequest();
+            rows->SetTableId(1);
+            rows->AddKeyColumnIds(1);
+            if (hasKeys) {
+                rows->AddKeyColumns(TSerializedCellVec::Serialize({TCell::Make(ui32(1))}));
+            }
+            tx.SetTxBody(body.SerializeAsString());
+            UNIT_ASSERT(tx.BuildDistributedEraseTx());
+            UNIT_ASSERT_VALUES_EQUAL(tx.HasUserTableKeys(), hasKeys);
+
+            tx.ClearTxBody();
+            tx.ClearDistributedEraseTx();
+            UNIT_ASSERT_VALUES_EQUAL(tx.HasUserTableKeys(), hasKeys);
+        }
+    }
+
+    /**
+     * Verify that direct BulkUpsert requests with row keys contribute to CPUWithKeys.
+     */
+    Y_UNIT_TEST(BulkUpsertIsKeyedOperation) {
+        TPortManager pm;
+        TServerSettings serverSettings(pm.GetPort(2134));
+        serverSettings.SetDomainName("Root")
+            .SetUseRealThreads(false);
+
+        TServer::TPtr server = new TServer(serverSettings);
+        auto& runtime = *server->GetRuntime();
+        auto sender = runtime.AllocateEdgeActor();
+
+        InitRoot(server, sender);
+
+        auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", 1);
+        const auto shardId = shards.at(0);
+
+        auto sampleStats = [&](const TString& label) {
+            return GetCpuUsageStats(runtime, sender, shardId, tableId.PathId.LocalPathId, label);
+        };
+
+        runtime.SimulateSleep(TDuration::Seconds(20));
+        auto idleBefore = sampleStats("idle before any load");
+
+        // Each TTxUploadRows commit is very cheap (no query engine, no locks,
+        // no distributed transaction machinery), so a large number of rows,
+        // split into many separate requests/commits, is needed for its keyed
+        // CPU to reliably stand out above the constant-rate keyless background
+        // bookkeeping tick (see TDataShard::CollectCpuUsage) accumulated over
+        // the same sampling window.
+        UploadRows(server, sender, shardId, "table-1", 1, 50'000, 1000);
+
+        runtime.SimulateSleep(TDuration::Seconds(20));
+        auto afterBulkUpsert = sampleStats("after a BulkUpsert (TTxUploadRows)");
+
+        UNIT_ASSERT_GT(afterBulkUpsert.GetCPUWithKeys(), idleBefore.GetCPUWithKeys());
+        UNIT_ASSERT_GT(afterBulkUpsert.GetCPUWithKeys(), afterBulkUpsert.GetCPUWithoutKeys());
+    }
+
+    /**
+     * Verify that a rollback of locks without user operations (the way KQP removes
+     * locks of read-only transactions) is counted as an operation without keys,
+     * even though it accesses keys of the system locks table.
+     */
+    Y_UNIT_TEST(LockRollbackIsKeylessOperation) {
+        TPortManager pm;
+        TServerSettings serverSettings(pm.GetPort(2134));
+        serverSettings.SetDomainName("Root")
+            .SetUseRealThreads(false);
+
+        TServer::TPtr server = new TServer(serverSettings);
+        auto& runtime = *server->GetRuntime();
+        auto sender = runtime.AllocateEdgeActor();
+
+        InitRoot(server, sender);
+
+        auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", 1);
+        const auto shardId = shards.at(0);
+
+        auto sampleStats = [&](const TString& label) {
+            return GetCpuUsageStats(runtime, sender, shardId, tableId.PathId.LocalPathId, label);
+        };
+
+        runtime.SimulateSleep(TDuration::Seconds(20));
+        auto idleBefore = sampleStats("idle before any load");
+
+        // Each rollback is cheap, so many of them are needed to stand out above
+        // the background bookkeeping (see TDataShard::CollectCpuUsage)
+        const ui64 rollbackCount = 1000;
+        for (ui64 i = 0; i < rollbackCount; ++i) {
+            auto request = std::make_unique<NEvents::TDataEvents::TEvWrite>(NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+            auto& kqpLocks = *request->Record.MutableLocks();
+            kqpLocks.SetOp(NKikimrDataEvents::TKqpLocks::Rollback);
+
+            auto& lock = *kqpLocks.AddLocks();
+            lock.SetLockId(1000 + i);
+            lock.SetDataShard(shardId);
+            lock.SetGeneration(1);
+            lock.SetCounter(1);
+            lock.SetSchemeShard(tableId.PathId.OwnerId);
+            lock.SetPathId(tableId.PathId.LocalPathId);
+
+            Write(runtime, sender, shardId, std::move(request), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        }
+
+        runtime.SimulateSleep(TDuration::Seconds(20));
+        auto afterRollbacks = sampleStats("after lock rollbacks");
+
+        UNIT_ASSERT_GT(afterRollbacks.GetCPUWithoutKeys(), idleBefore.GetCPUWithoutKeys());
+        UNIT_ASSERT_GT(afterRollbacks.GetCPUWithoutKeys(), afterRollbacks.GetCPUWithKeys());
+    }
+
+    /**
+     * Verify that a read which waits for a conflicting planned transaction, and then
+     * is executed by TTxProgressTransaction, is counted as an operation with keys.
+     */
+    Y_UNIT_TEST(ReadWaitingForDependenciesIsKeyedOperation) {
+        TPortManager pm;
+        TServerSettings serverSettings(pm.GetPort(2134));
+        serverSettings.SetDomainName("Root")
+            .SetUseRealThreads(false)
+            // We need to block transactions with readsets
+            .SetEnableDataShardVolatileTransactions(false);
+
+        TServer::TPtr server = new TServer(serverSettings);
+        auto& runtime = *server->GetRuntime();
+        auto sender = runtime.AllocateEdgeActor();
+
+        InitRoot(server, sender);
+
+        auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", 1);
+        CreateShardedTable(server, sender, "/Root", "table-2", 1);
+        const auto shardId = shards.at(0);
+        const auto shardActor = ResolveTablet(runtime, shardId);
+
+        auto sampleStats = [&](const TString& label) {
+            return GetCpuUsageStats(runtime, sender, shardId, tableId.PathId.LocalPathId, label);
+        };
+
+        // Keep each read small enough to be executed by a single transaction
+        const ui32 rowCount = 5000;
+        UploadRows(server, sender, shardId, "table-1", 1, rowCount, 1000);
+        ExecSQL(server, sender, "UPSERT INTO `/Root/table-2` (key, value) VALUES (1, 10), (2, 20), (3, 30);");
+
+        // Let CPU usage of the load above decay
+        runtime.SimulateSleep(TDuration::Seconds(60));
+        sampleStats("idle before reads");
+
+        // Block a distributed transaction writing to table-1 until it gets a readset
+        ui64 blockedStep = 0;
+        std::vector<TEvTxProcessing::TEvReadSet::TPtr> readSets;
+        auto captureReadSets = runtime.AddObserver<TEvTxProcessing::TEvReadSet>([&](TEvTxProcessing::TEvReadSet::TPtr& ev) {
+            if (ev->GetRecipientRewrite() == shardActor) {
+                Cerr << "... captured readset for " << ev->GetRecipientRewrite() << Endl;
+                blockedStep = ev->Get()->Record.GetStep();
+                readSets.push_back(std::move(ev));
+            }
+        });
+
+        auto upsertFuture = KqpSimpleSend(runtime, R"(
+            UPSERT INTO `/Root/table-1` SELECT * FROM `/Root/table-2`;
+        )");
+
+        WaitFor(runtime, [&]{ return readSets.size() > 0; }, "readset");
+        captureReadSets.Remove();
+
+        // Reads at the blocked step must wait for the blocked transaction,
+        // so most of their work is done after it completes
+        const ui32 readCount = 20;
+        const auto description = GetTables(server, shardId).first.at("table-1").GetDescription();
+        for (ui32 readId = 1; readId <= readCount; ++readId) {
+            auto request = GetBaseReadRequest(tableId, description, readId, NKikimrDataEvents::FORMAT_ARROW, TRowVersion(blockedStep, Max<ui64>()));
+            AddFullRangeQuery(*request);
+            SendReadAsync(server, shardId, request.release(), sender);
+        }
+
+        UNIT_ASSERT(!WaitReadResult(server, TDuration::MilliSeconds(100)));
+
+        for (auto& ev : readSets) {
+            runtime.Send(ev.Release(), 0, true);
+        }
+        readSets.clear();
+
+        UNIT_ASSERT_VALUES_EQUAL(FormatResult(AwaitResponse(runtime, std::move(upsertFuture))), "<empty>");
+
+        ui32 finishedReads = 0;
+        while (finishedReads < readCount) {
+            auto result = WaitReadResult(server);
+            UNIT_ASSERT(result);
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+            if (result->Record.GetFinished()) {
+                ++finishedReads;
+            }
+        }
+
+        runtime.SimulateSleep(TDuration::Seconds(20));
+        auto afterReads = sampleStats("after reads waiting for dependencies");
+
+        UNIT_ASSERT_GT(afterReads.GetCPUWithKeys(), afterReads.GetCPUWithoutKeys());
     }
 }
 

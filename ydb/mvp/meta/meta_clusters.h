@@ -1,4 +1,10 @@
 #pragma once
+#include "meta_versions.h"
+
+#include <ydb/mvp/core/core_ydb.h>
+#include <ydb/mvp/core/core_ydb_impl.h>
+#include <ydb/mvp/core/merger.h>
+
 #include <util/generic/hash_set.h>
 #include <ydb/library/actors/core/actorsystem.h>
 #include <ydb/library/actors/core/actor.h>
@@ -22,10 +28,6 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_scripting.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
-#include <ydb/mvp/core/core_ydb.h>
-#include <ydb/mvp/core/core_ydb_impl.h>
-#include "meta_versions.h"
-#include <ydb/mvp/core/merger.h>
 
 namespace NMVP {
 
@@ -72,7 +74,7 @@ public:
     void Handle(TEvPrivate::TEvCreateSessionResult::TPtr event, const NActors::TActorContext& ctx) {
         const NYdb::NTable::TCreateSessionResult& result(event->Get()->Result);
         if (result.IsSuccess()) {
-            LOG_DEBUG_S(ctx, EService::MVP, "MetaClusters: got session, making query");
+            YDB_LOG_DEBUG_CTX_COMP(ctx, EService::MVP, "MetaClusters: got session, making query");
 
             auto session = result.GetSession();
             TString query = TStringBuilder() << "SELECT * FROM `" + Location.RootDomain + "/ydb/MasterClusterExt.db`";
@@ -90,7 +92,8 @@ public:
                 actorSystem->Send(actorId, new TEvPrivate::TEvDataQueryResult(res.ExtractValue()));
             });
         } else {
-            LOG_ERROR_S(ctx, EService::MVP, "MetaClusters: failed to get session: " << static_cast<NYdb::TStatus>(result));
+            YDB_LOG_ERROR_CTX_COMP(ctx, EService::MVP, "MetaClusters: failed to get session",
+                {"status", static_cast<NYdb::TStatus>(result)});
 
             auto response = CreateStatusResponse(Request.Request, result);
             ctx.Send(Request.Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(response));
@@ -180,7 +183,7 @@ public:
     }
 
     void CollectClustersData(const NActors::TActorContext& ctx) {
-        LOG_DEBUG_S(ctx, EService::MVP, "MetaClusters: collecting clusters data");
+        YDB_LOG_DEBUG_CTX_COMP(ctx, EService::MVP, "MetaClusters: collecting clusters data");
 
         NJson::TJsonValue root;
         NJson::TJsonValue& clusters = root["clusters"];
@@ -261,7 +264,8 @@ public:
         VersionInfoCache = std::move(event->Get()->Result);
         // we conseal any errors with version info cache because version info isn't that critical
 
-        LOG_DEBUG_S(ctx, EService::MVP, "MetaClusters: got version info data" << (VersionInfoCache ? "" : " (empty)"));
+        YDB_LOG_DEBUG_CTX_COMP(ctx, EService::MVP, "MetaClusters: got version info data",
+            {"versionInfoCache", (VersionInfoCache ? "" : " (empty)")});
 
         if (QueryCount == 0) {
             CollectClustersData(ctx);
@@ -274,14 +278,15 @@ public:
             --QueryCount;
             ClusterListResultSet = std::move(result.GetResultSet(0));
 
-            LOG_DEBUG_S(ctx, EService::MVP, "MetaClusters: got cluster list");
+            YDB_LOG_DEBUG_CTX_COMP(ctx, EService::MVP, "MetaClusters: got cluster list");
 
             if (QueryCount == 0) {
                 CollectClustersData(ctx);
             }
 
         } else {
-            LOG_ERROR_S(ctx, EService::MVP, "MetaClusters: failed to get cluster list: " << static_cast<NYdb::TStatus>(result));
+            YDB_LOG_ERROR_CTX_COMP(ctx, EService::MVP, "MetaClusters: failed to get cluster list",
+                {"status", static_cast<NYdb::TStatus>(result)});
 
             NHttp::THttpOutgoingResponsePtr response = CreateStatusResponse(Request.Request, result);
             ctx.Send(Request.Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(response));
@@ -290,7 +295,7 @@ public:
     }
 
     void HandleTimeout(const NActors::TActorContext& ctx) {
-        LOG_ERROR_S(ctx, EService::MVP, "MetaClusters: timeout, sending error");
+        YDB_LOG_ERROR_CTX_COMP(ctx, EService::MVP, "MetaClusters: timeout, sending error");
 
         ctx.Send(Request.Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(Request.Request->CreateResponseGatewayTimeout()));
         Die(ctx);

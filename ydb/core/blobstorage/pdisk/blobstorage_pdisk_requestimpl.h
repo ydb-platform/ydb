@@ -10,6 +10,8 @@
 #include "blobstorage_pdisk_impl_metadata.h"
 
 #include <ydb/core/blobstorage/base/vdisk_priorities.h>
+
+#include <atomic>
 #include <ydb/core/blobstorage/lwtrace_probes/blobstorage_probes.h>
 #include <ydb/core/blobstorage/crypto/secured_block.h>
 #include <ydb/library/schlab/schine/job_kind.h>
@@ -137,7 +139,9 @@ public:
     TActorId WhiteboardProxyId;
     ui32 SlotId;
     ui32 GroupSizeInUnits;
-    bool GetDiskFd;
+    bool GetUringRouterClient;
+    ui32 UringIdleSpinUs;
+    bool UringDevNullMode;
 
     TYardInit(const NPDisk::TEvYardInit &ev, const TActorId &sender, TAtomicBase reqIdx)
         : TRequestBase(sender, TReqId(TReqId::YardInit, reqIdx), 0, ev.OwnerRound, NPriInternal::Other)
@@ -147,7 +151,9 @@ public:
         , WhiteboardProxyId(ev.WhiteboardProxyId)
         , SlotId(ev.SlotId)
         , GroupSizeInUnits(ev.GroupSizeInUnits)
-        , GetDiskFd(ev.GetDiskFd)
+        , GetUringRouterClient(ev.GetUringRouterClient)
+        , UringIdleSpinUs(ev.UringIdleSpinUs)
+        , UringDevNullMode(ev.UringDevNullMode)
     {}
 
     ERequestType GetType() const override {
@@ -167,7 +173,9 @@ public:
         str << " PDiskGuid# " << PDiskGuid;
         str << " SlotId# " << SlotId;
         str << " GroupSizeInUnits# " << GroupSizeInUnits;
-        str << " GetDiskFd# " << GetDiskFd;
+        str << " GetUringRouterClient# " << GetUringRouterClient;
+        str << " UringIdleSpinUs# " << UringIdleSpinUs;
+        str << " UringDevNullMode# " << UringDevNullMode;
         str << "}";
         return str.Str();
     }
@@ -187,6 +195,42 @@ public:
 
     ERequestType GetType() const override {
         return ERequestType::RequestYardResize;
+    }
+};
+
+//
+// TCompactionBidder
+//
+class TCompactionBidder : public TRequestBase {
+public:
+    const NPDisk::TEvCompactionBidder::EKind Kind;
+    const ui32 BidderId;
+    const ui64 RoundId;
+    const bool HasCandidate;
+    const ui32 NeedChunks;
+    const ui32 FreeChunks;
+
+    TCompactionBidder(const NPDisk::TEvCompactionBidder &ev, const TActorId &sender, TAtomicBase reqIdx)
+        : TRequestBase(sender, TReqId(TReqId::CompactionBidder, reqIdx), ev.Owner, ev.OwnerRound, NPriInternal::Other)
+        , Kind(ev.Kind)
+        , BidderId(ev.BidderId)
+        , RoundId(ev.RoundId)
+        , HasCandidate(ev.HasCandidate)
+        , NeedChunks(ev.NeedChunks)
+        , FreeChunks(ev.FreeChunks)
+    {}
+
+    std::unique_ptr<NPDisk::TEvCompactionBidder> ToEvent() const {
+        auto ev = std::make_unique<NPDisk::TEvCompactionBidder>(Kind, Owner, OwnerRound, BidderId);
+        ev->RoundId = RoundId;
+        ev->HasCandidate = HasCandidate;
+        ev->NeedChunks = NeedChunks;
+        ev->FreeChunks = FreeChunks;
+        return ev;
+    }
+
+    ERequestType GetType() const override {
+        return ERequestType::RequestCompactionBidder;
     }
 };
 
@@ -402,11 +446,13 @@ public:
     ui64 Offset;
     ui64 Size;
     void *Cookie;
+    TLogoBlobID BlobId;
 
     ui64 CurrentSector = 0;
     ui64 RemainingSize;
     TCompletionChunkRead *FinalCompletion = nullptr;
     bool ChunkEncrypted = true;
+    bool RawSectors = false; // see TEvChunkRead::RawSectors; read then as a plain chunk would be
     bool IsReplied = false;
 
     ui64 SlackSize;
@@ -428,7 +474,9 @@ public:
         , Offset(ev.Offset)
         , Size(ev.Size)
         , Cookie(ev.Cookie)
+        , BlobId(ev.BlobId)
         , RemainingSize(ev.Size)
+        , RawSectors(ev.RawSectors)
         , SlackSize(Max<ui32>())
         , DoubleFreeCanary(ReferenceCanary)
     {
@@ -521,6 +569,15 @@ public:
     bool IsSeqWrite;
     bool IsReplied = false;
     bool ChunkEncrypted = true;
+    bool PreformattedSectors = false; // see TEvChunkWrite::PreformattedSectors
+    ui64 FirstSectorNonce = 0;
+    // A preformatted write goes to the device in pieces; Completion waits for the pieces and, once all are submitted, the device fence.
+    std::atomic<ui32> PreformattedPiecesInFlight = 0;
+    std::atomic<bool> PreformattedPieceFailed = false;
+    ui32 PreformattedPieceCount = 0; // set when the write is cut into pieces
+    ui32 PreformattedPiecesSubmitted = 0; // in the PDisk thread
+
+    TLogoBlobID BlobId;
 
     ui32 TotalSize;
     ui32 CurrentPart = 0;
@@ -541,11 +598,16 @@ public:
         AtomicIncrement(Pieces);
     }
 
-    void AbortPiece(TActorSystem *actorSystem) {
-        if (AtomicDecrement(Pieces) == 0) {
-            this->Abort(actorSystem);
-        }
-    }
+    // Each piece, sent or dropped, is accounted for exactly once, as the pieces of a read are: a write that lost a
+    // piece is answered once, with an error, when the last of its pieces is done or dropped.
+    void AbortPiece(TActorSystem *actorSystem); // a piece dropped unsent, when the PDisk stops
+    void PieceDone(TActorSystem *actorSystem); // a piece of an ordinary write was executed
+    std::atomic<bool> PieceAborted = false;
+
+private:
+    void ReplyAborted(TActorSystem *actorSystem);
+
+public:
 
     ERequestType GetType() const override {
         return ERequestType::RequestChunkWrite;
@@ -748,14 +810,31 @@ public:
 class TChunkReserve : public TRequestBase {
 public:
     ui32 SizeChunks;
+    bool ForHousekeeping;
+    EAllocationPurpose Purpose;
+    bool ReplyOnStop;
+    NKikimrBlobStorage::TPDiskSpaceColor::E RefuseAtColor;
 
     TChunkReserve(const NPDisk::TEvChunkReserve &ev, const TActorId &sender, TAtomicBase reqIdx)
         : TRequestBase(sender, TReqId(TReqId::ChunkReserve, reqIdx), ev.Owner, ev.OwnerRound, NPriInternal::Other)
         , SizeChunks(ev.SizeChunks)
+        , ForHousekeeping(ev.ForHousekeeping)
+        , Purpose(ev.Purpose)
+        , ReplyOnStop(ev.IsDDisk || ev.ReplyOnStop)
+        , RefuseAtColor(ev.RefuseAtColor)
     {}
 
     ERequestType GetType() const override {
         return ERequestType::RequestChunkReserve;
+    }
+
+    void Abort(TActorSystem* actorSystem) override {
+        if (!ReplyOnStop) {
+            return;
+        }
+        TString errorReason = "PDisk stopped before processing chunk reserve";
+        actorSystem->Send(Sender, new NPDisk::TEvChunkReserveResult(
+            NKikimrProto::CORRUPTED, 0, errorReason), 0, Cookie);
     }
 };
 
@@ -765,14 +844,29 @@ public:
 class TChunkForget : public TRequestBase {
 public:
     TVector<TChunkIdx> ForgetChunks;
+    bool IsDDisk;
+    bool ReplyOnStop;
 
     TChunkForget(const NPDisk::TEvChunkForget &ev, const TActorId &sender, TAtomicBase reqIdx)
         : TRequestBase(sender, TReqId(TReqId::ChunkForget, reqIdx), ev.Owner, ev.OwnerRound, NPriInternal::LogWrite)
         , ForgetChunks(std::move(ev.ForgetChunks))
+        , IsDDisk(ev.IsDDisk)
+        , ReplyOnStop(ev.IsDDisk || ev.ReplyOnStop)
     {}
+
+    void DeduplicateChunks();
 
     ERequestType GetType() const override {
         return ERequestType::RequestChunkForget;
+    }
+
+    void Abort(TActorSystem* actorSystem) override {
+        if (!ReplyOnStop) {
+            return;
+        }
+        TString errorReason = "PDisk stopped before processing chunk forget";
+        actorSystem->Send(Sender, new NPDisk::TEvChunkForgetResult(
+            NKikimrProto::CORRUPTED, 0, errorReason), 0, Cookie);
     }
 
     void EstimateCost(const TDriveModel &) override {
@@ -1084,7 +1178,9 @@ class TInitialReadMetadataResult : public TRequestBase {
 public:
     const NMeta::TSlotKey Key;
     std::optional<TString> ErrorReason;
-    TMetadataHeader Header;
+    bool UnknownSequenceNumber = false;
+    ui64 LastPartSequence = 0;
+    std::optional<TMetadataHeader> Header;
     TRcBuf Payload;
 
     TInitialReadMetadataResult(NMeta::TSlotKey key, TAtomicBase reqIdx)
@@ -1100,11 +1196,16 @@ public:
 class TWriteMetadata : public TRequestBase {
 public:
     TRcBuf Metadata;
+    std::optional<TRcBuf> ExpectedMetadata;
+    TMetadataWriteGuard Guard;
     TMainKey MainKey;
 
-    TWriteMetadata(TActorId sender, TRcBuf&& metadata, const TMainKey& mainKey, TAtomicBase reqIdx)
+    TWriteMetadata(TActorId sender, TRcBuf&& metadata, std::optional<TRcBuf> expectedMetadata,
+            TMetadataWriteGuard guard, const TMainKey& mainKey, TAtomicBase reqIdx)
         : TRequestBase(sender, TReqId(TReqId::WriteMetadata, reqIdx), OwnerSystem, 0, NPriInternal::Other)
         , Metadata(std::move(metadata))
+        , ExpectedMetadata(std::move(expectedMetadata))
+        , Guard(guard)
         , MainKey(mainKey)
     {}
 
@@ -1282,11 +1383,13 @@ class TChangeExpectedSlotCount : public TRequestBase {
 public:
     ui32 ExpectedSlotCount;
     ui32 SlotSizeInUnits;
+    ui64 ExpectedSlotSize;
 
     TChangeExpectedSlotCount(const NPDisk::TEvChangeExpectedSlotCount &ev, const TActorId &sender, TAtomicBase reqIdx)
         : TRequestBase(sender, TReqId(TReqId::ChangeExpectedSlotCount, reqIdx), OwnerSystem, 0, NPriInternal::Other)
         , ExpectedSlotCount(ev.ExpectedSlotCount)
         , SlotSizeInUnits(ev.SlotSizeInUnits)
+        , ExpectedSlotSize(ev.ExpectedSlotSize)
     {}
 
     ERequestType GetType() const override {
@@ -1298,6 +1401,7 @@ public:
         str << "TChangeExpectedSlotCount {"
             << " ExpectedSlotCount# " << ExpectedSlotCount
             << " SlotSizeInUnits# " << SlotSizeInUnits
+            << " ExpectedSlotSize# " << ExpectedSlotSize
             << " }";
         return str.Str();
     }

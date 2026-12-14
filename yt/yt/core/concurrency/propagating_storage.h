@@ -5,9 +5,17 @@
 
 #include <yt/yt/core/actions/signal.h>
 
-#include <any>
+#include <optional>
 
 namespace NYT::NConcurrency {
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace NDetail {
+
+class TPropagatingStorageImpl;
+
+} // namespace NDetail
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -25,18 +33,11 @@ class TPropagatingStorage
 {
 public:
     //! Creates a null storage.
-    TPropagatingStorage();
+    TPropagatingStorage() = default;
 
     //! Creates an empty, non-null storage.
     static TPropagatingStorage Create();
 
-    ~TPropagatingStorage();
-
-    TPropagatingStorage(const TPropagatingStorage& other);
-    TPropagatingStorage(TPropagatingStorage&& other) noexcept;
-
-    TPropagatingStorage& operator=(const TPropagatingStorage& other);
-    TPropagatingStorage& operator=(TPropagatingStorage&& other);
 
     //! Returns true if the storage is null.
     //!
@@ -44,7 +45,7 @@ public:
     //! the data in it.
     //!
     //! In all other ways, it is indistinguishable from empty storage. If you read from it, you
-    //! will get nulls. If you try to modify it, the underlying storage will be created.
+    //! will get nulls. Writing a value creates the underlying storage if needed.
     //!
     //! You probably don't want to use this function, as it's mostly used in fiber scheduler to
     //! verify that propagating storage doesn't leak to unwanted places. Use IsEmpty() instead.
@@ -71,14 +72,13 @@ public:
     DECLARE_SIGNAL(void(), OnBeforeUninstall);
 
 private:
-    class TImpl;
-    TIntrusivePtr<TImpl> Impl_;
+    // NB: TPropagatingStorageImpl is forward-declared here; its full definition is
+    // in propagating_storage-inl.h. That header is included at the end of this file,
+    // so all clients see the complete type and the special members + read paths
+    // are inlined.
+    TIntrusivePtr<NDetail::TPropagatingStorageImpl> Impl_;
 
-    explicit TPropagatingStorage(TIntrusivePtr<TImpl> impl);
-
-    const std::any* FindRaw(const std::type_info& typeInfo) const;
-    std::optional<std::any> ExchangeRaw(std::any value);
-    std::optional<std::any> RemoveRaw(const std::type_info& typeInfo);
+    explicit TPropagatingStorage(TIntrusivePtr<NDetail::TPropagatingStorageImpl> impl);
 
     void EnsureUnique();
 };
@@ -115,6 +115,12 @@ public:
     const TPropagatingStorage& GetOldStorage() const;
 
 private:
+    // NB: Declared before OldStorage_ so that it is zero-initialized first
+    // (before SwitchPropagatingStorage fills it in via the OldStorage_ mem-init).
+    // Caches the current fiber's TFls pointer across install (in ctor) and
+    // restore (in dtor) — those calls run in the same fiber context so the
+    // TLS lookup is invariant.
+    TFls* CachedFls_ = nullptr;
     TPropagatingStorage OldStorage_;
 };
 

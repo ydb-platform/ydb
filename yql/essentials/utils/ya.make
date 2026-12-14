@@ -32,6 +32,8 @@ SRCS(
     runnable.h
     sort.cpp
     sort.h
+    strong_alias.cpp
+    strong_alias.h
     swap_bytes.cpp
     swap_bytes.h
     time_provider.h
@@ -39,11 +41,30 @@ SRCS(
     tty.cpp
     tty.h
     url_builder.cpp
-    utf8.cpp
     yql_panic.cpp
     yql_panic.h
     yql_paths.cpp
     yql_paths.h
+    cast.cpp
+    checked_deref_ptr.cpp
+    fp_bits.cpp
+    fp_bits.h
+    is_pod.cpp
+    is_pod.h
+    prefetch.cpp
+    prefetch.h
+    range_walker.cpp
+    range_walker.h
+    resetable_setting.cpp
+    runnable.cpp
+    runtime_dispatch.cpp
+    runtime_dispatch.h
+    std_allocator.cpp
+    std_allocator.h
+    unaligned_read.cpp
+    unaligned_read.h
+    utf8.cpp
+    utf8.h
 )
 
 PEERDIR(
@@ -53,6 +74,18 @@ PEERDIR(
     library/cpp/string_utils/quote
     library/cpp/threading/future
     library/cpp/deprecated/atomic
+    yql/essentials/public/utf8
+)
+
+PEERDIR_FROM_POLICY(
+    ALLOW
+    statbox/uv
+    yabs/telegram/rt/lib/distribution_interface/posts_history_client
+    yabs/telegram/rt/lib/xiva_client
+    yabs/telegram/uroboros/worker/lib/avatars_client
+    yabs/telegram/uroboros/worker/lib/count_http_client
+    yabs/telegram/uroboros/worker/lib/renderer_http_client
+    yabs/telegram/uroboros/worker/lib/translator_requester
 )
 
 END()
@@ -64,11 +97,14 @@ RECURSE_FOR_TESTS(
 IF (OPENSOURCE_PROJECT != "yt")
     RECURSE(
         backtrace
+        random_data_generator
         docs
         failure_injector
         fetch
+        json
         log
         memory_profiling
+        meta
         network
         oom_helper
         signals

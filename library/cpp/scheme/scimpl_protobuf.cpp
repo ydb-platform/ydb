@@ -3,6 +3,8 @@
 #include <util/generic/vector.h>
 #include <util/generic/yexception.h>
 
+#include <memory>
+
 #include <google/protobuf/descriptor.h>
 #include <google/protobuf/message.h>
 #include <google/protobuf/reflection.h>
@@ -11,7 +13,11 @@ using namespace google::protobuf;
 
 namespace NSc {
     TValue TValue::From(const Message& msg, bool mapAsDict) {
-        TValue v;
+        return From(msg, mapAsDict, TPoolPtr());
+    }
+
+    TValue TValue::From(const Message& msg, bool mapAsDict, TPoolPtr pool) {
+        TValue v = pool ? TValue(pool) : TValue();
         const Reflection* r = msg.GetReflection();
         TVector<const FieldDescriptor*> fields;
         TVector<const FieldDescriptor*>::iterator it;
@@ -25,17 +31,17 @@ namespace NSc {
                     if (field->is_map() && mapAsDict) {
                         auto& elem = v[field->name()];
                         for (int i2 = 0; i2 < r->FieldSize(msg, field); ++i2) {
-                            auto val = FromRepeatedField(msg, field, i2);
+                            auto val = FromRepeatedField(msg, field, i2, pool);
                             if (val.IsDict()) {
                                 elem[TStringBuf(val["key"])] = val["value"];
                             }
                         }
                     } else {
                         for (int i2 = 0; i2 < r->FieldSize(msg, field); ++i2)
-                            v[field->name()][i2] = FromRepeatedField(msg, field, i2);
+                            v[field->name()][i2] = FromRepeatedField(msg, field, i2, pool);
                     }
                 } else {
-                    v[field->name()] = FromField(msg, field);
+                    v[field->name()] = FromField(msg, field, pool);
                 }
             } catch (...) {
                 /* conversion failed, skip this field */
@@ -45,8 +51,8 @@ namespace NSc {
         return v;
     }
 
-    TValue TValue::FromField(const Message& msg, const FieldDescriptor* field) {
-        TValue v;
+    TValue TValue::FromField(const Message& msg, const FieldDescriptor* field, TPoolPtr& pool) {
+        TValue v = pool ? TValue(pool) : TValue();
         const Reflection* r = msg.GetReflection();
 
         switch (field->cpp_type()) {
@@ -78,7 +84,7 @@ namespace NSc {
                 v = r->GetString(msg, field);
                 break;
             case FieldDescriptor::CPPTYPE_MESSAGE:
-                v = From(r->GetMessage(msg, field));
+                v = From(r->GetMessage(msg, field), false, pool);
                 break;
             default:
                 ythrow TSchemeException() << "field " << field->full_name() << " unexpected type " << (int)field->cpp_type();
@@ -87,8 +93,8 @@ namespace NSc {
         return v;
     }
 
-    TValue TValue::FromRepeatedField(const Message& msg, const FieldDescriptor* field, int index) {
-        TValue v;
+    TValue TValue::FromRepeatedField(const Message& msg, const FieldDescriptor* field, int index, TPoolPtr& pool) {
+        TValue v = pool ? TValue(pool) : TValue();
         const Reflection* r = msg.GetReflection();
 
         switch (field->cpp_type()) {
@@ -120,7 +126,7 @@ namespace NSc {
                 v = r->GetRepeatedString(msg, field, index);
                 break;
             case FieldDescriptor::CPPTYPE_MESSAGE:
-                v = From(r->GetRepeatedMessage(msg, field, index));
+                v = From(r->GetRepeatedMessage(msg, field, index), false, pool);
                 break;
             default:
                 ythrow TSchemeException() << "field " << field->full_name() << " unexpected type " << (int)field->cpp_type();
@@ -154,7 +160,7 @@ namespace NSc {
     }
 
     void TValue::ValueToField(const TValue& value, Message& msg, const FieldDescriptor* field, const TProtoOpts& opts) const {
-        const TString& name = field->name();
+        const TStringBuf name = field->name();
         if (value.IsNull()) {
             if (field->is_required() && !field->has_default_value()) {
                 ythrow TSchemeException() << "has no value for required field " << name;
@@ -203,7 +209,7 @@ namespace NSc {
     }
 
     void TValue::ToField(Message& msg, const FieldDescriptor* field, const TProtoOpts& opts) const {
-        const TString& name = field->name();
+        const TStringBuf name = field->name();
         const TValue& value = Get(name);
         ValueToField(value, msg, field, opts);
     }
@@ -233,7 +239,7 @@ namespace NSc {
     }
 
     void TValue::ToRepeatedField(Message& msg, const FieldDescriptor* field, const TProtoOpts& opts) const {
-        const TString& name = field->name();
+        const TStringBuf name = field->name();
 
         const TValue& fieldValue = Get(name);
         if (fieldValue.IsNull()) {
@@ -291,7 +297,7 @@ namespace NSc {
     }
 
     void TValue::ToMapField(Message& msg, const FieldDescriptor* field, const TProtoOpts& opts) const {
-        const TString& name = field->name();
+        const TStringBuf name = field->name();
 
         const TValue& fieldValue = Get(name);
         if (fieldValue.IsNull()) {
@@ -316,12 +322,12 @@ namespace NSc {
 
         auto mutableField = reflection->GetMutableRepeatedFieldRef<Message>(&msg, field);
         for (const auto& value : fieldValue.GetDict()) {
-            THolder<Message> entry(mutableField.NewMessage());
+            std::unique_ptr<Message> entry(mutableField.NewMessage());
             auto entryDesc = entry->GetDescriptor();
             auto keyField = entryDesc->FindFieldByNumber(1);
             auto valueField = entryDesc->FindFieldByNumber(2);
             auto entryReflection = entry->GetReflection();
-            entryReflection->SetString(entry.Get(), keyField, TString(value.first));
+            entryReflection->SetString(entry.get(), keyField, TString(value.first));
             ValueToField(value.second, *entry, valueField, opts);
             mutableField.Add(*entry);
         }

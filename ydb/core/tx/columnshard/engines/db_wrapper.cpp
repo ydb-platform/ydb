@@ -1,5 +1,6 @@
 #include "db_wrapper.h"
 #include "defs.h"
+#include "index_portions_by_last_key.h"
 
 #include "portions/constructor_portion.h"
 
@@ -8,6 +9,52 @@
 #include <ydb/core/tx/sharding/sharding.h>
 
 namespace NKikimr::NOlap {
+namespace {
+
+std::pair<std::unique_ptr<NOlap::TPortionInfoConstructor>, NKikimrTxColumnShard::TIndexPortionMeta> MakePortionInfoConstructor(
+    const auto& rowset) {
+    YDB_LOG_VERIFY(rowset.IsReady());
+    YDB_LOG_VERIFY(!rowset.EndOfSet());
+
+    using IndexPortions = NColumnShard::Schema::IndexPortions;
+    std::unique_ptr<NOlap::TPortionInfoConstructor> portion;
+    NKikimrTxColumnShard::TIndexPortionMeta metaProto;
+    const TString metadata = rowset.template GetValue<IndexPortions::Metadata>();
+    YDB_LOG_VERIFY(metaProto.ParseFromArray(metadata.data(), metadata.size()),
+        {"event", "cannot parse metadata as protobuf"});
+
+    if (rowset.template GetValueOrDefault<IndexPortions::InsertWriteId>(0)) {
+        auto portionImpl =
+            std::make_unique<TWrittenPortionInfoConstructor>(TInternalPathId::FromRawValue(rowset.template GetValue<IndexPortions::PathId>()),
+                rowset.template GetValue<IndexPortions::PortionId>());
+        portionImpl->SetInsertWriteId((TInsertWriteId)rowset.template GetValue<IndexPortions::InsertWriteId>());
+        if (rowset.template GetValueOrDefault<IndexPortions::CommitPlanStep>(0)) {
+            portionImpl->SetCommitSnapshot(
+                TSnapshot(rowset.template GetValue<IndexPortions::CommitPlanStep>(), rowset.template GetValue<IndexPortions::CommitTxId>()));
+        } else {
+            YDB_LOG_VERIFY(!rowset.template GetValueOrDefault<IndexPortions::CommitTxId>(0));
+        }
+        portion.reset(portionImpl.release());
+    } else {
+        YDB_LOG_VERIFY(metaProto.HasCompactedPortion());
+        YDB_LOG_VERIFY(metaProto.GetCompactedPortion().HasAppearanceSnapshot());
+        auto cPortion =
+            std::make_unique<TCompactedPortionInfoConstructor>(TInternalPathId::FromRawValue(rowset.template GetValue<IndexPortions::PathId>()),
+                rowset.template GetValue<IndexPortions::PortionId>());
+        TSnapshot snapshot = TSnapshot::Zero();
+        snapshot.DeserializeFromProto(metaProto.GetCompactedPortion().GetAppearanceSnapshot()).Validate();
+        cPortion->SetAppearanceSnapshot(snapshot);
+        portion = std::move(cPortion);
+    }
+    portion->SetSchemaVersion(rowset.template GetValue<IndexPortions::SchemaVersion>());
+    if (rowset.template HaveValue<IndexPortions::ShardingVersion>() && rowset.template GetValue<IndexPortions::ShardingVersion>()) {
+        portion->SetShardingVersion(rowset.template GetValue<IndexPortions::ShardingVersion>());
+    }
+    portion->SetRemoveSnapshot(rowset.template GetValue<IndexPortions::XPlanStep>(), rowset.template GetValue<IndexPortions::XTxId>());
+    return std::make_pair(std::move(portion), std::move(metaProto));
+}
+
+}   // namespace
 
 void TDbWrapper::WriteColumn(
     const TPortionDataAccessor& acc, const NOlap::TPortionInfo& portion, const TColumnRecord& row, const ui32 firstPKColumnId) {
@@ -46,6 +93,7 @@ void TDbWrapper::WriteColumn(
 void TDbWrapper::WritePortion(const std::vector<TUnifiedBlobId>& blobIds, const NOlap::TPortionInfo& portion) {
     NIceDb::TNiceDb db(Database);
     portion.SaveMetaToDatabase(blobIds, db);
+    TIndexPortionsByLastKey::Upsert(Database, portion);
 }
 
 void TDbWrapper::CommitPortion(const NOlap::TPortionInfo& portion, const TSnapshot& commitSnapshot) {
@@ -70,6 +118,7 @@ void TDbWrapper::ErasePortion(const NOlap::TPortionInfo& portion) {
     NIceDb::TNiceDb db(Database);
     db.Table<NColumnShard::Schema::IndexPortions>().Key(portion.GetPathId().GetRawValue(), portion.GetPortionId()).Delete();
     db.Table<NColumnShard::Schema::IndexColumnsV2>().Key(portion.GetPathId().GetRawValue(), portion.GetPortionId()).Delete();
+    TIndexPortionsByLastKey::Erase(Database, portion);
 }
 
 void TDbWrapper::EraseColumn(const NOlap::TPortionInfo& portion, const TColumnRecord& row) {
@@ -84,7 +133,8 @@ void TDbWrapper::EraseColumn(const NOlap::TPortionInfo& portion, const TColumnRe
     }
 }
 
-bool TDbWrapper::LoadColumns(const std::optional<TInternalPathId> pathId, const std::function<void(TColumnChunkLoadContextV2&&)>& callback) {
+bool TDbWrapper::LoadColumns(const std::function<void(TColumnChunkLoadContextV2&&)>& callback, const std::optional<TInternalPathId> prefixPathId,
+    const std::optional<ui64> fromPortionId, const std::optional<TInternalPathId> toPathId, const std::optional<ui64> toPortionId) {
     NIceDb::TNiceDb db(Database);
     using IndexColumnsV2 = NColumnShard::Schema::IndexColumnsV2;
     const auto pred = [&](auto& rowset) {
@@ -93,7 +143,7 @@ bool TDbWrapper::LoadColumns(const std::optional<TInternalPathId> pathId, const 
         }
 
         while (!rowset.EndOfSet()) {
-            AFL_VERIFY(DsGroupSelector);
+            YDB_LOG_VERIFY(DsGroupSelector);
             NOlap::TColumnChunkLoadContextV2 chunkLoadContext(rowset, *DsGroupSelector);
             callback(std::move(chunkLoadContext));
 
@@ -103,8 +153,17 @@ bool TDbWrapper::LoadColumns(const std::optional<TInternalPathId> pathId, const 
         }
         return true;
     };
-    if (pathId) {
-        auto rowset = db.Table<IndexColumnsV2>().Prefix(pathId->GetRawValue()).Select();
+    if (toPathId && toPortionId && prefixPathId && fromPortionId) {
+        auto rowset = db.Table<IndexColumnsV2>()
+                          .GreaterOrEqual(prefixPathId->GetRawValue(), fromPortionId.value())
+                          .LessOrEqual(toPathId->GetRawValue(), toPortionId.value())
+                          .Select();
+        return pred(rowset);
+    } else if (prefixPathId && fromPortionId) {
+        auto rowset = db.Table<IndexColumnsV2>().GreaterOrEqual(prefixPathId->GetRawValue(), fromPortionId.value()).Select();
+        return pred(rowset);
+    } else if (prefixPathId) {
+        auto rowset = db.Table<IndexColumnsV2>().Prefix(prefixPathId->GetRawValue()).Select();
         return pred(rowset);
     } else {
         auto rowset = db.Table<IndexColumnsV2>().Select();
@@ -112,8 +171,23 @@ bool TDbWrapper::LoadColumns(const std::optional<TInternalPathId> pathId, const 
     }
 }
 
-bool TDbWrapper::LoadPortions(const std::optional<TInternalPathId> pathId,
+bool TDbWrapper::LoadPortionVerified(const TPortionAddress& address,
     const std::function<void(std::unique_ptr<NOlap::TPortionInfoConstructor>&&, const NKikimrTxColumnShard::TIndexPortionMeta&)>& callback) {
+    NIceDb::TNiceDb db(Database);
+    auto rowset = db.Table<NColumnShard::Schema::IndexPortions>().Key(address.GetPathId().GetRawValue(), address.GetPortionId()).Select();
+    if (!rowset.IsReady()) {
+        return false;
+    }
+    YDB_LOG_VERIFY(!rowset.EndOfSet(),
+        {"address", address.DebugString()});
+    auto [portion, metaProto] = MakePortionInfoConstructor(rowset);
+    callback(std::move(portion), metaProto);
+    return true;
+}
+
+bool TDbWrapper::LoadPortions(
+    const std::function<bool(std::unique_ptr<NOlap::TPortionInfoConstructor>&&, const NKikimrTxColumnShard::TIndexPortionMeta&)>& callback,
+    const std::optional<TInternalPathId> pathId, const std::optional<ui64> portionId) {
     NIceDb::TNiceDb db(Database);
     using IndexPortions = NColumnShard::Schema::IndexPortions;
     const auto pred = [&](auto& rowset) {
@@ -122,49 +196,20 @@ bool TDbWrapper::LoadPortions(const std::optional<TInternalPathId> pathId,
         }
 
         while (!rowset.EndOfSet()) {
-            std::unique_ptr<NOlap::TPortionInfoConstructor> portion;
-
-            NKikimrTxColumnShard::TIndexPortionMeta metaProto;
-            const TString metadata = rowset.template GetValue<NColumnShard::Schema::IndexPortions::Metadata>();
-            AFL_VERIFY(metaProto.ParseFromArray(metadata.data(), metadata.size()))("event", "cannot parse metadata as protobuf");
-
-            if (rowset.template GetValueOrDefault<IndexPortions::InsertWriteId>(0)) {
-                auto portionImpl = std::make_unique<TWrittenPortionInfoConstructor>(
-                    TInternalPathId::FromRawValue(rowset.template GetValue<IndexPortions::PathId>()),
-                    rowset.template GetValue<IndexPortions::PortionId>());
-                portionImpl->SetInsertWriteId((TInsertWriteId)rowset.template GetValue<IndexPortions::InsertWriteId>());
-                if (rowset.template GetValueOrDefault<IndexPortions::CommitPlanStep>(0)) {
-                    portionImpl->SetCommitSnapshot(TSnapshot(
-                        rowset.template GetValue<IndexPortions::CommitPlanStep>(), rowset.template GetValue<IndexPortions::CommitTxId>()));
-                } else {
-                    AFL_VERIFY(!rowset.template GetValueOrDefault<IndexPortions::CommitTxId>(0));
-                }
-                portion.reset(portionImpl.release());
-            } else {
-                AFL_VERIFY(metaProto.HasCompactedPortion());
-                AFL_VERIFY(metaProto.GetCompactedPortion().HasAppearanceSnapshot());
-                auto cPortion = std::make_unique<TCompactedPortionInfoConstructor>(
-                    TInternalPathId::FromRawValue(rowset.template GetValue<IndexPortions::PathId>()),
-                    rowset.template GetValue<IndexPortions::PortionId>());
-                TSnapshot snapshot = TSnapshot::Zero();
-                snapshot.DeserializeFromProto(metaProto.GetCompactedPortion().GetAppearanceSnapshot()).Validate();
-                cPortion->SetAppearanceSnapshot(snapshot);
-                portion = std::move(cPortion);
+            auto [portion, metaProto] = MakePortionInfoConstructor(rowset);
+            if (!callback(std::move(portion), metaProto)) {
+                return false;
             }
-            portion->SetSchemaVersion(rowset.template GetValue<IndexPortions::SchemaVersion>());
-            if (rowset.template HaveValue<IndexPortions::ShardingVersion>() && rowset.template GetValue<IndexPortions::ShardingVersion>()) {
-                portion->SetShardingVersion(rowset.template GetValue<IndexPortions::ShardingVersion>());
-            }
-            portion->SetRemoveSnapshot(rowset.template GetValue<IndexPortions::XPlanStep>(), rowset.template GetValue<IndexPortions::XTxId>());
-            callback(std::move(portion), metaProto);
-
             if (!rowset.Next()) {
                 return false;
             }
         }
         return true;
     };
-    if (pathId) {
+    if (pathId && portionId) {
+        auto rowset = db.Table<IndexPortions>().GreaterOrEqual(pathId->GetRawValue(), portionId.value()).Select();
+        return pred(rowset);
+    } else if (pathId) {
         auto rowset = db.Table<IndexPortions>().Prefix(pathId->GetRawValue()).Select();
         return pred(rowset);
     } else {
@@ -177,7 +222,7 @@ void TDbWrapper::WriteIndex(const TPortionDataAccessor& acc, const TPortionInfo&
     using IndexIndexes = NColumnShard::Schema::IndexIndexes;
     NIceDb::TNiceDb db(Database);
     if (auto bRange = row.GetBlobRangeOptional()) {
-        AFL_VERIFY(bRange->IsValid());
+        YDB_LOG_VERIFY(bRange->IsValid());
         db.Table<IndexIndexes>()
             .Key(portion.GetPathId().GetRawValue(), portion.GetPortionId(), row.GetIndexId(), row.GetChunkIdx())
             .Update(NIceDb::TUpdate<IndexIndexes::Blob>(acc.GetBlobId(bRange->GetBlobIdxVerified()).SerializeBinary()),
@@ -190,7 +235,7 @@ void TDbWrapper::WriteIndex(const TPortionDataAccessor& acc, const TPortionInfo&
             .Update(NIceDb::TUpdate<IndexIndexes::BlobData>(*bData), NIceDb::TUpdate<IndexIndexes::RecordsCount>(row.GetRecordsCount()),
                 NIceDb::TUpdate<IndexIndexes::RawBytes>(row.GetRawBytes()));
     } else {
-        AFL_VERIFY(false);
+        YDB_LOG_VERIFY(false);
     }
 }
 
@@ -200,8 +245,9 @@ void TDbWrapper::EraseIndex(const TPortionInfo& portion, const TIndexChunk& row)
     db.Table<IndexIndexes>().Key(portion.GetPathId().GetRawValue(), portion.GetPortionId(), row.GetIndexId(), row.GetChunkIdx()).Delete();
 }
 
-bool TDbWrapper::LoadIndexes(const std::optional<TInternalPathId> pathId,
-    const std::function<void(const TInternalPathId pathId, const ui64 portionId, TIndexChunkLoadContext&&)>& callback) {
+bool TDbWrapper::LoadIndexes(const std::function<void(const TInternalPathId pathId, const ui64 portionId, TIndexChunkLoadContext&&)>& callback,
+    const std::optional<TInternalPathId> prefixPathId, const std::optional<ui64> prefixPortionId, const std::optional<TInternalPathId> toPathId,
+    const std::optional<ui64> toPortionId) {
     NIceDb::TNiceDb db(Database);
     using IndexIndexes = NColumnShard::Schema::IndexIndexes;
     const auto pred = [&](auto& rowset) {
@@ -220,8 +266,17 @@ bool TDbWrapper::LoadIndexes(const std::optional<TInternalPathId> pathId,
         }
         return true;
     };
-    if (pathId) {
-        auto rowset = db.Table<IndexIndexes>().Prefix(pathId->GetRawValue()).Select();
+    if (toPathId && toPortionId && prefixPathId && prefixPortionId) {
+        auto rowset = db.Table<IndexIndexes>()
+                          .GreaterOrEqual(prefixPathId->GetRawValue(), prefixPortionId.value())
+                          .LessOrEqual(toPathId->GetRawValue(), toPortionId.value())
+                          .Select();
+        return pred(rowset);
+    } else if (prefixPathId && prefixPortionId) {
+        auto rowset = db.Table<IndexIndexes>().Prefix(prefixPathId->GetRawValue(), prefixPortionId.value()).Select();
+        return pred(rowset);
+    } else if (prefixPathId) {
+        auto rowset = db.Table<IndexIndexes>().Prefix(prefixPathId->GetRawValue()).Select();
         return pred(rowset);
     } else {
         auto rowset = db.Table<IndexIndexes>().Select();
@@ -239,6 +294,38 @@ bool TDbWrapper::LoadCounters(const std::function<void(ui32 id, ui64 value)>& ca
     return NColumnShard::Schema::IndexCounters_Load(db, callback);
 }
 
+void TDbWrapper::WriteEssentialStats(
+    const TInternalPathId pathId, const TString& storageId, const NKikimrTxColumnShard::TEssentialStats& stats) {
+    using EssentialStats = NColumnShard::Schema::EssentialStats;
+    NIceDb::TNiceDb db(Database);
+    db.Table<EssentialStats>().Key(pathId.GetRawValue(), storageId).Update(NIceDb::TUpdate<EssentialStats::Stats>(stats.SerializeAsString()));
+}
+
+void TDbWrapper::EraseEssentialStats(const TInternalPathId pathId, const TString& storageId) {
+    NIceDb::TNiceDb db(Database);
+    db.Table<NColumnShard::Schema::EssentialStats>().Key(pathId.GetRawValue(), storageId).Delete();
+}
+
+bool TDbWrapper::LoadEssentialStats(
+    const std::function<void(const TInternalPathId pathId, const TString& storageId, NKikimrTxColumnShard::TEssentialStats&& stats)>& callback) {
+    using EssentialStats = NColumnShard::Schema::EssentialStats;
+    NIceDb::TNiceDb db(Database);
+    auto rowset = db.Table<EssentialStats>().Select();
+    if (!rowset.IsReady()) {
+        return false;
+    }
+    while (!rowset.EndOfSet()) {
+        NKikimrTxColumnShard::TEssentialStats stats;
+        YDB_LOG_VERIFY(stats.ParseFromString(rowset.GetValue<EssentialStats::Stats>()));
+        callback(TInternalPathId::FromRawValue(rowset.GetValue<EssentialStats::PathId>()), rowset.GetValue<EssentialStats::StorageId>(),
+            std::move(stats));
+        if (!rowset.Next()) {
+            return false;
+        }
+    }
+    return true;
+}
+
 TConclusion<THashMap<TInternalPathId, std::map<NOlap::TSnapshot, TGranuleShardingInfo>>> TDbWrapper::LoadGranulesShardingInfo() {
     using Schema = NColumnShard::Schema;
     NIceDb::TNiceDb db(Database);
@@ -254,7 +341,7 @@ TConclusion<THashMap<TInternalPathId, std::map<NOlap::TSnapshot, TGranuleShardin
         logic.DeserializeFromString(rowset.GetValue<Schema::ShardingInfo::Logic>()).Validate();
         TGranuleShardingInfo gShardingInfo(logic, snapshot, rowset.GetValue<Schema::ShardingInfo::VersionId>(),
             TInternalPathId::FromRawValue(rowset.GetValue<Schema::ShardingInfo::PathId>()));
-        AFL_VERIFY(result[gShardingInfo.GetPathId()].emplace(gShardingInfo.GetSinceSnapshot(), gShardingInfo).second);
+        YDB_LOG_VERIFY(result[gShardingInfo.GetPathId()].emplace(gShardingInfo.GetSinceSnapshot(), gShardingInfo).second);
 
         if (!rowset.Next()) {
             return TConclusionStatus::Fail("cannot read rowset");

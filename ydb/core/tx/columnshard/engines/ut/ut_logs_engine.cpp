@@ -70,11 +70,14 @@ public:
             it->second = portion.MakeCopy();
         }
     }
+
     virtual void ErasePortion(const NOlap::TPortionInfo& portion) override {
-        AFL_VERIFY(Portions.erase(portion.GetPortionId()));
+        YDB_LOG_VERIFY(Portions.erase(portion.GetPortionId()));
     }
+
     virtual bool LoadPortions(const std::optional<TInternalPathId> pathId,
-        const std::function<void(std::unique_ptr<NOlap::TPortionInfoConstructor>&&, const NKikimrTxColumnShard::TIndexPortionMeta&)>& callback) override {
+        const std::function<void(std::unique_ptr<NOlap::TPortionInfoConstructor>&&, const NKikimrTxColumnShard::TIndexPortionMeta&)>& callback)
+        override {
         for (auto&& i : Portions) {
             if (!pathId || *pathId == i.second->GetPathId()) {
                 callback(i.second->BuildConstructor(false, false),
@@ -108,7 +111,7 @@ public:
                 it->second.MutablePortionConstructor().SetRemoveSnapshot(portion.GetRemoveSnapshotVerified());
             }
         } else {
-            AFL_VERIFY(!it->second.MutablePortionConstructor().HasRemoveSnapshot());
+            YDB_LOG_VERIFY(!it->second.MutablePortionConstructor().HasRemoveSnapshot());
         }
 
         bool replaced = false;
@@ -146,10 +149,10 @@ public:
                 continue;
             }
             for (auto& [portionId, portionLocal] : portions) {
-//                auto copy = portionLocal.MakeCopy();
-//                copy->TestMutableRecords().clear();
+                //                auto copy = portionLocal.MakeCopy();
+                //                copy->TestMutableRecords().clear();
                 auto it = LoadContexts.find(portionLocal.GetPortionConstructor().GetAddress());
-                AFL_VERIFY(it != LoadContexts.end());
+                YDB_LOG_VERIFY(it != LoadContexts.end());
                 callback(std::move(it->second));
                 LoadContexts.erase(it);
             }
@@ -159,8 +162,10 @@ public:
 
     virtual void WriteIndex(const TPortionInfo& /*portion*/, const TIndexChunk& /*row*/) override {
     }
+
     virtual void EraseIndex(const TPortionInfo& /*portion*/, const TIndexChunk& /*row*/) override {
     }
+
     virtual bool LoadIndexes(const std::optional<TInternalPathId> /*reqPathId*/,
         const std::function<void(const TInternalPathId /*pathId*/, const ui64 /*portionId*/, TIndexChunkLoadContext&&)>& /*callback*/) override {
         return true;
@@ -212,7 +217,8 @@ public:
     };
 
     TBuilder()
-        : Schema(NArrow::MakeArrowSchema(testColumns)) {
+        : Schema(NArrow::MakeArrowSchema(testColumns))
+    {
         auto status = arrow::RecordBatchBuilder::Make(Schema, arrow::default_memory_pool(), &BatchBuilder);
         Y_ABORT_UNLESS(status.ok());
     }
@@ -270,9 +276,9 @@ void AddIdsToBlobs(std::vector<TWritePortionInfoWithBlobsResult>& portions, NBlo
         for (auto&& rec : portion.GetPortionConstructor().GetRecords()) {
             auto range = portion.GetPortionConstructor().RestoreBlobRangeSlow(rec.BlobRange, rec.GetAddress());
             auto it = blobsData.find(range.BlobId);
-            AFL_VERIFY(it != blobsData.end());
+            YDB_LOG_VERIFY(it != blobsData.end());
             const TString& data = it->second;
-            AFL_VERIFY(range.Offset + range.Size <= data.size());
+            YDB_LOG_VERIFY(range.Offset + range.Size <= data.size());
             blobs.Add(IStoragesManager::DefaultStorageId, range, data.substr(range.Offset, range.Size));
         }
     }
@@ -297,11 +303,12 @@ bool Insert(TColumnEngineForLogs& engine, TTestDbWrapper& db, TSnapshot snap, st
     for (auto&& i : changes->GetAppendedPortions()) {
         blobsCount += i.GetBlobs().size();
     }
-    AFL_VERIFY(blobsCount == 5 || blobsCount == 1)("count", blobsCount);
+    YDB_LOG_VERIFY(blobsCount == 5 || blobsCount == 1,
+        {"count", blobsCount});
 
     AddIdsToBlobs(changes->MutableAppendedPortions(), blobs, step);
 
-    const bool result = engine.ApplyChangesOnTxCreate(changes, snap) && engine.ApplyChangesOnExecute(db, changes, snap);
+    const bool result = engine.ApplyChangesOnExecute(db, changes, snap, snap);
 
     NOlap::TWriteIndexContext contextExecute(nullptr, db, engine, snap);
     changes->WriteIndexOnExecute(nullptr, contextExecute);
@@ -321,6 +328,7 @@ class TTestCompactionAccessorsSubscriber: public NOlap::IDataAccessorRequestsSub
 private:
     std::shared_ptr<TColumnEngineChanges> Changes;
     const std::shared_ptr<NOlap::TVersionedIndex> VersionedIndex;
+
     virtual const std::shared_ptr<const TAtomicCounter>& DoGetAbortionFlag() const override {
         return Default<std::shared_ptr<const TAtomicCounter>>();
     }
@@ -334,7 +342,8 @@ public:
     TTestCompactionAccessorsSubscriber(
         const std::shared_ptr<TColumnEngineChanges>& changes, const std::shared_ptr<NOlap::TVersionedIndex>& versionedIndex)
         : Changes(changes)
-        , VersionedIndex(versionedIndex) {
+        , VersionedIndex(versionedIndex)
+    {
     }
 };
 
@@ -363,7 +372,7 @@ bool Compact(TColumnEngineForLogs& engine, TTestDbWrapper& db, TSnapshot snap, N
 
     //    UNIT_ASSERT_VALUES_EQUAL(changes->GetTmpGranuleIds().size(), expected.NewGranules);
 
-    const bool result = engine.ApplyChangesOnTxCreate(changes, snap) && engine.ApplyChangesOnExecute(db, changes, snap);
+    const bool result = engine.ApplyChangesOnExecute(db, changes, snap, snap);
     NOlap::TWriteIndexContext contextExecute(nullptr, db, engine, snap);
     changes->WriteIndexOnExecute(nullptr, contextExecute);
     NOlap::TWriteIndexCompleteContext contextComplete(NActors::TActivationContext::AsActorContext(), 0, 0, TDuration::Zero(), engine, snap);
@@ -392,7 +401,7 @@ bool Cleanup(TColumnEngineForLogs& engine, TTestDbWrapper& db, TSnapshot snap, u
     UNIT_ASSERT_VALUES_EQUAL(changes->GetPortionsToDrop().size(), expectedToDrop);
 
     changes->StartEmergency();
-    const bool result = engine.ApplyChangesOnTxCreate(changes, snap) && engine.ApplyChangesOnExecute(db, changes, snap);
+    const bool result = engine.ApplyChangesOnExecute(db, changes, snap, snap);
     NOlap::TWriteIndexContext contextExecute(nullptr, db, engine, snap);
     changes->WriteIndexOnExecute(nullptr, contextExecute);
     NOlap::TWriteIndexCompleteContext contextComplete(NActors::TActivationContext::AsActorContext(), 0, 0, TDuration::Zero(), engine, snap);
@@ -410,6 +419,7 @@ private:
     virtual const std::shared_ptr<const TAtomicCounter>& DoGetAbortionFlag() const override {
         return Default<std::shared_ptr<const TAtomicCounter>>();
     }
+
     virtual void DoOnRequestsFinished(TDataAccessorsResult&& result) override {
         Processor->ApplyResult(
             NOlap::NResourceBroker::NSubscribe::TResourceContainer<NOlap::TDataAccessorsResult>::BuildForTest(std::move(result)), Engine);
@@ -418,7 +428,8 @@ private:
 public:
     TTestMetadataAccessorsSubscriber(const std::shared_ptr<IMetadataAccessorResultProcessor>& processor, TColumnEngineForLogs& engine)
         : Processor(processor)
-        , Engine(engine) {
+        , Engine(engine)
+    {
     }
 };
 
@@ -433,7 +444,8 @@ bool Ttl(TColumnEngineForLogs& engine, TTestDbWrapper& db, const THashMap<TInter
     }
 
     std::vector<std::shared_ptr<TTTLColumnEngineChanges>> vChanges = engine.StartTtl(pathEviction, EmptyDataLocksManager, 512 * 1024 * 1024);
-    AFL_VERIFY(vChanges.size() == 1)("count", vChanges.size());
+    YDB_LOG_VERIFY(vChanges.size() == 1,
+        {"count", vChanges.size()});
     auto changes = vChanges.front();
     UNIT_ASSERT_VALUES_EQUAL(changes->GetPortionsToRemove().GetSize(), expectedToDrop);
 
@@ -447,7 +459,7 @@ bool Ttl(TColumnEngineForLogs& engine, TTestDbWrapper& db, const THashMap<TInter
             std::make_shared<TTestCompactionAccessorsSubscriber>(changes, std::make_shared<NOlap::TVersionedIndex>(engine.GetVersionedIndex())));
         engine.FetchDataAccessors(request);
     }
-    const bool result = engine.ApplyChangesOnTxCreate(changes, TSnapshot(1, 1)) && engine.ApplyChangesOnExecute(db, changes, TSnapshot(1, 1));
+    const bool result = engine.ApplyChangesOnExecute(db, changes, TSnapshot(1, 1), TSnapshot(1, 1));
     NOlap::TWriteIndexContext contextExecute(nullptr, db, engine, TSnapshot(1, 1));
     changes->WriteIndexOnExecute(nullptr, contextExecute);
     NOlap::TWriteIndexCompleteContext contextComplete(
@@ -487,10 +499,7 @@ Y_UNIT_TEST_SUITE(TColumnEngineTestLogs) {
         TTestDbWrapper db;
         TIndexInfo tableInfo = NColumnShard::BuildTableInfo(ydbSchema, key);
 
-        std::vector<TInternalPathId> paths = { 
-            TInternalPathId::FromRawValue(1),
-            TInternalPathId::FromRawValue(2)
-        };
+        std::vector<TInternalPathId> paths = { TInternalPathId::FromRawValue(1), TInternalPathId::FromRawValue(2) };
 
         TString testBlob = MakeTestBlob();
 
@@ -501,8 +510,9 @@ Y_UNIT_TEST_SUITE(TColumnEngineTestLogs) {
         // PlanStep, TxId, PathId, DedupId, BlobId, Data, [Metadata]
         // load
         TSnapshot indexSnapshot(1, 1);
-        TColumnEngineForLogs engine(
-            0, std::make_shared<TSchemaObjectsCache>(), NDataAccessorControl::TLocalManager::BuildForTests(), CommonStoragesManager, indexSnapshot, 0, TIndexInfo(tableInfo), std::make_shared<NColumnShard::TPortionIndexStats>());
+        TColumnEngineForLogs engine(0, std::make_shared<TSchemaObjectsCache>(), NDataAccessorControl::TLocalManager::BuildForTests(),
+            CommonStoragesManager, indexSnapshot, 0, TIndexInfo(tableInfo),
+            std::make_shared<NColumnShard::TShardDataStats>(CommonStoragesManager, 0));
         for (auto&& i : paths) {
             engine.RegisterTable(i);
         }
@@ -580,12 +590,13 @@ Y_UNIT_TEST_SUITE(TColumnEngineTestLogs) {
         TTestDbWrapper db;
         TIndexInfo tableInfo = NColumnShard::BuildTableInfo(ydbSchema, key);
 
-        const auto& pathId =  TInternalPathId::FromRawValue(1);
+        const auto& pathId = TInternalPathId::FromRawValue(1);
         ui32 step = 1000;
 
         TSnapshot indexSnapshot(1, 1);
-        TColumnEngineForLogs engine(
-            0, std::make_shared<TSchemaObjectsCache>(), NDataAccessorControl::TLocalManager::BuildForTests(), CommonStoragesManager, indexSnapshot, 0, TIndexInfo(tableInfo), std::make_shared<NColumnShard::TPortionIndexStats>());
+        TColumnEngineForLogs engine(0, std::make_shared<TSchemaObjectsCache>(), NDataAccessorControl::TLocalManager::BuildForTests(),
+            CommonStoragesManager, indexSnapshot, 0, TIndexInfo(tableInfo),
+            std::make_shared<NColumnShard::TShardDataStats>(CommonStoragesManager, 0));
         engine.RegisterTable(pathId);
         engine.TestingLoad(db);
 
@@ -678,15 +689,16 @@ Y_UNIT_TEST_SUITE(TColumnEngineTestLogs) {
         TIndexInfo tableInfo = NColumnShard::BuildTableInfo(testColumns, testKey);
         ;
 
-        const auto& pathId =  TInternalPathId::FromRawValue(1);
+        const auto& pathId = TInternalPathId::FromRawValue(1);
         ui32 step = 1000;
 
         // inserts
         ui64 planStep = 1;
 
         TSnapshot indexSnapshot(1, 1);
-        TColumnEngineForLogs engine(
-            0, std::make_shared<TSchemaObjectsCache>(), NDataAccessorControl::TLocalManager::BuildForTests(), CommonStoragesManager, indexSnapshot, 0, TIndexInfo(tableInfo), std::make_shared<NColumnShard::TPortionIndexStats>());
+        TColumnEngineForLogs engine(0, std::make_shared<TSchemaObjectsCache>(), NDataAccessorControl::TLocalManager::BuildForTests(),
+            CommonStoragesManager, indexSnapshot, 0, TIndexInfo(tableInfo),
+            std::make_shared<NColumnShard::TShardDataStats>(CommonStoragesManager, 0));
         engine.RegisterTable(pathId);
         engine.TestingLoad(db);
 
@@ -711,8 +723,9 @@ Y_UNIT_TEST_SUITE(TColumnEngineTestLogs) {
         }
 
         {   // check it's overloaded after reload
-            TColumnEngineForLogs tmpEngine(
-                0, std::make_shared<TSchemaObjectsCache>(), NDataAccessorControl::TLocalManager::BuildForTests(), CommonStoragesManager, TSnapshot::Zero(), 0, TIndexInfo(tableInfo), std::make_shared<NColumnShard::TPortionIndexStats>());
+            TColumnEngineForLogs tmpEngine(0, std::make_shared<TSchemaObjectsCache>(), NDataAccessorControl::TLocalManager::BuildForTests(),
+                CommonStoragesManager, TSnapshot::Zero(), 0, TIndexInfo(tableInfo),
+                std::make_shared<NColumnShard::TShardDataStats>(CommonStoragesManager, 0));
             tmpEngine.RegisterTable(pathId);
             tmpEngine.TestingLoad(db);
         }
@@ -743,8 +756,9 @@ Y_UNIT_TEST_SUITE(TColumnEngineTestLogs) {
         }
 
         {   // check it's not overloaded after reload
-            TColumnEngineForLogs tmpEngine(
-                0, std::make_shared<TSchemaObjectsCache>(), NDataAccessorControl::TLocalManager::BuildForTests(), CommonStoragesManager, TSnapshot::Zero(), 0, TIndexInfo(tableInfo), std::make_shared<NColumnShard::TPortionIndexStats>());
+            TColumnEngineForLogs tmpEngine(0, std::make_shared<TSchemaObjectsCache>(), NDataAccessorControl::TLocalManager::BuildForTests(),
+                CommonStoragesManager, TSnapshot::Zero(), 0, TIndexInfo(tableInfo),
+                std::make_shared<NColumnShard::TShardDataStats>(CommonStoragesManager, 0));
             tmpEngine.RegisterTable(pathId);
             tmpEngine.TestingLoad(db);
         }
@@ -764,8 +778,9 @@ Y_UNIT_TEST_SUITE(TColumnEngineTestLogs) {
         ui64 planStep = 1;
         TSnapshot indexSnapshot(1, 1);
         {
-            TColumnEngineForLogs engine(
-                0, std::make_shared<TSchemaObjectsCache>(), NDataAccessorControl::TLocalManager::BuildForTests(), CommonStoragesManager, indexSnapshot, 0, TIndexInfo(tableInfo), std::make_shared<NColumnShard::TPortionIndexStats>());
+            TColumnEngineForLogs engine(0, std::make_shared<TSchemaObjectsCache>(), NDataAccessorControl::TLocalManager::BuildForTests(),
+                CommonStoragesManager, indexSnapshot, 0, TIndexInfo(tableInfo),
+                std::make_shared<NColumnShard::TShardDataStats>(CommonStoragesManager, 0));
             engine.RegisterTable(pathId);
             engine.TestingLoad(db);
 
@@ -829,7 +844,7 @@ Y_UNIT_TEST_SUITE(TColumnEngineTestLogs) {
             std::shared_ptr<arrow::DataType> ttlColType = arrow::timestamp(arrow::TimeUnit::MICRO);
             THashMap<TInternalPathId, NOlap::TTiering> pathTtls;
             NOlap::TTiering tiering;
-            AFL_VERIFY(tiering.Add(NOlap::TTierInfo::MakeTtl(gap, "timestamp")));
+            YDB_LOG_VERIFY(tiering.Add(NOlap::TTierInfo::MakeTtl(gap, "timestamp")));
             pathTtls.emplace(pathId, std::move(tiering));
             Ttl(engine, db, pathTtls, txCount / 2);
 
@@ -843,8 +858,9 @@ Y_UNIT_TEST_SUITE(TColumnEngineTestLogs) {
         }
         {
             // load
-            TColumnEngineForLogs engine(
-                0, std::make_shared<TSchemaObjectsCache>(), NDataAccessorControl::TLocalManager::BuildForTests(), CommonStoragesManager, indexSnapshot, 0, TIndexInfo(tableInfo), std::make_shared<NColumnShard::TPortionIndexStats>());
+            TColumnEngineForLogs engine(0, std::make_shared<TSchemaObjectsCache>(), NDataAccessorControl::TLocalManager::BuildForTests(),
+                CommonStoragesManager, indexSnapshot, 0, TIndexInfo(tableInfo),
+                std::make_shared<NColumnShard::TShardDataStats>(CommonStoragesManager, 0));
             engine.RegisterTable(pathId);
             engine.TestingLoad(db);
 

@@ -18,7 +18,7 @@
 
 #include <library/cpp/lwtrace/shuttle.h>
 #include <library/cpp/time_provider/time_provider.h>
-#include <library/cpp/containers/absl_flat_hash/flat_hash_set.h>
+#include <library/cpp/containers/absl/flat_hash_set.h>
 
 namespace arrow {
 
@@ -27,6 +27,20 @@ class RecordBatch;
 }
 
 namespace NKikimr {
+
+// Only used below as a pointer in a factory-function declaration; a
+// forward declaration avoids pulling the heavy ydb/core/base/blobstorage.h
+// into this widely-included header.
+class TTabletStorageInfo;
+
+// Direct part import (EnableDataShardDirectPartImport). Forward-declared so
+// the heavy ydb/core/tablet_flat/flat_direct_part_writer.h is not pulled into
+// this widely-included header; the events below only hold THolder<> pointers and
+// have out-of-line destructors (see datashard_direct_import.cpp).
+namespace NTabletFlatExecutor {
+    class TDirectPartWriter;
+    struct TDirectPartResult;
+}
 
 namespace NDataShard {
     using TShardState = NKikimrTxDataShard::EDatashardState;
@@ -138,13 +152,14 @@ namespace NDataShard {
             BlockFailPointUnblocked = 1ULL << 49,
             // Operation sent a TEvProposeTransactionRestart notification
             RestartNotificationSent = 1ULL << 50,
+            ReadOnlyPrepare = 1ULL << 51,
 
-            LastFlag = RestartNotificationSent,
+            LastFlag = ReadOnlyPrepare,
 
             PrivateFlagsMask = 0xFFFFFFFFFFFF0000ULL,
             PreservedPrivateFlagsMask = ReadOnly | ProposeBlocker | NeedDiagnostics | GlobalReader
                 | GlobalWriter | KqpDataTransaction | KqpScanTransaction
-                | BlockingImmediateOps | BlockingImmediateWrites,
+                | BlockingImmediateOps | BlockingImmediateWrites | ReadOnlyPrepare,
         };
     };
 
@@ -157,6 +172,9 @@ namespace NDataShard {
     extern ui64 gDbStatsDataSizeResolution;
     extern ui64 gDbStatsRowCountResolution;
     extern ui32 gDbStatsHistogramBucketsCount;
+    extern ui32 gFulltextMaxDelta;
+    extern ui32 gFulltextMaxSegment;
+    extern ui32 gFulltextSegmentPenalty;
 
     // This SeqNo is used to discard outdated schema Tx requests on datashards.
     // In case of tablet restart on network disconnects SS can resend same Propose for the same schema Tx.
@@ -372,16 +390,45 @@ namespace TEvDataShard {
 
         EvBuildFulltextIndexRequest,
         EvBuildFulltextIndexResponse,
-        
+
         EvAsyncJobComplete,
 
         EvBuildFulltextDictRequest,
         EvBuildFulltextDictResponse,
 
+        EvValidateRowConditionRequest,
+        EvValidateRowConditionResponse,
+
+        EvIncrementalRestoreShardProgress,
+
+        EvIncrementalRestoreSrcCreateRequest,
+
+        // Direct part import
+        EvS3DirectWriteBegin,
+        EvS3DirectWriteBeginResult,
+        EvS3DirectWriteFinish,
+        EvS3DirectWriteFinishResult,
+        EvS3DirectWriteAbort,
+
+        EvDatabaseFreeze,
+        EvDatabaseFreezeResult,
+
+        EvDeltaKMeansRequest,
+        EvDeltaKMeansResponse,
+
+        EvPublishChecksumResult,
+        EvPublishChecksumResultResponse,
+
         EvEnd
     };
 
     static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_TX_DATASHARD), "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_TX_DATASHARD)");
+    struct TEvDatabaseFreeze : public TEventPB<TEvDatabaseFreeze,
+        NKikimrTxDataShard::TEvDatabaseFreeze, EvDatabaseFreeze> {};
+
+    struct TEvDatabaseFreezeResult : public TEventPB<TEvDatabaseFreezeResult,
+        NKikimrTxDataShard::TEvDatabaseFreezeResult, EvDatabaseFreezeResult> {};
+
     struct TEvGetShardState : public TEventPB<TEvGetShardState, NKikimrTxDataShard::TEvGetShardState,
         TEvDataShard::EvGetShardState> {
         TEvGetShardState()
@@ -642,19 +689,13 @@ namespace TEvDataShard {
             AddError(error, message);
         }
 
-        void SetStepOrderId(const std::pair<ui64, ui64>& stepOrderId) {
-            Record.SetStep(stepOrderId.first);
-            Record.SetOrderId(stepOrderId.second);
-            // Note: this method is used by schema operations where stepOrderId == commitVersion
-            auto* commitVersion = Record.MutableCommitVersion();
-            commitVersion->SetStep(stepOrderId.first);
-            commitVersion->SetTxId(stepOrderId.second);
-        }
+        void SetStepOrderId(const std::pair<ui64, ui64>& stepOrderId);
 
         void AddTxLock(ui64 lockId, ui64 shard, ui32 generation, ui64 counter, ui64 ssId, ui64 pathId, bool hasWrites) {
             auto entry = Record.AddTxLocks();
             entry->SetLockId(lockId);
             entry->SetDataShard(shard);
+            entry->SetCreatedOn(shard);
             entry->SetGeneration(generation);
             entry->SetCounter(counter);
             entry->SetSchemeShard(ssId);
@@ -885,9 +926,28 @@ namespace TEvDataShard {
         }
     };
 
-    struct TEvGetTableStatsResult : public TEventPB<TEvGetTableStatsResult,
+    // Arena avoids a per-submessage heap alloc/free (histogram buckets, part-owner entries,
+    // TabletMetrics' repeated fields).
+    // That is important for the schemeshard (receiver) side.
+    //
+    // In-memory footprint after parsing (not wire size): ~1-2KB base (scalar counters,
+    // part-owner lists, TabletMetrics), plus two independently-sized pieces:
+    //  - RowCountHistogram (always) and DataSizeHistogram (unless dropHistogram is on):
+    //    bucket count follows the request, 10 typical, capped at 500 (MaxBuckets in
+    //    datashard__stats.cpp), ~40B/bucket each.
+    //  - KeyAccessSample (unless dropHistogram is on): a FIXED-size reservoir sample, 100
+    //    entries by default (TKeyAccessSample::SampleCount in flat_stat_table.h) -- not
+    //    affected by the histogram bucket count above; entry size depends on the table's key
+    //    columns.
+    // ~4096 typical covers 10-bucket histograms plus a 100-entry key sample on a narrow key.
+    // A 500-bucket request just overflows into extra 32KB blocks, not a hard cap. (Once
+    // dropHistogram defaults on, DataSizeHistogram/KeyAccessSample are replaced by
+    // SplitBySizeSuggestedKey/SplitByLoadSuggestedKey -- serialized key prefixes, sized by the
+    // key, not by bucket/sample count.)
+    struct TEvGetTableStatsResult : public TEventPBWithArena<TEvGetTableStatsResult,
                                                         NKikimrTxDataShard::TEvGetTableStatsResult,
-                                                        TEvDataShard::EvGetTableStatsResult> {
+                                                        TEvDataShard::EvGetTableStatsResult,
+                                                        4096, 32*1024> {
         TEvGetTableStatsResult() = default;
         TEvGetTableStatsResult(ui64 datashardId, ui64 tableOwnerId, ui64 tableLocalId) {
             Record.SetDatashardId(datashardId);
@@ -896,9 +956,17 @@ namespace TEvDataShard {
         }
     };
 
-    struct TEvPeriodicTableStats : public TEventPB<TEvPeriodicTableStats,
+    // Arena avoids a per-submessage heap alloc/free (per-channel TChannelStats, TabletMetrics'
+    // per-channel throughput/iops lists, part-owner entries).
+    // That is important for the schemeshard (receiver) side.
+    //
+    // Histograms never set here (that's TEvGetTableStatsResult); size scales with channel
+    // count instead -- ~1-2KB typical at 3 channels. A 256-channel report just overflows into
+    // extra 8KB blocks, not a hard cap.
+    struct TEvPeriodicTableStats : public TEventPBWithArena<TEvPeriodicTableStats,
                                                         NKikimrTxDataShard::TEvPeriodicTableStats,
-                                                        TEvDataShard::EvPeriodicTableStats> {
+                                                        TEvDataShard::EvPeriodicTableStats,
+                                                        2048, 8192> {
         TEvPeriodicTableStats() = default;
         TEvPeriodicTableStats(ui64 datashardId, ui64 tableOwnerId, ui64 tableLocalId) {
             Record.SetDatashardId(datashardId);
@@ -1053,22 +1121,14 @@ namespace TEvDataShard {
         // CellVec (TODO: add schema?)
 
         TConstArrayRef<TCell> GetCells(size_t row) const {
-            if (Rows.empty() && Batch.Empty() && RowsSerialized.empty())
+            if (Batch.Empty() && RowsSerialized.empty())
                 return {};
-
-            if (!Rows.empty()) {
-                return Rows[row];
-            }
 
             if (!Batch.Empty()) {
                 return Batch[row];
             }
 
             return RowsSerialized[row].GetCells();
-        }
-
-        void SetRows(TVector<TOwnedCellVec>&& rows) {
-            Rows = std::move(rows);
         }
 
         void SetBatch(TOwnedCellVecBatch&& batch) {
@@ -1084,10 +1144,9 @@ namespace TEvDataShard {
         std::shared_ptr<arrow::RecordBatch> GetArrowBatch();
         std::shared_ptr<arrow::RecordBatch> GetArrowBatch() const;
 
-    private:
-        // for local events
-        TVector<TOwnedCellVec> Rows;
+        size_t GetDataSizeEstimate() const;
 
+    private:
         // batch for local events
         TOwnedCellVecBatch Batch;
 
@@ -1242,6 +1301,12 @@ namespace TEvDataShard {
                                                          TEvDataShard::EvGetDataHistogramResponse> {
     };
 
+    struct TEvPublishChecksumResult: TEventPB<TEvPublishChecksumResult, NKikimrTxDataShard::TEvPublishChecksumResult, EvPublishChecksumResult> {
+    };
+
+    struct TEvPublishChecksumResultResponse
+        : TEventPB<TEvPublishChecksumResultResponse, NKikimrTxDataShard::TEvPublishChecksumResultResponse, EvPublishChecksumResultResponse> {};
+
     struct TEvRefreshVolatileSnapshotRequest
         : public TEventPB<TEvRefreshVolatileSnapshotRequest,
                           NKikimrTxDataShard::TEvRefreshVolatileSnapshotRequest,
@@ -1328,13 +1393,24 @@ namespace TEvDataShard {
         EStatus Status;
         TMaybe<TString> Error;
         TVector<TString> Parts;
+        NKikimrBackup::TDataDigestState::TPending PendingDataDigest;
 
-        explicit TEvChangeS3UploadStatus(const TActorId& replyTo, ui64 txId, EStatus status, TVector<TString>&& parts)
+        explicit TEvChangeS3UploadStatus(
+                const TActorId& replyTo,
+                ui64 txId,
+                EStatus status,
+                TVector<TString>&& parts,
+                const TString& uploadId = {},
+                TString dataDigest = {})
             : ReplyTo(replyTo)
             , TxId(txId)
             , Status(status)
             , Parts(std::move(parts))
         {
+            if (dataDigest) {
+                PendingDataDigest.SetUploadId(uploadId);
+                PendingDataDigest.SetDigest(std::move(dataDigest));
+            }
         }
 
         explicit TEvChangeS3UploadStatus(const TActorId& replyTo, ui64 txId, EStatus status, const TString& error)
@@ -1432,6 +1508,14 @@ namespace TEvDataShard {
             Y_ENSURE(Info.DataETag);
         }
 
+        TString GetUserSID() const {
+            return ""; // S3 import doesn't generates CDC at all (see TTxS3UploadRows constructor)
+        }
+
+        TString GetUserTraceId() const {
+            return ""; // S3 import doesn't generates CDC at all (see TTxS3UploadRows constructor)
+        }
+
         TString ToString() const override {
             return TStringBuilder() << ToStringHeader() << " {"
                 << " TxId: " << TxId
@@ -1473,6 +1557,127 @@ namespace TEvDataShard {
         }
 
         TAutoPtr<IDestructable> Prod;
+    };
+
+    // Direct part import events (EnableDataShardDirectPartImport). Exchanged
+    // between the S3 downloader actor and its DataShard to build the restored
+    // table as a single sorted part instead of replaying rows through UploadRows.
+
+    // Downloader -> DataShard: reserve a direct part write for the given user table.
+    struct TEvS3DirectWriteBegin : public TEventLocal<TEvS3DirectWriteBegin, TEvDataShard::EvS3DirectWriteBegin> {
+        ui64 TxId;
+        ui64 TableId;
+
+        TEvS3DirectWriteBegin(ui64 txId, ui64 tableId)
+            : TxId(txId)
+            , TableId(tableId)
+        {
+        }
+
+        TString ToString() const override {
+            return TStringBuilder() << ToStringHeader() << " {"
+                << " TxId: " << TxId
+                << " TableId: " << TableId
+            << " }";
+        }
+    };
+
+    // DataShard -> downloader: hands over the part writer (or an error). The
+    // writer is owned by the downloader from now on. Destructor is defined
+    // out-of-line where TDirectPartWriter is complete.
+    struct TEvS3DirectWriteBeginResult : public TEventLocal<TEvS3DirectWriteBeginResult, TEvDataShard::EvS3DirectWriteBeginResult> {
+        ui64 TxId;
+        bool Success;
+        TString Error;
+        ui32 Step; // reserved step of the write (for TEvS3DirectWriteAbort)
+        TRowVersion RowVersion = TRowVersion::Min(); // version of the planned restore transaction
+        THolder<NTabletFlatExecutor::TDirectPartWriter> Writer;
+
+        // Defined out-of-line (datashard_direct_import.cpp) because TDirectPartWriter
+        // is only forward-declared here.
+        TEvS3DirectWriteBeginResult(ui64 txId, THolder<NTabletFlatExecutor::TDirectPartWriter> writer,
+            ui32 step, TRowVersion rowVersion);
+        TEvS3DirectWriteBeginResult(ui64 txId, TString error);
+        ~TEvS3DirectWriteBeginResult();
+
+        TString ToString() const override {
+            return TStringBuilder() << ToStringHeader() << " {"
+                << " TxId: " << TxId
+                << " Success: " << Success
+                << " Error: " << Error
+                << " Step: " << Step
+                << " RowVersion: " << RowVersion
+            << " }";
+        }
+    };
+
+    // Downloader -> DataShard: the part is built; attach it and persist the final
+    // restore progress atomically. Destructor is out-of-line.
+    struct TEvS3DirectWriteFinish : public TEventLocal<TEvS3DirectWriteFinish, TEvDataShard::EvS3DirectWriteFinish> {
+        ui64 TxId;
+        ui64 TableId;
+        THolder<NTabletFlatExecutor::TDirectPartResult> Result;
+        NDataShard::TS3Download Info; // final progress to persist for idempotent restart
+
+        // Defined out-of-line (datashard_direct_import.cpp) because TDirectPartResult
+        // is only forward-declared here.
+        TEvS3DirectWriteFinish(ui64 txId, ui64 tableId,
+                THolder<NTabletFlatExecutor::TDirectPartResult> result,
+                const NDataShard::TS3Download& info);
+        ~TEvS3DirectWriteFinish();
+
+        TString ToString() const override {
+            return TStringBuilder() << ToStringHeader() << " {"
+                << " TxId: " << TxId
+                << " TableId: " << TableId
+                << " Info: " << Info
+            << " }";
+        }
+    };
+
+    // DataShard -> downloader: attachment result, or failure of an active write
+    // before attachment (e.g. the database ran out of space).
+    struct TEvS3DirectWriteFinishResult : public TEventLocal<TEvS3DirectWriteFinishResult, TEvDataShard::EvS3DirectWriteFinishResult> {
+        ui64 TxId;
+        bool Success;
+        TString Error;
+
+        explicit TEvS3DirectWriteFinishResult(ui64 txId, bool success = true, TString error = {})
+            : TxId(txId)
+            , Success(success)
+            , Error(std::move(error))
+        {
+        }
+
+        TString ToString() const override {
+            return TStringBuilder() << ToStringHeader() << " {"
+                << " TxId: " << TxId
+                << " Success: " << Success
+                << " Error: " << Error
+            << " }";
+        }
+    };
+
+    // Downloader -> DataShard: release a reserved write's GC barrier (on abort).
+    struct TEvS3DirectWriteAbort : public TEventLocal<TEvS3DirectWriteAbort, TEvDataShard::EvS3DirectWriteAbort> {
+        ui64 TxId;
+        ui32 Step;
+        // Preserve space signals when aborting instead of attaching the part.
+        TVector<ui32> YellowMoveChannels;
+        TVector<ui32> YellowStopChannels;
+
+        TEvS3DirectWriteAbort(ui64 txId, ui32 step)
+            : TxId(txId)
+            , Step(step)
+        {
+        }
+
+        TString ToString() const override {
+            return TStringBuilder() << ToStringHeader() << " {"
+                << " TxId: " << TxId
+                << " Step: " << Step
+            << " }";
+        }
     };
 
     struct TEvObjectStorageListingRequest
@@ -1536,6 +1741,25 @@ namespace TEvDataShard {
     {
     };
 
+    // Sent DS->SS once an incremental restore scan terminates.
+    struct TEvIncrementalRestoreShardProgress
+        : public TEventPB<TEvIncrementalRestoreShardProgress,
+                          NKikimrTxDataShard::TEvIncrementalRestoreShardProgress,
+                          TEvDataShard::EvIncrementalRestoreShardProgress>
+    {
+        TEvIncrementalRestoreShardProgress() = default;
+    };
+
+    // Sent SS->DS to invoke an incremental restore scan on a source DataShard.
+    // Reply arrives via TEvIncrementalRestoreShardProgress on the SS pipe.
+    struct TEvIncrementalRestoreSrcCreateRequest
+        : public TEventPB<TEvIncrementalRestoreSrcCreateRequest,
+                          NKikimrTxDataShard::TEvIncrementalRestoreSrcCreateRequest,
+                          TEvDataShard::EvIncrementalRestoreSrcCreateRequest>
+    {
+        TEvIncrementalRestoreSrcCreateRequest() = default;
+    };
+
     struct TEvSampleKRequest
         : public TEventPB<TEvSampleKRequest,
                           NKikimrTxDataShard::TEvSampleKRequest,
@@ -1596,6 +1820,18 @@ namespace TEvDataShard {
                           TEvDataShard::EvPrefixKMeansResponse> {
     };
 
+    struct TEvDeltaKMeansRequest
+        : public TEventPB<TEvDeltaKMeansRequest,
+                          NKikimrTxDataShard::TEvDeltaKMeansRequest,
+                          TEvDataShard::EvDeltaKMeansRequest> {
+    };
+
+    struct TEvDeltaKMeansResponse
+        : public TEventPB<TEvDeltaKMeansResponse,
+                          NKikimrTxDataShard::TEvDeltaKMeansResponse,
+                          TEvDataShard::EvDeltaKMeansResponse> {
+    };
+
     struct TEvFilterKMeansRequest
         : public TEventPB<TEvFilterKMeansRequest,
                           NKikimrTxDataShard::TEvFilterKMeansRequest,
@@ -1637,8 +1873,8 @@ namespace TEvDataShard {
                           NKikimrTxDataShard::TEvIncrementalRestoreResponse,
                           TEvDataShard::EvIncrementalRestoreResponse> {
         TEvIncrementalRestoreResponse() = default;
-        
-        TEvIncrementalRestoreResponse(ui64 txId, ui64 tableId, ui64 operationId, ui32 incrementalIdx, 
+
+        TEvIncrementalRestoreResponse(ui64 txId, ui64 tableId, ui64 operationId, ui32 incrementalIdx,
                                      NKikimrTxDataShard::TEvIncrementalRestoreResponse::Status status, const TString& errorMessage = "") {
             Record.SetTxId(txId);
             Record.SetTableId(tableId);
@@ -1649,8 +1885,8 @@ namespace TEvDataShard {
                 Record.SetErrorMessage(errorMessage);
             }
         }
-        
-        TEvIncrementalRestoreResponse(ui64 txId, ui64 tableId, ui64 operationId, ui32 incrementalIdx, 
+
+        TEvIncrementalRestoreResponse(ui64 txId, ui64 tableId, ui64 operationId, ui32 incrementalIdx,
                                      NKikimrTxDataShard::TEvIncrementalRestoreResponse::Status status, ui64 processedRows, ui64 processedBytes,
                                      const TString& lastProcessedKey = "", const TString& errorMessage = "") {
             Record.SetTxId(txId);
@@ -1986,6 +2222,20 @@ namespace TEvDataShard {
         : public TEventPB<TEvValidateUniqueIndexResponse,
                           NKikimrTxDataShard::TEvValidateUniqueIndexResponse,
                           TEvDataShard::EvValidateUniqueIndexResponse>
+    {
+    };
+
+    struct TEvValidateRowConditionRequest
+        : public TEventPB<TEvValidateRowConditionRequest,
+                          NKikimrTxDataShard::TEvValidateRowConditionRequest,
+                          TEvDataShard::EvValidateRowConditionRequest>
+    {
+    };
+
+    struct TEvValidateRowConditionResponse
+        : public TEventPB<TEvValidateRowConditionResponse,
+                          NKikimrTxDataShard::TEvValidateRowConditionResponse,
+                          TEvDataShard::EvValidateRowConditionResponse>
     {
     };
 };

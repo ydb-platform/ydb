@@ -144,6 +144,7 @@ namespace NKikimr {
             TFreeSpace LockedChunks;
             ui32 AllocatedSlots = 0;
             ui32 FreeSlotsInFreeSpace = 0;
+            ui32 FreeSlotsInLockedChunks = 0;
 
         public:
             ui32 SlotsInChunk;
@@ -155,13 +156,13 @@ namespace NKikimr {
         public:
             TChain(TString vdiskLogPrefix, ui32 slotsInChunk, ui32 slotSize, TControlWrapper chunksSoftLocking)
                 : VDiskLogPrefix(std::move(vdiskLogPrefix))
-                , ConstMask(BuildConstMask(vdiskLogPrefix, slotsInChunk))
+                , ConstMask(BuildConstMask(VDiskLogPrefix, slotsInChunk))
                 , ChunksSoftLocking(chunksSoftLocking)
                 , SlotsInChunk(slotsInChunk)
                 , SlotSize(slotSize)
             {}
 
-            TChain(TString vdiskLogPrefix, const NKikimrVDiskData::THugeKeeperHeap::TChain& chain);
+            TChain(TString vdiskLogPrefix, const NKikimrVDiskData::THugeKeeperHeap::TChain& chain, TControlWrapper chunksSoftLocking);
 
             TChain(TChain&&) = default;
             TChain(const TChain&) = delete;
@@ -184,6 +185,7 @@ namespace NKikimr {
             TFreeRes Free(const NPrivate::TChunkSlot &id);
             bool LockChunkForAllocation(TChunkID chunkId);
             THeapStat GetStat() const;
+            TSizeClassSpaceStat GetSpaceStat() const;
             // returns true is allocated, false otherwise
             bool RecoveryModeAllocate(const NPrivate::TChunkSlot &id);
             void RecoveryModeAllocate(const NPrivate::TChunkSlot &id, TChunkID chunkId, bool inLockedChunks);
@@ -234,12 +236,13 @@ namespace NKikimr {
                 bool useBucketsV2,
                 TControlWrapper chunksSoftLocking);
 
-            TAllChains(const TString& vdiskLogPrefix, const NKikimrVDiskData::THugeKeeperHeap& heap);
+            TAllChains(const TString& vdiskLogPrefix, const NKikimrVDiskData::THugeKeeperHeap& heap, TControlWrapper chunksSoftLocking);
 
             // return a pointer to corresponding chain delegator by object byte size
             TChain *GetChain(ui32 size);
             const TChain *GetChain(ui32 size) const;
             THeapStat GetStat() const;
+            std::vector<TSizeClassSpaceStat> GetSpaceStat() const;
 
             void Save(IOutputStream *s) const;
             void Load(IInputStream *s);
@@ -318,7 +321,7 @@ namespace NKikimr {
                 ui32 freeChunksReservation,
                 TControlWrapper chunksSoftLocking);
 
-            THeap(const TString& vdiskLogPrefix, const NKikimrVDiskData::THugeKeeperHeap& heap);
+            THeap(const TString& vdiskLogPrefix, const NKikimrVDiskData::THugeKeeperHeap& heap, TControlWrapper chunksSoftLocking);
 
             ui32 SlotNumberOfThisSize(ui32 size) const {
                 const TChain *chain = Chains.GetChain(size);
@@ -343,9 +346,11 @@ namespace NKikimr {
             TFreeRes Free(const TDiskPart &addr);
             void AddChunk(ui32 chunkId);
             ui32 RemoveChunk();
+            ui32 TryStealFreeChunk();
             // make chunk not available for allocations, it is used for heap defragmentation
             bool LockChunkForAllocation(ui32 chunkId, ui32 slotSize);
             THeapStat GetStat() const;
+            THeapSpaceStat GetSpaceStat() const;
             void ShredNotify(const std::vector<ui32>& chunksToShred);
             void ListChunks(const THashSet<TChunkIdx>& chunksOfInterest, THashSet<TChunkIdx>& chunks);
             THashSet<TChunkIdx> GetForbiddenChunks() const { return ForbiddenChunks; }

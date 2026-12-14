@@ -1,5 +1,7 @@
 #include "config.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT BS_CONTROLLER_AUDIT
+
 namespace NKikimr::NBsController {
 
     void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TUpdateDriveStatus& cmd, TStatus& /*status*/) {
@@ -20,6 +22,20 @@ namespace NKikimr::NBsController {
                 pdiskId = *found;
             } else {
                 throw TExPDiskNotFound(host, 0, cmd.GetPath());
+            }
+        }
+
+        if (cmd.GetSkipIfPileCutOff() && BridgeInfo) {
+            if (const auto *pile = BridgeInfo->GetPileForNode(pdiskId.NodeId); pile &&
+                    !NBridge::PileStateTraits(pile->State).AllowsConnection) {
+                YDB_LOG_INFO("UpdateDriveStatus skipped for the drive of the pile cut off from the cluster",
+                    {"marker", "BSCA11"},
+                    {"uniqueId", UniqueId},
+                    {"nodeId", pdiskId.NodeId},
+                    {"pdiskId", pdiskId.PDiskId},
+                    {"pileState", NKikimrBridge::TClusterState::EPileState_Name(pile->State)},
+                    {"status", cmd.GetStatus()});
+                return;
             }
         }
 
@@ -59,14 +75,15 @@ namespace NKikimr::NBsController {
             }
         }
 
-        STLOG(PRI_INFO, BS_CONTROLLER_AUDIT, BSCA01, "UpdateDriveStatus",
-            (UniqueId, UniqueId),
-            (FQDN, host.GetFqdn()),
-            (IcPort, host.GetIcPort()),
-            (NodeId, host.GetNodeId()),
-            (Path, cmd.GetPath()),
-            (Status, cmd.GetStatus()),
-            (DecommitStatus, cmd.GetDecommitStatus()));
+        YDB_LOG_INFO("UpdateDriveStatus",
+            {"marker", "BSCA01"},
+            {"uniqueId", UniqueId},
+            {"FQDN", host.GetFqdn()},
+            {"icPort", host.GetIcPort()},
+            {"nodeId", host.GetNodeId()},
+            {"path", cmd.GetPath()},
+            {"status", cmd.GetStatus()},
+            {"decommitStatus", cmd.GetDecommitStatus()});
     }
 
     void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TReadDriveStatus& cmd, TStatus& status) {
@@ -130,6 +147,8 @@ namespace NKikimr::NBsController {
         if (cmd.GetPDiskType() != NKikimrBlobStorage::UNKNOWN_TYPE) {
             driveInfoMutable->PDiskType = cmd.GetPDiskType();
         }
+        const TString context = TStringBuilder() << "DriveSerial# " << serial;
+        ValidatePDiskConfig(cmd.GetPDiskConfig(), context);
         TString config;
         if (!cmd.GetPDiskConfig().SerializeToString(&config)) {
             throw TExError() << "Couldn't serialize PDiskConfig for disk with serial number" << TErrorParams::DiskSerialNumber(serial);
@@ -139,8 +158,11 @@ namespace NKikimr::NBsController {
 
         Fit.Boxes.insert(cmd.GetBoxId());
 
-        STLOG(PRI_INFO, BS_CONTROLLER_AUDIT, BSCA00, "AddDriveSerial", (UniqueId, UniqueId), (Serial, serial),
-            (BoxId, cmd.GetBoxId()));
+        YDB_LOG_INFO("AddDriveSerial",
+            {"marker", "BSCA00"},
+            {"uniqueId", UniqueId},
+            {"serial", serial},
+            {"boxId", cmd.GetBoxId()});
     }
 
     void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TRemoveDriveSerial& cmd,
@@ -166,7 +188,10 @@ namespace NKikimr::NBsController {
 
         Fit.Boxes.insert(driveInfo->BoxId);
 
-        STLOG(PRI_INFO, BS_CONTROLLER_AUDIT, BSCA07, "RemoveDriveSerial", (UniqueId, UniqueId), (Serial, serial));
+        YDB_LOG_INFO("RemoveDriveSerial",
+            {"marker", "BSCA07"},
+            {"uniqueId", UniqueId},
+            {"serial", serial});
     }
 
     void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TForgetDriveSerial& cmd,

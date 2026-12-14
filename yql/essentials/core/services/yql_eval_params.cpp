@@ -24,7 +24,7 @@ bool BuildParameterValuesAsNodes(const THashMap<TStringBuf, const TTypeAnnotatio
 
     TScopedAlloc alloc(__LOCATION__);
     TTypeEnvironment env(alloc);
-    TMemoryUsageInfo memInfo("Parameters");
+    TMemoryUsageHolder memInfo("Parameters");
     THolderFactory holderFactory(alloc.Ref(), memInfo);
     NCommon::TMemoizedTypesMap typesMemoization;
     bool isOk = true;
@@ -74,7 +74,7 @@ bool ExtractParameterTypes(const TExprNode::TPtr& input, TTypeAnnotationContext&
     TVector<TTransformStage> transformers;
     const auto issueCode = TIssuesIds::CORE_TYPE_ANN;
     transformers.push_back(TTransformStage(typeTransformer, "TypeAnnotation", issueCode));
-    auto fullTransformer = CreateCompositeGraphTransformer(transformers, false);
+    auto fullTransformer = CreateCompositeGraphTransformer(transformers, /*useIssueScopes=*/false);
 
     TOptimizeExprSettings settings(nullptr);
     settings.VisitChanges = true;

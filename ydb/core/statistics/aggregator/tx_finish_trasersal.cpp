@@ -2,95 +2,75 @@
 
 #include <ydb/core/tx/datashard/datashard.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::STATISTICS
+
 namespace NKikimr::NStat {
 
 struct TStatisticsAggregator::TTxFinishTraversal : public TTxBase {
-    TString OperationId;
-    TPathId PathId;
-    TActorId ReplyToActorId;
-    bool Success;
+    const TPathId PathId;
+    const ui64 Attempt;
+    const NKikimrStat::TEvAnalyzeResponse::EStatus Status;
     NYql::TIssues Issues;
+    TTraversalReply Reply;
 
-    TTxFinishTraversal(TSelf* self, bool success, NYql::TIssues issues = NYql::TIssues())
+    TTxFinishTraversal(TSelf* self, const TTraversal& traversal,
+            NKikimrStat::TEvAnalyzeResponse::EStatus status, NYql::TIssues issues)
         : TTxBase(self)
-        , OperationId(self->ForceTraversalOperationId)
-        , PathId(self->TraversalPathId)
-        , Success(success)
+        , PathId(traversal.PathId)
+        , Attempt(traversal.Attempt)
+        , Status(status)
         , Issues(std::move(issues))
-    {
-        auto forceTraversal = Self->CurrentForceTraversalOperation();
-        if (forceTraversal) {
-            ReplyToActorId = forceTraversal->ReplyToActorId;
-        }
-    }
+    {}
 
     TTxType GetTxType() const override { return TXTYPE_FINISH_TRAVERSAL; }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
-        SA_LOG_D("[" << Self->TabletID() << "] TTxFinishTraversal::Execute");
+        YDB_LOG_DEBUG("TTxFinishTraversal::Execute",
+            {"tabletId", Self->TabletID()},
+            {"pathId", PathId},
+            {"attempt", Attempt});
 
-        NIceDb::TNiceDb db(txc.DB);
-        Self->FinishTraversal(db, /*finishAllForceTraversalTables=*/!Success);
-
+        auto it = Self->ActiveTraversals.find(PathId);
+        if (it != Self->ActiveTraversals.end() && it->second.Attempt == Attempt) {
+            NIceDb::TNiceDb db(txc.DB);
+            Reply = Self->FinishTraversal(db, it->second, Status, Issues);
+        }
         return true;
     }
 
     void Complete(const TActorContext& ctx) override {
-        SA_LOG_D("[" << Self->TabletID() << "] TTxFinishTraversal::Complete " <<
-            Self->LastTraversalWasForceString() << " traversal for path " << PathId);
+        YDB_LOG_DEBUG("TTxFinishTraversal::Complete",
+            {"tabletId", Self->TabletID()},
+            {"pathId", PathId},
+            {"attempt", Attempt});
 
-        if (!ReplyToActorId) {
-            SA_LOG_D("[" << Self->TabletID() << "] TTxFinishTraversal::Complete. No ActorId to send reply.");            
-            return;
-        }
-
-        auto forceTraversalRemained = Self->ForceTraversalOperation(OperationId);       
-        
-        if (forceTraversalRemained) {
-            SA_LOG_D("[" << Self->TabletID() << "] TTxFinishTraversal::Complete. Don't send TEvAnalyzeResponse. " <<
-                "There are pending operations, OperationId " << OperationId.Quote() << " , ActorId=" << ReplyToActorId);
-        } else {
-            SA_LOG_D("[" << Self->TabletID() << "] TTxFinishTraversal::Complete. " <<
-                "Send TEvAnalyzeResponse, OperationId=" << OperationId.Quote() << ", ActorId=" << ReplyToActorId);
+        if (Reply.Recipient) {
+            YDB_LOG_DEBUG("TTxFinishTraversal::Complete. Send TEvAnalyzeResponse.",
+                {"tabletId", Self->TabletID()},
+                {"operationId", Reply.OperationId.Quote()},
+                {"actorId", Reply.Recipient});
             auto response = std::make_unique<TEvStatistics::TEvAnalyzeResponse>();
-            response->Record.SetOperationId(OperationId);
-            response->Record.SetStatus(
-                Success
-                    ? NKikimrStat::TEvAnalyzeResponse::STATUS_SUCCESS
-                    : NKikimrStat::TEvAnalyzeResponse::STATUS_ERROR);
+            response->Record.SetOperationId(Reply.OperationId);
+            response->Record.SetStatus(Status);
             for (const auto& issue : Issues) {
                 NYql::IssueToMessage(issue, response->Record.AddIssues());
             }
-            ctx.Send(ReplyToActorId, response.release());
+            ctx.Send(Reply.Recipient, response.release());
+        }
+        if (Self->EnableColumnStatistics) {
+            ctx.Send(Self->SelfId(), new TEvPrivate::TEvScheduleForceTraversal());
         }
     }
 };
-void TStatisticsAggregator::Handle(TEvStatistics::TEvSaveStatisticsQueryResponse::TPtr&) {
-    Execute(new TTxFinishTraversal(this, true), TActivationContext::AsActorContext());
-}
-void TStatisticsAggregator::Handle(TEvStatistics::TEvDeleteStatisticsQueryResponse::TPtr&) {
-    NYql::TIssue error(TStringBuilder() << "Could not find table id: "
-        << TraversalPathId.LocalPathId << ", deleted its statistics");
-    Execute(new TTxFinishTraversal(this, false, {error}), TActivationContext::AsActorContext());
-}
-void TStatisticsAggregator::Handle(TEvStatistics::TEvFinishTraversal::TPtr& ev) {
-    using EStatus = TEvStatistics::TEvFinishTraversal::EStatus;
-    switch (ev->Get()->Status) {
-    case EStatus::Success:
-        std::move(
-            ev->Get()->Statistics.begin(), ev->Get()->Statistics.end(),
-            std::back_inserter(StatisticsToSave));
-        SaveStatisticsToTable();
-        return;
-    case EStatus::TableNotFound:
-        DeleteStatisticsFromTable();
-        return;
-    case EStatus::InternalError:
-        Execute(
-            new TTxFinishTraversal(this, false, std::move(ev->Get()->Issues)),
-            TActivationContext::AsActorContext());
+
+void TStatisticsAggregator::DispatchFinishTraversalTx(TTraversal& traversal,
+        NKikimrStat::TEvAnalyzeResponse::EStatus status, NYql::TIssues issues) {
+    if (traversal.Finishing) {
         return;
     }
+    traversal.Finishing = true;
+    Execute(new TTxFinishTraversal(this, traversal, status, std::move(issues)),
+        TActivationContext::AsActorContext());
 }
 
 } // NKikimr::NStat

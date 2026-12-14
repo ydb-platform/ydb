@@ -20,7 +20,7 @@ Y_UNIT_TEST_SUITE(TMLPWriterTests) {
         });
 
         auto response = GetWriteResponse(runtime);
-        UNIT_ASSERT_VALUES_EQUAL(response->DescribeStatus, NDescriber::EStatus::NOT_FOUND);
+        UNIT_ASSERT_VALUES_EQUAL(response->DescribeStatus, NDescriber::EStatus::NotFound);
     }
 
     Y_UNIT_TEST(EmptyWrite) {
@@ -36,7 +36,7 @@ Y_UNIT_TEST_SUITE(TMLPWriterTests) {
         });
 
         auto response = GetWriteResponse(runtime);
-        UNIT_ASSERT_VALUES_EQUAL(response->DescribeStatus, NDescriber::EStatus::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(response->DescribeStatus, NDescriber::EStatus::Success);
         UNIT_ASSERT_VALUES_EQUAL(response->Messages.size(), 0);
     }
 
@@ -55,7 +55,6 @@ Y_UNIT_TEST_SUITE(TMLPWriterTests) {
                     .MessageBody = "message_body",
                     .MessageGroupId = "message_group_id",
                     .MessageDeduplicationId = "message_deduplication_id",
-                    .SerializedMessageAttributes = "message_attributes",
                 }
             }
         });
@@ -75,9 +74,8 @@ Y_UNIT_TEST_SUITE(TMLPWriterTests) {
             .TopicName = "/Root/topic1",
             .Consumer = "mlp-consumer",
             .WaitTime = TDuration::Seconds(1),
-            .VisibilityTimeout = TDuration::Seconds(5),
+            .ProcessingTimeout = TDuration::Seconds(5),
             .MaxNumberOfMessage = 10,
-            .UncompressMessages = true
         });
 
         {
@@ -296,12 +294,189 @@ Y_UNIT_TEST_SUITE(TMLPWriterTests) {
         }
     }
 
+    Y_UNIT_TEST(WriteWithoutMessageGroupId) {
+        auto setup = CreateSetup();
+        CreateTopic(setup, "/Root/topic1", "mlp-consumer", 2);
+
+        auto& runtime = setup->GetRuntime();
+        CreateWriterActor(runtime, {
+            .DatabasePath = "/Root",
+            .TopicName = "/Root/topic1",
+            .Messages = {
+                {
+                    .Index = 0,
+                    .MessageBody = "message_body",
+                }
+            }
+        });
+
+        auto response = GetWriteResponse(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(response->DescribeStatus, NDescriber::EStatus::Success);
+        UNIT_ASSERT_VALUES_EQUAL(response->Messages.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(response->Messages[0].Status, Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(response->Messages[0].MessageId.has_value());
+        UNIT_ASSERT_LT(response->Messages[0].MessageId->PartitionId, 2u);
+    }
+
+    Y_UNIT_TEST(WriteWithDelay) {
+        auto setup = CreateSetup();
+        CreateTopic(setup, "/Root/topic1", "mlp-consumer");
+
+        auto& runtime = setup->GetRuntime();
+        CreateWriterActor(runtime, {
+            .DatabasePath = "/Root",
+            .TopicName = "/Root/topic1",
+            .Messages = {
+                {
+                    .Index = 0,
+                    .MessageBody = "delayed_message",
+                    .Delay = TDuration::Seconds(3),
+                }
+            }
+        });
+
+        {
+            auto response = GetWriteResponse(runtime);
+            UNIT_ASSERT_VALUES_EQUAL(response->Messages.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(response->Messages[0].Status, Ydb::StatusIds::SUCCESS);
+        }
+
+        {
+            CreateReaderActor(runtime, {
+                .DatabasePath = "/Root",
+                .TopicName = "/Root/topic1",
+                .Consumer = "mlp-consumer",
+                .WaitTime = TDuration::Seconds(0),
+                .ProcessingTimeout = TDuration::Seconds(5),
+                .MaxNumberOfMessage = 1,
+            });
+            auto response = GetReadResponse(runtime);
+            UNIT_ASSERT_VALUES_EQUAL(response->Messages.size(), 0);
+        }
+
+        Sleep(TDuration::Seconds(4));
+
+        {
+            CreateReaderActor(runtime, {
+                .DatabasePath = "/Root",
+                .TopicName = "/Root/topic1",
+                .Consumer = "mlp-consumer",
+                .WaitTime = TDuration::Seconds(1),
+                .ProcessingTimeout = TDuration::Seconds(5),
+                .MaxNumberOfMessage = 1,
+            });
+            auto response = GetReadResponse(runtime);
+            UNIT_ASSERT_VALUES_EQUAL(response->Messages.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(response->Messages[0].Data, "delayed_message");
+        }
+    }
+
+    Y_UNIT_TEST(WriteAttributesRoundTrip) {
+        auto setup = CreateSetup();
+        CreateTopic(setup, "/Root/topic1", "mlp-consumer");
+
+        auto& runtime = setup->GetRuntime();
+        CreateWriterActor(runtime, {
+            .DatabasePath = "/Root",
+            .TopicName = "/Root/topic1",
+            .Messages = {
+                {
+                    .Index = 0,
+                    .MessageBody = "message_with_attrs",
+                    .MessageGroupId = "group-1",
+                    .MessageDeduplicationId = "dedup-1",
+                    .Attributes = {
+                        {"attr-a", "value-a"},
+                        {"attr-b", "value-b"},
+                    },
+                }
+            }
+        });
+
+        {
+            auto response = GetWriteResponse(runtime);
+            UNIT_ASSERT_VALUES_EQUAL(response->Messages.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(response->Messages[0].Status, Ydb::StatusIds::SUCCESS);
+        }
+
+        CreateReaderActor(runtime, {
+            .DatabasePath = "/Root",
+            .TopicName = "/Root/topic1",
+            .Consumer = "mlp-consumer",
+            .WaitTime = TDuration::Seconds(1),
+            .ProcessingTimeout = TDuration::Seconds(5),
+            .MaxNumberOfMessage = 1,
+        });
+
+        auto response = GetReadResponse(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(response->Messages.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(response->Messages[0].Data, "message_with_attrs");
+        UNIT_ASSERT_VALUES_EQUAL(response->Messages[0].MessageGroupId, "group-1");
+        UNIT_ASSERT_VALUES_EQUAL(response->Messages[0].MessageDeduplicationId, "dedup-1");
+        UNIT_ASSERT_VALUES_EQUAL(response->Messages[0].Attributes.count("attr-a"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(response->Messages[0].Attributes.find("attr-a")->second, "value-a");
+        UNIT_ASSERT_VALUES_EQUAL(response->Messages[0].Attributes.count("attr-b"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(response->Messages[0].Attributes.find("attr-b")->second, "value-b");
+    }
+
+    Y_UNIT_TEST(WriteShouldBeCharged) {
+        auto setup = CreateSetup();
+        CreateTopic(setup, "/Root/topic1", "mlp-consumer");
+
+        auto& runtime = setup->GetRuntime();
+        CreateWriterActor(runtime, {
+            .DatabasePath = "/Root",
+            .TopicName = "/Root/topic1",
+            .Messages = {
+                {
+                    .Index = 0,
+                    .MessageBody = "charged_message",
+                }
+            },
+            .ShouldBeCharged = true,
+        });
+
+        auto response = GetWriteResponse(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(response->DescribeStatus, NDescriber::EStatus::Success);
+        UNIT_ASSERT_VALUES_EQUAL(response->Messages.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(response->Messages[0].Status, Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(response->Messages[0].MessageId.has_value());
+    }
+
+    Y_UNIT_TEST(UnauthorizedWriter) {
+        auto setup = CreateSetup();
+        CreateTopic(setup, "/Root/topic1", "mlp-consumer");
+
+        NACLib::TDiffACL acl;
+        acl.AddAccess(NACLib::EAccessType::Allow, NACLib::UpdateRow, "user1@staff");
+        ModifyTopicAcl(*setup, "topic1", acl);
+
+        auto& runtime = setup->GetRuntime();
+        CreateWriterActor(runtime, {
+            .DatabasePath = "/Root",
+            .TopicName = "/Root/topic1",
+            .Messages = {
+                {
+                    .Index = 0,
+                    .MessageBody = "message_body",
+                }
+            },
+            .UserToken = MakeIntrusiveConst<NACLib::TUserToken>("bad-user@staff", TVector<TString>{}),
+        });
+
+        auto response = GetWriteResponse(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(response->DescribeStatus, NDescriber::EStatus::Unauthorized);
+    }
+
     Y_UNIT_TEST(WriteToAutopartitioningTopic) {
         auto setup = CreateSetup();
 
         CreateTopic(setup, "/Root/topic1", "mlp-consumer", 1, false, true);
 
         auto& runtime = setup->GetRuntime();
+
+        size_t messagesCount = 0;
+        size_t writeErrors = 0;
 
         auto end = TInstant::Now() + TDuration::Seconds(5);
         while (TInstant::Now() < end) {
@@ -316,13 +491,71 @@ Y_UNIT_TEST_SUITE(TMLPWriterTests) {
                     }
                 }
             });
+
+            auto r = GetWriteResponse(runtime);
+            UNIT_ASSERT_VALUES_EQUAL(r->Messages.size(), 1);
+            if (r->Messages[0].Status == Ydb::StatusIds::SUCCESS) {
+                ++messagesCount;
+            } else {
+                ++writeErrors;
+            }
+
+            Sleep(TDuration::MilliSeconds(10));
         }
+
+        Cerr << (TStringBuilder() << ">>>>> written messagesCount: " << messagesCount << Endl);
+        Cerr << (TStringBuilder() << ">>>>> write errors: " << writeErrors << Endl);
 
         {
             auto client = setup->MakeClient();
             auto describe = client.DescribeTopic(GetTopicPath("/Root/topic1")).GetValueSync();
             UNIT_ASSERT_GE_C(describe.GetTopicDescription().GetPartitions().size(), 3, "Split must be done");
+            Cerr << (TStringBuilder() << ">>>>> partitions count: " << describe.GetTopicDescription().GetPartitions().size() << Endl);
         }
+
+        size_t emptyResults = 0;
+
+        end = TInstant::Now() + TDuration::Seconds(15);
+        size_t readMessages = 0;
+        while (readMessages < messagesCount && TInstant::Now() < end) {
+            CreateReaderActor(runtime, {
+                .DatabasePath = "/Root",
+                .TopicName = "/Root/topic1",
+                .Consumer = "mlp-consumer",
+                .WaitTime = TDuration::Seconds(0),
+                .ProcessingTimeout = TDuration::Seconds(5),
+                .MaxNumberOfMessage = 1,
+            });
+            auto r = GetReadResponse(runtime);
+
+            if (r->Messages.empty()) {
+                ++emptyResults;
+                continue;
+            }
+
+            ++readMessages;
+
+            CreateCommitterActor(runtime, {
+                .DatabasePath = "/Root",
+                .TopicName = "/Root/topic1",
+                .Consumer = "mlp-consumer",
+                .Messages = { r->Messages[0].MessageId }
+            });
+        }
+
+        Cerr << (TStringBuilder() << ">>>>> empty results: " << emptyResults << Endl);
+        UNIT_ASSERT_VALUES_EQUAL(messagesCount, readMessages);
+
+        CreateReaderActor(runtime, {
+            .DatabasePath = "/Root",
+            .TopicName = "/Root/topic1",
+            .Consumer = "mlp-consumer",
+            .WaitTime = TDuration::Seconds(1),
+            .ProcessingTimeout = TDuration::Seconds(5),
+            .MaxNumberOfMessage = 1,
+        });
+        auto r = GetReadResponse(runtime);
+        UNIT_ASSERT_C(r->Messages.empty(), "all messages have already been read successfully");
     }
 
 

@@ -6,12 +6,6 @@
 namespace NYdb {
 namespace NConsoleClient {
 
-class TCommandConfig : public TClientCommandTree {
-public:
-    TCommandConfig();
-    virtual void Config(TConfig& config) override;
-};
-
 class TCommandConnectionInfo : public TClientCommand {
 public:
     TCommandConnectionInfo();
@@ -46,6 +40,8 @@ protected:
 
     TString ProfileName, Endpoint, Database, TokenFile, Oauth2KeyFile, YcTokenFile, SaKeyFile,
             IamTokenFile, IamEndpoint, User, PasswordFile, CaCertsFile, ClientCertFile, ClientCertPrivateKeyFile, ClientCertPrivateKeyPasswordFile;
+
+    TOidcCliOptions Oidc;
 
     bool UseMetadataCredentials = false;
     bool AnonymousAuth = false;

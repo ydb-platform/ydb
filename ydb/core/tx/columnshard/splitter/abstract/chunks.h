@@ -1,6 +1,6 @@
 #pragma once
-#include <ydb/core/tx/columnshard/engines/portions/common.h>
 #include <ydb/core/tx/columnshard/common/blob.h>
+#include <ydb/core/tx/columnshard/engines/portions/common.h>
 
 #include <ydb/library/actors/core/log.h>
 
@@ -8,6 +8,10 @@
 
 namespace NKikimr::NColumnShard {
 class TSplitterCounters;
+}
+
+namespace NKikimr::NArrow::NAccessor {
+struct IAdditionalAccessorData;
 }
 
 namespace NKikimr::NOlap {
@@ -21,13 +25,16 @@ private:
     YDB_READONLY(ui32, EntityId, 0);
 
     std::optional<ui32> ChunkIdx;
+
 protected:
     ui64 DoGetPackedSize() const {
         return GetData().size();
     }
+
     virtual const TString& DoGetData() const = 0;
     virtual TString DoDebugString() const = 0;
-    virtual std::vector<std::shared_ptr<IPortionDataChunk>> DoInternalSplit(const TColumnSaver& saver, const std::shared_ptr<NColumnShard::TSplitterCounters>& counters, const std::vector<ui64>& splitSizes) const = 0;
+    virtual std::vector<std::shared_ptr<IPortionDataChunk>> DoInternalSplit(const TColumnSaver& saver,
+        const std::shared_ptr<NColumnShard::TSplitterCounters>& counters, const std::vector<ui64>& splitSizes) const = 0;
     virtual bool DoIsSplittable() const = 0;
     virtual std::optional<ui32> DoGetRecordsCount() const = 0;
     virtual std::optional<ui64> DoGetRawBytes() const = 0;
@@ -35,18 +42,27 @@ protected:
     virtual std::shared_ptr<arrow::Scalar> DoGetFirstScalar() const = 0;
     virtual std::shared_ptr<arrow::Scalar> DoGetLastScalar() const = 0;
     virtual void DoAddIntoPortionBeforeBlob(const TBlobRangeLink16& bRange, TPortionAccessorConstructor& portionInfo) const = 0;
+
     virtual void DoAddInplaceIntoPortion(TPortionAccessorConstructor& /*portionInfo*/) const {
-        AFL_VERIFY(false)("problem", "implemented only in index chunks");
+        YDB_LOG_VERIFY(false,
+            {"problem", "implemented only in index chunks"});
     }
-    virtual std::shared_ptr<IPortionDataChunk> DoCopyWithAnotherBlob(
-        TString&& /*data*/, const ui32 /*rawBytes*/, const TSimpleColumnInfo& /*columnInfo*/) const {
-        AFL_VERIFY(false);
+
+    virtual std::shared_ptr<IPortionDataChunk> DoCopyWithAnotherBlob(TString&& /*data*/, const ui32 /*rawBytes*/,
+        const std::shared_ptr<NArrow::NAccessor::IAdditionalAccessorData>& /*additionalData*/, const TSimpleColumnInfo& /*columnInfo*/) const {
+        YDB_LOG_VERIFY(false);
         return nullptr;
     }
+
+    virtual std::shared_ptr<NArrow::NAccessor::IAdditionalAccessorData> DoGetAdditionalAccessorData() const {
+        return nullptr;
+    }
+
 public:
     IPortionDataChunk(const ui32 entityId, const std::optional<ui16>& chunkIdx = {})
         : EntityId(entityId)
-        , ChunkIdx(chunkIdx) {
+        , ChunkIdx(chunkIdx)
+    {
     }
 
     virtual ~IPortionDataChunk() = default;
@@ -69,17 +85,18 @@ public:
 
     ui64 GetRawBytesVerified() const {
         auto result = DoGetRawBytes();
-        AFL_VERIFY(result);
+        YDB_LOG_VERIFY(result);
         return *result;
     }
 
     ui32 GetRecordsCountVerified() const {
         auto result = DoGetRecordsCount();
-        AFL_VERIFY(result);
+        YDB_LOG_VERIFY(result);
         return *result;
     }
 
-    std::vector<std::shared_ptr<IPortionDataChunk>> InternalSplit(const TColumnSaver& saver, const std::shared_ptr<NColumnShard::TSplitterCounters>& counters, const std::vector<ui64>& splitSizes) const {
+    std::vector<std::shared_ptr<IPortionDataChunk>> InternalSplit(
+        const TColumnSaver& saver, const std::shared_ptr<NColumnShard::TSplitterCounters>& counters, const std::vector<ui64>& splitSizes) const {
         return DoInternalSplit(saver, counters, splitSizes);
     }
 
@@ -88,7 +105,7 @@ public:
     }
 
     ui16 GetChunkIdxVerified() const {
-        AFL_VERIFY(!!ChunkIdx);
+        YDB_LOG_VERIFY(!!ChunkIdx);
         return *ChunkIdx;
     }
 
@@ -100,18 +117,20 @@ public:
         ChunkIdx = value;
     }
 
-    std::shared_ptr<IPortionDataChunk> CopyWithAnotherBlob(TString&& data, const ui32 rawBytes, const TSimpleColumnInfo& columnInfo) const {
-        return DoCopyWithAnotherBlob(std::move(data), rawBytes, columnInfo);
+    std::shared_ptr<IPortionDataChunk> CopyWithAnotherBlob(TString&& data, const ui32 rawBytes,
+        const std::shared_ptr<NArrow::NAccessor::IAdditionalAccessorData>& additionalData, const TSimpleColumnInfo& columnInfo) const {
+        return DoCopyWithAnotherBlob(std::move(data), rawBytes, additionalData, columnInfo);
     }
 
     std::shared_ptr<arrow::Scalar> GetFirstScalar() const {
         auto result = DoGetFirstScalar();
-        AFL_VERIFY(result);
+        YDB_LOG_VERIFY(result);
         return result;
     }
+
     std::shared_ptr<arrow::Scalar> GetLastScalar() const {
         auto result = DoGetLastScalar();
-        AFL_VERIFY(result);
+        YDB_LOG_VERIFY(result);
         return result;
     }
 
@@ -128,13 +147,17 @@ public:
     }
 
     void AddIntoPortionBeforeBlob(const TBlobRangeLink16& bRange, TPortionAccessorConstructor& portionInfo) const {
-        AFL_VERIFY(!bRange.IsValid());
+        YDB_LOG_VERIFY(!bRange.IsValid());
         return DoAddIntoPortionBeforeBlob(bRange, portionInfo);
     }
 
     void AddInplaceIntoPortion(TPortionAccessorConstructor& portionInfo) const {
         return DoAddInplaceIntoPortion(portionInfo);
     }
+
+    std::shared_ptr<NArrow::NAccessor::IAdditionalAccessorData> GetAdditionalAccessorDataOptional() const {
+        return DoGetAdditionalAccessorData();
+    }
 };
 
-}
+}   // namespace NKikimr::NOlap

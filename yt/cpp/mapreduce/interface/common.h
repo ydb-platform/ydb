@@ -459,6 +459,8 @@ enum EErasureCodecAttr : i8
     EC_REED_SOLOMON_6_3_ATTR    /* "reed_solomon_6_3" */,
     EC_LRC_12_2_2_ATTR          /* "lrc_12_2_2" */,
     EC_ISA_LRC_12_2_2_ATTR      /* "isa_lrc_12_2_2" */,
+    EC_ISA_REED_SOLOMON_6_3_ATTR    /* "isa_reed_solomon_6_3" */,
+    EC_ISA_REED_SOLOMON_3_3_ATTR    /* "isa_reed_solomon_3_3" */,
     /// @endcond
 };
 
@@ -679,9 +681,6 @@ public:
     // StableName for renamed and deleted columns.
     FLUENT_FIELD_OPTION_ENCAPSULATED(TString, StableName);
 
-    /// Deleted column
-    FLUENT_FIELD_OPTION_ENCAPSULATED(bool, Deleted);
-
     ///
     /// @brief Column requiredness.
     ///
@@ -718,6 +717,53 @@ private:
 bool operator==(const TColumnSchema& lhs, const TColumnSchema& rhs);
 
 ///
+/// @brief Single deleted description
+///
+/// Each field describing column has setter and getter.
+///
+/// Example reading field:
+/// ```
+///    ... columnSchema.StableName() ...
+/// ```
+///
+/// Example setting field:
+/// ```
+///    columnSchema.StableName("my-column") // set name
+/// ```
+///
+class TDeletedColumnSchema
+{
+public:
+    /// @cond Doxygen_Suppress
+    using TSelf = TDeletedColumnSchema;
+    /// @endcond
+
+    ///
+    /// @brief Construct empty removed column schemas
+    ///
+    /// @note
+    /// Such schema cannot be used in schema as it it doesn't have stable name.
+    TDeletedColumnSchema() = default;
+
+    ///
+    /// @{
+    ///
+    /// @brief Copy and move constructors are default.
+    TDeletedColumnSchema(const TDeletedColumnSchema&) = default;
+    TDeletedColumnSchema& operator=(const TDeletedColumnSchema&) = default;
+    /// @}
+
+    // StableName for renamed and deleted columns.
+    FLUENT_FIELD_OPTION_ENCAPSULATED(TString, StableName);
+
+private:
+    friend void Deserialize(TDeletedColumnSchema& columnSchema, const TNode& node);
+};
+
+/// Equality check checks all fields of column schema.
+bool operator==(const TDeletedColumnSchema& lhs, const TDeletedColumnSchema& rhs);
+
+///
 /// @brief Description of table schema
 ///
 /// @see https://ytsaurus.tech/docs/en/user-guide/storage/static-schema
@@ -745,6 +791,11 @@ public:
     /// This flag can be set only for schemas that have sorted columns.
     /// If flag is set table cannot have multiple rows with same key.
     FLUENT_FIELD_DEFAULT_ENCAPSULATED(bool, UniqueKeys, false);
+
+    ///
+    /// @brief Deleted column schema.
+    ///
+    FLUENT_VECTOR_FIELD_ENCAPSULATED(TDeletedColumnSchema, DeletedColumn);
 
     /// Get modifiable column list
     TVector<TColumnSchema>& MutableColumns();
@@ -1268,6 +1319,38 @@ struct TMultiTablePartitions
 {
     /// Disjoint partitions into which the input tables were divided.
     TVector<TMultiTablePartition> Partitions;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+/// Byte range of a file, offsets are uncompressed bytes.
+struct TFileReadRange
+{
+    /// @cond Doxygen_Suppress
+    using TSelf = TFileReadRange;
+    /// @endcond
+
+    FLUENT_FIELD_DEFAULT(i64, Begin, 0);
+
+    /// If missing, the range extends to the end of file.
+    FLUENT_FIELD_OPTION(i64, End);
+};
+
+/// Description of a file partition.
+struct TFilePartition
+{
+    /// Partition cookie that can be passed to @ref NYT::IClientBase::CreateFilePartitionReader
+    TString Cookie;
+
+    /// Partition length in bytes.
+    i64 Length = 0;
+};
+
+/// File partitions from GetFilePartitions command.
+struct TFilePartitions
+{
+    /// Partitions are listed in the order of the requested ranges, one per range.
+    TVector<TFilePartition> Partitions;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

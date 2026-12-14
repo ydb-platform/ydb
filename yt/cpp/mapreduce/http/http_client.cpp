@@ -2,25 +2,37 @@
 
 #include "abortable_http_response.h"
 #include "core.h"
+#include "framing.h"
 #include "helpers.h"
 #include "http.h"
 
-#include <yt/cpp/mapreduce/interface/config.h>
+#include <yt/cpp/mapreduce/common/abortable_stream.h>
+#include <yt/cpp/mapreduce/common/expected_error_guard.h>
+#include <yt/cpp/mapreduce/common/halting_stream.h>
 
+#include <yt/cpp/mapreduce/interface/config.h>
 #include <yt/cpp/mapreduce/interface/error_codes.h>
 #include <yt/cpp/mapreduce/interface/logging/yt_log.h>
 
-#include <yt/yt/core/concurrency/thread_pool_poller.h>
+#include <yt/yt/core/actions/invoker_util.h>
+
 #include <yt/yt/core/concurrency/async_stream_helpers.h>
+#include <yt/yt/core/concurrency/thread_pool_poller.h>
 
 #include <yt/yt/core/http/client.h>
+#include <yt/yt/core/http/compression.h>
 #include <yt/yt/core/http/config.h>
 #include <yt/yt/core/http/http.h>
 
 #include <yt/yt/core/https/client.h>
 #include <yt/yt/core/https/config.h>
 
+#include <yt/yt/core/net/config.h>
+
 #include <library/cpp/yson/node/node_io.h>
+
+#include <util/stream/str.h>
+#include <util/string/printf.h>
 
 namespace NYT::NHttpClient {
 
@@ -43,10 +55,10 @@ TMaybe<TErrorResponse> GetErrorResponse(const TString& hostName, const TString& 
     }
 
     auto logAndSetError = [&] (int code, const TString& rawError) {
-        YT_LOG_ERROR("RSP %v - HTTP %v - %v",
-            requestId,
-            httpCode,
-            rawError.data());
+        YT_TLOG_ERROR("Response carries an HTTP error")
+            .With("RequestId", requestId)
+            .With("HttpCode", httpCode)
+            .With("Error", rawError);
         return TErrorResponse(TYtError(code, rawError), requestId);
     };
 
@@ -74,21 +86,27 @@ TMaybe<TErrorResponse> GetErrorResponse(const TString& hostName, const TString& 
                 static_cast<int>(httpCode),
                 httpHeaders.Str().data());
 
-            YT_LOG_ERROR("%v",
-                errorString.data());
-
+            TMaybe<TErrorResponse> errorResponse;
             if (auto errorHeader = response->GetHeaders()->Find("X-YT-Error")) {
                 TYtError error;
                 error.ParseFrom(*errorHeader);
 
-                TErrorResponse errorResponse(std::move(error), requestId);
-                if (errorResponse.IsOk()) {
-                    return Nothing();
+                if (error.GetCode() != 0) {
+                    errorResponse.Emplace(std::move(error), requestId);
                 }
-                return errorResponse;
+            } else {
+                errorResponse = TErrorResponse(TYtError(errorString + " - X-YT-Error is missing in headers"), requestId);
             }
 
-            return TErrorResponse(TYtError(errorString + " - X-YT-Error is missing in headers"), requestId);
+            if (errorResponse && TExpectedErrorGuard::IsErrorExpected(*errorResponse)) {
+                YT_TLOG_INFO("Response carries an expected error")
+                    .With("Error", errorString);
+            } else {
+                YT_TLOG_ERROR("Response carries an error")
+                    .With("Error", errorString);
+            }
+
+            return errorResponse;
         }
     }
 }
@@ -118,9 +136,12 @@ public:
         return Request_->GetHttpCode();
     }
 
-    IInputStream* GetResponseStream() override
+    IAbortableInputStream* GetResponseStream() override
     {
-        return Request_->GetResponseStream();
+        if (!Stream_) {
+            Stream_ = NDetail::CreateAbortableInputStreamAdapterFallback(Request_->GetResponseStream());
+        }
+        return Stream_.get();
     }
 
     TString GetResponse() override
@@ -135,6 +156,7 @@ public:
 
 private:
     std::unique_ptr<THttpRequest> Request_;
+    std::unique_ptr<IAbortableInputStream> Stream_;
 };
 
 class TDefaultHttpRequest
@@ -198,7 +220,8 @@ struct TCoreRequestContext
     TString RequestId;
     bool LogResponse;
     TInstant StartTime;
-    TString LoggedAttributes;
+    NLogging::TLoggingTagList LoggedAttributes;
+    TMaybe<NHttp::TContentEncoding> ContentEncoding;
 };
 
 class TCoreHttpResponse
@@ -217,13 +240,21 @@ public:
         return static_cast<int>(Response_->GetStatusCode());
     }
 
-    IInputStream* GetResponseStream() override
+    IAbortableInputStream* GetResponseStream() override
     {
         if (!Stream_) {
-            auto stream = std::make_unique<TWrappedStream>(
-                NConcurrency::CreateSyncAdapter(NConcurrency::CreateCopyingAdapter(Response_), NConcurrency::EWaitForStrategy::WaitFor),
+            NConcurrency::IAsyncInputStreamPtr asyncStream = GetDecompressedStream();
+
+            if (TConfig::Get()->UseHaltingResponse) {
+                asyncStream = NDetail::CreateHaltingAsyncStream(std::move(asyncStream), TConfig::Get()->HaltingResponseBytesLimit);
+            }
+            std::unique_ptr<IAbortableInputStream> stream = std::make_unique<TWrappedStream>(
+                NDetail::CreateAbortableInputStreamAdapter(std::move(asyncStream)),
                 Response_,
                 Context_.RequestId);
+            if (Response_->GetHeaders()->Find("X-YT-Framing")) {
+                stream = CreateUnframingInputStream(std::move(stream));
+            }
             CheckErrorResponse(Context_.HostName, Context_.RequestId, Response_);
 
             if (TConfig::Get()->UseAbortableResponse) {
@@ -241,23 +272,21 @@ public:
     {
         auto result = GetResponseStream()->ReadAll();
 
-        TStringStream loggedAttributes;
-        loggedAttributes
-            << "Time: " << TInstant::Now() - Context_.StartTime << "; "
-            << "HostName: " << Context_.HostName << "; "
-            << Context_.LoggedAttributes;
+        auto tags = NLogging::TLoggingTagList()
+            .With("RequestId", Context_.RequestId)
+            .With("Time", TInstant::Now() - Context_.StartTime)
+            .With("HostName", Context_.HostName);
+        tags.Add(Context_.LoggedAttributes);
 
         if (Context_.LogResponse) {
             constexpr auto sizeLimit = 1 << 7;
-            YT_LOG_DEBUG("RSP %v - received response (Response: '%v'; %v)",
-                Context_.RequestId,
-                TruncateForLogs(result, sizeLimit),
-                loggedAttributes.Str());
+            YT_TLOG_DEBUG("Response received")
+                .With(tags)
+                .With("Response", TruncateForLogs(result, sizeLimit));
         } else {
-            YT_LOG_DEBUG("RSP %v - received response of %v bytes (%v)",
-                Context_.RequestId,
-                result.size(),
-                loggedAttributes.Str());
+            YT_TLOG_DEBUG("Response received")
+                .With(tags)
+                .With("Size", result.size());
         }
         return result;
     }
@@ -266,25 +295,45 @@ public:
     {
         return Context_.RequestId;
     }
-
 private:
+    NConcurrency::IAsyncInputStreamPtr GetDecompressedStream()
+    {
+        if (auto encoding = Response_->GetHeaders()->Find("Content-Encoding")) {
+            if (!NHttp::IsContentEncodingSupported(*encoding)) {
+                ythrow yexception() << "Unsupported content encoding: " << *encoding;
+            }
+            if (*encoding != NHttp::IdentityContentEncoding) {
+                return NHttp::CreateDecompressingAdapter(Response_, *encoding, GetSyncInvoker());
+            }
+        }
+        return NConcurrency::CreateCopyingAdapter(Response_);
+    }
     class TWrappedStream
-        : public IInputStream
+        : public IAbortableInputStream
     {
     public:
-        TWrappedStream(std::unique_ptr<IInputStream> underlying, NHttp::IResponsePtr response, TString requestId)
+        TWrappedStream(std::unique_ptr<IAbortableInputStream> underlying, NHttp::IResponsePtr response, TString requestId)
             : Underlying_(std::move(underlying))
             , Response_(std::move(response))
             , RequestId_(std::move(requestId))
         { }
 
+        void Abort() override
+        {
+            Underlying_->Abort();
+        }
+
+        bool IsAborted() const override
+        {
+            return Underlying_->IsAborted();
+        }
+
     protected:
         size_t DoRead(void* buf, size_t len) override
         {
             size_t read = Underlying_->Read(buf, len);
-
             if (read == 0 && len != 0) {
-                CheckTrailers(Response_->GetTrailers());
+                CheckTrailers(GetTrailers());
             }
             return read;
         }
@@ -293,19 +342,28 @@ private:
         {
             size_t skipped = Underlying_->Skip(len);
             if (skipped == 0 && len != 0) {
-                CheckTrailers(Response_->GetTrailers());
+                CheckTrailers(GetTrailers());
             }
             return skipped;
         }
 
     private:
+        NHttp::THeadersPtr GetTrailers()
+        {
+            auto chunk = Response_->Read().BlockingGet().ValueOrThrow();
+            while (chunk) {
+                chunk = Response_->Read().BlockingGet().ValueOrThrow();
+            }
+            return Response_->GetTrailers();
+        }
+
         void CheckTrailers(const NHttp::THeadersPtr& trailers)
         {
             if (auto errorResponse = ParseError(trailers)) {
                 errorResponse->SetIsFromTrailers(true);
-                YT_LOG_ERROR("RSP %v - %v",
-                    RequestId_,
-                    errorResponse.GetRef().what());
+                YT_TLOG_ERROR("Response trailers carry an error")
+                    .With("RequestId", RequestId_)
+                    .With("Error", errorResponse.GetRef().what());
                 ythrow errorResponse.GetRef();
             }
         }
@@ -325,7 +383,7 @@ private:
         }
 
     private:
-        std::unique_ptr<IInputStream> Underlying_;
+        std::unique_ptr<IAbortableInputStream> Underlying_;
         NHttp::IResponsePtr Response_;
         TString RequestId_;
     };
@@ -333,7 +391,7 @@ private:
 private:
     TCoreRequestContext Context_;
     NHttp::IResponsePtr Response_;
-    std::unique_ptr<IInputStream> Stream_;
+    std::unique_ptr<IAbortableInputStream> Stream_;
 };
 
 class TCoreHttpRequest
@@ -341,10 +399,7 @@ class TCoreHttpRequest
 {
 public:
     TCoreHttpRequest(TCoreRequestContext context, NHttp::IActiveRequestPtr activeRequest)
-        : Context_(std::move(context))
-        , ActiveRequest_(std::move(activeRequest))
-        , Stream_(NConcurrency::CreateBufferedSyncAdapter(ActiveRequest_->GetRequestStream()))
-        , WrappedStream_(this, Stream_.get())
+        : TCoreHttpRequest(PrepareInitArgs(std::move(context), std::move(activeRequest)))
     { }
 
     IOutputStream* GetStream() override
@@ -354,8 +409,8 @@ public:
 
     IHttpResponsePtr Finish() override
     {
-        WrappedStream_.Flush();
-        auto response = ActiveRequest_->Finish().Get().ValueOrThrow();
+        WrappedStream_.Finish();
+        auto response = ActiveRequest_->Finish().BlockingGet().ValueOrThrow();
         return std::make_unique<TCoreHttpResponse>(std::move(Context_), std::move(response));
     }
 
@@ -366,13 +421,53 @@ public:
     }
 
 private:
+    struct TInitializationArgs
+    {
+        NConcurrency::IAsyncOutputStreamPtr Compressor;
+        TCoreRequestContext Context;
+        NHttp::IActiveRequestPtr ActiveRequest;
+    };
+
+    static TInitializationArgs PrepareInitArgs(
+        TCoreRequestContext context,
+        NHttp::IActiveRequestPtr activeRequest)
+    {
+        auto compressor = GetCompressor(context, activeRequest);
+        return {
+            std::move(compressor),
+            std::move(context),
+            std::move(activeRequest)
+        };
+    }
+
+    TCoreHttpRequest(TInitializationArgs args)
+        : Context_(std::move(args.Context))
+        , ActiveRequest_(std::move(args.ActiveRequest))
+        , Stream_(NConcurrency::CreateBufferedSyncAdapter(args.Compressor ? args.Compressor : ActiveRequest_->GetRequestStream()))
+        , WrappedStream_(this, Stream_.get(), args.Compressor)
+    { }
+
+    static NConcurrency::IAsyncOutputStreamPtr GetCompressor(const TCoreRequestContext& context, const NHttp::IActiveRequestPtr& activeRequest)
+    {
+        if (auto encoding = context.ContentEncoding) {
+            if (!NHttp::IsContentEncodingSupported(*encoding)) {
+                ythrow yexception() << "Unsupported content encoding: " << *encoding;
+            }
+            if (*encoding != NHttp::IdentityContentEncoding) {
+                return NHttp::CreateCompressingAdapter(activeRequest->GetRequestStream(), *encoding, GetSyncInvoker());
+            }
+        }
+        return nullptr;
+    }
+
     class TWrappedStream
         : public IOutputStream
     {
     public:
-        TWrappedStream(TCoreHttpRequest* httpRequest, IOutputStream* underlying)
+        TWrappedStream(TCoreHttpRequest* httpRequest, IOutputStream* underlying, NConcurrency::IAsyncOutputStreamPtr compressor)
             : HttpRequest_(httpRequest)
             , Underlying_(underlying)
+            , Compressor_(compressor)
         { }
 
     private:
@@ -406,8 +501,10 @@ private:
 
         void DoFinish() override
         {
+            Flush();
             WrapWriteFunc([&] {
                 Underlying_->Finish();
+                CloseCompressor();
             });
         }
 
@@ -424,7 +521,8 @@ private:
         // In many cases http proxy stops reading request and resets connection
         // if error has happend. This function tries to read error response
         // in such cases.
-        void HandleWriteException() {
+        void HandleWriteException()
+        {
             Y_ABORT_UNLESS(WriteError_ == nullptr);
             WriteError_ = std::current_exception();
             Y_ABORT_UNLESS(WriteError_ != nullptr);
@@ -444,10 +542,19 @@ private:
             }
         }
 
+        void CloseCompressor()
+        {
+            if (Compressor_) {
+                auto future = Compressor_->Close();
+                future.BlockingGet().ThrowOnError();
+            }
+        }
+
     private:
         TCoreHttpRequest* const HttpRequest_;
         IOutputStream* Underlying_;
         std::exception_ptr WriteError_;
+        NConcurrency::IAsyncOutputStreamPtr Compressor_;
     };
 
 private:
@@ -462,15 +569,13 @@ class TCoreHttpClient
 {
 public:
     TCoreHttpClient(bool useTLS, const TConfigPtr& config)
-        : Poller_(NConcurrency::CreateThreadPoolPoller(1, "http_poller"))  // TODO(nadya73): YT-18363: move threads count to config
+        : Poller_(NConcurrency::CreateThreadPoolPoller(config->AsyncHttpClientThreads, "http_poller"))
     {
         if (useTLS) {
-            auto httpsConfig = NYT::New<NYT::NHttps::TClientConfig>();
-            httpsConfig->MaxIdleConnections = config->ConnectionPoolSize;
+            auto httpsConfig = CreateConfig<NYT::NHttps::TClientConfig>(config);
             Client_ = NHttps::CreateClient(httpsConfig, Poller_);
         } else {
-            auto httpConfig = NYT::New<NYT::NHttp::TClientConfig>();
-            httpConfig->MaxIdleConnections = config->ConnectionPoolSize;
+            auto httpConfig = CreateConfig<NYT::NHttp::TClientConfig>(config);
             Client_ = NHttp::CreateClient(httpConfig, Poller_);
         }
     }
@@ -478,8 +583,6 @@ public:
     IHttpResponsePtr Request(const TString& url, const TString& requestId, const THttpConfig& /*config*/, const THttpHeader& header, TMaybe<TStringBuf> body) override
     {
         TCoreRequestContext context = CreateContext(url, requestId, header);
-
-        // TODO(nadya73): YT-18363: pass socket timeouts from THttpConfig
 
         NHttp::IResponsePtr response;
 
@@ -495,29 +598,26 @@ public:
             bool includeParameters = false;
             auto headers = header.GetHeader(context.HostName, requestId, includeParameters).Get();
 
+            YT_TLOG_DEBUG("Requesting connection from connection pool")
+                .With("RequestId", context.RequestId)
+                .With("HostName", context.HostName);
+
             logRequest(includeParameters);
-
-            auto activeRequest = StartRequestImpl(header.GetMethod(), url, headers);
-
-            activeRequest->GetRequestStream()->Write(TSharedRef::FromString(parametersStr)).Get().ThrowOnError();
-            response = activeRequest->Finish().Get().ValueOrThrow();
+            return NonGetRequestImpl(header, url, headers, context, parametersStr);
         } else {
             auto bodyRef = TSharedRef::FromString(TString(body ? *body : ""));
             bool includeParameters = true;
             auto headers = header.GetHeader(context.HostName, requestId, includeParameters).Get();
 
+            YT_TLOG_DEBUG("Requesting connection from connection pool")
+                .With("RequestId", context.RequestId)
+                .With("HostName", context.HostName);
             logRequest(includeParameters);
 
             if (header.GetMethod() == "GET") {
                 response = RequestImpl(header.GetMethod(), url, headers, bodyRef);
             } else {
-                auto activeRequest = StartRequestImpl(header.GetMethod(), url, headers);
-
-                auto request = std::make_unique<TCoreHttpRequest>(std::move(context), std::move(activeRequest));
-                if (body) {
-                    request->GetStream()->Write(*body);
-                }
-                return request->Finish();
+                return NonGetRequestImpl(header, url, headers, context, body);
             }
         }
 
@@ -538,6 +638,32 @@ public:
     }
 
 private:
+    template <typename TClientConfig>
+    TIntrusivePtr<TClientConfig> CreateConfig(const TConfigPtr& config)
+    {
+        auto clientConfig = NYT::New<TClientConfig>();
+        clientConfig->DnsResolveOptions = GetDnsResolveOptions(config);
+        // TODO(achains): Make the core HTTP and HTTPS client factories honor the configured connect timeout.
+        // Both factories currently create their own dialer config.
+        clientConfig->Dialer->ConnectTimeout = config->ConnectTimeout;
+
+        auto socketTimeout = config->SocketTimeout;
+        if (socketTimeout) {
+            clientConfig->MaxIdleConnections = config->ConnectionPoolSize;
+            clientConfig->ConnectionIdleTimeout = socketTimeout;
+        } else {
+            // The legacy client disables socket I/O timeouts
+            // and expires idle connections immediately when SocketTimeout is zero.
+            clientConfig->MaxIdleConnections = 0;
+            socketTimeout = TDuration::Max();
+        }
+        clientConfig->HeaderReadTimeout = socketTimeout;
+        clientConfig->BodyReadIdleTimeout = socketTimeout;
+        clientConfig->WriteIdleTimeout = socketTimeout;
+
+        return clientConfig;
+    }
+
     TCoreRequestContext CreateContext(const TString& url, const TString& requestId, const THttpHeader& header)
     {
         TCoreRequestContext context;
@@ -552,36 +678,51 @@ private:
         if (outputFormat && outputFormat->IsTextYson()) {
             context.LogResponse = true;
         }
+        context.ContentEncoding = header.GetRequestCompression();
         context.StartTime = TInstant::Now();
         return context;
     }
 
+
     NHttp::IResponsePtr RequestImpl(const TString& method, const TString& url, const NHttp::THeadersPtr& headers, const TSharedRef& body)
     {
         if (method == "GET") {
-            return Client_->Get(url, headers).Get().ValueOrThrow();
+            return Client_->Get(url, headers).BlockingGet().ValueOrThrow();
         } else if (method == "POST") {
-            return Client_->Post(url, body, headers).Get().ValueOrThrow();
+            return Client_->Post(url, body, headers).BlockingGet().ValueOrThrow();
         } else if (method == "PUT") {
-            return Client_->Put(url, body, headers).Get().ValueOrThrow();
+            return Client_->Put(url, body, headers).BlockingGet().ValueOrThrow();
         } else {
-            YT_LOG_FATAL("Unsupported http method (Method: %v, Url: %v)",
-                method,
-                url);
+            YT_TLOG_FATAL("Unsupported http method")
+                .With("Method", method)
+                .With("Url", url);
         }
     }
 
     NHttp::IActiveRequestPtr StartRequestImpl(const TString& method, const TString& url, const NHttp::THeadersPtr& headers)
     {
         if (method == "POST") {
-            return Client_->StartPost(url, headers).Get().ValueOrThrow();
+            return Client_->StartPost(url, headers).BlockingGet().ValueOrThrow();
         } else if (method == "PUT") {
-            return Client_->StartPut(url, headers).Get().ValueOrThrow();
+            return Client_->StartPut(url, headers).BlockingGet().ValueOrThrow();
         } else {
-            YT_LOG_FATAL("Unsupported http method (Method: %v, Url: %v)",
-                method,
-                url);
+            YT_TLOG_FATAL("Unsupported http method")
+                .With("Method", method)
+                .With("Url", url);
         }
+    }
+
+    IHttpResponsePtr NonGetRequestImpl(const THttpHeader& header, const TString& url, const NHttp::THeadersPtr& headers, const TCoreRequestContext& context, TMaybe<TStringBuf> message)
+    {
+        auto activeRequest = StartRequestImpl(header.GetMethod(), url, headers);
+        YT_TLOG_DEBUG("Connection established")
+            .With("RequestId", context.RequestId)
+            .With("HostName", context.HostName);
+        auto request = std::make_unique<TCoreHttpRequest>(context, std::move(activeRequest));
+        if (message) {
+            request->GetStream()->Write(*message);
+        }
+        return request->Finish();
     }
 
     NConcurrency::IThreadPoolPollerPtr Poller_;

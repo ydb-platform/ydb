@@ -35,27 +35,28 @@ private:
     // NOTE: it might be different from the Key of last row in ResulBatch in case of filtering/aggregation/limit
     std::shared_ptr<IScanCursor> ScanCursor;
     YDB_READONLY_DEF(std::optional<TPartialSourceAddress>, NotFinishedInterval);
+    YDB_READONLY(ui64, SourceId, 0);
     const NColumnShard::TCounterGuard Guard;
     bool Extracted = false;
 
 public:
     void Cut(const ui32 limit) {
-        AFL_VERIFY(!Extracted);
+        YDB_LOG_VERIFY(!Extracted);
         ResultBatch.Cut(limit);
     }
 
     const arrow::Table& GetResultBatch() const {
-        AFL_VERIFY(!Extracted);
+        YDB_LOG_VERIFY(!Extracted);
         return *ResultBatch.GetRecordBatch();
     }
 
     ui64 GetRecordsCount() const {
-        AFL_VERIFY(!Extracted);
+        YDB_LOG_VERIFY(!Extracted);
         return ResultBatch.GetRecordsCount();
     }
 
     std::shared_ptr<arrow::Schema> GetResultSchema() const {
-        AFL_VERIFY(!Extracted);
+        YDB_LOG_VERIFY(!Extracted);
         return ResultBatch.GetResultSchema();
     }
 
@@ -63,7 +64,7 @@ public:
         std::vector<std::shared_ptr<TPartialReadResult>>&& resultsExt, const ui32 maxRecordsInResult);
 
     NArrow::TShardedRecordBatch ExtractShardedBatch() {
-        AFL_VERIFY(!Extracted);
+        YDB_LOG_VERIFY(!Extracted);
         Extracted = true;
         return std::move(ResultBatch);
     }
@@ -75,11 +76,12 @@ public:
     explicit TPartialReadResult(const std::vector<std::shared_ptr<NGroupedMemoryManager::TAllocationGuard>>& resourceGuards,
         const std::shared_ptr<NGroupedMemoryManager::TGroupGuard>& gGuard, NArrow::TShardedRecordBatch&& batch,
         std::shared_ptr<IScanCursor>&& scanCursor, const std::shared_ptr<TReadContext>& context,
-        const std::optional<TPartialSourceAddress> notFinishedInterval);
+        const std::optional<TPartialSourceAddress> notFinishedInterval, const ui64 sourceId = 0);
 
     explicit TPartialReadResult(NArrow::TShardedRecordBatch&& batch, std::shared_ptr<IScanCursor>&& scanCursor,
-        const std::shared_ptr<TReadContext>& context, const std::optional<TPartialSourceAddress> notFinishedInterval)
-        : TPartialReadResult({}, nullptr, std::move(batch), std::move(scanCursor), context, notFinishedInterval) {
+        const std::shared_ptr<TReadContext>& context, const std::optional<TPartialSourceAddress> notFinishedInterval, const ui64 sourceId = 0)
+        : TPartialReadResult({}, nullptr, std::move(batch), std::move(scanCursor), context, notFinishedInterval, sourceId)
+    {
     }
 };
 

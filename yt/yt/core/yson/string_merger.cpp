@@ -9,6 +9,7 @@
 #include <yt/yt/core/ytree/ypath_client.h>
 
 #include <library/cpp/yt/yson_string/string.h>
+#include <library/cpp/yt/string/stream.h>
 #include <library/cpp/iterator/functools.h>
 
 #include <util/stream/output.h>
@@ -34,6 +35,11 @@ public:
         , YsonWriter_(stream, format, EYsonType::Node, /*enableRaw*/ true)
     {
         SetYsonStringBufs(std::move(ysonStringBufs));
+    }
+
+    void Flush()
+    {
+        YsonWriter_.Flush();
     }
 
     void OnMyStringScalar(TStringBuf /*value*/) override
@@ -91,7 +97,7 @@ public:
     {
         YsonWriter_.OnKeyedItem(key);
         PathStack_.Pop();
-        PathStack_.Push(TString{key});
+        PathStack_.Push(key);
         auto path = PathStack_.GetPath();
         auto it = PathToIndex_.find(path);
         if (it != PathToIndex_.end()) {
@@ -120,7 +126,7 @@ private:
     const std::vector<NYPath::TYPath> Paths_;
     const THashMap<NYPath::TYPath, ui64> PathToIndex_;
 
-    TYsonWriter YsonWriter_;
+    TBufferedYsonWriter YsonWriter_;
     NYPath::TYPathStack PathStack_;
     std::vector<TYsonStringBuf> YsonStringBufs_;
 
@@ -174,7 +180,7 @@ TYsonString MergeYsonStrings(
         ForceYPath(rootNode, path);
         NYTree::SetNodeByYPath(rootNode, path, NYTree::GetEphemeralNodeFactory()->CreateMap());
     }
-    TString result;
+    std::string result;
     size_t sizeEstimate = std::accumulate(
         ysonStringBufs.begin(),
         ysonStringBufs.end(),
@@ -183,9 +189,10 @@ TYsonString MergeYsonStrings(
             return accumulated + ysonStringBuf.AsStringBuf().size();
         });
     result.reserve(sizeEstimate);
-    TStringOutput outputStream{result};
+    TStdStringOutput outputStream{result};
     TYsonStringMerger merger(&outputStream, std::move(paths), std::move(ysonStringBufs), format);
     NYTree::VisitTree(rootNode, &merger, /*stable*/ true);
+    merger.Flush();
     return TYsonString{result, EYsonType::Node};
 }
 

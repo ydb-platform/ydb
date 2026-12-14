@@ -32,8 +32,37 @@ namespace NYdb::NConsoleClient::BenchmarkUtils {
 
 using namespace NYdb;
 
-TTestInfo::TTestInfo(std::vector<TTiming>&& timings)
+NQuery::TTxControl GetTxControl(ETxMode txMode) {
+    if (txMode == ETxMode::NoTx) {
+        return NQuery::TTxControl::NoTx();
+    }
+
+    NQuery::TTxSettings txSettings;
+    switch (txMode) {
+    case ETxMode::SerializableRW:
+        txSettings = NQuery::TTxSettings::SerializableRW();
+        break;
+    case ETxMode::OnlineRO:
+        txSettings = NQuery::TTxSettings::OnlineRO();
+        break;
+    case ETxMode::StaleRO:
+        txSettings = NQuery::TTxSettings::StaleRO();
+        break;
+    case ETxMode::SnapshotRO:
+        txSettings = NQuery::TTxSettings::SnapshotRO();
+        break;
+    case ETxMode::SnapshotRW:
+        txSettings = NQuery::TTxSettings::SnapshotRW();
+        break;
+    default:
+        Y_UNREACHABLE();
+    }
+    return NQuery::TTxControl::BeginTx(txSettings).CommitTx();
+}
+
+TTestInfo::TTestInfo(std::vector<TTiming>&& timings, std::vector<TTiming>&& cpuTime)
     : Timings(std::move(timings))
+    , CPUTime(std::move(cpuTime))
 {
 
     if (Timings.empty()) {
@@ -52,7 +81,7 @@ TTestInfo::TTestInfo(std::vector<TTiming>&& timings)
         Min = std::min(Min, timing.Server);
         totalServer += timing.Server.MillisecondsFloat();
 
-        TDuration rtt = timing.Total - timing.Server; 
+        TDuration rtt = timing.Total - timing.Server;
         RttMax = std::max(RttMax, rtt);
         RttMin = std::min(RttMin, rtt);
         totalRtt += rtt.MillisecondsFloat();
@@ -91,6 +120,10 @@ TTestInfo::TTestInfo(std::vector<TTiming>&& timings)
         ub *= serverTimingsCopy[i].MillisecondsFloat();
     }
     UnixBench = TDuration::MilliSeconds(pow(ub, 1. / ubCount));
+    for (const auto& cTime: CPUTime) {
+        CompilationCPUTime += cTime.Compilation;
+        ProcessCPUTime += cTime.Total;
+    }
 }
 
 void TTestInfo::operator /=(const ui32 count) {
@@ -106,6 +139,8 @@ void TTestInfo::operator /=(const ui32 count) {
     CompilationMin /= count;
     CompilationMax /= count;
     CompilationMean /= count;
+    CompilationCPUTime /= count;
+    ProcessCPUTime /= count;
 }
 
 void TTestInfo::operator +=(const TTestInfo& other) {
@@ -121,6 +156,8 @@ void TTestInfo::operator +=(const TTestInfo& other) {
     CompilationMin += other.CompilationMin;
     CompilationMax += other.CompilationMax;
     CompilationMean += other.CompilationMean;
+    CompilationCPUTime += other.CompilationCPUTime;
+    ProcessCPUTime += other.ProcessCPUTime;
 }
 
 TString FullTablePath(const TString& database, const TString& table) {
@@ -145,6 +182,7 @@ class TQueryResultScanner {
 private:
     YDB_READONLY_DEF(TString, ErrorInfo);
     YDB_READONLY_DEF(TTiming, Timing);
+    YDB_READONLY_DEF(TTiming, CPUTime);
     YDB_READONLY_DEF(TString, QueryPlan);
     YDB_READONLY_DEF(TString, PlanAst);
     YDB_ACCESSOR_DEF(TString, DeadlineName);
@@ -198,14 +236,10 @@ public:
                         auto plan = execStats->GetPlan();
                         if (plan) {
                             {
-                                TPlanVisualizer pv;
+                                NPlan2Svg::TPlanVisualizer pv;
                                 TFileOutput out(currentPlanWithStatsFileName);
-                                try {
-                                    pv.LoadPlans(TString(*execStats->GetPlan()));
-                                    out << pv.PrintSvg();
-                                } catch (std::exception& e) {
-                                    out << "<svg width='1024' height='256' xmlns='http://www.w3.org/2000/svg'><text>" << e.what() << "<text></svg>";
-                                }
+                                pv.LoadPlansSafe(TString(*execStats->GetPlan()));
+                                out << pv.PrintSvgSafe();
                             }
                             {
                                 TFileOutput out(currentPlanWithStatsFileNameJson);
@@ -259,6 +293,9 @@ public:
             ExecStats = execStats->ToString();
             const auto& protoStats = TProtoAccessor::GetProto(execStats.GetRef());
             Timing.Compilation += TDuration::MicroSeconds(protoStats.Getcompilation().Getduration_us());
+            CPUTime.Compilation += TDuration::MicroSeconds(protoStats.Getcompilation().cpu_time_us());
+            CPUTime.Server += TDuration::MicroSeconds(protoStats.Getprocess_cpu_time_us());
+            CPUTime.Total += TDuration::MicroSeconds(protoStats.Gettotal_cpu_time_us());
         }
         return TStatus(EStatus::SUCCESS, NIssue::TIssues());
     }
@@ -270,6 +307,7 @@ TQueryBenchmarkResult  ConstructResultByStatus(const TStatus& status, const THol
         return TQueryBenchmarkResult::Result(
             scaner->ExtractRawResults(),
             scaner->GetTiming(),
+            scaner->GetCPUTime(),
             scaner->GetQueryPlan(),
             scaner->GetPlanAst(),
             scaner->GetExecStats(),
@@ -309,7 +347,7 @@ TMaybe<TQueryBenchmarkResult> SetTimeoutSettings(NQuery::TExecuteQuerySettings& 
 
 TQueryBenchmarkResult ExecuteImpl(const TString& query, TStringBuf expected, NQuery::TQueryClient& client, const TQueryBenchmarkSettings& benchmarkSettings, bool explainOnly) {
     NQuery::TExecuteQuerySettings settings;
-    settings.StatsMode(NQuery::EStatsMode::Full);
+    settings.StatsMode(benchmarkSettings.StatsMode);
     settings.ExecMode(explainOnly ? NQuery::EExecMode::Explain : NQuery::EExecMode::Execute);
     if (benchmarkSettings.WithProgress) {
         settings.StatsCollectPeriod(std::chrono::milliseconds(3000));
@@ -318,10 +356,12 @@ TQueryBenchmarkResult ExecuteImpl(const TString& query, TStringBuf expected, NQu
         return *error;
     }
     THolder<TQueryResultScanner> composite;
-    const auto resStatus = client.RetryQuerySync([&composite, &benchmarkSettings, &query, &settings](NQuery::TQueryClient& qc) -> TStatus {
+    const auto txMode = benchmarkSettings.TxMode;
+    const auto resStatus = client.RetryQuerySync([&composite, &benchmarkSettings, &query, &settings, txMode](NQuery::TQueryClient& qc) -> TStatus {
+        auto txControl = GetTxControl(txMode);
         auto it = qc.StreamExecuteQuery(
             query,
-            NYdb::NQuery::TTxControl::BeginTx().CommitTx(),
+            txControl,
             settings).GetValueSync();
         if (!it.IsSuccess()) {
             return it;
@@ -559,7 +599,9 @@ bool CompareValue(IOutputStream& errStream, const NYdb::TValue& v, TStringBuf vE
         vp.OpenOptional();
         if (vp.IsNull()) {
             return vExpected == "";
-        } else if (vExpected == "") {
+        } else if (vExpected.empty() &&
+            (vp.GetKind() != TTypeParser::ETypeKind::Primitive ||
+             !IsIn({EPrimitiveType::String, EPrimitiveType::Utf8}, vp.GetPrimitiveType()))) {
             return false;
         }
     }

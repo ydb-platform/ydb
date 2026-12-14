@@ -1,12 +1,20 @@
 #include "agent_impl.h"
+#include "blob_mapping_cache.h"
 #include "blocks.h"
+
+#define YDB_LOG_THIS_FILE_COMPONENT BLOB_DEPOT_AGENT
 
 namespace NKikimr::NBlobDepot {
 
     void TBlobDepotAgent::Handle(TEvTabletPipe::TEvClientConnected::TPtr ev) {
         auto& msg = *ev->Get();
-        STLOG(PRI_DEBUG, BLOB_DEPOT_AGENT, BDA03, "TEvClientConnected", (AgentId, LogId),
-            (TabletId, msg.TabletId), (Status, msg.Status), (ClientId, msg.ClientId), (ServerId, msg.ServerId));
+        YDB_LOG_DEBUG("TEvClientConnected",
+            {"marker", "BDA03"},
+            {"agentId", LogId},
+            {"tabletId", msg.TabletId},
+            {"status", msg.Status},
+            {"clientId", msg.ClientId},
+            {"serverId", msg.ServerId});
         Y_VERIFY_DEBUG_S(msg.Status == NKikimrProto::OK, "Status# " << NKikimrProto::EReplyStatus_Name(msg.Status));
         if (msg.Status != NKikimrProto::OK) {
             ConnectToBlobDepot();
@@ -18,8 +26,11 @@ namespace NKikimr::NBlobDepot {
 
     void TBlobDepotAgent::Handle(TEvTabletPipe::TEvClientDestroyed::TPtr ev) {
         auto& msg = *ev->Get();
-        STLOG(PRI_INFO, BLOB_DEPOT_AGENT, BDA04, "TEvClientDestroyed", (AgentId, LogId),
-            (ClientId, msg.ClientId), (ServerId, msg.ServerId));
+        YDB_LOG_INFO("TEvClientDestroyed",
+            {"marker", "BDA04"},
+            {"agentId", LogId},
+            {"clientId", msg.ClientId},
+            {"serverId", msg.ServerId});
         PipeId = PipeServerId = {};
         OnDisconnect();
         ConnectToBlobDepot();
@@ -30,15 +41,35 @@ namespace NKikimr::NBlobDepot {
         PipeId = Register(NTabletPipe::CreateClient(SelfId(), TabletId, NTabletPipe::TClientRetryPolicy::WithRetries()));
         NextTabletRequestId = 1;
         const ui64 id = NextTabletRequestId++;
-        STLOG(PRI_DEBUG, BLOB_DEPOT_AGENT, BDA05, "ConnectToBlobDepot", (AgentId, LogId), (PipeId, PipeId), (RequestId, id));
-        NTabletPipe::SendData(SelfId(), PipeId, new TEvBlobDepot::TEvRegisterAgent(VirtualGroupId, AgentInstanceId), id);
+        YDB_LOG_DEBUG("ConnectToBlobDepot",
+            {"marker", "BDA05"},
+            {"agentId", LogId},
+            {"pipeId", PipeId},
+            {"requestId", id});
+        auto registerEv = std::make_unique<TEvBlobDepot::TEvRegisterAgent>(VirtualGroupId, AgentInstanceId);
+        registerEv->Record.SetSupportsIdRangeExpiry(true);
+        NTabletPipe::SendData(SelfId(), PipeId, registerEv.release(), id);
         RegisterRequest(id, this, nullptr, {}, true);
         SwitchMode(EMode::ConnectPending);
     }
 
     void TBlobDepotAgent::Handle(TRequestContext::TPtr /*context*/, NKikimrBlobDepot::TEvRegisterAgentResult& msg) {
-        STLOG(PRI_DEBUG, BLOB_DEPOT_AGENT, BDA06, "TEvRegisterAgentResult", (AgentId, LogId), (Msg, msg));
+        YDB_LOG_DEBUG("TEvRegisterAgentResult",
+            {"marker", "BDA06"},
+            {"agentId", LogId},
+            {"generation", msg.GetGeneration()},
+            {"hasS3Backend", msg.HasS3BackendSettings()});
+        if (!msg.HasS3BackendSettings()) {
+            ReleaseS3Wrapper();
+        }
+        const bool generationChanged = BlobDepotGeneration != msg.GetGeneration();
+        if (generationChanged) {
+            // Expiry watermarks belong to one generation; the new tablet starts allocating from step 1 again.
+            ExpiredSteps.clear();
+        }
+        ManagedBridgeChild = msg.HasBridgeGroupGeneration();
         BlobDepotGeneration = msg.GetGeneration();
+        HotWriteCreditEpoch = msg.GetHotWriteCreditEpoch();
         DecommitGroupId = msg.HasDecommitGroupId() ? std::make_optional(msg.GetDecommitGroupId()) : std::nullopt;
 
         THashSet<NKikimrBlobDepot::TChannelKind::E> vanishedKinds;
@@ -68,17 +99,47 @@ namespace NKikimr::NBlobDepot {
         }
 
         for (const NKikimrBlobDepot::TChannelKind::E kind : vanishedKinds) {
-            STLOG(PRI_INFO, BLOB_DEPOT_AGENT, BDA07, "kind vanished", (AgentId, LogId), (Kind, kind));
+            YDB_LOG_INFO("Kind vanished",
+                {"marker", "BDA07"},
+                {"agentId", LogId},
+                {"kind", kind});
             ChannelKinds.erase(kind);
         }
 
-        for (const auto& [channel, kind] : ChannelToKind) {
-            kind->Trim(channel, BlobDepotGeneration - 1, Max<ui32>());
+        auto invalidateBlobSeqIds = [](TChannelKind& kind, ui8 channel, ui32 generation, ui32 step) {
+            kind.Trim(channel, generation, step);
 
-            auto& wif = kind->WritesInFlight;
+            auto& wif = kind.WritesInFlight;
             const TBlobSeqId min{channel, 0, 0, 0};
-            const TBlobSeqId max{channel, BlobDepotGeneration - 1, Max<ui32>(), TBlobSeqId::MaxIndex};
+            const TBlobSeqId max{channel, generation, step, TBlobSeqId::MaxIndex};
             wif.erase(wif.lower_bound(min), wif.upper_bound(max));
+        };
+
+        for (const auto& [channel, kind] : ChannelToKind) {
+            invalidateBlobSeqIds(*kind, channel, BlobDepotGeneration - 1, Max<ui32>());
+        }
+
+        // Blob sequence numbers the tablet reclaimed while we were away. Apply them here, before OnConnect() lets
+        // queries run again: drop them from the free list and from WritesInFlight (they must never be reported back
+        // as live), and remember the watermark so a put that is still writing one of those blobs fails instead of
+        // committing a blob the tablet may already have collected.
+        for (const auto& item : msg.GetInvalidatedSteps()) {
+            Y_ABORT_UNLESS(item.GetGeneration() == BlobDepotGeneration);
+            const ui8 channel = item.GetChannel();
+            const ui32 step = item.GetInvalidatedStep();
+
+            ui32& expired = ExpiredSteps[channel];
+            expired = Max(expired, step);
+
+            YDB_LOG_INFO("BlobSeqIds reclaimed by BlobDepot while disconnected",
+                {"marker", "BDA66"},
+                {"agentId", LogId},
+                {"channel", int(channel)},
+                {"invalidatedStep", step});
+
+            if (const auto it = ChannelToKind.find(channel); it != ChannelToKind.end()) {
+                invalidateBlobSeqIds(*it->second, channel, BlobDepotGeneration, step);
+            }
         }
 
         for (auto& [_, kind] : ChannelKinds) {
@@ -88,29 +149,55 @@ namespace NKikimr::NBlobDepot {
         SpaceColor = msg.GetSpaceColor();
         ApproximateFreeSpaceShare = msg.GetApproximateFreeSpaceShare();
 
+        if (S3BackendSettings && (generationChanged || !msg.HasS3BackendSettings())) {
+            // A disconnected agent may have missed removal and reassignment of the S3 namespace.
+            BlobMappingCache.InvalidateS3Mappings();
+        }
+#ifndef KIKIMR_DISABLE_S3_OPS
+        if (S3BackendSettings && !msg.HasS3BackendSettings()) {
+            RetirePendingS3Reads();
+        }
+#endif
         S3BackendSettings = msg.HasS3BackendSettings()
             ? std::make_optional(msg.GetS3BackendSettings())
             : std::nullopt;
 
-        if (S3WrapperId) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, S3WrapperId, SelfId(), nullptr, 0));
-            S3WrapperId = {};
-        }
-
+        IsConnected = true; // outstanding queries can now receive replies from this tablet pipe
 #ifndef KIKIMR_DISABLE_S3_OPS
-        InitS3(msg.GetName());
+        if (S3BackendSettings) {
+            InitS3(msg.GetName());
+            return;
+        }
 #endif
 
+        OnConnect();
+    }
+
+    void TBlobDepotAgent::Handle(NStorage::TEvNodeWardenBlobDepotS3RouterReady::TPtr ev) {
+        const auto& msg = *ev->Get();
+        if (!IsWaitingForS3Router() || ev->Cookie != ConnectionInstance ||
+                msg.TabletId != TabletId || msg.Generation != S3RouterGeneration) {
+            return;
+        }
+        if (!msg.Router) {
+            // The node already knows a newer tablet generation. Let the pipe reconnect to it.
+            NTabletPipe::ShutdownClient(TActivationContext::AsActorContext(), PipeId);
+            return;
+        }
+        S3WrapperId = msg.Router;
         OnConnect();
     }
 
     void TBlobDepotAgent::IssueAllocateIdsIfNeeded(TChannelKind& kind) {
         if (!kind.IdAllocInFlight && kind.GetNumAvailableItems() < 100 && IsConnected) {
             const ui64 id = NextTabletRequestId++;
-            STLOG(PRI_DEBUG, BLOB_DEPOT_AGENT, BDA08, "IssueAllocateIdsIfNeeded", (AgentId, LogId),
-                (ChannelKind, NKikimrBlobDepot::TChannelKind::E_Name(kind.Kind)),
-                (IdAllocInFlight, kind.IdAllocInFlight), (NumAvailableItems, kind.GetNumAvailableItems()),
-                (RequestId, id));
+            YDB_LOG_DEBUG("IssueAllocateIdsIfNeeded",
+                {"marker", "BDA08"},
+                {"agentId", LogId},
+                {"channelKind", NKikimrBlobDepot::TChannelKind::E_Name(kind.Kind)},
+                {"idAllocInFlight", kind.IdAllocInFlight},
+                {"numAvailableItems", kind.GetNumAvailableItems()},
+                {"requestId", id});
             NTabletPipe::SendData(SelfId(), PipeId, new TEvBlobDepot::TEvAllocateIds(kind.Kind, 100), id);
             RegisterRequest(id, this, std::make_shared<TAllocateIdsContext>(kind.Kind), {}, true);
             kind.IdAllocInFlight = true;
@@ -133,45 +220,183 @@ namespace NKikimr::NBlobDepot {
         if (msg.HasGivenIdRange()) {
             kind.IssueGivenIdRange(msg.GetGivenIdRange());
         } else {
-            kind.ProcessQueriesWaitingForId(false);
+            ++*AllocateIdFailures;
+            kind.ProcessQueriesWaitingForId(false, "out of space");
         }
 
-        STLOG(PRI_DEBUG, BLOB_DEPOT_AGENT, BDA09, "TEvAllocateIdsResult", (AgentId, LogId), (Msg, msg),
-            (NumAvailableItems, kind.GetNumAvailableItems()));
+        YDB_LOG_DEBUG("TEvAllocateIdsResult",
+            {"marker", "BDA09"},
+            {"agentId", LogId},
+            {"msg", msg},
+            {"numAvailableItems", kind.GetNumAvailableItems()});
     }
 
     void TBlobDepotAgent::OnConnect() {
-        IsConnected = true;
         SwitchMode(EMode::Connected);
+#ifndef KIKIMR_DISABLE_S3_OPS
+        if (S3WrapperId) {
+            RunPendingS3ReadsIfPossible();
+        }
+#endif
 
         HandlePendingEvent();
     }
 
+    bool TBlobDepotAgent::EnsureHotWriteCredit(TQuery *query, ui64 bytes, bool failOnSlowDown) {
+        if (!HotWriteCreditEpoch || bytes <= HotWriteCreditAvailable) {
+            RemoveHotWriteCreditWaiter(query);
+            return true;
+        }
+        if (failOnSlowDown && (HotWriteCreditInFlight || !QueriesWaitingForHotWriteCredit.Empty())) {
+            query->EndWithError(NKikimrProto::ERROR, "SlowDown");
+            return false;
+        }
+        if (!query->HotWriteCreditNeeded) {
+            const ui64 waiterBytes = bytes + HotWriteCreditWaiterOverhead;
+            if (waiterBytes > MaxPendingEventBytes - HotWriteCreditQueueBytes) {
+                query->EndWithError(NKikimrProto::TRYLATER_SIZE, "hot write credit queue size limit exceeded");
+                return false;
+            }
+            query->HotWriteCreditNeeded = bytes;
+            query->HotWriteCreditFailOnSlowDown = failOnSlowDown;
+            HotWriteCreditQueueBytes += waiterBytes;
+            QueriesWaitingForHotWriteCredit.PushBack(query);
+        }
+        ProcessHotWriteCreditQueue();
+        return false;
+    }
+
+    bool TBlobDepotAgent::RemoveHotWriteCreditWaiter(TQuery *query) {
+        const ui64 bytes = std::exchange(query->HotWriteCreditNeeded, 0);
+        if (!bytes) {
+            return false;
+        }
+        const ui64 waiterBytes = bytes + HotWriteCreditWaiterOverhead;
+        Y_DEBUG_ABORT_UNLESS(waiterBytes <= HotWriteCreditQueueBytes);
+        HotWriteCreditQueueBytes -= waiterBytes;
+        static_cast<TIntrusiveListItem<TQuery, TPendingHotWriteCredit>&>(*query).Unlink();
+        return true;
+    }
+
+    void TBlobDepotAgent::ProcessHotWriteCreditQueue() {
+        if (!IsConnected) {
+            return;
+        }
+        while (!QueriesWaitingForHotWriteCredit.Empty()) {
+            auto *query = QueriesWaitingForHotWriteCredit.Front();
+            if (query->HotWriteCreditNeeded <= HotWriteCreditAvailable) {
+                RemoveHotWriteCreditWaiter(query);
+                query->OnHotWriteCredit();
+            } else {
+                if (!HotWriteCreditInFlight) {
+                    auto ev = std::make_unique<TEvBlobDepot::TEvHotWriteCredit>();
+                    ev->Record.SetEpoch(HotWriteCreditEpoch);
+                    ev->Record.SetReturnBytes(std::exchange(HotWriteCreditAvailable, 0));
+                    ev->Record.SetMinBytes(query->HotWriteCreditNeeded);
+                    if (const TInstant deadline = query->GetDeadline(); deadline != TInstant::Max()) {
+                        ev->Record.SetDeadlineUs(deadline.MicroSeconds());
+                    }
+                    ev->Record.SetFailOnSlowDown(query->HotWriteCreditFailOnSlowDown);
+                    HotWriteCreditInFlight = true;
+                    Issue(std::move(ev), this, std::make_shared<THotWriteCreditContext>(query->GetQueryNumber()));
+                }
+                return;
+            }
+        }
+        ScheduleReturnIdleHotWriteCredits();
+    }
+
+    void TBlobDepotAgent::Handle(TRequestContext::TPtr context, NKikimrBlobDepot::TEvHotWriteCreditResult& msg) {
+        Y_ABORT_UNLESS(HotWriteCreditInFlight);
+        HotWriteCreditInFlight = false;
+        if (msg.GetStatus() == NKikimrProto::OK) {
+            Y_ABORT_UNLESS(msg.GetEpoch() == HotWriteCreditEpoch);
+            HotWriteCreditAvailable += msg.GetGrantedBytes();
+        } else if (!QueriesWaitingForHotWriteCredit.Empty()) {
+            auto *query = QueriesWaitingForHotWriteCredit.Front();
+            if (query->GetQueryNumber() == context->Obtain<THotWriteCreditContext>().QueryId) {
+                RemoveHotWriteCreditWaiter(query);
+                const auto status = msg.GetStatus() == NKikimrProto::DEADLINE ? NKikimrProto::TIMEOUT : msg.GetStatus();
+                query->EndWithError(status, msg.GetErrorReason());
+            }
+        }
+        ProcessHotWriteCreditQueue();
+    }
+
+    void TBlobDepotAgent::ScheduleReturnIdleHotWriteCredits() {
+        if (HotWriteCreditAvailable && !std::exchange(HotWriteCreditReturnScheduled, true)) {
+            TActivationContext::Schedule(TDuration::Seconds(1),
+                new IEventHandle(TEvPrivate::EvReturnIdleHotWriteCredits, 0, SelfId(), {}, nullptr, 0));
+        }
+    }
+
+    void TBlobDepotAgent::ReturnIdleHotWriteCredits() {
+        HotWriteCreditReturnScheduled = false;
+        ReturnHotWriteCredits();
+    }
+
+    void TBlobDepotAgent::ReturnHotWriteCredits() {
+        if (IsConnected && HotWriteCreditAvailable) {
+            auto ev = std::make_unique<TEvBlobDepot::TEvHotWriteCredit>();
+            ev->Record.SetEpoch(HotWriteCreditEpoch);
+            ev->Record.SetReturnBytes(std::exchange(HotWriteCreditAvailable, 0));
+            NTabletPipe::SendData(SelfId(), PipeId, ev.release(), NextTabletRequestId++);
+        }
+    }
+
     void TBlobDepotAgent::OnDisconnect() {
         ++ConnectionInstance;
+        IsConnected = false;
+        HotWriteCreditEpoch = 0;
+        HotWriteCreditAvailable = 0;
+        HotWriteCreditInFlight = false;
+
+        while (!QueriesWaitingForHotWriteCredit.Empty()) {
+            auto *query = QueriesWaitingForHotWriteCredit.Front();
+            RemoveHotWriteCreditWaiter(query);
+            query->EndWithError(NKikimrProto::ERROR, "BlobDepot tablet disconnected while waiting for hot write capacity");
+        }
 
         while (!TabletRequestInFlight.empty()) {
-            auto node = TabletRequestInFlight.extract(TabletRequestInFlight.begin());
-            auto& requestInFlight = node.value();
-            requestInFlight.Sender->OnRequestComplete(requestInFlight, TTabletDisconnected{}, nullptr);
+            OnRequestComplete(TabletRequestInFlight.begin()->Id, TTabletDisconnected{}, TabletRequestInFlight);
         }
 
         for (auto& [_, kind] : ChannelKinds) {
             kind.IdAllocInFlight = false;
+            // the allocation these queries wait for is lost along with the other tablet requests, which end with error
+            kind.ProcessQueriesWaitingForId(false, "BlobDepot tablet disconnected while allocating BlobSeqId");
         }
 
         ClearPendingEventQueue("BlobDepot tablet disconnected");
 
         SwitchMode(EMode::None);
-        IsConnected = false;
+    }
+
+    void TBlobDepotAgent::TakeOverS3Preparation(ui64 requestId) {
+        if (ExtractRequest(requestId, TabletRequestInFlight)) {
+            // The tablet may have allocated a locator before the query timed out.
+            RegisterRequest(requestId, this, nullptr, {}, true);
+        }
     }
 
     void TBlobDepotAgent::ProcessResponse(ui64 /*id*/, TRequestContext::TPtr context, TResponse response) {
         std::visit([&](auto&& response) {
             using T = std::decay_t<decltype(response)>;
             if constexpr (std::is_same_v<T, TEvBlobDepot::TEvRegisterAgentResult*>
-                    || std::is_same_v<T, TEvBlobDepot::TEvAllocateIdsResult*>) {
+                    || std::is_same_v<T, TEvBlobDepot::TEvAllocateIdsResult*>
+                    || std::is_same_v<T, TEvBlobDepot::TEvHotWriteCreditResult*>) {
                 Handle(std::move(context), response->Record);
+            } else if constexpr (std::is_same_v<T, TEvBlobDepot::TEvPrepareWriteS3Result*>) {
+                auto discard = std::make_unique<TEvBlobDepot::TEvDiscardSpoiledBlobSeq>();
+                for (const auto& item : response->Record.GetItems()) {
+                    if (item.HasS3Locator()) {
+                        discard->Record.AddS3Locators()->CopyFrom(item.GetS3Locator());
+                    }
+                }
+                if (discard->Record.S3LocatorsSize()) {
+                    discard->Record.SetS3PutMayArriveLate(false);
+                    Issue(std::move(discard), nullptr, nullptr);
+                }
             } else if constexpr (!std::is_same_v<T, TTabletDisconnected>) {
                 Y_FAIL_S("unexpected response received Type# " << TypeName<T>());
             }
@@ -179,32 +404,53 @@ namespace NKikimr::NBlobDepot {
     }
 
     template<typename T, typename TEvent>
-    ui64 TBlobDepotAgent::Issue(T msg, TRequestSender *sender, TRequestContext::TPtr context) {
+    ui64 TBlobDepotAgent::Issue(T msg, TRequestSender *sender, TRequestContext::TPtr context, NWilson::TTraceId traceId) {
         auto ev = std::make_unique<TEvent>();
+        if constexpr (requires { msg.SetBridgeGroupGeneration(0); }) {
+            if (auto *query = dynamic_cast<TQuery*>(sender)) {
+                if (const auto generation = query->GetBridgeGroupGeneration()) {
+                    msg.SetBridgeGroupGeneration(*generation);
+                }
+            }
+        }
         msg.Swap(&ev->Record);
-        return Issue(std::move(ev), sender, std::move(context));
+        return Issue(std::move(ev), sender, std::move(context), std::move(traceId));
     }
 
-    template ui64 TBlobDepotAgent::Issue(NKikimrBlobDepot::TEvCollectGarbage msg, TRequestSender *sender, TRequestContext::TPtr context);
-    template ui64 TBlobDepotAgent::Issue(NKikimrBlobDepot::TEvQueryBlocks msg, TRequestSender *sender, TRequestContext::TPtr context);
-    template ui64 TBlobDepotAgent::Issue(NKikimrBlobDepot::TEvBlock msg, TRequestSender *sender, TRequestContext::TPtr context);
-    template ui64 TBlobDepotAgent::Issue(NKikimrBlobDepot::TEvResolve msg, TRequestSender *sender, TRequestContext::TPtr context);
-    template ui64 TBlobDepotAgent::Issue(NKikimrBlobDepot::TEvCommitBlobSeq msg, TRequestSender *sender, TRequestContext::TPtr context);
-    template ui64 TBlobDepotAgent::Issue(NKikimrBlobDepot::TEvDiscardSpoiledBlobSeq msg, TRequestSender *sender, TRequestContext::TPtr context);
-    template ui64 TBlobDepotAgent::Issue(NKikimrBlobDepot::TEvPrepareWriteS3 msg, TRequestSender *sender, TRequestContext::TPtr context);
+    template ui64 TBlobDepotAgent::Issue(NKikimrBlobDepot::TEvCollectGarbage msg, TRequestSender *sender, TRequestContext::TPtr context, NWilson::TTraceId traceId);
+    template ui64 TBlobDepotAgent::Issue(NKikimrBlobDepot::TEvQueryBlocks msg, TRequestSender *sender, TRequestContext::TPtr context, NWilson::TTraceId traceId);
+    template ui64 TBlobDepotAgent::Issue(NKikimrBlobDepot::TEvBridgeScan msg, TRequestSender *sender, TRequestContext::TPtr context, NWilson::TTraceId traceId);
+    template ui64 TBlobDepotAgent::Issue(NKikimrBlobDepot::TEvBlock msg, TRequestSender *sender, TRequestContext::TPtr context, NWilson::TTraceId traceId);
+    template ui64 TBlobDepotAgent::Issue(NKikimrBlobDepot::TEvResolve msg, TRequestSender *sender, TRequestContext::TPtr context, NWilson::TTraceId traceId);
+    template ui64 TBlobDepotAgent::Issue(NKikimrBlobDepot::TEvCommitBlobSeq msg, TRequestSender *sender, TRequestContext::TPtr context, NWilson::TTraceId traceId);
+    template ui64 TBlobDepotAgent::Issue(NKikimrBlobDepot::TEvDiscardSpoiledBlobSeq msg, TRequestSender *sender, TRequestContext::TPtr context, NWilson::TTraceId traceId);
+    template ui64 TBlobDepotAgent::Issue(NKikimrBlobDepot::TEvPrepareWriteS3 msg, TRequestSender *sender, TRequestContext::TPtr context, NWilson::TTraceId traceId);
 
-    ui64 TBlobDepotAgent::Issue(std::unique_ptr<IEventBase> ev, TRequestSender *sender, TRequestContext::TPtr context) {
+    ui64 TBlobDepotAgent::Issue(std::unique_ptr<IEventBase> ev, TRequestSender *sender, TRequestContext::TPtr context,
+            NWilson::TTraceId traceId) {
         const ui64 id = NextTabletRequestId++;
-        STLOG(PRI_DEBUG, BLOB_DEPOT_AGENT, BDA10, "Issue", (AgentId, LogId), (RequestId, id), (Msg, ev->ToString()));
-        NTabletPipe::SendData(SelfId(), PipeId, ev.release(), id);
-        RegisterRequest(id, sender, std::move(context), {}, true);
+        YDB_LOG_DEBUG("Issue",
+            {"marker", "BDA10"},
+            {"agentId", LogId},
+            {"requestId", id},
+            {"msg", ev->ToString()});
+        NTabletPipe::SendData(SelfId(), PipeId, ev.release(), id, std::move(traceId));
+        if (sender) {
+            RegisterRequest(id, sender, std::move(context), {}, true);
+        }
         return id;
     }
 
     void TBlobDepotAgent::Handle(TEvBlobDepot::TEvPushNotify::TPtr ev) {
         auto& msg = ev->Get()->Record;
-        STLOG(PRI_DEBUG, BLOB_DEPOT_AGENT, BDA11, "TEvPushNotify", (AgentId, LogId), (Msg, msg),
-            (Id, ev->Cookie), (Sender, ev->Sender), (PipeServerId, PipeServerId), (Match, ev->Sender == PipeServerId));
+        YDB_LOG_DEBUG("TEvPushNotify",
+            {"marker", "BDA11"},
+            {"agentId", LogId},
+            {"msg", msg},
+            {"id", ev->Cookie},
+            {"sender", ev->Sender},
+            {"pipeServerId", PipeServerId},
+            {"match", ev->Sender == PipeServerId});
         if (ev->Sender != PipeServerId) {
             return; // race with previous connection
         }
@@ -230,9 +476,12 @@ namespace NKikimr::NBlobDepot {
                 it->ToProto(response->Record.AddWritesInFlight());
             }
 
-            STLOG(PRI_DEBUG, BLOB_DEPOT_AGENT, BDA12, "TrimChannel", (AgentId, LogId),
-                (Channel, int(channel)), (NumAvailableItemsBefore, numAvailableItemsBefore),
-                (NumAvailableItemsAfter, kind.GetNumAvailableItems()));
+            YDB_LOG_DEBUG("TrimChannel",
+                {"marker", "BDA12"},
+                {"agentId", LogId},
+                {"channel", int(channel)},
+                {"numAvailableItemsBefore", numAvailableItemsBefore},
+                {"numAvailableItemsAfter", kind.GetNumAvailableItems()});
         }
 
         if (msg.HasSpaceColor()) {
@@ -244,9 +493,15 @@ namespace NKikimr::NBlobDepot {
 
         // it is essential to send response through the pipe -- otherwise we can break order with, for example, commits:
         // this message can outrun previously sent commit and lead to data loss
-        STLOG(PRI_DEBUG, BLOB_DEPOT_AGENT, BDA33, "sending TEvPushNotifyResult", (AgentId, LogId),
-            (RequestId, NextTabletRequestId));
+        YDB_LOG_DEBUG("Sending TEvPushNotifyResult",
+            {"marker", "BDA33"},
+            {"agentId", LogId},
+            {"requestId", NextTabletRequestId});
         NTabletPipe::SendData(SelfId(), PipeId, response.release(), NextTabletRequestId++);
+
+        if (msg.GetRecallHotWriteCredits()) {
+            ReturnHotWriteCredits();
+        }
 
         for (auto& [_, kind] : ChannelKinds) {
             IssueAllocateIdsIfNeeded(kind);

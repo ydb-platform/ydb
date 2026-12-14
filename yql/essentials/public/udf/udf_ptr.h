@@ -3,8 +3,7 @@
 #include <util/system/yassert.h> // Y_ASSERT
 #include "udf_type_size_check.h"
 
-namespace NYql {
-namespace NUdf {
+namespace NYql::NUdf {
 
 namespace NDetails {
 struct TDelete {
@@ -87,7 +86,6 @@ private:
         }
     }
 
-private:
     T* Ptr_;
 };
 
@@ -124,7 +122,6 @@ public:
         STEAL_REF
     };
 
-public:
     // Implicit ownership capturing is okay for smart pointers
     // NOLINTNEXTLINE(google-explicit-constructor)
     inline TRefCountedPtr(T* ptr = nullptr)
@@ -234,7 +231,6 @@ private:
         }
     }
 
-private:
     T* Ptr_;
 };
 
@@ -267,5 +263,4 @@ private:
 
 UDF_ASSERT_TYPE_SIZE(IRefCounted, 16);
 
-} // namespace NUdf
-} // namespace NYql
+} // namespace NYql::NUdf

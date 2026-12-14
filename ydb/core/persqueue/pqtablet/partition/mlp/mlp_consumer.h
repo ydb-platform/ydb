@@ -2,12 +2,14 @@
 
 #include "mlp.h"
 #include "mlp_common.h"
+#include "mlp_consumer_order.h"
 
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/keyvalue/keyvalue_events.h>
 #include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/common/actor.h>
 #include <ydb/core/protos/pqconfig.pb.h>
+#include <ydb/core/util/backoff.h>
 
 namespace NKikimr::NPQ::NMLP {
 
@@ -20,17 +22,20 @@ using namespace NActors;
 class TConsumerActor : public TBaseTabletActor<TConsumerActor>
                      , public TConstantLogPrefix {
     static constexpr TDuration WakeupInterval = TDuration::Seconds(1);
+    static constexpr TDuration NoMessagesTimeout = TDuration::Seconds(1);
 
 public:
     TConsumerActor(const TString& database, ui64 tabletId, const TActorId& tabletActorId, ui32 partitionId,
-        const TActorId& partitionActorId, const NKikimrPQ::TPQTabletConfig& topicConfig, const NKikimrPQ::TPQTabletConfig::TConsumer& config,
+        const TActorId& partitionActorId,
+        ui64 partitionGeneration,
+        const NKikimrPQ::TPQTabletConfig& topicConfig, const NKikimrPQ::TPQTabletConfig::TConsumer& config,
         std::optional<TDuration> retentionPeriod, ui64 partitionEndOffset, NMonitoring::TDynamicCounterPtr& detailedMetricsRoot);
 
     void Bootstrap();
     void PassAway() override;
 
 protected:
-    TString BuildLogPrefix() const override;
+    TStructuredMessage BuildLogPrefix() const override;
 
 private:
     void Queue(TEvPQ::TEvMLPReadRequest::TPtr&);
@@ -38,12 +43,14 @@ private:
     void Queue(TEvPQ::TEvMLPUnlockRequest::TPtr&);
     void Queue(TEvPQ::TEvMLPChangeMessageDeadlineRequest::TPtr&);
     void Queue(TEvPQ::TEvMLPPurgeRequest::TPtr&);
+    void Queue(TEvPQ::TEvMLPUpdateExternalLockedMessageGroupsId::TPtr&);
 
     void Handle(TEvPQ::TEvMLPReadRequest::TPtr&);
     void Handle(TEvPQ::TEvMLPCommitRequest::TPtr&);
     void Handle(TEvPQ::TEvMLPUnlockRequest::TPtr&);
     void Handle(TEvPQ::TEvMLPChangeMessageDeadlineRequest::TPtr&);
     void Handle(TEvPQ::TEvMLPPurgeRequest::TPtr&);
+    void Handle(TEvPQ::TEvMLPUpdateExternalLockedMessageGroupsId::TPtr&);
 
     void Handle(TEvPQ::TEvMLPConsumerUpdateConfig::TPtr&);
     void HandleInit(TEvPQ::TEvEndOffsetChanged::TPtr&);
@@ -60,9 +67,11 @@ private:
     void Handle(TEvPersQueue::TEvResponse::TPtr&);
 
     void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr&);
+    void Handle(TEvPQ::TEvMLPErrorResponse::TPtr&);
+    void RetryChildPartitionSync(ui32 partitionId);
 
-    void HandleOnWork(TEvents::TEvWakeup::TPtr&);
     void Handle(TEvents::TEvWakeup::TPtr&);
+    bool InStateWork() const;
 
     void Handle(TEvPQ::TEvMLPDLQMoverResponse::TPtr&);
 
@@ -74,6 +83,7 @@ private:
 
     void Restart(TString&& error);
 
+    void ScheduleProcessing();
     void ProcessEventQueue();
     bool FetchMessagesIfNeeded();
     void ReadSnapshot();
@@ -85,14 +95,25 @@ private:
     void InitializeDetailedMetrics();
 
     size_t RequiredToFetchMessageCount() const;
+    size_t FifoUnlockedGroupDeficit() const;
     void SendToPQTablet(std::unique_ptr<IEventBase> ev);
 
     void UpdateMetrics();
+
+    bool UseForReading() const;
+    void NotifyPQRB(bool force = false);
+
+    const NKikimrPQ::TPQTabletConfig::TPartition& GetPartitionConfig() const;
+    const NKikimrPQ::TPQTabletConfig::TPartition& GetPartitionConfig(ui32 partitionId) const;
+    bool EnumerateChildrenPartitionsWithKeepOrder();
+    void UpdateLockedGroupsIdInChildPartitions(bool force);
+    void UpdateChildPartitionsOnCommit();
 
 private:
     const TString Database;
     const ui32 PartitionId;
     const TActorId PartitionActorId;
+    const ui64 PartitionGeneration;
     NKikimrPQ::TPQTabletConfig TopicConfig;
     NKikimrPQ::TPQTabletConfig::TConsumer Config;
     std::optional<TDuration> RetentionPeriod;
@@ -106,17 +127,27 @@ private:
 
     std::unique_ptr<TStorage> Storage;
 
-    std::deque<TEvPQ::TEvMLPReadRequest::TPtr> ReadRequestsQueue;
+    struct TReadRequest {
+        TEvPQ::TEvMLPReadRequest::TPtr Ev;
+        TInstant WaitForMessagesStartedAt = TInstant::Max(); // Time of the first empty Storage->Read for this request
+    };
+
+    std::deque<TReadRequest> ReadRequestsQueue;
     std::deque<TEvPQ::TEvMLPCommitRequest::TPtr> CommitRequestsQueue;
     std::deque<TEvPQ::TEvMLPUnlockRequest::TPtr> UnlockRequestsQueue;
     std::deque<TEvPQ::TEvMLPChangeMessageDeadlineRequest::TPtr> ChangeMessageDeadlineRequestsQueue;
     std::deque<TEvPQ::TEvMLPPurgeRequest::TPtr> PurgeRequestsQueue;
+    std::deque<TEvPQ::TEvMLPUpdateExternalLockedMessageGroupsId::TPtr> UpdateExternalLockedMessageGroupsIdRequestsQueue;
 
     std::deque<TReadResult> PendingReadQueue;
-    std::deque<TResult> PendingCommitQueue;
-    std::deque<TResult> PendingUnlockQueue;
-    std::deque<TResult> PendingChangeMessageDeadlineQueue;
+    std::deque<TCommitResult> PendingCommitQueue;
+    std::deque<TUnlockResult> PendingUnlockQueue;
+    std::deque<TChangeMessageDeadlineResult> PendingChangeMessageDeadlineQueue;
     std::deque<TResult> PendingPurgeQueue;
+
+    bool ProcessingScheduled = false;
+    TInstant NextProcessingTime;
+    TInstant NextForcedProcessingTime;
 
     ui64 LastWALIndex = 0;
     bool HasSnapshot = false;
@@ -126,6 +157,12 @@ private:
     ui64 CPUUsageMetric = 0;
     NMonitoring::TDynamicCounterPtr DetailedMetricsRoot;
     std::unique_ptr<TDetailedMetrics> DetailedMetrics;
+
+    TInstant LastTimeWithMessages;
+    bool LastUseForReading = false;
+
+    TChildPartitionsOrderManager ChildPartitionsOrderManager;
+    ui32 ChildrenPartitionWithKeepOrderCookie = 2;
 };
 
 class TDetailedMetrics {
@@ -138,6 +175,7 @@ public:
 private:
     NMonitoring::TDynamicCounters::TCounterPtr InflightCommittedCount;
     NMonitoring::TDynamicCounters::TCounterPtr InflightLockedCount;
+    NMonitoring::TDynamicCounters::TCounterPtr InflightMessageGroupCount;
     NMonitoring::TDynamicCounters::TCounterPtr InflightDelayedCount;
     NMonitoring::TDynamicCounters::TCounterPtr InflightUnlockedCount;
     NMonitoring::TDynamicCounters::TCounterPtr InflightScheduledToDLQCount;

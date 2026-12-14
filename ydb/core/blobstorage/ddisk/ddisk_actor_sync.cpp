@@ -1,275 +1,258 @@
 #include "ddisk_actor.h"
 
-#include <ydb/core/util/stlog.h>
-
-#include <ydb/core/util/pb.h>
-
-
 namespace NKikimr::NDDisk {
+    using TStatus = NKikimrBlobStorage::NDDisk::TReplyStatus;
 
     void TDDiskActor::Handle(TEvSync::TPtr ev) {
-        if (!CheckQuery(*ev, &Counters.Interface.Sync)) {
+        TQueryCredentials creds;
+        if (!CheckQueryImpl<false>(*ev, &Counters.Interface.Sync, creds)) {
             return;
         }
 
         const auto& record = ev->Get()->Record;
-        const TQueryCredentials creds(record.GetCredentials());
+        const TQueryCredentials original(record.GetCredentials());
 
-        auto reject = [&](NKikimrBlobStorage::NDDisk::TReplyStatus::E status, TString errorReason) {
-            Counters.Interface.Sync.Request();
+        auto reject = [&](TStatus::E status, TString reason) {
+            Counters.Interface.Sync.Request(0);
             Counters.Interface.Sync.Reply(false);
-            SendReply(*ev, std::make_unique<TEvSyncResult>(status, std::move(errorReason)));
+            SendReply(*ev, std::make_unique<TEvSyncResult>(status, std::move(reason)));
         };
 
-        if (!record.SegmentsSize()) {
-            reject(NKikimrBlobStorage::NDDisk::TReplyStatus::INCORRECT_REQUEST, "segments must be non-empty");
+        if (TabletChunkDeletionsInFlight.contains(creds.TabletId)) {
+            reject(TStatus::BUSY, "tablet chunk deletion is in flight");
             return;
         }
 
-        if (!record.HasDDiskId()) {
-            reject(NKikimrBlobStorage::NDDisk::TReplyStatus::INCORRECT_REQUEST, "source ddisk id must be set");
+        if (!record.SourcesSize()) {
+            reject(TStatus::INCORRECT_REQUEST, "sources must be non-empty");
             return;
         }
 
-        const ui64 syncId = NextSyncId++;
-        Counters.Interface.Sync.Request();
-        auto span = std::move(NWilson::TSpan(TWilson::DDiskTopLevel, std::move(ev->TraceId), "DDisk.Sync",
-                NWilson::EFlags::NONE, TActivationContext::ActorSystem())
-            .Attribute("tablet_id", static_cast<long>(creds.TabletId))
-            .Attribute("sync_id", static_cast<long>(syncId)));
-
-        auto &sync = SyncsInFlight.emplace(syncId, TSyncInFlight{
-            .Sender=ev->Sender, 
-            .Cookie=ev->Cookie,
-            .InterconnectionSessionId=ev->InterconnectSession,
-            .Span={}, 
-            .Creds=creds,
-            .Requests={},
-            .ErrorReason={}
-        }).first->second;
-
-        const auto& ddiskId = record.GetDDiskId();
-        const TQueryCredentials sourceCreds(creds.TabletId, creds.Generation, record.GetDDiskInstanceGuid(), true);
-        const TActorId sourceDDiskId = MakeBlobStorageDDiskId(ddiskId.GetNodeId(), ddiskId.GetPDiskId(), ddiskId.GetDDiskSlotId());
-        std::optional<ui64> vChunkIndex;
-
-        sync.Requests.reserve(record.SegmentsSize());
-
-        for (auto &segment : record.GetSegments()) {
-            TBlockSelector selector;
-            std::optional<ui64> lsn;
-            const NKikimrBlobStorage::NDDisk::TDDiskId ddiskId;
-
-            switch (segment.GetSourceCase()) {
-                case NKikimrBlobStorage::NDDisk::TEvSync::TSegments::kPersistentBuffer: {
-                    const auto& src = segment.GetPersistentBuffer();
-                    selector = TBlockSelector(src.GetSelector());
-                    lsn = src.GetLsn();
-                    break;
-                }
-                case NKikimrBlobStorage::NDDisk::TEvSync::TSegments::kDDisk: {
-                    const auto& src = segment.GetDDisk();
-                    selector = TBlockSelector(src.GetSelector());
-                    break;
-                }
-                case NKikimrBlobStorage::NDDisk::TEvSync::TSegments::SOURCE_NOT_SET: {
-                    // TODO(kruall): clean already sent requests
-                    reject(NKikimrBlobStorage::NDDisk::TReplyStatus::INCORRECT_REQUEST, "segment source must be set");
+        // Build and validate the entire request before sending even the first source read.
+        auto sync = std::make_shared<TSyncInFlight>();
+        sync->Id = NextSyncId++;
+        sync->Creds = creds;
+        std::optional<ui64> vchunk;
+        for (const auto& source : record.GetSources()) {
+            if (!source.HasDDiskId()) {
+                reject(TStatus::INCORRECT_REQUEST, "source ddisk id must be set");
+                return;
+            }
+            const auto& id = source.GetDDiskId();
+            const auto sourceCreds = TQueryCredentials::ForInternal(creds.TabletId, creds.Generation,
+                std::make_optional(source.GetDDiskInstanceGuid()), creds.DirectBlockGroupIndex);
+            for (const auto& segment : source.GetSegments()) {
+                const TBlockSelector selector(segment.GetSelector());
+                const bool pb = segment.HasPersistentBufferSegment();
+                if (pb == segment.HasDDiskSegment()
+                        || !selector.Size || selector.OffsetInBytes % IntegrityUnitSize
+                        || selector.Size % IntegrityUnitSize
+                        || selector.OffsetInBytes > DiskFormat->ChunkSize
+                        || selector.Size > DiskFormat->ChunkSize - selector.OffsetInBytes
+                        || (vchunk && *vchunk != selector.VChunkIndex)) {
+                    reject(TStatus::INCORRECT_REQUEST,
+                        "segments must have exactly one kind and aligned nonempty ranges within one VChunk");
                     return;
                 }
-            }
-
-            if (!vChunkIndex) {
-                vChunkIndex = selector.VChunkIndex;
-            } else if (*vChunkIndex != selector.VChunkIndex) {
-                // TODO(kruall): clean
-                reject(NKikimrBlobStorage::NDDisk::TReplyStatus::INCORRECT_REQUEST, "Segments must be in one VChunk");
-                return;
-            }
-
-            if (selector.OffsetInBytes % BlockSize || selector.Size % BlockSize || !selector.Size) {
-                // TODO(kruall): clean already sent requests
-                reject(NKikimrBlobStorage::NDDisk::TReplyStatus::INCORRECT_REQUEST,
-                    "offset and size must be multiple of block size and size must be nonzero");
-                return;
-            }
-
-            std::vector<TSegmentManager::TOutdatedRequest> outdated;
-            TSegmentManager::TSegment segmentRange{selector.OffsetInBytes, selector.OffsetInBytes + selector.Size};
-            ui64 requestId = 0;
-            SegmentManager.PushRequest(*vChunkIndex, syncId, segmentRange, &requestId, &outdated);
-
-            if (sync.FirstRequestId == Max<ui64>()) {
-                sync.FirstRequestId = requestId;
-            } else {
-                Y_ABORT_UNLESS(requestId == sync.FirstRequestId + sync.Requests.size());
-            }
-
-            sync.Requests.emplace_back(TSyncReadRequest{
-                .Status=NKikimrBlobStorage::NDDisk::TReplyStatus::UNKNOWN,
-                .Selector=selector});
-
-            for (auto &[outdatedSyncId, outdatedRequestId] : outdated) {
-                auto syncIt = SyncsInFlight.find(outdatedSyncId);
-                if (syncIt == SyncsInFlight.end()) {
-                    continue;
-                }
-                auto &outdatedSync = syncIt->second;
-                auto &request = outdatedSync.Requests[outdatedRequestId - outdatedSync.FirstRequestId];
-                auto prevStatus = std::exchange(request.Status, NKikimrBlobStorage::NDDisk::TReplyStatus::OUTDATED);
-                if (prevStatus == NKikimrBlobStorage::NDDisk::TReplyStatus::UNKNOWN) {
-                    if (--outdatedSync.RequestsInFlight == 0) {
-                        // TODO(kruall): send reply
-                        ReplySync(syncIt);
-                    }
+                vchunk = selector.VChunkIndex;
+                auto& input = sync->Requests.emplace_back();
+                input.Selector = selector;
+                input.PersistentBufferSource = pb;
+                input.Credentials = sourceCreds;
+                if (pb) {
+                    input.Source = MakeBlobStoragePersistentBufferId(
+                        id.GetNodeId(), id.GetPDiskId(), id.GetDDiskSlotId());
+                    input.Lsn = segment.GetPersistentBufferSegment().GetLsn();
+                    input.Generation = segment.GetPersistentBufferSegment().GetGeneration();
+                } else {
+                    input.Source = MakeBlobStorageDDiskId(
+                        id.GetNodeId(), id.GetPDiskId(), id.GetDDiskSlotId());
                 }
             }
-
-            if (lsn) {
-                auto query = std::make_unique<TEvReadPersistentBuffer>(sourceCreds, selector, *lsn, TReadInstruction(true));
-                Send(sourceDDiskId, query.release(), IEventHandle::FlagTrackDelivery, requestId, span.GetTraceId());
-            } else {
-                auto query = std::make_unique<TEvRead>(sourceCreds, selector, TReadInstruction(true));
-                Send(sourceDDiskId, query.release(), IEventHandle::FlagTrackDelivery, requestId, span.GetTraceId());
-            }
-            sync.RequestsInFlight++;
         }
 
-        sync.Span = std::move(span);
-        sync.VChunkIndex = *vChunkIndex;
+        if (sync->Requests.empty()) {
+            reject(TStatus::INCORRECT_REQUEST, "segments must be non-empty");
+            return;
+        }
+
+        for (const auto& input : sync->Requests) {
+            // Logical source bytes admitted to this Sync, including overlapping ranges.
+            sync->RequestedBytes += input.Selector.Size;
+        }
+
+        Counters.Interface.Sync.Request(0);
+        CountTabletIo(creds.TabletId, ETabletOperation::Sync, 1, sync->RequestedBytes);
+        *Counters.Interface.Sync.Bytes += sync->RequestedBytes;
+        // From here ExecuteDataWrite owns the in-flight bytes and the SyncsInFlight entry.
+        *Counters.Interface.Sync.BytesInFlight += sync->RequestedBytes;
+        sync->VChunkIndex = *vchunk;
+
+        TDataWrite write{
+            .OriginalCredentials = original,
+            .ResolvedCredentials = creds,
+            .Selector = TBlockSelector(*vchunk, 0, 0),
+            .Reply = {ev->Sender, ev->InterconnectSession, ev->Cookie},
+            .Sync = sync,
+        };
+
+        write.Span = NWilson::TSpan(TWilson::DDiskTopLevel, std::move(ev->TraceId), "DDisk.Sync",
+            NWilson::EFlags::NONE, TActivationContext::ActorSystem());
+        NPrivate::AddMessageWaitAttributes(write.Span);
+        write.Span.Attribute("tablet_id", static_cast<i64>(creds.TabletId))
+            .Attribute("sync_id", static_cast<i64>(sync->Id));
+
+        Y_ABORT_UNLESS(SyncsInFlight.emplace(sync->Id, sync).second);
+
+        ev.Reset(nullptr);
+        ExecuteDataWrite(std::move(write), nullptr);
     }
 
+    void TDDiskActor::SendSyncSourceRead(TDataWrite& write, const TSyncReadRequest& input) {
+        auto& sync = *write.Sync;
+        sync.Selector = write.Selector;
+        sync.SourceResult.reset();
+        sync.SourceCookie = NActors::AllocateWaitCookie();
+        SyncSourceCookies.emplace(sync.SourceCookie, TSyncSourceCookie{sync.Id, input.PersistentBufferSource});
+        IEventBase* query = input.PersistentBufferSource
+            ? static_cast<IEventBase*>(new TEvReadPersistentBuffer(input.Credentials, write.Selector,
+                input.Lsn, input.Generation, TReadInstruction(true)))
+            : static_cast<IEventBase*>(new TEvRead(input.Credentials, write.Selector, TReadInstruction(true)));
+        Send(input.Source, query, IEventHandle::FlagTrackDelivery, sync.SourceCookie, write.Span.GetTraceId());
+    }
 
-    template <typename TEventPtr>
-    void TDDiskActor::InternalSyncReadResult(TEventPtr ev) {
-        ui64 syncId = SegmentManager.GetSync(ev->Cookie);
-
-        if (syncId == Max<ui64>()) {
-            return;
+    bool TDDiskActor::AcceptSyncSource(TDataWrite& write, TSyncReadRequest& input) {
+        auto source = std::move(*write.Sync->SourceResult);
+        write.Sync->SourceResult.reset();
+        if (source.Status != TStatus::OK) {
+            input.Status = source.Status;
+            input.ErrorReason = std::move(source.ErrorReason);
+            return false;
         }
-
-        auto it = SyncsInFlight.find(syncId);
-        if (it == SyncsInFlight.end()) {
-            return;
+        if (!source.HasPayload || source.Data.size() != write.Selector.Size) {
+            input.Status = TStatus::INCORRECT_REQUEST;
+            input.ErrorReason = "source payload size mismatch or missing payload";
+            return false;
         }
-        auto& sync = it->second;
-
-        if (ev->Cookie < sync.FirstRequestId || ev->Cookie >= sync.FirstRequestId + sync.Requests.size()) {
-            // TODO(kruall): log error
-            return;
+        if (Config.EnableChecksums && !HasRequiredBlockChecksums(source.Checksums.size(),
+                write.Selector.OffsetInBytes, write.Selector.Size)) {
+            input.Status = TStatus::INCORRECT_REQUEST;
+            input.ErrorReason = "source read must return one checksum per aligned 4 KiB block";
+            return false;
         }
-        auto& request = sync.Requests[ev->Cookie - sync.FirstRequestId];
-
-        if (request.Status != NKikimrBlobStorage::NDDisk::TReplyStatus::UNKNOWN) {
-            return;
-        }
-
-        const auto& record = ev->Get()->Record;
-        if (record.GetStatus() != NKikimrBlobStorage::NDDisk::TReplyStatus::OK) {
-            request.Status = record.GetStatus();
-            request.ErrorReason << "[" << request.Selector.OffsetInBytes << ';' << request.Selector.OffsetInBytes + request.Selector.Size << "] failed to read; reason: " << record.GetErrorReason();
-            sync.ErrorReason << "[request_idx=" << ev->Cookie - sync.FirstRequestId << "] failed to read; ";
-            if (--sync.RequestsInFlight == 0) {
-                ReplySync(it);
-            }
-            return;
-        }
-
-        TChunkRef& chunkRef = ChunkRefs[sync.Creds.TabletId][sync.VChunkIndex];
-        if (!chunkRef.PendingEventsForChunk.empty() || !chunkRef.ChunkIdx) {
-            if (chunkRef.PendingEventsForChunk.empty() && !chunkRef.ChunkIdx) {
-                IssueChunkAllocation(sync.Creds.TabletId, sync.VChunkIndex);
-            }
-            chunkRef.PendingEventsForChunk.emplace(ev, "WaitChunkAllocation");
-            return;
-        }
-
-        std::vector<TSegmentManager::TSegment> segments;
-        SegmentManager.PopRequest(ev->Cookie, &segments);
-        Y_VERIFY(segments.size());
-
-        TRope data = ev->Get()->GetPayload(0);
-
-        std::sort(segments.begin(), segments.end());
-        ui64 cuttedFromData = request.Selector.OffsetInBytes;
-        request.SegmentsInFlight = segments.size();
-
-        for (auto& [begin, end] : segments) {
-            if (cuttedFromData < begin) {
-                data.EraseFront(begin - cuttedFromData);
-            }
-            TRope segmentData;
-            data.ExtractFront(end - begin, &segmentData);
-            cuttedFromData = end;
-
-            auto callback = [
-                this,
-                begin = begin,
-                end = end,
-                syncId = syncId,
-                requestId = ev->Cookie
-            ] (NPDisk::TEvChunkWriteRawResult& evResult, NWilson::TSpan&& /*span*/) {
-                if (auto it = SyncsInFlight.find(syncId); it != SyncsInFlight.end()) {
-                    auto &sync = it->second;
-                    auto &request = sync.Requests[requestId - sync.FirstRequestId];
-
-                    if (request.Status != NKikimrBlobStorage::NDDisk::TReplyStatus::UNKNOWN) {
-                        return;
-                    }
-
-                    if (evResult.Status != NKikimrProto::EReplyStatus::OK) {
-                        request.Status = NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR;
-                        request.ErrorReason << "[" << begin << ";" << end << ") failed to write; reason: " << evResult.ErrorReason << "; ";
-                        sync.ErrorReason << "[request_idx=" << requestId - sync.FirstRequestId << "]" << "failed to write; ";
-                        if (--sync.RequestsInFlight == 0) {
-                            ReplySync(it);
-                        }
-                        return;
-                    }
-
-                    if (--request.SegmentsInFlight == 0) {
-                        request.Status = NKikimrBlobStorage::NDDisk::TReplyStatus::OK;
-
-                        if (--sync.RequestsInFlight == 0) {
-                            ReplySync(it);
-                        }
-                    }
+        if (Config.EnableChecksums && Config.CheckChecksumBeforeWrite) {
+            if (const auto validation = ValidatePayloadChecksums(source.Checksums, source.Data)) {
+                if (validation->Status == TStatus::CORRUPTED) {
+                    Counters.Checksums.ChecksumMismatch->Inc();
                 }
-            };
-            TBlockSelector segmentSelector(sync.VChunkIndex, begin, end - begin);
-            SendInternalWrite(chunkRef, sync.Creds, segmentSelector, NWilson::TTraceId{ev->TraceId}, std::move(segmentData), std::move(callback));
+                input.Status = validation->Status;
+                input.ErrorReason = validation->ErrorReason;
+                return false;
+            }
+        }
+        write.Data = std::move(source.Data);
+        write.Checksums = std::move(source.Checksums);
+        return true;
+    }
+
+    void TDDiskActor::FinishSync(TDataWrite& write) {
+        auto& sync = *write.Sync;
+        const bool committed = IsChunkCommitted(write.ResolvedCredentials.TabletId, sync.VChunkIndex);
+        TStringBuilder errors;
+        for (auto& input : sync.Requests) {
+            if (IsBroken() || (Stopping && (!committed
+                    || (input.Status == TStatus::OK && input.Retired != input.Selector.Size)))) {
+                input.Status = IsBroken() ? TStatus::ERROR : TStatus::SESSION_MISMATCH;
+                input.ErrorReason = IsBroken() ? GetBrokenReason() : TString(StoppingReason);
+            }
+            if (input.Status != TStatus::OK) {
+                errors << input.ErrorReason << "; ";
+            }
+        }
+        auto reply = std::make_unique<TEvSyncResult>(errors
+            ? (Stopping && !IsBroken() ? TStatus::SESSION_MISMATCH : TStatus::ERROR) : TStatus::OK, errors);
+        for (const auto& input : sync.Requests) {
+            reply->AddSegmentResult(input.Status, input.ErrorReason);
+        }
+        Counters.Interface.Sync.Reply(!errors);
+        auto h = std::make_unique<IEventHandle>(write.Reply.OriginalRequester, SelfId(), reply.release(),
+            0, write.Reply.Cookie, nullptr, write.Span.GetTraceId());
+        if (write.Reply.InterconnectSession) {
+            h->Rewrite(TEvInterconnect::EvForward, write.Reply.InterconnectSession);
+        }
+        write.Span.End();
+        SyncsInFlight.erase(sync.Id);
+        TActivationContext::Send(h.release());
+    }
+
+    void TDDiskActor::QueueSync(ui64 id) {
+        if (const auto it = SyncsInFlight.find(id); it != SyncsInFlight.end()) {
+            it->second->Changed.NotifyAll();
         }
     }
 
-    void TDDiskActor::Handle(TEvReadPersistentBufferResult::TPtr ev) {
-        InternalSyncReadResult(ev);
+    void TDDiskActor::QueueSyncsForChunk(ui64 tabletId, ui64 vChunkIndex) {
+        for (const auto& [id, sync] : SyncsInFlight) {
+            if (sync->Creds.TabletId == tabletId && sync->VChunkIndex == vChunkIndex) {
+                QueueSync(id);
+            }
+        }
+    }
+
+    void TDDiskActor::CompleteSyncSource(ui64 cookie, bool persistentBuffer,
+            TStatus::E status, TString reason, bool hasPayload, TRope data, std::vector<ui64> checksums)
+    {
+        const auto it = SyncSourceCookies.find(cookie);
+        if (it == SyncSourceCookies.end() || it->second.PersistentBuffer != persistentBuffer) {
+            return;
+        }
+        const auto route = it->second;
+        SyncSourceCookies.erase(it);
+        if (const auto parent = SyncsInFlight.find(route.SyncId); parent != SyncsInFlight.end()) {
+            auto& sync = *parent->second;
+            sync.SourceCookie = 0;
+            sync.SourceResult.emplace();
+            auto& result = *sync.SourceResult;
+            result.Status = status;
+            result.ErrorReason = std::move(reason);
+            result.HasPayload = hasPayload;
+            // Bound retained payload even when the remote source is malformed.
+            result.Data = data.size() <= sync.Selector.Size ? std::move(data) : TRope{};
+            result.Checksums = std::move(checksums);
+            QueueSync(route.SyncId);
+        }
+    }
+
+    void TDDiskActor::HandleSyncSourceUndelivered(ui64 cookie, bool persistentBuffer) {
+        CompleteSyncSource(cookie, persistentBuffer, TStatus::ERROR, "source read event undelivered", false, {}, {});
+    }
+
+    void TDDiskActor::CancelPendingSyncSources() {
+        for (const auto& [id, sync] : SyncsInFlight) {
+            SyncSourceCookies.erase(std::exchange(sync->SourceCookie, 0));
+            QueueSync(id);
+        }
+    }
+
+    template<class TResult>
+    void TDDiskActor::HandleSyncSourceResult(typename TResult::TPtr ev, bool persistentBuffer) {
+        const auto cookie = SyncSourceCookies.find(ev->Cookie);
+        if (cookie == SyncSourceCookies.end() || cookie->second.PersistentBuffer != persistentBuffer) {
+            return;
+        }
+        auto& msg = *ev->Get();
+        const bool hasPayload = msg.GetPayloadCount() > 0;
+        TRope data = hasPayload ? msg.GetPayload(0) : TRope{};
+        CompleteSyncSource(ev->Cookie, persistentBuffer, msg.Record.GetStatus(), msg.Record.GetErrorReason(),
+            hasPayload, std::move(data),
+            {msg.Record.GetChecksums().begin(), msg.Record.GetChecksums().end()});
     }
 
     void TDDiskActor::Handle(TEvReadResult::TPtr ev) {
-        InternalSyncReadResult(ev);
+        HandleSyncSourceResult<TEvReadResult>(std::move(ev), false);
     }
 
-    void TDDiskActor::ReplySync(TSyncIt it) {
-        Y_VERIFY(it != SyncsInFlight.end());
-        auto &sync = it->second;
-        std::unique_ptr<TEvSyncResult> ev;
-        if (sync.ErrorReason) {
-            ev = std::make_unique<TEvSyncResult>(NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR, sync.ErrorReason);
-            Counters.Interface.Sync.Reply(false);
-        } else {
-            ev = std::make_unique<TEvSyncResult>(NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
-            Counters.Interface.Sync.Reply(true);
-        }
-
-        for (auto &request : sync.Requests) {
-            ev->AddSegmentResult(request.Status, request.ErrorReason);
-        }
-        auto h = std::make_unique<IEventHandle>(sync.Sender, SelfId(), ev.release(), 0, sync.Cookie);
-        if (sync.InterconnectionSessionId) {
-            h->Rewrite(TEvInterconnect::EvForward, sync.InterconnectionSessionId);
-        }
-        sync.Span.End();
-        TActivationContext::Send(h.release());
-        SyncsInFlight.erase(it);
+    void TDDiskActor::Handle(TEvReadPersistentBufferResult::TPtr ev) {
+        HandleSyncSourceResult<TEvReadPersistentBufferResult>(std::move(ev), true);
     }
 }

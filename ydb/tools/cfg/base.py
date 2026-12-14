@@ -63,13 +63,40 @@ def merge_with_default(dft, override):
 
 
 class KiKiMRDrive(object):
-    def __init__(self, type, path, shared_with_os=False, expected_slot_count=None, kind=None, pdisk_config=None):
+    def __init__(self, type, path, shared_with_os=False, expected_slot_count=None,
+                 expected_slot_size=None, max_slots=None, kind=None, pdisk_config=None, disk_scope=None):
+        # the same settings may come as top-level drive fields or inside pdisk_config;
+        # validate the effective combination so that invalid mixes do not surface only
+        # as NodeWarden warnings after the config is deployed. Zero values are treated
+        # as 'not set' to match the C++ side
+        pdisk_config_dict = pdisk_config if isinstance(pdisk_config, dict) else {}
+
+        def effective(top_level_value, key):
+            value = top_level_value if top_level_value is not None else pdisk_config_dict.get(key)
+            return value if value else None
+
+        effective_slot_count = effective(expected_slot_count, "expected_slot_count")
+        effective_slot_size = effective(expected_slot_size, "expected_slot_size")
+        effective_max_slots = effective(max_slots, "max_slots")
+        slot_size_in_units = pdisk_config_dict.get("slot_size_in_units")
+        if effective_slot_size is not None:
+            if effective_slot_count is not None:
+                raise ValueError("expected_slot_size is mutually exclusive with expected_slot_count")
+            if slot_size_in_units:
+                raise ValueError("expected_slot_size is mutually exclusive with slot_size_in_units")
+            if effective_max_slots is None:
+                raise ValueError("expected_slot_size requires max_slots")
+        elif effective_max_slots is not None:
+            raise ValueError("max_slots requires expected_slot_size")
         self.type = type
         self.path = path
         self.shared_with_os = shared_with_os
         self.pdisk_config = pdisk_config
         self.expected_slot_count = expected_slot_count
+        self.expected_slot_size = expected_slot_size
+        self.max_slots = max_slots
         self.kind = kind
+        self.disk_scope = disk_scope
 
     def __eq__(self, other):
         return (
@@ -77,12 +104,25 @@ class KiKiMRDrive(object):
             and self.path == other.path
             and self.shared_with_os == other.shared_with_os
             and self.expected_slot_count == other.expected_slot_count
+            and self.expected_slot_size == other.expected_slot_size
+            and self.max_slots == other.max_slots
             and self.kind == other.kind
             and self.pdisk_config == other.pdisk_config
+            and self.disk_scope == other.disk_scope
         )
 
     def __hash__(self):
-        return hash("\0".join(map(str, (self.type, self.path, self.shared_with_os, self.expected_slot_count, self.kind, self.pdisk_config))))
+        return hash("\0".join(map(str, (
+            self.type,
+            self.path,
+            self.shared_with_os,
+            self.expected_slot_count,
+            self.expected_slot_size,
+            self.max_slots,
+            self.kind,
+            self.pdisk_config,
+            self.disk_scope,
+        ))))
 
 
 Domain = collections.namedtuple(
@@ -310,6 +350,7 @@ class ClusterDetailsProvider(object):
         self.dynamic_cpu_count = self.__cluster_description.get("dynamic_cpu_count", 8)
         self.force_io_pool_threads = self.__cluster_description.get("force_io_pool_threads", None)
         self.client_certificate_authorization = self.__cluster_description.get("client_certificate_authorization")
+        self.system_tablet_backup_config = self.__cluster_description.get("system_tablet_backup_config")
         self.table_profiles_config = self.__cluster_description.get("table_profiles_config")
         self.http_proxy_config = self.__cluster_description.get("http_proxy_config")
         self.blob_storage_config = self.__cluster_description.get("blob_storage_config")
@@ -317,6 +358,7 @@ class ClusterDetailsProvider(object):
         self.memory_controller_config = self.__cluster_description.get("memory_controller_config")
         self.kafka_proxy_config = self.__cluster_description.get("kafka_proxy_config")
         self.s3_proxy_resolver_config = self.__cluster_description.get("s3_proxy_resolver_config")
+        self.resource_path_prefix_mapping = self.__cluster_description.get("resource_path_prefix_mapping")
         self.channel_profile_config = self.__cluster_description.get("channel_profile_config")
         self.immediate_controls_config = self.__cluster_description.get("immediate_controls_config")
         self.cms_config = self.__cluster_description.get("cms_config")
@@ -496,8 +538,12 @@ class ClusterDetailsProvider(object):
         return self.__cluster_description.get("state_storages", [])
 
     @property
+    def explicit_state_storage_node_ids(self):
+        return self.__cluster_description.get("state_storage", {}).get("node_ids", [])
+
+    @property
     def state_storage_node_ids(self):
-        node_ids = self.__cluster_description.get("state_storage", {}).get("node_ids", [])
+        node_ids = self.explicit_state_storage_node_ids
         if node_ids:
             return node_ids
 
@@ -761,6 +807,23 @@ class ClusterDetailsProvider(object):
     @property
     def default_log_level(self):
         return self.__cluster_description.get("log", {}).get("default", int(DEFAULT_LOG_LEVEL))
+
+    @property
+    def node_broker_port(self):
+        return self.__cluster_description.get("node_broker_port")
+
+    @property
+    def node_broker_use_tls(self):
+        return self.__cluster_description.get("node_broker_use_tls", False)
+
+    @property
+    def grpc_client_cert_params(self):
+        # TODO: When explicit --node-broker endpoints are supported, also check for the grpcs:// scheme.
+        if not self.node_broker_use_tls:
+            return None
+        # The bootstrap client needs CLI settings separately from the server's GRpcConfig.
+        grpc_config = self.grpc_config
+        return tuple(grpc_config.get(key) for key in ("ca", "cert", "key"))
 
     @property
     def grpc_config(self):

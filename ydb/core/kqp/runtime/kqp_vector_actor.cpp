@@ -4,7 +4,6 @@
 #include <ydb/core/kqp/runtime/kqp_scan_data.h>
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/table_index.h>
-#include <ydb/core/base/table_index.h>
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
 
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
@@ -13,6 +12,8 @@
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_impl.h>
 
 #include <util/string/vector.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 
 namespace NKikimr {
 namespace NKqp {
@@ -63,7 +64,7 @@ public:
     }
 
     virtual ~TKqpVectorResolveActor() {
-        if (Input.HasValue() && Alloc) {
+        if (Alloc) {
             TGuard<NMiniKQL::TScopedAlloc> allocGuard(*Alloc);
             Input.Clear();
 
@@ -75,7 +76,8 @@ public:
     void Bootstrap() {
         //Counters->VectorResolveActorsCount->Inc();
 
-        CA_LOG_D("Start vector resolve actor");
+        YDB_LOG_DEBUG("Start vector resolve actor",
+            {"logPrefix", this->LogPrefix});
         Become(&TKqpVectorResolveActor::StateFunc);
     }
 
@@ -89,6 +91,7 @@ private:
             switch (ev->GetTypeRewrite()) {
                 hFunc(TEvNewAsyncInputDataArrived, HandleRead);
                 hFunc(IDqComputeActorAsyncInput::TEvAsyncInputError, OnAsyncInputError);
+                cFunc(TEvents::TEvPoison::EventType, PassAway);
             }
         } catch (const yexception& e) {
             RuntimeError(e.what(), NYql::NDqProto::StatusIds::INTERNAL_ERROR);
@@ -106,17 +109,14 @@ private:
     void PassAway() final {
         //Counters->VectorResolveActorsCount->Dec();
 
-        if (ReadActorId) {
-            Send(ReadActorId, new TEvents::TEvPoison);
-            ReadActorId = {};
-        }
-
         {
             auto guard = BindAllocator();
             Input.Clear();
             NKikimr::NMiniKQL::TUnboxedValueDeque emptyList;
             emptyList.swap(PendingRows);
         }
+
+        DestroyReadActor();
 
         MySpan.End();
 
@@ -141,7 +141,10 @@ private:
             }
         }
 
-        CA_LOG_D("Returned " << totalDataSize << " bytes, finished: " << finished);
+        YDB_LOG_DEBUG("Returned bytes",
+            {"logPrefix", this->LogPrefix},
+            {"totalDataSize", totalDataSize},
+            {"finished", finished});
         return totalDataSize;
     }
 
@@ -176,9 +179,6 @@ private:
             RuntimeError("Index settings are required", NYql::NDqProto::StatusIds::INTERNAL_ERROR);
             return;
         }
-        if (EmptyIndex) {
-            LevelsFinished = true;
-        }
         while (!LevelsFinished) {
             if (!LevelClusters.size()) {
                 LevelClusters.clear();
@@ -191,6 +191,24 @@ private:
                             if (!NKikimr::NTableIndex::NKMeans::HasPostingParentFlag(rootClusterId)) {
                                 LevelClusters[rootClusterId].push_back(i);
                             } else {
+                                // A delete uses only the posting key and must also remove
+                                // postings made with invalid embeddings by older writers.
+                                if (Settings.GetOperation() == NKqpProto::TKqpPhyCnVectorResolve::OPERATION_UPSERT) {
+                                    if (!DirectLeafValidator) {
+                                        TString error;
+                                        DirectLeafValidator = NKMeans::CreateClusters(
+                                            NKMeans::MakeDistanceSettings(Settings.GetIndexSettings()), 0, error);
+                                        if (!DirectLeafValidator) {
+                                            RuntimeError(error, NYql::NDqProto::StatusIds::INTERNAL_ERROR);
+                                            return;
+                                        }
+                                    }
+                                    const auto embedding = PendingRows[i].GetElement(Settings.GetVectorColumnIndex());
+                                    if ((!embedding.IsString() && !embedding.IsEmbedded())
+                                            || !DirectLeafValidator->IsExpectedFormat(embedding.AsStringRef())) {
+                                        continue;
+                                    }
+                                }
                                 // Add leaf clusters directly to NextClusters
                                 NextClusters[i] = {std::make_pair(rootClusterId, (double)0.0)};
                             }
@@ -230,6 +248,10 @@ private:
                 auto & clusterIds = (IsPrefixed || ResolvedLevel > 0 ? CurClusterIds : RootClusterIds);
                 for (size_t rowNum: LevelClusters[cluster]) {
                     auto embedding = PendingRows[rowNum].GetElement(Settings.GetVectorColumnIndex());
+                    if (!embedding.IsString() && !embedding.IsEmbedded()) {
+                        // Skip invalid values, the only legitimate one here is NULL
+                        continue;
+                    }
                     clusters->FindClusters(embedding.AsStringRef(), TmpClusters, OverlapClusters, OverlapRatio);
                     for (auto& cluster: TmpClusters) {
                         NextClusters[rowNum].push_back(std::make_pair(clusterIds[cluster.first], cluster.second));
@@ -279,8 +301,11 @@ private:
     void ReadUsingActor(NTableIndex::NKMeans::TClusterId parent) {
         auto range = ParentRange(parent);
         auto arena = MakeIntrusive<NActors::TProtoArenaHolder>();
-        auto src = arena->Allocate<NKikimrTxDataShard::TKqpReadRangesSourceSettings>();
+        auto* src = arena->Allocate<NKikimrTxDataShard::TKqpReadRangesSourceSettings>();
         src->SetDatabase(Settings.GetDatabase());
+        if (Settings.HasPoolId()) {
+            src->SetPoolId(Settings.GetPoolId());
+        }
         *src->MutableTable() = Settings.GetLevelTable();
         range.Serialize(*src->MutableFullRange());
         src->SetDataFormat(NKikimrDataEvents::FORMAT_CELLVEC);
@@ -296,6 +321,9 @@ private:
         }
         if (Settings.HasLockNodeId()) {
             src->SetLockNodeId(Settings.GetLockNodeId());
+        }
+        if (Settings.HasQuerySpanId()) {
+            src->SetQuerySpanId(Settings.GetQuerySpanId());
         }
 
         // Level table key is parent+id
@@ -342,10 +370,10 @@ private:
         }
         TMaybe<TInstant> watermark;
         ui64 freeSpace = 32*1024*1024; // FIXME The value doesn't really matter, but where to take it from?
-        NKikimr::NMiniKQL::TUnboxedValueBatch rows;
         bool finished = false;
         {
             auto guard = BindAllocator();
+            NKikimr::NMiniKQL::TUnboxedValueBatch rows;
             ReadActorInput->GetAsyncInputData(rows, watermark, finished, freeSpace);
             rows.ForEachRow([&](NUdf::TUnboxedValue& value) {
                 NTableIndex::NKMeans::TClusterId parent = value.GetElement(0).Get<ui64>();
@@ -367,18 +395,24 @@ private:
                     Locks.push_back(resultInfo.GetLocks(i));
                 }
             }
-            Send(ReadActorId, new TEvents::TEvPoison);
-            ReadActorId = {};
-            ReadActorInput = nullptr;
+            DestroyReadActor();
             ReadingChildClusters = false;
             // Convert to NKikimr::NKMeans::TClusters
             if (!Failed) {
+                auto guard = BindAllocator();
                 ParseFetchedClusters();
             }
         }
-        {
-            auto guard = BindAllocator();
-            rows.clear();
+    }
+
+    void DestroyReadActor() {
+        if (ReadActorInput) {
+            // Destroy ReadActor directly, just like library/yql/dq compute actor destroys us
+            // Otherwise it may reference an already destroyed TypeEnv and crash in BindAllocator
+            // when handling TEvPoison
+            ReadActorInput->PassAway();
+            ReadActorId = {};
+            ReadActorInput = nullptr;
         }
     }
 
@@ -392,17 +426,27 @@ private:
 
     void ParseFetchedClusters() {
         TString error;
-        auto clusters = NKikimr::NKMeans::CreateClusters(Settings.GetIndexSettings(), 0, error);
+        // Routing uses only vector geometry. Preserve the full index settings
+        // separately for HNSW graph selection and construction.
+        auto distanceSettings = NKMeans::MakeDistanceSettings(Settings.GetIndexSettings());
+        auto clusters = NKikimr::NKMeans::CreateClusters(distanceSettings, 0, error);
         if (!clusters) {
             // Index settings are invalid for some reason
             RuntimeError(error, NYql::NDqProto::StatusIds::INTERNAL_ERROR);
             return;
         }
-        if (!ReadingChildClustersOf && !FetchedClusters.size()) {
-            // Index is empty
-            EmptyIndex = true;
-            ContinueResolveClusters();
-            return;
+        if (FetchedClusters.empty()) {
+            if (!ReadingChildClustersOf && !IsPrefixed
+                    && Settings.GetIndexType() == NKqpProto::TKqpPhyCnVectorResolve::INDEX_TYPE_HNSW) {
+                // Older inline HNSW indexes can lack the initial centroid. Use
+                // the same root leaf as newly created indexes for their postings.
+                FetchedClusters.emplace(NTableIndex::NKMeans::SetPostingParentFlag(1), clusters->GetEmptyRow());
+            } else if (ReadingChildClustersOf) {
+                // A subtree can be empty when its centroid received no rows during the build.
+                YDB_LOG_NOTICE("Cluster has no child clusters, skipping it",
+                    {"logPrefix", LogPrefix},
+                    {"parent", ReadingChildClustersOf});
+            }
         }
         TVector<ui64> clusterIds;
         TVector<TString> clusterRows;
@@ -410,7 +454,7 @@ private:
             clusterIds.push_back(pp.first);
             clusterRows.push_back(std::move(pp.second));
         }
-        if (!clusters->SetClusters(std::move(clusterRows))) {
+        if (!clusterRows.empty() && !clusters->SetClusters(std::move(clusterRows))) {
             // Clusters are invalid for some reason
             RuntimeError("Child clusters of "+std::to_string(ReadingChildClustersOf)+" are invalid", NYql::NDqProto::StatusIds::INTERNAL_ERROR);
             return;
@@ -429,11 +473,6 @@ private:
 
     i64 ReplyResult(NKikimr::NMiniKQL::TUnboxedValueBatch& batch, i64 freeSpace) {
         auto guard = BindAllocator();
-
-        if (EmptyIndex) {
-            PendingRows.clear();
-            return 0;
-        }
 
         i64 totalSize = 0;
 
@@ -458,8 +497,9 @@ private:
             }
             for (size_t i = 0; i < Settings.CopyColumnIndexesSize(); i++) {
                 auto colIdx = Settings.GetCopyColumnIndexes(i);
-                *rowItems++ = row.GetElement(colIdx);
-                rowSize += NMiniKQL::GetUnboxedValueSize(row.GetElement(colIdx), ColumnTypeInfos[colIdx]).AllocatedBytes;
+                auto elem = row.GetElement(colIdx);
+                rowSize += NMiniKQL::GetUnboxedValueSize(elem, ColumnTypeInfos[colIdx]).AllocatedBytes;
+                *rowItems++ = std::move(elem);
                 if (Settings.GetClusterColumnOutPos() == i+1) {
                     // We support inserting cluster ID column into any position to maintain alphabetical order of columns
                     *rowItems++ = NUdf::TUnboxedValuePod((ui64)rowClusters[rowClusters.size()-1].first);
@@ -574,8 +614,8 @@ private:
     TVector<TVector<std::pair<NTableIndex::NKMeans::TClusterId, double>>> NextClusters;
     TMap<NTableIndex::NKMeans::TClusterId, TVector<size_t>> LevelClusters;
     std::unique_ptr<NKikimr::NKMeans::IClusters> RootClusters;
+    std::unique_ptr<NKikimr::NKMeans::IClusters> DirectLeafValidator;
     TVector<NTableIndex::NKMeans::TClusterId> RootClusterIds;
-    bool EmptyIndex = false;
     std::unique_ptr<NKikimr::NKMeans::IClusters> CurClusters;
     TVector<NTableIndex::NKMeans::TClusterId> CurClusterIds;
     std::vector<std::pair<ui32, double>> TmpClusters;

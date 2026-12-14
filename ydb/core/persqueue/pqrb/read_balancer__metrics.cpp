@@ -1,18 +1,20 @@
 #include "read_balancer.h"
 #include "read_balancer__metrics.h"
 
-#include <ydb/core/base/appdata.h>
+#include <ydb/core/base/counters.h>
 #include <ydb/core/persqueue/common/percentiles.h>
+#include <ydb/core/persqueue/events/topic_sqs_action_metrics.h>
+#include <ydb/core/persqueue/public/constants.h>
+#include <ydb/core/persqueue/public/metrics/metrics.h>
 #include <ydb/core/protos/counters_pq.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
-#include <ydb/core/tablet/tablet_counters_protobuf.h>
 #include <ydb/library/actors/core/actor.h>
-#include <ydb/library/persqueue/topic_parser/topic_parser.h>
 
 namespace NKikimr::NPQ {
 
-
 namespace {
+
+constexpr TStringBuf SqsConsumerName = "ydb-sqs-consumer";
 
 struct TMetricCollector {
     TMetricCollector(TTabletLabeledCountersBase&& counters)
@@ -25,7 +27,8 @@ struct TMetricCollector {
 
     void Collect(auto begin, auto end) {
         ssize_t in_size = std::distance(begin, end);
-        AFL_ENSURE(in_size >= 0)("in_size", in_size);
+        YDB_LOG_ENSURE(in_size >= 0,
+            {"inSize", in_size});
 
         ssize_t count = std::min<ssize_t>(Counters.GetCounters().Size(), in_size);
         for (ssize_t i = 0; i < count; ++i) {
@@ -53,7 +56,8 @@ struct THistogramMetricCollector {
 
     void Collect(auto begin, auto end) {
         ssize_t in_size = std::distance(begin, end);
-        AFL_ENSURE(in_size >= 0)("in_size", in_size);
+        YDB_LOG_ENSURE(in_size >= 0,
+            {"inSize", in_size});
 
         if (size_t(in_size) != Values.size()) {
             return;
@@ -161,6 +165,7 @@ TCounters InitializeCounters(
     const auto* config = NAux::GetLabeledCounterOpts<SimpleDesc>();
 
     std::vector<::NMonitoring::TDynamicCounters::TCounterPtr> result;
+    result.reserve(config->Size);
     for (size_t i = 0; i < config->Size; ++i) {
         TString name = config->GetSVNames()[i];
         if (skipPrefix) {
@@ -226,7 +231,21 @@ const absl::flat_hash_map<ui32, TPartitionMetrics>& TTopicMetricsHandler::GetPar
 }
 
 void TTopicMetricsHandler::Initialize(const NKikimrPQ::TPQTabletConfig& tabletConfig, const TDatabaseInfo& database, const TString& topicPath, const NActors::TActorContext& ctx) {
-    if (DynamicCounters) {
+    if (tabletConfig.HasMetricsLevel() && tabletConfig.GetMetricsLevel() == METRICS_LEVEL_DISABLED) {
+        // Releasing expiring counters removes them from monitoring on the next scrape.
+        ActivePartitionCountCounter.Reset();
+        InactivePartitionCountCounter.Reset();
+        PartitionLabeledCounters = {};
+        PartitionExtendedLabeledCounters = {};
+        PartitionKeyCompactionLabeledCounters = {};
+        ConsumerCounters.clear();
+        SqsMetricsHandler_.reset();
+        DynamicCounters.Reset();
+        return;
+    }
+
+    // UpdateConfig can run before the database metadata arrives from SchemeCache.
+    if (DynamicCounters || database.DatabasePath.empty()) {
         return;
     }
 
@@ -249,12 +268,13 @@ void TTopicMetricsHandler::Initialize(const NKikimrPQ::TPQTabletConfig& tabletCo
     PartitionLabeledCounters = InitializeCounters<EPartitionLabeledCounters_descriptor>(DynamicCounters);
     PartitionExtendedLabeledCounters = InitializeCounters<EPartitionExtendedLabeledCounters_descriptor>(DynamicCounters, {}, true);
     InitializeKeyCompactionCounters(tabletConfig);
-    InitializeConsumerCounters(tabletConfig, ctx);
+    InitializeConsumerCounters(tabletConfig);
+    InitializeSqsQueueMetrics(tabletConfig, ctx);
 }
 
-void TTopicMetricsHandler::InitializeConsumerCounters(const NKikimrPQ::TPQTabletConfig& tabletConfig, const NActors::TActorContext& ctx) {
+void TTopicMetricsHandler::InitializeConsumerCounters(const NKikimrPQ::TPQTabletConfig& tabletConfig) {
     for (const auto& consumer : tabletConfig.GetConsumers()) {
-        auto metricsConsumerName = NPersQueue::ConvertOldConsumerName(consumer.GetName(), ctx);
+        auto metricsConsumerName = MetricsConsumerName(consumer);
 
         auto& counters = ConsumerCounters[consumer.GetName()];
         counters.ClientLabeledCounters = InitializeCounters<EClientLabeledCounters_descriptor>(DynamicCounters, {{"consumer", metricsConsumerName}});
@@ -298,15 +318,14 @@ void TTopicMetricsHandler::InitializeKeyCompactionCounters(const NKikimrPQ::TPQT
 }
 
 void TTopicMetricsHandler::UpdateConfig(const NKikimrPQ::TPQTabletConfig& tabletConfig, const TDatabaseInfo& database, const TString& topicPath, const NActors::TActorContext& ctx) {
-    Y_UNUSED(database);
-    Y_UNUSED(topicPath);
-
+    Initialize(tabletConfig, database, topicPath, ctx);
     if (!DynamicCounters) {
         return;
     }
 
     InitializeKeyCompactionCounters(tabletConfig);
-    InitializeConsumerCounters(tabletConfig, ctx);
+    InitializeConsumerCounters(tabletConfig);
+    InitializeSqsQueueMetrics(tabletConfig, ctx);
 
     size_t inactiveCount = std::count_if(tabletConfig.GetAllPartitions().begin(), tabletConfig.GetAllPartitions().end(), [](auto& p) {
         return p.GetStatus() == NKikimrPQ::ETopicPartitionStatus::Inactive;
@@ -331,7 +350,7 @@ void TTopicMetricsHandler::Handle(NKikimrPQ::TStatusResponse_TPartResult&& parti
 }
 
 void TTopicMetricsHandler::UpdateMetrics() {
-    if (!DynamicCounters || PartitionStatuses.empty()) {
+    if (PartitionStatuses.empty()) {
         return;
     }
 
@@ -344,6 +363,11 @@ void TTopicMetricsHandler::UpdateMetrics() {
     PartitionStatuses.erase(PartitionStatuses.begin(), PartitionStatuses.end());
 
     TopicMetrics = collector.TopicMetrics;
+
+    // Internal statistics are also used by SchemeShard when monitoring is disabled.
+    if (!DynamicCounters) {
+        return;
+    }
 
     SetCounters(PartitionLabeledCounters, collector.PartitionLabeledCounters);
     SetCounters(PartitionExtendedLabeledCounters, collector.PartitionExtendedLabeledCounters);
@@ -368,6 +392,40 @@ void TTopicMetricsHandler::UpdateMetrics() {
             consumerCounters.DeletedByDeadlinePolicyCounter->Set(consumerMetrics.DeletedByDeadlinePolicy);
             consumerCounters.DeletedByMovedToDLQCounter->Set(consumerMetrics.DeletedByMovedToDLQ);
         }
+    }
+
+    if (SqsMetricsHandler_) {
+        auto it = collector.Consumers.find(TString(SqsConsumerName));
+        if (it != collector.Consumers.end()) {
+            SqsMetricsHandler_->Update(
+                it->second.ClientLabeledCounters.Aggregator,
+                it->second.MLPConsumerLabeledCounters.Aggregator,
+                it->second.MLPMessageLockAttemptsCounter.Values,
+                it->second.MLPMessageLockingDurationCounter.Values,
+                it->second.MLPWaitingLockingDurationCounter.Values,
+                it->second.DeletedByMovedToDLQ
+            );
+        }
+    }
+}
+
+void TTopicMetricsHandler::InitializeSqsQueueMetrics(const NKikimrPQ::TPQTabletConfig& tabletConfig, const NActors::TActorContext& ctx) {
+    if (TTopicSqsMetricsHandler::IsApplicable(tabletConfig)) {
+        SqsMetricsHandler_ = std::make_unique<TTopicSqsMetricsHandler>(tabletConfig, ctx);
+    } else {
+        SqsMetricsHandler_.reset();
+    }
+}
+
+void TTopicMetricsHandler::AddSqsActionMetrics(const NKikimrPQ::TEvTopicSqsActionMetrics& metrics) {
+    if (!SqsMetricsHandler_) {
+        return;
+    }
+    if (HasTopicSqsProxyActionMetrics(metrics)) {
+        SqsMetricsHandler_->AddProxyActionMetrics(metrics);
+    }
+    if (HasTopicSqsMessageMetrics(metrics)) {
+        SqsMetricsHandler_->AddMessageMetrics(metrics);
     }
 }
 

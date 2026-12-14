@@ -6,7 +6,7 @@
 
 [Logstash](https://www.elastic.co/logstash) – инструмент сбора, фильтрации и нормализации логов. Данный продукт позволяет динамически получать, фильтровать и доставлять данные независимо от их формата и сложности. Конфигурация системы производиться с помощью плагинов различных типов - input, output и filter. Набор Logstash плагинов для работы с {{ ydb-short-name }} располагается в репозитории [ydb-logstash-plugins](https://github.com/ydb-platform/ydb-logstash-plugins):
 
-* Storage Plugin для сохранения данных в [строчной](../../concepts/datamodel/table.md#strokovye-tablicy) или [колоночной](../../concepts/datamodel/table.md#column-tables) таблице {{ ydb-short-name }};
+* Storage Plugin для сохранения данных в [строчной](../../concepts/datamodel/table.md#row-oriented-tables) или [колоночной](../../concepts/datamodel/table.md#column-oriented-tables) таблице {{ ydb-short-name }};
 * Input Topic Plugin для чтение данных из {{ ydb-short-name }} [топика](../../concepts/datamodel/topic.md);
 * Output Topic Plugin для отправки данных в {{ ydb-short-name }} [топик](../../concepts/datamodel/topic.md).
 
@@ -55,7 +55,7 @@ ydb_storage {
 
 ## Плагин {{ ydb-short-name }} Storage
 
-Данный плагин позволяет перенаправить поток данных из Logstash в таблицу {{ ydb-short-name }} для дальнейшего анализа. Для этого удобно использовать [колоночные таблицы](../../concepts/datamodel/table.md#column-tables), оптимизированные для аналитических запросов. Каждое отдельное [поле события Logstash](https://www.elastic.co/guide/en/logstash/current/event-dependent-configuration.html) будет записано в отдельный столбец таблицы. Tе поля, которые не соответствуют ни одной колонке, будут проигнорированы.
+Данный плагин позволяет перенаправить поток данных из Logstash в таблицу {{ ydb-short-name }} для дальнейшего анализа. Для этого удобно использовать [колоночные таблицы](../../concepts/datamodel/table.md#column-oriented-tables), оптимизированные для аналитических запросов. Каждое отдельное [поле события Logstash](https://www.elastic.co/guide/en/logstash/current/event-dependent-configuration.html) будет записано в отдельный столбец таблицы. Tе поля, которые не соответствуют ни одной колонке, будут проигнорированы.
 
 ### Конфигурация плагина
 
@@ -129,21 +129,21 @@ curl -H "content-type: application/json" -XPUT 'http://127.0.0.1:9876/http/ping'
 
 #### Проверка наличия записанных сообщений в {{ ydb-short-name }}
 
-Теперь можно убедиться что все отправленные сообщения записаны в таблице. Выполним запрос (не забывая что чтение из колоночной таблицы возможно только в [режиме ScanQuery](../../reference/ydb-cli/commands/scan-query.md)):
+Теперь можно убедиться, что все отправленные сообщения записаны в таблице. Выполним запрос через [{{ ydb-cli }} sql](../../reference/ydb-cli/sql.md) (команда `{{ ydb-cli }} table query execute -t scan` устарела):
 
-```yql
-SELECT * FROM `logstash_demo`;
+```bash
+{{ ydb-cli }} sql -s 'SELECT * FROM `logstash_demo`;'
 ```
 
 и получим список записанных событий:
 
 ```text
 ┌───────┬────────────────┬───────────────────────────────┬─────────────┬────────────────────────────────────────┐
-│ level │ message        │ ts                            │  user       │ uuid                                   │
+│ level │ message │ ts │ user │ uuid │
 ├───────┼────────────────┼───────────────────────────────┼─────────────┼────────────────────────────────────────┤
-│ -3    │ "error"        │ "2024-05-22T13:16:06.491000Z" │  null       │ "74cd4048-0b61-4fb9-9385-308714e21881" │
-│  1    │ null           │ "2024-05-22T13:15:56.591000Z" │ "test1"     │ "1df27d0a-9aa0-42c7-9ea2-ab69bc1f5d87" │
-│  4    │ "demo message" │ "2024-05-22T13:15:38.760000Z" │ "demo_user" │ "b7468cb1-e1e3-46fa-965d-83e604e80a31" │
+│ -3 │ "error" │ "2024-05-22T13:16:06.491000Z" │ null │ "74cd4048-0b61-4fb9-9385-308714e21881" │
+│ 1 │ null │ "2024-05-22T13:15:56.591000Z" │ "test1" │ "1df27d0a-9aa0-42c7-9ea2-ab69bc1f5d87" │
+│ 4 │ "demo message" │ "2024-05-22T13:15:38.760000Z" │ "demo_user" │ "b7468cb1-e1e3-46fa-965d-83e604e80a31" │
 └───────┴────────────────┴───────────────────────────────┴─────────────┴────────────────────────────────────────┘
 ```
 

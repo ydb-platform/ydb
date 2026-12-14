@@ -14,12 +14,13 @@
 #include <util/generic/map.h>
 #include <util/stream/str.h>
 
-namespace NYql {
-namespace NCommon {
+#include <utility>
+
+namespace NYql::NCommon {
 
 template <template <typename> class TSaver>
 class TExprTypeSaver: public TSaver<TExprTypeSaver<TSaver>> {
-    typedef TSaver<TExprTypeSaver<TSaver>> TBase;
+    using TBase = TSaver<TExprTypeSaver<TSaver>>;
 
     struct TStructAdaptor {
         const TStructExprType* Type;
@@ -137,7 +138,7 @@ class TExprTypeSaver: public TSaver<TExprTypeSaver<TSaver>> {
 
     void SaveErrorType(const TErrorExprType& errorType) {
         TBase::SaveTypeHeader("ErrorType");
-        auto err = errorType.GetError();
+        const auto& err = errorType.GetError();
         TBase::Writer_.OnListItem();
         TBase::Writer_.OnInt64Scalar(err.Position.Row);
         TBase::Writer_.OnListItem();
@@ -151,7 +152,7 @@ class TExprTypeSaver: public TSaver<TExprTypeSaver<TSaver>> {
 
 public:
     TExprTypeSaver(typename TBase::TConsumer& consumer, bool extendedForm)
-        : TBase(consumer, extendedForm)
+        : TBase(consumer, extendedForm, NPg::MakePgCategoryProvider())
     {
     }
 
@@ -257,12 +258,12 @@ public:
 
 void SaveStructTypeToYson(NYson::TYsonConsumerBase& writer, const TStructExprType* type, const TMaybe<TColumnOrder>& columns, const TStructMemberMapper& mapper, bool extendedForm) {
     TExprTypeSaver<TYqlTypeYsonSaverImpl> saver(writer, extendedForm);
-    saver.SaveStructType(type, columns, mapper, true);
+    saver.SaveStructType(type, columns, mapper, /*physical=*/true);
 }
 
 void SaveStructTypeToYsonWithLogicalNames(NYson::TYsonConsumerBase& writer, const TStructExprType* type, const TMaybe<TColumnOrder>& columns, const TStructMemberMapper& mapper, bool extendedForm) {
     TExprTypeSaver<TYqlTypeYsonSaverImpl> saver(writer, extendedForm);
-    saver.SaveStructType(type, columns, mapper, false);
+    saver.SaveStructType(type, columns, mapper, /*physical=*/false);
 }
 
 void WriteTypeToYson(NYson::TYsonConsumerBase& writer, const TTypeAnnotationNode* type, bool extendedForm) {
@@ -285,14 +286,14 @@ TString WriteTypeToYson(const TTypeAnnotationNode* type, NYson::EYsonFormat form
 }
 
 struct TExprTypeLoader {
-    typedef const TTypeAnnotationNode* TType;
+    using TType = const TTypeAnnotationNode*;
 
     TExprContext& Ctx;
     TPosition Pos;
 
-    explicit TExprTypeLoader(TExprContext& ctx, const TPosition& pos = TPosition())
+    explicit TExprTypeLoader(TExprContext& ctx, TPosition pos = TPosition())
         : Ctx(ctx)
-        , Pos(pos)
+        , Pos(std::move(pos))
     {
     }
     TMaybe<TType> LoadVoidType(ui32 /*level*/) {
@@ -434,7 +435,7 @@ const TTypeAnnotationNode* ParseTypeFromYson(const NYT::TNode& node, TExprContex
 }
 
 struct TOrderAwareExprTypeLoader: public TExprTypeLoader {
-    typedef const TTypeAnnotationNode* TType;
+    using TType = const TTypeAnnotationNode*;
     TColumnOrder& TopLevelColumns;
 
     TOrderAwareExprTypeLoader(TExprContext& ctx, const TPosition& pos, TColumnOrder& topLevelColumns)
@@ -464,18 +465,17 @@ void WriteResOrPullType(NYson::TYsonConsumerBase& writer, const TTypeAnnotationN
     if (columns.Size() == 0 ||
         type->GetKind() != ETypeAnnotationKind::List ||
         type->Cast<TListExprType>()->GetItemType()->GetKind() != ETypeAnnotationKind::Struct) {
-        WriteTypeToYson(writer, type, true);
+        WriteTypeToYson(writer, type, /*extendedForm=*/true);
     } else {
         writer.OnBeginList();
         writer.OnListItem();
         writer.OnStringScalar("ListType");
         writer.OnListItem();
 
-        SaveStructTypeToYsonWithLogicalNames(writer, type->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>(), columns, {}, true);
+        SaveStructTypeToYsonWithLogicalNames(writer, type->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>(), columns, {}, /*extendedForm=*/true);
 
         writer.OnEndList();
     }
 }
 
-} // namespace NCommon
-} // namespace NYql
+} // namespace NYql::NCommon

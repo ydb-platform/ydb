@@ -6,6 +6,8 @@
 
 #include <openssl/sha.h>
 
+#include <utility>
+
 namespace NYql::NCommon {
 
 namespace {
@@ -15,43 +17,45 @@ const TString UdfResolver_LoadMetadataImports = "UdfResolver_LoadMetadataImports
 const TString UdfResolver_LoadMetadata = "UdfResolver_LoadMetadata";
 const TString UdfResolver_ContainsModule = "UdfResolver_ContainsModule";
 
+// TODO(vitya-smirnov): Copy-pasted from core/qplayer/url_lister/qplayer_url_lister_manager.
 TString MakeHash(const TString& str) {
     SHA256_CTX sha;
     SHA256_Init(&sha);
     SHA256_Update(&sha, str.data(), str.size());
-    unsigned char hash[SHA256_DIGEST_LENGTH];
-    SHA256_Final(hash, &sha);
-    return TString((const char*)hash, sizeof(hash));
+    std::array<unsigned char, SHA256_DIGEST_LENGTH> hash;
+    SHA256_Final(hash.data(), &sha);
+    return TString((const char*)hash.data(), sizeof(hash));
 }
 
 class TResolver: public IUdfResolver {
 public:
     TResolver(IUdfResolver::TPtr inner, const TQContext& qContext)
-        : Inner_(inner)
+        : Inner_(std::move(inner))
         , QContext_(qContext)
     {
     }
 
     TMaybe<TFilePathWithMd5> GetSystemModulePath(const TStringBuf& moduleName) const final {
         if (QContext_.CanRead()) {
-            auto res = QContext_.GetReader()->Get({UdfResolver_GetSystemModulePath, TString(moduleName)}).GetValueSync();
+            auto res = QContext_.GetReader()->Get({.Component = UdfResolver_GetSystemModulePath, .Label = TString(moduleName)}).GetValueSync();
             return MakeMaybe<TFilePathWithMd5>(res ? res->Value : "", "");
         }
 
         auto res = Inner_->GetSystemModulePath(moduleName);
         if (res && QContext_.CanWrite()) {
-            QContext_.GetWriter()->Put({UdfResolver_GetSystemModulePath, TString(moduleName)}, res->Path).GetValueSync();
+            QContext_.GetWriter()->Put({.Component = UdfResolver_GetSystemModulePath, .Label = TString(moduleName)}, res->Path).GetValueSync();
         }
 
         return res;
     }
 
     bool LoadMetadata(const TVector<TImport*>& imports,
-                      const TVector<TFunction*>& functions, TExprContext& ctx, NUdf::ELogLevel logLevel, THoldingFileStorage& storage) const final {
+                      const TVector<TFunction*>& functions, TExprContext& ctx, NUdf::ELogLevel logLevel,
+                      THoldingFileStorage& storage, const NUdf::ISecureParamsProvider* secureParamsProvider) const final {
         if (QContext_.CanRead()) {
             for (auto& import : imports) {
                 auto key = MakeKey(import);
-                auto res = QContext_.GetReader()->Get({UdfResolver_LoadMetadataImports, key}).GetValueSync();
+                auto res = QContext_.GetReader()->Get({.Component = UdfResolver_LoadMetadataImports, .Label = key}).GetValueSync();
                 if (!res) {
                     // for compatibility
                     continue;
@@ -62,7 +66,7 @@ public:
 
             for (auto& f : functions) {
                 auto key = MakeKey(f);
-                auto res = QContext_.GetReader()->Get({UdfResolver_LoadMetadata, key}).GetValueSync();
+                auto res = QContext_.GetReader()->Get({.Component = UdfResolver_LoadMetadata, .Label = key}).GetValueSync();
                 if (!res) {
                     ythrow yexception() << "Missing replay data";
                 }
@@ -73,19 +77,19 @@ public:
             return true;
         }
 
-        auto res = Inner_->LoadMetadata(imports, functions, ctx, logLevel, storage);
+        auto res = Inner_->LoadMetadata(imports, functions, ctx, logLevel, storage, secureParamsProvider);
         if (res && QContext_.CanWrite()) {
             for (const auto& import : imports) {
                 auto key = MakeKey(import);
                 auto value = SaveValue(import);
-                QContext_.GetWriter()->Put({UdfResolver_LoadMetadataImports, key}, value).GetValueSync();
+                QContext_.GetWriter()->Put({.Component = UdfResolver_LoadMetadataImports, .Label = key}, value).GetValueSync();
             }
 
             // calculate hash for each function and store it
             for (const auto& f : functions) {
                 auto key = MakeKey(f);
                 auto value = SaveValue(f);
-                QContext_.GetWriter()->Put({UdfResolver_LoadMetadata, key}, value).GetValueSync();
+                QContext_.GetWriter()->Put({.Component = UdfResolver_LoadMetadata, .Label = key}, value).GetValueSync();
             }
         }
 
@@ -102,7 +106,7 @@ public:
 
     bool ContainsModule(const TStringBuf& moduleName) const final {
         if (QContext_.CanRead()) {
-            auto res = QContext_.GetReader()->Get({UdfResolver_ContainsModule, TString(moduleName)}).GetValueSync();
+            auto res = QContext_.GetReader()->Get({.Component = UdfResolver_ContainsModule, .Label = TString(moduleName)}).GetValueSync();
             if (!res) {
                 ythrow yexception() << "Missing replay data";
             }
@@ -112,7 +116,7 @@ public:
 
         auto ret = Inner_->ContainsModule(moduleName);
         if (QContext_.CanWrite()) {
-            QContext_.GetWriter()->Put({UdfResolver_ContainsModule, TString(moduleName)}, ret ? "1" : "0").GetValueSync();
+            QContext_.GetWriter()->Put({.Component = UdfResolver_ContainsModule, .Label = TString(moduleName)}, ret ? "1" : "0").GetValueSync();
         }
 
         return ret;
@@ -125,7 +129,7 @@ private:
             ("FileAlias", NYT::TNode(import->FileAlias))
             ("PosColumn", NYT::TNode(import->Pos.Column))
             ("PosRow", NYT::TNode(import->Pos.Row))
-            ("PosFile", NYT::TNode(import->Pos.File));
+            ("PosFile", NYT::TNode(TStringBuf(import->Pos.File)));
         // clang-format on
 
         return MakeHash(NYT::NodeToCanonicalYsonString(node, NYT::NYson::EYsonFormat::Binary));
@@ -231,7 +235,6 @@ private:
         }
     }
 
-private:
     const IUdfResolver::TPtr Inner_;
     const TQContext QContext_;
 };

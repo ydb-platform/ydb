@@ -1,5 +1,7 @@
 #include "ut/util.h"
 
+#include <yql/essentials/core/langver/feature.gen.h>
+
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <yql/essentials/parser/pg_wrapper/interface/parser.h>
@@ -7,6 +9,222 @@
 #include <util/system/tempfile.h>
 
 using namespace NSQLTranslation;
+
+Y_UNIT_TEST_SUITE(PgProjectSettings) {
+Y_UNIT_TEST(AcceptsNormalizedSettingNames) {
+    const auto translator = NSQLTranslationPG::MakeTranslator();
+    for (const TString& name : {"TablePathPrefix", "TABLE_PATH_PREFIX", "Dq_Engine", "CostBasedOptimizer", "Warning"}) {
+        UNIT_ASSERT_C(translator->AcceptsProjectSetting({.Name = name}), name);
+    }
+    for (const TString& name : {"", "Unknown", "Table__PathPrefix", "_TablePathPrefix", "yt.TablePathPrefix", "search_path", "SearchPath", "UseBlocks", "EmitAggApply", "UnorderedResult", "BlockEngine", "ApplicationName"}) {
+        UNIT_ASSERT_C(!translator->AcceptsProjectSetting({.Name = name}), name);
+    }
+}
+
+Y_UNIT_TEST(UnknownAndDisallowedProjectSettingsAreIgnored) {
+    for (bool strict : {false, true}) {
+        for (const TString& name : {"Unknown", "search_path", "USE_BLOCKS", "EmitAggApply", "UnorderedResult", "BlockEngine", "ApplicationName"}) {
+            for (const TVector<TString>& values : {TVector<TString>{}, TVector<TString>{"invalid"}, TVector<TString>{"one", "two"}}) {
+                TTranslationSettings settings;
+                settings.StrictConfigValidation = strict;
+                settings.GUCSettings = std::make_shared<TGUCSettings>();
+                const auto searchPath = settings.GUCSettings->Get("search_path");
+                const auto expected = NSQLTranslationPG::PGToYql("SELECT 1", settings);
+                settings.ProjectSettings.AddPragma(name, values);
+                const auto result = NSQLTranslationPG::PGToYql("SELECT 1", settings);
+                UNIT_ASSERT_C(expected.IsOk(), expected.Issues.ToString());
+                UNIT_ASSERT_C(result.IsOk(), result.Issues.ToString());
+                UNIT_ASSERT_C(result.Issues.Empty(), result.Issues.ToString());
+                UNIT_ASSERT_VALUES_EQUAL(result.Root->ToString(), expected.Root->ToString());
+                UNIT_ASSERT(settings.GUCSettings->Get("search_path") == searchPath);
+            }
+        }
+    }
+}
+
+Y_UNIT_TEST(NormalizedProjectSettingsAreApplied) {
+    for (bool strict : {false, true}) {
+        for (const TString& name : {"TablePathPrefix", "TABLE_PATH_PREFIX", "Table_Path_Prefix"}) {
+            TTranslationSettings settings;
+            settings.StrictConfigValidation = strict;
+            settings.ClusterMapping["plato"] = "yt";
+            settings.ProjectSettings.AddPragma(name, "project/");
+            const auto result = NSQLTranslationPG::PGToYql("SELECT * FROM plato.input", settings);
+            UNIT_ASSERT_C(result.IsOk(), result.Issues.ToString());
+            UNIT_ASSERT_STRING_CONTAINS(result.Root->ToString(), "project/input");
+        }
+    }
+}
+
+Y_UNIT_TEST(NormalizedSearchPathUsesCanonicalGucName) {
+    for (const TString& name : {"search_path", "SEARCH_PATH", "SearchPath"}) {
+        TTranslationSettings settings;
+        settings.StrictConfigValidation = true;
+        settings.GUCSettings = std::make_shared<TGUCSettings>();
+        const auto result = NSQLTranslationPG::PGToYql("SET " + name + "='pg_catalog'; SELECT 1", settings);
+        UNIT_ASSERT_C(result.IsOk(), result.Issues.ToString());
+        const auto searchPath = settings.GUCSettings->Get("search_path");
+        UNIT_ASSERT(searchPath.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(*searchPath, "pg_catalog");
+    }
+}
+
+Y_UNIT_TEST(CostBasedOptimizerSurvivesStatementBoundaries) {
+    for (bool queryOverride : {false, true}) {
+        TTranslationSettings settings;
+        settings.ProjectSettings.AddPragma("CostBasedOptimizer", "pg");
+        const TString query = queryOverride ? "SET CostBasedOptimizer='native'; SELECT 1; SELECT 2" : "SELECT 1; SELECT 2";
+        const auto results = NSQLTranslationPG::PGToYqlStatements(query, settings);
+        UNIT_ASSERT_VALUES_EQUAL(results.size(), queryOverride ? 3 : 2);
+        for (const auto& result : results) {
+            UNIT_ASSERT_C(result.IsOk(), result.Issues.ToString());
+            UNIT_ASSERT_STRING_CONTAINS(result.Root->ToString(), queryOverride ? "'CostBasedOptimizer 'native" : "'CostBasedOptimizer 'pg");
+        }
+    }
+}
+
+Y_UNIT_TEST(ApplicationNameSurvivesStatementBoundaries) {
+    const TString select = "SELECT 1 = ANY (ARRAY(WITH RECURSIVE t(x) AS (SELECT 1) SELECT x FROM t));";
+    for (bool queryOverride : {false, true}) {
+        TTranslationSettings settings;
+        settings.ProjectSettings.AddPragma("ApplicationName", queryOverride ? "other" : "pgAdmin");
+        const auto results = NSQLTranslationPG::PGToYqlStatements(
+            TString("SET ApplicationName='pgAdmin';") + select + select, settings);
+        UNIT_ASSERT_VALUES_EQUAL(results.size(), 3);
+        for (size_t index = 1; index < results.size(); ++index) {
+            const auto& result = results[index];
+            UNIT_ASSERT_C(result.IsOk(), result.Issues.ToString());
+            UNIT_ASSERT_STRING_CONTAINS(result.Issues.ToString(), "AEXPR_OP_ANY forced to false");
+        }
+    }
+}
+
+Y_UNIT_TEST(ExecutionFlagsSurviveStatementBoundaries) {
+    for (const TString& name : {"UseBlocks", "EmitAggApply"}) {
+        for (bool enabled : {false, true}) {
+            TTranslationSettings settings;
+            settings.ProjectSettings.AddPragma(name, enabled ? "true" : "false");
+            const auto results = NSQLTranslationPG::PGToYqlStatements(
+                "SET " + name + "='" + (enabled ? "true" : "false") + "'; SELECT 1; SELECT 2; SET " + name + "='" + (enabled ? "false" : "true") + "'; SELECT 3; SELECT 4", settings);
+            UNIT_ASSERT_VALUES_EQUAL(results.size(), 6);
+            for (size_t index = 0; index < results.size(); ++index) {
+                const auto& result = results[index];
+                UNIT_ASSERT_C(result.IsOk(), result.Issues.ToString());
+                const TString flag = name == "UseBlocks" ? "UseBlocks" : "PgEmitAggApply";
+                const TString expected = TString(index < 3 ? (enabled ? "" : "Disable") : (enabled ? "Disable" : "")) + flag;
+                UNIT_ASSERT_STRING_CONTAINS(result.Root->ToString(), "'" + expected);
+            }
+        }
+    }
+}
+
+Y_UNIT_TEST(AcceptanceOnlyChecksNames) {
+    const auto translator = NSQLTranslationPG::MakeTranslator();
+    for (const TVector<TString>& values : {TVector<TString>{}, TVector<TString>{"invalid"}, TVector<TString>{"one", "two"}}) {
+        UNIT_ASSERT(!translator->AcceptsProjectSetting({.Name = "ApplicationName", .Value = values}));
+        UNIT_ASSERT(translator->AcceptsProjectSetting({.Name = "DqEngine", .Value = values}));
+        UNIT_ASSERT(!translator->AcceptsProjectSetting({.Name = "Unknown", .Value = values}));
+    }
+}
+
+Y_UNIT_TEST(QueryOverridesSurviveStatementBoundaries) {
+    TTranslationSettings settings;
+    settings.ClusterMapping["plato"] = "yt";
+    settings.ProjectSettings.AddPragma("TablePathPrefix", "project/");
+    settings.ProjectSettings.AddPragma("DqEngine", "force");
+    const auto results = NSQLTranslationPG::PGToYqlStatements(
+        "SET TablePathPrefix='query/'; SET DqEngine='disable'; SELECT * FROM plato.input", settings);
+    UNIT_ASSERT_VALUES_EQUAL(results.size(), 3);
+    for (const auto& result : results) {
+        UNIT_ASSERT_C(result.IsOk(), result.Issues.ToString());
+    }
+    UNIT_ASSERT_STRING_CONTAINS(results.back().Root->ToString(), "query/input");
+    UNIT_ASSERT(!results.back().Root->ToString().Contains("'DqEngine 'force"));
+}
+
+Y_UNIT_TEST(UnknownProjectSettingsDoNotDuplicateStatements) {
+    TTranslationSettings settings;
+    settings.PgParser = true;
+    settings.ProjectSettings.AddPragma("DqEngine", "force");
+    TTranslators translators(nullptr, nullptr, NSQLTranslationPG::MakeTranslator());
+    const auto expected = SqlToYql(translators, "SELECT 1", settings);
+    settings.ProjectSettings.AddPragma("Unknown", "value");
+    const auto result = SqlToYql(translators, "SELECT 1", settings);
+    UNIT_ASSERT_C(expected.IsOk(), expected.Issues.ToString());
+    UNIT_ASSERT_C(result.IsOk(), result.Issues.ToString());
+    UNIT_ASSERT_VALUES_EQUAL(result.Root->ToString(), expected.Root->ToString());
+}
+
+Y_UNIT_TEST(OnlyUnknownProjectSettingsInNonStrictMode) {
+    for (const auto& query : {"", "SELECT 1", "SELECT 1; SELECT 2"}) {
+        TTranslationSettings settings;
+        settings.PgParser = true;
+        settings.StrictConfigValidation = false;
+        TTranslators translators(nullptr, nullptr, NSQLTranslationPG::MakeTranslator());
+        const auto expected = SqlToYql(translators, query, settings);
+        UNIT_ASSERT_C(expected.IsOk(), expected.Issues.ToString());
+        settings.ProjectSettings.AddPragma("UnknownFirst", TVector<TString>{});
+        settings.ProjectSettings.AddPragma("UnknownSecond", TVector<TString>{""});
+        settings.ProjectSettings.AddPragma("UnknownThird", TVector<TString>{"one", "two"});
+        const auto result = SqlToYql(translators, query, settings);
+        UNIT_ASSERT_C(result.IsOk(), result.Issues.ToString());
+        UNIT_ASSERT(result.Issues.Empty());
+        UNIT_ASSERT_VALUES_EQUAL(result.Root->ToString(), expected.Root->ToString());
+    }
+}
+
+Y_UNIT_TEST(ProjectPragmaAndQueryOverride) {
+    TTranslationSettings settings;
+    settings.PgParser = true;
+    settings.ProjectSettings.AddPragma("Unknown", TVector<TString>{});
+    settings.ProjectSettings.AddPragma("TablePathPrefix", "project/");
+    settings.ClusterMapping["plato"] = "yt";
+    TTranslators translators(nullptr, nullptr, NSQLTranslationPG::MakeTranslator());
+    const auto project = SqlToYql(translators, "SELECT * FROM plato.input", settings);
+    UNIT_ASSERT_C(project.IsOk(), project.Issues.ToString());
+    UNIT_ASSERT_STRING_CONTAINS(project.Root->ToString(), "project/input");
+    const auto query = SqlToYql(translators, "SET TablePathPrefix='query/'; SELECT * FROM plato.input", settings);
+    UNIT_ASSERT_C(query.IsOk(), query.Issues.ToString());
+    UNIT_ASSERT_STRING_CONTAINS(query.Root->ToString(), "query/input");
+}
+
+Y_UNIT_TEST(UnknownProjectSettingsAreSkippedInStrictMode) {
+    TTranslationSettings settings;
+    settings.PgParser = true;
+    settings.ProjectSettings.AddPragma("Unknown", "value");
+    TTranslators translators(nullptr, nullptr, NSQLTranslationPG::MakeTranslator());
+    UNIT_ASSERT(SqlToYql(translators, "SELECT 1", settings).IsOk());
+    settings.StrictConfigValidation = true;
+    const auto result = SqlToYql(translators, "SELECT 1", settings);
+    UNIT_ASSERT_C(result.IsOk(), result.Issues.ToString());
+    UNIT_ASSERT(result.Issues.Empty());
+}
+
+Y_UNIT_TEST(AllSupportedProjectSettingsValidateValues) {
+    TTranslationSettings settings;
+    settings.PgParser = true;
+    settings.StrictConfigValidation = true;
+    settings.ProjectSettings.AddPragma("Unknown", TVector<TString>{"one", "two"});
+    settings.ProjectSettings.AddPragma("TablePathPrefix", TVector<TString>{});
+    settings.ProjectSettings.AddPragma("DqEngine", "invalid");
+    TTranslators translators(nullptr, nullptr, NSQLTranslationPG::MakeTranslator());
+    const auto result = SqlToYql(translators, "SELECT 1", settings);
+    UNIT_ASSERT(!result.IsOk());
+    UNIT_ASSERT(!result.Issues.ToString().Contains("Unknown"));
+    UNIT_ASSERT_STRING_CONTAINS(result.Issues.ToString(), "expected 1 arg");
+    UNIT_ASSERT_STRING_CONTAINS(result.Issues.ToString(), "DqEngine");
+}
+
+Y_UNIT_TEST(NonStrictModeStillValidatesKnownProjectSettings) {
+    TTranslationSettings settings;
+    settings.PgParser = true;
+    settings.ProjectSettings.AddPragma("TablePathPrefix", TVector<TString>{});
+    TTranslators translators(nullptr, nullptr, NSQLTranslationPG::MakeTranslator());
+    const auto result = SqlToYql(translators, "SELECT 1", settings);
+    UNIT_ASSERT(!result.IsOk());
+    UNIT_ASSERT_STRING_CONTAINS(result.Issues.ToString(), "expected 1 arg");
+}
+} // Y_UNIT_TEST_SUITE(PgProjectSettings)
 
 Y_UNIT_TEST_SUITE(PgSqlParsingOnly) {
 Y_UNIT_TEST(Locking) {
@@ -421,7 +639,7 @@ Y_UNIT_TEST(ParamRef_IntAndPoint) {
         10,
         {},
         EDebugOutput::None,
-        false,
+        /*ansiLexer=*/false,
         settings);
     TMap<TString, TString> expectedParamToType{
         {"$p1", "'int4"},
@@ -442,7 +660,7 @@ Y_UNIT_TEST(ParamRef_IntUnknownInt) {
         10,
         {},
         EDebugOutput::None,
-        false,
+        /*ansiLexer=*/false,
         settings);
     TMap<TString, TString> expectedParamToType{
         {"$p1", "'int4"},
@@ -583,7 +801,7 @@ Y_UNIT_TEST(SetConfig_SearchPath) {
         10,
         {},
         EDebugOutput::ToCerr,
-        false,
+        /*ansiLexer=*/false,
         settings);
     UNIT_ASSERT_C(res.IsOk(), res.Issues.ToString());
     UNIT_ASSERT(res.Root);
@@ -599,7 +817,7 @@ from pg_type)",
         10,
         {},
         EDebugOutput::None,
-        false,
+        /*ansiLexer=*/false,
         settings);
     UNIT_ASSERT(res.IsOk());
     UNIT_ASSERT(res.Root);
@@ -615,7 +833,7 @@ from pg_catalog.pg_type)",
         10,
         {},
         EDebugOutput::None,
-        false,
+        /*ansiLexer=*/false,
         settings);
     UNIT_ASSERT(res.IsOk());
     UNIT_ASSERT(res.Root);
@@ -626,7 +844,7 @@ from pg_catalog.pg_type)",
         10,
         {},
         EDebugOutput::None,
-        false,
+        /*ansiLexer=*/false,
         settings);
     UNIT_ASSERT(res.IsOk());
     UNIT_ASSERT(res.Root);
@@ -637,7 +855,7 @@ from pg_catalog.pg_type)",
         10,
         {},
         EDebugOutput::None,
-        false,
+        /*ansiLexer=*/false,
         settings);
     UNIT_ASSERT(res.IsOk());
     UNIT_ASSERT(res.Root);
@@ -650,7 +868,7 @@ using namespace NYql;
 Y_UNIT_TEST(Empty) {
     NPg::ClearExtensions();
     UNIT_ASSERT_VALUES_EQUAL(NPg::ExportExtensions(), "");
-    NPg::ImportExtensions("", true, nullptr);
+    NPg::ImportExtensions("", /*typesOnly=*/true, /*loader=*/nullptr);
 }
 
 Y_UNIT_TEST(ProcsAndType) {
@@ -684,7 +902,7 @@ Y_UNIT_TEST(ProcsAndType) {
     desc.Name = "MyExt";
     desc.InstallName = "$libdir/MyExt";
     desc.SqlPaths.push_back(h.Name());
-    NPg::RegisterExtensions({desc}, true, *NSQLTranslationPG::CreateExtensionSqlParser(), nullptr);
+    NPg::RegisterExtensions({desc}, /*typesOnly=*/true, *NSQLTranslationPG::CreateExtensionSqlParser(), /*loader=*/nullptr);
     auto validate = [&]() {
         const auto& type = NPg::LookupType("mytype");
         UNIT_ASSERT_VALUES_EQUAL(type.Category, 'U');
@@ -707,7 +925,7 @@ Y_UNIT_TEST(ProcsAndType) {
     validate();
     auto exported = NPg::ExportExtensions();
     NPg::ClearExtensions();
-    NPg::ImportExtensions(exported, true, nullptr);
+    NPg::ImportExtensions(exported, /*typesOnly=*/true, /*loader=*/nullptr);
     validate();
 }
 
@@ -730,13 +948,13 @@ Y_UNIT_TEST(InsertValues) {
     desc.Name = "MyExt";
     desc.InstallName = "$libdir/MyExt";
     desc.SqlPaths.push_back(h.Name());
-    NPg::RegisterExtensions({desc}, true, *NSQLTranslationPG::CreateExtensionSqlParser(), nullptr);
+    NPg::RegisterExtensions({desc}, /*typesOnly=*/true, *NSQLTranslationPG::CreateExtensionSqlParser(), /*loader=*/nullptr);
     auto validate = [&]() {
-        const auto& table = NPg::LookupStaticTable({"pg_catalog", "mytable"});
+        const auto& table = NPg::LookupStaticTable({.Schema = "pg_catalog", .Name = "mytable"});
         UNIT_ASSERT(table.Kind == NPg::ERelKind::Relation);
-        size_t remap[2];
+        size_t remap[2]; // NOLINT(modernize-avoid-c-arrays)
         size_t rowStep;
-        const auto& data = *NPg::ReadTable({"pg_catalog", "mytable"}, {"foo", "bar"}, remap, rowStep);
+        const auto& data = *NPg::ReadTable({.Schema = "pg_catalog", .Name = "mytable"}, {"foo", "bar"}, remap, rowStep);
         UNIT_ASSERT_VALUES_EQUAL(rowStep, 3);
         UNIT_ASSERT_VALUES_EQUAL(data.size(), 2 * rowStep);
         UNIT_ASSERT_VALUES_EQUAL(data[rowStep * 0 + remap[0]], "1");
@@ -748,7 +966,7 @@ Y_UNIT_TEST(InsertValues) {
     validate();
     auto exported = NPg::ExportExtensions();
     NPg::ClearExtensions();
-    NPg::ImportExtensions(exported, true, nullptr);
+    NPg::ImportExtensions(exported, /*typesOnly=*/true, /*loader=*/nullptr);
     validate();
 }
 
@@ -783,7 +1001,7 @@ Y_UNIT_TEST(Casts) {
     desc.Name = "MyExt";
     desc.InstallName = "$libdir/MyExt";
     desc.SqlPaths.push_back(h.Name());
-    NPg::RegisterExtensions({desc}, true, *NSQLTranslationPG::CreateExtensionSqlParser(), nullptr);
+    NPg::RegisterExtensions({desc}, /*typesOnly=*/true, *NSQLTranslationPG::CreateExtensionSqlParser(), /*loader=*/nullptr);
     auto validate = [&]() {
         auto sourceId = NPg::LookupType("foo").TypeId;
         auto targetId = NPg::LookupType("bar").TypeId;
@@ -799,7 +1017,7 @@ Y_UNIT_TEST(Casts) {
     validate();
     auto exported = NPg::ExportExtensions();
     NPg::ClearExtensions();
-    NPg::ImportExtensions(exported, true, nullptr);
+    NPg::ImportExtensions(exported, /*typesOnly=*/true, /*loader=*/nullptr);
     validate();
 }
 
@@ -862,7 +1080,7 @@ Y_UNIT_TEST(Operators) {
     desc.Name = "MyExt";
     desc.InstallName = "$libdir/MyExt";
     desc.SqlPaths.push_back(h.Name());
-    NPg::RegisterExtensions({desc}, true, *NSQLTranslationPG::CreateExtensionSqlParser(), nullptr);
+    NPg::RegisterExtensions({desc}, /*typesOnly=*/true, *NSQLTranslationPG::CreateExtensionSqlParser(), /*loader=*/nullptr);
     auto validate = [&]() {
         auto typeId = NPg::LookupType("foo").TypeId;
         TVector<ui32> args{typeId, typeId};
@@ -908,7 +1126,7 @@ Y_UNIT_TEST(Operators) {
     validate();
     auto exported = NPg::ExportExtensions();
     NPg::ClearExtensions();
-    NPg::ImportExtensions(exported, true, nullptr);
+    NPg::ImportExtensions(exported, /*typesOnly=*/true, /*loader=*/nullptr);
     validate();
 }
 
@@ -965,7 +1183,7 @@ Y_UNIT_TEST(Aggregates) {
     desc.Name = "MyExt";
     desc.InstallName = "$libdir/MyExt";
     desc.SqlPaths.push_back(h.Name());
-    NPg::RegisterExtensions({desc}, true, *NSQLTranslationPG::CreateExtensionSqlParser(), nullptr);
+    NPg::RegisterExtensions({desc}, /*typesOnly=*/true, *NSQLTranslationPG::CreateExtensionSqlParser(), /*loader=*/nullptr);
     auto validate = [&]() {
         auto typeId = NPg::LookupType("foo").TypeId;
         auto internalTypeId = NPg::LookupType("internal").TypeId;
@@ -984,7 +1202,7 @@ Y_UNIT_TEST(Aggregates) {
     validate();
     auto exported = NPg::ExportExtensions();
     NPg::ClearExtensions();
-    NPg::ImportExtensions(exported, true, nullptr);
+    NPg::ImportExtensions(exported, /*typesOnly=*/true, /*loader=*/nullptr);
     validate();
 }
 
@@ -1080,7 +1298,7 @@ Y_UNIT_TEST(OpClasses) {
     desc.Name = "MyExt";
     desc.InstallName = "$libdir/MyExt";
     desc.SqlPaths.push_back(h.Name());
-    NPg::RegisterExtensions({desc}, true, *NSQLTranslationPG::CreateExtensionSqlParser(), nullptr);
+    NPg::RegisterExtensions({desc}, /*typesOnly=*/true, *NSQLTranslationPG::CreateExtensionSqlParser(), /*loader=*/nullptr);
     auto validate = [&]() {
         const auto& typeDesc = NPg::LookupType("foo");
         auto typeId = typeDesc.TypeId;
@@ -1108,7 +1326,234 @@ Y_UNIT_TEST(OpClasses) {
     validate();
     auto exported = NPg::ExportExtensions();
     NPg::ClearExtensions();
-    NPg::ImportExtensions(exported, true, nullptr);
+    NPg::ImportExtensions(exported, /*typesOnly=*/true, /*loader=*/nullptr);
     validate();
 }
+
 } // Y_UNIT_TEST_SUITE(PgExtensions)
+
+Y_UNIT_TEST_SUITE(PgWarningPragma) {
+
+Y_UNIT_TEST(WarningAsErrorLangver) {
+    TString query = R"sql(
+        SET warning = 'error', '*';
+        SELECT 1 FROM plato.Input FOR UPDATE;
+    )sql";
+
+    auto res = SqlToYqlWithMode(query, NSQLTranslation::ESqlMode::QUERY, 10, {}, EDebugOutput::None, /*ansiLexer=*/false);
+    UNIT_ASSERT(!res.Root);
+    UNIT_ASSERT(res.Issues.Size() > 0);
+
+    auto issue = *(res.Issues.begin());
+    UNIT_ASSERT_EQUAL(issue.GetSeverity(), NYql::TSeverityIds::S_ERROR);
+    UNIT_ASSERT_STRING_CONTAINS("VariableSetStmt, PRAGMA Warning is not available before language version 2026.01", issue.GetMessage());
+}
+
+Y_UNIT_TEST(WarningAsError) {
+    TString query = R"sql(
+        SET warning = 'error', '*';
+        SELECT 1 FROM plato.Input FOR UPDATE;
+    )sql";
+
+    TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::PgPragmaWarning.MinLangVer;
+    auto res = SqlToYqlWithMode(query, NSQLTranslation::ESqlMode::QUERY, 10, {}, EDebugOutput::None, /*ansiLexer=*/false, settings);
+    UNIT_ASSERT(!res.Root);
+    UNIT_ASSERT(res.Issues.Size() > 0);
+
+    auto issue = *(res.Issues.begin());
+    UNIT_ASSERT_EQUAL(issue.GetSeverity(), NYql::TSeverityIds::S_ERROR);
+    UNIT_ASSERT_STRING_CONTAINS("SelectStmt: lockingClause is ignored", issue.GetMessage());
+}
+
+Y_UNIT_TEST(WarningDisable) {
+    TString query = R"sql(
+        SET warning = 'disable', '*';
+        SELECT 1 FROM plato.Input FOR UPDATE;
+    )sql";
+
+    TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::PgPragmaWarning.MinLangVer;
+    auto res = SqlToYqlWithMode(query, NSQLTranslation::ESqlMode::QUERY, 10, {}, EDebugOutput::None, /*ansiLexer=*/false, settings);
+    UNIT_ASSERT(res.Root);
+    UNIT_ASSERT_EQUAL(res.Issues.Size(), 0);
+}
+
+Y_UNIT_TEST(WarningDefault) {
+    TString query = R"sql(
+        SET warning = 'default', '*';
+        SELECT 1 FROM plato.Input FOR UPDATE;
+    )sql";
+
+    TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::PgPragmaWarning.MinLangVer;
+    auto res = SqlToYqlWithMode(query, NSQLTranslation::ESqlMode::QUERY, 10, {}, EDebugOutput::None, /*ansiLexer=*/false, settings);
+    UNIT_ASSERT(res.Root);
+    UNIT_ASSERT(res.Issues.Size() > 0);
+
+    auto issue = *(res.Issues.begin());
+    UNIT_ASSERT_EQUAL(issue.GetSeverity(), NYql::TSeverityIds::S_WARNING);
+    UNIT_ASSERT_STRING_CONTAINS("SelectStmt: lockingClause is ignored", issue.GetMessage());
+}
+
+Y_UNIT_TEST(WarningInvalidAction) {
+    TString query = R"sql(
+        SET warning = 'invalid_action', '*';
+    )sql";
+
+    TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::PgPragmaWarning.MinLangVer;
+    auto res = SqlToYqlWithMode(query, NSQLTranslation::ESqlMode::QUERY, 10, {}, EDebugOutput::None, /*ansiLexer=*/false, settings);
+    UNIT_ASSERT(!res.Root);
+    UNIT_ASSERT(res.Issues.Size() > 0);
+
+    auto issue = *(res.Issues.begin());
+    UNIT_ASSERT_EQUAL(issue.GetSeverity(), NYql::TSeverityIds::S_ERROR);
+    UNIT_ASSERT_STRING_CONTAINS("unknown warning action 'invalid_action', expecting one of DEFAULT, ERROR, DISABLE", issue.GetMessage());
+}
+
+Y_UNIT_TEST(WarningInvalidPattern) {
+    TString query = R"sql(
+        SET warning = 'error', 'invalid[pattern';
+    )sql";
+
+    TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::PgPragmaWarning.MinLangVer;
+    auto res = SqlToYqlWithMode(query, NSQLTranslation::ESqlMode::QUERY, 10, {}, EDebugOutput::None, /*ansiLexer=*/false, settings);
+    UNIT_ASSERT(!res.Root);
+    UNIT_ASSERT(res.Issues.Size() > 0);
+
+    auto issue = *(res.Issues.begin());
+    UNIT_ASSERT_EQUAL(issue.GetSeverity(), NYql::TSeverityIds::S_ERROR);
+    UNIT_ASSERT_STRING_CONTAINS("unknown warning code 'invalid[pattern', expecting integer or '*'", issue.GetMessage());
+}
+
+Y_UNIT_TEST(WarningMissingArguments) {
+    TString query = R"sql(
+        SET warning = 'error';
+    )sql";
+
+    TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::PgPragmaWarning.MinLangVer;
+    auto res = SqlToYqlWithMode(query, NSQLTranslation::ESqlMode::QUERY, 10, {}, EDebugOutput::None, /*ansiLexer=*/false, settings);
+    UNIT_ASSERT(!res.Root);
+    UNIT_ASSERT(res.Issues.Size() > 0);
+
+    auto issue = *(res.Issues.begin());
+    UNIT_ASSERT_EQUAL(issue.GetSeverity(), NYql::TSeverityIds::S_ERROR);
+    UNIT_ASSERT_STRING_CONTAINS("VariableSetStmt, expected 2 args for Warning pragma, but got: 1", issue.GetMessage());
+}
+
+Y_UNIT_TEST(WarningTooManyArguments) {
+    TString query = R"sql(
+        SET warning = 'error', '*', 'extra';
+    )sql";
+
+    TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::PgPragmaWarning.MinLangVer;
+    auto res = SqlToYqlWithMode(query, NSQLTranslation::ESqlMode::QUERY, 10, {}, EDebugOutput::None, /*ansiLexer=*/false, settings);
+    UNIT_ASSERT(!res.Root);
+    UNIT_ASSERT(res.Issues.Size() > 0);
+
+    auto issue = *(res.Issues.begin());
+    UNIT_ASSERT_EQUAL(issue.GetSeverity(), NYql::TSeverityIds::S_ERROR);
+    UNIT_ASSERT_STRING_CONTAINS("VariableSetStmt, expected 2 args for Warning pragma, but got: 3", issue.GetMessage());
+}
+
+Y_UNIT_TEST(WarningSpecificCode) {
+    TString query = R"sql(
+        SET warning = 'error', '7000';
+        SELECT 1 FROM plato.Input FOR UPDATE;
+    )sql";
+
+    TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::PgPragmaWarning.MinLangVer;
+    auto res = SqlToYqlWithMode(query, NSQLTranslation::ESqlMode::QUERY, 10, {}, EDebugOutput::None, /*ansiLexer=*/false, settings);
+    UNIT_ASSERT(!res.Root);
+    UNIT_ASSERT(res.Issues.Size() > 0);
+
+    auto issue = *(res.Issues.begin());
+    UNIT_ASSERT_EQUAL(issue.GetSeverity(), NYql::TSeverityIds::S_ERROR);
+    UNIT_ASSERT_STRING_CONTAINS("SelectStmt: lockingClause is ignored", issue.GetMessage());
+}
+
+Y_UNIT_TEST(WarningSpecificCodeDisable) {
+    TString query = R"sql(
+        SET warning = 'disable', '7000';
+        SELECT 1 FROM plato.Input FOR UPDATE;
+    )sql";
+
+    TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::PgPragmaWarning.MinLangVer;
+    auto res = SqlToYqlWithMode(query, NSQLTranslation::ESqlMode::QUERY, 10, {}, EDebugOutput::None, /*ansiLexer=*/false, settings);
+    UNIT_ASSERT(res.Root);
+    UNIT_ASSERT_EQUAL(res.Issues.Size(), 0);
+}
+
+Y_UNIT_TEST(WarningNonStringAction) {
+    TString query = R"sql(
+        SET warning = 123, '*';
+    )sql";
+
+    TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::PgPragmaWarning.MinLangVer;
+    auto res = SqlToYqlWithMode(query, NSQLTranslation::ESqlMode::QUERY, 10, {}, EDebugOutput::None, /*ansiLexer=*/false, settings);
+    UNIT_ASSERT(!res.Root);
+    UNIT_ASSERT(res.Issues.Size() > 0);
+
+    auto issue = *(res.Issues.begin());
+    UNIT_ASSERT_EQUAL(issue.GetSeverity(), NYql::TSeverityIds::S_ERROR);
+    UNIT_ASSERT_STRING_CONTAINS("VariableSetStmt, expected string literal for Warning action", issue.GetMessage());
+}
+
+Y_UNIT_TEST(WarningNonStringPattern) {
+    TString query = R"sql(
+        SET warning = 'error', 123;
+    )sql";
+
+    TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::PgPragmaWarning.MinLangVer;
+    auto res = SqlToYqlWithMode(query, NSQLTranslation::ESqlMode::QUERY, 10, {}, EDebugOutput::None, /*ansiLexer=*/false, settings);
+    UNIT_ASSERT(!res.Root);
+    UNIT_ASSERT(res.Issues.Size() > 0);
+
+    auto issue = *(res.Issues.begin());
+    UNIT_ASSERT_EQUAL(issue.GetSeverity(), NYql::TSeverityIds::S_ERROR);
+    UNIT_ASSERT_STRING_CONTAINS("VariableSetStmt, expected string literal for Warning pattern", issue.GetMessage());
+}
+
+Y_UNIT_TEST(WarningMultipleRules) {
+    TString query = R"sql(
+        SET warning = 'disable', '*';
+        SET warning = 'error', '7000';
+        SELECT 1 FROM plato.Input FOR UPDATE;
+    )sql";
+
+    TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::PgPragmaWarning.MinLangVer;
+    auto res = SqlToYqlWithMode(query, NSQLTranslation::ESqlMode::QUERY, 10, {}, EDebugOutput::None, /*ansiLexer=*/false, settings);
+    UNIT_ASSERT(!res.Root);
+    UNIT_ASSERT(res.Issues.Size() > 0);
+
+    auto issue = *(res.Issues.begin());
+    UNIT_ASSERT_EQUAL(issue.GetSeverity(), NYql::TSeverityIds::S_ERROR);
+    UNIT_ASSERT_STRING_CONTAINS("SelectStmt: lockingClause is ignored", issue.GetMessage());
+}
+
+Y_UNIT_TEST(WarningNoArguments) {
+    TString query = R"sql(
+        SET warning = '';
+    )sql";
+
+    TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::PgPragmaWarning.MinLangVer;
+    auto res = SqlToYqlWithMode(query, NSQLTranslation::ESqlMode::QUERY, 10, {}, EDebugOutput::None, /*ansiLexer=*/false, settings);
+    UNIT_ASSERT(!res.Root);
+    UNIT_ASSERT(res.Issues.Size() > 0);
+
+    auto issue = *(res.Issues.begin());
+    UNIT_ASSERT_EQUAL(issue.GetSeverity(), NYql::TSeverityIds::S_ERROR);
+    UNIT_ASSERT_STRING_CONTAINS("VariableSetStmt, expected 2 args for Warning pragma, but got: 1", issue.GetMessage());
+}
+
+} // Y_UNIT_TEST_SUITE(PgWarningPragma)

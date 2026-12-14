@@ -2,6 +2,7 @@
 
 #include "defs.h"
 #include <ydb/core/blobstorage/vdisk/protos/events.pb.h>
+#include <optional>
 
 namespace NKikimr {
     namespace NHullComp {
@@ -21,6 +22,11 @@ namespace NKikimr {
             ui64 InplacedDataKeep = 0;
             ui64 HugeDataTotal = 0;
             ui64 HugeDataKeep = 0;
+            // Live huge payload that a compaction taking no new huge slots may write inline when it merges this SST
+            // with other ones holding the same blobs: its huge parts of blobs that another SST holds inline, and the
+            // huge parts in other SSTs of blobs it holds inline. Known once the ratio is calculated against the whole
+            // index; a bound for this SST alone, so not summed.
+            std::optional<ui64> InlinableHugeDataKeep;
 
             void Clear() {
                 // items
@@ -33,6 +39,7 @@ namespace NKikimr {
                 InplacedDataKeep = 0;
                 HugeDataTotal = 0;
                 HugeDataKeep = 0;
+                InlinableHugeDataKeep.reset();
             }
 
             TSstRatio() = default;
@@ -65,8 +72,11 @@ namespace NKikimr {
                     << " InplacedDataTotal: " << InplacedDataTotal
                     << " InplacedDataKeep: " << InplacedDataKeep
                     << " HugeDataTotal: " << HugeDataTotal
-                    << " HugeDataKeep: " << HugeDataKeep
-                    << "}";
+                    << " HugeDataKeep: " << HugeDataKeep;
+                if (InlinableHugeDataKeep) {
+                    str << " InlinableHugeDataKeep: " << *InlinableHugeDataKeep;
+                }
+                str << "}";
             }
 
             void OutputProto(NKikimrVDisk::StorageRatio* proto) const {
@@ -127,14 +137,25 @@ namespace NKikimr {
         ////////////////////////////////////////////////////////////////////////////
         class TSstRatioThreadSafeHolder {
         public:
-            void Set(TSstRatioPtr ratio) {
-                TGuard<TSpinLock> g(Lock);
-                Ratio = ratio;
+            void Set(TSstRatioPtr ratio, TInstant calculationTime) {
+                {
+                    TGuard<TSpinLock> g(Lock);
+                    Ratio = ratio;
+                }
+                CalculationTime = calculationTime;
             }
 
             TSstRatioPtr Get() const {
                 TGuard<TSpinLock> g(Lock);
                 return Ratio;
+            }
+
+            void SetCalculationTime(TInstant calculationTime) {
+                CalculationTime = calculationTime;
+            }
+
+            TInstant GetCalculationTime() const {
+                return CalculationTime;
             }
 
             void OutputProto(NKikimrVDisk::StorageRatio* proto) const {
@@ -157,6 +178,7 @@ namespace NKikimr {
         private:
             TSpinLock Lock;
             TIntrusivePtr<TSstRatio> Ratio;
+            TInstant CalculationTime = TInstant::Zero();
         };
 
 

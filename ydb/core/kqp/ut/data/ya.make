@@ -1,13 +1,6 @@
 UNITTEST_FOR(ydb/core/kqp)
 
-FORK_SUBTESTS()
-
-IF (SANITIZER_TYPE == "thread" OR WITH_VALGRIND)
-    SIZE(LARGE)
-    TAG(ya:fat)
-ELSE()
-    SIZE(MEDIUM)
-ENDIF()
+SIZE(MEDIUM)
 
 PEERDIR(
     ydb/core/kqp/ut/common
@@ -22,6 +15,5 @@ YQL_LAST_ABI_VERSION()
 SRCS(
     kqp_read_null_ut.cpp
 )
-
 
 END()

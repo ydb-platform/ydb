@@ -1,5 +1,3 @@
-from __future__ import print_function
-
 import base64
 import collections
 import copy
@@ -7,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import typing
 
 try:
     from StringIO import StringIO
@@ -53,6 +52,7 @@ YTEST_FIELDS_BASE = (
     df.TestIosDeviceType.value,
     df.TestIosRuntimeType.value,
     df.TestRecipes.value,
+    df.TestPersistentRecipes.value,
 )
 
 YTEST_FIELDS_EXTRA = (
@@ -85,6 +85,7 @@ PY_EXEC_FIELDS_BASE = (
     df.TestFiles.test_srcs,
     df.TestPartition.value,
     df.TestRecipes.value,
+    df.TestPersistentRecipes.value,
     df.TestTimeout.from_unit_with_default,
     df.UseArcadiaPython.value,
 )
@@ -115,7 +116,8 @@ LINTER_FIELDS_BASE = (
 tidy_config_map = None
 
 
-def ontest_data(unit, *args):
+@ymake.macro
+def TEST_DATA(unit: ymake.Unit, *args: str):
     ymake.report_configure_error("TEST_DATA is removed in favour of DATA")
 
 
@@ -169,8 +171,7 @@ def validate_test(unit, kw):
     is_fuzzing = valid_kw.get("FUZZING", False)
     is_kvm = 'kvm' in requirements_orig
     requirements = {}
-    secret_requirements = ('sb_vault', 'yav')
-    list_requirements = secret_requirements
+    secret_requirements = reqs.SECRET_REQUIREMENT_NAMES
     for req in requirements_orig:
         if req in ('kvm',):
             requirements[req] = str(True)
@@ -178,8 +179,11 @@ def validate_test(unit, kw):
 
         if ":" in req:
             req_name, req_value = req.split(":", 1)
-            if req_name in list_requirements:
-                requirements[req_name] = ",".join(filter(None, [requirements.get(req_name), req_value]))
+            if req_name in secret_requirements:
+                if req_name in requirements:
+                    requirements[req_name] += reqs.SECRET_REQUIREMENT_SEPARATOR + req_value
+                else:
+                    requirements[req_name] = req_value
             else:
                 if req_name in requirements:
                     if req_value in ["0"]:
@@ -219,6 +223,13 @@ def validate_test(unit, kw):
                 error_msg = str(e)
             if error_msg:
                 errors += [error_msg]
+
+    if not errors:
+        error_msg = reqs.validate_secret_requirement_conflicts(requirements)
+        if error_msg:
+            errors.append(error_msg)
+        else:
+            reqs.deduplicate_secret_requirements(requirements)
 
     invalid_requirements_for_distbuild = [
         requirement for requirement in requirements.keys() if requirement not in ('ram', 'ram_disk', 'cpu', 'network')
@@ -314,12 +325,6 @@ def validate_test(unit, kw):
             requirements_list.append(req_name + ":" + req_value)
         valid_kw['REQUIREMENTS'] = serialize_list(sorted(requirements_list))
 
-    # Mark test with ya:external tag if it requests any secret from external storages
-    # It's not stable and nonreproducible by definition
-    for x in secret_requirements:
-        if x in requirements:
-            tags.add(consts.YaTestTags.External)
-
     if valid_kw.get("FUZZ-OPTS"):
         for option in get_list("FUZZ-OPTS"):
             if not option.startswith("-"):
@@ -358,7 +363,6 @@ def validate_test(unit, kw):
                     errors.append("File '{}' specified in the YT_SPEC macro doesn't exist".format(filename))
                     continue
                 if not is_yt_spec_contain_pool_info(filename):
-                    tags.add(consts.YaTestTags.External)
                     tags.add("ya:yt_research_pool")
 
     partition = valid_kw.get('TEST_PARTITION', 'SEQUENTIAL')
@@ -415,9 +419,24 @@ def dump_test(unit, kw):
         ymake.report_configure_error(e)
     if valid_kw is None:
         return None
+    tags = set(deserialize_list(valid_kw.get(df.Tag.KEY, "")))
+    if (
+        unit.get('SANITIZER_TYPE') not in (None, '', 'no')
+        and consts.YaTestTags.PerfTest in tags
+        and consts.YaTestTags.PerfTestWithSanitizers not in tags
+    ):
+        valid_kw[df.SkipTest.KEY] = valid_kw.get(df.SkipTest.KEY) or 'Performance tests are disabled under sanitizers'
+        # Skipped LARGE suites are still discovered by CI.
+        tags.add(consts.YaTestTags.NotAutocheck)
+        valid_kw[df.Tag.KEY] = serialize_list(sorted(tags))
+    valid_kw.setdefault(df.BuildFolderPath.KEY, _common.get_norm_unit_path(unit))
     string_handler = StringIO()
     for k, v in valid_kw.items():
-        print(k + ': ' + (v if isinstance(v, str) else str(v, encoding='utf-8')), file=string_handler)
+        value = v if isinstance(v, str) else str(v, encoding='utf-8')
+        if '\n' in value:
+            ymake.report_configure_error(f'Test metadata field [[alt1]]{k}[[rst]] must be a single line')
+            return None
+        print(k + ': ' + value, file=string_handler)
     print(BLOCK_SEPARATOR, file=string_handler)
     data = string_handler.getvalue()
     string_handler.close()
@@ -768,7 +787,8 @@ def detekt_report(fields, unit, *args):
         unit.set_property(["DART_DATA", data])
 
 
-def onadd_check(unit, *args):
+@ymake.macro
+def ADD_CHECK(unit: ymake.Unit, *args: str):
     if unit.get("CPP_ANALYSIS_MODE") == "yes":  # graph changed for clang_tidy and iwyu tests
         return
 
@@ -805,12 +825,14 @@ def onadd_check(unit, *args):
         detekt_report(unit, *args)
 
 
-def on_register_no_check_imports(unit):
+@ymake.macro
+def _REGISTER_NO_CHECK_IMPORTS(unit: ymake.Unit):
     s = unit.get('NO_CHECK_IMPORTS_FOR_VALUE')
     if s not in ('', 'None'):
         unit.onresource(['DONT_COMPRESS', '-', 'py/no_check_imports/{}="{}"'.format(_common.pathid(s), s)])
 
 
+@ymake.macro(ignored_args={'fields'})
 @df.with_fields(
     (
         df.TestedProjectName.normalized_basename,
@@ -822,7 +844,7 @@ def on_register_no_check_imports(unit):
         df.NoCheck.value,
     )
 )
-def onadd_check_py_imports(fields, unit, *args):
+def ADD_CHECK_PY_IMPORTS(fields: typing.Any, unit: ymake.Unit, *args: str):
     if unit.get("CPP_ANALYSIS_MODE") == "yes":  # graph changed for clang_tidy and iwyu tests
         return
 
@@ -848,6 +870,7 @@ def onadd_check_py_imports(fields, unit, *args):
         unit.set_property(["DART_DATA", data])
 
 
+@ymake.macro(ignored_args={'fields'})
 @df.with_fields(
     PY_EXEC_FIELDS_BASE
     + (
@@ -861,7 +884,7 @@ def onadd_check_py_imports(fields, unit, *args):
         df.ParallelTestsInSingleNode.value,
     )
 )
-def onadd_pytest_bin(fields, unit, *args):
+def ADD_PYTEST_BIN(fields: typing.Any, unit: ymake.Unit, *args: str):
     if unit.get("CPP_ANALYSIS_MODE") == "yes":  # graph changed for clang_tidy and iwyu tests
         return
     flat_args, spec_args = _common.sort_by_keywords({'RUNNER_BIN': 1}, args)
@@ -888,6 +911,7 @@ def onadd_pytest_bin(fields, unit, *args):
         unit.set_property(["DART_DATA", data])
 
 
+@ymake.macro(ignored_args={'fields'})
 @df.with_fields(
     (
         df.SourceFolderPath.normalized,
@@ -920,9 +944,10 @@ def onadd_pytest_bin(fields, unit, *args):
         df.TestClasspathDeps.value,
         df.TestJar.value,
         df.DockerImage.value,
+        df.ParallelTestsInSingleNode.value,
     )
 )
-def onjava_test(fields, unit, *args):
+def JAVA_TEST(fields: typing.Any, unit: ymake.Unit, *args: str):
     if unit.get("CPP_ANALYSIS_MODE") == "yes":  # graph changed for clang_tidy and iwyu tests
         return
 
@@ -949,6 +974,7 @@ def onjava_test(fields, unit, *args):
         unit.set_property(['DART_DATA', data])
 
 
+@ymake.macro(ignored_args={'fields'})
 @df.with_fields(
     (
         df.SourceFolderPath.normalized,
@@ -961,7 +987,7 @@ def onjava_test(fields, unit, *args):
         df.Classpath.value,
     )
 )
-def onjava_test_deps(fields, unit, *args):
+def JAVA_TEST_DEPS(fields: typing.Any, unit: ymake.Unit, *args: str):
     if unit.get("CPP_ANALYSIS_MODE") == "yes":  # graph changed for clang_tidy and iwyu tests
         return
 
@@ -980,19 +1006,58 @@ def onjava_test_deps(fields, unit, *args):
     unit.set_property(['DART_DATA', data])
 
 
-def onsetup_pytest_bin(unit, *args):
+@ymake.macro
+def SETUP_PYTEST_BIN(unit: ymake.Unit, *args: str):
     use_arcadia_python = unit.get('USE_ARCADIA_PYTHON') == "yes"
     if use_arcadia_python:
         unit.onresource(['DONT_COMPRESS', '-', 'PY_MAIN={}'.format("library.python.pytest.main:main")])  # XXX
         unit.onadd_pytest_bin(list(args))
 
 
-def onrun(unit, *args):
+@ymake.macro
+def RUN(unit: ymake.Unit, *args: str):
+    """
+    @usage: RUN(command [args...] [options...])
+
+    Run a command as a separate EXECTEST test. Exit code zero means success.
+    Declare executable dependencies with DEPENDS. Commands run directly, without a shell.
+
+    Options may appear before or after the command and its arguments.
+    Their names are reserved tokens, removed from the command before execution.
+
+    Option | Meaning
+    --- | ---
+    `NAME name` | Test name; defaults to the executable basename, or the script argument for `${PYTHON_BIN}`. Duplicate names receive numeric suffixes.
+    `ENV key=value` | Set a variable in the command's inherited environment. Repeat for multiple variables.
+    `STDIN path` | Read the command's standard input from a file.
+    `STDOUT path`, `STDERR path` | Write the corresponding output stream to a file.
+    `CWD dir` | Working directory of this command. Relative stream and canonical file paths are resolved against it; otherwise the test working directory is used.
+    `CANONIZE path`, `CANONIZE_LOCALLY path` | Compare a file with canonical data, stored in Sandbox or the repository respectively. Repeat to compare several files.
+    `CANONIZE_DIR path`, `CANONIZE_DIR_LOCALLY path` | Same for a directory.
+    `DIFF_TOOL path` | Comparison executable: repository-relative binary path from a DEPENDS dependency. Applies to canonical outputs of this RUN.
+    `DIFF_TOOL_TIMEOUT seconds` | Integer timeout for the comparison executable.
+
+    The following variables are substituted at test runtime:
+
+    Variable | Meaning
+    --- | ---
+    `${ARCADIA_BUILD_ROOT}` | Build root containing the binaries from DEPENDS; append the repository-relative binary path.
+    `${ARCADIA_ROOT}` | Repository source root.
+    `${TEST_SOURCE_ROOT}` | Source directory containing the current test module's ya.make.
+    `${TEST_WORK_ROOT}` | Test suite working directory.
+    `${TEST_OUT_ROOT}` | Test suite output directory.
+    `${TEST_CASE_ROOT}` | Current test case's output directory inside the suite output directory.
+    `${PYTHON_BIN}` | Python interpreter executable provided by the test environment.
+
+    For multiple commands or output comparison, read
+    https://docs.yandex-team.ru/ya-make/manual/tests/exectest.
+    """
     exectest_cmd = unit.get(["EXECTEST_COMMAND_VALUE"]) or ''
     exectest_cmd += "\n" + subprocess.list2cmdline(args)
     unit.set(["EXECTEST_COMMAND_VALUE", exectest_cmd])
 
 
+@ymake.macro(ignored_args={'fields'})
 @df.with_fields(
     PY_EXEC_FIELDS_BASE
     + (
@@ -1002,7 +1067,7 @@ def onrun(unit, *args):
         df.DockerImage.value,
     )
 )
-def onsetup_exectest(fields, unit, *args):
+def SETUP_EXECTEST(fields: typing.Any, unit: ymake.Unit, *args: str):
     if unit.get("CPP_ANALYSIS_MODE") == "yes":  # graph changed for clang_tidy and iwyu tests
         return
     command = unit.get(["EXECTEST_COMMAND_VALUE"])
@@ -1032,11 +1097,13 @@ def onsetup_exectest(fields, unit, *args):
         unit.set_property(["DART_DATA", data])
 
 
-def onsetup_run_python(unit):
+@ymake.macro
+def SETUP_RUN_PYTHON(unit: ymake.Unit):
     if unit.get("USE_ARCADIA_PYTHON") == "yes":
         unit.ondepends('contrib/tools/python')
 
 
+@ymake.macro(ignored_args={'fields'})
 @df.with_fields(
     (
         df.TestFiles.cpp_linter_files,
@@ -1044,7 +1111,7 @@ def onsetup_run_python(unit):
     )
     + LINTER_FIELDS_BASE
 )
-def on_add_cpp_linter_check(fields, unit, *args):
+def _ADD_CPP_LINTER_CHECK(fields: typing.Any, unit: ymake.Unit, *args: str):
     if unit.get("CPP_ANALYSIS_MODE") == "yes":
         return
 
@@ -1078,6 +1145,7 @@ def on_add_cpp_linter_check(fields, unit, *args):
         unit.set_property(["DART_DATA", data])
 
 
+@ymake.macro(ignored_args={'fields'})
 @df.with_fields(
     (
         df.TestFiles.py_linter_files,
@@ -1085,7 +1153,7 @@ def on_add_cpp_linter_check(fields, unit, *args):
     )
     + LINTER_FIELDS_BASE
 )
-def on_add_py_linter_check(fields, unit, *args):
+def _ADD_PY_LINTER_CHECK(fields: typing.Any, unit: ymake.Unit, *args: str):
     if unit.get("CPP_ANALYSIS_MODE") == "yes":
         return
 
@@ -1107,6 +1175,7 @@ def on_add_py_linter_check(fields, unit, *args):
     _, spec_args = _common.sort_by_keywords(keywords, args)
 
     name = spec_args['NAME'][0]
+
     global_resources = consts.LINTER_TO_GLOBAL_RESOURCES.get(name, ())
     for resource, _ in global_resources:
         unit.onpeerdir(resource)
@@ -1120,6 +1189,7 @@ def on_add_py_linter_check(fields, unit, *args):
         unit.set_property(["DART_DATA", data])
 
 
+@ymake.macro(ignored_args={'fields'})
 @df.with_fields(
     (
         df.TestFiles.from_macro_args,
@@ -1127,7 +1197,7 @@ def on_add_py_linter_check(fields, unit, *args):
     )
     + LINTER_FIELDS_BASE
 )
-def on_add_custom_explicit_linter_check(fields, unit, *args):
+def _ADD_CUSTOM_EXPLICIT_LINTER_CHECK(fields: typing.Any, unit: ymake.Unit, *args: str):
     if unit.get("TIDY") == "yes":
         return
     no_lint_value = _common.get_no_lint_value(unit)
@@ -1139,6 +1209,7 @@ def on_add_custom_explicit_linter_check(fields, unit, *args):
         "WRAPPER_SCRIPT": 1,
         "FILES": unlimited,
         "DEPENDS": unlimited,
+        "CONFIG_TYPE": unlimited,
         "FILE_PROCESSING_TIME": 1,
         "EXTRA_PARAMS": unlimited,
         "DEFAULT_CONFIGS": 1,
@@ -1556,7 +1627,8 @@ def go_bench(fields, unit, *args):
         unit.set_property(["DART_DATA", data])
 
 
-def onadd_ytest(unit, *args):
+@ymake.macro
+def ADD_YTEST(unit: ymake.Unit, *args: str):
     keywords = {
         "DEPENDS": -1,
         "DATA": -1,

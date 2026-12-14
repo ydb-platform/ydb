@@ -10,6 +10,8 @@
 #include <ydb/core/tx/conveyor/usage/service.h>
 #include <ydb/core/tx/limiter/grouped_memory/usage/service.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD_SCAN
+
 namespace NKikimr::NOlap::NReader::NSimple::NDuplicateFiltering {
 
 namespace {
@@ -24,6 +26,7 @@ private:
     virtual void DoOnAllocationImpossible(const TString& errorMessage) override {
         Request->Abort(TStringBuilder() << "cannot allocate memory: " << errorMessage);
     }
+
     virtual bool DoOnAllocated(std::shared_ptr<NGroupedMemoryManager::TAllocationGuard>&& guard,
         const std::shared_ptr<NGroupedMemoryManager::IAllocation>& /*allocation*/) override {
         TActorContext::AsActorContext().Send(Owner, new NPrivate::TEvFilterRequestResourcesAllocated(Request, guard, std::move(RequestGuard)));
@@ -42,22 +45,19 @@ public:
 };
 }   // namespace
 
-#define LOCAL_LOG_TRACE \
-    AFL_TRACE(NKikimrServices::TX_COLUMNSHARD_SCAN)("component", "duplicates_manager")("self", TActivationContext::AsActorContext().SelfID)
-
 TDuplicateManager::TDuplicateManager(const TSpecialReadContext& context, const std::deque<std::shared_ptr<TPortionInfo>>& portions)
     : TActor(&TDuplicateManager::StateMain)
     , LastSchema(context.GetCommonContext()->GetReadMetadata()->GetIndexVersions().GetLastSchema())
     , PKColumns(context.GetPKColumns())
     , PKSchema(context.GetCommonContext()->GetReadMetadata()->GetIndexVersions().GetPrimaryKey())
-    , Counters(context.GetCommonContext()->GetCounters().GetDuplicateFilteringCounters())
+    , Counters(context.GetCommonContext()->GetCounters().GetSimpleDuplicateFilteringCounters())
     , Intervals(MakeIntervalTree(portions))
     , Portions(MakePortionsIndex(Intervals))
     , DataAccessorsManager(context.GetCommonContext()->GetDataAccessorsManager())
     , ColumnDataManager(context.GetCommonContext()->GetColumnDataManager())
     , FiltersCache(FILTER_CACHE_SIZE)
     , MaterializedBordersCache(BORDER_CACHE_SIZE_COUNT)
-    , AbortionFlag(std::make_shared<TAtomicCounter>(0))
+    , AbortionFlag(context.GetDuplicatesAbortionFlag())
 {
 }
 
@@ -78,7 +78,7 @@ void TDuplicateManager::Handle(const TEvRequestFilter::TPtr& ev) {
         filter.Add(true, mainPortion->GetRecordsCount());
         constructor->SetIntervalsCount(1);
         constructor->AddFilter(0, std::move(filter));
-        AFL_VERIFY(constructor->IsDone());
+        YDB_LOG_VERIFY(constructor->IsDone());
         Counters->OnFilterRequest(1);
         Counters->OnRowsMerged(0, 0, mainPortion->GetRecordsCount());
         return;
@@ -100,9 +100,13 @@ TIntervalsIterator TDuplicateManager::StartIntervalProcessing(
         materializedBorders.emplace(portionId, GetBorders(portionId));
     }
     TColumnDataSplitter splitter(materializedBorders);
-    LOCAL_LOG_TRACE("event", "split_portion")
-    ("source", constructor->GetRequest()->Get()->GetPortionId())("splitter", splitter.DebugString())(
-        "intersection_portions", intersectingPortions.size());
+    YDB_LOG_TRACE("",
+        {"component", "duplicates_manager"},
+        {"self", TActivationContext::AsActorContext().SelfID},
+        {"event", "split_portion"},
+        {"source", constructor->GetRequest()->Get()->GetPortionId()},
+        {"splitter", splitter.DebugString()},
+        {"intersectionPortions", intersectingPortions.size()});
     THashMap<ui32, NArrow::TColumnFilter> readyFilters;
     std::vector<ui32> intervalsToBuild;
     {
@@ -113,7 +117,7 @@ TIntervalsIterator TDuplicateManager::StartIntervalProcessing(
             if (auto findCached = FiltersCache.Find(
                     TDuplicateMapInfo(constructor->GetRequest()->Get()->GetMaxVersion(), intervalView, mainPortion->GetPortionId()));
                 findCached != FiltersCache.End()) {
-                AFL_VERIFY(readyFilters.emplace(nextIntervalIdx - 1, findCached.Value()).second);
+                YDB_LOG_VERIFY(readyFilters.emplace(nextIntervalIdx - 1, findCached.Value()).second);
                 Counters->OnFilterCacheHit();
                 return true;
             }
@@ -146,7 +150,7 @@ void TDuplicateManager::Handle(const NPrivate::TEvFilterRequestResourcesAllocate
     {
         const auto collector = [&intersectingPortions](
                                    const TPortionIntervalTree::TRange& /*interval*/, const std::shared_ptr<TPortionInfo>& portion) {
-            AFL_VERIFY(intersectingPortions.insert(portion->GetPortionId()).second);
+            YDB_LOG_VERIFY(intersectingPortions.insert(portion->GetPortionId()).second);
             return true;
         };
         Intervals.EachIntersection(
@@ -155,9 +159,13 @@ void TDuplicateManager::Handle(const NPrivate::TEvFilterRequestResourcesAllocate
     Counters->OnFilterRequest(intersectingPortions.size());
     ExpectedIntersectionCount = intersectingPortions.size();
 
-    LOCAL_LOG_TRACE("event", "request_filter")
-    ("source", constructor->GetRequest()->Get()->GetPortionId())("intersecting_portions", intersectingPortions.size());
-    AFL_VERIFY(intersectingPortions.size());
+    YDB_LOG_TRACE("",
+        {"component", "duplicates_manager"},
+        {"self", TActivationContext::AsActorContext().SelfID},
+        {"event", "request_filter"},
+        {"source", constructor->GetRequest()->Get()->GetPortionId()},
+        {"intersectingPortions", intersectingPortions.size()});
+    YDB_LOG_VERIFY(intersectingPortions.size());
 
     TIntervalsIterator intervalsIterator = StartIntervalProcessing(intersectingPortions, constructor);
 
@@ -167,7 +175,7 @@ void TDuplicateManager::Handle(const NPrivate::TEvFilterRequestResourcesAllocate
             portionsToFetch.emplace(id, Portions->GetPortionVerified(id));
         }
 
-        AFL_VERIFY(!constructor->IsDone());
+        YDB_LOG_VERIFY(!constructor->IsDone());
         TBuildFilterContext columnFetchingRequest(SelfId(), AbortionFlag, constructor->GetRequest()->Get()->GetMaxVersion(),
             std::move(portionsToFetch), GetFetchingColumns(), PKSchema, LastSchema, ColumnDataManager, DataAccessorsManager, Counters,
             std::move(requestGuard), memoryGuard);
@@ -175,12 +183,12 @@ void TDuplicateManager::Handle(const NPrivate::TEvFilterRequestResourcesAllocate
 
         for (const auto& interval : intervalsIterator.GetIntervals()) {
             auto findInFlight = IntervalsInFlight.FindPtr(interval.MakeView());
-            AFL_VERIFY(findInFlight);
+            YDB_LOG_VERIFY(findInFlight);
             findInFlight->SetJob(columnFetchingRequest.GetStatus());
         }
 
         std::shared_ptr<TBuildFilterTaskExecutor> executor = std::make_shared<TBuildFilterTaskExecutor>(std::move(intervalsIterator));
-        AFL_VERIFY(executor->ScheduleNext(std::move(columnFetchingRequest)));
+        YDB_LOG_VERIFY(executor->ScheduleNext(std::move(columnFetchingRequest)));
     }
 
     ValidateInFlightProgress();
@@ -188,12 +196,20 @@ void TDuplicateManager::Handle(const NPrivate::TEvFilterRequestResourcesAllocate
 
 void TDuplicateManager::Handle(const NPrivate::TEvFilterConstructionResult::TPtr& ev) {
     if (ev->Get()->GetConclusion().IsFail()) {
-        LOCAL_LOG_TRACE("event", "filter_construction_error")("error", ev->Get()->GetConclusion().GetErrorMessage());
+        YDB_LOG_TRACE("",
+            {"component", "duplicates_manager"},
+            {"self", TActivationContext::AsActorContext().SelfID},
+            {"event", "filter_construction_error"},
+            {"error", ev->Get()->GetConclusion().GetErrorMessage()});
         AbortAndPassAway(ev->Get()->GetConclusion().GetErrorMessage());
         return;
     }
-    LOCAL_LOG_TRACE("event", "filters_constructed")("filters", ev->Get()->GetConclusion().GetResult().size());
-    AFL_VERIFY(ev->Get()->GetConclusion().GetResult().size());
+    YDB_LOG_TRACE("",
+        {"component", "duplicates_manager"},
+        {"self", TActivationContext::AsActorContext().SelfID},
+        {"event", "filters_constructed"},
+        {"filters", ev->Get()->GetConclusion().GetResult().size()});
+    YDB_LOG_VERIFY(ev->Get()->GetConclusion().GetResult().size());
     for (auto&& [mapInfo, filter] : ev->Get()->ExtractResult()) {
         if (auto findInterval = IntervalsInFlight.find(mapInfo.GetInterval()); findInterval != IntervalsInFlight.end()) {
             findInterval->second.OnFilterReady(mapInfo.GetPortionId(), filter);
@@ -202,7 +218,11 @@ void TDuplicateManager::Handle(const NPrivate::TEvFilterConstructionResult::TPtr
             }
         }
         FiltersCache.Insert(mapInfo, filter);
-        LOCAL_LOG_TRACE("event", "extract_constructed_filter")("range", mapInfo.DebugString());
+        YDB_LOG_TRACE("",
+            {"component", "duplicates_manager"},
+            {"self", TActivationContext::AsActorContext().SelfID},
+            {"event", "extract_constructed_filter"},
+            {"range", mapInfo.DebugString()});
     }
 
     ValidateInFlightProgress();

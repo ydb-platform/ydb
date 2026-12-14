@@ -78,10 +78,10 @@ const TMimeTypes::TRecord TMimeTypes::Records[] = {
     {MIME_ARCHIVE, "application/x-archive\0application/x-tar\0application/x-ustar\0application/x-gtar\0application/x-bzip2\0application/x-rar\0", "tar\0rar\0bzip2\0"},
     {MIME_EXE, "application/exe\0application/octet-stream\0application/x-dosexec\0application/x-msdownload\0", "exe\0"},
     {MIME_ODG, "application/vnd.oasis.opendocument.graphics\0", "odg\0"},
-    {MIME_GZIP, "application/x-gzip\0", "gz\0gzip\0"},
+    {MIME_GZIP, "application/x-gzip\0application/gzip\0", "gz\0gzip\0"},
     {MIME_XLSX, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\0", "xlsx\0"},
     {MIME_PPTX, "application/vnd.openxmlformats-officedocument.presentationml.presentation\0", "pptx\0"},
-    {MIME_JAVASCRIPT, "application/javascript\0text/javascript\0", "js\0"},
+    {MIME_JAVASCRIPT, "application/javascript\0text/javascript\0application/x-javascript\0", "js\0"},
     {MIME_EPUB, "application/epub+zip\0", "epub\0"},
     {MIME_TEX, "application/x-tex\0application/x-latex\0text/x-tex\0", "tex\0"},
     {MIME_JSON, "application/json\0application/x-amz-json-1.0\0application/x-amz-json-1.1\0", "json\0"},
@@ -104,6 +104,7 @@ const TMimeTypes::TRecord TMimeTypes::Records[] = {
     {MIME_VIDEO_MP4, "video/mp4\0", "mp4\0"},
     {MIME_VIDEO_AVI, "video/x-msvideo\0", "avi\0"},
     {MIME_IMAGE_AVIF, "image/avif\0", "avif\0"},
+    {MIME_IMAGE_HEIC, "image/heic\0image/heif\0", "heic\0"},
     {MIME_MAX, nullptr, nullptr},
 
     // Additional records
@@ -260,4 +261,5 @@ const char* MimeNames[MIME_MAX] = {
     "mp4",     // MIME_VIDEO_MP4       // 49
     "avi",     // MIME_VIDEO_AVI       // 50
     "avif",    // MIME_IMAGE_AVIF      // 51
+    "heic",    // MIME_IMAGE_HEIC      // 52
 };

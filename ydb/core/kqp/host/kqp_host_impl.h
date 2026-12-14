@@ -244,8 +244,13 @@ TIntrusivePtr<NYql::IKikimrAsyncResult<TApplyResult>> AsyncApplyResult(
     return MakeIntrusive<TKqpAsyncApplyResult<TResult, TApplyResult>>(result, callback);
 }
 
+struct TNativeQuery;
+
 class IKqpRunner : public TThrRefBase {
 public:
+    virtual TIntrusivePtr<NYql::IKikimrAsyncResult<NYql::IKikimrGateway::TQueryResult>> PrepareNativeQuery(
+        std::shared_ptr<TNativeQuery> query, NYql::TExprContext& ctx) = 0;
+
     using TQueryResult = NYql::IKikimrGateway::TQueryResult;
     using TAsyncQueryResult = NYql::IKikimrAsyncResult<TQueryResult>;
 
@@ -262,11 +267,19 @@ public:
         const NYql::IKikimrQueryExecutor::TExecuteSettings& settings) = 0;
 };
 
+IKqpRunner::TQueryResult PrepareChecksumPublication(
+    NYql::TKikimrSessionContext& session, const TString& cluster, const NYql::NNodes::TKiDataQueryBlocks& blocks, NYql::TExprContext& ctx);
+
 TIntrusivePtr<IKqpRunner> CreateKqpRunner(TIntrusivePtr<IKqpGateway> gateway, const TString& cluster,
     const TIntrusivePtr<NYql::TTypeAnnotationContext>& typesCtx, const TIntrusivePtr<NYql::TKikimrSessionContext>& sessionCtx,
-    const TIntrusivePtr<TKqlTransformContext>& transformCtx, const NMiniKQL::IFunctionRegistry& funcRegistry, TActorSystem* actorSystem);
+    const TIntrusivePtr<TKqlTransformContext>& transformCtx, const NMiniKQL::IFunctionRegistry& funcRegistry, TActorSystem* actorSystem,
+    bool usePessimisticLocks);
 
 TAutoPtr<NYql::IGraphTransformer> CreateKqpExplainPreparedTransformer(TIntrusivePtr<IKqpGateway> gateway,
+    const TString& cluster, TIntrusivePtr<TKqlTransformContext> transformCtx, const NMiniKQL::IFunctionRegistry* funcRegistry,
+    NYql::TTypeAnnotationContext& typeCtx, TIntrusivePtr<NOpt::TKqpOptimizeContext> optimizeCtx);
+
+TAutoPtr<NYql::IGraphTransformer> CreateKqpRBOExplainPreparedTransformer(TIntrusivePtr<IKqpGateway> gateway,
     const TString& cluster, TIntrusivePtr<TKqlTransformContext> transformCtx, const NMiniKQL::IFunctionRegistry* funcRegistry,
     NYql::TTypeAnnotationContext& typeCtx, TIntrusivePtr<NOpt::TKqpOptimizeContext> optimizeCtx);
 

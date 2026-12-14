@@ -7,6 +7,7 @@
 #include <ydb/core/persqueue/pqtablet/common/event_helpers.h>
 #include <ydb/core/persqueue/pqtablet/common/logging.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
+#include <ydb/core/persqueue/public/config.h>
 
 #include <ydb/core/protos/counters_pq.pb.h>
 #include <ydb/core/protos/msgbus.pb.h>
@@ -26,6 +27,9 @@
 #include <util/folder/path.h>
 #include <util/string/escape.h>
 #include <util/system/byteorder.h>
+#include <ydb/library/actors/core/log.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT Service
 
 namespace NKikimr::NPQ {
 
@@ -34,7 +38,8 @@ static const TDuration SubDomainQuotaWaitDurationMs = TDuration::Seconds(60);
 static constexpr NPersQueue::NErrorCode::EErrorCode InactivePartitionErrorCode = NPersQueue::NErrorCode::WRITE_ERROR_PARTITION_INACTIVE;
 
 void TPartition::ReplyOwnerOk(const TActorContext& ctx, const ui64 dst, const TString& cookie, ui64 seqNo, NWilson::TSpan& span) {
-    LOG_D("TPartition::ReplyOwnerOk. Partition: " << Partition);
+    LOG_D(
+        "TPartition::ReplyOwnerOk");
 
     THolder<TEvPQ::TEvProxyResponse> response = MakeHolder<TEvPQ::TEvProxyResponse>(dst, false);
     NKikimrClient::TResponse& resp = *response->Response;
@@ -57,10 +62,13 @@ void TPartition::ReplyWrite(
     const ui64 offset, const TInstant writeTimestamp, bool already, const ui64 maxSeqNo,
     const TDuration partitionQuotedTime, const TDuration topicQuotedTime, const TDuration queueTime, const TDuration writeTime, NWilson::TSpan& span) {
 
-    LOG_D("TPartition::ReplyWrite. Partition: " << Partition);
+    LOG_D(
+        "TPartition::ReplyWrite");
 
-    PQ_ENSURE(offset <= (ui64)Max<i64>())("Offset is too big", offset);
-    PQ_ENSURE(seqNo <= (ui64)Max<i64>())("SeqNo is too big", seqNo);
+    PQ_ENSURE(offset <= (ui64)Max<i64>(),
+        {"tooBigOffset", offset});
+    PQ_ENSURE(seqNo <= (ui64)Max<i64>(),
+        {"tooBigSeqNo", seqNo});
 
     THolder<TEvPQ::TEvProxyResponse> response = MakeHolder<TEvPQ::TEvProxyResponse>(dst, false);
     NKikimrClient::TResponse& resp = *response->Response;
@@ -100,13 +108,13 @@ void TPartition::HandleOnIdle(TEvPQ::TEvUpdateAvailableSize::TPtr&, const TActor
 }
 
 void TPartition::HandleOnWrite(TEvPQ::TEvUpdateAvailableSize::TPtr&, const TActorContext& ctx) {
-    LOG_T("TPartition::HandleOnWrite TEvUpdateAvailableSize.");
+    LOG_T("TPartition::HandleOnWrite TEvUpdateAvailableSize");
 
     UpdateAvailableSize(ctx);
 }
 
 void TPartition::ProcessChangeOwnerRequest(TAutoPtr<TEvPQ::TEvChangeOwner> ev, const TActorContext& ctx) {
-    LOG_T("TPartition::ProcessChangeOwnerRequest.");
+    LOG_T("TPartition::ProcessChangeOwnerRequest");
 
     auto &owner = ev->Owner;
     auto it = Owners.find(owner);
@@ -137,7 +145,7 @@ void TPartition::ProcessChangeOwnerRequest(TAutoPtr<TEvPQ::TEvChangeOwner> ev, c
 
 
 THashMap<TString, NKikimr::NPQ::TOwnerInfo>::iterator TPartition::DropOwner(THashMap<TString, NKikimr::NPQ::TOwnerInfo>::iterator& it, const TActorContext& ctx) {
-    LOG_D("TPartition::DropOwner.");
+    LOG_D("TPartition::DropOwner");
 
     PQ_ENSURE(ReservedSize >= it->second.ReservedSize);
     ReservedSize -= it->second.ReservedSize;
@@ -153,7 +161,10 @@ THashMap<TString, NKikimr::NPQ::TOwnerInfo>::iterator TPartition::DropOwner(THas
 }
 
 void TPartition::Handle(TEvPQ::TEvChangeOwner::TPtr& ev, const TActorContext& ctx) {
-    LOG_T("TPartition::HandleOnWrite TEvChangeOwner.");
+    LOG_T("TPartition::HandleOnWrite TEvChangeOwner");
+
+    WriteInitThrottledMs.Update(ev->Get()->WriteSessionQuotaWaitTime.MilliSeconds(), ctx.Now());
+    WriteInitSessions.Update(1, ctx.Now());
 
     bool res = OwnerPipes.insert(ev->Get()->PipeClient).second;
     PQ_ENSURE(res);
@@ -162,7 +173,7 @@ void TPartition::Handle(TEvPQ::TEvChangeOwner::TPtr& ev, const TActorContext& ct
 }
 
 void TPartition::ProcessReserveRequests(const TActorContext& ctx) {
-    LOG_T("TPartition::ProcessReserveRequests.");
+    LOG_T("TPartition::ProcessReserveRequests");
 
     const ui64 maxWriteInflightSize = Config.GetPartitionConfig().GetMaxWriteInflightSize();
 
@@ -186,19 +197,21 @@ void TPartition::ProcessReserveRequests(const TActorContext& ctx) {
             continue;
         }
         if (it == Owners.end() || it->second.OwnerCookie != ownerCookie) {
-            ReplyError(ctx, cookie, NPersQueue::NErrorCode::BAD_REQUEST, "ReserveRequest from dead ownership session");
+            ReplyError(ctx, cookie, NPersQueue::NErrorCode::WRONG_COOKIE, "ReserveRequest from dead ownership session");
             ReserveRequests.pop_front();
             continue;
         }
 
         const ui64 currentSize = ReservedSize + WriteInflightSize + WriteCycleSize;
         if (currentSize != 0 && currentSize + size > maxWriteInflightSize) {
-            LOG_D("Reserve processing: maxWriteInflightSize riched. Partition: " << Partition);
+            LOG_D(
+                "Reserve processing: maxWriteInflightSize riched");
             break;
         }
 
         if (WaitingForSubDomainQuota(currentSize)) {
-            LOG_D("Reserve processing: SubDomainOutOfSpace. Partition: " << Partition);
+            LOG_D(
+                "Reserve processing: SubDomainOutOfSpace");
             break;
         }
 
@@ -219,7 +232,12 @@ void TPartition::UpdateWriteBufferIsFullState(const TInstant& now) {
 }
 
 void TPartition::Handle(TEvPQ::TEvReserveBytes::TPtr& ev, const TActorContext& ctx) {
-    LOG_T("TPartition::HandleOnWrite TEvReserveBytes.");
+    LOG_T("TPartition::HandleOnWrite TEvReserveBytes");
+
+    if (ShouldUseDeduplicationQueue() && !ev->Get()->FromDeduplicatedQueue) {
+        Forward(ev, DeduplicationQueueActor);
+        return;
+    }
 
     const TString& ownerCookie = ev->Get()->OwnerCookie;
     TStringBuf owner = TOwnerInfo::GetOwnerFromOwnerCookie(ownerCookie);
@@ -227,7 +245,7 @@ void TPartition::Handle(TEvPQ::TEvReserveBytes::TPtr& ev, const TActorContext& c
 
     auto it = Owners.find(owner);
     if (it == Owners.end() || it->second.OwnerCookie != ownerCookie) {
-        ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::BAD_REQUEST, "ReserveRequest from dead ownership session");
+        ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::WRONG_COOKIE, "ReserveRequest from dead ownership session");
         return;
     }
 
@@ -281,8 +299,63 @@ ui64 CalculateReplyOffset(bool already, bool kafkaDeduplication, ui64 maxOffset,
 }
 
 void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
-    LOG_T("TPartition::AnswerCurrentWrites. Responses.size()=" << Responses.size());
+    LOG_T(
+        "TPartition::AnswerCurrentWrites",
+        {"responsesSize", Responses.size()}
+    );
     const auto now = ctx.Now();
+
+    for (auto it = PendingSchemaChangeResponses.begin(); it != PendingSchemaChangeResponses.end(); ) {
+        auto& pending = *it;
+        if (!pending.IsWrite()) {
+            ++it;
+            continue;
+        }
+        const auto& writeResponse = pending.GetWrite();
+        const auto& scVersion = writeResponse.Msg.SchemaChangeVersion;
+        // Recompute each iteration / after RegisterSourceId: committed may advance mid-scan.
+        if (!scVersion || !IsSchemaChangeVersionReleased(
+                *scVersion, LastEmittedSchemaChange, SourceIdStorage.GetCommittedSchemaChangeVersion()))
+        {
+            ++it;
+            continue;
+        }
+
+        const TDuration queueTime = pending.QueueTime;
+        const TDuration writeTime = now - pending.WriteTimeBaseline;
+        const TString& s = writeResponse.Msg.SourceId;
+        const ui64 seqNo = writeResponse.Msg.SeqNo;
+        const ui16 partNo = writeResponse.Msg.PartNo;
+        const ui16 totalParts = writeResponse.Msg.TotalParts;
+        const TMaybe<i16>& producerEpoch = writeResponse.Msg.ProducerEpoch;
+
+        auto sit = SourceIdStorage.GetInMemorySourceIds().find(s);
+        ui64 maxSeqNo = sit != SourceIdStorage.GetInMemorySourceIds().end() ? sit->second.SeqNo : 0;
+        ui64 maxOffset = sit != SourceIdStorage.GetInMemorySourceIds().end() ? sit->second.Offset : 0;
+
+        if (sit != SourceIdStorage.GetInMemorySourceIds().end() && partNo + 1 == totalParts) {
+            // Change-sender stalls until ReplyWrite, so SeqNo/version should not advance while deferred.
+            // Still take Max / keep newer LastSchemaChange if that invariant ever breaks.
+            const ui64 registerSeqNo = Max(seqNo, sit->second.SeqNo);
+            auto scInfo = SelectSchemaChangeForAck(
+                TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data},
+                sit->second.LastSchemaChange);
+            // Keep the source's last data offset: schema changes do not advance the log.
+            SourceIdStorage.RegisterSourceId(s, sit->second.Updated(
+                registerSeqNo, maxOffset, CurrentTimestamp,
+                std::move(scInfo), producerEpoch));
+        }
+
+        ui64 replyOffset = CalculateReplyOffset(false, writeResponse.Msg.EnableKafkaDeduplication, maxOffset, maxOffset, maxSeqNo, seqNo);
+        ReplyWrite(
+            ctx, writeResponse.Cookie, s, seqNo, partNo, totalParts,
+            replyOffset, CurrentTimestamp, false, maxSeqNo,
+            TDuration::Zero(), TDuration::Zero(), queueTime, writeTime, pending.Span
+        ); // quota tracking is not meaningful for deferred replies
+        it = PendingSchemaChangeResponses.erase(it);
+        // RegisterSourceId may advance committed; re-scan so earlier skipped items can release.
+        it = PendingSchemaChangeResponses.begin();
+    }
 
     ui64 offset = BlobEncoder.EndOffset;
     while (!Responses.empty()) {
@@ -333,20 +406,50 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
                 }
             }
 
+            TMaybe<TRowVersion> scCommittedForDecision;
+
             if (!already && partNo + 1 == totalParts) {
                 if (it == SourceIdStorage.GetInMemorySourceIds().end()) {
                     PQ_ENSURE(!writeResponse.Msg.HeartbeatVersion);
+                    PQ_ENSURE(!writeResponse.Msg.SchemaChangeVersion);
                     TabletCounters.Cumulative()[COUNTER_PQ_SID_CREATED].Increment(1);
                     SourceIdStorage.RegisterSourceId(s, seqNo, offset, CurrentTimestamp, producerEpoch);
                 } else if (const auto& hbVersion = writeResponse.Msg.HeartbeatVersion) {
                     SourceIdStorage.RegisterSourceId(s, it->second.Updated(
                         seqNo, offset, CurrentTimestamp, THeartbeat{*hbVersion, writeResponse.Msg.Data}, producerEpoch));
+                } else if (const auto& scVersion = writeResponse.Msg.SchemaChangeVersion) {
+                    // Snapshot committed before RegisterSourceId: that call can advance
+                    // GetCommittedSchemaChangeVersion() (e.g. last source to reach quorum),
+                    // which must not flip the SeqNo-bump vs defer decision mid-way.
+                    scCommittedForDecision = Max(LastEmittedSchemaChange, SourceIdStorage.GetCommittedSchemaChangeVersion());
+                    if (*scVersion > *scCommittedForDecision) {
+                        // Persist LastSchemaChange without bumping SeqNo until the write is actually ACKed.
+                        SourceIdStorage.RegisterSourceId(s, it->second.Updated(
+                            TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data}));
+                    } else {
+                        SourceIdStorage.RegisterSourceId(s, it->second.Updated(
+                            seqNo, offset, CurrentTimestamp,
+                            TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data}, producerEpoch));
+                    }
                 } else {
                     SourceIdStorage.RegisterSourceId(s, it->second.Updated(
                         seqNo, offset, CurrentTimestamp, producerEpoch));
                 }
 
                 TabletCounters.Cumulative()[COUNTER_PQ_WRITE_OK].Increment(1);
+            }
+
+            const auto& scVersion = writeResponse.Msg.SchemaChangeVersion;
+            // Duplicates do not need quorum gating; the original write already registered.
+            if (scVersion && !already) {
+                const auto committed = scCommittedForDecision
+                    ? *scCommittedForDecision
+                    : Max(LastEmittedSchemaChange, SourceIdStorage.GetCommittedSchemaChangeVersion());
+                if (*scVersion > committed) {
+                    PendingSchemaChangeResponses.emplace_back(std::move(response));
+                    Responses.pop_front();
+                    continue;
+                }
             }
 
             ui64 replyOffset = CalculateReplyOffset(already, writeResponse.Msg.EnableKafkaDeduplication, maxOffset, offset, maxSeqNo, seqNo);
@@ -357,18 +460,21 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
                 PartitionQuotaWaitTimeForCurrentBlob, TopicQuotaWaitTimeForCurrentBlob, queueTime, writeTime, response.Span
             );
 
-            LOG_D("Answering for message sourceid: '" << EscapeC(s)
-                    << "', Topic: '" << TopicName()
-                    << "', Partition: " << Partition
-                    << ", SeqNo: " << seqNo << ", partNo: " << partNo
-                    << ", Offset: " << offset << " is " << (already ? "already written" : "stored on disk")
+            LOG_D(
+                "Answering for message sourceid: Topic: is",
+                {"escapeCS", EscapeC(s)},
+                {"topicName", TopicName()},
+                {"seqNo", seqNo},
+                {"partNo", partNo},
+                {"offset", offset},
+                {"writeStatus", (already ? "already written" : "stored on disk")}
             );
 
             if (PartitionWriteQuotaWaitCounter && !writeResponse.Internal) {
                 PartitionWriteQuotaWaitCounter->IncFor(PartitionQuotaWaitTimeForCurrentBlob.MilliSeconds());
             }
-            if (!already && partNo + 1 == totalParts && !writeResponse.Msg.HeartbeatVersion) {
-                ++offset;
+            if (!already && partNo + 1 == totalParts && !writeResponse.Msg.HeartbeatVersion && !writeResponse.Msg.SchemaChangeVersion) {
+                offset += writeResponse.Msg.LogicalMessageCount;
             }
         } else if (response.IsOwnership()) {
             const auto& r = response.GetOwnership();
@@ -416,7 +522,11 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
 
             ReplyOk(ctx, response.GetCookie(), response.Span);
         } else {
-            Y_ABORT("Unexpected message");
+            PQ_ENSURE(false,
+                {"reason", "Unexpected message"},
+                {"topic", TopicName()},
+                {"cookie", response.GetCookie()},
+                {"index", response.Body.index()});
         }
         Responses.pop_front();
     }
@@ -425,7 +535,7 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
 }
 
 void TPartition::SyncMemoryStateWithKVState(const TActorContext& ctx) {
-    LOG_T("TPartition::SyncMemoryStateWithKVState.");
+    LOG_T("TPartition::SyncMemoryStateWithKVState");
 
     BlobEncoder.SyncHeadKeys();
     BlobEncoder.SyncNewHeadKey();
@@ -434,7 +544,9 @@ void TPartition::SyncMemoryStateWithKVState(const TActorContext& ctx) {
         return;
     }
 
-    PQ_ENSURE(BlobEncoder.EndOffset == BlobEncoder.Head.GetNextOffset())("EndOffset", GetEndOffset())("NextOffset", BlobEncoder.Head.GetNextOffset());
+    PQ_ENSURE(BlobEncoder.EndOffset == BlobEncoder.Head.GetNextOffset(),
+        {"endOffset", GetEndOffset()},
+        {"nextOffset", BlobEncoder.Head.GetNextOffset()});
 
     // a) !CompactedKeys.empty() && NewHead.PackedSize == 0
     // b) !CompactedKeys.empty() && NewHead.PackedSize != 0
@@ -463,6 +575,8 @@ void TPartition::OnHandleWriteResponse(const TActorContext& ctx)
 {
     KVWriteInProgress = false;
 
+    FlushStaleTxMetaDone(ctx);
+
     for (auto& span : TxForPersistSpans) {
         span.End();
     }
@@ -476,7 +590,9 @@ void TPartition::OnHandleWriteResponse(const TActorContext& ctx)
     CurrentPersistRequestSpan.End();
     CurrentPersistRequestSpan = NWilson::TSpan();
     OnProcessTxsAndUserActsWriteComplete(ctx);
+    CompleteReplicationDataWrite(ctx);
     HandleWriteResponse(ctx);
+    NotifyMirrorerPersistDone();
     ProcessTxsAndUserActs(ctx);
     TryRunCompaction();
 
@@ -489,7 +605,7 @@ void TPartition::OnHandleWriteResponse(const TActorContext& ctx)
 
 void TPartition::Handle(TEvPQ::TEvHandleWriteResponse::TPtr&, const TActorContext& ctx)
 {
-    LOG_D("Received TPartition::Handle TEvHandleWriteResponse.");
+    LOG_D("Received TPartition::Handle TEvHandleWriteResponse");
     OnHandleWriteResponse(ctx);
 }
 
@@ -517,7 +633,7 @@ void TPartition::UpdateAfterWriteCounters(bool writeComplete) {
 }
 
 void TPartition::HandleWriteResponse(const TActorContext& ctx) {
-    LOG_T("TPartition::HandleWriteResponse.");
+    LOG_T("TPartition::HandleWriteResponse");
     if (!HaveWriteMsg) {
         return;
     }
@@ -562,14 +678,20 @@ void TPartition::HandleWriteResponse(const TActorContext& ctx) {
     UpdateAvgWriteBytes(WriteNewSize, now);
     UpdateAvgWriteBytes(WriteNewSizeFromSupportivePartitions, now);
 
+    AvgQuotaMessages.Update(WriteNewMessages, now);
+    AvgQuotaMessages.Update(WriteNewMessagesFromSupportivePartitions, now);
+
     for (auto& avg : AvgQuotaBytes) {
         avg.Update(WriteNewSize, now);
         avg.Update(WriteNewSizeFromSupportivePartitions, now);
     }
 
-    LOG_D("TPartition::HandleWriteResponse " <<
-             "writeNewSize# " << WriteNewSize <<
-             " WriteNewSizeFromSupportivePartitions# " << WriteNewSizeFromSupportivePartitions);
+    LOG_D(
+        "TPartition::HandleWriteResponse",
+        {"writeNewSize", WriteNewSize},
+        {"writeNewSizeFromSupportivePartitions", WriteNewSizeFromSupportivePartitions},
+        {"writeNewMessagesFromSupportivePartitions", WriteNewMessagesFromSupportivePartitions}
+    );
 
     if (SupportivePartitionTimeLag) {
         SupportivePartitionTimeLag->UpdateTimestamp(now.MilliSeconds());
@@ -583,7 +705,14 @@ void TPartition::HandleWriteResponse(const TActorContext& ctx) {
     WriteNewSizeUncompressedFull = 0;
     WriteNewMessages = 0;
     WriteNewMessagesInternal = 0;
+    if (!AppData(ctx)->FeatureFlags.GetEnablePQWriteQuotaAccountingFix()) {
+        // Legacy behavior (pre-LOGBROKER-10680): zero the consumed sizes of the in-flight
+        // quota request, undercounting the consumed write quota in kesus.
+        BlobQuotaSize = 0;
+        MessagesQuotaSize = 0;
+    }
     WriteNewSizeFromSupportivePartitions = 0;
+    WriteNewMessagesFromSupportivePartitions = 0;
     UpdateWriteBufferIsFullState(now);
 
     AnswerCurrentWrites(ctx);
@@ -612,7 +741,7 @@ void TPartition::UpdateAvgWriteBytes(ui64 size, const TInstant& now)
 }
 
 void TPartition::ChangeScaleStatusIfNeeded(NKikimrPQ::EScaleStatus scaleStatus) {
-    auto now = TInstant::Now();
+    auto now = TAppData::TimeProvider->Now();
     if (scaleStatus == ScaleStatus || LastScaleRequestTime + TDuration::Seconds(SCALE_REQUEST_REPEAT_MIN_SECONDS) > now) {
         return;
     }
@@ -632,6 +761,12 @@ void TPartition::ChangeScaleStatusIfNeeded(NKikimrPQ::EScaleStatus scaleStatus) 
     Send(TabletActorId, std::move(ev));
 }
 
+bool TPartition::ShouldUseDeduplicationQueue() const {
+    const bool replicatedPartition = ReplicationEnabled(Config);
+    return DeduplicationQueueActor && (!MirroringEnabled(Config)
+        || (replicatedPartition && AppData()->FeatureFlags.GetEnableDstTopicReplicationDisabled()));
+}
+
 void TPartition::HandleOnWrite(TEvPQ::TEvWrite::TPtr& ev, const TActorContext& ctx) {
     LOG_D("Received TPartition::TEvWrite");
 
@@ -641,11 +776,35 @@ void TPartition::HandleOnWrite(TEvPQ::TEvWrite::TPtr& ev, const TActorContext& c
         return;
     }
 
+    const bool replicatedPartition = ReplicationEnabled(Config);
+    const bool replicationDisabled = replicatedPartition
+        && AppData(ctx)->FeatureFlags.GetEnableDstTopicReplicationDisabled();
+
+    const auto& mirrorer = ev->Get()->MirrorerActor;
+    if (mirrorer && replicationDisabled) {
+        DestroyMirrorer();
+
+        ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::ERROR,
+                   "Topic replication is temporarily disabled");
+        return;
+    }
+
+    if (mirrorer && mirrorer != GetActiveMirrorer()) {
+        ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::ERROR, "Mirroring has stopped");
+        return;
+    }
+
+    const bool mirroredPartition = MirroringEnabled(Config) && !replicationDisabled;
+
+    if (ShouldUseDeduplicationQueue() && ev->Get()->ExternalDeduplicationStatus == TEvPQ::TEvWrite::EWriteExternalDeduplicationStatus::Unchecked) {
+        LOG_D("Forwarding TPartition::TEvWrite to DeduplicationQueueActor");
+        Forward(ev, DeduplicationQueueActor);
+        return;
+    }
+
     ui32 sz = std::accumulate(ev->Get()->Msgs.begin(), ev->Get()->Msgs.end(), 0u, [](ui32 sum, const TEvPQ::TEvWrite::TMsg& msg) {
         return sum + msg.Data.size();
     });
-
-    bool mirroredPartition = MirroringEnabled(Config);
 
     if (mirroredPartition && !ev->Get()->OwnerCookie.empty()) {
         ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::BAD_REQUEST,
@@ -681,6 +840,13 @@ void TPartition::HandleOnWrite(TEvPQ::TEvWrite::TPtr& ev, const TActorContext& c
             return;
         }
 
+        if (ev->Get()->ExternalDeduplicationStatus == TEvPQ::TEvWrite::EWriteExternalDeduplicationStatus::Error) {
+            ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::BAD_REQUEST,
+                TStringBuilder() << "Unable to check duplication info in parent partition");
+            DropOwner(it, ctx);
+            return;
+        }
+
         if (ev->Get()->MessageNo != it->second.NextMessageNo) {
             ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::BAD_REQUEST,
                 TStringBuilder() << "reorder in requests, waiting " << it->second.NextMessageNo << ", but got " << ev->Get()->MessageNo);
@@ -712,15 +878,18 @@ void TPartition::HandleOnWrite(TEvPQ::TEvWrite::TPtr& ev, const TActorContext& c
         PQ_ENSURE(!msg.Data.empty());
 
         if (msg.SeqNo > (ui64)Max<i64>()) {
-            LOG_E( "Request to write wrong SeqNo. Partition "
-                << Partition << " sourceId '" << EscapeC(msg.SourceId) << "' seqno " << msg.SeqNo);
+            LOG_E(
+                "Request to write wrong SeqNo. Partition sourceId seqno",
+                {"escapeCMsgSourceId", EscapeC(msg.SourceId)},
+                {"seqNo", msg.SeqNo}
+            );
 
             ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::BAD_REQUEST,
                 TStringBuilder() << "wrong SeqNo " << msg.SeqNo);
             return;
         }
 
-        ui32 sz = msg.Data.size() + msg.SourceId.size() + TClientBlob::OVERHEAD;
+        ui32 sz = msg.GetPayloadSize() + TClientBlob::OVERHEAD;
 
         if (sz > MAX_BLOB_PART_SIZE) {
             ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::BAD_REQUEST,
@@ -738,13 +907,15 @@ void TPartition::HandleOnWrite(TEvPQ::TEvWrite::TPtr& ev, const TActorContext& c
         size += msg.Data.size();
         TString sourceId = msg.SourceId;
         bool needToChangeOffset = msg.PartNo + 1 == msg.TotalParts;
-        EmplacePendingRequest(TWriteMsg{ev->Get()->Cookie, offset, std::move(msg), ev->Get()->InitialSeqNo}, NWilson::TSpan(TWilsonTopic::TopicDetailed, NWilson::TTraceId(ev->TraceId), "Topic.Partition.WriteMessage"), ctx);
+        TWriteMsg write{ev->Get()->Cookie, offset, std::move(msg), ev->Get()->InitialSeqNo};
+        write.MirrorerActor = mirrorer;
+        EmplacePendingRequest(std::move(write), NWilson::TSpan(TWilsonTopic::TopicDetailed, NWilson::TTraceId(ev->TraceId), "Topic.Partition.WriteMessage"), ctx);
         PendingRequests.back().Span.Attribute("source_id", std::move(sourceId));
         if (KVWriteInProgress) { // We are currently writing previous blob
             PendingRequests.back().WaitPreviousWriteSpan = NWilson::TSpan(TWilsonTopic::TopicDetailed, NWilson::TTraceId(PendingRequests.back().Span.GetTraceId()), "Topic.Partition.WaitPreviousWrite");
         }
         if (offset && needToChangeOffset) {
-            ++*offset;
+            *offset += msg.LogicalMessageCount;
         }
     }
     if (WaitingForPreviousBlobQuota() || WaitingForSubDomainQuota()) {
@@ -765,9 +936,9 @@ void TPartition::HandleOnIdle(TEvPQ::TEvRegisterMessageGroup::TPtr& ev, const TA
 }
 
 void TPartition::HandleOnWrite(TEvPQ::TEvRegisterMessageGroup::TPtr& ev, const TActorContext& ctx) {
-    LOG_T("TPartition::HandleOnWrite TEvRegisterMessageGroup.");
+    LOG_T("TPartition::HandleOnWrite TEvRegisterMessageGroup");
 
-    const auto& body = ev->Get()->Body;
+    auto& body = ev->Get()->Body;
 
     auto it = SourceIdStorage.GetInMemorySourceIds().find(body.SourceId);
     if (it != SourceIdStorage.GetInMemorySourceIds().end()) {
@@ -783,6 +954,16 @@ void TPartition::HandleOnWrite(TEvPQ::TEvRegisterMessageGroup::TPtr& ev, const T
             if (!body.AfterSplit) {
                 return ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::BAD_REQUEST,
                     "AfterSplit must be set");
+            }
+            if (Config.GetSplitByPartitionKey() && it->second.KeyRange) {
+                NKikimrPQ::TPartitionKeyRange keyRange;
+                it->second.KeyRange->Serialize(keyRange);
+                if (body.KeyRange && (body.KeyRange->GetFromBound() != keyRange.GetFromBound()
+                        || body.KeyRange->GetToBound() != keyRange.GetToBound())) {
+                    return ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::BAD_REQUEST,
+                        "Key range does not match the split registration");
+                }
+                body.KeyRange = std::move(keyRange);
             }
             break;
         default:
@@ -804,7 +985,7 @@ void TPartition::HandleOnIdle(TEvPQ::TEvDeregisterMessageGroup::TPtr& ev, const 
 }
 
 void TPartition::HandleOnWrite(TEvPQ::TEvDeregisterMessageGroup::TPtr& ev, const TActorContext& ctx) {
-    LOG_T("TPartition::HandleOnWrite TEvDeregisterMessageGroup.");
+    LOG_T("TPartition::HandleOnWrite TEvDeregisterMessageGroup");
 
     const auto& body = ev->Get()->Body;
 
@@ -824,7 +1005,7 @@ void TPartition::HandleOnIdle(TEvPQ::TEvSplitMessageGroup::TPtr& ev, const TActo
 }
 
 void TPartition::HandleOnWrite(TEvPQ::TEvSplitMessageGroup::TPtr& ev, const TActorContext& ctx) {
-    LOG_T("TPartition::HandleOnWrite TEvSplitMessageGroup.");
+    LOG_T("TPartition::HandleOnWrite TEvSplitMessageGroup");
 
     if (ev->Get()->Deregistrations.size() > 1) {
         return ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::BAD_REQUEST,
@@ -869,7 +1050,7 @@ void TPartition::Handle(TEvPQ::TEvProcessChangeOwnerRequests::TPtr&, const TActo
 }
 
 void TPartition::ProcessChangeOwnerRequests(const TActorContext& ctx) {
-    LOG_T("TPartition::ProcessChangeOwnerRequests.");
+    LOG_T("TPartition::ProcessChangeOwnerRequests");
 
     while (!WaitToChangeOwner.empty()) {
         auto &ev = WaitToChangeOwner.front();
@@ -1004,6 +1185,12 @@ void TPartition::ExecRequest(TSplitMessageGroupMsg& msg, ProcessParameters& para
 TPartition::EProcessResult TPartition::PreProcessRequest(TWriteMsg& p,
                                                          TAffectedSourceIdsAndConsumers& affectedSourceIdsAndConsumers)
 {
+    if (p.MirrorerActor && p.MirrorerActor != GetActiveMirrorer()) {
+        WriteInflightSize -= p.Msg.Data.size();
+        ScheduleReplyError(p.Cookie, false, NPersQueue::NErrorCode::ERROR, "Mirroring has stopped");
+        return EProcessResult::ContinueDrop;
+    }
+
     if (!CanWrite()) {
         WriteInflightSize -= p.Msg.Data.size();
         ScheduleReplyError(p.Cookie, false, InactivePartitionErrorCode,
@@ -1096,14 +1283,19 @@ void TPartition::RenameFormedBlobs(const std::deque<TPartitionedBlob::TRenameFor
             }
         }
         if (!zone.DataKeysBody.empty() && zone.CompactedKeys.empty()) {
-            PQ_ENSURE(zone.DataKeysBody.back().Key.GetOffset() + zone.DataKeysBody.back().Key.GetCount() <= x.NewKey.GetOffset())
-                ("LAST KEY", zone.DataKeysBody.back().Key.ToString())
-                ("HeadOffset", zone.Head.Offset)
-                ("NEWKEY", x.NewKey.ToString());
+            PQ_ENSURE(zone.DataKeysBody.back().Key.GetOffset() + zone.DataKeysBody.back().Key.GetCount() <= x.NewKey.GetOffset(),
+                {"lastKey", zone.DataKeysBody.back().Key},
+                {"headOffset", zone.Head.Offset},
+                {"NEWKEY", x.NewKey});
         }
-        LOG_D("writing blob: topic '" << TopicName() << "' partition " << Partition <<
-                 " old key " << x.OldKey.ToString() << " new key " << x.NewKey.ToString() <<
-                 " size " << x.Size << " WTime " << ctx.Now().MilliSeconds());
+        LOG_D(
+            "Writing blob: topic partition old key new key size WTime",
+            {"topicName", TopicName()},
+            {"oldKey", x.OldKey},
+            {"newKey", x.NewKey},
+            {"size", x.Size},
+            {"ctxNowMilliSeconds", ctx.Now().MilliSeconds()}
+        );
 
         zone.CompactedKeys.emplace_back(x.NewKey, x.Size);
     }
@@ -1151,6 +1343,40 @@ void TPartition::TryCorrectStartOffset(TMaybe<ui64> offset)
     }
 }
 
+void TPartition::SendInfoToAutopartitioningManager(const TWriteMsg& p) {
+    if (!p.Msg.PartitionKeys.empty()) {
+        for (const auto& [partitionKey, size] : p.Msg.PartitionKeys) {
+            AutopartitioningManager->OnWrite(p.Msg.SourceId, size, 1, partitionKey);
+        }
+    } else {
+        AutopartitioningManager->OnWrite(p.Msg.SourceId, p.Msg.Data.size(), 1, p.Msg.ChoosePartitionKey);
+    }
+}
+
+bool TPartition::ValidateBatchMessage(const TActorContext& ctx, const TWriteMsg& p) {
+    if (p.Msg.LogicalMessageCount <= 1) {
+        return true;
+    }
+
+    if (!NPQ::IsTopicMessagesBatchingEnabled(ctx)) {
+        CancelOneWriteOnWrite(ctx,
+                              TStringBuilder() << "messages batching is not enabled, partitionId: " << Partition,
+                              p,
+                              NPersQueue::NErrorCode::BAD_REQUEST);
+        return false;
+    }
+
+    if (!p.Msg.MaxSeqNo.has_value()) {
+        CancelOneWriteOnWrite(ctx,
+                              TStringBuilder() << "MaxSeqNo is required for batch messages, partitionId: " << Partition,
+                              p,
+                              NPersQueue::NErrorCode::BAD_REQUEST);
+        return false;
+    }
+
+    return true;
+}
+
 bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKeyValue::TEvRequest* request) {
     Y_DEBUG_ABORT_UNLESS(WriteInflightSize >= p.Msg.Data.size(),
                          "PQ %" PRIu64 ", Partition {%" PRIu32 ", %" PRIu32 "}, WriteInflightSize=%" PRIu64 ", p.Msg.Data.size=%" PRISZT,
@@ -1160,26 +1386,41 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
 
     const auto& ctx = ActorContext();
 
+    if (p.MirrorerActor && p.MirrorerActor != GetActiveMirrorer()) {
+        ScheduleReplyError(p.Cookie, false, NPersQueue::NErrorCode::ERROR, "Mirroring has stopped");
+        return false;
+    }
+
     ui64& curOffset = parameters.CurOffset;
     auto& sourceIdBatch = parameters.SourceIdBatch;
     auto sourceId = sourceIdBatch.GetSource(p.Msg.SourceId);
 
-    AutopartitioningManager->OnWrite(p.Msg.SourceId, p.Msg.Data.size());
+    SendInfoToAutopartitioningManager(p);
 
     TabletCounters.Percentile()[COUNTER_LATENCY_PQ_RECEIVE_QUEUE].IncrementFor(ctx.Now().MilliSeconds() - p.Msg.ReceiveTimestamp);
     //check already written
 
-    ui64 poffset = p.Offset.GetOrElse(curOffset);
+    ui64 defaultOffset = Max(curOffset, BlobEncoder.MirroredOffset);
+    if (AppData(ctx)->PQConfig.HasMinOffset()) {
+        defaultOffset = Max(defaultOffset, AppData(ctx)->PQConfig.GetMinOffset());
+    }
+    const ui64 poffset = p.Offset.GetOrElse(defaultOffset);
 
-    LOG_T("Topic '" << TopicName() << "' partition " << Partition
-            << " process write for '" << EscapeC(p.Msg.SourceId) << "'"
-            << " DisableDeduplication=" << p.Msg.DisableDeduplication
-            << " SeqNo=" << p.Msg.SeqNo
-            << " LocalSeqNo=" << sourceId.SeqNo()
-            << " InitialSeqNo=" << p.InitialSeqNo
-            << " EnableKafkaDeduplication=" << p.Msg.EnableKafkaDeduplication
-            << " ProducerEpoch=" << p.Msg.ProducerEpoch
+    LOG_T(
+        "Topic partition process write",
+        {"topicName", TopicName()},
+        {"sourceId", EscapeC(p.Msg.SourceId)},
+        {"disableDeduplication", p.Msg.DisableDeduplication},
+        {"seqNo", p.Msg.SeqNo},
+        {"localSeqNo", sourceId.SeqNo()},
+        {"initialSeqNo", p.InitialSeqNo},
+        {"enableKafkaDeduplication", p.Msg.EnableKafkaDeduplication},
+        {"producerEpoch", p.Msg.ProducerEpoch}
     );
+
+    if (!ValidateBatchMessage(ctx, p)) {
+        return false;
+    }
 
     if (p.Msg.EnableKafkaDeduplication &&
         sourceId.ProducerEpoch().has_value() && sourceId.ProducerEpoch().value().Defined() &&
@@ -1216,16 +1457,33 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
     if (!p.Msg.DisableDeduplication &&
         ((sourceId.SeqNo() && *sourceId.SeqNo() >= p.Msg.SeqNo) || (p.InitialSeqNo && p.InitialSeqNo.value() >= p.Msg.SeqNo))
     ) {
+        if (p.Msg.MaxSeqNo.has_value() && sourceId.SeqNo() && p.Msg.SeqNo < *sourceId.SeqNo()
+            && *sourceId.SeqNo() < *p.Msg.MaxSeqNo) {
+            CancelOneWriteOnWrite(ctx,
+                                    TStringBuilder() << "Batch write for sourceId: " << EscapeC(p.Msg.SourceId)
+                                    << " is already partially written: written seqNo=" << *sourceId.SeqNo()
+                                    << ", batch startSeqNo=" << p.Msg.SeqNo
+                                    << ", batch endSeqNo=" << *p.Msg.MaxSeqNo,
+                                    p,
+                                    NPersQueue::NErrorCode::BAD_REQUEST);
+            return false;
+        }
+
         if (poffset >= curOffset) {
-            LOG_D("Already written message. Topic: '" << TopicName()
-                    << "' Partition: " << Partition << " SourceId: '" << EscapeC(p.Msg.SourceId)
-                    << "'. Message seqNo: " << p.Msg.SeqNo
-                    << ". InitialSeqNo: " << p.InitialSeqNo
-                    << ". Committed seqNo: " << sourceId.CommittedSeqNo()
-                    << ". Writing seqNo: " << sourceId.UpdatedSeqNo()
-                    << ". EndOffset: " << BlobEncoder.EndOffset << ". CurOffset: " << curOffset << ". Offset: " << poffset
+            LOG_D(
+                "Already written message. Topic: SourceId: Message Committed Writing",
+                {"topicName", TopicName()},
+                {"sourceId", EscapeC(p.Msg.SourceId)},
+                {"seqNo", p.Msg.SeqNo},
+                {"initialSeqNo", p.InitialSeqNo},
+                {"committedSeqNo", sourceId.CommittedSeqNo()},
+                {"updatedSeqNo", sourceId.UpdatedSeqNo()},
+                {"endOffset", BlobEncoder.EndOffset},
+                {"curOffset", curOffset},
+                {"offset", poffset}
             );
-            Y_ENSURE(!p.Internal); // No Already for transactions;
+            PQ_ENSURE(!p.Internal,
+                {"topic", TopicName()}); // No Already for transactions;
             TabletCounters.Cumulative()[COUNTER_PQ_WRITE_ALREADY].Increment(1);
             MsgsDiscarded.Inc();
             TabletCounters.Cumulative()[COUNTER_PQ_WRITE_BYTES_ALREADY].Increment(p.Msg.Data.size());
@@ -1257,12 +1515,42 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
             return false;
         }
 
-        LOG_D("Topic '" << TopicName() << "' partition " << Partition
-                << " process heartbeat sourceId '" << EscapeC(p.Msg.SourceId) << "'"
-                << " version " << *hbVersion
+        LOG_D(
+            "Topic partition process heartbeat sourceId version",
+            {"topicName", TopicName()},
+            {"sourceId", EscapeC(p.Msg.SourceId)},
+            {"hbVersion", *hbVersion}
         );
 
         sourceId.Update(THeartbeat{*hbVersion, p.Msg.Data});
+
+        return true;
+    }
+
+    if (const auto& scVersion = p.Msg.SchemaChangeVersion) {
+        if (!sourceId.SeqNo()) {
+            CancelOneWriteOnWrite(ctx,
+                                    TStringBuilder() << "Cannot apply schema change on unknown sourceId: " << EscapeC(p.Msg.SourceId),
+                                    p,
+                                    NPersQueue::NErrorCode::BAD_REQUEST);
+            return false;
+        }
+        if (!sourceId.Explicit()) {
+            CancelOneWriteOnWrite(ctx,
+                                    TStringBuilder() << "Cannot apply schema change on implicit sourceId: " << EscapeC(p.Msg.SourceId),
+                                    p,
+                                    NPersQueue::NErrorCode::BAD_REQUEST);
+            return false;
+        }
+
+        LOG_D(
+            "Topic partition process schema change sourceId version",
+            {"topicName", TopicName()},
+            {"sourceId", EscapeC(p.Msg.SourceId)},
+            {"scVersion", *scVersion}
+        );
+
+        sourceId.Update(TSchemaChangeInfo{*scVersion, p.Msg.Data});
 
         return true;
     }
@@ -1296,11 +1584,25 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
             return false;
         }
         curOffset = poffset;
+        p.Offset = poffset;
     }
 
-    auto deduplicationResult = DeduplicateByMessageId(p.Msg, curOffset);
+    std::optional<ui64> deduplicationResult;
+    if (p.Msg.ExternalDeduplicationInfo.Status == TEvPQ::TEvWrite::EMessageExternalDeduplicationStatus::Duplicate) {
+        if (const auto originalMessage = p.Msg.ExternalDeduplicationInfo.OriginalPartitionAndOffset; originalMessage.has_value()) {
+            deduplicationResult = originalMessage->Offset;
+        } else {
+            Y_VERIFY_DEBUG_S(false, "Duplicate has no source info");
+            deduplicationResult = 0;
+        }
+    } else {
+        deduplicationResult = DeduplicateByMessageId(p.Msg, curOffset);
+    }
     if (deduplicationResult) {
-        LOG_D("Deduplicate message " << p.Msg.SeqNo << " by MessageDeduplicationId");
+        LOG_D(
+            "Deduplicate message by MessageDeduplicationId",
+            {"seqNo", p.Msg.SeqNo}
+        );
         p.DeduplicatedByMessageId = true;
         p.Offset = deduplicationResult.value();
 
@@ -1342,9 +1644,12 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
                                        MaxBlobSize);
     }
 
-    LOG_D("Topic '" << TopicName() << "' partition " << Partition
-            << " part blob processing sourceId '" << EscapeC(p.Msg.SourceId)
-            << "' seqNo " << p.Msg.SeqNo << " partNo " << p.Msg.PartNo
+    LOG_D(
+        "Topic partition part blob processing sourceId seqNo partNo",
+        {"topicName", TopicName()},
+        {"sourceId", EscapeC(p.Msg.SourceId)},
+        {"seqNo", p.Msg.SeqNo},
+        {"partNo", p.Msg.PartNo}
     );
     TString s;
     if (!BlobEncoder.PartitionedBlob.IsNextPart(p.Msg.SourceId, p.Msg.SeqNo, p.Msg.PartNo, &s)) {
@@ -1354,12 +1659,14 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
 
         return false;
     }
-    WriteNewSizeFull += p.Msg.SourceId.size() + p.Msg.Data.size();
-    WriteNewSizeUncompressedFull += p.Msg.UncompressedSize + p.Msg.SourceId.size();
+    const size_t writeSize = p.Msg.GetPayloadSize();
+    const size_t uncompressedWriteSize = p.Msg.GetUncompressedPayloadSize();
+    WriteNewSizeFull += writeSize;
+    WriteNewSizeUncompressedFull += uncompressedWriteSize;
     if (!p.Internal) {
-        WriteNewSize += p.Msg.SourceId.size() + p.Msg.Data.size();
-        WriteNewSizeUncompressed += p.Msg.UncompressedSize + p.Msg.SourceId.size();
-        WriteNewSizeInternal += p.Msg.External ? 0 : (p.Msg.SourceId.size() + p.Msg.Data.size());
+        WriteNewSize += writeSize;
+        WriteNewSizeUncompressed += uncompressedWriteSize;
+        WriteNewSizeInternal += p.Msg.External ? 0 : writeSize;
     }
     if (p.Msg.PartNo == 0 && !p.Internal) {
         ++WriteNewMessages;
@@ -1378,7 +1685,8 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
     WriteTimestampEstimate = p.Msg.WriteTimestamp > 0 ? TInstant::MilliSeconds(p.Msg.WriteTimestamp) : WriteTimestamp;
     TClientBlob blob(TString{p.Msg.SourceId}, p.Msg.SeqNo, std::move(p.Msg.Data), partData, WriteTimestampEstimate,
                      TInstant::MilliSeconds(p.Msg.CreateTimestamp == 0 ? curOffset : p.Msg.CreateTimestamp),
-                     p.Msg.UncompressedSize, std::move(p.Msg.PartitionKey), std::move(p.Msg.ExplicitHashKey)); //remove curOffset when LB will report CTime
+                     p.Msg.UncompressedSize, std::move(p.Msg.PartitionKey), std::move(p.Msg.ExplicitHashKey),
+                     p.Msg.LogicalMessageCount, p.Msg.IsBatch); //remove curOffset when LB will report CTime
 
     const ui64 writeLagMs =
         (WriteTimestamp - TInstant::MilliSeconds(p.Msg.CreateTimestamp)).MilliSeconds();
@@ -1400,16 +1708,39 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
         newWrite->Key.SetFastWrite();
         AddCmdWriteWithDeferredTimestamp(newWrite, request, ctx);
 
-        LOG_D("Topic '" << TopicName() <<
-                "' partition " << Partition <<
-                " part blob sourceId '" << EscapeC(p.Msg.SourceId) <<
-                "' seqNo " << p.Msg.SeqNo << " partNo " << p.Msg.PartNo <<
-                " result is " << newWrite->Key.ToString() <<
-                " size " << newWrite->Value.size()
+        LOG_D(
+            "Topic partition part blob sourceId seqNo partNo result is size",
+            {"topicName", TopicName()},
+            {"sourceId", EscapeC(p.Msg.SourceId)},
+            {"seqNo", p.Msg.SeqNo},
+            {"partNo", p.Msg.PartNo},
+            {"key", newWrite->Key},
+                    {"valueSize",
+            newWrite->Value.size()}
         );
     }
 
     if (lastBlobPart) {
+        // One multipart message may span several KV write cycles. For example,
+        // A was persisted in a previous cycle; B and C are still pending writes:
+        //
+        //   KV:          tmp_A -> payload_A
+        //   request:     CmdWrite(tmp_B, payload_B), CmdWrite(tmp_C, payload_C)
+        //   formedBlobs: [A: tmp_A -> data_A] [B: tmp_B -> data_B] [C: tmp_C -> data_C]
+        //
+        // RenameTmpCmdWrites changes the keys INSIDE the pending CmdWrite commands
+        // to data_B and data_C and returns curWrites = 2. It does not rename A in KV.
+        // The last curWrites entries of formedBlobs correspond to these pending
+        // writes; only the earlier entries need an actual CmdRename in KV.
+        // Thus RenameFormedBlobs uses i + curWrites < formedBlobs.size():
+        // for three blobs and curWrites = 2, only A (i = 0) needs CmdRename.
+        //
+        //   Resulting request (command order omitted):
+        //     CmdRename(tmp_A -> data_A)
+        //     CmdWrite(data_B, payload_B)
+        //     CmdWrite(data_C, payload_C)
+        //
+        // Parts still in PartitionedBlob.Blobs are handled below via NewHead.
         PQ_ENSURE(BlobEncoder.PartitionedBlob.IsComplete());
         ui32 curWrites = RenameTmpCmdWrites(request);
         PQ_ENSURE(curWrites <= BlobEncoder.PartitionedBlob.GetFormedBlobs().size());
@@ -1445,15 +1776,23 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
 
         PQ_ENSURE(countOfLastParts == 1);
 
-        LOG_D("Topic '" << TopicName() << "' partition " << Partition
-                << " part blob complete sourceId '" << EscapeC(p.Msg.SourceId) << "' seqNo " << p.Msg.SeqNo
-                << " partNo " << p.Msg.PartNo << " FormedBlobsCount " << BlobEncoder.PartitionedBlob.GetFormedBlobs().size()
-                << " NewHead: " << BlobEncoder.NewHead
+        LOG_D(
+            "Topic partition part blob complete sourceId seqNo partNo FormedBlobsCount",
+            {"topicName", TopicName()},
+            {"sourceId", EscapeC(p.Msg.SourceId)},
+            {"seqNo", p.Msg.SeqNo},
+            {"partNo", p.Msg.PartNo},
+            {"blobEncoderPartitionedBlobFormedBlobsSize", BlobEncoder.PartitionedBlob.GetFormedBlobs().size()},
+            {"newHead", BlobEncoder.NewHead}
         );
 
-        sourceId.Update(p.Msg.SeqNo, curOffset, CurrentTimestamp, p.Msg.ProducerEpoch);
+        sourceId.Update(
+            p.Msg.MaxSeqNo.value_or(p.Msg.SeqNo),
+            curOffset,
+            CurrentTimestamp,
+            p.Msg.ProducerEpoch);
 
-        ++curOffset;
+        curOffset += p.Msg.LogicalMessageCount;
         BlobEncoder.ClearPartitionedBlob(Partition, MaxBlobSize);
     }
     return true;
@@ -1466,8 +1805,18 @@ std::pair<TKey, ui32> TPartition::GetNewFastWriteKeyImpl(bool headCleared, ui32 
     BlobEncoder.DataKeysHead[TotalLevels - 1].AddKey(key, BlobEncoder.NewHead.PackedSize);
     PQ_ENSURE(headSize + BlobEncoder.NewHead.PackedSize <= 3 * MaxSizeCheck);
 
+    // Fast write does not retain Head batches or DataKeysHead entries between
+    // write cycles: SyncHeadFastWrite moves persisted keys to DataKeysBody and
+    // clears the levels. Thus the only key here describes the entire NewHead.
+    // Compact reuses the shared level machinery and may promote this single key
+    // through size thresholds; it does not merge it with previously written blobs.
+    // The resulting key still covers exactly NewHead, so SerializeForKey writes
+    // only NewHead batches here (Head is empty).
+    // TODO: Simplify fast write by removing the DataKeysHead insertion and this
+    // Compact call; return {key, NewHead.PackedSize} directly, keeping the relevant
+    // invariant checks. There are no previous head keys to merge in this path.
     auto res = BlobEncoder.Compact(key, headCleared);
-    PQ_ENSURE(res.first.HasSuffix());//may compact some KV blobs from head, but new KV blob is from head too
+    PQ_ENSURE(res.first.HasSuffix());
     PQ_ENSURE(res.second >= BlobEncoder.NewHead.PackedSize); //at least new data must be writed
     PQ_ENSURE(res.second <= MaxBlobSize);
 
@@ -1506,14 +1855,14 @@ void TPartition::AddNewFastWriteBlob(std::pair<TKey, ui32>& res, TEvKeyValue::TE
     }
 
     PQ_ENSURE(BlobEncoder.NewHeadKey.Size == 0);
-    BlobEncoder.NewHeadKey = {key, res.second, CurrentTimestamp, 0, MakeBlobKeyToken(key.ToString())};
+    BlobEncoder.NewHeadKey = {key, res.second, PendingWriteTimestamp, 0, MakeBlobKeyToken(key.ToString())};
 
     WriteCycleSize += write->GetValue().size();
     UpdateWriteBufferIsFullState(ctx.Now());
 }
 
 void TPartition::SetDeadlinesForWrites(const TActorContext& ctx) {
-    LOG_T("TPartition::SetDeadlinesForWrites.");
+    LOG_T("TPartition::SetDeadlinesForWrites");
     auto quotaWaitDurationMs = TDuration::MilliSeconds(AppData(ctx)->PQConfig.GetQuotingConfig().GetQuotaWaitDurationMs());
     if (SubDomainOutOfSpace) {
         quotaWaitDurationMs = quotaWaitDurationMs ? std::min(quotaWaitDurationMs, SubDomainQuotaWaitDurationMs) : SubDomainQuotaWaitDurationMs;
@@ -1526,7 +1875,7 @@ void TPartition::SetDeadlinesForWrites(const TActorContext& ctx) {
 }
 
 void TPartition::Handle(TEvPQ::TEvQuotaDeadlineCheck::TPtr&, const TActorContext& ctx) {
-    LOG_T("TPartition::Handle TEvQuotaDeadlineCheck.");
+    LOG_T("TPartition::Handle TEvQuotaDeadlineCheck");
 
     FilterDeadlinedWrites(ctx);
 }
@@ -1535,7 +1884,7 @@ void TPartition::FilterDeadlinedWrites(const TActorContext& ctx) {
     if (QuotaDeadline == TInstant::Zero() || QuotaDeadline > ctx.Now()) {
         return;
     }
-    LOG_T("TPartition::FilterDeadlinedWrites.");
+    LOG_T("TPartition::FilterDeadlinedWrites");
 
     FilterDeadlinedWrites(ctx, PendingRequests);
 
@@ -1556,7 +1905,7 @@ void TPartition::FilterDeadlinedWrites(const TActorContext& ctx, TMessageQueue& 
             const auto& msg = w.GetWrite().Msg;
 
             TabletCounters.Cumulative()[COUNTER_PQ_WRITE_ERROR].Increment(1);
-            TabletCounters.Cumulative()[COUNTER_PQ_WRITE_BYTES_ERROR].Increment(msg.Data.size() + msg.SourceId.size());
+            TabletCounters.Cumulative()[COUNTER_PQ_WRITE_BYTES_ERROR].Increment(msg.GetPayloadSize());
             Y_DEBUG_ABORT_UNLESS(WriteInflightSize >= msg.Data.size(),
                                  "PQ %" PRIu64 ", Partition {%" PRIu32 ", %" PRIu32 "}, WriteInflightSize=%" PRIu64 ", msg.Data.size=%" PRISZT,
                                  TabletId, Partition.OriginalPartitionId, Partition.InternalPartitionId,
@@ -1598,14 +1947,11 @@ bool TPartition::RequestBlobQuota()
     }
 
     size_t quotaSize = 0;
-    size_t deduplicationIdQuotaSize = 0;
+    size_t messagesQuotaSize = 0;
     for (auto& r : PendingRequests) {
         quotaSize += r.GetWriteSize();
-        if (r.IsWrite()) {
-            auto& write = r.GetWrite();
-            if (write.Msg.MessageDeduplicationId && write.Msg.PartNo == 0) {
-                ++deduplicationIdQuotaSize;
-            }
+        if (r.IsWrite() && r.GetWrite().Msg.PartNo == 0) {
+            ++messagesQuotaSize;
         }
     }
 
@@ -1619,7 +1965,7 @@ bool TPartition::RequestBlobQuota()
     }
 
     RemovePendingRequests(QuotaWaitingRequests);
-    RequestBlobQuota(quotaSize, deduplicationIdQuotaSize);
+    RequestBlobQuota(quotaSize, messagesQuotaSize);
 
     return true;
 }
@@ -1703,11 +2049,17 @@ void TPartition::EndProcessWrites(TEvKeyValue::TEvRequest* request, const TActor
     std::pair<TKey, ui32> res = GetNewFastWriteKey(BlobEncoder.HeadCleared);
     const auto& key = res.first;
 
-    LOG_D("Add new write blob: topic '" << TopicName() << "' partition " << Partition
-            << " compactOffset " << key.GetOffset() << "," << key.GetCount()
-            << " HeadOffset " << BlobEncoder.Head.Offset << " endOffset " << BlobEncoder.EndOffset << " curOffset "
-            << BlobEncoder.NewHead.GetNextOffset() << " " << key.ToString()
-            << " size " << res.second << " WTime " << ctx.Now().MilliSeconds()
+    LOG_D(
+        "Add new write blob: topic partition compactOffset HeadOffset endOffset curOffset size WTime",
+        {"topicName", TopicName()},
+        {"offset", key.GetOffset()},
+        {"count", key.GetCount()},
+        {"blobEncoderHeadOffset", BlobEncoder.Head.Offset},
+        {"blobEncoderEndOffset", BlobEncoder.EndOffset},
+        {"blobEncoderNewHeadNextOffset", BlobEncoder.NewHead.GetNextOffset()},
+        {"key", key},
+        {"second", res.second},
+        {"ctxNowMilliSeconds", ctx.Now().MilliSeconds()}
     );
     AddNewFastWriteBlob(res, request, ctx);
 
@@ -1738,36 +2090,80 @@ void TPartition::BeginAppendHeadWithNewWrites(const TActorContext& ctx)
     Parameters->HeadCleared = (BlobEncoder.Head.PackedSize == 0);
 }
 
+void TPartition::EmitHeartbeat(const THeartbeat& heartbeat, ProcessParameters& parameters, TEvKeyValue::TEvRequest* request)
+{
+    LOG_I(
+        "Topic partition emit heartbeat",
+        {"topicName", TopicName()},
+        {"version", heartbeat.Version}
+    );
+
+    auto hbMsg = TWriteMsg{Max<ui64>() /* cookie */, Nothing(), TEvPQ::TEvWrite::TMsg{
+        .SourceId = NSourceIdEncoding::EncodeSimple(ToString(TabletId)),
+        .SeqNo = 0, // we don't use SeqNo because we disable deduplication
+        .PartNo = 0,
+        .TotalParts = 1,
+        .TotalSize = static_cast<ui32>(heartbeat.Data.size()),
+        .CreateTimestamp = CurrentTimestamp.MilliSeconds(),
+        .ReceiveTimestamp = CurrentTimestamp.MilliSeconds(),
+        .DisableDeduplication = true,
+        .WriteTimestamp = CurrentTimestamp.MilliSeconds(),
+        .Data = heartbeat.Data,
+        .UncompressedSize = 0,
+        .PartitionKey = {},
+        .ExplicitHashKey = {},
+        .External = false,
+        .IgnoreQuotaDeadline = true,
+        .HeartbeatVersion = std::nullopt,
+    }, std::nullopt};
+
+    WriteInflightSize += heartbeat.Data.size();
+    ExecRequest(hbMsg, parameters, request);
+
+    LastEmittedHeartbeat = heartbeat.Version;
+}
+
 void TPartition::EndAppendHeadWithNewWrites(const TActorContext& ctx)
 {
     if (const auto heartbeat = SourceIdBatch->CanEmitHeartbeat()) {
         if (heartbeat->Version > LastEmittedHeartbeat) {
-            LOG_I("Topic '" << TopicName() << "' partition " << Partition
-                    << " emit heartbeat " << heartbeat->Version);
+            EmitHeartbeat(*heartbeat, *Parameters, PersistRequest.Get());
+        }
+    }
 
-            auto hbMsg = TWriteMsg{Max<ui64>() /* cookie */, Nothing(), TEvPQ::TEvWrite::TMsg{
+    if (const auto schemaChange = SourceIdBatch->CanEmitSchemaChange()) {
+        const auto committed = Max(LastEmittedSchemaChange, SourceIdStorage.GetCommittedSchemaChangeVersion());
+        if (schemaChange->Version > committed) {
+            LOG_I(
+                "Topic partition emit schema change",
+                {"topicName", TopicName()},
+                {"version", schemaChange->Version}
+            );
+
+            auto scMsg = TWriteMsg{Max<ui64>() /* cookie */, Nothing(), TEvPQ::TEvWrite::TMsg{
                 .SourceId = NSourceIdEncoding::EncodeSimple(ToString(TabletId)),
                 .SeqNo = 0, // we don't use SeqNo because we disable deduplication
                 .PartNo = 0,
                 .TotalParts = 1,
-                .TotalSize = static_cast<ui32>(heartbeat->Data.size()),
+                .TotalSize = static_cast<ui32>(schemaChange->Data.size()),
                 .CreateTimestamp = CurrentTimestamp.MilliSeconds(),
                 .ReceiveTimestamp = CurrentTimestamp.MilliSeconds(),
                 .DisableDeduplication = true,
                 .WriteTimestamp = CurrentTimestamp.MilliSeconds(),
-                .Data = heartbeat->Data,
+                .Data = schemaChange->Data,
                 .UncompressedSize = 0,
                 .PartitionKey = {},
                 .ExplicitHashKey = {},
                 .External = false,
                 .IgnoreQuotaDeadline = true,
                 .HeartbeatVersion = std::nullopt,
+                .SchemaChangeVersion = std::nullopt, // must be nullopt to avoid re-deferral in AnswerCurrentWrites
             }, std::nullopt};
 
-            WriteInflightSize += heartbeat->Data.size();
-            ExecRequest(hbMsg, *Parameters, PersistRequest.Get());
+            WriteInflightSize += schemaChange->Data.size();
+            ExecRequest(scMsg, *Parameters, PersistRequest.Get());
 
-            LastEmittedHeartbeat = heartbeat->Version;
+            LastEmittedSchemaChange = schemaChange->Version;
         }
     }
 
@@ -1785,10 +2181,11 @@ void TPartition::EndAppendHeadWithNewWrites(const TActorContext& ctx)
 }
 
 void TPartition::RequestQuotaForWriteBlobRequest(size_t dataSize, ui64 cookie) {
-    LOG_D("Send write quota request." <<" Topic: \"" << TopicName() << "\"." <<
-            " Partition: " << Partition << "." <<
-            " Amount: " << dataSize << "." <<
-            " Cookie: " << cookie
+    LOG_D(
+        "Send write quota request. Topic",
+        {"topicName", TopicName()},
+        {"amount", dataSize},
+        {"cookie", cookie}
     );
     Send(WriteQuotaTrackerActor, new TEvPQ::TEvRequestQuota(cookie, nullptr));
 }
@@ -1810,15 +2207,15 @@ bool TPartition::WaitingForSubDomainQuota(const ui64 withSize) const {
     return UserDataSize() + withSize > ReserveSize();
 }
 
-void TPartition::RequestBlobQuota(size_t quotaSize, size_t deduplicationIdQuotaSize)
+void TPartition::RequestBlobQuota(size_t quotaSize, size_t messagesQuotaSize)
 {
-    LOG_T("TPartition::RequestBlobQuota.");
+    LOG_T("TPartition::RequestBlobQuota");
 
     PQ_ENSURE(!WaitingForPreviousBlobQuota());
 
     TopicQuotaRequestCookie = NextTopicWriteQuotaRequestCookie++;
     BlobQuotaSize = quotaSize;
-    DeduplicationIdQuotaSize = deduplicationIdQuotaSize;
+    MessagesQuotaSize = messagesQuotaSize;
     RequestQuotaForWriteBlobRequest(quotaSize, TopicQuotaRequestCookie);
 }
 
@@ -1829,7 +2226,7 @@ void TPartition::ConsumeBlobQuota()
     }
 
     PQ_ENSURE(TopicQuotaRequestCookie != 0);
-    Send(WriteQuotaTrackerActor, new TEvPQ::TEvConsumed(BlobQuotaSize, DeduplicationIdQuotaSize, TopicQuotaRequestCookie, {}));
+    Send(WriteQuotaTrackerActor, new TEvPQ::TEvConsumed(BlobQuotaSize, MessagesQuotaSize, TopicQuotaRequestCookie, {}));
 }
 
 } // namespace NKikimr::NPQ

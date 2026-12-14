@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
@@ -34,7 +35,7 @@ namespace trace
 /**
  * A sampling Decision for a Span to be created.
  */
-enum class Decision
+enum class Decision : std::uint8_t
 {
   // IsRecording() == false, span will not be recorded and all events and attributes will be
   // dropped.
@@ -51,17 +52,17 @@ enum class Decision
  */
 struct SamplingResult
 {
-  Decision decision;
+  Decision decision{Decision::DROP};
   // A set of span Attributes that will also be added to the Span. Can be nullptr.
   std::unique_ptr<const std::map<std::string, opentelemetry::common::AttributeValue>> attributes;
   //  The tracestate used by the span.
   nostd::shared_ptr<opentelemetry::trace::TraceState> trace_state;
 
-  inline bool IsRecording()
+  inline bool IsRecording() const noexcept
   {
     return decision == Decision::RECORD_ONLY || decision == Decision::RECORD_AND_SAMPLE;
   }
-  inline bool IsSampled() { return decision == Decision::RECORD_AND_SAMPLE; }
+  inline bool IsSampled() const noexcept { return decision == Decision::RECORD_AND_SAMPLE; }
 };
 
 /**
@@ -71,7 +72,15 @@ struct SamplingResult
 class Sampler
 {
 public:
+  Sampler() = default;
+
+  Sampler(const Sampler &)            = delete;
+  Sampler(Sampler &&)                 = delete;
+  Sampler &operator=(const Sampler &) = delete;
+  Sampler &operator=(Sampler &&)      = delete;
+
   virtual ~Sampler() = default;
+
   /**
    * Called during Span creation to make a sampling decision.
    *
@@ -86,7 +95,6 @@ public:
    * @return sampling result whether span should be sampled or not.
    * @since 0.1.0
    */
-
   virtual SamplingResult ShouldSample(
       const opentelemetry::trace::SpanContext &parent_context,
       opentelemetry::trace::TraceId trace_id,

@@ -11,6 +11,7 @@
 #include <ydb/core/base/blobstorage.h>
 #include <ydb/core/base/blobstorage_common.h>
 #include <ydb/core/base/subdomain.h>
+#include <ydb/core/protos/config.pb.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/mind/local.h>
@@ -33,6 +34,9 @@
 #include <ydb/core/tablet/tablet_metrics.h>
 
 #include <util/stream/format.h>
+
+#include "named_resources.h"
+#include "outgoing_requests.h"
 
 namespace NKikimr {
 namespace NHive {
@@ -57,6 +61,7 @@ using TResourceNormalizedValues = std::tuple<double, double, double, double>;
 using TOwnerIdxType = NScheme::TPairUi64Ui64;
 using TSubActorId = ui64; // = LocalId part of TActorId
 using TDataCenterPriority = std::unordered_map<TDataCenterId, i32>;
+using TSegmentId = std::tuple<TSubDomainKey, TBridgePileId>;
 
 static constexpr std::size_t MAX_TABLET_CHANNELS = 256;
 
@@ -91,8 +96,10 @@ enum class EBalancerType {
     Emergency,
     SpreadNeighbours,
     Storage,
+    ScatterNamed, // balancing of a named resource, see TBalancerSettings::NamedResource
+    ScatterDataCenter, // balancing of tablet counts between data centers, see THive::CheckDataCenterBalance
 
-    Last = Storage,
+    Last = ScatterDataCenter,
 };
 
 constexpr std::size_t EBalancerTypeSize = static_cast<std::size_t>(EBalancerType::Last) + 1;
@@ -108,6 +115,12 @@ enum class EResourceToBalance {
 };
 
 EResourceToBalance ToResourceToBalance(NMetrics::EResource resource);
+TString EResourceToBalanceName(EResourceToBalance value);
+
+enum class EGroupState {
+    Active,
+    Inactive,
+};
 
 struct ISubActor {
     const TInstant StartTime;
@@ -125,7 +138,22 @@ struct ISubActor {
 
 
 struct TCompleteNotifications {
-    TVector<std::pair<THolder<IEventHandle>, TDuration>> Notifications;
+    struct TNotification {
+        THolder<IEventHandle> Event;
+        TDuration Delay;
+
+        TNotification(IEventHandle* event, TDuration delay = {})
+            : Event(event)
+            , Delay(delay)
+        {
+        }
+
+        TString ToString() const {
+            return TStringBuilder() << Event->Type << " " << Event.Get()->Recipient << " " << Event->ToString();
+        }
+    };
+
+    TVector<TNotification> Notifications;
     TActorId SelfID;
 
     void Reset(const TActorId& selfId) {
@@ -135,7 +163,7 @@ struct TCompleteNotifications {
 
     void Send(const TActorId& recipient, IEventBase* ev, ui32 flags = 0, ui64 cookie = 0) {
         Y_ABORT_UNLESS(!!SelfID);
-        Notifications.emplace_back(new IEventHandle(recipient, SelfID, ev, flags, cookie), TDuration());
+        Notifications.emplace_back(new IEventHandle(recipient, SelfID, ev, flags, cookie));
     }
 
     void Schedule(TDuration duration, IEventBase* ev, ui32 flags = 0, ui64 cookie = 0) {
@@ -148,19 +176,43 @@ struct TCompleteNotifications {
     }
 
     void Send(const TActorContext&) {
-        for (auto& [notification, duration] : Notifications) {
-            if (duration) {
-                TActivationContext::Schedule(duration, std::move(notification));
+        for (auto& notification : Notifications) {
+            if (notification.Delay) {
+                TActivationContext::Schedule(notification.Delay, std::move(notification.Event));
             } else {
-                TActivationContext::Send(std::move(notification));
+                TActivationContext::Send(std::move(notification.Event));
             }
         }
         Notifications.clear();
     }
+
+    TStructuredMessage ToStructuredMessage() const {
+        return YDB_LOG_CREATE_MESSAGE({"notifications", Notifications});
+    }
 };
 
 struct TCompleteActions {
-    std::vector<std::unique_ptr<IActor>> Actors;
+    struct TActorAction {
+        std::unique_ptr<IActor> Actor;
+        std::optional<TStructuredMessage> Description;
+
+        TActorAction(IActor* actor, TStructuredMessage description)
+            : Actor(actor)
+            , Description(description)
+        {
+        }
+
+        TActorAction(IActor* actor)
+            : Actor(actor)
+        {
+        }
+
+        TString ToString() const {
+            return TypeName(*Actor.get());
+        }
+    };
+
+    std::vector<TActorAction> Actors;
     std::vector<std::function<void()>> Callbacks;
 
     void Reset() {
@@ -172,19 +224,30 @@ struct TCompleteActions {
         Actors.emplace_back(actor);
     }
 
+    void RegisterAndTrack(IActor* actor, TStructuredMessage description) {
+        Actors.emplace_back(actor, std::move(description));
+    }
+
     void Callback(std::function<void()> callback) {
         Callbacks.emplace_back(std::move(callback));
     }
 
-    void Run(const TActorContext& ctx) {
+    void Run(const TActorContext& ctx, TRequests& requests) {
         for (auto& callback : Callbacks) {
             callback();
         }
         Callbacks.clear();
-        for (auto& actor : Actors) {
-            ctx.Register(actor.release());
+        for (auto& action : Actors) {
+            auto actorId = ctx.Register(action.Actor.release());
+            if (action.Description) {
+                requests.AddRequest(std::move(*action.Description), actorId);
+            }
         }
         Actors.clear();
+    }
+
+    TStructuredMessage ToStructuredMessage() const {
+        return YDB_LOG_CREATE_MESSAGE({"actors", Actors}, {"callbacksCount", Callbacks.size()});
     }
 };
 
@@ -194,10 +257,27 @@ struct TSideEffects : TCompleteNotifications, TCompleteActions {
         TCompleteNotifications::Reset(selfId);
     }
 
-    void Complete(const TActorContext& ctx) {
-        TCompleteActions::Run(ctx);
+    void Complete(const TActorContext& ctx, TRequests& requests) {
+        TCompleteActions::Run(ctx, requests);
         TCompleteNotifications::Send(ctx);
     }
+
+    TStructuredMessage ToStructuredMessage() const {
+        auto message = TCompleteNotifications::ToStructuredMessage();
+        return message.AppendMessage(TCompleteActions::ToStructuredMessage());
+    }
+};
+
+struct IReassignCallback {
+    virtual IEventBase* MakeEvent(ui64 tabletsDone) = 0;
+
+    virtual ~IReassignCallback() = default;
+};
+
+struct IMoveDataCallback {
+    virtual IEventBase* MakeEvent(bool success, ui64 tabletsDone) = 0;
+
+    virtual ~IMoveDataCallback() = default;
 };
 
 TResourceNormalizedValues NormalizeRawValues(const TResourceRawValues& values, const TResourceRawValues& maximum);
@@ -238,6 +318,15 @@ inline std::tuple<ResourceTypes...> GetStDev(const TVector<std::tuple<ResourceTy
     auto div = sum / values.size();
     auto st_dev = sqrt(div);
     return tuple_cast<ResourceTypes...>::cast(st_dev);
+}
+
+// calls callback for the items of a TSimpleRingBuffer starting from the newest one, at most maxCount of them
+template <typename TBuffer, typename TCallback>
+static void ForEachNewestFirst(const TBuffer& buffer, size_t maxCount, TCallback&& callback) {
+    size_t count = 0;
+    for (size_t i = buffer.TotalSize(); i > buffer.FirstIndex() && count < maxCount; --i, ++count) {
+        callback(buffer[i - 1]);
+    }
 }
 
 extern const std::unordered_map<TTabletTypes::EType, TString> TABLET_TYPE_SHORT_NAMES;
@@ -290,11 +379,38 @@ struct THiveSharedSettings {
 
 using TDrainTarget = std::variant<TNodeId, TBridgePileId>;
 
+enum class ENodeOverloadPolicy {
+    RespectMoveThreshold,
+    AllowAsFallback,
+};
+
 struct TDrainSettings {
     bool Persist = true;
     NKikimrHive::EDrainDownPolicy DownPolicy = NKikimrHive::EDrainDownPolicy::DRAIN_POLICY_KEEP_DOWN_UNTIL_RESTART;
     ui32 DrainInFlight = 0;
     bool Forward = true;
+    ENodeOverloadPolicy OverloadPolicy = ENodeOverloadPolicy::RespectMoveThreshold;
+};
+
+struct TNodeFilter {
+    TVector<TSubDomainKey> AllowedDomains;
+    TVector<TNodeId> AllowedNodes;
+    NKikimrHive::TDataCentersGroup AllowedDataCenters;
+    TSubDomainKey ObjectDomain;
+    TTabletTypes::EType TabletType = TTabletTypes::TypeInvalid;
+    bool MustBePrimaryPile = true;
+    TBridgePileId BackupPileId;
+    ui64 BackupPileAddedGeneration = 0;
+
+    const THive* Hive;
+
+    explicit TNodeFilter(const THive& hive);
+
+    TArrayRef<const TSubDomainKey> GetEffectiveAllowedDomains() const;
+
+    bool IsAllowedDataCenter(TDataCenterId dc) const;
+
+    bool IsAllowedPile(TBridgePileId pile) const;
 };
 
 struct TBalancerSettings {
@@ -305,6 +421,73 @@ struct TBalancerSettings {
     const std::vector<TNodeId> FilterNodeIds = {};
     EResourceToBalance ResourceToBalance = EResourceToBalance::ComputeResources;
     std::optional<TFullObjectId> FilterObjectId;
+    // When set, the balancer moves tablets to even out usage of this named resource
+    // (FilterNodeIds are the source nodes), ResourceToBalance is ignored
+    TString NamedResource;
+    // When set, tablets are moved only to the nodes matching it, in addition to their own filters
+    std::optional<TNodeFilter> TargetNodeFilter;
+    // why this balancer was started, for the log: a short constant kind and the numbers behind the decision
+    TString Trigger = "manual";
+    TString TriggerDetails;
+};
+
+// Why a balancer that would have been started was not, see THive::LogBalancerNotStarted
+enum class EBalancerSuppressReason {
+    PreviousRunNoMovements, // the same balancer type ran last and found nothing to move
+    AnotherBalancerRunning,
+    SubActorActivity,       // drain, fill or another sub-actor is working
+};
+
+TString EBalancerSuppressReasonName(EBalancerSuppressReason value);
+
+// What one balancer run looked at and why it did or did not move tablets
+struct TBalancerRunStats {
+    // Per-tablet outcomes. The balancer walks the nodes again after every move, so Raw sums all passes:
+    // a tablet seen in three passes is counted three times. Unique counts a tablet at most once per counter,
+    // see THiveBalancer::CountTablet.
+    struct TTabletCounters {
+        ui64 TabletsOnNodes = 0;        // running tablets on the considered nodes
+        ui64 TabletsEligible = 0;       // of them, candidates for a move
+        ui64 SkippedPolicy = 0;         // balancer policy forbids or the tablet type is in the ignore list
+        ui64 SkippedDataCenterBalance = 0; // tablet is excluded from data center balancing
+        ui64 SkippedCooldown = 0;       // moved by the balancer recently
+        ui64 SkippedNoMetric = 0;       // no metric of the balanced resource
+        ui64 SkippedPinned = 0;         // the tablet is the reason of its node's load
+        ui64 SkippedObjectFilter = 0;   // not the object being spread
+        ui64 TabletsExamined = 0;       // eligible tablets for which a target node was searched
+        ui64 RejectedNoNode = 0;        // no node could run the tablet
+        ui64 RejectedNotEnoughResources = 0;
+        ui64 RejectedTooManyStarting = 0;
+        ui64 RejectedSameNode = 0;      // the best node is the current one
+        ui64 RejectedNotExpedient = 0;  // a move would not improve the balance
+    };
+
+    // bit positions in TTabletInfo::BalancerRunCounted, one per TTabletCounters field
+    enum class ETabletCounter : ui8 {
+        TabletsOnNodes,
+        TabletsEligible,
+        SkippedPolicy,
+        SkippedDataCenterBalance,
+        SkippedCooldown,
+        SkippedNoMetric,
+        SkippedPinned,
+        SkippedObjectFilter,
+        TabletsExamined,
+        RejectedNoNode,
+        RejectedNotEnoughResources,
+        RejectedTooManyStarting,
+        RejectedSameNode,
+        RejectedNotExpedient,
+    };
+
+    TInstant StartTime;
+    TInstant EndTime;
+    ui64 Passes = 0;
+    ui64 NodesConsidered = 0;       // summed over all passes
+    TTabletCounters Raw;
+    TTabletCounters Unique;
+    ui64 Movements = 0;
+    TString EndReason;              // what ended the run: max movements, all tablets examined, timeout, stop
 };
 
 struct TStorageBalancerSettings {
@@ -321,25 +504,7 @@ struct TBalancerStats {
     ui64 CurrentMaxMovements = 0;
     TInstant LastRunTimestamp;
     ui64 LastRunMovements = 0;
-};
-
-struct TNodeFilter {
-    TVector<TSubDomainKey> AllowedDomains;
-    TVector<TNodeId> AllowedNodes;
-    TVector<TDataCenterId> AllowedDataCenters;
-    TSubDomainKey ObjectDomain;
-    TTabletTypes::EType TabletType = TTabletTypes::TypeInvalid;
-    bool MustBePrimaryPile = true;
-
-    const THive* Hive;
-
-    explicit TNodeFilter(const THive& hive);
-
-    TArrayRef<const TSubDomainKey> GetEffectiveAllowedDomains() const;
-
-    bool IsAllowedDataCenter(TDataCenterId dc) const;
-
-    bool IsAllowedPile(TBridgePileId pile) const;
+    TBalancerRunStats LastRun;
 };
 
 struct TFollowerUpdates {
@@ -396,6 +561,7 @@ struct TMetrics {
     TVector<NKikimrTabletBase::TIopsRecord> GroupWriteIops;
     ui64 ReadIops = 0;
     ui64 WriteIops = 0;
+    TNamedResourceValues NamedResources;
 
     TMetrics& operator+=(const TMetrics& other);
 
@@ -421,50 +587,14 @@ struct TReassignOperation {
     auto* ToEvent() const {
         return new TEvHive::TEvReassignTablet(TabletId, TabletChannels, ForcedGroups, Async);
     }
+
+    auto ToRecord() const {
+        TEvHive::TEvReassignTablet event(TabletId, TabletChannels, ForcedGroups, Async);
+        return std::move(event.Record);
+    }
 };
+
+TFullTabletId ToFullTabletId(TTabletId tabletId);
 
 } // NHive
 } // NKikimr
-
-template <>
-inline void Out<NKikimr::NHive::TCompleteNotifications>(IOutputStream& o, const NKikimr::NHive::TCompleteNotifications& n) {
-    if (!n.Notifications.empty()) {
-        o << "Notifications: ";
-        for (auto it = n.Notifications.begin(); it != n.Notifications.end(); ++it) {
-            if (it != n.Notifications.begin()) {
-                o << ',';
-            }
-            o << Hex(it->first->Type) << " " << it->first.Get()->Recipient << " " << it->first->ToString();
-        }
-    }
-}
-
-template <>
-inline void Out<NKikimr::NHive::TCompleteActions>(IOutputStream& o, const NKikimr::NHive::TCompleteActions& n) {
-    if (!n.Callbacks.empty()) {
-        o << "Callbacks: " << n.Callbacks.size();
-    }
-    if (!n.Actors.empty()) {
-        if (!n.Callbacks.empty()) {
-            o << ' ';
-        }
-        o << "Actions: ";
-        for (auto it = n.Actors.begin(); it != n.Actors.end(); ++it) {
-            if (it != n.Actors.begin()) {
-                o << '.';
-            }
-            o << TypeName(*(it->get()));
-        }
-    }
-}
-
-template <>
-inline void Out<NKikimr::NHive::TSideEffects>(IOutputStream& o, const NKikimr::NHive::TSideEffects& e) {
-    o << '{';
-    o << static_cast<const NKikimr::NHive::TCompleteNotifications&>(e);
-    if (!e.Notifications.empty() && !e.Actors.empty()) {
-        o << ' ';
-    }
-    o << static_cast<const NKikimr::NHive::TCompleteActions&>(e);
-    o << '}';
-}

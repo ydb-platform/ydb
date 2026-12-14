@@ -4,24 +4,29 @@ IF (SANITIZER_TYPE OR NOT OPENSOURCE)
     REQUIREMENTS(ram:32 cpu:4)
 ENDIF()
 
-IF (SANITIZER_TYPE == "thread" OR WITH_VALGRIND)
+IF (SANITIZER_TYPE == "thread")
     SIZE(LARGE)
-    TAG(ya:fat)
+    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
 ELSE()
     SIZE(MEDIUM)
 ENDIF()
 
-
-IF (ARCH_X86_64 AND OS_LINUX)
 SRCS(
     accumulator_ut.cpp
     scalar_layout_converter_ut.cpp
+    scalar_layout_converter_test_enums.h
     block_layout_converter_ut.cpp
     block_layout_converter_sliced_blocks_ut.cpp
-    hash_table_ut.cpp
-    packed_tuple_ut.cpp
     deep_copy_ut.cpp
 )
+
+# These sources also test concrete x86 SIMD implementations.
+IF (ARCH_X86_64 AND OS_LINUX)
+    SRCS(
+        hash_table_ut.cpp
+        packed_tuple_ut.cpp
+    )
+ENDIF()
 
 PEERDIR(
     yql/essentials/public/udf
@@ -34,12 +39,7 @@ PEERDIR(
     yql/essentials/sql/pg_dummy
 )
 
-CFLAGS(
-    -mavx2
-    -mprfchw
-)
-
-ENDIF()
+GENERATE_ENUM_SERIALIZATION(scalar_layout_converter_test_enums.h)
 
 YQL_LAST_ABI_VERSION()
 

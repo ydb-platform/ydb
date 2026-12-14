@@ -7,9 +7,13 @@
 #include <ydb/core/tablet_flat/flat_stat_table.h>
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/table_metrics_settings.pb.h>
 
 #include <util/generic/ptr.h>
 #include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
+
+#include <optional>
 
 namespace NKikimr {
 
@@ -32,23 +36,36 @@ struct TUserTable : public TThrRefBase {
 
         TUserFamily(const NKikimrSchemeOp::TFamilyDescription& family)
             : ColumnCodec(family.GetColumnCodec())
+            , ColumnCodecLevel(family.HasColumnCodecLevel() ? TMaybe<i32>(family.GetColumnCodecLevel()) : TMaybe<i32>())
             , ColumnCache(family.GetColumnCache())
             , ColumnCacheMode(family.GetColumnCacheMode())
+            , StorageConfig(family.GetStorageConfig())
             , OuterThreshold(SaveGetThreshold(family.GetStorageConfig().GetDataThreshold()))
             , ExternalThreshold(SaveGetThreshold(family.GetStorageConfig().GetExternalThreshold()))
             , Storage(family.GetStorage())
             , Codec(ExtractDbCodec(family))
             , Cache(ExtractDbCache(family))
             , CacheMode(ExtractDbCacheMode(family))
+            , IsNamedTier(family.GetIsNamedTier())
+            , KeyIndexInDescriptor(IsNamedTier
+                ? (!family.HasKeyIndexInDescriptor() || family.GetKeyIndexInDescriptor()) : false)
+            , GroupIndexesInDescriptor(IsNamedTier
+                ? (!family.HasGroupIndexesInDescriptor() || family.GetGroupIndexesInDescriptor()) : false)
             , Room(new TStorageRoom(family.GetRoom()))
             , Name(family.GetName())
         {
         }
 
-        void Update(const NKikimrSchemeOp::TFamilyDescription& family) {
+        void Update(const NKikimrSchemeOp::TFamilyDescription& family, bool hasFullRoomMap = false) {
             if (family.HasColumnCodec()) {
                 ColumnCodec = family.GetColumnCodec();
                 Codec = ToDbCodec(ColumnCodec);
+                if (Codec != ECodec::ZSTD) {
+                    ColumnCodecLevel.Clear();
+                }
+            }
+            if (family.HasColumnCodecLevel()) {
+                ColumnCodecLevel = family.GetColumnCodecLevel();
             }
             if (family.HasColumnCache()) {
                 ColumnCache = family.GetColumnCache();
@@ -58,16 +75,49 @@ struct TUserTable : public TThrRefBase {
                 ColumnCacheMode = family.GetColumnCacheMode();
                 CacheMode = ToDbCacheMode(ColumnCacheMode);
             }
+            if (IsNamedTier && family.HasKeyIndexInDescriptor()) {
+                KeyIndexInDescriptor = family.GetKeyIndexInDescriptor();
+            }
+            if (IsNamedTier && family.HasGroupIndexesInDescriptor()) {
+                GroupIndexesInDescriptor = family.GetGroupIndexesInDescriptor();
+            }
             if (family.GetStorageConfig().HasDataThreshold()) {
                 OuterThreshold = SaveGetThreshold(family.GetStorageConfig().GetDataThreshold());
             }
-            if (family.GetStorageConfig().GetExternalThreshold()) {
+            if (family.GetStorageConfig().HasExternalThreshold()) {
                 ExternalThreshold = SaveGetThreshold(family.GetStorageConfig().GetExternalThreshold());
             }
             if (family.HasStorage()) {
                 Storage = family.GetStorage();
             }
-            Room.Reset(new TStorageRoom(family.GetRoom()));
+            if (family.HasStorageConfig()) {
+                const auto& srcStorage = family.GetStorageConfig();
+                if (srcStorage.HasSysLog()) {
+                    StorageConfig.MutableSysLog()->CopyFrom(srcStorage.GetSysLog());
+                }
+                if (srcStorage.HasLog()) {
+                    StorageConfig.MutableLog()->CopyFrom(srcStorage.GetLog());
+                }
+                if (srcStorage.HasData()) {
+                    StorageConfig.MutableData()->CopyFrom(srcStorage.GetData());
+                }
+                if (srcStorage.HasExternal()) {
+                    StorageConfig.MutableExternal()->CopyFrom(srcStorage.GetExternal());
+                }
+                if (srcStorage.HasDataThreshold()) {
+                    StorageConfig.SetDataThreshold(srcStorage.GetDataThreshold());
+                }
+                if (srcStorage.HasExternalThreshold()) {
+                    StorageConfig.SetExternalThreshold(srcStorage.GetExternalThreshold());
+                }
+                if (srcStorage.HasExternalChannelsCount()) {
+                    StorageConfig.SetExternalChannelsCount(srcStorage.GetExternalChannelsCount());
+                }
+            }
+            // SchemeShard omits Room for families assigned to room 0 in a full room map.
+            if (family.HasRoom() || hasFullRoomMap) {
+                Room.Reset(new TStorageRoom(family.GetRoom()));
+            }
         }
 
         static ui32 SaveGetThreshold(ui32 value) {
@@ -82,9 +132,19 @@ struct TUserTable : public TThrRefBase {
             Room = room;
         }
 
+        void SerializeIndexPlacement(NKikimrSchemeOp::TFamilyDescription& family) const {
+            if (IsNamedTier) {
+                family.SetIsNamedTier(true);
+            }
+            family.SetKeyIndexInDescriptor(KeyIndexInDescriptor);
+            family.SetGroupIndexesInDescriptor(GroupIndexesInDescriptor);
+        }
+
         NKikimrSchemeOp::EColumnCodec ColumnCodec;
+        TMaybe<i32> ColumnCodecLevel;
         NKikimrSchemeOp::EColumnCache ColumnCache;
         NKikimrSchemeOp::EColumnCacheMode ColumnCacheMode;
+        NKikimrSchemeOp::TStorageConfig StorageConfig;
         ui32 OuterThreshold;
         ui32 ExternalThreshold;
         NKikimrSchemeOp::EColumnStorage Storage;
@@ -93,7 +153,14 @@ struct TUserTable : public TThrRefBase {
         ECodec Codec;
         ECache Cache;
         ECacheMode CacheMode;
+        bool IsNamedTier;
+        bool KeyIndexInDescriptor;
+        bool GroupIndexesInDescriptor;
         TStorageRoom::TPtr Room;
+
+        ui32 GetCodecLevel() const {
+            return ColumnCodecLevel.GetOrElse(1);
+        }
 
         ui32 MainChannel() const {
             if (!*Room) {
@@ -215,8 +282,9 @@ struct TUserTable : public TThrRefBase {
                 case NKikimrSchemeOp::EColumnCodec::ColumnCodecPlain:
                     return ECodec::Plain;
                 case NKikimrSchemeOp::EColumnCodec::ColumnCodecLZ4:
-                case NKikimrSchemeOp::EColumnCodec::ColumnCodecZSTD: // FIXME: not supported
                     return ECodec::LZ4;
+                case NKikimrSchemeOp::EColumnCodec::ColumnCodecZSTD:
+                    return ECodec::ZSTD;
                 // keep no default
             }
             Y_ENSURE(false, "unexpected");
@@ -267,6 +335,12 @@ struct TUserTable : public TThrRefBase {
         bool IsKey;
         ui32 Family = 0;
         bool NotNull = false;
+        bool SetNotNullInProgress = false;
+        bool IsBuildInProgress = false;
+        // Set when the column default is a sequence: the path as written in the DDL
+        // (possibly relative to the table). The data shard resolves it against its own
+        // table path when it needs to address the sequence.
+        TString DefaultFromSequence;
 
         TUserColumn(NScheme::TTypeInfo type, TString typeMod, TString name, bool isKey = false)
             : Type(type)
@@ -326,6 +400,8 @@ struct TUserTable : public TThrRefBase {
         using EMode = NKikimrSchemeOp::ECdcStreamMode;
         using EFormat = NKikimrSchemeOp::ECdcStreamFormat;
         using EState = NKikimrSchemeOp::ECdcStreamState;
+        using EPartitioningMode = NKikimrSchemeOp::ECdcStreamPartitioningMode;
+        using ECompression = NKikimrSchemeOp::ECdcStreamCompression;
 
         TString Name;
         EMode Mode;
@@ -335,6 +411,11 @@ struct TUserTable : public TThrRefBase {
         TDuration ResolvedTimestampsInterval;
         bool SchemaChanges = false;
         TMaybe<TString> AwsRegion;
+        bool UserSIDs = false;
+        bool TraceIds = false;
+        EPartitioningMode PartitioningMode = NKikimrSchemeOp::ECdcStreamPartitioningModeDirect;
+        ECompression Compression = NKikimrSchemeOp::ECdcStreamCompressionNone;
+        i32 CompressionLevel = 0;
 
         TCdcStream() = default;
 
@@ -346,6 +427,11 @@ struct TUserTable : public TThrRefBase {
             , VirtualTimestamps(streamDesc.GetVirtualTimestamps())
             , ResolvedTimestampsInterval(TDuration::MilliSeconds(streamDesc.GetResolvedTimestampsIntervalMs()))
             , SchemaChanges(streamDesc.GetSchemaChanges())
+            , UserSIDs(streamDesc.GetUserSIDs())
+            , TraceIds(streamDesc.GetTraceIds())
+            , PartitioningMode(streamDesc.GetPartitioningMode())
+            , Compression(streamDesc.GetCompression())
+            , CompressionLevel(streamDesc.HasCompressionLevel() ? streamDesc.GetCompressionLevel() : 0)
         {
             if (const auto& awsRegion = streamDesc.GetAwsRegion()) {
                 AwsRegion = awsRegion;
@@ -356,16 +442,19 @@ struct TUserTable : public TThrRefBase {
     struct TReplicationConfig {
         NKikimrSchemeOp::TTableReplicationConfig::EReplicationMode Mode;
         NKikimrSchemeOp::TTableReplicationConfig::EConsistencyLevel ConsistencyLevel;
+        NKikimrSchemeOp::TTableReplicationConfig::EImportState ImportState;
 
         TReplicationConfig()
             : Mode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE)
             , ConsistencyLevel(NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_UNKNOWN)
+            , ImportState(NKikimrSchemeOp::TTableReplicationConfig::IMPORT_STATE_NONE)
         {
         }
 
         TReplicationConfig(const NKikimrSchemeOp::TTableReplicationConfig& config)
             : Mode(config.GetMode())
             , ConsistencyLevel(config.GetConsistencyLevel())
+            , ImportState(config.GetImportState())
         {
         }
 
@@ -380,6 +469,7 @@ struct TUserTable : public TThrRefBase {
         void Serialize(NKikimrSchemeOp::TTableReplicationConfig& proto) const {
             proto.SetMode(Mode);
             proto.SetConsistencyLevel(ConsistencyLevel);
+            proto.SetImportState(ImportState);
         }
     };
 
@@ -450,6 +540,14 @@ struct TUserTable : public TThrRefBase {
     ui32 ShadowTid = 0;
     TString Name;
     TString Path;
+    struct THnswIndexInfo {
+        Ydb::Table::VectorIndexSettings Settings;
+        ui32 VectorColumnTag = 0;
+        ui64 SchemaVersion = 0;
+    };
+    TMap<TPathId, THnswIndexInfo> HnswIndexes;
+    ui64 HnswInitialBuildId = 0;
+    TInstant HnswInitialBuildDeadline;
     TMap<ui32, TStorageRoom::TPtr> Rooms;
     TMap<ui32, TUserFamily> Families;
     TMap<ui32, TUserColumn> Columns;
@@ -459,6 +557,12 @@ struct TUserTable : public TThrRefBase {
     TReplicationConfig ReplicationConfig;
     TIncrementalBackupConfig IncrementalBackupConfig;
     bool IsBackup = false;
+    // Per-table METRICS_LEVEL override (Unspecified = falls back to the
+    // database-wide TABLES_METRICS_LEVEL default).
+    NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel DetailedMetricsLevel =
+        NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelUnspecified;
+    ui32 UniqueIndexKeySize = 0;
+    NKikimrSchemeOp::ESpecialTableType SpecialTableType = NKikimrSchemeOp::ESpecialTableType::ESpecialTableTypeNone;
 
     TMap<TPathId, TTableIndex> Indexes;
 
@@ -503,7 +607,7 @@ struct TUserTable : public TThrRefBase {
 
     TUserTable() { }
 
-    TUserTable(ui32 localTid, const NKikimrSchemeOp::TTableDescription& descr, ui32 shadowTid); // for create
+    TUserTable(ui32 localTid, NKikimrSchemeOp::TTableDescription descr, ui32 shadowTid); // for create
     TUserTable(const TUserTable& table, const NKikimrSchemeOp::TTableDescription& descr); // for alter
 
     void ApplyCreate(NTabletFlatExecutor::TTransactionContext& txc, const TString& tableName,
@@ -534,6 +638,13 @@ struct TUserTable : public TThrRefBase {
     ui64 GetTableSchemaVersion() const { return TableSchemaVersion; }
     void SetTableSchemaVersion(ui64 schemaVersion);
     bool ResetTableSchemaVersion();
+    bool FinishColumnBuilding();
+
+    NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel GetDetailedMetricsLevel() const {
+        return DetailedMetricsLevel;
+    }
+
+    void UpdateLocalHnswIndex(const NKikimrSchemeOp::TTableDescription& description);
 
     void AddIndex(const NKikimrSchemeOp::TIndexDescription& indexDesc);
     void SwitchIndexState(const TPathId& indexPathId, TTableIndex::EState state);

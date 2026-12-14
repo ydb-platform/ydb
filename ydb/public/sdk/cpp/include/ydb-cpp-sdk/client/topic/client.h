@@ -3,6 +3,7 @@
 #include "control_plane.h"
 #include "read_session.h"
 #include "write_session.h"
+#include "producer.h"
 
 namespace NYdb::inline Dev::NTopic {
 
@@ -49,11 +50,14 @@ public:
     //! Create write session.
     std::shared_ptr<ISimpleBlockingWriteSession> CreateSimpleBlockingWriteSession(const TWriteSessionSettings& settings);
 
-    //! Create simple blocking keyed write session. Experimental feature. DO NOT USE IN PRODUCTION.
-    std::shared_ptr<ISimpleBlockingKeyedWriteSession> CreateSimpleBlockingKeyedWriteSession(const TKeyedWriteSessionSettings& settings);
+    //! Create producer. Experimental feature. DO NOT USE IN PRODUCTION.
+    std::shared_ptr<IProducer> CreateProducer(const TProducerSettings& settings);
 
-    //! Create keyed write session. Experimental feature. DO NOT USE IN PRODUCTION.
-    std::shared_ptr<IKeyedWriteSession> CreateKeyedWriteSession(const TKeyedWriteSessionSettings& settings);
+    //! Create typed producer.
+    template<typename T>
+    std::shared_ptr<TTypedProducer<T>> CreateTypedProducer(const TProducerSettings& settings) {
+        return std::make_shared<TTypedProducer<T>>(CreateProducer(settings));
+    }
 
     //! Create write session.
     std::shared_ptr<IWriteSession> CreateWriteSession(const TWriteSessionSettings& settings);
@@ -61,6 +65,12 @@ public:
     // Commit offset
     TAsyncStatus CommitOffset(const std::string& path, uint64_t partitionId, const std::string& consumerName, uint64_t offset,
         const TCommitOffsetSettings& settings = {});
+
+    // Reset committed offsets for a consumer on all topic partitions
+    // (including inactive). Not atomic across partitions; drops any active
+    // read session for this consumer.
+    TAsyncStatus ResetOffset(const std::string& path, const std::string& consumerName,
+        const TResetOffsetSettings& settings);
 
 protected:
     void OverrideCodec(ECodec codecId, std::unique_ptr<ICodec>&& codecImpl);

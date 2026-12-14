@@ -1,8 +1,9 @@
 #include "type_ann_dict.h"
 #include "type_ann_types.h"
 
-namespace NYql {
-namespace NTypeAnnImpl {
+#include <yql/essentials/core/langver/feature.gen.h>
+
+namespace NYql::NTypeAnnImpl {
 
 constexpr TStringBuf MutDictResourcePrefix = "_MutDict_";
 
@@ -16,7 +17,7 @@ const TTypeAnnotationNode* ConvertDictTypeToMutDictType(const TDictExprType* dic
 }
 
 bool ParseMutDictType(TPositionHandle pos, const TTypeAnnotationNode* type,
-    const TDictExprType*& dictType, TExprContext& ctx, TTypeAnnotationContext& typeCtx) {
+                      const TDictExprType*& dictType, TExprContext& ctx, TTypeAnnotationContext& typeCtx) {
     bool isDynamic;
     auto innerType = GetLinearItemType(*type, isDynamic);
     auto resType = innerType->UserCast<TResourceExprType>(ctx.GetPosition(pos), ctx);
@@ -39,7 +40,7 @@ bool ParseMutDictType(TPositionHandle pos, const TTypeAnnotationNode* type,
     return dictType != nullptr;
 }
 
-}
+} // namespace
 
 const TDictExprType* GetCachedMutDictType(const TStringBuf& resourceTag, const TExprContext& ctx) {
     TStringBuf tag = resourceTag;
@@ -51,12 +52,17 @@ const TDictExprType* GetCachedMutDictType(const TStringBuf& resourceTag, const T
 
 IGraphTransformer::TStatus MutDictCreateWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
     Y_UNUSED(output);
-    if (!CheckLinearLangver(input->Pos(), ctx.Types.LangVer, ctx.Expr)) {
+    if (!EnsureAvailable(input->Pos(), NFeature::LinearTypes, ctx.Expr, ctx.Types)) {
         return IGraphTransformer::TStatus::Error;
     }
 
     if (!EnsureMinArgsCount(*input, 1, ctx.Expr)) {
         return IGraphTransformer::TStatus::Error;
+    }
+
+    if (input->Head().GetTypeAnn() && input->Head().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
+        input->SetTypeAnn(input->Head().GetTypeAnn());
+        return IGraphTransformer::TStatus::Ok;
     }
 
     if (auto status = EnsureTypeRewrite(input->HeadRef(), ctx.Expr); status != IGraphTransformer::TStatus::Ok) {
@@ -66,14 +72,20 @@ IGraphTransformer::TStatus MutDictCreateWrapper(const TExprNode::TPtr& input, TE
     auto type = input->Head().GetTypeAnn()->Cast<TTypeExprType>()->GetType();
     if (type->GetKind() != ETypeAnnotationKind::Dict) {
         ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(input->Head().Pos()), TStringBuilder() << "Expected dict type, but got: "
-            << *type));
+                                                                                             << *type));
         return IGraphTransformer::TStatus::Error;
     }
 
     auto dictType = type->Cast<TDictExprType>();
-    auto status = EnsureDependsOnTailAndRewrite(input, output, ctx.Expr, ctx.Types, 1);
+    bool isUniversal;
+    auto status = EnsureDependsOnTailAndRewrite(input, output, ctx.Expr, ctx.Types, 1, 0, isUniversal);
     if (status != IGraphTransformer::TStatus::Ok) {
         return status;
+    }
+
+    if (isUniversal) {
+        input->SetTypeAnn(ctx.Expr.MakeType<TUniversalExprType>());
+        return IGraphTransformer::TStatus::Ok;
     }
 
     input->SetTypeAnn(ConvertDictTypeToMutDictType(dictType, ctx.Expr));
@@ -82,7 +94,7 @@ IGraphTransformer::TStatus MutDictCreateWrapper(const TExprNode::TPtr& input, TE
 
 IGraphTransformer::TStatus ToMutDictWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
     Y_UNUSED(output);
-    if (!CheckLinearLangver(input->Pos(), ctx.Types.LangVer, ctx.Expr)) {
+    if (!EnsureAvailable(input->Pos(), NFeature::LinearTypes, ctx.Expr, ctx.Types)) {
         return IGraphTransformer::TStatus::Error;
     }
 
@@ -90,14 +102,25 @@ IGraphTransformer::TStatus ToMutDictWrapper(const TExprNode::TPtr& input, TExprN
         return IGraphTransformer::TStatus::Error;
     }
 
+    if (input->Head().GetTypeAnn() && input->Head().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
+        input->SetTypeAnn(input->Head().GetTypeAnn());
+        return IGraphTransformer::TStatus::Ok;
+    }
+
     if (!EnsureDictType(input->Head(), ctx.Expr)) {
         return IGraphTransformer::TStatus::Error;
     }
 
     auto dictType = input->Head().GetTypeAnn()->Cast<TDictExprType>();
-    auto status = EnsureDependsOnTailAndRewrite(input, output, ctx.Expr, ctx.Types, 1);
+    bool isUniversal;
+    auto status = EnsureDependsOnTailAndRewrite(input, output, ctx.Expr, ctx.Types, 1, 0, isUniversal);
     if (status != IGraphTransformer::TStatus::Ok) {
         return status;
+    }
+
+    if (isUniversal) {
+        input->SetTypeAnn(ctx.Expr.MakeType<TUniversalExprType>());
+        return IGraphTransformer::TStatus::Ok;
     }
 
     input->SetTypeAnn(ConvertDictTypeToMutDictType(dictType, ctx.Expr));
@@ -106,7 +129,7 @@ IGraphTransformer::TStatus ToMutDictWrapper(const TExprNode::TPtr& input, TExprN
 
 IGraphTransformer::TStatus FromMutDictWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
     Y_UNUSED(output);
-    if (!CheckLinearLangver(input->Pos(), ctx.Types.LangVer, ctx.Expr)) {
+    if (!EnsureAvailable(input->Pos(), NFeature::LinearTypes, ctx.Expr, ctx.Types)) {
         return IGraphTransformer::TStatus::Error;
     }
 
@@ -135,12 +158,17 @@ IGraphTransformer::TStatus FromMutDictWrapper(const TExprNode::TPtr& input, TExp
 template <bool WithPayload>
 IGraphTransformer::TStatus MutDictBlindOpWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
     Y_UNUSED(output);
-    if (!CheckLinearLangver(input->Pos(), ctx.Types.LangVer, ctx.Expr)) {
+    if (!EnsureAvailable(input->Pos(), NFeature::LinearTypes, ctx.Expr, ctx.Types)) {
         return IGraphTransformer::TStatus::Error;
     }
 
     if (!EnsureArgsCount(*input, 2 + (WithPayload ? 1 : 0), ctx.Expr)) {
         return IGraphTransformer::TStatus::Error;
+    }
+
+    if (input->Head().GetTypeAnn() && input->Head().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
+        input->SetTypeAnn(input->Head().GetTypeAnn());
+        return IGraphTransformer::TStatus::Ok;
     }
 
     if (!EnsureLinearType(*input->Child(0), ctx.Expr)) {
@@ -170,12 +198,17 @@ IGraphTransformer::TStatus MutDictBlindOpWrapper(const TExprNode::TPtr& input, T
 
 IGraphTransformer::TStatus MutDictPopWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
     Y_UNUSED(output);
-    if (!CheckLinearLangver(input->Pos(), ctx.Types.LangVer, ctx.Expr)) {
+    if (!EnsureAvailable(input->Pos(), NFeature::LinearTypes, ctx.Expr, ctx.Types)) {
         return IGraphTransformer::TStatus::Error;
     }
 
     if (!EnsureArgsCount(*input, 2, ctx.Expr)) {
         return IGraphTransformer::TStatus::Error;
+    }
+
+    if (input->Head().GetTypeAnn() && input->Head().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
+        input->SetTypeAnn(input->Head().GetTypeAnn());
+        return IGraphTransformer::TStatus::Ok;
     }
 
     if (!EnsureLinearType(*input->Child(0), ctx.Expr)) {
@@ -202,12 +235,17 @@ IGraphTransformer::TStatus MutDictPopWrapper(const TExprNode::TPtr& input, TExpr
 
 IGraphTransformer::TStatus MutDictContainsWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
     Y_UNUSED(output);
-    if (!CheckLinearLangver(input->Pos(), ctx.Types.LangVer, ctx.Expr)) {
+    if (!EnsureAvailable(input->Pos(), NFeature::LinearTypes, ctx.Expr, ctx.Types)) {
         return IGraphTransformer::TStatus::Error;
     }
 
     if (!EnsureArgsCount(*input, 2, ctx.Expr)) {
         return IGraphTransformer::TStatus::Error;
+    }
+
+    if (input->Head().GetTypeAnn() && input->Head().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
+        input->SetTypeAnn(input->Head().GetTypeAnn());
+        return IGraphTransformer::TStatus::Ok;
     }
 
     if (!EnsureLinearType(*input->Child(0), ctx.Expr)) {
@@ -234,12 +272,17 @@ IGraphTransformer::TStatus MutDictContainsWrapper(const TExprNode::TPtr& input, 
 
 IGraphTransformer::TStatus MutDictHasItemsWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
     Y_UNUSED(output);
-    if (!CheckLinearLangver(input->Pos(), ctx.Types.LangVer, ctx.Expr)) {
+    if (!EnsureAvailable(input->Pos(), NFeature::LinearTypes, ctx.Expr, ctx.Types)) {
         return IGraphTransformer::TStatus::Error;
     }
 
     if (!EnsureArgsCount(*input, 1, ctx.Expr)) {
         return IGraphTransformer::TStatus::Error;
+    }
+
+    if (input->Head().GetTypeAnn() && input->Head().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
+        input->SetTypeAnn(input->Head().GetTypeAnn());
+        return IGraphTransformer::TStatus::Ok;
     }
 
     if (!EnsureLinearType(*input->Child(0), ctx.Expr)) {
@@ -261,12 +304,17 @@ IGraphTransformer::TStatus MutDictHasItemsWrapper(const TExprNode::TPtr& input, 
 
 IGraphTransformer::TStatus MutDictLengthWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
     Y_UNUSED(output);
-    if (!CheckLinearLangver(input->Pos(), ctx.Types.LangVer, ctx.Expr)) {
+    if (!EnsureAvailable(input->Pos(), NFeature::LinearTypes, ctx.Expr, ctx.Types)) {
         return IGraphTransformer::TStatus::Error;
     }
 
     if (!EnsureArgsCount(*input, 1, ctx.Expr)) {
         return IGraphTransformer::TStatus::Error;
+    }
+
+    if (input->Head().GetTypeAnn() && input->Head().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
+        input->SetTypeAnn(input->Head().GetTypeAnn());
+        return IGraphTransformer::TStatus::Ok;
     }
 
     if (!EnsureLinearType(*input->Child(0), ctx.Expr)) {
@@ -288,12 +336,17 @@ IGraphTransformer::TStatus MutDictLengthWrapper(const TExprNode::TPtr& input, TE
 
 IGraphTransformer::TStatus MutDictItemsWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
     Y_UNUSED(output);
-    if (!CheckLinearLangver(input->Pos(), ctx.Types.LangVer, ctx.Expr)) {
+    if (!EnsureAvailable(input->Pos(), NFeature::LinearTypes, ctx.Expr, ctx.Types)) {
         return IGraphTransformer::TStatus::Error;
     }
 
     if (!EnsureArgsCount(*input, 1, ctx.Expr)) {
         return IGraphTransformer::TStatus::Error;
+    }
+
+    if (input->Head().GetTypeAnn() && input->Head().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
+        input->SetTypeAnn(input->Head().GetTypeAnn());
+        return IGraphTransformer::TStatus::Ok;
     }
 
     if (!EnsureLinearType(*input->Child(0), ctx.Expr)) {
@@ -308,8 +361,7 @@ IGraphTransformer::TStatus MutDictItemsWrapper(const TExprNode::TPtr& input, TEx
     auto list = ctx.Expr.MakeType<TListExprType>(
         ctx.Expr.MakeType<TTupleExprType>(TTypeAnnotationNode::TListType{
             dictType->GetKeyType(),
-            dictType->GetPayloadType()})
-    );
+            dictType->GetPayloadType()}));
 
     auto pair = ctx.Expr.MakeType<TTupleExprType>(TTypeAnnotationNode::TListType{
         input->Child(0)->GetTypeAnn(),
@@ -321,12 +373,17 @@ IGraphTransformer::TStatus MutDictItemsWrapper(const TExprNode::TPtr& input, TEx
 
 IGraphTransformer::TStatus MutDictKeysWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
     Y_UNUSED(output);
-    if (!CheckLinearLangver(input->Pos(), ctx.Types.LangVer, ctx.Expr)) {
+    if (!EnsureAvailable(input->Pos(), NFeature::LinearTypes, ctx.Expr, ctx.Types)) {
         return IGraphTransformer::TStatus::Error;
     }
 
     if (!EnsureArgsCount(*input, 1, ctx.Expr)) {
         return IGraphTransformer::TStatus::Error;
+    }
+
+    if (input->Head().GetTypeAnn() && input->Head().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
+        input->SetTypeAnn(input->Head().GetTypeAnn());
+        return IGraphTransformer::TStatus::Ok;
     }
 
     if (!EnsureLinearType(*input->Child(0), ctx.Expr)) {
@@ -339,8 +396,7 @@ IGraphTransformer::TStatus MutDictKeysWrapper(const TExprNode::TPtr& input, TExp
     }
 
     auto list = ctx.Expr.MakeType<TListExprType>(
-        dictType->GetKeyType()
-    );
+        dictType->GetKeyType());
 
     auto pair = ctx.Expr.MakeType<TTupleExprType>(TTypeAnnotationNode::TListType{
         input->Child(0)->GetTypeAnn(),
@@ -352,12 +408,17 @@ IGraphTransformer::TStatus MutDictKeysWrapper(const TExprNode::TPtr& input, TExp
 
 IGraphTransformer::TStatus MutDictPayloadsWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
     Y_UNUSED(output);
-    if (!CheckLinearLangver(input->Pos(), ctx.Types.LangVer, ctx.Expr)) {
+    if (!EnsureAvailable(input->Pos(), NFeature::LinearTypes, ctx.Expr, ctx.Types)) {
         return IGraphTransformer::TStatus::Error;
     }
 
     if (!EnsureArgsCount(*input, 1, ctx.Expr)) {
         return IGraphTransformer::TStatus::Error;
+    }
+
+    if (input->Head().GetTypeAnn() && input->Head().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
+        input->SetTypeAnn(input->Head().GetTypeAnn());
+        return IGraphTransformer::TStatus::Ok;
     }
 
     if (!EnsureLinearType(*input->Child(0), ctx.Expr)) {
@@ -370,8 +431,7 @@ IGraphTransformer::TStatus MutDictPayloadsWrapper(const TExprNode::TPtr& input, 
     }
 
     auto list = ctx.Expr.MakeType<TListExprType>(
-        dictType->GetPayloadType()
-    );
+        dictType->GetPayloadType());
 
     auto pair = ctx.Expr.MakeType<TTupleExprType>(TTypeAnnotationNode::TListType{
         input->Child(0)->GetTypeAnn(),
@@ -384,7 +444,7 @@ IGraphTransformer::TStatus MutDictPayloadsWrapper(const TExprNode::TPtr& input, 
 template <bool WithPayload>
 IGraphTransformer::TStatus DictBlindOpWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
     Y_UNUSED(output);
-    if (!CheckLinearLangver(input->Pos(), ctx.Types.LangVer, ctx.Expr)) {
+    if (!EnsureAvailable(input->Pos(), NFeature::LinearTypes, ctx.Expr, ctx.Types)) {
         return IGraphTransformer::TStatus::Error;
     }
 
@@ -414,12 +474,14 @@ IGraphTransformer::TStatus DictBlindOpWrapper(const TExprNode::TPtr& input, TExp
     }
 
     if (type->GetKind() != ETypeAnnotationKind::Dict) {
-        ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(input->Head().Pos()), TStringBuilder()
-            << "Expected dict or optional of dict, but got: " << *input->Head().GetTypeAnn()));
+        ctx.Expr.AddError(TIssue(
+            ctx.Expr.GetPosition(input->Head().Pos()),
+            TStringBuilder() << "Expected dict or optional of dict, but got: " << *input->Head().GetTypeAnn()));
         return IGraphTransformer::TStatus::Error;
     }
 
     if (isOptional) {
+        // clang-format off
         output = AddChildren(ctx.Expr.Builder(input->Pos())
             .Callable("Map")
                 .Add(0, input->HeadPtr())
@@ -430,6 +492,7 @@ IGraphTransformer::TStatus DictBlindOpWrapper(const TExprNode::TPtr& input, TExp
                     .Seal()
                 .Seal()
             .Seal().Build();
+        // clang-format on
         return IGraphTransformer::TStatus::Repeat;
     }
 
@@ -456,6 +519,4 @@ template IGraphTransformer::TStatus MutDictBlindOpWrapper<false>(const TExprNode
 template IGraphTransformer::TStatus DictBlindOpWrapper<true>(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx);
 template IGraphTransformer::TStatus DictBlindOpWrapper<false>(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx);
 
-
-} // namespace NTypeAnnImpl
-} // namespace NYql
+} // namespace NYql::NTypeAnnImpl

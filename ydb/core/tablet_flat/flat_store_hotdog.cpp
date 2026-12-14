@@ -4,7 +4,7 @@
 #include "flat_part_overlay.h"
 
 #include <ydb/core/base/tablet.h>
-#include <ydb/core/tablet_flat/flat_executor.pb.h>
+#include <ydb/core/tablet_flat/protos/flat_executor.pb.h>
 #include <ydb/core/tablet_flat/protos/flat_table_part.pb.h>
 #include <util/generic/xrange.h>
 
@@ -40,7 +40,7 @@ void TPageCollectionProtoHelper::Do(TBundle *bundle, const TPartComponents &pc)
     bundle->MutablePageCollections()->Reserve(pc.PageCollectionComponents.size());
 
     for (auto &one : pc.PageCollectionComponents)
-        Bundle(bundle->AddPageCollections(), one.LargeGlobId, one.PageCollection.Get());
+        Bundle(bundle->AddPageCollections(), one.LargeGlobId, one.RawMeta);
 
     if (auto &legacy = pc.Legacy)
         bundle->SetLegacy(legacy);
@@ -58,12 +58,13 @@ void TPageCollectionProtoHelper::Do(TBundle *bundle, const NTable::TPartView &pa
     auto *part = partView.As<NTable::TPartStore>();
 
     Y_ENSURE(part, "Cannot cast TPart to page collection backed up part");
-    Y_ENSURE(part->Label == part->PageCollections[0]->PageCollection->Label());
+    Y_ENSURE(part->Label == part->GetPageCollection(0)->Label());
 
-    bundle->MutablePageCollections()->Reserve(part->PageCollections.size());
+    bundle->MutablePageCollections()->Reserve(part->GetPageCollectionCount());
 
-    for (auto &cache : part->PageCollections)
-        Bundle(bundle->AddPageCollections(), *cache);
+    for (ui32 slot : xrange(part->GetPageCollectionCount())) {
+        Bundle(bundle->AddPageCollections(), *part->GetPageCollection(slot));
+    }
 
     if (auto legacy = NTable::TOverlay{ partView.Screen, nullptr }.Encode()) {
         bundle->SetLegacy(std::move(legacy));
@@ -102,9 +103,10 @@ void TPageCollectionProtoHelper::Do(TBundle *bundle, const TIntrusiveConstPtr<NT
     bundle->SetEpoch(partStore->Epoch.ToProto());
 }
 
-void TPageCollectionProtoHelper::Bundle(NKikimrExecutorFlat::TPageCollection *pageCollectionProto, const TPrivatePageCache::TPageCollection &pageCollection_)
+void TPageCollectionProtoHelper::Bundle(
+    NKikimrExecutorFlat::TPageCollection* pageCollectionProto, const NPageCollection::IPageCollection& pageCollection_)
 {
-    auto *pageCollection = CheckedCast<const NPageCollection::TPageCollection*>(pageCollection_.PageCollection.Get());
+    auto* pageCollection = CheckedCast<const NPageCollection::TPageCollection*>(&pageCollection_);
 
     return Bundle(pageCollectionProto, pageCollection->LargeGlobId, pageCollection);
 }
@@ -115,10 +117,18 @@ void TPageCollectionProtoHelper::Bundle(
         const TLargeGlobId &largeGlobId,
         const NPageCollection::TPageCollection *pack)
 {
+    return Bundle(pageCollectionProto, largeGlobId, pack ? pack->Meta.Raw : TSharedData());
+}
+
+void TPageCollectionProtoHelper::Bundle(
+        NKikimrExecutorFlat::TPageCollection *pageCollectionProto,
+        const TLargeGlobId &largeGlobId,
+        const TSharedData &rawMeta)
+{
     TLargeGlobIdProto::Put(*pageCollectionProto->MutableLargeGlobId(), largeGlobId);
 
-    if (PutMeta && pack) {
-        pageCollectionProto->SetMeta(pack->Meta.Raw.ToString());
+    if (PutMeta && rawMeta) {
+        pageCollectionProto->SetMeta(rawMeta.ToString());
     }
 }
 
@@ -133,7 +143,7 @@ NTable::TPartComponents TPageCollectionProtoHelper::MakePageCollectionComponents
         auto& item = components.emplace_back();
         item.LargeGlobId = TLargeGlobIdProto::Get(pageCollection.GetLargeGlobId());
         if (pageCollection.HasMeta()) {
-            item.ParsePageCollection(TSharedData::Copy(pageCollection.GetMeta()));
+            item.RawMeta = TSharedData::Copy(pageCollection.GetMeta());
         }
     }
 
@@ -148,7 +158,7 @@ NTable::TPartComponents TPageCollectionProtoHelper::MakePageCollectionComponents
         }
     }
 
-    return NTable::TPartComponents{ std::move(components), std::move(opaque), std::move(opaqueExt), epoch };
+    return NTable::TPartComponents{ std::move(components), std::move(opaque), std::move(opaqueExt), { }, epoch };
 }
 
 }

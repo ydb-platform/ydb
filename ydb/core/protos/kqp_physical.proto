@@ -6,23 +6,31 @@ option java_package = "ru.yandex.kikimr.proto";
 
 import "google/protobuf/any.proto";
 import "ydb/core/protos/flat_scheme_op.proto";
+import "ydb/core/scheme/protos/pathid.proto";
 
+
+import "ydb/core/protos/kqp_physical_types.proto";
+import "ydb/core/protos/kqp_table_sink.proto";
 import "ydb/core/protos/kqp_tablemetadata.proto";
 import "ydb/library/mkql_proto/protos/minikql.proto";
 import "ydb/library/yql/dq/proto/dq_tasks.proto";
 import "ydb/public/api/protos/ydb_table.proto";
 import "ydb/public/api/protos/ydb_value.proto";
 import "ydb/core/protos/index_builder.proto";
+import "ydb/core/protos/forced_compaction.proto";
+import "ydb/core/protos/set_column_constraint.proto";
 import "ydb/core/protos/sys_view_types.proto";
 
 enum EIsolationLevel {
     ISOLATION_LEVEL_UNDEFINED = 0;
     ISOLATION_LEVEL_SERIALIZABLE = 1;
-    ISOLATION_LEVEL_READ_COMMITTED = 2;
-    ISOLATION_LEVEL_READ_UNCOMMITTED = 3;
+    ISOLATION_LEVEL_ONLINE_RO = 2;
+    ISOLATION_LEVEL_INCONSISTENT_ONLINE_RO = 3;
     ISOLATION_LEVEL_READ_STALE = 4;
     ISOLATION_LEVEL_SNAPSHOT_RO = 5;
     ISOLATION_LEVEL_SNAPSHOT_RW = 6;
+    ISOLATION_LEVEL_READ_COMMITTED_RW = 7;
+    ISOLATION_LEVEL_STRICT_SERIALIZABLE = 8;
 };
 
 message TKqpPhyExternalBinding {
@@ -100,6 +108,9 @@ message TKqpPhyColumn {
     // operation.
     optional bool IsBuildInProgress = 7;
     optional TKqpPhySequenceId DefaultFromSequencePathId = 8;
+    // flag that indicates that column is currently under the set not null
+    // operation.
+    optional bool SetNotNullInProgress = 9;
 }
 
 enum EKqpPhyTableKind {
@@ -108,14 +119,6 @@ enum EKqpPhyTableKind {
     TABLE_KIND_OLAP = 2;
     TABLE_KIND_SYS_VIEW = 3;
     TABLE_KIND_EXTERNAL = 4;
-}
-
-message TKqpPhyTableId {
-    string Path = 1;
-    uint64 OwnerId = 2;
-    uint64 TableId = 3;
-    string SysView = 4;
-    uint64 Version = 5;
 }
 
 message TKqpPhyTable {
@@ -203,6 +206,8 @@ message TKqpPhyOpReadOlapRanges {
     repeated string GroupByColumnNames = 14;
     // If set, only data from the specified tablet will be processed
     optional uint64 TabletId = 15;
+    // Each shard supplies a separate PK-ordered stream.
+    bool RequireSortedRead = 16;
 }
 
 message TKqpPhyOpReadRanges {
@@ -230,6 +235,9 @@ message TKqpPhyTableOperation {
         TKqpPhyOpReadOlapRanges ReadOlapRange = 7;
         TKqpPhyOpReadRanges ReadRanges = 8;
     }
+
+    // Estimated number of rows to read, from query optimizer statistics.
+    double EstimatedRows = 9;
 }
 
 message TKqpPhyCnUnionAll {
@@ -293,6 +301,7 @@ enum EStreamLookupStrategy {
     JOIN = 2;
     SEMI_JOIN = 3;
     UNIQUE = 4;
+    LOCK_AND_LOOKUP = 5;
 };
 
 message TKqpPhyVectorTopK {
@@ -303,6 +312,9 @@ message TKqpPhyVectorTopK {
     TKqpPhyValue TargetVector = 3;
     TKqpPhyValue Limit = 4;
     repeated uint32 DistinctColumns = 5;
+    NKikimrProto.TPathID HnswIndexId = 6;
+    // Absent means NKMeans::DefaultHnswEfSearch; proto3 cannot declare a nonzero default.
+    optional uint32 HnswEfSearch = 7;
 }
 
 message TKqpPhyCnStreamLookup {
@@ -317,9 +329,26 @@ message TKqpPhyCnStreamLookup {
     uint32 AllowNullKeysPrefixSize = 9;
     bool IsTableImmutable = 10;
     TKqpPhyVectorTopK VectorTopK = 11;
+    repeated string InputColumns = 12;
+    // RowSeqNo cookie wire format version (0 = legacy, 1 = fixed bit budget).
+    uint32 CookieFormatVersion = 13;
+    bool LookupJoinUniqueKeys = 14;
 }
 
 message TKqpPhyCnVectorResolve {
+    enum EIndexType {
+        INDEX_TYPE_UNSPECIFIED = 0;
+        INDEX_TYPE_KMEANS_TREE = 1;
+        INDEX_TYPE_HNSW = 2;
+    }
+
+    enum EOperation {
+        OPERATION_UNSPECIFIED = 0;
+        OPERATION_UPSERT = 1;
+        OPERATION_DELETE = 2;
+    }
+
+    reserved 13, 14;
     optional Ydb.Table.VectorIndexSettings IndexSettings = 1;
     TKqpPhyTableId Table = 2;
     TKqpPhyTableId LevelTable = 3;
@@ -332,6 +361,31 @@ message TKqpPhyCnVectorResolve {
     optional uint32 RootClusterColumnIndex = 10;
     optional uint32 OverlapClusters = 11;
     optional double OverlapRatio = 12;
+    EIndexType IndexType = 15;
+    EOperation Operation = 16;
+}
+
+message TKqpPhyCnVectorSearch {
+    optional Ydb.Table.VectorIndexSettings IndexSettings = 1;
+    TKqpPhyTableId Table = 2;          // Main table
+    TKqpPhyTableId LevelTable = 3;     // indexImplLevelTable
+    TKqpPhyTableId PostingTable = 4;   // indexImplPostingTable
+    repeated string Columns = 5;       // Output columns requested from the main table
+    bytes InputType = 6;               // Serialized MiniKQL item type of the target vector input
+    bytes OutputType = 7;              // Serialized MiniKQL item type of the output row
+    TKqpPhyValue TopK = 8;             // LIMIT (top-K); literal or query parameter
+    uint32 LevelTop = 9;               // KMeansTreeSearchTopSize
+    uint32 OverlapClusters = 10;
+    uint32 Levels = 11;                // Number of KMeans tree levels
+    uint32 VectorColumnIndex = 12;     // Index of the embedding column in Columns
+    // Prefixed index: the transform input carries, per prefix group, the root
+    // __ydb_parent id alongside the target vector.
+    bool HasPrefix = 13;
+    NKikimrProto.TPathID HnswIndexId = 14;
+    // Unprefixed hnsw searches every partition-local graph.
+    bool FullRangeHnsw = 15;
+    // Absent means NKMeans::DefaultHnswEfSearch; proto3 cannot declare a nonzero default.
+    optional uint32 HnswEfSearch = 16;
 }
 
 message TKqpPhyCnSequencer {
@@ -369,6 +423,15 @@ message TKqpPhyCnDqSourceStreamLookup {
     uint64 MaxDelayedRows = 14;
     bool IsMultiGet = 15;
     bool IsMultiMatches = 16;
+    optional uint64 FullscanLimit = 17;
+
+    enum EShuffleMode {
+        DEFAULT = 0;
+        OFF = 1;
+        MAP = 2;
+        HASH = 3;
+    }
+    EShuffleMode ShuffleMode = 18;
 }
 
 message TKqpPhyConnection {
@@ -391,13 +454,46 @@ message TKqpPhyConnection {
         TKqpPhyCnParallelUnionAll ParallelUnionAll = 15;
         TKqpPhyCnVectorResolve VectorResolve = 16;
         TKqpPhyCnDqSourceStreamLookup DqSourceStreamLookup = 17;
+        TKqpPhyCnVectorSearch VectorSearch = 18;
     };
 }
 
 message TKqpFullTextSource {
     message TKqpQuerySettings {
         repeated NKikimrKqp.TKqpColumnMetadataProto Columns = 1;
-        TKqpPhyValue QueryValue = 2;
+        repeated TKqpPhyValue QueryValue = 2;
+
+        message TQueryToken {
+            optional bytes Token = 1;
+            optional string ParamName = 2;
+        }
+
+        // Pre-compiled tokens extracted from jsonpath at query compile time (JSON index only)
+        repeated TQueryToken Tokens = 3;
+
+        // Equality bindings for the index prefix columns (KeyColumnNames[0..n-2]).
+        // Each value is a literal or $param expression resolved at task build time.
+        message TPrefixColumn {
+            optional NKikimrKqp.TKqpColumnMetadataProto Column = 1;
+            optional TKqpPhyValue Value = 2;
+        }
+        repeated TPrefixColumn PrefixColumns = 4;
+
+        message TPatternQuery {
+            enum EMatchMode {
+                LIKE = 0;
+                EXACT = 1;
+                STARTS_WITH = 2;
+                ENDS_WITH = 3;
+                CONTAINS = 4;
+                ILIKE = 5;
+                REGEX = 6;
+            }
+            optional TKqpPhyValue Pattern = 1;
+            optional bytes Escape = 2;
+            optional EMatchMode Mode = 3;
+        }
+        repeated TPatternQuery PatternQueries = 5;
     }
 
     message TIndexTable {
@@ -424,6 +520,21 @@ message TKqpFullTextSource {
     TKqpPhyValue BFactor = 11;
     TKqpPhyValue DefaultOperator = 12;
     TKqpPhyValue MinimumShouldMatch = 13;
+    TKqpPhyValue Mode = 14;
+
+    optional EKqpFullTextIndexType IndexType = 15;
+
+    // When fulltext index uses __ydb_row_id as doc_id, this is the unique secondary index impl table
+    // (keyed by __ydb_row_id, value = main-table PK columns) used to resolve __ydb_row_id -> PK at read time.
+    optional TIndexTable UniqueIndexImplTable = 16;
+
+    optional bool MainTableCovered = 17;
+}
+
+message TKqpReadSampling {
+    double Rate = 1;
+    uint64 Seed = 2;
+    uint32 MemtableStride = 3;
 }
 
 message TKqpReadRangesSource {
@@ -443,6 +554,19 @@ message TKqpReadRangesSource {
     bool IsTableImmutable = 10;
     // Vector top-K pushdown for brute force vector search
     TKqpPhyVectorTopK VectorTopK = 11;
+    TKqpReadSampling Sampling = 12;
+}
+
+message TKqpSysViewSource {
+    TKqpPhyTableId Table = 1;
+    repeated TKqpPhyColumnId Columns = 2;
+    TKqpPhyValue ItemsLimit = 3;
+    bool Reverse = 4;
+
+    oneof RangesExpr {
+        TKqpPhyParamValue Ranges = 5;
+        TKqpPhyKeyRange KeyRange = 6;
+    }
 }
 
 message TKqpExternalSource {
@@ -470,6 +594,7 @@ message TKqpSource {
         TKqpReadRangesSource ReadRangesSource = 3;
         TKqpExternalSource ExternalSource = 4;
         TKqpFullTextSource FullTextSource = 5;
+        TKqpSysViewSource SysViewSource = 6;
     }
 }
 
@@ -482,8 +607,16 @@ message TKqpExternalSink {
 }
 
 message TKqpInternalSink {
+    // TODO(#60562): Once all saved script graphs have been migrated or expired after rollout,
+    //               remove these legacy fields and reserve their numbers and names.
     string Type = 1;
     google.protobuf.Any Settings = 2;
+
+    // new representation
+    oneof TypedSettings {
+        NKikimrKqp.TKqpTableSinkSettings TableSinkSettings = 3;
+        NKikimrKqp.TKqpTableTruncateSettings TableTruncateSettings = 4;
+    }
 }
 
 message TKqpSink {
@@ -493,6 +626,21 @@ message TKqpSink {
         TKqpExternalSink ExternalSink = 2;
         TKqpInternalSink InternalSink = 3;
     }
+}
+
+message TKqpOutputTransform {
+    uint32 OutputIndex = 1;
+
+    bytes InputType = 2;
+    bytes OutputType = 3;
+
+    oneof Type {
+        TKqpInternalSink InternalSink = 4;
+    }
+}
+
+message TKqpControlPlaneSettings {
+    string Type = 1;
 }
 
 message TKqpPhyStage {
@@ -512,6 +660,12 @@ message TKqpPhyStage {
     uint32 TaskCount = 14;
     double StageCost = 15;
     bool IsShuffleEliminated = 16;
+    // Estimated number of rows produced by this stage, from query optimizer statistics.
+    double EstimatedRows = 19;
+    repeated TKqpOutputTransform OutputTransforms = 17;
+    map<string, TKqpControlPlaneSettings> StageControlPlaneActors = 18;
+    // Per-stage WASM UDF module names (from TCoUdf)
+    repeated string WasmUdfModules = 20;
 }
 
 message TKqpPhyResult {
@@ -526,6 +680,7 @@ message TKqpPhyResult {
 message TKqpAnalyzeOperation {
     string TablePath = 1;
     repeated string Columns = 2;
+    double SampleRate = 3;
 }
 
 message TKqpPhyMetadataOperation {
@@ -539,11 +694,25 @@ message TKqpPhyMetadataOperation {
     optional bool SuccessOnAlreadyExists = 3;
 }
 
+message TKqpKillSession {
+    oneof Target {
+        string SessionId = 1;
+        string SessionIdParameter = 2;
+    }
+}
+
+message TKqpChecksumPublication {
+    string Table = 1;
+    repeated string Changefeeds = 2;
+    string Algorithm = 3;
+}
+
 message TKqpSchemeOperation {
     enum EFlags {
         FLAG_UNSPECIFIED = 0;
         FLAG_PG_MODE = 1; // set if pg compatible mode
         FLAG_IF_NOT_EXISTS = 2; // set if IF_NOT_EXISTS modificator present
+        FLAG_REBUILD_INDEX = 4; // set for REBUILD INDEX operation
     };
 
     // If the object is modified, this field is not empty
@@ -606,7 +775,7 @@ message TKqpSchemeOperation {
         NKikimrSchemeOp.TModifyScheme AlterTransfer = 52;
         NKikimrSchemeOp.TModifyScheme DropTransfer = 53;
         NKikimrSchemeOp.TModifyScheme AlterDatabase = 54;
-        NKikimrSchemeOp.TModifyScheme SetConstraint = 55;
+        NKikimrSetColumnConstraint.TSetColumnConstraintSettings SetColumnConstraint = 55;
         NKikimrSchemeOp.TModifyScheme CreateStreamingQuery = 56;
         NKikimrSchemeOp.TModifyScheme AlterStreamingQuery = 57;
         NKikimrSchemeOp.TModifyScheme DropStreamingQuery = 58;
@@ -614,6 +783,9 @@ message TKqpSchemeOperation {
         NKikimrSchemeOp.TModifyScheme AlterSecret = 60;
         NKikimrSchemeOp.TModifyScheme DropSecret = 61;
         NKikimrSchemeOp.TModifyScheme TruncateTable = 62;
+        NKikimrForcedCompaction.TForcedCompactionSettings CompactTable = 63;
+        TKqpKillSession KillSession = 64;
+        TKqpChecksumPublication PublishChecksum = 65;
     }
 }
 
@@ -638,6 +810,7 @@ message TKqpPhyTx {
     repeated string SecretNames = 9;
     bool EnableShuffleElimination = 10;
     uint32 DqChannelVersion = 11;
+    bool HasPqSources = 12; // at least one stage has an external source of type "PqSource"
 }
 
 message TKqpTableInfo {
@@ -688,12 +861,14 @@ message TKqpPhyQuery {
 
     repeated TKqpTableInfo ViewInfos = 11;
 
-    optional bool EnableOltpSink = 12;
+    reserved 12;
     optional bool EnableOlapSink = 13;
     optional bool EnableHtapTx = 14;
     optional bool ForceImmediateEffectsExecution = 15;
     uint32 LangVer = 16;
     optional bool DisableCheckpoints = 17;
-    optional bool EnableWatermarks = 18;
+    optional bool EnableWatermarks = 18  [deprecated=true];
     optional EIsolationLevel DefaultTxMode = 19;
+    optional bool DisablePessimisticLocks = 20;
+    optional uint64 MaxTasksPerStage = 21;
 }

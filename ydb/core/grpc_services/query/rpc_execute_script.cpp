@@ -7,12 +7,15 @@
 #include <ydb/core/grpc_services/rpc_kqp_base.h>
 #include <ydb/core/grpc_services/audit_dml_operations.h>
 #include <ydb/core/grpc_services/grpc_integrity_trails.h>
-#include <ydb/core/kqp/common/kqp.h>
+#include <ydb/core/kqp/common/events/events.h>
+#include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/public/api/protos/ydb_query.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/library/operation_id/operation_id.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::RPC_REQUEST
 
 namespace NKikimr::NGRpcService {
 
@@ -87,6 +90,11 @@ public:
 
     void Bootstrap() {
         NYql::TIssues issues;
+        if (AppData()->FeatureFlags.GetDisableScriptExecutionApi()) {
+            issues.AddIssue("Script execution API is disabled");
+            return Reply(Ydb::StatusIds::UNSUPPORTED, issues);
+        }
+
         const auto& request = GetProtoRequest();
 
         if (request->operation_params().operation_mode() == Ydb::Operations::OperationParams::SYNC) {
@@ -99,7 +107,7 @@ public:
 
         Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS;
         if (auto scriptRequest = MakeScriptRequest(issues, status)) {
-            if (Send(NKqp::MakeKqpProxyID(SelfId().NodeId()), scriptRequest.Release())) {
+            if (Send(NKqp::MakeKqpProxyID(SelfId().NodeId()), scriptRequest.Release(), 0, 0, Request->GetWilsonTraceId())) {
                 Become(&TExecuteScriptRPC::StateFunc);
             } else {
                 issues.AddIssue(MakeIssue(NKikimrIssues::TIssuesIds::DEFAULT_ERROR, "Internal error"));
@@ -159,8 +167,9 @@ private:
     }
 
     void Reply(Ydb::StatusIds::StatusCode status, Ydb::Operations::Operation&& result, const NYql::TIssues& issues = {}) {
-        LOG_INFO_S(TActivationContext::AsActorContext(), NKikimrServices::RPC_REQUEST, "Execute script, status: "
-            << Ydb::StatusIds::StatusCode_Name(status) << (issues ? ". Issues: " : "") << issues.ToOneLineString());
+        YDB_LOG_INFO_CTX(TActivationContext::AsActorContext(), "Execute script",
+            {"status", Ydb::StatusIds::StatusCode_Name(status)},
+            {"issues", issues.ToOneLineString()});
 
         google::protobuf::RepeatedPtrField<TYdbIssueMessageType> issuesMessage;
         for (const auto& issue : issues) {

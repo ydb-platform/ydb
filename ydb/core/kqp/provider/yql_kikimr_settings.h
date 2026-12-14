@@ -1,15 +1,17 @@
 #pragma once
 
+#include <ydb/core/kqp/opt/cbo/cbo_optimizer_new.h>
 #include <ydb/core/protos/feature_flags.pb.h>
+#include <ydb/core/protos/kqp_physical.pb.h>
 #include <ydb/core/protos/table_service_config.pb.h>
 #include <ydb/library/yql/dq/common/dq_common.h>
-#include <ydb/core/protos/kqp_physical.pb.h>
-#include <yql/essentials/core/cbo/cbo_optimizer_new.h>
+
 #include <yql/essentials/providers/common/config/yql_dispatch.h>
 #include <yql/essentials/providers/common/config/yql_setting.h>
 #include <yql/essentials/sql/settings/translation_settings.h>
-#include <util/generic/size_literals.h>
 
+#include <functional>
+#include <memory>
 
 namespace NYql {
 
@@ -21,6 +23,7 @@ enum EOptionalFlag {
 
 struct TKikimrSettings {
     using TConstPtr = std::shared_ptr<const TKikimrSettings>;
+    std::function<TString(TStringBuf)> NormalizePath;
 private:
     static constexpr NCommon::EConfSettingType Static = NCommon::EConfSettingType::Static;
     static constexpr NCommon::EConfSettingType Dynamic = NCommon::EConfSettingType::Dynamic;
@@ -42,17 +45,21 @@ public:
     NCommon::TConfSetting<bool, Static> _KqpEnableSpilling;
     NCommon::TConfSetting<bool, Static> _KqpDisableLlvmForUdfStages;
     NCommon::TConfSetting<ui64, Static> _KqpYqlCombinerMemoryLimit;
+    NCommon::TConfSetting<bool, Static> _KqpYqlConstraintsTransformerEnabled;
 
     /* No op just to avoid errors in Cloud Logging until they remove this from their queries */
     NCommon::TConfSetting<bool, Static> KqpPushOlapProcess;
 
     NCommon::TConfSetting<bool, Static> KqpForceImmediateEffectsExecution;
 
+    NCommon::TConfSetting<bool, Static> KqpDisablePessimisticLocks;
+
     /* Compile time */
     NCommon::TConfSetting<ui64, Static> _CommitPerShardKeysSizeLimitBytes;
     NCommon::TConfSetting<TString, Static> _DefaultCluster;
     NCommon::TConfSetting<ui32, Static> _ResultRowsLimit;
     NCommon::TConfSetting<bool, Static> EnableSystemColumns;
+    NCommon::TConfSetting<bool, Static> EnableUnsafeTruncateTable;
     NCommon::TConfSetting<bool, Static> UseLlvm;
     NCommon::TConfSetting<bool, Static> EnableLlvm;
     NCommon::TConfSetting<NDq::EHashJoinMode, Static> HashJoinMode;
@@ -60,33 +67,58 @@ public:
     NCommon::TConfSetting<TString, Static> OverridePlanner;
     NCommon::TConfSetting<bool, Static> UseGraceJoinCoreForMap;
     NCommon::TConfSetting<bool, Static> UseBlockHashJoin;
+    NCommon::TConfSetting<bool, Static> UseBlockHashJoinForCross;
+    NCommon::TConfSetting<bool, Static> EnableNewRBOPhysicalStagePeephole;
+    NCommon::TConfSetting<bool, Static> BlockHashJoinSwapLeftJoinSides;
+    NCommon::TConfSetting<bool, Static> EnableBlockHashJoinEqualNulls;
+    NCommon::TConfSetting<bool, Static> EnableBlockHashJoinMark;
+    NCommon::TConfSetting<bool, Static> UseScalarHashJoin;
+    NCommon::TConfSetting<bool, Static> UseScalarHashJoinForMap;
+    NCommon::TConfSetting<bool, Static> EnableLookupJoinPointPrefixes;
     NCommon::TConfSetting<bool, Static> EnableOrderPreservingLookupJoin;
     NCommon::TConfSetting<bool, Static> OptEnableParallelUnionAllConnectionsForExtend;
     NCommon::TConfSetting<ui32, Static> DqChannelVersion;
 
+    NCommon::TConfSetting<bool, Static> DisableBlockExecution;
     NCommon::TConfSetting<bool, Static> UseDqHashCombine;
     NCommon::TConfSetting<bool, Static> UseDqHashAggregate;
     NCommon::TConfSetting<bool, Static> DqHashOperatorsUseBlocks;
+    NCommon::TConfSetting<ui32, Static> DqHashAggregationDescriptorVersion;
+    NCommon::TConfSetting<bool, Static> DqHashCombineExportTypeInfo;
 
     NCommon::TConfSetting<TString, Static> OptOverrideStatistics;
-    NCommon::TConfSetting<NYql::TOptimizerHints, Static> OptimizerHints;
+    NCommon::TConfSetting<NKikimr::NKqp::TOptimizerHints, Static> OptimizerHints;
 
     /* Disable optimizer rules */
     NCommon::TConfSetting<bool, Static> OptDisableTopSort;
+    NCommon::TConfSetting<bool, Static> OptDisableAutoIndexSelection;
+    NCommon::TConfSetting<bool, Static> EnableAutoIndexSelectionForIndexLookupJoin;
     NCommon::TConfSetting<bool, Static> OptDisableSqlInToJoin;
     NCommon::TConfSetting<bool, Static> OptEnableInplaceUpdate;
     NCommon::TConfSetting<bool, Static> OptEnablePredicateExtract;
     NCommon::TConfSetting<bool, Static> OptEnableOlapPushdown;
+    NCommon::TConfSetting<bool, Static> OptEnableOlapSortedRead;
     NCommon::TConfSetting<bool, Static> OptEnableOlapPushdownAggregate;
+    NCommon::TConfSetting<TString, Static> OptForceOlapPushdownDistinct;
+    NCommon::TConfSetting<ui64, Static> OptForceOlapPushdownDistinctLimit;
     NCommon::TConfSetting<bool, Static> OptEnableOlapPushdownProjections;
+    NCommon::TConfSetting<bool, Static> OptEnableOlapPushdownRegexp;
+    NCommon::TConfSetting<bool, Static> OptEnableOlapFastAsciiIgnoreCase;
     NCommon::TConfSetting<bool, Static> OptEnableOlapProvideComputeSharding;
     NCommon::TConfSetting<bool, Static> OptUseFinalizeByKey;
     NCommon::TConfSetting<bool, Static> OptShuffleElimination;
     NCommon::TConfSetting<bool, Static> OptShuffleEliminationWithMap;
     NCommon::TConfSetting<bool, Static> OptShuffleEliminationForAggregation;
+    NCommon::TConfSetting<bool, Static> WindowFunctionsV2;
+    NCommon::TConfSetting<bool, Static> EnableNarrowWindowAggregateInput;
     NCommon::TConfSetting<ui32, Static> CostBasedOptimizationLevel;
     NCommon::TConfSetting<bool, Static> OptDisallowFuseJoins;
     NCommon::TConfSetting<bool, Static> OptCreateStageForAggregation;
+    NCommon::TConfSetting<bool, Static> OptValidateStreamingConstraints;
+    NCommon::TConfSetting<bool, Static> OptValidateStreamingCheckpoints;
+    NCommon::TConfSetting<bool, Static> OptFallbackToLegacyOptimizer;
+    // Testing: the new RBO continues every plan from its own pre-CBO snapshot.
+    NCommon::TConfSetting<bool, Static> OptRboSnapshotRoundTrip;
 
     // Use CostBasedOptimizationLevel for internal usage. This is a dummy flag that is mapped to the optimization level during parsing.
     NCommon::TConfSetting<TString, Static> CostBasedOptimization;
@@ -96,7 +128,8 @@ public:
     NCommon::TConfSetting<NDq::EHashShuffleFuncType , Static> HashShuffleFuncType;
     NCommon::TConfSetting<NDq::EHashShuffleFuncType , Static> ColumnShardHashShuffleFuncType;
 
-    NCommon::TConfSetting<ui32, Static> MaxDPHypDPTableSize;
+    NCommon::TConfSetting<ui32, Static> CBOTimeout;
+    NCommon::TConfSetting<ui32, Static> CBOHardTimeout;
     NCommon::TConfSetting<ui32, Static> ShuffleEliminationJoinNumCutoff;
 
     NCommon::TConfSetting<ui32, Static> MaxTasksPerStage;
@@ -104,9 +137,51 @@ public:
     NCommon::TConfSetting<ui32, Static> MaxSequentialReadsInFlight;
 
     NCommon::TConfSetting<ui32, Static> KMeansTreeSearchTopSize;
+    NCommon::TConfSetting<ui32, Static> HNSWEfSearch;
+    NCommon::TConfSetting<ui64, Static> HybridSearchFactor;
+    NCommon::TConfSetting<double, Static> HybridSearchK;
     NCommon::TConfSetting<bool, Static> DisableCheckpoints;
+    NCommon::TConfSetting<bool, Static> UseInMemoryStreamingAggregation;
+    NCommon::TConfSetting<TString, Static> StreamingAggregationStateTablePath;
 
     NCommon::TConfSetting<NKqpProto::EIsolationLevel, Static> DefaultTxMode;
+    NCommon::TConfSetting<bool, Static> UseKqpTasksGraphV2;
+    NCommon::TConfSetting<bool, Static> EnableCsWriteAffinity;
+
+    /* Internal CBO constants for tuning */
+    NCommon::TConfSetting<ui32, Static> OptCBOConstsMaxDepth;
+
+    NCommon::TConfSetting<double, Static> OptCBOConstsCrossJoinMult;
+    NCommon::TConfSetting<double, Static> OptCBOConstsCrossJoinPow;
+
+    NCommon::TConfSetting<double, Static> OptCBOConstsSelMult;
+    NCommon::TConfSetting<double, Static> OptCBOConstsSelPow;
+
+    NCommon::TConfSetting<double, Static> OptCBOConstsShuffleLeftSideMult;
+    NCommon::TConfSetting<double, Static> OptCBOConstsShuffleLeftSidePow;
+    NCommon::TConfSetting<double, Static> OptCBOConstsShuffleRightSideMult;
+    NCommon::TConfSetting<double, Static> OptCBOConstsShuffleRightSidePow;
+
+    NCommon::TConfSetting<double, Static> OptCBOConstsRightSideCostMult;
+    NCommon::TConfSetting<double, Static> OptCBOConstsByteSizeMult;
+
+    NCommon::TConfSetting<double, Static> OptCBOConstsLeftSideByteSizeFactor;
+    NCommon::TConfSetting<double, Static> OptCBOConstsRightSideByteSizeFactor;
+    NCommon::TConfSetting<double, Static> OptCBOConstsOutputSideByteSizeFactor;
+
+    NCommon::TConfSetting<double, Static> OptCBOConstsMapJoinLeftSideMult;
+    NCommon::TConfSetting<double, Static> OptCBOConstsMapJoinLeftSidePow;
+    NCommon::TConfSetting<double, Static> OptCBOConstsMapJoinRightSideMult;
+    NCommon::TConfSetting<double, Static> OptCBOConstsMapJoinRightSidePow;
+    NCommon::TConfSetting<double, Static> OptCBOConstsMapJoinOutputMult;
+    NCommon::TConfSetting<double, Static> OptCBOConstsMapJoinOutputPow;
+
+    NCommon::TConfSetting<double, Static> OptCBOConstsGraceJoinLeftSideMult;
+    NCommon::TConfSetting<double, Static> OptCBOConstsGraceJoinLeftSidePow;
+    NCommon::TConfSetting<double, Static> OptCBOConstsGraceJoinRightSideMult;
+    NCommon::TConfSetting<double, Static> OptCBOConstsGraceJoinRightSidePow;
+    NCommon::TConfSetting<double, Static> OptCBOConstsGraceJoinOutputMult;
+    NCommon::TConfSetting<double, Static> OptCBOConstsGraceJoinOutputPow;
 
     /* Runtime */
     NCommon::TConfSetting<bool, Dynamic> ScanQuery;
@@ -135,7 +210,7 @@ public:
     bool HasOptEnableInplaceUpdate() const;
 };
 
-struct TKikimrConfiguration : public TKikimrSettings, public NCommon::TSettingDispatcher, public NKikimrConfig::TTableServiceConfig {
+struct TKikimrConfiguration : public NCommon::TDispatcherAndSettings<TKikimrSettings>, public NKikimrConfig::TTableServiceConfig {
     using TPtr = TIntrusivePtr<TKikimrConfiguration>;
 
     TKikimrConfiguration();
@@ -156,7 +231,7 @@ struct TKikimrConfiguration : public TKikimrSettings, public NCommon::TSettingDi
         this->SetValidClusters(clusters);
 
         if (defaultCluster) {
-            this->Dispatch(NCommon::ALL_CLUSTERS, "_DefaultCluster", *defaultCluster, EStage::CONFIG, NCommon::TSettingDispatcher::GetDefaultErrorCallback());
+            this->Dispatch(NCommon::ALL_CLUSTERS, "_DefaultCluster", *defaultCluster, EStage::CONFIG, NCommon::GetDefaultErrorCallback());
         }
 
         // Init settings from config
@@ -173,7 +248,7 @@ struct TKikimrConfiguration : public TKikimrSettings, public NCommon::TSettingDi
     {
         this->SetValidClusters(TVector<TString>{cluster});
 
-        this->Dispatch(NCommon::ALL_CLUSTERS, "_DefaultCluster", cluster, EStage::CONFIG, NCommon::TSettingDispatcher::GetDefaultErrorCallback());
+        this->Dispatch(NCommon::ALL_CLUSTERS, "_DefaultCluster", cluster, EStage::CONFIG, NCommon::GetDefaultErrorCallback());
         this->Dispatch(defaultSettings);
         this->Dispatch(NCommon::ALL_CLUSTERS, settings);
 
@@ -182,17 +257,7 @@ struct TKikimrConfiguration : public TKikimrSettings, public NCommon::TSettingDi
         }
     }
 
-    void ApplyServiceConfig(const TTableServiceConfig& serviceConfig) {
-        if (serviceConfig.GetQueryLimits().HasResultRowsLimit()) {
-            _ResultRowsLimit = serviceConfig.GetQueryLimits().GetResultRowsLimit();
-        }
-
-        CopyFrom(serviceConfig);
-
-        if (const auto limit = serviceConfig.GetResourceManager().GetMkqlHeavyProgramMemoryLimit()) {
-            _KqpYqlCombinerMemoryLimit = std::max(1_GB, limit - (limit >> 2U));
-        }
-    }
+    void ApplyServiceConfig(const TTableServiceConfig& serviceConfig);
 
     TKikimrSettings::TConstPtr Snapshot() const;
 
@@ -206,9 +271,27 @@ struct TKikimrConfiguration : public TKikimrSettings, public NCommon::TSettingDi
     bool GetEnableOlapPushdownProjections() const;
     bool GetEnableParallelUnionAllConnectionsForExtend() const;
     bool GetEnableOlapPushdownAggregate() const;
+    bool GetEnableOlapPushdownRegexp() const;
+    bool GetEnableOlapFastAsciiIgnoreCase() const;
     bool GetUseDqHashCombine() const;
     bool GetUseDqHashAggregate() const;
     bool GetDqHashOperatorsUseBlocks() const;
+    ui32 GetDqHashAggregationDescriptorVersion() const;
+    bool GetDqHashCombineExportTypeInfo() const;
+    bool GetUseBlockHashJoin() const;
+    bool GetUseBlockHashJoinForCross() const;
+    bool GetEnableBlockHashJoinEqualNulls() const;
+    bool GetEnableBlockHashJoinMark() const;
+    bool GetUseScalarHashJoin() const;
+    bool GetUseScalarHashJoinForMap() const;
+    bool GetEnableLookupJoinPointPrefixes() const;
+    bool GetEnableNewRBOPhysicalStagePeephole() const;
+    bool GetUseKqpTasksGraphV2() const;
+    bool GetWindowFunctionsV2() const;
+    bool GetEnableNarrowWindowAggregateInput() const;
+    bool IsAutoIndexSelectionDisabled() const;
+    bool IsAutoIndexSelectionForIndexLookupJoinEnabled() const;
+    bool GetEnableCsWriteAffinity() const;
 };
 
-}
+} // namespace NYql

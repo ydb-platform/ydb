@@ -72,10 +72,10 @@ bool UseLocalModeOptimization(
         if (!fqdnNode.IsUndefined()) {
             auto fqdn = to_lower(fqdnNode.AsString());
             isLocalMode = (fqdn == to_lower(TProcessState::Get()->FqdnHostName));
-            YT_LOG_DEBUG("Checking local mode; LocalModeFqdn: %v FqdnHostName: %v IsLocalMode: %v",
-                fqdn,
-                TProcessState::Get()->FqdnHostName,
-                isLocalMode ? "true" : "false");
+            YT_TLOG_DEBUG("Checking local mode")
+                .With("LocalModeFqdn", fqdn)
+                .With("FqdnHostName", TProcessState::Get()->FqdnHostName)
+                .With("IsLocalMode", isLocalMode);
         }
     }
 
@@ -92,12 +92,12 @@ TString GetOperationWebInterfaceUrl(TStringBuf serverName, TOperationId operatio
     serverName.ChopSuffix(":80");
     serverName.ChopSuffix(".yt.yandex-team.ru");
     serverName.ChopSuffix(".yt.yandex.net");
-    TString operationLinkPattern = client->GetContext().Config->OperationLinkPattern.Get(client);
-    SubstGlobal(operationLinkPattern, "{operation_id}", GetGuidAsString(operationId));
-    SubstGlobal(operationLinkPattern, "{id}", GetGuidAsString(operationId));
-    SubstGlobal(operationLinkPattern, "{cluster_ui_host}", serverName);
-    SubstGlobal(operationLinkPattern, "{proxy}", serverName);
-    return ::TStringBuilder() << operationLinkPattern;
+    auto operationLinkTemplate = client->GetContext().Config->OperationLinkTemplate.Get(client);
+    SubstGlobal(operationLinkTemplate, "{operation_id}", GetGuidAsString(operationId));
+    SubstGlobal(operationLinkTemplate, "{id}", GetGuidAsString(operationId));
+    SubstGlobal(operationLinkTemplate, "{cluster_ui_host}", serverName);
+    SubstGlobal(operationLinkTemplate, "{proxy}", serverName);
+    return ::TStringBuilder() << operationLinkTemplate;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

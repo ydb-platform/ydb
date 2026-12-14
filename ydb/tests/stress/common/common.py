@@ -77,6 +77,10 @@ class YdbClient:
             raise f"{path} has unexpected type"
         return self._remove_recursively(path)
 
+    def close(self):
+        self.session_pool.stop()
+        self.driver.stop()
+
 
 class WorkloadBase:
     def __init__(self, client, tables_prefix, workload_name, stop):
@@ -105,20 +109,21 @@ class WorkloadBase:
 
         funcs = self.get_workload_thread_funcs()
 
-        def wrapper(f):
-            try:
-                f()
-            except Exception as e:
-                logger.exception(f"FATAL: {e}")
-                os._exit(1)
-
         entity_factory = multiprocessing.Process if self.use_multiprocessing else threading.Thread
         for f in funcs:
-            p = entity_factory(target=lambda: wrapper(f))
+            p = entity_factory(target=lambda f=f: self.run_with_fatal_handler(f))
             p.start()
             self.workload_entities.append(p)
 
         return True
+
+    @staticmethod
+    def run_with_fatal_handler(f):
+        try:
+            f()
+        except Exception as e:
+            logger.exception(f"FATAL: {e}")
+            os._exit(1)
 
     def join(self, timeout: Optional[float] = None):
         for t in self.workload_entities:

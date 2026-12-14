@@ -1,20 +1,31 @@
 #include "columnshard_ut_common.h"
 #include "shard_reader.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/tablet.h>
 #include <ydb/core/base/tablet_resolver.h>
+#include <ydb/core/base/tx_processing.h>
+#include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/protos/data_events.pb.h>
+#include <ydb/core/protos/long_tx_service_config.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/sys_view/common/path.h>
 #include <ydb/core/sys_view/common/registry.h>
 #include <ydb/core/tx/columnshard/engines/reader/simple_reader/iterator/sys_view/portions/schema.h>
-#include <ydb/core/tx/columnshard/engines/storage/indexes/max/meta.h>
+#include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/meta.h>
+#include <ydb/core/tx/columnshard/engines/storage/indexes/portions/extractor/default.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
+#include <ydb/core/tx/columnshard/transactions/operators/backup.h>
+#include <ydb/core/tx/columnshard/transactions/operators/restore.h>
 #include <ydb/core/tx/data_events/common/modification_type.h>
 #include <ydb/core/tx/data_events/payload_helper.h>
+#include <ydb/core/tx/long_tx_service/public/snapshot_registry.h>
 #include <ydb/core/tx/tiering/manager.h>
 #include <ydb/core/tx/tiering/tier/object.h>
+#include <ydb/core/tx/time_cast/time_cast.h>
 #include <ydb/core/tx/tx_processing.h>
+
+#include <ydb/public/lib/value/value.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -23,14 +34,42 @@ namespace NKikimr::NTxUT {
 using namespace NColumnShard;
 using namespace Tests;
 
-void TTester::Setup(TTestActorRuntime& runtime) {
+namespace {
+
+// The basic tablet test runtime has no LongTxService to keep a registry fresh, but cleanup that goes
+// through TRegistryScanSnapshotGuard needs a freshness marker (OldestCollectionTime) that advances
+// with the clock. This stand-in is an always-empty registry (border = Max, no snapshots) whose
+// OldestCollectionTime is the live "now", mirroring a single-node cluster where the local node's
+// collection time is always current. A frozen value (e.g. the default TInstant::Zero()) would
+// collapse the cleanup floor to 0 and nothing would ever be collected.
+class TLiveEmptySnapshotRegistry: public IImmutableSnapshotRegistry {
+public:
+    bool HasSnapshot(const NKikimr::TTableId&, const TRowVersion&) const override {
+        return false;
+    }
+
+    TSet<TRowVersion> GetActiveSnapshots(const NKikimr::TTableId&) const override {
+        return {};
+    }
+
+    TRowVersion GetBorder() const override {
+        return TRowVersion::Max();
+    }
+
+    TInstant GetOldestCollectionTime() const override {
+        return AppData()->TimeProvider->Now();
+    }
+};
+
+}   // namespace
+
+void TTester::Setup(TTestActorRuntime& runtime, TVector<TIntrusivePtr<NFake::TProxyDS>> dsProxies) {
     runtime.SetLogPriority(NKikimrServices::TX_COLUMNSHARD, NActors::NLog::PRI_DEBUG);
     //    runtime.SetLogPriority(NKikimrServices::BLOB_CACHE, NActors::NLog::PRI_INFO);
     runtime.SetLogPriority(NKikimrServices::TX_COLUMNSHARD_SCAN, NActors::NLog::PRI_DEBUG);
     runtime.SetLogPriority(NKikimrServices::TX_COLUMNSHARD_WRITE, NActors::NLog::PRI_DEBUG);
     //    runtime.SetLogPriority(NKikimrServices::S3_WRAPPER, NLog::PRI_DEBUG);
     runtime.SetLogPriority(NKikimrServices::DATASHARD_BACKUP, NLog::PRI_DEBUG);
-
 
     NOlap::TSchemaCachesManager::DropCaches();
 
@@ -48,9 +87,34 @@ void TTester::Setup(TTestActorRuntime& runtime) {
     runtime.SetTxAllocatorTabletIds(ids);
 
     app.AddDomain(domain.Release());
-    SetupTabletServices(runtime, &app);
+    const bool mockDisk = !dsProxies.empty();
+    SetupTabletServices(runtime, &app, mockDisk, {}, nullptr, false, std::move(dsProxies));
+
+    // No LongTxService actor is created in this basic test runtime, so install a stand-in registry with a
+    // live OldestCollectionTime; otherwise TRegistryScanSnapshotGuard sees a frozen Zero freshness and
+    // never advances the cleanup floor. Tests that specifically test the registry path
+    // (ut_scan_snapshot_guard_integration.cpp) override these settings after calling Setup().
+    InstallTimingBasedSnapshotRegistry(runtime);
 
     runtime.UpdateCurrentTime(TInstant::Now());
+}
+
+void InstallTimingBasedSnapshotRegistry(TTestActorRuntime& runtime) {
+    // margin = LocalSnapshotPromotionTimeSeconds + MaxClockSkewMs = 1s + 12s = the old ~13s cleanup window,
+    // so TRegistryScanSnapshotGuard yields MinSnapshotForNewReads = now - 13s (see TLiveEmptySnapshotRegistry).
+    for (ui32 nodeIndex = 0; nodeIndex < runtime.GetNodeCount(); ++nodeIndex) {
+        auto& appData = runtime.GetAppData(nodeIndex);
+        auto holder = CreateImmutableSnapshotRegistryHolder();
+        holder->Set(std::make_unique<TLiveEmptySnapshotRegistry>());
+        appData.SnapshotRegistryHolder = holder;
+        appData.LongTxServiceConfig.SetLocalSnapshotPromotionTimeSeconds(1);
+        appData.LongTxServiceConfig.SetMaxClockSkewMs(12000);
+        // If a real LongTxService is present (e.g. TTestEnv), it may take over this holder once its remote
+        // storage is ready. Keep its exchange/rebuild cadence short so the registry it publishes keeps a
+        // fresh OldestCollectionTime; harmless in runtimes that have no LongTxService.
+        appData.LongTxServiceConfig.SetSnapshotsExchangeIntervalSeconds(1);
+        appData.LongTxServiceConfig.SetSnapshotsRegistryUpdateIntervalSeconds(1);
+    }
 }
 
 void RefreshTiering(TTestBasicRuntime& runtime, const TActorId& sender) {
@@ -62,6 +126,7 @@ void RefreshTiering(TTestBasicRuntime& runtime, const TActorId& sender) {
 namespace {
 std::optional<TPlanStep> ProposeSchemaTxOptional(TTestBasicRuntime& runtime, TActorId& sender, const TString& txBody, const ui64 txId) {
     auto event = std::make_unique<TEvColumnShard::TEvProposeTransaction>(NKikimrTxColumnShard::TX_KIND_SCHEMA, 0, sender, txId, txBody, 0, 0);
+    *event->Record.MutableProcessingParams() = ExtractProcessingParams(*runtime.GetAppData().DomainsInfo->GetDomain());
     const auto now = runtime.GetTimeProvider()->Now();
     ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, event.release());
     auto ev = runtime.GrabEdgeEvent<TEvColumnShard::TEvProposeTransactionResult>(sender);
@@ -79,16 +144,21 @@ std::optional<TPlanStep> ProposeSchemaTxOptional(TTestBasicRuntime& runtime, TAc
 
 void ProposeSchemaTxFail(TTestBasicRuntime& runtime, TActorId& sender, const TString& txBody, const ui64 txId) {
     const auto result = ProposeSchemaTxOptional(runtime, sender, txBody, txId);
-    AFL_VERIFY(!result);
+    YDB_LOG_VERIFY(!result);
 }
 
 TPlanStep ProposeSchemaTx(TTestBasicRuntime& runtime, TActorId& sender, const TString& txBody, const ui64 txId) {
     const auto result = ProposeSchemaTxOptional(runtime, sender, txBody, txId);
-    AFL_VERIFY(result);
+    YDB_LOG_VERIFY(result);
     return *result;
 }
 
 void PlanSchemaTx(TTestBasicRuntime& runtime, const TActorId& sender, NOlap::TSnapshot snap) {
+    PlanSchemaTxStepOnly(runtime, sender, snap);
+    WaitSchemaTxCompletion(runtime, sender, snap.GetTxId());
+}
+
+void PlanSchemaTxStepOnly(TTestBasicRuntime& runtime, const TActorId& sender, NOlap::TSnapshot snap) {
     auto evSubscribe = std::make_unique<TEvColumnShard::TEvNotifyTxCompletion>(snap.GetTxId());
     ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, evSubscribe.release());
 
@@ -99,8 +169,11 @@ void PlanSchemaTx(TTestBasicRuntime& runtime, const TActorId& sender, NOlap::TSn
 
     ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, plan.release());
     UNIT_ASSERT(runtime.GrabEdgeEvent<TEvTxProcessing::TEvPlanStepAck>(sender));
+}
+
+void WaitSchemaTxCompletion(TTestBasicRuntime& runtime, const TActorId& sender, ui64 txId) {
     auto ev = runtime.GrabEdgeEvent<TEvColumnShard::TEvNotifyTxCompletionResult>(sender);
-    UNIT_ASSERT_EQUAL(ev->Get()->Record.GetTxId(), snap.GetTxId());
+    UNIT_ASSERT_EQUAL(ev->Get()->Record.GetTxId(), txId);
 }
 
 void PlanWriteTx(TTestBasicRuntime& runtime, const TActorId& sender, NOlap::TSnapshot snap, bool waitResult) {
@@ -133,15 +206,21 @@ ui32 WaitWriteResult(TTestBasicRuntime& runtime, ui64 shardId, std::vector<ui64>
 }
 
 bool WriteDataImpl(TTestBasicRuntime& runtime, TActorId& sender, const ui64 shardId, const ui64 tableId, const ui64 writeId, const TString& data,
-    const std::shared_ptr<arrow::Schema>& schema, std::vector<ui64>* writeIds, const NEvWrite::EModificationType mType, const ui64 lockId) {
+    const std::shared_ptr<arrow::Schema>& schema, std::vector<ui64>* writeIds, const NEvWrite::EModificationType mType, const ui64 lockId,
+    const std::optional<TDuration>& timeout = std::nullopt, const ui64 schemaVersion = 1) {
     const TString dedupId = ToString(writeId);
 
     auto write = std::make_unique<NEvents::TDataEvents::TEvWrite>(writeId, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
     if (lockId) {
         write->SetLockId(lockId, 1);
     }
-    auto& operation = write->AddOperation(TEnumOperator<NEvWrite::EModificationType>::SerializeToWriteProto(mType), TTableId(0, tableId, 1), {},
-        0, NKikimrDataEvents::FORMAT_ARROW);
+    if (timeout) {
+        // When the shard throttles the write (e.g. small-blobs/compaction overload), it holds the request in its
+        // queue until this timeout elapses and then rejects it with OVERLOADED; set it so a blocked write fails fast.
+        write->Record.SetTimeoutSeconds(timeout->Seconds());
+    }
+    auto& operation = write->AddOperation(TEnumOperator<NEvWrite::EModificationType>::SerializeToWriteProto(mType),
+        TTableId(0, tableId, schemaVersion), {}, 0, NKikimrDataEvents::FORMAT_ARROW);
     *operation.MutablePayloadSchema() = NArrow::SerializeSchema(*schema);
     NEvWrite::TPayloadWriter<NEvents::TDataEvents::TEvWrite> writer(*write);
     auto dataCopy = data;
@@ -156,20 +235,20 @@ bool WriteDataImpl(TTestBasicRuntime& runtime, TActorId& sender, const ui64 shar
 
 bool WriteData(TTestBasicRuntime& runtime, TActorId& sender, const ui64 shardId, const ui64 writeId, const ui64 tableId, const TString& data,
     const std::vector<NArrow::NTest::TTestColumn>& ydbSchema, std::vector<ui64>* writeIds, const NEvWrite::EModificationType mType,
-    const ui64 lockId) {
-    return WriteDataImpl(runtime, sender, shardId, tableId, writeId, data, NArrow::MakeArrowSchema(ydbSchema), writeIds, mType, lockId);
+    const ui64 lockId, const std::optional<TDuration>& timeout) {
+    return WriteDataImpl(runtime, sender, shardId, tableId, writeId, data, NArrow::MakeArrowSchema(ydbSchema), writeIds, mType, lockId, timeout);
 }
 
 bool WriteData(TTestBasicRuntime& runtime, TActorId& sender, const ui64 writeId, const ui64 tableId, const TString& data,
     const std::vector<NArrow::NTest::TTestColumn>& ydbSchema, bool waitResult, std::vector<ui64>* writeIds,
-    const NEvWrite::EModificationType mType, const ui64 lockId) {
+    const NEvWrite::EModificationType mType, const ui64 lockId, const ui64 schemaVersion) {
     if (writeIds) {
-        return WriteDataImpl(
-            runtime, sender, TTestTxConfig::TxTablet0, tableId, writeId, data, NArrow::MakeArrowSchema(ydbSchema), writeIds, mType, lockId);
+        return WriteDataImpl(runtime, sender, TTestTxConfig::TxTablet0, tableId, writeId, data, NArrow::MakeArrowSchema(ydbSchema), writeIds,
+            mType, lockId, std::nullopt, schemaVersion);
     }
     std::vector<ui64> ids;
     return WriteDataImpl(runtime, sender, TTestTxConfig::TxTablet0, tableId, writeId, data, NArrow::MakeArrowSchema(ydbSchema),
-        waitResult ? &ids : nullptr, mType, lockId);
+        waitResult ? &ids : nullptr, mType, lockId, std::nullopt, schemaVersion);
 }
 
 void ScanIndexStats(TTestBasicRuntime& runtime, TActorId& sender, const std::vector<ui64>& pathIds, NOlap::TSnapshot snap, ui64 scanId) {
@@ -178,7 +257,7 @@ void ScanIndexStats(TTestBasicRuntime& runtime, TActorId& sender, const std::vec
 
     record.SetTxId(snap.GetPlanStep());
     record.SetScanId(scanId);
-    AFL_VERIFY(!pathIds.empty());
+    YDB_LOG_VERIFY(!pathIds.empty());
     record.SetLocalPathId(pathIds[0]);
     record.SetTablePath("/.sys/store_primary_index_portion_stats");
 
@@ -232,12 +311,28 @@ TPlanStep ProposeCommit(
     TTestBasicRuntime& runtime, TActorId& sender, ui64 shardId, ui64 txId, const std::vector<ui64>& writeIds, const ui64 lockId) {
     const auto now = runtime.GetTimeProvider()->Now();
     return ProposeCommitCheck(runtime, sender, shardId, txId, writeIds, lockId, [&](auto& res) {
-        AFL_VERIFY(res.GetTxId() == txId)("tx_id", txId)("res", res.GetTxId());
+        YDB_LOG_VERIFY(res.GetTxId() == txId,
+            {"txId", txId},
+            {"res", res.GetTxId()});
         UNIT_ASSERT_EQUAL(res.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
         UNIT_ASSERT_LE(now.MilliSeconds(), res.GetMinStep());
         UNIT_ASSERT_UNEQUAL(res.GetMaxStep(), std::numeric_limits<ui64>::max());
         UNIT_ASSERT_LE(res.GetMinStep(), res.GetMaxStep());
     });
+}
+
+std::optional<TPlanStep> TryProposeCommit(
+    TTestBasicRuntime& runtime, TActorId& sender, const ui64 txId, const std::vector<ui64>& writeIds, const ui64 lockId) {
+    std::optional<TPlanStep> planStep;
+    const auto result = ProposeCommitCheck(runtime, sender, TTestTxConfig::TxTablet0, txId, writeIds, lockId, [&](auto& res) {
+        if (res.GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED) {
+            planStep = TPlanStep(res.GetMinStep());
+        } else {
+            UNIT_ASSERT_EQUAL(res.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
+        }
+    });
+    Y_UNUSED(result);
+    return planStep;
 }
 
 void ProposeCommitFail(
@@ -260,12 +355,17 @@ void PlanCommit(TTestBasicRuntime& runtime, TActorId& sender, TPlanStep planStep
     PlanCommit(runtime, sender, TTestTxConfig::TxTablet0, planStep, txIds);
 }
 
+void AdvanceMediatorTime(TTestBasicRuntime& runtime, const TActorId& sender, ui64 step) {
+    runtime.Send(MakeMediatorTimecastProxyID(), sender, new TEvMediatorTimecast::TEvUpdate(0, 0, step));
+}
+
 void Wakeup(TTestBasicRuntime& runtime, const TActorId& sender, const ui64 shardId) {
     auto wakeup = std::make_unique<TEvPrivate::TEvPeriodicWakeup>(true);
     ForwardToTablet(runtime, shardId, sender, wakeup.release());
 }
 
 void PlanCommit(TTestBasicRuntime& runtime, TActorId& sender, ui64 shardId, TPlanStep planStep, const TSet<ui64>& txIds) {
+    UNIT_ASSERT(!txIds.empty());
     auto plan = std::make_unique<TEvTxProcessing::TEvPlanStep>(planStep.Val(), 0, shardId);
     for (ui64 txId : txIds) {
         auto tx = plan->Record.AddTransactions();
@@ -315,6 +415,11 @@ TCell MakeTestCell(const TTypeInfo& typeInfo, ui32 value, std::vector<TString>& 
         return TCell::Make<float>(value);
     } else if (type == NTypeIds::Double) {
         return TCell::Make<double>(value);
+    } else if (type == NTypeIds::Decimal) {
+        const std::pair<ui64, i64> decimal(value, 0);
+        mem.push_back(TString(reinterpret_cast<const char*>(&decimal), sizeof(decimal)));
+        const TString& str = mem.back();
+        return TCell(str.data(), str.size());
     }
 
     UNIT_ASSERT(false);
@@ -332,8 +437,8 @@ std::vector<TCell> MakeTestCells(const std::vector<TTypeInfo>& types, ui32 value
     return cells;
 }
 
-TString MakeTestBlob(std::pair<ui64, ui64> range, const std::vector<NArrow::NTest::TTestColumn>& columns, const TTestBlobOptions& options,
-    const std::set<std::string>& notNullColumns) {
+TString MakeTestBlobValues(const std::vector<ui64>& values, const std::vector<NArrow::NTest::TTestColumn>& columns,
+    const TTestBlobOptions& options, const std::set<std::string>& notNullColumns) {
     NArrow::TArrowBatchBuilder batchBuilder(arrow::Compression::LZ4_FRAME, notNullColumns);
     const auto startStatus = batchBuilder.Start(NArrow::NTest::TTestColumn::ConvertToPairs(columns));
     UNIT_ASSERT_C(startStatus.ok(), startStatus.ToString());
@@ -349,20 +454,8 @@ TString MakeTestBlob(std::pair<ui64, ui64> range, const std::vector<NArrow::NTes
 
     std::vector<TString> mem;
     std::vector<TTypeInfo> types = TTestSchema::ExtractTypes(columns);
-    // insert, not ordered
-    for (size_t i = range.first; i < range.second; i += 2) {
-        std::vector<TCell> cells = MakeTestCells(types, i, mem);
-        for (auto& pos : nullPositions) {
-            cells[pos] = TCell();
-        }
-        for (auto& pos : samePositions) {
-            cells[pos] = MakeTestCell(types[pos], options.SameValue, mem);
-        }
-        NKikimr::TDbTupleRef unused;
-        batchBuilder.AddRow(unused, NKikimr::TDbTupleRef(types.data(), cells.data(), types.size()));
-    }
-    for (size_t i = range.first + 1; i < range.second; i += 2) {
-        std::vector<TCell> cells = MakeTestCells(types, i, mem);
+    for (ui64 value : values) {
+        std::vector<TCell> cells = MakeTestCells(types, value, mem);
         for (auto& pos : nullPositions) {
             cells[pos] = TCell();
         }
@@ -383,6 +476,19 @@ TString MakeTestBlob(std::pair<ui64, ui64> range, const std::vector<NArrow::NTes
     return blob;
 }
 
+TString MakeTestBlob(std::pair<ui64, ui64> range, const std::vector<NArrow::NTest::TTestColumn>& columns, const TTestBlobOptions& options,
+    const std::set<std::string>& notNullColumns) {
+    std::vector<ui64> values;
+    values.reserve(range.second > range.first ? range.second - range.first : 0);
+    for (ui64 i = range.first; i < range.second; i += 2) {
+        values.push_back(i);
+    }
+    for (ui64 i = range.first + 1; i < range.second; i += 2) {
+        values.push_back(i);
+    }
+    return MakeTestBlobValues(values, columns, options, notNullColumns);
+}
+
 TSerializedTableRange MakeTestRange(
     std::pair<ui64, ui64> range, bool inclusiveFrom, bool inclusiveTo, const std::vector<NArrow::NTest::TTestColumn>& columns) {
     std::vector<TString> mem;
@@ -391,6 +497,17 @@ TSerializedTableRange MakeTestRange(
     std::vector<TCell> cellsTo = MakeTestCells(types, range.second, mem);
 
     return TSerializedTableRange(TConstArrayRef<TCell>(cellsFrom), inclusiveFrom, TConstArrayRef<TCell>(cellsTo), inclusiveTo);
+}
+
+NArrow::TSimpleRow MakeTestKey(const ui64 value, const std::vector<NArrow::NTest::TTestColumn>& pk) {
+    NArrow::TArrowBatchBuilder batchBuilder;
+    const auto startStatus = batchBuilder.Start(NArrow::NTest::TTestColumn::ConvertToPairs(pk));
+    UNIT_ASSERT_C(startStatus.ok(), startStatus.ToString());
+    std::vector<TString> mem;
+    std::vector<TTypeInfo> types = TTestSchema::ExtractTypes(pk);
+    std::vector<TCell> cells = MakeTestCells(types, value, mem);
+    batchBuilder.AddRow(NKikimr::TDbTupleRef(), NKikimr::TDbTupleRef(types.data(), cells.data(), types.size()));
+    return NArrow::TSimpleRow(batchBuilder.FlushBatch(false), 0);
 }
 
 THashMap<TString, NColumnShard::NTiers::TTierConfig> TTestSchema::BuildSnapshot(const TTableSpecials& specials) {
@@ -421,9 +538,11 @@ void TTestSchema::InitSchema(const std::vector<NArrow::NTest::TTestColumn>& colu
         if (!specials.NeedTestStatistics(pk)) {
             continue;
         }
-        if (NOlap::NIndexes::NMax::TIndexMeta::IsAvailableType(columns[i].GetType())) {
+        const auto arrowType = NArrow::GetArrowType(columns[i].GetType());
+        if (arrowType.ok() && arrow::is_primitive((*arrowType)->id())) {
             *schema->AddIndexes() = NOlap::NIndexes::TIndexMetaContainer(
-                std::make_shared<NOlap::NIndexes::NMax::TIndexMeta>(1000 + i, "MAX::INDEX::" + columns[i].GetName(), "__LOCAL_METADATA", false, i + 1))
+                std::make_shared<NOlap::NIndexes::NMinMax::TIndexMeta>(1000 + i, "MIN_MAX::INDEX::" + columns[i].GetName(), "__LOCAL_METADATA",
+                    false, i + 1, NOlap::NIndexes::TReadDataExtractorContainer(std::make_shared<NOlap::NIndexes::TDefaultDataExtractor>())))
                                         .SerializeToProto();
         }
     }
@@ -439,12 +558,197 @@ void TTestSchema::InitSchema(const std::vector<NArrow::NTest::TTestColumn>& colu
     if (specials.CompressionLevel) {
         schema->MutableDefaultCompression()->SetLevel(*specials.CompressionLevel);
     }
-    if (specials.GetUseForcedCompaction()) {
-        NKikimrSchemeOp::TCompactionPlannerConstructorContainer::TLOptimizer optimizer;
-        *schema->MutableOptions()->MutableCompactionPlannerConstructor()->MutableLBuckets() = optimizer;
-        schema->MutableOptions()->MutableCompactionPlannerConstructor()->SetClassName(
-            "l-buckets");   //TODO use appropriate lc-buckets configuration
+    if (specials.CompactionPlanner) {
+        auto* plannerConstructor = schema->MutableOptions()->MutableCompactionPlannerConstructor();
+        plannerConstructor->SetClassName(*specials.CompactionPlanner);
+        if (*specials.CompactionPlanner == "tiling++") {
+            plannerConstructor->MutableTiling()->SetJson("{}");
+        } else if (*specials.CompactionPlanner == "lc-buckets") {
+            plannerConstructor->MutableLCBuckets();   // the default levels
+        } else {
+            Y_ABORT("unsupported compaction planner in the test table specials: %s", specials.CompactionPlanner->c_str());
+        }
     }
+}
+
+namespace {
+
+NKikimrMiniKQL::TResult LocalMiniKQL(TTestBasicRuntime& runtime, ui64 tabletId, const TString& query) {
+    TActorId sender = runtime.AllocateEdgeActor();
+
+    auto evTx = new TEvTablet::TEvLocalMKQL;
+    evTx->Record.MutableProgram()->MutableProgram()->SetText(query);
+    ForwardToTablet(runtime, tabletId, sender, evTx);
+
+    auto event = runtime.GrabEdgeEvent<TEvTablet::TEvLocalMKQLResponse>(sender);
+    UNIT_ASSERT(event);
+    UNIT_ASSERT_VALUES_EQUAL_C(event->Get()->Record.GetStatus(), NKikimrProto::OK,
+        TStringBuilder() << event->Get()->Record.GetMiniKQLErrors() << event->Get()->Record.GetCompileResults().ShortDebugString());
+    return event->Get()->Record.GetExecutionEngineEvaluatedResponse();
+}
+
+}   // namespace
+
+ui64 CountLocalDbTableRows(
+    TTestBasicRuntime& runtime, ui64 tabletId, const TString& tableName, const TString& rangeSpec, const TString& fieldsSpec) {
+    const TString query = Sprintf(R"(
+        (
+            (let range %s)
+            (let fields %s)
+            (return (AsList
+                (SetResult 'Result (SelectRange '%s range fields '()))
+            ))
+        )
+    )", rangeSpec.c_str(), fieldsSpec.c_str(), tableName.c_str());
+    const auto result = LocalMiniKQL(runtime, tabletId, query);
+    return NClient::TValue::Create(result)[0]["List"].Size();
+}
+
+namespace {
+
+std::set<std::pair<ui64, ui64>> ReadPathAndPortionIds(
+    TTestBasicRuntime& runtime, ui64 tabletId, const TString& tableName, const std::vector<TString>& keyColumns) {
+    TStringBuilder range;
+    for (const auto& column : keyColumns) {
+        range << "'('" << column << " (Null) (Void)) ";
+    }
+    const TString query = Sprintf(R"(
+        (
+            (let range '(%s))
+            (let fields '('PathId 'PortionId))
+            (return (AsList
+                (SetResult 'Result (SelectRange '%s range fields '()))
+            ))
+        )
+    )", range.c_str(), tableName.c_str());
+    const NKikimrMiniKQL::TResult response = LocalMiniKQL(runtime, tabletId, query);
+    const auto result = NClient::TValue::Create(response)[0];
+    UNIT_ASSERT(!bool(result["Truncated"]));
+    const auto rows = result["List"];
+    std::set<std::pair<ui64, ui64>> ids;
+    for (ui32 i = 0; i < rows.Size(); ++i) {
+        ids.emplace(ui64(rows[i]["PathId"]), ui64(rows[i]["PortionId"]));
+    }
+    return ids;
+}
+
+}   // namespace
+
+ui64 AssertIndexMatchesPortions(TTestBasicRuntime& runtime, ui64 tabletId, const std::vector<NArrow::NTest::TTestColumn>& pk) {
+    std::vector<TString> indexKeyColumns = { "PathId" };
+    for (const auto& column : pk) {
+        indexKeyColumns.emplace_back("LastKey_" + column.GetName());
+    }
+    indexKeyColumns.emplace_back("PortionId");
+    const auto portions = ReadPathAndPortionIds(runtime, tabletId, "IndexPortions", { "PathId", "PortionId" });
+    const auto index = ReadPathAndPortionIds(runtime, tabletId, "IndexPortionsByLastKey", indexKeyColumns);
+    UNIT_ASSERT_EQUAL_C(portions, index, "portions: " << portions.size() << ", index: " << index.size());
+    return portions.size();
+}
+
+void EraseLocalDbTableRow(TTestBasicRuntime& runtime, ui64 tabletId, const TString& tableName, const TString& keySpec) {
+    const TString query = Sprintf(R"(
+        (
+            (let key %s)
+            (return (AsList
+                (EraseRow '%s key)
+            ))
+        )
+    )", keySpec.c_str(), tableName.c_str());
+    Y_UNUSED(LocalMiniKQL(runtime, tabletId, query));
+}
+
+void UpdateLocalDbTableRow(
+    TTestBasicRuntime& runtime, ui64 tabletId, const TString& tableName, const TString& keySpec, const TString& valuesSpec) {
+    const TString query = Sprintf(R"(
+        (
+            (let key %s)
+            (let values %s)
+            (return (AsList
+                (UpdateRow '%s key values)
+            ))
+        )
+    )", keySpec.c_str(), valuesSpec.c_str(), tableName.c_str());
+    Y_UNUSED(LocalMiniKQL(runtime, tabletId, query));
+}
+
+std::vector<NKikimrTxColumnShard::TSchemaPresetVersionInfo> ReadSchemaPresetVersions(TTestBasicRuntime& runtime, ui64 tabletId) {
+    const auto result = LocalMiniKQL(runtime, tabletId, R"(
+        (
+            (let range '(
+                '('Id (Null) (Void))
+                '('SinceStep (Null) (Void))
+                '('SinceTxId (Null) (Void))
+            ))
+            (let fields '('InfoProto))
+            (return (AsList
+                (SetResult 'Result (SelectRange 'SchemaPresetVersionInfo range fields '()))
+            ))
+        )
+    )");
+    const auto rows = NClient::TValue::Create(result)[0]["List"];
+    std::vector<NKikimrTxColumnShard::TSchemaPresetVersionInfo> versions(rows.Size());
+    for (ui32 i = 0; i < rows.Size(); ++i) {
+        UNIT_ASSERT(versions[i].ParseFromString(TString(rows[i]["InfoProto"])));
+    }
+    return versions;
+}
+
+ui64 CountTxInfoRows(TTestBasicRuntime& runtime, ui64 tabletId) {
+    const auto result = LocalMiniKQL(runtime, tabletId, R"(
+        (
+            (let range '(
+                '('TxId (Null) (Void))
+            ))
+            (let fields '('TxId))
+            (return (AsList
+                (SetResult 'Result (SelectRange 'TxInfo range fields '()))
+            ))
+        )
+    )");
+    return NClient::TValue::Create(result)[0]["List"].Size();
+}
+
+std::optional<ui64> ReadIndexCounter(TTestBasicRuntime& runtime, ui64 tabletId, ui32 counterId) {
+    const auto result = LocalMiniKQL(runtime, tabletId, Sprintf(R"(
+        (
+            (let key '('('Index (Uint32 '0)) '('Counter (Uint32 '%u))))
+            (let select '('ValueUI64))
+            (return (AsList (SetResult 'Result (SelectRow 'IndexCounters key select))))
+        )
+    )", counterId));
+    const auto& row = result.GetValue().GetStruct(0).GetOptional();
+    if (!row.HasOptional()) {
+        return std::nullopt;
+    }
+    return row.GetOptional().GetStruct(0).GetOptional().GetUint64();
+}
+
+ui64 CountBackgroundSessionsRows(TTestBasicRuntime& runtime, ui64 tabletId) {
+    const auto result = LocalMiniKQL(runtime, tabletId, R"(
+        (
+            (let range '(
+                '('ClassName (Null) (Void))
+                '('Identifier (Null) (Void))
+            ))
+            (let fields '('ClassName))
+            (return (AsList
+                (SetResult 'Result (SelectRange 'BackgroundSessions range fields '()))
+            ))
+        )
+    )");
+    return NClient::TValue::Create(result)[0]["List"].Size();
+}
+
+void VerifyNoBackupOrRestoreArtifacts(TTestBasicRuntime& runtime, const NYDBTest::NColumnShard::TController* csController, ui64 tabletId) {
+    UNIT_ASSERT(csController);
+    UNIT_ASSERT_VALUES_EQUAL(NColumnShard::TBackupTransactionOperator::GetCounter().Val(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(NColumnShard::TRestoreTransactionOperator::GetCounter().Val(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(csController->GetBackgroundSessionsCount(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(csController->GetTxOperatorsCount(), 0);
+
+    UNIT_ASSERT_VALUES_EQUAL(CountTxInfoRows(runtime, tabletId), 0u);
+    UNIT_ASSERT_VALUES_EQUAL(CountBackgroundSessionsRows(runtime, tabletId), 0u);
 }
 
 }   // namespace NKikimr::NTxUT
@@ -459,15 +763,15 @@ NOlap::TIndexInfo BuildTableInfo(const std::vector<NArrow::NTest::TTestColumn>& 
         auto& type = ydbSchema[i].GetType();
 
         columns[id] = NTable::TColumn(name, id, type, "");
-        AFL_VERIFY(columnIdByName.emplace(name, id).second);
+        YDB_LOG_VERIFY(columnIdByName.emplace(name, id).second);
     }
 
     std::vector<ui32> pkIds;
     ui32 idx = 0;
     for (const auto& c : key) {
         auto it = columnIdByName.FindPtr(c.GetName());
-        AFL_VERIFY(it);
-        AFL_VERIFY(*it < columns.size());
+        YDB_LOG_VERIFY(it);
+        YDB_LOG_VERIFY(*it < columns.size());
         columns[*it].KeyOrder = idx++;
         pkIds.push_back(*it);
     }
@@ -491,16 +795,16 @@ NTxUT::TPlanStep SetupSchema(
     using namespace NTxUT;
     TString txBody;
     auto specials = TTestSchema::TTableSpecials().WithCodec(codec);
-    if (table.InStore) {
-        txBody = TTestSchema::CreateInitShardTxBody(pathId, table.Schema, table.Pk, specials);
-    } else {
+    if (table.Standalone) {
         txBody = TTestSchema::CreateStandaloneTableTxBody(pathId, table.Schema, table.Pk, specials);
+    } else {
+        txBody = TTestSchema::CreateInitShardTxBody(pathId, false, table.Schema, table.Pk, specials);
     }
     return SetupSchema(runtime, sender, txBody, txId);
 }
 
-NTxUT::TPlanStep PrepareTablet(
-    TTestBasicRuntime& runtime, const ui64 tableId, const std::vector<NArrow::NTest::TTestColumn>& schema, const ui32 keySize) {
+NTxUT::TPlanStep PrepareTablet(TTestBasicRuntime& runtime, const ui64 tableId, const std::vector<NArrow::NTest::TTestColumn>& schema,
+    const ui32 keySize, const bool standalone) {
     using namespace NTxUT;
     CreateTestBootstrapper(runtime, CreateTestTabletInfo(TTestTxConfig::TxTablet0, TTabletTypes::ColumnShard), &CreateColumnShard);
 
@@ -508,7 +812,7 @@ NTxUT::TPlanStep PrepareTablet(
     options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTablet::EvBoot));
     runtime.DispatchEvents(options);
 
-    TestTableDescription tableDescription;
+    TestTableDescription tableDescription{ .Standalone = standalone };
     tableDescription.Schema = schema;
     tableDescription.Pk = {};
     for (ui64 i = 0; i < keySize; ++i) {
@@ -517,18 +821,6 @@ NTxUT::TPlanStep PrepareTablet(
     }
     TActorId sender = runtime.AllocateEdgeActor();
     return SetupSchema(runtime, sender, tableId, tableDescription);
-}
-
-NTxUT::TPlanStep PrepareTablet(TTestBasicRuntime& runtime, const TString& schemaTxBody) {
-    using namespace NTxUT;
-    CreateTestBootstrapper(runtime, CreateTestTabletInfo(TTestTxConfig::TxTablet0, TTabletTypes::ColumnShard), &CreateColumnShard);
-
-    TDispatchOptions options;
-    options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTablet::EvBoot));
-    runtime.DispatchEvents(options);
-
-    TActorId sender = runtime.AllocateEdgeActor();
-    return SetupSchema(runtime, sender, schemaTxBody, 100);
 }
 
 std::shared_ptr<arrow::RecordBatch> ReadAllAsBatch(

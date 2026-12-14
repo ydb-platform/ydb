@@ -17,10 +17,12 @@
 #include <yt/yt/core/ytree/unittests/proto/test.pb.h>
 
 #include <util/stream/buffer.h>
+#include <util/stream/zerocopy.h>
 
 #include <util/ysaveload.h>
 
 #include <array>
+#include <iterator>
 
 namespace NYT::NYTree {
 
@@ -46,7 +48,7 @@ struct TTestSubconfig
     int MyInt;
     unsigned int MyUint;
     bool MyBool;
-    std::vector<TString> MyStringList;
+    std::vector<std::string> MyStringList;
     ETestEnum MyEnum;
     TDuration MyDuration;
     TSize MySize;
@@ -81,10 +83,10 @@ using TTestSubconfigPtr = TIntrusivePtr<TTestSubconfig>;
 struct TTestConfig
     : public TYsonStruct
 {
-    TString MyString;
+    std::string MyString;
     TTestSubconfigPtr Subconfig;
     std::vector<TTestSubconfigPtr> SubconfigList;
-    std::unordered_map<TString, TTestSubconfigPtr> SubconfigMap;
+    std::unordered_map<std::string, TTestSubconfigPtr> SubconfigMap;
     std::optional<i64> NullableInt;
 
     REGISTER_YSON_STRUCT(TTestConfig);
@@ -416,7 +418,7 @@ TEST_P(TYsonStructParseTest, UnrecognizedSorted)
     EXPECT_TRUE(AreNodesEqual(unrecognizedNode, unrecognizedRecursivelyNode));
     EXPECT_EQ(3, unrecognizedNode->GetChildCount());
 
-    TString expectedYson;
+    std::string expectedYson;
     expectedYson += "{\"a_unrecognized\"=\"TestString\";";
     expectedYson += "\"value\"=1337;";
     expectedYson += "\"value_unrecognized\"=42;";
@@ -707,7 +709,7 @@ TEST(TYsonStructTest, SaveSingleParameter)
     auto builder = CreateBuilderFromFactory(GetEphemeralNodeFactory());
     builder->BeginTree();
     config->SaveParameter("my_string", builder.get());
-    auto actual = ConvertTo<TString>(builder->EndTree());
+    auto actual = ConvertTo<std::string>(builder->EndTree());
     EXPECT_EQ("test", actual);
 }
 
@@ -776,7 +778,7 @@ TEST(TYsonStructTest, Save)
 
     auto output = ConvertToYsonString(config, NYson::EYsonFormat::Text);
 
-    TString subconfigYson =
+    std::string subconfigYson =
         "{\"my_bool\"=%false;"
         "\"my_enum\"=\"value1\";"
         "\"my_int\"=200;"
@@ -785,7 +787,7 @@ TEST(TYsonStructTest, Save)
         "\"my_duration\"=1000;"
         "\"my_size\"=8000}";
 
-    TString subconfigYsonOrigin =
+    std::string subconfigYsonOrigin =
         "{\"my_bool\"=%false;"
         "\"my_enum\"=\"value1\";"
         "\"my_int\"=100;"
@@ -794,7 +796,7 @@ TEST(TYsonStructTest, Save)
         "\"my_duration\"=1000;"
         "\"my_size\"=8000}";
 
-    TString expectedYson;
+    std::string expectedYson;
     expectedYson += "{\"my_string\"=\"hello!\";";
     expectedYson += "\"sub\"=" + subconfigYson + ";";
     expectedYson += "\"sub_list\"=[" + subconfigYsonOrigin + "];";
@@ -808,7 +810,7 @@ TEST(TYsonStructTest, Save)
         << ", got: " << output.AsStringBuf();
 }
 
-TEST(TYsonStructTest, TestConfigUpdate)
+TEST(TYsonStructTest, ConfigUpdate)
 {
     auto config = New<TTestConfig>();
     {
@@ -900,7 +902,7 @@ struct TTestYsonStructWithFieldInitializer
     }
 };
 
-TEST(TYsonStructTest, TestNestedWithFieldInitializer)
+TEST(TYsonStructTest, NestedWithFieldInitializer)
 {
     using TConfig = TTestYsonStructWithFieldInitializer;
     using TPtr = TIntrusivePtr<TConfig>;
@@ -1056,7 +1058,7 @@ struct TTestConfigWithManyFieldsFinal
     : public TTestConfigWithManyFieldsDerived1
     , public TTestConfigWithManyFieldsDerived2
 {
-    TString String;
+    std::string String;
 
     REGISTER_YSON_STRUCT(TTestConfigWithManyFieldsFinal);
 
@@ -1110,7 +1112,7 @@ struct TTestConfigWithManyFieldsFinalLite
     : public TTestConfigWithManyFieldsDerivedLite1
     , public TTestConfigWithManyFieldsDerivedLite2
 {
-    TString String;
+    std::string String;
 
     REGISTER_YSON_STRUCT_LITE(TTestConfigWithManyFieldsFinalLite);
 
@@ -1127,7 +1129,7 @@ struct TTestConfigWithManyFieldsFinalLite
 #undef DECLARE_FIELD
 #undef REGISTER_FIELD
 
-TEST(TYsonStructTest, TestIsSetWithManyFields)
+TEST(TYsonStructTest, IsSetWithManyFields)
 {
     // Test compact bitmap with >62 fields to require allocations.
 
@@ -1147,7 +1149,7 @@ TEST(TYsonStructTest, TestIsSetWithManyFields)
     EXPECT_FALSE(config->IsSet("field76"));
 }
 
-TEST(TYsonStructTest, TestIsSetWithManyFieldsLite)
+TEST(TYsonStructTest, IsSetWithManyFieldsLite)
 {
     // Test compact bitmap with >62 fields to require allocations.
 
@@ -1207,7 +1209,7 @@ class TTestConfigLite
     : public TYsonStructLite
 {
 public:
-    TString MyString;
+    std::string MyString;
     std::optional<i64> NullableInt;
 
     REGISTER_YSON_STRUCT_LITE(TTestConfigLite);
@@ -1228,7 +1230,7 @@ TEST(TYsonStructTest, SaveLite)
 
     auto output = ConvertToYsonString(config, NYson::EYsonFormat::Text);
 
-    TString expectedYson;
+    std::string expectedYson;
     expectedYson += "{\"my_string\"=\"hello!\";";
     expectedYson += "\"nullable_int\"=42}";
 
@@ -1249,7 +1251,7 @@ class TTestLiteWithDefaults
     : public TYsonStructLite
 {
 public:
-    TString MyString;
+    std::string MyString;
     int MyInt;
     TTestSubconfigPtr Subconfig;
 
@@ -1276,7 +1278,7 @@ TEST(TYsonStructTest, NewLiteInitedWithDefaults)
     EXPECT_EQ(config.Subconfig->MyInt, 100);
 }
 
-TEST(TYsonStructTest, TestConvertToLite)
+TEST(TYsonStructTest, ConvertToLite)
 {
     auto deserialized = ConvertTo<TTestLiteWithDefaults>(TYsonString(TStringBuf("{}")));
     EXPECT_EQ(deserialized.MyString, "y");
@@ -1290,7 +1292,7 @@ class TTestConfigLiteWithFieldTracking
     : public TYsonStructLiteWithFieldTracking
 {
 public:
-    TString MyString;
+    std::string MyString;
     std::optional<i64> NullableInt;
 
     REGISTER_YSON_STRUCT_LITE(TTestConfigLiteWithFieldTracking);
@@ -1302,7 +1304,7 @@ public:
     }
 };
 
-TEST(TYsonStructTest, TestLiteFieldTracking)
+TEST(TYsonStructTest, LiteFieldTracking)
 {
     TTestConfigLiteWithFieldTracking config;
     EXPECT_FALSE(config.IsSet("my_string"));
@@ -1313,7 +1315,7 @@ TEST(TYsonStructTest, TestLiteFieldTracking)
     EXPECT_FALSE(config.IsSet("nullable_int"));
 }
 
-TEST(TYsonStructTest, TestLiteFieldTrackingCopy)
+TEST(TYsonStructTest, LiteFieldTrackingCopy)
 {
     auto config1 = ConvertTo<TTestConfigLiteWithFieldTracking>(TYsonString(TStringBuf("{my_string=foo}")));
 
@@ -1329,7 +1331,7 @@ TEST(TYsonStructTest, TestLiteFieldTrackingCopy)
     EXPECT_FALSE(config3.IsSet("nullable_int"));
 }
 
-TEST(TYsonStructTest, TestLiteFieldTrackingMove)
+TEST(TYsonStructTest, LiteFieldTrackingMove)
 {
     auto config1 = ConvertTo<TTestConfigLiteWithFieldTracking>(TYsonString(TStringBuf("{my_string=foo}")));
 
@@ -1354,7 +1356,7 @@ TEST(TYsonStructTest, TestLiteFieldTrackingMove)
     EXPECT_FALSE(config2.IsSet("nullable_int"));
 }
 
-TEST(TYsonStructTest, TestLiteLoadToMovedFrom)
+TEST(TYsonStructTest, LiteLoadToMovedFrom)
 {
     auto config1 = ConvertTo<TTestConfigLiteWithFieldTracking>(TYsonString(TStringBuf("{my_string=foo}")));
 
@@ -1679,7 +1681,7 @@ class TTestConfigWithAliases
     : public TYsonStruct
 {
 public:
-    TString Value;
+    std::string Value;
 
     REGISTER_YSON_STRUCT(TTestConfigWithAliases);
 
@@ -1776,17 +1778,181 @@ TEST(TYsonStructTest, Aliases5)
     EXPECT_FALSE(config->IsSet("key"));
 }
 
+class TReusedByteInput
+    : public IZeroCopyInput
+{
+public:
+    explicit TReusedByteInput(TStringBuf input)
+        : Input_(input)
+    { }
+
+private:
+    const TStringBuf Input_;
+
+    i64 Offset_ = 0;
+    char Byte_ = 0;
+
+    size_t DoNext(const void** ptr, size_t length) override
+    {
+        if (length == 0 || Offset_ == std::ssize(Input_)) {
+            return 0;
+        }
+
+        Byte_ = Input_[Offset_++];
+        *ptr = &Byte_;
+        return 1;
+    }
+};
+
+void LoadFromReusedBytes(
+    TYsonStructBase* config,
+    TStringBuf yson,
+    const TYsonStructLoadOptions& options = {})
+{
+    TReusedByteInput input(yson);
+    TYsonPullParser parser(&input, EYsonType::Node);
+    TYsonPullParserCursor cursor(&parser);
+    config->Load(&cursor, options);
+    EXPECT_TRUE(cursor->IsEndOfStream());
+}
+
+TEST(TYsonStructTest, PullMalformedKeysAndValuesSurviveInputRefill)
+{
+    const std::pair<TStringBuf, const char*> cases[] = {
+        {"{1=2;}", "Cannot parse key of map"},
+        {"{[1;]=2;}", "Error occurred while parsing YSON"},
+        {"{\"unterminated", "Error occurred while parsing YSON"},
+        {"{int_value 7;}", "Error occurred while parsing YSON"},
+        {"{int_value=}", "Error occurred while parsing YSON"},
+        {"{int_value=%broken;}", "Error occurred while parsing YSON"},
+        {"{\x02\x02=1;}", "Cannot parse key of map"},
+        {"{\x01\x01", "Negative binary string literal length"},
+        {"{\x01\x80", "Error occurred while parsing YSON"},
+        {"{\x01\x12"
+         "int_",
+            "Error occurred while parsing YSON"},
+        {"{\x01\x12"
+         "int_value=}",
+            "Error occurred while parsing YSON"},
+        {"{\x01\x12"
+         "int_value=\x02\x80",
+            "Error occurred while parsing YSON"},
+        {"{\x01\x12"
+         "int_value=\x01\x14"
+         "not_an_int;}",
+            "Error reading parameter /int_value"},
+    };
+    for (const auto& [yson, error] : cases) {
+        SCOPED_TRACE(yson);
+        auto config = New<TSimpleYsonStruct>();
+        EXPECT_THROW_WITH_SUBSTRING(LoadFromReusedBytes(config.Get(), yson), error);
+    }
+}
+
+TEST(TYsonStructTest, PullMalformedSkippedAndKeptValuesSurviveInputRefill)
+{
+    for (TStringBuf yson : {
+            "{int_value=7;unknown_key={nested=[1;2};};}",
+            "{\x01\x12"
+            "int_value=\x02\x0e;\x01\x16"
+            "unknown_key={\x01\x0c"
+            "nested=[\x02\x02;\x02\x04};};}",
+         }) {
+        for (auto strategy : {EUnrecognizedStrategy::Drop, EUnrecognizedStrategy::Keep}) {
+            for (bool externallyConsumed : {false, true}) {
+                SCOPED_TRACE(yson);
+                SCOPED_TRACE(static_cast<int>(strategy));
+                SCOPED_TRACE(externallyConsumed);
+                auto config = New<TSimpleYsonStruct>();
+                config->SetUnrecognizedStrategy(strategy);
+                TYsonStructLoadOptions options;
+                if (externallyConsumed) {
+                    options.ExternallyConsumedKey = "unknown_key";
+                }
+
+                EXPECT_THROW_WITH_SUBSTRING(LoadFromReusedBytes(config.Get(), yson, options), "Unexpected \"}\"");
+                EXPECT_EQ(7, config->IntValue);
+            }
+        }
+    }
+}
+
+TEST(TYsonStructTest, PullKeysOutOfOrderAndRepeated)
+{
+    auto config = New<TTestSubconfig>();
+    LoadFromReusedBytes(
+        config.Get(),
+        "{my_uint=80;ignored={nested=[1;2;];};my_int=103;my_int=104;my_bool=%true;}",
+        {.ExternallyConsumedKey = "my_bool"});
+    EXPECT_EQ(104, config->MyInt);
+    EXPECT_EQ(80u, config->MyUint);
+    EXPECT_FALSE(config->MyBool);
+    EXPECT_TRUE(config->IsSet("my_int"));
+    EXPECT_TRUE(config->IsSet("my_uint"));
+    EXPECT_FALSE(config->IsSet("my_bool"));
+}
+
+TEST(TYsonStructTest, PullKeysSurviveInputRefill)
+{
+    auto config = New<TTestConfigWithAliases>();
+    config->SetUnrecognizedStrategy(EUnrecognizedStrategy::Keep);
+    LoadFromReusedBytes(
+        config.Get(),
+        R"({alias1="long value overwriting the key buffer";key="long value overwriting the key buffer";"unknown\x5fkey"={nested=[1;2;];};unknown_key="last value overwriting the key buffer";outside=[1;2;3;];})",
+        {.ExternallyConsumedKey = "outside"});
+    EXPECT_EQ("long value overwriting the key buffer", config->Value);
+    EXPECT_TRUE(config->IsSet("key"));
+    EXPECT_TRUE(config->IsSet("alias1"));
+    auto unrecognized = config->GetLocalUnrecognized();
+    ASSERT_TRUE(unrecognized);
+    EXPECT_EQ(1, unrecognized->GetChildCount());
+    EXPECT_EQ("last value overwriting the key buffer", unrecognized->GetChildValueOrThrow<std::string>("unknown_key"));
+}
+
+TEST(TYsonStructTest, PullKeyErrorPathsSurviveInputRefill)
+{
+    for (const auto& key : {"key", "alias1", "alias2"}) {
+        auto config = New<TTestConfigWithAliases>();
+        auto yson = std::string("{") + key + "={nested=\"long value overwriting the key buffer\";};}";
+        EXPECT_THROW_WITH_SUBSTRING(LoadFromReusedBytes(config.Get(), yson), std::string("Error reading parameter /") + key);
+    }
+
+    {
+        auto config = New<TTestSubconfig>();
+        EXPECT_THROW_WITH_SUBSTRING(LoadFromReusedBytes(config.Get(), R"({my_int="long value overwriting the key buffer";})"), "Error reading parameter /my_int");
+    }
+
+    {
+        auto config = New<TTestConfigWithAliases>();
+        EXPECT_THROW_WITH_SUBSTRING(LoadFromReusedBytes(config.Get(), R"({alias1="long value overwriting the key buffer";"alias\x32"="different value overwriting the key buffer";})"), "Different values for aliased parameters \"key\" and \"alias2\"");
+    }
+}
+
+TEST(TYsonStructTest, PullUnrecognizedThrowSurvivesInputRefill)
+{
+    auto config = New<TSimpleYsonStruct>();
+    config->SetUnrecognizedStrategy(EUnrecognizedStrategy::Throw);
+    for (TStringBuf yson : {
+            R"({"unknown\x5fkey"="long value overwriting the key buffer";})",
+            "{\x01\x16"
+            "unknown_key=\x01\x30"
+            "value overwriting buffer;}",
+         }) {
+        EXPECT_THROW_WITH_SUBSTRING(LoadFromReusedBytes(config.Get(), yson), "Unrecognized field \"/unknown_key\" has been encountered");
+    }
+}
+
 struct TTestConfigWithContainers
     : public NYTree::TYsonStructLite
 {
-    std::vector<TString> Vector;
-    std::array<TString, 3> Array;
-    std::pair<size_t, TString> Pair;
-    std::set<TString> Set;
-    std::map<TString, int> Map;
+    std::vector<std::string> Vector;
+    std::array<std::string, 3> Array;
+    std::pair<size_t, std::string> Pair;
+    std::set<std::string> Set;
+    std::map<std::string, int> Map;
     std::multiset<int> MultiSet;
-    std::unordered_set<TString> UnorderedSet;
-    std::unordered_map<TString, int> UnorderedMap;
+    std::unordered_set<std::string> UnorderedSet;
+    std::unordered_map<std::string, int> UnorderedMap;
     std::unordered_multiset<size_t> UnorderedMultiSet;
 
     REGISTER_YSON_STRUCT_LITE(TTestConfigWithContainers);
@@ -1846,11 +2012,11 @@ TEST(TYsonStructTest, ParameterTuplesAndContainers)
 
 TEST(TYsonStructTest, EnumAsKeyToYHash)
 {
-    THashMap<ETestEnum, TString> deserialized, original = {
+    THashMap<ETestEnum, std::string> deserialized, original = {
         {ETestEnum::Value0, "abc"}
     };
 
-    TString serialized = "{\"value0\"=\"abc\";}";
+    std::string serialized = "{\"value0\"=\"abc\";}";
     EXPECT_EQ(serialized, ConvertToYsonString(original, EYsonFormat::Text).AsStringBuf());
 
     Deserialize(deserialized, ConvertToNode(TYsonString(serialized, EYsonType::Node)));
@@ -1919,7 +2085,7 @@ TEST(TYsonStructTest, DontSerializeDefault)
         auto config = New<TConfigWithDontSerializeDefault>();
         auto output = ConvertToYsonString(config, NYson::EYsonFormat::Text);
 
-        TString expectedYson = "{\"value\"=123;}";
+        std::string expectedYson = "{\"value\"=123;}";
         EXPECT_TRUE(AreNodesEqual(
             ConvertToNode(TYsonString(expectedYson)),
             ConvertToNode(TYsonString(output.AsStringBuf()))));
@@ -1930,7 +2096,7 @@ TEST(TYsonStructTest, DontSerializeDefault)
         config->OtherValue = 789;
         auto output = ConvertToYsonString(config, NYson::EYsonFormat::Text);
 
-        TString expectedYson = "{\"value\"=123;\"other_value\"=789;}";
+        std::string expectedYson = "{\"value\"=123;\"other_value\"=789;}";
         EXPECT_TRUE(AreNodesEqual(
             ConvertToNode(TYsonString(expectedYson)),
             ConvertToNode(TYsonString(output.AsStringBuf()))));
@@ -1969,14 +2135,14 @@ TEST(TYsonStructTest, UniversalParameterAccessor)
         config->NestedStruct.Value = 3;
         auto output = ConvertToYsonString(config, NYson::EYsonFormat::Text);
 
-        TString expectedYson = "{\"value\"=3;}";
+        std::string expectedYson = "{\"value\"=3;}";
         EXPECT_TRUE(AreNodesEqual(
             ConvertToNode(TYsonString(expectedYson)),
             ConvertToNode(TYsonString(output.AsStringBuf()))));
     }
 
     {
-        TString sourceYson = "{\"value\"=3;}";
+        std::string sourceYson = "{\"value\"=3;}";
         auto config = ConvertTo<TIntrusivePtr<TConfigWithUniversalParameterAccessor>>(TYsonString(TStringBuf(sourceYson)));
 
         EXPECT_EQ(3, config->NestedStruct.Value);
@@ -2006,7 +2172,7 @@ TEST(TYsonStructTest, VirtualInheritance)
         auto config = New<TVirtualInheritanceConfig>();
         auto output = ConvertToYsonString(config, NYson::EYsonFormat::Text);
 
-        TString expectedYson = "{\"value\"=123;}";
+        std::string expectedYson = "{\"value\"=123;}";
         EXPECT_TRUE(AreNodesEqual(
             ConvertToNode(TYsonString(expectedYson)),
             ConvertToNode(TYsonString(output.AsStringBuf()))));
@@ -2045,7 +2211,7 @@ TEST(TYsonStructTest, RegisterBaseFieldInDerived)
         auto config = New<TDerived>();
         auto output = ConvertToYsonString(config, NYson::EYsonFormat::Text);
 
-        TString expectedYson = "{\"value\"=123;}";
+        std::string expectedYson = "{\"value\"=123;}";
         EXPECT_TRUE(AreNodesEqual(
             ConvertToNode(TYsonString(expectedYson)),
             ConvertToNode(TYsonString(output.AsStringBuf()))));
@@ -2078,7 +2244,7 @@ TEST(TYsonStructTest, ClassLevelPostprocess)
         config->Value = 1;
         auto output = ConvertToYsonString(config, NYson::EYsonFormat::Text);
 
-        TString expectedYson = "{\"value\"=1}";
+        std::string expectedYson = "{\"value\"=1}";
         EXPECT_TRUE(AreNodesEqual(
             ConvertToNode(TYsonString(expectedYson)),
             ConvertToNode(TYsonString(output.AsStringBuf()))));
@@ -2118,7 +2284,7 @@ TEST(TYsonStructTest, RecursiveConfig)
         config->Subconfig->Value = 3;
         auto output = ConvertToYsonString(config, NYson::EYsonFormat::Text);
 
-        TString expectedYson = "{\"value\"=1;\"subconfig\"={\"value\"=3}}";
+        std::string expectedYson = "{\"value\"=1;\"subconfig\"={\"value\"=3}}";
         EXPECT_TRUE(AreNodesEqual(
             ConvertToNode(TYsonString(expectedYson)),
             ConvertToNode(TYsonString(output.AsStringBuf()))));
@@ -2155,7 +2321,7 @@ public:
     }
 };
 
-TEST(TYsonStructTest, TestCustomDefaultsOfNestedStructsAreNotDiscardedOnDeserialize)
+TEST(TYsonStructTest, CustomDefaultsOfNestedStructsAreNotDiscardedOnDeserialize)
 {
     auto deserialized = ConvertTo<TIntrusivePtr<TYsonStructWithNestedStructsAndCustomDefaults>>(TYsonString(TStringBuf("{}")));
     EXPECT_EQ(deserialized->YsonStruct->IntValue, 10);
@@ -2181,7 +2347,7 @@ public:
     }
 };
 
-TEST(TYsonStructTest, TestPreprocessorsEffectsOnNestedStructsArePreservedOnDeserialize)
+TEST(TYsonStructTest, PreprocessorsEffectsOnNestedStructsArePreservedOnDeserialize)
 {
     auto deserialized = ConvertTo<TIntrusivePtr<TYsonStructWithNestedStructsAndPreprocessors>>(TYsonString(TStringBuf("{}")));
     EXPECT_EQ(deserialized->YsonStruct->IntValue, 10);
@@ -2225,7 +2391,7 @@ public:
     }
 };
 
-TEST(TYsonStructTest, TestHierarchiesWithCustomInitializationOfBaseParameters)
+TEST(TYsonStructTest, HierarchiesWithCustomInitializationOfBaseParameters)
 {
     {
         auto deserialized = ConvertTo<TIntrusivePtr<TDerivedWithCustomConfigure>>(TYsonString(TStringBuf("{}")));
@@ -2243,7 +2409,7 @@ TEST(TYsonStructTest, TestHierarchiesWithCustomInitializationOfBaseParameters)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(TYsonStructTest, TestSimpleSerialization)
+TEST(TYsonStructTest, SimpleSerialization)
 {
     TBufferStream stream;
 
@@ -2286,14 +2452,14 @@ TEST(TYsonStructTest, TestSimpleSerialization)
     EXPECT_EQ(liteConfig.NullableInt, 42);
 }
 
-TEST(TYsonStructTest, TestComplexSerialization)
+TEST(TYsonStructTest, ComplexSerialization)
 {
     struct TComplexStruct
     {
         TTestConfigPtr Config1;
         TTestConfigPtr Config2;
         TTestConfigLite LiteConfig;
-        TString StructName;
+        std::string StructName;
 
         Y_SAVELOAD_DEFINE(Config1, Config2, LiteConfig, StructName);
     };
@@ -2365,7 +2531,7 @@ struct TTestOmittingConfig
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(TYsonStructTest, TestOmitting)
+TEST(TYsonStructTest, Omitting)
 {
     TBufferStream stream;
 
@@ -2424,7 +2590,7 @@ public:
     }
 };
 
-TEST(TYsonStructTest, TestOptionalNoInit)
+TEST(TYsonStructTest, OptionalNoInit)
 {
     TTestOptionalNoInit x;
     EXPECT_EQ(0, x.FieldWithInit);
@@ -2914,7 +3080,7 @@ class TTestSubConfigLiteWithDefaults
 {
 public:
     int MyInt;
-    TString MyString;
+    std::string MyString;
 
     REGISTER_YSON_STRUCT_LITE(TTestSubConfigLiteWithDefaults);
 
@@ -3079,7 +3245,7 @@ class TTestingNestedMapWithCustomDefault
     : public TYsonStruct
 {
 public:
-    THashMap<TString, TIntrusivePtr<TSimpleYsonStruct>> NestedMap;
+    THashMap<std::string, TIntrusivePtr<TSimpleYsonStruct>> NestedMap;
 
     REGISTER_YSON_STRUCT(TTestingNestedMapWithCustomDefault);
 
@@ -3087,7 +3253,7 @@ public:
     {
         registrar.Parameter("nested_map", &TThis::NestedMap)
             .DefaultCtor([] {
-                return THashMap<TString, TIntrusivePtr<TSimpleYsonStruct>>{
+                return THashMap<std::string, TIntrusivePtr<TSimpleYsonStruct>>{
                     {"foo", CreateSimpleYsonStruct(42)},
                     {"bar", CreateSimpleYsonStruct(7)},
                 };
@@ -3131,7 +3297,7 @@ class TTestingNestedMapWithCustomDefaultResetOnLoad
     : public TYsonStruct
 {
 public:
-    THashMap<TString, TIntrusivePtr<TSimpleYsonStruct>> NestedMap;
+    THashMap<std::string, TIntrusivePtr<TSimpleYsonStruct>> NestedMap;
 
     REGISTER_YSON_STRUCT(TTestingNestedMapWithCustomDefaultResetOnLoad);
 
@@ -3139,7 +3305,7 @@ public:
     {
         registrar.Parameter("nested_map", &TThis::NestedMap)
             .DefaultCtor([] {
-                return THashMap<TString, TIntrusivePtr<TSimpleYsonStruct>>{
+                return THashMap<std::string, TIntrusivePtr<TSimpleYsonStruct>>{
                     {"foo", CreateSimpleYsonStruct(42)},
                     {"bar", CreateSimpleYsonStruct(7)},
                 };
@@ -3371,7 +3537,7 @@ struct TPolyDerived2
     }
 };
 
-TEST(TYsonStructTest, TestSlicing1)
+TEST(TYsonStructTest, Slicing1)
 {
     TIntrusivePtr<TPolyBase> sliced = New<TPolyDerived1>();
 
@@ -3390,7 +3556,7 @@ TEST(TYsonStructTest, TestSlicing1)
     EXPECT_EQ(concrete->Field1, 123);
 }
 
-TEST(TYsonStructTest, TestSlicing2)
+TEST(TYsonStructTest, Slicing2)
 {
     TIntrusivePtr<TPolyBase> sliced = New<TPolyBase>();
 
@@ -3427,7 +3593,7 @@ TEST(TYsonStructTest, PolymorphicYsonStruct)
         .EndMap();
 
     Deserialize(poly, node->AsMap());
-    EXPECT_EQ(poly.GetCurrentType(), EMyPolyType::Base);
+    EXPECT_EQ(poly.GetType(), EMyPolyType::Base);
 
     auto basePtr = poly.TryGetConcrete<TPolyBase>();
     EXPECT_TRUE(basePtr.operator bool());
@@ -3442,7 +3608,7 @@ TEST(TYsonStructTest, PolymorphicYsonStruct)
         .EndMap();
 
     Deserialize(poly, node->AsMap());
-    EXPECT_EQ(poly.GetCurrentType(), EMyPolyType::Drv1);
+    EXPECT_EQ(poly.GetType(), EMyPolyType::Drv1);
 
     auto drv1Ptr = poly.TryGetConcrete<TPolyDerived1>();
     EXPECT_TRUE(drv1Ptr.operator bool());
@@ -3458,6 +3624,7 @@ TEST(TYsonStructTest, PolymorphicYsonStruct)
 
     // Now field1 is unrecognized.
     EXPECT_THROW(Deserialize(poly, node->AsMap()), std::exception);
+    EXPECT_EQ(node->AsMap()->GetChildValueOrThrow<std::string>("type"), "drv2");
 
     node = BuildYsonNodeFluently()
         .BeginMap()
@@ -3467,12 +3634,156 @@ TEST(TYsonStructTest, PolymorphicYsonStruct)
         .EndMap();
 
     Deserialize(poly, node->AsMap());
-    EXPECT_EQ(poly.GetCurrentType(), EMyPolyType::Drv2);
+    EXPECT_EQ(poly.GetType(), EMyPolyType::Drv2);
 
     auto drv2Ptr = poly.TryGetConcrete<TPolyDerived2>();
     EXPECT_TRUE(drv2Ptr.operator bool());
     EXPECT_EQ(drv2Ptr->BaseField, 17);
     EXPECT_EQ(drv2Ptr->Field2, 144);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TPostprocessedPolyBase
+    : public TYsonStruct
+{
+    REGISTER_YSON_STRUCT(TPostprocessedPolyBase);
+
+    static void Register(TRegistrar)
+    { }
+};
+
+struct TPostprocessedPolyDerived
+    : public TPostprocessedPolyBase
+{
+    int Value;
+
+    REGISTER_YSON_STRUCT(TPostprocessedPolyDerived);
+
+    static void Register(TRegistrar registrar)
+    {
+        registrar.Parameter("value", &TThis::Value)
+            .Default(0);
+        registrar.Postprocessor([] (TThis* config) {
+            if (config->Value < 0) {
+                THROW_ERROR_EXCEPTION("value must be non-negative");
+            }
+        });
+    }
+};
+
+DEFINE_POLYMORPHIC_YSON_STRUCT(PostprocessedPoly, TPostprocessedPolyBase,
+    ((Base)    (TPostprocessedPolyBase))
+    ((Derived) (TPostprocessedPolyDerived))
+);
+
+struct TPostprocessedPolyHolder
+    : public TYsonStruct
+{
+    TPostprocessedPoly Poly;
+    THashMap<TString, TPostprocessedPoly> PolyMap;
+
+    REGISTER_YSON_STRUCT(TPostprocessedPolyHolder);
+
+    static void Register(TRegistrar registrar)
+    {
+        registrar.Parameter("poly", &TThis::Poly)
+            .Default();
+        registrar.Parameter("poly_map", &TThis::PolyMap)
+            .Default();
+    }
+};
+
+TEST(TYsonStructTest, PolymorphicYsonStructPostprocess)
+{
+    auto makeHolder = [] (INodePtr poly, INodePtr polyMap) {
+        return BuildYsonNodeFluently()
+            .BeginMap()
+                .DoIf(poly != nullptr, [&] (auto fluent) {
+                    fluent.Item("poly").Value(poly);
+                })
+                .DoIf(polyMap != nullptr, [&] (auto fluent) {
+                    fluent.Item("poly_map").Value(polyMap);
+                })
+            .EndMap();
+    };
+    auto derived = [] (int value) {
+        return BuildYsonNodeFluently()
+            .BeginMap()
+                .Item("type").Value("derived")
+                .Item("value").Value(value)
+            .EndMap();
+    };
+    auto singleton = [] (INodePtr value) {
+        return BuildYsonNodeFluently()
+            .BeginMap()
+                .Item("a").Value(value)
+            .EndMap();
+    };
+
+    // The concrete postprocessor runs for a directly-held polymorphic field.
+    EXPECT_NO_THROW(ConvertTo<TIntrusivePtr<TPostprocessedPolyHolder>>(makeHolder(derived(1), nullptr)));
+    EXPECT_THROW(ConvertTo<TIntrusivePtr<TPostprocessedPolyHolder>>(makeHolder(derived(-1), nullptr)), std::exception);
+
+    // ... and for a polymorphic field held in a map.
+    EXPECT_NO_THROW(ConvertTo<TIntrusivePtr<TPostprocessedPolyHolder>>(makeHolder(nullptr, singleton(derived(1)))));
+    EXPECT_THROW(ConvertTo<TIntrusivePtr<TPostprocessedPolyHolder>>(makeHolder(nullptr, singleton(derived(-1)))), std::exception);
+
+    // An empty polymorphic field is skipped, not dereferenced.
+    EXPECT_NO_THROW(ConvertTo<TIntrusivePtr<TPostprocessedPolyHolder>>(makeHolder(nullptr, nullptr)));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+constexpr const char PolymorphicYsonStructCustomDiscriminatorFieldName[] = "test_type";
+
+DEFINE_POLYMORPHIC_YSON_STRUCT_WITH_CUSTOM_DISCRIMINATOR(MyPolyCustomDiscriminator, PolymorphicYsonStructCustomDiscriminatorFieldName, TPolyBase,
+    ((Base) (TPolyBase))
+    ((Drv1) (TPolyDerived1))
+    ((Drv2) (TPolyDerived2))
+);
+
+TEST(TYsonStructTest, PolymorphicYsonStructCustomDiscriminator)
+{
+    EXPECT_EQ(TMyPolyCustomDiscriminator::TypeFieldName, "test_type");
+
+    TMyPolyCustomDiscriminator poly;
+
+    auto node = BuildYsonNodeFluently()
+        .BeginMap()
+            .Item("test_type").Value("drv1")
+            .Item("base_field").Value(14)
+            .Item("field1").Value(111)
+        .EndMap();
+
+    Deserialize(poly, node->AsMap());
+    EXPECT_EQ(poly.GetType(), EMyPolyCustomDiscriminatorType::Drv1);
+
+    auto drv1Ptr = poly.TryGetConcrete<TPolyDerived1>();
+    EXPECT_TRUE(drv1Ptr.operator bool());
+    EXPECT_EQ(drv1Ptr->BaseField, 14);
+    EXPECT_EQ(drv1Ptr->Field1, 111);
+
+    // Check serialization.
+    auto serialized = ConvertToYsonString(poly);
+    auto deserialized = ConvertTo<TMyPolyCustomDiscriminator>(serialized);
+    EXPECT_EQ(deserialized.GetType(), EMyPolyCustomDiscriminatorType::Drv1);
+
+    auto deserializedDrv1Ptr = deserialized.TryGetConcrete<TPolyDerived1>();
+    EXPECT_TRUE(deserializedDrv1Ptr.operator bool());
+    EXPECT_EQ(deserializedDrv1Ptr->BaseField, 14);
+    EXPECT_EQ(deserializedDrv1Ptr->Field1, 111);
+
+    // The default "type" field is no longer special and is treated as unrecognized.
+    node = BuildYsonNodeFluently()
+        .BeginMap()
+            .Item("type").Value("drv2")
+            .Item("base_field").Value(17)
+        .EndMap();
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        Deserialize(poly, node->AsMap()),
+        "Concrete type must be specified");
 }
 
 TEST(TYsonStructTest, PolymorphicYsonStructSaveLoad)
@@ -3486,13 +3797,89 @@ TEST(TYsonStructTest, PolymorphicYsonStructSaveLoad)
     auto serialized = ConvertToYsonString(poly);
     auto deserialized = ConvertTo<TMyPoly>(serialized);
 
-    EXPECT_EQ(deserialized.GetCurrentType(), EMyPolyType::Drv2);
+    EXPECT_EQ(deserialized.GetType(), EMyPolyType::Drv2);
 
     drv = poly.TryGetConcrete<TPolyDerived2>();
 
     EXPECT_TRUE(drv.operator bool());
     EXPECT_EQ(drv->BaseField, 0);
     EXPECT_EQ(drv->Field2, 5);
+}
+
+TEST(TYsonStructTest, PolymorphicYsonStructCompareEqual)
+{
+    TMyPoly empty1;
+    TMyPoly empty2;
+
+    EXPECT_TRUE(empty1 == empty2);
+    EXPECT_TRUE(empty1 == empty1);
+
+    auto lhsDrv = New<TPolyDerived1>();
+    lhsDrv->BaseField = 11;
+    lhsDrv->Field1 = 123;
+
+    auto rhsDrv = New<TPolyDerived1>();
+    rhsDrv->BaseField = 11;
+    rhsDrv->Field1 = 123;
+
+    TMyPoly lhs(EMyPolyType::Drv1, lhsDrv);
+    TMyPoly rhs(EMyPolyType::Drv1, rhsDrv);
+
+    EXPECT_TRUE(lhs == rhs);
+}
+
+TEST(TYsonStructTest, PolymorphicYsonStructCompareDifferentFields)
+{
+    auto lhsDrv = New<TPolyDerived1>();
+    lhsDrv->BaseField = 11;
+    lhsDrv->Field1 = 123;
+
+    auto rhsDrv = New<TPolyDerived1>();
+    rhsDrv->BaseField = 11;
+    rhsDrv->Field1 = 124;
+
+    TMyPoly lhs(EMyPolyType::Drv1, lhsDrv);
+    TMyPoly rhs(EMyPolyType::Drv1, rhsDrv);
+
+    EXPECT_FALSE(lhs == rhs);
+}
+
+TEST(TYsonStructTest, PolymorphicYsonStructCompareEmptyWithNonEmpty)
+{
+    TMyPoly empty;
+    TMyPoly base(EMyPolyType::Base);
+
+    EXPECT_FALSE(empty == base);
+    EXPECT_FALSE(base == empty);
+}
+
+TEST(TYsonStructTest, PolymorphicYsonStructCompareDifferentTypes)
+{
+    // Same base field value, but different concrete types must still compare unequal.
+    auto lhsDrv = New<TPolyDerived1>();
+    lhsDrv->BaseField = 11;
+
+    auto rhsDrv = New<TPolyDerived2>();
+    rhsDrv->BaseField = 11;
+
+    TMyPoly lhs(EMyPolyType::Drv1, lhsDrv);
+    TMyPoly rhs(EMyPolyType::Drv2, rhsDrv);
+
+    EXPECT_FALSE(lhs == rhs);
+}
+
+TEST(TYsonStructTest, PolymorphicYsonStructCompareAfterSaveLoad)
+{
+    auto drv = New<TPolyDerived2>();
+    drv->Field2 = 5;
+    drv->BaseField = 0;
+
+    auto poly = TMyPoly{EMyPolyType::Drv2, std::move(drv)};
+
+    auto serialized = ConvertToYsonString(poly);
+    auto deserialized = ConvertTo<TMyPoly>(serialized);
+
+    EXPECT_TRUE(deserialized == poly);
 }
 
 TEST(TYsonStructTest, PolymorphicYsonStructMergeIfPossible)
@@ -3507,7 +3894,7 @@ TEST(TYsonStructTest, PolymorphicYsonStructMergeIfPossible)
         .EndMap();
 
     Deserialize(poly, node->AsMap());
-    EXPECT_EQ(poly.GetCurrentType(), EMyPolyType::Drv1);
+    EXPECT_EQ(poly.GetType(), EMyPolyType::Drv1);
 
     auto drv1Ptr = poly.TryGetConcrete<TPolyDerived1>();
     EXPECT_TRUE(drv1Ptr.operator bool());
@@ -3522,7 +3909,7 @@ TEST(TYsonStructTest, PolymorphicYsonStructMergeIfPossible)
         .EndMap();
 
     poly.Load(node->AsMap(), /*postprocess*/false, /*setDefaults*/false);
-    EXPECT_EQ(poly.GetCurrentType(), EMyPolyType::Drv1);
+    EXPECT_EQ(poly.GetType(), EMyPolyType::Drv1);
 
     drv1Ptr = poly.TryGetConcrete<TPolyDerived1>();
     EXPECT_TRUE(drv1Ptr.operator bool());
@@ -3546,7 +3933,7 @@ TEST(TYsonStructTest, PolymorphicYsonWithoutBaseMapping)
         .EndMap();
 
     Deserialize(poly, node->AsMap());
-    EXPECT_EQ(poly.GetCurrentType(), EMyPolyWithoutBaseMappingType::Drv1);
+    EXPECT_EQ(poly.GetType(), EMyPolyWithoutBaseMappingType::Drv1);
 
     auto drv1Ptr = poly.TryGetConcrete<TPolyDerived1>();
     EXPECT_TRUE(drv1Ptr.operator bool());
@@ -3561,7 +3948,7 @@ TEST(TYsonStructTest, PolymorphicYsonWithoutBaseMapping)
         .EndMap();
 
     Deserialize(poly, node->AsMap());
-    EXPECT_EQ(poly.GetCurrentType(), EMyPolyWithoutBaseMappingType::Drv2);
+    EXPECT_EQ(poly.GetType(), EMyPolyWithoutBaseMappingType::Drv2);
 
     auto drv2Ptr = poly.TryGetConcrete<TPolyDerived2>();
     EXPECT_TRUE(drv2Ptr.operator bool());
@@ -3583,7 +3970,7 @@ TEST(TYsonStructTest, PolymorphicYsonStructDefaultWithoutBaseMapping)
         .EndMap();
 
     Deserialize(poly, empty->AsMap());
-    EXPECT_EQ(poly.GetCurrentType(), EMyPolyDefaultWithoutBaseMappingType::Drv1);
+    EXPECT_EQ(poly.GetType(), EMyPolyDefaultWithoutBaseMappingType::Drv1);
 
     auto drv1Ptr = poly.TryGetConcrete<TPolyDerived1>();
     EXPECT_TRUE(drv1Ptr.operator bool());
@@ -3597,7 +3984,7 @@ TEST(TYsonStructTest, PolymorphicYsonStructDefaultWithoutBaseMapping)
         .EndMap();
 
     Deserialize(poly, node->AsMap());
-    EXPECT_EQ(poly.GetCurrentType(), EMyPolyDefaultWithoutBaseMappingType::Drv1);
+    EXPECT_EQ(poly.GetType(), EMyPolyDefaultWithoutBaseMappingType::Drv1);
 
     drv1Ptr = poly.TryGetConcrete<TPolyDerived1>();
     EXPECT_TRUE(drv1Ptr.operator bool());
@@ -3614,7 +4001,7 @@ TEST(TYsonStructTest, PolymorphicYsonStructDefaultWithoutBaseMapping)
         .EndMap();
 
     Deserialize(poly, node->AsMap());
-    EXPECT_EQ(poly.GetCurrentType(), EMyPolyDefaultWithoutBaseMappingType::Drv2);
+    EXPECT_EQ(poly.GetType(), EMyPolyDefaultWithoutBaseMappingType::Drv2);
 }
 
 DEFINE_POLYMORPHIC_YSON_STRUCT_WITH_DEFAULT(MyPolyDefault, Drv1, TPolyBase,
@@ -3632,7 +4019,8 @@ TEST(TYsonStructTest, PolymorphicYsonStructDefault)
         .EndMap();
 
     Deserialize(poly, empty->AsMap());
-    EXPECT_EQ(poly.GetCurrentType(), EMyPolyDefaultType::Drv1);
+    EXPECT_EQ(poly.GetType(), EMyPolyDefaultType::Drv1);
+    EXPECT_FALSE(empty->AsMap()->FindChild("type"));
 
     auto drv1Ptr = poly.TryGetConcrete<TPolyDerived1>();
     EXPECT_TRUE(drv1Ptr.operator bool());
@@ -3646,7 +4034,7 @@ TEST(TYsonStructTest, PolymorphicYsonStructDefault)
         .EndMap();
 
     Deserialize(poly, node->AsMap());
-    EXPECT_EQ(poly.GetCurrentType(), EMyPolyDefaultType::Drv1);
+    EXPECT_EQ(poly.GetType(), EMyPolyDefaultType::Drv1);
 
     drv1Ptr = poly.TryGetConcrete<TPolyDerived1>();
     EXPECT_TRUE(drv1Ptr.operator bool());
@@ -3663,7 +4051,7 @@ TEST(TYsonStructTest, PolymorphicYsonStructDefault)
         .EndMap();
 
     Deserialize(poly, node->AsMap());
-    EXPECT_EQ(poly.GetCurrentType(), EMyPolyDefaultType::Drv2);
+    EXPECT_EQ(poly.GetType(), EMyPolyDefaultType::Drv2);
 
     ///////////////
 
@@ -3674,7 +4062,7 @@ TEST(TYsonStructTest, PolymorphicYsonStructDefault)
     .EndMap();
 
     Deserialize(poly, node->AsMap());
-    EXPECT_EQ(poly.GetCurrentType(), EMyPolyDefaultType::Drv1);
+    EXPECT_EQ(poly.GetType(), EMyPolyDefaultType::Drv1);
 }
 
 DEFINE_ENUM(EMyPolyDefaultEnum,
@@ -3699,7 +4087,7 @@ TEST(TYsonStructTest, PolymorphicYsonStructDefaultEnum)
 
     Deserialize(poly, empty->AsMap());
 
-    EXPECT_EQ(poly.GetCurrentType(), EMyPolyDefaultEnum::Base);
+    EXPECT_EQ(poly.GetType(), EMyPolyDefaultEnum::Base);
     auto basePtr = poly.TryGetConcrete<TPolyBase>();
     EXPECT_TRUE(basePtr.operator bool());
 
@@ -3712,7 +4100,7 @@ TEST(TYsonStructTest, PolymorphicYsonStructDefaultEnum)
         .EndMap();
 
     Deserialize(poly, node->AsMap());
-    EXPECT_EQ(poly.GetCurrentType(), EMyPolyDefaultEnum::Base);
+    EXPECT_EQ(poly.GetType(), EMyPolyDefaultEnum::Base);
 
     basePtr = poly.TryGetConcrete<TPolyBase>();
     EXPECT_TRUE(basePtr.operator bool());
@@ -3728,7 +4116,7 @@ TEST(TYsonStructTest, PolymorphicYsonStructDefaultEnum)
         .EndMap();
 
     Deserialize(poly, node->AsMap());
-    EXPECT_EQ(poly.GetCurrentType(), EMyPolyDefaultEnum::Drv1);
+    EXPECT_EQ(poly.GetType(), EMyPolyDefaultEnum::Drv1);
 
     ///////////////
 
@@ -3739,7 +4127,7 @@ TEST(TYsonStructTest, PolymorphicYsonStructDefaultEnum)
     .EndMap();
 
     Deserialize(poly, node->AsMap());
-    EXPECT_EQ(poly.GetCurrentType(), EMyPolyDefaultEnum::Base);
+    EXPECT_EQ(poly.GetType(), EMyPolyDefaultEnum::Base);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -3761,7 +4149,7 @@ TEST(TYsonStructTest, PolymorphicYsonStructDefaultEnumWithoutBaseMapping)
 
 
     Deserialize(poly, node->AsMap());
-    EXPECT_EQ(poly.GetCurrentType(), EMyPolyDefaultEnum::Drv1);
+    EXPECT_EQ(poly.GetType(), EMyPolyDefaultEnum::Drv1);
 
     auto drv1Ptr = poly.TryGetConcrete<TPolyDerived1>();
     EXPECT_TRUE(drv1Ptr.operator bool());
@@ -3778,7 +4166,7 @@ TEST(TYsonStructTest, PolymorphicYsonStructDefaultEnumWithoutBaseMapping)
         .EndMap();
 
     Deserialize(poly, node->AsMap());
-    EXPECT_EQ(poly.GetCurrentType(), EMyPolyDefaultEnum::Drv2);
+    EXPECT_EQ(poly.GetType(), EMyPolyDefaultEnum::Drv2);
 
     auto drv2Ptr = poly.TryGetConcrete<TPolyDerived2>();
     EXPECT_TRUE(drv2Ptr.operator bool());
@@ -3794,7 +4182,7 @@ TEST(TYsonStructTest, PolymorphicYsonStructDefaultEnumWithoutBaseMapping)
         .EndMap();
 
     Deserialize(poly, node->AsMap());
-    EXPECT_EQ(poly.GetCurrentType(), EMyPolyDefaultEnum::Drv1);
+    EXPECT_EQ(poly.GetType(), EMyPolyDefaultEnum::Drv1);
 }
 
 struct TPolyHolder
@@ -3813,7 +4201,7 @@ struct TPolyHolder
     }
 };
 
-TEST(TYsonStructTest, TestPolymorphicYsonStructSerializeEmpty)
+TEST(TYsonStructTest, PolymorphicYsonStructSerializeEmpty)
 {
     TPolyHolder holder;
 
@@ -3823,7 +4211,7 @@ TEST(TYsonStructTest, TestPolymorphicYsonStructSerializeEmpty)
     EXPECT_THROW(Deserialize(holder, node->AsMap()), std::exception);
 }
 
-TEST(TYsonStructTest, TestPolymorphicYsonStructAsField)
+TEST(TYsonStructTest, PolymorphicYsonStructAsField)
 {
     TPolyHolder holder;
 
@@ -3838,7 +4226,7 @@ TEST(TYsonStructTest, TestPolymorphicYsonStructAsField)
 
     Deserialize(holder, node->AsMap());
 
-    EXPECT_EQ(holder.PolyField.GetCurrentType(), EMyPolyType::Drv2);
+    EXPECT_EQ(holder.PolyField.GetType(), EMyPolyType::Drv2);
     auto drv = holder.PolyField.TryGetConcrete<TPolyDerived2>();
 
     EXPECT_TRUE(drv);
@@ -4185,6 +4573,25 @@ TEST(TYsonStructTest, ProtoSerialize)
     EXPECT_TRUE(AreNodesEqual(node, expectedNode));
     auto otherStruct = ConvertTo<TTestYsonStructWithProtoPtr>(node);
     EXPECT_EQ(*otherStruct, *ysonStruct);
+
+    // Converting from a YSON string goes through the pull parser rather than the node overloads.
+    EXPECT_EQ(*ConvertTo<TTestYsonStructWithProtoPtr>(ConvertToYsonString(ysonStruct)), *ysonStruct);
+}
+
+TEST(TYsonStructTest, ProtoDeserializeMalformedString)
+{
+    // Field 2, length-delimited, declares 5 bytes of payload but carries only 2.
+    auto yson = BuildYsonStringFluently()
+        .BeginMap()
+            .Item("string_proto").Value(TStringBuf("\x12\x05" "ab"))
+        .EndMap();
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        ConvertTo<TTestYsonStructWithProtoPtr>(ConvertToNode(yson)),
+        "Error parsing protobuf message from string");
+    EXPECT_THROW_WITH_SUBSTRING(
+        ConvertTo<TTestYsonStructWithProtoPtr>(yson),
+        "Error parsing protobuf message from string");
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -4358,8 +4765,8 @@ TEST(TYsonStructTest, YsonStructLiteMoveAssign)
 struct TTestYsonStructWithMap
     : public TYsonStruct
 {
-    std::map<TString, TString> Map;
-    std::map<TTestComplexKey, TString> ComplexMap;
+    std::map<std::string, std::string> Map;
+    std::map<TTestComplexKey, std::string> ComplexMap;
     TTestComplexKey ComplexKey;
 
     REGISTER_YSON_STRUCT(TTestYsonStructWithMap);
@@ -4482,11 +4889,11 @@ struct TTestYsonStructVisitor
     : public TYsonStruct
 {
     int X;
-    TString Y;
+    std::string Y;
     TTestYsonStructVisitorSubPtr Sub;
     TTestYsonStructVisitorSubLite SubLite;
-    THashMap<TString, TTestYsonStructVisitorSubPtr> SubMap;
-    std::tuple<int, TString, TTestYsonStructVisitorSubPtr> SubTuple;
+    THashMap<std::string, TTestYsonStructVisitorSubPtr> SubMap;
+    std::tuple<int, std::string, TTestYsonStructVisitorSubPtr> SubTuple;
     TYsonStructVisitorPoly Poly;
 
     REGISTER_YSON_STRUCT(TTestYsonStructVisitor);
@@ -4507,14 +4914,14 @@ struct TTestYsonStructVisitor
     }
 };
 
-TEST(TestYsonStruct, Visitor)
+TEST(TYsonStructTest, Visitor)
 {
-    std::vector<std::pair<TString, bool>> visited;
+    std::vector<std::pair<std::string, bool>> visited;
     auto visitor = [&](const auto& context) {
         visited.emplace_back(context.Path, !context.Parameter->IsRequired());
     };
     TraverseYsonStruct<TTestYsonStructVisitor>(visitor);
-    auto expected = std::vector<std::pair<TString, bool>>{
+    auto expected = std::vector<std::pair<std::string, bool>>{
         {"/x", false},
         {"/y", true},
         {"/sub", false},
@@ -4544,7 +4951,7 @@ TEST(TestYsonStruct, Visitor)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(TestYsonStruct, MetaStructType)
+TEST(TYsonStructTest, MetaStructType)
 {
     EXPECT_EQ(
         TypeName(TYsonStructRegistry::Get()->GetMeta<TTestConfig>()->GetStructType()),

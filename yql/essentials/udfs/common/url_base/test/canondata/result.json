@@ -1,47 +1,53 @@
 {
-    "test.test[BlockPunycode]": [
+    "test.test[Punycode-Peephole]": [
         {
-            "uri": "file://test.test_BlockPunycode_/results.txt"
+            "checksum": "5e853a20d49d143a4ebdc92b03876e2b",
+            "size": 2057,
+            "uri": "https://{canondata_backend}/1871102/62cebc22c9bed4618dcdbb2e05991873f364850f/resource.tar.gz#test.test_Punycode-Peephole_/opt.yql"
         }
     ],
-    "test.test[BlockTld]": [
+    "test.test[Punycode-Results]": [
         {
-            "uri": "file://test.test_BlockTld_/results.txt"
+            "uri": "file://test.test_Punycode-Results_/results.txt"
         }
     ],
-    "test.test[BlockUrl]": [
+    "test.test[Tld-Peephole]": [
         {
-            "uri": "file://test.test_BlockUrl_/results.txt"
+            "checksum": "5d693017ceee9403b2c8186942cde400",
+            "size": 1256,
+            "uri": "https://{canondata_backend}/1871102/62cebc22c9bed4618dcdbb2e05991873f364850f/resource.tar.gz#test.test_Tld-Peephole_/opt.yql"
         }
     ],
-    "test.test[Punycode]": [
+    "test.test[Tld-Results]": [
         {
-            "uri": "file://test.test_Punycode_/results.txt"
+            "uri": "file://test.test_Tld-Results_/results.txt"
         }
     ],
-    "test.test[Tld]": [
+    "test.test[Url-Peephole]": [
         {
-            "uri": "file://test.test_Tld_/results.txt"
+            "checksum": "c9741f4f718ccad94abf3d2deb8bb488",
+            "size": 6181,
+            "uri": "https://{canondata_backend}/1871102/62cebc22c9bed4618dcdbb2e05991873f364850f/resource.tar.gz#test.test_Url-Peephole_/opt.yql"
         }
     ],
-    "test.test[UrlQueryMaxFieldsErr]": [
+    "test.test[Url-Results]": [
         {
-            "uri": "file://test.test_UrlQueryMaxFieldsErr_/extracted"
+            "uri": "file://test.test_Url-Results_/results.txt"
         }
     ],
-    "test.test[UrlQueryStrictErr]": [
+    "test.test[UrlQuery-Results]": [
         {
-            "uri": "file://test.test_UrlQueryStrictErr_/extracted"
+            "uri": "file://test.test_UrlQuery-Results_/results.txt"
         }
     ],
-    "test.test[UrlQuery]": [
+    "test.test[UrlQueryMaxFieldsErr-Results]": [
         {
-            "uri": "file://test.test_UrlQuery_/results.txt"
+            "uri": "file://test.test_UrlQueryMaxFieldsErr-Results_/extracted"
         }
     ],
-    "test.test[Url]": [
+    "test.test[UrlQueryStrictErr-Results]": [
         {
-            "uri": "file://test.test_Url_/results.txt"
+            "uri": "file://test.test_UrlQueryStrictErr-Results_/extracted"
         }
     ]
 }

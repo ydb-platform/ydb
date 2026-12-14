@@ -63,26 +63,7 @@ class YdbLogWorkload(WorkloadBase):
             '--len', '200',
         ]
 
-    def __loop(self):
-        upload_commands = [
-            # import command
-            self.get_command_prefix(subcmds=['import', '--bulk-size', '1000', '-t', '1', 'generator']) + self.get_insert_command_params() + ['--rows', '100000'],
-            # bulk upsert workload
-            self.get_command_prefix(subcmds=['run', 'bulk_upsert']) + self.get_insert_command_params() + ['--seconds', self.update_duration, '--threads', '10'],
-
-            # upsert workload
-            self.get_command_prefix(subcmds=['run', 'upsert']) + self.get_insert_command_params() + ['--seconds', self.update_duration, '--threads', '10'],
-
-            # insert workload
-            self.get_command_prefix(subcmds=['run', 'insert']) + self.get_insert_command_params() + ['--seconds', self.update_duration, '--threads', '10'],
-        ]
-
-        self.cmd_run(
-            self.get_command_prefix(subcmds=['clean'])
-        )
-
-        # init
-
+    def prepare(self):
         self.cmd_run(
             self.get_command_prefix(subcmds=['init']) + self.get_insert_command_params() + [
                 '--store', self.store_type,
@@ -91,6 +72,26 @@ class YdbLogWorkload(WorkloadBase):
                 '--auto-partition', '0',
             ],
         )
+        self.cmd_run(
+            self.get_command_prefix(subcmds=['import', '--bulk-size', '1000', '-t', '1', 'generator'])
+            + self.get_insert_command_params()
+            + ['--rows', '100000']
+        )
+
+    def clean(self):
+        self.cmd_run(self.get_command_prefix(subcmds=['clean']))
+
+    def __loop(self):
+        upload_commands = [
+            # bulk upsert workload
+            self.get_command_prefix(subcmds=['run', 'bulk-upsert']) + self.get_insert_command_params() + ['--seconds', self.update_duration, '--threads', '10'],
+
+            # upsert workload
+            self.get_command_prefix(subcmds=['run', 'upsert']) + self.get_insert_command_params() + ['--seconds', self.update_duration, '--threads', '10'],
+
+            # insert workload
+            self.get_command_prefix(subcmds=['run', 'insert']) + self.get_insert_command_params() + ['--seconds', self.update_duration, '--threads', '10'],
+        ]
 
         with ThreadPoolExecutor() as executor:
             executor.submit(

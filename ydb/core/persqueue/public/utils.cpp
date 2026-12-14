@@ -1,10 +1,12 @@
-#include "utils.h"
 #include "constants.h"
+#include "utils.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/path.h>
+#include <ydb/core/persqueue/events/global.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
+
 #include <util/generic/algorithm.h>
-#include <util/string/builder.h>
 
 #include <deque>
 
@@ -39,8 +41,36 @@ bool MirroringEnabled(const NKikimrPQ::TPQTabletConfig& config) {
     return config.GetPartitionConfig().HasMirrorFrom();
 }
 
+bool ReplicationEnabled(const NKikimrPQ::TPQTabletConfig& config) {
+    return MirroringEnabled(config) && config.GetPartitionConfig().GetMirrorFrom().GetMirrorConsumerOffsets();
+}
+
 bool SplitMergeEnabled(const NKikimrPQ::TPQTabletConfig& config) {
     return config.has_partitionstrategy() && config.partitionstrategy().has_partitionstrategytype() && config.partitionstrategy().partitionstrategytype() != ::NKikimrPQ::TPQTabletConfig_TPartitionStrategyType::TPQTabletConfig_TPartitionStrategyType_DISABLED;
+}
+
+std::optional<TWriteModeError> GetWriteModeError(const NKikimrPQ::TPQTabletConfig& config) {
+    return GetWriteModeError(config.GetWriteMode());
+}
+
+std::optional<TWriteModeError> GetWriteModeError(NKikimrPQ::TPQTabletConfig::EWriteMode writeMode) {
+    switch (writeMode) {
+        case NKikimrPQ::TPQTabletConfig::WRITE_AVAILABLE:
+            return std::nullopt;
+        case NKikimrPQ::TPQTabletConfig::WRITE_UNAVAILABLE:
+            return TWriteModeError{
+                .Code = NPersQueue::NErrorCode::ERROR,
+                .Status = Ydb::StatusIds::UNAVAILABLE,
+                .Reason = "Write to topic is temporarily disabled",
+            };
+        case NKikimrPQ::TPQTabletConfig::WRITE_PROHIBITED:
+            return TWriteModeError{
+                .Code = NPersQueue::NErrorCode::BAD_REQUEST,
+                .Status = Ydb::StatusIds::BAD_REQUEST,
+                .Reason = "Write to topic is prohibited",
+            };
+    }
+    return std::nullopt;
 }
 
 size_t CountActivePartitions(const ::google::protobuf::RepeatedPtrField< ::NKikimrPQ::TPQTabletConfig_TPartition >& partitions) {
@@ -131,6 +161,13 @@ void Migrate(NKikimrPQ::TPQTabletConfig& config) {
     }
 }
 
+TString NormalizeDlqTopicPath(const TString& dlq, const TString& database) {
+    if (dlq.empty() || dlq.StartsWith("sqs://")) {
+        return dlq;
+    }
+    return NormalizePath(CanonizePath(database), CanonizePath(dlq));
+}
+
 bool HasConsumer(const NKikimrPQ::TPQTabletConfig& config, const TString& consumerName) {
     return AnyOf(config.GetConsumers(), [&](const auto& consumer) {
         return consumer.GetName() == consumerName;
@@ -160,6 +197,31 @@ const NKikimrPQ::TPQTabletConfig::TPartition* GetPartitionConfig(const NKikimrPQ
         }
     }
     return nullptr;
+}
+
+const NKikimrPQ::TPartitionConfig::TReadQuota* GetReadQuota(const NKikimrPQ::TPQTabletConfig& config, const TString& clientId) {
+    return FindIfPtr(config.GetPartitionConfig().GetReadQuota(), [&](const auto& quota) {
+        return quota.GetClientId() == clientId;
+    });
+}
+
+NKikimrPQ::TPartitionConfig::TReadQuota* GetOrAddReadQuota(NKikimrPQ::TPQTabletConfig& config, const TString& clientId) {
+    auto* partConfig = config.MutablePartitionConfig();
+    auto* quota = FindIfPtr(*partConfig->MutableReadQuota(), [&](const auto& quota) {
+        return quota.GetClientId() == clientId;
+    });
+    if (quota) {
+        return quota;
+    }
+    auto* newQuota = partConfig->AddReadQuota();
+    newQuota->SetClientId(clientId);
+    return newQuota;
+}
+
+void ClearReadQuotaExceptWithoutConsumer(NKikimrPQ::TPQTabletConfig& config) {
+    EraseIf(*config.MutablePartitionConfig()->MutableReadQuota(), [&](const auto& quota) {
+        return quota.GetClientId() != CLIENTID_WITHOUT_CONSUMER;
+    });
 }
 
 TPartitionGraph::TPartitionGraph() {
@@ -264,6 +326,17 @@ TString TPartitionGraph::DebugString() const {
     return sb;
 }
 
+std::vector<ui32> TPartitionGraph::GetRootPartitions() const {
+    std::vector<ui32> rootPartitions;
+
+    for (auto& [id, n] : Partitions) {
+        if (n.IsRoot()) {
+            rootPartitions.push_back(id);
+        }
+    }
+    return rootPartitions;
+}
+
 template<typename TPartition>
 inline int GetPartitionId(TPartition p) {
     return p.GetPartitionId();
@@ -283,26 +356,38 @@ std::unordered_map<ui32, TPartitionGraph::Node> BuildGraph(const TCollection& pa
     }
 
     for (const auto& p : partitions) {
-        result.emplace(GetPartitionId(p), TPartitionGraph::Node(GetPartitionId(p), p.GetTabletId(), p.GetKeyRange().GetFromBound(), p.GetKeyRange().GetToBound()));
+        result.emplace(GetPartitionId(p), TPartitionGraph::Node(GetPartitionId(p), p.GetTabletId(), p.GetKeyRange().GetFromBound(), p.GetKeyRange().GetToBound(), TInstant::Seconds(p.GetCreationTimestampSeconds())));
     }
 
     std::deque<TPartitionGraph::Node*> queue;
 
-    for (const auto& p : partitions) {
-        auto& node = result[GetPartitionId(p)];
+    auto findNode = [&](auto id) -> TPartitionGraph::Node* {
+        auto it = result.find(static_cast<ui32>(id));
+        return it == result.end() ? nullptr : &it->second;
+    };
 
-        node.DirectChildren.reserve(p.ChildPartitionIdsSize());
-        for (auto id : p.GetChildPartitionIds()) {
-            node.DirectChildren.push_back(&result[id]);
+    for (const auto& p : partitions) {
+        auto* node = findNode(GetPartitionId(p));
+        if (!node) {
+            continue;
         }
 
-        node.DirectParents.reserve(p.ParentPartitionIdsSize());
+        node->DirectChildren.reserve(p.ChildPartitionIdsSize());
+        for (auto id : p.GetChildPartitionIds()) {
+            if (auto* child = findNode(id)) {
+                node->DirectChildren.push_back(child);
+            }
+        }
+
+        node->DirectParents.reserve(p.ParentPartitionIdsSize());
         for (auto id : p.GetParentPartitionIds()) {
-            node.DirectParents.push_back(&result[id]);
+            if (auto* parent = findNode(id)) {
+                node->DirectParents.push_back(parent);
+            }
         }
 
         if (p.GetParentPartitionIds().empty()) {
-            queue.push_back(&node);
+            queue.push_back(node);
         }
     }
 
@@ -345,11 +430,13 @@ std::unordered_map<ui32, TPartitionGraph::Node> BuildGraph(const TCollection& pa
     return result;
 }
 
-TPartitionGraph::Node::Node(ui32 id, ui64 tabletId, const TString& from, const TString& to)
+TPartitionGraph::Node::Node(ui32 id, ui64 tabletId, const TString& from, const TString& to, TInstant creationTime)
     : Id(id)
     , TabletId(tabletId)
     , From(from)
-    , To(to) {
+    , To(to)
+    , CreationTime(creationTime)
+{
 }
 
 bool TPartitionGraph::Node::IsRoot() const {
@@ -382,39 +469,8 @@ TPartitionGraph::TPtr MakeSharedPartitionGraph(const NKikimrSchemeOp::TPersQueue
     return std::make_shared<TPartitionGraph>(MakePartitionGraph(config));
 }
 
-void TLastCounter::Use(const TString& value, const TInstant& now) {
-    const auto full = MaxValueCount == Values.size();
-    if (!Values.empty() && Values[0].Value == value) {
-        auto& v0 = Values[0];
-        if (v0.LastUseTime < now) {
-            v0.LastUseTime = now;
-            if (full && Values[1].LastUseTime != now) {
-                Values.push_back(std::move(v0));
-                Values.pop_front();
-            }
-        }
-    } else if (full && Values[1].Value == value) {
-        Values[1].LastUseTime = now;
-    } else if (!full || Values[0].LastUseTime < now) {
-        if (full) {
-            Values.pop_front();
-        }
-        Values.push_back(Data{now, value});
-    }
-}
-
-size_t TLastCounter::Count(const TInstant& expirationTime) {
-    return std::count_if(Values.begin(), Values.end(), [&](const auto& i) {
-        return i.LastUseTime >= expirationTime;
-    });
-}
-
-const TString& TLastCounter::LastValue() const {
-    return Values.back().Value;
-}
-
 bool PreciseReadFromTimestampBehaviourEnabled(const NKikimr::TAppData& appData) {
     return appData.PQConfig.GetTopicsAreFirstClassCitizen() || appData.FeatureFlags.GetEnableSkipMessagesWithObsoleteTimestamp();
 }
 
-} // NKikimr::NPQ
+} // namespace NKikimr::NPQ

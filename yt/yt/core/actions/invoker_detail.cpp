@@ -26,7 +26,7 @@ void TInvokerWrapper<VirtualizeBase>::Invoke(TMutableRange<TClosure> callbacks)
 }
 
 template <bool VirtualizeBase>
-NThreading::TThreadId TInvokerWrapper<VirtualizeBase>::GetThreadId() const
+TThreadId TInvokerWrapper<VirtualizeBase>::GetThreadId() const
 {
     return UnderlyingInvoker_->GetThreadId();
 }
@@ -54,7 +54,7 @@ void TInvokerWrapper<VirtualizeBase>::SubscribeWaitTimeObserved(const IInvoker::
 template <bool VirtualizeBase>
 void TInvokerWrapper<VirtualizeBase>::UnsubscribeWaitTimeObserved(const IInvoker::TWaitTimeObserver& callback)
 {
-    return UnderlyingInvoker_->SubscribeWaitTimeObserved(callback);
+    return UnderlyingInvoker_->UnsubscribeWaitTimeObserved(callback);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

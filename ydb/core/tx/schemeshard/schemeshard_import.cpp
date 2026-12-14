@@ -1,25 +1,32 @@
 #include "schemeshard_import.h"
 
 #include "schemeshard_impl.h"
-#include "schemeshard_index_build_info.h"
 #include "schemeshard_import_getters.h"
 #include "schemeshard_import_helpers.h"
 
+#include <ydb/core/tx/schemeshard/index/index_build_info.h>
+
+#include <util/generic/algorithm.h>
 #include <util/generic/xrange.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::IMPORT
 
 namespace NKikimr {
 namespace NSchemeShard {
 
 namespace {
 
-    void FillIssues(NKikimrImport::TImport& import, const TImportInfo& importInfo) {
-        if (importInfo.Issue) {
-            AddIssue(import, importInfo.Issue);
+    void FillIssues(NKikimrImport::TImport& import, const TImportInfo& importInfo,
+        NYql::TSeverityIds::ESeverityId severity = NYql::TSeverityIds::S_ERROR) {
+        if (importInfo.Issue && !AnyOf(importInfo.Items, [&](const auto& item) {
+            return item.Issue == importInfo.Issue;
+        })) {
+            AddIssue(import, importInfo.Issue, severity);
         }
 
         for (const auto& item : importInfo.Items) {
             if (item.Issue) {
-                AddIssue(import, item.Issue);
+                AddIssue(import, item.Issue, severity);
             }
         }
     }
@@ -126,11 +133,14 @@ namespace {
 
     void FillItemProgress(TSchemeShard* ss, const TImportInfo& importInfo, ui32 itemIdx,
         Ydb::Import::ImportItemProgress& itemProgress) {
+        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
+        const auto& item = importInfo.Items.at(itemIdx);
+        if (item.Kesus) {
+            return;
+        }
 
         AddTransferringItemProgress(ss, importInfo, itemIdx, itemProgress);
 
-        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
-        const auto& item = importInfo.Items.at(itemIdx);
         if (!item.Table || !itemProgress.has_start_time()) {
             return;
         }
@@ -165,9 +175,11 @@ void TSchemeShard::FromXxportInfo(NKikimrImport::TImport& import, const TImportI
         switch (GetMinState(importInfo)) {
         case TImportInfo::EState::GetScheme:
         case TImportInfo::EState::CreateSchemeObject:
+        case TImportInfo::EState::DropPlaceholder:
             import.SetProgress(Ydb::Import::ImportProgress::PROGRESS_PREPARING);
             break;
         case TImportInfo::EState::Transferring:
+        case TImportInfo::EState::FinalizeImport:
             for (ui32 itemIdx : xrange(importInfo.Items.size())) {
                 FillItemProgress(this, importInfo, itemIdx, *import.AddItemsProgress());
             }
@@ -202,6 +214,7 @@ void TSchemeShard::FromXxportInfo(NKikimrImport::TImport& import, const TImportI
             FillItemProgress(this, importInfo, itemIdx, *import.AddItemsProgress());
         }
         import.SetProgress(Ydb::Import::ImportProgress::PROGRESS_DONE);
+        FillIssues(import, importInfo, NYql::TSeverityIds::S_WARNING);
         break;
 
     case TImportInfo::EState::Cancellation:
@@ -246,7 +259,8 @@ void TSchemeShard::PersistCreateImport(NIceDb::TNiceDb& db, const TImportInfo& i
         NIceDb::TUpdate<Schema::Imports::DomainPathLocalId>(importInfo.DomainPathId.LocalPathId),
         NIceDb::TUpdate<Schema::Imports::Items>(importInfo.Items.size()),
         NIceDb::TUpdate<Schema::Imports::PeerName>(importInfo.PeerName),
-        NIceDb::TUpdate<Schema::Imports::SanitizedToken>(importInfo.SanitizedToken)
+        NIceDb::TUpdate<Schema::Imports::SanitizedToken>(importInfo.SanitizedToken),
+        NIceDb::TUpdate<Schema::Imports::CanRestoreRateLimiterMetering>(importInfo.CanRestoreRateLimiterMetering)
     );
 
     if (importInfo.UserSID) {
@@ -273,7 +287,11 @@ void TSchemeShard::PersistNewImportItem(NIceDb::TNiceDb& db, const TImportInfo& 
     );
 }
 
-void TSchemeShard::PersistSchemaMappingImportFields(NIceDb::TNiceDb& db, const TImportInfo& importInfo) {
+void TSchemeShard::PersistSchemaMappingImportFields(NIceDb::TNiceDb& db, const TImportInfo& importInfo, ui32 itemsSizeBefore) {
+    for (ui32 itemIdx = importInfo.Items.size(); itemIdx < itemsSizeBefore; ++itemIdx) {
+        db.Table<Schema::ImportItems>().Key(importInfo.Id, itemIdx).Delete();
+    }
+
     // There can be new items, so do at least the same as for creation
     for (ui32 itemIdx : xrange(importInfo.Items.size())) {
         const auto& item = importInfo.Items.at(itemIdx);
@@ -307,6 +325,12 @@ void TSchemeShard::PersistRemoveImport(NIceDb::TNiceDb& db, const TImportInfo& i
     ImportsByTime.erase(std::make_pair(importInfo.StartTime, importInfo.Id));
     Imports.erase(importInfo.Id);
 
+    for (const auto& item : importInfo.Items) {
+        if (item.WaitTxId != InvalidTxId) {
+            TxIdToImport.erase(item.WaitTxId);
+        }
+    }
+
     for (ui32 itemIdx : xrange(importInfo.Items.size())) {
         db.Table<Schema::ImportItems>().Key(importInfo.Id, itemIdx).Delete();
     }
@@ -334,6 +358,11 @@ void TSchemeShard::PersistImportItemState(NIceDb::TNiceDb& db, const TImportInfo
     Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
     const auto& item = importInfo.Items.at(itemIdx);
 
+    if (item.ReplicationConfig) {
+        db.Table<Schema::ImportItems>().Key(importInfo.Id, itemIdx).Update(
+            NIceDb::TUpdate<Schema::ImportItems::ReplicationConfig>(item.ReplicationConfig->SerializeAsString()));
+    }
+
     db.Table<Schema::ImportItems>().Key(importInfo.Id, itemIdx).Update(
         NIceDb::TUpdate<Schema::ImportItems::State>(static_cast<ui8>(item.State)),
         NIceDb::TUpdate<Schema::ImportItems::WaitTxId>(item.WaitTxId),
@@ -359,6 +388,10 @@ void TSchemeShard::PersistImportItemScheme(NIceDb::TNiceDb& db, const TImportInf
         record.Update(
             NIceDb::TUpdate<Schema::ImportItems::Topic>(item.Topic->SerializeAsString())
         );
+    }
+
+    if (item.Kesus) {
+        record.Update(NIceDb::TUpdate<Schema::ImportItems::Kesus>(item.Kesus->SerializeAsString()));
     }
 
     if (item.SysView) {
@@ -445,6 +478,10 @@ void TSchemeShard::Handle(TEvPrivate::TEvImportSchemeQueryResult::TPtr& ev, cons
     Execute(CreateTxProgressImport(ev), ctx);
 }
 
+void TSchemeShard::Handle(TEvPrivate::TEvImportKesusResult::TPtr& ev, const TActorContext& ctx) {
+    Execute(CreateTxProgressImport(ev), ctx);
+}
+
 void TSchemeShard::ResumeImports(const TVector<ui64>& ids, const TActorContext& ctx) {
     for (const ui64 id : ids) {
         Execute(CreateTxProgressImport(id), ctx);
@@ -452,18 +489,19 @@ void TSchemeShard::ResumeImports(const TVector<ui64>& ids, const TActorContext& 
 }
 
 void TSchemeShard::WaitForTableProfiles(ui64 importId, ui32 itemIdx) {
-    LOG_N("Wait for table profiles"
-        << ": id# " << importId
-        << ", itemIdx# " << itemIdx);
+    YDB_LOG_NOTICE("Wait for table profiles",
+        {"id", importId},
+        {"itemIdx", itemIdx},
+    );
     TableProfilesWaiters.insert(std::make_pair(importId, itemIdx));
 }
 
 void TSchemeShard::LoadTableProfiles(const NKikimrConfig::TTableProfilesConfig* config, const TActorContext& ctx) {
     if (config) {
-        LOG_N("Load table profiles");
+        YDB_LOG_NOTICE("Load table profiles");
         TableProfiles.Load(*config);
     } else {
-        LOG_W("Table profiles were not loaded");
+        YDB_LOG_WARN("Table profiles were not loaded");
     }
 
     TableProfilesLoaded = true;
@@ -474,13 +512,10 @@ void TSchemeShard::LoadTableProfiles(const NKikimrConfig::TTableProfilesConfig* 
 }
 
 bool NeedToBuildIndexes(const TImportInfo& importInfo, ui32 itemIdx) {
-    if (importInfo.Kind != TImportInfo::EKind::S3) {
-        return true;
-    }
     Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
     auto& item = importInfo.Items.at(itemIdx);
 
-    switch (importInfo.GetS3Settings().index_population_mode()) {
+    switch (importInfo.GetIndexPopulationMode()) {
         case Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_BUILD:
             return true;
         case Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_AUTO:
@@ -494,3 +529,5 @@ bool NeedToBuildIndexes(const TImportInfo& importInfo, ui32 itemIdx) {
 
 } // NSchemeShard
 } // NKikimr
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

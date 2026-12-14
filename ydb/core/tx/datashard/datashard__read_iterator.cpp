@@ -1,6 +1,9 @@
 #include "datashard_failpoints.h"
+#include "read_iterator_sampling.h"
 #include "datashard_impl.h"
 #include "datashard_read_operation.h"
+#include "hnsw_index/hnsw_index.h"
+#include "hnsw_index/hnsw_index_build_actor.h"
 #include "setup_sys_locks.h"
 #include "datashard_locks_db.h"
 #include "probes.h"
@@ -10,18 +13,49 @@
 #include <ydb/core/formats/arrow/arrow_batch_builder.h>
 #include <ydb/core/protos/kqp.pb.h>
 #include <ydb/core/protos/query_stats.pb.h>
+#include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_read.h>
+#include <ydb/core/tablet_flat/flat_table_key_blocks.h>
 
 #include <ydb/library/actors/core/monotonic_provider.h>
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
 
 #include <util/system/hp_timer.h>
+#include <util/generic/scope.h>
 
+#include <cmath>
 #include <utility>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
 
 LWTRACE_USING(DATASHARD_PROVIDER)
 
 namespace NKikimr::NDataShard {
 
 using namespace NTabletFlatExecutor;
+
+namespace {
+
+bool CanUseHnsw(const TDataShard& shard, const TReadIteratorState& state, TPathId indexId) {
+    if (!AppData()->FeatureFlags.GetEnableHnswIndex()) {
+        return false;
+    }
+    // ANN candidate reads cannot observe conflicts on rows they did not visit.
+    if (!shard.IsUserTable(state.PathId) || state.LockId || shard.GetVolatileTxManager().HasVolatileTxsAtSnapshot(state.ReadVersion)) {
+        return false;
+    }
+    const auto& table = shard.GetUserTables().at(state.PathId.LocalPathId);
+    const auto& record = state.Request->Record;
+    const auto* index = table->HnswIndexes.FindPtr(indexId);
+    if (!index || !record.HasVectorTopK()
+            || record.GetVectorTopK().GetColumn() >= record.ColumnsSize()
+            || index->VectorColumnTag != record.GetColumns(record.GetVectorTopK().GetColumn())) {
+        return false;
+    }
+    return !shard.IsFollower() && !state.ReadVersion.IsMax();
+}
+
+} // namespace
+
 
 struct TReadIteratorVectorTopItem {
     TOwnedCellVec Row;
@@ -45,6 +79,15 @@ struct TReadIteratorVectorTop {
     TString Target;
     std::unique_ptr<NKMeans::IClusters> KMeans;
     std::vector<ui32> DistinctColumns;
+    ui32 HnswEfSearch = NKMeans::DefaultHnswEfSearch;
+
+    // Set when a ready in-memory HNSW index is available for this table/column;
+    // if set, TReader::IterateRange uses it instead of the brute-force scan below.
+    std::shared_ptr<NDataShard::THnswIndex> HnswIndex;
+    TPathId HnswIndexId;
+    std::shared_ptr<void> HnswReadPin;
+    std::optional<THnswSearchResult> HnswCandidates;
+    TRowVersion HnswCandidatesVersion = TRowVersion::Max();
 
     std::unordered_set<TString> UniqueKeys;
     std::vector<TReadIteratorVectorTopItem> Rows;
@@ -108,7 +151,55 @@ struct TReadIteratorVectorTop {
 
 namespace {
 
-constexpr ui64 MinRowsPerCheck = 1000;
+constexpr ui64 MinRowsPerCheck  = 1000;
+// Skipped units and empty ranges produce no rows to trigger time checks.
+constexpr ui64 SampledWorkPerTimeCheck = 64;
+constexpr ui64 MinBytesPerCheck = 1_MB;
+
+TMaybe<ui64> ResolveVictimQuerySpanId(TMaybe<ui64> lockVictimQuerySpanId, ui64 currentQuerySpanId) {
+    if (lockVictimQuerySpanId) {
+        return lockVictimQuerySpanId;
+    }
+
+    if (currentQuerySpanId) {
+        return TMaybe<ui64>(currentQuerySpanId);
+    }
+
+    return Nothing();
+}
+
+template <typename TReadResultRecord>
+void EmitVictimAndDeferredBreakerTli(
+    const TActorContext& ctx,
+    ui64 tabletId,
+    TReadResultRecord& record,
+    TMaybe<ui64> victimQuerySpanId,
+    ui64 breakerQuerySpanId,
+    ui32 breakerNodeId)
+{
+    NDataIntegrity::LogVictimDetected(ctx, tabletId,
+        "Read transaction was a victim of broken locks",
+        victimQuerySpanId);
+
+    if (!victimQuerySpanId) {
+        return;
+    }
+
+    record.SetDeferredVictimQuerySpanId(*victimQuerySpanId);
+
+    if (!breakerQuerySpanId) {
+        return;
+    }
+
+    TVector<ui64> victimIds = {*victimQuerySpanId};
+    NDataIntegrity::LogLocksBroken(ctx, tabletId,
+        "Write transaction broke other locks (deferred)",
+        {},
+        TMaybe<ui64>(breakerQuerySpanId),
+        victimIds);
+    record.AddDeferredBreakerQuerySpanIds(breakerQuerySpanId);
+    record.AddDeferredBreakerNodeIds(breakerNodeId);
+}
 
 class TRowCountBlockBuilder : public IBlockBuilder {
 public:
@@ -166,13 +257,16 @@ public:
 public:
     void FlushBatch(TOwnedCellVecBatch & result) {
         result = std::move(Batch);
-        Batch = {};
+        Batch = TOwnedCellVecBatch(std::make_unique<TMemoryPool>(InitialPoolSize));
     }
 
 private:
+    // Reserve 256 bytes for the private pool chunk header so the first allocation rounds to 8 KiB.
+    static constexpr size_t InitialPoolSize = 8 * 1024 - 256;
+
     std::vector<std::pair<TString, NScheme::TTypeInfo>> Columns;
 
-    TOwnedCellVecBatch Batch;
+    TOwnedCellVecBatch Batch{std::make_unique<TMemoryPool>(InitialPoolSize)};
     ui64 BytesCount = 0;
 
     std::unique_ptr<IBlockBuilder> Clone() const override {
@@ -195,14 +289,22 @@ struct TShortColumnInfo {
 struct TShortTableInfo {
     TShortTableInfo() = default;
 
-    TShortTableInfo(const TUserTable::TCPtr& tableInfo) {
+    TShortTableInfo(const TUserTable::TCPtr& tableInfo, bool vectorTopK = false) {
         LocalTid = tableInfo->LocalTid;
         SchemaVersion = tableInfo->GetTableSchemaVersion();
         KeyColumnTypes = tableInfo->KeyColumnTypes;
         KeyColumnCount = tableInfo->KeyColumnIds.size();
+        if (vectorTopK && AppData()->FeatureFlags.GetEnableHnswIndex() && !tableInfo->HnswIndexes.empty()) {
+            HnswTable = tableInfo;
+        }
 
         for (const auto& it: tableInfo->Columns) {
             const auto& column = it.second;
+            if (column.IsBuildInProgress) {
+                // Retain names for diagnostics without exposing unreadable columns.
+                BuildingColumns.emplace(it.first, column.Name);
+                continue;
+            }
             Columns.emplace(it.first, TShortColumnInfo(it.first, column.Type, column.Name));
         }
     }
@@ -250,11 +352,30 @@ struct TShortTableInfo {
         return result;
     }
 
+    bool CoversFullShard(const TTableRange& range) const {
+        if (range.Point) {
+            return false;
+        }
+        if (range.IsFullRange(KeyColumnCount)) {
+            return true;
+        }
+        if (!HnswTable) {
+            return false;
+        }
+        const auto shardRange = HnswTable->Range.ToTableRange();
+        return CompareBorders<false, false>(range.From, shardRange.From,
+                   range.InclusiveFrom, shardRange.InclusiveFrom, KeyColumnTypes) <= 0
+            && CompareBorders<true, true>(range.To, shardRange.To,
+                   range.InclusiveTo, shardRange.InclusiveTo, KeyColumnTypes) >= 0;
+    }
+
     ui32 LocalTid = 0;
     ui64 SchemaVersion = 0;
     size_t KeyColumnCount = 0;
     TVector<NScheme::TTypeInfo> KeyColumnTypes;
     TMap<NTable::TTag, TShortColumnInfo> Columns;
+    TMap<NTable::TTag, TString> BuildingColumns;
+    TUserTable::TCPtr HnswTable;
 };
 
 std::unique_ptr<IBlockBuilder> CreateBlockBuilder(
@@ -362,7 +483,8 @@ class TReader {
 
     ui64 RowsRead = 0;
     ui64 RowsProcessed = 0;
-    ui64 RowsSinceLastCheck = 0;
+    ui64 RowsSinceLastCheck  = 0;
+    ui64 BytesSinceLastCheck = 0;
 
     ui64 BytesInResult = 0;
 
@@ -381,6 +503,20 @@ class TReader {
     bool VolatileWaitForCommit = false;
 
     const bool UsePrechargeForExtBlobs;
+
+    struct TSamplingCtx {
+        TAutoPtr<NTable::TSubset> Subset;
+        NTable::TKeyBlocksLayout Layout;
+        std::unique_ptr<NTable::TKeyBlockIterator> Units;
+        TSamplingSelector Selector;
+    };
+
+    std::unique_ptr<TSamplingCtx> SamplingCtx;
+    NKikimrTxDataShard::TReadSamplingStats SamplingStats;
+    std::optional<NTable::TBounds> SamplingPending;
+    // Commit new sampling decisions before a page-fault retry.
+    bool SamplingProgress = false;
+    ui64 SampledWorkSinceCheck = 0;
 
     enum class EReadStatus {
         Done,
@@ -404,6 +540,7 @@ public:
         , LastProcessedKey(State.LastProcessedKey)
         , LastProcessedKeyErased(State.LastProcessedKeyErased)
         , UsePrechargeForExtBlobs(Self->GetUsePrechargeForExtBlobs())
+        , SamplingPending(state.PendingSelectedUnit)
     {
         GetTimeFast(&StartTime);
         EndTime = StartTime;
@@ -450,6 +587,9 @@ public:
         iterRange.MaxKey = keyTo;
         iterRange.MinInclusive = fromInclusive;
         iterRange.MaxInclusive = toInclusive;
+        const TTableRange tableRange(
+            keyFromCells.GetCells(), fromInclusive,
+            keyToCells.GetCells(), toInclusive);
         const bool reverse = State.Reverse;
 
         if (TArrayRef<const TCell> cells = (reverse ? keyToCells.GetCells() : keyFromCells.GetCells())) {
@@ -468,10 +608,10 @@ public:
 
         if (!reverse) {
             auto iter = txc.DB.IterateRange(TableInfo.LocalTid, iterRange, State.Columns, State.ReadVersion, GetReadTxMap(), GetReadTxObserver());
-            result = IterateRange(iter.Get(), iterRange, txc);
+            result = IterateRange(iter.Get(), iterRange, tableRange, txc);
         } else {
             auto iter = txc.DB.IterateRangeReverse(TableInfo.LocalTid, iterRange, State.Columns, State.ReadVersion, GetReadTxMap(), GetReadTxObserver());
-            result = IterateRange(iter.Get(), iterRange, txc);
+            result = IterateRange(iter.Get(), iterRange, tableRange, txc);
         }
 
         txc.Env.DisableReadMissingReferences();
@@ -529,6 +669,8 @@ public:
         // TODO: looks kind of ugly: we assume that cells in rowState are stored in array
         TDbTupleRef value(ColumnTypes.data(), (*rowState).data(), ColumnTypes.size());
 
+        BytesSinceLastCheck += EstimateSize(value.Cells());
+
         // note that if user requests key columns then they will be in
         // rowValues and we don't have to add rowKey columns
         if (State.VectorTopK) {
@@ -541,7 +683,7 @@ public:
         return EReadStatus::Done;
     }
 
-    bool PrechargeKey(
+    NTable::TPrechargeResult PrechargeKey(
         TTransactionContext& txc,
         const TSerializedCellVec& keyCells)
     {
@@ -549,10 +691,10 @@ public:
             // key prefix, treat it as range [prefix, null, null] - [prefix, +inf, +inf]
             auto minKey = ToRawTypeValue(keyCells.GetCells(), TableInfo, true);
             auto maxKey = ToRawTypeValue(keyCells.GetCells(), TableInfo, false);
-            return Precharge(txc.DB, minKey, maxKey, State.Reverse).Ready;
+            return Precharge(txc.DB, minKey, maxKey, State.Reverse);
         } else {
             auto key = ToRawTypeValue(keyCells.GetCells(), TableInfo, true);
-            return Precharge(txc.DB, key, key, State.Reverse).Ready;
+            return Precharge(txc.DB, key, key, State.Reverse);
         }
     }
 
@@ -590,7 +732,9 @@ public:
                 if (txc.Env.MissingReferencesSize()) {
                     ready = false;
 
-                    prechargedRowsSize += EstimateSize(*rowState);
+                    const ui64 rowSize = EstimateSize(*rowState);
+                    prechargedRowsSize  += rowSize;
+                    BytesSinceLastCheck += rowSize;
                 }
 
                 prechargedCount++;
@@ -619,10 +763,17 @@ public:
             if (!(queryIndex < State.Request->Keys.size())) {
                 break;
             }
-            if (!PrechargeKey(txc, State.Request->Keys[queryIndex])) {
+            auto result = PrechargeKey(txc, State.Request->Keys[queryIndex]);
+            if (!result.Ready) {
                 ready = false;
             }
             --rowsLeft;
+
+            ++RowsSinceLastCheck;
+            BytesSinceLastCheck += result.BytesPrecharged;
+            if (ShouldStop()) {
+                break;
+            }
         }
         return ready;
     }
@@ -692,16 +843,18 @@ public:
                 return true;
             }
 
-            if (ShouldStop())
+            if (State.Sampling ? ShouldStopSampled() : ShouldStop())
                 return true;
 
             const auto& range = State.Request->Ranges[FirstUnprocessedQuery];
-            auto status = ReadRange(txc, range);
+            auto status = State.Sampling ? ReadRangeSampled(txc, range) : ReadRange(txc, range);
             switch (status) {
             case EReadStatus::Done:
                 break;
             case EReadStatus::NeedData:
-                PrechargeRangesAfter(txc, FirstUnprocessedQuery);
+                if (!State.Sampling) {
+                    PrechargeRangesAfter(txc, FirstUnprocessedQuery);
+                }
                 return false;
             case EReadStatus::NeedContinue:
                 return true;
@@ -761,7 +914,12 @@ public:
         }
 
         // since no keys, then we must have ranges (has been checked initially)
-        return ReadRanges(txc);
+        if (State.Sampling) {
+            SamplingStats = State.SamplingStats;
+        }
+        const bool done = ReadRanges(txc);
+        ReleaseSamplingIterator();
+        return done;
     }
 
     bool HasUnreadQueries() const {
@@ -782,10 +940,12 @@ public:
     }
 
     bool ShouldStopByElapsedTime() {
-        // TODO: should we also check bytes for the case
-        // when rows are very heavy?
-        if (RowsSinceLastCheck >= MinRowsPerCheck) {
-            RowsSinceLastCheck = 0;
+        // Fire when either enough rows or enough bytes have been accumulated since
+        // the last check.  The byte threshold catches heavy rows (e.g. 1 MB blobs)
+        // that would otherwise let the time budget slip through the row-count gate.
+        if (RowsSinceLastCheck >= MinRowsPerCheck || BytesSinceLastCheck >= MinBytesPerCheck) {
+            RowsSinceLastCheck  = 0;
+            BytesSinceLastCheck = 0;
             UpdateCycles();
 
             return ElapsedCycles() >= MaxCyclesPerIteration;
@@ -831,6 +991,14 @@ public:
             // FirstUnprocessedQuery is definitely partially read range
             if (LastProcessedKey)
                 continuationToken.SetLastProcessedKey(LastProcessedKey);
+
+            if (State.Sampling) {
+                auto* sampling = continuationToken.MutableSampling();
+                sampling->SetLastProcessedKeyInclusive(LastProcessedKeyErased);
+                if (SamplingPending) {
+                    SaveSamplingBounds(*SamplingPending, *sampling->MutablePendingSelectedUnit());
+                }
+            }
 
             bool res = continuationToken.SerializeToString(record.MutableContinuationToken());
             Y_ASSERT(res);
@@ -908,6 +1076,10 @@ public:
         record.SetReadId(State.ReadId.ReadId);
         record.SetSeqNo(State.SeqNo + 1);
 
+        if (State.Sampling) {
+            *record.MutableSamplingStats() = SamplingStats;
+        }
+
         if (!State.IsHeadRead) {
             State.ReadVersion.ToProto(record.MutableSnapshot());
         }
@@ -919,22 +1091,22 @@ public:
         if (state.FirstUnprocessedQuery == FirstUnprocessedQuery &&
             state.LastProcessedKey && !LastProcessedKey)
         {
-            LOG_CRIT_S(*TlsActivationContext, NKikimrServices::TX_DATASHARD,
-                "DataShard " << Self->TabletID() << " detected unexpected reset of LastProcessedKey:"
-                << " ReadId# " << State.ReadId
-                << " LastSeqNo# " << State.SeqNo
-                << " LastQuery# " << State.FirstUnprocessedQuery
-                << " RowsRead# " << RowsRead
-                << " RowsProcessed# " << RowsProcessed
-                << " RowsSinceLastCheck# " << RowsSinceLastCheck
-                << " BytesInResult# " << BytesInResult
-                << " DeletedRowSkips# " << DeletedRowSkips
-                << " InvisibleRowSkips# " << InvisibleRowSkips
-                << " Quota.Rows# " << State.Quota.Rows
-                << " Quota.Bytes# " << State.Quota.Bytes
-                << " State.TotalRows# " << State.TotalRows
-                << " State.TotalRowsLimit# " << State.TotalRowsLimit
-                << " State.MaxRowsInResult# " << State.MaxRowsInResult);
+            YDB_LOG_CRIT("DataShard detected unexpected reset of LastProcessedKey",
+                {"tabletId", Self->TabletID()},
+                {"readId", State.ReadId},
+                {"lastSeqNo", State.SeqNo},
+                {"lastQuery", State.FirstUnprocessedQuery},
+                {"rowsRead", RowsRead},
+                {"rowsProcessed", RowsProcessed},
+                {"rowsSinceLastCheck", RowsSinceLastCheck},
+                {"bytesInResult", BytesInResult},
+                {"deletedRowSkips", DeletedRowSkips},
+                {"invisibleRowSkips", InvisibleRowSkips},
+                {"quotaRows", State.Quota.Rows},
+                {"quotaBytes", State.Quota.Bytes},
+                {"totalRows", State.TotalRows},
+                {"totalRowsLimit", State.TotalRowsLimit},
+                {"maxRowsInResult", State.MaxRowsInResult});
             Self->IncCounterReadIteratorLastKeyReset();
         }
 
@@ -942,6 +1114,10 @@ public:
         state.FirstUnprocessedQuery = FirstUnprocessedQuery;
         state.LastProcessedKey = LastProcessedKey;
         state.LastProcessedKeyErased = LastProcessedKeyErased;
+        if (State.Sampling) {
+            state.PendingSelectedUnit = SamplingPending;
+            state.SamplingStats = SamplingStats;
+        }
         if (sentResult) {
             state.ConsumeSeqNo(RowsRead, BytesInResult);
         }
@@ -956,6 +1132,168 @@ public:
     bool NeedVolatileWaitForCommit() const { return VolatileWaitForCommit; }
 
 private:
+    // SamplingCtx borrows transaction pages and must be released before Execute returns.
+    void EnsureSampling(TTransactionContext& txc) {
+        if (SamplingCtx) {
+            return;
+        }
+        SamplingCtx = std::make_unique<TSamplingCtx>();
+        SamplingCtx->Subset = txc.DB.ScanSnapshot(TableInfo.LocalTid, State.ReadVersion);
+        const auto& subset = *SamplingCtx->Subset;
+        NTable::TKeyBlockIterator::TConf conf;
+        conf.MemtableStride = State.Sampling->GetMemtableStride();
+        SamplingCtx->Layout = NTable::TKeyBlockIterator::BuildLayout(subset, conf, subset.Scheme->Keys);
+        SamplingCtx->Units = std::make_unique<NTable::TKeyBlockIterator>(
+            subset, txc.DB.GetPagesEnv(), subset.Scheme->Keys, conf, SamplingCtx->Layout);
+        SamplingCtx->Selector = TSamplingSelector(
+            Self->TabletID(), TableInfo.LocalTid, SamplingCtx->Layout.LayoutId,
+            State.Sampling->GetSeed(), SamplingThreshold(State.Sampling->GetRate()));
+    }
+
+    void ReleaseSamplingIterator() {
+        if (!SamplingCtx) {
+            return;
+        }
+        const auto tele = SamplingCtx->Units->Telemetry();
+        auto& stats = SamplingStats;
+        stats.SetParts(tele.Parts);
+        stats.SetMemtables(tele.Memtables);
+        stats.SetSlices(tele.Slices);
+        stats.SetOwnerRowsPerUnitMax(Max(stats.GetOwnerRowsPerUnitMax(), tele.OwnerRowsPerUnitMax));
+        stats.SetOwnerMainGroupBytes(stats.GetOwnerMainGroupBytes() + tele.OwnerMainGroupBytes);
+        stats.SetIndexPagesTouched(stats.GetIndexPagesTouched() + tele.IndexPagesTouched);
+        SamplingCtx.reset();
+    }
+
+    NTable::EReady SeekAt(const TSamplingPos& pos) {
+        if (pos.IsPosInf()) {
+            return NTable::EReady::Gone;
+        }
+        return SamplingCtx->Units->Seek(pos.Key.GetCells(), pos.Before);
+    }
+
+    EReadStatus YieldSampled(EReadStatus status, const TSamplingPos& cursor, const TSamplingPos& rangeStart) {
+        if (CompareSamplingPos(cursor, rangeStart, TableInfo.KeyColumnTypes) == 0) {
+            LastProcessedKey.clear();
+            LastProcessedKeyErased = false;
+        } else {
+            LastProcessedKey = cursor.Key.GetBuffer();
+            LastProcessedKeyErased = cursor.Before;
+        }
+        // Restart discards this Execute; preserve progress even across empty ranges.
+        const bool commit = SamplingProgress || RowsRead > 0
+            || FirstUnprocessedQuery != State.FirstUnprocessedQuery
+            || LastProcessedKey != State.LastProcessedKey
+            || LastProcessedKeyErased != State.LastProcessedKeyErased;
+        if (status == EReadStatus::NeedData && commit) {
+            return EReadStatus::NeedContinue;
+        }
+        return status;
+    }
+
+    bool ShouldStopSampled() {
+        if (ShouldStop()) {
+            return true;
+        }
+        if (SampledWorkSinceCheck >= SampledWorkPerTimeCheck) {
+            SampledWorkSinceCheck = 0;
+            UpdateCycles();
+            return ElapsedCycles() >= MaxCyclesPerIteration;
+        }
+        return false;
+    }
+
+    EReadStatus ReadRangeSampled(TTransactionContext& txc, const TSerializedTableRange& range) {
+        ++SampledWorkSinceCheck;
+        EnsureSampling(txc);
+        const auto keyTypes = TConstArrayRef<NScheme::TTypeInfo>(TableInfo.KeyColumnTypes);
+        const TSamplingPos rangeStart = SamplingRangeStart(range);
+        const TSamplingPos rangeEnd = SamplingRangeEnd(range);
+
+        TSamplingPos cursor = LastProcessedKey
+            ? TSamplingPos{TSerializedCellVec(LastProcessedKey), LastProcessedKeyErased}
+            : rangeStart;
+        // Each range must Seek: Next would skip a unit that straddles two ranges.
+        bool positioned = false;
+        if (SamplingPending) {
+            SamplingPending = ClipSamplingBounds(
+                *SamplingPending, cursor, rangeEnd, keyTypes);
+        }
+        while (CompareSamplingPos(cursor, rangeEnd, keyTypes) < 0) {
+            NTable::TBounds bounds;
+            bool selected = SamplingPending.has_value();
+            if (selected) {
+                bounds = *SamplingPending;
+            } else {
+                const NTable::EReady ready = positioned
+                    ? SamplingCtx->Units->Next()
+                    : SeekAt(cursor);
+                if (ready == NTable::EReady::Page) {
+                    return YieldSampled(EReadStatus::NeedData, cursor, rangeStart);
+                }
+                if (ready != NTable::EReady::Data) {
+                    break;
+                }
+                positioned = true;
+                const auto& block = SamplingCtx->Units->Get();
+                bounds = block.Bounds;
+                selected = SamplingCtx->Selector.Draw(block.SelectionKey);
+                // Count each unit once per requested range.
+                SamplingProgress = true;
+                SamplingStats.SetUnitsTotal(SamplingStats.GetUnitsTotal() + 1);
+                if (block.FromMemtable) {
+                    SamplingStats.SetUnitsMemtable(SamplingStats.GetUnitsMemtable() + 1);
+                }
+                if (selected) {
+                    SamplingStats.SetUnitsSelected(SamplingStats.GetUnitsSelected() + 1);
+                    SamplingPending = bounds;
+                }
+            }
+
+            TSamplingPos unitEnd = SamplingEnd(bounds);
+            if (CompareSamplingPos(rangeEnd, unitEnd, keyTypes) < 0) {
+                unitEnd = rangeEnd;
+            }
+            if (selected) {
+                TSamplingPos subStart = SamplingStart(bounds);
+                if (CompareSamplingPos(subStart, cursor, keyTypes) < 0) {
+                    subStart = cursor;
+                }
+                if (CompareSamplingPos(subStart, unitEnd, keyTypes) < 0) {
+                    LastProcessedKey.clear();
+                    TSerializedTableRange selectedRange;
+                    selectedRange.From = subStart.Key;
+                    selectedRange.FromInclusive = subStart.Before;
+                    selectedRange.To = unitEnd.Key;
+                    // The ordinary read path represents +inf as an inclusive empty key.
+                    selectedRange.ToInclusive = !unitEnd.Before;
+                    const EReadStatus status = ReadRange(txc, selectedRange);
+                    if (LastProcessedKey) {
+                        const TSamplingPos next{TSerializedCellVec(LastProcessedKey), LastProcessedKeyErased};
+                        if (CompareSamplingPos(cursor, next, keyTypes) < 0) {
+                            cursor = next;
+                        }
+                    }
+                    if (status != EReadStatus::Done) {
+                        return YieldSampled(status, cursor, rangeStart);
+                    }
+                }
+            }
+            cursor = unitEnd;
+            SamplingPending.reset();
+            ++SampledWorkSinceCheck;
+            if (CompareSamplingPos(cursor, rangeEnd, keyTypes) >= 0 || ReachedTotalRowsLimit()) {
+                break;
+            }
+            if (ShouldStopSampled()) {
+                return YieldSampled(EReadStatus::NeedContinue, cursor, rangeStart);
+            }
+        }
+        LastProcessedKey.clear();
+        SamplingPending.reset();
+        return EReadStatus::Done;
+    }
+
     bool CanResume() const {
         if (Self->IsFollower() && State.ReadVersion.IsMax()) {
             // HEAD reads from follower cannot be resumed
@@ -1048,8 +1386,151 @@ private:
                             State.ReadVersion);
     }
 
+    // Distinct posting-table keys may refer to the same base row. Allow one
+    // candidate expansion, then fall back to the exact scan. Each Search scans
+    // the change journal, so low-cardinality distinct keys must not cause an
+    // unbounded number of graph searches and journal distance calculations.
+    // Non-key distinct values require the exact table path.
+    THnswSearchResult SearchHnswDistinct() const {
+        const auto& topK = *State.VectorTopK;
+        const auto& keyColumnIds = TableInfo.HnswTable->KeyColumnIds;
+        TVector<size_t> positions;
+        for (ui32 columnIndex : topK.DistinctColumns) {
+            const auto tag = State.Columns[columnIndex];
+            const auto it = Find(keyColumnIds.begin(), keyColumnIds.end(), tag);
+            if (it == keyColumnIds.end()) {
+                return THnswSearchResult{.Covered = false};
+            }
+            positions.push_back(it - keyColumnIds.begin());
+        }
+        const size_t available = topK.HnswIndex->Size() + topK.HnswIndex->ChangeCount();
+        size_t requested = Min(available, static_cast<size_t>(topK.Limit));
+        constexpr size_t MaxSearchAttempts = 2;
+        for (size_t attempt = 0; attempt < MaxSearchAttempts; ++attempt) {
+            auto candidates = topK.HnswIndex->Search(topK.Target, requested, State.ReadVersion, topK.HnswEfSearch);
+            if (!candidates.Covered || positions.empty()) {
+                return candidates;
+            }
+            THnswSearchResult unique;
+            THashSet<TString> seen;
+            for (auto& candidate : candidates.Results) {
+                const TSerializedCellVec key(candidate.first);
+                TVector<TCell> cells;
+                for (size_t position : positions) {
+                    cells.push_back(key.GetCells().at(position));
+                }
+                if (seen.insert(TSerializedCellVec::Serialize(cells)).second) {
+                    unique.Results.push_back(std::move(candidate));
+                    if (unique.Results.size() == topK.Limit) {
+                        return unique;
+                    }
+                }
+            }
+            if (requested == available) {
+                return unique;
+            }
+            requested += Min(requested, available - requested);
+        }
+        return THnswSearchResult{.Covered = false};
+    }
+
+    std::optional<EReadStatus> MaterializeHnswResults(
+        const THnswSearchResult& results,
+        TTransactionContext& txc)
+    {
+        auto& topK = *State.VectorTopK;
+
+        TVector<TSerializedCellVec> keys;
+        keys.reserve(results.Results.size());
+        for (const auto& [serializedKey, _] : results.Results) {
+            keys.emplace_back(serializedKey);
+        }
+
+        bool ready = true;
+        for (const auto& keyCells : keys) {
+            ready &= PrechargeKey(txc, keyCells).Ready;
+        }
+        if (!ready) {
+            return EReadStatus::NeedData;
+        }
+
+        // Precharge loads pages, but Select may still request external blobs.
+        // Collect rows before mutating VectorTopK, so retrying a missing page
+        // or blob cannot append the same row twice.
+        struct TFetchedRow {
+            NTable::TRowState RowState;
+        };
+        TVector<TFetchedRow> fetched;
+        fetched.reserve(keys.size());
+
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const auto rawKey = ToRawTypeValue(keys[i].GetCells(), TableInfo, /* addNulls */ false);
+
+            TFetchedRow row;
+            row.RowState.Init(State.Columns.size());
+            NTable::TSelectStats stats;
+            auto status = txc.DB.Select(TableInfo.LocalTid, rawKey, State.Columns, row.RowState, stats, 0,
+                State.ReadVersion, GetReadTxMap(), GetReadTxObserver());
+
+            if (status == NTable::EReady::Page || txc.Env.MissingReferencesSize()) {
+                // ReadMissingReferences permits Data with unresolved cells.
+                // Retry before accepting any candidate or updating VectorTopK.
+                return EReadStatus::NeedData;
+            }
+            if (status == NTable::EReady::Gone) {
+                // The journal should already have filtered a visible deletion.
+                // Discard an inconsistent graph and finish through the scan.
+                Self->InvalidateHnswIndex(TableInfo.LocalTid, topK.HnswIndexId);
+                return {};
+            }
+            fetched.emplace_back(std::move(row));
+        }
+
+        if (ColumnTypes.empty()) {
+            ColumnTypes = TableInfo.GetColumnTypes(State.Columns);
+        }
+
+        for (const auto& row : fetched) {
+            TDbTupleRef value(ColumnTypes.data(), (*row.RowState).data(), ColumnTypes.size());
+            RowsProcessed++;
+            topK.AddRow(value.Cells());
+        }
+
+        return EReadStatus::Done;
+    }
+
     template <typename TIterator>
-    EReadStatus IterateRange(TIterator* iter, NTable::TKeyRange& iterRange, TTransactionContext& txc) {
+    EReadStatus IterateRange(
+        TIterator* iter,
+        NTable::TKeyRange& iterRange,
+        const TTableRange& tableRange,
+        TTransactionContext& txc)
+    {
+        // ANN replaces only reads covering the complete local partition.
+        // Restricted ranges retain their exact table-scan semantics.
+        if (State.VectorTopK && State.VectorTopK->HnswIndex
+                && CanUseHnsw(*Self, State, State.VectorTopK->HnswIndexId)
+                && State.VectorTopK->HnswIndex->CanRead(State.ReadVersion)) {
+            if (TableInfo.CoversFullShard(tableRange)) {
+                auto& topK = *State.VectorTopK;
+                if (!topK.HnswCandidates || topK.HnswCandidatesVersion != State.ReadVersion) {
+                    topK.HnswReadPin = topK.HnswIndex->PinReadVersion(State.ReadVersion);
+                    topK.HnswCandidates = SearchHnswDistinct();
+                    topK.HnswCandidatesVersion = State.ReadVersion;
+                }
+                const auto& results = *topK.HnswCandidates;
+                // Filtering may exhaust NMSLIB's bounded candidate set. Preserve
+                // the exact path when it cannot supply enough visible neighbors.
+                if (results.Covered && results.Results.size() >= State.VectorTopK->Limit) {
+                    if (const auto status = MaterializeHnswResults(results, txc)) {
+                        return *status;
+                    }
+                }
+            }
+            Self->RegisterHnswFallback(TableInfo.LocalTid, TableInfo.CoversFullShard(tableRange)
+                ? TDataShard::EHnswFallback::Candidates : TDataShard::EHnswFallback::PartialRange, State.VectorTopK->HnswIndexId);
+        }
+
         auto keyAccessSampler = Self->GetKeyAccessSampler();
 
         bool advanced = false;
@@ -1063,16 +1544,17 @@ private:
             TDbTupleRef rowValues = iter->GetValues();
 
             if (!precharging && txc.Env.MissingReferencesSize()) {
-                // Note: the current key must be returned to reader, but the
-                // previous key is lost, and we cannot safely resume. We can
-                // only restart query from the beginning, and don't want to
-                // keep track of any stats.
+                // This row still needs its blobs. Sampling resumes inclusively at
+                // this key to preserve earlier output; ordinary reads restart.
                 precharging = true;
+                if (State.Sampling) {
+                    LastProcessedKey = TSerializedCellVec::Serialize(rowKey.Cells());
+                    LastProcessedKeyErased = true;
+                }
             }
 
             if (precharging) {
-                // Note: RowsProcessed, RowsSinceLastCheck and LastProcessed key are not updated,
-                // so we will restart the transaction from the exact same key we started iterating from.
+                // Precharging must not advance the saved cursor or processed-row counters.
                 prechargedCount++;
                 prechargedRowsSize += EstimateSize(rowValues.Cells());
 
@@ -1090,7 +1572,8 @@ private:
 
             keyAccessSampler->AddSample(TableId, rowKey.Cells());
             const ui64 processedRecords = 1 + ResetRowSkips(iter->Stats);
-            RowsSinceLastCheck += processedRecords;
+            RowsSinceLastCheck  += processedRecords;
+            BytesSinceLastCheck += EstimateSize(rowValues.Cells());
             RowsProcessed += processedRecords;
 
             // note that if user requests key columns then they will be in
@@ -1158,6 +1641,8 @@ private:
             InvisibleRowSkips += iter->Stats.InvisibleRowSkips;
             const ui64 processedRecords = ResetRowSkips(iter->Stats);
             RowsSinceLastCheck += processedRecords;
+            // Skipped rows have no user-visible bytes; BytesSinceLastCheck is not
+            // updated here — the row-count gate above remains the trigger for skips.
             RowsProcessed += processedRecords;
         }
 
@@ -1337,28 +1822,39 @@ std::unique_ptr<TEvDataShard::TEvReadResult> MakeEvReadResult(ui32 nodeId) {
 }
 
 
+const TDuration MaxTimePerIteration = TDuration::MilliSeconds(10);
+
+TString ZeroReadQuotaError(const NKikimrTxDataShard::TEvRead& request) {
+    return TStringBuilder() << "Request " << request.GetReadId() << " rejected, resource pool "
+        << request.GetPoolId() << " has zero CPU quota";
+}
+
 const NHPTimer::STime TReader::MaxCyclesPerIteration =
-    /* 10ms */ (NHPTimer::GetCyclesPerSecond() + 99) / 100;
+    ((NHPTimer::GetCyclesPerSecond() * MaxTimePerIteration.MicroSeconds()) + TDuration::Seconds(1).MicroSeconds() - 1)
+    / TDuration::Seconds(1).MicroSeconds();
 
 } // namespace
 
 void TReadIteratorState::ForwardScanEvent(std::unique_ptr<IEventHandle>&& ev, ui64 tabletId) {
     Y_ENSURE(State == EState::Scan);
     if (ScanActorId) {
-        LOG_TRACE_S(*TlsActivationContext, NKikimrServices::TX_DATASHARD, tabletId
-            << " forwarding " << ev->GetTypeName() << " to scan actor " << ScanActorId);
+        YDB_LOG_TRACE("Forwarding to scan actor",
+            {"tabletId", tabletId},
+            {"eventType", ev->GetTypeName()},
+            {"scanActorId", ScanActorId});
         ev->Rewrite(ev->GetTypeRewrite(), ScanActorId);
         TActivationContext::Send(ev.release());
     } else {
-        LOG_TRACE_S(*TlsActivationContext, NKikimrServices::TX_DATASHARD, tabletId
-            << " scheduling " << ev->GetTypeName() << " for scan " << ScanId);
+        YDB_LOG_TRACE("Scheduling for scan",
+            {"tabletId", tabletId},
+            {"eventType", ev->GetTypeName()},
+            {"scanId", ScanId});
         ScanPendingEvents.push_back(std::move(ev));
     }
 }
 
 class TDataShard::TReadScan
-    : public TActor<TReadScan>
-    , public IActorExceptionHandler
+    : public NActors::TActorWithExceptionHandler<TActor<TReadScan>>
     , public NTable::IScan
 {
 public:
@@ -1370,7 +1866,7 @@ public:
     TReadScan(const TActorId& ownerId, ui64 tabletId,
             TShortTableInfo&& tableInfo,
             TReadIteratorState& state)
-        : TActor(&TReadScan::StateWork)
+        : TActorWithExceptionHandler(&TReadScan::StateWork)
         , OwnerId(ownerId)
         , TabletId(tabletId)
         , LocalReadId(state.LocalReadId)
@@ -1702,10 +2198,11 @@ class TDataShard::TReadOperation : public TOperation, public IReadOperation {
     static constexpr ui32 Flags = NTxDataShard::TTxFlags::ReadOnly | NTxDataShard::TTxFlags::Immediate;
 
 public:
-    TReadOperation(TDataShard* ds, TInstant receivedAt, ui64 localReadId)
-        : TOperation(TBasicOpInfo(EOperationKind::ReadTx, Flags, 0, receivedAt, localReadId))
+    TReadOperation(TDataShard* ds, TInstant receivedAt, const TReadIteratorState& state)
+        : TOperation(TBasicOpInfo(EOperationKind::ReadTx, Flags, 0, receivedAt, state.LocalReadId),
+                     state.PathId.OwnerId != ds->TabletID())
         , Self(ds)
-        , LocalReadId(localReadId)
+        , LocalReadId(state.LocalReadId)
     {}
 
     void BuildExecutionPlan(bool loaded) override
@@ -1720,6 +2217,10 @@ public:
         plan.push_back(EExecutionUnitKind::CompletedOperations);
 
         RewriteExecutionPlan(plan);
+    }
+
+    bool HasKeysInfo() const override {
+        return ValidationInfo.Loaded;
     }
 
     const NMiniKQL::IEngineFlat::TValidationInfo& GetKeysInfo() const override {
@@ -1744,8 +2245,10 @@ public:
         auto* request = state.Request;
 
         ++ExecuteCount;
-        LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " Execute read# " << ExecuteCount
-            << ", request: " << request->Record);
+        YDB_LOG_TRACE_CTX(ctx, "Execute read",
+            {"tabletId", Self->TabletID()},
+            {"executeCount", ExecuteCount},
+            {"request", request->Record});
 
         switch (Self->State) {
         case TShardState::Ready:
@@ -1834,6 +2337,7 @@ public:
 
                 // Switch to repeatable read at the same version
                 SetMvccSnapshot(state.ReadVersion, /* isRepeatable */ true);
+                state.SnapshotAcquired |= Self->GetSnapshotManager().IsSnapshotRetentionEnabled();
 
                 // We may have had repeatable read conflicts, promote them
                 PromoteRepeatableReadConflicts();
@@ -1864,6 +2368,9 @@ public:
         };
 
         auto scanPossible = [&]() -> bool {
+            if (state.Sampling) {
+                return false;
+            }
             if (Self->IsFollower()) {
                 // Cannot scan on followers
                 return false;
@@ -1918,7 +2425,8 @@ public:
                 }
 
                 if (!snapshotFound) {
-                    bool isMvccReadable = state.ReadVersion >= Self->GetSnapshotManager().GetLowWatermark();
+                    bool isMvccReadable = Self->GetSnapshotManager().IsSnapshotReadable(txc.DB,
+                        TTableId(state.PathId), state.ReadVersion, state.SnapshotAcquired);
                     if (!isMvccReadable) {
                         SetStatusError(
                             Result->Record,
@@ -1943,8 +2451,15 @@ public:
                 return EExecutionStatus::DelayComplete;
             }
 
+            const bool readBackup = request->Record.GetHints() & NKikimrTxDataShard::TEvRead::HINT_READ_BACKUP_COPY;
+            const bool useBatchScan = (request->Record.GetHints() & TEvDataShard::TEvRead::HINT_BATCH) && scanPossible();
+            if (readBackup && !useBatchScan) {
+                SetStatusError(Result->Record, Ydb::StatusIds::UNSUPPORTED, "Cannot use a batch scan for this backup table read");
+                return EExecutionStatus::DelayComplete;
+            }
+
             // User may want us to start a batch scan, do so when possible
-            if ((request->Record.GetHints() & TEvDataShard::TEvRead::HINT_BATCH) && scanPossible()) {
+            if (useBatchScan) {
                 if (state.IsHeadRead) {
                     if (auto status = upgradeToRepeatableRead()) {
                         return *status;
@@ -1992,8 +2507,41 @@ public:
             }
         }
 
+        if (state.Sampling) {
+            if (state.IsHeadRead) {
+                if (auto status = upgradeToRepeatableRead()) {
+                    return *status;
+                }
+            }
+            // Wait before building the initial layout; TEvReadContinue skips this wait.
+            if (Self->VolatileTxManager.HasVolatileTxsAtSnapshot(state.ReadVersion)) {
+                // Register the parked request so TEvReadCancel can cancel its replay.
+                Self->Pipeline.RegisterWaitingReadIterator(state.ReadId, state.Ev->Get());
+                Self->VolatileTxManager.AttachWaitingSnapshotEvent(
+                    state.ReadVersion,
+                    std::unique_ptr<IEventHandle>(state.Ev.Release()));
+                return abortRescheduled();
+            }
+        }
+
+        const auto schedulableRead = state.SchedulableRead;
+        if (schedulableRead) {
+            // Admission happened before entering the pipeline. Do not prolong
+            // dependencies with quota waits, including after a page-fault restart.
+            if (!schedulableRead->ConsumeQuotaForAdmittedRead(MaxTimePerIteration)) {
+                SetStatusError(Result->Record, Ydb::StatusIds::PRECONDITION_FAILED, ZeroReadQuotaError(request->Record));
+                return EExecutionStatus::DelayComplete;
+            }
+        }
+        NHPTimer::STime readCycles = 0;
+        Y_DEFER {
+            if (schedulableRead) {
+                schedulableRead->ReturnQuota(readCycles);
+            }
+        };
+
         TDataShardLocksDb locksDb(*Self, txc);
-        TSetupSysLocks guardLocks(state.LockId, state.LockNodeId, *Self, &locksDb);
+        TSetupSysLocks guardLocks(state.LockId, state.LockNodeId, state.QuerySpanId, *Self, &locksDb);
 
         if (guardLocks.LockTxId) {
             bool createMissing = state.LockMode == NKikimrDataEvents::OPTIMISTIC;
@@ -2031,8 +2579,27 @@ public:
         }
 
         LWTRACK(ReadExecute, state.Request->Orbit);
-        if (!Read(txc, ctx, state))
+        if (state.Sampling) {
+            state.SamplingStats.SetExecutions(state.SamplingStats.GetExecutions() + 1);
+        }
+        // A preparation error must not leave a reader from an earlier attempt.
+        Reader.reset();
+        bool readResult = Read(txc, ctx, state);
+
+        if (schedulableRead && Reader) {
+            Reader->UpdateCycles();
+            readCycles = Reader->ElapsedCycles();
+        }
+
+        if (!readResult) {
             return EExecutionStatus::Restart;
+        }
+
+        // Preparation may fail before Reader exists. Do not acquire locks or
+        // inspect the reader on this path; the scope above returns the reservation.
+        if (Result && Result->Record.HasStatus()) {
+            return EExecutionStatus::DelayComplete;
+        }
 
         // Check if successful result depends on unresolved volatile transactions
         if (Result && !Result->Record.HasStatus() && !Reader->GetVolatileReadDependencies().empty()) {
@@ -2149,19 +2716,37 @@ public:
 
         state.LockId = request->Record.GetLockTxId();
         state.LockNodeId = request->Record.GetLockNodeId();
+        state.QuerySpanId = request->Record.GetQuerySpanId();
         state.LockMode = request->Record.GetLockMode();
         switch (state.LockMode) {
             case NKikimrDataEvents::OPTIMISTIC:
             case NKikimrDataEvents::OPTIMISTIC_SNAPSHOT_ISOLATION:
+            case NKikimrDataEvents::PESSIMISTIC_NONE:
                 break;
 
             default:
                 SetStatusError(
                     Result->Record,
                     Ydb::StatusIds::BAD_REQUEST,
-                    TStringBuilder() << "Only OPTIMISTIC and OPTIMISTIC_SNAPSHOT_ISOLATION lock modes are currently implemented"
+                    TStringBuilder() << "Only OPTIMISTIC, OPTIMISTIC_SNAPSHOT_ISOLATION and PESSIMISTIC_NONE lock modes are currently implemented"
                         << " (shard# " << Self->TabletID() << " node# " << ctx.SelfID.NodeId() << ")");
                 return;
+        }
+
+        if (Self->Pipeline.HasDrop()) {
+            // We already checked this in the event handler, but the drop could have been added while
+            // this request was in the low priority queue.
+            auto* issue = SetStatusError(
+                Result->Record,
+                Ydb::StatusIds::INTERNAL_ERROR,
+                TStringBuilder() << "Request " << record.GetReadId()
+                    << " rejected, because pipeline is in process of drop"
+                    << " (shard# " << Self->TabletID()
+                    << " node# " << Self->SelfId().NodeId()
+                    << " state# " << DatashardStateName(Self->State) << ")"
+            );
+            issue->set_issue_code(NYql::TIssuesIds::KIKIMR_SCHEMA_CHANGED);
+            return;
         }
 
         // Note: some checks already performed in TTxReadViaPipeline::Execute
@@ -2174,9 +2759,10 @@ public:
             Y_ENSURE(it != Self->TableInfos.end());
 
             auto& userTableInfo = it->second;
-            TableInfo = TShortTableInfo(userTableInfo);
+            TableInfo = TShortTableInfo(userTableInfo, record.HasVectorTopK());
 
-            Y_ENSURE(!userTableInfo->IsBackup);
+            Y_ENSURE(!userTableInfo->IsBackup ||
+                (record.GetHints() & NKikimrTxDataShard::TEvRead::HINT_READ_BACKUP_COPY));
 
             state.SchemaVersion = userTableInfo->GetTableSchemaVersion();
             if (record.GetTableId().HasSchemaVersion()) {
@@ -2209,6 +2795,73 @@ public:
             TableInfo = TShortTableInfo(state.PathId.LocalPathId, *schema);
         }
 
+        if (record.HasSampling()) {
+            const auto& sampling = record.GetSampling();
+            const double rate = sampling.GetRate();
+            auto reject = [&](Ydb::StatusIds::StatusCode code, const TString& message) {
+                SetStatusError(Result->Record, code, TStringBuilder() << message
+                    << " (shard# " << Self->TabletID() << " node# " << ctx.SelfID.NodeId() << ")");
+            };
+            if (!std::isfinite(rate) || rate <= 0.0 || rate > 1.0) {
+                reject(Ydb::StatusIds::BAD_REQUEST, "Sampling rate must be finite and in (0, 1]");
+                return;
+            }
+            if (sampling.GetMemtableStride() == 0) {
+                reject(Ydb::StatusIds::BAD_REQUEST, "Sampling memtable stride must be positive");
+                return;
+            }
+            if (!request->Keys.empty()) {
+                reject(Ydb::StatusIds::BAD_REQUEST, "Sampling does not support key lookups");
+                return;
+            }
+            if (record.GetReverse()) {
+                reject(Ydb::StatusIds::BAD_REQUEST, "Sampling does not support reverse reads");
+                return;
+            }
+            if (record.HasVectorTopK()) {
+                reject(Ydb::StatusIds::BAD_REQUEST, "Sampling does not support vector top-k");
+                return;
+            }
+            if (record.GetLockTxId()) {
+                reject(Ydb::StatusIds::BAD_REQUEST, "Sampling does not support locks");
+                return;
+            }
+            if (Self->IsFollower()) {
+                reject(Ydb::StatusIds::UNSUPPORTED, "Sampling is not supported on followers");
+                return;
+            }
+            if (state.PathId.OwnerId == Self->TabletID()) {
+                reject(Ydb::StatusIds::BAD_REQUEST, "Sampling is not supported for system tables");
+                return;
+            }
+            for (const auto& range : request->Ranges) {
+                // These prefix forms require +inf suffix cells, which sampling
+                // boundaries cannot represent.
+                if (!range.From.GetCells().empty() && !range.FromInclusive
+                    && range.From.GetCells().size() != TableInfo.KeyColumnCount)
+                {
+                    reject(Ydb::StatusIds::BAD_REQUEST, "Sampling does not support an exclusive prefix start");
+                    return;
+                }
+                if (!range.To.GetCells().empty() && range.ToInclusive
+                    && range.To.GetCells().size() != TableInfo.KeyColumnCount)
+                {
+                    reject(Ydb::StatusIds::BAD_REQUEST, "Sampling does not support an inclusive prefix end");
+                    return;
+                }
+            }
+            if (sampling.HasContinuation() && sampling.GetContinuation().HasPendingSelectedUnit()) {
+                NTable::TBounds pending;
+                TString error;
+                if (!ParseSamplingBounds(sampling.GetContinuation().GetPendingSelectedUnit(), pending, error, TableInfo.KeyColumnTypes)) {
+                    reject(Ydb::StatusIds::BAD_REQUEST, error);
+                    return;
+                }
+                state.PendingSelectedUnit = std::move(pending);
+            }
+            state.Sampling = &sampling;
+        }
+
         // Make ranges in the new 'any' form compatible with the old '+inf' form
         for (size_t i = 0; i < request->Ranges.size(); ++i) {
             auto& range = request->Ranges[i];
@@ -2222,6 +2875,15 @@ public:
             if (!range.ToInclusive && keyTo.GetCells().size() != TableInfo.KeyColumnCount) {
                 keyTo = ExtendWithNulls(keyTo, TableInfo.KeyColumnCount);
             }
+        }
+
+        if (state.PendingSelectedUnit && CompareSamplingPos(
+                SamplingStart(*state.PendingSelectedUnit),
+                SamplingRangeStart(request->Ranges.front()), TableInfo.KeyColumnTypes) > 0)
+        {
+            SetStatusError(Result->Record, Ydb::StatusIds::BAD_REQUEST,
+                "Sampling continuation starts after the resume position");
+            return;
         }
 
         // Make prefixes in the new 'any' form compatible with the old '+inf' form
@@ -2243,10 +2905,18 @@ public:
         for (auto col: record.GetColumns()) {
             auto it = TableInfo.Columns.find(col);
             if (it == TableInfo.Columns.end()) {
+                TString reason;
+                if (const auto building = TableInfo.BuildingColumns.find(col);
+                    building != TableInfo.BuildingColumns.end()) {
+                    reason = TStringBuilder() << "Cannot read column '" << building->second
+                        << "' (" << col << "): column build is in progress";
+                } else {
+                    reason = TStringBuilder() << "Unknown column: " << col;
+                }
                 SetStatusError(
                     Result->Record,
                     Ydb::StatusIds::SCHEME_ERROR,
-                    TStringBuilder() << "Unknown column: " << col
+                    TStringBuilder() << reason
                         << " (shard# " << Self->TabletID() << " node# " << ctx.SelfID.NodeId() << " state# " << DatashardStateName(Self->State) << ")");
                 return;
             }
@@ -2265,17 +2935,22 @@ public:
             } else if (!topK.HasTargetVector()) {
                 error = "Target vector is not specified";
             } else {
+                // The exact-scan distance calculator does not consume HNSW
+                // construction settings. Keep them in topK for graph selection
+                // and rebuilds, including when this read falls back to a scan.
+                auto distanceSettings = NKMeans::MakeDistanceSettings(topK.GetSettings());
                 // Use auto-detect if vector_dimension is 0 (brute force search without index)
-                if (topK.GetSettings().vector_dimension() == 0) {
-                    topState->KMeans = NKMeans::CreateClustersAutoDetect(topK.GetSettings(), topK.GetTargetVector(), 0, error);
+                if (distanceSettings.vector_dimension() == 0) {
+                    topState->KMeans = NKMeans::CreateClustersAutoDetect(distanceSettings, topK.GetTargetVector(), 0, error);
                 } else {
-                    topState->KMeans = NKMeans::CreateClusters(topK.GetSettings(), 0, error);
+                    topState->KMeans = NKMeans::CreateClusters(distanceSettings, 0, error);
                 }
                 if (!topState->KMeans && error.empty()) {
                     error = "CreateClusters failed";
                 }
                 if (topState->KMeans && !topState->KMeans->IsExpectedFormat(topK.GetTargetVector())) {
-                    error = "Target vector has invalid format";
+                    error = TStringBuilder() << "Target vector has invalid format: "
+                        << topState->KMeans->FormatError(topK.GetTargetVector());
                 }
             }
             for (auto& colIdx: topK.GetDistinctColumns()) {
@@ -2289,9 +2964,64 @@ public:
                     << error << " (shard# " << Self->TabletID() << " node# " << ctx.SelfID.NodeId() << " state# " << DatashardStateName(Self->State) << ")");
                 return;
             }
+            topState->HnswEfSearch = topK.GetHnswEfSearch();
             topState->Column = topK.GetColumn();
             topState->Limit = topK.GetLimit();
             topState->Target = topK.GetTargetVector();
+
+            if (AppData()->FeatureFlags.GetEnableHnswIndex() && TableInfo.HnswTable) {
+                const ui32 localTid = TableInfo.LocalTid;
+                const ui32 vectorColumnTag = record.GetColumns(topK.GetColumn());
+                auto requested = topK.GetSettings();
+                if (NKMeans::NeedsVectorSettingsAutoSelect(requested)) {
+                    NKMeans::AutoSelectVectorSettings(requested, topK.GetTargetVector());
+                }
+                TPathId selected;
+                Ydb::Table::VectorIndexSettings hnswSettings;
+                for (const auto& [id, metadata] : TableInfo.HnswTable->HnswIndexes) {
+                    if (topK.HasHnswIndexId() && id != TPathId::FromProto(topK.GetHnswIndexId())) {
+                        continue;
+                    }
+                    auto candidate = requested;
+                    if (!candidate.has_m() && metadata.Settings.has_m()) { candidate.set_m(metadata.Settings.m()); }
+                    if (!candidate.has_ef_construction() && metadata.Settings.has_ef_construction()) { candidate.set_ef_construction(metadata.Settings.ef_construction()); }
+                    if (metadata.VectorColumnTag != vectorColumnTag
+                            || !AreHnswIndexSettingsCompatible(metadata.Settings, candidate)) {
+                        continue;
+                    }
+                    if (selected) {
+                        selected = {}; // Ambiguous legacy request: keep the exact scan.
+                        break;
+                    }
+                    selected = id;
+                    hnswSettings = metadata.Settings;
+                    // Threshold overrides affect when to build, not graph compatibility.
+                    if (requested.has_min_rows()) { hnswSettings.set_min_rows(requested.min_rows()); }
+                    if (requested.has_delta_rows()) { hnswSettings.set_delta_rows(requested.delta_rows()); }
+                }
+                // A tuning override is irrelevant to ordinary vector scans.
+                if (selected && (!topK.GetHnswEfSearch() || topK.GetHnswEfSearch() > NKMeans::MaxHnswEfSearch)) {
+                    SetStatusError(Result->Record, Ydb::StatusIds::BAD_REQUEST,
+                        TStringBuilder() << "HNSWEfSearch must be in 1.." << NKMeans::MaxHnswEfSearch);
+                    return;
+                }
+                topState->HnswIndexId = selected;
+                const bool canUseHnsw = selected && CanUseHnsw(*Self, state, selected);
+                if (selected && !canUseHnsw) {
+                    Self->RegisterHnswFallback(localTid, TDataShard::EHnswFallback::UnsupportedRead, selected);
+                }
+                if (canUseHnsw) {
+                    topState->HnswIndex = Self->GetHnswIndex(localTid, vectorColumnTag,
+                        hnswSettings, false, state.ReadVersion, selected);
+                    if (topState->HnswIndex) {
+                        topState->HnswReadPin = topState->HnswIndex->PinReadVersion(state.ReadVersion);
+                    }
+                    Self->RegisterHnswCacheLookup(localTid, bool(topState->HnswIndex), selected);
+                }
+                if (canUseHnsw && !topState->HnswIndex) {
+                    Self->RequestHnswIndexBuild(localTid, vectorColumnTag, hnswSettings, selected);
+                }
+            }
             state.VectorTopK = std::move(topState);
         }
 
@@ -2315,8 +3045,9 @@ public:
         auto it = Self->ReadIteratorsByLocalReadId.find(LocalReadId);
         if (it == Self->ReadIteratorsByLocalReadId.end()) {
             // the one who removed the iterator should have replied to user
-            LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " read iterator# " << LocalReadId
-                << " has been invalidated before TReadOperation::SendResult()");
+            YDB_LOG_TRACE_CTX(ctx, "Read iterator has been invalidated before TReadOperation::SendResult()",
+                {"tabletId", Self->TabletID()},
+                {"iterator", LocalReadId});
             return;
         }
 
@@ -2324,8 +3055,9 @@ public:
         auto* request = state.Request;
 
         if (!Result) {
-            LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " read iterator# " << state.ReadId
-                << " TReadOperation::Execute() finished without Result, aborting");
+            YDB_LOG_DEBUG_CTX(ctx, "Read iterator TReadOperation::Execute() finished without Result, aborting",
+                {"tabletId", Self->TabletID()},
+                {"iterator", state.ReadId});
             Result = MakeEvReadResult(ctx.SelfID.NodeId());
             SetStatusError(Result->Record, Ydb::StatusIds::ABORTED, TStringBuilder()
                 << "Iterator aborted"
@@ -2349,8 +3081,10 @@ public:
         if (record.HasStatus()) {
             record.SetReadId(state.ReadId.ReadId);
             record.SetSeqNo(state.SeqNo + 1);
-            LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " read iterator# " << state.ReadId
-                << " TReadOperation::Execute() finished with error, aborting: " << record.DebugString());
+            YDB_LOG_DEBUG_CTX(ctx, "Read iterator TReadOperation::Execute() finished with error, aborting",
+                {"tabletId", Self->TabletID()},
+                {"iterator", state.ReadId},
+                {"record", record.DebugString()});
             Self->SendImmediateReadResult(state.ReadId.Sender, Result.release(), 0, state.SessionId, request->ReadSpan.GetTraceId());
 
             request->ReadSpan.EndError("Finished with error");
@@ -2361,13 +3095,16 @@ public:
         Y_ASSERT(Reader);
         Y_ASSERT(BlockBuilder);
 
-        LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " read iterator# " << state.ReadId
-            << " sends rowCount# " << Reader->GetRowsRead() << ", bytes# " << Reader->GetBytesRead()
-            << ", quota rows left# " << (state.Quota.Rows - Reader->GetRowsRead())
-            << ", quota bytes left# " << (state.Quota.Bytes - Reader->GetBytesRead())
-            << ", hasUnreadQueries# " << Reader->HasUnreadQueries()
-            << ", total queries# " << Reader->GetQueriesCount()
-            << ", firstUnprocessed# " << state.FirstUnprocessedQuery);
+        YDB_LOG_TRACE_CTX(ctx, "Read iterator sends",
+            {"tabletId", Self->TabletID()},
+            {"iterator", state.ReadId},
+            {"rowCount", Reader->GetRowsRead()},
+            {"bytes", Reader->GetBytesRead()},
+            {"quotaRowsLeft", (state.Quota.Rows - Reader->GetRowsRead())},
+            {"quotaBytesLeft", (state.Quota.Bytes - Reader->GetBytesRead())},
+            {"hasUnreadQueries", Reader->HasUnreadQueries()},
+            {"totalQueries", Reader->GetQueriesCount()},
+            {"firstUnprocessed", state.FirstUnprocessedQuery});
 
         // Note: we only send useful non-empty results
         if (!Reader->FillResult(*Result, state)) {
@@ -2385,15 +3122,18 @@ public:
         auto it = Self->ReadIteratorsByLocalReadId.find(LocalReadId);
         if (it == Self->ReadIteratorsByLocalReadId.end()) {
             // the one who removed the iterator should have reply to user
-            LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " read iterator# " << LocalReadId
-                << " has been invalidated before TReadOperation::Complete()");
+            YDB_LOG_DEBUG_CTX(ctx, "Read iterator has been invalidated before TReadOperation::Complete()",
+                {"tabletId", Self->TabletID()},
+                {"iterator", LocalReadId});
             return;
         }
         auto& state = *it->second;
         auto* request = state.Request;
 
-        LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " Complete read# " << state.ReadId
-            << " after executionsCount# " << ExecuteCount);
+        YDB_LOG_TRACE_CTX(ctx, "Complete read after executions",
+            {"tabletId", Self->TabletID()},
+            {"iterator", state.ReadId},
+            {"executeCount", ExecuteCount});
 
         SendResult(ctx);
 
@@ -2413,12 +3153,14 @@ public:
                     new TEvDataShard::TEvReadContinue(LocalReadId));
             } else {
                 Self->IncCounter(COUNTER_READ_ITERATORS_EXHAUSTED_COUNT);
-                LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID()
-                    << " read iterator# " << state.ReadId << " exhausted");
+                YDB_LOG_DEBUG_CTX(ctx, "Read iterator exhausted",
+                    {"tabletId", Self->TabletID()},
+                    {"iterator", state.ReadId});
             }
         } else {
-            LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " read iterator# " << state.ReadId
-                << " finished in read");
+            YDB_LOG_TRACE_CTX(ctx, "Read iterator finished in read",
+                {"tabletId", Self->TabletID()},
+                {"iterator", state.ReadId});
 
             request->ReadSpan.EndOk();
             Self->DeleteReadIterator(it);
@@ -2440,7 +3182,7 @@ private:
                 return true;
             }
             auto userTableInfo = it->second;
-            TableInfo = TShortTableInfo(userTableInfo);
+            TableInfo = TShortTableInfo(userTableInfo, state.Request->Record.HasVectorTopK());
             auto currentSchemaVersion = TableInfo.SchemaVersion;
             if (state.SchemaVersion != currentSchemaVersion) {
                 SetStatusError(
@@ -2483,7 +3225,8 @@ private:
             }
 
             if (!snapshotFound) {
-                bool isMvccReadable = state.ReadVersion >= Self->GetSnapshotManager().GetLowWatermark();
+                bool isMvccReadable = Self->GetSnapshotManager().IsSnapshotReadable(txc.DB,
+                    TTableId(state.PathId), state.ReadVersion, state.SnapshotAcquired);
                 if (!isMvccReadable) {
                     SetStatusError(
                         Result->Record,
@@ -2603,10 +3346,125 @@ private:
         ValidationInfo.SetLoaded();
     }
 
+    // Handle deferred lock break detection: determine victim, log TLI events, and
+    // pass breaker info to SessionActor via the result proto.
+    void HandleDeferredLockBreak(TReadIteratorState& state, TSysLocks& sysLocks, const TActorContext& ctx) {
+        // Check if lock was already broken before we call BreakSetLocks
+        bool lockWasAlreadyBroken = false;
+        ui64 storedBreakerSpanId = 0;
+        ui32 storedBreakerNodeId = 0;
+        TLockInfo::TPtr rawLockPtr;
+
+        if (state.LockId) {
+            rawLockPtr = sysLocks.GetRawLock(state.LockId);
+            if (rawLockPtr) {
+                lockWasAlreadyBroken = rawLockPtr->IsBroken();
+                storedBreakerSpanId = rawLockPtr->GetBreakerQuerySpanId();
+                storedBreakerNodeId = rawLockPtr->GetBreakerNodeId();
+            }
+        }
+
+        sysLocks.BreakSetLocks();
+
+        // Determine victim query trace ID:
+        // - If lock was already broken (e.g., breaker wrote to same key), use the original victim
+        // - If lock wasn't broken before (deferred scenario), use current query as victim
+        TMaybe<ui64> victimQuerySpanId;
+        if (lockWasAlreadyBroken) {
+            victimQuerySpanId = state.LockId ? sysLocks.GetVictimQuerySpanIdForLock(state.LockId) : Nothing();
+        } else {
+            victimQuerySpanId = state.QuerySpanId
+                ? TMaybe<ui64>(state.QuerySpanId)
+                : (state.LockId ? sysLocks.GetVictimQuerySpanIdForLock(state.LockId) : Nothing());
+
+            // Update the lock's VictimQuerySpanId so SessionActor receives the correct victim info
+            if (state.LockId && state.QuerySpanId) {
+                if (auto rawLock = sysLocks.GetRawLock(state.LockId)) {
+                    rawLock->SetVictimQuerySpanId(state.QuerySpanId);
+                }
+            }
+        }
+
+        NDataIntegrity::LogVictimDetected(ctx, Self->TabletID(),
+            "Read transaction was a victim of broken locks",
+            victimQuerySpanId);
+
+        // In deferred lock scenarios, emit breaker logs and pass info to SessionActor
+        if (victimQuerySpanId) {
+            Result->Record.SetDeferredVictimQuerySpanId(*victimQuerySpanId);
+
+            TVector<ui64> victimIds = {*victimQuerySpanId};
+            bool foundBreaker = false;
+
+            if (storedBreakerSpanId) {
+                NDataIntegrity::LogLocksBroken(ctx, Self->TabletID(),
+                    "Write transaction broke other locks (deferred)",
+                    {},
+                    TMaybe<ui64>(storedBreakerSpanId),
+                    victimIds);
+                Result->Record.AddDeferredBreakerQuerySpanIds(storedBreakerSpanId);
+                Result->Record.AddDeferredBreakerNodeIds(storedBreakerNodeId);
+                foundBreaker = true;
+            }
+
+            if (!foundBreaker) {
+                auto breakerInfos = Self->FindBreakerInfoForTli(state.ReadVersion);
+                for (const auto& info : breakerInfos) {
+                    if (rawLockPtr) {
+                        rawLockPtr->SetBreakerInfo(info.QuerySpanId, info.SenderNodeId);
+                    }
+                    NDataIntegrity::LogLocksBroken(ctx, Self->TabletID(),
+                        "Write transaction broke other locks (deferred)",
+                        {},
+                        TMaybe<ui64>(info.QuerySpanId),
+                        victimIds);
+                    Result->Record.AddDeferredBreakerQuerySpanIds(info.QuerySpanId);
+                    Result->Record.AddDeferredBreakerNodeIds(info.SenderNodeId);
+                }
+            }
+
+            if (rawLockPtr) {
+                rawLockPtr->ConsumeBreakerInfo();
+            }
+        }
+    }
+
+    // Log TLI for a broken lock found by ApplyLocks or TTxReadContinue when
+    // HandleDeferredLockBreak was not called (read was consistent, but lock was
+    // broken by a concurrent write on different keys).
+    void HandleBrokenLockTli(TReadIteratorState& state, TSysLocks& sysLocks,
+                             const TSysTables::TLocksTable::TLock& lock, const TActorContext& ctx) {
+        const TMaybe<ui64> victimQuerySpanId = ResolveVictimQuerySpanId(
+            sysLocks.GetVictimQuerySpanIdForLock(lock.LockId),
+            state.QuerySpanId);
+
+        ui64 breakerQuerySpanId = 0;
+        ui32 breakerNodeId = 0;
+        auto rawLock = sysLocks.GetRawLock(lock.LockId);
+        if (rawLock && rawLock->GetBreakerQuerySpanId() && !rawLock->IsBreakerConsumed()) {
+            breakerQuerySpanId = rawLock->GetBreakerQuerySpanId();
+            breakerNodeId = rawLock->GetBreakerNodeId();
+        }
+
+        EmitVictimAndDeferredBreakerTli(
+            ctx,
+            Self->TabletID(),
+            Result->Record,
+            victimQuerySpanId,
+            breakerQuerySpanId,
+            breakerNodeId);
+
+        if (rawLock) {
+            rawLock->ConsumeBreakerInfo();
+        }
+    }
+
     void AcquireLock(TReadIteratorState& state, const TActorContext& ctx) {
         auto& sysLocks = Self->SysLocksTable();
 
         TTableId tableId(state.PathId.OwnerId, state.PathId.LocalPathId, state.SchemaVersion);
+
+        bool handledDeferredBreak = false;
 
         switch (state.LockMode) {
         case NKikimrDataEvents::OPTIMISTIC:
@@ -2634,16 +3492,23 @@ private:
             }
 
             if (Reader->HadInvisibleRowSkips() || Reader->HadInconsistentResult()) {
-                sysLocks.BreakSetLocks();
+                HandleDeferredLockBreak(state, sysLocks, ctx);
+                handledDeferredBreak = true;
             }
 
             break;
 
         case NKikimrDataEvents::OPTIMISTIC_SNAPSHOT_ISOLATION:
+        case NKikimrDataEvents::PESSIMISTIC_NONE:
             if (Reader->HadInconsistentResult()) {
-                sysLocks.BreakSetLocks();
+                HandleDeferredLockBreak(state, sysLocks, ctx);
+                handledDeferredBreak = true;
             }
 
+            break;
+
+        default:
+            // Other cases are unsupported and rejected during initialization
             break;
         }
 
@@ -2653,12 +3518,17 @@ private:
             NKikimrDataEvents::TLock* addLock;
             if (lock.IsError()) {
                 addLock = Result->Record.AddBrokenTxLocks();
+
+                if (!handledDeferredBreak) {
+                    HandleBrokenLockTli(state, sysLocks, lock, ctx);
+                }
             } else {
                 addLock = Result->Record.AddTxLocks();
             }
 
             addLock->SetLockId(lock.LockId);
             addLock->SetDataShard(lock.DataShard);
+            addLock->SetCreatedOn(lock.CreatedOn);
             addLock->SetGeneration(lock.Generation);
             addLock->SetCounter(lock.Counter);
             addLock->SetSchemeShard(lock.SchemeShard);
@@ -2667,9 +3537,11 @@ private:
                 addLock->SetHasWrites(true);
             }
 
-            LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID()
-                << " Acquired lock# " << lock.LockId << ", counter# " << lock.Counter
-                << " for " << state.PathId);
+            YDB_LOG_DEBUG_CTX(ctx, "Acquired lock",
+                {"tabletId", Self->TabletID()},
+                {"lock", lock.LockId},
+                {"counter", lock.Counter},
+                {"pathId", state.PathId});
         }
     }
 };
@@ -2682,6 +3554,7 @@ class TDataShard::TTxReadViaPipeline : public NTabletFlatExecutor::TTransactionB
 
     TOperation::TPtr Op;
     TVector<EExecutionUnitKind> CompleteList;
+    bool KeyedOperation = false;
     bool WaitComplete = false;
 
 public:
@@ -2691,10 +3564,12 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_READ; }
+    bool IsKeyedOperation() const override { return KeyedOperation; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
-        LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, "TTxReadViaPipeline execute"
-            << ": at tablet# " << Self->TabletID() << ", FollowerId " << Self->FollowerId());
+        YDB_LOG_TRACE_CTX(ctx, "TTxReadViaPipeline execute",
+            {"tabletId", Self->TabletID()},
+            {"followerId", Self->FollowerId()});
 
         auto readIt = Self->ReadIteratorsByLocalReadId.find(LocalReadId);
         if (readIt == Self->ReadIteratorsByLocalReadId.end() && !Op) {
@@ -2739,6 +3614,27 @@ public:
 
             Y_ENSURE(state.State == TReadIteratorState::EState::Init);
             state.EnqueuedLocalTxId = 0;
+            state.ReadContinuePending = false;
+
+            // Wait before building the operation or registering dependencies.
+            // This is admission only: no quota/CPU slot is held while queued or
+            // waiting for pages, dependencies or commit. Once admitted, the first
+            // operation accounts every read attempt without further quota waits.
+            if (const auto& read = state.SchedulableRead) {
+                if (!read->TryConsumeQuota(MaxTimePerIteration)) {
+                    const auto delay = read->EstimateQuotaDelay(MaxTimePerIteration);
+                    if (!delay) {
+                        ReplyError(Ydb::StatusIds::PRECONDITION_FAILED, ZeroReadQuotaError(record), ctx.SelfID.NodeId(), state);
+                        Reply->Record.SetSeqNo(state.SeqNo + 1);
+                        return true;
+                    }
+                    state.ReadContinuePending = true;
+                    ctx.Schedule(*delay,
+                        new TEvDataShard::TEvReadContinue(LocalReadId));
+                    return true;
+                }
+                read->ReturnQuota();
+            }
 
             bool setUsingSnapshotFlag = false;
 
@@ -2769,15 +3665,24 @@ public:
                 }
 
                 auto& userTableInfo = it->second;
-                if (userTableInfo->IsBackup) {
-                    ReplyError(
-                        Ydb::StatusIds::BAD_REQUEST,
-                        TStringBuilder() << "Can't read from a backup table"
-                            << " (shard# " << Self->TabletID() << " node# " << ctx.SelfID.NodeId() << " state# " << DatashardStateName(Self->State) << ")",
-                        ctx.SelfID.NodeId(),
-                        state);
+                const bool readBackup = record.GetHints() & NKikimrTxDataShard::TEvRead::HINT_READ_BACKUP_COPY;
+                if (readBackup != userTableInfo->IsBackup) {
+                    if (readBackup) {
+                        ReplyError(Ydb::StatusIds::PRECONDITION_FAILED, "Export checksum requires a private backup table",
+                            ctx.SelfID.NodeId(), state);
+                    } else {
+                        ReplyError(
+                            Ydb::StatusIds::BAD_REQUEST,
+                            TStringBuilder() << "Can't read from a backup table"
+                                << " (shard# " << Self->TabletID() << " node# " << ctx.SelfID.NodeId() << " state# " << DatashardStateName(Self->State) << ")",
+                            ctx.SelfID.NodeId(),
+                            state);
+                    }
                     return true;
                 }
+
+                // An immutable backup copy doesn't need pipeline dependencies
+                setUsingSnapshotFlag = readBackup;
 
                 if (state.IsHeadRead) {
                     // We want to try and choose a more specific non-repeatable snapshot
@@ -2794,10 +3699,10 @@ public:
                         state.ReadVersion = Self->GetMvccTxVersion(EMvccTxMode::ReadOnly);
                     }
                     if (!state.ReadVersion.IsMax()) {
-                        LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD,
-                            Self->TabletID() << " changed HEAD read to "
-                            << (state.IsHeadRead ? "non-repeatable" : "repeatable")
-                            << " " << state.ReadVersion);
+                        YDB_LOG_TRACE_CTX(ctx, "Changed HEAD read",
+                            {"tabletId", Self->TabletID()},
+                            {"readMode", (state.IsHeadRead ? "non-repeatable" : "repeatable")},
+                            {"readVersion", state.ReadVersion});
                     }
                 } else {
                     bool snapshotFound = false;
@@ -2818,7 +3723,10 @@ public:
                     if (!snapshotFound) {
                         bool snapshotUnavailable = false;
 
-                        if (state.ReadVersion < Self->GetSnapshotManager().GetLowWatermark() || state.ReadVersion.Step == Max<ui64>()) {
+                        if (!Self->GetSnapshotManager().IsSnapshotReadable(txc.DB,
+                                TTableId(state.PathId), state.ReadVersion)
+                            || state.ReadVersion.Step == Max<ui64>())
+                        {
                             snapshotUnavailable = true;
                         }
 
@@ -2907,7 +3815,13 @@ public:
                 setUsingSnapshotFlag = true;
             }
 
-            Op = new TReadOperation(Self, ctx.Now(), LocalReadId);
+            if (state.PathId.OwnerId == Self->GetPathOwnerId() && !state.IsHeadRead && !Self->IsFollower()) {
+                // Admission and local protection happen in the same transaction.
+                // The iterator outlives its initial pipeline operation.
+                state.SnapshotAcquired = Self->GetSnapshotManager().IsSnapshotRetentionEnabled();
+            }
+
+            Op = new TReadOperation(Self, ctx.Now(), state);
 
             Op->BuildExecutionPlan(false);
             Self->Pipeline.GetExecutionUnit(Op->GetCurrentUnit()).AddOperation(Op);
@@ -2927,9 +3841,12 @@ public:
         Y_ENSURE(Op && Op->IsInProgress() && !Op->GetExecutionPlan().empty());
 
         auto status = Self->Pipeline.RunExecutionPlan(Op, CompleteList, txc, ctx);
+        KeyedOperation = Op->HasUserTableKeys();
 
-        LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, "TTxReadViaPipeline(" << GetTxType()
-            << ") Execute with status# " << status << " at tablet# " << Self->TabletID());
+        YDB_LOG_TRACE_CTX(ctx, "TTxReadViaPipeline Execute",
+            {"txType", GetTxType()},
+            {"status", status},
+            {"tabletId", Self->TabletID()});
 
         switch (status) {
             case EExecutionStatus::Restart:
@@ -2977,8 +3894,9 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
-        LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, "TTxReadViaPipeline(" << GetTxType() << ") Complete"
-            << ": at tablet# " << Self->TabletID());
+        YDB_LOG_TRACE_CTX(ctx, "TTxReadViaPipeline Complete",
+            {"txType", GetTxType()},
+            {"tabletId", Self->TabletID()});
 
         if (Reply) {
             Y_ENSURE(!Op);
@@ -3022,6 +3940,7 @@ class TDataShard::TTxReadContinue : public NTabletFlatExecutor::TTransactionBase
     TShortTableInfo TableInfo;
     std::unique_ptr<TReader> Reader;
     bool DelayedResult = false;
+    bool KeyedOperation = false;
 
 public:
     TTxReadContinue(TDataShard* ds, ui64 localReadId, NWilson::TTraceId &&traceId)
@@ -3032,25 +3951,43 @@ public:
     // note that intentionally the same as TEvRead
     TTxType GetTxType() const override { return TXTYPE_READ; }
 
+    bool IsKeyedOperation() const override { return KeyedOperation; }
+
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         // note that we don't need to check shard state here:
         // 1. Since TTxReadContinue scheduled, shard was ready.
         // 2. If shards changes the state, it must cancel iterators and we will
         // not find our readId ReadIterators.
+        //
+        // One exception: There is a small window between the start of the split and
+        // the iterator cancellation where we are removing locks (see TTxStartSplit)
+        // In this case we don't execute the read as well to avoid spurious ABORTED errors.
         auto it = Self->ReadIteratorsByLocalReadId.find(LocalReadId);
         if (it == Self->ReadIteratorsByLocalReadId.end()) {
             // read has been aborted
-            LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " ReadContinue for iterator# " << LocalReadId
-                << " didn't find state");
+            YDB_LOG_TRACE_CTX(ctx, "ReadContinue for iterator didn't find state",
+                {"tabletId", Self->TabletID()},
+                {"iterator", LocalReadId});
+            return true;
+        }
+
+        if (Self->SplitStarted) {
+            LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD,
+                Self->TabletID() << " ReadContinue for iterator# " << LocalReadId
+                << " is going to be cancelled soon due to split, skipping");
             return true;
         }
 
         auto& state = *it->second;
 
+        // Same as in TReadOperation: reads of system tables have no keys
+        KeyedOperation = state.PathId.OwnerId != Self->TabletID();
+
         if (state.IsExhausted()) {
             // iterator quota reduced and exhausted while ReadContinue was inflight
-            LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " ReadContinue for iterator# " << state.ReadId
-                << ", quota exhausted while rescheduling");
+            YDB_LOG_TRACE_CTX(ctx, "ReadContinue for iterator, quota exhausted while rescheduling",
+                {"tabletId", Self->TabletID()},
+                {"iterator", state.ReadId});
             state.ReadContinuePending = false;
             Result.reset();
             return true;
@@ -3077,8 +4014,10 @@ public:
             }
         }
 
-        LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " ReadContinue for iterator# " << state.ReadId
-            << ", firstUnprocessedQuery# " << state.FirstUnprocessedQuery);
+        YDB_LOG_TRACE_CTX(ctx, "ReadContinue for iterator",
+            {"tabletId", Self->TabletID()},
+            {"iterator", state.ReadId},
+            {"firstUnprocessedQuery", state.FirstUnprocessedQuery});
 
         const auto& tableId = state.PathId.LocalPathId;
         if (state.PathId.OwnerId == Self->GetPathOwnerId()) {
@@ -3093,7 +4032,7 @@ public:
                 return true;
             }
             auto userTableInfo = it->second;
-            TableInfo = TShortTableInfo(userTableInfo);
+            TableInfo = TShortTableInfo(userTableInfo, state.Request->Record.HasVectorTopK());
             auto currentSchemaVersion = TableInfo.SchemaVersion;
             if (state.SchemaVersion != currentSchemaVersion) {
                 SetStatusError(
@@ -3138,7 +4077,8 @@ public:
             }
 
             if (!snapshotFound) {
-                bool isMvccReadable = state.ReadVersion >= Self->GetSnapshotManager().GetLowWatermark();
+                bool isMvccReadable = Self->GetSnapshotManager().IsSnapshotReadable(txc.DB,
+                    TTableId(state.PathId), state.ReadVersion, state.SnapshotAcquired);
                 if (!isMvccReadable) {
                     SetStatusError(
                         Result->Record,
@@ -3169,23 +4109,56 @@ public:
 
         Y_ASSERT(Result);
 
-        LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID()
-            << " ReadContinue: iterator# " << state.ReadId
-            << ", FirstUnprocessedQuery# " << state.FirstUnprocessedQuery);
+        YDB_LOG_TRACE_CTX(ctx, "ReadContinue",
+            {"tabletId", Self->TabletID()},
+            {"iterator", state.ReadId},
+            {"firstUnprocessedQuery", state.FirstUnprocessedQuery});
 
         TDataShardLocksDb locksDb(*Self, txc);
-        TSetupSysLocks guardLocks(state.LockId, state.LockNodeId, *Self, &locksDb);
+        TSetupSysLocks guardLocks(state.LockId, state.LockNodeId, state.QuerySpanId, *Self, &locksDb);
 
-        Reader.reset(new TReader(
+        Reader = std::make_unique<TReader>(
             state,
             *BlockBuilder,
             TableInfo,
             AppData()->MonotonicTimeProvider->Now(),
-            Self));
+            Self);
 
         LWTRACK(ReadExecute, state.Request->Orbit);
 
+        // Try to consume schedulable read quota before reading
+        const auto& schedulableRead = state.SchedulableRead;
+        if (schedulableRead) {
+            if (!schedulableRead->TryConsumeQuota(MaxTimePerIteration)) {
+                const auto delay = schedulableRead->EstimateQuotaDelay(MaxTimePerIteration);
+                if (!delay) {
+                    SetStatusError(Result->Record, Ydb::StatusIds::PRECONDITION_FAILED, ZeroReadQuotaError(state.Request->Record));
+                    SendResult(ctx);
+                    return true;
+                }
+                // KQP read quota exhausted, reschedule with delay.
+                // Keep ReadContinuePending=true so that ReadAck doesn't schedule a duplicate TEvReadContinue while we wait.
+                state.ReadContinuePending = true;
+                Reader.reset();
+                Result.reset();
+                ctx.Schedule(
+                    *delay,
+                    new TEvDataShard::TEvReadContinue(LocalReadId));
+                return true;
+            }
+        }
+
+        if (state.Sampling) {
+            state.SamplingStats.SetExecutions(state.SamplingStats.GetExecutions() + 1);
+        }
+
         if (Reader->Read(txc)) {
+            // Call before sending result, because `schedulableRead` gets deleted
+            if (schedulableRead) {
+                Reader->UpdateCycles();
+                schedulableRead->ReturnQuota(Reader->ElapsedCycles());
+            }
+
             // Retry later when dependencies are resolved
             if (!Reader->GetVolatileReadDependencies().empty()) {
                 state.ReadContinuePending = true;
@@ -3209,6 +4182,11 @@ public:
             }
             return true;
         }
+
+        if (schedulableRead) {
+            Reader->UpdateCycles();
+            schedulableRead->ReturnQuota(Reader->ElapsedCycles());
+        }
         return false;
     }
 
@@ -3216,8 +4194,9 @@ public:
         if (DelayedResult) {
             if (!Self->ReadIteratorsByLocalReadId.contains(LocalReadId)) {
                 // the one who removed the iterator should have replied to the user
-                LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " read iterator# " << LocalReadId
-                    << " has been invalidated before TTxReadContinue::Complete()");
+                YDB_LOG_DEBUG_CTX(ctx, "Read iterator has been invalidated before TTxReadContinue::Complete()",
+                    {"tabletId", Self->TabletID()},
+                    {"iterator", LocalReadId});
                 return;
             }
             SendResult(ctx);
@@ -3230,6 +4209,7 @@ public:
             return Reader->HadInvisibleRowSkips() || Reader->HadInconsistentResult();
 
         case NKikimrDataEvents::OPTIMISTIC_SNAPSHOT_ISOLATION:
+        case NKikimrDataEvents::PESSIMISTIC_NONE:
             return Reader->HadInconsistentResult();
 
         default:
@@ -3273,8 +4253,30 @@ public:
                 addLock->SetSchemeShard(state.PathId.OwnerId);
                 addLock->SetPathId(state.PathId.LocalPathId);
 
-                LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " read iterator# " << state.ReadId
-                    << " TTxReadContinue::Execute() found broken lock# " << state.Lock->GetLockId());
+                YDB_LOG_DEBUG_CTX(ctx, "Read iterator TTxReadContinue::Execute() found broken",
+                    {"tabletId", Self->TabletID()},
+                    {"iterator", state.ReadId},
+                    {"lock", state.Lock->GetLockId()});
+
+                // Emit TLI for victim and breaker.
+                const TMaybe<ui64> victimQuerySpanId = ResolveVictimQuerySpanId(
+                    state.Lock->GetVictimQuerySpanId()
+                        ? TMaybe<ui64>(state.Lock->GetVictimQuerySpanId())
+                        : Nothing(),
+                    state.QuerySpanId);
+                const ui64 breakerQuerySpanId = !state.Lock->IsBreakerConsumed()
+                    ? state.Lock->GetBreakerQuerySpanId()
+                    : 0;
+                const ui32 breakerNodeId = breakerQuerySpanId ? state.Lock->GetBreakerNodeId() : 0;
+
+                EmitVictimAndDeferredBreakerTli(
+                    ctx,
+                    Self->TabletID(),
+                    Result->Record,
+                    victimQuerySpanId,
+                    breakerQuerySpanId,
+                    breakerNodeId);
+                state.Lock->ConsumeBreakerInfo();
 
                 // A broken write lock means we are reading inconsistent results and must abort
                 if (state.Lock->IsWriteLock()) {
@@ -3299,8 +4301,9 @@ public:
         state.ReadContinuePending = false;
 
         if (!Result) {
-            LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " read iterator# " << state.ReadId
-                << " TTxReadContinue::Execute() finished without Result, aborting");
+            YDB_LOG_DEBUG_CTX(ctx, "Read iterator TTxReadContinue::Execute() finished without Result, aborting",
+                {"tabletId", Self->TabletID()},
+                {"iterator", state.ReadId});
 
             Result = MakeEvReadResult(ctx.SelfID.NodeId());
             SetStatusError(Result->Record, Ydb::StatusIds::ABORTED, "Iterator aborted");
@@ -3317,8 +4320,10 @@ public:
         if (record.HasStatus()) {
             record.SetSeqNo(state.SeqNo + 1);
             record.SetReadId(state.ReadId.ReadId);
-            LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " read iterator# " << state.ReadId
-                << " TTxReadContinue::Execute() finished with error, aborting: " << record.DebugString());
+            YDB_LOG_DEBUG_CTX(ctx, "Read iterator TTxReadContinue::Execute() finished with error, aborting",
+                {"tabletId", Self->TabletID()},
+                {"iterator", state.ReadId},
+                {"record", record.DebugString()});
             Self->SendImmediateReadResult(state.ReadId.Sender, Result.release(), 0, state.SessionId, state.Request->ReadSpan.GetTraceId());
 
             state.Request->ReadSpan.EndError("Finished with error");
@@ -3329,13 +4334,16 @@ public:
         Y_ASSERT(Reader);
         Y_ASSERT(BlockBuilder);
 
-        LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " readContinue iterator# " << state.ReadId
-            << " sends rowCount# " << Reader->GetRowsRead() << ", bytes# " << Reader->GetBytesRead()
-            << ", quota rows left# " << (state.Quota.Rows - Reader->GetRowsRead())
-            << ", quota bytes left# " << (state.Quota.Bytes - Reader->GetBytesRead())
-            << ", hasUnreadQueries# " << Reader->HasUnreadQueries()
-            << ", total queries# " << Reader->GetQueriesCount()
-            << ", firstUnprocessed# " << state.FirstUnprocessedQuery);
+        YDB_LOG_TRACE_CTX(ctx, "ReadContinue iterator",
+            {"tabletId", Self->TabletID()},
+            {"iterator", state.ReadId},
+            {"rowCount", Reader->GetRowsRead()},
+            {"bytes", Reader->GetBytesRead()},
+            {"quotaRowsLeft", (state.Quota.Rows - Reader->GetRowsRead())},
+            {"quotaBytesLeft", (state.Quota.Bytes - Reader->GetBytesRead())},
+            {"hasUnreadQueries", Reader->HasUnreadQueries()},
+            {"totalQueries", Reader->GetQueriesCount()},
+            {"firstUnprocessed", state.FirstUnprocessedQuery});
 
         // Note: we only send useful non-empty results
         bool useful = Reader->FillResult(*Result, state);
@@ -3349,17 +4357,20 @@ public:
             Reader->UpdateState(state, useful);
             if (!state.IsExhausted()) {
                 state.ReadContinuePending = true;
+
                 ctx.Send(
                     Self->SelfId(),
                     new TEvDataShard::TEvReadContinue(LocalReadId));
             } else if (!wasExhausted) {
                 Self->IncCounter(COUNTER_READ_ITERATORS_EXHAUSTED_COUNT);
-                LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID()
-                    << " read iterator# " << state.ReadId << " exhausted");
+                YDB_LOG_DEBUG_CTX(ctx, "Read iterator exhausted",
+                    {"tabletId", Self->TabletID()},
+                    {"iterator", state.ReadId});
             }
         } else {
-            LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " read iterator# " << state.ReadId
-                << " finished in ReadContinue");
+            YDB_LOG_DEBUG_CTX(ctx, "Read iterator finished in ReadContinue",
+                {"tabletId", Self->TabletID()},
+                {"iterator", state.ReadId});
 
             state.Request->ReadSpan.EndOk();
             Self->DeleteReadIterator(it);
@@ -3401,14 +4412,26 @@ void TDataShard::Handle(TEvDataShard::TEvRead::TPtr& ev, const TActorContext& ct
         return;
     }
 
-    auto replyWithError = [&] (auto code, const auto& msg) {
+    auto replyWithError = [&] (auto code, const auto& msg, ui32 issueCode = 0) {
         auto result = MakeEvReadResult(ctx.SelfID.NodeId());
 
-        SetStatusError(
+        auto* issue = SetStatusError(
             result->Record,
             code,
             msg);
+        if (issueCode) {
+            issue->set_issue_code(issueCode);
+        }
         result->Record.SetReadId(readId.ReadId);
+        if (record.HasSampling() && (code == Ydb::StatusIds::OVERLOADED || code == Ydb::StatusIds::NOT_FOUND)) {
+            // The request was rejected before creating a reader, so it has no
+            // unpublished sampling decisions. Preserve its incoming checkpoint.
+            NKikimrTxDataShard::TReadContinuationToken token;
+            token.SetFirstUnprocessedQuery(0);
+            *token.MutableSampling() = record.GetSampling().GetContinuation();
+            Y_ENSURE(token.SerializeToString(result->Record.MutableContinuationToken()));
+            result->Record.SetSeqNo(1);
+        }
         ctx.Send(ev->Sender, result.release());
 
         request->ReadSpan.EndError(msg);
@@ -3461,14 +4484,14 @@ void TDataShard::Handle(TEvDataShard::TEvRead::TPtr& ev, const TActorContext& ct
         replyWithError(
             Ydb::StatusIds::INTERNAL_ERROR,
             TStringBuilder() << "Request " << readId.ReadId << " rejected, because pipeline is in process of drop"
-                << " (shard# " << TabletID() << " node# " << SelfId().NodeId() << " state# " << DatashardStateName(State) << ")");
+                << " (shard# " << TabletID() << " node# " << SelfId().NodeId() << " state# " << DatashardStateName(State) << ")",
+            NYql::TIssuesIds::KIKIMR_SCHEMA_CHANGED);
         return;
     }
 
-    size_t totalInFly = ReadIteratorsInFly() + TxInFly() + ImmediateInFly()
-        + MediatorStateWaitingMsgs.size() + ProposeQueue.Size() + TxWaiting();
-
-    if (totalInFly > GetMaxTxInFly()) {
+    if (!Pipeline.CheckInflightLimit()) {
+        // Advance admitted work before replying to overload/retry traffic.
+        Executor()->TryExecuteReadyTransaction();
         replyWithError(
             Ydb::StatusIds::OVERLOADED,
             TStringBuilder() << "Request " << readId.ReadId << " rejected, MaxTxInFly was exceeded"
@@ -3512,6 +4535,17 @@ void TDataShard::Handle(TEvDataShard::TEvRead::TPtr& ev, const TActorContext& ct
         isHeadRead = false;
     }
 
+    NKqp::NScheduler::TSchedulableReadPtr schedulableRead;
+    if (record.HasPoolId() && !record.GetPoolId().empty() && SchedulableReadFactory) {
+        schedulableRead = SchedulableReadFactory->Get(record.GetDatabaseId(), record.GetPoolId());
+        if (schedulableRead && !schedulableRead->IsValid()) {
+            replyWithError(Ydb::StatusIds::PRECONDITION_FAILED, TStringBuilder()
+                << ZeroReadQuotaError(record)
+                << " (shard# " << TabletID() << " node# " << SelfId().NodeId() << " state# " << DatashardStateName(State) << ")");
+            return;
+        }
+    }
+
     TActorId sessionId;
     if (readId.Sender.NodeId() != SelfId().NodeId()) {
         Y_DEBUG_ABORT_UNLESS(ev->InterconnectSession);
@@ -3536,8 +4570,7 @@ void TDataShard::Handle(TEvDataShard::TEvRead::TPtr& ev, const TActorContext& ct
         std::forward_as_tuple(readId),
         std::forward_as_tuple(
             readId, localReadId, TPathId(record.GetTableId().GetOwnerId(), record.GetTableId().GetTableId()),
-            sessionId, readVersion, isHeadRead,
-            AppData()->MonotonicTimeProvider->Now()));
+            sessionId, readVersion, isHeadRead, AppData()->MonotonicTimeProvider->Now(), schedulableRead));
     Y_ENSURE(pr.second);
 
     auto& state = pr.first->second;
@@ -3560,7 +4593,40 @@ void TDataShard::Handle(TEvDataShard::TEvReadContinue::TPtr& ev, const TActorCon
         return;
     }
 
-    Executor()->Execute(new TTxReadContinue(this, localReadId, it->second->Request->ReadSpan.GetTraceId()), ctx);
+    auto& state = *it->second;
+
+    // If the resource-pool read quota is exhausted, avoid opening a no-op read
+    // transaction (which still pays tablet executor / redo-confirm overhead) and
+    // just reschedule the continue after the estimated delay.
+    // Explicitly set ReadContinuePending so ReadAck won't schedule a duplicate
+    // continue regardless of what may have cleared the flag before this point.
+    if (state.SchedulableRead && !state.SchedulableRead->HasAvailableQuota()) {
+        const auto delay = state.SchedulableRead->EstimateQuotaDelay(MaxTimePerIteration);
+        if (!delay) {
+            auto result = MakeEvReadResult(ctx.SelfID.NodeId());
+            const auto issue = ZeroReadQuotaError(state.Request->Record);
+            SetStatusError(result->Record, Ydb::StatusIds::PRECONDITION_FAILED, issue);
+            result->Record.SetReadId(state.ReadId.ReadId);
+            result->Record.SetSeqNo(state.SeqNo + 1);
+            SendImmediateReadResult(state.ReadId.Sender, result.release(), 0, state.SessionId, state.Request->ReadSpan.GetTraceId());
+            state.Request->ReadSpan.EndError(issue);
+            DeleteReadIterator(it);
+            return;
+        }
+        state.ReadContinuePending = true;
+        ctx.Schedule(
+            *delay,
+            new TEvDataShard::TEvReadContinue(localReadId));
+        return;
+    }
+
+    if (state.State == TReadIteratorState::EState::Init) {
+        state.EnqueuedLocalTxId = Executor()->EnqueueLowPriority(
+            new TTxReadViaPipeline(this, localReadId, state.Request->ReadSpan.GetTraceId()));
+        return;
+    }
+
+    Executor()->Execute(new TTxReadContinue(this, localReadId, state.Request->ReadSpan.GetTraceId()), ctx);
 }
 
 void TDataShard::Handle(TEvDataShard::TEvReadAck::TPtr& ev, const TActorContext& ctx) {
@@ -3578,7 +4644,9 @@ void TDataShard::Handle(TEvDataShard::TEvReadAck::TPtr& ev, const TActorContext&
     if (Y_UNLIKELY(!record.HasReadId() || !record.HasSeqNo() ||
         !record.HasMaxRows() || !record.HasMaxBytes()))
     {
-        LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, TabletID() << " ReadAck: " << record);
+        YDB_LOG_DEBUG_CTX(ctx, "ReadAck",
+            {"tabletId", TabletID()},
+            {"record", record});
 
         auto result = MakeEvReadResult(ctx.SelfID.NodeId());
         SetStatusError(result->Record, Ydb::StatusIds::BAD_REQUEST, TStringBuilder()
@@ -3594,15 +4662,18 @@ void TDataShard::Handle(TEvDataShard::TEvReadAck::TPtr& ev, const TActorContext&
 
     auto it = ReadIterators.find(readId);
     if (it == ReadIterators.end()) {
-        LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, TabletID()
-            << " ReadAck from " << ev->Sender << " on missing iterator: " << record);
+        YDB_LOG_DEBUG_CTX(ctx, "ReadAck on missing iterator",
+            {"tabletId", TabletID()},
+            {"sender", ev->Sender},
+            {"record", record});
         return;
     }
 
     auto& state = it->second;
     if (state.State == NDataShard::TReadIteratorState::EState::Init) {
-        LOG_WARN_S(ctx, NKikimrServices::TX_DATASHARD, TabletID()
-            << " ReadAck on not inialized iterator: " << record);
+        YDB_LOG_WARN_CTX(ctx, "ReadAck on not initialized iterator",
+            {"tabletId", TabletID()},
+            {"record", record});
 
         return;
     }
@@ -3619,7 +4690,12 @@ void TDataShard::Handle(TEvDataShard::TEvReadAck::TPtr& ev, const TActorContext&
         auto issueStr = TStringBuilder() << TabletID() << " ReadAck from future: " << record.GetSeqNo()
             << ", current seqNo# " << state.SeqNo
             << " (shard# " << TabletID() << " node# " << SelfId().NodeId() << " state# " << DatashardStateName(State) << ")";
-        LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, issueStr);
+        YDB_LOG_TRACE_CTX(ctx, "ReadAck from future",
+            {"tabletId", TabletID()},
+            {"nodeId", SelfId().NodeId()},
+            {"recordSeqNo", record.GetSeqNo()},
+            {"currentSeqNo", state.SeqNo},
+            {"state", DatashardStateName(State)});
 
         auto result = MakeEvReadResult(ctx.SelfID.NodeId());
         SetStatusError(result->Record, Ydb::StatusIds::BAD_SESSION, issueStr);
@@ -3655,9 +4731,13 @@ void TDataShard::Handle(TEvDataShard::TEvReadAck::TPtr& ev, const TActorContext&
         IncCounter(COUNTER_READ_ITERATORS_EXHAUSTED_COUNT);
     }
 
-    LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, TabletID() << " ReadAck for read iterator# " << readId
-        << ": " << record << ", " << (wasExhausted ? "read continued" : "quota updated")
-        << ", bytesLeft# " << state.Quota.Bytes << ", rowsLeft# " << state.Quota.Rows);
+    YDB_LOG_TRACE_CTX(ctx, "ReadAck for read iterator",
+        {"tabletId", TabletID()},
+        {"iterator", readId},
+        {"record", record},
+        {"readStatus", (wasExhausted ? "read continued" : "quota updated")},
+        {"bytesLeft", state.Quota.Bytes},
+        {"rowsLeft", state.Quota.Rows});
 }
 
 void TDataShard::Handle(TEvDataShard::TEvReadCancel::TPtr& ev, const TActorContext& ctx) {
@@ -3665,7 +4745,9 @@ void TDataShard::Handle(TEvDataShard::TEvReadCancel::TPtr& ev, const TActorConte
     if (!record.HasReadId())
         return;
 
-    LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, TabletID() << " ReadCancel: " << record);
+    YDB_LOG_TRACE_CTX(ctx, "ReadCancel",
+        {"tabletId", TabletID()},
+        {"record", record});
 
     TReadIteratorId readId(ev->Sender, record.GetReadId());
     if (Pipeline.CancelWaitingReadIterator(readId)) {
@@ -3695,7 +4777,9 @@ void TDataShard::Handle(TEvDataShard::TEvReadCancel::TPtr& ev, const TActorConte
     }
     DeleteReadIterator(it);
 
-    LOG_WARN_S(ctx, NKikimrServices::TX_DATASHARD, TabletID() << " Cancelled read: " << readId);
+    YDB_LOG_WARN_CTX(ctx, "Cancelled",
+        {"tabletId", TabletID()},
+        {"iterator", readId});
 }
 
 void TDataShard::Handle(TEvDataShard::TEvReadScanStarted::TPtr& ev) {
@@ -3740,7 +4824,9 @@ void TDataShard::Handle(TEvDataShard::TEvReadScanFinished::TPtr& ev) {
 }
 
 void TDataShard::CancelReadIterators(Ydb::StatusIds::StatusCode code, const TString& issue, const TActorContext& ctx) {
-    LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, TabletID() << " CancelReadIterators#" << ReadIterators.size());
+    YDB_LOG_DEBUG_CTX(ctx, "CancelReadIterators",
+        {"tabletId", TabletID()},
+        {"iteratorsCount", ReadIterators.size()});
 
     auto now = AppData()->MonotonicTimeProvider->Now();
     for (auto& pr : ReadIterators) {
@@ -3756,6 +4842,27 @@ void TDataShard::CancelReadIterators(Ydb::StatusIds::StatusCode code, const TStr
         SetStatusError(result->Record, code, issue);
         result->Record.SetReadId(readId.ReadId);
         result->Record.SetSeqNo(state.SeqNo + 1);
+
+        if (state.Sampling && !state.IsFinished && state.SeqNo > 0
+            && state.IsExhausted() && !state.ReadContinuePending)
+        {
+            // A quota-exhausted reader has sent all its decisions and cannot
+            // execute again before an ACK. This terminal checkpoint permits a
+            // split handover; an executing reader must fail instead of redrawing
+            // a decision that only its current transaction knows about.
+            NKikimrTxDataShard::TReadContinuationToken token;
+            token.SetFirstUnprocessedQuery(state.FirstUnprocessedQuery);
+            if (state.LastProcessedKey) {
+                token.SetLastProcessedKey(state.LastProcessedKey);
+            }
+            auto* sampling = token.MutableSampling();
+            sampling->SetLastProcessedKeyInclusive(state.LastProcessedKeyErased);
+            if (state.PendingSelectedUnit) {
+                SaveSamplingBounds(*state.PendingSelectedUnit, *sampling->MutablePendingSelectedUnit());
+            }
+            Y_ENSURE(token.SerializeToString(result->Record.MutableContinuationToken()));
+            state.ReadVersion.ToProto(result->Record.MutableSnapshot());
+        }
 
         SendViaSession(state.SessionId, readId.Sender, SelfId(), result.release());
         state.Request->ReadSpan.EndError("Cancelled");
@@ -3788,6 +4895,7 @@ void TDataShard::DeleteReadIterator(TReadIteratorsMap::iterator it) {
     if (state.EnqueuedLocalTxId) {
         Executor()->CancelTransaction(state.EnqueuedLocalTxId);
     }
+
     ReadIteratorsByLocalReadId.erase(state.LocalReadId);
     ReadIterators.erase(it);
     SetCounter(COUNTER_READ_ITERATORS_COUNT, ReadIterators.size());
@@ -3805,8 +4913,10 @@ void TDataShard::ReadIteratorsOnNodeDisconnected(const TActorId& sessionId, cons
         return;
 
     const auto& session = itSession->second;
-    LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, TabletID()
-        << " closed session# " << sessionId << ", iterators# " << session.Iterators.size());
+    YDB_LOG_DEBUG_CTX(ctx, "Closed session",
+        {"tabletId", TabletID()},
+        {"session", sessionId},
+        {"iteratorsCount", session.Iterators.size()});
 
     auto now = AppData()->MonotonicTimeProvider->Now();
     ui64 exhaustedCount = 0;
@@ -3866,3 +4976,6 @@ inline void Out<NKikimr::NDataShard::TReadIteratorId>(
 {
     o << info.ToString();
 }
+
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

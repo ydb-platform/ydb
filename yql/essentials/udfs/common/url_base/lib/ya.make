@@ -2,7 +2,7 @@ LIBRARY()
 
 YQL_ABI_VERSION(
     2
-    37
+    46
     0
 )
 
@@ -22,6 +22,11 @@ PEERDIR(
     yql/essentials/public/udf
     yql/essentials/public/udf/arrow
     contrib/libs/apache/arrow
+)
+
+PEERDIR_FROM_POLICY(
+    ALLOW
+    yql/udfs/comdep_analytics/crm_advisor
 )
 
 END()

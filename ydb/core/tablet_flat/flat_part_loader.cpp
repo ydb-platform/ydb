@@ -9,30 +9,89 @@
 namespace NKikimr {
 namespace NTable {
 
-TLoader::TLoader(TVector<TIntrusivePtr<TPageCollection>> pageCollections,
-        TString legacy,
-        TString opaque,
-        TVector<TString> deltas,
-        TEpoch epoch)
-    : PageCollections(std::move(pageCollections))
-    , Legacy(std::move(legacy))
-    , Opaque(std::move(opaque))
-    , Deltas(std::move(deltas))
-    , Epoch(epoch)
+    TLoader::TLoader(TPartComponents components, TVector<TIntrusivePtr<TPageCollection>> prebuiltPageCollections)
+    : TLoader(MakeHolder<TLoaderEnv>(std::move(prebuiltPageCollections)), std::move(components))
+{}
+
+TLoader::TLoader(THolder<IEnv> environment, TPartComponents components)
+    : Components(std::move(components))
+    , Legacy(std::move(Components.Legacy))
+    , Opaque(std::move(Components.Opaque))
+    , Deltas(std::move(Components.Deltas))
+    , Epoch(Components.Epoch)
+    , LoaderEnv(std::move(environment))
 {
-    if (PageCollections.size() < 1) {
-        Y_TABLET_ERROR("Cannot load TPart from " << PageCollections.size() << " page collections");
+    Y_ENSURE(LoaderEnv);
+    if (!LoaderEnv->GetCollectionCount() && Components.PageCollectionComponents.empty()) {
+        Y_TABLET_ERROR("Cannot load TPart from " << LoaderEnv->GetCollectionCount() << " page collections");
     }
-    LoaderEnv = MakeHolder<TLoaderEnv>(PageCollections[0]);
 }
 
-TLoader::~TLoader() { }
-
-void TLoader::StageParseMeta()
+TLoader::~TLoader()
 {
-    auto* metaPacket = dynamic_cast<const NPageCollection::TPageCollection*>(PageCollections.at(0)->PageCollection.Get());
+    LoaderEnv->CancelMetadata();
+}
+
+bool TLoader::BeginMetadata(const TMetadataLoadContext& context)
+{
+    const auto prepareRoot = [this] {
+        return PrepareMetadataRoot();
+    };
+    return LoaderEnv->BeginMetadata(Components.PageCollectionComponents, context, prepareRoot);
+}
+
+EMetadataLoadResult TLoader::SaveMetadata(ui32 slot, TSharedData data)
+{
+    return LoaderEnv->SaveMetadata(Components.PageCollectionComponents, slot, std::move(data));
+}
+
+EMetadataLoadResult TLoader::AcceptMetadata(ui32 slot, const NTabletFlatExecutor::TPageCacheMetadataResult& result,
+    NActors::IEventBase& event, const TMetadataLoadContext& context)
+{
+    const auto prepareRoot = [this] {
+        return PrepareMetadataRoot();
+    };
+    return LoaderEnv->AcceptMetadata(slot, result, event, context, prepareRoot);
+}
+
+bool TLoader::PrepareMetadataRoot()
+{
+    PrepareRoot();
+    ApplyIndexSelection();
+    return HasOuterCollection();
+}
+
+void TLoader::ApplyIndexSelection()
+{
+    const auto slots = GetSlots();
+    for (ui32 slot = 0; slot < LoaderEnv->GetCollectionCount() && slot < slots.SlotsCount(); ++slot) {
+        if (!LoaderEnv->HasCollection(slot)) {
+            continue;
+        }
+        LoaderEnv->SetSkipBTreeIndexV1Shadow(slot, StrippedV1ShadowSlots.Get(slot));
+    }
+}
+
+void TLoader::PrepareRoot(bool preferBTreeIndex)
+{
+    if (Stage != EStage::Root) {
+        return;
+    }
+
+    StrippedV1ShadowSlots.Clear();
+
+    if (LoaderEnv->GetCollectionCount() < Components.PageCollectionComponents.size()) {
+        LoaderEnv->ResizeCollections(Components.PageCollectionComponents.size());
+    }
+
+    // Build slot 0 first — its meta is needed for the full layout parse
+    if (LoaderEnv->GetCollectionCount() > 0 && !LoaderEnv->HasCollection(0)) {
+        LoaderEnv->PrepareCollection(0, Components.PageCollectionComponents[0], false);
+    }
+
+    auto* metaPacket = dynamic_cast<const NPageCollection::TPageCollection*>(LoaderEnv->GetCollection(0).Get());
     if (!metaPacket) {
-        Y_TABLET_ERROR("Unexpected IPageCollection type " << TypeName(*PageCollections.at(0)->PageCollection));
+        Y_TABLET_ERROR("Unexpected IPageCollection type " << TypeName(*LoaderEnv->GetCollection(0)));
     }
 
     auto &meta = metaPacket->Meta;
@@ -63,8 +122,16 @@ void TLoader::StageParseMeta()
         LargeId = layout.HasLarge() ? layout.GetLarge() : LargeId;
         SmallId = layout.HasSmall() ? layout.GetSmall() : SmallId;
         ByKeyId = layout.HasByKey() ? layout.GetByKey() : ByKeyId;
+        ByKeyPrefixMetas.clear();
+        for (const auto& meta : layout.GetByKeyPrefixes()) {
+            ByKeyPrefixMetas.push_back({meta.GetPageId(), meta.GetPrefixColumns()});
+        }
         GarbageStatsId = layout.HasGarbageStats() ? layout.GetGarbageStats() : GarbageStatsId;
         TxIdStatsId = layout.HasTxIdStats() ? layout.GetTxIdStats() : TxIdStatsId;
+
+        PartLayout.SeparateDescriptorCollection = layout.GetSeparateDescriptorCollection();
+        PartLayout.KeyIndexInDescriptor = layout.GetKeyIndexInDescriptor();
+        PartLayout.GroupIndexesInDescriptor = layout.GetGroupIndexesInDescriptor();
 
         FlatGroupIndexes.clear();
         FlatHistoricIndexes.clear();
@@ -78,31 +145,86 @@ void TLoader::StageParseMeta()
             FlatHistoricIndexes.push_back(id);
         }
 
+        auto loadMeta = [](const NProto::TBTreeIndexMeta& proto) -> NPage::TBtreeIndexMeta {
+            ui32 lv1 = proto.HasLevelCount() ? proto.GetLevelCount() : Max<ui32>();
+            ui32 lv2 = proto.HasLevelCountV2() ? proto.GetLevelCountV2() : Max<ui32>();
+            auto v2RootType = (lv2 == 0 ? NPage::EPage::DataPage : NPage::EPage::BTreeIndexV2);
+            auto v1Root = proto.HasRootPageId()
+                ? proto.GetRootPageId()
+                : Max<TPageId>();
+            auto v2Root = proto.HasRootOffset()
+                ? NPage::TBtreeIndexMeta::RootV2Location(proto.GetRootOffset(), proto.GetRootSize(), proto.GetRootCrc32(), v2RootType)
+                : NPage::TPageLocation::Max();
+            Y_ENSURE(v1Root != Max<TPageId>() || v2Root, "TBtreeIndexMeta has neither RootPageId nor RootOffset");
+            Y_ENSURE(v2Root ? lv2 != Max<ui32>() : lv1 != Max<ui32>(), "TBtreeIndexMeta has no valid level count");
+
+            return { v1Root, v2Root, proto.GetRowCount(), proto.GetDataSize(), proto.GetGroupDataSize(),
+                proto.GetErasedRowCount(), lv1, lv2, proto.GetIndexSize() };
+        };
+
         BTreeGroupIndexes.clear();
         BTreeHistoricIndexes.clear();
-        if (layout.HasBTreeIndexesFormatVersion() && layout.GetBTreeIndexesFormatVersion() == NPage::TBtreeIndexNode::FormatVersion) {
+        if (layout.HasBTreeIndexesFormatVersion() &&
+            layout.GetBTreeIndexesFormatVersion() == NPage::TBtreeIndexNode::FormatVersion) {
             for (bool history : {false, true}) {
-                for (const auto &meta : history ? layout.GetBTreeHistoricIndexes() : layout.GetBTreeGroupIndexes()) {
-                    NPage::TBtreeIndexMeta converted{{
-                        meta.GetRootPageId(), 
-                        meta.GetRowCount(), 
-                        meta.GetDataSize(),
-                        meta.GetGroupDataSize(),
-                        meta.GetErasedRowCount()}, 
-                        meta.GetLevelCount(), 
-                        meta.GetIndexSize()};
-                    (history ? BTreeHistoricIndexes : BTreeGroupIndexes).push_back(converted);
+                for (const auto& meta :
+                     history ? layout.GetBTreeHistoricIndexes() : layout.GetBTreeGroupIndexes()) {
+                    (history ? BTreeHistoricIndexes : BTreeGroupIndexes).push_back(loadMeta(meta));
                 }
             }
         }
 
-        if (!AppData()->FeatureFlags.GetEnableLocalDBBtreeIndex() && FlatGroupIndexes) {
-            BTreeGroupIndexes.clear();
-            BTreeHistoricIndexes.clear();
+        PartLayout.LegacyGroupIndexPlacement = PartLayout.SeparateDescriptorCollection
+            && Max(BTreeGroupIndexes.size(), FlatGroupIndexes.size()) > 1
+            && !PartLayout.GroupIndexesInDescriptor
+            && (!Root.HasEvol() || Root.GetEvol().GetTail() < SharedGroupIndexCollectionEvolution);
+
+        // Offline readers of a page collection have no feature flags to consult, and then whatever
+        // index the part holds is kept, the V2 root included.
+        if (HasAppData()) {
+            if (FlatGroupIndexes && !preferBTreeIndex && !AppData()->FeatureFlags.GetEnableLocalDBBtreeIndex()) {
+                BTreeGroupIndexes.clear();
+                BTreeHistoricIndexes.clear();
+            }
+            if (!AppData()->FeatureFlags.GetEnableLocalDBFlatIndex() && BTreeGroupIndexes) {
+                FlatGroupIndexes.clear();
+                FlatHistoricIndexes.clear();
+            }
         }
-        if (!AppData()->FeatureFlags.GetEnableLocalDBFlatIndex() && BTreeGroupIndexes) {
-            FlatGroupIndexes.clear();
-            FlatHistoricIndexes.clear();
+        auto forEachIndexMeta = [&](auto&& fn) {
+            for (bool historic : {false, true}) {
+                auto& metas = historic ? BTreeHistoricIndexes : BTreeGroupIndexes;
+                for (ui32 groupIndex : xrange(metas.size())) {
+                    fn(metas[groupIndex], NPage::TGroupId(groupIndex, historic));
+                }
+            }
+        };
+
+        if (HasAppData()) {
+            if (!AppData()->FeatureFlags.GetEnableLocalDBBtreeIndexV2()) {
+                // V2 read disabled: for dual-root (V2+V1) parts, strip RootV2 to use V1 index
+                forEachIndexMeta([](auto& meta, NPage::TGroupId) {
+                    if (meta.HasRootV2() && meta.HasRootV1()) {
+                        meta.RootV2 = NPage::TPageLocation::Max();
+                        meta.LevelCountV2 = Max<ui32>();
+                    }
+                });
+                // if no RootV1, keep RootV2 even if disable
+            } else {
+                // For dual-root (V2+V1) parts, strip V1 tree and mark the index
+                // page collection so the shared cache skips dead V1 BTreeIndex pages.
+                const auto slots = GetSlots();
+                forEachIndexMeta([&](auto& meta, NPage::TGroupId groupId) {
+                    if (meta.HasRootV2() && meta.HasRootV1()) {
+                        meta.RootV1 = Max<TPageId>();
+                        meta.LevelCountV1 = Max<ui32>();
+                        const ui32 slot = slots.IndexSlot(groupId);
+                        if (slot < slots.SlotsCount()) {
+                            StrippedV1ShadowSlots.Set(slot);
+                        }
+                    }
+                });
+            }
         }
 
     } else { /* legacy page collection w/o layout data, (Evolution < 14) */
@@ -132,56 +254,105 @@ void TLoader::StageParseMeta()
     MaxRowVersion.Step = Root.GetMaxRowVersion().GetStep();
     MaxRowVersion.TxId = Root.GetMaxRowVersion().GetTxId();
 
-    if (!HasBasics() || (Rooted && SchemeId != meta.TotalPages() - 1)
+    Stage = EStage::Meta;
+}
+
+void TLoader::StageParseMeta()
+{
+    const ui32 metaPages = LoaderEnv->GetCollection(0)->MetaPages();
+    bool isOuterSlot = HasOuterCollection();
+
+    for (ui32 i = 1; i < LoaderEnv->GetCollectionCount() - isOuterSlot; i++) {
+        if (LoaderEnv->HasCollection(i)) {
+            continue; // Prebuilt by caller
+        }
+        LoaderEnv->PrepareCollection(i, Components.PageCollectionComponents[i], false);
+    }
+
+    // Construct the outer blob slot if needed
+    if (isOuterSlot && !LoaderEnv->HasCollection(LoaderEnv->GetCollectionCount() - 1)) {
+        LoaderEnv->PrepareCollection(LoaderEnv->GetCollectionCount() - 1, Components.PageCollectionComponents.back(), true);
+    }
+
+    const auto slots = GetSlots();
+
+    if (!HasBasics() || (Rooted && SchemeId != metaPages - 1)
         || (LargeId == Max<TPageId>()) != (GlobsId == Max<TPageId>())
-        || (Max(BTreeGroupIndexes.size(), FlatGroupIndexes.size()) + (SmallId == Max<TPageId>() ? 0 : 1)) != PageCollections.size())
+        || slots.SlotsCount() + isOuterSlot != LoaderEnv->GetCollectionCount())
     {
-        Y_TABLET_ERROR("Part " << PageCollections[0]->PageCollection->Label() << " has"
+        Y_TABLET_ERROR("Part " << LoaderEnv->GetCollection(0)->Label() << " has"
             << " invalid layout : " << (Rooted ? "rooted" : "legacy")
-            << " " << PageCollections.size() << "s " << meta.TotalPages() << "pg"
-            << ", Scheme " << SchemeId 
+            << " " << LoaderEnv->GetCollectionCount() << "s " << metaPages << "pg"
+            << ", Scheme " << SchemeId
             << ", FlatIndex " << (FlatGroupIndexes.size() ? FlatGroupIndexes[0] : Max<TPageId>())
-            << ", BTreeIndex " << (BTreeGroupIndexes.size() ? BTreeGroupIndexes[0].GetPageId() : Max<TPageId>())
+            << ", BTreeIndex " << (BTreeGroupIndexes.size() ? BTreeGroupIndexes[0].RootV1PageId() : Max<TPageId>())
             << ", Blobs " << GlobsId << ", Small " << SmallId
             << ", Large " << LargeId << ", ByKey " << ByKeyId
             << ", Garbage " << GarbageStatsId
-            << ", TxIdStats " << TxIdStatsId);
+            << ", TxIdStats " << TxIdStatsId
+            << ", SeparateDescriptor " << PartLayout.SeparateDescriptorCollection
+            << ", KeyIndexInDescriptor " << PartLayout.KeyIndexInDescriptor
+            << ", GroupIndexesInDescriptor " << PartLayout.GroupIndexesInDescriptor);
     }
+
+    // Shared cache skips dead V1 b-tree pages of the page collections with stripped V1 shadows
+    ApplyIndexSelection();
+
+    LoaderEnv->Initialize(slots);
 }
 
 TLoader::TFetch TLoader::StageCreatePartView(bool preloadIndex)
 {
     Y_ENSURE(!PartView, "PartView already initialized in CreatePartView stage");
-    Y_ENSURE(PageCollections && PageCollections.front());
+    Y_ENSURE(LoaderEnv->GetCollectionCount() && LoaderEnv->HasCollection(0));
 
+    const auto slots = GetSlots();
+
+    // Root, bloom, frames, globs and stats pages
     auto getPage = [&](TPageId pageId) {
-        return pageId == Max<TPageId>() 
-            ? nullptr 
-            : LoaderEnv->TryGetPage(nullptr, pageId, {});
+        const ui32 slot = slots.DescriptorSlot();
+        return pageId == Max<TPageId>()
+            ? nullptr
+            : LoaderEnv->TryGetSlotPage(slot, LoaderEnv->GetCollection(slot)->GetLocation(pageId));
+    };
+    auto getIndexPage = [&](TPageId pageId, NPage::TGroupId groupId) {
+        return pageId == Max<TPageId>()
+            ? nullptr
+            : LoaderEnv->TryGetIndexPage(nullptr, LoaderEnv->GetCollection(slots.IndexSlot(groupId))->GetLocation(pageId), groupId);
+    };
+    auto getMetaPage = [&](const NPage::TBtreeIndexMeta& meta, NPage::TGroupId groupId) {
+        return meta.HasRootV2() ? LoaderEnv->TryGetIndexPage(nullptr, meta.RootV2, groupId)
+                                : getIndexPage(meta.RootV1PageId(), groupId);
     };
 
     if (BTreeGroupIndexes) {
         if (preloadIndex) {
             // Note: preload root nodes only because we don't want to have multiple restarts here
-            for (const auto& meta : BTreeGroupIndexes) {
-                if (meta.LevelCount) getPage(meta.GetPageId());
+            for (ui32 groupIndex : xrange(BTreeGroupIndexes.size())) {
+                const auto& meta = BTreeGroupIndexes[groupIndex];
+                if (meta.LevelCount()) getMetaPage(meta, NPage::TGroupId(groupIndex));
             }
-            for (const auto& meta : BTreeHistoricIndexes) {
-                if (meta.LevelCount) getPage(meta.GetPageId());
+            for (ui32 groupIndex : xrange(BTreeHistoricIndexes.size())) {
+                const auto& meta = BTreeHistoricIndexes[groupIndex];
+                if (meta.LevelCount()) getMetaPage(meta, NPage::TGroupId(groupIndex, true));
             }
         }
     } else if (FlatGroupIndexes) {
-        for (auto indexPageId : FlatGroupIndexes) {
-            getPage(indexPageId);
+        for (ui32 groupIndex : xrange(FlatGroupIndexes.size())) {
+            getIndexPage(FlatGroupIndexes[groupIndex], NPage::TGroupId(groupIndex));
         }
-        for (auto indexPageId : FlatHistoricIndexes) {
-            getPage(indexPageId);
+        for (ui32 groupIndex : xrange(FlatHistoricIndexes.size())) {
+            getIndexPage(FlatHistoricIndexes[groupIndex], NPage::TGroupId(groupIndex, true));
         }
     }
 
     for (auto pageId: { SchemeId, GlobsId, SmallId, LargeId, ByKeyId, GarbageStatsId, TxIdStatsId }) {
-        Y_DEBUG_ABORT_UNLESS(pageId == Max<TPageId>() || NeedIn(PageCollections[0]->GetPageType(pageId)));
+        Y_DEBUG_ABORT_UNLESS(pageId == Max<TPageId>() || NeedIn(EPage(LoaderEnv->GetCollection(slots.DescriptorSlot())->Page(pageId).Type)));
         getPage(pageId);
+    }
+
+    for (const auto& meta : ByKeyPrefixMetas) {
+        getPage(meta.PageId);
     }
 
     if (auto fetch = LoaderEnv->GetFetch()) {
@@ -200,11 +371,11 @@ TLoader::TFetch TLoader::StageCreatePartView(bool preloadIndex)
         Y_TABLET_ERROR("Scheme page is not loaded");
     } else if (ByKeyId != Max<TPageId>() && !byKey) {
         Y_TABLET_ERROR("Filter page must be loaded if it exists");
-    } else if (small && PageCollections.size() != (1 + Max(BTreeGroupIndexes.size(), FlatGroupIndexes.size()))) {
-        Y_TABLET_ERROR("TPart has small blobs, " << PageCollections.size() << " page collections");
+    } else if (small && LoaderEnv->GetCollectionCount() != slots.OuterSlot() + 1) {
+        Y_TABLET_ERROR("TPart has small blobs, " << LoaderEnv->GetCollectionCount() << " page collections");
     }
 
-    const auto extra = BlobsLabelFor(PageCollections[0]->PageCollection->Label());
+    const auto extra = BlobsLabelFor(LoaderEnv->GetCollection(slots.DescriptorSlot())->Label());
 
     auto *stat = Root.HasStat() ? &Root.GetStat() : nullptr;
 
@@ -222,22 +393,44 @@ TLoader::TFetch TLoader::StageCreatePartView(bool preloadIndex)
         }
         // Note: although we also have flat index, it shouldn't be loaded; so let's not count it here
     } else {
-        for (auto indexPage : FlatGroupIndexes) {
-            indexesRawSize += PageCollections[0]->GetPageSize(indexPage);
+        for (ui32 groupIndex : xrange(FlatGroupIndexes.size())) {
+            indexesRawSize += LoaderEnv->GetCollection(slots.IndexSlot(NPage::TGroupId(groupIndex)))->Page(FlatGroupIndexes[groupIndex]).Size;
         }
-        for (auto indexPage : FlatHistoricIndexes) {
-            indexesRawSize += PageCollections[0]->GetPageSize(indexPage);
+        for (ui32 groupIndex : xrange(FlatHistoricIndexes.size())) {
+            indexesRawSize += LoaderEnv->GetCollection(slots.IndexSlot(NPage::TGroupId(groupIndex, true)))->Page(FlatHistoricIndexes[groupIndex]).Size;
         }
     }
 
-    auto *partStore = new TPartStore(
-        PageCollections.front()->PageCollection->Label(),
+    auto partScheme = TPartScheme::Parse(*scheme, Rooted);
+
+    TVector<std::pair<ui32, TIntrusiveConstPtr<NPage::TBloom>>> byKeyPrefixes;
+    for (const auto& meta : ByKeyPrefixMetas) {
+        if (meta.PageId != Max<TPageId>()) {
+            if (auto* page = getPage(meta.PageId)) {
+                byKeyPrefixes.emplace_back(meta.PrefixColumns, new NPage::TBloom(*page));
+            }
+        }
+    }
+    // Convert legacy full-key bloom to a prefix entry.
+    // Skip if the same page is already referenced in ByKeyPrefixMetas (written by new code for compatibility).
+    if (byKey) {
+        bool alreadyPresent = std::any_of(ByKeyPrefixMetas.begin(), ByKeyPrefixMetas.end(),
+            [&](const auto& meta) { return meta.PageId == ByKeyId; });
+        if (!alreadyPresent) {
+            ui32 keyCount = partScheme->Groups[0].KeyTypes.size();
+            // Appending at the end maintains sorted order because keyCount (full key)
+            // is always >= any prefix length in ByKeyPrefixMetas.
+            byKeyPrefixes.emplace_back(keyCount, new NPage::TBloom(*byKey));
+        }
+    }
+
+    auto *partStore = LoaderEnv->CreatePart(
         {
             epoch,
-            TPartScheme::Parse(*scheme, Rooted),
+            std::move(partScheme),
             { FlatGroupIndexes, FlatHistoricIndexes, BTreeGroupIndexes, BTreeHistoricIndexes },
             blobs ? new NPage::TExtBlobs(*blobs, extra) : nullptr,
-            byKey ? new NPage::TBloom(*byKey) : nullptr,
+            std::move(byKeyPrefixes),
             large ? new NPage::TFrames(*large) : nullptr,
             small ? new NPage::TFrames(*small) : nullptr,
             indexesRawSize,
@@ -245,6 +438,7 @@ TLoader::TFetch TLoader::StageCreatePartView(bool preloadIndex)
             MaxRowVersion,
             garbageStats ? new NPage::TGarbageStats(*garbageStats) : nullptr,
             txIdStats ? new NPage::TTxIdStatsPage(*txIdStats) : nullptr,
+            PartLayout,
         },
         {
             (stat && stat->HasBytes()) ? stat->GetBytes() :
@@ -257,14 +451,6 @@ TLoader::TFetch TLoader::StageCreatePartView(bool preloadIndex)
             (stat && stat->HasHiddenDrops()) ? stat->GetHiddenDrops() : 0,
         }
     );
-
-    partStore->PageCollections = std::move(PageCollections);
-
-    if (partStore->Blobs) {
-        Y_ENSURE(partStore->Large, "Cannot use blobs without frames");
-
-        partStore->Pseudo = new TPageCollection(partStore->Blobs);
-    }
 
     auto overlay = TOverlay::Decode(Legacy, Opaque);
 
@@ -284,7 +470,11 @@ TLoader::TFetch TLoader::StageSliceBounds()
         return {};
     }
 
-    LoaderEnv->EnsureNoNeedPages();
+    // A keys-loader pass may request pages from several slots, but each fetch serves only one.
+    // Drain the remaining requests before running the keys loader again.
+    if (auto fetch = LoaderEnv->GetFetch()) {
+        return fetch;
+    }
 
     TKeysLoader loader(PartView.Part.Get(), LoaderEnv.Get());
 
@@ -320,27 +510,161 @@ TLoader::TFetch TLoader::StagePreloadData()
 {
     auto partStore = PartView.As<TPartStore>();
 
-    // Note: preload works only for main group pages    
-    auto total = partStore->PageCollections[0]->PageCollection->Total();
+    // V2 preload: one index format per part, so walk the current and historic B-trees for room 0 pages.
+    if (partStore->IndexPages.HasBTree() && !BTreeGroupIndexes.empty() && BTreeGroupIndexes[0].HasRootV2())
+    {
+        if (PreloadBTreeWalkers.empty()) {
+            auto addWalkers = [&](const auto& indexes, bool historic) {
+                for (ui32 groupIndex : xrange(indexes.size())) {
+                    if (indexes[groupIndex].HasRootV2()) {
+                        auto& item = PreloadBTreeWalkers.emplace_back();
+                        item.Walker = MakeHolder<TBTreePartWalker>();
+                        item.Walker->Start(indexes[groupIndex]);
+                        item.GroupId = NPage::TGroupId(groupIndex, historic);
+                        item.SkipDataPages = groupIndex != 0;
+                    }
+                }
+            };
 
-    TVector<TPageId> toLoad(::Reserve(total));
-    for (TPageId pageId : xrange(total)) {
-        LoaderEnv->TryGetPage(PartView.Part.Get(), pageId, {});
+            addWalkers(BTreeGroupIndexes, false);
+            addWalkers(BTreeHistoricIndexes, true);
+        }
+
+        bool anyMissed = false;
+        for (auto& item : PreloadBTreeWalkers) {
+            if (!item.Walker) {
+                continue;
+            }
+
+            if (item.Walker->Step(
+                    PartView.Part.Get(), LoaderEnv.Get(), item.GroupId, item.SkipDataPages))
+            {
+                item.Walker.Reset();
+            } else {
+                anyMissed = true;
+            }
+        }
+
+        if (anyMissed) {
+            return LoaderEnv->GetFetch();
+        }
+
+        // All groups walked.
+        PreloadBTreeWalkers.clear();
+        return {};
+    }
+
+    // V1 path: all pages of the page collections with data and index pages of the main group
+    TSet<ui32> slots{ partStore->DataSlot({}), partStore->IndexSlot({}) };
+    for (ui32 slot : slots) {
+        auto pageCollection = partStore->GetPageCollectionRef(slot);
+        auto total = pageCollection->MetaPages();
+
+        for (TPageId pageId : xrange(total)) {
+            if (NPageCollection::IsDeadPage(*pageCollection, pageId)) {
+                continue;
+            }
+            LoaderEnv->TryGetSlotPage(slot, pageCollection->GetLocation(pageId));
+        }
     }
 
     return LoaderEnv->GetFetch();
 }
 
-void TLoader::Save(TVector<NSharedCache::TEvResult::TLoaded>&& pages)
+void TLoader::Save(NActors::IEventBase& event)
 {
     if (Stage == EStage::PartView || Stage == EStage::Slice || Stage == EStage::PreloadData) {
-        for (auto& page : pages) {
-            LoaderEnv->Save(std::move(page));
-        }
+        LoaderEnv->Save(event);
     } else {
         Y_TABLET_ERROR("Unexpected pages save on stage " << int(Stage));
     }
 }
 
+bool TLoader::TLoaderEnv::BeginMetadata(
+    TArrayRef<TPageCollectionComponents> components, const TMetadataLoadContext& context, TFunctionRef<bool()>)
+{
+    if (MetadataState != EMetadataState::Idle) {
+        return false;
+    }
+    MetadataState = EMetadataState::Loading;
+    if (GetCollectionCount() < components.size()) {
+        ResizeCollections(components.size());
+    }
+    for (ui32 slot = 0; slot < components.size(); ++slot) {
+        MetadataRemaining += !HasCollection(slot) && !components[slot].RawMeta;
+    }
+    for (ui32 slot = 0; slot < components.size(); ++slot) {
+        if (!HasCollection(slot) && !components[slot].RawMeta) {
+            context.LoadRaw(slot, components[slot].LargeGlobId);
+        }
+    }
+    return true;
 }
+
+EMetadataLoadResult TLoader::TLoaderEnv::SaveMetadata(
+    TArrayRef<TPageCollectionComponents> components, ui32 slot, TSharedData data)
+{
+    if (MetadataState != EMetadataState::Loading || MetadataRemaining == 0) {
+        return EMetadataLoadResult::Ignored;
+    }
+    Y_ENSURE(slot < components.size(), "Metadata slot is out of range");
+    if (HasCollection(slot) || components[slot].RawMeta) {
+        return EMetadataLoadResult::Ignored;
+    }
+    if (!data) {
+        return EMetadataLoadResult::Error;
+    }
+    components[slot].RawMeta = std::move(data);
+    --MetadataRemaining;
+    return MetadataRemaining ? EMetadataLoadResult::Pending : EMetadataLoadResult::Ready;
 }
+
+void TLoader::TLoaderEnv::PrepareCollection(ui32 slot, TPageCollectionComponents& components, bool outer)
+{
+    if (outer) {
+        Y_ENSURE(components.RawMeta, "Outer blob slot has no raw meta data");
+    } else {
+        Y_ENSURE(components.RawMeta, "Slot " << slot << " has no raw meta data");
+    }
+    auto collection = MakeIntrusive<TPageCollection>(components.MakePageCollection(outer));
+    for (auto& page : components.StickyPages) {
+        collection->AddStickyPage(
+            page.Location.Offset, page.Location.Size, NSharedCache::TSharedPageRef::MakePrivate(std::move(page.Data)));
+    }
+    for (auto& page : components.RegularPages) {
+        collection->AddPage(
+            page.Location.Offset, page.Location.Size, NSharedCache::TSharedPageRef::MakePrivate(std::move(page.Data)));
+    }
+    PageCollections[slot] = std::move(collection);
+}
+
+void TLoader::TLoaderEnv::Initialize(TPartSlots slots)
+{
+    Slots = slots;
+    Y_ENSURE(PageCollections.size() >= Slots.SlotsCount());
+    RetainedCollections = PageCollections;
+    SavedPages.resize(Slots.SlotsCount());
+    NeedPages.resize(Slots.SlotsCount());
+}
+
+TPartStore* TLoader::TLoaderEnv::CreatePart(TPart::TParams params, TPart::TStat stat)
+{
+    auto* partStore = new TPrivatePartStore(Collections().front()->PageCollection->Label(), std::move(params), stat);
+    partStore->PageCollections = std::move(PageCollections);
+    if (partStore->Blobs) {
+        Y_ENSURE(partStore->Large, "Cannot use blobs without frames");
+        partStore->Pseudo = new TPageCollection(partStore->Blobs);
+    }
+    return partStore;
+}
+
+void TLoader::TLoaderEnv::Save(NActors::IEventBase& event)
+{
+    auto& result = *CheckedCast<NSharedCache::TEvResult*>(&event);
+    for (auto& page : result.Pages) {
+        Save(std::move(page));
+    }
+}
+
+} // namespace NTable
+} // namespace NKikimr

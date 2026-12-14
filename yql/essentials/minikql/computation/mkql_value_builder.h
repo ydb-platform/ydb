@@ -11,8 +11,7 @@
 #include <yql/essentials/minikql/mkql_node.h>
 #include <yql/essentials/minikql/mkql_terminator.h>
 
-namespace NKikimr {
-namespace NMiniKQL {
+namespace NKikimr::NMiniKQL {
 
 ///////////////////////////////////////////////////////////////////////////////
 // TDefaultValueBuilder
@@ -101,6 +100,11 @@ public:
 
     NUdf::IListValueBuilder::TPtr NewListBuilder() const final;
 
+#if UDF_ABI_COMPATIBILITY_VERSION_CURRENT >= UDF_ABI_COMPATIBILITY_VERSION(2, 48)
+    NUdf::TUnboxedValue ValueToString(NUdf::EDataSlot type, NUdf::TUnboxedValuePod value) const final;
+    NUdf::TUnboxedValue ValueFromString(NUdf::EDataSlot type, NUdf::TStringRef value) const final;
+#endif
+
 private:
     const THolderFactory& HolderFactory_;
     NUdf::EValidatePolicy Policy_;
@@ -110,5 +114,4 @@ private:
     mutable bool Rethrow_ = false;
 };
 
-} // namespace NMiniKQL
-} // namespace NKikimr
+} // namespace NKikimr::NMiniKQL

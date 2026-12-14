@@ -1,19 +1,18 @@
 #pragma once
 
 #include "events.h"
-#include "partition_writer.h"
+#include "helpers.h"
 #include "persqueue_utils.h"
 #include "write_request_info.h"
-#include "partition_writer_cache_actor.h"
-
-#include <ydb/library/actors/core/actor_bootstrapped.h>
 
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/client/server/msgbus_server_pq_metacache.h>
 #include <ydb/core/grpc_services/grpc_request_proxy.h>
 #include <ydb/core/jaeger_tracing/request_discriminator.h>
-#include <ydb/core/kqp/common/kqp.h>
+#include <ydb/core/persqueue/common/actor.h>
+#include <ydb/core/persqueue/public/cluster_tracker/cluster_tracker.h>
 #include <ydb/core/persqueue/events/global.h>
+#include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/public/pq_rl_helpers.h>
 #include <ydb/core/persqueue/writer/partition_chooser.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
@@ -21,7 +20,7 @@
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/public/sdk/cpp/src/client/persqueue_public/include/aliases.h>
 #include <ydb/services/metadata/service.h>
-
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 
 namespace NKikimr::NGRpcProxy::V1 {
 
@@ -29,29 +28,29 @@ inline TActorId GetPQWriteServiceActorID() {
     return TActorId(0, "PQWriteSvc");
 }
 
-template<bool UseMigrationProtocol>
+template <EProtocol Protocol>
 class TWriteSessionActor
-    : public NActors::TActorBootstrapped<TWriteSessionActor<UseMigrationProtocol>>
+    : public NPQ::TBaseActor<TWriteSessionActor<Protocol>>
     , private NPQ::TRlHelpers
-    , public NActors::IActorExceptionHandler
 {
-    using TSelf = TWriteSessionActor<UseMigrationProtocol>;
-    using TClientMessage = std::conditional_t<UseMigrationProtocol, PersQueue::V1::StreamingWriteClientMessage,
+    using TBase = NPQ::TBaseActor<TWriteSessionActor<Protocol>>;
+    using TSelf = TWriteSessionActor<Protocol>;
+    using TClientMessage = std::conditional_t<Protocol == EProtocol::PQv1, PersQueue::V1::StreamingWriteClientMessage,
                                               Topic::StreamWriteMessage::FromClient>;
-    using TServerMessage = std::conditional_t<UseMigrationProtocol, PersQueue::V1::StreamingWriteServerMessage,
+    using TServerMessage = std::conditional_t<Protocol == EProtocol::PQv1, PersQueue::V1::StreamingWriteServerMessage,
                                               Topic::StreamWriteMessage::FromServer>;
 
     using TInitRequest =
-        std::conditional_t<UseMigrationProtocol, PersQueue::V1::StreamingWriteClientMessage::InitRequest,
+        std::conditional_t<Protocol == EProtocol::PQv1, PersQueue::V1::StreamingWriteClientMessage::InitRequest,
                            Topic::StreamWriteMessage::InitRequest>;
 
     using TEvWriteInit =
-        std::conditional_t<UseMigrationProtocol, TEvPQProxy::TEvWriteInit, TEvPQProxy::TEvTopicWriteInit>;
-    using TEvWrite = std::conditional_t<UseMigrationProtocol, TEvPQProxy::TEvWrite, TEvPQProxy::TEvTopicWrite>;
+        std::conditional_t<Protocol == EProtocol::PQv1, TEvPQProxy::TEvWriteInit, TEvPQProxy::TEvTopicWriteInit>;
+    using TEvWrite = std::conditional_t<Protocol == EProtocol::PQv1, TEvPQProxy::TEvWrite, TEvPQProxy::TEvTopicWrite>;
     using TEvUpdateToken =
-        std::conditional_t<UseMigrationProtocol, TEvPQProxy::TEvUpdateToken, TEvPQProxy::TEvTopicUpdateToken>;
+        std::conditional_t<Protocol == EProtocol::PQv1, TEvPQProxy::TEvUpdateToken, TEvPQProxy::TEvTopicUpdateToken>;
     using TEvStreamWriteRequest =
-        std::conditional_t<UseMigrationProtocol, NKikimr::NGRpcService::TEvStreamPQWriteRequest,
+        std::conditional_t<Protocol == EProtocol::PQv1, NKikimr::NGRpcService::TEvStreamPQWriteRequest,
                            NKikimr::NGRpcService::TEvStreamTopicWriteRequest>;
 
     using IContext = NGRpcServer::IGRpcStreamingContext<TClientMessage, TServerMessage>;
@@ -64,9 +63,9 @@ class TWriteSessionActor
     // Codec ID size in bytes
     static constexpr ui32 CODEC_ID_SIZE = 1;
 
-    TString UserAgent = UseMigrationProtocol ? "pqv1 server" : "topic server";
+    TString UserAgent = Protocol == EProtocol::PQv1 ? "pqv1 server" : "topic server";
     TString SdkBuildInfo;
-    static constexpr auto ProtoName = UseMigrationProtocol ? "v1" : "topic";
+    static constexpr auto ProtoName = Protocol == EProtocol::PQv1 ? "v1" : "topic";
 
 public:
     TWriteSessionActor(TEvStreamWriteRequest* request, const ui64 cookie,
@@ -84,6 +83,12 @@ public:
         return NKikimrServices::TActivity::FRONT_PQ_WRITE;
     }
 
+    NPQ::TStructuredMessage LogPrefix() const override {
+        return YDB_LOG_CREATE_MESSAGE(
+            {"cookie", Cookie},
+            {"sessionId", OwnerCookie});
+    }
+
 private:
     STFUNC(StateFunc) {
         switch (ev->GetTypeRewrite()) {
@@ -95,12 +100,14 @@ private:
             HFunc(NGRpcService::TGRpcRequestProxy::TEvRefreshTokenResponse, Handle);
 
             HFunc(TEvPQProxy::TEvDieCommand, HandlePoison)
+            HFunc(TEvPQProxy::TEvDieIfAccountDisabled, Handle)
             HFunc(TEvWriteInit,  Handle)
             HFunc(TEvWrite, Handle)
             HFunc(TEvUpdateToken, Handle)
             HFunc(TEvPQProxy::TEvDone, Handle)
 
             HFunc(TEvDescribeTopicsResponse, Handle)
+            HFunc(NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersListResponse, Handle)
 
             HFunc(NPQ::TEvPartitionWriter::TEvInitResult, Handle);
             HFunc(NPQ::TEvPartitionWriter::TEvWriteAccepted, Handle);
@@ -112,6 +119,8 @@ private:
 
             HFunc(NPQ::TEvPartitionChooser::TEvChooseResult, Handle);
             HFunc(NPQ::TEvPartitionChooser::TEvChooseError, Handle);
+            HFunc(TEvWriteSessionsQuoter::TEvQuotaAcquired, Handle);
+            HFunc(TEvWriteSessionsQuoter::TEvQuotaDeclined, Handle);
 
         default:
             break;
@@ -139,8 +148,6 @@ private:
 
     void ProceedPartition(const ui32 partition, const NActors::TActorContext& ctx);
 
-    //void InitCheckACL(const TActorContext& ctx);
-
     void Handle(NPQ::TEvPartitionWriter::TEvInitResult::TPtr& ev, const TActorContext& ctx);
     void MakeAndSendInitResponse(const TMaybe<ui64>& maxSeqNo, const TActorContext& ctx);
 
@@ -152,13 +159,17 @@ private:
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev, const NActors::TActorContext& ctx);
 
     void DiscoverPartition(const NActors::TActorContext& ctx);
+    void CheckAccountWriteAccess(const NActors::TActorContext& ctx);
+    void Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersListResponse::TPtr& ev, const NActors::TActorContext& ctx);
     void Handle(NPQ::TEvPartitionChooser::TEvChooseResult::TPtr& ev, const NActors::TActorContext& ctx);
     void Handle(NPQ::TEvPartitionChooser::TEvChooseError::TPtr& ev, const NActors::TActorContext& ctx);
 
     void HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const NActors::TActorContext& ctx);
+    void Handle(TEvPQProxy::TEvDieIfAccountDisabled::TPtr& ev, const NActors::TActorContext& ctx);
     void Handle(TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx);
 
-    void CloseSession(const TString& errorReason, const PersQueue::ErrorCode::ErrorCode errorCode, const NActors::TActorContext& ctx);
+    void CloseSession(const TString& errorReason, const PersQueue::ErrorCode::ErrorCode errorCode, const NActors::TActorContext& ctx,
+                      std::optional<Ydb::StatusIds::StatusCode> statusOverride = std::nullopt);
 
     void CheckFinish(const NActors::TActorContext& ctx);
 
@@ -171,8 +182,12 @@ private:
 
     void CloseSpans(const TString& errorReason, const PersQueue::ErrorCode::ErrorCode errorCode);
 
+    void Handle(TEvWriteSessionsQuoter::TEvQuotaAcquired::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvWriteSessionsQuoter::TEvQuotaDeclined::TPtr& ev, const TActorContext& ctx);
+
 private:
-    void CreatePartitionWriterCache(const TActorContext& ctx);
+    void CreatePartitionChooser(const TActorContext& ctx);
+    bool CreatePartitionWriterCache(const TActorContext& ctx);
     void DestroyPartitionWriterCache(const TActorContext& ctx);
     NWilson::TSpan GenerateSpan(NJaegerTracing::ERequestType subrequestType, const TStringBuf name) const;
     NWilson::TSpan GenerateInitSpan() const {
@@ -194,6 +209,7 @@ private:
         ES_CREATED = 1,
         ES_WAIT_SCHEME = 2,
         ES_WAIT_PARTITION = 3,
+        ES_WAIT_WRITE_SESSION_QUOTA = 4,
         ES_WAIT_WRITER_INIT = 7,
         ES_INITED = 8,
         ES_DYING = 9
@@ -212,9 +228,9 @@ private:
     ui64 PartitionTabletId;
     ui32 PreferedPartition;
     std::optional<ui32> ExpectedGeneration;
+    TDuration WriteSessionQuotaWaitTime = TDuration::Zero();
     std::optional<ui64> InitialSeqNo;
 
-    bool PartitionFound = false;
     // 'SourceId' is called 'MessageGroupId' since gRPC data plane API v1
     TString SourceId; // TODO: Replace with 'MessageGroupId' everywhere
     bool UseDeduplication = true;
@@ -269,7 +285,7 @@ private:
     TInstant LastACLCheckTimestamp;
     TInstant LogSessionDeadline;
 
-    NKikimrSchemeOp::TPersQueueGroupDescription Config;
+    TIntrusiveConstPtr<NSchemeCache::TSchemeCacheNavigate::TPQGroupInfo> PQGroupInfo;
     // PQ tablet configuration that we get at the time of session initialization
     NKikimrPQ::TPQTabletConfig InitialPQTabletConfig;
     std::shared_ptr<NPQ::IPartitionChooser> Chooser;
@@ -280,6 +296,8 @@ private:
     TString ClientDC;
 
     TInstant LastSourceIdUpdate;
+
+    THashMap<ui64, TString> DeferredPublicationExtByInt;
 
     TVector<NPersQueue::TPQLabelsInfo> Aggr;
     NKikimr::NPQ::TMultiCounter SLITotal;

@@ -8,11 +8,13 @@
 #include <ydb/public/api/protos/ydb_cms.pb.h>
 #include <ydb/public/api/protos/ydb_rate_limiter.pb.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
+#include <ydb/public/lib/ydb_cli/common/normalize_path.h>
 #include <ydb/public/lib/ydb_cli/common/recursive_list.h>
 #include <ydb/public/lib/ydb_cli/common/recursive_remove.h>
 #include <ydb/public/lib/ydb_cli/common/retry_func.h>
 #include <ydb/public/lib/ydb_cli/common/sys.h>
 #include <ydb/public/lib/ydb_cli/dump/files/files.h>
+#include <ydb/public/lib/ydb_cli/dump/util/compatibility/compatibility.h>
 #include <ydb/public/lib/ydb_cli/dump/util/external_data_source_utils.h>
 #include <ydb/public/lib/ydb_cli/dump/util/external_table_utils.h>
 #include <ydb/public/lib/ydb_cli/dump/util/log.h>
@@ -38,6 +40,7 @@
 #include <util/string/split.h>
 #include <util/system/hp_timer.h>
 #include <util/system/info.h>
+#include <util/thread/pool.h>
 
 #include <google/protobuf/text_format.h>
 
@@ -221,6 +224,16 @@ TStatus CreateTopic(TTopicClient& client, const TString& dbPath, const Ydb::Topi
         return client.CreateTopic(dbPath, settings).ExtractValueSync();
     });
     return result;
+}
+
+std::vector<TConsumer> ExtractConsumers(Ydb::Topic::CreateTopicRequest& request) {
+    std::vector<TConsumer> consumers;
+    consumers.reserve(request.consumers_size());
+    for (const auto& consumer : request.consumers()) {
+        consumers.emplace_back(consumer);
+    }
+    request.clear_consumers();
+    return consumers;
 }
 
 TStatus CreateCoordinationNode(
@@ -422,6 +435,7 @@ TRestoreClient::TRestoreClient(const TDriver& driver, const std::shared_ptr<TLog
     , TableClient(driver)
     , TopicClient(driver)
     , CoordinationNodeClient(driver)
+    , Remover(NInternal::CreateDefaultRemover(driver, {}))
     , RateLimiterClient(driver)
     , QueryClient(driver)
     , CmsClient(driver)
@@ -435,8 +449,32 @@ TRestoreClient::TRestoreClient(const TDriver& driver, const std::shared_ptr<TLog
 TRestoreResult TRestoreClient::Restore(const TString& fsPath, const TString& dbPath, const TRestoreSettings& settings) {
     LOG_I("Restore " << fsPath.Quote() << " to " << dbPath.Quote());
 
-    // Find first existing path on the way from the dbPath to the root of the cluster.
-    TPathSplitUnix dbPathSplit(dbPath);
+    if (dbPath.empty()) {
+        return Result<TRestoreResult>(dbPath, EStatus::BAD_REQUEST, "Restore destination must not be empty");
+    }
+
+    if (HasParentPathComponent(dbPath)) {
+        return Result<TRestoreResult>(dbPath, EStatus::BAD_REQUEST, "Restore destination must not contain '..' path components");
+    }
+
+    // Restore queries and directory listings must use the same absolute paths.
+    TString dbRestorePath = dbPath;
+    if (!dbRestorePath.StartsWith('/')) {
+        TString databasePath(DriverConfig.GetDatabase());
+        if (!databasePath.StartsWith('/')) {
+            if (auto result = FindClusterRootPath(); !result.IsSuccess()) {
+                return result;
+            }
+            databasePath = Join('/', ClusterRootPath, databasePath);
+        }
+        dbRestorePath = Join('/', databasePath, dbRestorePath);
+    }
+
+    const TString normalizedPath = NormalizePath(dbRestorePath);
+    dbRestorePath = normalizedPath.empty() && dbRestorePath.StartsWith('/') ? "/" : normalizedPath;
+
+    // Find first existing path on the way from the dbRestorePath to the root of the cluster.
+    TPathSplitUnix dbPathSplit(dbRestorePath);
 
     while (true) {
         auto result = DescribePath(SchemeClient, dbPathSplit.Reconstruct());
@@ -461,7 +499,7 @@ TRestoreResult TRestoreClient::Restore(const TString& fsPath, const TString& dbP
     const TString dbBasePath = dbPathSplit.Reconstruct();
     LOG_D("Resolved db base path: " << dbBasePath.Quote());
 
-    auto oldDirectoryList = RecursiveList(SchemeClient, dbBasePath, TRecursiveListSettings().SkipSys(false));
+    auto oldDirectoryList = RecursiveList(SchemeClient, dbBasePath, TRecursiveListSettings().SkipMode(ERecursiveListSkipMode::None));
     if (const auto& status = oldDirectoryList.Status; !status.IsSuccess()) {
         LOG_E("Error listing db base path: " << dbBasePath.Quote() << ": " << status.GetIssues().ToOneLineString());
         return Result<TRestoreResult>(dbBasePath, EStatus::SCHEME_ERROR, "Can not list existing directory");
@@ -471,14 +509,19 @@ TRestoreResult TRestoreClient::Restore(const TString& fsPath, const TString& dbP
         ExistingEntries.emplace(TString{entry.Name}, entry.Type);
     }
 
+    PendingConsumersRestores.clear();
+
     // restore
     auto restoreResult = Result<TRestoreResult>();
     if (settings.Replace_) {
-        restoreResult = DropAndRestore(fsPath, dbPath, settings);
+        restoreResult = DropAndRestore(fsPath, dbRestorePath, settings);
     } else {
-        restoreResult = RestoreFolder(fsPath, dbPath, settings);
+        restoreResult = RestoreFolder(fsPath, dbRestorePath, settings);
     }
     if (auto result = DelayedRestoreManager.RestoreDelayed(); !result.IsSuccess()) {
+        restoreResult = result;
+    }
+    if (auto result = RestorePendingConsumers(); !result.IsSuccess()) {
         restoreResult = result;
     }
 
@@ -495,7 +538,7 @@ TRestoreResult TRestoreClient::Restore(const TString& fsPath, const TString& dbP
 
     LOG_I("Cleanup");
 
-    auto newListing = RecursiveList(SchemeClient, dbBasePath, TRecursiveListSettings().SkipSys(false));
+    auto newListing = RecursiveList(SchemeClient, dbBasePath, TRecursiveListSettings().SkipMode(ERecursiveListSkipMode::None));
     if (!newListing.Status.IsSuccess()) {
         return restoreResult;
     }
@@ -511,13 +554,9 @@ TRestoreResult TRestoreClient::Restore(const TString& fsPath, const TString& dbP
     // RecursiveList outputs elements in pre-order: root, root's children, ...
     // We reverse it to delete scheme objects before directories.
     auto cleanupResult = RemovePathsRecursive(
-        SchemeClient,
-        TableClient,
-        TopicClient,
-        QueryClient,
-        CoordinationNodeClient,
         newListing.Entries.rbegin(),
-        newListing.Entries.rend()
+        newListing.Entries.rend(),
+        Remover
     );
     if (!cleanupResult.IsSuccess()) {
         LOG_E("Error on cleanup, issues: " << cleanupResult.GetIssues().ToOneLineString());
@@ -606,7 +645,7 @@ TRestoreResult TRestoreClient::WaitForAvailableNodes(const TString& database, TD
     TDuration retrySleep = TDuration::MilliSeconds(1000);
     while (true) {
         auto result = client.ListEndpoints().GetValueSync();
-        if (result.GetStatus() == EStatus::UNAVAILABLE) {
+        if (result.GetStatus() == EStatus::UNAVAILABLE || (result.IsSuccess() && result.GetEndpointsInfo().empty())) {
             auto timeSpent = TDuration::Seconds(timer.Passed());
             if (timeSpent > waitDuration) {
                 auto error = TStringBuilder()
@@ -755,6 +794,8 @@ TRestoreResult TRestoreClient::RestoreDatabaseImpl(const TString& fsPath, const 
         return *error;
     }
 
+    PendingConsumersRestores.clear();
+
     auto dbDesc = ReadDatabaseDescription(fsPath, Log.get());
 
     TString dbPath;
@@ -766,6 +807,13 @@ TRestoreResult TRestoreClient::RestoreDatabaseImpl(const TString& fsPath, const 
         if (auto result = ReplaceClusterRoot(dbPath); !result.IsSuccess()) {
             return result;
         }
+    }
+
+    if (!dbPath.empty() && !dbPath.StartsWith('/')) {
+        if (auto result = FindClusterRootPath(); !result.IsSuccess()) {
+            return result;
+        }
+        dbPath = NormalizePath(Join('/', ClusterRootPath, dbPath));
     }
 
     LOG_I("Restore database from " << fsPath.Quote() << " to " << dbPath.Quote());
@@ -807,9 +855,15 @@ TRestoreResult TRestoreClient::RestoreDatabaseImpl(const TString& fsPath, const 
     }
 
     if (settings.WithContent_) {
-        ExistingEntries.emplace(dbPath, ESchemeEntryType::SubDomain);
-        auto restoreResult = RestoreFolder(fsPath, dbPath, {});
-        if (auto result = DelayedRestoreManager.RestoreDelayed(); !result.IsSuccess()) {
+        TRestoreClient dbRestoreClient(dbDriver, Log);
+        dbRestoreClient.ExistingEntries.emplace(dbPath, ESchemeEntryType::SubDomain);
+        TRestoreSettings restoreSettings;
+        restoreSettings.ReplaceSysACL(true);
+        auto restoreResult = dbRestoreClient.RestoreFolder(fsPath, dbPath, restoreSettings);
+        if (auto result = dbRestoreClient.DelayedRestoreManager.RestoreDelayed(); !result.IsSuccess()) {
+            restoreResult = result;
+        }
+        if (auto result = dbRestoreClient.RestorePendingConsumers(); !result.IsSuccess()) {
             restoreResult = result;
         }
         return restoreResult;
@@ -1095,11 +1149,10 @@ TRestoreResult TRestoreClient::Drop(ESchemeEntryType type, const TString& path, 
         return Result<TRestoreResult>();
     }
 
-    auto remover = NInternal::CreateDefaultRemover(SchemeClient, TableClient, TopicClient, QueryClient, CoordinationNodeClient, {});
     TSchemeEntry entry;
     entry.Type = type;
     entry.Name = path;
-    TStatus result = remover(entry);
+    TStatus result = Remover(entry);
 
     if (result.IsSuccess()) {
         LOG_D("Dropped " << path.Quote());
@@ -1446,10 +1499,12 @@ TRestoreResult TRestoreClient::RestoreTopic(
         return CheckExistenceAndType(dbPath, ESchemeEntryType::Topic);
     }
 
-    const auto request = ReadTopicCreationRequest(fsPath, Log.get());
+    auto request = ReadTopicCreationRequest(fsPath, Log.get());
+    auto consumers = ExtractConsumers(request);
     auto result = CreateTopic(TopicClient, dbPath, request);
     if (result.IsSuccess()) {
         LOG_D("Created " << dbPath.Quote());
+        ScheduleConsumersRestore(dbPath, std::move(consumers));
         return RestorePermissions(fsPath, dbPath, settings, ExistingEntries.contains(dbPath), false);
     }
 
@@ -1920,6 +1975,24 @@ TRestoreResult TRestoreClient::CheckSchema(const TString& dbPath, const TTableDe
     return Result<TRestoreResult>();
 }
 
+namespace {
+
+// ImportData is not supported for column-oriented tables; BulkUpsert is the efficient fallback.
+TRestoreSettings RestoreSettingsForTable(const TRestoreSettings& settings, const TTableDescription& desc) {
+    if (settings.Mode_ != TRestoreSettings::EMode::ImportData || desc.GetStoreType() != EStoreType::Column) {
+        return settings;
+    }
+
+    auto adjusted = settings;
+    adjusted.Mode(TRestoreSettings::EMode::BulkUpsert);
+    if (!adjusted.MaxInFlight_) {
+        adjusted.MaxInFlight(NSystemInfo::CachedNumberOfCpus());
+    }
+    return adjusted;
+}
+
+} // namespace
+
 THolder<NPrivate::IDataWriter> TRestoreClient::CreateDataWriter(
         const TString& dbPath,
         const TRestoreSettings& settings,
@@ -1927,17 +2000,20 @@ THolder<NPrivate::IDataWriter> TRestoreClient::CreateDataWriter(
         ui32 partitionCount,
         const TVector<THolder<NPrivate::IDataAccumulator>>& accumulators)
 {
+    const auto tableSettings = RestoreSettingsForTable(settings, desc);
+
     THolder<NPrivate::IDataWriter> writer;
-    switch (settings.Mode_) {
+    switch (tableSettings.Mode_) {
         case TRestoreSettings::EMode::Yql:
         case TRestoreSettings::EMode::BulkUpsert: {
             // Need only one accumulator to initialize query string
-            writer.Reset(CreateCompatWriter(dbPath, TableClient, accumulators[0].Get(), settings));
+            writer.Reset(CreateCompatWriter(dbPath, TableClient, QueryClient, accumulators[0].Get(), tableSettings,
+                desc.GetStoreType() == EStoreType::Column));
             break;
         }
 
         case TRestoreSettings::EMode::ImportData: {
-            writer.Reset(CreateImportDataWriter(dbPath, desc, partitionCount, ImportClient, TableClient, accumulators, settings, Log));
+            writer.Reset(CreateImportDataWriter(dbPath, desc, partitionCount, ImportClient, TableClient, accumulators, tableSettings, Log));
             break;
         }
     }
@@ -1952,18 +2028,20 @@ TRestoreResult TRestoreClient::CreateDataAccumulators(
         const TTableDescription& desc,
         ui32 dataFilesCount)
 {
-    size_t accumulatorsCount = settings.MaxInFlight_;
+    const auto tableSettings = RestoreSettingsForTable(settings, desc);
+
+    size_t accumulatorsCount = tableSettings.MaxInFlight_;
     if (!accumulatorsCount) {
         accumulatorsCount = Min<size_t>(dataFilesCount, NSystemInfo::CachedNumberOfCpus());
     }
 
     outAccumulators.resize(accumulatorsCount);
 
-    switch (settings.Mode_) {
+    switch (tableSettings.Mode_) {
         case TRestoreSettings::EMode::Yql:
         case TRestoreSettings::EMode::BulkUpsert:
             for (size_t i = 0; i < accumulatorsCount; ++i) {
-                outAccumulators[i].Reset(CreateCompatAccumulator(dbPath, desc, settings));
+                outAccumulators[i].Reset(CreateCompatAccumulator(dbPath, desc, tableSettings));
             }
             break;
 
@@ -1974,7 +2052,7 @@ TRestoreResult TRestoreClient::CreateDataAccumulators(
                 return Result<TRestoreResult>(dbPath, std::move(descResult));
             }
             for (size_t i = 0; i < accumulatorsCount; ++i) {
-                outAccumulators[i].Reset(CreateImportDataAccumulator(desc, *actualDesc, settings, Log));
+                outAccumulators[i].Reset(CreateImportDataAccumulator(desc, *actualDesc, tableSettings, Log));
             }
             break;
         }
@@ -1996,6 +2074,11 @@ TRestoreResult TRestoreClient::RestoreData(
     const ui32 dataFilesCount = dataFiles.size();
     if (dataFilesCount == 0) {
         return Result<TRestoreResult>();
+    }
+
+    if (settings.Mode_ == TRestoreSettings::EMode::ImportData && desc.GetStoreType() == EStoreType::Column) {
+        LOG_W("ImportData restore mode is not supported for column-oriented table " << dbPath.Quote()
+            << ", falling back to BulkUpsert");
     }
 
     TVector<THolder<NPrivate::IDataAccumulator>> accumulators;
@@ -2180,20 +2263,92 @@ TRestoreResult TRestoreClient::RestoreChangefeeds(const TFsPath& fsPath, const T
         return Result<TRestoreResult>(fsPath.GetPath(), std::move(result));
     }
 
-    return RestoreConsumers(Join("/", dbPath, fsPath.GetName()), topicDesc.GetConsumers());;
+    const auto topicPath = Join("/", dbPath, fsPath.GetName());
+    ScheduleConsumersRestore(topicPath, topicDesc.GetConsumers());
+    return Result<TRestoreResult>();
+}
+
+void TRestoreClient::ScheduleConsumersRestore(const TString& topicPath, std::vector<TConsumer> consumers) {
+    if (consumers.empty()) {
+        return;
+    }
+    PendingConsumersRestores.emplace_back(TPendingConsumersRestore{
+        .TopicPath = topicPath,
+        .Consumers = std::move(consumers),
+    });
+}
+
+TRestoreResult TRestoreClient::RestorePendingConsumers() {
+    auto pending = std::exchange(PendingConsumersRestores, {});
+    for (const auto& entry : pending) {
+        if (auto result = RestoreConsumers(entry.TopicPath, entry.Consumers); !result.IsSuccess()) {
+            return result;
+        }
+    }
+    return Result<TRestoreResult>();
 }
 
 TRestoreResult TRestoreClient::RestoreConsumers(const TString& topicPath, const std::vector<TConsumer>& consumers) {
     for (const auto& consumer : consumers) {
-        auto result = TopicClient.AlterTopic(topicPath,
-            TAlterTopicSettings()
-                .BeginAddConsumer()
-                    .ConsumerName(consumer.GetConsumerName())
-                    .Important(consumer.GetImportant())
-                    .AvailabilityPeriod(consumer.GetAvailabilityPeriod())
-                    .Attributes(consumer.GetAttributes())
-                .EndAddConsumer()
-        ).GetValueSync();
+        const auto& dlp = consumer.GetDeadLetterPolicy();
+        TAlterTopicSettings settings;
+        auto& addConsumer = settings.BeginAddConsumer(consumer.GetConsumerType());
+        addConsumer.ConsumerName(consumer.GetConsumerName())
+            .Important(consumer.GetImportant())
+            .AvailabilityPeriod(consumer.GetAvailabilityPeriod())
+            .Attributes(consumer.GetAttributes())
+            .KeepMessagesOrder(consumer.GetKeepMessagesOrder())
+            .DefaultProcessingTimeout(consumer.GetDefaultProcessingTimeout())
+            .ReceiveMessageDelay(consumer.GetReceiveMessageDelay())
+            .ReceiveMessageWaitTime(consumer.GetReceiveMessageWaitTime())
+            .ReadFrom(consumer.GetReadFrom());
+
+        for (const auto& codec : consumer.GetSupportedCodecs()) {
+            addConsumer.AppendSupportedCodecs(codec);
+        }
+
+        auto result = [&]() {
+            if (!dlp.GetEnabled()) {
+                return TopicClient.AlterTopic(
+                    topicPath,
+                    addConsumer.EndAddConsumer()
+                ).ExtractValueSync();
+            }
+
+            auto deadLetterPolicy = addConsumer
+                .BeginDeadLetterPolicy()
+                    .Enabled(dlp.GetEnabled());
+
+            switch (dlp.GetAction()) {
+                case EDeadLetterAction::Move:
+                    deadLetterPolicy
+                        .BeginCondition()
+                            .MaxProcessingAttempts(dlp.GetCondition().GetMaxProcessingAttempts())
+                        .EndCondition()
+                        .MoveAction(dlp.GetDeadLetterQueue());
+                    return TopicClient.AlterTopic(
+                        topicPath,
+                        deadLetterPolicy.EndDeadLetterPolicy().EndAddConsumer()
+                    ).ExtractValueSync();
+
+                case EDeadLetterAction::Delete:
+                    deadLetterPolicy
+                        .BeginCondition()
+                            .MaxProcessingAttempts(dlp.GetCondition().GetMaxProcessingAttempts())
+                        .EndCondition()
+                        .DeleteAction();
+                    return TopicClient.AlterTopic(
+                        topicPath,
+                        deadLetterPolicy.EndDeadLetterPolicy().EndAddConsumer()
+                    ).ExtractValueSync();
+
+                case EDeadLetterAction::Unspecified:
+                    return TopicClient.AlterTopic(
+                        topicPath,
+                        addConsumer.EndAddConsumer()
+                    ).ExtractValueSync();
+            }
+        }();
         if (result.IsSuccess()) {
             LOG_D("Created consumer " << TString{consumer.GetConsumerName()}.Quote() << " for " << topicPath.Quote());
         } else {
@@ -2262,7 +2417,7 @@ TRestoreResult TRestoreClient::RestoreDir(
     }
 
     TPathSplitUnix dbPathSplit(dbPath);
-    if (IsSystemName(dbPathSplit.back())) {
+    if (IsInternalName(dbPathSplit.back())) {
         if (auto result = CheckExistenceAndType(dbPath, ESchemeEntryType::Directory); !result.IsSuccess()) {
             LOG_D("System dir " << dbPath.Quote() << " does not exist, skipping");
             return Result<TRestoreResult>();

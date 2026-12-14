@@ -1,8 +1,6 @@
 UNITTEST_FOR(ydb/core/fq/libs/result_formatter)
 
-FORK_SUBTESTS()
-
-IF (SANITIZER_TYPE OR WITH_VALGRIND)
+IF (SANITIZER_TYPE)
     SIZE(MEDIUM)
 ENDIF()
 

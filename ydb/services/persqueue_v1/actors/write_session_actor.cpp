@@ -3,20 +3,30 @@
 #include "codecs.h"
 #include "helpers.h"
 
+#include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 #include <ydb/services/metadata/manager/common.h>
 
 #include <ydb/library/persqueue/topic_parser/counters.h>
+#include <ydb/library/persqueue/constants.h>
 #include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/core/base/wilson_tracing_control.h>
+#include <ydb/core/persqueue/public/constants.h>
+#include <ydb/core/persqueue/public/utils.h>
+#include <ydb/core/persqueue/public/dataplane/dataplane.h>
+#include <ydb/core/persqueue/public/codecs/pqv1.h>
 #include <ydb/core/persqueue/public/pq_database.h>
 #include <ydb/core/persqueue/public/write_meta/write_meta.h>
+#include <ydb/core/persqueue/public/write_sessions_quoter/quoter.h>
 #include <ydb/core/base/feature_flags.h>
+#include <ydb/core/base/appdata.h>
+#include <ydb/core/persqueue/deferred_publish/constants.h>
 #include <ydb/library/services/services.pb.h>
 #include <ydb/public/lib/deprecated/kicli/kicli.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
+#include <ydb/core/persqueue/public/config.h>
 #include <ydb/library/persqueue/topic_parser/topic_parser.h>
-#include <ydb/library/actors/core/log.h>
 #include <google/protobuf/util/time_util.h>
+#include <util/string/cast.h>
 #include <util/string/hex.h>
 #include <util/string/vector.h>
 #include <util/string/escape.h>
@@ -30,48 +40,14 @@ using namespace NKikimrClient;
 namespace NKikimr {
 using namespace NSchemeCache;
 using namespace NPQ;
+using NGRpcProxy::V1::EProtocol;
 
-template <bool UseMigrationProtocol>
-using ECodec = std::conditional_t<UseMigrationProtocol, Ydb::PersQueue::V1::Codec, i32>;
+template <EProtocol Protocol>
+using ECodec = std::conditional_t<Protocol == EProtocol::PQv1, Ydb::PersQueue::V1::Codec, i32>;
 
 static constexpr ui64 MAX_METADATA_SIZE_PER_MESSAGE = 4096;
 
-template <bool UseMigrationProtocol>
-ECodec<UseMigrationProtocol> CodecByName(const TString& codec) {
-    THashMap<TString, ECodec<UseMigrationProtocol>> codecsByName;
-    if constexpr (UseMigrationProtocol) {
-        codecsByName = {
-            { "raw",  Ydb::PersQueue::V1::CODEC_RAW  },
-            { "gzip", Ydb::PersQueue::V1::CODEC_GZIP },
-            { "lzop", Ydb::PersQueue::V1::CODEC_LZOP },
-            { "zstd", Ydb::PersQueue::V1::CODEC_ZSTD },
-        };
-    }
-    if constexpr (!UseMigrationProtocol) {
-        codecsByName = {
-            { "raw",  (i32)Ydb::Topic::CODEC_RAW  },
-            { "gzip", (i32)Ydb::Topic::CODEC_GZIP },
-            { "lzop", (i32)Ydb::Topic::CODEC_LZOP },
-            { "zstd", (i32)Ydb::Topic::CODEC_ZSTD },
-        };
-    }
-
-    auto codecIt = codecsByName.find(codec);
-    if (codecIt == codecsByName.end()) {
-        if constexpr (UseMigrationProtocol) {
-            return Ydb::PersQueue::V1::CODEC_UNSPECIFIED;
-        }
-        if constexpr (!UseMigrationProtocol) {
-            return (i32)Ydb::Topic::CODEC_UNSPECIFIED;
-        }
-        Y_ABORT("Unsupported codec enum");
-    }
-    return codecIt->second;
-}
-
-//explicit instantation
-template Ydb::PersQueue::V1::Codec CodecByName<true>(const TString& codec);
-template i32 CodecByName<false>(const TString& codec);
+static constexpr auto PARTITION_KEY_META_KEY = "__partition_key";
 
 template <>
 inline void FillExtraFieldsForDataChunk(
@@ -117,6 +93,8 @@ inline void FillExtraFieldsForDataChunk(
             logType = item.second;
         } else if (item.first == "file") {
             file = item.second;
+        } else if (item.first == NPersQueue::WRITE_SESSION_ATTRIBUTE_TRACK_PRODUCER_ID_IN_TX) {
+            continue;
         } else {
             auto res = data.MutableExtraFields()->AddItems();
             res->SetKey(item.first);
@@ -146,9 +124,8 @@ inline void FillChunkDataFromReq(
     const auto& msg = writeRequest.messages(messageIndex);
     proto.SetSeqNo(msg.seq_no());
     proto.SetCreateTime(::google::protobuf::util::TimeUtil::TimestampToMilliseconds(msg.created_at()));
-    // TODO (ildar-khisam@): refactor codec enum convert
     if (writeRequest.codec() > 0) {
-        proto.SetCodec(writeRequest.codec() - 1);
+        proto.SetCodec(static_cast<NPersQueueCommon::ECodec>(FromTopicCodec(static_cast<NYdb::NTopic::ECodec>(writeRequest.codec()))));
     }
     proto.SetData(msg.data());
     auto* msgMeta = proto.MutableMessageMeta();
@@ -164,17 +141,39 @@ static const TDuration SOURCEID_UPDATE_PERIOD = TDuration::Hours(1);
 // metering
 static const ui64 WRITE_BLOCK_SIZE = 4_KB;
 
+void FillBatchFieldsFromTopicWriteMessage(
+        const Ydb::Topic::StreamWriteMessage::WriteRequest& writeRequest,
+        const Ydb::Topic::StreamWriteMessage::WriteRequest::MessageData& msg,
+        NKikimrClient::TPersQueuePartitionRequest::TCmdWrite& cmdWrite)
+{
+    if (writeRequest.codec() != static_cast<i32>(Ydb::Topic::CODEC_KAFKA_BATCH)) {
+        return;
+    }
+
+    const auto header = NKafka::ReadKafkaBatchHeader(msg.data());
+    if (!header || header->RecordsCount == 0) {
+        return;
+    }
+
+    const i64 maxSeqNo = msg.seq_no();
+    cmdWrite.SetSeqNo(header->BaseSequence);
+    cmdWrite.SetLogicalMessageCount(static_cast<size_t>(header->RecordsCount));
+    cmdWrite.SetIsBatch(true);
+    cmdWrite.SetMaxSeqNo(maxSeqNo);
+}
+
 //TODO: add here tracking of bytes in/out
 
 
-template<bool UseMigrationProtocol>
-TWriteSessionActor<UseMigrationProtocol>::TWriteSessionActor(
+template <EProtocol Protocol>
+TWriteSessionActor<Protocol>::TWriteSessionActor(
         TEvStreamWriteRequest* request, const ui64 cookie,
         const NActors::TActorId& schemeCache,
         TIntrusivePtr<::NMonitoring::TDynamicCounters> counters, const TMaybe<TString> clientDC,
         const NPersQueue::TTopicsListController& topicsController
 )
-    : TRlHelpers({}, request, WRITE_BLOCK_SIZE, false)
+    : TBase(NKikimrServices::PQ_WRITE_PROXY)
+    , TRlHelpers({}, request, WRITE_BLOCK_SIZE, false)
     , Request(request)
     , State(ES_CREATED)
     , SchemeCache(schemeCache)
@@ -210,15 +209,15 @@ TWriteSessionActor<UseMigrationProtocol>::TWriteSessionActor(
     }
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::Bootstrap(const TActorContext& ctx) {
-    AFL_ENSURE(Request);
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Bootstrap(const TActorContext& ctx) {
+    YDB_LOG_ENSURE(Request);
 
-    Span = NWilson::TSpan(TWilsonTopic::TopicTopLevel, Request->GetWilsonTraceId(), UseMigrationProtocol ? "Topic.WriteSession[migration]" : "Topic.WriteSession");
+    Span = NWilson::TSpan(TWilsonTopic::TopicTopLevel, Request->GetWilsonTraceId(), Protocol == EProtocol::PQv1 ? "Topic.WriteSession[migration]" : "Topic.WriteSession");
 
     Request->Attach(ctx.SelfID);
     if (!Request->Read()) {
-        LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "grpc read failed at start");
+        LOG_I("Grpc read failed at start");
         Die(ctx);
         return;
     }
@@ -226,10 +225,10 @@ void TWriteSessionActor<UseMigrationProtocol>::Bootstrap(const TActorContext& ct
     StartTime = ctx.Now();
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::Handle(typename IContext::TEvNotifiedWhenDone::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(typename IContext::TEvNotifiedWhenDone::TPtr& ev, const TActorContext& ctx) {
     CloseSpans("Done", ev->Get()->Success ? PersQueue::ErrorCode::OK : PersQueue::ErrorCode::BAD_REQUEST);
-    LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session v1 cookie: " << Cookie << " sessionId: " << OwnerCookie << " grpc closed");
+    LOG_I("Session v1 grpc closed");
     Die(ctx);
 }
 
@@ -249,11 +248,13 @@ TString WriteRequestToLog(const TClientMessage& proto) {
     }
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::Handle(typename IContext::TEvReadFinished::TPtr& ev, const TActorContext& ctx) {
-    LOG_DEBUG_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session v1 cookie: " << Cookie << " sessionId: " << OwnerCookie << " grpc read done: success: " << ev->Get()->Success << " data: " << WriteRequestToLog(ev->Get()->Record));
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(typename IContext::TEvReadFinished::TPtr& ev, const TActorContext& ctx) {
+    LOG_D("Session v1 grpc read done",
+        {"success", ev->Get()->Success},
+        {"data", WriteRequestToLog(ev->Get()->Record)});
     if (!ev->Get()->Success) {
-        LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session v1 cookie: " << Cookie << " sessionId: " << OwnerCookie << " grpc read failed");
+        LOG_I("Session v1 grpc read failed");
         ctx.Send(ctx.SelfID, new TEvPQProxy::TEvDone());
         return;
     }
@@ -278,18 +279,18 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(typename IContext::TEvRead
     }
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::Handle(typename IContext::TEvWriteFinished::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(typename IContext::TEvWriteFinished::TPtr& ev, const TActorContext& ctx) {
     if (!ev->Get()->Success) {
-        LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session v1 cookie: " << Cookie << " sessionId: " << OwnerCookie << " grpc write failed");
+        LOG_I("Session v1 grpc write failed");
         Die(ctx);
     }
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::Die(const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Die(const TActorContext& ctx) {
     if (State == ES_DYING) {
-        LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session v1 cookie: " << Cookie << " sessionId: " << OwnerCookie << " is already DEAD");
+        LOG_I("Session v1 is already DEAD");
         return;
     }
 
@@ -301,9 +302,13 @@ void TWriteSessionActor<UseMigrationProtocol>::Die(const TActorContext& ctx) {
         }
     }
 
-    LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session v1 cookie: " << Cookie << " sessionId: " << OwnerCookie << " is DEAD");
+    LOG_I("Session v1 is DEAD");
 
     ctx.Send(GetPQWriteServiceActorID(), new TEvPQProxy::TEvSessionDead(Cookie));
+
+    if (State == ES_WAIT_WRITE_SESSION_QUOTA) {
+        ctx.Send(NPQ::MakeWriteSessionsQuoterId(), new TEvWriteSessionsQuoter::TEvCancel());
+    }
 
     DestroyPartitionWriterCache(ctx);
     if (PartitionChooser) {
@@ -316,25 +321,26 @@ void TWriteSessionActor<UseMigrationProtocol>::Die(const TActorContext& ctx) {
     }
 
     State = ES_DYING;
-    TRlHelpers::PassAway(TActorBootstrapped<TWriteSessionActor>::SelfId());
-    TActorBootstrapped<TWriteSessionActor>::Die(ctx);
+    TRlHelpers::PassAway(TBase::SelfId());
+    TBase::Die(ctx);
 }
 
 
-template <bool UseMigrationProtocol>
-bool TWriteSessionActor<UseMigrationProtocol>::OnUnhandledException(const std::exception& exc) {
+template <EProtocol Protocol>
+bool TWriteSessionActor<Protocol>::OnUnhandledException(const std::exception& exc) {
     auto ctx = *NActors::TlsActivationContext;
-    LOG_CRIT_S(ctx, NKikimrServices::PQ_WRITE_PROXY,
-        TStringBuilder() << " unhandled exception " << TypeName(exc) << ": " << exc.what() << Endl
-            << TBackTrace::FromCurrentException().PrintToString());
+    LOG_C("Unhandled exception",
+        {"typeName", TypeName(exc)},
+        {"exception", exc.what()},
+        {"backTrace", TBackTrace::FromCurrentException().PrintToString()});
 
     CloseSession("Internal error", PersQueue::ErrorCode::ErrorCode::ERROR, ctx.AsActorContext());
 
     return true;
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::CheckFinish(const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::CheckFinish(const TActorContext& ctx) {
     if (!WritesDone)
         return;
     if (State != ES_INITED) {
@@ -347,24 +353,29 @@ void TWriteSessionActor<UseMigrationProtocol>::CheckFinish(const TActorContext& 
     }
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvDone::TPtr&, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(TEvPQProxy::TEvDone::TPtr&, const TActorContext& ctx) {
     WritesDone = true;
     CheckFinish(ctx);
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::CheckACL(const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::CheckACL(const TActorContext& ctx) {
+    if (!Token) {
+        CloseSession("Cannot check ACL without a user token", PersQueue::ErrorCode::ACCESS_DENIED, ctx);
+        return;
+    }
+
     //AFL_ENSURE(ACLCheckInProgress);
 
     NACLib::EAccessRights rights = NACLib::EAccessRights::UpdateRow;
 
-    AFL_ENSURE(ACL);
+    YDB_LOG_ENSURE(ACL);
     if (ACL->CheckAccess(rights, *Token)) {
         ACLCheckInProgress = false;
         if (FirstACLCheck) {
             FirstACLCheck = false;
-            DiscoverPartition(ctx);
+            CheckAccountWriteAccess(ctx);
         }
         if (UpdateTokenInProgress && UpdateTokenAuthenticated) {
             UpdateTokenInProgress = false;
@@ -372,7 +383,7 @@ void TWriteSessionActor<UseMigrationProtocol>::CheckACL(const TActorContext& ctx
             serverMessage.set_status(Ydb::StatusIds::SUCCESS);
             serverMessage.mutable_update_token_response();
             if (!Request->Write(std::move(serverMessage))) {
-                LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session v1 cookie: " << Cookie << " sessionId: " << OwnerCookie << " grpc write failed");
+                LOG_I("Session v1 grpc write failed");
                 Die(ctx);
             }
         }
@@ -384,10 +395,14 @@ void TWriteSessionActor<UseMigrationProtocol>::CheckACL(const TActorContext& ctx
     }
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::Handle(typename TEvWriteInit::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(typename TEvWriteInit::TPtr& ev, const TActorContext& ctx) {
     InitSpan = GenerateInitSpan();
     THolder<TEvWriteInit> event(ev->Release());
+
+    if constexpr (Protocol == EProtocol::Topic) {
+        Request->CountResourcePath(event->Request.init_request().path());
+    }
 
     if (State != ES_CREATED) {
         //answer error
@@ -397,7 +412,7 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(typename TEvWriteInit::TPt
     InitRequest = event->Request.init_request();
 
     TString topic_path = [this]() {
-        if constexpr (UseMigrationProtocol) {
+        if constexpr (Protocol == EProtocol::PQv1) {
             return InitRequest.topic();
         } else {
             return InitRequest.path();
@@ -407,8 +422,14 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(typename TEvWriteInit::TPt
         CloseSession("no topic in init request",  PersQueue::ErrorCode::BAD_REQUEST, ctx);
         return;
     }
+    if constexpr (Protocol == EProtocol::Topic) {
+        if (TopicsController.GetConverterFactory()->GetNoDCMode()) {
+            topic_path = Request->NormalizePath(topic_path);
+            InitRequest.set_path(topic_path);
+        }
+    }
 
-    if constexpr (UseMigrationProtocol) {
+    if constexpr (Protocol == EProtocol::PQv1) {
         if (InitRequest.message_group_id().empty()) {
             CloseSession("no message_group_id in init request",  PersQueue::ErrorCode::BAD_REQUEST, ctx);
             return;
@@ -436,7 +457,8 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(typename TEvWriteInit::TPt
         }
     }
 
-    DiscoveryConverter = TopicsController.GetWriteTopicConverter(topic_path, Request->GetDatabaseName().GetOrElse("/Root"));
+    DiscoveryConverter = TopicsController.GetWriteTopicConverter(topic_path, Request->GetDatabaseName().GetOrElse("/Root"),
+        Protocol == EProtocol::Topic && AppData(ctx)->FeatureFlags.GetEnableRelativePaths());
     if (!DiscoveryConverter->IsValid()) {
         CloseSession(
                 TStringBuilder() << "topic " << topic_path << " could not be recognized: " << DiscoveryConverter->GetReason(),
@@ -448,7 +470,7 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(typename TEvWriteInit::TPt
     PeerName = event->PeerName;
 
     SourceId = [this]() {
-        if constexpr (UseMigrationProtocol) {
+        if constexpr (Protocol == EProtocol::PQv1) {
             return InitRequest.message_group_id();
         } else {
             if (InitRequest.producer_id().empty() && InitRequest.message_group_id().empty()) {
@@ -457,9 +479,11 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(typename TEvWriteInit::TPt
             return !InitRequest.message_group_id().empty() ? InitRequest.message_group_id() : InitRequest.producer_id();
         }
     }();
-    LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session request cookie: " << Cookie << " " << InitRequest.ShortDebugString() << " from " << PeerName);
+    LOG_I("Session request",
+        {"initRequest", InitRequest},
+        {"peerName", PeerName});
     if (!UseDeduplication) {
-        LOG_DEBUG_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session request cookie: " << Cookie << ". Disable deduplication for empty producer id");
+        LOG_D("Session request Disable deduplication for empty producer id");
     }
     LogSession(ctx);
 
@@ -474,7 +498,7 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(typename TEvWriteInit::TPt
     InitCheckSchema(ctx, true, InitSpan.GetTraceId());
 
     PreferedPartition = Max<ui32>();
-    if constexpr (UseMigrationProtocol) {
+    if constexpr (Protocol == EProtocol::PQv1) {
         if (InitRequest.partition_group_id() > 0) {
             PreferedPartition = InitRequest.partition_group_id() - 1;
         }
@@ -485,18 +509,21 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(typename TEvWriteInit::TPt
     } else {
         if (InitRequest.has_partition_id()) {
             PreferedPartition = InitRequest.partition_id();
-            LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session to partition: " << PreferedPartition);
+            LOG_I("Session",
+                {"partition", PreferedPartition});
         }
         else if (InitRequest.has_partition_with_generation()) {
             PreferedPartition = InitRequest.partition_with_generation().partition_id();
             ExpectedGeneration = InitRequest.partition_with_generation().generation();
-            LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session to partition: " << PreferedPartition << ", generation: " << ExpectedGeneration);
+            LOG_I("Session",
+                {"partition", PreferedPartition},
+                {"generation", ExpectedGeneration});
         }
     }
 }
 
-template<bool UseMigrationProtocol>
-bool TWriteSessionActor<UseMigrationProtocol>::InitAfterDiscovery(const TActorContext& ctx) {
+template <EProtocol Protocol>
+bool TWriteSessionActor<Protocol>::InitAfterDiscovery(const TActorContext& ctx) {
     if (SourceId.empty() && UseDeduplication) {
         CloseSession("Internal server error: got empty SourceId with enabled deduplication", PersQueue::ErrorCode::VALIDATION_ERROR, ctx);
         return false;
@@ -513,9 +540,9 @@ bool TWriteSessionActor<UseMigrationProtocol>::InitAfterDiscovery(const TActorCo
     return true;
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::SetupBytesWrittenByUserAgentCounter(const TString& topicPath) {
-    static constexpr auto protocol = UseMigrationProtocol ? "pqv1" : "topic";
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::SetupBytesWrittenByUserAgentCounter(const TString& topicPath) {
+    static constexpr auto protocol = Protocol == EProtocol::PQv1 ? "pqv1" : "topic";
     BytesWrittenByUserAgent = GetServiceCounters(Counters, "pqproxy|userAgents", false)
         ->GetSubgroup("host", "")
         ->GetSubgroup("protocol", protocol)
@@ -525,8 +552,8 @@ void TWriteSessionActor<UseMigrationProtocol>::SetupBytesWrittenByUserAgentCount
         ->GetExpiringNamedCounter("sensor", "BytesWrittenByUserAgent", true);
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::SetupCounters()
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::SetupCounters()
 {
     if (SessionsCreated) {
         return;
@@ -558,8 +585,8 @@ void TWriteSessionActor<UseMigrationProtocol>::SetupCounters()
     SetupBytesWrittenByUserAgentCounter(FullConverter->GetFederationPath());
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::SetupCounters(const TString& cloudId, const TString& dbId, const TString& dbPath, const bool isServerless, const TString& folderId)
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::SetupCounters(const TString& cloudId, const TString& dbId, const TString& dbPath, const bool isServerless, const TString& folderId)
 {
     if (SessionsCreated) {
         return;
@@ -579,9 +606,9 @@ void TWriteSessionActor<UseMigrationProtocol>::SetupCounters(const TString& clou
     SetupBytesWrittenByUserAgentCounter(NPersQueue::GetFullTopicPath(dbPath, FullConverter->GetPrimaryPath()));
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::InitCheckSchema(const TActorContext& ctx, bool needWaitSchema, NWilson::TTraceId traceId) {
-    LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "init check schema");
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::InitCheckSchema(const TActorContext& ctx, bool needWaitSchema, NWilson::TTraceId traceId) {
+    LOG_I("Init check schema");
 
     if (!needWaitSchema) {
         ACLCheckInProgress = true;
@@ -592,10 +619,10 @@ void TWriteSessionActor<UseMigrationProtocol>::InitCheckSchema(const TActorConte
     }
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::Handle(TEvDescribeTopicsResponse::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(TEvDescribeTopicsResponse::TPtr& ev, const TActorContext& ctx) {
     auto& res = ev->Get()->Result;
-    AFL_ENSURE(res->ResultSet.size() == 1);
+    YDB_LOG_ENSURE(res->ResultSet.size() == 1);
 
     auto& entry = res->ResultSet[0];
     TString errorReason;
@@ -604,22 +631,23 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(TEvDescribeTopicsResponse:
         CloseSession(processResult.Reason, processResult.ErrorCode, ctx);
         return;
     }
-    AFL_ENSURE(entry.PQGroupInfo); // checked at ProcessMetaCacheTopicResponse()
-    Config = std::move(entry.PQGroupInfo->Description);
-    Chooser = entry.PQGroupInfo->PartitionChooser;
-    AFL_ENSURE(Chooser);
-    PartitionGraph = entry.PQGroupInfo->PartitionGraph;
-    AFL_ENSURE(PartitionGraph);
+    YDB_LOG_ENSURE(entry.PQGroupInfo); // checked at ProcessMetaCacheTopicResponse()
+    PQGroupInfo = entry.PQGroupInfo;
+    const auto& config = PQGroupInfo->Description;
+    Chooser = PQGroupInfo->PartitionChooser;
+    YDB_LOG_ENSURE(Chooser);
+    PartitionGraph = PQGroupInfo->PartitionGraph;
+    YDB_LOG_ENSURE(PartitionGraph);
 
-    AFL_ENSURE(Config.PartitionsSize() > 0);
-    AFL_ENSURE(Config.HasPQTabletConfig());
-    InitialPQTabletConfig = Config.GetPQTabletConfig();
+    YDB_LOG_ENSURE(config.PartitionsSize() > 0);
+    YDB_LOG_ENSURE(config.HasPQTabletConfig());
+    InitialPQTabletConfig = config.GetPQTabletConfig();
     if (!DiscoveryConverter->IsValid()) {
         errorReason = Sprintf("Internal server error with topic '%s', Marker# PQ503", DiscoveryConverter->GetPrintableString().c_str());
         CloseSession(errorReason, PersQueue::ErrorCode::ERROR, ctx);
         return;
     }
-    if (!AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen() && !Config.GetPQTabletConfig().GetLocalDC()) {
+    if (!AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen() && !config.GetPQTabletConfig().GetLocalDC()) {
         errorReason = Sprintf("Write to mirrored topic '%s' is forbidden", DiscoveryConverter->GetPrintableString().c_str());
         CloseSession(errorReason, PersQueue::ErrorCode::BAD_REQUEST, ctx);
         return;
@@ -632,7 +660,7 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(TEvDescribeTopicsResponse:
     }
 
     if (AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()) {
-        const auto& tabletConfig = Config.GetPQTabletConfig();
+        const auto& tabletConfig = config.GetPQTabletConfig();
         SetupCounters(tabletConfig.GetYcCloudId(), tabletConfig.GetYdbDatabaseId(),
                         tabletConfig.GetYdbDatabasePath(), entry.DomainInfo->IsServerless(),
                       tabletConfig.GetYcFolderId());
@@ -640,11 +668,11 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(TEvDescribeTopicsResponse:
         SetupCounters();
     }
 
-    AFL_ENSURE(entry.SecurityObject);
+    YDB_LOG_ENSURE(entry.SecurityObject);
     ACL.Reset(new TAclWrapper(entry.SecurityObject));
-    LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session v1 cookie: " << Cookie << " sessionId: " << OwnerCookie << " describe result for acl check");
+    LOG_I("Session v1 describe result for acl check");
 
-    const auto meteringMode = Config.GetPQTabletConfig().GetMeteringMode();
+    const auto meteringMode = config.GetPQTabletConfig().GetMeteringMode();
     if (meteringMode != GetMeteringMode().GetOrElse(meteringMode)) {
         return CloseSession("Metering mode has been changed", PersQueue::ErrorCode::OVERLOAD, ctx);
     }
@@ -657,36 +685,129 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(TEvDescribeTopicsResponse:
             Die(ctx);
             return;
         }
-        AFL_ENSURE(FirstACLCheck);
+        YDB_LOG_ENSURE(FirstACLCheck);
         FirstACLCheck = false;
-        DiscoverPartition(ctx);
+        CheckAccountWriteAccess(ctx);
     } else {
-        AFL_ENSURE(Request->GetYdbToken());
+        YDB_LOG_ENSURE(Request->GetYdbToken());
         Auth = *Request->GetYdbToken();
         Token = new NACLib::TUserToken(Request->GetSerializedToken());
 
         if (FirstACLCheck && IsQuotaRequired()) {
-            AFL_ENSURE(MaybeRequestQuota(1, EWakeupTag::RlInit, ctx, InitSpan.GetTraceId()));
+            YDB_LOG_ENSURE(MaybeRequestQuota(1, EWakeupTag::RlInit, ctx, InitSpan.GetTraceId()));
         } else {
             CheckACL(ctx);
         }
     }
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::DiscoverPartition(const NActors::TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::CheckAccountWriteAccess(const TActorContext& ctx) {
+    if (AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()
+            || !AppData(ctx)->FeatureFlags.GetEnablePQWriteSessionClusterTrackerCheck()) {
+        DiscoverPartition(ctx);
+        return;
+    }
+    ctx.Send(NPQ::NClusterTracker::MakeClusterTrackerID(),
+        new NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList);
+}
+
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(
+        NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersListResponse::TPtr& ev, const TActorContext& ctx) {
+    const auto& list = ev->Get()->ClustersList;
+    if (!ev->Get()->Success || !list || !list->LocalCluster) {
+        CloseSession("cluster information unavailable", PersQueue::ErrorCode::INITIALIZING, ctx);
+        return;
+    }
+    TString account = FullConverter->GetAccount();
+    account.to_lower();
+    bool enabled = list->LocalCluster->IsEnabled;
+    const auto it = list->Accounts.find(account);
+    if (it != list->Accounts.end()) {
+        const auto writeOverride = it->second.ClusterClientWriteOverrides.find(list->LocalCluster->Name);
+        if (writeOverride != it->second.ClusterClientWriteOverrides.end()) {
+            enabled = writeOverride->second;
+        }
+    }
+    if (!enabled) {
+        CloseSession("account disabled", PersQueue::ErrorCode::CLUSTER_DISABLED, ctx);
+        return;
+    }
+    DiscoverPartition(ctx);
+}
+
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::DiscoverPartition(const NActors::TActorContext& ctx) {
+    if (const auto error = GetWriteModeError(InitialPQTabletConfig)) {
+        CloseSession(error->Reason, ConvertOldCode(error->Code), ctx);
+        return;
+    }
+
     State = ES_WAIT_PARTITION;
 
     if (PartitionChooser) {
         ctx.Send(PartitionChooser,  new TEvents::TEvPoison());
     }
 
-    std::optional<ui32> preferedPartition = PreferedPartition == Max<ui32>() ? std::nullopt : std::optional(PreferedPartition);
-    PartitionChooser = ctx.RegisterWithSameMailbox(NPQ::CreatePartitionChooserActor(ctx.SelfID, Config, Chooser, PartitionGraph, FullConverter, SourceId, preferedPartition, InitSpan.GetTraceId()));
+    if (ExpectedGeneration && AppData(ctx)->FeatureFlags.GetEnableTopicWriteSessionsInitQuoting()) {
+        State = ES_WAIT_WRITE_SESSION_QUOTA;
+        ctx.Send(
+            NPQ::MakeWriteSessionsQuoterId(),
+            new TEvWriteSessionsQuoter::TEvAcquireQuota(
+                InitialPQTabletConfig.GetYdbDatabasePath(),
+                FullConverter->GetClientsideName(),
+                PreferedPartition,
+                *ExpectedGeneration),
+            0,
+            0,
+            InitSpan.GetTraceId()
+        );
+        return;
+    }
+
+    CreatePartitionChooser(ctx);
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::Handle(NPQ::TEvPartitionChooser::TEvChooseResult::TPtr& ev, const NActors::TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(TEvWriteSessionsQuoter::TEvQuotaAcquired::TPtr& ev, const TActorContext& ctx) {
+    if (State != ES_WAIT_WRITE_SESSION_QUOTA) {
+        return;
+    }
+    WriteSessionQuotaWaitTime = ev->Get()->QuotaWaitTime;
+    CreatePartitionChooser(ctx);
+}
+
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(TEvWriteSessionsQuoter::TEvQuotaDeclined::TPtr&, const TActorContext& ctx) {
+    if (State != ES_WAIT_WRITE_SESSION_QUOTA) {
+        return;
+    }
+
+    LOG_E("Write session quota declined");
+
+    CloseSession("Write session quota declined: partition or generation is unavailable",
+                 PersQueue::ErrorCode::TABLET_PIPE_DISCONNECTED, ctx);
+}
+
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::CreatePartitionChooser(const TActorContext& ctx) {
+    State = ES_WAIT_PARTITION;
+    std::optional<ui32> preferedPartition = PreferedPartition == Max<ui32>() ? std::nullopt : std::optional(PreferedPartition);
+    YDB_LOG_ENSURE(PQGroupInfo);
+    const auto& config = PQGroupInfo->Description;
+    PartitionChooser = ctx.RegisterWithSameMailbox(NPQ::CreatePartitionChooserActor(ctx.SelfID,
+                                                                                    config,
+                                                                                    Chooser,
+                                                                                    PartitionGraph,
+                                                                                    FullConverter,
+                                                                                    SourceId,
+                                                                                    preferedPartition,
+                                                                                    InitSpan.GetTraceId()));
+}
+
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(NPQ::TEvPartitionChooser::TEvChooseResult::TPtr& ev, const NActors::TActorContext& ctx) {
     auto* r = ev->Get();
     PartitionTabletId = r->TabletId;
     InitialSeqNo = r->SeqNo;
@@ -695,16 +816,18 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(NPQ::TEvPartitionChooser::
     ProceedPartition(r->PartitionId, ctx);
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::Handle(NPQ::TEvPartitionChooser::TEvChooseError::TPtr& ev, const NActors::TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(NPQ::TEvPartitionChooser::TEvChooseError::TPtr& ev, const NActors::TActorContext& ctx) {
     CloseSession(ev->Get()->ErrorMessage, ev->Get()->Code, ctx);
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::ProceedPartition(const ui32 partition, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::ProceedPartition(const ui32 partition, const TActorContext& ctx) {
     Partition = partition;
 
-    LOG_DEBUG_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "ProceedPartition. session cookie: " << Cookie << " sessionId: " << OwnerCookie << " partition: " << Partition << " expectedGeneration: " << ExpectedGeneration);
+    LOG_D("ProceedPartition. session",
+        {"partition", Partition},
+        {"expectedGeneration", ExpectedGeneration});
 
     if (!PartitionTabletId) {
         CloseSession(
@@ -715,7 +838,9 @@ void TWriteSessionActor<UseMigrationProtocol>::ProceedPartition(const ui32 parti
         return;
     }
 
-    CreatePartitionWriterCache(ctx);
+    if (!CreatePartitionWriterCache(ctx)) {
+        return;
+    }
 
     State = ES_WAIT_WRITER_INIT;
 
@@ -732,8 +857,8 @@ void TWriteSessionActor<UseMigrationProtocol>::ProceedPartition(const ui32 parti
     }
 }
 
-template <bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::CreatePartitionWriterCache(const TActorContext& ctx)
+template <EProtocol Protocol>
+bool TWriteSessionActor<Protocol>::CreatePartitionWriterCache(const TActorContext& ctx)
 {
     NPQ::TPartitionWriterOpts opts;
 
@@ -741,8 +866,28 @@ void TWriteSessionActor<UseMigrationProtocol>::CreatePartitionWriterCache(const 
     opts.WithSourceId(SourceId);
     opts.WithInitialSeqNo(InitialSeqNo);
     opts.WithExpectedGeneration(ExpectedGeneration);
+    opts.WithWriteSessionQuotaWaitTime(WriteSessionQuotaWaitTime);
 
-    if constexpr (UseMigrationProtocol) {
+    if constexpr (Protocol == EProtocol::Topic) {
+        for (const auto& item : InitRequest.write_session_meta()) {
+            if (item.first == NPersQueue::WRITE_SESSION_ATTRIBUTE_TRACK_PRODUCER_ID_IN_TX) {
+                bool trackProducerId = opts.TrackProducerId;
+                if (!TryFromString<bool>(item.second, trackProducerId)) {
+                    CloseSession(
+                        Sprintf("invalid value for write_session_meta key '%s': expected boolean, got '%s'",
+                                TString{NPersQueue::WRITE_SESSION_ATTRIBUTE_TRACK_PRODUCER_ID_IN_TX}.c_str(),
+                                item.second.c_str()),
+                        PersQueue::ErrorCode::BAD_REQUEST,
+                        ctx);
+                    return false;
+                }
+                opts.WithTrackProducerId(trackProducerId);
+                break;
+            }
+        }
+    }
+
+    if constexpr (Protocol == EProtocol::PQv1) {
         opts.WithTopicPath(InitRequest.topic());
     } else {
         if (Request->GetDatabaseName()) {
@@ -760,17 +905,13 @@ void TWriteSessionActor<UseMigrationProtocol>::CreatePartitionWriterCache(const 
         }
     }
 
-    auto actor =
-        std::make_unique<TPartitionWriterCacheActor>(ctx.SelfID,
-                                                     Partition,
-                                                     PartitionTabletId,
-                                                     opts);
-
-    PartitionWriterCache = ctx.RegisterWithSameMailbox(actor.release());
+    PartitionWriterCache = ctx.RegisterWithSameMailbox(
+        NPQ::CreatePartitionWriterCacheActor(ctx.SelfID, Partition, PartitionTabletId, opts));
+    return true;
 }
 
-template <bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::DestroyPartitionWriterCache(const TActorContext& ctx)
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::DestroyPartitionWriterCache(const TActorContext& ctx)
 {
     if (PartitionWriterCache == TActorId()) {
         return;
@@ -790,8 +931,8 @@ static void CloseSpan(NWilson::TSpan& span, const TString& errorReason, const Pe
     }
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::CloseSpans(const TString& errorReason, const PersQueue::ErrorCode::ErrorCode errorCode) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::CloseSpans(const TString& errorReason, const PersQueue::ErrorCode::ErrorCode errorCode) {
     CloseSpan(InitSpan, errorReason, errorCode);
     CloseSpan(UpdateTokenSpan, errorReason, errorCode);
     for (auto& writeInfoPtr : PendingRequests) {
@@ -801,14 +942,20 @@ void TWriteSessionActor<UseMigrationProtocol>::CloseSpans(const TString& errorRe
     CloseSpan(Span, errorReason, errorCode);
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::CloseSession(const TString& errorReason, const PersQueue::ErrorCode::ErrorCode errorCode, const NActors::TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::CloseSession(
+    const TString& errorReason,
+    const PersQueue::ErrorCode::ErrorCode errorCode,
+    const NActors::TActorContext& ctx,
+    std::optional<Ydb::StatusIds::StatusCode> statusOverride)
+{
     if (SessionClosed) {
         return;
     }
     SessionClosed = true;
 
-    const Ydb::StatusIds::StatusCode statusCode = ConvertPersQueueInternalCodeToStatus(errorCode);
+    const Ydb::StatusIds::StatusCode statusCode = statusOverride.value_or(
+        ConvertPersQueueInternalCodeToStatus(errorCode));
     if (errorCode != PersQueue::ErrorCode::OK) {
 
         if (InternalErrorCode(errorCode)) {
@@ -825,23 +972,24 @@ void TWriteSessionActor<UseMigrationProtocol>::CloseSession(const TString& error
         result.set_status(statusCode);
         FillIssue(result.add_issues(), errorCode, errorReason);
 
-        LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session v1 error cookie: " << Cookie << " reason: " << errorReason << " sessionId: " << OwnerCookie);
+        LOG_I("Session v1 error",
+            {"reason", errorReason});
 
         if (!Request->WriteAndFinish(std::move(result), statusCode)) {
-            LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session v1 cookie: " << Cookie << " sessionId: " << OwnerCookie << " grpc last write failed");
+            LOG_I("Session v1 grpc last write failed");
         }
     } else {
         if (!Request->Finish(statusCode)) {
-            LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session v1 cookie: " << Cookie << " sessionId: " << OwnerCookie << " double finish call");
+            LOG_I("Session v1 double finish call");
         }
-        LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session v1 closed cookie: " << Cookie << " sessionId: " << OwnerCookie);
+        LOG_I("Session v1 closed");
     }
     CloseSpans(errorReason, errorCode);
     Die(ctx);
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::MakeAndSendInitResponse(
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::MakeAndSendInitResponse(
         const TMaybe<ui64>& maxSeqNo, const TActorContext& ctx
 ) {
     TServerMessage response;
@@ -851,7 +999,7 @@ void TWriteSessionActor<UseMigrationProtocol>::MakeAndSendInitResponse(
     if (!OwnerCookie.empty()) {
         init->set_session_id(EscapeC(OwnerCookie));
     }
-    if constexpr (UseMigrationProtocol) {
+    if constexpr (Protocol == EProtocol::PQv1) {
         if (maxSeqNo.Defined()) {
             init->set_last_sequence_number(*maxSeqNo);
         }
@@ -860,8 +1008,11 @@ void TWriteSessionActor<UseMigrationProtocol>::MakeAndSendInitResponse(
         init->set_cluster(FullConverter->GetCluster());
         init->set_block_format_version(0);
         if (InitialPQTabletConfig.HasCodecs()) {
-            for (const auto& codecName : InitialPQTabletConfig.GetCodecs().GetCodecs()) {
-                init->add_supported_codecs(CodecByName<UseMigrationProtocol>(codecName));
+            for (const auto codecId : InitialPQTabletConfig.GetCodecs().GetIds()) {
+                const int value = codecId + 1;
+                if (Ydb::PersQueue::V1::Codec_IsValid(value)) {
+                    init->add_supported_codecs(static_cast<Ydb::PersQueue::V1::Codec>(value));
+                }
             }
         }
     } else {
@@ -871,20 +1022,22 @@ void TWriteSessionActor<UseMigrationProtocol>::MakeAndSendInitResponse(
         }
         init->set_partition_id(Partition);
         if (InitialPQTabletConfig.HasCodecs()) {
-            for (const auto& codecName : InitialPQTabletConfig.GetCodecs().GetCodecs()) {
-                init->mutable_supported_codecs()->add_codecs(CodecByName<UseMigrationProtocol>(codecName));
+            for (const auto codecId : InitialPQTabletConfig.GetCodecs().GetIds()) {
+                init->mutable_supported_codecs()->add_codecs(static_cast<ECodec<Protocol>>(codecId + 1));
             }
         }
+        init->set_is_batching_supported(NPQ::IsTopicMessagesBatchingEnabled(ctx));
     }
 
     InitSpan.End();
     InitSpan = {};
 
-    LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session inited cookie: " << Cookie << " partition: " << Partition
-                                                      << " MaxSeqNo: " << maxSeqNo << " sessionId: " << OwnerCookie);
+    LOG_I("Session inited",
+        {"partition", Partition},
+        {"maxSeqNo", maxSeqNo});
 
     if (!Request->Write(std::move(response))) {
-        LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session v1 cookie: " << Cookie << " sessionId: " << OwnerCookie << " grpc write failed");
+        LOG_I("Session v1 grpc write failed");
         Die(ctx);
         return;
     }
@@ -896,21 +1049,21 @@ void TWriteSessionActor<UseMigrationProtocol>::MakeAndSendInitResponse(
     //init completed; wait for first data chunk
     NextRequestInited = true;
     if (!Request->Read()) {
-        LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session v1 cookie: " << Cookie << " sessionId: " << OwnerCookie << " grpc read failed");
+        LOG_I("Session v1 grpc read failed");
         Die(ctx);
         return;
     }
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::Handle(NPQ::TEvPartitionWriter::TEvInitResult::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(NPQ::TEvPartitionWriter::TEvInitResult::TPtr& ev, const TActorContext& ctx) {
     const auto& result = *ev->Get();
 
     if (State != ES_WAIT_WRITER_INIT) {
         return CloseSession("got init result but not wait for it", PersQueue::ErrorCode::ERROR, ctx);
     }
 
-    AFL_ENSURE(!result.SessionId && !result.TxId);
+    YDB_LOG_ENSURE(!result.SessionId && !result.TxId);
 
     if (!result.IsSuccess()) {
         const auto& error = result.GetError();
@@ -937,13 +1090,13 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(NPQ::TEvPartitionWriter::T
     MakeAndSendInitResponse(maxSeqNo, ctx);
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::Handle(NPQ::TEvPartitionWriter::TEvWriteAccepted::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(NPQ::TEvPartitionWriter::TEvWriteAccepted::TPtr& ev, const TActorContext& ctx) {
     if (State != ES_INITED) {
         return CloseSession("got write permission but not wait for it", PersQueue::ErrorCode::ERROR, ctx);
     }
 
-    AFL_ENSURE(!SentRequests.empty());
+    YDB_LOG_ENSURE(!SentRequests.empty());
     auto writeRequest = std::move(SentRequests.front());
 
     if (ev->Get()->Cookie != writeRequest->Cookie) {
@@ -963,7 +1116,7 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(NPQ::TEvPartitionWriter::T
     if (!NextRequestInited && BytesInflight_ < AppData(ctx)->PQConfig.GetMaxWriteSessionBytesInflight()) { //allow only one big request to be readed but not sended
         NextRequestInited = true;
         if (!Request->Read()) {
-            LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session v1 cookie: " << Cookie << " sessionId: " << OwnerCookie << " grpc read failed");
+            LOG_I("Session v1 grpc read failed");
             Die(ctx);
             return;
         }
@@ -975,8 +1128,8 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(NPQ::TEvPartitionWriter::T
     }
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::ProcessWriteResponse(
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::ProcessWriteResponse(
         const NKikimrClient::TPersQueuePartitionResponse& response, const TActorContext& ctx
 ) {
     auto writeRequest = std::move(AcceptedRequests.front());
@@ -991,7 +1144,7 @@ void TWriteSessionActor<UseMigrationProtocol>::ProcessWriteResponse(
         batchWriteResponse->add_sequence_numbers(res.GetSeqNo());
         batchWriteResponse->add_offsets(res.GetOffset());
         if (!UseDeduplication) {
-            AFL_ENSURE(!res.GetAlreadyWritten());
+            YDB_LOG_ENSURE(!res.GetAlreadyWritten());
         }
         batchWriteResponse->add_already_written(res.GetAlreadyWritten());
         stat->set_queued_in_partition_duration_ms(
@@ -1010,7 +1163,7 @@ void TWriteSessionActor<UseMigrationProtocol>::ProcessWriteResponse(
         // TODO (ildar-khisam@): validate res before filling ack fields
         ack->set_seq_no(res.GetSeqNo());
         if (res.GetAlreadyWritten()) {
-            AFL_ENSURE(UseDeduplication);
+            YDB_LOG_ENSURE(UseDeduplication);
             ack->mutable_skipped()->set_reason(Topic::StreamWriteMessage::WriteResponse::WriteAck::Skipped::REASON_ALREADY_WRITTEN);
         } else if (res.HasWrittenInTx() && res.GetWrittenInTx()) {
             ack->mutable_written_in_tx();
@@ -1045,7 +1198,7 @@ void TWriteSessionActor<UseMigrationProtocol>::ProcessWriteResponse(
         TServerMessage result;
         result.set_status(Ydb::StatusIds::SUCCESS);
 
-        if constexpr (UseMigrationProtocol) {
+        if constexpr (Protocol == EProtocol::PQv1) {
             auto batchWriteResponse = result.mutable_batch_write_response();
             batchWriteResponse->set_partition_id(Partition);
 
@@ -1079,11 +1232,18 @@ void TWriteSessionActor<UseMigrationProtocol>::ProcessWriteResponse(
                     return;
                 }
                 const auto& partitionCmdWriteResult = response.GetCmdWriteResult(partitionCmdWriteResultIndex);
-                const auto writtenSequenceNumber = userWriteRequest->Request.write_request().messages(messageIndex).seq_no();
-                if (UseDeduplication && partitionCmdWriteResult.GetSeqNo() != writtenSequenceNumber) {
+                const auto& writeMessage = userWriteRequest->Request.write_request().messages(messageIndex);
+                const auto writtenSequenceNumber = writeMessage.seq_no();
+                auto expectedPartitionSequenceNumber = writtenSequenceNumber;
+                if (userWriteRequest->Request.write_request().codec() == static_cast<i32>(Ydb::Topic::CODEC_KAFKA_BATCH)) {
+                    if (const auto header = NKafka::ReadKafkaBatchHeader(writeMessage.data())) {
+                        expectedPartitionSequenceNumber = header->BaseSequence;
+                    }
+                }
+                if (UseDeduplication && partitionCmdWriteResult.GetSeqNo() != expectedPartitionSequenceNumber) {
                     CloseSession(TStringBuilder() << "Expected partition " << Partition
                                                   << " write result for message with sequence number "
-                                                  << writtenSequenceNumber << " but got for "
+                                                  << expectedPartitionSequenceNumber << " but got for "
                                                   << partitionCmdWriteResult.GetSeqNo(), PersQueue::ErrorCode::ERROR, ctx);
                     return;
                 }
@@ -1096,7 +1256,7 @@ void TWriteSessionActor<UseMigrationProtocol>::ProcessWriteResponse(
 
         if (!Request->Write(std::move(result))) {
             // TODO: Log gRPC write error code
-            LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session v1 cookie: " << Cookie << " sessionId: " << OwnerCookie << " grpc write failed");
+            LOG_I("Session v1 grpc write failed");
             Die(ctx);
             return;
         }
@@ -1112,8 +1272,8 @@ void TWriteSessionActor<UseMigrationProtocol>::ProcessWriteResponse(
     CheckFinish(ctx);
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::Handle(NPQ::TEvPartitionWriter::TEvWriteResponse::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(NPQ::TEvPartitionWriter::TEvWriteResponse::TPtr& ev, const TActorContext& ctx) {
     const auto& result = *ev->Get();
     if (!result.IsSuccess()) {
         const auto& record = result.Record;
@@ -1142,14 +1302,14 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(NPQ::TEvPartitionWriter::T
     ProcessWriteResponse(resp, ctx);
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::Handle(NPQ::TEvPartitionWriter::TEvDisconnected::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(NPQ::TEvPartitionWriter::TEvDisconnected::TPtr& ev, const TActorContext& ctx) {
     CloseSession(TStringBuilder() << "pipe to partition's " << Partition << " tablet is dead #" << static_cast<int>(ev->Get()->ErrorCode),
              PersQueue::ErrorCode::TABLET_PIPE_DISCONNECTED, ctx);
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::Handle(TEvTabletPipe::TEvClientConnected::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(TEvTabletPipe::TEvClientConnected::TPtr& ev, const TActorContext& ctx) {
     TEvTabletPipe::TEvClientConnected *msg = ev->Get();
     //TODO: add here retries for connecting to PQRB
     if (msg->Status != NKikimrProto::OK) {
@@ -1158,28 +1318,20 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(TEvTabletPipe::TEvClientCo
     }
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev, const TActorContext& ctx) {
     //TODO: add here retries for connecting to PQRB
     CloseSession(TStringBuilder() << "pipe to tablet is dead " << ev->Get()->TabletId, PersQueue::ErrorCode::TABLET_PIPE_DISCONNECTED, ctx);
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::PrepareRequest(THolder<TEvWrite>&& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::PrepareRequest(THolder<TEvWrite>&& ev, const TActorContext& ctx) {
     const auto& writeRequest = ev->Request.write_request();
-
-    if constexpr (!UseMigrationProtocol) {
-        if (writeRequest.has_tx() && !AppData(ctx)->FeatureFlags.GetEnableTopicServiceTx()) {
-            CloseSession("Disabled transaction support for TopicService.",
-                         PersQueue::ErrorCode::ERROR, ctx);
-            return;
-        }
-    }
 
     if (PendingRequests.empty()) {
         PendingRequests.emplace_back(new TWriteRequestInfo(++NextRequestCookie, GenerateWriteSpan()));
-    } else if constexpr (!UseMigrationProtocol) {
-        AFL_ENSURE(!PendingRequests.back()->UserWriteRequests.empty());
+    } else if constexpr (Protocol == EProtocol::Topic) {
+        YDB_LOG_ENSURE(!PendingRequests.back()->UserWriteRequests.empty());
 
         auto& last = PendingRequests.back()->UserWriteRequests.back().Write->Request.write_request();
 
@@ -1194,6 +1346,13 @@ void TWriteSessionActor<UseMigrationProtocol>::PrepareRequest(THolder<TEvWrite>&
             }
         } else if (last.has_tx()) {
             PendingRequests.emplace_back(new TWriteRequestInfo(++NextRequestCookie, GenerateWriteSpan()));
+        } else if (writeRequest.has_deferred_publish() != last.has_deferred_publish()) {
+            PendingRequests.emplace_back(new TWriteRequestInfo(++NextRequestCookie, GenerateWriteSpan()));
+        } else if (writeRequest.has_deferred_publish()) {
+            if (writeRequest.deferred_publish().int_publication_id() !=
+                last.deferred_publish().int_publication_id()) {
+                PendingRequests.emplace_back(new TWriteRequestInfo(++NextRequestCookie, GenerateWriteSpan()));
+            }
         }
     }
 
@@ -1217,6 +1376,7 @@ void TWriteSessionActor<UseMigrationProtocol>::PrepareRequest(THolder<TEvWrite>&
     };
 
     ui64 maxMessageMetadataSize = 0;
+    TMaybe<TString> batchError;
     auto addData = [&](const Topic::StreamWriteMessage::WriteRequest& writeRequest, const i32 messageIndex) {
         const auto& msg = writeRequest.messages(messageIndex);
 
@@ -1233,33 +1393,42 @@ void TWriteSessionActor<UseMigrationProtocol>::PrepareRequest(THolder<TEvWrite>&
         w->SetClientDC(ClientDC);
         w->SetIgnoreQuotaDeadline(true);
 
+        FillBatchFieldsFromTopicWriteMessage(writeRequest, msg, *w);
+
         payloadSize += w->GetData().size() + w->GetSourceId().size();
 
         ui64 currMetadataSize = 0;
+        const bool isBatch = w->HasLogicalMessageCount() && w->GetLogicalMessageCount() > 1;
         for (const auto& metaItem : msg.metadata_items()) {
+            if (metaItem.key() == PARTITION_KEY_META_KEY) {
+                if (isBatch) {
+                    auto* partitionKey = w->AddPartitionKeys();
+                    partitionKey->SetKey(metaItem.value());
+                } else {
+                    w->SetChoosePartitionKey(metaItem.value());
+                }
+            }
             currMetadataSize += metaItem.key().size() + metaItem.value().size();
         }
         maxMessageMetadataSize = std::max(maxMessageMetadataSize, currMetadataSize);
     };
 
-    if constexpr (UseMigrationProtocol) {
+    if constexpr (Protocol == EProtocol::PQv1) {
         for (i32 messageIndex = 0; messageIndex != writeRequest.sequence_numbers_size(); ++messageIndex) {
             addDataMigration(writeRequest, messageIndex);
         }
     } else {
         for (i32 messageIndex = 0; messageIndex != writeRequest.messages_size(); ++messageIndex) {
             addData(writeRequest, messageIndex);
+            if (batchError) {
+                CloseSession(*batchError, PersQueue::ErrorCode::BAD_REQUEST, ctx);
+                return;
+            }
         }
     }
 
     pendingRequest->UserWriteRequests.emplace_back(std::move(ev));
     pendingRequest->ByteSize = request.ByteSize();
-
-    auto msgMetaEnabled = AppData(ctx)->FeatureFlags.GetEnableTopicMessageMeta();
-    if (!msgMetaEnabled && maxMessageMetadataSize > 0) {
-        CloseSession("Message level metadata support is disabled on server size", PersQueue::ErrorCode::BAD_REQUEST, ctx);
-        return;
-    }
 
     if (maxMessageMetadataSize > MAX_METADATA_SIZE_PER_MESSAGE) {
         CloseSession(
@@ -1282,17 +1451,17 @@ void TWriteSessionActor<UseMigrationProtocol>::PrepareRequest(THolder<TEvWrite>&
     }
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::SendWriteRequest(typename TWriteRequestInfo::TPtr&& request, const TActorContext& ctx)
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::SendWriteRequest(typename TWriteRequestInfo::TPtr&& request, const TActorContext& ctx)
 {
-    AFL_ENSURE(request->PartitionWriteRequest);
+    YDB_LOG_ENSURE(request->PartitionWriteRequest);
 
     i64 diff = 0;
     for (const auto& [w] : request->UserWriteRequests) {
         diff -= w->Request.ByteSize();
     }
 
-    AFL_ENSURE(-diff <= (i64)BytesInflight_);
+    YDB_LOG_ENSURE(-diff <= (i64)BytesInflight_);
     const auto byteSize = request->PartitionWriteRequest->Record.ByteSize();
     diff += byteSize;
     request->Span.Attribute("bytes", byteSize);
@@ -1306,8 +1475,11 @@ void TWriteSessionActor<UseMigrationProtocol>::SendWriteRequest(typename TWriteR
 
     auto [sessionId, txId] = request->GetTransactionId();
     auto event =
-        std::make_unique<NPQ::TEvPartitionWriter::TEvTxWriteRequest>(sessionId, txId,
-                                                                     std::move(request->PartitionWriteRequest));
+        std::make_unique<NPQ::TEvPartitionWriter::TEvTxWriteRequest>(
+            sessionId,
+            txId,
+            std::move(request->PartitionWriteRequest),
+            request->GetDeferredPublishOpts());
 
     ctx.Send(PartitionWriterCache, std::move(event), 0, 0, request->Span.GetTraceId());
 
@@ -1316,8 +1488,8 @@ void TWriteSessionActor<UseMigrationProtocol>::SendWriteRequest(typename TWriteR
     SentRequests.push_back(std::move(request));
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::Handle(typename TEvUpdateToken::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(typename TEvUpdateToken::TPtr& ev, const TActorContext& ctx) {
     UpdateTokenSpan = GenerateUpdateTokenSpan();
     if (State != ES_INITED) {
         CloseSession("got 'update_token_request' but write session is not initialized", PersQueue::ErrorCode::BAD_REQUEST, ctx);
@@ -1335,7 +1507,7 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(typename TEvUpdateToken::T
         serverMessage.set_status(Ydb::StatusIds::SUCCESS);
         serverMessage.mutable_update_token_response();
         if (!Request->Write(std::move(serverMessage))) {
-            LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session v1 cookie: " << Cookie << " sessionId: " << OwnerCookie << " grpc write failed");
+            LOG_I("Session v1 grpc write failed");
             Die(ctx);
             return;
         }
@@ -1354,15 +1526,15 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(typename TEvUpdateToken::T
 
     NextRequestInited = true;
     if (!Request->Read()) {
-        LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session v1 cookie: " << Cookie << " sessionId: " << OwnerCookie << " grpc read failed");
+        LOG_I("Session v1 grpc read failed");
         Die(ctx);
         return;
     }
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::Handle(NGRpcService::TGRpcRequestProxy::TEvRefreshTokenResponse::TPtr &ev , const TActorContext& ctx) {
-    LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "updating token");
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(NGRpcService::TGRpcRequestProxy::TEvRefreshTokenResponse::TPtr &ev , const TActorContext& ctx) {
+    LOG_I("Updating token");
 
     if (ev->Get()->Authenticated && ev->Get()->InternalToken && !ev->Get()->InternalToken->GetSerializedToken().empty()) {
         UpdateTokenSpan.EndOk();
@@ -1387,8 +1559,13 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(NGRpcService::TGRpcRequest
     UpdateTokenSpan = {};
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::Handle(typename TEvWrite::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(typename TEvWrite::TPtr& ev, const TActorContext& ctx) {
+    if (!AppData(ctx)->FeatureFlags.GetEnableClientModifications()) {
+        CloseSession("Client data writes are disabled", PersQueue::ErrorCode::PRECONDITION_FAILED, ctx,
+            Ydb::StatusIds::PRECONDITION_FAILED);
+        return;
+    }
     RequestNotChecked = true;
 
     if (State != ES_INITED) {
@@ -1399,7 +1576,58 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(typename TEvWrite::TPtr& e
 
     const auto& writeRequest = ev->Get()->Request.write_request();
 
-    if constexpr (UseMigrationProtocol) {
+    if constexpr (Protocol == EProtocol::Topic) {
+        if (writeRequest.has_deferred_publish()) {
+            if (!AppData(ctx)->FeatureFlags.GetEnableTopicDeferredPublish()) {
+                CloseSession(
+                    TString(NPQ::NDeferredPublish::DisabledMessage),
+                    PersQueue::ErrorCode::BAD_REQUEST,
+                    ctx,
+                    Ydb::StatusIds::UNSUPPORTED);
+                return;
+            }
+            if (writeRequest.has_tx()) {
+                CloseSession(
+                    "WriteRequest must not contain both tx and deferred_publish",
+                    PersQueue::ErrorCode::BAD_REQUEST,
+                    ctx);
+                return;
+            }
+
+            const auto& deferredPublish = writeRequest.deferred_publish();
+            if (deferredPublish.int_publication_id() == 0) {
+                CloseSession(
+                    "WriteRequest.deferred_publish.int_publication_id must be greater than 0",
+                    PersQueue::ErrorCode::BAD_REQUEST,
+                    ctx);
+                return;
+            }
+            if (deferredPublish.has_ext_publication_id()
+                && deferredPublish.ext_publication_id().size() > NPQ::NDeferredPublish::MaxDeferredPublishStringLength) {
+                CloseSession(
+                    "WriteRequest.deferred_publish.ext_publication_id is too long",
+                    PersQueue::ErrorCode::BAD_REQUEST,
+                    ctx);
+                return;
+            }
+
+            const ui64 intPublicationId = deferredPublish.int_publication_id();
+            if (deferredPublish.has_ext_publication_id()) {
+                const auto& extPublicationId = deferredPublish.ext_publication_id();
+                const auto knownExt = DeferredPublicationExtByInt.FindPtr(intPublicationId);
+                if (knownExt && *knownExt != extPublicationId) {
+                    LOG_W("Deferred publish ext_publication_id mismatch",
+                        {"intPublicationId", intPublicationId},
+                        {"expectedExtPublicationId", *knownExt},
+                        {"actualExtPublicationId", extPublicationId});
+                } else if (!knownExt) {
+                    DeferredPublicationExtByInt[intPublicationId] = extPublicationId;
+                }
+            }
+        }
+    }
+
+    if constexpr (Protocol == EProtocol::PQv1) {
     if (!AllEqual(writeRequest.sequence_numbers_size(), writeRequest.created_at_ms_size(), writeRequest.sent_at_ms_size(), writeRequest.message_sizes_size())) {
         CloseSession(TStringBuilder() << "messages meta repeated fields do not have same size, 'sequence_numbers' size is " << writeRequest.sequence_numbers_size()
             << ", 'message_sizes' size is " << writeRequest.message_sizes_size() << ", 'created_at_ms' size is " << writeRequest.created_at_ms_size()
@@ -1485,8 +1713,9 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(typename TEvWrite::TPtr& e
             }
 
             const ui32 codecID = data.codec();
+            const bool isKafkaBatch = codecID == static_cast<ui32>(Ydb::Topic::CODEC_KAFKA_BATCH);
             TString error = "unspecified (id 0)";
-            if (codecID == 0 || !ValidateWriteWithCodec(InitialPQTabletConfig, codecID - 1, error)) {
+            if (codecID == 0 || (!isKafkaBatch && !ValidateWriteWithCodec(InitialPQTabletConfig, FromTopicCodec(static_cast<NYdb::NTopic::ECodec>(codecID)), error))) {
                 CloseSession(TStringBuilder() << "bad write request - codec is invalid: " << error, PersQueue::ErrorCode::BAD_REQUEST, ctx);
                 return false;
             }
@@ -1514,9 +1743,9 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(typename TEvWrite::TPtr& e
     }
 
     if (BytesInflight_ < AppData(ctx)->PQConfig.GetMaxWriteSessionBytesInflight()) { //allow only one big request to be readed but not sended
-        AFL_ENSURE(NextRequestInited);
+        YDB_LOG_ENSURE(NextRequestInited);
         if (!Request->Read()) {
-            LOG_INFO_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "session v1 cookie: " << Cookie << " sessionId: " << OwnerCookie << " grpc read failed");
+            LOG_I("Session v1 grpc read failed");
             Die(ctx);
             return;
 
@@ -1528,15 +1757,67 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(typename TEvWrite::TPtr& e
     PrepareRequest(THolder<TEvWrite>(ev->Release()), ctx);
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const TActorContext& ctx) {
+    if (ev->Get()->ErrorCode == PersQueue::ErrorCode::CLUSTER_DISABLED
+            && ev->Get()->ClustersList) {
+        // Check the account at init once the topic schema is resolved.
+        if (!FullConverter) {
+            return;
+        }
+        TString account = FullConverter->GetAccount();
+        account.to_lower();
+        const auto& accounts = ev->Get()->ClustersList->Accounts;
+        const auto it = accounts.find(account);
+        if (it != accounts.end()) {
+            const auto& overrides = it->second.ClusterClientWriteOverrides;
+            const auto writeOverride = overrides.find(TopicsController.GetLocalCluster());
+            if (writeOverride != overrides.end() && writeOverride->second) {
+                return;
+            }
+        }
+    }
+
+    if constexpr (Protocol == EProtocol::PQv1) {
+        if (ev->Get()->ErrorCode == PersQueue::ErrorCode::PREFERRED_CLUSTER_MISMATCHED) {
+            // Wait for the resolved account; the service retries rebalancing on the next poll.
+            if (!FullConverter) {
+                return;
+            }
+            TString account = FullConverter->GetAccount();
+            account.to_lower();
+            if (ev->Get()->ClustersList) {
+                const auto& accounts = ev->Get()->ClustersList->Accounts;
+                const auto it = accounts.find(account);
+                if (it != accounts.end()) {
+                    const auto& overrides = it->second.ClusterClientWriteOverrides;
+                    const auto writeOverride = overrides.find(InitRequest.preferred_cluster());
+                    if (writeOverride != overrides.end() && !writeOverride->second) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
     CloseSession(ev->Get()->Reason, ev->Get()->ErrorCode, ctx);
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::LogSession(const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(TEvPQProxy::TEvDieIfAccountDisabled::TPtr& ev, const TActorContext& ctx) {
+    if (!FullConverter) {
+        return;
+    }
+    TString account = FullConverter->GetAccount();
+    account.to_lower();
+    if (ev->Get()->Account == account) {
+        CloseSession(ev->Get()->Reason, ev->Get()->ErrorCode, ctx);
+    }
+}
+
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::LogSession(const TActorContext& ctx) {
     TString topic_path = [this]() {
-        if constexpr (UseMigrationProtocol) {
+        if constexpr (Protocol == EProtocol::PQv1) {
             return InitRequest.topic();
         } else {
             return InitRequest.path();
@@ -1545,21 +1826,19 @@ void TWriteSessionActor<UseMigrationProtocol>::LogSession(const TActorContext& c
     if (DiscoveryConverter && DiscoveryConverter->IsValid()) {
         topic_path = DiscoveryConverter->GetPrintableString();
     }
-    LOG_INFO_S(
-            ctx, NKikimrServices::PQ_WRITE_PROXY,
-            "write session:  cookie=" << Cookie << " sessionId=" << OwnerCookie 
-                                      << " userAgent=\"" << UserAgent
-                                      << "\" ip=" << PeerName << " proto=" << ProtoName
-                                      << " user=" << (Token ? Token->GetUserSID() : "-")
-                                      << " topic=" << topic_path
-                                      << " durationSec=" << (ctx.Now() - StartTime).Seconds()
-    );
+    LOG_I("Write session: userAgent=",
+        {"userAgent", UserAgent},
+        {"ip", PeerName},
+        {"proto", ProtoName},
+        {"user", (Token ? Token->GetUserSID() : "-")},
+        {"topic", topic_path},
+        {"durationSec", (ctx.Now() - StartTime).Seconds()});
 
     LogSessionDeadline = ctx.Now() + TDuration::Hours(1) + TDuration::Seconds(rand() % 60);
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::Handle(TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx) {
     const auto tag = static_cast<EWakeupTag>(ev->Get()->Tag);
     OnWakeup(tag);
     switch (tag) {
@@ -1588,7 +1867,7 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(TEvents::TEvWakeup::TPtr& 
                 PendingQuotaRequest->QuotaSpan.EndError("Timeout");
                 PendingQuotaRequest->StartQuotaSpan(); // Start new quota span for second request
                 PendingQuotaRequest->SetSpanParamRequestedQuota();
-                AFL_ENSURE(MaybeRequestQuota(PendingQuotaRequest->RequiredQuota, EWakeupTag::RlAllowed, ctx));
+                YDB_LOG_ENSURE(MaybeRequestQuota(PendingQuotaRequest->RequiredQuota, EWakeupTag::RlAllowed, ctx));
             } else {
                 return CloseSession("Throughput limit exceeded", PersQueue::ErrorCode::OVERLOAD, ctx);
             }
@@ -1596,10 +1875,11 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(TEvents::TEvWakeup::TPtr& 
     }
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::RecheckACL(const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::RecheckACL(const TActorContext& ctx) {
     if (State != ES_INITED) {
-        LOG_ERROR_S(ctx, NKikimrServices::PQ_WRITE_PROXY, "WriteSessionActor state is wrong. Actual state '" << (int)State << "'");
+        LOG_E("WriteSessionActor state is wrong. Actual state",
+            {"state", (int)State});
         return CloseSession("erroneous internal state", PersQueue::ErrorCode::ERROR, ctx);
     }
 
@@ -1620,8 +1900,8 @@ void TWriteSessionActor<UseMigrationProtocol>::RecheckACL(const TActorContext& c
     }
 }
 
-template<bool UseMigrationProtocol>
-NWilson::TSpan TWriteSessionActor<UseMigrationProtocol>::GenerateSpan(NJaegerTracing::ERequestType subrequestType, const TStringBuf name) const {
+template <EProtocol Protocol>
+NWilson::TSpan TWriteSessionActor<Protocol>::GenerateSpan(NJaegerTracing::ERequestType subrequestType, const TStringBuf name) const {
     if (Span) {
         return Span.CreateChild(TWilsonTopic::TopicBasic, TString(name));
     }
@@ -1633,14 +1913,14 @@ NWilson::TSpan TWriteSessionActor<UseMigrationProtocol>::GenerateSpan(NJaegerTra
     }, {});
 
     if (traceId) {
-        return NWilson::TSpan(TWilsonTopic::TopicTopLevel, std::move(traceId), !UseMigrationProtocol ? TString(name)  : TStringBuilder() << name << "[migration]");
+        return NWilson::TSpan(TWilsonTopic::TopicTopLevel, std::move(traceId), Protocol == EProtocol::Topic ? TString(name)  : TStringBuilder() << name << "[migration]");
     }
 
     return {};
 }
 
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::MaybeRequestQuota(EWakeupTag tag, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::MaybeRequestQuota(EWakeupTag tag, const TActorContext& ctx) {
     if (!PendingQuotaRequest && !PendingRequests.empty()) {
         auto& pending = PendingRequests.front();
         if (MaybeRequestQuota(pending->RequiredQuota, tag, ctx, pending->QuotaSpan.GetTraceId())) {
@@ -1652,8 +1932,8 @@ void TWriteSessionActor<UseMigrationProtocol>::MaybeRequestQuota(EWakeupTag tag,
 }
 
 //explicit instantation
-template class TWriteSessionActor<true>;
-template class TWriteSessionActor<false>;
+template class TWriteSessionActor<EProtocol::PQv1>;
+template class TWriteSessionActor<EProtocol::Topic>;
 
 }
 }

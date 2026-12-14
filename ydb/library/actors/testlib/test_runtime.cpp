@@ -13,6 +13,7 @@
 #include <ydb/library/actors/interconnect/interconnect_tcp_proxy.h>
 #include <ydb/library/actors/interconnect/interconnect_proxy_wrapper.h>
 #include <ydb/library/actors/interconnect/rdma/mem_pool.h>
+#include <ydb/library/actors/util/mutex_guarded_deterministic_random_provider.h>
 #include <ydb/library/actors/util/queue_oneone_inplace.h>
 
 #include <util/generic/maybe.h>
@@ -524,7 +525,7 @@ namespace NActors {
         , DispatchCyclesCount(0)
         , DispatchedEventsCount(0)
         , NeedMonitoring(false)
-        , RandomProvider(CreateDeterministicRandomProvider(DefaultRandomSeed))
+        , RandomProvider(CreateMutexGuardedDeterministicRandomProvider(DefaultRandomSeed))
         , TimeProvider(new TTimeProvider(*this))
         , MonotonicTimeProvider(new TMonotonicTimeProvider(*this))
         , ShouldContinue()
@@ -823,6 +824,11 @@ namespace NActors {
         TDuration oldTimeout = DispatchTimeout;
         DispatchTimeout = timeout;
         return oldTimeout;
+    }
+
+    bool TTestActorRuntimeBase::SetFastSimulatedTime(bool enabled) {
+        TGuard<TMutex> guard(Mutex);
+        return std::exchange(FastSimulatedTime, enabled);
     }
 
     TDuration TTestActorRuntimeBase::SetReschedulingDelay(TDuration delay) {
@@ -1457,6 +1463,22 @@ namespace NActors {
 
             TDuration waitDelay = TDuration::MilliSeconds(10);
             dispatchTime += waitDelay;
+            if (FastSimulatedTime && !UseRealThreads && !options.Quiet) {
+                const auto now = TInstant::MicroSeconds(CurrentTimestamp);
+                bool hasScheduledWork = false;
+                for (const auto& mbox : currentMailboxes) {
+                    if (!mbox.second->IsActive(now) || !mbox.second->IsScheduledEmpty()) {
+                        hasScheduledWork = true;
+                        break;
+                    }
+                }
+                // Preserve the inspection cadence and timeout budget, including
+                // repeated RESCHEDULE, without sleeping before modelled work.
+                // With no such work, release the mutex and wait for an external send.
+                if (hasScheduledWork) {
+                    continue;
+                }
+            }
             MailboxesHasEvents.WaitT(Mutex, waitDelay);
         }
         return false;
@@ -1733,6 +1755,10 @@ namespace NActors {
     }
 
     IActor* TTestActorRuntimeBase::FindActor(const TActorId& actorId, TNodeDataBase* node) const {
+        if (actorId.IsService()) {
+            const auto it = node->LocalServicesActors.find(actorId);
+            return it != node->LocalServicesActors.end() ? it->second : nullptr;
+        }
         ui32 mailboxHint = actorId.Hint();
         ui64 localId = actorId.LocalId();
         TMailbox* mailbox = node->MailboxTable->Get(mailboxHint);
@@ -1773,11 +1799,14 @@ namespace NActors {
         }
 
         if (UseRdmaAllocator) {
-            auto memPool = NInterconnect::NRdma::CreateDummyMemPool();
+            auto memPool = NInterconnect::NRdma::CreateDummyMemPool(/*emulateRegistration=*/true);
             setup->RcBufAllocator = std::make_shared<TRdmaAllocatorWithFallback>(memPool);
         }
 
         InitActorSystemSetup(*setup, node);
+        if (SetupNodeSubSystems) {
+            SetupNodeSubSystems(nodeIndex, setup.Get());
+        }
 
         return setup;
     }
@@ -1794,6 +1823,10 @@ namespace NActors {
 
         const auto& interconnectCounters = GetCountersForComponent(node->DynamicCounters, "interconnect");
 
+        for (const auto& service : setup->LocalServices) {
+            Y_ABORT_UNLESS(!service.first || !node->LocalServicesActors.contains(service.first),
+                "setup service conflicts with a runtime local service");
+        }
         for (const auto& cmd : node->LocalServices) {
             setup->LocalServices.emplace_back(cmd.first, TActorSetupCmd(cmd.second.Actor, cmd.second.MailboxType, cmd.second.PoolId));
         }
@@ -1834,7 +1867,15 @@ namespace NActors {
             setup->Interconnect.ProxyActors[peerNodeId] = {proxyActor, TMailboxType::ReadAsFilled, InterconnectPoolId()};
         }
 
-        setup->Interconnect.ProxyWrapperFactory = CreateProxyWrapperFactory(common, InterconnectPoolId(), &InterconnectMock);
+        if (UseRealInterconnect) {
+            setup->Interconnect.ProxyWrapperFactory = CreateProxyWrapperFactory(common, InterconnectPoolId());
+        } else {
+            auto proxyCreator = [this](const ui32 nodeId, TInterconnectProxyCommon::TPtr common, IActor** self) {
+                *self = InterconnectMock.CreateProxyMock(TActivationContext::ActorSystem()->NodeId, nodeId, common);
+                return *self;
+            };
+            setup->Interconnect.ProxyWrapperFactory = CreateProxyWrapperFactory(common, InterconnectPoolId(), std::move(proxyCreator));
+        }
 
         setup->LocalServices.emplace_back(MakePollerActorId(), NActors::TActorSetupCmd(CreatePollerActor(),
             NActors::TMailboxType::Simple, InterconnectPoolId()));
@@ -1849,6 +1890,12 @@ namespace NActors {
             NActors::TActorSetupCmd loggerActorCmd(loggerActor, NActors::TMailboxType::Simple, node->GetLoggerPoolId());
             std::pair<NActors::TActorId, NActors::TActorSetupCmd> loggerActorPair(node->LogSettings->LoggerActorId, std::move(loggerActorCmd));
             setup->LocalServices.push_back(std::move(loggerActorPair));
+        }
+
+        for (const auto& service : setup->LocalServices) {
+            if (service.first) {
+                node->LocalServicesActors[service.first] = service.second.Actor.get();
+            }
         }
 
         auto actorSystem = THolder<TActorSystem>(new TActorSystem(setup, node->GetAppData(), node->LogSettings));
@@ -1871,7 +1918,7 @@ namespace NActors {
         node->ActorSystem->Start();
 
         if (!UseRealThreads) {
-            for (const auto& cmd : node->LocalServices) {
+            for (const auto& cmd : node->LocalServicesActors) {
                 auto it = ScheduleWhiteList.find(cmd.first);
                 if (it != ScheduleWhiteList.end()) {
                     if (TActorId actorId = node->ActorSystem->LookupLocalService(cmd.first)) {

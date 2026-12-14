@@ -27,7 +27,7 @@ message TSchemeShardConfig {
 
     // number of shards per table
     // 0 means default - NKikimrIndexBuilder.TIndexBuildSettings.max_shards_in_flight
-    optional uint32 MaxRestoreBuildIndexShardsInFlight = 6 [default = 1000];
+    optional uint32 MaxRestoreBuildIndexShardsInFlight = 6 [default = 32];
 
     // number of shards per table
     // database level default for TTL mechanics
@@ -41,4 +41,13 @@ message TSchemeShardConfig {
 
     // maximum time to hold an incomplete conditional erase response batch before processing
     optional uint32 CondEraseResponseBatchMaxTimeMs = 9 [default = 100];
+
+    // maximum allowed parallelism (PARALLEL=) for non-restore index build operations
+    optional uint32 MaxBuildIndexShardsInFlight = 10 [default = 1000];
+
+    // maximum recent index build operations to maintain (older ones are removed)
+    optional uint32 MaxStoredIndexBuilds = 11 [default = 1000];
+
+    // Maximum wait for initial HNSW graph construction. On expiry, use scan fallback.
+    optional uint32 HnswIndexBuildWaitTimeoutSeconds = 12 [default = 7200];
 }

@@ -1,3 +1,4 @@
+#include "yql_yt_helpers.h"
 #include "yql_yt_provider.h"
 #include "yql_yt_dq_integration.h"
 #include "yql_yt_ytflow_integration.h"
@@ -6,9 +7,11 @@
 
 #include <yt/yql/providers/yt/expr_nodes/yql_yt_expr_nodes.h>
 #include <yt/yql/providers/yt/common/yql_names.h>
+#include <yt/yql/providers/yt/lib/nile/operation_permission.h>
 #include <yql/essentials/providers/common/provider/yql_provider_names.h>
 #include <yql/essentials/providers/common/proto/gateways_config.pb.h>
 #include <yql/essentials/providers/common/activation/yql_activation.h>
+#include <yql/essentials/providers/common/config/yql_activation_policy.h>
 #include <yql/essentials/providers/common/schema/expr/yql_expr_schema.h>
 #include <yt/yql/providers/yt/gateway/qplayer/yql_yt_qplayer_gateway.h>
 
@@ -17,9 +20,9 @@
 namespace NYql {
 
 bool TYtTableDescription::Fill(
-    const TString& cluster, const TString& table, const TQContext& qContext, TExprContext& ctx,
-    IModuleResolver* moduleResolver, IUrlListerManager* urlListerManager, IRandomProvider& randomProvider,
-    bool allowViewIsolation, IUdfResolver::TPtr udfResolver) {
+    const TString& cluster, const TString& table, TExprContext& ctx,
+    TTypeAnnotationContext& types,
+    bool allowViewIsolation, const NSQLTranslation::TSqlFlags& sqlFlags) {
     const TStructExprType* type = RowSpec ? RowSpec->GetType() : nullptr;
     if (!type) {
         TVector<const TItemExprType*> items;
@@ -32,8 +35,8 @@ bool TYtTableDescription::Fill(
     }
 
     if (!TYtTableDescriptionBase::Fill(TString{YtProviderName}, cluster,
-        table, type, Meta->SqlView, Meta->SqlViewSyntaxVersion, qContext, Meta->Attrs, ctx,
-        moduleResolver, urlListerManager, randomProvider, allowViewIsolation, udfResolver)) {
+        table, type, Meta->SqlView, Meta->SqlViewSyntaxVersion, Meta->Attrs, ctx,
+        types, allowViewIsolation, sqlFlags)) {
         return false;
     }
     if (QB2RowSpec) {
@@ -69,6 +72,10 @@ void TYtTableDescription::ToYson(NYson::TYsonWriter& writer, const TString& clus
         writer.OnBooleanScalar(RowSpec && RowSpec->IsSorted());
         writer.OnKeyedItem("IsDynamic");
         writer.OnBooleanScalar(Meta->IsDynamic);
+        writer.OnKeyedItem("IsLink");
+        writer.OnBooleanScalar(Meta->IsLink);
+        writer.OnKeyedItem("HasRLS");
+        writer.OnBooleanScalar(Meta->HasRLS);
         writer.OnKeyedItem("UniqueKeys");
         writer.OnBooleanScalar(RowSpec && RowSpec->UniqueKeys);
         writer.OnKeyedItem("CanWrite");
@@ -247,12 +254,12 @@ void TYtTableDescription::SetConstraintsReady() {
 }
 
 bool TYtTableDescription::FillViews(
-    const TString& cluster, const TString& table, const TQContext& qContext, TExprContext& ctx,
-    IModuleResolver* moduleResolver, IUrlListerManager* urlListerManager, IRandomProvider& randomProvider,
-    bool allowViewIsolation, IUdfResolver::TPtr udfResolver) {
+    const TString& cluster, const TString& table, TExprContext& ctx,
+    TTypeAnnotationContext& types,
+    bool allowViewIsolation, const NSQLTranslation::TSqlFlags& sqlFlags) {
     return TYtTableDescriptionBase::FillViews(
-        TString{YtProviderName}, cluster, table, Meta->Attrs, qContext, ctx,
-        moduleResolver, urlListerManager, randomProvider, allowViewIsolation, udfResolver);
+        TString{YtProviderName}, cluster, table, Meta->Attrs, ctx,
+        types, allowViewIsolation, sqlFlags);
 }
 
 const TYtTableDescription& TYtTablesData::GetTable(const TString& cluster, const TString& table, TMaybe<ui32> epoch) const {
@@ -306,7 +313,9 @@ void TYtState::Reset() {
     LoadEpochMetadata.Clear();
     EpochDependencies.clear();
     Configuration->ClearVersions();
-    TablesData = MakeIntrusive<TYtTablesData>();
+    if (TablesData) {
+        *TablesData = {};
+    }
     AnonymousLabels.clear();
     NodeHash.clear();
     Checkpoints.clear();
@@ -314,7 +323,7 @@ void TYtState::Reset() {
     NextEpochId = 1;
     FlowDependsOnId = 0;
     if (FullCapture_) {
-        FullCapture_ = CreateYtFullCapture();
+        FullCapture_->Reset();
     }
 }
 
@@ -342,6 +351,13 @@ void TYtState::LeaveEvaluation(ui64 id) {
     }
 }
 
+void RecordActivationStat(const TString& attrName,
+                          TYtState& ytState) {
+    with_lock (ytState.StatisticsMutex) {
+        ytState.Statistics[Max<ui32>()].Entries.emplace_back(TStringBuilder() << "Activation:" << attrName, 0, 0, 0, 0, 1);
+    }
+}
+
 std::pair<std::shared_ptr<TYtState>, TStatWriter> CreateYtNativeState(IYtGateway::TPtr gateway, const TString& userName, const TString& sessionId,
     const TYtGatewayConfig* ytGatewayConfig, TIntrusivePtr<TTypeAnnotationContext> typeCtx,
     const IOptimizerFactory::TPtr& optFactory, const IDqHelper::TPtr& helper, const TYtTablesData::TPtr& tablesData, const IYtFullCapture::TPtr& fullCapture,
@@ -360,28 +376,15 @@ std::pair<std::shared_ptr<TYtState>, TStatWriter> CreateYtNativeState(IYtGateway
     ytState->YtflowOptimization_ = CreateYtYtflowOptimization(ytState);
     ytState->LayersIntegration_ = CreateYtLayersIntegration();
     ytState->FullCapture_ = fullCapture;
-
     if (ytGatewayConfig) {
-        std::unordered_set<std::string_view> groups;
-        bool isRobot = false;
-        if (ytState->Types->Credentials != nullptr) {
-            groups.insert(ytState->Types->Credentials->GetGroups().begin(), ytState->Types->Credentials->GetGroups().end());
-            isRobot = ytState->Types->Credentials->IsRobot();
-        }
-        auto filter = [userName, ytState, groups = std::move(groups), isRobot](const NYql::TAttr& attr) -> bool {
-            if (!attr.HasActivation()) {
-                return true;
-            }
-            if (NConfig::Allow(attr.GetActivation(), userName, isRobot, groups)) {
-                with_lock(ytState->StatisticsMutex) {
-                    ytState->Statistics[Max<ui32>()].Entries.emplace_back(TStringBuilder() << "Activation:" << attr.GetName(), 0, 0, 0, 0, 1);
-                }
-                return true;
-            }
-            return false;
+        auto onActivated = [ytState](const TString& attrName) {
+            return RecordActivationStat(attrName, *ytState);
         };
 
-        ytState->Configuration->Init(*ytGatewayConfig, filter, *typeCtx);
+        auto activationPolicy = NCommon::TActivationSelectionPolicy(
+            NConfig::MakeActivationFilter<TAttr>(userName, typeCtx->Credentials),
+            std::move(onActivated));
+        ytState->Configuration->Init(*ytGatewayConfig, activationPolicy, *typeCtx);
     }
 
     TYtState::TWeakPtr weakState = ytState;
@@ -418,7 +421,6 @@ TDataProviderInitializer GetYtNativeDataProviderInitializer(IYtGateway::TPtr gat
         Y_UNUSED(functionRegistry);
         Y_UNUSED(randomProvider);
         Y_UNUSED(progressWriter);
-        Y_UNUSED(operationOptions);
         Y_UNUSED(hiddenAborter);
 
         IYtFullCapture::TPtr fullCapture;
@@ -441,24 +443,53 @@ TDataProviderInitializer GetYtNativeDataProviderInitializer(IYtGateway::TPtr gat
         TStatWriter statWriter;
         std::tie(ytState, statWriter) = CreateYtNativeState(gateway, userName, sessionId, ytGatewayConfig, typeCtx, optFactory, helper, tablesData, fullCapture, qContext);
         ytState->PlanLimits = planLimits;
+        ytState->NileAllowedClusters = BuildNileOperationPermissions(gatewaysConfig, userName, operationOptions.AttrsYson);
+
+        TVector<TAttr> mrJobLabels;
+        if (ytGatewayConfig && ytGatewayConfig->HasMrJobLabel()) {
+            auto& setting = mrJobLabels.emplace_back();
+            setting.SetName("MrJobLabel");
+            setting.SetValue(ytGatewayConfig->GetMrJobLabel().GetLabel());
+            if (ytGatewayConfig->GetMrJobLabel().HasActivation()) {
+                *setting.MutableActivation() = ytGatewayConfig->GetMrJobLabel().GetActivation();
+            }
+        }
+        const auto activationPolicy = NCommon::TActivationSelectionPolicy(
+            NConfig::MakeActivationFilter<TAttr>(userName, typeCtx->Credentials),
+            [ytState](const TString& name) { RecordActivationStat(name, *ytState); });
+        const auto selectedLabels = activationPolicy.SelectAndSave<TAttr>(
+            "yt.MrJobLabel", qContext, mrJobLabels, /*hasProviderName=*/true);
 
         info.Names.insert({TString{YtProviderName}});
         info.Source = CreateYtDataSource(ytState);
         info.Sink = CreateYtDataSink(ytState);
         info.SupportFullResultDataSink = true;
-        info.OpenSession = [gateway, statWriter, qContext, fullCapture](const TString& sessionId, const TString& username,
+        info.OpenSession = [
+            gateway,
+            statWriter,
+            qContext,
+            fullCapture,
+            mrJobLabel = selectedLabels.empty() ? TString{} : selectedLabels.front().GetValue(),
+            useSecureTmp = ytState->UseSecureTmp,
+            credentials = typeCtx->Credentials
+        ](
+            const TString& sessionId, const TString& username,
             const TOperationProgressWriter& progressWriter, const TYqlOperationOptions& operationOptions,
-            TIntrusivePtr<IRandomProvider> randomProvider, TIntrusivePtr<ITimeProvider> timeProvider) {
+            TIntrusivePtr<IRandomProvider> randomProvider, TIntrusivePtr<ITimeProvider> timeProvider
+        ) {
             gateway->OpenSession(
                 IYtGateway::TOpenSessionOptions(sessionId)
                     .UserName(username)
                     .ProgressWriter(progressWriter)
                     .OperationOptions(operationOptions)
+                    .Credentials(credentials)
                     .RandomProvider(randomProvider)
                     .TimeProvider(timeProvider)
                     .StatWriter(statWriter)
                     .QContext(qContext)
                     .FullCapture(fullCapture)
+                    .UseSecureTmp(useSecureTmp)
+                    .MrJobLabel(mrJobLabel)
             );
             return NThreading::MakeFuture();
         };
@@ -468,13 +499,8 @@ TDataProviderInitializer GetYtNativeDataProviderInitializer(IYtGateway::TPtr gat
         };
 
         info.CloseSessionAsync = [ytState, gateway](const TString& sessionId) {
-            return gateway->CloseSession(IYtGateway::TCloseSessionOptions(sessionId)).Apply([ytState](const NThreading::TFuture<void>& future) {
-                // do manual cleanup; otherwise there may be dead nodes at program termination
-                // in setup with several providers
-                ytState->TablesData->CleanupCompiledSQL();
-
-                future.TryRethrow();
-            });
+            ytState->TablesData->CleanupCompiledSQL();
+            return gateway->CloseSession(IYtGateway::TCloseSessionOptions(sessionId));
         };
 
         info.TokenResolver = [ytState, gateway](const TString& url, const TString& alias) -> TString {
@@ -537,6 +563,7 @@ struct TYtDataSinkFunctions {
         Names.insert(TYtSort::CallableName());
         Names.insert(TYtCopy::CallableName());
         Names.insert(TYtMerge::CallableName());
+        Names.insert(TYtAlter::CallableName());
         Names.insert(TYtMap::CallableName());
         Names.insert(TYtReduce::CallableName());
         Names.insert(TYtMapReduce::CallableName());
@@ -544,13 +571,18 @@ struct TYtDataSinkFunctions {
         Names.insert(TYtFill::CallableName());
         Names.insert(TYtTouch::CallableName());
         Names.insert(TYtCreateTable::CallableName());
+        Names.insert(TYtCreateSymlink::CallableName());
         Names.insert(TYtDropTable::CallableName());
+        Names.insert(TYtDropSymlink::CallableName());
+        Names.insert(TYtAlterTable::CallableName());
         Names.insert(TYtCreateView::CallableName());
         Names.insert(TYtDropView::CallableName());
         Names.insert(TCoCommit::CallableName());
         Names.insert(TYtPublish::CallableName());
         Names.insert(TYtEquiJoin::CallableName());
         Names.insert(TYtStatOut::CallableName());
+        Names.insert(TYtMaterialize::CallableName());
+        Names.insert(TYtPersist::CallableName());
     }
 };
 
@@ -570,15 +602,21 @@ bool TYtState::IsHybridEnabled() const {
 }
 
 bool TYtState::IsHybridEnabledForCluster(const std::string_view& cluster) const {
+    YQL_ENSURE(cluster != YtUnspecifiedCluster);
     return Configuration->_EnableDq.Get(TString(cluster)).GetOrElse(true);
+}
+
+TDuration TYtState::GetHybridDqTimeSpentLimit() const {
+    return Configuration->HybridDqTimeSpentLimit.Get().GetOrElse(TDuration::Minutes(20));
 }
 
 bool TYtState::HybridTakesTooLong() const {
     return TimeSpentInHybrid + (HybridInFlightOprations.empty() ? TDuration::Zero() : NMonotonic::TMonotonic::Now() - HybridStartTime)
-            > Configuration->HybridDqTimeSpentLimit.Get().GetOrElse(TDuration::Minutes(20));
+            > GetHybridDqTimeSpentLimit();
 }
 
 TMaybe<TString> TYtState::ResolveClusterToken(const TString& cluster) {
+    YQL_ENSURE(cluster != YtUnspecifiedCluster);
     // todo: get token by cluster name from Auth when it will be implemented
     if (auto token = Configuration->Auth.Get()) {
         return *token;
@@ -592,7 +630,11 @@ TMaybe<TString> TYtState::ResolveClusterToken(const TString& cluster) {
         }
 
         if (auto ytTokenResolver = Gateway->GetYtTokenResolver()) {
-            return ytTokenResolver->ResolveClusterToken(cluster);
+            auto ytName = Gateway->GetClusterYtName(cluster);
+            if (!ytName) {
+                ythrow yexception() << "Unknown cluster name: " << cluster;
+            }
+            return ytTokenResolver->ResolveClusterToken(ytName, *Types->Credentials);
         }
     }
 

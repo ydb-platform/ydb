@@ -1,5 +1,7 @@
 #include "agent_impl.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT BLOB_DEPOT_AGENT
+
 namespace NKikimr::NBlobDepot {
 
     template<>
@@ -9,6 +11,8 @@ namespace NKikimr::NBlobDepot {
             const bool SuppressFooter = true;
             const bool IssueUncertainWrites = false;
 
+            enum : ui32 { MaxS3SlowDownRetries = 100 };
+
             ui32 PutsInFlight = 0;
             bool PutsIssued = false;
             bool WaitingForCommitBlobSeq = false;
@@ -17,37 +21,74 @@ namespace NKikimr::NBlobDepot {
             NKikimrBlobDepot::TEvCommitBlobSeq CommitBlobSeq;
             TBlobSeqId BlobSeqId;
             std::optional<TS3Locator> LocatorInFlight;
-            TActorId WriterActorId;
-            ui64 ConnectionInstanceOnStart;
+            ui64 ConnectionInstanceOnStart = 0;
+            ui64 PrepareS3RequestId = 0;
+            bool S3PutMayArriveLate = false;
+            ui32 S3SlowDownRetries = 0;
+            ui64 ReservedHotWriteBytes = 0;
+
+            NWilson::TSpan PrepareWriteS3Span;
+            NWilson::TSpan WriteS3Span;
+            NWilson::TSpan CommitBlobSeqSpan;
 
         public:
             using TBlobStorageQuery::TBlobStorageQuery;
 
+            // Send TEvDiscardSpoiledBlobSeq with currently spoiled BlobSeqId/LocatorInFlight (whichever is set),
+            // clear them, and optionally tag the message as caused by S3 SlowDown so the tablet arms its put throttle.
+            void SendDiscardSpoiled(bool s3SlowDown) {
+                if (!IsInFlight && !LocatorInFlight) {
+                    return;
+                }
+                // Latch this before RemoveBlobSeqFromInFlight(), which clears IsInFlight. An id the tablet has
+                // already reclaimed must not be handed back -- it no longer holds a point for it.
+                const bool returnBlobSeqId = IsInFlight && !Agent.IsBlobSeqIdExpired(BlobSeqId);
+                if (IsInFlight) {
+                    RemoveBlobSeqFromInFlight();
+                }
+                NKikimrBlobDepot::TEvDiscardSpoiledBlobSeq msg;
+                if (returnBlobSeqId) {
+                    BlobSeqId.ToProto(msg.AddItems());
+                }
+                if (LocatorInFlight && ConnectionInstanceOnStart == Agent.ConnectionInstance) {
+                    LocatorInFlight->ToProto(msg.AddS3Locators());
+                    msg.SetS3PutMayArriveLate(S3PutMayArriveLate);
+                    if (s3SlowDown) {
+                        msg.SetS3SlowDown(true);
+                    }
+                }
+                LocatorInFlight.reset();
+                S3PutMayArriveLate = false;
+                if (msg.ItemsSize() || msg.S3LocatorsSize()) {
+                    Agent.Issue(std::move(msg), nullptr, nullptr);
+                }
+            }
+
             void OnDestroy(bool success) override {
+                if (PrepareS3RequestId) {
+                    Agent.TakeOverS3Preparation(PrepareS3RequestId);
+                }
                 if (IsInFlight || LocatorInFlight) {
                     Y_ABORT_UNLESS(!success);
-                    if (IsInFlight) {
-                        RemoveBlobSeqFromInFlight();
-                    }
-                    NKikimrBlobDepot::TEvDiscardSpoiledBlobSeq msg;
-                    if (IsInFlight) {
-                        BlobSeqId.ToProto(msg.AddItems());
-                    }
-                    if (LocatorInFlight) {
-                        LocatorInFlight->ToProto(msg.AddS3Locators());
-                    }
-                    Agent.Issue(std::move(msg), this, nullptr);
+                    SendDiscardSpoiled(false);
                 }
 
-                if (WriterActorId) {
-                    TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, WriterActorId, Agent.SelfId(),
-                        nullptr, 0));
+                if (ReservedHotWriteBytes && Agent.IsConnected && ConnectionInstanceOnStart == Agent.ConnectionInstance) {
+                    Y_DEBUG_ABORT_UNLESS((TIntrusiveListItem<TQuery, TPendingHotWriteCredit>::Empty()));
+                    Agent.HotWriteCreditAvailable += std::exchange(ReservedHotWriteBytes, 0);
+                    Agent.ProcessHotWriteCreditQueue();
                 }
 
                 TBlobStorageQuery::OnDestroy(success);
             }
 
             void Initiate() override {
+                if (Agent.S3BackendSettings && Agent.S3BackendSettings->HasSyncMode()) {
+                    LimitS3Deadline(Request.Deadline);
+                    if (CheckDeadline(TActivationContext::Monotonic())) {
+                        return;
+                    }
+                }
                 if (Request.Buffer.size() > MaxBlobSize) {
                     return EndWithError(NKikimrProto::ERROR, "blob is way too big");
                 } else if (Request.Buffer.size() != Request.Id.BlobSize()) {
@@ -82,6 +123,9 @@ namespace NKikimr::NBlobDepot {
 
             void IssuePuts() {
                 Y_ABORT_UNLESS(!PutsIssued);
+                if (CheckDeadline(TActivationContext::Monotonic())) {
+                    return;
+                }
 
                 auto prepare = [&] {
                     Y_ABORT_UNLESS(CommitBlobSeq.ItemsSize() == 0);
@@ -113,9 +157,18 @@ namespace NKikimr::NBlobDepot {
                 }
                 auto& kind = it->second;
 
+                const ui64 charge = Request.Buffer.size() + (SuppressFooter ? 0 : sizeof(TVirtualGroupBlobFooter));
+                if (!Agent.EnsureHotWriteCredit(this, charge, Request.FailOnSlowDown)) {
+                    return;
+                }
+
                 std::optional<TBlobSeqId> blobSeqId = kind.Allocate(Agent);
-                STLOG(PRI_DEBUG, BLOB_DEPOT_AGENT, BDA21, "allocated BlobSeqId", (AgentId, Agent.LogId),
-                    (QueryId, GetQueryId()), (BlobSeqId, blobSeqId), (BlobId, Request.Id));
+                YDB_LOG_DEBUG("Allocated BlobSeqId",
+                    {"marker", "BDA21"},
+                    {"agentId", Agent.LogId},
+                    {"queryId", GetQueryId()},
+                    {"blobSeqId", blobSeqId},
+                    {"blobId", Request.Id});
                 if (!blobSeqId) {
                     return kind.EnqueueQueryWaitingForId(this);
                 }
@@ -127,10 +180,24 @@ namespace NKikimr::NBlobDepot {
                     IsInFlight = true;
                 }
 
-                BDEV_QUERY(BDEV09, "TEvPut_new", (U.BlobId, Request.Id), (U.BufferSize, Request.Buffer.size()),
-                    (U.HandleClass, Request.HandleClass));
+                YDB_LOG_TRACE_COMP(BLOB_DEPOT_EVENTS, "TEvPut_new",
+                    {"marker", "BDEV09"},
+                    {"VG", Agent.VirtualGroupId},
+                    {"BDT", Agent.TabletId},
+                    {"G", Agent.BlobDepotGeneration},
+                    {"Q", QueryId},
+                    {"U.BlobId", Request.Id},
+                    {"U.BufferSize", Request.Buffer.size()},
+                    {"U.HandleClass", Request.HandleClass});
 
                 auto *commitItem = prepare();
+                if (Agent.HotWriteCreditEpoch) {
+                    Y_ABORT_UNLESS(charge <= Agent.HotWriteCreditAvailable);
+                    Agent.HotWriteCreditAvailable -= charge;
+                    ReservedHotWriteBytes = charge;
+                    ConnectionInstanceOnStart = Agent.ConnectionInstance;
+                    commitItem->SetHotWriteCreditEpoch(Agent.HotWriteCreditEpoch);
+                }
                 auto *locator = commitItem->MutableBlobLocator();
                 BlobSeqId.ToProto(locator->MutableBlobSeqId());
                 //locator->SetChecksum(Crc32c(Request.Buffer.data(), Request.Buffer.size()));
@@ -147,15 +214,37 @@ namespace NKikimr::NBlobDepot {
                     footer.StoredBlobId = Request.Id;
                 }
 
+                if (EncryptionInfo && !Request.AlreadyEncrypted) {
+                    Request.Buffer = CryptPayload(Request.Buffer, Request.Id, 0);
+                }
                 auto put = [&](EBlobType type, TRope&& buffer) {
                     const auto& [id, groupId] = kind.MakeBlobId(Agent, BlobSeqId, type, 0, buffer.size());
                     Y_ABORT_UNLESS(!locator->HasGroupId() || locator->GetGroupId() == groupId);
                     locator->SetGroupId(groupId);
-                    auto ev = std::make_unique<TEvBlobStorage::TEvPut>(id, std::move(buffer), Request.Deadline, Request.HandleClass, Request.Tactic);
+                    auto ev = std::make_unique<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
+                        .BlobId = id,
+                        .Buffer = std::move(buffer),
+                        .Deadline = Request.Deadline,
+                        .HandleClass = Request.HandleClass,
+                        .Tactic = Request.Tactic,
+                        .WriteSource = Request.WriteSource,
+                        .DataKind = Request.DataKind,
+                        .IsZeroEntry = Request.IsZeroEntry,
+                    });
                     ev->ExtraBlockChecks = Request.ExtraBlockChecks;
-                    ev->ExtraBlockChecks.emplace_back(Request.Id.TabletID(), Request.Id.Generation());
-                    BDEV_QUERY(BDEV10, "TEvPut_sendToProxy", (BlobSeqId, BlobSeqId), (GroupId, groupId), (BlobId, id));
-                    Agent.SendToProxy(groupId, std::move(ev), this, nullptr);
+                    if (!Request.IgnoreBlock) {
+                        ev->ExtraBlockChecks.emplace_back(Request.Id.TabletID(), Request.Id.Generation());
+                    }
+                    YDB_LOG_TRACE_COMP(BLOB_DEPOT_EVENTS, "TEvPut_sendToProxy",
+                        {"marker", "BDEV10"},
+                        {"VG", Agent.VirtualGroupId},
+                        {"BDT", Agent.TabletId},
+                        {"G", Agent.BlobDepotGeneration},
+                        {"Q", QueryId},
+                        {"blobSeqId", BlobSeqId},
+                        {"groupId", groupId},
+                        {"blobId", id});
+                    Agent.SendToProxy(groupId, std::move(ev), this, nullptr, Span.GetTraceId());
                     Agent.BytesWritten += id.BlobSize();
                     ++PutsInFlight;
                 };
@@ -190,18 +279,28 @@ namespace NKikimr::NBlobDepot {
                     item->ClearUncertainWrite();
                 }
 
-                STLOG(PRI_DEBUG, BLOB_DEPOT_AGENT, BDA30, "IssueCommitBlobSeq", (AgentId, Agent.LogId),
-                    (QueryId, GetQueryId()), (UncertainWrite, uncertainWrite), (Msg, CommitBlobSeq));
+                YDB_LOG_DEBUG("IssueCommitBlobSeq",
+                    {"marker", "BDA30"},
+                    {"agentId", Agent.LogId},
+                    {"queryId", GetQueryId()},
+                    {"uncertainWrite", uncertainWrite},
+                    {"msg", CommitBlobSeq});
 
-                Agent.Issue(CommitBlobSeq, this, nullptr);
+                CommitBlobSeqSpan = NWilson::TSpan(TWilsonBlobDepot::AgentInternals, Span.GetTraceId(),
+                    "BlobDepotAgent.CommitBlobSeq", NWilson::EFlags::AUTO_END);
+
+                Agent.Issue(CommitBlobSeq, this, nullptr, CommitBlobSeqSpan.GetTraceId());
+                ReservedHotWriteBytes = 0; // The commit now owns the credit, including on failure.
 
                 Y_ABORT_UNLESS(!WaitingForCommitBlobSeq);
                 WaitingForCommitBlobSeq = true;
             }
 
             void RemoveBlobSeqFromInFlight() {
-                STLOG(PRI_DEBUG, BLOB_DEPOT_AGENT, BDA32, "RemoveBlobSeqFromInFlight", (AgentId, Agent.LogId),
-                    (QueryId, GetQueryId()));
+                YDB_LOG_DEBUG("RemoveBlobSeqFromInFlight",
+                    {"marker", "BDA32"},
+                    {"agentId", Agent.LogId},
+                    {"queryId", GetQueryId()});
 
                 Y_ABORT_UNLESS(IsInFlight);
                 IsInFlight = false;
@@ -214,19 +313,24 @@ namespace NKikimr::NBlobDepot {
                 }
                 auto& kind = it->second;
                 const size_t numErased = kind.WritesInFlight.erase(BlobSeqId);
-                Y_ABORT_UNLESS(numErased || BlobSeqId.Generation < Agent.BlobDepotGeneration);
+                Y_ABORT_UNLESS(numErased || BlobSeqId.Generation < Agent.BlobDepotGeneration ||
+                    Agent.IsBlobSeqIdExpired(BlobSeqId));
             }
 
             void OnUpdateBlock() override {
                 CheckBlocks(); // just restart request
             }
 
-            void OnIdAllocated(bool success) override {
+            void OnIdAllocated(bool success, const TString& errorReason) override {
                 if (success) {
                     IssuePuts();
                 } else {
-                    EndWithError(NKikimrProto::ERROR, "out of space");
+                    EndWithError(NKikimrProto::ERROR, errorReason);
                 }
+            }
+
+            void OnHotWriteCredit() override {
+                IssuePuts();
             }
 
             void ProcessResponse(ui64 /*id*/, TRequestContext::TPtr context, TResponse response) override {
@@ -236,6 +340,10 @@ namespace NKikimr::NBlobDepot {
                     },
                     [&](TEvBlobDepot::TEvCommitBlobSeqResult *ev) {
                         HandleCommitBlobSeqResult(std::move(context), ev->Record);
+                    },
+                    [&](TS3PutResult& result) {
+                        S3PutMayArriveLate = result.MayArriveLate;
+                        OnPutS3ObjectResponse(std::move(result.Error), result.SlowDown);
                     },
                     [&](TTabletDisconnected) {
                         EndWithError(NKikimrProto::ERROR, "BlobDepot tablet disconnected");
@@ -250,11 +358,21 @@ namespace NKikimr::NBlobDepot {
             }
 
             void HandlePutResult(TRequestContext::TPtr /*context*/, TEvBlobStorage::TEvPutResult& msg) {
-                STLOG(PRI_DEBUG, BLOB_DEPOT_AGENT, BDA22, "TEvPutResult", (AgentId, Agent.LogId),
-                    (QueryId, GetQueryId()), (Msg, msg));
+                YDB_LOG_DEBUG("TEvPutResult",
+                    {"marker", "BDA22"},
+                    {"agentId", Agent.LogId},
+                    {"queryId", GetQueryId()},
+                    {"msg", msg});
 
-                BDEV_QUERY(BDEV11, "TEvPut_resultFromProxy", (BlobId, msg.Id), (Status, msg.Status),
-                    (ErrorReason, msg.ErrorReason));
+                YDB_LOG_TRACE_COMP(BLOB_DEPOT_EVENTS, "TEvPut_resultFromProxy",
+                    {"marker", "BDEV11"},
+                    {"VG", Agent.VirtualGroupId},
+                    {"BDT", Agent.TabletId},
+                    {"G", Agent.BlobDepotGeneration},
+                    {"Q", QueryId},
+                    {"blobId", msg.Id},
+                    {"status", msg.Status},
+                    {"errorReason", msg.ErrorReason});
 
                 if (msg.Status == NKikimrProto::OK && msg.WrittenBeyondBarrier) {
                     WrittenBeyondBarrier = true;
@@ -265,12 +383,22 @@ namespace NKikimr::NBlobDepot {
                     EndWithError(msg.Status, std::move(msg.ErrorReason));
                 } else if (PutsInFlight) {
                     // wait for all puts to complete
+                } else if (!Agent.IsConnected) {
+                    // Registration may invalidate this id. Do not queue a commit on the reconnecting pipe before
+                    // RegisterAgentResult has supplied the current generation and expired steps.
+                    EndWithError(NKikimrProto::ERROR, "BlobDepot tablet disconnected during write");
                 } else if (BlobSeqId.Generation != Agent.BlobDepotGeneration) {
                     // FIXME: although this is error now, we can handle this in the future, when BlobDepot picks records
                     // on restarts; it may have scanned written record and already updated it in its local database;
                     // however, if it did not, we can't try to commit this records as it may be already scheduled for
                     // garbage collection by the tablet
                     EndWithError(NKikimrProto::ERROR, "BlobDepot tablet was restarting during write");
+                } else if (ReservedHotWriteBytes && ConnectionInstanceOnStart != Agent.ConnectionInstance) {
+                    EndWithError(NKikimrProto::ERROR, "hot write credit was reclaimed after disconnect");
+                } else if (Agent.IsBlobSeqIdExpired(BlobSeqId)) {
+                    // we were disconnected long enough for the tablet to reclaim this id and it may already have
+                    // collected the blob we have just written, so this put cannot be committed
+                    EndWithError(NKikimrProto::ERROR, "BlobSeqId was reclaimed by BlobDepot while agent was disconnected");
                 } else if (!IssueUncertainWrites) { // proceed to second phase
                     IssueCommitBlobSeq(false);
                     RemoveBlobSeqFromInFlight();
@@ -280,17 +408,29 @@ namespace NKikimr::NBlobDepot {
             }
 
             void HandleCommitBlobSeqResult(TRequestContext::TPtr /*context*/, NKikimrBlobDepot::TEvCommitBlobSeqResult& msg) {
-                STLOG(PRI_DEBUG, BLOB_DEPOT_AGENT, BDA31, "TEvCommitBlobSeqResult", (AgentId, Agent.LogId),
-                    (QueryId, GetQueryId()), (Msg, msg));
+                YDB_LOG_DEBUG("TEvCommitBlobSeqResult",
+                    {"marker", "BDA31"},
+                    {"agentId", Agent.LogId},
+                    {"queryId", GetQueryId()},
+                    {"msg", msg});
 
                 Y_ABORT_UNLESS(WaitingForCommitBlobSeq);
                 WaitingForCommitBlobSeq = false;
 
                 Y_ABORT_UNLESS(msg.ItemsSize() == 1);
                 auto& item = msg.GetItems(0);
-                if (const auto status = item.GetStatus(); status != NKikimrProto::OK && status != NKikimrProto::RACE) {
+                if (const auto status = item.GetStatus(); status != NKikimrProto::OK &&
+                        (status != NKikimrProto::RACE || msg.HasBridgeGroupGeneration())) {
+                    if (CommitBlobSeqSpan) {
+                        CommitBlobSeqSpan.EndError(item.GetErrorReason());
+                    }
+
                     EndWithError(item.GetStatus(), item.GetErrorReason());
                 } else {
+                    if (CommitBlobSeqSpan) {
+                        CommitBlobSeqSpan.EndOk();
+                    }
+
                     // it's okay to treat RACE as OK here since values are immutable in Virtual Group mode
                     CheckIfFinished();
                 }
@@ -304,14 +444,27 @@ namespace NKikimr::NBlobDepot {
 
             void EndWithError(NKikimrProto::EReplyStatus status, const TString& errorReason) {
                 if (BlobSeqId) {
-                    BDEV_QUERY(BDEV12, "TEvPut_end", (Status, status), (ErrorReason, errorReason));
+                    YDB_LOG_TRACE_COMP(BLOB_DEPOT_EVENTS, "TEvPut_end",
+                        {"marker", "BDEV12"},
+                        {"VG", Agent.VirtualGroupId},
+                        {"BDT", Agent.TabletId},
+                        {"G", Agent.BlobDepotGeneration},
+                        {"Q", QueryId},
+                        {"status", status},
+                        {"errorReason", errorReason});
                 }
                 TBlobStorageQuery::EndWithError(status, errorReason);
             }
 
             void EndWithSuccess() {
                 if (BlobSeqId) {
-                    BDEV_QUERY(BDEV13, "TEvPut_end", (Status, NKikimrProto::OK));
+                    YDB_LOG_TRACE_COMP(BLOB_DEPOT_EVENTS, "TEvPut_end",
+                        {"marker", "BDEV13"},
+                        {"VG", Agent.VirtualGroupId},
+                        {"BDT", Agent.TabletId},
+                        {"G", Agent.BlobDepotGeneration},
+                        {"Q", QueryId},
+                        {"status", NKikimrProto::OK});
                 }
 
                 if (IssueUncertainWrites) { // send a notification
@@ -335,6 +488,10 @@ namespace NKikimr::NBlobDepot {
             // writing directly to S3
 
             void IssueS3Put() {
+                LimitS3Deadline(Request.Deadline);
+                if (CheckDeadline(TActivationContext::Monotonic())) {
+                    return;
+                }
                 NKikimrBlobDepot::TEvPrepareWriteS3 query;
                 auto *item = query.AddItems();
                 item->SetKey(Request.Id.AsBinaryString());
@@ -344,62 +501,154 @@ namespace NKikimr::NBlobDepot {
                     p->SetGeneration(generation);
                 }
                 item->SetLen(Request.Id.BlobSize());
-                Agent.Issue(query, this, nullptr);
+
+                PrepareWriteS3Span = NWilson::TSpan(TWilsonBlobDepot::AgentInternals, Span.GetTraceId(),
+                    "BlobDepotAgent.PrepareWriteS3", NWilson::EFlags::AUTO_END);
+                if (PrepareWriteS3Span && S3SlowDownRetries) {
+                    PrepareWriteS3Span.Attribute("slow_down_retry", S3SlowDownRetries);
+                }
+
+                ConnectionInstanceOnStart = Agent.ConnectionInstance;
+                PrepareS3RequestId = Agent.Issue(query, this, nullptr, PrepareWriteS3Span.GetTraceId());
             }
 
             void HandlePrepareWriteS3Result(TRequestContext::TPtr /*context*/, NKikimrBlobDepot::TEvPrepareWriteS3Result& msg) {
 #ifndef KIKIMR_DISABLE_S3_OPS
+                PrepareS3RequestId = 0;
                 Y_ABORT_UNLESS(msg.ItemsSize() == 1);
                 const auto& item = msg.GetItems(0);
+                if (item.GetStatus() == NKikimrProto::OK) {
+                    LocatorInFlight = TS3Locator::FromProto(item.GetS3Locator());
+                }
+                if (CheckDeadline(TActivationContext::Monotonic())) {
+                    return;
+                }
                 if (item.GetStatus() != NKikimrProto::OK) {
+                    if (PrepareWriteS3Span) {
+                        PrepareWriteS3Span.EndError(item.GetErrorReason());
+                    }
+
                     return EndWithError(item.GetStatus(), item.GetErrorReason());
+                }
+                if (PrepareWriteS3Span) {
+                    PrepareWriteS3Span.EndOk();
                 }
 
                 auto *commitItem = CommitBlobSeq.MutableItems(0);
                 auto *locator = commitItem->MutableS3Locator();
                 locator->CopyFrom(item.GetS3Locator());
 
-                LocatorInFlight.emplace(TS3Locator::FromProto(*locator));
+                TString key = LocatorInFlight->MakeObjectName(Agent.S3BasePath);
 
-                const TS3Locator temp = TS3Locator::FromProto(*locator);
-                TString key = temp.MakeObjectName(Agent.S3BasePath);
+                YDB_LOG_DEBUG("Starting WriteActor",
+                    {"marker", "BDA54"},
+                    {"agentId", Agent.LogId},
+                    {"queryId", GetQueryId()},
+                    {"key", key});
 
-                STLOG(PRI_DEBUG, BLOB_DEPOT_AGENT, BDA54, "starting WriteActor", (AgentId, Agent.LogId),
-                    (QueryId, GetQueryId()), (Key, key));
+                WriteS3Span = NWilson::TSpan(TWilsonBlobDepot::AgentInternals, Span.GetTraceId(),
+                    "BlobDepotAgent.WriteS3", NWilson::EFlags::AUTO_END);
+                if (WriteS3Span) {
+                    WriteS3Span.Attribute("size", static_cast<i64>(Request.Buffer.size()));
+                }
 
-                WriterActorId = IssueWriteS3(std::move(key), std::move(Request.Buffer), Request.Id, temp);
-
-                ConnectionInstanceOnStart = Agent.ConnectionInstance;
+                // Pass a copy so Request.Buffer remains intact for potential SlowDown-driven retries.
+                S3PutMayArriveLate = true;
+                IssueWriteS3(std::move(key), TRope(Request.Buffer), Request.Id, *LocatorInFlight);
 #else
                 Y_UNUSED(msg);
                 Y_ABORT("S3 is not supported");
 #endif
             }
 
-            void OnPutS3ObjectResponse(std::optional<TString>&& error) override {
-                STLOG(error ? PRI_WARN : PRI_DEBUG, BLOB_DEPOT_AGENT, BDA53, "OnPutS3ObjectResponse",
-                    (AgentId, Agent.LogId), (QueryId, GetQueryId()), (Error, error));
+            void OnPutS3ObjectResponse(std::optional<TString>&& error, bool slowDown) {
+                YDB_LOG_TRACE_COMP(BLOB_DEPOT_EVENTS, "Written_to_S3",
+                    {"marker", "BDEV37"},
+                    {"VG", Agent.VirtualGroupId},
+                    {"BDT", Agent.TabletId},
+                    {"G", Agent.BlobDepotGeneration},
+                    {"Q", QueryId},
+                    {"blobId", Request.Id},
+                    {"locator", LocatorInFlight});
+                YDB_LOG_COMP(error ? PRI_WARN : PRI_DEBUG, BLOB_DEPOT_AGENT, "OnPutS3ObjectResponse",
+                    {"marker", "BDA53"},
+                    {"agentId", Agent.LogId},
+                    {"queryId", GetQueryId()},
+                    {"error", error},
+                    {"slowDown", slowDown});
 
-                WriterActorId = {};
+                if (WriteS3Span) {
+                    if (error) {
+                        if (slowDown) {
+                            WriteS3Span.Attribute("slow_down", true);
+                        }
+
+                        WriteS3Span.EndError(*error);
+                    } else {
+                        WriteS3Span.EndOk();
+                    }
+                }
 
                 if (ConnectionInstanceOnStart != Agent.ConnectionInstance) {
                     error = "BlobDepot tablet disconnected";
+                    slowDown = false;
                     LocatorInFlight.reset(); // prevent discarding this locator
                 }
+                if (CheckDeadline(TActivationContext::Monotonic())) {
+                    return;
+                }
 
-                if (error) {
-                    ++*Agent.S3PutsError;
-
-                    // LocatorInFlight is not reset here on purpose: OnDestroy will generate spoiled blob message to the
-                    // tablet
-                    EndWithError(NKikimrProto::ERROR, TStringBuilder() << "failed to put object to S3: " << *error);
-                } else {
+                if (!error) {
                     ++*Agent.S3PutsOk;
                     *Agent.S3PutBytesOk += LocatorInFlight->Len;
 
+                    CommitBlobSeq.MutableItems(0)->SetS3PutMayArriveLate(S3PutMayArriveLate);
                     LocatorInFlight.reset();
                     IssueCommitBlobSeq(false);
+                    return;
                 }
+
+                ++*Agent.S3PutsError;
+                if (slowDown) {
+                    ++*Agent.S3PutsSlowDown;
+                }
+
+                if (slowDown && !Request.FailOnSlowDown && S3SlowDownRetries < MaxS3SlowDownRetries) {
+                    // Transparent retry: report SlowDown to the tablet via the discard message, then immediately
+                    // re-issue TEvPrepareWriteS3. Pipe ordering guarantees the discard (which arms throttling) is
+                    // processed before the retry, so the retry will be parked by the tablet until backoff clears.
+                    YDB_LOG_TRACE_COMP(BLOB_DEPOT_EVENTS, "S3_put_slow_down",
+                        {"marker", "BDEV41"},
+                        {"VG", Agent.VirtualGroupId},
+                        {"BDT", Agent.TabletId},
+                        {"G", Agent.BlobDepotGeneration},
+                        {"Q", QueryId},
+                        {"locator", LocatorInFlight},
+                        {"retry", S3SlowDownRetries});
+                    ++S3SlowDownRetries;
+                    SendDiscardSpoiled(/*s3SlowDown=*/true);
+                    // Reset the per-attempt S3Locator from CommitBlobSeq so HandlePrepareWriteS3Result repopulates it.
+                    if (CommitBlobSeq.ItemsSize()) {
+                        CommitBlobSeq.MutableItems(0)->ClearS3Locator();
+                    }
+                    IssueS3Put();
+                    return;
+                }
+
+                if (slowDown) {
+                    // Either fail-fast was requested or we ran out of retries. Discard the spoiled locator with the
+                    // SlowDown flag so other agents still get throttled, then fail the query.
+                    SendDiscardSpoiled(/*s3SlowDown=*/true);
+                    const TString reason = Request.FailOnSlowDown
+                        ? TString("SlowDown")
+                        : TStringBuilder() << "too many S3 SlowDown retries: " << *error;
+                    EndWithError(NKikimrProto::ERROR, reason);
+                    return;
+                }
+
+                // Generic (non-SlowDown) error: LocatorInFlight is not reset here on purpose -- OnDestroy will
+                // generate a spoiled blob message to the tablet.
+                EndWithError(NKikimrProto::ERROR, TStringBuilder() << "failed to put object to S3: " << *error);
             }
         };
 

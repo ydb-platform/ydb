@@ -5,18 +5,19 @@
 #include <ydb/core/tx/columnshard/engines/scheme/versions/abstract_scheme.h>
 
 namespace NKikimr::NOlap {
-    
+
 class TActivityChecker {
 private:
     TAtomicCounter ActiveFlag;
     TString ErrorMessage;
     TMutex Mutex;
-    
+
 public:
     TActivityChecker()
         : ActiveFlag(1)
-    {}
-    
+    {
+    }
+
     void StopWriting(const TString& errorMessage) {
         {
             TGuard<TMutex> guard(Mutex);
@@ -24,7 +25,7 @@ public:
         }
         ActiveFlag = 0;
     }
-    
+
     const TString GetErrorMessage() const {
         TGuard<TMutex> guard(Mutex);
         return ErrorMessage;
@@ -50,12 +51,13 @@ private:
     const std::shared_ptr<TActivityChecker> ActivityChecker;
     YDB_READONLY(bool, NoTxWrite, false);
     YDB_READONLY(bool, IsBulk, false);
+    YDB_READONLY(bool, PassWriteGate, false);
 
 public:
     void MergeFrom(const TWritingContext& newContext) {
-        AFL_VERIFY(TabletId == newContext.TabletId);
-        AFL_VERIFY(TabletActorId == newContext.TabletActorId);
-        AFL_VERIFY(ActualSchema->GetVersion() == newContext.ActualSchema->GetVersion());
+        YDB_LOG_VERIFY(TabletId == newContext.TabletId);
+        YDB_LOG_VERIFY(TabletActorId == newContext.TabletActorId);
+        YDB_LOG_VERIFY(ActualSchema->GetVersion() == newContext.ActualSchema->GetVersion());
         if (ApplyToSnapshot < newContext.ApplyToSnapshot) {
             ApplyToSnapshot = newContext.ApplyToSnapshot;
         }
@@ -75,9 +77,10 @@ public:
 
     TWritingContext(const ui64 tabletId, const NActors::TActorId& tabletActorId, const std::shared_ptr<ISnapshotSchema>& actualSchema,
         const std::shared_ptr<IStoragesManager>& operators, const std::shared_ptr<NColumnShard::TSplitterCounters>& splitterCounters,
-        const std::shared_ptr<NColumnShard::TWriteCounters>& writingCounters, const TSnapshot& applyToSnapshot, const std::optional<ui64>& lockId, const std::optional<NKikimrDataEvents::ELockMode>& lockMode,
+        const std::shared_ptr<NColumnShard::TWriteCounters>& writingCounters, const TSnapshot& applyToSnapshot,
+        const std::optional<ui64>& lockId, const std::optional<NKikimrDataEvents::ELockMode>& lockMode,
         const std::shared_ptr<TActivityChecker>& activityChecker, const bool noTxWrite, const NActors::TActorId& bufferizationPortionsActorId,
-        const bool isBulk)
+        const bool isBulk, const bool passWriteGate)
         : TabletId(tabletId)
         , BufferizationPortionsActorId(bufferizationPortionsActorId)
         , TabletActorId(tabletActorId)
@@ -91,8 +94,9 @@ public:
         , ActivityChecker(activityChecker)
         , NoTxWrite(noTxWrite)
         , IsBulk(isBulk)
+        , PassWriteGate(passWriteGate)
     {
-        AFL_VERIFY(ActivityChecker);
+        YDB_LOG_VERIFY(ActivityChecker);
     }
 };
 }   // namespace NKikimr::NOlap

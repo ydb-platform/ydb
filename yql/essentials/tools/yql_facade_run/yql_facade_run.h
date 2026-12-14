@@ -11,6 +11,7 @@
 #include <yql/essentials/core/qplayer/storage/interface/yql_qstorage.h>
 #include <yql/essentials/core/layers/remote_layer_provider.h>
 #include <yql/essentials/public/langver/yql_langver.h>
+#include <yql/essentials/providers/common/udf_resolve/yql_outproc_udf_resolver.h>
 #include <yql/essentials/utils/log/log.h>
 
 #include <library/cpp/getopt/last_getopt.h>
@@ -31,6 +32,7 @@ class IFunctionRegistry;
 namespace NYql {
 class TFileStorageConfig;
 class TGatewaysConfig;
+class TStaticGatewaysConfig;
 } // namespace NYql
 
 namespace NYql::NProto {
@@ -86,11 +88,13 @@ public:
     TString OperationId;
     TQContext QPlayerContext;
 
-    THashSet<TString> SqlFlags;
+    NSQLTranslation::TExtendedSqlFlags SqlFlags;
     ui16 SyntaxVersion = 1;
+    TMaybe<TString> Syntax;
     bool AnsiLexer = false;
     bool TestAntlr4 = false;
     bool AssumeYdbOnClusterWithSlash = false;
+    bool AutoUseYqlLibs = false;
     bool TestSqlFormat = false;
     bool TestLexers = false;
     bool TestComplete = false;
@@ -115,24 +119,27 @@ public:
     IOutputStream* ExprStream = nullptr;
     IOutputStream* ResultStream = nullptr;
     IOutputStream* StatStream = nullptr;
+    TString FlexibleStatsFile;
 
     NYql::TUserDataTable DataTable;
     TVector<TString> UdfsPaths;
     TString Params;
+    TProjectSettings ProjectSettings;
     TString YsonAttrs;
     NUdf::EValidateMode ValidateMode = NUdf::EValidateMode::Greedy;
     TCredentials::TPtr Credentials = MakeIntrusive<TCredentials>();
 
     THashSet<TString> GatewayTypes;
-    TString UdfResolverPath;
+    NCommon::TOutProcUdfResolverOptions UdfResolverOptions;
     TString UdfResolverLog;
-    bool UdfResolverFilterSyscalls = false;
     bool ScanUdfs = false;
+    TString UdfBridgePath;
     THolder<NYqlMountConfig::TMountConfig> MountConfig;
     THolder<TGatewaysConfig> GatewaysConfig;
+    THolder<TStaticGatewaysConfig> StaticGatewaysConfig;
     THolder<TFileStorageConfig> FsConfig;
     THolder<NProto::TPgExtensions> PgExtConfig;
-    TMaybe<TString> GatewaysPatch;
+    THolder<TGatewaysConfig> GatewaysPatch;
 
     // No command line options for these settings. Should be configured in the inherited class
     bool NoDebug = false;
@@ -143,11 +150,14 @@ public:
     bool EnableResultPosition = false;
     bool EnableCredentials = false;
     bool EnableQPlayer = false;
-    bool OptimizeLibs = true;
+    // Single-shot runners do not reuse mounted libraries across programs.
+    bool OptimizeLibs = false;
     bool CustomTests = false;
     bool EnableLineage = false;
+    bool FuzzUntypedLambda = false;
+    bool FuzzUniversal = false;
 
-    void Parse(int argc, const char* argv[]);
+    void Parse(int argc, const char** argv);
 
     void AddOptExtension(std::function<void(NLastGetopt::TOpts& opts)> optExtender) {
         OptExtenders_.push_back(std::move(optExtender));
@@ -189,7 +199,7 @@ public:
     explicit TFacadeRunner(TString name);
     ~TFacadeRunner();
 
-    int Main(int argc, const char* argv[]);
+    int Main(int argc, const char** argv);
 
     void AddFsDownloadFactory(std::function<NFS::IDownloaderPtr()> factory) {
         FsDownloadFactories_.push_back(std::move(factory));
@@ -232,11 +242,13 @@ public:
     }
 
 protected:
-    virtual int DoMain(int argc, const char* argv[]);
+    virtual int DoMain(int argc, const char** argv);
     virtual int DoRun(TProgramFactory& factory);
     virtual TProgram::TStatus DoRunProgram(TProgramPtr program);
 
 private:
+    int ExecuteProgram(const TProgramPtr& program);
+
     TString Name_;
     std::vector<std::function<NFS::IDownloaderPtr()>> FsDownloadFactories_;
     std::vector<std::function<TDataProviderInitializer()>> ProviderFactories_;

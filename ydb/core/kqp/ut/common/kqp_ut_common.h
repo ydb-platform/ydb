@@ -3,10 +3,12 @@
 #include <ydb/core/testlib/test_client.h>
 #include <ydb/core/kqp/federated_query/kqp_federated_query_helpers.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/library/testlib/common/test_utils.h>
 #include <ydb/library/yql/providers/s3/actors_factory/yql_s3_actors_factory.h>
 #include <yql/essentials/core/issue/yql_issue.h>
 #include <ydb/public/lib/yson_value/ydb_yson_value.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/query/client.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/retry/retry.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_scripting.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
@@ -14,11 +16,14 @@
 #include <ydb/library/testlib/helpers.h>
 #include <library/cpp/yson/node/node_io.h>
 #include <library/cpp/json/json_reader.h>
+#include <library/cpp/logger/backend.h>
 #include <library/cpp/testing/unittest/tests_data.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/yson/writer.h>
 #include <library/cpp/threading/future/async.h>
 
+#include <memory>
+#include <optional>
 
 template <bool ForceVersionV1>
 TString MakeQuery(const TString& tmpl) {
@@ -38,13 +43,29 @@ const TString KikimrDefaultUtDomainRoot = "Root";
 
 extern const TString EXPECTED_EIGHTSHARD_VALUE1;
 
+using TTestLogSettings = NTestUtils::TTestLogSettings;
 
-struct TTestLogSettings {
-    NLog::EPriority DefaultLogPriority = NLog::PRI_WARN;
-    std::unordered_map<NKikimrServices::EServiceKikimr, NLog::EPriority> LogPriorities;
-    bool Freeze = false;
+// A copyable handle to shared capture state; backends own the same state.
+class TCapturedLog final {
+public:
+    explicit TCapturedLog(bool appendNewline = false);
 
-    TTestLogSettings& AddLogPriority(NKikimrServices::EServiceKikimr service, NLog::EPriority priority);
+    // Copy rvalues as well so the source handle keeps its shared state.
+    TCapturedLog(const TCapturedLog&) = default;
+    TCapturedLog& operator=(const TCapturedLog&) = default;
+
+    // Copies the buffer under the lock; parsing the returned copy does not block log writers.
+    // It includes records already written, not records queued in logger actors.
+    TString Snapshot() const;
+
+    // Every backend shares both the buffer's lifetime and its mutex.
+    THolder<TLogBackend> CreateBackend() const;
+
+private:
+    class TSynchronizedStreamLogBackend;
+    struct TState;
+
+    std::shared_ptr<TState> State_;
 };
 
 struct TKikimrSettings: public TTestFeatureFlagsHolder<TKikimrSettings> {
@@ -58,7 +79,6 @@ private:
         FeatureFlags.SetEnableSparsedColumns(true);
         FeatureFlags.SetEnableWritePortionsOnInsert(true);
         FeatureFlags.SetEnableParameterizedDecimal(true);
-        FeatureFlags.SetEnableTopicAutopartitioningForCDC(true);
         FeatureFlags.SetEnableTopicMessageLevelParallelism(true);
         FeatureFlags.SetEnableFollowerStats(true);
         FeatureFlags.SetEnableColumnStore(true);
@@ -80,16 +100,22 @@ public:
     TString AuthToken;
     TString DomainRoot = KikimrDefaultUtDomainRoot;
     ui32 NodeCount = 1;
+    ui32 DynamicNodeCount = 0;
     bool WithSampleTables = true;
     bool UseRealThreads = true;
+    bool UseRealInterconnect = false;
     bool EnableForceFollowers = false;
     bool EnableScriptExecutionBackgroundChecks = true;
+    bool NeedsStatsCollectors = false;
     TDuration KeepSnapshotTimeout = TDuration::Zero();
-    IOutputStream* LogStream = nullptr;
+    std::optional<TCapturedLog> LogCapture;
+    TVector<TString> StoragePoolTypes;
     TMaybe<NFake::TStorage> Storage = Nothing();
     bool InitFederatedQuerySetupFactory = false;
     NKqp::IKqpFederatedQuerySetupFactory::TPtr FederatedQuerySetupFactory = std::make_shared<NKqp::TKqpFederatedQuerySetupFactoryNoop>();
-    NKqp::IDescribeSchemaSecretsServiceFactory::TPtr DescribeSchemaSecretsServiceFactory = std::make_shared<NKqp::TDescribeSchemaSecretsServiceFactory>();
+    NSecret::IDescribeSchemaSecretsServiceFactory::TPtr DescribeSchemaSecretsServiceFactory =
+        std::make_shared<NSecret::TDescribeSchemaSecretsServiceFactory>();
+    std::shared_ptr<NKqp::IQueryReplayBackendFactory> QueryReplayBackendFactory;
     NMonitoring::TDynamicCounterPtr CountersRoot = MakeIntrusive<NMonitoring::TDynamicCounters>();
     std::shared_ptr<NYql::NDq::IS3ActorsFactory> S3ActorsFactory = NYql::NDq::CreateDefaultS3ActorsFactory();
     NKikimrConfig::TImmediateControlsConfig Controls;
@@ -116,15 +142,20 @@ public:
     TKikimrSettings& SetAuthToken(const TString& value) { AuthToken = value; return *this; }
     TKikimrSettings& SetDomainRoot(const TString& value) { DomainRoot = value; return *this; }
     TKikimrSettings& SetNodeCount(ui32 value) { NodeCount = value; return *this; }
+    TKikimrSettings& SetDynamicNodeCount(ui32 value) { DynamicNodeCount = value; return *this; }
     TKikimrSettings& SetWithSampleTables(bool value) { WithSampleTables = value; return *this; }
     TKikimrSettings& SetKeepSnapshotTimeout(TDuration value) { KeepSnapshotTimeout = value; return *this; }
-    TKikimrSettings& SetLogStream(IOutputStream* follower) { LogStream = follower; return *this; };
+    TKikimrSettings& SetLogCapture(const TCapturedLog& capture) { LogCapture = capture; return *this; }
     TKikimrSettings& SetStorage(const NFake::TStorage& storage) { Storage = storage; return *this; };
+    TKikimrSettings& SetStoragePoolTypes(const TVector<TString>& storagePoolTypes) { StoragePoolTypes = storagePoolTypes; return *this; };
     TKikimrSettings& SetInitFederatedQuerySetupFactory(bool value) { InitFederatedQuerySetupFactory = value; return *this; };
     TKikimrSettings& SetFederatedQuerySetupFactory(NKqp::IKqpFederatedQuerySetupFactory::TPtr value) { FederatedQuerySetupFactory = value; return *this; };
-    TKikimrSettings& SetDescribeSchemaSecretsServiceFactory(NKqp::IDescribeSchemaSecretsServiceFactory::TPtr value) { DescribeSchemaSecretsServiceFactory = value; return *this; };
+    TKikimrSettings& SetDescribeSchemaSecretsServiceFactory(NSecret::IDescribeSchemaSecretsServiceFactory::TPtr value) { DescribeSchemaSecretsServiceFactory = value; return *this; };
+    TKikimrSettings& SetQueryReplayBackendFactory(std::shared_ptr<NKqp::IQueryReplayBackendFactory> value) { QueryReplayBackendFactory = std::move(value); return *this; };
     TKikimrSettings& SetUseRealThreads(bool value) { UseRealThreads = value; return *this; };
+    TKikimrSettings& SetUseRealInterconnect(bool value) { UseRealInterconnect = value; return *this; };
     TKikimrSettings& SetEnableForceFollowers(bool value) { EnableForceFollowers = value; return *this; };
+    TKikimrSettings& SetNeedsStatsCollectors(bool value) { NeedsStatsCollectors = value; return *this; };
     TKikimrSettings& SetS3ActorsFactory(std::shared_ptr<NYql::NDq::IS3ActorsFactory> value) { S3ActorsFactory = std::move(value); return *this; };
     TKikimrSettings& SetControls(const NKikimrConfig::TImmediateControlsConfig& value) { Controls = value; return *this; }
     TKikimrSettings& SetColumnShardReaderClassName(const TString& value) { AppConfig.MutableColumnShardConfig()->SetReaderClassName(value); return *this; }
@@ -141,6 +172,10 @@ public:
     TKikimrSettings& SetUseLocalCheckpointsInStreamingQueries(bool value) { UseLocalCheckpointsInStreamingQueries = value; return *this; };
     TKikimrSettings& SetCheckpointPeriod(TDuration value) { CheckpointPeriod = value; return *this; };
     TKikimrSettings& SetLogSettings(TTestLogSettings value) { LogSettings = value; return *this; };
+    TKikimrSettings& SetEnableStrictSerializableIsolation(bool value) {
+        AppConfig.MutableTableServiceConfig()->SetEnableStrictSerializableIsolation(value);
+        return *this;
+    }
     TKikimrSettings& SetVerbose(bool value) { Verbose = value; return *this; };
 };
 
@@ -168,21 +203,33 @@ public:
     ~TKikimrRunner() {
         Server->GetRuntime()->SetObserverFunc(TTestActorRuntime::DefaultObserverFunc);
 
-        // Now stop the driver after server has stopped accepting connections
+        // Stop the driver to close all client-side gRPC connections
         RunCall([&] { Driver->Stop(true); Driver.Reset(); return false; });
+
+        // In single-threaded mode (UseRealThreads=false), actor system events
+        // need explicit dispatching. After Driver->Stop(), there may be pending
+        // server-side session cleanup events in the actor system mailbox.
+        // Dispatch them so gRPC server doesn't see stale in-progress requests
+        // during shutdown (which would cause it to wait and leak memory).
+        // In real-threads mode, the actor system threads handle this automatically.
+        if (!Server->GetRuntime()->IsRealThreads()) {
+            auto savedTimeout = Server->GetRuntime()->SetDispatchTimeout(TDuration::MilliSeconds(500));
+            try {
+                TDispatchOptions opts;
+                Server->GetRuntime()->DispatchEvents(opts, TDuration::MilliSeconds(500));
+            } catch (const TEmptyEventQueueException&) {
+                // Timeout is expected when there are no more events to dispatch
+            }
+            Server->GetRuntime()->SetDispatchTimeout(savedTimeout);
+        }
 
         if (ThreadPoolStarted_) {
             ThreadPool.Stop();
         }
 
-        // Shutdown gRPC servers first to stop accepting new connections
+        // Shutdown gRPC servers to stop accepting new connections
         // This prevents memory leaks from connections being established during shutdown
         Server->ShutdownGRpc();
-
-        // Wait a bit to ensure gRPC shutdown completes and all server threads finish
-        // The Shutdown() method already waits internally, but we add extra time
-        // to ensure all resources are fully cleaned up
-        Sleep(TDuration::MilliSeconds(100));
 
         if (!WaitHttpGatewayFinalization(CountersRoot)) {
             Cerr << "Failed to finalize http gateway before destruction" << Endl;
@@ -199,6 +246,7 @@ public:
     const NYdb::TDriver& GetDriver() const { return *Driver; }
     Tests::TClient& GetTestClient() const { return *Client; }
     Tests::TServer& GetTestServer() const { return *Server; }
+    TString CreateDatabase(const TString& name, const TString& storagePoolType, const TVector<std::pair<TString, TString>>& attributes, ui32 nodesCount = 1, TDuration timeout = TDuration::Seconds(30), bool acceptIfExists = false);
 
     NYdb::TDriverConfig GetDriverConfig() const { return DriverConfig; }
 
@@ -237,12 +285,12 @@ private:
     void Initialize(const TKikimrSettings& settings);
     void WaitForKqpProxyInit();
     void CreateSampleTables();
-    bool SetupLogLevelFromTestParam(NKikimrServices::EServiceKikimr service);
 
 private:
     THolder<Tests::TServerSettings> ServerSettings;
-    THolder<Tests::TServer> Server;
+    Tests::TServer::TPtr Server;
     THolder<Tests::TClient> Client;
+    THolder<Tests::TTenants> Tenants;
     TAdaptiveThreadPool ThreadPool;
     bool ThreadPoolStarted_ = false;
     TPortManager PortManager;
@@ -280,7 +328,8 @@ enum class EIndexTypeSql {
     GlobalAsync,
     GlobalVectorKMeansTree,
     GlobalFulltextPlain,
-    GlobalFulltextRelevance
+    GlobalFulltextRelevance,
+    GlobalJson
 };
 
 inline constexpr TStringBuf IndexTypeSqlString(EIndexTypeSql type) {
@@ -294,6 +343,7 @@ inline constexpr TStringBuf IndexTypeSqlString(EIndexTypeSql type) {
     case NKqp::EIndexTypeSql::GlobalVectorKMeansTree:
     case NKqp::EIndexTypeSql::GlobalFulltextPlain:
     case NKqp::EIndexTypeSql::GlobalFulltextRelevance:
+    case NKqp::EIndexTypeSql::GlobalJson:
         return "GLOBAL";
     }
 }
@@ -311,11 +361,15 @@ inline NYdb::NTable::EIndexType IndexTypeSqlToIndexType(EIndexTypeSql type) {
         return NYdb::NTable::EIndexType::GlobalFulltextPlain;
     case EIndexTypeSql::GlobalFulltextRelevance:
         return NYdb::NTable::EIndexType::GlobalFulltextRelevance;
+    case EIndexTypeSql::GlobalJson:
+        return NYdb::NTable::EIndexType::GlobalJson;
     }
 }
 
 TString ReformatYson(const TString& yson);
+TString SortYsonList(const TString& yson);
 void CompareYson(const TString& expected, const TString& actual, const TString& message = {});
+void CompareYsonUnordered(const TString& expected, const TString& actual, const TString& message = {});
 void CompareYson(const TString& expected, const NKikimrMiniKQL::TResult& actual, const TString& message = {});
 
 void CreateLargeTable(TKikimrRunner& kikimr, ui32 rowsPerShard, ui32 keyTextSize,
@@ -328,6 +382,11 @@ bool HasIssue(const NYql::TIssues& issues, ui32 code,
 
 bool HasIssue(const NYdb::NIssue::TIssues& issues, ui32 code,
     std::function<bool(const NYdb::NIssue::TIssue& issue)> predicate = {});
+
+// Ignore only the informational NewRBO fallback diagnostic and informational
+// wrappers left empty by its removal; preserve all other warnings and errors.
+NYql::TIssues IssuesWithoutRboFallback(const NYql::TIssues& issues);
+NYdb::NIssue::TIssues IssuesWithoutRboFallback(const NYdb::NIssue::TIssues& issues);
 
 void PrintQueryStats(const NYdb::NTable::TDataQueryResult& result);
 
@@ -343,7 +402,7 @@ void AssertTableStats(const Ydb::TableStats::QueryStats& stats, TStringBuf table
 void AssertTableStats(const NYdb::NTable::TDataQueryResult& result, TStringBuf table,
     const TExpectedTableStats& expectedStats);
 
-void AssertTableStats(const NYdb::NTable::TDataQueryResult& result, TStringBuf table,
+void AssertTableStats(const NYdb::NQuery::TExecuteQueryResult& result, TStringBuf table,
     const TExpectedTableStats& expectedStats);
 
 inline void AssertTableReads(const NYdb::NTable::TDataQueryResult& result, TStringBuf table, ui64 expectedReads) {
@@ -411,6 +470,9 @@ int GetCumulativeCounterValue(Tests::TServer& server, const TString& path, const
 
 void CheckTableReads(NYdb::NTable::TSession& session, const TString& tableName, bool checkFollower, bool readsExpected);
 
+// Restarts SchemeShard, waits for a new generation and synchronizes the table cache.
+void RestartSchemeShardAndSyncCache(TTestActorRuntime& runtime, const TString& tablePath);
+
 void WaitForCompaction(Tests::TServer* server, const TString& path, bool compactBorrowed = false);
 
 bool JoinOrderAndAlgosMatch(const TString& optimized, const TString& reference);
@@ -450,6 +512,7 @@ public:
     void CreateDatabase(const TString& databaseName);
     Tests::TServer& GetServer() const;
     Tests::TClient& GetClient() const;
+    const TString& GetEndpoint() const;
 
 private:
     TPortManager PortManager;
@@ -467,6 +530,15 @@ private:
 };
 
 void CheckOwner(NYdb::NTable::TSession& session, const TString& path, const TString& name);
+
+// Waits until the KQP proxy recognizes the subject's connect permission.
+// Useful after GrantConnect to avoid UNAUTHORIZED/UNAVAILABLE races.
+void WaitForProxy(const TKikimrRunner& kikimr, const TString& subject);
+
+inline NYdb::NQuery::TExecuteQuerySettings NoRetryExecuteQuerySettings() {
+    return NYdb::NQuery::TExecuteQuerySettings().RetrySettings(
+        NYdb::NRetry::TRetryOperationSettings().MaxRetries(0));
+}
 
 } // namespace NKqp
 } // namespace NKikimr

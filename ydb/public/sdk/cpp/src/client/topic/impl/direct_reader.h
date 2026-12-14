@@ -15,6 +15,8 @@ namespace NYdb::inline Dev::NTopic {
 template <bool UseMigrationProtocol>
 class TDeferredActions;
 
+class TReaderMetrics;
+
 template <bool UseMigrationProtocol>
 class TSingleClusterReadSessionImpl;
 
@@ -110,7 +112,8 @@ public:
         IDirectReadSessionControlCallbacks::TPtr,
         NYdbGrpc::IQueueClientContextPtr,
         const IDirectReadProcessorFactoryPtr,
-        TLog
+        TLog,
+        std::shared_ptr<TReaderMetrics> readerMetrics
     );
 
     void Start();
@@ -124,7 +127,7 @@ public:
     };
     TDirectReadIds GetDirectReadIds(TPartitionSessionId) const;
 
-    void AddPartitionSession(TDirectReadPartitionSession&&);
+    bool AddPartitionSession(TDirectReadPartitionSession&&);
     void UpdatePartitionSessionGeneration(TPartitionSessionId, TPartitionLocation);
     void SetLastDirectReadId(TPartitionSessionId, TDirectReadId);
     void DeletePartitionSession(TPartitionSessionId);
@@ -153,7 +156,8 @@ private:
     void OnConnect(
         TPlainStatus&& st,
         IDirectReadProcessor::TPtr&& processor,
-        const NYdbGrpc::IQueueClientContextPtr& connectContext
+        const NYdbGrpc::IQueueClientContextPtr& connectContext,
+        TDeferredActions<false>& deferred
     );
 
     void OnConnectTimeout(
@@ -167,7 +171,7 @@ private:
 
     void DeletePartitionSessionImpl(TPartitionSessionId);
 
-    void AbortImpl(TPlainStatus&&);
+    void AbortImpl(TPlainStatus&&, TDeferredActions<false>&);
 
     TStringBuilder GetLogPrefix() const;
 
@@ -195,6 +199,7 @@ private:
     size_t ConnectionGeneration = 0;
 
     const NYdb::NTopic::TReadSessionSettings ReadSessionSettings;
+    const std::shared_ptr<TReaderMetrics> ReaderMetrics;
     const TReadSessionId ServerSessionId;
     const IDirectReadProcessorFactoryPtr ProcessorFactory;
     const TNodeId NodeId;
@@ -215,6 +220,7 @@ private:
 
 // TDirectReadSessionManager is NOT thread-safe. Its methods must be used under a lock.
 class TDirectReadSessionManager {
+    friend class NTests::TDirectReadSessionImplTestSetup;
 public:
     using TSelf = TDirectReadSessionManager;
     using TPtr = std::shared_ptr<TSelf>;
@@ -225,7 +231,8 @@ public:
         IDirectReadSessionControlCallbacks::TPtr,
         NYdbGrpc::IQueueClientContextPtr,
         IDirectReadProcessorFactoryPtr,
-        TLog
+        TLog,
+        std::shared_ptr<TReaderMetrics> readerMetrics
     );
 
     ~TDirectReadSessionManager();
@@ -251,6 +258,7 @@ private:
 
 private:
     const NYdb::NTopic::TReadSessionSettings ReadSessionSettings;
+    const std::shared_ptr<TReaderMetrics> ReaderMetrics;
     const TReadSessionId ServerSessionId;
     const NYdbGrpc::IQueueClientContextPtr ClientContext;
     const IDirectReadProcessorFactoryPtr ProcessorFactory;

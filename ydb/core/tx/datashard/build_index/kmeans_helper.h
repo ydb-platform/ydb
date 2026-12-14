@@ -31,6 +31,11 @@ void AddRowToData(TBufferData& buffer, TClusterId parent, TArrayRef<const TCell>
 void AddRowToDataWithForeign(TBufferData& buffer, TClusterId parent, TArrayRef<const TCell> sourcePk,
     TArrayRef<const TCell> dataColumns, TArrayRef<const TCell> origKey, bool isForeign, double distance, bool isPostingLevel);
 
+google::protobuf::RepeatedPtrField<TProtoStringType> MakeUploadDataColumns(const TUserTable& table,
+    const TProtoStringType& embedding, const google::protobuf::RepeatedPtrField<TProtoStringType>& data,
+    NKikimrSchemeOp::EIndexType indexType,
+    const google::protobuf::RepeatedPtrField<TProtoStringType>& pkColumns = {});
+
 TTags MakeScanTags(const TUserTable& table, const TProtoStringType& embedding,
     const google::protobuf::RepeatedPtrField<TProtoStringType>& data, bool forBuild, NTable::TPos& embeddingPos,
     NTable::TPos& dataPos, NTable::TPos* isForeignPos = nullptr);
@@ -50,6 +55,7 @@ class TSampler {
     ui32 K = 0;
     TReallyFastRng32 Rng;
     ui64 MaxProbability = 0;
+    ui64 TotalSeen = 0;
 
     // We are using binary heap, because we don't want to do batch processing here,
     // serialization is more expensive than compare
@@ -66,6 +72,7 @@ public:
     {}
 
     void Add(const auto& getValue) {
+        ++TotalSeen;
         const auto probability = GetProbability();
         if (probability > MaxProbability) {
             return;
@@ -90,6 +97,7 @@ public:
 
     std::pair<TVector<TProbability>, TVector<TString>> Finish() {
         MaxProbability = Max<ui64>();
+        TotalSeen = 0;
         return {
             std::exchange(MaxRows, {}),
             std::exchange(DataRows, {})
@@ -100,8 +108,12 @@ public:
         return MaxProbability;
     }
 
+    ui64 GetTotalSeen() const {
+        return TotalSeen;
+    }
+
     TString Debug() const {
-        return TStringBuilder() << "Sample: " << DataRows.size();
+        return TStringBuilder() << "Sample: " << DataRows.size() << " TotalSeen: " << TotalSeen;
     }
 
 private:

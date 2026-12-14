@@ -16,8 +16,12 @@ PEERDIR(
     library/cpp/blockcodecs/codecs/zlib
     library/cpp/blockcodecs/codecs/zstd
     library/cpp/streams/brotli
+    library/cpp/streams/zstd
 )
 
 END()
 
-RECURSE_FOR_TESTS(ut)
+RECURSE_FOR_TESTS(
+    benchmark
+    ut
+)

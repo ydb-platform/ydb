@@ -1,25 +1,26 @@
-#include "type_builder.h"
 #include "value_builder.h"
+#include "type_builder.h"
 
 #include <yql/essentials/public/udf/udf_value.h>
 #include <yql/essentials/public/udf/udf_value_builder.h>
 #include <yql/essentials/public/udf/udf_terminator.h>
-#include <yql/essentials/minikql/mkql_node_cast.h>
-#include <yql/essentials/minikql/mkql_node.h>
 
-namespace NYql {
-namespace NUdf {
+#include <utility>
+
+namespace NYql::NUdf {
 
 using namespace NProtoBuf;
 
-TProtobufValue::TProtobufValue(const TProtoInfo& info)
-    : Info_(info)
+IProtobufParser::~IProtobufParser() = default;
+
+IProtobufSerialize::~IProtobufSerialize() = default;
+
+TProtobufValue::TProtobufValue(TProtoInfo info)
+    : Info_(std::move(info))
 {
 }
 
-TProtobufValue::~TProtobufValue()
-{
-}
+TProtobufValue::~TProtobufValue() = default;
 
 TUnboxedValue TProtobufValue::Run(
     const IValueBuilder* valueBuilder,
@@ -31,21 +32,19 @@ TUnboxedValue TProtobufValue::Run(
         if (result == nullptr) {
             return TUnboxedValue();
         }
-        auto proto(result);
+        const auto& proto = result;
         return FillValueFromProto(*proto.Get(), valueBuilder, Info_);
     } catch (const std::exception& e) {
         UdfTerminate(e.what());
     }
 }
 
-TProtobufSerialize::TProtobufSerialize(const TProtoInfo& info)
-    : Info_(info)
+TProtobufSerialize::TProtobufSerialize(TProtoInfo info)
+    : Info_(std::move(info))
 {
 }
 
-TProtobufSerialize::~TProtobufSerialize()
-{
-}
+TProtobufSerialize::~TProtobufSerialize() = default;
 
 TUnboxedValue TProtobufSerialize::Run(
     const IValueBuilder* valueBuilder,
@@ -65,7 +64,7 @@ TUnboxedValue TProtobufSerialize::Run(
 
 namespace {
 
-static TUnboxedValuePod CreateEnumValue(
+TUnboxedValuePod CreateEnumValue(
     const IValueBuilder* valueBuilder,
     const NProtoBuf::EnumValueDescriptor* desc,
     const EEnumFormat format,
@@ -85,10 +84,10 @@ static TUnboxedValuePod CreateEnumValue(
             return valueBuilder->NewString(desc->full_name()).Release();
     }
 
-    Y_UNREACHABLE();
+    Y_ENSURE(false, "Unreachable");
 }
 
-static TUnboxedValuePod CreateSingleField(
+TUnboxedValuePod CreateSingleField(
     const IValueBuilder* valueBuilder,
     const Message& proto,
     const FieldDescriptor* fd,
@@ -135,7 +134,7 @@ static TUnboxedValuePod CreateSingleField(
     return TUnboxedValuePod();
 }
 
-static TUnboxedValuePod CreateDefaultValue(
+TUnboxedValuePod CreateDefaultValue(
     const IValueBuilder* valueBuilder,
     const FieldDescriptor* fd,
     const TProtoInfo& info,
@@ -170,7 +169,7 @@ static TUnboxedValuePod CreateDefaultValue(
 #undef DEFAULT_TO_VALUE
 }
 
-static TUnboxedValuePod CreateRepeatedField(
+TUnboxedValuePod CreateRepeatedField(
     const IValueBuilder* valueBuilder,
     const Message& proto,
     const FieldDescriptor* fd,
@@ -230,7 +229,7 @@ static TUnboxedValuePod CreateRepeatedField(
     return list.Release();
 }
 
-static TUnboxedValuePod CreateMapField(
+TUnboxedValuePod CreateMapField(
     const IValueBuilder* valueBuilder,
     const Message& proto,
     const FieldDescriptor* fd,
@@ -345,5 +344,4 @@ TUnboxedValue FillValueFromProto(
     return value;
 }
 
-} // namespace NUdf
-} // namespace NYql
+} // namespace NYql::NUdf

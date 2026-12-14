@@ -5,6 +5,8 @@
 #include <ydb/core/security/sasl/base_auth_actors.h>
 #include <ydb/core/security/sasl/events.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::SASL_AUTH
+
 using namespace NLoginProto;
 
 namespace NKikimr::NSasl {
@@ -27,7 +29,9 @@ public:
     }
 
     virtual void Bootstrap(const TActorContext &ctx) override final {
-        ProcessAuthMsg(ctx);
+        if (!ProcessAuthMsg(ctx)) {
+            return;
+        }
 
         auto event = std::make_unique<TEvLdapAuthProvider::TEvAuthenticateRequest>(TString(AuthcId), TString(Passwd));
         ctx.Send(MakeLdapAuthProviderID(), event.release());
@@ -38,19 +42,20 @@ public:
     void Handle(TEvLdapAuthProvider::TEvAuthenticateResponse::TPtr& ev, const TActorContext &ctx) {
         const TEvLdapAuthProvider::TEvAuthenticateResponse& response = *ev->Get();
 
-        LOG_DEBUG_S(ctx, NKikimrServices::SASL_AUTH,
-            ActorName << "# " << ctx.SelfID.ToString() <<
-            " Handle TEvLdapAuthProvider::TEvAuthenticateResponse" <<
-            ", " << "status: " <<  static_cast<ui64>(response.Status) <<
-            ", " << "error: " << response.Error;
+        YDB_LOG_DEBUG_CTX(ctx, "Handle TEvLdapAuthProvider::TEvAuthenticateResponse",
+            {"actorName", ActorName},
+            {"actorId", ctx.SelfID},
+            {"status", static_cast<ui64>(response.Status)},
+            {"error", response.Error}
         );
 
         if (response.Status == TEvLdapAuthProvider::EStatus::SUCCESS) {
             ResolveSchemeShard(ctx);
         } else {
-            LOG_INFO_S(ctx, NKikimrServices::SASL_AUTH,
-                ActorName << "# " << ctx.SelfID.ToString() <<
-                ", " << "LDAP authentication failed: "<< response.Error
+            YDB_LOG_INFO_CTX(ctx, "LDAP authentication failed",
+                {"actorName", ActorName},
+                {"actorId", ctx.SelfID},
+                {"error", response.Error}
             );
             SendError(ConvertLdapStatus(response.Status), response.Error.Message,
                 NLogin::NSasl::EScramServerError::OtherError, response.Error.LogMessage);
@@ -61,6 +66,12 @@ public:
 private:
     virtual NKikimrScheme::TEvLogin CreateLoginRequest() const override final {
         return CreatePlainLdapLoginRequest(TString(AuthcId), TString(PeerName), AppData()->AuthConfig);
+    }
+
+    virtual void ProceedWithAuthentication([[maybe_unused]] const TActorContext &ctx,
+        [[maybe_unused]] TIntrusivePtr<NSchemeCache::TDomainInfo> domainInfo) override final
+    {
+        SendLoginRequest();
     }
 
     virtual void SendIssuedToken(const NKikimrScheme::TEvLoginResult& loginResult) const override final {

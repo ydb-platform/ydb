@@ -41,6 +41,7 @@
 #include "simdjson/simdjson_version.h"
 
 #include "simdjson/base.h"
+#include "simdjson/buffer_allocator.h"
 
 #include "simdjson/error.h"
 #include "simdjson/error-inl.h"
@@ -52,6 +53,7 @@
 #include "simdjson/padded_string_view-inl.h"
 
 #include "simdjson/dom.h"
+#include "simdjson/builder.h"
 #include "simdjson/ondemand.h"
 #include "simdjson/convert.h"
 #include "simdjson/convert-inl.h"

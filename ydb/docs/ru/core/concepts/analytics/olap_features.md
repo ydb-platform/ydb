@@ -33,13 +33,13 @@
 
 ### Пакетная загрузка (Batch Ingestion)
 
-  - [Коннектор Apache Spark](../../integrations/ingestion/spark.md): чтение и запись данных для ETL/ELT-задач.
+  - [Коннектор Apache Spark](../../integrations/query-engines/spark.md): чтение и запись данных для ETL/ELT-задач.
   - [BulkUpsert API](../../recipes/ydb-sdk/bulk-upsert.md): высокопроизводительная вставка больших объемов данных через SDK.
 
 ### Взаимодействие с внешними системами
 
-  - [Федеративные запросы](../federated_query/index.md): выполнение запросов к данным, находящимся во внешних системах (S3, ClickHouse, Postgres).
-  - [Работа с S3 через внешние таблицы](../federated_query/s3/external_table.md): чтение и запись данных в формате Parquet/CSV в Object Storage.
+  - [Федеративные запросы](../query_execution/federated_query/index.md): выполнение запросов к данным, находящимся во внешних системах (S3, ClickHouse, Postgres).
+  - [Работа с S3 через внешние таблицы](../query_execution/federated_query/s3/external_table.md): чтение и запись данных в формате Parquet/CSV в Object Storage.
 
 ## Обработка и трансформация данных (ETL/ELT)
 
@@ -60,7 +60,7 @@
 
 Инструменты для разработчиков приложений.
 
-  - [Обзор {{ydb-short-name}} SDK](../../reference/ydb-sdk/index.md): нативные SDK для Go, Python, Java, C++, Node.js.
+  - [Обзор {{ydb-short-name}} SDK](../../reference/ydb-sdk/index.md): нативные SDK для Go, Python, Java, C++, JavaScript.
   - [JDBC драйвер](../../reference/languages-and-apis/jdbc-driver/index.md): стандартный способ подключения из Java-экосистемы.
   - [{{ydb-short-name}} CLI](../../reference/ydb-cli/index.md): инструмент командной строки для администрирования и выполнения запросов.
 
@@ -84,13 +84,13 @@
 
 ### Управление производительностью
 
-  - [Анализ планов запросов (EXPLAIN)](../../dev/query-plans-optimization.md): как понять план выполнения запроса и найти узкие места.
+  - [Анализ планов выполнения запросов (EXPLAIN)](../../dev/optimization/index.md): как понять план выполнения запроса и найти узкие места.
   - [Управление нагрузкой (Resource Pools)](../../dev/resource-consumption-management.md): изоляция ресурсов CPU для разных команд или нагрузок.
-  - [Стоимостной оптимизатор](../optimizer.md): обзор принципов работы планировщика запросов.
+  - [Стоимостной оптимизатор](../query_execution/optimizer.md): обзор принципов работы планировщика запросов.
 
 ### Мониторинг и диагностика
 
-  - [Встроенный UI](../../reference/embedded-ui/index.md): веб-интерфейс для мониторинга состояния и диагностики кластера.
+  - [{{ ydb-ui-name }}](../../reference/ydb-ui/index.md): веб-интерфейс для мониторинга состояния и диагностики кластера.
   - [Справочник по метрикам](../../reference/observability/metrics/index.md): полный список метрик для систем мониторинга.
   - [Готовые дашборды для Grafana](../../reference/observability/metrics/grafana-dashboards.md): шаблоны для быстрой настройки мониторинга.
 

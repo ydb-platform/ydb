@@ -10,6 +10,7 @@
 #include <library/cpp/yson/writer.h>
 
 #include <util/generic/hash_set.h>
+#include <util/generic/maybe.h>
 #include <util/generic/string.h>
 #include <util/generic/strbuf.h>
 
@@ -19,11 +20,9 @@ namespace NYson {
 class TYsonWriter;
 } // namespace NYson
 
-namespace NKikimr {
-namespace NMiniKQL {
+namespace NKikimr::NMiniKQL {
 class IFunctionRegistry;
-} // namespace NMiniKQL
-} // namespace NKikimr
+} // namespace NKikimr::NMiniKQL
 
 namespace NYql {
 
@@ -46,6 +45,7 @@ struct TWriteTableSettings {
     NNodes::TMaybeNode<NNodes::TCoLambda> Filter;
     NNodes::TMaybeNode<NNodes::TCoLambda> Update;
     NNodes::TMaybeNode<NNodes::TCoIndexList> Indexes;
+    NNodes::TMaybeNode<NNodes::TCoStatisticsList> Statistics;
     NNodes::TMaybeNode<NNodes::TCoChangefeedList> Changefeeds;
     NNodes::TCoNameValueTupleList Other;
     NNodes::TMaybeNode<NNodes::TExprList> ColumnFamilies;
@@ -55,8 +55,8 @@ struct TWriteTableSettings {
     NNodes::TMaybeNode<NNodes::TCoAtom> TableType;
     NNodes::TMaybeNode<NNodes::TCallable> PgFilter;
 
-    explicit TWriteTableSettings(const NNodes::TCoNameValueTupleList& other)
-        : Other(other)
+    explicit TWriteTableSettings(NNodes::TCoNameValueTupleList other)
+        : Other(std::move(other))
     {
     }
 };
@@ -69,8 +69,8 @@ struct TWriteSequenceSettings {
 
     NNodes::TCoNameValueTupleList Other;
 
-    explicit TWriteSequenceSettings(const NNodes::TCoNameValueTupleList& other)
-        : Other(other)
+    explicit TWriteSequenceSettings(NNodes::TCoNameValueTupleList other)
+        : Other(std::move(other))
     {
     }
 };
@@ -84,8 +84,8 @@ struct TWriteTopicSettings {
     NNodes::TMaybeNode<NNodes::TCoAtomList> DropConsumers;
     NNodes::TCoNameValueTupleList Other;
 
-    explicit TWriteTopicSettings(const NNodes::TCoNameValueTupleList& other)
-        : Other(other)
+    explicit TWriteTopicSettings(NNodes::TCoNameValueTupleList other)
+        : Other(std::move(other))
     {
     }
 };
@@ -96,8 +96,8 @@ struct TWriteReplicationSettings {
     NNodes::TMaybeNode<NNodes::TCoNameValueTupleList> ReplicationSettings;
     NNodes::TCoNameValueTupleList Other;
 
-    explicit TWriteReplicationSettings(const NNodes::TCoNameValueTupleList& other)
-        : Other(other)
+    explicit TWriteReplicationSettings(NNodes::TCoNameValueTupleList other)
+        : Other(std::move(other))
     {
     }
 };
@@ -110,8 +110,8 @@ struct TWriteTransferSettings {
     NNodes::TMaybeNode<NNodes::TCoNameValueTupleList> TransferSettings;
     NNodes::TCoNameValueTupleList Other;
 
-    explicit TWriteTransferSettings(const NNodes::TCoNameValueTupleList& other)
-        : Other(other)
+    explicit TWriteTransferSettings(NNodes::TCoNameValueTupleList other)
+        : Other(std::move(other))
     {
     }
 };
@@ -120,8 +120,8 @@ struct TDatabaseSettings {
     NNodes::TMaybeNode<NNodes::TCoAtom> Mode;
     NNodes::TCoNameValueTupleList Other;
 
-    explicit TDatabaseSettings(const NNodes::TCoNameValueTupleList& other)
-        : Other(other)
+    explicit TDatabaseSettings(NNodes::TCoNameValueTupleList other)
+        : Other(std::move(other))
     {
     }
 };
@@ -132,8 +132,8 @@ struct TWriteRoleSettings {
     NNodes::TMaybeNode<NNodes::TCoAtom> NewName;
     NNodes::TCoNameValueTupleList Other;
 
-    explicit TWriteRoleSettings(const NNodes::TCoNameValueTupleList& other)
-        : Other(other)
+    explicit TWriteRoleSettings(NNodes::TCoNameValueTupleList other)
+        : Other(std::move(other))
     {
     }
 };
@@ -170,7 +170,7 @@ struct TCommitSettings {
     NNodes::TCoNameValueTupleList Other;
 
     explicit TCommitSettings(NNodes::TCoNameValueTupleList other)
-        : Other(other)
+        : Other(std::move(other))
     {
     }
 
@@ -195,6 +195,8 @@ struct TPgObjectSettings {
 const TStructExprType* BuildCommonTableListType(TExprContext& ctx);
 
 TExprNode::TPtr BuildTypeExpr(TPositionHandle pos, const TTypeAnnotationNode& ann, TExprContext& ctx);
+
+TMaybe<TString> TryGetUdfName(const TExprNode& node);
 
 bool HasResOrPullOption(const TExprNode& node, const TStringBuf& option);
 
@@ -262,19 +264,34 @@ bool ValidateIntervalUnit(std::string_view unit, TExprContext& ctx);
 bool ValidateDateTimeFormatName(std::string_view formatName, TExprContext& ctx);
 bool ValidateTimestampFormatName(std::string_view formatName, TExprContext& ctx);
 
+bool TransformSqlSetItemOption(
+    const NNodes::TExprBase& sqlSelect,
+    TStringBuf optionName,
+    std::function<void(const NNodes::TExprBase&)> lambda);
+
+// FIXME: Remove the Pg wrappers once contrib/ydb callers use the Sql helpers.
 bool TransformPgSetItemOption(
     const NNodes::TCoPgSelect& pgSelect,
     TStringBuf optionName,
     std::function<void(const NNodes::TExprBase&)> lambda);
 
-TExprNode::TPtr GetSetItemOption(const NNodes::TCoPgSelect& pgSelect, TStringBuf optionName);
-
-TExprNode::TPtr GetSetItemOptionValue(const NNodes::TExprBase& setItemOption);
-
 bool NeedToRenamePgSelectColumns(const NNodes::TCoPgSelect& pgSelect);
 
 bool RenamePgSelectColumns(
     const NNodes::TCoPgSelect& node,
+    TExprNode::TPtr& output,
+    const TMaybe<TColumnOrder>& tableColumnOrder,
+    TExprContext& ctx,
+    TTypeAnnotationContext& types);
+
+TExprNode::TPtr GetSetItemOption(const NNodes::TExprBase& sqlSelect, TStringBuf optionName);
+
+TExprNode::TPtr GetSetItemOptionValue(const NNodes::TExprBase& setItemOption);
+
+bool NeedToRenameSqlSelectColumns(const NNodes::TExprBase& sqlSelect);
+
+bool RenameSqlSelectColumns(
+    const NNodes::TExprBase& node,
     TExprNode::TPtr& output,
     const TMaybe<TColumnOrder>& tableColumnOrder,
     TExprContext& ctx,

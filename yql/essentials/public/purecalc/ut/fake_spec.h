@@ -2,23 +2,25 @@
 
 #include <yql/essentials/public/purecalc/purecalc.h>
 
-namespace NYql {
-namespace NPureCalc {
+namespace NYql::NPureCalc {
+
+// TODO(YQL-20095): Explore real problem to fix this.
+// NOLINTNEXTLINE(bugprone-exception-escape)
 class TFakeInputSpec: public TInputSpecBase {
 public:
     TVector<NYT::TNode> Schemas = {NYT::TNode::CreateList()};
 
-public:
     const TVector<NYT::TNode>& GetSchemas() const override {
         return Schemas;
     }
 };
 
+// TODO(YQL-20095): Explore real problem to fix this.
+// NOLINTNEXTLINE(bugprone-exception-escape)
 class TFakeOutputSpec: public TOutputSpecBase {
 public:
     NYT::TNode Schema = NYT::TNode::CreateList();
 
-public:
     const NYT::TNode& GetSchema() const override {
         return Schema;
     }
@@ -51,5 +53,4 @@ NYT::TNode MakeFakeSchema(bool pg = false);
 TFakeInputSpec FakeIS(ui32 inputsNumber = 1, bool pg = false);
 TFakeOutputSpec FakeOS(bool pg = false);
 TFakeOutputSpec FakeStructOS();
-} // namespace NPureCalc
-} // namespace NYql
+} // namespace NYql::NPureCalc

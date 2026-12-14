@@ -13,14 +13,8 @@
 #include <yql/essentials/utils/yql_panic.h>
 #include <yql/essentials/utils/checked_deref_ptr.h>
 
-// #define YQL_USE_CHECKED_DEREF_PTR_FOR_TYPE_ANN
-#ifdef YQL_USE_CHECKED_DEREF_PTR_FOR_TYPE_ANN
-    #define YQL_TYPE_ANN_PTR NYql::TCheckedDerefPtr<const TTypeAnnotationNode>
-#else
-    #define YQL_TYPE_ANN_PTR const TTypeAnnotationNode*
-#endif
-
 #include <yql/essentials/public/issue/yql_issue_manager.h>
+#include <yql/essentials/public/langver/yql_langver.h>
 #include <yql/essentials/public/udf/udf_data_type.h>
 
 #include <library/cpp/yson/node/node.h>
@@ -49,6 +43,7 @@
 #include <unordered_map>
 #include <span>
 #include <stack>
+#include <utility>
 
 // #define YQL_CHECK_NODES_CONSISTENCY
 #ifdef YQL_CHECK_NODES_CONSISTENCY
@@ -204,6 +199,7 @@ enum ETypeAnnotationFlags: ui32 {
     TypeHasStaticLinear = 0x10000,
     TypeUseStaticLinear = 0x20000,
     TypeHasUniversal = 0x40000,
+    TypeHasYqlNaN = 0x80000,
 };
 
 const ui64 TypeHashMagic = 0x1000000;
@@ -308,6 +304,10 @@ public:
         return (GetFlags() & (TypeHasOptional | TypeHasNull)) != 0;
     }
 
+    bool HasYqlNaN() const {
+        return (GetFlags() & TypeHasYqlNaN) != 0;
+    }
+
     bool IsOptionalOrNull() const {
         auto kind = GetKind();
         return kind == ETypeAnnotationKind::Optional || kind == ETypeAnnotationKind::Null || kind == ETypeAnnotationKind::Pg;
@@ -400,9 +400,9 @@ public:
         }
     };
 
-    typedef std::vector<const TTypeAnnotationNode*> TListType;
-    typedef std::span<const TTypeAnnotationNode*> TSpanType;
-    typedef std::span<const TTypeAnnotationNode* const> TConstSpanType;
+    using TListType = std::vector<const TTypeAnnotationNode*>;
+    using TSpanType = std::span<const TTypeAnnotationNode*>;
+    using TConstSpanType = std::span<const TTypeAnnotationNode* const>;
 
 protected:
     template <typename T>
@@ -972,6 +972,9 @@ public:
     static ui32 GetFlags(EDataSlot slot) {
         ui32 ret = TypeHasManyValues;
         auto props = NUdf::GetDataTypeInfo(slot).Features;
+        if (props & (NUdf::FloatType | NUdf::DecimalType)) {
+            ret |= TypeHasYqlNaN;
+        }
         if (!(props & NUdf::CanHash)) {
             ret |= TypeNonHashable;
         }
@@ -1086,7 +1089,6 @@ private:
     ui32 GetFlags(ui32 typeId);
     ui64 GetPgExtensionsMask(ui32 typeId);
 
-private:
     ui32 TypeId_;
 };
 
@@ -1409,7 +1411,6 @@ private:
         return flags;
     }
 
-private:
     const TTypeAnnotationNode* ReturnType_;
     TVector<TArgumentInfo> Arguments_;
     const size_t OptionalArgumentsCount_;
@@ -1506,9 +1507,9 @@ class TErrorExprType: public TTypeAnnotationNode {
 public:
     static constexpr ETypeAnnotationKind KindValue = ETypeAnnotationKind::Error;
 
-    TErrorExprType(ui64 hash, const TIssue& error)
+    TErrorExprType(ui64 hash, TIssue error)
         : TTypeAnnotationNode(KindValue, TypeHasError, hash, 0)
-        , Error_(error)
+        , Error_(std::move(error))
     {
     }
 
@@ -1694,65 +1695,95 @@ inline bool TTypeAnnotationNode::Equals(const TTypeAnnotationNode& node) const {
 inline void TTypeAnnotationNode::Accept(TTypeAnnotationVisitor& visitor) const {
     switch (Kind_) {
         case ETypeAnnotationKind::Unit:
-            return visitor.Visit(static_cast<const TUnitExprType&>(*this));
+            visitor.Visit(static_cast<const TUnitExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Universal:
-            return visitor.Visit(static_cast<const TUniversalExprType&>(*this));
+            visitor.Visit(static_cast<const TUniversalExprType&>(*this));
+            return;
         case ETypeAnnotationKind::UniversalStruct:
-            return visitor.Visit(static_cast<const TUniversalStructExprType&>(*this));
+            visitor.Visit(static_cast<const TUniversalStructExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Tuple:
-            return visitor.Visit(static_cast<const TTupleExprType&>(*this));
+            visitor.Visit(static_cast<const TTupleExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Struct:
-            return visitor.Visit(static_cast<const TStructExprType&>(*this));
+            visitor.Visit(static_cast<const TStructExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Item:
-            return visitor.Visit(static_cast<const TItemExprType&>(*this));
+            visitor.Visit(static_cast<const TItemExprType&>(*this));
+            return;
         case ETypeAnnotationKind::List:
-            return visitor.Visit(static_cast<const TListExprType&>(*this));
+            visitor.Visit(static_cast<const TListExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Data:
-            return visitor.Visit(static_cast<const TDataExprType&>(*this));
+            visitor.Visit(static_cast<const TDataExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Pg:
-            return visitor.Visit(static_cast<const TPgExprType&>(*this));
+            visitor.Visit(static_cast<const TPgExprType&>(*this));
+            return;
         case ETypeAnnotationKind::World:
-            return visitor.Visit(static_cast<const TWorldExprType&>(*this));
+            visitor.Visit(static_cast<const TWorldExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Optional:
-            return visitor.Visit(static_cast<const TOptionalExprType&>(*this));
+            visitor.Visit(static_cast<const TOptionalExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Type:
-            return visitor.Visit(static_cast<const TTypeExprType&>(*this));
+            visitor.Visit(static_cast<const TTypeExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Dict:
-            return visitor.Visit(static_cast<const TDictExprType&>(*this));
+            visitor.Visit(static_cast<const TDictExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Void:
-            return visitor.Visit(static_cast<const TVoidExprType&>(*this));
+            visitor.Visit(static_cast<const TVoidExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Null:
-            return visitor.Visit(static_cast<const TNullExprType&>(*this));
+            visitor.Visit(static_cast<const TNullExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Callable:
-            return visitor.Visit(static_cast<const TCallableExprType&>(*this));
+            visitor.Visit(static_cast<const TCallableExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Generic:
-            return visitor.Visit(static_cast<const TGenericExprType&>(*this));
+            visitor.Visit(static_cast<const TGenericExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Resource:
-            return visitor.Visit(static_cast<const TResourceExprType&>(*this));
+            visitor.Visit(static_cast<const TResourceExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Tagged:
-            return visitor.Visit(static_cast<const TTaggedExprType&>(*this));
+            visitor.Visit(static_cast<const TTaggedExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Error:
-            return visitor.Visit(static_cast<const TErrorExprType&>(*this));
+            visitor.Visit(static_cast<const TErrorExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Variant:
-            return visitor.Visit(static_cast<const TVariantExprType&>(*this));
+            visitor.Visit(static_cast<const TVariantExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Stream:
-            return visitor.Visit(static_cast<const TStreamExprType&>(*this));
+            visitor.Visit(static_cast<const TStreamExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Flow:
-            return visitor.Visit(static_cast<const TFlowExprType&>(*this));
+            visitor.Visit(static_cast<const TFlowExprType&>(*this));
+            return;
         case ETypeAnnotationKind::EmptyList:
-            return visitor.Visit(static_cast<const TEmptyListExprType&>(*this));
+            visitor.Visit(static_cast<const TEmptyListExprType&>(*this));
+            return;
         case ETypeAnnotationKind::EmptyDict:
-            return visitor.Visit(static_cast<const TEmptyDictExprType&>(*this));
+            visitor.Visit(static_cast<const TEmptyDictExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Multi:
-            return visitor.Visit(static_cast<const TMultiExprType&>(*this));
+            visitor.Visit(static_cast<const TMultiExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Block:
-            return visitor.Visit(static_cast<const TBlockExprType&>(*this));
+            visitor.Visit(static_cast<const TBlockExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Scalar:
-            return visitor.Visit(static_cast<const TScalarExprType&>(*this));
+            visitor.Visit(static_cast<const TScalarExprType&>(*this));
+            return;
         case ETypeAnnotationKind::Linear:
-            return visitor.Visit(static_cast<const TLinearExprType&>(*this));
+            visitor.Visit(static_cast<const TLinearExprType&>(*this));
+            return;
         case ETypeAnnotationKind::DynamicLinear:
-            return visitor.Visit(static_cast<const TDynamicLinearExprType&>(*this));
+            visitor.Visit(static_cast<const TDynamicLinearExprType&>(*this));
+            return;
         case ETypeAnnotationKind::LastType:
             YQL_ENSURE(false, "Incorrect type");
     }
@@ -1780,10 +1811,10 @@ private:
     };
 
 public:
-    typedef TIntrusivePtr<TExprNode> TPtr;
-    typedef std::vector<TPtr> TListType;
-    typedef TArrayRef<const TPtr> TChildrenType;
-    typedef std::span<const TPtr> TExprNodeSpan;
+    using TPtr = TIntrusivePtr<TExprNode>;
+    using TListType = std::vector<TPtr>;
+    using TChildrenType = TArrayRef<const TPtr>;
+    using TExprNodeSpan = std::span<const TPtr>;
 
     struct TPtrHash: private std::hash<const TExprNode*> {
         size_t operator()(const TPtr& p) const {
@@ -2296,8 +2327,8 @@ public:
         State_ = TypeAnnotation_ ? EState::TypeComplete : EState::Initial;
     }
 
-    YQL_TYPE_ANN_PTR GetTypeAnn() const {
-        return static_cast<YQL_TYPE_ANN_PTR>(TypeAnnotation_);
+    NYql::TCheckedDerefPtr<const TTypeAnnotationNode> GetTypeAnn() const {
+        return static_cast<NYql::TCheckedDerefPtr<const TTypeAnnotationNode>>(TypeAnnotation_);
     }
 
     EState GetState() const {
@@ -2434,13 +2465,15 @@ public:
         }
     }
 
-    ~TExprNode() {
-        Y_ABORT_UNLESS(Dead(), "Node (id: %lu, type: %s, content: '%s') not dead on destruction.",
-                       UniqueId_, ToString(Type_).data(), TString(ContentUnchecked()).data());
-        Y_ABORT_UNLESS(!UseCount(), "Node (id: %lu, type: %s, content: '%s') has non-zero use count on destruction.",
-                       UniqueId_, ToString(Type_).data(), TString(ContentUnchecked()).data());
-        DestroyPtrs();
-    }
+    TExprNode(const TExprNode&) = delete;
+
+    TExprNode(TExprNode&&) = delete;
+
+    TExprNode& operator=(const TExprNode&) = delete;
+
+    TExprNode& operator=(TExprNode&&) = delete;
+
+    ~TExprNode();
 
 private:
     static void DestroyNode(TExprNode::TPtr& node, TExprNode*& root);
@@ -2478,11 +2511,6 @@ private:
         , CseeSafe_(1)
     {
     }
-
-    TExprNode(const TExprNode&) = delete;
-    TExprNode(TExprNode&&) = delete;
-    TExprNode& operator=(const TExprNode&) = delete;
-    TExprNode& operator=(TExprNode&&) = delete;
 
     bool Frozen() const {
         return ExprFlags_ & TExprFlags::Frozen;
@@ -2591,14 +2619,25 @@ private:
 
 using TModulesTable = THashMap<TString, TExportTable>;
 
+struct TProjectSettings;
+
 class IModuleResolver {
 public:
-    typedef std::shared_ptr<IModuleResolver> TPtr;
+    void SetProjectSettings(std::shared_ptr<const TProjectSettings> settings) {
+        ProjectSettings_ = std::move(settings);
+    }
+
+    const std::shared_ptr<const TProjectSettings>& GetProjectSettings() const {
+        return ProjectSettings_;
+    }
+
+    using TPtr = std::shared_ptr<IModuleResolver>;
     virtual bool AddFromFile(const std::string_view& file, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos = {}) = 0;
     virtual bool AddFromUrl(const std::string_view& file, const std::string_view& url, const std::string_view& tokenName, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos = {}) = 0;
     virtual bool AddFromMemory(const std::string_view& file, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos = {}) = 0;
     virtual bool AddFromMemory(const std::string_view& file, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos, TString& moduleName, std::vector<TString>* exports = nullptr, std::vector<TString>* imports = nullptr) = 0;
     virtual bool Link(TExprContext& ctx) = 0;
+    virtual bool AddDynamicLibrary(TStringBuf name, const TString& body, TStringBuf syntax, TLangVersion langVer, TExprContext& ctx, TPosition pos) = 0;
     virtual void UpdateNextUniqueId(TExprContext& ctx) const = 0;
     virtual ui64 GetNextUniqueId() const = 0;
     virtual void RegisterPackage(const TString& package) = 0;
@@ -2613,6 +2652,9 @@ public:
     virtual void SetFileAliasPrefix(TString&& prefix) = 0;
     virtual TString GetFileAliasPrefix() const = 0;
     virtual ~IModuleResolver() = default;
+
+private:
+    std::shared_ptr<const TProjectSettings> ProjectSettings_;
 };
 
 struct TExprStep {
@@ -2633,9 +2675,7 @@ struct TExprStep {
         LastLevel
     };
 
-    TExprStep()
-    {
-    }
+    TExprStep() = default;
 
     void Done(ELevel level) {
         Steps_.Set(level);
@@ -2846,10 +2886,10 @@ class TExprCycleDetector {
 public:
     explicit TExprCycleDetector(ui64 maxQueueSize);
     void Reset();
-    void AddNode(const TExprNode& node);
+    void AddNode(const TExprNode& node, ui64 repeatTransformCount);
 
 private:
-    THashSet<TString> Set_;
+    THashMap<TString, ui64> Map_;
     TQueue<TString> Queue_;
     const ui64 MaxQueueSize_;
 };
@@ -2891,6 +2931,8 @@ struct TExprContext: private TNonCopyable {
     std::unordered_map<const TTypeAnnotationNode*, TExprNode::TPtr> TypeAsNodeCache;
     std::unordered_set<TStringBuf, THash<TStringBuf>> DisabledConstraints;
     std::unordered_map<TString, const TTypeAnnotationNode*> ParseTypeCache;
+    TNodeOnNodeOwnedMap LazyBindings;
+    TNodeOnNodeOwnedMap LazyBindingClones;
 
     ui64 NextUniqueId = 0;
     ui64 NodeAllocationCounter = 0;
@@ -2920,7 +2962,7 @@ struct TExprContext: private TNonCopyable {
 
     TStringBuf AppendString(const TStringBuf& buf) {
         ENSURE_NOT_FROZEN_CTX
-        if (buf.size() == 0) {
+        if (buf.empty()) {
             return ZeroString;
         }
 
@@ -3121,7 +3163,7 @@ struct TExprContext: private TNonCopyable {
 
     void CheckCycle(const TExprNode& node) {
         if (CycleDetector) {
-            CycleDetector->AddNode(node);
+            CycleDetector->AddNode(node, RepeatTransformCounter);
         }
     }
 
@@ -3258,7 +3300,7 @@ const TTypeAnnotationNode& RemoveOptionality(const TTypeAnnotationNode& type);
 
 template <>
 inline void Out<NYql::TTypeAnnotationNode>(
-    IOutputStream& out, const NYql::TTypeAnnotationNode& type)
+    IOutputStream& out, const NYql::TTypeAnnotationNode& value)
 {
-    type.Out(out);
+    value.Out(out);
 }

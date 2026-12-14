@@ -9,6 +9,9 @@
 
 #include <library/cpp/disjoint_sets/disjoint_sets.h>
 
+#include <ranges>
+#include <utility>
+
 namespace NYql {
 
 using namespace NNodes;
@@ -16,23 +19,27 @@ using namespace NNodes;
 namespace {
 
 TExprNode::TPtr ConstantPredicatePushdownOverEquiJoin(TExprNode::TPtr equiJoin, TExprNode::TPtr predicate, bool ordered, TExprContext& ctx) {
+    // clang-format off
     auto lambda = ctx.Builder(predicate->Pos())
         .Lambda()
             .Param("row")
             .Set(predicate)
             .Seal()
         .Build();
+    // clang-format on
 
     auto ret = ctx.ShallowCopy(*equiJoin);
     auto inputsCount = ret->ChildrenSize() - 2;
     for (ui32 i = 0; i < inputsCount; ++i) {
         ret->ChildRef(i) = ctx.ShallowCopy(*ret->Child(i));
+        // clang-format off
         ret->Child(i)->ChildRef(0) = ctx.Builder(predicate->Pos())
             .Callable(ordered ? "OrderedFilter" : "Filter")
                 .Add(0, ret->Child(i)->ChildPtr(0))
                 .Add(1, lambda)
             .Seal()
             .Build();
+        // clang-format on
     }
 
     return ret;
@@ -157,6 +164,7 @@ TExprNode::TPtr ApplyJoinPredicate(const TExprNode::TPtr& predicate, const TExpr
     const TMap<TStringBuf, TVector<TStringBuf>>& renameMap, bool onlyKeys,
     ui32 firstCandidate, ui32 inputIndex, bool ordered, bool substituteWithNulls, bool forceOptional, TExprContext& ctx
 ) {
+    // clang-format off
     return ctx.Builder(predicate->Pos())
     .Callable(ordered ? "OrderedFilter" : "Filter")
         .Add(0, filterInput)
@@ -165,6 +173,7 @@ TExprNode::TPtr ApplyJoinPredicate(const TExprNode::TPtr& predicate, const TExpr
             .ApplyPartial(args, predicate).With(0)
                 .Callable("AsStruct")
                     .Do([&](TExprNodeBuilder& parent) -> TExprNodeBuilder& {
+                        // clang-format on
                         ui32 index = 0;
                         const auto& label = labels.Inputs[inputIndex];
                         for (auto column : label.EnumerateAllColumns()) {
@@ -201,13 +210,16 @@ TExprNode::TPtr ApplyJoinPredicate(const TExprNode::TPtr& predicate, const TExpr
                             for (auto targetColumn : targetColumns) {
                                 if (substituteWithNulls) {
                                     auto typeNode = ExpandType(predicate->Pos(), *optMemberType, ctx);
+                                    // clang-format off
                                     parent.List(index++)
                                         .Atom(0, targetColumn)
                                         .Callable(1, "Nothing")
                                             .Add(0, typeNode)
                                         .Seal()
                                     .Seal();
+                                    // clang-format on
                                 } else if (forceOptional && !memberIsOptional) {
+                                    // clang-format off
                                     parent.List(index++)
                                         .Atom(0, targetColumn)
                                         .Callable(1, "Just")
@@ -217,7 +229,9 @@ TExprNode::TPtr ApplyJoinPredicate(const TExprNode::TPtr& predicate, const TExpr
                                             .Seal()
                                         .Seal()
                                     .Seal();
+                                    // clang-format on
                                 } else {
+                                    // clang-format off
                                     parent.List(index++)
                                         .Atom(0, targetColumn)
                                         .Callable(1, "Member")
@@ -225,17 +239,20 @@ TExprNode::TPtr ApplyJoinPredicate(const TExprNode::TPtr& predicate, const TExpr
                                             .Atom(1, memberName)
                                         .Seal()
                                     .Seal();
+                                    // clang-format on
                                 }
                             }
                         }
 
                         return parent;
+                    // clang-format off
                     })
                 .Seal()
             .Done().Seal()
         .Seal()
     .Seal()
     .Build();
+    // clang-format on
 }
 
 bool NeedEmitSkipNullMembers(const TTypeAnnotationContext* types) {
@@ -444,8 +461,8 @@ TExprNode::TListType ExtractOrPredicatesOverEquiJoin(const TExprNode::TPtr& pred
                     auto expanded = ExpandAndOverOr(orTerm, ctx, types);
                     if (!expanded.empty() && expansionSize + expanded.size() <= types.AndOverOrExpansionLimit) {
                         // Update orTermsToProcess with terms after expansion and repeat
-                        for (auto it = expanded.rbegin(); it != expanded.rend(); it++) {
-                            orTermsToProcess.push_front(std::move(*it));
+                        for (auto& it : std::ranges::reverse_view(expanded)) {
+                            orTermsToProcess.push_front(std::move(it));
                             // joinInputs update is not needed
                             // as innerAndTerm can't be newly constructed node
                         }
@@ -490,9 +507,11 @@ TExprNode::TListType ExtractOrPredicatesOverEquiJoin(const TExprNode::TPtr& pred
         processOrTerm();
     }
 
+    // clang-format off
     auto trueLiteral = Build<TCoBool>(ctx, predicate->Pos())
         .Literal().Build("true")
         .Done().Ptr();
+    // clang-format on
 
     TExprNode::TListType resultingPredicates;
     for (ui32 input : predicateInputs) {
@@ -746,25 +765,32 @@ TExprNode::TPtr FilterPushdownOverJoinOptionalSide(
     //firstly, join same labels with inner join:
 
     size_t i = 0;
+    // clang-format off
     auto innerJoin = ctx.Builder(pos)
         .Callable("EquiJoin")
             .Do([&](TExprNodeBuilder& parent) -> TExprNodeBuilder& {
+                // clang-format on
                 for (const auto& [labelNames, input] : leftJoinLabelsNoRightChild) {
                     if (labelNames.size() == 1) {
+                        // clang-format off
                         parent.List(i++)
                             .Add(0, input)
                             .Atom(1, *labelNames.begin())
                         .Seal();
+                        // clang-format on
                     } else {
                         // Create a label list if them more than 1.
                         auto labelList = CreateLabelList(labelNames, ctx, pos);
+                        // clang-format off
                         parent.List(i++)
                             .Add(0, input)
                             .Add(1, labelList)
                         .Seal();
+                        // clang-format on
                     }
                 }
                 return parent;
+            // clang-format off
             })
             .List(i++)
                 .Add(0, filteredInput)
@@ -774,29 +800,37 @@ TExprNode::TPtr FilterPushdownOverJoinOptionalSide(
             .Add(i++, innerSettings)
         .Seal()
     .Build();
+    // clang-format on
 
     //then, do leftOnly join:
 
     i = 0;
+    // clang-format off
     auto leftOnlyJoin = ctx.Builder(pos)
         .Callable("EquiJoin")
             .Do([&](TExprNodeBuilder& parent) -> TExprNodeBuilder& {
+                // clang-format on
                 for (const auto& [labelNames, input] : leftJoinLabelsNoRightChild) {
                     if (labelNames.size() == 1) {
+                        // clang-format off
                         parent.List(i++)
                             .Add(0, input)
                             .Atom(1, *labelNames.begin())
                         .Seal();
+                        // clang-format on
                     } else {
                         // Create a label list if them more than 1.
                         auto labelList = CreateLabelList(labelNames, ctx, pos);
+                        // clang-format off
                         parent.List(i++)
                             .Add(0, input)
                             .Add(1, labelList)
                         .Seal();
+                        // clang-format on
                     }
                 }
                 return parent;
+            // clang-format off
             })
             .List(i++)
                 .Add(0, rightSideInput)
@@ -806,6 +840,7 @@ TExprNode::TPtr FilterPushdownOverJoinOptionalSide(
             .Add(i++, innerSettings)
         .Seal()
     .Build();
+    // clang-format on
 
 
     //extend left only join with nulls as left part and apply same predicate
@@ -815,12 +850,14 @@ TExprNode::TPtr FilterPushdownOverJoinOptionalSide(
     );
 
     //then unite the results;
+    // clang-format off
     auto unionAll = ctx.Builder(pos)
         .Callable("UnionAll")
             .Add(0, innerJoin)
             .Add(1, nullPredicateFilter)
         .Seal()
         .Build();
+    // clang-format on
 
     if (!parentJoinPtr) {
         // TODO: Evaluate constraints in UnionAll automatically. See https://st.yandex-team.ru/YQL-20085#685bb01e8a10e760cdd58750.
@@ -850,6 +887,7 @@ TExprNode::TPtr FilterPushdownOverJoinOptionalSide(
         }
     }
 
+    // clang-format off
     auto newParentJoin = ctx.Builder(joinTree->Pos())
         .List()
             .Add(0, parentJoinPtr->ChildPtr(0))
@@ -860,27 +898,33 @@ TExprNode::TPtr FilterPushdownOverJoinOptionalSide(
             .Add(5, parentJoinPtr->ChildPtr(5))
         .Seal()
         .Build();
+    // clang-format on
 
-    auto newJoinTree = ctx.ReplaceNode(std::move(joinTree), *parentJoinPtr, newParentJoin);
+    auto newJoinTree = ctx.ReplaceNode(joinTree, *parentJoinPtr, newParentJoin);
 
     // Combine join labels from left tree and associate them with result of `EquiJoin` from above.
     auto combinedLabelList = CombineLabels(leftJoinLabelsFull);
     auto combinedJoinLabels = CreateLabelList(combinedLabelList, ctx, pos);
 
     i = 0;
+    // clang-format off
     auto newEquiJoin = ctx.Builder(pos)
         .Callable("EquiJoin")
         .Do([&](TExprNodeBuilder& parent) -> TExprNodeBuilder& {
+            // clang-format on
             for (const auto& label : joinLabelCounters) {
                 if (label.second > 0) {
                     auto equiJoinInput = equiJoinLabels.at(TString(label.first));
+                    // clang-format off
                     parent.List(i++)
                         .Add(0, equiJoinInput)
                         .Atom(1, label.first)
                     .Seal();
+                    // clang-format on
                 }
             }
             return parent;
+        // clang-format off
         })
         .List(i++)
             .Add(0, unionAll)
@@ -890,6 +934,7 @@ TExprNode::TPtr FilterPushdownOverJoinOptionalSide(
         .Add(i++, joinSettings)
         .Seal()
     .Build();
+    // clang-format on
 
     return KeepUniqueDistinct(newEquiJoin, *equiJoin, ctx);
 }
@@ -899,7 +944,7 @@ public:
     TJoinTreeRebuilder(const TJoinLabels& labels, TExprNode::TPtr joinTree, TStringBuf label1, TStringBuf column1, TStringBuf label2, TStringBuf column2,
         TExprContext& ctx, bool rotateJoinTree)
         : JoinLabels_(labels)
-        , JoinTree_(joinTree)
+        , JoinTree_(std::move(joinTree))
         , Labels_{ label1, label2 }
         , Columns_{ column1, column2 }
         , Ctx_(ctx)
@@ -937,7 +982,8 @@ private:
         CrossJoins_.clear();
         RestJoins_.clear();
         GatherCross(joinTree);
-        TStringBuf foundCross1, foundCross2;
+        TStringBuf foundCross1;
+        TStringBuf foundCross2;
         auto inCross1 = FindCrossJoinLabel(Labels_[0], foundCross1);
         auto inCross2 = FindCrossJoinLabel(Labels_[1], foundCross2);
         if (inCross1 || inCross2) {
@@ -1091,21 +1137,22 @@ private:
         TMaybe<ui32> found2;
         auto& left = children[1];
         if (!left->IsAtom()) {
-            TMaybe<ui32> leftFound1, leftFound2;
+            TMaybe<ui32> leftFound1;
+            TMaybe<ui32> leftFound2;
             std::tie(left, leftFound1, leftFound2) = AddLink(left);
             if (leftFound1) {
-                found1 = 1u;
+                found1 = 1U;
             }
 
             if (leftFound2) {
-                found2 = 1u;
+                found2 = 1U;
             }
         } else {
             auto input1 = JoinLabels_.FindInput(Labels_[0]);
             YQL_ENSURE(input1);
             for (const auto& t : (*input1)->Tables) {
                 if (left->Content() == t) {
-                    found1 = 1u;
+                    found1 = 1U;
                 }
             }
 
@@ -1113,21 +1160,22 @@ private:
             YQL_ENSURE(input2);
             for (const auto& t : (*input2)->Tables) {
                 if (left->Content() == t) {
-                    found2 = 1u;
+                    found2 = 1U;
                 }
             }
         }
 
         auto& right = children[2];
         if (!right->IsAtom()) {
-            TMaybe<ui32> rightFound1, rightFound2;
+            TMaybe<ui32> rightFound1;
+            TMaybe<ui32> rightFound2;
             std::tie(right, rightFound1, rightFound2) = AddLink(right);
             if (rightFound1) {
-                found1 = 2u;
+                found1 = 2U;
             }
 
             if (rightFound2) {
-                found2 = 2u;
+                found2 = 2U;
             }
         }
         else {
@@ -1135,7 +1183,7 @@ private:
             YQL_ENSURE(input1);
             for (const auto& t : (*input1)->Tables) {
                 if (right->Content() == t) {
-                    found1 = 2u;
+                    found1 = 2U;
                 }
             }
 
@@ -1143,7 +1191,7 @@ private:
             YQL_ENSURE(input2);
             for (const auto& t : (*input2)->Tables) {
                 if (right->Content() == t) {
-                    found2 = 2u;
+                    found2 = 2U;
                 }
             }
         }
@@ -1177,7 +1225,7 @@ private:
         return { Ctx_.ChangeChildren(*joinTree, std::move(children)), found1, found2 };
     }
 
-private:
+
     TVector<TStringBuf> CrossJoins_;
     TVector<TExprNode::TPtr> RestJoins_;
 
@@ -1185,18 +1233,19 @@ private:
 
     const TJoinLabels& JoinLabels_;
     TExprNode::TPtr JoinTree_;
-    TStringBuf Labels_[2];
-    TStringBuf Columns_[2];
+    std::array<TStringBuf, 2> Labels_;
+    std::array<TStringBuf, 2> Columns_;
     TExprContext& Ctx_;
     bool RotateJoinTree_;
 };
 
 TExprNode::TPtr DecayCrossJoinIntoInner(TExprNode::TPtr equiJoin, const TExprNode::TPtr& predicate,
     const TJoinLabels& labels, const TExprNode& row, const THashMap<TString, TString>& backRenameMap,
-    TExprContext& ctx, bool rotateJoinTree)
+    TExprContext& ctx, bool rotateJoinTree, bool allowAggrEquals)
 {
-    TExprNode::TPtr left, right;
-    if (!IsMemberEquality(predicate, row, left, right)) {
+    TExprNode::TPtr left;
+    TExprNode::TPtr right;
+    if (!IsMemberEquality(predicate, row, left, right, allowAggrEquals)) {
         return equiJoin;
     }
 
@@ -1250,12 +1299,6 @@ bool IsExtractOrPredicatesOverEquiJoinEnabled(const TTypeAnnotationContext* type
     return IsOptimizerEnabled<Flag>(*types) && !IsOptimizerDisabled<Flag>(*types);
 }
 
-bool IsNormalizeEqualityFilterOverJoinEnabled(const TTypeAnnotationContext* types) {
-    YQL_ENSURE(types);
-    static const char Flag[] = "NormalizeEqualityFilterOverJoin";
-    return IsOptimizerEnabled<Flag>(*types) && !IsOptimizerDisabled<Flag>(*types);
-}
-
 struct TExtraInputPredicates {
     TExprNode::TPtr Row;
     TExprNodeList Preds;
@@ -1273,6 +1316,7 @@ void AppendEquality(TPositionHandle pos, TExtraInputPredicates& dst, const TStri
     TStringBuf lColumn = label.ColumnName(left);
     TStringBuf rColumn = label.ColumnName(right);
 
+    // clang-format off
     dst.Preds.push_back(ctx.Builder(pos)
         .Callable("Coalesce")
             .Callable(0, "==")
@@ -1289,6 +1333,7 @@ void AppendEquality(TPositionHandle pos, TExtraInputPredicates& dst, const TStri
         .Seal()
         .Build()
     );
+    // clang-format on
 }
 
 struct TJoinEqRebuildResult {
@@ -1404,6 +1449,7 @@ TJoinEqRebuildResult RebuildJoinTreeForEquality(TVector<TMap<ui32, TEqColumn>>& 
     }
 
     TJoinEqRebuildResult result;
+    // clang-format off
     result.JoinTree = Build<TCoEquiJoinTuple>(ctx, joinTree.Pos())
         .Type().Build(newJoinType)
         .LeftScope(left.JoinTree)
@@ -1412,6 +1458,7 @@ TJoinEqRebuildResult RebuildJoinTreeForEquality(TVector<TMap<ui32, TEqColumn>>& 
         .RightKeys(ctx.NewList(joinTree.RightKeys().Pos(), std::move(rightKeys)))
         .Options(joinTree.Options())
         .Done().Ptr();
+    // clang-format on
     if (newJoinType != "RightSemi" && newJoinType != "RightOnly") {
         result.InputsInScope.insert(left.InputsInScope.begin(), left.InputsInScope.end());
     }
@@ -1483,7 +1530,7 @@ TExprBase NormalizeEqualityFilterOverJoin(const TCoFlatMapBase& node, const TJoi
 
         size_t count = 0;
         for (size_t i = 0; i < 2; ++i) {
-            TExprNode::TPtr side = sides[i];
+            const TExprNode::TPtr& side = sides[i];
             if (!side->IsCallable("Member") || &side->Head() != &row) {
                 ++count;
                 if (!remaps.contains(side.Get())) {
@@ -1553,6 +1600,7 @@ TExprBase NormalizeEqualityFilterOverJoin(const TCoFlatMapBase& node, const TJoi
         }
         prefix += YqlJoinKeyColumnName;
         TVector<TString> remappedNames = GenNoClashColumns(*itemType, prefix, nodesByInput[i].size());
+        // clang-format off
         newJoinArgs.push_back(ctx.Builder(equiJoin.Arg(i).Pos())
             .List()
                 .Callable(0, "OrderedMap")
@@ -1568,8 +1616,10 @@ TExprBase NormalizeEqualityFilterOverJoin(const TCoFlatMapBase& node, const TJoi
                                 .Atom(0, "")
                                 .Callable(1, "AsStruct")
                                     .Do([&](TExprNodeBuilder& parent) -> TExprNodeBuilder& {
+                                        // clang-format on
                                         for (size_t j = 0; j < nodesByInput[i].size(); ++j) {
                                             auto calcLambda = ctx.ChangeChild(node.Lambda().Ref(), TCoLambda::idx_Body, TExprNode::TPtr(remaps[nodesByInput[i][j].Get()]));
+                                            // clang-format off
                                             parent
                                                 .List(j)
                                                     .Atom(0, remappedNames[j])
@@ -1582,16 +1632,20 @@ TExprBase NormalizeEqualityFilterOverJoin(const TCoFlatMapBase& node, const TJoi
                                                         .Done()
                                                     .Seal()
                                                 .Seal();
+                                            // clang-format on
                                             TString outputMember = isMultiTableInput ? remappedNames[j] : labels.Inputs[i].FullName(remappedNames[j]);
+                                            // clang-format off
                                             outputRemaps[nodesByInput[i][j].Get()] = ctx.Builder(nodesByInput[i][j]->Pos())
                                                 .Callable("Member")
                                                     .Add(0, rowPtr)
                                                     .Atom(1, outputMember)
                                                 .Seal()
                                                 .Build();
+                                            // clang-format on
                                             YQL_ENSURE(outputMembers.insert(outputMember).second);
                                         }
                                         return parent;
+                                    // clang-format off
                                     })
                                 .Seal()
                             .Seal()
@@ -1601,6 +1655,7 @@ TExprBase NormalizeEqualityFilterOverJoin(const TCoFlatMapBase& node, const TJoi
                 .Add(1, ejInput.Scope().Ptr())
             .Seal()
             .Build());
+        // clang-format on
     }
     newJoinArgs.push_back(equiJoin.Arg(equiJoin.ArgCount() - 2).Ptr());
     newJoinArgs.push_back(equiJoin.Arg(equiJoin.ArgCount() - 1).Ptr());
@@ -1613,6 +1668,7 @@ TExprBase NormalizeEqualityFilterOverJoin(const TCoFlatMapBase& node, const TJoi
     TExprNode::TPtr newPredicateLambda = ctx.ChangeChild(node.Lambda().Ref(), TCoLambda::idx_Body, std::move(newPredicate));
     TExprNode::TPtr valueLambda = ctx.ChangeChild(node.Lambda().Ref(), TCoLambda::idx_Body, body.Value().Ptr());
 
+    // clang-format off
     return TExprBase(ctx.Builder(node.Pos())
         .Callable(node.CallableName())
             .Add(0, newJoin)
@@ -1647,6 +1703,7 @@ TExprBase NormalizeEqualityFilterOverJoin(const TCoFlatMapBase& node, const TJoi
             .Seal()
         .Seal()
         .Build());
+    // clang-format on
 }
 
 TExprBase HandleEqualityFilterOverJoin(const TCoFlatMapBase& node, const TJoinLabels& labels,
@@ -1669,7 +1726,8 @@ TExprBase HandleEqualityFilterOverJoin(const TCoFlatMapBase& node, const TJoinLa
     THashMap<TString, size_t> column2id;
     THashSet<ui32> makeNoNullInputs;
     for (auto pred : andComponents) {
-        TExprNode::TPtr left, right;
+        TExprNode::TPtr left;
+        TExprNode::TPtr right;
         // TODO: handle case IsEquality() && !IsMemberEquality()
         if (!IsMemberEquality(pred, row, left, right)) {
             rest.push_back(pred);
@@ -1692,7 +1750,8 @@ TExprBase HandleEqualityFilterOverJoin(const TCoFlatMapBase& node, const TJoinLa
             continue;
         }
 
-        TStringBuf leftTable, rightTable;
+        TStringBuf leftTable;
+        TStringBuf rightTable;
         TStringBuf column;
         SplitTableName(leftCol, leftTable, column);
         SplitTableName(rightCol, rightTable, column);
@@ -1760,7 +1819,7 @@ TExprBase HandleEqualityFilterOverJoin(const TCoFlatMapBase& node, const TJoinLa
                 extraInputPreds[*idx].MainColumn = it->second.Name;
                 AppendEquality(predicate->Pos(), extraInputPreds[*idx], it->second.Name, col, label, ctx);
             } else {
-                eqSetByInput.insert({*idx, {col, 0}});
+                eqSetByInput.insert({*idx, {.Name=col, .UseCount=0}});
             }
         }
     }
@@ -1792,17 +1851,20 @@ TExprBase HandleEqualityFilterOverJoin(const TCoFlatMapBase& node, const TJoinLa
 
         TExprNode::TPtr& inputTuple = equiJoinArgs[i];
         TExprNode::TPtr oldInput = inputTuple->ChildPtr(TCoEquiJoinInput::idx_List);
+        // clang-format off
         auto newInput = ctx.Builder(oldInput->Pos())
             .Callable("OrderedFilter")
                 .Add(0, oldInput)
                 .Add(1, ctx.NewLambda(pos, ctx.NewArguments(pos, { toPush.Row }), std::move(pred)))
             .Seal()
             .Build();
+        // clang-format on
 
         inputTuple = ctx.ChangeChild(*inputTuple, TCoEquiJoinInput::idx_List, std::move(newInput));
     }
 
     auto origJoinItemTypeNode = ExpandType(equiJoin.Pos(), *GetSeqItemType(*node.Input().Ref().GetTypeAnn()).Cast<TStructExprType>(), ctx);
+    // clang-format off
     auto newEquiJoin = ctx.Builder(equiJoin.Pos())
         .Callable(node.CallableName() == "OrderedFlatMap" ? "OrderedMap" : "Map")
             .Add(0, ctx.NewCallable(equiJoin.Pos(), "EquiJoin", std::move(equiJoinArgs)))
@@ -1819,6 +1881,7 @@ TExprBase HandleEqualityFilterOverJoin(const TCoFlatMapBase& node, const TJoinLa
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
     if (rest.empty()) {
         rest.push_back(MakeBool<true>(predicate->Pos(), ctx));
@@ -1829,6 +1892,7 @@ TExprBase HandleEqualityFilterOverJoin(const TCoFlatMapBase& node, const TJoinLa
     auto newCond = ctx.ChangeChild(node.Lambda().Body().Ref(), TCoConditionalValueBase::idx_Predicate, std::move(newPred));
     auto newLambda = ctx.ChangeChild(node.Lambda().Ref(), TCoLambda::idx_Body, std::move(newCond));
 
+    // clang-format off
     return TExprBase(ctx.Builder(node.Pos())
         .Callable(node.CallableName())
             .Add(0, newEquiJoin)
@@ -1840,6 +1904,7 @@ TExprBase HandleEqualityFilterOverJoin(const TCoFlatMapBase& node, const TJoinLa
             .Seal()
         .Seal()
         .Build());
+    // clang-format on
 }
 
 } // namespace
@@ -1929,12 +1994,14 @@ TExprBase FlatMapOverEquiJoin(
         auto renameMap = LoadJoinRenameMap(*joinSettings);
         joinSettings = RemoveSetting(*joinSettings, "rename", ctx);
         auto newRenameMap = UpdateUsedFieldsInRenameMap(renameMap, usedFields, structType);
+        // clang-format off
         auto newLambda = ctx.Builder(node.Pos())
             .Lambda()
             .Param("item")
                 .ApplyPartial(node.Lambda().Args().Ptr(), body).With(0, "item").Seal()
             .Seal()
             .Build();
+        // clang-format on
 
         TExprNode::TListType joinSettingsNodes = joinSettings->ChildrenList();
         AppendEquiJoinRenameMap(node.Pos(), newRenameMap, joinSettingsNodes, ctx);
@@ -1942,12 +2009,14 @@ TExprBase FlatMapOverEquiJoin(
         auto updatedEquiJoin = ctx.ShallowCopy(equiJoin.Ref());
         updatedEquiJoin->ChildRef(updatedEquiJoin->ChildrenSize() - 1) = joinSettings;
 
+        // clang-format off
         return TExprBase(ctx.Builder(node.Pos())
             .Callable(node.CallableName())
                 .Add(0, updatedEquiJoin)
                 .Add(1, newLambda)
             .Seal()
             .Build());
+        // clang-format on
     }
 
     if (!node.Raw()->HasSideEffects() && IsPredicateFlatMap(node.Lambda().Body().Ref())) {
@@ -1977,12 +2046,9 @@ TExprBase FlatMapOverEquiJoin(
             }
         }
 
-        if (IsNormalizeEqualityFilterOverJoinEnabled(types)) {
-            auto newNode = NormalizeEqualityFilterOverJoin(node, labels, backRenameMap, parentsMap, ctx);
-            if (newNode.Raw() != node.Raw()) {
-                YQL_CLOG(DEBUG, Core) << "NormalizeEqualityFilterOverJoin";
-                return newNode;
-            }
+        if (auto newNode = NormalizeEqualityFilterOverJoin(node, labels, backRenameMap, parentsMap, ctx); newNode.Raw() != node.Raw()) {
+            YQL_CLOG(DEBUG, Core) << "NormalizeEqualityFilterOverJoin";
+            return newNode;
         }
 
         if (IsEqualityFilterOverJoinEnabled(types)) {
@@ -2008,7 +2074,7 @@ TExprBase FlatMapOverEquiJoin(
             TSet<ui32> inputs;
             GatherJoinInputs(andTerm, row, parentsMap, backRenameMap, labels, inputs, usedFields);
 
-            if (!multiUsage && inputs.size() == 0) {
+            if (!multiUsage && inputs.empty()) {
                 YQL_CLOG(DEBUG, Core) << "ConstantPredicatePushdownOverEquiJoin";
                 ret = ConstantPredicatePushdownOverEquiJoin(equiJoin.Ptr(), andTerm, ordered, ctx);
                 extraPredicate = FuseAndTerms(node.Pos(), andTerms, andTerm, {}, isPg, ctx);
@@ -2057,9 +2123,10 @@ TExprBase FlatMapOverEquiJoin(
                 }
             }
 
-            if (!IsEqualityFilterOverJoinEnabled(types) && inputs.size() == 2) {
+            const bool allowAggrEquals = IsAggrEqualsJoinKeysEnabled(*types);
+            if (inputs.size() == 2 && (!IsEqualityFilterOverJoinEnabled(types) || (allowAggrEquals && andTerm->IsCallable("AggrEquals")))) {
                 auto newJoin = DecayCrossJoinIntoInner(equiJoin.Ptr(), andTerm,
-                    labels, row, backRenameMap, ctx, types->RotateJoinTree);
+                    labels, row, backRenameMap, ctx, types->RotateJoinTree, allowAggrEquals);
                 if (newJoin != equiJoin.Ptr()) {
                     YQL_CLOG(DEBUG, Core) << "DecayCrossJoinIntoInner";
                     ret = newJoin;
@@ -2090,6 +2157,7 @@ TExprBase FlatMapOverEquiJoin(
         }
 
         if (extraPredicate) {
+            // clang-format off
             ret = ctx.Builder(node.Pos())
                 .Callable(ordered ? "OrderedFilter" : "Filter")
                     .Add(0, std::move(ret))
@@ -2099,6 +2167,7 @@ TExprBase FlatMapOverEquiJoin(
                     .Seal()
                 .Seal()
                 .Build();
+            // clang-format on
         }
 
         if (value != &row) {
@@ -2106,6 +2175,7 @@ TExprBase FlatMapOverEquiJoin(
             if (ordered) {
                 name.prepend("Ordered");
             }
+            // clang-format off
             ret = ctx.Builder(node.Pos())
                 .Callable(name)
                     .Add(0, std::move(ret))
@@ -2115,6 +2185,7 @@ TExprBase FlatMapOverEquiJoin(
                     .Seal()
                 .Seal()
                 .Build();
+            // clang-format on
         }
 
         return TExprBase(ret);

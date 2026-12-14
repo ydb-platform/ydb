@@ -16,6 +16,9 @@
 #include <ydb/library/pdisk_io/file_params.h>
 #include <ydb/library/pdisk_io/sector_map.h>
 #include <ydb/library/pdisk_io/wcache.h>
+#include <ydb/library/actors/util/cpumask.h>
+
+#include <optional>
 
 namespace NKikimr {
 
@@ -106,15 +109,17 @@ struct TPDiskConfig : public TThrRefBase {
 
     ui64 StartOwnerRound = 1ull;  // set only by warden
     TIntrusivePtr<NPDisk::TSectorMap> SectorMap; // set only by warden
-    bool EnableSectorEncryption = true;
 
-    // EnableSectorEncryption is not the same as the DISABLE_PDISK_ENCRYPTION macro:
+    // EnablePDiskDataEncryption feature flag is not the same as the DISABLE_PDISK_ENCRYPTION macro:
     // unlike the macro, it does not disable metadata encryption.
     // Tests need a runtime way to emulate DISABLE_PDISK_ENCRYPTION.
-    // Until runtime on/off encryption is fully supported, keep this hacky flag.
-    bool EnableFormatEncryption = true;
+    bool EnableFormatAndMetadataEncryption = true;
 
     ui32 ChunkSize = 128 << 20;
+    // Physical chunk size to format the disk with, instead of deriving it from the user-accessible
+    // ChunkSize. Zero means derive from ChunkSize. Only used when the disk is formatted. Setting it
+    // along with ChunkSize is a misconfiguration: NodeWarden warns and keeps ChunkSize.
+    ui32 PhysicalChunkSize = 0;
     ui32 SectorSize = 4 << 10;
 
     ui64 StatisticsUpdateIntervalMs = 1000;
@@ -141,13 +146,17 @@ struct TPDiskConfig : public TThrRefBase {
     ui32 BufferPoolBufferSizeBytes;
     ui32 BufferPoolBufferCount;
     ui32 MaxQueuedCompletionActions;
+    ui32 IoPieceSizeBytes = 0;
     bool UseSpdkNvmeDriver;
 
-    // Next 2 are either user-defined or inferred from drive size
+    // Slot sizing settings are either user-defined or inferred from drive size
     ui32 ExpectedSlotCount = 0;
     ui32 SlotSizeInUnits = 0;
+    ui64 ExpectedSlotSize = 0;
+    ui32 MaxSlots = 0;
 
     // Free chunk permille that triggers Cyan color (e.g. 100 is 10%). Between 130 (default) and 13.
+    // EnableTightPDiskSpaceColors uses 30 (3%) plus per-color MinChunks floors; this default stays 130.
     ui32 ChunkBaseLimit = 130;
 
     NKikimrConfig::TFeatureFlags FeatureFlags;
@@ -176,6 +185,7 @@ struct TPDiskConfig : public TThrRefBase {
 
     ui32 CompletionThreadsCount = 1;
     bool UseNoopScheduler = false;
+    bool UseBytesFlightControl = false;
 
     bool PlainDataChunks = false;
 
@@ -185,19 +195,27 @@ struct TPDiskConfig : public TThrRefBase {
 
     bool ReadOnly = false;
 
+    bool SortFreeChunksHDD = true;
+
     // used for tests only
     std::optional<ui64> NonceRandNum;
+
+    std::optional<TCpuMask> BlobStorageExecutorPoolAffinity;
 
     TPDiskConfig(ui64 pDiskGuid, ui32 pdiskId, ui64 pDiskCategory)
         : TPDiskConfig({}, pDiskGuid, pdiskId, pDiskCategory)
     {}
 
-    TPDiskConfig(TString path, ui64 pDiskGuid, ui32 pdiskId, ui64 pDiskCategory)
+    TPDiskConfig(TString path, ui64 pDiskGuid, ui32 pdiskId, ui64 pDiskCategory,
+            const NKikimrConfig::TFeatureFlags* featureFlags = nullptr)
         : Path(path)
         , PDiskGuid(pDiskGuid)
         , PDiskId(pdiskId)
         , PDiskCategory(pDiskCategory)
     {
+        if (featureFlags) {
+            FeatureFlags = *featureFlags;
+        }
         Initialize();
     }
 
@@ -244,6 +262,9 @@ struct TPDiskConfig : public TThrRefBase {
         BufferPoolBufferSizeBytes = choose(128 << 10, 256 << 10, 512 << 10);
         BufferPoolBufferCount = choose(1024, 512, 256);
         MaxQueuedCompletionActions = BufferPoolBufferCount / 2;
+        IoPieceSizeBytes = choose(64 << 10, 64 << 10, 512 << 10);
+        // piece size should be ≤ buffer size
+        IoPieceSizeBytes = Min(IoPieceSizeBytes, BufferPoolBufferSizeBytes);
 
         UseSpdkNvmeDriver = Path.StartsWith("PCIe:");
         Y_VERIFY_S(!UseSpdkNvmeDriver || deviceType == NPDisk::DEVICE_TYPE_NVME,
@@ -302,9 +323,10 @@ struct TPDiskConfig : public TThrRefBase {
         }
         str << " StartOwnerRound# " << StartOwnerRound << x;
         str << " SectorMap# " << (SectorMap ? "true" : "false") << x;
-        str << " EnableSectorEncryption # " << EnableSectorEncryption << x;
+        str << " EnableSectorEncryption # " << FeatureFlags.GetEnablePDiskDataEncryption() << x;
 
         str << " ChunkSize# " << ChunkSize << x;
+        str << " PhysicalChunkSize# " << PhysicalChunkSize << x;
         str << " SectorSize# " << SectorSize << x;
 
         str << " StatisticsUpdateIntervalMs# " << StatisticsUpdateIntervalMs << x;
@@ -330,7 +352,10 @@ struct TPDiskConfig : public TThrRefBase {
         str << " BufferPoolBufferSizeBytes# " << BufferPoolBufferSizeBytes << x;
         str << " BufferPoolBufferCount# " << BufferPoolBufferCount << x;
         str << " MaxQueuedCompletionActions# " << MaxQueuedCompletionActions << x;
+        str << " IoPieceSizeBytes# " << IoPieceSizeBytes << x;
         str << " ExpectedSlotCount# " << ExpectedSlotCount << x;
+        str << " ExpectedSlotSize# " << ExpectedSlotSize << x;
+        str << " MaxSlots# " << MaxSlots << x;
         str << " SlotSizeInUnits# " << SlotSizeInUnits << x;
 
         str << " ReserveLogChunksMultiplier# " << ReserveLogChunksMultiplier << x;
@@ -343,8 +368,13 @@ struct TPDiskConfig : public TThrRefBase {
         str << " SpaceColorBorder# " << SpaceColorBorder << x;
         str << " CompletionThreadsCount# " << CompletionThreadsCount << x;
         str << " UseNoopScheduler# " << (UseNoopScheduler ? "true" : "false") << x;
+        str << " UseBytesFlightControl# " << (UseBytesFlightControl ? "true" : "false") << x;
         str << " PlainDataChunks# " << PlainDataChunks << x;
         str << " SeparateHugePriorities# " << SeparateHugePriorities << x;
+        if (BlobStorageExecutorPoolAffinity) {
+            str << " BlobStorageExecutorPoolAffinityCpuCount# "
+                << BlobStorageExecutorPoolAffinity->CpuCount() << x;
+        }
         str << "}";
         return str.Str();
     }
@@ -356,6 +386,9 @@ struct TPDiskConfig : public TThrRefBase {
 
         if (cfg->HasChunkSize()) {
             ChunkSize = cfg->GetChunkSize();
+        }
+        if (cfg->HasPhysicalChunkSize()) {
+            PhysicalChunkSize = cfg->GetPhysicalChunkSize();
         }
         if (cfg->HasSectorSize()) {
             SectorSize = cfg->GetSectorSize();
@@ -415,12 +448,23 @@ struct TPDiskConfig : public TThrRefBase {
         if (cfg->HasMaxQueuedCompletionActions()) {
             MaxQueuedCompletionActions = cfg->GetMaxQueuedCompletionActions();
         }
+        if (cfg->HasIoPieceSizeBytes()) {
+            IoPieceSizeBytes = cfg->GetIoPieceSizeBytes();
+        }
         if (cfg->HasInsaneLogChunksMultiplier()) {
             InsaneLogChunksMultiplier = cfg->GetInsaneLogChunksMultiplier();
         }
 
         if (cfg->HasExpectedSlotCount()) {
             ExpectedSlotCount = cfg->GetExpectedSlotCount();
+        }
+
+        if (cfg->HasExpectedSlotSize()) {
+            ExpectedSlotSize = cfg->GetExpectedSlotSize();
+        }
+
+        if (cfg->HasMaxSlots()) {
+            MaxSlots = cfg->GetMaxSlots();
         }
 
         if (cfg->HasChunkBaseLimit()) {
@@ -437,6 +481,9 @@ struct TPDiskConfig : public TThrRefBase {
         if (cfg->HasUseNoopScheduler()) {
             UseNoopScheduler = cfg->GetUseNoopScheduler();
         }
+        if (cfg->HasUseBytesFlightControl()) {
+            UseBytesFlightControl = cfg->GetUseBytesFlightControl();
+        }
         if (cfg->HasPlainDataChunks()) {
             PlainDataChunks = cfg->GetPlainDataChunks();
         }
@@ -447,6 +494,10 @@ struct TPDiskConfig : public TThrRefBase {
 
         if (cfg->HasSeparateHugePriorities()) {
             SeparateHugePriorities = cfg->GetSeparateHugePriorities();
+        }
+
+        if (cfg->HasSortFreeChunksHDD()) {
+            SortFreeChunksHDD = cfg->GetSortFreeChunksHDD();
         }
     }
 
@@ -459,9 +510,17 @@ struct TPDiskConfig : public TThrRefBase {
         ui32 pu = slotSizeInUnits ? slotSizeInUnits : 1;
         return int(vu / pu) + !!(vu % pu);
     }
+
+    static ui64 GetOwnerQuota(ui64 slotSize, ui32 groupSizeInUnits, ui32 slotSizeInUnits,
+            ui64 expectedSlotSize, std::optional<ui64> userChunkPoolSize = {}) {
+        const ui32 multiplier = expectedSlotSize ? Max(1u, groupSizeInUnits) : GetOwnerWeight(groupSizeInUnits, slotSizeInUnits);
+        const ui64 limit = expectedSlotSize ? userChunkPoolSize.value_or(Max<ui64>()) : Max<ui64>();
+        return slotSize > limit / multiplier ? limit : slotSize * multiplier;
+    }
 };
 
 struct TInferPDiskSlotCountSettingsForDriveType {
+    ui64 SlotSize = 0;
     ui64 UnitSize = 0;
     ui32 MaxSlots = 0;
     bool PreferInferredSettingsOverExplicit = false;
@@ -469,12 +528,14 @@ struct TInferPDiskSlotCountSettingsForDriveType {
     TInferPDiskSlotCountSettingsForDriveType(const NKikimrBlobStorage::TInferPDiskSlotCountSettings& settings, NPDisk::EDeviceType type) {
         switch (type) {
             case NPDisk::DEVICE_TYPE_ROT:
+                SlotSize = settings.GetRot().GetSlotSize();
                 UnitSize = settings.GetRot().GetUnitSize();
                 MaxSlots = settings.GetRot().GetMaxSlots();
                 PreferInferredSettingsOverExplicit = settings.GetRot().GetPreferInferredSettingsOverExplicit();
                 break;
             case NPDisk::DEVICE_TYPE_SSD:
             case NPDisk::DEVICE_TYPE_NVME:
+                SlotSize = settings.GetSsd().GetSlotSize();
                 UnitSize = settings.GetSsd().GetUnitSize();
                 MaxSlots = settings.GetSsd().GetMaxSlots();
                 PreferInferredSettingsOverExplicit = settings.GetSsd().GetPreferInferredSettingsOverExplicit();
@@ -485,7 +546,7 @@ struct TInferPDiskSlotCountSettingsForDriveType {
     }
 
     explicit operator bool() const {
-        return UnitSize && MaxSlots;
+        return (SlotSize || UnitSize) && MaxSlots;
     }
 };
 

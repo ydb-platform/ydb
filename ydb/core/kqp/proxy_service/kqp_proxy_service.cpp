@@ -1,80 +1,87 @@
 #include "kqp_proxy_service.h"
 #include "kqp_proxy_service_impl.h"
-#include "kqp_script_executions.h"
+#include "kqp_query_text_cache_service.h"
 
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/counters.h>
 #include <ydb/core/base/feature_flags.h>
+#include <ydb/core/base/feature_flags_service.h>
+#include <ydb/core/base/interconnect_channels.h>
 #include <ydb/core/base/location.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/request_types.h>
 #include <ydb/core/base/statestorage.h>
-#include <ydb/core/cms/console/configs_dispatcher.h>
-#include <ydb/core/cms/console/console.h>
+#include <ydb/core/cms/console/events/configs_dispatcher.h>
+#include <ydb/core/cms/console/events/console.h>
 #include <ydb/core/fq/libs/checkpoint_storage/storage_service.h>
 #include <ydb/core/fq/libs/row_dispatcher/events/data_plane.h>
 #include <ydb/core/fq/libs/row_dispatcher/row_dispatcher_service.h>
 #include <ydb/core/kqp/common/events/script_executions.h>
-#include <ydb/core/kqp/common/events/workload_service.h>
+#include <ydb/core/kqp/common/simple/current_query_stats.h>
 #include <ydb/core/kqp/common/kqp_lwtrace_probes.h>
 #include <ydb/core/kqp/common/kqp_timeouts.h>
+#include <ydb/core/kqp/common/simple/session_id.h>
 #include <ydb/core/kqp/compile_service/kqp_compile_service.h>
+#include <ydb/core/kqp/common/warmup/warmup.h>
 #include <ydb/core/kqp/compute_actor/kqp_compute_actor.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
+#include <ydb/core/kqp/federated_query/actors/kqp_federated_query_actors.h>
+#include <ydb/core/kqp/federated_query/actors/pq_checkpoint_provider_integration/pq_checkpoint_provider_integration.h>
+#include <ydb/core/kqp/federated_query/streaming/streaming_query_controller.h>
 #include <ydb/core/kqp/gateway/behaviour/streaming_query/behaviour.h>
 #include <ydb/core/kqp/node_service/kqp_node_service.h>
+#include <ydb/core/kqp/proxy_service/kqp_query_text_cache_service.h>
+#include <ydb/core/kqp/rm_service/kqp_rm_memory_quota.h>
+#include <ydb/core/kqp/rm_service/kqp_rm_service.h>
+#include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
+#include <ydb/core/kqp/runtime/scheduler/service/service.h>
+#include <ydb/core/kqp/script_executions/finalization/kqp_finalize_script_service.h>
+#include <ydb/core/kqp/script_executions/table_queries/kqp_script_executions.h>
+#include <ydb/library/yql/providers/common/http_gateway/yql_http_pool_cap_pusher.h>
 #include <ydb/core/kqp/session_actor/kqp_worker_common.h>
-#include <ydb/core/kqp/workload_service/kqp_workload_service.h>
 #include <ydb/core/mon/mon.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
+#include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/protos/workload_manager_config.pb.h>
 #include <ydb/core/resource_pools/resource_pool_settings.h>
 #include <ydb/core/sys_view/common/registry.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
-#include <ydb/core/fq/libs/checkpoint_storage/storage_service.h>
-#include <ydb/core/fq/libs/row_dispatcher/events/data_plane.h>
-#include <ydb/core/fq/libs/row_dispatcher/row_dispatcher_service.h>
-
-#include <ydb/library/yql/dq/runtime/dq_channel_service.h>
-#include <ydb/library/yql/utils/actor_log/log.h>
-#include <yql/essentials/core/services/mounts/yql_mounts.h>
-#include <ydb/library/yql/providers/common/http_gateway/yql_http_gateway.h>
-
+#include <ydb/library/aclib/user_context.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
-#include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/actors/http/http.h>
 #include <ydb/library/actors/interconnect/interconnect.h>
+#include <ydb/library/security/util.h>
 #include <ydb/library/ydb_issue/issue_helpers.h>
+#include <ydb/library/yql/dq/actors/common/dq_schedulable.h>
 #include <ydb/library/yql/dq/actors/compute/dq_checkpoints.h>
-#include <ydb/library/yql/dq/actors/spilling/spilling_file.h>
 #include <ydb/library/yql/dq/actors/spilling/spilling.h>
+#include <ydb/library/yql/dq/actors/spilling/spilling_file.h>
+#include <ydb/library/yql/dq/runtime/dq_channel_service.h>
 #include <ydb/library/yql/providers/common/http_gateway/yql_http_gateway.h>
+#include <ydb/library/yql/providers/common/http_gateway/yql_http_pool_cap_pusher.h>
 #include <ydb/library/yql/utils/actor_log/log.h>
 #include <ydb/public/sdk/cpp/src/library/operation_id/protos/operation_id.pb.h>
+#include <ydb/services/metadata/service.h>
 
 #include <yql/essentials/core/services/mounts/yql_mounts.h>
+#include <yql/essentials/providers/common/provider/yql_provider_names.h>
 
 #include <library/cpp/lwtrace/mon/mon_lwtrace.h>
 #include <library/cpp/monlib/service/pages/templates.h>
 #include <library/cpp/resource/resource.h>
+#include <library/cpp/string_utils/quote/quote.h>
 
-#include <util/folder/dirut.h>
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_PROXY
 
 namespace NKikimr::NKqp {
 
 namespace {
-
-#define KQP_PROXY_LOG_T(stream) LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_PROXY, stream)
-#define KQP_PROXY_LOG_D(stream) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_PROXY, stream)
-#define KQP_PROXY_LOG_I(stream) LOG_INFO_S(*TlsActivationContext, NKikimrServices::KQP_PROXY, stream)
-#define KQP_PROXY_LOG_N(stream) LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::KQP_PROXY, stream)
-#define KQP_PROXY_LOG_W(stream) LOG_WARN_S(*TlsActivationContext, NKikimrServices::KQP_PROXY, stream)
-#define KQP_PROXY_LOG_E(stream) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_PROXY, stream)
-#define KQP_PROXY_LOG_C(stream) LOG_CRIT_S(*TlsActivationContext, NKikimrServices::KQP_PROXY, stream)
-
 
 static constexpr TDuration DEFAULT_KEEP_ALIVE_TIMEOUT = TDuration::MilliSeconds(5000);
 static constexpr TDuration DEFAULT_EXTRA_TIMEOUT_WAIT = TDuration::MilliSeconds(50);
@@ -110,12 +117,93 @@ std::optional<ui32> TryDecodeYdbSessionId(const TString& sessionId) {
 }
 
 TString EncodeSessionId(ui32 nodeId, const TString& id) {
-    Ydb::TOperationId opId;
-    opId.SetKind(Ydb::TOperationId::SESSION_YQL);
-    NOperationId::AddOptionalValue(opId, "node_id", ToString(nodeId));
-    NOperationId::AddOptionalValue(opId, "id", Base64Encode(id));
-    return NOperationId::ProtoToString(opId);
+    return TStringBuilder()
+        << "ydb://session/" << static_cast<int>(Ydb::TOperationId::SESSION_YQL)
+        << "?node_id=" << nodeId
+        << "&id=" << CGIEscapeRet(Base64Encode(id));
 }
+
+std::unique_ptr<TEvKqp::TEvKillSessionResponse> MakeKillSessionResponse(
+    const TString& sessionId, Ydb::StatusIds::StatusCode status, const TString& message = {})
+{
+    auto response = std::make_unique<TEvKqp::TEvKillSessionResponse>();
+    response->Record.SetSessionId(sessionId);
+    response->Record.SetStatus(status);
+    if (!message.empty()) {
+        NYql::TIssues issues;
+        issues.AddIssue(MakeIssue(NKikimrIssues::TIssuesIds::DEFAULT_ERROR, message));
+        NYql::IssuesToMessage(issues, response->Record.MutableIssues());
+    }
+    return response;
+}
+
+// Keep the remote-node subscription separate from the proxy's attached sessions.
+class TKqpKillSessionRelay : public TActorBootstrapped<TKqpKillSessionRelay> {
+public:
+    TKqpKillSessionRelay(TEvKqp::TEvKillSessionRequest::TPtr request, ui32 nodeId)
+        : Request(std::move(request))
+        , ReplyTo(Request->Sender)
+        , ReplyCookie(Request->Cookie)
+        , SessionId(Request->Get()->Record.GetSessionId())
+        , NodeId(nodeId)
+    {}
+
+    void Bootstrap() {
+        const auto now = TActivationContext::Now();
+        const auto deadline = TInstant::MicroSeconds(Request->Get()->Record.GetDeadlineUs());
+        if (deadline <= now) {
+            Reply(Ydb::StatusIds::TIMEOUT, "Session termination deadline exceeded");
+            return;
+        }
+
+        Become(&TKqpKillSessionRelay::StateWork);
+        if (deadline != TInstant::Max()) {
+            Schedule(deadline - now, new TEvents::TEvWakeup());
+        }
+        Send(MakeKqpProxyID(NodeId), Request->Release().Release(),
+            IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession);
+    }
+
+private:
+    void Reply(Ydb::StatusIds::StatusCode status, const TString& message) {
+        Send(ReplyTo, MakeKillSessionResponse(SessionId, status, message).release(), 0, ReplyCookie);
+        PassAway();
+    }
+
+    void Handle(TEvKqp::TEvKillSessionResponse::TPtr& ev) {
+        Send(ReplyTo, ev->Release().Release(), 0, ReplyCookie);
+        PassAway();
+    }
+
+    void PassAway() override {
+        Send(TActivationContext::InterconnectProxy(NodeId), new TEvents::TEvUnsubscribe());
+        TActorBootstrapped::PassAway();
+    }
+
+    STATEFN(StateWork) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvKqp::TEvKillSessionResponse, Handle);
+            cFunc(TEvents::TEvWakeup::EventType, HandleTimeout);
+            cFunc(TEvents::TEvUndelivered::EventType, HandleUnavailable);
+            cFunc(TEvInterconnect::TEvNodeDisconnected::EventType, HandleUnavailable);
+            IgnoreFunc(TEvInterconnect::TEvNodeConnected);
+        }
+    }
+
+    void HandleTimeout() {
+        Reply(Ydb::StatusIds::TIMEOUT, "Session termination deadline exceeded");
+    }
+
+    void HandleUnavailable() {
+        Reply(Ydb::StatusIds::UNAVAILABLE, "Session owner node is unavailable");
+    }
+
+    TEvKqp::TEvKillSessionRequest::TPtr Request;
+    const TActorId ReplyTo;
+    const ui64 ReplyCookie;
+    const TString SessionId;
+    const ui32 NodeId;
+};
 
 class TKqpTempTablesAgentActor: public TActorBootstrapped<TKqpTempTablesAgentActor> {
 public:
@@ -149,9 +237,13 @@ class TKqpProxyService : public TActorBootstrapped<TKqpProxyService> {
             EvCollectPeerProxyData = EventSpaceBegin(TEvents::ES_PRIVATE),
             EvOnRequestTimeout,
             EvCloseIdleSessions,
+            EvWarmupGateFallback,
+            EvKillSessionTimeout,
         };
 
         struct TEvCollectPeerProxyData: public TEventLocal<TEvCollectPeerProxyData, EEv::EvCollectPeerProxyData> {};
+
+        struct TEvWarmupGateFallback : public TEventLocal<TEvWarmupGateFallback, EEv::EvWarmupGateFallback> {};
 
         struct TEvOnRequestTimeout: public TEventLocal<TEvOnRequestTimeout, EEv::EvOnRequestTimeout> {
             ui64 RequestId;
@@ -175,6 +267,14 @@ class TKqpProxyService : public TActorBootstrapped<TKqpProxyService> {
         };
 
         struct TEvCloseIdleSessions : public TEventLocal<TEvCloseIdleSessions, EEv::EvCloseIdleSessions> {};
+
+        struct TEvKillSessionTimeout : public TEventLocal<TEvKillSessionTimeout, EEv::EvKillSessionTimeout> {
+            explicit TEvKillSessionTimeout(ui64 requestId)
+                : RequestId(requestId)
+            {}
+
+            const ui64 RequestId;
+        };
     };
 
     enum class EDelayedRequestType {
@@ -185,6 +285,8 @@ class TKqpProxyService : public TActorBootstrapped<TKqpProxyService> {
         ListScriptExecutionOperations,
         CancelScriptExecutionOperation,
         GetScriptExecutionPhysicalGraph,
+        FetchScriptResults,
+        EnsureScriptExecutionTables,
     };
 
 public:
@@ -195,6 +297,7 @@ public:
     TKqpProxyService(const NKikimrConfig::TLogConfig& logConfig,
         const NKikimrConfig::TTableServiceConfig& tableServiceConfig,
         const NKikimrConfig::TQueryServiceConfig& queryServiceConfig,
+        const NKikimrConfig::TTliConfig& tliConfig,
         TVector<NKikimrKqp::TKqpSetting>&& settings,
         std::shared_ptr<IQueryReplayBackendFactory> queryReplayFactory,
         std::shared_ptr<TKqpProxySharedResources>&& kqpProxySharedResources,
@@ -203,8 +306,8 @@ public:
         ): LogConfig(logConfig)
         , TableServiceConfig(tableServiceConfig)
         , QueryServiceConfig(queryServiceConfig)
+        , TliConfig(tliConfig)
         , FeatureFlags()
-        , WorkloadManagerConfig()
         , KqpSettings(std::make_shared<const TKqpSettings>(std::move(settings)))
         , FederatedQuerySetupFactory(federatedQuerySetupFactory)
         , QueryReplayFactory(std::move(queryReplayFactory))
@@ -218,23 +321,57 @@ public:
     void Bootstrap(const TActorContext &ctx) {
         NLwTraceMonPage::ProbeRegistry().AddProbesList(LWTRACE_GET_PROBES(KQP_PROVIDER));
         Counters = MakeIntrusive<TKqpCounters>(AppData()->Counters, &TlsActivationContext->AsActorContext());
+        VectorIndexLevelsCache = MakeIntrusive<TVectorIndexLevelsCache>(
+            GetServiceCounters(AppData()->Counters, "kqp"));
+        ctx.Register(CreateVectorIndexLevelsCacheMaintainer(
+            VectorIndexLevelsCache, GetKqpResourceManager(), TableServiceConfig.GetResourceManager()));
         FeatureFlags = AppData()->FeatureFlags;
-        WorkloadManagerConfig = AppData()->WorkloadManagerConfig;
+        SecureScriptExecutions = FeatureFlags.GetEnableSecureScriptExecutions();
+        Send(MakeFeatureFlagsServiceID(), new TEvFeatureFlags::TEvSubscribe("KQP script execution tables"));
+        WarmupApplicable = IsCompileCacheWarmupEnabled(TableServiceConfig, AppData()->TenantName,
+            AppData()->DomainsInfo->Domain ? AppData()->DomainsInfo->Domain->Name : TString());
+        WarmupGateOpen = !WarmupApplicable;
+        if (WarmupApplicable) {
+            const auto warmupHardDeadline = NKqp::ImportWarmupConfigFromProto(
+                TableServiceConfig.GetCompileCacheWarmupConfig()).HardDeadline;
+            Schedule(warmupHardDeadline, new TEvPrivate::TEvWarmupGateFallback());
+        }
         // NOTE: some important actors are constructed within next call
         FederatedQuerySetup = FederatedQuerySetupFactory->Make(ctx.ActorSystem());
-        AsyncIoFactory = CreateKqpAsyncIoFactory(Counters, FederatedQuerySetup, S3ActorsFactory);
+        if (FederatedQuerySetup) {
+            FederatedQuerySetup->CheckpointProviderIntegrations.try_emplace(
+                TString(NYql::PqProviderName),
+                CreatePqCheckpointProviderIntegration(TActivationContext::ActorSystem(), FederatedQuerySetup->PqGatewayFactory->CreatePqGateway(), *FederatedQuerySetup->Driver, FederatedQuerySetup->CredentialsFactory)
+            );
+            FederatedQuerySetup->StreamingQueryControllerFactory = CreateStreamingQueryControllerFactory(
+                FederatedQuerySetup->PqGatewayFactory,
+                FederatedQuerySetup->CheckpointProviderIntegrations
+            );
+        }
+        AsyncIoFactory = CreateKqpAsyncIoFactory(Counters, FederatedQuerySetup, S3ActorsFactory, VectorIndexLevelsCache);
         ModuleResolverState = MakeIntrusive<TModuleResolverState>();
 
         LocalSessions = std::make_unique<TLocalSessionsRegistry>(AppData()->RandomProvider);
         ExecuterConfig = MakeIntrusive<TExecuterMutableConfig>();
         ExecuterConfig->ApplyFromTableServiceConfig(TableServiceConfig);
+        RebuildKqpConfig();
+        RebuildSharedServiceConfigs();
+
+        {
+            auto& icb = *AppData()->Icb;
+            TControlBoard::RegisterSharedControl(
+                MkqlInitialMemoryLimit, icb.KQPSessionControls.MkqlInitialMemoryLimit);
+            TControlBoard::RegisterSharedControl(
+                MkqlMaxMemoryLimit, icb.KQPSessionControls.MkqlMaxMemoryLimit);
+        }
 
         RandomProvider = AppData()->RandomProvider;
         if (!GetYqlDefaultModuleResolver(ModuleResolverState->ExprCtx, ModuleResolverState->ModuleResolver)) {
             TStringStream errorStream;
             ModuleResolverState->ExprCtx.IssueManager.GetIssues().PrintTo(errorStream);
 
-            KQP_PROXY_LOG_E("Failed to load default YQL libraries: " << errorStream.Str());
+            YDB_LOG_ERROR("Failed to load default YQL",
+                {"libraries", errorStream.Str()});
             PassAway();
         }
 
@@ -243,36 +380,28 @@ public:
 
         UpdateYqlLogLevels();
 
-        // Subscribe for TableService & Logger & FeatureFlags config changes
+        // Subscribe for TableService & Logger & FeatureFlags & TliConfig config changes
         ui32 tableServiceConfigKind = (ui32)NKikimrConsole::TConfigItem::TableServiceConfigItem;
         ui32 logConfigKind = (ui32)NKikimrConsole::TConfigItem::LogConfigItem;
         ui32 featureFlagsKind = (ui32)NKikimrConsole::TConfigItem::FeatureFlagsItem;
-        ui32 workloadManagerKind = (ui32)NKikimrConsole::TConfigItem::WorkloadManagerConfigItem;
         ui32 queryServiceConfigKind = (ui32)NKikimrConsole::TConfigItem::QueryServiceConfigItem;
+        ui32 tliConfigKind = (ui32)NKikimrConsole::TConfigItem::TliConfigItem;
         Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
             new NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest(
-                {tableServiceConfigKind, logConfigKind, featureFlagsKind, workloadManagerKind, queryServiceConfigKind}),
+                {tableServiceConfigKind, logConfigKind, featureFlagsKind, queryServiceConfigKind, tliConfigKind}),
             IEventHandle::FlagTrackDelivery);
 
         WhiteBoardService = NNodeWhiteboard::MakeNodeWhiteboardServiceId(SelfId().NodeId());
-        ResourcePoolsCache.UpdateConfig(FeatureFlags, WorkloadManagerConfig, ActorContext());
 
         if (auto& cfg = TableServiceConfig.GetSpillingServiceConfig().GetLocalFileConfig(); cfg.GetEnable()) {
-            TString spillingRoot = cfg.GetRoot();
-            if (spillingRoot.empty()) {
-                spillingRoot = NYql::NDq::GetTmpSpillingRootForCurrentUser();
-                MakeDirIfNotExist(spillingRoot);
-            }
-
             SpillingService = TActivationContext::Register(NYql::NDq::CreateDqLocalFileSpillingService(
                 NYql::NDq::TFileSpillingServiceConfig{
-                    .Root = spillingRoot,
+                    .Root = cfg.GetRoot(),
                     .MaxTotalSize = cfg.GetMaxTotalSize(),
-                    .MaxFileSize = cfg.GetMaxFileSize(),
-                    .MaxFilePartSize = cfg.GetMaxFilePartSize(),
                     .IoThreadPoolWorkersCount = cfg.GetIoThreadPool().GetWorkersCount(),
                     .IoThreadPoolQueueSize = cfg.GetIoThreadPool().GetQueueSize(),
-                    .CleanupOnShutdown = false
+                    .CleanupOnShutdown = false,
+                    .RequireExistingRoot = FeatureFlags.GetEnableStrictSpillingRoot()
                 },
                 Counters));
             TActivationContext::ActorSystem()->RegisterLocalService(
@@ -284,6 +413,12 @@ public:
                     TActivationContext::ActorSystem(), SpillingService);
             }
         }
+
+        // Create finalize script service
+        const auto& finalizeScriptService = Register(CreateKqpFinalizeScriptService(
+            QueryServiceConfig, FederatedQuerySetup, S3ActorsFactory
+        ));
+        TActivationContext::ActorSystem()->RegisterLocalService(MakeKqpFinalizeScriptServiceId(SelfId().NodeId()), finalizeScriptService);
 
         // Create compile service
         CompileService = TActivationContext::Register(CreateKqpCompileService(
@@ -301,11 +436,28 @@ public:
                 MakeKqpCompileComputationPatternServiceID(SelfId().NodeId()), CompileComputationPatternService);
         }
 
-        NYql::NDq::TDqChannelLimits limits = {
-            .LocalChannelInflightBytes  = TableServiceConfig.GetLocalChannelInflightBytes(),
-            .RemoteChannelInflightBytes = TableServiceConfig.GetRemoteChannelInflightBytes(),
-            .NodeSessionIcInflightBytes = TableServiceConfig.GetNodeSessionIcInflightBytes()
-        };
+        NYql::NDq::TDqChannelLimits limits;
+        limits.EnableSpillingChannelBackpressure = TableServiceConfig.GetEnableSpillingChannelBackpressure();
+
+        if (TableServiceConfig.HasDqChannelConfig()) {
+            auto& config = TableServiceConfig.GetDqChannelConfig();
+            limits.LocalChannelInflightBytes  = config.GetLocalChannelInflightBytes();
+            limits.LocalChannelColdInflightBytes = config.GetLocalChannelColdInflightBytes();
+            limits.RemoteChannelInflightBytes = config.GetRemoteChannelInflightBytes();
+            limits.RemoteChannelColdInflightBytes = config.GetRemoteChannelColdInflightBytes();
+            limits.RemoteSessionInflightBytes = config.GetRemoteSessionInflightBytes();
+            limits.ReconciliationCount = config.GetReconciliationCount();
+            limits.CleanupPeriod = TDuration::MilliSeconds(config.GetCleanupPeriodMs());
+            limits.IdlePingPeriod = TDuration::MilliSeconds(config.GetIdlePingPeriodMs());
+            limits.IdleDestroyPeriod = TDuration::MilliSeconds(config.GetIdleDestroyPeriodMs());
+            limits.EnableChannelNotifications = config.GetEnableChannelNotifications();
+            limits.UnboundWaitPeriod = TDuration::MilliSeconds(config.GetUnboundWaitPeriodMs());
+        } else { // deprecated
+            limits.LocalChannelInflightBytes  = TableServiceConfig.GetLocalChannelInflightBytes();
+            limits.RemoteChannelInflightBytes = TableServiceConfig.GetRemoteChannelInflightBytes();
+            limits.RemoteSessionInflightBytes = TableServiceConfig.GetNodeSessionIcInflightBytes();
+            limits.ReconciliationCount = TableServiceConfig.GetDqChannelReconciliationCount();
+        }
 
         ui32 channelPoolId = AppData()->UserPoolId;
         // {
@@ -315,12 +467,22 @@ public:
         //     }
         // }
 
+        static_assert(NYql::NDq::DqIcChannelData == TInterconnectChannels::IC_DQ_DATA);
+        static_assert(NYql::NDq::DqIcChannelControl == TInterconnectChannels::IC_DQ_CONTROL);
+
         auto channelServiceActorId = TActivationContext::Register(
             NYql::NDq::CreateLocalChannelServiceActor(TActivationContext::ActorSystem(), SelfId().NodeId(),
             Counters->GetChannelCounters(), limits, channelPoolId, ChannelService),
             TActorId{}, TMailboxType::HTSwap, channelPoolId);
+        ChannelService->SetServiceActorId(channelServiceActorId);
         TActivationContext::ActorSystem()->RegisterLocalService(
             NYql::NDq::MakeChannelServiceActorID(SelfId().NodeId()), channelServiceActorId);
+
+        if (NActors::TMon* mon = AppData()->Mon) {
+            NMonitoring::TIndexMonPage* actorsMonPage = mon->RegisterIndexPage("actors", "Actors");
+            mon->RegisterActorPage(actorsMonPage, "kqp_channels", "KQP Channels", false,
+                TActivationContext::ActorSystem(), channelServiceActorId);
+        }
 
         ResourceManager_ = GetKqpResourceManager();
         CaFactory_ = NComputeActor::MakeKqpCaFactory(
@@ -330,23 +492,38 @@ public:
         TActivationContext::ActorSystem()->RegisterLocalService(
             MakeKqpNodeServiceID(SelfId().NodeId()), KqpNodeService);
 
-        KqpWorkloadService = TActivationContext::Register(CreateKqpWorkloadService(Counters->GetWorkloadManagerCounters()));
+        auto updateFairSharePeriod = TDuration::MilliSeconds(TableServiceConfig.GetComputeSchedulerSettings().GetUpdateFairShareMs());
+        KqpComputeSchedulerService = TActivationContext::Register(CreateKqpComputeSchedulerService(updateFairSharePeriod));
         TActivationContext::ActorSystem()->RegisterLocalService(
-            MakeKqpWorkloadServiceId(SelfId().NodeId()), KqpWorkloadService);
+            NKqp::MakeKqpSchedulerServiceId(SelfId().NodeId()), KqpComputeSchedulerService);
 
-        NScheduler::TOptions schedulerOptions {
-            .Counters = Counters,
-            .DelayParams = {
-                .MaxDelay = TDuration::MicroSeconds(TableServiceConfig.GetComputeSchedulerSettings().GetMaxTaskDelayUs()),
-                .MinDelay = TDuration::MicroSeconds(TableServiceConfig.GetComputeSchedulerSettings().GetMinTaskDelayUs()),
-                .AttemptBonus = TDuration::MicroSeconds(TableServiceConfig.GetComputeSchedulerSettings().GetAttemptTaskBonusUs()),
-                .MaxRandomDelay = TDuration::MicroSeconds(TableServiceConfig.GetComputeSchedulerSettings().GetMaxTaskRandomDelayUs()),
-            },
-            .UpdateFairSharePeriod = TDuration::MilliSeconds(TableServiceConfig.GetComputeSchedulerSettings().GetUpdateFairShareMs()),
-        };
-        KqpComputeSchedulerService = TActivationContext::Register(CreateKqpComputeSchedulerService(schedulerOptions));
-        TActivationContext::ActorSystem()->RegisterLocalService(
-            MakeKqpSchedulerServiceId(SelfId().NodeId()), KqpComputeSchedulerService);
+        if (auto gateway = FederatedQuerySetup ? FederatedQuerySetup->HttpGateway : nullptr) {
+            if (auto scheduler = AppData()->KqpComputeScheduler) {
+                const auto& httpGatewayConfig = QueryServiceConfig.GetHttpGateway();
+                const size_t maxHandlers = httpGatewayConfig.HasMaxInFlightCount()
+                    ? httpGatewayConfig.GetMaxInFlightCount() : 1024;
+                const auto PoolCapsPushPeriod = TDuration::MilliSeconds(500);
+                const double MinDefaultPoolShare = 0.1;
+
+                auto poolSharesProvider = [scheduler]() {
+                    THashMap<NYql::NDq::TWorkScope, double> result;
+                    for (const auto& [fullPoolId, share] : scheduler->GetLeafPoolFairShares()) {
+                        result[NYql::NDq::TWorkScope{
+                            .Namespace = fullPoolId.DatabaseId,
+                            .Name = fullPoolId.PoolId,
+                        }] = share;
+                    }
+                    return result;
+                };
+                auto* pusher = NYql::CreateHttpPoolCapPusher(
+                    std::move(poolSharesProvider),
+                    gateway,
+                    PoolCapsPushPeriod,
+                    maxHandlers,
+                    MinDefaultPoolShare);
+                TActivationContext::Register(pusher);
+            }
+        }
 
         NActors::TMon* mon = AppData()->Mon;
         if (mon) {
@@ -355,12 +532,18 @@ public:
                 TActivationContext::ActorSystem(), SelfId());
         }
 
+        KqpQueryTextCacheService = TActivationContext::Register(CreateKqpQueryTextCacheService());
+        TActivationContext::ActorSystem()->RegisterLocalService(
+            MakeKqpQueryTextCacheServiceId(SelfId().NodeId()), KqpQueryTextCacheService);
+
         KqpRmServiceActor = MakeKqpRmServiceID(SelfId().NodeId());
 
         KqpTempTablesAgentActor = Register(new TKqpTempTablesAgentActor());
 
         InitSharedReading();
         InitCheckpointStorage();
+        InitDescribeResourceIdService();
+        InitAccessServiceService();
 
         Become(&TKqpProxyService::MainState);
         StartCollectPeerProxyData();
@@ -370,6 +553,21 @@ public:
 
     TDuration GetSessionIdleDuration() const {
         return TDuration::Seconds(TableServiceConfig.GetSessionIdleDurationSeconds());
+    }
+
+    void RebuildKqpConfig() {
+        auto cfg = MakeIntrusive<NYql::TKikimrConfiguration>();
+        cfg->Init(KqpSettings->DefaultSettings.GetDefaultSettings(),
+            TString(DefaultKikimrPublicClusterName), KqpSettings->Settings, false);
+        cfg->ApplyServiceConfig(TableServiceConfig);
+        cfg->FreezeDefaults();
+        KqpConfig = std::move(cfg);
+    }
+
+    void RebuildSharedServiceConfigs() {
+        SharedTableServiceConfig = std::make_shared<const NKikimrConfig::TTableServiceConfig>(TableServiceConfig);
+        SharedQueryServiceConfig = std::make_shared<const NKikimrConfig::TQueryServiceConfig>(QueryServiceConfig);
+        SharedTliConfig = std::make_shared<const NKikimrConfig::TTliConfig>(TliConfig);
     }
 
     void ScheduleIdleSessionCheck(const TDuration& scheduleInterval) {
@@ -414,7 +612,7 @@ public:
     void SendSessionClose(const TKqpSessionInfo* sessionInfo) {
         auto closeSessionEv = std::make_unique<TEvKqp::TEvCloseSessionRequest>();
         closeSessionEv->Record.MutableRequest()->SetSessionId(sessionInfo->SessionId);
-        Send(sessionInfo->WorkerId, closeSessionEv.release());
+        Send(sessionInfo->WorkerId, closeSessionEv.release(), IEventHandle::FlagTrackDelivery);
     }
 
     void AskSelfNodeInfo() {
@@ -434,6 +632,7 @@ public:
     }
 
     void PassAway() override {
+        Send(MakeFeatureFlagsServiceID(), new TEvFeatureFlags::TEvUnsubscribe());
         Send(CompileService, new TEvents::TEvPoisonPill());
 
         Send(KqpTempTablesAgentActor, new TEvents::TEvPoisonPill());
@@ -445,55 +644,62 @@ public:
         Send(SpillingService, new TEvents::TEvPoison);
         Send(KqpNodeService, new TEvents::TEvPoison);
 
-        Send(KqpWorkloadService, new TEvents::TEvPoison());
         Send(KqpComputeSchedulerService, new TEvents::TEvPoison());
+        Send(KqpQueryTextCacheService, new TEvents::TEvPoison());
         if (RowDispatcherService) {
             Send(RowDispatcherService, new TEvents::TEvPoison());
         }
         if (CheckpointStorageService) {
             Send(CheckpointStorageService, new TEvents::TEvPoison());
         }
+        if (DescribeResourceIdService) {
+            Send(DescribeResourceIdService, new TEvents::TEvPoison());
+        }
+        if (AccessServiceService) {
+            Send(AccessServiceService, new TEvents::TEvPoison());
+        }
 
         LocalSessions->ForEachNode([this](TNodeId node) {
             Send(TActivationContext::InterconnectProxy(node), new TEvents::TEvUnsubscribe);
         });
 
-        ResourcePoolsCache.UnsubscribeFromResourcePoolClassifiers(ActorContext());
         DatabasesCache.StopSubscriberActor(ActorContext());
 
         return TActor::PassAway();
     }
 
     void Handle(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse::TPtr&) {
-        KQP_PROXY_LOG_D("Subscribed for config changes.");
+        YDB_LOG_DEBUG("Subscribed for config changes");
     }
 
     void Handle(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev) {
         auto &event = ev->Get()->Record;
 
         TableServiceConfig.Swap(event.MutableConfig()->MutableTableServiceConfig());
-        KQP_PROXY_LOG_D("Updated table service config.");
+        YDB_LOG_DEBUG("Updated table service config");
 
         ExecuterConfig->ApplyFromTableServiceConfig(TableServiceConfig);
+        RebuildKqpConfig();
 
         LogConfig.Swap(event.MutableConfig()->MutableLogConfig());
         UpdateYqlLogLevels();
 
         auto* newFeatureFlags = event.MutableConfig()->MutableFeatureFlags();
-        bool enableSecureChanged = newFeatureFlags->GetEnableSecureScriptExecutions() != FeatureFlags.GetEnableSecureScriptExecutions();
         FeatureFlags.Swap(newFeatureFlags);
-        if (enableSecureChanged && ScriptExecutionsCreationStatus != EScriptExecutionsCreationStatus::NotStarted) {
-            ScriptExecutionsTalesGeneration++;
-            StartScriptExecutionsTablesCreation();
-            Send(NMetadata::NProvider::MakeServiceId(SelfId().NodeId()), new NMetadata::NProvider::TEvResetManagerRegistration(TStreamingQueryBehaviour::GetInstance()));
-        }
-
-        WorkloadManagerConfig.Swap(event.MutableConfig()->MutableWorkloadManagerConfig());
-        ResourcePoolsCache.UpdateConfig(FeatureFlags, WorkloadManagerConfig, ActorContext());
 
         if (event.GetConfig().HasQueryServiceConfig()) {
             QueryServiceConfig.Swap(event.MutableConfig()->MutableQueryServiceConfig());
         }
+
+        if (event.GetConfig().HasTliConfig()) {
+            TliConfig.Swap(event.MutableConfig()->MutableTliConfig());
+        }
+
+        RebuildSharedServiceConfigs();
+        InitSharedReading();
+        InitCheckpointStorage();
+        InitDescribeResourceIdService();
+        InitAccessServiceService();
 
         auto responseEv = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationResponse>(event);
         Send(ev->Sender, responseEv.Release(), IEventHandle::FlagTrackDelivery, ev->Cookie);
@@ -502,40 +708,50 @@ public:
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
         switch (ev->Get()->SourceType) {
             case NConsole::TEvConfigsDispatcher::EvSetConfigSubscriptionRequest:
-                KQP_PROXY_LOG_C("Failed to deliver subscription request to config dispatcher.");
+                YDB_LOG_CRIT("Failed to deliver subscription request to config dispatcher");
                 break;
 
             case NConsole::TEvConsole::EvConfigNotificationResponse:
-                KQP_PROXY_LOG_E("Failed to deliver config notification response.");
+                YDB_LOG_ERROR("Failed to deliver config notification response");
                 break;
 
             case NNodeWhiteboard::TEvWhiteboard::EvSystemStateRequest:
-                KQP_PROXY_LOG_D("Failed to get system details");
+                YDB_LOG_DEBUG("Failed to get system details");
                 break;
 
             case TKqpEvents::EvCreateSessionRequest: {
-                KQP_PROXY_LOG_D("Remote create session request failed");
+                YDB_LOG_DEBUG("Remote create session request failed");
                 ReplyProcessError(Ydb::StatusIds::UNAVAILABLE, "Session not found.", ev->Cookie);
                 break;
             }
 
             case TKqpEvents::EvQueryRequest:
             case TKqpEvents::EvPingSessionRequest: {
-                KQP_PROXY_LOG_D("Session not found, targetId: " << ev->Sender << " requestId: " << ev->Cookie);
+                YDB_LOG_DEBUG("Session not found",
+                    {"targetId", ev->Sender},
+                    {"requestId", ev->Cookie});
 
                 ReplyProcessError(Ydb::StatusIds::BAD_SESSION, "Session not found.", ev->Cookie);
                 RemoveSession("", ev->Sender);
                 break;
             }
 
+            case TKqpEvents::EvCloseSessionRequest: {
+                YDB_LOG_WARN("Session close request was undelivered",
+                    {"targetId", ev->Sender});
+                RemoveSession("", ev->Sender);
+                break;
+            }
+
             default:
-                KQP_PROXY_LOG_E("Undelivered event with unexpected source type: " << ev->Get()->SourceType);
+                YDB_LOG_ERROR("Undelivered event with unexpected source",
+                    {"type", ev->Get()->SourceType});
                 break;
         }
     }
 
     void Handle(TEvKqp::TEvInitiateShutdownRequest::TPtr& ev) {
-        KQP_PROXY_LOG_N("KQP proxy shutdown requested.");
+        YDB_LOG_NOTICE("KQP proxy shutdown requested");
         ShutdownRequested = true;
         ShutdownState.Reset(ev->Get()->ShutdownState.Get());
         ShutdownState->Update(LocalSessions->size());
@@ -545,7 +761,10 @@ public:
         for(auto& [idx, sessionInfo] : *LocalSessions) {
             Send(sessionInfo.WorkerId, new TEvKqp::TEvInitiateSessionShutdown(softTimeout, hardTimeout));
             if (sessionInfo.AttachedRpcId) {
-                Send(sessionInfo.AttachedRpcId, CreateEvCloseSessionResponse(sessionInfo.SessionId).release());
+                auto ev = AppData()->FeatureFlags.GetEnableNodeShutdownHints()
+                    ? CreateEvCloseSessionResponseWithNodeShutdown(sessionInfo.SessionId)
+                    : CreateEvCloseSessionResponse(sessionInfo.SessionId);
+                Send(sessionInfo.AttachedRpcId, ev.release());
             }
         }
     }
@@ -568,10 +787,8 @@ public:
         }
 
         std::unique_ptr<TEvKqp::TEvCreateSessionRequest> remoteRequest = std::make_unique<TEvKqp::TEvCreateSessionRequest>();
-        remoteRequest->Record.SetDeadlineUs(event.GetDeadlineUs());
-        remoteRequest->Record.SetTraceId(event.GetTraceId());
-        remoteRequest->Record.SetSupportsBalancing(event.GetSupportsBalancing());
-        remoteRequest->Record.MutableRequest()->SetDatabase(event.GetRequest().GetDatabase());
+        remoteRequest->Record.CopyFrom(event);
+        remoteRequest->Record.SetCanCreateRemoteSession(false);
 
         Send(MakeKqpProxyID(nodeId), remoteRequest.release(), IEventHandle::FlagTrackDelivery, requestId);
         TDuration timeout = DEFAULT_CREATE_SESSION_TIMEOUT;
@@ -600,7 +817,7 @@ public:
 
         if (CheckRequestDeadline(requestInfo, deadline, result) &&
             CreateNewSessionWorker(requestInfo, TString(DefaultKikimrPublicClusterName), true, request.GetDatabase(),
-                event.GetSupportsBalancing(), event.GetPgWire(),
+                event.GetSupportsBalancing(),
                 event.GetClientAddress(), event.GetUserSID(), event.GetClientUserAgent(), event.GetClientSdkBuildInfo(),
                 event.GetClientPID(),
                 event.GetApplicationName(), event.GetUserName(), result))
@@ -614,7 +831,8 @@ public:
         }
 
         Counters->ReportCreateSession(dbCounters, request.ByteSize());
-        KQP_PROXY_LOG_D("Received create session request, trace_id: " << event.GetTraceId());
+        YDB_LOG_DEBUG("Received create session request",
+            {"traceId", event.GetTraceId()});
 
         responseEv->Record.SetResourceExhausted(result.ResourceExhausted);
         responseEv->Record.SetYdbStatus(result.YdbStatus);
@@ -634,22 +852,39 @@ public:
             return;
         }
 
-        // TODO: not the best place for adding database.
-        auto addDatabaseEvent = MakeHolder<NScheduler::TEvAddDatabase>();
-        addDatabaseEvent->Id = ev->Get()->GetDatabaseId();
-        Send(MakeKqpSchedulerServiceId(SelfId().NodeId()), addDatabaseEvent.Release());
-
         const TString& database = ev->Get()->GetDatabase();
         const TString& traceId = ev->Get()->GetTraceId();
         const auto queryType = ev->Get()->GetType();
         const auto queryAction = ev->Get()->GetAction();
         TKqpRequestInfo requestInfo(traceId);
         ui64 requestId = PendingRequests.RegisterRequest(ev->Sender, ev->Cookie, traceId, TKqpEvents::EvQueryRequest);
+        auto* proxyRequest = PendingRequests.FindPtr(requestId);
+        YDB_LOG_ENSURE(proxyRequest);
+        auto& span = proxyRequest->Span;
+        span = NWilson::TSpan(TComponentTracingLevels::TQueryProcessor::TopLevel,
+            std::move(ev->TraceId), "Query Proxy", NWilson::EFlags::AUTO_END);
+        span.Attribute("ydb.actor.type", TString("TKqpProxyService"));
+        AddQueryTraceAttributes(span, queryType, queryAction,
+            database ? database : ev->Get()->GetDatabaseId(), ev->Get()->GetQuery());
+        span.Attribute("db.operation.name", FallbackQueryTraceName(queryType, queryAction));
+        ev->TraceId = span.GetTraceId();
+        // Hold external client queries until warmup finishes; warmup's own traffic (PREPARE compilations, internal calls, the Metadata-system-user sysview fetch) must pass or it self-deadlocks.
+        if (!WarmupGateOpen && !ev->Get()->GetIsWarmupCompilation() && !ev->Get()->IsInternalCall()) {
+            const auto& userToken = ev->Get()->GetUserToken();
+            if (!userToken || !userToken->IsSystemUser()) {
+                ReplyProcessError(Ydb::StatusIds::UNAVAILABLE,
+                    "Node is warming up the compile cache, retry shortly", requestId);
+                return;
+            }
+        }
+
         bool explicitSession = true;
         if (ev->Get()->GetSessionId().empty()) {
             TProcessResult<TKqpSessionInfo*> result;
+            const auto& userToken = ev->Get()->GetUserToken();
             if (!CreateNewSessionWorker(requestInfo, TString(DefaultKikimrPublicClusterName), false,
-                database, false, false, "", "", "", "", "", "", Nothing(), result))
+                database, false, "", userToken ? userToken->GetUserSID() : TString(), "", "", "",
+                ev->Get()->GetApplicationName(), Nothing(), result))
             {
                 ReplyProcessError(result.YdbStatus, result.Error, requestId);
                 return;
@@ -664,6 +899,20 @@ public:
             ev->Get()->SetUserRequestContext(MakeIntrusive<TUserRequestContext>(traceId, database, sessionId));
         }
 
+        const bool isChecksumTable = ev->Get()->IsInternalCall()
+            && ev->Get()->GetRequestType() == NRequestTypes::ChecksumTable
+            && (queryType == NKikimrKqp::QUERY_TYPE_SQL_DML
+                || queryType == NKikimrKqp::QUERY_TYPE_PREPARED_DML
+                || queryType == NKikimrKqp::QUERY_TYPE_AST_DML);
+        ev->Get()->GetUserRequestContext()->ReadHints = isChecksumTable
+            ? NKikimrTxDataShard::TEvRead::HINT_BATCH | NKikimrTxDataShard::TEvRead::HINT_LOW_PRIORITY
+            : 0;
+        if (isChecksumTable) {
+            // This flag is local to the event. Reapply it at each proxy hop before
+            // calculating deadlines, including when the session is on another node.
+            ev->Get()->SetDisableDefaultTimeout(true);
+        }
+
         const TKqpSessionInfo* sessionInfo = LocalSessions->FindPtr(sessionId);
         auto dbCounters = sessionInfo ? sessionInfo->DbCounters : nullptr;
         if (!dbCounters) {
@@ -675,7 +924,6 @@ public:
 
             if (explicitSession &&
                 sessionInfo &&
-                !sessionInfo->PgWire && // pg wire bypasses rpc layer and doesn't perform attach
                 !sessionInfo->AttachedRpcId)
             {
                 TString error = "Attempt to execute query on explicit session without attach";
@@ -707,15 +955,31 @@ public:
 
         if (sessionInfo) {
             if (sessionInfo->Closing) {
-                TString error = TStringBuilder() << "Session is closing";
-                ReplyProcessError(Ydb::StatusIds::BAD_SESSION, error, requestId);
+                if (!sessionInfo->TerminationReason.empty()) {
+                    ReplyProcessError(Ydb::StatusIds::CANCELLED, sessionInfo->TerminationReason, requestId);
+                } else {
+                    ReplyProcessError(Ydb::StatusIds::BAD_SESSION, "Session is closing", requestId);
+                }
                 return;
             }
-            LocalSessions->AttachQueryText(sessionInfo, ev->Get()->GetQuery());
-        }
+            if (sessionInfo->State != TKqpSessionInfo::EXECUTING) {
+                // A concurrent request must not replace the active query's stats.
+                // The session actor still decides whether to accept the request.
+                LocalSessions->BeginQuery(sessionInfo, ev->Get()->GetQuery(), traceId, requestId);
+                // A forwarded request's sender is a remote proxy. Local WM
+                // events must never be sent over interconnect.
+                if (ev->Get()->Record.GetRequest().GetReportWmStateChanges() &&
+                    ev->Sender.NodeId() == SelfId().NodeId()) {
+                    sessionInfo->WmState->SetStateObserver(ev->Sender, ev->Cookie);
+                }
+            }
+            if (FeatureFlags.GetEnableKqpRuntimeStats()) {
+                ev->Get()->GetUserRequestContext()->CurrentQueryStatsInterval = CurrentQueryStatsReportInterval;
+            }
 
-        if (!TryFillPoolInfoFromCache(ev, requestId)) {
-            return;
+            // Pass WmState from session to the event
+            Y_ABORT_UNLESS(sessionInfo->WmState, "WmState must be initialized in session constructor");
+            ev->Get()->SetWmSessionUpdater(sessionInfo->WmState);
         }
 
         TActorId targetId;
@@ -735,11 +999,22 @@ public:
         if (cancelAfter) {
             timerDuration = Min(timerDuration, cancelAfter);
         }
-        KQP_PROXY_LOG_D("Ctx: " << *ev->Get()->GetUserRequestContext() << ". TEvQueryRequest, set timer for: " << timerDuration
-            << " timeout: " << timeout << " cancelAfter: " << cancelAfter
-            << ". " << "Send request to target, requestId: " << requestId << ", targetId: " << targetId);
+        YDB_LOG_DEBUG("TEvQueryRequest, set timer Send request to target",
+            {"ctx", *ev->Get()->GetUserRequestContext()},
+            {"for", timerDuration},
+            {"timeout", timeout},
+            {"cancelAfter", cancelAfter},
+            {"requestId", requestId},
+            {"targetId", targetId});
         auto status = timerDuration == cancelAfter ? NYql::NDqProto::StatusIds::CANCELLED : NYql::NDqProto::StatusIds::TIMEOUT;
         StartQueryTimeout(requestId, timerDuration, status);
+        span.Attribute("ydb.target_node_id", static_cast<i64>(targetId.NodeId()));
+        span.Attribute("ydb.forwarded", targetId.NodeId() != SelfId().NodeId());
+        if (targetId.NodeId() != SelfId().NodeId()) {
+            proxyRequest->RedirectSpan = MakeQueryRedirectTraceSpan(
+                span, SelfId().NodeId(), targetId.NodeId());
+        }
+        proxyRequest->QueryDispatched = true;
         Send(targetId, ev->Release().Release(), IEventHandle::FlagTrackDelivery, requestId, std::move(ev->TraceId));
     }
 
@@ -784,6 +1059,124 @@ public:
         }
     }
 
+    void Handle(TEvKqp::TEvKillSessionRequest::TPtr& ev) {
+        const auto& request = ev->Get()->Record;
+        const auto& sessionId = request.GetSessionId();
+        const auto reply = [&](Ydb::StatusIds::StatusCode status, const TString& message) {
+            Send(ev->Sender, MakeKillSessionResponse(sessionId, status, message).release(), 0, ev->Cookie);
+        };
+
+        TString initiatorSid;
+        if (!request.GetUserToken().empty()) {
+            NACLibProto::TUserToken token;
+            if (!token.ParseFromString(request.GetUserToken())) {
+                reply(Ydb::StatusIds::UNAUTHORIZED, "Session not found or access denied");
+                return;
+            }
+            initiatorSid = token.GetUserSID();
+        }
+
+        // Empty identities never confer ownership, including sessions created
+        // before the creator identity was recorded.
+        if (!request.GetCanKillAnySession() && initiatorSid.empty()) {
+            reply(Ydb::StatusIds::UNAUTHORIZED, "Session not found or access denied");
+            return;
+        }
+
+        const auto nodeId = ValidateSessionId(sessionId);
+        if (!nodeId) {
+            reply(Ydb::StatusIds::BAD_REQUEST, "Invalid session ID");
+            return;
+        }
+        if (request.GetDatabase().empty()) {
+            reply(Ydb::StatusIds::BAD_REQUEST, "Database is not specified");
+            return;
+        }
+        if (sessionId == request.GetSourceSessionId()) {
+            reply(Ydb::StatusIds::PRECONDITION_FAILED, "KILL SESSION cannot terminate the session executing this command");
+            return;
+        }
+
+        const auto now = TActivationContext::Now();
+        const auto deadline = TInstant::MicroSeconds(request.GetDeadlineUs());
+        if (deadline <= now) {
+            reply(Ydb::StatusIds::TIMEOUT, "Session termination deadline exceeded");
+            return;
+        }
+        if (*nodeId != SelfId().NodeId()) {
+            Register(new TKqpKillSessionRelay(std::move(ev), *nodeId));
+            return;
+        }
+
+        const auto* sessionInfo = LocalSessions->FindPtr(sessionId);
+        if (!sessionInfo) {
+            if (request.GetCanKillAnySession()) {
+                reply(Ydb::StatusIds::PRECONDITION_FAILED, "Session not found");
+            } else {
+                reply(Ydb::StatusIds::UNAUTHORIZED, "Session not found or access denied");
+            }
+            return;
+        }
+        if (CanonizePath(sessionInfo->Database) != CanonizePath(request.GetDatabase())
+            || (!request.GetCanKillAnySession() && (sessionInfo->ClientSID.empty() || sessionInfo->ClientSID != initiatorSid)))
+        {
+            reply(Ydb::StatusIds::UNAUTHORIZED, "Session not found or access denied");
+            return;
+        }
+
+        const ui64 requestId = ++NextKillSessionRequestId;
+        KillSessionWaiters.emplace(requestId, TKillSessionWaiter{ev->Sender, ev->Cookie, sessionId});
+        KillSessionWaitersBySession[sessionId].insert(requestId);
+        if (deadline != TInstant::Max()) {
+            Schedule(deadline - now, new TEvPrivate::TEvKillSessionTimeout(requestId));
+        }
+
+        if (sessionInfo->TerminationReason.empty()) {
+            TString reason = "Query execution was cancelled by KILL SESSION";
+            if (!initiatorSid.empty()) {
+                reason += TStringBuilder() << " (initiator: " << initiatorSid << ")";
+            }
+            LocalSessions->SetSessionTerminating(sessionInfo, reason);
+
+            YDB_LOG_INFO("Administrative session termination requested",
+                {"sessionId", sessionId},
+                {"database", sessionInfo->Database},
+                {"initiatorSid", initiatorSid},
+                {"traceId", request.GetTraceId()});
+
+            auto close = std::make_unique<TEvKqp::TEvCloseSessionRequest>();
+            auto* closeRequest = close->Record.MutableRequest();
+            closeRequest->SetSessionId(sessionId);
+            closeRequest->SetAdministrative(true);
+            closeRequest->SetTerminationReason(reason);
+            closeRequest->SetInitiatorSid(initiatorSid);
+            close->Record.SetTraceId(request.GetTraceId());
+            Send(sessionInfo->WorkerId, close.release(), IEventHandle::FlagTrackDelivery);
+        }
+    }
+
+    void FinishKillSessionRequest(ui64 requestId, Ydb::StatusIds::StatusCode status, const TString& message = {}) {
+        const auto it = KillSessionWaiters.find(requestId);
+        if (it == KillSessionWaiters.end()) {
+            return;
+        }
+        const auto& waiter = it->second;
+        Send(waiter.ReplyTo, MakeKillSessionResponse(waiter.SessionId, status, message).release(), 0, waiter.ReplyCookie);
+
+        const auto sessionIt = KillSessionWaitersBySession.find(waiter.SessionId);
+        if (sessionIt != KillSessionWaitersBySession.end()) {
+            sessionIt->second.erase(requestId);
+            if (sessionIt->second.empty()) {
+                KillSessionWaitersBySession.erase(sessionIt);
+            }
+        }
+        KillSessionWaiters.erase(it);
+    }
+
+    void Handle(TEvPrivate::TEvKillSessionTimeout::TPtr& ev) {
+        FinishKillSessionRequest(ev->Get()->RequestId, Ydb::StatusIds::TIMEOUT, "Session termination deadline exceeded");
+    }
+
     void Handle(TEvKqp::TEvPingSessionRequest::TPtr& ev) {
         auto& event = ev->Get()->Record;
         auto& request = event.GetRequest();
@@ -802,10 +1195,11 @@ public:
         // Local session
         if (sessionInfo) {
             const bool sameNode = ev->Sender.NodeId() == SelfId().NodeId();
-            KQP_PROXY_LOG_D("Received ping session request, has local session: " << sessionId
-                << ", rpc ctrl: " << ctrlActor
-                << ", sameNode: " << sameNode
-                << ", trace_id: " << traceId);
+            YDB_LOG_DEBUG("Received ping session request, has local rpc",
+                {"session", sessionId},
+                {"ctrl", ctrlActor},
+                {"sameNode", sameNode},
+                {"traceId", traceId});
 
             const bool isIdle = LocalSessions->IsSessionIdle(sessionInfo);
             if (isIdle) {
@@ -826,14 +1220,18 @@ public:
                 //TODO: fix
                 ui32 flags = IEventHandle::FlagTrackDelivery;
                 if (sameNode) {
-                    KQP_PROXY_LOG_T("Attach local session: " << sessionInfo->WorkerId
-                        << " to rpc: " << ctrlActor << " on same node");
+                    YDB_LOG_TRACE("Attach local to on same node",
+                        {"session", sessionInfo->WorkerId},
+                        {"rpc", ctrlActor});
 
                     LocalSessions->AttachSession(sessionInfo, 0, ctrlActor);
                 } else {
                     const TNodeId nodeId = ev->Sender.NodeId();
-                    KQP_PROXY_LOG_T("Subscribe local session: " << sessionInfo->WorkerId
-                        << " to remote: " << ev->Sender << " , nodeId: " << nodeId << ", with rpc: " << ctrlActor);
+                    YDB_LOG_TRACE("Subscribe local to with",
+                        {"session", sessionInfo->WorkerId},
+                        {"remote", ev->Sender},
+                        {"nodeId", nodeId},
+                        {"rpc", ctrlActor});
 
                     LocalSessions->AttachSession(sessionInfo, nodeId, ctrlActor);
 
@@ -849,9 +1247,10 @@ public:
         // Forward request to another proxy
         ui64 requestId = PendingRequests.RegisterRequest(ev->Sender, ev->Cookie, traceId, TKqpEvents::EvPingSessionRequest);
 
-        KQP_PROXY_LOG_D("Received ping session request, request_id: " << requestId
-            << ", sender: " << ev->Sender
-            << ", trace_id: " << traceId);
+        YDB_LOG_DEBUG("Received ping session request",
+            {"requestId", requestId},
+            {"sender", ev->Sender},
+            {"traceId", traceId});
 
         const TActorId targetId = TryGetSessionTargetActor(sessionId, requestInfo, requestId);
         if (!targetId) {
@@ -878,7 +1277,9 @@ public:
         ui64 requestId = PendingRequests.RegisterRequest(ev->Sender, ev->Cookie, traceId, TKqpEvents::EvCancelQueryRequest);
         const TKqpSessionInfo* sessionInfo = LocalSessions->FindPtr(sessionId);
         auto dbCounters = sessionInfo ? sessionInfo->DbCounters : nullptr;
-        KQP_PROXY_LOG_D("Received cancel query request, request_id: " << requestId << ", trace_id: " << traceId);
+        YDB_LOG_DEBUG("Received cancel query request",
+            {"requestId", requestId},
+            {"traceId", traceId});
         Counters->ReportCancelQuery(dbCounters, request.ByteSize());
 
         PendingRequests.SetSessionId(requestId, sessionId, dbCounters);
@@ -894,9 +1295,11 @@ public:
             }
         }
 
-        Send(targetId, ev->Release().Release(), IEventHandle::FlagTrackDelivery, requestId);
-        KQP_PROXY_LOG_D("Sent request to target, requestId: " << requestId
-            << ", targetId: " << targetId << ", sessionId: " << sessionId);
+        Send(targetId, ev->Release().Release(), IEventHandle::FlagTrackDelivery, requestId, std::move(ev->TraceId));
+        YDB_LOG_DEBUG("Sent request to target",
+            {"requestId", requestId},
+            {"targetId", targetId},
+            {"sessionId", sessionId});
     }
 
     template<typename TEvent>
@@ -906,24 +1309,34 @@ public:
         StopQueryTimeout(requestId);
         auto proxyRequest = PendingRequests.FindPtr(requestId);
         if (!proxyRequest) {
-            KQP_PROXY_LOG_E("Unknown sender for proxy response, requestId: " << requestId);
+            YDB_LOG_ERROR("Unknown sender for proxy response",
+                {"requestId", requestId});
             return;
         }
 
         const TKqpSessionInfo* info = LocalSessions->FindPtr(proxyRequest->SessionId);
-        if (info && !info->AttachedRpcId) {
+        if (info && !info->AttachedRpcId
+            && (info->State != TKqpSessionInfo::EXECUTING || info->QueryRequestId == requestId)) {
             LocalSessions->StartIdleCheck(info, GetSessionIdleDuration());
         }
 
+        if constexpr (std::is_same_v<TEvent, TEvKqp::TEvQueryResponse::TPtr>) {
+            EndProxyQueryTraceSpan(proxyRequest->Span, ev->Get()->Record);
+            EndQueryTraceSpan(proxyRequest->RedirectSpan, ev->Get()->Record.GetYdbStatus());
+        }
         Send<ESendingType::Tail>(proxyRequest->Sender, ev->Release().Release(), 0, proxyRequest->SenderCookie);
 
-        if (info && proxyRequest->EventType == TKqpEvents::EvQueryRequest) {
-            LocalSessions->DetachQueryText(info);
+        if (info && proxyRequest->EventType == TKqpEvents::EvQueryRequest && info->QueryRequestId == requestId) {
+            LocalSessions->EndQuery(info);
         }
 
         TKqpRequestInfo requestInfo(proxyRequest->TraceId);
-        KQP_PROXY_LOG_D(requestInfo << "Forwarded response to sender actor, requestId: " << requestId
-            << ", sender: " << proxyRequest->Sender << ", selfId: " << SelfId() << ", source: " << ev->Sender);
+        YDB_LOG_DEBUG("Forwarded response to sender actor",
+            {"requestInfo", requestInfo},
+            {"requestId", requestId},
+            {"sender", proxyRequest->Sender},
+            {"selfId", SelfId()},
+            {"source", ev->Sender});
 
         PendingRequests.Erase(requestId);
     }
@@ -933,22 +1346,42 @@ public:
 
         auto proxyRequest = PendingRequests.FindPtr(requestId);
         if (!proxyRequest) {
-            KQP_PROXY_LOG_E("Unknown sender for proxy response, requestId: " << requestId);
+            YDB_LOG_ERROR("Unknown sender for proxy response",
+                {"requestId", requestId});
             return;
         }
 
         Send(proxyRequest->Sender, ev->Release().Release(), 0, proxyRequest->SenderCookie);
 
         TKqpRequestInfo requestInfo(proxyRequest->TraceId);
-        KQP_PROXY_LOG_D(requestInfo << "Forwarded response to sender actor, requestId: " << requestId
-            << ", sender: " << proxyRequest->Sender << ", selfId: " << SelfId() << ", source: " << ev->Sender);
+        YDB_LOG_DEBUG("Forwarded response to sender actor",
+            {"requestInfo", requestInfo},
+            {"requestId", requestId},
+            {"sender", proxyRequest->Sender},
+            {"selfId", SelfId()},
+            {"source", ev->Sender});
     }
 
     void Handle(TEvPrivate::TEvCollectPeerProxyData::TPtr&) {
         if (!ShutdownRequested) {
-            const auto& sbs = TableServiceConfig.GetSessionBalancerSettings();
-            ui64 millis = sbs.GetBoardLookupIntervalMs();
-            TDuration d = TDuration::MilliSeconds(millis + (RandomProvider->GenRand() % millis));
+            TDuration d;
+            // Keep fast-polling until we've actually sent TEvStartWarmup (after peer resources gather), not just until the board converges.
+            bool fastPoll = false;
+            if (!WarmupStarted
+                && WarmupApplicable
+                && PeerProxyNodeResources.size() <= 1)
+            {
+                auto rm = TryGetKqpResourceManager(SelfId().NodeId());
+                fastPoll = !rm || !rm->GetInitialBoardSyncDone()
+                    || rm->GetInitialBoardNodeIds().size() > 1;
+            }
+            if (fastPoll) {
+                d = TDuration::Seconds(2);
+            } else {
+                const auto& sbs = TableServiceConfig.GetSessionBalancerSettings();
+                ui64 millis = sbs.GetBoardLookupIntervalMs();
+                d = TDuration::MilliSeconds(millis + (RandomProvider->GenRand() % millis));
+            }
             Schedule(d, new TEvPrivate::TEvCollectPeerProxyData());
         }
 
@@ -981,8 +1414,8 @@ public:
 
         if (proxyResources.empty()) {
             PeerProxyNodeResources.clear();
-            KQP_PROXY_LOG_D("Received unexpected data from rm for database " <<
-                AppData()->TenantName);
+            YDB_LOG_DEBUG("Received unexpected resource manager data for tenant",
+                {"tenantName", AppData()->TenantName});
             return;
         }
 
@@ -992,6 +1425,41 @@ public:
 
         PeerStats = CalcPeerStats(PeerProxyNodeResources, *SelfDataCenterId);
         TryKickSession();
+        TryStartWarmup();
+    }
+
+    void TryStartWarmup() {
+        if (WarmupStarted) {
+            return;
+        }
+
+        if (!WarmupApplicable) {
+            return;
+        }
+
+        if (PeerProxyNodeResources.size() > 1) {
+            WarmupStarted = true;
+            TVector<ui32> nodeIds;
+            nodeIds.reserve(PeerProxyNodeResources.size());
+            for (const auto& resource : PeerProxyNodeResources) {
+                nodeIds.push_back(resource.GetNodeId());
+            }
+            YDB_LOG_INFO("Discovered proxy nodes, starting warmup",
+                {"peerProxyNodesCount", PeerProxyNodeResources.size()});
+            Send(MakeKqpWarmupActorId(SelfId().NodeId()), new TEvStartWarmup(PeerProxyNodeResources.size(), std::move(nodeIds)));
+        }
+    }
+    // Warmup done (compiled/skipped/gave up): clear pending state so fast-poll winds down and we don't send TEvStartWarmup to a dead actor.
+    void Handle(NKqp::TEvKqpWarmupComplete::TPtr&) {
+        WarmupGateOpen = true;
+        WarmupStarted = true;
+    }
+
+    void Handle(TEvPrivate::TEvWarmupGateFallback::TPtr&) {
+        if (!WarmupGateOpen) {
+            YDB_LOG_WARN("Warmup gate fallback fired: opening gate (no TEvKqpWarmupComplete received, warmup actor likely died)");
+            WarmupGateOpen = true;
+        }
     }
 
     bool ShouldStartBalancing(const TSimpleResourceStats& stats, const double minResourceThreshold, const double currentResourceUsage) const {
@@ -1077,13 +1545,17 @@ public:
             return;
 
         const auto& sbs = TableServiceConfig.GetSessionBalancerSettings();
-        KQP_PROXY_LOG_D("Started grace shutdown of session, session id: " << sessionInfo->SessionId);
+        YDB_LOG_DEBUG("Started grace shutdown of session, session",
+            {"id", sessionInfo->SessionId});
         ui32 hardTimeout = sbs.GetHardSessionShutdownTimeoutMs();
         ui32 softTimeout = sbs.GetSoftSessionShutdownTimeoutMs();
         Counters->ReportSessionShutdownRequest(sessionInfo->DbCounters);
         Send(sessionInfo->WorkerId, new TEvKqp::TEvInitiateSessionShutdown(softTimeout, hardTimeout));
         if (sessionInfo->AttachedRpcId) {
-            Send(sessionInfo->AttachedRpcId, CreateEvCloseSessionResponse(sessionInfo->SessionId).release());
+            auto ev = AppData()->FeatureFlags.GetEnableNodeShutdownHints()
+                ? CreateEvCloseSessionResponseWithSessionShutdown(sessionInfo->SessionId)
+                : CreateEvCloseSessionResponse(sessionInfo->SessionId);
+            Send(sessionInfo->AttachedRpcId, ev.release());
         }
     }
 
@@ -1190,7 +1662,10 @@ public:
             new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvOnRequestTimeout{requestId, timeout, status, 0})
         );
 
-        KQP_PROXY_LOG_D("Scheduled timeout timer for requestId: " << requestId << " timeout: " << timeout << " actor id: " << timeoutTimer);
+        YDB_LOG_DEBUG("Scheduled timeout timer for actor",
+            {"requestId", requestId},
+            {"timeout", timeout},
+            {"id", timeoutTimer});
         if (timeoutTimer) {
             TimeoutTimers.emplace(requestId, timeoutTimer);
         }
@@ -1209,15 +1684,20 @@ public:
         ui64 requestId = ev->Get()->RequestId;
         TimeoutTimers.erase(requestId);
 
-        KQP_PROXY_LOG_D("Handle TEvPrivate::TEvOnRequestTimeout(" << requestId << ")");
+        YDB_LOG_DEBUG("Handle TEvPrivate::TEvOnRequestTimeout(",
+            {"requestId", requestId});
         const TKqpProxyRequest* reqInfo = PendingRequests.FindPtr(requestId);
         if (!reqInfo) {
-            KQP_PROXY_LOG_D("Invalid request info while on request timeout handle. RequestId: " <<  requestId);
+            YDB_LOG_DEBUG("Invalid request info while on request timeout handle",
+                {"requestId", requestId});
             return;
         }
 
-        KQP_PROXY_LOG_D("Reply timeout: requestId " << requestId << " sessionId: " << reqInfo->SessionId
-            << " status: " << NYql::NDq::DqStatusToYdbStatus(msg->Status) << " round: " << msg->Round);
+        YDB_LOG_DEBUG("Reply timeout: requestId",
+            {"requestId", requestId},
+            {"sessionId", reqInfo->SessionId},
+            {"status", NYql::NDq::DqStatusToYdbStatus(msg->Status)},
+            {"round", msg->Round});
 
         const TKqpSessionInfo* info = LocalSessions->FindPtr(reqInfo->SessionId);
         if (msg->Round == 0 && info) {
@@ -1248,9 +1728,23 @@ public:
 
             RemoveSession(sessionId, workerId);
 
-            KQP_PROXY_LOG_D("Session closed, sessionId: " << event.GetResponse().GetSessionId()
-                << ", workerId: " << workerId << ", local sessions count: " << LocalSessions->size());
+            YDB_LOG_DEBUG("Session closed, local sessions",
+                {"sessionId", event.GetResponse().GetSessionId()},
+                {"workerId", workerId},
+                {"count", LocalSessions->size()});
         }
+    }
+
+    void Handle(TEvKqp::TEvCurrentQueryStats::TPtr& ev) {
+        const auto& msg = *ev->Get();
+        auto* info = LocalSessions->FindPtr(msg.SessionId);
+        if (!info || info->WorkerId != ev->Sender || info->State != TKqpSessionInfo::EXECUTING
+            || info->QueryRequestId != msg.RequestId || info->CurrentQueryStatsSequenceNo >= msg.SequenceNo) {
+            return;
+        }
+        auto* mutableInfo = const_cast<TKqpSessionInfo*>(info);
+        mutableInfo->CurrentQueryStats = msg.Stats;
+        mutableInfo->CurrentQueryStatsSequenceNo = msg.SequenceNo;
     }
 
     void SendWhiteboardStats() {
@@ -1263,6 +1757,8 @@ public:
             hFunc(TEvInterconnect::TEvNodeInfo, Handle);
             hFunc(NMon::TEvHttpInfo, Handle);
             hFunc(TEvPrivate::TEvCollectPeerProxyData, Handle);
+            hFunc(NKqp::TEvKqpWarmupComplete, Handle);
+            hFunc(TEvPrivate::TEvWarmupGateFallback, Handle);
             hFunc(TEvents::TEvUndelivered, Handle);
             hFunc(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse, Handle);
             hFunc(NConsole::TEvConsole::TEvConfigNotificationRequest, Handle);
@@ -1270,7 +1766,10 @@ public:
             hFunc(TEvKqp::TEvQueryRequest, Handle);
             hFunc(TEvKqp::TEvScriptRequest, Handle);
             hFunc(TEvKqp::TEvCloseSessionRequest, Handle);
+            hFunc(TEvKqp::TEvKillSessionRequest, Handle);
+            hFunc(TEvPrivate::TEvKillSessionTimeout, Handle);
             hFunc(TEvKqp::TEvQueryResponse, ForwardEvent);
+            hFunc(TEvKqp::TEvCurrentQueryStats, Handle);
             hFunc(TEvKqpExecuter::TEvExecuterProgress, ForwardProgress);
             hFunc(TEvKqp::TEvCreateSessionRequest, Handle);
             hFunc(TEvKqp::TEvPingSessionRequest, Handle);
@@ -1282,20 +1781,22 @@ public:
             hFunc(TEvPrivate::TEvOnRequestTimeout, Handle);
             hFunc(TEvKqp::TEvCreateSessionResponse, ForwardEvent);
             hFunc(TEvPrivate::TEvCloseIdleSessions, Handle);
+            sFunc(TEvFeatureFlags::TEvChanged, HandleFeatureFlagsChanged);
+            hFunc(TEvEnsureScriptExecutionTables, Handle);
             hFunc(TEvScriptExecutionsTablesCreationFinished, Handle);
             hFunc(NKqp::TEvForgetScriptExecutionOperation, Handle);
             hFunc(NKqp::TEvGetScriptExecutionOperation, Handle);
             hFunc(NKqp::TEvListScriptExecutionOperations, Handle);
             hFunc(NKqp::TEvCancelScriptExecutionOperation, Handle);
             hFunc(NKqp::TEvGetScriptExecutionPhysicalGraph, Handle);
+            hFunc(NKqp::TEvFetchScriptResultsRequest, Handle);
             hFunc(TEvInterconnect::TEvNodeConnected, Handle);
             hFunc(TEvInterconnect::TEvNodeDisconnected, Handle);
             hFunc(TEvKqp::TEvListSessionsRequest, Handle);
             hFunc(TEvKqp::TEvListProxyNodesRequest, Handle);
-            hFunc(NWorkload::TEvUpdatePoolInfo, Handle);
             hFunc(TEvKqp::TEvUpdateDatabaseInfo, Handle);
             hFunc(TEvKqp::TEvDelayedRequestError, Handle);
-            hFunc(NMetadata::NProvider::TEvRefreshSubscriberData, Handle);
+            hFunc(TEvKqp::TEvGetVectorIndexLevelsCacheRequest, Handle)
         default:
             Y_ABORT("TKqpProxyService: unexpected event type: %" PRIx32 " event: %s",
                 ev->GetTypeRewrite(), ev->ToString().data());
@@ -1327,7 +1828,10 @@ private:
             return true;
         }
 
-        KQP_PROXY_LOG_W("Reply process error for request " << static_cast<ui64>(request->EventType) << ", status: " << ydbStatus << ", issues: " << issues.ToOneLineString());
+        YDB_LOG_WARN("Replying with process error for request",
+            {"eventType", static_cast<ui64>(request->EventType)},
+            {"status", ydbStatus},
+            {"issues", issues.ToOneLineString()});
 
         if (request->EventType == TKqpEvents::EvPingSessionRequest) {
             auto response = std::make_unique<TEvKqp::TEvPingSessionResponse>();
@@ -1344,6 +1848,9 @@ private:
         auto response = std::make_unique<TEvKqp::TEvQueryResponse>();
         response->Record.SetYdbStatus(ydbStatus);
 
+        if (request->Span && !request->QueryDispatched) {
+            response->Record.SetRejectionStage(NKikimrKqp::TEvQueryResponse::REJECTION_STAGE_PROXY);
+        }
         NYql::IssuesToMessage(issues, response->Record.MutableResponse()->MutableQueryIssues());
         return Send(SelfId(), response.release(), 0, requestId);
     }
@@ -1356,20 +1863,24 @@ private:
         auto now = TInstant::Now();
         if (now >= deadline) {
             TString error = TStringBuilder() << "Request deadline has expired for " << now - deadline << " seconds";
-            KQP_PROXY_LOG_E(requestInfo << error);
+            YDB_LOG_ERROR("Request deadline has expired",
+                {"requestInfo", requestInfo},
+                {"error", error});
 
             // In theory client should not see this status due to internal grpc deadline accounting.
             result.YdbStatus = Ydb::StatusIds::TIMEOUT;
             result.Error = error;
             return false;
         } else {
-            KQP_PROXY_LOG_D(requestInfo << "Request has " << deadline - now << " seconds to be completed");
+            YDB_LOG_DEBUG("Request deadline approaching",
+                {"requestInfo", requestInfo},
+                {"timeUntilDeadline", deadline - now});
             return true;
         }
     }
 
     bool CreateNewSessionWorker(const TKqpRequestInfo& requestInfo, const TString& cluster, bool longSession,
-        const TString& database, bool supportsBalancing, bool pgWire,
+        const TString& database, bool supportsBalancing,
         const TString& clientHost, const TString& clientSid, const TString& userAgent,
         const TString& sdkBuildInfo,
         const TString& clientPid,
@@ -1380,7 +1891,9 @@ private:
         if (!database.empty() && AppData()->TenantName.empty()) {
             TString error = TStringBuilder() << "Node isn't ready to serve database requests.";
 
-            KQP_PROXY_LOG_E(requestInfo << error);
+            YDB_LOG_ERROR("Node is not ready to serve database requests",
+                {"requestInfo", requestInfo},
+                {"error", error});
 
             result.YdbStatus = Ydb::StatusIds::UNAVAILABLE;
             result.Error = error;
@@ -1390,7 +1903,9 @@ private:
         if (ShutdownRequested) {
             TString error = TStringBuilder() << "Cannot create session: system shutdown requested.";
 
-            KQP_PROXY_LOG_N(requestInfo << error);
+            YDB_LOG_NOTICE("Cannot create session: system shutdown requested",
+                {"requestInfo", requestInfo},
+                {"error", error});
 
             result.ResourceExhausted = true;
             result.YdbStatus = Ydb::StatusIds::OVERLOADED;
@@ -1402,7 +1917,9 @@ private:
         if (sessionsLimitPerNode && !LocalSessions->CheckDatabaseLimits(database, sessionsLimitPerNode)) {
             TString error = TStringBuilder() << "Active sessions limit exceeded, maximum allowed: "
                 << sessionsLimitPerNode;
-            KQP_PROXY_LOG_W(requestInfo << error);
+            YDB_LOG_WARN("Active sessions limit exceeded",
+                {"requestInfo", requestInfo},
+                {"error", error});
 
             result.YdbStatus = Ydb::StatusIds::OVERLOADED;
             result.Error = error;
@@ -1413,17 +1930,16 @@ private:
 
         auto dbCounters = Counters->GetDbCounters(database);
 
-        TKqpWorkerSettings workerSettings(cluster, database, clientApplicationName, clientUserName, ExecuterConfig, TableServiceConfig, QueryServiceConfig, dbCounters);
+        TKqpWorkerSettings workerSettings(cluster, database, clientApplicationName, clientUserName, ExecuterConfig, SharedTableServiceConfig, SharedQueryServiceConfig, SharedTliConfig, MkqlInitialMemoryLimit, MkqlMaxMemoryLimit, dbCounters);
         workerSettings.LongSession = longSession;
 
-        auto config = CreateConfig(KqpSettings, workerSettings);
+        IActor* sessionActor = CreateKqpSessionActor(SelfId(), QueryCache, ResourceManager_, CaFactory_, sessionId, KqpConfig,
+            KqpSettings, workerSettings, FederatedQuerySetup, AsyncIoFactory, ModuleResolverState, Counters,
+            KqpTempTablesAgentActor, ChannelService, NACLib::TUserContextBuilder().WithUserSID(clientSid).Build());
 
-        IActor* sessionActor = CreateKqpSessionActor(SelfId(), QueryCache, ResourceManager_, CaFactory_, sessionId, KqpSettings, workerSettings,
-            FederatedQuerySetup, AsyncIoFactory, ModuleResolverState, Counters,
-            QueryServiceConfig, KqpTempTablesAgentActor, ChannelService);
         auto workerId = TActivationContext::Register(sessionActor, SelfId(), TMailboxType::HTSwap, AppData()->UserPoolId);
         TKqpSessionInfo* sessionInfo = LocalSessions->Create(
-            sessionId, workerId, database, dbCounters, supportsBalancing, GetSessionIdleDuration(), pgWire);
+            sessionId, workerId, database, dbCounters, supportsBalancing, GetSessionIdleDuration());
         KqpProxySharedResources->AtomicLocalSessionCount.store(LocalSessions->size());
 
         sessionInfo->ClientSID = clientSid;
@@ -1433,12 +1949,13 @@ private:
         sessionInfo->ClientPID = clientPid;
         sessionInfo->ClientApplicationName = clientApplicationName;
 
-        KQP_PROXY_LOG_D(requestInfo << "Created new session"
-            << ", sessionId: " << sessionInfo->SessionId
-            << ", workerId: " << sessionInfo->WorkerId
-            << ", database: " << sessionInfo->Database
-            << ", longSession: " << longSession
-            << ", local sessions count: " << LocalSessions->size());
+        YDB_LOG_DEBUG("Created new session local sessions",
+            {"requestInfo", requestInfo},
+            {"sessionId", sessionInfo->SessionId},
+            {"workerId", sessionInfo->WorkerId},
+            {"database", sessionInfo->Database},
+            {"longSession", longSession},
+            {"count", LocalSessions->size()});
 
         result.YdbStatus = Ydb::StatusIds::SUCCESS;
         result.Error.clear();
@@ -1451,14 +1968,18 @@ private:
         auto nodeId = TryDecodeYdbSessionId(sessionId);
         if (!nodeId) {
             TString error = TStringBuilder() << "Failed to parse session id: " << sessionId;
-            KQP_PROXY_LOG_W(requestInfo << error);
+            YDB_LOG_WARN("Failed to parse session id",
+                {"requestInfo", requestInfo},
+                {"error", error});
             ReplyProcessError(Ydb::StatusIds::BAD_REQUEST, error, requestId);
             return TActorId();
         }
 
         if (*nodeId == SelfId().NodeId()) {
             TString error = TStringBuilder() << "Session not found: " << sessionId;
-            KQP_PROXY_LOG_N(requestInfo << error);
+            YDB_LOG_NOTICE("Session not found on this node",
+                {"requestInfo", requestInfo},
+                {"error", error});
             ReplyProcessError(Ydb::StatusIds::BAD_SESSION, error, requestId);
             return TActorId();
         }
@@ -1471,77 +1992,37 @@ private:
         return MakeKqpProxyID(*nodeId);
     }
 
-    void RemoveSession(const TString& sessionId, const TActorId& workerId) {
-        if (!sessionId.empty()) {
-            auto [nodeId, rpcActor] = LocalSessions->Erase(sessionId);
-            KqpProxySharedResources->AtomicLocalSessionCount.store(LocalSessions->size());
-            if (ShutdownRequested) {
-                ShutdownState->Update(LocalSessions->size());
+    void RemoveSession(TString sessionId, const TActorId& workerId) {
+        if (sessionId.empty()) {
+            const auto* sessionInfo = LocalSessions->FindPtr(workerId);
+            if (!sessionInfo) {
+                return;
             }
-
-            // No more session with kqp proxy on this node
-            if (nodeId) {
-                Send(TActivationContext::InterconnectProxy(nodeId), new TEvents::TEvUnsubscribe);
-            }
-
-            if (rpcActor) {
-                Send(rpcActor, CreateEvCloseSessionResponse(sessionId));
-            }
-
-            return;
+            // Keep the id alive after Erase removes the registry entry.
+            sessionId = sessionInfo->SessionId;
         }
 
-        LocalSessions->Erase(workerId);
+        auto [nodeId, rpcActor] = LocalSessions->Erase(sessionId);
         KqpProxySharedResources->AtomicLocalSessionCount.store(LocalSessions->size());
         if (ShutdownRequested) {
             ShutdownState->Update(LocalSessions->size());
         }
-    }
 
-    bool TryFillPoolInfoFromCache(TEvKqp::TEvQueryRequest::TPtr& ev, ui64 requestId) {
-        ResourcePoolsCache.UpdateConfig(FeatureFlags, WorkloadManagerConfig, ActorContext());
-
-        const auto& databaseId = ev->Get()->GetDatabaseId();
-        if (!ResourcePoolsCache.ResourcePoolsEnabled(databaseId) || ev->Get()->IsInternalCall()) {
-            ev->Get()->SetPoolId("");
-            return true;
+        // No remaining sessions are attached to an RPC actor on this node.
+        if (nodeId) {
+            Send(TActivationContext::InterconnectProxy(nodeId), new TEvents::TEvUnsubscribe);
         }
 
-        const auto& userToken = ev->Get()->GetUserToken();
-        if (!ev->Get()->GetPoolId()) {
-            ev->Get()->SetPoolId(ResourcePoolsCache.GetPoolId(databaseId, userToken, ActorContext()));
+        if (rpcActor) {
+            Send(rpcActor, CreateEvCloseSessionResponse(sessionId));
         }
 
-        const auto& poolId = ev->Get()->GetPoolId();
-        const auto& poolInfo = ResourcePoolsCache.GetPoolInfo(databaseId, poolId, ActorContext());
-
-        if (!poolInfo) {
-            Y_ASSERT(!poolId.empty());
-            Send(MakeKqpSchedulerServiceId(SelfId().NodeId()), new NScheduler::TEvAddPool(databaseId, poolId));
-            return true;
-        }
-
-        const auto& securityObject = poolInfo->SecurityObject;
-        if (securityObject && userToken && !userToken->GetSerializedToken().empty()) {
-            if (!securityObject->CheckAccess(NACLib::EAccessRights::DescribeSchema, *userToken)) {
-                ReplyProcessError(Ydb::StatusIds::NOT_FOUND, TStringBuilder() << "Resource pool " << poolId << " not found or you don't have access permissions", requestId);
-                return false;
-            }
-            if (!securityObject->CheckAccess(NACLib::EAccessRights::SelectRow, *userToken)) {
-                ReplyProcessError(Ydb::StatusIds::UNAUTHORIZED, TStringBuilder() << "You don't have access permissions for resource pool " << poolId, requestId);
-                return false;
+        if (const auto it = KillSessionWaitersBySession.find(sessionId); it != KillSessionWaitersBySession.end()) {
+            const auto waiters = it->second;
+            for (ui64 requestId : waiters) {
+                FinishKillSessionRequest(requestId, Ydb::StatusIds::SUCCESS);
             }
         }
-
-        const auto& poolConfig = poolInfo->Config;
-        if (!NWorkload::IsWorkloadServiceRequired(poolConfig)) {
-            ev->Get()->SetPoolConfig(poolConfig);
-        }
-
-        Y_ASSERT(!poolId.empty());
-        Send(MakeKqpSchedulerServiceId(SelfId().NodeId()), new NScheduler::TEvAddPool(databaseId, poolId, poolConfig));
-
-        return true;
     }
 
     void UpdateYqlLogLevels() {
@@ -1550,7 +2031,8 @@ private:
             if (entry.GetComponent() == kqpYqlName && entry.HasLevel()) {
                 auto yqlPriority = static_cast<NActors::NLog::EPriority>(entry.GetLevel());
                 NYql::NDq::SetYqlLogLevels(yqlPriority);
-                KQP_PROXY_LOG_D("Updated YQL logs priority: " << (ui32)yqlPriority);
+                YDB_LOG_DEBUG("Updated YQL logs",
+                    {"priority", (ui32)yqlPriority});
                 return;
             }
         }
@@ -1559,7 +2041,8 @@ private:
         ui8 currentLevel = TlsActivationContext->LoggerSettings()->GetComponentSettings(NKikimrServices::KQP_YQL).Raw.X.Level;
         auto yqlPriority = static_cast<NActors::NLog::EPriority>(currentLevel);
 
-        KQP_PROXY_LOG_D("Updated YQL logs priority to current level: " << (ui32)yqlPriority);
+        YDB_LOG_DEBUG("Updated YQL logs priority to current",
+            {"level", (ui32)yqlPriority});
         NYql::NDq::SetYqlLogLevels(yqlPriority);
     }
 
@@ -1572,6 +2055,11 @@ private:
                 Send(requestEvent->Sender, std::move(response), 0, requestEvent->Cookie);
                 break;
             }
+
+            case EDelayedRequestType::EnsureScriptExecutionTables:
+                Send(requestEvent->Sender, new TEvScriptExecutionsTablesCreationFinished(/* success */ false, std::move(issues)),
+                    /* flags */ 0, requestEvent->Cookie);
+                break;
 
             case EDelayedRequestType::ScriptRequest:
                 HandleDelayedScriptRequestError<TEvKqp::TEvScriptResponse>(std::move(requestEvent), status, std::move(issues));
@@ -1596,6 +2084,10 @@ private:
             case EDelayedRequestType::GetScriptExecutionPhysicalGraph:
                 HandleDelayedScriptRequestError<TEvGetScriptPhysicalGraphResponse>(std::move(requestEvent), status, std::move(issues));
                 break;
+
+            case EDelayedRequestType::FetchScriptResults:
+                HandleDelayedScriptRequestError<TEvFetchScriptResultsResponse>(std::move(requestEvent), status, std::move(issues));
+                break;
         }
     }
 
@@ -1604,9 +2096,26 @@ private:
         Send(requestEvent->Sender, new TResponse(status, std::move(issues)), 0, requestEvent->Cookie);
     }
 
+    void HandleFeatureFlagsChanged() {
+        const bool secure = AppData()->FeatureFlags.GetEnableSecureScriptExecutions();
+        if (secure == SecureScriptExecutions) {
+            return;
+        }
+
+        SecureScriptExecutions = secure;
+        ++ScriptExecutionsTablesGeneration;
+
+        if (ScriptExecutionsCreationStatus == EScriptExecutionsCreationStatus::Finished) {
+            StartScriptExecutionsTablesCreation();
+        }
+
+        Send(NMetadata::NProvider::MakeServiceId(SelfId().NodeId()),
+            new NMetadata::NProvider::TEvResetManagerRegistration(TStreamingQueryBehaviour::GetInstance()));
+    }
+
     void StartScriptExecutionsTablesCreation() {
         ScriptExecutionsCreationStatus = EScriptExecutionsCreationStatus::Pending;
-        Register(CreateScriptExecutionsTablesCreator(FeatureFlags.GetEnableSecureScriptExecutions(), ScriptExecutionsTalesGeneration), TMailboxType::HTSwap, AppData()->SystemPoolId);
+        Register(CreateScriptExecutionsTablesCreator(SecureScriptExecutions, ScriptExecutionsTablesGeneration), TMailboxType::HTSwap, AppData()->SystemPoolId);
     }
 
     template<typename TEvent>
@@ -1622,8 +2131,17 @@ private:
             return false;
         }
 
-        // TODO: add database to scheduler
+        return EnsureScriptExecutionsTablesReady(ev, requestType);
+    }
 
+    void Handle(TEvEnsureScriptExecutionTables::TPtr& ev) {
+        if (EnsureScriptExecutionsTablesReady(ev, EDelayedRequestType::EnsureScriptExecutionTables)) {
+            Send(ev->Sender, new TEvScriptExecutionsTablesCreationFinished(/* success */ true, {}), /* flags */ 0, ev->Cookie);
+        }
+    }
+
+    template<typename TEvent>
+    bool EnsureScriptExecutionsTablesReady(TEvent& ev, EDelayedRequestType requestType) {
         switch (ScriptExecutionsCreationStatus) {
             case EScriptExecutionsCreationStatus::NotStarted:
                 StartScriptExecutionsTablesCreation();
@@ -1646,10 +2164,8 @@ private:
     }
 
     void Handle(TEvScriptExecutionsTablesCreationFinished::TPtr& ev) {
-        if (ev->Cookie != ScriptExecutionsTalesGeneration) {
-            if (ScriptExecutionsCreationStatus == EScriptExecutionsCreationStatus::NotStarted) {
-                StartScriptExecutionsTablesCreation();
-            }
+        if (ev->Cookie != ScriptExecutionsTablesGeneration) {
+            StartScriptExecutionsTablesCreation();
             return;
         }
 
@@ -1677,19 +2193,19 @@ private:
 
     void Handle(NKqp::TEvForgetScriptExecutionOperation::TPtr& ev) {
         if (CheckScriptExecutionsTablesReady(ev, EDelayedRequestType::ForgetScriptExecutionOperation)) {
-            Register(CreateForgetScriptExecutionOperationActor(std::move(ev), QueryServiceConfig, Counters), TMailboxType::HTSwap, AppData()->SystemPoolId);
+            Register(CreateForgetScriptExecutionOperationActor(std::move(ev)), TMailboxType::HTSwap, AppData()->SystemPoolId);
         }
     }
 
     void Handle(NKqp::TEvGetScriptExecutionOperation::TPtr& ev) {
         if (CheckScriptExecutionsTablesReady(ev, EDelayedRequestType::GetScriptExecutionOperation)) {
-            Register(CreateGetScriptExecutionOperationActor(std::move(ev), QueryServiceConfig, Counters), TMailboxType::HTSwap, AppData()->SystemPoolId);
+            Register(CreateGetScriptExecutionOperationActor(std::move(ev)), TMailboxType::HTSwap, AppData()->SystemPoolId);
         }
     }
 
     void Handle(NKqp::TEvListScriptExecutionOperations::TPtr& ev) {
         if (CheckScriptExecutionsTablesReady(ev, EDelayedRequestType::ListScriptExecutionOperations)) {
-            Register(CreateListScriptExecutionOperationsActor(std::move(ev), QueryServiceConfig, Counters), TMailboxType::HTSwap, AppData()->SystemPoolId);
+            Register(CreateListScriptExecutionOperationsActor(std::move(ev)), TMailboxType::HTSwap, AppData()->SystemPoolId);
         }
     }
 
@@ -1705,21 +2221,33 @@ private:
         }
     }
 
+    void Handle(TEvFetchScriptResultsRequest::TPtr& ev) {
+        if (CheckScriptExecutionsTablesReady(ev, EDelayedRequestType::FetchScriptResults)) {
+            auto& request = *ev->Get();
+            Register(CreateGetScriptExecutionResultActor(ev->Sender, std::move(request.Database), std::move(request.ExecutionId),
+                std::move(request.UserSID), request.ResultSetIndex, request.Offset, request.RowsLimit, request.SizeLimit, request.Deadline));
+        }
+    }
+
     void Handle(TEvInterconnect::TEvNodeConnected::TPtr& ev) {
         TNodeId nodeId = ev->Get()->NodeId;
         auto sessions = LocalSessions->FindSessions(nodeId);
         if (sessions) {
-            KQP_PROXY_LOG_T("Got TEvNodeConnected event from node: " << nodeId
-                << ", has " << sessions.size() << " sessions");
+            YDB_LOG_TRACE("Received node connected event with local sessions",
+                {"node", nodeId},
+                {"sessionsCount", sessions.size()});
         } else {
-            KQP_PROXY_LOG_E("Got TEvNodeConnected event from node without sessions: " << nodeId);
+            YDB_LOG_ERROR("Got TEvNodeConnected event from node without",
+                {"sessions", nodeId});
         }
     }
 
     void Handle(TEvInterconnect::TEvNodeDisconnected::TPtr& ev) {
         TNodeId nodeId = ev->Get()->NodeId;
         auto sessions = LocalSessions->FindSessions(nodeId);
-        KQP_PROXY_LOG_D("Node: " << nodeId << " disconnected, had " << sessions.size() << " sessions.");
+        YDB_LOG_DEBUG("Node disconnected with active local sessions",
+            {"node", nodeId},
+            {"sessionsCount", sessions.size()});
         const static auto IdleDurationAfterDisconnect = TDuration::Seconds(1);
         // Just start standard idle check with small timeout
         // It allows to use common code to close and delete expired session
@@ -1729,7 +2257,9 @@ private:
     }
 
     void Handle(TEvKqp::TEvListSessionsRequest::TPtr& ev) {
-        KQP_PROXY_LOG_D("incoming list sessions request " << ev->Get()->Record.ShortUtf8DebugString());
+        YDB_LOG_DEBUG("Received list sessions request",
+            {"request", ev->Get()->Record.ShortUtf8DebugString()},
+            {"localSessionsCount", LocalSessions->size()});
 
         auto result = std::make_unique<TEvKqp::TEvListSessionsResponse>();
 
@@ -1738,7 +2268,7 @@ private:
 
         auto startIt = LocalSessions->GetOrderedLowerBound(tenant, ev->Get()->Record.GetSessionIdStart());
         auto endIt = LocalSessions->GetOrderedEnd();
-        i32 freeSpace = ev->Get()->Record.GetFreeSpace();
+        i64 freeSpace = ev->Get()->Record.GetFreeSpace();
 
         TKqpSessionInfo::TFieldsMap fieldsMap(ev->Get()->Record.GetColumns());
 
@@ -1762,6 +2292,11 @@ private:
                     finished = true;
                     break;
                 }
+            }
+
+            if (NKikimr::IsQueryWithSensitiveInfo(sessionInfo->QueryText)) {
+                ++startIt;
+                continue;
             }
 
             auto* sessionProto = result->Record.AddSessions();
@@ -1800,45 +2335,58 @@ private:
         Send(ev->Sender, result.release(), 0, ev->Cookie);
     }
 
-    void Handle(NWorkload::TEvUpdatePoolInfo::TPtr& ev) {
-        ResourcePoolsCache.UpdatePoolInfo(ev->Get()->DatabaseId, ev->Get()->PoolId, ev->Get()->Config, ev->Get()->SecurityObject, ActorContext());
-    }
-
     void Handle(TEvKqp::TEvUpdateDatabaseInfo::TPtr& ev) {
         if (ev->Get()->Status == Ydb::StatusIds::SUCCESS) {
-            ResourcePoolsCache.UpdateDatabaseInfo(ev->Get()->DatabaseId, ev->Get()->Serverless);
+            Send(MakeKqpSchedulerServiceId(SelfId().NodeId()), new NScheduler::TEvAddDatabase(ev->Get()->DatabaseId));
         }
         DatabasesCache.UpdateDatabaseInfo(ev, ActorContext());
-        // TODO: update info for compute scheduler too
     }
 
     void Handle(TEvKqp::TEvDelayedRequestError::TPtr& ev) {
         HandleDelayedRequestError(static_cast<EDelayedRequestType>(ev->Cookie), std::move(ev->Get()->RequestEvent), ev->Get()->Status, std::move(ev->Get()->Issues));
     }
 
-    void Handle(NMetadata::NProvider::TEvRefreshSubscriberData::TPtr& ev) {
-        ResourcePoolsCache.UpdateResourcePoolClassifiersInfo(ev->Get()->GetSnapshotAs<TResourcePoolClassifierSnapshot>(), ActorContext());
+    void Handle(TEvKqp::TEvGetVectorIndexLevelsCacheRequest::TPtr& ev) {
+        auto result = std::make_unique<TEvKqp::TEvGetVectorIndexLevelsCacheResponse>();
+        result->CachePtr = VectorIndexLevelsCache;
+        Send(ev->Sender, result.release(), 0, ev->Cookie);
     }
 
     void InitSharedReading() {
-        const auto& streamingQueries = QueryServiceConfig.GetStreamingQueries();
-        if (!AppData()->FeatureFlags.GetEnableStreamingQueries() || !FederatedQuerySetup) {
+        if (!FeatureFlags.GetEnableSharedReadingInStreamingQueries() || RowDispatcherService) {
             return;
+        }
+        YDB_LOG_VERIFY(FederatedQuerySetup);
+        YDB_LOG_VERIFY(FeatureFlags.GetEnableStreamingQueries());
+
+        const auto& pqGatewayFactory = FederatedQuerySetup->PqGatewayFactory;
+        Y_VALIDATE(pqGatewayFactory, "Missing PQ gateway factory in federated query setup");
+
+        auto counters = Counters->GetKqpCounters()->GetSubgroup("subsystem", "row_dispatcher");
+
+        const auto& streamingQueries = QueryServiceConfig.GetStreamingQueries();
+        NFq::TRowDispatcherSettings settings(
+            streamingQueries.GetExternalStorage(),
+            FeatureFlags.GetEnableSharedReadingStructuredJsonParsing()
+        );
+
+        if (FeatureFlags.GetEnableRowDispatcherMemoryLimiting()) {
+            settings.SetMemoryQuotaManager(NRm::CreateMemoryQuotaManager(ResourceManager_));
         }
 
         auto rowDispatcher = NFq::NewRowDispatcherService(
-            streamingQueries.GetExternalStorage(),
+            settings,
             NKikimr::CreateYdbCredentialsProviderFactory,
             FederatedQuerySetup->CredentialsFactory,
             AppData()->FunctionRegistry,
             AppData()->TenantName,
-            Counters->GetKqpCounters()->GetSubgroup("subsystem", "row_dispatcher"),
-            FederatedQuerySetup->PqGateway,
+            counters,
+            pqGatewayFactory->CreatePqGateway(),
             *FederatedQuerySetup->Driver,
             AppData()->Mon,
-            Counters->GetKqpCounters(),
+            Counters->GetRootCounters(),
             {},
-            AppData()->FeatureFlags.GetEnableStreamingQueriesCounters());
+            FeatureFlags.GetEnableStreamingQueriesCounters());
 
         RowDispatcherService = TActivationContext::Register(rowDispatcher.release());
         TActivationContext::ActorSystem()->RegisterLocalService(
@@ -1846,7 +2394,7 @@ private:
     }
 
     void InitCheckpointStorage() {
-        if (!FederatedQuerySetup || !AppData()->FeatureFlags.GetEnableStreamingQueries()) {
+        if (!FederatedQuerySetup || !FeatureFlags.GetEnableStreamingQueries() || CheckpointStorageService) {
             return;
         }
 
@@ -1855,31 +2403,75 @@ private:
             "cs",
             NKikimr::CreateYdbCredentialsProviderFactory,
             *FederatedQuerySetup->Driver,
-            Counters->GetKqpCounters()->GetSubgroup("subsystem", "checkpoints_storage_service"));
+            Counters->GetKqpCounters()->GetSubgroup("subsystem", "checkpoints_storage_service"),
+            FederatedQuerySetup->CheckpointProviderIntegrations
+        );
 
         CheckpointStorageService = TActivationContext::Register(service.release());
         TActivationContext::ActorSystem()->RegisterLocalService(
             NYql::NDq::MakeCheckpointStorageID(), CheckpointStorageService);
     }
 
+    void InitDescribeResourceIdService() {
+        if (!FederatedQuerySetup || !FeatureFlags.GetEnableExternalDataSourceAuthMethodIam() || DescribeResourceIdService) {
+            return;
+        }
+        auto actor = CreateDescribeResourceIdServiceActor(FederatedQuerySetup->Driver);
+        DescribeResourceIdService = TActivationContext::Register(actor);
+        TActivationContext::ActorSystem()->RegisterLocalService(
+            MakeKqpDescribeResourceIdServiceId(), DescribeResourceIdService);
+    }
+
+    void InitAccessServiceService() {
+        if (!FederatedQuerySetup || !FeatureFlags.GetEnableExternalDataSourceAuthMethodIam() || AccessServiceService) {
+            return;
+        }
+        try {
+            auto actor = CreateAccessServiceActor();
+            AccessServiceService = TActivationContext::Register(actor);
+            TActivationContext::ActorSystem()->RegisterLocalService(
+                MakeKqpAccessServiceId(), AccessServiceService);
+        } catch(const std::exception& ex) {
+            YDB_LOG_ERROR("Failed to start AccessService service actor",
+                    {"exception", ex.what()});
+        }
+    }
+
 private:
     NKikimrConfig::TLogConfig LogConfig;
     NKikimrConfig::TTableServiceConfig TableServiceConfig;
     NKikimrConfig::TQueryServiceConfig QueryServiceConfig;
+    NKikimrConfig::TTliConfig TliConfig;
+    std::shared_ptr<const NKikimrConfig::TTableServiceConfig> SharedTableServiceConfig;
+    std::shared_ptr<const NKikimrConfig::TQueryServiceConfig> SharedQueryServiceConfig;
+    std::shared_ptr<const NKikimrConfig::TTliConfig> SharedTliConfig;
     NKikimrConfig::TFeatureFlags FeatureFlags;
-    NKikimrConfig::TWorkloadManagerConfig WorkloadManagerConfig;
     TKqpSettings::TConstPtr KqpSettings;
+    TIntrusiveConstPtr<NYql::TKikimrConfiguration> KqpConfig;
     IKqpFederatedQuerySetupFactory::TPtr FederatedQuerySetupFactory;
     std::optional<TKqpFederatedQuerySetup> FederatedQuerySetup;
     std::shared_ptr<IQueryReplayBackendFactory> QueryReplayFactory;
     NYql::NConnector::IClient::TPtr ConnectorClient;
     std::shared_ptr<NYql::NDq::IDqChannelService> ChannelService;
 
+    TControlWrapper MkqlInitialMemoryLimit{2097152, 1, Max<i64>()};
+    TControlWrapper MkqlMaxMemoryLimit{1073741824, 1, Max<i64>()};
+
     std::optional<TPeerStats> PeerStats;
     TKqpProxyRequestTracker PendingRequests;
     bool ShutdownRequested = false;
     THashMap<ui64, NKikimrConsole::TConfigItem::EKind> ConfigSubscriptions;
     THashMap<ui64, TActorId> TimeoutTimers;
+
+    struct TKillSessionWaiter {
+        TActorId ReplyTo;
+        ui64 ReplyCookie;
+        TString SessionId;
+    };
+
+    ui64 NextKillSessionRequestId = 0;
+    THashMap<ui64, TKillSessionWaiter> KillSessionWaiters;
+    THashMap<TString, THashSet<ui64>> KillSessionWaitersBySession;
 
     std::shared_ptr<NRm::IKqpResourceManager> ResourceManager_;
     std::shared_ptr<NComputeActor::IKqpNodeComputeActorFactory> CaFactory_;
@@ -1889,6 +2481,7 @@ private:
     TIntrusivePtr<TExecuterMutableConfig> ExecuterConfig;
 
     TIntrusivePtr<TKqpCounters> Counters;
+    TIntrusivePtr<TVectorIndexLevelsCache> VectorIndexLevelsCache;
     std::unique_ptr<TLocalSessionsRegistry> LocalSessions;
     std::shared_ptr<TKqpProxySharedResources> KqpProxySharedResources;
     std::shared_ptr<NYql::NDq::IS3ActorsFactory> S3ActorsFactory;
@@ -1896,6 +2489,9 @@ private:
     TKqpQueryCachePtr QueryCache;
 
     bool ServerWorkerBalancerComplete = false;
+    bool WarmupStarted = false;
+    bool WarmupGateOpen = true;
+    bool WarmupApplicable = false;  // warmup runs on this node (tenant DB with warmup enabled; not the root domain)
     std::optional<TString> SelfDataCenterId;
     TIntrusivePtr<IRandomProvider> RandomProvider;
     std::vector<ui64> LocalDatacenterProxies;
@@ -1907,10 +2503,12 @@ private:
     TActorId KqpNodeService;
     TActorId SpillingService;
     TActorId WhiteBoardService;
-    TActorId KqpWorkloadService;
     TActorId KqpComputeSchedulerService;
+    TActorId KqpQueryTextCacheService;
     TActorId RowDispatcherService;
     TActorId CheckpointStorageService;
+    TActorId DescribeResourceIdService;
+    TActorId AccessServiceService;
     NYql::NDq::IDqAsyncIoFactory::TPtr AsyncIoFactory;
 
     enum class EScriptExecutionsCreationStatus {
@@ -1920,17 +2518,35 @@ private:
     };
     EScriptExecutionsCreationStatus ScriptExecutionsCreationStatus = EScriptExecutionsCreationStatus::NotStarted;
     std::deque<TDatabasesCache::TDelayedEvent> DelayedEventsQueue;
-    ui64 ScriptExecutionsTalesGeneration = 0;
+    ui64 ScriptExecutionsTablesGeneration = 0;
+    bool SecureScriptExecutions = false;
     TActorId KqpTempTablesAgentActor;
 
-    TResourcePoolsCache ResourcePoolsCache;
     TDatabasesCache DatabasesCache;
 
-    std::unique_ptr<TEvKqp::TEvCloseSessionResponse> CreateEvCloseSessionResponse(const TString& sessionId) {
+    std::unique_ptr<TEvKqp::TEvCloseSessionResponse> CreateEvCloseSessionResponse(
+        const TString& sessionId)
+    {
         auto closeEv = std::make_unique<TEvKqp::TEvCloseSessionResponse>();
         closeEv->Record.SetStatus(Ydb::StatusIds::SUCCESS);
         closeEv->Record.MutableResponse()->SetSessionId(sessionId);
         closeEv->Record.MutableResponse()->SetClosed(true);
+        return closeEv;
+    }
+
+    std::unique_ptr<TEvKqp::TEvCloseSessionResponse> CreateEvCloseSessionResponseWithNodeShutdown(
+        const TString& sessionId)
+    {
+        auto closeEv = CreateEvCloseSessionResponse(sessionId);
+        *closeEv->Record.MutableResponse()->MutableNodeShutdown() = {};
+        return closeEv;
+    }
+
+    std::unique_ptr<TEvKqp::TEvCloseSessionResponse> CreateEvCloseSessionResponseWithSessionShutdown(
+        const TString& sessionId)
+    {
+        auto closeEv = CreateEvCloseSessionResponse(sessionId);
+        *closeEv->Record.MutableResponse()->MutableSessionShutdown() = {};
         return closeEv;
     }
 };
@@ -1940,6 +2556,7 @@ private:
 IActor* CreateKqpProxyService(const NKikimrConfig::TLogConfig& logConfig,
     const NKikimrConfig::TTableServiceConfig& tableServiceConfig,
     const NKikimrConfig::TQueryServiceConfig& queryServiceConfig,
+    const NKikimrConfig::TTliConfig& tliConfig,
     TVector<NKikimrKqp::TKqpSetting>&& settings,
     std::shared_ptr<IQueryReplayBackendFactory> queryReplayFactory,
     std::shared_ptr<TKqpProxySharedResources> kqpProxySharedResources,
@@ -1947,7 +2564,7 @@ IActor* CreateKqpProxyService(const NKikimrConfig::TLogConfig& logConfig,
     std::shared_ptr<NYql::NDq::IS3ActorsFactory> s3ActorsFactory
     )
 {
-    return new TKqpProxyService(logConfig, tableServiceConfig, queryServiceConfig, std::move(settings),
+    return new TKqpProxyService(logConfig, tableServiceConfig, queryServiceConfig, tliConfig, std::move(settings),
         std::move(queryReplayFactory), std::move(kqpProxySharedResources), std::move(federatedQuerySetupFactory), std::move(s3ActorsFactory));
 }
 

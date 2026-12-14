@@ -29,7 +29,9 @@ CANON_RESULT_FILE_NAME = "result.json"
 CANONIZATION_RESULT_FILE_NAME = "canonization_res.json"
 COMMON_CONTEXT_FILE_NAME = "common_test.context"
 CONSOLE_SNIPPET_LIMIT = 5000
-FAKE_OUTPUT_EXTS = frozenset([".mf", ".fake", ".cpf", ".cpsf"])
+# Lists the class files compiled by a jar module that passed the coverage filters, lies next to the jar
+JAVA_COVERAGE_CLASSES_EXT = ".covcls"
+FAKE_OUTPUT_EXTS = frozenset([".mf", ".fake", ".cpf", ".cpsf", JAVA_COVERAGE_CLASSES_EXT])
 LIST_NODE_LOG_FILE = "test_list.log"
 LIST_NODE_RESULT_FILE = "test_list.json"
 LIST_RESULT_NODE_LOG_FILE = "list_result.log"
@@ -178,10 +180,11 @@ NODEJS_RESOURCE = 'NODEJS_RESOURCE_GLOBAL'
 NYC_RESOURCE = 'NYC_RESOURCE_GLOBAL'
 # XXX: These resource keys are used in linter tools in `tools/` which are run by test_tool.
 # test_tool and `tools/` have different release cycles. Beware when modifying.
-FLAKE8_PY2_RESOURCE = 'FLAKE8_PY2_RESOURCE_GLOBAL'
 FLAKE8_PY3_RESOURCE = 'FLAKE8_PY3_RESOURCE_GLOBAL'
 RUFF_RESOURCE = 'RUFF_RESOURCE_GLOBAL'
+STRICTFMT_RESOURCE = 'STRICTFMT_RESOURCE_GLOBAL'
 CLANG_FORMAT_RESOURCE = 'CLANG_FORMAT_RESOURCE_GLOBAL'
+DETEKT_RESOURCE = 'DETEKT_RESOURCE_GLOBAL'
 YAMLFMT_FORMAT_RESOURCE = 'YAMLFMT_RESOURCE_GLOBAL'
 YQLLINT_RESOURCE = 'YQL_LINT_RESOURCE_GLOBAL'
 BLACK_RESOURCE = 'BLACK_RESOURCE_GLOBAL'
@@ -306,20 +309,20 @@ class TestSize(Enum):
 
     MaxRequirements = {
         Small: {
-            TestRequirements.Cpu: 4,
+            TestRequirements.Cpu: 6,
             TestRequirements.Ram: 32,
             # TestRequirements.Ram: 4,
             TestRequirements.RamDisk: 32,
         },
         Medium: {
-            TestRequirements.Cpu: 4,
+            TestRequirements.Cpu: 6,
             # TestRequirements.Cpu: 8,
             TestRequirements.Ram: 32,
             # TestRequirements.Ram: 16,
             TestRequirements.RamDisk: 32,
         },
         Large: {
-            TestRequirements.Cpu: 4,
+            TestRequirements.Cpu: 6,
             TestRequirements.Ram: 32,
             TestRequirements.RamDisk: 32,
         },
@@ -429,6 +432,7 @@ class YaTestTags(Enum):
     NotAutocheck = "ya:not_autocheck"
     Notags = "ya:notags"
     PerfTest = "ya:perftest"
+    PerfTestWithSanitizers = "ya:perftest_with_sanitizers"
     Privileged = "ya:privileged"
     ReportChunks = "ya:report_chunks"
     RunWithAsserts = "ya:relwithdebinfo"
@@ -443,10 +447,7 @@ class ServiceTags(Enum):
 
 
 # NOTE: Linter constants are used in ya style, ya ide, config validator check
-# (devtools/ya/handlers/style/config_validator, devtools/pr_checks/checker).
-# ya and pr_checks have different release cycles, make sure you preserve compatibility:
-# - don't delete anything from here until you get rid of all usages and roll out the changes;
-# - keep in mind that changes of constants used in multiple tools may get to production at different times;
+# (devtools/ya/handlers/style/config_validator).
 
 
 # Linter names must match `NAME` set in `_ADD_*_LINTER_CHECK`
@@ -454,7 +455,6 @@ class PythonLinterName(Enum):
     Black = "black"
     DummyLinter = "dummy_linter"
     Flake8 = "flake8"
-    Py2Flake8 = "py2_flake8"
     Ruff = "ruff"
 
 
@@ -463,12 +463,16 @@ class CppLinterName(Enum):
     ClangFormatYT = "clang_format_yt"
     ClangFormat15 = "clang_format_15"
     ClangFormat18Vanilla = "clang_format_18_vanilla"
+    ClangFormat18UserSessions = "clang_format_18_user_sessions"
+    RussianStrings = "russian_strings"
+    StrictFmt = "strictfmt"
 
 
 class CustomExplicitLinterName(Enum):
     ClangFormatJson = "clang_format_json"
     Yamlfmt = "yamlfmt"
     Yqlfmt = "yqlfmt"
+    Detekt = "detekt"
 
 
 class DefaultLinterConfig(Enum):
@@ -487,11 +491,12 @@ LINTER_TO_GLOBAL_RESOURCES = {
     PythonLinterName.Black: (('build/external_resources/black', BLACK_RESOURCE),),
     PythonLinterName.Ruff: (('build/external_resources/ruff', RUFF_RESOURCE),),
     PythonLinterName.Flake8: (('build/external_resources/flake8_py3', FLAKE8_PY3_RESOURCE),),
-    PythonLinterName.Py2Flake8: (('build/external_resources/flake8_py2', FLAKE8_PY2_RESOURCE),),
     CppLinterName.ClangFormat: (('build/platform/clang/clang-format', CLANG_FORMAT_RESOURCE),),
+    CppLinterName.StrictFmt: (('build/external_resources/strictfmt', STRICTFMT_RESOURCE),),
     CustomExplicitLinterName.ClangFormatJson: (('build/platform/clang/clang-format', CLANG_FORMAT_RESOURCE),),
     CustomExplicitLinterName.Yamlfmt: (('build/external_resources/yamlfmt', YAMLFMT_FORMAT_RESOURCE),),
     CustomExplicitLinterName.Yqlfmt: (('build/external_resources/yql-lint', YQLLINT_RESOURCE),),
+    CustomExplicitLinterName.Detekt: (('build/platform/java/detekt', DETEKT_RESOURCE),),
 }
 
 # XXX: if a new linter is added to this mapping respective path to default config file must be available in the json
@@ -503,24 +508,18 @@ LINTER_TO_DEFAULT_CONFIGS = {
     CustomExplicitLinterName.Yamlfmt: DefaultLinterConfig.Yaml,
 }
 
-# Fill up like
-"""
-{
-    PythonLinterName.Ruff: LinterConfigsValidationRules.Python,
-}
-"""
-# XXX: if a new linter is added to this mapping respective path to rules file must be available in the json
-LINTER_TO_VALIDATION_CONFIGS = {}
-
 LINTER_CONFIG_TYPES = {
-    CppLinterName.ClangFormat: (".clang-format",),
-    CppLinterName.ClangFormat15: (".clang-format",),
-    CppLinterName.ClangFormat18Vanilla: (".clang-format",),
-    CppLinterName.ClangFormatYT: (".clang-format",),
-    PythonLinterName.Black: ("pyproject.toml",),
-    PythonLinterName.Ruff: ("pyproject.toml", "ruff.toml"),
-    CustomExplicitLinterName.ClangFormatJson: (".clang-format",),
-    CustomExplicitLinterName.Yamlfmt: (".yamlfmt.yml",),
+    CppLinterName.ClangFormat: ((".clang-format",),),
+    CppLinterName.ClangFormat15: ((".clang-format",),),
+    CppLinterName.ClangFormat18Vanilla: ((".clang-format",),),
+    CppLinterName.ClangFormat18UserSessions: ((".clang-format",),),
+    CppLinterName.ClangFormatYT: ((".clang-format",),),
+    CppLinterName.StrictFmt: ((".cpp-format",),),
+    PythonLinterName.Black: (("pyproject.toml",),),
+    PythonLinterName.Ruff: (("pyproject.toml",), ("ruff.toml",)),
+    CustomExplicitLinterName.ClangFormatJson: ((".clang-format",),),
+    CustomExplicitLinterName.Yamlfmt: ((".yamlfmt.yml",),),
+    CustomExplicitLinterName.Detekt: (("detekt-config.yml", "detekt-baseline.xml"),),
 }
 
 AUTOINCLUDE_PATHS = (

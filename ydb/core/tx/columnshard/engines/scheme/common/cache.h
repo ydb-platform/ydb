@@ -5,11 +5,12 @@
 #include <util/system/mutex.h>
 
 #include <memory>
+#include <optional>
 
 namespace NKikimr::NOlap {
 
 template <typename TKey, typename TObject>
-class TObjectCache : std::enable_shared_from_this<TObjectCache<TKey, TObject>> {
+class TObjectCache: std::enable_shared_from_this<TObjectCache<TKey, TObject>> {
 private:
     THashMap<TKey, std::weak_ptr<const TObject>> Objects;
     mutable TMutex Mutex;
@@ -25,12 +26,14 @@ public:
         TEntryGuard(TKey key, const std::shared_ptr<const TObject> object, TObjectCache* cache)
             : Key(key)
             , Object(object)
-            , Cache(cache ? cache->weak_from_this() : std::weak_ptr<TObjectCache>()) {
+            , Cache(cache ? cache->weak_from_this() : std::weak_ptr<TObjectCache>())
+        {
         }
 
         const TObject* operator->() const {
             return Object.get();
         }
+
         const TObject& operator*() const {
             return *Object;
         }
@@ -38,19 +41,21 @@ public:
         ~TEntryGuard() {
             Object.reset();
             if (auto cache = Cache.lock()) {
-                cache->TryFree(Key);
+                cache->EraseIfExpired(Key);
             }
         }
     };
 
+private:
+    std::shared_ptr<const TObject> LockObject(const TKey& key) const {
+        auto* weakObject = Objects.FindPtr(key);
+        return weakObject ? weakObject->lock() : nullptr;
+    }
+
 public:
-    TEntryGuard Upsert(TKey key, TObject&& object) {
+    TEntryGuard GetOrInsert(TKey key, TObject&& object) {
         TGuard lock(Mutex);
-        auto* findSchema = Objects.FindPtr(key);
-        std::shared_ptr<const TObject> cachedObject;
-        if (findSchema) {
-            cachedObject = findSchema->lock();
-        }
+        std::shared_ptr<const TObject> cachedObject = LockObject(key);
         if (!cachedObject) {
             cachedObject = std::make_shared<const TObject>(std::move(object));
             Objects[key] = cachedObject;
@@ -58,13 +63,20 @@ public:
         return TEntryGuard(std::move(key), cachedObject, this);
     }
 
-    void TryFree(const TKey& key) {
+    std::optional<TEntryGuard> Find(const TKey& key) {
         TGuard lock(Mutex);
-        auto findObject = Objects.FindPtr(key);
-        if (findObject) {
-            if (findObject->expired()) {
-                Objects.erase(key);
-            }
+        std::shared_ptr<const TObject> cachedObject = LockObject(key);
+        if (!cachedObject) {
+            return std::nullopt;
+        }
+        return std::optional<TEntryGuard>(std::in_place, key, cachedObject, this);
+    }
+
+    void EraseIfExpired(const TKey& key) {
+        TGuard lock(Mutex);
+        auto* weakObject = Objects.FindPtr(key);
+        if (weakObject && weakObject->expired()) {
+            Objects.erase(key);
         }
     }
 };

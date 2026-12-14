@@ -3,16 +3,9 @@
 #include <util/generic/noncopyable.h>
 #include <util/system/compiler.h>
 
-#include <yql/essentials/public/issue/yql_issue.h>
+#include <yql/essentials/public/terminate_exception/terminate_exception.h>
 
-namespace NKikimr {
-
-namespace NMiniKQL {
-
-class TTerminateException: public NYql::TErrorException {
-public:
-    TTerminateException();
-};
+namespace NKikimr::NMiniKQL {
 
 ///////////////////////////////////////////////////////////////////////////////
 // ITerminator
@@ -45,6 +38,4 @@ struct TOnlyThrowingBindTerminator: public TBindTerminator, public ITerminator {
 
 [[noreturn]] void MKQLTerminate(const char* message);
 
-} // namespace NMiniKQL
-
-} // namespace NKikimr
+} // namespace NKikimr::NMiniKQL

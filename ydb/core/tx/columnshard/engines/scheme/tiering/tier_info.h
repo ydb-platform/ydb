@@ -23,6 +23,7 @@ private:
 
     ui32 TtlUnitsInSecond;
     YDB_READONLY_DEF(std::optional<NArrow::NSerialization::TSerializerContainer>, Serializer);
+
 public:
     static TString GetTtlTierName() {
         return NTiering::NCommon::DeleteTierName;
@@ -33,7 +34,8 @@ public:
         : ExternalStorageId(storage)
         , EvictColumnName(column)
         , EvictDuration(evictDuration)
-        , TtlUnitsInSecond(unitsInSecond) {
+        , TtlUnitsInSecond(unitsInSecond)
+    {
         Y_ABORT_UNLESS(!!EvictColumnName);
     }
 
@@ -50,7 +52,7 @@ public:
         return schema->GetFieldByName(EvictColumnName);
     }
 
-    std::optional<TInstant> ScalarToInstant(const std::shared_ptr<arrow::Scalar>& scalar) const;
+    std::optional<TInstant> ScalarToInstant(const std::shared_ptr<arrow::Scalar>& scalar, NScheme::TTypeId columnType) const;
 
     static std::shared_ptr<TTierInfo> MakeTtl(const TDuration evictDuration, const TString& ttlColumn, ui32 unitsInSecond = 0) {
         return std::make_shared<TTierInfo>(std::nullopt, evictDuration, ttlColumn, unitsInSecond);
@@ -73,7 +75,7 @@ public:
 
     TString GetDebugString() const {
         TStringBuilder sb;
-        sb << "storage=" << (ExternalStorageId ? ExternalStorageId->GetConfigPath() : NTiering::NCommon::DeleteTierName)
+        sb << "storage=" << (ExternalStorageId ? ExternalStorageId->ToString() : NTiering::NCommon::DeleteTierName)
            << ";duration=" << EvictDuration << ";column=" << EvictColumnName << ";serializer=";
         if (Serializer) {
             sb << Serializer->DebugString();
@@ -93,7 +95,7 @@ public:
         Y_ABORT_UNLESS(tierInfo);
     }
 
-    bool operator < (const TTierRef& b) const {
+    bool operator<(const TTierRef& b) const {
         if (Info->GetEvictDuration() > b.Info->GetEvictDuration()) {
             return true;
         } else if (Info->GetEvictDuration() == b.Info->GetEvictDuration()) {
@@ -107,9 +109,8 @@ public:
         return false;
     }
 
-    bool operator == (const TTierRef& b) const {
-        return Info->GetEvictDuration() == b.Info->GetEvictDuration()
-            && Info->GetExternalStorageId() == b.Info->GetExternalStorageId();
+    bool operator==(const TTierRef& b) const {
+        return Info->GetEvictDuration() == b.Info->GetEvictDuration() && Info->GetExternalStorageId() == b.Info->GetExternalStorageId();
     }
 
     const TTierInfo& Get() const {
@@ -129,8 +130,14 @@ class TTiering {
     using TTiersMap = THashMap<NColumnShard::NTiers::TExternalStorageId, std::shared_ptr<TTierInfo>>;
     TSet<TTierRef> OrderedTiers;
     std::optional<TString> TTLColumnName;
-public:
 
+    static NColumnShard::NTiers::TExternalStorageId MakeExternalStorageId(
+        const NKikimrSchemeOp::TTTLSettings::TEvictionToExternalStorageSettings& settings) {
+        return NColumnShard::NTiers::TExternalStorageId(
+            settings.GetStorage(), settings.HasObjectKeyPrefix() ? std::make_optional(settings.GetObjectKeyPrefix()) : std::nullopt);
+    }
+
+public:
     class TTieringContext {
     private:
         YDB_READONLY_DEF(TString, CurrentTierName);
@@ -138,6 +145,7 @@ public:
 
         YDB_READONLY_DEF(std::optional<TString>, NextTierName);
         YDB_READONLY_DEF(std::optional<TDuration>, NextTierWaiting);
+
     public:
         TString DebugString() const {
             TStringBuilder sb;
@@ -148,27 +156,29 @@ public:
             return sb;
         }
 
-        TTieringContext(const TString& tierName, const TDuration waiting, const std::optional<TString>& nextTierName = {}, const std::optional<TDuration>& nextTierDuration = {})
+        TTieringContext(const TString& tierName, const TDuration waiting, const std::optional<TString>& nextTierName = {},
+            const std::optional<TDuration>& nextTierDuration = {})
             : CurrentTierName(tierName)
             , CurrentTierLag(waiting)
             , NextTierName(nextTierName)
             , NextTierWaiting(nextTierDuration)
         {
-            AFL_VERIFY(!nextTierName == !nextTierDuration);
+            YDB_LOG_VERIFY(!nextTierName == !nextTierDuration);
         }
 
         TString GetNextTierNameVerified() const {
-            AFL_VERIFY(NextTierName);
+            YDB_LOG_VERIFY(NextTierName);
             return *NextTierName;
         }
 
         TDuration GetNextTierWaitingVerified() const {
-            AFL_VERIFY(NextTierWaiting);
+            YDB_LOG_VERIFY(NextTierWaiting);
             return *NextTierWaiting;
         }
     };
 
-    TTieringContext GetTierToMove(const std::shared_ptr<arrow::Scalar>& max, const TInstant now, const bool skipEviction) const;
+    TTieringContext GetTierToMove(
+        const std::shared_ptr<arrow::Scalar>& max, const TInstant now, const bool skipEviction, NScheme::TTypeId columnType) const;
 
     const TSet<TTierRef>& GetOrderedTiers() const {
         return OrderedTiers;
@@ -179,16 +189,19 @@ public:
     }
 
     [[nodiscard]] bool Add(const std::shared_ptr<TTierInfo>& tier) {
-        AFL_VERIFY(tier);
+        YDB_LOG_VERIFY(tier);
         if (!TTLColumnName) {
             if (tier->GetEvictColumnName().empty()) {
-                AFL_ERROR(NKikimrServices::TX_COLUMNSHARD)("problem", "empty_evict_column_name");
+                YDB_LOG_ERROR_COMP(NKikimrServices::TX_COLUMNSHARD, "",
+                    {"problem", "empty_evict_column_name"});
                 return false;
             }
             TTLColumnName = tier->GetEvictColumnName();
         } else if (*TTLColumnName != tier->GetEvictColumnName()) {
-            AFL_ERROR(NKikimrServices::TX_COLUMNSHARD)("problem", "incorrect_tiering_metadata")("column_before", *TTLColumnName)
-                ("column_new", tier->GetEvictColumnName());
+            YDB_LOG_ERROR_COMP(NKikimrServices::TX_COLUMNSHARD, "",
+                {"problem", "incorrect_tiering_metadata"},
+                {"columnBefore", *TTLColumnName},
+                {"columnNew", tier->GetEvictColumnName()});
             return false;
         }
 
@@ -219,11 +232,13 @@ public:
             }
             std::shared_ptr<TTierInfo> tierInfo;
             switch (tier.GetActionCase()) {
+                case NKikimrSchemeOp::TTTLSettings_TTier::kMoveToTier:
+                    return TConclusionStatus::Fail("MoveToTier is supported only for row tables");
                 case NKikimrSchemeOp::TTTLSettings_TTier::kDelete:
                     tierInfo = TTierInfo::MakeTtl(TDuration::Seconds(tier.GetApplyAfterSeconds()), ttlColumnName, unitsInSecond);
                     break;
                 case NKikimrSchemeOp::TTTLSettings_TTier::kEvictToExternalStorage:
-                    tierInfo = std::make_shared<TTierInfo>(CanonizePath(tier.GetEvictToExternalStorage().GetStorage()),
+                    tierInfo = std::make_shared<TTierInfo>(MakeExternalStorageId(tier.GetEvictToExternalStorage()),
                         TDuration::Seconds(tier.GetApplyAfterSeconds()), ttlColumnName, unitsInSecond);
                     break;
                 case NKikimrSchemeOp::TTTLSettings_TTier::ACTION_NOT_SET:
@@ -237,7 +252,7 @@ public:
     }
 
     const TString& GetEvictColumnName() const {
-        AFL_VERIFY(TTLColumnName);
+        YDB_LOG_VERIFY(TTLColumnName);
         return *TTLColumnName;
     }
 
@@ -265,15 +280,15 @@ public:
         THashSet<NColumnShard::NTiers::TExternalStorageId> usedTiers;
         for (const auto& tier : ttlSettings.GetTiers()) {
             if (tier.HasEvictToExternalStorage()) {
-                usedTiers.emplace(CanonizePath(tier.GetEvictToExternalStorage().GetStorage()));
+                usedTiers.emplace(MakeExternalStorageId(tier.GetEvictToExternalStorage()));
             }
         }
         return usedTiers;
     }
 
     bool operator==(const TTiering& other) const {
-       return OrderedTiers == other.OrderedTiers && TTLColumnName == other.TTLColumnName;
+        return OrderedTiers == other.OrderedTiers && TTLColumnName == other.TTLColumnName;
     }
 };
 
-}
+}   // namespace NKikimr::NOlap

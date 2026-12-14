@@ -1,22 +1,26 @@
 #include "logger_init.h"
 
 #include <yql/essentials/utils/log/log.h>
+#include <library/cpp/logger/stream.h>
 
 #include <atomic>
 
-namespace NYql {
-namespace NPureCalc {
+namespace NYql::NPureCalc {
 
 namespace {
 std::atomic_bool Initialized;
 } // namespace
 
 void InitLogging(const TLoggingOptions& options) {
-    NLog::InitLogger(options.LogDestination);
+    InitLogging(options.LogLevel, MakeHolder<TStreamLogBackend>(options.LogDestination));
+}
+
+void InitLogging(ELogPriority level, THolder<TLogBackend> backend) {
+    NLog::InitLogger(TAutoPtr<TLogBackend>(backend.Release()));
     auto& logger = NLog::YqlLogger();
-    logger.SetDefaultPriority(options.LogLevel);
+    logger.SetDefaultPriority(level);
     for (int i = 0; i < NLog::TComponentHelpers::ToInt(NLog::EComponent::MaxValue); ++i) {
-        logger.SetComponentLevel((NLog::EComponent)i, (NLog::ELevel)options.LogLevel);
+        logger.SetComponentLevel((NLog::EComponent)i, (NLog::ELevel)level);
     }
     Initialized = true;
 }
@@ -28,5 +32,4 @@ void EnsureLoggingInitialized() {
     InitLogging(TLoggingOptions());
 }
 
-} // namespace NPureCalc
-} // namespace NYql
+} // namespace NYql::NPureCalc

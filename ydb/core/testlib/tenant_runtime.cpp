@@ -12,8 +12,10 @@
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
 #include <ydb/core/persqueue/pq.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/protos/long_tx_service_config.pb.h>
 #include <ydb/core/statistics/aggregator/aggregator.h>
 #include <ydb/core/sys_view/processor/processor.h>
+#include <ydb/services/udf_store/compile_controller/compile_controller.h>
 #include <ydb/core/tablet/bootstrapper.h>
 #include <ydb/core/tablet/tablet_monitoring_proxy.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
@@ -21,6 +23,7 @@
 #include <ydb/core/tx/coordinator/coordinator.h>
 #include <ydb/core/tx/long_tx_service/long_tx_service.h>
 #include <ydb/core/tx/long_tx_service/public/events.h>
+#include <ydb/core/tx/long_tx_service/public/snapshot_registry.h>
 #include <ydb/core/tx/mediator/mediator.h>
 #include <ydb/core/tx/replication/controller/controller.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
@@ -128,7 +131,7 @@ public:
     }
 };
 
-class TFakeSchemeShard : public TActor<TFakeSchemeShard>, public TTabletExecutedFlat {
+class TFakeSchemeShard : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFakeSchemeShard>>, public TTabletExecutedFlat {
     void Handle(TEvSchemeShard::TEvDescribeScheme::TPtr &ev, const TActorContext &ctx)
     {
         if (HoldResolve) {
@@ -205,7 +208,7 @@ public:
 
     TFakeSchemeShard(const TActorId &tablet, TTabletStorageInfo *info,
                      TActorId sender, const TVector<std::pair<TString, ui64>> &subDomains)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, nullptr)
         , Sender(sender)
         , HoldResolve(false)
@@ -238,7 +241,7 @@ public:
     bool HoldResolve;
 };
 
-class TFakeBSController : public TActor<TFakeBSController>, public TTabletExecutedFlat {
+class TFakeBSController : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFakeBSController>>, public TTabletExecutedFlat {
     void DefaultSignalTabletActive(const TActorContext &) override
     {
         // must be empty
@@ -262,7 +265,7 @@ class TFakeBSController : public TActor<TFakeBSController>, public TTabletExecut
 
 public:
     TFakeBSController(const TActorId &tablet, TTabletStorageInfo *info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, nullptr)
     {
     }
@@ -278,7 +281,7 @@ public:
     }
 };
 
-class TFakeTenantSlotBroker : public TActor<TFakeTenantSlotBroker>, public TTabletExecutedFlat {
+class TFakeTenantSlotBroker : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFakeTenantSlotBroker>>, public TTabletExecutedFlat {
     void DefaultSignalTabletActive(const TActorContext &) override
     {
         // must be empty
@@ -322,7 +325,7 @@ class TFakeTenantSlotBroker : public TActor<TFakeTenantSlotBroker>, public TTabl
 
 public:
     TFakeTenantSlotBroker(const TActorId &tablet, TTabletStorageInfo *info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, nullptr)
     {
     }
@@ -345,7 +348,7 @@ private:
     THashMap<TString, NKikimrTenantSlotBroker::TAlterTenant> State;
 };
 
-class TFakeHive : public TActor<TFakeHive>, public TTabletExecutedFlat {
+class TFakeHive : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFakeHive>>, public TTabletExecutedFlat {
     struct TClientInfo {
         TString Name;
         TSubDomainKey Key;
@@ -457,6 +460,8 @@ class TFakeHive : public TActor<TFakeHive>, public TTabletExecutedFlat {
                 bootstrapperActorId = Boot(ctx, type, &NKikimr::CreatePersQueue, DataGroupErasure);
             } else if (type == TTabletTypes::StatisticsAggregator) {
                 bootstrapperActorId = Boot(ctx, type, &NStat::CreateStatisticsAggregator, DataGroupErasure);
+            } else if (type == TTabletTypes::WasmCompileController) {
+                bootstrapperActorId = Boot(ctx, type, &NUdfStore::CreateWasmCompileController, DataGroupErasure);
             } else {
                 status = NKikimrProto::ERROR;
             }
@@ -668,7 +673,7 @@ public:
 
     TFakeHive(const TActorId &tablet, TTabletStorageInfo *info, TActorId sender,
               ui64 hiveId, const THashMap<TSubDomainKey, TString> &subDomainKeys)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, nullptr)
         , Sender(sender)
         , WaitForState(false)
@@ -960,6 +965,8 @@ void TTenantTestRuntime::Setup(bool createTenantPools)
 
     // Create LongTx services
     for (size_t i = 0; i< Config.Nodes.size(); ++i) {
+        GetAppData(i).LongTxServiceConfig = Extension.GetLongTxServiceConfig();
+        GetAppData(i).SnapshotRegistryHolder = CreateImmutableSnapshotRegistryHolder();
         IActor* longTxService = NLongTxService::CreateLongTxService();
         TActorId longTxServiceId = Register(longTxService, i);
         EnableScheduleForActor(longTxServiceId, true);
@@ -1045,6 +1052,7 @@ void TTenantTestRuntime::Setup(bool createTenantPools)
                     NKikimr::NConfig::TConfigsDispatcherInitInfo {
                         .InitialConfig = Extension,
                         .Labels = labels,
+                        .OpaqueConfigParsers = Config.OpaqueConfigParsers,
                     }
                 ));
             EnableScheduleForActor(aid, true);

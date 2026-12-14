@@ -3,7 +3,7 @@
 [Terraform](https://www.terraform.io/) can create, delete, and modify the following objects inside a {{ ydb-short-name }} cluster:
 
 * [tables](../concepts/datamodel/table.md)
-* [indexes](../concepts/secondary_indexes.md) of tables
+* [indexes](../concepts/query_execution/secondary_indexes.md) of tables
 * [change data capture](../concepts/cdc.md) for tables
 * [topics](../concepts/datamodel/topic.md)
 
@@ -298,7 +298,7 @@ family {
 
 #### partitioning_settings {#partitioning-settings}
 
-The `partitioning_settings` argument describes [partitioning settings](../concepts/datamodel/table.md#partitioning).
+The `partitioning_settings` argument describes [partitioning settings](../concepts/datamodel/table.md#partitioning_row_table).
 
 Example:
 
@@ -346,7 +346,7 @@ ttl {
 
 ### Secondary index of the table {#ydb-table-index}
 
-The [ydb_table_index](../concepts/secondary_indexes.md) resource is used to work with a table index.
+The [ydb_table_index](../concepts/query_execution/secondary_indexes.md) resource is used to work with a table index.
 
 Example:
 

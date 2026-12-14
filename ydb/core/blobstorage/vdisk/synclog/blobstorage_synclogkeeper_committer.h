@@ -86,6 +86,24 @@ namespace NKikimr {
         };
 
         ////////////////////////////////////////////////////////////////////////////
+        // TEvSyncLogDiskOutOfSpace
+        // Sent by the committer to the keeper when a sync log chunk write returns
+        // OUT_OF_SPACE. Returns the successful writes and uncommitted deletions
+        // to the keeper for the disposal commit.
+        ////////////////////////////////////////////////////////////////////////////
+        struct TEvSyncLogDiskOutOfSpace
+            : public TEventLocal<TEvSyncLogDiskOutOfSpace, TEvBlobStorage::EvSyncLogDiskOutOfSpace>
+        {
+            TVector<ui32> WrittenChunks;
+            TVector<ui32> ChunksToDelete;
+
+            TEvSyncLogDiskOutOfSpace(TVector<ui32>&& writtenChunks, TVector<ui32>&& chunksToDelete)
+                : WrittenChunks(std::move(writtenChunks))
+                , ChunksToDelete(std::move(chunksToDelete))
+            {}
+        };
+
+        ////////////////////////////////////////////////////////////////////////////
         // TSyncLogKeeperCommitData
         ////////////////////////////////////////////////////////////////////////////
         struct TSyncLogKeeperCommitData {

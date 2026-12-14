@@ -13,8 +13,6 @@
 #include "schemaless_writer_adapter.h"
 #include "skiff_parser.h"
 #include "skiff_writer.h"
-#include "yaml_parser.h"
-#include "yaml_writer.h"
 #include "yamred_dsv_parser.h"
 #include "yamred_dsv_writer.h"
 #include "yamr_parser.h"
@@ -41,12 +39,17 @@
 #include <yt/yt/core/json/json_parser.h>
 #include <yt/yt/core/json/json_writer.h>
 
+#include <yt/yt/core/yaml/config.h>
+#include <yt/yt/core/yaml/parser.h>
+#include <yt/yt/core/yaml/writer.h>
+
 namespace NYT::NFormats {
 
 using namespace NConcurrency;
 using namespace NYTree;
 using namespace NYson;
 using namespace NJson;
+using namespace NYaml;
 using namespace NTableClient;
 using namespace NSkiffExt;
 using namespace NComplexTypes;
@@ -214,7 +217,7 @@ TIntrusivePtr<TWriter> CreateAdaptedWriterForYson(
                 EYsonType::ListFragment,
                 true));
         } else {
-            return std::unique_ptr<IFlushableYsonConsumer>(new TYsonWriter(
+            return std::unique_ptr<IFlushableYsonConsumer>(new TBufferedYsonWriter(
                 buffer,
                 config->Format,
                 EYsonType::ListFragment));
@@ -513,7 +516,6 @@ struct TParserAdapter
     : public TBase
     , public IParser
 {
-public:
     template <class... TArgs>
     explicit TParserAdapter(TArgs&&... args)
         : TBase(std::forward<TArgs>(args)...)
@@ -588,7 +590,10 @@ std::vector<std::unique_ptr<IParser>> CreateParsersForFormat(
         }
         case EFormatType::Skiff: {
             auto config = ConvertTo<TSkiffFormatConfigPtr>(&format.Attributes());
-            auto skiffSchemas = ParseSkiffSchemas(config->SkiffSchemaRegistry, config->TableSkiffSchemas);
+            auto skiffSchemas = ParseSkiffSchemas(
+                config->SkiffSchemaRegistry,
+                config->AvroSchemaRegistry,
+                config->TableSkiffSchemas);
             for (int tableIndex = 0; tableIndex < parserCount; ++tableIndex) {
                 parsers.emplace_back(CreateParserForSkiff(valueConsumers[tableIndex], skiffSchemas, config, tableIndex));
             }

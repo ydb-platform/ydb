@@ -1,16 +1,25 @@
 #include "yql_kikimr_provider_impl.h"
 
-#include <yql/essentials/providers/common/proto/gateways_config.pb.h>
+#include <yql/essentials/core/yql_opt_utils.h>
+
+#include <array>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
+#include <ydb/core/kqp/provider/yql_kikimr_expr_nodes.h>
+#include <ydb/core/kqp/provider/yql_kikimr_settings.h>
+#include <ydb/core/kqp/tracing/kqp_compile_trace.h>
+#include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
-
-#include <yql/essentials/parser/pg_wrapper/interface/type_desc.h>
-#include <yql/essentials/providers/result/provider/yql_result_provider.h>
-#include <yql/essentials/providers/common/schema/expr/yql_expr_schema.h>
 #include <ydb/public/lib/scheme_types/scheme_type_id.h>
 
-#include <ydb/core/protos/pqconfig.pb.h>
+#include <yql/essentials/parser/pg_wrapper/interface/type_desc.h>
+#include <yql/essentials/providers/common/proto/gateways_config.pb.h>
+#include <yql/essentials/providers/common/provider/yql_provider.h>
+#include <yql/essentials/providers/common/schema/expr/yql_expr_schema.h>
+#include <yql/essentials/providers/common/transform/yql_visit.h>
+#include <yql/essentials/providers/result/provider/yql_result_provider.h>
+#include <yql/essentials/utils/parse_double.h>
 
 namespace NYql {
 
@@ -40,6 +49,7 @@ struct TKikimrData {
         DataSourceNames.insert(TKiReadTable::CallableName());
         DataSourceNames.insert(TKiReadTableScheme::CallableName());
         DataSourceNames.insert(TKiReadTableList::CallableName());
+        DataSourceNames.insert(TKiChecksumTable::CallableName());
 
         DataSinkNames.insert(TKiAlterDatabase::CallableName());
 
@@ -67,6 +77,7 @@ struct TKikimrData {
         DataSinkNames.insert(TKiCreateObject::CallableName());
         DataSinkNames.insert(TKiAlterObject::CallableName());
         DataSinkNames.insert(TKiDropObject::CallableName());
+        DataSinkNames.insert(TKiKillSession::CallableName());
         DataSinkNames.insert(TKiCreateGroup::CallableName());
         DataSinkNames.insert(TKiAlterGroup::CallableName());
         DataSinkNames.insert(TKiRenameGroup::CallableName());
@@ -98,6 +109,7 @@ struct TKikimrData {
         SupportedEffects.insert(TKiWriteTable::CallableName());
         SupportedEffects.insert(TKiUpdateTable::CallableName());
         SupportedEffects.insert(TKiDeleteTable::CallableName());
+        SupportedEffects.insert(TKiTruncateTable::CallableName());
 
         ModifyOps =
             TYdbOperation::Upsert |
@@ -153,35 +165,81 @@ struct TKikimrData {
             TYdbOperation::TruncateTable;
 
         SystemColumns = {
-            {"_yql_partition_id", NKikimr::NUdf::EDataSlot::Uint64}
+            {NKikimr::YqlPartitionColumnName, NKikimr::NUdf::EDataSlot::Uint64}
         };
     }
 };
 
-} // namespace
+} // anonymous namespace
 
-const TKikimrTableDescription* TKikimrTablesData::EnsureTableExists(const TString& cluster,
-    const TString& table, TPositionHandle pos, TExprContext& ctx) const
+TKikimrQueryContext::TKikimrQueryContext(const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
+    TIntrusivePtr<ITimeProvider> timeProvider, TIntrusivePtr<IRandomProvider> randomProvider)
+    : QueryData(std::make_shared<NKikimr::NKqp::TQueryData>(functionRegistry, timeProvider, randomProvider))
+{}
+
+TKikimrQueryContext::~TKikimrQueryContext() = default;
+
+void TKikimrQueryContext::Reset() {
+    PrepareOnly = false;
+    SuppressDdlChecks = false;
+    StatsMode = EKikimrStatsMode::None;
+    Type = EKikimrQueryType::Unspecified;
+    IsolateEffects = false;
+    Deadlines = {};
+    Limits = {};
+
+    PreparingQuery.reset();
+    PreparedQuery.reset();
+    QueryData->Clear();
+
+    Results.clear();
+    InProgress.clear();
+    ExecutionOrder.clear();
+
+    RlPath.Clear();
+    RpcCtx.reset();
+    TranslationSettings = NSQLTranslation::TTranslationSettings();
+    CompileTrace.Reset();
+}
+
+namespace {
+
+template <typename TTables>
+auto FindExistingTable(TTables& tables, const NKikimr::NKqp::TKqpTempTablesState::TConstPtr& tempTablesState,
+    const TString& cluster, const TString& table, TPositionHandle pos, TExprContext& ctx)
 {
     auto tablePath = table;
-    if (TempTablesState) {
-        auto tempTableInfoIt = TempTablesState->FindInfo(table, true);
+    if (tempTablesState) {
+        auto tempTableInfoIt = tempTablesState->FindInfo(table, true);
 
-        if (tempTableInfoIt != TempTablesState->TempTables.end()) {
+        if (tempTableInfoIt != tempTablesState->TempTables.end()) {
             tablePath = tempTableInfoIt->first;
         }
     }
 
-    auto desc = Tables.FindPtr(std::make_pair(cluster, tablePath));
-    if (desc && (desc->GetTableType() != ETableType::Table || desc->DoesExist())) {
-        return desc;
+    auto* desc = tables.FindPtr(std::make_pair(cluster, tablePath));
+    if (!desc || (desc->GetTableType() == ETableType::Table && !desc->DoesExist())) {
+        ctx.AddError(YqlIssue(ctx.GetPosition(pos), TIssuesIds::KIKIMR_SCHEME_ERROR, TStringBuilder()
+            << "Cannot find table '" << NCommon::FullTableName(cluster, tablePath)
+            << "' because it does not exist or you do not have access permissions."
+            << " Please check correctness of table path and user permissions."));
+        desc = nullptr;
     }
+    return desc;
+}
 
-    ctx.AddError(YqlIssue(ctx.GetPosition(pos), TIssuesIds::KIKIMR_SCHEME_ERROR, TStringBuilder()
-        << "Cannot find table '" << NCommon::FullTableName(cluster, tablePath)
-        << "' because it does not exist or you do not have access permissions."
-        << " Please check correctness of table path and user permissions."));
-    return nullptr;
+} // namespace
+
+TKikimrTableDescription* TKikimrTablesData::EnsureTableExists(const TString& cluster, const TString& table,
+    TPositionHandle pos, TExprContext& ctx)
+{
+    return FindExistingTable(Tables, TempTablesState, cluster, table, pos, ctx);
+}
+
+const TKikimrTableDescription* TKikimrTablesData::EnsureTableExists(const TString& cluster, const TString& table,
+    TPositionHandle pos, TExprContext& ctx) const
+{
+    return FindExistingTable(Tables, TempTablesState, cluster, table, pos, ctx);
 }
 
 TKikimrTableDescription& TKikimrTablesData::GetOrAddTable(const TString& cluster, const TString& database,
@@ -213,8 +271,6 @@ TKikimrTableDescription& TKikimrTablesData::GetOrAddTable(const TString& cluster
     return Tables[std::make_pair(cluster, tablePath)];
 }
 
-
-
 TKikimrTableDescription& TKikimrTablesData::GetTable(const TString& cluster, const TString& table) {
     auto tablePath = table;
     if (TempTablesState) {
@@ -235,11 +291,18 @@ bool TKikimrTablesData::IsTableImmutable(const TStringBuf& cluster, const TStrin
     auto mainTableImpl = GetMainTableIfTableIsImplTableOfIndex(cluster, path);
     if (mainTableImpl) {
         for (const auto& index: mainTableImpl->Metadata->Indexes) {
-            if (index.Type == TIndexDescription::EType::GlobalSyncVectorKMeansTree) {
+            if (TIndexDescription::IsVectorIndex(index.Type)) {
                 const auto levelTablePath = TStringBuilder() << mainTableImpl->Metadata->Name << "/" << index.Name << "/" << NKikimr::NTableIndex::NKMeans::LevelTable;
+                if (path == levelTablePath) {
+                    return true;
+                }
+                if (index.Type == TIndexDescription::EType::GlobalSyncHnsw) {
+                    // HNSW postings and prefix groups are maintained by DML.
+                    continue;
+                }
                 const auto postingTablePath = TStringBuilder() << mainTableImpl->Metadata->Name << "/" << index.Name << "/" << NKikimr::NTableIndex::NKMeans::PostingTable;
                 const auto prefixTablePath = TStringBuilder() << mainTableImpl->Metadata->Name << "/" << index.Name << "/" << NKikimr::NTableIndex::NKMeans::PrefixTable;
-                if (path == levelTablePath || path == postingTablePath || path == prefixTablePath) {
+                if (path == postingTablePath || path == prefixTablePath) {
                     return true;
                 }
             }
@@ -267,6 +330,13 @@ const TKikimrTableDescription& TKikimrTablesData::ExistingTable(const TStringBuf
     return *desc;
 }
 
+void TKikimrTablesData::AddIndexImplTableToMainTableMapping(const TString& mainTable, const TString& indexTable) {
+    auto [it, success] = IndexTableToMainTable.emplace(indexTable, mainTable);
+    if (!success) {
+        YQL_ENSURE(it->second == mainTable);
+    }
+}
+
 std::optional<TString> TKikimrTablesData::GetTempTablePath(const TStringBuf& table) const {
     if (!TempTablesState) {
         return std::nullopt;
@@ -282,6 +352,7 @@ std::optional<TString> TKikimrTablesData::GetTempTablePath(const TStringBuf& tab
 
 bool TKikimrTableDescription::Load(TExprContext& ctx, bool withSystemColumns) {
     ColumnTypes.clear();
+    DefaultExpressionLambdas.clear();
 
     TVector<const TItemExprType*> items;
     for (auto pair : Metadata->Columns) {
@@ -642,7 +713,6 @@ TVector<NKqpProto::TKqpTableOp> TableOperationsToProto(const TKiOperationList& o
     return protoOps;
 }
 
-
 void FillLiteralProto(const NNodes::TCoPgConst& pgLiteral, Ydb::TypedValue& proto) {
     auto type = pgLiteral.Ref().GetTypeAnn();
     auto actualPgType = type->Cast<TPgExprType>();
@@ -666,10 +736,35 @@ bool IsPgNullExprNode(const NNodes::TExprBase& maybeLiteral) {
         maybeLiteral.Ptr()->Child(0)->IsCallable() && maybeLiteral.Ptr()->Child(0)->Content() == "Null";
 }
 
+bool IsYqlNullExprNode(const NNodes::TExprBase& literal) {
+    return literal.Maybe<TCoNull>().IsValid() || literal.Maybe<TCoNothing>().IsValid();
+}
+
+bool IsLiteralDefaultValue(NNodes::TExprBase maybeLiteral) {
+    while (auto maybeJust = maybeLiteral.Maybe<TCoJust>()) {
+        maybeLiteral = maybeJust.Cast().Input();
+    }
+    return maybeLiteral.Maybe<TCoDataCtor>().IsValid()
+        || maybeLiteral.Maybe<TCoPgConst>().IsValid()
+        || IsPgNullExprNode(maybeLiteral);
+}
+
 std::optional<TString> FillLiteralProto(NNodes::TExprBase maybeLiteral, const TTypeAnnotationNode* valueType, Ydb::TypedValue& proto)
 {
     if (auto maybeJust = maybeLiteral.Maybe<TCoJust>()) {
         maybeLiteral = maybeJust.Cast().Input();
+    }
+
+    if (maybeLiteral.Maybe<TCoNothing>()) {
+        YQL_ENSURE(valueType);
+
+        TString error;
+        if (!SetColumnType(&RemoveOptionality(*valueType), false, *proto.mutable_type(), error)) {
+            return error;
+        }
+
+        proto.mutable_value()->set_null_flag_value(NProtoBuf::NULL_VALUE);
+        return std::nullopt;
     }
 
     if (auto literal = maybeLiteral.Maybe<TCoDataCtor>()) {
@@ -768,10 +863,10 @@ void FillLiteralProto(const NNodes::TCoDataCtor& literal, Ydb::TypedValue& proto
             protoValue.set_text_value(ToString(value));
             break;
         case EDataSlot::Double:
-            protoValue.set_double_value(FromString<double>(value));
+            protoValue.set_double_value(DoubleFromString(value));
             break;
         case EDataSlot::Float:
-            protoValue.set_float_value(FromString<float>(value));
+            protoValue.set_float_value(FloatFromString(value));
             break;
         case EDataSlot::Yson:
             protoValue.set_bytes_value(ToString(value));
@@ -892,12 +987,112 @@ const TYdbOperations& KikimrReadOps() {
     return Singleton<TKikimrData>()->ReadOps;
 }
 
+TKikimrSessionContext::TKikimrSessionContext(const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
+    TIntrusivePtr<TKikimrConfiguration> config,
+    TIntrusivePtr<ITimeProvider> timeProvider,
+    TIntrusivePtr<IRandomProvider> randomProvider,
+    const TIntrusiveConstPtr<NACLib::TUserToken>& userToken,
+    TIntrusivePtr<TKikimrTransactionContextBase> txCtx,
+    const TIntrusivePtr<NKikimr::NKqp::TUserRequestContext>& userRequestContext)
+    : Configuration(config)
+    , TablesData(MakeIntrusive<TKikimrTablesData>())
+    , QueryCtx(MakeIntrusive<TKikimrQueryContext>(functionRegistry, timeProvider, randomProvider))
+    , TxCtx(txCtx)
+    , UserToken(userToken)
+    , UserRequestContext(userRequestContext)
+{}
+
+TIntrusivePtr<TKikimrConfiguration> TKikimrSessionContext::ConfigPtr() {
+    return Configuration;
+}
+
+TIntrusiveConstPtr<TKikimrConfiguration> TKikimrSessionContext::ConfigConstPtr() {
+    return Configuration;
+}
+
+void TKikimrSessionContext::SetInternalTypeAnnTransformer(THolder<TVisitorTransformerBase>&& transformer) {
+    InternalTypeAnnTransformer = std::move(transformer);
+}
+
+void TKikimrSessionContext::Reset(bool keepConfigChanges) {
+    TablesData->Reset();
+    QueryCtx->Reset();
+    ClearTx();
+
+    if (!keepConfigChanges) {
+        Configuration->Restore();
+    }
+}
+
 const TMap<TString, NKikimr::NUdf::EDataSlot>& KikimrSystemColumns() {
     return Singleton<TKikimrData>()->SystemColumns;
 }
 
 bool IsKikimrSystemColumn(const TStringBuf columnName) {
     return KikimrSystemColumns().FindPtr(columnName);
+}
+
+namespace {
+
+struct TShowCreateSettingMapping {
+    TStringBuf SettingName;
+    TStringBuf PathType;
+};
+
+constexpr auto ShowCreateSettingsMap = std::to_array<TShowCreateSettingMapping>({
+    {"showCreateTable", "Table"},
+    {"showCreateView", "View"},
+    {"showCreateExternalDataSource", "ExternalDataSource"},
+    {"showCreateExternalTable", "ExternalTable"},
+    {"showCreateStreamingQuery", "StreamingQuery"},
+});
+
+} // anonymous namespace
+
+bool IsShowCreateSettingName(TStringBuf name) {
+    for (const auto& entry : ShowCreateSettingsMap) {
+        if (name == entry.SettingName) {
+            return true;
+        }
+    }
+    return false;
+}
+
+TStringBuf ShowCreateSettingToPathType(TStringBuf name) {
+    for (const auto& entry : ShowCreateSettingsMap) {
+        if (name == entry.SettingName) {
+            return entry.PathType;
+        }
+    }
+    return {};
+}
+
+TStringBuf GetShowCreateSetting(const TExprNode& settings) {
+    for (const auto& entry : ShowCreateSettingsMap) {
+        if (HasSetting(settings, entry.SettingName)) {
+            return entry.SettingName;
+        }
+    }
+    return {};
+}
+
+TExprNode::TPtr TryRewriteShowCreateAtIntent(const TExprNode& read, const TKikimrKey& key, bool sysViewRewritten,
+    const TKikimrSessionContext& sessionCtx, TExprContext& ctx) {
+    if (sysViewRewritten || read.ChildrenSize() <= TKiReadTable::idx_Settings ||
+        !HasSetting(*read.Child(TKiReadTable::idx_Settings), "showCreateStreamingQuery")) {
+        return {};
+    }
+
+    // Streaming queries have no table schema to load before the regular SHOW CREATE rewrite.
+    const auto pos = read.Pos();
+    const auto viewPath = NKikimr::CanonizePath(NKikimr::JoinPath({sessionCtx.GetDatabase(), ".sys/show_create"}));
+    auto path = ctx.NewCallable(pos, "String", {ctx.NewAtom(pos, viewPath)});
+    auto table = ctx.NewList(pos, {ctx.NewAtom(pos, "table"), path});
+    auto args = read.ChildrenList();
+    args.reserve(args.size() + 1);
+    args[TKiReadBase::idx_TableKey] = ctx.NewCallable(pos, "Key", {table});
+    args.push_back(ctx.NewList(pos, {ctx.NewAtom(pos, "sysViewRewritten"), ctx.NewAtom(pos, key.GetTablePath())}));
+    return ctx.ChangeChildren(read, std::move(args));
 }
 
 bool ValidateTableHasIndex(TKikimrTableMetadataPtr metadata, TExprContext& ctx, const TPositionHandle& pos) {
@@ -987,7 +1182,12 @@ void Deserialize(const NYql::NProto::TTranslationSettings& serializedSettings, T
         }
 
         DeserializeSetting(PathPrefix);
-        DeserializeSetting(SyntaxVersion);
+        if (serializedSettings.HasSyntaxVersion()) {
+            // Syntax v0 settings may be persisted in old view definitions.
+            settings.SyntaxVersion = serializedSettings.GetSyntaxVersion() == 0
+                ? 1
+                : serializedSettings.GetSyntaxVersion();
+        }
         DeserializeSetting(AnsiLexer);
         DeserializeSetting(PgParser);
 
@@ -998,4 +1198,4 @@ void Deserialize(const NYql::NProto::TTranslationSettings& serializedSettings, T
     settings.Flags.insert(serializedSettings.GetPragmas().begin(), serializedSettings.GetPragmas().end());
 }
 
-}
+} // namespace NSQLTranslation

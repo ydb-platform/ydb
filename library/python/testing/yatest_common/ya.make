@@ -26,6 +26,7 @@ PEERDIR(
     library/python/cores
     library/python/filelock
     library/python/fs
+    library/python/port_manager
     library/python/testing/yatest_lib
 )
 
@@ -34,5 +35,13 @@ IF (NOT CATBOOST_OPENSOURCE)
         library/python/coredump_filter
     )
 ENDIF()
+
+PEERDIR_FROM_POLICY(
+    ALLOW
+    contrib/deprecated/python/mypy/tests/arcadia
+    contrib/deprecated/python/mypy/tests/mypy
+    contrib/deprecated/python/mypy/tests/typeshed
+    "contrib/python/.*/(_?)test(s?)"
+)
 
 END()

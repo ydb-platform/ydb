@@ -214,24 +214,16 @@ namespace NKikimr {
         Neighbors.GenericParse(des);
     }
 
-
     // this function is called from TSyncerScheduler,
     // so all changes are made from one thread
-    void TSyncNeighbors::ApplyChanges(const TActorContext &ctx,
-                                      const NSyncer::TSyncerJobTask *task,
-                                      TDuration syncTimeInterval) {
-        LOG_INFO(ctx, BS_SYNCER, VDISKP(VDiskLogPrefix, "JOB_DONE: %s", task->ToString().data()));
-
-        TDuration timeout = task->IsFullRecoveryTask() ? TDuration::Seconds(0) : syncTimeInterval;
-        TInstant schTime = TAppData::TimeProvider->Now() + timeout;
-
-        NSyncer::TPeerSyncState &ref = Neighbors[task->VDiskId].Get().PeerSyncState;
-        ref = task->GetCurrent();
+    void TSyncNeighbors::ApplyChanges(
+            const TVDiskID& vDiskId,
+            const NSyncer::TPeerSyncState& peerSyncState,
+            TDuration syncTimeInterval) {
+        TInstant schTime = TAppData::TimeProvider->Now() + syncTimeInterval;
+        NSyncer::TPeerSyncState &ref = Neighbors[vDiskId].Get().PeerSyncState;
+        ref = peerSyncState;
         ref.SchTime = schTime;
-    }
-
-    void TSyncNeighbors::RecoverLocally(const TVDiskIdShort &vdisk, const TSyncState &syncState) {
-        Neighbors[vdisk].Get().PeerSyncState.SyncState = syncState;
     }
 
     ////////////////////////////////////////////////////////////////////////////
@@ -470,9 +462,12 @@ namespace NKikimr {
         }
     }
 
-    // we call this func during local recovery to apply last changes from recovery log
-    void TSyncerData::PutFromRecoveryLog(const TVDiskIdShort &vdisk, const TSyncState &syncState) {
-        Neighbors->RecoverLocally(vdisk, syncState);
+    void TSyncerData::PutFromRecoveryLog(const TVDiskIdShort& vdisk, const TSyncState& syncState, bool afterEntryPoint) {
+        auto& current = (*Neighbors)[vdisk].Get().PeerSyncState.SyncState;
+        // An unrelated entry point can lag an in-flight incremental write. Older FullSync pages can carry its previous cursor.
+        if (afterEntryPoint || (syncState.Guid == current.Guid && syncState.SyncedLsn > current.SyncedLsn)) {
+            current = syncState;
+        }
     }
 
 } // NKikimr

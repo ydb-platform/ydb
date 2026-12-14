@@ -13,6 +13,7 @@ ENDIF()
 
 IF (OS_LINUX)
     ALLOCATOR(TCMALLOC_256K)
+    LINKER_SCRIPT(strip_debug.ld)
 ENDIF()
 
 IF (OS_DARWIN)
@@ -39,10 +40,14 @@ ENDIF()
 PEERDIR(
     ydb/apps/version
     ydb/apps/ydbd/export
+    ydb/core/driver_lib/federated_query/grpc
     ydb/core/driver_lib/run
     ydb/core/protos
     ydb/core/security
+    ydb/core/sys_view
+    ydb/core/transfer
     ydb/core/tx/schemeshard
+    ydb/core/tx/schemeshard/sql_backup/impl
     ydb/core/ymq/actor
     ydb/core/ymq/base
     ydb/library/breakpad
@@ -50,9 +55,12 @@ PEERDIR(
     ydb/library/keys
     ydb/library/pdisk_io
     ydb/library/security
+    ydb/library/superlemmer_stub
     ydb/library/yql/udfs/common/clickhouse/client
+    ydb/library/yql/udfs/common/hybrid_search
     ydb/library/yql/udfs/common/knn
     ydb/library/yql/udfs/common/roaring
+    ydb/library/yql/udfs/digest
     ydb/library/yql/udfs/statistics_internal
     yql/essentials/parser/pg_wrapper
     yql/essentials/sql/pg
@@ -62,7 +70,6 @@ PEERDIR(
     yql/essentials/udfs/common/histogram
     yql/essentials/udfs/common/hyperloglog
     yql/essentials/udfs/common/ip_base
-    yql/essentials/udfs/common/json
     yql/essentials/udfs/common/json2
     yql/essentials/udfs/common/math
     yql/essentials/udfs/common/pire
@@ -70,6 +77,7 @@ PEERDIR(
     yql/essentials/udfs/common/set
     yql/essentials/udfs/common/stat
     yql/essentials/udfs/common/string
+    ydb/core/formats/arrow/program/olap_kernels
     yql/essentials/udfs/common/top
     yql/essentials/udfs/common/topfreq
     yql/essentials/udfs/common/unicode_base

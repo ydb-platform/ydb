@@ -1,9 +1,12 @@
 #include "yql_facade_run.h"
 
+#include <yql/essentials/core/project_settings/convert/convert.h>
+
 #include <yql/essentials/providers/common/gateways_utils/gateways_utils.h>
 #include <yql/essentials/providers/pg/provider/yql_pg_provider.h>
 #include <yql/essentials/providers/common/provider/yql_provider_names.h>
 #include <yql/essentials/providers/common/proto/gateways_config.pb.h>
+#include <yql/essentials/providers/common/proto/static_gateways_config.pb.h>
 #include <yql/essentials/providers/common/udf_resolve/yql_outproc_udf_resolver.h>
 #include <yql/essentials/providers/common/udf_resolve/yql_simple_udf_resolver.h>
 #include <yql/essentials/providers/common/udf_resolve/yql_udf_resolver_with_index.h>
@@ -17,7 +20,7 @@
 #include <yql/essentials/core/pg_ext/yql_pg_ext.h>
 #include <yql/essentials/core/services/mounts/yql_mounts.h>
 #include <yql/essentials/core/services/yql_out_transformers.h>
-#include <yql/essentials/core/file_storage/file_storage.h>
+#include <yql/essentials/core/file_storage/impl/file_storage.h>
 #include <yql/essentials/core/file_storage/proto/file_storage.pb.h>
 #include <yql/essentials/core/peephole_opt/yql_opt_peephole_physical.h>
 #include <yql/essentials/core/facade/yql_facade.h>
@@ -41,10 +44,10 @@
 #include <yql/essentials/protos/yql_mount.pb.h>
 #include <yql/essentials/protos/pg_ext.pb.h>
 #include <yql/essentials/sql/settings/translation_settings.h>
-#include <yql/essentials/sql/v1/complete/check/check_complete.h>
+#include <yql/essentials/sql/v1/ide/completion/check/check_complete.h>
 #include <yql/essentials/sql/v1/format/sql_format.h>
 #include <yql/essentials/sql/v1/format/check/check_format.h>
-#include <yql/essentials/sql/v1/sql.h>
+#include <yql/essentials/sql/v1/translation/sql.h>
 #include <yql/essentials/sql/sql.h>
 #include <yql/essentials/sql/v1/lexer/check/check_lexers.h>
 #include <yql/essentials/sql/v1/lexer/antlr4/lexer.h>
@@ -130,8 +133,7 @@ private:
 
 class TPeepHolePipelineConfigurator: public NYql::IPipelineConfigurator {
 public:
-    TPeepHolePipelineConfigurator() {
-    }
+    TPeepHolePipelineConfigurator() = default;
 
     void AfterCreate(NYql::TTransformationPipeline* pipeline) const final {
         Y_UNUSED(pipeline);
@@ -151,11 +153,9 @@ public:
 
 namespace NYql {
 
-TFacadeRunOptions::TFacadeRunOptions() {
-}
+TFacadeRunOptions::TFacadeRunOptions() = default;
 
-TFacadeRunOptions::~TFacadeRunOptions() {
-}
+TFacadeRunOptions::~TFacadeRunOptions() = default;
 
 void TFacadeRunOptions::InitLogger() {
     if (Verbosity != LOG_DEF_PRIORITY || ShowLog) {
@@ -190,8 +190,8 @@ void TFacadeRunOptions::ParseProtoConfig(const TString& cfgFile, google::protobu
     }
 }
 
-void TFacadeRunOptions::Parse(int argc, const char* argv[]) {
-    User = GetUsername();
+void TFacadeRunOptions::Parse(int argc, const char** argv) {
+    User = GetEnv("YQL_DETERMINISTIC_MODE") ? "test-user" : GetUsername();
 
     if (EnableCredentials) {
         Token = GetEnv("YQL_TOKEN");
@@ -203,6 +203,10 @@ void TFacadeRunOptions::Parse(int argc, const char* argv[]) {
             }
         }
     }
+
+    THashSet<TString> sqlFlags;
+    TString qstorageDir = ".";
+    bool qstorageCrashAware = false;
 
     NLastGetopt::TOpts opts = NLastGetopt::TOpts::Default();
 
@@ -249,6 +253,9 @@ void TFacadeRunOptions::Parse(int argc, const char* argv[]) {
     opts.AddLongOption("params-file", "Query parameters values in YSON format").Optional().RequiredArgument("FILE").Handler1T<TString>([this](const TString& file) {
         Params = TFileInput(file).ReadAll();
     });
+    opts.AddLongOption("project-settings-json", "Project settings in JSON format").Optional().RequiredArgument("FILE").Handler1T<TString>([this](const TString& file) {
+        ProjectSettings = ProjectSettingsFromJson(TFileInput(file).ReadAll());
+    });
     opts.AddLongOption("yson-attrs", "Provide operation yson attribues").Optional().RequiredArgument("VALUE").StoreResult(&YsonAttrs);
     opts.AddLongOption('G', "gateways", TStringBuilder() << "Used gateways, available: " << JoinSeq(",", SupportedGateways_)).DefaultValue(JoinSeq(",", GatewayTypes)).Handler1T<TString>([this](const TString& gateways) {
         GatewayTypes.clear();
@@ -262,6 +269,9 @@ void TFacadeRunOptions::Parse(int argc, const char* argv[]) {
     opts.AddLongOption("gateways-cfg", "Gateways configuration file").Optional().RequiredArgument("FILE").Handler1T<TString>([this](const TString& file) {
         GatewaysConfig = TFacadeRunOptions::ParseProtoConfig<TGatewaysConfig>(file);
     });
+    opts.AddLongOption("static-gateways-cfg", "Static gateways configuration file").Optional().RequiredArgument("FILE").Handler1T<TString>([this](const TString& file) {
+        StaticGatewaysConfig = TFacadeRunOptions::ParseProtoConfig<TStaticGatewaysConfig>(file);
+    });
     opts.AddLongOption("fs-cfg", "Fs configuration file").Optional().RequiredArgument("FILE").Handler1T<TString>([this](const TString& file) {
         FsConfig = MakeHolder<TFileStorageConfig>();
         LoadFsConfigFromFile(file, *FsConfig);
@@ -270,10 +280,23 @@ void TFacadeRunOptions::Parse(int argc, const char* argv[]) {
     opts.AddLongOption("udfs-dir", "Load all shared libraries with UDFs found in given directory").RequiredArgument("DIR").Handler1T<TString>([this](const TString& dir) {
         NKikimr::NMiniKQL::FindUdfsInDir(dir, &UdfsPaths);
     });
-    opts.AddLongOption("udf-resolver", "Path to udf-resolver").Optional().RequiredArgument("PATH").StoreResult(&UdfResolverPath);
-    opts.AddLongOption("udf-resolver-log", "Path to udf resolver log").Optional().RequiredArgument("PATH").StoreResult(&UdfResolverLog);
-    opts.AddLongOption("udf-resolver-filter-syscalls", "Filter syscalls in udf resolver").Optional().NoArgument().SetFlag(&UdfResolverFilterSyscalls);
-    opts.AddLongOption("scan-udfs", "Scan specified udfs with external udf-resolver to use static function registry").NoArgument().SetFlag(&ScanUdfs);
+    opts.AddLongOption("udf-resolver", "Path to udf_resolver").Optional().RequiredArgument("PATH").StoreResult(&UdfResolverOptions.ResolverPath);
+    opts.AddLongOption("udf-resolver-log", "Path to udf_resolver log").Optional().RequiredArgument("PATH").StoreResult(&UdfResolverLog);
+    opts.AddLongOption("udf-resolver-filter-syscalls", "Filter syscalls in udf_resolver").Optional().NoArgument().SetFlag(&UdfResolverOptions.FilterSysCalls);
+    opts.AddLongOption("udf-resolver-porto-proxy-path", "Path to udf_resolver porto proxy script").Optional().RequiredArgument("PATH").Handler1T<TString>([this](const TString& path) {
+        if (!UdfResolverOptions.PortoConfig) {
+            UdfResolverOptions.PortoConfig.ConstructInPlace();
+        }
+        UdfResolverOptions.PortoConfig->ProxyBinaryPath = path;
+    });
+    opts.AddLongOption("udf-resolver-porto-layer", "Porto layer for udf_resolver sandbox; multiple layers are ordered from top to bottom").Optional().RequiredArgument("LAYER").Handler1T<TString>([this](const TString& layer) {
+        if (!UdfResolverOptions.PortoConfig) {
+            UdfResolverOptions.PortoConfig.ConstructInPlace();
+        }
+        UdfResolverOptions.PortoConfig->Layers.push_back(layer);
+    });
+    opts.AddLongOption("scan-udfs", "Scan specified udfs with external udf_resolver to use static function registry").NoArgument().SetFlag(&ScanUdfs);
+    opts.AddLongOption("udf-bridge", "Path to udf_bridge").Optional().RequiredArgument("PATH").StoreResult(&UdfBridgePath);
 
     opts.AddLongOption("parse-only", "Parse program and exit").NoArgument().StoreValue(&Mode, ERunMode::Parse);
     opts.AddLongOption("compile-only", "Compile program and exit").NoArgument().StoreValue(&Mode, ERunMode::Compile);
@@ -357,11 +380,15 @@ void TFacadeRunOptions::Parse(int argc, const char* argv[]) {
         }
     });
     opts.AddLongOption("full-stat", "Output full execution statistics").Optional().NoArgument().SetFlag(&FullStatistics);
+    opts.AddLongOption("flexible-stats-file", "Write flexible statistics as YSON")
+        .RequiredArgument("FILE")
+        .StoreResult(&FlexibleStatsFile);
     opts.AddLongOption("diagnostics", "Output diagnostics").Optional().NoArgument().SetFlag(&PrintDiagnostics);
 
-    opts.AddLongOption("sql-flags", "SQL translator pragma flags").SplitHandler(&SqlFlags, ',');
+    opts.AddLongOption("sql-flags", "SQL translator pragma flags").SplitHandler(&sqlFlags, ',');
     opts.AddLongOption("syntax-version", "SQL syntax version").StoreResult(&SyntaxVersion).DefaultValue(1);
     opts.AddLongOption("ansi-lexer", "Use ansi lexer").NoArgument().SetFlag(&AnsiLexer);
+    opts.AddLongOption("auto-use-yql-libs", "Implicitly mark yql_libs/* files as libraries").NoArgument().SetFlag(&AutoUseYqlLibs);
     opts.AddLongOption("assume-ydb-on-slash", "Assume YDB provider if cluster name starts with '/'").NoArgument().SetFlag(&AssumeYdbOnClusterWithSlash);
 
     opts.AddLongOption("with-final-issues", "Include some final messages (like statistic) in issues").NoArgument().SetFlag(&WithFinalIssues);
@@ -396,9 +423,10 @@ void TFacadeRunOptions::Parse(int argc, const char* argv[]) {
             });
     }
     if (EnableQPlayer) {
-        opts.AddLongOption("qstorage-dir", "Directory for QStorage").RequiredArgument("DIR").Handler1T<TString>([this](const TString& dir) {
-            QPlayerStorage_ = MakeFileQStorage(dir);
-        });
+        opts.AddLongOption("qstorage-dir", "Directory for QStorage").RequiredArgument("DIR").StoreResult(&qstorageDir);
+        opts.AddLongOption("qstorage-crash-aware", "Flush captured QStorage records and index after each write, before commit")
+            .NoArgument()
+            .SetFlag(&qstorageCrashAware);
         opts.AddLongOption("op-id", "QStorage operation id").StoreResult(&OperationId).DefaultValue("dummy_op");
         opts.AddLongOption("capture", "Write query metadata to QStorage").NoArgument().Handler0([this]() {
             if (EQPlayerMode::None != QPlayerMode) {
@@ -422,7 +450,7 @@ void TFacadeRunOptions::Parse(int argc, const char* argv[]) {
             QPlayerCaptureMode = EQPlayerCaptureMode::MetaOnly;
         });
         opts.AddLongOption("gateways-patch", "QPlayer patch for gateways conf").Optional().RequiredArgument("FILE").Handler1T<TString>([this](const TString& file) {
-            GatewaysPatch = TFileInput(file).ReadAll();
+            GatewaysPatch = TFacadeRunOptions::ParseProtoConfig<TGatewaysConfig>(file);
         });
     }
 
@@ -434,6 +462,8 @@ void TFacadeRunOptions::Parse(int argc, const char* argv[]) {
         opts.AddLongOption("test-syntax-ambiguity", "Check syntax ambiguities").NoArgument().SetFlag(&TestSyntaxAmbiguities);
         opts.AddLongOption("validate-result-format", "Check that result-format can parse Result").NoArgument().SetFlag(&ValidateResultFormat);
         opts.AddLongOption("test-partial-typecheck", "Check partial AST typecheck").NoArgument().SetFlag(&TestPartialTypecheck);
+        opts.AddLongOption("fuzz-untyped-lambda", "Enable fuzzing by substituting untyped lambdas for callable children").NoArgument().SetFlag(&FuzzUntypedLambda);
+        opts.AddLongOption("fuzz-universal", "Enable fuzzing by substituting universal for callable children").NoArgument().SetFlag(&FuzzUniversal);
     }
 
     opts.AddLongOption("langver", "Set current language version").Optional().RequiredArgument("VER").Handler1T<TString>([this](const TString& str) {
@@ -458,10 +488,15 @@ void TFacadeRunOptions::Parse(int argc, const char* argv[]) {
 
     auto res = NLastGetopt::TOptsParseResult(&opts, argc, argv);
 
+    if (qstorageCrashAware && QPlayerMode != EQPlayerMode::Capture) {
+        throw yexception() << "qstorage-crash-aware requires capture or capture-full";
+    }
     if (QPlayerMode != EQPlayerMode::None) {
-        if (!QPlayerStorage_) {
-            QPlayerStorage_ = MakeFileQStorage(".");
-        }
+        const TFileQStorageSettings settings{
+            .BufferUntilCommit = !qstorageCrashAware,
+            .AlwaysFlushIndex = qstorageCrashAware,
+        };
+        QPlayerStorage_ = MakeFileQStorage(qstorageDir, settings);
         if (EQPlayerMode::Replay == QPlayerMode) {
             try {
                 auto reader = QPlayerStorage_->MakeReader(OperationId, {});
@@ -482,7 +517,7 @@ void TFacadeRunOptions::Parse(int argc, const char* argv[]) {
             QPlayerContext = TQContext(QPlayerStorage_->MakeWriter(OperationId, {}), QPlayerCaptureMode);
         }
     }
-    if (EQPlayerMode::Replay != QPlayerMode && !ProgramText) {
+    if (EQPlayerMode::Replay != QPlayerMode && ProgramFile.empty()) {
         throw yexception() << "Either program or replay option should be specified";
     }
     if (GatewaysPatch && EQPlayerMode::Replay != QPlayerMode) {
@@ -497,17 +532,32 @@ void TFacadeRunOptions::Parse(int argc, const char* argv[]) {
         throw yexception() << "Simultaneous usage of run and replay options requires replay data to contain full capture";
     }
 
-    if (!GatewaysConfig) {
+    if (QPlayerContext.CanRead()) {
+        GatewaysConfig = GatewaysConfigFromQContext(QPlayerContext);
+        if (GatewaysPatch) {
+            GatewaysConfig->MergeFrom(*GatewaysPatch);
+        }
+    } else if (!GatewaysConfig) {
         GatewaysConfig = ParseProtoFromResource<TGatewaysConfig>("gateways.conf");
     }
 
+    if (!StaticGatewaysConfig) {
+        StaticGatewaysConfig = MakeHolder<TStaticGatewaysConfig>();
+    }
+    SyncWithStaticGateways(*StaticGatewaysConfig, *GatewaysConfig);
+
     {
-        TGatewaySQLFlags flags;
-        if (GatewaysConfig) {
-            flags.ExtendWith(TGatewaySQLFlags::FromTesting(*GatewaysConfig));
+        TGatewaySQLFlags gatewaySqlFlags;
+        for (const auto& flag : sqlFlags) {
+            gatewaySqlFlags.Set(flag);
         }
-        flags.ExtendWith(SQLFlagsFromQContext(QPlayerContext));
-        flags.CollectAllTo(SqlFlags);
+        if (QPlayerContext.CanRead()) {
+            gatewaySqlFlags.ExtendWith(SQLFlagsFromQContext(QPlayerContext));
+        }
+        if (GatewaysConfig) {
+            gatewaySqlFlags.ExtendWith(TGatewaySQLFlags::FromTesting(*GatewaysConfig));
+        }
+        SqlFlags = std::move(gatewaySqlFlags).ToMap();
     }
 
     if (!FsConfig) {
@@ -534,14 +584,13 @@ TFacadeRunner::TFacadeRunner(TString name)
 {
 }
 
-TFacadeRunner::~TFacadeRunner() {
-}
+TFacadeRunner::~TFacadeRunner() = default;
 
 TIntrusivePtr<NKikimr::NMiniKQL::IFunctionRegistry> TFacadeRunner::GetFuncRegistry() {
     return FuncRegistry_;
 }
 
-int TFacadeRunner::Main(int argc, const char* argv[]) {
+int TFacadeRunner::Main(int argc, const char** argv) {
     NYql::NBacktrace::RegisterKikimrFatalActions();
     NYql::NBacktrace::EnableKikimrSymbolize();
     EnableKikimrBacktraceFormat();
@@ -554,7 +603,7 @@ int TFacadeRunner::Main(int argc, const char* argv[]) {
     }
 }
 
-int TFacadeRunner::DoMain(int argc, const char* argv[]) {
+int TFacadeRunner::DoMain(int argc, const char** argv) {
     Y_UNUSED(NUdf::GetStaticSymbols());
 
     RunOptions_.Parse(argc, argv);
@@ -583,19 +632,29 @@ int TFacadeRunner::DoMain(int argc, const char* argv[]) {
     }
 
     auto funcRegistry = NKikimr::NMiniKQL::CreateFunctionRegistry(&NYql::NBacktrace::KikimrBackTrace,
-                                                                  NKikimr::NMiniKQL::CreateBuiltinRegistry(), true, RunOptions_.UdfsPaths)
+                                                                  NKikimr::NMiniKQL::CreateBuiltinRegistry(), /*allowUdfPatch=*/true, RunOptions_.UdfsPaths)
                             ->Clone();
     NKikimr::NMiniKQL::FillStaticModules(*funcRegistry);
     FuncRegistry_ = funcRegistry;
 
-    NSQLTranslationV1::TLexers lexers;
-    lexers.Antlr4 = NSQLTranslationV1::MakeAntlr4LexerFactory();
-    lexers.Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiLexerFactory();
-    NSQLTranslationV1::TParsers parsers;
-    parsers.Antlr4 = NSQLTranslationV1::MakeAntlr4ParserFactory(
-        /*isAmbiguityError=*/RunOptions_.TestSyntaxAmbiguities);
-    parsers.Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiParserFactory(
-        /*isAmbiguityError=*/RunOptions_.TestSyntaxAmbiguities);
+    NSQLTranslation::TTranslationSettings settings;
+    NSQLTranslation::ParseTranslationSettings(RunOptions_.SqlFlags, settings);
+
+    NSQLTranslationV1::TLexers lexers = {
+        .Antlr4 = NSQLTranslationV1::MakeAntlr4LexerFactory(),
+        .Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiLexerFactory(),
+    };
+
+    NSQLTranslationV1::TParsers parsers = {
+        .Antlr4 = NSQLTranslationV1::MakeAntlr4ParserFactory(
+            /*isAmbiguityError=*/RunOptions_.TestSyntaxAmbiguities,
+            /*isAmbiguityDebugging=*/false,
+            /*maxParseTreeDepth=*/settings.MaxParseTreeDepth),
+        .Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiParserFactory(
+            /*isAmbiguityError=*/RunOptions_.TestSyntaxAmbiguities,
+            /*isAmbiguityDebugging=*/false,
+            /*maxParseTreeDepth=*/settings.MaxParseTreeDepth),
+    };
 
     NSQLTranslation::TTranslators translators(
         nullptr,
@@ -606,6 +665,7 @@ int TFacadeRunner::DoMain(int argc, const char* argv[]) {
     if (RunOptions_.PgSupport) {
         ctx.NextUniqueId = NPg::GetSqlLanguageParser()->GetContext().NextUniqueId;
     }
+
     IModuleResolver::TPtr moduleResolver;
     TModuleResolver::TModuleChecker moduleChecker;
     if (RunOptions_.TestLexers ||
@@ -640,6 +700,7 @@ int TFacadeRunner::DoMain(int argc, const char* argv[]) {
                 settings.ClusterMapping = clusters;
                 settings.SyntaxVersion = 1;
                 settings.AlwaysAllowExports = true;
+                settings.MaxParseTreeDepth = NSQLTranslation::SQL_MAX_PARSE_TREE_DEPTH;
 
                 auto ast = NSQLTranslationV1::SqlToYql(lexers, parsers, query, settings);
                 if (!ast.IsOk()) {
@@ -662,8 +723,8 @@ int TFacadeRunner::DoMain(int argc, const char* argv[]) {
                     return false;
                 }
 
-                constexpr bool isIdempotencyChecked = true;
-                if (TIssues issues; testFormat && !NSQLFormat::CheckedFormat(query, settings, issues, isIdempotencyChecked)) {
+                constexpr auto convergence = NSQLFormat::EConvergenceRequirement::Double;
+                if (TIssues issues; testFormat && !NSQLFormat::CheckedFormat(query, ast.Root, settings, issues, convergence)) {
                     auto issue = TIssue(TPosition(0, 0, fileName), "Format failed");
                     for (const auto& i : issues) {
                         issue.AddSubIssue(MakeIntrusive<TIssue>(i));
@@ -678,26 +739,29 @@ int TFacadeRunner::DoMain(int argc, const char* argv[]) {
         };
     }
 
+    TUserDataTable defaultMounts;
     if (RunOptions_.MountConfig) {
-        TModulesTable modules;
         FillUserDataTableFromFileSystem(*RunOptions_.MountConfig, RunOptions_.DataTable);
-
-        if (!CompileLibraries(translators, RunOptions_.DataTable, ctx, modules, RunOptions_.OptimizeLibs && RunOptions_.Mode >= ERunMode::Validate)) {
-            *RunOptions_.ErrStream << "Errors on compile libraries:" << Endl;
-            ctx.IssueManager.GetIssues().PrintTo(*RunOptions_.ErrStream);
-            return -1;
-        }
-
-        moduleResolver = std::make_shared<TModuleResolver>(translators, std::move(modules), ctx.NextUniqueId,
-                                                           ClusterMapping_, RunOptions_.SqlFlags, RunOptions_.Mode >= ERunMode::Validate, THolder<TExprContext>(), moduleChecker);
     } else {
-        if (!GetYqlDefaultModuleResolver(ctx, moduleResolver, ClusterMapping_,
-                                         RunOptions_.OptimizeLibs && RunOptions_.Mode >= ERunMode::Validate, moduleChecker)) {
-            *RunOptions_.ErrStream << "Errors loading default YQL libraries:" << Endl;
-            ctx.IssueManager.GetIssues().PrintTo(*RunOptions_.ErrStream);
-            return -1;
-        }
+        LoadYqlDefaultMounts(defaultMounts);
     }
+
+    TModulesTable modules;
+    const auto projectSettings = RunOptions_.QPlayerContext.CanRead()
+                                     ? ProjectSettingsFromQContext(RunOptions_.QPlayerContext)
+                                     : RunOptions_.ProjectSettings;
+    const auto& mounts = RunOptions_.MountConfig ? RunOptions_.DataTable : defaultMounts;
+    if (!CompileLibraries(translators, mounts, ctx, modules, RunOptions_.OptimizeLibs && RunOptions_.Mode >= ERunMode::Validate, projectSettings)) {
+        *RunOptions_.ErrStream << "Errors on compile libraries:" << Endl;
+        ctx.IssueManager.GetIssues().PrintTo(*RunOptions_.ErrStream);
+        return -1;
+    }
+    RunOptions_.DataTable.insert(defaultMounts.begin(), defaultMounts.end());
+
+    // Optimize libraries attached by the program independently of mounted libraries.
+    moduleResolver = std::make_shared<TModuleResolver>(translators, std::move(modules), ctx.NextUniqueId,
+                                                       ClusterMapping_, RunOptions_.SqlFlags, RunOptions_.Mode >= ERunMode::Validate, THolder<TExprContext>(), moduleChecker);
+    moduleResolver->SetProjectSettings(std::make_shared<const TProjectSettings>(projectSettings));
 
     TExprContext::TFreezeGuard freezeGuard(ctx);
 
@@ -715,17 +779,17 @@ int TFacadeRunner::DoMain(int argc, const char* argv[]) {
     IUdfResolver::TPtr udfResolver;
     TUdfIndex::TPtr udfIndex;
     if (FileStorage_ && RunOptions_.ScanUdfs) {
-        if (!RunOptions_.UdfResolverPath && EQPlayerMode::Replay != RunOptions_.QPlayerMode) {
+        if (!RunOptions_.UdfResolverOptions.ResolverPath && EQPlayerMode::Replay != RunOptions_.QPlayerMode) {
             Cerr << "udf-resolver path must be specified when use 'scan-udfs'";
             return -1;
         }
-        udfResolver = NCommon::CreateOutProcUdfResolver(FuncRegistry_.Get(), FileStorage_, RunOptions_.UdfResolverPath, {}, {}, RunOptions_.UdfResolverFilterSyscalls, {});
+        udfResolver = NCommon::CreateOutProcUdfResolver(FuncRegistry_.Get(), FileStorage_, RunOptions_.UdfResolverOptions);
 
         udfIndex = new TUdfIndex();
         if (EQPlayerMode::Replay != RunOptions_.QPlayerMode) {
             THoldingFileStorage storage(FileStorage_);
             RunOptions_.PrintInfo(TStringBuilder() << TInstant::Now().ToStringLocalUpToSeconds() << " Udf scanning started for " << RunOptions_.UdfsPaths.size() << " udfs ...");
-            LoadRichMetadataToUdfIndex(*udfResolver, RunOptions_.UdfsPaths, false, TUdfIndex::EOverrideMode::RaiseError, *udfIndex, storage);
+            LoadRichMetadataToUdfIndex(*udfResolver, RunOptions_.UdfsPaths, /*isTrusted=*/false, TUdfIndex::EOverrideMode::RaiseError, *udfIndex, storage);
             RunOptions_.PrintInfo(TStringBuilder() << TInstant::Now().ToStringLocalUpToSeconds() << " UdfIndex done.");
         }
 
@@ -736,9 +800,9 @@ int TFacadeRunner::DoMain(int argc, const char* argv[]) {
         udfResolver = NCommon::CreateUdfResolverWithIndex(udfIndex, udfResolver, FileStorage_);
         RunOptions_.PrintInfo(TStringBuilder() << TInstant::Now().ToStringLocalUpToSeconds() << " Udfs scanned");
     } else {
-        udfResolver = FileStorage_ && RunOptions_.UdfResolverPath
-                          ? NCommon::CreateOutProcUdfResolver(FuncRegistry_.Get(), FileStorage_, RunOptions_.UdfResolverPath, {}, {}, RunOptions_.UdfResolverFilterSyscalls, {})
-                          : NCommon::CreateSimpleUdfResolver(FuncRegistry_.Get(), FileStorage_, true);
+        udfResolver = FileStorage_ && RunOptions_.UdfResolverOptions.ResolverPath
+                          ? NCommon::CreateOutProcUdfResolver(FuncRegistry_.Get(), FileStorage_, RunOptions_.UdfResolverOptions)
+                          : NCommon::CreateSimpleUdfResolver(FuncRegistry_.Get(), FileStorage_, /*useFakeMD5=*/true);
         if (RunOptions_.UdfResolverLog) {
             udfResolver = NCommon::CreateUdfResolverDecoratorWithLogger(FuncRegistry_.Get(), udfResolver, RunOptions_.UdfResolverLog, RunOptions_.OperationId);
         }
@@ -762,6 +826,7 @@ int TFacadeRunner::DoMain(int argc, const char* argv[]) {
     }
 
     TProgramFactory factory(RunOptions_.UseRepeatableRandomAndTimeProviders, FuncRegistry_.Get(), ctx.NextUniqueId, dataProvidersInit, Name_);
+    factory.SetProjectSettings(projectSettings);
     factory.AddUserDataTable(RunOptions_.DataTable);
     factory.SetModules(moduleResolver);
     factory.SetFileStorage(FileStorage_);
@@ -774,6 +839,10 @@ int TFacadeRunner::DoMain(int argc, const char* argv[]) {
     factory.SetCredentials(RunOptions_.Credentials);
     factory.EnableRangeComputeFor();
 
+    if (RunOptions_.AutoUseYqlLibs) {
+        factory.EnableAutoUseYqlLibs();
+    }
+
     if (!urlListers.empty()) {
         factory.SetUrlListerManager(MakeUrlListerManager(urlListers));
     }
@@ -781,6 +850,10 @@ int TFacadeRunner::DoMain(int argc, const char* argv[]) {
     for (auto& factoryFn : RemoteLayersFactories_) {
         auto result = factoryFn();
         factory.AddRemoteLayersProvider(result.first, result.second);
+    }
+
+    if (!RunOptions_.UdfBridgePath.empty()) {
+        factory.SetUdfBridgeBinaryPath(RunOptions_.UdfBridgePath);
     }
 
     int result = DoRun(factory);
@@ -791,7 +864,23 @@ int TFacadeRunner::DoMain(int argc, const char* argv[]) {
 }
 
 int TFacadeRunner::DoRun(TProgramFactory& factory) {
-    TProgramPtr program = factory.Create(RunOptions_.ProgramFile, RunOptions_.ProgramText, RunOptions_.OperationId, EHiddenMode::Disable, RunOptions_.QPlayerContext, RunOptions_.GatewaysPatch);
+    TMaybe<TFileOutput> statsFile;
+    const auto program = factory.Create(RunOptions_.ProgramFile, RunOptions_.ProgramText, RunOptions_.OperationId, EHiddenMode::Disable, RunOptions_.QPlayerContext);
+    const int result = ExecuteProgram(program);
+    if (result != 0) {
+        return result;
+    }
+    if (!RunOptions_.FlexibleStatsFile.empty()) {
+        program->SetFlexibleStatsOutput(&statsFile.ConstructInPlace(RunOptions_.FlexibleStatsFile), NYson::EYsonFormat::Pretty);
+    }
+    program->SaveFlexibleStats();
+    if (statsFile) {
+        statsFile->Finish();
+    }
+    return 0;
+}
+
+int TFacadeRunner::ExecuteProgram(const TProgramPtr& program) {
     program->SetLanguageVersion(RunOptions_.LangVer);
     program->SetMaxLanguageVersion(RunOptions_.MaxLangVer);
     if (RunOptions_.Params) {
@@ -815,6 +904,15 @@ int TFacadeRunner::DoRun(TProgramFactory& factory) {
         program->SetEnableLineage();
     }
 
+    if (RunOptions_.FuzzUntypedLambda) {
+        program->SetFuzzUntypedLambda();
+    }
+
+    if (RunOptions_.FuzzUniversal) {
+        program->SetFuzzUniversal();
+    }
+
+    program->SetAuthenticatedUser(RunOptions_.User);
     program->SetOperationId(RunOptions_.OperationId);
 
     bool fail = false;
@@ -825,8 +923,9 @@ int TFacadeRunner::DoRun(TProgramFactory& factory) {
         settings.Arena = &arena;
         settings.PgParser = EProgramType::Pg == RunOptions_.ProgramType;
         settings.ClusterMapping = ClusterMapping_;
-        settings.Flags = RunOptions_.SqlFlags;
+        ParseTranslationSettings(RunOptions_.SqlFlags, settings);
         settings.SyntaxVersion = RunOptions_.SyntaxVersion;
+        settings.Syntax = RunOptions_.Syntax;
         settings.AnsiLexer = RunOptions_.AnsiLexer;
         settings.TestAntlr4 = RunOptions_.TestAntlr4;
         settings.V0Behavior = NSQLTranslation::EV0Behavior::Report;
@@ -841,8 +940,8 @@ int TFacadeRunner::DoRun(TProgramFactory& factory) {
         }
         if (!fail && RunOptions_.TestSqlFormat && 1 == RunOptions_.SyntaxVersion) {
             TIssues issues;
-            constexpr bool isIdempotencyChecked = true;
-            if (!NSQLFormat::CheckedFormat(program->GetSourceCode(), settings, issues, isIdempotencyChecked)) {
+            constexpr auto convergence = NSQLFormat::EConvergenceRequirement::Double;
+            if (!NSQLFormat::CheckedFormat(program->GetSourceCode(), program->AstRoot(), settings, issues, convergence)) {
                 *RunOptions_.ErrStream << "Format failed" << Endl;
                 issues.PrintTo(*RunOptions_.ErrStream);
                 return -1;
@@ -872,9 +971,13 @@ int TFacadeRunner::DoRun(TProgramFactory& factory) {
 
             NSQLTranslationV1::TParsers parsers = {
                 .Antlr4 = NSQLTranslationV1::MakeAntlr4ParserFactory(
-                    /*isAmbiguityError=*/true),
+                    /*isAmbiguityError=*/true,
+                    /*isAmbiguityDebugging=*/false,
+                    /*maxParseTreeDepth=*/settings.MaxParseTreeDepth),
                 .Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiParserFactory(
-                    /*isAmbiguityError=*/true),
+                    /*isAmbiguityError=*/true,
+                    /*isAmbiguityDebugging=*/false,
+                    /*maxParseTreeDepth=*/settings.MaxParseTreeDepth),
             };
 
             NSQLTranslation::TTranslators translators(
@@ -930,7 +1033,7 @@ int TFacadeRunner::DoRun(TProgramFactory& factory) {
     }
 
     if (RunOptions_.TraceOptStream) {
-        program->Print(RunOptions_.TraceOptStream, nullptr);
+        program->Print(RunOptions_.TraceOptStream, /*planOut=*/nullptr);
     }
     if (fail) {
         return -1;
@@ -938,7 +1041,7 @@ int TFacadeRunner::DoRun(TProgramFactory& factory) {
 
     if (ERunMode::Compile == RunOptions_.Mode) {
         if (RunOptions_.ExprStream) {
-            auto baseAst = ConvertToAst(*program->ExprRoot(), program->ExprCtx(), NYql::TExprAnnotationFlags::None, true);
+            auto baseAst = ConvertToAst(*program->ExprRoot(), program->ExprCtx(), NYql::TExprAnnotationFlags::None, /*refAtoms=*/true);
             baseAst.Root->PrettyPrintTo(*RunOptions_.ExprStream, PRETTY_FLAGS);
         }
 
@@ -956,7 +1059,7 @@ int TFacadeRunner::DoRun(TProgramFactory& factory) {
     TProgram::TStatus status = DoRunProgram(program);
 
     if (ERunMode::Peephole == RunOptions_.Mode && RunOptions_.ExprStream && program->ExprRoot()) {
-        auto ast = ConvertToAst(*program->ExprRoot(), program->ExprCtx(), RunOptions_.WithTypes ? TExprAnnotationFlags::Types : TExprAnnotationFlags::None, true);
+        auto ast = ConvertToAst(*program->ExprRoot(), program->ExprCtx(), RunOptions_.WithTypes ? TExprAnnotationFlags::Types : TExprAnnotationFlags::None, /*refAtoms=*/true);
         ui32 prettyFlags = TAstPrintFlags::ShortQuote;
         if (!RunOptions_.WithTypes) {
             prettyFlags |= TAstPrintFlags::PerLine;
@@ -975,7 +1078,7 @@ int TFacadeRunner::DoRun(TProgramFactory& factory) {
     program->PrintErrorsTo(*RunOptions_.ErrStream);
     if (status == TProgram::TStatus::Error) {
         if (RunOptions_.TraceOptStream) {
-            program->Print(RunOptions_.TraceOptStream, nullptr);
+            program->Print(RunOptions_.TraceOptStream, /*planOut=*/nullptr);
         }
         return -1;
     }

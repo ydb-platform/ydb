@@ -3,6 +3,18 @@
 #include "defs.h"
 #include "mood.h"
 
+#include <ydb/core/base/blobstorage_pdisk_category.h>
+#include <ydb/core/base/blobstorage_grouptype.h>
+#include <ydb/core/tablet_flat/flat_cxx_database.h>
+
+#include <ydb/core/protos/blobstorage_base.pb.h>
+#include <ydb/core/protos/blobstorage_config.pb.h>
+#include <ydb/core/protos/blobstorage_base3.pb.h>
+#include <ydb/core/protos/blobstorage_disk.pb.h>
+#include <ydb/core/protos/blobstorage_disk_color.pb.h>
+#include <ydb/core/protos/blobstorage_vdisk_config.pb.h>
+#include <ydb/core/protos/bridge.pb.h>
+
 namespace NKikimr {
 
 namespace NBsController {
@@ -28,7 +40,7 @@ struct Schema : NIceDb::Schema {
         struct NodeID : Column<1, Node::ID::ColumnType> {}; // PK
         struct PDiskID : Column<2, Node::NextPDiskID::ColumnType> {}; // PK
         struct Path : Column<3, NScheme::NTypeIds::Utf8> {};
-        struct Category : Column<4, NScheme::NTypeIds::Uint64> { using Type = TPDiskCategory;};
+        struct Category : Column<4, NScheme::NTypeIds::Uint64> { using Type = TPDiskCategory; };
         //struct SystemConfig : Column<5, NScheme::NTypeIds::String> {};
         //struct PhysicalLocation : Column<6, NScheme::NTypeIds::String> {};
         struct Guid : Column<7, NScheme::NTypeIds::Uint64> {};
@@ -47,11 +59,12 @@ struct Schema : NIceDb::Schema {
         struct MaintenanceStatus : Column<20, NScheme::NTypeIds::Uint8> { using Type = NKikimrBlobStorage::TMaintenanceStatus::E; static constexpr Type Default = NKikimrBlobStorage::TMaintenanceStatus::NO_REQUEST; };
         // struct InferPDiskSlotCountFromUnitSize : Column<21, NScheme::NTypeIds::Uint64> { static constexpr Type Default = 0; };
         // struct InferPDiskSlotCountMax : Column<22, NScheme::NTypeIds::Uint32> { static constexpr Type Default = 0; };
+        struct DiskScope : Column<23, NScheme::NTypeIds::Utf8> {};
 
         using TKey = TableKey<NodeID, PDiskID>; // order is important
         using TColumns = TableColumns<NodeID, PDiskID, Path, Category, Guid, SharedWithOs, ReadCentric, NextVSlotId,
               Status, Timestamp, PDiskConfig, ExpectedSerial, LastSeenSerial, LastSeenPath, DecommitStatus, Mood,
-              ShredComplete, MaintenanceStatus>;
+              ShredComplete, MaintenanceStatus, DiskScope>;
     };
 
     struct Group : Table<4> {
@@ -73,6 +86,8 @@ struct Schema : NIceDb::Schema {
         struct GroupSizeInUnits : Column<16, NScheme::NTypeIds::Uint32> { static constexpr Type Default = 0; };
         struct BridgePileId : Column<17, NScheme::NTypeIds::Uint32> { using Type = TBridgePileId; static constexpr Type Default = TBridgePileId(); };
 
+        struct FailRealmStates : Column<18, NScheme::NTypeIds::String> { using Type = NKikimrBlobStorage::TFailRealmStates; };
+
         // VirtualGroup management code
         struct VirtualGroupName  : Column<112, NScheme::NTypeIds::Utf8>   {}; // unique name of the virtual group
         struct VirtualGroupState : Column<102, NScheme::NTypeIds::Uint32> { using Type = NKikimrBlobStorage::EVirtualGroupState; };
@@ -82,6 +97,8 @@ struct Schema : NIceDb::Schema {
         struct BlobDepotId       : Column<109, NScheme::NTypeIds::Uint64> {}; // created blobdepot tablet id
         struct ErrorReason       : Column<110, NScheme::NTypeIds::Utf8>   {}; // creation error reason
         struct NeedAlter         : Column<111, NScheme::NTypeIds::Bool>   {}; // did the BlobDepotConfig change?
+        struct BackupDesiredRevision : Column<122, NScheme::NTypeIds::Uint64> {};
+        struct BackupAppliedRevision : Column<123, NScheme::NTypeIds::Uint64> {};
         struct Metrics           : Column<114, NScheme::NTypeIds::String> {}; // for virtual groups only
         struct BridgeGroupInfo   : Column<121, NScheme::NTypeIds::String> { using Type = NKikimrBlobStorage::TGroupInfo; }; // bridged group protobuf
 
@@ -89,7 +106,7 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<ID, Generation, ErasureSpecies, Owner, DesiredPDiskCategory, DesiredVDiskCategory,
               EncryptionMode, LifeCyclePhase, MainKeyId, EncryptedGroupKey, GroupKeyNonce, MainKeyVersion, Down,
               SeenOperational, DecommitStatus, GroupSizeInUnits, BridgePileId, VirtualGroupName, VirtualGroupState,
-              HiveId, Database, BlobDepotConfig, BlobDepotId, ErrorReason, NeedAlter, Metrics, BridgeGroupInfo>;
+              HiveId, Database, BlobDepotConfig, BlobDepotId, ErrorReason, NeedAlter, Metrics, BridgeGroupInfo, FailRealmStates, BackupDesiredRevision, BackupAppliedRevision>;
     };
 
     struct State : Table<1> {
@@ -109,8 +126,8 @@ struct Schema : NIceDb::Schema {
         struct GroupReserveMin : Column<14, NScheme::NTypeIds::Uint32> { static constexpr Type Default = 0; };
         struct GroupReservePart : Column<15, NScheme::NTypeIds::Uint32> { static constexpr Type Default = 0; }; // parts per million
         struct MaxScrubbedDisksAtOnce : Column<16, NScheme::NTypeIds::Uint32> { static constexpr Type Default = Max<ui32>(); }; // no limit
-        struct PDiskSpaceColorBorder : Column<17, NScheme::NTypeIds::Uint32> { using Type = NKikimrBlobStorage::TPDiskSpaceColor::E; static constexpr Type Default = NKikimrBlobStorage::TPDiskSpaceColor::GREEN; };
-        struct GroupLayoutSanitizer : Column<18, NScheme::NTypeIds::Bool> { static constexpr Type Default = false; };
+        struct PDiskSpaceColorBorder : Column<17, NScheme::NTypeIds::Uint32> { using Type = NKikimrBlobStorage::TPDiskSpaceColor::E; static constexpr Type Default = NKikimrBlobStorage::TPDiskSpaceColor::CYAN; };
+        struct GroupLayoutSanitizer : Column<18, NScheme::NTypeIds::Bool> { static constexpr Type Default = true; };
         struct NextVirtualGroupId : Column<19, Group::ID::ColumnType> { static constexpr Type Default = 0; };
         struct AllowMultipleRealmsOccupation : Column<20, NScheme::NTypeIds::Bool> { static constexpr Type Default = true; };
         struct CompatibilityInfo : Column<21, NScheme::NTypeIds::String> {};
@@ -122,6 +139,12 @@ struct Schema : NIceDb::Schema {
         struct StorageYamlConfig : Column<27, NScheme::NTypeIds::String> {};
         struct ExpectedStorageYamlConfigVersion : Column<28, NScheme::NTypeIds::Uint64> {};
         struct EnableConfigV2 : Column<29, NScheme::NTypeIds::Bool> { static constexpr Type Default = false; };
+        struct DatabaseSpaceBlockColor : Column<30, NScheme::NTypeIds::Uint32> { using Type = NKikimrBlobStorage::TPDiskSpaceColor::E; static constexpr Type Default = NKikimrBlobStorage::TPDiskSpaceColor::GREEN; };
+        struct DatabaseSpaceUnblockColor : Column<31, NScheme::NTypeIds::Uint32> { using Type = NKikimrBlobStorage::TPDiskSpaceColor::E; static constexpr Type Default = NKikimrBlobStorage::TPDiskSpaceColor::GREEN; };
+        struct DataCenterStates : Column<32, NScheme::NTypeIds::String> { using Type = NKikimrBlobStorage::TDataCenterStates; };
+        struct BridgeSyncTotalRate : Column<33, NScheme::NTypeIds::Uint64> { static constexpr Type Default = 0; };
+        struct BridgeSyncMaxSyncers : Column<34, NScheme::NTypeIds::Uint32> { static constexpr Type Default = 64; };
+        struct AppliedPileOverrides : Column<35, NScheme::NTypeIds::String> { using Type = NKikimrBlobStorage::TStoragePoolPileOverrides; };
 
         using TKey = TableKey<FixedKey>;
         using TColumns = TableColumns<FixedKey, NextGroupID, SchemaVersion, NextOperationLogIndex, DefaultMaxSlots,
@@ -129,7 +152,8 @@ struct Schema : NIceDb::Schema {
               PDiskSpaceMarginPromille, GroupReserveMin, GroupReservePart, MaxScrubbedDisksAtOnce, PDiskSpaceColorBorder,
               GroupLayoutSanitizer, NextVirtualGroupId, AllowMultipleRealmsOccupation, CompatibilityInfo,
               UseSelfHealLocalPolicy, TryToRelocateBrokenDisksLocallyFirst, YamlConfig, ShredState, StorageYamlConfig,
-              ExpectedStorageYamlConfigVersion, EnableConfigV2>;
+              ExpectedStorageYamlConfigVersion, EnableConfigV2, DatabaseSpaceBlockColor, DatabaseSpaceUnblockColor, DataCenterStates,
+              BridgeSyncTotalRate, BridgeSyncMaxSyncers, AppliedPileOverrides>;
     };
 
     struct VSlot : Table<5> {
@@ -148,6 +172,7 @@ struct Schema : NIceDb::Schema {
         struct LastGotReplicating : Column<13, NScheme::NTypeIds::Uint64> { using Type = TInstant; static constexpr Type Default = TInstant::Zero(); };
         struct ReplicationTime : Column<14, NScheme::NTypeIds::Uint64> { using Type = TDuration; static constexpr Type Default = TDuration::Zero(); };
         struct DDiskNumVChunksClaimed : Column<15, NScheme::NTypeIds::Uint32> {};
+        struct PersistentBufferRefs : Column<16, NScheme::NTypeIds::Uint32> {};
 
         using TKey = TableKey<NodeID, PDiskID, VSlotID>; // order is important
         using TColumns = TableColumns<
@@ -165,7 +190,8 @@ struct Schema : NIceDb::Schema {
             LastSeenReady,
             LastGotReplicating,
             ReplicationTime,
-            DDiskNumVChunksClaimed>;
+            DDiskNumVChunksClaimed,
+            PersistentBufferRefs>;
     };
 
     struct VDiskMetrics : Table<6> {
@@ -252,9 +278,10 @@ struct Schema : NIceDb::Schema {
         struct PDiskConfig : Column<7, NScheme::NTypeIds::String> {};
         // struct InferPDiskSlotCountFromUnitSize : Column<8, NScheme::NTypeIds::Uint64> { static constexpr Type Default = 0; };
         // struct InferPDiskSlotCountMax : Column<9, NScheme::NTypeIds::Uint32> { static constexpr Type Default = 0; };
+        struct DiskScope : Column<10, NScheme::NTypeIds::Utf8> {};
 
         using TKey = TableKey<HostConfigId, Path>;
-        using TColumns = TableColumns<HostConfigId, Path, TypeCol, SharedWithOs, ReadCentric, Kind, PDiskConfig>;
+        using TColumns = TableColumns<HostConfigId, Path, TypeCol, SharedWithOs, ReadCentric, Kind, PDiskConfig, DiskScope>;
     };
 
     struct BoxHostV2 : Table<105> {
@@ -324,6 +351,15 @@ struct Schema : NIceDb::Schema {
         struct BridgeMode : Column<27, NScheme::NTypeIds::Bool> { static constexpr Type Default = false; };
         // does this pool define DDisk pool instead of VDisk one?
         struct DDisk : Column<28, NScheme::NTypeIds::Bool> { static constexpr Type Default = false; };
+        // TStoragePoolSettings.VDiskHeapAllocatorNumLeadingDisks; null inherits the global value, 0 is explicit
+        struct VDiskHeapAllocatorNumLeadingDisks : Column<29, NScheme::NTypeIds::Uint32> {};
+
+        struct PersistentBufferAllocationMode : Column<30, NScheme::NTypeIds::Uint32> { static constexpr Type Default = 0; };
+        struct TargetInvariant : Column<31, NScheme::NTypeIds::Uint32> { using Type = NKikimrBlobStorage::TGroupState::ETargetInvariant; };
+
+        struct BackupPileName : Column<32, NScheme::NTypeIds::String> {};
+        struct VDiskFreshLogoBlobBTreeNumLeadingDisks : Column<33, NScheme::NTypeIds::Uint32> {};
+        struct MinHugeBlobSizeInBytes : Column<34, NScheme::NTypeIds::Uint32> {};
 
         using TKey = TableKey<BoxId, StoragePoolId>;
 
@@ -331,7 +367,8 @@ struct Schema : NIceDb::Schema {
             DomainLevelBegin, DomainLevelEnd, NumFailRealms, NumFailDomainsPerFailRealm, NumVDisksPerFailDomain,
             VDiskKind, SpaceBytes, WriteIOPS, WriteBytesPerSecond, ReadIOPS, ReadBytesPerSecond, InMemCacheBytes,
             Kind, NumGroups, Generation, EncryptionMode, SchemeshardId, PathItemId, RandomizeGroupMapping,
-            DefaultGroupSizeInUnits, BridgeMode, DDisk>;
+            DefaultGroupSizeInUnits, BridgeMode, DDisk, VDiskHeapAllocatorNumLeadingDisks, PersistentBufferAllocationMode,
+            TargetInvariant, BackupPileName, VDiskFreshLogoBlobBTreeNumLeadingDisks, MinHugeBlobSizeInBytes>;
     };
 
     struct BoxStoragePoolUser : Table<121> {
@@ -351,6 +388,7 @@ struct Schema : NIceDb::Schema {
         struct ReadCentric : Column<5, HostConfigDrive::ReadCentric::ColumnType> {};
         struct Kind : Column<6, HostConfigDrive::Kind::ColumnType> {};
 
+        // Keep the legacy key unchanged: older controllers use its length for prefix scans.
         using TKey = TableKey<BoxId, StoragePoolId, TypeCol, SharedWithOs, ReadCentric, Kind>;
         using TColumns = TableColumns<BoxId, StoragePoolId, TypeCol, SharedWithOs, ReadCentric, Kind>;
     };
@@ -457,9 +495,21 @@ struct Schema : NIceDb::Schema {
         struct LastErrorTimestamp : Column<4, NScheme::NTypeIds::Uint64> { using Type = TInstant; };
         struct FirstErrorTimestamp : Column<5, NScheme::NTypeIds::Uint64> { using Type = TInstant; };
         struct ErrorCount : Column<6, NScheme::NTypeIds::Uint32> {};
+        struct EstimatedBytesToCopy : Column<7, NScheme::NTypeIds::Uint64> {};
+        struct EstimateRound : Column<8, NScheme::NTypeIds::Uint64> {}; // BecameUnsyncedGeneration of the scan
 
         using TKey = TableKey<TargetGroupId>;
-        using TColumns = TableColumns<TargetGroupId, Stage, LastError, LastErrorTimestamp, FirstErrorTimestamp, ErrorCount>;
+        using TColumns = TableColumns<TargetGroupId, Stage, LastError, LastErrorTimestamp, FirstErrorTimestamp,
+            ErrorCount, EstimatedBytesToCopy, EstimateRound>;
+    };
+
+    struct DirectBlockGroupTabletState : Table<133> {
+        struct TabletId : Column<1, NScheme::NTypeIds::Uint64> {}; // PK
+        struct Revision : Column<2, NScheme::NTypeIds::Uint64> {};
+        struct LastChangedAt : Column<3, NScheme::NTypeIds::Uint64> { using Type = TInstant; };
+
+        using TKey = TableKey<TabletId>;
+        using TColumns = TableColumns<TabletId, Revision, LastChangedAt>;
     };
 
     struct DirectBlockGroupClaims : Table<134> {
@@ -470,6 +520,38 @@ struct Schema : NIceDb::Schema {
 
         using TKey = TableKey<TabletId, DirectBlockGroupId>;
         using TColumns = TableColumns<TabletId, DirectBlockGroupId, NumVChunksClaimed, Allocation>;
+    };
+
+    // storage pools currently blocking writes to their databases (the hysteresis latch that can't be derived from
+    // group colors); the row is deleted along with the storage pool
+    struct DatabaseSpaceExhaustedPool : Table<135> {
+        struct BoxId : Column<1, NScheme::NTypeIds::Uint64> {}; // PK
+        struct StoragePoolId : Column<2, NScheme::NTypeIds::Uint64> {}; // PK
+
+        using TKey = TableKey<BoxId, StoragePoolId>;
+        using TColumns = TableColumns<BoxId, StoragePoolId>;
+    };
+
+    struct BoxStoragePoolPDiskFilterV2 : Table<136> {
+        using BoxId = BoxStoragePoolPDiskFilter::BoxId;
+        using StoragePoolId = BoxStoragePoolPDiskFilter::StoragePoolId;
+        // A protobuf key allows adding filter properties without extending the table key.
+        struct Filter : Column<3, NScheme::NTypeIds::String> { using Type = NKikimrBlobStorage::TPDiskFilter; };
+
+        using TKey = TableKey<BoxId, StoragePoolId, Filter>;
+        using TColumns = TableColumns<BoxId, StoragePoolId, Filter>;
+    };
+
+    // Table 137 was used for retired BlobDepot S3 namespaces.
+
+    struct BackupPileS3Settings : Table<139> {
+        struct PileName : Column<1, NScheme::NTypeIds::Utf8> {};
+        struct Revision : Column<2, NScheme::NTypeIds::Uint64> {};
+        struct Settings : Column<3, NScheme::NTypeIds::String> {}; // serialized TBlobDepotS3Update
+        struct DefinitionGeneration : Column<4, NScheme::NTypeIds::Uint64> {};
+
+        using TKey = TableKey<PileName>;
+        using TColumns = TableColumns<PileName, Revision, Settings, DefinitionGeneration>;
     };
 
     using TTables = SchemaTables<
@@ -497,7 +579,11 @@ struct Schema : NIceDb::Schema {
         DriveSerial,
         BlobDepotDeleteQueue,
         BridgeSyncState,
-        DirectBlockGroupClaims
+        DirectBlockGroupTabletState,
+        DirectBlockGroupClaims,
+        DatabaseSpaceExhaustedPool,
+        BoxStoragePoolPDiskFilterV2,
+        BackupPileS3Settings
     >;
 
     using TSettings = SchemaSettings<

@@ -5,25 +5,10 @@
 
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/formats/arrow/switch/switch_type.h>
-#include <type_traits>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD_SCAN
 
 namespace NKikimr::NOlap {
-
-std::vector<std::string> TPKRangesFilter::GetSortingColumnNames() const {
-    for (auto&& range : SortedRanges) {
-        auto fromCols = range.GetPredicateFrom().GetColumnNames();
-        if (!fromCols.empty()) {
-            return fromCols;
-        }
-
-        auto toCols = range.GetPredicateTo().GetColumnNames();
-        if (!toCols.empty()) {
-            return toCols;
-        }
-    }
-
-    return {};
-}
 
 NKikimr::NArrow::TColumnFilter TPKRangesFilter::BuildFilter(const std::shared_ptr<NArrow::TGeneralContainer>& data) const {
     if (IsEmpty()) {
@@ -31,35 +16,56 @@ NKikimr::NArrow::TColumnFilter TPKRangesFilter::BuildFilter(const std::shared_pt
     }
 
     auto result = NArrow::TColumnFilter::BuildDenyFilter();
-    const auto sortingColumns = GetSortingColumnNames();
-    NArrow::NMerger::TRWSortableBatchPosition iterator = sortingColumns.empty()
-        ? NArrow::NMerger::TRWSortableBatchPosition(data, 0, false)
-        : NArrow::NMerger::TRWSortableBatchPosition(data, 0, sortingColumns, {}, false);
-    bool reachedEnd = false;
-    for (const auto& range : SortedRanges) {
-        const ui64 initialIdx = iterator.GetPosition();
-        const auto findBegin = range.GetPredicateFrom().FindFirstIncluded(iterator);
-        const ui64 beginIdx = findBegin ? findBegin->GetPosition() : iterator.GetRecordsCount();
+    ui64 pos = 0;
+    const ui64 recordsCount = data->num_rows();
 
+    auto iteratorAt = [&](const TPredicateContainer& pred, const ui64 atPos) {
+        std::vector<std::string> cols = pred.GetColumnNames();
+        auto it = cols.empty() ? NArrow::NMerger::TRWSortableBatchPosition(data, 0, false)
+                               : NArrow::NMerger::TRWSortableBatchPosition(data, 0, cols, {}, false);
+        YDB_LOG_VERIFY(it.InitPosition(static_cast<i64>(atPos)),
+            {"atPos", atPos},
+            {"recordsCount", recordsCount});
+        return it;
+    };
+
+    for (const auto& range : SortedRanges) {
+        const ui64 initialIdx = pos;
+
+        const ui64 beginIdx = [&]() -> ui64 {
+            const auto& predFrom = range.GetPredicateFrom();
+            if (predFrom.IsAll()) {
+                return pos;
+            }
+            auto itFrom = iteratorAt(predFrom, pos);
+            const auto findBegin = predFrom.FindFirstIncluded(itFrom);
+            return findBegin ? findBegin->GetPosition() : recordsCount;
+        }();
+        YDB_LOG_VERIFY(beginIdx >= initialIdx);
         result.Add(false, beginIdx - initialIdx);
-        reachedEnd = !iterator.InitPosition(beginIdx);
-        if (reachedEnd) {
-            AFL_VERIFY((i64)beginIdx == iterator.GetRecordsCount());
+        pos = beginIdx;
+        if (pos >= recordsCount) {
             break;
         }
 
-        const auto findEnd = range.GetPredicateTo().FindFirstExcluded(iterator);
-        const ui64 endIdx = findEnd ? findEnd->GetPosition() : iterator.GetRecordsCount();
-
-        result.Add(true, endIdx - beginIdx);
-        reachedEnd = !iterator.InitPosition(endIdx);
-        if (reachedEnd) {
-            AFL_VERIFY((i64)endIdx == iterator.GetRecordsCount());
+        const ui64 endIdx = [&]() -> ui64 {
+            const auto& predTo = range.GetPredicateTo();
+            if (predTo.IsAll()) {
+                return recordsCount;
+            }
+            auto itTo = iteratorAt(predTo, pos);
+            const auto findEnd = predTo.FindFirstExcluded(itTo);
+            return findEnd ? findEnd->GetPosition() : recordsCount;
+        }();
+        YDB_LOG_VERIFY(endIdx >= pos);
+        result.Add(true, endIdx - pos);
+        pos = endIdx;
+        if (pos >= recordsCount) {
             break;
         }
     }
-    if (!reachedEnd) {
-        result.Add(false, iterator.GetRecordsCount() - iterator.GetPosition());
+    if (pos < recordsCount) {
+        result.Add(false, recordsCount - pos);
     }
     return result;
 }
@@ -70,19 +76,25 @@ TConclusionStatus TPKRangesFilter::Add(std::optional<NOlap::TPredicate> f, std::
     }
     auto fromContainerConclusion = TPredicateContainer::BuildPredicateFrom(std::move(f));
     if (fromContainerConclusion.IsFail()) {
-        AFL_ERROR(NKikimrServices::TX_COLUMNSHARD_SCAN)("event", "add_range_filter")("problem", "incorrect from container")(
-            "from", fromContainerConclusion.GetErrorMessage());
+        YDB_LOG_ERROR("",
+            {"event", "add_range_filter"},
+            {"problem", "incorrect from container"},
+            {"from", fromContainerConclusion.GetErrorMessage()});
         return fromContainerConclusion;
     }
     auto toContainerConclusion = TPredicateContainer::BuildPredicateTo(std::move(t));
     if (toContainerConclusion.IsFail()) {
-        AFL_ERROR(NKikimrServices::TX_COLUMNSHARD_SCAN)("event", "add_range_filter")("problem", "incorrect to container")(
-            "from", toContainerConclusion.GetErrorMessage());
+        YDB_LOG_ERROR("",
+            {"event", "add_range_filter"},
+            {"problem", "incorrect to container"},
+            {"from", toContainerConclusion.GetErrorMessage()});
         return toContainerConclusion;
     }
     if (SortedRanges.size() && !FakeRanges) {
         if (fromContainerConclusion->CrossRanges(SortedRanges.back().GetPredicateTo())) {
-            AFL_ERROR(NKikimrServices::TX_COLUMNSHARD_SCAN)("event", "add_range_filter")("problem", "not sorted sequence");
+            YDB_LOG_ERROR("",
+                {"event", "add_range_filter"},
+                {"problem", "not sorted sequence"});
             return TConclusionStatus::Fail("not sorted sequence");
         }
     }
@@ -177,8 +189,7 @@ std::shared_ptr<arrow::RecordBatch> TPKRangesFilter::SerializeToRecordBatch(cons
     return arrow::RecordBatch::Make(fullSchema, SortedRanges.size() * 2, NArrow::Finish(std::move(builders)));
 }
 
-std::shared_ptr<NKikimr::NOlap::TPKRangesFilter> TPKRangesFilter::BuildFromRecordBatchLines(
-    const std::shared_ptr<arrow::RecordBatch>& batch) {
+std::shared_ptr<NKikimr::NOlap::TPKRangesFilter> TPKRangesFilter::BuildFromRecordBatchLines(const std::shared_ptr<arrow::RecordBatch>& batch) {
     std::shared_ptr<TPKRangesFilter> result = std::make_shared<TPKRangesFilter>(TPKRangesFilter(batch));
     for (ui32 i = 0; i < batch->num_rows(); ++i) {
         NArrow::NMerger::TSortableBatchPosition batchRow(batch, i, false);
@@ -192,8 +203,8 @@ std::shared_ptr<NKikimr::NOlap::TPKRangesFilter> TPKRangesFilter::BuildFromRecor
     std::shared_ptr<TPKRangesFilter> result = std::make_shared<TPKRangesFilter>(TPKRangesFilter(batch));
     auto pkBatch = NArrow::TColumnOperator().Adapt(batch, pkSchema).DetachResult();
     auto c = batch->GetColumnByName(".ydb_operation_type");
-    AFL_VERIFY(c);
-    AFL_VERIFY(c->type_id() == arrow::Type::UINT32);
+    YDB_LOG_VERIFY(c);
+    YDB_LOG_VERIFY(c->type_id() == arrow::Type::UINT32);
     auto cUi32 = static_pointer_cast<arrow::UInt32Array>(c);
     for (ui32 i = 0; i < batch->num_rows();) {
         NOlap::TPredicate pFrom = [&]() {
@@ -207,11 +218,10 @@ std::shared_ptr<NKikimr::NOlap::TPKRangesFilter> TPKRangesFilter::BuildFromRecor
             } else if (op == NKernels::EOperation::Equal) {
                 return TPredicate(NKernels::EOperation::GreaterEqual, batchRow);
             } else {
-                AFL_VERIFY(false);
+                YDB_LOG_VERIFY(false);
             }
         }();
-        NOlap::TPredicate pTo = [&]()
-        {
+        NOlap::TPredicate pTo = [&]() {
             auto batchRow = TPredicate::CutNulls(batch, i, pkSchema);
             NKernels::EOperation op = (NKernels::EOperation)cUi32->Value(i);
             if (op == NKernels::EOperation::LessEqual || op == NKernels::EOperation::Less) {
@@ -219,7 +229,7 @@ std::shared_ptr<NKikimr::NOlap::TPKRangesFilter> TPKRangesFilter::BuildFromRecor
             } else if (op == NKernels::EOperation::Equal) {
                 return TPredicate(NKernels::EOperation::LessEqual, batchRow);
             } else {
-                AFL_VERIFY(false);
+                YDB_LOG_VERIFY(false);
             }
         }();
         result->Add(std::move(pFrom), std::move(pTo)).Validate();
@@ -249,32 +259,40 @@ TConclusion<TPKRangesFilter> TPKRangesFilter::BuildFromProto(
 void TRangesBuilder::AddRange(TSerializedTableRange&& range) {
     auto addRow = [this](TConstArrayRef<TCell> cells) -> ui32 {
         std::vector<TCell> cellsWithDefaults;
-        ui32 nonNullCount = 0;
+        ui32 explicitPrefixLen = 0;
         const size_t size = YdbPK.size();
         Y_ASSERT(size <= (size_t)ArrPK->num_fields());
         cellsWithDefaults.reserve(size);
         for (size_t i = 0; i < size; ++i) {
             if (i < cells.size() && !cells[i].IsNull()) {
                 cellsWithDefaults.push_back(cells[i]);
-                AFL_VERIFY(nonNullCount == i)("non_null", nonNullCount)("i", i);
-                ++nonNullCount;
+                YDB_LOG_VERIFY(explicitPrefixLen == i,
+                    {"serializedPrefixLen", explicitPrefixLen},
+                    {"i", i});
+                ++explicitPrefixLen;
+            } else if (i < cells.size() && cells[i].IsNull()) {
+                cellsWithDefaults.emplace_back();
+                YDB_LOG_VERIFY(explicitPrefixLen == i,
+                    {"serializedPrefixLen", explicitPrefixLen},
+                    {"i", i});
+                ++explicitPrefixLen;
             } else {
                 TConclusion<TCell> defaultCell = MakeDefaultCell(YdbPK[i]);
-                AFL_VERIFY(!!defaultCell);
+                YDB_LOG_VERIFY(!!defaultCell);
                 cellsWithDefaults.push_back(defaultCell.DetachResult());
             }
         }
-        AFL_VERIFY(cellsWithDefaults.size() == YdbPK.size());
+        YDB_LOG_VERIFY(cellsWithDefaults.size() == YdbPK.size());
         BatchBuilder.AddRow(NKikimr::TDbTupleRef(), NKikimr::TDbTupleRef(YdbPK.data(), cellsWithDefaults.data(), cellsWithDefaults.size()));
 
-        return nonNullCount;
+        return explicitPrefixLen;
     };
 
     const ui32 leftPrefix = addRow(range.From.GetCells());
     const ui32 rightPrefix = addRow(range.To.GetCells());
-    AFL_VERIFY(BatchBuilder.Rows());
-    AFL_VERIFY(leftPrefix <= YdbPK.size());
-    AFL_VERIFY(rightPrefix <= YdbPK.size());
+    YDB_LOG_VERIFY(BatchBuilder.Rows());
+    YDB_LOG_VERIFY(leftPrefix <= YdbPK.size());
+    YDB_LOG_VERIFY(rightPrefix <= YdbPK.size());
 
     RangesInfo.emplace_back(TPredicateInfo(range.FromInclusive ? NKernels::EOperation::GreaterEqual : NKernels::EOperation::Greater, leftPrefix,
                                 BatchBuilder.Rows() - 2),

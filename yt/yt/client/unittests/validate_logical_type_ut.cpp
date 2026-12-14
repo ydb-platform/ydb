@@ -55,7 +55,7 @@ bool IsSchemaViolationError(const std::exception& ex) {
     return errorException->Error().FindMatching(NYT::NTableClient::EErrorCode::SchemaViolation).has_value();
 }
 
-TEST(TValidateLogicalTypeTest, TestBasicTypes)
+TEST(TValidateLogicalTypeTest, BasicTypes)
 {
     EXPECT_GOOD_TYPE(String(), " foo ");
     EXPECT_GOOD_TYPE(Int64(), " 42 ");
@@ -74,7 +74,7 @@ TEST(TValidateLogicalTypeTest, TestBasicTypes)
     EXPECT_BAD_TYPE(Null(), " 0 ");
 }
 
-TEST(TValidateLogicalTypeTest, TestSimpleOptionalTypes)
+TEST(TValidateLogicalTypeTest, SimpleOptionalTypes)
 {
     EXPECT_GOOD_TYPE(Optional(String()), " foo ");
     EXPECT_GOOD_TYPE(Optional(String()), " # ");
@@ -85,7 +85,7 @@ TEST(TValidateLogicalTypeTest, TestSimpleOptionalTypes)
     EXPECT_BAD_TYPE(Optional(Uint64()), " 42 ");
 }
 
-TEST(TValidateLogicalTypeTest, TestOptionalNull)
+TEST(TValidateLogicalTypeTest, OptionalNull)
 {
     EXPECT_GOOD_TYPE(Optional(Null()), " # ");
     EXPECT_GOOD_TYPE(Optional(Null()), " [#] ");
@@ -100,7 +100,7 @@ TEST(TValidateLogicalTypeTest, TestOptionalNull)
     EXPECT_BAD_TYPE(Optional(Optional(Null())), " [[[]]] ");
 }
 
-TEST(TValidateLogicalTypeTest, TestLogicalTypes)
+TEST(TValidateLogicalTypeTest, LogicalTypes)
 {
     // Int8
     EXPECT_GOOD_TYPE(Int8(), " 127 ");
@@ -158,7 +158,7 @@ TEST(TValidateLogicalTypeTest, TestLogicalTypes)
     EXPECT_BAD_TYPE(Float(), " blah");
 }
 
-TEST(TValidateLogicalTypeTest, TestAnyType)
+TEST(TValidateLogicalTypeTest, AnyType)
 {
     EXPECT_GOOD_TYPE(Yson(), " foo ");
     EXPECT_GOOD_TYPE(Yson(), " 42 ");
@@ -176,70 +176,72 @@ TEST(TValidateLogicalTypeTest, TestAnyType)
     EXPECT_GOOD_TYPE(Yson(), "[<>1]");
 }
 
-TEST(TValidateLogicalTypeTest, TestTimezoneType)
+constexpr ui16 TzEuropeMoscow = 1;
+
+TEST(TValidateLogicalTypeTest, TimezoneType)
 {
     // Simple example.
-    auto correctValue = MakeTzString<ui16>(42, "Europe/Moscow");
+    auto correctValue = MakeTzString<ui16>(42, TzEuropeMoscow);
     EXPECT_NO_THROW(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzDate>(correctValue));
 
     // Short buffer.
     std::string shortValue = "1";
     EXPECT_THROW_WITH_SUBSTRING(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzDate>(shortValue), "Not a valid timezone type");
 
+    // A buffer that is too long
+    std::string tooLongValue(10, '\0');
+    EXPECT_THROW_WITH_SUBSTRING(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzDate>(tooLongValue), "Not a valid timezone type");
+
     // Wrong timezone.
-    auto wrongTimezoneValue = MakeTzString<ui16>(42, "Wrong/Timezone");
+    auto wrongTimezoneValue = MakeTzString<ui16>(42, NTzTypes::GetTimezonesSize());
     EXPECT_THROW_WITH_SUBSTRING(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzDate>(wrongTimezoneValue), "Not a valid timezone type");
 
-    // Empty timezone.
-    auto emptyTimezoneValue = MakeTzString<ui16>(42, "");
-    EXPECT_THROW_WITH_SUBSTRING(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzDate>(emptyTimezoneValue), "Not a valid timezone type");
-
     // Validate max value.
-    auto maxDate = MakeTzString<ui16>(DateUpperBound - 1, "Europe/Moscow");
+    auto maxDate = MakeTzString<ui16>(DateUpperBound - 1, TzEuropeMoscow);
     EXPECT_NO_THROW(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzDate>(maxDate));
-    auto maxDatetime = MakeTzString<ui32>(DatetimeUpperBound - 1, "Europe/Moscow");
+    auto maxDatetime = MakeTzString<ui32>(DatetimeUpperBound - 1, TzEuropeMoscow);
     EXPECT_NO_THROW(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzDatetime>(maxDatetime));
-    auto maxTimestamp = MakeTzString<ui64>(TimestampUpperBound - 1, "Europe/Moscow");
+    auto maxTimestamp = MakeTzString<ui64>(TimestampUpperBound - 1, TzEuropeMoscow);
     EXPECT_NO_THROW(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzTimestamp>(maxTimestamp));
-    auto maxDate32 = MakeTzString<i32>(Date32UpperBound - 1, "Europe/Moscow");
+    auto maxDate32 = MakeTzString<i32>(Date32UpperBound - 1, TzEuropeMoscow);
     EXPECT_NO_THROW(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzDate32>(maxDate32));
-    auto maxDatetime64 = MakeTzString<i64>(Datetime64UpperBound - 1, GetTzName(1));
+    auto maxDatetime64 = MakeTzString<i64>(Datetime64UpperBound - 1, TzEuropeMoscow);
     EXPECT_NO_THROW(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzDatetime64>(maxDatetime64));
-    auto maxTimestamp64 = MakeTzString<i64>(Timestamp64UpperBound - 1, GetTzName(1));
+    auto maxTimestamp64 = MakeTzString<i64>(Timestamp64UpperBound - 1, TzEuropeMoscow);
     EXPECT_NO_THROW(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzTimestamp64>(maxTimestamp64));
 
     // Validate too big value.
-    auto tooBigDate = MakeTzString<ui16>(DateUpperBound, GetTzName(1));
+    auto tooBigDate = MakeTzString<ui16>(DateUpperBound, TzEuropeMoscow);
     EXPECT_THROW_WITH_SUBSTRING(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzDate>(tooBigDate), "Not a valid timezone type");
-    auto tooBigDatetime = MakeTzString<ui32>(DatetimeUpperBound, GetTzName(1));
+    auto tooBigDatetime = MakeTzString<ui32>(DatetimeUpperBound, TzEuropeMoscow);
     EXPECT_THROW_WITH_SUBSTRING(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzDatetime>(tooBigDatetime), "Not a valid timezone type");
-    auto tooBigTimestamp = MakeTzString<ui64>(TimestampUpperBound, GetTzName(1));
+    auto tooBigTimestamp = MakeTzString<ui64>(TimestampUpperBound, TzEuropeMoscow);
     EXPECT_THROW_WITH_SUBSTRING(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzTimestamp>(tooBigTimestamp), "Not a valid timezone type");
-    auto tooBigDate32 = MakeTzString<i32>(Date32UpperBound, GetTzName(1));
+    auto tooBigDate32 = MakeTzString<i32>(Date32UpperBound, TzEuropeMoscow);
     EXPECT_THROW_WITH_SUBSTRING(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzDate32>(tooBigDate32), "Not a valid timezone type");
-    auto tooBigDatetime64 = MakeTzString<i64>(Datetime64UpperBound, GetTzName(1));
+    auto tooBigDatetime64 = MakeTzString<i64>(Datetime64UpperBound, TzEuropeMoscow);
     EXPECT_THROW_WITH_SUBSTRING(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzDatetime64>(tooBigDatetime64), "Not a valid timezone type");
-    auto tooBigTimestamp64 = MakeTzString<i64>(Timestamp64UpperBound, GetTzName(1));
+    auto tooBigTimestamp64 = MakeTzString<i64>(Timestamp64UpperBound, TzEuropeMoscow);
     EXPECT_THROW_WITH_SUBSTRING(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzTimestamp64>(tooBigTimestamp64), "Not a valid timezone type");
 
     // Validate min value.
-    auto minDate32 = MakeTzString<i32>(Date32LowerBound, GetTzName(1));
+    auto minDate32 = MakeTzString<i32>(Date32LowerBound, TzEuropeMoscow);
     EXPECT_NO_THROW(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzDate32>(minDate32));
-    auto minDatetime64 = MakeTzString<i64>(Datetime64LowerBound, GetTzName(1));
+    auto minDatetime64 = MakeTzString<i64>(Datetime64LowerBound, TzEuropeMoscow);
     EXPECT_NO_THROW(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzDatetime64>(minDatetime64));
-    auto minTimestamp64 = MakeTzString<i64>(Timestamp64LowerBound, GetTzName(1));
+    auto minTimestamp64 = MakeTzString<i64>(Timestamp64LowerBound, TzEuropeMoscow);
     EXPECT_NO_THROW(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzTimestamp64>(minTimestamp64));
 
     // Validate too small value.
-    auto tooSmallDate32 = MakeTzString<i32>(Date32LowerBound - 1, GetTzName(1));
+    auto tooSmallDate32 = MakeTzString<i32>(Date32LowerBound - 1, TzEuropeMoscow);
     EXPECT_THROW_WITH_SUBSTRING(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzDate32>(tooSmallDate32), "Not a valid timezone type");
-    auto tooSmallDatetime64 = MakeTzString<i64>(Datetime64LowerBound - 1, GetTzName(1));
+    auto tooSmallDatetime64 = MakeTzString<i64>(Datetime64LowerBound - 1, TzEuropeMoscow);
     EXPECT_THROW_WITH_SUBSTRING(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzDatetime64>(tooSmallDatetime64), "Not a valid timezone type");
-    auto tooSmallTimestamp64 = MakeTzString<i64>(Timestamp64LowerBound - 1, GetTzName(1));
+    auto tooSmallTimestamp64 = MakeTzString<i64>(Timestamp64LowerBound - 1, TzEuropeMoscow);
     EXPECT_THROW_WITH_SUBSTRING(ValidateSimpleLogicalType<ESimpleLogicalValueType::TzTimestamp64>(tooSmallTimestamp64), "Not a valid timezone type");
 }
 
-TEST(TValidateLogicalTypeTest, TestJsonType)
+TEST(TValidateLogicalTypeTest, JsonType)
 {
     EXPECT_GOOD_TYPE(Json(), R"( "\"foo\"" )");
     EXPECT_GOOD_TYPE(Json(), R"( "42" )");
@@ -263,7 +265,7 @@ TEST(TValidateLogicalTypeTest, TestJsonType)
     EXPECT_BAD_TYPE(Json(), R"( "\xFF" )");
 }
 
-TEST(TValidateLogicalTypeTest, TestDecimalType)
+TEST(TValidateLogicalTypeTest, DecimalType)
 {
     EXPECT_GOOD_TYPE(Decimal(3, 2), R"("\x80\x00\x01\x3a")"); // 314
     EXPECT_BAD_TYPE(Decimal(3, 2), R"("\x80\x00\x11\x3a")");
@@ -285,7 +287,7 @@ TEST(TValidateLogicalTypeTest, TestDecimalType)
     EXPECT_BAD_TYPE(Decimal(35, 0), R"("")");
 }
 
-TEST(TValidateLogicalTypeTest, TestOptionalCompositeType)
+TEST(TValidateLogicalTypeTest, OptionalCompositeType)
 {
     const auto optionalOptionalInt = Optional(Optional(Int64()));
     EXPECT_GOOD_TYPE(optionalOptionalInt, " [5] ");
@@ -319,7 +321,7 @@ TEST(TValidateLogicalTypeTest, TestOptionalCompositeType)
     EXPECT_BAD_TYPE(optionalOptionalOptionalAny, " [[]] ");
 }
 
-TEST(TValidateLogicalTypeTest, TestListType)
+TEST(TValidateLogicalTypeTest, ListType)
 {
     const auto listInt = List(Int64());
     EXPECT_GOOD_TYPE(listInt, " [3] ");
@@ -330,7 +332,7 @@ TEST(TValidateLogicalTypeTest, TestListType)
     EXPECT_BAD_TYPE(listInt, " {} ");
 }
 
-TEST(TValidateLogicalTypeTest, TestStructType)
+TEST(TValidateLogicalTypeTest, StructType)
 {
     const auto struct1 = StructLogicalType({
         {"number", "number", Int64()},
@@ -361,7 +363,7 @@ TEST(TValidateLogicalTypeTest, TestStructType)
     EXPECT_BAD_TYPE(struct2, " [ 2 ] ");
 }
 
-TEST(TValidateLogicalTypeTest, TestTupleType)
+TEST(TValidateLogicalTypeTest, TupleType)
 {
     const auto tuple1 = Tuple(Int64(), String(), Optional(String()));
 
@@ -420,17 +422,17 @@ void TestVariantImpl(ELogicalMetatype metatype)
     EXPECT_BAD_TYPE(variant1, "[2; \"false\"]");
 }
 
-TEST(TValidateLogicalTypeTest, TestVariantStructType)
+TEST(TValidateLogicalTypeTest, VariantStructType)
 {
     TestVariantImpl(ELogicalMetatype::VariantStruct);
 }
 
-TEST(TValidateLogicalTypeTest, TestVariantTupleType)
+TEST(TValidateLogicalTypeTest, VariantTupleType)
 {
     TestVariantImpl(ELogicalMetatype::VariantTuple);
 }
 
-TEST(TValidateLogicalTypeTest, TestDictType)
+TEST(TValidateLogicalTypeTest, DictType)
 {
     const auto stringToInt = Dict(String(), Int64());
 
@@ -446,7 +448,7 @@ TEST(TValidateLogicalTypeTest, TestDictType)
     EXPECT_BAD_TYPE(stringToInt, "{foo=0;}"); // <- This is not a dict!
 }
 
-TEST(TValidateLogicalTypeTest, TestTaggedType)
+TEST(TValidateLogicalTypeTest, TaggedType)
 {
     const auto taggedDict = Tagged("tag", Dict(String(), Int64()));
 
@@ -473,6 +475,42 @@ TEST(TValidateLogicalTypeTest, TestTaggedType)
     EXPECT_BAD_TYPE(taggedStruct, " [ # ; three; TRI ] ");
     EXPECT_BAD_TYPE(taggedStruct, " [ 3 ; # ; TRI ] ");
     EXPECT_BAD_TYPE(taggedStruct, " [ 1 ] ");
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TValidateLogicalTypeTest, AggregateStateType)
+{
+    using namespace NLogicalTypeShortcuts;
+
+    // avg(int8) is struct{sum: int64, count: int64}.
+    const auto avgInt = AggregateStateLogicalType(EAggregateFunction::Avg, SimpleLogicalType(ESimpleLogicalValueType::Int8));
+    EXPECT_GOOD_TYPE(avgInt, " [256; 2] ");
+    EXPECT_GOOD_TYPE(avgInt, " [0; 0] ");
+    EXPECT_GOOD_TYPE(avgInt, " [-1; 0] ");
+    EXPECT_GOOD_TYPE(avgInt, " [-1; -1] ");
+    EXPECT_BAD_TYPE(avgInt, " [foo; 2] ");
+    EXPECT_BAD_TYPE(avgInt, " [100] ");
+
+    // avg(uint8) is struct{sum: uint64, count: int64}.
+    const auto avgUint = AggregateStateLogicalType(EAggregateFunction::Avg, SimpleLogicalType(ESimpleLogicalValueType::Uint8));
+    EXPECT_GOOD_TYPE(avgUint, " [256u; 2] ");
+    EXPECT_GOOD_TYPE(avgUint, " [0u; 0] ");
+    EXPECT_BAD_TYPE(avgUint, " [1; 0] ");
+    EXPECT_BAD_TYPE(avgUint, " [-1; 1] ");
+    EXPECT_BAD_TYPE(avgUint, " [foo; 2] ");
+    EXPECT_BAD_TYPE(avgUint, " [100] ");
+
+    // sum(double) is double.
+    const auto sumDouble = AggregateStateLogicalType(EAggregateFunction::Sum, SimpleLogicalType(ESimpleLogicalValueType::Double));
+    EXPECT_GOOD_TYPE(sumDouble, " 3.14 ");
+    EXPECT_BAD_TYPE(sumDouble, " foo ");
+
+    // min(int64) is Optional<int64>.
+    const auto minInt64 = AggregateStateLogicalType(EAggregateFunction::Min, SimpleLogicalType(ESimpleLogicalValueType::Int64));
+    EXPECT_GOOD_TYPE(minInt64, " 42 ");
+    EXPECT_GOOD_TYPE(minInt64, " # ");
+    EXPECT_BAD_TYPE(minInt64, " foo ");
 }
 
 ////////////////////////////////////////////////////////////////////////////////

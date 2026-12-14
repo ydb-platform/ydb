@@ -14,7 +14,9 @@ struct TSessionBase: public TThrRefBase {
         TIntrusivePtr<IRandomProvider> randomProvider,
         TIntrusivePtr<ITimeProvider> timeProvider,
         const TYqlOperationOptions& operationOptions,
-        const TOperationProgressWriter& progressWriter
+        TCredentials::TPtr credentials,
+        const TOperationProgressWriter& progressWriter,
+        const TSecureTmpStatePtr& useSecureTmp
     );
 
     virtual ~TSessionBase() = default;
@@ -26,7 +28,9 @@ struct TSessionBase: public TThrRefBase {
     const TIntrusivePtr<ITimeProvider> TimeProvider_;
     TString SessionId_;
     const TYqlOperationOptions OperationOptions_;
+    const TCredentials::TPtr Credentials_;
     const TOperationProgressWriter ProgressWriter_;
+    const TSecureTmpStatePtr UseSecureTmp_;
 };
 
 } // NYql

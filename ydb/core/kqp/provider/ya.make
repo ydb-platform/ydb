@@ -1,8 +1,10 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     read_attributes_utils.cpp
     rewrite_io_utils.cpp
+    sql_path_aliases.cpp
+    yql_kikimr_constraints.cpp
     yql_kikimr_datasink.cpp
     yql_kikimr_datasource.cpp
     yql_kikimr_exec.cpp
@@ -25,23 +27,46 @@ SRCS(
 )
 
 PEERDIR(
+    library/cpp/resource
     ydb/core/base
-    ydb/core/protos
     ydb/core/docapi
-    ydb/core/scheme
+    ydb/core/external_sources
+    ydb/core/kqp/common/pg_policy
+    ydb/core/kqp/common/simple
+    ydb/core/kqp/expr_nodes
+    ydb/core/kqp/opt/cbo
+    ydb/core/kqp/provider/generated_columns
     ydb/core/kqp/query_data
+    ydb/core/kqp/sql
+    ydb/core/kqp/tracing
+    ydb/core/local_indexes/bloom
+    ydb/core/protos
+    ydb/core/scheme
+    ydb/core/tx/columnshard/engines/storage/indexes/min_max/misc
+    ydb/core/util
     ydb/library/aclib
     ydb/library/aclib/protos
-    yql/essentials/types/binary_json
-    yql/essentials/types/dynumber
-    yql/essentials/core/services
-    yql/essentials/minikql
-    yql/essentials/public/decimal
+    ydb/library/table_digest
+    ydb/library/ydb_issue/proto
+    ydb/library/yql/dq/common
+    ydb/library/yql/dq/constraints
+    ydb/library/yql/dq/expr_nodes
+    ydb/library/yql/dq/opt
+    ydb/library/yql/providers/common/db_id_async_resolver
+    ydb/library/yql/providers/dq/common
+    ydb/library/yql/providers/dq/expr_nodes
+    ydb/library/yql/providers/dq/provider
     ydb/public/lib/scheme_types
     ydb/public/sdk/cpp/src/client/topic
     ydb/services/metadata/optimization
+    yql/essentials/core
     yql/essentials/core/expr_nodes
+    yql/essentials/core/langver
     yql/essentials/core/peephole_opt
+    yql/essentials/core/services
+    yql/essentials/core/sql_types
+    yql/essentials/core/type_ann
+    yql/essentials/minikql
     yql/essentials/parser/pg_wrapper/interface
     yql/essentials/providers/common/codec
     yql/essentials/providers/common/config
@@ -49,22 +74,21 @@ PEERDIR(
     yql/essentials/providers/common/proto
     yql/essentials/providers/common/provider
     yql/essentials/providers/common/schema/expr
-    ydb/library/yql/providers/dq/expr_nodes
+    yql/essentials/providers/common/transform
     yql/essentials/providers/pg/expr_nodes
     yql/essentials/providers/result/expr_nodes
     yql/essentials/providers/result/provider
-    yql/essentials/sql
-    yql/essentials/sql/v1
-    yql/essentials/sql/v1/lexer/antlr4
-    yql/essentials/sql/v1/lexer/antlr4_ansi
-    yql/essentials/sql/v1/proto_parser/antlr4
-    yql/essentials/sql/v1/proto_parser/antlr4_ansi
-    ydb/library/ydb_issue/proto
+    yql/essentials/public/decimal
     yql/essentials/public/issue
+    yql/essentials/sql
+    yql/essentials/sql/settings
+    yql/essentials/sql/v1/proto_parser
+    yql/essentials/sql/v1/translation
+    yql/essentials/types/binary_json
+    yql/essentials/types/dynumber
+    yql/essentials/utils
     yql/essentials/utils/log
 )
-
-YQL_LAST_ABI_VERSION()
 
 SRCDIR(yql/essentials/core/expr_nodes_gen)
 
@@ -105,8 +129,17 @@ ELSE()
 ENDIF()
 
 GENERATE_ENUM_SERIALIZATION(yql_kikimr_provider.h)
+GENERATE_ENUM_SERIALIZATION(yql_kikimr_gateway.h)
+
+RESOURCE(
+    ydb/library/yql/udfs/digest/aggregate.sql /lib/ydb/digest.sql
+)
 
 END()
+
+RECURSE(
+    generated_columns
+)
 
 RECURSE_FOR_TESTS(
     ut

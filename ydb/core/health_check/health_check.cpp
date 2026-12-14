@@ -12,6 +12,8 @@
 
 #include <util/random/shuffle.h>
 
+#include <ydb/core/base/bootstrapper_tablet_type.h>
+#include <ydb/core/base/bridge.h>
 #include <ydb/core/base/hive.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/statestorage.h>
@@ -33,10 +35,13 @@
 #include <ydb/core/sys_view/common/events.h>
 
 #include <ydb/public/api/grpc/ydb_monitoring_v1.grpc.pb.h>
+#include <ydb/public/api/protos/ydb_cms.pb.h>
 #include <regex>
 
 #include <ydb/library/actors/wilson/wilson_span.h>
 #include <ydb/library/wilson_ids/wilson.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::HEALTH
 
 static decltype(auto) make_vslot_tuple(const NKikimrBlobStorage::TVSlotId& id) {
     return std::make_tuple(id.GetNodeId(), id.GetPDiskId(), id.GetVSlotId());
@@ -57,10 +62,6 @@ struct std::hash<NKikimrBlobStorage::TVSlotId> {
     }
 };
 
-#define BLOG_CRIT(stream) LOG_CRIT_S(*TlsActivationContext, NKikimrServices::HEALTH, stream)
-#define BLOG_D(stream) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::HEALTH, stream)
-#define BLOG_TRACE(stream) LOG_TRACE_S(*TlsActivationContext, NKikimrServices::HEALTH, stream)
-
 namespace NKikimr::NHealthCheck {
 
 using namespace NActors;
@@ -74,6 +75,7 @@ using NNodeWhiteboard::TTabletId;
 
 const TString NONE = "none";
 const TString BLOCK_4_2 = "block-4-2";
+const TString BLOCK_8_2 = "block-8-2";
 const TString MIRROR_3_DC = "mirror-3-dc";
 
 void RemoveUnrequestedEntries(Ydb::Monitoring::SelfCheckResult& result, const Ydb::Monitoring::SelfCheckRequest& request) {
@@ -126,12 +128,14 @@ public:
         PoolState,
         GroupState,
         VDiskState,
+        VDiskNoData,
         PDiskState,
         NodeState,
         VDiskSpace,
         PDiskSpace,
         ComputeState,
         TabletState,
+        BootstrapTabletState,
         SystemTabletState,
         OverloadState,
         NodeClockSkew,
@@ -277,7 +281,7 @@ public:
     struct TSelfCheckResult {
         struct TIssueRecord {
             Ydb::Monitoring::IssueLog IssueLog;
-            ETags Tag;
+            ETags Tag = ETags::None;
         };
 
         Ydb::Monitoring::StatusFlag::Status OverallStatus = Ydb::Monitoring::StatusFlag::GREY;
@@ -411,6 +415,15 @@ public:
                           ETags setTag = ETags::None,
                           std::initializer_list<ETags> includeTags = {}) {
             ReportStatus(status, message, setTag, includeTags, IssueRecords);
+        }
+
+        // nothing is known, which is neither healthy nor failed
+        void ReportNoData(const TString& message, ETags setTag, std::initializer_list<ETags> includeTags = {}) {
+            ReportStatus(Ydb::Monitoring::StatusFlag::GREY, message, setTag, includeTags);
+            if (OverallStatus == Ydb::Monitoring::StatusFlag::GREEN) {
+                // ReportStatus(GREY) alone keeps GREEN, as GREY is the lowest status
+                OverallStatus = Ydb::Monitoring::StatusFlag::GREY;
+            }
         }
 
         bool HasTags(std::initializer_list<ETags> tags) const {
@@ -673,6 +686,7 @@ public:
     THashMap<TTabletId, TRequestResponse<TEvHive::TEvResponseHiveInfo>> HiveInfo;
     ui64 HiveNodeStatsToGo = 0;
     std::optional<TRequestResponse<TEvConsole::TEvListTenantsResponse>> ListTenants;
+    std::shared_ptr<const NKikimrConfig::TAppConfig> BootstrapConfigSnapshot;
     std::optional<TRequestResponse<TEvInterconnect::TEvNodesInfo>> NodesInfo;
     THashMap<TNodeId, const TEvInterconnect::TNodeInfo*> MergedNodeInfo;
     std::vector<std::unordered_set<TNodeId>> PileNumToNodeIds;
@@ -729,6 +743,8 @@ public:
     std::unordered_map<TGroupId, const NKikimrWhiteboard::TBSGroupStateInfo*> MergedBSGroupState;
 
     THashMap<ui64, TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResult>> NavigateKeySet;
+    std::optional<ui64> FilterDatabaseNavigateCookie;
+    TString SchemeCacheNavigateError;
 
     struct THintOverloadedShard {
         TTabletId TabletId;
@@ -755,6 +771,7 @@ public:
             TTabletId TabletId;
             TString Key;
             TMonotonic StartTime;
+            bool Cancelled = false;
         };
 
         std::unordered_map<TTabletId, TTabletState> TabletStates;
@@ -795,12 +812,22 @@ public:
             }
             return tabletId;
         }
+
+        bool CancelRequest(ui64 requestId) {
+            auto itRequest = RequestsInFlight.find(requestId);
+            if (itRequest == RequestsInFlight.end() || itRequest->second.Cancelled) {
+                return false;
+            }
+            itRequest->second.Cancelled = true;
+            return true;
+        }
     };
 
     TTabletRequestsState TabletRequests;
 
     TDuration Timeout = TDuration::MilliSeconds(HealthCheckConfig.GetTimeout());
     bool ReturnHints = false;
+    bool ReturnStorageHints = false;
     static constexpr TStringBuf STATIC_STORAGE_POOL_NAME = "static";
 
     bool IsSpecificDatabaseFilter() const {
@@ -813,6 +840,7 @@ public:
             Timeout = GetDuration(Request->Request.operation_params().operation_timeout());
         }
         ReturnHints = Request->Request.return_hints() && IsSpecificDatabaseFilter();
+        ReturnStorageHints = Request->Request.return_hints();
         TIntrusivePtr<TDomainsInfo> domains = AppData()->DomainsInfo;
         auto *domain = domains->GetDomain();
         DomainPath = "/" + domain->Name;
@@ -827,7 +855,7 @@ public:
             if (!FilterDatabase) {
                 ListTenants = RequestListTenants();
             } else {
-                RequestSchemeCacheNavigate(FilterDatabase);
+                FilterDatabaseNavigateCookie = RequestSchemeCacheNavigate(FilterDatabase);
             }
         }
 
@@ -849,6 +877,10 @@ public:
         }
 
         if (!IsSpecificDatabaseFilter()) {
+            Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
+                new NConsole::TEvConfigsDispatcher::TEvGetConfigRequest(NKikimrConsole::TConfigItem::BootstrapConfigItem),
+                IEventHandle::FlagTrackDelivery);
+            ++Requests;
             StateStorageInfo = TRequestResponse<TEvStateStorage::TEvListStateStorageResult>(Span.CreateChild(TComponentTracingLevels::TTablet::Detailed, "TEvStateStorage::TEvListStateStorageResult"));
             Send(MakeStateStorageProxyID(), new TEvStateStorage::TEvListStateStorage(), 0/*flags*/, 0/*cookie*/, Span.GetTraceId());
             SchemeBoardInfo = TRequestResponse<TEvStateStorage::TEvListSchemeBoardResult>(Span.CreateChild(TComponentTracingLevels::TTablet::Detailed, "TEvStateStorage::TEvListSchemeBoardResult"));
@@ -922,7 +954,8 @@ public:
 
                     auto groupId = vDisk.GetVDiskID().GetGroupID();
                     if (NeedWhiteboardInfoForGroup(groupId)) {
-                        BLOG_D("Requesting whiteboard for group " << groupId);
+                        YDB_LOG_DEBUG("Requesting whiteboard for group",
+                            {"groupId", groupId});
                         RequestStorageNode(vDisk.GetVDiskLocation().GetNodeID());
                     }
                 }
@@ -976,6 +1009,7 @@ public:
     STATEFN(StateWait) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvents::TEvUndelivered, Handle);
+            hFunc(NConsole::TEvConfigsDispatcher::TEvGetConfigResponse, Handle);
             hFunc(TEvInterconnect::TEvNodesInfo, Handle);
             hFunc(TEvConsole::TEvListTenantsResponse, Handle);
             hFunc(TEvHive::TEvResponseHiveNodeStats, Handle);
@@ -1006,12 +1040,15 @@ public:
 
     void RequestDone(const char* name) {
         --Requests;
-        BLOG_TRACE("RequestDone(" << name << "): remaining " << Requests);
+        YDB_LOG_TRACE("RequestDone",
+            {"name", name},
+            {"remainingRequests", Requests});
         if (Requests == 0) {
             ReplyAndPassAway();
         }
         if (Requests < 0) {
-            BLOG_CRIT("Requests < 0 in RequestDone(" << name << ")");
+            YDB_LOG_CRIT("Requests < 0 in RequestDone",
+                {"name", name});
         }
     }
 
@@ -1198,6 +1235,7 @@ public:
                 NKikimrWhiteboard::TVDiskStateInfo::kPDiskIdFieldNumber,
                 NKikimrWhiteboard::TVDiskStateInfo::kVDiskStateFieldNumber,
                 NKikimrWhiteboard::TVDiskStateInfo::kReplicatedFieldNumber,
+                NKikimrWhiteboard::TVDiskStateInfo::kDetailedReplicationStatusFieldNumber,
                 NKikimrWhiteboard::TVDiskStateInfo::kDiskSpaceFieldNumber,
         };
     }
@@ -1273,6 +1311,23 @@ public:
         }
     }
 
+    enum class EWhiteboardReplyState {
+        Received, // the node answered, a disk missing from the answer is a failure
+        Unreachable, // a request to the node was undelivered or its session dropped at least once, and no later retry answered
+        Missing, // no answer by the deadline, nothing is known about the disks of the node
+    };
+
+    template<typename TResponseMap>
+    EWhiteboardReplyState GetWhiteboardReplyState(const TResponseMap& responses, TNodeId nodeId) const {
+        if (auto it = responses.find(nodeId); it != responses.end() && it->second.IsOk()) {
+            return EWhiteboardReplyState::Received;
+        }
+        if (UnavailableStorageNodes.contains(nodeId)) {
+            return EWhiteboardReplyState::Unreachable;
+        }
+        return EWhiteboardReplyState::Missing;
+    }
+
     [[nodiscard]] TRequestResponse<TEvNodeWardenStorageConfig> RequestStorageConfig() {
         TRequestResponse<TEvNodeWardenStorageConfig> response(Span.CreateChild(TComponentTracingLevels::TTablet::Detailed, TypeName<TEvNodeWardenQueryStorageConfig>()));
         Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenQueryStorageConfig(false), 0/*flags*/, 0/*cookie*/, response.Span.GetTraceId());
@@ -1346,6 +1401,10 @@ public:
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
         ui32 nodeId = ev.Get()->Cookie;
+        if (ev->Get()->SourceType == NConsole::TEvConfigsDispatcher::EvGetConfigRequest) {
+            RequestDone("undelivered bootstrap config request");
+            return;
+        }
         TString error = "Undelivered";
         if (ev->Get()->SourceType == TEvWhiteboard::EvSystemStateRequest) {
             if (NodeSystemState.count(nodeId) && NodeSystemState[nodeId].Error(error)) {
@@ -1359,21 +1418,23 @@ public:
         }
         if (ev->Get()->SourceType == TEvWhiteboard::EvVDiskStateRequest) {
             if (NodeVDiskState.count(nodeId) && NodeVDiskState[nodeId].Error(error)) {
+                // the node stays unavailable unless a retry gets the reply
+                UnavailableStorageNodes.insert(nodeId);
                 if (RetryRequestNodeWhiteboard<TEvWhiteboard::TEvVDiskStateRequest>(nodeId)) {
                     NodeVDiskState.erase(nodeId);
                 } else {
                     RequestDone("undelivered of TEvVDiskStateRequest");
-                    UnavailableStorageNodes.insert(nodeId);
                 }
             }
         }
         if (ev->Get()->SourceType == TEvWhiteboard::EvPDiskStateRequest) {
             if (NodePDiskState.count(nodeId) && NodePDiskState[nodeId].Error(error)) {
+                // the node stays unavailable unless a retry gets the reply
+                UnavailableStorageNodes.insert(nodeId);
                 if (RetryRequestNodeWhiteboard<TEvWhiteboard::TEvPDiskStateRequest>(nodeId)) {
                     NodePDiskState.erase(nodeId);
                 } else {
                     RequestDone("undelivered of TEvPDiskStateRequest");
-                    UnavailableStorageNodes.insert(nodeId);
                 }
             }
         }
@@ -1400,19 +1461,21 @@ public:
             }
         }
         if (NodeVDiskState.count(nodeId) && NodeVDiskState[nodeId].Error(error)) {
+            // the node stays unavailable unless a retry gets the reply
+            UnavailableStorageNodes.insert(nodeId);
             if (RetryRequestNodeWhiteboard<TEvWhiteboard::TEvVDiskStateRequest>(nodeId)) {
                 NodeVDiskState.erase(nodeId);
             } else {
                 RequestDone("node disconnected with TEvVDiskStateRequest");
-                UnavailableStorageNodes.insert(nodeId);
             }
         }
         if (NodePDiskState.count(nodeId) && NodePDiskState[nodeId].Error(error)) {
+            // the node stays unavailable unless a retry gets the reply
+            UnavailableStorageNodes.insert(nodeId);
             if (RetryRequestNodeWhiteboard<TEvWhiteboard::TEvPDiskStateRequest>(nodeId)) {
                 NodePDiskState.erase(nodeId);
             } else {
                 RequestDone("node disconnected with TEvPDiskStateRequest");
-                UnavailableStorageNodes.insert(nodeId);
             }
         }
         if (NodeBSGroupState.count(nodeId) && NodeBSGroupState[nodeId].Error(error)) {
@@ -1472,8 +1535,9 @@ public:
                 GetPartitionStatsResult[tabletId].Error(error);
             }
             TabletRequests.TabletStates[tabletId].IsUnresponsive = true;
-            for (const auto& [requestId, requestState] : TabletRequests.RequestsInFlight) {
-                if (requestState.TabletId == tabletId) {
+            for (auto& [requestId, requestState] : TabletRequests.RequestsInFlight) {
+                if (requestState.TabletId == tabletId && !requestState.Cancelled) {
+                    requestState.Cancelled = true;
                     RequestDone("unsuccessful TEvClientConnected");
                 }
             }
@@ -1491,22 +1555,30 @@ public:
                         }
                     }
                     TString error = "Timeout";
-                    if (StoragePools && StoragePools->Error(error)) {
+                    if (StoragePools && StoragePools->Error(error) && TabletRequests.CancelRequest(TTabletRequestsState::RequestStoragePools)) {
                         RequestDone("TEvGetStoragePoolsRequest");
                     }
-                    if (Groups && Groups->Error(error)) {
+                    if (Groups && Groups->Error(error) && TabletRequests.CancelRequest(TTabletRequestsState::RequestGroups)) {
                         RequestDone("TEvGetGroupsRequest");
                     }
-                    if (VSlots && VSlots->Error(error)) {
+                    if (VSlots && VSlots->Error(error) && TabletRequests.CancelRequest(TTabletRequestsState::RequestVSlots)) {
                         RequestDone("TEvGetVSlotsRequest");
                     }
-                    if (PDisks && PDisks->Error(error)) {
+                    if (PDisks && PDisks->Error(error) && TabletRequests.CancelRequest(TTabletRequestsState::RequestPDisks)) {
                         RequestDone("TEvGetPDisksRequest");
                     }
                 }
                 break;
             case TimeoutFinal:
                 Span.Event("TimeoutFinal");
+                if (IsSpecificDatabaseFilter() && SchemeCacheNavigateError.empty()) {
+                    for (auto& [cookie, response] : NavigateKeySet) {
+                        if (response.Error("Timeout")) {
+                            SetSchemeCacheNavigateError(cookie, response.GetError());
+                            break;
+                        }
+                    }
+                }
                 ReplyAndPassAway();
                 break;
         }
@@ -1518,6 +1590,24 @@ public:
             return nodeId <= AppData()->DynamicNameserviceConfig->MaxStaticNodeId;
         } else {
             return true;
+        }
+    }
+
+    void Handle(NConsole::TEvConfigsDispatcher::TEvGetConfigResponse::TPtr& ev) {
+        BootstrapConfigSnapshot = ev->Get()->Config;
+        RequestBootstrapNodes();
+        RequestDone("TEvGetConfigResponse");
+    }
+
+    void RequestBootstrapNodes() {
+        if (BootstrapConfigSnapshot && NodesInfo->IsOk()) {
+            for (const auto& tablet : BootstrapConfigSnapshot->GetBootstrapConfig().GetTablet()) {
+                for (auto nodeId : tablet.GetNode()) {
+                    if (MergedNodeInfo.contains(nodeId)) {
+                        RequestComputeNode(nodeId);
+                    }
+                }
+            }
         }
     }
 
@@ -1541,6 +1631,7 @@ public:
                 }
             }
         }
+        RequestBootstrapNodes();
         RequestDone("TEvNodesInfo");
     }
 
@@ -1707,8 +1798,16 @@ public:
         }
     }
 
+    void SetSchemeCacheNavigateError(ui64 cookie, const TString& error) {
+        SchemeCacheNavigateError = TStringBuilder()
+            << "SchemeCache could not navigate the "
+            << (FilterDatabaseNavigateCookie == cookie ? "requested database: " : "shared database: ")
+            << error;
+    }
+
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
-        TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResult>& response = NavigateKeySet[ev->Get()->Request->Cookie];
+        const ui64 cookie = ev->Get()->Request->Cookie;
+        TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResult>& response = NavigateKeySet[cookie];
         if (!response.Set(std::move(ev))) {
             return;
         }
@@ -1762,8 +1861,12 @@ public:
                 }
             }
         } else {
-            BLOG_D("TEvNavigateKeySetResult error: " << response.GetError());
-            if (response.GetError() == "PathErrorUnknown") {
+            const TString error = response.GetError();
+            YDB_LOG_DEBUG("TEvNavigateKeySetResult",
+                {"error", error});
+            const bool specificDatabase = IsSpecificDatabaseFilter();
+            const bool requestedDatabase = FilterDatabaseNavigateCookie == cookie;
+            if (error == "PathErrorUnknown" && (!specificDatabase || requestedDatabase)) {
                 auto result = MakeHolder<TEvSelfCheckResult>();
                 result->Result.set_self_check_result(Ydb::Monitoring::SelfCheck_Result::SelfCheck_Result_UNSPECIFIED);
                 auto* issue = result->Result.add_issue_log();
@@ -1771,6 +1874,9 @@ public:
                 issue->set_status(Ydb::Monitoring::StatusFlag::GREY);
                 issue->set_message("Database does not exist");
                 return ReplyAndPassAway(std::move(result));
+            }
+            if (specificDatabase) {
+                SetSchemeCacheNavigateError(cookie, error);
             }
         }
         RequestDone("TEvNavigateKeySetResult");
@@ -2020,6 +2126,18 @@ public:
 
     static TString GetNodeLocation(const TEvInterconnect::TNodeInfo& nodeInfo) {
         return TStringBuilder() << nodeInfo.NodeId << '/' << nodeInfo.Host << ':' << nodeInfo.Port;
+    }
+
+    TString GetNodeDataCenterId(TNodeId nodeId) const {
+        auto itNodeInfo = MergedNodeInfo.find(nodeId);
+        if (itNodeInfo == MergedNodeInfo.end()) {
+            return {};
+        }
+        const TNodeLocation& location = itNodeInfo->second->Location;
+        if (!location.HasKey(TNodeLocation::TKeys::DataCenter)) {
+            return {};
+        }
+        return location.GetDataCenterId();
     }
 
     static void Check(TSelfCheckContext& context, const NKikimrWhiteboard::TSystemStateInfo::TPoolStats& poolStats) {
@@ -2312,6 +2430,63 @@ public:
         }
     }
 
+    Ydb::Monitoring::StatusFlag::Status FillBootstrapTablets(TSelfCheckContext context) {
+        using TFlag = Ydb::Monitoring::StatusFlag;
+        if (BootstrapConfigSnapshot && NodesInfo->IsOk() && context.Location.database().name() == DomainPath) {
+            const auto* bridge = GetBridgeInfo();
+            const auto* primary = bridge ? bridge->PrimaryPile : nullptr;
+            for (const auto& tablet : BootstrapConfigSnapshot->GetBootstrapConfig().GetTablet()) {
+                TVector<TNodeId> nodes(tablet.GetNode().begin(), tablet.GetNode().end());
+                SortUnique(nodes);
+                size_t reachable = 0;
+                bool primaryReachable = false;
+                for (auto nodeId : nodes) {
+                    const auto it = NodeSystemState.find(nodeId);
+                    if (it != NodeSystemState.end() && it->second.IsOk()) {
+                        ++reachable;
+                        if (primary && bridge->GetPileForNode(nodeId) == primary) {
+                            primaryReachable = true;
+                        }
+                    }
+                }
+                const bool missingPrimary = primary && !primaryReachable;
+                if (nodes.empty() || (reachable == nodes.size() && !missingPrimary)) {
+                    continue;
+                }
+
+                // CheckBootPermitted uses the participating majority, capped at three.
+                // Whiteboard only reports node reachability, so use the configured participant count.
+                const size_t immediateBootQuorum = Min<size_t>(nodes.size() / 2 + 1, 3);
+                auto status = TFlag::BLUE;
+                if (reachable == 0 || missingPrimary) {
+                    status = TFlag::RED;
+                } else if (reachable == 1) {
+                    status = TFlag::ORANGE;
+                } else if (reachable < immediateBootQuorum) {
+                    status = TFlag::YELLOW;
+                }
+                TSelfCheckContext tabletContext(&context, "TABLET");
+                auto* location = tabletContext.Location.mutable_compute()->mutable_tablet();
+                const auto& info = tablet.GetInfo();
+                const auto type = TryBootstrapperTypeToTabletType(tablet.GetType());
+                location->set_type(type == TTabletTypes::TypeInvalid
+                    ? NKikimrConfig::TBootstrap::ETabletType_Name(tablet.GetType())
+                    : TTabletTypes::EType_Name(type));
+                location->set_count(1);
+                location->add_id(ToString(info.GetTabletID()));
+                if (missingPrimary) {
+                    tabletContext.Location.mutable_compute()->mutable_pile()->set_name(primary->Name);
+                    tabletContext.ReportStatus(status, TStringBuilder() << "No reachable bootstrap nodes in the primary pile for tablet "
+                        << info.GetTabletID(), ETags::BootstrapTabletState);
+                    continue;
+                }
+                tabletContext.ReportStatus(status, TStringBuilder() << "Bootstrap nodes reachable for tablet " << info.GetTabletID()
+                    << ": " << reachable << " of " << nodes.size(), ETags::BootstrapTabletState);
+            }
+        }
+        return context.GetOverallStatus();
+    }
+
     void FillCompute(TDatabaseState& databaseState, Ydb::Monitoring::ComputeStatus& computeStatus, TSelfCheckContext context) {
         TVector<TNodeId>* computeNodeIds = &databaseState.ComputeNodeIds;
         if (databaseState.ResourcePathId
@@ -2372,13 +2547,13 @@ public:
             context.ReportStatus(systemStatus, "Compute has issues with system tablets", ETags::ComputeState, {ETags::SystemTabletState});
         }
         FillComputeDatabaseQuota(databaseState, computeStatus, {&context, "COMPUTE_QUOTA"});
-        Ydb::Monitoring::StatusFlag::Status tabletsStatus = Ydb::Monitoring::StatusFlag::GREEN;
+        auto tabletsStatus = MaxStatus(Ydb::Monitoring::StatusFlag::GREEN, FillBootstrapTablets({&context}));
         computeNodeIds->push_back(0); // for tablets without node
         for (TNodeId nodeId : *computeNodeIds) {
             tabletsStatus = MaxStatus(tabletsStatus, FillTablets(databaseState, nodeId, *computeStatus.mutable_tablets(), context));
         }
         if (tabletsStatus != Ydb::Monitoring::StatusFlag::GREEN) {
-            context.ReportStatus(tabletsStatus, "Compute has issues with tablets", ETags::ComputeState, {ETags::TabletState});
+            context.ReportStatus(tabletsStatus, "Compute has issues with tablets", ETags::ComputeState, {ETags::TabletState, ETags::BootstrapTabletState});
         }
         if (ReturnHints) {
             auto schemeShardId = databaseState.SchemeShardId;
@@ -2578,25 +2753,6 @@ public:
         storagePDiskStatus.set_overall(context.GetOverallStatus());
     }
 
-    static Ydb::Monitoring::StatusFlag::Status GetFlagFromBSPDiskSpaceColor(NKikimrBlobStorage::TPDiskSpaceColor::E flag) {
-        switch (flag) {
-            case NKikimrBlobStorage::TPDiskSpaceColor::GREEN:
-            case NKikimrBlobStorage::TPDiskSpaceColor::CYAN:
-                return Ydb::Monitoring::StatusFlag::GREEN;
-            case NKikimrBlobStorage::TPDiskSpaceColor::LIGHT_YELLOW:
-            case NKikimrBlobStorage::TPDiskSpaceColor::YELLOW:
-                return Ydb::Monitoring::StatusFlag::YELLOW;
-            case NKikimrBlobStorage::TPDiskSpaceColor::LIGHT_ORANGE:
-            case NKikimrBlobStorage::TPDiskSpaceColor::PRE_ORANGE:
-            case NKikimrBlobStorage::TPDiskSpaceColor::ORANGE:
-                return Ydb::Monitoring::StatusFlag::ORANGE;
-            case NKikimrBlobStorage::TPDiskSpaceColor::RED:
-                return Ydb::Monitoring::StatusFlag::RED;
-            default:
-                return Ydb::Monitoring::StatusFlag::UNSPECIFIED;
-        }
-    }
-
     static Ydb::Monitoring::StatusFlag::Status GetFlagFromWhiteboardFlag(NKikimrWhiteboard::EFlag flag) {
         switch (flag) {
             case NKikimrWhiteboard::EFlag::Green:
@@ -2610,6 +2766,21 @@ public:
             default:
                 return Ydb::Monitoring::StatusFlag::UNSPECIFIED;
         }
+    }
+
+    static bool IsPhantomOnly(const NKikimrWhiteboard::TVDiskStateInfo& vDiskInfo) {
+        return vDiskInfo.HasDetailedReplicationStatus()
+            && vDiskInfo.GetDetailedReplicationStatus() == NKikimrWhiteboard::TVDiskDetailedReplicationStatus::PhantomsOnly;
+    }
+
+    static bool IsPhantomOnly(const NKikimrSysView::TVSlotEntry* vSlot) {
+        return vSlot->GetInfo().HasPhantomOnly() && vSlot->GetInfo().GetPhantomOnly();
+    }
+
+    static void ReportPhantomOnlyHint(TSelfCheckContext& context) {
+        TSelfCheckContext hintContext(&context, "HINT-PHANTOM-ONLY-VDISK");
+        hintContext.ReportStatus(Ydb::Monitoring::StatusFlag::UNSPECIFIED,
+            "Only phantom blobs remain to replicate");
     }
 
     void FillVDiskStatus(const NKikimrSysView::TVSlotEntry* vSlot, Ydb::Monitoring::StorageVDiskStatus& storageVDiskStatus, TSelfCheckContext context) {
@@ -2676,12 +2847,19 @@ public:
                 break;
             }
             case NKikimrBlobStorage::REPLICATING: { // the disk accepts queries, but not all the data was replicated
+                if (ReturnStorageHints && IsPhantomOnly(vSlot)) {
+                    ReportPhantomOnlyHint(context);
+                }
                 context.ReportStatus(Ydb::Monitoring::StatusFlag::BLUE, TStringBuilder() << "Replication in progress", ETags::VDiskState);
                 storageVDiskStatus.set_overall(context.GetOverallStatus());
                 return;
             }
             case NKikimrBlobStorage::INIT_PENDING:
             case NKikimrBlobStorage::READY: { // the disk is fully operational and does not affect group fault tolerance
+                // VDisk with only phantom blobs remaining may be reported as ready one
+                if (ReturnStorageHints && IsPhantomOnly(vSlot)) {
+                    ReportPhantomOnlyHint(context);
+                }
                 context.ReportStatus(Ydb::Monitoring::StatusFlag::GREEN);
             }
         }
@@ -2728,6 +2906,7 @@ public:
         context.Location.mutable_storage()->mutable_pool()->mutable_group()->mutable_vdisk()->mutable_pdisk()->begin()->set_path(pDiskInfo.path());
         storagePDiskStatus.set_id(pDiskId);
 
+        const auto replyState = GetWhiteboardReplyState(NodePDiskState, pDiskInfo.nodeid());
         if (pDiskInfo.HasState()) {
             ReportPDiskState(pDiskInfo.GetState(), context);
 
@@ -2742,8 +2921,11 @@ public:
                     context.ReportStatus(Ydb::Monitoring::StatusFlag::YELLOW, "Available size is less than 12%", ETags::PDiskSpace);
                 }
             }
+        } else if (replyState == EWhiteboardReplyState::Missing) {
+            // the node did not answer in time, so nothing is known about its disk
+            context.ReportNoData("PDisk has no data", ETags::PDiskState);
         } else {
-            if (UnavailableStorageNodes.count(pDiskInfo.nodeid()) != 0) {
+            if (replyState == EWhiteboardReplyState::Unreachable) {
                 TSelfCheckContext nodeContext(&context, "STORAGE_NODE");
                 nodeContext.Location.mutable_storage()->clear_pool();
                 nodeContext.Location.mutable_storage()->mutable_node()->set_id(pDiskInfo.nodeid());
@@ -2769,7 +2951,8 @@ public:
         storagePDiskStatus.set_overall(context.GetOverallStatus());
     }
 
-    void FillVDiskStatusWithWhiteboard(const TString& vDiskId, const NKikimrWhiteboard::TVDiskStateInfo& vDiskInfo, Ydb::Monitoring::StorageVDiskStatus& storageVDiskStatus, TSelfCheckContext context) {
+    // returns true if nothing is known about the disk, because its node did not answer in time
+    bool FillVDiskStatusWithWhiteboard(const TString& vDiskId, const NKikimrWhiteboard::TVDiskStateInfo& vDiskInfo, Ydb::Monitoring::StorageVDiskStatus& storageVDiskStatus, TSelfCheckContext context) {
         if (context.Location.mutable_storage()->mutable_pool()->mutable_group()->mutable_vdisk()->mutable_id()->empty()) {
             context.Location.mutable_storage()->mutable_pool()->mutable_group()->mutable_vdisk()->add_id();
         }
@@ -2783,12 +2966,24 @@ public:
         }
 
         if (!vDiskInfo.HasVDiskState()) {
+            // a known PDisk state failure is evidence, it stays a failure of the VDisk
+            const bool pDiskFailed = context.FindMaxStatus({ETags::PDiskState}) == Ydb::Monitoring::StatusFlag::RED;
+            if (vDiskInfo.HasNodeId() && !pDiskFailed
+                    && GetWhiteboardReplyState(NodeVDiskState, vDiskInfo.GetNodeId()) == EWhiteboardReplyState::Missing)
+            {
+                // a healthy PDisk tells nothing about the VDisk itself
+                context.ReportNoData("VDisk has no data",
+                                     ETags::VDiskNoData,
+                                     {ETags::PDiskState});
+                storageVDiskStatus.set_overall(context.GetOverallStatus());
+                return true;
+            }
             context.ReportStatus(Ydb::Monitoring::StatusFlag::RED,
                                  TStringBuilder() << "VDisk is not available",
                                  ETags::VDiskState,
                                  {ETags::PDiskState});
             storageVDiskStatus.set_overall(context.GetOverallStatus());
-            return;
+            return false;
         }
 
         switch (vDiskInfo.GetVDiskState()) {
@@ -2802,7 +2997,7 @@ public:
                                      TStringBuilder() << "VDisk state is " << NKikimrWhiteboard::EVDiskState_Name(vDiskInfo.GetVDiskState()),
                                      ETags::VDiskState);
                 storageVDiskStatus.set_overall(context.GetOverallStatus());
-                return;
+                return false;
             case NKikimrWhiteboard::EVDiskState::LocalRecoveryError:
             case NKikimrWhiteboard::EVDiskState::SyncGuidRecoveryError:
             case NKikimrWhiteboard::EVDiskState::PDiskError:
@@ -2811,20 +3006,27 @@ public:
                                      ETags::VDiskState,
                                      {ETags::PDiskState});
                 storageVDiskStatus.set_overall(context.GetOverallStatus());
-                return;
+                return false;
         }
 
         if (!vDiskInfo.GetReplicated()) {
             context.IssueRecords.clear();
+            if (ReturnStorageHints && IsPhantomOnly(vDiskInfo)) {
+                ReportPhantomOnlyHint(context);
+            }
             context.ReportStatus(Ydb::Monitoring::StatusFlag::BLUE, "Replication in progress", ETags::VDiskState);
             storageVDiskStatus.set_overall(context.GetOverallStatus());
-            return;
+            return false;
         }
 
         if (vDiskInfo.HasDiskSpace()) {
             switch(vDiskInfo.GetDiskSpace()) {
-                case NKikimrWhiteboard::EFlag::Green:
-                    if (context.IssueRecords.size() == 0) {
+                case NKikimrWhiteboard::EFlag::Green: {
+                    // a PDisk without data is not a reason to call a received VDisk degraded
+                    const bool onlyUnknownPDisk = std::ranges::all_of(context.IssueRecords, [](const auto& record) {
+                        return record.IssueLog.status() == Ydb::Monitoring::StatusFlag::GREY;
+                    });
+                    if (onlyUnknownPDisk) {
                         context.ReportStatus(Ydb::Monitoring::StatusFlag::GREEN);
                     } else {
                         context.ReportStatus(context.IssueRecords.begin()->IssueLog.status(),
@@ -2833,6 +3035,7 @@ public:
                                             {ETags::PDiskSpace});
                     }
                     break;
+                }
                 case NKikimrWhiteboard::EFlag::Red:
                     context.ReportStatus(GetFlagFromWhiteboardFlag(vDiskInfo.GetDiskSpace()),
                                          TStringBuilder() << "DiskSpace is " << NKikimrWhiteboard::EFlag_Name(vDiskInfo.GetDiskSpace()),
@@ -2848,26 +3051,73 @@ public:
             }
         }
 
+        // VDisk with only phantom blobs remaining may be reported as replicated one; the hint is reported after the
+        // status is evaluated as it must not affect it
+        if (ReturnStorageHints && IsPhantomOnly(vDiskInfo)) {
+            ReportPhantomOnlyHint(context);
+        }
+
         storageVDiskStatus.set_overall(context.GetOverallStatus());
+        return false;
     }
 
     class TGroupChecker {
+        using TRealms = TStackVec<std::pair<ui32, int>>;
+
         TString ErasureSpecies;
         bool LayoutCorrect;
         int FailedDisks = 0;
         std::array<int, Ydb::Monitoring::StatusFlag::Status_ARRAYSIZE> DisksColors = {};
-        TStackVec<std::pair<ui32, int>> FailedRealms;
+        TRealms FailedRealms;
+        // disks that did not answer in time: they are not known to be failed
+        int UnknownDisks = 0;
+        TRealms UnknownRealms;
         ETags Tag;
 
-        void IncrementFor(ui32 realm) {
-            auto itRealm = FindIf(FailedRealms, [realm](const std::pair<ui32, int>& p) -> bool {
+        struct TVerdict {
+            Ydb::Monitoring::StatusFlag::Status Status = Ydb::Monitoring::StatusFlag::GREEN;
+            const char* Message = nullptr;
+        };
+
+        static void IncrementFor(TRealms& realms, ui32 realm, int count = 1) {
+            auto itRealm = FindIf(realms, [realm](const std::pair<ui32, int>& p) -> bool {
                 return p.first == realm;
             });
-            if (itRealm == FailedRealms.end()) {
-                itRealm = FailedRealms.insert(FailedRealms.end(), { realm, 1 });
+            if (itRealm == realms.end()) {
+                realms.insert(realms.end(), { realm, count });
             } else {
-                itRealm->second++;
+                itRealm->second += count;
             }
+        }
+
+        TVerdict GetVerdict(int failedDisks, const TRealms& failedRealms) const {
+            const auto degraded = [&]() -> TVerdict {
+                return {DisksColors[Ydb::Monitoring::StatusFlag::BLUE] == failedDisks
+                    ? Ydb::Monitoring::StatusFlag::BLUE
+                    : Ydb::Monitoring::StatusFlag::YELLOW, "Group degraded"};
+            };
+            if (ErasureSpecies == NONE) {
+                if (failedDisks > 0) {
+                    return {Ydb::Monitoring::StatusFlag::RED, "Group failed"};
+                }
+            } else if (ErasureSpecies == BLOCK_4_2 || ErasureSpecies == BLOCK_8_2) {
+                if (failedDisks > 2) {
+                    return {Ydb::Monitoring::StatusFlag::RED, "Group failed"};
+                } else if (failedDisks > 1) {
+                    return {Ydb::Monitoring::StatusFlag::ORANGE, "Group has no redundancy"};
+                } else if (failedDisks > 0) {
+                    return degraded();
+                }
+            } else if (ErasureSpecies == MIRROR_3_DC) {
+                if (failedRealms.size() > 2 || (failedRealms.size() == 2 && failedRealms[0].second > 1 && failedRealms[1].second > 1)) {
+                    return {Ydb::Monitoring::StatusFlag::RED, "Group failed"};
+                } else if (failedRealms.size() == 2) {
+                    return {Ydb::Monitoring::StatusFlag::ORANGE, "Group has no redundancy"};
+                } else if (failedDisks > 0) {
+                    return degraded();
+                }
+            }
+            return {};
         }
 
     public:
@@ -2884,7 +3134,7 @@ public:
                 // No yellow or orange status here - this is intentional - they are used when a disk is running out of space, but is currently available
                 case Ydb::Monitoring::StatusFlag::RED: // disk is bad, probably not available
                 case Ydb::Monitoring::StatusFlag::GREY: // the status is absent, the disk is not available
-                    IncrementFor(realm);
+                    IncrementFor(FailedRealms, realm);
                     ++FailedDisks;
                     break;
                 default:
@@ -2892,52 +3142,61 @@ public:
             }
         }
 
-        void ReportStatus(TSelfCheckContext& context) const {
+        // the disk did not answer in time, so it is neither healthy nor known to be failed
+        void AddUnknownVDisk(ui32 realm) {
+            IncrementFor(UnknownRealms, realm);
+            ++UnknownDisks;
+        }
+
+        // the verdict if every disk with no data had failed
+        TVerdict GetPessimisticVerdict() const {
+            TRealms realms = FailedRealms;
+            for (const auto& [realm, count] : UnknownRealms) {
+                IncrementFor(realms, realm, count);
+            }
+            return GetVerdict(FailedDisks + UnknownDisks, realms);
+        }
+
+        Ydb::Monitoring::StatusFlag::Status ReportStatus(TSelfCheckContext& context) const {
             context.OverallStatus = Ydb::Monitoring::StatusFlag::GREEN;
             if (!LayoutCorrect) {
                 context.ReportStatus(Ydb::Monitoring::StatusFlag::ORANGE, "Group layout is incorrect", Tag);
             }
-            if (ErasureSpecies == NONE) {
-                if (FailedDisks > 0) {
-                    context.ReportStatus(Ydb::Monitoring::StatusFlag::RED, "Group failed", Tag, {ETags::VDiskState});
-                }
-            } else if (ErasureSpecies == BLOCK_4_2) {
-                if (FailedDisks > 2) {
-                    context.ReportStatus(Ydb::Monitoring::StatusFlag::RED, "Group failed", Tag, {ETags::VDiskState});
-                } else if (FailedDisks > 1) {
-                    context.ReportStatus(Ydb::Monitoring::StatusFlag::ORANGE, "Group has no redundancy", Tag, {ETags::VDiskState});
-                } else if (FailedDisks > 0) {
-                    if (DisksColors[Ydb::Monitoring::StatusFlag::BLUE] == FailedDisks) {
-                        context.ReportStatus(Ydb::Monitoring::StatusFlag::BLUE, "Group degraded", Tag, {ETags::VDiskState});
-                    } else {
-                        context.ReportStatus(Ydb::Monitoring::StatusFlag::YELLOW, "Group degraded", Tag, {ETags::VDiskState});
-                    }
-                }
-            } else if (ErasureSpecies == MIRROR_3_DC) {
-                if (FailedRealms.size() > 2 || (FailedRealms.size() == 2 && FailedRealms[0].second > 1 && FailedRealms[1].second > 1)) {
-                    context.ReportStatus(Ydb::Monitoring::StatusFlag::RED, "Group failed", Tag, {ETags::VDiskState});
-                } else if (FailedRealms.size() == 2) {
-                    context.ReportStatus(Ydb::Monitoring::StatusFlag::ORANGE, "Group has no redundancy", Tag, {ETags::VDiskState});
-                } else if (FailedDisks > 0) {
-                    if (DisksColors[Ydb::Monitoring::StatusFlag::BLUE] == FailedDisks) {
-                        context.ReportStatus(Ydb::Monitoring::StatusFlag::BLUE, "Group degraded", Tag, {ETags::VDiskState});
-                    } else {
-                        context.ReportStatus(Ydb::Monitoring::StatusFlag::YELLOW, "Group degraded", Tag, {ETags::VDiskState});
-                    }
+            const TVerdict known = GetVerdict(FailedDisks, FailedRealms);
+            if (known.Message) {
+                context.ReportStatus(known.Status, known.Message, Tag, {ETags::VDiskState});
+            }
+            if (UnknownDisks > 0) {
+                // unknown disks never make the group worse, they only show what it could be
+                if (GetPessimisticVerdict().Status > known.Status) {
+                    context.ReportNoData("Group has disks with no data", Tag, {ETags::VDiskNoData});
                 }
             }
+            return known.Status;
         }
     };
+
+    const TBridgeInfo* GetBridgeInfo() const {
+        return NodeWardenStorageConfig && NodeWardenStorageConfig->IsOk()
+            ? NodeWardenStorageConfig->Get()->BridgeInfo.get() : nullptr;
+    }
+
+    const TBridgeInfo::TPile* FindCurrentPile(TBridgePileId pileId) const {
+        const auto* bridgeInfo = GetBridgeInfo();
+        const auto* pile = bridgeInfo ? bridgeInfo->FindPile(pileId) : nullptr;
+        return pile && !pile->IsFreeSlot ? pile : nullptr;
+    }
 
     void FillGroupStatusWithWhiteboard(TGroupId groupId, const NKikimrWhiteboard::TBSGroupStateInfo& groupInfo, Ydb::Monitoring::StorageGroupStatus& storageGroupStatus, TSelfCheckContext context) {
         if (context.Location.mutable_storage()->mutable_pool()->mutable_group()->mutable_id()->empty()) {
             context.Location.mutable_storage()->mutable_pool()->mutable_group()->add_id();
         }
         context.Location.mutable_storage()->mutable_pool()->mutable_group()->set_id(0, ToString(groupId));
-        if (groupInfo.HasBridgePileId() && NodeWardenStorageConfig && NodeWardenStorageConfig->Get()->BridgeInfo) {
+        if (groupInfo.HasBridgePileId()) {
             const auto& pileId = TBridgePileId::FromProto(&groupInfo, &NKikimrWhiteboard::TBSGroupStateInfo::GetBridgePileId);
-            const auto& pile = NodeWardenStorageConfig->Get()->BridgeInfo->GetPile(pileId)->Name;
-            context.Location.mutable_storage()->mutable_pool()->mutable_group()->mutable_pile()->set_name(pile);
+            if (const auto* pile = FindCurrentPile(pileId)) {
+                context.Location.mutable_storage()->mutable_pool()->mutable_group()->mutable_pile()->set_name(pile->Name);
+            }
         }
         storageGroupStatus.set_id(ToString(groupId));
         TGroupChecker checker(groupInfo.erasurespecies());
@@ -2963,16 +3222,23 @@ public:
                 context.Location.mutable_storage()->mutable_node()->clear_port();
             }
             Ydb::Monitoring::StorageVDiskStatus& vDiskStatus = *storageGroupStatus.add_vdisks();
-            FillVDiskStatusWithWhiteboard(vDiskId, itVDisk != MergedVDiskState.end() ? *itVDisk->second : NKikimrWhiteboard::TVDiskStateInfo(), vDiskStatus, {&context, "VDISK"});
-            checker.AddVDiskStatus(vDiskStatus.overall(), protoVDiskId.ring());
+            if (FillVDiskStatusWithWhiteboard(vDiskId, itVDisk != MergedVDiskState.end() ? *itVDisk->second : NKikimrWhiteboard::TVDiskStateInfo(), vDiskStatus, {&context, "VDISK"})) {
+                checker.AddUnknownVDisk(protoVDiskId.ring());
+            } else {
+                checker.AddVDiskStatus(vDiskStatus.overall(), protoVDiskId.ring());
+            }
         }
 
         context.Location.mutable_storage()->clear_node(); // group doesn't have node
         context.OverallStatus = MinStatus(context.OverallStatus, Ydb::Monitoring::StatusFlag::YELLOW);
         checker.ReportStatus(context);
 
-        BLOG_D("Group " << groupId << " has status " << context.GetOverallStatus());
+        YDB_LOG_DEBUG("Group status",
+            {"groupId", groupId},
+            {"status", context.GetOverallStatus()});
         storageGroupStatus.set_overall(context.GetOverallStatus());
+        // the pool counts disks with no data as failed, as it did before they were told apart from failed disks
+        context.SetOverallStatus(MaxStatus(context.GetOverallStatus(), checker.GetPessimisticVerdict().Status));
     }
 
     static const int MERGING_IGNORE_SIZE = 4;
@@ -2981,12 +3247,42 @@ public:
         std::unordered_map<ETags, TList<TSelfCheckContext::TIssueRecord>> recordsMap;
         std::unordered_set<TString> removeIssuesIds;
         std::unordered_map<TString, TSelfCheckContext::TIssueRecord*> issueById;
+        // the issues merged into other ones, mapped to the issue they were merged into
+        std::unordered_map<TString, TString> mergedIssueIds;
 
         TMergeIssuesContext(TList<TSelfCheckContext::TIssueRecord>& records) {
             for (auto it = records.begin(); it != records.end(); ) {
                 auto move = it++;
                 issueById.emplace(move->IssueLog.id(), &(*move));
                 recordsMap[move->Tag].splice(recordsMap[move->Tag].end(), records, move);
+            }
+        }
+
+        TString GetMergedIssueId(TString id) const {
+            std::unordered_set<TString> visited; // the same issue may take part in several merges, don't loop
+            for (auto it = mergedIssueIds.find(id); it != mergedIssueIds.end() && visited.insert(id).second; it = mergedIssueIds.find(id)) {
+                id = it->second;
+            }
+            return id;
+        }
+
+        // an issue may be the reason of several upper issues, and only one of them owns it during the merge,
+        // so the others have to follow it to the issue it was merged into
+        void RedirectMergedReasons(TList<TSelfCheckContext::TIssueRecord>& records) {
+            if (mergedIssueIds.empty()) {
+                return;
+            }
+            for (auto& record : records) {
+                auto reasons = record.IssueLog.mutable_reason();
+                std::unordered_set<TString> reasonIds;
+                for (auto reasonIt = reasons->begin(); reasonIt != reasons->end(); ) {
+                    *reasonIt = GetMergedIssueId(*reasonIt);
+                    if (reasonIds.insert(*reasonIt).second) {
+                        reasonIt++;
+                    } else {
+                        reasonIt = reasons->erase(reasonIt);
+                    }
+                }
             }
         }
 
@@ -3048,7 +3344,8 @@ public:
                             message = std::regex_replace(message.c_str(), std::regex("^Group "), "Groups ");
                             break;
                         }
-                        case ETags::VDiskState: {
+                        case ETags::VDiskState:
+                        case ETags::VDiskNoData: {
                             message = std::regex_replace(message.c_str(), std::regex("^VDisk has "), "VDisks have ");
                             message = std::regex_replace(message.c_str(), std::regex("^VDisk is "), "VDisks are ");
                             message = std::regex_replace(message.c_str(), std::regex("^VDisk "), "VDisks ");
@@ -3078,11 +3375,17 @@ public:
                 }
                 if (IsBridgeMode(TActivationContext::AsActorContext()) && it->Tag == ETags::GroupState) {
                     if (it->IssueLog.reason_size() == 1) {
-                        const auto& reason = issueById[it->IssueLog.reason(0)]->IssueLog;
-                        if (message.find("in pile") == std::string::npos) {
-                            message = TStringBuilder() << reason.message() <<  " in pile " << reason.location().storage().pool().group().pile().name();
+                        const auto& reason = *issueById[it->IssueLog.reason(0)];
+                        const auto& pile = reason.IssueLog.location().storage().pool().group().pile();
+                        if (!pile.name().empty()) {
+                            if (reason.Tag == ETags::BridgeGroupState) {
+                                // Keep both the aggregate diagnosis and the affected pile in the metric message.
+                                message = TStringBuilder() << message << " (affected pile: " << pile.name() << ')';
+                            } else if (message.find("in pile") == std::string::npos) {
+                                message = TStringBuilder() << reason.IssueLog.message() << " in pile " << pile.name();
+                            }
+                            it->IssueLog.mutable_location()->mutable_storage()->mutable_pool()->mutable_group()->mutable_pile()->CopyFrom(pile);
                         }
-                        it->IssueLog.mutable_location()->mutable_storage()->mutable_pool()->mutable_group()->mutable_pile()->CopyFrom(reason.location().storage().pool().group().pile());
                     }
                 }
                 if (IsBridgeMode(TActivationContext::AsActorContext()) && (it->Tag == ETags::PoolState || it->Tag == ETags::StorageState)) {
@@ -3104,6 +3407,7 @@ public:
             for(auto it = recordsMap.begin(); it != recordsMap.end(); ++it) {
                 records.splice(records.end(), it->second);
             }
+            RedirectMergedReasons(records);
             RemoveUnlinkIssues(records);
             RenameMergingIssues(records);
         }
@@ -3113,15 +3417,90 @@ public:
         }
     };
 
-    bool FindRecordsForMerge(TList<TSelfCheckContext::TIssueRecord>& records, TList<TSelfCheckContext::TIssueRecord>& similar, TList<TSelfCheckContext::TIssueRecord>& merged) {
+    enum class EDiskMergeScope {
+        Node, // only the disks of the same node are merged together
+        DataCenter, // the disks of the whole data center are merged together
+    };
+
+    bool IsMirror3DcGroup(TStringBuf groupId) const {
+        ui32 id;
+        if (!TryFromString(groupId, id)) {
+            return false;
+        }
+        auto itGroup = GroupState.find(id);
+        return itGroup != GroupState.end() && itGroup->second.ErasureSpecies == MIRROR_3_DC;
+    }
+
+    // a vdisk id is "<group>-<generation>-<failRealm>-<failDomain>-<vdisk>", see GetVDiskId()
+    // fail realms are data centers only in mirror-3-dc groups, so the key is empty for other erasures
+    TString GetFailRealmKey(TStringBuf vDiskId) const {
+        TStringBuf groupId = vDiskId.NextTok('-');
+        vDiskId.NextTok('-'); // group generation is the same for all the vdisks of a group
+        TStringBuf failRealm = vDiskId.NextTok('-');
+        if (groupId.empty() || failRealm.empty() || !IsMirror3DcGroup(groupId)) {
+            return {};
+        }
+        return TStringBuilder() << groupId << '-' << failRealm;
+    }
+
+    TString GetRecordDataCenter(const TSelfCheckContext::TIssueRecord& record) const {
+        return GetNodeDataCenterId(record.IssueLog.location().storage().node().id());
+    }
+
+    bool AreDisksInSameMergeScope(EDiskMergeScope scope, const TSelfCheckContext::TIssueRecord& first, const TSelfCheckContext::TIssueRecord& second) const {
+        switch (scope) {
+            case EDiskMergeScope::DataCenter: {
+                TString dataCenter = GetRecordDataCenter(first);
+                return dataCenter && dataCenter == GetRecordDataCenter(second);
+            }
+            case EDiskMergeScope::Node: {
+                return first.IssueLog.location().storage().node().id() == second.IssueLog.location().storage().node().id();
+            }
+        }
+    }
+
+    static bool IsVDiskTag(ETags tag) {
+        return tag == ETags::VDiskState || tag == ETags::VDiskNoData;
+    }
+
+    void ExtractLostFailRealmRecords(TList<TSelfCheckContext::TIssueRecord>& records, TList<TSelfCheckContext::TIssueRecord>& lostRealmRecords) {
+        if (records.empty() || !IsVDiskTag(records.front().Tag)) {
+            return;
+        }
+        std::unordered_map<TString, int> failedDisksInRealm;
+        for (const auto& record : records) {
+            for (const auto& vDiskId : record.IssueLog.location().storage().pool().group().vdisk().id()) {
+                if (TString key = GetFailRealmKey(vDiskId)) {
+                    ++failedDisksInRealm[key];
+                }
+            }
+        }
+        auto hasLostFailRealm = [&](const TSelfCheckContext::TIssueRecord& record) {
+            const auto& vDiskIds = record.IssueLog.location().storage().pool().group().vdisk().id();
+            return AnyOf(vDiskIds, [&](const TString& vDiskId) {
+                TString key = GetFailRealmKey(vDiskId);
+                return key && failedDisksInRealm[key] > 1;
+            });
+        };
+        for (auto it = records.begin(); it != records.end(); ) {
+            if (hasLostFailRealm(*it) && GetRecordDataCenter(*it)) {
+                auto move = it++;
+                lostRealmRecords.splice(lostRealmRecords.end(), records, move);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    bool FindRecordsForMerge(TList<TSelfCheckContext::TIssueRecord>& records, TList<TSelfCheckContext::TIssueRecord>& similar, TList<TSelfCheckContext::TIssueRecord>& merged, EDiskMergeScope scope) {
         while (!records.empty() && similar.empty()) {
             similar.splice(similar.end(), records, records.begin());
             for (auto it = records.begin(); it != records.end(); ) {
                 bool isSimilar = it->IssueLog.status() == similar.begin()->IssueLog.status()
                     && it->IssueLog.message() == similar.begin()->IssueLog.message()
                     && it->IssueLog.level() == similar.begin()->IssueLog.level();
-                if (isSimilar && similar.begin()->Tag == ETags::VDiskState) {
-                    isSimilar = it->IssueLog.location().storage().node().id() == similar.begin()->IssueLog.location().storage().node().id();
+                if (isSimilar && IsVDiskTag(similar.begin()->Tag)) {
+                    isSimilar = AreDisksInSameMergeScope(scope, *similar.begin(), *it);
                 }
                 if (isSimilar && similar.begin()->IssueLog.location().storage().pool().group().has_pile()) {
                     isSimilar = it->IssueLog.location().storage().pool().group().pile().name()
@@ -3166,6 +3545,13 @@ public:
         return children;
     }
 
+    // a merged issue cannot point to a single node anymore if it covers disks from several of them
+    static void ClearNodeIfMerged(Ydb::Monitoring::LocationStorage& main, const Ydb::Monitoring::LocationStorage& donor) {
+        if (main.node().id() != donor.node().id()) {
+            main.clear_node();
+        }
+    }
+
     void MoveDataInFirstRecord(TMergeIssuesContext& context, TList<TSelfCheckContext::TIssueRecord>& similar) {
         auto mainReasons = similar.begin()->IssueLog.mutable_reason();
         std::unordered_set<TString> ids;
@@ -3190,16 +3576,21 @@ public:
                     mainGroupIds->Add(donorGroupIds->begin(), donorGroupIds->end());
                     break;
                 }
-                case ETags::VDiskState: {
-                    auto mainVdiskIds = similar.begin()->IssueLog.mutable_location()->mutable_storage()->mutable_pool()->mutable_group()->mutable_vdisk()->mutable_id();
+                case ETags::VDiskState:
+                case ETags::VDiskNoData: {
+                    auto mainStorage = similar.begin()->IssueLog.mutable_location()->mutable_storage();
+                    auto mainVdiskIds = mainStorage->mutable_pool()->mutable_group()->mutable_vdisk()->mutable_id();
                     auto donorVdiskIds = it->IssueLog.mutable_location()->mutable_storage()->mutable_pool()->mutable_group()->mutable_vdisk()->mutable_id();
                     mainVdiskIds->Add(donorVdiskIds->begin(), donorVdiskIds->end());
+                    ClearNodeIfMerged(*mainStorage, it->IssueLog.location().storage());
                     break;
                 }
                 case ETags::PDiskState: {
-                    auto mainPdisk = similar.begin()->IssueLog.mutable_location()->mutable_storage()->mutable_pool()->mutable_group()->mutable_vdisk()->mutable_pdisk();
+                    auto mainStorage = similar.begin()->IssueLog.mutable_location()->mutable_storage();
+                    auto mainPdisk = mainStorage->mutable_pool()->mutable_group()->mutable_vdisk()->mutable_pdisk();
                     auto donorPdisk = it->IssueLog.mutable_location()->mutable_storage()->mutable_pool()->mutable_group()->mutable_vdisk()->mutable_pdisk();
                     mainPdisk->Add(donorPdisk->begin(), donorPdisk->end());
+                    ClearNodeIfMerged(*mainStorage, it->IssueLog.location().storage());
                     break;
                 }
                 default:
@@ -3215,6 +3606,7 @@ public:
             }
 
             context.removeIssuesIds.insert(it->IssueLog.id());
+            context.mergedIssueIds.emplace(it->IssueLog.id(), similar.begin()->IssueLog.id());
             it = similar.erase(it);
         }
 
@@ -3222,16 +3614,24 @@ public:
         similar.begin()->IssueLog.set_listed(ids.size());
     }
 
-    void MergeLevelRecords(TMergeIssuesContext& context, TList<TSelfCheckContext::TIssueRecord>& records) {
+    void MergeSimilarRecords(TMergeIssuesContext& context, TList<TSelfCheckContext::TIssueRecord>& records, EDiskMergeScope scope) {
         TList<TSelfCheckContext::TIssueRecord> handled;
         while (!records.empty()) {
             TList<TSelfCheckContext::TIssueRecord> similar;
-            if (FindRecordsForMerge(records, similar, handled)) {
+            if (FindRecordsForMerge(records, similar, handled, scope)) {
                 MoveDataInFirstRecord(context, similar);
                 handled.splice(handled.end(), similar, similar.begin());
             }
         }
         records.splice(records.end(), handled);
+    }
+
+    void MergeLevelRecords(TMergeIssuesContext& context, TList<TSelfCheckContext::TIssueRecord>& records) {
+        TList<TSelfCheckContext::TIssueRecord> lostRealmRecords;
+        ExtractLostFailRealmRecords(records, lostRealmRecords);
+        MergeSimilarRecords(context, lostRealmRecords, EDiskMergeScope::DataCenter);
+        MergeSimilarRecords(context, records, EDiskMergeScope::Node);
+        records.splice(records.end(), lostRealmRecords);
     }
 
     void MergeLevelRecords(TMergeIssuesContext& context, ETags levelTag) {
@@ -3307,34 +3707,77 @@ public:
             CheckGroupVSlots(checker, slots, storageGroupStatus, context);
             checker.ReportStatus(context);
         } else {
+            // Sysview and storage configuration are independent snapshots. A
+            // removed pile can remain in BSC statistics after its registry slot
+            // has disappeared (or become free).
+            if (!GetBridgeInfo()) {
+                context.ReportNoData("Bridge configuration is not available", ETags::GroupState);
+                storageGroupStatus.set_overall(context.GetOverallStatus());
+                return;
+            }
+            auto parts = itGroup->second.BridgeGroups;
+            if (itGroup->second.BridgePileId) { // inline pile: group converted from non-bridged one is also its own part
+                parts.insert(parts.begin(), &itGroup->second);
+            }
+            size_t partsWithoutRedundancy = 0;
             auto getStatus = [&](const TGroupState* group) {
                 TGroupChecker checker(group->ErasureSpecies, group->LayoutCorrect, ETags::BridgeGroupState);
                 TSelfCheckContext pileContext(&context, "BRIDGE_GROUP");
-                if (group->BridgePileId.GetPileIndex() < AppData()->BridgeConfig.PilesSize()) {
-                    const auto& pileName = AppData()->BridgeConfig.GetPiles(group->BridgePileId.GetPileIndex()).GetName();
+                if (const auto* pile = FindCurrentPile(group->BridgePileId)) {
+                    const auto& pileName = pile->Name;
                     pileContext.Location.mutable_storage()->mutable_pool()->mutable_group()->mutable_pile()->set_name(pileName);
                 } else { // this fallback should not ever happen - but is used in tests
                     pileContext.Location.mutable_storage()->mutable_pool()->mutable_group()->mutable_pile()->set_name(group->BridgePileId.ToString());
                 }
                 pileContext.Location.mutable_storage()->mutable_pool()->mutable_group()->set_id(0, ToString(group->Id));
                 CheckGroupVSlots(checker, group->VSlots, storageGroupStatus, pileContext);
-                checker.ReportStatus(pileContext);
+                if (checker.ReportStatus(pileContext) == Ydb::Monitoring::StatusFlag::ORANGE) {
+                    ++partsWithoutRedundancy;
+                }
                 return pileContext.GetOverallStatus();
             };
             auto isSyncPile = [&](const TGroupState* group) {
                 if (!group->BridgePileId) {
                     return true;
                 }
-                return NodeWardenStorageConfig->Get()->BridgeInfo->GetPile(group->BridgePileId)->State == NKikimrBridge::TClusterState::SYNCHRONIZED;
+                const auto* pile = FindCurrentPile(group->BridgePileId);
+                return pile && pile->State == NKikimrBridge::TClusterState::SYNCHRONIZED;
             };
-            auto [minStatus, maxStatus] = std::ranges::minmax(itGroup->second.BridgeGroups | std::views::filter(isSyncPile) | std::views::transform(getStatus));
-            Ydb::Monitoring::StatusFlag::Status status = maxStatus;
-            if (maxStatus == Ydb::Monitoring::StatusFlag::RED) { // only report group as dead if it is dead in all piles
-                status = MaxStatus(minStatus, Ydb::Monitoring::StatusFlag::ORANGE);
+            auto isDataQuorumPile = [&](const TGroupState* group) {
+                if (!group->BridgePileId) {
+                    return true;
+                }
+                const auto* pile = FindCurrentPile(group->BridgePileId);
+                return pile && NBridge::PileStateTraits(pile->State).RequiresDataQuorum;
+            };
+            if (std::ranges::none_of(parts, isSyncPile)) {
+                context.ReportStatus(Ydb::Monitoring::StatusFlag::RED, "Group has no parts in synchronized piles", ETags::GroupState);
+                storageGroupStatus.set_overall(context.GetOverallStatus());
+                return;
             }
+            std::vector<std::pair<const TGroupState*, Ydb::Monitoring::StatusFlag::Status>> evaluated;
+            for (const TGroupState* part : parts | std::views::filter(isDataQuorumPile)) {
+                evaluated.emplace_back(part, getStatus(part));
+            }
+            auto isAvailabilityPart = [&](const auto& item) {
+                return isSyncPile(item.first);
+            };
+            auto [syncMin, syncMax] = std::ranges::minmax(evaluated | std::views::filter(isAvailabilityPart) | std::views::values);
+            Ydb::Monitoring::StatusFlag::Status status = syncMax;
+            if (syncMax == Ydb::Monitoring::StatusFlag::RED) { // only report group as dead if it is dead in all piles
+                status = MaxStatus(syncMin, Ydb::Monitoring::StatusFlag::ORANGE);
+            }
+            for (const auto& [part, partStatus] : evaluated) {
+                if (!isSyncPile(part)) {
+                    // An unsynchronized part holds no usable copy, but requests routed to it wait for it.
+                    status = MaxStatus(status, MinStatus(partStatus, Ydb::Monitoring::StatusFlag::ORANGE));
+                }
+            }
+            auto [minStatus, maxStatus] = std::ranges::minmax(evaluated | std::views::values);
             context.OverallStatus = status;
             if (status != Ydb::Monitoring::StatusFlag::GREEN) {
                 TStringBuilder issue;
+                bool allPilesAffected = minStatus == maxStatus;
                 switch (maxStatus) {
                     default:
                     case Ydb::Monitoring::StatusFlag::BLUE:
@@ -3344,17 +3787,22 @@ public:
                         issue << "Group degraded";
                         break;
                     case Ydb::Monitoring::StatusFlag::ORANGE:
-                        issue << "Group has no redundancy";
+                        if (partsWithoutRedundancy > 0) {
+                            issue << "Group has no redundancy";
+                            allPilesAffected = partsWithoutRedundancy == evaluated.size();
+                        } else {
+                            issue << "Group layout is incorrect";
+                        }
                         break;
                     case Ydb::Monitoring::StatusFlag::RED:
                         issue << "Group dead";
                         break;
                 }
-                if (minStatus == maxStatus) {
-                    issue << " in all piles";
-                } else {
-                    issue << " in some piles";
+                issue << (allPilesAffected ? " in all" : " in some");
+                if (evaluated.size() < parts.size()) {
+                    issue << " participating";
                 }
+                issue << " piles";
                 context.ReportStatus(status, issue, ETags::GroupState, {ETags::BridgeGroupState});
             }
         }
@@ -3371,7 +3819,9 @@ public:
             MergeLevelRecords(mergeContext, ETags::BridgeGroupState, ETags::GroupState);
             MergeLevelRecords(mergeContext, ETags::VDiskState, ETags::BridgeGroupState);
             MergeLevelRecords(mergeContext, ETags::VDiskState, ETags::GroupState);
+            MergeLevelRecords(mergeContext, ETags::VDiskNoData, ETags::GroupState);
             MergeLevelRecords(mergeContext, ETags::PDiskState, ETags::VDiskState);
+            MergeLevelRecords(mergeContext, ETags::PDiskState, ETags::VDiskNoData);
             MergeLevelRecords(mergeContext, ETags::StateStorageRing);
             MergeLevelRecords(mergeContext, ETags::StateStorageNode, ETags::StateStorageRing);
         }
@@ -3405,7 +3855,11 @@ public:
                 context.ReportStatus(context.GetOverallStatus(), "Pool failed", ETags::PoolState, {ETags::GroupState});
                 break;
             default:
-                context.ReportStatus(Ydb::Monitoring::StatusFlag::GREEN);
+                if (context.HasTags({ETags::GroupState})) {
+                    context.ReportNoData("Pool has groups with no data", ETags::PoolState, {ETags::GroupState});
+                } else {
+                    context.ReportStatus(Ydb::Monitoring::StatusFlag::GREEN);
+                }
                 break;
         }
         storagePoolStatus.set_overall(context.GetOverallStatus());
@@ -3448,7 +3902,11 @@ public:
                     context.ReportStatus(context.GetOverallStatus(), "Storage failed", ETags::StorageState, {ETags::PoolState});
                     break;
                 default:
-                    context.ReportStatus(Ydb::Monitoring::StatusFlag::GREEN);
+                    if (context.HasTags({ETags::PoolState})) {
+                        context.ReportNoData("Storage has pools with no data", ETags::StorageState, {ETags::PoolState});
+                    } else {
+                        context.ReportStatus(Ydb::Monitoring::StatusFlag::GREEN);
+                    }
                     break;
             }
             if (!HaveAllBSControllerInfo()) {
@@ -3538,10 +3996,13 @@ public:
         } else if (databaseStatus.storage().overall() != Ydb::Monitoring::StatusFlag::GREEN) {
             dbContext.ReportStatus(databaseStatus.storage().overall(), "Database has storage issues", ETags::DBState, {ETags::StorageState});
         }
+        if (!SchemeCacheNavigateError.empty()) {
+            dbContext.ReportStatus(Ydb::Monitoring::StatusFlag::RED, SchemeCacheNavigateError, ETags::DBState);
+        }
         databaseStatus.set_overall(dbContext.GetOverallStatus());
         context.UpdateMaxStatus(dbContext.GetOverallStatus());
         context.AddIssues(dbContext.IssueRecords);
-        if (!context.HasDegraded && context.Status != Ydb::Monitoring::StatusFlag::GREEN && dbContext.HasTags({ETags::StorageState})) {
+        if (!context.HasDegraded && context.Status != Ydb::Monitoring::StatusFlag::GREEN && dbContext.HasTags({ETags::StorageState, ETags::BootstrapTabletState})) {
             context.HasDegraded = true;
         }
     }
@@ -3555,16 +4016,28 @@ public:
             }
             TSelfCheckResult* currentContext = &ssContext;
             TSelfCheckContext pileContext(&ssContext, TStringBuilder() << "PILE_" << type);
-            if ((bool)ringGroup.BridgePileId && NodeWardenStorageConfig && NodeWardenStorageConfig->IsOk()) {
-                const auto& pileName = NodeWardenStorageConfig->Get()->BridgeInfo->GetPile(ringGroup.BridgePileId)->Name;
-                pileContext.Location.mutable_compute()->mutable_state_storage()->mutable_pile()->set_name(pileName);
-                currentContext = &pileContext;
+            if (ringGroup.BridgePileId && GetBridgeInfo()) {
+                // Only a registry at least as new as this proxy reply can prove
+                // removal. A newer proxy reply still needs its replicas checked.
+                const bool registryCurrent = info->ClusterStateGeneration
+                    <= NodeWardenStorageConfig->Get()->Config->GetClusterState().GetGeneration();
+                const auto* pile = registryCurrent ? FindCurrentPile(ringGroup.BridgePileId) : nullptr;
+                if (registryCurrent && !pile) {
+                    continue;
+                }
+                if (pile) {
+                    pileContext.Location.mutable_compute()->mutable_state_storage()->mutable_pile()->set_name(pile->Name);
+                    currentContext = &pileContext;
+                }
             }
             ui32 disabledRings = 0;
             ui32 badRings = 0;
+            TSelfCheckResult ringGroupContext; // collects issues of this ring group only, without propagating their status upwards
+            ringGroupContext.Location.CopyFrom(currentContext->Location);
+            ringGroupContext.Level = currentContext->Level;
             for (size_t ringIdx = 0; ringIdx < ringGroup.Rings.size(); ++ringIdx) {
                 const auto& ring = ringGroup.Rings[ringIdx];
-                TSelfCheckContext ringContext(currentContext, TStringBuilder() << type << "_RING");
+                TSelfCheckContext ringContext(&ringGroupContext, TStringBuilder() << type << "_RING");
                 ringContext.Location.mutable_compute()->mutable_state_storage()->set_ring(ringIdx + 1);
                 if (ring.IsDisabled) {
                     ++disabledRings;
@@ -3584,16 +4057,20 @@ public:
                 }
             }
             if (disabledRings + badRings > (ringGroup.NToSelect - 1) / 2) {
-                currentContext->ReportStatus(Ydb::Monitoring::StatusFlag::RED, "There is not enough functional rings", ETags::StateStorage);
+                currentContext->ReportStatus(Ydb::Monitoring::StatusFlag::RED, "There is not enough functional rings", ETags::StateStorage, {ETags::StateStorageRing}, ringGroupContext.IssueRecords);
             } else if (badRings > 1) {
-                currentContext->ReportStatus(Ydb::Monitoring::StatusFlag::YELLOW, "Multiple rings have unavailable replicas", ETags::StateStorage);
+                currentContext->ReportStatus(Ydb::Monitoring::StatusFlag::YELLOW, "Multiple rings have unavailable replicas", ETags::StateStorage, {ETags::StateStorageRing}, ringGroupContext.IssueRecords);
             } else if (badRings > 0) {
-                currentContext->ReportStatus(Ydb::Monitoring::StatusFlag::BLUE, "One ring has unavailable replicas", ETags::StateStorage);
+                currentContext->ReportStatus(Ydb::Monitoring::StatusFlag::BLUE, "One ring has unavailable replicas", ETags::StateStorage, {ETags::StateStorageRing}, ringGroupContext.IssueRecords);
             }
+            currentContext->IssueRecords.splice(currentContext->IssueRecords.end(), ringGroupContext.IssueRecords);
         }
         MergeRecords(ssContext.IssueRecords);
         context.UpdateMaxStatus(ssContext.GetOverallStatus());
         context.AddIssues(ssContext.IssueRecords);
+        if (ssContext.GetOverallStatus() >= Ydb::Monitoring::StatusFlag::BLUE) {
+            context.HasDegraded = true;
+        }
     }
 
     void FillResult(TOverallStateContext context) {
@@ -3716,7 +4193,7 @@ public:
         Ydb::Monitoring::SelfCheckResult& result = response->Result;
 
         FillNodeInfo(SelfId().NodeId(), result.mutable_location());
-        if (NodeWardenStorageConfig && NodeWardenStorageConfig->Get()->BridgeInfo) {
+        if (NodeWardenStorageConfig && NodeWardenStorageConfig->IsOk() && NodeWardenStorageConfig->Get()->BridgeInfo) {
             const auto& selfPileName = NodeWardenStorageConfig->Get()->BridgeInfo->SelfNodePile->Name;
             result.mutable_location()->mutable_pile()->set_name(selfPileName);
         }

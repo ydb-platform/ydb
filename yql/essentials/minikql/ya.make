@@ -1,16 +1,31 @@
-LIBRARY()
+YQL_LIBRARY()
+
+IF (MKQL_ALLOCATOR_MODE)
+    CFLAGS(
+        GLOBAL -DMKQL_ALLOCATOR_MODE=$MKQL_ALLOCATOR_MODE
+    )
+ENDIF()
+
+IF (MKQL_DISABLE_UDF_SERVICE_DISPATCH)
+    CFLAGS(
+        GLOBAL -DMKQL_DISABLE_UDF_SERVICE_DISPATCH
+    )
+ENDIF()
 
 SRCS(
-    aligned_page_pool.cpp
-    aligned_page_pool.h
     compact_hash.cpp
     compact_hash.h
     defs.h
     mkql_alloc.cpp
+    mkql_allocator_api.cpp
     mkql_block_map_join_utils.cpp
     mkql_block_map_join_utils.h
+    mkql_bridge_mode.cpp
+    mkql_bridge_mode.h
     mkql_buffer.cpp
     mkql_buffer.h
+    mkql_date_scaler.cpp
+    mkql_date_scaler.h
     mkql_function_metadata.cpp
     mkql_function_metadata.h
     mkql_function_registry.cpp
@@ -46,6 +61,7 @@ SRCS(
     mkql_type_ops.cpp
     mkql_type_ops.h
     mkql_watermark.h
+    mkql_window_comparator_bounds.h
     mkql_unboxed_value_stream.cpp
     mkql_unboxed_value_stream.h
     pack_num.cpp
@@ -54,9 +70,30 @@ SRCS(
     primes.h
     watermark_tracker.cpp
     watermark_tracker.h
+    mkql_udf_service.cpp
+    defs.cpp
+    mkql_core_win_frames_collector.cpp
+    mkql_core_win_frames_collector.h
+    mkql_core_window_frames_collector_params_deserializer.cpp
+    mkql_core_window_frames_collector_params_deserializer.h
+    mkql_numeric_cast.cpp
+    mkql_numeric_cast.h
+    mkql_safe_arithmetic_ops.cpp
+    mkql_safe_arithmetic_ops.h
+    mkql_saturated_math.cpp
+    mkql_saturated_math.h
+    mkql_type_helper.cpp
+    mkql_type_helper.h
+    mkql_utils.cpp
+    mkql_utils.h
+    mkql_watermark.cpp
+    mkql_window_comparator_bounds.cpp
+    mkql_window_defs.cpp
+    mkql_window_defs.h
 )
 
 PEERDIR(
+    yql/essentials/minikql/aligned_page_pool
     contrib/libs/apache/arrow
     contrib/libs/cctz/tzdata
     library/cpp/deprecated/enum_codegen
@@ -70,15 +107,20 @@ PEERDIR(
     yql/essentials/core/sql_types
     yql/essentials/core/issue
     yql/essentials/minikql/dom
+    yql/essentials/minikql/datetime
     yql/essentials/parser/pg_catalog
     yql/essentials/parser/pg_wrapper/interface
     yql/essentials/public/issue
     yql/essentials/public/langver
+    yql/essentials/public/mkql_alloc
+    yql/essentials/public/terminate_exception
     yql/essentials/public/udf
+    yql/essentials/public/udf/service/dispatch
     yql/essentials/types/binary_json
     yql/essentials/types/dynumber
     yql/essentials/types/uuid
     yql/essentials/utils
+    yql/essentials/utils/meta
     yql/essentials/utils/memory_profiling
 )
 
@@ -88,11 +130,16 @@ IF (MKQL_RUNTIME_VERSION)
     )
 ENDIF()
 
-YQL_LAST_ABI_VERSION()
+PEERDIR_FROM_POLICY(
+    ALLOW
+    yql/udfs/logs/tamus$
+    yql/udfs/logs/usersessions$
+)
 
 END()
 
 RECURSE(
+    aligned_page_pool
     arrow
     codegen
     comp_nodes
@@ -103,10 +150,12 @@ RECURSE(
     jsonpath
     perf
     protobuf_udf
+    runtime_settings
 )
 
 RECURSE_FOR_TESTS(
     benchmark
     ut
     sanitizer_ut
+    udf_value_test_support
 )

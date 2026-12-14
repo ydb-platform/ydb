@@ -31,8 +31,9 @@
 #include "y_absl/status/status.h"
 #include "y_absl/strings/string_view.h"
 #include "envoy/admin/v3/config_dump_shared.upb.h"
-#include "upb/arena.h"
-#include "upb/def.hpp"
+#include "envoy/service/status/v3/csds.upb.h"
+#include "upb/mem/arena.h"
+#include "upb/reflection/def.hpp"
 
 #include "src/core/ext/xds/xds_bootstrap.h"
 #include "src/core/ext/xds/xds_client_stats.h"
@@ -48,7 +49,7 @@ class XdsClient;
 // - ADS request/response handling
 // - LRS request/response handling
 // - CSDS response generation
-class XdsApi {
+class XdsApi final {
  public:
   // Interface defined by caller and passed to ParseAdsResponse().
   class AdsResponseParserInterface {
@@ -76,8 +77,9 @@ class XdsApi {
                                y_absl::string_view serialized_resource) = 0;
 
     // Called when a resource is wrapped in a Resource wrapper proto but
-    // we fail to deserialize the wrapper proto.
-    virtual void ResourceWrapperParsingFailed(size_t idx) = 0;
+    // we fail to parse the Resource wrapper.
+    virtual void ResourceWrapperParsingFailed(size_t idx,
+                                              y_absl::string_view message) = 0;
   };
 
   struct ClusterLoadReport {
@@ -126,10 +128,6 @@ class XdsApi {
     // Timestamp of the last failed update attempt.
     Timestamp failed_update_time;
   };
-  using ResourceMetadataMap =
-      std::map<TString /*resource_name*/, const ResourceMetadata*>;
-  using ResourceTypeMetadataMap =
-      std::map<y_absl::string_view /*type_url*/, ResourceMetadataMap>;
   static_assert(static_cast<ResourceMetadata::ClientResourceStatus>(
                     envoy_admin_v3_REQUESTED) ==
                     ResourceMetadata::ClientResourceStatus::REQUESTED,
@@ -148,7 +146,7 @@ class XdsApi {
                 "");
 
   XdsApi(XdsClient* client, TraceFlag* tracer, const XdsBootstrap::Node* node,
-         upb::SymbolTable* symtab, TString user_agent_name,
+         upb::DefPool* def_pool, TString user_agent_name,
          TString user_agent_version);
 
   // Creates an ADS request.
@@ -176,15 +174,13 @@ class XdsApi {
                                 std::set<TString>* cluster_names,
                                 Duration* load_reporting_interval);
 
-  // Assemble the client config proto message and return the serialized result.
-  TString AssembleClientConfig(
-      const ResourceTypeMetadataMap& resource_type_metadata_map);
+  void PopulateNode(envoy_config_core_v3_Node* node_msg, upb_Arena* arena);
 
  private:
   XdsClient* client_;
   TraceFlag* tracer_;
   const XdsBootstrap::Node* node_;  // Do not own.
-  upb::SymbolTable* symtab_;        // Do not own.
+  upb::DefPool* def_pool_;          // Do not own.
   const TString user_agent_name_;
   const TString user_agent_version_;
 };

@@ -2,6 +2,8 @@
 #include "abi.h"
 #include "result.h"
 #include "callback_coroutine.h"
+#include <ydb/library/actors/core/subsystems/allocation_cache_tls.h>
+#include <ydb/library/actors/core/subsystems/async_frame_cache.h>
 #include <ydb/library/actors/core/actor.h>
 #include <coroutine>
 #include <functional>
@@ -269,6 +271,61 @@ namespace NActors {
         bool Cancelled = false;
     };
 
+    /**
+     * Base class for awaiters which resume within the same actor context
+     */
+    class TAsyncAwaiterBase
+        : private TActorRunnableItem::TImpl<TAsyncAwaiterBase>
+    {
+        friend TActorRunnableItem::TImpl<TAsyncAwaiterBase>;
+
+    public:
+        static constexpr bool IsActorAwareAwaiter = true;
+
+        bool await_ready() noexcept {
+            return false;
+        }
+
+        void await_suspend(std::coroutine_handle<> h) noexcept {
+            Suspend(h);
+        }
+
+        std::coroutine_handle<> await_cancel(std::coroutine_handle<> h) noexcept {
+            Cancel();
+            return h;
+        }
+
+        void await_resume() noexcept {}
+
+    protected:
+        bool Suspended() const noexcept {
+            return bool(Continuation);
+        }
+
+        void Suspend(std::coroutine_handle<> h) noexcept {
+            Continuation = h;
+        }
+
+        void Resume() {
+            Y_ASSERT(Continuation);
+            TActorRunnableQueue::Schedule(this);
+        }
+
+        void Cancel() {
+            Y_ASSERT(Continuation);
+            TActorRunnableQueue::Cancel(this);
+            Continuation = {};
+        }
+
+    private:
+        void DoRun(IActor*) noexcept {
+            Continuation.resume();
+        }
+
+    private:
+        std::coroutine_handle<> Continuation;
+    };
+
     namespace NDetail {
 
         /**
@@ -298,6 +355,15 @@ namespace NActors {
         concept HasCoAwaitByValue = requires(TAwaitable&& awaitable) {
             std::forward<TAwaitable>(awaitable).CoAwaitByValue();
         };
+
+        template<class TAwaiter, class TAwaitable>
+        concept IsSafeCoAwaitByValueAwaiter = (
+            // Awaitable is not returning a reference
+            !std::is_reference_v<TAwaiter> ||
+            // Awaitable is not returning a reference to itself
+            !std::is_base_of_v<std::remove_reference_t<TAwaiter>, TAwaitable> ||
+            // Returned awaiter reference is not trivially destructible
+            !std::is_trivially_destructible_v<std::remove_reference_t<TAwaiter>>);
 
         template<class TAwaitable>
         concept HasMemberCoAwait = requires(TAwaitable&& awaitable) {
@@ -899,6 +965,8 @@ namespace NActors {
                 // Note: may be a reference type, even the same reference
                 using TAwaiter = decltype(std::forward<TAwaitable>(awaitable).CoAwaitByValue());
 
+                static_assert(IsSafeCoAwaitByValueAwaiter<TAwaiter, TAwaitable>, "CoAwaitByValue returns an unsafe reference");
+
                 static_assert(IsActorAwareAwaiter<TAwaiter>, "CoAwaitByValue must currently return an actor aware awaiter");
                 if constexpr (IsActorAwareAwaiter<TAwaiter>) {
                     if constexpr (HasAwaitCancel<TAwaiter> || HasAwaitCancelled<TAwaiter>) {
@@ -1156,11 +1224,23 @@ namespace NActors {
             }
         };
 
+        class TAsyncFrameAllocator {
+        public:
+            Y_FORCE_INLINE static void* operator new(size_t size) {
+                return TAsyncFrameCache::Allocate(size);
+            }
+
+            Y_FORCE_INLINE static void operator delete(void* frame, size_t size) noexcept {
+                TAsyncFrameCache::Free(frame, size);
+            }
+        };
+
         template<class T>
         class TAsyncPromise
             : public TAsyncPromiseBase
             , public TAsyncPromiseResult<T>
             , public TAsyncAwaitTransform
+            , public TAsyncFrameAllocator
         {
         public:
             constexpr async<T> get_return_object() noexcept {
@@ -1181,6 +1261,7 @@ namespace NActors {
             , private TActorRunnableItem::TImpl<TActorAsyncHandlerPromise>
             , private TCustomCoroutineCallbacks<TActorAsyncHandlerPromise>
             , public TAsyncAwaitTransform
+            , public TAsyncFrameAllocator
         {
             friend TActorRunnableItem::TImpl<TActorAsyncHandlerPromise>;
             friend TCustomCoroutineCallbacks<TActorAsyncHandlerPromise>;

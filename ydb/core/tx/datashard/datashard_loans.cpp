@@ -4,6 +4,8 @@
 
 #include <util/string/join.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
+
 namespace NKikimr {
 namespace NDataShard {
 
@@ -18,6 +20,8 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_INITIATE_BORROWED_PARTS_RETURN; }
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         Y_UNUSED(txc);
@@ -39,7 +43,10 @@ public:
 
         for (const auto& batch : perTabletParts) {
             // open a pipe to the part owner and send part metadata batch
-            LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " initiating parts " << batch.second <<  " return to " << batch.first);
+            YDB_LOG_DEBUG_CTX(ctx, "Initiating parts return to target tablet",
+                {"tabletId", Self->TabletID()},
+                {"parts", batch.second},
+                {"targetTabletId", batch.first});
             Self->LoanReturnTracker.ReturnLoan(batch.first, batch.second, ctx);
         }
     }
@@ -50,7 +57,8 @@ NTabletFlatExecutor::ITransaction* TDataShard::CreateTxInitiateBorrowedPartsRetu
 }
 
 void TDataShard::CompletedLoansChanged(const TActorContext &ctx) {
-    LOG_INFO_S(ctx, NKikimrServices::TX_DATASHARD, TabletID() << " CompletedLoansChanged");
+    YDB_LOG_INFO_CTX(ctx, "CompletedLoansChanged",
+        {"tabletId", TabletID()});
     Y_ENSURE(Executor()->GetStats().CompactedPartLoans);
 
     CheckInitiateBorrowedPartsReturn(ctx);
@@ -69,6 +77,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_RETURN_BORROWED_PART; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         Y_UNUSED(ctx);
@@ -77,7 +86,10 @@ public:
         for (ui32 i = 0; i < Ev->Get()->Record.PartMetadataSize(); ++i) {
             TLogoBlobID partMeta = LogoBlobIDFromLogoBlobID(Ev->Get()->Record.GetPartMetadata(i));
             PartMetaVec.push_back(partMeta);
-            LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " got returned parts " << PartMetaVec <<  " from " << FromTabletId);
+            YDB_LOG_DEBUG_CTX(ctx, "Got returned parts from srcTablet",
+                {"tabletId", Self->TabletID()},
+                {"parts", PartMetaVec},
+                {"srcTabletId", FromTabletId});
 
             txc.Env.CleanupLoan(partMeta, FromTabletId);
         }
@@ -88,7 +100,10 @@ public:
     void Complete(const TActorContext &ctx) override {
         // Send Ack
         TActorId ackTo = Ev->Sender;
-        LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " ack parts " << PartMetaVec << " return to tablet " << FromTabletId);
+        YDB_LOG_DEBUG_CTX(ctx, "Ack parts return to target tablet",
+            {"tabletId", Self->TabletID()},
+            {"parts", PartMetaVec},
+            {"targetTabletId", FromTabletId});
 
         ctx.Send(ackTo, new TEvDataShard::TEvReturnBorrowedPartAck(PartMetaVec), 0, Ev->Cookie);
         Self->CheckStateChange(ctx);
@@ -108,6 +123,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_RETURN_BORROWED_PART_ACK; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         Y_UNUSED(ctx);
@@ -125,7 +141,9 @@ public:
     }
 
     void Complete(const TActorContext &ctx) override {
-        LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " parts " << PartMetaVec << " return ack processed");
+        YDB_LOG_DEBUG_CTX(ctx, "Parts return ack processed",
+            {"tabletId", Self->TabletID()},
+            {"parts", PartMetaVec});
         for (const auto& partMeta : PartMetaVec) {
             Self->LoanReturnTracker.LoanDone(partMeta, ctx);
         }
@@ -160,6 +178,8 @@ public:
 
     TTxType GetTxType() const override { return TXTYPE_GO_OFFLINE; }
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         Y_UNUSED(ctx);
 
@@ -173,8 +193,9 @@ public:
         Y_ENSURE(Self->OutReadSets.Empty(), "Cannot go offline while there is a non-Ack-ed readset at tablet " << Self->TabletID());
         Y_ENSURE(Self->TransQueue.GetSchemaOperations().empty(), "Cannot go offline while there is a schema Tx in flight at tablet " << Self->TabletID());
 
-        LOG_INFO_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " Initiating switch from "
-                    << DatashardStateName(Self->State) << " to Offline state");
+        YDB_LOG_INFO_CTX(ctx, "Initiating switch from current state to Offline state",
+            {"tabletId", Self->TabletID()},
+            {"state", DatashardStateName(Self->State)});
 
         Self->PurgeTxTables(txc);
 
@@ -210,14 +231,15 @@ void TDataShard::CheckStateChange(const TActorContext& ctx) {
             return str.Str();
         };
 
-        LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, TabletID() << " in PreOffline state"
-                    << " HasSharedBobs: " << HasSharedBlobs()
-                    << " SchemaOperations: " << fnListTxIds(TransQueue.GetSchemaOperations())
-                    << " OutReadSets count: " << OutReadSets.CountReadSets()
-                    << " ChangesQueue size: " << ChangesQueue.size()
-                    << " ChangeExchangeSplit: " << ChangeExchangeSplitter.Done()
-                    << " siblings to be activated: " << ChangeSenderActivator.Dump()
-                    << " wait to activation from: " << JoinSeq(", ", ReceiveActivationsFrom));
+        YDB_LOG_DEBUG_CTX(ctx, "Tablet in PreOffline state",
+            {"tabletId", TabletID()},
+            {"hasSharedBobs", HasSharedBlobs()},
+            {"schemaOperations", fnListTxIds(TransQueue.GetSchemaOperations())},
+            {"outReadSetsCount", OutReadSets.CountReadSets()},
+            {"changesQueueSize", ChangesQueue.size()},
+            {"changeExchangeSplit", ChangeExchangeSplitter.Done()},
+            {"siblingsToBeActivated", ChangeSenderActivator.Dump()},
+            {"waitToActivationFrom", JoinSeq(", ", ReceiveActivationsFrom)});
 
         const bool hasSharedBlobs = HasSharedBlobs();
         const bool hasSchemaOps = !TransQueue.GetSchemaOperations().empty();
@@ -233,3 +255,7 @@ void TDataShard::CheckStateChange(const TActorContext& ctx) {
 }
 
 }}
+
+
+#undef YDB_LOG_THIS_FILE_COMPONENT
+

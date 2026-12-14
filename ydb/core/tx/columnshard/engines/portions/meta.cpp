@@ -1,7 +1,7 @@
 #include "meta.h"
 
 #include <ydb/core/base/appdata.h>
-#include <ydb/core/formats/arrow/arrow_filter.h>
+#include <ydb/core/formats/arrow/filter/filter.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/tx/columnshard/blobs_action/common/const.h>
 #include <ydb/core/tx/columnshard/engines/scheme/index_info.h>
@@ -17,19 +17,19 @@ std::vector<ui32> TPortionMetaBase::DoCalcSliceBorderOffsets(
     TChunksByEntityId chunks;
 
     for (const auto& chunk : records) {
-        AFL_VERIFY(chunks[chunk.GetColumnId()].emplace(chunk.GetChunkIdx(), chunk.GetMeta().GetRecordsCount()).second);
+        YDB_LOG_VERIFY(chunks[chunk.GetColumnId()].emplace(chunk.GetChunkIdx(), chunk.GetMeta().GetRecordsCount()).second);
     }
     for (const auto& chunk : indexes) {
-        AFL_VERIFY(chunks[chunk.GetIndexId()].emplace(chunk.GetChunkIdx(), chunk.GetRecordsCount()).second);
+        YDB_LOG_VERIFY(chunks[chunk.GetIndexId()].emplace(chunk.GetChunkIdx(), chunk.GetRecordsCount()).second);
     }
 
     std::list<ui32> borderOffsets;
     {
-        AFL_VERIFY(chunks.size());
+        YDB_LOG_VERIFY(chunks.size());
         ui32 nextIdx = 0;
         ui32 offset = 0;
         for (const auto& [idx, rows] : chunks.begin()->second) {
-            AFL_VERIFY(idx == nextIdx);
+            YDB_LOG_VERIFY(idx == nextIdx);
             ++nextIdx;
 
             offset += rows;
@@ -41,7 +41,7 @@ std::vector<ui32> TPortionMetaBase::DoCalcSliceBorderOffsets(
         ui32 nextIdx = 0;
         ui32 offset = 0;
         for (const auto& [idx, rows] : itChunks->second) {
-            AFL_VERIFY(idx == nextIdx);
+            YDB_LOG_VERIFY(idx == nextIdx);
             ++nextIdx;
 
             offset += rows;
@@ -53,7 +53,7 @@ std::vector<ui32> TPortionMetaBase::DoCalcSliceBorderOffsets(
             } else if (offset == *itBorders) {
                 // Do nothing
             } else {
-                AFL_VERIFY_DEBUG(offset > *itBorders);
+                YDB_LOG_VERIFY_DEBUG(offset > *itBorders);
                 itBorders = borderOffsets.erase(itBorders);
                 continue;
             }
@@ -64,8 +64,9 @@ std::vector<ui32> TPortionMetaBase::DoCalcSliceBorderOffsets(
     return { borderOffsets.begin(), borderOffsets.end() };
 }
 
-NKikimrTxColumnShard::TIndexPortionMeta TPortionMeta::SerializeToProto(const std::vector<TUnifiedBlobId>& blobIds, const NPortion::EProduced produced) const {
-    AFL_VERIFY(blobIds.size());
+NKikimrTxColumnShard::TIndexPortionMeta TPortionMeta::SerializeToProto(
+    const std::vector<TUnifiedBlobId>& blobIds, const NPortion::EProduced produced) const {
+    YDB_LOG_VERIFY(blobIds.size());
     FullValidation();
     NKikimrTxColumnShard::TIndexPortionMeta portionMeta;
     portionMeta.SetTierName(TierName);
@@ -76,6 +77,9 @@ NKikimrTxColumnShard::TIndexPortionMeta TPortionMeta::SerializeToProto(const std
     portionMeta.SetColumnBlobBytes(ColumnBlobBytes);
     portionMeta.SetIndexRawBytes(IndexRawBytes);
     portionMeta.SetIndexBlobBytes(IndexBlobBytes);
+    if (BsIndexBlobBytes.has_value()) {
+        portionMeta.SetBsIndexBlobBytes(BsIndexBlobBytes.value());
+    }
     portionMeta.SetNumSlices(NumSlices);
     switch (produced) {
         case NPortion::EProduced::UNSPECIFIED:
@@ -137,15 +141,15 @@ TString TPortionAddress::DebugString() const {
 
 void TPortionMetaBase::FullValidation() const {
     for (auto&& i : BlobIds) {
-        AFL_VERIFY(i.BlobSize());
+        YDB_LOG_VERIFY(i.BlobSize());
     }
-    AFL_VERIFY(BlobIds.size());
+    YDB_LOG_VERIFY(BlobIds.size());
 }
 
 std::optional<TBlobRangeLink16::TLinkId> TPortionMetaBase::GetBlobIdxOptional(const TUnifiedBlobId& blobId) const {
-    AFL_VERIFY(blobId.IsValid());
+    YDB_LOG_VERIFY(blobId.IsValid());
     TBlobRangeLink16::TLinkId idx = 0;
-    for (auto &&i : BlobIds) {
+    for (auto&& i : BlobIds) {
         if (i == blobId) {
             return idx;
         }
@@ -153,14 +157,15 @@ std::optional<TBlobRangeLink16::TLinkId> TPortionMetaBase::GetBlobIdxOptional(co
     }
     return std::nullopt;
 }
+
 TBlobRangeLink16::TLinkId TPortionMetaBase::GetBlobIdxVerified(const TUnifiedBlobId& blobId) const {
     auto result = GetBlobIdxOptional(blobId);
-    AFL_VERIFY(result);
+    YDB_LOG_VERIFY(result);
     return *result;
 }
 
 const TUnifiedBlobId& TPortionMetaBase::GetBlobId(const TBlobRangeLink16::TLinkId linkId) const {
-    AFL_VERIFY(linkId < GetBlobIds().size());
+    YDB_LOG_VERIFY(linkId < GetBlobIds().size());
     return BlobIds[linkId];
 }
 
@@ -173,11 +178,13 @@ ui32 TPortionMetaBase::GetBlobIdsCount() const {
 }
 
 TPortionMetaBase::TPortionMetaBase(std::vector<TUnifiedBlobId>&& blobIds)
-    : BlobIds(std::move(blobIds)) {
+    : BlobIds(std::move(blobIds))
+{
 }
 
 TPortionMetaBase::TPortionMetaBase(const std::vector<TUnifiedBlobId>& blobIds)
-    : BlobIds(blobIds) {
+    : BlobIds(blobIds)
+{
 }
 
 std::vector<TUnifiedBlobId> TPortionMetaBase::ExtractBlobIds() {
@@ -186,13 +193,14 @@ std::vector<TUnifiedBlobId> TPortionMetaBase::ExtractBlobIds() {
 
 TBlobRangeLink16::TLinkId TPortionMetaBase::GetBlobIdxVerifiedPrivate(const TUnifiedBlobId& blobId) const {
     auto result = GetBlobIdxOptional(blobId);
-    AFL_VERIFY(result);
+    YDB_LOG_VERIFY(result);
     return *result;
 }
 
 const std::vector<TUnifiedBlobId>& TPortionMetaBase::GetBlobIdsPrivate() const {
     return BlobIds;
 }
+
 const TBlobRange TPortionMetaBase::RestoreBlobRange(const TBlobRangeLink16& linkRange) const {
     return linkRange.RestoreRange(GetBlobId(linkRange.GetBlobIdxVerified()));
 }
@@ -206,18 +214,21 @@ ui64 TPortionMetaBase::GetMetadataDataSize() const {
 }
 
 TPortionMeta::TPortionMeta(NArrow::TFirstLastSpecialKeys& pk, const TSnapshot& min, const TSnapshot& max)
-    : PKSchema(pk.GetSchema()), FirstPKRow(pk.GetFirst().GetContent()),
-      LastPKRow(pk.GetLast().GetContent()), RecordSnapshotMin(min),
-      RecordSnapshotMax(max) {
-    AFL_VERIFY_DEBUG(IndexKeyStart() <= IndexKeyEnd())
-        ("start", IndexKeyStart().DebugString())
-        ("end", IndexKeyEnd().DebugString());
+    : PKSchema(pk.GetSchema())
+    , FirstPKRow(pk.GetFirst().GetContent())
+    , LastPKRow(pk.GetLast().GetContent())
+    , RecordSnapshotMin(min)
+    , RecordSnapshotMax(max)
+{
+    YDB_LOG_VERIFY_DEBUG(IndexKeyStart() <= IndexKeyEnd(),
+        {"start", IndexKeyStart().DebugString()},
+        {"end", IndexKeyEnd().DebugString()});
 }
 
 void TPortionMeta::FullValidation() const {
-    AFL_VERIFY(RecordsCount);
-    AFL_VERIFY(ColumnRawBytes);
-    AFL_VERIFY(ColumnBlobBytes);
+    YDB_LOG_VERIFY(RecordsCount);
+    YDB_LOG_VERIFY(ColumnRawBytes);
+    YDB_LOG_VERIFY(ColumnBlobBytes);
 }
 
 NArrow::TSimpleRow TPortionMeta::IndexKeyStart() const {
@@ -226,6 +237,14 @@ NArrow::TSimpleRow TPortionMeta::IndexKeyStart() const {
 
 NArrow::TSimpleRow TPortionMeta::IndexKeyEnd() const {
     return LastPKRow.Build(PKSchema);
+}
+
+NArrow::TSimpleRowRef TPortionMeta::IndexKeyStartRef() const {
+    return NArrow::TSimpleRowRef(IndexKeyViewStart(), *PKSchema);
+}
+
+NArrow::TSimpleRowRef TPortionMeta::IndexKeyEndRef() const {
+    return NArrow::TSimpleRowRef(IndexKeyViewEnd(), *PKSchema);
 }
 
 NArrow::TSimpleRowViewV0 TPortionMeta::IndexKeyViewStart() const {
@@ -249,19 +268,17 @@ ui64 TPortionMeta::GetMetadataMemorySize() const {
 }
 
 ui64 TPortionMeta::GetMemorySize() const {
-    return sizeof(TPortionMeta) + FirstPKRow.GetMemorySize() +
-            LastPKRow.GetMemorySize();
+    return sizeof(TPortionMeta) + FirstPKRow.GetMemorySize() + LastPKRow.GetMemorySize();
 }
 
 ui64 TPortionMeta::GetDataSize() const {
-    return sizeof(TPortionMeta) + FirstPKRow.GetDataSize() +
-            LastPKRow.GetDataSize();
+    return sizeof(TPortionMeta) + FirstPKRow.GetDataSize() + LastPKRow.GetDataSize();
 }
 
-TPortionAddress::TPortionAddress(const TInternalPathId pathId,
-                                 const ui64 portionId)
+TPortionAddress::TPortionAddress(const TInternalPathId pathId, const ui64 portionId)
     : PathId(pathId)
-    , PortionId(portionId) {
+    , PortionId(portionId)
+{
 }
 
 bool TPortionAddress::operator<(const TPortionAddress& item) const {
@@ -273,11 +290,10 @@ bool TPortionAddress::operator==(const TPortionAddress& item) const {
 }
 
 const TString TPortionAddress::Debug() const {
-    return TStringBuilder{} << "PathId: " << PathId.DebugString()
-                          << ", PortionId: " << PortionId;
+    return TStringBuilder{} << "PathId: " << PathId.DebugString() << ", PortionId: " << PortionId;
 }
 
-} // namespace NKikimr::NOlap
+}   // namespace NKikimr::NOlap
 
 ui64 THash<NKikimr::NOlap::TPortionAddress>::operator()(const NKikimr::NOlap::TPortionAddress& x) const noexcept {
     return CombineHashes(x.GetPortionId(), x.GetPathId().GetRawValue());

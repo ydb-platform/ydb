@@ -1,6 +1,9 @@
-import "ydb/core/protos/blobstorage_config.proto";
+import "ydb/core/protos/blobstorage_base3.proto";
 import "ydb/core/protos/blobstorage_disk.proto";
+import "ydb/core/protos/blobstorage_ddisk.proto";
+import "ydb/core/protos/node_whiteboard.proto";
 import "ydb/library/actors/protos/interconnect.proto";
+import "ydb/public/api/protos/annotations/sensitive.proto";
 
 package NKikimrCms;
 option java_package = "ru.yandex.kikimr.proto";
@@ -20,6 +23,10 @@ message TStatus {
         NO_SUCH_HOST = 10;
         NO_SUCH_DEVICE = 11;
         NO_SUCH_SERVICE = 12;
+        // Temporary disallow: the action would be allowed, but the node currently
+        // hosts a running system tablet. Such actions can still be granted to fill
+        // a batch when no tablet-free nodes are left.
+        DISALLOW_TEMP_SYS_TABLET = 13;
     }
 
     optional ECode   Code = 1;
@@ -184,6 +191,9 @@ message TPermissionRequest {
   // Evit vdisks before granting permission
   optional bool EvictVDisks = 11 [default = false];
   optional int32 Priority = 12;
+  // Maximum number of permissions that may be issued by a single check of this request.
+  // Unset means "no cap", 0 means "cap is zero".
+  optional uint32 MaxPermissionCount = 13 [default = 0];
 }
 
 enum EExtensionType {
@@ -360,6 +370,8 @@ message TWalleCreateTaskRequest {
   optional string Action = 4;
   repeated string Hosts = 5;
   optional bool   DryRun = 6;
+  reserved 7; // Devices
+  optional bool   DrainData = 8; // Passed as EvictVDisks in the CMS permission request.
 }
 
 message TWalleCreateTaskResponse {
@@ -436,6 +448,9 @@ message TCmsConfig {
             optional uint32 NodePrettyGoodStateLimit = 3 [default = 7];
             optional uint32 NodeBadStateLimit = 4 [default = 10];
             optional uint32 WaitForConfigStep = 5 [default = 60000000];
+            // Timeout for retrying a Sentinel state request, in microseconds.
+            // Read by distconf from the node's startup configuration.
+            optional uint32 SelfHealStateRequestTimeout = 11 [default = 5000000];
             optional uint32 RelaxTime = 6 [default = 600000000];
             optional bool PileupReplicas = 7 [default = false];
             optional uint32 OverrideReplicasInRingCount = 8 [default = 0];
@@ -452,6 +467,7 @@ message TCmsConfig {
             UNKNOWN = 0;
             DISABLED = 1;
             FAULTY = 2;
+            MAINTENANCE = 3;
         }
 
         optional bool Enable = 1 [default = true];
@@ -515,6 +531,12 @@ message TCmsConfig {
     optional TLogConfig LogConfig = 7;
     optional TSentinelConfig SentinelConfig = 8;
     optional bool DisableMaintenance = 9;
+    // Time after a state storage replica starts before other rings may be restarted, in microseconds.
+    optional uint64 StateStorageRestartCooldown = 10 [default = 120000000];
+    // Allow CMS to grant host maintenance without waiting for static VDisks to move.
+    // Still waits for donors from static groups to be released.
+    // Only affects host requests with EvictVDisks=true.
+    optional bool HostDrainAllowStaticToRemain = 11 [default = false];
 }
 
 message TPDiskID {
@@ -532,7 +554,7 @@ message TItems {
 message TSetMarkerRequest {
     optional EMarker Marker = 1;
     optional TItems Items = 2;
-    optional string UserToken = 10;
+    optional string UserToken = 10 [(Ydb.sensitive) = true];
 }
 
 message TSetMarkerResponse {
@@ -542,11 +564,17 @@ message TSetMarkerResponse {
 message TResetMarkerRequest {
     optional EMarker Marker = 1;
     optional TItems Items = 2;
-    optional string UserToken = 10;
+    optional string UserToken = 10 [(Ydb.sensitive) = true];
 }
 
 message TResetMarkerResponse {
     optional TStatus Status = 1;
+}
+
+message TVersionInfo {
+    optional bool SupportWalleDrainData = 1;
+    // Component health, configured slot inventory, and DDisk list filters/grouping.
+    optional bool SupportDDiskDiagnostics = 2;
 }
 
 message TGetConfigRequest {
@@ -600,6 +628,8 @@ message TLogRecordData {
         optional TAvailabilityStats NodeAvailabilityStats = 7;
         optional string Host = 8;
         optional string Reason = 9;
+        optional NKikimrBlobStorage.TMaintenanceStatus.E CurrentMaintenanceStatus = 10;
+        optional NKikimrBlobStorage.TMaintenanceStatus.E RequiredMaintenanceStatus = 11;
     }
 
     message TMarkersModification {
@@ -611,7 +641,7 @@ message TLogRecordData {
         }
         repeated EMarker OldMarkers = 5;
         repeated EMarker NewMarkers = 6;
-        optional string UserToken = 7;
+        optional string UserToken = 7 [(Ydb.sensitive) = true];
     }
 
     optional uint32 RecordType = 1;
@@ -679,6 +709,7 @@ message TPDiskInfo {
         RATIO_BY_RACK = 5;
         TOO_MANY_FAULTY_PER_NODE = 6;
         RATIO_BY_PILE = 7;
+        PILE_CUT_OFF = 8; // the node belongs to the pile that is not allowed to connect to the cluster
     }
 
     optional uint32 State = 1; // EPDiskState
@@ -694,6 +725,9 @@ message TPDiskInfo {
     optional string LastStatusChange = 11;
     optional EIgnoreReason IgnoreReason = 12;
     optional bool StatusChangeFailed = 13;
+    optional uint32 MaintenanceStatus = 14;
+    optional uint32 DesiredMaintenanceStatus = 15;
+    optional uint32 PrevDesiredMaintenanceStatus = 16;
 }
 
 message TPDisk {
@@ -734,4 +768,158 @@ message TGetSentinelStateResponse {
     optional TStateUpdaterState StateUpdater = 4;
     optional TConfigUpdaterState ConfigUpdater = 5;
     repeated TNodeState NodesState = 6;
+}
+
+// NBS 2.0 (Direct Block Group) UI pagination support. All filtering, sorting
+// and paging is performed on the CMS side so that the UI never has to fetch
+// the complete tablet/disk list (which can be huge in a large cluster).
+
+enum EDDiskTabletSortBy {
+    DDISK_TABLET_SORT_BY_TABLET_ID = 0;
+    DDISK_TABLET_SORT_BY_LAST_CHANGED_AT = 1;
+    DDISK_TABLET_SORT_BY_GROUPS_COUNT = 2;
+    DDISK_TABLET_SORT_BY_DEGRADE = 3;
+    DDISK_TABLET_SORT_BY_DISK_USAGE = 4;
+}
+
+enum EDDiskTabletGroupBy {
+    DDISK_TABLET_GROUP_BY_NONE = 0;
+    DDISK_TABLET_GROUP_BY_DEGRADE = 1;
+    DDISK_TABLET_GROUP_BY_DISK_USAGE = 2;
+}
+
+message TDDiskTabletListRequest {
+    // 0-based offset of the first item to return.
+    optional uint32 Offset = 1 [default = 0];
+    // Maximum number of items to return.
+    optional uint32 Limit = 2 [default = 50];
+    // Case-insensitive substring filter applied to the tablet id (as a decimal string).
+    optional string FilterTabletId = 3;
+    optional EDDiskTabletSortBy SortBy = 4 [default = DDISK_TABLET_SORT_BY_TABLET_ID];
+    optional bool SortDescending = 5 [default = false];
+    // If set, only tablets that have at least one unavailable DDisk or
+    // Persistent Buffer are returned (evaluated on the CMS side using the
+    // latest known PDisk availability, before paging).
+    optional bool OnlyProblems = 6 [default = false];
+    // Group by worst DBG first, independently of the secondary sort direction.
+    optional bool GroupByDegrade = 7 [default = false];
+    // Return counts for all matching groups, independently of page and FilterGroup.
+    optional EDDiskTabletGroupBy GroupBy = 8 [default = DDISK_TABLET_GROUP_BY_NONE];
+    // Group name: degrade count, usage range lower bound (0, 10, ..., 100), or "unknown".
+    optional string FilterGroup = 9;
+    // Return summary counts without returning or sorting tablet rows.
+    optional bool GroupsOnly = 10 [default = false];
+}
+
+message TDDiskTabletListResponse {
+    message TGroup {
+        optional string Name = 1;
+        optional uint32 Count = 2;
+    }
+    repeated TGroup Groups = 5;
+
+    message TTabletRevision {
+        optional uint64 TabletId = 1;
+        optional uint64 Revision = 2;
+        optional uint32 GroupsCount = 3;
+        optional uint64 LastChangedAt = 4;
+        optional uint32 UnavailableDDiskCount = 5;
+        optional uint32 UnavailablePersistentBufferCount = 6;
+        // Maximum of unavailable DDisk and Persistent Buffer counts across all DBGs.
+        optional uint32 Degrade = 7;
+        // Maximum underlying DDisk owner occupancy across all assigned DDisks.
+        // Absent if any assigned DDisk has no valid, available monitoring sample.
+        optional double DiskUsage = 8;
+        optional string DiskId = 9; // NBS volume identifier; absent for older/unavailable reporters
+    }
+
+    reserved 2;
+    optional TStatus Status = 1;
+    repeated TTabletRevision Tablets = 3;
+    // Total number of items matching the filter (before paging), used by the UI
+    // to compute the number of pages.
+    optional uint32 TotalCount = 4;
+    optional uint32 UnfilteredCount = 6;
+    repeated string FieldsAvailable = 7;
+}
+
+enum EDDiskDiskSortBy {
+    DDISK_DISK_SORT_BY_DISK_ID = 0;
+    DDISK_DISK_SORT_BY_TABLETS_COUNT = 1;
+    DDISK_DISK_SORT_BY_DDISK_OCCUPANCY = 2;
+    DDISK_DISK_SORT_BY_PERSISTENT_BUFFER_OCCUPANCY = 3;
+}
+
+enum EDDiskDiskGroupBy {
+    DDISK_DISK_GROUP_BY_NONE = 0;
+    DDISK_DISK_GROUP_BY_STATE = 1;
+}
+
+message TDDiskDiskListRequest {
+    optional uint32 Offset = 1 [default = 0];
+    optional uint32 Limit = 2 [default = 50];
+    // Case-insensitive substring filter applied to "NodeId:PDiskId:DDiskSlotId".
+    optional string FilterDiskId = 3;
+    // Case-insensitive substring filter applied to associated tablet ids.
+    optional string FilterTabletId = 4;
+    optional EDDiskDiskSortBy SortBy = 5 [default = DDISK_DISK_SORT_BY_DISK_ID];
+    optional bool SortDescending = 6 [default = false];
+    // If set, only disks currently considered unavailable are returned
+    // (evaluated on the CMS side, before paging).
+    optional bool OnlyProblems = 7 [default = false];
+    // Preserve tablet lists for legacy clients; overview clients can request counts only.
+    optional bool IncludeTabletIds = 8 [default = true];
+    // Include all configured slots, including slots without tablet references.
+    optional bool Inventory = 9 [default = false];
+    optional uint32 NodeId = 10;
+    optional uint32 PDiskId = 11;
+    optional uint64 TabletId = 12; // exact filter, independent of FilterTabletId
+    optional EDDiskDiskGroupBy GroupBy = 13 [default = DDISK_DISK_GROUP_BY_NONE];
+    optional string FilterGroup = 14;
+    optional bool GroupsOnly = 15 [default = false];
+    // With OnlyProblems, include failures of roles used by tablets. Inventory always checks both roles.
+    optional bool IncludeComponentProblems = 16 [default = false];
+}
+
+message TDDiskDiskListResponse {
+    message TDiskUsage {
+        optional NKikimrBlobStorage.NDDisk.TDDiskId DiskId = 1;
+        repeated uint64 DDiskTabletIds = 2; // tablets using this disk in the DDisk role
+        repeated uint64 PersistentBufferTabletIds = 3; // tablets using this disk in the PersistentBuffer role
+        optional bool Available = 4;
+        // Full underlying PDisk state as reported by Whiteboard (e.g. "Normal",
+        // "Missing", "Timeout", "NodeDisconnected", one of the Initial*/*Error
+        // states, or "Unknown" if it was never reported to CMS). This is a more
+        // detailed status than Available, which is only a coarse up/down flag.
+        optional string State = 5;
+        // Fractions, absent when the role is unused or monitoring is unavailable.
+        optional double DDiskOccupancy = 6; // underlying PDisk owner occupancy
+        optional double PersistentBufferOccupancy = 7; // relative to MaxChunks
+        optional uint32 DDiskTabletCount = 8;
+        optional uint32 PersistentBufferTabletCount = 9;
+        optional string StoragePoolName = 10;
+        optional string DDiskPath = 11; // legacy field, omitted by CMS
+        optional string PersistentBufferId = 12; // stable service actor ID
+        optional NKikimrWhiteboard.TDDiskStateInfo.EComponentStatus DDiskStatus = 13;
+        optional NKikimrWhiteboard.TDDiskStateInfo.EComponentStatus PersistentBufferStatus = 14;
+        optional string DDiskStatusReason = 15;
+        optional string PersistentBufferStatusReason = 16;
+        optional uint64 AllocatedSize = 17; // shared PDisk owner, bytes
+        optional uint64 AvailableSize = 18;
+        optional uint64 TotalSize = 19;
+
+    }
+
+    reserved 2;
+    optional TStatus Status = 1;
+    repeated TDiskUsage Disks = 3;
+    optional uint32 TotalCount = 4;
+    message TGroup {
+        optional string Name = 1;
+        optional uint32 Count = 2;
+    }
+    repeated TGroup Groups = 5;
+    // Count within the requested location and tablet scope, before other filters.
+    optional uint32 UnfilteredCount = 6;
+    repeated string FieldsAvailable = 7;
 }

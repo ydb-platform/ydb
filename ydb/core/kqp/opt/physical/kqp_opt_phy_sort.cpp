@@ -3,10 +3,13 @@
 
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/opt/kqp_opt_impl.h>
-
-#include <yql/essentials/core/yql_opt_utils.h>
+#include <ydb/core/kqp/provider/yql_kikimr_settings.h>
+#include <ydb/library/yql/dq/opt/dq_opt_phy.h>
 #include <ydb/library/yql/dq/opt/dq_opt_stat.h>
 #include <ydb/library/yql/dq/type_ann/dq_type_ann.h>
+
+#include <yql/essentials/core/yql_opt_utils.h>
+#include <yql/essentials/utils/log/log.h>
 
 #include <library/cpp/iterator/zip.h>
 
@@ -16,10 +19,7 @@ using namespace NYql;
 using namespace NYql::NNodes;
 using namespace NYql::NDq;
 
-// Temporary solution, should be replaced with constraints
-// copy-past from old engine algo: https://a.yandex-team.ru/arc_vcs/yql/providers/kikimr/yql_kikimr_opt.cpp?rev=e592a5a9509952f1c29f1ec02343dd4c05fe426d#L122
-
-using TTableData = std::pair<const NYql::TKikimrTableDescription*, NYql::TKqpReadTableSettings>;
+namespace {
 
 TKqpTable GetTable(TExprBase input, bool isReadRanges) {
     if (isReadRanges) {
@@ -28,6 +28,116 @@ TKqpTable GetTable(TExprBase input, bool isReadRanges) {
 
     return input.Cast<TKqpReadTable>().Table();
 };
+
+bool CompatibleSort(TOptimizerStatistics::TSortColumns& existingOrder, const TCoLambda& keySelector, const TExprBase& sortDirections, TVector<TString>& sortKeys) {
+    if (auto body = keySelector.Body().Maybe<TCoMember>()) {
+        auto attrRef = body.Cast().Name().StringValue();
+        auto attrName = existingOrder.Columns[0];
+        auto attrNameWithAlias = existingOrder.Aliases[0] + "." + attrName;
+        if (attrName == attrRef || attrNameWithAlias == attrRef){
+            auto sortValue = sortDirections.Cast<TCoDataCtor>().Literal().Value();
+            if (FromString<bool>(sortValue)) {
+                sortKeys.push_back(attrRef);
+                return true;
+            }
+        }
+    }
+    else if (auto body = keySelector.Body().Maybe<TExprList>()) {
+        if (body.Cast().Size() > existingOrder.Columns.size()) {
+            return false;
+        }
+
+        bool allMatched = false;
+        auto dirs = sortDirections.Cast<TExprList>();
+        for (size_t i=0; i < body.Cast().Size(); i++) {
+            allMatched = false;
+            auto item = body.Cast().Item(i);
+            if (auto member = item.Maybe<TCoMember>()) {
+                auto attrRef = member.Cast().Name().StringValue();
+                auto attrName = existingOrder.Columns[i];
+                auto attrNameWithAlias = existingOrder.Aliases[i] + "." + attrName;
+                if (attrName == attrRef || attrNameWithAlias == attrRef){
+                    auto sortValue = dirs.Item(i).Cast<TCoDataCtor>().Literal().Value();
+                    if (FromString<bool>(sortValue)) {
+                        sortKeys.push_back(attrRef);
+                        allMatched = true;
+                    }
+                }
+            }
+            if (!allMatched) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+} // anonymous namespace
+
+TExprBase KqpReadOlapWithMerge(TExprBase node, TExprContext& ctx, const TKqpOptimizeContext& kqpCtx) {
+    if (!kqpCtx.Config->OptEnableOlapSortedRead.Get().GetOrElse(false)) {
+        return node;
+    }
+
+    const auto merge = node.Cast<TDqCnMerge>();
+    const auto stage = merge.Output().Stage();
+    const auto body = stage.Program().Body();
+    const auto sort = body.Maybe<TCoSort>();
+    const auto top = body.Maybe<TCoTopSort>();
+    if (!sort && !top) {
+        return node;
+    }
+
+    auto input = sort ? sort.Cast().Input() : top.Cast().Input();
+    const auto selector = sort ? sort.Cast().KeySelectorLambda() : top.Cast().KeySelectorLambda();
+    const auto directions = sort ? sort.Cast().SortDirections() : top.Cast().SortDirections();
+    const auto direction = GetSortDirection(directions);
+    if (direction != ESortDirection::Forward && direction != ESortDirection::Reverse) {
+        return node;
+    }
+
+    const auto sortKeys = ExtractSortingKeys(selector);
+    TVector<TCoFlatMapBase> flatmaps;
+    while (const auto flatmap = input.Maybe<TCoFlatMapBase>()) {
+        TMaybe<THashSet<TStringBuf>> passthroughFields;
+        if (!IsPassthroughFlatMap(flatmap.Cast(), &passthroughFields) ||
+            (passthroughFields && !AllOf(sortKeys, [&](const auto& key) { return passthroughFields->contains(key); }))) {
+            return node;
+        }
+        flatmaps.push_back(flatmap.Cast());
+        input = flatmap.Cast().Input();
+    }
+    const auto read = input.Maybe<TKqpReadOlapTableRanges>();
+    if (!read || !OlapProcessPreservesSorting(read.Cast().Process().Ptr(), THashSet<TString>(sortKeys.begin(), sortKeys.end()))) {
+        return node;
+    }
+    auto settings = TKqpReadTableSettings::Parse(read.Cast());
+    const auto& table = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, read.Cast().Table().Path());
+    if (!IsSortKeyPrimary(selector, table)) {
+        return node;
+    }
+
+    settings.RequireSortedRead = true;
+    settings.SetSorting(direction == ESortDirection::Forward ? ERequestSorting::ASC : ERequestSorting::DESC);
+    input = BuildReadNode(input.Pos(), ctx, input, settings);
+    for (auto it = flatmaps.rbegin(); it != flatmaps.rend(); ++it) {
+        // Preserve the reader order through filters and projections; the limit stays above them.
+        input = Build<TCoOrderedFlatMap>(ctx, it->Pos())
+            .Input(input)
+            .Lambda(it->Lambda())
+            .Done();
+    }
+    if (top) {
+        input = Build<TCoTake>(ctx, top.Cast().Pos()).Input(input).Count(top.Cast().Count()).Done();
+    }
+
+    const auto program = Build<TCoLambda>(ctx, stage.Program().Pos())
+        .Args(stage.Program().Args()).Body(input).Done();
+    const auto newStage = ctx.ChangeChild(stage.Ref(), TDqStageBase::idx_Program, program.Ptr());
+    return Build<TDqCnMerge>(ctx, merge.Pos()).InitFrom(merge)
+        .Output().InitFrom(merge.Output()).Stage(newStage).Build().Done();
+}
 
 TExprBase KqpRemoveRedundantSortOverReadTable(TExprBase node, TExprContext& ctx, const TKqpOptimizeContext& kqpCtx) {
     auto maybeSort = node.Maybe<TCoSortBase>();
@@ -82,10 +192,6 @@ TExprBase KqpRemoveRedundantSortOverReadTable(TExprBase node, TExprContext& ctx,
         }
     } else if (input.Maybe<TKqpReadTable>()) {
         pointPrefix = settings.PointPrefixLen;
-    }
-
-    if (!kqpCtx.Config->GetEnablePointPredicateSortAutoSelectIndex()){
-        pointPrefix = 0;
     }
 
     if (!IsSortKeyPrimary(keySelector, tableDesc, passthroughFields, pointPrefix)) {
@@ -183,8 +289,8 @@ TExprBase KqpRemoveRedundantSortOverReadTableFSM(
 
     bool isReversed = false;
     auto isSorted = [&](){
-        auto tableStats = typeCtx.GetStats(table.Raw());
-        auto sortStats = typeCtx.GetStats(node.Raw());
+        auto tableStats = kqpCtx.KqpStats.GetStats(table.Raw());
+        auto sortStats = kqpCtx.KqpStats.GetStats(node.Raw());
         if (!tableStats || !sortStats || !typeCtx.SortingsFSM) {
             return false;
         }
@@ -224,12 +330,12 @@ TExprBase KqpRemoveRedundantSortOverReadTableFSM(
             return node;
         }
 
-        AFL_ENSURE(settings.GetSorting() == ERequestSorting::NONE);
+        YDB_LOG_ENSURE(settings.GetSorting() == ERequestSorting::NONE);
         settings.SetSorting(ERequestSorting::DESC);
         input = BuildReadNode(input.Pos(), ctx, input, settings);
     } else {
         if (UseSource(kqpCtx, tableDesc)) {
-            AFL_ENSURE(settings.GetSorting() == ERequestSorting::NONE);
+            YDB_LOG_ENSURE(settings.GetSorting() == ERequestSorting::NONE);
             settings.SetSorting(ERequestSorting::ASC);
             input = BuildReadNode(input.Pos(), ctx, input, settings);
         }
@@ -252,60 +358,15 @@ TExprBase KqpRemoveRedundantSortOverReadTableFSM(
     }
 }
 
-using namespace NYql::NDq;
-
-bool CompatibleSort(TOptimizerStatistics::TSortColumns& existingOrder, const TCoLambda& keySelector, const TExprBase& sortDirections, TVector<TString>& sortKeys) {
-    if (auto body = keySelector.Body().Maybe<TCoMember>()) {
-        auto attrRef = body.Cast().Name().StringValue();
-        auto attrName = existingOrder.Columns[0];
-        auto attrNameWithAlias = existingOrder.Aliases[0] + "." + attrName;
-        if (attrName == attrRef || attrNameWithAlias == attrRef){
-            auto sortValue = sortDirections.Cast<TCoDataCtor>().Literal().Value();
-            if (FromString<bool>(sortValue)) {
-                sortKeys.push_back(attrRef);
-                return true;
-            }
-        }
-    }
-    else if (auto body = keySelector.Body().Maybe<TExprList>()) {
-        if (body.Cast().Size() > existingOrder.Columns.size()) {
-            return false;
-        }
-
-        bool allMatched = false;
-        auto dirs = sortDirections.Cast<TExprList>();
-        for (size_t i=0; i < body.Cast().Size(); i++) {
-            allMatched = false;
-            auto item = body.Cast().Item(i);
-            if (auto member = item.Maybe<TCoMember>()) {
-                auto attrRef = member.Cast().Name().StringValue();
-                auto attrName = existingOrder.Columns[i];
-                auto attrNameWithAlias = existingOrder.Aliases[i] + "." + attrName;
-                if (attrName == attrRef || attrNameWithAlias == attrRef){
-                    auto sortValue = dirs.Item(i).Cast<TCoDataCtor>().Literal().Value();
-                    if (FromString<bool>(sortValue)) {
-                        sortKeys.push_back(attrRef);
-                        allMatched = true;
-                    }
-                }
-            }
-            if (!allMatched) {
-                return false;
-            }
-        }
-        return true;
-    }
-    return false;
-}
-
 TExprBase KqpBuildTopStageRemoveSort(
     TExprBase node,
     TExprContext& ctx,
     IOptimizationContext& optCtx,
-    TTypeAnnotationContext& typeCtx,
+    TTypeAnnotationContext& /*typeCtx*/,
     const TParentsMap& parentsMap,
     bool allowStageMultiUsage,
-    bool ruleEnabled
+    bool ruleEnabled,
+    const TKqpStatsStore* kqpStats
 ) {
     Y_UNUSED(optCtx);
 
@@ -340,7 +401,7 @@ TExprBase KqpBuildTopStageRemoveSort(
         return node;
     }
 
-    auto inputStats = typeCtx.GetStats(dqUnion.Output().Raw());
+    auto inputStats = kqpStats ? kqpStats->GetStats(dqUnion.Output().Raw()) : nullptr;
 
     if (!inputStats || !inputStats->SortColumns) {
         return node;
@@ -409,7 +470,8 @@ TExprBase KqpBuildTopStageRemoveSortFSM(
     TTypeAnnotationContext& typeCtx,
     const TParentsMap& parentsMap,
     bool allowStageMultiUsage,
-    bool ruleEnabled
+    bool ruleEnabled,
+    const TKqpStatsStore* kqpStats
 ) {
     if (!ruleEnabled) {
         return node;
@@ -448,13 +510,13 @@ TExprBase KqpBuildTopStageRemoveSortFSM(
         return node;
     }
 
-    auto inputStats = typeCtx.GetStats(dqUnion.Output().Raw());
+    auto inputStats = kqpStats ? kqpStats->GetStats(dqUnion.Output().Raw()) : nullptr;
     if (!inputStats) {
         YQL_CLOG(TRACE, CoreDq) << "No statistics for the sort, skip";
         return node;
     }
 
-    auto nodeStats = typeCtx.GetStats(node.Raw());
+    auto nodeStats = kqpStats ? kqpStats->GetStats(node.Raw()) : nullptr;
     if (!nodeStats) {
         return node;
     }
@@ -557,4 +619,3 @@ TExprBase KqpBuildTopStageRemoveSortFSM(
 }
 
 } // namespace NKikimr::NKqp::NOpt
-

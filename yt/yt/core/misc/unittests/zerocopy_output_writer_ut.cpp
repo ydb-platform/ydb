@@ -10,12 +10,12 @@ namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(TZeroCopyOutputStreamWriterTest, TestBasic)
+TEST(TZeroCopyOutputStreamWriterTest, Basic)
 {
     constexpr int GrowthSize = 7;
-    TString string;
-    auto buffer1 = TString("abcdef");
-    auto buffer2 = TString("kinda long buffer");
+    std::string string;
+    auto buffer1 = std::string("abcdef");
+    auto buffer2 = std::string("kinda long buffer");
 
     TFixedGrowthStringOutput stream(&string, GrowthSize);
     {
@@ -41,9 +41,9 @@ TEST(TZeroCopyOutputStreamWriterTest, TestBasic)
     EXPECT_EQ(string, buffer1 + buffer2);
 }
 
-TEST(TZeroCopyOutputStreamWriterTest, TestStress)
+TEST(TZeroCopyOutputStreamWriterTest, Stress)
 {
-    TString string;
+    std::string string;
     constexpr auto StringSize = 1000;
     TFastRng64 gen(42);
     for (int i = 0; i < StringSize; ++i) {
@@ -52,7 +52,7 @@ TEST(TZeroCopyOutputStreamWriterTest, TestStress)
 
     for (int growthSize = 1; growthSize < 20; ++growthSize) {
         auto writtenBytes = 0;
-        TString outputString;
+        std::string outputString;
         TFixedGrowthStringOutput stream(&outputString, growthSize);
         TZeroCopyOutputStreamWriter writer(&stream);
         while (true) {
@@ -77,10 +77,10 @@ TEST(TZeroCopyOutputStreamWriterTest, TestStress)
     }
 }
 
-TEST(TZeroCopyOutputStreamWriterTest, TestVarInt)
+TEST(TZeroCopyOutputStreamWriterTest, VarInt)
 {
     constexpr auto GrowthSize = 4;
-    TString outputString;
+    std::string outputString;
     TFixedGrowthStringOutput stream(&outputString, GrowthSize);
     TZeroCopyOutputStreamWriter writer(&stream);
 

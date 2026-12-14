@@ -4,6 +4,7 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/domain.h>
+#include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/cms/console/util/config_index.h>
 #include <ydb/core/mind/tenant_pool.h>
@@ -15,14 +16,7 @@
 
 #include <utility>
 
-#if defined BLOG_D || defined BLOG_I || defined BLOG_ERROR || defined BLOG_TRACE
-#error log macro definition clash
-#endif
-
-#define BLOG_D(stream) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::CMS_CONFIGS, stream)
-#define BLOG_I(stream) LOG_INFO_S(*TlsActivationContext, NKikimrServices::CMS_CONFIGS, stream)
-#define BLOG_ERROR(stream) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::CMS_CONFIGS, stream)
-#define BLOG_TRACE(stream) LOG_TRACE_S(*TlsActivationContext, NKikimrServices::CMS_CONFIGS, stream)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CMS_CONFIGS
 
 namespace NKikimr::NConsole {
 
@@ -107,7 +101,6 @@ public:
         switch (ev->GetTypeRewrite()) {
             HFuncTraced(TEvPrivate::TEvRetryPoolStatus, Handle);
             HFuncTraced(TEvTenantPool::TEvTenantPoolStatus, Handle);
-            HFuncTraced(TEvConsole::TEvGetNodeConfigResponse, Handle);
             HFuncTraced(TEvConsole::TEvConfigSubscriptionResponse, Handle);
             HFuncTraced(TEvConsole::TEvConfigSubscriptionError, Handle);
             HFuncTraced(TEvConsole::TEvConfigSubscriptionNotification, Handle);
@@ -152,7 +145,7 @@ public:
         auto &rec = ev->Get()->Record;
 
         if (rec.GetGeneration() != Generation) {
-            BLOG_I("Generation mismatch for TEvConfigSubscriptionResponse");
+            YDB_LOG_INFO("Generation mismatch for TEvConfigSubscriptionResponse");
 
             return;
         }
@@ -164,31 +157,10 @@ public:
             Die(ctx);
         }
 
-        if (!FirstUpdateSent) {
-            auto request = MakeHolder<TEvConsole::TEvGetNodeConfigRequest>();
-            request->Record.MutableNode()->SetNodeId(SelfId().NodeId());
-            request->Record.MutableNode()->SetHost(FQDNHostName());
-            request->Record.MutableNode()->SetTenant(Tenant);
-            request->Record.MutableNode()->SetNodeType(NodeType);
-            for (auto &kind : Kinds) {
-                request->Record.AddItemKinds(kind);
-            }
-
-            NTabletPipe::SendData(ctx, Pipe, request.Release(), Cookie);
-        }
-    }
-
-    void Handle(TEvConsole::TEvGetNodeConfigResponse::TPtr &ev, const TActorContext &ctx) {
-        if (!FirstUpdateSent) {
-            ctx.Send(
-                new NActors::IEventHandle(
-                    SelfId(),
-                    ev->Sender,
-                    new NConsole::TEvConsole::TEvConfigSubscriptionNotification(
-                        Generation,
-                        ev->Get()->Record.GetConfig(),
-                        THashSet<ui32>(Kinds.begin(), Kinds.end()))));
-        }
+        // Console always sends an initial notification, even when the config
+        // has not changed. Wait for it instead of racing it with GetNodeConfig:
+        // a synthetic notification cannot participate in the subscription's
+        // ordered stream and would trigger a resubscription.
     }
 
     void Handle(TEvConsole::TEvConfigSubscriptionError::TPtr &ev, const TActorContext &ctx) {
@@ -202,7 +174,7 @@ public:
         auto &rec = ev->Get()->Record;
 
         if (rec.GetGeneration() != Generation) {
-            BLOG_I("Generation mismatch for TEvConfigSubscriptionNotification");
+            YDB_LOG_INFO("Generation mismatch for TEvConfigSubscriptionNotification");
 
             return;
         }
@@ -210,7 +182,7 @@ public:
         Y_ABORT_UNLESS(Pipe);
 
         if (rec.GetOrder() != (LastOrder + 1)) {
-            BLOG_I("Order mismatch, will resubscribe");
+            YDB_LOG_INFO("Order mismatch, will resubscribe");
 
             Subscribe(ctx);
 
@@ -302,7 +274,7 @@ public:
         auto &rec = ev->Get()->Record;
 
         if (rec.GetGeneration() != Generation) {
-            BLOG_I("Generation mismatch for TEvConfigSubscriptionCanceled");
+            YDB_LOG_INFO("Generation mismatch for TEvConfigSubscriptionCanceled");
 
             return;
         }

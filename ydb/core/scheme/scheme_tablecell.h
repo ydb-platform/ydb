@@ -740,6 +740,9 @@ public:
 
     static TCell ExtractCell(std::string_view data, size_t pos);
 
+    // Parses cells pointing directly into `data`, which must outlive the cells
+    static bool TryParseCells(std::string_view data, TVector<TCell>& cells);
+
     const TString& GetBuffer() const { return Buf; }
 
     TString ReleaseBuffer() {
@@ -848,6 +851,12 @@ public:
     TConstArrayRef<TCell> GetCells() const { return Cells; }
     const TCell& GetCell(ui32 row, ui16 column) const;
 
+    TConstArrayRef<TCell> GetRow(ui32 row) const {
+        Y_ENSURE(row < RowCount);
+        const TCell* data = Cells.data() + row * ColCount;
+        return { data, ColCount };
+    }
+
     ui32 GetRowCount() const { return RowCount; }
     ui16 GetColCount() const { return ColCount; }
 
@@ -915,6 +924,10 @@ public:
         return CellVectors.size();
     }
 
+    size_t DataSizeEstimate() const {
+        return Pool->MemoryAllocated();
+    }
+
     bool Empty() const {
         return CellVectors.empty();
     }
@@ -963,7 +976,8 @@ public:
     }
 
 private:
-    static constexpr size_t InitialPoolSize = 1ULL << 16;
+    // Reserve 256 bytes for the private pool chunk header so the first allocation rounds to 64 KiB.
+    static constexpr size_t InitialPoolSize = (1ULL << 16) - 256;
 
     std::unique_ptr<TMemoryPool> Pool;
     TVector<TConstArrayRef<TCell>> CellVectors;

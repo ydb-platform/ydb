@@ -9,12 +9,14 @@
 #include <ydb/core/base/wilson_tracing_control.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
 #include <ydb/core/cms/console/console.h>
+#include <ydb/core/discovery/discovery.h>
 #include <ydb/core/grpc_services/counters/proxy_counters.h>
-#include <ydb/core/security/sasl/static_credentials_provider.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/tx/scheme_board/scheme_board.h>
 #include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/core/protos/table_service_config.pb.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::GRPC_SERVER
 
 namespace NKikimr {
 namespace NGRpcService {
@@ -73,6 +75,13 @@ private:
     void HandleConfig(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse::TPtr& ev);
     void HandleConfig(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev);
     void HandleProxyService(TEvTxUserProxy::TEvGetProxyServicesResponse::TPtr& ev);
+    void HandleRediscovery(TEvDiscovery::TEvTriggerRediscovery::TPtr& ev) {
+        if (DiscoveryCacheActorID) {
+            TActivationContext::Send(ev->Forward(DiscoveryCacheActorID));
+        } else {
+            Send(ev->Sender, new TEvDiscovery::TEvRediscoveryComplete(), 0, ev->Cookie);
+        }
+    }
     void HandleUndelivery(TEvents::TEvUndelivered::TPtr& ev);
     void HandleSchemeBoard(TSchemeBoardEvents::TEvNotifyUpdate::TPtr& ev, const TActorContext& ctx);
     void HandleSchemeBoard(TSchemeBoardEvents::TEvNotifyDelete::TPtr& ev);
@@ -87,7 +96,6 @@ private:
     void Handle(TAutoPtr<TEventHandle<TEvent>>& event, const TActorContext& ctx) {
         IRequestProxyCtx* requestBaseCtx = event->Get();
         if (ValidateAndReplyOnError(requestBaseCtx)) {
-            requestBaseCtx->FinishSpan();
             TGRpcRequestProxy::Handle(event, ctx);
         }
     }
@@ -95,7 +103,6 @@ private:
     void Handle(TEvProxyRuntimeEvent::TPtr& event, const TActorContext&) {
         IRequestProxyCtx* requestBaseCtx = event->Get();
         if (ValidateAndReplyOnError(requestBaseCtx)) {
-            requestBaseCtx->FinishSpan();
             event->Release().Release()->Pass(*this);
         }
     }
@@ -110,8 +117,7 @@ private:
             NYql::TIssues()});
     }
 
-    void Handle(TEvRequestAuthAndCheck::TPtr& ev, const TActorContext&) {
-        ev->Get()->FinishSpan();
+    void Handle(TEvHttpRequestAuthAndCheck::TPtr& ev, const TActorContext&) {
         ev->Get()->ReplyWithYdbStatus(Ydb::StatusIds::SUCCESS);
     }
 
@@ -135,20 +141,22 @@ private:
     template<typename TEvent>
     void HandleBootstrapClusterEvent(TAutoPtr<TEventHandle<TEvent>>& event);
     template<typename TEvent>
-    static constexpr bool IsBootstrapClusterEvent(TAutoPtr<TEventHandle<TEvent>>& event);
+    static NRuntimeEvents::EType GetRuntimeEventType(TAutoPtr<TEventHandle<TEvent>>& event);
 
     template<class TEvent>
     void PreHandle(TAutoPtr<TEventHandle<TEvent>>& event, const TActorContext& ctx) {
+        IRequestProxyCtx* requestBaseCtx = event->Get();
+        requestBaseCtx->InitializePathNormalization(PathNormalizer);
+        requestBaseCtx->CountRequestPaths();
+
         LogRequest(event);
 
-        IRequestProxyCtx* requestBaseCtx = event->Get();
         if (!SchemeCache) {
             const TString error = "Grpc proxy is not ready to accept request, no proxy service";
-            LOG_ERROR_S(ctx, NKikimrServices::GRPC_SERVER, error);
+            YDB_LOG_ERROR_CTX(ctx, error);
             const auto issue = MakeIssue(NKikimrIssues::TIssuesIds::GENERIC_TXPROXY_ERROR, error);
             requestBaseCtx->RaiseIssue(issue);
             requestBaseCtx->ReplyWithYdbStatus(Ydb::StatusIds::UNAVAILABLE);
-            requestBaseCtx->FinishSpan();
             return;
         }
 
@@ -163,7 +171,6 @@ private:
 
         if (state.State == NYdbGrpc::TAuthState::AS_FAIL) {
             requestBaseCtx->ReplyUnauthenticated();
-            requestBaseCtx->FinishSpan();
             return;
         }
 
@@ -173,7 +180,6 @@ private:
             const auto issue = MakeIssue(NKikimrIssues::TIssuesIds::YDB_AUTH_UNAVAILABLE, error);
             requestBaseCtx->RaiseIssue(issue);
             requestBaseCtx->ReplyWithYdbStatus(Ydb::StatusIds::UNAVAILABLE);
-            requestBaseCtx->FinishSpan();
             return;
         }
 
@@ -183,9 +189,12 @@ private:
         // do not check connect rights for the deprecated requests without database
         // remove this along with AllowYdbRequestsWithoutDatabase flag
         bool skipCheckConnectRights = false;
+        const bool forbidRequestsToStaticNodesWithoutDatabase = AppData(ctx)->FeatureFlags.GetForbidRequestsToStaticNodesWithoutDatabase();
+        const EEmptyDatabaseMode emptyDatabaseMode = requestBaseCtx->GetEmptyDatabaseMode();
 
         if (state.State == NYdbGrpc::TAuthState::AS_NOT_PERFORMED) {
-            if (IsBootstrapClusterEvent(event)) {
+            const auto eventType = GetRuntimeEventType(event);
+            if (eventType == NRuntimeEvents::EType::BOOTSTRAP_CLUSTER) {
                 // Allow handle bootstrap cluster event without database
                 HandleBootstrapClusterEvent(event);
                 return;
@@ -193,12 +202,18 @@ private:
             const auto& maybeDatabaseName = requestBaseCtx->GetDatabaseName();
             if (maybeDatabaseName && !maybeDatabaseName.GetRef().empty()) {
                 databaseName = CanonizePath(maybeDatabaseName.GetRef());
+                skipResourceCheck = eventType == NRuntimeEvents::EType::TRIGGER_REDISCOVERY;
             } else {
-                if (!std::is_same_v<TEvent, TEvRequestAuthAndCheck>) { // TEvRequestAuthAndCheck is allowed to be processed without database
+                if (!std::is_same_v<TEvent, TEvHttpRequestAuthAndCheck>) { // TEvHttpRequestAuthAndCheck is allowed to be processed without database
                     Counters->IncEmptyDatabaseNameCounter();
-                    if (DynamicNode && !AllowYdbRequestsWithoutDatabase) {
-                        requestBaseCtx->ReplyUnauthenticated("Requests without specified database are not allowed");
-                        requestBaseCtx->FinishSpan();
+                    if (!AllowYdbRequestsWithoutDatabase &&
+                        (DynamicNode || (forbidRequestsToStaticNodesWithoutDatabase
+                            && emptyDatabaseMode == EEmptyDatabaseMode::EmptyDatabaseForbidden)
+                        )
+                    ) {
+                        const auto issue = MakeIssue(NKikimrIssues::TIssuesIds::GENERIC_TXPROXY_ERROR, "Requests without specified database are not allowed");
+                        requestBaseCtx->RaiseIssue(issue);
+                        requestBaseCtx->ReplyWithYdbStatus(Ydb::StatusIds::BAD_REQUEST);
                         return;
                     }
                 }
@@ -209,8 +224,9 @@ private:
             }
             if (databaseName.empty()) {
                 Counters->IncDatabaseUnavailableCounter();
-                requestBaseCtx->ReplyUnauthenticated("Empty database name");
-                requestBaseCtx->FinishSpan();
+                const auto issue = MakeIssue(NKikimrIssues::TIssuesIds::GENERIC_TXPROXY_ERROR, "Empty database name");
+                requestBaseCtx->RaiseIssue(issue);
+                requestBaseCtx->ReplyWithYdbStatus(Ydb::StatusIds::BAD_REQUEST);
                 return;
             }
             auto it = Databases.find(databaseName);
@@ -221,11 +237,11 @@ private:
                 if (!DeferAndStartUpdate(databaseName, event, requestBaseCtx)) {
                     Counters->IncDatabaseUnavailableCounter();
                     const TString error = "Grpc proxy is not ready to accept request, database unknown";
-                    LOG_ERROR(ctx, NKikimrServices::GRPC_SERVER, "Limit for deferred events per database %s reached", databaseName.c_str());
+                    YDB_LOG_ERROR_CTX(ctx, "Limit for deferred events per database reached",
+                        {"databaseName", databaseName});
                     const auto issue = MakeIssue(NKikimrIssues::TIssuesIds::YDB_DB_NOT_READY, error);
                     requestBaseCtx->RaiseIssue(issue);
                     requestBaseCtx->ReplyWithYdbStatus(Ydb::StatusIds::UNAVAILABLE);
-                    requestBaseCtx->FinishSpan();
                     return;
                 }
                 return;
@@ -238,11 +254,10 @@ private:
             if (rootIt == Databases.end() || !rootIt->second.IsDatabaseReady() || !rootIt->second.SchemeBoardResult) {
                 Counters->IncDatabaseUnavailableCounter();
                 const TString error = "Grpc proxy is not ready to accept request, root database unknown";
-                LOG_ERROR(ctx, NKikimrServices::GRPC_SERVER, error);
+                YDB_LOG_ERROR_CTX(ctx, error);
                 const auto issue = MakeIssue(NKikimrIssues::TIssuesIds::YDB_DB_NOT_READY, error);
                 requestBaseCtx->RaiseIssue(issue);
                 requestBaseCtx->ReplyWithYdbStatus(Ydb::StatusIds::UNAVAILABLE);
-                requestBaseCtx->FinishSpan();
                 return;
             }
 
@@ -262,11 +277,10 @@ private:
                         error << "Unexpected node to perform query on database: " << databaseName
                               << ", domain: " << domain.GetDomainKey().ShortDebugString()
                               << ", resource domain: " << domain.GetResourcesDomainKey().ShortDebugString();
-                        LOG_ERROR(ctx, NKikimrServices::GRPC_SERVER, error);
+                        YDB_LOG_ERROR_CTX(ctx, error);
                         auto issue = MakeIssue(NKikimrIssues::TIssuesIds::ACCESS_DENIED, error);
                         requestBaseCtx->RaiseIssue(issue);
                         requestBaseCtx->ReplyWithYdbStatus(Ydb::StatusIds::UNAUTHORIZED);
-                        requestBaseCtx->FinishSpan();
                         return;
                     }
                 }
@@ -278,16 +292,13 @@ private:
                 auto issue = MakeIssue(NKikimrIssues::TIssuesIds::YDB_DB_NOT_READY, "database unavailable");
                 requestBaseCtx->RaiseIssue(issue);
                 requestBaseCtx->ReplyWithYdbStatus(Ydb::StatusIds::UNAVAILABLE);
-                requestBaseCtx->FinishSpan();
                 return;
             }
 
             if (requestBaseCtx->IsClientLost()) {
                 // Any status here
-                LOG_DEBUG(*TlsActivationContext, NKikimrServices::GRPC_SERVER,
-                    "Client was disconnected before processing request (grpc request proxy)");
+                YDB_LOG_DEBUG_CTX(*TlsActivationContext, "Client was disconnected before processing request (grpc request proxy)");
                 requestBaseCtx->ReplyWithYdbStatus(Ydb::StatusIds::UNAVAILABLE);
-                requestBaseCtx->FinishSpan();
                 return;
             }
 
@@ -306,7 +317,6 @@ private:
         const auto issue = MakeIssue(NKikimrIssues::TIssuesIds::GENERIC_TXPROXY_ERROR, "Can't authenticate request");
         requestBaseCtx->RaiseIssue(issue);
         requestBaseCtx->ReplyWithYdbStatus(Ydb::StatusIds::BAD_REQUEST);
-        requestBaseCtx->FinishSpan();
         return;
     }
 
@@ -324,10 +334,11 @@ private:
     }
 
     virtual void PassAway() override {
+        Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
+             new NConsole::TEvConfigsDispatcher::TEvRemoveConfigSubscriptionRequest);
         for (auto& [_, queue] : DeferredEvents) {
             for (TEventReqHolder& req : queue) {
                 req.Ctx->ReplyWithYdbStatus(Ydb::StatusIds::UNAVAILABLE);
-                req.Ctx->FinishSpan();
             }
         }
 
@@ -352,15 +363,18 @@ private:
     bool DynamicNode = false;
     TString RootDatabase;
     IGRpcProxyCounters::TPtr Counters;
+    std::shared_ptr<const NPathAliasing::TPathNormalizer> PathNormalizer;
 };
 
 void TGRpcRequestProxyImpl::Bootstrap(const TActorContext& ctx) {
+    PathNormalizer = AppData(ctx)->GetPathNormalizer();
     AllowYdbRequestsWithoutDatabase = AppData(ctx)->FeatureFlags.GetAllowYdbRequestsWithoutDatabase();
 
     // Subscribe for TableService config changes
     ui32 tableServiceConfigKind = (ui32) NKikimrConsole::TConfigItem::TableServiceConfigItem;
     Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
-         new NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest({tableServiceConfigKind}),
+         new NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest({
+             tableServiceConfigKind, NKikimrConsole::TConfigItem::ResourcePathPrefixMappingItem}),
          IEventHandle::FlagTrackDelivery);
 
     Send(MakeTxProxyID(), new TEvTxUserProxy::TEvGetProxyServicesRequest);
@@ -369,8 +383,9 @@ void TGRpcRequestProxyImpl::Bootstrap(const TActorContext& ctx) {
 
     if (AppData()->DynamicNameserviceConfig) {
         DynamicNode = nodeID > AppData()->DynamicNameserviceConfig->MaxStaticNodeId;
-        LOG_NOTICE(ctx, NKikimrServices::GRPC_SERVER, "Grpc request proxy started, nodeid# %d, serve as %s node",
-            nodeID, (DynamicNode ? "dynamic" : "static"));
+        YDB_LOG_NOTICE_CTX(ctx, "Grpc request proxy started",
+            {"nodeId", nodeID},
+            {"nodeType", (DynamicNode ? "dynamic" : "static")});
     }
 
     Counters = CreateGRpcProxyCounters(AppData()->Counters);
@@ -406,15 +421,18 @@ void TGRpcRequestProxyImpl::ReplayEvents(const TString& databaseName, const TAct
 }
 
 void TGRpcRequestProxyImpl::HandleConfig(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse::TPtr&) {
-    LOG_INFO(*TlsActivationContext, NKikimrServices::GRPC_SERVER, "Subscribed for config changes");
+    YDB_LOG_INFO_CTX(*TlsActivationContext, "Subscribed for config changes");
 }
 
 void TGRpcRequestProxyImpl::HandleConfig(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev) {
     auto &event = ev->Get()->Record;
+    if (ev->Get()->PathNormalizer.has_value()) {
+        PathNormalizer = *ev->Get()->PathNormalizer;
+    }
 
     ChannelBufferSize.store(
         event.GetConfig().GetTableServiceConfig().GetResourceManager().GetChannelBufferSize());
-    LOG_INFO(*TlsActivationContext, NKikimrServices::GRPC_SERVER, "Updated app config");
+    YDB_LOG_INFO_CTX(*TlsActivationContext, "Updated app config");
 
     auto responseEv = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationResponse>(event);
     Send(ev->Sender, responseEv.Release(), IEventHandle::FlagTrackDelivery, ev->Cookie);
@@ -422,23 +440,20 @@ void TGRpcRequestProxyImpl::HandleConfig(NConsole::TEvConsole::TEvConfigNotifica
 
 void TGRpcRequestProxyImpl::HandleProxyService(TEvTxUserProxy::TEvGetProxyServicesResponse::TPtr& ev) {
     SchemeCache = ev->Get()->Services.SchemeCache;
-    LOG_DEBUG(*TlsActivationContext, NKikimrServices::GRPC_SERVER,
-        "Got proxy service configuration");
+    YDB_LOG_DEBUG_CTX(*TlsActivationContext, "Got proxy service configuration");
 }
 
 void TGRpcRequestProxyImpl::HandleUndelivery(TEvents::TEvUndelivered::TPtr& ev) {
     switch (ev->Get()->SourceType) {
         case NConsole::TEvConfigsDispatcher::EvSetConfigSubscriptionRequest:
-            LOG_CRIT(*TlsActivationContext, NKikimrServices::GRPC_SERVER,
-                "Failed to deliver subscription request to config dispatcher");
+            YDB_LOG_CRIT_CTX(*TlsActivationContext, "Failed to deliver subscription request to config dispatcher");
             break;
         case NConsole::TEvConsole::EvConfigNotificationResponse:
-            LOG_ERROR(*TlsActivationContext, NKikimrServices::GRPC_SERVER,
-                "Failed to deliver config notification response");
+            YDB_LOG_ERROR_CTX(*TlsActivationContext, "Failed to deliver config notification response");
             break;
         default:
-            LOG_ERROR(*TlsActivationContext, NKikimrServices::GRPC_SERVER,
-                "Undelivered event with unexpected source type: %d", ev->Get()->SourceType);
+            YDB_LOG_ERROR_CTX(*TlsActivationContext, "Undelivered event with unexpected source type",
+                {"type", ev->Get()->SourceType});
             break;
     }
 }
@@ -468,10 +483,8 @@ void TGRpcRequestProxyImpl::HandleBootstrapClusterEvent(TAutoPtr<TEventHandle<TE
     IRequestProxyCtx* requestProxyCtx = event->Get();
     if (requestProxyCtx->IsClientLost()) {
         // Any status here
-        LOG_DEBUG(*TlsActivationContext, NKikimrServices::GRPC_SERVER,
-            "Client was disconnected before processing request (grpc request proxy)");
+        YDB_LOG_DEBUG_CTX(*TlsActivationContext, "Client was disconnected before processing request (grpc request proxy)");
         requestProxyCtx->ReplyWithYdbStatus(Ydb::StatusIds::UNAVAILABLE);
-        requestProxyCtx->FinishSpan();
         return;
     }
 
@@ -491,17 +504,11 @@ void TGRpcRequestProxyImpl::HandleBootstrapClusterEvent(TAutoPtr<TEventHandle<TE
 }
 
 template<typename TEvent>
-constexpr bool TGRpcRequestProxyImpl::IsBootstrapClusterEvent(TAutoPtr<TEventHandle<TEvent>>& event) {
+NRuntimeEvents::EType TGRpcRequestProxyImpl::GetRuntimeEventType(TAutoPtr<TEventHandle<TEvent>>& event) {
     if constexpr (TEvent::EventType == TRpcServices::EvGrpcRuntimeRequest) {
-        switch (event->Get()->GetRuntimeEventType()) {
-        case NRuntimeEvents::EType::BOOTSTRAP_CLUSTER:
-            return true;
-        case NRuntimeEvents::EType::COMMON:
-            return false;
-        }
-    } else {
-        return false;
+        return event->Get()->GetRuntimeEventType();
     }
+    return NRuntimeEvents::EType::COMMON;
 }
 
 template<class TEvent>
@@ -533,7 +540,8 @@ void TGRpcRequestProxyImpl::MaybeStartTracing(TAutoPtr<TEventHandle<TEvent>>& ev
 
 void TGRpcRequestProxyImpl::HandleSchemeBoard(TSchemeBoardEvents::TEvNotifyUpdate::TPtr& ev, const TActorContext& ctx) {
     TString databaseName = ev->Get()->Path;
-    LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::GRPC_SERVER, "SchemeBoardUpdate " << databaseName);
+    YDB_LOG_DEBUG("SchemeBoardUpdate",
+        {"databaseName", databaseName});
     auto itDatabase = Databases.try_emplace(CanonizePath(databaseName));
     TDatabaseInfo& database = itDatabase.first->second;
     database.SchemeBoardResult = ev->Release();
@@ -553,19 +561,21 @@ void TGRpcRequestProxyImpl::HandleSchemeBoard(TSchemeBoardEvents::TEvNotifyUpdat
         && describeScheme.GetPathDescription().GetDomainDescription().HasSecurityState())
     {
         const auto& securityState = describeScheme.GetPathDescription().GetDomainDescription().GetSecurityState();
-        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::GRPC_SERVER, "Updating SecurityState for " << databaseName);
-        NSasl::TStaticCredentialsProvider::GetInstance().UpdateDatabaseUsers(securityState);
-
+        YDB_LOG_DEBUG("Updating SecurityState",
+            {"databaseName", databaseName});
         if (securityState.PublicKeysSize() > 0) {
             Send(MakeTicketParserID(), new TEvTicketParser::TEvUpdateLoginSecurityState(securityState));
+        } else {
+            YDB_LOG_DEBUG("Can't update SecurityState for database - no PublicKeys",
+                {"databaseName", databaseName});
         }
     } else {
         if (!describeScheme.GetPathDescription().HasDomainDescription()) {
-            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::GRPC_SERVER, "Can't update SecurityState for " << databaseName << " - no DomainDescription");
+            YDB_LOG_DEBUG("Can't update SecurityState for database - no DomainDescription",
+                {"databaseName", databaseName});
         } else if (!describeScheme.GetPathDescription().GetDomainDescription().HasSecurityState()) {
-            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::GRPC_SERVER, "Can't update SecurityState for " << databaseName << " - no SecurityState");
-        } else if (describeScheme.GetPathDescription().GetDomainDescription().GetSecurityState().PublicKeysSize() == 0) {
-            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::GRPC_SERVER, "Can't update SecurityState for " << databaseName << " - no PublicKeys");
+            YDB_LOG_DEBUG("Can't update SecurityState for database - no SecurityState",
+                {"databaseName", databaseName});
         }
     }
 
@@ -575,8 +585,9 @@ void TGRpcRequestProxyImpl::HandleSchemeBoard(TSchemeBoardEvents::TEvNotifyUpdat
 }
 
 void TGRpcRequestProxyImpl::HandleSchemeBoard(TSchemeBoardEvents::TEvNotifyDelete::TPtr& ev) {
-    LOG_WARN_S(*TlsActivationContext, NKikimrServices::GRPC_SERVER,
-        "SchemeBoardDelete " << ev->Get()->Path << " Strong=" << ev->Get()->Strong);
+    YDB_LOG_WARN("SchemeBoardDelete",
+        {"path", ev->Get()->Path},
+        {"strong", ev->Get()->Strong});
 
     if (ev->Get()->Strong) {
         ForgetDatabase(ev->Get()->Path);
@@ -595,17 +606,16 @@ void TGRpcRequestProxyImpl::ForgetDatabase(const TString& database) {
         while (!queue.empty()) {
             Counters->IncDatabaseUnavailableCounter();
             queue.front().Ctx->ReplyUnauthenticated("Unknown database");
-            queue.front().Ctx->FinishSpan();
             queue.pop_front();
         }
         DeferredEvents.erase(itDeferredEvents);
     }
     Databases.erase(database);
-    NSasl::TStaticCredentialsProvider::GetInstance().DeleteDatabaseUsers(database);
 }
 
 void TGRpcRequestProxyImpl::SubscribeToDatabase(const TString& database) {
-    LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::GRPC_SERVER, "Subscribe to " << database);
+    YDB_LOG_DEBUG("Subscribe",
+        {"database", database});
 
     TActorId subscriberId = Register(CreateSchemeBoardSubscriber(SelfId(), database));
     auto itSubscriber = Subscribers.emplace(database, subscriberId);
@@ -640,10 +650,10 @@ void LogRequest(const TEvent& event) {
     };
 
     if constexpr (std::is_same_v<TEvListEndpointsRequest::TPtr, TEvent>) {
-        LOG_INFO(*TlsActivationContext, NKikimrServices::GRPC_SERVER, "%s", getDebugString().c_str());
+        YDB_LOG_INFO_CTX(*TlsActivationContext, getDebugString());
     }
     else {
-        LOG_DEBUG(*TlsActivationContext, NKikimrServices::GRPC_SERVER, "%s", getDebugString().c_str());
+        YDB_LOG_DEBUG_CTX(*TlsActivationContext, getDebugString());
     }
 }
 
@@ -652,9 +662,11 @@ void TGRpcRequestProxyImpl::StateFunc(TAutoPtr<IEventHandle>& ev) {
     // handle internal events
     switch (ev->GetTypeRewrite()) {
         hFunc(TEvTxUserProxy::TEvGetProxyServicesResponse, HandleProxyService);
+        hFunc(TEvDiscovery::TEvTriggerRediscovery, HandleRediscovery);
         hFunc(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse, HandleConfig);
         hFunc(NConsole::TEvConsole::TEvConfigNotificationRequest, HandleConfig);
         hFunc(TEvents::TEvUndelivered, HandleUndelivery);
+        cFunc(TEvents::TSystem::Poison, PassAway);
         HFunc(TSchemeBoardEvents::TEvNotifyUpdate, HandleSchemeBoard);
         hFunc(TSchemeBoardEvents::TEvNotifyDelete, HandleSchemeBoard);
 
@@ -680,7 +692,7 @@ void TGRpcRequestProxyImpl::StateFunc(TAutoPtr<IEventHandle>& ev) {
         HFunc(TEvStreamTopicDirectReadRequest, PreHandle);
         HFunc(TEvCoordinationSessionRequest, PreHandle);
         HFunc(TEvProxyRuntimeEvent, PreHandle);
-        HFunc(TEvRequestAuthAndCheck, PreHandle);
+        HFunc(TEvHttpRequestAuthAndCheck, PreHandle);
 
         default:
             Y_ABORT("Unknown request: %u\n", ev->GetTypeRewrite());

@@ -12,6 +12,7 @@ SRCS(
     node_warden_mock_state.cpp
     node_warden_mock_state.h
     node_warden_mock_vdisk.h
+    scheme_cache_stub.h
     ut_helpers.cpp
 )
 
@@ -27,9 +28,13 @@ PEERDIR(
     ydb/core/blobstorage/pdisk
     ydb/core/blobstorage/pdisk/mock
     ydb/core/blobstorage/vdisk/common
+    # Link counters used by SchemeShard and KQP runtime; a reverse PEERDIR would form a cycle.
+    ydb/core/kqp/counters
+    ydb/core/load_test/nbs
     ydb/core/mind
     ydb/core/mind/bscontroller
     ydb/core/mind/hive
+    ydb/core/retro_tracing_impl/distributed_collector
     ydb/core/sys_view/service
     ydb/core/tx/scheme_board
     ydb/core/tx/tx_allocator

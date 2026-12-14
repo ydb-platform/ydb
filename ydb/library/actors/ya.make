@@ -8,8 +8,15 @@ RECURSE(
     interconnect
     log_backend
     memory_log
+    metrics
     prof
+    subsystems
+    struct_log
     testlib
     util
     wilson
+)
+
+RECURSE_FOR_TESTS(
+    queues
 )

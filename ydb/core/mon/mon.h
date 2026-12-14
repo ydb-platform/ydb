@@ -13,14 +13,23 @@
 
 #include <ydb/library/actors/core/mon.h>
 #include <ydb/library/actors/http/http.h>
+#include <ydb/library/actors/http/http_proxy.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/status/status.h>
+
+#include <ydb/core/grpc_services/counters/proxy_counters.h>
 
 namespace NKikimr {
     struct TAppData;
 }
 
+namespace NKikimr::NPathAliasing {
+    class TPathNormalizer;
+}
+
 namespace NActors {
+
+TString GetRelativeRoot(TStringBuf path);
 
 void MakeJsonErrorReply(NJson::TJsonValue& jsonResponse, TString& message, const NYdb::TStatus& status);
 void MakeJsonErrorReply(NJson::TJsonValue& jsonResponse, TString& message, const NYql::TIssues& issues, NYdb::EStatus status);
@@ -28,14 +37,15 @@ void MakeJsonErrorReply(NJson::TJsonValue& jsonResponse, TString& message, const
 class TMon {
 public:
     enum class EAuthMode {
-        Disabled,      // Don't check authorization
-        Enforce,       // Check authorization in monitoring layer
-        ExtractOnly    // Extract token only, check authorization in handler
+        Disabled, // Don't check authorization.
+        Enforce,  // Check authorization in monitoring layer.
+        Relaxed,  // Extract token if available and pass it to handlers or downstream code.
+                  // Do not enforce monitoring AllowedSIDs or reject on auth-RPC failure here.
     };
 
-    using TRequestAuthorizer = std::function<IEventHandle*(const TActorId& owner, NHttp::THttpIncomingRequest* request)>;
+    using TRequestAuthorizer = std::function<IEventHandle*(const TActorId& owner, NHttp::TEvHttpProxy::TEvHttpIncomingRequest* event)>;
 
-    static IEventHandle* DefaultAuthorizer(const TActorId& owner, NHttp::THttpIncomingRequest* request);
+    static IEventHandle* DefaultAuthorizer(const TActorId& owner, NHttp::TEvHttpProxy::TEvHttpIncomingRequest* event);
 
     struct TConfig {
         ui16 Port = 0;
@@ -49,9 +59,23 @@ public:
         TString Certificate; // certificate/private key data in PEM format
         TString CertificateFile; // certificate file path in PEM format (OpenSSL feature: may optionally contain both certificate chain and private key in the same PEM file if PrivateKeyFile is not set)
         TString PrivateKeyFile; // private key file path for the certificate in PEM format
+        TString CaFile; // CA certificate file path for verifying client certificates (mTLS)
+        bool ClientCertificateRequired = false;
         ui32 MaxRequestsPerSecond = 0;
         TDuration InactivityTimeout = TDuration::Minutes(2);
         TString AllowOrigin;
+        std::vector<TString> CompressContentTypes = {
+            "text/plain",
+            "text/html",
+            "text/css",
+            "text/event-stream",
+            "text/javascript",
+            "application/javascript",
+            "application/json",
+            "application/yaml",
+            "multipart/form-data",
+            "multipart/x-mixed-replace",
+        };
         bool RequireCountersAuthentication = false;
         bool RequireHealthcheckAuthentication = false;
     };
@@ -61,6 +85,7 @@ public:
 
     std::future<void> Start(TActorSystem* actorSystem); // signals when monitoring is ready
     void Stop();
+    void UpdatePathNormalizer(std::shared_ptr<const NKikimr::NPathAliasing::TPathNormalizer> normalizer);
 
     void Register(NMonitoring::IMonPage* page);
     NMonitoring::TIndexMonPage* RegisterIndexPage(const TString& path, const TString& title);
@@ -90,6 +115,7 @@ public:
         TActorId Handler;
         EAuthMode AuthMode = EAuthMode::Enforce;
         TVector<TString> AllowedSIDs;
+        bool ExtractDatabaseUserToken = false;
     };
 
     void RegisterActorHandler(const TRegisterHandlerFields& fields);
@@ -116,6 +142,7 @@ protected:
     TActorId CountersServiceActorId;
     TActorId PingServiceActorId;
     TIntrusivePtr<NMonitoring::TDynamicCountersPage> CountersMonPage;
+    NKikimr::NGRpcService::IGRpcProxyCounters::TPtr GrpcProxyCounters;
 
     struct TActorMonPageInfo {
         NMonitoring::TMonPagePtr Page;
@@ -124,6 +151,7 @@ protected:
     };
 
     TMutex Mutex;
+    std::optional<std::shared_ptr<const std::function<TString(TStringBuf)>>> PathNormalizer;
     std::vector<TActorMonPageInfo> ActorMonPages;
     THashMap<TString, TActorId> ActorServices;
     std::shared_ptr<NMonitoring::IMetricFactory> Metrics;

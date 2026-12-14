@@ -28,10 +28,25 @@ namespace NKikimr::NSchemeShard::NCdcStreamAtTable {
 
 void FillNotice(const TPathId& pathId, TOperationContext& context, NKikimrTxDataShard::TCreateCdcStreamNotice& notice);
 
+bool IsIndexTypeSupportedForCdc(NKikimrSchemeOp::EIndexType type);
+
+bool HasCdcStreamOnImplTables(const TPath& indexPath);
+
+// A stream on an index impl table not accompanied by an index alter must still respect the base table lock.
+bool CheckIndexBaseLock(const NKikimrSchemeOp::TModifyScheme& tx, const TPath& workingDirPath,
+    TOperationContext& context, TString& errStr);
+
+// Only for the Ready -> Ready index metadata update accompanying a CDC operation.
+void MaybeGuardIndexWithBaseCdcScanLock(
+    NKikimrSchemeOp::TModifyScheme& tx,
+    const TPath& indexPath,
+    TOperationContext& context);
+
 void CheckWorkingDirOnPropose(const TPath::TChecker& checks, bool isTableIndex);
 void CheckSrcDirOnPropose(
     const TPath::TChecker& checks,
-    bool isInsideTableIndexPath,
-    TTxId op = InvalidTxId);
+    const TPath& path,
+    TTxId op = InvalidTxId,
+    bool internal = false);
 
 } // namespace NKikimr::NSchemeShard::NCdcStreamAtTable

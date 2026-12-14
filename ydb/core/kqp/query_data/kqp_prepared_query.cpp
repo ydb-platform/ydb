@@ -10,10 +10,13 @@
 #include <ydb/library/mkql_proto/mkql_proto.h>
 #include <ydb/library/services/services.pb.h>
 #include <yql/essentials/core/yql_data_provider.h>
+#include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
 #include <yql/essentials/minikql/mkql_node.h>
 
 #include <ydb/library/actors/core/log.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_EXECUTER
 
 namespace NKikimr::NKqp {
 
@@ -22,7 +25,9 @@ using namespace NKikimr::NMiniKQL;
 namespace {
 
 bool CalcIsLiteralTx(const NKqpProto::TKqpPhyTx* tx) {
-    if (tx->GetType() != NKqpProto::TKqpPhyTx::TYPE_COMPUTE) {
+    // Secret dependencies need the executor's secret resolution and permission
+    // checks even when the query contains only scalar computations.
+    if (tx->GetType() != NKqpProto::TKqpPhyTx::TYPE_COMPUTE || tx->SecretNamesSize() != 0) {
         return false;
     }
 
@@ -42,8 +47,8 @@ public:
     NKikimr::NMiniKQL::TScopedAlloc Alloc;
     NKikimr::NMiniKQL::TTypeEnvironment TypeEnv;
 
-    TPreparedQueryAllocHolder(const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry)
-        : Alloc(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), functionRegistry->SupportsSizedAllocators())
+    TPreparedQueryAllocHolder()
+        : Alloc(__LOCATION__)
         , TypeEnv(Alloc)
     {
         Alloc.Release();
@@ -54,6 +59,32 @@ public:
         Alloc.Acquire();
     }
 };
+
+const NKqpProto::TKqpInternalSink* FindTableTruncateSink(const NKqpProto::TKqpPhyTx& tx) {
+    for (const auto& stage : tx.GetStages()) {
+        for (const auto& sink : stage.GetSinks()) {
+            if (sink.HasInternalSink()
+                && sink.GetInternalSink().HasTableTruncateSettings()) {
+                return &sink.GetInternalSink();
+            }
+        }
+    }
+    return nullptr;
+}
+
+NKikimrKqp::TKqpTableTruncateSettings TKqpPhyTxHolder::GetUnsafeTruncate() const {
+    const auto* sink = FindTableTruncateSink(*Proto);
+    YQL_ENSURE(sink);
+    YQL_ENSURE(Proto->GetType() == NKqpProto::TKqpPhyTx::TYPE_GENERIC);
+    YQL_ENSURE(Proto->StagesSize() == 1 && Proto->ResultsSize() == 0 && Proto->ParamBindingsSize() == 0);
+    const auto& stage = Proto->GetStages(0);
+    YQL_ENSURE(stage.InputsSize() == 0 && stage.SourcesSize() == 0
+        && stage.SinksSize() == 1 && stage.OutputTransformsSize() == 0);
+
+    const auto& settings = sink->GetTableTruncateSettings();
+    YQL_ENSURE(!settings.GetTablePath().empty());
+    return settings;
+}
 
 TKqpPhyTxHolder::TKqpPhyTxHolder(const std::shared_ptr<const NKikimrKqp::TPreparedQuery>& pq,
     const NKqpProto::TKqpPhyTx* proto, const std::shared_ptr<TPreparedQueryAllocHolder>& alloc, TIntrusivePtr<TTableConstInfoMap> tableConstInfoById)
@@ -67,7 +98,7 @@ TKqpPhyTxHolder::TKqpPhyTxHolder(const std::shared_ptr<const NKikimrKqp::TPrepar
     for (auto&& i : Proto->GetStages()) {
         TStagePredictor predictor;
         if (!predictor.DeserializeFromKqpSettings(i.GetProgram().GetSettings())) {
-            ALS_ERROR(NKikimrServices::KQP_EXECUTER) << "cannot parse program settings for data prediction";
+            YDB_LOG_ERROR("Cannot parse program settings for data prediction");
             Predictors.emplace_back();
         } else {
             Predictors.emplace_back(std::move(predictor));
@@ -164,6 +195,38 @@ const NKikimr::NKqp::TStagePredictor& TKqpPhyTxHolder::GetCalculationPredictor(c
     return Predictors[stageIdx];
 }
 
+namespace {
+
+bool AreValuesKnownBeforeExecution(const NKqpProto::TKqpPhyKeyBound& bound, const THashSet<TString>& queryParams) {
+    for (const auto& value : bound.GetValues()) {
+        if (value.HasLiteralValue()) {
+            continue;
+        }
+        TString name;
+        if (value.HasParamValue()) {
+            name = value.GetParamValue().GetParamName();
+        } else if (value.HasParamElementValue()) {
+            name = value.GetParamElementValue().GetParamName();
+        } else {
+            return false;
+        }
+        if (!queryParams.contains(name)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A key range whose bounds are known before the query is executed: literals,
+// or parameters supplied with the query rather than computed by it.
+bool IsKeyRangeKnownBeforeExecution(const NKqpProto::TKqpPhyKeyRange& range, const THashSet<TString>& queryParams) {
+    return range.HasFrom() && range.HasTo()
+        && AreValuesKnownBeforeExecution(range.GetFrom(), queryParams)
+        && AreValuesKnownBeforeExecution(range.GetTo(), queryParams);
+}
+
+} // namespace
+
 TPreparedQueryHolder::TPreparedQueryHolder(NKikimrKqp::TPreparedQuery* proto,
     const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry, bool noFillTables)
     : Proto(proto)
@@ -172,7 +235,7 @@ TPreparedQueryHolder::TPreparedQueryHolder(NKikimrKqp::TPreparedQuery* proto,
 {
 
     if (functionRegistry) {
-        Alloc = std::make_shared<TPreparedQueryAllocHolder>(functionRegistry);
+        Alloc = std::make_shared<TPreparedQueryAllocHolder>();
     }
 
     // In case of some compilation failures filling tables may produce new problems which may replace original error messages.
@@ -180,7 +243,10 @@ TPreparedQueryHolder::TPreparedQueryHolder(NKikimrKqp::TPreparedQuery* proto,
         return;
     }
 
-    THashSet<TString> tablesSet;
+    // TODO(#60562): Remove this normalization once no saved graph uses legacy sink settings.
+    if (proto->HasPhysicalQuery()) {
+        DecodeLegacyInternalSinks(*proto->MutablePhysicalQuery());
+    }
     const auto& phyQuery = Proto->GetPhysicalQuery();
     Transactions.reserve(phyQuery.TransactionsSize());
 
@@ -192,46 +258,180 @@ TPreparedQueryHolder::TPreparedQueryHolder(NKikimrKqp::TPreparedQuery* proto,
         FillTables(phyTx.GetStages());
     }
 
+    struct TTableReads {
+        TVector<const NKqpProto::TKqpPhyKeyRange*> KeyRanges;
+        bool Unbounded = false;
+    };
+    THashMap<TString, TTableReads> tableReads;
+    // A read (or write) that is not bounded by a key range.
+    auto addUnbounded = [&](const TString& path) {
+        tableReads[path].Unbounded = true;
+    };
+    // Only DataShard tables are snapshotted by key ranges.
+    auto addRange = [&](const NKqpProto::TKqpPhyTableId& table, const NKqpProto::TKqpPhyKeyRange& range,
+        const THashSet<TString>& queryParams)
+    {
+        auto info = TableConstInfoById->Map.FindPtr(MakeTableId(table));
+        if (info && (*info)->TableKind == ETableKind::Datashard && IsKeyRangeKnownBeforeExecution(range, queryParams)) {
+            tableReads[table.GetPath()].KeyRanges.push_back(&range);
+        } else {
+            addUnbounded(table.GetPath());
+        }
+    };
+
+    auto& properties = Properties.emplace();
+    auto& access = properties.TableAccess;
+    bool foundQueryWrite = false;
     for (const auto& phyTx: phyQuery.GetTransactions()) {
         TKqpPhyTxHolder::TConstPtr txHolder = std::make_shared<const TKqpPhyTxHolder>(
             Proto, &phyTx, Alloc, TableConstInfoById);
         Transactions.emplace_back(std::move(txHolder));
+
+        // Parameters supplied with the query, as opposed to results of other
+        // transactions of the query and internally generated values.
+        THashSet<TString> queryParams;
+        for (const auto& binding : phyTx.GetParamBindings()) {
+            if (binding.HasExternalBinding()) {
+                queryParams.insert(binding.GetName());
+            }
+        }
+
         for (const auto& stage: phyTx.GetStages()) {
 
+            // A read source takes precedence over all table ops in its stage.
+            bool unexpectedReadOpInStage = false;
             for (const auto& tableOp: stage.GetTableOps()) {
-                tablesSet.insert(tableOp.GetTable().GetPath());
+                switch (tableOp.GetTypeCase()) {
+                    case NKqpProto::TKqpPhyTableOperation::kReadRange:
+                    case NKqpProto::TKqpPhyTableOperation::kReadRanges:
+                        if (!unexpectedReadOpInStage) {
+                            access.HasOltpRead = true;
+                        }
+                        break;
+                    case NKqpProto::TKqpPhyTableOperation::kReadOlapRange:
+                        access.HasOlapRead = true;
+                        break;
+                    case NKqpProto::TKqpPhyTableOperation::kUpsertRows:
+                    case NKqpProto::TKqpPhyTableOperation::kDeleteRows:
+                        properties.UnexpectedWriteOp |= !foundQueryWrite;
+                        [[fallthrough]];
+                    default:
+                        unexpectedReadOpInStage |= !access.HasOltpRead;
+                        break;
+                }
+
+                if (tableOp.HasReadRange()) {
+                    addRange(tableOp.GetTable(), tableOp.GetReadRange().GetKeyRange(), queryParams);
+                } else {
+                    addUnbounded(tableOp.GetTable().GetPath());
+                }
             }
 
             for (const auto& input : stage.GetInputs()) {
                 if (input.GetTypeCase() == NKqpProto::TKqpPhyConnection::kStreamLookup) {
-                    tablesSet.insert(input.GetStreamLookup().GetTable().GetPath());
+                    addUnbounded(input.GetStreamLookup().GetTable().GetPath());
                 }
 
                 if (input.GetTypeCase() == NKqpProto::TKqpPhyConnection::kSequencer) {
-                    tablesSet.insert(input.GetSequencer().GetTable().GetPath());
+                    addUnbounded(input.GetSequencer().GetTable().GetPath());
+                }
+
+                if (input.HasVectorSearch()) {
+                    const auto& vectorSearch = input.GetVectorSearch();
+                    addUnbounded(vectorSearch.GetTable().GetPath());
+                    addUnbounded(vectorSearch.GetLevelTable().GetPath());
+                    addUnbounded(vectorSearch.GetPostingTable().GetPath());
                 }
             }
 
             for (const auto& source : stage.GetSources()) {
                 if (source.GetTypeCase() == NKqpProto::TKqpSource::kReadRangesSource) {
-                    tablesSet.insert(source.GetReadRangesSource().GetTable().GetPath());
+                    access.HasOltpRead = true;
+                    const auto& read = source.GetReadRangesSource();
+                    if (read.HasKeyRange()) {
+                        addRange(read.GetTable(), read.GetKeyRange(), queryParams);
+                    } else {
+                        addUnbounded(read.GetTable().GetPath());
+                    }
                 }
 
                 if (source.GetTypeCase() == NKqpProto::TKqpSource::kFullTextSource) {
-                    tablesSet.insert(source.GetFullTextSource().GetTable().GetPath());
+                    access.HasOltpRead = true;
+                    const auto& fullText = source.GetFullTextSource();
+                    addUnbounded(fullText.GetTable().GetPath());
+                    for (const auto& indexTable : fullText.GetIndexTables()) {
+                        addUnbounded(indexTable.GetTable().GetPath());
+                    }
+                    if (fullText.HasUniqueIndexImplTable()) {
+                        addUnbounded(fullText.GetUniqueIndexImplTable().GetTable().GetPath());
+                    }
                 }
             }
+
+            properties.UnexpectedReadOp |= unexpectedReadOpInStage && !access.HasOltpRead;
+
+            bool foundStageWrite = false;
+            auto fillFromSettings = [&](const NKikimrKqp::TKqpTableSinkSettings& settings, EBatchMode batchMode) {
+                // OLAP considers the first table sink/transform of each stage.
+                // OLTP considers only the first one across the entire query.
+                if (!foundStageWrite) {
+                    access.HasOlapWrite |= settings.GetIsOlap();
+                    foundStageWrite = true;
+                    if (!foundQueryWrite) {
+                        access.HasOltpWrite = !settings.GetIsOlap();
+                        foundQueryWrite = true;
+                    }
+                }
+                if (properties.BatchMode == EBatchMode::None && settings.GetIsBatch()) {
+                    properties.BatchMode = batchMode;
+                }
+
+                addUnbounded(settings.GetTable().GetPath());
+                for (const auto& indexSettings : settings.GetIndexes()) {
+                    addUnbounded(indexSettings.GetTable().GetPath());
+                    if (indexSettings.HasFulltextSettings()) {
+                        addUnbounded(indexSettings.GetDocsTable().GetPath());
+                        if (indexSettings.HasDictTable()) {
+                            addUnbounded(indexSettings.GetDictTable().GetPath());
+                        }
+                        addUnbounded(indexSettings.GetStatsTable().GetPath());
+                    }
+                }
+            };
             for (const auto& sink : stage.GetSinks()) {
-                if (sink.GetTypeCase() == NKqpProto::TKqpSink::kInternalSink && sink.GetInternalSink().GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
-                    NKikimrKqp::TKqpTableSinkSettings settings;
-                    YQL_ENSURE(sink.GetInternalSink().GetSettings().UnpackTo(&settings), "Failed to unpack settings");
-                    tablesSet.insert(settings.GetTable().GetPath());
+                if (sink.HasInternalSink() && sink.GetInternalSink().HasTableSinkSettings()) {
+                    fillFromSettings(sink.GetInternalSink().GetTableSinkSettings(), EBatchMode::Sink);
+                }
+            }
+            for (const auto& transform : stage.GetOutputTransforms()) {
+                if (transform.HasInternalSink() && transform.GetInternalSink().HasTableSinkSettings()) {
+                    fillFromSettings(transform.GetInternalSink().GetTableSinkSettings(), EBatchMode::InvalidTransform);
                 }
             }
         }
     }
 
-    QueryTables = TVector<TString>(tablesSet.begin(), tablesSet.end());
+    QueryTables.reserve(tableReads.size());
+    for (auto& [path, reads] : tableReads) {
+        auto& table = QueryTables.emplace_back();
+        table.Path = path;
+        if (!reads.Unbounded) {
+            table.KeyRanges = std::move(reads.KeyRanges);
+        }
+    }
+}
+
+const TQueryTableAccess& TPreparedQueryHolder::GetTableAccess() const {
+    YQL_ENSURE(Properties, "Incomplete prepared query");
+    YDB_LOG_ENSURE(!Properties->UnexpectedWriteOp);
+    YQL_ENSURE(!Properties->UnexpectedReadOp, "unexpected type");
+    return Properties->TableAccess;
+}
+
+bool TPreparedQueryHolder::IsBatchQuery() const {
+    YQL_ENSURE(Properties, "Incomplete prepared query");
+    YDB_LOG_ENSURE(Properties->BatchMode != EBatchMode::InvalidTransform);
+    return Properties->BatchMode == EBatchMode::Sink;
 }
 
 TIntrusivePtr<TTableConstInfo>& TPreparedQueryHolder::GetInfo(const TTableId& tableId) {
@@ -277,17 +477,58 @@ void TPreparedQueryHolder::FillTables(const google::protobuf::RepeatedPtrField< 
             }
         }
 
-        for (const auto& sink : stage.GetSinks()) {
-            if (sink.GetTypeCase() == NKqpProto::TKqpSink::kInternalSink && sink.GetInternalSink().GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
-                NKikimrKqp::TKqpTableSinkSettings settings;
-                YQL_ENSURE(sink.GetInternalSink().GetSettings().UnpackTo(&settings), "Failed to unpack settings");
+        auto fillFromSettings = [&](const NKikimrKqp::TKqpTableSinkSettings& settings) {
+            if (settings.GetType() != NKikimrKqp::TKqpTableSinkSettings::MODE_FILL) {
+                auto& info = GetInfo(MakeTableId(settings.GetTable()));
+                for (const auto& column : settings.GetColumns()) {
+                    info->AddColumn(column.GetName());
+                }
 
-                if (settings.GetType() != NKikimrKqp::TKqpTableSinkSettings::MODE_FILL) {
-                    auto& info = GetInfo(MakeTableId(settings.GetTable()));
-                    for (auto& column : settings.GetColumns()) {
-                        info->AddColumn(column.GetName());
+                for (const auto& indexSettings : settings.GetIndexes()) {
+                    if (indexSettings.GetIndexType() == NKqpProto::EKqpFullTextIndexType::EKqpFullTextCompact
+                        || indexSettings.GetIndexType() == NKqpProto::EKqpFullTextIndexType::EKqpFullTextJsonCompact
+                        || indexSettings.GetIndexType() == NKqpProto::EKqpFullTextIndexType::EKqpFullTextCompactRelevance) {
+                        auto& info = GetInfo(MakeTableId(indexSettings.GetTable()));
+                        for (const auto& column : {NTableIndex::NFulltext::TokenColumn, NTableIndex::NFulltext::MaxIdColumn,
+                                NTableIndex::NFulltext::GenColumn, NTableIndex::NFulltext::AddedColumn,
+                                NTableIndex::NFulltext::SegmentColumn}) {
+                            info->AddColumn(column);
+                        }
+                    } else {
+                        auto& info = GetInfo(MakeTableId(indexSettings.GetTable()));
+                        for (const auto& column : indexSettings.GetColumns()) {
+                            info->AddColumn(column.GetName());
+                        }
+                    }
+                    if (indexSettings.HasFulltextSettings()) {
+                        auto fillColumns = [&](const auto& indexImplTable, const auto& indexImplColumns) {
+                            if (indexImplTable.GetPath().empty()) {
+                                return;
+                            }
+                            auto& indexInfo = GetInfo(MakeTableId(indexImplTable));
+                            for (const auto& column : indexImplColumns) {
+                                indexInfo->AddColumn(column.GetName());
+                            }
+                        };
+                        fillColumns(indexSettings.GetDocsTable(), indexSettings.GetDocsColumns());
+                        if (indexSettings.HasDictTable()) {
+                            fillColumns(indexSettings.GetDictTable(), indexSettings.GetDictColumns());
+                        }
+                        fillColumns(indexSettings.GetStatsTable(), indexSettings.GetStatsColumns());
                     }
                 }
+            }
+        };
+
+        for (const auto& sink : stage.GetSinks()) {
+            if (sink.HasInternalSink() && sink.GetInternalSink().HasTableSinkSettings()) {
+                fillFromSettings(sink.GetInternalSink().GetTableSinkSettings());
+            }
+        }
+
+        for (const auto& transform : stage.GetOutputTransforms()) {
+            if (transform.HasInternalSink() && transform.GetInternalSink().HasTableSinkSettings()) {
+                fillFromSettings(transform.GetInternalSink().GetTableSinkSettings());
             }
         }
 
@@ -314,7 +555,7 @@ bool TPreparedQueryHolder::HasTempTables(TKqpTempTablesState::TConstPtr tempTabl
         return false;
     }
     for (const auto& table: QueryTables) {
-        auto infoIt = tempTablesState->FindInfo(table, withSessionId);
+        auto infoIt = tempTablesState->FindInfo(table.Path, withSessionId);
         if (infoIt != tempTablesState->TempTables.end()) {
             return true;
         }
@@ -386,4 +627,3 @@ bool TLlvmSettings::GetUseLlvm(const NYql::NDqProto::TProgram::TSettings& kqpSet
 }
 
 } // namespace NKikimr::NKqp
-

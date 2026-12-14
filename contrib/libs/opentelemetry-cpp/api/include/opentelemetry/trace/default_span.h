@@ -14,18 +14,21 @@ namespace trace
 {
 
 /**
- * DefaultSpan provides a non-operational Span that propagates
+ * DefaultSpan provides a non-recording Span that propagates
  * the tracer context by wrapping it inside the Span object.
  */
 
 class DefaultSpan : public Span
 {
 public:
+  ~DefaultSpan() noexcept override = default;
+
   // Returns an invalid span.
   static DefaultSpan GetInvalid() { return DefaultSpan(SpanContext::GetInvalid()); }
 
   trace::SpanContext GetContext() const noexcept override { return span_context_; }
 
+  // Returns false, as DefaultSpan is a non-recording span.
   bool IsRecording() const noexcept override { return false; }
 
   void SetAttribute(nostd::string_view /* key */,
@@ -66,8 +69,29 @@ public:
   DefaultSpan(SpanContext span_context) noexcept : span_context_(std::move(span_context)) {}
 
   // movable and copiable
-  DefaultSpan(DefaultSpan &&spn) noexcept : Span(), span_context_(spn.GetContext()) {}
-  DefaultSpan(const DefaultSpan &spn) noexcept : Span(), span_context_(spn.GetContext()) {}
+  DefaultSpan(const DefaultSpan &other) noexcept : span_context_(other.span_context_) {}
+
+  DefaultSpan &operator=(const DefaultSpan &other) noexcept
+  {
+    if (this == &other)
+    {
+      return *this;
+    }
+    span_context_ = other.span_context_;
+    return *this;
+  }
+
+  DefaultSpan(DefaultSpan &&other) noexcept : span_context_(std::move(other.span_context_)) {}
+
+  DefaultSpan &operator=(DefaultSpan &&other) noexcept
+  {
+    if (this == &other)
+    {
+      return *this;
+    }
+    span_context_ = std::move(other.span_context_);
+    return *this;
+  }
 
 private:
   SpanContext span_context_;

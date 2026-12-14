@@ -82,7 +82,13 @@ bool GenerateDocCommentBodyImpl(grpc::protobuf::io::Printer* printer,
         printer->Print("///\n");
       }
       last_was_empty = false;
-      printer->Print("///$line$\n", "line", *it);
+      // If the comment has an extra slash at the start then this can cause the
+      // C# compiler to complain when generating the XML documentation Issue
+      // [https://github.com/grpc/grpc/issues/35905](https://www.google.com/url?q=https://github.com/grpc/grpc/issues/35905&sa=D)
+      if (line[0] == '/') {
+        line.replace(0, 1, "&#x2F;");
+      }
+      printer->Print("///$line$\n", "line", line);
     }
   }
   printer->Print("/// </summary>\n");
@@ -98,6 +104,14 @@ void GenerateGeneratedCodeAttribute(grpc::protobuf::io::Printer* printer) {
   printer->Print(
       "[global::System.CodeDom.Compiler.GeneratedCode(\"grpc_csharp_plugin\", "
       "null)]\n");
+}
+
+void GenerateObsoleteAttribute(grpc::protobuf::io::Printer* printer,
+                               bool is_deprecated) {
+  // Mark the code deprecated using the [ObsoleteAttribute] attribute.
+  if (is_deprecated) {
+    printer->Print("[global::System.ObsoleteAttribute]\n");
+  }
 }
 
 template <typename DescriptorType>
@@ -429,7 +443,7 @@ void GenerateServiceDescriptorProperty(Printer* out,
   out->Print("  get { return $umbrella$.Descriptor.Services[$index$]; }\n",
              "umbrella",
              GRPC_CUSTOM_CSHARP_GETREFLECTIONCLASSNAME(service->file()),
-             "index", TString(index.str()));
+             "index", index.str());
   out->Print("}\n");
   out->Print("\n");
 }
@@ -439,6 +453,7 @@ void GenerateServerClass(Printer* out, const ServiceDescriptor* service) {
       "/// <summary>Base class for server-side implementations of "
       "$servicename$</summary>\n",
       "servicename", GetServiceClassName(service));
+  GenerateObsoleteAttribute(out, service->options().deprecated());
   out->Print(
       "[grpc::BindServiceMethod(typeof($classname$), "
       "\"BindService\")]\n",
@@ -450,6 +465,7 @@ void GenerateServerClass(Printer* out, const ServiceDescriptor* service) {
   for (int i = 0; i < service->method_count(); i++) {
     const MethodDescriptor* method = service->method(i);
     GenerateDocCommentServerMethod(out, method);
+    GenerateObsoleteAttribute(out, method->options().deprecated());
     GenerateGeneratedCodeAttribute(out);
     out->Print(
         "public virtual $returntype$ "
@@ -475,6 +491,7 @@ void GenerateServerClass(Printer* out, const ServiceDescriptor* service) {
 void GenerateClientStub(Printer* out, const ServiceDescriptor* service) {
   out->Print("/// <summary>Client for $servicename$</summary>\n", "servicename",
              GetServiceClassName(service));
+  GenerateObsoleteAttribute(out, service->options().deprecated());
   out->Print("public partial class $name$ : grpc::ClientBase<$name$>\n", "name",
              GetClientClassName(service));
   out->Print("{\n");
@@ -525,9 +542,11 @@ void GenerateClientStub(Printer* out, const ServiceDescriptor* service) {
 
   for (int i = 0; i < service->method_count(); i++) {
     const MethodDescriptor* method = service->method(i);
+    const bool is_deprecated = method->options().deprecated();
     if (!method->client_streaming() && !method->server_streaming()) {
       // unary calls have an extra synchronous stub method
       GenerateDocCommentClientMethod(out, method, true, false);
+      GenerateObsoleteAttribute(out, is_deprecated);
       GenerateGeneratedCodeAttribute(out);
       out->Print(
           "public virtual $response$ $methodname$($request$ request, "
@@ -551,6 +570,7 @@ void GenerateClientStub(Printer* out, const ServiceDescriptor* service) {
 
       // overload taking CallOptions as a param
       GenerateDocCommentClientMethod(out, method, true, true);
+      GenerateObsoleteAttribute(out, is_deprecated);
       GenerateGeneratedCodeAttribute(out);
       out->Print(
           "public virtual $response$ $methodname$($request$ request, "
@@ -573,6 +593,7 @@ void GenerateClientStub(Printer* out, const ServiceDescriptor* service) {
       method_name += "Async";  // prevent name clash with synchronous method.
     }
     GenerateDocCommentClientMethod(out, method, false, false);
+    GenerateObsoleteAttribute(out, is_deprecated);
     GenerateGeneratedCodeAttribute(out);
     out->Print(
         "public virtual $returntype$ "
@@ -598,6 +619,7 @@ void GenerateClientStub(Printer* out, const ServiceDescriptor* service) {
 
     // overload taking CallOptions as a param
     GenerateDocCommentClientMethod(out, method, false, true);
+    GenerateObsoleteAttribute(out, is_deprecated);
     GenerateGeneratedCodeAttribute(out);
     out->Print(
         "public virtual $returntype$ "
@@ -739,6 +761,7 @@ void GenerateService(Printer* out, const ServiceDescriptor* service,
                      bool internal_access) {
   GenerateDocCommentBody(out, service);
 
+  GenerateObsoleteAttribute(out, service->options().deprecated());
   out->Print("$access_level$ static partial class $classname$\n",
              "access_level", GetAccessLevel(internal_access), "classname",
              GetServiceClassName(service));
@@ -801,7 +824,7 @@ TString GetServices(const FileDescriptor* file, bool generate_client,
       out.PrintRaw(leading_comments.c_str());
     }
 
-    out.Print("#pragma warning disable 0414, 1591, 8981\n");
+    out.Print("#pragma warning disable 0414, 1591, 8981, 0612\n");
 
     out.Print("#region Designer generated code\n");
     out.Print("\n");

@@ -15,7 +15,1995 @@ Increment the:
 
 ## [Unreleased]
 
-## [1.25 2026-02-07]
+## [1.30.0] 2026-10-22
+
+This release contains:
+
+* Important changes
+* Breaking changes
+* Security fixes
+
+Please check the full release notes.
+
+Changes:
+
+* [RELEASE] Bump main branch to 1.30.0-dev
+  [#4563](https://github.com/open-telemetry/opentelemetry-cpp/pull/4563)
+
+* [BENCHMARK] Add probability and composite sampler benchmarks
+  [#4569](https://github.com/open-telemetry/opentelemetry-cpp/pull/4569)
+
+* [API] Remove regex from trace_state.h
+  [#4570](https://github.com/open-telemetry/opentelemetry-cpp/pull/4570)
+
+* [SDK] Fix span-limit compilation on 32-bit platforms
+  [#4573](https://github.com/open-telemetry/opentelemetry-cpp/pull/4573)
+
+* [CODE HEALTH] Fix typos in comments and docs
+  [#4572](https://github.com/open-telemetry/opentelemetry-cpp/pull/4572)
+
+* Bump curl from 8.21.0.bcr.1 to 8.21.0.bcr.2
+  [#4578](https://github.com/open-telemetry/opentelemetry-cpp/pull/4578)
+
+* Bump github/codeql-action/init from 4.37.9 to 4.38.0
+  [#4577](https://github.com/open-telemetry/opentelemetry-cpp/pull/4577)
+
+* [BENCHMARK] Add cases for nested samplers and multiple tracestate keys
+  [#4576](https://github.com/open-telemetry/opentelemetry-cpp/pull/4576)
+
+* [SDK] Add missing cstdint include to predicate_factory.h
+  [#4574](https://github.com/open-telemetry/opentelemetry-cpp/pull/4574)
+
+* [BUG] Fix random attribute selection in metrics foo example
+  [#4585](https://github.com/open-telemetry/opentelemetry-cpp/pull/4585)
+
+* [CODE HEALTH] Add missing include in aggregation_config.h
+  [#4567](https://github.com/open-telemetry/opentelemetry-cpp/pull/4567)
+
+* [CI] Add renovate configuration
+  [#4568](https://github.com/open-telemetry/opentelemetry-cpp/pull/4568)
+
+* Pin otel/cpp_format_tools Docker tag to 45d4342
+  [#4588](https://github.com/open-telemetry/opentelemetry-cpp/pull/4588)
+
+* Update dependency rules_cc to v0.2.25
+  [#4590](https://github.com/open-telemetry/opentelemetry-cpp/pull/4590)
+
+* [CI] finish switch to renovate
+  [#4593](https://github.com/open-telemetry/opentelemetry-cpp/pull/4593)
+
+* pin runner images
+  [#4594](https://github.com/open-telemetry/opentelemetry-cpp/pull/4594)
+
+* Update dependency rules_foreign_cc to v0.16.0
+  [#4592](https://github.com/open-telemetry/opentelemetry-cpp/pull/4592)
+
+* Update all [patches]
+  [#4591](https://github.com/open-telemetry/opentelemetry-cpp/pull/4591)
+
+* [DEVCONTAINER] Pin to the ubuntu 24.04 base image and pin cmake
+  [#4595](https://github.com/open-telemetry/opentelemetry-cpp/pull/4595)
+
+* [DOCKER] specify image versions
+  [#4599](https://github.com/open-telemetry/opentelemetry-cpp/pull/4599)
+
+* Update infra [minor]
+  [#4597](https://github.com/open-telemetry/opentelemetry-cpp/pull/4597)
+
+* [CI] Require approval for major 'docker' updates
+  [#4598](https://github.com/open-telemetry/opentelemetry-cpp/pull/4598)
+
+* Update dependency bazel to v8.8.0
+  [#4605](https://github.com/open-telemetry/opentelemetry-cpp/pull/4605)
+
+* Update all [patches]
+  [#4607](https://github.com/open-telemetry/opentelemetry-cpp/pull/4607)
+
+* [BAZEL] use default bazel version
+  [#4606](https://github.com/open-telemetry/opentelemetry-cpp/pull/4606)
+
+* Update dependency abseil-cpp to v20260526
+  [#4602](https://github.com/open-telemetry/opentelemetry-cpp/pull/4602)
+
+* [BUILD] Build break with bazel for configuration examples
+  [#4611](https://github.com/open-telemetry/opentelemetry-cpp/pull/4611)
+
+* Update dependency grpc to v1.84.0
+  [#4612](https://github.com/open-telemetry/opentelemetry-cpp/pull/4612)
+
+* Update dependency googletest to v1.18.0.bcr.1
+  [#4601](https://github.com/open-telemetry/opentelemetry-cpp/pull/4601)
+
+* [API] TraceState::Set overwrites an entry with the same key
+  [#4586](https://github.com/open-telemetry/opentelemetry-cpp/pull/4586)
+
+* Update dependency abseil-cpp to v20260817
+  [#4613](https://github.com/open-telemetry/opentelemetry-cpp/pull/4613)
+
+* Update dependency protobuf to v36
+  [#4615](https://github.com/open-telemetry/opentelemetry-cpp/pull/4615)
+
+* Update actions/upload-artifact action to v7
+  [#4620](https://github.com/open-telemetry/opentelemetry-cpp/pull/4620)
+
+* Update otel/opentelemetry-collector Docker tag to v0.161.0
+  [#4623](https://github.com/open-telemetry/opentelemetry-cpp/pull/4623)
+
+* [CI] Reset ignorePaths in Renovate configuration
+  [#4626](https://github.com/open-telemetry/opentelemetry-cpp/pull/4626)
+
+* Update open-telemetry/shared-workflows action to v0.16.0
+  [#4628](https://github.com/open-telemetry/opentelemetry-cpp/pull/4628)
+
+* Pin python Docker tag to be8ccd0
+  [#4627](https://github.com/open-telemetry/opentelemetry-cpp/pull/4627)
+
+* chore: fix inconsistent format in bug template
+  [#4633](https://github.com/open-telemetry/opentelemetry-cpp/pull/4633)
+
+* [LOGS] Fix Logger::EmitLogRecord unsafe static_cast to Recordable
+  [#4624](https://github.com/open-telemetry/opentelemetry-cpp/pull/4624)
+
+* [BUG] Send one request per curl session
+  [#4431](https://github.com/open-telemetry/opentelemetry-cpp/pull/4431)
+
+* [BUG] Compare the curl seek offset before narrowing it to size_t
+  [#4630](https://github.com/open-telemetry/opentelemetry-cpp/pull/4630)
+
+* [BUG] Do not queue a curl session closed by the Retry-After cap
+  [#4632](https://github.com/open-telemetry/opentelemetry-cpp/pull/4632)
+
+* Update all [patches]
+  [#4640](https://github.com/open-telemetry/opentelemetry-cpp/pull/4640)
+
+* [BUG] Fix a data race on the curl operation's last result code
+  [#4618](https://github.com/open-telemetry/opentelemetry-cpp/pull/4618)
+
+* [BUG] Do not busy-spin the curl background thread while a retry is queued at shutdown
+  [#4637](https://github.com/open-telemetry/opentelemetry-cpp/pull/4637)
+
+* chore: fix duplicated and incorrect SpinLockMutex comments
+  [#4641](https://github.com/open-telemetry/opentelemetry-cpp/pull/4641)
+
+* Update dependency curl to v8.22.0
+  [#4645](https://github.com/open-telemetry/opentelemetry-cpp/pull/4645)
+
+* chore: Move Tom Tan from maintainer to approver
+  [#4644](https://github.com/open-telemetry/opentelemetry-cpp/pull/4644)
+
+* [METRICS SDK] Enforce a runtime minimum scale for Base2ExponentialHistogramAggregation
+  [#4353](https://github.com/open-telemetry/opentelemetry-cpp/pull/4353)
+
+* [Metrics SDK] Fix spatial re-aggregation for asynchronous instruments
+  [#4635](https://github.com/open-telemetry/opentelemetry-cpp/pull/4635)
+
+* Update dependency windows to v2025
+  [#4648](https://github.com/open-telemetry/opentelemetry-cpp/pull/4648)
+
+* [EXAMPLE] Remove duplicate global propagator setup in gRPC client example
+  [#4654](https://github.com/open-telemetry/opentelemetry-cpp/pull/4654)
+
+* [BUG] Keep the curl retry deadline stable within an attempt
+  [#4452](https://github.com/open-telemetry/opentelemetry-cpp/pull/4452)
+
+* [SDK] Handle instrumentation object construction failures safely
+  [#4469](https://github.com/open-telemetry/opentelemetry-cpp/pull/4469)
+
+* [METRICS SDK] Drop aggregation behaves as a no-op
+  [#4515](https://github.com/open-telemetry/opentelemetry-cpp/pull/4515)
+
+* Update all [patches]
+  [#4657](https://github.com/open-telemetry/opentelemetry-cpp/pull/4657)
+
+* Update infra [minor]
+  [#4667](https://github.com/open-telemetry/opentelemetry-cpp/pull/4667)
+
+* Update all [patches]
+  [#4674](https://github.com/open-telemetry/opentelemetry-cpp/pull/4674)
+
+* [REMOVAL] Remove WITH_OTLP_RETRY_PREVIEW
+  [#4668](https://github.com/open-telemetry/opentelemetry-cpp/pull/4668)
+
+* [API] Remove opentelemetry::plugin
+  [#4660](https://github.com/open-telemetry/opentelemetry-cpp/pull/4660)
+
+* Add dependencies labels to Renovate pr’s
+  [#4675](https://github.com/open-telemetry/opentelemetry-cpp/pull/4675)
+
+* Update all [patches]
+  [#4676](https://github.com/open-telemetry/opentelemetry-cpp/pull/4676)
+
+* [CODE HEALTH] Prevent std::out_of_range escaping noexcept substr callers
+  [#4562](https://github.com/open-telemetry/opentelemetry-cpp/pull/4562)
+
+* Update Python base image in Dockerfile
+  [#4677](https://github.com/open-telemetry/opentelemetry-cpp/pull/4677)
+
+* [REMOVAL] Remove WITH_OTLP_GRPC_SSL_MTLS_PREVIEW
+  [#4666](https://github.com/open-telemetry/opentelemetry-cpp/pull/4666)
+
+* [CMAKE] Clean up pkg-config install methods and add tests
+  [#4528](https://github.com/open-telemetry/opentelemetry-cpp/pull/4528)
+
+* [CODE HEALTH] Fix clang-tidy bugprone-exception-escape in lastvalue_aggregation.cc
+  [#4564](https://github.com/open-telemetry/opentelemetry-cpp/pull/4564)
+
+* [EXPORTER ETW] Fix PropertyValue string conversions that
+  doubled length and ignored string_view size
+  [#4656](https://github.com/open-telemetry/opentelemetry-cpp/pull/4656)
+
+* [SDK] Preserve unlimited batch processor shutdown timeout
+  [#4686](https://github.com/open-telemetry/opentelemetry-cpp/pull/4686)
+
+* Update all [patches]
+  [#4679](https://github.com/open-telemetry/opentelemetry-cpp/pull/4679)
+
+* [CODE HEALTH] Fix bugprone-exception-escape in NoopTracer::StartSpan()
+  [#4673](https://github.com/open-telemetry/opentelemetry-cpp/pull/4673)
+
+* [SDK] Move predicate_factory code from header file (#1429)
+  [#4688](https://github.com/open-telemetry/opentelemetry-cpp/pull/4688)
+
+* [CI] enable the `bugprone-unhandled-exception-at-new` check
+  [#4689](https://github.com/open-telemetry/opentelemetry-cpp/pull/4689)
+
+* [SDK] remove false warning from metric reader collect
+  [#4687](https://github.com/open-telemetry/opentelemetry-cpp/pull/4687)
+
+* Update python:3.14.8 Docker digest to b9767f5
+  [#4690](https://github.com/open-telemetry/opentelemetry-cpp/pull/4690)
+
+* Update infra [minor]
+  [#4691](https://github.com/open-telemetry/opentelemetry-cpp/pull/4691)
+
+* [CODE HEALTH] Fix bugprone-exception-escape in Tracer::StartSpan()
+  [#4672](https://github.com/open-telemetry/opentelemetry-cpp/pull/4672)
+
+* [API/BENCHMARK] Trace Propagator Benchmark
+  [#4692](https://github.com/open-telemetry/opentelemetry-cpp/pull/4692)
+
+* [CI] Add help for IWYU and clang-tidy.
+  [#4698](https://github.com/open-telemetry/opentelemetry-cpp/pull/4698)
+
+* [SDK] Release provider locks before construction-failure diagnostics
+  [#4702](https://github.com/open-telemetry/opentelemetry-cpp/pull/4702)
+
+* Update python:3.14.8 Docker digest to 12d187a
+  [#4705](https://github.com/open-telemetry/opentelemetry-cpp/pull/4705)
+
+* [ADMIN] Add Mateen Anjum as approver
+  [#4699](https://github.com/open-telemetry/opentelemetry-cpp/pull/4699)
+
+* [SDK] Allow context construction failures to propagate
+  [#4703](https://github.com/open-telemetry/opentelemetry-cpp/pull/4703)
+
+* Update infra [minor]
+  [#4708](https://github.com/open-telemetry/opentelemetry-cpp/pull/4708)
+
+* [API] Optimize trace propagators
+  [#4696](https://github.com/open-telemetry/opentelemetry-cpp/pull/4696)
+
+* [SDK] BatchSpanProcessor: wait for a full batch instead of draining partial batches
+  [#4466](https://github.com/open-telemetry/opentelemetry-cpp/pull/4466)
+
+* [SDK] Fix disabled Tracer StartSpan noop behavior
+  [#4710](https://github.com/open-telemetry/opentelemetry-cpp/pull/4710)
+
+* [SDK] Remove TracerConfig copy from Tracer
+  [#4712](https://github.com/open-telemetry/opentelemetry-cpp/pull/4712)
+
+* Update infra [minor]
+  [#4714](https://github.com/open-telemetry/opentelemetry-cpp/pull/4714)
+
+* Update all [patches]
+  [#4716](https://github.com/open-telemetry/opentelemetry-cpp/pull/4716)
+
+* [API] Preserve parent SpanContext in NoopTracer spans
+  [#4717](https://github.com/open-telemetry/opentelemetry-cpp/pull/4717)
+
+* [API/SDK] Add ASCII helpers and remove regex from InstrumentMetaDataValidator
+  [#4715](https://github.com/open-telemetry/opentelemetry-cpp/pull/4715)
+
+* [SDK] Support MeterConfigurator updates and example
+  [#4313](https://github.com/open-telemetry/opentelemetry-cpp/pull/4313)
+
+* Update step-security/harden-runner action to v2.22.2
+  [#4720](https://github.com/open-telemetry/opentelemetry-cpp/pull/4720)
+
+* Update all [patches]
+  [#4723](https://github.com/open-telemetry/opentelemetry-cpp/pull/4723)
+
+* [CODE HEALTH] Fix misc-use-internal-linkage warning
+  [#4724](https://github.com/open-telemetry/opentelemetry-cpp/pull/4724)
+
+* [SECURITY] Fix baggage metadata injection and reject unsafe curl headers
+  [GHSA-j5cq-83xw-rx48](https://github.com/open-telemetry/opentelemetry-cpp/security/advisories/GHSA-j5cq-83xw-rx48)
+
+* [RELEASE] Release opentelemetry-cpp 1.30.0
+  [#4722](https://github.com/open-telemetry/opentelemetry-cpp/pull/4722)
+
+Important changes:
+
+* [API] Preserve parent SpanContext in NoopTracer spans
+  [#4717](https://github.com/open-telemetry/opentelemetry-cpp/pull/4717)
+  * When a valid parent span context is present, StartSpan() now
+    returns a non recording span referencing the parent,
+    instead of a NoopSpan as before.
+  * This is the behavior required by the specification,
+    to avoid breaking traces when code is instrumented but traces
+    are disabled.
+  * Because this fix is in the header only API,
+    instrumented code must be compiled again using API headers
+    from opentelemetry-cpp 1.30.0 (or later), so see the benefits of this fix.
+  * Instrumentation compiled with older API headers and linked with
+    the SDK from opentelemetry-cpp 1.30 (or later) will not see the fix,
+    causing traces to break.
+
+Breaking changes:
+
+* [SDK] Allow context construction failures to propagate
+  [#4703](https://github.com/open-telemetry/opentelemetry-cpp/pull/4703)
+  * Remove `noexcept` from the public `TracerContext`, `LoggerContext`,
+    and `MeterContext` constructors so allocation failures propagate
+    to provider initialization callers instead of terminating.
+  * This changes their exception contract and may affect
+    code relying on nothrow construction.
+
+* [SDK] Handle instrumentation object construction failures safely
+  [#4469](https://github.com/open-telemetry/opentelemetry-cpp/pull/4469)
+  * Removed `noexcept` from the public SDK `TracerProvider`,
+    `LoggerProvider`, `MeterProvider`, `Tracer`, `Logger`, and `Meter`
+    constructors so initialization failures can propagate to callers.
+  * `GetTracer`, `GetLogger`, and `GetMeter` remain `noexcept` and return a
+    pre-allocated noop object if constructing a new instrumentation object
+    fails.
+  * After the first failure, later uncached `Get*` calls return the same
+    noop immediately without retrying construction. Existing cached objects
+    continue to be returned.
+
+* [REMOVAL] Remove WITH_OTLP_RETRY_PREVIEW
+  [#4668](https://github.com/open-telemetry/opentelemetry-cpp/pull/4668)
+  * CMake flags WITH_OTLP_RETRY_PREVIEW is removed,
+    the feature is no longer in preview status.
+
+* [API] Remove opentelemetry::plugin
+  [#4660](https://github.com/open-telemetry/opentelemetry-cpp/pull/4660)
+  * The unused opentelemetry::plugin framework is removed.
+
+* [REMOVAL] Remove WITH_OTLP_GRPC_SSL_MTLS_PREVIEW
+  [#4666](https://github.com/open-telemetry/opentelemetry-cpp/pull/4666)
+  * CMake flags WITH_OTLP_GRPC_SSL_MTLS_PREVIEW is removed,
+    the feature is no longer in preview status.
+
+* [CODE HEALTH] Fix bugprone-exception-escape in NoopTracer::StartSpan()
+  [#4673](https://github.com/open-telemetry/opentelemetry-cpp/pull/4673)
+  * The NoopSpan class in the API has changed.
+  * For applications only instrumenting code, this has no impact,
+    as this class is not used for instrumentation.
+  * For applications implementing a custom trace exporter,
+    the exporter implementation needs to be adjusted,
+    when using the NoopSpan.
+
+Security fixes:
+
+* [SECURITY] Fix baggage metadata injection and reject unsafe curl headers
+  [GHSA-j5cq-83xw-rx48](https://github.com/open-telemetry/opentelemetry-cpp/security/advisories/GHSA-j5cq-83xw-rx48)
+  * Reject invalid baggage metadata during extraction and injection.
+  * After the existing trimming of leading and trailing whitespace, members
+    containing raw control bytes other than permitted HTAB are dropped.
+  * Members with empty metadata properties (`;;` or a trailing `;`), non-token
+    property keys, or non-ASCII metadata are also dropped.
+  * `Baggage::Set()` rejects invalid metadata without replacing
+     existing entries or adding new ones.
+  * The curl client now fails the whole request for non-token header names or
+    header values containing control bytes other than HTAB, or DEL.
+  * This includes configured exporter headers.
+  * Applications must recompile to receive the header-only baggage fix,
+    using API headers from opentelemetry-cpp 1.30.0 (or later)
+
+## [1.29.0] 2026-09-13
+
+* [RELEASE] Bump main branch to 1.29.0-dev (#4259)
+  [#4259](https://github.com/open-telemetry/opentelemetry-cpp/pull/4259)
+
+* docs: update supported development platforms (#4260)
+  [#4260](https://github.com/open-telemetry/opentelemetry-cpp/pull/4260)
+
+* Bump github/codeql-action/upload-sarif from 4.37.0 to 4.37.1 (#4262)
+  [#4262](https://github.com/open-telemetry/opentelemetry-cpp/pull/4262)
+
+* Bump github/codeql-action/analyze from 4.37.0 to 4.37.1 (#4263)
+  [#4263](https://github.com/open-telemetry/opentelemetry-cpp/pull/4263)
+
+* [API] reduce allocation in no span case (#4254)
+  [#4254](https://github.com/open-telemetry/opentelemetry-cpp/pull/4254)
+
+* [CONFIGURATION] Programmatic configuration use case tests and fixes (#4243)
+  [#4243](https://github.com/open-telemetry/opentelemetry-cpp/pull/4243)
+
+* [METRICS SDK] Validate Base2 Exponential Histogram Aggregation config (#4253)
+  [#4253](https://github.com/open-telemetry/opentelemetry-cpp/pull/4253)
+
+* [OTLP EXPORTER] Support setting byte arrays in all attribute
+  collections and reject null keys (#4226)
+  [#4226](https://github.com/open-telemetry/opentelemetry-cpp/pull/4226)
+
+* [CODE HEALTH] Fix more clang tidy warnings (member initialization)  (#4270)
+  [#4270](https://github.com/open-telemetry/opentelemetry-cpp/pull/4270)
+
+* [SDK] Read span limits from environment variables (#4258)
+  [#4258](https://github.com/open-telemetry/opentelemetry-cpp/pull/4258)
+
+* Bump actions/checkout from 7.0.0 to 7.0.1 (#4271)
+  [#4271](https://github.com/open-telemetry/opentelemetry-cpp/pull/4271)
+
+* Bump github/codeql-action/upload-sarif from 4.37.1 to 4.37.2 (#4274)
+  [#4274](https://github.com/open-telemetry/opentelemetry-cpp/pull/4274)
+
+* Bump github/codeql-action/analyze from 4.37.1 to 4.37.3 (#4276)
+  [#4276](https://github.com/open-telemetry/opentelemetry-cpp/pull/4276)
+
+* [API] EnvironmentCarrier: normalize empty key to underscore (#4190) (#4264)
+  [#4264](https://github.com/open-telemetry/opentelemetry-cpp/pull/4264)
+
+* [CODE HEALTH] Move metrics storage test fixtures into anonymous namespace (#4286)
+  [#4286](https://github.com/open-telemetry/opentelemetry-cpp/pull/4286)
+
+* [CODE HEALTH] Fix remaining misc-override-with-different-visibility warnings (#4280)
+  [#4280](https://github.com/open-telemetry/opentelemetry-cpp/pull/4280)
+
+* Bump github/codeql-action/upload-sarif from 4.37.2 to 4.37.3 (#4278)
+  [#4278](https://github.com/open-telemetry/opentelemetry-cpp/pull/4278)
+
+* Bump ossf/scorecard-action from 2.4.3 to 2.4.4 (#4284)
+  [#4284](https://github.com/open-telemetry/opentelemetry-cpp/pull/4284)
+
+* [CONFIGURATION] Add periodic metric reader builder support to registry (#4277)
+  [#4277](https://github.com/open-telemetry/opentelemetry-cpp/pull/4277)
+
+* Bump bazel_skylib from 1.9.0 to 1.9.2 (#4285)
+  [#4285](https://github.com/open-telemetry/opentelemetry-cpp/pull/4285)
+
+* [CODE HEALTH] Move SDK trace and metrics test helpers into
+  anonymous namespaces (#4303)
+  [#4303](https://github.com/open-telemetry/opentelemetry-cpp/pull/4303)
+
+* [CODE HEALTH] Move remaining API test helpers into anonymous namespaces (#4301)
+  [#4301](https://github.com/open-telemetry/opentelemetry-cpp/pull/4301)
+
+* Remove file_http_server.h (#4306)
+  [#4306](https://github.com/open-telemetry/opentelemetry-cpp/pull/4306)
+
+* [Metrics SDK] Implement configurable cardinality limit (#4188)
+  [#4188](https://github.com/open-telemetry/opentelemetry-cpp/pull/4188)
+
+* [CI] test examples with bazel builds (#4312)
+  [#4312](https://github.com/open-telemetry/opentelemetry-cpp/pull/4312)
+
+* [CODE HEALTH] Move SDK common and logs test helpers into anonymous namespaces (#4302)
+  [#4302](https://github.com/open-telemetry/opentelemetry-cpp/pull/4302)
+
+* [BUILD] Add missing opentelemetry_proto dependency to
+  otlp_recordable pkg-config (#4316)
+  [#4316](https://github.com/open-telemetry/opentelemetry-cpp/pull/4316)
+
+* Bump actions/stale from 10.4.0 to 11.0.0 (#4318)
+  [#4318](https://github.com/open-telemetry/opentelemetry-cpp/pull/4318)
+
+* [BUILD] Create the configuration_core library for programmatic config (#4311)
+  [#4311](https://github.com/open-telemetry/opentelemetry-cpp/pull/4311)
+
+* [TEST] Fix use-after-free when an HTTP handler closes the connection (#4289)
+  [#4289](https://github.com/open-telemetry/opentelemetry-cpp/pull/4289)
+
+* [BENCHMARK] Add multi-threaded base2 exponential histogram benchmarks (#4319)
+  [#4319](https://github.com/open-telemetry/opentelemetry-cpp/pull/4319)
+
+* [TEST] Make SocketAddr string parsing safe and reject malformed addresses (#4292)
+  [#4292](https://github.com/open-telemetry/opentelemetry-cpp/pull/4292)
+
+* [BUILD] Run the ext_http component install test on Windows (#4326)
+  [#4326](https://github.com/open-telemetry/opentelemetry-cpp/pull/4326)
+
+* [Metrics SDK] Fix histogram views rejected when only
+  aggregation_cardinality_limit is set (#4314)
+  [#4314](https://github.com/open-telemetry/opentelemetry-cpp/pull/4314)
+
+* [SDK] Implement the ProbabilitySampler (#4135)
+  [#4135](https://github.com/open-telemetry/opentelemetry-cpp/pull/4135)
+
+* [BUG] Wait on a completion state in the Elasticsearch exporter (#4298)
+  [#4298](https://github.com/open-telemetry/opentelemetry-cpp/pull/4298)
+
+* [BUILD] Fix build break on old protobuf (#4329)
+  [#4329](https://github.com/open-telemetry/opentelemetry-cpp/pull/4329)
+
+* [OTLP/HTTP] Honor Retry-After header when retrying exports  (#4186)
+  [#4186](https://github.com/open-telemetry/opentelemetry-cpp/pull/4186)
+
+* [CONFIGURATION]  Decouple config registry and builder headers (#4335)
+  [#4335](https://github.com/open-telemetry/opentelemetry-cpp/pull/4335)
+
+* [CONFIGURATION] Add the probability sampler to file configuration (#4334)
+  [#4334](https://github.com/open-telemetry/opentelemetry-cpp/pull/4334)
+
+* [METRICS SDK] Use std::mutex for SyncMetricStorage record-path lock (#4245) (#4245)
+  [#4245](https://github.com/open-telemetry/opentelemetry-cpp/pull/4245)
+
+* [SDK] Downscale base2 exponential histogram buckets in place (#4324)
+  [#4324](https://github.com/open-telemetry/opentelemetry-cpp/pull/4324)
+
+* [CODE HEALTH] Move remaining misc-use-internal-linkage sites
+  into anonymous namespaces (#4350)
+  [#4350](https://github.com/open-telemetry/opentelemetry-cpp/pull/4350)
+
+* [BUILD] Install an explicit list of ext headers instead of the whole tree (#4327)
+  [#4327](https://github.com/open-telemetry/opentelemetry-cpp/pull/4327)
+
+* [BUG] Stop reading past a string_view that is not NUL terminated (#4346)
+  [#4346](https://github.com/open-telemetry/opentelemetry-cpp/pull/4346)
+
+* Bump github/codeql-action/upload-sarif from 4.37.3 to 4.37.4 (#4343)
+  [#4343](https://github.com/open-telemetry/opentelemetry-cpp/pull/4343)
+
+* Bump github/codeql-action/init from 4.37.3 to 4.37.4 (#4345)
+  [#4345](https://github.com/open-telemetry/opentelemetry-cpp/pull/4345)
+
+* [CODE HEALTH] Enable clang-tidy modernize-deprecated-headers
+  and fix violations (#4349)
+  [#4349](https://github.com/open-telemetry/opentelemetry-cpp/pull/4349)
+
+* [CONFIGURATION] Decouple SDK includes from builder interface classes (#4355)
+  [#4355](https://github.com/open-telemetry/opentelemetry-cpp/pull/4355)
+
+* [OTLP EXPORTERS] add otlp_common target for shared otlp utils  (#4333)
+  [#4333](https://github.com/open-telemetry/opentelemetry-cpp/pull/4333)
+
+* [SDK] Convert `SpinLockMutex` to `std::mutex` part 1 (#4323)
+  [#4323](https://github.com/open-telemetry/opentelemetry-cpp/pull/4323)
+
+* [CONFIGURATION] file configuration - yaml schema 1.1.0 (#4340)
+  [#4340](https://github.com/open-telemetry/opentelemetry-cpp/pull/4340)
+
+* [CONFIGURATION] Add SDK component builder interfaces to the registry (#4358)
+  [#4358](https://github.com/open-telemetry/opentelemetry-cpp/pull/4358)
+
+* [CODE HEALTH] Qualify C library calls with std:: after
+  modernize-deprecated-headers (#4356)
+  [#4356](https://github.com/open-telemetry/opentelemetry-cpp/pull/4356)
+
+* [BUG] Report one outcome when a curl session is cancelled
+  after the response arrives (#4363)
+  [#4363](https://github.com/open-telemetry/opentelemetry-cpp/pull/4363)
+
+* Bump github/codeql-action/upload-sarif from 4.37.4 to 4.37.5 (#4371)
+  [#4371](https://github.com/open-telemetry/opentelemetry-cpp/pull/4371)
+
+* Bump github/codeql-action/init from 4.37.4 to 4.37.5 (#4372)
+  [#4372](https://github.com/open-telemetry/opentelemetry-cpp/pull/4372)
+
+* Bump step-security/harden-runner from 2.20.0 to 2.20.1 (#4380)
+  [#4380](https://github.com/open-telemetry/opentelemetry-cpp/pull/4380)
+
+* Bump github/codeql-action/upload-sarif from 4.37.5 to 4.37.6 (#4378)
+  [#4378](https://github.com/open-telemetry/opentelemetry-cpp/pull/4378)
+
+* Bump github/codeql-action/init from 4.37.5 to 4.37.6 (#4379)
+  [#4379](https://github.com/open-telemetry/opentelemetry-cpp/pull/4379)
+
+* [TEST] Cancel from the IO thread in the curl cancel cases (#4376)
+  [#4376](https://github.com/open-telemetry/opentelemetry-cpp/pull/4376)
+
+* [SDK] Percent-decode values from OTEL_RESOURCE_ATTRIBUTES (#4364)
+  [#4364](https://github.com/open-telemetry/opentelemetry-cpp/pull/4364)
+
+* [SDK] make global log level atomic (#4368)
+  [#4368](https://github.com/open-telemetry/opentelemetry-cpp/pull/4368)
+
+* [CONFIGURATION] validate and update config files to yaml schema 1.1.0 (#4374)
+  [#4374](https://github.com/open-telemetry/opentelemetry-cpp/pull/4374)
+
+* [CONFIGURATION] Build composable samplers from file configuration (#4366)
+  [#4366](https://github.com/open-telemetry/opentelemetry-cpp/pull/4366)
+
+* [CI] disable gRPC cert_not_found test until the upstream fix is released (#4381)
+  [#4381](https://github.com/open-telemetry/opentelemetry-cpp/pull/4381)
+
+* [BUG] Stop OTLP ForceFlush returning on the first notification
+  and overrunning its deadline (#4357)
+  [#4357](https://github.com/open-telemetry/opentelemetry-cpp/pull/4357)
+
+* [CONFIGURATION] Update prometheus config to schema v1.1.0 (#4383)
+  [#4383](https://github.com/open-telemetry/opentelemetry-cpp/pull/4383)
+
+* Bump step-security/harden-runner from 2.20.0 to 2.20.1 (#4386)
+  [#4386](https://github.com/open-telemetry/opentelemetry-cpp/pull/4386)
+
+* [BUG] Draw the retry jitter from a per thread generator (#4399)
+  [#4399](https://github.com/open-telemetry/opentelemetry-cpp/pull/4399)
+
+* [CONFIGURATION] Update ViewSelector to comply with schema v1.1.0 (#4384)
+  [#4384](https://github.com/open-telemetry/opentelemetry-cpp/pull/4384)
+
+* [CONFIGURATION] SDK default component builder libraries and example (#4367)
+  [#4367](https://github.com/open-telemetry/opentelemetry-cpp/pull/4367)
+
+* [BUG] Scope the session lock to the snapshot in resetMultiHandle (#4394)
+  [#4394](https://github.com/open-telemetry/opentelemetry-cpp/pull/4394)
+
+* [CONFIGURATION] Apply metric view attribute filters (#4385)
+  [#4385](https://github.com/open-telemetry/opentelemetry-cpp/pull/4385)
+
+* Bump curl from 8.12.0.bcr.1 to 8.21.0 (#4401)
+  [#4401](https://github.com/open-telemetry/opentelemetry-cpp/pull/4401)
+
+* [SDK] Fix lost wakeup in BatchSpanProcessor shutdown/force-flush notify (#4382)
+  [#4382](https://github.com/open-telemetry/opentelemetry-cpp/pull/4382)
+
+* [BUG] Cancel a curl session without writing to the easy handle (#4392)
+  [#4392](https://github.com/open-telemetry/opentelemetry-cpp/pull/4392)
+
+* [SEMANTIC CONVENTIONS] Upgrade to semconv 1.43.0 (#4407)
+  [#4407](https://github.com/open-telemetry/opentelemetry-cpp/pull/4407)
+
+* [CONFIGURATION] feat: OTEL_METRICS_EXEMPLAR_FILTER env (#4328)
+  [#4328](https://github.com/open-telemetry/opentelemetry-cpp/pull/4328)
+
+* [SDK] refactor: exemplar filters (#4267)
+  [#4267](https://github.com/open-telemetry/opentelemetry-cpp/pull/4267)
+
+* [CONFIGURATION] Add composable sampler extensions (#4415)
+  [#4415](https://github.com/open-telemetry/opentelemetry-cpp/pull/4415)
+
+* [CONFIGURATION] Add builders for the container and process resource detectors (#4417)
+  [#4417](https://github.com/open-telemetry/opentelemetry-cpp/pull/4417)
+
+* [RESOURCE DETECTOR] Add the host resource detector (#4418)
+  [#4418](https://github.com/open-telemetry/opentelemetry-cpp/pull/4418)
+
+* [SDK] Tracer::StartSpan benchmark and optimizations (#4248)
+  [#4248](https://github.com/open-telemetry/opentelemetry-cpp/pull/4248)
+
+* [API] Never set a null global provider or propagator (#4420)
+  [#4420](https://github.com/open-telemetry/opentelemetry-cpp/pull/4420)
+
+* [CONFIGURATION] Add a resource detector extension example (#4423)
+  [#4423](https://github.com/open-telemetry/opentelemetry-cpp/pull/4423)
+
+* [CMAKE] Add support for CMake component deprecation and update the policy (#4272)
+  [#4272](https://github.com/open-telemetry/opentelemetry-cpp/pull/4272)
+
+* Bump nlohmann_json from 3.12.0.bcr.1 to 3.12.0.bcr.2 (#4427)
+  [#4427](https://github.com/open-telemetry/opentelemetry-cpp/pull/4427)
+
+* [CONFIGURATION/BUILD] Resource detector targets and README (#4430)
+  [#4430](https://github.com/open-telemetry/opentelemetry-cpp/pull/4430)
+
+* [CONFIGURATION] deprecate builder cmake components (#4428)
+  [#4428](https://github.com/open-telemetry/opentelemetry-cpp/pull/4428)
+
+* [CONFIGURATION] Complete resource detection support in SdkBuilder (#4424)
+  [#4424](https://github.com/open-telemetry/opentelemetry-cpp/pull/4424)
+
+* Bump bazel-contrib/publish-to-bcr/.github/workflows/publish.yaml (#4447)
+  [#4447](https://github.com/open-telemetry/opentelemetry-cpp/pull/4447)
+
+* Bump step-security/harden-runner from 2.20.1 to 2.21.0 (#4444)
+  [#4444](https://github.com/open-telemetry/opentelemetry-cpp/pull/4444)
+
+* Bump github/codeql-action/upload-sarif from 4.37.6 to 4.37.7 (#4443)
+  [#4443](https://github.com/open-telemetry/opentelemetry-cpp/pull/4443)
+
+* Bump github/codeql-action/init from 4.37.6 to 4.37.7 (#4446)
+  [#4446](https://github.com/open-telemetry/opentelemetry-cpp/pull/4446)
+
+* [CONFIGURATION] Set schema default values for all parameters (#4432) (#4440)
+  [#4440](https://github.com/open-telemetry/opentelemetry-cpp/pull/4440)
+
+* [CONFIGURATION] Add a builder for the host resource detector (#4455)
+  [#4455](https://github.com/open-telemetry/opentelemetry-cpp/pull/4455)
+
+* [BUILD] Add more export symbols (#4461)
+  [#4461](https://github.com/open-telemetry/opentelemetry-cpp/pull/4461)
+
+* [BUILD] Rename cmake options with prefix OTELCPP  (#4268)
+  [#4268](https://github.com/open-telemetry/opentelemetry-cpp/pull/4268)
+
+* Bump docker/setup-buildx-action from 4.2.0 to 4.3.0 (#4459)
+  [#4459](https://github.com/open-telemetry/opentelemetry-cpp/pull/4459)
+
+* Bump step-security/harden-runner from 2.20.0 to 2.21.0 (#4464)
+  [#4464](https://github.com/open-telemetry/opentelemetry-cpp/pull/4464)
+
+* Bump actions/checkout from 7.0.0 to 7.0.1 (#4463)
+  [#4463](https://github.com/open-telemetry/opentelemetry-cpp/pull/4463)
+
+* [SDK] Range check the rule based predicate double precision (#4462)
+  [#4462](https://github.com/open-telemetry/opentelemetry-cpp/pull/4462)
+
+* ci: add shared security scanning workflow (#4465)
+  [#4465](https://github.com/open-telemetry/opentelemetry-cpp/pull/4465)
+
+* [RESOURCE DETECTOR] Add the service resource detector and builder (#4450)
+  [#4450](https://github.com/open-telemetry/opentelemetry-cpp/pull/4450)
+
+* [CONFIGURATION] Apply percent decoding to resource attributes list (#4460)
+  [#4460](https://github.com/open-telemetry/opentelemetry-cpp/pull/4460)
+
+* [CONFIGURATION] Support environment variable substitution for attributes (#4474)
+  [#4474](https://github.com/open-telemetry/opentelemetry-cpp/pull/4474)
+
+* [CONFIGURATION] Provider builder interfaces (#4426)
+  [#4426](https://github.com/open-telemetry/opentelemetry-cpp/pull/4426)
+
+* [SDK] Fix not reporting failures from MultiSpanProcessor,
+   MultiLogRecordProcessor flush/shutdown (#4472)
+  [#4472](https://github.com/open-telemetry/opentelemetry-cpp/pull/4472)
+
+* Bump curl from 8.21.0 to 8.21.0.bcr.1 (#4481)
+  [#4481](https://github.com/open-telemetry/opentelemetry-cpp/pull/4481)
+
+* [CONFIGURATION] Update registry factory to return a unique_ptr (#4487)
+  [#4487](https://github.com/open-telemetry/opentelemetry-cpp/pull/4487)
+
+* [CODE HEALTH] Replace push_back with emplace_back where applicable (#4476) (#4485)
+  [#4485](https://github.com/open-telemetry/opentelemetry-cpp/pull/4485)
+
+* ci: migrate OSSF Scorecard to shared workflow (#4478)
+  [#4478](https://github.com/open-telemetry/opentelemetry-cpp/pull/4478)
+
+* Bump github/codeql-action/init from 4.37.7 to 4.37.8 (#4497)
+  [#4497](https://github.com/open-telemetry/opentelemetry-cpp/pull/4497)
+
+* [CONFIGURATION] Apply general attribute_limits to tracer and logger providers (#4468)
+  [#4468](https://github.com/open-telemetry/opentelemetry-cpp/pull/4468)
+
+* [RESOURCE] Process resource detector reports more attributes (#4437)
+  [#4437](https://github.com/open-telemetry/opentelemetry-cpp/pull/4437)
+
+* [SDK] Replace SpinLockMutex with std::mutex in the metrics library (#4416)
+  [#4416](https://github.com/open-telemetry/opentelemetry-cpp/pull/4416)
+
+* [SDK] Create instrumentation scope library (#4351)
+  [#4351](https://github.com/open-telemetry/opentelemetry-cpp/pull/4351)
+
+* [BENCHMARK] sync instrument recording benchmarks (#4470)
+  [#4470](https://github.com/open-telemetry/opentelemetry-cpp/pull/4470)
+
+* [CONFIGURATION] Internal logging cleanup (#4479)
+  [#4479](https://github.com/open-telemetry/opentelemetry-cpp/pull/4479)
+
+* [CODE HEALTH] Resolve multiple clang tidy warnings (#4492)
+  [#4492](https://github.com/open-telemetry/opentelemetry-cpp/pull/4492)
+
+* [CODE HEALTH] Use uint16_t for port numbers in ext/http/server (#4500)
+  [#4500](https://github.com/open-telemetry/opentelemetry-cpp/pull/4500)
+
+* [CODE HEALTH] Fix cppcoreguidelines-pro-type-const-cast
+  for multi observer metrics. (#4499)
+  [#4499](https://github.com/open-telemetry/opentelemetry-cpp/pull/4499)
+
+* [CMAKE] Upgrade gRPC to 1.83.1 (#4505)
+  [#4505](https://github.com/open-telemetry/opentelemetry-cpp/pull/4505)
+
+* [CONFIGURATION] Cleanup build targets and docs (#4486)
+  [#4486](https://github.com/open-telemetry/opentelemetry-cpp/pull/4486)
+
+* [CMAKE] upgrade ryml to 0.16.0 (#4507)
+  [#4507](https://github.com/open-telemetry/opentelemetry-cpp/pull/4507)
+
+* [CMAKE] Upgrade opentelemetry-proto to 1.11.0 (#4508)
+  [#4508](https://github.com/open-telemetry/opentelemetry-cpp/pull/4508)
+
+* [CODE HEALTH] fix clang-tidy cppcoreguidelines-pro-type-const-cast warnings (#4482)
+  [#4482](https://github.com/open-telemetry/opentelemetry-cpp/pull/4482)
+
+* [CMAKE] Upgrade googletest to 1.18.0 and benchmark to 1.9.5 (#4509)
+  [#4509](https://github.com/open-telemetry/opentelemetry-cpp/pull/4509)
+
+* [CMAKE] add missing pkgconfig dependencies on instrumentation scope (#4504)
+  [#4504](https://github.com/open-telemetry/opentelemetry-cpp/pull/4504)
+
+* Bump open-telemetry/shared-workflows/.github/workflows/zizmor.yml (#4511)
+  [#4511](https://github.com/open-telemetry/opentelemetry-cpp/pull/4511)
+
+* [EXPORTER] Fix Elasticsearch log exporter aborting on invalid UTF-8 (#4501)
+  [#4501](https://github.com/open-telemetry/opentelemetry-cpp/pull/4501)
+
+* [TEST] Code cleanup in exporter tests (#4158)
+  [#4158](https://github.com/open-telemetry/opentelemetry-cpp/pull/4158)
+
+* Bump github/codeql-action/init from 4.37.8 to 4.37.9 (#4516)
+  [#4516](https://github.com/open-telemetry/opentelemetry-cpp/pull/4516)
+
+* Bump open-telemetry/shared-workflows/.github/workflows/zizmor.yml (#4522)
+  [#4522](https://github.com/open-telemetry/opentelemetry-cpp/pull/4522)
+
+* [TEST] Fixes BasicCurlHttpTests.RepeatedCallerThreadCancelsAreClean is flaky (#4524)
+  [#4524](https://github.com/open-telemetry/opentelemetry-cpp/pull/4524)
+
+* [DOC] Fix and clarify StartSpanOptions documentation (#4526)
+  [#4526](https://github.com/open-telemetry/opentelemetry-cpp/pull/4526)
+
+* [RESOURCE DETECTOR] Container ID detection from `/proc/self/mountinfo` (#4525)
+  [#4525](https://github.com/open-telemetry/opentelemetry-cpp/pull/4525)
+
+* Bump step-security/harden-runner from 2.21.0 to 2.21.1 (#4529)
+  [#4529](https://github.com/open-telemetry/opentelemetry-cpp/pull/4529)
+
+* [METRICS SDK] Use wildcard matching for view instrument names (#4520)
+  [#4520](https://github.com/open-telemetry/opentelemetry-cpp/pull/4520)
+
+* [BUG] Prevent lost condition-variable wakeups during OTLP file,
+  periodic metric, and batch span processor shutdown (#4365)
+  [#4365](https://github.com/open-telemetry/opentelemetry-cpp/pull/4365)
+
+* Bump docker/setup-qemu-action from 4.2.0 to 4.3.0 (#4539)
+  [#4539](https://github.com/open-telemetry/opentelemetry-cpp/pull/4539)
+
+* [TEST] Time only the quit in ElegantQuitQuick, and bound it
+  where the two outcomes are (#4488)
+  [#4488](https://github.com/open-telemetry/opentelemetry-cpp/pull/4488)
+
+* [SDK] Fix lost wakeup in BatchLogProcessor shutdown/force-flush notify (#4518)
+  [#4518](https://github.com/open-telemetry/opentelemetry-cpp/pull/4518)
+
+* Bump open-telemetry/shared-workflows/.github/workflows/zizmor.yml (#4545)
+  [#4545](https://github.com/open-telemetry/opentelemetry-cpp/pull/4545)
+
+* Bump open-telemetry/shared-workflows/.github/workflows/scorecard.yml (#4543)
+  [#4543](https://github.com/open-telemetry/opentelemetry-cpp/pull/4543)
+
+* [BUGFIX] Complete an OTLP HTTP request on every state its client can end on (#4453)
+  [#4453](https://github.com/open-telemetry/opentelemetry-cpp/pull/4453)
+
+* [CONFIGURATION/TEST] SdkBuilder test separation and expansion
+  by provider type (#4441)
+  [#4441](https://github.com/open-telemetry/opentelemetry-cpp/pull/4441)
+
+* [CONFIGURATION/BUILD] Break up OTLP builder utils into gRPC and HTTP utils (#4533)
+  [#4533](https://github.com/open-telemetry/opentelemetry-cpp/pull/4533)
+
+* [DOCS] Update CMake usage to reference explicit targets (#4552)
+  [#4552](https://github.com/open-telemetry/opentelemetry-cpp/pull/4552)
+
+* [CONFIGURATION] Break the `configuration_core` dependency
+  on the SDK `metrics` library (#4554)
+  [#4554](https://github.com/open-telemetry/opentelemetry-cpp/pull/4554)
+
+* [CONFIGURATION] Break the `configuration_core` dependency
+  on the SDK `logs` library (#4553)
+  [#4553](https://github.com/open-telemetry/opentelemetry-cpp/pull/4553)
+
+* [CONFIGURATION] Break the `configuration_core` dependency
+  on the SDK `trace` library (#4555)
+  [#4555](https://github.com/open-telemetry/opentelemetry-cpp/pull/4555)
+
+* [CONFIGURATION/BUILD] Fix ostream, prometheus, and detector
+  builder library linking (#4551)
+  [#4551](https://github.com/open-telemetry/opentelemetry-cpp/pull/4551)
+
+* [BUGFIX] Stop a curl request after its gzip step fails (#4457)
+  [#4457](https://github.com/open-telemetry/opentelemetry-cpp/pull/4457)
+
+* [DOCS] clarify logger format handling (#4149)
+  [#4149](https://github.com/open-telemetry/opentelemetry-cpp/pull/4149)
+
+* [BUG] Rewind the curl request body with a seek callback (#4557)
+  [#4557](https://github.com/open-telemetry/opentelemetry-cpp/pull/4557)
+
+* [CMAKE] Fix missing version properties on configuration_core (#4559)
+  [#4559](https://github.com/open-telemetry/opentelemetry-cpp/pull/4559)
+
+* [SDK] Enforce Span Status transition rules (#4547)
+  [#4547](https://github.com/open-telemetry/opentelemetry-cpp/pull/4547)
+
+* [SDK] Fix MetricReader post shutdown handling (#4548)
+  [#4548](https://github.com/open-telemetry/opentelemetry-cpp/pull/4548)
+
+* [METRICS SDK] last collection of metrics before shutdown (#4550)
+  [#4550](https://github.com/open-telemetry/opentelemetry-cpp/pull/4550)
+
+Important changes:
+
+* [CONFIGURATION] Complete resource detection support in SdkBuilder (#4424)
+  [#4424](https://github.com/open-telemetry/opentelemetry-cpp/pull/4424)
+  * Behavior change: `SetResource` no longer runs `OTELResourceDetector` and no
+    longer injects a default `service.name`, since neither is part of the
+    configuration model. Use the `service` detector or set the attributes in
+    the configuration file instead.
+
+* [API] Never set a null global provider or propagator
+  [#4420](https://github.com/open-telemetry/opentelemetry-cpp/pull/4420)
+  * `trace::Provider::SetTracerProvider()`,
+    `metrics::Provider::SetMeterProvider()`,
+    `logs::Provider::SetLoggerProvider()`,
+    `logs::Provider::SetEventLoggerProvider()` and
+    `context::propagation::GlobalTextMapPropagator::SetGlobalPropagator()`
+    now install the corresponding no-op implementation when passed a null
+    pointer, instead of storing the null. The matching getters therefore never
+    return `nullptr`, as already documented, and code that resets a global
+    during cleanup no longer risks a nullptr de-ref on a later use.
+    **Note**: this is a correctness fix to an inline API header; the observable
+    behavior of these methods changes towards the already documented contract
+    (see `docs/abi-policy.md`).
+
+* [SDK] Enforce Span Status transition rules (#4547)
+  [#4547](https://github.com/open-telemetry/opentelemetry-cpp/pull/4547)
+  * Previously every `SetStatus` call overwrote the recorded status. It now
+    follows the specification, which changes behavior for users in three ways:
+    * A call with `StatusCode::kUnset` is ignored.
+    * Once the status is `kOk`, it is final. So a later call can no longer
+      change an explicit `kOk`.
+    * The description is kept only for `kError`; it is dropped for `kOk` and
+      `kUnset`.
+  * `ETWSpan::SetStatus` in the ETW exporter follows the same rules.
+
+Breaking changes:
+
+* [CONFIGURATION] Align declarative configuration schema defaults with
+  OpenTelemetry Configuration Schema v1.1.0
+  [#4432](https://github.com/open-telemetry/opentelemetry-cpp/issues/4432)
+  * When a YAML field is omitted, the parsed configuration model now uses
+    these schema defaults instead of the previous legacy values:
+    * `attribute_limits.attribute_value_length_limit`,
+      `logger_provider.limits.attribute_value_length_limit`, and
+      `tracer_provider.limits.attribute_value_length_limit` default to no limit
+      (unlimited attribute value length) instead of 4096 bytes.
+    * `batch` log record processor `schedule_delay` defaults to 1000 ms instead
+      of 5000 ms (more frequent batch exports when the field is omitted).
+    * `periodic` metric reader `interval` defaults to 60000 ms instead of 5000 ms
+      (less frequent metric exports when the field is omitted).
+    * `trace_id_ratio_based` sampler `ratio` defaults to 1.0 instead of 0.0
+      (sample all traces instead of dropping all when the field is omitted).
+
+* [CONFIGURATION] SDK default component builder libraries and example
+  [#4367](https://github.com/open-telemetry/opentelemetry-cpp/pull/4367)
+  * The declaritive configuration registry is now empty on construction and
+    the default SDK component builders are provided optionally through
+    the `opentelemetry-cpp::configuration_registry_factory` library and
+    the `opentelemetry::sdk::configuration::RegistryFactory::Create()` method.
+
+* [BUILD] Install an explicit list of ext headers instead of the whole
+  directory
+  [#4327](https://github.com/open-telemetry/opentelemetry-cpp/pull/4327)
+  * The `ext_common` component installed `include/opentelemetry/ext` with a
+    `*.h` glob. It now installs a named list, and these five headers are no
+    longer part of the package:
+    * `opentelemetry/ext/http/client/curl/http_client_curl.h`
+    * `opentelemetry/ext/http/client/curl/http_operation_curl.h`
+    * `opentelemetry/ext/http/client/detail/default_factory.h`
+    * `opentelemetry/ext/http/server/http_server.h`
+    * `opentelemetry/ext/http/server/socket_tools.h`
+  * Code that included any of them from an installed package will no longer
+    compile. A curl client is created through `http_client_factory_curl.h`,
+    which needs only the abstract `http_client_factory.h`. The two server
+    headers are an embedded test server; moving them out of `ext` is tracked
+    in #4332.
+
+* [CMAKE] Rename cmake options with prefix `OTELCPP_`
+  [#4268](https://github.com/open-telemetry/opentelemetry-cpp/pull/4268)
+  * All CMake build options were renamed with the `OTELCPP_` prefix to avoid
+    name collisions with user and third-party project variables. For example,
+    `WITH_OTLP_HTTP`, `WITH_CONFIGURATION`, and `WITH_OTLP_RETRY_PREVIEW` are
+    now `OTELCPP_WITH_OTLP_HTTP`, `OTELCPP_WITH_CONFIGURATION`, and
+    `OTELCPP_WITH_OTLP_RETRY_PREVIEW`.
+  * `BUILD_TESTING` becomes `OTELCPP_BUILD_TESTING`, but is not treated as a
+    deprecated alias:
+    * When opentelemetry-cpp is the top-level project, `BUILD_TESTING` sets the
+      default value of `OTELCPP_BUILD_TESTING`.
+    * When opentelemetry-cpp is a subproject, the parent project's
+      `BUILD_TESTING` no longer controls opentelemetry-cpp tests, which default
+      to `OFF`.
+    * Set `OTELCPP_BUILD_TESTING` explicitly to enable or disable
+      opentelemetry-cpp tests in either top-level or subproject builds.
+  * `OTELCPP_WITH_BENCHMARK` now defaults to the value of
+    `OTELCPP_BUILD_TESTING` instead of always defaulting to `ON`.
+  * The other legacy option names are still accepted but deprecated: a
+    deprecation warning is emitted at configure time, and the `OTELCPP_` name
+    takes precedence when both names are set.
+
+* [METRICS SDK] Rename Base2 Exponential Histogram Aggregation config field
+  [#4253](https://github.com/open-telemetry/opentelemetry-cpp/pull/4253)
+  * The public configuration member `max_buckets_` was renamed to `max_size_` to
+    match the configuration schema. Please adjust SDK configuration accordingly.
+
+* [CONFIGURATION] Update prometheus config to schema v1.1.0
+  [#4383](https://github.com/open-telemetry/opentelemetry-cpp/pull/4383)
+  * The following YAML values for `translation_strategy` have been replaced
+    * `UnderscoreEscapingWithSuffixes` is replaced by `underscore_escaping_with_suffixes`
+    * `UnderscoreEscapingWithoutSuffixes` is replaced by `underscore_escaping_without_suffixes/development`
+    * `NoUTF8EscapingWithSuffixes` is replaced by `no_utf8_escaping_with_suffixes/development`
+    * `NoTranslation` is replaced by `no_translation/development`
+
+* [METRICS SDK] Add an `ExemplarFilterType` parameter to the `MeterContext`
+  constructor when metrics exemplars are enabled. The parameter has a default
+  value, so existing source calls remain valid, but the constructor signature
+  and SDK ABI change. Applications using the preview exemplar feature must be
+  rebuilt.
+  [#4328](https://github.com/open-telemetry/opentelemetry-cpp/pull/4328)
+
+* [METRICS SDK] Remove the `SystemTimestamp` parameter from the preview
+  `ExemplarReservoir::OfferMeasurement()` overloads
+  [#4267](https://github.com/open-telemetry/opentelemetry-cpp/pull/4267)
+  * This is an incompatible API and ABI change for custom exemplar reservoirs.
+    Implementations and callers must remove the timestamp parameter.
+
+* [METRICS SDK] Breaking change to the preview metrics exemplar surface: the
+  `SyncMetricStorage`/`AsyncMetricStorage` constructors now take an
+  `ExemplarFilterType`, and `ExemplarData::Create` takes the `SpanContext`
+  by value.
+  [#4267](https://github.com/open-telemetry/opentelemetry-cpp/pull/4267)
+
+## [1.28.0] 2026-07-16
+
+* [RELEASE] Bump main branch to 1.28.0-dev
+  [#4081](https://github.com/open-telemetry/opentelemetry-cpp/pull/4081)
+
+* Bump step-security/harden-runner from 2.19.1 to 2.19.2
+  [#4082](https://github.com/open-telemetry/opentelemetry-cpp/pull/4082)
+
+* Bump step-security/harden-runner from 2.19.2 to 2.19.3
+  [#4084](https://github.com/open-telemetry/opentelemetry-cpp/pull/4084)
+
+* Fix IWYU Clang22 warnings
+  [#4083](https://github.com/open-telemetry/opentelemetry-cpp/pull/4083)
+
+* Bump github/codeql-action from 4.35.4 to 4.35.5
+  [#4087](https://github.com/open-telemetry/opentelemetry-cpp/pull/4087)
+
+* [CODE HEALTH] Remove unused alias declarations
+  [#4091](https://github.com/open-telemetry/opentelemetry-cpp/pull/4091)
+
+* Bump codecov/codecov-action from 6.0.0 to 6.0.1
+  [#4092](https://github.com/open-telemetry/opentelemetry-cpp/pull/4092)
+
+* [SDK] MeterProvider: do not warn in destructor after explicit Shutdown
+  [#4085](https://github.com/open-telemetry/opentelemetry-cpp/pull/4085)
+
+* Fix: preserve delta start timestamp in fast path
+  [#4069](https://github.com/open-telemetry/opentelemetry-cpp/pull/4069)
+
+* Bump step-security/harden-runner from 2.19.3 to 2.19.4
+  [#4098](https://github.com/open-telemetry/opentelemetry-cpp/pull/4098)
+
+* Bump docker/build-push-action from 7.1.0 to 7.2.0
+  [#4097](https://github.com/open-telemetry/opentelemetry-cpp/pull/4097)
+
+* Bump actions/stale from 10.2.0 to 10.3.0
+  [#4096](https://github.com/open-telemetry/opentelemetry-cpp/pull/4096)
+
+* docs: update custom log handler example
+  [#4089](https://github.com/open-telemetry/opentelemetry-cpp/pull/4089)
+
+* [BUILD] Suppress deprecated warnings in generated semconv metric headers
+  [#4088](https://github.com/open-telemetry/opentelemetry-cpp/pull/4088)
+
+* Bump docker/setup-buildx-action from 4.0.0 to 4.1.0
+  [#4103](https://github.com/open-telemetry/opentelemetry-cpp/pull/4103)
+
+* Bump github/codeql-action from 4.35.5 to 4.36.0
+  [#4102](https://github.com/open-telemetry/opentelemetry-cpp/pull/4102)
+
+* Bump docker/setup-qemu-action from 4.0.0 to 4.1.0
+  [#4107](https://github.com/open-telemetry/opentelemetry-cpp/pull/4107)
+
+* [CI] add cmake gcc maintainer abiv2 job
+  [#4105](https://github.com/open-telemetry/opentelemetry-cpp/pull/4105)
+
+* [DOC] Fix typos in SDK header comments
+  [#4111](https://github.com/open-telemetry/opentelemetry-cpp/pull/4111)
+
+* [CI] update codeql to cover all options with abiv2
+  [#4106](https://github.com/open-telemetry/opentelemetry-cpp/pull/4106)
+
+* [EXPORTER] Convert uint64_t attribute values exceeding
+  INT64_MAX to string per OTel spec
+  [#4090](https://github.com/open-telemetry/opentelemetry-cpp/pull/4090)
+
+* [CODE HEALTH] Remove last unused nostd namespace alias
+  in otlp_populate_attribute_utils
+  [#4114](https://github.com/open-telemetry/opentelemetry-cpp/pull/4114)
+
+* [CODE HEALTH] Move curl_http_test classes into anonymous namespace
+  [#4115](https://github.com/open-telemetry/opentelemetry-cpp/pull/4115)
+
+* [CODE HEALTH] Move simple_log_record_processor_test into anonymous namespace
+  [#4116](https://github.com/open-telemetry/opentelemetry-cpp/pull/4116)
+
+* Bump actions/checkout from 6.0.2 to 6.0.3
+  [#4118](https://github.com/open-telemetry/opentelemetry-cpp/pull/4118)
+
+* Bump github/codeql-action from 4.36.0 to 4.36.1
+  [#4117](https://github.com/open-telemetry/opentelemetry-cpp/pull/4117)
+
+* [CODE HEALTH] Move registry.cc propagator builders into anonymous namespace
+  [#4121](https://github.com/open-telemetry/opentelemetry-cpp/pull/4121)
+
+* [EXPORTER] Spec-compliant fix to allow byte arrays in all attribute
+             collections and disallow empty attribute keys
+  [#4226](https://github.com/open-telemetry/opentelemetry-cpp/pull/4226)
+
+* [CODE HEALTH] Move sdk_builder.cc builders into anonymous namespace
+  [#4122](https://github.com/open-telemetry/opentelemetry-cpp/pull/4122)
+
+* Bump github/codeql-action from 4.36.1 to 4.36.2
+  [#4123](https://github.com/open-telemetry/opentelemetry-cpp/pull/4123)
+
+* [CODE HEALTH] Fix clang-tidy bugprone-exception-escape in sum_aggregation.cc
+  [#4109](https://github.com/open-telemetry/opentelemetry-cpp/pull/4109)
+
+* [CODE HEALTH] Move logger_sdk_test classes into anonymous namespace
+  [#4124](https://github.com/open-telemetry/opentelemetry-cpp/pull/4124)
+
+* [CODE HEALTH] Move func_http_main classes into anonymous namespace
+  [#4128](https://github.com/open-telemetry/opentelemetry-cpp/pull/4128)
+
+* [CODE HEALTH] Move func_grpc_main classes into anonymous namespace
+  [#4129](https://github.com/open-telemetry/opentelemetry-cpp/pull/4129)
+
+* [CONFIGURATION] Implementing minimum_severity and trace_based
+  attributes for LoggerConfig
+  [#4131](https://github.com/open-telemetry/opentelemetry-cpp/pull/4131)
+
+* [SDK] Support TracerConfigurator updates
+  [#4065](https://github.com/open-telemetry/opentelemetry-cpp/pull/4065)
+
+* Bump codecov/codecov-action from 6.0.1 to 7.0.0
+  [#4143](https://github.com/open-telemetry/opentelemetry-cpp/pull/4143)
+
+* Bump bazel-contrib/publish-to-bcr/.github/workflows/publish.yaml
+  [#4142](https://github.com/open-telemetry/opentelemetry-cpp/pull/4142)
+
+* [CODE HEALTH] Fix clang-tidy bugprone-exception-escape warnings in API
+  [#3964](https://github.com/open-telemetry/opentelemetry-cpp/pull/3964)
+
+* [API+SDK] apply filtering EmitLogRecord
+  [#4079](https://github.com/open-telemetry/opentelemetry-cpp/pull/4079)
+
+* [CI] iwyu clang tidy install thirdparty script to unify dev container
+  [#4136](https://github.com/open-telemetry/opentelemetry-cpp/pull/4136)
+
+* [CONTEXT] Fix env carrier spec compliance
+  [#4141](https://github.com/open-telemetry/opentelemetry-cpp/pull/4141)
+
+* [SDK] Delta temporality: use per-instrument creation time for first interval start_ts
+  [#4144](https://github.com/open-telemetry/opentelemetry-cpp/pull/4144)
+
+* Bump bazel-contrib/publish-to-bcr/.github/workflows/publish.yaml
+  [#4147](https://github.com/open-telemetry/opentelemetry-cpp/pull/4147)
+
+* [EXPORTER] Add custom HTTP client
+  [#4071](https://github.com/open-telemetry/opentelemetry-cpp/pull/4071)
+
+* docs: add CNCF Slack join instructions
+  [#4153](https://github.com/open-telemetry/opentelemetry-cpp/pull/4153)
+
+* [SDK] Add ComposableSampler interface and CompositeSampler
+  [#4133](https://github.com/open-telemetry/opentelemetry-cpp/pull/4133)
+
+* Bump bazel-contrib/publish-to-bcr/.github/workflows/publish.yaml
+  [#4150](https://github.com/open-telemetry/opentelemetry-cpp/pull/4150)
+
+* [CONFIGURATION] Declarative resource detection types
+  [#4148](https://github.com/open-telemetry/opentelemetry-cpp/pull/4148)
+
+* [BUILD] Fix protobuf build failure
+  [#4154](https://github.com/open-telemetry/opentelemetry-cpp/pull/4154)
+
+* [SEMANTIC CONVENTIONS] Upgrade to semconv 1.42.0
+  [#4156](https://github.com/open-telemetry/opentelemetry-cpp/pull/4156)
+
+* Bump rules_cc from 0.2.18 to 0.2.19
+  [#4120](https://github.com/open-telemetry/opentelemetry-cpp/pull/4120)
+
+* [CMAKE] upgrade grpc and protobuf
+  [#4167](https://github.com/open-telemetry/opentelemetry-cpp/pull/4167)
+
+* Bump actions/checkout from 6.0.3 to 7.0.0
+  [#4169](https://github.com/open-telemetry/opentelemetry-cpp/pull/4169)
+
+* [BENCHMARK] add span otlp recordable benchmark
+  [#4165](https://github.com/open-telemetry/opentelemetry-cpp/pull/4165)
+
+* [METRICS] Enable synchronous gauge delta temporality
+  and add tests for multi reader path
+  [#4159](https://github.com/open-telemetry/opentelemetry-cpp/pull/4159)
+
+* Add preview support for bound instruments
+  [#4042](https://github.com/open-telemetry/opentelemetry-cpp/pull/4042)
+
+* [API/SDK] add `WITH_LOG_FILTERING_PREVIEW` option
+  [#4160](https://github.com/open-telemetry/opentelemetry-cpp/pull/4160)
+
+* [SEMANTIC CONVENTIONS] semconv generate events
+  [#4171](https://github.com/open-telemetry/opentelemetry-cpp/pull/4171)
+
+* [EXPORTER] Handle OTLP partial success response
+  [#4104](https://github.com/open-telemetry/openelemetry-cpp/pull/4104)
+
+* Bump rules_cc from 0.2.19 to 0.2.20
+  [#4173](https://github.com/open-telemetry/opentelemetry-cpp/pull/4173)
+
+* [CI] pin ci workflow Bazel on MacOS runner to macos-15
+  [#4176](https://github.com/open-telemetry/opentelemetry-cpp/pull/4176)
+
+* [ADMIN] Revert log filtering preview option
+  [#4174](https://github.com/open-telemetry/opentelemetry-cpp/pull/4174)
+
+* [TEST] fix metrics simple example
+  [#4175](https://github.com/open-telemetry/opentelemetry-cpp/pull/4175)
+
+* [EXPORTER] Replace new operator with std::make_unique
+  [#4181](https://github.com/open-telemetry/opentelemetry-cpp/pull/4181)
+
+* [DOC] update ABI policy docs to clarify breaking changes
+  [#4180](https://github.com/open-telemetry/opentelemetry-cpp/pull/4180)
+
+* [CODE HEALTH] Fix clang-tidy bugprone-exception-escape in ostream exporters
+  [#4137](https://github.com/open-telemetry/opentelemetry-cpp/pull/4137)
+
+* [CMAKE] Upgrade ryml to 0.15.2
+  [#4185](https://github.com/open-telemetry/opentelemetry-cpp/pull/4185)
+
+* [CONFIGURATION] Apply default sampler when none is specified
+  [#4170](https://github.com/open-telemetry/opentelemetry-cpp/pull/4170)
+
+* [CMAKE] Upgrade curl to 8.21.0
+  [#4187](https://github.com/open-telemetry/opentelemetry-cpp/pull/4187)
+
+* Bump actions/cache from 5.0.5 to 6.0.0
+  [#4177](https://github.com/open-telemetry/opentelemetry-cpp/pull/4177)
+
+* Bump actions/cache from 6.0.0 to 6.1.0
+  [#4189](https://github.com/open-telemetry/opentelemetry-cpp/pull/4189)
+
+* [API] fix the trace state regex to comply with the w3c trace context level 2
+  [#4194](https://github.com/open-telemetry/opentelemetry-cpp/pull/4194)
+
+* [CODE HEALTH] Move trace and baggage propagation test classes into anonymous namespace
+  [#4199](https://github.com/open-telemetry/opentelemetry-cpp/pull/4199)
+
+* [CMAKE] Add pkg-config support for OpenTelemetry proto installation
+  [#4192](https://github.com/open-telemetry/opentelemetry-cpp/pull/4192)
+
+* [CMAKE] Fix CMake WITH_API_ONLY option
+  [#4201](https://github.com/open-telemetry/opentelemetry-cpp/pull/4201)
+
+* [CODE HEALTH] Move context propagation test classes into anonymous namespace
+  [#4200](https://github.com/open-telemetry/opentelemetry-cpp/pull/4200)
+
+* [CODE HEALTH] Fix clang-tidy bugprone-unused-local-non-trivial-variable warnings
+  [#4202](https://github.com/open-telemetry/opentelemetry-cpp/pull/4202)
+
+* [SDK] LogRecord attribute limits enforcement
+  [#4157](https://github.com/open-telemetry/opentelemetry-cpp/pull/4157)
+
+* [SDK] Rename ComposableTraceIdRatioBasedSampler to ComposableProbabilitySampler
+  [#4210](https://github.com/open-telemetry/opentelemetry-cpp/pull/4210)
+
+* Bump docker/build-push-action from 7.2.0 to 7.3.0
+  [#4204](https://github.com/open-telemetry/opentelemetry-cpp/pull/4204)
+
+* Bump docker/setup-qemu-action from 4.1.0 to 4.2.0
+  [#4205](https://github.com/open-telemetry/opentelemetry-cpp/pull/4205)
+
+* Bump docker/setup-buildx-action from 4.1.0 to 4.2.0
+  [#4207](https://github.com/open-telemetry/opentelemetry-cpp/pull/4207)
+
+* Bump rules_cc from 0.2.20 to 0.2.21
+  [#4214](https://github.com/open-telemetry/opentelemetry-cpp/pull/4214)
+
+* Bump github/codeql-action/upload-sarif from 4.36.2 to 4.36.3
+  [#4213](https://github.com/open-telemetry/opentelemetry-cpp/pull/4213)
+
+* Bump fossas/fossa-action from 1.9.0 to 2.0.0
+  [#4212](https://github.com/open-telemetry/opentelemetry-cpp/pull/4212)
+
+* Bump github/codeql-action/init from 4.36.2 to 4.36.3
+  [#4209](https://github.com/open-telemetry/opentelemetry-cpp/pull/4209)
+
+* [CODE HEALTH] Move api/test and sdk/test classes into anonymous namespace
+  [#4217](https://github.com/open-telemetry/opentelemetry-cpp/pull/4217)
+
+* [CODE HEALTH] Fix clang-tidy bugprone-unchecked-string-to-number-conversion warnings
+  [#4216](https://github.com/open-telemetry/opentelemetry-cpp/pull/4216)
+
+* [CODE HEALTH] Fix clang-tidy misc-override-with-different-visibility warnings
+  [#4215](https://github.com/open-telemetry/opentelemetry-cpp/pull/4215)
+
+* [BUILD] add missing link dependency for bazel
+  [#4220](https://github.com/open-telemetry/opentelemetry-cpp/pull/4220)
+
+* [CODE HEALTH] Fix clang-tidy `bugprone-throwing-static-initialization` warnings
+  [#4206](https://github.com/open-telemetry/opentelemetry-cpp/pull/4206)
+
+* Bump rules_cc from 0.2.21 to 0.2.22
+  [#4223](https://github.com/open-telemetry/opentelemetry-cpp/pull/4223)
+
+* Bump step-security/harden-runner from 2.19.4 to 2.20.0
+  [#4222](https://github.com/open-telemetry/opentelemetry-cpp/pull/4222)
+
+* Bump bazel-contrib/publish-to-bcr/.github/workflows/publish.yaml
+  [#4221](https://github.com/open-telemetry/opentelemetry-cpp/pull/4221)
+
+* [CODE HEALTH] Move ext and exporters test classes into anonymous namespace
+  [#4225](https://github.com/open-telemetry/opentelemetry-cpp/pull/4225)
+
+* Bump github/codeql-action/upload-sarif from 4.36.3 to 4.37.0
+  [#4227](https://github.com/open-telemetry/opentelemetry-cpp/pull/4227)
+
+* Bump github/codeql-action/init from 4.36.3 to 4.37.0
+  [#4229](https://github.com/open-telemetry/opentelemetry-cpp/pull/4229)
+
+* [SEMANTIC CONVENTIONS] Upgrade to semconv 1.43.0
+  [#4230](https://github.com/open-telemetry/opentelemetry-cpp/pull/4230)
+
+* [CODE HEALTH] Move otlp, zipkin and prometheus test classes into anonymous namespace
+  [#4231](https://github.com/open-telemetry/opentelemetry-cpp/pull/4231)
+
+* [BAZEL] Upgrade to rapidyaml 1.15.2
+  [#4234](https://github.com/open-telemetry/opentelemetry-cpp/pull/4234)
+
+* [BENCHMARK] add SpanData recordable benchmark and unify common utils
+  [#4203](https://github.com/open-telemetry/opentelemetry-cpp/pull/4203)
+
+* [CI] Add `modernize-` and `cppcoreguidelines-pro-` checks to clang-tidy (#4238)
+  [#4238](https://github.com/open-telemetry/opentelemetry-cpp/pull/4238)
+
+* [SDK] Apply metric cardinality limits to non-overflow attribute sets and
+  reserve the overflow point separately.
+  [#4236](https://github.com/open-telemetry/opentelemetry-cpp/pull/4236)
+
+* [CONFIGURATION] fix yaml configuration of the logger configurator
+  [#4241](https://github.com/open-telemetry/opentelemetry-cpp/pull/4241)
+
+* [SDK] Support LoggerConfigurator updates and example
+  [#4224](https://github.com/open-telemetry/opentelemetry-cpp/pull/4224)
+
+* Bump actions/stale from 10.3.0 to 10.4.0
+  [#4242](https://github.com/open-telemetry/opentelemetry-cpp/pull/4242)
+
+* [CMAKE] Remove environment variable support from the add external components script
+  [#4211](https://github.com/open-telemetry/opentelemetry-cpp/pull/4211)
+
+* [ETW] Make spans own their names
+  [#4247](https://github.com/open-telemetry/opentelemetry-cpp/pull/4247)
+
+* [SDK] Span limits configuration
+  [#4232](https://github.com/open-telemetry/opentelemetry-cpp/pull/4232)
+
+* [CONFIGURATION] Define and set spec default values in configuration objects
+  [#4244](https://github.com/open-telemetry/opentelemetry-cpp/pull/4244)
+
+* [CMAKE] Upgrade to protobuf 35.1 and grpc 1.82.1
+  [#4255](https://github.com/open-telemetry/opentelemetry-cpp/pull/4255)
+
+* [RELEASE] Release opentelemetry-cpp 1.28.0
+  [#4233](https://github.com/open-telemetry/opentelemetry-cpp/pull/4233)
+
+Important changes:
+
+* [API] fix the trace state regex to comply with the w3c trace context level 2 (#4194)
+  [#4194](https://github.com/open-telemetry/opentelemetry-cpp/pull/4194)
+
+  * [API] Fix `TraceState::IsValidKey()` to comply with the W3C Trace Context
+    Level 2, where keys containing `@` and keys with more than 241 characters
+    before `@` or more than 14 characters after `@` are now accepted.
+    Only the total 256-character key length limit is enforced.
+    **Note**: this is a correctness fix to an inline API header; the observable
+    behavior of `IsValidKey`, `IsValidKeyRegEx`, and `IsValidKeyNonRegEx`
+    changes (see `docs/abi-policy.md`).
+
+* [API+SDK] apply filtering EmitLogRecord (#4079)
+  [#4079](https://github.com/open-telemetry/opentelemetry-cpp/pull/4079)
+
+  * [API] (ABI v2) `Logger::EmitLogRecord(...)` templates now apply the
+    `Enabled` filter chain when a `Severity` is in args. v1 behavior is
+    unchanged.
+
+  * [API/SDK] (ABI v2) Add `Logger::CreateLogRecord` virtual taking
+    `const nostd::variant<trace::SpanContext, context::Context> &`
+    for explicit-context record creation. `Logger::EmitLogRecord(args...)`
+    also detects a `Context`, `SpanContext`
+    or `TraceId` + `SpanId` [+ `TraceFlags`] in args and routes filtering.
+
+  * [SDK] Add `LogRecordProcessor::HasEnabledFilter()` so the SDK Logger can
+    include processor-level filtering in its extended-enabled cache. Defaults
+    to `true`. Built-in `SimpleLogRecordProcessor` and
+    `BatchLogRecordProcessor` override to `false` since they use the default
+    Enabled.
+
+  * [API/SDK] Replace `Context`-only signatures on
+    `LogRecordProcessor::Enabled`,
+    `LogRecordProcessor::EnabledImplementation`,
+    `Logger::EnabledImplementation` (v2), and `Logger::CreateLogRecord` (v2)
+    with `nostd::variant<trace::SpanContext, context::Context>`.
+
+## [1.27.0] 2026-05-13
+
+* [RELEASE] Bump main branch to 1.27.0-dev
+  [#3947](https://github.com/open-telemetry/opentelemetry-cpp/pull/3947)
+
+* [CODE HEALTH] Fix clang tidy warnings in API `common` and `context`
+  [#3948](https://github.com/open-telemetry/opentelemetry-cpp/pull/3948)
+
+* Bump github/codeql-action from 4.33.0 to 4.34.1
+  [#3949](https://github.com/open-telemetry/opentelemetry-cpp/pull/3949)
+
+* [CODE HEALTH] Fix more clang-tidy warnings in sdk
+  [#3951](https://github.com/open-telemetry/opentelemetry-cpp/pull/3951)
+
+* [CODE HEALTH] Fix more clang-tidy warnings in api
+  [#3950](https://github.com/open-telemetry/opentelemetry-cpp/pull/3950)
+
+* [CODE HEALTH] Fix clang-tidy warnings in ext, exporters, and examples
+  [#3952](https://github.com/open-telemetry/opentelemetry-cpp/pull/3952)
+
+* Bump grpc from 1.78.0 to 1.80.0
+  [#3955](https://github.com/open-telemetry/opentelemetry-cpp/pull/3955)
+
+* Bump codecov/codecov-action from 5.5.3 to 6.0.0
+  [#3954](https://github.com/open-telemetry/opentelemetry-cpp/pull/3954)
+
+* Bump github/codeql-action from 4.34.1 to 4.35.1
+  [#3957](https://github.com/open-telemetry/opentelemetry-cpp/pull/3957)
+
+* Bump step-security/harden-runner from 2.16.0 to 2.16.1
+  [#3960](https://github.com/open-telemetry/opentelemetry-cpp/pull/3960)
+
+* Bump fossas/fossa-action from 1.8.0 to 1.9.0
+  [#3961](https://github.com/open-telemetry/opentelemetry-cpp/pull/3961)
+
+* Move implementation from SDK header files to SDK cc
+  [#3887](https://github.com/open-telemetry/opentelemetry-cpp/pull/3887)
+
+* Bump bazel-contrib/publish-to-bcr/.github/workflows/publish.yaml
+  [#3962](https://github.com/open-telemetry/opentelemetry-cpp/pull/3962)
+
+* Bump benchmark-action/github-action-benchmark from 1.21.0 to 1.22.0
+  [#3963](https://github.com/open-telemetry/opentelemetry-cpp/pull/3963)
+
+* [CODE HEALTH] Fix clang-tidy param-not-moved in otlp grpc exporters
+  [#3956](https://github.com/open-telemetry/opentelemetry-cpp/pull/3956)
+
+* Enable WITH_OTLP_RETRY_PREVIEW by default
+  [#3953](https://github.com/open-telemetry/opentelemetry-cpp/pull/3953)
+
+* Add Doug Barker as maintainer
+  [#3969](https://github.com/open-telemetry/opentelemetry-cpp/pull/3969)
+
+* [CODE HEALTH] Cleanup nostd variant access for noexcept methods in api and sdk
+  [#3965](https://github.com/open-telemetry/opentelemetry-cpp/pull/3965)
+
+* chore: update readme
+  [#3971](https://github.com/open-telemetry/opentelemetry-cpp/pull/3971)
+
+* Adjust emeritus status
+  [#3972](https://github.com/open-telemetry/opentelemetry-cpp/pull/3972)
+
+* Enable WITH_OTLP_GRPC_SSL_MTLS_PREVIEW by default
+  [#3970](https://github.com/open-telemetry/opentelemetry-cpp/pull/3970)
+
+* Bump step-security/harden-runner from 2.16.1 to 2.17.0
+  [#3976](https://github.com/open-telemetry/opentelemetry-cpp/pull/3976)
+
+* Bump actions/github-script from 8.0.0 to 9.0.0
+  [#3975](https://github.com/open-telemetry/opentelemetry-cpp/pull/3975)
+
+* [SDK] Reduce lock contention in SyncMetricStorage for concurrent metric recording
+  [#3959](https://github.com/open-telemetry/opentelemetry-cpp/pull/3959)
+
+* [Bazel] Add ENABLE_OTLP_GRPC_SSL_MTLS_PREVIEW define to otlp_grpc_log_record_exporter
+  [#3988](https://github.com/open-telemetry/opentelemetry-cpp/pull/3988)
+
+* [TEST] Only run the multi_observer_test when building with ABI v2
+  [#3982](https://github.com/open-telemetry/opentelemetry-cpp/pull/3982)
+
+* [CODE HEALTH] Fix gcc warnings in release maintainer build
+  [#3984](https://github.com/open-telemetry/opentelemetry-cpp/pull/3984)
+
+* Bump docker/build-push-action from 7.0.0 to 7.1.0
+  [#3992](https://github.com/open-telemetry/opentelemetry-cpp/pull/3992)
+
+* [CODE HEALTH] Fix clang-tidy misc-use-internal-linkage warnings
+  [#3985](https://github.com/open-telemetry/opentelemetry-cpp/pull/3985)
+
+* [CODE HEALTH] Fix clang-tidy narrowing conversions in baggage
+  [#3989](https://github.com/open-telemetry/opentelemetry-cpp/pull/3989)
+
+* [CODE HEALTH] Fix clang-tidy narrowing-conversions warnings in tests
+  [#3987](https://github.com/open-telemetry/opentelemetry-cpp/pull/3987)
+
+* Bump actions/cache from 5.0.4 to 5.0.5
+  [#3994](https://github.com/open-telemetry/opentelemetry-cpp/pull/3994)
+
+* [CODE HEALTH] Fix misc clang-tidy warnings
+  [#3993](https://github.com/open-telemetry/opentelemetry-cpp/pull/3993)
+
+* [TEST] Replace routable IP with RFC 5737 TEST-NET address in curl test
+  [#4001](https://github.com/open-telemetry/opentelemetry-cpp/pull/4001)
+
+* [TEST] set a maximum thread count for the metrics stress test
+  [#4003](https://github.com/open-telemetry/opentelemetry-cpp/pull/4003)
+
+* Bump github/codeql-action from 4.35.1 to 4.35.2
+  [#4005](https://github.com/open-telemetry/opentelemetry-cpp/pull/4005)
+
+* Bump step-security/harden-runner from 2.17.0 to 2.18.0
+  [#4004](https://github.com/open-telemetry/opentelemetry-cpp/pull/4004)
+
+* [CODE HEALTH] Fix clang-tidy warnings in base2 exponential histogram aggregation
+  [#3997](https://github.com/open-telemetry/opentelemetry-cpp/pull/3997)
+
+* [CI] Build third-party dependencies in release with ninja
+  [#3995](https://github.com/open-telemetry/opentelemetry-cpp/pull/3995)
+
+* [CI] Update ci scripts and documentation
+  [#4000](https://github.com/open-telemetry/opentelemetry-cpp/pull/4000)
+
+* [SDK] Rename parameters in logger_provider
+  [#4006](https://github.com/open-telemetry/opentelemetry-cpp/pull/4006)
+
+* Enable ENABLE_OTLP_RETRY_PREVIEW for bazel
+  [#4010](https://github.com/open-telemetry/opentelemetry-cpp/pull/4010)
+
+* [CODE HEALTH] Fix clang-tidy misc-no-recursion warnings
+  [#4009](https://github.com/open-telemetry/opentelemetry-cpp/pull/4009)
+
+* upgrade bazelisk
+  [#4015](https://github.com/open-telemetry/opentelemetry-cpp/pull/4015)
+
+* [SDK] Add destructor to PeriodicExportingMetricReader to fix shutdown race
+  [#4008](https://github.com/open-telemetry/opentelemetry-cpp/pull/4008)
+
+* [CODE HEALTH] Fix clang-tidy narrowing-conversions in sync_instruments
+  [#4013](https://github.com/open-telemetry/opentelemetry-cpp/pull/4013)
+
+* [CI] Enable Bazel asan and ubsan jobs
+  [#4014](https://github.com/open-telemetry/opentelemetry-cpp/pull/4014)
+
+* [CI] update code.coverage job to report on all components and preview features
+  [#4002](https://github.com/open-telemetry/opentelemetry-cpp/pull/4002)
+
+* [OTLP GRPC] Allow user use custom grpc::ChannelArguments
+  [#3990](https://github.com/open-telemetry/opentelemetry-cpp/pull/3990)
+
+* Bump step-security/harden-runner from 2.18.0 to 2.19.0
+  [#4016](https://github.com/open-telemetry/opentelemetry-cpp/pull/4016)
+
+* Bump rules_cc from 0.2.17 to 0.2.18
+  [#4022](https://github.com/open-telemetry/opentelemetry-cpp/pull/4022)
+
+* upgrade opentelemetry-proto to 1.10.0
+  [#4025](https://github.com/open-telemetry/opentelemetry-cpp/pull/4025)
+
+* [CI] upgrade grpc to 1.80.0 for CMake
+  [#4026](https://github.com/open-telemetry/opentelemetry-cpp/pull/4026)
+
+* [CONFIGURATION] File configuration - composable samplers
+  [#3966](https://github.com/open-telemetry/opentelemetry-cpp/pull/3966)
+
+* [CHORE] Fix warnings in publish-to-bcr workflow
+  [#4032](https://github.com/open-telemetry/opentelemetry-cpp/pull/4032)
+
+* [API] Deprecate opentelemetry::plugin
+  [#4021](https://github.com/open-telemetry/opentelemetry-cpp/pull/4021)
+
+* [CI] remove old protobuf vcpkg port files
+  [#4029](https://github.com/open-telemetry/opentelemetry-cpp/pull/4029)
+
+* [ADMIN] remove .vscode from the repo
+  [#4030](https://github.com/open-telemetry/opentelemetry-cpp/pull/4030)
+
+* [SDK] env var durations non conforming to spec
+  [#4020](https://github.com/open-telemetry/opentelemetry-cpp/pull/4020)
+
+* Bump curl from 8.12.0 to 8.12.0.bcr.1
+  [#4036](https://github.com/open-telemetry/opentelemetry-cpp/pull/4036)
+
+* fix examples/configuration
+  [#4041](https://github.com/open-telemetry/opentelemetry-cpp/pull/4041)
+
+* fix: noexcept for Observer
+  [#4039](https://github.com/open-telemetry/opentelemetry-cpp/pull/4039)
+
+* Bump platforms from 1.0.0 to 1.1.0
+  [#4050](https://github.com/open-telemetry/opentelemetry-cpp/pull/4050)
+
+* Bump github/codeql-action from 4.35.2 to 4.35.3
+  [#4048](https://github.com/open-telemetry/opentelemetry-cpp/pull/4048)
+
+* Bump step-security/harden-runner from 2.19.0 to 2.19.1
+  [#4049](https://github.com/open-telemetry/opentelemetry-cpp/pull/4049)
+
+* [DOC] Document adding attributes on span creation
+  [#4053](https://github.com/open-telemetry/opentelemetry-cpp/pull/4053)
+
+* [SDK] Enable W3C Trace Context v2
+  [#4012](https://github.com/open-telemetry/opentelemetry-cpp/pull/4012)
+
+* Bump step-security/harden-runner from 2.18.0 to 2.19.1
+  [#4056](https://github.com/open-telemetry/opentelemetry-cpp/pull/4056)
+
+* [CODE HEALTH] fix nondeterministic pointer iteration order warnings
+  [#4035](https://github.com/open-telemetry/opentelemetry-cpp/pull/4035)
+
+* Bump benchmark-action/github-action-benchmark from 1.22.0 to 1.22.1
+  [#4059](https://github.com/open-telemetry/opentelemetry-cpp/pull/4059)
+
+* [EXPORTER] Fix PrometheusExporter to propagate new options to collector
+  [#4055](https://github.com/open-telemetry/opentelemetry-cpp/pull/4055)
+
+* [SDK] Fix overflow attribute name to match the spec (otel.metric.overflow)
+  [#4060](https://github.com/open-telemetry/opentelemetry-cpp/pull/4060)
+
+* [EXPORTER] Implement non-utf8 string to bytes in OTLP
+  [#3991](https://github.com/open-telemetry/opentelemetry-cpp/pull/3991)
+
+* [Docs] Fix Read the Docs configuration
+  [#4058](https://github.com/open-telemetry/opentelemetry-cpp/pull/4058)
+
+* [API] Fix `Logger.Enabled()`
+  [#4011](https://github.com/open-telemetry/opentelemetry-cpp/pull/4011)
+
+* [CI] Use fixed versions in iwyu CI & dev container
+  [#4051](https://github.com/open-telemetry/opentelemetry-cpp/pull/4051)
+
+* docs: Expand SIG meeting welcoming language
+  [#4064)](https://github.com/open-telemetry/opentelemetry-cpp/pull/4064)
+
+* [CI] update clang-tidy config
+  [#4066](https://github.com/open-telemetry/opentelemetry-cpp/pull/4066)
+
+* [TEST] Assert overflow attribute value is boolean true
+  [#4063](https://github.com/open-telemetry/opentelemetry-cpp/pull/4063)
+
+* Bump github/codeql-action from 4.35.3 to 4.35.4
+  [#4067](https://github.com/open-telemetry/opentelemetry-cpp/pull/4067)
+
+* chore: Move inactive members to emeritus
+  [#4040](https://github.com/open-telemetry/opentelemetry-cpp/pull/4040)
+
+* [EXAMPLE] Add manual asynchronous context propagation example
+  [#3935](https://github.com/open-telemetry/opentelemetry-cpp/pull/3935)
+
+* [SEMANTIC CONVENTIONS] Upgrade to semantic conventions 1.41.1
+  [#4075](https://github.com/open-telemetry/opentelemetry-cpp/pull/4075)
+
+* [BUILD] Upgrade to rapidyaml 0.12.1
+  [#4076](https://github.com/open-telemetry/opentelemetry-cpp/pull/4076)
+
+* [EXPORTER] OTLP HTTP exporters read unbounded HTTP response
+  [#4078](https://github.com/open-telemetry/opentelemetry-cpp/pull/4078)
+
+* [SDK] Fix Base2ExponentialHistogramAggregation count dropped
+  [#4072](https://github.com/open-telemetry/opentelemetry-cpp/pull/4072)
+
+* [RELEASE] Release opentelemetry-cpp 1.27.0
+  [#4080](https://github.com/open-telemetry/opentelemetry-cpp/pull/4080)
+
+Security fix:
+
+* [EXPORTER] OTLP HTTP exporters read unbounded HTTP response
+  [#4078](https://github.com/open-telemetry/opentelemetry-cpp/pull/4078)
+
+  * When exporting OTLP HTTP data to a misconfigured or malicious endpoint,
+    the exporter could allocate an arbitrary amount of memory when getting
+    the endpoint HTTP response back.
+  * The size of HTTP responses is now limited to 4MiB by default,
+    following the opentelemetry-proto recommendations.
+  * See CVE-2026-44967
+
+Important changes:
+
+* [SDK] Move inline implementation from SDK headers to .cc files.
+  [#3887](https://github.com/open-telemetry/opentelemetry-cpp/pull/3887)
+
+  * Note: `GetEmptyAttributes()` now requires linking `opentelemetry_common`.
+
+* Enable WITH_OTLP_RETRY_PREVIEW by default
+  [#3953](https://github.com/open-telemetry/opentelemetry-cpp/pull/3953)
+
+  * CMake flag WITH_OTLP_RETRY_PREVIEW is now enabled by default.
+  * This flag is deprecated, planned for removal.
+
+* Enable WITH_OTLP_GRPC_SSL_MTLS_PREVIEW by default
+  [#3970](https://github.com/open-telemetry/opentelemetry-cpp/pull/3970)
+
+  * CMake flag WITH_OTLP_GRPC_SSL_MTLS_PREVIEW is now enabled by default.
+  * This flag is deprecated, planned for removal.
+  * Bazel now always builds with ENABLE_OTLP_GRPC_SSL_MTLS_PREVIEW.
+  * grpc properties for ssl KEY and CERT are always available,
+    adjust the application code to initialize all members in grpc options.
+
+* [EXPORTER] implement non-utf8 string to bytes in OTLP exporters
+  [#3991](https://github.com/open-telemetry/opentelemetry-cpp/pull/3991)
+
+  * Add WITH_OTLP_UTF8_VALIDITY for CMake
+    and enable ENABLE_OTLP_UTF8_VALIDITY for Bazel
+    to export non-UTF-8 strings as bytes in OTLP.
+
+* Enable ENABLE_OTLP_RETRY_PREVIEW for bazel
+  [#4010](https://github.com/open-telemetry/opentelemetry-cpp/pull/4010)
+
+  * Bazel now always builds with ENABLE_OTLP_RETRY_PREVIEW.
+
+* [API] Deprecate opentelemetry::plugin
+  [#4021](https://github.com/open-telemetry/opentelemetry-cpp/pull/4021)
+
+  * namespace opentelemetry::plugin is deprecated
+  * See file DEPRECATED.md for details.
+
+* [SDK] Fix cardinality-limit overflow attribute name to match the
+  specification
+  [#4060](https://github.com/open-telemetry/opentelemetry-cpp/pull/4060)
+
+  * The synthetic overflow data point attribute is now exported as
+    `otel.metric.overflow` (singular) per the
+    [Metrics SDK specification](https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/sdk.md#cardinality-limits).
+  * Previously the SDK exported `otel.metrics.overflow` (plural), which
+    diverged from the spec and from every other language SDK
+    (Go, Java, JS, .NET).
+  * Downstream consumers (dashboards, alerts, queries) that filtered on
+    the old name must be updated to the spec-correct name.
+
+Breaking changes:
+
+* [SDK] env var durations non conforming to spec
+  [#4020](https://github.com/open-telemetry/opentelemetry-cpp/pull/4020)
+
+  * Environment variables for durations can accept two formats, with units
+    (`15s`, `15000ms`) or without units (`15000`).
+  * When parsing environment variables that represent durations,
+    and only in the case no unit is provided,
+    for example `OTEL_METRIC_EXPORT_INTERVAL=15000`,
+    the code interpreted the value, `15000`,
+    in seconds instead of milliseconds per the specifications.
+  * Parsing duration without units has been fixed to use milliseconds.
+  * As a consequence, every duration environment variable set
+    without a unit is now interpreted differently, which is a breaking change.
+  * For example, `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT=30` meant 30 seconds
+    before, and now means 30 milliseconds.
+    To preserve the same behavior, existing values must be adjusted,
+    to either `30000` or `30000ms` or `30s` in this case.
+  * The following variables are affected:
+    * OTEL_EXPORTER_OTLP_TRACES_TIMEOUT
+    * OTEL_EXPORTER_OTLP_METRICS_TIMEOUT
+    * OTEL_EXPORTER_OTLP_LOGS_TIMEOUT
+    * OTEL_EXPORTER_OTLP_TIMEOUT
+    * OTEL_BLRP_SCHEDULE_DELAY
+    * OTEL_BLRP_EXPORT_TIMEOUT
+    * OTEL_METRIC_EXPORT_INTERVAL
+    * OTEL_METRIC_EXPORT_TIMEOUT
+    * OTEL_BSP_SCHEDULE_DELAY
+    * OTEL_BSP_EXPORT_TIMEOUT
+
+## [1.26.0] 2026-03-19
+
+* [RELEASE] Bump main branch to 1.26.0-dev
+  [#3853](https://github.com/open-telemetry/opentelemetry-cpp/pull/3853)
+
+* [BUILD] Configure ryml to use exceptions
+  [#3852](https://github.com/open-telemetry/opentelemetry-cpp/pull/3852)
+
+* Bump step-security/harden-runner from 2.14.1 to 2.14.2
+  [#3854](https://github.com/open-telemetry/opentelemetry-cpp/pull/3854)
+
+* [CONFIGURATION] File configuration - handle invalid YAML
+  [#3858](https://github.com/open-telemetry/opentelemetry-cpp/pull/3858)
+
+* Bump docker/build-push-action from 6.18.0 to 6.19.1
+  [#3860](https://github.com/open-telemetry/opentelemetry-cpp/pull/3860)
+
+* [BUILD] Avoid break caused by max() macro on windows
+  [#3863](https://github.com/open-telemetry/opentelemetry-cpp/pull/3863)
+
+* Bump docker/build-push-action from 6.19.1 to 6.19.2
+  [#3864](https://github.com/open-telemetry/opentelemetry-cpp/pull/3864)
+
+* Bump github/codeql-action from 4.32.2 to 4.32.3
+  [#3868](https://github.com/open-telemetry/opentelemetry-cpp/pull/3868)
+
+* Bump actions/stale from 10.1.1 to 10.2.0
+  [#3871](https://github.com/open-telemetry/opentelemetry-cpp/pull/3871)
+
+* [CI] Fix publish-to-bcr workflow
+  [#3869](https://github.com/open-telemetry/opentelemetry-cpp/pull/3869)
+
+* [CONFIGURATION] Provide bazel updates with dependabot
+  [#3870](https://github.com/open-telemetry/opentelemetry-cpp/pull/3870)
+
+* Bump prometheus-cpp from 1.3.0 to 1.3.0.bcr.2
+  [#3873](https://github.com/open-telemetry/opentelemetry-cpp/pull/3873)
+
+* Bump bazel_skylib from 1.7.1 to 1.9.0
+  [#3874](https://github.com/open-telemetry/opentelemetry-cpp/pull/3874)
+
+* Bump rules_cc from 0.2.9 to 0.2.17
+  [#3875](https://github.com/open-telemetry/opentelemetry-cpp/pull/3875)
+
+* Bump zlib from 1.3.1.bcr.5 to 1.3.2
+  [#3880](https://github.com/open-telemetry/opentelemetry-cpp/pull/3880)
+
+* Bump curl from 8.8.0 to 8.11.0.bcr.4
+  [#3879](https://github.com/open-telemetry/opentelemetry-cpp/pull/3879)
+
+* [CI] Add Doxygen validation workflow
+  [#3882](https://github.com/open-telemetry/opentelemetry-cpp/pull/3882)
+
+* [SEMANTIC CONVENTIONS] Upgrade to semantic conventions 1.40.0
+  [#3881](https://github.com/open-telemetry/opentelemetry-cpp/pull/3881)
+
+* Bump github/codeql-action from 4.32.3 to 4.32.4
+  [#3884](https://github.com/open-telemetry/opentelemetry-cpp/pull/3884)
+
+* [API] Environment Variables as Context Propagation Carriers
+  [#3834](https://github.com/open-telemetry/opentelemetry-cpp/pull/3834)
+
+* [SDK] Trace StartSpan - do not call GetCurrentSpan() unless needed
+  [#3888](https://github.com/open-telemetry/opentelemetry-cpp/pull/3888)
+
+* Bump step-security/harden-runner from 2.14.2 to 2.15.0
+  [#3889](https://github.com/open-telemetry/opentelemetry-cpp/pull/3889)
+
+* Bump google_benchmark from 1.8.4 to 1.9.5
+  [#3885](https://github.com/open-telemetry/opentelemetry-cpp/pull/3885)
+
+* Bump actions/download-artifact from 7.0.0 to 8.0.0
+  [#3892](https://github.com/open-telemetry/opentelemetry-cpp/pull/3892)
+
+* [BUILD] Revisit EventLogger deprecation
+  [#3855](https://github.com/open-telemetry/opentelemetry-cpp/pull/3855)
+
+* Bump platforms from 0.0.11 to 1.0.0
+  [#3893](https://github.com/open-telemetry/opentelemetry-cpp/pull/3893)
+
+* Bump benchmark-action/github-action-benchmark from 1.20.7 to 1.21.0
+  [#3896](https://github.com/open-telemetry/opentelemetry-cpp/pull/3896)
+
+* Bump github/codeql-action from 4.32.4 to 4.32.5
+  [#3897](https://github.com/open-telemetry/opentelemetry-cpp/pull/3897)
+
+* [TEST] Add multi-threaded metrics benchmarks: shared vs per-thread counter
+  [#3898](https://github.com/open-telemetry/opentelemetry-cpp/pull/3898)
+
+* [BUILD] Upgrade bazel dependencies
+  [#3891](https://github.com/open-telemetry/opentelemetry-cpp/pull/3891)
+
+* [CODE HEALTH] Fix clang-tidy warnings, part 2
+  [#3872](https://github.com/open-telemetry/opentelemetry-cpp/pull/3872)
+
+* [CONFIGURATION] File configuration - spec stability
+  [#3862](https://github.com/open-telemetry/opentelemetry-cpp/pull/3862)
+
+* [CI] replace cfssl with openssl for certificate generation
+  [#3902](https://github.com/open-telemetry/opentelemetry-cpp/pull/3902)
+
+* Bump abseil-cpp from 20240116.1 to 20260107.1
+  [#3877](https://github.com/open-telemetry/opentelemetry-cpp/pull/3877)
+
+* Bump googletest from 1.14.0.bcr.1 to 1.17.0.bcr.2
+  [#3876](https://github.com/open-telemetry/opentelemetry-cpp/pull/3876)
+
+* Bump curl from 8.11.0.bcr.4 to 8.12.0
+  [#3904](https://github.com/open-telemetry/opentelemetry-cpp/pull/3904)
+
+* [BUILD] Upgrade to rapidyaml 0.10.0
+  [#3906](https://github.com/open-telemetry/opentelemetry-cpp/pull/3906)
+
+* Bump github/codeql-action from 4.32.5 to 4.32.6
+  [#3910](https://github.com/open-telemetry/opentelemetry-cpp/pull/3910)
+
+* Bump nlohmann_json from 3.12.0 to 3.12.0.bcr.1
+  [#3912](https://github.com/open-telemetry/opentelemetry-cpp/pull/3912)
+
+* Bump docker/setup-qemu-action from 3.7.0 to 4.0.0
+  [#3903](https://github.com/open-telemetry/opentelemetry-cpp/pull/3903)
+
+* Bump docker/setup-buildx-action from 3.12.0 to 4.0.0
+  [#3907](https://github.com/open-telemetry/opentelemetry-cpp/pull/3907)
+
+* [EXAMPLES] Deprecated semantic conventions used
+  [#3905](https://github.com/open-telemetry/opentelemetry-cpp/pull/3905)
+
+* Bump docker/build-push-action from 6.19.2 to 7.0.0
+  [#3909](https://github.com/open-telemetry/opentelemetry-cpp/pull/3909)
+
+* [CODE HEALTH] Fix clang-tidy warnings: cppcoreguidelines-init-variables
+  [#3919](https://github.com/open-telemetry/opentelemetry-cpp/pull/3919)
+
+* Bump step-security/harden-runner from 2.15.0 to 2.15.1
+  [#3908](https://github.com/open-telemetry/opentelemetry-cpp/pull/3908)
+
+* [CODE HEALTH] Fix clang-tidy misc-use-internal-linkage warnings
+  [#3918](https://github.com/open-telemetry/opentelemetry-cpp/pull/3918)
+
+* [CODE HEALTH] Fix clang-tidy macro to enum warnings
+  [#3922](https://github.com/open-telemetry/opentelemetry-cpp/pull/3922)
+
+* [BUILD] Fix benchmark genrule capturing stderr into JSON output
+  [#3925](https://github.com/open-telemetry/opentelemetry-cpp/pull/3925)
+
+* [CODE HEALTH] Fix clang-tidy performance enum size warnings
+  [#3923](https://github.com/open-telemetry/opentelemetry-cpp/pull/3923)
+
+* Bump actions/download-artifact from 8.0.0 to 8.0.1
+  [#3928](https://github.com/open-telemetry/opentelemetry-cpp/pull/3928)
+
+* [CODE HEALTH] Fix clang-tidy warnings in nostd files
+  [#3924](https://github.com/open-telemetry/opentelemetry-cpp/pull/3924)
+
+* [EXPORTER] Allow custom HttpClient in OTLP HTTP
+  [#3930](https://github.com/open-telemetry/opentelemetry-cpp/pull/3930)
+
+* [CODE HEALTH] Fix clang-tidy performance-for-range-copy warnings
+  [#3932](https://github.com/open-telemetry/opentelemetry-cpp/pull/3932)
+
+* [CODE HEALTH] Fix clang-tidy performance-unnecessary-value-param warnings
+  [#3931](https://github.com/open-telemetry/opentelemetry-cpp/pull/3931)
+
+* [CODE HEALTH] Fix clang-tidy bugprone warnings
+  [#3933](https://github.com/open-telemetry/opentelemetry-cpp/pull/3933)
+
+* [CODE HEALTH] Fix clang-tidy special-member-functions warnings in trace API
+  [#3934](https://github.com/open-telemetry/opentelemetry-cpp/pull/3934)
+
+* Bump github/codeql-action from 4.32.6 to 4.33.0
+  [#3936](https://github.com/open-telemetry/opentelemetry-cpp/pull/3936)
+
+* Bump step-security/harden-runner from 2.15.1 to 2.16.0
+  [#3937](https://github.com/open-telemetry/opentelemetry-cpp/pull/3937)
+
+* [TEST] CMake component install test for `resource_detectors`
+  [#3940](https://github.com/open-telemetry/opentelemetry-cpp/pull/3940)
+
+* [CODE HEALTH] Fix clang-tidy performance warnings
+  [#3941](https://github.com/open-telemetry/opentelemetry-cpp/pull/3941)
+
+* [EXPORTERS] Remove prometheus timestamps
+  [#3895](https://github.com/open-telemetry/opentelemetry-cpp/pull/3895)
+
+* [SDK] Swap Tracer/Meter/LoggerConfig disabled for enabled
+  [#3942](https://github.com/open-telemetry/opentelemetry-cpp/pull/3942)
+
+* [CMAKE] Update third party dependencies for cmake builds
+  [#3943](https://github.com/open-telemetry/opentelemetry-cpp/pull/3943)
+
+* Bump codecov/codecov-action from 5.5.2 to 5.5.3
+  [#3945](https://github.com/open-telemetry/opentelemetry-cpp/pull/3945)
+
+* Bump actions/cache from 5.0.3 to 5.0.4
+  [#3946](https://github.com/open-telemetry/opentelemetry-cpp/pull/3946)
+
+* [CONFIGURATION] File configuration - Tracer/Meter/Logger config
+  [#3920](https://github.com/open-telemetry/opentelemetry-cpp/pull/3920)
+
+Important changes:
+
+* [SDK] Swap Tracer/Meter/LoggerConfig disabled for enabled
+  [#3942](https://github.com/open-telemetry/opentelemetry-cpp/pull/3942)
+
+  * In TracerConfig(bool), MeterConfig(bool), and LoggerConfig(bool),
+    the boolean parameter now represents `enabled` instead of `disabled`.
+  * User code calling these constructors explicitly must be adjusted
+    to pass `false` to disable.
+
+* [BUILD] Revisit EventLogger deprecation
+  [#3855](https://github.com/open-telemetry/opentelemetry-cpp/pull/3855)
+
+  * File `DEPRECATED.md` contains information about current deprecation
+    plans.
+  * Please adjust your application accordingly, to avoid disruption.
+
+* [CONFIGURATION] File configuration - spec stability
+  [#3862](https://github.com/open-telemetry/opentelemetry-cpp/pull/3862)
+
+  * The specification for declarative configuration is now stable.
+  * As a result, environment variable `OTEL_EXPERIMENTAL_CONFIG_FILE`
+    is now renamed to `OTEL_CONFIG_FILE`.
+
+## [1.25.0] 2026-02-07
 
 * [RELEASE] Bump main branch to 1.25.0-dev (#3759)
   [#3759](https://github.com/open-telemetry/opentelemetry-cpp/pull/3759)
@@ -232,7 +2220,7 @@ Breaking changes:
   * As a result, member `collect_thread_instrumentation` in class
     `PeriodicExportingMetricReaderRuntimeOptions` is removed.
 
-## [1.24 2025-11-20]
+## [1.24.0] 2025-11-20
 
 * [RELEASE] Bump main branch to 1.24-dev
   [#3662](https://github.com/open-telemetry/opentelemetry-cpp/pull/3662)
@@ -424,7 +2412,7 @@ New Features:
     file, instead of using environment variables.
   * See [opentelemetry-configuration](https://github.com/open-telemetry/opentelemetry-configuration)
 
-## [1.23 2025-09-25]
+## [1.23.0] 2025-09-25
 
 * [CodeHealth] Fix clang-tidy warnings part 6
   [#3507](https://github.com/open-telemetry/opentelemetry-cpp/pull/3507)
@@ -648,7 +2636,7 @@ Breaking changes:
     and `ViewFactory::Create` methods.
   * Please adjust SDK configuration code accordingly.
 
-## [1.22 2025-07-11]
+## [1.22.0] 2025-07-11
 
 * [DOC] Udpate link to membership document
   [#3452](https://github.com/open-telemetry/opentelemetry-cpp/pull/3452)
@@ -855,7 +2843,7 @@ Important changes:
     defines `semconv::url::kUrlDomain`,
     which is not marked as stable in semconv v1.27.0
 
-## [1.21 2025-05-28]
+## [1.21.0] 2025-05-28
 
 * [BUILD] Remove WITH_ABSEIL
   [#3318](https://github.com/open-telemetry/opentelemetry-cpp/pull/3318)
@@ -1066,7 +3054,7 @@ Important changes:
     that occurred in the past when mixing several versions of abseil
     in the build.
 
-## [1.20 2025-04-01]
+## [1.20.0] 2025-04-01
 
 * [BUILD] Update opentelemetry-proto version
   [#3254](https://github.com/open-telemetry/opentelemetry-cpp/pull/3254)
@@ -1210,7 +3198,7 @@ Important changes:
 
   * All the example code has been updated to reflect the new usage.
 
-## [1.19 2025-01-22]
+## [1.19.0] 2025-01-22
 
 * [PROMETHEUS_EXPORTER] Fix default for emitting otel_scope attributes
   [#3171](https://github.com/open-telemetry/opentelemetry-cpp/pull/3171)
@@ -1404,7 +3392,7 @@ New features:
     protected by a WITH_OTLP_RETRY_PREVIEW
     flag in CMake.
 
-## [1.18 2024-11-25]
+## [1.18.0] 2024-11-25
 
 * [EXPORTER] Fix crash in ElasticsearchLogRecordExporter
   [#3082](https://github.com/open-telemetry/opentelemetry-cpp/pull/3082)
@@ -1566,7 +3554,7 @@ Deprecations:
 
 * This release contains deprecations, see file DEPRECATED.md for details.
 
-## [1.17 2024-10-07]
+## [1.17.0] 2024-10-07
 
 * [CI] Add a clang-tidy build
   [#3001](https://github.com/open-telemetry/opentelemetry-cpp/pull/3001)
@@ -1699,7 +3687,7 @@ Breaking changes:
       longer perform static_cast do convert an API object to an SDK object.
       Please refer to examples for guidance on how to adjust.
 
-## [1.16.1 2024-07-17]
+## [1.16.1] 2024-07-17
 
 * [BUILD] Add bazel missing BUILD file
   [#2720](https://github.com/open-telemetry/opentelemetry-cpp/pull/2720)

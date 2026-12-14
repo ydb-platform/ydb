@@ -5,6 +5,7 @@
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 
 #include <util/generic/hash.h>
+#include <util/string/builder.h>
 
 #include <optional>
 #include <set>
@@ -30,48 +31,63 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
     }
 
     struct TStaticAttributes {
-        std::optional<ui64> Limit;
-        std::optional<ui64> Guarantee;
         std::optional<double> Weight;
 
-        inline auto GetLimit() const {
-            return Limit.value_or(Infinity());
+        std::optional<ui64> CpuLimit;
+        std::optional<ui64> CpuGuarantee;
+        std::optional<ui64> MemoryLimit;
+        std::optional<TDuration> ReadLimit; // per second
+
+        auto GetCpuLimit() const {
+            return CpuLimit.value_or(Infinity());
         }
 
-        inline auto GetGuarantee() const {
-            return Guarantee.value_or(0);
+        auto GetCpuGuarantee() const {
+            return CpuGuarantee.value_or(0);
         }
 
-        inline auto GetWeight() const {
+        auto GetMemoryLimit() const {
+            return MemoryLimit.value_or(Infinity());
+        }
+
+        auto GetWeight() const {
             return Weight.value_or(1);
         }
 
-        inline void Update(const TStaticAttributes& other) {
-            if (other.Limit) {
-                Limit = other.Limit;
-            }
-            if (other.Guarantee) {
-                Guarantee = other.Guarantee;
-            }
-            if (other.Weight) {
-                Weight = other.Weight;
-            }
+        auto GetReadLimit() const {
+            return ReadLimit.value_or(TDuration::Seconds(1));
+        }
+
+        TString ToString() const {
+            return TStringBuilder()
+                << "Weight: " << GetWeight()
+                << ", CpuLimit: " << GetCpuLimit()
+                << ", CpuGuarantee: " << GetCpuGuarantee()
+                << ", MemoryLimit: " << GetMemoryLimit()
+                << ", ReadLimit: " << GetReadLimit();
         }
     };
 
     enum class ETreeType : ui8 {
         DYNAMIC,
         SNAPSHOT,
+        STATIC,
     };
 
-    template <ETreeType>
-    struct TTreeElementBase : public TStaticAttributes {
+    template <ETreeType TreeType>
+    struct TTreeElementBase {
         using TPtr = std::shared_ptr<TTreeElementBase>;
 
-        explicit TTreeElementBase(const TId& id, const TStaticAttributes& attrs = {}) : Id(id) { Update(attrs); }
+        explicit TTreeElementBase(const TId& id) : Id(id) {}
         virtual ~TTreeElementBase() = default;
 
-        inline const TId& GetId() const {
+        // A shallow static copy would expose published children through a mutable builder.
+        TTreeElementBase(const TTreeElementBase&) requires (TreeType != ETreeType::STATIC) = default;
+        TTreeElementBase(const TTreeElementBase&) requires (TreeType == ETreeType::STATIC) = delete;
+        TTreeElementBase& operator=(const TTreeElementBase&) requires (TreeType != ETreeType::STATIC) = default;
+        TTreeElementBase& operator=(const TTreeElementBase&) requires (TreeType == ETreeType::STATIC) = delete;
+
+        const TId& GetId() const {
             return Id;
         }
 
@@ -87,16 +103,29 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
             // Do not reset child's parent since child may concurrently still refer to parents' attributes.
         }
 
-        inline size_t ChildrenSize() const {
+        size_t ChildrenSize() const {
             return Children.size();
         }
 
         template <class T, class Fn>
-        void ForEachChild(Fn&& fn) const {
+        void ForEachChild(Fn fn) const {
+            // Preserve the runtime/snapshot contract; published static trees are deeply const.
+            using TChild = std::conditional_t<TreeType == ETreeType::STATIC, const T, T>;
+            ForEachChildImpl<TChild>(fn);
+        }
+
+        template <class T, class Fn>
+        void ForEachChild(Fn fn) requires (TreeType == ETreeType::STATIC) {
+            ForEachChildImpl<T>(fn);
+        }
+
+    private:
+        template <class T, class Fn>
+        void ForEachChildImpl(Fn fn) const {
             size_t i = 0;
 
             for (const auto& child : Children) {
-                T* ptr;
+                T* ptr = nullptr;
                 if constexpr (std::is_virtual_base_of_v<TTreeElementBase, T>) {
                     ptr = dynamic_cast<T*>(child.get());
                     Y_ASSERT(ptr);
@@ -113,18 +142,19 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
             }
         }
 
+    public:
         // True for parentless and real root
-        virtual inline bool IsRoot() const {
+        virtual bool IsRoot() const {
             return !Parent;
         }
 
         // True for everything except queries
-        virtual inline bool IsPool() const {
+        virtual bool IsPool() const {
             return true;
         }
 
         // True for queries and leaf-pools
-        virtual inline bool IsLeaf() const {
+        virtual bool IsLeaf() const {
             return Children.empty();
         }
 
@@ -152,16 +182,16 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
         using TBase = TTreeElementBase<T>;
         using TPtr = std::shared_ptr<TQuery>;
 
-        explicit TQuery(const TQueryId& id, const TStaticAttributes& attrs = {}) : TBase(id, attrs) {}
+        explicit TQuery(const TQueryId& id) : TBase(id) {}
 
         void AddChild(const typename TBase::TPtr& element) = delete;
         void RemoveChild(const typename TBase::TPtr& element) = delete;
 
-        inline bool IsRoot() const final {
+        bool IsRoot() const final {
             return false;
         }
 
-        inline bool IsPool() const final {
+        bool IsPool() const final {
             return false;
         }
     };
@@ -169,19 +199,23 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
     struct TPoolCounters {
         NMonitoring::TDynamicCounters::TCounterPtr Limit;
         NMonitoring::TDynamicCounters::TCounterPtr Guarantee;
+        NMonitoring::TDynamicCounters::TCounterPtr EffectiveGuarantee;
         NMonitoring::TDynamicCounters::TCounterPtr Demand;
+        NMonitoring::TDynamicCounters::TCounterPtr ActualDemand;
         NMonitoring::TDynamicCounters::TCounterPtr Usage;
         NMonitoring::TDynamicCounters::TCounterPtr UsageResume;
+        NMonitoring::TDynamicCounters::TCounterPtr Read;
         NMonitoring::TDynamicCounters::TCounterPtr Throttle;
         NMonitoring::TDynamicCounters::TCounterPtr FairShare;
         NMonitoring::TDynamicCounters::TCounterPtr InFlight;
         NMonitoring::TDynamicCounters::TCounterPtr Waiting;
         NMonitoring::TDynamicCounters::TCounterPtr Queries;
-        NMonitoring::TDynamicCounters::TCounterPtr Satisfaction;
         NMonitoring::TDynamicCounters::TCounterPtr AdjustedSatisfaction;
-        NMonitoring::TDynamicCounters::TCounterPtr InFlightExtra;
-        NMonitoring::TDynamicCounters::TCounterPtr UsageExtra;
         NMonitoring::THistogramPtr                 Delay;
+        NMonitoring::TDynamicCounters::TCounterPtr MemoryLimit;
+        NMonitoring::TDynamicCounters::TCounterPtr MemoryUsage;
+        NMonitoring::TDynamicCounters::TCounterPtr MemoryDemand;
+        NMonitoring::TDynamicCounters::TCounterPtr MemoryFairShare;
     };
 
     template <ETreeType T>
@@ -189,7 +223,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
         using TBase = TTreeElementBase<T>;
         using TPtr = std::shared_ptr<TPool>;
 
-        explicit TPool(const TPoolId& id, const TStaticAttributes& attrs = {}) : TBase(id, attrs) {}
+        explicit TPool(const TPoolId& id) : TBase(id) {}
 
         void AddQuery(const TQuery<T>::TPtr& query) {
             Y_ENSURE(Pools.empty());
@@ -233,11 +267,11 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
             return it == Pools.end() ? nullptr : it->second;
         }
 
-        inline bool IsPool() const final {
+        bool IsPool() const final {
             return true;
         }
 
-        inline bool IsLeaf() const final {
+        bool IsLeaf() const final {
             return this->ChildrenSize() == 0 || !Queries.empty();
         }
 

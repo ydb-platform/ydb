@@ -2,10 +2,10 @@
 
 #include <util/generic/strbuf.h>
 #include <util/generic/vector.h>
+#include <util/generic/yexception.h>
 #include <util/system/unaligned_mem.h>
 
-namespace NYql {
-namespace NUdf {
+namespace NYql::NUdf {
 
 class TInputBuffer {
 public:
@@ -47,7 +47,6 @@ private:
         Y_ENSURE(Pos_ + delta <= Buf_.size(), "Unexpected end of buffer");
     }
 
-private:
     size_t Pos_ = 0;
     TStringBuf Buf_;
 };
@@ -105,10 +104,8 @@ private:
         }
     }
 
-private:
     size_t Pos_ = 0;
     TVector<char> Vec_;
 };
 
-} // namespace NUdf
-} // namespace NYql
+} // namespace NYql::NUdf

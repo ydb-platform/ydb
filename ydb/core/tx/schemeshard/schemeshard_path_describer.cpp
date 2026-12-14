@@ -11,6 +11,8 @@
 
 #include <util/stream/format.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::SCHEMESHARD_DESCRIBE
+
 namespace {
 
 void FillPartitionConfig(const NKikimrSchemeOp::TPartitionConfig& in, NKikimrSchemeOp::TPartitionConfig& out) {
@@ -24,59 +26,17 @@ void FillPartitionConfig(const NKikimrSchemeOp::TPartitionConfig& in, NKikimrSch
 namespace NKikimr {
 namespace NSchemeShard {
 
-static void FillTableStats(NKikimrTableStats::TTableStats* stats, const TPartitionStats& tableStats) {
-    stats->SetRowCount(tableStats.RowCount);
-    stats->SetDataSize(tableStats.DataSize);
-    stats->SetIndexSize(tableStats.IndexSize);
-    stats->SetByKeyFilterSize(tableStats.ByKeyFilterSize);
-    stats->SetLastAccessTime(tableStats.LastAccessTime.MilliSeconds());
-    stats->SetLastUpdateTime(tableStats.LastUpdateTime.MilliSeconds());
-    stats->SetImmediateTxCompleted(tableStats.ImmediateTxCompleted);
-    stats->SetPlannedTxCompleted(tableStats.PlannedTxCompleted);
-    stats->SetTxRejectedByOverload(tableStats.TxRejectedByOverload);
-    stats->SetTxRejectedBySpace(tableStats.TxRejectedBySpace);
-    stats->SetTxCompleteLagMsec(tableStats.TxCompleteLag.MilliSeconds());
-    stats->SetInFlightTxCount(tableStats.InFlightTxCount);
-
-    stats->SetRowUpdates(tableStats.RowUpdates);
-    stats->SetRowDeletes(tableStats.RowDeletes);
-    stats->SetRowReads(tableStats.RowReads);
-    stats->SetRangeReads(tableStats.RangeReads);
-    stats->SetRangeReadRows(tableStats.RangeReadRows);
-
-    stats->SetLocksAcquired(tableStats.LocksAcquired);
-    stats->SetLocksWholeShard(tableStats.LocksWholeShard);
-    stats->SetLocksBroken(tableStats.LocksBroken);
-
-    stats->SetPartCount(tableStats.PartCount);
-    stats->SetHasSchemaChanges(tableStats.HasSchemaChanges);
-
-    auto* storagePoolsStats = stats->MutableStoragePools()->MutablePoolsUsage();
-    for (const auto& [poolKind, stats] : tableStats.StoragePoolsStats) {
-        auto* storagePoolStats = storagePoolsStats->Add();
-        storagePoolStats->SetPoolKind(poolKind);
-        storagePoolStats->SetDataSize(stats.DataSize);
-        storagePoolStats->SetIndexSize(stats.IndexSize);
-    }
-}
-
-static void FillTableMetrics(NKikimrTabletBase::TMetrics* metrics, const TPartitionStats& tableStats) {
-    metrics->SetCPU(tableStats.GetCurrentRawCpuUsage());
-    metrics->SetMemory(tableStats.Memory);
-    metrics->SetNetwork(tableStats.Network);
-    metrics->SetStorage(tableStats.Storage);
-    metrics->SetReadThroughput(tableStats.ReadThroughput);
-    metrics->SetWriteThroughput(tableStats.WriteThroughput);
-    metrics->SetReadIops(tableStats.ReadIops);
-    metrics->SetWriteIops(tableStats.WriteIops);
-}
+// Entries per describe cache chunk: ~1000 entries keep the per-string overhead
+// negligible (~26 KB payload blocks) while a dirty chunk rebuild stays ~0.3 ms
+// (partitions) / ~1.7 ms (stats-shaped sections at K=1000)
+ui32 DescribeChunkEntries = 1000;
 
 static void FillAggregatedStats(NKikimrSchemeOp::TPathDescription& pathDescription, const TAggregatedStats& stats) {
     FillTableStats(pathDescription.MutableTableStats(), stats.Aggregated);
     FillTableMetrics(pathDescription.MutableTabletMetrics(), stats.Aggregated);
 }
 
-static void FillTableStats(NKikimrSchemeOp::TPathDescription& pathDescription, const TPartitionStats& stats) {
+static void FillTableStatsAndMetrics(NKikimrSchemeOp::TPathDescription& pathDescription, const TPartitionStats& stats) {
     FillTableStats(pathDescription.MutableTableStats(), stats);
     FillTableMetrics(pathDescription.MutableTabletMetrics(), stats);
 }
@@ -104,6 +64,7 @@ static void FillColumns(
         }
         colDescr->SetId(cinfo.Id);
         colDescr->SetNotNull(cinfo.NotNull);
+        colDescr->SetSetNotNullInProgress(cinfo.SetNotNullInProgress);
 
         if (cinfo.Family != 0) {
             colDescr->SetFamily(cinfo.Family);
@@ -133,6 +94,10 @@ static void FillColumns(
                 break;
             case ETableColumnDefaultKind::FromLiteral:
                 Y_ABORT_UNLESS(colDescr->MutableDefaultFromLiteral()->ParseFromString(
+                    cinfo.DefaultValue));
+                break;
+            case ETableColumnDefaultKind::FromExpression:
+                Y_ABORT_UNLESS(colDescr->MutableDefaultFromExpression()->ParseFromString(
                     cinfo.DefaultValue));
                 break;
         }
@@ -197,6 +162,38 @@ TPathElement::EPathSubType TPathDescriber::CalcPathSubType(const TPath& path) {
         return TPathElement::EPathSubType::EPathSubTypeEmpty;
     }
 
+    // Local indexes have no impl tables, so resolve their subtype early.
+    // Global indexes fall through to the logic below that inspects impl table children.
+    if (path.Base()->IsTableIndex()) {
+        const auto& pathId = path.Base()->PathId;
+        if (auto it = Self->Indexes.find(pathId); it != Self->Indexes.end()) {
+            auto indexInfo = it->second;
+            switch (indexInfo->Type) {
+                case NKikimrSchemeOp::EIndexTypeLocalBloomFilter:
+                    return TPathElement::EPathSubType::EPathSubTypeLocalBloomFilterIndex;
+                case NKikimrSchemeOp::EIndexTypeLocalBloomNgramFilter:
+                    return TPathElement::EPathSubType::EPathSubTypeLocalBloomNgramFilterIndex;
+                case NKikimrSchemeOp::EIndexTypeLocalMinMax:
+                    return TPathElement::EPathSubType::EPathSubTypeLocalMinMaxIndex;
+                case NKikimrSchemeOp::EIndexTypeLocalCountMinSketch:
+                    return TPathElement::EPathSubType::EPathSubTypeLocalCountMinSketchIndex;
+                case NKikimrSchemeOp::EIndexTypeInvalid:
+                case NKikimrSchemeOp::EIndexTypeGlobal:
+                case NKikimrSchemeOp::EIndexTypeGlobalAsync:
+                case NKikimrSchemeOp::EIndexTypeGlobalUnique:
+                case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
+                case NKikimrSchemeOp::EIndexTypeGlobalHnsw:
+                case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
+                case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
+                case NKikimrSchemeOp::EIndexTypeGlobalJson:
+                case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
+                case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance:
+                case NKikimrSchemeOp::EIndexTypeGlobalJsonCompact:
+                    break;
+            }
+        }
+    }
+
     if (path.IsCommonSensePath()) {
         return TPathElement::EPathSubType::EPathSubTypeEmpty;
     }
@@ -216,10 +213,16 @@ TPathElement::EPathSubType TPathDescriber::CalcPathSubType(const TPath& path) {
             case NKikimrSchemeOp::EIndexTypeGlobalUnique:
                 return TPathElement::EPathSubType::EPathSubTypeSyncIndexImplTable;
             case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
+            case NKikimrSchemeOp::EIndexTypeGlobalHnsw:
                 return TPathElement::EPathSubType::EPathSubTypeVectorKmeansTreeIndexImplTable;
             case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
             case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
+            case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
+            case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance:
                 return TPathElement::EPathSubType::EPathSubTypeFulltextIndexImplTable;
+            case NKikimrSchemeOp::EIndexTypeGlobalJson:
+            case NKikimrSchemeOp::EIndexTypeGlobalJsonCompact:
+                return TPathElement::EPathSubType::EPathSubTypeJsonIndexImplTable;
             default:
                 Y_DEBUG_ABORT_S(NTableIndex::InvalidIndexType(indexInfo->Type));
                 return TPathElement::EPathSubType::EPathSubTypeEmpty;
@@ -278,6 +281,19 @@ void TPathDescriber::DescribeChildren(const TPath& path) {
             if (childEl->Dropped() || childEl->IsMigrated()) {
                 continue;
             }
+            if (pathEl->IsColumnTable() && childEl->IsSystemDirectory()) {
+                // .sys directory is not included in the children listing
+                continue;
+            }
+            // Filter out local index children when EnableLocalIndexAsSchemeObject is disabled
+            if (pathEl->IsColumnTable() && childEl->IsTableIndex()) {
+                const auto* indexInfo = Self->Indexes.FindPtr(childId);
+                if (indexInfo && *indexInfo &&
+                    TTableIndexInfo::IsLocalIndex((*indexInfo)->Type) &&
+                    !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject()) {
+                    continue;
+                }
+            }
             auto entry = pathDescription->AddChildren();
 
             if (pathEl->IsTableIndex()) {
@@ -307,23 +323,158 @@ void TPathDescriber::DescribeDir(const TPath& path) {
    DescribeChildren(path);
 }
 
+static void FillBoundaryKeyPrefix(
+    const TTableInfo& tableInfo,
+    const TTableShardInfo& p,
+    NKikimrMiniKQL::TValue* boundary
+) {
+    // Zero copy: cells point into p.EndOfRange
+    TVector<TCell> cells;
+    Y_ABORT_UNLESS(TSerializedCellVec::TryParseCells(p.EndOfRange, cells));
+    TString errStr;
+    for (ui32 ki = 0; ki < cells.size(); ++ki) {
+        auto type = tableInfo.Columns.at(tableInfo.KeyColumnIds[ki]).PType;
+        bool ok = NMiniKQL::CellToValue(type, cells[ki], *boundary->AddTuple(), errStr);
+        Y_ABORT_UNLESS(ok, "Failed to build key tuple at position %" PRIu32 " error: %s", ki, errStr.data());
+    }
+}
+
 void FillTableBoundaries(
     google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TSplitBoundary>* result,
     const TTableInfo& tableInfo
 ) {
-    TString errStr;
     // Number of split boundaries equals to number of partitions - 1
     result->Reserve(tableInfo.GetPartitions().size() - 1);
     for (ui32 pi = 0; pi < tableInfo.GetPartitions().size() - 1; ++pi) {
-        const auto& p = tableInfo.GetPartitions()[pi];
-        TSerializedCellVec endKey(p.EndOfRange);
-        auto boundary = result->Add()->MutableKeyPrefix();
-        for (ui32 ki = 0;  ki < endKey.GetCells().size(); ++ki){
-            const auto& c = endKey.GetCells()[ki];
-            auto type = tableInfo.Columns.at(tableInfo.KeyColumnIds[ki]).PType;
-            bool ok = NMiniKQL::CellToValue(type, c, *boundary->AddTuple(), errStr);
-            Y_ABORT_UNLESS(ok, "Failed to build key tuple at position %" PRIu32 " error: %s", ki, errStr.data());
+        FillBoundaryKeyPrefix(tableInfo, *tableInfo.GetPartitions()[pi], result->Add()->MutableKeyPrefix());
+    }
+}
+
+// Tiling for a fresh (or recomposed) chunk vector: all dirty. Balanced:
+// every piece is ceil(left / remaining pieces), so no piece is a tiny
+// remainder tail (e.g. 2001 entries -> [667, 667, 667], not [1000, 1000, 1])
+static void TileChunks(TVector<TDescribeChunk>& chunks, ui64 entryCount) {
+    chunks.clear();
+    ui64 pieces = (entryCount + DescribeChunkEntries - 1) / DescribeChunkEntries;
+    for (ui64 left = entryCount; left;) {
+        TDescribeChunk chunk;
+        chunk.Count = ui32((left + pieces - 1) / pieces);
+        chunks.push_back(std::move(chunk));
+        left -= chunks.back().Count;
+        --pieces;
+    }
+}
+
+// Replace a dirty chunk that grew past DescribeChunkEntries (split/merge
+// events at the same positions add one entry per event) with fresh dirty
+// pieces,
+// balanced the same way TileChunks is: there are no bytes to preserve (the
+// chunk is dirty), so the rebuild loop then rebuilds each piece normally -
+// no wire walking needed. Chunk sizes converge back to <= K.
+static void DecomposeChunk(TVector<TDescribeChunk>& chunks, size_t idx) {
+    TVector<TDescribeChunk> pieces;
+    const ui32 total = chunks[idx].Count;
+    ui64 pieceCount = (ui64(total) + DescribeChunkEntries - 1) / DescribeChunkEntries;
+    ui64 left = total;
+    for (ui64 piecesLeft = pieceCount; left;) {
+        TDescribeChunk piece;
+        piece.Count = ui32((left + piecesLeft - 1) / piecesLeft);
+        pieces.push_back(std::move(piece));
+        left -= piece.Count;
+        --piecesLeft;
+    }
+    chunks.erase(chunks.begin() + idx);
+    chunks.insert(chunks.begin() + idx, pieces.begin(), pieces.end());
+}
+
+// The chunk Counts must sum to the section's entry count; any other sum
+// means the chunk vector is stale and gets rebuilt from scratch
+static ui64 ChunkCountSum(const TVector<TDescribeChunk>& chunks) {
+    ui64 total = 0;
+    for (const auto& chunk : chunks) {
+        total += chunk.Count;
+    }
+    return total;
+}
+
+// The per-section pass of the describe: ensure the chunks tile entryCount
+// (stale tiling -> fresh balanced dirty tiling), rebuild every dirty chunk
+// (decomposing oversized ones first - the first piece is rebuilt in the same
+// pass), return the section's total byte size
+template <typename TRebuildChunk>
+static ui64 RebuildChunks(
+    TVector<TDescribeChunk>& chunks,
+    ui64 entryCount,
+    TRebuildChunk rebuildChunk
+) {
+    if (ChunkCountSum(chunks) != entryCount) {
+        TileChunks(chunks, entryCount);
+    }
+    ui64 size = 0;
+    ui64 firstPos = 0;
+    for (size_t ci = 0; ci < chunks.size(); ++ci) {
+        if (chunks[ci].Bytes.empty() && chunks[ci].Count > DescribeChunkEntries) {
+            DecomposeChunk(chunks, ci);
         }
+        auto& chunk = chunks[ci];
+        if (chunk.Bytes.empty()) {
+            rebuildChunk(chunk, firstPos);
+        }
+        size += chunk.Bytes.size();
+        firstPos += chunk.Count;
+    }
+    return size;
+}
+
+static void RebuildBoundaryChunk(
+    const TTableInfo& tableInfo,
+    NKikimrSchemeOp::TTableDescription& wrap,
+    TDescribeChunk& chunk,
+    ui64 firstPos
+) {
+    // Re-serialize the chunk's SplitBoundary entries: boundary i is the end
+    // of range key of partition i (one-element wrapper serializations
+    // appended one after another)
+    wrap.Clear();
+    chunk.Bytes.clear();
+    chunk.Bytes.reserve(chunk.Count * 24);
+    const auto* partitions = tableInfo.GetPartitions().data();
+    for (ui32 i = 0; i < chunk.Count; ++i) {
+        FillBoundaryKeyPrefix(tableInfo, *partitions[firstPos + i], wrap.AddSplitBoundary()->MutableKeyPrefix());
+        Y_PROTOBUF_SUPPRESS_NODISCARD wrap.AppendToString(&chunk.Bytes);
+        wrap.Clear();
+    }
+}
+
+static void FillTablePartition(
+    const TTableShardInfo& p,
+    const THashMap<TShardIdx, TShardInfo>& shardInfos,
+    bool includeKeys,
+    bool allowMissingTabletId,
+    NKikimrSchemeOp::TTablePartition* part
+) {
+    const TShardInfo& shardInfo = shardInfos.at(p.ShardIdx);
+    if (allowMissingTabletId) {
+        // In-flux table (create/copy in flight): shards may not have tablet ids
+        // yet - the old code served the InvalidTabletId sentinel here, and the
+        // describe self-clears its caches, so nothing pins the placeholder
+    } else {
+        // The validity tokens cannot see tablet-id assignment; a cached element
+        // would pin InvalidTabletId forever (ids are assigned in schemeshard__operation_common.cpp)
+        Y_ABORT_UNLESS(
+            shardInfo.TabletID != InvalidTabletId,
+            "Describing a finished table whose datashard has no tablet id"
+        );
+    }
+    const ui64 tabletId = ui64(shardInfo.TabletID);
+
+    part->SetDatashardId(tabletId);
+    if (includeKeys) {
+        // Currently we only support uniform partitioning where each range is [start, end)
+        // +inf as the end of the last range is represented by empty TCell vector
+        part->SetIsPoint(false);
+        part->SetIsInclusive(false);
+        part->SetEndOfRangeKeyPrefix(p.EndOfRange);
     }
 }
 
@@ -331,42 +482,298 @@ void FillTablePartitions(
     google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TTablePartition>* result,
     const TTableInfo& tableInfo,
     const THashMap<TShardIdx, TShardInfo>& shardInfos,
-    bool includeKeys
+    bool includeKeys,
+    bool allowMissingTabletId
 ) {
     result->Reserve(tableInfo.GetPartitions().size());
-    for (auto& p : tableInfo.GetPartitions()) {
-        const auto& tabletId = ui64(shardInfos.at(p.ShardIdx).TabletID);
-        const auto& key = p.EndOfRange;
-
-        auto part = result->Add();
-        part->SetDatashardId(tabletId);
-        if (includeKeys) {
-            // Currently we only support uniform partitioning where each range is [start, end)
-            // +inf as the end of the last range is represented by empty TCell vector
-            part->SetIsPoint(false);
-            part->SetIsInclusive(false);
-            part->SetEndOfRangeKeyPrefix(key);
-        }
+    for (const auto* p : tableInfo.GetPartitions()) {
+        FillTablePartition(*p, shardInfos, includeKeys, allowMissingTabletId, result->Add());
     }
 }
 
-const TString& GetSerializedTablePartitions(
+static void RebuildPartitionChunk(
+    const TTableInfo& tableInfo,
+    const THashMap<TShardIdx, TShardInfo>& shardInfos,
+    bool includeKeys,
+    bool allowMissingTabletId,
+    NKikimrSchemeOp::TPathDescription& wrap,
+    TDescribeChunk& chunk,
+    ui64 firstPos
+) {
+    // Re-serialize the chunk's TablePartitions entries (one-element wrapper
+    // serializations appended one after another)
+    wrap.Clear();
+    chunk.Bytes.clear();
+    chunk.Bytes.reserve(chunk.Count * 40);
+    const auto* partitions = tableInfo.GetPartitions().data();
+    for (ui32 i = 0; i < chunk.Count; ++i) {
+        FillTablePartition(
+            *partitions[firstPos + i], shardInfos, includeKeys, allowMissingTabletId, wrap.AddTablePartitions()
+        );
+        Y_PROTOBUF_SUPPRESS_NODISCARD wrap.AppendToString(&chunk.Bytes);
+        wrap.Clear();
+    }
+}
+
+// Why hand-assembly at all: a describe would otherwise re-fill and
+// re-serialize the whole protobuf response every time, and caching the
+// serialized response as a whole does not help: split/merge of a single
+// shard re-keys the partitioning and invalidates the entire blob — on every
+// step of a split campaign, exactly when clients are polling describes.
+// So the response is cached per element, grouped into chunks of ~1000
+// entries (DescribeChunkEntries): the describe reuses every untouched
+// shard and rebuilds only the dirty chunks. Each entry holds one ready
+// wire entry — [tag + length + payload], the exact bytes protobuf writes
+// for one repeated-field element. The builders above get these bytes from
+// protobuf itself: they serialize a wrapper message containing exactly one
+// element, and the wrapper's repeated field is literally the element's
+// wire entry.
+//
+// The describe concatenates the cached entries of all requested sections
+// into a single PathDescription part of the response, in field-number order
+// as a regular serialization would. The result is byte-identical to
+// serializing a complete message after one conventional fill — pinned
+// byte-for-byte by the wire UT (ut_base/ut_table_describe_parts.cpp).
+//
+// The only bytes written without protobuf's help are the section headers
+// (tag + total-length varints of PathDescription and of Table). Protobuf
+// cannot write them for us: its length prefix is always derived from a
+// message object it owns, and the one API that accepts raw bytes,
+// UnknownFieldSet::AddLengthDelimited, takes the payload by value — one
+// copy into the set, another copy out at serialization. For a
+// multi-megabyte PathDescription section that doubles the full-payload
+// copying and measured 3.5x slower than appending two short varints by
+// hand.
+
+// Wrapper field numbers resolved from the schema: a renumber fails loudly
+// on first use instead of corrupting the wire. The assembly emits sections in
+// ascending field order, so the numbers must stay strictly increasing for
+// byte-exactness with a single fill.
+struct TDescribeWireNumbers {
+    int ResultPathDescription; // TEvDescribeSchemeResult::PathDescription
+    int PdTable;               // TPathDescription::Table
+    int PdTablePartitions;     // TPathDescription::TablePartitions
+    int PdStats;               // TPathDescription::TablePartitionStats
+    int PdMetrics;             // TPathDescription::TablePartitionMetrics
+};
+
+const TDescribeWireNumbers& DescribeWireNumbers() {
+    static const TDescribeWireNumbers numbers = [] {
+        const auto* resultPd = NKikimrScheme::TEvDescribeSchemeResult::descriptor()
+            ->FindFieldByName("PathDescription");
+        const auto* pdTable = NKikimrSchemeOp::TPathDescription::descriptor()
+            ->FindFieldByName("Table");
+        const auto* pdPartitions = NKikimrSchemeOp::TPathDescription::descriptor()
+            ->FindFieldByName("TablePartitions");
+        const auto* pdStats = NKikimrSchemeOp::TPathDescription::descriptor()
+            ->FindFieldByName("TablePartitionStats");
+        const auto* pdMetrics = NKikimrSchemeOp::TPathDescription::descriptor()
+            ->FindFieldByName("TablePartitionMetrics");
+        Y_ABORT_UNLESS(resultPd, "TEvDescribeSchemeResult.PathDescription is missing in the schema");
+        Y_ABORT_UNLESS(pdTable, "TPathDescription.Table is missing in the schema");
+        Y_ABORT_UNLESS(pdPartitions, "TPathDescription.TablePartitions is missing in the schema");
+        Y_ABORT_UNLESS(pdStats, "TPathDescription.TablePartitionStats is missing in the schema");
+        Y_ABORT_UNLESS(pdMetrics, "TPathDescription.TablePartitionMetrics is missing in the schema");
+        TDescribeWireNumbers numbers{
+            resultPd->number(), pdTable->number(), pdPartitions->number(),
+            pdStats->number(), pdMetrics->number()};
+        Y_ABORT_UNLESS(
+            numbers.PdTable < numbers.PdTablePartitions
+            && numbers.PdTablePartitions < numbers.PdStats
+            && numbers.PdStats < numbers.PdMetrics,
+            "TPathDescription section numbers are no longer ascending;"
+            " the assembly order in BuildTableDescribe must be updated");
+        // Protobuf serializes known fields in declaration order, so the numeric
+        // ascending order above is only sufficient if the declaration order
+        // matches - assert that too
+        auto declIndex = [pd = NKikimrSchemeOp::TPathDescription::descriptor()](const void* field) {
+            for (int i = 0; i < pd->field_count(); ++i) {
+                if (pd->field(i) == field) {
+                    return i;
+                }
+            }
+            return -1;
+        };
+        Y_ABORT_UNLESS(
+            declIndex(pdTable) < declIndex(pdPartitions)
+            && declIndex(pdPartitions) < declIndex(pdStats)
+            && declIndex(pdStats) < declIndex(pdMetrics),
+            "TPathDescription sections are no longer declared in ascending"
+            " field-number order; the assembly order in BuildTableDescribe"
+            " must be updated");
+        return numbers;
+    }();
+    return numbers;
+}
+
+static size_t VarintLen(ui64 value) {
+    size_t len = 1;
+    while (value >= 0x80) {
+        ++len;
+        value >>= 7;
+    }
+    return len;
+}
+
+// Length-delimited section header: tag + size varints, byte-identical to a
+// known-field serialization.
+static void AppendSectionHeader(TString& out, int fieldNumber, size_t length) {
+    char header[20];
+    size_t i = 0;
+    ui64 v = (ui64(ui32(fieldNumber)) << 3) | 2;
+    while (v >= 0x80) {
+        header[i++] = char(0x80 | (v & 0x7F));
+        v >>= 7;
+    }
+    header[i++] = char(v);
+    v = length;
+    while (v >= 0x80) {
+        header[i++] = char(0x80 | (v & 0x7F));
+        v >>= 7;
+    }
+    header[i++] = char(v);
+    out.append(header, i);
+}
+
+static size_t SectionHeaderLen(int fieldNumber, size_t length) {
+    return VarintLen((ui64(ui32(fieldNumber)) << 3) | 2) + VarintLen(length);
+}
+
+size_t BuildTableDescribe(
+    TEvSchemeShard::TEvDescribeSchemeResultBuilder& result,
     TTableInfo& tableInfo,
     const THashMap<TShardIdx, TShardInfo>& shardInfos,
-    bool returnRangeKey
+    const TTableDescribeOptions& opts
 ) {
-    TString& cache = (returnRangeKey
-        ? tableInfo.PreserializedTablePartitions
-        : tableInfo.PreserializedTablePartitionsNoKeys
-    );
+    const size_t partitionsCount = tableInfo.GetPartitions().size();
+    size_t zeroFilledStatsElements = 0;
 
-    if (cache.empty()) {
-        NKikimrScheme::TEvDescribeSchemeResult result;
-        FillTablePartitions(result.MutablePathDescription()->MutableTablePartitions(), tableInfo, shardInfos, returnRangeKey);
-        Y_PROTOBUF_SUPPRESS_NODISCARD result.SerializeToString(&cache);
+    // Pass 1: build missing entries lazily, sum section sizes; a wrong cache
+    // size means stale — drop and rebuild.
+    size_t tableBlockSize = 0; // framed SplitBoundary entries
+    size_t partitionsSize = 0; // framed TablePartitions entries
+    size_t statsSize = 0;       // framed TablePartitionStats entries
+    size_t metricsSize = 0;     // framed TablePartitionMetrics entries
+
+    if (opts.ReturnBoundaries && partitionsCount >= 2) {
+        // split keys without shard tablet-ids, one entry per position
+        NKikimrSchemeOp::TTableDescription boundaryWrap;
+        tableBlockSize = RebuildChunks(
+            tableInfo.PreserializedTableSplitBoundariesChunks,
+            partitionsCount - 1,
+            [&](TDescribeChunk& chunk, ui64 firstPos) {
+                RebuildBoundaryChunk(tableInfo, boundaryWrap, chunk, firstPos);
+            }
+        );
     }
 
-    return cache;
+    if (opts.ReturnPartitioning && partitionsCount) {
+        // shard tablet-ids with/without range keys
+        auto& chunks = opts.ReturnRangeKey
+            ? tableInfo.PreserializedTablePartitionsChunks
+            : tableInfo.PreserializedTablePartitionsNoKeysChunks;
+        NKikimrSchemeOp::TPathDescription partitionWrap;
+        partitionsSize = RebuildChunks(
+            chunks,
+            partitionsCount,
+            [&](TDescribeChunk& chunk, ui64 firstPos) {
+                RebuildPartitionChunk(
+                    tableInfo, shardInfos, opts.ReturnRangeKey,
+                    !opts.CreateFinished, partitionWrap, chunk, firstPos
+                );
+            }
+        );
+    }
+
+    if (opts.ReturnPartitionStats && partitionsCount) {
+        auto& elems = tableInfo.PreserializedTablePartitionStatsElems;
+        if (elems.size() != partitionsCount) {
+            elems.clear();
+            elems.resize(partitionsCount);
+        }
+        // Clear() retains one cleared element, so bulk rebuilds do not allocate per element
+        NKikimrSchemeOp::TPathDescription wrap;
+        for (size_t i = 0; i < partitionsCount; ++i) {
+            TShardStatsElems& e = elems[i];
+            if (e.Stats.empty() || e.Metrics.empty()) {
+                // No stats entry - should not happen: every partitioning
+                // change seeds entries. Either half missing rebuilds both,
+                // so a slot can never stay half-built.
+                const auto* stats = tableInfo.GetStats().PartitionStats.FindPtr(tableInfo.GetPartitions()[i]->ShardIdx);
+                if (!stats) {
+                    ++zeroFilledStatsElements;
+                }
+                // lvalue fallback: a ternary with a prvalue arm would copy *stats
+                static const TPartitionStats emptyStats;
+                const TPartitionStats& s = stats ? *stats : emptyStats;
+                e.Stats.clear();
+                e.Metrics.clear();
+                TString statsEntry, metricsEntry;
+                FillTableStats(wrap.AddTablePartitionStats(), s);
+                Y_PROTOBUF_SUPPRESS_NODISCARD wrap.SerializeToString(&statsEntry);
+                wrap.Clear();
+                FillTableMetrics(wrap.AddTablePartitionMetrics(), s);
+                Y_PROTOBUF_SUPPRESS_NODISCARD wrap.SerializeToString(&metricsEntry);
+                wrap.Clear();
+                e.Stats = std::move(statsEntry);
+                e.Metrics = std::move(metricsEntry);
+            }
+            statsSize += e.Stats.size();
+            metricsSize += e.Metrics.size();
+        }
+    }
+
+    // Pass 2: single exact-size buffer; sections in field-number order
+    // (ascending order asserted by DescribeWireNumbers), byte-exact with one fill.
+    const bool hasTableBlock = tableBlockSize > 0;
+    const size_t contentSize = tableBlockSize + partitionsSize + statsSize + metricsSize;
+    if (contentSize) {
+        const auto& numbers = DescribeWireNumbers();
+        const size_t tableHeaderLen = hasTableBlock ? SectionHeaderLen(numbers.PdTable, tableBlockSize) : 0;
+        const size_t pdContentSize = tableHeaderLen + contentSize;
+        result.PreSerializedData.reserve(
+            result.PreSerializedData.size()
+            + SectionHeaderLen(numbers.ResultPathDescription, pdContentSize)
+            + pdContentSize
+        );
+        AppendSectionHeader(result.PreSerializedData, numbers.ResultPathDescription, pdContentSize);
+        if (hasTableBlock) {
+            AppendSectionHeader(result.PreSerializedData, numbers.PdTable, tableBlockSize);
+            // chunks are bulk-append units: one memcpy per ~1000 entries
+            for (const auto& chunk : tableInfo.PreserializedTableSplitBoundariesChunks) {
+                result.PreSerializedData += chunk.Bytes;
+            }
+        }
+        if (partitionsSize) {
+            auto& chunks = opts.ReturnRangeKey
+                ? tableInfo.PreserializedTablePartitionsChunks
+                : tableInfo.PreserializedTablePartitionsNoKeysChunks;
+            for (const auto& chunk : chunks) {
+                result.PreSerializedData += chunk.Bytes;
+            }
+        }
+        if (statsSize || metricsSize) {
+            auto& elems = tableInfo.PreserializedTablePartitionStatsElems;
+            for (size_t i = 0; i < partitionsCount; ++i) {
+                result.PreSerializedData += elems[i].Stats;
+            }
+            for (size_t i = 0; i < partitionsCount; ++i) {
+                result.PreSerializedData += elems[i].Metrics;
+            }
+        }
+    }
+
+    FillAggregatedStats(*result.Record.MutablePathDescription(), tableInfo.GetStats());
+
+    // KIKIMR-4337: table info is in flux until table is finally created
+    if (!opts.CreateFinished) {
+        tableInfo.PreserializedTablePartitionsChunks.clear();
+        tableInfo.PreserializedTablePartitionsNoKeysChunks.clear();
+        tableInfo.PreserializedTableSplitBoundariesChunks.clear();
+        tableInfo.PreserializedTablePartitionStatsElems.clear();
+    }
+
+    return zeroFilledStatsElements;
 }
 
 void TPathDescriber::DescribeTable(const TActorContext& ctx, TPathId pathId, TPathElement::TPtr pathEl) {
@@ -395,43 +802,19 @@ void TPathDescriber::DescribeTable(const TActorContext& ctx, TPathId pathId, TPa
 
     Self->DescribeTable(tableInfo, typeRegistry, returnConfig, entry);
     entry->SetName(pathEl->Name);
+    entry->SetPartitionCount(tableInfo.GetPartitions().size());
 
-    if (returnBoundaries) {
-        // split boundaries (split keys without shard's tablet-ids)
-        if (tableInfo.PreserializedTableSplitBoundaries.empty()) {
-            NKikimrScheme::TEvDescribeSchemeResult preSerializedResult;
-            auto& tableDesc = *preSerializedResult.MutablePathDescription()->MutableTable();
-            FillTableBoundaries(tableDesc.MutableSplitBoundary(), tableInfo);
-            Y_PROTOBUF_SUPPRESS_NODISCARD preSerializedResult.SerializeToString(&tableInfo.PreserializedTableSplitBoundaries);
-        }
-        Result->PreSerializedData += tableInfo.PreserializedTableSplitBoundaries;
-    }
-
-    if (returnPartitioning) {
-        // partitions (shard tablet-ids with range keys)
-        Result->PreSerializedData += GetSerializedTablePartitions(tableInfo, Self->ShardInfos, returnRangeKey);
-    }
-
-    // KIKIMR-4337: table info is in flux until table is finally created
-    if (!pathEl->IsCreateFinished()) {
-        tableInfo.PreserializedTablePartitions.clear();
-        tableInfo.PreserializedTablePartitionsNoKeys.clear();
-        tableInfo.PreserializedTableSplitBoundaries.clear();
-    }
-
-    FillAggregatedStats(*Result->Record.MutablePathDescription(), tableInfo.GetStats());
-
-    if (returnPartitionStats) {
-        NKikimrSchemeOp::TPathDescription& pathDescription = *Result->Record.MutablePathDescription();
-        pathDescription.MutableTablePartitionStats()->Reserve(tableInfo.GetPartitions().size());
-        for (auto& p : tableInfo.GetPartitions()) {
-            const auto* stats = tableInfo.GetStats().PartitionStats.FindPtr(p.ShardIdx);
-            Y_ABORT_UNLESS(stats);
-            auto pbStats = pathDescription.AddTablePartitionStats();
-            FillTableStats(pbStats, *stats);
-            auto pbMetrics = pathDescription.AddTablePartitionMetrics();
-            FillTableMetrics(pbMetrics, *stats);
-        }
+    TTableDescribeOptions describeOpts{
+        .CreateFinished = pathEl->IsCreateFinished(),
+        .ReturnBoundaries = returnBoundaries,
+        .ReturnPartitioning = returnPartitioning,
+        .ReturnPartitionStats = returnPartitionStats,
+        .ReturnRangeKey = returnRangeKey,
+    };
+    const size_t zeroFilledStatsElements = BuildTableDescribe(*Result, tableInfo, Self->ShardInfos, describeOpts);
+    if (zeroFilledStatsElements) {
+        Self->TabletCounters->Cumulative()[COUNTER_DESCRIBE_TABLE_ZERO_FILLED_STATS_ELEMENTS]
+            .Increment(zeroFilledStatsElements);
     }
 
     if (returnBackupInfo) {
@@ -459,15 +842,13 @@ void TPathDescriber::DescribeTable(const TActorContext& ctx, TPathId pathId, TPa
             progress->SetDataTotalSize(txState.DataTotalSize);
             progress->SetTxId(ui64(txId));
 
-            LOG_TRACE(ctx, NKikimrServices::SCHEMESHARD_DESCRIBE,
-                      "Add backup process info");
+            YDB_LOG_TRACE_CTX(ctx, "Add backup process info");
             break;
         }
 
         /* Get information about last completed backup */
         for (const auto& iter: tableInfo.BackupHistory) {
-            LOG_TRACE(ctx, NKikimrServices::SCHEMESHARD_DESCRIBE,
-                      "Add last backup info item to history");
+            YDB_LOG_TRACE_CTX(ctx, "Add last backup info item to history");
             auto protoResult = pathDescription->AddLastBackupResult();
             const auto& txId = iter.first;
             const auto& tInfoResult = iter.second;
@@ -553,6 +934,8 @@ void TPathDescriber::DescribeTable(const TActorContext& ctx, TPathId pathId, TPa
                 break;
             case ETableColumnDefaultKind::FromLiteral:
                 break;
+            case ETableColumnDefaultKind::FromExpression:
+                break;
         }
     }
 }
@@ -603,13 +986,36 @@ void TPathDescriber::DescribeColumnTable(TPathId pathId, TPathElement::TPtr path
             description->MutableSchema()->SetVersion(description->GetSchema().GetVersion() + description->GetSchemaPresetVersionAdj());
         }
         if (tableInfo->GetStats().TableStats.contains(pathId)) {
-            FillTableStats(*pathDescription, tableInfo->GetStats().TableStats.at(pathId).Aggregated);
+            FillTableStatsAndMetrics(*pathDescription, tableInfo->GetStats().TableStats.at(pathId).Aggregated);
         } else {
-            FillTableStats(*pathDescription, TPartitionStats());
+            FillTableStatsAndMetrics(*pathDescription, TPartitionStats());
         }
     }
 
     description->SetIsRestore(tableInfo->IsRestore);
+
+    DescribeChildren(TPath::Init(pathId, Self));
+}
+
+void TPathDescriber::DescribeSoleTopicReplication(TPathId topicId) {
+    TPathId soleReplication;
+    for (const auto& [id, info] : Self->Replications) {
+        // CREATE stores the immutable target mappings in AlterData until it commits.
+        const auto& description = info->AlterData ? info->AlterData->Description : info->Description;
+        for (const auto& target : description.GetConfig().GetSpecific().GetTargets()) {
+            const auto dst = TPath::Resolve(target.GetDstPath(), Self);
+            if (dst.IsResolved() && dst.Base()->PathId == topicId) {
+                if (soleReplication) {
+                    return;
+                }
+                soleReplication = id;
+            }
+        }
+    }
+
+    if (soleReplication) {
+        soleReplication.ToProto(Result->Record.MutablePathDescription()->MutableSoleTopicReplication());
+    }
 }
 
 void TPathDescriber::DescribePersQueueGroup(TPathId pathId, TPathElement::TPtr pathEl) {
@@ -645,26 +1051,43 @@ void TPathDescriber::DescribePersQueueGroup(TPathId pathId, TPathElement::TPtr p
             auto entry = preSerializedResult.MutablePathDescription()->MutablePersQueueGroup();
 
             struct TPartitionDesc {
-            TTabletId TabletId;
-            const TTopicTabletInfo::TTopicPartitionInfo* Info = nullptr;
+                TTabletId TabletId;
+                const TTopicTabletInfo::TTopicPartitionInfo* Info = nullptr;
             };
 
-            // it is sorted list of partitions by partition id
-            TVector<TPartitionDesc> descriptions; // index is pqId
-            descriptions.resize(pqGroupInfo->Partitions.size());
+            // Not indexed by PqId: ids may have gaps, so a vector of size NextPartitionId
+            // would be sparse. Reserve for the partitions we actually store and sort later.
+            TVector<TPartitionDesc> descriptions;
+            descriptions.reserve(pqGroupInfo->Partitions.size());
 
             for (const auto& [shardIdx, pqShard] : pqGroupInfo->Shards) {
                 auto it = Self->ShardInfos.find(shardIdx);
                 Y_VERIFY_S(it != Self->ShardInfos.end(), "No shard with shardIdx: " << shardIdx);
 
                 for (const auto& partition : pqShard->Partitions) {
-                    if (partition->AlterVersion <= pqGroupInfo->AlterVersion) {
-                        Y_VERIFY_S(partition->PqId < pqGroupInfo->NextPartitionId,
-                                   "Wrong pqId: " << partition->PqId << ", nextPqId: " << pqGroupInfo->NextPartitionId);
-                        descriptions[partition->PqId] = {it->second.TabletID, partition.Get()};
+                    // Describe the partition set as of the committed topic AlterVersion.
+                    //
+                    // ReassignIds bumps parent AlterVersion (and sets Inactive) before FinishAlter
+                    // bumps topic AlterVersion. Filtering only by partition.AlterVersion would hide
+                    // those parents together with new children and leave no open-ended Active range
+                    // for TBoundaryChooser / writers.
+                    //
+                    // CreateVersion is the topic version when the partition was added:
+                    // - created in the in-flight alter: CreateVersion > committed → hidden
+                    // - existed before: CreateVersion <= committed → visible; if AlterVersion was
+                    //   bumped by the in-flight alter, still report Active until FinishAlter
+                    // - topic create quirk: CreateVersion may be 1 while AlterVersion is still 0 →
+                    //   visible via AlterVersion <= committed
+                    if (partition->CreateVersion <= pqGroupInfo->AlterVersion
+                            || partition->AlterVersion <= pqGroupInfo->AlterVersion) {
+                        descriptions.push_back({it->second.TabletID, partition.Get()});
                     }
                 }
             }
+
+            Sort(descriptions, [](const TPartitionDesc& lhs, const TPartitionDesc& rhs) {
+                return lhs.Info->PqId < rhs.Info->PqId;
+            });
 
             for (const auto& desc : descriptions) {
                 if (desc.Info == nullptr || desc.Info->Status == NKikimrPQ::ETopicPartitionStatus::Deleted) {
@@ -674,7 +1097,6 @@ void TPathDescriber::DescribePersQueueGroup(TPathId pathId, TPathElement::TPtr p
                 auto& partition = *entry->AddPartitions();
 
                 Y_VERIFY_S(desc.TabletId, "Unassigned tabletId for partition: " << pqId);
-                Y_VERIFY_S(desc.Info, "Empty info for partition: " << pqId);
 
                 partition.SetPartitionId(pqId);
                 partition.SetTabletId(ui64(desc.TabletId));
@@ -682,12 +1104,22 @@ void TPathDescriber::DescribePersQueueGroup(TPathId pathId, TPathElement::TPtr p
                     desc.Info->KeyRange->SerializeToProto(*partition.MutableKeyRange());
                 }
 
-                partition.SetStatus(desc.Info->Status);
+                // Parents deactivated in the in-flight alter still look Active at committed version.
+                partition.SetStatus(desc.Info->AlterVersion > pqGroupInfo->AlterVersion
+                    ? NKikimrPQ::ETopicPartitionStatus::Active
+                    : desc.Info->Status);
                 for (const auto parent : desc.Info->ParentPartitionIds) {
                     partition.AddParentPartitionIds(parent);
                 }
-                for (const auto child : desc.Info->ChildPartitionIds) {
-                    partition.AddChildPartitionIds(child);
+                // Do not expose child links created by the in-flight alter while we still
+                // present the parent as committed-Active.
+                if (desc.Info->AlterVersion <= pqGroupInfo->AlterVersion) {
+                    for (const auto child : desc.Info->ChildPartitionIds) {
+                        partition.AddChildPartitionIds(child);
+                    }
+                }
+                if (desc.Info->CreationTimestamp) {
+                    partition.SetCreationTimestampSeconds(desc.Info->CreationTimestamp.Seconds());
                 }
             }
 
@@ -713,19 +1145,28 @@ void TPathDescriber::DescribePersQueueGroup(TPathId pathId, TPathElement::TPtr p
         for (const auto& [shardIdx, pqShard] : pqGroupInfo->Shards) {
             const auto& shardInfo = Self->ShardInfos.at(shardIdx);
             for (const auto& pq : pqShard->Partitions) {
-                if (pq->AlterVersion <= pqGroupInfo->AlterVersion) {
+                if (pq->Status == NKikimrPQ::ETopicPartitionStatus::Deleted) {
+                    continue;
+                }
+                if (pq->CreateVersion <= pqGroupInfo->AlterVersion
+                        || pq->AlterVersion <= pqGroupInfo->AlterVersion) {
                     auto partition = allocate->MutablePartitions()->Add();
                     partition->SetPartitionId(pq->PqId);
                     partition->SetGroupId(pq->GroupId);
                     partition->SetTabletId(ui64(shardInfo.TabletID));
                     partition->SetOwnerId(shardIdx.GetOwnerId());
                     partition->SetShardId(ui64(shardIdx.GetLocalId()));
-                    partition->SetStatus(pq->Status);
+                    partition->SetStatus(pq->AlterVersion > pqGroupInfo->AlterVersion
+                        ? NKikimrPQ::ETopicPartitionStatus::Active
+                        : pq->Status);
                     for (const auto parent : pq->ParentPartitionIds) {
                         partition->AddParentPartitionIds(parent);
                     }
                     if (pq->KeyRange) {
                         pq->KeyRange->SerializeToProto(*partition->MutableKeyRange());
+                    }
+                    if (pq->CreationTimestamp) {
+                        partition->SetCreationTimestampSeconds(pq->CreationTimestamp.Seconds());
                     }
                 }
             }
@@ -898,6 +1339,7 @@ void TPathDescriber::DescribeDomainRoot(TPathElement::TPtr pathEl) {
     entry->SetShardsLimit(subDomainInfo->GetSchemeLimits().MaxShards);
     entry->SetPQPartitionsInside(subDomainInfo->GetPQPartitionsInside());
     entry->SetPQPartitionsLimit(subDomainInfo->GetSchemeLimits().MaxPQPartitions);
+    entry->SetPQGroupsInside(subDomainInfo->GetPQGroupsInside());
     *entry->MutableSchemeLimits() = subDomainInfo->GetSchemeLimits().AsProto();
 
     NKikimrSubDomains::TDomainKey *resourcesKey = entry->MutableResourcesDomainKey();
@@ -929,13 +1371,36 @@ void TPathDescriber::DescribeDomainRoot(TPathElement::TPtr pathEl) {
         entry->MutableDatabaseQuotas()->CopyFrom(*databaseQuotas);
     }
 
-    if (subDomainInfo->GetDiskQuotaExceeded()) {
+    // exhausted storage blocks user writes through the same flag as the exceeded disk quota
+    if (subDomainInfo->GetDiskQuotaExceeded() || subDomainInfo->GetStorageSpaceExhausted()) {
         entry->MutableDomainState()->SetDiskQuotaExceeded(true);
+    }
+
+    if (subDomainInfo->GetStorageSpaceExhausted()) {
+        entry->MutableDomainState()->SetStorageSpaceExhausted(true);
+    }
+
+    if (subDomainInfo->GetSmallBlobsQuotaExceeded()) {
+        entry->MutableDomainState()->SetSmallBlobsQuotaExceeded(true);
+    }
+
+    // Quotas of an external subdomain are enforced by its tenant schemeshard,
+    // the parent schemeshard only keeps a stub without the actual usage and state.
+    // The stub is recognized by its path type too: until the tenant schemeshard is allocated,
+    // the stub has no SchemeShard in its processing params.
+    const bool isExternalSubDomainStub = pathEl->IsExternalSubDomainRoot() && !Self->IsRootPathId(pathEl->PathId);
+    const auto tenantSchemeShardId = subDomainInfo->GetTenantSchemeShardID();
+    if (!isExternalSubDomainStub
+        && (tenantSchemeShardId == InvalidTabletId || tenantSchemeShardId == Self->SelfTabletId()))
+    {
+        subDomainInfo->FillDiskSpaceQuotaUsage(*entry->MutableDiskSpaceQuotaUsage());
     }
 
     if (const auto& auditSettings = subDomainInfo->GetAuditSettings()) {
         entry->MutableAuditSettings()->CopyFrom(*auditSettings);
     }
+
+    entry->SetTablesMetricsLevel(subDomainInfo->GetTablesMetricsLevel());
 
     if (const auto& serverlessComputeResourcesMode = subDomainInfo->GetServerlessComputeResourcesMode()) {
         entry->SetServerlessComputeResourcesMode(*serverlessComputeResourcesMode);
@@ -1152,6 +1617,37 @@ void TPathDescriber::DescribeStreamingQuery(TPathId pathId, TPathElement::TPtr p
     auto& entry = *Result->Record.MutablePathDescription()->MutableStreamingQueryDescription();
     entry.SetName(pathEl->Name);
     *entry.MutableProperties() = streamingQueryInfo->Properties;
+    if (streamingQueryInfo->OperationOwnerActorId) {
+        ActorIdToProto(streamingQueryInfo->OperationOwnerActorId, entry.MutableOperationOwnerActorId());
+    }
+}
+
+void TPathDescriber::DescribeTestShardSet(TPathId pathId, TPathElement::TPtr pathEl) {
+    const auto it = Self->TestShardSets.FindPtr(pathId);
+    Y_ABORT_UNLESS(it, "TestShardSet is not found");
+    const auto testShardSetInfo = *it;
+
+    auto& entry = *Result->Record.MutablePathDescription()->MutableTestShardSetDescription();
+    entry.SetName(pathEl->Name);
+    entry.SetPathId(pathId.LocalPathId);
+    entry.SetVersion(testShardSetInfo->AlterVersion);
+
+    TVector<std::pair<TShardIdx, TTabletId>> sortedShards(testShardSetInfo->TestShards.begin(), testShardSetInfo->TestShards.end());
+    std::sort(sortedShards.begin(), sortedShards.end(),
+              [](const auto& l, const auto& r) { return l.first < r.first; });
+
+    for (const auto& [shardIdx, tabletId] : sortedShards) {
+        entry.AddTabletIds(ui64(tabletId));
+    }
+
+    if (!sortedShards.empty()) {
+        const auto& shardIdx = sortedShards.front().first;
+        auto shardInfo = Self->ShardInfos.FindPtr(shardIdx);
+        Y_ABORT_UNLESS(shardInfo);
+        for (const auto& channel : shardInfo->BindedChannels) {
+            entry.AddBoundChannels()->CopyFrom(channel);
+        }
+    }
 }
 
 static bool ConsiderAsDropped(const TPath& path) {
@@ -1237,6 +1733,10 @@ THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> TPathDescriber::Describe
     BuildEffectiveACL(descr, path);
     auto base = path.Base();
     DescribeDomain(base);
+    const bool isDatabaseRoot = base->PathId == Self->RootPathId();
+    if (isDatabaseRoot) {
+        Result->Record.MutablePathDescription()->MutableDomainDescription()->SetDatabaseSchemaVersion(Self->DatabaseSchemaVersion);
+    }
     DescribeUserAttributes(base);
     DescribePathVersion(path);
 
@@ -1266,6 +1766,9 @@ THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> TPathDescriber::Describe
             break;
         case NKikimrSchemeOp::EPathTypePersQueueGroup:
             DescribePersQueueGroup(base->PathId, base);
+            if (Params.GetOptions().GetReturnSoleTopicReplication() && !path.Parent().IsCdcStream()) {
+                DescribeSoleTopicReplication(base->PathId);
+            }
             break;
         case NKikimrSchemeOp::EPathTypeRtmrVolume:
             DescribeRtmrVolume(base->PathId, base);
@@ -1324,6 +1827,9 @@ THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> TPathDescriber::Describe
             break;
         case NKikimrSchemeOp::EPathTypeStreamingQuery:
             DescribeStreamingQuery(base->PathId, base);
+            break;
+        case NKikimrSchemeOp::EPathTypeTestShardSet:
+            DescribeTestShardSet(base->PathId, base);
             break;
         case NKikimrSchemeOp::EPathTypeInvalid:
             Y_UNREACHABLE();
@@ -1406,12 +1912,21 @@ void TSchemeShard::DescribeTable(
         entry->MutableTTLSettings()->CopyFrom(tableInfo.TTLSettings());
     }
 
+    if (tableInfo.HasDetailedMetricsSettings()) {
+        entry->MutableDetailedMetricsSettings()->MutableConfigured()
+            ->CopyFrom(tableInfo.GetDetailedMetricsSettings());
+    }
+
     if (tableInfo.HasReplicationConfig()) {
         entry->MutableReplicationConfig()->CopyFrom(tableInfo.ReplicationConfig());
     }
 
     if (tableInfo.HasIncrementalBackupConfig()) {
         entry->MutableIncrementalBackupConfig()->CopyFrom(tableInfo.IncrementalBackupConfig());
+    }
+
+    if (tableInfo.HasMultiColumnStatistics()) {
+        entry->MutableMultiColumnStatistics()->CopyFrom(tableInfo.MultiColumnStatistics());
     }
 
     entry->SetIsBackup(tableInfo.IsBackup);
@@ -1456,8 +1971,17 @@ void TSchemeShard::DescribeTableIndex(const TPathId& pathId, const TString& name
     ui64 dataSize = 0;
     for (const auto& indexImplTablePathId : indexPath.GetChildren()) {
         const auto* tableInfoPtr = Tables.FindPtr(indexImplTablePathId.second);
-        if (!tableInfoPtr && NTableIndex::IsBuildImplTable(indexImplTablePathId.first)) {
-            continue; // it's possible because of dropping build index impl tables without dropping index
+        if (!tableInfoPtr) {
+            // The impl table info may be legitimately absent while the table itself is being dropped:
+            //  - build impl tables are dropped without dropping the index during index build;
+            //  - regular impl tables (level/posting/prefix) are temporarily dropped during index rebuild.
+            // In both cases the child path element is marked as (planned to be) dropped. Any other
+            // missing impl table indicates an inconsistency and must still trip the assertion below.
+            const auto* childPathPtr = PathsById.FindPtr(indexImplTablePathId.second);
+            if (NTableIndex::IsBuildImplTable(indexImplTablePathId.first)
+                || (childPathPtr && ((*childPathPtr)->PlannedToDrop() || (*childPathPtr)->Dropped()))) {
+                continue;
+            }
         }
         Y_ABORT_UNLESS(tableInfoPtr);
         const auto& tableInfo = *tableInfoPtr->Get();
@@ -1482,18 +2006,40 @@ void TSchemeShard::DescribeTableIndex(const TPathId& pathId, const TString& name
         case NKikimrSchemeOp::EIndexTypeGlobal:
         case NKikimrSchemeOp::EIndexTypeGlobalAsync:
         case NKikimrSchemeOp::EIndexTypeGlobalUnique:
+        case NKikimrSchemeOp::EIndexTypeLocalMinMax:
+        case NKikimrSchemeOp::EIndexTypeLocalCountMinSketch:
             // no specialized index description
             Y_ASSERT(std::holds_alternative<std::monostate>(indexInfo->SpecializedIndexDescription));
+            break;
+        case NKikimrSchemeOp::EIndexTypeGlobalJson:
+        case NKikimrSchemeOp::EIndexTypeGlobalJsonCompact:
+            // JSON indexes carry a fulltext description only when rowid mode (__ydb_row_id as doc_id)
+            // is enabled; otherwise there is no specialized index description.
+            if (const auto* ft = std::get_if<NKikimrSchemeOp::TFulltextIndexDescription>(&indexInfo->SpecializedIndexDescription)) {
+                *entry.MutableFulltextIndexDescription() = *ft;
+            } else {
+                Y_ASSERT(std::holds_alternative<std::monostate>(indexInfo->SpecializedIndexDescription));
+            }
             break;
         case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
             *entry.MutableVectorIndexKmeansTreeDescription() = std::get<NKikimrSchemeOp::TVectorIndexKmeansTreeDescription>(indexInfo->SpecializedIndexDescription);
             break;
+        case NKikimrSchemeOp::EIndexTypeGlobalHnsw:
+            *entry.MutableHnswIndexDescription() = std::get<NKikimrSchemeOp::THnswIndexDescription>(indexInfo->SpecializedIndexDescription);
+            break;
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance:
             *entry.MutableFulltextIndexDescription() = std::get<NKikimrSchemeOp::TFulltextIndexDescription>(indexInfo->SpecializedIndexDescription);
             break;
-        default:
-            Y_DEBUG_ABORT_S(NTableIndex::InvalidIndexType(indexInfo->Type));
+        case NKikimrSchemeOp::EIndexTypeLocalBloomFilter:
+            *entry.MutableBloomFilterDescription() = std::get<NKikimrSchemeOp::TBloomFilter>(indexInfo->SpecializedIndexDescription);
+            break;
+        case NKikimrSchemeOp::EIndexTypeLocalBloomNgramFilter:
+            *entry.MutableBloomNGrammFilterDescription() = std::get<NKikimrSchemeOp::TBloomNGrammFilter>(indexInfo->SpecializedIndexDescription);
+            break;
+        case NKikimrSchemeOp::EIndexTypeInvalid:
             break;
     }
 }
@@ -1610,11 +2156,10 @@ void TSchemeShard::DescribeReplication(const TPathId& pathId, const TString& nam
     desc.SetVersion(info->AlterVersion);
 
     if (const auto& shardIdx = info->ControllerShardIdx; shardIdx != InvalidShardIdx) {
-        Y_ABORT_UNLESS(ShardInfos.contains(shardIdx));
-        const auto& shardInfo = ShardInfos.at(shardIdx);
-
-        if (shardInfo.TabletID != InvalidTabletId) {
-            desc.SetControllerId(ui64(shardInfo.TabletID));
+        // The controller shard may already be deleted if the replication is being dropped
+        const auto it = ShardInfos.find(shardIdx);
+        if (it != ShardInfos.end() && it->second.TabletID != InvalidTabletId) {
+            desc.SetControllerId(ui64(it->second.TabletID));
         }
     }
 }
@@ -1631,3 +2176,5 @@ void TSchemeShard::DescribeBlobDepot(const TPathId& pathId, const TString& name,
 
 } // NSchemeShard
 } // NKikimr
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

@@ -2,10 +2,10 @@
 
 namespace NYdb::NConsoleClient {
 
-TAtomic TInterruptableCommand::Interrupted = false;
+std::atomic<bool> TInterruptableCommand::Interrupted = false;
 
 void TInterruptableCommand::OnTerminate(int) {
-    AtomicSet(Interrupted, true);
+    Interrupted.store(true);
 }
 
 void TInterruptableCommand::SetInterruptHandlers() {
@@ -14,17 +14,16 @@ void TInterruptableCommand::SetInterruptHandlers() {
 }
 
 void TInterruptableCommand::ResetInterrupted() {
-    AtomicSet(Interrupted, false);
-
     for (const auto& [signal, handler] : SignalHandlers) {
         std::signal(signal, handler);
     }
 
     SignalHandlers.clear();
+    Interrupted.store(false);
 }
 
 bool TInterruptableCommand::IsInterrupted() {
-    return AtomicGet(Interrupted);
+    return Interrupted.load();
 }
 
 } // namespace NYdb::NConsoleClient

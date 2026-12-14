@@ -18,7 +18,8 @@ protected:
 public:
     ITxShardInitReader(const TString& name, TColumnShard* shard)
         : TBase(name)
-        , Self(shard) {
+        , Self(shard)
+    {
     }
 };
 
@@ -66,6 +67,7 @@ class TBackgroundSessionsInitializer: public ITxShardInitReader {
 private:
     using TBase = ITxShardInitReader;
     virtual bool DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) override;
+
     virtual bool DoPrecharge(NTabletFlatExecutor::TTransactionContext& /*txc*/, const TActorContext& /*ctx*/) override {
         return true;
     }
@@ -78,6 +80,7 @@ class TSharingSessionsInitializer: public ITxShardInitReader {
 private:
     using TBase = ITxShardInitReader;
     virtual bool DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) override;
+
     virtual bool DoPrecharge(NTabletFlatExecutor::TTransactionContext& /*txc*/, const TActorContext& /*ctx*/) override {
         return true;
     }
@@ -90,6 +93,7 @@ class TInFlightReadsInitializer: public ITxShardInitReader {
 private:
     using TBase = ITxShardInitReader;
     virtual bool DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) override;
+
     virtual bool DoPrecharge(NTabletFlatExecutor::TTransactionContext& /*txc*/, const TActorContext& /*ctx*/) override {
         return true;
     }
@@ -111,8 +115,19 @@ public:
 class TTablesManagerInitializer: public ITxShardInitReader {
 private:
     using TBase = ITxShardInitReader;
+    NColumnShard::TTablesLoadDurations LoadDurations;
     virtual bool DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) override;
     virtual std::shared_ptr<ITxReader> BuildNextReaderAfterLoad() override;
+    virtual bool DoPrecharge(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) override;
+
+public:
+    using TBase::TBase;
+};
+
+class TEssentialStatsInitializer: public ITxShardInitReader {
+private:
+    using TBase = ITxShardInitReader;
+    virtual bool DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) override;
     virtual bool DoPrecharge(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) override;
 
 public:

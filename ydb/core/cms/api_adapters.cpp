@@ -280,7 +280,7 @@ class TListClusterNodes: public TAdapterActor<
         }
     }
 
-    static void ConvertNode(const TNodeInfo& in, Ydb::Maintenance::Node& out) {
+    static void ConvertNode(const TNodeInfo& in, const TClusterInfo& clusterInfo, Ydb::Maintenance::Node& out) {
         out.set_node_id(in.NodeId);
         out.set_host(in.Host);
         out.set_port(in.IcPort);
@@ -303,6 +303,8 @@ class TListClusterNodes: public TAdapterActor<
         } else {
             out.mutable_storage();
         }
+
+        clusterInfo.FillNodeRoles(in, out);
     }
 
 public:
@@ -330,7 +332,7 @@ public:
         response->Record.SetStatus(Ydb::StatusIds::SUCCESS);
 
         for (const auto& [_, node] : clusterInfo->AllNodes()) {
-            ConvertNode(*node, *response->Record.MutableResult()->add_nodes());
+            ConvertNode(*node, *clusterInfo, *response->Record.MutableResult()->add_nodes());
         }
 
         Reply(std::move(response));
@@ -375,6 +377,10 @@ class TPermissionResponseProcessor
 protected:
     using TBase = TPermissionResponseProcessor<TDerived, TEvRequest>;
 
+    // Soft warnings collected during request processing that should be returned
+    // to the client alongside the successful response.
+    TVector<TString> Warnings;
+
 public:
     using TAdapterActor<TDerived, TEvRequest, TEvCms::TEvMaintenanceTaskResponse>::TAdapterActor;
 
@@ -391,6 +397,7 @@ public:
         case NKikimrCms::TStatus::ALLOW:
         case NKikimrCms::TStatus::ALLOW_PARTIAL:
         case NKikimrCms::TStatus::DISALLOW_TEMP:
+        case NKikimrCms::TStatus::DISALLOW_TEMP_SYS_TABLET:
             break;
         case NKikimrCms::TStatus::ERROR_TEMP:
             return this->Reply(Ydb::StatusIds::UNAVAILABLE, record.GetStatus().GetReason());
@@ -451,6 +458,12 @@ public:
             for (const auto& action : request.Request.GetActions()) {
                 ConvertAction(action, *GetActionGroupState(result)->add_action_states());
             }
+        }
+
+        for (const auto& warning : Warnings) {
+            auto& issue = *response->Record.AddIssues();
+            issue.set_severity(NYql::TSeverityIds::S_WARNING);
+            issue.set_message(warning);
         }
 
         this->Reply(std::move(response));
@@ -530,18 +543,20 @@ class TCreateMaintenanceTask
             return false;
         }
 
+        const ui32 actionGroupCount = request.action_groups().size();
         for (const auto& group : request.action_groups()) {
-            if (group.actions().size() < 1) {
+            const ui32 actionCount = group.actions().size();
+            if (actionCount < 1) {
                 Reply(Ydb::StatusIds::BAD_REQUEST, "Empty actions");
                 return false;
             }
 
-            if (!GetCmsState()->EnableSingleCompositeActionGroup && group.actions().size() > 1) {
+            if (!GetCmsState()->EnableSingleCompositeActionGroup && actionCount > 1) {
                 Reply(Ydb::StatusIds::UNSUPPORTED, "Feature flag EnableSingleCompositeActionGroup is off");
                 return false;
             }
 
-            if (request.action_groups().size() > 1 && group.actions().size() > 1) {
+            if (actionGroupCount > 1 && actionCount > 1) {
                 Reply(Ydb::StatusIds::UNSUPPORTED, TStringBuilder()
                     << "A task can have either a single composite action group or many action groups"
                     << " with only one action");
@@ -552,6 +567,23 @@ class TCreateMaintenanceTask
                 if (!ValidateAction(action)) {
                     return false;
                 }
+            }
+        }
+
+        const ui32 maxInflightActions = request.task_options().max_inflight_actions();
+        if (maxInflightActions > 0) {
+            const bool hasSingleCompositeActionGroup = actionGroupCount == 1
+                && request.action_groups(0).actions().size() > 1;
+            if (hasSingleCompositeActionGroup) {
+                Warnings.emplace_back(
+                    "max_inflight_actions is not applicable to a single composite action group:"
+                    " actions within one group are granted atomically");
+            }
+            if (actionGroupCount < maxInflightActions) {
+                Warnings.emplace_back(
+                    TStringBuilder()
+                    << "max_inflight_actions is greater than the number of action groups: "
+                    << maxInflightActions << " > " << actionGroupCount);
             }
         }
 
@@ -635,6 +667,10 @@ class TCreateMaintenanceTask
                                         && request.action_groups(0).actions().size() > 1;
         cmsRequest.SetPartialPermissionAllowed(!HasSingleCompositeActionGroup);
 
+        if (opts.max_inflight_actions() > 0) {
+            cmsRequest.SetMaxPermissionCount(opts.max_inflight_actions());
+        }
+
         for (const auto& group : request.action_groups()) {
             Y_ABORT_UNLESS(HasSingleCompositeActionGroup || group.actions().size() == 1);
             for (const auto& action : group.actions()) {
@@ -649,7 +685,7 @@ class TCreateMaintenanceTask
                 } else if (action.has_cordon_action()) {
                     ConvertAction(action.cordon_action(), *cmsRequest.AddActions());
                     const auto nodeId = action.cordon_action().scope().node_id();
-                    NTabletPipe::SendData(SelfId(), HivePipe(SelfId()), new TEvHive::TEvSetDown(nodeId));
+                    NTabletPipe::SendData(SelfId(), HivePipe(SelfId()), new TEvHive::TEvSetDown(nodeId), actionNo);
                     PendingHiveActions.insert(actionNo);
                 } else {
                     Y_ABORT("unreachable");
@@ -689,7 +725,7 @@ class TCreateMaintenanceTask
         }
         const auto status = ev->Get()->Record.GetStatus();
         if (status != NKikimrProto::OK) {
-            Reply(Ydb::StatusIds::GENERIC_ERROR, "Cordon failed");
+            return Reply(Ydb::StatusIds::GENERIC_ERROR, "Cordon failed");
         }
         CheckPendingHiveActions();
     }
@@ -1052,21 +1088,45 @@ class TDropMaintenanceTask
         ++Requests;
     }
 
-    void DropPermissions(const TTaskInfo& task) {
-        auto cmsRequest = MakeHolder<TEvCms::TEvManagePermissionRequest>();
-        cmsRequest->Record.SetUser(task.Owner);
-        cmsRequest->Record.SetCommand(NKikimrCms::TManagePermissionRequest::REJECT);
+    void UndoHiveAction(const NKikimrCms::TAction& action) {
+        if (action.GetType() == NKikimrCms::TAction::DRAIN_NODE ||
+            action.GetType() == NKikimrCms::TAction::CORDON_NODE)
+        {
+            const ui32 nodeId = FromString(action.GetHost());
+            NTabletPipe::SendData(SelfId(), HivePipe(SelfId()), new TEvHive::TEvSetDown(nodeId, false));
+            ++Requests;
+        }
+    }
 
-        for (const auto& id : task.Permissions) {
-            cmsRequest->Record.AddPermissions(id);
-            const auto& permission = GetCmsState()->Permissions.at(id);
-            if (permission.Action.GetType() == NKikimrCms::TAction::DRAIN_NODE ||
-                permission.Action.GetType() == NKikimrCms::TAction::CORDON_NODE) 
-            {
-                const ui32 nodeId = FromString(permission.Action.GetHost());
-                NTabletPipe::SendData(SelfId(), HivePipe(SelfId()), new TEvHive::TEvSetDown(nodeId, false));
-                ++Requests;
+    void MaybeContinueDrop() {
+        if (Requests > 0) {
+            return;
+        }
+
+        // Re-read: the scheduled request could have been granted more permissions before it was rejected
+        auto cmsState = GetCmsState();
+        auto it = cmsState->MaintenanceTasks.find(GetTaskUid());
+        if (it == cmsState->MaintenanceTasks.end()) {
+            return Reply(Ydb::StatusIds::SUCCESS);
+        }
+
+        if (DropScheduledRequest) {
+            DropScheduledRequest = false;
+            if (cmsState->ScheduledRequests.contains(it->second.RequestId)) {
+                DropRequest(it->second);
+                return;
             }
+        }
+
+        if (it->second.Permissions.empty()) {
+            return Reply(Ydb::StatusIds::SUCCESS);
+        }
+
+        auto cmsRequest = MakeHolder<TEvCms::TEvManagePermissionRequest>();
+        cmsRequest->Record.SetUser(User);
+        cmsRequest->Record.SetCommand(NKikimrCms::TManagePermissionRequest::REJECT);
+        for (const auto& id : it->second.Permissions) {
+            cmsRequest->Record.AddPermissions(id);
         }
 
         Send(CmsActorId, std::move(cmsRequest));
@@ -1089,13 +1149,20 @@ public:
         }
 
         const auto& task = it->second;
-        if (cmsState->ScheduledRequests.contains(task.RequestId)) {
-            DropRequest(task);
-        } else {
-            DropPermissions(task);
+        User = task.Owner;
+        for (const auto& id : task.Permissions) {
+            UndoHiveAction(cmsState->Permissions.at(id).Action);
+        }
+        // Hive actions are sent for all actions when the task is created, including the ones still pending
+        if (auto rit = cmsState->ScheduledRequests.find(task.RequestId); rit != cmsState->ScheduledRequests.end()) {
+            for (const auto& action : rit->second.Request.GetActions()) {
+                UndoHiveAction(action);
+            }
+            DropScheduledRequest = true;
         }
 
         Become(&TThis::StateWork);
+        MaybeContinueDrop();
     }
 
     const TString& GetTaskUid() const {
@@ -1104,40 +1171,54 @@ public:
 
     STFUNC(StateWork) {
         switch (ev->GetTypeRewrite()) {
-            hFunc(TEvCms::TEvManageRequestResponse, HandleDropRequest);
-            hFunc(TEvCms::TEvManagePermissionResponse, Handle<TEvCms::TEvManagePermissionResponse>);
+            hFunc(TEvCms::TEvManageRequestResponse, Handle);
+            hFunc(TEvCms::TEvManagePermissionResponse, Handle);
             hFunc(TEvTabletPipe::TEvClientConnected, Handle);
             hFunc(TEvTabletPipe::TEvClientDestroyed, Handle);
             hFunc(TEvHive::TEvSetDownReply, Handle);
         }
     }
 
-    void HandleDropRequest(TEvCms::TEvManageRequestResponse::TPtr& ev) {
-        auto cmsState = GetCmsState();
-        if (cmsState->MaintenanceTasks.contains(GetTaskUid())) {
-            DropPermissions(cmsState->MaintenanceTasks.at(GetTaskUid()));
-        } else {
-            Handle<TEvCms::TEvManageRequestResponse>(ev);
+    // Returns false if it replied with an error
+    bool CheckCmsStatus(const NKikimrCms::TStatus& status) {
+        switch (status.GetCode()) {
+        case NKikimrCms::TStatus::OK:
+            return true;
+        case NKikimrCms::TStatus::WRONG_REQUEST:
+            Reply(Ydb::StatusIds::BAD_REQUEST, status.GetReason());
+            return false;
+        default:
+            Reply(Ydb::StatusIds::INTERNAL_ERROR, status.GetReason());
+            return false;
         }
     }
 
-    template <typename TEvResponse>
-    void Handle(typename TEvResponse::TPtr& ev) {
-        const auto& record = ev->Get()->Record;
+    void Handle(TEvCms::TEvManageRequestResponse::TPtr& ev) {
+        --Requests;
+        const auto& status = ev->Get()->Record.GetStatus();
+        if (status.GetCode() == NKikimrCms::TStatus::WRONG_REQUEST) {
+            auto cmsState = GetCmsState();
+            auto it = cmsState->MaintenanceTasks.find(GetTaskUid());
+            if (it == cmsState->MaintenanceTasks.end() || !cmsState->ScheduledRequests.contains(it->second.RequestId)) {
+                MaybeContinueDrop();
+                return;
+            }
+        }
 
-        switch (record.GetStatus().GetCode()) {
-        case NKikimrCms::TStatus::OK:
-            return MaybeReply();
-        case NKikimrCms::TStatus::WRONG_REQUEST:
-            return Reply(Ydb::StatusIds::BAD_REQUEST, record.GetStatus().GetReason());
-        default:
-            return Reply(Ydb::StatusIds::INTERNAL_ERROR, record.GetStatus().GetReason());
+        if (CheckCmsStatus(status)) {
+            MaybeContinueDrop();
+        }
+    }
+
+    void Handle(TEvCms::TEvManagePermissionResponse::TPtr& ev) {
+        if (CheckCmsStatus(ev->Get()->Record.GetStatus())) {
+            Reply(Ydb::StatusIds::SUCCESS);
         }
     }
 
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr&) {
-        Reply(Ydb::StatusIds::UNAVAILABLE, "Hive request failed");
         THiveInteractor::Close(SelfId());
+        Reply(Ydb::StatusIds::UNAVAILABLE, "Hive request failed");
     }
 
     void Handle(TEvTabletPipe::TEvClientConnected::TPtr &ev) {
@@ -1149,16 +1230,11 @@ public:
     }
 
     void Handle(TEvHive::TEvSetDownReply::TPtr &ev) {
+        --Requests;
         if (ev->Get()->Record.GetStatus() == NKikimrProto::OK) {
-            return MaybeReply();
+            MaybeContinueDrop();
         } else {
             return Reply(Ydb::StatusIds::GENERIC_ERROR, "Node not found");
-        }
-    }
-
-    void MaybeReply() {
-        if (--Requests == 0) {
-            return Reply(Ydb::StatusIds::SUCCESS);
         }
     }
 
@@ -1169,6 +1245,8 @@ public:
 
 private:
     i64 Requests = 0;
+    bool DropScheduledRequest = false;
+    TString User;
 
 }; // TDropMaintenanceTask
 

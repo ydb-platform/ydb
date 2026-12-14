@@ -1,5 +1,6 @@
 #pragma once
 #include "columns_storage.h"
+#include <ydb/core/formats/arrow/accessor/common/types.h>
 #include "others_storage.h"
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
@@ -12,24 +13,30 @@ private:
     ui32 RecordIndex = 0;
     ui32 KeyIndex = 0;
     bool IsValidFlag = false;
-    bool HasValueFlag = false;
-    std::string_view RawValue;
     bool IsColumnKeyFlag = false;
+    EValueType ValueType = EValueType::BinaryJson;
+    std::optional<TJsonValueView> CurrentValue;
 
     void InitFromIterator(const TColumnsData::TIterator& iterator) {
         RecordIndex = iterator.GetCurrentRecordIndex();
         KeyIndex = RemappedKey.value_or(iterator.GetKeyIndex());
         IsValidFlag = true;
-        HasValueFlag = iterator.HasValue();
-        RawValue = iterator.GetRawValue();
+        if (iterator.HasValue()) {
+            CurrentValue.emplace(iterator.GetValue());
+        } else {
+            CurrentValue.reset();
+        }
     }
 
     void InitFromIterator(const TOthersData::TIterator& iterator) {
         RecordIndex = iterator.GetRecordIndex();
         KeyIndex = RemapKeys.size() ? RemapKeys[iterator.GetKeyIndex()] : iterator.GetKeyIndex();
         IsValidFlag = true;
-        HasValueFlag = iterator.HasValue();
-        RawValue = iterator.GetRawValue();
+        if (iterator.HasValue()) {
+            CurrentValue.emplace(iterator.GetValue());
+        } else {
+            CurrentValue.reset();
+        }
     }
 
     bool Initialize() {
@@ -63,14 +70,17 @@ private:
     }
 
 public:
-    TGeneralIterator(TColumnsData::TIterator&& iterator, const std::optional<ui32> remappedKey = {})
+    TGeneralIterator(TColumnsData::TIterator&& iterator, const EValueType valueType, const std::optional<ui32> remappedKey = {})
         : Iterator(iterator)
-        , RemappedKey(remappedKey) {
+        , RemappedKey(remappedKey)
+        , ValueType(valueType) {
         Initialize();
     }
+
     TGeneralIterator(TOthersData::TIterator&& iterator, const std::vector<ui32>& remapKeys = {})
         : Iterator(iterator)
-        , RemapKeys(remapKeys) {
+        , RemapKeys(remapKeys)
+        , ValueType(EValueType::BinaryJson) {
         Initialize();
     }
     bool IsColumnKey() const {
@@ -141,24 +151,40 @@ public:
         return IsValidFlag;
     }
     ui32 GetRecordIndex() const {
-        AFL_VERIFY(IsValidFlag);
+        YDB_LOG_VERIFY(IsValidFlag);
         return RecordIndex;
     }
     ui32 GetKeyIndex() const {
-        AFL_VERIFY(IsValidFlag);
+        YDB_LOG_VERIFY(IsValidFlag);
         return KeyIndex;
     }
 
-    std::string_view GetRawValue() const {
-        AFL_VERIFY(IsValidFlag);
-        return RawValue;
+    // Re-encode the current value to BinaryJson.
+    NBinaryJson::TBinaryJson GetValueAsBinaryJson() const {
+        YDB_LOG_VERIFY(IsValidFlag);
+        YDB_LOG_VERIFY(CurrentValue);
+        return CurrentValue->ToBinaryJson();
+    }
+
+    EValueType GetValueType() const {
+        return ValueType;
+    }
+    const TJsonValueView& GetValueView() const {
+        YDB_LOG_VERIFY(IsValidFlag);
+        YDB_LOG_VERIFY(CurrentValue);
+        return *CurrentValue;
+    }
+    ui32 GetValueSize() const {
+        YDB_LOG_VERIFY(IsValidFlag);
+        YDB_LOG_VERIFY(CurrentValue);
+        return CurrentValue->GetValueSize();
     }
 
     NJson::TJsonValue GetValue() const;
 
     bool HasValue() const {
-        AFL_VERIFY(IsValidFlag);
-        return HasValueFlag;
+        YDB_LOG_VERIFY(IsValidFlag);
+        return CurrentValue.has_value();
     }
     bool operator<(const TGeneralIterator& item) const {
         return std::tie(item.RecordIndex, item.KeyIndex) < std::tie(RecordIndex, KeyIndex);
@@ -181,7 +207,7 @@ public:
         : ColumnsData(columnsData)
         , OthersData(othersData) {
         for (ui32 i = 0; i < ColumnsData.GetStats().GetColumnsCount(); ++i) {
-            Iterators.emplace_back(ColumnsData.BuildIterator(i));
+            Iterators.emplace_back(ColumnsData.BuildIterator(i), ColumnsData.GetStats().GetValueType(i));
         }
         Iterators.emplace_back(OthersData.BuildIterator());
         for (auto&& i : Iterators) {
@@ -199,7 +225,7 @@ public:
         startRecordActor(recordIndex);
         for (ui32 iIter = 0; iIter < SortedIterators.size();) {
             auto& itColumn = *SortedIterators[iIter];
-            AFL_VERIFY(recordIndex <= itColumn.GetRecordIndex());
+            YDB_LOG_VERIFY(recordIndex <= itColumn.GetRecordIndex());
             while (itColumn.GetRecordIndex() == recordIndex) {
                 if (itColumn.HasValue()) {
                     kvActor(itColumn.GetKeyIndex(), itColumn.GetValue(), itColumn.IsColumnKey());
@@ -212,7 +238,7 @@ public:
                 std::swap(SortedIterators[iIter], SortedIterators[SortedIterators.size() - 1]);
                 SortedIterators.pop_back();
             } else {
-                AFL_VERIFY(recordIndex < itColumn.GetRecordIndex());
+                YDB_LOG_VERIFY(recordIndex < itColumn.GetRecordIndex());
                 ++iIter;
             }
         }
@@ -225,7 +251,7 @@ public:
                 std::swap(SortedIterators[iIter], SortedIterators[SortedIterators.size() - 1]);
                 SortedIterators.pop_back();
             } else {
-                AFL_VERIFY(recordIndex <= SortedIterators[iIter]->GetRecordIndex());
+                YDB_LOG_VERIFY(recordIndex <= SortedIterators[iIter]->GetRecordIndex());
                 ++iIter;
             }
         }
@@ -285,7 +311,7 @@ public:
         remapOthers.resize(OthersData.GetStats().GetColumnsCount());
         for (ui32 i = 0; i < Addresses.size(); ++i) {
             if (i) {
-                AFL_VERIFY(Addresses[i].GetName() != Addresses[i - 1].GetName());
+                YDB_LOG_VERIFY(Addresses[i].GetName() != Addresses[i - 1].GetName());
             }
             if (Addresses[i].GetIsColumn()) {
                 remapColumns[Addresses[i].GetOriginalIndex()] = i;
@@ -294,7 +320,7 @@ public:
             }
         }
         for (ui32 i = 0; i < ColumnsData.GetStats().GetColumnsCount(); ++i) {
-            Iterators.emplace_back(ColumnsData.BuildIterator(i), remapColumns[i]);
+            Iterators.emplace_back(ColumnsData.BuildIterator(i), ColumnsData.GetStats().GetValueType(i), remapColumns[i]);
         }
         Iterators.emplace_back(OthersData.BuildIterator(), remapOthers);
         for (auto&& i : Iterators) {
@@ -325,7 +351,9 @@ public:
             while (SortedIterators.size() && SortedIterators.front()->GetRecordIndex() == recordIndex) {
                 std::pop_heap(SortedIterators.begin(), SortedIterators.end(), TIteratorsComparator());
                 auto& itColumn = *SortedIterators.back();
-                kvActor(Addresses[itColumn.GetKeyIndex()].GetOriginalIndex(), itColumn.GetRawValue(), itColumn.IsColumnKey());
+                if (itColumn.HasValue()) {
+                    kvActor(Addresses[itColumn.GetKeyIndex()].GetOriginalIndex(), itColumn, itColumn.IsColumnKey());
+                }
                 if (!itColumn.Next()) {
                     SortedIterators.pop_back();
                 } else {

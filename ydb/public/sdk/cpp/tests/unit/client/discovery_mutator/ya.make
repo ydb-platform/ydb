@@ -2,14 +2,13 @@ UNITTEST()
 
 IF (SANITIZER_TYPE == "thread")
     SIZE(LARGE)
-    TAG(ya:fat)
+    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
 ELSE()
     SIZE(MEDIUM)
 ENDIF()
 
-FORK_SUBTESTS()
-
 PEERDIR(
+    contrib/libs/grpc
     ydb/public/sdk/cpp/src/client/extension_common
     ydb/public/sdk/cpp/src/client/table
 )

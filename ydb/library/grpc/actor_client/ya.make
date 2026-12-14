@@ -1,7 +1,8 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     grpc_service_cache.h
+    grpc_service_client.cpp
     grpc_service_client.h
     grpc_service_settings.h
 )
@@ -10,6 +11,7 @@ PEERDIR(
     ydb/library/actors/core
     ydb/core/util
     library/cpp/digest/crc32c
+    ydb/library/protobuf_printer
     ydb/public/sdk/cpp/src/library/grpc/client
     ydb/library/services
 

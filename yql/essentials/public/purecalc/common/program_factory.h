@@ -14,8 +14,7 @@
 #include <util/generic/ptr.h>
 #include <util/generic/strbuf.h>
 
-namespace NYql {
-namespace NPureCalc {
+namespace NYql::NPureCalc {
 class TProgramFactory: public IProgramFactory {
 private:
     TProgramFactoryOptions Options_;
@@ -30,9 +29,10 @@ private:
 
 public:
     explicit TProgramFactory(const TProgramFactoryOptions&);
+    TProgramFactory(const TProgramFactoryOptions&, TArrayRef<const NYql::NUdf::TYqlUdfStaticLibrary* const> staticLibraries,
+                    const THashMap<TString, TString>& resources = {});
     ~TProgramFactory() override;
 
-public:
     void AddUdfModule(
         const TStringBuf& moduleName,
         NKikimr::NUdf::TUniquePtr<NKikimr::NUdf::IUdfModule>&& module) override;
@@ -43,5 +43,4 @@ public:
     IPullListWorkerFactoryPtr MakePullListWorkerFactory(const TInputSpecBase&, const TOutputSpecBase&, TString, ETranslationMode, ui16) override;
     IPushStreamWorkerFactoryPtr MakePushStreamWorkerFactory(const TInputSpecBase&, const TOutputSpecBase&, TString, ETranslationMode, ui16) override;
 };
-} // namespace NPureCalc
-} // namespace NYql
+} // namespace NYql::NPureCalc

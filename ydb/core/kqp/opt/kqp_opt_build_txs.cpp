@@ -1,18 +1,20 @@
 #include "kqp_opt_impl.h"
 
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
+#include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/opt/peephole/kqp_opt_peephole.h>
 #include <ydb/core/kqp/opt/physical/kqp_opt_phy.h>
-
-#include <yql/essentials/core/yql_expr_optimize.h>
+#include <ydb/core/protos/table_service_config.pb.h>
 #include <ydb/library/yql/dq/opt/dq_opt.h>
 #include <ydb/library/yql/dq/opt/dq_opt_build.h>
 #include <ydb/library/yql/dq/type_ann/dq_type_ann.h>
+
 #include <yql/essentials/core/services/yql_out_transformers.h>
 #include <yql/essentials/core/services/yql_transform_pipeline.h>
+#include <yql/essentials/core/yql_expr_optimize.h>
+#include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/providers/common/provider/yql_provider.h>
-#include <ydb/core/kqp/gateway/kqp_gateway.h>
-#include <ydb/core/protos/table_service_config.pb.h>
 
 namespace NKikimr::NKqp::NOpt {
 
@@ -54,15 +56,18 @@ TAutoPtr<NYql::IGraphTransformer> CreateKqpBuildPhyStagesTransformer(
 
 class TKqpBuildTxTransformer : public TSyncTransformerBase {
 public:
-    TKqpBuildTxTransformer()
-        : QueryType(EKikimrQueryType::Unspecified)
+    explicit TKqpBuildTxTransformer(const TKikimrConfiguration::TPtr& config)
+        : Config(config)
+        , QueryType(EKikimrQueryType::Unspecified)
         , IsPrecompute(false)
+        , MergeOutputAndEffect(false)
     {
     }
 
-    void Init(EKikimrQueryType queryType, bool isPrecompute) {
+    void Init(EKikimrQueryType queryType, bool isPrecompute, bool mergeOutputAndEffect) {
         QueryType = queryType;
         IsPrecompute = isPrecompute;
+        MergeOutputAndEffect = mergeOutputAndEffect;
     }
 
     TStatus DoTransform(TExprNode::TPtr inputExpr, TExprNode::TPtr& outputExpr, TExprContext& ctx) final {
@@ -72,6 +77,10 @@ public:
         }
 
         YQL_ENSURE(inputExpr->IsList() && inputExpr->ChildrenSize() > 0);
+
+        if (MergeOutputAndEffect) {
+            return DoBuildTxImpl(inputExpr, outputExpr, ctx);
+        }
 
         if (TKqlQueryResult::Match(inputExpr->Child(0))) {
             YQL_CLOG(DEBUG, ProviderKqp) << ">>> TKqpBuildTxTransformer[" << QueryType << "/"
@@ -112,6 +121,44 @@ private:
         }
 
         return EPhysicalTxType::Data;
+    }
+
+    TStatus DoBuildTxImpl(TExprNode::TPtr inputExpr, TExprNode::TPtr& outputExpr, TExprContext& ctx) {
+        auto stages = CollectStages(inputExpr, ctx);
+        Y_DEBUG_ABORT_UNLESS(!stages.empty());
+
+        TKqlQuery query(inputExpr);
+        TMaybeNode<TExprList> txResults;
+        if (!query.Results().Empty()) {
+            txResults = BuildTxResults(query.Results().Ptr(), stages, ctx);
+            if (!txResults) {
+                return TStatus::Error;
+            }
+        } else {
+            txResults = Build<TExprList>(ctx, inputExpr->Pos()).Done();
+        }
+
+        TKqpPhyTxSettings txSettings;
+        txSettings.Type = GetPhyTxType(query.Effects().Empty() && AreAllStagesKqpPure(stages));
+        txSettings.WithEffects = !query.Effects().Empty();
+
+        auto tx = Build<TKqpPhysicalTx>(ctx, inputExpr->Pos())
+            .Stages()
+                .Add(stages)
+                .Build()
+            .Results(txResults.Cast())
+            .ParamBindings()
+                .Build()
+            .Settings(txSettings.BuildNode(ctx, inputExpr->Pos()))
+            .Done();
+
+        auto newTx = ExtractParamsFromTx(tx, ctx);
+        if (!newTx) {
+            return TStatus::Error;
+        }
+
+        outputExpr = newTx.Cast().Ptr();
+        return TStatus(TStatus::Repeat, true);
     }
 
     TStatus DoBuildTxResults(TExprNode::TPtr inputExpr, TExprNode::TPtr& outputExpr, TExprContext& ctx) {
@@ -197,9 +244,27 @@ private:
         return stages;
     }
 
-    static bool AreAllStagesKqpPure(const TVector<TDqPhyStage>& stages) {
+    bool AreAllStagesKqpPure(const TVector<TDqPhyStage>& stages) const {
+        const bool useStateTable = !Config->StreamingAggregationStateTablePath.Get().GetOrElse("").empty();
         // TODO: Avoid lambda analysis here, use sources/sinks for table interaction.
-        return std::all_of(stages.begin(), stages.end(), [](const auto& x) { return IsKqpPureLambda(x.Program()) && IsKqpPureInputs(x.Inputs()); });
+        return std::all_of(stages.begin(), stages.end(), [useStateTable](const auto& stage) {
+            if (!IsKqpPureLambda(stage.Program()) || !IsKqpPureInputs(stage.Inputs())) {
+                return false;
+            }
+
+            if (!useStateTable) {
+                return true;
+            }
+
+            // State table queries yield and require a compute actor, unlike literal execution.
+            return !FindNode(stage.Program().Ptr(), [](const TExprNode::TPtr& node) {
+                if (const auto aggregation = TMaybeNode<TKqpStreamingAggregation>(node)) {
+                    const auto stateTablePath = GetSetting(aggregation.Cast().Settings().Ref(), "state_table_path");
+                    return stateTablePath && !stateTablePath->Tail().Content().empty();
+                }
+                return false;
+            });
+        });
     }
 
     TMaybeNode<TExprList> BuildTxResults(TExprNode::TPtr inputExpr, TVector<TDqPhyStage>& stages,
@@ -396,7 +461,7 @@ private:
             const auto& inputArg = stage.Program().Args().Arg(i);
 
             // Scan inputs that may contain TKqpTxResultBinding
-            if (input.Maybe<TDqSource>() || input.Maybe<TKqpCnStreamLookup>()) {
+            if (input.Maybe<TDqSource>() || input.Maybe<TKqpCnStreamLookup>() || input.Maybe<TKqpCnVectorSearch>()) {
                 collectBindings(input.Ptr());
             }
 
@@ -466,8 +531,10 @@ private:
     }
 
 private:
+    const TKikimrConfiguration::TPtr Config;
     EKikimrQueryType QueryType;
     bool IsPrecompute;
+    bool MergeOutputAndEffect;
 };
 
 TVector<TDqPhyPrecompute> PrecomputeInputs(const TDqStage& stage) {
@@ -499,6 +566,8 @@ TVector<TDqPhyPrecompute> PrecomputeInputs(const TDqStage& stage) {
             collectPrecomputes(maybeSource.Cast().Ptr(), /* checkConnections */ true);
         } else if (auto maybeStreamLookup = input.Maybe<TKqpCnStreamLookup>()) {
             collectPrecomputes(maybeStreamLookup.Cast().Settings().Ptr());
+        } else if (auto maybeVectorSearch = input.Maybe<TKqpCnVectorSearch>()) {
+            collectPrecomputes(maybeVectorSearch.Cast().TopK().Ptr());
         }
     }
 
@@ -508,11 +577,57 @@ TVector<TDqPhyPrecompute> PrecomputeInputs(const TDqStage& stage) {
     return result;
 }
 
+TMaybeNode<TKqlUnsafeTruncate> GetUnsafeTruncate(const TKqlQuery& query) {
+    for (const auto& effect : query.Effects()) {
+        if (auto truncate = effect.Maybe<TKqlUnsafeTruncate>()) {
+            return truncate;
+        }
+    }
+    return {};
+}
+
+TKqpSinkEffect BuildTableTruncateEffect(const TKqlUnsafeTruncate& truncate, TExprContext& ctx) {
+    const auto pos = truncate.Pos();
+    const auto* rowType = ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{});
+    const auto rows = Build<TCoList>(ctx, pos)
+        .ListType(ExpandType(pos, *ctx.MakeType<TListExprType>(rowType), ctx))
+        .Done();
+
+    TDqStageSettings stageSettings;
+    stageSettings.PartitionMode = TDqStageSettings::EPartitionMode::Single;
+
+    // The sink carries the operation in the physical plan. Its executer needs no input rows.
+    const auto stage = Build<TDqStage>(ctx, pos)
+        .Inputs().Build()
+        .Program()
+            .Args({})
+            .Body<TCoToFlow>().Input(rows).Build()
+            .Build()
+        .Outputs()
+            .Add<TDqSink>()
+                .Index().Build("0")
+                .DataSink<TKqpTableSink>()
+                    .Category().Build(KqpTableTruncateSinkName)
+                    .Cluster().Build("db")
+                    .Build()
+                .Settings<TKqpTableTruncateSettings>()
+                    .TablePath(truncate.TablePath())
+                    .Build()
+                .Build()
+            .Build()
+        .Settings(stageSettings.BuildNode(ctx, pos))
+        .Done();
+
+    return Build<TKqpSinkEffect>(ctx, pos)
+        .Stage(stage)
+        .SinkIndex().Build("0")
+        .Done();
+}
+
 class TKqpBuildTxsTransformer : public TSyncTransformerBase {
     class TEffectsInfo {
     public:
         enum class EType {
-            KQP_EFFECT,
             KQP_SINK,
             KQP_BATCH_SINK,
         };
@@ -547,31 +662,29 @@ class TKqpBuildTxsTransformer : public TSyncTransformerBase {
 
 public:
     TKqpBuildTxsTransformer(const TIntrusivePtr<TKqpOptimizeContext>& kqpCtx,
-        const TIntrusivePtr<TKqpBuildQueryContext>& buildCtx, TAutoPtr<IGraphTransformer>&& typeAnnTransformer,
+        const TIntrusivePtr<TKqpBuildQueryContext>& buildCtx,
         TTypeAnnotationContext& typesCtx, TKikimrConfiguration::TPtr& config)
         : KqpCtx(kqpCtx)
         , BuildCtx(buildCtx)
-        , TypeAnnTransformer(std::move(typeAnnTransformer))
     {
-        BuildTxTransformer = new TKqpBuildTxTransformer();
+        BuildTxTransformer = new TKqpBuildTxTransformer(config);
 
         bool enableSpilling = config->GetEnableQueryServiceSpilling() && (kqpCtx->IsGenericQuery() || kqpCtx->IsScanQuery()) && config->SpillingEnabled();
 
         DataTxTransformer = TTransformationPipeline(&typesCtx)
             .AddServiceTransformers()
             .Add(TExprLogTransformer::Sync("TxOpt", NYql::NLog::EComponent::ProviderKqp, NYql::NLog::ELevel::TRACE), "TxOpt")
-            .Add(*TypeAnnTransformer, "TypeAnnotation")
+            .AddTypeAnnotationTransformer()
             .AddPostTypeAnnotation(/* forSubgraph */ true)
             .Add(CreateKqpBuildPhyStagesTransformer(enableSpilling, typesCtx, config->GetBlockChannelsMode()), "BuildPhysicalStages")
-            .Add(CreateKqpPhyOptTransformer(kqpCtx, typesCtx, config,
-                CreateTypeAnnotationTransformer(CreateKqpTypeAnnotationTransformer(kqpCtx->Cluster, kqpCtx->Tables, typesCtx, config), typesCtx)), "KqpPhysicalOptimize")
+            .Add(CreateKqpPhyOptTransformer(kqpCtx, typesCtx), "KqpPhysicalOptimize")
             // TODO(ilezhankin): "BuildWideBlockChannels" transformer is required only for BLOCK_CHANNELS_FORCE mode.
             .Add(CreateKqpBuildWideBlockChannelsTransformer(typesCtx, config->GetBlockChannelsMode()), "BuildWideBlockChannels")
             .Add(*BuildTxTransformer, "BuildPhysicalTx")
             .Add(CreateKqpTxPeepholeTransformer(
-                TypeAnnTransformer.Get(), typesCtx, config,
+                typesCtx, config,
                 /* withFinalStageRules */ config->GetBlockChannelsMode() == NKikimrConfig::TTableServiceConfig_EBlockChannelsMode_BLOCK_CHANNELS_FORCE,
-                {"KqpPeephole-RewriteCrossJoin"}),
+                {"KqpPeephole-RewriteCrossJoin", "KqpPeephole-ChooseHashJoin"}),
                 "Peephole")
             .Build(false);
     }
@@ -583,18 +696,41 @@ public:
 
         TKqlQuery query(inputExpr);
 
-        if (auto status = TryBuildPrecomputeTx(query, outputExpr, ctx)) {
-            return *status;
-        }
+        if (auto truncate = GetUnsafeTruncate(query)) {
+            // The truncate must be the only effect so that no other operations are discarded.
+            YDB_LOG_ENSURE(query.Results().Empty() && query.Effects().Size() == 1,
+                {"results", query.Results().Size()},
+                {"effects", query.Effects().Size()});
 
-        if (!query.Results().Empty()) {
-            auto tx = BuildTx(query.Results().Ptr(), ctx, false);
+            const auto effects = Build<TExprList>(ctx, query.Pos())
+                .Add(BuildTableTruncateEffect(truncate.Cast(), ctx))
+                .Done();
+            const auto sinkQuery = Build<TKqlQuery>(ctx, query.Pos())
+                .Results().Build()
+                .Effects(effects)
+                .Done();
+            auto tx = BuildTx(KqpCtx->Config->GetEnableIndexStreamWrite() ? sinkQuery.Ptr() : effects.Ptr(),
+                ctx, /* isPrecompute */ false);
             if (!tx) {
                 return TStatus::Error;
             }
 
-            BuildCtx->PhysicalTxs.emplace_back(tx.Cast());
+            // Truncate has its own transaction and is never deferred as a regular table write.
+            TKqpPhyTxSettings txSettings;
+            txSettings.Type = EPhysicalTxType::Generic;
+            BuildCtx->PhysicalTxs.emplace_back(Build<TKqpPhysicalTx>(ctx, query.Pos())
+                .InitFrom(tx.Cast())
+                .Settings(txSettings.BuildNode(ctx, query.Pos()))
+                .Done());
 
+            return TStatus::Ok;
+        }
+
+        if (auto status = TryBuildPrecomputeTx(query, outputExpr, ctx)) {
+            return *status;
+        }
+
+        auto updateResultBinding = [this, &ctx](const TKqlQuery& query) {
             for (ui32 i = 0; i < query.Results().Size(); ++i) {
                 const auto& result = query.Results().Item(i);
                 auto binding = Build<TKqpTxResultBinding>(ctx, query.Pos())
@@ -607,15 +743,118 @@ public:
 
                 BuildCtx->QueryResults.emplace_back(std::move(binding));
             }
-        }
+        };
 
-        if (!query.Effects().Empty()) {
-            auto collectedEffects = CollectEffects(query.Effects(), ctx, *KqpCtx);
-            if (!collectedEffects) {
+        if (KqpCtx->Config->GetEnableIndexStreamWrite()) {
+            auto collected = CollectEffects(query.Effects(), query.Results(), ctx, *KqpCtx);
+            if (!collected) {
                 return TStatus::Error;
             }
 
-            for (auto& effects : *collectedEffects) {
+            const auto& updatedResults = collected->UpdatedResults;
+
+            // Determine which result indices are RETURNING (belong to an effects tx).
+            THashSet<ui32> returningResultIndices;
+            for (const auto& group : collected->ReturningResultGroups) {
+                for (ui32 idx : group) {
+                    returningResultIndices.insert(idx);
+                }
+            }
+
+            // Map each result index to (txIndex, localResultIndex) for deferred binding emission.
+            TVector<std::pair<ui32, ui32>> resultTxMapping(updatedResults.size(),
+                {Max<ui32>(), Max<ui32>()});
+
+            // Build reads tx with non-RETURNING results only.
+            {
+                TVector<TKqlQueryResult> readResults;
+                for (ui32 i = 0; i < updatedResults.size(); ++i) {
+                    if (!returningResultIndices.contains(i)) {
+                        resultTxMapping[i] = {BuildCtx->PhysicalTxs.size(), readResults.size()};
+                        readResults.emplace_back(updatedResults[i]);
+                    }
+                }
+
+                if (!readResults.empty()) {
+                    auto resultsQuery = Build<TKqlQuery>(ctx, query.Pos())
+                        .Results()
+                            .Add(readResults)
+                            .Build()
+                        .Effects()
+                            .Build()
+                        .Done();
+
+                    auto tx = BuildTx(resultsQuery.Ptr(), ctx, false);
+                    if (!tx) {
+                        return TStatus::Error;
+                    }
+
+                    BuildCtx->PhysicalTxs.emplace_back(tx.Cast());
+                }
+            }
+
+            // Build effects txs, each carrying its RETURNING results.
+            for (size_t group = 0; group < collected->EffectsGroups.size(); ++group) {
+                auto& effects = collected->EffectsGroups[group];
+                TVector<TKqlQueryResult> effectsResults;
+                for (const ui32 idx : collected->ReturningResultGroups[group]) {
+                    resultTxMapping[idx] = {BuildCtx->PhysicalTxs.size(), effectsResults.size()};
+                    effectsResults.emplace_back(updatedResults[idx]);
+                }
+
+                auto effectsQuery = Build<TKqlQuery>(ctx, query.Pos())
+                    .Results()
+                        .Add(effectsResults)
+                        .Build()
+                    .Effects(effects)
+                    .Done();
+
+                auto tx = BuildTx(effectsQuery.Ptr(), ctx, /* isPrecompute */ false);
+                if (!tx) {
+                    return TStatus::Error;
+                }
+
+                BuildCtx->PhysicalTxs.emplace_back(tx.Cast());
+            }
+
+            // Emit bindings in results order to preserve client-visible result ordering.
+            for (ui32 i = 0; i < updatedResults.size(); ++i) {
+                const auto& [txIndex, localResultIndex] = resultTxMapping[i];
+                YQL_ENSURE(txIndex != Max<ui32>(), "Result " << i << " was not mapped to any physical tx");
+                const auto& result = updatedResults[i];
+                auto binding = Build<TKqpTxResultBinding>(ctx, query.Pos())
+                    .Type(ExpandType(query.Pos(), *result.Value().Ref().GetTypeAnn(), ctx))
+                    .TxIndex()
+                        .Build(ToString(txIndex))
+                    .ResultIndex()
+                        .Build(ToString(localResultIndex))
+                    .Done();
+
+                BuildCtx->QueryResults.emplace_back(std::move(binding));
+            }
+
+            return TStatus::Ok;
+        }
+
+        if (!query.Results().Empty()) {
+            auto tx = BuildTx(query.Results().Ptr(), ctx, false);
+            if (!tx) {
+                return TStatus::Error;
+            }
+
+            BuildCtx->PhysicalTxs.emplace_back(tx.Cast());
+
+            updateResultBinding(query);
+        }
+
+        if (!query.Effects().Empty()) {
+            auto emptyResults = Build<TKqlQueryResultList>(ctx, query.Pos()).Done();
+            auto collected = CollectEffects(query.Effects(), emptyResults, ctx, *KqpCtx);
+            if (!collected) {
+                return TStatus::Error;
+            }
+
+            for (auto& effects : collected->EffectsGroups) {
                 auto tx = BuildTx(effects.Ptr(), ctx, /* isPrecompute */ false);
                 if (!tx) {
                     return TStatus::Error;
@@ -637,8 +876,8 @@ public:
     }
 
 private:
-    static TDqSink GetStageSink(const TKqpSinkEffect& effect) {
-        // (KqpSinkEffect (DqStage (... ((DqSink '0 (DataSink '"kikimr") ...)))) '0)
+    static TMaybeNode<TDqOutputAnnotationBase> GetStageOutput(const TKqpSinkEffect& effect) {
+        // (KqpSinkEffect (DqStage (... ((DqSink|DqTransform '0 (DataSink '"kikimr") ...)))) '0)
         const auto maybeStage = effect.Stage().Maybe<TDqStageBase>();
         YQL_ENSURE(maybeStage);
         const auto stage = maybeStage.Cast();
@@ -646,74 +885,98 @@ private:
         const auto outputs = stage.Outputs().Cast();
         const size_t sinkIndex = FromString(effect.SinkIndex().Value());
         YQL_ENSURE(sinkIndex < outputs.Size());
-        const auto maybeSink = outputs.Item(sinkIndex).Maybe<TDqSink>();
-        YQL_ENSURE(maybeSink);
-        return maybeSink.Cast();
+        return TMaybeNode<TDqOutputAnnotationBase>(outputs.Item(sinkIndex).Ptr());
     }
 
-    std::optional<TVector<TExprList>> CollectEffects(const TExprList& list, TExprContext& ctx, TKqpOptimizeContext& kqpCtx) {
+    static TMaybeNode<TDqSink> GetStageSink(const TKqpSinkEffect& effect) {
+        const auto output = GetStageOutput(effect);
+        if (!output) {
+            return {};
+        }
+        return output.Cast().Maybe<TDqSink>();
+    }
+
+    static TMaybeNode<TKqpTableSinkSettings> GetStageSinkSettings(const TKqpSinkEffect& effect) {
+        const auto output = GetStageOutput(effect);
+        if (!output) {
+            return {};
+        }
+        if (const auto maybeSink = output.Cast().Maybe<TDqSink>()) {
+            return maybeSink.Cast().Settings().Maybe<TKqpTableSinkSettings>();
+        }
+        if (const auto maybeTransform = output.Cast().Maybe<TDqTransform>()) {
+            return maybeTransform.Cast().Settings().Maybe<TKqpTableSinkSettings>();
+        }
+        return {};
+    }
+
+    struct TCollectEffectsResult {
+        TVector<TExprList> EffectsGroups;
+        TVector<TVector<ui32>> ReturningResultGroups; // for each effects group, indices into UpdatedResults
+        TVector<TKqlQueryResult> UpdatedResults;
+    };
+
+    std::optional<TCollectEffectsResult> CollectEffects(
+        const TExprList& list, const TKqlQueryResultList& results,
+        TExprContext& ctx, TKqpOptimizeContext& kqpCtx)
+    {
         TVector<TEffectsInfo> effectsInfos;
         TVector<TKqpSinkEffect> externalEffects;
 
         for (const auto& expr : list) {
-            if (auto sinkEffect = expr.Maybe<TKqpSinkEffect>()) {
-                const auto sinkSettings = GetStageSink(sinkEffect.Cast()).Settings().Maybe<TKqpTableSinkSettings>();
-                if (!sinkSettings) {
-                    externalEffects.emplace_back(sinkEffect.Cast());
-                } else {
-                    // Two table sinks can't be executed in one physical transaction if they write into same table and have same priority.
-
-                    const bool needSingleEffect = sinkSettings.Cast().Mode() == "fill_table"
-                        || sinkSettings.Cast().InconsistentWrite().Value() == "true"sv
-                        || (kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, sinkSettings.Cast().Table().Path()).Metadata->Kind == EKikimrTableKind::Olap);
-
-                    if (needSingleEffect) {
-                        const TStringBuf tablePathId = sinkSettings.Cast().Table().PathId().Value();
-
-                        auto it = std::find_if(
-                            std::begin(effectsInfos),
-                            std::end(effectsInfos),
-                            [&tablePathId](const auto& effectsInfo) {
-                                return effectsInfo.Type == TEffectsInfo::EType::KQP_SINK
-                                    && !effectsInfo.TablesPathIds.contains(tablePathId);
-                            });
-                        if (it == std::end(effectsInfos)) {
-                            effectsInfos.emplace_back();
-                            it = std::prev(std::end(effectsInfos));
-                            it->Type = TEffectsInfo::EType::KQP_SINK;
-                        }
-                        it->TablesPathIds.insert(tablePathId);
-                        it->AddExpr(expr.Ptr());
-                    } else {
-                        auto it = std::find_if(
-                            std::begin(effectsInfos),
-                            std::end(effectsInfos),
-                            [](const auto& effectsInfo) { return effectsInfo.Type == TEffectsInfo::EType::KQP_BATCH_SINK; });
-                        if (it == std::end(effectsInfos)) {
-                            effectsInfos.emplace_back();
-                            it = std::prev(std::end(effectsInfos));
-                            it->Type = TEffectsInfo::EType::KQP_BATCH_SINK;
-                        }
-                        it->AddExpr(expr.Ptr());
-                    }
-                }
+            auto sinkEffect = expr.Maybe<TKqpSinkEffect>();
+            YDB_LOG_ENSURE(sinkEffect);
+            const auto sinkSettings = GetStageSinkSettings(sinkEffect.Cast());
+            if (!sinkSettings) {
+                const auto dqSink = GetStageSink(sinkEffect.Cast());
+                YDB_LOG_ENSURE(dqSink);
+                YDB_LOG_ENSURE(!kqpCtx.UsePessimisticLocks);
+                externalEffects.emplace_back(sinkEffect.Cast());
             } else {
-                // Table effects are executed all in one physical transaction.
-                auto it = std::find_if(
-                    std::begin(effectsInfos),
-                    std::end(effectsInfos),
-                    [](const auto& effectsInfo) { return effectsInfo.Type == TEffectsInfo::EType::KQP_EFFECT; });
-                if (it == std::end(effectsInfos)) {
-                    effectsInfos.emplace_back();
-                    it = std::prev(std::end(effectsInfos));
-                    it->Type = TEffectsInfo::EType::KQP_EFFECT;
+                // Two table sinks can't be executed in one physical transaction if they write into same table and have same priority.
+
+                const bool needSingleEffect = sinkSettings.Cast().Mode() == "fill_table"
+                    || sinkSettings.Cast().InconsistentWrite().Value() == "true"sv
+                    || (kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, sinkSettings.Cast().Table().Path()).Metadata->Kind == EKikimrTableKind::Olap)
+                    || kqpCtx.UsePessimisticLocks;
+
+                // At current time Read Committed (pessimistic locks) support only one effect per query.
+                YDB_LOG_ENSURE(!kqpCtx.UsePessimisticLocks || effectsInfos.empty());
+
+                if (needSingleEffect) {
+                    const TStringBuf tablePathId = sinkSettings.Cast().Table().PathId().Value();
+
+                    auto it = std::find_if(
+                        std::begin(effectsInfos),
+                        std::end(effectsInfos),
+                        [&tablePathId](const auto& effectsInfo) {
+                            return effectsInfo.Type == TEffectsInfo::EType::KQP_SINK
+                                && !effectsInfo.TablesPathIds.contains(tablePathId);
+                        });
+                    if (it == std::end(effectsInfos)) {
+                        effectsInfos.emplace_back();
+                        it = std::prev(std::end(effectsInfos));
+                        it->Type = TEffectsInfo::EType::KQP_SINK;
+                    }
+                    it->TablesPathIds.insert(tablePathId);
+                    it->AddExpr(expr.Ptr());
+                } else {
+                    auto it = std::find_if(
+                        std::begin(effectsInfos),
+                        std::end(effectsInfos),
+                        [](const auto& effectsInfo) { return effectsInfo.Type == TEffectsInfo::EType::KQP_BATCH_SINK; });
+                    if (it == std::end(effectsInfos)) {
+                        effectsInfos.emplace_back();
+                        it = std::prev(std::end(effectsInfos));
+                        it->Type = TEffectsInfo::EType::KQP_BATCH_SINK;
+                    }
+                    it->AddExpr(expr.Ptr());
                 }
-                it->AddExpr(expr.Ptr());
             }
         }
 
         for (const auto& sinkEffect : externalEffects) {
-            // Two external writes can not be in single physical transaction if they use same sink of same stage.
+            // Two external writes cannot be in single physical transaction if they use same sink of same stage.
 
             auto it = std::find_if(
                 effectsInfos.begin(),
@@ -730,7 +993,8 @@ private:
             it->AddExpr(sinkEffect.Ptr());
         }
 
-        TVector<TExprList> results;
+        TCollectEffectsResult collected;
+        TNodeOnNodeOwnedMap allReplaces;
 
         for (const auto& effects : effectsInfos) {
             auto builder = Build<TExprList>(ctx, list.Pos());
@@ -788,8 +1052,14 @@ private:
                 YQL_ENSURE(replaces.emplace(stage.Raw(), stageBuilder.Done().Ptr()).second);
             }
 
+            // Merge replaces into allReplaces for later applying to results.
+            for (auto& [key, value] : replaces) {
+                YQL_ENSURE(allReplaces.emplace(key, value).second,
+                    "Stage replaced in multiple effect groups");
+            }
+
             if (replaces.empty()) {
-                results.emplace_back(effect);
+                collected.EffectsGroups.emplace_back(effect);
             } else {
                 TExprNode::TPtr output;
                 TOptimizeExprSettings settings(nullptr);
@@ -797,21 +1067,79 @@ private:
                 if (RemapExpr(effect.Ptr(), output, replaces, ctx, settings).Level == TStatus::Error) {
                     return std::nullopt;
                 }
-                results.emplace_back(output);
+                collected.EffectsGroups.emplace_back(output);
             }
         }
 
-        return std::move(results);
+        // Apply all stage replaces to results so that TDqCnUnionAll references match rebuilt stages.
+        if (allReplaces.empty()) {
+            for (ui32 i = 0; i < results.Size(); ++i) {
+                collected.UpdatedResults.emplace_back(results.Item(i));
+            }
+        } else {
+            TExprNode::TPtr updatedResultsNode;
+            TOptimizeExprSettings settings(nullptr);
+            settings.VisitLambdas = false;
+            if (RemapExpr(results.Ptr(), updatedResultsNode, allReplaces, ctx, settings).Level == TStatus::Error) {
+                return std::nullopt;
+            }
+            TKqlQueryResultList updatedResults(updatedResultsNode);
+            for (const auto& result : updatedResults) {
+                collected.UpdatedResults.emplace_back(result);
+            }
+        }
+
+        // For each effects group, find which RETURNING results belong to it.
+        // A result may have consumer stages after a ReturningSink (for example,
+        // a projection over its physical output), so match every reachable stage.
+        // After replaces, stages in EffectsGroups and UpdatedResults are consistent.
+        THashMap<const TExprNode*, TVector<ui32>> rebuiltStageToResults;
+        for (ui32 i = 0; i < collected.UpdatedResults.size(); ++i) {
+            VisitExpr(collected.UpdatedResults[i].Value().Ptr(), [](const TExprNode::TPtr& node) {
+                return !node->IsLambda();
+            }, [&](const TExprNode::TPtr& node) {
+                if (const auto maybeStage = TMaybeNode<TDqStageBase>(node)) {
+                    rebuiltStageToResults[maybeStage.Cast().Raw()].push_back(i);
+                }
+                return true;
+            });
+        }
+
+        for (const auto& effectsGroup : collected.EffectsGroups) {
+            TVector<ui32> returningIndices;
+            THashSet<ui32> seenReturningIndices;
+            VisitExpr(effectsGroup.Ptr(), [](const TExprNode::TPtr& node) {
+                return !node->IsLambda();
+            }, [&](const TExprNode::TPtr& node) {
+                if (auto sinkEffect = TMaybeNode<TKqpSinkEffect>(node)) {
+                    const auto stage = sinkEffect.Cast().Stage();
+                    auto it = rebuiltStageToResults.find(stage.Raw());
+                    if (it != rebuiltStageToResults.end()) {
+                        for (ui32 idx : it->second) {
+                            if (seenReturningIndices.insert(idx).second) {
+                                returningIndices.push_back(idx);
+                            }
+                        }
+                    }
+                }
+                return true;
+            });
+            collected.ReturningResultGroups.emplace_back(std::move(returningIndices));
+        }
+
+        return collected;
     }
 
     bool HasTableEffects(const TExprList& effectsList) const {
         for (const TExprBase& effect : effectsList) {
-            if (auto maybeSinkEffect = effect.Maybe<TKqpSinkEffect>()) {
-                auto dataSink = TCoDataSink(GetStageSink(maybeSinkEffect.Cast()).DataSink().Ptr());
-                if (dataSink.Category() == YdbProviderName || dataSink.Category() == KikimrProviderName) {
-                    return true;
-                }
-            } else { // Not a SinkEffect, => a YDB table effect
+            auto maybeSinkEffect = effect.Maybe<TKqpSinkEffect>();
+            YDB_LOG_ENSURE(maybeSinkEffect);
+            // Both TDqSink and TDqTransform derive from TDqOutputAnnotationBase,
+            // so the DataSink is read from the base uniformly for sinks and transforms.
+            const auto output = GetStageOutput(maybeSinkEffect.Cast());
+            YDB_LOG_ENSURE(output);
+            auto dataSink = TCoDataSink(output.Cast().DataSink().Ptr());
+            if (dataSink.Category() == YdbProviderName || dataSink.Category() == KikimrProviderName) {
                 return true;
             }
         }
@@ -919,7 +1247,6 @@ private:
             }
 
             // precompute stage _NOT_IN_ dependant stages
-            YQL_ENSURE(!IsKqpEffectsStage(TDqStage(ptr)));
             phaseStagesMap.emplace(raw, ptr);
         }
 
@@ -958,11 +1285,19 @@ private:
         }
         Y_DEBUG_ABORT_UNLESS(phaseResults.size() == computedInputs.size());
 
-        auto phaseResultsNode = Build<TKqlQueryResultList>(ctx, query.Pos())
-            .Add(phaseResults)
-            .Done();
+        auto phaseQueryNode = KqpCtx->Config->GetEnableIndexStreamWrite()
+            ? Build<TKqlQuery>(ctx, query.Pos())
+                .Results()
+                    .Add(phaseResults)
+                    .Build()
+                .Effects()
+                    .Build()
+                .Done().Ptr()
+            : Build<TKqlQueryResultList>(ctx, query.Pos())
+                .Add(phaseResults)
+                .Done().Ptr();
 
-        auto tx = BuildTx(phaseResultsNode.Ptr(), ctx, /* isPrecompute */ true);
+        auto tx = BuildTx(phaseQueryNode, ctx, /* isPrecompute */ true);
 
         if (!tx.IsValid()) {
             return TStatus::Error;
@@ -995,7 +1330,10 @@ private:
         auto& transformer = *DataTxTransformer;
 
         transformer.Rewind();
-        BuildTxTransformer->Init(KqpCtx->QueryCtx->Type, isPrecompute);
+        BuildTxTransformer->Init(
+            KqpCtx->QueryCtx->Type,
+            isPrecompute,
+            KqpCtx->Config->GetEnableIndexStreamWrite());
         auto expr = result;
 
         while (true) {
@@ -1013,18 +1351,17 @@ private:
 private:
     TIntrusivePtr<TKqpOptimizeContext> KqpCtx;
     TIntrusivePtr<TKqpBuildQueryContext> BuildCtx;
-    TAutoPtr<IGraphTransformer> TypeAnnTransformer;
     TAutoPtr<TKqpBuildTxTransformer> BuildTxTransformer;
     TAutoPtr<IGraphTransformer> DataTxTransformer;
 };
 
-} // namespace
+} // anonymous namespace
 
 TAutoPtr<IGraphTransformer> CreateKqpBuildTxsTransformer(const TIntrusivePtr<TKqpOptimizeContext>& kqpCtx,
-    const TIntrusivePtr<TKqpBuildQueryContext>& buildCtx, TAutoPtr<IGraphTransformer>&& typeAnnTransformer,
+    const TIntrusivePtr<TKqpBuildQueryContext>& buildCtx,
     TTypeAnnotationContext& typesCtx, TKikimrConfiguration::TPtr& config)
 {
-    return new TKqpBuildTxsTransformer(kqpCtx, buildCtx, std::move(typeAnnTransformer), typesCtx, config);
+    return new TKqpBuildTxsTransformer(kqpCtx, buildCtx, typesCtx, config);
 }
 
 } // namespace NKikimr::NKqp::NOpt

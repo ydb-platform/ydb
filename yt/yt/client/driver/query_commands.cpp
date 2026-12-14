@@ -126,6 +126,12 @@ void TAbortQueryCommand::DoExecute(ICommandContextPtr context)
 void TGetQueryResultCommand::Register(TRegistrar registrar)
 {
     registrar.Parameter("query_id", &TThis::QueryId);
+    registrar.ParameterWithUniversalAccessor<bool>(
+        "use_raw_result",
+        [] (TThis* command) -> auto& {
+            return command->Options.UseRawResult;
+        })
+        .Default(false);
     registrar.Parameter("result_index", &TThis::ResultIndex)
         .Default(0);
     registrar.ParameterWithUniversalAccessor<std::string>(
@@ -149,6 +155,13 @@ void TGetQueryResultCommand::DoExecute(ICommandContextPtr context)
 void TReadQueryResultCommand::Register(TRegistrar registrar)
 {
     registrar.Parameter("query_id", &TThis::QueryId);
+
+    registrar.ParameterWithUniversalAccessor<bool>(
+        "use_raw_result",
+        [] (TThis* command) -> auto& {
+            return command->Options.UseRawResult;
+        })
+        .Default(false);
 
     registrar.Parameter("result_index", &TThis::ResultIndex)
         .Default(0);
@@ -221,6 +234,13 @@ void TGetQueryCommand::Register(TRegistrar registrar)
             return command->Options.QueryTrackerStage;
         })
         .Optional(/*init*/ false);
+
+    registrar.ParameterWithUniversalAccessor<IMapNodePtr>(
+        "progress_options",
+        [] (TThis* command) -> auto& {
+            return command->Options.ProgressOptions;
+        })
+        .Optional(/*init*/ false);
 }
 
 void TGetQueryCommand::DoExecute(ICommandContextPtr context)
@@ -291,7 +311,7 @@ void TListQueriesCommand::Register(TRegistrar registrar)
         })
         .Optional(/*init*/ false);
 
-    registrar.ParameterWithUniversalAccessor<std::optional<TString>>(
+    registrar.ParameterWithUniversalAccessor<std::optional<std::string>>(
         "filter",
         [] (TThis* command) -> auto& {
             return command->Options.SubstrFilter;
@@ -461,8 +481,7 @@ void TGetQueryDeclaredParametersInfoCommand::Register(TRegistrar registrar)
         "engine",
         [] (TThis* command) -> auto& {
             return command->Options.Engine;
-        })
-        .Optional(/*init*/ false);
+        });
 
     registrar.ParameterWithUniversalAccessor<TYsonString>(
         "settings",

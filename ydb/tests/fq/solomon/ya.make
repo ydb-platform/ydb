@@ -1,10 +1,15 @@
 PY3TEST()
 
+STYLE_PYTHON()
+
 TEST_SRCS(
     test.py
 )
 
 SIZE(MEDIUM)
+IF (SANITIZER_TYPE)
+    REQUIREMENTS(cpu:2)
+ENDIF()
 
 NO_CHECK_IMPORTS()
 
@@ -21,8 +26,14 @@ DATA(
 INCLUDE(${ARCADIA_ROOT}/ydb/library/yql/tools/solomon_emulator/recipe/recipe.inc)
 
 PEERDIR(
+    ydb/library/yql/tools/solomon_emulator/testing
     ydb/tests/fq/tools
+    ydb/tests/library
     yql/essentials/tests/common/test_framework
 )
 
 END()
+
+RECURSE_FOR_TESTS(
+    scalar_write
+)

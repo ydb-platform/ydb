@@ -32,6 +32,13 @@ def add_stage_start_to_environ(stage_name):
 RETRIES = 5
 HASH_PREFIX = 10
 
+# Matches devtools/ya/core/error/__init__.py ExitCodes.INFRASTRUCTURE_ERROR
+YA_BIN_DOWNLOAD_ERROR_EXIT_CODE = 12
+
+
+class YaBinDownloadError(Exception):
+    """Network-related failure while downloading ya-bin (DNS, connection, timeout, HTTP error, corrupted transfer)."""
+
 REGISTRY_ENDPOINT = os.environ.get("YA_REGISTRY_ENDPOINT", "https://devtools-registry.s3.yandex.net")
 
 # Please do not change this dict, it is updated automatically
@@ -39,33 +46,33 @@ REGISTRY_ENDPOINT = os.environ.get("YA_REGISTRY_ENDPOINT", "https://devtools-reg
 PLATFORM_MAP = {
     "data": {
         "win32": {
-            "md5": "b17a5f200019b75e790182b7322c017f",
+            "md5": "802f37b51a1947856d624887252168a9",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/11063273883"
+                f"{REGISTRY_ENDPOINT}/14465419450"
             ]
         },
         "darwin": {
-            "md5": "2f6808a27b18ce57a4587b1cc305bd3b",
+            "md5": "dad3f6a5d0e8eb1520e9667362e8cbf5",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/11063271349"
+                f"{REGISTRY_ENDPOINT}/14465415970"
             ]
         },
         "darwin-arm64": {
-            "md5": "28291a226790525c37da040eeb6e8eed",
+            "md5": "474fa029ab9fd097e24bda4bbab76f57",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/11063269223"
+                f"{REGISTRY_ENDPOINT}/14465412670"
             ]
         },
         "linux-aarch64": {
-            "md5": "d8c130916fd93cdcaf65bdfc0b757b2c",
+            "md5": "ee4bbfe8544cf9ff70b5e4ecbe67d01c",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/11063266691"
+                f"{REGISTRY_ENDPOINT}/14465409391"
             ]
         },
         "linux": {
-            "md5": "1d59ead7562ab6cc967b43a4a041ec8f",
+            "md5": "dab48fbf53867ea752ab25146b4a57b6",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/11063276733"
+                f"{REGISTRY_ENDPOINT}/14465423025"
             ]
         }
     }
@@ -180,13 +187,19 @@ def _fetch(url, into):
     md5 = hashlib.md5()
     sys.stderr.write('Downloading %s ' % url)
     sys.stderr.flush()
-    conn = urlopen(request, timeout=10)
+    try:
+        conn = urlopen(request, timeout=10)
+    except Exception as e:
+        raise YaBinDownloadError('Failed to connect to {}: {}'.format(url, e))
     sys.stderr.write('[')
     sys.stderr.flush()
     try:
         with open(into, 'wb') as f:
             while True:
-                block = conn.read(1024 * 1024)
+                try:
+                    block = conn.read(1024 * 1024)
+                except Exception as e:
+                    raise YaBinDownloadError('Failed to download {}: {}'.format(url, e))
                 sys.stderr.write('.')
                 sys.stderr.flush()
                 if block:
@@ -206,8 +219,17 @@ def _atomic_fetch(url, into, md5):
     try:
         real_md5 = _fetch(url, tmp_dest)
         if real_md5 != md5:
-            raise Exception('MD5 mismatched: %s differs from %s' % (real_md5, md5))
-        os.rename(tmp_dest, into)
+            # Treat checksum mismatch as a network problem: it means the transfer was corrupted or truncated
+            raise YaBinDownloadError('MD5 mismatched: %s differs from %s' % (real_md5, md5))
+        try:
+            os.rename(tmp_dest, into)
+        except OSError as e:
+            import errno
+            # EEXIST - windows: a concurrent ya has already fetched the same file.
+            # The name is the md5 of the content, so the existing file is identical - keep it.
+            # On POSIX rename() replaces the target silently and never gets here.
+            if e.errno != errno.EEXIST:
+                raise
         sys.stderr.write('OK\n')
     except Exception as e:
         sys.stderr.write('ERROR: ' + str(e) + '\n')
@@ -284,8 +306,8 @@ def _get_dir(urls, md5, ya_name):
             os.rename(tmp_dir, dest_dir)
         except OSError as e:
             import errno
-
-            if e.errno != errno.ENOTEMPTY:
+            # EEXIST - windows, ENOTEMPTY - linux, EEXIST is also permitted by POSIX
+            if e.errno not in (errno.ENOTEMPTY, errno.EEXIST):
                 raise
 
         return dest_dir
@@ -327,7 +349,12 @@ def main():
         """match by max prefix length, prefer shortest"""
 
         def _key_for_platform(platform):
-            return len(os.path.commonprefix([target_platform, platform])), -len(platform)
+            prefix_length = 0
+            for target_char, platform_char in zip(target_platform, platform):
+                if target_char != platform_char:
+                    break
+                prefix_length += 1
+            return prefix_length, -len(platform)
 
         return _key_for_platform
 
@@ -375,6 +402,9 @@ def main():
 if __name__ == '__main__':
     try:
         main()
+    except YaBinDownloadError as e:
+        sys.stderr.write('ERROR: ' + str(e) + '\n')
+        sys.exit(YA_BIN_DOWNLOAD_ERROR_EXIT_CODE)
     except Exception as e:
         sys.stderr.write('ERROR: ' + str(e) + '\n')
         from traceback import format_exc

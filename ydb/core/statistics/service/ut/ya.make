@@ -1,15 +1,10 @@
 UNITTEST_FOR(ydb/core/statistics/service)
 
 FORK_SUBTESTS()
+SPLIT_FACTOR(40)
 
-SPLIT_FACTOR(60)
-
-IF (WITH_VALGRIND)
-    SIZE(LARGE)
-    TAG(ya:fat)
-ELSE()
-    SIZE(MEDIUM)
-ENDIF()
+REQUIREMENTS(cpu:1)
+SIZE(MEDIUM)
 
 YQL_LAST_ABI_VERSION()
 
@@ -30,7 +25,3 @@ SRCS(
 )
 
 END()
-
-RECURSE_FOR_TESTS(
-    ut_aggregation
-)

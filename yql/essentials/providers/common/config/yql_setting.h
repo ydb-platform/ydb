@@ -7,8 +7,7 @@
 #include <util/generic/maybe.h>
 #include <util/generic/yexception.h>
 
-namespace NYql {
-namespace NCommon {
+namespace NYql::NCommon {
 
 const TString ALL_CLUSTERS = "$all";
 
@@ -21,19 +20,18 @@ enum class EConfSettingType {
 template <typename TType, EConfSettingType SettingType = EConfSettingType::Dynamic>
 class TConfSetting {
 public:
+    using TValueType = TType;
+
     TConfSetting() = default;
-    explicit TConfSetting(const TType& value) {
-        PerClusterValue_[ALL_CLUSTERS] = value;
-    }
     TConfSetting(const TConfSetting&) = default;
     TConfSetting(TConfSetting&&) = default;
     ~TConfSetting() = default;
 
-    bool IsRuntime() const {
+    static constexpr bool IsRuntime() {
         return SettingType == EConfSettingType::Dynamic;
     }
 
-    bool IsPerCluster() const {
+    static constexpr bool IsPerCluster() {
         return SettingType == EConfSettingType::Dynamic || SettingType == EConfSettingType::StaticPerCluster;
     }
 
@@ -92,20 +90,18 @@ private:
 template <typename TType>
 class TConfSetting<TType, EConfSettingType::Static> {
 public:
+    using TValueType = TType;
+
     TConfSetting() = default;
-    explicit TConfSetting(const TType& value)
-        : Value_(value)
-    {
-    }
     TConfSetting(const TConfSetting&) = default;
     TConfSetting(TConfSetting&&) = default;
     ~TConfSetting() = default;
 
-    bool IsRuntime() const {
+    static constexpr bool IsRuntime() {
         return false;
     }
 
-    bool IsPerCluster() const {
+    static constexpr bool IsPerCluster() {
         return false;
     }
 
@@ -123,7 +119,7 @@ public:
     TConfSetting& operator=(const TConfSetting&) = default;
     TConfSetting& operator=(TConfSetting&&) = default;
 
-    TMaybe<TType> Get() const {
+    const TMaybe<TType>& Get() const {
         return Value_;
     }
 
@@ -139,5 +135,4 @@ private:
     TMaybe<TType> Value_;
 };
 
-} // namespace NCommon
-} // namespace NYql
+} // namespace NYql::NCommon

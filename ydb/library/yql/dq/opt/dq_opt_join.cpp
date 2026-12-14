@@ -18,10 +18,12 @@ namespace {
 
 struct TJoinInputDesc {
     TJoinInputDesc(TMaybe<THashSet<TStringBuf>> labels, const TExprBase& input,
-        TSet<std::pair<TStringBuf, TStringBuf>>&& keys)
+        TSet<std::pair<TStringBuf, TStringBuf>>&& keys, const TStreamingConstraintNode* streaming)
         : Labels(labels)
         , Input(input)
-        , Keys(std::move(keys)) {}
+        , Keys(std::move(keys))
+        , Streaming(streaming)
+    {}
 
     bool IsRealTable() const {
         return Labels.Defined();
@@ -30,7 +32,17 @@ struct TJoinInputDesc {
     TMaybe<THashSet<TStringBuf>> Labels; // defined for real table input only, empty otherwise
     TExprBase Input;
     TSet<std::pair<TStringBuf, TStringBuf>> Keys; // set of (label, column_name) pairs in this input
+    const TStreamingConstraintNode* Streaming = nullptr;
 };
+
+TString FormatJoinType(TStringBuf joinType, TStringBuf prefix) {
+    if (joinType == prefix) {
+        return to_upper(TString(joinType));
+    }
+
+    joinType.SkipPrefix(prefix);
+    return TStringBuilder() << to_upper(TString(prefix)) << " " << to_upper(TString(joinType));
+}
 
 void CollectJoinColumns(const TExprBase& joinSettings, THashMap<TStringBuf, TVector<TStringBuf>>* columnsToRename,
     THashSet<TStringBuf>* columnsToDrop)
@@ -133,8 +145,9 @@ TMaybe<TJoinInputDesc> BuildDqJoin(
     TExprContext& ctx,
     const TTypeAnnotationContext& typeCtx,
     TVector<TString>& subtreeLabels,
-    const NYql::TOptimizerHints& hints,
-    bool useCBO
+    const TEquiJoinCallbacks& callbacks,
+    bool useCBO,
+    bool& hasErrors
 )
 {
     TMaybe<TJoinInputDesc> left;
@@ -147,7 +160,7 @@ TMaybe<TJoinInputDesc> BuildDqJoin(
         leftLabel = joinTuple.LeftScope().Cast<TCoAtom>().Value();
         YQL_ENSURE(left, "unknown scope " << joinTuple.LeftScope().Cast<TCoAtom>().Value());
     } else {
-        left = BuildDqJoin(joinTuple.LeftScope().Cast<TCoEquiJoinTuple>(), inputs, mode, ctx, typeCtx, lhsLabels, hints, useCBO);
+        left = BuildDqJoin(joinTuple.LeftScope().Cast<TCoEquiJoinTuple>(), inputs, mode, ctx, typeCtx, lhsLabels, callbacks, useCBO, hasErrors);
         if (!left) {
             return {};
         }
@@ -161,7 +174,7 @@ TMaybe<TJoinInputDesc> BuildDqJoin(
         rightLabel = joinTuple.RightScope().Cast<TCoAtom>().Value();
         YQL_ENSURE(right, "unknown scope " << joinTuple.RightScope().Cast<TCoAtom>().Value());
     } else {
-        right = BuildDqJoin(joinTuple.RightScope().Cast<TCoEquiJoinTuple>(), inputs, mode, ctx, typeCtx, rhsLabels, hints, useCBO);
+        right = BuildDqJoin(joinTuple.RightScope().Cast<TCoEquiJoinTuple>(), inputs, mode, ctx, typeCtx, rhsLabels, callbacks, useCBO, hasErrors);
         if (!right) {
             return {};
         }
@@ -172,20 +185,20 @@ TMaybe<TJoinInputDesc> BuildDqJoin(
 
     auto options = joinTuple.Options();
     auto linkSettings = GetEquiJoinLinkSettings(options.Ref());
-    for (auto& hint: hints.JoinAlgoHints->Hints) {
-        if (
-            std::unordered_set<std::string>(hint.JoinLabels.begin(), hint.JoinLabels.end()) ==
-            std::unordered_set<std::string>(subtreeLabels.begin(), subtreeLabels.end())
-        ) {
-            linkSettings.JoinAlgo = hint.Algo;
-            hint.Applied = true;
+    if (callbacks.GetAlgoHint) {
+        auto algo = callbacks.GetAlgoHint(subtreeLabels);
+        if (algo != EJoinAlgoType::Undefined) {
+            linkSettings.JoinAlgo = algo;
+            if (callbacks.OnAlgoHintApplied) {
+                callbacks.OnAlgoHintApplied(subtreeLabels);
+            }
         }
     }
     YQL_ENSURE(linkSettings.JoinAlgo != EJoinAlgoType::StreamLookupJoin || typeCtx.StreamLookupJoin, "Unsupported join strategy: streamlookup");
 
     if (linkSettings.JoinAlgo == EJoinAlgoType::MapJoin) {
         mode = EHashJoinMode::Map;
-    } else if (linkSettings.JoinAlgo == EJoinAlgoType::GraceJoin) {
+    } else if (linkSettings.JoinAlgo == EJoinAlgoType::GraceJoin || linkSettings.JoinAlgo == EJoinAlgoType::ReverseBlockJoin) {
         mode = EHashJoinMode::GraceAndSelf;
     }
 
@@ -199,6 +212,36 @@ TMaybe<TJoinInputDesc> BuildDqJoin(
     }
     if (joinType != TStringBuf("LeftOnly") && joinType != TStringBuf("LeftSemi")) {
         resultKeys.insert(right->Keys.begin(), right->Keys.end());
+    }
+
+    const auto* lStreaming = left->Streaming;
+    const auto* rStreaming = right->Streaming;
+    if (lStreaming || rStreaming) {
+        if (!IsIn({EJoinAlgoType::Undefined, EJoinAlgoType::MapJoin, EJoinAlgoType::StreamLookupJoin}, linkSettings.JoinAlgo)) {
+            ctx.AddError(TIssue(ctx.GetPosition(joinTuple.Pos()), TStringBuilder() << "Unsupported join strategy: " << linkSettings.JoinAlgo << " for streaming inputs"));
+            hasErrors = true;
+            return {};
+        }
+
+        mode = EHashJoinMode::Map;
+
+        if (joinType.StartsWith("Left") && rStreaming) {
+            ctx.AddError(TIssue(ctx.GetPosition(joinTuple.Pos()), TStringBuilder() << "Streaming right input is not supported for " << FormatJoinType(joinType, "Left"sv) << " join"));
+            hasErrors = true;
+            return {};
+        }
+
+        if (joinType.StartsWith("Right") && lStreaming) {
+            ctx.AddError(TIssue(ctx.GetPosition(joinTuple.Pos()), TStringBuilder() << "Streaming left input is not supported for " << FormatJoinType(joinType, "Right"sv) << " join"));
+            hasErrors = true;
+            return {};
+        }
+
+        if (lStreaming && rStreaming) {
+            ctx.AddError(TIssue(ctx.GetPosition(joinTuple.Pos()), "Join of two streaming inputs is not supported"));
+            hasErrors = true;
+            return {};
+        }
     }
 
     auto leftTableLabel = left->IsRealTable() ? (left->Labels->size() > 1 ? CreateLabelList(*(left->Labels), left->Input.Pos(), ctx)
@@ -259,6 +302,12 @@ TMaybe<TJoinInputDesc> BuildDqJoin(
     }
 
     bool needAnyJoinFallback = linkSettings.JoinAlgo != EJoinAlgoType::StreamLookupJoin && (EHashJoinMode::Off == mode || EHashJoinMode::Map == mode);
+
+    if (needAnyJoinFallback && ((leftAny && lStreaming) || (rightAny && rStreaming))) {
+        ctx.AddError(TIssue(ctx.GetPosition(joinTuple.Pos()), "Using ANY JOIN is not supported for streaming inputs"));
+        hasErrors = true;
+        return {};
+    }
 
     auto dqJoinBuilder =
         Build<TDqJoin>(ctx, joinTuple.Pos())
@@ -335,7 +384,7 @@ TMaybe<TJoinInputDesc> BuildDqJoin(
 
     if ((linkSettings.JoinAlgo != EJoinAlgoType::StreamLookupJoin && (EHashJoinMode::Off == mode || EHashJoinMode::Map == mode)) || !(leftAny || rightAny || !linkSettings.JoinAlgoOptions.empty())) {
         auto dqJoin = dqJoinBuilder.Done();
-        return TJoinInputDesc(Nothing(), dqJoin, std::move(resultKeys));
+        return TJoinInputDesc(Nothing(), dqJoin, std::move(resultKeys), lStreaming ? lStreaming : rStreaming);
     } else {
         TVector<TCoAtom> flags;
         if (leftAny) {
@@ -363,7 +412,7 @@ TMaybe<TJoinInputDesc> BuildDqJoin(
                     .Add(flags)
                 .Build();
 
-        return TJoinInputDesc(Nothing(), dqJoin.Done(), std::move(resultKeys));
+        return TJoinInputDesc(Nothing(), dqJoin.Done(), std::move(resultKeys), lStreaming ? lStreaming : rStreaming);
     }
 }
 
@@ -398,7 +447,7 @@ TMaybe<TJoinInputDesc> PrepareJoinInput(const TCoEquiJoinInput& input) {
         }
     }
 
-    return TJoinInputDesc(labels, input.List(), std::move(keys));
+    return TJoinInputDesc(labels, input.List(), std::move(keys), input.List().Ref().GetConstraint<TStreamingConstraintNode>());
 }
 
 TStringBuf RotateRightJoinType(TStringBuf joinType) {
@@ -446,7 +495,7 @@ std::pair<TVector<TCoAtom>, TVector<TCoAtom>> GetJoinKeys(const TDqJoin& join, T
 }
 
 TDqJoinBase DqMakePhyMapJoin(const TDqJoin& join, const TExprBase& leftInput, const TExprBase& rightInput,
-    TExprContext& ctx, bool useGraceCore)
+    TExprContext& ctx, bool useGraceCore, bool useScalarHashJoin)
 {
     static const std::set<std::string_view> supportedTypes = {"Inner"sv, "Left"sv, "LeftOnly"sv, "LeftSemi"sv};
     auto joinType = join.JoinType().Value();
@@ -471,7 +520,24 @@ TDqJoinBase DqMakePhyMapJoin(const TDqJoin& join, const TExprBase& leftInput, co
     auto leftFilteredInput = BuildSkipNullKeys(ctx, join.Pos(), leftInput, leftFilterKeys);
     auto rightFilteredInput = BuildSkipNullKeys(ctx, join.Pos(), rightInput, rightFilterKeys);
 
-    if (useGraceCore) {
+    if (useScalarHashJoin) {
+        return Build<TDqPhyScalarHashJoin>(ctx, join.Pos())
+            .LeftInput(leftFilteredInput)
+            .LeftLabel(join.LeftLabel())
+            .RightInput(rightFilteredInput)
+            .RightLabel(join.RightLabel())
+            .JoinType(join.JoinType())
+            .JoinKeys(join.JoinKeys())
+            .LeftJoinKeyNames(join.LeftJoinKeyNames())
+            .RightJoinKeyNames(join.RightJoinKeyNames())
+            .Settings()
+                .Add<TCoNameValueTuple>()
+                    .Name().Build("MapJoin")
+                    .Value<TCoAtom>().Build("true")
+                    .Build()
+                .Build()
+            .Done();
+    } else if (useGraceCore) {
         auto flags = Build<TCoAtomList>(ctx, join.Pos())
             .Add<TCoAtom>().Value("Broadcast").Build()
             .Done();
@@ -501,7 +567,7 @@ TDqJoinBase DqMakePhyMapJoin(const TDqJoin& join, const TExprBase& leftInput, co
     }
 }
 
-} // namespace
+} // anonymous namespace
 
 // used in yql_dq_recapture.cpp
 bool CheckJoinColumns(const TExprBase& node) {
@@ -516,16 +582,16 @@ bool CheckJoinColumns(const TExprBase& node) {
     }
 }
 
-TExprBase DqRewriteEquiJoin(
+TMaybeNode<TExprBase> DqRewriteEquiJoin(
     const TExprBase& node,
     EHashJoinMode mode,
     bool useCBO,
     TExprContext& ctx,
     TTypeAnnotationContext& typeCtx,
-    const TOptimizerHints& hints
+    const TEquiJoinCallbacks& callbacks
 ) {
     int dummyJoinCounter = 0;
-    return DqRewriteEquiJoin(node, mode, useCBO, ctx, typeCtx, dummyJoinCounter, hints);
+    return DqRewriteEquiJoin(node, mode, useCBO, ctx, typeCtx, dummyJoinCounter, callbacks);
 }
 
 /**
@@ -533,14 +599,14 @@ TExprBase DqRewriteEquiJoin(
  * physical stages with join operators.
  * Potentially this optimizer can also perform joins reorder given cardinality information.
  */
-TExprBase DqRewriteEquiJoin(
+TMaybeNode<TExprBase> DqRewriteEquiJoin(
     const TExprBase& node,
     EHashJoinMode mode,
     bool useCBO,
     TExprContext& ctx,
     TTypeAnnotationContext& typeCtx,
     int& joinCounter,
-    const TOptimizerHints& hints
+    const TEquiJoinCallbacks& callbacks
 ) {
     if (!node.Maybe<TCoEquiJoin>()) {
         return node;
@@ -561,13 +627,21 @@ TExprBase DqRewriteEquiJoin(
 
     auto joinTuple = equiJoin.Arg(equiJoin.ArgCount() - 2).Cast<TCoEquiJoinTuple>();
     TVector<TString> dummy;
-    auto result = BuildDqJoin(joinTuple, inputs, mode, ctx, typeCtx, dummy, hints, useCBO);
+    bool hasErrors = false;
+    auto result = BuildDqJoin(joinTuple, inputs, mode, ctx, typeCtx, dummy, callbacks, useCBO, hasErrors);
     if (!result) {
+        if (hasErrors) {
+            return {};
+        }
         return node;
     }
 
-    auto equiJoinStats = typeCtx.GetStats(equiJoin.Raw());
-    typeCtx.SetStats(result->Input.Raw(), equiJoinStats);
+    if (callbacks.TransferStats) {
+        callbacks.TransferStats(equiJoin.Raw(), result->Input.Raw());
+    } else {
+        auto equiJoinStats = typeCtx.GetStats(equiJoin.Raw());
+        typeCtx.SetStats(result->Input.Raw(), equiJoinStats);
+    }
 
     THashMap<TStringBuf, TVector<TStringBuf>> columnsToRename;
     THashSet<TStringBuf> columnsToDrop;
@@ -702,11 +776,11 @@ TExprBase DqRewriteRightJoinToLeft(const TExprBase node, TExprContext& ctx) {
             .Value(RotateRightJoinType(dqJoin.JoinType().Value()))
             .Build()
         .JoinKeys(joinKeysBuilder.Done())
-        .LeftJoinKeyNames(dqJoin.LeftJoinKeyNames())
-        .RightJoinKeyNames(dqJoin.RightJoinKeyNames())
+        .LeftJoinKeyNames(dqJoin.RightJoinKeyNames())
+        .RightJoinKeyNames(dqJoin.LeftJoinKeyNames())
         .JoinAlgo(dqJoin.JoinAlgo())
-        .ShuffleLeftSideBy(dqJoin.ShuffleLeftSideBy())
-        .ShuffleRightSideBy(dqJoin.ShuffleRightSideBy())
+        .ShuffleLeftSideBy(dqJoin.ShuffleRightSideBy())
+        .ShuffleRightSideBy(dqJoin.ShuffleLeftSideBy())
         .JoinAlgoOptions(dqJoin.JoinAlgoOptions())
         .Flags(newFlags)
         .Done();
@@ -773,7 +847,102 @@ TExprBase DqRewriteLeftPureJoin(const TExprBase node, TExprContext& ctx, const T
         .Done();
 }
 
-TExprBase DqBuildPhyJoin(const TDqJoin& join, bool pushLeftStage, TExprContext& ctx, IOptimizationContext& optCtx, bool useGraceCoreForMap, bool buildCollectStage) {
+namespace {
+
+bool IsScalarColumnType(const TTypeAnnotationNode* type) {
+    switch (type->GetKind()) {
+        case ETypeAnnotationKind::Data:
+        case ETypeAnnotationKind::Void:
+        case ETypeAnnotationKind::Null:
+        case ETypeAnnotationKind::EmptyList:
+        case ETypeAnnotationKind::EmptyDict:
+            return true;
+        case ETypeAnnotationKind::Optional:
+            return IsScalarColumnType(type->Cast<TOptionalExprType>()->GetItemType());
+        case ETypeAnnotationKind::Tagged:
+            return IsScalarColumnType(type->Cast<TTaggedExprType>()->GetBaseType());
+        case ETypeAnnotationKind::List:
+            return IsScalarColumnType(type->Cast<TListExprType>()->GetItemType());
+        case ETypeAnnotationKind::Dict: {
+            const auto* dict = type->Cast<TDictExprType>();
+            return IsScalarColumnType(dict->GetKeyType()) && IsScalarColumnType(dict->GetPayloadType());
+        }
+        case ETypeAnnotationKind::Tuple:
+            for (const auto* item : type->Cast<TTupleExprType>()->GetItems()) {
+                if (!IsScalarColumnType(item)) {
+                    return false;
+                }
+            }
+            return true;
+        case ETypeAnnotationKind::Struct:
+            for (const auto* item : type->Cast<TStructExprType>()->GetItems()) {
+                if (!IsScalarColumnType(item->GetItemType())) {
+                    return false;
+                }
+            }
+            return true;
+        case ETypeAnnotationKind::Variant:
+            return IsScalarColumnType(type->Cast<TVariantExprType>()->GetUnderlyingType());
+        case ETypeAnnotationKind::Pg:
+            // The scalar hash join runtime rejects Pg. Keep MapJoinCore for these joins.
+            return false;
+        default:
+            return false;
+    }
+}
+
+} // anonymous namespace
+
+bool DqCanUseScalarHashJoin(const TDqJoin& join, TExprContext& ctx) {
+    const auto joinType = join.JoinType().Value();
+    if (joinType != "Inner"sv && joinType != "Left"sv && joinType != "LeftSemi"sv && joinType != "LeftOnly"sv) {
+        return false;
+    }
+    if (join.JoinKeys().Empty()) {
+        return false;
+    }
+
+    const auto* leftItemType = GetSequenceItemType(join.LeftInput(), false);
+    const auto* rightItemType = GetSequenceItemType(join.RightInput(), false);
+    if (!leftItemType || !rightItemType
+        || leftItemType->GetKind() != ETypeAnnotationKind::Struct
+        || rightItemType->GetKind() != ETypeAnnotationKind::Struct)
+    {
+        return false;
+    }
+    const auto* leftStructType = leftItemType->Cast<TStructExprType>();
+    const auto* rightStructType = rightItemType->Cast<TStructExprType>();
+
+    for (const auto* item : leftStructType->GetItems()) {
+        if (!IsScalarColumnType(item->GetItemType())) {
+            return false;
+        }
+    }
+    for (const auto* item : rightStructType->GetItems()) {
+        if (!IsScalarColumnType(item->GetItemType())) {
+            return false;
+        }
+    }
+
+    const auto [leftJoinKeys, rightJoinKeys] = GetJoinKeys(join, ctx);
+    for (size_t i = 0; i < leftJoinKeys.size(); ++i) {
+        const auto* leftKeyType = leftStructType->FindItemType(leftJoinKeys[i].Value());
+        const auto* rightKeyType = rightStructType->FindItemType(rightJoinKeys[i].Value());
+        if (!leftKeyType || !rightKeyType) {
+            return false;
+        }
+        if (!IsScalarColumnType(leftKeyType) || !IsScalarColumnType(rightKeyType)) {
+            return false;
+        }
+        bool hasOptional = false;
+        if (!JoinDryKeyType(leftKeyType, rightKeyType, hasOptional, ctx)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+TExprBase DqBuildPhyJoin(const TDqJoin& join, bool pushLeftStage, TExprContext& ctx, IOptimizationContext& optCtx, bool useGraceCoreForMap, bool buildCollectStage, bool useScalarHashJoinForMap) {
     static const std::set<std::string_view> supportedTypes = {
         "Inner"sv,
         "Left"sv,
@@ -933,7 +1102,7 @@ TExprBase DqBuildPhyJoin(const TDqJoin& join, bool pushLeftStage, TExprContext& 
 
     TMaybeNode<TExprBase> phyJoin;
     if (join.JoinType().Value() != "Cross"sv) {
-        phyJoin = DqMakePhyMapJoin(join, leftInputArg, joinRightInput, ctx, useGraceCoreForMap);
+        phyJoin = DqMakePhyMapJoin(join, leftInputArg, joinRightInput, ctx, useGraceCoreForMap, useScalarHashJoinForMap);
     } else {
         YQL_ENSURE(join.JoinKeys().Empty());
 
@@ -1317,6 +1486,58 @@ TExprNode::TPtr ReplaceJoinOnSide(TExprNode::TPtr&& input, const TTypeAnnotation
         .Seal().Build();
 }
 
+} // namespace
+
+TVector<TCoNameValueTuple> BuildBlockHashJoinSettings(
+    TPositionHandle pos,
+    EJoinAlgoType joinAlgo,
+    TExprContext& ctx)
+{
+    TVector<TCoNameValueTuple> joinSettings;
+    if (joinAlgo == EJoinAlgoType::ReverseBlockJoin) {
+        joinSettings.push_back(
+            Build<TCoNameValueTuple>(ctx, pos)
+                .Name().Build("BuildSide")
+                .Value<TCoAtom>().Build("Left")
+                .Done());
+    }
+    return joinSettings;
+}
+
+bool BlocksBlockHashJoin(const TTypeAnnotationNode* type) {
+    while (type && (type->GetKind() == ETypeAnnotationKind::Tagged || type->GetKind() == ETypeAnnotationKind::Optional)) {
+        if (type->GetKind() == ETypeAnnotationKind::Tagged) {
+            type = type->Cast<TTaggedExprType>()->GetBaseType();
+        } else {
+            type = type->Cast<TOptionalExprType>()->GetItemType();
+        }
+    }
+    if (!type) {
+        return true;
+    }
+    switch (type->GetKind()) {
+        case ETypeAnnotationKind::List:
+        case ETypeAnnotationKind::Dict:
+        case ETypeAnnotationKind::Variant:
+        case ETypeAnnotationKind::Resource:
+            return true;
+        case ETypeAnnotationKind::Struct:
+            for (const auto* item : type->Cast<TStructExprType>()->GetItems()) {
+                if (BlocksBlockHashJoin(item->GetItemType())) {
+                    return true;
+                }
+            }
+            return false;
+        case ETypeAnnotationKind::Tuple:
+            for (const auto* element : type->Cast<TTupleExprType>()->GetItems()) {
+                if (BlocksBlockHashJoin(element)) {
+                    return true;
+                }
+            }
+            return false;
+        default:
+            return false;
+    }
 }
 
 TExprBase DqBuildHashJoin(
@@ -1324,18 +1545,35 @@ TExprBase DqBuildHashJoin(
     EHashJoinMode mode,
     TExprContext& ctx,
     IOptimizationContext& optCtx,
+    TTypeAnnotationContext& typeCtx,
     bool shuffleElimination,
     bool shuffleEliminationWithMap,
-    bool useBlockHashJoin
+    bool useBlockHashJoin,
+    bool blockHashJoinBuildSideLeft,
+    bool useScalarHashJoin
 ) {
+
+    Y_UNUSED(blockHashJoinBuildSideLeft);
+
     const auto joinType = join.JoinType().Value();
+    const auto joinAlgo = FromString<EJoinAlgoType>(join.JoinAlgo().StringValue());
     YQL_ENSURE(joinType != "Cross"sv);
+
+    useBlockHashJoin = useBlockHashJoin
+        && (joinType == "Inner"sv || joinType == "Left"sv || joinType == "LeftSemi"sv || joinType == "LeftOnly"sv);
 
     auto leftIn = join.LeftInput().Cast<TDqCnUnionAll>().Output();
     auto rightIn = join.RightInput().Cast<TDqCnUnionAll>().Output();
 
     const auto leftStructType = GetSequenceItemType(leftIn, false, ctx)->Cast<TStructExprType>();
     const auto rightStructType = GetSequenceItemType(rightIn, false, ctx)->Cast<TStructExprType>();
+
+    for (const auto* item : leftStructType->GetItems()) {
+        useBlockHashJoin = useBlockHashJoin && !BlocksBlockHashJoin(item->GetItemType());
+    }
+    for (const auto* item : rightStructType->GetItems()) {
+        useBlockHashJoin = useBlockHashJoin && !BlocksBlockHashJoin(item->GetItemType());
+    }
 
     const auto& leftItems = leftStructType->GetItems();
     const auto& rightItems = rightStructType->GetItems();
@@ -1373,19 +1611,21 @@ TExprBase DqBuildHashJoin(
             } else if (rightKind){
                 commonType = JoinDryKeyType(!filter, keyType2, keyType1, ctx);
             } else {
-                commonType = JoinCommonDryKeyType(join.Pos(), !filter, keyType1, keyType2, ctx);
+                commonType = JoinCommonDryKeyType(join.Pos(), !filter, keyType1, keyType2, ctx, typeCtx);
             }
 
             if (commonType) {
-                if (!IsSameAnnotation(*keyType1, *commonType)) {
-                    TString rename = (TString("_yql_dq_key_left_") + ToString(i));
-                    leftColumnRemap[leftJoinKeys[i].StringValue()] = rename;
-                    remapLeft.emplace_back(leftJoinKeys[i], ctx.NewAtom(leftJoinKeys[i].Pos(), std::move(rename), TNodeFlags::Default), i, commonType);
-                }
-                if (!IsSameAnnotation(*keyType2, *commonType)) {
-                    TString rename = TString("_yql_dq_key_right_") + ToString(i);
-                    rightColumnRemap[rightJoinKeys[i].StringValue()] = rename;
-                    remapRight.emplace_back(rightJoinKeys[i], ctx.NewAtom(rightJoinKeys[i].Pos(), rename, TNodeFlags::Default), i, commonType);
+                if (!useBlockHashJoin) {
+                    if (!IsSameAnnotation(*keyType1, *commonType)) {
+                        TString rename = (TString("_yql_dq_key_left_") + ToString(i));
+                        leftColumnRemap[leftJoinKeys[i].StringValue()] = rename;
+                        remapLeft.emplace_back(leftJoinKeys[i], ctx.NewAtom(leftJoinKeys[i].Pos(), std::move(rename), TNodeFlags::Default), i, commonType);
+                    }
+                    if (!IsSameAnnotation(*keyType2, *commonType)) {
+                        TString rename = TString("_yql_dq_key_right_") + ToString(i);
+                        rightColumnRemap[rightJoinKeys[i].StringValue()] = rename;
+                        remapRight.emplace_back(rightJoinKeys[i], ctx.NewAtom(rightJoinKeys[i].Pos(), rename, TNodeFlags::Default), i, commonType);
+                    }
                 }
             } else
                 badKey = true;
@@ -1554,13 +1794,13 @@ TExprBase DqBuildHashJoin(
     std::transform(leftJoinKeys.cbegin(), leftJoinKeys.cend(), std::back_inserter(leftKeys), [&](const std::string_view& name) { return leftNames[name]; });
     std::transform(rightJoinKeys.cbegin(), rightJoinKeys.cend(), std::back_inserter(rightKeys), [&](const std::string_view& name) { return rightNames[name]; });
 
-    const auto buildShuffle = [&ctx, &join](const TDqOutput& input, const TVector<TCoAtom>& keys) {
+    const auto buildShuffle = [&ctx, &join, useBlockHashJoin](const TDqOutput& input, const TVector<TCoAtom>& keys) {
         return Build<TDqCnHashShuffle>(ctx, join.Pos())
                 .Output(input)
                 .KeyColumns()
                     .Add(keys)
                     .Build()
-                .UseSpilling().Build(true)
+                .UseSpilling().Build(!useBlockHashJoin)
                 .Done().Ptr();
     };
 
@@ -1689,8 +1929,8 @@ TExprBase DqBuildHashJoin(
         case EHashJoinMode::GraceAndSelf:
         case EHashJoinMode::Grace:
             if (useBlockHashJoin) {
-                // Create TDqPhyBlockHashJoin node with structured inputs - peephole will handle conversion
-                // Pass the original structured inputs, not wide flows
+                const auto joinSettings = BuildBlockHashJoinSettings(join.Pos(), joinAlgo, ctx);
+
                 hashJoin = Build<TDqPhyBlockHashJoin>(ctx, join.Pos())
                     .LeftInput(leftInputArg)
                     .RightInput(rightInputArg)
@@ -1700,7 +1940,13 @@ TExprBase DqBuildHashJoin(
                     .JoinKeys(join.JoinKeys())
                     .LeftJoinKeyNames(join.LeftJoinKeyNames())
                     .RightJoinKeyNames(join.RightJoinKeyNames())
+                    .Settings()
+                        .Add(joinSettings)
+                        .Build()
                     .Done().Ptr();
+                if (useScalarHashJoin && DqCanUseScalarHashJoin(join, ctx)) {
+                    hashJoin = ctx.RenameNode(*hashJoin, TDqPhyHashJoin::CallableName());
+                }
                 break;
             }
 
@@ -2077,7 +2323,7 @@ bool IsStreamLookup(const TCoEquiJoinTuple& joinTuple) {
             if (auto maybeForceStreamLookupOption = inner.Maybe<TCoAtom>()) {
                 if (maybeForceStreamLookupOption.Cast().StringValue() == "forceStreamLookup") {
                     return true;
-                } 
+                }
             }
         }
     }
@@ -2112,20 +2358,20 @@ TDqLookupSourceWrap LookupSourceFromRead(TDqReadWrap read, TExprContext& ctx, TT
 }
 
 // Recursively walk join tree and replace right-side of StreamLookupJoin
-ui32 RewriteStreamJoinTuple(ui32 idx, const TCoEquiJoin& equiJoin, const TCoEquiJoinTuple& joinTuple, std::vector<TExprNode::TPtr>& args, TExprContext& ctx, TTypeAnnotationContext& typeCtx, bool& changed) {
+ui32 RewriteStreamJoinTuple(ui32 idx, const TCoEquiJoin& equiJoin, const TCoEquiJoinTuple& joinTuple, std::vector<TExprNode::TPtr>& args, TExprContext& ctx, TTypeAnnotationContext& typeCtx, bool& changed, std::function<TExprNode::TPtr(const TExprBase&, TExprContext&)> lookupFromExtra) {
     // recursion depth O(args.size())
     Y_ENSURE(idx < args.size());
 
     // handle left side
     if (!joinTuple.LeftScope().Maybe<TCoAtom>()) {
-        idx = RewriteStreamJoinTuple(idx, equiJoin, joinTuple.LeftScope().Cast<TCoEquiJoinTuple>(), args, ctx, typeCtx, changed);
+        idx = RewriteStreamJoinTuple(idx, equiJoin, joinTuple.LeftScope().Cast<TCoEquiJoinTuple>(), args, ctx, typeCtx, changed, lookupFromExtra);
     } else {
         ++idx;
     }
 
     // handle right side
     if (!joinTuple.RightScope().Maybe<TCoAtom>()) {
-        return RewriteStreamJoinTuple(idx, equiJoin, joinTuple.RightScope().Cast<TCoEquiJoinTuple>(), args, ctx, typeCtx, changed);
+        return RewriteStreamJoinTuple(idx, equiJoin, joinTuple.RightScope().Cast<TCoEquiJoinTuple>(), args, ctx, typeCtx, changed, lookupFromExtra);
     }
 
     Y_ENSURE(idx < args.size());
@@ -2145,6 +2391,7 @@ ui32 RewriteStreamJoinTuple(ui32 idx, const TCoEquiJoin& equiJoin, const TCoEqui
         lookupSourceWrap = LookupSourceFromSource(maybeSource.Cast(), ctx).Ptr();
     } else if (auto maybeRead = rightList.Maybe<TDqReadWrap>()) {
         lookupSourceWrap = LookupSourceFromRead(maybeRead.Cast(), ctx, typeCtx).Ptr();
+    } else if (lookupFromExtra && (lookupSourceWrap = lookupFromExtra(rightList, ctx))) {
     } else {
         return idx + 1;
     }
@@ -2159,15 +2406,15 @@ ui32 RewriteStreamJoinTuple(ui32 idx, const TCoEquiJoin& equiJoin, const TCoEqui
     return idx + 1;
 }
 
-} // anonymous namespace 
+} // anonymous namespace
 
-TExprBase DqRewriteStreamEquiJoinWithLookup(const TExprBase& node, TExprContext& ctx, TTypeAnnotationContext& typeCtx) {
+TExprBase DqRewriteStreamEquiJoinWithLookup(const TExprBase& node, TExprContext& ctx, TTypeAnnotationContext& typeCtx, std::function<TExprNode::TPtr(const TExprBase&, TExprContext&)> lookupFromExtra) {
     const auto equiJoin = node.Cast<TCoEquiJoin>();
     auto argCount = equiJoin.ArgCount();
     const auto joinTuple = equiJoin.Arg(argCount - 2).Cast<TCoEquiJoinTuple>();
     std::vector<TExprNode::TPtr> args(argCount);
     bool changed = false;
-    auto rightIdx = RewriteStreamJoinTuple(0u, equiJoin, joinTuple, args, ctx, typeCtx, changed);
+    auto rightIdx = RewriteStreamJoinTuple(0u, equiJoin, joinTuple, args, ctx, typeCtx, changed, lookupFromExtra);
     Y_ENSURE(rightIdx + 2 == argCount);
 
     if (!changed) {

@@ -9,14 +9,18 @@ TSessionBase::TSessionBase(
     TIntrusivePtr<IRandomProvider> randomProvider,
     TIntrusivePtr<ITimeProvider> timeProvider,
     const TYqlOperationOptions& operationOptions,
-    const TOperationProgressWriter& progressWriter
+    TCredentials::TPtr credentials,
+    const TOperationProgressWriter& progressWriter,
+    const TSecureTmpStatePtr& useSecureTmp
 )
     : UserName_(userName)
     , RandomProvider_(randomProvider)
     , TimeProvider_(timeProvider)
     , SessionId_(sessionId)
     , OperationOptions_(operationOptions)
+    , Credentials_(credentials)
     , ProgressWriter_(progressWriter)
+    , UseSecureTmp_(useSecureTmp)
 {
 }
 

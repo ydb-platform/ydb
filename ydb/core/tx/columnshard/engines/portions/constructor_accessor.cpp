@@ -2,41 +2,38 @@
 
 #include <ydb/core/tx/columnshard/columnshard_schema.h>
 
+#include <ydb/library/actors/struct_log/log_stack.h>
+
 namespace NKikimr::NOlap {
 
 void TPortionAccessorConstructor::ChunksValidation() const {
-    AFL_VERIFY(Records.size());
+    YDB_LOG_VERIFY(Records.size());
     CheckChunksOrder(Records);
     CheckChunksOrder(Indexes);
-    if (BlobIdxs.size()) {
-        AFL_VERIFY(BlobIdxs.size() <= Records.size() + Indexes.size())("blobs", BlobIdxs.size())("records", Records.size())(
-                                                           "indexes", Indexes.size());
+    std::set<ui32> blobIdxs;
+    for (auto&& i : Records) {
+        TBlobRange::Validate(GetBlobIds(), i.GetBlobRange()).Validate();
+        blobIdxs.emplace(i.GetBlobRange().GetBlobIdxVerified());
+    }
+    for (auto&& i : Indexes) {
+        if (i.HasBlobRange()) {
+            TBlobRange::Validate(GetBlobIds(), i.GetBlobRangeVerified()).Validate();
+            blobIdxs.emplace(i.GetBlobRangeVerified().GetBlobIdxVerified());
+        }
+    }
+    if (GetBlobIdsCount()) {
+        YDB_LOG_VERIFY(GetBlobIdsCount() == blobIdxs.size());
+        YDB_LOG_VERIFY(GetBlobIdsCount() == *blobIdxs.rbegin() + 1);
     } else {
-        std::set<ui32> blobIdxs;
-        for (auto&& i : Records) {
-            TBlobRange::Validate(GetBlobIds(), i.GetBlobRange()).Validate();
-            blobIdxs.emplace(i.GetBlobRange().GetBlobIdxVerified());
-        }
-        for (auto&& i : Indexes) {
-            if (i.HasBlobRange()) {
-                TBlobRange::Validate(GetBlobIds(), i.GetBlobRangeVerified()).Validate();
-                blobIdxs.emplace(i.GetBlobRangeVerified().GetBlobIdxVerified());
-            }
-        }
-        if (GetBlobIdsCount()) {
-            AFL_VERIFY(GetBlobIdsCount() == blobIdxs.size());
-            AFL_VERIFY(GetBlobIdsCount() == *blobIdxs.rbegin() + 1);
-        } else {
-            AFL_VERIFY(blobIdxs.empty());
-        }
+        YDB_LOG_VERIFY(blobIdxs.empty());
     }
 }
 
 std::shared_ptr<TPortionDataAccessor> TPortionAccessorConstructor::Build(const bool needChunksNormalization) {
-    AFL_VERIFY(!Constructed);
+    YDB_LOG_VERIFY(!Constructed);
     Constructed = true;
 
-    AFL_VERIFY(Records.size());
+    YDB_LOG_VERIFY(Records.size());
 
     PortionInfo->MetaConstructor.ColumnRawBytes = GetColumnRawBytes();
     PortionInfo->MetaConstructor.ColumnBlobBytes = GetColumnBlobBytes();
@@ -51,14 +48,15 @@ std::shared_ptr<TPortionDataAccessor> TPortionAccessorConstructor::Build(const b
     if (needChunksNormalization) {
         ReorderChunks();
     }
-    NActors::TLogContextGuard lGuard = NActors::TLogContextBuilder::Build()("portion_id", PortionInfo->GetPortionIdVerified());
+    YDB_LOG_CREATE_CONTEXT(
+        {"portionId", PortionInfo->GetPortionIdVerified()});
     if (BlobIdxs.size()) {
         auto itRecord = Records.begin();
         auto itIndex = Indexes.begin();
         auto itBlobIdx = BlobIdxs.begin();
         while (itRecord != Records.end() && itIndex != Indexes.end() && itBlobIdx != BlobIdxs.end()) {
             if (itRecord->GetAddress() < itIndex->GetAddress()) {
-                AFL_VERIFY(itRecord->GetAddress() == itBlobIdx->GetAddress());
+                YDB_LOG_VERIFY(itRecord->GetAddress() == itBlobIdx->GetAddress());
                 itRecord->RegisterBlobIdx(itBlobIdx->GetBlobIdx());
                 ++itRecord;
                 ++itBlobIdx;
@@ -67,35 +65,35 @@ std::shared_ptr<TPortionDataAccessor> TPortionAccessorConstructor::Build(const b
                     ++itIndex;
                     continue;
                 }
-                AFL_VERIFY(itIndex->GetAddress() == itBlobIdx->GetAddress());
+                YDB_LOG_VERIFY(itIndex->GetAddress() == itBlobIdx->GetAddress());
                 itIndex->RegisterBlobIdx(itBlobIdx->GetBlobIdx());
                 ++itIndex;
                 ++itBlobIdx;
             } else {
-                AFL_VERIFY(false);
+                YDB_LOG_VERIFY(false);
             }
         }
         for (; itRecord != Records.end() && itBlobIdx != BlobIdxs.end(); ++itRecord, ++itBlobIdx) {
-            AFL_VERIFY(itRecord->GetAddress() == itBlobIdx->GetAddress());
+            YDB_LOG_VERIFY(itRecord->GetAddress() == itBlobIdx->GetAddress());
             itRecord->RegisterBlobIdx(itBlobIdx->GetBlobIdx());
         }
         for (; itIndex != Indexes.end() && itBlobIdx != BlobIdxs.end(); ++itIndex) {
             if (itIndex->HasBlobData()) {
                 continue;
             }
-            AFL_VERIFY(itIndex->GetAddress() == itBlobIdx->GetAddress());
+            YDB_LOG_VERIFY(itIndex->GetAddress() == itBlobIdx->GetAddress());
             itIndex->RegisterBlobIdx(itBlobIdx->GetBlobIdx());
             ++itBlobIdx;
         }
-        AFL_VERIFY(itRecord == Records.end());
-        AFL_VERIFY(itBlobIdx == BlobIdxs.end());
+        YDB_LOG_VERIFY(itRecord == Records.end());
+        YDB_LOG_VERIFY(itBlobIdx == BlobIdxs.end());
     } else {
         for (auto&& i : Records) {
-            AFL_VERIFY(i.BlobRange.GetBlobIdxVerified() < GetBlobIdsCount());
+            YDB_LOG_VERIFY(i.BlobRange.GetBlobIdxVerified() < GetBlobIdsCount());
         }
         for (auto&& i : Indexes) {
             if (auto* blobId = i.GetBlobRangeOptional()) {
-                AFL_VERIFY(blobId->GetBlobIdxVerified() < GetBlobIdsCount());
+                YDB_LOG_VERIFY(blobId->GetBlobIdxVerified() < GetBlobIdsCount());
             }
         }
     }
@@ -104,12 +102,13 @@ std::shared_ptr<TPortionDataAccessor> TPortionAccessorConstructor::Build(const b
 }
 
 void TPortionAccessorConstructor::AddBuildInfo(TColumnChunkLoadContextV2::TBuildInfo&& buildInfo) {
-    AFL_VERIFY(BlobIds.empty());
+    YDB_LOG_VERIFY(BlobIds.empty());
     BlobIds = buildInfo.DetachBlobIds();
     for (auto&& rec : buildInfo.DetachRecords()) {
-        AFL_VERIFY(rec.GetBlobRange().GetBlobIdxVerified() < GetBlobIdsCount());
-        AFL_VERIFY(rec.GetBlobRange().CheckBlob(GetBlobId(rec.GetBlobRange().GetBlobIdxVerified())))(
-            "blobs", JoinSeq(",", GetBlobIds()))("range", rec.GetBlobRange().ToString());
+        YDB_LOG_VERIFY(rec.GetBlobRange().GetBlobIdxVerified() < GetBlobIdsCount());
+        YDB_LOG_VERIFY(rec.GetBlobRange().CheckBlob(GetBlobId(rec.GetBlobRange().GetBlobIdxVerified())),
+            {"blobs", JoinSeq(",", GetBlobIds())},
+            {"range", rec.GetBlobRange()});
         Records.push_back(std::move(rec));
     }
 }
@@ -123,9 +122,9 @@ void TPortionAccessorConstructor::LoadIndex(TIndexChunkLoadContext&& loadContext
     }
 }
 
-std::shared_ptr<TPortionDataAccessor> TPortionAccessorConstructor::BuildForLoading(const TPortionInfo::TConstPtr& portion,
-    TColumnChunkLoadContextV2::TBuildInfo&& records, std::vector<TIndexChunkLoadContext>&& indexes) {
-    AFL_VERIFY(portion);
+std::shared_ptr<TPortionDataAccessor> TPortionAccessorConstructor::BuildForLoading(
+    const TPortionInfo::TConstPtr& portion, TColumnChunkLoadContextV2::TBuildInfo&& records, std::vector<TIndexChunkLoadContext>&& indexes) {
+    YDB_LOG_VERIFY(portion);
     std::vector<TColumnRecord> recordChunks;
     {
         const auto pred = [](const TColumnRecord& l, const TColumnRecord& r) -> bool {
@@ -145,8 +144,7 @@ std::shared_ptr<TPortionDataAccessor> TPortionAccessorConstructor::BuildForLoadi
     }
     std::vector<TIndexChunk> indexChunks;
     {
-
-        const auto pred = [](const TIndexChunk& l, const TIndexChunk& r) ->bool {
+        const auto pred = [](const TIndexChunk& l, const TIndexChunk& r) -> bool {
             return l.GetAddress() < r.GetAddress();
         };
         bool needSort = false;

@@ -1,11 +1,13 @@
 #include "index.h"
-#include <ydb/core/tx/columnshard/engines/storage/actualizer/tiering/tiering.h>
+
 #include <ydb/core/tx/columnshard/engines/storage/actualizer/scheme/scheme.h>
+#include <ydb/core/tx/columnshard/engines/storage/actualizer/tiering/tiering.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 
 namespace NKikimr::NOlap::NActualizer {
 
-void TGranuleActualizationIndex::ExtractActualizationTasks(TTieringProcessContext& tasksContext, const NActualizer::TExternalTasksContext& externalContext) const {
+void TGranuleActualizationIndex::ExtractActualizationTasks(
+    TTieringProcessContext& tasksContext, const NActualizer::TExternalTasksContext& externalContext) const {
     TInternalTasksContext internalContext;
     for (auto&& i : Actualizers) {
         i->ExtractTasks(tasksContext, externalContext, internalContext);
@@ -25,18 +27,25 @@ void TGranuleActualizationIndex::RemovePortion(const std::shared_ptr<TPortionInf
 }
 
 void TGranuleActualizationIndex::RefreshTiering(const std::optional<TTiering>& info, const TAddExternalContext& context) {
-    AFL_VERIFY(TieringActualizer);
+    YDB_LOG_VERIFY(TieringActualizer);
     TieringActualizer->Refresh(info, context);
     NYDBTest::TControllers::GetColumnShardController()->OnActualizationRefreshTiering();
 }
 
 void TGranuleActualizationIndex::RefreshScheme(const TAddExternalContext& context) {
-    AFL_VERIFY(SchemeActualizer);
+    YDB_LOG_VERIFY(SchemeActualizer);
     SchemeActualizer->Refresh(context);
+    YDB_LOG_VERIFY(TieringActualizer);
+    TieringActualizer->RefreshScheme(context);
     NYDBTest::TControllers::GetColumnShardController()->OnActualizationRefreshScheme();
 }
 
-TGranuleActualizationIndex::TGranuleActualizationIndex(const TInternalPathId pathId, const TVersionedIndex& versionedIndex, const std::shared_ptr<IStoragesManager>& storagesManager)
+bool TGranuleActualizationIndex::IsSchemeActualizationFinished() const {
+    return !SchemeActualizer || SchemeActualizer->IsFinished();
+}
+
+TGranuleActualizationIndex::TGranuleActualizationIndex(
+    const TInternalPathId pathId, const TVersionedIndex& versionedIndex, const std::shared_ptr<IStoragesManager>& storagesManager)
     : PathId(pathId)
     , VersionedIndex(versionedIndex)
     , StoragesManager(storagesManager)
@@ -45,19 +54,18 @@ TGranuleActualizationIndex::TGranuleActualizationIndex(const TInternalPathId pat
 }
 
 void TGranuleActualizationIndex::Start() {
-    AFL_VERIFY(Actualizers.empty());
+    YDB_LOG_VERIFY(Actualizers.empty());
     TieringActualizer = std::make_shared<TTieringActualizer>(PathId, VersionedIndex, StoragesManager);
     SchemeActualizer = std::make_shared<TSchemeActualizer>(PathId, VersionedIndex);
     Actualizers.emplace_back(TieringActualizer);
     Actualizers.emplace_back(SchemeActualizer);
 }
 
-std::vector<TCSMetadataRequest> TGranuleActualizationIndex::CollectMetadataRequests(
-    const THashMap<ui64, TPortionInfo::TPtr>& portions) {
+std::vector<TCSMetadataRequest> TGranuleActualizationIndex::CollectMetadataRequests(const THashMap<ui64, TPortionInfo::TPtr>& portions) {
     if (!TieringActualizer) {
         return {};
     }
     return TieringActualizer->BuildMetadataRequests(PathId, portions, TieringActualizer);
 }
 
-}
+}   // namespace NKikimr::NOlap::NActualizer

@@ -34,7 +34,8 @@ protected:
         , PortionId(portion.GetPortionId())
         , RemoveSnapshot(portion.GetRemoveSnapshotOptional())
         , SchemaVersion(portion.GetSchemaVersionVerified())
-        , ShardingVersion(portion.GetShardingVersionOptional()) {
+        , ShardingVersion(portion.GetShardingVersionOptional())
+    {
         MetaConstructor = TPortionMetaConstructor(std::move(portion.Meta));
     }
 
@@ -55,14 +56,15 @@ public:
         , PortionId(portion.GetPortionId())
         , RemoveSnapshot(portion.GetRemoveSnapshotOptional())
         , SchemaVersion(portion.GetSchemaVersionVerified())
-        , ShardingVersion(portion.GetShardingVersionOptional()) {
+        , ShardingVersion(portion.GetShardingVersionOptional())
+    {
         if (withMetadata) {
             MetaConstructor = TPortionMetaConstructor(portion.Meta);
         }
     }
 
     void SetPortionId(const ui64 value) {
-        AFL_VERIFY(value);
+        YDB_LOG_VERIFY(value);
         PortionId = value;
     }
 
@@ -72,8 +74,8 @@ public:
     }
 
     ui64 GetPortionIdVerified() const {
-        AFL_VERIFY(PortionId);
-        AFL_VERIFY(*PortionId);
+        YDB_LOG_VERIFY(PortionId);
+        YDB_LOG_VERIFY(*PortionId);
         return *PortionId;
     }
 
@@ -95,35 +97,37 @@ public:
 
     TPortionInfoConstructor(const TInternalPathId pathId, const ui64 portionId)
         : PathId(pathId)
-        , PortionId(portionId) {
-        AFL_VERIFY(PathId);
-        AFL_VERIFY(PortionId);
+        , PortionId(portionId)
+    {
+        YDB_LOG_VERIFY(PathId);
+        YDB_LOG_VERIFY(PortionId);
     }
 
     TPortionInfoConstructor(const TInternalPathId pathId)
-        : PathId(pathId) {
-        AFL_VERIFY(PathId);
+        : PathId(pathId)
+    {
+        YDB_LOG_VERIFY(PathId);
     }
 
     std::shared_ptr<ISnapshotSchema> GetSchema(const TVersionedIndex& index) const;
 
     void SetSchemaVersion(const ui64 version) {
-        AFL_VERIFY(version);
+        YDB_LOG_VERIFY(version);
         SchemaVersion = version;
     }
 
     ui64 GetSchemaVersionVerified() const {
-        AFL_VERIFY(SchemaVersion);
+        YDB_LOG_VERIFY(SchemaVersion);
         return *SchemaVersion;
     }
 
     void SetShardingVersion(const ui64 version) {
-        //        AFL_VERIFY(version);
+        //        YDB_LOG_VERIFY(version);
         ShardingVersion = version;
     }
 
     void SetRemoveSnapshot(const TSnapshot& snap) {
-        AFL_VERIFY(!RemoveSnapshot);
+        YDB_LOG_VERIFY(!RemoveSnapshot);
         if (snap.Valid()) {
             RemoveSnapshot = snap;
         }
@@ -151,13 +155,14 @@ public:
     using TBase::TBase;
 
     void SetAppearanceSnapshot(const TSnapshot snapshot) {
-        AFL_VERIFY(!AppearanceSnapshot);
+        YDB_LOG_VERIFY(!AppearanceSnapshot);
         AppearanceSnapshot = snapshot;
     }
 
     TCompactedPortionInfoConstructor(const TCompactedPortionInfo& portion, const bool withMetadata)
         : TBase(portion, withMetadata)
-        , AppearanceSnapshot(portion.AppearanceSnapshot) {
+        , AppearanceSnapshot(portion.AppearanceSnapshot)
+    {
     }
 
     virtual EPortionType GetType() const override {
@@ -185,24 +190,29 @@ public:
     TWrittenPortionInfoConstructor(const TWrittenPortionInfo& portion, const bool withMetadata)
         : TBase(portion, withMetadata)
         , CommitSnapshot(portion.GetCommitSnapshotOptional())
-        , InsertWriteId(portion.GetInsertWriteId()) {
+        , InsertWriteId(portion.GetInsertWriteId())
+    {
     }
 
     TInsertWriteId GetInsertWriteIdVerified() const {
-        AFL_VERIFY(InsertWriteId);
+        YDB_LOG_VERIFY(InsertWriteId);
         return *InsertWriteId;
     }
 
+    bool HasCommitSnapshot() const {
+        return CommitSnapshot.has_value();
+    }
+
     void SetCommitSnapshot(const TSnapshot& snap) {
-        AFL_VERIFY(!!InsertWriteId);
-        AFL_VERIFY(!CommitSnapshot);
-        AFL_VERIFY(snap.Valid());
+        YDB_LOG_VERIFY(!!InsertWriteId);
+        YDB_LOG_VERIFY(!CommitSnapshot);
+        YDB_LOG_VERIFY(snap.Valid());
         CommitSnapshot = snap;
     }
 
     void SetInsertWriteId(const TInsertWriteId value) {
-        AFL_VERIFY(!InsertWriteId);
-        AFL_VERIFY((ui64)value);
+        YDB_LOG_VERIFY(!InsertWriteId);
+        YDB_LOG_VERIFY((ui64)value);
         InsertWriteId = value;
     }
 };

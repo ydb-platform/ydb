@@ -56,7 +56,7 @@ private:
         return result;
     }
 
-    virtual TConclusion<EExecutionResult> DoExecute(const TProcessorContext& context, const TExecutionNodeContext& nodeContext) const override;
+    virtual TConclusion<TExecutionResult> DoExecute(const TProcessorContext& context, const TExecutionNodeContext& nodeContext) const override;
 
     virtual bool IsAggregation() const override {
         return false;
@@ -88,6 +88,12 @@ public:
 
     const THashMap<ui32, IDataSource::TDataAddress>& GetDataAddresses() const {
         return DataAddresses;
+    }
+
+    void SetDictionaryOnlyForColumn(const ui32 columnId) {
+        if (auto it = DataAddresses.find(columnId); it != DataAddresses.end()) {
+            it->second.SetUseDictionaryOnly(true);
+        }
     }
     const THashMap<ui32, IDataSource::TFetchIndexContext>& GetIndexContext() const {
         return IndexContext;
@@ -138,7 +144,7 @@ class TOriginalColumnAccessorProcessor: public IResourceProcessor {
 private:
     using TBase = IResourceProcessor;
     IDataSource::TDataAddress DataAddress;
-    virtual TConclusion<EExecutionResult> DoExecute(const TProcessorContext& context, const TExecutionNodeContext& nodeContext) const override;
+    virtual TConclusion<TExecutionResult> DoExecute(const TProcessorContext& context, const TExecutionNodeContext& nodeContext) const override;
 
     virtual bool HasSubColumns() const override {
         return DataAddress.GetSubColumnNames(false).size();

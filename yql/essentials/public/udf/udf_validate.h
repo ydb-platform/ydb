@@ -3,8 +3,7 @@
 #include <util/generic/strbuf.h>
 #include <library/cpp/deprecated/enum_codegen/enum_codegen.h>
 
-namespace NYql {
-namespace NUdf {
+namespace NYql::NUdf {
 
 #define UDF_VALIDATE_MODE(XX) \
     XX(None, 0)               \
@@ -16,12 +15,6 @@ namespace NUdf {
     XX(Fail, 0)                 \
     XX(Exception, 1)            \
     XX(Max, 2)
-
-enum class EValidateDatumMode {
-    None,
-    Cheap,
-    Expensive,
-};
 
 enum class EValidateMode: ui8 {
     UDF_VALIDATE_MODE(ENUM_VALUE_GEN)
@@ -37,6 +30,4 @@ EValidateMode ValidateModeByStr(const TString& verifyModeStr);
 TStringBuf ValidatePolicyAsStr(EValidatePolicy verifyPolicy);
 EValidatePolicy ValidatePolicyByStr(const TString& verifyPolicy);
 
-EValidateDatumMode ToDatumValidateMode(EValidateMode validateMode);
-} // namespace NUdf
-} // namespace NYql
+} // namespace NYql::NUdf

@@ -1,14 +1,17 @@
 #include "console_tenants_manager.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CMS_TENANTS
+
 namespace NKikimr::NConsole {
 
 using namespace NOperationId;
 
 class TTenantsManager::TTxRemoveComputationalUnits : public TTransactionBase<TTenantsManager> {
 public:
-    TTxRemoveComputationalUnits(TTenant::TPtr tenant, TTenantsManager *self)
+    TTxRemoveComputationalUnits(TTenant::TPtr tenant, TActorId worker, TTenantsManager *self)
         : TBase(self)
         , Tenant(tenant)
+        , Worker(worker)
     {
     }
 
@@ -16,13 +19,20 @@ public:
     {
         auto ctx = executorCtx.MakeFor(Self->SelfId());
 
-        LOG_DEBUG_S(ctx, NKikimrServices::CMS_TENANTS,
-                    "TTxRemoveComputationalUnits Execute " << Tenant->Path);
+        YDB_LOG_DEBUG_CTX(ctx, "TTxRemoveComputationalUnits Execute",
+            {"tenantPath", Tenant->Path});
 
-        Y_ABORT_UNLESS(Tenant->State == TTenant::REMOVING_SUBDOMAIN);
+        // Events can be duplicated while an earlier transaction is committing.
+        if (Tenant != Self->GetTenant(Tenant->Path)
+            || Tenant->State != TTenant::REMOVING_SUBDOMAIN
+            || Tenant->Worker != Worker)
+        {
+            return true;
+        }
 
         Self->DbUpdateTenantState(Tenant, TTenant::REMOVING_UNITS, txc, ctx);
         Self->DbRemoveComputationalUnits(Tenant, txc, ctx);
+        Update = true;
 
         return true;
     }
@@ -30,8 +40,13 @@ public:
     void Complete(const TActorContext &executorCtx) override
     {
         auto ctx = executorCtx.MakeFor(Self->SelfId());
-        LOG_DEBUG_S(ctx, NKikimrServices::CMS_TENANTS,
-                    "TTxRemoveComputationalUnits Complete " << Tenant->Path);
+        YDB_LOG_DEBUG_CTX(ctx, "TTxRemoveComputationalUnits Complete",
+            {"tenantPath", Tenant->Path});
+
+        if (!Update) {
+            Self->TxProcessor->TxCompleted(this, ctx);
+            return;
+        }
 
         Self->SlotStats.DeallocateSlots(Tenant->Slots);
         Self->Counters.RemoveUnits(Tenant->ComputationalUnits);
@@ -48,11 +63,13 @@ public:
 
 private:
     TTenant::TPtr Tenant;
+    TActorId Worker;
+    bool Update = false;
 };
 
-ITransaction *TTenantsManager::CreateTxRemoveComputationalUnits(TTenant::TPtr tenant)
+ITransaction *TTenantsManager::CreateTxRemoveComputationalUnits(TTenant::TPtr tenant, TActorId worker)
 {
-    return new TTxRemoveComputationalUnits(tenant, this);
+    return new TTxRemoveComputationalUnits(tenant, worker, this);
 }
 
 } // namespace NKikimr::NConsole

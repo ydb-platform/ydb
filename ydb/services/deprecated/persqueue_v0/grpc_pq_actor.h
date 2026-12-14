@@ -21,6 +21,7 @@
 #include <ydb/core/persqueue/writer/partition_chooser.h>
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/persqueue/public/counters/percentile_counter.h>
+#include <ydb/core/persqueue/public/cluster_tracker/cluster_tracker.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
@@ -102,6 +103,7 @@ struct TEvPQProxy {
         EvMoveTopic,
         EvReadingStarted,
         EvReadingFinished,
+        EvDieIfAccountDisabled,
         EvEnd,
     };
 
@@ -114,15 +116,17 @@ struct TEvPQProxy {
 
 
     struct TEvWriteInit : public NActors::TEventLocal<TEvWriteInit, EvWriteInit> {
-        TEvWriteInit(const NPersQueue::TWriteRequest& req, const TString& peerName, const TString& database)
+        TEvWriteInit(const NPersQueue::TWriteRequest& req, const TString& peerName, const TString& database, const TString& requestId)
             : Request(req)
             , PeerName(peerName)
             , Database(database)
+            , RequestId(requestId)
         { }
 
         NPersQueue::TWriteRequest Request;
         TString PeerName;
         TString Database;
+        TString RequestId;
     };
 
     struct TEvWrite : public NActors::TEventLocal<TEvWrite, EvWrite> {
@@ -147,15 +151,17 @@ struct TEvPQProxy {
     };
 
     struct TEvReadInit : public NActors::TEventLocal<TEvReadInit, EvReadInit> {
-        TEvReadInit(const NPersQueue::TReadRequest& req, const TString& peerName, const TString& database)
+        TEvReadInit(const NPersQueue::TReadRequest& req, const TString& peerName, const TString& database, const TString& requestId)
             : Request(req)
             , PeerName(peerName)
             , Database(database)
+            , RequestId(requestId)
         { }
 
         NPersQueue::TReadRequest Request;
         TString PeerName;
         TString Database;
+        TString RequestId;
     };
 
     struct TEvRead : public NActors::TEventLocal<TEvRead, EvRead> {
@@ -323,11 +329,26 @@ struct TEvPQProxy {
 
 
     struct TEvDieCommand : public NActors::TEventLocal<TEvDieCommand, EvDieCommand> {
-        TEvDieCommand(const TString& reason, const NPersQueue::NErrorCode::EErrorCode errorCode)
+        TEvDieCommand(const TString& reason, const NPersQueue::NErrorCode::EErrorCode errorCode,
+                NPQ::NClusterTracker::TClustersList::TConstPtr clustersList = {})
         : Reason(reason)
         , ErrorCode(errorCode)
+        , ClustersList(std::move(clustersList))
         { }
 
+        TString Reason;
+        NPersQueue::NErrorCode::EErrorCode ErrorCode;
+        NPQ::NClusterTracker::TClustersList::TConstPtr ClustersList;
+    };
+
+    struct TEvDieIfAccountDisabled : public NActors::TEventLocal<TEvDieIfAccountDisabled, EvDieIfAccountDisabled> {
+        TEvDieIfAccountDisabled(const TString& account, const TString& reason, const NPersQueue::NErrorCode::EErrorCode errorCode)
+            : Account(account)
+            , Reason(reason)
+            , ErrorCode(errorCode)
+        { }
+
+        TString Account;
         TString Reason;
         NPersQueue::NErrorCode::EErrorCode ErrorCode;
     };
@@ -411,11 +432,13 @@ private:
             HFunc(TEvTicketParser::TEvAuthorizeTicketResult, Handle);
 
             HFunc(TEvPQProxy::TEvDieCommand, HandlePoison)
+            HFunc(TEvPQProxy::TEvDieIfAccountDisabled, Handle)
             HFunc(TEvPQProxy::TEvWriteInit,  Handle)
             HFunc(TEvPQProxy::TEvWrite, Handle)
             HFunc(TEvPQProxy::TEvDone, Handle)
 
             HFunc(TEvDescribeTopicsResponse, Handle);
+            HFunc(NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersListResponse, Handle);
 
             HFunc(NPQ::TEvPartitionWriter::TEvInitResult, Handle);
             HFunc(NPQ::TEvPartitionWriter::TEvWriteAccepted, Handle);
@@ -432,6 +455,8 @@ private:
     }
 
     void DiscoverPartition(const NActors::TActorContext& ctx);
+    void CheckAccountWriteAccess(const NActors::TActorContext& ctx);
+    void Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersListResponse::TPtr& ev, const NActors::TActorContext& ctx);
     void Handle(NPQ::TEvPartitionChooser::TEvChooseResult::TPtr& ev, const NActors::TActorContext& ctx);
     void Handle(NPQ::TEvPartitionChooser::TEvChooseError::TPtr& ev, const NActors::TActorContext& ctx);
 
@@ -458,6 +483,7 @@ private:
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev, const NActors::TActorContext& ctx);
 
     void HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const NActors::TActorContext& ctx);
+    void Handle(TEvPQProxy::TEvDieIfAccountDisabled::TPtr& ev, const NActors::TActorContext& ctx);
     void HandleWakeup(const NActors::TActorContext& ctx);
 
     void CloseSession(const TString& errorReason, const NPersQueue::NErrorCode::EErrorCode errorCode, const NActors::TActorContext& ctx);
@@ -490,6 +516,7 @@ private:
 
     TString PeerName;
     TString Database;
+    TString RequestId;
     ui64 Cookie;
 
     ui32 Partition;
@@ -591,7 +618,7 @@ class TReadSessionActor : public TActorBootstrapped<TReadSessionActor> {
 public:
      TReadSessionActor(IReadSessionHandlerRef handler, const NPersQueue::TTopicsListController& topicsHandler, const ui64 cookie,
                         const NActors::TActorId& schemeCache, const NActors::TActorId& newSchemeCache, TIntrusivePtr<NMonitoring::TDynamicCounters> counters,
-                        const TMaybe<TString> clientDC);
+                        const TMaybe<TString> clientDC, TString authority);
     ~TReadSessionActor();
 
     void Bootstrap(const NActors::TActorContext& ctx);
@@ -750,6 +777,7 @@ private:
     TString Session;
     TString PeerName;
     TString Database;
+    TString RequestId;
     TString UserAgent;
 
     bool ClientsideLocksAllowed;
@@ -899,6 +927,7 @@ private:
     std::deque<THolder<TEvPQProxy::TEvRead>> Reads;
 
     ui64 Cookie;
+    TString Authority;
 
     struct TCommitInfo {
         ui64 StartReadId;

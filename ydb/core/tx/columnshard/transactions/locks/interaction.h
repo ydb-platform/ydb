@@ -25,6 +25,7 @@ public:
             IncNotInclude();
         }
     }
+
     bool Dec(const bool include) {
         if (include) {
             return DecInclude();
@@ -32,23 +33,29 @@ public:
             return DecNotInclude();
         }
     }
+
     void IncInclude() {
         ++CountIncludes;
     }
+
     [[nodiscard]] bool DecInclude() {
-        AFL_VERIFY(CountIncludes);
+        YDB_LOG_VERIFY(CountIncludes);
         return --CountIncludes == 0;
     }
+
     void IncNotInclude() {
         ++CountNotIncludes;
     }
+
     [[nodiscard]] bool DecNotInclude() {
-        AFL_VERIFY(CountNotIncludes);
+        YDB_LOG_VERIFY(CountNotIncludes);
         return --CountNotIncludes == 0;
     }
+
     bool IsEmpty() const {
         return !CountIncludes && !CountNotIncludes;
     }
+
     NJson::TJsonValue DebugJson() const {
         NJson::TJsonValue result = NJson::JSON_MAP;
         if (CountIncludes) {
@@ -59,6 +66,7 @@ public:
         }
         return result;
     }
+
     ui32 GetCountSum() const {
         return CountIncludes + CountNotIncludes;
     }
@@ -72,14 +80,17 @@ public:
     void Inc(const ui32 count = 1) {
         Count += count;
     }
+
     [[nodiscard]] bool Dec(const ui32 count = 1) {
-        AFL_VERIFY(Count);
+        YDB_LOG_VERIFY(Count);
         Count -= count;
         return Count == 0;
     }
+
     bool IsEmpty() const {
         return !Count;
     }
+
     NJson::TJsonValue DebugJson() const {
         NJson::TJsonValue result = NJson::JSON_MAP;
         result.InsertValue("count", Count);
@@ -88,7 +99,7 @@ public:
 
     void ProvideFrom(const TIntervalTxCounters& counters) {
         Count += counters.Count;
-        AFL_VERIFY(counters.Count);
+        YDB_LOG_VERIFY(counters.Count);
     }
 };
 
@@ -142,27 +153,33 @@ public:
     void AddStart(const ui64 txId, const bool include) {
         StartTxIds[txId].Inc(include);
     }
+
     void RemoveStart(const ui64 txId, const bool include) {
         if (StartTxIds[txId].Dec(include)) {
             StartTxIds.erase(txId);
         }
     }
+
     void AddFinish(const ui64 txId, const bool include) {
         FinishTxIds[txId].Inc(include);
     }
+
     void RemoveFinish(const ui64 txId, const bool include) {
         if (FinishTxIds[txId].Dec(include)) {
             FinishTxIds.erase(txId);
         }
     }
+
     void AddIntervalTx(const ui64 txId) {
         IntervalTxIds[txId].Inc();
     }
+
     void RemoveIntervalTx(const ui64 txId) {
         if (IntervalTxIds[txId].Dec()) {
             IntervalTxIds.erase(txId);
         }
     }
+
     bool TryRemoveTx(const ui64 txId, const bool include) {
         bool result = false;
         if (StartTxIds[txId].Dec(include)) {
@@ -213,7 +230,8 @@ private:
 
     TIntervalPoint(const NArrow::TSimpleRow& primaryKey, const int includeState)
         : IncludeState(includeState)
-        , PrimaryKey(primaryKey) {
+        , PrimaryKey(primaryKey)
+    {
     }
 
     TIntervalPoint(const TPredicateContainer& point, const std::shared_ptr<arrow::Schema>& schema, const int includeState)
@@ -233,6 +251,7 @@ public:
     static TIntervalPoint Equal(const NArrow::TSimpleRow& replaceKey) {
         return TIntervalPoint(replaceKey, 0);
     }
+
     static TIntervalPoint From(const TPredicateContainer& container, const std::shared_ptr<arrow::Schema>& pkSchema);
     static TIntervalPoint To(const TPredicateContainer& container, const std::shared_ptr<arrow::Schema>& pkSchema);
 
@@ -285,7 +304,7 @@ public:
             } else if (compareResult == std::partial_ordering::greater) {
                 return false;
             } else {
-                AFL_VERIFY(compareResult == std::partial_ordering::equivalent);
+                YDB_LOG_VERIFY(compareResult == std::partial_ordering::equivalent);
                 if (PrimaryKey->GetColumnsCount() == point.PrimaryKey->GetColumnsCount()) {
                     return IncludeState < point.IncludeState;
                 } else if (PrimaryKey->GetColumnsCount() < point.PrimaryKey->GetColumnsCount()) {
@@ -333,7 +352,7 @@ public:
 
     std::map<TIntervalPoint, TPointInfo>::iterator GetPointIterator(const TIntervalPoint& intervalPoint) {
         auto it = IntervalsInfo.find(intervalPoint);
-        AFL_VERIFY(it != IntervalsInfo.end());
+        YDB_LOG_VERIFY(it != IntervalsInfo.end());
         return it;
     }
 
@@ -352,10 +371,12 @@ public:
     }
 
     THashSet<ui64> GetAffectedTxIds(const std::shared_ptr<arrow::RecordBatch>& writtenPrimaryKeys) const {
-        AFL_VERIFY(writtenPrimaryKeys);
+        YDB_LOG_VERIFY(writtenPrimaryKeys);
         auto it = IntervalsInfo.begin();
         THashSet<ui64> affectedTxIds;
-        AFL_DEBUG(NKikimrServices::TX_COLUMNSHARD)("batch", writtenPrimaryKeys->ToString())("info", DebugJson().GetStringRobust());
+        YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD, "",
+            {"batch", writtenPrimaryKeys->ToString()},
+            {"info", DebugJson().GetStringRobust()});
         for (ui32 i = 0; i < writtenPrimaryKeys->num_rows();) {
             if (it == IntervalsInfo.end()) {
                 return affectedTxIds;
@@ -434,12 +455,15 @@ public:
             it->second.AddIntervalTx(lockId);
         }
         itTo->second.AddFinish(lockId, to.IsIncluded());
-        AFL_DEBUG(NKikimrServices::TX_COLUMNSHARD)("event", "add_interval")("interactions_info", DebugJson().GetStringRobust());
+        YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD, "",
+            {"event", "add_interval"},
+            {"interactionsInfo", DebugJson().GetStringRobust()});
     }
 
     void RemoveInterval(const ui64 lockId, const TInternalPathId pathId, const TIntervalPoint& from, const TIntervalPoint& to) {
         auto itIntervals = ReadIntervalsByPathId.find(pathId);
-        AFL_VERIFY(itIntervals != ReadIntervalsByPathId.end())("path_id", pathId);
+        YDB_LOG_VERIFY(itIntervals != ReadIntervalsByPathId.end(),
+            {"pathId", pathId});
         auto& intervals = itIntervals->second;
         auto itFrom = intervals.GetPointIterator(from);
         auto itTo = intervals.GetPointIterator(to);
@@ -461,7 +485,9 @@ public:
         if (intervals.IsEmpty()) {
             ReadIntervalsByPathId.erase(itIntervals);
         }
-        AFL_DEBUG(NKikimrServices::TX_COLUMNSHARD)("event", "remove_interval")("interactions_info", DebugJson().GetStringRobust());
+        YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD, "",
+            {"event", "remove_interval"},
+            {"interactionsInfo", DebugJson().GetStringRobust()});
     }
 };
 

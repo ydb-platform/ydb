@@ -1,7 +1,5 @@
-/* custom error: Error: Member not found: _yql_join_sublink_0__alias_x.b. */
 PRAGMA YqlSelect = 'force';
 
--- FIXME(YQL-20436): bad test.
 SELECT
     a
 FROM (

@@ -1,10 +1,10 @@
 #pragma once
 #include <ydb/core/base/appdata.h>
-#include <ydb/core/formats/arrow/arrow_filter.h>
-#include <ydb/core/formats/arrow/common/container.h>
+#include <ydb/core/formats/arrow/container/container.h>
+#include <ydb/core/formats/arrow/filter/filter.h>
 #include <ydb/core/formats/arrow/program/collection.h>
+#include <ydb/core/formats/arrow/program/execution.h>
 #include <ydb/core/formats/arrow/size_calcer.h>
-#include <ydb/core/protos/config.pb.h>
 #include <ydb/core/tx/columnshard/blob.h>
 #include <ydb/core/tx/columnshard/blobs_reader/task.h>
 #include <ydb/core/tx/columnshard/engines/portions/data_accessor.h>
@@ -17,6 +17,8 @@
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/array_base.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/table.h>
+
+#include <set>
 
 namespace NKikimr::NOlap::NReader::NCommon {
 
@@ -33,6 +35,7 @@ private:
     YDB_READONLY(bool, Aborted, false);
 
     THashMap<NArrow::NSSA::IDataSource::TCheckIndexContext, std::shared_ptr<NIndexes::IIndexMeta>> DataAddrToIndex;
+    THashSet<ui32> DictionaryOnlyFetchColumns;
 
 public:
     bool HasTable() const {
@@ -40,32 +43,32 @@ public:
     }
 
     const NArrow::NAccessor::TAccessorsCollection& GetTable() const {
-        AFL_VERIFY(!!Table);
+        YDB_LOG_VERIFY(!!Table);
         return *Table;
     }
 
     NArrow::NAccessor::TAccessorsCollection& MutableTable() {
-        AFL_VERIFY(!!Table);
+        YDB_LOG_VERIFY(!!Table);
         return *Table;
     }
 
     std::unique_ptr<NArrow::NAccessor::TAccessorsCollection> ExtractTable() {
-        AFL_VERIFY(!!Table);
+        YDB_LOG_VERIFY(!!Table);
         return std::move(Table);
     }
 
     void ReturnTable(std::unique_ptr<NArrow::NAccessor::TAccessorsCollection>&& table) {
-        AFL_VERIFY(!Table);
+        YDB_LOG_VERIFY(!Table);
         Table = std::move(table);
     }
 
     void AddRemapDataToIndex(const NArrow::NSSA::IDataSource::TCheckIndexContext& addr, const std::shared_ptr<NIndexes::IIndexMeta>& index) {
-        AFL_VERIFY(DataAddrToIndex.emplace(addr, index).second);
+        YDB_LOG_VERIFY(DataAddrToIndex.emplace(addr, index).second);
     }
 
     std::shared_ptr<NIndexes::IIndexMeta> GetRemapDataToIndex(const NArrow::NSSA::IDataSource::TCheckIndexContext& addr) const {
         auto it = DataAddrToIndex.find(addr);
-        AFL_VERIFY(it != DataAddrToIndex.end());
+        YDB_LOG_VERIFY(it != DataAddrToIndex.end());
         return it->second;
     }
 
@@ -85,7 +88,8 @@ public:
 
     std::shared_ptr<IKernelFetchLogic> ExtractFetcherVerified(const ui32 entityId) {
         auto result = ExtractFetcherOptional(entityId);
-        AFL_VERIFY(!!result)("column_id", entityId);
+        YDB_LOG_VERIFY(!!result,
+            {"columnId", entityId});
         return result;
     }
 
@@ -112,8 +116,8 @@ public:
     }
 
     void InitRecordsCount(const ui32 recordsCount) {
-        AFL_VERIFY(!!Table);
-        AFL_VERIFY(!Table->HasData());
+        YDB_LOG_VERIFY(!!Table);
+        YDB_LOG_VERIFY(!Table->HasData());
         Table.reset(new NArrow::NAccessor::TAccessorsCollection(recordsCount));
     }
 
@@ -125,8 +129,6 @@ public:
         return GetTable().GetFilteredCount(recordsCount, defLimit);
     }
 
-    void SyncTableColumns(const std::vector<std::shared_ptr<arrow::Field>>& fields, const ISnapshotSchema& schema, const ui32 recordsCount);
-
     const std::shared_ptr<NArrow::TColumnFilter>& GetAppliedFilter() const {
         return GetTable().GetAppliedFilter();
     }
@@ -137,8 +139,8 @@ public:
 
     TString ExtractBlob(const TChunkAddress& address) {
         auto it = Blobs.find(address);
-        AFL_VERIFY(it != Blobs.end());
-        AFL_VERIFY(it->second.IsBlob());
+        YDB_LOG_VERIFY(it != Blobs.end());
+        YDB_LOG_VERIFY(it->second.IsBlob());
         auto result = it->second.GetData();
         Blobs.erase(it);
         return result;
@@ -151,13 +153,13 @@ public:
 
     void AddBlobs(THashMap<TChunkAddress, TString>&& blobData) {
         for (auto&& i : blobData) {
-            AFL_VERIFY(Blobs.emplace(i.first, std::move(i.second)).second);
+            YDB_LOG_VERIFY(Blobs.emplace(i.first, std::move(i.second)).second);
         }
     }
 
     void AddDefaults(THashMap<TChunkAddress, TPortionDataAccessor::TAssembleBlobInfo>&& blobs) {
         for (auto&& i : blobs) {
-            AFL_VERIFY(Blobs.emplace(i.first, std::move(i.second)).second);
+            YDB_LOG_VERIFY(Blobs.emplace(i.first, std::move(i.second)).second);
         }
     }
 
@@ -187,6 +189,18 @@ public:
     void AddFilter(const NArrow::TColumnFilter& filter) {
         MutableTable().AddFilter(filter);
     }
+
+    void MarkDictionaryOnlyFetch(const ui32 columnId) {
+        DictionaryOnlyFetchColumns.insert(columnId);
+    }
+
+    bool IsDictionaryOnlyFetch(const ui32 columnId) const {
+        return DictionaryOnlyFetchColumns.contains(columnId);
+    }
+
+    const THashSet<ui32>& GetDictionaryOnlyFetchColumns() const {
+        return DictionaryOnlyFetchColumns;
+    }
 };
 
 class TSourceChunkToReply {
@@ -197,12 +211,12 @@ private:
 
 public:
     const std::shared_ptr<arrow::Table>& GetTable() const {
-        AFL_VERIFY(Table);
+        YDB_LOG_VERIFY(Table);
         return Table;
     }
 
     std::shared_ptr<arrow::Table>&& ExtractTable() {
-        AFL_VERIFY(Table);
+        YDB_LOG_VERIFY(Table);
         return std::move(Table);
     }
 
@@ -213,7 +227,8 @@ public:
     TSourceChunkToReply(const ui32 startIndex, const ui32 recordsCount, const std::shared_ptr<arrow::Table>& table)
         : StartIndex(startIndex)
         , RecordsCount(recordsCount)
-        , Table(table) {
+        , Table(table)
+    {
     }
 };
 
@@ -221,6 +236,7 @@ class TFetchedResult {
 private:
     YDB_READONLY_DEF(std::shared_ptr<NArrow::TGeneralContainer>, Batch);
     YDB_READONLY_DEF(std::shared_ptr<NArrow::TColumnFilter>, NotAppliedFilter);
+    THashSet<ui32> DictionaryOnlyFetchColumns;
     std::optional<std::deque<TPortionDataAccessor::TReadPage>> PagesToResult;
     std::optional<TSourceChunkToReply> ChunkToReply;
 
@@ -234,38 +250,66 @@ public:
     TFetchedResult(
         std::unique_ptr<TFetchedData>&& data, const std::optional<std::set<ui32>>& columnIds, const NArrow::NSSA::IColumnResolver& resolver)
         : Batch(data->GetAborted() ? nullptr : data->GetTable().ToGeneralContainer(&resolver, columnIds, false))
-        , NotAppliedFilter(data->GetAborted() ? nullptr : data->GetNotAppliedFilter()) {
+        , NotAppliedFilter(data->GetAborted() ? nullptr : data->GetNotAppliedFilter())
+        , DictionaryOnlyFetchColumns(data->GetDictionaryOnlyFetchColumns())
+    {
     }
 
     TFetchedResult(std::unique_ptr<TFetchedData>&& data, const NArrow::NSSA::IColumnResolver& resolver)
         : Batch(data->GetAborted() ? nullptr : data->GetTable().ToGeneralContainer(&resolver, {}, false))
-        , NotAppliedFilter(data->GetAborted() ? nullptr : data->GetNotAppliedFilter()) {
+        , NotAppliedFilter(data->GetAborted() ? nullptr : data->GetNotAppliedFilter())
+        , DictionaryOnlyFetchColumns(data->GetDictionaryOnlyFetchColumns())
+    {
+    }
+
+    bool IsDictionaryOnlyFetch(const ui32 columnId) const {
+        return DictionaryOnlyFetchColumns.contains(columnId);
+    }
+
+    const THashSet<ui32>& GetDictionaryOnlyFetchColumns() const {
+        return DictionaryOnlyFetchColumns;
+    }
+
+    void SetNotAppliedFilter(std::shared_ptr<NArrow::TColumnFilter>&& filter) {
+        NotAppliedFilter = std::move(filter);
     }
 
     TPortionDataAccessor::TReadPage ExtractPageForResult() {
-        AFL_VERIFY(PagesToResult);
-        AFL_VERIFY(PagesToResult->size());
+        YDB_LOG_VERIFY(PagesToResult);
+        YDB_LOG_VERIFY(PagesToResult->size());
         auto result = PagesToResult->front();
         PagesToResult->pop_front();
         return result;
     }
 
     const std::deque<TPortionDataAccessor::TReadPage>& GetPagesToResultVerified() const {
-        AFL_VERIFY(PagesToResult);
+        YDB_LOG_VERIFY(PagesToResult);
         return *PagesToResult;
     }
 
     void SetPages(std::vector<TPortionDataAccessor::TReadPage>&& pages) {
-        AFL_VERIFY(!PagesToResult);
+        YDB_LOG_VERIFY(!PagesToResult);
         PagesToResult = std::deque<TPortionDataAccessor::TReadPage>(pages.begin(), pages.end());
     }
 
+    void BuildResultPages(const TPortionDataAccessor& accessor, const ui64 memoryLimit, const std::set<ui32>& entityIds);
+
     void SetResultChunk(std::shared_ptr<arrow::Table>&& table, const ui32 indexStart, const ui32 recordsCount) {
         auto page = ExtractPageForResult();
-        AFL_VERIFY(page.GetIndexStart() == indexStart)("real", page.GetIndexStart())("expected", indexStart);
-        AFL_VERIFY(page.GetRecordsCount() == recordsCount)("real", page.GetRecordsCount())("expected", recordsCount);
-        AFL_VERIFY(!ChunkToReply);
+        YDB_LOG_VERIFY(page.GetIndexStart() == indexStart,
+            {"real", page.GetIndexStart()},
+            {"expected", indexStart});
+        YDB_LOG_VERIFY(page.GetRecordsCount() == recordsCount,
+            {"real", page.GetRecordsCount()},
+            {"expected", recordsCount});
+        YDB_LOG_VERIFY(!ChunkToReply);
         ChunkToReply = TSourceChunkToReply(indexStart, recordsCount, std::move(table));
+    }
+
+    void SetEmptyResultChunk(const ui32 indexStart = 0, const ui32 recordsCount = 0) {
+        YDB_LOG_VERIFY(!ChunkToReply);
+        YDB_LOG_VERIFY(IsFinished());
+        ChunkToReply = TSourceChunkToReply(indexStart, recordsCount, nullptr);
     }
 
     bool IsFinished() const {
@@ -276,8 +320,15 @@ public:
         return !!ChunkToReply;
     }
 
+    ui32 GetResultChunkRowsCount() const {
+        if (!ChunkToReply || !ChunkToReply->HasData()) {
+            return 0;
+        }
+        return ChunkToReply->GetTable()->num_rows();
+    }
+
     std::optional<TSourceChunkToReply> ExtractResultChunk() {
-        AFL_VERIFY(!!ChunkToReply);
+        YDB_LOG_VERIFY(!!ChunkToReply);
         auto result = std::move(*ChunkToReply);
         ChunkToReply.reset();
         return result;

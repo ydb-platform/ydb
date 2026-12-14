@@ -2,7 +2,9 @@
 
 PY2_LIBRARY()
 
-VERSION(3.20.2)
+SUBSCRIBER(g:python-contrib)
+
+VERSION(4.1.1)
 
 LICENSE(MIT)
 

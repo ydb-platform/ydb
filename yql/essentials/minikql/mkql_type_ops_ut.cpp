@@ -3,6 +3,8 @@
 #include "mkql_type_ops.h"
 #include "mkql_alloc.h"
 
+#include <yql/essentials/minikql/datetime/datetime.h>
+
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <library/cpp/type_info/tz/tz.h>
@@ -16,6 +18,7 @@ extern "C" {
 }
 
 using namespace NYql;
+using namespace NYql::NDateTime;
 using namespace NKikimr;
 using namespace NKikimr::NMiniKQL;
 
@@ -37,6 +40,25 @@ Y_UNIT_TEST(IsLeapYear) {
     UNIT_ASSERT(IsLeapYear(2400));
 }
 
+Y_UNIT_TEST(Date32InvalidMonth) {
+    UNIT_ASSERT(!ValueFromString(NUdf::EDataSlot::Date32, "0101-31-01"));
+}
+
+Y_UNIT_TEST(ExtendedDateMonthRange) {
+    for (const TStringBuf year : {"0101", "-0101"}) {
+        for (ui32 month = 0; month < 100; ++month) {
+            TStringStream date;
+            date << year << '-' << LeftPad(month, 2, '0') << "-01";
+            const bool validMonth = month >= 1 && month <= 12;
+            UNIT_ASSERT_VALUES_EQUAL(bool(ValueFromString(NUdf::EDataSlot::Date32, date.Str())), validMonth);
+            date << "T00:00:00Z";
+            for (const auto slot : {NUdf::EDataSlot::Datetime64, NUdf::EDataSlot::Timestamp64}) {
+                UNIT_ASSERT_VALUES_EQUAL(bool(ValueFromString(slot, date.Str())), validMonth);
+            }
+        }
+    }
+}
+
 Y_UNIT_TEST(Date16vs32) {
     for (ui16 value16 = 0; value16 < NUdf::MAX_DATE; ++value16) {
         const NUdf::TUnboxedValue& strDate16 = ValueToString(NUdf::EDataSlot::Date, NUdf::TUnboxedValuePod(value16));
@@ -52,12 +74,23 @@ Y_UNIT_TEST(Date16vs32) {
 
 Y_UNIT_TEST(SplitDate16vs32) {
     for (ui16 date = 0; date < NUdf::MAX_DATE; ++date) {
-        ui32 year16, month16, day16, dayOfYear16, weekOfYear16, weekOfYearIso8601_16, dayOfWeek16;
+        ui32 year16;
+        ui32 month16;
+        ui32 day16;
+        ui32 dayOfYear16;
+        ui32 weekOfYear16;
+        ui32 weekOfYearIso8601_16;
+        ui32 dayOfWeek16;
         SplitDate(date, year16, month16, day16);
         EnrichDate(date, dayOfYear16, weekOfYear16, weekOfYearIso8601_16, dayOfWeek16);
 
         i32 year;
-        ui32 month, day, dayOfYear, weekOfYear, weekOfYearIso8601, dayOfWeek;
+        ui32 month;
+        ui32 day;
+        ui32 dayOfYear;
+        ui32 weekOfYear;
+        ui32 weekOfYearIso8601;
+        ui32 dayOfWeek;
 
         SplitDate32(date, year, month, day, dayOfYear, weekOfYear, weekOfYearIso8601, dayOfWeek);
         UNIT_ASSERT_VALUES_EQUAL(year16, year);
@@ -92,11 +125,21 @@ void TestSplitMakeTzDate16vs32(ui16 tzId, ui32 beginDate, size_t step) {
     // Narrow date components.
     ui16 date_n;
     ui32 year_n;
-    ui32 month_n, day_n, dayOfYear_n, weekOfYear_n, weekOfYearIso8601_n, dayOfWeek_n;
+    ui32 month_n;
+    ui32 day_n;
+    ui32 dayOfYear_n;
+    ui32 weekOfYear_n;
+    ui32 weekOfYearIso8601_n;
+    ui32 dayOfWeek_n;
     // Wide date components.
     i32 date_w;
     i32 year_w;
-    ui32 month_w, day_w, dayOfYear_w, weekOfYear_w, weekOfYearIso8601_w, dayOfWeek_w;
+    ui32 month_w;
+    ui32 day_w;
+    ui32 dayOfYear_w;
+    ui32 weekOfYear_w;
+    ui32 weekOfYearIso8601_w;
+    ui32 dayOfWeek_w;
 
     for (ui16 date = beginDate; date < NUdf::MAX_DATE; date += step) {
         UNIT_ASSERT(SplitTzDate(date, year_n, month_n, day_n, dayOfYear_n,
@@ -129,13 +172,27 @@ void TestSplitMakeTzDatetime32vs64(ui16 tzId, ui32 beginDatetime, size_t step) {
     // Narrow datetime components.
     ui32 datetime_n;
     ui32 year_n;
-    ui32 month_n, day_n, hour_n, minute_n, second_n;
-    ui32 dayOfYear_n, weekOfYear_n, weekOfYearIso8601_n, dayOfWeek_n;
+    ui32 month_n;
+    ui32 day_n;
+    ui32 hour_n;
+    ui32 minute_n;
+    ui32 second_n;
+    ui32 dayOfYear_n;
+    ui32 weekOfYear_n;
+    ui32 weekOfYearIso8601_n;
+    ui32 dayOfWeek_n;
     // Wide datetime components.
     i64 datetime_w;
     i32 year_w;
-    ui32 month_w, day_w, hour_w, minute_w, second_w;
-    ui32 dayOfYear_w, weekOfYear_w, weekOfYearIso8601_w, dayOfWeek_w;
+    ui32 month_w;
+    ui32 day_w;
+    ui32 hour_w;
+    ui32 minute_w;
+    ui32 second_w;
+    ui32 dayOfYear_w;
+    ui32 weekOfYear_w;
+    ui32 weekOfYearIso8601_w;
+    ui32 dayOfWeek_w;
 
     for (ui32 datetime = beginDatetime; datetime < NUdf::MAX_DATETIME; datetime += step) {
         UNIT_ASSERT(SplitTzDatetime(datetime, year_n, month_n, day_n, hour_n,
@@ -170,8 +227,71 @@ Y_UNIT_TEST(SplitMakeTzDatetime32vs64) {
     RunTestForAllTimezones(TestSplitMakeTzDatetime32vs64, datetimeStep);
 }
 
+Y_UNIT_TEST(SplitTzDatetime32vs64Pre1970) {
+    const ui16 tzId = GetTimezoneId("Etc/GMT+1");
+    ui32 year_n;
+    ui32 month_n;
+    ui32 day_n;
+    ui32 hour_n;
+    ui32 minute_n;
+    ui32 second_n;
+    ui32 dayOfYear_n;
+    ui32 weekOfYear_n;
+    ui32 weekOfYearIso8601_n;
+    ui32 dayOfWeek_n;
+    UNIT_ASSERT(SplitTzDatetime(0U, year_n, month_n, day_n, hour_n, minute_n, second_n,
+                                dayOfYear_n, weekOfYear_n, weekOfYearIso8601_n, dayOfWeek_n, tzId));
+    UNIT_ASSERT_VALUES_EQUAL(1969U, year_n);
+    UNIT_ASSERT_VALUES_EQUAL(12U, month_n);
+    UNIT_ASSERT_VALUES_EQUAL(31U, day_n);
+    UNIT_ASSERT_VALUES_EQUAL(365U, dayOfYear_n);
+    UNIT_ASSERT_VALUES_EQUAL(53U, weekOfYear_n);
+    UNIT_ASSERT_VALUES_EQUAL(1U, weekOfYearIso8601_n);
+    UNIT_ASSERT_VALUES_EQUAL(3U, dayOfWeek_n);
+
+    i32 year_w;
+    ui32 month_w;
+    ui32 day_w;
+    ui32 hour_w;
+    ui32 minute_w;
+    ui32 second_w;
+    ui32 dayOfYear_w;
+    ui32 weekOfYear_w;
+    ui32 weekOfYearIso8601_w;
+    ui32 dayOfWeek_w;
+    UNIT_ASSERT(SplitTzDatetime64(0LL, year_w, month_w, day_w, hour_w, minute_w, second_w,
+                                  dayOfYear_w, weekOfYear_w, weekOfYearIso8601_w, dayOfWeek_w, tzId));
+    UNIT_ASSERT_VALUES_EQUAL(year_n, static_cast<ui32>(year_w));
+    UNIT_ASSERT_VALUES_EQUAL(month_n, month_w);
+    UNIT_ASSERT_VALUES_EQUAL(day_n, day_w);
+    UNIT_ASSERT_VALUES_EQUAL(dayOfYear_n, dayOfYear_w);
+    UNIT_ASSERT_VALUES_EQUAL(weekOfYear_n, weekOfYear_w);
+    UNIT_ASSERT_VALUES_EQUAL(weekOfYearIso8601_n, weekOfYearIso8601_w);
+    UNIT_ASSERT_VALUES_EQUAL(dayOfWeek_n, dayOfWeek_w);
+}
+
+Y_UNIT_TEST(MakeTzDateRejectsInvalidDate) {
+    ui16 value = 123;
+    UNIT_ASSERT(!MakeTzDate(1970, 0, 1, value, 0));
+    UNIT_ASSERT_VALUES_EQUAL(value, 123);
+    UNIT_ASSERT(!MakeTzDate(1970, 1, 0, value, 0));
+    UNIT_ASSERT_VALUES_EQUAL(value, 123);
+}
+
+Y_UNIT_TEST(MakeTzDateAcceptsEpoch) {
+    ui16 value = 123;
+    UNIT_ASSERT(MakeTzDate(1970, 1, 1, value, 0));
+    UNIT_ASSERT_VALUES_EQUAL(value, 0);
+}
+
 Y_UNIT_TEST(SplitMakeTzDateSingle) {
-    ui32 y, month, day, dayOfYear, weekOfYear, weekOfYearIso8601, dayOfWeek;
+    ui32 y;
+    ui32 month;
+    ui32 day;
+    ui32 dayOfYear;
+    ui32 weekOfYear;
+    ui32 weekOfYearIso8601;
+    ui32 dayOfWeek;
     ui16 tzId = 1;
     i32 value = 0;
 
@@ -182,12 +302,17 @@ Y_UNIT_TEST(SplitMakeTzDateSingle) {
 
     ui32 dt;
     UNIT_ASSERT(MakeTzDatetime(y, month, day, 0, 0, 0, dt, tzId));
-    UNIT_ASSERT_VALUES_EQUAL(value, dt / 86400u);
+    UNIT_ASSERT_VALUES_EQUAL(value, dt / 86400U);
 }
 
 Y_UNIT_TEST(SplitMakeTzDate32Single) {
     i32 y;
-    ui32 month, day, dayOfYear, weekOfYear, weekOfYearIso8601, dayOfWeek;
+    ui32 month;
+    ui32 day;
+    ui32 dayOfYear;
+    ui32 weekOfYear;
+    ui32 weekOfYearIso8601;
+    ui32 dayOfWeek;
     ui16 tzId = 1;
     i32 value = 0;
 
@@ -203,7 +328,12 @@ Y_UNIT_TEST(SplitMakeTzDate32Single) {
 
 Y_UNIT_TEST(SplitDate32CornerCases) {
     i32 year;
-    ui32 month, day, dayOfYear, weekOfYear, weekOfYearIso8601, dayOfWeek;
+    ui32 month;
+    ui32 day;
+    ui32 dayOfYear;
+    ui32 weekOfYear;
+    ui32 weekOfYearIso8601;
+    ui32 dayOfWeek;
 
     UNIT_ASSERT(SplitDate32(NYql::NUdf::MIN_DATE32, year, month, day, dayOfYear, weekOfYear, weekOfYearIso8601, dayOfWeek));
     UNIT_ASSERT_VALUES_EQUAL(NYql::NUdf::MIN_YEAR32, year);
@@ -267,7 +397,8 @@ Y_UNIT_TEST(Date32vsPostgres) {
     UNIT_ASSERT(MakeDate32(JULIAN_MINYEAR, JULIAN_MINMONTH, JULIAN_MINDAY, value));
     for (; value < NUdf::MAX_DATE32; ++value) {
         i32 year;
-        ui32 month, day;
+        ui32 month;
+        ui32 day;
         UNIT_ASSERT(SplitDate32(value, year, month, day));
         if (year < 0) {
             year++;
@@ -278,7 +409,9 @@ Y_UNIT_TEST(Date32vsPostgres) {
 
 Y_UNIT_TEST(PostgresVsDate32) {
     for (int value = DATETIME_MIN_JULIAN; value < DATE_END_JULIAN; ++value) {
-        int year, month, day;
+        int year;
+        int month;
+        int day;
         j2date(value, &year, &month, &day);
         i32 date32;
         if (year <= 0) {
@@ -287,9 +420,13 @@ Y_UNIT_TEST(PostgresVsDate32) {
         UNIT_ASSERT(MakeDate32(year, static_cast<ui32>(month), static_cast<ui32>(day), date32));
         UNIT_ASSERT_VALUES_EQUAL(date32, value - UNIX_EPOCH_JDATE);
 
-        ui32 dayOfYear, weekOfYear, weekOfYearIso8601, dayOfWeek;
+        ui32 dayOfYear;
+        ui32 weekOfYear;
+        ui32 weekOfYearIso8601;
+        ui32 dayOfWeek;
         i32 y;
-        ui32 m, d;
+        ui32 m;
+        ui32 d;
         SplitDate32(date32, y, m, d, dayOfYear, weekOfYear, weekOfYearIso8601, dayOfWeek);
         UNIT_ASSERT_VALUES_EQUAL(dayOfWeek % 7, j2day(value));
 

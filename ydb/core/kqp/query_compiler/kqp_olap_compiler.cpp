@@ -1,9 +1,11 @@
 #include "kqp_olap_compiler.h"
 
+#include <ydb/core/kqp/tracing/kqp_compile_trace.h>
 #include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/library/formats/arrow/protos/ssa.pb.h>
 
 #include <yql/essentials/core/arrow_kernels/request/request.h>
+#include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
@@ -34,12 +36,13 @@ class TKqpOlapCompileContext {
 public:
     TKqpOlapCompileContext(const TCoArgument& row, const TKikimrTableMetadata& tableMeta,
         NKqpProto::TKqpPhyOpReadOlapRanges& readProto, const std::vector<std::string>& resultColNames,
-        TExprContext &exprCtx)
+        TExprContext &exprCtx, TTypeAnnotationContext& typesCtx)
         : Row(row)
         , MaxColumnId(0)
         , ReadProto(readProto)
         , ResultColNames(resultColNames)
         , ExprContext(exprCtx)
+        , TypesCtx(typesCtx)
         , YqlKernelsFuncRegistry(NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry())->Clone())
         , YqlKernelRequestBuilder(nullptr)
     {
@@ -64,6 +67,10 @@ public:
         return columnIt->second;
     }
 
+    bool HasPhysicalReadColumn(const std::string& name) const {
+        return ReadColumns.contains(name);
+    }
+
     ui32 NewColumnId() {
         return ++MaxColumnId;
     }
@@ -86,6 +93,10 @@ public:
 
     TProgram::TGroupBy* CreateGroupBy() {
         return Program.AddCommand()->MutableGroupBy();
+    }
+
+    TProgram::TDistinct* CreateDistinct() {
+        return Program.AddCommand()->MutableDistinct();
     }
 
     TProgram::TProjection* CreateProjection() {
@@ -123,26 +134,23 @@ public:
         const auto rightItemType = GetBlockItemType(right, isScalarRight);
 
         if (!resultItemType) {
-            const auto &leftCleanType = RemoveOptionality(*leftItemType);
-            const auto &rightCleanType = RemoveOptionality(*rightItemType);
-            resultItemType = CommonType<true>(pos, &leftCleanType, &rightCleanType, ExprContext);
-        } else {
-            if (resultItemType->GetKind() == ETypeAnnotationKind::Optional) {
-                resultItemType = resultItemType->Cast<TOptionalExprType>()->GetItemType();
-            }
+            const auto& leftCleanType = RemoveOptionality(*leftItemType);
+            const auto& rightCleanType = RemoveOptionality(*rightItemType);
+            resultItemType = CommonType<true>(pos, &leftCleanType, &rightCleanType, ExprContext, TypesCtx);
         }
-
         Y_ENSURE(resultItemType, "KqpOlapCompiler: Result type is nullptr.");
 
-        if ((ETypeAnnotationKind::Optional == leftItemType->GetKind() && !optionalityFromRight) ||
-            ETypeAnnotationKind::Optional == rightItemType->GetKind()) {
+        // Do not wrap optionality on optional type.
+        if (!resultItemType->IsOptionalOrNull() && ((ETypeAnnotationKind::Optional == leftItemType->GetKind() && !optionalityFromRight) ||
+                                                    ETypeAnnotationKind::Optional == rightItemType->GetKind())) {
             resultItemType = ExprContext.MakeType<TOptionalExprType>(resultItemType);
         }
 
-        if (isScalarLeft && isScalarRight)
+        if (isScalarLeft && isScalarRight) {
             return ExprContext.MakeType<TScalarExprType>(resultItemType);
-        else
+        } else {
             return ExprContext.MakeType<TBlockExprType>(resultItemType);
+        }
     }
 
     std::pair<ui32, const TTypeAnnotationNode *> AddYqlKernelIfFunc(TPositionHandle pos, const TTypeAnnotationNode &conditionType,
@@ -281,6 +289,7 @@ private:
     const std::vector<std::string>& ResultColNames;
     std::unordered_map<std::string, ui32> KqpAggColNameToId;
     TExprContext& ExprContext;
+    TTypeAnnotationContext& TypesCtx;
     TIntrusivePtr<NMiniKQL::IMutableFunctionRegistry> YqlKernelsFuncRegistry;
     std::unique_ptr<TKernelRequestBuilder> YqlKernelRequestBuilder;
     THashMap<std::string, ui32> KqpColumnNameToProjectionId;
@@ -620,6 +629,88 @@ const TTypedColumn CompileExists(const TExprBase& arg, TKqpOlapCompileContext& c
     return {ConvertSafeCastToColumn(notCommand->GetColumn().GetId(), "Uint8", ctx), ctx.ConvertToBlockType(type)};
 }
 
+bool IsUtf8Block(const TTypeAnnotationNode& type) {
+    bool isScalar;
+    const auto& itemType = RemoveOptionality(*GetBlockItemType(type, isScalar));
+    return itemType.Cast<TDataExprType>()->GetSlot() == EDataSlot::Utf8;
+}
+
+TTypedColumn CompileYqlKernelToString(const TTypedColumn& argument, TKqpOlapCompileContext& ctx) {
+    const auto resultItemType = ctx.ExprCtx().MakeType<TDataExprType>(EDataSlot::String);
+    const auto resultType = ctx.GetReturnType(*argument.Type, resultItemType);
+    auto *const command = ctx.CreateAssignCmd();
+    auto *const function = command->MutableFunction();
+    function->AddArguments()->SetId(argument.Id);
+    function->SetKernelIdx(ctx.GetKernelRequestBuilder().AddUnaryOp(TKernelRequestBuilder::EUnaryOp::ToString, argument.Type, resultType));
+    function->SetFunctionType(TProgram::YQL_KERNEL);
+    function->SetKernelName(ToString(TKernelRequestBuilder::EUnaryOp::ToString));
+    return {command->GetColumn().GetId(), resultType};
+}
+
+TTypedColumn CompileYqlKernelUdf(const TKqpOlapUdf& udf, TKqpOlapCompileContext& ctx) {
+    std::vector<ui64> ids;
+    TTypeAnnotationNode::TListType argTypes;
+    ids.reserve(udf.Args().Size());
+    argTypes.reserve(udf.Args().Size());
+    const auto kernelName = udf.KernelName().StringValue();
+    const auto addArgument = [&](const TTypedColumn& column) {
+        // For now there are no known kernels that support utf8 and do not support string
+        const auto stringColumn = IsUtf8Block(*column.Type) ? CompileYqlKernelToString(column, ctx) : column;
+        bool isScalar;
+        // Supported UDFs require an optional first argument and a non-optional second argument.
+        // Other signatures require type introspection.
+        if (ids.empty() && !GetBlockItemType(*stringColumn.Type, isScalar)->IsOptionalOrNull()) {
+            const auto optionalType = ctx.GetOptionalType(*stringColumn.Type);
+            auto* const command = ctx.CreateAssignCmd();
+            auto* const function = command->MutableFunction();
+            function->AddArguments()->SetId(stringColumn.Id);
+            function->SetKernelIdx(ctx.GetKernelRequestBuilder().AddUnaryOp(TKernelRequestBuilder::EUnaryOp::Just, stringColumn.Type, optionalType));
+            function->SetFunctionType(TProgram::YQL_KERNEL);
+            function->SetKernelName(ToString(TKernelRequestBuilder::EUnaryOp::Just));
+            ids.emplace_back(command->GetColumn().GetId());
+            argTypes.emplace_back(optionalType);
+            return;
+        }
+        ids.emplace_back(stringColumn.Id);
+        argTypes.emplace_back(stringColumn.Type);
+    };
+    for (const auto& arg : udf.Args()) {
+        if (const auto& column = arg.Maybe<TKqpOlapApplyColumnArg>()) {
+            addArgument(GetOrCreateColumnIdAndType(column.Cast().ColumnName(), ctx));
+        } else {
+            addArgument(GetOrCreateColumnIdAndType(arg, ctx));
+        }
+    }
+
+    auto *const command = ctx.CreateAssignCmd();
+    auto *const function = command->MutableFunction();
+    const auto resultType = ctx.ConvertToBlockType(udf.OutputType().Ref().GetTypeAnn()->Cast<TTypeExprType>()->GetType());
+    const auto idx = ctx.GetKernelRequestBuilder().Udf(kernelName, /*isPolymorphic=*/false, argTypes, resultType);
+    function->SetKernelIdx(idx);
+    function->SetFunctionType(TProgram::YQL_KERNEL);
+    function->SetKernelName(kernelName);
+    std::for_each(ids.cbegin(), ids.cend(), [function] (ui64 id) { function->AddArguments()->SetId(id); });
+    return {command->GetColumn().GetId(), resultType};
+}
+
+void CopyLikeHint(const TKqpOlapApply& apply, TProgram::TAssignment::TFunction* function) {
+    const auto hint = apply.LikeHint();
+    if (!hint) {
+        return;
+    }
+    const auto& list = hint.Cast().Ref();
+    if (list.ChildrenSize() != 4) {
+        return;
+    }
+    auto* proto = function->MutablePatternHint();
+    proto->SetArgumentIndex(FromString<ui32>(list.Child(0)->Content()));
+    proto->MutableLike()->SetPattern(TString(list.Child(1)->Content()));
+    if (const auto escape = list.Child(2)->Content(); !escape.empty()) {
+        proto->MutableLike()->SetEscape(TString(escape));
+    }
+    proto->SetCaseSensitive(list.Child(3)->Content() == "true");
+}
+
 TTypedColumn CompileYqlKernelScalarApply(const TKqpOlapApply& apply, TKqpOlapCompileContext& ctx) {
     std::vector<ui64> ids;
     TTypeAnnotationNode::TListType argTypes;
@@ -643,6 +734,7 @@ TTypedColumn CompileYqlKernelScalarApply(const TKqpOlapApply& apply, TKqpOlapCom
     function->SetKernelIdx(idx);
     function->SetFunctionType(TProgram::YQL_KERNEL);
     function->SetKernelName(apply.KernelName().StringValue());
+    CopyLikeHint(apply, function);
     std::for_each(ids.cbegin(), ids.cend(), [function] (ui64 id) { function->AddArguments()->SetId(id); });
     return {command->GetColumn().GetId(), ctx.ExprCtx().MakeType<TBlockExprType>(apply.Lambda().Body().Ref().GetTypeAnn())};
 }
@@ -848,6 +940,8 @@ TTypedColumn GetOrCreateColumnIdAndType(const TExprBase& node, TKqpOlapCompileCo
         return ConvertJsonValueToColumn(maybeJsonValue.Cast(), ctx);
     } else if (const auto& maybeJsonValue = node.Maybe<TKqpOlapJsonExists>()) {
         return CompileJsonExists(maybeJsonValue.Cast(), ctx);
+    } else if (const auto& maybeUdf = node.Maybe<TKqpOlapUdf>()) {
+        return CompileYqlKernelUdf(maybeUdf.Cast(), ctx);
     } else if (const auto& maybeApply = node.Maybe<TKqpOlapApply>()) {
         return CompileYqlKernelScalarApply(maybeApply.Cast(), ctx);
     }
@@ -874,6 +968,10 @@ ui64 CompileComparison(const TKqpOlapFilterBinaryOp& comparison, TKqpOlapCompile
 }
 
 ui64 CompileCondition(const TExprBase& condition, TKqpOlapCompileContext& ctx) {
+    if (const auto maybeUdf = condition.Maybe<TKqpOlapUdf>()) {
+        return CompileYqlKernelUdf(maybeUdf.Cast(), ctx).Id;
+    }
+
     if (const auto maybeApply = condition.Maybe<TKqpOlapApply>()) {
         return CompileYqlKernelScalarApply(maybeApply.Cast(), ctx).Id;
     }
@@ -937,7 +1035,12 @@ std::vector<TAggColInfo> CollectAggregationInfos(const TKqpOlapAgg& aggNode, TKq
 
         auto opType = aggKqp.Type().StringValue();
         if (opType != "count" || (opType == "count" && colInfo.BaseColName != "*")) {
-            colInfo.BaseColId = GetOrCreateColumnId(aggKqp.Column(), ctx);
+            ui32 projectionId;
+            if (ctx.GetProjectionKernelIdForColumn(colInfo.BaseColName, projectionId)) {
+                colInfo.BaseColId = projectionId;
+            } else {
+                colInfo.BaseColId = GetOrCreateColumnId(aggKqp.Column(), ctx);
+            }
         }
         aggColInfos.push_back(colInfo);
     }
@@ -969,12 +1072,53 @@ void CompileAggregates(const TKqpOlapAgg& aggNode, TKqpOlapCompileContext& ctx) 
     }
 }
 
+void CompileDistinct(const TKqpOlapDistinct& distinctNode, TKqpOlapCompileContext& ctx) {
+    // Emit only a marker into SSA program (used by ColumnShard reader to enable distinct-limit early stop).
+    // Execution itself is done at the reader level (distinct-limit sync point); SSA graph stays free of stateful processors.
+    auto* distinct = ctx.CreateDistinct();
+    ui32 colId = 0;
+    const TString keyName(distinctNode.Key().StringValue());
+    if (ctx.GetProjectionKernelIdForColumn(keyName, colId)) {
+        distinct->MutableKeyColumn()->SetId(colId);
+        return;
+    }
+    if (ctx.HasPhysicalReadColumn(keyName)) {
+        colId = GetOrCreateColumnId(distinctNode.Key(), ctx);
+        distinct->MutableKeyColumn()->SetId(colId);
+        return;
+    }
+    const TExprNode::TListType projectionNodes = FindNodes(distinctNode.Input().Ptr(), [](const TExprNode::TPtr& n) {
+        return TKqpOlapProjection::Match(n.Get());
+    });
+    if (projectionNodes.size() == 1) {
+        const auto proj = TExprBase(projectionNodes[0]).Cast<TKqpOlapProjection>();
+        if (ctx.GetProjectionKernelIdForColumn(std::string(proj.ColumnName()), colId)) {
+            distinct->MutableKeyColumn()->SetId(colId);
+            return;
+        }
+    }
+    colId = GetOrCreateColumnId(distinctNode.Key(), ctx);
+    distinct->MutableKeyColumn()->SetId(colId);
+}
+
 void CompileProjections(const TKqpOlapProjections& projectionsNode, TKqpOlapCompileContext& ctx) {
     auto projections = projectionsNode.Projections();
+    const ui32 projectionCount = projections.Size();
     for (const auto& child : projections) {
         auto projection = child.Cast<TKqpOlapProjection>();
         auto generatedColumnIdAndType = GetOrCreateColumnIdAndType(projection.OlapOperation(), ctx);
-        ctx.AddColumnNameForProjectionKernelId(std::string(projection.ColumnName()), generatedColumnIdAndType.Id);
+        const ui32 id = generatedColumnIdAndType.Id;
+        ctx.AddColumnNameForProjectionKernelId(std::string(projection.ColumnName()), id);
+        // SELECT-list alias (e.g. JSON_VALUE(...) AS jsonDoc) may differ from internal projection field name
+        // (__kqp_olap_projection_payload0). Map the sole scan result column to the same kernel id.
+        // Multiple projections: alias→kernel mapping for DISTINCT key is not handled here; falls back to generic ids.
+        const auto resultCols = ctx.GetResultColNames();
+        if (projectionCount == 1 && resultCols.size() == 1) {
+            const std::string& rc = resultCols.front();
+            if (rc != projection.ColumnName().StringValue()) {
+                ctx.AddColumnNameForProjectionKernelId(rc, id);
+            }
+        }
     }
 }
 
@@ -995,10 +1139,92 @@ void CompileFinalProjection(TKqpOlapCompileContext& ctx) {
     }
 }
 
+/// SSA executes OlapProjections via RemainOnly before later steps. If a filter sits above projections in the IR
+/// (`OlapFilter(OlapProjections(x))`), post-order compilation emits projection before filter and physical columns
+/// used in the predicate disappear. Normalize to `OlapProjections(OlapFilter(x))` (and under OlapDistinct the same).
+TExprBase RebuildOlapProjectionsWithInput(const TKqpOlapProjections& proj, TExprBase newInput, TExprContext& ectx,
+    TPositionHandle pos)
+{
+    TVector<TExprBase> projections;
+    projections.reserve(proj.Projections().Size());
+    for (const auto& child : proj.Projections()) {
+        projections.push_back(TExprBase(child));
+    }
+    return Build<TKqpOlapProjections>(ectx, pos)
+        .Input(newInput)
+        .Projections()
+            .Add(projections)
+        .Build()
+        .Done();
+}
+
+TExprBase NormalizeOlapFilterBeforeProjections(TExprBase op, TExprContext& ectx)
+{
+    if (auto maybeDistinct = op.Maybe<TKqpOlapDistinct>()) {
+        const auto distinct = maybeDistinct.Cast();
+        const auto newInput = NormalizeOlapFilterBeforeProjections(distinct.Input(), ectx);
+        if (newInput.Raw() != distinct.Input().Raw()) {
+            return Build<TKqpOlapDistinct>(ectx, op.Pos())
+                .Input(newInput)
+                .Key(distinct.Key())
+                .Done();
+        }
+        return op;
+    }
+
+    if (auto maybeFilter = op.Maybe<TKqpOlapFilter>()) {
+        const auto filter = maybeFilter.Cast();
+        // Pushed-down WHERE must run on stored columns before DISTINCT / narrowing projections.
+        // If the filter wraps OlapDistinct (marker), post-order compilation would run the inner chain first and
+        // RemainOnly could drop predicate columns before the outer filter executes.
+        if (auto maybeDistinct = filter.Input().Maybe<TKqpOlapDistinct>()) {
+            const auto distinct = maybeDistinct.Cast();
+            const auto innerFilter = Build<TKqpOlapFilter>(ectx, op.Pos())
+                .Input(distinct.Input())
+                .Condition(filter.Condition())
+                .Done();
+            const auto swapped = Build<TKqpOlapDistinct>(ectx, op.Pos())
+                .Input(innerFilter)
+                .Key(distinct.Key())
+                .Done();
+            return NormalizeOlapFilterBeforeProjections(swapped, ectx);
+        }
+        const auto newInput = NormalizeOlapFilterBeforeProjections(filter.Input(), ectx);
+        if (const auto maybeProj = newInput.Maybe<TKqpOlapProjections>()) {
+            const auto proj = maybeProj.Cast();
+            const auto innerFilter = Build<TKqpOlapFilter>(ectx, op.Pos())
+                .Input(proj.Input())
+                .Condition(filter.Condition())
+                .Done();
+            return RebuildOlapProjectionsWithInput(proj, innerFilter, ectx, op.Pos());
+        }
+        if (newInput.Raw() != filter.Input().Raw()) {
+            return Build<TKqpOlapFilter>(ectx, op.Pos())
+                .Input(newInput)
+                .Condition(filter.Condition())
+                .Done();
+        }
+        return op;
+    }
+
+    if (auto maybeProj = op.Maybe<TKqpOlapProjections>()) {
+        const auto proj = maybeProj.Cast();
+        const auto newInner = NormalizeOlapFilterBeforeProjections(proj.Input(), ectx);
+        if (newInner.Raw() != proj.Input().Raw()) {
+            return RebuildOlapProjectionsWithInput(proj, newInner, ectx, op.Pos());
+        }
+        return op;
+    }
+
+    return op;
+}
+
 void CompileOlapProgramImpl(TExprBase operation, TKqpOlapCompileContext& ctx) {
     if (operation.Raw() == ctx.GetRowExpr()) {
         return;
     }
+
+    operation = NormalizeOlapFilterBeforeProjections(operation, ctx.ExprCtx());
 
     if (auto maybeOlapOperation = operation.Maybe<TKqpOlapOperationBase>()) {
         CompileOlapProgramImpl(maybeOlapOperation.Cast().Input(), ctx);
@@ -1014,6 +1240,8 @@ void CompileOlapProgramImpl(TExprBase operation, TKqpOlapCompileContext& ctx) {
             CompileFilter(maybeFilter.Cast(), ctx);
         } else if (auto maybeAgg = operation.Maybe<TKqpOlapAgg>()) {
             CompileAggregates(maybeAgg.Cast(), ctx);
+        } else if (auto maybeDistinct = operation.Maybe<TKqpOlapDistinct>()) {
+            CompileDistinct(maybeDistinct.Cast(), ctx);
         } else if (auto maybeProjections = operation.Maybe<TKqpOlapProjections>()) {
             CompileProjections(maybeProjections.Cast(), ctx);
         }
@@ -1028,16 +1256,21 @@ void CompileOlapProgramImpl(TExprBase operation, TKqpOlapCompileContext& ctx) {
 
 void CompileOlapProgram(const TCoLambda& lambda, const TKikimrTableMetadata& tableMeta,
     NKqpProto::TKqpPhyOpReadOlapRanges& readProto, const std::vector<std::string>& resultColNames,
-    TExprContext &exprCtx)
+    TExprContext &exprCtx, TTypeAnnotationContext& typesCtx, TCompileTrace* trace)
 {
     YQL_ENSURE(lambda.Args().Size() == 1);
 
-    TKqpOlapCompileContext ctx(lambda.Args().Arg(0), tableMeta, readProto, resultColNames, exprCtx);
+    TKqpOlapCompileContext ctx(lambda.Args().Arg(0), tableMeta, readProto, resultColNames, exprCtx, typesCtx);
 
-    CompileOlapProgramImpl(lambda.Body(), ctx);
-    CompileFinalProjection(ctx);
-
-    ctx.SerializeToProto();
+    {
+        TCompileTraceScope scope(trace, TCompileTraceLevels::Detail, "Build OLAP program");
+        CompileOlapProgramImpl(lambda.Body(), ctx);
+        CompileFinalProjection(ctx);
+    }
+    {
+        TCompileTraceScope scope(trace, TCompileTraceLevels::Detail, "Serialize OLAP program");
+        ctx.SerializeToProto();
+    }
 }
 
 } // namespace NKqp

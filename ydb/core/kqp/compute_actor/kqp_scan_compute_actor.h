@@ -1,11 +1,15 @@
 #pragma once
 
+#include "kqp_scan_common.h"
 #include "kqp_scan_events.h"
+#include "kqp_schedulable_compute_actor.h"
 
 #include <ydb/core/kqp/runtime/kqp_scan_data.h>
-#include <ydb/core/kqp/runtime/scheduler/kqp_compute_actor.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_async_io.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
+#include <ydb/services/udf_store/wasm/query_compartment_scope.h>
+
+#include <library/cpp/string_utils/quote/quote.h>
 
 namespace NKikimr::NKqp::NScanPrivate {
 
@@ -26,12 +30,16 @@ private:
 
     std::set<NActors::TActorId> Fetchers;
     NMiniKQL::TKqpScanComputeContext::TScanData* ScanData = nullptr;
+    bool ScanDataInFlight = false;
+    ui64 SendDataReceived = 0;
+    ui64 AcksSent = 0;
 
     struct TLockHash {
         size_t operator()(const NKikimrDataEvents::TLock& lock) {
             return MultiHash(
                 lock.GetLockId(),
                 lock.GetDataShard(),
+                lock.GetCreatedOn(),
                 lock.GetSchemeShard(),
                 lock.GetPathId(),
                 lock.GetGeneration(),
@@ -44,6 +52,7 @@ private:
         bool operator()(const NKikimrDataEvents::TLock& lhs, const NKikimrDataEvents::TLock& rhs) {
             return lhs.GetLockId() == rhs.GetLockId()
                 && lhs.GetDataShard() == rhs.GetDataShard()
+                && lhs.GetCreatedOn() == rhs.GetCreatedOn()
                 && lhs.GetSchemeShard() == rhs.GetSchemeShard()
                 && lhs.GetPathId() == rhs.GetPathId()
                 && lhs.GetGeneration() == rhs.GetGeneration()
@@ -56,6 +65,7 @@ private:
 
     TLocksHashSet Locks;
     TLocksHashSet BrokenLocks;
+    std::optional<NUdfStore::NWasm::TQueryCompartmentScope> WasmQueryCompartment_;
 
     ui64 CalcMkqlMemoryLimit() override {
         return TBase::CalcMkqlMemoryLimit() + ComputeCtx.GetTableScans().size() * MemoryLimits.ChannelBufferSize;
@@ -69,20 +79,26 @@ public:
         return NKikimrServices::TActivity::KQP_SCAN_COMPUTE_ACTOR;
     }
 
-    TKqpScanComputeActor(NScheduler::TSchedulableActorOptions schedulableOptions, const TActorId& executerId, ui64 txId,
+    TKqpScanComputeActor(NScheduler::TSchedulableOptions schedulableOptions, const TActorId& executerId, ui64 txId,
         NYql::NDqProto::TDqTask* task, NYql::NDq::IDqAsyncIoFactory::TPtr asyncIoFactory,
         const NYql::NDq::TComputeRuntimeSettings& settings, const NYql::NDq::TComputeMemoryLimits& memoryLimits, NWilson::TTraceId traceId,
-        TIntrusivePtr<NActors::TProtoArenaHolder> arena, EBlockTrackingMode mode);
+        TIntrusivePtr<NActors::TProtoArenaHolder> arena, EBlockTrackingMode mode,
+        TIntrusiveConstPtr<NACLib::TUserToken> userToken, const TString& database);
 
     ~TKqpScanComputeActor();
 
     STFUNC(StateFunc) {
+        std::optional<NUdfStore::NWasm::TCurrentQueryCompartmentGuard> wasmGuard;
+        if (WasmQueryCompartment_ && WasmQueryCompartment_->HasHandle()) {
+            wasmGuard.emplace(WasmQueryCompartment_->MakeTlsGuard());
+        }
         try {
             switch (ev->GetTypeRewrite()) {
                 hFunc(TEvScanExchange::TEvSendData, Handle);
                 hFunc(TEvScanExchange::TEvRegisterFetcher, Handle);
                 hFunc(TEvScanExchange::TEvFetcherFinished, Handle);
                 hFunc(TEvScanExchange::TEvTerminateFromFetcher, Handle)
+                hFunc(NActors::NMon::TEvHttpInfo, OnMonitoringPage)
                 default:
                     BaseStateFuncBody(ev);
             }
@@ -159,6 +175,41 @@ public:
     }
 
     void DoBootstrap();
+
+    void ExtraMonitoringInfo(TStringStream& str, const TCgiParameters& cgi) override {
+        TBase::ExtraMonitoringInfo(str, cgi);
+        str << Endl << "Backpressure:" << Endl;
+        str << "  ScanDataInFlight: " << ScanDataInFlight << Endl;
+        str << "  AcksSent: " << AcksSent << Endl;
+        str << "  SendDataReceived: " << SendDataReceived << Endl;
+        if (!Fetchers.empty()) {
+            HTML(str) {
+                str << Endl << "Fetcher(s): " << Fetchers.size();
+                for (auto& fetcherId : Fetchers) {
+                    str << " ";
+                    HREF(NActors::NMon::BuildActorsLink("kqp_node", cgi, {{"ca", ToString(SelfId())}, {"sf", ToString(fetcherId)}, {"view", ""}})) {
+                        str << fetcherId;
+                    }
+                }
+                str << Endl;
+            }
+        }
+    }
+
+    void OnMonitoringPage(NActors::NMon::TEvHttpInfo::TPtr& ev) {
+        const TCgiParameters& cgi = ev->Get()->Request.GetParams();
+        auto sf = cgi.Get("sf");
+        UrlUnescape(sf);
+        if (sf) {
+            for (auto& fetcherId : Fetchers) {
+                if (sf == ToString(fetcherId)) {
+                    TActivationContext::Send(ev->Forward(fetcherId));
+                    return;
+                }
+            }
+        }
+        TBase::OnMonitoringPage(ev);
+    }
 
 };
 

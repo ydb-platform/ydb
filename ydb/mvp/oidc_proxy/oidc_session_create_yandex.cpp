@@ -1,10 +1,15 @@
-#include <ydb/library/actors/http/http.h>
-#include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
-#include <ydb/library/security/util.h>
-#include <ydb/mvp/core/mvp_tokens.h>
+#include "oidc_session_create_yandex.h"
+
 #include <ydb/mvp/core/appdata.h>
 #include <ydb/mvp/core/mvp_log.h>
-#include "oidc_session_create_yandex.h"
+#include <ydb/mvp/core/mvp_tokens.h>
+
+#include <ydb/library/actors/http/http.h>
+#include <ydb/library/security/util.h>
+
+#include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT EService::MVP
 
 namespace NMVP {
 namespace NOIDC {
@@ -66,7 +71,9 @@ void THandlerSessionCreateYandex::ProcessSessionToken(const NJson::TJsonValue& j
 }
 
 void THandlerSessionCreateYandex::HandleCreateSession(TEvPrivate::TEvCreateSessionResponse::TPtr event) {
-    BLOG_D("SessionService.Create(): OK");
+    YDB_LOG_DEBUG("SessionService.Create(): OK",
+        {"logPrefix", GetLogPrefix()});
+
     auto response = event->Get()->Response;
     NHttp::THeadersBuilder responseHeaders;
     for (const auto& cookie : response.Getset_cookie_header()) {
@@ -76,14 +83,18 @@ void THandlerSessionCreateYandex::HandleCreateSession(TEvPrivate::TEvCreateSessi
 }
 
 void THandlerSessionCreateYandex::HandleError(TEvPrivate::TEvErrorResponse::TPtr event) {
-    BLOG_D("SessionService.Create(): " << event->Get()->Status);
+    YDB_LOG_DEBUG("SessionService.Create() failed",
+        {"logPrefix", GetLogPrefix()},
+        {"status", event->Get()->Status});
+
     if (event->Get()->Status == "400") {
         RetryRequestToProtectedResourceAndDie();
     } else {
         NHttp::THeadersBuilder responseHeaders;
         responseHeaders.Set("Content-Type", "text/plain");
         SetCORS(Request, &responseHeaders);
-        ReplyAndPassAway(Request->CreateResponse( event->Get()->Status, event->Get()->Message, responseHeaders, event->Get()->Details));
+        SetRequestIdHeader(responseHeaders, GetRequestId());
+        ReplyAndPassAway(Request->CreateResponse(event->Get()->Status, event->Get()->Message, responseHeaders, event->Get()->Details));
     }
 }
 

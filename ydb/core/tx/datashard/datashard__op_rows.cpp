@@ -2,6 +2,8 @@
 #include "datashard_direct_transaction.h"
 #include "datashard_txs.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
+
 namespace NKikimr {
 namespace NDataShard {
 
@@ -14,6 +16,7 @@ class TTxDirectBase : public TTransactionBase<TDataShard> {
     TOperation::TPtr Op;
     TVector<EExecutionUnitKind> CompleteList;
     bool WaitComplete = false;
+    bool KeyedOperation = false;
 
 public:
     TTxDirectBase(TDataShard* ds, TEvRequest ev)
@@ -22,9 +25,12 @@ public:
     {
     }
 
+    bool IsKeyedOperation() const override { return KeyedOperation; }
+
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
-        LOG_INFO_S(ctx, NKikimrServices::TX_DATASHARD, "TTxDirectBase(" << GetTxType() << ") Execute"
-            << ": at tablet# " << Self->TabletID());
+        YDB_LOG_INFO_CTX(ctx, "TTxDirectBase Execute",
+            {"txType", GetTxType()},
+            {"tabletId", Self->TabletID()});
 
         if (Self->IsFollower()) {
             return true; // TODO: report error
@@ -33,6 +39,7 @@ public:
         if (Ev) {
             const ui64 tieBreaker = Self->NextTieBreakerIndex++;
             Op = new TDirectTransaction(ctx.Now(), tieBreaker, Ev);
+            KeyedOperation = Op->HasUserTableKeys();
             Op->BuildExecutionPlan(false);
             Self->Pipeline.GetExecutionUnit(Op->GetCurrentUnit()).AddOperation(Op);
 
@@ -77,8 +84,9 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
-        LOG_INFO_S(ctx, NKikimrServices::TX_DATASHARD, "TTxDirectBase(" << GetTxType() << ") Complete"
-            << ": at tablet# " << Self->TabletID());
+        YDB_LOG_INFO_CTX(ctx, "TTxDirectBase Complete",
+            {"txType", GetTxType()},
+            {"tabletId", Self->TabletID()});
 
         if (Op) {
             if (!CompleteList.empty()) {
@@ -195,6 +203,19 @@ static bool TryDelayS3UploadRows(TDataShard*, TEvDataShard::TEvEraseRowsRequest:
     return false;
 }
 
+template <typename TEvRequest>
+static bool AllowExecuteAtReplicated(TDataShard*, TEvRequest&) {
+    return false;
+}
+
+static bool AllowExecuteAtReplicated(TDataShard* self, TEvDataShard::TEvUploadRowsRequest::TPtr& ev) {
+    return self->IsImportingReplica() && ev->Get()->Record.GetWriteToTableShadow();
+}
+
+static bool AllowExecuteAtReplicated(TDataShard* self, TEvDataShard::TEvS3UploadRowsRequest::TPtr&) {
+    return self->IsImportingReplica();
+}
+
 template <typename TEvResponse>
 using TSetStatusFunc = void(*)(TEvResponse&);
 
@@ -204,9 +225,13 @@ static void Reject(TDataShard* self, TEvRequest& ev, const TString& txDesc,
         TSetStatusFunc<TEvResponse> setStatusFunc, const TActorContext& ctx,
         TDataShard::ELogThrottlerType logThrottlerType)
 {
-    LOG_LOG_S_THROTTLE(self->GetLogThrottler(logThrottlerType), ctx, NActors::NLog::PRI_NOTICE, NKikimrServices::TX_DATASHARD, "Rejecting " << txDesc << " request on datashard"
-        << ": tablet# " << self->TabletID()
-        << ", error# " << rejectDescription);
+    if (self->GetLogThrottler(logThrottlerType).Kick()) {
+        YDB_LOG_NOTICE_CTX(ctx, "Rejecting request on datashard",
+            {"txDesc", txDesc},
+            {"tabletId", self->TabletID()},
+            {"error", rejectDescription}
+        );
+    }
 
     auto response = MakeHolder<TEvResponse>();
     setStatusFunc(*response);
@@ -224,7 +249,7 @@ static bool MaybeReject(TDataShard* self, TEvRequest& ev, const TActorContext& c
     ERejectReasons rejectReasons = ERejectReasons::None;
     TString rejectDescription;
 
-    if (self->IsReplicated()) {
+    if (self->IsReplicated() && !AllowExecuteAtReplicated(self, ev)) {
         rejectReasons = ERejectReasons::WrongState;
         rejectDescription = TStringBuilder() << "Can't execute " << txDesc << " at replicated table";
         Reject<TEvResponse, TEvRequest>(self, ev, txDesc, rejectReasons, rejectDescription, &Replicated, ctx, logThrottlerType);
@@ -304,3 +329,7 @@ void TDataShard::Handle(TEvDataShard::TEvEraseRowsRequest::TPtr& ev, const TActo
 
 } // NDataShard
 } // NKikimr
+
+
+#undef YDB_LOG_THIS_FILE_COMPONENT
+

@@ -1,7 +1,11 @@
 #include "container.h"
-#include <ydb/library/formats/arrow/replace_key.h>
+
 #include <ydb/core/tx/columnshard/engines/scheme/index_info.h>
+
 #include <ydb/library/actors/core/log.h>
+#include <ydb/library/formats/arrow/replace_key.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD_SCAN
 
 namespace NKikimr::NOlap {
 std::partial_ordering TPredicateContainer::ComparePredicatesSamePrefix(const NOlap::TPredicate& l, const NOlap::TPredicate& r) {
@@ -26,7 +30,7 @@ int TPredicateContainer::MatchScalar(const ui32 columnIdx, const std::shared_ptr
     if (columnIdx >= NumColumns()) {
         return 1;
     }
-    AFL_VERIFY(columnIdx < Object->Batch.GetSorting()->GetColumns().size());
+    YDB_LOG_VERIFY(columnIdx < Object->Batch.GetSorting()->GetColumns().size());
     const auto& c = Object->Batch.GetSorting()->GetColumns()[columnIdx];
     auto sPredicate = c->GetScalar(0);
     const int cmpResult = NArrow::ScalarCompare(sPredicate, s);
@@ -79,7 +83,7 @@ bool TPredicateContainer::IsBackwardInterval() const {
 }
 
 bool TPredicateContainer::IsInclude() const {
-    AFL_VERIFY(!IsAll());
+    YDB_LOG_VERIFY(!IsAll());
     return GetCompareType() == NArrow::ECompareType::GREATER_OR_EQUAL || GetCompareType() == NArrow::ECompareType::LESS_OR_EQUAL;
 }
 
@@ -110,11 +114,15 @@ TConclusion<NKikimr::NOlap::TPredicateContainer> TPredicateContainer::BuildPredi
         return TPredicateContainer();
     } else {
         if (!object->Good()) {
-            AFL_ERROR(NKikimrServices::TX_COLUMNSHARD_SCAN)("event", "add_range_filter")("problem", "not good 'from' predicate");
+            YDB_LOG_ERROR("",
+                {"event", "add_range_filter"},
+                {"problem", "not good 'from' predicate"});
             return TConclusionStatus::Fail("not good 'from' predicate");
         }
         if (!object->IsFrom()) {
-            AFL_ERROR(NKikimrServices::TX_COLUMNSHARD_SCAN)("event", "add_range_filter")("problem", "'from' predicate not is from");
+            YDB_LOG_ERROR("",
+                {"event", "add_range_filter"},
+                {"problem", "'from' predicate not is from"});
             return TConclusionStatus::Fail("'from' predicate not is from");
         }
         return TPredicateContainer(std::move(object));
@@ -126,11 +134,15 @@ TConclusion<TPredicateContainer> TPredicateContainer::BuildPredicateTo(std::opti
         return TPredicateContainer();
     } else {
         if (!object->Good()) {
-            AFL_ERROR(NKikimrServices::TX_COLUMNSHARD_SCAN)("event", "add_range_filter")("problem", "not good 'to' predicate");
+            YDB_LOG_ERROR("",
+                {"event", "add_range_filter"},
+                {"problem", "not good 'to' predicate"});
             return TConclusionStatus::Fail("not good 'to' predicate");
         }
         if (!object->IsTo()) {
-            AFL_ERROR(NKikimrServices::TX_COLUMNSHARD_SCAN)("event", "add_range_filter")("problem", "'to' predicate not is to");
+            YDB_LOG_ERROR("",
+                {"event", "add_range_filter"},
+                {"problem", "'to' predicate not is to"});
             return TConclusionStatus::Fail("'to' predicate not is to");
         }
         return TPredicateContainer(object);
@@ -139,8 +151,8 @@ TConclusion<TPredicateContainer> TPredicateContainer::BuildPredicateTo(std::opti
 
 std::optional<NArrow::NMerger::TSortableBatchPosition::TFoundPosition> TPredicateContainer::FindFirstIncluded(
     NArrow::NMerger::TRWSortableBatchPosition& begin) const {
-    AFL_VERIFY(IsForwardInterval());
-    AFL_VERIFY(begin.GetRecordsCount());
+    YDB_LOG_VERIFY(IsForwardInterval());
+    YDB_LOG_VERIFY(begin.GetRecordsCount());
 
     if (!Object) {
         return NArrow::NMerger::TSortableBatchPosition::TFoundPosition(begin.GetPosition(), std::partial_ordering::equivalent);
@@ -152,8 +164,8 @@ std::optional<NArrow::NMerger::TSortableBatchPosition::TFoundPosition> TPredicat
 
 std::optional<NArrow::NMerger::TSortableBatchPosition::TFoundPosition> TPredicateContainer::FindFirstExcluded(
     NArrow::NMerger::TRWSortableBatchPosition& begin) const {
-    AFL_VERIFY(IsBackwardInterval());
-    AFL_VERIFY(begin.GetRecordsCount());
+    YDB_LOG_VERIFY(IsBackwardInterval());
+    YDB_LOG_VERIFY(begin.GetRecordsCount());
 
     if (!Object) {
         return std::nullopt;

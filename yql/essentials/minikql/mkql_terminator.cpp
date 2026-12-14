@@ -5,14 +5,7 @@
 
 #include <util/string/builder.h>
 
-namespace NKikimr {
-
-namespace NMiniKQL {
-
-TTerminateException::TTerminateException()
-    : TErrorException(NYql::EYqlIssueCode::TIssuesIds_EIssueCode_CORE_RUNTIME_ERROR)
-{
-}
+namespace NKikimr::NMiniKQL {
 
 thread_local ITerminator* TBindTerminator::Terminator = nullptr;
 
@@ -58,6 +51,4 @@ void TOnlyThrowingBindTerminator::Terminate(const char* message) const {
     ::abort();
 }
 
-} // namespace NMiniKQL
-
-} // namespace NKikimr
+} // namespace NKikimr::NMiniKQL

@@ -3,10 +3,9 @@
 
 #include <ydb/library/actors/core/log.h>
 
-namespace NKikimr::NCms {
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CMS
 
-#define NCH_LOG_D(stream) LOG_DEBUG_S (*TlsActivationContext, NKikimrServices::CMS, "[Nodes Counter] " << stream)
-#define NCH_LOG_T(stream) LOG_TRACE_S (*TlsActivationContext, NKikimrServices::CMS, "[Nodes Counter] " << stream)
+namespace NKikimr::NCms {
 
 TNodeLockContext::TNodeLockContext(i32 priority, const TString& requestId, NKikimrCms::EAvailabilityMode mode)
     : Priority(priority)
@@ -14,8 +13,10 @@ TNodeLockContext::TNodeLockContext(i32 priority, const TString& requestId, NKiki
     , Mode(mode)
 {}
 
-INodesChecker::TLock::TLock(i32 priority)
-    : Priority(priority)
+INodesChecker::TLock::TLock(const TNodeLockContext& ctx)
+    : Priority(ctx.Priority)
+    , PermissionId(ctx.PermissionId)
+    , Owner(ctx.Owner)
 {}
 
 TNodesLimitsCounterBase::ENodeState INodesChecker::NodeState(NKikimrCms::EState state) {
@@ -86,7 +87,7 @@ void TNodesCounterBase::LockNode(ui32 nodeId, const TNodeLockContext& ctx) {
         }
     }
 
-    AddPriorityLock(node.Locks, TLock(ctx.Priority));
+    AddPriorityLock(node.Locks, TLock(ctx));
 }
 
 void TNodesCounterBase::UnlockNode(ui32 nodeId, const TNodeLockContext& ctx) {
@@ -109,16 +110,28 @@ const THashMap<ui32, INodesChecker::TNodeInfo>& TNodesCounterBase::GetNodes() co
     return Nodes;
 }
 
+TString TNodesCounterBase::GetNodeStateDescription(ui32 nodeId) const {
+    const auto& node = Nodes.at(nodeId);
+    TStringBuilder description;
+    description << "node state: '" << node.State << "'";
+    if (!node.Locks.empty() && !node.Locks.front().PermissionId.empty()) {
+        const auto& lock = node.Locks.front();
+        description << " (permission " << lock.PermissionId << " owned by " << lock.Owner << ")";
+    }
+    return description;
+}
+
 bool TNodesLimitsCounterBase::TryToLockNode(ui32 nodeId, const TNodeLockContext& ctx, TReason& reason) const {
     Y_ABORT_UNLESS(Nodes.contains(nodeId));
     auto nodeState = Nodes.at(nodeId).State;
 
-    NCH_LOG_D("Checking Node: "
-            << nodeId << ", with state: " << nodeState
-            << ", with limit: " << DisabledNodesLimit
-            << ", with ratio limit: " << DisabledNodesRatioLimit
-            << ", locked nodes: " << LockedNodesCount
-            << ", down nodes: " << DownNodesCount);
+    YDB_LOG_DEBUG("[Nodes Counter] Checking node",
+        {"node", nodeId},
+        {"state", nodeState},
+        {"limitNodes", DisabledNodesLimit},
+        {"limitRatio", DisabledNodesRatioLimit},
+        {"lockedNodes", LockedNodesCount},
+        {"downNodes", DownNodesCount});
 
     switch (nodeState) {
         case NODE_STATE_UP:
@@ -131,7 +144,7 @@ bool TNodesLimitsCounterBase::TryToLockNode(ui32 nodeId, const TNodeLockContext&
         case NODE_STATE_RESTART:
             if (IsNodeLocked(nodeId, ctx.Priority)) {
                 reason = TStringBuilder() << ReasonPrefix(nodeId)
-                    << ": node state: '" << nodeState << "'";
+                    << ": " << GetNodeStateDescription(nodeId);
                 return false;
             } else {
                 // Allow to maintain nodes that locked by lower priority locks
@@ -203,11 +216,12 @@ bool TSysTabletsNodesCounter::TryToLockNode(ui32 nodeId, const TNodeLockContext&
     Y_ABORT_UNLESS(Nodes.contains(nodeId));
     auto nodeState = Nodes.at(nodeId).State;
 
-    NCH_LOG_D("Checking limits for sys tablet: " << NKikimrConfig::TBootstrap_ETabletType_Name(TabletType)
-            << ", on node: " << nodeId
-            << ", with state: " << nodeState
-            << ", locked nodes: " << LockedNodesCount
-            << ", down nodes: " << DownNodesCount);
+    YDB_LOG_DEBUG("[Nodes Counter] Checking limits for sys tablet",
+        {"tabletType", NKikimrConfig::TBootstrap_ETabletType_Name(TabletType)},
+        {"node", nodeId},
+        {"state", nodeState},
+        {"lockedNodes", LockedNodesCount},
+        {"downNodes", DownNodesCount});
 
     switch (nodeState) {
         case NODE_STATE_UP:
@@ -220,7 +234,7 @@ bool TSysTabletsNodesCounter::TryToLockNode(ui32 nodeId, const TNodeLockContext&
         case NODE_STATE_RESTART:
             if (IsNodeLocked(nodeId, ctx.Priority)) {
                 reason = TStringBuilder() << "Cannot lock node '" << nodeId << "'"
-                    << ": node state: '" << nodeState << "'";
+                    << ": " << GetNodeStateDescription(nodeId);
                 return false;
             } else {
                 // Allow to maintain nodes that locked by lower priority locks

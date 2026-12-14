@@ -1,5 +1,6 @@
 #pragma once
 #include <ydb/core/tx/columnshard/engines/changes/abstract/abstract.h>
+
 #include <ydb/library/accessor/accessor.h>
 
 namespace NKikimr::NOlap::NActualizer {
@@ -11,15 +12,21 @@ private:
 
 public:
     void StartActualization(const NActualizer::TRWAddress& address) {
-        AFL_DEBUG(NKikimrServices::TX_COLUMNSHARD_ACTUALIZATION)("event", "actualization_start")("count", ActualizationsInProgress[address])(
-            "limit", GetLimitForAddress(address))("rw", address.DebugString());
-        AFL_VERIFY(++ActualizationsInProgress[address] <= (i32)GetLimitForAddress(address));
+        YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_ACTUALIZATION, "",
+            {"event", "actualization_start"},
+            {"count", ActualizationsInProgress[address]},
+            {"limit", GetLimitForAddress(address)},
+            {"rw", address.DebugString()});
+        YDB_LOG_VERIFY(++ActualizationsInProgress[address] <= (i32)GetLimitForAddress(address));
     }
 
     void FinishActualization(const NActualizer::TRWAddress& address) {
-        AFL_DEBUG(NKikimrServices::TX_COLUMNSHARD_ACTUALIZATION)("event", "actualization_finished")("count", ActualizationsInProgress[address])(
-            "limit", GetLimitForAddress(address))("rw", address.DebugString());
-        AFL_VERIFY(--ActualizationsInProgress[address] >= 0);
+        YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_ACTUALIZATION, "",
+            {"event", "actualization_finished"},
+            {"count", ActualizationsInProgress[address]},
+            {"limit", GetLimitForAddress(address)},
+            {"rw", address.DebugString()});
+        YDB_LOG_VERIFY(--ActualizationsInProgress[address] >= 0);
     }
 
     bool IsNewTaskAvailable(const NActualizer::TRWAddress& address, const ui32 readyTemporaryTasks) const {
@@ -32,4 +39,4 @@ public:
     }
 };
 
-}
+}   // namespace NKikimr::NOlap::NActualizer

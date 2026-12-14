@@ -2,6 +2,8 @@
 #include "datashard_active_transaction.h"
 #include "datashard_impl.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
+
 namespace NKikimr {
 namespace NDataShard {
 
@@ -161,6 +163,14 @@ bool TTransQueue::Load(NIceDb::TNiceDb& db) {
                                success, error, dataSize, rows);
             auto saved = SchemaOps.insert(std::make_pair(op.TxId, op));
             TSchemaOperation * savedOp = &saved.first->second;
+            if (rowset.HaveValue<Schema::SchemaOperations::DataDigest>()) {
+                if (!savedOp->DataDigest.ParseFromString(
+                        rowset.GetValue<Schema::SchemaOperations::DataDigest>())
+                    || !savedOp->DataDigest.HasConfirmed())
+                {
+                    savedOp->DataDigest.Clear();
+                }
+            }
             if (schemaTxs.contains(txId)) { // is not done yet
                 Self->Pipeline.SetSchemaOp(savedOp);
             } else {
@@ -179,10 +189,9 @@ bool TTransQueue::Load(NIceDb::TNiceDb& db) {
                 ui64 txId = rowset.GetValue<Schema::ScanProgress::TxId>();
                 TSchemaOperation* op = FindSchemaTx(txId);
                 if (!op) {
-                    LOG_WARN_S(TlsActivationContext->AsActorContext(), NKikimrServices::TX_DATASHARD,
-                               "Op was not found for persisted scan tx id " << txId
-                               << " on tablet "
-                               << Self->TabletID());
+                    YDB_LOG_WARN("Op was not found for persisted scan tx",
+                        {"txId", txId},
+                        {"tabletId", Self->TabletID()});
                     continue;
                 }
                 op->ScanState.LastKey = rowset.GetValue<Schema::ScanProgress::LastKey>();
@@ -234,29 +243,24 @@ void TTransQueue::ProposeSchemaTx(NIceDb::TNiceDb& db, const TSchemaOperation& o
     db.NoMoreReadsForTx();
 }
 
-void TTransQueue::ProposeTx(NIceDb::TNiceDb& db, TOperation::TPtr op, TActorId source, const TStringBuf& txBody) {
+void TTransQueue::ProposePersistentTx(NIceDb::TNiceDb& db, TOperation& op, TActorId source, const TString& txBody) {
     using Schema = TDataShard::Schema;
 
     const ui64 preserveFlagsMask = TTxFlags::PublicFlagsMask | TTxFlags::PreservedPrivateFlagsMask;
 
-    AddTxInFly(op);
+    AddTxInFly(&op);
 
-    if (op->HasVolatilePrepareFlag()) {
-        // We keep volatile transactions in memory and don't store anything
-        return;
-    }
-
-    db.Table<Schema::TxMain>().Key(op->GetTxId()).Update(
-        NIceDb::TUpdate<Schema::TxMain::Kind>(op->GetKind()),
-        NIceDb::TUpdate<Schema::TxMain::Flags>(op->GetFlags() & preserveFlagsMask),
-        NIceDb::TUpdate<Schema::TxMain::MaxStep>(op->GetMaxStep()),
-        NIceDb::TUpdate<Schema::TxMain::ReceivedAt>(op->GetReceivedAt().GetValue()),
-        NIceDb::TUpdate<Schema::TxMain::Flags64>(op->GetFlags() & preserveFlagsMask),
+    db.Table<Schema::TxMain>().Key(op.GetTxId()).Update(
+        NIceDb::TUpdate<Schema::TxMain::Kind>(op.GetKind()),
+        NIceDb::TUpdate<Schema::TxMain::Flags>(op.GetFlags() & preserveFlagsMask),
+        NIceDb::TUpdate<Schema::TxMain::MaxStep>(op.GetMaxStep()),
+        NIceDb::TUpdate<Schema::TxMain::ReceivedAt>(op.GetReceivedAt().GetValue()),
+        NIceDb::TUpdate<Schema::TxMain::Flags64>(op.GetFlags() & preserveFlagsMask),
         NIceDb::TUpdate<Schema::TxMain::Source>(source),
-        NIceDb::TUpdate<Schema::TxMain::Cookie>(op->GetCookie()));
+        NIceDb::TUpdate<Schema::TxMain::Cookie>(op.GetCookie()));
 
-    db.Table<Schema::TxDetails>().Key(op->GetTxId(), Self->TabletID()).Update(
-        NIceDb::TUpdate<Schema::TxDetails::Body>(TString(txBody)),
+    db.Table<Schema::TxDetails>().Key(op.GetTxId(), Self->TabletID()).Update(
+        NIceDb::TUpdate<Schema::TxDetails::Body>(txBody),
         NIceDb::TUpdate<Schema::TxDetails::Source>(source));
 
     // NOTE: we no longer add rows to the DeadlineQueue table
@@ -317,6 +321,7 @@ void TTransQueue::RemoveSchemaOperation(NIceDb::TNiceDb& db, ui64 txId) {
     using Schema = TDataShard::Schema;
     SchemaOps.erase(txId);
     db.Table<Schema::SchemaOperations>().Key(txId).Delete();
+    Self->S3Uploads.ClearDataDigest(db, txId);
 }
 
 void TTransQueue::RemoveScanProgress(NIceDb::TNiceDb& db, ui64 txId) {
@@ -470,8 +475,10 @@ ECleanupStatus TTransQueue::CleanupOutdated(NIceDb::TNiceDb& db, ui64 outdatedSt
         if (maxStep > outdatedStep)
             break;
 
-        LOG_TRACE_S(*TlsActivationContext, NKikimrServices::TX_DATASHARD,
-                "Cleaning up tx " << txId << " with maxStep " << maxStep << " at outdatedStep " << outdatedStep);
+        YDB_LOG_TRACE("Cleaning up tx with maxStep at outdatedStep",
+            {"txId", txId},
+            {"maxStep", maxStep},
+            {"outdatedStep", outdatedStep});
 
         auto it = TxsInFly.find(txId);
         if (it != TxsInFly.end() && !it->second->HasVolatilePrepareFlag()) {
@@ -508,8 +515,8 @@ ECleanupStatus TTransQueue::CleanupOutdated(NIceDb::TNiceDb& db, ui64 outdatedSt
 bool TTransQueue::CleanupVolatile(ui64 txId) {
     auto it = TxsInFly.find(txId);
     if (it != TxsInFly.end() && it->second->HasVolatilePrepareFlag() && !it->second->GetStep()) {
-        LOG_TRACE_S(*TlsActivationContext, NKikimrServices::TX_DATASHARD,
-                "Cleaning up volatile tx " << txId << " ahead of time");
+        YDB_LOG_TRACE("Cleaning up volatile tx ahead of time",
+            {"txId", txId});
 
         // We don't call RemoveTxInFly to give caller a chance to work with the operation
         // Caller must call RemoveTxInFly on the transaction
@@ -565,3 +572,7 @@ TString TTransQueue::TxInFlyToString() const
 }
 
 }}
+
+
+#undef YDB_LOG_THIS_FILE_COMPONENT
+

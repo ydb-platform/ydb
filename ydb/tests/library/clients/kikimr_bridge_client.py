@@ -7,6 +7,7 @@ import grpc
 
 from ydb.public.api.grpc.draft import ydb_bridge_v1_pb2_grpc as grpc_server
 from ydb.public.api.protos.draft import ydb_bridge_pb2 as bridge_api
+from ydb.public.api.protos.ydb_bridge_common_pb2 import PileState
 from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
 
 logger = logging.getLogger()
@@ -34,9 +35,14 @@ class BridgeClient(object):
         self._channel = grpc.insecure_channel("%s:%s" % (self.server, self.port), options=self._options)
         self._stub = grpc_server.BridgeServiceStub(self._channel)
         self._auth_token = None
+        self._database = None
 
     def set_auth_token(self, token):
         self._auth_token = token
+
+    def set_database(self, database):
+        # dynamic nodes serve the requests of their databases (as the CLI does with -d)
+        self._database = database
 
     def _get_invoke_callee(self, method):
         return getattr(self._stub, method)
@@ -61,6 +67,8 @@ class BridgeClient(object):
                 metadata = []
                 if self._auth_token:
                     metadata.append(('x-ydb-auth-ticket', self._auth_token))
+                if self._database:
+                    metadata.append(('x-ydb-database', self._database))
 
                 response = callee(request, metadata=metadata, timeout=self._timeout)
 
@@ -103,21 +111,57 @@ class BridgeClient(object):
         response.operation.result.Unpack(result)
         return result
 
-    def update_cluster_state(self, updates, specific_pile_ids=None):
+    def update_cluster_state(self, updates, quorum_piles=None, expected_generation=None):
         request = bridge_api.UpdateClusterStateRequest()
         request.updates.extend(updates)
-        if specific_pile_ids is not None:
-            request.specific_pile_ids.extend(specific_pile_ids)
+        if quorum_piles is not None:
+            request.quorum_piles.extend(quorum_piles)
+        if expected_generation is not None:
+            request.expected_generation = expected_generation
         return self.invoke(request, 'UpdateClusterState')
 
-    def update_cluster_state_result(self, updates, specific_pile_ids=None, expected_status=StatusIds.SUCCESS):
-        response = self.update_cluster_state(updates, specific_pile_ids)
+    def update_cluster_state_result(self, updates, quorum_piles=None, expected_status=StatusIds.SUCCESS):
+        response = self.update_cluster_state(updates, quorum_piles)
         logger.debug("Update cluster state response: %s", response)
         if response.operation.status != expected_status:
             logger.error("Failed to update cluster state: %s", response.operation.status)
             return None
 
         result = bridge_api.UpdateClusterStateResult()
+        response.operation.result.Unpack(result)
+        return result
+
+    def convert_to_bridge(self, skip_storage_pool_conversion=False):
+        request = bridge_api.ConvertToBridgeRequest()
+        request.skip_storage_pool_conversion = skip_storage_pool_conversion
+        return self.invoke(request, 'ConvertToBridge')
+
+    def add_pile(self, pile_name):
+        request = bridge_api.AddPileRequest()
+        request.pile_name = pile_name
+        return self.invoke(request, 'AddPile')
+
+    def remove_pile(self, pile_name):
+        request = bridge_api.RemovePileRequest()
+        request.pile_name = pile_name
+        return self.invoke(request, 'RemovePile')
+
+    def rollback(self, skip_bsc_validation=False):
+        request = bridge_api.RollbackRequest()
+        request.skip_bsc_validation = skip_bsc_validation
+        return self.invoke(request, 'Rollback')
+
+    def get_rollback_status(self):
+        request = bridge_api.GetRollbackStatusRequest()
+        return self.invoke(request, 'GetRollbackStatus')
+
+    def get_rollback_status_result(self):
+        response = self.get_rollback_status()
+        if response.operation.status != StatusIds.SUCCESS:
+            logger.error("Failed to get rollback status: %s", response.operation.status)
+            return None
+
+        result = bridge_api.GetRollbackStatusResult()
         response.operation.result.Unpack(result)
         return result
 
@@ -142,7 +186,7 @@ class BridgeClient(object):
         Check if pile is primary.
         """
         for pile in self.per_pile_state:
-            if pile.state == bridge_api.PileState.PRIMARY:
+            if pile.state == PileState.PRIMARY:
                 return pile.pile_name
         return None
 
@@ -157,7 +201,7 @@ class BridgeClient(object):
             True if successful, False otherwise
         """
         updates = [
-            bridge_api.PileState(pile_name=primary_pile_id, state=bridge_api.PileState.PRIMARY),
+            PileState(pile_name=primary_pile_id, state=PileState.PRIMARY),
         ]
         result = self.update_cluster_state_result(updates)
         if result is None:
@@ -187,7 +231,7 @@ class BridgeClient(object):
                 synchronized_pile_name = primary_pile_name
             else:
                 for pile in self.per_pile_state:
-                    if pile.state == bridge_api.PileState.SYNCHRONIZED:
+                    if pile.state == PileState.SYNCHRONIZED:
                         synchronized_pile_name = pile.pile_name
                         break
 
@@ -195,9 +239,9 @@ class BridgeClient(object):
                 logger.error("No synchronized pile found")
                 return False
 
-            updates.append(bridge_api.PileState(pile_name=synchronized_pile_name, state=bridge_api.PileState.PRIMARY))
+            updates.append(PileState(pile_name=synchronized_pile_name, state=PileState.PRIMARY))
 
-        updates.append(bridge_api.PileState(pile_name=pile_name, state=bridge_api.PileState.DISCONNECTED))
+        updates.append(PileState(pile_name=pile_name, state=PileState.DISCONNECTED))
         result = self.update_cluster_state_result(updates)
         if result is None:
             if pile_name == current_primary_pile_name:
@@ -226,16 +270,16 @@ class BridgeClient(object):
 
         current_primary_pile_name = self.primary_pile
         updates = [
-            bridge_api.PileState(pile_name=pile_name, state=bridge_api.PileState.NOT_SYNCHRONIZED),
+            PileState(pile_name=pile_name, state=PileState.NOT_SYNCHRONIZED),
         ]
-        result = self.update_cluster_state_result(updates, specific_pile_ids=[current_primary_pile_name])
+        result = self.update_cluster_state_result(updates, quorum_piles=[current_primary_pile_name])
         if result is None:
             logger.error("Failed to update pile %s to NOT_SYNCHRONIZED using specific pile ids [%s]", pile_name, current_primary_pile_name)
             return False
 
         logger.info("Switched: pile %s from DISCONNECTED to NOT_SYNCHRONIZED using specific pile ids [%s]", pile_name, current_primary_pile_name)
 
-        result = self.update_cluster_state_result(updates, specific_pile_ids=[pile_name])
+        result = self.update_cluster_state_result(updates, quorum_piles=[pile_name])
         if result is None:
             logger.error("Failed to update pile %s to NOT_SYNCHRONIZED using specific pile ids [%s]", pile_name, pile_name)
             return False
@@ -261,7 +305,7 @@ class BridgeClient(object):
                 synchronized_pile_name = primary_pile_name
             else:
                 for pile in self.per_pile_state:
-                    if pile.state == bridge_api.PileState.SYNCHRONIZED:
+                    if pile.state == PileState.SYNCHRONIZED:
                         synchronized_pile_name = pile.pile_name
                         break
 
@@ -269,9 +313,9 @@ class BridgeClient(object):
                 logger.error("No synchronized pile found")
                 return False
 
-            updates.append(bridge_api.PileState(pile_name=synchronized_pile_name, state=bridge_api.PileState.PRIMARY))
+            updates.append(PileState(pile_name=synchronized_pile_name, state=PileState.PRIMARY))
 
-        updates.append(bridge_api.PileState(pile_name=pile_name, state=bridge_api.PileState.DISCONNECTED))
+        updates.append(PileState(pile_name=pile_name, state=PileState.DISCONNECTED))
         result = self.update_cluster_state_result(updates)
         if result is not None:
             if current_primary_pile_name == pile_name:

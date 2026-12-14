@@ -2,8 +2,8 @@
 #include "collector.h"
 
 #include <ydb/core/tx/columnshard/common/blob.h>
-#include <ydb/core/tx/columnshard/tx_reader/abstract.h>
 #include <ydb/core/tx/columnshard/common/path_id.h>
+#include <ydb/core/tx/columnshard/tx_reader/abstract.h>
 
 namespace NKikimr::NOlap {
 class TGranuleMeta;
@@ -17,7 +17,13 @@ private:
 
 public:
     virtual ~IMetadataMemoryManager() = default;
+
     virtual bool NeedPrefetch() const {
+        return false;
+    }
+
+    // true: BuildLoader reads the column chunks of every portion at the start
+    virtual bool LoadsChunksAtStart() const {
         return false;
     }
 

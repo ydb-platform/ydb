@@ -19,6 +19,7 @@ class TTabletCountersBase;
 
 namespace NTable {
     class TDatabase;
+    struct IRedoObserver;
     class TScheme;
     class TBackupExclusion;
 }
@@ -27,13 +28,15 @@ namespace NTabletFlatExecutor {
 
 class TTransactionContext;
 class TExecutor;
-struct TPageCollectionTxEnv;
+struct TTransactionEnv;
 struct TSeat;
 class TExecutorCounters;
+class TDirectPartWriter;
+struct TDirectPartResult;
 
 class TTableSnapshotContext : public TThrRefBase, TNonCopyable {
     friend class TExecutor;
-    friend struct TPageCollectionTxEnv;
+    friend struct TTransactionEnv;
 
     class TImpl;
     THolder<TImpl> Impl;
@@ -104,6 +107,9 @@ struct IExecuting {
     virtual void MoveSnapshot(const TTableSnapshotContext&, ui32 src, ui32 dst) = 0;
     virtual void ClearSnapshot(const TTableSnapshotContext&) = 0;
     virtual void LoanTable(ui32 tableId, const TString &partsInfo) = 0; // attach table parts to table (called on part destination)
+    // Attach a part built via IExecutor::BeginWritePart as a bottom layer of the
+    // table, atomically within this transaction. Takes ownership of the result.
+    virtual void AttachPart(ui32 tableId, THolder<TDirectPartResult> result) = 0;
     virtual void CleanupLoan(const TLogoBlobID &bundleId, ui64 from) = 0; // mark loan completion (called on part source)
     virtual void ConfirmLoan(const TLogoBlobID &bundleId, const TLogoBlobID &borrowId) = 0; // confirm loan update delivery (called on part destination)
     virtual void EnableReadMissingReferences() = 0;
@@ -307,6 +313,8 @@ public:
     }
     virtual void ReleaseTxData(TTxMemoryProvider &/*provider*/, const TActorContext &/*ctx*/) {}
     virtual TTxType GetTxType() const { return UnknownTxType; }
+    // Include unclassified transaction CPU in split-by-load decisions.
+    virtual bool IsKeyedOperation() const { return true; }
 
     virtual void Describe(IOutputStream &out) const
     {
@@ -502,6 +510,7 @@ namespace NFlatExecutorSetup {
         virtual void CompletedLoansChanged(const TActorContext &ctx); // would be no-op in default implementation
         virtual void CompactionComplete(ui32 tableId, const TActorContext &ctx); // would be no-op in default implementation
         virtual void VacuumComplete(ui64 vacuumGeneration, const TActorContext& ctx);
+        virtual void MoveDataCompleted(const TActorContext& ctx);
         virtual void BackupSnapshotComplete(const TActorContext &ctx); // would be no-op in default implementation
 
         virtual void ScanComplete(NTable::EStatus status, TAutoPtr<IDestructable> prod, ui64 cookie, const TActorContext &ctx);
@@ -523,6 +532,8 @@ namespace NFlatExecutorSetup {
 
         virtual void OnFollowerSchemaUpdated();
         virtual void OnFollowerDataUpdated();
+        virtual NTable::IRedoObserver* GetFollowerRedoObserver() { return nullptr; }
+        virtual void OnFollowerPartsReplaced(ui32) {}
 
         virtual bool NeedBackup() const;
         virtual TIntrusiveConstPtr<NTable::TBackupExclusion> BackupExclusion() const;
@@ -587,6 +598,11 @@ namespace NFlatExecutorSetup {
          */
         virtual ui64 EnqueueLowPriority(TAutoPtr<ITransaction> transaction) = 0;
 
+        // Attempt one ready transaction inline, preferring normal-priority work.
+        // Low-priority work may execute before queued cancellation events.
+        // Returns whether execution was attempted, not whether it completed.
+        virtual bool TryExecuteReadyTransaction() = 0;
+
         /**
          * Cancel a previously enqueued transaction with the specified id.
          */
@@ -620,6 +636,16 @@ namespace NFlatExecutorSetup {
         virtual ui64 CompactMemTable(ui32 tableId) = 0;
         virtual ui64 CompactTable(ui32 tableId) = 0;
         virtual bool CompactTables() = 0;
+
+        // Begin writing a sorted part directly into the table. Reserves a step and holds a GC barrier.
+        // The returned writer is handed to an actor that feeds rows in ascending
+        // key order and writes blobs in the background. The built part is later
+        // committed as a bottom layer via IExecuting::AttachPart. The barrier is
+        // released either by that commit or by ReleaseWritePart (on abort).
+        virtual THolder<TDirectPartWriter> BeginWritePart(ui32 tableId) = 0;
+        // Release the GC barrier of a direct part write identified by its reserved
+        // step, for a writer that will not be committed (e.g. aborted).
+        virtual void ReleaseWritePart(ui32 step) = 0;
 
         // Signal executor that it's ok to compact borrowed data in the given
         // table even if there's no local modifications. Useful after finishing
@@ -659,10 +685,17 @@ namespace NFlatExecutorSetup {
 
         virtual void SetPreloadTablesData(THashSet<ui32> tables) = 0;
 
-        virtual void StartVacuum(ui64 vacuumGeneration) = 0;
+        virtual void StartVacuum(TVacuumTag tag) = 0;
+        virtual void VacuumComplete(TVacuumGeneration generation, const TActorContext& ctx) = 0;
+        virtual void MoveData(TEvTablet::TEvMoveData::TPtr&) = 0; // TEvMoveData is handled by basic executor
+        virtual void StartMoveDataVacuumFromOwner() = 0; // TEvMoveData is handled by tablet
 
         ui32 Generation() const { return Generation0; }
         ui32 Step() const { return Step0; }
+        // Flushes the batched log and returns a leader-only boundary for exporting
+        // state with a follower redo journal. Future mutations must have strictly
+        // greater log steps.
+        virtual ui32 CreateFollowerSnapshotCheckpoint() = 0;
     protected:
         //
         IExecutor()

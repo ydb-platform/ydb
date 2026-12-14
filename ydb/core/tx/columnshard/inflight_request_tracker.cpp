@@ -12,16 +12,17 @@ namespace NKikimr::NColumnShard {
 NOlap::NReader::TReadMetadataBase::TConstPtr TInFlightReadsTracker::ExtractInFlightRequest(
     ui64 cookie, const NOlap::TVersionedIndex* /*index*/, const TInstant now) {
     auto it = RequestsMeta.find(cookie);
-    AFL_VERIFY(it != RequestsMeta.end())("cookie", cookie);
-    AFL_VERIFY(ActorIds.erase(cookie));
+    YDB_LOG_VERIFY(it != RequestsMeta.end(),
+        {"cookie", cookie});
+    YDB_LOG_VERIFY(ActorIds.erase(cookie));
     const NOlap::NReader::TReadMetadataBase::TConstPtr readMetaBase = it->second;
 
     {
         auto it = SnapshotsLive.find(readMetaBase->GetRequestSnapshot());
-        AFL_VERIFY(it != SnapshotsLive.end());
+        YDB_LOG_VERIFY(it != SnapshotsLive.end());
         Y_UNUSED(it->second.DelRequest(cookie, now));
     }
-    Counters->OnSnapshotsInfo(SnapshotsLive.size(), GetSnapshotToClean());
+    Counters->OnSnapshotsInfo(SnapshotsLive.size(), GetOldestLiveSnapshot());
 
     RequestsMeta.erase(cookie);
     return readMetaBase;
@@ -29,7 +30,23 @@ NOlap::NReader::TReadMetadataBase::TConstPtr TInFlightReadsTracker::ExtractInFli
 
 void TInFlightReadsTracker::AddToInFlightRequest(
     const ui64 cookie, NOlap::NReader::TReadMetadataBase::TConstPtr readMetaBase, const NOlap::TVersionedIndex* /*index*/) {
-    AFL_VERIFY(RequestsMeta.emplace(cookie, readMetaBase).second);
+    YDB_LOG_VERIFY(RequestsMeta.emplace(cookie, readMetaBase).second);
+}
+
+NOlap::TLocalActiveSnapshots TInFlightReadsTracker::GetActiveSnapshots(const NOlap::TSnapshot until) const {
+    NOlap::TLocalActiveSnapshots result;
+    for (const auto& [snapshot, info] : SnapshotsLive) {
+        if (snapshot >= until) {
+            break;
+        }
+        for (const auto& [_, pathId] : info.GetRequests()) {
+            auto& snapshots = pathId ? result.ByPathId[*pathId] : result.ForAllTables;
+            if (snapshots.empty() || snapshots.back() != snapshot) {
+                snapshots.push_back(snapshot);
+            }
+        }
+    }
+    return result;
 }
 
 namespace {
@@ -38,6 +55,7 @@ private:
     using TBase = TExtendedTransactionBase;
     const std::set<NOlap::TSnapshot> SaveSnapshots;
     const std::set<NOlap::TSnapshot> RemoveSnapshots;
+
     virtual bool DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) override {
         using namespace NColumnShard;
         NIceDb::TNiceDb db(txc.DB);
@@ -58,8 +76,9 @@ public:
         NColumnShard::TColumnShard* self, std::set<NOlap::TSnapshot>&& saveSnapshots, std::set<NOlap::TSnapshot>&& removeSnapshots)
         : TBase(self, "save_persistent_snapshots")
         , SaveSnapshots(std::move(saveSnapshots))
-        , RemoveSnapshots(std::move(removeSnapshots)) {
-        AFL_VERIFY(SaveSnapshots.size() || RemoveSnapshots.size());
+        , RemoveSnapshots(std::move(removeSnapshots))
+    {
+        YDB_LOG_VERIFY(SaveSnapshots.size() || RemoveSnapshots.size());
     }
 };
 }   // namespace
@@ -84,7 +103,7 @@ std::unique_ptr<NTabletFlatExecutor::ITransaction> TInFlightReadsTracker::Ping(
     for (auto&& i : snapshotsToFreeInMem) {
         SnapshotsLive.erase(i);
     }
-    Counters->OnSnapshotsInfo(SnapshotsLive.size(), GetSnapshotToClean());
+    Counters->OnSnapshotsInfo(SnapshotsLive.size(), GetOldestLiveSnapshot());
     if (snapshotsToFreeInDB.size() || snapshotsToSave.size()) {
         NYDBTest::TControllers::GetColumnShardController()->OnRequestTracingChanges(snapshotsToSave, snapshotsToFreeInMem);
         return std::make_unique<TTransactionSavePersistentSnapshots>(self, std::move(snapshotsToSave), std::move(snapshotsToFreeInDB));
@@ -103,24 +122,25 @@ bool TInFlightReadsTracker::LoadFromDatabase(NTable::TDatabase& tableDB) {
     while (!rowset.EndOfSet()) {
         const NOlap::TSnapshot snapshot(
             rowset.GetValue<Schema::InFlightSnapshots::PlanStep>(), rowset.GetValue<Schema::InFlightSnapshots::TxId>());
-        AFL_VERIFY(SnapshotsLive.emplace(snapshot, TSnapshotLiveInfo::BuildFromDatabase(snapshot)).second);
+        YDB_LOG_VERIFY(SnapshotsLive.emplace(snapshot, TSnapshotLiveInfo::BuildFromDatabase(snapshot)).second);
 
         if (!rowset.Next()) {
             return false;
         }
     }
-    Counters->OnSnapshotsInfo(SnapshotsLive.size(), GetSnapshotToClean());
+    Counters->OnSnapshotsInfo(SnapshotsLive.size(), GetOldestLiveSnapshot());
     return true;
 }
 
-ui64 TInFlightReadsTracker::AddInFlightRequest(NOlap::NReader::TReadMetadataBase::TConstPtr readMeta, const NOlap::TVersionedIndex* index) {
+ui64 TInFlightReadsTracker::AddInFlightRequest(
+    NOlap::NReader::TReadMetadataBase::TConstPtr readMeta, const NOlap::TVersionedIndex* index, const std::optional<TInternalPathId> pathId) {
     const ui64 cookie = NextCookie++;
     auto it = SnapshotsLive.find(readMeta->GetRequestSnapshot());
     if (it == SnapshotsLive.end()) {
         it = SnapshotsLive.emplace(readMeta->GetRequestSnapshot(), TSnapshotLiveInfo::BuildFromRequest(readMeta->GetRequestSnapshot())).first;
-        Counters->OnSnapshotsInfo(SnapshotsLive.size(), GetSnapshotToClean());
+        Counters->OnSnapshotsInfo(SnapshotsLive.size(), GetOldestLiveSnapshot());
     }
-    it->second.AddRequest(cookie);
+    it->second.AddRequest(cookie, pathId);
     AddToInFlightRequest(cookie, readMeta, index);
     return cookie;
 }

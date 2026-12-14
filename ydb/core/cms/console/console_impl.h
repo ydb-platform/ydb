@@ -7,6 +7,7 @@
 #include <ydb/core/base/blobstorage.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/blobstorage/base/blobstorage_console_events.h>
+#include <ydb/core/base/hive.h>
 #include <ydb/core/base/location.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
@@ -31,10 +32,10 @@ using ::NMonitoring::TDynamicCounterPtr;
 class TTenantsManager;
 class TConfigsManager;
 
-class TConsole : public TActor<TConsole>
+class TConsole : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TConsole>>
                , public TTabletExecutedFlat
                , public ITxExecutor {
-    using TActorBase = TActor<TConsole>;
+    using TActorBase = NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TConsole>>;
 
 public:
     enum EConfigKey {
@@ -135,21 +136,22 @@ private:
             FFunc(TEvBlobStorage::EvControllerConsoleCommitRequest, ForwardFromPipe);
             FFunc(TEvBlobStorage::EvControllerValidateConfigRequest, ForwardFromPipe);
             FFunc(TEvConsole::EvUpdateTenantPoolConfig, ForwardToTenantsManager);
+            FFunc(TEvHive::EvShrinkStoragePoolDone, ForwardToTenantsManager);
             IgnoreFunc(TEvTabletPipe::TEvServerConnected);
             IgnoreFunc(TEvTabletPipe::TEvServerDisconnected);
 
         default:
             if (!HandleDefaultEvents(ev, SelfId())) {
-                LOG_CRIT_S(*TlsActivationContext, NKikimrServices::CMS,
-                           "TConsole::StateWork unexpected event type: " << ev->GetTypeRewrite()
-                           << " event: " << ev->ToString());
+                YDB_LOG_CRIT_COMP(NKikimrServices::CMS, "TConsole::StateWork unexpected event",
+                    {"type", ev->GetTypeRewrite()},
+                    {"ev", ev->ToString()});
             }
         }
     }
 
 public:
     TConsole(const TActorId &tablet, TTabletStorageInfo *info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
         , TxProcessor(new TTxProcessor(*this, "console", NKikimrServices::CMS))
         , ConfigsManager(nullptr)

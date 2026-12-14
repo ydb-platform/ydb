@@ -17,13 +17,15 @@ from ydb.core.protos import config_pb2
 from ydb.tests.library.common.types import Erasure, FailDomainType
 
 from . import tls_tools
-from .kikimr_port_allocator import KikimrPortManagerPortAllocator
+from .kikimr_port_allocator import KikimrFixedNodePortAllocator, KikimrPortManagerPortAllocator
 from .param_constants import kikimr_driver_path, ydb_cli_path
 from .util import LogLevels
 
 import logging
 
 logger = logging.getLogger(__name__)
+
+GRPC_TLS_DATA_FILES = ('ca.pem', 'cert.pem', 'key.pem')
 
 PDISK_SIZE_STR = os.getenv("YDB_PDISK_SIZE", str(64 * 1024 * 1024 * 1024))
 if PDISK_SIZE_STR.endswith("KB"):
@@ -70,15 +72,18 @@ def _get_grpc_host():
     return "[::]"
 
 
-def _load_default_yaml(default_tablet_node_ids, ydb_domain_name, static_erasure, log_configs):
+def _load_default_yaml(default_tablet_node_ids, ydb_domain_name, static_erasure, log_configs, default_log_level):
+    if default_log_level is None:
+        ydb_default_log_level = int(LogLevels.from_string(os.getenv("YDB_DEFAULT_LOG_LEVEL", "NOTICE")))
+    else:
+        ydb_default_log_level = int(default_log_level)
     data = read_binary(__name__, "resources/default_yaml.yml")
     if isinstance(data, bytes):
         data = data.decode('utf-8')
     data = data.format(
         ydb_result_rows_limit=os.getenv("YDB_KQP_RESULT_ROWS_LIMIT", 1000),
-        ydb_yql_syntax_version=os.getenv("YDB_YQL_SYNTAX_VERSION", "1"),
         ydb_defaut_tablet_node_ids=str(default_tablet_node_ids),
-        ydb_default_log_level=int(LogLevels.from_string(os.getenv("YDB_DEFAULT_LOG_LEVEL", "NOTICE"))),
+        ydb_default_log_level=ydb_default_log_level,
         ydb_domain_name=ydb_domain_name,
         ydb_static_erasure=static_erasure,
         ydb_grpc_host=_get_grpc_host(),
@@ -121,6 +126,7 @@ class KikimrConfigGenerator(object):
             binary_paths=None,
             nodes=None,
             additional_log_configs=None,
+            default_log_level=None,
             port_allocator=None,
             udfs_path=None,
             output_path=None,
@@ -146,6 +152,7 @@ class KikimrConfigGenerator(object):
             enable_audit_log=False,
             audit_log_config=None,
             grpc_tls_data_path=None,
+            generate_grpc_tls_data=True,
             fq_config_path=None,
             public_http_config_path=None,
             public_http_config=None,
@@ -170,6 +177,8 @@ class KikimrConfigGenerator(object):
             pg_compatible_expirement=False,
             generic_connector_config=None,  # typing.Optional[TGenericConnectorConfig]
             kafka_api_port=None,
+            kafka_listen_address=None,
+            kafka_auto_create_topics=False,
             metadata_section=None,
             column_shard_config=None,
             use_config_store=False,
@@ -194,10 +203,18 @@ class KikimrConfigGenerator(object):
             cms_config=None,
             explicit_statestorage_config=None,
             system_tablets=None,
+            system_tablet_backup_config=None,
             protected_mode=False,  # Authentication
             enable_pool_encryption=False,
             tiny_mode=False,
             module=None,
+            http_proxy_config=None,
+            enable_nbs=False,
+            nbs_database_name="/Root/NBS",
+            enable_topic_cloud_events=False,
+            lb_user_database_root=None,
+            shutdown_config=None,
+            replication_config=None,
     ):
         if extra_feature_flags is None:
             extra_feature_flags = []
@@ -236,14 +253,44 @@ class KikimrConfigGenerator(object):
         self.__grpc_tls_cert = None
         self._pdisks_info = []
         if self.__grpc_ssl_enable:
+            if not generate_grpc_tls_data and not grpc_tls_data_path:
+                raise ValueError('grpc_tls_data_path is required when generate_grpc_tls_data is False')
             self.__grpc_tls_data_path = grpc_tls_data_path or yatest.common.output_path()
-            cert_pem, key_pem = tls_tools.generate_selfsigned_cert(_get_fqdn())
-            self.__grpc_tls_ca = cert_pem
-            self.__grpc_tls_key = key_pem
-            self.__grpc_tls_cert = cert_pem
+            if generate_grpc_tls_data:
+                cert_pem, key_pem = tls_tools.generate_selfsigned_cert(_get_fqdn())
+                for path, data in (
+                    (self.grpc_tls_ca_path, cert_pem),
+                    (self.grpc_tls_cert_path, cert_pem),
+                    (self.grpc_tls_key_path, key_pem),
+                ):
+                    with open(path, 'wb') as tls_file:
+                        tls_file.write(data)
+
+            paths = [
+                os.path.join(self.__grpc_tls_data_path, filename)
+                for filename in GRPC_TLS_DATA_FILES
+            ]
+            invalid_paths = [path for path in paths if not os.path.isfile(path)]
+            if invalid_paths:
+                raise ValueError(
+                    'gRPC TLS data requires regular files {}. Missing or invalid: {}'.format(
+                        ', '.join(GRPC_TLS_DATA_FILES),
+                        ', '.join(invalid_paths),
+                    )
+                )
+            tls_data = []
+            for path in paths:
+                with open(path, 'rb') as tls_file:
+                    tls_data.append(tls_file.read())
+            self.__grpc_tls_ca, self.__grpc_tls_cert, self.__grpc_tls_key = tls_data
 
         self.monitoring_tls_cert_path = None
         self.monitoring_tls_key_path = None
+        self.monitoring_tls_ca_path = None
+        self.monitoring_tls_admin_client_cert_path = None
+        self.monitoring_tls_admin_client_key_path = None
+        self._monitoring_tls_client_certificate_required = False
+        self.enable_topic_cloud_events = enable_topic_cloud_events
 
         self.__binary_paths = binary_paths
         rings_count = 3 if erasure == Erasure.MIRROR_3_DC else 1
@@ -269,11 +316,6 @@ class KikimrConfigGenerator(object):
 
         self.__additional_log_configs = {} if additional_log_configs is None else additional_log_configs
         self.__additional_log_configs.update(_get_additional_log_configs())
-        if pg_compatible_expirement:
-            self.__additional_log_configs.update({
-                'PGWIRE': LogLevels.from_string('DEBUG'),
-                'LOCAL_PGWIRE': LogLevels.from_string('DEBUG'),
-            })
 
         self.dynamic_pdisk_size = dynamic_pdisk_size
         self.dynamic_storage_pools = dynamic_storage_pools
@@ -299,7 +341,13 @@ class KikimrConfigGenerator(object):
 
         self.__bs_cache_file_path = bs_cache_file_path
 
-        self.yaml_config = _load_default_yaml(self.__node_ids, self.domain_name, self.static_erasure, self.__additional_log_configs)
+        self.yaml_config = _load_default_yaml(
+            self.__node_ids,
+            self.domain_name,
+            self.static_erasure,
+            self.__additional_log_configs,
+            default_log_level=default_log_level,
+        )
 
         security_config_root = self.yaml_config["domains_config"]
         if self.use_self_management:
@@ -327,11 +375,8 @@ class KikimrConfigGenerator(object):
         # disable kqp pattern cache on darwin platform to avoid using llvm versions of computational
         # nodes. These compute nodes are not properly tested and maintained on darwin platform.
         if sys.platform == "darwin":
+            self.yaml_config["table_service_config"]["enable_async_computation_pattern_compilation"] = False
             self.yaml_config["table_service_config"]["resource_manager"]["kqp_pattern_cache_compiled_capacity_bytes"] = 0
-
-        if os.getenv('PGWIRE_LISTENING_PORT', ''):
-            self.yaml_config["local_pg_wire_config"] = {}
-            self.yaml_config["local_pg_wire_config"]["listening_port"] = os.getenv('PGWIRE_LISTENING_PORT')
 
         # dirty hack for internal ydbd flavour
         if "cert" in self.get_binary_path(0):
@@ -367,6 +412,8 @@ class KikimrConfigGenerator(object):
             self.yaml_config['pqconfig']['require_credentials_in_new_protocol'] = False
             self.yaml_config['pqconfig']['root'] = '/Root/PQ'
             self.yaml_config['pqconfig']['quoting_config']['enable_quoting'] = False
+        if lb_user_database_root:
+            self.yaml_config['pqconfig'].setdefault('pqdiscovery_config', {})['lb_user_database_root'] = lb_user_database_root
         if pq_client_service_types:
             self.yaml_config['pqconfig']['client_service_type'] = []
             for service_type in pq_client_service_types:
@@ -454,12 +501,17 @@ class KikimrConfigGenerator(object):
         if query_service_config:
             self.yaml_config["query_service_config"] = query_service_config
 
+        if replication_config:
+            self.yaml_config["replication_config"] = replication_config
+
         if scan_grouped_memory_limiter_config:
             self.yaml_config["scan_grouped_memory_limiter_config"] = scan_grouped_memory_limiter_config
         if comp_grouped_memory_limiter_config:
             self.yaml_config["comp_grouped_memory_limiter_config"] = comp_grouped_memory_limiter_config
         if deduplication_grouped_memory_limiter_config:
             self.yaml_config["deduplication_grouped_memory_limiter_config"] = deduplication_grouped_memory_limiter_config
+        if http_proxy_config:
+            self.yaml_config["http_proxy_config"] = http_proxy_config
 
         self.__build()
         if self.grpc_ssl_enable:
@@ -542,19 +594,10 @@ class KikimrConfigGenerator(object):
             self.yaml_config["table_service_config"]["resource_manager"]["channel_buffer_size"] = int(os.getenv("YDB_CHANNEL_BUFFER_SIZE"))
 
         if pg_compatible_expirement:
-            self.yaml_config["table_service_config"]["enable_ast_cache"] = True
             self.yaml_config["feature_flags"]['enable_temp_tables'] = True
             self.yaml_config["feature_flags"]['enable_table_pg_types'] = True
-            self.yaml_config['feature_flags']['enable_pg_syntax'] = True
+            self.yaml_config["feature_flags"].setdefault('disable_pg_compatibility', False)
             self.yaml_config['feature_flags']['enable_uniq_constraint'] = True
-            if "local_pg_wire_config" not in self.yaml_config:
-                self.yaml_config["local_pg_wire_config"] = {}
-
-            ydb_pgwire_port = self.port_allocator.get_node_port_allocator(node_id).pgwire_port
-            self.yaml_config['local_pg_wire_config']['listening_port'] = ydb_pgwire_port
-
-            # https://github.com/ydb-platform/ydb/issues/5152
-            # self.yaml_config["table_service_config"]["enable_pg_consts_to_params"] = True
 
         if generic_connector_config:
             if "query_service_config" not in self.yaml_config:
@@ -583,15 +626,40 @@ class KikimrConfigGenerator(object):
             self.yaml_config["feature_flags"]["enable_external_data_sources"] = True
             self.yaml_config["feature_flags"]["enable_script_execution_operations"] = True
 
+        self.__kafka_api_port = kafka_api_port
         if kafka_api_port is not None:
             kafka_proxy_config = dict()
             kafka_proxy_config['enable_kafka_proxy'] = True
-            kafka_proxy_config["listening_port"] = kafka_api_port
+            kafka_proxy_config["listening_port"] = self.get_kafka_api_port(node_id)
+            if kafka_listen_address is not None:
+                kafka_proxy_config["listening_address"] = kafka_listen_address
+            if kafka_auto_create_topics:
+                kafka_proxy_config["auto_create_topics_enable"] = True
 
             self.yaml_config["kafka_proxy_config"] = kafka_proxy_config
 
         if bridge_config is not None:
             self.yaml_config["bridge_config"] = bridge_config
+
+        if enable_nbs:
+            # vchunk_size must match pdisk chunk size
+            # in-mem pdisks have 32 mb chunks, default is 128 mb
+            vchunk_size = 32 * (1 << 20) if self.__use_in_memory_pdisks else 128 * (1 << 20)
+            self.yaml_config["nbs_config"] = {
+                "enabled": True,
+                "nbs_storage_config": {
+                    "scheme_shard_dir": nbs_database_name,
+                    "folder_id": "testFolder",
+                    "ssd_system_channel_pool_kind": "hdd",
+                    "ssd_log_channel_pool_kind": "hdd",
+                    "ssd_index_channel_pool_kind": "hdd",
+                    "pipe_client_retry_count": 3,
+                    "pipe_client_min_retry_time": 1,
+                    "pipe_client_max_retry_time": 10,
+                    "sync_requests_batch_size": 3,
+                    "vchunk_size": vchunk_size,
+                }
+            }
 
         self.full_config = dict()
         if self.explicit_hosts_and_host_configs:
@@ -606,8 +674,16 @@ class KikimrConfigGenerator(object):
                 self.yaml_config["grpc_config"]["services"].append("config")
 
             self.yaml_config["default_disk_type"] = "ROT"
-            self.yaml_config["fail_domain_type"] = "rack"
+
+            if self.static_erasure == Erasure.MIRROR_3_DC and len(self.__node_ids) == 3:
+                self.yaml_config["fail_domain_type"] = "disk"
+            else:
+                self.yaml_config["fail_domain_type"] = "rack"
+
             self.yaml_config["erasure"] = self.yaml_config.pop("static_erasure")
+
+            if self.domain_name != "Root":
+                self.yaml_config["domain_name"] = self.domain_name
 
             for name in ['blob_storage_config', 'domains_config', 'system_tablets',
                          'channel_profile_config']:
@@ -634,8 +710,29 @@ class KikimrConfigGenerator(object):
         if self.system_tablets:
             self.yaml_config["system_tablets"] = self.system_tablets
 
+        if enable_nbs:
+            # Enable DbsController tablet
+            self.yaml_config.setdefault("system_tablets", {})["dbs_controller"] = [
+                {
+                    "info": {}
+                }
+            ]
+
+        if system_tablet_backup_config:
+            self.yaml_config["system_tablet_backup_config"] = system_tablet_backup_config
+
+        if shutdown_config:
+            self.yaml_config["shutdown_config"] = shutdown_config
+
         if metadata_section:
             self.full_config["metadata"] = metadata_section
+            self.full_config["config"] = self.yaml_config
+        elif self.use_self_management:
+            self.full_config["metadata"] = {
+                "kind": "MainConfig",
+                "version": 0,
+                "cluster": "",
+            }
             self.full_config["config"] = self.yaml_config
         else:
             self.full_config = self.yaml_config
@@ -729,6 +826,16 @@ class KikimrConfigGenerator(object):
                     audit_file.write('')
         self.yaml_config['audit_config'] = cfg
 
+        # Topic cloud events: config has enabled + uri. Use file:// for tests (TFileEventsWriter).
+        # Write to a dedicated file in working_dir so tests can read it (topic cloud events
+        # go to ua_uri, not to audit log).
+        if 'pqconfig' in self.yaml_config and self.enable_topic_cloud_events:
+            topic_cloud_events_path = os.path.join(self.__working_dir, 'topic_cloud_events.json')
+            self.yaml_config['pqconfig']['cloud_events_config'] = {
+                'enabled': True,
+                'file_path': topic_cloud_events_path,
+            }
+
     @property
     def metering_file_path(self):
         return self.yaml_config.get('metering_config', {}).get('metering_file_path')
@@ -738,8 +845,40 @@ class KikimrConfigGenerator(object):
         return self.yaml_config.get('audit_config', {}).get('file_backend', {}).get('file_path')
 
     @property
+    def topic_cloud_events_file_path(self):
+        """Path to topic cloud events file (when enable_topic_cloud_events=True)."""
+        if not self.enable_topic_cloud_events:
+            return None
+        cfg = self.yaml_config.get('pqconfig', {}).get('cloud_events_config', {})
+        uri = cfg.get('ua_uri', '')
+        if uri.startswith('file://'):
+            path = uri[7:]
+            if path.startswith('//'):
+                path = path[1:]
+            return path
+        return os.path.join(self.__working_dir, 'topic_cloud_events.json')
+
+    @property
     def sqs_service_enabled(self):
         return self.yaml_config['sqs_config']['enable_sqs']
+
+    @property
+    def http_proxy_enabled(self):
+        return self.yaml_config.get('http_proxy_config', {}).get('enabled')
+
+    @property
+    def kafka_proxy_enabled(self):
+        return self.yaml_config.get('kafka_proxy_config', {}).get('enable_kafka_proxy', False)
+
+    def get_kafka_api_port(self, node_id, port_allocator=None):
+        # An explicitly requested port must be honored as-is, otherwise the node would
+        # still pick a dynamic port from the port manager (--kafka-port overrides the
+        # config's listening_port). The fixed-port allocator already applies the
+        # requested port together with its per-node offset, so keep using it there.
+        node_allocator = port_allocator if port_allocator is not None else self.port_allocator.get_node_port_allocator(node_id)
+        if self.__kafka_api_port not in (None, 'auto') and not isinstance(node_allocator, KikimrFixedNodePortAllocator):
+            return self.__kafka_api_port
+        return node_allocator.kafka_api_port
 
     @property
     def working_dir(self):
@@ -763,17 +902,20 @@ class KikimrConfigGenerator(object):
     def set_binary_paths(self, binary_paths):
         self.__binary_paths = binary_paths
 
-    def write_tls_data(self):
-        if self.__grpc_ssl_enable:
-            for fpath, data in (
-                (self.grpc_tls_ca_path, self.grpc_tls_ca), (self.grpc_tls_cert_path, self.grpc_tls_cert),
-                (self.grpc_tls_key_path, self.grpc_tls_key)
-            ):
-                with open(fpath, 'wb') as f:
-                    f.write(data)
+    @property
+    def monitoring_tls_client_certificate_required(self):
+        return self._monitoring_tls_client_certificate_required
+
+    @monitoring_tls_client_certificate_required.setter
+    def monitoring_tls_client_certificate_required(self, value):
+        self._monitoring_tls_client_certificate_required = bool(value)
+        monitoring_config = self.yaml_config.setdefault('monitoring_config', {})
+        if self._monitoring_tls_client_certificate_required:
+            monitoring_config['client_certificate_required'] = True
+        else:
+            monitoring_config.pop('client_certificate_required', None)
 
     def write_proto_configs(self, configs_path):
-        self.write_tls_data()
         with open(os.path.join(configs_path, "config.yaml"), "w") as writer:
             writer.write(yaml.safe_dump(self.full_config))
 

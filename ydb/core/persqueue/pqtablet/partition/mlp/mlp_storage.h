@@ -3,22 +3,53 @@
 #include "mlp.h"
 #include "mlp_common.h"
 
+#include <library/cpp/containers/absl/flat_hash_set.h>
+#include <library/cpp/containers/absl/flat_hash_map.h>
+
+#include <library/cpp/iterator/iterate_keys.h>
 #include <ydb/core/protos/pqconfig.pb.h>
+#include <ydb/core/protos/pqdata_mlp.pb.h>
 
 #include <library/cpp/time_provider/time_provider.h>
 
+#include <util/generic/intrlist.h>
+
 #include <deque>
 #include <map>
-#include <unordered_map>
-#include <unordered_set>
+
 
 namespace NKikimr::NPQ::NMLP {
 
+    class TOrderedMessageGroupIdHash: public TIntrusiveListItem<TOrderedMessageGroupIdHash> {
+        ui32 GroupIdHash;
+
+    public:
+
+        /* implicit */ TOrderedMessageGroupIdHash(ui32 groupIdHash);
+
+        explicit operator ui32() const;
+
+        TOrderedMessageGroupIdHash(const TOrderedMessageGroupIdHash& other) = delete;
+        TOrderedMessageGroupIdHash(TOrderedMessageGroupIdHash&& other);
+        TOrderedMessageGroupIdHash& operator=(const TOrderedMessageGroupIdHash& other) = delete;
+        TOrderedMessageGroupIdHash& operator=(TOrderedMessageGroupIdHash&& other) = delete;
+
+        bool operator==(const TOrderedMessageGroupIdHash& other) const;
+
+        template <typename H>
+        friend H AbslHashValue(H h, const TOrderedMessageGroupIdHash& c) {
+            return H::combine(std::move(h), c.GroupIdHash);
+        }
+    };
+
+
 class TStorage {
-    static constexpr size_t MAX_MESSAGES = 48000;
+    static constexpr size_t MAX_MESSAGES = 120000;
     static constexpr size_t MIN_MESSAGES = 100;
     static constexpr size_t MAX_PROCESSING_COUNT = 1023;
     static constexpr TDuration VACUUM_INTERVAL = TDuration::Seconds(1);
+
+    struct TParentPartitionExternalLockInfo;
 
 public:
     // The maximum number of messages per flight. If a larger number is required, then you need
@@ -50,7 +81,7 @@ public:
         Delayed = 4,
     };
 
-    struct TMessage {
+    struct TMessageData {
         ui32 Status: 3 = static_cast<ui32>(EMessageStatus::Unprocessed);
         ui32 Reserve: 3 = 0;
         // It stores how many times the message was submitted to work.
@@ -78,7 +109,52 @@ public:
             Status = static_cast<ui32>(status);
         }
     };
-    static_assert(sizeof(TMessage) == sizeof(ui32) * 4);
+    static_assert(sizeof(TMessageData) == sizeof(ui32) * 4);
+
+    class TMessage: public TMessageData {
+    public:
+        explicit TMessage(const TMessageData& data)
+            : TMessageData(data)
+            , NextMessageGroupIdOffset_(LastMessageGroupIdOffsetSentinel)
+            , PrevMessageGroupIdOffset_(LastMessageGroupIdOffsetSentinel)
+        {
+        }
+
+        TMaybe<ui64> NextMessageGroupIdOffset() const {
+            if (!HasMessageGroupId) {
+                return Nothing();
+            }
+            if (NextMessageGroupIdOffset_ == LastMessageGroupIdOffsetSentinel) {
+                return Nothing();
+            }
+            return NextMessageGroupIdOffset_;
+        }
+
+        void SetNextMessageGroupIdOffset(ui64 offset) {
+            Y_ASSERT(NextMessageGroupIdOffset_ == LastMessageGroupIdOffsetSentinel && "attempt to overwrite next link");
+            NextMessageGroupIdOffset_ = offset;
+        }
+
+        TMaybe<ui64> PrevMessageGroupIdOffset() const {
+            if (!HasMessageGroupId || PrevMessageGroupIdOffset_ == LastMessageGroupIdOffsetSentinel) {
+                return Nothing();
+            }
+            return PrevMessageGroupIdOffset_;
+        }
+
+        void RelinkNextMessageGroupIdOffset(TMaybe<ui64> offset) {
+            NextMessageGroupIdOffset_ = offset.GetOrElse(LastMessageGroupIdOffsetSentinel);
+        }
+
+        void RelinkPrevMessageGroupIdOffset(TMaybe<ui64> offset) {
+            PrevMessageGroupIdOffset_ = offset.GetOrElse(LastMessageGroupIdOffsetSentinel);
+        }
+
+    private:
+        ui64 NextMessageGroupIdOffset_; // not serialized
+        ui64 PrevMessageGroupIdOffset_; // not serialized, STD only
+        static constexpr ui64 LastMessageGroupIdOffsetSentinel = Max<ui64>();
+    };
 
     struct TMessageWrapper {
         bool SlowZone;
@@ -92,8 +168,10 @@ public:
         bool MessageGroupIsLocked;
     };
 
+    using TSlowMessagesMap = std::map<ui64, TMessage>; // offset -> TMessage
+
     struct TMessageIterator {
-        TMessageIterator(const TStorage& storage, std::map<ui64, TMessage>::const_iterator it, ui64 offset);
+        TMessageIterator(const TStorage& storage, TSlowMessagesMap::const_iterator it, ui64 offset);
 
         TMessageIterator& operator++();
         TMessageWrapper operator*() const;
@@ -101,11 +179,16 @@ public:
 
     private:
         const TStorage& Storage;
-        std::map<ui64, TMessage>::const_iterator Iterator;
+        TSlowMessagesMap::const_iterator Iterator;
         ui64 Offset;
     };
 
     friend struct TMessageIterator;
+
+    struct TReceiveAttempt {
+        std::vector<ui64> Offsets;
+        TInstant Expiry;
+    };
 
     struct TBatch {
         friend class TStorage;
@@ -128,6 +211,9 @@ public:
         void MoveToSlow(ui64 offset);
         void DeleteFromSlow(ui64 offset);
         void SetPurged();
+        void SetUpdateExternalLockedMessageGroupsId(ui32 parentPartitionId);
+        void AddReceiveAttemptUpsert(const TString& receiveAttemptId, const TReceiveAttempt& attempt);
+        void AddReceiveAttemptDelete(const TString& receiveAttemptId);
 
         void Compacted(size_t count);
         void MoveBaseTime(TInstant baseDeadline, TInstant baseWriteTimestamp);
@@ -143,16 +229,27 @@ public:
         std::vector<ui64> DeletedFromSlowZone;
         size_t CompactedMessages = 0;
         bool Purged = false;
+        absl::flat_hash_set<ui32> UpdateExternalLockedMessageGroupsId;
+
+        THashMap<TString, TReceiveAttempt> ReceiveAttemptUpserts;
+        THashSet<TString> ReceiveAttemptDeletes;
 
         std::optional<TInstant> BaseDeadline;
         std::optional<TInstant> BaseWriteTimestamp;
     };
 
-    TStorage(TIntrusivePtr<ITimeProvider> timeProvider, size_t minMessages = MIN_MESSAGES, size_t maxMessages = MAX_MESSAGES);
+    struct TStorageSettings {
+        size_t MinMessages = MIN_MESSAGES;
+        size_t MaxMessages = MAX_MESSAGES;
+        bool KeepMessageOrder = false;
+        std::vector<ui32> ParentPartitionId; // length=0 for root, length=1 for split, length=2 for merge
+    };
 
-    void SetKeepMessageOrder(bool keepMessageOrder);
+    explicit TStorage(TIntrusivePtr<ITimeProvider> timeProvider, const TStorageSettings& settings);
+
     void SetMaxMessageProcessingCount(ui32 MaxMessageProcessingCount);
     void SetRetentionPeriod(std::optional<TDuration> retentionPeriod);
+    void SetReceiveAttemptIdPeriod(TDuration receiveAttemptIdPeriod);
     void SetDeadLetterPolicy(std::optional<NKikimrPQ::TPQTabletConfig::EDeadLetterPolicy> deadLetterPolicy);
 
     ui64 GetFirstOffset() const;
@@ -164,11 +261,21 @@ public:
     TInstant GetBaseWriteTimestamp() const;
     TInstant GetMessageDeadline(ui64 message);
     std::pair<const TMessage*, bool> GetMessage(ui64 message);
+    bool DLQEmpty() const;
     std::deque<TDLQMessage> GetDLQMessages();
-    const std::unordered_set<ui32>& GetLockedMessageGroupsId() const;
+    const absl::flat_hash_set<ui32>& GetLockedMessageGroupsId() const;
+    auto GetMessageGroupsIdFromSelf() const;
+    void IterateMessageGroupsIdExclusiveFromParent(const std::function<void(ui32)>& callback) const;
+    size_t GetLockedMessageGroupsIdSize() const; // from current partition only
+    size_t GetEstimatedLockedMessageGroupsIdSizeFromSelfAndParents() const;
     void InitMetrics();
+    // Cursors and inflight metrics are not maintained while a snapshot and its WAL are applied.
+    // Call once after that load, before the consumer starts working.
+    void FinishInitialization();
     bool HasRetentionExpiredMessages() const;
     bool GetKeepMessageOrder() const;
+    bool HasUnlockedMessageGroupsId() const;
+    NKikimrPQ::EReadWithKeepOrder ReadWithKeepOrder() const;
 
     struct TPosition {
         std::optional<std::map<ui64, TMessage>::iterator> SlowPosition;
@@ -178,26 +285,48 @@ public:
     // deadline - time for processing visibility
     // fromOffset indicates from which offset it is necessary to continue searching for the next free message.
     //            it is an optimization for the case when the method is called several times in a row.
-    std::optional<ui64> Next(TInstant deadline, TPosition& position);
-    bool Commit(ui64 message);
-    bool Unlock(ui64 message);
+    // When no inflight message belongs to a group, the oldest available offset is returned.
+    // Otherwise a group that has waited longest is chosen
+    std::optional<TReadMessage> Next(TInstant deadline, TPosition& position, const absl::flat_hash_set<ui32>& skipMessageGroups = {});
+    // Read up to maxCount messages. When receiveAttemptId is set, repeated reads with the same
+    // attempt id within ReceiveAttemptIdPeriod replay the same message set (SQS FIFO semantics).
+    std::deque<TReadMessage> Read(
+        TInstant now,
+        TInstant visibilityDeadline,
+        TPosition& position,
+        const absl::flat_hash_set<ui32>& skipMessageGroups,
+        size_t maxCount,
+        const TString& receiveAttemptId
+    );
+    EOperationResult Commit(ui64 message);
+    EOperationResult Unlock(ui64 message);
     // For SQS compatibility
     // https://docs.amazonaws.cn/en_us/AWSSimpleQueueService/latest/APIReference/API_ChangeMessageVisibility.html
-    bool ChangeMessageDeadline(ui64 message, TInstant deadline);
+    EOperationResult ChangeMessageDeadline(ui64 message, TInstant deadline);
     bool Purge(ui64 endOffset);
-    bool AddMessage(ui64 offset, bool hasMessagegroup, ui32 messageGroupIdHash, TInstant writeTimestamp, TDuration delay = TDuration::Zero());
+    bool AddMessage(ui64 offset, bool hasMessagegroup, ui32 messageGroupIdHash, TInstant writeTimestamp, TDuration delay = TDuration::Zero(), ui64 logicalMessageCount = 1);
     bool MarkDLQMoved(TDLQMessage message);
     bool WakeUpDLQ();
+    struct TUpdateExternalLockedMessageGroupsResult {
+        bool Applied : 1 = false;
+        bool Invalid : 1 = false;
+        bool VersionChanged : 1 = false;
+        bool ModeChanged : 1 = false;
+        bool SetChanged : 1 = false;
+    };
+    TUpdateExternalLockedMessageGroupsResult UpdateExternalLockedMessageGroupsId(const NKikimrPQ::TExternalLockedMessageGroupsId&);
 
     size_t ProccessDeadlines();
     size_t Compact();
     void MoveBaseDeadline();
 
-    TBatch GetBatch();
+    TBatch ExtractBatch();
+    bool IsBatchEmpty() const;
 
     bool Initialize(const NKikimrPQ::TMLPStorageSnapshot& snapshot);
     bool SerializeTo(NKikimrPQ::TMLPStorageSnapshot& snapshot);
     bool ApplyWAL(const NKikimrPQ::TMLPStorageWAL&);
+    void SerializeFullExternalLockedMessageGroupsIdTo(NKikimrPQ::TExternalLockedMessageGroupsId& msg, const TParentPartitionExternalLockInfo& info) const;
 
     const TMetrics& GetMetrics() const;
 
@@ -213,11 +342,15 @@ private:
     std::pair<TMessage*, bool> GetMessageInt(ui64 offset, EMessageStatus expectedStatus);
     ui64 NormalizeDeadline(TInstant deadline);
 
-    ui64 DoLock(ui64 offset, TMessage& message, TInstant& deadline);
-    bool DoCommit(ui64 offset, size_t& totalMetrics);
-    bool DoUnlock(ui64 offset);
+    ui64 DoLock(ui64 offset, TMessage& message, TInstant deadline);
+    EOperationResult DoCommit(ui64 offset, size_t& totalMetrics);
+    EOperationResult DoUnlock(ui64 offset);
     void DoUnlock(ui64 offset, TMessage& message);
     bool DoUndelay(ui64 offset);
+    TUpdateExternalLockedMessageGroupsResult DoUpdateExternalLockedMessageGroupsId(const NKikimrPQ::TExternalLockedMessageGroupsId&, bool loadState);
+    bool CanReadMessageGroupIdHash(ui32 messageGroupIdHash) const;
+    bool CanReadMessageGroupIdHashFromParentPartition(const ui32 messageGroupIdHash) const;
+
 
     void UpdateFirstUncommittedOffset();
 
@@ -227,9 +360,54 @@ private:
     void MoveBaseDeadline(TInstant newBaseDeadline, TInstant newBaseWriteTimestamp);
 
     void RemoveMessage(ui64 offset, const TMessage& message);
+    TSlowMessagesMap::iterator RemoveMessageFromSlowZone(TSlowMessagesMap::iterator it);
+    void RemoveMessageFromSlowZone(ui64 offset);
+    void RemoveFirstMessageFromFastZone();
+    void MoveFirstMessageFromFastZoneToSlowZone();
     void UpdateMessageMetrics(const TMessage& message);
 
     std::optional<ui32> GetRetentionDeadlineDelta() const;
+
+    void UpdateMessageGroupForNewMessage(ui64 offset, TMessage& message);
+    void UpdateMessageGroupForRemovedMessage(ui64 offset, const TMessage& message);
+    void UpdateMessageGroupOnMessageStatusChange(ui64 offset, const TMessage& message, EMessageStatus newStatus);
+    void UpdateMessageGroupToNextMessage(ui64 offset, const TMessage& message);
+    void UpdateMessageGroupsParentLocks(const absl::flat_hash_set<ui32>& currLocked, const absl::flat_hash_set<ui32>& prevLocked, bool modeChanged);
+    void BuildAndLinkMessageGroups();
+
+    template <class Fn>
+    void IterateAllMessagesInOrder(Fn&& fn);
+
+    TReadMessage ConvertToReadMessage(ui64 offset, const TMessage& message) const;
+    bool IsMessageGroupLocked(const TMessage& message, const absl::flat_hash_set<ui32>& skipMessageGroups) const;
+
+    std::optional<TReadMessage> ReadForReplay(ui64 offset, TInstant deadline);
+    void MarkReceiveAttemptOffsetInvalid(ui64 offset);
+    void CleanupReceiveAttempts(TInstant now);
+    void ClearReceiveAttempts();
+    void RecordReceiveAttemptUpsert(const TString& receiveAttemptId, const TReceiveAttempt& attempt);
+    void RecordReceiveAttemptDelete(const TString& receiveAttemptId);
+
+    THashMap<TString, TReceiveAttempt> ReceiveAttempts_;
+    absl::flat_hash_set<ui64> InvalidatedReceiveAttemptOffsets_;
+    // The window during which a repeated read with the same receive-request-attempt-id replays
+    // the same messages (SQS FIFO semantics). Overridden from consumer config on actor init.
+    TDuration ReceiveAttemptIdPeriod = TDuration::MilliSeconds(NKikimrPQ::TPQTabletConfig::TConsumer().GetReadRequestAttemptIdPeriodMs());
+
+    struct TNextMessageResult {
+        TMessage* Message; // nullable
+        ui64 Offset;
+        TIntrusiveList<TOrderedMessageGroupIdHash>::iterator OrderIterator;
+    };
+
+    struct TTryGetMessageResult {
+        TMessage* Message; // not null
+        bool TryNextInGroup;
+        bool Usable;
+    };
+
+    TTryGetMessageResult TryGetMessage(ui64 offset, const std::optional<ui32> retentionDeadlineDelta, const absl::flat_hash_set<ui32>& skipMessageGroups, const char* caseDescription);
+    TNextMessageResult SearchForEligibleMessage(const std::optional<ui32> retentionDeadlineDelta, const absl::flat_hash_set<ui32>& skipMessageGroups);
 
 private:
     const TIntrusivePtr<ITimeProvider> TimeProvider;
@@ -244,22 +422,106 @@ private:
     ui64 FirstOffset = 0;
     ui64 FirstUncommittedOffset = 0;
     ui64 FirstUnlockedOffset = 0;
+    // Incremented on each fairness Next. IntHash of this value chooses which class is tried first.
+    ui32 FairnessClassTurn = 0;
 
     TInstant BaseDeadline;
     TInstant BaseWriteTimestamp;
     TInstant NextVacuumRun;
 
     std::deque<TMessage> Messages;
-    std::map<ui64, TMessage> SlowMessages;
-    std::unordered_set<ui32> LockedMessageGroupsId;
+    TSlowMessagesMap SlowMessages;
+
+    struct TLockedGroup {
+        bool LockedSelf : 1 = false;
+        bool LockedParent : 1 = false;
+        bool Delayed : 1 = false;
+        bool WaitDLQ : 1 = false;
+
+        bool IsAccessible() const {
+            return !IsLocked() && !Delayed && !WaitDLQ;
+        }
+
+        bool IsLocked() const {
+            return LockedSelf || LockedParent;
+        }
+
+        void FillFromStatus(EMessageStatus status) {
+            LockedSelf = status == EMessageStatus::Locked;
+            Delayed = status == EMessageStatus::Delayed;
+            WaitDLQ = status == EMessageStatus::DLQ;
+        }
+    };
+    struct TSingleMessageGroupIdInfo {
+        ui32 Size = 0;
+        ui32 UnprocessedCount = 0; // Messages in the group whose status is Unprocessed. STD keeps the group eligible for Next while this is > 0.
+        TLockedGroup Locked;
+        ui64 FirstOffset; // exclude DLQ
+        ui64 LastOffset;
+    };
+
+    void PushBackToMessageGroupList(ui64 offset, TMessage& message, TSingleMessageGroupIdInfo& group, bool firstMessageInGroup);
+    void UnlinkFromMessageGroupList(ui64 offset, const TMessage& message, TSingleMessageGroupIdInfo& group);
+    // STD: move the prefix through the message just returned to the tail, so the next search starts at its successor.
+    void RotateStdMessageGroupPastReturned(ui64 offset, TMessage& returned);
+
+    class TMessageGroups {
+    public:
+        bool UnlockedMessageGroupsIdContains(const ui32 messageGroupIdHash) const;
+        size_t UnlockedMessageGroupsIdSize() const;
+        bool UnlockedMessageGroupsIdErase(const ui32 messageGroupIdHash);
+        void UpdateLockedMaps(const TLockedGroup& locked, ui32 messageGroupIdHash);
+        void SetUnlockedEligibility(ui32 messageGroupIdHash, bool eligible);
+        const TIntrusiveList<TOrderedMessageGroupIdHash>& GetUnlockedMessageGroupsIdViewOrder() const;
+        TIntrusiveList<TOrderedMessageGroupIdHash>& GetUnlockedMessageGroupsIdViewOrder();
+        // Move groups from the front to the back of the fairness order.
+        void RotateGroupsOrder(TIntrusiveList<TOrderedMessageGroupIdHash>::iterator cutAfter);
+        void Clear();
+        ~TMessageGroups();
+
+    public:
+        absl::flat_hash_map<ui32, TSingleMessageGroupIdInfo> Groups;
+        absl::flat_hash_set<ui32> LockedMessageGroupsId; // without parents
+        absl::flat_hash_set<ui64> UnorderedOffsets; // Groupless
+
+    private:
+        absl::flat_hash_set<TOrderedMessageGroupIdHash> UnlockedMessageGroupsId; // without parents
+        TIntrusiveList<TOrderedMessageGroupIdHash> UnlockedMessageGroupsIdViewOrder;
+    };
+
+    TMessageGroups MessageGroups;
+
     std::deque<TDLQMessage> DLQQueue;
     // offset->seqNo
-    std::unordered_map<ui64, ui64> DLQMessages;
+    absl::flat_hash_map<ui64, ui64> DLQMessages;
+
+    struct TParentPartitionExternalLockInfo {
+        ui32 PartitionId = 0;
+        NKikimrPQ::EReadWithKeepOrder ReadWithKeepOrder = NKikimrPQ::EReadWithKeepOrder::READ_WITH_KEEP_ORDER_BLOCK_ALL;
+        absl::flat_hash_set<ui32> LockedMessageGroupsIdSet;
+
+        ui64 TabletGeneration = 0;
+        ui64 ConsumerGeneration = 0;
+        ui64 ConsumerStep = 0;
+    };
+    std::vector<TParentPartitionExternalLockInfo> ParentPartitionExternalLockInfo;
 
     TBatch Batch;
     TMetrics Metrics;
 };
 
+inline auto TStorage::GetMessageGroupsIdFromSelf() const {
+    return IterateKeys(MessageGroups.Groups);
+}
 
+template <class Fn>
+inline void TStorage::IterateAllMessagesInOrder(Fn&& fn) {
+    for (auto& [offset, m] : SlowMessages) {
+        fn(offset, m);
+    }
+    for (size_t i = 0; i < Messages.size(); ++i) {
+        fn(FirstOffset + i, Messages[i]);
+    }
+}
 
 }

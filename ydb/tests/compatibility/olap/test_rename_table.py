@@ -22,18 +22,19 @@ def wait_for_undetermined_ok(action, timeout_seconds=60, step_seconds=1):
 class TestRenameTableRestart(RestartToAnotherVersionFixture):
     @pytest.fixture(autouse=True, scope="function")
     def setup(self):
-
         if min(self.versions) < (25, 1):
             pytest.skip("Only available since 25-1")
 
-        yield from self.setup_cluster(table_service_config={
-            "enable_olap_sink": True,
-        }, extra_feature_flags={
-            "enable_move_column_table": True,
-        }, column_shard_config={
-            "disabled_on_scheme_shard": False,
-            "generate_internal_path_id": True
-        })
+        yield from self.setup_cluster(
+            table_service_config={
+                "enable_olap_sink": True,
+            },
+            extra_feature_flags=["enable_move_column_table"],
+            column_shard_config={
+                "disabled_on_scheme_shard": False,
+                "generate_internal_path_id": True
+            }
+        )
 
     def _create_table(self, name):
         with ydb.QuerySessionPool(self.driver) as session_pool:
@@ -110,12 +111,16 @@ class TestRenameTableRestart(RestartToAnotherVersionFixture):
         self.change_cluster_version()
 
         # check that renamed table is working
-        self._write_to_table("renamed1", table1_start_value + rows_per_write, rows_per_write)
+        wait_for_undetermined_ok(
+            lambda: self._write_to_table("renamed1", table1_start_value + rows_per_write, rows_per_write)
+        )
         assert self._expected_sum(table1_start_value, rows_per_write * 2) == self._get_sum("renamed1")
 
         # check that created table can be renamed
         self._rename_table("table2", "renamed2")
-        self._write_to_table("renamed2", table2_start_value + rows_per_write, rows_per_write)
+        wait_for_undetermined_ok(
+            lambda: self._write_to_table("renamed2", table2_start_value + rows_per_write, rows_per_write)
+        )
         assert self._expected_sum(table2_start_value, rows_per_write * 2) == self._get_sum("renamed2")
 
 
@@ -127,14 +132,16 @@ class TestRenameTableRollingUpdate(RollingUpgradeAndDowngradeFixture):
         if min(self.versions) < (25, 1):
             pytest.skip("Only available since 25-1")
 
-        yield from self.setup_cluster(table_service_config={
-            "enable_olap_sink": True,
-        }, extra_feature_flags={
-            "enable_move_column_table": True,
-        }, column_shard_config={
-            "disabled_on_scheme_shard": False,
-            "generate_internal_path_id": True
-        })
+        yield from self.setup_cluster(
+            table_service_config={
+                "enable_olap_sink": True,
+            },
+            extra_feature_flags=["enable_move_column_table"],
+            column_shard_config={
+                "disabled_on_scheme_shard": False,
+                "generate_internal_path_id": True
+            }
+        )
 
     def get_table_name(self, i):
         return f"table_{i}"

@@ -1450,7 +1450,7 @@ Y_UNIT_TEST(MigrationPhase1_RejectsInactivePreferredParentBeforeReadingMapping) 
         env.StartSm("source", 0);
         auto error = env.WaitError();
         UNIT_ASSERT(error);
-        UNIT_ASSERT_VALUES_EQUAL(error->Code, ErrorCode::WRITE_ERROR_PARTITION_INACTIVE);
+        UNIT_ASSERT_EQUAL(error->Code, ErrorCode::WRITE_ERROR_PARTITION_INACTIVE);
         UNIT_ASSERT_VALUES_EQUAL(env.Kqp->CreateSessionRequests, 0);
         UNIT_ASSERT(env.Kqp->Queries.empty());
         UNIT_ASSERT(env.Acl->Requests.empty());

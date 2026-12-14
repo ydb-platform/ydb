@@ -88,6 +88,16 @@ To specify the type of container to convert to, you can use:
 
    To filter the `NULL` values without serialization, specify the operation by using `FLATTEN OPTIONAL BY`.
 
+   Since YQL [YQL 2025.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.03.md), this expression also accepts any non-Optional type (in particular, Postgres types are filtered by non-`NULL`, and other data types are mapped as is).
+
+   In YDB, flattening an untyped `NULL` (`NullType`) can produce an untyped `EmptyList`, which is rejected as a query result. Use a typed optional column to return an empty result set:
+
+```yql
+SELECT x
+FROM (SELECT 1 AS x, CAST(NULL AS String?) AS missing)
+FLATTEN OPTIONAL BY missing;
+```
+
 ### Examples
 
 ```yql
@@ -130,21 +140,35 @@ SELECT * FROM (
 
 ## FLATTEN COLUMNS {#flatten-columns}
 
-Converts a table where all columns must be structures to a table with columns corresponding to each element of each structure from the source columns.
 
-The names of the source column structures are not used and not returned in the result. Be sure that the structure element names aren't repeated in the source columns.
+
+Transforms each column of type `Struct` or `Optional<Struct>` into individual columns, one for each field within the struct. The names of the new columns are the names of the fields from the original struct columns. Other columns remain unchanged.
+
+- Only one level of the struct is flattened.
+- When an `Optional<Struct>` column is flattened, its fields become optional unless they already allow `NULL`. An absent struct produces `NULL` for each of its fields.
+- The original struct columns are not included in the result; their names are not used anywhere.
+- All column names in the resulting table (including names from struct fields in the original columns and names of non-struct columns) must be unique; name conflicts result in an error.
 
 ### Example
 
 ```yql
-SELECT x, y, z
+SELECT x, y, z, not_struct
 FROM (
   SELECT
     AsStruct(
         1 AS x,
         "foo" AS y),
     AsStruct(
-        false AS z)
+        false AS z),
+    1 as not_struct,
 ) FLATTEN COLUMNS;
 ```
 
+For an absent optional struct, `x` has type `Int32?` and value `NULL`:
+
+```yql
+SELECT x
+FROM (
+    SELECT Nothing(OptionalType(Struct<x:Int32>)) AS optional_struct
+) FLATTEN COLUMNS;
+```

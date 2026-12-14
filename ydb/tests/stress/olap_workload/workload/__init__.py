@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 import ydb
-import time
 import threading
+
+from ydb.tests.stress.common.common import run_thread_workloads
 
 from ydb.tests.stress.olap_workload.workload.type.tables_create_drop import WorkloadTablesCreateDrop
 from ydb.tests.stress.olap_workload.workload.type.insert_delete import WorkloadInsertDelete
@@ -42,16 +43,4 @@ class WorkloadRunner:
         ]
         if self.enable_create_drop:
             workloads.append(WorkloadTablesCreateDrop(self.client, self.name, stop, self.allow_nullables_in_pk))
-        for w in workloads:
-            w.start()
-        started_at = started_at = time.time()
-        while time.time() - started_at < self.duration:
-            print(f"Elapsed {(int)(time.time() - started_at)} seconds, stat:")
-            for w in workloads:
-                print(f"\t{w.name}: {w.get_stat()}")
-            time.sleep(10)
-        stop.set()
-        print("Waiting for stop...")
-        for w in workloads:
-            w.join()
-        print("Waiting for stop... stopped")
+        run_thread_workloads(workloads, stop, self.duration)

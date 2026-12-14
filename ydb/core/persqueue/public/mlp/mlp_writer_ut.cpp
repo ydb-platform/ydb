@@ -1,5 +1,8 @@
 #include <ydb/core/persqueue/public/mlp/ut/common/common.h>
 
+#include <util/generic/set.h>
+#include <util/string/join.h>
+
 namespace NKikimr::NPQ::NMLP {
 
 Y_UNIT_TEST_SUITE(TMLPWriterTests) {
@@ -320,14 +323,15 @@ Y_UNIT_TEST_SUITE(TMLPWriterTests) {
 
     Y_UNIT_TEST(MessagesWithoutMessageGroupIdUseSeveralPartitions) {
         auto setup = CreateSetup();
-        CreateTopic(setup, "/Root/topic1", "mlp-consumer", 4);
+        constexpr size_t p = 4;
+        CreateTopic(setup, "/Root/topic1", "mlp-consumer", p);
 
         TWriterSettings settings{
             .DatabasePath = "/Root",
             .TopicName = "/Root/topic1",
         };
-        settings.Messages.reserve(32);
-        for (size_t i = 0; i < 32; ++i) {
+        constexpr size_t n = 320;
+        for (size_t i = 0; i < n; ++i) {
             settings.Messages.push_back({
                 .Index = i,
                 .MessageBody = "body",
@@ -337,21 +341,17 @@ Y_UNIT_TEST_SUITE(TMLPWriterTests) {
         auto& runtime = setup->GetRuntime();
         CreateWriterActor(runtime, std::move(settings));
         auto response = GetWriteResponse(runtime);
-        UNIT_ASSERT_VALUES_EQUAL(response->Messages.size(), 32u);
+        UNIT_ASSERT_VALUES_EQUAL(response->Messages.size(), n);
 
-        bool seen[4] = {};
-        ui32 used = 0;
+        TSet<ui32> used;
         for (const auto& msg : response->Messages) {
             UNIT_ASSERT_VALUES_EQUAL(msg.Status, Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT(msg.MessageId.has_value());
             const ui32 partitionId = msg.MessageId->PartitionId;
-            UNIT_ASSERT_LT(partitionId, 4u);
-            if (!seen[partitionId]) {
-                seen[partitionId] = true;
-                ++used;
-            }
+            UNIT_ASSERT_LT(partitionId, p);
+            used.insert(partitionId);
         }
-        UNIT_ASSERT_GT(used, 1u);
+        UNIT_ASSERT_GT_C(used.size(), 1u, LabeledOutput(JoinSeq(",", used)));
     }
 
     Y_UNIT_TEST(ExplicitEmptyMessageGroupIdUsesOnePartition) {

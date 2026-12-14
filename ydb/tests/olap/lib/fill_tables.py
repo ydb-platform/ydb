@@ -189,6 +189,14 @@ def _cli_token_env():
     return {}
 
 
+class _FillInputs(ExitStack):
+    """Keep inputs only for workers whose import status was lost during this fill."""
+
+    def __init__(self):
+        super().__init__()
+        self.pending_workers = set()
+
+
 class TableFiller:
     def __init__(self, cli: str, *, static_nodes=None, key_file='', token_file='', resource_parts=16, attempts=3):
         self.cli = os.path.abspath(cli)
@@ -274,8 +282,10 @@ class TableFiller:
         finally:
             self.__dict__.pop('workers', None)
 
-    def _cleanup_worker(self, host, directory, worker_directory=None):
-        if (worker_directory or directory) in self._workers_with_unknown_import_status:
+    def _cleanup_worker(self, host, directory, worker_directory=None, pending_workers=None):
+        if pending_workers is None:
+            pending_workers = self._workers_with_unknown_import_status
+        if (worker_directory or directory) in pending_workers:
             LOGGER.warning('Preserving worker files on %s at %s because an import may still be using them', host, directory)
             return
         self._cleanup(host, directory)
@@ -411,7 +421,9 @@ class TableFiller:
             size = part.get('size')
             if not isinstance(size, int) or size <= 0 or _needs_untar(part):
                 return worker
-            required += size
+            # Ya may hold both the archive and extracted files during a multifile download.
+            # Budget 2.5 times the reported size, rounding up to whole bytes.
+            required += (5 * size + 1) // 2 if part.get('multifile') else size
 
         probe = ('stat -f -c "%T %a %S" /dev/shm && '
                  "awk '/^MemAvailable:/ {print $2}' /proc/meminfo")
@@ -430,7 +442,7 @@ class TableFiller:
             return worker
         if not re.fullmatch(r'/dev/shm/ydb-fill-tables\.[A-Za-z0-9]{8}', directory):
             raise RuntimeError(f'Unexpected tmpfs directory on {worker.host}: {directory!r}')
-        inputs.callback(self._cleanup_worker, worker.host, directory, worker.directory)
+        inputs.callback(self._cleanup_worker, worker.host, directory, worker.directory, inputs.pending_workers)
         LOGGER.info('Using %s on %s for %d bytes of input', directory, worker.host, required)
         return replace(worker, directory=directory)
 
@@ -504,7 +516,7 @@ class TableFiller:
                 has_data = True
         return has_data
 
-    def _import_part(self, dataset, worker, index, part, count, resource, *, prepared=None):
+    def _import_part(self, dataset, worker, index, part, count, resource, *, prepared=None, inputs=None):
         host = worker.host if worker.remote else 'localhost'
         if prepared is None:
             data_path = self._download_resource(worker, index, resource) if resource else None
@@ -523,6 +535,8 @@ class TableFiller:
                                            dataset.path, part, host, return_code, execution.stdout, execution.stderr)
                 except RemoteProcessStatusError:
                     self._workers_with_unknown_import_status.add(worker.directory)
+                    if inputs is not None:
+                        inputs.pending_workers.add(worker.directory)
                     raise
             else:
                 result = execute_command('localhost', command, raise_on_error=False)
@@ -550,7 +564,7 @@ class TableFiller:
             raise ValueError(f'Dataset path {path!r} must identify a table or folder under {self.database}')
         return absolute
 
-    def _fill(self, dataset, index, resources, *, prepared=None):
+    def _fill(self, dataset, index, resources, *, prepared=None, inputs=None):
         count = len(resources) if resources else 1
         if dataset.uses_generator:
             count = len(self.workers)
@@ -565,7 +579,7 @@ class TableFiller:
                 for part in range(worker_index, count, len(self.workers)):
                     if prepared is not None and dataset.command[1] == 'query' and not prepared[part][2]:
                         continue
-                    options = {'prepared': prepared[part]} if prepared is not None else {}
+                    options = {'prepared': prepared[part], 'inputs': inputs} if prepared is not None else {}
                     self._import_part(dataset, worker, index, part, count, resources[part] if resources else None, **options)
 
             jobs = [executor.submit(import_parts, i, worker) for i, worker in enumerate(self.workers[:count])]
@@ -754,7 +768,7 @@ class TableFiller:
         # A new namespace also allows successive fills using the same deployed CLI.
         run_id = uuid4().hex
         # Validate every replacement before any dataset can be cleared.
-        with ExitStack() as inputs, ThreadPoolExecutor(max_workers=len(datasets)) as executor:
+        with _FillInputs() as inputs, ThreadPoolExecutor(max_workers=len(datasets)) as executor:
             prepared = self._prepare_inputs(datasets, resources, run_id, inputs)
             imported_tables = {index: set().union(*(part[2] for part in parts)) for index, parts in prepared.items()}
             for index, available in imported_tables.items():
@@ -769,7 +783,7 @@ class TableFiller:
                     # CLI init --clear can remove empty parent directories shared by datasets.
                     self.init(dataset)
                 dataset_resources = resources[dataset.workload] if dataset.needs_resources else None
-                options = {'prepared': prepared[index]} if index in prepared else {}
+                options = {'prepared': prepared[index], 'inputs': inputs} if index in prepared else {}
                 jobs.append(executor.submit(self._fill, dataset, f'{run_id}-{index}', dataset_resources, **options))
             for job in jobs:
                 job.result()

@@ -1,14 +1,13 @@
 import shlex
 import shutil
 import subprocess
-from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
 
 from ydb.tests.olap.lib.remote_execution import ExecutionResult
 
-from ydb.tests.olap.lib.fill_tables import TableFiller, _run_idempotent
+from ydb.tests.olap.lib.fill_tables import TableFiller, _FillInputs, _run_idempotent
 from ydb.tests.olap.lib.ydb_cluster import YdbCluster
 
 
@@ -729,17 +728,22 @@ def test_remote_import_rechecks_same_process_after_ssh_failure(monkeypatch, reco
     dataset = fill_tables.Dataset('tpch', 'data')
 
     def import_part():
-        filler._import_part(dataset, worker, 0, 0, 1, None, prepared=(['ydb'], home, set()))
+        with _FillInputs() as inputs:
+            inputs.callback(filler._cleanup_worker, worker.host, '/dev/shm/first', home, inputs.pending_workers)
+            filler._import_part(dataset, worker, 0, 0, 1, None, prepared=(['ydb'], home, set()), inputs=inputs)
 
     if recovers:
         import_part()
         assert len(polls) == 3
-        assert cleanups == [run_dir]
+        assert cleanups == [run_dir, '/dev/shm/first']
     else:
         with pytest.raises(remote_execution.RemoteProcessStatusError, match=f'Remote logs: {run_dir}'):
             import_part()
         assert now[0] == 60
         assert not cleanups
+    with _FillInputs() as inputs:
+        inputs.callback(filler._cleanup_worker, worker.host, '/dev/shm/second', home, inputs.pending_workers)
+    assert '/dev/shm/second' in cleanups
     filler._cleanup_worker('worker', home)
     assert (home in cleanups) == recovers
     assert len(set(polls)) == len(starts) == 1
@@ -943,7 +947,7 @@ def test_preparation_runs_concurrently_and_preserves_part_order(monkeypatch, hos
     monkeypatch.setattr(filler, '_download_resource', download)
     monkeypatch.setattr(filler, '_prepare_part', prepare)
     datasets = [Dataset('external_a1', 'first'), Dataset('external_a1', 'second')]
-    with ExitStack() as inputs:
+    with _FillInputs() as inputs:
         result = filler._prepare_inputs(datasets, {'external_a1': [{'id': part} for part in range(4)]}, 'test', inputs)
     expected = [(part, hosts[part % len(hosts)], str(part)) for part in range(4)]
     assert result == {0: expected, 1: expected}
@@ -1063,13 +1067,17 @@ def test_idempotent_command_retry(monkeypatch, code, attempts):
     assert calls == [120] * attempts
 
 
-@pytest.mark.parametrize('size, free, ram, use_shm', [
-    (1024, 4096, 8192, True),
-    (1024, 4095, 8192, False),
-    (1024, 4096, 7168, False),
-    (None, 4096, 8192, False),
+@pytest.mark.parametrize('size, free, ram, use_shm, multifile', [
+    (1024, 4096, 8192, True, False),
+    (1024, 4096, 8192, False, True),
+    (1024, 10240, 20480, True, True),
+    (1024, 10239, 20480, False, True),
+    (1024, 10240, 19456, False, True),
+    (1024, 4095, 8192, False, False),
+    (1024, 4096, 7168, False, False),
+    (None, 4096, 8192, False, False),
 ])
-def test_download_worker_tmpfs(monkeypatch, size, free, ram, use_shm):
+def test_download_worker_tmpfs(monkeypatch, size, free, ram, use_shm, multifile):
     from ydb.tests.olap.lib import fill_tables
 
     worker = fill_tables.Worker('worker', '', '/tmp/worker', 'ydb', (), True)
@@ -1085,8 +1093,8 @@ def test_download_worker_tmpfs(monkeypatch, size, free, ram, use_shm):
     monkeypatch.setattr(fill_tables, 'execute_command', execute)
     with TableFiller('ydb') as filler:
         monkeypatch.setattr(filler, '_cleanup', lambda host, path: removed.append(path))
-        with ExitStack() as inputs:
-            target = filler._download_worker(worker, [{'size': size}, {'size': size}], inputs)
+        with _FillInputs() as inputs:
+            target = filler._download_worker(worker, [{'size': size, 'multifile': multifile}] * 2, inputs)
             assert target.directory == (directory if use_shm else worker.directory)
             assert filler._download_worker(worker, [{'size': 1, 'file_name': 'data.tar.gz'}], inputs) == worker
             commands = []

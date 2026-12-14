@@ -30,6 +30,8 @@
 #include <library/cpp/string_utils/base64/base64.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/string/subst.h>
+
 using TJMap = NJson::TJsonValue::TMapType;
 using TJVector = NJson::TJsonValue::TArray;
 
@@ -57,6 +59,12 @@ T GetByPath(const NJson::TJsonValue& msg, TStringBuf path) {
     if constexpr (std::is_same<T, TJVector>::value) {
         return ret.GetArraySafe();
     }
+}
+
+// ApacheHttpRequestFactory appendUri(..., escapeDoubleSlash=true): "//" -> "/%2F".
+inline TString EncodeJavaSdkQueueTarget(TString path) {
+    SubstGlobal(path, "//", "/%2F");
+    return path;
 }
 
 class THttpProxyTestMock : public NUnitTest::TBaseFixture {

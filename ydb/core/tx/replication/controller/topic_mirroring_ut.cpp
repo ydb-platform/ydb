@@ -138,10 +138,15 @@ public:
             }
         });
         const auto endpoint = sourceHost + Source.GetEndpoint().substr(Source.GetEndpoint().rfind(':'));
-        Exec(Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/src/topic` AS `/Root/topic`
+        const auto query = Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/src/topic` AS `/Root/topic`
             WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
                 CONSISTENCY_LEVEL = "ROW", %s);)", endpoint.c_str(),
-            switchover ? "BOOTSTRAP = 'SWITCHOVER'" : "INITIAL_SCAN = TRUE"));
+            switchover ? "BOOTSTRAP = 'SWITCHOVER'" : "INITIAL_SCAN = TRUE");
+        if (switchover) {
+            AdminExec(Destination, query);
+        } else {
+            Exec(query);
+        }
         if (!waitForStarted) {
             return;
         }
@@ -194,18 +199,18 @@ public:
         UNIT_ASSERT_VALUES_EQUAL(Destination.CreateTopic("/Root", *topic), NMsgBusProxy::MSTATUS_OK);
     }
 
-    void WaitForReplicationError(TStringBuf expected) {
+    void WaitForReplicationError(TEnv<>& env, const TString& path, TStringBuf expected) {
+        const auto id = env.GetPathId(path);
+        const auto controller = env.GetDescription(path).GetPathDescription().GetReplicationDescription().GetControllerId();
         Wait([&] {
-            const auto response = Destination.GetDescription("/Root/replication");
-            const auto& state = response.GetPathDescription().GetReplicationDescription().GetState();
+            auto request = MakeHolder<TEvController::TEvDescribeReplication>();
+            id.ToProto(request->Record.MutablePathId());
+            const auto result = env.Send<TEvController::TEvDescribeReplicationResult>(controller, std::move(request));
+            const auto& state = result->Get()->Record.GetState();
             if (!state.HasError()) {
                 return false;
             }
-            TStringBuilder issues;
-            for (const auto& issue : state.GetError().GetIssues()) {
-                issues << issue.message() << ' ';
-            }
-            UNIT_ASSERT_STRING_CONTAINS(issues, expected);
+            UNIT_ASSERT_STRING_CONTAINS(state.GetError().ShortDebugString(), expected);
             return true;
         }, "replication error");
     }
@@ -437,20 +442,7 @@ public:
                 CONSISTENCY_LEVEL = "ROW", BOOTSTRAP = "SWITCHOVER");)", path.c_str(), endpoint.c_str()));
 
         if (pausedOwner) {
-            const auto id = Destination.GetPathId("/Root/switchover");
-            const auto controller = Destination.GetDescription("/Root/switchover")
-                .GetPathDescription().GetReplicationDescription().GetControllerId();
-            Wait([&] {
-                auto request = MakeHolder<TEvController::TEvDescribeReplication>();
-                id.ToProto(request->Record.MutablePathId());
-                const auto result = Destination.Send<TEvController::TEvDescribeReplicationResult>(controller, std::move(request));
-                const auto& state = result->Get()->Record.GetState();
-                if (!state.HasError()) {
-                    return false;
-                }
-                UNIT_ASSERT_STRING_CONTAINS(state.GetError().ShortDebugString(), "owned by another mirror");
-                return true;
-            });
+            WaitForReplicationError(Destination, "/Root/switchover", "owned by another mirror");
         } else {
             Wait([&] { return Config(path).GetPartitionConfig().HasMirrorFrom(); });
             const auto config = Config(path);
@@ -832,7 +824,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.WriteDestination({"preexisting"});
 
         test.Start("[::1]", false, true, false);
-        test.WaitForReplicationError("restored root is not empty");
+        test.WaitForReplicationError(test.Destination, "/Root/replication", "restored root is not empty");
         UNIT_ASSERT_VALUES_EQUAL(test.Destination.GetPathId("/Root/topic"), restoredId);
         UNIT_ASSERT(!test.Config().HasReplicationSplitBootstrap());
         UNIT_ASSERT(!test.Config().HasReplicationSourceConsumer());

@@ -1,6 +1,5 @@
 #pragma once
 
-#include "schema_sync.h"
 #include "sys_params.h"
 
 #include <ydb/core/base/defs.h>
@@ -22,6 +21,8 @@ namespace NKikimrReplication {
 }
 
 namespace NKikimr::NReplication::NController {
+
+struct TSchemaSyncState;
 
 class TReplication: public TSimpleRefCount<TReplication> {
 public:

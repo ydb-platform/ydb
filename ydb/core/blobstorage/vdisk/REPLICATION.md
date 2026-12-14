@@ -213,12 +213,11 @@ an explicitly false value makes the peer unhealthy. The destination itself,
 nonresponding peers, and unhealthy peers are treated as failed for this calculation.
 
 The group quorum checker returns the number of additional worst-placed fail-domain
-failures required to violate the active failure model. This number is the token
+failures required to violate the topology failure model. This number is the token
 priority: a smaller value means greater urgency. The calculation accounts for the
 erasure scheme and failure-domain/failure-realm layout, not only the raw number of
-failed VDisks. Mirror-3-dc additionally uses the generation-specific group state,
-realm roles, and active layout, so an excluded realm is not evaluated as though the
-group were still in its normal three-realm policy.
+failed VDisks. In this branch Mirror-3-dc uses its topology-only three-realm policy;
+generation-specific realm roles and active layouts are not part of the calculation.
 
 Priority ordering is strict and has no aging or bounded-wait guarantee. Priority 0
 means that the group is already outside its failure model and it continues to take

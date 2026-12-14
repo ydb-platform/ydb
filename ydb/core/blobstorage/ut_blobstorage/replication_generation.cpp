@@ -878,10 +878,6 @@ Y_UNIT_TEST_SUITE(ReplicationGeneration) {
         CheckReplicationAfterGenerationChange(false, true, EReplTokenPriorityMode::EnableWhileWaitingForQueues);
     }
 
-    Y_UNIT_TEST(TokenPriorityWaitsForCurrentGroupGeneration) {
-        CheckReplicationAfterGenerationChange(true, true, EReplTokenPriorityMode::Enabled, true);
-    }
-
     Y_UNIT_TEST(HigherPriorityReplicationPreemptsSamePDiskHolder) {
         CheckHigherPriorityReplicationPreemptsSamePDiskHolder();
     }

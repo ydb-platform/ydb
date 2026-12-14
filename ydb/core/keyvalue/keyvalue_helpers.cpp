@@ -50,13 +50,9 @@ bool THelpers::ExtractKeyParts(const TString &key, TString &arbitraryPart, TKeyH
     return true;
 }
 
-void THelpers::DbUpdateState(TKeyValueStoredStateData &state, ISimpleDb &db) {
-    TString empty;
-    TString key = THelpers::GenerateKeyFor(EIT_STATE, empty);
+void THelpers::DbUpdateState(TKeyValueStoredStateData& state, ISimpleDb& db) {
     state.UpdateChecksum();
-    TString value = TString::Uninitialized(sizeof(state));
-    memcpy(const_cast<char*>(value.data()), &state, sizeof(state));
-    db.Update(key, value);
+    db.Update(GenerateKeyFor(EIT_STATE, {}), TString(reinterpret_cast<const char*>(&state), sizeof(state)));
 }
 
 void THelpers::DbEraseUserKey(const TString &userKey, ISimpleDb &db) {

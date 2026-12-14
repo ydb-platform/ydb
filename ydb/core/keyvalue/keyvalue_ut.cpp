@@ -2521,6 +2521,58 @@ Y_UNIT_TEST(TestWriteToExtraChannelThenReadMixedChannelsReturnsOkNewApi) {
 }
 
 
+Y_UNIT_TEST(TestDiskQuotaStateSerialization) {
+    using namespace NKeyValue;
+
+    struct TStateDb : ISimpleDb {
+        TString Key;
+        TString Value;
+
+        void Update(const TString& key, const TString& value) override {
+            Key = key;
+            Value = value;
+        }
+
+        void Erase(const TString&) override {
+            UNIT_FAIL("Unexpected erase while persisting state");
+        }
+
+        void AddTrash(const TLogoBlobID&) override {
+            UNIT_FAIL("Unexpected trash while persisting state");
+        }
+    } db;
+
+    // Legacy EIT_STATE: type 5, XOR checksum 0xb6, followed by six native-endian ui64s.
+    const ui64 legacyFields[] = {1, 123, 456, 0, 0, 0};
+    TString legacyValue("\x05\xb6", 2);
+    legacyValue.append(reinterpret_cast<const char*>(legacyFields), sizeof(legacyFields));
+    UNIT_ASSERT_VALUES_EQUAL(legacyValue.size(), 50);
+
+    const TString key = THelpers::GenerateKeyFor(EIT_STATE, {});
+    TKeyValueState oldState;
+    oldState.Load(key, legacyValue);
+    UNIT_ASSERT(!oldState.GetDiskQuotaExceeded());
+    oldState.PersistState(db);
+    UNIT_ASSERT_VALUES_EQUAL(db.Key, key);
+    UNIT_ASSERT_VALUES_EQUAL(db.Value, legacyValue + '\0');
+
+    TKeyValueStoredStateData stored;
+    stored.SetUserGeneration(123);
+    stored.SetCollectGeneration(456);
+    for (bool exceeded : {false, true}) {
+        stored.DiskQuotaExceeded = exceeded;
+        THelpers::DbUpdateState(stored, db);
+        const TString expected = legacyValue + static_cast<char>(exceeded);
+        UNIT_ASSERT_VALUES_EQUAL(db.Value, expected);
+
+        TKeyValueState loaded;
+        loaded.Load(db.Key, db.Value);
+        UNIT_ASSERT_VALUES_EQUAL(loaded.GetDiskQuotaExceeded(), exceeded);
+        loaded.PersistState(db);
+        UNIT_ASSERT_VALUES_EQUAL(db.Value, expected);
+    }
+}
+
 Y_UNIT_TEST(TestIncrementalKeySet) {
     // generate initial key set
     TSet<TString> keys;

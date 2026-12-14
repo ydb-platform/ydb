@@ -3195,6 +3195,11 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     it->second->Partitions[shardIdx] = new TSolomonPartitionInfo(partitionId);
                 }
 
+                if (rowset.HaveValue<Schema::SolomonPartitions::StorageUsage>()) {
+                    auto& usage = it->second->Partitions.at(shardIdx)->StorageUsage;
+                    Y_ABORT_UNLESS(usage.ParseFromString(rowset.GetValue<Schema::SolomonPartitions::StorageUsage>()));
+                    Self->ResolveDomainInfo(pathId)->UpdateKeyValueUsage(usage);
+                }
 
                 if (!rowset.Next())
                     return false;
@@ -4827,7 +4832,16 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             auto shardIdx = si.first;
             auto tabletId = si.second.TabletID;
             auto pathId = si.second.PathId;
-            Self->TabletIdToShardIdx[tabletId] = shardIdx;
+            // An adopted KV tablet can still have a shard in its previous volume. Only
+            // a confirmed adoption changes ownership, and each adoption allocates a new shard.
+            if (si.second.TabletType != ETabletType::KeyValue) {
+                Self->TabletIdToShardIdx[tabletId] = shardIdx;
+            } else if (!Self->AdoptedShards.contains(shardIdx)) {
+                auto& owner = Self->TabletIdToShardIdx[tabletId];
+                if (!owner || owner.GetLocalId() < shardIdx.GetLocalId()) {
+                    owner = shardIdx;
+                }
+            }
 
             Y_ABORT_UNLESS(Self->PathsById.contains(pathId));
             auto path = Self->PathsById.at(pathId); //path should't be dropped?
@@ -6658,6 +6672,11 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
         }
 
         CollectObjectsToClean();
+
+        if (!Self->EnablePeriodicKeyValueStats) {
+            // The initial SchemeBoard publication will include the recomputed quota state.
+            Self->ResetKeyValueUsage(db);
+        }
 
         OnComplete.ApplyOnExecute(Self, txc, ctx);
         DbChanges.Apply(Self, txc, ctx);

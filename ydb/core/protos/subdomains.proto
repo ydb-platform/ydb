@@ -80,6 +80,14 @@ message TProcessingParams {
     optional uint64 IdlePlanResolution = 9;
 }
 
+// The last accepted storage usage snapshot for a KV partition.
+message TKeyValuePartitionUsage {
+    optional uint32 generation = 1;
+    optional uint64 round = 2;
+    optional uint64 total_bytes = 3;
+    map<string, uint64> bytes_by_pool_kind = 4;
+}
+
 message TDiskSpaceUsage {
     message TTables {
         // in bytes
@@ -96,6 +104,10 @@ message TDiskSpaceUsage {
         optional uint64 UsedReserveSize = 4;
     }
 
+    message TKeyValue {
+        optional uint64 TotalSize = 1; // in bytes
+    }
+
     message TStoragePoolUsage {
         // in bytes
         optional string PoolKind = 1;
@@ -107,6 +119,7 @@ message TDiskSpaceUsage {
     optional TTables Tables = 1;
     optional TTopics Topics = 2;
     repeated TStoragePoolUsage StoragePoolsUsage = 3;
+    optional TKeyValue KeyValue = 4;
 }
 
 message TDomainState {

@@ -17,10 +17,6 @@ TIndexRecord::TChainItem::TChainItem(TRope&& inlineData, ui64 offset)
 {
 }
 
-bool TIndexRecord::TChainItem::IsInline() const {
-    return !LogoBlobId.IsValid();
-}
-
 ui64 TIndexRecord::TChainItem::GetSize() const {
     if (LogoBlobId.IsValid()) {
         return LogoBlobId.BlobSize();
@@ -88,13 +84,10 @@ bool TIndexRecord::operator==(const TIndexRecord& right) const {
 TString TIndexRecord::Serialize() const {
     TString value;
     ui64 totalSize = sizeof(TKeyValueData2);
-    for (ui32 i = 0; i < Chain.size(); ++i) {
-        if (Chain[i].IsInline()) {
-            totalSize += sizeof(ui64) + sizeof(ui32) + Chain[i].InlineData.size();
-        } else {
-            totalSize += sizeof(TLogoBlobID);
-        }
+    for (const auto& item : Chain) {
+        totalSize += item.GetSerializedSize();
     }
+
     value.resize(totalSize);
     auto *data = reinterpret_cast<TKeyValueData2 *>(const_cast<char *>(value.data()));
     new(data) TKeyValueData2();

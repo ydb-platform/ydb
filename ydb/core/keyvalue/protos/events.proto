@@ -1,6 +1,9 @@
 syntax = "proto3";
 option cc_enable_arenas = true;
 
+import "ydb/core/protos/table_stats.proto";
+import "ydb/public/api/protos/ydb_issue_message.proto";
+
 package NKikimrKeyValue;
 option java_package = "ru.yandex.kikimr.proto";
 option java_outer_classname = "KeyValueProtos";
@@ -32,6 +35,15 @@ message Statuses {
         RSTATUS_BLOCKED = 8;
         RSTATUS_BAD_REQUEST = 9;
     }
+}
+
+message TEvPeriodicKeyValueStats {
+    uint64 tablet_id = 1;
+    uint32 generation = 2;
+    uint64 round = 3;
+    // Full snapshot including external storage. The empty kind holds unclassified bytes.
+    NKikimrTableStats.TStoragePoolsStats storage_pools = 4;
+    uint64 sub_domain_path_id = 5;
 }
 
 message StorageStatusFlags {
@@ -188,6 +200,7 @@ message ExecuteTransactionResult {
     string msg = 3;
     uint64 cookie = 4;
     uint64 node_id = 5;
+    repeated Ydb.Issue.IssueMessage issues = 6;
 }
 
 message GetStorageChannelStatusRequest {

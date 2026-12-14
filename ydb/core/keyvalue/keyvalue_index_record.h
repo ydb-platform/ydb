@@ -15,8 +15,15 @@ struct TIndexRecord {
 
         TChainItem(const TLogoBlobID &id, ui64 offset);
         TChainItem(TRope&& inlineData, ui64 offset);
-        bool IsInline() const;
+        bool IsInline() const {
+            return !LogoBlobId.IsValid();
+        }
+
         ui64 GetSize() const;
+
+        ui64 GetSerializedSize() const {
+            return IsInline() ? sizeof(ui64) + sizeof(ui32) + InlineData.size() : sizeof(TLogoBlobID);
+        }
 
         // ordering operator for LowerBound
         friend bool operator<(ui64 left, const TChainItem& right);

@@ -580,6 +580,18 @@ Y_UNIT_TEST_SUITE(DatabasePathFromRequestUrl) {
         UNIT_ASSERT(QueueUrlPathFromRequestTarget(doubleEncoded).empty());
     }
 
+    Y_UNIT_TEST(LiteralPercentInFieldIsNotDecoded) {
+        // Four literal bytes. Decoding first would turn them into "c1".
+        constexpr TStringBuf path = "/v1/5//Root/1/q/4/c%31";
+        UNIT_ASSERT_VALUES_EQUAL(ParseDatabasePathFromRequestUrl(path), "/Root");
+        UNIT_ASSERT_VALUES_EQUAL(QueueUrlPathFromRequestTarget(path), path);
+
+        // The SDK transport rewrites only "//" to "/%2F" and leaves "c%31" in place.
+        constexpr TStringBuf wire = "/v1/5/%2FRoot/1/q/4/c%31";
+        UNIT_ASSERT_VALUES_EQUAL(ParseDatabasePathFromRequestUrl(wire), "/Root");
+        UNIT_ASSERT_VALUES_EQUAL(QueueUrlPathFromRequestTarget(wire), path);
+    }
+
     Y_UNIT_TEST(RelativeDatabaseIsNotAQueueTarget) {
         // On a cluster with domain v1 this is a database path. The length-prefixed
         // reader would otherwise return the relative name "prod".

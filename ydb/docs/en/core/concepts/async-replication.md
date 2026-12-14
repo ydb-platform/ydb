@@ -224,7 +224,8 @@ To complete asynchronous replication, use the [ALTER ASYNC REPLICATION](../yql/r
 When you drop an asynchronous replication instance:
 
 * Changefeeds are deleted in the source tables.
-* After the changefeeds are deleted, you can add and delete columns and change column default values in the source tables again.
+* You can add and delete columns and change column default values in a source table again after the last replication changefeed is deleted from it.
+  Changefeeds of other replication instances on the same source table remain, and `DROP ASYNC REPLICATION ... FORCE` does not delete changefeeds; delete such changefeeds with [ALTER TABLE ... DROP CHANGEFEED](../yql/reference/syntax/alter_table/changefeed.md).
 * Optionally, all replicas are deleted.
 * Asynchronous replication instance is deleted.
 

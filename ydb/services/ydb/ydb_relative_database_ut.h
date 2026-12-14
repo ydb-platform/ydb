@@ -18,7 +18,7 @@ struct TRelativeDatabaseFixture {
     TString Endpoint;
 
     explicit TRelativeDatabaseFixture(const TString& database)
-        : Server({}, {}, {}, false, nullptr, [&](auto& settings) {
+        : Server({}, {}, {}, nullptr, [&](auto& settings) {
             settings.FeatureFlags.SetEnableRelativePaths(true);
             settings.StoragePoolTypes.clear();
             settings.AddStoragePool(PoolKind, database + ':' + PoolKind);

@@ -162,9 +162,9 @@ public:
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 
-    // Whether a walk that started after the given time has completed.
+    // Whether a walk has completed after the given time.
     bool WalkedAfter(TInstant since) {
-        const auto& walk = Describe().GetSchemaSync().GetLastWalkTime();
+        const auto walk = Describe().GetSchemaSync().GetLastWalkTime();
         return TInstant::Seconds(walk.seconds()) + TDuration::MicroSeconds(walk.nanos() / 1000) > since;
     }
 

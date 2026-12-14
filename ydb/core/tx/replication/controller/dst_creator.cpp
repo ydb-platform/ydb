@@ -438,7 +438,6 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
     void HandleColumnExpressionUndelivery(TEvents::TEvUndelivered::TPtr& ev) {
         if (ColumnExpressionService && ev->Cookie == RetryGeneration && ev->Get()->SourceType == TValidationRequest::EventType) {
             DiscoverColumnExpressionService = ColumnExpressionService.NodeId() == SelfId().NodeId();
-            ColumnExpressionService = {};
             RetryColumnExpressions(Ydb::StatusIds::UNAVAILABLE, "Cannot deliver column expression validation request");
         }
     }
@@ -448,7 +447,6 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             return;
         }
         const bool local = ColumnExpressionService.NodeId() == SelfId().NodeId();
-        ColumnExpressionService = {};
         const auto& result = ev->Get()->Record;
         if (result.GetStatus() != Ydb::StatusIds::SUCCESS) {
             DiscoverColumnExpressionService = local && result.GetStatus() == Ydb::StatusIds::UNAVAILABLE;
@@ -458,6 +456,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             return RetryColumnExpressions(Ydb::StatusIds::UNAVAILABLE, "No validation result before the deadline");
         }
 
+        ColumnExpressionService = {};
         ++RetryGeneration;
         PrepareCreateTable(std::move(PendingTableScheme), &result.GetResult());
     }

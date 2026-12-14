@@ -823,7 +823,6 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
     void HandleColumnExpressionUndelivery(TEvents::TEvUndelivered::TPtr& ev) {
         if (ColumnExpressionService && ev->Cookie == ColumnExpressionCookie && ev->Get()->SourceType == TValidationRequest::EventType) {
             DiscoverColumnExpressionService = ColumnExpressionService.NodeId() == SelfId().NodeId();
-            ColumnExpressionService = {};
             RetryColumnExpressions(Ydb::StatusIds::UNAVAILABLE, "Cannot deliver column expression validation request");
         }
     }
@@ -839,7 +838,6 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return;
         }
         const bool local = ColumnExpressionService.NodeId() == SelfId().NodeId();
-        ColumnExpressionService = {};
 
         const auto& result = ev->Get()->Record;
         if (result.GetStatus() != Ydb::StatusIds::SUCCESS) {
@@ -849,6 +847,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         if (TActivationContext::Now() >= ColumnExpressionAttemptDeadline || !result.HasResult()) {
             return RetryColumnExpressions(Ydb::StatusIds::UNAVAILABLE, "No validation result before the deadline");
         }
+        ColumnExpressionService = {};
         if (!CheckColumnExpressionDatabase()) {
             return;
         }

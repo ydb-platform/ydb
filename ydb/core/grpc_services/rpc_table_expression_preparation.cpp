@@ -235,15 +235,16 @@ private:
         auto request = MakeHolder<TEvValidateColumnExpressionsRequest>(schema, Deadline,
             TablePath.empty() ? nullptr : &ColumnsToValidate);
         request->Record.SetExpectedComputeDatabase(computeDatabase);
-        Compiler = node == SelfId().NodeId() ? MakeKqpCompileServiceID(node) : MakeKqpColumnExpressionValidationID(node);
-        Send(Compiler, request.Release(), IEventHandle::FlagTrackDelivery, ++Cookie);
+        const auto compiler = node == SelfId().NodeId() ? MakeKqpCompileServiceID(node) : MakeKqpColumnExpressionValidationID(node);
+        ValidationInFlight = true;
+        Send(compiler, request.Release(), IEventHandle::FlagTrackDelivery, ++Cookie);
     }
 
     void Handle(TEvValidateColumnExpressionsResponse::TPtr& ev) {
-        if (!Compiler || ev->Cookie != Cookie) {
+        if (!ValidationInFlight || ev->Cookie != Cookie) {
             return;
         }
-        Compiler = {};
+        ValidationInFlight = false;
         if (TActivationContext::Now() >= Deadline) {
             return HandleTimeout();
         }
@@ -282,8 +283,8 @@ private:
         if (ev->Get()->SourceType == TEvTxProxySchemeCache::TEvNavigateKeySet::EventType) {
             return Finish(StatusIds::UNAVAILABLE, "Cannot request the table schema for validation");
         }
-        if (Compiler && ev->Cookie == Cookie && ev->Get()->SourceType == TEvValidateColumnExpressionsRequest::EventType) {
-            Compiler = {};
+        if (ValidationInFlight && ev->Cookie == Cookie && ev->Get()->SourceType == TEvValidateColumnExpressionsRequest::EventType) {
+            ValidationInFlight = false;
             if (!TriedDiscovery) {
                 return Discover();
             }
@@ -311,8 +312,8 @@ private:
     const TInstant Deadline;
     TString Database;
     TActorId Discoverer;
-    TActorId Compiler;
     ui64 Cookie = 0;
+    bool ValidationInFlight = false;
     bool TriedDiscovery = false;
     NKikimrSchemeOp::TTableDescription AlterSchema;
     THashSet<TString> ColumnsToValidate;

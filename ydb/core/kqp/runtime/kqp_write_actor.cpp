@@ -4046,13 +4046,23 @@ public:
     TKqpTableWriteActor* EnsureWriteActor(const TWriteSettings& settings, TWriteInfo& writeInfo,
             const TTableId& tableId, const TString& tablePath,
             const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> keyColumns) {
+        // A stream write creates index writers from the same sink settings as the user table.
+        const bool collectAffectedRows = settings.TransactionSettings.CollectAffectedRows
+            && tableId.PathId == settings.TableId.PathId && !settings.IsIndexImplTable;
         auto& actors = writeInfo.Actors;
         if (actors.contains(tableId.PathId)) {
             auto* actor = actors.at(tableId.PathId).WriteActor;
             if (!CheckSchemaVersion(actor, tableId, tablePath)) {
                 return nullptr;
             }
+<<<<<<< HEAD
             actor->SetCollectAffectedRows(settings.TransactionSettings.CollectAffectedRows);
+=======
+            actor->SetCollectAffectedRows(collectAffectedRows);
+            actor->SetParentTraceId(BufferWriteActorStateSpan.GetTraceId());
+            actor->SetCurrentQuerySpanId(settings.QuerySpanId);
+            WritersSinceLastFlush.insert(actor);
+>>>>>>> 90b3a4a39ee (Fix CollectAffectedRows (#62936))
             return actor;
         }
 
@@ -4072,7 +4082,7 @@ public:
                 ? settings.TransactionSettings.MvccSnapshot
                 : std::nullopt),
             settings.TransactionSettings.LockMode,
-            settings.TransactionSettings.CollectAffectedRows,
+            collectAffectedRows,
             TxManager,
             SessionActorId,
             Counters,
@@ -4671,6 +4681,7 @@ public:
 
         auto& writeInfo = WriteInfos[settings.TableId.PathId];
 
+<<<<<<< HEAD
         // Ensure write actor for main table
         if (!writeInfo.Actors.contains(settings.TableId.PathId)) {
             AFL_ENSURE(writeInfo.Actors.empty());
@@ -4686,6 +4697,12 @@ public:
             }
             writeInfo.Actors.at(settings.TableId.PathId).WriteActor
                 ->SetCollectAffectedRows(settings.TransactionSettings.CollectAffectedRows);
+=======
+        // The main table writer is always registered before its index writers.
+        YDB_LOG_ENSURE(writeInfo.Actors.empty() || writeInfo.Actors.contains(settings.TableId.PathId));
+        if (!EnsureWriteActor(settings, writeInfo, settings.TableId, settings.TablePath, settings.KeyColumns)) {
+            return std::nullopt;
+>>>>>>> 90b3a4a39ee (Fix CollectAffectedRows (#62936))
         }
 
         // Ensure lock actor for main table (pessimistic_none only)

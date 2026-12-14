@@ -1452,6 +1452,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
             auto& featureFlags = *SetupAppConfig().MutableFeatureFlags();
             featureFlags.SetEnableExactlyOnceTopicsWriting(true);
             featureFlags.SetEnableTopicDeferredPublish(true);
+            featureFlags.SetEnableStreamingQueriesCounters(false);
         }
 
         ExecQuery("GRANT ALL ON `/Root` TO `" BUILTIN_ACL_ROOT "`");
@@ -1496,6 +1497,14 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
         UNIT_ASSERT_VALUES_EQUAL(GetLastCheckpointSeqNo(checkpointId), 1);
         const std::vector<TPublicationSummary>& publications = ValidatePublicationsCount(/* count */ 1, queryName, *sdkClient);
         EnsureTopicEndOffset(outputTopicName, /* endOffset */ 0, LocalTopics);
+
+        // The destination is registered during writer initialization, before the write is acknowledged.
+        const auto sink = GetCounters()->GetSubgroup("subsystem", "DqSinkTracker")->GetSubgroup("sink", "PqSink");
+        const auto inFlyData = sink->GetCounter("InFlyData");
+        const auto sent = sink->GetCounter("EgressDataRate", true);
+        WaitFor(TEST_OPERATION_TIMEOUT, "deferred write acknowledgement", [&] {
+            return sent->Val() > 0 && inFlyData->Val() == 0;
+        });
 
         // Commit publication in front of query
         {
@@ -1585,15 +1594,16 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
 
         // Check that checkpointing works for restarted query
         pqGateway->WaitReadSession(inputTopicName)->AddDataReceivedEvent(0, "message2");
-        writeSession = pqGateway->WaitWriteSession(outputTopicName);
+        const auto newWriteSession = pqGateway->WaitWriteSession(outputTopicName);
+        UNIT_ASSERT(newWriteSession != writeSession);
         CheckNoCheckpointUpdate(checkpointId, CHECKPOINT_INTERVAL / 4);
         publicationController.EnsureOpenedPublications(/* count */ 1, queryName);
-        writeSession->EnsureEmpty();
+        newWriteSession->EnsureEmpty();
 
         unblockNextCheckpoint();
         WaitCheckpointUpdate(checkpointId, std::pair(1, seqNo + 1));
         publicationController.EnsureOpenedPublications(/* count */ 0, queryName);
-        writeSession->ExpectMessage("message2");
+        newWriteSession->ExpectMessage("message2");
 
         {
             const auto& issues = GetStreamingQueryIssues(queryName);
@@ -1671,7 +1681,9 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
     }
 
     Y_UNIT_TEST_F(DeferredPublicationRefreshOnCheckpoint, TStreamingWithSchemaSecretsTestFixture) {
-        SetupAppConfig().MutableFeatureFlags()->SetEnableExactlyOnceTopicsWriting(true);
+        auto& featureFlags = *SetupAppConfig().MutableFeatureFlags();
+        featureFlags.SetEnableExactlyOnceTopicsWriting(true);
+        featureFlags.SetEnableStreamingQueriesCounters(false);
         const auto pqGateway = SetupMockPqGateway(TMockPqGatewaySettings{ .LockWritingByDefault = true });
 
         ExecQuery("GRANT ALL ON `/Root` TO `" BUILTIN_ACL_ROOT "`");
@@ -1720,13 +1732,15 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
         writeSession->WaitAcks(/* count */ 2);
         UNIT_ASSERT_VALUES_EQUAL(GetLastCheckpointSeqNo(checkpointId), seqNo);
 
+        const auto sink = GetCounters()->GetSubgroup("subsystem", "DqSinkTracker")->GetSubgroup("sink", "PqSink");
+        const auto inFlyCheckpoints = sink->GetCounter("InFlyCheckpoints");
+        const auto pendingAcks = sink->GetCounter("InFlyPendingAckCheckpoints");
         unblockCheckpoints();
-        // Wait for new checkpoint start
-        WaitFor(CHECKPOINT_INTERVAL, "checkpoint start", [&]() {
-            return GetLastCheckpointSeqNo(checkpointId) != seqNo;
+        WaitFor(TEST_OPERATION_TIMEOUT, "checkpoint propagation to the blocked sink", [&] {
+            return inFlyCheckpoints->Val() + pendingAcks->Val() == 1;
         });
+        UNIT_ASSERT_VALUES_EQUAL(GetLastCheckpointSeqNo(checkpointId), seqNo + 1);
 
-        Sleep(TDuration::Seconds(1));
         publicationController.EnsureOpenedPublications(/* count */ 1, queryName);
         writeSession->EnsureEmpty();
 
@@ -1739,7 +1753,11 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
         writeSession->UnlockAcks();
         writeSession->Unlock();
         publicationController.WaitCommits(/* count */ 1);
-        publicationController.EnsureOpenedPublications(/* count */ 2, queryName);   // There should be another publication for new messages
+        const auto activePublications = sink->GetCounter("DeferredPublication/InFlyActive");
+        WaitFor(TEST_OPERATION_TIMEOUT, "new publication for messages after the checkpoint", [&] {
+            return activePublications->Val() == 1;
+        });
+        publicationController.EnsureOpenedPublications(/* count */ 2, queryName);
         seqNo = CheckNoCheckpointUpdate(checkpointId, CHECKPOINT_INTERVAL, seqNo);
         writeSession->EnsureEmpty();
 

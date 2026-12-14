@@ -1086,10 +1086,11 @@ namespace NKikimr::NStorage {
         // away
         BridgeFeatureLevelRollback = 5,
         BridgeFeatureLevelHotStandby = 6,
+        BridgeFeatureLevelBackupPile = 7,
     };
 
     // bridge feature level of this version; every node has to support it to change the list of piles, add and remove them
-    constexpr ui32 BridgeFeatureLevel = BridgeFeatureLevelHotStandby;
+    constexpr ui32 BridgeFeatureLevel = BridgeFeatureLevelBackupPile;
 
     inline ui32 GetRequiredBridgeFeatureLevel(const NKikimrBlobStorage::TStorageConfig& config) {
         const auto& registry = config.GetClusterStateDetails().GetPileRegistry();
@@ -1112,6 +1113,9 @@ namespace NKikimr::NStorage {
     // storageConfig is null when there is no dedicated storage config. Empty when neither of them has the section.
     NKikimrConfig::TBridgeConfig GetMergedBridgeConfig(const NJson::TJsonValue& mainConfig,
         const NJson::TJsonValue *storageConfig, bool allowUnknownFields);
+
+    std::optional<TString> ValidateBackupPileConfig(NKikimrBridge::EPileType type,
+        const NKikimrBridge::TBackupPileConfig *backup);
 
     // Assign pile ids to the piles of the bridge config provided with new cluster configuration and store the resulting
     // pile registry in this configuration, along with the states of the piles (new ones are INACTIVE, and only INACTIVE

@@ -41,8 +41,6 @@ public:
 
 private:
     NHdrf::NDynamic::TTreeElement* GetLeaf() const;
-    // nullptr without the query
-    NHdrf::NDynamic::TQuery* GetQuery() const;
 
 private:
     // The query, if there is one, otherwise the pool itself. The query keeps the pointer to its pool even after it's
@@ -51,8 +49,6 @@ private:
     const double ElasticMemoryPercent;
     std::atomic<ui64> Demand = 0;
 };
-
-using TSchedulableMemoryPtr = std::shared_ptr<TSchedulableMemory>;
 
 // Whether the memory of the queries is taken from the scheduler, see TComputeScheduler::IsMemoryEnabled - otherwise
 // it's taken from the resource manager, as before the scheduler had the memory.

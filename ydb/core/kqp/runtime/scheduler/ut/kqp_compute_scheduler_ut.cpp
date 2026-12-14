@@ -4114,14 +4114,15 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
     Y_UNIT_TEST(InitialMemoryDemandSurvivesUpdateBeforeAllocation) {
         /*
             Scenario:
-            - Cross-pool saturation: p0 demands 1000 (usage 200); q2 registers in p1 with initialMemoryDemand=300.
+            - Cross-pool saturation: p0 demands 1000 (usage 200); q2 registers in p1 with initialMemoryDemand=300
+              and receives an RAII TSchedulableMemory guard holding 300 on q2->MemoryDemand until task allocation.
               Even if UpdateFairShare() runs before q2 allocates, q2 receives its fair share (not 0).
-            - Same-pool saturation: q1 demands 600 (usage 100) in pool limit 600; q3 registers in the same pool
-              with initialMemoryDemand=200 and survives an intervening UpdateFairShare().
-            - Handoff to TSchedulableMemory::IncreaseDemand() clears InitialMemoryDemand without double-counting.
-            - Re-registering an existing query (e.g. executer with 0 -> tick -> node_service with initialDemand)
-              populates InitialMemoryDemand and refreshes a zero snapshot so startup succeeds immediately.
-            - RemoveQuery() drops InitialMemoryDemand from GetTotalMemoryDemand().
+            - Handoff (m2.IncreaseDemand + initialMemory.reset()) transfers demand without double-counting or a zero dip,
+              and subsequent IncreaseDemand() calls (e.g. channel steps) never clobber another wave's startup guard.
+            - Same-pool saturation: executer registers q3 with 0 -> tick zeros share -> node_service registers with
+              initialMemoryDemand=200, refreshing the zero snapshot; cancelling that wave destroys its guard and leaves
+              zero leaked demand while the executer registration remains alive.
+            - Overlapping and sequential multi-wave guards accumulate and release demand additively via RAII.
         */
         auto scheduler = MakeScheduler(1'000);
         scheduler->AddOrUpdatePool("db1", "p0", {.MemoryLimit = 1'000});
@@ -4136,8 +4137,9 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         scheduler->UpdateFairShare();
 
         // Cross-pool: register q2 with initial demand 300, tick UpdateFairShare() BEFORE allocating.
-        auto q2 = scheduler->AddOrUpdateQuery("db1", "p1", 2, /* initialMemoryDemand = */ 300);
-        UNIT_ASSERT_VALUES_EQUAL(q2->InitialMemoryDemand.load(), 300);
+        auto [q2, init2] = scheduler->AddOrUpdateQuery("db1", "p1", 2, /* initialMemoryDemand = */ 300);
+        UNIT_ASSERT(init2);
+        UNIT_ASSERT_VALUES_EQUAL(q2->MemoryDemand.load(), 300);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'300);
 
         scheduler->UpdateFairShare();
@@ -4146,9 +4148,9 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         TSchedulableMemory m2(q2);
         UNIT_ASSERT(m2.TryIncreaseUsage(50));
 
-        // IncreaseDemand() takes over cleanly without double-counting.
+        // RAII handoff transfers startup estimate to live TSchedulableMemory demand without double-counting.
         m2.IncreaseDemand(250);
-        UNIT_ASSERT_VALUES_EQUAL(q2->InitialMemoryDemand.load(), 0);
+        init2.reset();
         UNIT_ASSERT_VALUES_EQUAL(q2->MemoryDemand.load(), 250);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'250);
 
@@ -4161,13 +4163,14 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         m1.DecreaseDemand(400);
         scheduler->UpdateFairShare();
 
-        auto q3 = scheduler->AddOrUpdateQuery("db1", "p0", 3, /* initialMemoryDemand = */ 0);
+        auto q3 = scheduler->AddOrUpdateQuery("db1", "p0", 3);
         scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(q3->GetSnapshot()->MemoryFairShare, 0);
 
         // Second registration (node_service) brings initialMemoryDemand=200 and refreshes the zero snapshot.
-        UNIT_ASSERT_EQUAL(scheduler->AddOrUpdateQuery("db1", "p0", 3, /* initialMemoryDemand = */ 200), q3);
-        UNIT_ASSERT_VALUES_EQUAL(q3->InitialMemoryDemand.load(), 200);
+        auto [q3Wave, init3] = scheduler->AddOrUpdateQuery("db1", "p0", 3, /* initialMemoryDemand = */ 200);
+        UNIT_ASSERT_EQUAL(q3Wave, q3);
+        UNIT_ASSERT_VALUES_EQUAL(q3->MemoryDemand.load(), 200);
         UNIT_ASSERT_VALUES_EQUAL(q3->GetSnapshot()->MemoryFairShare, 600);
 
         // Even if another tick fires before AllocateTasks(), q3 keeps its fair share (200) inside p0.
@@ -4177,23 +4180,61 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT(m3.TryIncreaseUsage(50));
         m3.DecreaseUsage(50);
 
-        // Removing a query with pending InitialMemoryDemand clears it.
-        auto q4 = scheduler->AddOrUpdateQuery("db1", "p1", 4, /* initialMemoryDemand = */ 400);
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'200);
-        UNIT_ASSERT(scheduler->RemoveQuery(4));
-        UNIT_ASSERT_VALUES_EQUAL(q4->InitialMemoryDemand.load(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 800);
+        // Cancelling this start wave before AllocateTasks while executer still holds AddQueryCount=1
+        // destroys init3 and leaves zero leaked demand on the live query.
+        init3.reset();
+        UNIT_ASSERT(scheduler->RemoveQuery(3));
+        UNIT_ASSERT_VALUES_EQUAL(q3->MemoryDemand.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 600);
 
-        // Failed task start hands off via IncreaseDemand(0) to clear pending InitialMemoryDemand.
-        auto q5 = scheduler->AddOrUpdateQuery("db1", "p1", 5, /* initialMemoryDemand = */ 150);
-        UNIT_ASSERT_VALUES_EQUAL(q5->InitialMemoryDemand.load(), 150);
+        // Removing a query and dropping its startup guard leaves zero demand.
+        {
+            auto [q4, init4] = scheduler->AddOrUpdateQuery("db1", "p1", 4, /* initialMemoryDemand = */ 400);
+            UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'000);
+            UNIT_ASSERT(scheduler->RemoveQuery(4));
+            UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 600);
+            init4.reset();
+            UNIT_ASSERT_VALUES_EQUAL(q4->MemoryDemand.load(), 0);
+        }
+
+        // Overlapping waves (300 + 200), channel IncreaseDemand() on wave 1, failed wave 2, and sequential wave 3.
+        auto [q5, init5a] = scheduler->AddOrUpdateQuery("db1", "p1", 5, /* initialMemoryDemand = */ 300);
+        auto [q5b, init5b] = scheduler->AddOrUpdateQuery("db1", "p1", 5, /* initialMemoryDemand = */ 200);
+        UNIT_ASSERT_EQUAL(q5b, q5);
+        UNIT_ASSERT_VALUES_EQUAL(q5->MemoryDemand.load(), 500);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'100);
+
         TSchedulableMemory m5(q5);
-        m5.IncreaseDemand(0);
-        UNIT_ASSERT_VALUES_EQUAL(q5->InitialMemoryDemand.load(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(q5->MemoryDemand.load(), 0);
-        UNIT_ASSERT(scheduler->RemoveQuery(5));
+        m5.IncreaseDemand(250);
+        init5a.reset();
+        UNIT_ASSERT_VALUES_EQUAL(q5->MemoryDemand.load(), 450);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'050);
 
-        UNIT_ASSERT(scheduler->RemoveQuery(3, /* isForceRemove = */ true));
+        // Channel quota step on wave 1 does not clobber wave 2's pending 200.
+        m5.IncreaseDemand(50);
+        UNIT_ASSERT_VALUES_EQUAL(q5->MemoryDemand.load(), 500);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'100);
+
+        // Wave 2 fails AllocateTasks and drops only its own 200 guard.
+        init5b.reset();
+        UNIT_ASSERT_VALUES_EQUAL(q5->MemoryDemand.load(), 300);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 900);
+
+        // Sequential wave 3 arrives while wave 1 already holds usage and live demand.
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT(m5.TryIncreaseUsage(50));
+        auto [q5c, init5c] = scheduler->AddOrUpdateQuery("db1", "p1", 5, /* initialMemoryDemand = */ 150);
+        UNIT_ASSERT_EQUAL(q5c, q5);
+        UNIT_ASSERT_VALUES_EQUAL(q5->MemoryDemand.load(), 450);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'050);
+        init5c.reset();
+        UNIT_ASSERT_VALUES_EQUAL(q5->MemoryDemand.load(), 300);
+
+        m5.DecreaseUsage(50);
+        m5.DecreaseDemand(300);
+        UNIT_ASSERT(scheduler->RemoveQuery(5, /* isForceRemove = */ true));
+
+        UNIT_ASSERT(scheduler->RemoveQuery(3));
         m1.DecreaseUsage(200);
         m1.DecreaseDemand(600);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);

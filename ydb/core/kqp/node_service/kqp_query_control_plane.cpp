@@ -301,7 +301,6 @@ public:
         }
 
         if (!TryIncreaseUsage(externalMemory, /* isOptional = */ false)) {
-            IncreaseDemand(0);
             Tx->ResourceManager->FreeResources(*Tx, 0, NRm::TKqpResourcesRequest{.ExecutionUnits = executionUnits});
             Tx->Counters->RmNotEnoughMemory->Inc();
             AckFailedAllocation(externalMemory);
@@ -861,6 +860,7 @@ public:
         const ui64 initialChannelMemory = (!QueryQuotaManager && EnableChannelMemoryTracking) ? tasksCount * lightLimit : 0;
 
         NScheduler::NHdrf::NDynamic::TQueryPtr query;
+        NScheduler::TSchedulableMemoryPtr initialMemory;
         if (!databaseId.empty() && (poolId != NResourcePool::DEFAULT_POOL_ID || CaFactory_->AccountDefaultPoolInScheduler.load())) {
             const auto schedulerServiceId = MakeKqpSchedulerServiceId(SelfId().NodeId());
 
@@ -871,7 +871,9 @@ public:
             addQueryEvent->InitialMemoryDemand = externalMemory + elasticMemory + initialChannelMemory;
             Send(schedulerServiceId, addQueryEvent.Release(), 0, txId);
 
-            query = (co_await ActorWaitForEvent<NScheduler::TEvQueryResponse>(txId))->Get()->Query;
+            auto response = co_await ActorWaitForEvent<NScheduler::TEvQueryResponse>(txId);
+            query = std::move(response->Get()->Query);
+            initialMemory = std::move(response->Get()->InitialMemory);
         }
 
         auto& runtimeSettings = msg.GetRuntimeSettings();
@@ -947,6 +949,8 @@ public:
         // the tasks and the channels start with their part of it; a task returns its part when its compute actor
         // terminates, the rest is returned when the query quota manager dies
         auto rmResult = QueryQuotaManager->AllocateTasks(tasksCount, externalMemory, elasticMemory);
+        // AllocateTasks has already published actual demand on success; release the startup reservation either way.
+        initialMemory.reset();
 
         if (!rmResult) {
             ReplyError(msg, rmResult.GetStatus(), ev->Cookie, rmResult.GetFailReason());

@@ -575,7 +575,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
         constexpr char s3SinkName[] = "s3Sink";
         CreateS3Source(writeBucket, s3SinkName);
 
-        const auto& [_, operationId] = ExecScriptNative(fmt::format(R"(
+        const auto& [executionId, operationId] = ExecScriptNative(fmt::format(R"(
             PRAGMA ydb.OptValidateStreamingCheckpoints = "FALSE";
             PRAGMA s3.AtomicUploadCommit = "true";
 
@@ -590,7 +590,26 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
             ) LIMIT 1;)", "s3_sink"_a = s3SinkName, "source"_a = pqSourceName, "topic"_a = topicName),
             { .SaveState = true, .RetryMapping = CreateRetryMapping({ Ydb::StatusIds::BAD_REQUEST }) });
 
-        pqGateway->WaitReadSession(topicName)->AddCloseSessionEvent(EStatus::UNAVAILABLE, { NIssue::TIssue("Test pq session failure") });
+        const auto readSession = pqGateway->WaitReadSession(topicName);
+
+        // The session can open before the script records the zero checkpoint needed for retry.
+        auto& runtime = GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+        WaitFor(TEST_OPERATION_TIMEOUT, TStringBuilder() << "zero checkpoint for script " << executionId, [&](TString& error) {
+            runtime.Register(CreateGetScriptExecutionPhysicalGraphActor(edge, TEST_DATABASE, TString{ executionId }));
+            const auto reply = runtime.GrabEdgeEvent<TEvGetScriptPhysicalGraphResponse>(edge, TEST_OPERATION_TIMEOUT);
+            UNIT_ASSERT_C(reply, "Empty graph response for script " << executionId);
+            const auto& result = *reply->Get();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.Status, Ydb::StatusIds::SUCCESS, result.Issues.ToOneLineString());
+            UNIT_ASSERT_C(result.ExecutionEntryExists, "Script execution disappeared: " << executionId);
+            if (result.PhysicalGraph && result.PhysicalGraph->GetZeroCheckpointSaved()) {
+                return true;
+            }
+            error = result.PhysicalGraph ? "Zero checkpoint is not saved" : "Physical graph is not saved";
+            return false;
+        });
+
+        readSession->AddCloseSessionEvent(EStatus::UNAVAILABLE, { NIssue::TIssue("Test pq session failure") });
         WaitScriptExecution(operationId, EExecStatus::Failed, true);
 
         ExecQuery(fmt::format(R"(

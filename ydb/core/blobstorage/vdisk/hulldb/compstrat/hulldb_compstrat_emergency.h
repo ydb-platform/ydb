@@ -189,7 +189,8 @@ namespace NKikimr {
                 std::vector<TInput> Inputs;
 
             public:
-                void Add(const TLevelSegment &sst) {
+                // Returns whether this SST overlaps an earlier input.
+                bool Add(const TLevelSegment &sst) {
                     TInput x{sst.FirstKey(), sst.LastKey(), TUtils::SstLiveData(sst)};
                     for (TInput &y : Inputs) {
                         if (x.LastKey < y.FirstKey || y.LastKey < x.FirstKey) {
@@ -202,6 +203,7 @@ namespace NKikimr {
                         y.OverlappedHugeBytes += x.Live.HugeBytes;
                     }
                     Inputs.push_back(std::move(x));
+                    return Inputs.back().Overlaps;
                 }
 
                 ui64 Bytes() const {
@@ -251,9 +253,13 @@ namespace NKikimr {
                         stripeBlocks += TUtils::SstReleasedStripeBlocks(*sst, Params.AppendBlockSize);
                         keepBytes += TUtils::SstKeepBytes(*sst);
                         if (srcLevel == 0) {
-                            // Level 0 SSTs may overlap; the SSTs of a sorted level do not, so no blob of
-                            // theirs meets parts of itself in another one
-                            inlinedHuge.Add(*sst);
+                            // Only Level 0 can have overlapping SSTs in a run. Dropping each copy
+                            // of DoNotKeep separately may be free while merging the last copies
+                            // requires an index record. At zero budget only combine disjoint SSTs.
+                            const bool overlaps = inlinedHuge.Add(*sst);
+                            if (!Params.FreeChunksBudget && overlaps) {
+                                break;
+                            }
                         }
                         hugeGarbage += TUtils::SstHugeGarbageBytes(*sst);
 

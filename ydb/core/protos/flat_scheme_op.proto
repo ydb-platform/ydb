@@ -2780,6 +2780,8 @@ message TExportMetadata {
     optional string CompressionAlgorithm = 2;
     optional string EncryptionAlgorithm = 3;
     optional bytes IV = 4;
+    // Absent on operations accepted before the layout decision was persisted.
+    optional bool WriteSchemaMapping = 5;
 }
 
 message TSysViewDescription {

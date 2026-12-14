@@ -8,6 +8,7 @@
 #include <ydb/core/sys_view/common/path.h>
 
 #include <ydb/library/actors/core/log.h>
+#include <ydb/library/naming_conventions/scheme_object_names.h>
 
 #include <util/string/join.h>
 
@@ -980,7 +981,7 @@ const TPath::TChecker& TPath::TChecker::IsBackupCollection(EStatus status) const
         << " (" << BasicPathInfo(Path.Base()) << ")");
 }
 
-const TPath::TChecker& TPath::TChecker::IsSupportedInExports(EStatus status) const {
+const TPath::TChecker& TPath::TChecker::IsSupportedInExports(bool allowDirectories, EStatus status) const {
     if (Failed) {
         return *this;
     }
@@ -989,7 +990,7 @@ const TPath::TChecker& TPath::TChecker::IsSupportedInExports(EStatus status) con
     // when we can be certain that the database will never be downgraded to a version
     // which does not support the YQL export process. Otherwise, they will be considered as tables,
     // and we might cause the process to be aborted.
-    if (Path.IsSupportedInExports()) {
+    if (Path.IsSupportedInExports(allowDirectories)) {
         return *this;
     }
 
@@ -1929,10 +1930,13 @@ bool TPath::IsTestShardSet() const {
     return Base()->IsTestShardSet();
 }
 
-bool TPath::IsSupportedInExports() const {
+bool TPath::IsSupportedInExports(bool allowDirectories) const {
     Y_ABORT_UNLESS(IsResolved());
 
     switch (Base()->PathType) {
+        case NKikimrSchemeOp::EPathTypeDir:
+            return allowDirectories && !Base()->IsRoot()
+                && IsCommonSensePath() && !NNaming::IsInternalName(Base()->Name);
         case NKikimrSchemeOp::EPathTypeView:
             return AppData()->FeatureFlags.GetEnableViewExport();
         case NKikimrSchemeOp::EPathTypeColumnTable:

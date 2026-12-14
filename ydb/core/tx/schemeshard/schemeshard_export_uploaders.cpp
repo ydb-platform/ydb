@@ -2,6 +2,7 @@
 
 #include "schemeshard.h"
 #include "schemeshard_xxport__helpers.h"
+#include "user_attributes.h"
 
 #include <ydb/public/api/protos/ydb_coordination.pb.h>
 #include <ydb/public/api/protos/ydb_export.pb.h>
@@ -10,6 +11,7 @@
 
 #include <ydb/core/backup/common/checksum.h>
 #include <ydb/core/backup/common/encryption.h>
+#include <ydb/core/backup/common/export_layout.h>
 #include <ydb/core/backup/common/fields_wrappers.h>
 #include <ydb/core/backup/common/metadata.h>
 #include <ydb/core/base/appdata_fwd.h>
@@ -114,7 +116,7 @@ protected:
                 Fail(TStringBuilder() << GetObjectKey(filePath, true) << ": internal error: no encryption key");
                 return false;
             }
-            filePath += ".enc";
+            filePath = NBackup::ExportFileName(filePath, true);
             try {
                 TBuffer encContent = NBackup::TEncryptedFileSerializer::EncryptFullFile(
                     EncryptionAlgorithm,
@@ -252,7 +254,7 @@ public:
 
 private:
     void Upload() {
-        const TString fileName(ItemIdx == Max<ui32>() ? ExportCompleteFileName : ExportDataCompleteFileName);
+        const TString fileName(ItemIdx == Max<ui32>() ? NBackup::ExportCompleteFileName : NBackup::ExportDataCompleteFileName);
         NJson::TJsonValue content(NJson::JSON_MAP);
         content["version"] = 1;
         content["export_id"] = ToString(ExportId);
@@ -494,9 +496,7 @@ class TSchemeUploader: public TExportFilesUploader<TSchemeUploader<TSettings>, T
         this->Become(&TThis::StateDescribe);
     }
 
-    bool FillExportProperties(const NKikimrScheme::TEvDescribeSchemeResult& describeResult, TString& error) {
-        PathType = GetPathType(describeResult);
-
+    bool FillExportProperties(TString& error) {
         auto properties = PathTypeToXxportProperties(PathType);
         if (!properties) {
             error = TStringBuilder() << "unable to find file properties for " << PathType;
@@ -509,7 +509,18 @@ class TSchemeUploader: public TExportFilesUploader<TSchemeUploader<TSettings>, T
     }
 
     bool BuildSchemeToUpload(const NKikimrScheme::TEvDescribeSchemeResult& describeResult, TString& error) {
-        if (!FillExportProperties(describeResult, error)) {
+        PathType = GetPathType(describeResult);
+        if (PathType == NKikimrSchemeOp::EPathTypeDir) {
+            TMap<TString, TString> attributes;
+            for (const auto& attr : describeResult.GetPathDescription().GetUserAttributes()) {
+                if (TUserAttributes::ParseName(attr.GetKey()) == EAttribute::USER) {
+                    attributes.emplace(attr.GetKey(), attr.GetValue());
+                }
+            }
+            Metadata.SetDirectory({.UserAttributes = std::move(attributes)});
+            return true;
+        }
+        if (!FillExportProperties(error)) {
             return false;
         }
 
@@ -587,12 +598,13 @@ class TSchemeUploader: public TExportFilesUploader<TSchemeUploader<TSettings>, T
     }
 
     void StartUploadFiles() {
-        if (!Scheme) {
-            return Finish(false, TStringBuilder() << this->GetObjectKey(FileName, IV.Defined()) << ": cannot infer scheme");
-        }
-
-        if (!AddFileWithChecksum(FileName, Scheme, SchemeFileType)) {
-            return;
+        if (PathType != NKikimrSchemeOp::EPathTypeDir) {
+            if (!Scheme) {
+                return Finish(false, TStringBuilder() << this->GetObjectKey(FileName, IV.Defined()) << ": cannot infer scheme");
+            }
+            if (!AddFileWithChecksum(FileName, Scheme, SchemeFileType)) {
+                return;
+            }
         }
 
         if (PathType == NKikimrSchemeOp::EPathTypeKesus) {
@@ -644,19 +656,14 @@ class TSchemeUploader: public TExportFilesUploader<TSchemeUploader<TSettings>, T
             KesusSemaphores.clear();
         }
 
-        if (EnablePermissions) {
-            if (!Permissions) {
-                return Finish(false, TStringBuilder() << this->GetObjectKey("permissions.pb", IV.Defined()) << ": cannot infer permissions");
+        for (const auto& file : NBackup::GetExportMetadataFiles(EnablePermissions)) {
+            if (file.Type == NBackup::EBackupFileType::Permissions && !Permissions) {
+                return Finish(false, TStringBuilder() << this->GetObjectKey(file.Name, IV.Defined()) << ": cannot infer permissions");
             }
-
-            if (!AddFileWithChecksum("permissions.pb", Permissions, NBackup::EBackupFileType::Permissions)) {
+            const auto& content = file.Type == NBackup::EBackupFileType::Metadata ? Metadata.Serialize() : Permissions;
+            if (!AddFileWithChecksum(file.Name, content, file.Type)) {
                 return;
             }
-        }
-
-        // Publish the resource list only after all its files and checksums have been uploaded.
-        if (!AddFileWithChecksum("metadata.json", Metadata.Serialize(), NBackup::EBackupFileType::Metadata)) {
-            return;
         }
 
         this->UploadFiles();

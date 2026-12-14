@@ -1387,6 +1387,46 @@ namespace NKikimr {
             }
         }
 
+        // After the huge threshold rises, a rewrite puts the same part inline. It takes half a chunk, so
+        // charging its huge copy too would make the only cross-level merge appear to save nothing.
+        Y_UNIT_TEST(EmergencyCrossLevelCountsDuplicatePartOnce) {
+            TLevel0Hull f;
+            f.PutLevel(1, {{2, 1, 0, true}}, 20);
+            f.PutLevel(0, {{2, 1, 0, false}}, 10);
+
+            TTask task;
+            AssertAction(f.Select(task, 2, true), NHullComp::ActCompactSsts);
+            AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Emergency);
+            UNIT_ASSERT_VALUES_EQUAL(task.CompactSsts.TargetLevel, 2u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 2u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 1u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.HugeGarbageBytes, 0u);
+        }
+
+        Y_UNIT_TEST(EmergencyLevel0CountsDuplicatePartsOnce) {
+            TLevel0Hull f(TLevel0Hull::Chunk);
+            f.PutL0({{2, 1, 0, true, 2}}, 10);
+            f.PutL0({{2, 1, 0, false, 3}}, 11);
+
+            TTask task;
+            AssertAction(f.Select(task, 1, true), NHullComp::ActCompactSsts);
+            AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Emergency);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 2u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 1u);
+        }
+
+        // The older inline copy of part 0 in Level 0 is outside the merge of levels 1 and 2. That merge
+        // must still budget for reading part 0 from its huge slot alongside inline part 1.
+        Y_UNIT_TEST(EmergencyCrossLevelCountsPartDuplicatedOutsideMerge) {
+            TLevel0Hull f;
+            f.PutL0({{2, 1, 0, false}}, 30);
+            f.PutLevel(1, {{2, 1, 0, true}}, 20);
+            f.PutLevel(0, {{2, 1, 1, false}}, 10);
+
+            TTask task;
+            AssertAction(f.Select(task, 1, true), NHullComp::ActNothing);
+        }
+
         // Huge parts of tablets 100 and 300 on level 1, an inline record of tablet 200 on level 2: the key ranges
         // overlap, but no blob is in both SSTs. Merging them keeps the huge parts in their slots and writes one chunk
         // instead of two.

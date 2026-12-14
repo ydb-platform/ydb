@@ -4957,7 +4957,7 @@ selector_config: []
                     fixture.Config, ballot, prepared);
             };
             addReply(1, 5, first);
-            UNIT_ASSERT(!select().Error.empty());
+            UNIT_ASSERT_VALUES_EQUAL(select().Error, "No quorum for prepare");
             addReply(2, 6, second);
             const auto result = select();
             UNIT_ASSERT_C(result.Error.empty(), result.Error);
@@ -4965,11 +4965,15 @@ selector_config: []
             UNIT_ASSERT_VALUES_EQUAL(result.Accepted->GetFingerprint(), second.GetFingerprint());
             auto* record = prepared.MutableGroups(0)->MutableRecord();
             record->MutableAcceptedBallot()->SetRound(6);
-            UNIT_ASSERT(!select().Error.empty());
+            UNIT_ASSERT_VALUES_EQUAL(select().Error, "Different configurations accepted in the same ballot");
 
-            record->ClearProposedStorageConfig();
-            record->ClearAcceptedBallot();
-            *record->MutableCommittedStorageConfig() = first;
+            const auto setPublished = [&](int index, const NKikimrBlobStorage::TStorageConfig& config) {
+                auto* published = prepared.MutableGroups(index)->MutableRecord();
+                published->Clear();
+                *published->MutableCommittedStorageConfig() = config;
+                UNIT_ASSERT(NStorage::ApplyConfigBallot(*published, ballot, nullptr));
+            };
+            setPublished(0, first);
             const auto newer = select();
             UNIT_ASSERT_C(newer.Error.empty(), newer.Error);
             UNIT_ASSERT(newer.Checkpoint && !newer.Accepted);
@@ -4977,14 +4981,11 @@ selector_config: []
             auto conflictingBase = fixture.Config;
             conflictingBase.MutableSelfManagementConfig()->SetAutomaticBootstrap(true);
             NStorage::TDistributedConfigKeeper::UpdateFingerprint(&conflictingBase);
-            *record->MutableCommittedStorageConfig() = conflictingBase;
-            UNIT_ASSERT(!select().Error.empty());
-            for (auto& group : *prepared.MutableGroups()) {
-                auto* empty = group.MutableRecord();
-                *empty->MutableCommittedStorageConfig() = fixture.Config;
-                empty->ClearProposedStorageConfig();
-                empty->ClearAcceptedBallot();
-            }
+            setPublished(0, conflictingBase);
+            UNIT_ASSERT_VALUES_EQUAL(select().Error, "Conflicting committed configurations");
+
+            setPublished(0, fixture.Config);
+            setPublished(1, fixture.Config);
             const auto noPriorValue = select();
             UNIT_ASSERT_C(noPriorValue.Error.empty(), noPriorValue.Error);
             UNIT_ASSERT(!noPriorValue.Accepted && noPriorValue.CheckpointPublished);
@@ -5022,7 +5023,7 @@ selector_config: []
             UNIT_ASSERT_VALUES_EQUAL(inherited.Accepted->GetFingerprint(), child.GetFingerprint());
             const auto otherChild = MakeNextConfig(first, 7);
             UNIT_ASSERT(NStorage::ApplyConfigBallot(*published->MutableRecord(), ballot, &otherChild));
-            UNIT_ASSERT(!select().Error.empty());
+            UNIT_ASSERT_VALUES_EQUAL(select().Error, "Different configurations accepted in the same ballot");
         }));
     }
 
@@ -6949,7 +6950,12 @@ selector_config: []
         TActorId edge;
         std::optional<TResult> response;
         ui32 failedDisks = 0;
+        bool traceSent = false;
         runtime.FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == NStorage::TEvNodeConfigScatter::EventType) {
+                const auto& scatter = ev->Get<NStorage::TEvNodeConfigScatter>()->Record;
+                traceSent |= scatter.GetDemandRetroTrace().TraceIdSize() == 1;
+            }
             if (node <= failedDisks && ev->GetTypeRewrite() == TWrite::EventType) {
                 const auto& write = *ev->Get<TWrite>();
                 if (write.Vote) {
@@ -6996,9 +7002,40 @@ selector_config: []
         invoke(std::move(fetch), TResult::OK);
         UNIT_ASSERT_VALUES_EQUAL(response->GetFetchStorageConfig().GetYAML(), fixture.MakeReplacementYaml());
 
-        auto dryRun = fixture.MakeReplaceRequest();
-        dryRun->Record.MutableReplaceStorageConfig()->SetDryRun(true);
-        invoke(std::move(dryRun), TResult::OK);
+        for (ui64 version : {0, 1}) {
+            auto dryRun = fixture.MakeReplaceRequest(version);
+            dryRun->Record.MutableReplaceStorageConfig()->SetDryRun(true);
+            invoke(std::move(dryRun), TResult::OK);
+        }
+        invoke(fixture.MakeReplaceRequest(1), TResult::NO_QUORUM);
+
+        for (bool enableSelfHeal : {false, true}) {
+            auto update = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+            auto* command = update->Record.MutableSelfHealNodesStateUpdate();
+            command->SetEnableSelfHealStateStorage(enableSelfHeal);
+            auto* node = command->AddNodesState();
+            node->SetNodeId(1);
+            const auto health = enableSelfHeal ? NKikimr::BAD : NKikimr::GOOD;
+            node->SetState(health);
+            invoke(std::move(update), enableSelfHeal ? TResult::NO_QUORUM : TResult::OK);
+
+            auto state = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+            state->Record.MutableGetStateStorageConfig()->SetNodesState(true);
+            invoke(std::move(state), TResult::OK);
+            const auto& current = response->GetStateStorageConfig();
+            UNIT_ASSERT_VALUES_EQUAL(current.GetStateStorageConfig().SerializeAsString(), published->GetStateStorageConfig().SerializeAsString());
+            UNIT_ASSERT(std::ranges::any_of(current.GetNodesState(), [health](const auto& node) {
+                return node.GetNodeId() == 1 && node.GetState() == health;
+            }));
+        }
+
+        auto trace = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        NWilson::TTraceId::NewTraceId(1, Max<ui32>(), true).Serialize(trace->Record.MutableDemandRetroTrace()->AddTraceId());
+        edge = runtime.AllocateEdgeActor(1);
+        response.reset();
+        runtime.Send(new IEventHandle(root, edge, trace.release()), 1);
+        UNIT_ASSERT(SimUntil(runtime, [&] { return traceSent || response.has_value(); }));
+        UNIT_ASSERT(traceSent && !response);
     }
 
     Y_UNIT_TEST(RepeatedVotingReplaceConfirmsCommitBeforeCheckpoints) {
@@ -7763,6 +7800,18 @@ selector_config: []
         const auto moved = MoveTestStaticGroup(published, 3);
         UNIT_ASSERT(!HasTestConfigQuorum(published, {2, 3}));
         UNIT_ASSERT(HasTestConfigQuorum(moved, {2, 3}));
+
+        advance = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        advance->Record.MutableAdvanceGeneration();
+        const auto edge = runtime.AllocateEdgeActor(2);
+        runtime.Send(new IEventHandle(fixture.Keepers[1], edge, advance.release()), 2);
+        const auto reply = runtime.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(edge);
+        UNIT_ASSERT_C(reply->Get()->Record.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::NO_QUORUM,
+            reply->Get()->Record.ShortDebugString());
+        for (ui32 node : {2, 3}) {
+            UNIT_ASSERT(fixture.Metadata(node).GetProposedStorageConfig().GetGeneration() <= published.GetGeneration());
+        }
+
         auto update = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
         *update->Record.MutableUpdateConfig()->MutableConfig() = moved;
         InvokeKeeper(runtime, fixture.Keepers[1], std::move(update));

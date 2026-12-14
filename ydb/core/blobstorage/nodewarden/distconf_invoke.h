@@ -41,7 +41,6 @@ namespace NKikimr::NStorage {
         bool Detached = false;
         bool AdvancesConflictingGeneration = false;
         bool RecoveryProposition = false;
-        bool ResumeAfterConfigVote = false;
         bool CommitQuorumConfirmed = false;
         bool BridgeFailover = false;
         std::vector<ui64> RetiringGrants; // the root doesn't extend their pile leases while this operation runs

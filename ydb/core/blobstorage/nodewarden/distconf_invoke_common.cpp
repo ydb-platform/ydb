@@ -88,6 +88,9 @@ namespace NKikimr::NStorage {
 
     bool TInvokeRequestHandlerActor::NeedsConfigPrepare() const {
         const auto *op = std::get_if<TInvokeExternalOperation>(&Query);
+        if (op && (op->Command.HasDemandRetroTrace() || op->Command.HasSelfHealNodesStateUpdate())) {
+            return false;
+        }
         if (op && op->Command.GetQueryConfig().GetRequireFresh()) {
             return true;
         }
@@ -98,13 +101,16 @@ namespace NKikimr::NStorage {
                 || TStorageConfigMeta(*Self->LocalCommittedStorageConfig) != TStorageConfigMeta(*Self->StorageConfig)) {
             return true;
         }
-        if (op->Command.HasFetchStorageConfig() || op->Command.HasQueryConfig()) {
-            return false;
+        switch (op->Command.GetRequestCase()) {
+            case TQuery::kQueryConfig:
+            case TQuery::kFetchStorageConfig:
+            case TQuery::kGetStateStorageConfig:
+                return false;
+            case TQuery::kReplaceStorageConfig:
+                return !op->Command.GetReplaceStorageConfig().GetDryRun();
+            default:
+                return true;
         }
-        const auto& replace = op->Command.GetReplaceStorageConfig();
-        return !replace.GetDryRun() || replace.HasSwitchDedicatedStorageSection()
-            || (replace.HasYAML() && replace.GetYAML() != Self->MainConfigYaml)
-            || (replace.HasStorageYAML() && Self->StorageConfigYaml != replace.GetStorageYAML());
     }
 
     bool TInvokeRequestHandlerActor::AdoptVotingBase(const TProcessCollectConfigsResult& result) {
@@ -215,7 +221,7 @@ namespace NKikimr::NStorage {
     void TInvokeRequestHandlerActor::RecoverAcceptedConfig(const NKikimrBlobStorage::TConfigBallot& ballot,
             const TPrepareConfigResult& prepared) {
         Self->PreparedBallot.emplace(TPreparedBallot{ballot, TStorageConfigMeta(*prepared.Checkpoint)});
-        RecoveryProposition = ResumeAfterConfigVote = true;
+        RecoveryProposition = true;
         NKikimrBlobStorage::TStorageConfig proposed(*prepared.Accepted);
         StartPropositionImpl(&proposed, false, prepared.Checkpoint.get(), false);
     }
@@ -716,7 +722,9 @@ namespace NKikimr::NStorage {
     void TInvokeRequestHandlerActor::StartPropositionImpl(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev,
             const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap) {
         YieldToQueuedFailover();
-        if (!Self->HasConnectedNodeQuorum(*config)) {
+        auto connected = Self->GetConnectedNodes();
+        const bool newVote = !RecoveryProposition && Self->UsesConfigBallot(*Self->StorageConfig);
+        if (!HasNodeQuorum(*config, connected, TBridgePileId(), *Self->Cfg, nullptr, !newVote)) {
             // we won't be able to have quorum for this configuration if we start proposing now
             throw TExNoQuorum() << "No quorum to start propose/commit configuration";
         }
@@ -852,8 +860,8 @@ namespace NKikimr::NStorage {
             const bool voting = Self->StorageConfig && Self->UsesConfigBallot(*Self->StorageConfig);
             const auto status = (voting || BridgeFailover) && msg.NoQuorum ? TResult::NO_QUORUM : TResult::ERROR;
             return Finish(status, TStringBuilder() << "Config proposition failed: " << *msg.ErrorReason);
-        } else if (ResumeAfterConfigVote) {
-            RecoveryProposition = ResumeAfterConfigVote = false;
+        } else if (RecoveryProposition && msg.BallotCommitted) {
+            RecoveryProposition = false;
             CommitQuorumConfirmed = true;
             return ExecuteQuery();
         } else if (RecoveryProposition && !std::holds_alternative<TCollectConfigsAndPropose>(Query)) {

@@ -1191,6 +1191,13 @@ TPartition::EProcessResult TPartition::PreProcessRequest(TWriteMsg& p,
         return EProcessResult::ContinueDrop;
     }
 
+    if (!p.MirrorerActor && IsSplitBootstrapWriteFenced()) {
+        WriteInflightSize -= p.Msg.Data.size();
+        ScheduleReplyError(p.Cookie, false, NPersQueue::NErrorCode::BAD_REQUEST,
+            "Client writes are fenced for topic split bootstrap");
+        return EProcessResult::ContinueDrop;
+    }
+
     if (!CanWrite()) {
         WriteInflightSize -= p.Msg.Data.size();
         ScheduleReplyError(p.Cookie, false, InactivePartitionErrorCode,

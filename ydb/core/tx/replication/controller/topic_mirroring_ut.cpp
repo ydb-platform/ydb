@@ -9,13 +9,16 @@
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/persqueue/common/proxy/actor_persqueue_client_iface.h>
 #include <ydb/core/persqueue/events/global.h>
+#include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/basics/appdata.h>
+#include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/public/api/protos/ydb_topic.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
@@ -43,10 +46,11 @@ class TTopicMirroringFixture {
     static constexpr const char* SourceTopic = "/Root/src/topic";
     static constexpr const char* DestinationTopic = "/Root/topic";
 
-    static TFeatureFlags Flags() {
+    static TFeatureFlags Flags(bool splitBootstrap) {
         TFeatureFlags flags;
         flags.FeatureFlags.SetEnableTopicReplication(true);
         flags.FeatureFlags.SetEnableTopicDiskSubDomainQuota(true);
+        flags.FeatureFlags.SetEnableSplitTopicBootstrap(splitBootstrap);
         return flags;
     }
 
@@ -90,9 +94,9 @@ public:
     // The simulated runtime installs a process-wide clock, so simulated tests use one cluster.
     explicit TTopicMirroringFixture(const TString& sourceHost = "localhost", bool stopBeforeCreateResult = false,
             TMirrorReaderFactory* mirrorReaderFactory = nullptr, const TString& sourceWriteMode = {},
-            EStart start = EStart::Immediate, ui32 partitionCount = 1)
-        : RemoteSource(stopBeforeCreateResult ? std::nullopt : std::optional<TEnv<>>(std::in_place, Flags()))
-        , Destination(Flags(), true, stopBeforeCreateResult ? ERuntimeMode::Simulated : ERuntimeMode::RealThreads)
+            EStart start = EStart::Immediate, ui32 partitionCount = 1, bool splitBootstrap = false)
+        : RemoteSource(stopBeforeCreateResult ? std::nullopt : std::optional<TEnv<>>(std::in_place, Flags(splitBootstrap)))
+        , Destination(Flags(splitBootstrap), true, stopBeforeCreateResult ? ERuntimeMode::Simulated : ERuntimeMode::RealThreads)
         , Source(RemoteSource ? *RemoteSource : Destination)
     {
         Source.RunCall([&] {
@@ -118,7 +122,8 @@ public:
         }
     }
 
-    void Start(const TString& sourceHost, bool stopBeforeCreateResult = false) {
+    void Start(const TString& sourceHost, bool stopBeforeCreateResult = false, bool switchover = false,
+            bool waitForStarted = true) {
         bool createResultBlocked = false;
         auto observer = Destination.GetRuntime().AddObserver([&](IEventHandle::TPtr& ev) {
             if (!stopBeforeCreateResult || ev->GetTypeRewrite() != TEvPrivate::EvCreateDstResult || !ev->HasEvent()) {
@@ -135,7 +140,11 @@ public:
         const auto endpoint = sourceHost + Source.GetEndpoint().substr(Source.GetEndpoint().rfind(':'));
         Exec(Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/src/topic` AS `/Root/topic`
             WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
-                CONSISTENCY_LEVEL = "ROW", INITIAL_SCAN = TRUE);)", endpoint.c_str()));
+                CONSISTENCY_LEVEL = "ROW", %s);)", endpoint.c_str(),
+            switchover ? "BOOTSTRAP = 'SWITCHOVER'" : "INITIAL_SCAN = TRUE"));
+        if (!waitForStarted) {
+            return;
+        }
         if (stopBeforeCreateResult) {
             Wait([&] { return createResultBlocked; });
             return;
@@ -172,6 +181,66 @@ public:
                 Destination.GetRuntime().SimulateSleep(TDuration::MilliSeconds(10));
             }
         }
+    }
+
+    void MakeRestoredRoot() {
+        auto topic = MakeTopicDescription({.Name = "topic"});
+        auto& config = *topic->MutablePQTabletConfig();
+        config.AddConsumers()->SetName(Consumer);
+        auto& strategy = *config.MutablePartitionStrategy();
+        strategy.SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::CAN_SPLIT);
+        strategy.SetMinPartitionCount(1);
+        strategy.SetMaxPartitionCount(8);
+        UNIT_ASSERT_VALUES_EQUAL(Destination.CreateTopic("/Root", *topic), NMsgBusProxy::MSTATUS_OK);
+    }
+
+    void WaitForReplicationError(TStringBuf expected) {
+        Wait([&] {
+            const auto response = Destination.GetDescription("/Root/replication");
+            const auto& state = response.GetPathDescription().GetReplicationDescription().GetState();
+            if (!state.HasError()) {
+                return false;
+            }
+            TStringBuilder issues;
+            for (const auto& issue : state.GetError().GetIssues()) {
+                issues << issue.message() << ' ';
+            }
+            UNIT_ASSERT_STRING_CONTAINS(issues, expected);
+            return true;
+        }, "replication error");
+    }
+
+    void EnableSourceSplits() {
+        NYdb::NTopic::TTopicClient client(Source.GetDriver());
+        const auto status = Source.RunCall([&] {
+            return client.AlterTopic(SourceTopic, NYdb::NTopic::TAlterTopicSettings()
+                .BeginAlterPartitioningSettings()
+                    .MaxActivePartitions(8)
+                    .BeginAlterAutoPartitioningSettings()
+                        .Strategy(NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp)
+                    .EndAlterAutoPartitioningSettings()
+                .EndAlterTopicPartitioningSettings()).GetValueSync();
+        });
+        UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+    }
+
+    NYdb::NTopic::TTopicDescription DescribeTopic(bool source) {
+        auto& env = source ? Source : Destination;
+        NYdb::NTopic::TTopicClient client(env.GetDriver());
+        const auto result = env.RunCall([&] {
+            return client.DescribeTopic(source ? SourceTopic : DestinationTopic).GetValueSync();
+        });
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        return result.GetTopicDescription();
+    }
+
+    void SplitSourcePartition(ui32 id, const TString& boundary, size_t expectedPartitions) {
+        const auto balancer = Source.GetDescription(SourceTopic)
+            .GetPathDescription().GetPersQueueGroup().GetBalancerTabletID();
+        auto event = MakeHolder<TEvPQ::TEvPartitionScaleStatusChanged>(id, NKikimrPQ::EScaleStatus::NEED_SPLIT);
+        event->Record.SetSplitBoundary(boundary);
+        Source.GetRuntime().SendToPipe(balancer, Source.GetSender(), event.Release());
+        Wait([&] { return DescribeTopic(true).GetPartitions().size() == expectedPartitions; }, "source partition split");
     }
 
     void WaitMirror(bool enabled) {
@@ -654,6 +723,183 @@ private:
 };
 
 Y_UNIT_TEST_SUITE(TopicMirroring) {
+    Y_UNIT_TEST(ChecksHistoricalSplitMetadata) {
+        Ydb::Topic::DescribeTopicResult topic;
+        topic.mutable_partitioning_settings()->mutable_auto_partitioning_settings()->set_strategy(
+            Ydb::Topic::AUTO_PARTITIONING_STRATEGY_SCALE_UP);
+        auto* root = topic.add_partitions();
+        root->add_child_partition_ids(1);
+        root->add_child_partition_ids(2);
+        auto* offsets = root->mutable_partition_stats()->mutable_partition_offsets();
+        offsets->set_start(10);
+        offsets->set_end(20);
+
+        auto* right = topic.add_partitions();
+        right->set_partition_id(1);
+        right->set_active(true);
+        right->add_parent_partition_ids(0);
+        right->mutable_key_range()->set_from_bound("m");
+
+        auto* left = topic.add_partitions();
+        left->set_partition_id(2);
+        left->set_active(true);
+        left->add_parent_partition_ids(0);
+        left->mutable_key_range()->set_to_bound("m");
+
+        const auto build = [&](NKikimrPQ::TTopicSplitBootstrap& plan) {
+            plan.Clear();
+            return BuildTopicSplitBootstrap(NYdb::NTopic::TTopicDescription(Ydb::Topic::DescribeTopicResult(topic)), &plan);
+        };
+        NKikimrPQ::TTopicSplitBootstrap plan;
+        UNIT_ASSERT_VALUES_EQUAL(build(plan), "");
+        UNIT_ASSERT_VALUES_EQUAL(plan.SplitsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(plan.GetSplits(0).GetLeftChildId(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(plan.GetSplits(0).GetRightChildId(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(plan.GetSplits(0).GetBoundary(), "m");
+        UNIT_ASSERT_VALUES_EQUAL(plan.GetSplits(0).GetParentEndOffset(), 20);
+
+        offsets->set_start(20);
+        UNIT_ASSERT_STRING_CONTAINS(build(plan), "retained data");
+        root->clear_partition_stats();
+        UNIT_ASSERT_STRING_CONTAINS(build(plan), "known end offset");
+
+        left->add_parent_partition_ids(1);
+        UNIT_ASSERT_STRING_CONTAINS(build(plan), "parent and child links");
+        topic.mutable_partitions()->RemoveLast();
+        UNIT_ASSERT_STRING_CONTAINS(build(plan), "consecutive child IDs");
+    }
+
+    Y_UNIT_TEST_TWIN(SwitchesOverRestoredTopicWithHistoricalSplits, HasParentData) {
+        TTopicMirroringFixture test("[::1]", false, nullptr, {},
+            TTopicMirroringFixture::EStart::Deferred, 1, true);
+        test.EnableSourceSplits();
+        test.MakeRestoredRoot();
+        const auto restoredId = test.Destination.GetPathId("/Root/topic");
+
+        if (HasParentData) {
+            test.Write({"before-root-split"});
+        }
+        test.SplitSourcePartition(0, "m", 3);
+        test.SplitSourcePartition(1, "d", 5);
+        test.SplitSourcePartition(2, "t", 7);
+        for (ui32 id = 3; id < 7; ++id) {
+            test.Write({TStringBuilder() << "before-bootstrap-" << id}, id);
+        }
+
+        test.Start("[::1]", false, true);
+        UNIT_ASSERT_VALUES_EQUAL(test.Destination.GetPathId("/Root/topic"), restoredId);
+        const auto source = test.DescribeTopic(true).GetPartitions();
+        test.Wait([&] { return test.DescribeTopic(false).GetPartitions().size() == source.size(); }, "historical splits");
+        const auto destination = test.DescribeTopic(false).GetPartitions();
+        for (const auto& partition : source) {
+            const auto part = FindIf(destination, [&](const auto& item) {
+                return item.GetPartitionId() == partition.GetPartitionId();
+            });
+            UNIT_ASSERT(part != destination.end());
+            UNIT_ASSERT_VALUES_EQUAL(part->GetActive(), partition.GetActive());
+            UNIT_ASSERT(part->GetParentPartitionIds() == partition.GetParentPartitionIds());
+            UNIT_ASSERT(part->GetChildPartitionIds() == partition.GetChildPartitionIds());
+            UNIT_ASSERT(part->GetFromBound() == partition.GetFromBound());
+            UNIT_ASSERT(part->GetToBound() == partition.GetToBound());
+        }
+
+        if (HasParentData) {
+            test.WaitForOffsets(1, 0);
+            test.ReadDestinationAsConsumer({"before-root-split"}, 0);
+        }
+        for (ui32 id = 3; id < 7; ++id) {
+            test.WaitForOffsets(1, 0, id);
+            test.ReadDestinationAsConsumer({TStringBuilder() << "before-bootstrap-" << id}, 0, id);
+        }
+
+        test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
+        test.WaitMirror(false);
+        UNIT_ASSERT_VALUES_EQUAL(test.Config().GetReplicationSplitBootstrap().SplitsSize(), 3);
+        test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');");
+        test.WaitMirror(true);
+        UNIT_ASSERT_VALUES_EQUAL(test.Config().GetReplicationSplitBootstrap().SplitsSize(), 3);
+        test.Done();
+        UNIT_ASSERT(!test.Config().HasReplicationSplitBootstrap());
+    }
+
+    Y_UNIT_TEST(RefusesNonemptyRestoredRootAndReleasesFence) {
+        TTopicMirroringFixture test("[::1]", false, nullptr, {},
+            TTopicMirroringFixture::EStart::Deferred, 1, true);
+        test.EnableSourceSplits();
+        test.SplitSourcePartition(0, "m", 3);
+        test.MakeRestoredRoot();
+        const auto restoredId = test.Destination.GetPathId("/Root/topic");
+        test.WriteDestination({"preexisting"});
+
+        test.Start("[::1]", false, true, false);
+        test.WaitForReplicationError("restored root is not empty");
+        UNIT_ASSERT_VALUES_EQUAL(test.Destination.GetPathId("/Root/topic"), restoredId);
+        UNIT_ASSERT(!test.Config().HasReplicationSplitBootstrap());
+        UNIT_ASSERT(!test.Config().HasReplicationSourceConsumer());
+        UNIT_ASSERT(!test.Config().GetPartitionConfig().HasMirrorFrom());
+        test.WriteDestination({"after-refusal"});
+        test.ReadDestinationAsConsumer({"preexisting", "after-refusal"}, 0);
+    }
+
+    Y_UNIT_TEST(ResumesRestoredTopicFenceAfterControllerRestart) {
+        using namespace NYdb::NTopic;
+        TTopicMirroringFixture test("localhost", true, nullptr, {},
+            TTopicMirroringFixture::EStart::Deferred, 1, true);
+        test.EnableSourceSplits();
+        test.SplitSourcePartition(0, "m", 3);
+        test.MakeRestoredRoot();
+
+        auto& env = test.Destination;
+        auto& runtime = env.GetRuntime();
+        const auto tablet = env.GetDescription("/Root/topic").GetPathDescription()
+            .GetPersQueueGroup().GetPartitions(0).GetTabletId();
+        NActors::TBlockEvents<TEvPersQueue::TEvStatusResponse> offsetCheck(runtime, [tablet](const auto& ev) {
+            return ev->Cookie != 0 && ev->Get()->Record.GetTabletId() == tablet;
+        });
+
+        TTopicClient client(env.GetDriver());
+        auto writer = client.CreateWriteSession(TWriteSessionSettings().Path("/Root/topic").ProducerId("late-writer")
+            .Codec(ECodec::RAW).RetryPolicy(IRetryPolicy::GetNoRetryPolicy()));
+        NActors::TBlockEvents<TEvPQ::TEvWrite> queuedWrite(runtime);
+        bool submitted = false;
+        test.Wait([&] {
+            if (!submitted) {
+                auto event = writer->GetEvent();
+                if (event) {
+                    auto* ready = std::get_if<TWriteSessionEvent::TReadyToAcceptEvent>(&*event);
+                    UNIT_ASSERT(ready);
+                    writer->Write(std::move(ready->ContinuationToken), "queued-before-fence");
+                    submitted = true;
+                }
+            }
+            return !queuedWrite.empty();
+        }, "client write queued at the partition");
+
+        test.Start("localhost", false, true, false);
+        runtime.WaitFor("fenced offset check", [&] { return !offsetCheck.empty(); });
+        UNIT_ASSERT(test.Config().GetReplicationSplitBootstrap().GetPendingFence());
+
+        queuedWrite.Stop().Unblock();
+        test.Wait([&] {
+            auto event = writer->GetEvent();
+            if (!event || std::holds_alternative<TWriteSessionEvent::TReadyToAcceptEvent>(*event)) {
+                return false;
+            }
+            auto* closed = std::get_if<TSessionClosedEvent>(&*event);
+            UNIT_ASSERT(closed);
+            UNIT_ASSERT_STRING_CONTAINS(closed->GetIssues().ToString(), "Client writes are fenced for topic split bootstrap");
+            return true;
+        }, "queued client write rejection");
+
+        const auto controller = env.GetDescription("/Root/replication").GetPathDescription()
+            .GetReplicationDescription().GetControllerId();
+        offsetCheck.Stop();
+        RebootTablet(runtime, controller, env.GetSender());
+        test.WaitMirror(true);
+        test.Wait([&] { return test.DescribeTopic(false).GetPartitions().size() == 3; }, "split replay after restart");
+        UNIT_ASSERT(!test.Config().GetReplicationSplitBootstrap().GetPendingFence());
+    }
+
     Y_UNIT_TEST(CreatesAllRootsAfterSourceMinimumDecreased) {
         // Use the fixture's single-cluster simulated mode so the proposal observer is invoked.
         TTopicMirroringFixture test("localhost", true, nullptr, {},

@@ -5,6 +5,7 @@
 
 namespace NKikimrPQ {
 class TMirrorPartitionConfig;
+class TPQTabletConfig;
 }
 
 namespace NPersQueue {
@@ -26,7 +27,8 @@ NActors::IActor* CreateMirrorer(const ui64 tabletId,
                                 const bool localDC,
                                 const ui64 endOffset,
                                 const NKikimrPQ::TMirrorPartitionConfig& config,
-                                const TTabletCountersBase& counters);
+                                const TTabletCountersBase& counters,
+                                const NKikimrPQ::TPQTabletConfig* tabletConfig = nullptr);
 
 } // namespace NPQ
 } // namespace NKikimr

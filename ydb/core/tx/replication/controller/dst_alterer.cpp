@@ -3,17 +3,24 @@
 #include "private_events.h"
 #include "schema_sync.h"
 #include "topic_mirror.h"
+#include "util.h"
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/core/ydb_convert/topic_description.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/control_plane.h>
+
+#include <optional>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -22,8 +29,153 @@ namespace NKikimr::NReplication::NController {
 using namespace NSchemeShard;
 
 class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
+    enum class ESplitBootstrapAction {
+        None,
+        Fence,
+        Release,
+    };
+
+    bool MatchesSplitBootstrapSource(const NKikimrPQ::TTopicSplitBootstrap& plan) const {
+        const auto& mirror = *TopicMirror.Config;
+        return plan.GetSourceEndpoint() == mirror.GetEndpoint()
+            && plan.GetSourcePort() == mirror.GetEndpointPort()
+            && plan.GetSourceDatabase() == mirror.GetDatabase()
+            && plan.GetSourceTopic() == mirror.GetTopic();
+    }
+
+    void ClearSplitBootstrapFence(TString reason = {}) {
+        auto& config = *TopicTx.MutableAlterPersQueueGroup()->MutablePQTabletConfig();
+        config.ClearReplicationSourceConsumer();
+        config.ClearReplicationSplitBootstrap();
+        SplitBootstrapAction = ESplitBootstrapAction::Release;
+        SplitBootstrapError = std::move(reason);
+        AlterDst();
+    }
+
+    void CheckFencedRoot(ui64 tabletId) {
+        SplitBootstrapRootTablet = tabletId;
+        Send(PipeCache, new TEvPipeCache::TEvForward(new TEvPersQueue::TEvStatus(), tabletId, true),
+            0, DescribeCookie);
+        Become(&TThis::StateSplitBootstrap);
+    }
+
+    void DescribeSplitBootstrapSource() {
+        Send(YdbProxy, new TEvYdbProxy::TEvDescribeTopicRequest(TopicMirror.Config->GetTopic(),
+            NYdb::NTopic::TDescribeTopicSettings().IncludeStats(DescribeSplitParentOffsets)), 0, ++DescribeCookie);
+        Become(&TThis::StateSplitBootstrap);
+    }
+
+    STATEFN(StateSplitBootstrap) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvYdbProxy::TEvDescribeTopicResponse, Handle);
+            hFunc(TEvPersQueue::TEvStatusResponse, Handle);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    void Handle(TEvYdbProxy::TEvDescribeTopicResponse::TPtr& ev) {
+        if (ev->Cookie != DescribeCookie || ev->Sender != YdbProxy) {
+            return;
+        }
+
+        const auto& result = ev->Get()->Result;
+        if (!result.IsSuccess()) {
+            if (IsRetryableError(result)) {
+                return Retry();
+            }
+            return Error(NKikimrScheme::StatusPreconditionFailed, result.GetIssues().ToOneLineString());
+        }
+        const auto& source = result.GetTopicDescription();
+        TString mismatch;
+        if (CheckTopicSwitchoverGraph(source, *SwitchoverDestination, mismatch)) {
+            return StartTopicMirror();
+        }
+        if (!CanFenceRestoredRoot || !IsTopicSplitBootstrapEnabled() || !HasTopicSplitHistory(source)) {
+            return Error(NKikimrScheme::StatusPreconditionFailed, mismatch);
+        }
+        if (!DescribeSplitParentOffsets) {
+            DescribeSplitParentOffsets = true;
+            return DescribeSplitBootstrapSource();
+        }
+
+        NKikimrPQ::TTopicSplitBootstrap plan;
+        if (auto error = BuildTopicSplitBootstrap(source, &plan)) {
+            return Error(NKikimrScheme::StatusPreconditionFailed, error);
+        }
+
+        const auto& mirror = *TopicMirror.Config;
+        plan.SetPendingFence(true);
+        plan.SetSourceEndpoint(mirror.GetEndpoint());
+        plan.SetSourcePort(mirror.GetEndpointPort());
+        plan.SetSourceDatabase(mirror.GetDatabase());
+        plan.SetSourceTopic(mirror.GetTopic());
+
+        auto& config = *TopicTx.MutableAlterPersQueueGroup()->MutablePQTabletConfig();
+        config.SetReplicationSourceConsumer(mirror.GetConsumer());
+        config.MutableReplicationSplitBootstrap()->Swap(&plan);
+        SplitBootstrapAction = ESplitBootstrapAction::Fence;
+        AlterDst();
+    }
+
+    void Handle(TEvPersQueue::TEvStatusResponse::TPtr& ev) {
+        const auto& result = ev->Get()->Record;
+        if (ev->Cookie != DescribeCookie || result.GetTabletId() != SplitBootstrapRootTablet) {
+            return;
+        }
+        if (result.PartResultSize() != 1) {
+            return Retry();
+        }
+
+        const auto& root = result.GetPartResult(0);
+        if (root.GetPartition() != 0 || !root.HasEndOffset()
+            || root.GetStatus() != NKikimrPQ::TStatusResponse::STATUS_OK)
+        {
+            return Retry();
+        }
+        if (root.GetEndOffset() != 0) {
+            return ClearSplitBootstrapFence("Topic switchover partition graph mismatch: restored root is not empty");
+        }
+
+        TopicTx.MutableAlterPersQueueGroup()->MutablePQTabletConfig()
+            ->MutableReplicationSplitBootstrap()->ClearPendingFence();
+        StartTopicMirror();
+    }
+
+    void StartTopicMirror() {
+        auto& alter = *TopicTx.MutableAlterPersQueueGroup();
+        auto& config = *alter.MutablePQTabletConfig();
+        config.SetReplicationSourceConsumer(TopicMirror.Config->GetConsumer());
+        config.MutablePartitionConfig()->MutableMirrorFrom()->CopyFrom(*TopicMirror.Config);
+        auto* strategy = config.MutablePartitionStrategy();
+        if (!strategy->HasPartitionStrategyType()) {
+            strategy->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::DISABLED);
+        }
+        strategy->SetMinPartitionCount(TopicRootPartitions);
+        strategy->SetMaxPartitionCount(NPQ::MAX_TOPIC_PARTITIONS);
+        AlterDst();
+    }
+
+    void AfterAlter() {
+        switch (SplitBootstrapAction) {
+        case ESplitBootstrapAction::Fence:
+            return AllocateTxId();
+        case ESplitBootstrapAction::Release:
+            if (SplitBootstrapError) {
+                return Error(NKikimrScheme::StatusPreconditionFailed, SplitBootstrapError);
+            }
+            break;
+        case ESplitBootstrapAction::None:
+            break;
+        }
+        Success();
+    }
+
     void AllocateTxId() {
         TxId = 0;
+        SplitBootstrapAction = ESplitBootstrapAction::None;
+        DescribeSplitParentOffsets = false;
+        SplitBootstrapError.clear();
         WaitingForCompletion = false;
         Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId);
         Become(&TThis::StateAllocateTxId);
@@ -93,7 +245,8 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         const bool owned = !consumer.empty() && owner == consumer;
         const bool detached = Switchover && !config.GetPartitionConfig().HasMirrorFrom();
         const bool startMirror = DesiredState == TReplication::EState::Ready;
-        if (startMirror && TopicMirror.Error) {
+        const auto& plan = config.GetReplicationSplitBootstrap();
+        if (startMirror && TopicMirror.Error && !(owned && plan.GetPendingFence())) {
             return Error(NKikimrScheme::StatusInvalidParameter, TopicMirror.Error);
         }
 
@@ -107,7 +260,7 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
                 // same config, but still has its own destination mapping in SchemeShard.
                 const bool soleTarget = desc.HasSoleTopicReplication()
                     && TPathId::FromProto(desc.GetSoleTopicReplication()) == ReplicationPathId;
-                if (!detached || (!owner.empty() && !soleTarget)) {
+                if (!detached || plan.GetPendingFence() || (!owner.empty() && !soleTarget)) {
                     return Error(NKikimrScheme::StatusPreconditionFailed,
                         "Destination topic is owned by another mirror");
                 }
@@ -125,27 +278,60 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         alter.SetPathId(DstPathId.LocalPathId);
         auto& updated = *alter.MutablePQTabletConfig();
         updated.CopyFrom(config);
+        if ((owned && (DesiredState == TReplication::EState::Done || DesiredState == TReplication::EState::Removing))
+            || (!owned && startMirror))
+        {
+            updated.ClearReplicationSplitBootstrap();
+        }
+        // A stop also fences an in-flight claim of a detached topic while preserving any foreign marker.
+        auto& condition = *TopicTx.AddApplyIf();
+        condition.SetPathId(DstPathId.LocalPathId);
+        condition.SetPathVersion(desc.GetSelf().GetPathVersion());
+
+        if (owned && plan.GetPendingFence()) {
+            if (!startMirror) {
+                return ClearSplitBootstrapFence();
+            }
+            if (!IsTopicSplitBootstrapEnabled()) {
+                return ClearSplitBootstrapFence("Split topic bootstrap is disabled");
+            }
+            if (TopicMirror.Error || !MatchesSplitBootstrapSource(plan) || !IsSplitBootstrapRoot(desc.GetPersQueueGroup())) {
+                return ClearSplitBootstrapFence("Source or destination changed while fencing the restored topic");
+            }
+            TopicRootPartitions = 1;
+            return CheckFencedRoot(desc.GetPersQueueGroup().GetPartitions(0).GetTabletId());
+        }
+        if (startMirror && owned && config.HasReplicationSplitBootstrap() && !MatchesSplitBootstrapSource(plan)) {
+            return Error(NKikimrScheme::StatusPreconditionFailed,
+                "Cannot change the source of a topic with a split bootstrap plan");
+        }
         if (startMirror && PartitionCount > desc.GetPersQueueGroup().GetTotalGroupCount()) {
             alter.SetTotalGroupCount(PartitionCount);
         }
+        if (startMirror) {
+            TopicRootPartitions = 0;
+            for (const auto& p : desc.GetPersQueueGroup().GetPartitions()) {
+                TopicRootPartitions += p.ParentPartitionIdsSize() == 0;
+            }
+            if (detached && !owned) {
+                if (!YdbProxy) {
+                    return Error(NKikimrScheme::StatusPreconditionFailed, "Cannot verify the source topic for switchover");
+                }
+                Ydb::Topic::DescribeTopicResult described;
+                auto status = Ydb::StatusIds::SUCCESS;
+                TString error;
+                if (!FillTopicDescription(described, desc.GetPersQueueGroup(), desc.GetSelf(), Nothing(), status, error)) {
+                    return Error(NKikimrScheme::StatusPreconditionFailed, error);
+                }
+                SwitchoverDestination.emplace(std::move(described));
+                CanFenceRestoredRoot = owner.empty() && IsSplitBootstrapRoot(desc.GetPersQueueGroup());
+                return DescribeSplitBootstrapSource();
+            }
+            return StartTopicMirror();
+        }
 
         auto& partition = *updated.MutablePartitionConfig();
-        if (startMirror) {
-            updated.SetReplicationSourceConsumer(consumer);
-            partition.MutableMirrorFrom()->CopyFrom(*TopicMirror.Config);
-            ui32 rootPartitions = 0;
-            for (const auto& p : desc.GetPersQueueGroup().GetPartitions()) {
-                if (p.ParentPartitionIdsSize() == 0) {
-                    ++rootPartitions;
-                }
-            }
-            auto* strategy = updated.MutablePartitionStrategy();
-            if (!strategy->HasPartitionStrategyType()) {
-                strategy->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::DISABLED);
-            }
-            strategy->SetMinPartitionCount(rootPartitions);
-            strategy->SetMaxPartitionCount(NPQ::MAX_TOPIC_PARTITIONS);
-        } else if (owned) {
+        if (owned) {
             partition.ClearMirrorFrom();
             if ((DesiredState == TReplication::EState::Done || DesiredState == TReplication::EState::Removing)
                 && config.HasAfterReplicationConfig()) {
@@ -178,11 +364,6 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
                 updated.ClearReplicationSourceConsumer();
             }
         }
-
-        // A stop also fences an in-flight claim of a detached topic while preserving any foreign marker.
-        auto& condition = *TopicTx.AddApplyIf();
-        condition.SetPathId(DstPathId.LocalPathId);
-        condition.SetPathVersion(desc.GetSelf().GetPathVersion());
 
         AlterDst();
     }
@@ -247,7 +428,7 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             return Retry();
         case NKikimrScheme::StatusSuccess:
             // SchemeShard completed the conditional cleanup without changes.
-            return Success();
+            return AfterAlter();
         case NKikimrScheme::StatusPathDoesNotExist:
             return DestinationMissing();
         case NKikimrScheme::StatusNameConflict:
@@ -296,14 +477,14 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             return;
         }
 
-        Success();
+        AfterAlter();
     }
 
     void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
         YDB_LOG_TRACE("Handle",
             {"ev", ev->Get()->ToString()});
 
-        if (SchemeShardId != ev->Get()->TabletId) {
+        if (SchemeShardId != ev->Get()->TabletId && SplitBootstrapRootTablet != ev->Get()->TabletId) {
             return;
         }
 
@@ -360,6 +541,9 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
     void PassAway() override {
         if (PipeCache) {
             Send(PipeCache, new TEvPipeCache::TEvUnlink(SchemeShardId));
+            if (SplitBootstrapRootTablet) {
+                Send(PipeCache, new TEvPipeCache::TEvUnlink(SplitBootstrapRootTablet));
+            }
         }
         TActorBootstrapped<TDstAlterer>::PassAway();
     }
@@ -379,7 +563,7 @@ public:
             const TReplication::EState desiredState,
             const TPathId& replicationPathId,
             TTopicMirrorSettings&& topicMirror, bool switchover = false,
-            ui32 partitionCount = 0)
+            ui32 partitionCount = 0, const TActorId& ydbProxy = {})
         : Parent(parent)
         , SchemeShardId(schemeShardId)
         , ReplicationId(rid)
@@ -391,6 +575,7 @@ public:
         , TopicMirror(std::move(topicMirror))
         , Switchover(switchover)
         , PartitionCount(partitionCount)
+        , YdbProxy(ydbProxy)
         , LogPrefix(CreateActorLogPrefix("DstAlterer", ReplicationId, TargetId))
     {
     }
@@ -444,6 +629,14 @@ private:
     const TTopicMirrorSettings TopicMirror;
     const bool Switchover;
     const ui32 PartitionCount; // 0: keep the destination's
+    const TActorId YdbProxy;
+    ui32 TopicRootPartitions = 0;
+    ui64 SplitBootstrapRootTablet = 0;
+    bool DescribeSplitParentOffsets = false;
+    bool CanFenceRestoredRoot = false;
+    std::optional<NYdb::NTopic::TTopicDescription> SwitchoverDestination;
+    ESplitBootstrapAction SplitBootstrapAction = ESplitBootstrapAction::None;
+    TString SplitBootstrapError;
     NKikimrSchemeOp::TModifyScheme TopicTx;
     NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
@@ -471,7 +664,8 @@ IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorC
             ? replication->GetSchemaSync().FindByTargetId(targetId) : nullptr;
         return CreateDstTopicAlterer(ctx.SelfID, replication->GetSchemeShardId(),
             replication->GetId(), target->GetId(), target->GetDstPathId(), desiredState, std::move(topicMirror),
-            IsSwitchover(replication->GetConfig()), replication->GetPathId(), object ? object->PartitionCount : 0);
+            IsSwitchover(replication->GetConfig()), replication->GetPathId(), object ? object->PartitionCount : 0,
+            replication->GetYdbProxy());
     }
 
     const auto desiredState = removing ? TReplication::EState::Done : replication->GetDesiredState();
@@ -489,10 +683,11 @@ IActor* CreateDstAlterer(const TActorId& parent, ui64 schemeShardId,
 
 IActor* CreateDstTopicAlterer(const TActorId& parent, ui64 schemeShardId,
         ui64 rid, ui64 tid, const TPathId& dstPathId, TReplication::EState desiredState,
-        TTopicMirrorSettings&& topicMirror, bool switchover, const TPathId& replicationPathId, ui32 partitionCount)
+        TTopicMirrorSettings&& topicMirror, bool switchover, const TPathId& replicationPathId, ui32 partitionCount,
+        const TActorId& ydbProxy)
 {
     return new TDstAlterer(parent, schemeShardId, rid, tid, TReplication::ETargetKind::Topic,
-        dstPathId, desiredState, replicationPathId, std::move(topicMirror), switchover, partitionCount);
+        dstPathId, desiredState, replicationPathId, std::move(topicMirror), switchover, partitionCount, ydbProxy);
 }
 
 }

@@ -131,6 +131,7 @@ private:
     TInstant LastResponseTime = TInstant::Zero();
 
     TPartitionsToSplitMap PartitionsToSplit;
+    NKikimrPQ::TTopicSplitBootstrap SplitBootstrap;
 
     std::optional<NYdb::NTopic::TTopicDescription> MirrorTopicDescription;
     std::optional<std::vector<NMirror::TPartitionWithBounds>> RootPartitionsToCreate;

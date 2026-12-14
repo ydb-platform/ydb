@@ -243,6 +243,11 @@ bool TPartition::IsActive() const {
     return PartitionConfig == nullptr || PartitionConfig->GetStatus() == NKikimrPQ::ETopicPartitionStatus::Active;
 }
 
+bool TPartition::IsSplitBootstrapWriteFenced() const {
+    // The pending plan is persisted before checking the destination's offsets.
+    return Config.HasReplicationSplitBootstrap() && !Config.GetReplicationSourceConsumer().empty();
+}
+
 bool TPartition::CanWrite() const {
     if (PartitionConfig == nullptr) {
         // Old format without AllPartitions configuration field.
@@ -2052,6 +2057,13 @@ TPartition::EProcessResult TPartition::ApplyWriteInfoResponse(TTransaction& tx,
     PQ_ENSURE(tx.WriteInfo);
     PQ_ENSURE(!tx.WriteInfoApplied);
     if (!tx.Predicate.GetOrElse(true)) {
+        return EProcessResult::Continue;
+    }
+
+    if (IsSplitBootstrapWriteFenced()) {
+        tx.Predicate = false;
+        tx.Message = "Client writes are fenced for topic split bootstrap";
+        tx.WriteInfoApplied = true;
         return EProcessResult::Continue;
     }
 
@@ -5375,9 +5387,11 @@ TActorId TPartition::GetActiveMirrorer() const {
 }
 
 void TPartition::CreateMirrorerActor() {
-    Mirrorer = MakeHolder<TMirrorerInfo>(
-        RegisterWithSameMailbox(CreateMirrorer(TabletId, TabletActorId, SelfId(), TopicConverter, Partition.InternalPartitionId, IsLocalDC, GetEndOffset(), Config.GetPartitionConfig().GetMirrorFrom(), TabletCounters))
-    );
+    const auto& mirror = Config.GetPartitionConfig().GetMirrorFrom();
+
+    Mirrorer = MakeHolder<TMirrorerInfo>(RegisterWithSameMailbox(CreateMirrorer(
+        TabletId, TabletActorId, SelfId(), TopicConverter, Partition.InternalPartitionId, IsLocalDC,
+        GetEndOffset(), mirror, TabletCounters, &Config)));
 }
 
 void TPartition::DestroyMirrorer() {

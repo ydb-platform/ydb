@@ -58,6 +58,10 @@ struct TReplicationStrategy : public IStrategy {
             result.SetError(NKikimrScheme::StatusInvalidParameter, "Cannot create replication with explicit state");
             return true;
         }
+        if (desc.GetConfig().GetConsistencySettings().HasGlobal() && !AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning()) {
+            result.SetError(NKikimrScheme::StatusPreconditionFailed, "Asynchronous replication with GLOBAL consistency level is disabled (EnableCdcKeyRangePartitioning)");
+            return true;
+        }
 
         if (desc.GetConfig().HasAvailabilityPeriod()) {
             const auto& period = desc.GetConfig().GetAvailabilityPeriod();

@@ -70,6 +70,7 @@ class Database:
             pdisk_store_path=str(directory),
             static_pdisk_size=16 * 1024**3,
             use_in_memory_pdisks=False,
+            extra_feature_flags=["enable_cdc_key_range_partitioning"],
             extra_grpc_services=["replication"],
         ), cluster_name=name)
         self.disk_paths = [Path(disk["pdisk_path"]) for disk in self.cluster.config.pdisks_info]

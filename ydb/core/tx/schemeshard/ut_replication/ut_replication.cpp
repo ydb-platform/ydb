@@ -416,7 +416,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
     Y_UNIT_TEST(ConsistencyLevel) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
 
         SetupLogging(runtime);
@@ -487,7 +487,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
     Y_UNIT_TEST(CommitInterval) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
 
         SetupLogging(runtime);
@@ -537,6 +537,78 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
             UNIT_ASSERT(config.GetConsistencySettings().HasGlobal());
             UNIT_ASSERT_VALUES_EQUAL(config.GetConsistencySettings().GetGlobal().GetCommitIntervalMilliSeconds(), 15000);
         }
+    }
+
+    Y_UNIT_TEST(ShouldRejectGlobalConsistencyWhenKeyRangePartitioningDisabled) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(false));
+        ui64 txId = 100;
+
+        SetupLogging(runtime);
+
+        // when
+        TestCreateReplication(runtime, ++txId, "/MyRoot", R"(
+            Name: "Replication"
+            Config {
+              Specific {
+                Targets {
+                  SrcPath: "/MyRoot1/Table"
+                  DstPath: "/MyRoot2/Table"
+                }
+              }
+              ConsistencySettings {
+                Global {}
+              }
+            }
+        )", {{NKikimrScheme::StatusPreconditionFailed, "GLOBAL consistency level is disabled (EnableCdcKeyRangePartitioning)"}});
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Replication"), {
+            NLs::PathNotExist,
+        });
+    }
+
+    Y_UNIT_TEST(ShouldAlterGlobalReplicationWhenKeyRangePartitioningDisabled) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true));
+        ui64 txId = 100;
+
+        SetupLogging(runtime);
+
+        TestCreateReplication(runtime, ++txId, "/MyRoot", R"(
+            Name: "Replication"
+            Config {
+              Specific {
+                Targets {
+                  SrcPath: "/MyRoot1/Table"
+                  DstPath: "/MyRoot2/Table"
+                }
+              }
+              ConsistencySettings {
+                Global {}
+              }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(false);
+
+        // when
+        TestAlterReplication(runtime, ++txId, "/MyRoot", R"(
+            Name: "Replication"
+            State { Paused {} }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto desc = DescribePath(runtime, "/MyRoot/Replication");
+        TestDescribeResult(desc, {
+            NLs::PathExist,
+            NLs::ReplicationState(NKikimrReplication::TReplicationState::kPaused),
+        });
+        UNIT_ASSERT(desc.GetPathDescription().GetReplicationDescription().GetConfig().GetConsistencySettings().HasGlobal());
     }
 
     Y_UNIT_TEST(SecureMode) {
@@ -700,7 +772,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
     Y_UNIT_TEST(SchemaSyncModeAtCreate) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true));
         auto& flags = runtime.GetAppData().FeatureFlags;
         flags.SetEnableAsyncReplicationSchemaSync(true);
         flags.SetEnableAsyncReplicationSchemaChanges(true);
@@ -758,7 +830,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
     Y_UNIT_TEST(SchemaSyncFollowTopicsAtCreate) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true));
         auto& flags = runtime.GetAppData().FeatureFlags;
         flags.SetEnableAsyncReplicationSchemaSync(true);
         flags.SetEnableAsyncReplicationSchemaChanges(true);

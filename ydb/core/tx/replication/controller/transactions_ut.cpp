@@ -458,6 +458,7 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
     Y_UNIT_TEST(ShouldNotReplyIntervalBeginWhenKeyRangeHeartbeatsAreDisabled) {
         // given
         TTransactionsEnv env;
+        env.GetRuntime().GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(false);
 
         // when
         const auto result = env.Send<TEvService::TEvTxIdResult>(env.TabletId,

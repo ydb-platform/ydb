@@ -93,7 +93,7 @@ class WorkloadAlterTable(WorkloadBase):
                 # A retried DDL may already have taken effect. Only accept its requested postcondition.
                 adding = self.state == self.State.ADD_COLUMN
                 expected_issue = 'Column: "extra" already exists' if adding else 'Column "extra" does not exist'
-                if expected_issue not in str(error).replace(chr(92) + '"', '"') or extra_column_exists() != adding:
+                if expected_issue not in str(error).replace(r'\"', '"') or extra_column_exists() != adding:
                     raise
             with self.lock:
                 self.state = self.State.next(self.state)

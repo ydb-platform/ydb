@@ -50,6 +50,8 @@ class Workload:
                     AUTH_METHOD="NONE");
             """)
 
+        self.cleanup.callback(self.pool.execute_with_retries, f"DROP EXTERNAL DATA SOURCE `{self.prefix}/source_name`;")
+
     def create_table(self):
         logger.info("Workload::create_table")
         self.pool.execute_with_retries(f"""
@@ -59,6 +61,7 @@ class Workload:
                     PRIMARY KEY (key)
                 );
             """)
+        self.cleanup.callback(self.pool.execute_with_retries, f"DROP TABLE IF EXISTS `{self.prefix}/table_name`;")
         self.pool.execute_with_retries(f"""
                 UPSERT INTO `{self.prefix}/table_name` (key, value) VALUES ('key1', 'value1');
             """)
@@ -71,6 +74,9 @@ class Workload:
                     descr Utf8,
                     PRIMARY KEY (level)
                 );
+            """)
+        self.cleanup.callback(self.pool.execute_with_retries, f"DROP TABLE IF EXISTS `{self.prefix}/join_row_table`;")
+        self.pool.execute_with_retries(f"""
                 CREATE TABLE `{self.lookup_table}` (
                     level Utf8 NOT NULL,
                     descr Utf8,
@@ -79,6 +85,7 @@ class Workload:
                     STORE = {self.lookup_store}
                 );
             """)
+        self.cleanup.callback(self.pool.execute_with_retries, f"DROP TABLE IF EXISTS `{self.lookup_table}`;")
         self.pool.execute_with_retries(f"""
                 UPSERT INTO `{self.prefix}/join_row_table` (level, descr) VALUES ('error', 'row-descr');
             """)
@@ -96,6 +103,8 @@ class Workload:
                         PRIMARY KEY (ts)
                     );
                 """)
+
+            self.cleanup.callback(self.pool.execute_with_retries, f"DROP TABLE IF EXISTS `{self.prefix}/output_table_{suffix}`;")
 
     def create_streaming_query(self, external):
         logger.info("Workload::create_streaming_query")

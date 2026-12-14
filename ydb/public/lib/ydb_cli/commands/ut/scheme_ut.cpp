@@ -30,6 +30,7 @@ public:
     bool DestinationPopulated = false;
     std::atomic_uint SessionAttempts = 0;
     std::atomic_uint OwnerChanges = 0;
+    std::atomic_uint SubdomainReads = 0;
     std::atomic_uint UnexpectedRequests = 0;
 
     int Run(TVector<TString> args, const TString& database = "/Root") {
@@ -73,7 +74,8 @@ private:
             return Reply(response, Ydb::StatusIds::SCHEME_ERROR);
         }
         Ydb::Scheme::DescribePathResult result;
-        result.mutable_self()->set_type(request->path() == "/Root/nested" ? Entry::DATABASE : SourceType);
+        result.mutable_self()->set_type(request->path() == "/Root/nested" || request->path() == "/Root"
+            ? Entry::DATABASE : SourceType);
         response->mutable_operation()->mutable_result()->PackFrom(result);
         return Reply(response);
     }
@@ -91,6 +93,9 @@ private:
                 child->set_name(name);
                 child->set_type(ChildType);
             }
+        } else if (ChildType == Entry::DATABASE && (request->path() == "/Root/src/a" || request->path() == "/Root/src/b")) {
+            ++SubdomainReads;
+            result.mutable_self()->set_type(Entry::DATABASE);
         } else if (request->path() == "/Root/dst") {
             result.mutable_self()->set_type(Entry::DIRECTORY);
             if (DestinationPopulated) {
@@ -133,9 +138,17 @@ Y_UNIT_TEST_SUITE(SchemeOperations) {
         UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"cp", "src", "../dst"}), yexception, "Parent navigation");
         UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"cp", "/", "dst"}, "/"), yexception, "cluster root");
         UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"cp", "/Root2/src", "dst"}), yexception, "connected database");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"cp", "-r", "/Root", "dst"}), yexception, "unsupported entry type");
         UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"rm", "-rf", "../dir"}), yexception, "Parent navigation");
         UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"rm", "-rf", "nested/t"}), yexception, "connected database");
         UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"rm", "-rf", "/"}, "/"), yexception, "cluster root");
+    }
+
+    Y_UNIT_TEST(NonPathDatabaseName) {
+        // An alias does not identify a path prefix. In particular, "src" has no slash.
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"rm", "-rf", "."}, "alias"), yexception, "Cannot remove a database");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"cp", "src", "dst"}, "alias"), yexception, "Use --recursive");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"cp", "/Root/src", "dst"}, "alias"), yexception, "Use --recursive");
     }
 
     Y_UNIT_TEST(RejectNestedDatabases) {
@@ -147,6 +160,7 @@ Y_UNIT_TEST_SUITE(SchemeOperations) {
         TServer directory;
         directory.ChildType = Entry::DATABASE;
         UNIT_ASSERT_EXCEPTION_CONTAINS(directory.Run({"rm", "-rf", "src"}), yexception, "/Root/src/a");
+        UNIT_ASSERT_VALUES_EQUAL(directory.SubdomainReads.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(directory.UnexpectedRequests.load(), 0);
         UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"rm", "-f", "nested"}), yexception, "cannot be removed");
     }
@@ -185,8 +199,12 @@ Y_UNIT_TEST_SUITE(SchemeOperations) {
 
     Y_UNIT_TEST(StopAtFirstChangeOwnerError) {
         TServer server;
+        server.ChildType = Entry::DATABASE;
         UNIT_ASSERT_EXCEPTION_CONTAINS(server.Run({"permissions", "chown", "-R", "src", "user"}), yexception, "UNAUTHORIZED");
+        UNIT_ASSERT_VALUES_EQUAL(server.SubdomainReads.load(), 2);
         UNIT_ASSERT_VALUES_EQUAL(server.OwnerChanges.load(), 2);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(server.Run({"permissions", "chown", "src/a", "user"}), yexception, "UNAUTHORIZED");
+        UNIT_ASSERT_VALUES_EQUAL(server.OwnerChanges.load(), 3);
     }
 }
 

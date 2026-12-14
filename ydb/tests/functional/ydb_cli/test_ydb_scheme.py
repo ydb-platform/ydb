@@ -645,6 +645,9 @@ class TestSchemeOperations:
             assert rejected.exit_code != 0, args
 
         execute_ydb_cli_command(node, ydb_database, ["scheme", "rm", "--force", "dir/orders"])
+        with open(os.devnull) as no_input:
+            execute_ydb_cli_command(node, ydb_database, ["scheme", "rmdir", "-i", "dir"], stdin=no_input)
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "describe", "dir"])
         execute_ydb_cli_command(node, ydb_database, ["scheme", "rmdir", "dir"])
 
         execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "dir"])
@@ -686,17 +689,17 @@ class TestSchemeOperations:
         execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "dir"])
         execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "dir/nested"])
         with ydb_client_session(ydb_database).checkout() as session:
-            session.execute_scheme("CREATE USER other_owner PASSWORD 'password';")
+            session.execute_scheme("CREATE USER newowner;")
             session.execute_scheme("CREATE TABLE `dir/nested/orders` (key Uint64, PRIMARY KEY (key));")
 
         driver = ydb_client(ydb_database)
         driver.wait(timeout=10, fail_fast=True)
-        execute_ydb_cli_command(node, ydb_database, ["scheme", "permissions", "chown", "dir", "other_owner"])
-        assert driver.scheme_client.describe_path(f"{ydb_database}/dir").owner == "other_owner"
-        assert driver.scheme_client.describe_path(f"{ydb_database}/dir/nested").owner != "other_owner"
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "permissions", "chown", "dir", "newowner"])
+        assert driver.scheme_client.describe_path(f"{ydb_database}/dir").owner == "newowner"
+        assert driver.scheme_client.describe_path(f"{ydb_database}/dir/nested").owner != "newowner"
         output = execute_ydb_cli_command(
-            node, ydb_database, ["-v", "scheme", "permissions", "chown", "--recursive", "dir", "other_owner"],
+            node, ydb_database, ["-v", "scheme", "permissions", "chown", "--recursive", "dir", "newowner"],
         )
         paths = [f"{ydb_database}/{path}" for path in ["dir", "dir/nested", "dir/nested/orders"]]
         assert output.splitlines() == paths
-        assert all(driver.scheme_client.describe_path(path).owner == "other_owner" for path in paths)
+        assert all(driver.scheme_client.describe_path(path).owner == "newowner" for path in paths)

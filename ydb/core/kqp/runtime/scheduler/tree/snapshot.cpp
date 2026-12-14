@@ -258,6 +258,13 @@ void TTreeElement::UpdateMemoryTopDown() {
     });
 }
 
+void TTreeElement::PublishMemoryFairShare() {
+    if (const auto origin = Origin.lock()) {
+        // MemoryStartShare equals MemoryFairShare when positive and holds the weighted cold-start share otherwise.
+        origin->MemoryFairShare = MemoryStartShare;
+    }
+}
+
 void TTreeElement::DistributeMemoryFairShare() {
     std::vector<TTreeElement*> children;
     ForEachChild<TTreeElement>([&](TTreeElement* child, size_t) {
@@ -384,12 +391,6 @@ TQuery::TQuery(const NDynamic::TQueryPtr& origin)
 {
 }
 
-void TQuery::PublishMemoryFairShare() {
-    if (const auto origin = Origin.lock()) {
-        origin->MemoryFairShare = MemoryFairShare;
-    }
-}
-
 NDynamic::TQueryPtr TQuery::PublishSnapshot() {
     if (auto origin = std::static_pointer_cast<NDynamic::TQuery>(Origin.lock())) {
         const auto previous = origin->SetSnapshot(shared_from_this());
@@ -482,13 +483,6 @@ bool TPool::ResumeOne(NDynamic::TQuery* preferred) const {
         }
     }
     return false;
-}
-
-void TPool::PublishMemoryFairShare() {
-    if (const auto origin = Origin.lock()) {
-        // MemoryStartShare equals MemoryFairShare when positive and holds the weighted cold-start share otherwise.
-        origin->MemoryFairShare = MemoryStartShare;
-    }
 }
 
 void TPool::AccountSnapshotDuration(TDuration period) {

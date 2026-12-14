@@ -37,7 +37,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         TQueriesToResume UpdateTopDown();
 
     protected:
-        virtual void PublishMemoryFairShare() {}
+        virtual void PublishMemoryFairShare();
         virtual void DistributeMemoryFairShare();
 
     private:
@@ -64,9 +64,6 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         ui64 RawCpuActualDemand = 0;     // measured over the latest period by UpdateBottomUp(), read by the next snapshot
         ui64 PrevRawCpuActualDemand = 0; // copied from the previous snapshot by NDynamic::TQuery::TakeSnapshot()
 
-    protected:
-        void PublishMemoryFairShare() override;
-
     private:
         ui64 CalculateRawCpuActualDemand(TDuration period) const;
     };
@@ -84,9 +81,6 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
 
         bool ResumeOne(NDynamic::TQuery* preferred = nullptr) const;
         void AccountSnapshotDuration(TDuration period) override;
-
-    protected:
-        void PublishMemoryFairShare() override;
     };
 
     // The memory of the default pool is not limited by the pool itself. Always a child of its database.

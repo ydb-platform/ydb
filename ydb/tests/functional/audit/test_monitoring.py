@@ -100,7 +100,7 @@ class TestMonitoringAudit(unittest.TestCase):
         self._start_cluster()
         path = '/login'
         payload = {'user': 'root', 'password': 'invalid-password', 'database': '/Root'}
-        masked_payload = {**payload, 'password': '<obfuscated>'}
+        masked_payload = {**payload, 'password': '***'}
         with self.subTest(path=path):
             response = requests.post(self.base_url + path, json=payload, timeout=30)
             self.assertEqual(response.status_code, 403, response.text)

@@ -74,7 +74,7 @@ TString ExtractAuditBody(const NHttp::THttpRequest& request) {
         NJson::TJsonValue* password;
         // NJson treats a literal NUL as end-of-input.
         if (!body.Contains('\0') && NJson::ReadJsonTree(body, &config, &json) && json.GetValuePointer("password", &password)) {
-            *password = "<obfuscated>";
+            *password = "***";
             NJsonWriter::TBuf writer(NJsonWriter::HEM_UNSAFE, &maskedBody);
             try {
                 writer.WriteJsonValue(&json, false, PREC_AUTO_KEEP_FLOAT);

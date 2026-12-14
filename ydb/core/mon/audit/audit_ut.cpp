@@ -31,7 +31,7 @@ Y_UNIT_TEST_SUITE(TAuditTest) {
         const TStringBuf body = R"({"user":"password","password" : "test-password","database":"/Root/Admin","request_id":1234567890.25})";
         NJson::TJsonValue json;
         UNIT_ASSERT(NJson::ReadJsonTree(LoginAuditBody(body), &json));
-        UNIT_ASSERT_VALUES_EQUAL(json["password"].GetStringSafe(), "<obfuscated>");
+        UNIT_ASSERT_VALUES_EQUAL(json["password"].GetStringSafe(), "***");
         UNIT_ASSERT_VALUES_EQUAL(json["user"].GetStringSafe(), "password");
         UNIT_ASSERT_VALUES_EQUAL(json["database"].GetStringSafe(), "/Root/Admin");
         UNIT_ASSERT_VALUES_EQUAL(json["request_id"].GetDoubleSafe(), 1234567890.25);
@@ -46,7 +46,7 @@ Y_UNIT_TEST_SUITE(TAuditTest) {
         UNIT_ASSERT_VALUES_EQUAL(request.Body, expectedBody);
         NJson::TJsonValue json;
         UNIT_ASSERT(NJson::ReadJsonTree(auditBody, &json));
-        UNIT_ASSERT_VALUES_EQUAL(json["password"].GetStringSafe(), "<obfuscated>");
+        UNIT_ASSERT_VALUES_EQUAL(json["password"].GetStringSafe(), "***");
     }
 
     Y_UNIT_TEST(AuditDisabledWithoutAppData) {

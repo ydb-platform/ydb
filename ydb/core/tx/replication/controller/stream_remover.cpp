@@ -362,14 +362,21 @@ IActor* CreateStreamRemover(TReplication* replication, ui64 targetId, const TAct
         srcPath = CanonizePath(IsStartWithSlash(srcPath) ? srcPath
             : replication->GetConfig().GetSrcConnectionParams().GetDatabase() + "/" + srcPath);
     }
-    return CreateStreamRemover(ctx.SelfID, replication->GetYdbProxy(),
-        replication->GetId(), target->GetId(), target->GetKind(), srcPath, target->GetStreamName(), srcIdentity);
+    return CreateStreamRemover({
+        .Parent = ctx.SelfID,
+        .Proxy = replication->GetYdbProxy(),
+        .ReplicationId = replication->GetId(),
+        .TargetId = target->GetId(),
+        .Kind = target->GetKind(),
+        .SrcPath = srcPath,
+        .StreamName = target->GetStreamName(),
+        .SrcIdentity = srcIdentity,
+    });
 }
 
-IActor* CreateStreamRemover(const TActorId& parent, const TActorId& proxy, ui64 rid, ui64 tid,
-        TReplication::ETargetKind kind, const TString& srcPath, const TString& streamName, const TString& srcIdentity)
-{
-    return new TStreamRemover(parent, proxy, rid, tid, kind, srcPath, streamName, srcIdentity);
+IActor* CreateStreamRemover(TStreamRemoverSettings s) {
+    return new TStreamRemover(s.Parent, s.Proxy, s.ReplicationId, s.TargetId, s.Kind, s.SrcPath, s.StreamName,
+        s.SrcIdentity);
 }
 
 }

@@ -276,15 +276,21 @@ private:
 IActor* CreateDstRemover(TReplication* replication, ui64 targetId, const TActorContext& ctx) {
     const auto* target = replication->FindTarget(targetId);
     Y_ABORT_UNLESS(target);
-    return CreateDstRemover(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
-        replication->GetId(), target->GetId(), target->GetKind(), target->GetDstPathId(), replication->GetPathId());
+    return CreateDstRemover({
+        .Parent = ctx.SelfID,
+        .SchemeShardId = replication->GetSchemeShardId(),
+        .Proxy = replication->GetYdbProxy(),
+        .ReplicationId = replication->GetId(),
+        .TargetId = target->GetId(),
+        .Kind = target->GetKind(),
+        .DstPathId = target->GetDstPathId(),
+        .ReplicationPathId = replication->GetPathId(),
+    });
 }
 
-IActor* CreateDstRemover(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,
-        ui64 rid, ui64 tid, TReplication::ETargetKind kind, const TPathId& dstPathId,
-        const TPathId& replicationPathId)
-{
-    return new TDstRemover(parent, schemeShardId, proxy, rid, tid, kind, dstPathId, replicationPathId);
+IActor* CreateDstRemover(TDstRemoverSettings s) {
+    return new TDstRemover(s.Parent, s.SchemeShardId, s.Proxy, s.ReplicationId, s.TargetId, s.Kind, s.DstPathId,
+        s.ReplicationPathId);
 }
 
 }

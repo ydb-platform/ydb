@@ -1549,42 +1549,53 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
     if (target->GetKind() == TReplication::ETargetKind::Topic) {
         TTopicMirrorSettings topicMirror(replication->GetConfig().GetSrcConnectionParams(),
             target->GetSrcPath(), target->GetStreamConsumerName());
-        return CreateDstTopicCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
-            replication->GetDatabase(), replication->GetPathId(),
-            replication->GetId(), target->GetId(), target->GetSrcPath(), target->GetDstPath(),
-            std::move(topicMirror), IsSwitchover(replication->GetConfig()));
+        return CreateDstTopicCreator({
+            .Parent = ctx.SelfID,
+            .SchemeShardId = replication->GetSchemeShardId(),
+            .Proxy = replication->GetYdbProxy(),
+            .Database = replication->GetDatabase(),
+            .PathId = replication->GetPathId(),
+            .ReplicationId = replication->GetId(),
+            .TargetId = target->GetId(),
+            .SrcPath = target->GetSrcPath(),
+            .DstPath = target->GetDstPath(),
+            .Switchover = IsSwitchover(replication->GetConfig()),
+        }, std::move(topicMirror));
     }
 
-    return CreateDstCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
-        replication->GetDatabase(), replication->GetPathId(),
-        replication->GetId(), target->GetId(), target->GetKind(), target->GetSrcPath(), target->GetDstPath(),
-        EReplicationMode::ReadOnly, ConvertConsistencyLevel(replication->GetConfig().GetConsistencySettings()),
-        replication->GetConfig().GetInitialScan(), replication->GetDesiredState(),
-        IsSwitchover(replication->GetConfig()),
-        target->GetStreamName(), target->GetStreamName() ? target->GetStreamPath() : TString(),
-        IsSchemaSync(replication->GetConfig()), probeOnly);
+    return CreateDstCreator({
+        .Parent = ctx.SelfID,
+        .SchemeShardId = replication->GetSchemeShardId(),
+        .Proxy = replication->GetYdbProxy(),
+        .Database = replication->GetDatabase(),
+        .PathId = replication->GetPathId(),
+        .ReplicationId = replication->GetId(),
+        .TargetId = target->GetId(),
+        .Kind = target->GetKind(),
+        .SrcPath = target->GetSrcPath(),
+        .DstPath = target->GetDstPath(),
+        .Mode = EReplicationMode::ReadOnly,
+        .Consistency = ConvertConsistencyLevel(replication->GetConfig().GetConsistencySettings()),
+        .InitialScan = replication->GetConfig().GetInitialScan(),
+        .DesiredState = replication->GetDesiredState(),
+        .Switchover = IsSwitchover(replication->GetConfig()),
+        .StreamName = target->GetStreamName(),
+        .StreamPath = target->GetStreamName() ? target->GetStreamPath() : TString(),
+        .StrictOwnership = IsSchemaSync(replication->GetConfig()),
+        .ProbeOnly = probeOnly,
+    });
 }
 
-IActor* CreateDstCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,
-        const TString& database, const TPathId& pathId,
-        ui64 rid, ui64 tid, TReplication::ETargetKind kind, const TString& srcPath, const TString& dstPath,
-        EReplicationMode mode, EConsistencyLevel consistency, bool initialScan,
-        TReplication::EState desiredState, bool switchover,
-        const TString& streamName, const TString& streamPath, bool strictOwnership, bool probeOnly)
-{
-    return new TDstCreator(parent, schemeShardId, proxy, pathId, rid, tid, kind, srcPath, dstPath,
-        mode, consistency, database, initialScan, desiredState, switchover, {},
-        streamName, streamPath, strictOwnership, probeOnly);
+IActor* CreateDstCreator(TDstCreatorSettings s) {
+    return new TDstCreator(s.Parent, s.SchemeShardId, s.Proxy, s.PathId, s.ReplicationId, s.TargetId, s.Kind,
+        s.SrcPath, s.DstPath, s.Mode, s.Consistency, s.Database, s.InitialScan, s.DesiredState, s.Switchover, {},
+        s.StreamName, s.StreamPath, s.StrictOwnership, s.ProbeOnly);
 }
 
-IActor* CreateDstTopicCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,
-        const TString& database, const TPathId& pathId,
-        ui64 rid, ui64 tid, const TString& srcPath, const TString& dstPath,
-        TTopicMirrorSettings&& topicMirror, bool switchover)
-{
-    return new TDstCreator(parent, schemeShardId, proxy, pathId, rid, tid, TReplication::ETargetKind::Topic,
-        srcPath, dstPath, EReplicationMode::ReadOnly, EConsistencyLevel::Row, database, !switchover,
-        TReplication::EState::Ready, switchover, std::move(topicMirror), {}, {});
+IActor* CreateDstTopicCreator(TDstTopicCreatorSettings s, TTopicMirrorSettings&& topicMirror) {
+    return new TDstCreator(s.Parent, s.SchemeShardId, s.Proxy, s.PathId, s.ReplicationId, s.TargetId,
+        TReplication::ETargetKind::Topic, s.SrcPath, s.DstPath, EReplicationMode::ReadOnly, EConsistencyLevel::Row,
+        s.Database, !s.Switchover, TReplication::EState::Ready, s.Switchover, std::move(topicMirror), {}, {});
 }
 
 }

@@ -7,12 +7,30 @@ namespace NKikimr::NReplication::NController {
 struct TTopicMirrorSettings;
 
 IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorContext& ctx);
-IActor* CreateDstAlterer(const TActorId& parent, ui64 schemeShardId,
-    ui64 rid, ui64 tid, TReplication::ETargetKind kind, const TPathId& dstPathId, TReplication::EState desiredState,
-    const TPathId& replicationPathId = {});
-IActor* CreateDstTopicAlterer(const TActorId& parent, ui64 schemeShardId,
-    ui64 rid, ui64 tid, const TPathId& dstPathId, TReplication::EState desiredState,
-    TTopicMirrorSettings&& topicMirror, bool switchover = false, const TPathId& replicationPathId = {},
-    ui32 partitionCount = 0);
+struct TDstAltererSettings {
+    TActorId Parent;
+    ui64 SchemeShardId = 0;
+    ui64 ReplicationId = 0;
+    ui64 TargetId = 0;
+    TReplication::ETargetKind Kind = TReplication::ETargetKind::Table;
+    TPathId DstPathId;
+    TReplication::EState DesiredState = TReplication::EState::Ready;
+    TPathId ReplicationPathId;
+};
+
+struct TDstTopicAltererSettings {
+    TActorId Parent;
+    ui64 SchemeShardId = 0;
+    ui64 ReplicationId = 0;
+    ui64 TargetId = 0;
+    TPathId DstPathId;
+    TReplication::EState DesiredState = TReplication::EState::Ready;
+    bool Switchover = false;
+    TPathId ReplicationPathId;
+    ui32 PartitionCount = 0;
+};
+
+IActor* CreateDstAlterer(TDstAltererSettings settings);
+IActor* CreateDstTopicAlterer(TDstTopicAltererSettings settings, TTopicMirrorSettings&& topicMirror);
 
 }

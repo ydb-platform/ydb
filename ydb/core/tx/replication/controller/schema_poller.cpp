@@ -263,9 +263,15 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             }
             case NYdb::NScheme::ESchemeEntryType::Topic:
             case NYdb::NScheme::ESchemeEntryType::PqGroup: {
-                if (!Request.FollowTopics
-                    || (!Request.JoinNewTopics && !Known.contains(std::make_pair(src, ToString(child.CreatedAt.TxId)))))
-                {
+                if (!Request.FollowTopics) {
+                    Result->NotReplicated.push_back(src);
+                    break;
+                }
+                if (!Request.JoinNewTopics && !Known.contains(std::make_pair(src, ToString(child.CreatedAt.TxId)))) {
+                    if (KnownKinds.contains(src)) {
+                        // The listing shows a new creation at a followed path: retire the old target, join nothing.
+                        ReplacedPaths.insert(src);
+                    }
                     Result->NotReplicated.push_back(src);
                     break;
                 }

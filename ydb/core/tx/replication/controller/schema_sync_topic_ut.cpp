@@ -458,8 +458,9 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         env.CreateTopic(env.Source, SrcTopic);
         env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && *env.AllocateHeldCount > 0; }, "create held");
         env.SplitSourcePartition(SrcTopic, 0);
-        // A few rounds see the split while the create is held.
-        Sleep(TDuration::Seconds(3));
+        const auto split = TInstant::Now();
+        // An error stops the walks, so it also ends the wait.
+        env.WaitFor([&] { return env.WalkedAfter(split) || !env.ReplicationIssue().empty(); }, "post-split walk");
         UNIT_ASSERT_C(!env.ReplicationIssue().Contains("Source topic cannot be followed"), env.ReplicationIssue());
 
         env.HoldAllocateTxId(false);

@@ -1193,11 +1193,12 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
             1, 1, destination, TReplication::EState::Ready, std::move(mirror), false, {}, 4));
         runtime.EnableScheduleForActor(alterer);
 
-        for (ui32 attempt = 0; attempt <= 30; ++attempt) {
+        ui64 txId = 100;
+        const auto attempt = [&](const TString& reason) {
             runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(allocator);
             NTxProxy::TTxProxyServices services;
             services.LeaderPipeCache = pipeCache;
-            runtime.Send(alterer, allocator, new TEvTxUserProxy::TEvAllocateTxIdResult(100 + attempt, services, {}));
+            runtime.Send(alterer, allocator, new TEvTxUserProxy::TEvAllocateTxIdResult(++txId, services, {}));
 
             const auto describe = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
             auto response = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
@@ -1215,12 +1216,20 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
             const auto& proposal = static_cast<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction&>(*next->Get()->Ev);
             UNIT_ASSERT_VALUES_EQUAL(proposal.Record.GetTransaction(0).GetAlterPersQueueGroup().GetTotalGroupCount(), 4);
             runtime.Send(new IEventHandle(alterer, pipeCache, new NSchemeShard::TEvSchemeShard::TEvModifySchemeTransactionResult(
-                NKikimrScheme::StatusResourceExhausted, 100 + attempt, destination.OwnerId, "partitions limit")));
+                NKikimrScheme::StatusResourceExhausted, txId, destination.OwnerId, reason)));
+        };
+
+        // A full SchemeShard in-flight limit clears by waiting: keep retrying past the quota cap.
+        for (ui32 i = 0; i <= 30; ++i) {
+            attempt("the limit of operations with tx type TxAlterPQGroup has been exceeded, limit: 10");
+        }
+        for (ui32 i = 0; i <= 30; ++i) {
+            attempt("data stream shards limit exceeded, limit: 1");
         }
 
         const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(parent);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrScheme::StatusResourceExhausted);
-        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "partitions limit");
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "data stream shards limit exceeded");
     }
 
     Y_UNIT_TEST_TWIN(SwitchoverClaimsLegacyDetachedTopic, PausedOwner) {

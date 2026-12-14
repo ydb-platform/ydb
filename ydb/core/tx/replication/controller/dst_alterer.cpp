@@ -241,8 +241,10 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             WaitingForCompletion = true;
             return SubscribeTx(record.GetTxId());
         case NKikimrScheme::StatusResourceExhausted:
-            // Partition and shard quotas do not clear by waiting: report a partition increase that keeps hitting one.
-            if (TopicTx.GetAlterPersQueueGroup().HasTotalGroupCount() && ++ExhaustedRetries > MaxExhaustedRetries) {
+            // Partition, shard and storage quotas do not clear by waiting, unlike the in-flight operation limit.
+            if (TopicTx.GetAlterPersQueueGroup().HasTotalGroupCount() && record.GetReason().Contains("limit exceeded")
+                && ++ExhaustedRetries > MaxExhaustedRetries)
+            {
                 return Error(record.GetStatus(), record.GetReason());
             }
             [[fallthrough]];

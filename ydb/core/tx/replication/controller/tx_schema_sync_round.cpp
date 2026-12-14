@@ -204,7 +204,9 @@ private:
         {
             return;
         }
-        if (target->GetDstState() == TReplication::EDstState::Creating) {
+        if (target->GetDstState() == TReplication::EDstState::Creating
+            || (target->GetDstState() == TReplication::EDstState::Alter && !target->GetDstPathId()))
+        {
             // Stopping the create could leave a proposed mirror topic that no target refers to.
             WalkAgain = true;
             return;

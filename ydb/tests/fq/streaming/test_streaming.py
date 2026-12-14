@@ -3948,6 +3948,7 @@ FROM `{table_name}`"""
         assert not (skip1 and skip2)
         timeout = plain_or_under_sanitizer(plain=60, sanitized=300)
         base = f"test_slj_local_with_token{local_topics!s:.1}{skip1!s:.1}{skip2!s:.1}"
+        # Use two overly long user name that triggered protobuf parsing error
         usernames = [*map(lambda x: (x * 128) + "@builtin", "ab")]
         inp, out, endpoint = self.get_io_names(kikimr, base, local_topics, entity_name)
         database = kikimr.get_database_name()
@@ -4009,8 +4010,9 @@ FROM `{table_name}`"""
                         return False
                     except (ydb.issues.Unauthorized, ydb.issues.SchemeError, ydb.issues.Aborted) as ex:
                         logger.debug("expected error: %r", ex)
-                # note that ACL propagation wait is still racy and impossible to perform properly
-                # (and this sleep is also stupid and insufficient)
+                # Note that ACL propagation wait is still racy and impossible to perform properly
+                # (e.g. SELECT check may pass on one node, but still ACL remain cached on other, and lookup will be performed by other node)
+                # (and this `sleep` is also insufficient)
                 time.sleep(1)
                 return True
 
@@ -4028,11 +4030,10 @@ FROM `{table_name}`"""
                 ("TEST_DATA2", "-VALUE-J");
         """)
 
-        # this part validates access with long user name (that triggered protobuf parsing error)
         query_name = f"{base}_q"
         query_path = f"{database}/{query_name}"
         client = YdbClient.from_driver_config(endpoint=kikimr.endpoint.endpoint, database=database, token=usernames[0])
-        # Two JOIN because one may land in Sink stage; validate token updated for intermediate stage too
+        # Two JOIN, because one may land in Sink stage; validate token updated for intermediate stage too
         client.query(f"""
             CREATE STREAMING QUERY `{query_name}` AS
             DO BEGIN
@@ -4063,13 +4064,15 @@ FROM `{table_name}`"""
 
         assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=timeout, step_seconds=1)
         self.wait_completed_checkpoints(kikimr, query_name)
+
+        # Revoke permission and (somewhat) ensure ACL change propagated
         revoke_permissions(usernames[0], skip1, skip2)
         assert wait_for(get_is_revoked(client, skip1, skip2), timeout_seconds=timeout, step_seconds=1)
         client.stop()
 
         self.write_stream(["test_data3"], endpoint=endpoint)
 
-        # this parts validate that query is fails after revoke
+        # Validate that query is fails after revoke
         def query_is_suspended() -> bool:
             state = query_state()
             logger.debug(state)
@@ -4085,8 +4088,7 @@ FROM `{table_name}`"""
         """)
         assert wait_for(lambda: query_state()['Status'] == 'STOPPED', timeout_seconds=timeout, step_seconds=1)
 
-        # this parts validate that query is executed under user that invoked ALTER
-
+        # Validate that query is executed under the user that invoked ALTER
         grant_permissions(usernames[1])
         kikimr.ydb_client.query(f"""
             GRANT ALL ON `{database}/{query_name}` TO `{usernames[1]}`;
@@ -4109,10 +4111,14 @@ FROM `{table_name}`"""
 
         assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=timeout, step_seconds=1)
         self.wait_completed_checkpoints(kikimr, query_name)
+
+        # Revoke permission and (somewhat) ensure ACL change propagated
         revoke_permissions(usernames[1], skip1, skip2)
         assert wait_for(get_is_revoked(client, skip1, skip2), timeout_seconds=timeout, step_seconds=1)
         client.stop()
 
+        # Validate that query fails after revoke
+        # (query won't notice anything before it has something to lookup)
         kikimr.ydb_client.query(f"""
             UPSERT INTO `{join_table}`
                 (Data, Value)
@@ -4121,10 +4127,9 @@ FROM `{table_name}`"""
         """)
         self.write_stream(["test_data4"], endpoint=endpoint)
 
-        # this parts validate that query is fails after revoke
         assert wait_for(query_is_suspended, timeout_seconds=timeout, step_seconds=1)
 
-        # and validate query resumed after re-grant
+        # Validate query was resumed (and processed request) after re-grant
         kikimr.ydb_client.query(f"""
             UPSERT INTO `{join_table2}`
                 (Data, Value)

@@ -10,6 +10,9 @@ namespace NKikimr {
 
 class TLogBackendBuildHelper {
 public:
+    static THolder<TLogBackend> WrapAuditLogUnifiedAgentBackend(
+        THolder<TLogBackend> backend, const NKikimrConfig::TAppConfig& appConfig);
+
     static TAutoPtr<TLogBackend> CreateLogBackendFromLogConfig(
             const NKikimrConfig::TLogConfig& logConfig,
             const TString& defaultIdent = "KIKIMR");

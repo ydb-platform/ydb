@@ -19,6 +19,8 @@
 #include "audit_log_service.h"
 #include "audit_log.h"
 
+#include <optional>
+
 #if defined LOG_T || \
     defined LOG_D || \
     defined LOG_I || \
@@ -68,20 +70,6 @@ struct TEvAuditLog {
         {}
     };
 };
-
-void WriteLog(const TString& log, const TVector<THolder<TLogBackend>>& logBackends) {
-    for (auto& logBackend : logBackends) {
-        try {
-            logBackend->WriteData(TLogRecord(
-                ELogPriority::TLOG_INFO,
-                log.data(),
-                log.length()
-            ));
-        } catch (const std::exception& e) {
-            LOG_E("WriteLog: unable to write audit log (error: " << e.what() << ")");
-        }
-    }
-}
 
 TString GetJsonLog(TInstant time, const TAuditLogParts& parts) {
     TStringStream ss;
@@ -138,30 +126,6 @@ static bool NeedsTxtQuotes(TStringBuf value) {
     return value.Contains(", ") || (value.StartsWith('"') && value.EndsWith('"')) || AnyOf(value, NEscJ::IsControl);
 }
 
-static void WriteLoginTxtValue(IOutputStream& out, TStringBuf key, TStringBuf value) {
-    // Leave room for all three fields, the other audit parts and metadata under
-    // Unified Agent's default 1 MiB message limit. Escaping can expand a byte sixfold.
-    constexpr size_t MaxFieldBytes = 128 * 1024;
-    if (value.size() <= MaxFieldBytes && !NeedsTxtQuotes(value)) {
-        out << value;
-        return;
-    }
-
-    // Reserve both quotes before escaping to bound the temporary buffer.
-    // Escape commas so that ", " only separates fields. Shorten the input at UTF-8 boundaries.
-    constexpr size_t MaxPrefixBytes = MaxFieldBytes - 2;
-    auto prefix = value.size() > MaxPrefixBytes ? Utf8TruncateRobust(value, MaxPrefixBytes) : value;
-    auto quoted = NEscJ::EscapeJ<true, true>(prefix, {}, ",");
-    while (quoted.size() > MaxFieldBytes) {
-        prefix = Utf8TruncateRobust(prefix, prefix.size() / 2);
-        quoted = NEscJ::EscapeJ<true, true>(prefix, {}, ",");
-    }
-    out << quoted;
-    if (prefix.size() != value.size()) {
-        out << ", " << key << "_truncated=true";
-    }
-}
-
 TString GetTxtLog(TInstant time, const TAuditLogParts& parts) {
     const bool isLoginOrLogout = IsLoginOrLogout(parts);
     TStringStream ss;
@@ -170,8 +134,10 @@ TString GetTxtLog(TInstant time, const TAuditLogParts& parts) {
         if (it != parts.begin())
             ss << ", ";
         ss << it->first << "=";
-        if (isLoginOrLogout && (it->first == "subject" || it->first == "login_user" || it->first == "reason")) {
-            WriteLoginTxtValue(ss, it->first, it->second);
+        if (isLoginOrLogout && (it->first == "subject" || it->first == "login_user" || it->first == "reason")
+            && NeedsTxtQuotes(it->second)) {
+            // Encode commas inside the string so splitting on ", " still finds only field boundaries.
+            NEscJ::EscapeJ<true, true>(it->second, ss, {}, ",");
         } else {
             ss << it->second;
         }
@@ -194,6 +160,79 @@ void RegisterAuditLogItemBuilder(NKikimrConfig::TAuditConfig::EFormat format, TA
     size_t index = static_cast<size_t>(format);
     if (index < AuditLogItemBuilders.size()) {
         AuditLogItemBuilders[index] = builder;
+    }
+}
+
+static bool WriteLimitedLogin(ILimitedAuditLogBackend& backend, TAuditLogItemBuilder build,
+        TInstant time, const TAuditLogParts& parts) {
+    const auto tryWrite = [&](const TAuditLogParts& fields) {
+        // Avoid expanding an unbounded submitted name that cannot fit even before escaping.
+        size_t remaining = backend.MaxRecordBytes();
+        for (const auto& [key, value] : fields) {
+            if (value.size() > remaining) {
+                return false;
+            }
+            remaining -= value.size();
+        }
+        const auto line = build(time, fields);
+        return line.empty() || backend.TryWriteData(TLogRecord(ELogPriority::TLOG_INFO, line.data(), line.size()));
+    };
+    if (tryWrite(parts)) {
+        return true;
+    }
+
+    // Both the issued token and login_user can repeat the SID. Shorten those first.
+    // Four bytes fit any UTF-8 character. Only omit fields if previews cannot fit.
+    for (const size_t preview : {64, 4, 0}) {
+        TAuditLogParts shortened = parts;
+        TString truncated;
+        for (const TStringBuf key : {"sanitized_token", "login_user", "database", "reason", "remote_address", "subject"}) {
+            const auto part = FindIf(shortened, [key](const auto& field) { return field.first == key; });
+            if (part == shortened.end() || part->second.size() <= preview || (preview && part->second == "{none}")) {
+                continue;
+            }
+
+            if (preview) {
+                part->second = TString(Utf8TruncateRobust(part->second, preview));
+            } else {
+                shortened.erase(part);
+            }
+            if (truncated) {
+                truncated += ' ';
+            }
+            truncated += key;
+            shortened.emplace_back("truncated_fields", truncated);
+            if (tryWrite(shortened)) {
+                return true;
+            }
+            shortened.pop_back();
+        }
+    }
+    return false;
+}
+
+static void WriteLog(TInstant time, const TAuditLogParts& parts, TAuditLogItemBuilder build,
+        const TVector<THolder<TLogBackend>>& backends) {
+    const bool login = IsLoginOrLogout(parts);
+    std::optional<TString> line;
+    for (const auto& backend : backends) {
+        try {
+            auto* limited = login ? dynamic_cast<ILimitedAuditLogBackend*>(backend.Get()) : nullptr;
+            if (limited && limited->MaxRecordBytes() != Max<size_t>()) {
+                if (!WriteLimitedLogin(*limited, build, time, parts)) {
+                    LOG_E("Audit login record cannot fit in " << limited->MaxRecordBytes() << " bytes");
+                }
+                continue;
+            }
+            if (!line) {
+                line = build(time, parts);
+            }
+            if (!line->empty()) {
+                backend->WriteData(TLogRecord(ELogPriority::TLOG_INFO, line->data(), line->size()));
+            }
+        } catch (const std::exception& e) {
+            LOG_E("WriteLog: unable to write audit log (error: " << e.what() << ")");
+        }
     }
 }
 
@@ -286,10 +325,7 @@ private:
             const auto builderIndex = static_cast<size_t>(logBackends.first);
             const auto builder = builderIndex < AuditLogItemBuilders.size() && AuditLogItemBuilders[builderIndex] != nullptr
                 ? AuditLogItemBuilders[builderIndex] : AuditLogItemBuilders[DefaultAuditLogItemBuilder];
-            const auto auditLogItem = builder(ev->Get()->Time, sortedParts);
-            if (!auditLogItem.empty()) {
-                WriteLog(auditLogItem, logBackends.second);
-            }
+            WriteLog(ev->Get()->Time, sortedParts, builder, logBackends.second);
         }
     }
 

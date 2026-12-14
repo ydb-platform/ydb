@@ -1,31 +1,67 @@
 #include "log_backend.h"
 #include "json_envelope.h"
 #include "log_backend_build.h"
+#include <ydb/core/audit/audit_log_service.h>
 #include <ydb/core/base/counters.h>
 
 #include <util/system/mutex.h>
 
+#include <optional>
+
 namespace NKikimr {
 
-class TLogBackendWithJsonEnvelope : public TLogBackend {
+class TAuditLogBackend final : public TLogBackend, public NAudit::ILimitedAuditLogBackend {
 public:
-    TLogBackendWithJsonEnvelope(const TString& jsonEnvelope, THolder<TLogBackend> logBackend)
-        : JsonEnvelope(jsonEnvelope)
-        , LogBackend(std::move(logBackend))
-    {}
+    TAuditLogBackend(const TString& jsonEnvelope, THolder<TLogBackend> logBackend, size_t maxBytes = Max<size_t>())
+        : LogBackend(std::move(logBackend))
+        , MaxBytes(maxBytes)
+    {
+        if (jsonEnvelope) {
+            JsonEnvelope.emplace(jsonEnvelope);
+        }
+    }
+
+    size_t MaxRecordBytes() const override {
+        return MaxBytes;
+    }
+
+    bool TryWriteData(const TLogRecord& rec) override {
+        return Write(rec, MaxBytes);
+    }
 
     void WriteData(const TLogRecord& rec) override {
+        Write(rec, Max<size_t>());
+    }
+
+private:
+    bool Write(const TLogRecord& rec, size_t limit) {
+        // The default Unified Agent converter strips a single trailing newline.
+        const auto fits = [limit](TStringBuf data) {
+            return data.size() - data.EndsWith('\n') <= limit;
+        };
+        if (!JsonEnvelope) {
+            if (!fits(TStringBuf(rec.Data, rec.Len))) {
+                return false;
+            }
+            LogBackend->WriteData(rec);
+            return true;
+        }
+
         try {
             TLogRecord record = rec;
-            TString data = JsonEnvelope.ApplyJsonEnvelope(TStringBuf(record.Data, record.Len));
+            TString data = JsonEnvelope->ApplyJsonEnvelope(TStringBuf(record.Data, record.Len));
+            if (!fits(data)) {
+                return false;
+            }
             record.Data = data.data();
             record.Len = data.size();
             LogBackend->WriteData(record);
+            return true;
         } catch (const std::exception& ex) {
             try {
                 TStringBuilder error;
                 error << "Exception on writing audit log line with json envelope: " << ex.what();
-                TString data = JsonEnvelope.ApplyJsonEnvelope(error);
+                TString data = JsonEnvelope->ApplyJsonEnvelope(error);
                 TLogRecord record = rec;
                 record.Data = data.data();
                 record.Len = data.size();
@@ -53,8 +89,9 @@ public:
     }
 
 private:
-    const TJsonEnvelope JsonEnvelope;
+    std::optional<TJsonEnvelope> JsonEnvelope;
     const THolder<TLogBackend> LogBackend;
+    const size_t MaxBytes;
 };
 
 TAutoPtr<TLogBackend> CreateLogBackendWithUnifiedAgent(
@@ -155,6 +192,25 @@ TAutoPtr<TLogBackend> CreateAuditLogFileBackend(
 }
 
 
+static const NKikimrConfig::TUAClientConfig& GetAuditUAClientConfig(const NKikimrConfig::TAppConfig& appConfig) {
+    const auto& uaBackend = appConfig.GetAuditConfig().GetUnifiedAgentBackend();
+    return uaBackend.HasUAClientConfig() ? uaBackend.GetUAClientConfig() : appConfig.GetLogConfig().GetUAClientConfig();
+}
+
+THolder<TLogBackend> TLogBackendBuildHelper::WrapAuditLogUnifiedAgentBackend(
+        THolder<TLogBackend> backend, const NKikimrConfig::TAppConfig& appConfig) {
+    const auto& config = GetAuditUAClientConfig(appConfig);
+    const size_t grpcLimit = config.HasGrpcMaxMessageSize()
+        ? config.GetGrpcMaxMessageSize() : NUnifiedAgent::TClientParameters::DefaultGrpcMaxMessageSize;
+    const size_t limit = Min<size_t>(grpcLimit, config.GetMaxInflightBytes());
+    // Reserve the timestamp and priority metadata using the same converter as the UA client.
+    const auto overhead = NUnifiedAgent::SizeOf(NUnifiedAgent::MakeDefaultRecordConverter()->Convert(
+        TLogRecord(ELogPriority::TLOG_INFO, "", 0)));
+    const size_t maxBytes = limit > overhead ? limit - overhead : 0;
+    return MakeHolder<TAuditLogBackend>(appConfig.GetAuditConfig().GetUnifiedAgentBackend().GetLogJsonEnvelope(),
+        std::move(backend), maxBytes);
+}
+
 TAutoPtr<TLogBackend> CreateAuditLogUnifiedAgentBackend(
         const TKikimrRunConfig& runConfig,
         NMonitoring::TDynamicCounterPtr counters)
@@ -176,7 +232,7 @@ TAutoPtr<TLogBackend> CreateAuditLogUnifiedAgentBackend(
     const auto& dnConfig = appConfig.GetDynamicNameserviceConfig();
     auto uaCounters = GetServiceCounters(counters, "utils")->GetSubgroup("subsystem", "ua_client");
     const auto& maxStaticNodeId = dnConfig.GetMaxStaticNodeId();
-    const auto& uaClientConfig = uaBackend.HasUAClientConfig() ? uaBackend.GetUAClientConfig() : appConfig.GetLogConfig().GetUAClientConfig();
+    const auto& uaClientConfig = GetAuditUAClientConfig(appConfig);
     const auto& logName = uaBackend.HasLogName() ? uaBackend.GetLogName() : uaClientConfig.GetLogName();
 
     return TLogBackendBuildHelper::CreateLogBackendFromUAClientConfig(
@@ -195,7 +251,7 @@ THolder<TLogBackend> MaybeWrapWithJsonEnvelope(THolder<TLogBackend> logBackend, 
         return logBackend;
     }
 
-    return MakeHolder<TLogBackendWithJsonEnvelope>(jsonEnvelope, std::move(logBackend));
+    return MakeHolder<TAuditLogBackend>(jsonEnvelope, std::move(logBackend));
 }
 
 TMap<NKikimrConfig::TAuditConfig::EFormat, TVector<THolder<TLogBackend>>> CreateAuditLogBackends(
@@ -223,7 +279,8 @@ TMap<NKikimrConfig::TAuditConfig::EFormat, TVector<THolder<TLogBackend>>> Create
             auto logBackend = CreateAuditLogUnifiedAgentBackend(runConfig, counters);
             if (logBackend) {
                 auto format = auditConfig.GetUnifiedAgentBackend().GetFormat();
-                logBackends[format].push_back(MaybeWrapWithJsonEnvelope(std::move(logBackend), auditConfig.GetUnifiedAgentBackend().GetLogJsonEnvelope()));
+                logBackends[format].push_back(TLogBackendBuildHelper::WrapAuditLogUnifiedAgentBackend(
+                    std::move(logBackend), runConfig.AppConfig));
             }
         }
     }

@@ -1,6 +1,7 @@
 UNITTEST()
 
 PEERDIR(
+    ydb/core/log_backend
     ydb/library/actors/testlib
     ydb/core/audit/heartbeat_actor
 )

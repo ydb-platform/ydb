@@ -11,8 +11,10 @@ SRCS(
 PEERDIR(
     library/cpp/unified_agent_client
     library/cpp/messagebus/monitoring
+    ydb/core/audit
     ydb/core/base
     ydb/public/sdk/cpp/src/library/grpc/client
+    yql/essentials/public/udf/abi_version_check
 )
 
 YQL_LAST_ABI_VERSION()

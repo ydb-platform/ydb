@@ -8,6 +8,7 @@
 #include <memory>
 
 class TLogBackend;
+struct TLogRecord;
 
 namespace NActors {
     class IActor;
@@ -20,6 +21,15 @@ inline NActors::TActorId MakeAuditServiceID() {
 }
 
 using TAuditLogBackends = TMap<NKikimrConfig::TAuditConfig::EFormat, TVector<THolder<TLogBackend>>>;
+
+// A bounded destination can reject an oversized record before enqueueing any data.
+// The writer can then reformat just that copy with shorter field values.
+class ILimitedAuditLogBackend {
+public:
+    virtual ~ILimitedAuditLogBackend() = default;
+    virtual size_t MaxRecordBytes() const = 0;
+    virtual bool TryWriteData(const TLogRecord& record) = 0;
+};
 
 std::unique_ptr<NActors::IActor> CreateAuditWriter(TAuditLogBackends&& logBackends);
 

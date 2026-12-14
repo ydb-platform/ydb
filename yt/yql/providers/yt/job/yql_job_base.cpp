@@ -11,6 +11,7 @@
 #include <yql/essentials/minikql/mkql_function_registry.h>
 #include <yql/essentials/minikql/mkql_stats_registry.h>
 #include <yql/essentials/minikql/mkql_node.h>
+#include <yql/essentials/minikql/mkql_node_builder.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/utils/backtrace/backtrace.h>
 #include <yql/essentials/utils/yql_panic.h>
@@ -268,7 +269,7 @@ void TYqlJobBase::Init() {
 
     Alloc.Reset(new TScopedAlloc(__LOCATION__));
     Env.Reset(new TTypeEnvironment(*Alloc));
-    CodecCtx.Reset(new NCommon::TCodecContext(*Env, *FunctionRegistry));
+    CodecCtx.Reset(new NCommon::TCodecContext(*Env));
     if (NeedWriteStats() && !GetEnv(TString("YQL_SUPPRESS_JOB_STATISTIC"))) {
         JobStats = CreateDefaultStatsRegistry();
     }

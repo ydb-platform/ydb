@@ -280,7 +280,7 @@ IComputationNode* WrapYtTableFile(NMiniKQL::TCallable& callable, const TComputat
     NYT::TNode inputAttrs = NYT::TNode::CreateList();
     THashSet<TString> auxColumns;
 
-    NCommon::TCodecContext codecCtx(ctx.Env, ctx.FunctionRegistry, &ctx.HolderFactory);
+    NCommon::TCodecContext codecCtx(ctx.Env, &ctx.HolderFactory);
 
     TListLiteral* groupList = AS_VALUE(TListLiteral, callable.GetInput(0));
     const bool multiGroup = groupList->GetItemsCount() > 1;
@@ -455,10 +455,10 @@ NKikimr::NMiniKQL::TComputationNodeFactory GetYtFileFullFactory(const TYtFileSer
     });
 }
 
-TVector<TString> GetFileWriteResult(const TTypeEnvironment& env, const IFunctionRegistry& functionRegistry, TComputationContext& ctx, const NKikimr::NUdf::TUnboxedValue& value,
+TVector<TString> GetFileWriteResult(const TTypeEnvironment& env, TComputationContext& ctx, const NKikimr::NUdf::TUnboxedValue& value,
     const NYT::TNode& outSpecs)
 {
-    NCommon::TCodecContext codecCtx(env, functionRegistry, &ctx.HolderFactory);
+    NCommon::TCodecContext codecCtx(env, &ctx.HolderFactory);
     TMkqlIOSpecs spec;
     spec.Init(codecCtx, outSpecs);
 

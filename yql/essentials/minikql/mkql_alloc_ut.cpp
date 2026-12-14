@@ -11,12 +11,43 @@
 #include <util/generic/vector.h>
 
 #include <array>
+#include <algorithm>
 #include <cstdlib>
 #include <thread>
 
 namespace NKikimr::NMiniKQL {
 
 namespace {
+template <typename TEntry>
+void CheckAllocationListLinks() {
+    std::array<size_t, 3> order{0, 1, 2};
+    do {
+        TEntry root;
+        UNIT_ASSERT(root.IsUnlinked());
+        root.InitLinks();
+        std::array<TEntry, 3> entries;
+        for (auto& entry : entries) {
+            UNIT_ASSERT(entry.IsUnlinked());
+            entry.Link(&root);
+        }
+        size_t remaining = entries.size();
+        for (const auto index : order) {
+            entries[index].Unlink();
+            UNIT_ASSERT(entries[index].IsUnlinked());
+            --remaining;
+            auto* previous = &root;
+            size_t visited = 0;
+            for (auto* entry = root.GetRight(); entry != &root; entry = entry->GetRight()) {
+                UNIT_ASSERT(visited++ < remaining);
+                UNIT_ASSERT_VALUES_EQUAL(entry->GetLeft(), previous);
+                previous = entry;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(root.GetLeft(), previous);
+            UNIT_ASSERT_VALUES_EQUAL(visited, remaining);
+        }
+    } while (std::next_permutation(order.begin(), order.end()));
+}
+
 struct TAllocatorApiProbe {
     std::array<size_t, 2> Allocations{};
     std::array<size_t, 2> Frees{};
@@ -238,6 +269,11 @@ Y_UNIT_TEST(AllocatorServiceMustRemainTheSame) {
 } // Y_UNIT_TEST_SUITE(TMiniKQLAllocatorApiTest)
 
 Y_UNIT_TEST_SUITE(TMiniKQLAllocTest) {
+Y_UNIT_TEST(AllocationListLinks) {
+    CheckAllocationListLinks<TAllocState::TListEntry>();
+    CheckAllocationListLinks<TAllocState::TPAllocListEntry>();
+}
+
 Y_UNIT_TEST(UdfServiceSymbolsFollowAllocator) {
     const auto hostSymbols = GetUdfServiceSymbols();
     const auto* previous = YqlUdfExchangeThreadSymbols(&hostSymbols);

@@ -51,7 +51,7 @@ TWorkerGraph::TWorkerGraph(
     TLangVersion langver,
     bool insideEvaluation,
     NYql::TRuntimeSettings::TConstPtr runtimeSettings)
-    : ScopedAlloc(__LOCATION__)
+    : ScopedAlloc(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), /*initiallyAcquired=*/false)
     , Env(ScopedAlloc)
     , FuncRegistry(funcRegistry)
     , RandomProvider(CreateDefaultRandomProvider())
@@ -60,6 +60,9 @@ TWorkerGraph::TWorkerGraph(
     , NativeYtTypeFlags(nativeYtTypeFlags)
     , RuntimeSettings(std::move(runtimeSettings))
 {
+    ScopedAlloc.SetPgExtensionsEnabled(false);
+    ScopedAlloc.Acquire();
+
     // Build the root MKQL node
     NCommon::TMemoizedTypesMap typeMemoization;
     NKikimr::NMiniKQL::TRuntimeNode rootNode;
@@ -196,8 +199,6 @@ TWorkerGraph::TWorkerGraph(
 
     ExternalNodeInvalidator = NKikimr::NMiniKQL::TComputationExternalNodeInvalidator(externalNodes);
 
-    // Scoped alloc acquires itself on construction. We need to release it before returning control to user.
-    // Note that scoped alloc releases itself on destruction so it is no problem if the above code throws.
     ScopedAlloc.Release();
 }
 

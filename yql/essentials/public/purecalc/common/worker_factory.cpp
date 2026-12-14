@@ -584,7 +584,9 @@ TIssues TWorkerFactory<TBase>::GetIssues() const {
 template <typename TBase>
 TString TWorkerFactory<TBase>::GetCompiledProgram() {
     if (ExprRoot_) {
-        NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
+        NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), /*initiallyAcquired=*/false);
+        alloc.SetPgExtensionsEnabled(false);
+        auto guard = Guard(alloc);
         NKikimr::NMiniKQL::TTypeEnvironment env(alloc);
 
         auto rootNode = CompileMkql(ExprRoot_, ExprContext_, *FuncRegistry_, env, UserData_);

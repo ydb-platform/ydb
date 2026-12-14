@@ -1378,6 +1378,7 @@ Y_UNIT_TEST_SUITE(TOlap) {
     Y_UNIT_TEST(ExtendedTtlTypesFeatureFlag) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableColumnshardDyNumber(true);
         ui64 txId = 100;
         for (const TString type : {"DyNumber", "Date32", "Datetime64", "Timestamp64"}) {
             const TString ttl = TStringBuilder() << "Enabled { ColumnName: \"ts\" ExpireAfterSeconds: 300 ColumnUnit: "

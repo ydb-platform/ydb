@@ -756,8 +756,9 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
 
     Y_UNIT_TEST_DUO(ExtendedTtlTypes, UseIndex) {
         TTieringTestHelper tieringHelper{true, [](TKikimrSettings& settings) {
-            settings.FeatureFlags.SetEnableColumnShardExtendedTtlTypes(true);
-        }};
+                                             settings.FeatureFlags.SetEnableColumnshardDyNumber(true);
+                                             settings.FeatureFlags.SetEnableColumnShardExtendedTtlTypes(true);
+                                         }};
         auto& helper = tieringHelper.GetTestHelper();
         auto& controller = tieringHelper.GetCsController();
         auto tableClient = helper.GetKikimr().GetTableClient();

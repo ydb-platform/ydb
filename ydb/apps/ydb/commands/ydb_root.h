@@ -7,6 +7,7 @@ namespace NYdb::NConsoleClient {
 class TClientCommandRoot : public TClientCommandRootCommon {
 public:
     TClientCommandRoot(const TString& name, const TClientSettings& settings);
+    void Config(TConfig& config) override;
 
 private:
     void FillConfig(TConfig& config) override;
@@ -16,10 +17,10 @@ private:
 class TYdbClientCommandRoot : public TClientCommandRoot {
 public:
     TYdbClientCommandRoot(const TString& name, const TClientSettings& settings);
-    void Config(TConfig& config) override;
     int Run(TConfig& config) override;
 };
 
 int NewYdbClient(int argc, char** argv);
+std::unique_ptr<TClientCommand> CreateEmbeddedYdbClientCommand();
 
 } // namespace NYdb::NConsoleClient

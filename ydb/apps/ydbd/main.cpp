@@ -1,4 +1,5 @@
 #include "export/export.h"
+#include <ydb/apps/ydb/commands/ydb_root.h>
 #include <ydb/core/driver_lib/federated_query/grpc/grpc_factory.h>
 #include <ydb/core/driver_lib/federated_query/init/initializers.h>
 #include <ydb/core/driver_lib/run/main.h>
@@ -20,6 +21,7 @@ int main(int argc, char **argv) {
     SetupTerminateHandler();
 
     auto factories = std::make_shared<NKikimr::TModuleFactories>();
+    factories->CreateEmbeddedClientCommand = NYdb::NConsoleClient::CreateEmbeddedYdbClientCommand;
     factories->DataShardExportFactory = std::make_shared<TDataShardExportFactory>();
     factories->CreateTicketParser = NKikimr::CreateTicketParser;
     factories->CreateTokenManager = NKikimr::CreateTokenManager;

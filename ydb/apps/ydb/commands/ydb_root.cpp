@@ -2,6 +2,7 @@
 #include "ydb_update.h"
 #include "ydb_version.h"
 
+#include <ydb/public/lib/ydb_cli/commands/ydb_service_topic.h>
 #include <ydb/public/lib/ydb_cli/common/oidc.h>
 #include <ydb/public/lib/ydb_cli/common/scheme_path_completer.h>
 #include <ydb/public/lib/ydb_cli/common/ydb_updater.h>
@@ -15,6 +16,10 @@
 #include <filesystem>
 
 namespace NYdb::NConsoleClient {
+
+TVector<NTopic::ECodec> InitAllowedCodecs() {
+    return {NTopic::ECodec::RAW, NTopic::ECodec::ZSTD, NTopic::ECodec::GZIP};
+}
 
 TClientCommandRoot::TClientCommandRoot(const TString& name, const TClientSettings& settings)
     : TClientCommandRootCommon(name, settings)
@@ -85,9 +90,8 @@ namespace {
     }
 } // anonymous namespace
 
-void TYdbClientCommandRoot::Config(TConfig& config) {
-    TClientCommandRoot::Config(config);
-
+void TClientCommandRoot::Config(TConfig& config) {
+    TClientCommandRootCommon::Config(config);
     RemoveOption(config.Opts->GetOpts(), "svnrevision");
 }
 
@@ -100,15 +104,10 @@ int TYdbClientCommandRoot::Run(TConfig& config) {
     return TClientCommandRoot::Run(config);
 }
 
-int NewYdbClient(int argc, char** argv) {
-    auto schemeCtx = DetectSchemeCompletion(argc, const_cast<const char**>(argv));
+namespace {
 
-    if (!schemeCtx) {
-        NLastGetopt::NComp::TCustomCompleter::FireCustomCompleter(
-            argc, const_cast<const char**>(argv));
-    }
-
-    NYdb::NConsoleClient::TClientSettings settings;
+TClientSettings MakeClientSettings(bool enableShellCompletion = true) {
+    TClientSettings settings;
     settings.EnableSsl = true;
     settings.UseAccessToken = true;
     settings.UseDefaultTokenFile = false;
@@ -117,8 +116,70 @@ int NewYdbClient(int argc, char** argv) {
     settings.UseOauth2TokenExchange = true;
     settings.UseExportToYt = false;
     settings.MentionUserAccount = false;
-    settings.StorageUrl = "https://storage.yandexcloud.net/yandexcloud-ydb/release";
     settings.YdbDir = "ydb";
+    settings.EnableShellCompletion = enableShellCompletion;
+    return settings;
+}
+
+// Build the client tree only for "client" invocations or detailed server help.
+class TEmbeddedYdbClientCommand final : public TClientCommand {
+public:
+    TEmbeddedYdbClientCommand()
+        : TClientCommand("client", {}, "Run the YDB CLI")
+    {}
+
+    // Parse the remaining arguments with a fresh client configuration in Run().
+    void Prepare(TConfig&) override {}
+
+    int Run(TConfig& config) override {
+        std::string invocation = std::string(config.InitialArgV[0]) + " client";
+        TVector<char*> argv(config.ArgV, config.ArgV + config.ArgC);
+        argv.front() = invocation.data();
+        argv.push_back(nullptr);
+
+        TClientCommandRoot root(TString(invocation), Settings);
+        root.Opts.SetTitle("YDB client");
+        TConfig clientConfig(config.ArgC, argv.data());
+        try {
+            return root.Process(clientConfig);
+        } catch (const NStatusHelpers::TYdbErrorException& e) {
+            Cerr << e;
+            return EXIT_FAILURE;
+        }
+    }
+
+    void RenderCommandDescription(TStringStream& stream, bool renderTree, const NColorizer::TColors& colors,
+        RenderEntryType type, TString prefix, bool shortForm) override
+    {
+        if (renderTree) {
+            TClientCommandRoot root(Name, Settings);
+            root.Description = Description;
+            root.RenderCommandDescription(stream, renderTree, colors, type, std::move(prefix), shortForm);
+        } else {
+            TClientCommand::RenderCommandDescription(stream, false, colors, type, std::move(prefix), shortForm);
+        }
+    }
+
+private:
+    const TClientSettings Settings = MakeClientSettings(/*enableShellCompletion=*/false);
+};
+
+} // anonymous namespace
+
+std::unique_ptr<TClientCommand> CreateEmbeddedYdbClientCommand() {
+    return std::make_unique<TEmbeddedYdbClientCommand>();
+}
+
+int NewYdbClient(int argc, char** argv) {
+    auto schemeCtx = DetectSchemeCompletion(argc, const_cast<const char**>(argv));
+
+    if (!schemeCtx) {
+        NLastGetopt::NComp::TCustomCompleter::FireCustomCompleter(
+            argc, const_cast<const char**>(argv));
+    }
+
+    auto settings = MakeClientSettings();
+    settings.StorageUrl = "https://storage.yandexcloud.net/yandexcloud-ydb/release";
 
     settings.BuildInfoProvider = []() -> NYdb::NConsoleClient::TYdbCliBuildInfo {
         TString version;

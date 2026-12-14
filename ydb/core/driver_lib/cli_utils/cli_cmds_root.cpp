@@ -54,6 +54,9 @@ public:
     {
         // Visible commands
         AddClientCommandServer(*this, factories);
+        if (factories->CreateEmbeddedClientCommand) {
+            AddCommand(factories->CreateEmbeddedClientCommand());
+        }
         AddCommand(std::make_unique<TClientCommandAdmin>());
         AddCommand(std::make_unique<TClientCommandDb>());
         AddCommand(std::make_unique<TClientCommandCms>());
@@ -89,6 +92,7 @@ public:
             .NoArgument().Handler(&PrintAllocatorInfoAndExit);
         nOpts.AddLongOption(0, "compatibility-info", "Print compatibility info of this binary and exit")
             .NoArgument().Handler(&PrintCompatibilityInfoAndExit);
+        config.ExecutableOptions.insert("-hh");
         config.ExecutableOptions.insert("-V");
         config.ExecutableOptions.insert("--svnrevision");
         config.ExecutableOptions.insert("--allocator-info");
@@ -133,7 +137,8 @@ public:
         stream << Endl << Endl
             << colors.BoldColor() << "Quick start" << colors.OldColor() << ":" << Endl
             << "  Start server:  " << programName << " server [server options...]" << Endl
-            << "  Manage YDB:    " << programName << " -s <host[:port]> <subcommand> [options]" << Endl
+            << "  Manage YDB:    " << programName
+            << (SubCommands.contains("client") ? " client [options...] <subcommand>" : " -s <host[:port]> <subcommand> [options]") << Endl
             << Endl
             << colors.BoldColor() << "Subcommands" << colors.OldColor() << ":" << Endl;
         RenderCommandDescription(stream, config.HelpCommandVerbosityLevel > 1, colors, BEGIN, "", true);
@@ -177,6 +182,19 @@ public:
                 (*it)->RenderCommandDescription(stream, renderTree, colors, lastCommand ? END : MIDDLE, prefix, shortForm);
             }
         }
+    }
+
+    void Parse(TConfig& config) override {
+        const auto& args = config.ParseResult->GetFreeArgs();
+        if (!args.empty() && args.front() == "client" && SubCommands.contains("client")) {
+            // Let the embedded CLI resolve its own profiles, credentials and endpoint.
+            if (config.ParseResult->GetFreeArgsPos() != 1) {
+                throw TMisuseException() << "Specify YDB CLI options after 'client'.";
+            }
+            TClientCommandRootBase::Parse(config);
+            return;
+        }
+        TClientCommandRootKikimrBase::Parse(config);
     }
 
     void ParseAddress(TConfig& config) override {

@@ -1,7 +1,6 @@
 #include <ydb/apps/ydb/commands/ydb_root.h>
 #include <ydb/public/lib/ydb_cli/commands/interactive/common/interactive_config.h>
 #include <ydb/public/lib/ydb_cli/commands/ydb_root_common.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/codecs.h>
 
 #include <util/system/env.h>
 
@@ -91,14 +90,6 @@ int NewTestClient(int argc, char** argv) {
 }
 
 } // anonymous namespace
-
-TVector<NYdb::NTopic::ECodec> InitAllowedCodecs() {
-    return TVector<NYdb::NTopic::ECodec>{
-        NYdb::NTopic::ECodec::RAW,
-        NYdb::NTopic::ECodec::ZSTD,
-        NYdb::NTopic::ECodec::GZIP,
-    };
-}
 
 } // namespace NYdb::NConsoleClient
 

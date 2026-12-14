@@ -52,6 +52,7 @@ struct TClientSettings {
 
     // Called lazily on first driver creation to get distribution name and version.
     std::function<TYdbCliBuildInfo()> BuildInfoProvider;
+    bool EnableShellCompletion = true;
 };
 
 class TClientCommandRootCommon : public TClientCommandRootBase {

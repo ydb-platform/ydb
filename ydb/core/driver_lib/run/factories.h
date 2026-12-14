@@ -33,6 +33,10 @@
 #include <unordered_set>
 #include <vector>
 
+namespace NYdb::NConsoleClient {
+    class TClientCommand;
+}
+
 namespace NKikimr::NKqp {
     class IQueryReplayBackendFactory;
 } // namespace NKikimr::NKqp
@@ -48,6 +52,8 @@ struct TTokenManagerSettings;
 
 // A way to parameterize YDB binary, we do it via a set of factories
 struct TModuleFactories {
+    std::function<std::unique_ptr<NYdb::NConsoleClient::TClientCommand>()> CreateEmbeddedClientCommand;
+
     // A backend factory for Query Replay
     std::shared_ptr<NKqp::IQueryReplayBackendFactory> QueryReplayBackendFactory;
     //

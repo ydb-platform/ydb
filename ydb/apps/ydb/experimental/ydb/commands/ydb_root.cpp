@@ -6,17 +6,6 @@
 namespace NYdb {
 namespace NConsoleClient {
 
-namespace {
-    void RemoveOption(NLastGetopt::TOpts& opts, const TString& name) {
-        for (auto opt = opts.Opts_.begin(); opt != opts.Opts_.end(); ++opt) {
-            if (opt->Get()->GetName() == name) {
-                opts.Opts_.erase(opt);
-                return;
-            }
-        }
-    }
-} // anonymous namespace
-
 TClientCommandInternalRoot::TClientCommandInternalRoot(const TString& name, const TClientSettings& settings)
     : TClientCommandRoot(name, settings)
 {
@@ -28,7 +17,6 @@ void TClientCommandInternalRoot::Config(TConfig& config) {
     config.Opts->AddLongOption("y-scope", "Scope in which the commands will be executed")
         .RequiredArgument("SCOPE")
         .StoreResult(&config.YScope);
-    RemoveOption(config.Opts->GetOpts(), "svnrevision");
 }
 
 int NewInternalClient(int argc, char** argv) {

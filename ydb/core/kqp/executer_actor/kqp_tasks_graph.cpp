@@ -40,6 +40,10 @@ using namespace NYql::NNodes;
 
 namespace {
 
+bool UsesTableWriteBuffer(const NKikimrKqp::TKqpTableSinkSettings& settings) {
+    return !settings.GetInconsistentTx() && !settings.GetIsOlap();
+}
+
 struct TStageScheduleInfo {
     double StageCost = 0.0;
     ui32 TaskCount = 0;
@@ -3502,9 +3506,7 @@ bool TKqpTasksGraph::StageNeedsLocalPlacement(const NKqpProto::TKqpPhyStage& sta
 
         const auto& settings = GetEffectiveTableSinkSettings(intSink, stageInfo);
 
-        // Mirrors FillKqpTableSinkSettings: the buffer actor is attached (and thus the local-node requirement) exactly
-        // for consistent-tx, non-OLAP writes.
-        if (!settings.GetInconsistentTx() && !settings.GetIsOlap()) {
+        if (UsesTableWriteBuffer(settings)) {
             return true;
         }
     }
@@ -3536,8 +3538,19 @@ void TKqpTasksGraph::FillKqpTableSinkSettings(NKikimrKqp::TKqpTableSinkSettings&
         settings.SetLockTxId(*lockTxId);
         settings.SetLockNodeId(GetMeta().ExecuterId.NodeId());
     }
-    if (!settings.GetInconsistentTx() && !settings.GetIsOlap()) {
+    if (UsesTableWriteBuffer(settings)) {
         ActorIdToProto(BufferActorId, settings.MutableBufferActorId());
+
+        const auto sinkPosition = std::lower_bound(
+            internalSinksOrder.begin(),
+            internalSinksOrder.end(),
+            std::make_pair(task.StageId.TxId, settings.GetPriority()));
+        YDB_LOG_ENSURE(sinkPosition != internalSinksOrder.end()
+                && sinkPosition->first == task.StageId.TxId
+                && sinkPosition->second == settings.GetPriority());
+        settings.SetPriority(std::distance(internalSinksOrder.begin(), sinkPosition));
+    } else {
+        settings.SetPriority(0);
     }
     if (!settings.GetInconsistentTx() && GetMeta().Snapshot.IsValid()) {
         settings.MutableMvccSnapshot()->SetStep(GetMeta().Snapshot.Step);
@@ -3560,16 +3573,6 @@ void TKqpTasksGraph::FillKqpTableSinkSettings(NKikimrKqp::TKqpTableSinkSettings&
                 settings.SetQuerySpanId(effectiveSpanId);
             }
         }
-
-    const auto *sinkPosition = std::lower_bound(
-        internalSinksOrder.begin(),
-        internalSinksOrder.end(),
-        std::make_pair(task.StageId.TxId, settings.GetPriority()));
-    YDB_LOG_ENSURE(sinkPosition != internalSinksOrder.end()
-            && sinkPosition->first == task.StageId.TxId
-            && sinkPosition->second == settings.GetPriority());
-
-    settings.SetPriority(std::distance(internalSinksOrder.begin(), sinkPosition));
 }
 
 void TKqpTasksGraph::BuildInternalSinks(const NKqpProto::TKqpSink& sink, const TStageInfo& stageInfo, const std::vector<std::pair<ui64, i64>>& internalSinksOrder, TKqpTasksGraph::TTaskType& task) const {
@@ -3973,7 +3976,11 @@ std::vector<std::pair<ui64, i64>> TKqpTasksGraph::BuildInternalSinksPriorityOrde
             const auto& stageInfo = GetStageInfo(MakeStageId(txIdx, stageIdx));
 
             auto addSink = [&stageInfo, &order, txIdx](const NKqpProto::TKqpInternalSink& intSink) {
-                order.emplace_back(txIdx, GetEffectiveTableSinkSettings(intSink, stageInfo).GetPriority());
+                const auto& settings = GetEffectiveTableSinkSettings(intSink, stageInfo);
+                // The buffer starts tasks only once their priorities form a contiguous sequence from zero.
+                if (UsesTableWriteBuffer(settings)) {
+                    order.emplace_back(txIdx, settings.GetPriority());
+                }
             };
 
             if (stage.SinksSize() > 0) {

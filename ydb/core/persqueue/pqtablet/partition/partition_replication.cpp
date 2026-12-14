@@ -23,6 +23,16 @@ void TPartition::Handle(TEvPQ::TEvReplicationData::TPtr& ev, const TActorContext
         return;
     }
 
+    if (const auto& tabletConfig = ev->Get()->TabletConfig; tabletConfig.Defined()) {
+        auto request = MakeHolder<TEvPQ::TEvApplyReplicationConfig>();
+        *request->Record.MutableTabletConfig() = *tabletConfig;
+        ctx.Send(TabletActorId, request.Release());
+    }
+
+    if (ev->Get()->OffsetsByConsumers.empty() && !ev->Get()->MirroredOffset.Defined()) {
+        return;
+    }
+
     if (PendingReplicationData) {
         auto& pending = *(*PendingReplicationData)->Get();
         for (const auto& [consumer, offset] : ev->Get()->OffsetsByConsumers) {
@@ -155,33 +165,43 @@ void TPartition::RestoreReadSessionActor(TUserInfo& userInfo, const TString& ses
         {"readSessionActor", readSessionActor});
 
     if (userInfo.Type == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION) {
-        SendOffsetsToReplicationConsumer(ctx);
+        SendDataToReplicationConsumers(ctx);
     }
 }
 
-void TPartition::SendOffsetsToReplicationConsumer(const TActorContext& ctx, TConstArrayRef<const TUserInfo*> userInfos) {
-    NKikimrPQ::TReplicationDataPayload replicationData;
-    if (userInfos.empty()) {
-        for (const auto& [consumer, info] : UsersInfoStorage->ViewAll()) {
-            (*replicationData.MutableOffsetsByConsumers())[consumer] = info.Offset;
-        }
-    }
-
-    for (const auto* userInfo : userInfos) {
-        (*replicationData.MutableOffsetsByConsumers())[userInfo->User] = userInfo->Offset;
-    }
-    const TString payload = replicationData.SerializeAsString();
+void TPartition::SendDataToReplicationConsumers(const TActorContext& ctx, bool sendSchema,
+                                               TConstArrayRef<const TUserInfo*> userInfos) {
+    TMaybe<TString> payload;
     for (const auto& [consumer, info] : UsersInfoStorage->ViewAll()) {
         if (info.Type != NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION
             || info.Session.empty() || !info.ReadSessionActor) {
             continue;
+        }
+        if (!payload) {
+            NKikimrPQ::TReplicationDataPayload replicationData;
+            if (userInfos.empty()) {
+                for (const auto& [name, userInfo] : UsersInfoStorage->ViewAll()) {
+                    (*replicationData.MutableOffsetsByConsumers())[name] = userInfo.Offset;
+                }
+            }
+
+            for (const auto* userInfo : userInfos) {
+                (*replicationData.MutableOffsetsByConsumers())[userInfo->User] = userInfo->Offset;
+            }
+
+            if (sendSchema) {
+                *replicationData.MutableConfig() = Config;
+                replicationData.MutableConfig()->MutablePartitionConfig()->ClearMirrorFrom();
+            }
+
+            payload = replicationData.SerializeAsString();
         }
         auto event = MakeHolder<TEvPersQueue::TEvReplicationData>();
         event->Record.SetPartitionId(Partition.OriginalPartitionId);
         event->Record.SetSession(info.Session);
         event->Record.SetGeneration(info.Generation);
         event->Record.SetStep(info.Step);
-        event->Record.SetPayload(payload);
+        event->Record.SetPayload(*payload);
         event->Record.SetPartitionSessionId(info.PartitionSessionId);
         ctx.Send(info.ReadSessionActor, event.Release());
     }

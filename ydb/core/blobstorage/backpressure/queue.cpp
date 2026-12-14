@@ -55,14 +55,14 @@ TBlobStorageQueue::~TBlobStorageQueue() {
     *QueueWindowSize -= WindowSize;
 }
 
-void TBlobStorageQueue::UpdateCostModel(TInstant now, const NKikimrBlobStorage::TVDiskCostSettings& settings,
-        const TBlobStorageGroupType& type) {
-    TCostModel newCostModel(settings, type);
+bool TBlobStorageQueue::UpdateCostModel(TInstant now, TCostModel newCostModel) {
+    CostSettingsUpdate = now + TDuration::Minutes(1);
     if (newCostModel != *CostModel) {
         CostModel = std::make_shared<const TCostModel>(std::move(newCostModel));
         InvalidateCosts();
+        return true;
     }
-    CostSettingsUpdate = now + TDuration::Minutes(1);
+    return false;
 }
 
 void TBlobStorageQueue::InvalidateCosts() {
@@ -129,6 +129,7 @@ void TBlobStorageQueue::SendToVDisk(const TActorContext& ctx, const TActorId& re
     const TInstant now = ctx.Now();
 
     const bool sendMeCostSettings = now >= CostSettingsUpdate;
+    const TMonotonic costSettingsRequestedAt = sendMeCostSettings ? ctx.Monotonic() : TMonotonic::Zero();
 
     for (auto it = Queues.Waiting.begin(); !Paused && it != Queues.Waiting.end(); ) {
         Y_ABORT_UNLESS(it == Queues.Waiting.begin());
@@ -225,6 +226,7 @@ void TBlobStorageQueue::SendToVDisk(const TActorContext& ctx, const TActorId& re
         InFlightCost += item.Cost;
 
         // move item to in-flight queue
+        item.CostSettingsRequestedAt = costSettingsRequestedAt;
         SetItemQueue(item, EItemQueue::InFlight);
         const bool inserted = InFlightLookup.emplace(std::make_pair(item.SequenceId, item.MsgId), it).second;
         Y_ABORT_UNLESS(inserted);
@@ -272,8 +274,13 @@ void TBlobStorageQueue::ReplyWithError(TItem& item, NKikimrProto::EReplyStatus s
     ++*QueueItemsRejected;
 }
 
-bool TBlobStorageQueue::Expecting(ui64 msgId, ui64 sequenceId) const {
-    return InFlightLookup.count(std::make_pair(sequenceId, msgId));
+bool TBlobStorageQueue::Expecting(ui64 msgId, ui64 sequenceId, TMonotonic& costSettingsRequestedAt) const {
+    const auto it = InFlightLookup.find(std::make_pair(sequenceId, msgId));
+    if (it == InFlightLookup.end()) {
+        return false;
+    }
+    costSettingsRequestedAt = it->second->CostSettingsRequestedAt;
+    return true;
 }
 
 bool TBlobStorageQueue::OnResponse(ui64 msgId, ui64 sequenceId, ui64 cookie, TActorId *outSender, ui64 *outCookie,

@@ -41,7 +41,6 @@ bool IsReplicationSupport(const NKikimrSchemeOp::TCdcStreamDescription& streamDe
 bool ShouldUseKeyRangePartitioning(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc, const TFeatureFlags& featureFlags) {
     return featureFlags.GetEnableCdcKeyRangePartitioning()
         && streamDesc.GetResolvedTimestampsIntervalMs() > 0
-        && !streamDesc.GetSchemaChanges()
         && IsReplicationSupport(streamDesc, "supports_key_range_autopartitioning");
 }
 
@@ -52,9 +51,7 @@ public:
     explicit TPropose(TOperationId id)
         : OperationId(id)
     {
-        IgnoreMessages({
-            TEvHive::TEvCreateTabletReply::EventType,
-        });
+        IgnoreMessages({});
     }
 
     bool ProgressState(TOperationContext& context) override {
@@ -108,12 +105,12 @@ private:
 }; // TPropose
 
 class TNewCdcStream: public TSubOperation {
+    static TTxState::ETxState NextState() {
+        return TTxState::Propose;
+    }
+
     TTxState::ETxState NextState(TTxState::ETxState state) const override {
         switch (state) {
-        case TTxState::CreateParts:
-            return TTxState::ConfigureParts;
-        case TTxState::ConfigureParts:
-            return TTxState::Propose;
         case TTxState::Propose:
             return TTxState::Done;
         default:
@@ -123,10 +120,6 @@ class TNewCdcStream: public TSubOperation {
 
     TSubOperationState::TPtr SelectStateFunc(TTxState::ETxState state) override {
         switch (state) {
-        case TTxState::CreateParts:
-            return MakeHolder<TCreateParts>(OperationId);
-        case TTxState::ConfigureParts:
-            return MakeHolder<TConfigureParts>(OperationId);
         case TTxState::Propose:
             return MakeHolder<TPropose>(OperationId);
         case TTxState::Done:
@@ -296,9 +289,9 @@ public:
             return result;
         }
 
-        if (streamDesc.HasPartitioningMode() || streamDesc.HasAggregatorTabletId()) {
+        if (streamDesc.HasPartitioningMode()) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                "PartitioningMode and AggregatorTabletId are assigned by SchemeShard and cannot be set in a request");
+                "PartitioningMode is assigned by SchemeShard and cannot be set in a request");
             return result;
         }
 
@@ -422,7 +415,7 @@ public:
 
         context.OnComplete.ActivateTx(OperationId);
 
-        SetState(txState.State);
+        SetState(NextState());
         return result;
     }
 
@@ -1042,26 +1035,6 @@ bool FillBoundaries(const TTableInfo& table, const NKikimrSchemeOp::TCreateCdcSt
 
 } // anonymous
 
-TConfigureParts::TConfigureParts(TOperationId id)
-    : OperationId(id)
-{
-    IgnoreMessages({
-        TEvHive::TEvCreateTabletReply::EventType,
-    });
-}
-
-bool TConfigureParts::ProgressState(TOperationContext& context) {
-    YDB_LOG_INFO_CTX(context.Ctx, "");
-
-    const auto* txState = context.SS->FindTx(OperationId);
-    Y_ABORT_UNLESS(txState);
-    Y_ABORT_UNLESS(txState->TxType == TTxState::TxCreateCdcStream || txState->TxType == TTxState::TxRotateCdcStream);
-
-    NIceDb::TNiceDb db(context.GetDB());
-    context.SS->ChangeTxState(db, OperationId, TTxState::Propose);
-    return true;
-}
-
 std::variant<TStreamPaths, ISubOperation::TPtr> DoNewStreamPathChecks(
     const TOperationContext& context,
     const TOperationId& opId,
@@ -1181,6 +1154,11 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
     }
 
     if (!context.SS->CheckLocks(tablePath.Base()->PathId, tx, errStr)) {
+        return {CreateReject(opId, NKikimrScheme::StatusMultipleModifications, errStr)};
+    }
+
+    // This name skips the index alter below, which is what checks the base table lock.
+    if (streamName.EndsWith("_continuousBackupImpl") && !NCdcStreamAtTable::CheckIndexBaseLock(tx, workingDirPath, context, errStr)) {
         return {CreateReject(opId, NKikimrScheme::StatusMultipleModifications, errStr)};
     }
 

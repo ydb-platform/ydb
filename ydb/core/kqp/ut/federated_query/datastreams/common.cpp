@@ -198,6 +198,7 @@ std::shared_ptr<TKikimrRunner> TStreamingTestFixture::GetKikimrRunner() {
         }
 
         featureFlags.SetDisableOldSecretCreation(false);
+        featureFlags.SetDisableOldSecrets(false);
         featureFlags.SetEnableStreamingQueries(true);
         featureFlags.SetEnableSchemaSecrets(true);
 
@@ -1368,10 +1369,12 @@ void TTestTopicLoader::WriteMessages() {
     Schedule(TDuration::Zero(), new TEvents::TEvWakeup());
 }
 
-TTabletKiller::TTabletKiller(ui64 tabletId, TDuration killerInterval)
+TTabletKiller::TTabletKiller(ui64 tabletId, TDuration killerInterval, ui32 restartCount)
     : TabletId(tabletId)
     , KillerInterval(killerInterval)
+    , RemainingRestarts(restartCount)
 {
+    Y_ABORT_UNLESS(RemainingRestarts);
 }
 
 void TTabletKiller::Bootstrap() {
@@ -1379,9 +1382,13 @@ void TTabletKiller::Bootstrap() {
     Schedule(KillerInterval, new TEvents::TEvWakeup());
 }
 
-void TTabletKiller::KillTablet() const {
+void TTabletKiller::KillTablet() {
     RestartTablet(*ActorContext().ActorSystem(), TabletId);
-    Schedule(KillerInterval, new TEvents::TEvWakeup());
+    if (--RemainingRestarts) {
+        Schedule(KillerInterval, new TEvents::TEvWakeup());
+    } else {
+        PassAway();
+    }
 }
 
 void TStreamingTestFixture::WaitForClassifierPropagation(const TString& poolId) {

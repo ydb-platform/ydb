@@ -16,8 +16,8 @@ bool HasProperty(ui32 props, ui32 property) {
     return (props & property) == property;
 }
 
-std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrusivePtr<TOpRoot>>& roots) {
-    TExplainContext explain;
+std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrusivePtr<TOpRoot>>& roots, bool enableCompilerOptimizations) {
+    TExplainContext explain(enableCompilerOptimizations);
     ui64 counter = 0;
     ui32 operatorIdx = 0;
     THashMap<IOperator*, ui32> operatorIds;
@@ -30,7 +30,9 @@ std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrus
     }
 
     if (roots.size()==1) {
-        return std::make_pair(executionJsons[0], explainJsons[0]);
+        return std::make_pair(
+            enableCompilerOptimizations ? std::move(executionJsons[0]) : executionJsons[0],
+            enableCompilerOptimizations ? std::move(explainJsons[0]) : explainJsons[0]);
     } else {
         NJson::TJsonValue execResult;
         execResult["PlanNodeId"] = counter++;
@@ -39,9 +41,9 @@ std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrus
 
         auto execList = NJson::TJsonValue(NJson::EJsonValueType::JSON_ARRAY);
         for (auto & execJson : executionJsons) {
-            execList.AppendValue(execJson);
+            execList.AppendValue(enableCompilerOptimizations ? std::move(execJson) : execJson);
         }
-        execResult["Plans"] = execList;
+        execResult["Plans"] = enableCompilerOptimizations ? std::move(execList) : execList;
 
         NJson::TJsonValue explainResult;
         explainResult["PlanNodeId"] = counter++;
@@ -50,11 +52,13 @@ std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrus
 
         auto explainList = NJson::TJsonValue(NJson::EJsonValueType::JSON_ARRAY);
         for (auto & explainJson : explainJsons) {
-            explainList.AppendValue(explainJson);
+            explainList.AppendValue(enableCompilerOptimizations ? std::move(explainJson) : explainJson);
         }
-        explainResult["Plans"] = explainList;
+        explainResult["Plans"] = enableCompilerOptimizations ? std::move(explainList) : explainList;
 
-        return std::make_pair(execResult, explainResult);
+        return std::make_pair(
+            enableCompilerOptimizations ? std::move(execResult) : execResult,
+            enableCompilerOptimizations ? std::move(explainResult) : explainResult);
     }
 }
 } // namespace
@@ -235,24 +239,34 @@ void TRuleBasedStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
     Y_ENSURE(numMatches < maxNumOfMatches);
 }
 
-TExprNode::TPtr TRuleBasedOptimizer::Optimize(const TVector<TIntrusivePtr<TOpRoot>>& roots, TRBOContext& rboCtx) {
+TExprNode::TPtr TRuleBasedOptimizer::Optimize(TVector<TIntrusivePtr<TOpRoot>>& roots, TRBOContext& rboCtx,
+                                              const TCheckpointHandler& onCheckpoint, bool restoredFromSnapshot) {
     bool needToLog = NYql::NLog::YqlLogger().NeedToLog(NYql::NLog::EComponent::CoreDq, NYql::NLog::ELevel::TRACE);
     auto& ctx = rboCtx.ExprCtx;
     auto* trace = rboCtx.GetCompileTrace();
     auto stageIds = std::make_shared<TStageIdAllocator>();
+    Y_ENSURE(!restoredFromSnapshot || SnapshotCheckpoint, "A restored plan needs the snapshot checkpoint");
+    const size_t firstStage = restoredFromSnapshot ? *SnapshotCheckpoint : 0;
 
-    for (auto & rootPtr : roots) {
-        auto & root = *rootPtr;
-        root.PlanProps.StageGraph.SetIdAllocator(stageIds);
-        SubmitInitialPlanTrace(root, rboCtx);
+    for (size_t rootIndex = 0; rootIndex < roots.size(); ++rootIndex) {
+        roots[rootIndex]->PlanProps.StageGraph.SetIdAllocator(stageIds);
+        SubmitInitialPlanTrace(*roots[rootIndex], rboCtx);
 
         if (needToLog) {
-            YQL_CLOG(TRACE, CoreDq) << "Original plan:\n" << root.PlanToString(ctx);
+            YQL_CLOG(TRACE, CoreDq) << "Original plan:\n" << roots[rootIndex]->PlanToString(ctx);
         }
 
         {
             TCompileTraceScope rulesTraceScope(trace, TCompileTraceLevels::Phase, "Rule-based optimization");
-            for (const auto& stage : Stages) {
+            for (size_t stageIndex = firstStage; stageIndex < Stages.size(); ++stageIndex) {
+                if (onCheckpoint && stageIndex == SnapshotCheckpoint) {
+                    if (auto replacement = onCheckpoint(rootIndex, *roots[rootIndex])) {
+                        replacement->PlanProps.StageGraph.SetIdAllocator(stageIds);
+                        roots[rootIndex] = std::move(replacement);
+                    }
+                }
+                auto& root = *roots[rootIndex];
+                const auto& stage = Stages[stageIndex];
                 TCompileTraceScope traceScope(trace, TCompileTraceLevels::Step, "RBO stage: ", stage->StageName);
                 if (rboCtx.NeedToLog()) {
                     rboCtx.TraceLog.stage(std::string(stage->StageName.c_str()));
@@ -272,6 +286,7 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(const TVector<TIntrusivePtr<TOpRoo
         }
 
         TCompileTraceScope finalizeTraceScope(trace, TCompileTraceLevels::Step, "Finalize new RBO operators");
+        auto& root = *roots[rootIndex];
         auto convertProps = ERuleProperties::RequireParents | ERuleProperties::RequireStatistics
             | ERuleProperties::RequireLiveness | ERuleProperties::RequireTypes;
         ComputeRequiredProps(root, convertProps, rboCtx, "Physical plan generaion");
@@ -290,9 +305,10 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(const TVector<TIntrusivePtr<TOpRoo
 
     {
         TCompileTraceScope traceScope(trace, TCompileTraceLevels::Step, "Build plan JSON");
-        auto [execJson, explainJson] = BuildPlans(roots);
-        rboCtx.ExecutionJson = execJson;
-        rboCtx.ExplainJson = explainJson;
+        const bool enableCompilerOptimizations = rboCtx.KqpCtx.Config->GetEnableCompilerOptimizations();
+        auto [execJson, explainJson] = BuildPlans(roots, enableCompilerOptimizations);
+        rboCtx.ExecutionJson = enableCompilerOptimizations ? std::move(execJson) : execJson;
+        rboCtx.ExplainJson = enableCompilerOptimizations ? std::move(explainJson) : explainJson;
     }
 
     return ConvertToPhysical(roots, rboCtx);

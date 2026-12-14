@@ -853,6 +853,12 @@ Y_UNIT_TEST_SUITE(BridgeRemovePile) {
         UNIT_ASSERT_C(!info.RingsSize() && !info.HasBridgeProxyGroupId(), info.DebugString());
         UNIT_ASSERT_C(NBridge::GetGroupPile(info.GetBridgeGroupState(), TBridgePileId::FromPileIndex(1)),
             info.DebugString());
+        NKikimrBlobStorage::TConfigRequest request;
+        request.AddCommand()->MutableSanitizeGroup()->SetGroupId(groupId);
+        const auto response = env.Invoke(request);
+        UNIT_ASSERT_C(!response.GetSuccess(), response.ShortDebugString());
+        UNIT_ASSERT_STRING_CONTAINS(response.GetErrorDescription(), "Group has no VDisks to sanitize");
+
         checker.Write(groupId, nodeId);
         checker.CheckAll(nodeId);
         CheckPileData(env, checker, 1, nodeId);

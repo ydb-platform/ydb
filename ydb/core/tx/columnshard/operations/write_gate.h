@@ -15,6 +15,7 @@
 namespace NKikimr::NColumnShard {
 
 class TCountersManager;
+class TMediatorTime;
 class TOperationsManager;
 class TSpaceWatcher;
 class TTablesManager;
@@ -38,7 +39,7 @@ public:
 
     struct TWritesOfLock {
         // not started yet: no write operation
-        std::vector<TWriteTask> WaitingForCompaction;
+        std::vector<TWriteTask> QueuedWrites;
         // started: the write operation exists
         std::vector<NOlap::TEvPassWriteGate::TPtr> WaitingForLoadedPortions;
     };
@@ -50,6 +51,7 @@ private:
     const TTablesManager& TablesManager;
     const TOperationsManager& OperationsManager;
     const TSpaceWatcher& SpaceWatcher;
+    const TMediatorTime& MediatorTime;
     const TCountersManager& Counters;
     const ui64 TabletId;
     std::set<TWriteTask> WriteQueue;
@@ -75,11 +77,13 @@ private:
 
 public:
     TWriteGate(const NTabletFlatExecutor::NFlatExecutorSetup::IExecutor& executor, const TTablesManager& tablesManager,
-        const TOperationsManager& operationsManager, const TSpaceWatcher& spaceWatcher, const TCountersManager& counters, const ui64 tabletId)
+        const TOperationsManager& operationsManager, const TSpaceWatcher& spaceWatcher, const TMediatorTime& mediatorTime,
+        const TCountersManager& counters, const ui64 tabletId)
         : Executor(executor)
         , TablesManager(tablesManager)
         , OperationsManager(operationsManager)
         , SpaceWatcher(spaceWatcher)
+        , MediatorTime(mediatorTime)
         , Counters(counters)
         , TabletId(tabletId)
     {

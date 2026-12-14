@@ -65,9 +65,9 @@ TUnboxedValue GetElement(const TUnboxedValue& item, const TStructType* itemType,
 
 struct TSetup {
     TSetup()
-        : PgmBuilder(TypeEnv, *FunctionRegistry)
-        , Alloc(__LOCATION__)
+        : Alloc(__LOCATION__)
         , TypeEnv(Alloc)
+        , PgmBuilder(TypeEnv, *FunctionRegistry)
         , ExptCtx()
         , Compiler()
         , BuildCtx(Compiler, PgmBuilder, ExptCtx)
@@ -153,6 +153,10 @@ struct TSetup {
         return static_cast<TStructType*>(PgmBuilder.NewStructType(tmp));
     }
 
+private:
+    TScopedAlloc Alloc;
+    TTypeEnvironment TypeEnv;
+
 public:
     TProgramBuilder PgmBuilder;
 
@@ -168,9 +172,6 @@ private:
         return graph;
     }
 
-    TScopedAlloc Alloc;
-
-    TTypeEnvironment TypeEnv;
     NYql::TExprContext ExptCtx;
     NYql::NCommon::TMkqlCommonCallableCompiler Compiler;
     NYql::NCommon::TMkqlBuildContext BuildCtx;

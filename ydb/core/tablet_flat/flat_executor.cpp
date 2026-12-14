@@ -148,7 +148,7 @@ static TActorActivityType DetectOwnerActivityType(NFlatExecutorSetup::ITablet* o
 TExecutor::TExecutor(
         NFlatExecutorSetup::ITablet* owner,
         const TActorId& ownerActorId)
-    : TActor(&TThis::StateInit)
+    : TActorWithExceptionHandler(&TThis::StateInit)
     , Time(TAppData::TimeProvider)
     , Owner(owner)
     , OwnerActorId(ownerActorId)
@@ -2098,7 +2098,8 @@ TExecutor::TLeaseCommit* TExecutor::AddLeaseConfirm() {
     TLeaseCommit* lease = &LeaseCommits.emplace_back(0, ts, ts + LeaseDuration, ++LeaseCommitsCounter);
     lease->ByEndIterator = LeaseCommitsByEnd.emplace(lease->LeaseEnd, lease);
 
-    Send(Owner->Tablet(), new TEvTablet::TEvConfirmLeader(Owner->TabletID(), Generation()), 0, lease->Cookie);
+    Send(Owner->Tablet(), new TEvTablet::TEvConfirmLeader(Owner->TabletID(), Generation(), LeaseDuration), 0,
+        lease->Cookie);
 
     return lease;
 }
@@ -5510,6 +5511,8 @@ THolder<TDirectPartWriter> TExecutor::BeginWritePart(ui32 tableId)
 
             cfg.Writer.ChannelsShares = NUtil::TChannelsShares(Database->Counters().NormalizedFreeSpaceShareByChannel);
 
+            cfg.Layout.Layout.KeyIndexInDescriptor = family.KeyIndexInDescriptor;
+            cfg.Layout.Layout.GroupIndexesInDescriptor = family.GroupIndexesInDescriptor;
             descriptorChannel = room->Main;
         }
     }

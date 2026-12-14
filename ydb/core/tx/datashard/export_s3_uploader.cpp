@@ -480,6 +480,9 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
         MultiPart = MultiPart || !Last;
         ev->Get()->Buffer.AsString(Buffer);
         DataChecksum = std::move(ev->Get()->Checksum);
+        if (Last) {
+            DataDigest = std::move(ev->Get()->DataDigest);
+        }
 
         UploadData();
     }
@@ -535,6 +538,14 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
         this->Send(Client, new TEvExternalStorage::TEvCreateMultipartUploadRequest(request));
     }
 
+    void AbortMultipartUpload() {
+        auto request = Aws::S3::Model::AbortMultipartUploadRequest()
+            .WithKey(CurrentObjectKey)
+            .WithUploadId(*UploadId);
+        this->Send(Client, new TEvExternalStorage::TEvAbortMultipartUploadRequest(request));
+        this->Become(&TThis::StateAbortMultipartUpload);
+    }
+
     void Handle(TEvDataShard::TEvS3Upload::TPtr& ev) {
         auto& upload = ev->Get()->Upload;
 
@@ -542,6 +553,10 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
             {"upload", upload});
 
         if (!upload) {
+            if (UploadId) {
+                Error = "Multipart upload no longer accepts this completion request";
+                return PassAway();
+            }
             CreateMultipartUpload();
         } else if (ForceNewUpload) {
             ForceNewUpload = false;
@@ -567,6 +582,10 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
                     return UploadData();
 
                 case TS3Upload::EStatus::Complete: {
+                    DataDigest = std::move(upload->DataDigest);
+                    if (ComputeDataDigest && DataDigest.empty()) {
+                        return Finish(false, "Completed multipart upload has no table digest");
+                    }
                     CurrentObjectKey = Settings.GetDataKey(DataFormat, CompressionCodec);
                     Parts = std::move(upload->Parts);
 
@@ -592,11 +611,7 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
                         Error = "<empty>";
                     }
 
-                    auto request = Aws::S3::Model::AbortMultipartUploadRequest()
-                        .WithKey(CurrentObjectKey)
-                        .WithUploadId(*UploadId);
-                    this->Send(Client, new TEvExternalStorage::TEvAbortMultipartUploadRequest(request));
-                    break;
+                    return AbortMultipartUpload();
                 }
             }
         }
@@ -671,6 +686,19 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
             {"key", CurrentObjectKey},
             {"error", error});
         if (error.GetErrorType() == Aws::S3::S3Errors::NO_SUCH_UPLOAD) {
+            if (ComputeDataDigest) {
+                // An object at this key may belong to a previous export
+                if (Attempt < Retries) {
+                    ForceNewUpload = true;
+                    UploadId.Clear();
+                    return Retry();
+                }
+                Error = TStringBuilder()
+                    << "Cannot verify multipart upload completion after NoSuchUpload: '"
+                    << CurrentObjectKey
+                    << "'";
+                return PassAway();
+            }
             CurrentObjectKey = Settings.GetDataKey(DataFormat, CompressionCodec);
             // ListObjects orders prefix matches lexicographically, so the exact key, if present, is first.
             auto request = Aws::S3::Model::ListObjectsRequest()
@@ -753,7 +781,6 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
             {"key", CurrentObjectKey},
             {"error", error});
         if (CanRetry(error)) {
-            UploadId.Clear(); // force getting info after restart
             Retry();
         } else {
             Y_ENSURE(Error);
@@ -843,8 +870,9 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
             PassAway();
         } else {
             if (success) {
-                this->Send(DataShard, new TEvDataShard::TEvChangeS3UploadStatus(this->SelfId(), TxId,
-                    TS3Upload::EStatus::Complete, std::move(Parts)));
+                this->Send(DataShard, new TEvDataShard::TEvChangeS3UploadStatus(
+                    this->SelfId(), TxId, TS3Upload::EStatus::Complete, std::move(Parts),
+                    *UploadId, std::move(DataDigest)));
             } else {
                 this->Send(DataShard, new TEvDataShard::TEvChangeS3UploadStatus(this->SelfId(), TxId,
                     TS3Upload::EStatus::Abort, *Error));
@@ -859,7 +887,12 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
         }
 
         if (Scanner) {
-            this->Send(Scanner, new TEvExportScan::TEvFinish(Error.Empty(), Error.GetOrElse(TString())));
+            auto event =
+                MakeHolder<TEvExportScan::TEvFinish>(Error.Empty(), Error.GetOrElse(TString()));
+            if (ComputeDataDigest && Error.Empty()) {
+                event->DataDigest = std::move(DataDigest);
+            }
+            this->Send(Scanner, std::move(event));
         }
 
         this->Send(Client, new TEvents::TEvPoisonPill());
@@ -910,6 +943,7 @@ public:
         , Scheme(std::move(scheme))
         , Changefeeds(std::move(changefeeds))
         , Metadata(std::move(metadata))
+        , ComputeDataDigest(task.GetComputeTableChecksum())
         , Permissions(std::move(permissions))
         , Retries(task.GetNumberOfRetries())
         , Attempt(0)
@@ -1049,6 +1083,17 @@ public:
         }
     }
 
+    STATEFN(StateAbortMultipartUpload) {
+        YDB_LOG_CREATE_CONTEXT(LogPrefix(),
+            {"actorState", "StateAbortMultipartUpload"});
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvExternalStorage::TEvAbortMultipartUploadResponse, Handle);
+            sFunc(TEvents::TEvWakeup, AbortMultipartUpload);
+        default:
+            return StateBase(ev);
+        }
+    }
+
 private:
     NWrappers::IExternalStorageConfig::TPtr ExternalStorageConfig;
     TStorageSettings Settings;
@@ -1065,6 +1110,8 @@ private:
     const TMaybe<Ydb::Table::CreateTableRequest> Scheme;
     const TVector<TChangefeedExportDescriptions> Changefeeds;
     const TString Metadata;
+    const bool ComputeDataDigest;
+    TString DataDigest;
     const TMaybe<Ydb::Scheme::ModifyPermissionsRequest> Permissions;
 
     const ui32 Retries;
@@ -1140,6 +1187,7 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
     metadata.SetVersion(Task.GetEnableChecksums() ? 1 : 0);
     metadata.SetEnablePermissions(Task.GetEnablePermissions());
     metadata.SetSourceDatabase(Task.GetSourceDatabase());
+    metadata.SetTableChecksumEnabled(Task.GetComputeTableChecksum());
 
     TVector<TChangefeedExportDescriptions> changefeeds;
     // Computed by the SchemeShard against the snapshot the export copied, and recorded whether

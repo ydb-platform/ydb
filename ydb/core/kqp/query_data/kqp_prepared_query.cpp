@@ -335,6 +335,13 @@ TPreparedQueryHolder::TPreparedQueryHolder(NKikimrKqp::TPreparedQuery* proto,
                 if (input.GetTypeCase() == NKqpProto::TKqpPhyConnection::kSequencer) {
                     addUnbounded(input.GetSequencer().GetTable().GetPath());
                 }
+
+                if (input.HasVectorSearch()) {
+                    const auto& vectorSearch = input.GetVectorSearch();
+                    addUnbounded(vectorSearch.GetTable().GetPath());
+                    addUnbounded(vectorSearch.GetLevelTable().GetPath());
+                    addUnbounded(vectorSearch.GetPostingTable().GetPath());
+                }
             }
 
             for (const auto& source : stage.GetSources()) {
@@ -350,7 +357,14 @@ TPreparedQueryHolder::TPreparedQueryHolder(NKikimrKqp::TPreparedQuery* proto,
 
                 if (source.GetTypeCase() == NKqpProto::TKqpSource::kFullTextSource) {
                     access.HasOltpRead = true;
-                    addUnbounded(source.GetFullTextSource().GetTable().GetPath());
+                    const auto& fullText = source.GetFullTextSource();
+                    addUnbounded(fullText.GetTable().GetPath());
+                    for (const auto& indexTable : fullText.GetIndexTables()) {
+                        addUnbounded(indexTable.GetTable().GetPath());
+                    }
+                    if (fullText.HasUniqueIndexImplTable()) {
+                        addUnbounded(fullText.GetUniqueIndexImplTable().GetTable().GetPath());
+                    }
                 }
             }
 

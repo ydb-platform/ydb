@@ -7,11 +7,11 @@ ADDINCL(
 SRCS(
     compile_mkql.cpp
     default_runtime_settings.cpp
+    exception.cpp
     fwd.cpp
     inspect_input.cpp
     interface.cpp
     logger_init.cpp
-    names.cpp
     processor_mode.cpp
     program_factory.cpp
     transformations/align_output_schema.cpp
@@ -23,6 +23,7 @@ SRCS(
     transformations/utils.cpp
     type_from_schema.cpp
     worker.cpp
+    worker_abi.cpp
     worker_factory.cpp
     wrappers.cpp
 )
@@ -52,6 +53,7 @@ PEERDIR(
     yql/essentials/providers/common/mkql
     yql/essentials/providers/common/provider
     yql/essentials/providers/common/schema/expr
+    yql/essentials/providers/common/schema/mkql
     yql/essentials/providers/common/udf_resolve
     yql/essentials/providers/common/arrow_resolve
     yql/essentials/providers/config

@@ -1,6 +1,10 @@
 #include "blobstorage_pdisk_requestimpl.h"
 #include "blobstorage_pdisk_completion_impl.h"
 
+#include <util/generic/hash_set.h>
+
+#include <vector>
+
 namespace NKikimr {
 namespace NPDisk {
 
@@ -151,6 +155,12 @@ void TChunkReadPiece::OnSuccessfulDestroy(TActorSystem* actorSystem) {
     }
 }
 
+void TChunkForget::DeduplicateChunks() {
+    if (ForgetChunks.size() > 1) {
+        THashSet<TChunkIdx> seen(ForgetChunks.size());
+        std::erase_if(ForgetChunks, [&seen](TChunkIdx chunkIdx) { return !seen.insert(chunkIdx).second; });
+    }
+}
 
 } // NPDisk
 } // NKikimr

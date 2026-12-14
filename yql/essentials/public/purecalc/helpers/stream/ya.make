@@ -5,7 +5,7 @@ SRCS(
 )
 
 PEERDIR(
-    yql/essentials/public/purecalc/common
+    yql/essentials/public/purecalc/interface
 )
 
 END()

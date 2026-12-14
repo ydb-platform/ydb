@@ -219,7 +219,7 @@ public:
             case NKikimrProto::ERROR:
             case NKikimrProto::VDISK_ERROR_STATE:
                 FailedGroupDisks += {&Info->GetTopology(), vdiskId};
-                if (!Info->GetTopology().GetQuorumChecker().CheckFailModelForGroup(FailedGroupDisks)) {
+                if (!Info->CheckFailureModelForGroup(FailedGroupDisks)) {
                     return ReplyAndDie(NKikimrProto::ERROR, "failure model exceeded");
                 } else {
                     disk.State = EDiskState::FINISHED;
@@ -269,8 +269,7 @@ public:
                     failedSubgroupDisks |= {&Info->GetTopology(), nodeId};
                 }
             }
-            const TBlobStorageGroupInfo::EBlobState state = Info->GetTopology().GetQuorumChecker().GetBlobState(layout,
-                failedSubgroupDisks);
+            const TBlobStorageGroupInfo::EBlobState state = Info->GetBlobState(id.Hash(), layout, failedSubgroupDisks);
             MustExist = state == TBlobStorageGroupInfo::EBS_FULL;
             switch (state) {
                 case TBlobStorageGroupInfo::EBS_DISINTEGRATED:

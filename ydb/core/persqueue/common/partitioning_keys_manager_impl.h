@@ -5,6 +5,8 @@
 #include <util/generic/vector.h>
 #include <ydb/library/actors/core/log.h>
 
+#include <map>
+
 namespace NKikimr::NPQ {
 
 template <class TKey>
@@ -13,7 +15,8 @@ TBasicPartitioningKeysManager<TKey>::TBasicPartitioningKeysManager(size_t numSke
       Rng(std::random_device{}()),
       InitialWeight(initialWeight)
 {
-    AFL_ENSURE(numSketches > 0)("reason", "numSketches must be greater than 0");
+    YDB_LOG_ENSURE(numSketches > 0,
+        {"reason", "numSketches must be greater than 0"});
     SketchWindowSize = Max(Min(TDuration::Seconds(1), windowSize), windowSize / numSketches);
 }
 
@@ -76,6 +79,34 @@ TKey TBasicPartitioningKeysManager<TKey>::GetMedianKey(TInstant now) {
     }
 
     return NKll::GetQuantile(keysWithWeights, 0.5);
+}
+
+template <class TKey>
+std::optional<TKey> TBasicPartitioningKeysManager<TKey>::FindBalancedSplitKey(TInstant now) {
+    RemoveOldSketches(now);
+
+    std::map<TKey, ui64> keyToWeight;
+    ui64 totalWeight = 0;
+    for (const auto& sketch : Sketches) {
+        for (const auto& level : sketch.Sketch.GetLevels()) {
+            for (const auto& key : level.Items) {
+                keyToWeight[key] += level.Weight;
+                totalWeight += level.Weight;
+            }
+        }
+    }
+
+    ui64 weightBefore = 0;
+    for (const auto& [key, weight] : keyToWeight) {
+        if (weightBefore >= totalWeight - weightBefore - weight) {
+            if (Min(weightBefore, totalWeight - weightBefore) * 100 < totalWeight * MIN_SPLIT_SIDE_WEIGHT_PERCENT) {
+                return std::nullopt;
+            }
+            return key;
+        }
+        weightBefore += weight;
+    }
+    return std::nullopt;
 }
 
 template <class TKey>

@@ -22,7 +22,7 @@ class IPullListWorkerFactory;
 
 class IPushStreamWorkerFactory;
 
-class IWorker;
+class TWorker;
 
 class IPullStreamWorker;
 

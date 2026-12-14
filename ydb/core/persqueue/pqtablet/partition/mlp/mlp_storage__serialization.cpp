@@ -81,8 +81,11 @@ void VarintSerialize(TString& buffer, ui64 value) {
 }
 
 void EnsureAvailable(const char* data, const char* end, size_t size) {
-    AFL_ENSURE(data <= end)("available", std::distance(data, end));
-    AFL_ENSURE(static_cast<size_t>(end - data) >= size)("available", std::distance(data, end))("required", size);
+    YDB_LOG_ENSURE(data <= end,
+        {"available", std::distance(data, end)});
+    YDB_LOG_ENSURE(static_cast<size_t>(end - data) >= size,
+        {"available", std::distance(data, end)},
+        {"required", size});
 }
 
 void VarintDeserialize(const char*& data, const char* end, i64& value) {
@@ -315,14 +318,16 @@ struct TDeserializerWithOffset {
         if (Data == End) {
             return false;
         }
-        AFL_ENSURE(Data < End)("available", std::distance(Data, End));
+        YDB_LOG_ENSURE(Data < End,
+            {"available", std::distance(Data, End)});
 
         ui64 delta;
         VarintDeserialize(Data, End, delta);
         LastOffset += delta;
         offset = LastOffset;
 
-        AFL_ENSURE(Data < End)("reason", "missing item after offset");
+        YDB_LOG_ENSURE(Data < End,
+            {"reason", "missing item after offset"});
         return ItemDeserializer.Deserialize(Data, End, message);
     }
 };
@@ -348,7 +353,8 @@ void DeserializeMetrics(TMetrics& metrics, const NKikimrPQ::TMLPMetrics& storedM
 }
 
 bool TStorage::Initialize(const NKikimrPQ::TMLPStorageSnapshot& snapshot) {
-    AFL_ENSURE(snapshot.GetFormatVersion() == 1)("v", snapshot.GetFormatVersion());
+    YDB_LOG_ENSURE(snapshot.GetFormatVersion() == 1,
+        {"v", snapshot.GetFormatVersion()});
 
     auto& meta = snapshot.GetMeta();
     FirstOffset = meta.GetFirstOffset();
@@ -426,7 +432,8 @@ bool TStorage::Initialize(const NKikimrPQ::TMLPStorageSnapshot& snapshot) {
 }
 
 void TStorage::BuildAndLinkMessageGroups() {
-    AFL_ENSURE(MessageGroups.Groups.empty())("size", MessageGroups.Groups.size()); // multiple calls?
+    YDB_LOG_ENSURE(MessageGroups.Groups.empty(),
+        {"size", MessageGroups.Groups.size()}); // multiple calls?
     auto linkMessage = [this](ui64 offset, TMessage& message) {
         UpdateMessageGroupForNewMessage(offset, message);
     };
@@ -434,7 +441,8 @@ void TStorage::BuildAndLinkMessageGroups() {
 }
 
 bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
-    AFL_ENSURE(wal.GetFormatVersion() == 1)("v", wal.GetFormatVersion());
+    YDB_LOG_ENSURE(wal.GetFormatVersion() == 1,
+        {"v", wal.GetFormatVersion()});
 
     DeserializeMetrics(Metrics, wal.GetMetrics());
 
@@ -469,13 +477,15 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
 
             auto [message, slowZone] = GetMessageInt(offset);
             if (message) {
-                AFL_ENSURE(!slowZone)("o", offset);
+                YDB_LOG_ENSURE(!slowZone,
+                    {"o", offset});
                 SlowMessages.insert_or_assign(offset, *message);
                 continue;
             }
 
             auto it = newMessages.find(offset);
-            AFL_ENSURE(it != newMessages.end())("o", offset);
+            YDB_LOG_ENSURE(it != newMessages.end(),
+                {"o", offset});
             auto& msg = it->second;
             TMessageData msgData = TMessageData{
                 .Status = static_cast<ui32>(EMessageStatus::Unprocessed),
@@ -558,7 +568,8 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
         for (auto diff : wal.GetDeletedFromSlowZone()) {
             offset += diff;
             auto it = SlowMessages.find(offset);
-            AFL_ENSURE(it != SlowMessages.end())("o", offset);
+            YDB_LOG_ENSURE(it != SlowMessages.end(),
+                {"o", offset});
             UpdateMessageGroupForRemovedMessage(offset, it->second);
             removeMessage(it->second);
             SlowMessages.erase(it);

@@ -47,8 +47,9 @@ public:
 
         const bool mappingByIdEnabled = TopicId != 0 && AppData(ctx)->FeatureFlags.GetEnableTopicSourceIdMappingById();
 
-        // The composite key must be unique across all schemeshards.
-        const TString topicUniqueId = ToString(OwnerId) + "+" + ToString(TopicId);
+        const TString topicUniqueId = pqConfig.GetTopicsAreFirstClassCitizen()
+            ? ToString(TopicId)
+            : ToString(OwnerId) + "+" + ToString(TopicId);
         TopicKey = mappingByIdEnabled ? topicUniqueId : TopicName;
         // The fallback to the legacy name-based key is required only when the Id was
         // back-filled by an alter on a pre-existing topic (IdTxStep != 0, the sentinel 0
@@ -119,7 +120,7 @@ public:
         }
 
         KqpSessionId = record.GetResponse().GetSessionId();
-        AFL_ENSURE(!KqpSessionId.empty());
+        YDB_LOG_ENSURE(!KqpSessionId.empty());
 
         return true;
     }
@@ -174,7 +175,7 @@ public:
 
         NYdb::TResultSetParser parser(record.GetResponse().GetYdbResults(0));
         TxId = record.GetResponse().GetTxMeta().id();
-        AFL_ENSURE(!TxId.empty());
+        YDB_LOG_ENSURE(!TxId.empty());
 
         while(parser.TryNextRow()) {
             auto tt = parser.ColumnParser(0).GetOptionalUint32();

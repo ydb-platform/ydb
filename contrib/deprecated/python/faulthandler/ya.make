@@ -27,4 +27,6 @@ RESOURCE_FILES(
     .dist-info/top_level.txt
 )
 
+INCLUDE(peerdir_policy.inc)
+
 END()

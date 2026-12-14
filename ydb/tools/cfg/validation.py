@@ -985,7 +985,11 @@ TEMPLATE_SCHEMA = {
         "resource_broker": {"type": "object"},
         "state_storages": {
             "type": "array",
-            "items": {"type": "object", "properties": {}, "additionalProperties": True},
+            "items": {
+                "type": "object",
+                "properties": {"use_ring_index_for_node_selection": {"type": "boolean"}},
+                "additionalProperties": True,
+            },
         },
         "metering": copy.deepcopy(METERING_SCHEMA),
         "yql_analytics": copy.deepcopy(YQL_SCHEMA),

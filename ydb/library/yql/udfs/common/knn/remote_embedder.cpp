@@ -698,7 +698,7 @@ namespace {
         }
         args->Add<char*>().Name("Model");
         args->Add<char*>().Name("BaseUrl");
-        args->Add<char*>().Name("AuthSecretName");
+        args->Add<char*>().Name("SecretPath");
         if (stream) {
             args->Add<TOptional<ui32>>().Name("BatchSize");
             args->Add<TOptional<ui32>>().Name("MaxTokensPerSecond");

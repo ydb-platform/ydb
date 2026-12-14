@@ -164,6 +164,7 @@ namespace {
 
         void SendPartsOnMain(const TActorId& selfId, TVector<TPart>& parts) {
             THashMap<TVDiskID, std::unique_ptr<TEvBlobStorage::TEvVMultiPut>> vDiskToEv;
+            const bool usesPoolCutoff = GInfo->GetPoolMinHugeBlobInBytes() || AppData()->FeatureFlags.GetEnablePerPoolHugeBlobSize();
             for (auto& part: parts) {
                 if (part.PartsData.empty()) {
                     continue;
@@ -175,7 +176,8 @@ namespace {
                     size_t dataSize = data.size();
                     auto vDiskId = GetMainReplicaVDiskId(*GInfo, key);
 
-                    if (Ctx->HugeBlobCtx->IsHugeBlob(GInfo->GetTopology().GType, part.Key, Ctx->MinHugeBlobInBytes)) {
+                    if ((usesPoolCutoff && dataSize + TDiskBlob::MaxHeaderSize > MaxVMultiPutItemSize) ||
+                            Ctx->HugeBlobCtx->IsHugeBlob(GInfo->GetTopology().GType, part.Key, Ctx->MinHugeBlobInBytes)) {
                         // TODO(alexvru): checksumming here
                         auto ev = std::make_unique<TEvBlobStorage::TEvVPut>(
                             key, std::move(data), vDiskId,
@@ -195,6 +197,9 @@ namespace {
                         auto& ev = vDiskToEv[vDiskId];
                         if (!ev) {
                             ev = std::make_unique<TEvBlobStorage::TEvVMultiPut>(vDiskId, TInstant::Max(), NKikimrBlobStorage::EPutHandleClass::AsyncBlob, true, nullptr);
+                            if (usesPoolCutoff) {
+                                ev->Record.SetUsesPerPoolHugeBlobSize(true);
+                            }
                         }
 
                         // TODO(alexvru): checksumming here

@@ -7,6 +7,45 @@ namespace NKqp {
 
 using namespace NYql;
 
+namespace {
+
+template <typename TFunc>
+void ForEachWrittenTable(const TKqpPhyTxHolder& tx, TFunc&& visit) {
+    auto visitSink = [&](const NKqpProto::TKqpInternalSink& sink) {
+        if (sink.HasTableSinkSettings()) {
+            const auto& settings = sink.GetTableSinkSettings();
+            const auto& table = settings.GetTable();
+            visit(TPathId(table.GetOwnerId(), table.GetTableId()));
+            for (const auto& index : settings.GetIndexes()) {
+                visit(TPathId(index.GetTable().GetOwnerId(), index.GetTable().GetTableId()));
+            }
+        }
+    };
+    for (const auto& stage : tx.GetStages()) {
+        for (const auto& sink : stage.GetSinks()) {
+            visitSink(sink.GetInternalSink());
+        }
+        for (const auto& transform : stage.GetOutputTransforms()) {
+            visitSink(transform.GetInternalSink());
+        }
+    }
+}
+
+} // namespace
+
+void TDeferredEffects::AddWrittenTables(const TKqpPhyTxHolder& tx) {
+    ForEachWrittenTable(tx, [&](const TPathId& table) { WrittenTables.insert(table); });
+}
+
+bool TDeferredEffects::HasWriteConflict(const TKqpPhyTxHolder& tx) const {
+    if (WrittenTables.empty()) {
+        return false;
+    }
+    bool conflict = false;
+    ForEachWrittenTable(tx, [&](const TPathId& table) { conflict = conflict || WrittenTables.contains(table); });
+    return conflict;
+}
+
 TKqpTransactionInfo TKqpTransactionContext::GetInfo() const {
     TKqpTransactionInfo txInfo;
 

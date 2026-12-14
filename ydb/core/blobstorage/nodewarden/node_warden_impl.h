@@ -212,6 +212,7 @@ namespace NKikimr::NStorage {
         // blob_storage_config.vdisk_heap_allocator_num_leading_disks; unset is 0. Config notifications refresh it
         // and do not restart VDisks.
         ui32 VDiskHeapAllocatorNumLeadingDisks = 0;
+        ui32 VDiskFreshLogoBlobBTreeNumLeadingDisks = 0;
 
         struct TEvPrivate {
             enum EEv {
@@ -730,6 +731,7 @@ namespace NKikimr::NStorage {
         void EnqueueSyncOp(std::function<std::function<void()>(const TActorContext&)> callback);
 
         using TWrappedCacheOp = std::function<std::function<void()>(NKikimrBlobStorage::TNodeWardenServiceSet*)>;
+        static bool ParseCache(const TString& data, NKikimrBlobStorage::TNodeWardenCache& cache);
         std::function<std::function<void()>(const TActorContext&)> WrapCacheOp(TWrappedCacheOp operation);
 
         TWrappedCacheOp UpdateGroupInCache(const NKikimrBlobStorage::TGroupInfo& group);
@@ -1134,7 +1136,7 @@ namespace NKikimr::NStorage {
     };
 
     bool DeriveStorageConfig(const NKikimrConfig::TAppConfig& appConfig, NKikimrBlobStorage::TStorageConfig *config,
-        TString *errorReason);
+        TString *errorReason, const NKikimrConfig::TDomainsConfig *previousDomains = nullptr);
 
     void EscapeHtmlString(IOutputStream& out, const TString& s);
     void OutputPrettyMessage(IOutputStream& out, const NProtoBuf::Message& message);

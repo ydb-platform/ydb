@@ -1,12 +1,18 @@
 RECURSE(
     abi_impl
     decimal
+    exception_utils
     fastcheck
     fastcheck/abi/impl
     fastcheck/impl
     issue
     langver
+    mkql_alloc
     purecalc
+    purecalc/abi/impl
+    purecalc/abi/impl/no_llvm
+    purecalc/impl
+    purecalc/impl/no_llvm
     result_format
     sql_meta
     sql_format
@@ -16,6 +22,7 @@ RECURSE(
     sql_inspect/abi/impl
     sql_inspect/impl
     types
+    terminate_exception
     udf
     udf_meta
     utf8
@@ -24,6 +31,8 @@ RECURSE(
 IF (OS_LINUX AND ARCH_X86_64 AND SANITIZER_TYPE != "undefined")
     RECURSE(
         fastcheck/abi/fat
+        purecalc/abi/fat
+        purecalc/abi/fat/no_llvm
         sql_format/abi/fat
         sql_inspect/abi/fat
     )

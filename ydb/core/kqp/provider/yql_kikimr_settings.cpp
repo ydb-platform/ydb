@@ -109,6 +109,7 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, OptValidateStreamingConstraints);
     REGISTER_SETTING(*this, OptValidateStreamingCheckpoints);
     REGISTER_SETTING(*this, OptFallbackToLegacyOptimizer);
+    REGISTER_SETTING(*this, OptRboSnapshotRoundTrip);
     REGISTER_SETTING(*this, OverridePlanner);
     REGISTER_SETTING(*this, UseGraceJoinCoreForMap);
     REGISTER_SETTING(*this, UseBlockHashJoin);
@@ -116,6 +117,7 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, EnableNewRBOPhysicalStagePeephole);
     REGISTER_SETTING(*this, BlockHashJoinSwapLeftJoinSides);
     REGISTER_SETTING(*this, EnableBlockHashJoinEqualNulls);
+    REGISTER_SETTING(*this, EnableBlockHashJoinMark);
     REGISTER_SETTING(*this, UseScalarHashJoin);
     REGISTER_SETTING(*this, UseScalarHashJoinForMap);
     REGISTER_SETTING(*this, EnableLookupJoinPointPrefixes);
@@ -425,6 +427,10 @@ bool TKikimrConfiguration::GetEnableLookupJoinPointPrefixes() const {
 
 bool TKikimrConfiguration::GetEnableBlockHashJoinEqualNulls() const {
     return EnableBlockHashJoinEqualNulls.Get().GetOrElse(TTableServiceConfig::GetEnableBlockHashJoinEqualNulls());
+}
+
+bool TKikimrConfiguration::GetEnableBlockHashJoinMark() const {
+    return EnableBlockHashJoinMark.Get().GetOrElse(TTableServiceConfig::GetEnableBlockHashJoinMark());
 }
 
 bool TKikimrConfiguration::GetUseScalarHashJoin() const {

@@ -15,5 +15,6 @@ PEERDIR(
 END()
 
 RECURSE(
+    cache
     protos
 )

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "defs.h"
-#include "datashard_user_table.h"
 
 #include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
@@ -39,7 +38,6 @@ struct TEvChangeExchange {
         EvRemoveSender,
         // Split/merge
         EvSplitAck,
-        EvRetryHeartbeat,
 
         EvEnd,
     };
@@ -63,7 +61,6 @@ struct TEvChangeExchange {
     };
 
     struct TCdcStreamSender {
-        TUserTable::TCdcStream Stream;
         TSerializedTableRange ShardKeyRange;
     };
 

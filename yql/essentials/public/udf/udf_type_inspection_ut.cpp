@@ -3,6 +3,8 @@
 #include <yql/essentials/minikql/mkql_type_builder.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <type_traits>
+
 namespace {
 
 void CheckMemberLookup(const TVector<TString>& names, const TVector<TString>& missingNames) {
@@ -18,7 +20,9 @@ void CheckMemberLookup(const TVector<TString>& names, const TVector<TString>& mi
     const NYql::NUdf::TStructTypeInspector inspector(helper, structure);
     UNIT_ASSERT(inspector);
     UNIT_ASSERT_VALUES_EQUAL(inspector.GetMembersCount(), names.size());
+    static_assert(std::is_same_v<decltype(inspector.GetMemberNames()), const NYql::NUdf::TStringRef*>);
     for (ui32 index = 0; index < names.size(); ++index) {
+        UNIT_ASSERT(inspector.GetMemberNames()[index] == NYql::NUdf::TStringRef(names[index]));
         UNIT_ASSERT_VALUES_EQUAL(inspector.GetMemberIndex(names[index]), index);
         UNIT_ASSERT(inspector.GetMemberType(index) == memberType);
     }

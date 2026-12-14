@@ -25,7 +25,7 @@ namespace NKikimr::NBlobDepot {
     struct TToken {};
 
     class TBlobDepot
-        : public TActor<TBlobDepot>
+        : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TBlobDepot>>
         , public TTabletExecutedFlat
     {
         struct TEvPrivate {
@@ -494,8 +494,10 @@ namespace NKikimr::NBlobDepot {
         bool Configured = false;
         bool RestartingForConfigChange = false;
         NKikimrBlobDepot::TBlobDepotConfig Config;
+        std::vector<std::unique_ptr<IEventHandle>> PendingS3EmptyChecks;
 
         void Handle(TEvBlobDepot::TEvApplyConfig::TPtr ev);
+        void ReplyToS3EmptyChecks();
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // Blocks

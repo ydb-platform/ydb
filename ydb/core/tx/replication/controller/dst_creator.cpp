@@ -383,12 +383,13 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         Schedule(timeout, new TEvents::TEvWakeup(++RetryGeneration));
 
         const auto& tenant = AppData()->TenantName;
+        const auto database = CanonizePath(Database);
         if (!std::exchange(DiscoverColumnExpressionService, false) &&
-            (CanonizePath(tenant) == Database || (tenant.empty() && SplitPath(Database).size() == 1)))
+            (CanonizePath(tenant) == database || (tenant.empty() && SplitPath(database).size() == 1)))
         {
-            return SendColumnExpressionRequest(SelfId().NodeId(), Database);
+            return SendColumnExpressionRequest(SelfId().NodeId(), database);
         }
-        ColumnExpressionDiscoverer = Register(CreateDiscoverer(NKqp::MakeKqpResourceExchangeBoardPath, Database, SelfId()));
+        ColumnExpressionDiscoverer = Register(CreateDiscoverer(NKqp::MakeKqpResourceExchangeBoardPath, database, SelfId()));
     }
 
     void SendColumnExpressionRequest(ui32 node, const TString& computeDatabase) {

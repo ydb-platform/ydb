@@ -10,6 +10,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/scope.h>
 
 namespace NKikimr::NPersQueueTests {
@@ -416,7 +417,8 @@ namespace NKikimr::NPersQueueTests {
             }
 
             ui64 txId = 1006;
-            SplitPartition(txId++, srcTopicFullName, 1, "\xC0", *ctx.Runtime());
+            // A midpoint split would hide a mirror that reconstructs the boundary locally.
+            SplitPartition(txId++, srcTopicFullName, 1, "\xA0", *ctx.Runtime());
             for (TString name : {srcTopicFullName, dstTopicFullName}) {
                 PrintTopicDescription(name, "4", server);
             }
@@ -425,6 +427,17 @@ namespace NKikimr::NPersQueueTests {
 
             UNIT_ASSERT_VALUES_EQUAL(CountPartitionsByStatus(srcTopicFullName, server).Partitions, finalPartitionsCount);
             UNIT_ASSERT_VALUES_EQUAL(CountPartitionsByStatus(dstTopicFullName, server).Partitions, finalPartitionsCount);
+
+            const auto source = GetTopicDescriptionSync(srcTopicFullName, server);
+            const auto destination = GetTopicDescriptionSync(dstTopicFullName, server);
+            const auto& mirrored = destination.GetTopicDescription().GetPartitions();
+            for (const auto& partition : source.GetTopicDescription().GetPartitions()) {
+                const auto id = partition.GetPartitionId();
+                const auto it = FindIf(mirrored, [id](const auto& p) { return p.GetPartitionId() == id; });
+                UNIT_ASSERT_C(it != mirrored.end(), "Missing mirrored partition " << id);
+                UNIT_ASSERT_C(it->GetFromBound() == partition.GetFromBound(), "Different lower bound for partition " << id);
+                UNIT_ASSERT_C(it->GetToBound() == partition.GetToBound(), "Different upper bound for partition " << id);
+            }
 
             THashMap<ui32, ui32> messagesPerPartition;
             // write to source topic

@@ -82,6 +82,138 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             "/Root/Topic");
     }
 
+<<<<<<< HEAD
+=======
+    enum class EBootstrapStage {
+        Changefeed,
+        Consumer,
+        Retention,
+    };
+
+    void MissingSourceDnsName(EBootstrapStage stage, TDuration responseDelay = TDuration::Zero()) {
+        TEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        env.CreateTable("/Root", *MakeTableDescription(TTestTableDescription{
+            .Name = "Table",
+            .KeyColumns = {"key"},
+            .Columns = {{.Name = "key", .Type = "Uint32"}},
+            .ReplicationConfig = Nothing(),
+        }));
+
+        TActorId creator;
+        bool responseDelayed = false;
+        auto delayedResponse = runtime.AddObserver<TEvYdbProxy::TEvAlterTableResponse>(
+            [&](TEvYdbProxy::TEvAlterTableResponse::TPtr& ev) {
+                if (!responseDelay || responseDelayed) {
+                    return;
+                }
+                if (ev->Sender != env.GetYdbProxy() || ev->GetRecipientRewrite() != creator) {
+                    return;
+                }
+                if (!ev->Get()->Result.IsSuccess()) {
+                    return;
+                }
+
+                responseDelayed = true;
+                // Visit a timestamp past the old deadline before delivering the response.
+                runtime.Schedule(new IEventHandle(env.GetSender(), env.GetSender(), new TEvents::TEvWakeup()),
+                    responseDelay - TDuration::Seconds(1));
+                runtime.Schedule(ev.Release(), responseDelay);
+            });
+
+        TVector<TInstant> attempts;
+        const auto requestType = stage == EBootstrapStage::Changefeed
+            ? TEvYdbProxy::TEvAlterTableRequest::EventType
+            : TEvYdbProxy::TEvAlterTopicRequest::EventType;
+        auto observer = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
+            if (ev->Sender != creator || ev->GetTypeRewrite() != requestType) {
+                return;
+            }
+            if (stage != EBootstrapStage::Changefeed) {
+                const auto& settings = std::get<NYdb::NTopic::TAlterTopicSettings>(
+                    ev->Get<TEvYdbProxy::TEvAlterTopicRequest>()->GetArgs());
+                if (settings.SetRetentionPeriod_.has_value() != (stage == EBootstrapStage::Retention)) {
+                    return;
+                }
+            }
+            attempts.push_back(runtime.GetCurrentTime());
+            if (attempts.size() > 2) {
+                return;
+            }
+            NYdb::NIssue::TIssues issues;
+            issues.AddIssue("GRpc error: (14): DNS resolution failed: C-ares status is not ARES_SUCCESS qtype=AAAA: Domain name not found");
+            NYdb::TStatus status(NYdb::EStatus::TRANSPORT_UNAVAILABLE, std::move(issues));
+            IEventBase* response = stage == EBootstrapStage::Changefeed
+                ? static_cast<IEventBase*>(new TEvYdbProxy::TEvAlterTableResponse(std::move(status)))
+                : static_cast<IEventBase*>(new TEvYdbProxy::TEvAlterTopicResponse(std::move(status)));
+            runtime.Send(new IEventHandle(creator, env.GetYdbProxy(), response, 0, ev->Cookie));
+            ev.Reset();
+        });
+
+        creator = runtime.Register(CreateStreamCreator({
+            .Parent = env.GetSender(),
+            .Proxy = env.GetYdbProxy(),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Config = std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
+            .StreamName = "Stream",
+            .StreamPath = "/Root/Table/Stream",
+            .ConsumerName = "replicationConsumer",
+            .RetentionPeriod = TDuration::Hours(1),
+            .ResolvedTimestamps = TDuration::Seconds(10),
+        }));
+        runtime.EnableScheduleForActor(creator);
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender(), TDuration::Seconds(30)));
+        const auto startedAt = runtime.GetCurrentTime();
+        runtime.Send(creator, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
+        // Real SDK requests progress independently of simulated time. The test
+        // runner's wall-clock timeout bounds these waits.
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender());
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Status.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(attempts.size(), 3);
+        UNIT_ASSERT(attempts[1] - attempts[0] >= TDuration::Seconds(10));
+        UNIT_ASSERT(attempts[2] - attempts[1] >= TDuration::Seconds(10));
+
+        if (responseDelay) {
+            UNIT_ASSERT(responseDelayed);
+            UNIT_ASSERT(runtime.GetCurrentTime() - startedAt >= responseDelay);
+        }
+
+        const auto desc = env.GetDescription("/Root/Table");
+        const auto& streams = desc.GetPathDescription().GetTable().GetCdcStreams();
+        UNIT_ASSERT_VALUES_EQUAL(streams.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(streams.at(0).GetName(), "Stream");
+        env.SendAsync(env.GetYdbProxy(), new TEvYdbProxy::TEvDescribeTopicRequest("/Root/Table/Stream", {}));
+        const auto topic = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicResponse>(env.GetSender());
+        UNIT_ASSERT(topic);
+        UNIT_ASSERT_C(topic->Get()->Result.IsSuccess(), topic->Get()->Result.GetIssues().ToString());
+        const auto& topicDescription = topic->Get()->Result.GetTopicDescription();
+        UNIT_ASSERT_VALUES_EQUAL(topicDescription.GetPartitionWriteSpeedBytesPerSecond(), 10_MB);
+        UNIT_ASSERT_VALUES_EQUAL(topicDescription.GetPartitionWriteBurstBytes(), 1_MB);
+        UNIT_ASSERT_VALUES_EQUAL(topicDescription.GetRetentionPeriod(), TDuration::Seconds(1));
+        const auto& consumers = topicDescription.GetConsumers();
+        UNIT_ASSERT_VALUES_EQUAL(consumers.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(consumers[0].GetConsumerName(), "replicationConsumer");
+    }
+
+    Y_UNIT_TEST(MissingSourceDnsNameDuringChangefeedCreationRetries) {
+        MissingSourceDnsName(EBootstrapStage::Changefeed);
+    }
+
+    Y_UNIT_TEST(MissingSourceDnsNameDuringConsumerCreationRetries) {
+        MissingSourceDnsName(EBootstrapStage::Consumer);
+    }
+
+    Y_UNIT_TEST(MissingSourceDnsNameWaitsBeyondSimulatedMinute) {
+        MissingSourceDnsName(EBootstrapStage::Consumer, TDuration::Minutes(2));
+    }
+
+    Y_UNIT_TEST(MissingSourceDnsNameDuringRetentionUpdateRetries) {
+        MissingSourceDnsName(EBootstrapStage::Retention);
+    }
+
+>>>>>>> 63cddd8cc40 (refactor: checked settings for replication actors and kind hooks on ITarget (#63085))
     Y_UNIT_TEST_TWIN(WriteSpeedWithConfiguredLimits, Allowed) {
         TEnv env(true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
@@ -97,10 +229,18 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             .ReplicationConfig = Nothing(),
         }));
 
-        const auto creator = runtime.Register(CreateStreamCreator(
-            env.GetSender(), env.GetYdbProxy(), 1, 1,
-            std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
-            "Stream", "/Root/Table/Stream", "replicationConsumer", TDuration::Hours(1), std::nullopt));
+        const auto creator = runtime.Register(CreateStreamCreator({
+            .Parent = env.GetSender(),
+            .Proxy = env.GetYdbProxy(),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Config = std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
+            .StreamName = "Stream",
+            .StreamPath = "/Root/Table/Stream",
+            .ConsumerName = "replicationConsumer",
+            .RetentionPeriod = TDuration::Hours(1),
+            .ResolvedTimestamps = std::nullopt,
+        }));
         runtime.EnableScheduleForActor(creator);
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender()));
         runtime.Send(creator, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
@@ -155,10 +295,18 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             }
         });
 
-        creator = runtime.Register(CreateStreamCreator(
-            env.GetSender(), env.GetYdbProxy(), 1, 1,
-            std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
-            "Stream", "/Root/Table/Stream", "replicationConsumer", TDuration::Hours(1), std::nullopt));
+        creator = runtime.Register(CreateStreamCreator({
+            .Parent = env.GetSender(),
+            .Proxy = env.GetYdbProxy(),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Config = std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
+            .StreamName = "Stream",
+            .StreamPath = "/Root/Table/Stream",
+            .ConsumerName = "replicationConsumer",
+            .RetentionPeriod = TDuration::Hours(1),
+            .ResolvedTimestamps = std::nullopt,
+        }));
         runtime.EnableScheduleForActor(creator);
         const auto request = runtime.GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(
             env.GetSender(), TDuration::Seconds(30));
@@ -319,16 +467,24 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
 
         env.CreateTable("/Root", *MakeTableDescription(tableDesc));
 
-        env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root/Table"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"),
-            1 /* rid */, 1 /* tid */, TReplication::ETargetKind::Table, "/Root/Table", "/Root/Replica"
-        ));
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Table"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1 /* rid */,
+            .TargetId = 1 /* tid */,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Table",
+            .DstPath = "/Root/Replica",
+        }));
         {
             auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, NKikimrScheme::StatusSuccess);
         }
 
+<<<<<<< HEAD
         NKikimrReplication::TReplicationConfig replicationConfig;
         if (!configuredConsumer.empty()) {
             replicationConfig.SetConsumerName(configuredConsumer);
@@ -347,6 +503,30 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             false, true, schemaChanges, initialScan, false, TDuration::Seconds(1), TDuration::Days(1), false,
             enableOmitBackupAttribute, supportsKeyRangeAutopartitioning
         ));
+=======
+        env.GetRuntime().Register(CreateStreamCreator({
+            .Parent = env.GetSender(),
+            .Proxy = env.GetYdbProxy(),
+            .ReplicationId = 1 /* rid */,
+            .TargetId = 1 /* tid */,
+            .Config = std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
+            .StreamName = "Stream",
+            .StreamPath = "/Root/Table/Stream",
+            .ConsumerName = "replicationConsumer",
+            .RetentionPeriod = TDuration::Hours(1),
+            .ResolvedTimestamps = resolvedTimestamps,
+            .SupportsTopicAutopartitioning = false,
+            .NeedCreate = true,
+            .SchemaChanges = schemaChanges,
+            .InitialScan = initialScan,
+            .DescribeOnly = false,
+            .StreamRetentionPeriod = TDuration::Seconds(1),
+            .ConsumerAvailabilityPeriod = TDuration::Days(1),
+            .ConsumerImportant = false,
+            .EnableOmitBackupAttribute = enableOmitBackupAttribute,
+            .SupportsKeyRangeAutopartitioning = supportsKeyRangeAutopartitioning,
+        }));
+>>>>>>> 63cddd8cc40 (refactor: checked settings for replication actors and kind hooks on ITarget (#63085))
         {
             auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender());
             env.GetRuntime().Send(ev->Sender, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
@@ -474,10 +654,18 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         UNIT_ASSERT_VALUES_EQUAL(rejected->Get()->Result.GetStatus(), NYdb::EStatus::BAD_REQUEST);
         UNIT_ASSERT_STRING_CONTAINS(rejected->Get()->Result.GetIssues().ToString(), "__omit_backup");
 
-        const auto creator = runtime.Register(CreateStreamCreator(
-            env.GetSender(), env.GetYdbProxy(), 1, 1,
-            std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
-            "Stream", "/Root/Table/Stream", "replicationConsumer", TDuration::Hours(1), std::nullopt));
+        const auto creator = runtime.Register(CreateStreamCreator({
+            .Parent = env.GetSender(),
+            .Proxy = env.GetYdbProxy(),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Config = std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
+            .StreamName = "Stream",
+            .StreamPath = "/Root/Table/Stream",
+            .ConsumerName = "replicationConsumer",
+            .RetentionPeriod = TDuration::Hours(1),
+            .ResolvedTimestamps = std::nullopt,
+        }));
         runtime.EnableScheduleForActor(creator);
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender()));
         runtime.Send(creator, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
@@ -512,11 +700,22 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             .Columns = {{.Name = "key", .Type = "Uint32"}},
             .ReplicationConfig = Nothing(),
         }));
-        env.GetRuntime().Register(CreateStreamCreator(
-            env.GetSender(), env.GetYdbProxy(), 1, 1,
-            std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Restored"),
-            "Stream", "/Root/Table/Stream", "replicationConsumer", TDuration::Hours(1), std::nullopt,
-            false, true, false, false));
+        env.GetRuntime().Register(CreateStreamCreator({
+            .Parent = env.GetSender(),
+            .Proxy = env.GetYdbProxy(),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Config = std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Restored"),
+            .StreamName = "Stream",
+            .StreamPath = "/Root/Table/Stream",
+            .ConsumerName = "replicationConsumer",
+            .RetentionPeriod = TDuration::Hours(1),
+            .ResolvedTimestamps = std::nullopt,
+            .SupportsTopicAutopartitioning = false,
+            .NeedCreate = true,
+            .SchemaChanges = false,
+            .InitialScan = false,
+        }));
         auto request = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender());
         env.GetRuntime().Send(request->Sender, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
         UNIT_ASSERT(env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender())->Get()->IsSuccess());
@@ -540,11 +739,19 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             .ReplicationConfig = Nothing(),
         }));
 
-        env.GetRuntime().Register(CreateStreamCreator(
-            env.GetSender(), env.GetYdbProxy(), 1 /* rid */, 1 /* tid */,
-            std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
-            "Stream", "/Root/Table/Stream", "replicationConsumer", TDuration::Hours(1), std::nullopt, enabled
-        ));
+        env.GetRuntime().Register(CreateStreamCreator({
+            .Parent = env.GetSender(),
+            .Proxy = env.GetYdbProxy(),
+            .ReplicationId = 1 /* rid */,
+            .TargetId = 1 /* tid */,
+            .Config = std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
+            .StreamName = "Stream",
+            .StreamPath = "/Root/Table/Stream",
+            .ConsumerName = "replicationConsumer",
+            .RetentionPeriod = TDuration::Hours(1),
+            .ResolvedTimestamps = std::nullopt,
+            .SupportsTopicAutopartitioning = enabled,
+        }));
         {
             auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender());
             env.GetRuntime().Send(ev->Sender, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
@@ -580,11 +787,21 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             .ReplicationConfig = Nothing(),
         }));
 
-        env.GetRuntime().Register(CreateStreamCreator(
-            env.GetSender(), env.GetYdbProxy(), 1, 1,
-            std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
-            "Stream", "/Root/Table/Stream", "replicationConsumer", TDuration::Hours(1), std::nullopt,
-            true, true, true));
+        env.GetRuntime().Register(CreateStreamCreator({
+            .Parent = env.GetSender(),
+            .Proxy = env.GetYdbProxy(),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Config = std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
+            .StreamName = "Stream",
+            .StreamPath = "/Root/Table/Stream",
+            .ConsumerName = "replicationConsumer",
+            .RetentionPeriod = TDuration::Hours(1),
+            .ResolvedTimestamps = std::nullopt,
+            .SupportsTopicAutopartitioning = true,
+            .NeedCreate = true,
+            .SchemaChanges = true,
+        }));
         auto request = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender());
         env.GetRuntime().Send(request->Sender, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
         const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender());
@@ -613,11 +830,21 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             .ReplicationConfig = Nothing(),
         }));
         for (const bool schemaChanges : {false, true}) {
-            env.GetRuntime().Register(CreateStreamCreator(
-                env.GetSender(), env.GetYdbProxy(), 1, 1,
-                std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
-                "Stream", "/Root/Table/Stream", "replicationConsumer", TDuration::Hours(1), std::nullopt,
-                false, true, schemaChanges));
+            env.GetRuntime().Register(CreateStreamCreator({
+                .Parent = env.GetSender(),
+                .Proxy = env.GetYdbProxy(),
+                .ReplicationId = 1,
+                .TargetId = 1,
+                .Config = std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
+                .StreamName = "Stream",
+                .StreamPath = "/Root/Table/Stream",
+                .ConsumerName = "replicationConsumer",
+                .RetentionPeriod = TDuration::Hours(1),
+                .ResolvedTimestamps = std::nullopt,
+                .SupportsTopicAutopartitioning = false,
+                .NeedCreate = true,
+                .SchemaChanges = schemaChanges,
+            }));
             const auto request = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender());
             env.GetRuntime().Send(request->Sender, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
             const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender());
@@ -657,11 +884,26 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         // finite period when creation replays an existing stream.
         const auto availability = TDuration::MilliSeconds(1);
         const auto run = [&](bool unlimited) {
-            runtime.Register(CreateStreamCreator(env.GetSender(), proxy, 1, 1,
-                std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
-                "Stream", "/Root/Table/Stream", "replicationConsumer", TDuration::Days(1), std::nullopt,
-                false, true, false, true, false, TDuration::Seconds(1),
-                unlimited ? TDuration::Zero() : availability, unlimited));
+            runtime.Register(CreateStreamCreator({
+                .Parent = env.GetSender(),
+                .Proxy = proxy,
+                .ReplicationId = 1,
+                .TargetId = 1,
+                .Config = std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
+                .StreamName = "Stream",
+                .StreamPath = "/Root/Table/Stream",
+                .ConsumerName = "replicationConsumer",
+                .RetentionPeriod = TDuration::Days(1),
+                .ResolvedTimestamps = std::nullopt,
+                .SupportsTopicAutopartitioning = false,
+                .NeedCreate = true,
+                .SchemaChanges = false,
+                .InitialScan = true,
+                .DescribeOnly = false,
+                .StreamRetentionPeriod = TDuration::Seconds(1),
+                .ConsumerAvailabilityPeriod = unlimited ? TDuration::Zero() : availability,
+                .ConsumerImportant = unlimited,
+            }));
             const auto request = runtime.GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender());
             runtime.Send(request->Sender, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
             return runtime.GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender());
@@ -744,9 +986,33 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             if (streamPath.empty()) {
                 streamPath = transfer ? "/Root/Topic" : "/Root/Table/Index/indexImplTable/Stream";
             }
+<<<<<<< HEAD
             Creator = Runtime.Register(CreateStreamCreator(Parent, Proxy, 1, 1, config,
                 "Stream", streamPath, consumerName, TDuration::Days(1), std::nullopt,
                 false, true, false, true, describeOnly, retention, availability, important, enableOmitBackupAttribute));
+=======
+            Creator = Runtime.Register(CreateStreamCreator({
+                .Parent = Parent,
+                .Proxy = Proxy,
+                .ReplicationId = 1,
+                .TargetId = 1,
+                .Config = config,
+                .StreamName = "Stream",
+                .StreamPath = streamPath,
+                .ConsumerName = "replicationConsumer",
+                .RetentionPeriod = TDuration::Days(1),
+                .ResolvedTimestamps = std::nullopt,
+                .SupportsTopicAutopartitioning = false,
+                .NeedCreate = true,
+                .SchemaChanges = false,
+                .InitialScan = true,
+                .DescribeOnly = describeOnly,
+                .StreamRetentionPeriod = retention,
+                .ConsumerAvailabilityPeriod = availability,
+                .ConsumerImportant = important,
+                .EnableOmitBackupAttribute = enableOmitBackupAttribute,
+            }));
+>>>>>>> 63cddd8cc40 (refactor: checked settings for replication actors and kind hooks on ITarget (#63085))
             Runtime.EnableScheduleForActor(Creator);
         }
 

@@ -1255,6 +1255,7 @@ public:
         return NKikimrServices::TActivity::REPLICATION_CONTROLLER_DST_CREATOR;
     }
 
+<<<<<<< HEAD
     explicit TDstCreator(
             const TActorId& parent,
             ui64 schemeShardId,
@@ -1301,11 +1302,57 @@ public:
             && !switchover
             && desiredState == TReplication::EState::Paused)
         , DesiredState(desiredState)
+=======
+    explicit TDstCreator(const TDstCreatorSettings& settings)
+        : TDstCreator(settings, TTopicMirrorSettings())
+    {
+    }
+
+    explicit TDstCreator(const TDstTopicCreatorSettings& settings, TTopicMirrorSettings&& topicMirror)
+        : TDstCreator(TDstCreatorSettings{
+                .Parent = settings.Parent,
+                .SchemeShardId = settings.SchemeShardId,
+                .Proxy = settings.Proxy,
+                .Database = settings.Database,
+                .PathId = settings.PathId,
+                .ReplicationId = settings.ReplicationId,
+                .TargetId = settings.TargetId,
+                .Kind = TReplication::ETargetKind::Topic,
+                .SrcPath = settings.SrcPath,
+                .DstPath = settings.DstPath,
+                .InitialScan = !settings.Switchover,
+                .Switchover = settings.Switchover,
+            }, std::move(topicMirror))
+    {
+    }
+
+    TDstCreator(const TDstCreatorSettings& settings, TTopicMirrorSettings&& topicMirror)
+        : Parent(settings.Parent)
+        , SchemeShardId(settings.SchemeShardId)
+        , YdbProxy(settings.Proxy)
+        , PathId(settings.PathId)
+        , ReplicationId(settings.ReplicationId)
+        , TargetId(settings.TargetId)
+        , Kind(settings.Kind)
+        , SrcPath(settings.SrcPath)
+        , StreamName(settings.StreamName)
+        , StreamPath(settings.StreamPath)
+        , DstPath(settings.DstPath)
+        , Mode(settings.Mode)
+        , Consistency(settings.Consistency)
+        , InitialScan(settings.InitialScan)
+        , Switchover(settings.Switchover)
+        // A switchover destination already exists and holds its data: there is no placeholder to
+        // create for it, paused or not.
+        , CreatePlaceholder(Kind != TReplication::ETargetKind::Topic
+            && !InitialScan && !Switchover && settings.DesiredState == TReplication::EState::Paused)
+        , DesiredState(settings.DesiredState)
+>>>>>>> 63cddd8cc40 (refactor: checked settings for replication actors and kind hooks on ITarget (#63085))
         , TopicMirror(std::move(topicMirror))
         , LogPrefix(CreateActorLogPrefix("DstCreator", ReplicationId, TargetId))
-        , Database(database)
-        , StrictOwnership(strictOwnership)
-        , ProbeOnly(probeOnly)
+        , Database(settings.Database)
+        , StrictOwnership(settings.StrictOwnership)
+        , ProbeOnly(settings.ProbeOnly)
     {
     }
 
@@ -1514,12 +1561,21 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
     if (target->GetKind() == TReplication::ETargetKind::Topic) {
         TTopicMirrorSettings topicMirror(replication->GetConfig().GetSrcConnectionParams(),
             target->GetSrcPath(), target->GetStreamConsumerName());
-        return CreateDstTopicCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
-            replication->GetDatabase(), replication->GetPathId(),
-            replication->GetId(), target->GetId(), target->GetSrcPath(), target->GetDstPath(),
-            std::move(topicMirror), IsSwitchover(replication->GetConfig()));
+        return CreateDstTopicCreator({
+            .Parent = ctx.SelfID,
+            .SchemeShardId = replication->GetSchemeShardId(),
+            .Proxy = replication->GetYdbProxy(),
+            .Database = replication->GetDatabase(),
+            .PathId = replication->GetPathId(),
+            .ReplicationId = replication->GetId(),
+            .TargetId = target->GetId(),
+            .SrcPath = target->GetSrcPath(),
+            .DstPath = target->GetDstPath(),
+            .Switchover = IsSwitchover(replication->GetConfig()),
+        }, std::move(topicMirror));
     }
 
+<<<<<<< HEAD
     return CreateDstCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
         replication->GetDatabase(), replication->GetPathId(),
         replication->GetId(), target->GetId(), target->GetKind(), target->GetSrcPath(), target->GetDstPath(),
@@ -1560,6 +1616,37 @@ IActor* CreateDstTopicCreator(const TActorId& parent, ui64 schemeShardId, const 
     return new TDstCreator(parent, schemeShardId, proxy, pathId, rid, tid, TReplication::ETargetKind::Topic,
         srcPath, dstPath, EReplicationMode::ReadOnly, EConsistencyLevel::Row, database, !switchover,
         TReplication::EState::Ready, switchover, std::move(topicMirror));
+=======
+    return CreateDstCreator({
+        .Parent = ctx.SelfID,
+        .SchemeShardId = replication->GetSchemeShardId(),
+        .Proxy = replication->GetYdbProxy(),
+        .Database = replication->GetDatabase(),
+        .PathId = replication->GetPathId(),
+        .ReplicationId = replication->GetId(),
+        .TargetId = target->GetId(),
+        .Kind = target->GetKind(),
+        .SrcPath = target->GetSrcPath(),
+        .DstPath = target->GetDstPath(),
+        .Mode = EReplicationMode::ReadOnly,
+        .Consistency = ConvertConsistencyLevel(replication->GetConfig().GetConsistencySettings()),
+        .InitialScan = replication->GetConfig().GetInitialScan(),
+        .DesiredState = replication->GetDesiredState(),
+        .Switchover = IsSwitchover(replication->GetConfig()),
+        .StreamName = target->GetStreamName(),
+        .StreamPath = target->GetStreamName() ? target->GetStreamPath() : TString(),
+        .StrictOwnership = IsSchemaSync(replication->GetConfig()),
+        .ProbeOnly = probeOnly,
+    });
+}
+
+IActor* CreateDstCreator(TDstCreatorSettings s) {
+    return new TDstCreator(s);
+}
+
+IActor* CreateDstTopicCreator(TDstTopicCreatorSettings s, TTopicMirrorSettings&& topicMirror) {
+    return new TDstCreator(s, std::move(topicMirror));
+>>>>>>> 63cddd8cc40 (refactor: checked settings for replication actors and kind hooks on ITarget (#63085))
 }
 
 }

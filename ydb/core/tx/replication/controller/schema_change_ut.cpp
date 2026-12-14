@@ -3377,25 +3377,27 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         });
         const auto start = [&](ui64 tid) {
             if constexpr (Create) {
-                return runtime.Register(CreateStreamCreator(
-                    controller,
-                    proxy,
-                    999,
-                    tid,
-                    std::make_shared<TTargetTable::TTableConfig>("/Root/table1", "/Root/replica1"),
-                    "stream",
-                    "/Root/table1/stream",
-                    "consumer",
-                    TDuration::Hours(1)));
+                return runtime.Register(CreateStreamCreator({
+                    .Parent = controller,
+                    .Proxy = proxy,
+                    .ReplicationId = 999,
+                    .TargetId = tid,
+                    .Config = std::make_shared<TTargetTable::TTableConfig>("/Root/table1", "/Root/replica1"),
+                    .StreamName = "stream",
+                    .StreamPath = "/Root/table1/stream",
+                    .ConsumerName = "consumer",
+                    .RetentionPeriod = TDuration::Hours(1),
+                }));
             } else {
-                return runtime.Register(CreateStreamRemover(
-                    controller,
-                    proxy,
-                    999,
-                    tid,
-                    TReplication::ETargetKind::Table,
-                    "/Root/table1",
-                    "stream"));
+                return runtime.Register(CreateStreamRemover({
+                    .Parent = controller,
+                    .Proxy = proxy,
+                    .ReplicationId = 999,
+                    .TargetId = tid,
+                    .Kind = TReplication::ETargetKind::Table,
+                    .SrcPath = "/Root/table1",
+                    .StreamName = "stream",
+                }));
             }
         };
         const auto cancel = [&](const TActorId& actor) {
@@ -4067,8 +4069,15 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
             const auto pipeCache = runtime.AllocateEdgeActor();
             runtime.RegisterService(MakeTxProxyID(), allocator);
             const TPathId pathId(1, 2);
-            const auto alterer = runtime.Register(CreateDstAlterer(parent, pathId.OwnerId,
-                1, 1, TReplication::ETargetKind::Table, pathId, TReplication::EState::Done));
+            const auto alterer = runtime.Register(CreateDstAlterer({
+                .Parent = parent,
+                .SchemeShardId = pathId.OwnerId,
+                .ReplicationId = 1,
+                .TargetId = 1,
+                .Kind = TReplication::ETargetKind::Table,
+                .DstPathId = pathId,
+                .DesiredState = TReplication::EState::Done,
+            }));
 
             runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(allocator);
             NTxProxy::TTxProxyServices services;

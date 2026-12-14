@@ -261,6 +261,14 @@ class TController::TTxIndexBuild: public TTxBase {
     }
 
     void Progress(NIceDb::TNiceDb& db) {
+        const auto isBaseTableAlterPending = [this](const TReplication& replication, const TReplication::ITarget& target) {
+            const auto* base = replication.FindBaseTableTarget(target);
+            const auto* barrier = base
+                ? Self->SchemaBarriers.FindPtr(std::make_pair(replication.GetId(), base->GetId()))
+                : nullptr;
+            return barrier && barrier->IsInProgress() && !barrier->IsDestinationSchemaReady();
+        };
+
         for (auto& [key, build] : Self->IndexBuilds) {
             auto replication = Self->Find(key.first);
             auto* target = replication ? replication->FindTarget(key.second) : nullptr;
@@ -272,7 +280,7 @@ class TController::TTxIndexBuild: public TTxBase {
 
             const bool unfinished = build.GetPhase() == TBuild::FILLING || build.GetPhase() == TBuild::JOINING;
             const bool finishing = replication->GetDesiredState() == TReplication::EState::Done;
-            if (unfinished && finishing && !Self->HasActiveSchemaBarrier(key.first)) {
+            if (unfinished && finishing && !isBaseTableAlterPending(*replication, *target)) {
                 // Stop every writer before dropping its table. Persist this
                 // phase and its paused destination before starting cancellation.
                 build.SetPhase(TBuild::CANCELLING);

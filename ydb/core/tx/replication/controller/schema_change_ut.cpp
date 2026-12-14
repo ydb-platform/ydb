@@ -6717,7 +6717,6 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             , Stalled(StartStalledIndexJoin())
             , Join(TRowVersion::FromProto(ReadIndexBuild(*this, Info.ControllerId, Stalled).GetJoinVersion()))
         {
-            DropAlteredTableIndex();
         }
 
         void SendHeartbeats(const TRowVersion& version) {
@@ -6732,7 +6731,8 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
 
         void StopWorkers(ui32 count) {
             for (ui32 stopped = 0; stopped < count; ++stopped) {
-                const auto stop = GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(GetSender());
+                const auto stop = GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(GetSender(), TDuration::Seconds(30));
+                UNIT_ASSERT_C(stop, "Only " << stopped << " of " << count << " workers were stopped");
                 SendWorkerStopped(*this, Info.ControllerId, TWorkerId::Parse(stop->Get()->Record.GetWorker()));
             }
         }
@@ -6767,6 +6767,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             return stalled;
         }
 
+    public:
         void DropAlteredTableIndex() {
             auto& runtime = GetRuntime();
             const auto drop = Session.ExecuteSchemeQuery("ALTER TABLE `/Root/table1` DROP INDEX by_value;").GetValueSync();
@@ -6780,11 +6781,26 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(GetSender());
             CompleteSchemaChange(*this, Info.ControllerId, Workers.Altered, schema);
         }
+
+        void AddAlteredTableColumn() {
+            const auto add = Session.ExecuteSchemeQuery("ALTER TABLE `/Root/table1` ADD COLUMN extra Uint64;").GetValueSync();
+            UNIT_ASSERT_C(add.IsSuccess(), add.GetIssues().ToString());
+
+            auto schema = MakeSyncIndexSchemaChange();
+            auto& extra = *schema.AddColumns();
+            extra.SetName("extra");
+            extra.SetType("Uint64");
+            SendAsync(Info.ControllerId, MakeSchemaChangeReport(Workers.Altered, schema));
+            UNIT_ASSERT_C(GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(GetSender(), TDuration::Seconds(30)),
+                "Column barrier did not release the altered table worker");
+            CompleteSchemaChange(*this, Info.ControllerId, Workers.Altered, schema);
+        }
     };
 
     Y_UNIT_TEST(ShouldApplyIndexOnlyBarrierWhenUnrelatedIndexJoinStalls) {
         // given
         TUnrelatedIndexJoinEnv env;
+        env.DropAlteredTableIndex();
 
         // when
         env.SendHeartbeats(env.AfterJoin());
@@ -6798,6 +6814,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
     Y_UNIT_TEST(ShouldPauseWhenUnrelatedIndexJoinStallsAfterIndexOnlyBarrier) {
         // given
         TUnrelatedIndexJoinEnv env;
+        env.DropAlteredTableIndex();
         env.SendHeartbeats(env.AfterJoin());
 
         // when
@@ -6811,6 +6828,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
     Y_UNIT_TEST(ShouldFinishDoneWhenUnrelatedIndexJoinStallsAfterIndexOnlyBarrier) {
         // given
         TUnrelatedIndexJoinEnv env;
+        env.DropAlteredTableIndex();
         env.SendHeartbeats(env.AfterJoin());
 
         // when
@@ -6821,6 +6839,94 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
         env.StopWorkers(4);
         AssertEventuallyDone(env, env.Info);
+    }
+
+    Y_UNIT_TEST(ShouldFinishDoneWhenColumnBarrierWaitsForStalledIndexJoin) {
+        // given
+        constexpr ui32 AppliedPhase = 3;
+        constexpr ui32 VerifyingPhase = 5;
+        TUnrelatedIndexJoinEnv env;
+        env.AddAlteredTableColumn();
+        UNIT_ASSERT_VALUES_EQUAL(ReadSchemaBarrierPhase(env, env.Info.ControllerId, env.Workers.Altered), VerifyingPhase);
+        env.SendHeartbeats(env.AfterJoin());
+
+        // when
+        const auto result = env.Send<TEvController::TEvAlterReplicationResult>(env.Info.ControllerId,
+            MakeDoneRequest(env.Info, 1103));
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadIndexBuild(env, env.Info.ControllerId, env.Stalled).GetPhase()
+                == NKikimrReplication::TIndexBuildState::CANCELLING;
+        }), "Forced DONE did not cancel the stalled index build");
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadSchemaBarrierPhase(env, env.Info.ControllerId, env.Workers.Altered) == AppliedPhase;
+        }, 300), "Column barrier did not reach Applied");
+        env.StopWorkers(5);
+        AssertEventuallyDone(env, env.Info);
+        UNIT_ASSERT(ReadIndexBuild(env, env.Info.ControllerId, env.Stalled).GetPhase()
+            == NKikimrReplication::TIndexBuildState::CANCELLED);
+    }
+
+    Y_UNIT_TEST(ShouldCancelIndexBuildOnDoneWhenBaseBarrierIsVerifying) {
+        // given
+        constexpr ui32 VerifyingPhase = 5;
+        TIndexBuildTestEnv env;
+        auto& runtime = env.GetRuntime();
+        const auto worker = env.StartIndexBuild();
+        UNIT_ASSERT_VALUES_EQUAL(ReadSchemaBarrierPhase(env, env.Info.ControllerId, env.Base), VerifyingPhase);
+
+        // when
+        env.AlterReplication(MakeDoneRequest(env.Info, 1104));
+
+        // then
+        const auto stop = runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(stop, "DONE did not cancel the index build while its base barrier was verifying");
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), worker);
+        SendWorkerStopped(env, env.Info.ControllerId, worker);
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadIndexBuild(env, env.Info.ControllerId, worker).GetPhase()
+                == NKikimrReplication::TIndexBuildState::CANCELLED;
+        }, 150), "Index build was not cancelled");
+    }
+
+    Y_UNIT_TEST(ShouldDeferIndexBuildCancellationOnDoneWhenBaseTableAlterIsPending) {
+        // given
+        constexpr ui32 AlteringPhase = 2;
+        TIndexBuildTestEnv env;
+        auto& runtime = env.GetRuntime();
+        const auto worker = env.StartIndexBuild();
+        env.CompleteBarrier();
+
+        const auto pipeService = MakePipePerNodeCacheID(false);
+        const auto pipeCache = runtime.GetLocalServiceId(pipeService);
+        const auto gate = runtime.Register(new TSchemaDescribeGate(pipeCache, env.GetSender(),
+            env.GetPathId("/Root/replica1")));
+        runtime.RegisterService(pipeService, gate);
+        auto schema = MakeSchemaChange(400, 20, 3);
+        schema.MutableIndexes()->CopyFrom(MakeSyncIndexSchemaChange().GetIndexes());
+        env.SendAsync(env.Info.ControllerId, MakeSchemaChangeReport(env.Base, schema));
+        const auto blocked = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(blocked, "Base table alter did not start");
+        UNIT_ASSERT_VALUES_EQUAL(blocked->Get()->Tag, TSchemaDescribeGate::Blocked);
+        UNIT_ASSERT_VALUES_EQUAL(ReadSchemaBarrierPhase(env, env.Info.ControllerId, env.Base), AlteringPhase);
+
+        // when
+        env.AlterReplication(MakeDoneRequest(env.Info, 1105));
+
+        // then
+        env.AssertBuildPhase(worker, NKikimrReplication::TIndexBuildState::FILLING);
+        runtime.RegisterService(pipeService, pipeCache);
+        env.SendAsync(gate, new TEvents::TEvWakeup(TSchemaDescribeGate::Release));
+        const auto stop = runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(stop, "DONE did not cancel the index build after the base table alter");
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), worker);
+        SendWorkerStopped(env, env.Info.ControllerId, worker);
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadIndexBuild(env, env.Info.ControllerId, worker).GetPhase()
+                == NKikimrReplication::TIndexBuildState::CANCELLED;
+        }, 150), "Index build was not cancelled");
     }
 
     Y_UNIT_TEST(SourceAddSyncIndexWithGlobalConsistency) {

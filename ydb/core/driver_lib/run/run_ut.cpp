@@ -407,6 +407,7 @@ Y_UNIT_TEST_SUITE(ServiceInitializerFactories) {
         }
 
         using TKikimrRunner::CreateServiceInitializersList;
+        using TKikimrRunner::InitializeAppData;
 
         const TAppData& GetAppData() const {
             return *AppData;
@@ -431,6 +432,7 @@ Y_UNIT_TEST_SUITE(ServiceInitializerFactories) {
             return [&, id](const TServiceInitializerContext& context) -> TIntrusivePtr<IServiceInitializer> {
                 UNIT_ASSERT_VALUES_EQUAL(context.NodeId, 42);
                 UNIT_ASSERT(context.ActorSystemInfo);
+                UNIT_ASSERT(context.GrpcServersManagerId);
                 calls.push_back(id);
                 return nullptr;
             };
@@ -443,5 +445,52 @@ Y_UNIT_TEST_SUITE(ServiceInitializerFactories) {
         auto initializers = runner.CreateServiceInitializersList(runConfig, runConfig.ServicesMask);
         UNIT_ASSERT_VALUES_EQUAL(calls, (TVector<ui32>{1, 2}));
         UNIT_ASSERT(!runner.GetAppData().WorkloadManagerGateway);
+    }
+
+    Y_UNIT_TEST(LegacyAppDataDefaultsPrepareKqpScheduler) {
+        for (bool withFactories : {false, true}) {
+            TRunner runner(withFactories ? std::make_shared<TModuleFactories>() : nullptr);
+            NKikimrConfig::TAppConfig config;
+            TKikimrRunConfig runConfig(config);
+            runConfig.ServicesMask.DisableAll();
+            runner.InitializeAppData(runConfig);
+            UNIT_ASSERT(runner.GetAppData().KqpComputeScheduler);
+        }
+    }
+
+    Y_UNIT_TEST(ExplicitAppDataFactoriesReplaceDefaultsAndKeepOrder) {
+        class TInitializer : public IAppDataInitializer {
+            TVector<ui32>& Calls;
+            const ui32 Id;
+
+        public:
+            TInitializer(TVector<ui32>& calls, ui32 id)
+                : Calls(calls)
+                , Id(id)
+            {}
+
+            void Initialize(TAppData* appData) override {
+                UNIT_ASSERT(appData->Counters);
+                Calls.push_back(10 + Id);
+            }
+        };
+        auto factories = std::make_shared<TModuleFactories>();
+        NKikimrConfig::TAppConfig config;
+        TVector<ui32> calls;
+        auto makeFactory = [&](ui32 id) {
+            return [&, id](const TAppDataInitializerContext& context) -> TIntrusivePtr<IAppDataInitializer> {
+                UNIT_ASSERT(&context.AppConfig == &config);
+                calls.push_back(id);
+                if (id == 2) {
+                    return nullptr;
+                }
+                return MakeIntrusive<TInitializer>(calls, id);
+            };
+        };
+        factories->AppDataInitializerFactories = {makeFactory(1), makeFactory(2), makeFactory(3)};
+        TRunner runner(factories);
+        runner.InitializeAppData(TKikimrRunConfig(config));
+        UNIT_ASSERT_VALUES_EQUAL(calls, (TVector<ui32>{1, 11, 2, 3, 13}));
+        UNIT_ASSERT(!runner.GetAppData().KqpComputeScheduler);
     }
 }

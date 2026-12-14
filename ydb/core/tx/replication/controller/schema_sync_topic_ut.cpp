@@ -146,6 +146,17 @@ public:
         return false;
     }
 
+    TString StoredTopicIssue() {
+        const auto rid = GetReplicationId();
+        const auto rows = LocalQuery(Sprintf(R"((
+            (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('Issue) '()))))
+        ))", rid, rid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        UNIT_ASSERT_VALUES_EQUAL(rows.ListSize(), 1);
+        const auto& issue = rows.GetList(0).GetStruct(0);
+        return issue.HasOptional() ? issue.GetOptional().GetText() : TString();
+    }
+
     std::shared_ptr<std::atomic<bool>> AllocateHeld = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<std::atomic<ui32>> AllocateHeldCount = std::make_shared<std::atomic<ui32>>(0);
     TActorId TxProxyGate;
@@ -562,6 +573,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         env.WaitFor([&] { return env.HasTopicIssue("unsplit contiguous partitions"); }, "split issue");
         env.RebootController();
         UNIT_ASSERT(env.HasTopicIssue("unsplit contiguous partitions"));
+        UNIT_ASSERT_STRING_CONTAINS(env.StoredTopicIssue(), "unsplit contiguous partitions");
     }
 
     Y_UNIT_TEST(RestartDuringPartitionAlterConverges) {

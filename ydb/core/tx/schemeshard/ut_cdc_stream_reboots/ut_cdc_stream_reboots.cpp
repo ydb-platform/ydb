@@ -4,6 +4,9 @@
 
 #include <contrib/libs/protobuf/src/google/protobuf/text_format.h>
 
+#include <util/generic/algorithm.h>
+#include <util/generic/map.h>
+
 using namespace NSchemeShardUT_Private;
 
 Y_UNIT_TEST_SUITE(TCdcStreamWithRebootsTests) {
@@ -196,6 +199,27 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithRebootsTests) {
         });
     }
 
+    const TString KeyRangeStream = R"(
+        TableName: "Table"
+        StreamDescription {
+          Name: "Stream"
+          Mode: ECdcStreamModeUpdate
+          Format: ECdcStreamFormatJson
+          VirtualTimestamps: true
+          ResolvedTimestampsIntervalMs: 1000
+          UserAttributes {
+            Key: "__async_replication"
+            Value: "{\"id\":\"1\",\"path\":\"/Root/replica\",\"supports_key_range_autopartitioning\":true}"
+          }
+        }
+    )";
+
+    void CheckKeyRangeStream(TTestActorRuntime& runtime) {
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
+        });
+    }
+
     Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(CreateStreamWithKeyRangePartitioning, 2 /*rebootBuckets*/, 1 /*pipeResetBuckets*/, false /*killOnCommit*/) {
         t.GetTestEnvOptions().EnableCdcKeyRangePartitioning(true);
 
@@ -211,27 +235,12 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithRebootsTests) {
                 t.TestEnv->TestWaitNotification(runtime, t.TxId);
             }
 
-            TestCreateCdcStream(runtime, ++t.TxId, "/MyRoot", R"(
-                TableName: "Table"
-                StreamDescription {
-                  Name: "Stream"
-                  Mode: ECdcStreamModeUpdate
-                  Format: ECdcStreamFormatJson
-                  VirtualTimestamps: true
-                  ResolvedTimestampsIntervalMs: 1000
-                  UserAttributes {
-                    Key: "__async_replication"
-                    Value: "{\"id\":\"1\",\"path\":\"/Root/replica\",\"supports_key_range_autopartitioning\":true}"
-                  }
-                }
-            )");
+            TestCreateCdcStream(runtime, ++t.TxId, "/MyRoot", KeyRangeStream);
             t.TestEnv->TestWaitNotification(runtime, t.TxId);
 
             {
                 TInactiveZone inactive(activeZone);
-                TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
-                    NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
-                });
+                CheckKeyRangeStream(runtime);
             }
         });
     }
@@ -727,45 +736,30 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithRebootsTests) {
         });
     }
 
-    bool CheckRegistrations(TTestActorRuntime& runtime, NKikimrPQ::TMessageGroupInfo::EState expectedState,
-            const google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TTablePartition>& tablePartitions,
-            const google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TPersQueueGroupDescription::TPartition>& topicPartitions)
+    bool CheckPartitionRegistrations(TTestActorRuntime& runtime,
+            const NKikimrSchemeOp::TPersQueueGroupDescription::TPartition& partition,
+            const TMap<TString, NKikimrPQ::TMessageGroupInfo::EState>& expected)
     {
-        for (const auto& topicPartition : topicPartitions) {
-            auto request = MakeHolder<TEvPersQueue::TEvRequest>();
-            {
-                auto& record = *request->Record.MutablePartitionRequest();
-                record.SetPartition(topicPartition.GetPartitionId());
-                auto& cmd = *record.MutableCmdGetMaxSeqNo();
-                for (const auto& tablePartition : tablePartitions) {
-                    cmd.AddSourceId(NPQ::NSourceIdEncoding::EncodeSimple(ToString(tablePartition.GetDatashardId())));
-                }
-            }
-
-            const auto& sender = runtime.AllocateEdgeActor();
-            ForwardToTablet(runtime, topicPartition.GetTabletId(), sender, request.Release());
-
-            auto response = runtime.GrabEdgeEvent<TEvPersQueue::TEvResponse>(sender);
-            {
-                const auto& record = response->Get()->Record.GetPartitionResponse();
-                const auto& result = record.GetCmdGetMaxSeqNoResult().GetSourceIdInfo();
-
-                UNIT_ASSERT_VALUES_EQUAL(result.size(), tablePartitions.size());
-                for (const auto& item: result) {
-                    if (item.GetState() != expectedState) {
-                        return false;
-                    }
-                }
-            }
+        auto request = MakeHolder<TEvPersQueue::TEvRequest>();
+        auto& record = *request->Record.MutablePartitionRequest();
+        record.SetPartition(partition.GetPartitionId());
+        auto& cmd = *record.MutableCmdGetMaxSeqNo();
+        for (const auto& [sourceId, _] : expected) {
+            cmd.AddSourceId(sourceId);
         }
 
+        const auto sender = runtime.AllocateEdgeActor();
+        ForwardToTablet(runtime, partition.GetTabletId(), sender, request.Release());
+        auto response = runtime.GrabEdgeEvent<TEvPersQueue::TEvResponse>(sender);
+        const auto& result = response->Get()->Record.GetPartitionResponse().GetCmdGetMaxSeqNoResult().GetSourceIdInfo();
+        UNIT_ASSERT_VALUES_EQUAL(result.size(), expected.size());
+        for (const auto& item : result) {
+            if (item.GetState() != expected.at(item.GetSourceId())) {
+                return false;
+            }
+        }
         return true;
     }
-
-    struct TItem {
-        TString Path;
-        ui32 ExpectedPartitionCount;
-    };
 
     void CreateCompressedStream(TTestWithReboots& t, const TMaybe<i32>& compressionLevel) {
         t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {
@@ -820,41 +814,51 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithRebootsTests) {
         CreateCompressedStream(t, 7);
     }
 
-    void CheckRegistrations(TTestActorRuntime& runtime, const TItem& table, const TItem& topic,
-            const google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TTablePartition>* initialTablePartitions = nullptr)
+    void CheckRegistrations(TTestActorRuntime& runtime, ui32 tablePartitionCount,
+            const TVector<TVector<ui32>>& shardsByPartition, const TVector<ui64>& retiredShards = {})
     {
-        auto tableDesc = DescribePath(runtime, table.Path, true, true);
-        const auto& tablePartitions = tableDesc.GetPathDescription().GetTablePartitions();
-        UNIT_ASSERT_VALUES_EQUAL(tablePartitions.size(), table.ExpectedPartitionCount);
+        const auto table = DescribePath(runtime, "/MyRoot/Table", true, true);
+        const auto& shards = table.GetPathDescription().GetTablePartitions();
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), tablePartitionCount);
 
-        auto topicDesc = DescribePrivatePath(runtime, topic.Path);
-        const auto& topicPartitions = topicDesc.GetPathDescription().GetPersQueueGroup().GetPartitions();
-        UNIT_ASSERT_VALUES_EQUAL(topicPartitions.size(), topic.ExpectedPartitionCount);
+        const auto topic = DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl");
+        const auto& partitions = topic.GetPathDescription().GetPersQueueGroup().GetPartitions();
+        UNIT_ASSERT_VALUES_EQUAL(partitions.size(), shardsByPartition.size());
 
-        while (true) {
-            runtime.SimulateSleep(TDuration::Seconds(1));
-            if (CheckRegistrations(runtime, NKikimrPQ::TMessageGroupInfo::STATE_REGISTERED, tablePartitions, topicPartitions)) {
-                break;
+        for (const auto& partition : partitions) {
+            const auto& registered = shardsByPartition.at(partition.GetPartitionId());
+            TMap<TString, NKikimrPQ::TMessageGroupInfo::EState> expected;
+            for (const auto tabletId : retiredShards) {
+                expected.emplace(NPQ::NSourceIdEncoding::EncodeSimple(ToString(tabletId)), NKikimrPQ::TMessageGroupInfo::STATE_UNKNOWN);
             }
-        }
-
-        if (initialTablePartitions) {
-            UNIT_ASSERT(CheckRegistrations(runtime, NKikimrPQ::TMessageGroupInfo::STATE_UNKNOWN, *initialTablePartitions, topicPartitions));
+            for (ui32 index = 0; index < tablePartitionCount; ++index) {
+                const auto sourceId = NPQ::NSourceIdEncoding::EncodeSimple(ToString(shards.Get(index).GetDatashardId()));
+                const auto state = IsIn(registered, index)
+                    ? NKikimrPQ::TMessageGroupInfo::STATE_REGISTERED
+                    : NKikimrPQ::TMessageGroupInfo::STATE_UNKNOWN;
+                UNIT_ASSERT(expected.emplace(sourceId, state).second);
+            }
+            const auto deadline = runtime.GetCurrentTime() + TDuration::Seconds(60);
+            while (!CheckPartitionRegistrations(runtime, partition, expected)) {
+                UNIT_ASSERT_C(runtime.GetCurrentTime() < deadline, "Wrong registrations in partition " << partition.GetPartitionId());
+                runtime.SimulateSleep(TDuration::Seconds(1));
+            }
         }
     }
 
-    void SplitTable(TTestWithReboots& t, const TString& cdcStreamDesc) {
+    void SplitTable(TTestWithReboots& t, const TString& cdcStreamDesc, bool withNeighbor = false) {
         RunWithoutDefaultDirectory(t, [&](TTestActorRuntime& runtime, bool& activeZone) {
             NKikimrScheme::TEvDescribeSchemeResult initialTableDesc;
             {
                 TInactiveZone inactive(activeZone);
 
-                TestCreateTable(runtime, ++t.TxId, "/MyRoot", R"(
+                TestCreateTable(runtime, ++t.TxId, "/MyRoot", Sprintf(R"(
                     Name: "Table"
                     Columns { Name: "key" Type: "Uint32" }
                     Columns { Name: "value" Type: "Uint32" }
                     KeyColumnNames: ["key"]
-                )");
+                    UniformPartitionsCount: %u
+                )", withNeighbor ? 2u : 1u));
                 t.TestEnv->TestWaitNotification(runtime, t.TxId);
                 initialTableDesc = DescribePath(runtime, "/MyRoot/Table", true, true);
 
@@ -869,15 +873,24 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithRebootsTests) {
                         Tuple { Optional { Uint32: 2 } }
                     }
                 }
-            )", TTestTxConfig::FakeHiveTablets));
+            )", initialTableDesc.GetPathDescription().GetTablePartitions(0).GetDatashardId()));
             t.TestEnv->TestWaitNotification(runtime, t.TxId);
 
             {
                 TInactiveZone inactive(activeZone);
+                if (t.GetTestEnvOptions().EnableCdcKeyRangePartitioning_.value_or(false)) {
+                    CheckKeyRangeStream(runtime);
+                }
                 UploadRow(runtime, "/MyRoot/Table", 0, {1}, {2}, {TCell::Make(1u)}, {TCell::Make(1u)});
-                UploadRow(runtime, "/MyRoot/Table", 1, {1}, {2}, {TCell::Make(Max<ui32>())}, {TCell::Make(Max<ui32>())});
-                CheckRegistrations(runtime, {"/MyRoot/Table", 2}, {"/MyRoot/Table/Stream/streamImpl", 1},
-                    &initialTableDesc.GetPathDescription().GetTablePartitions());
+                const auto parent = initialTableDesc.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+                if (withNeighbor) {
+                    UploadRow(runtime, "/MyRoot/Table", 1, {1}, {2}, {TCell::Make(2u)}, {TCell::Make(2u)});
+                    UploadRow(runtime, "/MyRoot/Table", 2, {1}, {2}, {TCell::Make(Max<ui32>())}, {TCell::Make(Max<ui32>())});
+                    CheckRegistrations(runtime, 3, {{0, 1}, {2}}, {parent});
+                } else {
+                    UploadRow(runtime, "/MyRoot/Table", 1, {1}, {2}, {TCell::Make(Max<ui32>())}, {TCell::Make(Max<ui32>())});
+                    CheckRegistrations(runtime, 2, {{0, 1}}, {parent});
+                }
             }
         });
     }
@@ -905,6 +918,11 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithRebootsTests) {
         )");
     }
 
+    Y_UNIT_TEST_WITH_REBOOTS_BUCKETS_TWIN(SplitTableKeyRange, 2, 1, false, WithNeighbor) {
+        t.GetTestEnvOptions().EnableCdcKeyRangePartitioning(true);
+        SplitTable(t, KeyRangeStream, WithNeighbor);
+    }
+
     void MergeTable(TTestWithReboots& t, const TString& cdcStreamDesc) {
         RunWithoutDefaultDirectory(t, [&](TTestActorRuntime& runtime, bool& activeZone) {
             NKikimrScheme::TEvDescribeSchemeResult initialTableDesc;
@@ -930,18 +948,21 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithRebootsTests) {
                 t.TestEnv->TestWaitNotification(runtime, t.TxId);
             }
 
+            const auto& parents = initialTableDesc.GetPathDescription().GetTablePartitions();
             TestSplitTable(runtime, ++t.TxId, "/MyRoot/Table", Sprintf(R"(
                 SourceTabletId: %lu
                 SourceTabletId: %lu
-            )", TTestTxConfig::FakeHiveTablets + 0, TTestTxConfig::FakeHiveTablets + 1));
+            )", parents.Get(0).GetDatashardId(), parents.Get(1).GetDatashardId()));
             t.TestEnv->TestWaitNotification(runtime, t.TxId);
 
             {
                 TInactiveZone inactive(activeZone);
                 UploadRow(runtime, "/MyRoot/Table", 0, {1}, {2}, {TCell::Make(1u)}, {TCell::Make(1u)});
                 UploadRow(runtime, "/MyRoot/Table", 0, {1}, {2}, {TCell::Make(Max<ui32>())}, {TCell::Make(Max<ui32>())});
-                CheckRegistrations(runtime, {"/MyRoot/Table", 1}, {"/MyRoot/Table/Stream/streamImpl", 2},
-                    &initialTableDesc.GetPathDescription().GetTablePartitions());
+                if (t.GetTestEnvOptions().EnableCdcKeyRangePartitioning_.value_or(false)) {
+                    CheckKeyRangeStream(runtime);
+                }
+                CheckRegistrations(runtime, 1, {{0}, {0}}, {parents.Get(0).GetDatashardId(), parents.Get(1).GetDatashardId()});
             }
         });
     }
@@ -969,7 +990,13 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithRebootsTests) {
         )");
     }
 
-    Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(RacySplitTableAndCreateStream, 2 /*rebootBuckets*/, 1 /*pipeResetBuckets*/, false /*killOnCommit*/) {
+    Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(MergeTableKeyRange, 2, 1, false) {
+        t.GetTestEnvOptions().EnableCdcKeyRangePartitioning(true);
+        MergeTable(t, KeyRangeStream);
+    }
+
+    Y_UNIT_TEST_WITH_REBOOTS_BUCKETS_TWIN(RacySplitTableAndCreateStream, 2, 1, false, KeyRange) {
+        t.GetTestEnvOptions().EnableCdcKeyRangePartitioning(KeyRange);
         RunWithoutDefaultDirectory(t, [&](TTestActorRuntime& runtime, bool& activeZone) {
             {
                 TInactiveZone inactive(activeZone);
@@ -991,20 +1018,23 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithRebootsTests) {
                 }
             )", TTestTxConfig::FakeHiveTablets));
 
-            AsyncCreateCdcStream(runtime, ++t.TxId, "/MyRoot", R"(
+            AsyncCreateCdcStream(runtime, ++t.TxId, "/MyRoot", KeyRange ? KeyRangeStream : TString(R"(
                 TableName: "Table"
                 StreamDescription {
                   Name: "Stream"
                   Mode: ECdcStreamModeKeysOnly
                   Format: ECdcStreamFormatProto
                 }
-            )");
+            )"));
 
             t.TestEnv->TestWaitNotification(runtime, {t.TxId - 1, t.TxId});
 
             {
                 TInactiveZone inactive(activeZone);
-                CheckRegistrations(runtime, {"/MyRoot/Table", 2}, {"/MyRoot/Table/Stream/streamImpl", 1});
+                if (KeyRange) {
+                    CheckKeyRangeStream(runtime);
+                }
+                CheckRegistrations(runtime, 2, {{0, 1}});
             }
         });
     }

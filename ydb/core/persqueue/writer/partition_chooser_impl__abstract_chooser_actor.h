@@ -238,10 +238,14 @@ protected:
             return;
         }
 
-        if (MigrationEnabled && !TableHelper.PartitionId()) {
-            TThis::Become(&TThis::StateSharedCreateSession);
-            SharedTableHelper->SendCreateSessionRequest(ctx);
-            return;
+        if (MigrationEnabled) {
+            if (!TableHelper.PartitionId()) {
+                TThis::Become(&TThis::StateSharedCreateSession);
+                SharedTableHelper->SendCreateSessionRequest(ctx);
+                return;
+            }
+            // Preserve the local CreateTime when restoring a shared row deleted by TTL.
+            SharedTableHelper->ImportRow(TableHelper);
         }
 
         OnTableSelected(ctx);
@@ -268,7 +272,6 @@ protected:
         }
         Partition = nullptr;
         SeqNo.reset();
-        SharedInsertPending = false;
         MigrationAccessTime.reset();
         StartKqpSession(ctx);
     }
@@ -294,7 +297,6 @@ protected:
             return;
         }
         TableHelper.ImportRow(*SharedTableHelper);
-        SharedInsertPending = !SharedTableHelper->PartitionId() || SharedTableHelper->HasLegacyKeyRow();
         OnTableSelected(ctx);
     }
 
@@ -321,7 +323,6 @@ protected:
 
     void HandleSharedUpdate(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
         if (CheckSharedCommit(ev, ctx)) {
-            SharedInsertPending = false;
             SendLocalUpdateRequest(ctx);
         }
     }
@@ -381,13 +382,8 @@ protected:
             );
             if (MigrationEnabled) {
                 MigrationAccessTime = TAppData::TimeProvider->Now().MilliSeconds();
-                const bool bindingChanged = !PartitionPersisted && TableHelper.PartitionId()
-                    && *TableHelper.PartitionId() != Partition->PartitionId; // for splitted partition
-                if (bindingChanged) {
-                    SharedTableHelper->ImportRow(TableHelper); // synchronise all changes whith shared table
-                }
-                const auto mode = SharedInsertPending || bindingChanged
-                    ? TTableHelper::EUpdateMode::Upsert : TTableHelper::EUpdateMode::AccessTimeOnly;
+                const auto mode = PartitionPersisted
+                    ? TTableHelper::EUpdateMode::AccessTimeOnly : TTableHelper::EUpdateMode::Upsert;
                 TThis::Become(&TThis::StateSharedUpdate);
                 auto ev = SharedTableHelper->MakeUpdateQueryRequest(Partition->PartitionId, SeqNo, ctx, MigrationAccessTime, mode);
                 ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.Release());
@@ -586,7 +582,6 @@ protected:
     bool MigrationEnabled = false;
     bool LocalTableCreationAttempted = false;
     std::unique_ptr<TTableHelper> SharedTableHelper;
-    bool SharedInsertPending = false;
     std::optional<ui64> MigrationAccessTime;
 
     bool PartitionPersisted = false;

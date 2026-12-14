@@ -1139,7 +1139,7 @@ void SetupMigration(TEnv& env, bool split = false) {
     env.RegisterBalancer(new TTabletMock());
 }
 
-Y_UNIT_TEST(MigrationPhase1_LocalHitRefreshesSharedAccessTime) {
+Y_UNIT_TEST(MigrationPhase1_LocalHitRestoresMissingSharedRowAndRefreshesBoth) {
     TKqpSettings settings;
     settings.Migration = true;
     settings.SelectPartition = 1;
@@ -1151,13 +1151,18 @@ Y_UNIT_TEST(MigrationPhase1_LocalHitRefreshesSharedAccessTime) {
     UNIT_ASSERT(result);
     UNIT_ASSERT_VALUES_EQUAL(result->PartitionId, 1);
     UNIT_ASSERT_VALUES_EQUAL(*result->SeqNo, 17);
-    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.size(), 3); // Local SELECT, shared refresh, local UPSERT.
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.size(), 3); // Local SELECT, shared UPSERT, local UPSERT.
     UNIT_ASSERT(env.Kqp->Queries[0].Query.Contains("`.metadata/SourceIdMeta2`"));
     UNIT_ASSERT(env.Kqp->Queries[0].Query.Contains("DECLARE $Hash AS Uint32"));
     UNIT_ASSERT(env.Acl->Requests.empty());
     UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries[1].Database, "/Root/shared");
-    UNIT_ASSERT(env.Kqp->Queries[1].Query.Contains("SET AccessTime"));
-    UNIT_ASSERT(!env.Kqp->Queries[1].Query.Contains("UPSERT"));
+    UNIT_ASSERT(env.Kqp->Queries[1].Query.Contains("UPSERT"));
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries[1].Partition, 1);
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries[1].SeqNo, 17);
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries[1].CreateTime, 1);
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries[1].Topic, env.Kqp->Queries[0].Topic);
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries[1].Hash, env.Kqp->Queries[0].Hash);
+    UNIT_ASSERT(env.Kqp->Queries[2].Query.Contains("UPSERT"));
     UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries[2].Database, "/Root/local");
     UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries[1].AccessTime, env.Kqp->Queries[2].AccessTime);
     UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.back().Tx, "/Root/local-tx");
@@ -1181,6 +1186,7 @@ Y_UNIT_TEST(MigrationPhase1_LocalHitRefreshesSharedAccessTime) {
     UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.back().Database, "/Root/local");
     const auto& queries = env.Kqp->Queries;
     UNIT_ASSERT_VALUES_EQUAL(queries[3].Database, "/Root/shared");
+    UNIT_ASSERT(queries[3].Query.Contains("SET AccessTime"));
     UNIT_ASSERT_VALUES_EQUAL(queries[3].AccessTime, queries[4].AccessTime);
     env.Runtime.AdvanceCurrentTime(TDuration::Seconds(1));
     const ui64 nextAccessTime = env.Runtime.GetCurrentTime().MilliSeconds();
@@ -1305,8 +1311,11 @@ Y_UNIT_TEST(MigrationPhase1_CopiesSharedRowAndRefreshesBothAccessTimes) {
     const auto& queries = env.Kqp->Queries;
     UNIT_ASSERT_VALUES_EQUAL(queries.size(), 4);
     UNIT_ASSERT_VALUES_EQUAL(queries[1].Database, "/Root/shared");
-    UNIT_ASSERT(queries[2].Query.Contains("SET AccessTime"));
-    UNIT_ASSERT(!queries[2].Query.Contains("UPSERT"));
+    UNIT_ASSERT(queries[2].Query.Contains("UPSERT"));
+    UNIT_ASSERT(queries[3].Query.Contains("UPSERT"));
+    UNIT_ASSERT_VALUES_EQUAL(queries[2].Partition, 1);
+    UNIT_ASSERT_VALUES_EQUAL(queries[2].SeqNo, 23);
+    UNIT_ASSERT_VALUES_EQUAL(queries[2].CreateTime, 1);
     UNIT_ASSERT_VALUES_EQUAL(queries[2].AccessTime, expectedAccessTime);
     UNIT_ASSERT_VALUES_EQUAL(queries[2].Tx, "/Root/shared-tx");
     UNIT_ASSERT_VALUES_EQUAL(queries[3].Tx, "/Root/local-tx");

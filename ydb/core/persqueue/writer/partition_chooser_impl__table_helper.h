@@ -47,21 +47,21 @@ public:
         TableGeneration = pqConfig.GetTopicsAreFirstClassCitizen() ? ESourceIdTableGeneration::PartitionMapping
                                                                    : ESourceIdTableGeneration::SrcIdMeta2;
 
-        MappingByIdEnabled = TopicId != 0 && AppData(ctx)->FeatureFlags.GetEnableTopicSourceIdMappingById();
+        const bool mappingByIdEnabled = TopicId != 0 && AppData(ctx)->FeatureFlags.GetEnableTopicSourceIdMappingById();
 
         const TString topicUniqueId = pqConfig.GetTopicsAreFirstClassCitizen()
             ? ToString(TopicId)
             : ToString(OwnerId) + "+" + ToString(TopicId);
-        TopicKey = MappingByIdEnabled ? topicUniqueId : TopicName;
+        TopicKey = mappingByIdEnabled ? topicUniqueId : TopicName;
         // The fallback to the legacy name-based key is required only when the Id was
         // back-filled by an alter on a pre-existing topic (IdTxStep != 0, the sentinel 0
         // means the Id was set at create) and only during the transition window.
-        LegacyKeySelectEnabled = MappingByIdEnabled && IdTxStep != 0
+        LegacyKeySelectEnabled = mappingByIdEnabled && IdTxStep != 0
             && TAppData::TimeProvider->Now() - TInstant::MilliSeconds(IdTxStep) < NPQ::SourceIdMappingTtl;
 
         try {
             EncodedSourceId = NSourceIdEncoding::EncodeSrcId(
-                        MappingByIdEnabled ? TopicKey : TopicHashName, sourceId, TableGeneration
+                        mappingByIdEnabled ? TopicKey : TopicHashName, sourceId, TableGeneration
                 );
             if (LegacyKeySelectEnabled) {
                 FallbackEncodedSourceId = NSourceIdEncoding::EncodeSrcId(
@@ -178,10 +178,6 @@ public:
     // the legacy name-based key, continuing the same open transaction.
     bool NeedLegacyKeySelect() const {
         return SelectPhase == ESelectPhase::Primary && LegacyKeySelectEnabled && !PartitionId_;
-    }
-
-    bool HasLegacyKeyRow() const {
-        return MappingByIdEnabled && SelectPhase == ESelectPhase::LegacyKey && PartitionId_.has_value();
     }
 
     void SendLegacyKeySelectRequest(const TActorContext& ctx) {
@@ -358,7 +354,6 @@ private:
 
     // The key the mapping rows are written with: TopicId when set, TopicName otherwise.
     TString TopicKey;
-    bool MappingByIdEnabled = false;
     bool LegacyKeySelectEnabled = false;
     ESelectPhase SelectPhase = ESelectPhase::Primary;
 

@@ -746,7 +746,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
     }
 
     void ValidateColumnExpressions() {
-        if (!IsCurrentSchemeGetter()) {
+        if (ColumnExpressionService || ColumnExpressionDiscoverer || !IsCurrentSchemeGetter()) {
             return;
         }
         const auto& table = ImportInfo->Items.at(ItemIdx).Table;

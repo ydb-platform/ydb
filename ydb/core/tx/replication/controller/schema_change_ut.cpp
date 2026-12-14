@@ -831,10 +831,12 @@ struct TSchemaAltererTestEnv {
     NKikimrReplication::TSchemaChange Schema;
 
     TSchemaAltererTestEnv(const NKikimrReplication::TSchemaChange& schema, ui64 dstAlterTxId,
-            bool stopBeforeTableChange = false, bool globalConsistency = false)
+            bool stopBeforeTableChange = false, bool globalConsistency = false, bool schemaSync = false,
+            bool asyncIndexReplication = false)
         : Schema(schema)
     {
         Runtime.Initialize(TAppPrepare().Unwrap());
+        Runtime.GetAppData().FeatureFlags.SetEnableAsyncIndexReplication(asyncIndexReplication);
         Parent = Runtime.AllocateEdgeActor();
         Allocator = Runtime.AllocateEdgeActor();
         PipeCache = Runtime.AllocateEdgeActor();
@@ -844,6 +846,7 @@ struct TSchemaAltererTestEnv {
             .TxId = dstAlterTxId,
             .StopBeforeTableChange = stopBeforeTableChange,
             .GlobalConsistency = globalConsistency,
+            .SchemaSync = schemaSync,
         };
         Alterer = Runtime.Register(CreateSchemaChangeDstAlterer(Parent, DstPathId.OwnerId,
             1, 1, TReplication::ETargetKind::Table, DstPathId, Schema, settings));
@@ -3594,6 +3597,38 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT(result->Get()->IsSuccess());
         UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes), "by_async,by_vector");
         env.ExpectUnlink();
+    }
+
+    Y_UNIT_TEST(AddedUnsupportedIndexFailsOnlyWithoutSchemaSync) {
+        for (const TString type : {"GlobalUnique", "GlobalAsync", "GlobalSync"}) {
+            for (const bool schemaSync : {false, true}) {
+                auto schema = MakeSchemaChange(100, 10, 2, false);
+                auto* index = schema.MutableIndexes()->AddItems();
+                index->SetName("by_value");
+                index->SetType(type);
+                index->AddIndexColumns("value");
+                TSchemaAltererTestEnv env(schema, 100, false, false, schemaSync, true);
+
+                env.ReplyMatchingDescription();
+                if (schemaSync) {
+                    const auto subscription = env.Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(env.PipeCache);
+                    UNIT_ASSERT_VALUES_EQUAL(subscription->Get()->Ev->Type(),
+                        NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion::EventType);
+                    env.CompleteAlter(100);
+                    env.ReplyMatchingDescription();
+                }
+                const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+                UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->IsSuccess(), schemaSync, type << ": " << result->Get()->Error);
+                if (schemaSync) {
+                    UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes), "by_value");
+                } else {
+                    UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, type == "GlobalSync"
+                        ? "ADD SYNC INDEX replication requires global consistency"
+                        : "ADD INDEX replication is not supported: by_value");
+                }
+                env.ExpectUnlink();
+            }
+        }
     }
 
     Y_UNIT_TEST(RecoveryWaitsForDestinationShardCompletion) {

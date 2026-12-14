@@ -399,6 +399,11 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         const NKikimrReplication::TSchemaChange::TIndex* added = nullptr;
         for (const auto& [name, index] : desired) {
             if (index->GetType() == "GlobalSync") {
+                // ROW cannot build a sync index; schema sync skips it
+                if (SchemaSync && !GlobalConsistency) {
+                    NotReplicatedIndexes.push_back(name);
+                    continue;
+                }
                 if (added || dropped || HasTableChanges()) {
                     error = "combined ADD INDEX and other schema changes are not supported";
                     return false;
@@ -412,7 +417,8 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             // Keep the same filtering as initial destination creation. An
             // index excluded there does not become an ADD on a later snapshot.
             const bool asyncReplication = AppData()->FeatureFlags.GetEnableAsyncIndexReplication();
-            if (type == "GlobalUnique" || (type == "GlobalAsync" && asyncReplication)) {
+            // schema sync skips the index instead of failing the whole replication
+            if (!SchemaSync && (type == "GlobalUnique" || (type == "GlobalAsync" && asyncReplication))) {
                 error = TStringBuilder() << "ADD INDEX replication is not supported: " << name;
                 return false;
             }
@@ -728,6 +734,7 @@ public:
         , TxId(settings.TxId)
         , StopBeforeTableChange(settings.StopBeforeTableChange)
         , GlobalConsistency(settings.GlobalConsistency)
+        , SchemaSync(settings.SchemaSync)
         , ReadyIndex(settings.IndexName)
         , SnapshotTxId(settings.SnapshotTxId)
         , CancelIndex(settings.CancelIndex)
@@ -764,6 +771,7 @@ private:
     ui64 AllocatedTxId = 0;
     const bool StopBeforeTableChange;
     const bool GlobalConsistency;
+    const bool SchemaSync;
     const TString ReadyIndex;
     const ui64 SnapshotTxId;
     const bool CancelIndex;

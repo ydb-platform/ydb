@@ -129,16 +129,18 @@ void TUserTable::InitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId) 
 }
 
 bool TUserTable::FinishColumnBuilding() {
-    return FinishColumnBuilding(0, 0, EColumnBuildOutcome::Apply);
+    return FinishColumnBuilding(0, Nothing(), EColumnBuildOutcome::Apply);
 }
 
-bool TUserTable::FinishColumnBuilding(ui32 columnId, ui64 buildIndexId, EColumnBuildOutcome outcome) {
+bool TUserTable::FinishColumnBuilding(ui32 columnId, TMaybe<ui64> buildIndexId, EColumnBuildOutcome outcome) {
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
 
     bool changed = false;
     for (auto& columnDescription : *schema.MutableColumns()) {
-        if (columnDescription.GetBuildIndexId() != buildIndexId || (columnId && columnDescription.GetId() != columnId)) {
+        if ((buildIndexId && columnDescription.GetBuildIndexId() != *buildIndexId)
+            || (columnId && columnDescription.GetId() != columnId))
+        {
             continue;
         }
         if (columnId) {

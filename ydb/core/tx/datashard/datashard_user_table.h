@@ -651,7 +651,7 @@ struct TUserTable : public TThrRefBase {
     };
 
     bool FinishColumnBuilding();
-    bool FinishColumnBuilding(ui32 columnId, ui64 buildIndexId, EColumnBuildOutcome outcome);
+    bool FinishColumnBuilding(ui32 columnId, TMaybe<ui64> buildIndexId, EColumnBuildOutcome outcome);
 
     NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel GetDetailedMetricsLevel() const {
         return DetailedMetricsLevel;

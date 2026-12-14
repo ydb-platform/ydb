@@ -68,7 +68,7 @@ public:
                     : TUserTable::EColumnBuildOutcome::Cancel;
                 schemaChanged = tableInfo->FinishColumnBuilding(columnId, params.GetBuildIndexId(), outcome);
             } else {
-                schemaChanged = tableInfo->FinishColumnBuilding();
+                schemaChanged = tableInfo->FinishColumnBuilding(0, ui64{0}, TUserTable::EColumnBuildOutcome::Apply);
             }
             DataShard.PersistUserTable(db, pathId.LocalPathId, *tableInfo);
         }

@@ -1,0 +1,227 @@
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/cms/cms.h>
+#include <ydb/public/sdk/cpp/tests/unit/client/draft/helpers/grpc_server.h>
+#include <ydb/public/api/grpc/ydb_cms_v1.grpc.pb.h>
+
+#include <library/cpp/testing/common/network.h>
+#include <library/cpp/testing/unittest/registar.h>
+
+using namespace NYdb;
+using namespace NYdb::NCms;
+
+namespace {
+
+class TCmsService : public Ydb::Cms::V1::CmsService::Service {
+public:
+    enum class EOptions { Success, Missing, Malformed, Denied };
+
+    explicit TCmsService(EOptions options)
+        : Options(options)
+    {}
+
+    grpc::Status RemoveDatabase(grpc::ServerContext*, const Ydb::Cms::RemoveDatabaseRequest* request,
+                                Ydb::Cms::RemoveDatabaseResponse* response) override {
+        auto& op = *response->mutable_operation();
+        op.set_ready(true);
+        if (request->path() == "/Root/orders") {
+            op.set_status(Ydb::StatusIds::SUCCESS);
+        } else {
+            op.set_status(Ydb::StatusIds::NOT_FOUND);
+            op.add_issues()->set_message("Database not found");
+        }
+        return grpc::Status::OK;
+    }
+
+    grpc::Status DescribeDatabaseOptions(grpc::ServerContext*, const Ydb::Cms::DescribeDatabaseOptionsRequest*,
+                                         Ydb::Cms::DescribeDatabaseOptionsResponse* response) override {
+        auto& op = *response->mutable_operation();
+        op.set_ready(true);
+        op.set_status(Ydb::StatusIds::SUCCESS);
+        if (Options == EOptions::Denied) {
+            op.set_status(Ydb::StatusIds::UNAUTHORIZED);
+            op.add_issues()->set_message("Access denied");
+        } else if (Options == EOptions::Malformed) {
+            op.mutable_result()->PackFrom(Ydb::Cms::ListDatabasesResult{});
+        } else if (Options == EOptions::Success) {
+            Ydb::Cms::DescribeDatabaseOptionsResult options;
+            auto& storage = *options.add_storage_units();
+            storage.set_kind("ssd");
+            (*storage.mutable_labels())["media"] = "fast";
+            auto& zone = *options.add_availability_zones();
+            zone.set_name("az1");
+            (*zone.mutable_labels())["rack"] = "01";
+            auto& compute = *options.add_computational_units();
+            compute.set_kind("small");
+            (*compute.mutable_labels())["cpu"] = "2";
+            compute.add_allowed_availability_zones("az1");
+            op.mutable_result()->PackFrom(options);
+        }
+        return grpc::Status::OK;
+    }
+
+private:
+    const EOptions Options;
+};
+
+struct TFixture {
+    explicit TFixture(TCmsService::EOptions options = TCmsService::EOptions::Success)
+        : Service(options)
+    {}
+
+    NTesting::TPortHolder Port = NTesting::GetFreePort();
+    TCmsService Service;
+    std::string Address = "localhost:" + std::to_string(static_cast<ui16>(Port));
+    std::unique_ptr<grpc::Server> Server = StartGrpcServer(Address, Service);
+    TDriver Driver{TDriverConfig().SetEndpoint(Address).SetDiscoveryMode(EDiscoveryMode::Off)};
+    TCmsClient Client{Driver};
+};
+
+} // namespace
+
+Y_UNIT_TEST_SUITE(CmsDatabase) {
+    Y_UNIT_TEST(DescribeResourceKindsAndZones) {
+        TFixture f;
+        const auto result = f.Client.DescribeDatabaseOptions().GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetStorageUnits().at(0).Kind, "ssd");
+        UNIT_ASSERT_VALUES_EQUAL(result.GetStorageUnits().at(0).Labels.at("media"), "fast");
+        UNIT_ASSERT_VALUES_EQUAL(result.GetAvailabilityZones().at(0).Name, "az1");
+        UNIT_ASSERT_VALUES_EQUAL(result.GetAvailabilityZones().at(0).Labels.at("rack"), "01");
+        UNIT_ASSERT_VALUES_EQUAL(result.GetComputationalUnits().at(0).Kind, "small");
+        UNIT_ASSERT_VALUES_EQUAL(result.GetComputationalUnits().at(0).Labels.at("cpu"), "2");
+        UNIT_ASSERT_VALUES_EQUAL(result.GetComputationalUnits().at(0).AllowedAvailabilityZones.at(0), "az1");
+        UNIT_ASSERT_VALUES_EQUAL(result.GetProto().storage_units(0).kind(), "ssd");
+    }
+
+    Y_UNIT_TEST(DescribeOptionsRejectsInvalidResultsAndPreservesServerErrors) {
+        for (auto options : {TCmsService::EOptions::Missing, TCmsService::EOptions::Malformed}) {
+            TFixture f(options);
+            const auto result = f.Client.DescribeDatabaseOptions().GetValueSync();
+            UNIT_ASSERT(result.GetStatus() == EStatus::CLIENT_INTERNAL_ERROR);
+            UNIT_ASSERT(!result.GetIssues().Empty());
+        }
+        TFixture f(TCmsService::EOptions::Denied);
+        const auto result = f.Client.DescribeDatabaseOptions().GetValueSync();
+        UNIT_ASSERT(result.GetStatus() == EStatus::UNAUTHORIZED);
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Access denied");
+    }
+
+    Y_UNIT_TEST(RemoveUsesTargetPathAndReturnsOperationStatus) {
+        TFixture f;
+        UNIT_ASSERT(f.Client.RemoveDatabase("/Root/orders").GetValueSync().IsSuccess());
+        const auto missing = f.Client.RemoveDatabase("/Root/missing").GetValueSync();
+        UNIT_ASSERT(missing.GetStatus() == EStatus::NOT_FOUND);
+        UNIT_ASSERT_STRING_CONTAINS(missing.GetIssues().ToString(), "Database not found");
+    }
+
+    Y_UNIT_TEST(CreateCopiesOptionsAttributesAndQuotas) {
+        Ydb::Cms::CreateDatabaseRequest request;
+        auto& storage = *request.mutable_resources()->add_storage_units();
+        storage.set_unit_kind("ssd");
+        storage.set_count(5);
+        auto& compute = *request.mutable_resources()->add_computational_units();
+        compute.set_unit_kind("small");
+        compute.set_count(2);
+        compute.set_availability_zone("az1");
+        auto& options = *request.mutable_options();
+        options.set_disable_tx_service(true);
+        options.set_disable_external_subdomain(true);
+        options.set_plan_resolution(20);
+        options.set_coordinators(3);
+        options.set_mediators(2);
+        (*request.mutable_attributes())["project"] = "orders";
+        request.set_idempotency_key("new-db");
+        request.mutable_database_quotas()->set_data_size_hard_quota(1000);
+
+        Ydb::Cms::CreateDatabaseRequest result;
+        TCreateDatabaseSettings(request).SerializeTo(result);
+        UNIT_ASSERT_VALUES_EQUAL(result.resources().storage_units(0).unit_kind(), "ssd");
+        UNIT_ASSERT_VALUES_EQUAL(result.resources().storage_units(0).count(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(result.resources().computational_units(0).availability_zone(), "az1");
+        UNIT_ASSERT_VALUES_EQUAL(result.options().SerializeAsString(), request.options().SerializeAsString());
+        UNIT_ASSERT_VALUES_EQUAL(result.attributes().at("project"), "orders");
+        UNIT_ASSERT_VALUES_EQUAL(result.idempotency_key(), "new-db");
+        UNIT_ASSERT_VALUES_EQUAL(result.database_quotas().data_size_hard_quota(), 1000);
+    }
+
+    Y_UNIT_TEST(CreateDistinguishesOmittedAndExplicitZeroQuotas) {
+        Ydb::Cms::CreateDatabaseRequest input;
+        input.mutable_serverless_resources()->set_shared_database_path("/Root/shared");
+        Ydb::Cms::CreateDatabaseRequest result;
+        TCreateDatabaseSettings(input).SerializeTo(result);
+        UNIT_ASSERT_VALUES_EQUAL(result.serverless_resources().shared_database_path(), "/Root/shared");
+        UNIT_ASSERT(!result.has_options());
+        UNIT_ASSERT(!result.has_database_quotas());
+
+        input.mutable_shared_resources()->add_storage_units()->set_count(3);
+        TCreateDatabaseSettings(input).DatabaseQuotas({}).SerializeTo(result);
+        UNIT_ASSERT_VALUES_EQUAL(result.shared_resources().storage_units(0).count(), 3);
+        UNIT_ASSERT(result.has_database_quotas());
+        UNIT_ASSERT_VALUES_EQUAL(result.database_quotas().data_size_hard_quota(), 0);
+
+        TCreateDatabaseSettings direct;
+        direct.DatabaseQuotas_.DataSizeSoftQuota = 123;
+        result.Clear();
+        direct.SerializeTo(result);
+        UNIT_ASSERT_VALUES_EQUAL(result.database_quotas().data_size_soft_quota(), 123);
+    }
+
+    Y_UNIT_TEST(AlterStorageDoesNotResetQuotas) {
+        TStorageUnits ssd;
+        ssd.UnitKind = "ssd";
+        ssd.Count = 2;
+        TStorageUnits hdd;
+        hdd.UnitKind = "hdd";
+        hdd.Count = 1;
+        Ydb::Cms::AlterDatabaseRequest out;
+        TAlterDatabaseSettings()
+            .StorageUnitsToAdd({ssd, hdd})
+            .ExpectedGeneration(12)
+            .IdempotencyKey("grow")
+            .SerializeTo(out);
+        UNIT_ASSERT_VALUES_EQUAL(out.storage_units_to_add_size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(out.storage_units_to_add(0).count(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(out.storage_units_to_add(1).unit_kind(), "hdd");
+        UNIT_ASSERT(!out.has_database_quotas());
+        UNIT_ASSERT_VALUES_EQUAL(out.generation(), 12);
+        UNIT_ASSERT_VALUES_EQUAL(out.idempotency_key(), "grow");
+        out.Clear();
+        TAlterDatabaseSettings().StorageUnitsToRemove({hdd}).SerializeTo(out);
+        UNIT_ASSERT_VALUES_EQUAL(out.storage_units_to_remove(0).unit_kind(), "hdd");
+        UNIT_ASSERT_VALUES_EQUAL(out.storage_units_to_remove(0).count(), 1);
+        UNIT_ASSERT(!out.has_database_quotas());
+    }
+
+    Y_UNIT_TEST(AlterQuotaPreservesUnknownFieldsAndOtherLimits) {
+        Ydb::Cms::AlterDatabaseRequest input;
+        input.set_generation(4);
+        input.set_idempotency_key("quota");
+        auto& quota = *input.mutable_database_quotas();
+        quota.set_data_size_hard_quota(1000);
+        quota.set_data_size_soft_quota(100);
+        quota.set_data_stream_reserved_storage_quota(77);
+        quota.GetReflection()->MutableUnknownFields(&quota)->AddVarint(99, 42);
+        auto& storage = *quota.add_storage_quotas();
+        storage.set_unit_kind("ssd");
+        storage.set_data_size_hard_quota(11);
+        storage.GetReflection()->MutableUnknownFields(&storage)->AddVarint(99, 37);
+
+        TAlterDatabaseSettings settings(input);
+        settings.DatabaseQuotas_->DataSizeHardQuota = 0;
+        Ydb::Cms::AlterDatabaseRequest out;
+        settings.SerializeTo(out);
+        quota.set_data_size_hard_quota(0);
+        UNIT_ASSERT_VALUES_EQUAL(out.SerializeAsString(), input.SerializeAsString());
+    }
+
+    Y_UNIT_TEST(StatusIncludesResourceIssuesAndRemovalState) {
+        Ydb::Cms::GetDatabaseStatusResult proto;
+        proto.set_state(Ydb::Cms::GetDatabaseStatusResult::REMOVING_STORAGE_UNITS);
+        proto.add_issues()->set_message("storage pool allocation failed");
+        TGetDatabaseStatusResult status(TStatus(EStatus::SUCCESS, {}), proto);
+        UNIT_ASSERT(status.GetState() == EState::RemovingStorageUnits);
+        UNIT_ASSERT_VALUES_EQUAL(status.GetResourceIssues().Size(), 1);
+        Ydb::Cms::GetDatabaseStatusResult result;
+        status.SerializeTo(result);
+        UNIT_ASSERT_VALUES_EQUAL(result.issues(0).message(), "storage pool allocation failed");
+    }
+}

@@ -1,3 +1,7 @@
+* Added database removal and resource discovery to `TCmsClient`. Create and alter settings now support storage changes, quotas, and idempotency keys, and database status reports resource issues.
+
+* Added `TListEndpointsResult::GetSelfLocation()` to expose the location of the node that handled discovery.
+
 * Added draft `TBridgeClient::SetBackupCredentials()` to install or rotate the S3 keys for a backup pile.
 
 ## v3.30.0

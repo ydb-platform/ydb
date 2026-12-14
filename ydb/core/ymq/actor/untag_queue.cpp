@@ -155,7 +155,7 @@ private:
                 MakeError(result, NErrors::INTERNAL_FAILURE, message);
             }
         } else {
-            RLOG_SQS_ERROR("Tag queue query failed anser",
+            RLOG_SQS_ERROR("Tag queue query failed answer",
                 {"record", record});
             MakeError(result, NErrors::INTERNAL_FAILURE);
         }

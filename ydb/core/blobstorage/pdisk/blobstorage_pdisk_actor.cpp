@@ -1212,7 +1212,7 @@ public:
 
             case EMetadataHandlingState::PROCESSING:
                 PDisk->InputRequest(PDisk->ReqCreator.CreateFromArgs<TWriteMetadata>(ev->Sender,
-                    std::move(ev->Get()->Metadata), std::move(ev->Get()->ExpectedMetadata), MainKey));
+                    std::move(ev->Get()->Metadata), std::move(ev->Get()->ExpectedMetadata), ev->Get()->Guard, MainKey));
                 break;
 
             case EMetadataHandlingState::ERROR:

@@ -37,20 +37,6 @@ bool ValidateVDiskGetResponseChecksum(NKikimrProto::EReplyStatus replyStatus,
 
 } // namespace NDsProxyGetImpl
 
-bool TGetImpl::CheckVDiskReadFailure(const TVDiskID& vdisk, NKikimrProto::EReplyStatus status) {
-    if (Info->Type.GetErasure() != TErasureType::ErasureMirror3dc || PhantomCheck) {
-        return true;
-    }
-    if (status == NKikimrProto::ERROR || status == NKikimrProto::VDISK_ERROR_STATE) {
-        FailedReadDisks |= TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), vdisk);
-        return TMirror3dcWriteQuorumChecker::CheckFailModelForGroup(*Info, FailedReadDisks);
-    }
-    if (status == NKikimrProto::OK && FailedReadDisks) {
-        FailedReadDisks -= TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), vdisk);
-    }
-    return true;
-}
-
 void TGetImpl::PrepareReply(NKikimrProto::EReplyStatus status, TString errorReason, TLogContext &logCtx,
         TAutoPtr<TEvBlobStorage::TEvGetResult> &outGetResult) {
     outGetResult.Reset(new TEvBlobStorage::TEvGetResult(status, QuerySize, Info->GroupID));
@@ -139,10 +125,7 @@ void TGetImpl::PrepareReply(NKikimrProto::EReplyStatus status, TString errorReas
                     }
 
                     const TBlobStorageGroupInfo::TSubgroupVDisks zero(&Info->GetTopology());
-                    const auto mirror3dcChecker = TMirror3dcWriteQuorumChecker::TryCreate(*Info, query.Id.Hash());
-                    const auto state = mirror3dcChecker
-                        ? mirror3dcChecker->GetBlobState(possiblyPresent, zero)
-                        : Info->GetQuorumChecker().GetBlobState(possiblyPresent, zero);
+                    const auto state = Info->GetBlobState(query.Id.Hash(), possiblyPresent, zero);
                     const bool canBeRestored = state != TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY;
                     if (canBeRestored) {
                         okay = false; // there is a slight chance that we can restore that blob
@@ -366,6 +349,9 @@ EStrategyOutcome TGetImpl::RunBoldStrategy(TLogContext &logCtx) {
 }
 
 EStrategyOutcome TGetImpl::RunMirror3dcStrategy(TLogContext &logCtx) {
+    if (!PhantomCheck && FailedReadDisks && !Info->CheckFailureModelForGroup(FailedReadDisks)) {
+        return EStrategyOutcome::Error("Mirror-3-dc read exceeds the group failure model");
+    }
     return Blackboard.RunStrategy(logCtx,
         TMirror3dcGetStrategy(NodeLayout, PhantomCheck, MustRestoreFirst, false), AccelerationParams);
 }

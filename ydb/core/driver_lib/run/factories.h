@@ -1,5 +1,7 @@
 #pragma once
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_util_devicemode.h>
+#include <ydb/core/driver_lib/federated_query/federated_query.h>
+#include <ydb/core/driver_lib/service_initializer/factory.h>
 #include <ydb/core/mon/mon.h>
 #include <ydb/core/tx/datashard/export_iface.h>
 #include <ydb/core/tx/replication/service/transfer_writer_factory.h>
@@ -23,6 +25,8 @@
 #include <ydb/library/yaml_config/yaml_config.h>
 
 #include <ydb/library/actors/wilson/wilson_uploader.h>
+
+#include <util/generic/vector.h>
 
 #include <functional>
 #include <unordered_map>
@@ -62,6 +66,12 @@ struct TModuleFactories {
     IActor*(*CreateTicketParser)(const TTicketParserSettings&);
     IActor*(*FolderServiceFactory)(const NKikimrProto::NFolderService::TFolderServiceConfig&);
     IActor*(*CreateTokenManager)(const TTokenManagerSettings&);
+
+    std::shared_ptr<const IFederatedQueryGrpcServicesFactory> FederatedQueryGrpcServicesFactory;
+
+    // Initializers are created after the runner configuration is available.
+    // An empty list temporarily selects the legacy defaults for existing entry points.
+    TVector<TServiceInitializersFactory> ServiceInitializerFactories;
 
     // Factory for grpc services
     TGrpcServiceFactory GrpcServiceFactory;

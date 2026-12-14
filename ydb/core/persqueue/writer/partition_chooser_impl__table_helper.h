@@ -47,8 +47,9 @@ public:
 
         const bool mappingByIdEnabled = TopicId != 0 && AppData(ctx)->FeatureFlags.GetEnableTopicSourceIdMappingById();
 
-        // The composite key must be unique across all schemeshards.
-        const TString topicUniqueId = ToString(OwnerId) + "+" + ToString(TopicId);
+        const TString topicUniqueId = pqConfig.GetTopicsAreFirstClassCitizen()
+            ? ToString(TopicId)
+            : ToString(OwnerId) + "+" + ToString(TopicId);
         TopicKey = mappingByIdEnabled ? topicUniqueId : TopicName;
         // The fallback to the legacy name-based key is required only when the Id was
         // back-filled by an alter on a pre-existing topic (IdTxStep != 0, the sentinel 0

@@ -468,6 +468,42 @@ TVector<TInfoUnit> GetSortDependencies(TExprNode::TPtr sort,
     return result;
 }
 
+// A DISTINCT row can be sorted using its projected values. Bind a grouped expression
+// to its SELECT name before visiting its children, e.g. (b % 2) + 1 when b % 2 AS k is selected.
+TExprNode::TPtr BindDistinctSort(TExprNode::TPtr sort, const TVector<std::pair<TString, TExprNode::TPtr>>& projectedGroups,
+                                 const THashMap<TStringBuf, TExprNode::TPtr>& projectedMembers, TExprContext& ctx) {
+    TNodeOnNodeOwnedMap replacements;
+    for (const auto& item : sort->Tail().Children()) {
+        const auto& lambda = *item->Child(1);
+        const auto row = lambda.Head().HeadPtr();
+        VisitExpr(lambda.TailPtr(), [&](const TExprNode::TPtr& node) {
+            if (node->IsCallable({"YqlSelect", "YqlSubLink"})) {
+                return false;
+            }
+            if (!node->IsCallable()) {
+                return true;
+            }
+            for (const auto& [name, projection] : projectedGroups) {
+                if (projection->Tail().IsCallable(node->Content()) &&
+                    CompareExprTreeParts(*node, projection->Tail(), {{row.Get(), 0}, {projection->Head().Child(0), 0}})) {
+                    replacements[node.Get()] = ctx.NewCallable(node->Pos(), "Member", {row, ctx.NewAtom(node->Pos(), name)});
+                    return false;
+                }
+            }
+            if (node->IsCallable("YqlGroupRef") && node->Child(0) == row.Get()) {
+                // A star can project a grouping key as a Member of the input row.
+                const auto* name = node->ChildrenSize() == 4 ? projectedMembers.FindPtr(node->Tail().Content()) : nullptr;
+                // The legacy optimizer also rejects SELECT DISTINCT queries that order by an unselected grouping key.
+                Y_ENSURE(name, "for SELECT DISTINCT, ORDER BY expressions must appear in select list");
+                replacements[node.Get()] = ctx.NewCallable(node->Pos(), "Member", {row, *name});
+                return false;
+            }
+            return true;
+        });
+    }
+    return ctx.ReplaceNodes(std::move(sort), replacements);
+}
+
 TExprNode::TPtr BuildSort(TExprNode::TPtr input, TExprNode::TPtr sort,
                           const TVector<std::pair<TInfoUnit, TExprNode::TPtr>>& groupByKeysExpressionsMap, TExprContext& ctx) {
     TVector<TExprNode::TPtr> sortElements;
@@ -986,7 +1022,7 @@ TString FrameBoundKindFromAtom(const TString& atom) {
 }
 
 TExprNode::TPtr BuildAggregationPipeline(TExprNode::TPtr resultExpr, TVector<std::tuple<TInfoUnit, TExprNode::TPtr, bool>>&& expressionsMapPreAgg,
-                                         TVector<std::pair<TInfoUnit, TExprNode::TPtr>>&& groupByKeysExpressionsMap, TAggregationTraits&& aggTraits,
+                                         const TVector<std::pair<TInfoUnit, TExprNode::TPtr>>& groupByKeysExpressionsMap, TAggregationTraits&& aggTraits,
                                          TAggregationTraits&& distinctAggregationTraitsPostAggregate, TExprNode::TPtr& havingFilterLambda,
                                          TVector<std::tuple<TInfoUnit, TExprNode::TPtr, bool>>&& expressionsMapPostAgg,
                                          const TVector<TVector<TInfoUnit>>& groupingSets, const TGroupingIndicators& groupingIndicators,
@@ -1489,6 +1525,29 @@ TExprNode::TPtr BuildWindowOperators(TExprNode::TPtr input, const THashMap<TStri
     // clang-format on
 }
 
+bool CanHashDistinctProjection(const TExprNode& setItem) {
+    // Keep the existing lowering if a projected value cannot be a DqPhyHashCombine key.
+    // An outer query may discard that value and still use the grouped rows.
+    const auto type = setItem.GetTypeAnn();
+    if (!type) {
+        return false;
+    }
+    const auto* row = type->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
+    return AllOf(row->GetItems(), [](const TItemExprType* item) {
+        return IsDataOrOptionalOfData(item->GetItemType());
+    });
+}
+
+TVector<TInfoUnit> GetProjectionKeys(const TVector<TString>& projection) {
+    TVector<TInfoUnit> keys;
+    keys.reserve(projection.size());
+    for (const auto& name : projection) {
+        // A SELECT alias is a literal output name, even when it contains a dot.
+        keys.emplace_back(TString{}, name);
+    }
+    return keys;
+}
+
 void ProcessAggregationsInHaving(TExprNode::TPtr having, THashSet<TString>& aggregationUniqueColNames,
                                  TVector<std::tuple<TInfoUnit, TExprNode::TPtr, bool>>& expressionsMapPreAgg,
                                  TVector<std::pair<TInfoUnit, TExprNode::TPtr>>& groupByKeysExpressionsMap, TAggregationTraits& aggTraits,
@@ -1944,6 +2003,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
         node = RewriteSublinks(node, ctx, typeCtx, kqpCtx, uniqueSourceIdCounter, uniqueColumnIdCounter, translated);
     }
 
+    const auto& originalSetItems = GetSetting(input->Head(), "set_items")->Tail();
     auto setItems = GetSetting(node->Head(), "set_items")->TailPtr();
     auto limit = GetSetting(node->Head(), "limit");
     auto offset = GetSetting(node->Head(), "offset");
@@ -2430,9 +2490,16 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
         Y_ENSURE(result, "New RBO expects either 'values' or 'result' at a set item");
         starResult = result->Child(1)->ChildrenSize() == 1 && result->Child(1)->Head().Head().IsList();
 
+        auto sort = GetSetting(setItem->Tail(), "sort");
+        // Different groups can produce the same SELECT expression. Deduplicate its evaluated value.
+        const bool groupedDistinct = distinctAll && !hasRollup && !groupByKeysExpressionsMap.empty()
+            && CanHashDistinctProjection(*originalSetItems.Child(i));
+        const bool bindDistinctSort = groupedDistinct && sort && GetSetting(setItem->Tail(), "final_extra_sort_keys");
+        const bool distinctInAggregate = distinctAll && !groupedDistinct;
+
         // Process all aggregations in result item.
         ProcessAggregationsInResultItems(result, aggregationUniqueColNames, expressionsMapPreAgg, groupByKeysExpressionsMap, aggregationTraits,
-                                         distinctAggregationTraitsPostAggregate, expressionsMapPostAgg, uniqueAggColumnId, distinctAll, ctx, node->Pos());
+                                         distinctAggregationTraitsPostAggregate, expressionsMapPostAgg, uniqueAggColumnId, distinctInAggregate, ctx, node->Pos());
 
         // A windowed query without an aggregate has no projection to pass columns through, so
         // its post-aggregate map keeps the input columns instead of listing them.
@@ -2470,7 +2537,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
 
         // Build an aggregation pipeline.
         // We emit grouping sets op and will rewrite it in rbo.
-        resultExpr = BuildAggregationPipeline(resultExpr, std::move(expressionsMapPreAgg), std::move(groupByKeysExpressionsMap),
+        resultExpr = BuildAggregationPipeline(resultExpr, std::move(expressionsMapPreAgg), groupByKeysExpressionsMap,
                                               std::move(aggregationTraits), std::move(distinctAggregationTraitsPostAggregate), havingFilterLambda,
                                               std::move(expressionsMapPostAgg), groupingSets, groupingIndicators, ctx, node->Pos(),
                                               additivePostAggMap);
@@ -2481,6 +2548,8 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
 
         finalColumnOrder.clear();
         TVector<TString> finalProjection;
+        TVector<std::pair<TString, TExprNode::TPtr>> projectedGroups;
+        THashMap<TStringBuf, TExprNode::TPtr> projectedMembers;
         auto processResultColumn = [&](TExprNode::TPtr column, TExprNode::TPtr itemLambda) {
             TString columnName = TString(column->Content());
             auto lambda = TCoLambda(ctx.DeepCopyLambda(*(itemLambda)));
@@ -2491,7 +2560,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
             auto groupRef = materialized ? nullptr : GetCallable(body, "YqlGroupRef");
             const bool isDirectGroupRef = groupRef && groupRef.Get() == body.Get();
             auto aggColName = columnName;
-            if (materialized || distinctAll || isDirectGroupRef) {
+            if (materialized || distinctInAggregate || isDirectGroupRef) {
                 if (groupRef) {
                     aggColName = GetColumnNameFromGroupRef(groupRef, groupByKeysExpressionsMap);
                 }
@@ -2536,6 +2605,14 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
             .Done().Ptr());
             // clang-format on
 
+            if (bindDistinctSort) {
+                const auto& value = itemLambda->Tail();
+                if (value.IsCallable("Member") && value.Child(0) == itemLambda->Head().Child(0)) {
+                    projectedMembers.emplace(value.Tail().Content(), variable.Ptr());
+                } else if (GetCallable(itemLambda->TailPtr(), "YqlGroupRef")) {
+                    projectedGroups.emplace_back(columnName, itemLambda);
+                }
+            }
             finalProjection.push_back(columnName);
         };
 
@@ -2586,9 +2663,10 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                         auto starLambda = resultItem->TailPtr();
                         Y_ENSURE(starLambda->IsLambda());
                         // Output column can be found in the struct inside lambda
-                        if (starLambda->Child(1)->IsCallable("AsStruct")) {
-                            auto member = starLambda->Child(1)->Child(i);
-                            inputColumn = member->Child(1)->Child(1);
+                        if (starLambda->Tail().IsCallable("AsStruct")) {
+                            const auto& value = starLambda->Tail().Child(i)->Tail();
+                            Y_ENSURE(value.IsCallable("Member"), "New RBO supports only direct input columns in qualified star projections");
+                            inputColumn = value.TailPtr();
                         }
                         // Input is the same as output
                         else {
@@ -2615,9 +2693,10 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
             }
         }
 
-        // Sort clause may contain extra columns that we need to keep in the projection in order for sort to work
-        auto sort = GetSetting(setItem->Tail(), "sort");
-        if (sort) {
+        if (bindDistinctSort) {
+            sort = BindDistinctSort(sort, projectedGroups, projectedMembers, ctx);
+        } else if (sort) {
+            // Carry extra input columns through the projection for ORDER BY.
             auto sortDependencies = GetSortDependencies(sort, groupByKeysExpressionsMap);
             for (const auto& iu : sortDependencies) {
                 if (std::find(finalProjection.begin(), finalProjection.end(), iu.GetFullName()) == finalProjection.end()) {
@@ -2644,9 +2723,22 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
         .Done().Ptr();
         // clang-format on
 
+        if (groupedDistinct) {
+            if (finalProjection.empty()) {
+                // All zero-column rows are equal. An empty input must still produce zero rows.
+                setItemPtr = Build<TKqpOpLimit>(ctx, node->Pos())
+                    .Input(setItemPtr)
+                    .Count<TCoUint64>().Literal().Build("1").Build()
+                    .Done().Ptr();
+            } else {
+                setItemPtr = BuildAggregate(setItemPtr, {}, GetProjectionKeys(finalProjection), /*distinctAll=*/false, ctx, node->Pos());
+            }
+        }
         if (sort) {
             setItemPtr = BuildSort(setItemPtr, sort, groupByKeysExpressionsMap, ctx);
+        }
 
+        if (sort || groupedDistinct) {
             TVector<TExprNode::TPtr> projectElements;
 
             for (const auto& column : finalProjection) {
@@ -2669,7 +2761,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                     .Value("true")
                 .Build()
                 .Ordered()
-                    .Value("True")
+                    .Value(sort ? "True" : "False")
                 .Build()
             .Done().Ptr();
             // clang-format on

@@ -585,7 +585,7 @@ protected:
     std::queue<TTabletId> ResumeTenantTabletsQueue;
     bool NotEnoughResources = false;
     std::queue<TFullTabletId> ProcessTabletMetricsQueue;
-    ui64 LastProtoMetricsRevision = 0;
+    ui64 LastMetricsRevision = 0;
 
     struct TPendingCreateTablet {
         NKikimrHive::TEvCreateTablet CreateTablet;
@@ -958,8 +958,8 @@ public:
     TTabletMetricsAggregates DefaultResourceMetricsAggregates;
     ui64 MetricsWindowSize = TDuration::Minutes(1).MilliSeconds();
     const TTabletMetricsAggregates& GetDefaultResourceMetricsAggregates() const;
-    ui64 AllocateProtoMetricsRevision() {
-        const ui64 revision = ++LastProtoMetricsRevision;
+    ui64 AllocateMetricsRevision() {
+        const ui64 revision = ++LastMetricsRevision;
         Y_ABORT_UNLESS(revision != 0);
         return revision;
     }

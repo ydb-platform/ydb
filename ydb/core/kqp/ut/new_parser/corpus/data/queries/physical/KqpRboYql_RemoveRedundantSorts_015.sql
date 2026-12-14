@@ -1,0 +1,1 @@
+PRAGMA YqlSelect = "force"; PRAGMA Kikimr.OptEnableOlapPushdownAggregate = "true"; select count(*) from (select a from (select a, b, c from `/Root/olap` order by c) union all select a from `/Root/row`);

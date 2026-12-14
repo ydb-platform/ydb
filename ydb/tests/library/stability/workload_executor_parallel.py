@@ -144,7 +144,12 @@ class ParallelWorkloadTestBase:
                     stress_deployer,
                     workload_params,
                     preparation_result)
-                execution_result['overall_result'].recoverability_result = recoverability_result['overall_result']
+                if recoverability_result is None:
+                    execution_result['overall_result'].add_error(
+                        "Nemesis scheduler stop unconfirmed. Skipped workload recoverability check."
+                    )
+                else:
+                    execution_result['overall_result'].recoverability_result = recoverability_result['overall_result']
 
             # POST-NEMESIS: one-time cleanup steps
             stress_executor.run_post_nemesis_commands(workload_params, preparation_result['deployed_nodes'])
@@ -202,7 +207,7 @@ class ParallelWorkloadTestBase:
             successful_runs = execution_result["successful_runs"]
             total_runs = execution_result["total_runs"]
 
-            if overall_result.recoverability_result is None:
+            if overall_result.recoverability_result is None and not stress_deployer.nemesis_started:
                 errors_collector.check_nemesis_status(stress_deployer.nemesis_started, run_config.nemesis_enabled, run_config.stress_util_names)
 
             # Final processing with diagnostics (prepares data for upload)
@@ -476,14 +481,15 @@ class ParallelWorkloadTestBase:
                                               stress_executor: StressRunExecutor,
                                               stress_deployer: StressUtilDeployer,
                                               workload_params: dict[str, dict],
-                                              preparation_result: dict[str, StressUtilDeployResult]) -> dict:
+                                              preparation_result: dict[str, StressUtilDeployResult]) -> Optional[dict]:
         with allure.step("Phase 2.5: Stop nemesis and check recoverability"):
             stress_deployer._manage_nemesis(False, workload_params.keys(), 'RecoverabilityCheck')
-            recoverability_execution_result = stress_executor.execute_stress_runs(
+            if stress_deployer.nemesis_started:
+                return None
+            return stress_executor.execute_stress_runs(
                 stress_deployer,
                 workload_params,
                 1200,
                 preparation_result,
                 False
             )
-        return recoverability_execution_result

@@ -92,7 +92,7 @@ namespace NTable {
                 }
 
                 Y_ENSURE(Index->GetRowId() <= rowId, "SeekIndex invariant failure");
-                if (!LoadPage(Index->GetLocation())) {
+                if (!LoadPage()) {
                     return false;
                 }
                 Y_ENSURE(Page.BaseRow() == Index->GetRowId(), "Index and data are out of sync");
@@ -116,7 +116,7 @@ namespace NTable {
             }
             Y_ENSURE(hasLast != EReady::Gone, "Unexpected failure to find the last index record");
 
-            if (!LoadPage(Index->GetLocation())) {
+            if (!LoadPage()) {
                 return false;
             }
             Y_ENSURE(Page.BaseRow() == Index->GetRowId(), "Index and data are out of sync");
@@ -125,13 +125,24 @@ namespace NTable {
             return true;
         }
 
-        bool LoadPage(const TPageLocation& location)
-        {
-            Y_ENSURE(location.Offset != TPageOffset::Max(), "Unexpected seek to an invalid page id");
-            if (Offset != location.Offset) {
-                if (auto* data = Env->TryGetPage(Part, location, {})) {
+        bool LoadPage() {
+            if (const auto* ref = Index->GetStoredPageRef()) {
+                return LoadPage(*ref);
+            }
+            return LoadPage(Index->GetLocation());
+        }
+
+        bool LoadPage(const TPageRef& ref) {
+            Y_ENSURE(ref.IsValid(), "Unexpected seek to an invalid page id");
+            const auto* location = std::get_if<TPageLocation>(&ref);
+            const TPageId pageId = location ? Max<TPageId>() : std::get<TPageId>(ref);
+            const auto pageKey = location ? location->Offset : TPageOffset::FromPageIndex(pageId);
+            if (CurrentPageKey != pageKey) {
+                const auto* data = location ? Env->TryGetPage(Part, *location, {})
+                                            : Env->TryGetPageById(Part, pageId, {});
+                if (data) {
                     Y_ENSURE(Page.Set(data), "Unexpected failure to load data page");
-                    Offset = location.Offset;
+                    CurrentPageKey = pageKey;
                 } else {
                     return false;
                 }
@@ -156,7 +167,7 @@ namespace NTable {
         const TPart* Part;
         IPages* Env;
         TRowId RowId = Max<TRowId>();
-        TPageOffset Offset = TPageOffset::Max();
+        TPageOffset CurrentPageKey = TPageOffset::Max();
         THolder<IPartGroupIndexIter> Index;
         NPage::TDataPage Page;
         TSmallVec<TCell> Key;

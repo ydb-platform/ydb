@@ -314,7 +314,7 @@ std::shared_ptr<arrow::RecordBatch> TSortableScanData::MakeRecordBatch(const i64
     auto schema = arrow::schema(Fields);
     auto batch = arrow::RecordBatch::Make(schema, 1, arrays);
 
-    AFL_VERIFY_DEBUG(batch && batch->ValidateFull().ok());
+    YDB_LOG_VERIFY_DEBUG(batch && batch->ValidateFull().ok());
 
     return batch;
 }
@@ -357,7 +357,7 @@ void TCursor::ValidateSchema(const TSortableScanData& position) const {
 void TCursor::AppendPositionTo(const std::vector<std::unique_ptr<arrow::ArrayBuilder>>& builders, ui64* recordSize) const {
     YDB_LOG_VERIFY(builders.size() == PositionAddress.size());
     for (ui32 i = 0; i < PositionAddress.size(); ++i) {
-        AFL_VERIFY_DEBUG(builders[i]->type()->Equals(PositionAddress[i].GetArray()->type()));
+        YDB_LOG_VERIFY_DEBUG(builders[i]->type()->Equals(PositionAddress[i].GetArray()->type()));
         YDB_LOG_VERIFY(NArrow::Append(*builders[i], *PositionAddress[i].GetArray(), PositionAddress[i].GetAddress().GetLocalIndex(Position), recordSize));
     }
 }

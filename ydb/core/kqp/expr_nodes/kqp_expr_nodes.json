@@ -876,6 +876,16 @@
             ]
         },
         {
+            "Name": "TKqpFulltextOptionsError",
+            "Base": "TCallable",
+            "Match": {"Type": "Callable", "Name": "KqpFulltextOptionsError"},
+            "Children": [
+                {"Index": 0, "Name": "DefaultOperator", "Type": "TExprBase"},
+                {"Index": 1, "Name": "MinimumShouldMatch", "Type": "TExprBase"},
+                {"Index": 2, "Name": "HasTerms", "Type": "TExprBase"}
+            ]
+        },
+        {
             "Name": "TFulltextAnalyze",
             "Base": "TCallable",
             "Match": {"Type": "Callable", "Name": "FulltextAnalyze"},

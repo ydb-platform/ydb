@@ -99,19 +99,16 @@ THashMap<TShardIdx, TShardInfo> MakeShardInfos(ui32 n, ui64 ownerId = 1) {
 // Full release (not clear()): the cold benches must measure a true first
 // describe after boot, which allocates fresh cache storage
 void FreeDescribeCaches(TTableInfo& info) {
-    info.PreserializedTablePartitionsElems = {};
-    info.PreserializedTablePartitionsNoKeysElems = {};
-    info.PreserializedTableSplitBoundariesElems = {};
+    info.PreserializedTablePartitionsChunks = {};
+    info.PreserializedTablePartitionsNoKeysChunks = {};
+    info.PreserializedTableSplitBoundariesChunks = {};
     info.PreserializedTablePartitionStatsElems = {};
-    info.PreserializedTablePartitionsCompact = {};
-    info.PreserializedTablePartitionsNoKeysCompact = {};
-    info.PreserializedTableSplitBoundariesCompact = {};
-}
+    }
 
 void ClearDescribeCaches(TTableInfo& info) {
-    info.PreserializedTablePartitionsElems.clear();
-    info.PreserializedTablePartitionsNoKeysElems.clear();
-    info.PreserializedTableSplitBoundariesElems.clear();
+    info.PreserializedTablePartitionsChunks.clear();
+    info.PreserializedTablePartitionsNoKeysChunks.clear();
+    info.PreserializedTableSplitBoundariesChunks.clear();
     info.PreserializedTablePartitionStatsElems.clear();
 }
 
@@ -440,9 +437,9 @@ static void BenchCacheMemory(::benchmark::State& state) {
     // The legacy layout for comparison: three monolithic blobs on TTableInfo
     // (partitions with/without keys, boundaries); the old code kept no stats
     // cache at all - stats were refilled on every describe.
-    info->PreserializedTablePartitionsElems.clear();
-    info->PreserializedTablePartitionsNoKeysElems.clear();
-    info->PreserializedTableSplitBoundariesElems.clear();
+    info->PreserializedTablePartitionsChunks.clear();
+    info->PreserializedTablePartitionsNoKeysChunks.clear();
+    info->PreserializedTableSplitBoundariesChunks.clear();
     info->PreserializedTablePartitionStatsElems.clear();
     const NKikimr::IAllocState::TState baseLegacy = NKikimr::TAllocState::Get();
     i64 legacyCacheBytes = 0;

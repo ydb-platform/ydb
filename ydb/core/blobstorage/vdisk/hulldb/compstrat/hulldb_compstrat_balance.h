@@ -126,19 +126,9 @@ namespace NKikimr {
 
             // find empty level to put compaction result to
             ui32 FindTargetLevel() const {
-                ui32 otherLevelsNum = SliceSnap.GetLevelXNumber();
-                for (ui32 i = 0; i < Boundaries->SortedParts * 2; i++) {
-                    if (i < otherLevelsNum) {
-                        const TSortedLevel &sl = SliceSnap.GetLevelXRef(i);
-                        if (sl.Empty()) {
-                            return i + 1;
-                        }
-                    } else {
-                        return i + 1;
-                    }
-                }
-                Y_ABORT_S(HullCtx->VCtx->VDiskLogPrefix << "free level not found");
-                return -1;
+                const ui32 level = FindEmptyPartiallySortedLevel(SliceSnap, *Boundaries);
+                Y_VERIFY_S(level, HullCtx->VCtx->VDiskLogPrefix << "free level not found");
+                return level;
             }
 
             void Compact() const {

@@ -17,6 +17,7 @@
 #include <util/generic/size_literals.h>
 #include <util/string/cast.h>
 
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -401,47 +402,28 @@ public:
         return NKikimrServices::TActivity::REPLICATION_CONTROLLER_STREAM_CREATOR;
     }
 
-    explicit TStreamCreator(
-            const TActorId& parent,
-            const TActorId& proxy,
-            ui64 rid,
-            ui64 tid,
-            const TReplication::ITarget::IConfig::TPtr& config,
-            const TString& streamName,
-            const TString& streamPath,
-            const TString& consumerName,
-            const TDuration& retentionPeriod,
-            const std::optional<TDuration>& resolvedTimestamps,
-            bool supportsTopicAutopartitioning,
-            bool schemaChanges,
-            bool needCreate,
-            bool initialScan,
-            bool describeOnly,
-            TDuration streamRetentionPeriod,
-            TDuration consumerAvailabilityPeriod,
-            bool consumerImportant,
-            bool enableOmitBackupAttribute,
-            bool supportsKeyRangeAutopartitioning)
-        : Parent(parent)
-        , YdbProxy(proxy)
-        , ReplicationId(rid)
-        , TargetId(tid)
-        , Kind(config->GetKind())
-        , SrcPath(config->GetSrcPath())
-        , SrcStreamPath(streamPath)
-        , SrcConsumerName(consumerName)
-        , Changefeed(MakeChangefeed(streamName, retentionPeriod, resolvedTimestamps, NJson::TJsonMap{
-            {"path", config->GetDstPath()},
-            {"id", ToString(rid)},
+    explicit TStreamCreator(const TStreamCreatorSettings& settings)
+        : Parent(settings.Parent)
+        , YdbProxy(settings.Proxy)
+        , ReplicationId(settings.ReplicationId)
+        , TargetId(settings.TargetId)
+        , Kind((*settings.Config)->GetKind())
+        , SrcPath((*settings.Config)->GetSrcPath())
+        , SrcStreamPath(settings.StreamPath)
+        , SrcConsumerName(settings.ConsumerName)
+        , Changefeed(MakeChangefeed(settings.StreamName, settings.RetentionPeriod, settings.ResolvedTimestamps, NJson::TJsonMap{
+            {"path", (*settings.Config)->GetDstPath()},
+            {"id", ToString(ReplicationId)},
             // A schema barrier snapshots its partition membership, so topic
             // repartitioning is unsupported for schema-aware streams.
-            {"supports_topic_autopartitioning", supportsTopicAutopartitioning && !schemaChanges},
-        }, schemaChanges, initialScan, enableOmitBackupAttribute, supportsKeyRangeAutopartitioning))
-        , StreamRetentionPeriod(streamRetentionPeriod)
-        , ConsumerAvailabilityPeriod(consumerAvailabilityPeriod)
-        , ConsumerImportant(consumerImportant)
-        , NeedCreate(needCreate)
-        , DescribeOnly(describeOnly)
+            {"supports_topic_autopartitioning", settings.SupportsTopicAutopartitioning && !settings.SchemaChanges},
+        }, settings.SchemaChanges, settings.InitialScan, settings.EnableOmitBackupAttribute,
+            settings.SupportsKeyRangeAutopartitioning))
+        , StreamRetentionPeriod(settings.StreamRetentionPeriod)
+        , ConsumerAvailabilityPeriod(settings.ConsumerAvailabilityPeriod)
+        , ConsumerImportant(settings.ConsumerImportant)
+        , NeedCreate(settings.NeedCreate)
+        , DescribeOnly(settings.DescribeOnly)
         , LogPrefix(CreateActorLogPrefix("StreamCreator", ReplicationId, TargetId))
     {
     }
@@ -542,11 +524,7 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
 }
 
 IActor* CreateStreamCreator(TStreamCreatorSettings s) {
-    return new TStreamCreator(s.Parent, s.Proxy, s.ReplicationId, s.TargetId, s.Config,
-        s.StreamName, s.StreamPath, s.ConsumerName, s.RetentionPeriod, s.ResolvedTimestamps,
-        s.SupportsTopicAutopartitioning, s.SchemaChanges, s.NeedCreate, s.InitialScan, s.DescribeOnly,
-        s.StreamRetentionPeriod, s.ConsumerAvailabilityPeriod, s.ConsumerImportant, s.EnableOmitBackupAttribute,
-        s.SupportsKeyRangeAutopartitioning);
+    return new TStreamCreator(s);
 }
 
 }

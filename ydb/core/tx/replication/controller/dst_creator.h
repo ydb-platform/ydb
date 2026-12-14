@@ -1,6 +1,7 @@
 #pragma once
 
 #include "replication.h"
+#include "required.h"
 
 namespace NKikimrSchemeOp {
     class TTableReplicationConfig;
@@ -31,16 +32,16 @@ bool CheckReplicationConfig(
 
 IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx, bool probeOnly = false);
 struct TDstCreatorSettings {
-    TActorId Parent;
-    ui64 SchemeShardId = 0;
-    TActorId Proxy;
-    TString Database;
-    TPathId PathId;
-    ui64 ReplicationId = 0;
-    ui64 TargetId = 0;
-    TReplication::ETargetKind Kind = TReplication::ETargetKind::Table;
-    TString SrcPath;
-    TString DstPath;
+    TRequired<TActorId> Parent;
+    TRequired<ui64> SchemeShardId;
+    TRequired<TActorId> Proxy;
+    TRequired<TString> Database;
+    TRequired<TPathId> PathId;
+    TRequired<ui64> ReplicationId;
+    TRequired<ui64> TargetId;
+    TRequired<TReplication::ETargetKind> Kind;
+    TRequired<TString> SrcPath;
+    TRequired<TString> DstPath;
     EReplicationMode Mode = EReplicationMode::ReadOnly;
     EConsistencyLevel Consistency = EConsistencyLevel::Row;
     bool InitialScan = true;
@@ -53,15 +54,15 @@ struct TDstCreatorSettings {
 };
 
 struct TDstTopicCreatorSettings {
-    TActorId Parent;
-    ui64 SchemeShardId = 0;
-    TActorId Proxy;
-    TString Database;
-    TPathId PathId;
-    ui64 ReplicationId = 0;
-    ui64 TargetId = 0;
-    TString SrcPath;
-    TString DstPath;
+    TRequired<TActorId> Parent;
+    TRequired<ui64> SchemeShardId;
+    TRequired<TActorId> Proxy;
+    TRequired<TString> Database;
+    TRequired<TPathId> PathId;
+    TRequired<ui64> ReplicationId;
+    TRequired<ui64> TargetId;
+    TRequired<TString> SrcPath;
+    TRequired<TString> DstPath;
     bool Switchover = false;
 };
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "replication.h"
+#include "required.h"
 
 #include <optional>
 
@@ -8,15 +9,15 @@ namespace NKikimr::NReplication::NController {
 
 IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx, bool describeOnly = false);
 struct TStreamCreatorSettings {
-    TActorId Parent;
-    TActorId Proxy;
-    ui64 ReplicationId = 0;
-    ui64 TargetId = 0;
-    TReplication::ITarget::IConfig::TPtr Config;
-    TString StreamName;
-    TString StreamPath;
-    TString ConsumerName;
-    TDuration RetentionPeriod;
+    TRequired<TActorId> Parent;
+    TRequired<TActorId> Proxy;
+    TRequired<ui64> ReplicationId;
+    TRequired<ui64> TargetId;
+    TRequired<TReplication::ITarget::IConfig::TPtr> Config;
+    TRequired<TString> StreamName;
+    TRequired<TString> StreamPath;
+    TRequired<TString> ConsumerName;
+    TRequired<TDuration> RetentionPeriod;
     std::optional<TDuration> ResolvedTimestamps;
     bool SupportsTopicAutopartitioning = false;
     bool NeedCreate = true;

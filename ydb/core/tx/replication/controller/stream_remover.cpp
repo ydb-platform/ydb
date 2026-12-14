@@ -15,6 +15,7 @@
 
 #include <optional>
 
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -289,23 +290,15 @@ public:
         return NKikimrServices::TActivity::REPLICATION_CONTROLLER_STREAM_REMOVER;
     }
 
-    explicit TStreamRemover(
-            const TActorId& parent,
-            const TActorId& proxy,
-            ui64 rid,
-            ui64 tid,
-            TReplication::ETargetKind kind,
-            const TString& srcPath,
-            const TString& streamName,
-            const TString& srcIdentity)
-        : Parent(parent)
-        , YdbProxy(proxy)
-        , ReplicationId(rid)
-        , TargetId(tid)
-        , Kind(kind)
-        , SrcPath(srcPath)
-        , StreamName(streamName)
-        , SrcIdentity(srcIdentity)
+    explicit TStreamRemover(const TStreamRemoverSettings& settings)
+        : Parent(settings.Parent)
+        , YdbProxy(settings.Proxy)
+        , ReplicationId(settings.ReplicationId)
+        , TargetId(settings.TargetId)
+        , Kind(settings.Kind)
+        , SrcPath(settings.SrcPath)
+        , StreamName(settings.StreamName)
+        , SrcIdentity(settings.SrcIdentity)
         , LogPrefix(CreateActorLogPrefix("StreamRemover", ReplicationId, TargetId))
     {
     }
@@ -375,8 +368,7 @@ IActor* CreateStreamRemover(TReplication* replication, ui64 targetId, const TAct
 }
 
 IActor* CreateStreamRemover(TStreamRemoverSettings s) {
-    return new TStreamRemover(s.Parent, s.Proxy, s.ReplicationId, s.TargetId, s.Kind, s.SrcPath, s.StreamName,
-        s.SrcIdentity);
+    return new TStreamRemover(s);
 }
 
 }

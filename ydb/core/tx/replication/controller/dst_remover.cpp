@@ -10,6 +10,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -206,23 +207,15 @@ public:
         return NKikimrServices::TActivity::REPLICATION_CONTROLLER_DST_REMOVER;
     }
 
-    explicit TDstRemover(
-            const TActorId& parent,
-            ui64 schemeShardId,
-            const TActorId& proxy,
-            ui64 rid,
-            ui64 tid,
-            TReplication::ETargetKind kind,
-            const TPathId& dstPathId,
-            const TPathId& replicationPathId)
-        : Parent(parent)
-        , SchemeShardId(schemeShardId)
-        , YdbProxy(proxy)
-        , ReplicationId(rid)
-        , TargetId(tid)
-        , Kind(kind)
-        , DstPathId(dstPathId)
-        , ReplicationPathId(replicationPathId)
+    explicit TDstRemover(const TDstRemoverSettings& settings)
+        : Parent(settings.Parent)
+        , SchemeShardId(settings.SchemeShardId)
+        , YdbProxy(settings.Proxy)
+        , ReplicationId(settings.ReplicationId)
+        , TargetId(settings.TargetId)
+        , Kind(settings.Kind)
+        , DstPathId(settings.DstPathId)
+        , ReplicationPathId(settings.ReplicationPathId)
         , LogPrefix(CreateActorLogPrefix("DstRemover", ReplicationId, TargetId))
     {
     }
@@ -289,8 +282,7 @@ IActor* CreateDstRemover(TReplication* replication, ui64 targetId, const TActorC
 }
 
 IActor* CreateDstRemover(TDstRemoverSettings s) {
-    return new TDstRemover(s.Parent, s.SchemeShardId, s.Proxy, s.ReplicationId, s.TargetId, s.Kind, s.DstPathId,
-        s.ReplicationPathId);
+    return new TDstRemover(s);
 }
 
 }

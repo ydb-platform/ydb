@@ -15,6 +15,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -369,28 +370,34 @@ public:
         return NKikimrServices::TActivity::REPLICATION_CONTROLLER_DST_ALTERER;
     }
 
-    explicit TDstAlterer(
-            const TActorId& parent,
-            ui64 schemeShardId,
-            ui64 rid,
-            ui64 tid,
-            TReplication::ETargetKind kind,
-            const TPathId& dstPathId,
-            const TReplication::EState desiredState,
-            const TPathId& replicationPathId,
-            TTopicMirrorSettings&& topicMirror, bool switchover = false,
-            ui32 partitionCount = 0)
-        : Parent(parent)
-        , SchemeShardId(schemeShardId)
-        , ReplicationId(rid)
-        , TargetId(tid)
-        , Kind(kind)
-        , DstPathId(dstPathId)
-        , ReplicationPathId(replicationPathId)
-        , DesiredState(desiredState)
+    explicit TDstAlterer(const TDstAltererSettings& settings)
+        : Parent(settings.Parent)
+        , SchemeShardId(settings.SchemeShardId)
+        , ReplicationId(settings.ReplicationId)
+        , TargetId(settings.TargetId)
+        , Kind(settings.Kind)
+        , DstPathId(settings.DstPathId)
+        , ReplicationPathId(settings.ReplicationPathId)
+        , DesiredState(settings.DesiredState)
+        , TopicMirror()
+        , Switchover(false)
+        , PartitionCount(0)
+        , LogPrefix(CreateActorLogPrefix("DstAlterer", ReplicationId, TargetId))
+    {
+    }
+
+    explicit TDstAlterer(const TDstTopicAltererSettings& settings, TTopicMirrorSettings&& topicMirror)
+        : Parent(settings.Parent)
+        , SchemeShardId(settings.SchemeShardId)
+        , ReplicationId(settings.ReplicationId)
+        , TargetId(settings.TargetId)
+        , Kind(TReplication::ETargetKind::Topic)
+        , DstPathId(settings.DstPathId)
+        , ReplicationPathId(settings.ReplicationPathId)
+        , DesiredState(settings.DesiredState)
         , TopicMirror(std::move(topicMirror))
-        , Switchover(switchover)
-        , PartitionCount(partitionCount)
+        , Switchover(settings.Switchover)
+        , PartitionCount(settings.PartitionCount)
         , LogPrefix(CreateActorLogPrefix("DstAlterer", ReplicationId, TargetId))
     {
     }
@@ -496,13 +503,11 @@ IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorC
 }
 
 IActor* CreateDstAlterer(TDstAltererSettings s) {
-    return new TDstAlterer(s.Parent, s.SchemeShardId, s.ReplicationId, s.TargetId, s.Kind, s.DstPathId, s.DesiredState,
-        s.ReplicationPathId, {}, 0);
+    return new TDstAlterer(s);
 }
 
 IActor* CreateDstTopicAlterer(TDstTopicAltererSettings s, TTopicMirrorSettings&& topicMirror) {
-    return new TDstAlterer(s.Parent, s.SchemeShardId, s.ReplicationId, s.TargetId, TReplication::ETargetKind::Topic,
-        s.DstPathId, s.DesiredState, s.ReplicationPathId, std::move(topicMirror), s.Switchover, s.PartitionCount);
+    return new TDstAlterer(s, std::move(topicMirror));
 }
 
 }

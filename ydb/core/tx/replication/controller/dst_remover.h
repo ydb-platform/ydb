@@ -1,18 +1,19 @@
 #pragma once
 
 #include "replication.h"
+#include "required.h"
 
 namespace NKikimr::NReplication::NController {
 
 IActor* CreateDstRemover(TReplication* replication, ui64 targetId, const TActorContext& ctx);
 struct TDstRemoverSettings {
-    TActorId Parent;
-    ui64 SchemeShardId = 0;
-    TActorId Proxy;
-    ui64 ReplicationId = 0;
-    ui64 TargetId = 0;
-    TReplication::ETargetKind Kind = TReplication::ETargetKind::Table;
-    TPathId DstPathId;
+    TRequired<TActorId> Parent;
+    TRequired<ui64> SchemeShardId;
+    TRequired<TActorId> Proxy;
+    TRequired<ui64> ReplicationId;
+    TRequired<ui64> TargetId;
+    TRequired<TReplication::ETargetKind> Kind;
+    TRequired<TPathId> DstPathId;
     TPathId ReplicationPathId;
 };
 

@@ -40,7 +40,7 @@ Y_UNIT_TEST_SUITE(DstDeliveryRetry) {
             : CreateDstRemover({
                 .Parent = parent,
                 .SchemeShardId = pathId.OwnerId,
-                .Proxy = {},
+                .Proxy = TActorId(),
                 .ReplicationId = 1,
                 .TargetId = 1,
                 .Kind = TReplication::ETargetKind::Table,
@@ -150,7 +150,7 @@ Y_UNIT_TEST_SUITE(DstAlterRetry) {
                 ? CreateDstRemover({
                     .Parent = Parent,
                     .SchemeShardId = PathId.OwnerId,
-                    .Proxy = {},
+                    .Proxy = TActorId(),
                     .ReplicationId = 1,
                     .TargetId = 1,
                     .Kind = TReplication::ETargetKind::Topic,

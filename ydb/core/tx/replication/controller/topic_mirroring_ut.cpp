@@ -201,7 +201,7 @@ public:
         Destination.GetRuntime().Register(CreateDstRemover({
             .Parent = Destination.GetSender(),
             .SchemeShardId = SchemeShard,
-            .Proxy = {},
+            .Proxy = TActorId(),
             .ReplicationId = 1,
             .TargetId = 1,
             .Kind = TReplication::ETargetKind::Topic,

@@ -54,7 +54,7 @@ public:
         ui64 MaxFlushBatchSize = 1000;
         std::optional<ui64> AutoFlushBatchSize;
         std::optional<TDuration> AutoFlushInterval;
-        ui16 MaxActiveRequests = 10;
+        ui32 MaxActiveRequests = 10;
         ui64 MaxQueuedMessages = 10;
         TDuration FirstRetryBackoff = TDuration::MilliSeconds(100);
         TDuration LastRetryBackoff = TDuration::MilliSeconds(5000);

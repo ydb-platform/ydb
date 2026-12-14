@@ -6,6 +6,8 @@
 
 #include <util/generic/scope.h>
 
+#include <variant>
+
 namespace NYql::NColumnExpression {
 
 // Each column lambda is a new graph in the caller's expression arena.
@@ -30,8 +32,17 @@ bool ExpandColumnLambdas(TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAnnota
 bool CheckColumnExpressionMemoryBudget(const TExprNode& root, TExprContext& ctx, const TColumnExpressionSql& sql);
 
 TStringBuf GetEvaluationCallName(TStringBuf name);
+struct TStoredExpression {};
+struct TGeneratedExpression {
+    const TString& Body;
+};
+struct TDefaultExpression {
+    const TString& Subject;
+};
+using TExpressionCompileMode = std::variant<TStoredExpression, TGeneratedExpression, TDefaultExpression>;
+
 TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx, const TColumnExpressionSql& sql,
-    const TString* generatedBody, const TString* defaultColumn = nullptr);
+    const TExpressionCompileMode& mode);
 
 // These helpers only translate and extract projections. ValidateGeneratedColumn
 // owns the schema and determinism checks for newly supplied definitions.

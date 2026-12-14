@@ -368,11 +368,11 @@ bool CheckTypeAnnotationEffects(const TExprNode::TPtr& body, TExprContext& ctx) 
 }
 
 TExprNode::TPtr CompileVersionedSql(const TString& sqlText, ui32 exprTextVersion, const TDiagnostics& diagnostics,
-    TExprContext& ctx, const TColumnExpressionSql& sql, const TString* generatedBody, const TString* defaultColumn = nullptr)
+    TExprContext& ctx, const TColumnExpressionSql& sql, const NColumnExpression::TExpressionCompileMode& mode)
 {
     switch (exprTextVersion) {
         case 1:
-            return NColumnExpression::CompileSqlV1(sqlText, ctx, sql, generatedBody, defaultColumn);
+            return NColumnExpression::CompileSqlV1(sqlText, ctx, sql, mode);
         default:
             ctx.AddError(TIssue(TStringBuilder() << diagnostics.Subject
                 << " has unsupported expression text version " << exprTextVersion));
@@ -382,11 +382,11 @@ TExprNode::TPtr CompileVersionedSql(const TString& sqlText, ui32 exprTextVersion
 
 // Compiles `SELECT <expr> [FROM <source>];` down to the projection lambda and rejects
 // everything that is not a scalar expression over the row
-TExprNode::TPtr CompileScalarExpr(const TString& sqlText, ui32 exprTextVersion, const TDiagnostics& diagnostics, const TString* generatedBody,
-    TExprContext& ctx, const TColumnExpressionSql& sql, const TString* defaultColumn = nullptr)
+TExprNode::TPtr CompileScalarExpr(const TString& sqlText, ui32 exprTextVersion, const TDiagnostics& diagnostics,
+    TExprContext& ctx, const TColumnExpressionSql& sql, const NColumnExpression::TExpressionCompileMode& mode)
 {
-    const bool generated = generatedBody != nullptr;
-    auto queryGraph = CompileVersionedSql(sqlText, exprTextVersion, diagnostics, ctx, sql, generatedBody, defaultColumn);
+    const bool generated = std::holds_alternative<NColumnExpression::TGeneratedExpression>(mode);
+    auto queryGraph = CompileVersionedSql(sqlText, exprTextVersion, diagnostics, ctx, sql, mode);
     if (!queryGraph) {
         ctx.AddError(TIssue(diagnostics.CompileFailure));
         return nullptr;
@@ -454,7 +454,7 @@ TMaybe<TVector<TExprNode::TPtr>> SplitBatchProjection(const TExprNode::TPtr& bat
 TExprNode::TPtr CompileStoredProjection(const TString& sqlText, ui32 exprTextVersion, const TDiagnostics& diagnostics,
     TExprContext& ctx, const TColumnExpressionSql& sql)
 {
-    auto graph = CompileVersionedSql(sqlText, exprTextVersion, diagnostics, ctx, sql, nullptr);
+    auto graph = CompileVersionedSql(sqlText, exprTextVersion, diagnostics, ctx, sql, NColumnExpression::TStoredExpression{});
     if (!graph) {
         ctx.AddError(TIssue(diagnostics.CompileFailure));
         return nullptr;
@@ -515,7 +515,7 @@ TExprNode::TPtr CompileGeneratedProjection(const TGeneratedColumnDefinition& col
     const TColumnExpressionSql& sql, TExprContext& ctx)
 {
     const TString query = AssembleGeneratedQuery(column.Expression);
-    return CompileScalarExpr(query, column.ExprTextVersion, GeneratedDiagnostics(column.Name), &column.Expression, ctx, sql);
+    return CompileScalarExpr(query, column.ExprTextVersion, GeneratedDiagnostics(column.Name), ctx, sql, TGeneratedExpression{column.Expression});
 }
 
 TMaybe<TVector<TExprNode::TPtr>> CompileStoredProjections(TConstArrayRef<TGeneratedColumnDefinition> columns,
@@ -616,7 +616,7 @@ TExprNode::TPtr CompileDefaultExpr(const TString& expression, ui32 exprTextVersi
     const TDiagnostics diagnostics = DefaultDiagnostics(columnName);
 
     const TString query = TStringBuilder() << "SELECT " << expression;
-    auto lambda = CompileScalarExpr(query, exprTextVersion, diagnostics, nullptr, ctx, sql, &columnName);
+    auto lambda = CompileScalarExpr(query, exprTextVersion, diagnostics, ctx, sql, NColumnExpression::TDefaultExpression{diagnostics.Subject});
     if (!lambda) {
         return nullptr;
     }

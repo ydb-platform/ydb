@@ -556,7 +556,7 @@ const google::protobuf::Message* ParseSingleColumnExpression(const TString& quer
     return message;
 }
 
-TAstParseResult TranslateDefaultExpression(const TString& query, const TString& columnName,
+TAstParseResult TranslateDefaultExpression(const TString& query, const TString& subject,
     NSQLTranslation::ITranslator& translator, NSQLTranslation::TTranslationSettings settings, TMaybe<ui64> maxTokens)
 {
     TAstParseResult result;
@@ -566,7 +566,6 @@ TAstParseResult TranslateDefaultExpression(const TString& query, const TString& 
     }
 
     NSQLTranslation::TParsedTokenList tokens;
-    const TString subject = TStringBuilder() << "DEFAULT expression of column " << columnName;
     const auto* message = ParseSingleColumnExpression(query, subject, translator, settings, tokens, result.Issues, maxTokens);
     if (!message) {
         return result;
@@ -581,8 +580,10 @@ TAstParseResult TranslateDefaultExpression(const TString& query, const TString& 
 
 TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
     const TColumnExpressionSql& sql,
-    const TString* generatedBody, const TString* defaultColumn)
+    const TExpressionCompileMode& mode)
 {
+    const auto* generated = std::get_if<TGeneratedExpression>(&mode);
+    const auto* defaultExpression = std::get_if<TDefaultExpression>(&mode);
     if (sql.IsDeadlineExpired()) {
         return nullptr;
     }
@@ -600,10 +601,10 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
     NSQLTranslation::TParsedTokenList standaloneTokens;
     bool reuseStandaloneTokens = false;
     bool standaloneAnsiLexer = false;
-    if (generatedBody && sql.CheckStandaloneGeneratedExpression) {
+    if (generated && sql.CheckStandaloneGeneratedExpression) {
         // Check the raw body before wrapping it. In the generated SELECT envelope a
         // standalone comma would otherwise turn multiple expressions into a tuple.
-        const TString query = TStringBuilder() << "SELECT " << *generatedBody;
+        const TString query = TStringBuilder() << "SELECT " << generated->Body;
         auto settings = translationSettings;
         google::protobuf::Arena arena;
         settings.Arena = &arena;
@@ -623,21 +624,21 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
         return nullptr;
     }
     NSQLTranslation::TTranslationSettings effectiveSettings = translationSettings;
-    auto queryAst = defaultColumn
-        ? TranslateDefaultExpression(sqlText, *defaultColumn, *translators.V1, translationSettings, maxTokens)
-        : NSQLTranslation::SqlToYql(translators, sqlText, translationSettings, nullptr, nullptr, generatedBody ? &effectiveSettings : nullptr);
+    auto queryAst = defaultExpression
+        ? TranslateDefaultExpression(sqlText, defaultExpression->Subject, *translators.V1, translationSettings, maxTokens)
+        : NSQLTranslation::SqlToYql(translators, sqlText, translationSettings, nullptr, nullptr, generated ? &effectiveSettings : nullptr);
     ctx.IssueManager.RaiseIssues(queryAst.Issues);
     if (sql.IsDeadlineExpired()) {
         return nullptr;
     }
-    if (generatedBody) {
+    if (generated) {
         TIssues issues;
         // TTranslator::MakeLexer selects its supplied lexer only by AnsiLexer.
         // Reuse only the SQLv1 raw body checked above under the same lexer mode.
         const bool sameLexer = reuseStandaloneTokens && effectiveSettings.SyntaxVersion == 1
             && !effectiveSettings.Syntax && !effectiveSettings.PgParser
             && effectiveSettings.AnsiLexer == standaloneAnsiLexer;
-        const bool valid = CheckGeneratedSqlCalls(*generatedBody, effectiveSettings, *translators.V1, issues,
+        const bool valid = CheckGeneratedSqlCalls(generated->Body, effectiveSettings, *translators.V1, issues,
             sameLexer ? &standaloneTokens : nullptr);
         ctx.IssueManager.RaiseIssues(issues);
         if (!valid) {
@@ -654,7 +655,7 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
         return nullptr;
     }
 
-    if (generatedBody) {
+    if (generated) {
         TIssues issues;
         if (!CheckTranslatedGeneratedCalls(*root, issues)) {
             ctx.IssueManager.RaiseIssues(issues);
@@ -675,7 +676,7 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
     if (sql.IsDeadlineExpired()) {
         return nullptr;
     }
-    if (generatedBody && !CheckCompiledPgCalls(queryGraph, ctx)) {
+    if (generated && !CheckCompiledPgCalls(queryGraph, ctx)) {
         return nullptr;
     }
 

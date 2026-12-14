@@ -48,7 +48,7 @@ public:
 
         const auto now = ctx.Now();
         Now = now;
-        Replication->FinishSchemaRound(now, result.Success);
+        Replication->FinishSchemaRound(ctx.Monotonic(), result.Success);
 
         if (Replication->GetState() != TReplication::EState::Ready
             && Replication->GetState() != TReplication::EState::Paused)
@@ -255,7 +255,7 @@ private:
     {
         if (IsDstPathHeld(row)) {
             row.Issue = "Destination path is held by an earlier object";
-        } else if (row.State == ESchemaObjectState::Blocked && Now < row.RetryAfter) {
+        } else if (row.State == ESchemaObjectState::Blocked && !IsBlockedRetryDue(row, Now)) {
             return;
         } else if (CanJoin(state) && seen.Targets) {
             Join(db, row, seen, ctx);

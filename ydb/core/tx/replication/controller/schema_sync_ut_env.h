@@ -113,6 +113,7 @@ public:
         }
         auto& runtime = Destination.GetRuntime();
         runtime.GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(1);
+        runtime.GetAppData().ReplicationConfig.SetSchemaSyncMinVersionWalkIntervalSeconds(0);
         const auto service = runtime.Register(CreateReplicationService());
         ServiceGate = runtime.Register(new TServiceGate(service, StopWorkerHeld, SchemaChangeResultHeld));
         runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), ServiceGate);

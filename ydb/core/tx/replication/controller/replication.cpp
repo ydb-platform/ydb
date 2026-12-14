@@ -175,12 +175,12 @@ class TReplication::TImpl: public TLagProvider {
             return true;
         }
         const auto walkInterval = TDuration::Seconds(AppData()->ReplicationConfig.GetSchemaSyncWalkIntervalSeconds());
-        if (SchemaSync.LastWalkTime > now || now >= SchemaSync.LastWalkTime + walkInterval) {
+        if (IsIntervalDue(SchemaSync.LastWalkTime, now, walkInterval)) {
             return true;
         }
         for (const auto& [_, object] : SchemaSync.Objects) {
             if (object.State == ESchemaObjectState::Blocked && !object.TargetId && !object.MissingCount
-                && now < object.RetryAfter)
+                && !IsBlockedRetryDue(object, now))
             {
                 continue; // a blocked join waits out its backoff; its cleanup is done
             }
@@ -199,14 +199,16 @@ class TReplication::TImpl: public TLagProvider {
             return;
         }
 
-        const auto now = ctx.Now();
-        if (!SchemaRoundRequested && now < NextSchemaRound) {
+        const auto monotonic = ctx.Monotonic();
+        if (!SchemaRoundRequested && monotonic < NextSchemaRound) {
             if (!SchemaRoundScheduled) {
                 SchemaRoundScheduled = true;
-                ctx.Schedule(NextSchemaRound - now, new TEvPrivate::TEvRunSchemaSyncRound(ReplicationId));
+                ctx.Schedule(NextSchemaRound - monotonic, new TEvPrivate::TEvRunSchemaSyncRound(ReplicationId));
             }
             return;
         }
+
+        const auto now = ctx.Now();
 
         TSchemaRoundRequest request;
         for (const auto& target : Config.GetSpecific().GetTargets()) {
@@ -220,6 +222,8 @@ class TReplication::TImpl: public TLagProvider {
         request.SourceDatabase = Config.GetSrcConnectionParams().GetDatabase();
         request.KnownVersion = SchemaSync.Version;
         request.WalkDue = IsWalkDue(now);
+        request.VersionWalkAllowed = IsIntervalDue(SchemaSync.LastWalkTime, now,
+            TDuration::Seconds(AppData()->ReplicationConfig.GetSchemaSyncMinVersionWalkIntervalSeconds()));
         request.FollowTopics = Config.GetSchemaSync().GetFollowTopics();
         request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
             == NKikimrReplication::TConsistencySettings::kRow;
@@ -559,7 +563,7 @@ private:
     TActorId SchemaPoller;
     ui64 SchemaPollerRevision = 0;
     ui64 SchemaRoundId = 0;
-    TInstant NextSchemaRound;
+    TMonotonic NextSchemaRound;
     bool SchemaRoundScheduled = false;
     bool SchemaRoundRequested = false;
     TActorId SchemaSyncReporter;
@@ -853,7 +857,7 @@ bool TReplication::DropStaleSchemaPoller(const TActorId& actorId, ui64 roundId) 
     return true;
 }
 
-void TReplication::FinishSchemaRound(TInstant now, bool success) {
+void TReplication::FinishSchemaRound(TMonotonic now, bool success) {
     Impl->SchemaPoller = {};
     const auto interval = Impl->SchemaPollInterval();
     Impl->NextSchemaRound = now + (success ? interval : Min(interval, TDuration::Seconds(10)));

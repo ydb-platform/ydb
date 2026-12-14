@@ -205,9 +205,25 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         ))", rid, rid, *objectId, tid, first));
     }
 
+    // The backoff survives a restart: expire it so the restart retries the join at once.
+    void ExpireBackoff(TSchemaSyncEnv& env) {
+        const auto rid = env.GetReplicationId();
+        const auto objects = env.LocalQuery(Sprintf(R"((
+            (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('Id) '()))))
+        ))", rid, rid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        for (ui32 i = 0; i < objects.ListSize(); ++i) {
+            env.LocalQuery(Sprintf(R"((
+                (let object '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+                (return (AsList (UpdateRow 'SchemaObjects object '('('RetryAfter (Uint64 '0))))))
+            ))", rid, objects.GetList(i).GetStruct(0).GetOptional().GetUint64()));
+        }
+    }
+
     // After cleanup the join is retried once the path is freed and replicates the table and its index.
     void FreePathAndRejoin(TSchemaSyncEnv& env, bool indexed = true) {
         env.Exec(env.Destination, "DROP TABLE `/Root/dst/late`;");
+        ExpireBackoff(env);
         env.RebootController();
         if (!indexed) {
             env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/late") == R"([[[1u];["a"]]])"; },
@@ -572,6 +588,22 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetLastWalkTime().seconds() * 1000000ull
             + desc.GetSchemaSync().GetLastWalkTime().nanos() / 1000, lastWalk, desc.ShortDebugString());
         UNIT_ASSERT_C(desc.GetSchemaSync().GetLastRoundTime().seconds() > lastRound, desc.ShortDebugString());
+        UNIT_ASSERT(HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED));
+    }
+
+    // The backoff is persisted: a restarted controller does not retry the join (and touch the source) at once.
+    Y_UNIT_TEST(BlockedJoinBackoffSurvivesReboot) {
+        TSchemaSyncEnv env;
+        BlockJoin(env, false);
+        const ui64 pathVersion = env.Source.GetDescription("/Root/src/late").GetPathDescription().GetSelf().GetPathVersion();
+        env.RebootController();
+        env.WaitRound();
+        env.WaitRound();
+        const auto desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(
+            env.Source.GetDescription("/Root/src/late").GetPathDescription().GetSelf().GetPathVersion(), pathVersion);
         UNIT_ASSERT(HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED));
     }
 

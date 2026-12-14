@@ -136,6 +136,7 @@ protected:
 
     IDriver* Driver = nullptr;
 
+    std::shared_ptr<void> GeneratedReservation;
     TBufferData ReadBuf;
     TBufferData WriteBuf;
     TSerializedCellVec LastUploadedKey;
@@ -449,13 +450,20 @@ protected:
             {"lastKey", DebugPrintPoint(KeyTypes, WriteBuf.GetLastKey().GetCells(), *AppData()->TypeRegistry)},
             {"debug", Debug()});
 
-        auto actor = ColumnBuild
-            ? NTxProxy::CreateUploadColumnBuild(this->SelfId(), DatabaseName, TargetTable,
-                UploadColumnsTypes, WriteBuf.GetRowsData(), *ColumnBuild)
-            : NTxProxy::CreateUploadRowsInternal(this->SelfId(), DatabaseName, TargetTable,
+        IActor* actor;
+        if (ColumnBuild) {
+            auto rows = WriteBuf.GetRowsData();
+            // An uploader may still own the batch after the scan sends it a poison pill.
+            auto owner = std::make_shared<std::pair<std::shared_ptr<void>, std::shared_ptr<NTxProxy::TUploadRows>>>(
+                GeneratedReservation, rows);
+            actor = NTxProxy::CreateUploadColumnBuild(this->SelfId(), DatabaseName, TargetTable,
+                UploadColumnsTypes, std::shared_ptr<const NTxProxy::TUploadRows>(std::move(owner), rows.get()), *ColumnBuild);
+        } else {
+            actor = NTxProxy::CreateUploadRowsInternal(this->SelfId(), DatabaseName, TargetTable,
                 UploadColumnsTypes, WriteBuf.GetRowsData(), UploadMode,
                 true /*writeToPrivateTable*/, true /*writeToIndexImplTable*/,
                 DisableChangeCollection);
+        }
 
         Uploader = this->Register(actor, TMailboxType::HTSwap, AppData()->BatchPoolId);
     }
@@ -502,7 +510,9 @@ class TBuildColumnsScan final: public TBuildScanUpload<NKikimrServices::TActivit
     THolder<TEvGeneratedColumn::TEvEvaluateBatch> GeneratedInput;
     THolder<TEvGeneratedColumn::TEvResultBatch> GeneratedResult;
     NMonitoring::TDynamicCounters::TCounterPtr GeneratedWorkerMessages;
+    NMonitoring::TDynamicCounters::TCounterPtr QueuedResultBytesCounter;
     ui64 GeneratedInputBytes = 0;
+    ui64 QueuedResultBytes = 0;
     size_t GeneratedResultPos = 0;
     bool GeneratedWorkerReady = false;
     bool GeneratedBatchInFlight = false;
@@ -561,7 +571,8 @@ public:
         if (firstColumn.has_default_from_expression()) {
             Y_ENSURE(columnBuildSettings.columnSize() == 1);
             GeneratedConfig = AppData()->DataShardConfig.GetGeneratedColumnBuild();
-            GeneratedWorker.Reset(CreateGeneratedColumnWorker(tableInfo, firstColumn, GeneratedConfig, ScanTags));
+            GeneratedWorker.Reset(CreateGeneratedColumnWorker(
+                tableInfo, firstColumn, GeneratedConfig, dataShardId, ScanSettings.GetMaxBatchBytes(), ScanTags));
             ColumnBuild = NTxProxy::TColumnBuildTarget{buildIndexId, firstColumn.GetColumnId()};
             return;
         }
@@ -586,6 +597,12 @@ public:
         }
     }
 
+    ~TBuildColumnsScan() override {
+        if (QueuedResultBytes) {
+            *QueuedResultBytesCounter -= QueuedResultBytes;
+        }
+    }
+
     TInitialState Prepare(IDriver* driver, TIntrusiveConstPtr<TScheme> scheme) override {
         auto state = TBuildScanUpload::Prepare(driver, scheme);
         if (GeneratedWorker) {
@@ -593,6 +610,7 @@ public:
             const auto bufferBytes = counters->GetCounter("UploadBufferBytes");
             ReadBuf.TrackBufferBytes(bufferBytes);
             WriteBuf.TrackBufferBytes(bufferBytes);
+            QueuedResultBytesCounter = counters->GetCounter("QueuedResultBytes");
 
             GeneratedWorkerMessages = counters->GetCounter("WorkerMessages", true);
             this->Become(&TBuildColumnsScan::StateBuildColumns);
@@ -709,6 +727,7 @@ private:
         // The iterator has already advanced, including when this row starts the next batch.
         if (!GeneratedInput) {
             GeneratedInput = MakeHolder<TEvGeneratedColumn::TEvEvaluateBatch>();
+            GeneratedInput->Reservation = GeneratedReservation;
         }
         GeneratedInput->Rows.push_back({TSerializedCellVec(key), TSerializedCellVec(cells)});
         GeneratedInputBytes += bytes;
@@ -753,6 +772,7 @@ private:
             FailGeneratedBuild(result.Issues);
             return;
         }
+        GeneratedReservation = result.Reservation;
         GeneratedWorkerReady = true;
         Driver->Touch(EScan::Feed);
     }
@@ -770,12 +790,19 @@ private:
 
         GeneratedResult.Reset(ev->Release());
         GeneratedResultPos = 0;
+        for (const auto& row : GeneratedResult->Rows) {
+            QueuedResultBytes += row.Key.GetBuffer().size() + row.Value.size();
+        }
+        *QueuedResultBytesCounter += QueuedResultBytes;
         DrainGeneratedResult();
     }
 
     void DrainGeneratedResult() {
         while (GeneratedResultPos < GeneratedResult->Rows.size()) {
             auto row = std::move(GeneratedResult->Rows[GeneratedResultPos++]);
+            const auto bytes = row.Key.GetBuffer().size() + row.Value.size();
+            QueuedResultBytes -= bytes;
+            *QueuedResultBytesCounter -= bytes;
             const auto key = row.Key.GetCells();
             const TSerializedCellVec value(row.Value);
             if (FeedImpl([&] { ReadBuf.AddRow(key, value.GetCells(), std::move(row.Value), key); }) == EScan::Sleep) {
@@ -1180,7 +1207,8 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
             userTable,
             request.GetScanSettings());
 
-        StartScan(this, std::move(scan), buildIndexId, seqNo, rowVersion, userTable.LocalTid);
+        // Generated scans wait in Prepare until the worker has reserved both CPU and memory.
+        StartScan(this, std::move(scan), buildIndexId, seqNo, rowVersion, userTable.LocalTid, !generated);
     } catch (const std::exception& exc) {
         FailScan<TEvDataShard::TEvBuildIndexProgressResponse>(buildIndexId, TabletID(), ev->Sender, seqNo, exc, "TBuildIndexScan");
     }

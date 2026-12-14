@@ -18,9 +18,11 @@ struct TEvGeneratedColumn {
         EvEvaluateBatch,
         EvResultBatch,
         EvResultAck,
+        EvContinueEvaluation,
     };
 
     struct TEvReady : TEventLocal<TEvReady, EvReady> {
+        std::shared_ptr<void> Reservation;
         bool Success = false;
         NYql::TIssues Issues;
     };
@@ -36,20 +38,23 @@ struct TEvGeneratedColumn {
     };
 
     struct TEvEvaluateBatch : TEventLocal<TEvEvaluateBatch, EvEvaluateBatch> {
+        std::shared_ptr<void> Reservation;
         TVector<TInputRow> Rows;
     };
 
     struct TEvResultBatch : TEventLocal<TEvResultBatch, EvResultBatch> {
+        std::shared_ptr<void> Reservation;
         TVector<TOutputRow> Rows;
         NYql::TIssues Issues;
         bool HasMore = false;
     };
 
     struct TEvResultAck : TEventLocal<TEvResultAck, EvResultAck> {};
+    struct TEvContinueEvaluation : TEventLocal<TEvContinueEvaluation, EvContinueEvaluation> {};
 };
 
 IActor* CreateGeneratedColumnWorker(const TUserTable& table,
     const NKikimrIndexBuilder::TColumnBuildSetting& column, const NKikimrConfig::TGeneratedColumnBuildConfig& config,
-    TVector<ui32>& scanTags);
+    ui64 tabletId, ui64 uploadBatchBytes, TVector<ui32>& scanTags);
 
 }

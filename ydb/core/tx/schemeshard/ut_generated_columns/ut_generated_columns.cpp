@@ -1,6 +1,7 @@
 #include <ydb/core/base/counters.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/build_index/generated_column.h>
 #include <ydb/core/tx/datashard/datashard.h>
@@ -358,7 +359,52 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT_VALUES_EQUAL_C(index.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, index.DebugString());
     }
 
+    Y_UNIT_TEST(RejectsSequenceDefaultAddedBeforeGeneratedBuildLocksTable) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableGeneratedColumns(runtime);
+
+        ui64 txId = 100;
+        TestCreateSequence(runtime, ++txId, "/MyRoot", R"(Name: "seq")");
+        env.TestWaitNotification(runtime, txId);
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "a" Type: "Int32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> locks(runtime, [](const auto& event) {
+            const auto& record = event->Get()->Record;
+            return record.TransactionSize() && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateLock;
+        });
+        const auto buildId = ++txId;
+        const auto sender = runtime.AllocateEdgeActor();
+        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId).release());
+        runtime.WaitFor("generated build lock request", [&] { return !locks.empty(); }, TDuration::Seconds(30));
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "a" DefaultFromSequence: "/MyRoot/seq" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        locks.Stop().Unblock();
+
+        const auto accepted = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(accepted->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        env.TestWaitNotification(runtime, buildId);
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_REJECTED, build.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(build.GetIndexBuild().GetIssues().size(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(build.GetIndexBuild().GetIssues(0).message(), "cannot depend on Serial column 'a'");
+        const auto schema = DescribePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(FindColumn(schema, "a")->GetDefaultFromSequence(), "/MyRoot/seq");
+        UNIT_ASSERT(!FindColumn(schema, "g"));
+    }
+
     Y_UNIT_TEST_TWIN(GeneratedWorkerEvaluatesBeforeUploadAndReleasesMemory, Cancel) {
+        using NResourceBroker::TEvResourceBroker;
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
@@ -401,12 +447,38 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TBlockEvents<TEvDataShard::TEvUploadRowsRequest> uploads(runtime, [](const auto& event) {
             return event->Get()->Record.HasFillIfUnset();
         });
+        TBlockEvents<TEvResourceBroker::TEvSubmitTask> submissions(runtime, [](const auto& event) {
+            return event->Get()->Task.Name == "generated_column_backfill";
+        });
+        TActorId workerId;
+        TBlockEvents<TEvResourceBroker::TEvResourceAllocated> allocations(runtime, [&](const auto& event) {
+            return workerId && event->GetRecipientRewrite() == workerId;
+        });
+        bool released = false;
+        auto observeRelease = runtime.AddObserver<TEvResourceBroker::TEvFinishTask>([&](const auto& event) {
+            if (workerId && event->Sender == workerId) {
+                released = true;
+            }
+        });
 
         const auto buildId = ++txId;
         const auto sender = runtime.AllocateEdgeActor();
         auto request = MakeStoredGeneratedIncrementRequest(runtime, buildId);
         request->Record.MutableSettings()->MutableScanSettings()->SetMaxBatchRows(1);
         SendStoredGeneratedBuildRequest(runtime, sender, std::move(request));
+        runtime.WaitFor("worker resource request", [&] { return !submissions.empty(); }, TDuration::Seconds(30));
+        const auto& task = submissions.front()->Get()->Task;
+        workerId = submissions.front()->Sender;
+        UNIT_ASSERT_VALUES_EQUAL(task.TabletId, shard);
+        UNIT_ASSERT_VALUES_EQUAL(task.RequiredResources[NKikimrResourceBroker::CPU], 1u);
+        UNIT_ASSERT_GT(task.RequiredResources[NKikimrResourceBroker::MEMORY],
+            runtime.GetAppData().DataShardConfig.GetGeneratedColumnBuild().GetProgramMemoryLimitBytes());
+        submissions.Stop().Unblock();
+        runtime.WaitFor("worker resource allocation", [&] { return !allocations.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(worker.TotalBytesAllocatedCntr->Val(), 0);
+        UNIT_ASSERT(evaluations.empty());
+        UNIT_ASSERT(uploads.empty());
+        allocations.Stop().Unblock();
         runtime.WaitFor("worker evaluation request", [&] { return !evaluations.empty(); }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_UNEQUAL(evaluations.front()->Sender, evaluations.front()->Recipient);
         UNIT_ASSERT(uploads.empty());
@@ -419,13 +491,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             runtime.WaitFor("worker result", [&] { return !results.empty(); }, TDuration::Seconds(30));
             TestCancelBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
             env.TestWaitNotification(runtime, buildId);
+            UNIT_ASSERT(!released);
             results.Stop().Unblock();
 
             const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
             UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_CANCELLED, build.DebugString());
             UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
-            runtime.WaitFor("worker memory released", [&] {
-                return worker.TotalBytesAllocatedCntr->Val() == 0;
+            runtime.WaitFor("worker memory and reservation released", [&] {
+                return released && worker.TotalBytesAllocatedCntr->Val() == 0;
             }, TDuration::Seconds(30));
             UNIT_ASSERT(uploads.empty());
             UNIT_ASSERT_VALUES_EQUAL(uploadBufferBytes->Val(), 0);
@@ -455,11 +528,11 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, build.DebugString());
         UNIT_ASSERT_VALUES_EQUAL(batchSizes, (TVector<size_t>{2, 2, 1}));
         runtime.WaitFor("backfill memory released", [&] {
-            return worker.TotalBytesAllocatedCntr->Val() == 0 && uploadBufferBytes->Val() == 0;
+            return released && worker.TotalBytesAllocatedCntr->Val() == 0 && uploadBufferBytes->Val() == 0;
         }, TDuration::Seconds(30));
     }
 
-    Y_UNIT_TEST(GeneratedWorkerSplitsResultsAndWaitsForWrite) {
+    Y_UNIT_TEST_TWIN(GeneratedWorkerSplitsResultsAndWaitsForWrite, Cancel) {
         using TGeneratedEvents = NDataShard::TEvGeneratedColumn;
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -467,7 +540,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         EnableGeneratedColumns(runtime);
         auto& config = *runtime.GetAppData().DataShardConfig.MutableGeneratedColumnBuild();
         config.SetMaxEvaluationBatchBytes(600);
-        config.SetMaxResultBatchBytes(128);
 
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -482,6 +554,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         const auto valueId = FindColumn(table, "a")->GetId();
         const TString payload(96, 'x');
         const TCell value(payload.data(), payload.size());
+        const auto rowBytes = TSerializedCellVec::SerializedSize({TCell::Make<ui32>(1)})
+            + TSerializedCellVec::SerializedSize({value});
+        config.SetMaxResultBatchBytes(3 * rowBytes);
         for (ui32 key = 1; key <= 6; ++key) {
             UploadRow(runtime, table, 0, {keyId}, {valueId}, {TCell::Make(key)}, {value});
         }
@@ -498,6 +573,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TVector<size_t> evaluations;
         TVector<std::pair<ui32, bool>> results;
         TVector<ui32> ackedKeys;
+        const auto queuedBytes = GetServiceCounters(runtime.GetAppData().Counters, "tablets")
+            ->GetSubgroup("subsystem", "generated_column_backfill")->GetCounter("QueuedResultBytes");
         auto observeEvaluations = runtime.AddObserver<TGeneratedEvents::TEvEvaluateBatch>([&](const auto& event) {
             ui64 bytes = 0;
             for (const auto& row : event->Get()->Rows) {
@@ -509,12 +586,15 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         auto observeResults = runtime.AddObserver<TGeneratedEvents::TEvResultBatch>([&](const auto& event) {
             const auto& result = *event->Get();
             UNIT_ASSERT(result.Issues.Empty());
-            UNIT_ASSERT_VALUES_EQUAL(result.Rows.size(), 1u);
-            const auto& row = result.Rows.front();
-            UNIT_ASSERT_LE(row.Key.GetBuffer().size() + row.Value.size(), config.GetMaxResultBatchBytes());
-            const TSerializedCellVec cells(row.Value);
-            UNIT_ASSERT_VALUES_EQUAL(cells.GetCells().front().AsBuf(), payload);
-            results.emplace_back(row.Key.GetCells().front().template AsValue<ui32>(), result.HasMore);
+            UNIT_ASSERT(!result.Rows.empty());
+            ui64 bytes = 0;
+            for (const auto& row : result.Rows) {
+                bytes += row.Key.GetBuffer().size() + row.Value.size();
+                const TSerializedCellVec cells(row.Value);
+                UNIT_ASSERT_VALUES_EQUAL(cells.GetCells().front().AsBuf(), payload);
+                results.emplace_back(row.Key.GetCells().front().template AsValue<ui32>(), result.HasMore);
+            }
+            UNIT_ASSERT_LE(bytes, config.GetMaxResultBatchBytes());
         });
         const auto schemeShard = ResolveTablet(runtime, TTestTxConfig::SchemeShard);
         auto observeProgress = runtime.AddObserver<TEvDataShard::TEvBuildIndexProgressResponse>([&](const auto& event) {
@@ -538,18 +618,29 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         const auto sender = runtime.AllocateEdgeActor();
         SendStoredGeneratedBuildRequest(runtime, sender, std::move(request));
 
-        for (ui32 key = 1; key <= 3; ++key) {
-            runtime.WaitFor("result acknowledgement", [&] { return !acks.empty(); }, TDuration::Seconds(30));
-            UNIT_ASSERT_VALUES_EQUAL(results.size(), key);
-            acks.Unblock(1);
-        }
-        runtime.WaitFor("result that filled the read buffer", [&] { return results.size() == 4; }, TDuration::Seconds(30));
+        runtime.WaitFor("result acknowledgement", [&] { return !acks.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(results.size(), 3u);
+        acks.Unblock(1);
+        runtime.WaitFor("result queued behind the full upload buffers", [&] {
+            return results.size() == 5 && queuedBytes->Val() != 0;
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(queuedBytes->Val(), rowBytes);
         const auto building = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
         UNIT_ASSERT_VALUES_EQUAL(building.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_TRANSFERING_DATA);
         UNIT_ASSERT_VALUES_EQUAL(uploads.size(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(evaluations, (TVector<size_t>{5}));
         UNIT_ASSERT(acks.empty());
         UNIT_ASSERT(ackedKeys.empty());
+
+        if (Cancel) {
+            TestCancelBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+            env.TestWaitNotification(runtime, buildId);
+            const auto cancelled = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+            UNIT_ASSERT_VALUES_EQUAL_C(cancelled.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_CANCELLED, cancelled.DebugString());
+            runtime.WaitFor("queued result memory released", [&] { return queuedBytes->Val() == 0; }, TDuration::Seconds(30));
+            UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
+            return;
+        }
 
         uploads.Stop().Unblock();
         acks.Stop().Unblock();
@@ -558,8 +649,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         const auto complete = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
         UNIT_ASSERT_VALUES_EQUAL_C(complete.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, complete.DebugString());
         UNIT_ASSERT_VALUES_EQUAL(evaluations, (TVector<size_t>{5, 1}));
-        UNIT_ASSERT_VALUES_EQUAL(results, (TVector<std::pair<ui32, bool>>{{1, true}, {2, true}, {3, true}, {4, true}, {5, false}, {6, false}}));
+        UNIT_ASSERT_VALUES_EQUAL(results, (TVector<std::pair<ui32, bool>>{{1, true}, {2, true}, {3, true}, {4, false}, {5, false}, {6, false}}));
         UNIT_ASSERT_VALUES_EQUAL(ackedKeys, (TVector<ui32>{2, 4, 6}));
+        UNIT_ASSERT_VALUES_EQUAL(queuedBytes->Val(), 0);
         const auto shard = table.GetPathDescription().GetTablePartitions(0).GetDatashardId();
         const auto data = ReadTable(runtime, shard, "Table", {"key"}, {"key", "g"});
         const auto rows = NClient::TValue::Create(data)["Result"]["List"];
@@ -568,6 +660,85 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(rows[i]["key"]), i + 1);
             UNIT_ASSERT_VALUES_EQUAL(TString(rows[i]["g"]), payload);
         }
+    }
+
+    Y_UNIT_TEST(GeneratedWorkerYieldsWithinAnEvaluationBatch) {
+        using TGeneratedEvents = NDataShard::TEvGeneratedColumn;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
+        EnableGeneratedColumns(runtime);
+
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "a" Type: "Int32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto table = DescribePath(runtime, "/MyRoot/Table", true);
+        const auto keyId = FindColumn(table, "key")->GetId();
+        const auto valueId = FindColumn(table, "a")->GetId();
+        constexpr ui32 rowCount = 130;
+        for (ui32 key = 1; key <= rowCount; ++key) {
+            UploadRow(runtime, table, 0, {keyId}, {valueId}, {TCell::Make(key)}, {TCell::Make<i32>(41)});
+        }
+
+        TBlockEvents<TGeneratedEvents::TEvContinueEvaluation> continuations(runtime);
+        TVector<size_t> inputs;
+        TVector<size_t> outputs;
+        auto observeInput = runtime.AddObserver<TGeneratedEvents::TEvEvaluateBatch>([&](const auto& event) {
+            inputs.push_back(event->Get()->Rows.size());
+        });
+        auto observeOutput = runtime.AddObserver<TGeneratedEvents::TEvResultBatch>([&](const auto& event) {
+            UNIT_ASSERT(event->Get()->Issues.Empty());
+            UNIT_ASSERT(!event->Get()->HasMore);
+            outputs.push_back(event->Get()->Rows.size());
+        });
+
+        const auto buildId = ++txId;
+        const auto sender = runtime.AllocateEdgeActor();
+        SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId));
+        runtime.WaitFor("worker yielded", [&] { return !continuations.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(inputs, (TVector<size_t>{rowCount}));
+        UNIT_ASSERT(outputs.empty());
+
+        continuations.Unblock(1);
+        runtime.WaitFor("worker yielded again", [&] { return !continuations.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT(outputs.empty());
+        continuations.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildId);
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, build.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(outputs, (TVector<size_t>{rowCount}));
+    }
+
+    Y_UNIT_TEST(GeneratedBuildFailsWhenReservationExceedsBrokerLimit) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableGeneratedColumns(runtime);
+        runtime.GetAppData().DataShardConfig.MutableGeneratedColumnBuild()->SetProgramMemoryLimitBytes(1ULL << 40);
+
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "a" Type: "Int32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TBlockEvents<NDataShard::TEvGeneratedColumn::TEvEvaluateBatch> evaluations(runtime);
+        const auto buildId = ++txId;
+        const auto sender = runtime.AllocateEdgeActor();
+        SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId));
+        env.TestWaitNotification(runtime, buildId);
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_REJECTED, build.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(build.GetIndexBuild().DebugString(), "Cannot reserve memory for generated column backfill");
+        UNIT_ASSERT(evaluations.empty());
+        UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
     }
 
     Y_UNIT_TEST(GeneratedWorkerRejectsOversizedInputBeforeEvaluation) {

@@ -631,6 +631,13 @@ bool ValidateGeneratedColumnDependencies(
                 errStr = TStringBuilder() << "Generated column " << columnName << " references another generated column: " << dependency;
                 return false;
             }
+            if (column.GetDefaultFromExpression().GetStored()
+                && dependencyColumn->DefaultKind == ETableColumnDefaultKind::FromSequence)
+            {
+                errStr = TStringBuilder() << "STORED generated column '" << columnName
+                    << "' cannot depend on Serial column '" << dependency << "'";
+                return false;
+            }
             if (source && (alteredColumns.contains(*dependencyId) || dependencyColumn->IsBuildInProgress || dependencyColumn->SetNotNullInProgress)) {
                 errStr = TStringBuilder() << "Cannot add generated column '" << columnName
                     << "': dependency '" << dependency << "' has a pending change";

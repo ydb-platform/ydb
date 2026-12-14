@@ -119,7 +119,11 @@ public:
         , CompileAction(compileAction)
         // Drawn once per actor: fallback retries rebuild the config from this value.
         , EnableNewRBO(ShouldUseNewRBO(tableServiceConfig, queryId))
-        , EnableFallbackToYqlOptimizer(tableServiceConfig.GetEnableFallbackToYqlOptimizer())
+        // Detailed fallback policies require a retry with the legacy optimizer.
+        , EnableFallbackToYqlOptimizer(tableServiceConfig.GetEnableFallbackToYqlOptimizer()
+            || tableServiceConfig.GetEnableFallbackOnDML()
+            || tableServiceConfig.GetEnableFallbackOnMultipleStatements()
+            || tableServiceConfig.GetEnableFallbackOnRowTables())
         , UsePessimisticLocks(usePessimisticLocks)
     {
         Config = BuildConfiguration(tableServiceConfig);
@@ -525,7 +529,7 @@ private:
         ReplayMessage = std::move(message);
     }
 
-    void Reply() {
+    void Reply(std::optional<TString> preCboSnapshot = std::nullopt) {
         Y_ENSURE(KqpCompileResult);
         YDB_LOG_DEBUG("Send response",
             {"self", SelfId()},
@@ -538,6 +542,7 @@ private:
             KqpCompileResult->ReplayMessageUserView = std::move(*ReplayMessageUserView);
         }
         auto responseEv = MakeHolder<TEvKqp::TEvCompileResponse>(KqpCompileResult);
+        responseEv->PreCboSnapshot = std::move(preCboSnapshot);
 
         responseEv->ReplayMessage = std::move(ReplayMessage);
         ReplayMessage = std::nullopt;
@@ -681,7 +686,7 @@ private:
             Counters->ReportCompileError(DbCounters);
         }
 
-        Reply();
+        Reply(std::move(kqpResult.PreCboSnapshot));
     }
 
     void HandleTimeout() {

@@ -354,7 +354,7 @@ Y_UNIT_TEST_SUITE(TKqpScanData) {
         TVector<TDataRow> rows = TestRows();
         std::shared_ptr<arrow::RecordBatch> batch = VectorToBatch(rows, rows.front().MakeArrowSchema());
         NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
-        TMemoryUsageInfo memInfo("");
+        TMemoryUsageHolder memInfo("");
         THolderFactory factory(alloc.Ref(), memInfo);
 
         TKqpScanComputeContext::TScanData scanData({}, TTableRange({}), rows.front().Columns(), {}, rows.front().Columns());
@@ -421,7 +421,7 @@ Y_UNIT_TEST_SUITE(TKqpScanData) {
         std::vector<std::shared_ptr<arrow::Field>> fields = { arrow::field("i8", arrow::int8()) };
         std::shared_ptr<arrow::RecordBatch> batch = VectorToBatch(rows, std::make_shared<arrow::Schema>(fields));
         NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
-        TMemoryUsageInfo memInfo("");
+        TMemoryUsageHolder memInfo("");
         THolderFactory factory(alloc.Ref(), memInfo);
 
         TSmallVec<TKqpComputeContextBase::TColumn> resultCols;
@@ -452,7 +452,7 @@ Y_UNIT_TEST_SUITE(TKqpScanData) {
 
     Y_UNIT_TEST(EmptyColumns) {
         NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
-        TMemoryUsageInfo memInfo("");
+        TMemoryUsageHolder memInfo("");
         THolderFactory factory(alloc.Ref(), memInfo);
 
         TKqpScanComputeContext::TScanData scanData({}, TTableRange({}), {}, {}, {});
@@ -472,7 +472,7 @@ Y_UNIT_TEST_SUITE(TKqpScanData) {
 
     Y_UNIT_TEST(EmptyColumnsAndNonEmptyArrowBatch) {
         NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
-        TMemoryUsageInfo memInfo("");
+        TMemoryUsageHolder memInfo("");
         THolderFactory factory(alloc.Ref(), memInfo);
         TKqpScanComputeContext::TScanData scanData({}, TTableRange({}), {}, {}, {});
 
@@ -492,7 +492,7 @@ Y_UNIT_TEST_SUITE(TKqpScanData) {
 
     Y_UNIT_TEST(FailOnUnsupportedPgType) {
         NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
-        TMemoryUsageInfo memInfo("");
+        TMemoryUsageHolder memInfo("");
         THolderFactory factory(alloc.Ref(), memInfo);
 
         TSmallVec<TKqpComputeContextBase::TColumn> cols{{

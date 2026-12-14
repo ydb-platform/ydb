@@ -8,6 +8,24 @@
 namespace NKikimr {
 namespace NPageCollection {
 
+    // Index and data collection ids follow the part's slot layout and may differ
+    struct TBtreeSeed {
+        TLogoBlobID IndexCollectionId;
+        TLogoBlobID DataCollectionId;
+        NTable::NPage::TPageLocation Root;
+        ui32 LevelCount = 0;
+        bool QueueDataPages = true;
+        bool Sticky = false;
+        bool IndexCollectionSticky = false;
+
+        bool operator==(const TBtreeSeed&) const = default;
+    };
+
+    enum class EPageAddressing : ui16 {
+        ByteOffset,
+        PageIndex,
+    };
+
     class IPageCollection : public TAtomicRefCount<IPageCollection> {
     public:
         virtual ~IPageCollection() = default;
@@ -25,7 +43,17 @@ namespace NPageCollection {
         /// Verifies page data using the location's size and checksum
         virtual bool Verify(const TPageLocation&, TArrayRef<const char>) const = 0;
         virtual size_t BackingSize() const noexcept = 0;
+        virtual ui64 GetMetadataMemoryUsage() const noexcept = 0;
+        // Shared allocation, if any; used to exclude overlap with cached page bodies
+        virtual const TSharedData& GetMetadataBuffer() const noexcept {
+            static const TSharedData empty;
+            return empty;
+        }
         virtual NTable::NPage::TPageLocation GetLocation(ui32 pageId) const = 0;
+
+        virtual EPageAddressing GetPageAddressing() const noexcept {
+            return EPageAddressing::ByteOffset;
+        }
         /// Returns true when the collection carries both BTreeIndex and BTreeIndexV2 pages
         virtual bool SkipBTreeIndexV1Shadow() const noexcept { return false; }
         virtual void SetSkipBTreeIndexV1Shadow(bool) const noexcept { }

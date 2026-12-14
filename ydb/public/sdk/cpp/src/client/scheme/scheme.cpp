@@ -29,57 +29,6 @@ void TPermissions::SerializeTo(::Ydb::Scheme::Permissions& proto) const {
     }
 }
 
-static ESchemeEntryType ConvertProtoEntryType(::Ydb::Scheme::Entry::Type entry) {
-    switch (entry) {
-    case ::Ydb::Scheme::Entry::DIRECTORY:
-        return ESchemeEntryType::Directory;
-    case ::Ydb::Scheme::Entry::TABLE:
-        return ESchemeEntryType::Table;
-    case ::Ydb::Scheme::Entry::COLUMN_TABLE:
-        return ESchemeEntryType::ColumnTable;
-    case ::Ydb::Scheme::Entry::PERS_QUEUE_GROUP:
-        return ESchemeEntryType::PqGroup;
-    case ::Ydb::Scheme::Entry::DATABASE:
-        return ESchemeEntryType::SubDomain;
-    case ::Ydb::Scheme::Entry::RTMR_VOLUME:
-        return ESchemeEntryType::RtmrVolume;
-    case ::Ydb::Scheme::Entry::BLOCK_STORE_VOLUME:
-        return ESchemeEntryType::BlockStoreVolume;
-    case ::Ydb::Scheme::Entry::COORDINATION_NODE:
-        return ESchemeEntryType::CoordinationNode;
-    case ::Ydb::Scheme::Entry::SOLOMON_VOLUME:
-        return ESchemeEntryType::SolomonVolume;
-    case ::Ydb::Scheme::Entry::SEQUENCE:
-        return ESchemeEntryType::Sequence;
-    case ::Ydb::Scheme::Entry::REPLICATION:
-        return ESchemeEntryType::Replication;
-    case ::Ydb::Scheme::Entry::TOPIC:
-        return ESchemeEntryType::Topic;
-    case ::Ydb::Scheme::Entry::COLUMN_STORE:
-        return ESchemeEntryType::ColumnStore;
-    case ::Ydb::Scheme::Entry::EXTERNAL_TABLE:
-        return ESchemeEntryType::ExternalTable;
-    case ::Ydb::Scheme::Entry::EXTERNAL_DATA_SOURCE:
-        return ESchemeEntryType::ExternalDataSource;
-    case ::Ydb::Scheme::Entry::VIEW:
-        return ESchemeEntryType::View;
-    case ::Ydb::Scheme::Entry::RESOURCE_POOL:
-        return ESchemeEntryType::ResourcePool;
-    case ::Ydb::Scheme::Entry::BACKUP_COLLECTION:
-        return ESchemeEntryType::BackupCollection;
-    case ::Ydb::Scheme::Entry::SYS_VIEW:
-        return ESchemeEntryType::SysView;
-    case ::Ydb::Scheme::Entry::TRANSFER:
-        return ESchemeEntryType::Transfer;
-    case ::Ydb::Scheme::Entry::STREAMING_QUERY:
-        return ESchemeEntryType::StreamingQuery;
-    case ::Ydb::Scheme::Entry::SECRET:
-        return ESchemeEntryType::Secret;
-    default:
-        return ESchemeEntryType::Unknown;
-    }
-}
-
 TSchemeEntry::TSchemeEntry(const ::Ydb::Scheme::Entry& proto)
     : Name(proto.name())
     , Owner(proto.owner())
@@ -88,6 +37,9 @@ TSchemeEntry::TSchemeEntry(const ::Ydb::Scheme::Entry& proto)
     , SizeBytes(proto.size_bytes())
     , CreatedAt(proto.created_at())
 {
+    if (proto.has_version()) {
+        Version = proto.version();
+    }
     PermissionToSchemeEntry(proto.effective_permissions(), &EffectivePermissions);
     PermissionToSchemeEntry(proto.permissions(), &Permissions);
 }

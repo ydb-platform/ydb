@@ -12,6 +12,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/util/proto_duration.h>
 #include <ydb/core/cms/console/console.h>
+#include <ydb/core/cms/console/configs_dispatcher.h>
 #include <ydb/public/api/protos/ydb_cms.pb.h>
 #include "health_check.h"
 #include <ydb/library/testlib/helpers.h>
@@ -62,6 +63,118 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         BasicTest(new NHealthCheck::TEvSelfCheckRequest());
     }
 
+    Y_UNIT_TEST(BootstrapTabletReachability) {
+        TPortManager ports;
+        auto settings = TServerSettings(ports.GetPort()).SetNodeCount(4).SetUseRealThreads(false).SetDomainName("Root");
+        TServer server(settings);
+        auto& runtime = *server.GetRuntime();
+        const auto first = runtime.GetNodeId(0);
+        const auto second = runtime.GetNodeId(1);
+        const auto offline = runtime.GetNodeId(2);
+        const auto third = runtime.GetNodeId(3);
+        const auto absent = offline + 100;
+
+        auto config = std::make_shared<NKikimrConfig::TAppConfig>();
+        auto addTablet = [&](ui64 id, std::initializer_list<ui32> nodes) {
+            auto* tablet = config->MutableBootstrapConfig()->AddTablet();
+            tablet->SetType(NKikimrConfig::TBootstrap::NODE_BROKER);
+            tablet->MutableInfo()->SetTabletID(id);
+            for (ui32 node : nodes) {
+                tablet->AddNode(node);
+            }
+        };
+        addTablet(100, {first, second});
+        addTablet(101, {first});
+        addTablet(102, {second, first, offline, first});
+        addTablet(103, {second, offline});
+        addTablet(104, {absent, offline});
+        addTablet(105, {first, second, offline, absent});
+        addTablet(106, {first, second, third, offline, absent, absent + 1});
+
+        TActorId selfCheck;
+        auto configObserver = runtime.AddObserver<NConsole::TEvConfigsDispatcher::TEvGetConfigRequest>([&](auto&& ev) {
+            if (ev->Get()->ConfigItemKinds == TVector<ui32>{NKikimrConsole::TConfigItem::BootstrapConfigItem}) {
+                auto* response = new NConsole::TEvConfigsDispatcher::TEvGetConfigResponse();
+                response->Config = config;
+                selfCheck = ev->Sender;
+                runtime.Send(new IEventHandle(selfCheck, ev->Recipient, response), selfCheck.NodeId() - first);
+                ev.Reset();
+            }
+        });
+        auto nodeObserver = runtime.AddObserver<TEvWhiteboard::TEvSystemStateResponse>([&](auto&& ev) {
+            if (ev->Recipient == selfCheck && ev->Sender.NodeId() == offline) {
+                const auto actor = ev->Recipient;
+                runtime.Send(new IEventHandle(actor, actor, new TEvInterconnect::TEvNodeDisconnected(offline)));
+                ev.Reset();
+            }
+        });
+
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest()));
+        TAutoPtr<IEventHandle> handle;
+        const auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
+        using TFlag = Ydb::Monitoring::StatusFlag;
+        THashMap<TString, TFlag::Status> expected{
+            {"102", TFlag::BLUE}, {"103", TFlag::ORANGE}, {"104", TFlag::RED},
+            {"105", TFlag::YELLOW}, {"106", TFlag::BLUE}};
+        TString redTabletIssueId;
+        for (const auto& issue : result.issue_log()) {
+            const auto& location = issue.location().compute().tablet();
+            if (issue.type() != "TABLET" || location.type() != "NodeBroker") {
+                continue;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(location.id_size(), 1);
+            const auto it = expected.find(location.id(0));
+            UNIT_ASSERT(it != expected.end());
+            UNIT_ASSERT_VALUES_EQUAL(issue.status(), it->second);
+            if (issue.status() == TFlag::RED) {
+                redTabletIssueId = issue.id();
+            }
+            expected.erase(it);
+        }
+        UNIT_ASSERT_C(expected.empty(), result.ShortDebugString());
+        UNIT_ASSERT(AnyOf(result.issue_log(), [&](const auto& issue) {
+            return issue.type() == "COMPUTE" && issue.status() == TFlag::RED && IsIn(issue.reason(), redTabletIssueId);
+        }));
+
+        nodeObserver.Remove();
+        config->MutableBootstrapConfig()->ClearTablet();
+        addTablet(105, {first, second, absent, absent + 1});
+        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest()));
+        const auto quorumLoss = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
+        UNIT_ASSERT_VALUES_EQUAL_C(quorumLoss.self_check_result(), Ydb::Monitoring::SelfCheck::DEGRADED, quorumLoss.ShortDebugString());
+
+        auto bridge = std::make_shared<TBridgeInfo>();
+        bridge->Piles.push_back({.BridgePileId = TBridgePileId::FromPileIndex(0), .Name = "secondary", .State = NKikimrBridge::TClusterState::SYNCHRONIZED});
+        bridge->Piles.push_back({.BridgePileId = TBridgePileId::FromPileIndex(1), .Name = "primary", .State = NKikimrBridge::TClusterState::SYNCHRONIZED, .IsPrimary = true});
+        bridge->SelfNodePile = &bridge->Piles[0];
+        bridge->PrimaryPile = &bridge->Piles[1];
+        bridge->StaticNodeIdToPile[first] = bridge->SelfNodePile;
+        bridge->StaticNodeIdToPile[second] = bridge->SelfNodePile;
+        bridge->StaticNodeIdToPile[third] = bridge->PrimaryPile;
+        bridge->StaticNodeIdToPile[absent] = bridge->PrimaryPile;
+        auto bridgeObserver = runtime.AddObserver<TEvNodeWardenStorageConfig>([&](auto&& ev) {
+            ev->Get()->BridgeInfo = bridge;
+        });
+        config->MutableBootstrapConfig()->ClearTablet();
+        addTablet(107, {first, second});
+        addTablet(108, {first, second, absent});
+        addTablet(109, {first, second, third});
+        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest()));
+        const auto bridgeResult = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
+        THashSet<TString> missingPrimary{"107", "108"};
+        for (const auto& issue : bridgeResult.issue_log()) {
+            const auto& compute = issue.location().compute();
+            if (issue.type() == "TABLET" && compute.tablet().type() == "NodeBroker") {
+                UNIT_ASSERT_VALUES_EQUAL(issue.status(), TFlag::RED);
+                UNIT_ASSERT_VALUES_EQUAL(compute.pile().name(), "primary");
+                UNIT_ASSERT_VALUES_EQUAL(compute.tablet().id_size(), 1);
+                UNIT_ASSERT(missingPrimary.erase(compute.tablet().id(0)));
+            }
+        }
+        UNIT_ASSERT_C(missingPrimary.empty(), bridgeResult.ShortDebugString());
+    }
+
     Y_UNIT_TEST(BasicNodeCheckRequest) {
         BasicTest(new NHealthCheck::TEvNodeCheckRequest());
     }
@@ -71,7 +184,66 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         ev->Database = "/Root/this/db/does/not/exist";
         auto result = BasicTest(ev.release());
         Cerr << result.ShortDebugString() << Endl;
-        UNIT_ASSERT_VALUES_EQUAL(result.issue_log().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.issue_log_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.self_check_result(), Ydb::Monitoring::SelfCheck_Result::SelfCheck_Result_UNSPECIFIED);
+        UNIT_ASSERT_VALUES_EQUAL(result.issue_log(0).status(), Ydb::Monitoring::StatusFlag::GREY);
+        UNIT_ASSERT_VALUES_EQUAL(result.issue_log(0).message(), "Database does not exist");
+    }
+
+    void CheckHcResultHasIssueWithMessage(const Ydb::Monitoring::SelfCheckResult& result, const TString& type,
+        Ydb::Monitoring::StatusFlag::Status status, const TString& message);
+
+    void CheckDatabaseSchemeCacheNavigateFailure(bool timeout) {
+        const TString database = "/Root/this/db/does/not/exist";
+        TPortManager portManager;
+        const auto settings = TServerSettings(portManager.GetPort(2134))
+            .SetDomainName("Root")
+            .SetUseRealThreads(false);
+        TServer server(settings);
+        auto& runtime = *server.GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        bool intercepted = false;
+        auto observer = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(
+            [&](auto&& response) {
+                for (auto& entry : response->Get()->Request->ResultSet) {
+                    if (CanonizePath(entry.Path) == database) {
+                        intercepted = true;
+                        if (timeout) {
+                            response.Reset();
+                            return;
+                        }
+                        entry.Status = TSchemeCacheNavigate::EStatus::LookupError;
+                    }
+                }
+            });
+
+        auto ev = std::make_unique<NHealthCheck::TEvSelfCheckRequest>();
+        ev->Database = database;
+        ev->Request.set_return_verbose_status(true);
+        if (timeout) {
+            ev->Request.mutable_operation_params()->mutable_operation_timeout()->set_seconds(5);
+        }
+        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, ev.release(), 0));
+
+        TAutoPtr<IEventHandle> handle;
+        const auto* response = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle, TDuration::Minutes(2));
+        UNIT_ASSERT(response);
+        const auto& result = response->Result;
+        UNIT_ASSERT_VALUES_EQUAL(result.self_check_result(), Ydb::Monitoring::SelfCheck::EMERGENCY);
+        UNIT_ASSERT_VALUES_EQUAL(result.database_status_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.database_status(0).overall(), Ydb::Monitoring::StatusFlag::RED);
+        UNIT_ASSERT(intercepted);
+        CheckHcResultHasIssueWithMessage(result, "DATABASE", Ydb::Monitoring::StatusFlag::RED, timeout
+            ? "SchemeCache could not navigate the requested database: Timeout"
+            : "SchemeCache could not navigate the requested database: LookupError");
+    }
+
+    Y_UNIT_TEST(DatabaseSchemeCacheNavigateFails) {
+        CheckDatabaseSchemeCacheNavigateFailure(false);
+    }
+
+    Y_UNIT_TEST(DatabaseSchemeCacheNavigateTimeout) {
+        CheckDatabaseSchemeCacheNavigateFailure(true);
     }
 
     const int GROUP_START_ID = 0x80000000;
@@ -1726,6 +1898,60 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
             ui64 hiveId = domains->GetHive();
             entry.DomainInfo->Params.SetHive(hiveId);
         }
+    }
+
+    void CheckSpecificServerlessSharedDatabaseNavigateFailure(bool timeout) {
+        bool intercepted = false;
+        TPortManager portManager;
+        const auto settings = TServerSettings(portManager.GetPort(2134))
+            .SetDomainName("Root")
+            .SetUseRealThreads(false);
+        TServer server(settings);
+        auto& runtime = *server.GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+
+        auto observer = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](auto& response) {
+            auto& entry = response->Get()->Request->ResultSet.front();
+            if (entry.TableId.PathId == SHARED_DOMAIN_KEY) {
+                intercepted = true;
+                if (timeout) {
+                    response.Reset();
+                    return;
+                }
+                entry.Status = TSchemeCacheNavigate::EStatus::PathErrorUnknown;
+            } else {
+                ChangeNavigateKeyResultServerless(&response, NKikimrSubDomains::EServerlessComputeResourcesModeShared, runtime);
+            }
+        });
+
+        auto request = std::make_unique<NHealthCheck::TEvSelfCheckRequest>();
+        request->Database = "/Root/serverless";
+        request->Request.set_return_verbose_status(true);
+        if (timeout) {
+            request->Request.mutable_operation_params()->mutable_operation_timeout()->set_seconds(5);
+        }
+        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request.release(), 0));
+
+        TAutoPtr<IEventHandle> handle;
+        const auto* response = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle, TDuration::Minutes(2));
+        UNIT_ASSERT(response);
+        UNIT_ASSERT(intercepted);
+        const auto& result = response->Result;
+        UNIT_ASSERT_VALUES_EQUAL(result.self_check_result(), Ydb::Monitoring::SelfCheck::EMERGENCY);
+        UNIT_ASSERT_VALUES_EQUAL(result.database_status_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.database_status(0).name(), "/Root/serverless");
+        UNIT_ASSERT_VALUES_EQUAL(result.database_status(0).overall(), Ydb::Monitoring::StatusFlag::RED);
+        CheckHcResultHasIssueWithMessage(result, "DATABASE", Ydb::Monitoring::StatusFlag::RED, timeout
+            ? "SchemeCache could not navigate the shared database: Timeout"
+            : "SchemeCache could not navigate the shared database: PathErrorUnknown");
+    }
+
+    Y_UNIT_TEST(SpecificServerlessSharedDatabaseNavigateFails) {
+        CheckSpecificServerlessSharedDatabaseNavigateFailure(false);
+    }
+
+    Y_UNIT_TEST(SpecificServerlessSharedDatabaseNavigateTimeout) {
+        CheckSpecificServerlessSharedDatabaseNavigateFailure(true);
     }
 
     void ChangeDescribeSchemeResultServerless(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr* ev) {

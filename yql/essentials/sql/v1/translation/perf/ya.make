@@ -15,4 +15,6 @@ PEERDIR(
     yql/essentials/sql/pg_dummy
 )
 
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
+
 END()

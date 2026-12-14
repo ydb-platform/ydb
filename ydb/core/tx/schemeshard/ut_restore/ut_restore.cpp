@@ -36,6 +36,8 @@
 #include <ydb/library/testlib/backup_test_enums/backup_test_enums.h>
 #include <ydb/library/testlib/parquet_helpers/parquet_helpers.h>
 
+#include <parquet/file_reader.h>
+
 #include <yql/essentials/public/issue/protos/issue_severity.pb.h>
 #include <yql/essentials/public/udf/udf_data_type.h>
 #include <yql/essentials/types/binary_json/write.h>
@@ -752,6 +754,44 @@ value {
         const auto& table = desc.GetPathDescription().GetTable();
 
         UNIT_ASSERT_C(CheckDefaultFromLiteral(table), "Invalid default value");
+    }
+
+    Y_UNIT_TEST_WITH_COMPRESSION_FLAG(ShouldSucceedWithDefaultFromExpression, EnableDataShardDirectPartImport) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+        runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(EnableDataShardDirectPartImport);
+
+        const auto data = GenerateTestData(Codec, "a", 1);
+        constexpr char defaultExpr[] = "IF(RandomNumber(1) = 0ul, 'fallback'u, 'other'u)";
+        Restore(runtime, env, Sprintf(R"pb(
+            Name: "Table"
+            Columns { Name: "key" Type: "Utf8" }
+            Columns {
+                Name: "value"
+                Type: "Utf8"
+                DefaultFromExpression {
+                    ExprText: "%s"
+                    Stored: true
+                    Writable: true
+                }
+            }
+            KeyColumnNames: ["key"]
+        )pb", defaultExpr), {data});
+
+        const auto content = ReadTable(runtime, TTestTxConfig::FakeHiveTablets, "Table", {"key"}, {"key", "value"});
+        NKqp::CompareYson(data.YsonStr, content);
+
+        const auto desc = DescribePath(runtime, "/MyRoot/Table", true, true);
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetStatus(), NKikimrScheme::StatusSuccess);
+        const auto& table = desc.GetPathDescription().GetTable();
+        const auto* value = FindIfPtr(table.GetColumns(), [](const auto& column) { return column.GetName() == "value"; });
+        UNIT_ASSERT_C(value && value->HasDefaultFromExpression(), table.ShortDebugString());
+        const auto& expression = value->GetDefaultFromExpression();
+        UNIT_ASSERT_VALUES_EQUAL(expression.GetExprText(), defaultExpr);
+        UNIT_ASSERT(expression.GetStored());
+        UNIT_ASSERT(expression.GetWritable());
+        UNIT_ASSERT_VALUES_EQUAL(expression.DependencyColumnNamesSize(), 0);
     }
 
     Y_UNIT_TEST_WITH_COMPRESSION_FLAG(ShouldSucceedOnMultiShardTable, EnableDataShardDirectPartImport) {
@@ -2212,6 +2252,160 @@ value {
     // A Parquet backup holds DyNumber and JsonDocument in binary, a CSV one as text.
     Y_UNIT_TEST_FLAG(ExportImportOnSupportedDatatypesParquet, EnableDataShardDirectPartImport) {
         ExportImportOnSupportedDatatypesImpl(false, false, EnableDataShardDirectPartImport, false, EBackupTestDataFormat::Parquet);
+    }
+
+    // Exports /MyRoot/Table in Parquet to the mock under Backup1.
+    void ExportTableToParquet(TTestBasicRuntime& runtime, TTestEnv& env, ui64& txId, ui16 port) {
+        TestExport(runtime, ++txId, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_path: "/MyRoot/Table"
+                destination_prefix: "Backup1"
+              }
+              parquet {}
+            }
+        )", port));
+        env.TestWaitNotification(runtime, txId);
+        TestGetExport(runtime, txId, "/MyRoot");
+    }
+
+    // Imports the backup of ExportTableToParquet as /MyRoot/Restored, expecting success, and
+    // checks that the original and the restored table both have the keys 1..rowCount.
+    void ImportParquetAndCheckKeys(TTestBasicRuntime& runtime, TTestEnv& env, ui64& txId, ui16 port, ui32 rowCount) {
+        TestImport(runtime, ++txId, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_prefix: "Backup1"
+                destination_path: "/MyRoot/Restored"
+              }
+            }
+        )", port));
+        env.TestWaitNotification(runtime, txId);
+        TestGetImport(runtime, txId, "/MyRoot");
+
+        TStringBuilder expected;
+        expected << "[[[[";
+        for (ui32 key = 1; key <= rowCount; ++key) {
+            if (key > 1) {
+                expected << ";";
+            }
+            expected << "[[\"" << key << "\"]]";
+        }
+        expected << "];%false]]]";
+        NKqp::CompareYson(expected, ReadTable(runtime, TTestTxConfig::FakeHiveTablets, "Table", {"key"}, {"key"}));
+        NKqp::CompareYson(expected, ReadTable(runtime, TTestTxConfig::FakeHiveTablets + 2, "Restored", {"key"}, {"key"}));
+    }
+
+    std::shared_ptr<parquet::FileMetaData> ParquetMetadata(const TString& data) {
+        return parquet::ReadMetaData(std::make_shared<arrow::io::BufferReader>(
+            reinterpret_cast<const uint8_t*>(data.data()), static_cast<int64_t>(data.size())));
+    }
+
+    // The export cuts row groups by bytes, so a wide table of long values gives many row groups
+    // where there was one. With column statistics each would add the min and max of every
+    // column (up to 4 KB each) to the footer: 6 row groups of 32 columns are 1.5 MB of footer,
+    // over the eighth of the restore read buffer that restore allows a footer, where one row
+    // group was 258 KB. Statistics are off, so the footer stays small and the backup restores.
+    Y_UNIT_TEST(ExportImportParquetWideTableWithManyRowGroups) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableExportInParquet(true);
+        runtime.GetAppData().FeatureFlags.SetEnableImportInParquet(true);
+        // Restore allows a footer of an eighth of this, 1 MB; export cuts row groups at 1 MB too.
+        runtime.GetAppData().DataShardConfig.SetRestoreReadBufferSizeLimit(8_MB);
+        ui64 txId = 100;
+
+        const ui32 columnCount = 32;
+        const ui32 rowCount = 48; // rows of 128 KB: 8 per row group, 6 row groups
+        const TString value(4000, 'v');
+
+        TStringBuilder scheme;
+        scheme << "Name: \"Table\"\n";
+        scheme << "Columns { Name: \"key\" Type: \"Uint32\" }\n";
+        for (ui32 i = 0; i < columnCount; ++i) {
+            scheme << "Columns { Name: \"value" << i << "\" Type: \"Utf8\" }\n";
+        }
+        scheme << "KeyColumnNames: [\"key\"]\n";
+        TestCreateTable(runtime, ++txId, "/MyRoot", scheme);
+        env.TestWaitNotification(runtime, txId);
+
+        TVector<ui32> valueTags(columnCount);
+        std::iota(valueTags.begin(), valueTags.end(), 2);
+        const TVector<TCell> values(columnCount, TCell(value.data(), value.size()));
+        for (ui32 key = 1; key <= rowCount; ++key) {
+            UploadRow(runtime, "/MyRoot/Table", 0, {1}, valueTags, {TCell::Make(key)}, values);
+        }
+
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+        TS3Mock s3Mock({}, TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3Mock.Start());
+
+        ExportTableToParquet(runtime, env, txId, port);
+
+        const auto* data = s3Mock.GetData().FindPtr("/Backup1/data_00.parquet");
+        UNIT_ASSERT(data);
+        const auto metadata = ParquetMetadata(*data);
+        UNIT_ASSERT_VALUES_EQUAL(metadata->num_row_groups(), 6);
+        // With statistics the footer would be 1.5 MB.
+        UNIT_ASSERT_LT(metadata->size(), 128_KB);
+
+        ImportParquetAndCheckKeys(runtime, env, txId, port, rowCount);
+    }
+
+    // A raised upload batch makes larger S3 parts, not larger row groups: those are also cut
+    // at an eighth of the restore read buffer, so a restore with the same buffer reads the
+    // backup. Otherwise the 20 MB of rows below would be one row group, which restore rejects
+    // against a 16 MB buffer.
+    Y_UNIT_TEST(ExportImportParquetWithRaisedBackupBatch) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableExportInParquet(true);
+        runtime.GetAppData().FeatureFlags.SetEnableImportInParquet(true);
+        runtime.GetAppData().DataShardConfig.SetBackupBytesBatchSize(64_MB);
+        // The buffer must hold a read batch (8 MB) next to the footer; export cuts row groups at
+        // an eighth of it, 2 MB.
+        runtime.GetAppData().DataShardConfig.SetRestoreReadBufferSizeLimit(16_MB);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // Distinct values encode about as they are, so a row group is about its cell bytes.
+        const ui32 rowCount = 160; // 20 MB of rows
+        TString value(128_KB, 'x');
+        for (ui32 key = 1; key <= rowCount; ++key) {
+            const TString keyText = TStringBuilder() << key;
+            memcpy(value.begin(), keyText.data(), keyText.size());
+            UploadRow(runtime, "/MyRoot/Table", 0, {1}, {2}, {TCell::Make(key)}, {TCell(value.data(), value.size())});
+        }
+
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+        TS3Mock s3Mock({}, TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3Mock.Start());
+
+        ExportTableToParquet(runtime, env, txId, port);
+
+        const auto* data = s3Mock.GetData().FindPtr("/Backup1/data_00.parquet");
+        UNIT_ASSERT(data);
+        const auto metadata = ParquetMetadata(*data);
+        // Row groups of 2 MB are 15 rows: 11 of them.
+        UNIT_ASSERT_GE(metadata->num_row_groups(), 10);
+        for (int i = 0; i < metadata->num_row_groups(); ++i) {
+            UNIT_ASSERT_LE_C(static_cast<ui64>(metadata->RowGroup(i)->total_byte_size()), 2_MB + 64_KB, "row group " << i);
+        }
+
+        ImportParquetAndCheckKeys(runtime, env, txId, port, rowCount);
     }
 
     Y_UNIT_TEST_FLAG(ZeroLengthEncryptedFileTreatedAsCorrupted, EnableDataShardDirectPartImport) {
@@ -4222,13 +4416,26 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         env.TestWaitNotification(runtime, txId);
     }
 
-    void CheckImportedReplica(TTestBasicRuntime& runtime, const TString& path) {
+    void CheckImportedReplica(TTestBasicRuntime& runtime, const TString& path,
+            const TMaybe<TString>& expectedSourceDatabase = Nothing(),
+            const TMaybe<TVector<TString>>& expectedFeeds = Nothing()) {
         const auto desc = DescribePrivatePath(runtime, path, true, true);
         UNIT_ASSERT_VALUES_EQUAL(desc.GetStatus(), NKikimrScheme::StatusSuccess);
         const auto& config = desc.GetPathDescription().GetTable().GetReplicationConfig();
         UNIT_ASSERT_VALUES_EQUAL(config.GetMode(), TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
         UNIT_ASSERT_VALUES_EQUAL(config.GetConsistencyLevel(), TTableReplicationConfig::CONSISTENCY_LEVEL_GLOBAL);
         UNIT_ASSERT_VALUES_EQUAL(config.GetImportState(), TTableReplicationConfig::IMPORTED);
+        if (expectedSourceDatabase) {
+            UNIT_ASSERT_VALUES_EQUAL(config.GetSnapshotSourceDatabase(), *expectedSourceDatabase);
+        }
+        if (expectedFeeds) {
+            UNIT_ASSERT_C(config.GetSnapshotFeedsKnown(),
+                "the metadata listed the feeds, so the table must record that they are known");
+            UNIT_ASSERT_VALUES_EQUAL(config.SnapshotReplicationFeedsSize(), expectedFeeds->size());
+            for (size_t i = 0; i < expectedFeeds->size(); ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(config.GetSnapshotReplicationFeeds(i).GetName(), expectedFeeds->at(i));
+            }
+        }
     }
 
     enum class EFinalizeReboot {
@@ -4245,7 +4452,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         CreateReplicaPlaceholder(runtime, env, 10);
         const auto placeholder = DescribePath(runtime, "/MyRoot/Table").GetPathId();
         const auto data = GenerateTestData("", 3);
-        const TTestDataWithScheme backup(R"(
+        TTestDataWithScheme backup(R"(
             columns { name: "key" type { optional_type { item { type_id: UINT32 } } } }
             columns { name: "value" type { optional_type { item { type_id: UTF8 } } } }
             primary_key: "key"
@@ -4253,6 +4460,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
                 value_since_unix_epoch { column_name: "key" column_unit: UNIT_SECONDS expire_after_seconds: 1 }
             }
         )", {data});
+        backup.Metadata = R"({"version": 0, "source_database": "/MyRoot", "async_replication_feeds": [{"name": "repl_feed", "created_at": [10, 20]}]})";
         TPortManager ports;
         const auto port = ports.GetPort();
         TS3Mock s3(ConvertTestData(backup), TS3Mock::TSettings(port));
@@ -4319,7 +4527,8 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         }
         env.TestWaitNotification(runtime, 20);
         TestGetImport(runtime, 20, "/MyRoot");
-        CheckImportedReplica(runtime, "/MyRoot/Table");
+        CheckImportedReplica(runtime, "/MyRoot/Table", TString("/MyRoot"),
+            TVector<TString>{"repl_feed"});
         const auto desc = DescribePrivatePath(runtime, "/MyRoot/Table", true, true);
         UNIT_ASSERT_UNEQUAL(desc.GetPathId(), placeholder);
         UNIT_ASSERT(desc.GetPathDescription().GetTable().GetTTLSettings().HasEnabled());
@@ -4329,7 +4538,8 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
         runtime.AdvanceCurrentTime(TDuration::Hours(1));
         env.SimulateSleep(runtime, TDuration::Seconds(10));
-        CheckImportedReplica(runtime, "/MyRoot/Table");
+        CheckImportedReplica(runtime, "/MyRoot/Table", TString("/MyRoot"),
+            TVector<TString>{"repl_feed"});
         NKqp::CompareYson(data.YsonStr, ReadTable(runtime, shardId, "Table", {"key"}, {"key", "value"}));
     }
 
@@ -7374,6 +7584,48 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         TestGetImport(runtime, txId, "/MyRoot");
     }
 
+    Y_UNIT_TEST_FLAG(ViewImportWithOptionalSqlBackup, EnableSqlBackup) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
+        UNIT_ASSERT(runtime.GetAppData().SqlBackupProvider);
+        if (!EnableSqlBackup) {
+            runtime.GetAppData().SqlBackupProvider = nullptr;
+        }
+
+        THashMap<TString, TTestDataWithScheme> bucketContent;
+        bucketContent.emplace("/view", GenerateTestData({
+            EPathTypeView,
+            R"(
+                -- backup root: "/MyRoot"
+                CREATE VIEW IF NOT EXISTS `view` WITH security_invoker = TRUE AS SELECT 1;
+            )"
+        }));
+
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+        TS3Mock s3Mock(ConvertTestData(bucketContent), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3Mock.Start());
+
+        const ui64 importId = 100;
+        TestImport(runtime, importId, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_prefix: "view" destination_path: "/MyRoot/view" }
+            }
+        )", port));
+        env.TestWaitNotification(runtime, importId);
+
+        const auto result = TestGetImport(runtime, importId, "/MyRoot",
+            EnableSqlBackup ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::CANCELLED);
+        if (EnableSqlBackup) {
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/view"), {NLs::Finished, NLs::IsView});
+        } else {
+            UNIT_ASSERT_STRING_CONTAINS(result.GetResponse().GetEntry().DebugString(),
+                "SQL object import/export is not supported");
+        }
+    }
+
     Y_UNIT_TEST_FLAG(ShouldImportInvalidView, EnableDataShardDirectPartImport) {
         TTestBasicRuntime runtime;
         auto options = TTestEnvOptions()
@@ -7831,6 +8083,27 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         TestImportChangefeeds({{"Table", pkType, countChangefeed, addedScheme, maxPartitions}}, enableDataShardDirectPartImport);
     }
 
+    Y_UNIT_TEST(ImportLegacyContinuousBackupChangefeed) {
+        const auto addLegacyArchive = [](auto& bucket, const TString& pkType, const TString& table) {
+            AddedScheme(bucket, pkType, table);
+            // Keep a user feed whose name has the same suffix as the backup stream.
+            for (const auto& [name, format] : {std::pair{"20261201173517Z_continuousBackupImpl", ""},
+                                               std::pair{"app_continuousBackupImpl", "format: FORMAT_JSON"}}) {
+                NAttr::TAttributes attrs;
+                attrs.emplace(NAttr::EKeys::TOPIC_DESCRIPTION, "retention_period { seconds: 86400 }");
+                const auto description = Sprintf(R"(name: "%s" mode: MODE_UPDATES state: STATE_ENABLED %s)", name, format);
+                bucket.emplace("/" + table + "/" + name, GenerateTestData({EPathTypeCdcStream, description, std::move(attrs)}));
+            }
+            return [table](TTestBasicRuntime& runtime) {
+                const auto result = DescribePath(runtime, "/MyRoot/" + table);
+                const auto& streams = result.GetPathDescription().GetTable().GetCdcStreams();
+                UNIT_ASSERT_VALUES_EQUAL(streams.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(streams.Get(0).GetName(), "app_continuousBackupImpl");
+            };
+        };
+        TestImportChangefeeds(false, 0, addLegacyArchive, "UINT32");
+    }
+
     Y_UNIT_TEST_FLAG(ReplicaImportChangefeeds, EnableDataShardDirectPartImport) {
         TestImportChangefeeds({{"Table", "UTF8", 1, AddedScheme, 3}},
             EnableDataShardDirectPartImport, "", Ydb::StatusIds::SUCCESS, true);
@@ -7951,6 +8224,12 @@ Y_UNIT_TEST_SUITE(TImportTests) {
 
         TestCreateCdcStreams(env, runtime, txId, "/MyRoot", 3, isShouldSuccess);
 
+        TestCreateContinuousBackup(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Original"
+            ContinuousBackupDescription { StreamName: "20261201173517Z_continuousBackupImpl" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
         TestExport(runtime, ++txId, "/MyRoot", Sprintf(R"(
             ExportToS3Settings {
               endpoint: "localhost:%d"
@@ -7963,6 +8242,11 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         )", port));
         env.TestWaitNotification(runtime, txId);
         TestGetExport(runtime, txId, "/MyRoot");
+
+        const auto& archive = s3Mock.GetData();
+        UNIT_ASSERT(!archive.at("/metadata.json").Contains("20261201173517Z_continuousBackupImpl"));
+        UNIT_ASSERT(!archive.contains("/20261201173517Z_continuousBackupImpl/changefeed_description.pb"));
+        UNIT_ASSERT(archive.contains("/Stream_1/changefeed_description.pb"));
 
         TestImport(runtime, ++txId, "/MyRoot", Sprintf(R"(
             ImportFromS3Settings {
@@ -8010,6 +8294,10 @@ Y_UNIT_TEST_SUITE(TImportTests) {
 
     TAttrs OmitBackupAttrs() {
         return {{"__omit_backup", "true"}};
+    }
+
+    TAttrs KeyRangeReplicationFeedAttrs() {
+        return {{"__async_replication", R"({"id":"1","path":"/MyRoot/Replication","supports_key_range_autopartitioning":true})"}};
     }
 
     TString ChangefeedAttrsProto(const TAttrs& attrs) {
@@ -8169,7 +8457,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         ImportSkipsChangefeed(ReplicationFeedWithOmitBackupAttrs(), EnableDataShardDirectPartImport, true);
     }
 
-    void ExportSkipsChangefeed(const TAttrs& attrs, bool enableDataShardDirectPartImport, bool removeOmitBackup = false) {
+    void ExportSkipsChangefeed(const TAttrs& attrs, bool enableDataShardDirectPartImport, bool removeOmitBackup = false, bool keyRangePartitioning = false) {
         TPortManager portManager;
         const ui16 port = portManager.GetPort();
 
@@ -8181,6 +8469,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(enableDataShardDirectPartImport);
         runtime.GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
         runtime.GetAppData().FeatureFlags.SetEnableChangefeedsImport(true);
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(keyRangePartitioning);
         TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::EXPORT, NActors::NLog::PRI_TRACE);
         TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
         ui64 txId = 100;
@@ -8205,10 +8494,18 @@ Y_UNIT_TEST_SUITE(TImportTests) {
               Mode: ECdcStreamModeUpdate
               Format: ECdcStreamFormatJson
               %s
+              %s
             }
             RetentionPeriodSeconds: 1
-        )", AsyncReplicationChangefeedName.data(), CdcStreamAttrsProto(attrs).c_str()));
+        )", AsyncReplicationChangefeedName.data(), CdcStreamAttrsProto(attrs).c_str(),
+            keyRangePartitioning ? "VirtualTimestamps: true ResolvedTimestampsIntervalMs: 1000" : ""));
         env.TestWaitNotification(runtime, txId);
+
+        if (keyRangePartitioning) {
+            TestDescribeResult(DescribePrivatePath(runtime, TStringBuilder() << "/MyRoot/Original/" << AsyncReplicationChangefeedName), {
+                NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
+            });
+        }
 
         AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(AlterPQGroupRequest(++txId,
             TStringBuilder() << "/MyRoot/Original/" << AsyncReplicationChangefeedName, R"(
@@ -8252,12 +8549,31 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         bool applicationChangefeedExported = false;
         for (const auto& [key, content] : s3Mock.GetData()) {
             UNIT_ASSERT_C(!key.Contains(AsyncReplicationChangefeedName), key);
-            UNIT_ASSERT_C(!content.Contains(AsyncReplicationChangefeedName), key);
+            // metadata.json is checked below: a replication feed's name is recorded there on
+            // purpose, and the substring also occurs in the field name itself.
+            if (!key.EndsWith("metadata.json")) {
+                UNIT_ASSERT_C(!content.Contains(AsyncReplicationChangefeedName), key);
+            }
             if (key.EndsWith("/Stream_1/changefeed_description.pb")) {
                 applicationChangefeedExported = true;
             }
         }
         UNIT_ASSERT(applicationChangefeedExported);
+
+        // The definition is never exported, but a feed installed by async replication has its
+        // name recorded as snapshot provenance, while a user-omitted one has not.
+        const bool isReplicationFeed = AnyOf(attrs, [](const auto& attr) {
+            return attr.first == "__async_replication";
+        });
+        const auto metadata = NBackup::TMetadata::Deserialize(s3Mock.GetData().at("/metadata.json"));
+        const auto& feeds = metadata.GetAsyncReplicationFeeds();
+        UNIT_ASSERT(feeds);
+        if (isReplicationFeed) {
+            UNIT_ASSERT_VALUES_EQUAL(feeds->size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL((*feeds)[0].Name, TString(AsyncReplicationChangefeedName));
+        } else {
+            UNIT_ASSERT(feeds->empty());
+        }
 
         TestImport(runtime, ++txId, "/MyRoot", Sprintf(R"(
             ImportFromS3Settings {
@@ -8294,6 +8610,10 @@ Y_UNIT_TEST_SUITE(TImportTests) {
 
     Y_UNIT_TEST_FLAG(ExportSkipsLegacyAsyncReplicationChangefeed, EnableDataShardDirectPartImport) {
         ExportSkipsChangefeed(LegacyReplicationFeedAttrs(), EnableDataShardDirectPartImport);
+    }
+
+    Y_UNIT_TEST(ExportSkipsKeyRangeReplicationChangefeed) {
+        ExportSkipsChangefeed(KeyRangeReplicationFeedAttrs(), false, false, true);
     }
 
     // An explicitly requested object marked with __omit_backup is refused with
@@ -9014,7 +9334,8 @@ Y_UNIT_TEST_SUITE(TImportTests) {
     void MaterializedIndex(
             Ydb::Import::ImportFromS3Settings::IndexPopulationMode mode,
             bool enableDataShardDirectPartImport,
-            const TString& metadata = R"({"version": 1})", bool replica = false, bool asyncIndex = false)
+            const TString& metadata = R"({"version": 1})", bool replica = false, bool asyncIndex = false,
+            const TMaybe<TVector<TString>>& baseFeeds = Nothing(), const TMaybe<TVector<TString>>& indexFeeds = Nothing())
     {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
@@ -9091,9 +9412,9 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         });
         UNIT_ASSERT_VALUES_EQUAL(finalAlterRequests, replica ? 1 : 0);
         if (replica) {
-            CheckImportedReplica(runtime, "/MyRoot/Table");
+            CheckImportedReplica(runtime, "/MyRoot/Table", Nothing(), baseFeeds);
             if (!asyncIndex) {
-                CheckImportedReplica(runtime, "/MyRoot/Table/by_value/indexImplTable");
+                CheckImportedReplica(runtime, "/MyRoot/Table/by_value/indexImplTable", Nothing(), indexFeeds);
             }
         }
         const auto table = DescribePrivatePath(runtime, "/MyRoot/Table", true, true);
@@ -9109,6 +9430,15 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         MaterializedIndex(Materialized ? Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT
                                       : Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_BUILD,
             EnableDataShardDirectPartImport, R"({"version": 1})", true);
+    }
+
+    // Implementation tables inherit the base table's stamp, so it carries the index feeds as well.
+    Y_UNIT_TEST_FLAG(ReplicaImportIndexFeeds, EnableDataShardDirectPartImport) {
+        MaterializedIndex(Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT, EnableDataShardDirectPartImport,
+            R"({"version": 1, "async_replication_feeds": [{"name": "base_feed", "created_at": [1, 2]}],)"
+            R"( "indexes": [{"export_prefix": "by_value/indexImplTable", "impl_table_prefix": "by_value/indexImplTable",)"
+            R"( "async_replication_feeds": [{"name": "index_feed", "created_at": [3, 4]}]}]})",
+            true, false, TVector<TString>{"base_feed", "index_feed"}, TVector<TString>{"base_feed", "index_feed"});
     }
 
     Y_UNIT_TEST_QUAD(AsyncIndexAlwaysBuilt, Replica, EnableDataShardDirectPartImport) {
@@ -9439,6 +9769,166 @@ Y_UNIT_TEST_SUITE(TImportTests) {
 
     Y_UNIT_TEST_QUAD(ShouldSucceedOnGlobalFulltextCompactRelevanceIndexedTable, Materialized, EnableDataShardDirectPartImport) {
         ShouldSucceedOnFulltextTableImpl(Materialized, EnableDataShardDirectPartImport, true, true);
+    }
+
+    // The index data of a compact fulltext index is imported in batches, so its posting table must not
+    // run final compactions until the whole index is restored: a final compaction of a partially
+    // imported token may re-slice its gen==max segments in an order that the segments arriving later
+    // then intersect. KeepEraseMarkers is set at create and reset when the import is finalized.
+    void CompactFulltextImportKeepsEraseMarkers(bool replica, bool originalKeepEraseMarkers = false) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
+        if (originalKeepEraseMarkers) {
+            // The destination requires erase markers to be kept by itself, so the import must not
+            // reset the flag when it is finalized.
+            auto policy = NLocalDb::CreateDefaultUserTablePolicy();
+            policy->KeepEraseMarkers = true;
+            runtime.GetAppData().DomainsInfo->AddCompactionPolicy(TDomainsInfo::UserTableDefaultPoicyName(), policy);
+        }
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        if (replica) {
+            CreateReplicaPlaceholder(runtime, env, 10, "Table");
+        }
+
+        const auto tableScheme = TStringBuilder() << R"(
+            columns {
+              name: "key"
+              type { optional_type { item { type_id: UINT64 } } }
+            }
+            columns {
+              name: "value"
+              type { optional_type { item { type_id: UTF8 } } }
+            }
+            primary_key: "key"
+            indexes {
+              name: "index"
+              index_columns: "value"
+              global_fulltext_plain_index {
+                fulltext_settings {
+                  columns: {
+                    column: "value"
+                    analyzers: {
+                      tokenizer: STANDARD
+                      use_filter_lowercase: true
+                    }
+                  }
+                }
+              }
+            }
+        )";
+
+        // The key is an integer, so it can't be produced by the generic generator
+        auto data = GenerateTestData(tableScheme, {{"a", 1}});
+        data.Data[0] = TTestData("1,\"value1\"\n", data.Data[0].YsonStr);
+        // The scheme of the posting table of a compact fulltext index, exactly as
+        // CalcFulltextCompactImplTableDesc creates it, so that the import materializes the index
+        // rather than falling back to building it from the table data.
+        auto implData = GenerateTestData(R"(
+            columns {
+              name: "__ydb_token"
+              type { type_id: UTF8 }
+            }
+            columns {
+              name: "__ydb_generation"
+              type { type_id: UINT64 }
+              from_sequence { name: "__ydb_gen_sequence" }
+            }
+            columns {
+              name: "__ydb_max_id"
+              type { type_id: UINT64 }
+            }
+            columns {
+              name: "__ydb_added"
+              type { type_id: BOOL }
+            }
+            columns {
+              name: "__ydb_segment"
+              type { type_id: STRING }
+            }
+            primary_key: "__ydb_token"
+            primary_key: "__ydb_generation"
+            primary_key: "__ydb_max_id"
+        )", {{"b", 1}});
+        implData.Data[0] = TTestData("\"hello\",18446744073709551615,2,true,\"x\"\n", implData.Data[0].YsonStr);
+
+        bool createdWithFlag = false;
+        bool createdWithGenerations = false;
+        bool resetInFinalize = false;
+        auto observer = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateIndexedTable) {
+                    for (const auto& index : tx.GetCreateIndexedTable().GetIndexDescription()) {
+                        for (const auto& implTable : index.GetIndexImplTableDescriptions()) {
+                            const auto& policy = implTable.GetPartitionConfig().GetCompactionPolicy();
+                            if (policy.GetKeepEraseMarkers()) {
+                                createdWithFlag = true;
+                                // A partial policy (e.g. only KeepEraseMarkers, with zero generations)
+                                // would make every memtable flush rewrite the whole posting shard
+                                createdWithGenerations = createdWithGenerations || policy.GenerationSize() > 0;
+                            }
+                        }
+                    }
+                } else if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable) {
+                    const auto& alter = tx.GetAlterTable();
+                    const auto& policy = alter.GetPartitionConfig().GetCompactionPolicy();
+                    if (policy.HasKeepEraseMarkers() && !policy.GetKeepEraseMarkers()) {
+                        resetInFinalize = true;
+                        if (replica) {
+                            UNIT_ASSERT_VALUES_EQUAL(alter.GetReplicationConfig().GetImportState(),
+                                TTableReplicationConfig::IMPORTED);
+                        }
+                    }
+                }
+            }
+        });
+
+        Run(runtime, env, ConvertTestData({{"/a", data}, {"/a/index/indexImplTable", implData}}), R"(
+            ImportFromS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              index_population_mode: INDEX_POPULATION_MODE_IMPORT
+              items {
+                source_prefix: "a"
+                destination_path: "/MyRoot/Table"
+              }
+            }
+        )");
+
+        UNIT_ASSERT_C(createdWithFlag, "KeepEraseMarkers must be set on the compact fulltext impl table");
+        UNIT_ASSERT_C(createdWithGenerations, "the impl table compaction policy must stay complete");
+        UNIT_ASSERT_VALUES_EQUAL_C(resetInFinalize, !originalKeepEraseMarkers,
+            "KeepEraseMarkers must be reset on finalize only when the import changed it");
+
+        if (replica) {
+            CheckImportedReplica(runtime, "/MyRoot/Table");
+        }
+
+        const TVector<TString> indexKeys{"value"};
+        for (const auto& implTable : NTableIndex::GetImplTables(NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact, indexKeys)) {
+            const auto path = TString::Join("/MyRoot/Table/index/", implTable);
+            const auto desc = DescribePrivatePath(runtime, path, true, true);
+            UNIT_ASSERT_VALUES_EQUAL(desc.GetStatus(), NKikimrScheme::StatusSuccess);
+            const auto& policy = desc.GetPathDescription().GetTable().GetPartitionConfig().GetCompactionPolicy();
+            UNIT_ASSERT_VALUES_EQUAL_C(policy.GetKeepEraseMarkers(), originalKeepEraseMarkers, path);
+            UNIT_ASSERT_C(policy.GenerationSize() > 0, path);
+            if (replica) {
+                CheckImportedReplica(runtime, path);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(CompactFulltextKeepsEraseMarkersOnImport) {
+        CompactFulltextImportKeepsEraseMarkers(false);
+    }
+
+    Y_UNIT_TEST(CompactFulltextKeepsOriginalKeepEraseMarkersOnImport) {
+        CompactFulltextImportKeepsEraseMarkers(false, true);
+    }
+
+    Y_UNIT_TEST(CompactFulltextKeepsEraseMarkersOnReplicaImport) {
+        CompactFulltextImportKeepsEraseMarkers(true);
     }
 
     void ShouldSucceedOnJsonTableImpl(bool Materialized, bool EnableDataShardDirectPartImport, bool Compact) {
@@ -10456,7 +10946,6 @@ Y_UNIT_TEST_SUITE(TImportTests) {
     Y_UNIT_TEST_FLAG(ShouldRestoreSystemViewPermissions, InterruptInheritance) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
-        runtime.GetAppData().FeatureFlags.SetEnableSysViewPermissionsExport(true);
 
         ui64 txId = 100;
 
@@ -10528,10 +11017,71 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         UNIT_ASSERT_VALUES_EQUAL(acl.GetInterruptInheritance(), InterruptInheritance);
     }
 
+    Y_UNIT_TEST(SystemViewImportIcb) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        auto& controls = runtime.GetAppData().Icb->BackupControls.S3Controls;
+        UNIT_ASSERT_VALUES_EQUAL(controls.EnableSysViewPermissionsImport.AtomicLoad()->Get(), 1);
+        TControlBoard::SetValue(0, controls.EnableSysViewPermissionsExport);
+
+        const auto data = GenerateTestData(
+            {
+                EPathTypeSysView,
+                R"(
+                    sys_view_id: 1
+                    sys_view_name: "partition_stats"
+                )"
+            },
+            {},
+            R"(
+                actions {
+                    grant {
+                        subject: "user@builtin"
+                        permission_names: "ydb.generic.read"
+                    }
+                }
+            )"
+        );
+
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+        TS3Mock s3Mock(ConvertTestData(data), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3Mock.Start());
+
+        const auto request = Sprintf(R"(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items {
+                    source_prefix: ""
+                    destination_path: "/MyRoot/.sys/partition_stats"
+                }
+            }
+        )", port);
+
+        TControlBoard::SetValue(0, controls.EnableSysViewPermissionsImport);
+        TestImport(runtime, ++txId, "/MyRoot", request);
+        env.TestWaitNotification(runtime, txId);
+        const auto result = TestGetImport(runtime, txId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(
+            NYql::IssuesFromMessageAsString(result.GetResponse().GetEntry().GetIssues()),
+            "unsupported scheme object type");
+
+        TControlBoard::SetValue(1, controls.EnableSysViewPermissionsImport);
+        TestImport(runtime, ++txId, "/MyRoot", request);
+        env.TestWaitNotification(runtime, txId);
+        TestGetImport(runtime, txId, "/MyRoot");
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/.sys/partition_stats"), {
+            NLs::IsSysView,
+            NLs::HasRight("+R:user@builtin"),
+        });
+    }
+
     Y_UNIT_TEST(ShouldFailOnSystemViewWrongPath) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
-        runtime.GetAppData().FeatureFlags.SetEnableSysViewPermissionsExport(true);
 
         ui64 txId = 100;
 
@@ -12208,7 +12758,6 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
                 TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::DATASHARD_RESTORE, NActors::NLog::PRI_TRACE);
                 TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
                 runtime.GetAppData().FeatureFlags.SetEnableChangefeedsImport(true);
-                runtime.GetAppData().FeatureFlags.SetEnableSysViewPermissionsExport(true);
                 runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(enableDataShardDirectPartImport);
                 if (createdByQuery) {
                     runtime.GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
@@ -12531,7 +13080,6 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
                 TInactiveZone inactive(activeZone);
                 env.SetupRuntime(runtime);
                 TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
-                runtime.GetAppData().FeatureFlags.SetEnableSysViewPermissionsExport(true);
             }
 
             AsyncImport(runtime, ++t.TxId, "/MyRoot", env.Request);
@@ -12575,7 +13123,6 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
                 env.SetupRuntime(runtime);
                 TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::DATASHARD_RESTORE, NActors::NLog::PRI_TRACE);
                 TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
-                runtime.GetAppData().FeatureFlags.SetEnableSysViewPermissionsExport(true);
                 runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(enableDataShardDirectPartImport);
                 if (createsViews) {
                     runtime.GetAppData().FeatureFlags.SetEnableViews(true);
@@ -12903,7 +13450,6 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
                 TInactiveZone inactive(activeZone);
                 env.SetupRuntime(runtime);
                 TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
-                runtime.GetAppData().FeatureFlags.SetEnableSysViewPermissionsExport(true);
             }
 
             const ui64 importId = ++t.TxId;
@@ -13003,6 +13549,108 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
                     Ydb::StatusIds::SUCCESS,
                     Ydb::StatusIds::NOT_FOUND
                 });
+            }
+        });
+    }
+
+    // Same import with reboots in between, but for a compact fulltext index: the temporary
+    // KeepEraseMarkers policy must survive an interrupted finalization and be reset after all
+    Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(ShouldSucceedOnMaterializedFulltextCompactIndex, 2, 1, false) {
+        auto a = GenerateTestData(R"(
+            columns {
+              name: "key"
+              type { optional_type { item { type_id: UINT64 } } }
+            }
+            columns {
+              name: "value"
+              type { optional_type { item { type_id: UTF8 } } }
+            }
+            primary_key: "key"
+            indexes {
+              name: "index"
+              index_columns: "value"
+              global_fulltext_plain_index {
+                fulltext_settings {
+                  columns: {
+                    column: "value"
+                    analyzers: {
+                      tokenizer: STANDARD
+                      use_filter_lowercase: true
+                    }
+                  }
+                }
+              }
+            }
+        )", {{"a", 1}});
+        // The key is an integer, so it can't be produced by the generic generator
+        a.Data[0] = TTestData("1,\"value1\"\n", a.Data[0].YsonStr);
+
+        // The posting table of a compact fulltext index, exactly as
+        // CalcFulltextCompactImplTableDesc creates it, so that the index is materialized.
+        auto b = GenerateTestData(R"(
+            columns {
+              name: "__ydb_token"
+              type { type_id: UTF8 }
+            }
+            columns {
+              name: "__ydb_generation"
+              type { type_id: UINT64 }
+              from_sequence { name: "__ydb_gen_sequence" }
+            }
+            columns {
+              name: "__ydb_max_id"
+              type { type_id: UINT64 }
+            }
+            columns {
+              name: "__ydb_added"
+              type { type_id: BOOL }
+            }
+            columns {
+              name: "__ydb_segment"
+              type { type_id: STRING }
+            }
+            primary_key: "__ydb_token"
+            primary_key: "__ydb_generation"
+            primary_key: "__ydb_max_id"
+        )", {{"b", 1}});
+        b.Data[0] = TTestData("\"hello\",18446744073709551615,1,true,\"x\"\n", b.Data[0].YsonStr);
+
+        TImportEnv<false> env(
+            ConvertTestData({{"/a", a}, {"/a/index/indexImplTable", b}}),
+            {{"a", "/MyRoot/Table"}},
+            "index_population_mode: INDEX_POPULATION_MODE_IMPORT");
+
+        t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {
+            {
+                TInactiveZone inactive(activeZone);
+
+                env.SetupRuntime(runtime);
+                TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::DATASHARD_RESTORE, NActors::NLog::PRI_TRACE);
+                TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
+                runtime.GetAppData().FeatureFlags.SetEnableIndexMaterialization(true);
+                runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
+            }
+
+            const ui64 importId = ++t.TxId;
+            AsyncImport(runtime, importId, "/MyRoot", env.Request);
+            t.TestEnv->TestWaitNotification(runtime, importId);
+
+            {
+                TInactiveZone inactive(activeZone);
+                const auto importResponse = TestGetImport(runtime, importId, "/MyRoot", {
+                    Ydb::StatusIds::SUCCESS,
+                    Ydb::StatusIds::NOT_FOUND
+                });
+                if (importResponse.GetResponse().GetEntry().GetStatus() != Ydb::StatusIds::SUCCESS) {
+                    // The reboot harness may drop AsyncImport before the request is persisted
+                    return;
+                }
+
+                const auto desc = DescribePrivatePath(runtime, "/MyRoot/Table/index/indexImplTable", true, true);
+                UNIT_ASSERT_VALUES_EQUAL(desc.GetStatus(), NKikimrScheme::StatusSuccess);
+                const auto& policy = desc.GetPathDescription().GetTable().GetPartitionConfig().GetCompactionPolicy();
+                UNIT_ASSERT_C(!policy.GetKeepEraseMarkers(), "KeepEraseMarkers must be reset after the import");
+                UNIT_ASSERT_C(policy.GenerationSize() > 0, "the impl table compaction policy must stay complete");
             }
         });
     }

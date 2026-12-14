@@ -52,9 +52,8 @@ void TTxInit::SetDefaults() {
     Self->LastSchemaSeqNo = {};
     Self->LastSchemaSeqNoByPath.clear();
     Self->ProcessingParams.reset();
-    Self->LastPlannedStep = 0;
-    Self->LastPlannedTxId = 0;
-    Self->LastCompletedTx = NOlap::TSnapshot::Zero();
+    Self->SnapshotOrdering.SetLastPlannedSnapshot(NOlap::TSnapshot::Zero());
+    Self->SnapshotOrdering.SetLastCompletedTx(NOlap::TSnapshot::Zero());
     Self->OwnerPath.clear();
 }
 
@@ -64,6 +63,7 @@ std::shared_ptr<ITxReader> TTxInit::BuildReader() {
     result->AddChildren(std::make_shared<NLoading::TSpecialValuesInitializer>("special_values", Self));
     result->AddChildren(std::make_shared<NLoading::TOperationsManagerInitializer>("operations_manager", Self));
     result->AddChildren(std::make_shared<NLoading::TTablesManagerInitializer>("tables_manager", Self));
+    result->AddChildren(std::make_shared<NLoading::TEssentialStatsInitializer>("essential_stats", Self));
     result->AddChildren(std::make_shared<NLoading::TTxControllerInitializer>("tx_controller", Self));
     result->AddChildren(std::make_shared<NLoading::TStoragesManagerInitializer>("storages_manager", Self));
     result->AddChildren(std::make_shared<NLoading::TDBLocksInitializer>("db_locks", Self));
@@ -91,8 +91,12 @@ bool TTxInit::Execute(TTransactionContext& txc, const TActorContext& ctx) {
             return false;
         }
         StartReader = nullptr;
-        Self->UpdateIndexCounters();
-        Self->UpdateResourceMetrics(ctx, {});
+        if (!Self->DeferredPortionLoader.IsEnabled()) {
+            NOlap::TDbWrapper db(txc.DB, nullptr);
+            Self->DataStats->RecalculateEssentials(db);
+            Self->PublishShardCounters();
+        }
+        Self->PublishTabletResourceUsage(ctx);
     } catch (const TNotReadyTabletException&) {
         YDB_LOG_ERROR_COMP(NActors::NStructuredLog::TLogStack::GetComponent(), "",
             {"event", "tablet not ready"});

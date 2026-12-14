@@ -25,7 +25,7 @@ namespace NKikimr::NBlobDepot {
     struct TToken {};
 
     class TBlobDepot
-        : public TActor<TBlobDepot>
+        : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TBlobDepot>>
         , public TTabletExecutedFlat
     {
         struct TEvPrivate {
@@ -286,6 +286,10 @@ namespace NKikimr::NBlobDepot {
         void ProcessRegisterAgentQ();
 
         bool ReadyForAgentQueries() const;
+        bool CheckBridgeGeneration(ui32 generation) const {
+            return !Config.HasBridgeGroupGeneration() || generation == Config.GetBridgeGroupGeneration();
+        }
+        void Handle(TEvBlobDepot::TEvBridgeScan::TPtr ev);
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 

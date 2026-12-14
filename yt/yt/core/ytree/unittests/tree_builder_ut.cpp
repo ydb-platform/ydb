@@ -28,8 +28,9 @@ public:
 std::string NodeToYsonString(const INodePtr& node)
 {
     TStringStream stringStream;
-    TYsonWriter writer(&stringStream, EYsonFormat::Text);
+    TBufferedYsonWriter writer(&stringStream, EYsonFormat::Text);
     VisitTree(node, &writer, true);
+    writer.Flush();
     return stringStream.Str();
 }
 

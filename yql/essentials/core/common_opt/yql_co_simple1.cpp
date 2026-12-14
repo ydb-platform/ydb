@@ -5635,8 +5635,12 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
         return node;
     };
 
-    map["Chopper"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext&) {
+    map["Chopper"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext& optCtx) {
+        const auto& groupSwitch = node->Child(2)->Tail();
+        const bool singleGroup = groupSwitch.IsCallable("Bool") && !FromString<bool>(groupSwitch.Head().Content());
+        // The key extractor has no lambda-argument dependencies, so every input item has the same key.
         if (const auto extractor = node->Child(1); !extractor->Tail().GetDependencyScope()->first) {
+            // Substitute the constant key if the handler or group-switch predicate uses its key argument.
             if (IsDepended(node->Tail().Tail(), node->Tail().Head().Head()) || IsDepended(node->Child(2)->Tail(), node->Child(2)->Head().Head())) {
                 YQL_CLOG(DEBUG, Core) << node->Content() << " by constant key.";
                 // clang-format off
@@ -5663,8 +5667,8 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
                     .Seal().Build();
                 // clang-format on
             }
-
-            if (node->Child(2)->Tail().IsCallable("Bool") && !FromString<bool>(node->Child(2)->Tail().Head().Content())) {
+            // Inlining the handler also invokes it on empty input.
+            if (!optCtx.Types->FixedPartitionsByKeysBehavior && singleGroup) {
                 YQL_CLOG(DEBUG, Core) << "Drop " << node->Content() << " by constant key.";
                 // clang-format off
                 return ctx.Builder(node->Pos())
@@ -5676,7 +5680,40 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
             }
         }
 
+        // The handler does not use its group stream argument, so only the key of each group is needed.
         if (!IsDepended(node->Tail().Tail(), node->Tail().Head().Tail())) {
+            if (optCtx.Types->FixedPartitionsByKeysBehavior && singleGroup) {
+                if (IsDepended(node->Tail().Tail(), node->Tail().Head().Head()) || !IsStrict(node->Child(1)->TailPtr())) {
+                    return node;
+                }
+                // One input row suffices to invoke the independent handler for the only group.
+                // clang-format off
+                auto result = ctx.Builder(node->Pos())
+                    .Callable("OrderedFlatMap")
+                        .Callable(0, "Take")
+                            .Add(0, node->HeadPtr())
+                            .Callable(1, "Uint64")
+                                .Atom(0, "1")
+                            .Seal()
+                        .Seal()
+                        .Lambda(1)
+                            .Param("item")
+                            .Set(node->Tail().TailPtr())
+                        .Seal()
+                    .Seal().Build();
+                // clang-format on
+                if (node->GetConstraintSet()) {
+                    // Take(1) invokes the independent handler at most once, preserving its constraints too.
+                    // clang-format off
+                    result = ctx.Builder(node->Pos())
+                        .Callable("AssumeConstraints")
+                            .Add(0, std::move(result))
+                            .Atom(1, NYT::NodeToYsonString(node->GetConstraintSet().ToYson(), NYson::EYsonFormat::Text), TNodeFlags::MultilineContent)
+                        .Seal().Build();
+                    // clang-format on
+                }
+                return result;
+            }
             YQL_CLOG(DEBUG, Core) << node->Content() << " where handler isn't depended on group stream";
             // clang-format off
             return ctx.Builder(node->Pos())
@@ -7913,16 +7950,22 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
     };
 
     map["PartitionsByKeys"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext& optCtx) {
-        if (IsEmpty(node->Head(), *optCtx.Types)) {
-            if (FindNode(&node->Tail(),
-                    [](const TExprNode::TPtr& child) { return child->IsCallable({"EmptyIterator", "ToFlow"}) && child->ChildrenSize() > 1;})) {
-                return node;
+        if (!optCtx.Types->FixedPartitionsByKeysBehavior) {
+            if (IsEmpty(node->Head(), *optCtx.Types)) {
+                if (FindNode(&node->Tail(), [](const TExprNode::TPtr& child) {
+                        return child->IsCallable({"EmptyIterator", "ToFlow"}) && child->ChildrenSize() > 1;
+                    })) {
+                    return node;
+                }
+                auto sequence = KeepConstraints(node->HeadPtr(), node->Tail().Head().Head(), ctx);
+                auto lambdaResult = ctx.Builder(node->Pos()).Apply(node->Tail()).With(0, sequence).Seal().Build();
+                return KeepWorld(lambdaResult, *node, ctx, *optCtx.Types);
             }
+            return node;
+        }
+        if (IsEmpty(node->Head(), *optCtx.Types) && !node->HasSideEffects() && CanRewriteToEmptyContainer(*node)) {
             YQL_CLOG(DEBUG, Core) << node->Content() << " over empty input.";
-
-            TExprNode::TPtr sequence = KeepConstraints(node->HeadPtr(), node->Tail().Head().Head(), ctx);
-            auto lambdaResult = ctx.Builder(node->Pos()).Apply(node->Tail()).With(0, sequence).Seal().Build();
-            return KeepWorld(lambdaResult, *node, ctx, *optCtx.Types);
+            return KeepWorld(MakeEmptyCollectionWithConstraintsFrom(*node, ctx, optCtx), *node, ctx, *optCtx.Types);
         }
         return node;
     };

@@ -1,5 +1,6 @@
 #include "mkql_computation_node_ut.h"
 
+#include <yql/essentials/minikql/comp_nodes/test_support/mkql_program_builder_test_utils.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_impl.h>
 #include <yql/essentials/minikql/defs.h>
@@ -368,6 +369,61 @@ Y_UNIT_TEST_LLVM(TestGroupingWithYieldAndCutSubStreams) {
 } // Y_UNIT_TEST_SUITE(TMiniKQLChopperStreamTest)
 
 Y_UNIT_TEST_SUITE(TMiniKQLChopperFlowTest) {
+Y_UNIT_TEST_LLVM(TestMatchRecognizeStateInvalidation) {
+    using TRow = NTest::TStructType<NTest::TStructMember<"key", ui32>>;
+    for (const bool streaming : {false, true}) {
+        for (const bool empty : {false, true}) {
+            TSetup<LLVM> setup;
+            auto& pb = *setup.PgmBuilder;
+            const TVector<TRow> rows = empty ? TVector<TRow>{} : TVector<TRow>{{{{1U}}}, {{{2U}}}};
+            const auto flow = pb.ToFlow(NTest::ConvertValueToLiteralNode(pb, rows), {});
+            const auto handler = [&](TRuntimeNode, TRuntimeNode group) {
+                return pb.MatchRecognizeCore(group,
+                                             [&](TRuntimeNode) { return NTest::ConvertValueToLiteralNode(pb, std::tuple<>{}); },
+                                             {}, {"key"sv},
+                                             {[&](TRuntimeNode, TRuntimeNode) { return NTest::ConvertValueToLiteralNode(pb, ui32(56)); }},
+                                             {{NYql::NMatchRecognize::TRowPatternFactor{.Primary = "A", .QuantityMin = 1, .QuantityMax = 1,
+                                                                                        .Greedy = false,
+                                                                                        .Output = false,
+                                                                                        .Unused = false}}},
+                                             {"A"sv},
+                                             {[&](TRuntimeNode, TRuntimeNode, TRuntimeNode) { return NTest::ConvertValueToLiteralNode(pb, /*simpleNode=*/true); }},
+                                             streaming,
+                                             {.To = NYql::NMatchRecognize::EAfterMatchSkipTo::NextRow, .Var = ""},
+                                             NYql::NMatchRecognize::ERowsPerMatch::OneRow);
+            };
+            const auto result = pb.Chopper(flow,
+                                           [&](TRuntimeNode item) { return pb.Member(item, "key"); },
+                                           [&](TRuntimeNode key, TRuntimeNode item) { return pb.AggrNotEquals(key, pb.Member(item, "key")); },
+                                           handler);
+            const auto graph = setup.BuildGraph(pb.Collect(result));
+            const TVector<TRow> expected = empty ? TVector<TRow>{} : TVector<TRow>{{{{56U}}}, {{{56U}}}};
+            AssertUnboxedValueElementEqual(graph->GetValue(), expected);
+        }
+    }
+}
+
+Y_UNIT_TEST_LLVM(TestListHandlerAfterInputYield) {
+    for (const bool empty : {false, true}) {
+        TSetup<LLVM> setup;
+        auto& pb = *setup.PgmBuilder;
+        const auto row = NTest::ConvertValueToLiteralNode(pb, ui64(0));
+        TCallableBuilder source(*setup.Env, "TestYieldStream", pb.NewStreamType(NTest::ConvertToMinikqlType<std::tuple<ui64, TString>>(pb)));
+        const auto input = pb.Skip(TRuntimeNode(source.Build(), false), NTest::ConvertValueToLiteralNode(pb, ui64(3)));
+        const auto filtered = pb.Filter(input, [&](TRuntimeNode) { return NTest::ConvertValueToLiteralNode(pb, !empty); });
+        const auto result = pb.Chopper(pb.ToFlow(filtered, {}),
+                                       [&](TRuntimeNode) { return row; },
+                                       [&](TRuntimeNode, TRuntimeNode) { return NTest::ConvertValueToLiteralNode(pb, false); },
+                                       [&](TRuntimeNode, TRuntimeNode) { return pb.ToFlow(NTest::ConvertValueToLiteralNode(pb, TVector<ui64>{42}), {}); });
+        const auto graph = setup.BuildGraph(pb.FromFlow(result));
+        const auto stream = graph->GetValue();
+        NUdf::TUnboxedValue value;
+        UNIT_ASSERT_VALUES_EQUAL(stream.Fetch(value), NUdf::EFetchStatus::Yield);
+        UNIT_ASSERT(!value.HasValue());
+        AssertUnboxedValueElementEqual(stream, NUdf::TUnboxedValueComparatorStreamView<ui64>{empty ? TVector<ui64>{} : TVector<ui64>{42}});
+    }
+}
+
 Y_UNIT_TEST_LLVM(TestEmpty) {
     TSetup<LLVM> setup;
 

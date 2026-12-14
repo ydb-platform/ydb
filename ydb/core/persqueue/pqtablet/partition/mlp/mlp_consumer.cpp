@@ -43,10 +43,18 @@ void ReplyError(const TActorIdentity selfActorId, ui32 partitionId, const TActor
     selfActorId.Send(sender, new TEvPQ::TEvMLPErrorResponse(partitionId, Ydb::StatusIds::UNAVAILABLE, std::move(error)), 0, cookie);
 }
 
+const auto& GetEvPtr(const auto& request) {
+    if constexpr (requires { request.Ev; }) {
+        return request.Ev;
+    } else {
+        return request;
+    }
+}
+
 template<typename T>
 void ReplyErrorAll(const TActorIdentity selfActorId, ui32 partitionId, std::deque<T>& queue) {
     for (auto& ev : queue) {
-        ReplyError(selfActorId, partitionId, ev->Sender, ev->Cookie, "Actor destroyed");
+        ReplyError(selfActorId, partitionId, GetEvPtr(ev)->Sender, GetEvPtr(ev)->Cookie, "Actor destroyed");
     }
     queue.clear();
 }
@@ -232,7 +240,9 @@ void TConsumerActor::Queue(TEvPQ::TEvMLPReadRequest::TPtr& ev) {
         "Queue TEvPQ::TEvMLPReadRequest",
         {"ev", ev->Get()->Record.ShortDebugString()}
     );
-    ReadRequestsQueue.push_back(std::move(ev));
+    ReadRequestsQueue.push_back({
+        .Ev = std::move(ev),
+    });
 }
 
 void TConsumerActor::Queue(TEvPQ::TEvMLPCommitRequest::TPtr& ev) {
@@ -323,7 +333,7 @@ void TConsumerActor::HandleOnInit(TEvKeyValue::TEvResponse::TPtr& ev) {
 
             switch(readResult.GetStatus()) {
                 case NKikimrProto::OK: {
-                    AFL_ENSURE(readResult.HasValue() && readResult.GetValue().size());
+                    YDB_LOG_ENSURE(readResult.HasValue() && readResult.GetValue().size());
 
                     NKikimrPQ::TMLPStorageSnapshot snapshot;
                     if (!snapshot.ParseFromString(readResult.GetValue())) {
@@ -421,7 +431,8 @@ void TConsumerActor::HandleOnInit(TEvKeyValue::TEvResponse::TPtr& ev) {
             break;
         }
         default:
-            AFL_ENSURE(false)("c", record.GetCookie());
+            YDB_LOG_ENSURE(false,
+                {"c", record.GetCookie()});
     }
 
     Storage->FinishInitialization();
@@ -463,7 +474,8 @@ void TConsumerActor::Handle(TEvKeyValue::TEvResponse::TPtr& ev) {
         return;
     }
 
-    AFL_ENSURE(CurrentStateFunc() == &TConsumerActor::StateWrite)("c", record.GetCookie());
+    YDB_LOG_ENSURE(CurrentStateFunc() == &TConsumerActor::StateWrite,
+        {"c", record.GetCookie()});
 
     LOG_D("TX write finished");
     Become(&TConsumerActor::StateWork);
@@ -524,7 +536,9 @@ void TConsumerActor::UpdateStorageConfig() {
         Config.ShortDebugString()}
     );
 
-    AFL_ENSURE(Storage->GetKeepMessageOrder() == Config.GetKeepMessageOrder())("initial", Storage->GetKeepMessageOrder())("new", Config.GetKeepMessageOrder());
+    YDB_LOG_ENSURE(Storage->GetKeepMessageOrder() == Config.GetKeepMessageOrder(),
+        {"initial", Storage->GetKeepMessageOrder()},
+        {"new", Config.GetKeepMessageOrder()});
     Storage->SetMaxMessageProcessingCount(Config.GetMaxProcessingAttempts());
     Storage->SetRetentionPeriod(RetentionPeriod);
     Storage->SetReceiveAttemptIdPeriod(TDuration::MilliSeconds(Config.GetReadRequestAttemptIdPeriodMs()));
@@ -544,10 +558,10 @@ void TConsumerActor::InitializeDetailedMetrics() {
 }
 
 void TConsumerActor::Handle(TEvPQ::TEvMLPConsumerUpdateConfig::TPtr& ev) {
-    AFL_ENSURE(Config.GetGeneration() == ev->Get()->Config.GetGeneration())
-        ("c", Config.GetName())
-        ("l", Config.GetGeneration())
-        ("r", ev->Get()->Config.GetGeneration());
+    YDB_LOG_ENSURE(Config.GetGeneration() == ev->Get()->Config.GetGeneration(),
+        {"c", Config.GetName()},
+        {"l", Config.GetGeneration()},
+        {"r", ev->Get()->Config.GetGeneration()});
 
     TopicConfig = std::move(ev->Get()->TopicConfig);
     Config = std::move(ev->Get()->Config);
@@ -651,7 +665,8 @@ STFUNC(TConsumerActor::StateInit) {
                 "Unexpected",
                 {"event", EventStr("StateInit", ev)}
             );
-            AFL_VERIFY_DEBUG(false)("Unexpected", EventStr("StateInit", ev));
+            YDB_LOG_VERIFY_DEBUG(false,
+                {"Unexpected", EventStr("StateInit", ev)});
     }
 }
 
@@ -683,7 +698,8 @@ STFUNC(TConsumerActor::StateWork) {
                 "Unexpected",
                 {"event", EventStr("StateWork", ev)}
             );
-            AFL_VERIFY_DEBUG(false)("Unexpected", EventStr("StateWork", ev));
+            YDB_LOG_VERIFY_DEBUG(false,
+                {"Unexpected", EventStr("StateWork", ev)});
     }
 }
 
@@ -715,7 +731,8 @@ STFUNC(TConsumerActor::StateWrite) {
                 "Unexpected",
                 {"event", EventStr("StateWrite", ev)}
             );
-            AFL_VERIFY_DEBUG(false)("Unexpected", EventStr("StateWrite", ev));
+            YDB_LOG_VERIFY_DEBUG(false,
+                {"Unexpected", EventStr("StateWrite", ev)});
     }
 }
 
@@ -761,7 +778,7 @@ void TConsumerActor::ScheduleProcessing() {
 void TConsumerActor::ProcessEventQueue() {
     // Must not apply queued ops while a KV persist is in flight (StateWrite):
     // callers are gated by InStateWork(); Persist() switches to StateWrite only after this turn starts.
-    AFL_ENSURE(InStateWork());
+    YDB_LOG_ENSURE(InStateWork());
 
     LOG_D("ProcessEventQueue");
 
@@ -864,8 +881,9 @@ void TConsumerActor::ProcessEventQueue() {
     auto now = TAppData::TimeProvider->Now();
 
     TStorage::TPosition position;
-    std::deque<TEvPQ::TEvMLPReadRequest::TPtr> readRequestsQueue;
-    for (auto& ev : ReadRequestsQueue) {
+    std::deque<TReadRequest> readRequestsQueue;
+    for (auto& request : ReadRequestsQueue) {
+        auto& ev = request.Ev;
         // Use the same `now` reference for the whole batch so that a zero VisibilityTimeout yields
         // visibilityDeadline == now (i.e. the message is delivered but unlocked immediately).
         auto visibilityDeadline = now + ev->Get()->GetProcessingTimeout();
@@ -885,6 +903,7 @@ void TConsumerActor::ProcessEventQueue() {
             ev->Get()->GetReceiveAttemptId()
         );
 
+        const TDuration waitDuration = now - request.WaitForMessagesStartedAt;
         if (messages.empty() && ev->Get()->GetWaitDeadline() <= now) {
             // Optimization: do not need to upload the message body.
             LOG_D(
@@ -893,14 +912,17 @@ void TConsumerActor::ProcessEventQueue() {
                             {"cookie",
                 ev->Cookie}
             );
-            Send(ev->Sender, new TEvPQ::TEvMLPReadResponse(), 0, ev->Cookie);
+            auto response = std::make_unique<TEvPQ::TEvMLPReadResponse>();
+            response->Record.SetWaitDurationMs(waitDuration.MilliSeconds());
+            Send(ev->Sender, response.release(), 0, ev->Cookie);
             continue;
         } else if (messages.empty()) {
-            readRequestsQueue.push_back(std::move(ev));
+            request.WaitForMessagesStartedAt = Min(request.WaitForMessagesStartedAt, now);
+            readRequestsQueue.push_back(std::move(request));
             continue;
         }
 
-        PendingReadQueue.emplace_back(ev->Sender, ev->Cookie, std::move(messages));
+        PendingReadQueue.emplace_back(ev->Sender, ev->Cookie, std::move(messages), waitDuration);
     }
 
     ReadRequestsQueue = std::move(readRequestsQueue);
@@ -1108,7 +1130,8 @@ bool TConsumerActor::FetchMessagesIfNeeded() {
 void TConsumerActor::Handle(TEvPQ::TEvProxyResponse::TPtr& ev) {
     LOG_D("Handle TEvPQ::TEvProxyResponse");
 
-    AFL_ENSURE(IsSucess(ev))("e", ev->Get()->Response->DebugString());
+    YDB_LOG_ENSURE(IsSucess(ev),
+        {"e", ev->Get()->Response->DebugString()});
 }
 
 void TConsumerActor::HandleOnInit(TEvPersQueue::TEvResponse::TPtr& ev) {
@@ -1131,7 +1154,7 @@ void TConsumerActor::Handle(TEvPersQueue::TEvResponse::TPtr& ev) {
     }
 
     auto& response = ev->Get()->Record;
-    AFL_ENSURE(response.GetPartitionResponse().HasCmdReadResult());
+    YDB_LOG_ENSURE(response.GetPartitionResponse().HasCmdReadResult());
     auto& results = response.GetPartitionResponse().GetCmdReadResult();
 
     bool allMessagesAdded = false;
@@ -1150,7 +1173,8 @@ void TConsumerActor::Handle(TEvPersQueue::TEvResponse::TPtr& ev) {
 
         NKikimrPQClient::TDataChunk proto;
         bool res = proto.ParseFromString(result.GetData());
-        AFL_ENSURE(res)("o", result.GetOffset());
+        YDB_LOG_ENSURE(res,
+            {"o", result.GetOffset()});
 
         for (auto& attr : *proto.MutableMessageMeta()) {
             if (attr.key() == MESSAGE_ATTRIBUTE_KEY) {
@@ -1242,7 +1266,9 @@ void TConsumerActor::Handle(TEvPQ::TEvMLPDLQMoverResponse::TPtr& ev) {
             .Offset = offset,
             .SeqNo = seqNo
         });
-        AFL_ENSURE(result)("o", offset)("s", seqNo);
+        YDB_LOG_ENSURE(result,
+            {"o", offset},
+            {"s", seqNo});
     }
 
     ScheduleProcessing();
@@ -1315,7 +1341,9 @@ void TConsumerActor::NotifyPQRB(bool force) {
 
 const NKikimrPQ::TPQTabletConfig::TPartition& TConsumerActor::GetPartitionConfig(ui32 partitionId) const {
     const NKikimrPQ::TPQTabletConfig::TPartition* configPtr = NPQ::GetPartitionConfigFromAllPartitions(TopicConfig, partitionId);
-    AFL_ENSURE(configPtr != nullptr)("partitionId", partitionId)("selfPartitionId", PartitionId);
+    YDB_LOG_ENSURE(configPtr != nullptr,
+        {"partitionId", partitionId},
+        {"selfPartitionId", PartitionId});
     return *configPtr;
 }
 

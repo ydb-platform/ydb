@@ -57,6 +57,7 @@ SRCS(
     rpc_rate_limiter_api.cpp
     rpc_read_columns.cpp
     rpc_read_rows.cpp
+    rpc_read_secret.cpp
     rpc_read_table.cpp
     rpc_remove_directory.cpp
     rpc_rename_tables.cpp
@@ -216,6 +217,7 @@ PEERDIR(
     ydb/core/local_indexes/bloom
     ydb/core/persqueue/deferred_publish
     ydb/core/protos
+    ydb/core/quoter/public
     ydb/core/scheme
     ydb/core/scheme/mkql
     ydb/core/security

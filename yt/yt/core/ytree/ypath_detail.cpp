@@ -361,6 +361,7 @@ void TSupportsAttributes::TCombinedAttributeDictionary::SetYson(TKeyView key, co
         if (internedKey != InvalidInternedAttribute) {
             const auto& builtinKeys = provider->GetBuiltinAttributeKeys();
             if (builtinKeys.find(internedKey) != builtinKeys.end()) {
+                Owner_->ValidateBuiltinAttributeUpdate(internedKey, value);
                 if (!provider->SetBuiltinAttribute(internedKey, value, false)) {
                     ThrowCannotSetBuiltinAttribute(key);
                 }
@@ -815,6 +816,7 @@ void TSupportsAttributes::DoSetAttribute(const TYPath& path, const TYsonString& 
 
                         permissionValidator.Validate(descriptor.ModifyPermission);
 
+                        ValidateBuiltinAttributeUpdate(internedKey, newAttributeYson);
                         if (!GuardedSetBuiltinAttribute(internedKey, newAttributeYson, force)) {
                             ThrowCannotSetBuiltinAttribute(key);
                         }
@@ -855,6 +857,7 @@ void TSupportsAttributes::DoSetAttribute(const TYPath& path, const TYsonString& 
 
                 permissionValidator.Validate(descriptor->ModifyPermission);
 
+                ValidateBuiltinAttributeUpdate(internedKey, newYson);
                 if (tokenizer.Advance() == NYPath::ETokenType::EndOfStream) {
                     if (!GuardedSetBuiltinAttribute(internedKey, newYson, force)) {
                         ThrowCannotSetBuiltinAttribute(key);
@@ -1108,6 +1111,11 @@ ISystemAttributeProvider* TSupportsAttributes::GetBuiltinAttributeProvider()
 {
     return nullptr;
 }
+
+void TSupportsAttributes::ValidateBuiltinAttributeUpdate(
+    TInternedAttributeKey /*key*/,
+    const TYsonString& /*value*/)
+{ }
 
 bool TSupportsAttributes::GuardedGetBuiltinAttribute(TInternedAttributeKey key, NYson::IYsonConsumer* consumer)
 {

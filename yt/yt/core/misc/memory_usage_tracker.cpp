@@ -184,7 +184,7 @@ private:
     }
 };
 
-IScopedMemoryUsageTrackerPtr CreateScopedMemoryTracker(IMemoryUsageTrackerPtr underlying)
+IScopedMemoryUsageTrackerPtr CreateScopedMemoryUsageTracker(IMemoryUsageTrackerPtr underlying)
 {
     return New<TScopedMemoryUsageTracker>(std::move(underlying));
 }

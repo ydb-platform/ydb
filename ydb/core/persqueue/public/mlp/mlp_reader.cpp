@@ -48,7 +48,8 @@ void TReaderActor::Handle(NDescriber::TEvDescribeTopicsResponse::TPtr& ev) {
     ChildActorId = {};
 
     auto& topics = ev->Get()->Topics;
-    AFL_ENSURE(topics.size() == 1)("s", topics.size());
+    YDB_LOG_ENSURE(topics.size() == 1,
+        {"s", topics.size()});
 
     auto& topic = topics.begin()->second;
     switch(topic.Status) {
@@ -145,6 +146,7 @@ void TReaderActor::Handle(TEvPQ::TEvMLPReadResponse::TPtr& ev) {
 
     auto response = std::make_unique<TEvReadResponse>();
     response->BalancerTabletId = Info->Description.GetBalancerTabletID();
+    response->WaitDuration = TDuration::MilliSeconds(ev->Get()->Record.GetWaitDurationMs());
     for (auto& message : *ev->Get()->Record.MutableMessage()) {
         NKikimrPQClient::TDataChunk proto;
         bool res = proto.ParseFromString(message.GetData());

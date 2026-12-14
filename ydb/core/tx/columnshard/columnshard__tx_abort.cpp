@@ -28,21 +28,20 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
-        if (!DoComplete) {
-            return;
+        if (DoComplete) {
+            auto txOperator = Self->ProgressTxController->GetTxOperator(TxId, ETxOperatorStatus::Any, /*optional*/ true);
+            if (txOperator) {
+                txOperator->CompleteOnAbort(*Self, ctx);
+            }
         }
 
-        auto txOperator = Self->ProgressTxController->GetTxOperator(TxId, ETxOperatorStatus::Any, /*optional*/ true);
-        if (txOperator) {
-            txOperator->CompleteOnAbort(*Self, ctx);
-        }
-
+        // A cancel retry may arrive after the operator has been removed. Reply with the saved result in that case too.
         if (const auto* backupTx = Self->LastCompletedBackupTransactionsByTxId.FindPtr(TxId)) {
             auto event = MakeHolder<TEvColumnShard::TEvNotifyTxCompletionResult>(Self->TabletID(), TxId);
             auto& opResult = *event->Record.MutableOpResult();
             opResult = backupTx->GetOpResult();
             ctx.Send(Subscriber, event.Release(), 0, 0);
-        } else {   // for backward compatibility (remove it after stable-26.3.1)
+        } else if (DoComplete) {   // for backward compatibility (remove it after stable-26.3.1)
             auto event = MakeHolder<TEvColumnShard::TEvNotifyTxCompletionResult>(Self->TabletID(), TxId);
             auto& opResult = *event->Record.MutableOpResult();
             opResult.SetSuccess(false);

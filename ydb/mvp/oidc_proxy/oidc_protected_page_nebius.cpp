@@ -21,7 +21,7 @@ THandlerSessionServiceCheckNebius::THandlerSessionServiceCheckNebius(const NActo
 
 void THandlerSessionServiceCheckNebius::StartOidcProcess(const NActors::TActorContext&) {
     NHttp::THeaders headers(Request->Headers);
-    BLOG_D("Start OIDC process");
+    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Start OIDC process");
 
     NHttp::TCookies cookies(headers.Get("Cookie"));
     TStringBuf sessionCookieValue = GetCookie(cookies, CreateNameSessionCookie(Settings.ClientId));
@@ -42,7 +42,7 @@ void THandlerSessionServiceCheckNebius::StartOidcProcess(const NActors::TActorCo
 
 void THandlerSessionServiceCheckNebius::HandleExchange(NHttp::TEvHttpProxy::TEvHttpIncomingResponse::TPtr event) {
     if (!event->Get()->Response) {
-        BLOG_D("Getting access token: Bad Request");
+        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Getting access token: Bad Request");
         NHttp::THeadersBuilder responseHeaders;
         SetCORS(Request, &responseHeaders);
         SetRequestIdHeader(responseHeaders, GetRequestId());
@@ -51,7 +51,7 @@ void THandlerSessionServiceCheckNebius::HandleExchange(NHttp::TEvHttpProxy::TEvH
     }
 
     NHttp::THttpIncomingResponsePtr response = std::move(event->Get()->Response);
-    BLOG_D("Getting access token: " << response->Status << " " << response->Message);
+    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Getting access token: " << response->Status << " " << response->Message);
     if (response->Status == "200") {
         TString iamToken;
         static const NJson::TJsonReaderConfig JsonConfig;
@@ -63,7 +63,7 @@ void THandlerSessionServiceCheckNebius::HandleExchange(NHttp::TEvHttpProxy::TEvH
             return ForwardUserRequest(authHeader);
         }
     } else if (response->Status == "400" || response->Status == "401") {
-        BLOG_D("Getting access token: " << response->Body);
+        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Getting access token: " << response->Body);
         if (tokenExchangeType == ETokenExchangeType::ImpersonatedToken) {
             return ClearImpersonatedCookie();
         } else {
@@ -95,7 +95,7 @@ void THandlerSessionServiceCheckNebius::SendTokenExchangeRequest(const TCgiParam
 }
 
 void THandlerSessionServiceCheckNebius::ExchangeSessionToken(const TString& sessionToken) {
-    BLOG_D("Exchange session token");
+    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Exchange session token");
     TCgiParameters params;
     params.emplace("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange");
     params.emplace("requested_token_type", "urn:ietf:params:oauth:token-type:access_token");
@@ -106,7 +106,7 @@ void THandlerSessionServiceCheckNebius::ExchangeSessionToken(const TString& sess
 }
 
 void THandlerSessionServiceCheckNebius::ExchangeImpersonatedToken(const TString& sessionToken, const TString& impersonatedToken) {
-    BLOG_D("Exchange impersonated token");
+    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Exchange impersonated token");
     TCgiParameters params;
     params.emplace("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange");
     params.emplace("requested_token_type", "urn:ietf:params:oauth:token-type:access_token");
@@ -120,7 +120,7 @@ void THandlerSessionServiceCheckNebius::ExchangeImpersonatedToken(const TString&
 
 void THandlerSessionServiceCheckNebius::ClearImpersonatedCookie() {
     TString impersonatedCookieName = CreateNameImpersonatedCookie(Settings.ClientId);
-    BLOG_D("Clear impersonated cookie (" << impersonatedCookieName << ") and retry");
+    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Clear impersonated cookie (" << impersonatedCookieName << ") and retry");
     NHttp::THeadersBuilder responseHeaders;
     SetCORS(Request, &responseHeaders);
     SetRequestIdHeader(responseHeaders, GetRequestId());
@@ -130,7 +130,7 @@ void THandlerSessionServiceCheckNebius::ClearImpersonatedCookie() {
 }
 
 void THandlerSessionServiceCheckNebius::RequestAuthorizationCode() {
-    BLOG_D("Request authorization code");
+    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Request authorization code");
     NHttp::THttpOutgoingResponsePtr httpResponse = GetHttpOutgoingResponsePtr(Request, Settings, GetRequestId());
     ReplyAndPassAway(std::move(httpResponse));
 }

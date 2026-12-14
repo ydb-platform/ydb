@@ -17,6 +17,7 @@
 #include <ydb/core/tablet_flat/flat_table_key_blocks.h>
 
 #include <ydb/library/actors/core/monotonic_provider.h>
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
 
 #include <util/system/hp_timer.h>
 #include <util/generic/scope.h>
@@ -1853,8 +1854,7 @@ void TReadIteratorState::ForwardScanEvent(std::unique_ptr<IEventHandle>&& ev, ui
 }
 
 class TDataShard::TReadScan
-    : public TActor<TReadScan>
-    , public IActorExceptionHandler
+    : public NActors::TActorWithExceptionHandler<TActor<TReadScan>>
     , public NTable::IScan
 {
 public:
@@ -1866,7 +1866,7 @@ public:
     TReadScan(const TActorId& ownerId, ui64 tabletId,
             TShortTableInfo&& tableInfo,
             TReadIteratorState& state)
-        : TActor(&TReadScan::StateWork)
+        : TActorWithExceptionHandler(&TReadScan::StateWork)
         , OwnerId(ownerId)
         , TabletId(tabletId)
         , LocalReadId(state.LocalReadId)
@@ -2198,10 +2198,11 @@ class TDataShard::TReadOperation : public TOperation, public IReadOperation {
     static constexpr ui32 Flags = NTxDataShard::TTxFlags::ReadOnly | NTxDataShard::TTxFlags::Immediate;
 
 public:
-    TReadOperation(TDataShard* ds, TInstant receivedAt, ui64 localReadId)
-        : TOperation(TBasicOpInfo(EOperationKind::ReadTx, Flags, 0, receivedAt, localReadId))
+    TReadOperation(TDataShard* ds, TInstant receivedAt, const TReadIteratorState& state)
+        : TOperation(TBasicOpInfo(EOperationKind::ReadTx, Flags, 0, receivedAt, state.LocalReadId),
+                     state.PathId.OwnerId != ds->TabletID())
         , Self(ds)
-        , LocalReadId(localReadId)
+        , LocalReadId(state.LocalReadId)
     {}
 
     void BuildExecutionPlan(bool loaded) override
@@ -2216,6 +2217,10 @@ public:
         plan.push_back(EExecutionUnitKind::CompletedOperations);
 
         RewriteExecutionPlan(plan);
+    }
+
+    bool HasKeysInfo() const override {
+        return ValidationInfo.Loaded;
     }
 
     const NMiniKQL::IEngineFlat::TValidationInfo& GetKeysInfo() const override {
@@ -2446,8 +2451,15 @@ public:
                 return EExecutionStatus::DelayComplete;
             }
 
+            const bool readBackup = request->Record.GetHints() & NKikimrTxDataShard::TEvRead::HINT_READ_BACKUP_COPY;
+            const bool useBatchScan = (request->Record.GetHints() & TEvDataShard::TEvRead::HINT_BATCH) && scanPossible();
+            if (readBackup && !useBatchScan) {
+                SetStatusError(Result->Record, Ydb::StatusIds::UNSUPPORTED, "Cannot use a batch scan for this backup table read");
+                return EExecutionStatus::DelayComplete;
+            }
+
             // User may want us to start a batch scan, do so when possible
-            if ((request->Record.GetHints() & TEvDataShard::TEvRead::HINT_BATCH) && scanPossible()) {
+            if (useBatchScan) {
                 if (state.IsHeadRead) {
                     if (auto status = upgradeToRepeatableRead()) {
                         return *status;
@@ -2724,7 +2736,7 @@ public:
         if (Self->Pipeline.HasDrop()) {
             // We already checked this in the event handler, but the drop could have been added while
             // this request was in the low priority queue.
-            SetStatusError(
+            auto* issue = SetStatusError(
                 Result->Record,
                 Ydb::StatusIds::INTERNAL_ERROR,
                 TStringBuilder() << "Request " << record.GetReadId()
@@ -2733,6 +2745,7 @@ public:
                     << " node# " << Self->SelfId().NodeId()
                     << " state# " << DatashardStateName(Self->State) << ")"
             );
+            issue->set_issue_code(NYql::TIssuesIds::KIKIMR_SCHEMA_CHANGED);
             return;
         }
 
@@ -2748,7 +2761,8 @@ public:
             auto& userTableInfo = it->second;
             TableInfo = TShortTableInfo(userTableInfo, record.HasVectorTopK());
 
-            Y_ENSURE(!userTableInfo->IsBackup);
+            Y_ENSURE(!userTableInfo->IsBackup ||
+                (record.GetHints() & NKikimrTxDataShard::TEvRead::HINT_READ_BACKUP_COPY));
 
             state.SchemaVersion = userTableInfo->GetTableSchemaVersion();
             if (record.GetTableId().HasSchemaVersion()) {
@@ -3514,6 +3528,7 @@ private:
 
             addLock->SetLockId(lock.LockId);
             addLock->SetDataShard(lock.DataShard);
+            addLock->SetCreatedOn(lock.CreatedOn);
             addLock->SetGeneration(lock.Generation);
             addLock->SetCounter(lock.Counter);
             addLock->SetSchemeShard(lock.SchemeShard);
@@ -3539,6 +3554,7 @@ class TDataShard::TTxReadViaPipeline : public NTabletFlatExecutor::TTransactionB
 
     TOperation::TPtr Op;
     TVector<EExecutionUnitKind> CompleteList;
+    bool KeyedOperation = false;
     bool WaitComplete = false;
 
 public:
@@ -3548,6 +3564,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_READ; }
+    bool IsKeyedOperation() const override { return KeyedOperation; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         YDB_LOG_TRACE_CTX(ctx, "TTxReadViaPipeline execute",
@@ -3648,15 +3665,24 @@ public:
                 }
 
                 auto& userTableInfo = it->second;
-                if (userTableInfo->IsBackup) {
-                    ReplyError(
-                        Ydb::StatusIds::BAD_REQUEST,
-                        TStringBuilder() << "Can't read from a backup table"
-                            << " (shard# " << Self->TabletID() << " node# " << ctx.SelfID.NodeId() << " state# " << DatashardStateName(Self->State) << ")",
-                        ctx.SelfID.NodeId(),
-                        state);
+                const bool readBackup = record.GetHints() & NKikimrTxDataShard::TEvRead::HINT_READ_BACKUP_COPY;
+                if (readBackup != userTableInfo->IsBackup) {
+                    if (readBackup) {
+                        ReplyError(Ydb::StatusIds::PRECONDITION_FAILED, "Export checksum requires a private backup table",
+                            ctx.SelfID.NodeId(), state);
+                    } else {
+                        ReplyError(
+                            Ydb::StatusIds::BAD_REQUEST,
+                            TStringBuilder() << "Can't read from a backup table"
+                                << " (shard# " << Self->TabletID() << " node# " << ctx.SelfID.NodeId() << " state# " << DatashardStateName(Self->State) << ")",
+                            ctx.SelfID.NodeId(),
+                            state);
+                    }
                     return true;
                 }
+
+                // An immutable backup copy doesn't need pipeline dependencies
+                setUsingSnapshotFlag = readBackup;
 
                 if (state.IsHeadRead) {
                     // We want to try and choose a more specific non-repeatable snapshot
@@ -3795,7 +3821,7 @@ public:
                 state.SnapshotAcquired = Self->GetSnapshotManager().IsSnapshotRetentionEnabled();
             }
 
-            Op = new TReadOperation(Self, ctx.Now(), LocalReadId);
+            Op = new TReadOperation(Self, ctx.Now(), state);
 
             Op->BuildExecutionPlan(false);
             Self->Pipeline.GetExecutionUnit(Op->GetCurrentUnit()).AddOperation(Op);
@@ -3815,6 +3841,7 @@ public:
         Y_ENSURE(Op && Op->IsInProgress() && !Op->GetExecutionPlan().empty());
 
         auto status = Self->Pipeline.RunExecutionPlan(Op, CompleteList, txc, ctx);
+        KeyedOperation = Op->HasUserTableKeys();
 
         YDB_LOG_TRACE_CTX(ctx, "TTxReadViaPipeline Execute",
             {"txType", GetTxType()},
@@ -3913,6 +3940,7 @@ class TDataShard::TTxReadContinue : public NTabletFlatExecutor::TTransactionBase
     TShortTableInfo TableInfo;
     std::unique_ptr<TReader> Reader;
     bool DelayedResult = false;
+    bool KeyedOperation = false;
 
 public:
     TTxReadContinue(TDataShard* ds, ui64 localReadId, NWilson::TTraceId &&traceId)
@@ -3922,6 +3950,8 @@ public:
 
     // note that intentionally the same as TEvRead
     TTxType GetTxType() const override { return TXTYPE_READ; }
+
+    bool IsKeyedOperation() const override { return KeyedOperation; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         // note that we don't need to check shard state here:
@@ -3949,6 +3979,9 @@ public:
         }
 
         auto& state = *it->second;
+
+        // Same as in TReadOperation: reads of system tables have no keys
+        KeyedOperation = state.PathId.OwnerId != Self->TabletID();
 
         if (state.IsExhausted()) {
             // iterator quota reduced and exhausted while ReadContinue was inflight
@@ -4379,13 +4412,16 @@ void TDataShard::Handle(TEvDataShard::TEvRead::TPtr& ev, const TActorContext& ct
         return;
     }
 
-    auto replyWithError = [&] (auto code, const auto& msg) {
+    auto replyWithError = [&] (auto code, const auto& msg, ui32 issueCode = 0) {
         auto result = MakeEvReadResult(ctx.SelfID.NodeId());
 
-        SetStatusError(
+        auto* issue = SetStatusError(
             result->Record,
             code,
             msg);
+        if (issueCode) {
+            issue->set_issue_code(issueCode);
+        }
         result->Record.SetReadId(readId.ReadId);
         if (record.HasSampling() && (code == Ydb::StatusIds::OVERLOADED || code == Ydb::StatusIds::NOT_FOUND)) {
             // The request was rejected before creating a reader, so it has no
@@ -4448,7 +4484,8 @@ void TDataShard::Handle(TEvDataShard::TEvRead::TPtr& ev, const TActorContext& ct
         replyWithError(
             Ydb::StatusIds::INTERNAL_ERROR,
             TStringBuilder() << "Request " << readId.ReadId << " rejected, because pipeline is in process of drop"
-                << " (shard# " << TabletID() << " node# " << SelfId().NodeId() << " state# " << DatashardStateName(State) << ")");
+                << " (shard# " << TabletID() << " node# " << SelfId().NodeId() << " state# " << DatashardStateName(State) << ")",
+            NYql::TIssuesIds::KIKIMR_SCHEMA_CHANGED);
         return;
     }
 

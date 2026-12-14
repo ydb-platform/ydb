@@ -44,6 +44,48 @@ THostMask MakeAllHostsMask()
     return MakeHostMask({0, 1, 2, 3, 4});
 }
 
+// Distinct from any checksum of the fixture payload, so a match means the
+// request field was forwarded rather than recomputed.
+const TBlockChecksums SuppliedChecksums{11, 22, 33};
+
+// Replaces the direct-write mock and records every checksum vector it sees.
+void CaptureDirectWriteChecksums(
+    TWriteRequestTestFixture& fixture,
+    TVector<TBlockChecksums>* received)
+{
+    fixture.DirectBlockGroup->WriteBlocksToPBufferHandler =
+        [&fixture, received](
+            ui32 vChunkIndex,
+            THostIndex hostIndex,
+            TPBufferKey pBufferKey,
+            TBlockRange16 range,
+            const TGuardedSgList& guardedSglist,
+            const TBlockChecksums& checksums,
+            const NWilson::TTraceId& traceId)
+    {
+        Y_UNUSED(
+            vChunkIndex,
+            hostIndex,
+            pBufferKey,
+            range,
+            guardedSglist,
+            traceId);
+
+        received->push_back(checksums);
+
+        auto response = NewPromise<TDBGWriteBlocksResponse>();
+        fixture.DirectWritePromises.push_back(std::move(response));
+        return fixture.DirectWritePromises.back().GetFuture();
+    };
+}
+
+void CompleteDirectWrites(TWriteRequestTestFixture& fixture)
+{
+    for (auto& promise: fixture.DirectWritePromises) {
+        promise.SetValue(TWriteRequestTestFixture::CreateOkDirectResponse());
+    }
+}
+
 }   // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -343,6 +385,55 @@ Y_UNIT_TEST_SUITE(TWriteRequestTest)
         UNIT_ASSERT_EQUAL(MakeHostMask({0, 1, 2, 3}), response.RequestedWrites);
         UNIT_ASSERT_EQUAL(MakeHostMask({0, 1, 2}), response.CompletedWrites);
     }
+
+    Y_UNIT_TEST_F(ShouldForwardChecksumsOnDirectWrite, TWriteRequestTestFixture)
+    {
+        Init();
+
+        TVector<TBlockChecksums> received;
+        CaptureDirectWriteChecksums(*this, &received);
+
+        auto writeRequest = CreateRequestExecutor(
+            MakeWriteTestRequestHeaders(Range, BlockSize),
+            EWriteMode::DirectWrite,
+            SuppliedChecksums);
+        writeRequest->Run();
+
+        UNIT_ASSERT_VALUES_EQUAL(3u, received.size());
+        for (const auto& checksums: received) {
+            UNIT_ASSERT_EQUAL(SuppliedChecksums, checksums);
+        }
+
+        CompleteDirectWrites(*this);
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, WriteClient->Response->Error.GetCode());
+    }
+
+    Y_UNIT_TEST_F(ShouldForwardChecksumsOnHedgedWrite, TWriteRequestTestFixture)
+    {
+        Init();
+
+        TVector<TBlockChecksums> received;
+        CaptureDirectWriteChecksums(*this, &received);
+
+        auto writeRequest = CreateRequestExecutor(
+            MakeWriteTestRequestHeaders(Range, BlockSize),
+            EWriteMode::DirectWrite,
+            SuppliedChecksums);
+        writeRequest->Run();
+
+        const size_t primaryWrites = received.size();
+        UNIT_ASSERT_VALUES_EQUAL(3u, primaryWrites);
+
+        RunScheduledHedge();
+
+        UNIT_ASSERT_GT(received.size(), primaryWrites);
+        for (size_t i = primaryWrites; i < received.size(); ++i) {
+            UNIT_ASSERT_EQUAL(SuppliedChecksums, received[i]);
+        }
+
+        CompleteDirectWrites(*this);
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, WriteClient->Response->Error.GetCode());
+    }
 }
 
 Y_UNIT_TEST_SUITE(TWriteRequestWithPBufferReplicationTest)
@@ -631,6 +722,89 @@ Y_UNIT_TEST_SUITE(TWriteRequestWithPBufferReplicationTest)
         UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
     }
 
+    Y_UNIT_TEST_F(
+        ShouldReplaceUndeliveredIndirectWithDirect,
+        TWriteRequestTestFixture)
+    {
+        Init();
+
+        THostIndex coordinator = 255;
+        TVector<THostIndex> directHosts;
+
+        DirectBlockGroup->WriteBlocksToManyPBuffersHandler =
+            [&](ui32,
+                THostIndex coordinatorHostIndex,
+                THostMask,
+                TPBufferKey,
+                TBlockRange16,
+                TDuration,
+                const TGuardedSgList&,
+                const TBlockChecksums&,
+                const NWilson::TTraceId&,
+                IDirectBlockGroup::TWriteBlocksToManyPBuffersCallback callback)
+        {
+            coordinator = coordinatorHostIndex;
+            ManyPBufferCallback = std::move(callback);
+        };
+
+        DirectBlockGroup->WriteBlocksToPBufferHandler =
+            [&](ui32 vChunkIndex,
+                THostIndex hostIndex,
+                TPBufferKey,
+                TBlockRange16 range,
+                const TGuardedSgList&,
+                const TBlockChecksums&,
+                const NWilson::TTraceId&)
+        {
+            UNIT_ASSERT_VALUES_EQUAL(
+                VChunkConfig.GetVChunkIndex(),
+                vChunkIndex);
+            UNIT_ASSERT_VALUES_EQUAL(ExpectedRange, range);
+
+            directHosts.push_back(hostIndex);
+            auto response = NewPromise<TDBGWriteBlocksResponse>();
+            DirectWritePromises.push_back(response);
+            return response.GetFuture();
+        };
+
+        auto writeRequest = CreateRequestExecutor(
+            MakeWriteTestRequestHeaders(Range, BlockSize),
+            EWriteMode::IndirectWrite);
+        writeRequest->Run();
+
+        TDBGWriteBlocksToManyPBuffersResponse manyResponse;
+        const THostIndex desired[] = {0, 1, 2};
+        for (auto host: desired) {
+            manyResponse.Responses.push_back(
+                {.HostIndex = host,
+                 .Error = host == coordinator ? MakeError(E_FAIL)
+                                              : MakeCoordinatorFailedError()});
+        }
+        ManyPBufferCallback(std::move(manyResponse));
+
+        UNIT_ASSERT_VALUES_EQUAL(false, WriteClient->Response.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(3, directHosts.size());
+
+        bool wroteOtherDesired = false;
+        for (auto host: directHosts) {
+            UNIT_ASSERT_VALUES_UNEQUAL(coordinator, host);
+            if (host < DefaultPrimaryCount) {
+                wroteOtherDesired = true;
+            }
+        }
+        UNIT_ASSERT(wroteOtherDesired);
+
+        for (auto& promise: DirectWritePromises) {
+            promise.SetValue(CreateOkDirectResponse());
+        }
+
+        UNIT_ASSERT_VALUES_EQUAL(true, WriteClient->Response.has_value());
+        const auto& reply = *WriteClient->Response;
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, reply.Error.GetCode());
+        UNIT_ASSERT(!reply.CompletedWrites.Get(coordinator));
+        UNIT_ASSERT_VALUES_EQUAL(3, reply.CompletedWrites.Count());
+    }
+
     Y_UNIT_TEST_F(ShouldWorkWithMultipleResponses, TWriteRequestTestFixture)
     {
         Init();
@@ -711,6 +885,49 @@ Y_UNIT_TEST_SUITE(TWriteRequestWithPBufferReplicationTest)
         DirectWritePromises[2].SetValue(CreateOkDirectResponse());
 
         UNIT_ASSERT_EQUAL(5, WriteClient->AllCompletedWrites.Count());
+    }
+
+    Y_UNIT_TEST_F(
+        ShouldForwardChecksumsOnIndirectWrite,
+        TWriteRequestTestFixture)
+    {
+        Init();
+
+        TBlockChecksums received;
+        DirectBlockGroup->WriteBlocksToManyPBuffersHandler =
+            [&](ui32 vChunkIndex,
+                THostIndex coordinatorHostIndex,
+                THostMask hostIndexes,
+                TPBufferKey pBufferKey,
+                TBlockRange16 range,
+                TDuration replyTimeout,
+                const TGuardedSgList& guardedSglist,
+                const TBlockChecksums& checksums,
+                const NWilson::TTraceId& traceId,
+                IDirectBlockGroup::TWriteBlocksToManyPBuffersCallback callback)
+        {
+            Y_UNUSED(
+                vChunkIndex,
+                coordinatorHostIndex,
+                hostIndexes,
+                pBufferKey,
+                range,
+                replyTimeout,
+                guardedSglist,
+                traceId);
+
+            received = checksums;
+            callback(CreateOkResponse());
+        };
+
+        auto writeRequest = CreateRequestExecutor(
+            MakeWriteTestRequestHeaders(Range, BlockSize),
+            EWriteMode::IndirectWrite,
+            SuppliedChecksums);
+        writeRequest->Run();
+
+        UNIT_ASSERT_EQUAL(SuppliedChecksums, received);
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, WriteClient->Response->Error.GetCode());
     }
 }
 

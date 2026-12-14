@@ -7,6 +7,7 @@
 #include <ydb/library/actors/wilson/wilson_trace.h>
 #include <ydb/library/actors/util/rc_buf.h>
 
+#include "v2_compression.h"
 #include "xdc_limits.h"
 
 #define XXH_INLINE_ALL
@@ -14,6 +15,7 @@
 
 #include <deque>
 #include <exception>
+#include <memory>
 
 namespace NActorsInterconnect {
     class TSystemPayloadV2;
@@ -70,6 +72,10 @@ namespace NActors {
                 kSystem = 2 << ChannelBits,
                 kXdcDeclare = 3 << ChannelBits,
                 kXdcPush = 4 << ChannelBits,
+                // Compression chunks are channel-less: TypeChannel must equal the constant exactly. See
+                // v2_compression.h for the format.
+                kCompressedChunk = 5 << ChannelBits, // payload: one ZSTD frame expanding to complete chunks
+                kCompressedXdcBlock = 6 << ChannelBits, // payload: TCompressedXdcBlock
             };
 
             ui16 GetChannel() const {
@@ -101,6 +107,7 @@ namespace NActors {
     private:
         const bool Checksumming;
         const bool UseExternalDataChannel;
+        const bool TrackXdcSendCredit;
 
         struct TPerChannelQuota {
             ui16 Channel; // channel number
@@ -240,7 +247,8 @@ namespace NActors {
         ui64 BytesAliased = 0;
 
     public:
-        TEventSerializer(bool checksumming, bool useExternalDataChannel = false);
+        // The compressed wire stager tracks XDC send credit in wire offsets.
+        TEventSerializer(bool checksumming, bool useExternalDataChannel = false, bool trackXdcSendCredit = true);
 
         void Push(std::unique_ptr<IEventHandle> ev);
 
@@ -253,7 +261,7 @@ namespace NActors {
         // Quota is charged for both media so logical channels stay fair regardless of which socket carries
         // the payload. xdcBuffer/xdcOut may be null when XDC is not in use.
         // The 5-argument form shares one combined byte cap across both streams. The 6-argument form
-        // caps each stream independently (session serialize windows).
+        // applies each session window independently. The next system chunk can exceed the main window.
         size_t ProduceOutputStream(TRcBuf& buffer, std::vector<TContiguousSpan> *out,
             size_t maxBytesToProduce = Max<size_t>());
         size_t ProduceOutputStream(TRcBuf& buffer, std::vector<TContiguousSpan> *out,
@@ -351,11 +359,35 @@ namespace NActors {
 
         TRope Accum;
 
-        struct TXdcInputItem {
+        struct TXdcDestination {
             ui16 Channel = 0;
             TMutableContiguousSpan Span;
         };
+
+        // An XDC block announced by kCompressedXdcBlock: EncodedLength bytes of the XDC stream are read into
+        // Staging and expand into Destinations, which the following PUSH commands supply (CoverageLeft counts
+        // the logical bytes still to be covered by them).
+        struct TCompressedXdcInput {
+            TCompressedXdcBlock Descriptor{};
+            TRcBuf Staging;
+            size_t Filled = 0;
+            size_t CoverageLeft = 0;
+            std::vector<TXdcDestination> Destinations;
+        };
+
+        // Either a direct readv destination (Block == null) or a compressed block.
+        struct TXdcInputItem {
+            ui16 Channel = 0;
+            TMutableContiguousSpan Span;
+            std::unique_ptr<TCompressedXdcInput> Block;
+        };
         std::deque<TXdcInputItem> XdcInputQ;
+
+        TV2CompressionMode CompressionMode;
+        ui64 WireBytesMain = 0; // bytes pushed into Push()
+        ui64 LogicalBytesMain = 0; // serializer bytes parsed, excluding compression framing
+        ui64 WireBytesXdc = 0; // bytes committed through CommitXdcBytes()
+        ui64 LogicalBytesXdc = 0; // XDC bytes delivered into event destinations
 
     public:
         struct IEventProcessor {
@@ -366,11 +398,25 @@ namespace NActors {
 
     public:
         TEventDeserializer(TScopeId peerScopeId);
-        void Push(TRcBuf buffer, IEventProcessor *eventProcessor, TActorId sessionId);
 
-        bool HasXdcReadPending() const { return !XdcInputQ.empty(); }
+        // Accepts compression chunks allowed by `mode`; any other compression chunk is a format error.
+        void EnableCompression(TV2CompressionMode mode) { CompressionMode = mode; }
+
+        // Throws TExEventFormatError on malformed compression framing. `codec` must be set when compression is
+        // enabled (it is the worker's shared codec).
+        void Push(TRcBuf buffer, IEventProcessor *eventProcessor, TActorId sessionId, TV2Codec *codec = nullptr);
+
+        // True when there is XDC data to read: a direct destination, or a compressed block whose staging buffer
+        // is not full yet.
+        bool HasXdcReadPending() const;
         size_t PrepareXdcReadv(TIoVec *iov, size_t maxIov, size_t maxBytes);
-        void CommitXdcBytes(size_t n, IEventProcessor *eventProcessor, TActorId sessionId);
+        // Throws TExEventFormatError when a completed compressed block fails to expand into its destinations.
+        void CommitXdcBytes(size_t n, IEventProcessor *eventProcessor, TActorId sessionId, TV2Codec *codec = nullptr);
+
+        ui64 GetWireBytesMain() const { return WireBytesMain; }
+        ui64 GetLogicalBytesMain() const { return LogicalBytesMain; }
+        ui64 GetWireBytesXdc() const { return WireBytesXdc; }
+        ui64 GetLogicalBytesXdc() const { return LogicalBytesXdc; }
 
     private:
         TPerChannelQueue& GetQueue(ui16 channel) {
@@ -379,8 +425,20 @@ namespace NActors {
 
         TPendingEvent& CurrentEvent(TPerChannelQueue& queue);
         void ApplyXdcDeclare(TPendingEvent& ev, const char *data, size_t length);
-        void ApplyXdcPush(ui16 channel, TPendingEvent& ev, ui16 nbytes);
+        // Returns true when the PUSH completed the coverage of an open compressed XDC block.
+        bool ApplyXdcPush(ui16 channel, ui16 nbytes);
         void TryDeliver(TPerChannelQueue& queue, IEventProcessor *eventProcessor, TActorId sessionId);
+
+        // Processes one complete chunk at the front of `source` (Accum or an expanded kCompressedChunk), header
+        // included; `header` is a copy of its first bytes.
+        void ProcessChunk(const TChunkHeader& header, TRope& source, IEventProcessor *eventProcessor,
+            TActorId sessionId, TV2Codec *codec);
+        void ExpandCompressedChunk(const TChunkHeader& header, IEventProcessor *eventProcessor, TActorId sessionId,
+            TV2Codec *codec);
+        void OpenXdcBlock(const TChunkHeader& header, TRope& source);
+        bool IsXdcBlockOpen() const;
+        void ExpandXdcBlock(IEventProcessor *eventProcessor, TActorId sessionId, TV2Codec *codec);
+        void CreditXdc(ui16 channel, size_t bytes, IEventProcessor *eventProcessor, TActorId sessionId);
         static TRope Unshuffle(TPendingEvent& ev);
     };
 

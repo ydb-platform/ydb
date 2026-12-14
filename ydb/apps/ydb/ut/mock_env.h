@@ -17,7 +17,6 @@
 
 #include <util/stream/file.h>
 #include <util/generic/hash.h>
-#include <util/generic/maybe.h>
 #include <util/system/env.h>
 #include <util/folder/tempdir.h>
 #include <util/system/tempfile.h>
@@ -113,41 +112,22 @@ public:
         std::vector<std::pair<TString, Ydb::Scheme::Entry::Type>> Children;
     };
 
-    struct TCapabilityProbe {
-        TString ClientCapability;
-        TString ServerHint;
-        Ydb::StatusIds::StatusCode Status = Ydb::StatusIds::SUCCESS;
-    };
-
-    grpc::Status DescribePath(grpc::ServerContext* context, const Ydb::Scheme::DescribePathRequest* request,
-        Ydb::Scheme::DescribePathResponse* response) override {
-        if (!CapabilityProbe) {
-            return grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "");
-        }
-        CHECK_EXP(request->path() == TEST_DATABASE, "Unexpected capability probe path: " << request->path());
-        CheckClientMetadata(context, "x-ydb-client-capabilities", CapabilityProbe->ClientCapability);
-        if (CapabilityProbe->ServerHint) {
-            context->AddTrailingMetadata("x-ydb-server-hints", CapabilityProbe->ServerHint);
-        }
-        auto* operation = response->mutable_operation();
-        operation->set_ready(true);
-        operation->set_status(CapabilityProbe->Status);
-        if (CapabilityProbe->Status == Ydb::StatusIds::SUCCESS) {
-            Ydb::Scheme::DescribePathResult result;
-            result.mutable_self()->set_type(Ydb::Scheme::Entry::DATABASE);
-            operation->mutable_result()->PackFrom(result);
-        }
-        return grpc::Status::OK;
-    }
-
     grpc::Status ListDirectory(grpc::ServerContext* context, const Ydb::Scheme::ListDirectoryRequest* request, Ydb::Scheme::ListDirectoryResponse* response) override {
-        CheckClientMetadata(context, "x-ydb-database", TEST_DATABASE);
+        if (ExpectedDatabase) {
+            CheckClientMetadata(context, "x-ydb-database", ExpectedDatabase);
+        } else {
+            CheckNoClientMetadata(context, "x-ydb-database");
+        }
         if (Token) {
             CheckClientMetadata(context, "x-ydb-auth-ticket", Token);
         } else {
             CheckNoClientMetadata(context, "x-ydb-auth-ticket");
         }
         CheckAuthContext(context);
+        if (SupportExplicitItems) {
+            CheckClientMetadata(context, "x-ydb-client-capabilities", "explicit-export-items");
+            context->AddTrailingMetadata("x-ydb-server-hints", "explicit-export-items");
+        }
         Ydb::Scheme::ListDirectoryResult res;
         auto directory = Directories.find(request->path());
         if (directory == Directories.end()) {
@@ -167,7 +147,7 @@ public:
         }
         auto* operation = response->mutable_operation();
         operation->set_ready(true);
-        operation->set_status(Ydb::StatusIds::SUCCESS);
+        operation->set_status(ListDirectoryStatus);
         operation->mutable_result()->PackFrom(res);
         return grpc::Status();
     }
@@ -214,18 +194,22 @@ public:
 
     void ClearExpectations() override {
         ExpectedClientCert = Token = {};
+        ExpectedDatabase = TEST_DATABASE;
         Directories.clear();
-        CapabilityProbe.Clear();
+        SupportExplicitItems = false;
+        ListDirectoryStatus = Ydb::StatusIds::SUCCESS;
     }
 
     void ExpectClientCert(const TString& cert) {
         ExpectedClientCert = cert;
     }
 
+    Ydb::StatusIds::StatusCode ListDirectoryStatus = Ydb::StatusIds::SUCCESS;
+    TString ExpectedDatabase = TEST_DATABASE;
     TString Token;
     TString ExpectedClientCert;
     THashMap<TString, TDirectory> Directories;
-    TMaybe<TCapabilityProbe> CapabilityProbe;
+    bool SupportExplicitItems = false;
 };
 
 class TAuthImpl : public TMockGrpcServiceBase<Ydb::Auth::V1::AuthService::Service> {

@@ -167,7 +167,7 @@ bool ResolveFixedTokenValue(const TOauthCredentials& creds, TString& token, TStr
     if (!creds.GetToken().empty()) {
         token = creds.GetToken();
         if (!creds.GetTokenFile().empty()) {
-            BLOG_D("Both token and token_file are set, token will be used");
+            LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Both token and token_file are set, token will be used");
         }
         return true;
     }
@@ -254,7 +254,7 @@ bool TryBuildOAuth2ExchangeData(const NMvp::TOAuth2Exchange* tokenExchangeInfo,
     if (!tokenExchangeInfo->GetAud().empty()) {
         prepared.Audience = tokenExchangeInfo->GetAud(0);
         if (tokenExchangeInfo->AudSize() > 1) {
-            BLOG_D("Only first aud value is used for token " << tokenExchangeInfo->GetName());
+            LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Only first aud value is used for token " << tokenExchangeInfo->GetName());
         }
     }
     for (const auto& scope : tokenExchangeInfo->GetScope()) {

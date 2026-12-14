@@ -4,150 +4,92 @@
 #include <ydb/core/blobstorage/base/batched_vec.h>
 
 namespace NKikimr {
+
+    TMultiPutReply::TMultiPutReply(TEvBlobStorage::TEvVMultiPut::TPtr& ev, TOutOfSpaceStatus oosStatus,
+            TActorIDPtr skeletonFrontIDPtr, ::NMonitoring::TDynamicCounters::TCounterPtr counter, ui64 incarnationGuid)
+        : Items(ev->Get()->Record.ItemsSize())
+        , Event(ev)
+        , OOSStatus(oosStatus)
+        , SkeletonFrontIDPtr(std::move(skeletonFrontIDPtr))
+        , Counter(std::move(counter))
+        , IncarnationGuid(incarnationGuid)
+    {}
+
+    void TMultiPutReply::Send(const TActorContext& ctx, const TVDiskContextPtr& vCtx) {
+        NKikimrBlobStorage::TEvVMultiPut &vMultiPutRecord = Event->Get()->Record;
+        TVDiskID vdisk = VDiskIDFromVDiskID(vMultiPutRecord.GetVDiskID());
+
+        ui64 cookieValue;
+        ui64 *cookie = nullptr;
+        if (vMultiPutRecord.HasCookie()) {
+            cookieValue = vMultiPutRecord.GetCookie();
+            cookie = &cookieValue;
+        }
+
+        TInstant now = TAppData::TimeProvider->Now();
+        NKikimrBlobStorage::EPutHandleClass handleClass = vMultiPutRecord.GetHandleClass();
+        const NVDiskMon::TLtcHistoPtr &histoPtr = vCtx->Histograms.GetHistogram(handleClass);
+        ui64 bufferSizeBytes = Event->Get()->GetBufferBytes();
+        std::unique_ptr<TEvBlobStorage::TEvVMultiPutResult> vMultiPutResult =
+            std::make_unique<TEvBlobStorage::TEvVMultiPutResult>(NKikimrProto::OK, vdisk, cookie, now,
+                Event->Get()->GetCachedByteSize(), &vMultiPutRecord, SkeletonFrontIDPtr, Counter, histoPtr,
+                bufferSizeBytes, IncarnationGuid, TString());
+
+        for (ui64 idx = 0; idx < Items.size(); ++idx) {
+            const NKikimrBlobStorage::TVMultiPutItem& item = vMultiPutRecord.GetItems(idx);
+            const TItem& result = Items[idx];
+            ui64 itemCookie = item.GetCookie();
+            vMultiPutResult->AddVPutResult(result.Status, result.ErrorReason, LogoBlobIDFromLogoBlobID(item.GetBlobID()),
+                item.HasCookie() ? &itemCookie : nullptr, 0, result.WrittenBeyondBarrier);
+        }
+
+        vMultiPutResult->Record.SetStatusFlags(OOSStatus.Flags);
+
+        SendVDiskResponse(ctx, Event->Sender, vMultiPutResult.release(), Event->Cookie, vCtx, handleClass);
+    }
+
     namespace NPrivate {
-
         class TBufferVMultiPutActor : public TActorBootstrapped<TBufferVMultiPutActor> {
-            friend TActorBootstrapped<TBufferVMultiPutActor>;
-
-            struct TItem {
-                NKikimrProto::EReplyStatus Status = NKikimrProto::UNKNOWN;
-                TString ErrorReason;
-                TLogoBlobID BlobId;
-                ui64 Cookie = 0;
-                ui32 StatusFlags = 0;
-                bool Received = false;
-                bool HasCookie = false;
-                bool WrittenBeyondBarrier;
-
-                TString ToString() const {
-                    return TStringBuilder()
-                        << "{"
-                        << " Status# " << NKikimrProto::EReplyStatus_Name(Status)
-                        << " ErrorReason# " << '"' << EscapeC(ErrorReason) << '"'
-                        << " BlobId# " << BlobId.ToString()
-                        << " HasCookie# " << HasCookie
-                        << " Cookie# " << Cookie
-                        << " StatusFlags# " << NPDisk::StatusFlagsToString(StatusFlags)
-                        << " Received# " << Received
-                        << " WrittenBeyondBarrier# " << WrittenBeyondBarrier
-                        << " }";
-                }
-            };
-
-            TBatchedVec<TItem> Items;
-            ui64 ReceivedResults;
-            TActorIDPtr SkeletonFrontIDPtr;
-            ::NMonitoring::TDynamicCounters::TCounterPtr MultiPutResMsgsPtr;
-
-            TEvBlobStorage::TEvVMultiPut::TPtr Event;
             TActorId LeaderId;
-            TOutOfSpaceStatus OOSStatus;
-
-            const ui64 IncarnationGuid;
-
-            TIntrusivePtr<TVDiskContext> VCtx;
+            std::unique_ptr<TMultiPutReply> Reply;
+            TVDiskContextPtr VCtx;
+            size_t ReceivedResults = 0;
 
         public:
-            TBufferVMultiPutActor(TActorId leaderId, const TBatchedVec<NKikimrProto::EReplyStatus> &statuses,
-                    TOutOfSpaceStatus oosStatus, TEvBlobStorage::TEvVMultiPut::TPtr &ev,
-                    TActorIDPtr skeletonFrontIDPtr, ::NMonitoring::TDynamicCounters::TCounterPtr multiPutResMsgsPtr,
-                    ui64 incarnationGuid, TIntrusivePtr<TVDiskContext>& vCtx)
-                : TActorBootstrapped()
-                , Items(ev->Get()->Record.ItemsSize())
-                , ReceivedResults(0)
-                , SkeletonFrontIDPtr(skeletonFrontIDPtr)
-                , MultiPutResMsgsPtr(multiPutResMsgsPtr)
-                , Event(ev)
-                , LeaderId(leaderId)
-                , OOSStatus(oosStatus)
-                , IncarnationGuid(incarnationGuid)
-                , VCtx(vCtx)
-            {
-                Y_VERIFY_S(statuses.size() == Items.size(), VCtx->VDiskLogPrefix);
-                for (ui64 idx = 0; idx < Items.size(); ++idx) {
-                    Items[idx].Status = statuses[idx];
+            TBufferVMultiPutActor(TActorId leaderId, std::unique_ptr<TMultiPutReply> reply, TVDiskContextPtr vCtx)
+                : LeaderId(leaderId)
+                , Reply(std::move(reply))
+                , VCtx(std::move(vCtx))
+            {}
+
+            void Bootstrap() {
+                for (TMultiPutReply::TItem& item : Reply->Items) {
+                    if (item.Status != NKikimrProto::OK) {
+                        item.Received = true;
+                        ++ReceivedResults;
+                    }
                 }
+                Become(&TThis::StateWait);
             }
 
         private:
-            void SendResponseAndDie(const TActorContext &ctx) {
-                NKikimrBlobStorage::TEvVMultiPut &vMultiPutRecord = Event->Get()->Record;
-                TVDiskID vdisk = VDiskIDFromVDiskID(vMultiPutRecord.GetVDiskID());
-
-                ui64 cookieValue;
-                ui64 *cookie = nullptr;
-                if (vMultiPutRecord.HasCookie()) {
-                    cookieValue = vMultiPutRecord.GetCookie();
-                    cookie = &cookieValue;
-                }
-
-                TInstant now = TAppData::TimeProvider->Now();
-                auto handleClass = Event->Get()->Record.GetHandleClass();
-                const NVDiskMon::TLtcHistoPtr &histoPtr = VCtx->Histograms.GetHistogram(handleClass);
-                const ui64 bufferSizeBytes = Event->Get()->GetBufferBytes();
-                auto vMultiPutResult = std::make_unique<TEvBlobStorage::TEvVMultiPutResult>(NKikimrProto::OK, vdisk, cookie,
-                    now, Event->Get()->GetCachedByteSize(), &vMultiPutRecord, SkeletonFrontIDPtr, MultiPutResMsgsPtr,
-                    histoPtr, bufferSizeBytes, IncarnationGuid, TString());
-
-                for (ui64 idx = 0; idx < Items.size(); ++idx) {
-                    TItem &result = Items[idx];
-                    vMultiPutResult->AddVPutResult(result.Status, result.ErrorReason, result.BlobId,
-                        result.HasCookie ? &result.Cookie : nullptr, result.StatusFlags, result.WrittenBeyondBarrier);
-                }
-
-                vMultiPutResult->Record.SetStatusFlags(OOSStatus.Flags);
-
-                SendVDiskResponse(ctx, Event->Sender, vMultiPutResult.release(), Event->Cookie, VCtx, Event->Get()->Record.GetHandleClass());
-                PassAway();
-            }
-
-            void Handle(TEvVMultiPutItemResult::TPtr &ev, const TActorContext &ctx) {
-                TLogoBlobID blobId = ev->Get()->BlobId;
-                ui64 idx = ev->Get()->ItemIdx;
-                Y_VERIFY_S(idx < Items.size(), VCtx->VDiskLogPrefix
-                    << "itemIdx# " << idx << " ItemsSize# " << (ui64)Items.size());
-
-                TItem &item = Items[idx];
-                Y_VERIFY_S(blobId == item.BlobId, VCtx->VDiskLogPrefix
-                    << "itemIdx# " << idx << " blobId# " << blobId.ToString() << " item# " << item.ToString());
-
-                Y_VERIFY_S(!item.Received, VCtx->VDiskLogPrefix
-                    << "itemIdx# " << idx << " item# " << item.ToString());
-
+            void Handle(TEvVMultiPutItemResult::TPtr& ev, const TActorContext& ctx) {
+                TEvVMultiPutItemResult& msg = *ev->Get();
+                ui64 idx = msg.ItemIdx;
+                Y_VERIFY_S(idx < Reply->Items.size(), VCtx->VDiskLogPrefix << " itemIdx# " << idx);
+                TLogoBlobID blobId = LogoBlobIDFromLogoBlobID(Reply->Event->Get()->Record.GetItems(idx).GetBlobID());
+                TMultiPutReply::TItem& item = Reply->Items[idx];
+                Y_VERIFY_S(blobId == msg.BlobId && !item.Received, VCtx->VDiskLogPrefix << " itemIdx# " << idx
+                    << " expected# " << blobId << " got# " << msg.BlobId << " received# " << item.Received);
                 item.Received = true;
-                item.Status = ev->Get()->Status;
-                item.ErrorReason = ev->Get()->ErrorReason;
-                item.WrittenBeyondBarrier = ev->Get()->WrittenBeyondBarrier;
+                item.Status = msg.Status;
+                item.ErrorReason = std::move(msg.ErrorReason);
+                item.WrittenBeyondBarrier = msg.WrittenBeyondBarrier;
 
-                ReceivedResults++;
-
-                if (ReceivedResults == Items.size()) {
-                    SendResponseAndDie(ctx);
+                if (++ReceivedResults == Reply->Items.size()) {
+                    Reply->Send(ctx, VCtx);
+                    PassAway();
                 }
-            }
-
-            void Bootstrap() {
-                NKikimrBlobStorage::TEvVMultiPut &record = Event->Get()->Record;
-
-                for (ui64 idx = 0; idx < record.ItemsSize(); ++idx) {
-                    auto &recItem = record.GetItems(idx);
-                    TItem &item = Items[idx];
-
-                    TLogoBlobID blobId = LogoBlobIDFromLogoBlobID(recItem.GetBlobID());
-                    item.BlobId = blobId;
-
-                    item.HasCookie = recItem.HasCookie();
-                    if (item.HasCookie) {
-                        item.Cookie = recItem.GetCookie();
-                    }
-
-                    if (item.Status != NKikimrProto::OK) {
-                        item.Received = true;
-                        ReceivedResults++;
-                    }
-                }
-
-                Become(&TThis::StateWait);
             }
 
             void PassAway() override {
@@ -163,12 +105,8 @@ namespace NKikimr {
 
     } // NPrivate
 
-    IActor* CreateSkeletonVMultiPutActor(TActorId leaderId, const TBatchedVec<NKikimrProto::EReplyStatus> &statuses,
-            TOutOfSpaceStatus oosStatus, TEvBlobStorage::TEvVMultiPut::TPtr &ev,
-            TActorIDPtr skeletonFrontIDPtr, ::NMonitoring::TDynamicCounters::TCounterPtr counterPtr,
-            ui64 incarnationGuid, TIntrusivePtr<TVDiskContext>& vCtx) {
-        return new NPrivate::TBufferVMultiPutActor(leaderId, statuses, oosStatus, ev,
-                skeletonFrontIDPtr, counterPtr, incarnationGuid, vCtx);
+    IActor* CreateSkeletonVMultiPutActor(TActorId leaderId, std::unique_ptr<TMultiPutReply> reply, TVDiskContextPtr vCtx) {
+        return new NPrivate::TBufferVMultiPutActor(leaderId, std::move(reply), std::move(vCtx));
     }
 
 } // NKikimr

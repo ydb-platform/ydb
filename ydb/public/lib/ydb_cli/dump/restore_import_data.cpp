@@ -580,20 +580,8 @@ class TTableRows {
         return rows;
     }
 
-    template <typename T>
-    static auto FindPartition(T& rows, const TKey& key) {
-        Y_ENSURE(!rows.empty());
-        auto it = rows.begin();
-
-        while (it != rows.end() && !(key < it->first)) {
-            ++it;
-        }
-
-        return it;
-    }
-
     static auto Add(TRows& emplaceTo, TKey&& key, NPrivate::TLine&& record) {
-        auto it = FindPartition(emplaceTo, key);
+        auto it = emplaceTo.upper_bound(key);
         Y_ENSURE(it != emplaceTo.end());
 
         auto& rows = it->second;
@@ -626,7 +614,7 @@ public:
             return MemSize == 0;
         }
 
-        auto it = FindPartition(ByPartition, key);
+        auto it = ByPartition.upper_bound(key);
         Y_ENSURE(it != ByPartition.end());
 
         if (it->second.RecordsSize() + record.size() >= batchSize) {

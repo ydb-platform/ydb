@@ -14,13 +14,13 @@ namespace NKikimr {
     // THullOsirisActor
     ////////////////////////////////////////////////////////////////////////////
     struct TLogoBlobFilterForOsiris {
-        TLogoBlobFilterForOsiris(TIntrusivePtr<THullCtx> hullCtx, TBarriersSnapshot&& bsnap)
+        TLogoBlobFilterForOsiris(TIntrusivePtr<THullCtx> hullCtx, NBarriers::TMemViewSnap barriersMemViewSnap)
             : HullCtx(hullCtx)
-            , BarriersSnap(std::move(bsnap))
+            , BarriersMemViewSnap(std::move(barriersMemViewSnap))
         {}
 
         void BuildBarriersEssence() {
-            BarriersEssence = BarriersSnap.CreateEssence(HullCtx);
+            BarriersEssence = NGcOpt::TBarriersEssence::Create(HullCtx, std::move(BarriersMemViewSnap));
         }
 
         bool Check(const TKeyLogoBlob &key, const TMemRecLogoBlob &memRec, bool allowKeepFlags) const {
@@ -28,7 +28,7 @@ namespace NKikimr {
         }
 
         TIntrusivePtr<THullCtx> HullCtx;
-        TBarriersSnapshot BarriersSnap;
+        NBarriers::TMemViewSnap BarriersMemViewSnap;
         TIntrusivePtr<TBarriersSnapshot::TBarriersEssence> BarriersEssence;
     };
 
@@ -51,6 +51,7 @@ namespace NKikimr {
             , Filter(filter)
             , CurIt(HullCtx, &Snapshot)
         {
+            Snapshot.FreshSnap.ReleaseIndexRegistrations();
             CurIt.SeekToFirst();
         }
 
@@ -233,17 +234,19 @@ namespace NKikimr {
                 const TActorId &parentId,
                 const TActorId &skeletonId,
                 TIntrusivePtr<TBlobStorageGroupInfo> groupInfo,
-                THullDsSnap &&fullSnap,
+                const THullCtxPtr& hullCtx,
+                TLogoBlobsSnapshot&& logoBlobsSnap,
+                NBarriers::TMemViewSnap barriersMemViewSnap,
                 ui64 confirmedLsn,
                 ui64 anubisOsirisMaxInFly)
             : TActorBootstrapped<THullOsirisActor>()
-            , HullCtx(fullSnap.HullCtx)
+            , HullCtx(hullCtx)
             , ConfirmedLsn(confirmedLsn)
             , NotifyId(notifyId)
             , ParentId(parentId)
             , SkeletonId(skeletonId)
-            , LogoBlobFilter(std::make_shared<TLogoBlobFilterForOsiris>(HullCtx, std::move(fullSnap.BarriersSnap)))
-            , Saviour(HullCtx, std::move(groupInfo), std::move(fullSnap.LogoBlobsSnap), LogoBlobFilter)
+            , LogoBlobFilter(std::make_shared<TLogoBlobFilterForOsiris>(HullCtx, std::move(barriersMemViewSnap)))
+            , Saviour(HullCtx, std::move(groupInfo), std::move(logoBlobsSnap), LogoBlobFilter)
             , MaxInFly(anubisOsirisMaxInFly)
         {}
     };
@@ -257,10 +260,13 @@ namespace NKikimr {
             const TActorId &parentId,
             const TActorId &skeletonId,
             TIntrusivePtr<TBlobStorageGroupInfo> groupInfo,
-            THullDsSnap &&fullSnap,
+            const THullCtxPtr& hullCtx,
+            TLogoBlobsSnapshot&& logoBlobsSnap,
+            NBarriers::TMemViewSnap barriersMemViewSnap,
             ui64 confirmedLsn,
             ui64 maxInFly) {
-        return new THullOsirisActor(notifyId, parentId, skeletonId, std::move(groupInfo), std::move(fullSnap), confirmedLsn, maxInFly);
+        return new THullOsirisActor(notifyId, parentId, skeletonId, std::move(groupInfo), hullCtx,
+            std::move(logoBlobsSnap), std::move(barriersMemViewSnap), confirmedLsn, maxInFly);
     }
 
 } // NKikimr

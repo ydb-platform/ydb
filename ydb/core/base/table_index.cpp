@@ -1,4 +1,5 @@
-#include "table_index.h"
+#include <ydb/core/base/table_index.h>
+#include <ydb/core/base/appdata.h>
 
 #include <util/string/cast.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
@@ -346,13 +347,15 @@ bool DoesIndexSupportTTL(NKikimrSchemeOp::EIndexType indexType) {
         case NKikimrSchemeOp::EIndexTypeGlobalAsync:
             return true;
         case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
+            return AppData()->FeatureFlags.GetEnableVectorIndexTtl();
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance:
+        case NKikimrSchemeOp::EIndexTypeGlobalJsonCompact:
+            return AppData()->FeatureFlags.GetEnableFulltextIndexTtl();
         case NKikimrSchemeOp::EIndexTypeGlobalHnsw:
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
         case NKikimrSchemeOp::EIndexTypeGlobalJson:
-        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
-        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance:
-        case NKikimrSchemeOp::EIndexTypeGlobalJsonCompact:
             return false;
         default:
             Y_DEBUG_ABORT_S(InvalidIndexType(indexType));

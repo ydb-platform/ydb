@@ -1247,6 +1247,10 @@ public:
         YQL_ENSURE(IsYqlSource(Source_));
     }
 
+    TString GetOpName() const override {
+        return "YqlSubLink";
+    }
+
     bool DoInit(TContext& ctx, ISource* src) override {
         if (!Source_->Init(ctx, src) ||
             !Init(ctx, src, Variant_)) {

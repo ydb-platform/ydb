@@ -43,6 +43,7 @@ TString EBalancerTypeName(EBalancerType value) {
         case EBalancerType::Manual: return "Manual";
         case EBalancerType::Storage: return "Storage";
         case EBalancerType::ScatterNamed: return "Named";
+        case EBalancerType::ScatterDataCenter: return "DataCenter";
     }
 }
 
@@ -130,6 +131,10 @@ bool TNodeFilter::IsAllowedDataCenter(TDataCenterId dc) const {
 }
 
 bool TNodeFilter::IsAllowedPile(TBridgePileId pile) const {
+    if (BackupPileId) {
+        const auto* pileInfo = Hive->FindBackupPile(BackupPileId, BackupPileAddedGeneration);
+        return pile == BackupPileId && pileInfo && NBridge::PileStateTraits(pileInfo->State).AllowsConnection;
+    }
     if (MustBePrimaryPile && Hive->GetBridgeTabletPlacement() == NKikimrConfig::THiveConfig::PRIMARY_PILE_ONLY) {
         return Hive->IsPrimaryPile(pile);
     }
@@ -226,7 +231,6 @@ const std::unordered_map<TTabletTypes::EType, TString> TABLET_TYPE_SHORT_NAMES =
                                                                                   {TTabletTypes::BlockStoreDiskRegistry, "BDR"},
                                                                                   {TTabletTypes::BackupController, "BCT"},
                                                                                   {TTabletTypes::WasmCompileController, "WCC"},
-                                                                                  {TTabletTypes::CdcAggregator, "CA"},
                                                                                  };
 
 const std::unordered_map<TString, TTabletTypes::EType> TABLET_TYPE_BY_SHORT_NAME = MakeReverseMap(TABLET_TYPE_SHORT_NAMES);

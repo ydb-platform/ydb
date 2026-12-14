@@ -1,8 +1,11 @@
 import pytest
+import yatest.common
 import ydb as ydbs
 
-from ydb.tests.library.common.wait_for import wait_for
+from ydb.tests.datashard.lib.vector_index import wait_for_index
+from ydb.tests.library.common.wait_for import wait_for, wait_for_and_assert
 from ydb.tests.library.compatibility.fixtures import RollingUpgradeAndDowngradeFixture
+from ydb.tests.library.harness.param_constants import ydb_cli_path
 from ydb.tests.oss.ydb_sdk_import import ydb
 
 
@@ -255,3 +258,75 @@ class TestVectorIndex(RollingUpgradeAndDowngradeFixture):
             tested_variants += len(step_variants)
 
         assert tested_variants == len(variants), "Not all vector index variants were tested"
+
+
+class TestVectorIndexTTL(RollingUpgradeAndDowngradeFixture):
+    @pytest.fixture(autouse=True)
+    def setup(self):
+        if min(self.versions) < (27, 1):
+            pytest.skip("Vector index TTL requires 27.1 or newer")
+        yield from self.setup_cluster(extra_feature_flags=["enable_vector_index", "enable_vector_index_ttl"])
+
+    def test_ttl_with_vector_index(self):
+        with ydb.QuerySessionPool(self.driver) as pool:
+            pool.execute_with_retries("""
+                CREATE TABLE ttl_vectors (
+                    key Uint64 NOT NULL, embedding String, expires Timestamp, PRIMARY KEY (key)
+                );
+            """)
+            pool.execute_with_retries("""
+                $vec = ($x) -> { RETURN Untag(Knn::ToBinaryStringFloat([$x, 0.0f]), "FloatVector"); };
+                UPSERT INTO ttl_vectors (key, embedding, expires) VALUES
+                    (1, $vec(1.0f), Timestamp("2000-01-01T00:00:00Z")),
+                    (2, $vec(2.0f), CurrentUtcTimestamp() + Interval("P1D")),
+                    (3, $vec(3.0f), NULL),
+                    (4, $vec(4.0f), NULL);
+            """)
+            pool.execute_with_retries("""
+                ALTER TABLE ttl_vectors ADD INDEX by_embedding GLOBAL USING vector_kmeans_tree
+                    ON (embedding) COVER (embedding)
+                    WITH (distance=euclidean, vector_type=float, vector_dimension=2, levels=1, clusters=2);
+            """)
+
+        # Cover the distance column and visit both clusters so stale posting rows are visible.
+        index_query = """
+            PRAGMA ydb.KMeansTreeSearchTopSize = "2";
+            SELECT key FROM ttl_vectors VIEW by_embedding
+            ORDER BY Knn::EuclideanDistance(embedding, Knn::ToBinaryStringFloat([0.0f, 0.0f]))
+            LIMIT 10;
+        """
+
+        def keys(pool, query):
+            return sorted(row.key for row in pool.execute_with_retries(query)[0].rows)
+
+        base_query = "SELECT key FROM ttl_vectors"
+        posting_query = "SELECT key FROM `ttl_vectors/by_embedding/indexImplPostingTable`"
+        expected = [1, 2, 3, 4]
+        fully_upgraded = len(self.cluster.nodes)
+        for step, _ in enumerate(self.roll()):
+            with ydb.QuerySessionPool(self.driver) as pool:
+                assert keys(pool, base_query) == expected
+                if step == 0:
+                    assert wait_for_index(lambda: keys(pool, index_query)) == expected
+                    continue
+                if step in (fully_upgraded, 2 * fully_upgraded):
+                    assert keys(pool, posting_query) == expected
+                if step == fully_upgraded:
+                    cli = [ydb_cli_path(), "-e", self.endpoint, "-d", self.database_path]
+                    yatest.common.execute(
+                        cli + ["table", "ttl", "set", "--column", "expires", "--run-interval", "15m", "ttl_vectors"]
+                    )
+                    expected = [2, 3, 4]
+                elif step == 2 * fully_upgraded:
+                    pool.execute_with_retries("""
+                        UPDATE ttl_vectors SET expires = Timestamp("2000-01-01T00:00:00Z") WHERE key = 2ul;
+                    """)
+                    expected = [3, 4]
+                if step in (fully_upgraded, 2 * fully_upgraded):
+                    wait_for_and_assert(
+                        lambda: keys(pool, base_query),
+                        expected,
+                        timeout_seconds=180 if step == fully_upgraded else 20 * 60,
+                    )
+                    assert keys(pool, posting_query) == expected
+                assert keys(pool, index_query) == expected

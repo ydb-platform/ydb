@@ -4,6 +4,7 @@ option cc_enable_arenas = true;
 import "ydb/public/api/protos/annotations/sensitive.proto";
 import "ydb/public/api/protos/annotations/validation.proto";
 import "ydb/public/api/protos/ydb_operation.proto";
+import "ydb/public/api/protos/ydb_scheme.proto";
 
 import "google/protobuf/timestamp.proto";
 
@@ -75,6 +76,10 @@ message YdbDumpFormat {
 }
 
 message ParquetFormat {
+    // The maximum number of rows in a row group. A row group is also closed when its data
+    // would exceed the server's limit (32 MB by default: the export batch size, or an eighth
+    // of the restore read buffer if that is smaller, so that a restore with the same settings
+    // can hold the group).
     uint32 row_group_size = 1 [(value) = "[1; 10000000]"];
 }
 
@@ -112,6 +117,11 @@ message ExportToS3Settings {
             * The anonymized path for an encrypted export
         */
         string destination_prefix = 2;
+
+        // ExportItemsToS3 only. A derived destination may move in the schema
+        // mapping if occupied. A nonzero type must match the resolved entry.
+        bool destination_inherited = 3;
+        Ydb.Scheme.Entry.Type expected_type = 4;
     }
 
     string endpoint = 1 [(required) = true];
@@ -223,6 +233,11 @@ message ExportToFsSettings {
             * The anonymized path for an encrypted export
         */
         string destination_path = 2;
+
+        // ExportItemsToFs only. A derived destination may move in the schema
+        // mapping if occupied. A nonzero type must match the resolved entry.
+        bool destination_inherited = 3;
+        Ydb.Scheme.Entry.Type expected_type = 4;
     }
 
     // Base path on FS where to write all export items

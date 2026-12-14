@@ -207,6 +207,12 @@ bool IsDeviceBrokenError(const NProto::TError& e)
            e.GetMessage() == DeviceBrokenErrorMessage;
 }
 
+bool IsCoordinatorFailedError(const NProto::TError& e)
+{
+    return e.GetCode() == E_REJECTED &&
+           e.GetMessage() == CoordinatorFailedErrorMessage;
+}
+
 bool IsNeverRetriableError(const NProto::TError& e)
 {
     constexpr EWellKnownResultCodes NeverRetriableErrors[] = {
@@ -322,6 +328,11 @@ NProto::TError MakeTabletIsDeadError(ui32 code, const TSourceLocation& location)
 NProto::TError MakeCanNotAcquireDataError()
 {
     return MakeError(E_REJECTED, TString(CantAcquireDataErrorMessage));
+}
+
+NProto::TError MakeCoordinatorFailedError()
+{
+    return MakeError(E_REJECTED, TString(CoordinatorFailedErrorMessage));
 }
 
 }   // namespace NYdb::NBS

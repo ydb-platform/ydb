@@ -1,20 +1,161 @@
-#include "run_ydb.h"
+#include "mock_env.h"
 
 #include <util/string/split.h>
 
 #include <library/cpp/testing/common/env.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <ydb/public/lib/ydb_cli/dump/dump.h>
+#include <ydb/public/lib/ydb_cli/dump/files/files.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
 #include <ydb/public/api/protos/ydb_table.pb.h>
+#include <ydb/public/api/grpc/ydb_cms_v1.grpc.pb.h>
 
 #include <util/stream/file.h>
+#include <util/string/cast.h>
 #include <util/string/printf.h>
 
 #include <google/protobuf/text_format.h>
 
+#include <atomic>
+
+namespace {
+
+class TDatabaseRestoreScheme : public TSchemeImpl {
+public:
+    grpc::Status DescribePath(grpc::ServerContext*, const Ydb::Scheme::DescribePathRequest* request, Ydb::Scheme::DescribePathResponse* response) override {
+        CHECK_EXP(request->path() == "/", "Incorrect restore destination: " << request->path());
+        Ydb::Scheme::DescribePathResult result;
+        result.mutable_self()->set_name("/");
+        result.mutable_self()->set_type(Ydb::Scheme::Entry::DIRECTORY);
+        response->mutable_operation()->set_ready(true);
+        response->mutable_operation()->set_status(Ydb::StatusIds::SUCCESS);
+        response->mutable_operation()->mutable_result()->PackFrom(result);
+        return grpc::Status::OK;
+    }
+
+    grpc::Status ModifyPermissions(grpc::ServerContext* context, const Ydb::Scheme::ModifyPermissionsRequest* request, Ydb::Scheme::ModifyPermissionsResponse* response) override {
+        ++PermissionsCalls;
+        CHECK_EXP(request->path() == Target, "Incorrect ACL target: " << request->path());
+        CheckClientMetadata(context, "x-ydb-database", Target);
+        response->mutable_operation()->set_ready(true);
+        response->mutable_operation()->set_status(Ydb::StatusIds::SUCCESS);
+        return grpc::Status::OK;
+    }
+
+    grpc::Status MakeDirectory(grpc::ServerContext* context, const Ydb::Scheme::MakeDirectoryRequest* request, Ydb::Scheme::MakeDirectoryResponse* response) override {
+        ++ContentCalls;
+        CHECK_EXP(request->path() == Target + "/orders", "Incorrect content target: " << request->path());
+        CheckClientMetadata(context, "x-ydb-database", Target);
+        response->mutable_operation()->set_ready(true);
+        response->mutable_operation()->set_status(Ydb::StatusIds::SUCCESS);
+        return grpc::Status::OK;
+    }
+
+    TString Target = TEST_DATABASE + "/tenant";
+    std::atomic<size_t> PermissionsCalls{0};
+    std::atomic<size_t> ContentCalls{0};
+};
+
+class TDatabaseRestoreCms : public TMockGrpcServiceBase<Ydb::Cms::V1::CmsService::Service> {
+public:
+    grpc::Status CreateDatabase(grpc::ServerContext*, const Ydb::Cms::CreateDatabaseRequest* request, Ydb::Cms::CreateDatabaseResponse* response) override {
+        CHECK_EXP(request->path() == TEST_DATABASE + "/tenant", "Incorrect database target: " << request->path());
+        response->mutable_operation()->set_ready(true);
+        response->mutable_operation()->set_status(Ydb::StatusIds::ALREADY_EXISTS);
+        return grpc::Status::OK;
+    }
+};
+
+class TDatabaseRestoreFixture : public TCliTestFixture {
+    void AddServices() override {
+        AddService<TDiscoveryImpl>("localhost", FromString<ui16>(TStringBuf(GetAddress()).RNextTok(':')));
+        AddService<TDatabaseRestoreScheme>();
+        AddService<TDatabaseRestoreCms>();
+    }
+};
+
+} // namespace
+
 Y_UNIT_TEST_SUITE(YdbDump) {
+
+Y_UNIT_TEST_F(DumpRejectsEmptyAndParentPaths, TCliTestFixture) {
+    NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(GetAddress()).SetDatabase(TEST_DATABASE));
+    NYdb::NDump::TClient client(driver);
+    TTempDir temp;
+    const auto output = TFsPath(temp.Name()).Child("dump");
+    for (const TString path : {"", "..", "../other", "dir/..", "dir/../other", "/Root/tenant/.."}) {
+        const auto result = client.Dump(path, output.GetPath(), NYdb::NDump::TDumpSettings().Database(TEST_DATABASE));
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::BAD_REQUEST, path);
+        UNIT_ASSERT(!output.Exists());
+    }
+}
+
+Y_UNIT_TEST_F(DumpPreservesEmptyDatabaseSourceAndExclusions, TCliTestFixture) {
+    const TString source = TString(TStringBuf(TEST_DATABASE).SubStr(1)) + "/orders";
+    Service<TSchemeImpl>().ExpectListDirectory(source, Ydb::Scheme::Entry::TABLE);
+    NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(GetAddress()).SetDatabase(TEST_DATABASE));
+    NYdb::NDump::TClient client(driver);
+    TTempDir dump;
+    const auto result = client.Dump("/" + source, dump.Name(),
+        NYdb::NDump::TDumpSettings().SchemaOnly(true).ExclusionPatterns({TRegExMatch(("^" + source + "$").c_str())}));
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    UNIT_ASSERT(!TFsPath(dump.Name()).Child("orders").Exists());
+    CheckExpectations();
+}
+
+Y_UNIT_TEST_F(RestoreEmptyDirectoryToRoot, TDatabaseRestoreFixture) {
+    Service<TDatabaseRestoreScheme>().ExpectListDirectory("/");
+    NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(GetAddress()).SetDatabase(TEST_DATABASE));
+    NYdb::NDump::TClient client(driver);
+    TTempDir dump;
+    UNIT_ASSERT_VALUES_EQUAL(client.Restore(dump.Name(), "/", NYdb::NDump::TRestoreSettings().DryRun(true)).GetStatus(),
+        NYdb::EStatus::SUCCESS);
+    CheckExpectations();
+}
+
+Y_UNIT_TEST_F(DatabaseRestoreUsesOneTarget, TDatabaseRestoreFixture) {
+    using namespace NYdb::NDump;
+    TTempDir dump;
+    const TFsPath path(dump.Name());
+    for (const auto* file : {&NFiles::CreateUser(), &NFiles::CreateGroup(), &NFiles::AlterGroup(), &NFiles::Permissions()}) {
+        TFileOutput(path.Child(file->FileName)).Write("");
+    }
+    TFileOutput(path.Child(NFiles::Database().FileName)).Write(Sprintf("path: \"%s/tenant\" resources {}", TEST_DATABASE.c_str()));
+    path.Child("orders").MkDirs();
+    TFileOutput(path.Child("orders").Child(NFiles::Empty().FileName)).Write("");
+
+    for (const bool relative : {false, true}) {
+        for (const bool withContent : {false, true}) {
+            auto& scheme = Service<TDatabaseRestoreScheme>();
+            scheme.ClearExpectations();
+            scheme.PermissionsCalls = scheme.ContentCalls = 0;
+            const TString database = relative ? "tenant" : scheme.Target;
+            const TString sourceDatabase = TEST_DATABASE + "/source";
+            scheme.ExpectedDatabase = sourceDatabase;
+            scheme.ExpectListDirectory("/").ExpectChild("/", TString(TStringBuf(TEST_DATABASE).SubStr(1)), Ydb::Scheme::Entry::DATABASE);
+            NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(GetAddress()).SetDatabase(sourceDatabase));
+            TClient client(driver);
+            const auto result = client.RestoreDatabase(path.GetPath(), TRestoreDatabaseSettings().Database(database).WithContent(withContent));
+            UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NYdb::EStatus::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(scheme.PermissionsCalls.load(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(scheme.ContentCalls.load(), withContent ? 1 : 0);
+            CheckExpectations();
+        }
+    }
+}
+
+Y_UNIT_TEST_F(RestorePropagatesRootLookupError, TCliTestFixture) {
+    Service<TSchemeImpl>().ExpectedDatabase = "tenant";
+    Service<TSchemeImpl>().ListDirectoryStatus = Ydb::StatusIds::UNAUTHORIZED;
+    Service<TSchemeImpl>().ExpectListDirectory("/");
+    NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(GetAddress()).SetDatabase("tenant"));
+    NYdb::NDump::TClient client(driver);
+    UNIT_ASSERT_VALUES_EQUAL(client.Restore("unused", "relative").GetStatus(), NYdb::EStatus::UNAUTHORIZED);
+    CheckExpectations();
+}
 
 Y_UNIT_TEST(NotNullTypeDump) {
     const char* tableName = "TableWithNotNullTypeForDump";
@@ -75,6 +216,59 @@ Y_UNIT_TEST(NotNullTypeDump) {
     UNIT_ASSERT_VALUES_EQUAL(column_flags[1].IsOptionalType, false);
     UNIT_ASSERT_VALUES_EQUAL(column_flags[2].HasNullFlag,    false);
     UNIT_ASSERT_VALUES_EQUAL(column_flags[2].IsOptionalType, true);
+
+    NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(GetYdbEndpoint()).SetDatabase(GetYdbDatabase()));
+    NYdb::NDump::TClient client(driver);
+    UNIT_ASSERT_VALUES_EQUAL(client.Dump("/", (GetOutputPath() / "outside").GetPath(),
+        NYdb::NDump::TDumpSettings().Database(GetYdbDatabase())).GetStatus(), NYdb::EStatus::INTERNAL_ERROR);
+    RunYdb({"yql", "-s", Sprintf("UPSERT INTO %s (k, v, ov) VALUES (1u, 'value', NULL);", tableName)}, {});
+    const auto expected = RunYdb({"yql", "-s", Sprintf("SELECT k, v, ov FROM %s;", tableName)}, {});
+    for (const bool absolute : {false, true}) {
+        const TString name = absolute ? "DumpAbsolute" : "DumpRelative";
+        const auto tableDumpPath = GetOutputPath() / name;
+        const TString source = absolute ? GetYdbDatabase() + "/" + tableName : TString(tableName);
+        auto dumpResult = client.Dump(source, tableDumpPath.GetPath(),
+            NYdb::NDump::TDumpSettings().Database(GetYdbDatabase()));
+        UNIT_ASSERT_C(dumpResult.IsSuccess(), dumpResult.GetIssues().ToString());
+        const TString destination = name + "Restored" + (absolute ? "/." : "/");
+        auto restoreResult = client.Restore(tableDumpPath.GetPath(), destination);
+        UNIT_ASSERT_C(restoreResult.IsSuccess(), restoreResult.GetIssues().ToString());
+        auto schemaResult = client.Restore(tableDumpPath.GetPath(), destination, NYdb::NDump::TRestoreSettings().DryRun(true));
+        UNIT_ASSERT_C(schemaResult.IsSuccess(), schemaResult.GetIssues().ToString());
+        auto replaceResult = client.Restore(tableDumpPath.GetPath(), destination,
+            NYdb::NDump::TRestoreSettings().Replace(true).VerifyExistence(true));
+        UNIT_ASSERT_C(replaceResult.IsSuccess(), replaceResult.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(client.Restore(tableDumpPath.GetPath(), name + "Restored/../" + name + "Restored",
+            NYdb::NDump::TRestoreSettings().Replace(true).VerifyExistence(true)).GetStatus(), NYdb::EStatus::BAD_REQUEST);
+        UNIT_ASSERT_VALUES_EQUAL(
+            RunYdb({"yql", "-s", Sprintf("SELECT k, v, ov FROM \\`%s/%sRestored/%s\\`;",
+                GetYdbDatabase().c_str(), name.c_str(), tableName)}, {}),
+            expected);
+        const auto singleTableDump = tableDumpPath / tableName;
+        const TString singleDestination = name + "SingleRestored/.";
+        auto singleRestore = client.Restore(singleTableDump.GetPath(), singleDestination);
+        UNIT_ASSERT_C(singleRestore.IsSuccess(), singleRestore.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(client.Restore(singleTableDump.GetPath(), singleDestination,
+            NYdb::NDump::TRestoreSettings().Replace(true).VerifyExistence(true)).GetStatus(), NYdb::EStatus::BAD_REQUEST);
+        const TString singleObjectDestination = GetYdbDatabase() + "/" + name + "SingleRestored/" + tableName;
+        auto singleReplace = client.Restore(singleTableDump.GetPath(), singleObjectDestination,
+            NYdb::NDump::TRestoreSettings().Replace(true).VerifyExistence(true));
+        UNIT_ASSERT_C(singleReplace.IsSuccess(), singleReplace.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(
+            RunYdb({"yql", "-s", Sprintf("SELECT k, v, ov FROM \\`%s/%sSingleRestored/%s\\`;",
+                GetYdbDatabase().c_str(), name.c_str(), tableName)}, {}),
+            expected);
+        const TString missingDestination = GetYdbDatabase() + "/" + name + "MissingReplaced";
+        UNIT_ASSERT_VALUES_EQUAL(client.Restore(singleTableDump.GetPath(), missingDestination,
+            NYdb::NDump::TRestoreSettings().Replace(true).VerifyExistence(true)).GetStatus(), NYdb::EStatus::BAD_REQUEST);
+        auto missingReplace = client.Restore(singleTableDump.GetPath(), missingDestination,
+            NYdb::NDump::TRestoreSettings().Replace(true));
+        UNIT_ASSERT_C(missingReplace.IsSuccess(), missingReplace.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(
+            RunYdb({"yql", "-s", Sprintf("SELECT k, v, ov FROM \\`%s\\`;", missingDestination.c_str())}, {}),
+            expected);
+    }
+    UNIT_ASSERT_VALUES_EQUAL(client.Restore(dumpPath.GetPath(), "").GetStatus(), NYdb::EStatus::BAD_REQUEST);
 }
 
 }

@@ -445,6 +445,7 @@ private:
             newQuery->InferRanges = false;
             newQuery->Prefetching = true;
             newQuery->ScanOrder = EScanOrder::Ordered;
+
             if (UseOrderByInJoinSubqueries_) {
                 newQuery->OrderClause = MakeOrderByPrefixClause(*JoinClause_);
             }

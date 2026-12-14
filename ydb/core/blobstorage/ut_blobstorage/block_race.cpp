@@ -1,4 +1,5 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
+#include <ydb/core/blobstorage/vdisk/syncer/blobstorage_syncer_localwriter.h>
 
 Y_UNIT_TEST_SUITE(BlobStorageBlockRace) {
     Y_UNIT_TEST(Test) {
@@ -44,6 +45,85 @@ Y_UNIT_TEST_SUITE(BlobStorageBlockRace) {
             UNIT_ASSERT_VALUES_EQUAL(sendBlock(orderNum, 2, 1), NKikimrProto::OK);
             UNIT_ASSERT_VALUES_EQUAL(sendBlock(orderNum, 2, 2), NKikimrProto::ALREADY);
         }
+    }
+
+    Y_UNIT_TEST(PeerRedDoesNotBlockSyncOfExistingBlock) {
+        TEnvironmentSetup env{{
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+        }};
+        auto& runtime = env.Runtime;
+
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Seconds(30));
+        const auto groups = env.GetGroups();
+        UNIT_ASSERT_VALUES_EQUAL(groups.size(), 1);
+        const auto info = env.GetGroupInfo(groups.front());
+        const TVDiskID target = info->GetVDiskId(0);
+        const TVDiskID source = info->GetVDiskId(1);
+        const TVDiskID redPeer = info->GetVDiskId(2);
+        const ui32 targetNode = info->GetActorId(0).NodeId();
+        const ui32 sourceNode = info->GetActorId(1).NodeId();
+        const ui64 tabletId = 1;
+
+        auto sendBlock = [&](ui32 generation) {
+            env.WithQueueId(source, NKikimrBlobStorage::PutTabletLog, [&](const TActorId& queueId) {
+                const TActorId edge = runtime->AllocateEdgeActor(queueId.NodeId(), __FILE__, __LINE__);
+                runtime->Send(new IEventHandle(queueId, edge, new TEvBlobStorage::TEvVBlock(tabletId, generation,
+                    source, TInstant::Max())), edge.NodeId());
+                const auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVBlockResult>(edge);
+                UNIT_ASSERT_VALUES_EQUAL(res->Get()->Record.GetStatus(), NKikimrProto::OK);
+            });
+        };
+        const TActorId readQueue = env.CreateQueueActor(target, NKikimrBlobStorage::GetFastRead, 0);
+        auto getBlockedGeneration = [&] {
+            const auto res = env.SyncQuery<TEvBlobStorage::TEvVGetBlockResult, TEvBlobStorage::TEvVGetBlock>(
+                readQueue, tabletId, target, TInstant::Max());
+            UNIT_ASSERT_VALUES_EQUAL(res->Record.GetStatus(), NKikimrProto::OK);
+            return res->Record.GetGeneration();
+        };
+
+        // Seed an existing Block so its next update is admitted even when a peer is RED.
+        sendBlock(1);
+        env.Sim(TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(getBlockedGeneration(), 1);
+
+        bool targetKnowsRed = false;
+        bool sourceKnowsRed = false;
+        ui32 localSyncDataRequests = 0;
+        ui32 outOfSpaceResults = 0;
+        runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvVSyncResult) {
+                const auto& record = ev->Get<TEvBlobStorage::TEvVSyncResult>()->Record;
+                if (VDiskIDFromVDiskID(record.GetVDiskID()) == redPeer &&
+                        (record.GetStatusFlags() & NKikimrBlobStorage::StatusDiskSpaceRed)) {
+                    targetKnowsRed |= nodeId == targetNode;
+                    sourceKnowsRed |= nodeId == sourceNode;
+                }
+            } else if (nodeId == targetNode && ev->GetTypeRewrite() == TEvBlobStorage::EvLocalSyncData) {
+                localSyncDataRequests += ev->Get<TEvLocalSyncData>()->VDiskID == source;
+            } else if (nodeId == targetNode && ev->GetTypeRewrite() == TEvBlobStorage::EvLocalSyncDataResult) {
+                outOfSpaceResults += ev->Get<TEvLocalSyncDataResult>()->Status == NKikimrProto::OUT_OF_SPACE;
+            }
+            return true;
+        };
+
+        // Only the third VDisk becomes RED; both ends of the Block transfer remain locally GREEN.
+        ui32 nodeId, pdiskId;
+        std::tie(nodeId, pdiskId, std::ignore) = DecomposeVDiskServiceId(info->GetActorId(2));
+        env.SetPDiskStatusFlags(nodeId, pdiskId, NKikimrBlobStorage::TPDiskSpaceColor::RED);
+        env.Sim(TDuration::Seconds(15));
+        UNIT_ASSERT_C(targetKnowsRed && sourceKnowsRed, "Both VDisks must learn the peer's RED status");
+
+        sendBlock(2);
+        env.Sim(TDuration::Seconds(10));
+        runtime->FilterFunction = nullptr;
+
+        UNIT_ASSERT_C(localSyncDataRequests, "Syncer did not deliver the Block update to the target");
+        UNIT_ASSERT_VALUES_EQUAL_C(getBlockedGeneration(), 2,
+            "A locally GREEN VDisk must apply the Block update despite a RED peer"
+            << " localSyncDataRequests# " << localSyncDataRequests
+            << " outOfSpaceResults# " << outOfSpaceResults);
     }
 
     Y_UNIT_TEST(BlocksRacingViaSyncLog) {

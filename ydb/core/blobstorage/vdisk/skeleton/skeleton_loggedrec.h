@@ -80,8 +80,13 @@ namespace NKikimr {
     ///////////////////////////////////////////////////////////////////////////////////////////////////////
     class TLoggedRecVMultiPutItem : public ILoggedRec {
     public:
+        struct TReply {
+            std::unique_ptr<TEvVMultiPutItemResult> Item;
+            std::unique_ptr<TMultiPutReply> Batch;
+        };
+
         TLoggedRecVMultiPutItem(TLsnSeg seg, bool confirmSyncLogAlso, const TLogoBlobID &id, const TIngress &ingress,
-            TRope &&buffer, std::optional<ui64> checksum, std::unique_ptr<TEvVMultiPutItemResult> result,
+            TRope &&buffer, std::optional<ui64> checksum, TReply result,
             const TActorId &recipient, ui64 recipientCookie, NWilson::TTraceId traceId,
             NKikimrBlobStorage::EPutHandleClass handleClass, const TVDiskID& vdiskId,
             const TIntrusivePtr<TVDiskConfig>& config, const TVDiskContextPtr& vctx);
@@ -94,7 +99,7 @@ namespace NKikimr {
         TIngress Ingress;
         TRope Buffer;
         std::optional<ui64> Checksum;
-        std::unique_ptr<TEvVMultiPutItemResult> Result;
+        TReply Result;
         TActorId Recipient;
         ui64 RecipientCookie;
         TLazyRetroSpan Span;

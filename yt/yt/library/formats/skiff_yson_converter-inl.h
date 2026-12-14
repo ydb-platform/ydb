@@ -4,8 +4,6 @@
 #include "skiff_yson_converter.h"
 #endif
 
-#include <yt/yt/library/tz_types/tz_types.h>
-
 #include <library/cpp/yt/string/stream.h>
 
 #include <util/system/byteorder.h>
@@ -95,69 +93,27 @@ Y_FORCE_INLINE void TDirectWriteFunction<WireType>::operator()(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-template <NSkiff::EWireType internalWireType>
-TTzTupleParseFunction<internalWireType>::TTzTupleParseFunction()
+template <NSkiff::EWireType TimeValueWireType>
+Y_FORCE_INLINE TStringBuf TTzTupleParseFunction<TimeValueWireType>::operator()(
+    NSkiff::TCheckedInDebugSkiffParser* parser)
 {
-    Buffer_.resize(NTzTypes::GetMaxPossibleTzStringSize());
-}
-
-template <NSkiff::EWireType internalWireType>
-Y_FORCE_INLINE TStringBuf TTzTupleParseFunction<internalWireType>::operator()(NSkiff::TCheckedInDebugSkiffParser* parser)
-{
-    using namespace NSkiff;
-    using namespace NTzTypes;
-
-#define XX(wireType)                                                        \
-    if constexpr (internalWireType == EWireType::wireType) {                \
-        auto value = parser->Parse##wireType();                           \
-        auto tzId = parser->ParseUint16();                                  \
-        return MakeTzString(value, tzId, Buffer_.data(), Buffer_.size());   \
-    } else
-
-    XX(Int32)
-    XX(Int64)
-    XX(Uint16)
-    XX(Uint32)
-    XX(Uint64)
-    /*else*/ {
-        static_assert(internalWireType == EWireType::Int64);
-    }
-#undef XX
+    auto timeValue = TTraits::Parse(parser);
+    auto tzId = parser->ParseUint16();
+    return NTzTypes::MakeTzString(timeValue, tzId, Buffer_.data(), Buffer_.size());
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 
-template <NSkiff::EWireType internalWireType>
-void TTzTupleWriteFunction<internalWireType>::operator()(TStringBuf value, NSkiff::TCheckedInDebugSkiffWriter* writer) const
+template <NSkiff::EWireType TimeValueWireType>
+void TTzTupleWriteFunction<TimeValueWireType>::operator()(
+    TStringBuf value,
+    NSkiff::TCheckedInDebugSkiffWriter* writer) const
 {
-    using namespace NSkiff;
-    using namespace NTzTypes;
+    using TTraits = TDirectSkiffTypeTraits<TimeValueWireType>;
 
-    ui16 resultTzId;
-    if constexpr (internalWireType == EWireType::Int32) {
-        const auto& [timestamp, tzId] = ParseTzValue<i32>(value);
-        writer->WriteInt32(timestamp);
-        resultTzId = tzId;
-    } else if constexpr (internalWireType == EWireType::Int64) {
-        const auto& [timestamp, tzId] = ParseTzValue<i64>(value);
-        writer->WriteInt64(timestamp);
-        resultTzId = tzId;
-    } else if constexpr (internalWireType == EWireType::Uint16) {
-        const auto& [timestamp, tzId] = ParseTzValue<ui16>(value);
-        writer->WriteUint16(timestamp);
-        resultTzId = tzId;
-    } else if constexpr (internalWireType == EWireType::Uint32) {
-        const auto& [timestamp, tzId] = ParseTzValue<ui32>(value);
-        writer->WriteUint32(timestamp);
-        resultTzId = tzId;
-    } else if constexpr (internalWireType == EWireType::Uint64) {
-        const auto& [timestamp, tzId] = ParseTzValue<ui64>(value);
-        writer->WriteUint64(timestamp);
-        resultTzId = tzId;
-    } else {
-        static_assert(internalWireType == EWireType::Int64);
-    }
-    writer->WriteUint16(resultTzId);
+    auto [timeValue, tzId] = NTzTypes::ParseTzValue<typename TTraits::TWire>(value);
+    TTraits::Write(timeValue, writer);
+    writer->WriteUint16(tzId);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -346,6 +302,7 @@ auto DispatchNonComplexWireType(NSkiff::EWireType wireType, TFunction&& function
         CASE(Double)
         CASE(String32)
         CASE(StringVar)
+        CASE(Utf8Var)
         CASE(Yson32)
         CASE(StringFixed)
 #undef CASE

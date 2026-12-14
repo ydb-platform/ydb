@@ -1,9 +1,10 @@
 #pragma once
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_util_devicemode.h>
-#include <ydb/core/kqp/common/kqp.h>
+#include <ydb/core/mon/mon.h>
 #include <ydb/core/tx/datashard/export_iface.h>
 #include <ydb/core/tx/replication/service/transfer_writer_factory.h>
 #include <ydb/core/tx/schemeshard/schemeshard_operation_factory.h>
+#include <ydb/core/tx/schemeshard/sql_backup/sql_backup.h>
 #include <ydb/core/persqueue/common/proxy/actor_persqueue_client_iface.h>
 #include <ydb/core/protos/auth.pb.h>
 #include <ydb/core/base/grpc_service_factory.h>
@@ -27,6 +28,10 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+namespace NKikimr::NKqp {
+    class IQueryReplayBackendFactory;
+} // namespace NKikimr::NKqp
 
 namespace NKikimr {
 
@@ -52,6 +57,7 @@ struct TModuleFactories {
     std::shared_ptr<NSysView::ISystemViewScanFactory> SystemViewScanFactory;
     // Scheme operations
     std::shared_ptr<NSchemeShard::IOperationFactory> SchemeOperationFactory;
+    std::shared_ptr<NSchemeShard::NSqlBackup::IProvider> SqlBackupProvider;
 
     IActor*(*CreateTicketParser)(const TTicketParserSettings&);
     IActor*(*FolderServiceFactory)(const NKikimrProto::NFolderService::TFolderServiceConfig&);

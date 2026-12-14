@@ -2,6 +2,7 @@ PY2TEST()
 
 TEST_SRCS(
     test_metric.py
+    test_spack.py
     test.py
 )
 

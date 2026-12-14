@@ -131,14 +131,9 @@ namespace NKikimr {
 
         if (RunHandoff) {
 
-            auto newItem = [this] (const TIterator& /*subsIt*/, const TIndexRecordMerger& /*subsMerger*/) {
+            auto doMerge = [this](const TKeyLogoBlob& key, const TIndexRecordMerger&, const TIndexRecordMerger& dbMerger) {
                 Stat.ItemsTotal++;
-            };
-
-            auto doMerge = [this] (const TIterator& /*subsIt*/, const TLevelIt& dbIt,
-                                   const TIndexRecordMerger& /*subsMerger*/, const TIndexRecordMerger& dbMerger) {
-                // check ingress
-                TLogoBlobID id(dbIt.GetCurKey().LogoBlobID());
+                const TLogoBlobID& id = key.LogoBlobID();
                 TIngress globalIngress = dbMerger.GetMemRec().GetIngress();
                 auto del = globalIngress.GetVDiskHandoffDeletedVec(Top.get(), HullCtx->VCtx->ShortSelfVDisk, id) & globalIngress.LocalParts(Top->GType);
                 DelMap.push_back(del.Raw());
@@ -158,8 +153,7 @@ namespace NKikimr {
             // for the whole level index
             TLevelIt dbIt(HullCtx, std::addressof(levelSnap)); // addressof instead of "&" fixes ICE for MSVC (CROWDFUNDING-8)
 
-            MergeIteratorWithWholeDb<TIterator, TLevelIt, TIndexRecordMerger>(Top->GType, subsIt, dbIt,
-                                                                              newItem, doMerge, crash);
+            MergeIteratorWithWholeDb<TIndexRecordMerger>(Top->GType, subsIt, dbIt, doMerge, crash);
         }
 
         YDB_LOG_INFO_CTX_COMP(*TlsActivationContext, NKikimrServices::BS_HANDOFF, VDISKP(HullCtx->VCtx->VDiskLogPrefix, "THandoffMap: map build: %s", Stat.ToStringBuildPlanStat().data()));

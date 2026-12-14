@@ -1713,11 +1713,15 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         };
 
         {
-            writeMessage(producer1, msgData, 1);
-            writeMessage(producer1, msgData, 2);
+            // KLL can split a partition written by one producer if it uses different keys.
+            // Keep this phase on a single key so that no split is expected.
+            for (ui64 seqNo = 1; seqNo <= 2; ++seqNo) {
+                UNIT_ASSERT_C(producer1->Write(CreateMessage(msgData, "lalala", seqNo)).IsQueued(), "Failed to write message");
+            }
+            UNIT_ASSERT_C(producer1->Flush().GetValueSync().IsSuccess(), "Failed to flush producer1");
             Sleep(TDuration::Seconds(5));
             auto d = client.DescribeTopic(TEST_TOPIC).GetValueSync();
-            UNIT_ASSERT_EQUAL(d.GetTopicDescription().GetPartitions().size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(d.GetTopicDescription().GetPartitions().size(), 2);
         }
 
         {

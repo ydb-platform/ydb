@@ -26,6 +26,89 @@ logger = logging.getLogger(__name__)
 
 class TestStreamingInYdb(StreamingTestBase):
 
+    @pytest.mark.parametrize("replace", [False, True], ids=["alter", "replace"])
+    @pytest.mark.parametrize(
+        "kikimr",
+        [{"enable_streaming_query_read_from": True, "enable_streaming_query_state_recompute": True}],
+        indirect=True,
+    )
+    def test_show_create_streaming_query_round_trip(
+        self, kikimr: Kikimr, entity_name: Callable[[str], str], replace: bool
+    ) -> None:
+        inp, out, endpoint = self.get_io_names(kikimr, name="show_create", local_topics=True, entity_name=entity_name)
+        name = f"{entity_name('folder')}/copy"
+        path = f"{kikimr.get_database_name()}/{name}"
+        query = kikimr.ydb_client.query
+        output_from = "Timestamp('2025-05-04T11:30:34.336938Z')"
+        query(f"""
+            CREATE STREAMING QUERY `{name}` WITH (
+                RUN = FALSE, READ_FROM = EARLIEST, OUTPUT_FROM = {output_from}
+            ) AS DO BEGIN
+                INSERT INTO {out} SELECT Data FROM {inp};
+            END DO
+        """)
+        try:
+            (initial,) = query(f"SHOW CREATE STREAMING QUERY `{name}`")[0].rows
+            assert "READ_FROM = EARLIEST" in initial.CreateQuery
+            assert f"OUTPUT_FROM = {output_from}" in initial.CreateQuery
+
+            if replace:
+                change = f"CREATE OR REPLACE STREAMING QUERY `{name}` WITH"
+            else:
+                change = f"ALTER STREAMING QUERY `{name}` SET"
+            query(f"""
+                {change} (RUN = TRUE, FORCE = TRUE) AS DO BEGIN
+                    INSERT INTO {out} SELECT "updated-" || Data AS Data FROM {inp};
+                END DO
+            """)
+            self.wait_completed_checkpoints(kikimr, query_name=name)
+
+            (row,) = query(f"SHOW CREATE STREAMING QUERY `{path}`")[0].rows
+            assert row.Path == name
+            assert row.PathType == "StreamingQuery"
+            assert "RUN = TRUE" in row.CreateQuery
+            assert "READ_FROM" not in row.CreateQuery
+            assert "OUTPUT_FROM" not in row.CreateQuery
+
+            query(f"DROP STREAMING QUERY `{name}`")
+            with pytest.raises((ydb.issues.Aborted, ydb.issues.SchemeError), match="Path not found"):
+                query(f"SHOW CREATE STREAMING QUERY `{path}`")
+
+            query(row.CreateQuery)
+            self.wait_completed_checkpoints(kikimr, query_name=name)
+            self.write_stream(data=["after-recreation"], endpoint=endpoint)
+            assert self.read_stream(messages_count=1, endpoint=endpoint) == ["updated-after-recreation"]
+        finally:
+            query(f"DROP STREAMING QUERY IF EXISTS `{name}`")
+
+    def test_show_create_streaming_query_permissions(self, kikimr: Kikimr, entity_name: Callable[[str], str]) -> None:
+        inp, out, _ = self.get_io_names(kikimr, name="show_create_acl", local_topics=True, entity_name=entity_name)
+        name = entity_name("private_query")
+        viewer = f"{entity_name('viewer')}@builtin"
+        admin = kikimr.ydb_client
+        database = kikimr.get_database_name()
+        show = f"SHOW CREATE STREAMING QUERY `{name}`"
+        admin.query(f"""
+            CREATE STREAMING QUERY `{name}` WITH (RUN = FALSE) AS DO BEGIN
+                INSERT INTO {out} SELECT Data FROM {inp};
+            END DO
+        """)
+        try:
+            (owner_row,) = admin.query(show)[0].rows
+            admin.query(f"GRANT 'ydb.database.connect' ON `{database}` TO `{viewer}`")
+            client = YdbClient.from_driver_config(endpoint=kikimr.endpoint.endpoint, database=database, token=viewer)
+            try:
+                with pytest.raises(ydb.issues.Unauthorized, match="Access denied"):
+                    client.query(show)
+                admin.query(f"GRANT DESCRIBE SCHEMA ON `{name}` TO `{viewer}`")
+                (viewer_row,) = client.query(show)[0].rows
+                assert viewer_row.CreateQuery == owner_row.CreateQuery
+            finally:
+                client.stop()
+        finally:
+            admin.query(f"DROP STREAMING QUERY `{name}`")
+            admin.query(f"REVOKE 'ydb.database.connect' ON `{database}` FROM `{viewer}`")
+
     @pytest.mark.parametrize(
         "use_partition_balancing", [True, False], ids=["partition_balancing", "no_partition_balancing"]
     )
@@ -3852,3 +3935,98 @@ FROM `{table_name}`"""
                 assert contents_match, "Large topic message contents differ"
                 reader.commit_with_ack(message, timeout=timeout)
             future.result(timeout=timeout)
+
+    def test_streamlookup_join_with_token(
+        self: StreamingTestBase, kikimr: Kikimr, entity_name: Callable[[str], str], local_topics: bool = True
+    ) -> None:
+        base = f"test_slj_local_with_token{local_topics!s:.1}"
+        usernames = [*map(lambda x: (x * 128) + "@builtin", "ab")]
+        inp, out, endpoint = self.get_io_names(kikimr, base, local_topics, entity_name)
+        database = kikimr.get_database_name()
+
+        join_table = f"{base}_table"
+        kikimr.ydb_client.query(f"""
+            CREATE TABLE `{join_table}` (
+                Data String NOT NULL,
+                Value String NOT NULL,
+                PRIMARY KEY (Data)
+            );
+        """)
+
+        def modify_permissions(username: str, action: str, dir: str) -> None:
+            kikimr.ydb_client.query(f"""
+                {action} SELECT ROW ON {inp} {dir} `{username}`;
+                {action} UPDATE ROW ON {out} {dir} `{username}`;
+                {action} SELECT ROW ON {join_table} {dir} `{username}`;
+                {action} DESCRIBE SCHEMA ON {inp} {dir} `{username}`;
+                {action} DESCRIBE SCHEMA ON {out} {dir} `{username}`;
+                {action} DESCRIBE SCHEMA ON {join_table} {dir} `{username}`;
+                {action} CREATE TABLE ON `{database}` {dir} `{username}`;
+                {action} 'ydb.database.connect' ON `{database}` {dir} `{username}`;
+            """)
+
+        def grant_permissions(username: str) -> None:
+            modify_permissions(username, 'GRANT', 'TO')
+
+        def revoke_permissions(username: str) -> None:
+            modify_permissions(username, 'REVOKE', 'FROM')
+
+        grant_permissions(usernames[0])
+        kikimr.ydb_client.query(f"""
+            UPSERT INTO `{join_table}`
+                (Data, Value)
+            VALUES
+                ("test_data2", "-value-j");
+        """)
+
+        # this part validates access with long user name (that triggered protobuf parsing error)
+        query_name = f"{base}_q"
+        client = YdbClient.from_driver_config(endpoint=kikimr.endpoint.endpoint, database=database, token=usernames[0])
+        client.query(f"""
+            CREATE STREAMING QUERY `{query_name}` AS
+            DO BEGIN
+                PRAGMA ydb.CostBasedOptimizationLevel="0"; -- TODO YQ-5898
+                INSERT INTO {out}
+                SELECT i.Data || (db.Value ?? "NULL") FROM {inp} AS i
+                  LEFT JOIN /*+streamlookup()*/ {join_table} AS db
+                         ON i.Data = db.Data
+            END DO;
+        """)
+
+        self.wait_completed_checkpoints(kikimr, query_name)
+
+        self.write_stream(["test_data2"], endpoint=endpoint)
+        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data2-value-j"]
+
+        client.query(f"""
+            ALTER STREAMING QUERY `{query_name}` SET(RUN=FALSE)
+        """)
+        client.stop()
+
+        # this parts validate that query is executed under user that invoked ALTER
+        revoke_permissions(usernames[0])
+
+        grant_permissions(usernames[1])
+        kikimr.ydb_client.query(f"""
+            GRANT ALL ON `{database}/{query_name}` TO `{usernames[1]}`;
+        """)
+        kikimr.ydb_client.query(f"""
+            UPSERT INTO `{join_table}`
+                (Data, Value)
+            VALUES
+                ("test_data3", "-value-J");
+        """)
+        client = YdbClient.from_driver_config(endpoint=kikimr.endpoint.endpoint, database=database, token=usernames[1])
+        client.query(f"""
+            ALTER STREAMING QUERY `{query_name}` SET(RUN=TRUE)
+        """)
+        client.stop()
+
+        self.wait_completed_checkpoints(kikimr, query_name)
+
+        self.write_stream(["test_data3"], endpoint=endpoint)
+        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data3-value-J"]
+
+        kikimr.ydb_client.query(f"""
+            DROP STREAMING QUERY `{query_name}`;
+        """)

@@ -61,7 +61,7 @@ private:
 
     std::string BatchYson_;
     TStdStringOutput BatchOutputStream_{BatchYson_};
-    NYson::TYsonWriter BatchYsonWriter_{
+    NYson::TBufferedYsonWriter BatchYsonWriter_{
         &BatchOutputStream_,
         NYson::EYsonFormat::Binary,
         NYson::EYsonType::ListFragment};

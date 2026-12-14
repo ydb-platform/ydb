@@ -317,7 +317,11 @@ Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
             const bool spilling = serviceSpilling && querySpilling;
             NKikimrConfig::TAppConfig config;
             config.MutableTableServiceConfig()->SetEnableNewRBO(true);
+            config.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
             config.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+            // Detailed fallback policies also enable legacy retries; keep this test on NewRBO.
+            config.MutableTableServiceConfig()->SetEnableFallbackOnDML(false);
+            config.MutableTableServiceConfig()->SetEnableFallbackOnMultipleStatements(false);
             config.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
             config.MutableTableServiceConfig()->SetEnableQueryServiceSpilling(serviceSpilling);
             NKikimrKqp::TKqpSetting setting;

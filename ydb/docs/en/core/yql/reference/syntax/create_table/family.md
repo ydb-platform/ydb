@@ -44,6 +44,6 @@ CREATE TABLE series_with_families (
 
 {% note info %}
 
-Available types of storage devices depend on the {{ ydb-short-name }} cluster configuration.
+Available types of storage devices depend on the {{ ydb-short-name }} cluster configuration. The `CACHE_MODE = "in_memory"` mode is unavailable in serverless databases.
 
 {% endnote %}

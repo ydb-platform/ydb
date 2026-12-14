@@ -354,11 +354,9 @@ def all_nemesis_type_entries() -> dict[str, dict[str, Any]]:
 
 def _topology_conditional_entries() -> dict[str, dict[str, Any]]:
     """Datacenter / bridge pile actors only if ``cluster.yaml`` advertises the layout."""
-    from ydb.tests.stability.nemesis.internal.nemesis.runners.yaml_gates import (
-        yaml_has_bridge_piles_section,
-        yaml_has_multi_datacenter,
-    )
+    from ydb.tests.library.harness.cluster_topology import yaml_has_bridge_piles
     from ydb.tests.stability.nemesis.internal.nemesis.cluster_context import cluster_yaml_path
+    from ydb.tests.stability.nemesis.internal.nemesis.runners.yaml_gates import yaml_has_multi_datacenter
 
     path = cluster_yaml_path()
     extra: dict[str, dict[str, Any]] = {}
@@ -382,7 +380,7 @@ def _topology_conditional_entries() -> dict[str, dict[str, Any]]:
             "supports_manual": False,
         }
 
-    if yaml_has_bridge_piles_section(path):
+    if yaml_has_bridge_piles(path):
         from ydb.tests.stability.nemesis.internal.nemesis.runners import (
             ClusterBridgePileIptablesBlockPortsNemesis,
             ClusterBridgePileRouteUnreachableNemesis,

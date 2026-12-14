@@ -3,6 +3,7 @@
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/core/base/statestorage_impl.h>
 #include <ydb/core/blobstorage/base/infer_pdisk_slot_count_settings.h>
+#include <ydb/core/blobstorage/nodewarden/distconf.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_impl.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
@@ -10,7 +11,9 @@
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/control/immediate_control_board_impl.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
+#include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_impl.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_tools.h>
+#include <ydb/core/blobstorage/pdisk/metadata/blobstorage_pdisk_metadata.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_data.h>
 #include <ydb/core/blobstorage/crypto/default.h>
 #include <ydb/library/pdisk_io/aio.h>
@@ -1711,6 +1714,195 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         TestInferPDiskSlotCount(3199'556'648'960, c_160GB, 24, 20, 1u, 0.001);
         TestInferPDiskSlotCount(6399'968'935'936, c_160GB, 24, 20, 2u, 0.001);
         TestInferPDiskSlotCount(17999'117'418'496, c_2000GB, 24, 9, 1u, 0.001);
+    }
+
+    Y_UNIT_TEST(DiskBallotPreservesVoteAcrossRootChangeAndRestart) {
+        using namespace NKikimrBlobStorage;
+        using TWrite = NStorage::TEvNodeWardenWriteMetadata;
+        using TResult = NStorage::TEvNodeWardenWriteMetadataResult;
+
+        const TString path = "SectorMap:ballot";
+        const auto disk = MakeIntrusive<NPDisk::TSectorMap>(ui64{32} << 30);
+        disk->ZeroInit(32);
+        TPDiskMetadataRecord initial;
+        auto* base = initial.MutableCommittedStorageConfig();
+        base->SetGeneration(1);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(base);
+        TStorageConfig x = *base;
+        x.SetGeneration(6);
+        NStorage::SetStorageConfigParent(x, *base);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&x);
+        TStorageConfig y = x;
+        y.SetSelfAssemblyUUID("conflicting value");
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&y);
+        TConfigBallot oldRoot;
+        oldRoot.SetRound(7);
+        ActorIdToProto(TActorId(1, 0, 512, 1), oldRoot.MutableRootId());
+        TConfigBallot newRoot;
+        newRoot.SetRound(8);
+        ActorIdToProto(TActorId(255, 0, 256, 1), newRoot.MutableRootId());
+
+        for (const bool restarted : {false, true}) {
+            TTestBasicRuntime runtime(1, false);
+            Setup(runtime, path, disk, [](TAppPrepare& app) {
+                app.FeatureFlags.SetForceDistconfDisable(true);
+            }, {}, /*setupController=*/false, /*strandPDisk=*/false);
+            const auto warden = MakeBlobStorageNodeWardenID(runtime.GetNodeId(0));
+            const auto send = [&](TWrite* request) {
+                const auto edge = runtime.AllocateEdgeActor();
+                runtime.Send(new IEventHandle(warden, edge, request));
+                return edge;
+            };
+            const auto receive = [&](TActorId edge, bool rejected = false) {
+                auto result = runtime.GrabEdgeEventRethrow<TResult>(edge, TDuration::Seconds(30));
+                UNIT_ASSERT(result);
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->Outcome, rejected
+                    ? NPDisk::EPDiskMetadataOutcome::ERROR : NPDisk::EPDiskMetadataOutcome::OK);
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->Rejected, rejected);
+                if (rejected) {
+                    UNIT_ASSERT(!result->Get()->Record);
+                }
+                return std::move(result->Get()->Record);
+            };
+            const auto checkNewRoot = [&] {
+                const auto record = receive(send(new TWrite(path, newRoot, std::nullopt)));
+                UNIT_ASSERT(record);
+                UNIT_ASSERT_VALUES_EQUAL(record->GetPromisedBallot().SerializeAsString(), newRoot.SerializeAsString());
+                UNIT_ASSERT_VALUES_EQUAL(record->GetAcceptedBallot().SerializeAsString(), oldRoot.SerializeAsString());
+                UNIT_ASSERT_VALUES_EQUAL(record->GetProposedStorageConfig().SerializeAsString(), x.SerializeAsString());
+                UNIT_ASSERT_VALUES_EQUAL(record->GetCommittedStorageConfig().SerializeAsString(), base->SerializeAsString());
+            };
+
+            if (restarted) {
+                receive(send(new TWrite(path, oldRoot, std::nullopt)), true);
+                checkNewRoot();
+                auto competingRoot = newRoot;
+                ActorIdToProto(TActorId(256, 0, 256, 1), competingRoot.MutableRootId());
+                receive(send(new TWrite(path, competingRoot, std::nullopt)));
+                receive(send(new TWrite(path, newRoot, std::nullopt)), true);
+                receive(send(new TWrite(path, newRoot, x)), true);
+                receive(send(new TWrite(path, competingRoot, x)));
+                auto nextRound = competingRoot;
+                nextRound.SetRound(competingRoot.GetRound() + 1);
+                receive(send(new TWrite(path, nextRound, std::nullopt)));
+                receive(send(new TWrite(path, competingRoot, x)), true);
+                break;
+            }
+            auto pending = initial;
+            pending.MutableProposedStorageConfig()->CopyFrom(x);
+            receive(send(new TWrite(path, pending)));
+            receive(send(new TWrite(path, oldRoot, std::nullopt)), true);
+            receive(send(new TWrite(path, initial)));
+            for (const auto& invalidId : {TActorId{}, warden}) {
+                auto invalid = oldRoot;
+                ActorIdToProto(invalidId, invalid.MutableRootId());
+                receive(send(new TWrite(path, invalid, std::nullopt)), true);
+            }
+            auto incomplete = oldRoot;
+            incomplete.MutableRootId()->ClearRawX2();
+            receive(send(new TWrite(path, incomplete, std::nullopt)), true);
+            receive(send(new TWrite(path, oldRoot, x)), true);
+            receive(send(new TWrite(path, oldRoot, std::nullopt)));
+            {
+                bool injected = false;
+                auto fallback = runtime.AddObserver<NPDisk::TEvReadMetadataResult>([&](auto& ev) {
+                    if (!injected && ev->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK) {
+                        ev->Get()->Metadata = TRcBuf(initial.SerializeAsString());
+                        ev->Get()->Uncertain = true;
+                        injected = true;
+                    }
+                });
+                const auto edge = send(new TWrite(path, oldRoot, x));
+                const auto result = runtime.GrabEdgeEventRethrow<TResult>(edge, TDuration::Seconds(30));
+                UNIT_ASSERT(result && injected);
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::ERROR);
+                UNIT_ASSERT(!result->Get()->Rejected && !result->Get()->Record);
+            }
+            auto wrongParent = x;
+            wrongParent.MutablePrevConfig()->SetFingerprint("another parent");
+            NStorage::TDistributedConfigKeeper::UpdateFingerprint(&wrongParent);
+            receive(send(new TWrite(path, oldRoot, wrongParent)), true);
+            receive(send(new TWrite(path, oldRoot, x)));
+            receive(send(new TWrite(path, oldRoot, x)));
+            receive(send(new TWrite(path, oldRoot, y)), true);
+            TBlockEvents<NPDisk::TEvWriteMetadata> delayed(runtime,
+                [](const auto& ev) { return ev->Get()->ExpectedMetadata.has_value(); });
+            const auto stale = send(new TWrite(path, oldRoot, x));
+            runtime.WaitFor("old root's conditional write", [&] { return !delayed.empty(); }, TDuration::Seconds(30));
+            delayed.Stop();
+            checkNewRoot();
+            delayed.Unblock();
+            receive(stale, true);
+        }
+    }
+
+    Y_UNIT_TEST(OfflineMetadataReadRejectsUncertainRecord) {
+        TTempDir dir;
+        const TString path = dir() + "/pdisk";
+        FormatPDiskRandomKeys(path, 1_GB, NPDisk::SmallDiskMaximumChunkSize, 12345, true, nullptr, true);
+        NKikimrBlobStorage::TPDiskMetadataRecord record;
+        auto* base = record.MutableCommittedStorageConfig();
+        base->SetGeneration(41);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(base);
+        record.MutablePromisedBallot()->SetRound(8);
+        ActorIdToProto(TActorId(1, 0, 256, 1), record.MutablePromisedBallot()->MutableRootId());
+        ui64 offset;
+        {
+            TTestBasicRuntime runtime(1, false);
+            Setup(runtime, path, nullptr, [](TAppPrepare& app) {
+                app.FeatureFlags.SetForceDistconfDisable(true);
+            }, {}, /*setupController=*/false, /*strandPDisk=*/true);
+            const auto edge = runtime.AllocateEdgeActor();
+            const auto warden = MakeBlobStorageNodeWardenID(runtime.GetNodeId(0));
+            TActorId disk;
+            auto observer = runtime.AddObserver<NPDisk::TEvWriteMetadata>([&](const auto& ev) {
+                if (TStringBuf(ev->Get()->Metadata) == record.SerializeAsString()) {
+                    disk = ev->GetRecipientRewrite();
+                }
+            });
+            const auto write = [&] {
+                runtime.Send(new IEventHandle(warden, edge, new NStorage::TEvNodeWardenWriteMetadata(path, record)));
+                const auto reply = runtime.GrabEdgeEventRethrow<NStorage::TEvNodeWardenWriteMetadataResult>(edge, TDuration::Seconds(30));
+                UNIT_ASSERT(reply && reply->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK);
+            };
+            write();
+            auto* proposal = record.MutableProposedStorageConfig();
+            proposal->SetGeneration(42);
+            NStorage::SetStorageConfigParent(*proposal, *base);
+            NStorage::TDistributedConfigKeeper::UpdateFingerprint(proposal);
+            record.MutableAcceptedBallot()->CopyFrom(record.GetPromisedBallot());
+            write();
+            UNIT_ASSERT(disk);
+            runtime.Send(new IEventHandle(disk, edge, new NPDisk::TEvYardControl(NPDisk::TEvYardControl::GetPDiskPointer, nullptr)));
+            auto pointer = runtime.GrabEdgeEventRethrow<NPDisk::TEvYardControlResult>(edge, TDuration::Seconds(30));
+            UNIT_ASSERT(pointer && pointer->Get()->Status == NKikimrProto::OK);
+            auto* pdisk = reinterpret_cast<NPDisk::TPDisk*>(pointer->Get()->Cookie);
+            TGuard<TMutex> guard(pdisk->StateMutex);
+            const auto& slots = pdisk->GetFormattedMeta().Slots;
+            const auto slot = std::ranges::find_if(slots, [](const auto& item) { return item.second == NPDisk::NMeta::ESlotState::OCCUPIED; });
+            UNIT_ASSERT(slot != slots.end());
+            offset = pdisk->Format.Offset(slot->first.ChunkIdx, slot->first.OffsetInSectors) + sizeof(NPDisk::TMetadataHeader);
+        }
+
+        const auto read = [&] { return NPDisk::ReadPDiskMetadata(path, {}); };
+        const auto checkAccepted = [&] {
+            const auto accepted = read();
+            UNIT_ASSERT(accepted);
+            UNIT_ASSERT_VALUES_EQUAL(accepted->SerializeAsString(), record.SerializeAsString());
+        };
+        const auto flipByte = [&] {
+            TFile device(path, OpenExisting | RdWr);
+            ui8 byte;
+            UNIT_ASSERT_VALUES_EQUAL(device.Pread(&byte, sizeof(byte), offset), sizeof(byte));
+            byte ^= 1;
+            device.Pwrite(&byte, sizeof(byte), offset);
+            device.Flush();
+        };
+        checkAccepted();
+        flipByte();
+        UNIT_ASSERT_EXCEPTION_CONTAINS(read(), yexception, "cannot verify the latest metadata");
+        flipByte();
+        checkAccepted();
     }
 
     void WaitForPDiskInitialization(TTestBasicRuntime& runtime, ui32 pdiskId) {
@@ -3693,7 +3885,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         const TActorId DDiskServiceId;
         TActorId NodeWardenId;
 
-        TDDiskLifecycleTestSetup(bool native = false, bool useUring = true)
+        TDDiskLifecycleTestSetup(bool native = false, bool useUring = true,
+                std::optional<NYdb::NBS::NProto::TPBufferConfig> pbufferConfig = std::nullopt)
             : Runtime(1, NLog::PRI_ERROR, MakeIntrusive<TDomainsInfo>())
             , GroupId(TGroupID(EGroupConfigurationType::Dynamic, 1, 1).GetRaw())
             , VDiskId(GroupId, 1, 0, 0, 0)
@@ -3727,9 +3920,14 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                 new TNodeWardenConfig());
             nodeWardenConfig->DDiskConfig.emplace();
             nodeWardenConfig->DDiskConfig->SetForcePDiskFallback(!native || !useUring);
+            if (pbufferConfig) {
+                nodeWardenConfig->PBufferConfig = std::move(pbufferConfig);
+            }
             if (native) {
                 nodeWardenConfig->DDiskConfig->SetEnableChecksums(false);
-                nodeWardenConfig->PBufferConfig.emplace();
+                if (!nodeWardenConfig->PBufferConfig) {
+                    nodeWardenConfig->PBufferConfig.emplace();
+                }
                 nodeWardenConfig->PBufferConfig->SetEnableWritesBatching(false);
                 nodeWardenConfig->PBufferConfig->SetMaxInMemoryCache(0);
                 nodeWardenConfig->FeatureFlags->SetEnableSmallDiskOptimization(true);
@@ -4111,6 +4309,31 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             TRequestedPDiskRestartFixture fixture;
             fixture.Run(parentFirst);
         }
+    }
+
+    // https://github.com/ydb-platform/ydb/issues/60347
+    // Zero MaxChunkRestoreInflight never starts a restore read and zero UpdateFreeSpaceInfoMilliseconds
+    // makes the buffer poll PDisk without a delay, so node warden must keep the defaults for them.
+    Y_UNIT_TEST(TestPersistentBufferZeroConfigValuesAreRejected) {
+        const NDDisk::TPersistentBufferFormat defaults;
+        UNIT_ASSERT_GT(defaults.MaxChunkRestoreInflight, 0u);
+        UNIT_ASSERT_GT(defaults.UpdateFreeSpaceInfoMilliseconds, 0u);
+
+        NYdb::NBS::NProto::TPBufferConfig pbufferConfig;
+        pbufferConfig.SetMaxChunkRestoreInflight(0);
+        pbufferConfig.SetUpdateFreeSpaceInfoMilliseconds(0);
+        TDDiskLifecycleTestSetup setup(false, true, pbufferConfig);
+
+        const TActorId actorId = setup.LookupDDiskActor();
+        ui32 maxChunkRestoreInflight = 0;
+        ui32 updateFreeSpaceInfoMilliseconds = 0;
+        UNIT_ASSERT(setup.Runtime.WrapInActorContext(actorId, [&](IActor* actor) {
+            const auto& format = static_cast<NDDisk::TDDiskActor*>(actor)->PersistentBufferFormat;
+            maxChunkRestoreInflight = format.MaxChunkRestoreInflight;
+            updateFreeSpaceInfoMilliseconds = format.UpdateFreeSpaceInfoMilliseconds;
+        }));
+        UNIT_ASSERT_VALUES_EQUAL(maxChunkRestoreInflight, defaults.MaxChunkRestoreInflight);
+        UNIT_ASSERT_VALUES_EQUAL(updateFreeSpaceInfoMilliseconds, defaults.UpdateFreeSpaceInfoMilliseconds);
     }
 #endif
 

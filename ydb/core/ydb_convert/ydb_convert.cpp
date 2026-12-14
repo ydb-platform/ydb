@@ -42,17 +42,20 @@ namespace {
         return true;
     }
 
+    void FillPermission(const NACLibProto::TACE& ace, Ydb::Scheme::Permissions* permission) {
+        permission->set_subject(ace.GetSID());
+        for (const auto& name : ConvertACLMaskToYdbPermissionNames(ace.GetAccessRight())) {
+            permission->add_permission_names(name);
+        }
+    }
+
     void FillPermissionsField(
         const NACLib::TACL& acl,
         google::protobuf::RepeatedPtrField<Ydb::Scheme::Permissions>* permissions
     ) {
         Y_ENSURE(permissions);
         for (const auto& ace : acl.GetACE()) {
-            auto entry = permissions->Add();
-            entry->set_subject(ace.GetSID());
-            for (const auto& name : ConvertACLMaskToYdbPermissionNames(ace.GetAccessRight())) {
-                entry->add_permission_names(name);
-            }
+            FillPermission(ace, permissions->Add());
         }
     }
 
@@ -850,10 +853,10 @@ void FillPermissionsFromAcl(
 ) {
     Y_ENSURE(!withEffectiveAcl);
     const NACLib::TACL acl(from.GetACL());
-    NProtoBuf::RepeatedPtrField<Ydb::Scheme::Permissions> toGrant;
-    FillPermissionsField(acl, &toGrant);
-    for (const auto& permission : toGrant) {
-        *to->mutable_actions()->Add()->mutable_grant() = permission;
+    for (const auto& ace : acl.GetACE()) {
+        if (ace.GetAccessType() == static_cast<ui32>(NACLib::EAccessType::Allow)) {
+            FillPermission(ace, to->add_actions()->mutable_grant());
+        }
     }
     if (acl.GetInterruptInheritance()) {
         to->set_interrupt_inheritance(true);
@@ -1034,21 +1037,21 @@ TString ConvertShortYdbPermissionNameToFullYdbPermissionName(const TString& name
     return it != shortPermissionNames.cend() ? it->second : name;
 }
 
+Ydb::Scheme::Entry::Type ConvertDirectoryEntryType(NKikimrSchemeOp::EPathType type) {
+    switch (type) {
+    case NKikimrSchemeOp::EPathTypeExtSubDomain:
+        return Ydb::Scheme::Entry::DATABASE;
+    case NKikimrSchemeOp::EPathTypePersQueueGroup:
+        return Ydb::Scheme::Entry::TOPIC;
+    default:
+        return static_cast<Ydb::Scheme::Entry::Type>(type);
+    }
+}
+
 void ConvertDirectoryEntry(const NKikimrSchemeOp::TDirEntry& from, Ydb::Scheme::Entry* to, bool processAcl) {
     to->set_name(from.GetName());
     to->set_owner(from.GetOwner());
-
-    switch (from.GetPathType()) {
-    case NKikimrSchemeOp::EPathTypeExtSubDomain:
-        to->set_type(static_cast<Ydb::Scheme::Entry::Type>(NKikimrSchemeOp::EPathTypeSubDomain));
-        break;
-    case NKikimrSchemeOp::EPathTypePersQueueGroup:
-        to->set_type(Ydb::Scheme::Entry::TOPIC);
-        break;
-
-    default:
-        to->set_type(static_cast<Ydb::Scheme::Entry::Type>(from.GetPathType()));
-    }
+    to->set_type(ConvertDirectoryEntryType(from.GetPathType()));
 
     auto& timestamp = *to->mutable_created_at();
     timestamp.set_plan_step(from.GetCreateStep());
@@ -1079,6 +1082,11 @@ void ConvertDirectoryEntry(const NKikimrSchemeOp::TPathDescription& from, Ydb::S
 
     default:
         break;
+    }
+
+    // Only the serving SchemeShard's root (local path id 1): older SchemeShards fill the counter on every path.
+    if (from.GetSelf().GetPathId() == 1 && from.GetDomainDescription().HasDatabaseSchemaVersion()) {
+        to->set_version(from.GetDomainDescription().GetDatabaseSchemaVersion());
     }
 }
 

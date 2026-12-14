@@ -72,7 +72,7 @@ void TMvpTokenator::HandlePeriodic() {
 
 void TMvpTokenator::Handle(TEvPrivate::TEvRefreshToken::TPtr event) {
     TString name = event->Get()->Name;
-    BLOG_D("Refreshing token " << name);
+    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Refreshing token " << name);
     const NMvp::TOAuth2Exchange* tokenExchangeInfo = TokenConfigs.GetOAuth2ExchangeConfig(name);
     if (tokenExchangeInfo != nullptr) {
         UpdateOAuth2ExchangeToken(tokenExchangeInfo);
@@ -93,19 +93,19 @@ void TMvpTokenator::Handle(TEvPrivate::TEvRefreshToken::TPtr event) {
         UpdateStaticCredentialsToken(staticCredentialsInfo);
         return;
     }
-    BLOG_ERROR("Token " << name << " not found");
+    LOG_ERROR_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Token " << name << " not found");
 }
 
 void TMvpTokenator::Handle(TEvPrivate::TEvUpdateIamTokenYandex::TPtr event) {
     TDuration refreshPeriod = SUCCESS_REFRESH_PERIOD;
     if (event->Get()->Status.Ok()) {
-        BLOG_D("Updating token " << event->Get()->Name << " to " << event->Get()->Response.subject());
+        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Updating token " << event->Get()->Name << " to " << event->Get()->Response.subject());
         {
             auto guard = Guard(TokensLock);
             Tokens[event->Get()->Name] = "Bearer " + std::move(event->Get()->Response.iam_token());
         }
     } else {
-        BLOG_ERROR("Error refreshing token " << event->Get()->Name << ", status: " << event->Get()->Status.GRpcStatusCode << ", error: " << event->Get()->Status.Msg);
+        LOG_ERROR_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Error refreshing token " << event->Get()->Name << ", status: " << event->Get()->Status.GRpcStatusCode << ", error: " << event->Get()->Status.Msg);
         refreshPeriod = ERROR_REFRESH_PERIOD;
     }
     RefreshQueue.push({TInstant::Now() + refreshPeriod, event->Get()->Name});
@@ -118,13 +118,13 @@ void TMvpTokenator::Handle(TEvPrivate::TEvUpdateIamTokenNebius::TPtr event) {
         if (responseRefresh > 0) {
             refreshPeriod = TDuration::Seconds(responseRefresh);
         }
-        BLOG_D("Updating token " << event->Get()->Name);
+        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Updating token " << event->Get()->Name);
         {
             auto guard = Guard(TokensLock);
             Tokens[event->Get()->Name] = "Bearer " + std::move(event->Get()->Response.access_token());
         }
     } else {
-        BLOG_ERROR("Error refreshing token " << event->Get()->Name << ", status: " << event->Get()->Status.GRpcStatusCode << ", error: " << event->Get()->Status.Msg);
+        LOG_ERROR_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Error refreshing token " << event->Get()->Name << ", status: " << event->Get()->Status.GRpcStatusCode << ", error: " << event->Get()->Status.Msg);
         refreshPeriod = ERROR_REFRESH_PERIOD;
     }
     RefreshQueue.push({TInstant::Now() + refreshPeriod, event->Get()->Name});
@@ -133,7 +133,7 @@ void TMvpTokenator::Handle(TEvPrivate::TEvUpdateIamTokenNebius::TPtr event) {
 void TMvpTokenator::Handle(TEvPrivate::TEvUpdateStaticCredentialsToken::TPtr event) {
     TDuration refreshPeriod = SUCCESS_REFRESH_PERIOD;
     if (event->Get()->Status.Ok() && event->Get()->Response.operation().has_result()) {
-        BLOG_D("Updating token " << event->Get()->Name);
+        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Updating token " << event->Get()->Name);
         {
             auto guard = Guard(TokensLock);
             Ydb::Auth::LoginResult result;
@@ -149,7 +149,7 @@ void TMvpTokenator::Handle(TEvPrivate::TEvUpdateStaticCredentialsToken::TPtr eve
                 error += " " + issue.DebugString();
             }
         }
-        BLOG_ERROR("Error refreshing token " << event->Get()->Name << error);
+        LOG_ERROR_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Error refreshing token " << event->Get()->Name << error);
         refreshPeriod = ERROR_REFRESH_PERIOD;
     }
     RefreshQueue.push({TInstant::Now() + refreshPeriod, event->Get()->Name});
@@ -200,7 +200,7 @@ void TMvpTokenator::Handle(NHttp::TEvHttpProxy::TEvHttpIncomingResponse::TPtr ev
     TStringBuilder requestInfo;
     requestInfo << "host " << request->Host << ", url: " << request->URL;
     if (httpRequstsIt == HttpRequestNames.end()) {
-        BLOG_ERROR(TStringBuilder() << "Unknown http request: " << requestInfo);
+        LOG_ERROR_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << TStringBuilder() << "Unknown http request: " << requestInfo);
         return;
     }
     TDuration refreshPeriod = SUCCESS_REFRESH_PERIOD;
@@ -212,29 +212,29 @@ void TMvpTokenator::Handle(NHttp::TEvHttpProxy::TEvHttpIncomingResponse::TPtr ev
             if (NJson::ReadJsonTree(response->Body, &JsonConfig, &jsonValue)) {
                 auto jsonValueMap = jsonValue.GetMap();
                 if (auto it = jsonValueMap.find("access_token"); it == jsonValueMap.end()) {
-                    BLOG_ERROR("Result doesn't contain access_token. Request: " << requestInfo);
+                    LOG_ERROR_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Result doesn't contain access_token. Request: " << requestInfo);
                 } else if (TString ticket = it->second.GetStringSafe(); ticket.empty()) {
-                    BLOG_ERROR("Got empty ticket. Request: " << requestInfo);
+                    LOG_ERROR_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Got empty ticket. Request: " << requestInfo);
                 } else {
-                    BLOG_D("Updating metadata token");
+                    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Updating metadata token");
                     {
                         auto guard = Guard(TokensLock);
                         Tokens[httpRequstsIt->second] = "Bearer " + std::move(ticket);
                     }
                 }
                 if (auto it = jsonValueMap.find("expires_in"); it == jsonValueMap.end()) {
-                    BLOG_ERROR("Result doesn't contain expires_in. Request: " << requestInfo);
+                    LOG_ERROR_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Result doesn't contain expires_in. Request: " << requestInfo);
                     refreshPeriod = ERROR_REFRESH_PERIOD;
                 } else {
                     refreshPeriod = Min(TDuration::Seconds(it->second.GetUInteger()), SUCCESS_REFRESH_PERIOD);
                 }
             }
         } else {
-            BLOG_ERROR("Error refreshing metadata token, status: " << response->Status << ", error: " << response->Message);
+            LOG_ERROR_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Error refreshing metadata token, status: " << response->Status << ", error: " << response->Message);
             refreshPeriod = ERROR_REFRESH_PERIOD;
         }
     } else {
-        BLOG_ERROR("Error refreshing metadata token, error: " << event->Get()->Error);
+        LOG_ERROR_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Error refreshing metadata token, error: " << event->Get()->Error);
         refreshPeriod = ERROR_REFRESH_PERIOD;
     }
     RefreshQueue.push({TInstant::Now() + refreshPeriod, httpRequstsIt->second});
@@ -244,7 +244,7 @@ void TMvpTokenator::Handle(NHttp::TEvHttpProxy::TEvHttpIncomingResponse::TPtr ev
 void TMvpTokenator::UpdateOAuth2ExchangeToken(const NMvp::TOAuth2Exchange* tokenExchangeInfo) {
     TString endpoint = tokenExchangeInfo->GetTokenEndpoint();
     if (endpoint.empty()) {
-        BLOG_ERROR("Token endpoint is empty for token " << tokenExchangeInfo->GetName());
+        LOG_ERROR_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Token endpoint is empty for token " << tokenExchangeInfo->GetName());
         RefreshQueue.push({TInstant::Now() + ERROR_REFRESH_PERIOD, tokenExchangeInfo->GetName()});
         return;
     }
@@ -252,14 +252,14 @@ void TMvpTokenator::UpdateOAuth2ExchangeToken(const NMvp::TOAuth2Exchange* token
     TOAuth2ExchangeData prepared;
     TString error;
     if (!TryBuildOAuth2ExchangeData(tokenExchangeInfo, prepared, error)) {
-        BLOG_ERROR(error);
+        LOG_ERROR_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << error);
         RefreshQueue.push({TInstant::Now() + ERROR_REFRESH_PERIOD, tokenExchangeInfo->GetName()});
         return;
     }
 
     if (TokenConfigs.AccessServiceType == NMvp::yandex_v2) {
         if (prepared.SubjectToken.empty()) {
-            BLOG_ERROR("Failed to build JWT for yandex_v2 oauth2_token_exchange token " << tokenExchangeInfo->GetName());
+            LOG_ERROR_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Failed to build JWT for yandex_v2 oauth2_token_exchange token " << tokenExchangeInfo->GetName());
             RefreshQueue.push({TInstant::Now() + ERROR_REFRESH_PERIOD, tokenExchangeInfo->GetName()});
             return;
         }
@@ -311,7 +311,7 @@ void TMvpTokenator::UpdateOAuth2ExchangeToken(const NMvp::TOAuth2Exchange* token
         return;
     }
 
-    BLOG_ERROR("Unsupported access service type for oauth2_token_exchange token " << tokenExchangeInfo->GetName());
+    LOG_ERROR_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Unsupported access service type for oauth2_token_exchange token " << tokenExchangeInfo->GetName());
     RefreshQueue.push({TInstant::Now() + ERROR_REFRESH_PERIOD, tokenExchangeInfo->GetName()});
 }
 

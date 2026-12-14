@@ -1,0 +1,303 @@
+#include "../kqp_opt_property_solver.h"
+#include "../properties/distribution.h"
+
+#include <ydb/core/kqp/opt/cbo/bench/kqp_join_hypergraph_generator.h>
+#include <library/cpp/testing/unittest/registar.h>
+
+#include <set>
+#include <unordered_set>
+
+namespace NKikimr::NKqp {
+namespace {
+
+using TSet = std::bitset<64>;
+using TGraph = TJoinHypergraph<TSet>;
+constexpr auto Timeout = std::chrono::seconds(30);
+
+TString Order(const TJoinPlan& plan) {
+    if (plan->Kind == RelNodeType) {
+        return plan->Labels().front();
+    }
+    const auto join = std::static_pointer_cast<TJoinOptimizerNodeInternal>(plan);
+    return "(" + Order(join->LeftArg) + "," + Order(join->RightArg) + ")";
+}
+
+struct TProvider : TBaseProviderContext {
+    double MapSurcharge = 0.;
+    double ComputeJoinCost(const TOptimizerStatistics& left, const TOptimizerStatistics& right,
+                           double rows, double bytes, EJoinAlgoType algo) const override {
+        return TBaseProviderContext::ComputeJoinCost(left, right, rows, bytes, algo) +
+            (algo == EJoinAlgoType::MapJoin ? MapSurcharge * right.Nrows : 0.);
+    }
+
+    bool IsJoinApplicable(const TJoinPlan&, const TJoinPlan&, const TVector<TJoinColumn>&,
+                          const TVector<TJoinColumn>&, EJoinAlgoType algo, EJoinKind) override {
+        return algo == EJoinAlgoType::GraceJoin || algo == EJoinAlgoType::MapJoin;
+    }
+};
+
+TGraph MakeGraph(const TRelationGraph& topology) {
+    TGraph graph;
+    for (size_t i = 0; i < topology.GetN(); ++i) {
+        const double rows = 5 * (i + 1);
+        graph.AddNode(std::make_shared<TRelOptimizerNode>(ToString(i), TOptimizerStatistics(BaseTable, rows, 2, 8 * rows)));
+    }
+    for (size_t i = 0; i < topology.GetN(); ++i) {
+        for (const auto& edge : topology.GetAdjacencyList()[i]) {
+            if (i < edge.Target) {
+                graph.AddEdge({TSet(1ULL << i), TSet(1ULL << edge.Target), InnerJoin, false, false, true,
+                    {{ToString(i), ToString(edge.ColumnLHS)}}, {{ToString(edge.Target), ToString(edge.ColumnRHS)}}});
+            }
+        }
+    }
+    return graph;
+}
+
+TOrderingsStateMachine ShuffleOrderings(TGraph& graph) {
+    TFDStorage storage;
+    for (const auto& edge : graph.GetEdges()) {
+        storage.AddShuffling(TShuffling(edge.LeftJoinKeys));
+        storage.AddEquivalence(edge.LeftJoinKeys[0], edge.RightJoinKeys[0], false);
+    }
+    return TOrderingsStateMachine(std::move(storage));
+}
+
+Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
+    Y_UNIT_TEST(EachLegalCutOnce) {
+        // The edge AB -> CD becomes eligible only after both inputs are built.
+        TGraph graph;
+        for (size_t i = 0; i < 5; ++i) {
+            graph.AddNode(std::make_shared<TRelOptimizerNode>(ToString(i), TOptimizerStatistics{}));
+        }
+        for (const auto [l, r] : {std::pair{1, 2}, {4, 8}, {8, 16}, {3, 12}, {2, 16}}) {
+            graph.AddEdge({TSet(l), TSet(r), InnerJoin, false, false, true, {}, {}});
+        }
+        struct TSink {
+            std::set<ui64> Sets;
+            std::set<std::pair<ui64, ui64>> Cuts;
+            bool Contains(TSet s) const { return Sets.contains(s.to_ullong()); }
+            void CheckTimeout() {}
+            void Join(TSet l, TSet r, const TGraph::TEdge&) {
+                UNIT_ASSERT(Contains(l) && Contains(r));
+                const ui64 a = l.to_ullong(), b = r.to_ullong();
+                UNIT_ASSERT(Cuts.emplace(std::min(a, b), std::max(a, b)).second);
+                Sets.insert(a | b);
+            }
+        } sink{{1, 2, 4, 8, 16}, {}};
+        TDPHypEnumerator<TSet, TSink>(graph, sink).Enumerate();
+        std::set<ui64> connected{1, 2, 4, 8, 16};
+        for (ui64 set = 1; set < 32; ++set) {
+            for (ui64 left = (set - 1) & set; left; left = (left - 1) & set) {
+                const ui64 right = set ^ left;
+                if (left < right && connected.contains(left) && connected.contains(right) &&
+                    graph.FindEdgeBetween(TSet(left), TSet(right))) {
+                    UNIT_ASSERT_VALUES_EQUAL(sink.Cuts.erase({left, right}), 1);
+                    connected.insert(set);
+                }
+            }
+        }
+        UNIT_ASSERT(sink.Cuts.empty());
+    }
+
+    Y_UNIT_TEST(EnumerateAcrossWordBoundaries) {
+        using TWideSet = std::bitset<192>;
+        using TWideGraph = TJoinHypergraph<TWideSet>;
+        struct TSink {
+            std::unordered_set<TWideSet> Sets;
+            size_t Cuts = 0;
+            bool Contains(const TWideSet& set) const { return Sets.contains(set); }
+            void CheckTimeout() {}
+            void Join(const TWideSet& left, const TWideSet& right, const TWideGraph::TEdge&) {
+                UNIT_ASSERT(Contains(left) && Contains(right));
+                Sets.insert(left | right);
+                ++Cuts;
+            }
+        } sink;
+
+        TWideGraph graph;
+        for (size_t i = 0; i < 192; ++i) {
+            graph.AddNode(std::make_shared<TRelOptimizerNode>(ToString(i), TOptimizerStatistics{}));
+            sink.Sets.insert(TWideSet{}.set(i));
+        }
+        // A path through six vertices. Each cut picks three of seven boundaries.
+        TWideSet prev;
+        for (size_t i : {0, 63, 64, 127, 128, 191}) {
+            TWideSet next;
+            next.set(i);
+            if (prev.any()) {
+                graph.AddEdge({prev, next, InnerJoin, false, false, true, {}, {}});
+            }
+            prev = next;
+        }
+        TDPHypEnumerator(graph, sink).Enumerate();
+        UNIT_ASSERT_VALUES_EQUAL(sink.Cuts, 35);
+    }
+
+    Y_UNIT_TEST(PartitioningCanPayForItselfAtTheParent) {
+        TGraph graph;
+        graph.AddNode(std::make_shared<TRelOptimizerNode>("a", TOptimizerStatistics(BaseTable, 20)));
+        graph.AddNode(std::make_shared<TRelOptimizerNode>("b", TOptimizerStatistics(BaseTable, 20)));
+        graph.AddNode(std::make_shared<TRelOptimizerNode>("c", TOptimizerStatistics(BaseTable, 200)));
+        graph.AddEdge({TSet(1), TSet(2), InnerJoin, false, false, false, {{"a", "x"}}, {{"b", "y"}}});
+        graph.AddEdge({TSet(3), TSet(4), InnerJoin, false, false, false, {{"b", "y"}}, {{"c", "z"}}});
+        auto fsm = ShuffleOrderings(graph);
+        TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+        TProvider provider;
+        provider.MapSurcharge = 1.5;
+
+        // AB costs 170 as a map join and 180 as a hash join. The latter saves
+        // shuffling all 80 rows of AB when joining on the equivalent key b.y.
+        auto root = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
+        UNIT_ASSERT_VALUES_EQUAL(root->LeftArg->Stats.Cost, 180);
+        UNIT_ASSERT_VALUES_EQUAL(root->Stats.Cost, 4060);
+        UNIT_ASSERT(root->ShuffleLeftSideByOrderingIdx == TJoinOptimizerNodeInternal::DontShuffle);
+        UNIT_ASSERT_VALUES_EQUAL(root->ShuffleRightSideByOrderingIdx, graph.GetEdge(2).RightJoinKeysShuffleOrderingIdx);
+    }
+
+    Y_UNIT_TEST(CompatibleInputsStillNeedOneExchange) {
+        TRNG rng(42);
+        auto graph = MakeGraph(GeneratePath(rng, 2, {.Theta = 2.0}));
+        auto fsm = ShuffleOrderings(graph);
+        TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+        const auto& edge = graph.GetEdge(0);
+        auto& lhs = graph.GetNodes()[0].RelationOptimizerNode->Stats;
+        auto& rhs = graph.GetNodes()[1].RelationOptimizerNode->Stats;
+        lhs.LogicalOrderings = fsm.CreateState(edge.LeftJoinKeysShuffleOrderingIdx);
+        rhs.LogicalOrderings = fsm.CreateState(edge.RightJoinKeysShuffleOrderingIdx);
+        const auto rule = TDistributionProperty(fsm).Bind(edge, EJoinAlgoType::GraceJoin);
+        TJoinActions actions;
+        rule.Enforce(actions, lhs, rhs);
+        UNIT_ASSERT(actions.ShuffleLeft && !actions.ShuffleRight);
+
+        lhs.LogicalOrderings.SetShuffleHashFuncArgsCount(2);
+        rhs.LogicalOrderings.SetShuffleHashFuncArgsCount(2);
+        actions = {};
+        rule.Enforce(actions, lhs, rhs);
+        UNIT_ASSERT(actions.ShuffleLeft && actions.ShuffleRight);
+    }
+
+    Y_UNIT_TEST(OuterJoinDoesNotEstablishEqualityOnNullExtendedRows) {
+        TGraph graph;
+        graph.AddNode(std::make_shared<TRelOptimizerNode>("a", TOptimizerStatistics(BaseTable, 100)));
+        graph.AddNode(std::make_shared<TRelOptimizerNode>("b", TOptimizerStatistics(BaseTable, 10)));
+        graph.AddEdge({TSet(1), TSet(2), LeftJoin, false, false, false, {{"a", "x"}}, {{"b", "y"}}});
+        auto fsm = ShuffleOrderings(graph);
+        TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+        TProvider provider;
+        provider.MapSurcharge = 50;
+        const auto best = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
+        UNIT_ASSERT(best->Stats.LogicalOrderings.ContainsShuffle(graph.GetEdge(0).LeftJoinKeysShuffleOrderingIdx));
+        UNIT_ASSERT(!best->Stats.LogicalOrderings.ContainsShuffle(graph.GetEdge(0).RightJoinKeysShuffleOrderingIdx));
+    }
+
+    Y_UNIT_TEST(CyclicJoinsDeliverAllCrossingEqualities) {
+        TRNG rng(42);
+        auto graph = MakeGraph(GenerateClique(rng, 4, {.Theta = 2.0}));
+        auto fsm = ShuffleOrderings(graph);
+        TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+        TOrderingsStateMachine::TFDSet expected;
+        for (const auto& edge : graph.GetEdges()) {
+            expected |= edge.FDs;
+        }
+        TProvider provider;
+        const auto best = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
+        UNIT_ASSERT(expected.any());
+        UNIT_ASSERT(best->Stats.LogicalOrderings.GetFDs() == expected);
+    }
+
+    Y_UNIT_TEST(GeneratedConstrainedHypergraphs) {
+        struct TCase { unsigned Seed; TString Order; double Cost; };
+        const TCase cases[] = {
+            {3, "(((C,E),A),((D,B),F))", 1290},
+            {11, "(((F,(B,C)),D),(E,A))", 1535},
+            {13, "(B,(((A,(C,E)),F),D))", 3290},
+            {47, "((C,(B,(A,F))),(E,D))", 1265},
+            {57, "(D,(B,(((C,E),A),F)))", 745},
+            {89, "(((A,(E,(D,F))),B),C)", 655},
+        };
+        size_t complexGraphs = 0;
+        for (const auto& item : cases) {
+            const unsigned seed = item.Seed;
+            TRNG rng(seed);
+            auto topology = GenerateRandomTree(rng, 6, {.Alpha = 0.2, .Theta = 2.});
+            auto tree = ToJoinTree(rng, topology, 0.75);
+            RandomizeJoinTypes(rng, tree, {{InnerJoin, 0.5}, {LeftJoin, 0.3}, {LeftSemi, 0.2}});
+            auto graph = MakeJoinHypergraph<TSet>(std::static_pointer_cast<TJoinOptimizerNode>(tree), {}, false);
+            complexGraphs += AnyOf(graph.GetEdges(), [](const auto& edge) { return !edge.IsSimple(); });
+            for (size_t i = 0; i < graph.GetNodes().size(); ++i) {
+                const double rows = 5 * (i + 1);
+                graph.GetNodes()[i].RelationOptimizerNode->Stats = TOptimizerStatistics(BaseTable, rows, 2, 8 * rows);
+            }
+            TProvider provider;
+            auto fsm = ShuffleOrderings(graph);
+            TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+            for (bool distribution : {false, true}) {
+                auto plan = distribution
+                    ? TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve()
+                    : TPropertyJoinSolver(graph, provider, Timeout).Solve();
+                UNIT_ASSERT_VALUES_EQUAL(Order(plan), item.Order);
+                UNIT_ASSERT_VALUES_EQUAL(plan->Stats.Cost, item.Cost);
+            }
+        }
+        UNIT_ASSERT_GT(complexGraphs, 0);
+    }
+
+    Y_UNIT_TEST(GeneratedPlans) {
+        struct TCase {
+            decltype(&GeneratePath) Generate;
+            unsigned Size;
+            TString ClassicOrder;
+            double ClassicCost;
+            TString PartitionedOrder;
+            double PartitionedCost;
+        };
+        // Captured by running the original classic and SE solvers on the same
+        // generated graphs. A different order must strictly improve total cost.
+        const TCase cases[] = {
+            {GeneratePath, 4, "((2,(1,0)),3)", 285, "((2,(1,0)),3)", 330},
+            {GeneratePath, 6, "((5,4),((2,(1,0)),3))", 4505, "((5,4),((2,(1,0)),3))", 4695},
+            {GeneratePath, 8, "(((6,5),7),((4,3),(2,(1,0))))", 207775, "(((6,5),7),((3,4),(2,(1,0))))", 208682.5},
+            {GenerateStar, 4, "((2,(1,0)),3)", 285, "((2,(1,0)),3)", 330},
+            {GenerateStar, 6, "((((2,(1,0)),3),4),5)", 5315, "((((2,(1,0)),3),4),5)", 5490},
+            {GenerateStar, 8, "((((((2,(1,0)),3),4),5),6),7)", 261065, "((((((2,(1,0)),3),4),5),6),7)", 261502.5},
+            {GenerateRing, 4, "((2,(1,0)),3)", 285, "((2,(1,0)),3)", 330},
+            {GenerateRing, 6, "((5,4),((2,(1,0)),3))", 4505, "((5,4),((2,(1,0)),3))", 4695},
+            {GenerateRing, 8, "(((5,4),6),((7,(1,0)),(3,2)))", 207510, "(((5,4),6),((7,(1,0)),(2,3)))", 208700},
+            {GenerateClique, 4, "((2,(1,0)),3)", 285, "((2,(1,0)),3)", 330},
+            {GenerateClique, 6, "((5,4),((2,(1,0)),3))", 4505, "(((2,(1,0)),4),(5,3))", 4700},
+            {GenerateClique, 8, "(((4,3),(5,(1,0))),((6,2),7))", 207400, "(((6,4),(3,1)),((5,(2,0)),7))", 208435},
+            {GenerateRandomTree, 4, "((3,1),(2,0))", 310, "((3,1),(2,0))", 365},
+            {GenerateRandomTree, 6, "(((4,1),5),((3,0),2))", 4685, "(((4,1),5),((3,0),2))", 4885},
+            {GenerateRandomTree, 8, "((((6,0),4),(3,1)),((5,2),7))", 207555, "((((6,0),4),(3,1)),((5,2),7))", 209870},
+        };
+        for (const auto& item : cases) {
+            TRNG rng(42);
+            auto graph = MakeGraph(item.Generate(rng, item.Size, {.Alpha = 0.2, .Theta = 2.0}));
+            auto fsm = ShuffleOrderings(graph);
+            TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+            TProvider provider;
+            for (const bool partitioned : {false, true}) {
+                provider.MapSurcharge = partitioned ? 3.5 : 0.;
+                if (partitioned) {
+                    for (const auto& e : graph.GetEdges()) {
+                        auto& state = graph.GetNodes()[GetLowestSetBit(e.Left)].RelationOptimizerNode->Stats.LogicalOrderings;
+                        if (!state.HasState()) {
+                            state = fsm.CreateState(e.LeftJoinKeysShuffleOrderingIdx);
+                        }
+                    }
+                }
+                auto classic = TPropertyJoinSolver(graph, provider, Timeout).Solve();
+                UNIT_ASSERT_VALUES_EQUAL(Order(classic), item.ClassicOrder);
+                UNIT_ASSERT_VALUES_EQUAL(classic->Stats.Cost, item.ClassicCost);
+                auto dist = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
+                const auto oldCost = partitioned ? item.PartitionedCost : item.ClassicCost;
+                UNIT_ASSERT_LE(dist->Stats.Cost, oldCost);
+                if (dist->Stats.Cost == oldCost) {
+                    UNIT_ASSERT_VALUES_EQUAL(Order(dist), partitioned ? item.PartitionedOrder : item.ClassicOrder);
+                }
+            }
+        }
+    }
+}
+} // namespace
+} // namespace NKikimr::NKqp

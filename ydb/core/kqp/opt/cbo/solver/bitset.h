@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdlib.h>
+#include <bit>
 #include <bitset>
 
 /*
@@ -79,6 +80,21 @@ private:
     TNodeSet NodeSet_;
     size_t Size_;
     size_t BitId_;
+};
+
+template <>
+class TSetBitsIt<std::bitset<64>> {
+public:
+    explicit TSetBitsIt(std::bitset<64> set) : Bits_(set.to_ullong()) {}
+    bool HasNext() const { return Bits_ != 0; }
+    size_t Next() {
+        const auto bit = std::countr_zero(Bits_);
+        Bits_ &= Bits_ - 1;
+        return bit;
+    }
+
+private:
+    unsigned long long Bits_;
 };
 
 } // namespace NKikimr::NKqp

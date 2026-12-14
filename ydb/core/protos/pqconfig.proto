@@ -376,6 +376,22 @@ message TOffloadConfig {
     }
 }
 
+message TTopicSplitBootstrap {
+    message TSplit {
+        optional uint32 ParentId = 1;
+        optional uint32 LeftChildId = 2;
+        optional uint32 RightChildId = 3;
+        optional bytes Boundary = 4;
+        optional uint64 ParentEndOffset = 5;
+    }
+    repeated TSplit Splits = 1;
+    optional bool PendingFence = 2;
+    optional string SourceEndpoint = 3;
+    optional uint32 SourcePort = 4;
+    optional string SourceDatabase = 5;
+    optional string SourceTopic = 6;
+}
+
 message TPQTabletConfig {
     message TTopicId {
         // Id is the schemeshard PathId for FirstClass topics, or CM-provided OwnerId for federation topics.
@@ -577,6 +593,8 @@ message TPQTabletConfig {
 
     // Original topic Id used for producer partition mapping across successive replications.
     optional TTopicId ReplicatedTopicId = 55;
+    // Local plan for reproducing historical splits after copying each parent's retained data.
+    optional TTopicSplitBootstrap ReplicationSplitBootstrap = 56;
 }
 
 message THeartbeat {

@@ -27,8 +27,9 @@ TPartitionScaleManager::TPartitionScaleManager(
     , DatabasePath(databasePath)
     , BalancerConfig(pathId, version, config)
     , PartitionGraph(partitionGraph)
-    , MirroredFromSomewhere(MirroringEnabled(config)) {
-    }
+{
+    UpdateBalancerConfig(pathId, version, config);
+}
 
 TStructuredMessage TPartitionScaleManager::LogPrefix() const {
     return YDB_LOG_CREATE_MESSAGE(
@@ -320,6 +321,32 @@ TPartitionScaleManager::TBuildSplitScaleRequestResult TPartitionScaleManager::Bu
         }
     }
     if (node->DirectChildren.empty()) {
+        // The end-session event supplies IDs but does not carry the historical key boundary.
+        for (const auto& historicalSplit : SplitBootstrap.GetSplits()) {
+            if (historicalSplit.GetParentId() != partitionId) {
+                continue;
+            }
+
+            const auto& children = splitParameters.PartitionScaleParticipants->GetChildPartitionIds();
+            const auto left = historicalSplit.GetLeftChildId();
+            const auto right = historicalSplit.GetRightChildId();
+            if (children.size() != 2 || !((children[0] == left && children[1] == right)
+                || (children[0] == right && children[1] == left))
+                || PartitionGraph.GetPartition(left) || PartitionGraph.GetPartition(right))
+            {
+                LOG_E("Historical split conflicts with the destination or current source topology",
+                    {"partition", partitionId});
+                return {.Split = Nothing(), .Remove = true};
+            }
+
+            TPartitionSplit split;
+            split.set_partition(partitionId);
+            split.set_splitboundary(historicalSplit.GetBoundary());
+            split.add_childpartitionids(left);
+            split.add_childpartitionids(right);
+            return {.Split = std::move(split), .Remove = false};
+        }
+
         auto from = node->From;
         auto to = node->To;
         auto mid = splitParameters.SplitBoundary ? *splitParameters.SplitBoundary : MiddleOf(from, to);
@@ -460,6 +487,13 @@ void TPartitionScaleManager::Die(const TActorContext& ctx) {
 void TPartitionScaleManager::UpdateBalancerConfig(ui64 pathId, int version, const NKikimrPQ::TPQTabletConfig& config) {
     BalancerConfig = TBalancerConfig(pathId, version, config);
     MirroredFromSomewhere = MirroringEnabled(config);
+    if (MirroredFromSomewhere && !config.GetReplicationSourceConsumer().empty()
+        && config.GetReplicationSourceConsumer() == config.GetPartitionConfig().GetMirrorFrom().GetConsumer())
+    {
+        SplitBootstrap = config.GetReplicationSplitBootstrap();
+    } else {
+        SplitBootstrap.Clear();
+    }
     if (!MirroredFromSomewhere) {
         ClearMirrorInfo();
     }

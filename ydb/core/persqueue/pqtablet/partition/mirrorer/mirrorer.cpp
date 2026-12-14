@@ -12,6 +12,8 @@
 #include <ydb/public/sdk/cpp/src/client/topic/common/replication.h>
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 
+#include <util/generic/algorithm.h>
+
 #include <algorithm>
 
 #define YDB_LOG_THIS_FILE_COMPONENT Service
@@ -36,6 +38,22 @@ static constexpr TDuration DEFAULT_REWIND_COMMIT_OFFSET_DELAY = TDuration::Minut
 static constexpr TDuration REWIND_COMMIT_INTERVAL = TDuration::Minutes(4);
 
 namespace {
+
+TMaybe<ui64> GetSplitBootstrapEndOffset(const NKikimrPQ::TPQTabletConfig& config, ui32 partitionId) {
+    const auto& owner = config.GetReplicationSourceConsumer();
+    if (owner.empty() || owner != config.GetPartitionConfig().GetMirrorFrom().GetConsumer()) {
+        return Nothing();
+    }
+
+    const auto& splits = config.GetReplicationSplitBootstrap().GetSplits();
+    const auto split = FindIf(splits, [partitionId](const auto& item) {
+        return item.GetParentId() == partitionId;
+    });
+    if (split != splits.end()) {
+        return split->GetParentEndOffset();
+    }
+    return Nothing();
+}
 
 TString StructuredLogPrefixText(const TStructuredMessage& prefix) {
     TStringBuilder out;
@@ -98,13 +116,15 @@ TMirrorer::TMirrorer(
     bool localDC,
     ui64 endOffset,
     const NKikimrPQ::TMirrorPartitionConfig& config,
-    const TTabletCountersBase& counters
+    const TTabletCountersBase& counters,
+    TMaybe<ui64> splitBootstrapEndOffset
 )
     : TBaseTabletActor(tabletId, tabletActor, NKikimrServices::PQ_MIRRORER)
     , PartitionActor(partitionActor)
     , TopicConverter(topicConverter)
     , Partition(partition)
     , IsLocalDC(localDC)
+    , SplitBootstrapEndOffset(splitBootstrapEndOffset)
     , EndOffset(endOffset)
     , ConfirmedEndOffset(endOffset)
     , OffsetToRead(endOffset)
@@ -448,6 +468,7 @@ void TMirrorer::Handle(TEvPQ::TEvUpdateCounters::TPtr& /*ev*/, const TActorConte
 
 void TMirrorer::HandleChangeConfig(TEvPQ::TEvChangePartitionConfig::TPtr& ev, const TActorContext& ctx) {
     const auto& tabletConfig = ev->Get()->Config;
+    SplitBootstrapEndOffset = GetSplitBootstrapEndOffset(tabletConfig, Partition);
     if (NewTabletConfig && tabletConfig.HasReplicatedConfigVersion()
         && NewTabletConfig->GetVersion() <= tabletConfig.GetReplicatedConfigVersion()) {
         NewTabletConfig = Nothing();
@@ -527,6 +548,11 @@ void TMirrorer::TryToSplitMerge(const TActorContext& ctx) {
     }
     if (WriteRequestInFlight || !Queue.empty()) {
         LOG_D("Postpone split-merge event until all write operations completed");
+        return;
+    }
+    if (SplitBootstrapEndOffset && ConfirmedEndOffset < *SplitBootstrapEndOffset) {
+        LOG_D("Postpone historical split until the destination persists the source parent's end offset",
+            {"confirmedEndOffset", ConfirmedEndOffset}, {"requiredEndOffset", *SplitBootstrapEndOffset});
         return;
     }
     if (!EndPartitionSessionEvent->GetAdjacentPartitionIds().empty()) {
@@ -611,6 +637,9 @@ void TMirrorer::Handle(TEvPQ::TEvPersistDone::TPtr& ev, const TActorContext& ctx
     }
     ConfirmedEndOffset = Max(ConfirmedEndOffset, ev->Get()->EndOffset);
     TryToSendReplicationData(ctx);
+    if (SplitBootstrapEndOffset) {
+        TryToSplitMerge(ctx);
+    }
 }
 
 void TMirrorer::Handle(TEvPQ::TEvReadBalancerChanged::TPtr&, const TActorContext& ctx) {
@@ -1100,8 +1129,11 @@ NActors::IActor* CreateMirrorer(const ui64 tabletId,
                                 const bool localDC,
                                 const ui64 endOffset,
                                 const NKikimrPQ::TMirrorPartitionConfig& config,
-                                const TTabletCountersBase& counters) {
-    return new TMirrorer(tabletId, tabletActor, partitionActor, topicConverter, partition, localDC, endOffset, config, counters);
+                                const TTabletCountersBase& counters,
+                                const NKikimrPQ::TPQTabletConfig* tabletConfig) {
+    const auto splitBootstrapEndOffset = tabletConfig ? GetSplitBootstrapEndOffset(*tabletConfig, partition) : Nothing();
+    return new TMirrorer(tabletId, tabletActor, partitionActor, topicConverter, partition, localDC,
+        endOffset, config, counters, splitBootstrapEndOffset);
 }
 
 }// NPQ

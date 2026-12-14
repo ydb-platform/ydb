@@ -677,49 +677,25 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         }
         const NYdb::NTopic::TTopicDescription destination(std::move(described));
         const auto& source = *SwitchoverSourceTopic;
-        if (source.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy()
-            != destination.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy()) {
-            error = "Topic switchover requires matching auto-partitioning strategies";
-            return false;
+        if (CheckTopicSwitchoverGraph(source, destination, error)) {
+            return true;
         }
 
-        const auto& sourcePartitions = source.GetPartitions();
-        const auto& destinationPartitions = destination.GetPartitions();
-        if (sourcePartitions.size() != destinationPartitions.size()) {
-            error = "Topic switchover partition graph mismatch: different partition counts";
-            return false;
-        }
-
-        THashMap<ui64, const NYdb::NTopic::TPartitionInfo*> sourceById;
-        for (const auto& partition : sourcePartitions) {
-            if (!sourceById.emplace(partition.GetPartitionId(), &partition).second) {
-                error = "Topic switchover partition graph mismatch: duplicate source partition ID";
+        const auto& config = topic.GetPQTabletConfig();
+        const auto& owner = config.GetReplicationSourceConsumer();
+        if (IsTopicSplitBootstrapEnabled() && HasTopicSplitHistory(source) && IsSplitBootstrapRoot(topic)
+            && !config.GetPartitionConfig().HasMirrorFrom()
+            && (owner.empty() || (owner == TopicMirror.Config->GetConsumer()
+                && config.GetReplicationSplitBootstrap().GetPendingFence())))
+        {
+            if (auto planError = BuildTopicSplitBootstrap(source)) {
+                error = std::move(planError);
                 return false;
             }
+            // The alterer must claim the topic and close writes before checking the root's offsets.
+            return true;
         }
-
-        for (const auto& partition : destinationPartitions) {
-            const auto it = sourceById.find(partition.GetPartitionId());
-            if (it == sourceById.end()) {
-                error = TStringBuilder() << "Topic switchover partition graph mismatch: unexpected destination partition "
-                    << partition.GetPartitionId();
-                return false;
-            }
-            const auto& expected = *it->second;
-            if (partition.GetActive() != expected.GetActive()
-                || !std::ranges::is_permutation(partition.GetParentPartitionIds(), expected.GetParentPartitionIds())
-                || !std::ranges::is_permutation(partition.GetChildPartitionIds(), expected.GetChildPartitionIds())
-                || partition.GetFromBound() != expected.GetFromBound()
-                || partition.GetToBound() != expected.GetToBound())
-            {
-                error = TStringBuilder() << "Topic switchover partition graph mismatch at partition "
-                    << partition.GetPartitionId();
-                return false;
-            }
-            sourceById.erase(it);
-        }
-
-        return true;
+        return false;
     }
 
     bool IsOwnedByThisReplication(const NKikimrSchemeOp::TTableDescription& table) const {

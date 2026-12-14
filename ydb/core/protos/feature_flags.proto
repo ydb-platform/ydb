@@ -554,4 +554,7 @@ message TFeatureFlags {
     // exist before the node starts, otherwise the node fails. Only the session directory is created inside it.
     // When disabled, a missing root is created on Linux; on other platforms the root must always exist.
     optional bool EnableStrictSpillingRoot = 429 [default = false, (RequireRestart) = true];
+    // Enable only after destination controller and PQ nodes understand persisted split replay plans.
+    // Disable admission and finish existing replay before rolling back those binaries.
+    optional bool EnableSplitTopicBootstrap = 430 [default = false];
 }

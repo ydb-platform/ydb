@@ -207,6 +207,7 @@ private:
 
     bool IsActive() const;
     bool CanWrite() const;
+    bool IsSplitBootstrapWriteFenced() const;
     bool CanEnqueue() const;
 
     bool LastOffsetHasBeenCommited(const TUserInfoBase& userInfo) const;

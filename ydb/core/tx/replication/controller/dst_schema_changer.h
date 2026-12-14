@@ -11,6 +11,7 @@ namespace NKikimr::NReplication::NController {
 struct TSchemaChangeDstAlterSettings {
     ui64 TxId = 0;
     bool StopBeforeTableChange = false;
+    bool GlobalConsistency = false;
     TString IndexName;
     ui64 SnapshotTxId = 0;
     bool CancelIndex = false;

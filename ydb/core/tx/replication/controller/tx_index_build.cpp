@@ -333,7 +333,10 @@ class TController::TTxIndexBuild: public TTxBase {
 
             if (!replication->GetConfig().GetConsistencySettings().HasGlobal()) {
                 // ROW: every partition is past its first heartbeat, so the scan is applied.
-                if (build.GetPhase() == TBuild::FILLING) {
+                // JOINING here was left by a controller that predates ROW index builds.
+                if (build.GetPhase() == TBuild::FILLING || build.GetPhase() == TBuild::JOINING) {
+                    build.ClearJoinVersion();
+                    build.ClearAssignments();
                     build.SetPhase(TBuild::MAKING_READY);
                     Self->SaveIndexBuild(db, key, build);
                 }
@@ -481,6 +484,7 @@ void TController::StartIndexReady(const std::pair<ui64, ui64>& key, const TActor
 
     const TSchemaChangeDstAlterSettings settings{
         .TxId = build.GetReadyTxId(),
+        .GlobalConsistency = true,
         .IndexName = SplitPath(target->GetSrcIndexPath()).back(),
         .SnapshotTxId = build.GetSnapshotTxId(),
         .CancelIndex = cancelling,

@@ -673,4 +673,8 @@ message TTableServiceConfig {
 
     // Estimate memory availability for a task as if all local tasks of its query had the same reservation.
     optional bool EnableTaskAwareMemoryAvailability = 161 [default = true, (InvalidateCompileCache) = false];
+
+    // Try the native YQL frontend; unsupported constructs fall back to the existing frontend.
+    // Syntax, name resolution and type errors remain user diagnostics.
+    optional bool EnableNewYqlParser = 162 [default = false, (InvalidateCompileCache) = true];
 };

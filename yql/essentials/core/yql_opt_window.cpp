@@ -2940,8 +2940,9 @@ TExprNode::TPtr BuildFold1Lambda(TPositionHandle pos, const TExprNode::TPtr& fra
 
 TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode::TPtr& inputList,
                                            const TExprNode::TPtr& originalKeyColumns, const TExprNode::TPtr& sortTraits, const TExprNode::TPtr& frames,
-                                           const TExprNode::TPtr& sessionTraits, const TExprNode::TPtr& sessionColumns, TExprContext& ctx)
+                                           const TExprNode::TPtr& sessionTraits, const TExprNode::TPtr& sessionColumns, bool useLPartitionsByKeys, TExprContext& ctx)
 {
+    const TStringBuf partitionsByKeys = useLPartitionsByKeys ? "LPartitionsByKeys" : "PartitionsByKeys";
     TExprNode::TPtr sessionKey;
     TExprNode::TPtr sessionInit;
     TExprNode::TPtr sessionUpdate;
@@ -2976,7 +2977,7 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
         const auto keySelector = BuildKeySelector(pos, *rowType, originalKeyColumns, ctx);
         // clang-format off
         input = ctx.Builder(pos)
-            .Callable("PartitionsByKeys")
+            .Callable(partitionsByKeys)
                 .Add(0, input)
                 .Add(1, keySelector)
                 .Add(2, sessionSortOrder)
@@ -3181,7 +3182,7 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
 
     // clang-format off
     auto aggregated = ctx.Builder(pos)
-        .Callable("PartitionsByKeys")
+        .Callable(partitionsByKeys)
             .Add(0, input)
             .Add(1, keySelector)
             .Add(2, sortOrder)
@@ -3194,7 +3195,7 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
         // preprocess input without aggregation
         // clang-format off
         input = ctx.Builder(pos)
-                .Callable("PartitionsByKeys")
+                .Callable(partitionsByKeys)
                     .Add(0, input)
                     .Add(1, ctx.DeepCopyLambda(*keySelector))
                     .Add(2, sortOrder)
@@ -3347,7 +3348,7 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
 
 TExprNode::TPtr TryExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode::TPtr& inputList, const TExprNode::TPtr& keyColumns,
                                               const TExprNode::TPtr& sortTraits, const TExprNode::TPtr& frames, const TExprNode::TPtr& sessionTraits,
-                                              const TExprNode::TPtr& sessionColumns, TExprContext& ctx)
+                                              const TExprNode::TPtr& sessionColumns, bool useLPartitionsByKeys, TExprContext& ctx)
 {
     TExprNodeList nonCompactAggregatingFullFrames;
     TExprNodeList otherFrames;
@@ -3391,7 +3392,7 @@ TExprNode::TPtr TryExpandNonCompactFullFrames(TPositionHandle pos, const TExprNo
 
     auto fullFrames = ctx.NewList(pos, std::move(nonCompactAggregatingFullFrames));
     auto nonFullFrames = ctx.NewList(pos, std::move(otherFrames));
-    auto expanded = ExpandNonCompactFullFrames(pos, inputList, keyColumns, sortTraits, fullFrames, sessionTraits, sessionColumns, ctx);
+    auto expanded = ExpandNonCompactFullFrames(pos, inputList, keyColumns, sortTraits, fullFrames, sessionTraits, sessionColumns, useLPartitionsByKeys, ctx);
 
     if (sessionTraits && !sessionTraits->IsCallable("Void")) {
         // clang-format off
@@ -4015,7 +4016,7 @@ TExprNode::TPtr ExpandSingleCalcOverWindow(TPositionHandle pos,
                                            TExprContext& ctx,
                                            TTypeAnnotationContext& types,
                                            bool useLPartitionsByKeys) {
-    if (auto expanded = TryExpandNonCompactFullFrames(pos, inputList, keyColumns, sortTraits, frames, sessionTraits, sessionColumns, ctx)) {
+    if (auto expanded = TryExpandNonCompactFullFrames(pos, inputList, keyColumns, sortTraits, frames, sessionTraits, sessionColumns, useLPartitionsByKeys, ctx)) {
         YQL_CLOG(INFO, Core) << "Expanded non-compact CalcOverWindow";
         return expanded;
     }
@@ -4058,7 +4059,7 @@ TExprNode::TPtr ExpandSingleCalcOverWindow(TPositionHandle pos,
         ExtractSortKeyAndOrder(pos, sessionSortTraits, sessionSortKey, sessionSortOrder, ctx);
         // clang-format off
         input = ctx.Builder(pos)
-            .Callable("PartitionsByKeys")
+            .Callable(useLPartitionsByKeys ? "LPartitionsByKeys" : "PartitionsByKeys")
                 .Add(0, input)
                 .Add(1, keySelector)
                 .Add(2, sessionSortOrder)

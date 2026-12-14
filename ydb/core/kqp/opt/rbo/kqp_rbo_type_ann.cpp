@@ -524,7 +524,7 @@ TStatus ComputeTypes(TIntrusivePtr<TOpJoin> join, TRBOContext& ctx) {
         rightItemTypes = AddOptional(rightItemTypes, ctx);
     } else if (join->JoinKind == "Right") {
         leftItemTypes = AddOptional(leftItemTypes, ctx);
-    } else if (join->JoinKind == "Full") {
+    } else if (join->JoinKind == "Full" || join->JoinKind == "Exclusion") {
         leftItemTypes = AddOptional(leftItemTypes, ctx);
         rightItemTypes = AddOptional(rightItemTypes, ctx);
     }

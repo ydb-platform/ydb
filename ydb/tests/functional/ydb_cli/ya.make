@@ -19,12 +19,10 @@ TEST_SRCS(
     test_ydb_table.py
     test_ydb_tools.py
     test_ydb_topic.py
-    test_ydb_topic_deferred_publish.py
 )
 
 INCLUDE(${ARCADIA_ROOT}/ydb/tests/harness_dep.inc)
 ENV(YDB_CLI_BINARY="ydb/apps/ydb/ydb")
-ENV(YDB_CLI_EXPERIMENTAL_BINARY="ydb/apps/ydb/experimental/ydb/ydb")
 ENV(YDB_CLI_WITH_ENABLED_AI_BINARY="ydb/tests/functional/ydb_cli/ai_interactive/ydb")
 ENV(YDB_ENABLE_COLUMN_TABLES="true")
 
@@ -38,7 +36,6 @@ ENDIF()
 DEPENDS(
     contrib/tools/python3/bin
     ydb/apps/ydb
-    ydb/apps/ydb/experimental/ydb
     ydb/tests/functional/ydb_cli/ai_interactive
 )
 
@@ -66,4 +63,5 @@ END()
 RECURSE(
     ai_interactive
     benchmarks
+    workload
 )

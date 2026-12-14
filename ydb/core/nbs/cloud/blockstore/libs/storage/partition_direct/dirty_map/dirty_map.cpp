@@ -357,8 +357,7 @@ void TBlocksDirtyMap::RegisterInflightWrite(
 void TBlocksDirtyMap::WriteFinished(
     TPBufferKey pBufferKey,
     TBlockRange16 range,
-    THostMask requested,
-    THostMask confirmed)
+    TWriteHostsState hosts)
 {
     // Every write is pre-registered as pending at generation time (see
     // RegisterInflightWrite), so the entry always exists here.
@@ -368,7 +367,7 @@ void TBlocksDirtyMap::WriteFinished(
 
     auto& inflightItem = item->Value;
 
-    if (confirmed.Count() < QuorumDirectBlockGroupHostCount) {
+    if (hosts.WithCopy.Count() < QuorumDirectBlockGroupHostCount) {
         // The write request did not reach the quorum. We responded to the
         // client with an error. The written PBuffers will be cleared through a
         // barrier garbage collection later. For now, we will forget about this
@@ -378,7 +377,7 @@ void TBlocksDirtyMap::WriteFinished(
         return;
     }
 
-    inflightItem.OnWritten(requested, confirmed);
+    inflightItem.OnWritten(hosts);
 }
 
 void TBlocksDirtyMap::FlushFinished(
@@ -462,21 +461,20 @@ void TBlocksDirtyMap::EraseFinished(
     MaybeAdvanceRestoreBarrier();
 }
 
-void TBlocksDirtyMap::UpdateBelatedEraseQueue(
-    THostMask completedWrites,
-    TPBufferKey pBufferKey)
+void TBlocksDirtyMap::OnBelatedWrite(
+    TPBufferKey pBufferKey,
+    TWriteHostsState hosts)
 {
-    const auto item = Inflight.GetValue(pBufferKey);
-    const bool unknownLsn = item == std::nullopt;
-    const bool erasingInProgress =
-        item &&
-        (item->Value.GetState() == TInflightInfo::EState::PBufferErasing ||
-         item->Value.GetState() == TInflightInfo::EState::PBufferErased);
+    if (auto item = Inflight.GetValue(pBufferKey)) {
+        item->Value.OnBelatedWrite(hosts);
+        return;
+    }
 
-    if (unknownLsn || erasingInProgress) {
+    // Only a confirmed copy of an untracked record is erased by address.
+    if (!hosts.Confirmed.Empty()) {
         ReadyToEraseBelated.emplace(TInfoEraseBelated{
             .PBufferKey = pBufferKey,
-            .Hosts = completedWrites});
+            .Hosts = hosts.Confirmed});
     }
 }
 

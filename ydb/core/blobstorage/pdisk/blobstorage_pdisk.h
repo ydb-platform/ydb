@@ -1967,15 +1967,23 @@ inline bool MetadataMatches(const TRcBuf& expected, const TRcBuf* actual) {
     return expected.size() == size && (size == 0 || std::memcmp(expected.data(), actual->data(), size) == 0);
 }
 
+using TMetadataWriteGuard = bool (*)(const TRcBuf* current);
+
+inline bool CanWriteMetadata(const TRcBuf* current, const std::optional<TRcBuf>& expected, TMetadataWriteGuard guard) {
+    return (!expected || MetadataMatches(*expected, current)) && (!guard || guard(current));
+}
+
 struct TEvWriteMetadata : TEventLocal<TEvWriteMetadata, TEvBlobStorage::EvWriteMetadata> {
     TRcBuf Metadata;
-    // An empty expected payload matches NO_METADATA; an absent condition permits any payload.
+    // An empty expected payload matches NO_METADATA.
     std::optional<TRcBuf> ExpectedMetadata;
+    TMetadataWriteGuard Guard;
 
     // An empty payload clears metadata; subsequent reads return NO_METADATA.
-    TEvWriteMetadata(TRcBuf&& metadata, std::optional<TRcBuf> expectedMetadata = {})
+    TEvWriteMetadata(TRcBuf&& metadata, std::optional<TRcBuf> expectedMetadata = {}, TMetadataWriteGuard guard = nullptr)
         : Metadata(std::move(metadata))
         , ExpectedMetadata(std::move(expectedMetadata))
+        , Guard(guard)
     {}
 };
 
@@ -1983,6 +1991,7 @@ struct TEvWriteMetadataResult : TEventLocal<TEvWriteMetadataResult, TEvBlobStora
     EPDiskMetadataOutcome Outcome;
     std::optional<ui64> PDiskGuid;
     bool ConditionFailed;
+    std::optional<TRcBuf> CurrentOnCapacityError;
 
     TEvWriteMetadataResult(EPDiskMetadataOutcome outcome, std::optional<ui64> pdiskGuid, bool conditionFailed = false)
         : Outcome(outcome)

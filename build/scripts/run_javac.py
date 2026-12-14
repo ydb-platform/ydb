@@ -17,6 +17,7 @@ def parse_args(args=None):
     parser.disable_interspersed_args()
     parser.add_option('--sources-list')
     parser.add_option('--error-prone')
+    parser.add_option('--error-prone-plugin-cplst', action='append', default=[])
     parser.add_option('--verbose', default=False, action='store_true')
     parser.add_option('--remove-notes', default=False, action='store_true')
     parser.add_option('--ignore-errors', default=False, action='store_true')
@@ -65,6 +66,23 @@ def _insert_kotlin_subprocess_jvm_opts(cmd, subprocess_jvm_opts):
     return [cmd[0]] + list(subprocess_jvm_opts) + cmd[1:jar_idx] + cmd[jar_idx:]
 
 
+def read_cplst_files(paths):
+    # A .cplst holds one already os.pathsep-joined classpath line (make_java_classpath_file.py).
+    # It only exists for a JAVA_CONTRIB_ANNOTATION_PROCESSOR module: a plain JAVA_CONTRIB still
+    # resolves as a tool, but yields the bare jar, so a missing file means the wrong module type.
+    classpaths = []
+    for p in paths:
+        if not os.path.isfile(p):
+            sys.stderr.write(
+                'error: Error Prone plugin classpath file not found: {}\n'
+                'The plugin contrib must be declared as JAVA_CONTRIB_ANNOTATION_PROCESSOR.\n'.format(p)
+            )
+            sys.exit(1)
+        with open(p) as f:
+            classpaths.append(f.read().strip())
+    return classpaths
+
+
 def main():
     opts, cmd = parse_args()
 
@@ -72,7 +90,9 @@ def main():
         cmd = java_tmpdir.fix_tmpdir(cmd)
 
     if opts.error_prone:
-        cmd = java_error_prone.add_error_prone_to_cmd(opts.error_prone, cmd)
+        cmd = java_error_prone.add_error_prone_to_cmd(
+            opts.error_prone, cmd, read_cplst_files(opts.error_prone_plugin_cplst)
+        )
 
     with open(opts.sources_list) as f:
         input_files = f.read().strip().split()

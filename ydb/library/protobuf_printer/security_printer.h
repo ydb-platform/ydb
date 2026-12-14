@@ -51,6 +51,9 @@ public:
 TString SecureDebugString(const google::protobuf::Message& message);
 TString SecureDebugStringMultiline(const google::protobuf::Message& message);
 
+// Clears populated fields annotated with Ydb.sensitive. Opaque payloads are handled by the caller.
+void ClearSensitiveFields(google::protobuf::Message& message, bool discardUnknownFields = false);
+
 template <typename TMsg>
 inline TString SecureDebugString(const TMsg& message) {
     TString result;

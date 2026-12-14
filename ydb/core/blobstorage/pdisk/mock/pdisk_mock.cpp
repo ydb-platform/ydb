@@ -1915,7 +1915,7 @@ public:
         }
         auto* msg = ev->Get();
         auto& current = *Impl.Metadata;
-        if (msg->ExpectedMetadata && !NPDisk::MetadataMatches(*msg->ExpectedMetadata, current ? &*current : nullptr)) {
+        if (!NPDisk::CanWriteMetadata(current ? &*current : nullptr, msg->ExpectedMetadata, msg->Guard)) {
             Send(ev->Sender, new NPDisk::TEvWriteMetadataResult(NPDisk::EPDiskMetadataOutcome::ERROR,
                 GetPDiskGuid(), true), 0, ev->Cookie);
             return;

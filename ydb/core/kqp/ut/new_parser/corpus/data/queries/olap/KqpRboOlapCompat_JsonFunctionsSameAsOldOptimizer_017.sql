@@ -1,0 +1,1 @@
+SELECT id FROM `/Root/tableWithNulls` WHERE JSON_VALUE(jsonval, "$.col1") ILIKE "%V%1%" AND CAST(JSON_VALUE(jsonval, "$.col1") AS String) ILIKE "%a%l%" AND JSON_VALUE(jsonval, "$.\"col-abc\"") ILIKE "%A%b%" ORDER BY id

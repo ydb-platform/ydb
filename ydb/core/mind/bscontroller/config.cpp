@@ -558,13 +558,13 @@ namespace NKikimr::NBsController {
                             }
                         }
                         // check the failure model
-                        auto& checker = *topology.QuorumChecker;
-                        if (!checker.CheckFailModelForGroup(failed)) {
+                        if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failed)) {
                             disintegrated.push_back(groupId);
                             errors = true;
                         } else {
                             TBlobStorageGroupInfo::TGroupVDisks failedWithSkip = failed - allowedNonReady;
-                            if (!parameters.SuppressDegradedGroupsChecking && checker.IsDegraded(failedWithSkip)) {
+                            if (!parameters.SuppressDegradedGroupsChecking
+                                    && TBlobStorageGroupInfo::IsDegraded(failedWithSkip)) {
                                 degraded.push_back(groupId);
                                 errors = true;
                             }
@@ -698,6 +698,10 @@ namespace NKikimr::NBsController {
             }
             if (state.Nodes.Changed()) {
                 MakeTableMerger<Schema::Node>(&Nodes, &state.Nodes.Get(), this)(txc);
+            }
+            if (state.BackupPileS3Settings.Changed()) {
+                MakeTableMerger<Schema::BackupPileS3Settings>(&BackupPileS3Settings, &state.BackupPileS3Settings.Get(), this)(txc);
+                state.Callbacks.push_back([this] { UpdateBackupPileConfigs(); });
             }
             if (state.BlobDepotDeleteQueue.Changed()) {
                 MakeTableMerger<Schema::BlobDepotDeleteQueue>(&BlobDepotDeleteQueue, &state.BlobDepotDeleteQueue.Get(), this)(txc);
@@ -1157,7 +1161,7 @@ namespace NKikimr::NBsController {
                 const auto& pool = StoragePools.Get().at(group.StoragePoolId);
                 // A surviving BlobDepot mapping cannot restore a payload lost from its physical channel group.
                 if (const auto* pile = pool.GetBackupPile(BridgeInfo.get()); pile && pool.ProvidesBackupChannels(*pile) &&
-                        !group.Topology->QuorumChecker->CheckFailModelForGroup(dataless)) {
+                        !TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(dataless)) {
                     throw TExError() << "GroupId# " << group.ID << " backs BlobDepot channels in backup pile '" << pile->Name
                         << "', the change would leave it unable to restore its data from its pile";
                 }
@@ -1183,7 +1187,7 @@ namespace NKikimr::NBsController {
                     })) {
                 return;
             }
-            if (!group.Topology->QuorumChecker->CheckFailModelForGroup(dataless)) {
+            if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(dataless)) {
                 throw TExError() << "GroupId# " << group.ID << " is the part of the bridged group in the '" << pile->Name
                     << "' pile being " << NKikimrBridge::TClusterState::EPileState_Name(pile->State)
                     << ", the change would leave it unable to restore its data from its pile."

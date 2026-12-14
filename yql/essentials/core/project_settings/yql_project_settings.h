@@ -1,16 +1,17 @@
 #pragma once
 
-#include <yql/essentials/public/langver/yql_langver.h>
-
 #include <library/cpp/yson/node/node.h>
 
-#include <util/generic/maybe.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
 namespace NYql {
 
 struct TProjectSettings {
+    struct TFile {
+        TString Name;
+        TString Content;
+    };
     struct TPragma {
         TString Name;           // e.g. "yt.StaticPool"
         TVector<TString> Value; // multi-value
@@ -18,8 +19,10 @@ struct TProjectSettings {
 
     TVector<TPragma> Pragmas;
     TString DefaultCluster;
-    TMaybe<TLangVersion> LangVer;
     NYT::TNode Attributes = NYT::TNode::CreateMap();
+    TVector<TFile> Files;
+
+    void ValidateFiles() const;
 
     void AddPragma(TString name, TVector<TString> values);
 

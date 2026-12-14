@@ -71,8 +71,7 @@ public:
     void WriteFinished(
         TPBufferKey pBufferKey,
         TBlockRange16 range,
-        THostMask requested,
-        THostMask confirmed);
+        TWriteHostsState hosts);
     void FlushFinished(
         THostRoute route,
         const TVector<TPBufferKey>& flushOk,
@@ -82,9 +81,8 @@ public:
         const TVector<TPBufferKey>& eraseOk,
         const TVector<TPBufferKey>& eraseFailed);
 
-    void UpdateBelatedEraseQueue(
-        THostMask completedWrites,
-        TPBufferKey pBufferKey);
+    // Completes outstanding writes or queues cleanup for an untracked record.
+    void OnBelatedWrite(TPBufferKey pBufferKey, TWriteHostsState hosts);
 
     // Sets the readable prefix of one DDisk for tests.
     void SetReadablePrefixDebugOnly(THostIndex host, ui64 bytesOffset);

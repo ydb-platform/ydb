@@ -369,7 +369,8 @@ class TPushMapElementsThroughInputRule : public ISimplifiedRule {
  */
 class TPushFilterUnderMapRule : public ISimplifiedRule {
   public:
-    TPushFilterUnderMapRule() : ISimplifiedRule("Push filter under map", ERuleProperties::RequireParents) {}
+    TPushFilterUnderMapRule()
+        : ISimplifiedRule("Push filter under map", ERuleProperties::RequireParents | ERuleProperties::RequireOutputIUs) {}
 
     virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
     virtual TIntrusivePtr<IOperator> SimpleMatchAndApply(const TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;

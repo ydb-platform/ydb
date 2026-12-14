@@ -87,7 +87,8 @@ bool TCdcCreation::Prepare(const NYdb::NTopic::TTopicDescription& topic,
     }
 
     const bool registered = AnyOf(topic.GetConsumers(), [&](const auto& value) {
-        return value.GetConsumerName() == marker->second && value.GetImportant();
+        return value.GetConsumerName() == marker->second
+            && (value.GetImportant() || value.GetAvailabilityPeriod() > TDuration::Zero());
     });
     if (!registered) {
         error = "CDC source consumer must be registered before destination creation";

@@ -80,6 +80,12 @@ public:
                     NIceDb::TUpdate<Schema::Targets::Cdc>(cdc->GetCdc().SerializeAsString()));
             } else if (removing) {
                 target->SetDstState(TReplication::EDstState::Done);
+            } else if (target->GetDstState() == TReplication::EDstState::PreparingCdc
+                && Replication->GetDesiredState() == TReplication::EState::Done)
+            {
+                // A deferred FORCE DONE can overlap setup. Detach still has to wait for the mirrors.
+                target->Shutdown(ctx);
+                target->SetDstState(TReplication::EDstState::Alter);
             } else {
                 target->SetDstState(NextState(Replication->GetDesiredState()));
             }

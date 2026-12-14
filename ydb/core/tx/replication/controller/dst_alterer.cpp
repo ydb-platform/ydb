@@ -201,6 +201,10 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         }
     }
 
+    bool IsStoppingCdc() const {
+        return Kind == TReplication::ETargetKind::CdcTopic && DesiredState == TReplication::EState::Done;
+    }
+
     void HandleTopic(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
         if (ev->Cookie != DescribeCookie) {
             return;
@@ -218,7 +222,7 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             return Error(NKikimrScheme::StatusSchemeError, "Destination is not a topic");
         }
 
-        if (Kind == TReplication::ETargetKind::CdcTopic && DesiredState == TReplication::EState::Done) {
+        if (IsStoppingCdc()) {
             const auto& self = desc.GetSelf();
             const auto& config = desc.GetPersQueueGroup().GetPQTabletConfig();
             if (TPathId(self.GetSchemeshardId(), self.GetPathId()) != DstPathId
@@ -449,7 +453,11 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         YDB_LOG_TRACE("Handle",
             {"ev", ev->Get()->ToString()});
 
-        if (ev->Get()->GetRecord().GetStatus() == NKikimrScheme::StatusPathDoesNotExist) {
+        const auto status = ev->Get()->GetRecord().GetStatus();
+        if (IsStoppingCdc() && status == NKikimrScheme::StatusNotAvailable) {
+            return Retry();
+        }
+        if (status == NKikimrScheme::StatusPathDoesNotExist) {
             return DestinationMissing();
         }
 
@@ -457,7 +465,7 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
     }
 
     void DestinationMissing() {
-        if (Kind == TReplication::ETargetKind::CdcTopic && DesiredState == TReplication::EState::Done && DstPathId) {
+        if (IsStoppingCdc() && DstPathId) {
             return Error(NKikimrScheme::StatusPathDoesNotExist, "Managed CDC topic is missing");
         }
         if (IsTopicTarget(Kind) && DesiredState == TReplication::EState::Ready) {
@@ -476,6 +484,10 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
     }
 
     void Error(NKikimrScheme::EStatus status, const TString& error) {
+        if (IsStoppingCdc() && status == NKikimrScheme::StatusNotAvailable) {
+            return Retry();
+        }
+
         YDB_LOG_ERROR("Error",
             {"status", status},
             {"reason", error});

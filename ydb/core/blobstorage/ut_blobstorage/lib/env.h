@@ -526,6 +526,9 @@ struct TEnvironmentSetup {
                                 if (Runtime->GetAppDataBridgeConfig().GetEnableNonUniformStorage()) {
                                     res << "    enable_non_uniform_storage: true\n";
                                 }
+                                if (Runtime->GetAppDataBridgeConfig().GetEnableLocalLeaseConfirmation()) {
+                                    res << "    enable_local_lease_confirmation: true\n";
+                                }
                                 res << "    piles:\n";
                                 for (const auto& pile : Runtime->GetAppDataBridgeConfig().GetPiles()) {
                                     res << "    - name: " << pile.GetName() << "\n";

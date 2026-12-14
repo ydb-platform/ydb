@@ -963,16 +963,10 @@ namespace {
                     return IGraphTransformer::TStatus::Error;
                 }
             } else {
-                const bool stored = columnMeta.DefaultExpression->Stored;
-                if (stored && !sessionCtx.Config().FeatureFlags.GetEnableGeneratedStored()) {
-                    ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
-                        << "STORED GENERATED columns are disabled. Column: " << columnName));
-                    return IGraphTransformer::TStatus::Error;
-                }
-
-                if (!stored && !sessionCtx.Config().FeatureFlags.GetEnableGeneratedVirtual()) {
-                    ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
-                        << "VIRTUAL GENERATED columns are disabled. Column: " << columnName));
+                if (const auto reason = sessionCtx.Config().GetGeneratedColumnModeError(columnMeta.DefaultExpression->Stored);
+                        !reason.empty())
+                {
+                    ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder() << reason << ". Column: " << columnName));
                     return IGraphTransformer::TStatus::Error;
                 }
 

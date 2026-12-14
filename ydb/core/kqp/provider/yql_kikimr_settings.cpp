@@ -473,6 +473,17 @@ TStringBuf TKikimrConfiguration::GetColumnExpressionConfigError(bool writable) c
     return {};
 }
 
+TStringBuf TKikimrConfiguration::GetGeneratedColumnModeError(bool stored) const {
+    if (stored && !FeatureFlags.GetEnableGeneratedStored()) {
+        return "STORED GENERATED columns are disabled";
+    }
+    if (!stored && !FeatureFlags.GetEnableGeneratedVirtual()) {
+        return "VIRTUAL GENERATED columns are disabled";
+    }
+
+    return {};
+}
+
 bool TKikimrConfiguration::GetEnableCsWriteAffinity() const {
     return EnableCsWriteAffinity.Get().GetOrElse(false);
 }

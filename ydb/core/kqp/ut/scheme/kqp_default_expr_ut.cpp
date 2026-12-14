@@ -922,7 +922,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
     }
 
     Y_UNIT_TEST_TWIN(ValidateBackupColumnExpressions, Remote) {
-        auto config = DefaultExprAppConfig();
+        auto config = DefaultExprAppConfig(TFixtureOptions{.GeneratedStored = true});
+        config.MutableFeatureFlags()->SetEnableGeneratedVirtual(true);
         config.MutableTableServiceConfig()->SetDefaultLangVer(NYql::MakeLangVersion(2025, 4));
         TKikimrSettings settings(config);
         settings.SetWithSampleTables(false).SetNodeCount(Remote ? 2 : 1).SetUseRealThreads(Remote);
@@ -1039,7 +1040,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         nodeBudget.SetName("_KqpExprNodesAllocationLimit");
         nodeBudget.SetValue(ToString(nodeLimit));
 
-        TKikimrRunner kikimr(TKikimrSettings(DefaultExprAppConfig()).SetKqpSettings({stringBudget, nodeBudget})
+        const auto config = DefaultExprAppConfig(TFixtureOptions{.GeneratedStored = true});
+        TKikimrRunner kikimr(TKikimrSettings(config).SetKqpSettings({stringBudget, nodeBudget})
             .SetWithSampleTables(false).SetUseRealThreads(false));
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();
@@ -1110,7 +1112,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
     }
 
     Y_UNIT_TEST_TWIN(ColumnExpressionValidationChecksWriteFlags, EnableIndexStreamWrite) {
-        auto config = DefaultExprAppConfig();
+        auto config = DefaultExprAppConfig(TFixtureOptions{.GeneratedStored = true});
         auto& tableService = *config.MutableTableServiceConfig();
         tableService.SetEnableIndexStreamWrite(EnableIndexStreamWrite);
         tableService.SetEnableCompileTimeDefaults(!EnableIndexStreamWrite);
@@ -1139,6 +1141,38 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
                     ? "DEFAULT expressions require EnableIndexStreamWrite and EnableCompileTimeDefaults"
                     : "Generated columns require EnableIndexStreamWrite");
                 UNIT_ASSERT(!result->Get()->Record.HasResult());
+            }
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(ColumnExpressionValidationChecksGeneratedMode, EnableStored) {
+        auto config = DefaultExprAppConfig(TFixtureOptions{.GeneratedStored = EnableStored});
+        config.MutableFeatureFlags()->SetEnableGeneratedVirtual(!EnableStored);
+        TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+
+        NKikimrSchemeOp::TTableDescription schema;
+        auto& column = *schema.AddColumns();
+        column.SetName("value");
+        column.SetType("Uint64");
+        auto& expression = *column.MutableDefaultFromExpression();
+        expression.SetExprText("1ul");
+
+        for (const bool stored : {false, true}) {
+            expression.SetStored(stored);
+            runtime.Register(CreateColumnExpressionValidator(edge, "/Root", schema));
+            const auto response = runtime.GrabEdgeEvent<NPrivateEvents::TEvValidateColumnExpressionsResponse>(
+                edge, TDuration::Seconds(30));
+            UNIT_ASSERT(response);
+            const auto& result = response->Get()->Record;
+            if (stored == EnableStored) {
+                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Ydb::StatusIds::SUCCESS, result.GetError());
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Ydb::StatusIds::BAD_REQUEST, result.GetError());
+                UNIT_ASSERT_STRING_CONTAINS(result.GetError(), stored
+                    ? "STORED GENERATED columns are disabled. Column: value"
+                    : "VIRTUAL GENERATED columns are disabled. Column: value");
             }
         }
     }

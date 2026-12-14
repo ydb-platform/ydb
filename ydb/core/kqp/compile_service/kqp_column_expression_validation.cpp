@@ -87,10 +87,13 @@ TString CollectRowColumnTypes(const NKikimrKqp::TColumnExpressionValidationInput
             return TStringBuilder() << reason << ". Column: " << name;
         }
 
-        result.ExpressionColumnIndices.push_back(result.Items.size() - 1);
         if (!expression.GetWritable()) {
+            if (const auto reason = config.GetGeneratedColumnModeError(expression.GetStored()); !reason.empty()) {
+                return TStringBuilder() << reason << ". Column: " << name;
+            }
             result.GeneratedColumnNames.insert(name);
         }
+        result.ExpressionColumnIndices.push_back(result.Items.size() - 1);
     }
 
     return {};

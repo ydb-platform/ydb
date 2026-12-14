@@ -22,7 +22,7 @@ using TNavigateResult = TEvTxProxySchemeCache::TEvNavigateKeySetResult;
 
 class TValidationTest {
 public:
-    explicit TValidationTest(ui32 nodes = 1, TString database = "/Root")
+    explicit TValidationTest(ui32 nodes = 1, TString database = "/Root", TDuration timeout = TDuration::Max())
         : Runtime(nodes)
     {
         RegisterNameservice();
@@ -37,7 +37,7 @@ public:
         Runtime.RegisterService(MakeSchemeCacheID(), SchemeCache);
         Runtime.RegisterService(MakeStateStorageProxyID(), BoardProxy);
 
-        Validator = Runtime.Register(CreateColumnExpressionValidator(Edge, std::move(database), {}));
+        Validator = Runtime.Register(CreateColumnExpressionValidator(Edge, std::move(database), {}, Runtime.GetCurrentTime() + timeout));
         Runtime.EnableScheduleForActor(Validator);
     }
 
@@ -176,6 +176,25 @@ void CheckSingleBoardReplicaFallback(bool silentReplicas) {
 }
 
 Y_UNIT_TEST_SUITE(ColumnExpressionValidation) {
+    Y_UNIT_TEST(UsesCallerDeadlineAndCancelsOutstandingRequest) {
+        const auto timeout = TDuration::Seconds(2);
+        TValidationTest test(1, "/Root", timeout);
+        const auto deadline = test.Runtime.GetCurrentTime() + timeout;
+
+        const auto request = test.Runtime.GrabEdgeEvent<TRequest>(test.LocalCompiler, timeout);
+        UNIT_ASSERT(request);
+        UNIT_ASSERT_VALUES_EQUAL(request->Get()->Record.GetDeadlineMicros(), deadline.MicroSeconds());
+
+        const auto result = test.Runtime.GrabEdgeEvent<TResponse>(test.Edge, timeout + TDuration::Seconds(1));
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), Ydb::StatusIds::UNAVAILABLE);
+        UNIT_ASSERT_VALUES_EQUAL(test.Runtime.GetCurrentTime(), deadline);
+
+        const auto cancel = test.Runtime.GrabEdgeEvent<TCancel>(test.LocalCompiler, TDuration::Seconds(1));
+        UNIT_ASSERT(cancel);
+        UNIT_ASSERT_VALUES_EQUAL(cancel->Cookie, request->Cookie);
+    }
+
     Y_UNIT_TEST(UsesSingleBoardReplicaAfterLookupFails) {
         CheckSingleBoardReplicaFallback(/*silentReplicas=*/false);
     }

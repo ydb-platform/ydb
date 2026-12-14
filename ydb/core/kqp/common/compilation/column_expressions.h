@@ -47,7 +47,7 @@ inline bool IsRetryableColumnExpressionValidationStatus(Ydb::StatusIds::StatusCo
 }
 
 NActors::IActor* CreateColumnExpressionValidator(NActors::TActorId replyTo, TString database,
-    const NKikimrSchemeOp::TTableDescription& schema);
+    const NKikimrSchemeOp::TTableDescription& schema, TInstant deadline = TInstant::Max());
 
 NKikimrSchemeOp::TTableDescription MakeValidatedColumnDependencies(const NKikimrKqp::TColumnExpressionValidationResult& result);
 

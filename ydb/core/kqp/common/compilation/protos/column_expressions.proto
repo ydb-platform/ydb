@@ -16,6 +16,7 @@ message TColumnExpressionDefinition {
     oneof Body {
         TSqlText Sql = 2;
     }
+    optional bool Stored = 3;
 }
 
 message TColumnExpressionValidationInput {

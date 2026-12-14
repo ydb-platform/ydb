@@ -42,6 +42,7 @@ NKikimrKqp::TColumnExpressionValidationInput MakeValidationInput(const NKikimrSc
             const auto& definition = source.GetDefaultFromExpression();
             auto& expression = *column.MutableExpression();
             expression.SetWritable(definition.GetWritable());
+            expression.SetStored(definition.GetStored());
 
             auto& sql = *expression.MutableSql();
             sql.SetText(definition.GetExprText());
@@ -53,17 +54,23 @@ NKikimrKqp::TColumnExpressionValidationInput MakeValidationInput(const NKikimrSc
 
 class TColumnExpressionValidator : public TActorBootstrapped<TColumnExpressionValidator> {
 public:
-    TColumnExpressionValidator(TActorId replyTo, TString database, const NKikimrSchemeOp::TTableDescription& schema)
+    TColumnExpressionValidator(TActorId replyTo, TString database, const NKikimrSchemeOp::TTableDescription& schema,
+            TInstant deadline)
         : ReplyTo(replyTo)
         , Database(CanonizePath(database))
         , Input(MakeValidationInput(schema))
+        , Deadline(deadline)
     {}
 
     void Bootstrap() {
         const auto& tenant = AppData()->TenantName;
         PreferLocal = CanonizePath(tenant) == Database || (tenant.empty() && SplitPath(Database).size() == 1);
-        Deadline = TActivationContext::Now() + ValidationTimeout;
-        Schedule(ValidationTimeout, new TEvents::TEvWakeup());
+        const auto now = TActivationContext::Now();
+        Deadline = Min(Deadline, now + ValidationTimeout);
+        if (now >= Deadline) {
+            return ReplyTimeout();
+        }
+        Schedule(Deadline - now, new TEvents::TEvWakeup());
 
         StartDiscoveryRound();
         TryNextCandidate();
@@ -94,6 +101,10 @@ private:
     }
 
     void TryNextCandidate() {
+        if (TActivationContext::Now() >= Deadline) {
+            return ReplyTimeout();
+        }
+
         CancelLookup();
         RetireFallback();
         ++Attempt;
@@ -237,11 +248,7 @@ private:
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
         const auto tag = ev->Get()->Tag;
         if (tag == 0) {
-            auto response = MakeHolder<TEvValidateColumnExpressionsResponse>();
-            response->Record.SetStatus(Ydb::StatusIds::UNAVAILABLE);
-            response->Record.SetError("KQP column expression validation timed out");
-            Send(ReplyTo, response.Release());
-            return PassAway();
+            return ReplyTimeout();
         }
 
         if (tag != Attempt) {
@@ -268,6 +275,10 @@ private:
             return;
         }
 
+        if (TActivationContext::Now() >= Deadline) {
+            return ReplyTimeout();
+        }
+
         const auto& record = ev->Get()->Record;
         const auto status = record.GetStatus();
         const bool retryable = status == Ydb::StatusIds::UNAVAILABLE || status == Ydb::StatusIds::OVERLOADED;
@@ -281,6 +292,14 @@ private:
 
         // A live primary can still finish after its candidate timer expires.
         Send(ReplyTo, ev->Release().Release());
+        PassAway();
+    }
+
+    void ReplyTimeout() {
+        auto response = MakeHolder<TEvValidateColumnExpressionsResponse>();
+        response->Record.SetStatus(Ydb::StatusIds::UNAVAILABLE);
+        response->Record.SetError("KQP column expression validation timed out");
+        Send(ReplyTo, response.Release());
         PassAway();
     }
 
@@ -366,8 +385,10 @@ NPrivateEvents::TEvValidateColumnExpressionsRequest::TEvValidateColumnExpression
     Record.SetDeadlineMicros(deadline.MicroSeconds());
 }
 
-IActor* CreateColumnExpressionValidator(TActorId replyTo, TString database, const NKikimrSchemeOp::TTableDescription& schema) {
-    return new TColumnExpressionValidator(replyTo, std::move(database), schema);
+IActor* CreateColumnExpressionValidator(TActorId replyTo, TString database, const NKikimrSchemeOp::TTableDescription& schema,
+        TInstant deadline)
+{
+    return new TColumnExpressionValidator(replyTo, std::move(database), schema, deadline);
 }
 
 NKikimrSchemeOp::TTableDescription MakeValidatedColumnDependencies(const NKikimrKqp::TColumnExpressionValidationResult& result) {

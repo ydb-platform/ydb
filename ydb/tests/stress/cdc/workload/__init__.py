@@ -79,8 +79,22 @@ class WorkloadAlterTable(WorkloadBase):
             self.client.query(f"ALTER TABLE `{self.table_path}` DROP COLUMN `extra`;", True)
 
     def _alter_table_loop(self):
+        def extra_column_exists():
+            columns = self.client.driver.table_client.describe_table(self.table_path).columns
+            return any(column.name == "extra" for column in columns)
+
+        if extra_column_exists():
+            self.state = self.State.DROP_COLUMN
+
         while not self.is_stop_requested():
-            self._alter_table(self.state)
+            try:
+                self._alter_table(self.state)
+            except (ydb.SchemeError, ydb.GenericError) as error:
+                # A retried DDL may already have taken effect. Only accept its requested postcondition.
+                adding = self.state == self.State.ADD_COLUMN
+                expected_issue = 'Column: "extra" already exists' if adding else 'Column "extra" does not exist'
+                if expected_issue not in str(error).replace(chr(92) + '"', '"') or extra_column_exists() != adding:
+                    raise
             with self.lock:
                 self.state = self.State.next(self.state)
                 self.altered += 1

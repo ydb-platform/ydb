@@ -7,6 +7,8 @@ from copy import deepcopy
 import logging
 import yatest.common
 
+from ydb.tests.library.harness.cluster_topology import yaml_has_bridge_piles
+
 _all_stress_utils = None
 
 
@@ -134,7 +136,7 @@ def _init_stress_utils():
             'args': [
                 "--endpoint", "{node_host}:2135",
                 "--partitions-count", "10",
-                "--prefix", "streaming_stress/run_{global_run_id}"
+                "--prefix", "streaming_stress/run_{test_run_uuid}_{iteration_num}_{uuid}"
             ],
             'local_path': 'ydb/tests/stress/streaming/streaming'
         },
@@ -161,6 +163,8 @@ def _init_stress_utils():
             'local_path': 'ydb/tests/stress/system_tablet_backup/system_tablet_backup'
         },
         'Tpcc': {
+            # 1000 warehouses start 10000 terminals. Their staggered startup requires 101s before measurement.
+            'warmup_seconds': 101,
             'pre_nemesis_args': [
                 "--endpoint", "grpc://{node_host}:2135",
                 "--path", "workload_tpcc_{node_host}_{test_run_uuid}",
@@ -272,6 +276,10 @@ def _init_stress_utils():
             'args': ["--endpoint", "grpc://{node_host}:2135", '--in-flight', '3', '--version', 'v1', '--config-name', config_preset],
             'local_path': 'ydb/tests/stress/kv_volume/workload_keyvalue_volume'
         }
+
+    if yaml_has_bridge_piles(yatest.common.get_param('cluster_path', None)):
+        _all_stress_utils['Streaming']['args'].append('--row-only-joins')
+        _all_stress_utils['Oltp']['args'].append('--optional-tli-span')
 
     filtered_stress_utils_arg: str = yatest.common.get_param('stress-utils-to-run', None)
 

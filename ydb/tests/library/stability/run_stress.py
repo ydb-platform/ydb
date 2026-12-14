@@ -222,6 +222,7 @@ class StressRunExecutor:
                             run_config_copy["iteration_num"] = current_iteration
                             run_config_copy["node_host"] = node_host
                             run_config_copy["duration"] = round(run_duration)
+                            run_config_copy["warmup_seconds"] = workload_config.get("warmup_seconds", 0)
                             run_config_copy["node_role"] = node['node'].role
                             run_config_copy["database"] = self.database
                             run_config_copy["thread_id"] = (
@@ -557,7 +558,7 @@ class StressRunExecutor:
                 cmd, make_log_id(run_name), include_failure_tail=run_config.get("iteration_num") == 0
             )
             run_timeout = (
-                run_config["duration"] + _WORKLOAD_TIMEOUT_GRACE_SECONDS
+                run_config["duration"] + run_config.get("warmup_seconds", 0) + _WORKLOAD_TIMEOUT_GRACE_SECONDS
             )  # Add buffer for completion
 
             execution_result = execute_command(

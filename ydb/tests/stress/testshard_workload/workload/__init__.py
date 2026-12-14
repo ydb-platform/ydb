@@ -381,11 +381,11 @@ class YdbTestShardWorkload(WorkloadBase):
             logger.info(f"Running testshard workload for {self.duration} seconds...")
             logger.info(f"Stats will be printed every {self.stats_interval} seconds")
 
-            elapsed = 0
-            while elapsed < self.duration:
-                sleep_time = min(self.stats_interval, self.duration - elapsed)
-                time.sleep(sleep_time)
-                elapsed += sleep_time
+            started = time.monotonic()
+            deadline = started + self.duration
+            while (remaining := deadline - time.monotonic()) > 0:
+                time.sleep(min(self.stats_interval, remaining))
+                elapsed = int(time.monotonic() - started)
 
                 logger.info(f"=== Stats at {elapsed}s / {self.duration}s ===")
                 self._fetch_and_print_stats()

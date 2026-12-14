@@ -15,6 +15,8 @@ class WorkloadCtas(WorkloadBase):
         self.table_name = "table_olap" if is_olap else "table_oltp"
         self.lock = threading.Lock()
 
+        # Keep each CTAS below 64 MiB of payload so a single copy cannot outlive a short run.
+        self.max_table_rows = 65536
         self.value_bytes = 1024
         self.prev_rows = (1, 0)
 
@@ -86,6 +88,13 @@ class WorkloadCtas(WorkloadBase):
         self.prepare()
 
         while not self.is_stop_requested():
+            if sum(self.prev_rows) > self.max_table_rows:
+                for index in (self.tables_count - 2, self.tables_count - 1):
+                    self.client.drop_table(self.get_table_path(self.table_name + str(index)))
+                self.tables_count = 0
+                self.prev_rows = (1, 0)
+                self.prepare()
+                continue
             ctas_query = self.get_ctas_query()
             self.client.query(
                 ctas_query,
@@ -103,6 +112,7 @@ class WorkloadCtas(WorkloadBase):
             if actual != expected:
                 raise Exception(f"Incorrect result: expected:{expected}, actual:{actual}")
 
+            self.client.drop_table(self.get_table_path(self.table_name + str(self.tables_count - 2)))
             self.prev_rows = (actual, self.prev_rows[0])
             self.total_rows += actual
             self.tables_count += 1

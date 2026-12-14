@@ -18,7 +18,9 @@ if __name__ == '__main__':
     parser.add_argument('--duration', default=60, type=int, help='A duration of workload in seconds.')
     parser.add_argument('--partitions-count', default=10, type=int, help='Partitions count.')
     parser.add_argument('--prefix', default=None, type=str, help='Topic/source name prefix')
+    parser.add_argument('--row-only-joins', action='store_true',
+                        help='Use row tables for both lookups when mixed-storage write transactions are disabled')
     args = parser.parse_args()
 
-    with Workload(args.endpoint, args.database, args.duration, args.partitions_count, args.prefix) as workload:
+    with Workload(args.endpoint, args.database, args.duration, args.partitions_count, args.prefix, row_only_joins=args.row_only_joins) as workload:
         workload.loop()

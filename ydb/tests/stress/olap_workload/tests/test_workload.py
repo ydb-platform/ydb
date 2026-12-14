@@ -33,4 +33,5 @@ class TestYdbWorkload(StressFixture):
             "--endpoint", self.endpoint,
             "--database", self.database,
             "--duration", self.base_duration,
+            "--enable-create-drop",
         ])

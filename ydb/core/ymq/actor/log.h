@@ -38,8 +38,8 @@ private:
 
 #define RLOG_SQS_REQ_BASE(actorCtxOrSystem, priority, requestId, stream, ...)                                                           \
     YDB_LOG_CTX_COMP_SAMPLED_BY(actorCtxOrSystem, priority, NKikimrServices::SQS, NKikimr::NSQS::RequestIdSample(requestId), stream,    \
-        __VA_ARGS__,                                                                                                                    \
-        {"requestId", requestId})
+        {"requestId", requestId},                                                                                                       \
+        __VA_ARGS__)
 
 #define RLOG_SQS_BASE(actorCtxOrSystem, priority, stream, ...) \
     RLOG_SQS_REQ_BASE(actorCtxOrSystem, priority, RequestId_, stream, __VA_ARGS__)

@@ -90,7 +90,10 @@ public:
         // This is not a practical concern because Validating is by far the longest-running
         // stage of this metadata operation, and it is also the very reason a user would want
         // to cancel a SET NOT NULL metadata operation in the first place.
-        if (operationInfo.OperationState == TSetColumnConstraintOperationInfo::EOperationState::Validating) {
+        if (operationInfo.IsBroken) {
+            ChangeState(BuildId, TSetColumnConstraintOperationInfo::EOperationState::Done);
+            Progress(BuildId);
+        } else if (operationInfo.OperationState == TSetColumnConstraintOperationInfo::EOperationState::Validating) {
             Progress(BuildId);
         }
 

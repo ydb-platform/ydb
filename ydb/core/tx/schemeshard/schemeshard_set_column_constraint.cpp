@@ -71,7 +71,8 @@ void FillSetColumnConstraint(
         issue->set_message(operationInfo.CancellationReason);
         issue->set_issue_code(0);
         issue->set_severity(NYql::TSeverityIds::S_ERROR);
-    } else if (operationInfo.GetIssue()) {
+    }
+    if (operationInfo.GetIssue()) {
         auto* issue = proto.AddIssues();
         issue->set_message(operationInfo.GetIssue());
         issue->set_severity(NYql::TSeverityIds::S_ERROR);

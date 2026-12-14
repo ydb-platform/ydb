@@ -1979,6 +1979,32 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
             UNIT_ASSERT_VALUES_EQUAL(listResponse.EntriesSize(), 0);
         }
 
+        if (notFinished) {
+            const auto subscriber = runtime.AllocateEdgeActor();
+            ForwardToTablet(runtime, TTestTxConfig::SchemeShard, subscriber,
+                new TEvSchemeShard::TEvNotifyTxCompletion(setConstraintTxId));
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvSchemeShard::TEvNotifyTxCompletionRegistered>(subscriber));
+
+            const auto cancelResponse = TestCancelSetColumnConstraint(runtime, TTestTxConfig::SchemeShard, 0, visibleIn, setConstraintTxId);
+            UNIT_ASSERT_VALUES_EQUAL_C(cancelResponse.GetStatus(), Ydb::StatusIds::SUCCESS, cancelResponse.ShortDebugString());
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvSchemeShard::TEvNotifyTxCompletionResult>(subscriber, TDuration::Seconds(10)));
+            const auto operation = DoGetRequest(setConstraintTxId, runtime, visibleIn);
+            UNIT_ASSERT_VALUES_EQUAL_C(static_cast<int>(operation.GetState()),
+                static_cast<int>(Ydb::Table::SetNotNullState::STATE_CANCELLED), operation.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(operation.IssuesSize(), 2, operation.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(operation.GetIssues(0).message(), "Cancelled by user request");
+            UNIT_ASSERT_STRING_CONTAINS(operation.GetIssues(1).message(), "Table path id not found");
+
+            const auto listResponse = TestListSetColumnConstraint(runtime, TTestTxConfig::SchemeShard, visibleIn);
+            UNIT_ASSERT_VALUES_EQUAL(listResponse.EntriesSize(), 1);
+            const auto& entry = listResponse.GetEntries(0);
+            UNIT_ASSERT_VALUES_EQUAL_C(static_cast<int>(entry.GetState()),
+                static_cast<int>(Ydb::Table::SetNotNullState::STATE_CANCELLED), entry.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(entry.IssuesSize(), 2, entry.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(entry.GetIssues(0).message(), "Cancelled by user request");
+            UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(1).message(), "Table path id not found");
+        }
+
         TestForgetSetColumnConstraint(runtime, ++txId, visibleIn, setConstraintTxId, Ydb::StatusIds::SUCCESS);
         DoGetRequest(setConstraintTxId, runtime, visibleIn, Ydb::StatusIds::NOT_FOUND);
 
@@ -3101,6 +3127,86 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
             Columns { Name: "extra" Type: "Uint64" }
         )");
         env.TestWaitNotification(runtime, txId);
+    }
+
+    void RefuseProposal(
+        TTestActorRuntime& runtime,
+        const TEvSchemeShard::TEvModifySchemeTransaction::TPtr& proposal,
+        NKikimrScheme::EStatus status)
+    {
+        runtime.Send(new IEventHandle(proposal->Recipient, proposal->Sender,
+            new TEvSchemeShard::TEvModifySchemeTransactionResult(status,
+                proposal->Get()->Record.GetTxId(), TTestTxConfig::SchemeShard)), 0, true);
+    }
+
+    enum class ERefusedStep {
+        LockingNullWrites,
+        Finishing,
+        Unlocking,
+    };
+
+    void CheckStepRetriedAfterInFlightLimit(ERefusedStep refusedStep) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+              Name: "Table"
+              Columns { Name: "key"   Type: "Uint32" }
+              Columns { Name: "value" Type: "Utf8"   }
+              KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> step(runtime, [&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.TransactionSize() == 0) {
+                return false;
+            }
+            const auto& transaction = record.GetTransaction(0);
+            if (refusedStep == ERefusedStep::Unlocking) {
+                return transaction.GetOperationType() == NKikimrSchemeOp::ESchemeOpDropLock;
+            }
+            const auto& columns = transaction.GetAlterTable().GetColumns();
+            return transaction.GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable && !columns.empty()
+                && columns[0].HasSetNotNullInProgress()
+                && columns[0].GetSetNotNullInProgress() == (refusedStep == ERefusedStep::LockingNullWrites);
+        });
+        const ui64 setConstraintTxId = ++txId;
+        AsyncSetColumnConstraint(runtime, setConstraintTxId, TTestTxConfig::SchemeShard,
+            "/MyRoot", "/MyRoot/Table", {"value"});
+        runtime.WaitFor("step proposed", [&] { return !step.empty(); });
+        step.Stop();
+
+        // when
+        RefuseProposal(runtime, step.front(), NKikimrScheme::StatusResourceExhausted);
+        step.clear();
+        env.TestWaitNotification(runtime, setConstraintTxId, TTestTxConfig::SchemeShard);
+
+        // then
+        TestCheckColumnsNotNull(runtime, "/MyRoot/Table", {{"value", true}});
+        const auto describeResult = DescribePath(runtime, "/MyRoot/Table");
+        for (const auto& column : describeResult.GetPathDescription().GetTable().GetColumns()) {
+            UNIT_ASSERT_C(!column.GetSetNotNullInProgress(), column.ShortDebugString());
+        }
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "extra" Type: "Uint64" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+    }
+
+    Y_UNIT_TEST(ShouldRetryLockingNullWritesAfterInFlightLimit) {
+        CheckStepRetriedAfterInFlightLimit(ERefusedStep::LockingNullWrites);
+    }
+
+    Y_UNIT_TEST(ShouldRetryFinishingAfterInFlightLimit) {
+        CheckStepRetriedAfterInFlightLimit(ERefusedStep::Finishing);
+    }
+
+    Y_UNIT_TEST(ShouldRetryUnlockingAfterInFlightLimit) {
+        CheckStepRetriedAfterInFlightLimit(ERefusedStep::Unlocking);
     }
 
     Y_UNIT_TEST(SetNotNullWithUsualSchemeOperation) {

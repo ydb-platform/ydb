@@ -5876,6 +5876,14 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender())
             ->Get()->Record.GetWorker()), children[0]);
         RestartController(env, controllerId);
+        UNIT_ASSERT(HasSchemaBarrierWorker(env, controllerId, children[0]));
+        const auto member = ReadControllerQuery(runtime, controllerId, Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu)) '('WorkerId (Uint64 '%lu))))
+            (return (AsList (SetResult 'Worker (SelectRow 'SchemaBarrierWorkers key '('Offset 'Reported)))))
+        ))", children[0].ReplicationId(), children[0].TargetId(), children[0].WorkerId()));
+        const auto& row = member.GetValue().GetStruct(0).GetOptional().GetOptional();
+        UNIT_ASSERT_VALUES_EQUAL(row.GetStruct(0).GetOptional().GetUint64(), 7);
+        UNIT_ASSERT(row.GetStruct(1).GetOptional().GetBool());
         AttachWorkers(env, controllerId, {children[0], children[1]});
         auto* reportApplied = MakeSchemaChangeReport(children[0], schema, true);
         reportApplied->Record.SetOffset(7);

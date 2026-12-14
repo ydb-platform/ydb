@@ -392,7 +392,9 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             NIceDb::TNiceDb& db,
             const TActorContext& ctx)
     {
-        if (!barrier.IsDestinationSchemaReady() || barrier.ExpectedWorkers.contains(id) || !Self->IsReadingWorker(id)) {
+        if (!barrier.IsDestinationSchemaReady() || barrier.ExpectedWorkers.contains(id) || !Self->IsReadingWorker(id)
+            || !Self->IsValidWorker(id) || !Self->HasWorkerSession(id, Event->Sender.NodeId()))
+        {
             return;
         }
 

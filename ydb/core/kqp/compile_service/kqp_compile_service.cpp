@@ -434,6 +434,11 @@ private:
     }
 
 private:
+    static TActorId GetValidationOwner(const NActorsProto::TActorId& explicitOwner, const TActorId& sender) {
+        const auto owner = NActors::ActorIdFromProto(explicitOwner);
+        return owner ? owner : sender;
+    }
+
     void ReplyValidationError(const TActorId& sender, ui64 cookie, Ydb::StatusIds::StatusCode status, TString error) {
         auto response = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsResponse>();
         response->Record.SetStatus(status);
@@ -470,8 +475,7 @@ private:
                 "Column expression validation request exceeds the serialized byte safety limit");
         }
 
-        const auto requestOwner = NActors::ActorIdFromProto(record.GetOwner());
-        const auto owner = requestOwner ? requestOwner : ev->Sender;
+        const auto owner = GetValidationOwner(record.GetOwner(), ev->Sender);
         if (ActiveColumnExpressionValidations.contains(owner) || RequestsQueue.HasQueuedValidation(owner)) {
             return ReplyValidationError(*ev, Ydb::StatusIds::OVERLOADED, "KQP column expression validation is busy");
         }
@@ -509,8 +513,7 @@ private:
     }
 
     void Handle(NPrivateEvents::TEvCancelColumnExpressionValidation::TPtr& ev, const TActorContext& ctx) {
-        const auto requestOwner = NActors::ActorIdFromProto(ev->Get()->Record.GetOwner());
-        const auto owner = requestOwner ? requestOwner : ev->Sender;
+        const auto owner = GetValidationOwner(ev->Get()->Record.GetOwner(), ev->Sender);
         auto* active = ActiveColumnExpressionValidations.FindPtr(owner);
         if (!active) {
             RequestsQueue.CancelQueuedValidation(owner, ev->Sender, ev->Cookie);

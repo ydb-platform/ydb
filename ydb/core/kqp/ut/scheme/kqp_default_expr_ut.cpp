@@ -1657,6 +1657,42 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL_C(next->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, next->Get()->Record.DebugString());
     }
 
+    Y_UNIT_TEST_TWIN(ColumnExpressionValidationCancelRequiresOriginalSender, Queued) {
+        TCompileAdmissionTest test;
+        const auto owner = test.Runtime.AllocateEdgeActor();
+        const auto otherSender = test.Runtime.AllocateEdgeActor();
+        auto bootstraps = test.BlockWorkerBootstraps();
+        Y_DEFER { bootstraps.Stop().Unblock(); };
+        if constexpr (Queued) {
+            test.SendQuery();
+        } else {
+            test.SendValidation(1, {}, owner);
+        }
+        test.Runtime.WaitFor("occupied compile slot", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
+        bootstraps.Stop();
+        if constexpr (Queued) {
+            test.SendValidation(1, {}, owner);
+        }
+
+        auto cancel = MakeHolder<NPrivateEvents::TEvCancelColumnExpressionValidation>();
+        NActors::ActorIdToProto(owner, cancel->Record.MutableOwner());
+        test.Runtime.Send(new IEventHandle(test.CompileService, otherSender, cancel.Release(), 0, 1));
+        // This response orders the cancellation attempt before releasing the worker.
+        test.SendValidation(2, otherSender, owner);
+        const auto retry = test.ReceiveValidation(otherSender);
+        UNIT_ASSERT_VALUES_EQUAL(retry->Cookie, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(retry->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
+
+        bootstraps.Unblock();
+        if constexpr (Queued) {
+            test.CheckQuerySucceeded();
+        }
+        const auto response = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 1u);
+        UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
+            response->Get()->Record.DebugString());
+    }
+
     Y_UNIT_TEST_TWIN(CancelledColumnExpressionValidationHoldsSlotUntilDone, AfterFirstColumn) {
         TCompileAdmissionTest test;
         NActors::TBlockEvents<TEvColumnExpressionValidationContinue> steps(test.Runtime,

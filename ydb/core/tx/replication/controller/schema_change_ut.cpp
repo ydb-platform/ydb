@@ -3062,6 +3062,65 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         cancel(next);
     }
 
+    Y_UNIT_TEST(DropStreamLimiterIsReleasedWhileRetrying) {
+        TTestBasicRuntime runtime;
+        TAppPrepare app;
+        app.AddDomain(TDomainsInfo::TDomain::ConstructDomainWithExplicitTabletIds(
+            "Root",
+            TTestTxConfig::DomainUid,
+            TTestTxConfig::SchemeShard,
+            50,
+            TVector<ui64>{},
+            TVector<ui64>{},
+            TVector<ui64>{TTestTxConfig::TxAllocator}).Release());
+        app.AddHive(0);
+        SetupTabletServices(runtime, &app);
+        runtime.GetAppData().ReplicationConfig.MutableSchemeOperationLimits()->SetInflightDropStreamLimit(1);
+        const ui64 controllerId = TTestTxConfig::TxTablet0;
+        const auto instance = StartTestTablet(
+            runtime,
+            CreateTestTabletInfo(controllerId, TTabletTypes::ReplicationController),
+            &CreateController);
+        runtime.EnableScheduleForActor(instance);
+        TDispatchOptions options;
+        options.FinalEvents.emplace_back(TEvTablet::EvRestored, 1);
+        runtime.DispatchEvents(options);
+        const auto controller = ResolveTablet(runtime, controllerId);
+        // Two replications on one controller: the first source is unavailable.
+        const auto deadProxy = runtime.AllocateEdgeActor();
+        const auto liveProxy = runtime.AllocateEdgeActor();
+        const auto stuck = runtime.Register(CreateStreamRemover({
+            .Parent = controller,
+            .Proxy = deadProxy,
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/table1",
+            .StreamName = "stream",
+        }));
+        runtime.EnableScheduleForActor(stuck);
+        const auto failed = runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTableRequest>(deadProxy);
+        const auto waiting = runtime.Register(CreateStreamRemover({
+            .Parent = controller,
+            .Proxy = liveProxy,
+            .ReplicationId = 2,
+            .TargetId = 1,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/table2",
+            .StreamName = "stream",
+        }));
+        runtime.EnableScheduleForActor(waiting);
+        runtime.Send(new IEventHandle(stuck, deadProxy, new TEvYdbProxy::TEvAlterTableResponse(
+            NYdb::TStatus(NYdb::EStatus::UNAVAILABLE, {})), 0, failed->Cookie));
+        const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTableRequest>(liveProxy, TDuration::Seconds(5));
+        UNIT_ASSERT_C(request, "A retrying remover must not hold the only drop-stream slot");
+        UNIT_ASSERT_VALUES_EQUAL(request->Sender, waiting);
+        // The stuck remover queues again and gets the slot once the other one is done.
+        runtime.Send(new IEventHandle(waiting, liveProxy, new TEvYdbProxy::TEvAlterTableResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {})), 0, request->Cookie));
+        UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTableRequest>(deadProxy)->Sender, stuck);
+    }
+
     void CredentialsDuringPausedStreamSetup(bool describeCapability) {
         TTestEnv env;
         auto& runtime = env.GetRuntime();

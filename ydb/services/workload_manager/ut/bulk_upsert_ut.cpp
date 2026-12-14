@@ -332,6 +332,38 @@ Y_UNIT_TEST_SUITE(BulkUpsertWorkloadManager) {
         firstDeadline.Stop().Unblock();
     }
 
+    Y_UNIT_TEST_TWIN(ShouldCancelAdmittedUploadOnPoolDeadline, Column) {
+        TUploadFixture f(Column);
+        NResourcePool::TPoolSettings settings;
+        settings.ConcurrentQueryLimit = 1;
+        settings.QueueSize = 1;
+        settings.QueryCancelAfter = TDuration::Seconds(10);
+        auto edge = f.Runtime().AllocateEdgeActor();
+        f.Runtime().Register(CreatePoolCreatorActor(edge, "/Root", "uploads", settings, nullptr, {}));
+        auto created = f.Runtime().GrabEdgeEvent<TEvPrivate::TEvCreatePoolResponse>(edge, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(created);
+        UNIT_ASSERT_VALUES_EQUAL_C(created->Get()->Status, Ydb::StatusIds::SUCCESS, created->Get()->Issues.ToOneLineString());
+
+        THeldUpload hold(f);
+        auto second = f.Upload(f.Request());
+        NActors::TBlockEvents<TEvPrivate::TEvCancelRequest> secondDeadline(f.Runtime(), [&](const auto& ev) {
+            return f.Sessions.size() > 1 && ev->Get()->SessionId == f.Sessions[1];
+        });
+        f.WaitPool(1, 1);
+
+        f.Runtime().SimulateSleep(TDuration::Seconds(10));
+        f.WaitPool(1, 0);
+        f.Expect(hold.First, Ydb::StatusIds::CANCELLED);
+
+        secondDeadline.Stop();
+        secondDeadline.clear();
+        hold.RowReplies.Stop().Unblock();
+        hold.ColumnReplies.Stop().Unblock();
+
+        f.Expect(second);
+        f.WaitPool(0, 0);
+    }
+
     Y_UNIT_TEST_TWIN(ShouldRejectMissingPoolWithoutCleanup, Column) {
         TUploadFixture f(Column);
         f.Expect(f.Upload(f.Request("missing")), Ydb::StatusIds::NOT_FOUND);

@@ -221,7 +221,7 @@ class TRealBlockDevice : public IBlockDevice {
     private:
         TRealBlockDevice &Device;
         const size_t MaxQueuedActions;
-        TAtomic SeqnoL7 = 1;
+        TAtomic SeqnoL7 = 0;
     };
 
     class TSubmitThreadBase : public TPDiskSimpleThread {

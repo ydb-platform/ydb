@@ -373,10 +373,9 @@ namespace NActors {
             NInterconnect::NRdma::ICq::TPtr Cq;
             NInterconnect::NRdma::TQueuePair::TPtr Qp;
             NInterconnect::NRdma::TMemRegionPtr HandShakeMemRegion;
-            TActorId SyncActor;
             void Clear() noexcept {
-                Qp.reset();
                 Cq.reset();
+                Qp.reset();
             }
             operator bool() const noexcept {
                 return Cq && Qp;
@@ -442,15 +441,8 @@ namespace NActors {
             } catch (...) {
                 Y_ABORT("unhandled exception");
             }
-            StopRdmaSyncActor();
             if (SubscribedForConnection) {
                 SendToProxy(MakeHolder<TEvSubscribeForConnection>(*HandshakeId, false));
-            }
-        }
-
-        void StopRdmaSyncActor() {
-            if (const TActorId actorId = std::exchange(Rdma.SyncActor, TActorId())) {
-                Send(actorId, new TEvents::TEvPoisonPill);
             }
         }
 
@@ -622,11 +614,6 @@ namespace NActors {
                 case TEvReportConnection::EventType:
                     PendingXdcConnection.Reset(static_cast<TEvReportConnection::THandle*>(ev.Release()));
                     break;
-
-                case NInterconnect::NRdma::TEvQpCacheReady::EventType:
-                case NInterconnect::NRdma::TEvQpCacheNoResources::EventType:
-                case NInterconnect::NRdma::TEvQpCacheError::EventType:
-                    break; // stale notification after the local QP cache wait timed out
 
                 case TEvents::TSystem::Poison:
                    throw TExPoison();
@@ -894,11 +881,10 @@ namespace NActors {
 
         TRdmaPreinitedSessionPtr RunRdmaIncomingHandshakePart() {
             MainChannel.ResetPollerToken();
-            Rdma.SyncActor = Register(NInterconnect::NRdma::CreateRdmaIncommingSyncActor(
+            Register(NInterconnect::NRdma::CreateRdmaIncommingSyncActor(
                 Common, SelfVirtualId, PeerVirtualId, PeerNodeId, MainChannel.GetSocketRef(), Rdma.Qp, Rdma.Cq));
 
             auto ev = WaitForSpecificEvent<TEvRdmaSyncResult>("TEvRdmaSyncResult");
-            Rdma.SyncActor = TActorId();
             MainChannel.RegisterInPoller();
 
             if (auto err = ev->Get()->Error()) {
@@ -940,11 +926,10 @@ namespace NActors {
                     // 2. perform barrier to make sure sessions are ready to handle receive
                     MainChannel.ResetPollerToken();
 
-                    Rdma.SyncActor = Register(NInterconnect::NRdma::CreateRdmaOutgoingSyncActor(
+                    Register(NInterconnect::NRdma::CreateRdmaOutgoingSyncActor(
                         Common, SelfVirtualId, PeerVirtualId, PeerNodeId, MainChannel.GetSocketRef(), Rdma.Qp, Rdma.Cq));
 
                     auto ev = WaitForSpecificEvent<TEvRdmaSyncResult>("TEvRdmaSyncResult");
-                    Rdma.SyncActor = TActorId();
                     MainChannel.RegisterInPoller();
                     if (auto err = ev->Get()->Error()) {
                         LOG_LOG_IC_X(NActorsServices::INTERCONNECT, "ICRDMA", NLog::PRI_ERROR,
@@ -1166,7 +1151,6 @@ namespace NActors {
                             "Non success qp response from remote side");
                         Rdma.HandShakeMemRegion.Reset();
                         Rdma.Clear();
-                        RunDelayedRdmaHandshake = success.GetRdmaRetryable();
                     }
                 }
 
@@ -1462,9 +1446,8 @@ namespace NActors {
                     params.emplace(item.GetKey(), item.GetValue());
                 }
 
-                const bool peerRequestedRdma = request.HasRdmaHandshake();
                 std::optional<NActorsInterconnect::TRdmaHandshake> rdmaIncomingHandshake;
-                if (Rdma && peerRequestedRdma) {
+                if (Rdma && request.HasRdmaHandshake()) {
                     rdmaIncomingHandshake = request.GetRdmaHandshake();
                 } else {
                     Rdma.Clear();
@@ -1510,9 +1493,6 @@ namespace NActors {
                         }
                     } else {
                         success.SetRdmaErr("Rdma is not ready on the incoming side");
-                    }
-                    if (peerRequestedRdma && RunDelayedRdmaHandshake) {
-                        success.SetRdmaRetryable(true);
                     }
 
                     success.SetUseModernFrame(true);
@@ -1607,58 +1587,6 @@ namespace NActors {
             }
         }
 
-        NInterconnect::NRdma::TRdmaCtx* GetRdmaCtx() {
-            using namespace NInterconnect::NRdma;
-            TRdmaCtx* rdmaCtx = nullptr;
-
-            if (Common->Settings.RdmaAddress) {
-                const NInterconnect::TAddress address(Common->Settings.RdmaAddress, 0);
-                rdmaCtx = NLinkMgr::GetCtx(address);
-                if (rdmaCtx) {
-                    LOG_TRACE_IC("ICRDMA", "Found verbs context for specified RDMA address %s",
-                        Common->Settings.RdmaAddress.data());
-                } else {
-                    const char* fallbackTarget = Common->Settings.RdmaInterface
-                        ? "the specified RDMA interface"
-                        : "the local TCP socket address";
-                    LOG_WARN_IC("ICRDMA", "Unable to find verbs context for specified RDMA address %s. Falling back to %s",
-                        Common->Settings.RdmaAddress.data(), fallbackTarget);
-                }
-            }
-
-            if (!rdmaCtx && Common->Settings.RdmaInterface) {
-                rdmaCtx = NLinkMgr::GetCtxByInterface(Common->Settings.RdmaInterface);
-                if (rdmaCtx) {
-                    LOG_TRACE_IC("ICRDMA", "Found verbs context for specified RDMA interface %s",
-                        Common->Settings.RdmaInterface.data());
-                } else {
-                    LOG_WARN_IC("ICRDMA", "Unable to find verbs context for specified RDMA interface %s. Falling back to the local TCP socket address",
-                        Common->Settings.RdmaInterface.data());
-                }
-            }
-
-            if (!rdmaCtx) {
-                auto sockname = MainChannel.GetSocketRef()->GetSockName();
-                if (const NInterconnect::TAddress* addr = std::get_if<NInterconnect::TAddress>(&sockname)) {
-                    rdmaCtx = NLinkMgr::GetCtx(*addr);
-                    if (rdmaCtx) {
-                        LOG_TRACE_IC("ICRDMA", "Found verbs context for local TCP address %s",
-                            std::get<0>(sockname).ToString().data());
-                    } else {
-                        LOG_WARN_IC("ICRDMA", "Unable to find verbs context using local TCP address %s",
-                            std::get<0>(sockname).ToString().data());
-                    }
-                } else if (int* err = get_if<int>(&sockname)) {
-                    LOG_ERROR_IC("ICRDMA", "Unable to get local address of the TCP socket: %d, err: %d. RDMA will not be used",
-                        (int)(*MainChannel.GetSocketRef()), *err);
-                } else {
-                    LOG_CRIT_IC("ICRDMA", "Unknown GetSockName return type for socket: %d. It is a BUG. RDMA will not be used",
-                        (int)(*MainChannel.GetSocketRef()));
-                }
-            }
-            return rdmaCtx;
-        }
-
         void CreateRdmaPrimitives() {
             using namespace NInterconnect::NRdma;
             // Rdma disabled
@@ -1666,50 +1594,38 @@ namespace NActors {
                 return;
             }
 
-            TRdmaCtx* rdmaCtx = GetRdmaCtx();
+            auto sockname = MainChannel.GetSocketRef()->GetSockName();
+
+            TRdmaCtx* rdmaCtx = nullptr;
+
+            if (const NInterconnect::TAddress* addr = std::get_if<NInterconnect::TAddress>(&sockname)) {
+                rdmaCtx = NLinkMgr::GetCtx(*addr);
+                if (rdmaCtx) {
+                    LOG_TRACE_IC("ICRDMA", "Found verbs fontext for address %s",
+                        std::get<0>(sockname).ToString().data());
+                } else {
+                    LOG_WARN_IC("ICRDMA", "Unable to find verbs context using address %s",
+                        std::get<0>(sockname).ToString().data());
+                }
+            } else if (int* err = get_if<int>(&sockname)) {
+                LOG_ERROR_IC("ICRDMA", "Unable to get local address for socket: %d, err: %d. Rdma will not be used",
+                    (int)(*MainChannel.GetSocketRef()), *err);
+            } else {
+                LOG_CRIT_IC("ICRDMA", "Unknown getsockname return type for socket: %d. Rdma will not be used",
+                    (int)(*MainChannel.GetSocketRef()));
+            }
 
             if (rdmaCtx) {
                 if (ICq::TPtr cqPtr = CreateRdmaCq(rdmaCtx)) {
                     LOG_TRACE_IC("ICRDMA", "Got CQ handle at: %p", (void*)cqPtr.get());
-
-                    const TMonotonic now = TActivationContext::Monotonic();
-                    const TMonotonic qpCacheDeadline = now + (Deadline - now) / 2;
-                    for (;;) {
-                        ICq::TGetQpResult result = cqPtr->GetQp(GetActorContext());
-                        if (auto* qp = std::get_if<TQueuePair::TPtr>(&result)) {
-                            Rdma.Qp = std::move(*qp);
-                            Rdma.Cq = std::move(cqPtr);
-                            break;
-                        }
-
-                        if (std::holds_alternative<ICq::TQpCacheEmpty>(result)) {
-                            auto ev = WaitForSpecificEvent<TEvQpCacheReady, TEvQpCacheNoResources, TEvQpCacheError>(
-                                "WaitRdmaQpCache", qpCacheDeadline);
-                            if (!ev) {
-                                LOG_WARN_IC("ICRDMA", "Timed out waiting for RDMA QP cache, continue handshake without RDMA");
-                                RunDelayedRdmaHandshake = true;
-                                break;
-                            }
-                            if (ev->GetTypeRewrite() == TEvQpCacheReady::EventType) {
-                                // The notification does not reserve a QP for this handshake.
-                                // Retry because another consumer may have taken it already.
-                                continue;
-                            }
-                            if (ev->GetTypeRewrite() == TEvQpCacheNoResources::EventType) {
-                                LOG_WARN_IC("ICRDMA", "Unable to fill RDMA QP cache due to temporary resource exhaustion");
-                            } else {
-                                Y_ABORT_UNLESS(ev->GetTypeRewrite() == TEvQpCacheError::EventType);
-                                LOG_ERROR_IC("ICRDMA", "Unable to get QP due to RDMA QP cache error");
-                            }
-                        } else if (std::holds_alternative<ICq::TQpNoResources>(result)) {
-                            LOG_WARN_IC("ICRDMA", "Unable to get QP due to temporary RDMA resource exhaustion");
-                        } else {
-                            Y_ABORT_UNLESS(std::holds_alternative<ICq::TQpCacheError>(result));
-                            LOG_ERROR_IC("ICRDMA", "Unable to get QP due to RDMA QP cache error");
-                        }
-
+                    Rdma.Qp.reset(new NInterconnect::NRdma::TQueuePair);
+                    int err = Rdma.Qp->Init(rdmaCtx, cqPtr.get(), 1024); //TODO: move in to settings
+                    if (err) {
+                        LOG_ERROR_IC("ICRDMA", "Unable to initialize QP, no more attempt to use RDMA on this session");
+                        Rdma.Qp.reset();
                         RunDelayedRdmaHandshake = true;
-                        break;
+                    } else {
+                        Rdma.Cq = cqPtr;
                     }
                 } else {
                     LOG_ERROR_IC("ICRDMA", "Unable to get CQ handle, no more attempt to use RDMA on this session");

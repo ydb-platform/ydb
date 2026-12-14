@@ -278,7 +278,6 @@ public:
 
 void GenerateExtendedInfo(TTestActorRuntime &runtime, NKikimrBlobStorage::TBaseConfig *config, const TTestEnvOpts &options, TInstant now, ui32 vdiskPerPdisk = 4)
 {   
-    config->SetSupportsStaticGroupDonorReporting(true);
     constexpr ui32 MIRROR_3DC_VDISKS_COUNT = 9;
     constexpr ui32 BLOCK_4_2_VDISKS_COUNT = 8;
 
@@ -376,7 +375,6 @@ void GenerateExtendedInfo(TTestActorRuntime &runtime, NKikimrBlobStorage::TBaseC
             pdiskConfig.SetPath(pdiskPath);
             pdiskConfig.SetGuid(1);
             pdiskConfig.SetDriveStatus(NKikimrBlobStorage::ACTIVE);
-            pdiskConfig.SetMaintenanceStatus(NKikimrBlobStorage::TMaintenanceStatus::NO_REQUEST);
 
             if (node.VDisksMoved) {
                 continue;

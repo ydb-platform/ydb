@@ -63,7 +63,7 @@ public:
         }
 
         for (auto* tablet : TabletsToRestart) {
-            tablet->BecomeStopped(EHiveEventReason::PileUpdate);
+            tablet->BecomeStopped();
             if (tablet->IsReadyToBoot()) {
                 tablet->InitiateBoot();
             }

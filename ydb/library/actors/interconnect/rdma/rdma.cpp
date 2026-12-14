@@ -1,5 +1,6 @@
 #include "rdma_impl.h"
 #include <util/stream/output.h>
+#include <util/thread/lfqueue.h>
 
 #include <ydb/library/actors/core/actorsystem.h>
 
@@ -40,19 +41,18 @@ public:
         : TSimpleCqBase(as, sz, c, true)
     {}
 
-    int Init(const TRdmaCtx* ctx, const TRdmaRuntimeParams& params, std::shared_ptr<IMemPool> memPool, IQpCache::TPtr qpCache) noexcept {
-        return TSimpleCqBase::Init(ctx, params, std::move(memPool), nullptr, qpCache);
+    int Init(const TRdmaCtx* ctx, const TRdmaRuntimeParams& params, std::shared_ptr<IMemPool> memPool) noexcept {
+        return TSimpleCqBase::Init(ctx, params, std::move(memPool), nullptr);
     }
 
     virtual ~TSimpleCq() {
-        // Stop the polling thread before releasing this wrapper's verbs-resource reference.
+        // For simple polling mode CQ, we just can destroy ibv CQ without any issues just aftre joining to the thread
         Cont.store(false, std::memory_order_relaxed);
         if (Thread.Running()) {
             Thread.Join();
         }
 
-        DrainWaiters();
-        DrainQpCache();
+        Y_UNUSED(DestroyCq());
     }
 };
 
@@ -62,18 +62,18 @@ public:
         : TSimpleCqBase(as, sz, c, false)
     {}
 
-    int Init(const TRdmaCtx* ctx, const TRdmaRuntimeParams& params, std::shared_ptr<IMemPool> memPool, IQpCache::TPtr qpCache) noexcept {
-        VerbsResources->CompChannel = ibv_create_comp_channel(ctx->GetContext());
-        if (!VerbsResources->CompChannel) {
+    int Init(const TRdmaCtx* ctx, const TRdmaRuntimeParams& params, std::shared_ptr<IMemPool> memPool) noexcept {
+        CompChannel = ibv_create_comp_channel(ctx->GetContext());
+        if (!CompChannel) {
             return errno;
         }
 
-        int err = TSimpleCqBase::Init(ctx, params, std::move(memPool), VerbsResources->CompChannel, qpCache);
+        int err = TSimpleCqBase::Init(ctx, params, std::move(memPool), CompChannel);
         if (err) {
             return err;
         }
 
-        err = ibv_req_notify_cq(VerbsResources->Cq, 0);
+        err = ibv_req_notify_cq(Cq, 0);
         if (err) {
             return errno;
         }
@@ -90,7 +90,7 @@ public:
         struct ibv_cq *evCq = nullptr;
         void *evCtx = nullptr;
 
-        int err = ibv_get_cq_event(VerbsResources->CompChannel, &evCq, &evCtx);
+        int err = ibv_get_cq_event(CompChannel, &evCq, &evCtx);
         if (err) {
             if (errno != EINTR) {
                 DoNotifyErr();
@@ -126,22 +126,30 @@ public:
         // so in this case repeat send signal until cq thread finished
         if (Thread.Running()) {
             WakeUntilFinished();
-            // 4. Join the thread. Native verbs resources may outlive this wrapper
-            // while associated QPs still exist.
+            // 4. As usual, join and destroy CQ
             Thread.Join();
         }
 
-        DrainWaiters();
-        DrainQpCache();
+        const int destroyErr = DestroyCq();
+
+        // 5. Destroy completion event channel
+        if (!destroyErr && CompChannel && ibv_destroy_comp_channel(CompChannel)) {
+            // https://www.rdmamojo.com/2012/10/26/ibv_destroy_comp_channel
+            Cerr << "Unable to destroy completion event channel, errno: " << errno << Endl;
+            // it should not happen, but if it happens it is not a fatal error for production
+            Y_DEBUG_ABORT_UNLESS(false);
+        }
     }
+private:
+    ibv_comp_channel* CompChannel = nullptr;
 };
 
-ICq::TPtr CreateSimpleCq(const TRdmaCtx* ctx, NActors::TActorSystem* as, TRdmaRuntimeParams runtimeParams, std::shared_ptr<IMemPool> memPool, NMonitoring::TDynamicCounters* counter, IQpCache::TPtr qpCache, TCqDestroyer cqDestroyer) noexcept {
-    return CreateCq<TSimpleCq>(ctx, as, runtimeParams, std::move(memPool), counter, std::move(qpCache), std::move(cqDestroyer));
+ICq::TPtr CreateSimpleCq(const TRdmaCtx* ctx, NActors::TActorSystem* as, TRdmaRuntimeParams runtimeParams, std::shared_ptr<IMemPool> memPool, NMonitoring::TDynamicCounters* counter) noexcept {
+    return CreateCq<TSimpleCq>(ctx, as, runtimeParams, std::move(memPool), counter);
 }
 
-ICq::TPtr CreateSimpleEventDrivenCq(const TRdmaCtx* ctx, NActors::TActorSystem* as, TRdmaRuntimeParams runtimeParams, std::shared_ptr<IMemPool> memPool, NMonitoring::TDynamicCounters* counter, IQpCache::TPtr qpCache, TCqDestroyer cqDestroyer) noexcept {
-    return CreateCq<TSimpleEventDrivenCq>(ctx, as, runtimeParams, std::move(memPool), counter, std::move(qpCache), std::move(cqDestroyer));
+ICq::TPtr CreateSimpleEventDrivenCq(const TRdmaCtx* ctx, NActors::TActorSystem* as, TRdmaRuntimeParams runtimeParams, std::shared_ptr<IMemPool> memPool, NMonitoring::TDynamicCounters* counter) noexcept {
+    return CreateCq<TSimpleEventDrivenCq>(ctx, as, runtimeParams, std::move(memPool), counter);
 }
 
 const int TQueuePair::UnknownQpState = IBV_QPS_UNKNOWN;
@@ -154,7 +162,6 @@ TQueuePair::~TQueuePair() {
 
 int TQueuePair::Init(TRdmaCtx* ctx, ICq* icq, int maxWr) noexcept {
     Ctx = ctx;
-    VerbsResources = icq->GetVerbsResources();
     ibv_cq* cq = icq->GetCq();
     Y_ABORT_UNLESS(cq);
     const ibv_device_attr& attr = ctx->GetDevAttr();
@@ -184,7 +191,6 @@ int TQueuePair::Init(TRdmaCtx* ctx, ICq* icq, int maxWr) noexcept {
     if (Qp) {
         return 0;
     } else {
-        VerbsResources.reset();
         return errno;
     }
 }
@@ -416,9 +422,7 @@ void TIbVerbsBuilderImpl::AddSendVerb(std::span<const TSendSge> sgList,
     item.IoCb = std::move(ioCb);
 }
 
-ibv_send_wr* TIbVerbsBuilderImpl::BuildListOfVerbs(std::vector<TWr*>& wr) noexcept {
-    Y_ABORT_UNLESS(HoldedQp);
-    size_t deviceIndex = HoldedQp->GetDeviceIndex();
+ibv_send_wr* TIbVerbsBuilderImpl::BuildListOfVerbs(std::vector<TWr*>& wr, size_t deviceIndex) noexcept {
     Y_ABORT_UNLESS(wr.size() == WorkBuf.size());
     Y_ABORT_UNLESS(wr.size());
 
@@ -445,14 +449,6 @@ ibv_send_wr* TIbVerbsBuilderImpl::BuildListOfVerbs(std::vector<TWr*>& wr) noexce
     for (size_t i = 1; i < WorkBuf.size(); i++) {
         WorkBuf[i - 1].Wr.next = &WorkBuf[i].Wr;
         attach(i);
-    }
-
-    // Publish the whole batch with one fence. TSan still needs a distinct
-    // synchronization address for every work request to avoid making
-    // unrelated completions appear synchronized.
-    atomic_thread_fence(std::memory_order_release);
-    for (TWr* item : wr) {
-        item->TsanReleaseForCompletion();
     }
 
     return &WorkBuf[0].Wr;

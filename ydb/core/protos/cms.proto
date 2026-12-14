@@ -362,8 +362,6 @@ message TWalleCreateTaskRequest {
   repeated string Hosts = 5;
   optional bool   DryRun = 6;
   repeated string Devices = 7;
-  // Passed as EvictVDisks in the CMS permission request.
-  optional bool   DrainData = 8; // Passed as EvictVDisks in the CMS permission request.
 }
 
 message TWalleCreateTaskResponse {
@@ -458,7 +456,6 @@ message TCmsConfig {
             UNKNOWN = 0;
             DISABLED = 1;
             FAULTY = 2;
-            MAINTENANCE = 3;
         }
 
         optional bool Enable = 1 [default = true];
@@ -521,10 +518,6 @@ message TCmsConfig {
     optional uint64 InfoCollectionTimeout = 6 [default = 15000000];
     optional TLogConfig LogConfig = 7;
     optional TSentinelConfig SentinelConfig = 8;
-    // Allow CMS to grant host maintenance without waiting for static VDisks to move.
-    // Still waits for donors from static groups to be released.
-    // Only affects host requests with EvictVDisks=true.
-    optional bool HostDrainAllowStaticToRemain = 11 [default = false];
 }
 
 message TPDiskID {
@@ -557,10 +550,6 @@ message TResetMarkerRequest {
 
 message TResetMarkerResponse {
     optional TStatus Status = 1;
-}
-
-message TVersionInfo {
-    optional bool SupportWalleDrainData = 1;
 }
 
 message TGetConfigRequest {
@@ -614,8 +603,6 @@ message TLogRecordData {
         optional TAvailabilityStats NodeAvailabilityStats = 7;
         optional string Host = 8;
         optional string Reason = 9;
-        optional NKikimrBlobStorage.TMaintenanceStatus.E CurrentMaintenanceStatus = 10;
-        optional NKikimrBlobStorage.TMaintenanceStatus.E RequiredMaintenanceStatus = 11;
     }
 
     message TMarkersModification {
@@ -710,9 +697,6 @@ message TPDiskInfo {
     optional string LastStatusChange = 11;
     optional EIgnoreReason IgnoreReason = 12;
     optional bool StatusChangeFailed = 13;
-    optional uint32 MaintenanceStatus = 14;
-    optional uint32 DesiredMaintenanceStatus = 15;
-    optional uint32 PrevDesiredMaintenanceStatus = 16;
 }
 
 message TPDisk {

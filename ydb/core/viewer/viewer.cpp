@@ -303,7 +303,6 @@ public:
             }
             if (was_groups >= max_groups) {
                 result << "...";
-                break;
             }
             if (IsStaticGroup(group)) {
                 result << "static ";
@@ -315,15 +314,16 @@ public:
         return result;
     }
 
-    void BSCError2JSON(const NKikimrBlobStorage::TConfigResponse& response, const TRequestState& request, NJson::TJsonValue& json, bool forced) override {
+    void BSCError2JSON(const NKikimrBlobStorage::TConfigResponse& response, NJson::TJsonValue& json, bool forced) override {
         bool forceRetryPossible = false;
         TString bscError;
-        if (response.GroupsGetDisintegratedSize()) {
-            bscError = TStringBuilder() << "Running this operation will cause " << GetGroupList(response.GetGroupsGetDisintegrated()) << " to become unavailable";
-            forceRetryPossible = CheckAccessAdministration(request);
+        if (response.GroupsGetDisintegratedByExpectedStatusSize()) {
+            bscError = TStringBuilder() << "Calling this operation could cause " << GetGroupList(response.GetGroupsGetDisintegratedByExpectedStatus()) << " to go into a dead state";
+        } else if (response.GroupsGetDisintegratedSize()) {
+            bscError = TStringBuilder() << "Calling this operation will cause " << GetGroupList(response.GetGroupsGetDisintegrated()) << " to go into a dead state";
         } else if (response.GroupsGetDegradedSize()) {
-            bscError = TStringBuilder() << "Running this operation will cause " << GetGroupList(response.GetGroupsGetDegraded()) << " to enter a critical state, one step away from becoming unavailable";
-            forceRetryPossible = CheckAccessMonitoring(request);
+            bscError = TStringBuilder() << "Calling this operation will cause " << GetGroupList(response.GetGroupsGetDegraded()) << " to go into a degraded state";
+            forceRetryPossible = true;
         } else if (response.StatusSize()) {
             const auto& lastStatus = response.GetStatus(response.StatusSize() - 1);
             TVector<ui32> groups;
@@ -338,11 +338,10 @@ public:
                 }
             }
             if (lastStatus.GetFailReason() == NKikimrBlobStorage::TConfigResponse::TStatus::kMayGetDegraded) {
-                bscError = TStringBuilder() << "Running this operation will cause " << GetGroupList(groups) << " to enter a critical state, one step away from becoming unavailable";
-                forceRetryPossible = CheckAccessMonitoring(request);
+                bscError = TStringBuilder() << "Calling this operation will cause " << GetGroupList(groups) << " to go into a degraded state";
+                forceRetryPossible = true;
             } else if (lastStatus.GetFailReason() == NKikimrBlobStorage::TConfigResponse::TStatus::kMayLoseData) {
-                bscError = TStringBuilder() << "Running this operation will cause " << GetGroupList(groups) << " to become unavailable";
-                forceRetryPossible = CheckAccessAdministration(request);
+                bscError = TStringBuilder() << "Calling this operation may result in data loss for " << GetGroupList(groups);
             } else if (lastStatus.GetErrorDescription().find("failed to allocate group: no group options") != TString::npos) {
                 bscError = "Failed to allocate group";
             }

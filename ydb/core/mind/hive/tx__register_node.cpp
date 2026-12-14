@@ -22,12 +22,7 @@ public:
         NIceDb::TNiceDb db(txc.DB);
         TNodeId nodeId = Local.NodeId();
         TNodeInfo& node = Self->GetNode(nodeId);
-        const bool localChanged = node.Local != Local;
-        const TActorId previousLocal = node.Local;
-        const auto previousState = node.GetVolatileState();
-        // An absent field from an old Local clears capabilities from its predecessor.
-        node.Capabilities.CopyFrom(Record.GetCapabilities());
-        if (localChanged) {
+        if (node.Local != Local) {
             Self->RemoveNodeFromSegments(&node);
 
             TInstant now = TActivationContext::Now();
@@ -55,21 +50,17 @@ public:
                 NIceDb::TUpdate<Schema::Node::Statistics>(node.Statistics),
                 NIceDb::TUpdate<Schema::Node::Name>(name)
             );
-
+ 
             node.BecomeDisconnected();
             if (node.LastSeenServicedDomains != servicedDomains) {
                 // new tenant - new rules
-                if (!node.LastSeenServicedDomains.empty()) {
-                    Self->RecordNodeEvent(node, EHiveEventType::TenantChanged, EHiveEventReason::ServicedDomainsChanged,
-                        TStringBuilder() << "from=" << node.LastSeenServicedDomains << " to=" << servicedDomains);
-                }
-                node.SetDown(false, EHiveEventReason::TenantChanged);
-                node.SetFreeze(false, EHiveEventReason::TenantChanged);
+                node.SetDown(false);
+                node.SetFreeze(false);
                 db.Table<Schema::Node>().Key(nodeId).Update<Schema::Node::Down, Schema::Node::Freeze>(false, false);
             }
             if (node.BecomeUpOnRestart) {
                 BLOG_TRACE("THive::TTxRegisterNode(" << Local.NodeId() << ")::Execute - node became up on restart");
-                node.SetDown(false, EHiveEventReason::BecomeUpOnRestart);
+                node.SetDown(false);
                 node.BecomeUpOnRestart = false;
                 db.Table<Schema::Node>().Key(nodeId).Update<Schema::Node::Down, Schema::Node::BecomeUpOnRestart>(false, false);
             }
@@ -88,7 +79,8 @@ public:
             Self->UpdateNodeSegments(&node);
         }
         if (Record.HasSystemLocation() && Record.GetSystemLocation().HasDataCenter()) {
-            node.SetLocation(TNodeLocation(Record.GetSystemLocation()), EHiveEventReason::RegisterNode);
+            node.Location = TNodeLocation(Record.GetSystemLocation());
+            node.LocationAcquired = true;
         }
         node.TabletAvailability.clear();
         for (const NKikimrLocal::TTabletAvailability& tabletAvailability : Record.GetTabletAvailability()) {
@@ -99,18 +91,7 @@ public:
                 itAvail->second.UpdateRestriction(itRestr->second);
             }
         }
-        if (node.BecomeConnecting() || localChanged) {
-            TStringBuilder details;
-            details << "previousState=" << TNodeInfo::EVolatileStateName(previousState);
-            if (localChanged && previousLocal) {
-                details << " previousLocal=" << previousLocal;
-            }
-            details << " domains=" << node.ServicedDomains
-                << " location=" << GetLocationString(node.Location)
-                << " tabletTypesAvailable=" << node.TabletAvailability.size();
-            Self->RecordNodeEvent(node, EHiveEventType::Registered,
-                localChanged ? EHiveEventReason::NewLocalActor : EHiveEventReason::SameLocalActor, std::move(details));
-        }
+        node.BecomeConnecting();
         return true;
     }
 
@@ -119,7 +100,7 @@ public:
         TNodeInfo* node = Self->FindNode(Local.NodeId());
         if (node != nullptr && node->Local) { // we send ping on every RegisterNode because we want to re-sync tablets upon every reconnection
             Self->NodePingsInProgress.erase(node->Id);
-            node->Ping(true, true);
+            node->Ping();
             Self->ProcessNodePingQueue();
         }
     }

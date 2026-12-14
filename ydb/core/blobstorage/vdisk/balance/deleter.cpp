@@ -84,7 +84,7 @@ namespace {
 
         void Handle(TEvBlobStorage::TEvVGetResult::TPtr ev) {
             ++Responses;
-            const auto& msg = ev->Get()->Record;
+            auto msg = ev->Get()->Record;
             if (msg.GetStatus() != NKikimrProto::EReplyStatus::OK) {
                 return;
             }

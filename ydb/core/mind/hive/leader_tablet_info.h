@@ -85,7 +85,6 @@ public:
     TDuration LockedReconnectTimeout;
     ui64 PendingUnlockSeqNo;
     bool StoppedByTenant = false;
-    bool IsMarkedForReassign = false;
 
     bool SeizedByChild = false; // transient state for migration - need to delete it later
     bool NeedToReleaseFromParent = false; // transient state for migration - need to delete it later
@@ -251,7 +250,7 @@ public:
 
     TFollowerTabletInfo& SpawnFollower(TFollowerGroup& followerGroup) {
         TFollowerTabletInfo& follower = AddFollower(followerGroup);
-        follower.BecomeStopped(EHiveEventReason::InitialState);
+        follower.BecomeStopped();
         return follower;
     }
 

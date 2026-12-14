@@ -44,8 +44,7 @@ public:
                         db.Table<Schema::TabletFollowerTablet>().Key(tablet->GetFullTabletId()).Update<Schema::TabletFollowerTablet::FollowerNode>(0);
                     }
                 }
-                // a restart with a preferred node is a move, see RecordTabletMove for who initiated it
-                tablet->InitiateStop(SideEffects, PreferredNodeId != 0 ? EHiveEventReason::Move : EHiveEventReason::RestartRequest, !ForceStop);
+                tablet->InitiateStop(SideEffects, !ForceStop);
             }
             if (tablet->IsLeader() && tablet->AsLeader().ChannelProfileNewGroup.any()) {
                 tablet->AsLeader().InitiateAssignTabletGroups();

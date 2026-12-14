@@ -310,7 +310,6 @@ void TInfoCollector::Handle(TEvBlobStorage::TEvControllerConfigResponse::TPtr& e
             Info->AddVDisk(vdisk);
         }
 
-        Info->SetSupportsStaticGroupDonorReporting(record.GetStatus(0).GetBaseConfig().GetSupportsStaticGroupDonorReporting());
         for (const auto& group : record.GetStatus(0).GetBaseConfig().GetGroup()) {
             if (!group.GetIsProxyGroup()) {
                 Info->AddBSGroup(group);
@@ -464,7 +463,6 @@ void TInfoCollector::Handle(TEvWhiteboard::TEvVDiskStateResponse::TPtr& ev) {
         return;
     }
 
-    Info->AddNodeVDiskState(nodeId, record);
     for (ui32 i = 0; i < record.VDiskStateInfoSize(); ++i) {
         auto* info = record.MutableVDiskStateInfo(i);
         const auto id = VDiskIDFromVDiskID(info->GetVDiskId());

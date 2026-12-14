@@ -181,9 +181,6 @@ public:
 
     void ProcessTablet(TLeaderTabletInfo& tablet) {
         if (tablet.IsReadyToAssignGroups()) {
-            if (!std::exchange(tablet.IsMarkedForReassign, true)) {
-                Self->UpdateCounterTabletsReassigning(+1);
-            }
             tablet.InitiateAssignTabletGroups();
         } else if (tablet.IsBootingSuppressed()) {
             // Tablet will never boot, so notify about creation right now
@@ -251,9 +248,9 @@ public:
                     if (BootMode == NKikimrHive::TABLET_BOOT_MODE_EXTERNAL) {
                         // Make sure any running tablets are stopped
                         for (TFollowerTabletInfo& follower : tablet->Followers) {
-                            follower.InitiateStop(SideEffects, EHiveEventReason::BootingSuppressed);
+                            follower.InitiateStop(SideEffects);
                         }
-                        tablet->InitiateStop(SideEffects, EHiveEventReason::BootingSuppressed);
+                        tablet->InitiateStop(SideEffects);
                     }
 
                     if (tablet->State == ETabletState::StoppingInGroupAssignment) {
@@ -387,8 +384,6 @@ public:
         tablet.AssignDomains(ObjectDomain, AllowedDomains);
         tablet.Statistics.SetLastAliveTimestamp(now.MilliSeconds());
         tablet.BalancerPolicy = BalancerPolicy;
-        Self->RecordTabletEvent(tablet, EHiveEventType::Created, EHiveEventReason::OwnerRequest,
-            TStringBuilder() << "type=" << TTabletTypes::TypeToStr(tablet.Type) << " channels=" << BoundChannels.size());
 
         TVector<ui32> allowedDataCenters;
         for (const TDataCenterId& dc : tablet.NodeFilter.AllowedDataCenters) {
@@ -398,7 +393,7 @@ public:
         TDomainInfo* domain = Self->FindDomain(ObjectDomain);
         if (domain && domain->Stopped) {
             tablet.State = ETabletState::Stopped;
-            tablet.BecomeStopped(EHiveEventReason::TenantStopped);
+            tablet.BecomeStopped();
             tablet.StoppedByTenant = true;
         }
 

@@ -64,8 +64,6 @@ public:
 
         // Mark tablet unlocked
         PreviousOwner = tablet->ClearLockedToActor();
-        Self->RecordTabletEvent(*tablet, EHiveEventType::Unlocked, EHiveEventReason::UnlockRequest,
-            TStringBuilder() << "owner=" << PreviousOwner << " lockLostReason=" << NKikimrHive::ELockLostReason_Name(Reason));
 
         // Persist to database
         NIceDb::TNiceDb db(txc.DB);
@@ -75,7 +73,7 @@ public:
 
         if (PreviousOwner) {
             if (Self->CurrentConfig.GetLockedTabletsSendMetrics() && !tablet->IsDeleting()) {
-                tablet->BecomeStopped(EHiveEventReason::UnlockRequest);
+                tablet->BecomeStopped();
             }
             // Notify previous owner that its lock ownership has been lost
             SideEffects.Send(PreviousOwner, new TEvHive::TEvLockTabletExecutionLost(TabletId, Reason));

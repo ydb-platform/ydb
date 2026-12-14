@@ -159,7 +159,6 @@ namespace NActors {
                 TRdmaReadContext::TPtr RdmaReadContext = nullptr;
                 size_t RdmaSize = 0;
                 std::optional<ui32> RdmaReadCumulativeCheckSum;
-                ui32 RdmaBufferOffset = 0; // offset in the current receive buffer for credentials split across RDMA_READ commands
             };
 
             std::deque<TPendingEvent> PendingEvents;
@@ -176,8 +175,7 @@ namespace NActors {
             void DropFront(TRope *from, size_t numBytes);
 
             struct TRdmaReadReqOk {};
-            struct TRdmaReadReqFormatError {};
-            using ScheduleRdmaReadRequestsResult = std::variant<TRdmaReadReqOk, TRdmaReadReqFormatError, NInterconnect::NRdma::ICq::TBusy, NInterconnect::NRdma::ICq::TErr>;
+            using ScheduleRdmaReadRequestsResult = std::variant<TRdmaReadReqOk, NInterconnect::NRdma::ICq::TBusy, NInterconnect::NRdma::ICq::TErr>;
             ScheduleRdmaReadRequestsResult ScheduleRdmaReadRequests(const NActorsInterconnect::TRdmaCreds& creds,
                 NInterconnect::NRdma::ICq::TPtr cq, TActorId notify, ui16 channel);
         };
@@ -248,7 +246,6 @@ namespace NActors {
                           TSessionParams params);
     protected:
         STATEFN(WorkingState);
-        bool ProcessWorkingEvent(TAutoPtr<IEventHandle>& ev);
         bool ReadyToReceive() const noexcept {
             return bool(Context);
         }

@@ -47,7 +47,6 @@ SRCS(
     path.cpp
     pool_stats_collector.cpp
     pool_stats_collector.h
-    reassign_tablets.h
     resource_profile.h
     row_version.cpp
     row_version.h
@@ -140,5 +139,4 @@ RECURSE_FOR_TESTS(
     ut
     ut_auth
     ut_board_subscriber
-    ut_statestorage_proxy
 )

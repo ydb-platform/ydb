@@ -67,8 +67,8 @@ private:
             req->Record.SetExecTimeoutPeriod(RequestTimeout.MilliSeconds());
             req->Record.SetDatabaseName(Database);
             auto* createSnapshot = req->Record.MutableTransaction()->MutableCreateVolatileSnapshot();
-            for (const auto& table : Tables) {
-                createSnapshot->AddTables()->CopyFrom(table);
+            for (const TString& tablePath : Tables) {
+                createSnapshot->AddTables()->SetTablePath(tablePath);
             }
             createSnapshot->SetTimeoutMs(SnapshotTimeout.MilliSeconds());
             createSnapshot->SetIgnoreSystemViews(true);
@@ -201,12 +201,8 @@ private:
         auto req = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
         req->Record.SetExecTimeoutPeriod(RequestTimeout.MilliSeconds());
         auto* refreshSnapshot = req->Record.MutableTransaction()->MutableRefreshVolatileSnapshot();
-        for (const auto& table : Tables) {
-            auto* target = refreshSnapshot->AddTables();
-            target->SetTablePath(table.GetTablePath());
-            if (table.HasKeyRange()) {
-                target->MutableKeyRange()->CopyFrom(table.GetKeyRange());
-            }
+        for (const TString& tablePath : Tables) {
+            refreshSnapshot->AddTables()->SetTablePath(tablePath);
         }
         refreshSnapshot->SetIgnoreSystemViews(true);
         refreshSnapshot->SetSnapshotStep(Snapshot.Step);
@@ -254,12 +250,8 @@ private:
         auto req = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
         req->Record.SetExecTimeoutPeriod(RequestTimeout.MilliSeconds());
         auto* discardSnapshot = req->Record.MutableTransaction()->MutableDiscardVolatileSnapshot();
-        for (const auto& table : Tables) {
-            auto* target = discardSnapshot->AddTables();
-            target->SetTablePath(table.GetTablePath());
-            if (table.HasKeyRange()) {
-                target->MutableKeyRange()->CopyFrom(table.GetKeyRange());
-            }
+        for (const TString& tablePath : Tables) {
+            discardSnapshot->AddTables()->SetTablePath(tablePath);
         }
         discardSnapshot->SetIgnoreSystemViews(true);
         discardSnapshot->SetSnapshotStep(Snapshot.Step);
@@ -291,7 +283,7 @@ private:
 
 private:
     const TString Database;
-    TVector<NKikimrTxUserProxy::TCreateVolatileSnapshotTx::TTable> Tables;
+    TVector<TString> Tables;
     TActorId ClientActorId;
     IKqpGateway::TKqpSnapshot Snapshot;
     NLWTrace::TOrbit Orbit;

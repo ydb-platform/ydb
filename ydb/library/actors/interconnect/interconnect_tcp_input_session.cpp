@@ -5,15 +5,10 @@
 #include <ydb/library/actors/core/probes.h>
 #include <ydb/library/actors/util/datetime.h>
 
-#include <google/protobuf/arena.h>
-
-#include <cstddef>
 #include <variant>
 
 namespace NActors {
     LWTRACE_USING(ACTORLIB_PROVIDER);
-
-    static constexpr size_t RdmaReadCredArenaSize = 512;
 
     void TReceiveContext::TPerChannelContext::PrepareCatchBuffer() {
         size_t bytesToCatch = FetchOffset;
@@ -95,8 +90,9 @@ namespace NActors {
         // In most cases we will have one wr per cred
         std::unique_ptr<IIbVerbsBuilder> verbsBuilder = CreateIbVerbsBuilder(creds.CredsSize());
 
-        // Resume writing at the offset saved when credentials for this payload were split across RDMA_READ commands.
-        ui32 mrOffset = pendingEvent.RdmaBufferOffset;
+        ui32 mrOffset = 0;
+
+        auto curMemReg = pendingEvent.RdmaBuffers.front();
 
         TMonotonic curTime = TMonotonic::Now();
         auto reply = [notify, channel, curTime](NActors::TActorSystem* as, TEvRdmaIoDone* ioDone) {
@@ -109,35 +105,19 @@ namespace NActors {
             return TRdmaReadReqOk{};
         }
 
-        if (pendingEvent.RdmaBuffers.empty()) {
-            return TRdmaReadReqFormatError{};
-        }
-
-        auto curMemReg = pendingEvent.RdmaBuffers.front();
-
         for (const auto& cred : creds.GetCreds()) {
 
             ui32 credOffset = 0;
-            struct {
-                ui64 Address;
-                ui64 Size;
-                ui32 Rkey;
-            } credCopy {
-                .Address = cred.GetAddress(),
-                .Size = cred.GetSize(),
-                .Rkey = cred.GetRkey(),
-            };
+            NActorsInterconnect::TRdmaCred credCopy = cred;
             do {
-                if (pendingEvent.RdmaBuffers.empty() || mrOffset >= curMemReg.GetSize()) {
-                    return TRdmaReadReqFormatError{};
-                }
+                Y_DEBUG_ABORT_UNLESS(!pendingEvent.RdmaBuffers.empty());
 
-                credCopy.Address = cred.GetAddress() + credOffset;
-                credCopy.Size = std::min(cred.GetSize() - credOffset, (ui64)curMemReg.GetSize() - mrOffset);
+                credCopy.SetAddress(cred.GetAddress() + credOffset);
+                credCopy.SetSize(std::min(cred.GetSize() - credOffset, (ui64)curMemReg.GetSize() - mrOffset));
 
                 // We need to capture qp to guarantee it will be alive until we have rdma reads inflight
                 // QP is part of TRdmaReadContext which is captured here
-                auto cb = [readCtx = pendingEvent.RdmaReadContext, size=credCopy.Size, reply, curMemReg](NActors::TActorSystem* as, TEvRdmaIoDone* ioDone) {
+                auto cb = [readCtx = pendingEvent.RdmaReadContext, size=credCopy.GetSize(), reply, curMemReg](NActors::TActorSystem* as, TEvRdmaIoDone* ioDone) {
                     if (!ioDone->IsSuccess()) {
                         reply(as, ioDone);
                         return;
@@ -156,14 +136,14 @@ namespace NActors {
                 verbsBuilder->AddReadVerb(
                     reinterpret_cast<char*>(curMemReg.GetAddr()) + mrOffset,
                     curMemReg.GetLKey(pendingEvent.RdmaReadContext->Qp->GetDeviceIndex()),
-                    reinterpret_cast<void*>(credCopy.Address),
-                    credCopy.Rkey,
-                    credCopy.Size,
+                    reinterpret_cast<void*>(credCopy.GetAddress()),
+                    credCopy.GetRkey(),
+                    credCopy.GetSize(),
                     std::move(cb)
                 );
 
-                mrOffset += credCopy.Size;
-                credOffset += credCopy.Size;
+                mrOffset += credCopy.GetSize();
+                credOffset += credCopy.GetSize(); 
 
                 if (mrOffset == curMemReg.GetSize()) {  // section finished
                     pendingEvent.RdmaBuffers.pop_front();
@@ -176,8 +156,6 @@ namespace NActors {
                 }
             } while (credOffset < cred.GetSize());
         }
-
-        pendingEvent.RdmaBufferOffset = mrOffset;
 
         auto err = cq->DoWrBatchAsync(pendingEvent.RdmaReadContext->Qp, std::move(verbsBuilder));
         if (err) {
@@ -346,9 +324,7 @@ namespace NActors {
         while (!EarlyRdmaRecvs.empty()) {
             auto pending = std::move(EarlyRdmaRecvs.front());
             EarlyRdmaRecvs.pop_front();
-            if (!ProcessWorkingEvent(pending)) {
-                return;
-            }
+            TInputSessionTCP::WorkingState(pending);
         }
         Become(&TInterconnectSessionRdma::WorkingState);
     }
@@ -358,18 +334,12 @@ namespace NActors {
     }
 
     STATEFN(TInputSessionTCP::WorkingState) {
-        ProcessWorkingEvent(ev);
-    }
-
-    bool TInputSessionTCP::ProcessWorkingEvent(TAutoPtr<IEventHandle>& ev) {
         std::unique_ptr<IEventBase> termEv;
 
         if (Context->Terminated) {
-            PassAway();
-            return false;
+            return PassAway();
         }
 
-        const bool poisonPill = ev->GetTypeRewrite() == TEvents::TSystem::PoisonPill;
         try {
             WorkingStateImpl(ev);
         } catch (const TExReestablishConnection& ex) {
@@ -385,10 +355,7 @@ namespace NActors {
             Send(SessionId, termEv.release());
             PassAway();
             Socket.Reset();
-            return false;
         }
-
-        return !poisonPill;
     }
 
     void TInputSessionTCP::CloseInputSession() {
@@ -943,7 +910,7 @@ namespace NActors {
                     // allows to prevent such situations
                     TQueuePair::TQpState res = qp.GetState(false);
                     if (std::holds_alternative<TQueuePair::TQpErr>(res)) {
-                        LOG_ERROR_IC_SESSION("ICRDMA", "unable to get qp state, %u err is: %d",
+                        LOG_ERROR_IC_SESSION("ICRDMA", "unable to get qp state, %d err is: %s",
                             qp.GetQpNum(), std::get<TQueuePair::TQpErr>(res).Err);
                         throw TExDestroySession{TDisconnectReason::RdmaError()};
                     }
@@ -972,10 +939,8 @@ namespace NActors {
                         throw TExDestroySession{TDisconnectReason::FormatError()};
                     }
 
-                    alignas(std::max_align_t) char credsBuffer[RdmaReadCredArenaSize];
-                    google::protobuf::Arena arena(credsBuffer, sizeof(credsBuffer));
-                    auto* creds = google::protobuf::Arena::CreateMessage<NActorsInterconnect::TRdmaCreds>(&arena);
-                    Y_ABORT_UNLESS(creds->ParseFromArray(ptr, credsSerializedSize));
+                    NActorsInterconnect::TRdmaCreds creds;
+                    Y_ABORT_UNLESS(creds.ParseFromArray(ptr, credsSerializedSize));
                     ptr += credsSerializedSize;
 
                     if (cmd == EXdcCommand::RDMA_READ && Params.ChecksumRdmaEvent) {
@@ -985,11 +950,8 @@ namespace NActors {
                     }
 
                     ptr += sizeof(ui32);
-                    auto err = context.ScheduleRdmaReadRequests(*creds, RdmaCq, SelfId(), channel);
-                    if (std::holds_alternative<TReceiveContext::TPerChannelContext::TRdmaReadReqFormatError>(err)) {
-                        LOG_CRIT_IC_SESSION("ICIS22", "RDMA_READ error: invalid receive buffer state");
-                        throw TExDestroySession{TDisconnectReason::FormatError()};
-                    } else if (std::holds_alternative<ICq::TBusy>(err)) {
+                    auto err = context.ScheduleRdmaReadRequests(creds, RdmaCq, SelfId(), channel);
+                    if (std::holds_alternative<ICq::TBusy>(err)) {
                         LOG_CRIT_IC_SESSION("ICIS20", "RDMA_READ error: can not allocate cq work request: busy");
                         throw TExDestroySession{TDisconnectReason::RdmaError()};
                     } else if (std::holds_alternative<ICq::TErr>(err)) {
@@ -997,7 +959,7 @@ namespace NActors {
                         throw TExDestroySession{TDisconnectReason::RdmaError()};
                     }
                     auto& packet = InboundPacketQ.back();
-                    for (const auto& cred : creds->GetCreds()) {
+                    for (const auto& cred : creds.GetCreds()) {
                         RdmaBytesReadScheduled += cred.GetSize();
                         RdmaWrReadScheduled++;
                         packet.RdmaUnreadBytes += cred.GetSize();

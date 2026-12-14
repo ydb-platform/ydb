@@ -11,7 +11,6 @@ ENDIF()
 
 SRCS(
     main.cpp
-    sys_view_ut.cpp
 )
 
 PEERDIR(

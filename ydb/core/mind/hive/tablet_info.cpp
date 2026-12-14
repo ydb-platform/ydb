@@ -196,13 +196,10 @@ bool TTabletInfo::IsStopped() const {
     return VolatileState == EVolatileState::TABLET_VOLATILE_STATE_STOPPED;
 }
 
-bool TTabletInfo::IsAllowedByBalancerPolicy() const {
+bool TTabletInfo::IsGoodForBalancer(TInstant now) const {
     return (BalancerPolicy == EBalancerPolicy::POLICY_BALANCE)
-            && !Hive.IsInBalancerIgnoreList(GetTabletType());
-}
-
-bool TTabletInfo::IsInBalancerCooldown(TInstant now) const {
-    return now - LastBalancerDecisionTime <= Hive.GetTabletKickCooldownPeriod();
+            && !Hive.IsInBalancerIgnoreList(GetTabletType())
+            && (now - LastBalancerDecisionTime > Hive.GetTabletKickCooldownPeriod());
 }
 
 bool TTabletInfo::InitiateBoot(TNodeId node) {
@@ -233,13 +230,13 @@ TNodeInfo* TTabletInfo::GetNode() const {
     return node;
 }
 
-bool TTabletInfo::InitiateStop(TSideEffects& sideEffects, EHiveEventReason reason, bool forMove) {
+bool TTabletInfo::InitiateStop(TSideEffects& sideEffects, bool forMove) {
     TNodeInfo* node = GetNode();
     TActorId local;
     if (node != nullptr) {
         local = node->Local;
     }
-    if (BecomeStopped(reason)) {
+    if (BecomeStopped()) {
         if (Hive.GetEnableFastTabletMove() && node != nullptr && !node->Freeze && forMove) {
             // we only do it when we are moving from one node to another
             LastNodeId = node->Id;
@@ -250,7 +247,7 @@ bool TTabletInfo::InitiateStop(TSideEffects& sideEffects, EHiveEventReason reaso
         if (IsLeader()) {
             for (TFollowerTabletInfo& follower : AsLeader().Followers) {
                 if (follower.FollowerGroup.LocalNodeOnly) {
-                    follower.InitiateStop(sideEffects, reason, forMove);
+                    follower.InitiateStop(sideEffects, forMove);
                 }
             }
         }
@@ -260,18 +257,17 @@ bool TTabletInfo::InitiateStop(TSideEffects& sideEffects, EHiveEventReason reaso
     }
 }
 
-bool TTabletInfo::BecomeStarting(TNodeId nodeId, EHiveEventReason reason) {
+bool TTabletInfo::BecomeStarting(TNodeId nodeId) {
     if (VolatileState != EVolatileState::TABLET_VOLATILE_STATE_STARTING) {
         Node = Hive.FindNode(nodeId);
         Y_ABORT_UNLESS(Node != nullptr);
         ChangeVolatileState(EVolatileState::TABLET_VOLATILE_STATE_STARTING);
-        Hive.RecordTabletEvent(*this, EHiveEventType::Starting, reason, TStringBuilder() << "node=" << nodeId);
         return true;
     }
     return false;
 }
 
-bool TTabletInfo::BecomeRunning(TNodeId nodeId, EHiveEventReason reason) {
+bool TTabletInfo::BecomeRunning(TNodeId nodeId) {
     if (VolatileState != EVolatileState::TABLET_VOLATILE_STATE_RUNNING || NodeId != nodeId || (Node != nullptr && Node->Id != nodeId)) {
         NodeId = nodeId;
         PreferredNodeId = 0;
@@ -285,20 +281,17 @@ bool TTabletInfo::BecomeRunning(TNodeId nodeId, EHiveEventReason reason) {
             Y_ABORT_UNLESS(Node != nullptr);
         }
         ChangeVolatileState(EVolatileState::TABLET_VOLATILE_STATE_RUNNING);
-        Hive.RecordTabletEvent(*this, EHiveEventType::Running, reason, TStringBuilder() << "node=" << nodeId);
         return true;
     }
     return false;
 }
 
-bool TTabletInfo::BecomeStopped(EHiveEventReason reason) {
+bool TTabletInfo::BecomeStopped() {
     if (VolatileState != EVolatileState::TABLET_VOLATILE_STATE_STOPPED) {
         if (Node == nullptr && NodeId != 0) {
             Node = Hive.FindNode(NodeId);
             Y_ABORT_UNLESS(Node != nullptr);
         }
-        const TNodeId previousNodeId = Node != nullptr ? Node->Id : NodeId;
-        const EVolatileState previousState = VolatileState;
         ChangeVolatileState(EVolatileState::TABLET_VOLATILE_STATE_STOPPED);
         BootState.clear();
         if (Node != nullptr && Node->Freeze) {
@@ -306,8 +299,6 @@ bool TTabletInfo::BecomeStopped(EHiveEventReason reason) {
         }
         NodeId = 0;
         Node = nullptr;
-        Hive.RecordTabletEvent(*this, EHiveEventType::Stopped, reason,
-            TStringBuilder() << "node=" << previousNodeId << " previousState=" << EVolatileStateName(previousState));
         return true;
     } else {
         return false;
@@ -515,7 +506,7 @@ const TNodeFilter& TTabletInfo::GetNodeFilter() const {
 }
 
 bool TTabletInfo::InitiateStart(TNodeInfo* node) {
-    if (BecomeStarting(node->Id, EHiveEventReason::BootQueue)) {
+    if (BecomeStarting(node->Id)) {
         PostponedStart = {};
         TFullTabletId tabletId = GetFullTabletId();
         Hive.ExecuteStartTablet(tabletId, node->Local, tabletId.first, false);

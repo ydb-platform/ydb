@@ -95,7 +95,6 @@ class TSystemViewsCollector : public TActorBootstrapped<TSystemViewsCollector> {
     std::vector<NKikimrSysView::TStorageStatsEntry> StorageStats;
     TActorId StorageStatsCalculatorId;
     bool InitialCalculation = true;
-    bool StorageStatsCalculationPending = false;
     static constexpr TDuration StorageStatsUpdatePeriod = TDuration::Minutes(10);
 
 public:
@@ -122,7 +121,7 @@ public:
         hFunc(TEvSysView::TEvGetGroupsRequest, Handle);
         hFunc(TEvSysView::TEvGetStoragePoolsRequest, Handle);
         hFunc(TEvSysView::TEvGetStorageStatsRequest, Handle);
-        hFunc(TEvCalculateStorageStatsRequest, Handle);
+        cFunc(NSysView::TEvSysView::EvCalculateStorageStatsRequest, RunStorageStatsCalculator);
         hFunc(TEvCalculateStorageStatsResponse, Handle);
         cFunc(TEvents::TSystem::Poison, PassAway);
     )
@@ -130,27 +129,22 @@ public:
     void Handle(TEvControllerUpdateSystemViews::TPtr& ev) {
         auto *msg = ev->Get();
         auto& newState = msg->State;
-
-        // Recalculate promptly when a PDisk, a group or a storage pool is added or removed, so that a cluster
-        // that is being set up or extended does not show stale stats until the periodic recalculation.
-        // Changes within existing entities, such as metrics or statuses, wait for the periodic recalculation.
-        // So do VSlot changes on their own: the slots of a new group arrive together with the group, and a slot
-        // that moves between PDisks affects the stats too little to recalculate for.
-        bool entitiesChanged = Merge(State.PDisks, newState.PDisks, msg->DeletedPDisks, PDiskIndex);
+        Merge(State.PDisks, newState.PDisks, msg->DeletedPDisks, PDiskIndex);
         Merge(State.VSlots, newState.VSlots, msg->DeletedVSlots, VSlotIndex);
-        entitiesChanged |= Merge(State.Groups, newState.Groups, msg->DeletedGroups, GroupIndex);
-        entitiesChanged |= Merge(State.StoragePools, newState.StoragePools, msg->DeletedStoragePools, StoragePoolIndex);
+        Merge(State.Groups, newState.Groups, msg->DeletedGroups, GroupIndex);
+        Merge(State.StoragePools, newState.StoragePools, msg->DeletedStoragePools, StoragePoolIndex);
         HostRecords = std::move(msg->HostRecords);
         GroupReserveMin = msg->GroupReserveMin;
         GroupReservePart = msg->GroupReservePart;
 
-        if (HostRecords && (InitialCalculation || entitiesChanged)) {
-            // Empty collections are valid, so the first calculation does not wait for them to be filled.
-            if (InitialCalculation) {
+        if (InitialCalculation) {
+            if (State && HostRecords) {
+                // First time we receive complete BSC state, we need to run storage stats calculator.
+                // We do it here to avoid running it before we have all the data.
+                // Consecutive runs will be scheduled by TEvCalculateStorageStatsRequest event.
                 InitialCalculation = false;
-                Schedule(StorageStatsUpdatePeriod, new TEvCalculateStorageStatsRequest());
+                RunStorageStatsCalculator();
             }
-            RunStorageStatsCalculator();
         }
     }
 
@@ -162,12 +156,8 @@ public:
         TActorBootstrapped::PassAway();
     }
 
-    // Returns true if the number of entities has changed. Sizes are compared instead of tracking keys because
-    // static entities are reported as deleted and added in the same update. An update that adds and removes
-    // the same number of entities is not detected and is left to the periodic recalculation.
     template<typename TDest, typename TSrc, typename TDeleted, typename TIndex>
-    bool Merge(TDest& dest, TSrc& src, const TDeleted& deleted, TIndex& index) {
-        const size_t sizeBefore = dest.size();
+    void Merge(TDest& dest, TSrc& src, const TDeleted& deleted, TIndex& index) {
         for (const auto& key : deleted) {
             dest.erase(key);
             index.erase(key);
@@ -184,7 +174,6 @@ public:
         }
         Y_DEBUG_ABORT_UNLESS(index.size() == dest.size());
 #endif
-        return dest.size() != sizeBefore;
     }
 
     template <typename TResponse, typename TRequest, typename TIndex>
@@ -246,20 +235,8 @@ public:
         Send(ev->Sender, response.release());
     }
 
-    void Handle(TEvCalculateStorageStatsRequest::TPtr&) {
-        // A calculation in progress works on a copy of the state taken when it started, which may be stale by now,
-        // so RunStorageStatsCalculator() requests a rerun right after it. The request is a flag: however many
-        // ticks and updates arrive meanwhile, there is at most one calculation running and one pending.
-        RunStorageStatsCalculator();
-        Schedule(StorageStatsUpdatePeriod, new TEvCalculateStorageStatsRequest());
-    }
-
     void RunStorageStatsCalculator() {
-        if (!HostRecords) {
-            return; // The calculator needs host records to place PDisks; the periodic recalculation retries.
-        }
         if (StorageStatsCalculatorId) {
-            StorageStatsCalculationPending = true;
             return;
         }
 
@@ -271,6 +248,8 @@ public:
             GroupReservePart);
 
         StorageStatsCalculatorId = RunInBatchPool(ctx, actor.release());
+
+        Schedule(StorageStatsUpdatePeriod, new TEvCalculateStorageStatsRequest());
     }
 
     void Handle(TEvCalculateStorageStatsResponse::TPtr& ev) {
@@ -278,9 +257,6 @@ public:
         StorageStats = std::move(response.StorageStats);
         UpdateStorageStatsCounters(StorageStats);
         StorageStatsCalculatorId = TActorId();
-        if (std::exchange(StorageStatsCalculationPending, false)) {
-            RunStorageStatsCalculator();
-        }
     }
 
     void UpdateStorageStatsCounters(const std::vector<NKikimrSysView::TStorageStatsEntry>& storageStats) {
@@ -321,12 +297,8 @@ public:
     }
 };
 
-IActor* CreateSystemViewsCollector(::NMonitoring::TDynamicCounterPtr counters) {
-    return new TSystemViewsCollector(std::move(counters));
-}
-
 IActor* TBlobStorageController::CreateSystemViewsCollector() {
-    return NBsController::CreateSystemViewsCollector(GetServiceCounters(AppData()->Counters, "storage_pool_stat"));
+    return new TSystemViewsCollector(GetServiceCounters(AppData()->Counters, "storage_pool_stat"));
 }
 
 void TBlobStorageController::ForwardToSystemViewsCollector(STATEFN_SIG) {

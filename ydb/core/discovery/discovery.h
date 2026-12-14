@@ -123,7 +123,7 @@ public:
 using TLookupPathFunc = std::function<TString(const TString&)>;
 
 // Reply with:
-// - in case of success: TEvStateStorage::TEvBoardInfo
+// - in case of success: TEvDiscovery::TEvDiscoveryData
 // - otherwise: TEvDiscovery::TEvError
 IActor* CreateDiscoverer(
     TLookupPathFunc f,

@@ -44,16 +44,21 @@ Y_UNIT_TEST_SUITE(DatabaseNodeDiscovery) {
             runtime.Send(ev->Sender, scheme, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request.Release()));
         };
 
-        for (const auto mode : {TMode::EServerlessComputeResourcesModeUnspecified,
-                TMode::EServerlessComputeResourcesModeShared, TMode::EServerlessComputeResourcesModeExclusive,
-                TMode::EServerlessComputeResourcesModeShared})
-        {
+        const TVector<std::pair<TMode, TMode>> modes = {
+            {TMode::EServerlessComputeResourcesModeUnspecified, TMode::EServerlessComputeResourcesModeUnspecified},
+            {TMode::EServerlessComputeResourcesModeShared, TMode::EServerlessComputeResourcesModeShared},
+            {TMode::EServerlessComputeResourcesModeExclusive, TMode::EServerlessComputeResourcesModeExclusive},
+            {TMode::EServerlessComputeResourcesModeShared, TMode::EServerlessComputeResourcesModeExclusive},
+            {TMode::EServerlessComputeResourcesModeExclusive, TMode::EServerlessComputeResourcesModeShared},
+        };
+        for (const auto& [mode, finalMode] : modes) {
             const bool legacy = mode == TMode::EServerlessComputeResourcesModeUnspecified;
             const bool useShared = mode == TMode::EServerlessComputeResourcesModeShared;
             const auto& expected = useShared ? shared : tenant;
             runtime.Register(CreateDiscoverer(&MakeEndpointsBoardPath, tenant, edge));
             auto navigate = runtime.GrabEdgeEvent<TEvNavigate>(scheme);
             UNIT_ASSERT_VALUES_EQUAL(CanonizePath(navigate->Get()->Request->ResultSet.front().Path), tenant);
+            UNIT_ASSERT(navigate->Get()->Request->ResultSet.front().SyncVersion);
             reply(navigate, tenant, legacy ? TNavigate::KindSubdomain : TNavigate::KindExtSubdomain,
                 tenantId, legacy ? tenantId : sharedId, mode);
             if (useShared) {
@@ -77,6 +82,18 @@ Y_UNIT_TEST_SUITE(DatabaseNodeDiscovery) {
             NActors::ActorIdToProto(edge, info->Record.AddInfo()->MutableOwner());
             runtime.Send(new NActors::IEventHandle(lookup->Sender, replica, info.Release(), 0, lookup->Cookie));
 
+            if (!legacy) {
+                // The old board remains reachable while the logical compute mode changes.
+                navigate = runtime.GrabEdgeEvent<TEvNavigate>(scheme);
+                UNIT_ASSERT_VALUES_EQUAL(CanonizePath(navigate->Get()->Request->ResultSet.front().Path), tenant);
+                UNIT_ASSERT(navigate->Get()->Request->ResultSet.front().SyncVersion);
+                reply(navigate, tenant, TNavigate::KindExtSubdomain, tenantId, sharedId, finalMode);
+            }
+            if (mode != finalMode) {
+                const auto error = runtime.GrabEdgeEvent<TEvDiscovery::TEvError>(edge);
+                UNIT_ASSERT(error->Get()->Status == TEvDiscovery::TEvError::RESOLVE_ERROR);
+                continue;
+            }
             const auto data = runtime.GrabEdgeEvent<TEvDiscovery::TEvDiscoveryData>(edge);
             UNIT_ASSERT_VALUES_EQUAL(data->Get()->Database, expected);
             UNIT_ASSERT(data->Get()->InfoEntries.contains(edge));

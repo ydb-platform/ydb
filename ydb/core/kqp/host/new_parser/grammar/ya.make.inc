@@ -1,6 +1,6 @@
-# Generate native ANTLR context classes from the existing YQL grammar.
+# Generate native ANTLR context classes from the new parser's YQL grammar fork.
 SET(SQL_GRAMMAR ${BINDIR}/SQLv1Antlr4.g4)
-CONFIGURE_FILE(${ARCADIA_ROOT}/yql/essentials/sql/v1/SQLv1Antlr4.g.in ${SQL_GRAMMAR})
+CONFIGURE_FILE(${ARCADIA_ROOT}/ydb/core/kqp/host/new_parser/grammar/SQLv1Antlr4.g.in ${SQL_GRAMMAR})
 
 COPY_FILE(
     ${ARCADIA_ROOT}/yql/essentials/parser/antlr_ast/org/antlr/v4/tool/templates/codegen/Cpp/Cpp.stg
@@ -17,7 +17,7 @@ COPY_FILE(
 CXXFLAGS(-UANTLR4_USE_THREAD_LOCAL_CACHE -DANTLR4_USE_THREAD_LOCAL_CACHE=0)
 
 # Use the repository C++ templates copied above, including their cache
-# initialization support. The grammar is shared with SQL v1; only lexer
+# initialization support. Both dialects use the local grammar; only lexer
 # configuration and generated C++ namespace differ between the two callers.
 RUN_ANTLR4_CPP(
     ${SQL_GRAMMAR}

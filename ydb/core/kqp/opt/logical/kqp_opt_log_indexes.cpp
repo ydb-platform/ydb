@@ -1,7 +1,8 @@
+#include "kqp_opt_log_fulltext_index.h"
+#include "kqp_opt_log_index_read.h"
 #include "kqp_opt_log_json_index.h"
 #include "kqp_opt_log_impl.h"
 
-#include <ydb/core/base/fulltext.h>
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/kqp/opt/kqp_opt_impl.h>
@@ -55,32 +56,6 @@ TCoAtomList BuildPrefixColumnsList(const TIndexDescription& indexDesc, TPosition
     auto columns = indexDesc.KeyColumns;
     columns.back().assign(NTableIndex::NKMeans::IdColumn);
     return BuildKeyColumnsList(pos, ctx, columns);
-}
-
-TCoAtomList MergeColumns(const NNodes::TCoAtomList& col1, const TVector<TString>& col2, TExprContext& ctx) {
-    TMap<TString, TCoAtom> columns;
-    for (const auto& c : col1) {
-        YQL_ENSURE(columns.insert({c.StringValue(), c}).second);
-    }
-
-    for (const auto& c : col2) {
-        if (!columns.contains(c)) {
-            auto atom = Build<TCoAtom>(ctx, col1.Pos())
-                .Value(c)
-                .Done();
-            columns.insert({c, std::move(atom)});
-        }
-    }
-
-    TVector<TCoAtom> columnsList;
-    columnsList.reserve(columns.size());
-    for (auto [_, column] : columns) {
-        columnsList.emplace_back(std::move(column));
-    }
-
-    return Build<TCoAtomList>(ctx, col1.Pos())
-        .Add(columnsList)
-        .Done();
 }
 
 bool IsKeySelectorPkPrefix(NNodes::TCoLambda keySelector, const TKikimrTableDescription& tableDesc) {
@@ -332,208 +307,214 @@ bool CanUseVectorIndex(const TIndexDescription& indexDesc, const TCoArguments& l
     return checkUdf(lambdaBody, true);
 }
 
-struct TReadMatch {
-    TMaybeNode<TKqlReadTableIndex> Read;
-    TMaybeNode<TKqlReadTableIndexRanges> ReadRanges;
+} // anonymous namespace
 
+TReadMatch TReadMatch::Match(TExprBase expr) {
+    if (auto read = expr.Maybe<TKqlReadTableIndex>()) {
+        return {read.Cast(), {}};
+    }
 
-    static TReadMatch Match(TExprBase expr, const TKqpOptimizeContext&) {
-        if (auto read = expr.Maybe<TKqlReadTableIndex>()) {
-            return {read.Cast(), {}};
-        }
+    if (auto read = expr.Maybe<TKqlReadTableIndexRanges>()) {
+        return {{}, read.Cast()};
+    }
 
-        if (auto read = expr.Maybe<TKqlReadTableIndexRanges>()) {
-            return {{}, read.Cast()};
-        }
+    return {};
+}
 
+TReadMatch TReadMatch::MatchIndexedRead(TExprBase expr, const TKqpOptimizeContext& kqpCtx) {
+    auto read = Match(expr);
+    if (!read) {
         return {};
     }
 
-    static TReadMatch MatchIndexedRead(TExprBase expr, const TKqpOptimizeContext& kqpCtx) {
-        if (auto read = expr.Maybe<TKqlReadTableIndex>()) {
-
-            const auto& tableDesc = GetTableData(*kqpCtx.Tables, kqpCtx.Cluster, read.Cast().Table().Path());
-            YQL_ENSURE(tableDesc.Metadata);
-            auto [implTable, indexDesc] = tableDesc.Metadata->GetIndex(read.Cast().Index().Value());
-            if (indexDesc->Type == TIndexDescription::EType::GlobalFulltextPlain
-                || indexDesc->Type == TIndexDescription::EType::GlobalFulltextRelevance
-                || indexDesc->Type == TIndexDescription::EType::GlobalJson
-                || indexDesc->Type == TIndexDescription::EType::GlobalFulltextCompact
-                || indexDesc->Type == TIndexDescription::EType::GlobalFulltextCompactRelevance
-                || indexDesc->Type == TIndexDescription::EType::GlobalJsonCompact) {
-                return {};
-            }
-
-            if (TIndexDescription::IsVectorIndex(indexDesc->Type)) {
-                return {};
-            }
-
-            return {read.Cast(), {}};
-        }
-        if (auto read = expr.Maybe<TKqlReadTableIndexRanges>()) {
-
-            const auto& tableDesc = GetTableData(*kqpCtx.Tables, kqpCtx.Cluster, read.Cast().Table().Path());
-            YQL_ENSURE(tableDesc.Metadata);
-            auto [implTable, indexDesc] = tableDesc.Metadata->GetIndex(read.Cast().Index().Value());
-            if (indexDesc->Type == TIndexDescription::EType::GlobalFulltextPlain
-                || indexDesc->Type == TIndexDescription::EType::GlobalFulltextRelevance
-                || indexDesc->Type == TIndexDescription::EType::GlobalJson
-                || indexDesc->Type == TIndexDescription::EType::GlobalFulltextCompact
-                || indexDesc->Type == TIndexDescription::EType::GlobalFulltextCompactRelevance
-                || indexDesc->Type == TIndexDescription::EType::GlobalJsonCompact) {
-                return {};
-            }
-
-            if (TIndexDescription::IsVectorIndex(indexDesc->Type)) {
-                return {};
-            }
-
-            return {{}, read.Cast()};
-        }
+    const auto& tableDesc = GetTableData(*kqpCtx.Tables, kqpCtx.Cluster, read.Table().Path());
+    YQL_ENSURE(tableDesc.Metadata);
+    const auto [implTable, indexDesc] = tableDesc.Metadata->GetIndex(read.Index().Value());
+    if (indexDesc->Type == TIndexDescription::EType::GlobalFulltextPlain
+        || indexDesc->Type == TIndexDescription::EType::GlobalFulltextRelevance
+        || indexDesc->Type == TIndexDescription::EType::GlobalJson
+        || indexDesc->Type == TIndexDescription::EType::GlobalFulltextCompact
+        || indexDesc->Type == TIndexDescription::EType::GlobalFulltextCompactRelevance
+        || indexDesc->Type == TIndexDescription::EType::GlobalJsonCompact) {
         return {};
     }
 
-    static TReadMatch MatchSyncVectorKMeansTreeRead(const TExprBase& node, const TKqpOptimizeContext& kqpCtx) {
-        auto read = TReadMatch::Match(node, kqpCtx);
-        if (!read || read.Index().Value().empty()) {
-            return {};
-        }
-
-        const auto& tableDesc = GetTableData(*kqpCtx.Tables, kqpCtx.Cluster, read.Table().Path());
-        YQL_ENSURE(tableDesc.Metadata);
-        auto [implTable, indexDesc] = tableDesc.Metadata->GetIndex(read.Index().Value());
-        if (!TIndexDescription::IsVectorIndex(indexDesc->Type)) {
-            return {};
-        }
-
-        return read;
+    if (TIndexDescription::IsVectorIndex(indexDesc->Type)) {
+        return {};
     }
 
-    static TReadMatch MatchFullTextRead(const TExprBase& node, const TKqpOptimizeContext& kqpCtx) {
-        auto read = TReadMatch::Match(node, kqpCtx);
-        if (!read || read.Index().Value().empty()) {
-            return {};
-        }
+    return read;
+}
 
-        const auto& tableDesc = GetTableData(*kqpCtx.Tables, kqpCtx.Cluster, read.Table().Path());
-        YQL_ENSURE(tableDesc.Metadata);
-        auto [implTable, indexDesc] = tableDesc.Metadata->GetIndex(read.Index().Value());
-        if (indexDesc->Type != TIndexDescription::EType::GlobalFulltextPlain
-            && indexDesc->Type != TIndexDescription::EType::GlobalFulltextRelevance
-            && indexDesc->Type != TIndexDescription::EType::GlobalFulltextCompact
-            && indexDesc->Type != TIndexDescription::EType::GlobalFulltextCompactRelevance) {
-            return {};
-        }
-
-        return read;
+TReadMatch TReadMatch::MatchSyncVectorKMeansTreeRead(const TExprBase& node, const TKqpOptimizeContext& kqpCtx) {
+    auto read = TReadMatch::Match(node);
+    if (!read || read.Index().Value().empty()) {
+        return {};
     }
 
-    static TReadMatch MatchJsonRead(const TExprBase& node, const TKqpOptimizeContext& kqpCtx) {
-        auto read = TReadMatch::Match(node, kqpCtx);
-        if (!read || read.Index().Value().empty()) {
-            return {};
-        }
-
-        const auto& tableDesc = GetTableData(*kqpCtx.Tables, kqpCtx.Cluster, read.Table().Path());
-        YQL_ENSURE(tableDesc.Metadata);
-        auto [_, indexDesc] = tableDesc.Metadata->GetIndex(read.Index().Value());
-        if (indexDesc->Type != TIndexDescription::EType::GlobalJson &&
-            indexDesc->Type != TIndexDescription::EType::GlobalJsonCompact) {
-            return {};
-        }
-
-        return read;
+    const auto& tableDesc = GetTableData(*kqpCtx.Tables, kqpCtx.Cluster, read.Table().Path());
+    YQL_ENSURE(tableDesc.Metadata);
+    auto [implTable, indexDesc] = tableDesc.Metadata->GetIndex(read.Index().Value());
+    if (!TIndexDescription::IsVectorIndex(indexDesc->Type)) {
+        return {};
     }
 
-    operator bool () const {
-        return Read.IsValid() || ReadRanges.IsValid();
+    return read;
+}
+
+TReadMatch TReadMatch::MatchJsonRead(const TExprBase& node, const TKqpOptimizeContext& kqpCtx) {
+    auto read = TReadMatch::Match(node);
+    if (!read || read.Index().Value().empty()) {
+        return {};
     }
 
-    TKqpTable Table() const {
-        if (Read) {
-            return Read.Cast().Table();
-        }
-        if (ReadRanges) {
-            return ReadRanges.Cast().Table();
-        }
-        YQL_ENSURE(false, "Invalid ReadTableIndex match");
+    const auto& tableDesc = GetTableData(*kqpCtx.Tables, kqpCtx.Cluster, read.Table().Path());
+    YQL_ENSURE(tableDesc.Metadata);
+    auto [_, indexDesc] = tableDesc.Metadata->GetIndex(read.Index().Value());
+    if (indexDesc->Type != TIndexDescription::EType::GlobalJson &&
+        indexDesc->Type != TIndexDescription::EType::GlobalJsonCompact) {
+        return {};
     }
 
-    TCoAtom Index() const {
-        if (Read) {
-            return Read.Cast().Index();
-        }
-        if (ReadRanges) {
-            return ReadRanges.Cast().Index();
-        }
-        YQL_ENSURE(false, "Invalid ReadTableIndex match");
+    return read;
+}
+
+TReadMatch::operator bool() const {
+    return Read.IsValid() || ReadRanges.IsValid();
+}
+
+TKqpTable TReadMatch::Table() const {
+    if (Read) {
+        return Read.Cast().Table();
+    }
+    if (ReadRanges) {
+        return ReadRanges.Cast().Table();
+    }
+    YQL_ENSURE(false, "Invalid ReadTableIndex match");
+}
+
+TCoAtom TReadMatch::Index() const {
+    if (Read) {
+        return Read.Cast().Index();
+    }
+    if (ReadRanges) {
+        return ReadRanges.Cast().Index();
+    }
+    YQL_ENSURE(false, "Invalid ReadTableIndex match");
+}
+
+TCoAtomList TReadMatch::Columns() const {
+    if (Read) {
+        return Read.Cast().Columns();
+    }
+    if (ReadRanges) {
+        return ReadRanges.Cast().Columns();
+    }
+    YQL_ENSURE(false, "Invalid ReadTableIndex match");
+}
+
+NYql::TPositionHandle TReadMatch::Pos() const {
+    if (Read) {
+        return Read.Cast().Pos();
+    }
+    if (ReadRanges) {
+        return ReadRanges.Cast().Pos();
+    }
+    YQL_ENSURE(false, "Invalid ReadTableIndex match");
+}
+
+TCoNameValueTupleList TReadMatch::Settings() const {
+    if (Read) {
+        return Read.Cast().Settings();
+    }
+    if (ReadRanges) {
+        return ReadRanges.Cast().Settings();
+    }
+    YQL_ENSURE(false, "Invalid ReadTableIndex match");
+}
+
+bool TReadMatch::FullScan() const {
+    if (Read) {
+        return Read.Cast().Range().From().ArgCount() == 0 && Read.Cast().Range().To().ArgCount() == 0;
+    }
+    if (ReadRanges) {
+        return TCoVoid::Match(ReadRanges.Cast().Ranges().Raw());
+    }
+    return false;
+}
+
+TExprBase TReadMatch::BuildRead(TExprContext& ctx, TKqpTable tableMeta, TCoAtomList columns,
+    const TMaybeNode<TCoNameValueTupleList>& settings) const
+{
+    if (Read) {
+        return Build<TKqlReadTable>(ctx, Pos())
+            .Table(tableMeta)
+            .Range(Read.Range().Cast())
+            .Columns(columns)
+            .Settings(settings ? settings.Cast() : Settings())
+            .Done();
     }
 
-    TCoAtomList Columns() const {
-        if (Read) {
-            return Read.Cast().Columns();
-        }
-        if (ReadRanges) {
-            return ReadRanges.Cast().Columns();
-        }
-        YQL_ENSURE(false, "Invalid ReadTableIndex match");
+    if (ReadRanges) {
+        return Build<TKqlReadTableRanges>(ctx, Pos())
+            .Table(tableMeta)
+            .Ranges(ReadRanges.Ranges().Cast())
+            .Columns(columns)
+            .Settings(settings ? settings.Cast() : Settings())
+            .ExplainPrompt(ReadRanges.ExplainPrompt().Cast())
+            .Done();
     }
 
-    NYql::TPositionHandle Pos() const {
-        if (Read) {
-            return Read.Cast().Pos();
-        }
-        if (ReadRanges) {
-            return ReadRanges.Cast().Pos();
-        }
-        YQL_ENSURE(false, "Invalid ReadTableIndex match");
+    YQL_ENSURE(false);
+}
+
+TCoAtomList MergeColumns(const NNodes::TCoAtomList& col1, const TVector<TString>& col2, TExprContext& ctx) {
+    TMap<TString, TCoAtom> columns;
+    for (const auto& c : col1) {
+        YQL_ENSURE(columns.insert({c.StringValue(), c}).second);
     }
 
-    TCoNameValueTupleList Settings() const {
-        if (Read) {
-            return Read.Cast().Settings();
-        }
-        if (ReadRanges) {
-            return ReadRanges.Cast().Settings();
-        }
-        YQL_ENSURE(false, "Invalid ReadTableIndex match");
-    }
-
-    bool FullScan() const {
-        if (Read) {
-            return Read.Cast().Range().From().ArgCount() == 0 && Read.Cast().Range().To().ArgCount() == 0;
-        }
-        if (ReadRanges) {
-            return TCoVoid::Match(ReadRanges.Cast().Ranges().Raw());
-        }
-        return false;
-    }
-
-    TExprBase BuildRead(TExprContext& ctx, TKqpTable tableMeta, TCoAtomList columns,
-        const TMaybeNode<TCoNameValueTupleList>& settings = {}) const
-    {
-        if (Read) {
-            return Build<TKqlReadTable>(ctx, Pos())
-                .Table(tableMeta)
-                .Range(Read.Range().Cast())
-                .Columns(columns)
-                .Settings(settings ? settings.Cast() : Settings())
+    for (const auto& c : col2) {
+        if (!columns.contains(c)) {
+            auto atom = Build<TCoAtom>(ctx, col1.Pos())
+                .Value(c)
                 .Done();
+            columns.insert({c, std::move(atom)});
         }
-
-        if (ReadRanges) {
-            return Build<TKqlReadTableRanges>(ctx, Pos())
-                .Table(tableMeta)
-                .Ranges(ReadRanges.Ranges().Cast())
-                .Columns(columns)
-                .Settings(settings ? settings.Cast() : Settings())
-                .ExplainPrompt(ReadRanges.ExplainPrompt().Cast())
-                .Done();
-        }
-
-        YQL_ENSURE(false);
     }
-};
+
+    TVector<TCoAtom> columnsList;
+    columnsList.reserve(columns.size());
+    for (auto [_, column] : columns) {
+        columnsList.emplace_back(std::move(column));
+    }
+
+    return Build<TCoAtomList>(ctx, col1.Pos())
+        .Add(columnsList)
+        .Done();
+}
+
+TCoLambda NewLambdaFrom(TExprContext& ctx, TPositionHandle pos, TNodeOnNodeOwnedMap& replaces,
+    const TExprNode& args, const TExprBase& body)
+{
+    const auto oldArgNodes = args.Children();
+    replaces.clear();
+    replaces.reserve(oldArgNodes.size());
+    TExprNode::TListType newArgNodes;
+    newArgNodes.reserve(oldArgNodes.size());
+
+    for (const auto& arg : oldArgNodes) {
+        auto newArg = ctx.ShallowCopy(*arg);
+        YQL_ENSURE(replaces.emplace(arg.Get(), newArg).second);
+        newArgNodes.emplace_back(std::move(newArg));
+    }
+
+    return TCoLambda{ctx.NewLambda(pos,
+        ctx.NewArguments(pos, std::move(newArgNodes)),
+        ctx.ReplaceNodes(TExprNode::TListType{body.Ptr()}, replaces))};
+}
+
+namespace {
 
 bool CheckIndexCovering(const TCoAtomList& readColumns, const TIntrusivePtr<TKikimrTableMetadata>& indexMeta) {
     for (const auto& col : readColumns) {
@@ -617,22 +598,6 @@ TExprBase DoRewriteIndexRead(const TReadMatch& read, TExprContext& ctx,
         .Columns(read.Columns())
         .Settings(settings.BuildNode(ctx, read.Pos()))
         .Done();
-}
-
-auto NewLambdaFrom(TExprContext& ctx, TPositionHandle pos, TNodeOnNodeOwnedMap& replaces, const TExprNode& args, const TExprBase& body) {
-    const auto oldArgNodes = args.Children();
-    replaces.clear();
-    replaces.reserve(oldArgNodes.size());
-    TExprNode::TListType newArgNodes;
-    newArgNodes.reserve(oldArgNodes.size());
-    for (const auto& arg : oldArgNodes) {
-        auto newArg = ctx.ShallowCopy(*arg);
-        YQL_ENSURE(replaces.emplace(arg.Get(), newArg).second);
-        newArgNodes.emplace_back(std::move(newArg));
-    }
-    return TCoLambda{ctx.NewLambda(pos,
-        ctx.NewArguments(pos, std::move(newArgNodes)),
-        ctx.ReplaceNodes(TExprNode::TListType{body.Ptr()}, replaces))};
 }
 
 auto LevelLambdaFrom(
@@ -2221,377 +2186,6 @@ TExprBase KqpRewriteTopSortOverFlatMap(const TExprBase& node, TExprContext& ctx)
 
 namespace {
 
-const TDataExprType* ParameterDataType(const TExprBase& exprBase) {
-    const auto parameter = exprBase.Maybe<TCoParameter>();
-    if (!parameter) {
-        return nullptr;
-    }
-
-    const auto type = parameter.Cast().Ref().GetTypeAnn();
-    if (!type || type->GetKind() != ETypeAnnotationKind::Data) {
-        return nullptr;
-    }
-
-    return type->Cast<TDataExprType>();
-}
-
-bool StringOrAtomOrParameter(const TExprBase& exprBase) {
-    auto expr = exprBase.Maybe<TCoJust>() ? exprBase.Maybe<TCoJust>().Cast().Input() : exprBase;
-    if (expr.Maybe<TCoString>() || expr.Maybe<TCoUtf8>() || expr.Maybe<TCoAtom>()) {
-        return true;
-    }
-
-    const auto* type = ParameterDataType(expr);
-    return type && (type->GetSlot() == EDataSlot::String || type->GetSlot() == EDataSlot::Utf8);
-}
-
-bool FulltextQueryExpression(const TExprBase& exprBase) {
-    auto expr = exprBase.Maybe<TCoJust>() ? exprBase.Cast<TCoJust>().Input() : exprBase;
-    const auto type = expr.Ref().GetTypeAnn();
-    if (!type || type->GetKind() != ETypeAnnotationKind::Data) {
-        return false;
-    }
-
-    const auto slot = type->Cast<TDataExprType>()->GetSlot();
-    return (slot == EDataSlot::String || slot == EDataSlot::Utf8)
-        && !expr.Ref().HasSideEffects()
-        && IsKqpCompletePureExpr(expr)
-        && !FindNode(expr.Ptr(), [](const auto& node) {
-            return TCoNonDeterministicBase::Match(node.Get()) && !IsQueryBoundNonDeterministic(*node);
-        });
-}
-
-bool FloatingPointOrParameter(const TExprBase& exprBase) {
-    auto unwrapped = exprBase.Maybe<TCoJust>() ? exprBase.Maybe<TCoJust>().Cast().Input() : exprBase;
-    if (unwrapped.Maybe<TCoDouble>() || unwrapped.Maybe<TCoFloat>()) {
-        return true;
-    }
-
-    const auto* type = ParameterDataType(unwrapped);
-    return type && (type->GetSlot() == EDataSlot::Double || type->GetSlot() == EDataSlot::Float);
-}
-
-} // anonymous namespace
-
-TExprNode::TPtr BuildPostfiltersForMatch(TExprContext& ctx, TPositionHandle pos, TExprNode::TPtr pattern, TExprNode::TPtr column)  {
-    auto patternExpr = ctx.Builder(pos)
-        .Callable("Apply")
-            .Callable(0, "Udf")
-                .Atom(0, "Re2.PatternFromLike")
-            .Seal()
-            .Add(1, pattern)
-        .Seal()
-        .Build();
-
-    auto optionsExpr = ctx.Builder(pos)
-        .Callable("NamedApply")
-            .Callable(0, "Udf")
-                .Atom(0, "Re2.Options")
-            .Seal()
-            .List(1)
-            .Seal()
-            .Callable(2, "AsStruct")
-                .List(0)
-                    .Atom(0, "CaseSensitive")
-                    .Callable(1, "Bool")
-                        .Atom(0, "false", TNodeFlags::Default)
-                    .Seal()
-                .Seal()
-            .Seal()
-        .Seal()
-    .Build();
-
-    auto result = ctx.Builder(pos)
-        .Callable("Apply")
-            .Callable(0, "AssumeStrict")
-                .Callable(0, "Udf")
-                    .Atom(0, "Re2.Match")
-                    .List(1)
-                        .Add(0, patternExpr)
-                        .Add(1, optionsExpr)
-                    .Seal()
-                .Seal()
-            .Seal()
-            .Add(1, column)
-        .Seal()
-    .Build();
-
-    return result;
-}
-
-struct TFulltextMatchContext {
-    TString Column;
-    const Ydb::Table::FulltextIndexSettings::Analyzers* Analyzers = nullptr;
-    const TExprNode* Row = nullptr;
-    TVector<TString> PrefixColumns;
-    TVector<std::pair<TString, TExprNode::TPtr>> PrefixValues;
-};
-
-struct TFulltextQuery {
-    TExprNode::TPtr Node;
-    TExprNode::TPtr Column;
-    TExprNode::TPtr Query;
-    TExprNode::TPtr NamedOptions;
-    std::optional<char> Escape;
-    TStringBuf PatternMode;
-
-    bool IsScoreQuery() const {
-        return Node->Content() == "FulltextScore";
-    }
-
-    bool IsMatchQuery() const {
-        return Node->Content() == "FulltextMatch";
-    }
-
-    ui32 Priority() const {
-        if (!IsMatchQuery() && !IsScoreQuery()) {
-            return 0;
-        }
-        return PatternMode.empty() ? 2 : 1;
-    }
-
-    std::optional<TString> GetModeIfAny() const {
-        if (!NamedOptions)
-            return TString();
-
-        for(auto& child : NamedOptions->Children()) {
-            auto arg = TExprBase(child).Cast<TCoNameValueTuple>();
-            if (arg.Name().StringValue() == "Mode") {
-                const auto value = arg.Value().Maybe<TCoString>();
-                if (!value) {
-                    return std::nullopt;
-                }
-                return value.Cast().Literal().StringValue();
-            }
-        }
-
-        return TString();
-    }
-
-    bool IsValid(const TFulltextMatchContext* matchContext = nullptr) const {
-        if (!Node || !Column || !Query || !FulltextQueryExpression(TExprBase(Query))) {
-            return false;
-        }
-
-        const auto member = TExprBase(Column).Maybe<TCoMember>();
-        if (!member) {
-            return false;
-        }
-        if (matchContext && (member.Cast().Name().Value() != matchContext->Column ||
-            member.Cast().Struct().Raw() != matchContext->Row ||
-            (PatternMode == "ILIKE" && !matchContext->Analyzers->use_filter_lowercase())))
-        {
-            return false;
-        }
-
-        if (!NamedOptions) {
-            return true;
-        }
-
-        for(auto& arg : NamedOptions->Children()) {
-            auto nameValueTuple = TExprBase(arg).Cast<TCoNameValueTuple>();
-            TExprBase value = TExprBase(nameValueTuple.Value().Cast().Ptr());
-            TString name = nameValueTuple.Name().StringValue();
-            if (name == TKqpReadTableFullTextIndexSettings::BFactorSettingName && !FloatingPointOrParameter(value)) {
-                return false;
-            }
-
-            if (name == TKqpReadTableFullTextIndexSettings::K1FactorSettingName  && !FloatingPointOrParameter(value)) {
-                return false;
-            }
-
-            if (name == TKqpReadTableFullTextIndexSettings::DefaultOperatorSettingName && !StringOrAtomOrParameter(value)) {
-                return false;
-            }
-
-            if (name == TKqpReadTableFullTextIndexSettings::MinimumShouldMatchSettingName && !StringOrAtomOrParameter(value)) {
-                return false;
-            }
-        }
-
-        return true;
-    };
-
-    operator bool() const {
-        return Node != nullptr;
-    }
-
-    static TFulltextQuery Match(TExprNode::TPtr node, TExprContext& ctx,
-        const TFulltextMatchContext* matchContext = nullptr)
-    {
-        TFulltextQuery query;
-        if (node->Content() == "FulltextMatch" || node->Content() == "FulltextScore") {
-            if (!EnsureArgsCount(*node, 2, ctx)) {
-                return {};
-            }
-
-            TExprNode::TPtr posArgs = node;
-            TExprNode::TPtr namedArg;
-            if (node->Head().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Tuple) {
-                posArgs = node->Child(0);
-                namedArg = node->Child(1);
-            }
-            query = TFulltextQuery{.Node=node, .Column=posArgs->Child(0), .Query=posArgs->Child(1), .NamedOptions=namedArg};
-        } else if (const auto like = TryParseLikeExpression(node)) {
-            query = TFulltextQuery{.Node=node, .Column=like->Column, .Query=like->Pattern,
-                .Escape=like->Escape, .PatternMode=like->CaseSensitive ? "LIKE" : "ILIKE"};
-        } else if (node->Content() == "StartsWith") {
-            query = TFulltextQuery{.Node=node, .Column=node->HeadPtr(), .Query=node->TailPtr(), .PatternMode="STARTS_WITH"};
-        } else if (node->Content() == "EndsWith") {
-            query = TFulltextQuery{.Node=node, .Column=node->HeadPtr(), .Query=node->TailPtr(), .PatternMode="ENDS_WITH"};
-        } else if (node->Content() == "StringContains") {
-            query = TFulltextQuery{.Node=node, .Column=node->HeadPtr(), .Query=node->TailPtr(), .PatternMode="CONTAINS"};
-        } else if (node->Content() == "==") {
-            query = TFulltextQuery{.Node=node, .Column=node->HeadPtr(), .Query=node->TailPtr(), .PatternMode="EXACT"};
-        } else {
-            return {};
-        }
-
-        query.Column = MemberColumn(query.Column);
-        if (query.IsMatchQuery() && matchContext &&
-            (matchContext->Analyzers->use_filter_ngram() || matchContext->Analyzers->use_filter_edge_ngram()))
-        {
-            auto mode = query.GetModeIfAny();
-            if (!mode) {
-                return {};
-            }
-            mode->to_lower();
-            if (*mode == "wildcard") {
-                query.PatternMode = matchContext->Analyzers->use_filter_lowercase() ? "ILIKE" : "LIKE";
-            }
-        }
-        return query;
-    }
-};
-
-TVector<TCoNameValueTuple> BuildFulltextNamedSettings(const TExprNode::TPtr& namedOptions, TExprContext& ctx, TPositionHandle pos) {
-    TVector<TCoNameValueTuple> settings;
-    if (!namedOptions) {
-        return settings;
-    }
-
-    settings.reserve(namedOptions->ChildrenSize());
-    for (const auto& arg : namedOptions->Children()) {
-        const auto nameValueTuple = TExprBase(arg).Cast<TCoNameValueTuple>();
-        const TExprBase value = nameValueTuple.Value().Cast();
-        settings.push_back(Build<TCoNameValueTuple>(ctx, pos)
-            .Name<TCoAtom>()
-                .Value(nameValueTuple.Name().StringValue())
-                .Build()
-            .Value(value)
-            .Done());
-    }
-
-    return settings;
-}
-
-struct TFullTextApplyParseResult {
-    TExprNode::TPtr BFactor;
-    TExprNode::TPtr K1Factor;
-    TExprNode::TPtr DefaultOperator;
-    TExprNode::TPtr MinimumShouldMatch;
-    TExprNode::TPtr ScoreRestriction;
-
-    TNodeOnNodeOwnedMap Replaces;
-    std::vector<TFulltextQuery> Queries;
-    // Equality bindings for the index prefix columns: (column name, value expr).
-    TVector<std::pair<TString, TExprNode::TPtr>> PrefixColumns;
-
-    ui64 FulltextMatch = 0;
-    ui64 FulltextScore = 0;
-
-    bool IsScoreApply = false;
-    bool HasErrors = false;
-
-    TFullTextApplyParseResult()
-    {}
-
-    TVector<TCoNameValueTuple> Settings(TExprContext& ctx, TPositionHandle pos) {
-        auto settings = BuildFulltextNamedSettings(Queries[0].NamedOptions, ctx, pos);
-
-        for (const auto& [colName, value] : PrefixColumns) {
-            settings.push_back(Build<TCoNameValueTuple>(ctx, pos)
-                .Name<TCoAtom>()
-                    .Value(TKqpReadTableFullTextIndexSettings::PrefixColumnSettingName)
-                    .Build()
-                .Value<TExprList>()
-                    .Add<TCoAtom>().Value(colName).Build()
-                    .Add(TExprBase(value))
-                .Build()
-                .Done());
-        }
-
-        return settings;
-    }
-};
-
-TExprNode::TPtr FindScoreOrScoreOverMemberOfStruct(const TExprNode::TPtr& node) {
-    if (node->Content() == "FulltextScore") {
-        return node;
-    }
-
-    auto exprBase = TExprBase(node);
-    if (exprBase.Maybe<TCoMember>()) {
-        auto member = exprBase.Cast<TCoMember>();
-        for(const auto& child : member.Struct().Cast<TCoAsStruct>()) {
-            if (child.Item(1).Ptr()->Content() == "FulltextScore") {
-                return child.Item(1).Ptr();
-            }
-        }
-    }
-
-    return nullptr;
-}
-
-void VisitExprSkipOptionalIfValue(const TExprNode::TPtr& node, const TExprVisitPtrFunc& preFunc,
-     TNodeSet& visitedNodes, TExprNode::TPtr& scoreRestriction)
-{
-    if (!visitedNodes.emplace(node.Get()).second) {
-        return;
-    }
-
-    if (!preFunc || preFunc(node)) {
-        if (node->Content() == "OptionalIf") {
-            auto optionalIf = TExprBase(node).Maybe<TCoOptionalIf>().Cast();
-            VisitExprSkipOptionalIfValue(optionalIf.Predicate().Ptr(), preFunc, visitedNodes, scoreRestriction);
-            return;
-        }
-
-        if (node->Content() == "AsStruct") {
-            auto asStruct = TExprBase(node).Maybe<TCoAsStruct>().Cast();
-            for (auto child : asStruct) {
-                VisitExprSkipOptionalIfValue(child.Item(1).Ptr(), preFunc, visitedNodes, scoreRestriction);
-            }
-            return;
-        }
-
-        if (node->Content() == ">" || node->Content() == "<") {
-            auto compare = TExprBase(node).Maybe<TCoCompare>().Cast();
-            if (compare.Left().Maybe<TCoIntegralCtor>() && compare.Left().Cast<TCoIntegralCtor>().Literal().Value() == "0" && node->Content() == "<") {
-                auto score = FindScoreOrScoreOverMemberOfStruct(compare.Right().Ptr());
-                if (score) {
-                    scoreRestriction = node;
-                    VisitExprSkipOptionalIfValue(score, preFunc, visitedNodes, scoreRestriction);
-                }
-            }
-
-            if (compare.Right().Maybe<TCoIntegralCtor>() && compare.Right().Cast<TCoIntegralCtor>().Literal().Value() == "0" && node->Content() == ">") {
-                auto score = FindScoreOrScoreOverMemberOfStruct(compare.Left().Ptr());
-                if (score) {
-                    scoreRestriction = node;
-                    VisitExprSkipOptionalIfValue(score, preFunc, visitedNodes, scoreRestriction);
-                }
-            }
-
-            return;
-        }
-
-        for (const auto& child : node->Children()) {
-            VisitExprSkipOptionalIfValue(child, preFunc, visitedNodes, scoreRestriction);
-        }
-    }
-}
-
 bool IsStructParameterMember(const TExprBase& value) {
     const auto member = value.Maybe<TCoMember>();
     if (!member) {
@@ -2605,9 +2199,9 @@ bool IsStructParameterMember(const TExprBase& value) {
     return parameterType && parameterType->GetKind() == ETypeAnnotationKind::Struct;
 }
 
-// Extract an equality binding for a prefix column from an `==` node: one side must be
-// Member(row, prefixCol), the other a parameter, a member of a struct parameter, or a literal.
-void TryExtractPrefixValuesImpl(const TExprNode::TPtr& expr, const THashSet<TString>& prefixColumnsSet,
+} // anonymous namespace
+
+void TryExtractPrefixValues(const TExprNode::TPtr& expr, const THashSet<TString>& prefixColumnsSet,
     TVector<std::pair<TString, TExprNode::TPtr>>& prefixValues, const TExprNode* expectedRow)
 {
     if (prefixColumnsSet.empty()) {
@@ -2649,233 +2243,9 @@ void TryExtractPrefixValuesImpl(const TExprNode::TPtr& expr, const THashSet<TStr
     }
 }
 
-void TryExtractPrefixValues(const TExprNode::TPtr& expr, const THashSet<TString>& prefixColumnsSet,
-    TVector<std::pair<TString, TExprNode::TPtr>>& prefixValues, const TExprNode* expectedRow)
+TVector<std::pair<TString, TExprNode::TPtr>> ExtractRangePrefix(const TReadMatch& read, TConstArrayRef<TString> prefixColumns)
 {
-    TryExtractPrefixValuesImpl(expr, prefixColumnsSet, prefixValues, expectedRow);
-}
-
-TFullTextApplyParseResult FindMatchingApply(const TExprBase& node, TExprContext& ctx, std::string_view indexName,
-    const TFulltextMatchContext& matchContext)
-{
-    TFullTextApplyParseResult result;
-    result.PrefixColumns = matchContext.PrefixValues;
-    const THashSet<TString> prefixColumnsSet{matchContext.PrefixColumns.begin(), matchContext.PrefixColumns.end()};
-    static const THashSet<TString> AllowedFulltextExprs = {
-        "And",
-        "Member",
-        "OptionalIf",
-        "Just",
-        "AsStruct",
-        ">",
-        "<",
-    };
-
-    TNodeSet visitedNodes;
-    THashMap<const TExprNode*, TFulltextQuery> matchedQueries;
-    auto matchQuery = [&](const TExprNode::TPtr& expr) -> const TFulltextQuery* {
-        auto [it, inserted] = matchedQueries.try_emplace(expr.Get());
-        if (inserted) {
-            auto match = TFulltextQuery::Match(expr, ctx, &matchContext);
-            if (match.IsValid(&matchContext)) {
-                it->second = std::move(match);
-            }
-        }
-        return it->second ? &it->second : nullptr;
-    };
-
-    VisitExprSkipOptionalIfValue(node.Ptr(), [&] (const TExprNode::TPtr& expr) {
-        bool isGreenNode = false;
-        if (AllowedFulltextExprs.contains(expr->Content())) {
-            isGreenNode = true;
-        } else if (expr->IsCallable("Coalesce") && expr->ChildrenSize() == 2 && IsFalseBool(expr->Tail()))
-        {
-            isGreenNode = true;
-        } else {
-            isGreenNode = false;
-        }
-
-        TryExtractPrefixValues(expr, prefixColumnsSet, result.PrefixColumns, matchContext.Row);
-
-        if (const auto* match = matchQuery(expr)) {
-            if (match->IsScoreQuery()) {
-                auto newMember = Build<TCoMember>(ctx, match->Query->Pos())
-                    .Name().Build(NTableIndex::NFulltext::FullTextRelevanceColumn)
-                        .Struct(TExprBase(match->Column).Cast<TCoMember>().Struct())
-                    .Done();
-                result.Replaces.emplace(match->Node.Get(), newMember.Ptr());
-                result.IsScoreApply = true;
-            }
-
-            if (match->IsMatchQuery()) {
-                if (!match->PatternMode.empty()) {
-                    auto postfilter = BuildPostfiltersForMatch(ctx, node.Pos(), match->Query, match->Column);
-                    result.Replaces.emplace(match->Node.Get(), postfilter);
-                } else {
-                    auto newMember = Build<TCoBool>(ctx, node.Pos()).Literal().Build("true").Done();
-                    result.Replaces.emplace(match->Node.Get(), newMember.Ptr());
-                }
-            }
-
-            result.Queries.push_back(*match);
-            return false;
-        }
-
-        if (!isGreenNode) {
-            return false;
-        }
-
-        return true;
-    }, visitedNodes, result.ScoreRestriction);
-
-    VisitExpr(node.Ptr(), [&] (const TExprNode::TPtr& expr) {
-        if (const auto* match = matchQuery(expr)) {
-            if (match->IsScoreQuery()) {
-                result.FulltextScore++;
-            } else if (match->IsMatchQuery()) {
-                result.FulltextMatch++;
-            }
-            return false;
-        }
-
-        return true;
-    });
-
-    bool scoreRestrictionFound = result.ScoreRestriction != nullptr;
-    if (!result.IsScoreApply) {
-        scoreRestrictionFound = true;
-    }
-
-    if (result.ScoreRestriction) {
-        auto newMember = Build<TCoBool>(ctx, node.Pos()).Literal().Build("true").Done().Ptr();
-        result.Replaces.emplace(result.ScoreRestriction.Get(), newMember);
-    }
-
-    ui64 ordinaryMatches = 0;
-    bool hasNamedMatchOptions = false;
-    for (const auto& query : result.Queries) {
-        if (query.IsMatchQuery() && query.Priority() == 2) {
-            ++ordinaryMatches;
-            hasNamedMatchOptions |= query.NamedOptions && query.NamedOptions->ChildrenSize() != 0;
-        }
-    }
-
-    TString explain = "";
-    if (result.FulltextScore >= 1 && result.FulltextMatch >= 1) {
-        result.HasErrors = true;
-        explain = " Multiple fulltext predicates in a single read are not supported.";
-    } else if (result.FulltextScore > 1) {
-        result.HasErrors = true;
-        explain = " Multiple fulltext score predicates in a single read are not supported.";
-    } else if (ordinaryMatches > 1 && hasNamedMatchOptions) {
-        result.HasErrors = true;
-        explain = " Multiple fulltext match predicates with named options are not supported.";
-    } else if (ordinaryMatches > 1 && matchContext.Analyzers->tokenizer() == Ydb::Table::FulltextIndexSettings::KEYWORD) {
-        result.HasErrors = true;
-        explain = " Multiple fulltext match predicates with the keyword tokenizer are not supported.";
-    } else if (result.Queries.empty()) {
-        result.HasErrors = true;
-        explain = " FulltextMatch/FulltextScore node is not reachable by conjunctions.";
-    } else if (result.FulltextScore > 0 && !scoreRestrictionFound) {
-        result.HasErrors = true;
-        explain = " Score restriction is not found in the predicate. It's required to put FulltextScore() > 0 constraint in the where clause.";
-    } else if (result.PrefixColumns.size() < prefixColumnsSet.size()) {
-        result.HasErrors = true;
-        explain = " Prefixed fulltext index requires an equality predicate (column = <value>) on every prefix column.";
-    }
-
-    if (result.HasErrors) {
-        auto message = TStringBuilder{} << "Unsupported index access, index name: " << indexName << ". " << explain;
-        TIssue baseIssue{ctx.GetPosition(node.Pos()), message};
-        SetIssueCode(EYqlIssueCode::TIssuesIds_EIssueCode_KIKIMR_BAD_REQUEST, baseIssue);
-
-        TIssue subIssue{ctx.GetPosition(node.Pos()), TStringBuilder{} << "Unsupported predicate is used to access index: " << indexName };
-        SetIssueCode(EYqlIssueCode::TIssuesIds_EIssueCode_KIKIMR_WRONG_INDEX_USAGE, subIssue);
-        baseIssue.AddSubIssue(MakeIntrusive<TIssue>(std::move(subIssue)));
-        ctx.AddError(baseIssue);
-    }
-
-    // Prefix bindings are collected in predicate traversal order, but downstream they are serialized
-    // and consumed positionally as the leading key cells in index key order ([prefix..., __ydb_token, doc_id...]).
-    // Reorder them to match the index prefix column order so the posting-table read keys are correct.
-    if (!result.HasErrors && !prefixColumnsSet.empty()) {
-        THashMap<TString, TExprNode::TPtr> byName;
-        for (auto& [name, value] : result.PrefixColumns) {
-            byName[name] = value;
-        }
-        TVector<std::pair<TString, TExprNode::TPtr>> ordered;
-        ordered.reserve(matchContext.PrefixColumns.size());
-        for (const auto& col : matchContext.PrefixColumns) {
-            ordered.emplace_back(col, byName.at(col));
-        }
-        result.PrefixColumns = std::move(ordered);
-    }
-
-    return result;
-}
-
-TMaybeNode<TExprBase> KqpPushLimitOverFullText(const NYql::NNodes::TExprBase& node, NYql::TExprContext& ctx)
-{
-    if (!node.Maybe<TCoTopBase>()) {
-        return node;
-    }
-
-    auto topSort = node.Maybe<TCoTopBase>().Cast();
-    auto maybeFlatMap = topSort.Input().Maybe<TCoFlatMapBase>();
-    TExprNode::TPtr structNode;
-    THashMap<TString, TString> renameMap;
-    if (maybeFlatMap) {
-        if (!maybeFlatMap.Cast().Input().Maybe<TKqlReadTableFullTextIndex>()) {
-            return node;
-        }
-
-        if (!IsRenameFlatMapWithMapping(maybeFlatMap.Cast(), structNode, renameMap)) {
-            return node;
-        }
-    }
-
-    auto read = maybeFlatMap ? maybeFlatMap.Cast().Input().Maybe<TKqlReadTableFullTextIndex>() : topSort.Input().Maybe<TKqlReadTableFullTextIndex>();
-    if (!read) {
-        return node;
-    }
-
-    auto settings = TKqpReadTableFullTextIndexSettings::Parse(read.Cast().Settings());
-    if (settings.ItemsLimit){
-        return node;
-    }
-
-    auto directions = GetSortDirection(topSort.SortDirections());
-    auto sortingKeys = ExtractSortingKeys(topSort.KeySelectorLambda());
-
-    if (directions != ESortDirection::Reverse || sortingKeys.size() != 1) {
-        return node;
-    }
-
-    if (sortingKeys.front() != NTableIndex::NFulltext::FullTextRelevanceColumn) {
-        auto it = renameMap.find(sortingKeys.front());
-        if (it == renameMap.end() || it->second != NTableIndex::NFulltext::FullTextRelevanceColumn) {
-            return node;
-        }
-    }
-
-    settings.SetItemsLimit(topSort.Count().Ptr());
-
-    auto input = ctx.ChangeChild(
-        read.Cast().Ref(), TKqlReadTableFullTextIndex::idx_Settings, settings.BuildNode(ctx, node.Pos()).Ptr());
-
-    if (maybeFlatMap) {
-        input = ctx.ChangeChild(topSort.Input().Ref(), TCoFlatMap::idx_Input, std::move(input));
-    }
-
-    return ctx.ChangeChild(
-        node.Ref(), TCoTopSort::idx_Input, std::move(input));
-};
-
-TVector<std::pair<TString, TExprNode::TPtr>> ExtractSeedPrefix(TReadMatch& read, TConstArrayRef<TString> prefixColumns)
-{
-    // An equality predicate on a prefix (leading key) column is usually pushed into the index read
-    // as a point key range (KqlReadTableIndex with PointPrefixLen). Extract those values here; any
-    // prefix equality that stayed in the lambda is picked up by FindMatchingApply below.
+    // Range extraction may store prefix equalities as a point range.
     TVector<std::pair<TString, TExprNode::TPtr>> seedPrefixColumns;
     if (!prefixColumns.empty() && read.Read.IsValid()) {
         auto range = read.Read.Cast().Range();
@@ -2891,241 +2261,8 @@ TVector<std::pair<TString, TExprNode::TPtr>> ExtractSeedPrefix(TReadMatch& read,
             }
         }
     }
+
     return seedPrefixColumns;
-}
-
-TExprBase BuildFulltextFallbackScan(const TCoFlatMap& flatMap, const TReadMatch& read,
-    const TVector<TString>& prefixColumns, const TVector<std::pair<TString, TExprNode::TPtr>>& prefixBindings,
-    const TExprNode::TPtr& noSearchTerms, TExprContext& ctx, const TKqpOptimizeContext& kqpCtx,
-    TTypeAnnotationContext& typesCtx)
-{
-    const auto& tableDesc = GetTableData(*kqpCtx.Tables, kqpCtx.Cluster, read.Table().Path());
-    TExprNode::TPtr prefixFilter;
-    if (!prefixBindings.empty()) {
-        // Index-key ranges cannot be reused as primary-key ranges. Restore their predicates.
-        auto row = ctx.NewArgument(flatMap.Pos(), "scanRow");
-        TExprNode::TListType predicates;
-        for (const auto& [column, value] : prefixBindings) {
-            auto member = Build<TCoMember>(ctx, flatMap.Pos()).Struct(row).Name().Build(column).Done();
-            predicates.push_back(ctx.NewCallable(flatMap.Pos(), "==", {member.Ptr(), value}));
-        }
-        auto predicate = ctx.NewCallable(flatMap.Pos(), "Coalesce", {
-            ctx.NewCallable(flatMap.Pos(), "And", std::move(predicates)),
-            Build<TCoBool>(ctx, flatMap.Pos()).Literal().Build("false").Done().Ptr()});
-        prefixFilter = ctx.NewLambda(flatMap.Pos(), ctx.NewArguments(flatMap.Pos(), {row}),
-            ctx.NewCallable(flatMap.Pos(), "OptionalIf", {predicate, row}));
-    }
-
-    // Guard the ranges themselves so an indexable pattern never starts a table scan,
-    // even when predicate extraction is disabled.
-    TExprNode::TListType boundaryItems;
-    for (const auto& key : tableDesc.Metadata->KeyColumnNames) {
-        const auto* type = ctx.MakeType<TOptionalExprType>(tableDesc.GetColumnType(key));
-        boundaryItems.push_back(ctx.NewCallable(flatMap.Pos(), "Nothing", {ExpandType(flatMap.Pos(), *type, ctx)}));
-    }
-    boundaryItems.push_back(Build<TCoInt32>(ctx, flatMap.Pos()).Literal().Build("0").Done().Ptr());
-    auto boundary = ctx.NewList(flatMap.Pos(), std::move(boundaryItems));
-    auto fullRange = ctx.NewCallable(flatMap.Pos(), "AsRange", {ctx.NewList(flatMap.Pos(), {boundary, boundary})});
-    // These bounds also guide sort elimination and CBO, so keep them conservative.
-    TKqpReadTableExplainPrompt prompt;
-    size_t extractedRangeCount = 0;
-    if (kqpCtx.Config->GetOptPredicateExtract() != EOptionalFlag::Disabled) {
-        // Preserve primary-key bounds as well as the guard that disables the fallback.
-        const auto settings = MakeKqpExtractorSettings(kqpCtx);
-        for (const auto& filter : {flatMap.Lambda().Ptr(), prefixFilter}) {
-            if (!filter || !IsPredicateFlatMap(filter->Tail())) {
-                continue;
-            }
-            auto lambda = ctx.DeepCopyLambda(*filter);
-            YQL_ENSURE(UpdateLambdaAllArgumentsTypes(lambda, {tableDesc.SchemeNode}, ctx));
-            YQL_ENSURE(UpdateLambdaConstraints(lambda, ctx, {TConstraintNode::TListType{}}) != IGraphTransformer::TStatus::Error);
-            THashSet<TString> possibleKeys;
-            auto extractor = MakePredicateRangeExtractor(settings);
-            YQL_ENSURE(extractor->Prepare(lambda, *tableDesc.SchemeNode, possibleKeys, ctx, typesCtx));
-            auto extracted = extractor->BuildComputeNode(tableDesc.Metadata->KeyColumnNames, ctx, typesCtx);
-            if (extracted.ComputeNode) {
-                fullRange = ctx.NewCallable(flatMap.Pos(), "RangeIntersect", {fullRange, extracted.ComputeNode->HeadPtr()});
-                if (extracted.UsedPrefixLen > prompt.UsedKeyColumns.size()) {
-                    prompt.UsedKeyColumns.assign(tableDesc.Metadata->KeyColumnNames.begin(),
-                        tableDesc.Metadata->KeyColumnNames.begin() + extracted.UsedPrefixLen);
-                    prompt.SetPointPrefixLen(extracted.PointPrefixLen);
-                }
-                // An intersection can split ranges, so neither input's count bounds the result.
-                if (++extractedRangeCount == 1 && extracted.ExpectedMaxRanges) {
-                    prompt.SetExpectedMaxRanges(*extracted.ExpectedMaxRanges);
-                } else {
-                    prompt.ExpectedMaxRanges.Clear();
-                }
-            }
-        }
-    }
-    auto ranges = ctx.NewCallable(flatMap.Pos(), "RangeFinalize", {
-        ctx.NewCallable(flatMap.Pos(), "If", {noSearchTerms, fullRange, ctx.NewCallable(flatMap.Pos(), "RangeEmpty", {})})});
-
-    TKqpReadTableSettings scanSettings;
-    scanSettings.ForcePrimary = true;
-    scanSettings.IndexSelectionInfo[read.Index().StringValue()] = "fallback when analyzer extracts no search terms";
-    prompt.IndexSelectionInfo = scanSettings.IndexSelectionInfo;
-    auto scan = Build<TKqlReadTableRanges>(ctx, read.Pos())
-        .Table(read.Table())
-        .Columns(MergeColumns(read.Columns(), prefixColumns, ctx))
-        .Ranges(ranges)
-        .Settings(scanSettings.BuildNode(ctx, read.Pos()))
-        .ExplainPrompt(prompt.BuildNode(ctx, read.Pos()))
-        .Done();
-    TExprBase scanInput = scan;
-    if (prefixFilter) {
-        scanInput = Build<TCoFlatMap>(ctx, flatMap.Pos())
-            .Input(scan)
-            .Lambda(prefixFilter)
-            .Done();
-        scanInput = Build<TCoExtractMembers>(ctx, flatMap.Pos()).Input(scanInput).Members(read.Columns()).Done();
-    }
-    return scanInput;
-}
-
-TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TExprBase& node, NYql::TExprContext& ctx,
-    const TKqpOptimizeContext& kqpCtx, TTypeAnnotationContext& typesCtx)
-{
-    if (!node.Maybe<TCoFlatMap>()) {
-        return node;
-    }
-
-    auto flatMap = node.Maybe<TCoFlatMap>().Cast();
-
-    auto read = TReadMatch::MatchFullTextRead(flatMap.Input(), kqpCtx);
-    if (!read) {
-        return node;
-    }
-
-    const auto& tableDesc = GetTableData(*kqpCtx.Tables, kqpCtx.Cluster, read.Table().Path());
-    YQL_ENSURE(tableDesc.Metadata);
-    auto [implTable, indexDesc] = tableDesc.Metadata->GetIndex(read.Index().Value());
-    if (indexDesc->Type != TIndexDescription::EType::GlobalFulltextPlain
-        && indexDesc->Type != TIndexDescription::EType::GlobalFulltextRelevance
-        && indexDesc->Type != TIndexDescription::EType::GlobalFulltextCompact
-        && indexDesc->Type != TIndexDescription::EType::GlobalFulltextCompactRelevance) {
-        return {};
-    }
-
-    const auto& fulltextMetadataInfo = std::get<NKikimrSchemeOp::TFulltextIndexDescription>(indexDesc->SpecializedIndexDescription);
-
-    TFulltextMatchContext matchContext;
-    matchContext.Row = flatMap.Lambda().Args().Arg(0).Raw();
-    YQL_ENSURE(fulltextMetadataInfo.GetSettings().columns_size() == 1);
-    const auto& textColumn = fulltextMetadataInfo.GetSettings().columns(0);
-    matchContext.Column = textColumn.column();
-    matchContext.Analyzers = &textColumn.analyzers();
-
-    // Fulltext index key columns are [prefix..., text]; the text column is the last one.
-    if (indexDesc->KeyColumns.size() > 1) {
-        matchContext.PrefixColumns.assign(indexDesc->KeyColumns.begin(), indexDesc->KeyColumns.end() - 1);
-    }
-    matchContext.PrefixValues = ExtractSeedPrefix(read, matchContext.PrefixColumns);
-    auto result = FindMatchingApply(flatMap.Lambda().Body(), ctx, read.Index().Value(), matchContext);
-    if (result.HasErrors) {
-        return {};
-    }
-
-    YQL_ENSURE(result.Queries.size() >= 1);
-    // Keep the driving query first so its named options are used.
-    const auto driver = MaxElementBy(result.Queries, [](const auto& query) { return query.Priority(); });
-    const auto priority = driver->Priority();
-    std::iter_swap(result.Queries.begin(), driver);
-    // Only free-text Match/Score needs other predicates to remain residual for scoring/MSM.
-    std::erase_if(result.Queries, [priority](const auto& query) { return priority == 2 && query.Priority() < priority; });
-
-    TVector<TExprBase> queryData;
-    for(const auto& query : result.Queries) {
-        if (!query.PatternMode.empty()) {
-            queryData.push_back(Build<TExprList>(ctx, node.Pos())
-                .Add(TExprBase(query.Query))
-                .Add(Build<TCoString>(ctx, node.Pos()).Literal().Build(query.Escape ? TString(1, *query.Escape) : TString()).Done())
-                .Add(Build<TCoAtom>(ctx, node.Pos()).Value(query.PatternMode).Done())
-                .Done());
-            continue;
-        }
-
-        if (!queryData.empty()) {
-            queryData.push_back(Build<TCoString>(ctx, node.Pos()).Literal().Build(" ").Done());
-        }
-
-        queryData.push_back(TExprBase(query.Query));
-    }
-
-    auto searchColumn = TExprBase(result.Queries[0].Column).Maybe<TCoMember>().Cast();
-
-    auto searchColumns = Build<TCoAtomList>(ctx, node.Pos())
-        .Add(Build<TCoAtom>(ctx, node.Pos())
-            .Value(searchColumn.Name().StringValue())
-            .Done())
-        .Done();
-
-    TVector<TCoAtom> resultColumnsVector;
-    for(const auto& column: read.Columns()) {
-        resultColumnsVector.push_back(column);
-    }
-
-    if (result.Queries[0].IsScoreQuery()) {
-        resultColumnsVector.push_back(Build<TCoAtom>(ctx, node.Pos())
-            .Value(NTableIndex::NFulltext::FullTextRelevanceColumn)
-            .Done());
-    }
-
-    auto settings = result.Settings(ctx, node.Pos());
-
-    auto resultColumns = Build<TCoAtomList>(ctx, node.Pos())
-        .Add(resultColumnsVector)
-        .Done();
-
-    auto indexRead = Build<TKqlReadTableFullTextIndex>(ctx, node.Pos())
-        .Table(read.Table())
-        .Index(read.Index())
-        .Columns(resultColumns.Ptr())
-        .Query<TExprList>().Add(queryData).Build()
-        .QueryColumns(searchColumns.Ptr())
-        .Settings<TCoNameValueTupleList>().Add(settings).Build()
-        .Done();
-
-    // A scan can replace the index only when every predicate is checked again on each row.
-    const bool isNgram = textColumn.analyzers().use_filter_ngram() || textColumn.analyzers().use_filter_edge_ngram();
-    const bool canUseScanFallback = isNgram && AllOf(result.Queries, [](const TFulltextQuery& query) {
-        return !query.PatternMode.empty();
-    });
-    TExprBase input = indexRead;
-    if (canUseScanFallback) {
-        // Use exactly the source's pattern extraction, including escapes and literal modes.
-        TString analyzers;
-        YQL_ENSURE(textColumn.analyzers().SerializeToString(&analyzers));
-        auto analyzerSettings = Build<TCoString>(ctx, node.Pos()).Literal().Build(analyzers).Done().Ptr();
-        TExprNode::TListType emptyPatterns;
-        for (const auto& query : result.Queries) {
-            auto tokens = ctx.NewCallable(node.Pos(), "FulltextAnalyze", {
-                query.Query,
-                analyzerSettings,
-                ctx.NewAtom(node.Pos(), ToString(static_cast<ui32>(NFulltext::EIndexMode::FulltextQuery))),
-                ctx.NewAtom(node.Pos(), query.PatternMode),
-                Build<TCoString>(ctx, node.Pos()).Literal().Build(query.Escape ? TString(1, *query.Escape) : TString()).Done().Ptr()});
-            emptyPatterns.push_back(ctx.NewCallable(node.Pos(), "Not", {ctx.NewCallable(node.Pos(), "HasItems", {tokens})}));
-        }
-        auto noSearchTerms = emptyPatterns.size() == 1 ? emptyPatterns.front()
-            : ctx.NewCallable(node.Pos(), "And", std::move(emptyPatterns));
-
-        auto scanInput = BuildFulltextFallbackScan(flatMap, read, matchContext.PrefixColumns, result.PrefixColumns,
-            noSearchTerms, ctx, kqpCtx, typesCtx);
-        // The guards select the access path, not Extend: the index returns no rows without terms,
-        // and the scan has empty ranges with terms. Both use the same query and analyzer.
-        input = Build<TCoExtend>(ctx, node.Pos()).Add(indexRead).Add(scanInput).Done();
-    }
-
-    auto newLambdaBody = TCoLambda{ctx.NewLambda(
-        flatMap.Lambda().Pos(),
-        std::move(flatMap.Lambda().Args().Ptr()),
-        ctx.ReplaceNodes(TExprNode::TListType{flatMap.Lambda().Body().Ptr()}, result.Replaces))};
-    return Build<TCoFlatMap>(ctx, read.Pos())
-        .Input(input)
-        .Lambda(NewLambdaFrom(ctx, flatMap.Lambda().Pos(), result.Replaces, flatMap.Lambda().Args().Ref(), newLambdaBody.Body()))
-        .Done();
 }
 
 TMaybeNode<TExprBase> KqpSelectJsonIndex(const NYql::NNodes::TExprBase& node, NYql::TExprContext& ctx, const TKqpOptimizeContext& kqpCtx) {
@@ -3257,7 +2394,7 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverJsonRead(
         prefixColumns.assign(indexDesc->KeyColumns.begin(), indexDesc->KeyColumns.end() - 1);
     }
 
-    auto seedPrefixColumns = ExtractSeedPrefix(read, prefixColumns);
+    auto seedPrefixColumns = ExtractRangePrefix(read, prefixColumns);
     auto expectedSettings = CollectJsonIndexPredicate(flatMap.Lambda().Body(), node, ctx, jsonIndexedColumns,
         prefixColumns, seedPrefixColumns, EJsonIndexSelectionMode::Explicit,
         flatMap.Lambda().Args().Arg(0).Raw());
@@ -3656,7 +2793,7 @@ TMaybeNode<TExprBase> KqpRewriteHybridRankTopSort(const TExprBase& node, TExprCo
         static const THashSet<TString> allowedWrappers = {"And", "Just", "AssumeStrict"};
 
         TExprVisitPtrFunc extract = [&](const TExprNode::TPtr& expr) {
-            TryExtractPrefixValuesImpl(expr, columns, extracted, origArg.Get());
+            TryExtractPrefixValues(expr, columns, extracted, origArg.Get());
 
             if (auto optionalIf = TExprBase(expr).Maybe<TCoOptionalIf>()) {
                 VisitExpr(optionalIf.Cast().Predicate().Ptr(), extract);
@@ -3756,46 +2893,15 @@ TMaybeNode<TExprBase> KqpRewriteHybridRankTopSort(const TExprBase& node, TExprCo
             b.Kind = EBranchKind::Fulltext;
             b.IsSimilarity = true;
 
-            auto parsedFulltext = TFulltextQuery::Match(ftScore, ctx);
-            if (parsedFulltext.NamedOptions) {
-                for (const auto& arg : parsedFulltext.NamedOptions->Children()) {
-                    const auto option = TExprBase(arg).Cast<TCoNameValueTuple>();
-                    const TString name = option.Name().StringValue();
-                    const TExprBase value = option.Value().Cast();
-
-                    if (name == TKqpReadTableFullTextIndexSettings::BFactorSettingName
-                        || name == TKqpReadTableFullTextIndexSettings::K1FactorSettingName)
-                    {
-                        if (!FloatingPointOrParameter(value)) {
-                            return addError(TStringBuilder() << "FullTextScore named argument '" << name << "' (" << branchId
-                                << ") must be a Float or Double literal or parameter");
-                        }
-                    } else if (name == TKqpReadTableFullTextIndexSettings::DefaultOperatorSettingName
-                        || name == TKqpReadTableFullTextIndexSettings::MinimumShouldMatchSettingName)
-                    {
-                        if (!StringOrAtomOrParameter(value)) {
-                            return addError(TStringBuilder() << "FullTextScore named argument '" << name << "' (" << branchId
-                                << ") must be a string literal or parameter");
-                        }
-                    } else {
-                        return addError(TStringBuilder() << "unsupported FullTextScore named argument '" << name << "' (" << branchId
-                            << "); supported arguments are DefaultOperator, MinimumShouldMatch, K1, and B");
-                    }
-                }
+            TString scoreError;
+            auto parsedFulltext = ParseHybridFulltextScore(ftScore, ctx, branchId, scoreError);
+            if (!parsedFulltext) {
+                return addError(scoreError);
             }
 
-            if (!parsedFulltext.IsValid()) {
-                return addError(TStringBuilder() << "the first argument of FullTextScore (" << branchId << ") must reference a table column");
-            }
-
-            auto ftColumnMember = TExprBase(parsedFulltext.Column).Maybe<TCoMember>();
-            if (!ftColumnMember) {
-                return addError(TStringBuilder() << "the first argument of FullTextScore (" << branchId << ") must reference a table column");
-            }
-
-            b.ScoredColumn = ftColumnMember.Cast().Name().StringValue();
-            b.FulltextQuery = parsedFulltext.Query;
-            b.FulltextNamedOptions = parsedFulltext.NamedOptions;
+            b.ScoredColumn = parsedFulltext->Column;
+            b.FulltextQuery = parsedFulltext->Query;
+            b.FulltextNamedOptions = parsedFulltext->NamedOptions;
 
             // A fixed text value gives every surviving row the same relevance score.
             // Reject this degenerate branch regardless of how its index is selected.

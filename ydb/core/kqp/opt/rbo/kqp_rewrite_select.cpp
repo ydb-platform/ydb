@@ -1672,6 +1672,22 @@ bool IsAsTable(const TExprNode::TPtr input) {
            (input->IsCallable("ToList") && TCoParameter::Match(input->HeadPtr().Get()));
 }
 
+// ReplaceNodes rebuilds the path to a sublink without type annotations. The
+// replacement preserves SELECT outputs, so retain the row type used to choose
+// DISTINCT keys. Leave rewritten expressions for the normal annotation pass.
+void PreserveSetItemTypes(const TExprNode& original, TExprNode& rewritten, const TExprNode& sublink, TNodeSet& visited) {
+    if (&original == &rewritten || &original == &sublink || !visited.insert(&rewritten).second) {
+        return;
+    }
+    YQL_ENSURE(original.ChildrenSize() == rewritten.ChildrenSize());
+    if (original.IsCallable("YqlSetItem")) {
+        rewritten.SetTypeAnn(original.GetTypeAnn());
+    }
+    for (ui32 i = 0; i < original.ChildrenSize(); ++i) {
+        PreserveSetItemTypes(*original.Child(i), *rewritten.Child(i), sublink, visited);
+    }
+}
+
 TExprNode::TPtr RewriteSublinks(TExprNode::TPtr& node, TExprContext& ctx, const TTypeAnnotationContext& typeCtx, const TKqpOptimizeContext& kqpCtx,
                               ui64& uniqueSourceIdCounter, ui64& uniqueColumnIdCounter, THashMap<const TExprNode*, TExprNode::TPtr>& translated) {
 
@@ -1716,7 +1732,10 @@ TExprNode::TPtr RewriteSublinks(TExprNode::TPtr& node, TExprContext& ctx, const 
         }
 
         nodeReplacementMap[sublink.Get()] = newNode;
-        node = ctx.ReplaceNodes(std::move(node), nodeReplacementMap);
+        auto rewritten = ctx.ReplaceNodes(TExprNode::TPtr(node), nodeReplacementMap);
+        TNodeSet visited;
+        PreserveSetItemTypes(*node, *rewritten, *sublink, visited);
+        node = std::move(rewritten);
         sublinks = FindSublinks(node);
     }
     return node;

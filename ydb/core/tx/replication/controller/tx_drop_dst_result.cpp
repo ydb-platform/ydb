@@ -110,8 +110,13 @@ public:
         if (target->GetKind() == TReplication::ETargetKind::Topic
             && target->GetStreamState() != TReplication::EStreamState::Removed)
         {
+            // The destination is gone: a later removal must only drop the consumer.
             target->SetDstState(TReplication::EDstState::Done);
-            db.Table<Schema::Targets>().Key(rid, tid).Update<Schema::Targets::DstState>(target->GetDstState());
+            target->SetDstPathId({});
+            db.Table<Schema::Targets>().Key(rid, tid).Update(
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+                NIceDb::TUpdate<Schema::Targets::DstPathOwnerId>(InvalidOwnerId),
+                NIceDb::TUpdate<Schema::Targets::DstPathLocalId>(InvalidLocalPathId));
         } else {
             Self->RemoveTarget(db, *Replication, tid);
         }
@@ -126,7 +131,7 @@ public:
         if (Replication) {
             Replication->Progress(ctx);
         }
-        Self->MaybeResumeDeferredAlter(Ev->Get()->ReplicationId, ctx);
+        Self->ProgressChecksumsAndAlters(ctx);
     }
 
 }; // TTxDropDstResult
@@ -165,6 +170,14 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
     for (const auto wid : replication.FindTarget(targetId)->GetWorkers()) {
         db.Table<Schema::Workers>().Key(rid, targetId, wid).Delete();
     }
+
+    const auto key = std::make_pair(rid, targetId);
+    CompleteWorkerSets.erase(key);
+    if (auto it = ChecksumStates.find(key); it != ChecksumStates.end()) {
+        it->second.Remove(key, db);
+        ChecksumStates.erase(it);
+    }
+
     if (const auto build = IndexBuilds.find({rid, targetId}); build != IndexBuilds.end()) {
         for (const auto& assigned : build->second.GetAssignments()) {
             WriteTxIdToCommitBackoff.erase(assigned.GetWriteTxId());

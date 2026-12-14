@@ -1276,6 +1276,14 @@ const TVector<TReadRange>& GetRangesCompat(const TRichYPath& path);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TRawLockResult
+{
+    TLockId LockId;
+    TNodeId NodeId;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 /// Statistics about table columns.
 struct TTableColumnarStatistics
 {

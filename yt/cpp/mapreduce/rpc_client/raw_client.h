@@ -112,7 +112,7 @@ public:
         const TYPath& linkPath,
         const TLinkOptions& options = {}) override;
 
-    TLockId Lock(
+    TRawLockResult Lock(
         TMutationId& mutationId,
         const TTransactionId& transactionId,
         const TYPath& path,

@@ -33,6 +33,19 @@ namespace NYT::NDetail::NRawClient {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TRawLockResult ParseLockResponse(const TNode& node)
+{
+    if (node.IsString()) {
+        return {.LockId = GetGuid(node.AsString())};
+    }
+
+    TRawLockResult result{.LockId = GetGuid(node.ChildAsString("lock_id"))};
+    if (const auto* nodeIdNode = node.AsMap().FindPtr("node_id")) {
+        result.NodeId = GetGuid(nodeIdNode->AsString());
+    }
+    return result;
+}
+
 TOperationAttributes ParseOperationAttributes(const TNode& node)
 {
     const auto& mapNode = node.AsMap();

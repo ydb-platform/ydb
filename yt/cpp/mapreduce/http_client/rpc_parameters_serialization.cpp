@@ -192,6 +192,9 @@ TNode SerializeParamsForGet(
     SerializeMasterReadOptions(&result, options);
     SerializeSuppressableAccessTrackingOptions(&result, options);
     SerializePrerequisiteOptions(&result, options);
+    if (TConfig::Get()->ApiVersion == "v4") {
+        result["return_only_value"] = true;
+    }
     if (options.AttributeFilter_) {
         result["attributes"] = SerializeAttributeFilter(*options.AttributeFilter_);
     }

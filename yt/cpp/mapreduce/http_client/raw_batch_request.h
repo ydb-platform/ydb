@@ -112,7 +112,7 @@ public:
         const TYPath& linkPath,
         const TLinkOptions& options = {}) override;
 
-    ::NThreading::TFuture<TLockId> Lock(
+    ::NThreading::TFuture<TRawLockResult> Lock(
         const TTransactionId& transaction,
         const TYPath& path,
         ELockMode mode,

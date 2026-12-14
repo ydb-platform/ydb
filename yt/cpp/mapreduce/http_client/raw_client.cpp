@@ -255,7 +255,7 @@ TNodeId THttpRawClient::Link(
     return ParseGuidFromResponse(RequestWithoutRetry(Context_, mutationId, header)->GetResponse());
 }
 
-TLockId THttpRawClient::Lock(
+TRawLockResult THttpRawClient::Lock(
     TMutationId& mutationId,
     const TTransactionId& transactionId,
     const TYPath& path,
@@ -265,7 +265,8 @@ TLockId THttpRawClient::Lock(
     THttpHeader header("POST", "lock");
     header.AddMutationId();
     header.MergeParameters(NRawClient::SerializeParamsForLock(transactionId, Context_.Config->Prefix, path, mode, options));
-    return ParseGuidFromResponse(RequestWithoutRetry(Context_, mutationId, header)->GetResponse());
+    auto response = RequestWithoutRetry(Context_, mutationId, header);
+    return NRawClient::ParseLockResponse(NodeFromYsonString(response->GetResponse()));
 }
 
 void THttpRawClient::Unlock(

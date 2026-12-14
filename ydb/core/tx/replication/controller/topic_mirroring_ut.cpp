@@ -900,6 +900,72 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         UNIT_ASSERT(!test.Config().GetReplicationSplitBootstrap().GetPendingFence());
     }
 
+    Y_UNIT_TEST(FencedRestoredRootRejectsPreparedProducerTransaction) {
+        using namespace NYdb::NTopic;
+        using namespace NYdb::NTable;
+        TTopicMirroringFixture test("localhost", true, nullptr, {},
+            TTopicMirroringFixture::EStart::Deferred, 1, true);
+        test.EnableSourceSplits();
+        test.SplitSourcePartition(0, "m", 3);
+        test.MakeRestoredRoot();
+        test.Exec("CREATE TABLE `/Root/tx_anchor` (id Uint64, PRIMARY KEY (id));");
+
+        auto& env = test.Destination;
+        auto& runtime = env.GetRuntime();
+        const auto tablet = env.GetDescription("/Root/topic").GetPathDescription()
+            .GetPersQueueGroup().GetPartitions(0).GetTabletId();
+        TTableClient tables(env.GetDriver());
+        auto session = env.RunCall([&] { return tables.CreateSession().GetValueSync().GetSession(); });
+        const auto begun = env.RunCall([&] { return session.BeginTransaction().GetValueSync(); });
+        UNIT_ASSERT_C(begun.IsSuccess(), begun.GetIssues().ToString());
+        auto tx = begun.GetTransaction();
+        const auto anchor = env.RunCall([&] {
+            return session.ExecuteDataQuery("UPSERT INTO `/Root/tx_anchor` (id) VALUES (1u);", TTxControl::Tx(tx))
+                .GetValueSync();
+        });
+        UNIT_ASSERT_C(anchor.IsSuccess(), anchor.GetIssues().ToString());
+
+        TTopicClient topics(env.GetDriver());
+        auto writer = topics.CreateSimpleBlockingWriteSession(TWriteSessionSettings().Path("/Root/topic")
+            .ProducerId("transactional-writer").Codec(ECodec::RAW));
+        env.RunCall([&] {
+            TWriteMessage message("prepared-before-fence");
+            message.Tx(tx);
+            UNIT_ASSERT(writer->Write(std::move(message)));
+            UNIT_ASSERT(writer->Close(TDuration::Seconds(10)));
+            return true;
+        });
+
+        NActors::TBlockEvents<TEvPersQueue::TEvProposeTransactionResult> prepared(runtime, [tablet](const auto& ev) {
+            const auto& result = ev->Get()->Record;
+            return result.GetOrigin() == tablet && result.GetStatus() == NKikimrPQ::TEvProposeTransactionResult::PREPARED;
+        });
+        auto commit = tx.Commit();
+        runtime.WaitFor("accepted producer transaction", [&] { return !prepared.empty(); });
+        const auto txId = prepared.front()->Get()->Record.GetTxId();
+        prepared.Stop();
+
+        NActors::TBlockEvents<TEvPersQueue::TEvStatusResponse> offsetCheck(runtime, [tablet](const auto& ev) {
+            return ev->Cookie != 0 && ev->Get()->Record.GetTabletId() == tablet;
+        });
+        test.Start("localhost", false, true, false);
+        runtime.WaitFor("fenced offset check", [&] { return !offsetCheck.empty(); });
+
+        NActors::TBlockEvents<TEvPQ::TEvTxCalcPredicateResult> predicate(runtime, [txId](const auto& ev) {
+            return ev->Get()->TxId == txId;
+        });
+        prepared.Unblock();
+        runtime.WaitFor("fenced producer transaction predicate", [&] { return !predicate.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(predicate.front()->Get()->Predicate.GetOrElse(true), false);
+        UNIT_ASSERT_STRING_CONTAINS(predicate.front()->Get()->IssueMsg, "Client writes are fenced for topic split bootstrap");
+        predicate.Stop().Unblock();
+        UNIT_ASSERT(!runtime.WaitFuture(std::move(commit)).IsSuccess());
+
+        offsetCheck.Stop().Unblock();
+        test.WaitMirror(true);
+        test.Wait([&] { return test.DescribeTopic(false).GetPartitions().size() == 3; }, "split replay after transaction rejection");
+    }
+
     Y_UNIT_TEST(CreatesAllRootsAfterSourceMinimumDecreased) {
         // Use the fixture's single-cluster simulated mode so the proposal observer is invoked.
         TTopicMirroringFixture test("localhost", true, nullptr, {},

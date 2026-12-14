@@ -26,15 +26,15 @@ namespace NKikimr {
         const TBasicKikimrServicesMask& ServicesMask;
         ui32 NodeId;
         TAppData* AppData;
-        IGlobalObjectStorage& GlobalObjects;
-        std::shared_ptr<NKqp::IQueryReplayBackendFactory> QueryReplayBackendFactory;
-        NActors::TActorId GrpcServersManagerId;
-        std::shared_ptr<TActorSystemInitializationInfo> ActorSystemInfo = {};
+        std::shared_ptr<TActorSystemInitializationInfo> ActorSystemInfo;
+        IGlobalObjectStorage* GlobalObjects = nullptr;
+        std::shared_ptr<NKqp::IQueryReplayBackendFactory> QueryReplayBackendFactory = {};
+        NActors::TActorId GrpcServersManagerId = {};
     };
 
     struct TAppDataInitializerContext {
         const NKikimrConfig::TAppConfig& AppConfig;
-        IGlobalObjectStorage& GlobalObjects;
+        IGlobalObjectStorage* GlobalObjects = nullptr;
     };
 
     using TAppDataInitializersFactory = std::function<TIntrusivePtr<IAppDataInitializer>(const TAppDataInitializerContext&)>;

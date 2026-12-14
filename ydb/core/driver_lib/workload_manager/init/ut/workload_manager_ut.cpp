@@ -14,15 +14,12 @@
 namespace NKikimr {
     namespace {
 
-        struct TFixture: IGlobalObjectStorage {
+        struct TFixture {
             NKikimrConfig::TAppConfig Config;
             TBasicKikimrServicesMask ServicesMask;
 
-            void AddGlobalObject(std::shared_ptr<void>) override {
-            }
-
             TIntrusivePtr<IServiceInitializer> CreateInitializer(ui32 nodeId, TAppData* appData) {
-                return CreateWorkloadManagerServiceInitializer({Config, ServicesMask, nodeId, appData, *this, {}, {}});
+                return CreateWorkloadManagerServiceInitializer({Config, ServicesMask, nodeId, appData, {}});
             }
         };
 

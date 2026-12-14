@@ -1877,7 +1877,7 @@ void TKikimrRunner::InitializeAppData(const TKikimrRunConfig& runConfig)
         initializerFactories = {CreateKqpAppDataInitializer};
     }
     for (const auto& factory : initializerFactories) {
-        if (auto initializer = factory({runConfig.AppConfig, *this})) {
+        if (auto initializer = factory({runConfig.AppConfig, this})) {
             initializer->Initialize(AppData.Get());
         }
     }
@@ -2360,9 +2360,9 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
     }
 
     const TServiceInitializerContext context{
-        runConfig.AppConfig, serviceMask, runConfig.NodeId, AppData.Get(), *this,
+        runConfig.AppConfig, serviceMask, runConfig.NodeId, AppData.Get(), actorSystemInfo, this,
         ModuleFactories ? ModuleFactories->QueryReplayBackendFactory : nullptr,
-        MakeGRpcServersManagerId(runConfig.NodeId), actorSystemInfo};
+        MakeGRpcServersManagerId(runConfig.NodeId)};
     ModuleServiceInitializers = MakeIntrusive<TServiceInitializersList>();
     for (const auto& factory : initializerFactories) {
         if (auto initializer = factory(context)) {

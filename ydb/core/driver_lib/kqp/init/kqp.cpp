@@ -20,6 +20,8 @@
 
 #include <library/cpp/logger/null.h>
 
+#include <util/generic/yexception.h>
+
 #include <algorithm>
 
 namespace NKikimr {
@@ -147,8 +149,9 @@ namespace NKikimr {
         if (!context.ServicesMask.EnableKqp || !context.AppConfig.GetKQPConfig().GetEnable()) {
             return nullptr;
         }
+        Y_ENSURE(context.GlobalObjects, "Global object storage is required for KQP");
         return new TKqpServiceInitializer(context.AppConfig, context.NodeId, context.QueryReplayBackendFactory,
-                                          context.GrpcServersManagerId, context.GlobalObjects);
+                                          context.GrpcServersManagerId, *context.GlobalObjects);
     }
 
 } // namespace NKikimr

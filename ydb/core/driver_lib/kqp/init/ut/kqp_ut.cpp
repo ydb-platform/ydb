@@ -12,6 +12,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/yexception.h>
+
 namespace NKikimr {
     namespace {
 
@@ -32,7 +34,7 @@ namespace NKikimr {
             }
 
             TServiceInitializerContext Context() {
-                return {Config, ServicesMask, NodeId, &AppData, *this, {}, NActors::TActorId(NodeId, "grpcmanager")};
+                return {Config, ServicesMask, NodeId, &AppData, {}, this, {}, NActors::TActorId(NodeId, "grpcmanager")};
             }
 
             void InitializeServices() {
@@ -67,7 +69,9 @@ namespace NKikimr {
         Y_UNIT_TEST(DisabledKqpDoesNotRegisterServices) {
             TFixture fixture;
             fixture.Config.MutableKQPConfig()->SetEnable(false);
-            UNIT_ASSERT(!CreateKqpServiceInitializer(fixture.Context()));
+            auto context = fixture.Context();
+            context.GlobalObjects = nullptr;
+            UNIT_ASSERT(!CreateKqpServiceInitializer(context));
             fixture.InitializeServices();
             UNIT_ASSERT(fixture.ActorSetup.LocalServices.empty());
             UNIT_ASSERT(fixture.GlobalObjects.empty());
@@ -76,10 +80,21 @@ namespace NKikimr {
         Y_UNIT_TEST(ServiceMaskCanDisableKqp) {
             TFixture fixture;
             fixture.ServicesMask.EnableKqp = false;
-            UNIT_ASSERT(!CreateKqpServiceInitializer(fixture.Context()));
+            auto context = fixture.Context();
+            context.GlobalObjects = nullptr;
+            UNIT_ASSERT(!CreateKqpServiceInitializer(context));
             fixture.InitializeServices();
             UNIT_ASSERT(fixture.ActorSetup.LocalServices.empty());
             UNIT_ASSERT(fixture.GlobalObjects.empty());
+        }
+
+        Y_UNIT_TEST(EnabledRequiresGlobalObjectStorage) {
+            TFixture fixture;
+            const TServiceInitializerContext context{
+                fixture.Config, fixture.ServicesMask, TFixture::NodeId, &fixture.AppData, {}};
+            UNIT_ASSERT_EXCEPTION_CONTAINS(
+                CreateKqpServiceInitializer(context), yexception,
+                "Global object storage is required for KQP");
         }
 
         Y_UNIT_TEST(WorkloadManagerAndKqpSupportEitherFactoryOrder) {
@@ -132,7 +147,7 @@ namespace NKikimr {
             TFixture fixture;
             UNIT_ASSERT(!fixture.AppData.KqpComputeScheduler);
             TAppDataInitializersList initializers;
-            initializers.AddAppDataInitializer(CreateKqpAppDataInitializer({fixture.Config, fixture}));
+            initializers.AddAppDataInitializer(CreateKqpAppDataInitializer({fixture.Config}));
             initializers.Initialize(&fixture.AppData);
             UNIT_ASSERT(fixture.AppData.KqpComputeScheduler);
         }

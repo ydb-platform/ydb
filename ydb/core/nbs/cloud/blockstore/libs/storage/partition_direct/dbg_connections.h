@@ -50,6 +50,13 @@ struct TDDiskConnection
     ui64 ConnectAttempt = 0;
 
     void ResetSession();
+
+    // Releases the waiters of a pending connect with the error and makes its
+    // result ignored. Nothing is done when the connect has completed.
+    void AbandonPendingConnect(const NProto::TError& error);
+
+    // The last connect succeeded and the connection has not been reset since.
+    [[nodiscard]] bool IsConnected() const;
     [[nodiscard]] const TFuture& GetFuture() const;
     [[nodiscard]] TString DebugPrint() const;
 };
@@ -74,6 +81,9 @@ public:
         ui32 dbgConnectionsConfigGeneration);
 
     void MarkSlotDead(THostIndex host, ui32 dbgConnectionsConfigGeneration);
+
+    // Abandons the pending connects of all slots.
+    void AbandonPendingConnects(const NProto::TError& error);
 
     [[nodiscard]] ui32 GetGeneration() const;
     [[nodiscard]] size_t GetSlotCount() const;

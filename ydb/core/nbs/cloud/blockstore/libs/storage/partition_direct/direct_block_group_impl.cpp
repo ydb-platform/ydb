@@ -1939,8 +1939,9 @@ void TDirectBlockGroup::OnConnectResponse(
         Counters.OnConnectErr(ToDBGConnectionType(connectionType));
         // Terminal: our tablet generation is stale. Suicide, no reconnect.
         HandleBlockedGeneration(hostIndex, "Connect");
-        // Unblock waiters on ConnectFuture with the error.
-        connection.ConnectPromise.SetValue(error);
+        // Unblock waiters on ConnectFuture with the error, unless the call
+        // above has done it.
+        connection.AbandonPendingConnect(error);
         return;
     } else {
         Counters.OnConnectErr(ToDBGConnectionType(connectionType));
@@ -2002,7 +2003,12 @@ void TDirectBlockGroup::ReEstablishConnection(
         reconnectDelay,
         [hostIndex, weakSelf = weak_from_this(), connectionType]()
         {
-            if (auto self = weakSelf.lock()) {
+            auto self = weakSelf.lock();
+            // the host may have been removed, or the generation found blocked,
+            // while the reconnect was waiting
+            if (self && !self->Connections.IsSlotDead(hostIndex) &&
+                !self->BlockedGenerationDetected)
+            {
                 self->DoEstablishConnection(hostIndex, connectionType);
             }
         });
@@ -2063,7 +2069,7 @@ bool TDirectBlockGroup::HasPBufferQuorum() const
 
     size_t sessionsEstablishedCount = 0;
     for (const auto& c: Connections.GetPBuffers()) {
-        if (c.ConnectPromise.HasValue()) {
+        if (c.IsConnected()) {
             ++sessionsEstablishedCount;
         }
     }
@@ -2401,6 +2407,11 @@ void TDirectBlockGroup::HandleBlockedGeneration(
 
     // No retry/reconnect: signal the actor to suicide.
     Service->StopTablet(reason);
+
+    // Nothing reconnects anymore, so the waiters of pending connects, whose
+    // results may never come, are released.
+    Connections.AbandonPendingConnects(
+        MakeError(E_REJECTED, TString(TabletGenerationBlockedErrorMessage)));
 }
 
 TDBGDumpResponse TDirectBlockGroup::DoDebugPrintDirtyMap() const
@@ -2654,8 +2665,8 @@ TConnectionSnapshot TDirectBlockGroup::MakeConnectionSnapshot(
         .DDiskId = ddisk.HostConnection.DDiskId,
         .PBufferId = pbuffer.HostConnection.DDiskId,
         .DDiskSession = ToString(ddisk.SessionState),
-        .DDiskConnected = ddisk.ConnectPromise.HasValue(),
-        .PBufferConnected = pbuffer.ConnectPromise.HasValue(),
+        .DDiskConnected = ddisk.IsConnected(),
+        .PBufferConnected = pbuffer.IsConnected(),
     };
 }
 

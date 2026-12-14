@@ -683,7 +683,6 @@ class TDataShard::TTxSplitReplicationSourceOffsets : public NTabletFlatExecutor:
 private:
     TEvPrivate::TEvReplicationSourceOffsets::TPtr Ev;
     bool ProcessesSplitKeys = false;
-    bool RequestNextPage = false;
 
 public:
     TTxSplitReplicationSourceOffsets(TDataShard* ds, TEvPrivate::TEvReplicationSourceOffsets::TPtr& ev)
@@ -717,34 +716,10 @@ public:
         NIceDb::TNiceDb db(txc.DB);
         TReplicationSourceOffsetsDb rdb(txc);
 
-        using TProgress = Schema::SplitIndexProgress;
-        if (msg->IndexChanges) {
-            const auto& page = *msg->IndexChanges;
-            const auto schema = Self->FindUserTable(msg->PathId);
-            for (const auto& change : page.GetChanges()) {
-                const auto txId = change.GetWriteTxId();
-                auto record = TChangeRecordBuilder(TChangeRecord::EKind::AsyncIndex)
-                    .WithLockId(txId)
-                    .WithLockOffset(Self->GetNextChangeRecordLockOffset(txId))
-                    .WithTableId(msg->PathId)
-                    .WithPathId(TPathId::FromProto(change.GetIndexId()))
-                    .WithSchemaVersion(change.GetSchemaVersion())
-                    .WithSchema(schema)
-                    .WithBody(change.GetBody())
-                    .Build();
-                Self->PersistChangeRecord(db, *record);
-            }
-            db.Table<TProgress>().Key(msg->SrcTabletId).Update(
-                NIceDb::TUpdate<TProgress::NextLockId>(page.GetNext().GetLockId()),
-                NIceDb::TUpdate<TProgress::NextLockOffset>(page.GetNext().GetLockOffset()));
-            RequestNextPage = true;
-            return true;
-        }
-
         itSrcTablets->second.Pending.erase(msg->PathId);
         itSrcTablets->second.Received.insert(msg->PathId);
-        if (itSrcTablets->second.Snapshot && itSrcTablets->second.Snapshot->Get()->Record.GetTransferIndexChanges()) {
-            db.Table<TProgress>().Key(msg->SrcTabletId).Delete();
+        if (itSrcTablets->second.Snapshot && itSrcTablets->second.Snapshot->Get()->Record.GetTransferAsyncIndexChanges()) {
+            Self->CompleteAsyncIndexSplitMergeTransfer(db, msg->SrcTabletId);
         }
         db.Table<Schema::DstReplicationSourceOffsetsReceived>()
             .Key(msg->SrcTabletId, msg->PathId.OwnerId, msg->PathId.LocalPathId)
@@ -949,17 +924,12 @@ public:
     }
 
     void Complete(const TActorContext&) override {
-        if (RequestNextPage) {
-            const auto* msg = Ev->Get();
-            Self->RequestSplitReplicationData(msg->SrcTabletId, msg->PathId, &msg->IndexChanges->GetNext());
-        }
+        // nothing
     }
 };
 
-void TDataShard::RequestSplitReplicationData(ui64 srcTabletId, const TPathId& pathId,
-        const NKikimrTxDataShard::TSplitIndexCursor* cursor) {
-    Actors.insert(RegisterWithSameMailbox(CreateReplicationSourceOffsetsClient(
-        SelfId(), srcTabletId, pathId, TabletID(), cursor)));
+void TDataShard::RequestReplicationSourceOffsets(ui64 srcTabletId, const TPathId& pathId) {
+    Actors.insert(RegisterWithSameMailbox(CreateReplicationSourceOffsetsClient(SelfId(), srcTabletId, pathId)));
 }
 
 void TDataShard::Handle(TEvDataShard::TEvInitSplitMergeDestination::TPtr& ev, const TActorContext& ctx) {
@@ -972,7 +942,7 @@ void TDataShard::Handle(TEvDataShard::TEvSplitTransferSnapshot::TPtr& ev, const 
     const ui64 srcTabletGen = msg->Record.GetSrcTabletGeneration();
 
     // We delay snapshot processing until all pending source offsets are received and processed
-    if ((msg->Record.GetReplicationSourceOffsetsBytes() > 0 || msg->Record.GetTransferIndexChanges()) &&
+    if ((msg->Record.GetReplicationSourceOffsetsBytes() > 0 || msg->Record.GetTransferAsyncIndexChanges()) &&
         ReceiveSnapshotsFrom.contains(srcTabletId) &&
         srcTabletGen != 0)
     {
@@ -982,8 +952,11 @@ void TDataShard::Handle(TEvDataShard::TEvSplitTransferSnapshot::TPtr& ev, const 
             for (const auto& kv : GetUserTables()) {
                 TPathId pathId(GetPathOwnerId(), kv.first);
                 if (!entry.Received.contains(pathId)) {
-                    RequestSplitReplicationData(srcTabletId, pathId,
-                        msg->Record.GetTransferIndexChanges() ? &entry.IndexCursor : nullptr);
+                    if (msg->Record.GetTransferAsyncIndexChanges()) {
+                        StartAsyncIndexSplitMergeTransfer(srcTabletId, pathId);
+                    } else {
+                        RequestReplicationSourceOffsets(srcTabletId, pathId);
+                    }
                     entry.Pending.insert(pathId);
                 }
             }

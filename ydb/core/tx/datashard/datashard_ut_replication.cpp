@@ -6,12 +6,14 @@
 #include "datashard_user_table.h"
 
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tablet_flat/flat_table_observer.h>
 #include <ydb/core/tx/sequenceproxy/public/events.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 
+#include <util/string/join.h>
 #include <util/string/strip.h>
 
 #include <functional>
@@ -1527,10 +1529,10 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             "key = 2, a = M, b = M, payload = marker\n");
     }
 
-    Y_UNIT_TEST_TWIN(AsyncIndexFromGloballyConsistentBase, DeferIndex) {
+    Y_UNIT_TEST_TWIN(AsyncIndexFromGloballyConsistentBase, DeferAsyncIndex) {
         TPortManager pm;
         TServerSettings settings(pm.GetPort(2134));
-        settings.FeatureFlags.SetEnableGlobalReplicationAsyncIndexCommit(DeferIndex);
+        settings.FeatureFlags.SetEnableGlobalReplicationAsyncIndexCommit(DeferAsyncIndex);
         settings.SetDomainName("Root")
             .SetUseRealThreads(false);
 
@@ -1551,7 +1553,7 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         ApplyChanges(server, shard, tableId, "source", {
             TChange{.Offset = 0, .WriteTxId = 123, .Key = 1, .Value = 11},
         });
-        if (!DeferIndex) {
+        if (!DeferAsyncIndex) {
             WaitForContent(server, indexPath, "value = 11, key = 1");
         }
         server->GetRuntime()->GetAppData(0).FeatureFlags.SetEnableGlobalReplicationAsyncIndexCommit(false);
@@ -1560,7 +1562,7 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         ApplyChanges(server, shard, tableId, "source", {
             TChange{.Offset = 1, .WriteTxId = 234, .Key = 1, .Value = 22},
         });
-        if (DeferIndex) {
+        if (DeferAsyncIndex) {
             SimulateSleep(server, TDuration::Seconds(1));
             UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, indexPath), "");
         } else {
@@ -1569,7 +1571,7 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "");
 
         CommitWrites(server, {"/Root/table-1"}, 123);
-        if (DeferIndex) {
+        if (DeferAsyncIndex) {
             WaitForContent(server, indexPath, "value = 11, key = 1");
         }
         CommitWrites(server, {"/Root/table-1"}, 234);
@@ -1618,18 +1620,15 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
 
         // when
         WaitTxNotification(server, sender, AsyncAlterDropReplicationConfig(server, "/Root", "table-1"));
+        RebootTablet(runtime, shard, sender);
+        ExecSQL(server, sender, "UPSERT INTO `/Root/table-1` (key, value) VALUES (2, 33);");
 
         // then
-        if (!CommitLastWrite) {
-            CommitWrites(server, {"/Root/table-1"}, 234);
-        }
-        RebootTablet(runtime, shard, sender);
-
         const ui32 expectedValue = CommitLastWrite && !UpdatePayload ? 22 : 11;
         UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), TStringBuilder()
             << "key = 1, value = " << expectedValue << ", payload = "
-            << (CommitLastWrite && UpdatePayload ? "22" : "(empty maybe)") << "\n");
-        ExecSQL(server, sender, "UPSERT INTO `/Root/table-1` (key, value) VALUES (2, 33);");
+            << (CommitLastWrite && UpdatePayload ? "22" : "(empty maybe)") << "\n"
+            << "key = 2, value = 33, payload = (empty maybe)\n");
         WaitForContent(server, indexPath, TStringBuilder()
             << "value = " << expectedValue << ", key = 1\nvalue = 33, key = 2");
     }
@@ -1659,23 +1658,44 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         });
         SetSplitMergePartCountLimit(server->GetRuntime(), -1);
         const auto splitSender = runtime.AllocateEdgeActor();
+        const auto readPrimaryKey = [](const TString& body) {
+            NKikimrChangeExchange::TDataChange change;
+            UNIT_ASSERT(change.ParseFromString(body));
+            const TSerializedCellVec cells(change.GetKey().GetData());
+            const auto& tags = change.GetKey().GetTags();
+            const auto it = std::find(tags.begin(), tags.end(), 1u);
+            UNIT_ASSERT(it != tags.end());
+            return cells.GetCells()[it - tags.begin()].AsValue<ui32>();
+        };
+        THashMap<TActorId, ui64> clientToDstTabletId;
+        THashMap<ui64, TSet<ui32>> dstTabletIdToKeys;
         ui64 restarted = 0;
         bool resumed = false;
-        auto pages = runtime.AddObserver<TEvDataShard::TEvGetSplitIndexChanges>([&](auto& ev) {
+        auto requests = runtime.AddObserver<TEvDataShard::TEvGetAsyncIndexChanges>([&](auto& ev) {
             auto& request = ev->Get()->Record;
+            clientToDstTabletId[ev->Sender] = request.GetDstTabletId();
             request.SetMaxBytes(1);
-            if (Reboot && !restarted && request.GetFrom().GetLockOffset() == 2) {
+            if (Reboot && !restarted && request.GetFrom().GetLockOffset() == 1) {
                 restarted = request.GetDstTabletId();
                 RebootTablet(runtime, restarted, sender);
             } else if (restarted && request.GetDstTabletId() == restarted) {
-                UNIT_ASSERT_VALUES_EQUAL(request.GetFrom().GetLockOffset(), 2u);
+                UNIT_ASSERT_VALUES_EQUAL(request.GetFrom().GetLockOffset(), 1u);
                 resumed = true;
+            }
+        });
+        auto responses = runtime.AddObserver<TEvDataShard::TEvAsyncIndexChanges>([&](auto& ev) {
+            const auto dstTabletId = clientToDstTabletId.find(ev->Recipient);
+            UNIT_ASSERT(dstTabletId != clientToDstTabletId.end());
+            for (const auto& change : ev->Get()->Record.GetChanges()) {
+                dstTabletIdToKeys[dstTabletId->second].insert(readPrimaryKey(change.GetBody()));
             }
         });
         WaitTxNotification(server, splitSender, AsyncSplitTable(server, splitSender, "/Root/table-1", shard, 5));
         const auto shards = GetTableShards(server, sender, "/Root/table-1");
         UNIT_ASSERT_VALUES_EQUAL(shards.size(), 2u);
         UNIT_ASSERT_VALUES_EQUAL(resumed, Reboot);
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", dstTabletIdToKeys[shards.at(0)]), "1");
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", dstTabletIdToKeys[shards.at(1)]), "5");
         ApplyChanges(server, shards.at(0), tableId, "source", {
             TChange{.Offset = 2, .WriteTxId = 123, .Key = 2, .Value = 22},
         });
@@ -1687,7 +1707,9 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
                 CompactTable(runtime, child, tableId, true);
             }
             WaitTxNotification(server, splitSender, AsyncMergeTable(server, splitSender, "/Root/table-1", shards));
-            UNIT_ASSERT_VALUES_EQUAL(GetTableShards(server, sender, "/Root/table-1").size(), 1u);
+            const auto merged = GetTableShards(server, sender, "/Root/table-1");
+            UNIT_ASSERT_VALUES_EQUAL(merged.size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", dstTabletIdToKeys[merged.at(0)]), "1,2,5,6");
         }
         if (Reboot) {
             for (ui64 child : GetTableShards(server, sender, "/Root/table-1")) {

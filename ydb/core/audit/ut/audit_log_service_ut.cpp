@@ -11,6 +11,8 @@
 #include <library/cpp/logger/stream.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/charset/utf8.h>
+
 #include <algorithm>
 #include <queue>
 #include <mutex>
@@ -188,6 +190,36 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         });
         UNIT_ASSERT_STRING_CONTAINS(result, R"(login_user="\"Doe\\u002C Jane@ldap\"")");
         UNIT_ASSERT_STRING_CONTAINS(result, R"(reason="Line one\nLine two",)");
+    }
+
+    Y_UNIT_TEST(LoggingTxtKeepsFailedLoginWhenEscapingExpandsFields) {
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT);
+        const TString name = "Doe, " + TString(256 * 1024, ',');
+        const auto result = test.SendAuditLog({
+            {"component", "grpc-login"}, {"operation", "LOGIN"}, {"status", "ERROR"},
+            {"subject", "{none}"}, {"login_user", name}, {"reason", "Cannot find user '" + name + "'"},
+        });
+        UNIT_ASSERT_LT(result.size(), 1024 * 1024);
+        UNIT_ASSERT_STRING_CONTAINS(result, "operation=LOGIN, status=ERROR,");
+        UNIT_ASSERT_STRING_CONTAINS(result, R"(login_user="Doe\u002C )");
+        UNIT_ASSERT_STRING_CONTAINS(result, R"(reason="Cannot find user 'Doe\u002C )");
+        UNIT_ASSERT_STRING_CONTAINS(result, R"(", login_user_truncated=true)");
+        UNIT_ASSERT_STRING_CONTAINS(result, R"(", reason_truncated=true)");
+    }
+
+    Y_UNIT_TEST(LoggingTxtTruncatesOnlyAtUtf8Boundaries) {
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT);
+        TString subject = "a";
+        while (subject.size() < 256 * 1024) {
+            subject += "й";
+        }
+        const auto result = test.SendAuditLog({
+            {"component", "web-login"}, {"operation", "LOGOUT"}, {"subject", subject},
+        });
+        UNIT_ASSERT(IsUtf(result));
+        UNIT_ASSERT_STRING_CONTAINS(result, R"(subject="aй)");
+        UNIT_ASSERT_STRING_CONTAINS(result, "subject_truncated=true");
+        UNIT_ASSERT_STRING_CONTAINS(result, "operation=LOGOUT");
     }
 
     Y_UNIT_TEST(LoggingTxtKeepsCertificateSubject) {

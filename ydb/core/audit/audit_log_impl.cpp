@@ -138,6 +138,30 @@ static bool NeedsTxtQuotes(TStringBuf value) {
     return value.Contains(", ") || (value.StartsWith('"') && value.EndsWith('"')) || AnyOf(value, NEscJ::IsControl);
 }
 
+static void WriteLoginTxtValue(IOutputStream& out, TStringBuf key, TStringBuf value) {
+    // Leave room for all three fields, the other audit parts and metadata under
+    // Unified Agent's default 1 MiB message limit. Escaping can expand a byte sixfold.
+    constexpr size_t MaxFieldBytes = 128 * 1024;
+    if (value.size() <= MaxFieldBytes && !NeedsTxtQuotes(value)) {
+        out << value;
+        return;
+    }
+
+    // Reserve both quotes before escaping to bound the temporary buffer.
+    // Escape commas so that ", " only separates fields. Shorten the input at UTF-8 boundaries.
+    constexpr size_t MaxPrefixBytes = MaxFieldBytes - 2;
+    auto prefix = value.size() > MaxPrefixBytes ? Utf8TruncateRobust(value, MaxPrefixBytes) : value;
+    auto quoted = NEscJ::EscapeJ<true, true>(prefix, {}, ",");
+    while (quoted.size() > MaxFieldBytes) {
+        prefix = Utf8TruncateRobust(prefix, prefix.size() / 2);
+        quoted = NEscJ::EscapeJ<true, true>(prefix, {}, ",");
+    }
+    out << quoted;
+    if (prefix.size() != value.size()) {
+        out << ", " << key << "_truncated=true";
+    }
+}
+
 TString GetTxtLog(TInstant time, const TAuditLogParts& parts) {
     const bool isLoginOrLogout = IsLoginOrLogout(parts);
     TStringStream ss;
@@ -146,10 +170,8 @@ TString GetTxtLog(TInstant time, const TAuditLogParts& parts) {
         if (it != parts.begin())
             ss << ", ";
         ss << it->first << "=";
-        if (isLoginOrLogout && (it->first == "subject" || it->first == "login_user" || it->first == "reason")
-            && NeedsTxtQuotes(it->second)) {
-            // Encode commas inside the string so splitting on ", " still finds only field boundaries.
-            NEscJ::EscapeJ<true, true>(it->second, ss, {}, ",");
+        if (isLoginOrLogout && (it->first == "subject" || it->first == "login_user" || it->first == "reason")) {
+            WriteLoginTxtValue(ss, it->first, it->second);
         } else {
             ss << it->second;
         }

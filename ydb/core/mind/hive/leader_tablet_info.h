@@ -340,6 +340,7 @@ public:
     TString GetChannelStoragePoolName(const TChannelProfiles::TProfile::TChannel& channel) const;
     TString GetChannelStoragePoolName(ui32 channelId) const;
     TStoragePoolInfo& GetStoragePool(ui32 channelId) const;
+    void NotifyTabletCreated(TTransactionContext& txc, TSideEffects& sideEffects);
     void RestoreDeletedHistory(TTransactionContext& txc);
 
     void SetType(TTabletTypes::EType type);

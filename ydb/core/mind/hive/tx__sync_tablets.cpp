@@ -205,6 +205,9 @@ public:
                         }
                     }
                     foundTablet(tablet, "running");
+                    if (tablet->IsLeader() && tablet->IsRunning()) {
+                        tablet->AsLeader().NotifyTabletCreated(txc, SideEffects);
+                    }
                     continue;
                 }
                 if (ti.GetBootMode() == NKikimrLocal::EBootMode::BOOT_MODE_FOLLOWER) {

@@ -10503,6 +10503,51 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         return record.GetTablets(0);
     }
 
+    Y_UNIT_TEST(TestOnlineSyncSendsTabletCreationResult) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+
+        // Local finishes the boot, but Hive loses the StatusOk before processing it.
+        TBlockEvents<TEvLocal::TEvTabletStatus> status(runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetStatus() == TEvLocal::TEvTabletStatus::StatusOk;
+        });
+        const TActorId creator = runtime.AllocateEdgeActor();
+        runtime.SendToPipe(hiveTablet, creator, new TEvHive::TEvCreateTablet(
+            MakeTabletID(false, 1), 0, TTabletTypes::Dummy, BINDED_CHANNELS), 0, GetPipeConfigWithRetries());
+        auto reply = runtime.GrabEdgeEventRethrow<TEvHive::TEvCreateTabletReply>(creator);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NKikimrProto::OK);
+        const ui64 tabletId = reply->Get()->Record.GetTabletID();
+        ui32 generation = 0;
+        runtime.WaitFor("Local has reported the leader ready", [&] {
+            for (const auto& ev : status) {
+                if (ev->Get()->Record.GetTabletID() == tabletId) {
+                    generation = ev->Get()->Record.GetGeneration();
+                    return true;
+                }
+            }
+            return false;
+        });
+
+        const TActorId sender = runtime.AllocateEdgeActor();
+        RebootTablet(runtime, hiveTablet, sender);
+        auto result = runtime.GrabEdgeEventRethrow<TEvHive::TEvTabletCreationResult>(creator, TDuration::Seconds(10));
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetTabletID(), tabletId);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(GetHiveTabletInfo(runtime, hiveTablet, tabletId, sender).GetGeneration(), generation);
+
+        // A second reload and online sync must not notify the same creator again.
+        RebootTablet(runtime, hiveTablet, sender);
+        runtime.WaitFor("leader is running after the second sync", [&] {
+            return GetHiveTabletInfo(runtime, hiveTablet, tabletId, sender).GetVolatileState()
+                == NKikimrHive::TABLET_VOLATILE_STATE_RUNNING;
+        });
+        UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvHive::TEvTabletCreationResult>(creator, TDuration::Seconds(1)));
+    }
+
     void SendTabletCpuMetrics(TTestActorRuntime& runtime, ui64 hiveTablet, ui64 tabletId,
                              ui32 cpu, const TActorId& sender, ui32 nodeIndex) {
         auto metrics = MakeHolder<TEvHive::TEvTabletMetrics>();

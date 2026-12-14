@@ -1335,12 +1335,27 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
     Y_UNIT_TEST(ColumnExpressionValidationUsesServerCompileTimeout) {
         TCompileAdmissionTest test(1, 1, {}, 1000);
+        // The simulated executor starts with a zero quantum. Use its configured mailbox budget.
+        const auto quantum = test.Runtime.RunCall([] {
+            TActivationContext::SetOverwrittenTimePerMailboxTs(0);
+            return TActivationContext::GetOverwrittenTimePerMailboxTs();
+        });
+        UNIT_ASSERT_GT(quantum, 0u);
         auto bootstraps = test.BlockWorkerBootstraps();
         Y_DEFER { bootstraps.Stop().Unblock(); };
-        test.SendValidation(1, {}, {}, 2);
+        test.SendValidation(1, {}, {}, 8192);
         test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
-        test.Runtime.SimulateSleep(TDuration::Seconds(2));
+        const auto worker = bootstraps.front()->GetRecipientRewrite();
+        NActors::TBlockEvents<TEvents::TEvWakeup> batches(test.Runtime, [worker](const auto& ev) {
+            return ev->Sender == worker && ev->GetRecipientRewrite() == worker;
+        });
+        Y_DEFER { batches.Stop().Unblock(); };
         bootstraps.Stop().Unblock();
+        test.Runtime.WaitFor("first validation yield", [&] { return !batches.empty(); }, TDuration::Seconds(30));
+        batches.Unblock(1);
+        test.Runtime.WaitFor("next validation yield", [&] { return !batches.empty(); }, TDuration::Seconds(30));
+        test.Runtime.SimulateSleep(TDuration::Seconds(2));
+        batches.Stop().Unblock();
         const auto timedOut = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(timedOut->Cookie, 1u);
         UNIT_ASSERT_VALUES_EQUAL(timedOut->Get()->Record.GetStatus(), Ydb::StatusIds::TIMEOUT);

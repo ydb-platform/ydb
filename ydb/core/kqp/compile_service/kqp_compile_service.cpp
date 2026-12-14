@@ -163,9 +163,6 @@ public:
         }
 
         if constexpr (std::is_same_v<std::decay_t<T>, TColumnExpressionValidationRequest>) {
-            if (!HasValidationByteCapacity(request.FootprintBytes)) {
-                return false;
-            }
             QueuedValidationBytes += request.FootprintBytes;
         }
         Queue.emplace_back(std::move(request));

@@ -8,6 +8,7 @@ ydb/core/blobstorage/ut_blobstorage SpaceCheckForDiskReassign.Basic
 ydb/core/blobstorage/ut_blobstorage unittest.[*/*] chunk
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.BlobDeletedBeforeMove
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.CheckIntegrityAfterMove
+ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.CopyNodataAfterDelete
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.CopyNodataAfterOverwrite
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.CurrentKeyDeletedBeforeIndexUpdate
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.CurrentKeyOverwrittenBeforeIndexUpdate
@@ -67,6 +68,7 @@ ydb/core/tx/datashard/ut_stats DataShardStats.CpuUsageAttributedToKeyedOperation
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedIndexIgnoresDelayedCompleteWorkerSet+GlobalConsistency
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedIndexIgnoresDelayedCompleteWorkerSetAfterRestart+GlobalConsistency
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedIndexIgnoresDelayedCompleteWorkerSetAfterRestart-GlobalConsistency
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.RemovalErasesBarrierBeforeDstDrop
 ydb/core/tx/replication/service/ut_topic_reader RemoteTopicReader.RetentionGapAfterSessionStartWithoutLaterMessageFromNonZeroOffsetReportsDataLoss
 ydb/library/query_actor/ut QueryActorTest.StreamQuery
 ydb/library/query_actor/ut unittest.sole chunk

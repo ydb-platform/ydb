@@ -129,6 +129,56 @@ Y_UNIT_TEST_SUITE(GeneratedColumnCompiler) {
         UNIT_ASSERT_STRING_CONTAINS(issues, "does not support explicit AssumeStrict");
     }
 
+    Y_UNIT_TEST_F(StandaloneSourceChecksPreserveRawPositions, TFixture) {
+        const TVector<std::pair<bool, TString>> expressions = {
+            {false, " /* leading comment */ AssumeStrict(lhs)"},
+            {false, "/* leading */ YQL::`AssumeStrict`(lhs)"},
+            {true, " -- leading comment\n /* next line */ YQL::\"AssumeStrict\"(lhs)"},
+        };
+        for (const auto& [ansi, expression] : expressions) {
+            auto offset = expression.find("AssumeStrict");
+            if (expression[offset - 1] == '`' || expression[offset - 1] == '"') {
+                --offset;
+            }
+            ui32 row = 1;
+            ui32 column = 1;
+            for (size_t i = 0; i < offset; ++i) {
+                if (expression[i] == '\n') {
+                    ++row;
+                    column = 1;
+                } else {
+                    ++column;
+                }
+            }
+            // Exercise the standalone token reuse and the ordinary raw-lexer path.
+            for (bool standalone : {false, true}) {
+                TExprContext ctx;
+                auto sql = Sql;
+                sql.Settings.AnsiLexer = ansi;
+                sql.CheckStandaloneGeneratedExpression = standalone;
+                UNIT_ASSERT(!ValidateGeneratedColumn({"g", expression}, sql, Validation, ctx));
+                const auto issues = ctx.IssueManager.GetIssues();
+                TVector<const TIssue*> pending;
+                for (const auto& issue : issues) {
+                    pending.push_back(&issue);
+                }
+                bool found = false;
+                for (size_t i = 0; i < pending.size(); ++i) {
+                    const auto& issue = *pending[i];
+                    if (issue.GetMessage().Contains("does not support explicit AssumeStrict")) {
+                        UNIT_ASSERT_VALUES_EQUAL(issue.Position.Row, row);
+                        UNIT_ASSERT_VALUES_EQUAL(issue.Position.Column, column);
+                        found = true;
+                    }
+                    for (const auto& child : issue.GetSubIssues()) {
+                        pending.push_back(child.Get());
+                    }
+                }
+                UNIT_ASSERT_C(found, issues.ToString());
+            }
+        }
+    }
+
     Y_UNIT_TEST_F(StandaloneInputMustBeOneExpression, TFixture) {
         UNIT_ASSERT(!ValidateGeneratedColumn({"g", "lhs)"}, Sql, Validation, Ctx));
         const auto issues = Ctx.IssueManager.GetIssues().ToString();

@@ -279,20 +279,53 @@ bool CheckExpressionParentheses(const NSQLTranslation::TParsedTokenList& tokens,
     return true;
 }
 
+bool RemoveGeneratedSelectPrefix(NSQLTranslation::TParsedTokenList& tokens) {
+    // The standalone pass lexed exactly "SELECT " + raw text. Trivia can span
+    // the boundary (including leading newlines), so discard it before rebasing.
+    if (tokens.size() < 2 || tokens[0].Name != "SELECT" || tokens[0].Content != "SELECT"
+        || tokens[0].Line != 1 || tokens[0].LinePos != 0
+        || tokens[1].Name != "WS" || !tokens[1].Content.StartsWith(' ')
+        || tokens[1].Line != 1 || tokens[1].LinePos != 6)
+    {
+        return false;
+    }
+    NSQLTranslation::TParsedTokenList sourceTokens;
+    sourceTokens.reserve(tokens.size());
+    for (size_t i = 1; i < tokens.size(); ++i) {
+        auto& token = tokens[i];
+        if (token.Name == "WS" || token.Name == "COMMENT") {
+            continue;
+        }
+        if (token.Line == 1) {
+            if (token.LinePos < 7) {
+                return false;
+            }
+            token.LinePos -= 7;
+        }
+        sourceTokens.push_back(std::move(token));
+    }
+    tokens = std::move(sourceTokens);
+    return true;
+}
+
 bool CheckGeneratedSqlCalls(const TString& sqlText, const NSQLTranslation::TTranslationSettings& settings,
-    NSQLTranslation::ITranslator& translator, TIssues& issues)
+    NSQLTranslation::ITranslator& translator, TIssues& issues,
+    const NSQLTranslation::TParsedTokenList* standaloneTokens = nullptr)
 {
     using namespace NSQLTranslationV1;
 
-    NSQLTranslation::TParsedTokenList tokens;
-    const auto lexer = translator.MakeLexer(settings);
-    if (!lexer->Tokenize(sqlText, settings.File, [&](NSQLTranslation::TParsedToken&& token) {
-        if (token.Name != "WS" && token.Name != "COMMENT") {
-            tokens.push_back(std::move(token));
+    NSQLTranslation::TParsedTokenList lexedTokens;
+    if (!standaloneTokens) {
+        const auto lexer = translator.MakeLexer(settings);
+        if (!lexer->Tokenize(sqlText, settings.File, [&](NSQLTranslation::TParsedToken&& token) {
+            if (token.Name != "WS" && token.Name != "COMMENT") {
+                lexedTokens.push_back(std::move(token));
+            }
+        }, issues, settings.MaxErrors)) {
+            return false;
         }
-    }, issues, settings.MaxErrors)) {
-        return false;
     }
+    const auto& tokens = standaloneTokens ? *standaloneTokens : lexedTokens;
 
     if (!CheckExpressionParentheses(tokens, settings.File, issues)) {
         return false;
@@ -564,6 +597,9 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
         nullptr);
 
     const auto maxTokens = sql.EnforceMemoryBudget ? TMaybe<ui64>(ctx.NodesAllocationLimit) : Nothing();
+    NSQLTranslation::TParsedTokenList standaloneTokens;
+    bool reuseStandaloneTokens = false;
+    bool standaloneAnsiLexer = false;
     if (generatedBody && sql.CheckStandaloneGeneratedExpression) {
         // Check the raw body before wrapping it. In the generated SELECT envelope a
         // standalone comma would otherwise turn multiple expressions into a tuple.
@@ -572,14 +608,15 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
         google::protobuf::Arena arena;
         settings.Arena = &arena;
 
-        NSQLTranslation::TParsedTokenList tokens;
         TIssues issues;
         const auto* parsed = ParseSingleColumnExpression(query, "Generated column expression", *translators.V1,
-            settings, tokens, issues, maxTokens);
+            settings, standaloneTokens, issues, maxTokens);
         ctx.IssueManager.RaiseIssues(issues);
         if (!parsed) {
             return nullptr;
         }
+        standaloneAnsiLexer = settings.AnsiLexer;
+        reuseStandaloneTokens = RemoveGeneratedSelectPrefix(standaloneTokens);
     }
 
     if (sql.IsDeadlineExpired()) {
@@ -595,7 +632,13 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
     }
     if (generatedBody) {
         TIssues issues;
-        const bool valid = CheckGeneratedSqlCalls(*generatedBody, effectiveSettings, *translators.V1, issues);
+        // TTranslator::MakeLexer selects its supplied lexer only by AnsiLexer.
+        // Reuse only the SQLv1 raw body checked above under the same lexer mode.
+        const bool sameLexer = reuseStandaloneTokens && effectiveSettings.SyntaxVersion == 1
+            && !effectiveSettings.Syntax && !effectiveSettings.PgParser
+            && effectiveSettings.AnsiLexer == standaloneAnsiLexer;
+        const bool valid = CheckGeneratedSqlCalls(*generatedBody, effectiveSettings, *translators.V1, issues,
+            sameLexer ? &standaloneTokens : nullptr);
         ctx.IssueManager.RaiseIssues(issues);
         if (!valid) {
             return nullptr;

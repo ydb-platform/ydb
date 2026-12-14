@@ -21,6 +21,7 @@ message TColumnExpressionValidationInput {
 
 message TEvValidateColumnExpressionsRequest {
     optional TColumnExpressionValidationInput Input = 1;
+    // Required. Absolute deadline in microseconds since the Unix epoch.
     optional uint64 DeadlineMicros = 2;
     // Recheck the logical database's compute route before replying.
     optional string LogicalDatabase = 3;

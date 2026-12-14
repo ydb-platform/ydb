@@ -434,6 +434,9 @@ private:
         if (!record.HasInput()) {
             return ReplyValidationError(*ev, Ydb::StatusIds::UNAVAILABLE, "Unsupported KQP column expression validation request");
         }
+        if (!record.HasDeadlineMicros()) {
+            return ReplyValidationError(*ev, Ydb::StatusIds::BAD_REQUEST, "Column expression validation request is missing DeadlineMicros");
+        }
 
         ExpireQueuedValidations(ctx);
         if (TInstant::MicroSeconds(record.GetDeadlineMicros()) <= ctx.Now()) {

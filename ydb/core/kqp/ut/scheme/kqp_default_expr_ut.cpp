@@ -1453,6 +1453,19 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         }
     }
 
+    Y_UNIT_TEST(ColumnExpressionValidationRejectsMissingDeadline) {
+        TCompileAdmissionTest test;
+        auto request = TCompileAdmissionTest::MakeValidationRequest();
+        request->Record.ClearDeadlineMicros();
+
+        const auto response = ValidateColumnExpressions(test.Runtime, test.CompileService, test.Edge, std::move(request), 17);
+        const auto& record = response->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 17u);
+        UNIT_ASSERT_VALUES_EQUAL_C(record.GetStatus(), Ydb::StatusIds::BAD_REQUEST, record.DebugString());
+        UNIT_ASSERT(!record.HasResult());
+        UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(record.GetIssues()), "DeadlineMicros");
+    }
+
     Y_UNIT_TEST(ExpiredValidationReturnsTimeoutBeforeAdmissionChecks) {
         TCompileAdmissionTest test;
         auto bootstraps = test.BlockWorkerBootstraps();

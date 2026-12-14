@@ -511,7 +511,7 @@ bool CoversExpressionText(const NSQLTranslationV1::TRule_expr& expression, const
 
 const google::protobuf::Message* ParseSingleColumnExpression(const TString& query, TStringBuf subject,
     NSQLTranslation::ITranslator& translator, NSQLTranslation::TTranslationSettings& settings,
-    NSQLTranslation::TParsedTokenList& tokens, TIssues& issues, TMaybe<ui64> maxTokens)
+    NSQLTranslation::TParsedTokenList& tokens, TIssues& issues, TMaybe<ui64> maxTokens, const TColumnExpressionSql& sql)
 {
     if (!NSQLTranslation::ParseTranslationSettings(query, settings, issues)) {
         return nullptr;
@@ -522,6 +522,9 @@ const google::protobuf::Message* ParseSingleColumnExpression(const TString& quer
         return nullptr;
     }
 
+    if (sql.IsDeadlineExpired()) {
+        return nullptr;
+    }
     bool tokenLimitExceeded = false;
     const auto lexer = translator.MakeLexer(settings);
     const auto onToken = [&](NSQLTranslation::TParsedToken&& token) {
@@ -538,12 +541,14 @@ const google::protobuf::Message* ParseSingleColumnExpression(const TString& quer
         issues.AddIssue(TIssue(TStringBuilder() << subject << " has too many SQL tokens, allowed: " << *maxTokens));
         return nullptr;
     }
-    if (!tokenized) {
+    if (!tokenized || sql.IsDeadlineExpired()) {
         return nullptr;
     }
 
     const auto* message = translator.TextToMessage(query, settings.File, issues, settings.MaxErrors, settings);
-    if (!message || AnyOf(issues, [](const auto& issue) { return issue.GetSeverity() == TSeverityIds::S_ERROR; })) {
+    if (!message || sql.IsDeadlineExpired()
+        || AnyOf(issues, [](const auto& issue) { return issue.GetSeverity() == TSeverityIds::S_ERROR; }))
+    {
         return nullptr;
     }
 
@@ -557,7 +562,8 @@ const google::protobuf::Message* ParseSingleColumnExpression(const TString& quer
 }
 
 TAstParseResult TranslateDefaultExpression(const TString& query, const TString& subject,
-    NSQLTranslation::ITranslator& translator, NSQLTranslation::TTranslationSettings settings, TMaybe<ui64> maxTokens)
+    NSQLTranslation::ITranslator& translator, NSQLTranslation::TTranslationSettings settings,
+    TMaybe<ui64> maxTokens, const TColumnExpressionSql& sql)
 {
     TAstParseResult result;
     google::protobuf::Arena arena;
@@ -566,8 +572,8 @@ TAstParseResult TranslateDefaultExpression(const TString& query, const TString& 
     }
 
     NSQLTranslation::TParsedTokenList tokens;
-    const auto* message = ParseSingleColumnExpression(query, subject, translator, settings, tokens, result.Issues, maxTokens);
-    if (!message) {
+    const auto* message = ParseSingleColumnExpression(query, subject, translator, settings, tokens, result.Issues, maxTokens, sql);
+    if (!message || sql.IsDeadlineExpired()) {
         return result;
     }
 
@@ -611,7 +617,7 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
 
         TIssues issues;
         const auto* parsed = ParseSingleColumnExpression(query, "Generated column expression", *translators.V1,
-            settings, standaloneTokens, issues, maxTokens);
+            settings, standaloneTokens, issues, maxTokens, sql);
         ctx.IssueManager.RaiseIssues(issues);
         if (!parsed) {
             return nullptr;
@@ -625,7 +631,7 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
     }
     NSQLTranslation::TTranslationSettings effectiveSettings = translationSettings;
     auto queryAst = defaultExpression
-        ? TranslateDefaultExpression(sqlText, defaultExpression->Subject, *translators.V1, translationSettings, maxTokens)
+        ? TranslateDefaultExpression(sqlText, defaultExpression->Subject, *translators.V1, translationSettings, maxTokens, sql)
         : NSQLTranslation::SqlToYql(translators, sqlText, translationSettings, nullptr, nullptr, generated ? &effectiveSettings : nullptr);
     ctx.IssueManager.RaiseIssues(queryAst.Issues);
     if (sql.IsDeadlineExpired()) {

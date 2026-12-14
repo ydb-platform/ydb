@@ -1,7 +1,9 @@
+#include <ydb/core/kqp/provider/generated_columns/column_expression_impl.h>
 #include <ydb/core/kqp/provider/generated_columns/default_column.h>
 #include <ydb/core/kqp/provider/generated_columns/generated_column.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/string/builder.h>
 #include <yql/essentials/core/yql_type_annotation.h>
 
 namespace NYql {
@@ -256,6 +258,39 @@ Y_UNIT_TEST_SUITE(GeneratedColumnCompiler) {
         Sql.Settings.AnsiLexer = true;
         const auto lambda = CompileDefaultExpr("/* α /* nested */ comment */ 'it''s a string;' -- comment", 1, "score", Ctx, Sql);
         UNIT_ASSERT_C(lambda, Ctx.IssueManager.GetIssues().ToString());
+    }
+
+    Y_UNIT_TEST_F(DeadlineStopsNextSqlPhase, TFixture) {
+        const TString malformed = "AssumeStrict(lhs) +";
+        const TString undefined = "$undefined";
+        const TString subject = "DEFAULT expression";
+        const struct {
+            const TString& Expression;
+            NColumnExpression::TExpressionCompileMode Mode;
+            ui32 ExpireOnCheck;
+            TStringBuf Issue;
+        } cases[] = {
+            // Before parsing the standalone expression.
+            {malformed, NColumnExpression::TGeneratedExpression{malformed}, 3, "mismatched input '<EOF>'"},
+            {malformed, NColumnExpression::TDefaultExpression{subject}, 4, "mismatched input '<EOF>'"},
+            // Before translating the parsed expression to an AST.
+            {undefined, NColumnExpression::TDefaultExpression{subject}, 6, "Unknown name: $undefined"},
+        };
+        Sql.CheckStandaloneGeneratedExpression = true;
+        for (const auto& test : cases) {
+            const TString query = TStringBuilder() << "SELECT " << test.Expression;
+            TExprContext baseline;
+            UNIT_ASSERT(!NColumnExpression::CompileSqlV1(query, baseline, Sql, test.Mode));
+            UNIT_ASSERT_STRING_CONTAINS(baseline.IssueManager.GetIssues().ToString(), test.Issue);
+
+            auto sql = Sql;
+            ui32 checks = 0;
+            sql.DeadlineExpired = [&] { return ++checks >= test.ExpireOnCheck; };
+            TExprContext expired;
+            UNIT_ASSERT(!NColumnExpression::CompileSqlV1(query, expired, sql, test.Mode));
+            const auto issues = expired.IssueManager.GetIssues();
+            UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+        }
     }
 
     Y_UNIT_TEST_F(DefaultDefinitionRejectsOutOfRowDependencies, TFixture) {

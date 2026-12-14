@@ -51,6 +51,17 @@ namespace {
 
 Y_UNIT_TEST_SUITE(NKMeans) {
 
+    Y_UNIT_TEST(ByteAlignedBitIndexCentroidHasZeroPadding) {
+        TString error;
+        auto clusters = CreateClusters(MakeCosineSettings(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_BIT, 8), 0, error);
+        UNIT_ASSERT_C(clusters, error);
+
+        const TString empty = clusters->GetEmptyRow();
+        UNIT_ASSERT_VALUES_EQUAL(empty.size(), HeaderLen + 2);
+        UNIT_ASSERT_VALUES_EQUAL(empty[empty.size() - HeaderLen - 1], '\0');
+        UNIT_ASSERT(clusters->SetClusters(TVector<TString>{empty}));
+    }
+
     Y_UNIT_TEST_TWIN(HalfVectorSettings, BFloat16) {
         using T = std::conditional_t<BFloat16, TBFloat16, TFloat16>;
         const auto vectorType = BFloat16

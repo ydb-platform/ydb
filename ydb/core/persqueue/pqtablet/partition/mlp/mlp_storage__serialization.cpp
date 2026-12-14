@@ -444,6 +444,12 @@ void TStorage::RebuildFastZoneCursors() {
 void TStorage::BuildAndLinkMessageGroups() {
     AFL_ENSURE(MessageGroups.Groups.empty())("size", MessageGroups.Groups.size()); // multiple calls?
     auto linkMessage = [this](ui64 offset, TMessage& message) {
+        // an existing group already has a head before this message
+        if (KeepMessageOrder && message.HasMessageGroupId
+            && EqualToOneOf(message.GetStatus(), EMessageStatus::Locked, EMessageStatus::DLQ)
+            && MessageGroups.Groups.contains(message.MessageGroupIdHash)) {
+            DropLegacyLockBehindHead(offset, message);
+        }
         UpdateMessageGroupForNewMessage(offset, message);
     };
     IterateAllMessagesInOrder(linkMessage);
@@ -608,16 +614,23 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
                 continue;
             }
 
-            auto statusChanged = message->Status != msg.Common.Fields.Status;
+            auto newStatus = static_cast<EMessageStatus>(msg.Common.Fields.Status);
+            auto deadlineDelta = msg.Common.Fields.DeadlineDelta;
+            if (EqualToOneOf(newStatus, EMessageStatus::Locked, EMessageStatus::DLQ) && IsBehindHeadOfOrderedGroup(offset, *message)) {
+                // the lock of an older version behind the head is dropped, see DropLegacyLockBehindHead()
+                newStatus = EMessageStatus::Unprocessed;
+                deadlineDelta = 0;
+            }
+
+            auto statusChanged = message->GetStatus() != newStatus;
             if (statusChanged) {
                 removeMessage(offset, *message);
             }
-            const auto newStatus = static_cast<EMessageStatus>(msg.Common.Fields.Status);
             if (newStatus != EMessageStatus::Committed || !unlinkIfBehindHead(offset, *message)) {
                 UpdateMessageGroupOnMessageStatusChange(offset, *message, newStatus);
             }
-            message->Status = msg.Common.Fields.Status;
-            message->DeadlineDelta = msg.Common.Fields.DeadlineDelta;
+            message->SetStatus(newStatus);
+            message->DeadlineDelta = deadlineDelta;
             message->ProcessingCount = msg.Common.Fields.ProcessingCount;
 
             if (statusChanged && message->GetStatus() == EMessageStatus::Locked) {

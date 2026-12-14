@@ -67,25 +67,31 @@ services:
   # MinIO object storage
   minio:
     hostname: minio
-    image: 'minio/minio@sha256:1a3debf2408bde1f33b49cd70af245eb2173c5897a2e6bf99d7934005cd14537'
+    # Bitnami 2025.7.23-debian-12-r5 includes both minio and mc.
+    image: &minio-image 'bitnamilegacy/minio@sha256:6dabb4a2088c9a79908de3bc05f4586c23ad2182c8908e7e3acbf61c1467fb20'
     container_name: minio
     ports:
       - '9000:9000'
       - '9001:9001'
     environment:
-      MINIO_ACCESS_KEY: minio
-      MINIO_SECRET_KEY: minio123
-    command: server /data --console-address ":9001"
+      HOME: /tmp
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: minio123
+    entrypoint: [minio]
+    command: server /bitnami/minio/data --console-address ":9001"
 
   # This job creates the "datalake" bucket on Minio
   mc-job:
-    image: 'minio/mc@sha256:57267ad9b94e2dd17e0f480ea4d0d3df42c53804dbdaff0ca1e2124a93695bf9'
+    image: *minio-image
     container_name: mc-job
-    entrypoint: |
-      /bin/bash -c "
-      sleep 5;
-      /usr/bin/mc config --quiet host add myminio http://minio:9000 minio minio123;
-      /usr/bin/mc mb --quiet myminio/datalake
-      "
+    environment:
+      HOME: /tmp
+      MC_HOST_myminio: http://minio:minio123@minio:9000
+    entrypoint:
+      - /bin/bash
+      - -ec
+      - |
+        sleep 5
+        mc mb --quiet myminio/datalake
     depends_on:
       - minio

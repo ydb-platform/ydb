@@ -4507,7 +4507,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         });
         Y_DEFER { bootstraps.Stop().Unblock(); };
         NActors::TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse> replies(runtime,
-            [getter, cookie](const auto& ev) { return ev->Recipient == getter && ev->Cookie == cookie; });
+            [getter](const auto& ev) { return ev->Recipient == getter; });
         requests.Stop().Unblock();
         runtime.WaitFor("column expression validation admitted", [&] { return !bootstraps.empty(); });
 
@@ -4515,24 +4515,24 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         env.TestWaitNotification(runtime, importId);
         runtime.WaitFor("import scheme getter stopped", [&] { return !runtime.FindActor(getter); });
 
-        const auto edge = runtime.AllocateEdgeActor();
-        const auto probeOwner = [&] {
+        const auto sendProbe = [&](ui64 probeCookie) {
             auto probe = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest>(NKikimrSchemeOp::TTableDescription{});
-            NActors::ActorIdToProto(getter, probe->Record.MutableOwner());
-            runtime.Send(new IEventHandle(compiler, edge, probe.Release()), 0, true);
-            const auto response = runtime.GrabEdgeEvent<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse>(edge,
-                TDuration::Seconds(30));
-            UNIT_ASSERT(response);
-            return response->Get()->Record.GetStatus();
+            runtime.Send(new IEventHandle(compiler, getter, probe.Release(), 0, probeCookie), 0, true);
         };
-        // Order abandonment before worker completion and confirm the owner still occupies a slot.
-        UNIT_ASSERT_VALUES_EQUAL(probeOwner(), Ydb::StatusIds::OVERLOADED);
+        const auto expectReply = [&](ui64 expectedCookie, Ydb::StatusIds::StatusCode status) {
+            runtime.WaitFor("column expression validation reply", [&] { return !replies.empty(); }, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(replies.front()->Cookie, expectedCookie);
+            UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), status);
+            replies.Unblock(1);
+        };
+        // Check the stopped getter's admission entry using its original sender ID.
+        sendProbe(cookie + 1);
+        expectReply(cookie + 1, Ydb::StatusIds::OVERLOADED);
         bootstraps.Stop().Unblock();
-        runtime.WaitFor("late column expression validation result", [&] { return !replies.empty(); });
-        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
-        replies.Stop().Unblock();
+        expectReply(cookie, Ydb::StatusIds::SUCCESS);
 
-        UNIT_ASSERT_VALUES_EQUAL(probeOwner(), Ydb::StatusIds::SUCCESS);
+        sendProbe(cookie + 2);
+        expectReply(cookie + 2, Ydb::StatusIds::SUCCESS);
         TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
         TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
     }

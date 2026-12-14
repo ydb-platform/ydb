@@ -737,6 +737,59 @@ namespace NKikimr::NGRpcService {
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
         }
 
+        Y_UNIT_TEST(ReadWriteIdempotencyKeyReturnsSavedResultDuringDatabaseRemoval) {
+            TEnv env;
+            const auto readOnly = env.SetDataReadOnly(true);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readOnly.id()).status(), Ydb::StatusIds::SUCCESS);
+
+            Ydb::Cms::AlterDatabaseRequest thaw;
+            thaw.set_data_read_only(false);
+            thaw.set_idempotency_key("thaw-before-removal");
+            thaw.set_generation(env.DatabaseStatus().generation());
+            thaw.mutable_operation_params()->set_operation_mode(Ydb::Operations::OperationParams::ASYNC);
+            const auto readWrite = env.Alter(thaw);
+            UNIT_ASSERT(!readWrite.id().empty());
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
+
+            TBlockEvents<TEvTxUserProxy::TEvProposeTransaction> drop(env.Runtime, [](const auto& ev) {
+                const auto& transaction = ev->Get()->Record.GetTransaction().GetModifyScheme();
+                const auto type = transaction.GetOperationType();
+                return (type == NKikimrSchemeOp::ESchemeOpForceDropSubDomain
+                        || type == NKikimrSchemeOp::ESchemeOpForceDropExtSubDomain)
+                    && transaction.GetWorkingDir() + "/" + transaction.GetDrop().GetName() == Database;
+            });
+            const auto removal = env.Remove();
+            UNIT_ASSERT(!removal.id().empty());
+            env.Runtime.WaitFor("subdomain removal request", [&] { return !drop.empty(); }, TDuration::Seconds(30));
+            const auto removing = env.DatabaseStatus();
+            UNIT_ASSERT_VALUES_EQUAL(removing.state(), Ydb::Cms::GetDatabaseStatusResult::REMOVING);
+            UNIT_ASSERT(removing.generation() > thaw.generation());
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
+
+            const auto repeated = env.Alter(thaw);
+            UNIT_ASSERT(repeated.ready());
+            UNIT_ASSERT_VALUES_EQUAL_C(repeated.status(), Ydb::StatusIds::SUCCESS, repeated.DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(repeated.id(), readWrite.id());
+
+            auto conflicting = thaw;
+            conflicting.set_data_read_only(true);
+            UNIT_ASSERT_VALUES_EQUAL(env.Alter(conflicting).status(), Ydb::StatusIds::BAD_REQUEST);
+
+            auto fresh = thaw;
+            fresh.set_idempotency_key("thaw-during-removal");
+            fresh.set_generation(removing.generation());
+            const auto rejected = env.Alter(fresh);
+            UNIT_ASSERT(rejected.ready());
+            UNIT_ASSERT_VALUES_EQUAL(rejected.status(), Ydb::StatusIds::UNAVAILABLE);
+            UNIT_ASSERT(rejected.id().empty());
+            UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), removing.generation());
+
+            drop.Stop().Unblock();
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(removal.id()).status(), Ydb::StatusIds::SUCCESS);
+            env.Tenants.Stop(Database);
+            UNIT_ASSERT_VALUES_EQUAL(env.Alter(thaw).status(), Ydb::StatusIds::NOT_FOUND);
+        }
+
         Y_UNIT_TEST(CancelledDataReadOnlyIdempotencyKeySurvivesConsoleRestart) {
             TEnv env;
             env.CreateTable();

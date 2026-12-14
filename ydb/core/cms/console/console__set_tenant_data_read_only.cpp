@@ -76,7 +76,7 @@ namespace NKikimr::NConsole {
             if (!tenant) {
                 return fail(Ydb::StatusIds::NOT_FOUND, "Database does not exist");
             }
-            if (!tenant->IsRunning() || !tenant->HasSubDomainKey()) {
+            if (!tenant->HasSubDomainKey()) {
                 return fail(Ydb::StatusIds::UNAVAILABLE, "Database is not running");
             }
             if (idempotencyKey) {
@@ -88,6 +88,10 @@ namespace NKikimr::NConsole {
                     Self->ReadOnlyOperations.FillOperation(operation.GetEpoch(), result);
                     return true;
                 }
+            }
+            // A saved operation can be returned even while the database is being removed or reconfigured.
+            if (!tenant->IsRunning()) {
+                return fail(Ydb::StatusIds::UNAVAILABLE, "Database is not running");
             }
             if (request.generation() && request.generation() != tenant->Generation) {
                 return fail(Ydb::StatusIds::BAD_REQUEST, "Tenant generation does not match requested generation");

@@ -1,7 +1,38 @@
 # -*- coding: utf-8 -*-
 import argparse
 import logging
+import os
+import signal
+import subprocess
+import sys
+import uuid
 from ydb.tests.stress.topic.workload import YdbTopicWorkload
+
+def run_attempt(workload):
+    # A scenario can exit the worker immediately on failure. Keep the owner of
+    # the attempt directory outside its process group so it can still clean up.
+    def terminate(signum, frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
+    workload.create_directory()
+    try:
+        command = [sys.executable, *sys.argv[1:], '--topic_prefix', workload.topic_directory,
+                   '--worker-cli', workload.cli_path]
+        process = subprocess.Popen(command, start_new_session=True)
+        try:
+            if process.wait() != 0:
+                raise subprocess.CalledProcessError(process.returncode, command)
+        finally:
+            # Some CLI subprocesses may have outlived a failed worker.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+    finally:
+        workload.remove_directory()
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(
@@ -18,6 +49,7 @@ if __name__ == '__main__':
     parser.add_argument('--chunk-index', default=None, type=lambda x: int(x), help='Test chunk index')
     parser.add_argument('--chunk-size', default=None, type=lambda x: int(x), help='Test chunk size')
 
+    parser.add_argument('--worker-cli', help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     if args.log_file:
@@ -35,10 +67,14 @@ if __name__ == '__main__':
         duration=args.duration,
         consumers=args.consumers,
         producers=args.producers,
-        tables_prefix=args.topic_prefix,
+        tables_prefix=args.topic_prefix if args.worker_cli else f'{args.topic_prefix}_{uuid.uuid4().hex}',
+        cli_path=args.worker_cli,
         limit_memory_usage=args.limit_memory_usage,
         chunk_index=args.chunk_index,
         chunk_size=args.chunk_size
     )
-    workload.start()
-    workload.join()
+    if args.worker_cli:
+        workload.start()
+        workload.join()
+    else:
+        run_attempt(workload)

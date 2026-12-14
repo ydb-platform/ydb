@@ -4,6 +4,7 @@ import threading
 import time
 import ydb
 import requests
+from ydb.resolver import DiscoveryResult
 
 from ydb.public.api.protos import ydb_discovery_pb2
 from ydb.public.api.grpc import ydb_discovery_v1_pb2_grpc
@@ -134,6 +135,18 @@ class WorkloadRunner:
         self.bridge_pile_name = bridge_pile_name
         ydb.interceptor.monkey_patch_event_handler()
 
+    def _registration_pile(self):
+        if self.bridge_pile_name is not None:
+            return self.bridge_pile_name
+        discovery = self.client.driver(
+            ydb_discovery_pb2.ListEndpointsRequest(database=self.client.database),
+            ydb_discovery_v1_pb2_grpc.DiscoveryServiceStub,
+            "ListEndpoints",
+            DiscoveryResult.from_response,
+        )
+        # Use a stable pile across attempts even if discovery shuffles endpoints.
+        return min((ep.bridge_pile_name for ep in discovery.endpoints if ep.bridge_pile_name), default=None)
+
     def __enter__(self):
         return self
 
@@ -144,7 +157,7 @@ class WorkloadRunner:
         stop = threading.Event()
         workloads = [
             WorkloadCacheMiss(self.client, self.mon_endpoint, stop),
-            WorkloadRegisterNode(self.client, stop, bridge_pile_name=self.bridge_pile_name),
+            WorkloadRegisterNode(self.client, stop, bridge_pile_name=self._registration_pile()),
         ]
 
         for w in workloads:

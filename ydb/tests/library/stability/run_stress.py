@@ -554,7 +554,7 @@ class StressRunExecutor:
             cmd = f"{env_prefix}stdbuf -o0 -e0 {deployed_binary_path} {command_args}"
             run_config['run_command'] = cmd
             wrapped, stdout_path, stderr_path = build_redirected_workload_command(
-                cmd, make_log_id(run_name)
+                cmd, make_log_id(run_name), include_failure_tail=run_config.get("iteration_num") == 0
             )
             run_timeout = (
                 run_config["duration"] + _WORKLOAD_TIMEOUT_GRACE_SECONDS
@@ -591,6 +591,8 @@ class StressRunExecutor:
             if success:
                 logging.info("%s completed in %.1fs", run_name, execution_time)
             else:
+                if run_config.get("iteration_num") == 0 and execution_result.stderr:
+                    allure.attach(execution_result.stderr, f"{run_name} failure output", allure.attachment_type.TEXT)
                 logging.warning(
                     "%s failed in %.1fs timeout=%s stdout=%s stderr=%s",
                     run_name, execution_time, is_timeout, stdout_path, stderr_path,

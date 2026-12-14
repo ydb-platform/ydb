@@ -8,7 +8,7 @@ exhausted the test machine RAM.
 The wrapper below redirects the workload to files on the host that runs it,
 under ``$HOME/tmp``. CI removes that directory between tests. The SSH session
 prints only a short trailer: exit code, paths, sizes, and whether stderr has
-text. The log bodies stay in those files. A clean success deletes them.
+text. A failed first attempt can also return bounded log tails. A clean success deletes the files.
 """
 from __future__ import annotations
 
@@ -38,6 +38,13 @@ out=__STDOUT__
 err=__STDERR__
 ( __COMMAND__ ) >"$out" 2>"$err"
 rc=$?
+if [ "$rc" -ne 0 ] && [ __INCLUDE_FAILURE_TAIL__ = yes ]; then
+    for log in "$out" "$err"; do
+        echo "Last 8192 bytes of $log:" >&2
+        tail -c 8192 "$log" >&2
+        echo >&2
+    done
+fi
 echo "STABILITY_RC=$rc"
 echo "STABILITY_STDOUT_PATH=$out"
 echo "STABILITY_STDERR_PATH=$err"
@@ -122,6 +129,8 @@ def build_redirected_workload_command(
     command: str,
     log_id: str,
     log_dir: Optional[str] = None,
+    *,
+    include_failure_tail: bool = False,
 ) -> tuple[str, str, str]:
     """Wrap ``command`` so its output stays in files on the executing host.
 
@@ -135,6 +144,7 @@ def build_redirected_workload_command(
     directory, stdout_shell, stderr_shell, stdout_path, stderr_path = _shell_log_paths(log_id, log_dir)
     script = (
         _SCRIPT
+        .replace("__INCLUDE_FAILURE_TAIL__", "yes" if include_failure_tail else "no")
         .replace("__LOG_DIR__", directory)
         .replace("__STDOUT__", stdout_shell)
         .replace("__STDERR__", stderr_shell)

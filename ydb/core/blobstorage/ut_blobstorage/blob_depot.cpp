@@ -2786,6 +2786,59 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         UNIT_ASSERT_VALUES_EQUAL(*object, TString(numBlobs, 'x'));
     }
 
+    Y_UNIT_TEST_TWIN(AsyncS3SourceTimeoutsDoNotStarveHealthyKeys, proxyDeadline) {
+        using namespace NWrappers::NExternalStorage;
+        TEnvironmentSetup env(MakeCoolingTestSettings());
+        NKikimrBlobDepot::TS3BackendSettings::TAsyncMode async;
+        async.SetTargetObjectBytes(8);
+        const TString bucketName = "async-source-timeouts";
+        const ui32 groupId = CreateS3VirtualGroup(env, bucketName, &async);
+        const ui64 tabletId = WaitForS3VirtualGroup(env, groupId);
+        const auto& bucket = Singleton<TFakeExternalStorage>()->GetBucket(bucketName);
+        auto& runtime = *env.Runtime;
+        const auto writer = runtime.AllocateEdgeActor(1);
+        const TLogoBlobID first(100500, 1, 1, 0, 4, 0);
+        const TLogoBlobID second(100500, 1, 2, 0, 4, 0);
+        const TLogoBlobID healthy(100500, 1, 3, 0, 2, 0);
+
+        // Stall both reads in the first pack, including any retries, but let the smaller blob through.
+        THashSet<TLogoBlobID> stalled;
+        runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvGet) {
+                auto& get = *ev->Get<TEvBlobStorage::TEvGet>();
+                if (get.GetHandleClass == NKikimrBlobStorage::EGetHandleClass::LowRead && get.QuerySize == 1 &&
+                        get.Queries[0].Id.TabletID() == tabletId && get.Queries[0].Size == first.BlobSize()) {
+                    stalled.insert(get.Queries[0].Id);
+                    if (proxyDeadline) {
+                        // Let the proxy deadline reach the uploader just before its own wakeup.
+                        auto result = get.MakeErrorResponse(NKikimrProto::DEADLINE, "source timeout",
+                            TGroupId::FromValue(GroupIDFromBlobStorageProxyID(ev->Recipient)));
+                        runtime.Schedule(get.Deadline - runtime.GetClock() - TDuration::MilliSeconds(1),
+                            new IEventHandle(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nullptr, nodeId);
+                    }
+                    return false;
+                }
+            }
+            return true;
+        };
+        PutToS3VirtualGroup(env, writer, groupId, first, "abcd");
+        PutToS3VirtualGroup(env, writer, groupId, second, "efgh");
+        WaitForS3Condition(env, [&] { return stalled.size() == 2; });
+        PutToS3VirtualGroup(env, writer, groupId, healthy, "ok");
+
+        WaitForS3Condition(env, [&] { return bucket.GetSize() == 1; }, TDuration::Minutes(3));
+        const auto object = bucket.GetObject(bucket.GetObjectKeys().front());
+        UNIT_ASSERT(object);
+        UNIT_ASSERT_VALUES_EQUAL(*object, "ok");
+
+        runtime.FilterFunction = {};
+        const auto reader = runtime.AllocateEdgeActor(2);
+        WaitForPublishedS3Range(env, reader, groupId, first, healthy);
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, reader, groupId, first), "abcd");
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, reader, groupId, second), "efgh");
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, reader, groupId, healthy), "ok");
+    }
+
     Y_UNIT_TEST(AsyncS3KeepsSourceBackoffThroughKeepUpdates) {
         using namespace NWrappers::NExternalStorage;
 

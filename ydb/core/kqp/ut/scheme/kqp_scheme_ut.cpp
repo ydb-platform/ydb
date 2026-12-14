@@ -12039,6 +12039,45 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         UNIT_ASSERT_VALUES_EQUAL(desc.GetReplicationDescription().GetGlobalConsistency().GetCommitInterval(), TDuration::Seconds(1));
     }
 
+    Y_UNIT_TEST(AlterAsyncReplicationOAuthToIam) {
+        TKikimrRunner kikimr(TKikimrSettings().SetUseRealThreads(false));
+        auto session = kikimr.RunCall([&] {
+            return kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        });
+        const auto execute = [&](const TString& query) {
+            const auto result = kikimr.RunCall([&] { return session.ExecuteSchemeQuery(query).GetValueSync(); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+
+        execute(R"(
+            CREATE ASYNC REPLICATION `replication` FOR `/Root/table` AS `/Root/replica`
+            WITH (ENDPOINT = 'localhost:2135', DATABASE = '/Root', TOKEN_SECRET_PATH = '/Root/old-token');
+        )");
+        execute("ALTER ASYNC REPLICATION `replication` SET (STATE = 'PAUSED');");
+
+        // The public DescribeReplication result does not expose IAM credentials.
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        NKikimrReplication::TConnectionParams params;
+        auto observer = runtime.AddObserver<NKikimr::NReplication::TEvController::TEvAlterReplication>([&](const auto& ev) {
+            params = ev->Get()->Record.GetConfig().GetSrcConnectionParams();
+        });
+        const auto check = [&] {
+            UNIT_ASSERT(params.HasIamCredentials());
+            UNIT_ASSERT_VALUES_EQUAL(params.GetIamCredentials().GetServiceAccountId(), "service-account-id");
+            UNIT_ASSERT_VALUES_EQUAL(params.GetIamCredentials().GetInitialToken().GetTokenSecretName(), "/Root/initial-token-secret");
+            params.Clear();
+        };
+        execute(R"(
+            ALTER ASYNC REPLICATION `replication` SET (
+                SERVICE_ACCOUNT_ID = 'service-account-id',
+                INITIAL_TOKEN_SECRET_PATH = '/Root/initial-token-secret'
+            );
+        )");
+        check();
+        execute("ALTER ASYNC REPLICATION `replication` SET (STATE = 'STANDBY');");
+        check();
+    }
+
     Y_UNIT_TEST(AlterAsyncReplication) {
         using namespace NReplication;
 

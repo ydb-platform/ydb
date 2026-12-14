@@ -623,6 +623,135 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         }
     }
 
+    struct TCredentialAlter {
+        TTestBasicRuntime Runtime;
+        TTestEnv Env{Runtime, TTestEnvOptions().InitYdbDriver(true)};
+        ui64 TxId = 100;
+        ui64 PathId;
+
+        TCredentialAlter() {
+            TestCreateReplication(Runtime, ++TxId, "/MyRoot", R"(
+                Name: "Replication"
+                Config {
+                    SrcConnectionParams {
+                        Endpoint: "localhost:2135"
+                        Database: "/Source"
+                        OAuthToken { TokenSecretName: "/MyRoot/token" }
+                    }
+                    Specific { Targets { SrcPath: "/Source/Table" DstPath: "/MyRoot/Table" } }
+                    ConsistencySettings { Global { CommitIntervalMilliSeconds: 15000 } }
+                }
+            )");
+            Env.TestWaitNotification(Runtime, TxId);
+            PathId = DescribePath(Runtime, "/MyRoot/Replication").GetPathDescription().GetSelf().GetPathId();
+        }
+
+        void Alter(const TString& body, TVector<TExpectedResult> expected = {NKikimrScheme::StatusAccepted}) {
+            TestAlterReplication(Runtime, ++TxId, "/MyRoot", R"(Name: "Replication" )" + body, expected);
+            Env.TestWaitNotification(Runtime, TxId);
+        }
+
+        void Credentials(const TString& credentials, TVector<TExpectedResult> expected = {NKikimrScheme::StatusAccepted}) {
+            Alter("Config { SrcConnectionParams { " + credentials + " } }", expected);
+        }
+
+        NKikimrSchemeOp::TReplicationDescription Read() {
+            // DescribePath redacts the whole InitialToken, including its secret reference.
+            const auto result = LocalMiniKQL(Runtime, TTestTxConfig::SchemeShard, Sprintf(R"(
+                (
+                    (let key '('('PathId (Uint64 '%lu))))
+                    (return (AsList (SetResult 'Result (SelectRow 'Replications key '('Description)))))
+                )
+            )", PathId));
+            const auto& row = result.GetValue().GetStruct(0).GetOptional();
+            UNIT_ASSERT(row.HasOptional());
+            NKikimrSchemeOp::TReplicationDescription desc;
+            UNIT_ASSERT(desc.ParseFromString(row.GetOptional().GetStruct(0).GetOptional().GetBytes()));
+            return desc;
+        }
+    };
+
+    Y_UNIT_TEST(AlterOAuthToIam) {
+        TCredentialAlter test;
+        const auto before = test.Read().GetConfig();
+        UNIT_ASSERT_VALUES_EQUAL(before.GetSrcConnectionParams().GetOAuthToken().GetTokenSecretName(), "/MyRoot/token");
+        const TString iam = R"(IamCredentials {
+            ServiceAccountId: "service-account-id"
+            InitialToken { TokenSecretName: "/MyRoot/initial-token-secret" }
+        })";
+        test.Credentials(iam, {{NKikimrScheme::StatusInvalidParameter, "StandBy"}});
+        test.Alter("State { Paused {} }");
+        test.Credentials(iam);
+
+        const auto check = [&](NKikimrReplication::TReplicationState::StateCase state) {
+            const auto stored = test.Read();
+            UNIT_ASSERT(stored.GetState().GetStateCase() == state);
+            const auto& config = stored.GetConfig();
+            const auto& params = config.GetSrcConnectionParams();
+            UNIT_ASSERT(params.GetCredentialsCase() == NKikimrReplication::TConnectionParams::kIamCredentials);
+            UNIT_ASSERT(!params.HasOAuthToken());
+            UNIT_ASSERT_VALUES_EQUAL(params.GetIamCredentials().GetServiceAccountId(), "service-account-id");
+            const auto& token = params.GetIamCredentials().GetInitialToken();
+            UNIT_ASSERT_VALUES_EQUAL(token.GetTokenSecretName(), "/MyRoot/initial-token-secret");
+            UNIT_ASSERT(!token.HasToken());
+            UNIT_ASSERT_VALUES_EQUAL(params.GetEndpoint(), "localhost:2135");
+            UNIT_ASSERT_VALUES_EQUAL(params.GetDatabase(), "/Source");
+            UNIT_ASSERT_VALUES_EQUAL(config.GetSpecific().SerializeAsString(), before.GetSpecific().SerializeAsString());
+            UNIT_ASSERT_VALUES_EQUAL(config.GetConsistencySettings().SerializeAsString(), before.GetConsistencySettings().SerializeAsString());
+        };
+        check(NKikimrReplication::TReplicationState::kPaused);
+        RebootTablet(test.Runtime, TTestTxConfig::SchemeShard, test.Runtime.AllocateEdgeActor());
+        test.Alter("State { StandBy {} }");
+        check(NKikimrReplication::TReplicationState::kStandBy);
+    }
+
+    Y_UNIT_TEST(AlterPartialIamCredentials) {
+        TCredentialAlter test;
+        test.Alter("State { Paused {} }");
+        test.Credentials(R"(IamCredentials { ServiceAccountId: "account" })",
+            {{NKikimrScheme::StatusInvalidParameter, "INITIAL_TOKEN"}});
+        test.Credentials(R"(IamCredentials { InitialToken { TokenSecretName: "/MyRoot/initial" } })",
+            {{NKikimrScheme::StatusInvalidParameter, "SERVICE_ACCOUNT_ID"}});
+        test.Credentials(R"(IamCredentials { ServiceAccountId: "account" InitialToken { TokenSecretName: "" } })",
+            {{NKikimrScheme::StatusInvalidParameter, "INITIAL_TOKEN"}});
+        test.Credentials(R"(IamCredentials { ServiceAccountId: "account" InitialToken { Token: "test" TokenSecretName: "ref" } })",
+            {{NKikimrScheme::StatusInvalidParameter, "INITIAL_TOKEN"}});
+        test.Credentials(R"(IamCredentials { ServiceAccountId: "account" ResourceId: "cloud" })",
+            {{NKikimrScheme::StatusInvalidParameter, "RESOURCE_ID"}});
+        UNIT_ASSERT(test.Read().GetConfig().GetSrcConnectionParams().HasOAuthToken());
+
+        test.Credentials(R"(IamCredentials { ServiceAccountId: "account" InitialToken { TokenSecretName: "/MyRoot/initial" } })");
+        test.Credentials(R"(IamCredentials { ServiceAccountId: "" })",
+            {{NKikimrScheme::StatusInvalidParameter, "SERVICE_ACCOUNT_ID"}});
+        test.Credentials(R"(IamCredentials { InitialToken { Token: "" } })",
+            {{NKikimrScheme::StatusInvalidParameter, "INITIAL_TOKEN"}});
+        // The gateway serializes an empty InitialToken for a service-account-only ALTER.
+        test.Credentials(R"(IamCredentials { ServiceAccountId: "other" InitialToken {} })");
+        auto iam = test.Read().GetConfig().GetSrcConnectionParams().GetIamCredentials();
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetServiceAccountId(), "other");
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetInitialToken().GetTokenSecretName(), "/MyRoot/initial");
+        test.Credentials(R"(IamCredentials { InitialToken { Token: "test-token" } })");
+        iam = test.Read().GetConfig().GetSrcConnectionParams().GetIamCredentials();
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetServiceAccountId(), "other");
+        UNIT_ASSERT(iam.GetInitialToken().GetToken() == "test-token");
+        UNIT_ASSERT(!iam.GetInitialToken().HasTokenSecretName());
+        const auto desc = DescribePath(test.Runtime, "/MyRoot/Replication");
+        UNIT_ASSERT(!desc.GetPathDescription().GetReplicationDescription().GetConfig()
+            .GetSrcConnectionParams().GetIamCredentials().HasInitialToken());
+        test.Credentials(R"(IamCredentials { InitialToken { TokenSecretName: "/MyRoot/next" } })");
+        iam = test.Read().GetConfig().GetSrcConnectionParams().GetIamCredentials();
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetServiceAccountId(), "other");
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetInitialToken().GetTokenSecretName(), "/MyRoot/next");
+        UNIT_ASSERT(!iam.GetInitialToken().HasToken());
+
+        test.Credentials(R"(StaticCredentials { PasswordSecretName: "/MyRoot/password" })",
+            {{NKikimrScheme::StatusInvalidParameter, "User"}});
+        test.Credentials(R"(StaticCredentials { User: "user" PasswordSecretName: "/MyRoot/password" })");
+        UNIT_ASSERT_VALUES_EQUAL(test.Read().GetConfig().GetSrcConnectionParams().GetStaticCredentials().GetUser(), "user");
+        test.Credentials(R"(OAuthToken { TokenSecretName: "/MyRoot/next-token" })");
+        UNIT_ASSERT_VALUES_EQUAL(test.Read().GetConfig().GetSrcConnectionParams().GetOAuthToken().GetTokenSecretName(), "/MyRoot/next-token");
+    }
+
     Y_UNIT_TEST(Alter) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));

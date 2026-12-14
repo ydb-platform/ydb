@@ -372,6 +372,38 @@ private:
         return true;
     }
 
+    static bool MergeIamCredentials(TProposeResponse& result, const NKikimrReplication::TIamCredentials& patch,
+            NKikimrReplication::TIamCredentials& iam)
+    {
+        if (patch.HasResourceId()) {
+            result.SetError(NKikimrScheme::StatusInvalidParameter, "RESOURCE_ID cannot be set by ALTER");
+            return false;
+        }
+        if (patch.HasServiceAccountId()) {
+            iam.SetServiceAccountId(patch.GetServiceAccountId());
+        }
+        if (iam.GetServiceAccountId().empty()) {
+            result.SetError(NKikimrScheme::StatusInvalidParameter, "SERVICE_ACCOUNT_ID is required for IAM authentication");
+            return false;
+        }
+
+        // The gateway emits an empty InitialToken for an account-only ALTER.
+        // Replacing a supplied token also drops the previous value or reference.
+        const auto& token = patch.GetInitialToken();
+        if (token.HasToken() || token.HasTokenSecretName()) {
+            iam.MutableInitialToken()->CopyFrom(token);
+        }
+        const auto& initial = iam.GetInitialToken();
+        if (initial.HasToken() == initial.HasTokenSecretName()
+            || (initial.GetToken().empty() && initial.GetTokenSecretName().empty()))
+        {
+            result.SetError(NKikimrScheme::StatusInvalidParameter,
+                "IAM authentication requires exactly one non-empty INITIAL_TOKEN or INITIAL_TOKEN_SECRET_PATH");
+            return false;
+        }
+        return true;
+    }
+
     bool IsSchemaSyncFallback(const NKikimrSchemeOp::TReplicationDescription& op) const {
         auto rest = op.GetConfig();
         rest.ClearSchemaSync();
@@ -483,6 +515,17 @@ public:
             return result;
         }
 
+        // Validate the effective credentials before CreateNextVersion installs AlterData.
+        const auto& current = replication->Description.GetConfig().GetSrcConnectionParams();
+        const auto& newParam = op.GetConfig().GetSrcConnectionParams();
+        NKikimrReplication::TIamCredentials iam;
+        if (newParam.HasIamCredentials()) {
+            iam = current.GetIamCredentials();
+            if (!MergeIamCredentials(*result, newParam.GetIamCredentials(), iam)) {
+                return result;
+            }
+        }
+
         auto alterData = replication->CreateNextVersion();
 
         if (op.HasState()) {
@@ -496,11 +539,10 @@ public:
         }
 
         if (op.HasConfig()) {
-            const auto newConf = op.GetConfig();
+            const auto& newConf = op.GetConfig();
             auto& oldConf = *(alterData->Description.MutableConfig());
 
             if (newConf.HasSrcConnectionParams()) {
-                const auto newParam = newConf.GetSrcConnectionParams();
                 auto& oldParam = *(oldConf.MutableSrcConnectionParams());
                 if (newParam.HasEndpoint()) {
                     oldParam.SetEndpoint(newParam.GetEndpoint());
@@ -530,6 +572,15 @@ public:
                         oldParam.MutableOAuthToken()->SetTokenSecretName(newParam.GetOAuthToken().GetTokenSecretName());
                         oldParam.MutableOAuthToken()->ClearToken();
                     }
+                }
+                if (newParam.HasIamCredentials()) {
+                    oldParam.MutableIamCredentials()->Swap(&iam);
+                }
+                // CREATE may have stored an explicit cloud ID.
+                if (oldParam.HasIamCredentials() && (newParam.HasIamCredentials()
+                    || oldParam.GetEndpoint() != current.GetEndpoint() || oldParam.GetDatabase() != current.GetDatabase()))
+                {
+                    oldParam.MutableIamCredentials()->ClearResourceId();
                 }
             }
         }

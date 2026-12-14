@@ -891,6 +891,10 @@ public:
         if (LookupResponse->Status != TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::DISCOVERY, "Lookup error",
                 {"status", ui64(LookupResponse->Status)});
+            if (!CacheId) {
+                return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::RESOLVE_ERROR,
+                    TStringBuilder() << "Compute nodes are unavailable for database '" << LookupDatabase << "'"));
+            }
             return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::RESOLVE_ERROR,
                 "Database nodes resolve failed with no certain result"));
         }

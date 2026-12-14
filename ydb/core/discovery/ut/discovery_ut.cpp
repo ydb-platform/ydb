@@ -44,14 +44,20 @@ Y_UNIT_TEST_SUITE(DatabaseNodeDiscovery) {
             runtime.Send(ev->Sender, scheme, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request.Release()));
         };
 
-        const TVector<std::pair<TMode, TMode>> modes = {
+        struct TScenario {
+            TMode Initial;
+            TMode Final;
+            bool NoPublisher = false;
+        };
+        const TVector<TScenario> modes = {
             {TMode::EServerlessComputeResourcesModeUnspecified, TMode::EServerlessComputeResourcesModeUnspecified},
             {TMode::EServerlessComputeResourcesModeShared, TMode::EServerlessComputeResourcesModeShared},
             {TMode::EServerlessComputeResourcesModeExclusive, TMode::EServerlessComputeResourcesModeExclusive},
             {TMode::EServerlessComputeResourcesModeShared, TMode::EServerlessComputeResourcesModeExclusive},
             {TMode::EServerlessComputeResourcesModeExclusive, TMode::EServerlessComputeResourcesModeShared},
+            {TMode::EServerlessComputeResourcesModeUnspecified, TMode::EServerlessComputeResourcesModeUnspecified, true},
         };
-        for (const auto& [mode, finalMode] : modes) {
+        for (const auto& [mode, finalMode, noPublisher] : modes) {
             const bool legacy = mode == TMode::EServerlessComputeResourcesModeUnspecified;
             const bool useShared = mode == TMode::EServerlessComputeResourcesModeShared;
             const auto& expected = useShared ? shared : tenant;
@@ -78,10 +84,19 @@ Y_UNIT_TEST_SUITE(DatabaseNodeDiscovery) {
             const auto& record = lookup->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL(record.GetPath(), MakeEndpointsBoardPath(expected));
             auto info = MakeHolder<TEvStateStorage::TEvReplicaBoardInfo>(
-                record.GetPath(), false, record.GetClusterStateGeneration(), record.GetClusterStateGuid());
-            NActors::ActorIdToProto(edge, info->Record.AddInfo()->MutableOwner());
+                record.GetPath(), noPublisher, record.GetClusterStateGeneration(), record.GetClusterStateGuid());
+            if (!noPublisher) {
+                NActors::ActorIdToProto(edge, info->Record.AddInfo()->MutableOwner());
+            }
             runtime.Send(new NActors::IEventHandle(lookup->Sender, replica, info.Release(), 0, lookup->Cookie));
 
+            if (noPublisher) {
+                const auto error = runtime.GrabEdgeEvent<TEvDiscovery::TEvError>(edge);
+                UNIT_ASSERT(error->Get()->Status == TEvDiscovery::TEvError::RESOLVE_ERROR);
+                UNIT_ASSERT_STRING_CONTAINS(error->Get()->Error,
+                    TStringBuilder() << "Compute nodes are unavailable for database '" << tenant << "'");
+                continue;
+            }
             if (!legacy) {
                 // The old board remains reachable while the logical compute mode changes.
                 navigate = runtime.GrabEdgeEvent<TEvNavigate>(scheme);

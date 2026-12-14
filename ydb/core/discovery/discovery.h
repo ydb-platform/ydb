@@ -133,7 +133,9 @@ IActor* CreateDiscoverer(
     const TActorId& cacheId, NDiscovery::TDiscoveryPoll poll = {});
 
 // One-shot node lookup using the same board mode as a discovery cache snapshot.
-// Legacy subdomains require publishers on their own board for remote delivery.
+// Legacy subdomains use their own board to preserve database settings and require
+// local publishers for remote delivery. An unavailable board returns retryable
+// RESOLVE_ERROR naming the selected database.
 IActor* CreateDiscoverer(TLookupPathFunc f, const TString& database, const TActorId& replyTo);
 
 bool IsDiscoveryLongPollingEnabled();

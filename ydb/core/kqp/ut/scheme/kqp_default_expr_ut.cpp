@@ -1250,6 +1250,69 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT(steps.empty());
     }
 
+    Y_UNIT_TEST_TWIN(ExpiredQueuedValidationReleasesCapacityBeforeWorkerDone, RetryValidation) {
+        TCompileAdmissionTest test;
+        auto bootstraps = test.BlockWorkerBootstraps();
+        Y_DEFER { bootstraps.Stop().Unblock(); };
+        const auto active = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(1, active);
+        test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
+        bootstraps.Stop();
+
+        const auto sender = test.Runtime.AllocateEdgeActor();
+        const auto owner = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(2, sender, owner, 1, test.Runtime.GetCurrentTime() + TDuration::Seconds(1));
+        const auto probe = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(3, probe);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
+        test.Runtime.SimulateSleep(TDuration::Seconds(2));
+
+        if constexpr (RetryValidation) {
+            test.SendValidation(4, {}, owner);
+        } else {
+            test.SendQuery();
+        }
+        // Observe expiry and admission while the only active worker is still blocked.
+        const auto timedOut = test.ReceiveValidation(sender);
+        UNIT_ASSERT_VALUES_EQUAL(timedOut->Cookie, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(timedOut->Get()->Record.GetStatus(), Ydb::StatusIds::TIMEOUT);
+        test.SendValidation(5, probe);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
+
+        bootstraps.Unblock();
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(active)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        if constexpr (RetryValidation) {
+            const auto response = test.ReceiveValidation();
+            UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 4u);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        } else {
+            test.CheckQuerySucceeded();
+        }
+    }
+
+    Y_UNIT_TEST(ExpiredValidationReturnsTimeoutBeforeAdmissionChecks) {
+        TCompileAdmissionTest test;
+        auto bootstraps = test.BlockWorkerBootstraps();
+        Y_DEFER { bootstraps.Stop().Unblock(); };
+        test.SendValidation(1);
+        test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
+        bootstraps.Stop();
+
+        const auto queued = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(2, queued);
+        const auto probe = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(3, probe);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
+        test.SendValidation(4, probe, test.Edge, 1, test.Runtime.GetCurrentTime());
+        const auto response = test.ReceiveValidation(probe);
+        UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 4u);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::TIMEOUT);
+
+        bootstraps.Unblock();
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation()->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(queued)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+    }
+
     Y_UNIT_TEST(ColumnExpressionValidationChecksExpectedComputeDatabase) {
         TCompileAdmissionTest test;
         const auto send = [&](const TString& database) {

@@ -164,7 +164,10 @@ public:
         if (const auto* query = std::get_if<TKqpCompileRequest>(&*it)) {
             QueryIndex[query->Query].insert(it);
         } else {
-            QueuedValidations.emplace(std::get<TColumnExpressionValidationRequest>(*it).Owner, it);
+            const auto& validation = std::get<TColumnExpressionValidationRequest>(*it);
+            QueuedValidations.emplace(validation.Owner, it);
+            NextValidationDeadline = Min(NextValidationDeadline,
+                TInstant::MicroSeconds(validation.Event->Get()->Record.GetDeadlineMicros()));
         }
         return true;
     }
@@ -181,6 +184,32 @@ public:
                 QueuedValidations.erase(it);
             }
         }
+    }
+
+    template <class TReply>
+    bool ExpireQueuedValidations(TInstant now, TReply&& reply) {
+        if (QueuedValidations.empty() || now < NextValidationDeadline) {
+            return false;
+        }
+
+        NextValidationDeadline = TInstant::Max();
+        const auto waitEndedAt = TInstant::Now();
+        bool expired = false;
+        for (auto it = QueuedValidations.begin(); it != QueuedValidations.end();) {
+            auto& request = std::get<TColumnExpressionValidationRequest>(*it->second);
+            const auto deadline = TInstant::MicroSeconds(request.Event->Get()->Record.GetDeadlineMicros());
+            if (deadline > now) {
+                NextValidationDeadline = Min(NextValidationDeadline, deadline);
+                ++it;
+                continue;
+            }
+            Counters->ReportCompileQueueWaitTime(waitEndedAt - request.EnqueuedAt);
+            reply(*request.Event);
+            Queue.erase(it->second);
+            QueuedValidations.erase(it++);
+            expired = true;
+        }
+        return expired;
     }
 
     std::optional<TRequest> Dequeue(const TInstant& now) {
@@ -287,6 +316,8 @@ private:
     TRequestsList Queue;
     THashMap<TKqpQueryId, TRequestsIteratorSet> QueryIndex;
     THashMap<TActorId, TRequestsIterator> QueuedValidations;
+    // Cancellation and dispatch may leave an earlier deadline until the next expiry sweep.
+    TInstant NextValidationDeadline = TInstant::Max();
     THashMap<TKqpQueryId, TKqpCompileRequest> ActiveRequests;
 };
 
@@ -391,6 +422,12 @@ private:
         const auto& record = ev->Get()->Record;
         if (!record.HasInput()) {
             return ReplyValidationError(*ev, Ydb::StatusIds::UNAVAILABLE, "Unsupported KQP column expression validation request");
+        }
+
+        ExpireQueuedValidations(ctx);
+        if (TInstant::MicroSeconds(record.GetDeadlineMicros()) <= ctx.Now()) {
+            Counters->ReportCompileRequestTimeout(nullptr);
+            return ReplyValidationError(*ev, Ydb::StatusIds::TIMEOUT, "KQP column expression validation timed out");
         }
 
         const auto requestOwner = NActors::ActorIdFromProto(record.GetOwner());
@@ -1030,6 +1067,7 @@ private:
     }
 
     void EnqueueCompileRequest(TKqpCompileRequest&& compileRequest, const TActorContext& ctx) {
+        ExpireQueuedValidations(ctx);
         compileRequest.WaitSpan = compileRequest.CompileServiceSpan.CreateChild(
             TComponentTracingLevels::TQueryProcessor::Detailed, "Wait for compiler", NWilson::EFlags::AUTO_END);
         if (!RequestsQueue.Enqueue(std::move(compileRequest))) {
@@ -1094,7 +1132,18 @@ private:
             < TableServiceConfig.GetCompileMaxActiveRequests();
     }
 
+    void ExpireQueuedValidations(const TActorContext& ctx) {
+        const bool expired = RequestsQueue.ExpireQueuedValidations(ctx.Now(), [&](const IEventHandle& request) {
+            Counters->ReportCompileRequestTimeout(nullptr);
+            ReplyValidationError(request, Ydb::StatusIds::TIMEOUT, "KQP column expression validation timed out");
+        });
+        if (expired) {
+            *Counters->CompileQueueSize = RequestsQueue.Size();
+        }
+    }
+
     void ProcessQueue(const TActorContext& ctx) {
+        ExpireQueuedValidations(ctx);
         TInstant processStartedAt = TInstant::Now();
         while (CanStartCompilation()) {
             auto request = RequestsQueue.Dequeue(processStartedAt);

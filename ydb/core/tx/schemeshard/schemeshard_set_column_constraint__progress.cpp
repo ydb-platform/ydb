@@ -250,7 +250,10 @@ public:
             }
 
             auto it = Self->PathsById.find(operationInfo.TablePathId);
-            if (it == Self->PathsById.end() || Self->TxIdToSetColumnConstraintOperations.contains(it->second->LastTxId)) {
+            if (it == Self->PathsById.end()
+                || Self->TxIdToSetColumnConstraintOperations.contains(it->second->LastTxId)
+                || !Self->Operations.contains(it->second->LastTxId))
+            {
                 return false;
             }
 
@@ -266,6 +269,9 @@ public:
             return true;
         };
 
+        const bool shouldRetryLater = record.GetStatus() == NKikimrScheme::StatusResourceExhausted
+            || record.GetStatus() == NKikimrScheme::StatusMultipleModifications;
+
         switch (operationInfo.OperationState) {
             case TSetColumnConstraintOperationInfo::EOperationState::Locking: {
                 Y_ENSURE(txId == operationInfo.LockTxId);
@@ -280,7 +286,7 @@ public:
                     operationInfo.LockNullWritesTxId = InvalidTxId;
                     Self->PersistSetColumnConstraintResetSubState(db, operationInfo);
                     waitingForDependency = true;
-                } else if (record.GetStatus() == NKikimrScheme::StatusResourceExhausted) {
+                } else if (shouldRetryLater) {
                     DelayedPropose = NSetColumnConstraint::AlterMainTableLockNullWritesPropose(Self, operationInfo);
                 } else if (record.GetStatus() == NKikimrScheme::StatusAccepted) {
                     operationInfo.LockNullWritesTxStatus = record.GetStatus();
@@ -300,7 +306,7 @@ public:
                     operationInfo.UnlockNullWritesTxId = InvalidTxId;
                     Self->PersistSetColumnConstraintResetSubState(db, operationInfo);
                     waitingForDependency = true;
-                } else if (record.GetStatus() == NKikimrScheme::StatusResourceExhausted) {
+                } else if (shouldRetryLater) {
                     DelayedPropose = NSetColumnConstraint::AlterMainTableUnlockNullWritesPropose(Self, operationInfo);
                 } else {
                     operationInfo.UnlockNullWritesTxStatus = record.GetStatus();
@@ -315,7 +321,7 @@ public:
                     operationInfo.UnlockTxId = InvalidTxId;
                     Self->PersistSetColumnConstraintResetSubState(db, operationInfo);
                     waitingForDependency = true;
-                } else if (record.GetStatus() == NKikimrScheme::StatusResourceExhausted) {
+                } else if (shouldRetryLater) {
                     DelayedPropose = UnlockPropose(Self, operationInfo);
                 } else {
                     operationInfo.UnlockTxStatus = record.GetStatus();

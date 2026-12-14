@@ -3209,6 +3209,57 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
         CheckStepRetriedAfterInFlightLimit(ERefusedStep::Unlocking);
     }
 
+    Y_UNIT_TEST(ShouldPauseRetryWhenLastOperationOnTableIsFinished) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+              Name: "Table"
+              Columns { Name: "key"   Type: "Uint32" }
+              Columns { Name: "value" Type: "Utf8"   }
+              KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> finishing(runtime, [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.TransactionSize() == 0) {
+                return false;
+            }
+            const auto& transaction = record.GetTransaction(0);
+            const auto& columns = transaction.GetAlterTable().GetColumns();
+            return transaction.GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable && !columns.empty()
+                && columns[0].HasSetNotNullInProgress() && !columns[0].GetSetNotNullInProgress();
+        });
+        const ui64 setConstraintTxId = ++txId;
+        AsyncSetColumnConstraint(runtime, setConstraintTxId, TTestTxConfig::SchemeShard,
+            "/MyRoot", "/MyRoot/Table", {"value"});
+        runtime.WaitFor("finishing proposed", [&] { return !finishing.empty(); });
+
+        TestConsistentCopyTables(runtime, ++txId, "/MyRoot", R"(
+            CopyTableDescriptions {
+                SrcPath: "/MyRoot/Table"
+                DstPath: "/MyRoot/TableBackup"
+                IsBackup: true
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        const auto refusedAt = runtime.GetCurrentTime();
+        RefuseProposal(runtime, finishing.front(), NKikimrScheme::StatusMultipleModifications);
+        finishing.clear();
+        runtime.WaitFor("finishing proposed again", [&] { return !finishing.empty(); });
+
+        // then
+        UNIT_ASSERT_GE(runtime.GetCurrentTime() - refusedAt, TDuration::Seconds(5));
+        finishing.Stop().Unblock();
+        env.TestWaitNotification(runtime, setConstraintTxId, TTestTxConfig::SchemeShard);
+        TestCheckColumnsNotNull(runtime, "/MyRoot/Table", {{"value", true}});
+    }
+
     Y_UNIT_TEST(SetNotNullWithUsualSchemeOperation) {
         // As an example of a 'usual' scheme operation, this test uses TRUNCATE TABLE.
 

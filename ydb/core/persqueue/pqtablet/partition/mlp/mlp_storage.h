@@ -355,6 +355,7 @@ private:
     bool IsBehindHeadOfOrderedGroup(ui64 offset, const TMessage& message) const;
     bool IsNeverDelivered(ui64 offset, const TMessage& message) const;
     void UnlinkFromOrderedMessageGroup(ui64 offset, const TMessage& message);
+    void DropLegacyLockBehindHead(ui64 offset, TMessage& message);
     void UpdateMessageGroupsParentLocks(const absl::flat_hash_set<ui32>& currLocked, const absl::flat_hash_set<ui32>& prevLocked, bool modeChanged);
     void BuildAndLinkMessageGroups();
 

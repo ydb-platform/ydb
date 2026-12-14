@@ -410,8 +410,8 @@ namespace TEvDataShard {
         EvS3DirectWriteFinishResult,
         EvS3DirectWriteAbort,
 
-        EvDeltaKMeansRequest,
-        EvDeltaKMeansResponse,
+        EvDeltaKMeansRequest = EvS3DirectWriteAbort + 3,
+        EvDeltaKMeansResponse = EvDeltaKMeansRequest + 1,
 
         EvEnd
     };

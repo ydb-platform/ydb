@@ -251,9 +251,45 @@ private:
     }
 
 
+    // Every target made with a catalog has a row, so an unlinked one was made before it (rolling upgrade).
+    TReplication::ITarget* FindLegacyTarget(const TSchemaObject& row) const {
+        auto& state = Replication->GetSchemaSync();
+        for (auto* target : Replication->GetTargets()) {
+            if (target->GetKind() == row.Kind && target->GetSrcPath() == row.SrcPath && target->GetDstPath() == row.DstPath
+                && !state.FindByTargetId(target->GetId())
+                && target->GetDstState() != TReplication::EDstState::Removing
+                && target->GetStreamState() != TReplication::EStreamState::Removing
+                && target->GetStreamState() != TReplication::EStreamState::Removed)
+            {
+                return target;
+            }
+        }
+        return nullptr;
+    }
+
+    // Its index targets follow it through the base table.
+    bool TryAdopt(TSchemaObject& row, const TSeenObject& seen, const TActorContext& ctx) {
+        auto* target = FindLegacyTarget(row);
+        if (!target) {
+            return false;
+        }
+        row.TargetId = target->GetId();
+        ++DstHolders[row.DstPath];
+        row.SrcIdentity = seen.Identity;
+        row.PartitionCount = seen.PartitionCount;
+        row.State = ESchemaObjectState::Active;
+        row.Issue.clear();
+        YDB_LOG_NOTICE_CTX(ctx, "Legacy target adopted", {"rid", Replication->GetId()}, {"srcPath", row.SrcPath},
+            {"tid", row.TargetId});
+        return true;
+    }
+
     void TryJoin(NIceDb::TNiceDb& db, const TSchemaSyncState& state, TSchemaObject& row, const TSeenObject& seen,
             const TActorContext& ctx)
     {
+        if (TryAdopt(row, seen, ctx)) {
+            return;
+        }
         if (IsDstPathHeld(row)) {
             row.Issue = "Destination path is held by an earlier object";
         } else if (row.State == ESchemaObjectState::Blocked && !IsBlockedRetryDue(row, Now)) {

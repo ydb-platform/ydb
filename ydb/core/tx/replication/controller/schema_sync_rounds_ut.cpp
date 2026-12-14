@@ -34,6 +34,27 @@ void AlterSourceEndpoint(TSchemaSyncEnv& env) {
     UNIT_ASSERT_VALUES_EQUAL(config.GetSrcConnectionParams().GetEndpoint(), TSchemaSyncEnv::UnreachableEndpoint);
 }
 
+// Edits only the controller's copy of the config.
+void SetControllerSchemaSync(TSchemaSyncEnv& env, bool enabled) {
+    const auto rid = env.GetReplicationId();
+    const auto row = env.LocalQuery(Sprintf(R"((
+        (let key '('('Id (Uint64 '%lu))))
+        (return (AsList (SetResult 'R (SelectRow 'Replications key '('Config)))))
+    ))", rid)).GetValue().GetStruct(0).GetOptional().GetOptional();
+    NKikimrReplication::TReplicationConfig config;
+    UNIT_ASSERT(config.ParseFromString(row.GetStruct(0).GetOptional().GetBytes()));
+    UNIT_ASSERT_VALUES_EQUAL(config.GetSchemaSync().GetEnabled(), !enabled);
+    config.MutableSchemaSync()->SetEnabled(enabled);
+    TStringBuilder escaped;
+    for (const unsigned char c : config.SerializeAsString()) {
+        escaped << Sprintf("\\x%02x", c);
+    }
+    env.LocalQuery(Sprintf(R"((
+        (let key '('('Id (Uint64 '%lu))))
+        (return (AsList (UpdateRow 'Replications key '('('Config (String '"%s"))))))
+    ))", rid, escaped.c_str()));
+}
+
 }
 
 Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
@@ -224,29 +245,58 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {}, "/Root/src/t1");
         PauseBeforeFirstRound(env);
 
-        const auto rid = env.GetReplicationId();
-        const auto row = env.LocalQuery(Sprintf(R"((
-            (let key '('('Id (Uint64 '%lu))))
-            (return (AsList (SetResult 'R (SelectRow 'Replications key '('Config)))))
-        ))", rid)).GetValue().GetStruct(0).GetOptional().GetOptional();
-        NKikimrReplication::TReplicationConfig config;
-        UNIT_ASSERT(config.ParseFromString(row.GetStruct(0).GetOptional().GetBytes()));
-        UNIT_ASSERT(config.GetSchemaSync().GetEnabled());
-        config.MutableSchemaSync()->SetEnabled(false);
-        TStringBuilder escaped;
-        for (const unsigned char c : config.SerializeAsString()) {
-            escaped << Sprintf("\\x%02x", c);
-        }
-        env.LocalQuery(Sprintf(R"((
-            (let key '('('Id (Uint64 '%lu))))
-            (return (AsList (UpdateRow 'Replications key '('('Config (String '"%s"))))))
-        ))", rid, escaped.c_str()));
+        SetControllerSchemaSync(env, false);
         UNIT_ASSERT(StoredSchemaSync(env));
 
         env.RebootController();
         UNIT_ASSERT(!env.Describe().HasSchemaSync());
         env.WaitFor([&] { return !StoredSchemaSync(env); }, "fallback reported after the restart");
         AlterSourceEndpoint(env);
+    }
+
+    // A controller without the catalog made the targets (rolling upgrade): unmarked destinations, no catalog rows.
+    Y_UNIT_TEST(LegacyTargetsAreAdopted) {
+        auto flags = TSchemaSyncEnv::DefaultFlags();
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaSync(false);
+        TSchemaSyncEnv env(false, flags, {
+            "CREATE TABLE `/Root/src/t1` (key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_value GLOBAL SYNC ON (value));",
+        });
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (1u, "a"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["a"]]])"; }, "legacy replication");
+        THashSet<ui64> legacy;
+        const auto before = env.Describe();
+        for (const auto& target : before.GetTargets()) {
+            legacy.insert(target.GetId());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(legacy.size(), 2);
+
+        SetControllerSchemaSync(env, true);
+        env.RebootController();
+        env.WaitRound();
+        env.WaitRound();
+
+        auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // all active
+        THashSet<ui64> targets;
+        for (const auto& target : desc.GetTargets()) {
+            targets.insert(target.GetId());
+        }
+        UNIT_ASSERT_C(targets == legacy, desc.ShortDebugString());
+
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (2u, "b"u);)");
+        env.WaitFor([&] {
+            return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["a"]];[[2u];["b"]]])";
+        }, "later writes");
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.TargetsSize() == 0 && desc.GetSchemaSync().GetObjectCount() == 0
+                && env.Destination.GetDescription("/Root/dst/t1").GetSchemeStatus() == NKikimrScheme::StatusPathDoesNotExist;
+        }, "adopted targets follow the source drop");
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
     }
 }
 

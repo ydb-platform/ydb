@@ -383,7 +383,7 @@ private:
     void ReplyValidationError(const IEventHandle& request, Ydb::StatusIds::StatusCode status, TString error) {
         auto response = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsResponse>();
         response->Record.SetStatus(status);
-        response->Record.SetError(std::move(error));
+        NYql::IssueToMessage(NYql::TIssue(std::move(error)), response->Record.AddIssues());
         Send(request.Sender, response.Release(), 0, request.Cookie);
     }
 

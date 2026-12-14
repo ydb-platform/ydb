@@ -1,5 +1,11 @@
 # Aggregate functions
 
+{% note info %}
+
+Most aggregate functions skip `NULL` values. `COUNT(*)` counts all rows, while `BOOL_AND` / `BOOL_OR` / `BOOL_XOR` include `NULL` values. For functions with multiple arguments, the behavior depends on the role of the argument: for example, `MIN_BY` and `MAX_BY` skip rows with `NULL` in the second argument, but may return `NULL` from the first argument.
+
+{% endnote %}
+
 ## COUNT {#count}
 
 ### Signature
@@ -14,7 +20,7 @@ COUNT(T?)->Uint64
 
 Counting the number of rows in a row or columnar table (if `*` or constant is specified as the argument) or non-empty values in a table column (if the column name is specified as an argument).
 
-Like other aggregate functions, it can be combined with [GROUP BY](../syntax/select/group-by.md) to get statistics on the parts of the table that correspond to the values in the columns being grouped. {% if select_statement != "SELECT STREAM" %}Use the modifier [DISTINCT](../syntax/select/group-by.md#distinct) to count distinct values.{% endif %}
+Like other aggregate functions, it can be combined with [GROUP BY](../syntax/select/group-by.md) to get statistics on the parts of the table that correspond to the values in the columns being grouped. Use the modifier [DISTINCT](../syntax/select/group-by.md#distinct) to count distinct values.
 
 ### Examples
 
@@ -28,14 +34,9 @@ SELECT COUNT(*) FROM my_table;
 SELECT key, COUNT(value) FROM my_table GROUP BY key;
 ```
 
-
-{% if select_statement != "SELECT STREAM" %}
-
 ```yql
 SELECT COUNT(DISTINCT value) FROM my_table;
 ```
-
-{% endif %}
 
 ## MIN and MAX {#min-max}
 
@@ -81,6 +82,7 @@ As an argument, you may use an arbitrary computable expression with a numeric re
 
 Integers are automatically expanded to 64 bits to reduce the risk of overflow.
 
+### Examples
 
 ```yql
 SELECT SUM(value) FROM my_table;
@@ -138,9 +140,6 @@ SELECT
 FROM my_table;
 ```
 
-
-{% if select_statement != "SELECT STREAM" %}
-
 {% note info %}
 
 To count distinct values in rows meeting the condition, unlike other aggregate functions, you can't use the modifier [DISTINCT](../syntax/select/group-by.md#distinct) because arguments contain no values. To get such a result, use a query like this:
@@ -153,8 +152,6 @@ FROM my_table;
 ```
 
 {% endnote %}
-
-{% endif %}
 
 ## SUM_IF and AVG_IF {#sum-if}
 
@@ -226,7 +223,7 @@ FROM my_table;
 
 {% note alert %}
 
-When the aggregate function `SOME` is called multiple times, it's **not** guaranteed that all the resulting values are taken from the same row of the source table. To get this guarantee, pack the values into any container and pass it to `SOME`. For example, in the case of a structure, you can apply [AsStruct](basic.md#asstruct)
+When the aggregate function `SOME` is called multiple times, it's **not** guaranteed that all the resulting values are taken from the same row of the source table. To get this guarantee, pack the values into any container and pass it to `SOME`. For example, in the case of a structure, you can apply [AsStruct](basic.md#as-container)
 
 {% endnote %}
 
@@ -289,7 +286,7 @@ If you know already that you have few distinct values, use the `AGGREGATE_LIST_D
 
 The order of elements in the result list depends on the implementation and can't be set externally. To return an ordered list, sort the result, for example, with [ListSort](list.md#listsort).
 
-To return a list of multiple values from one line, **DO NOT** use the `AGGREGATE_LIST` function several times, but add all the needed values to a container, for example, via [AsList](basic.md#aslist) or [AsTuple](basic.md#astuple), then pass this container to a single `AGGREGATE_LIST` call.
+To return a list of multiple values from one line, **DO NOT** use the `AGGREGATE_LIST` function several times, but add all the needed values to a container, for example, via [AsList](basic.md#as-container) or [AsTuple](basic.md#as-container), then pass this container to a single `AGGREGATE_LIST` call.
 
 For example, you can combine it with `DISTINCT` and the function [String::JoinFromList](../udf/list/string.md) (it's an equivalent of `','.join(list)` in Python) to output to a string all the values found in the column after [GROUP BY](../syntax/select/group-by.md).
 
@@ -599,7 +596,6 @@ As the second argument, you can use either a single `Double` (the percentile val
 Percentile values must be in the range from 0.0 to 1.0 inclusive.
 
 ### Examples
-
 
 ```yql
 SELECT
@@ -916,3 +912,51 @@ SELECT
     MULTI_AGGREGATE_BY(nums, AggregationFactory("percentile", 0.9)) as p90
 FROM my_table;
 ```
+
+
+
+{% if backend_name != "YDB" %}
+
+## RANDOM_SAMPLE and RANDOM_VALUE
+
+### Signature
+
+This functions are available since version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
+
+```yql
+RANDOM_SAMPLE(T?, limit:Uint64)->List<T>
+RANDOM_SAMPLE(T, limit:Uint64)->List<T>
+RANDOM_VALUE(T)->T
+RANDOM_VALUE(T?)->Optional<T>
+```
+
+Selects up to `limit` random values. `RANDOM_VALUE` is equivalent to `RANDOM_SAMPLE` with `limit=1`, except it returns an element instead of a list. NULL values are ignored. For `N > 0` non-NULL input values, each value is included with probability `min(1, limit/N)`.
+
+{% note info %}
+
+When applied to an empty table with no grouping keys, `RANDOM_SAMPLE` returns an empty list instead of NULL.
+
+{% endnote %}
+
+### Examples
+
+```yql
+SELECT
+   RANDOM_SAMPLE(region, 5) as five_random_regions,
+   RANDOM_VALUE(region) as random_region
+FROM users
+```
+
+{% note warning %}
+
+The final result is non-deterministic (it is impossible to perform two runs that are guaranteed to yield the same result).
+
+{% endnote %}
+
+{% note warning %}
+
+Choose a reasonable `limit` value, as the aggregation function keeps `limit` elements in memory during execution. Using a large `limit` when processing large elements can cause out-of-memory errors.
+
+{% endnote %}
+
+{% endif %}

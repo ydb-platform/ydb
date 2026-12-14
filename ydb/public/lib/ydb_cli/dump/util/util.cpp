@@ -7,11 +7,20 @@
 
 #include <re2/re2.h>
 
+#include <util/generic/algorithm.h>
+#include <util/string/split.h>
+
 namespace NYdb::NDump {
 
 using namespace NScheme;
 using namespace NTable;
 using namespace NCms;
+
+bool HasParentPathComponent(TStringBuf path) {
+    return AnyOf(StringSplitter(path).Split('/'), [](TStringBuf part) {
+        return part == "..";
+    });
+}
 
 TStatus DescribeTable(TTableClient& tableClient, const TString& path, TMaybe<TTableDescription>& out) {
     auto func = [&path, &out](TSession session) {
@@ -167,22 +176,6 @@ TStatus CreateDatabase(TCmsClient& cmsClient, const std::string& path, const TCr
     return NConsoleClient::RetryFunction([&]() -> TStatus {
         return cmsClient.CreateDatabase(path, settings).ExtractValueSync();
     });
-}
-
-TStatus CheckSysViewCompatibility(
-    const Ydb::Table::DescribeSystemViewResult& dumpedProto,
-    const Ydb::Table::DescribeSystemViewResult& actualProto)
-{
-    NYdb::NIssue::TIssues issues;
-    if (dumpedProto.sys_view_id() != actualProto.sys_view_id()) {
-        issues.AddIssue(NYdb::NIssue::TIssue(TStringBuilder()
-            << "System view ID mismatch"
-            << ": dumped = '" << dumpedProto.sys_view_id() << "'"
-            << ", actual = '" << actualProto.sys_view_id() << "'"));
-        return TStatus(EStatus::SCHEME_ERROR, std::move(issues));
-    }
-
-    return TStatus(EStatus::SUCCESS, std::move(issues));
 }
 
 } // NYdb::NDump

@@ -4,16 +4,14 @@ import time
 from typing import Callable
 
 import pytest
+import ydb
 
 from ydb.tests.fq.streaming_common.common import Kikimr, StreamingTestBase, counter_nodes
 from ydb.tests.library.common.wait_for import wait_for
 
 
+@pytest.mark.usefixtures("wait_initial_resources")
 class TestRescaling(StreamingTestBase):
-
-    @pytest.fixture(autouse=True)
-    def _wait_initial_resources(self, kikimr: Kikimr):
-        kikimr.wait_kqp_node_count(len(counter_nodes(kikimr.cluster)), timeout_seconds=120)
 
     def _reader_count(self, kikimr: Kikimr) -> int:
         return sum(
@@ -428,7 +426,11 @@ class TestRescaling(StreamingTestBase):
         partitions_count = 8
         query_name = entity_name("pq_source_continuation_scale_up_and_down")
         inp, out, _ = self.get_io_names(
-            kikimr, query_name, local_topics, entity_name, partitions_count=partitions_count,
+            kikimr,
+            query_name,
+            local_topics,
+            entity_name,
+            partitions_count=partitions_count,
         )
         client = self.get_ydb_client(kikimr, local_topics)
 
@@ -517,9 +519,15 @@ class TestRescaling(StreamingTestBase):
             self._wait_reader_count(kikimr, query_name, expected_readers_before)
             assert expected_readers_before == 1, expected_readers_before
             self._stop_query(kikimr, query_name)
-            client.driver.topic_client.alter_topic(
-                self.input_topic,
-                set_min_active_partitions=partitions_count,
+            # Discovery can still contain slots removed by a preceding rescaling test.
+            retry_settings = ydb.RetrySettings(idempotent=True)
+            retry_settings.retry_internal_error = False
+            ydb.retry_operation_sync(
+                lambda: client.driver.topic_client.alter_topic(
+                    self.input_topic,
+                    set_min_active_partitions=partitions_count,
+                ),
+                retry_settings=retry_settings,
             )
             self._resume_query(kikimr, query_name, expected_readers_before, expect_growth=True)
 

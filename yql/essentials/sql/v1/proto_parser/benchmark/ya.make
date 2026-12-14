@@ -20,4 +20,6 @@ RESOURCE(
     yql/essentials/tests/sql/suites/select_yql_tpcds/q47.yql yql-tpcds-q47.yql
 )
 
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
+
 END()

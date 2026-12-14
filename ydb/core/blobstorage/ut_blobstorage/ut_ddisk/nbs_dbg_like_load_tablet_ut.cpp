@@ -55,7 +55,6 @@ Y_UNIT_TEST_SUITE(NbsDbgLikeLoadTablet) {
                     NYdb::NBS::NProto::TPBufferConfig pb;
                     pb.SetMaxChunks(10);
                     pb.SetMaxInMemoryCache(128_MB);
-                    pb.SetEnableChecksums(enableChecksums);
                     cfg.PBufferConfig = pb;
                 },
                 .SetupHive = true})
@@ -389,6 +388,8 @@ Y_UNIT_TEST_SUITE(NbsDbgLikeLoadTablet) {
             cfg.SetIoSizeBytes(blockSize);
             NTabletPipe::SendData(f.Edge, pipe, ev.release());
         });
+        // Configuration drains and reconfigures the workers asynchronously.
+        // Inject the PB failure only after writes can reach those workers.
         auto configured = f.Env.WaitForEdgeActorEvent<TEvLoad::TEvConfigureTabletResult>(
             f.Edge, /*termOnCapture=*/false, f.Deadline(TDuration::Seconds(30)));
         UNIT_ASSERT(configured);

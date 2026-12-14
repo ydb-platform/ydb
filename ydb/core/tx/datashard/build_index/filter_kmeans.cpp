@@ -59,7 +59,7 @@ using namespace NKMeans;
  *   - Selected rows are copied to the output table
  */
 
-class TFilterKMeansScan: public TActor<TFilterKMeansScan>, public IActorExceptionHandler, public NTable::IScan {
+class TFilterKMeansScan: public NActors::TActorWithExceptionHandler<TActor<TFilterKMeansScan>>, public NTable::IScan {
 protected:
     using EState = NKikimrTxDataShard::EKMeansState;
 
@@ -116,7 +116,7 @@ public:
     TFilterKMeansScan(ui64 tabletId, const TUserTable& table,
         const NKikimrTxDataShard::TEvFilterKMeansRequest& request,
         const TActorId& responseActorId, TAutoPtr<TEvDataShard::TEvFilterKMeansResponse>&& response)
-        : TActor(&TThis::StateWork)
+        : TActorWithExceptionHandler(&TThis::StateWork)
         , UploadState(request.GetUpload())
         , TabletId(tabletId)
         , BuildId(request.GetId())
@@ -413,6 +413,8 @@ public:
     {
     }
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext&, const TActorContext& ctx) final
     {
         Self->HandleSafe(Ev, ctx);
@@ -479,7 +481,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvFilterKMeansRequest::TPtr& ev, cons
         if (request.GetTabletId() != TabletID()) {
             badRequest(TStringBuilder() << "Wrong shard " << request.GetTabletId() << " this is " << TabletID());
         }
-        if (!IsStateActive()) {
+        if (!IsStateActive() || IsUserTableWriteBlocked()) {
             badRequest(TStringBuilder() << "Shard " << TabletID() << " is " << State << " and not ready for requests");
         }
         const auto pathId = TPathId::FromProto(request.GetPathId());
@@ -536,4 +538,3 @@ void TDataShard::HandleSafe(TEvDataShard::TEvFilterKMeansRequest::TPtr& ev, cons
 
 
 #undef YDB_LOG_THIS_FILE_COMPONENT
-

@@ -1,8 +1,14 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
+#include <ydb/core/blobstorage/vdisk/huge/blobstorage_hullhuge.h>
+#include <ydb/core/blobstorage/vdisk/repl/blobstorage_replbroker.h>
 #include <ydb/core/util/random.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <library/cpp/iterator/enumerate.h>
 
+#include <array>
+#include <map>
+#include <set>
 
 
 using TPartsLocations = TVector<TVector<ui8>>;
@@ -26,18 +32,24 @@ TString ToString(const TPartsLocations& partsLocations) {
 
 
 struct TTestEnv {
-    TTestEnv(ui32 nodeCount, TBlobStorageGroupType erasure)
+    TTestEnv(ui32 nodeCount, TBlobStorageGroupType erasure, ui32 minHugeBlobInBytes = 0, TFeatureFlags flags = {})
     : Env({
         .NodeCount = nodeCount,
         .VDiskReplPausedAtStart = false,
         .Erasure = erasure,
-        .ConfigPreprocessor = [](ui32, TNodeWardenConfig& conf) {
+        .ConfigPreprocessor = [minHugeBlobInBytes](ui32, TNodeWardenConfig& conf) {
             auto* balancingConf = conf.BlobStorageConfig->MutableVDiskBalancingConfig();
             balancingConf->SetEnableSend(true);
             balancingConf->SetEnableDelete(true);
             balancingConf->SetBalanceOnlyHugeBlobs(false);
             balancingConf->SetSecondsToSleepIfNothingToDo(1);
+            if (minHugeBlobInBytes) {
+                auto* device = conf.BlobStorageConfig->MutableVDiskPerformanceSettings()->AddVDiskTypes();
+                device->SetPDiskType(NKikimrBlobStorage::ROT);
+                device->SetMinHugeBlobSizeInBytes(minHugeBlobInBytes);
+            }
         },
+        .FeatureFlags = flags,
     })
     {
         Env.CreateBoxAndPool(1, 1);
@@ -462,6 +474,263 @@ struct TTwoPartsOnOneNodeTest {
 
 Y_UNIT_TEST_SUITE(VDiskBalancing) {
 
+    Y_UNIT_TEST_TWIN(CompactionKeepsHandoffDeletionWithItsKey, planned) {
+        std::set<TLogoBlobID> confirmed;
+        std::multiset<TDiskPart> releasedSlots;
+        bool releasedLogoBlobsLease = false;
+        TFeatureFlags flags;
+        flags.SetEnableVDiskPlannedCompaction(planned);
+        TEnvironmentSetup env({
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .ConfigPreprocessor = [](ui32, TNodeWardenConfig& config) {
+                auto* balancing = config.BlobStorageConfig->MutableVDiskBalancingConfig();
+                balancing->SetEnableDelete(true);
+                balancing->SetSecondsToSleepIfNothingToDo(1);
+            },
+            .FeatureFlags = flags,
+        });
+        env.CreateBoxAndPool(1, 1);
+        const auto info = env.GetGroupInfo(env.GetGroups().front());
+        const auto handoff = info->GetVDiskId(0);
+        const auto actorId = info->GetActorId(handoff);
+
+        std::array<TLogoBlobID, 3> ids;
+        ui32 step = 0;
+        for (auto& id : ids) {
+            do {
+                UNIT_ASSERT_LT(step, 1000);
+                id = TLogoBlobID(1, 1, ++step, 0, 4_MB, 0);
+            } while (info->GetVDiskInSubgroup(info->Type.TotalPartCount(), id.Hash()) != handoff);
+        }
+        const auto& [a, b, c] = ids;
+        std::map<TLogoBlobID, TString> handoffData;
+        for (const auto& id : ids) {
+            TDataPartSet parts;
+            info->Type.SplitData(TErasureType::CrcModeNone, TString(id.BlobSize(), char(id.Step())), parts);
+            for (ui32 i = 0; i < info->Type.TotalPartCount(); ++i) {
+                const auto disk = i ? info->GetVDiskInSubgroup(i, id.Hash()) : handoff;
+                env.PutBlob(disk, TLogoBlobID(id, i + 1), parts.Parts[i].OwnedString.ConvertToString());
+            }
+            handoffData.emplace(id, parts.Parts.front().OwnedString.ConvertToString());
+        }
+        env.CompactVDisk(actorId, /*freshOnly=*/true);
+
+        using TLayout = TEvBlobStorage::TEvCaptureVDiskLayoutResult;
+        auto hugeRecords = [&] {
+            std::map<TLogoBlobID, TLayout::TLayoutRecord> records;
+            auto layout = env.SyncQuery<TLayout, TEvBlobStorage::TEvCaptureVDiskLayout>(actorId);
+            for (const auto& item : layout->Layout) {
+                if (item.RecordType == TLayout::ERecordType::HugeBlob && item.BlobId.TabletID() == a.TabletID()) {
+                    UNIT_ASSERT(records.emplace(item.BlobId, item).second);
+                }
+            }
+            return records;
+        };
+        UNIT_ASSERT_VALUES_EQUAL(hugeRecords().size(), ids.size());
+
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->Recipient.NodeId() == actorId.NodeId()) {
+                switch (ev->GetTypeRewrite()) {
+                    case TEvBlobStorage::EvDelLogoBlobDataSyncLogResult:
+                        confirmed.insert(ev->Get<TEvDelLogoBlobDataSyncLogResult>()->Id);
+                        break;
+                    case TEvBlobStorage::EvHullFreeHugeSlots: {
+                        const auto& parts = ev->Get<TEvHullFreeHugeSlots>()->HugeBlobs;
+                        releasedSlots.insert(parts.begin(), parts.end());
+                        break;
+                    }
+                    case TEvBlobStorage::EvCompactionBidder: {
+                        const auto* msg = ev->Get<NPDisk::TEvCompactionBidder>();
+                        if (msg->Kind == NPDisk::TEvCompactionBidder::EKind::Release &&
+                                msg->BidderId == static_cast<ui32>(EHullDbType::LogoBlobs)) {
+                            releasedLogoBlobsLease = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            return true;
+        };
+        // Only A and C have a copy on the main VDisk that the balancer can confirm.
+        for (const auto& id : {a, c}) {
+            env.PutBlob(info->GetVDiskInSubgroup(0, id.Hash()), TLogoBlobID(id, 1), handoffData.at(id));
+        }
+        const auto markerDeadline = env.Now() + TDuration::Minutes(5);
+        env.Runtime->Sim([&] { return env.Now() < markerDeadline && !(confirmed.contains(a) && confirmed.contains(c)); });
+        UNIT_ASSERT(confirmed.contains(a) && confirmed.contains(c));
+        UNIT_ASSERT(!confirmed.contains(b));
+        env.CompactVDisk(actorId, /*freshOnly=*/true);
+
+        const auto before = hugeRecords();
+        const ui64 inputSst = before.at(a).SstId;
+        UNIT_ASSERT(inputSst);
+        std::set<TDiskPart> slots;
+        for (const auto& id : ids) {
+            const auto& record = before.at(id);
+            UNIT_ASSERT_VALUES_EQUAL(record.SstId, inputSst);
+            UNIT_ASSERT(slots.insert(record.Location).second);
+            UNIT_ASSERT(!releasedSlots.contains(record.Location));
+        }
+
+        if (planned) {
+            const auto [nodeId, pdiskId, slotId] = DecomposeVDiskServiceId(actorId);
+            env.SetIcbControl(nodeId, "VDiskControls.HullCompEmergencyEnableAtColor", NKikimrBlobStorage::TPDiskSpaceColor::RED);
+            env.PDiskMockStates.at({nodeId, pdiskId})->SetStatusFlags(NKikimrBlobStorage::TPDiskSpaceColor::YELLOW);
+        }
+        env.WithQueueId(handoff, NKikimrBlobStorage::PutTabletLog, [&](TActorId queue) {
+            auto res = env.SyncQuery<TEvBlobStorage::TEvVCollectGarbageResult, TEvBlobStorage::TEvVCollectGarbage>(
+                queue, a.TabletID(), a.Generation(), 1, a.Channel(), true, a.Generation(), a.Step(), /*hard=*/true,
+                nullptr, nullptr, handoff, TInstant::Max());
+            UNIT_ASSERT_VALUES_EQUAL(res->Record.GetStatus(), NKikimrProto::OK);
+        });
+        env.SyncQuery<TEvCompactVDiskResult, TEvCompactVDisk>(actorId, Mask(EHullDbType::LogoBlobs),
+            TEvCompactVDisk::EMode::FULL, THashSet<ui64>{inputSst});
+
+        env.CheckBlob(actorId, handoff, TLogoBlobID(b, 1), handoffData.at(b));
+        const auto after = hugeRecords();
+        UNIT_ASSERT_VALUES_EQUAL(after.size(), 1);
+        UNIT_ASSERT_EQUAL(after.at(b).Location, before.at(b).Location);
+        UNIT_ASSERT_UNEQUAL(after.at(b).SstId, inputSst);
+        // The huge keeper receives the committed releases once earlier Hull snapshots are gone.
+        const auto releaseDeadline = env.Now() + TDuration::Minutes(5);
+        env.Runtime->Sim([&] { return env.Now() < releaseDeadline && !releasedSlots.contains(before.at(c).Location); });
+        UNIT_ASSERT_VALUES_EQUAL(releasedSlots.count(before.at(a).Location), 1);
+        UNIT_ASSERT_VALUES_EQUAL(releasedSlots.count(before.at(b).Location), 0);
+        UNIT_ASSERT_VALUES_EQUAL(releasedSlots.count(before.at(c).Location), 1);
+        UNIT_ASSERT_VALUES_EQUAL(releasedLogoBlobsLease, planned);
+        env.Runtime->FilterFunction = {};
+    }
+
+    Y_UNIT_TEST(WaitsForDurabilityReplication) {
+        TEnvironmentSetup env({
+            .NodeCount = 9,
+            .VDiskReplPausedAtStart = false,
+            .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+            .ConfigPreprocessor = [](ui32, TNodeWardenConfig& config) {
+                config.BlobStorageConfig->MutableVDiskBalancingConfig()->SetEnableSend(true);
+                config.BlobStorageConfig->MutableVDiskBalancingConfig()->SetSecondsToSleepIfNothingToDo(3600);
+            },
+        });
+        bool durabilityReplicated = false;
+        THashSet<TActorId> balancingActors;
+        THashSet<TActorId> statusRequesters;
+        ui32 statusResponses = 0;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& event) {
+            if (event->GetTypeRewrite() == TEvBlobStorage::EvVStatus) {
+                statusRequesters.insert(event->Sender);
+            } else if (event->GetTypeRewrite() == TEvBlobStorage::EvVStatusResult
+                    && statusRequesters.contains(event->Recipient)) {
+                NKikimrBlobStorage::TEvVStatusResult& record = event->Get<TEvBlobStorage::TEvVStatusResult>()->Record;
+                record.SetReplicated(true);
+                record.SetDurabilityReplicated(durabilityReplicated);
+                balancingActors.insert(event->Recipient);
+                ++statusResponses;
+            }
+            return true;
+        };
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Seconds(60));
+        UNIT_ASSERT(statusResponses);
+        // Failed readiness checks retry after ten seconds; an empty successful pass sleeps for an hour.
+        UNIT_ASSERT_C(balancingActors.size() > 9, balancingActors.size());
+        durabilityReplicated = true;
+        env.Sim(TDuration::Seconds(30));
+        const ui32 completedActors = balancingActors.size();
+        env.Sim(TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(balancingActors.size(), completedActors);
+        env.Runtime->FilterFunction = {};
+    }
+
+    Y_UNIT_TEST(SenderSkipsUnreadableHandoffPart) {
+        // PDisk answers a read with bad sectors as OK with gaps. The balancing sender must not use such data:
+        // TBufferWithGaps::ToString() aborts the process when the buffer has gaps.
+        std::optional<TDiskPart> unreadable;
+        ui32 unreadableNodeId = 0;
+        ui32 unreadableReadsServed = 0;
+        THashSet<TActorId> statusRequesters;
+
+        TEnvironmentSetup env({
+            .NodeCount = 9,
+            .VDiskReplPausedAtStart = true, // only balancing may move the handoff part to its main replica
+            .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+            .ConfigPreprocessor = [](ui32, TNodeWardenConfig& config) {
+                auto* balancing = config.BlobStorageConfig->MutableVDiskBalancingConfig();
+                balancing->SetEnableSend(true);
+                balancing->SetSecondsToSleepIfNothingToDo(1);
+            },
+        });
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& event) {
+            if (event->GetTypeRewrite() == TEvBlobStorage::EvVStatus) {
+                statusRequesters.insert(event->Sender);
+            } else if (event->GetTypeRewrite() == TEvBlobStorage::EvVStatusResult
+                    && statusRequesters.contains(event->Recipient)) {
+                // repl is paused, so report every VDisk as replicated to let balancing run
+                NKikimrBlobStorage::TEvVStatusResult& record = event->Get<TEvBlobStorage::TEvVStatusResult>()->Record;
+                record.SetReplicated(true);
+                record.SetDurabilityReplicated(true);
+            } else if (event->GetTypeRewrite() == NPDisk::TEvChunkReadResult::EventType && unreadable
+                    && event->Recipient.NodeId() == unreadableNodeId) {
+                auto *msg = event->Get<NPDisk::TEvChunkReadResult>();
+                if (msg->Status == NKikimrProto::OK && msg->ChunkIdx == unreadable->ChunkIdx
+                        && msg->Offset == unreadable->Offset) {
+                    msg->Data.AddGap(msg->Offset, msg->Offset + msg->Data.Size());
+                    ++unreadableReadsServed;
+                }
+            }
+            return true;
+        };
+
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Minutes(1));
+        const auto groups = env.GetGroups();
+        UNIT_ASSERT_VALUES_EQUAL(groups.size(), 1);
+        const auto info = env.GetGroupInfo(groups.front());
+
+        // A huge blob whose first main replica is not on the node that writes it.
+        const TString data = GenRandomBuffer(521_KB);
+        TLogoBlobID id;
+        TBlobStorageGroupInfo::TOrderNums orderNums;
+        for (ui32 step = 1; !id; ++step) {
+            const TLogoBlobID candidate(1, 1, step, 0, data.size(), 0);
+            orderNums.clear();
+            info->GetTopology().PickSubgroup(candidate.Hash(), orderNums);
+            if (info->GetActorId(orderNums[0]).NodeId() != env.Settings.ControllerNodeId) {
+                id = candidate;
+            }
+        }
+
+        // Write the blob while the node of its first main replica is down, so that this part lands on a handoff.
+        const ui32 mainNodeId = info->GetActorId(orderNums[0]).NodeId();
+        env.StopNode(mainNodeId);
+        env.PutBlob(info->GroupID.GetRawId(), id, data);
+        env.Sim(TDuration::Seconds(10));
+
+        for (ui32 i = info->Type.TotalPartCount(); i < orderNums.size(); ++i) {
+            const TActorId actorId = info->GetActorId(orderNums[i]);
+            if (actorId.NodeId() == mainNodeId) {
+                continue;
+            }
+            const auto layout = env.SyncQuery<TEvBlobStorage::TEvCaptureVDiskLayoutResult,
+                TEvBlobStorage::TEvCaptureVDiskLayout>(actorId);
+            for (const auto& item : layout->Layout) {
+                if (item.BlobId == id
+                        && item.RecordType == TEvBlobStorage::TEvCaptureVDiskLayoutResult::ERecordType::HugeBlob) {
+                    UNIT_ASSERT(!unreadable);
+                    unreadable = item.Location;
+                    unreadableNodeId = actorId.NodeId();
+                }
+            }
+        }
+        UNIT_ASSERT_C(unreadable, "the part was not written to a handoff");
+
+        // Bring the main replica back; balancing on the handoff reads the part to send it there.
+        env.StartNode(mainNodeId);
+        env.Sim(TDuration::Minutes(2));
+        UNIT_ASSERT_C(unreadableReadsServed, "balancing never read the handoff part");
+        env.Runtime->FilterFunction = {};
+    }
+
     Y_UNIT_TEST(TestStopOneNode_Block42) {
         TStopOneNodeTest{TTestEnv(8, TBlobStorageGroupType::Erasure4Plus2Block), GenRandomBuffer(100)}.RunTest();
     }
@@ -473,6 +742,33 @@ Y_UNIT_TEST_SUITE(VDiskBalancing) {
     }
     Y_UNIT_TEST(TestStopOneNode_Mirror3dc_HugeBlob) {
         TStopOneNodeTest{TTestEnv(9, TBlobStorageGroupType::ErasureMirror3dc), GenRandomBuffer(521_KB)}.RunTest();
+    }
+
+    Y_UNIT_TEST(InheritedInlinePartBatching) {
+        for (const bool enabled : {false, true}) {
+            TFeatureFlags flags;
+            flags.SetEnablePerPoolHugeBlobSize(enabled);
+            TStopOneNodeTest test{TTestEnv(9, TBlobStorageGroupType::ErasureMirror3dc, 1_MB, flags), GenRandomBuffer(640_KB)};
+            bool sawBatch = false, sawSingle = false;
+            test.Env->Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+                if (ev->GetTypeRewrite() == TEvBlobStorage::EvVMultiPut) {
+                    const auto* batch = ev->Get<TEvBlobStorage::TEvVMultiPut>();
+                    if (batch->Record.GetMsgQoS().HasBalancingVDiskId()) {
+                        for (size_t i = 0; i < batch->Record.ItemsSize(); ++i) {
+                            sawBatch |= batch->GetBufferBytes(i) == test.data.size();
+                        }
+                    }
+                } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvVPut) {
+                    const auto* put = ev->Get<TEvBlobStorage::TEvVPut>();
+                    sawSingle |= put->Record.GetMsgQoS().HasBalancingVDiskId() && put->GetBufferBytes() == test.data.size();
+                }
+                return true;
+            };
+            test.RunTest();
+            test.Env->Runtime->FilterFunction = {};
+            UNIT_ASSERT_VALUES_EQUAL(sawBatch, !enabled);
+            UNIT_ASSERT_VALUES_EQUAL(sawSingle, enabled);
+        }
     }
 
     Y_UNIT_TEST(TestRandom_Block42) {
@@ -491,5 +787,161 @@ Y_UNIT_TEST_SUITE(VDiskBalancing) {
 
     Y_UNIT_TEST(TestDontSendToReadOnlyTest_Block42) {
         TDontSendToReadOnlyTest{TTestEnv(8, TBlobStorageGroupType::Erasure4Plus2Block), GenRandomBuffer(100)}.RunTest();
+    }
+
+    // Balancing holds the replication token of its PDisk for a batch or waits for it in the broker queue. A VDisk
+    // stopped at that moment must return the token or withdraw the request, otherwise replication and balancing of all
+    // VDisks on that PDisk wait for the token forever.
+    void TestReplTokenReturnedWhenVDiskStops(bool requestPending) {
+        std::optional<TDiskPart> handoffPart;
+        ui32 handoffNodeId = 0;
+        bool holdReads = true;
+        ui32 heldReads = 0;
+        ui32 tokenRequestsOnHandoffNode = 0;
+        ui32 tokensGrantedOnHandoffNode = 0;
+        TActorId probe;
+        ui32 probeGrants = 0;
+        THashSet<TActorId> statusRequesters;
+
+        TEnvironmentSetup env({
+            .NodeCount = 9,
+            .VDiskReplPausedAtStart = true, // only balancing asks for replication tokens
+            .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+            .ConfigPreprocessor = [](ui32, TNodeWardenConfig& config) {
+                auto* balancing = config.BlobStorageConfig->MutableVDiskBalancingConfig();
+                balancing->SetEnableSend(true);
+                balancing->SetSecondsToSleepIfNothingToDo(1);
+                // the batch, and with it the token, lasts as long as its read is held below
+                balancing->SetReadBatchTimeoutMs(TDuration::Hours(1).MilliSeconds());
+            },
+        });
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& event) {
+            if (event->GetTypeRewrite() == TEvBlobStorage::EvVStatus) {
+                statusRequesters.insert(event->Sender);
+            } else if (event->GetTypeRewrite() == TEvBlobStorage::EvVStatusResult
+                    && statusRequesters.contains(event->Recipient)) {
+                // repl is paused, so report every VDisk as replicated to let balancing run
+                NKikimrBlobStorage::TEvVStatusResult& record = event->Get<TEvBlobStorage::TEvVStatusResult>()->Record;
+                record.SetReplicated(true);
+                record.SetDurabilityReplicated(true);
+            } else if (event->GetTypeRewrite() == TEvBlobStorage::EvQueryReplToken) {
+                if (event->Sender != probe && event->Sender.NodeId() == handoffNodeId) {
+                    ++tokenRequestsOnHandoffNode;
+                }
+            } else if (event->GetTypeRewrite() == TEvBlobStorage::EvReplToken) {
+                if (event->Recipient == probe) {
+                    ++probeGrants;
+                    return false; // the probe is an edge actor that does not wait for events
+                } else if (event->Recipient.NodeId() == handoffNodeId) {
+                    ++tokensGrantedOnHandoffNode;
+                }
+            } else if (event->GetTypeRewrite() == NPDisk::TEvChunkReadResult::EventType && handoffPart && holdReads
+                    && event->Recipient.NodeId() == handoffNodeId) {
+                auto *msg = event->Get<NPDisk::TEvChunkReadResult>();
+                if (msg->ChunkIdx == handoffPart->ChunkIdx && msg->Offset == handoffPart->Offset) {
+                    ++heldReads;
+                    return false; // the balancing sender waits for this read, so its batch keeps the token
+                }
+            }
+            return true;
+        };
+
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Minutes(1));
+        const auto groups = env.GetGroups();
+        UNIT_ASSERT_VALUES_EQUAL(groups.size(), 1);
+        const auto info = env.GetGroupInfo(groups.front());
+
+        // A huge blob whose first main replica is not on the node that writes it.
+        const TString data = GenRandomBuffer(521_KB);
+        TLogoBlobID id;
+        TBlobStorageGroupInfo::TOrderNums orderNums;
+        for (ui32 step = 1; !id; ++step) {
+            const TLogoBlobID candidate(1, 1, step, 0, data.size(), 0);
+            orderNums.clear();
+            info->GetTopology().PickSubgroup(candidate.Hash(), orderNums);
+            if (info->GetActorId(orderNums[0]).NodeId() != env.Settings.ControllerNodeId) {
+                id = candidate;
+            }
+        }
+
+        // Write the blob while the node of its first main replica is down, so that this part lands on a handoff.
+        const ui32 mainNodeId = info->GetActorId(orderNums[0]).NodeId();
+        env.StopNode(mainNodeId);
+        env.PutBlob(info->GroupID.GetRawId(), id, data);
+        env.Sim(TDuration::Seconds(10));
+
+        TActorId handoffActorId;
+        TVDiskID handoffVDiskId;
+        for (ui32 i = info->Type.TotalPartCount(); i < orderNums.size(); ++i) {
+            const TActorId actorId = info->GetActorId(orderNums[i]);
+            if (actorId.NodeId() == mainNodeId) {
+                continue;
+            }
+            const auto layout = env.SyncQuery<TEvBlobStorage::TEvCaptureVDiskLayoutResult,
+                TEvBlobStorage::TEvCaptureVDiskLayout>(actorId);
+            for (const auto& item : layout->Layout) {
+                if (item.BlobId == id
+                        && item.RecordType == TEvBlobStorage::TEvCaptureVDiskLayoutResult::ERecordType::HugeBlob) {
+                    UNIT_ASSERT(!handoffPart);
+                    handoffPart = item.Location;
+                    handoffActorId = actorId;
+                    handoffVDiskId = info->GetVDiskId(orderNums[i]);
+                }
+            }
+        }
+        UNIT_ASSERT_C(handoffPart, "the part was not written to a handoff");
+        const auto [nodeId, pdiskId, vslotId] = DecomposeVDiskServiceId(handoffActorId);
+        handoffNodeId = nodeId;
+
+        // The probe takes and returns the token of this PDisk the way a VDisk does.
+        probe = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
+        const auto sendToBroker = [&](IEventBase *ev) {
+            env.Runtime->Send(new IEventHandle(MakeBlobStorageReplBrokerID(), probe, ev), handoffNodeId);
+        };
+        if (requestPending) {
+            // hold the token, so that the request of balancing waits in the queue
+            sendToBroker(new TEvQueryReplToken(pdiskId));
+            env.Sim(TDuration::Seconds(1));
+            UNIT_ASSERT_VALUES_EQUAL(probeGrants, 1);
+        }
+
+        // Bring the main replica back; balancing on the handoff asks for the token to send the part there and, once
+        // the token is granted, starts a batch whose read is held.
+        env.StartNode(mainNodeId);
+        const auto balancingWaits = [&] {
+            return requestPending ? tokenRequestsOnHandoffNode > 0 : heldReads && tokensGrantedOnHandoffNode;
+        };
+        for (ui32 i = 0; i < 120 && !balancingWaits(); ++i) {
+            env.Sim(TDuration::Seconds(1));
+        }
+        UNIT_ASSERT_C(balancingWaits(), "balancing of the handoff part did not start"
+            << " tokenRequestsOnHandoffNode# " << tokenRequestsOnHandoffNode
+            << " tokensGrantedOnHandoffNode# " << tokensGrantedOnHandoffNode << " heldReads# " << heldReads);
+
+        // Stop the handoff VDisk while its balancing holds the token or waits for it. The held read is never delivered,
+        // so the batch is still running; reads of the new incarnation are not held.
+        holdReads = false;
+        env.Wipe(nodeId, pdiskId, vslotId, handoffVDiskId);
+        env.Sim(TDuration::Minutes(1));
+        if (requestPending) {
+            sendToBroker(new TEvReleaseReplToken);
+        }
+
+        // The token of this PDisk must be available again.
+        const ui32 grantsBefore = probeGrants;
+        sendToBroker(new TEvQueryReplToken(pdiskId));
+        env.Sim(TDuration::Minutes(2));
+        UNIT_ASSERT_C(probeGrants > grantsBefore, "the replication token of PDisk " << pdiskId << " was not returned");
+        sendToBroker(new TEvReleaseReplToken);
+        env.Runtime->FilterFunction = {};
+    }
+
+    Y_UNIT_TEST(ReplTokenReturnedWhenVDiskStopsDuringBatch) {
+        TestReplTokenReturnedWhenVDiskStops(false);
+    }
+
+    Y_UNIT_TEST(ReplTokenRequestWithdrawnWhenVDiskStops) {
+        TestReplTokenReturnedWhenVDiskStops(true);
     }
 }

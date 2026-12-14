@@ -193,9 +193,10 @@ namespace NBoot {
                         snapshot.State.PartLevels.erase(move.Label);
                     }
 
-                    // Make a copy of the source bundle state, changing epoch
+                    // The destination assigns moved bundles its own compaction level.
                     auto &bundle = front.MovedBundles[index];
                     bundle = std::move(*source);
+                    bundle.Level = front.Level;
                     if (move.RebasedEpoch != NTable::TEpoch::Max()) {
                         bundle.Epoch = move.RebasedEpoch;
                     }
@@ -219,14 +220,7 @@ namespace NBoot {
                         snapshot.Strategy = front.CompactionChanges.Strategy;
                     }
 
-                    for (const auto &label : front.Leaving) {
-                        snapshot.State.PartLevels.erase(label);
-                    }
-
-                    for (const auto &bundle : front.Bundles) {
-                        const auto &label = bundle.LargeGlobIds[0].Lead;
-                        snapshot.State.PartLevels[label] = front.Level;
-                    }
+                    front.ApplyPartLevels(snapshot.State.PartLevels);
 
                     for (const auto &kv : front.CompactionChanges.KeyValues) {
                         if (kv.second) {

@@ -37,6 +37,10 @@ message TEvPartitionScaleStatusChanged {
     optional string SplitBoundary = 4;
 };
 
+message TEvApplyReplicationConfig {
+    optional TPQTabletConfig TabletConfig = 1;
+};
+
 message TBroadcastPartitionError {
     message TMessageGroup {
         repeated TStatusResponse.TErrorMessage Errors = 1;
@@ -84,6 +88,7 @@ message TEvMLPReadRequest {
 // From PQTablet
 message TEvMLPReadResponse {
     repeated TMLPMessage Message = 1;
+    optional uint32 WaitDurationMs = 2; // How long the request waited in the consumer for messages to appear
 }
 
 // To PQTablet
@@ -144,6 +149,7 @@ message TEvMLPPurgeRequest {
     optional string Topic = 1; // PathId? Нужен для возможности в одной таблетке хранить несколько топиков
     optional string Consumer = 2;
     optional uint32 PartitionId = 3;
+    optional uint64 ToOffset = 4;
 }
 
 // From PQTablet

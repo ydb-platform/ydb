@@ -26,7 +26,7 @@ SELECT ...
 
 {% note info %}
 
-Векторный индекс поддерживает функцию расстояния или сходства [расширения Knn](../../udf/list/knn#functions-distance), выбранную при создании индекса.
+Векторный индекс поддерживает функцию расстояния или сходства [расширения Knn](../../udf/list/knn.md#functions-distance), выбранную при создании индекса.
 
 Векторный индекс не будет автоматически выбран [оптимизатором](../../../../concepts/glossary.md#optimizer), поэтому его нужно указывать явно с помощью выражения `VIEW IndexName`.
 
@@ -40,7 +40,7 @@ SELECT ...
 
 {% endnote %}
 
-## KMeansTreeSearchTopSize {#KMeansTreeSearchTopSize}
+## KMeansTreeSearchTopSize {#kmeanstreesearchtopsize}
 
 Векторный поиск по индексу основан на приближённом алгоритме (ANN, Approximate Nearest Neighbors). Это значит, что результат поиска по векторному индексу может отличаться от результата поиска при полном сканировании таблицы.
 

@@ -212,19 +212,40 @@ Y_UNIT_TEST_SUITE(Path) {
         UNIT_ASSERT_EQUAL(PathPartBrokenAt(pathPart, " "), pathPart.end());
     }
 
+    Y_UNIT_TEST(PrependDomainIfNeeded) {
+        const TVector<std::pair<TString, TString>> cases = {
+            {"mydb", "/ru/mydb"},
+            {"ru/mydb", "/ru/ru/mydb"},
+            {"ru", "/ru/ru"},
+            {"/ru/mydb", "/ru/mydb"},
+            {"/other/mydb", "/other/mydb"},
+            {"/", "/"},
+            {"", ""},
+        };
+        for (const auto& [path, expected] : cases) {
+            const auto result = NKikimr::PrependDomainIfNeeded("/ru", path);
+            UNIT_ASSERT_VALUES_EQUAL(result, expected);
+            UNIT_ASSERT_VALUES_EQUAL(NKikimr::PrependDomainIfNeeded("/ru", result), expected);
+        }
+    }
+
     Y_UNIT_TEST(NormalizePath_AlreadyUnderDatabase) {
         const TString database = "/Root/Db";
         const TString path = "/Root/Db/account/topic";
         const TString result = NormalizePath(database, path);
         UNIT_ASSERT_VALUES_EQUAL(result, path);
-        UNIT_ASSERT_VALUES_EQUAL((void*)path.data(), (void*)result.data());
+        if (TStringUseCow) {
+            UNIT_ASSERT_VALUES_EQUAL((void*)path.data(), (void*)result.data());
+        }
     }
 
     Y_UNIT_TEST(NormalizePath_EqualToDatabase) {
         const TString database = "/Root/Db";
         const TString result = NormalizePath(database, database);
         UNIT_ASSERT_VALUES_EQUAL(result, database);
-        UNIT_ASSERT_VALUES_EQUAL((void*)database.data(), (void*)result.data());
+        if (TStringUseCow) {
+            UNIT_ASSERT_VALUES_EQUAL((void*)database.data(), (void*)result.data());
+        }
     }
 
     Y_UNIT_TEST(NormalizePath_JoinRelative) {

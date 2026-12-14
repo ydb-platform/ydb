@@ -79,6 +79,9 @@ public:
         }
         si.Read(&protoSize, sizeof(protoSize));
         ui32 currentIndex = sizeof(protoSize);
+        if (blob.size() - currentIndex < protoSize) {
+            return TConclusionStatus::Fail("incomplete header proto");
+        }
         NKikimrArrowAccessorProto::TSubColumnsAccessor proto;
         if (!proto.ParseFromArray(blob.data() + currentIndex, protoSize)) {
             return TConclusionStatus::Fail("cannot parse proto");

@@ -4,13 +4,13 @@
 #include <ydb/core/base/services/blobstorage_service_id.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_data.h>
-#include <ydb/core/util/hp_timer_helpers.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
-#include <ydb/core/util/stlog.h>
 #include <ydb/core/util/pb.h>
 
 #define XXH_INLINE_ALL
 #include <contrib/libs/xxhash/xxhash.h>
+
+#include <algorithm>
 
 namespace NKikimr::NDDisk {
 
@@ -167,6 +167,10 @@ namespace NKikimr::NDDisk {
     }
 
     void TDDiskActor::Handle(NPDisk::TEvCheckSpaceResult::TPtr ev) {
+        if (IsPDiskOwnerError(ev->Get()->Status)) {
+            CheckPDiskReply(ev->Get()->Status, ev->Get()->ErrorReason, "Handle(TEvCheckSpaceResult)");
+            return;
+        }
         if (ev->Get()->Status == NKikimrProto::EReplyStatus::OK) {
             NormalizedOccupancy = ev->Get()->NormalizedOccupancy;
             LastPDiskSpace = TDDiskSpaceMonInfo{TActivationContext::Now(),
@@ -187,6 +191,9 @@ namespace NKikimr::NDDisk {
             update->Record.SetAvailableSize(ui64(Min(ev->Get()->FreeChunks, ownerFree)) * ChunkSize);
             update->Record.SetPersistentBufferId(MakeBlobStoragePersistentBufferId(
                 SelfId().NodeId(), BaseInfo.PDiskId, BaseInfo.VDiskSlotId).ToString());
+            if (BaseInfo.StoragePoolName) {
+                update->Record.SetStoragePoolName(BaseInfo.StoragePoolName);
+            }
             if (ev->Get()->Status == NKikimrProto::OK && NormalizedOccupancy >= 0) {
                 update->Record.SetDDiskOccupancy(NormalizedOccupancy);
             }
@@ -251,6 +258,7 @@ namespace NKikimr::NDDisk {
                 {"PBufferId", SelfId()});
             RestorePersistentBufferMonIndex();
             PersistentBufferReady = true;
+            PublishHealth();
             UpdateFreeSpaceInfo();
             *Counters.PersistentBuffer.AllocatedChunks = PersistentBufferSpaceAllocator.OwnedChunks.size();
             *Counters.PersistentBuffer.TotalBytes =
@@ -305,7 +313,7 @@ namespace NKikimr::NDDisk {
     std::vector<std::tuple<ui32, ui32, TRope>> TDDiskActor::SlicePersistentBuffer(
         ui64 tabletId, ui32 generation, ui64 vchunkIndex, ui64 lsn, ui32 offsetInBytes, ui32 sizeInBytes,
         TRcBuf&& payloadWithHeader, std::vector<TPersistentBufferSectorInfo>& sectors,
-        const std::vector<ui64>& payloadChecksums, ui8 directBlockGroupIndex, ui64 headerUniqueId)
+        const std::vector<ui64>& payloadChecksums, ui8 directBlockGroupIndex)
     {
         TRope fullData(std::move(payloadWithHeader));
         Y_ABORT_UNLESS(payloadChecksums.empty() || payloadChecksums.size() == sectors.size() - 1);
@@ -321,12 +329,6 @@ namespace NKikimr::NDDisk {
         for (ui32 i = 1; i < sectors.size(); ++i) {
             auto it = fullData.Begin() + SectorSize * i;
             auto& sector = sectors[i];
-            if (!PersistentBufferFormat.EnableChecksums) {
-                ui64 originalPrefix;
-                memcpy(&originalPrefix, it.ContiguousData(), sizeof(originalPrefix));
-                sector.ChecksumOrData = originalPrefix;
-                memcpy(it.ContiguousDataMut(), &headerUniqueId, sizeof(ui64));
-            }
             if ((ui8)it.ContiguousData()[0] == TPersistentBufferHeader::PersistentBufferHeaderSignature[0]) {
                 sector.HasSignatureCorrection = true;
                 *it.ContiguousDataMut() = 0;
@@ -347,10 +349,8 @@ namespace NKikimr::NDDisk {
         header->SlotId = BaseInfo.VDiskSlotId;
         header->RecordLsn = 0;
         header->RecordIdx = 0;
-        header->Flags = PersistentBufferFormat.EnableChecksums ? TPersistentBufferHeader::NONE
-            : TPersistentBufferHeader::CHECKSUMS_DISABLED;
+        header->Flags = TPersistentBufferHeader::NONE;
         header->BatchSize = 1;
-        header->HeaderUniqueId = headerUniqueId;
 
         auto* lsnRecordHeader = reinterpret_cast<TPersistentBufferLsnRecordHeader*>(fullData.Begin().UnsafeContiguousDataMut() + sizeof(TPersistentBufferHeader));
 
@@ -372,15 +372,13 @@ namespace NKikimr::NDDisk {
 
         for (ui32 i = 1; i < sectors.size(); ++i) {
             auto& loc = locations[i - 1];
-            loc = sectors[i]; // carries signature correction and first 8 bytes of data from Phase 1
-            if (PersistentBufferFormat.EnableChecksums) {
-                // Sender checksums cover the original bytes. Signature correction changes
-                // the on-disk sector, so only unchanged sectors can reuse them.
-                loc.ChecksumOrData = hasPayloadChecksums && !loc.HasSignatureCorrection
-                    ? payloadChecksums[i - 1] ^ PersistentBufferUniqueId
-                    : CalculateChecksum(fullData.Begin() + SectorSize * i);
-                sectors[i].ChecksumOrData = loc.ChecksumOrData;
-            }
+            loc = sectors[i]; // carries signature correction from Phase 1
+            // Sender checksums cover the original bytes. Signature correction changes
+            // the on-disk sector, so only unchanged sectors can reuse them.
+            loc.Checksum = hasPayloadChecksums && !loc.HasSignatureCorrection
+                ? payloadChecksums[i - 1] ^ PersistentBufferUniqueId
+                : CalculateChecksum(fullData.Begin() + SectorSize * i);
+            sectors[i].Checksum = loc.Checksum;
         }
 
         ui32 headerDataSize = sizeof(TPersistentBufferHeader)
@@ -401,9 +399,7 @@ namespace NKikimr::NDDisk {
         // Only the meaningful prefix of the header sector is checksummed - the rest is unused
         // padding, never read back, so hashing it would waste CPU with no integrity benefit.
         header->HeaderDataSize = headerDataSize;
-        if (PersistentBufferFormat.EnableChecksums) {
-            header->Checksum = CalculateChecksum(fullData.Begin(), headerDataSize);
-        }
+        header->Checksum = CalculateChecksum(fullData.Begin(), headerDataSize);
         // Slice fullData ([header | payload], a single contiguous, SectorSize-aligned buffer) into one part
         // per run of physically adjacent on-disk sectors. This is zero-copy: TRope::ExtractFront moves whole
         // chunks and turns the partial tail into a shared TRcBuf::Piece (no memcpy), so every part is a single
@@ -496,17 +492,11 @@ namespace NKikimr::NDDisk {
 
         auto checkIsSameRequest = [&](auto &data) {
             bool dataEqual = data.Size == selector.Size;
-            if (dataEqual && data.ChecksumsDisabled && !data.PayloadChecksums.empty()) {
-                const auto& checksums = record.GetChecksums();
-                dataEqual = data.PayloadChecksums.size() == static_cast<size_t>(checksums.size())
-                    && std::equal(data.PayloadChecksums.begin(), data.PayloadChecksums.end(), checksums.begin());
-            }
             if (dataEqual) {
                 const TWriteInstruction instr(record.GetInstruction());
                 Y_ABORT_UNLESS(instr.PayloadId, "WritePersistentBuffer without a payload");
                 TRope payload = ev.Get()->GetPayload(*instr.PayloadId);
                 const auto& incomingChecksums = record.GetChecksums();
-                const bool hasIncomingPayloadChecksums = incomingChecksums.size() > 0;
                 for (ui32 i = 0; i < selector.Size / SectorSize; ++i) {
                     auto it = payload.Position(SectorSize * i);
                     bool signatureCorrected = false;
@@ -514,20 +504,14 @@ namespace NKikimr::NDDisk {
                         signatureCorrected = true;
                         *it.ContiguousDataMut() = 0;
                     }
-                    if (!data.ChecksumsDisabled) {
-                        // Mirror the write path: an unmodified sector may have reused the
-                        // sender-supplied checksum verbatim (never locally verified against the
-                        // bytes), so compare against that same value here instead of a freshly
-                        // computed hash. Only signature-corrected sectors, whose on-disk bytes
-                        // differ from what the sender originally hashed, are compared against a
-                        // checksum computed from the (corrected) bytes.
-                        const ui64 expected = hasIncomingPayloadChecksums && !signatureCorrected
-                            ? incomingChecksums[i] ^ PersistentBufferUniqueId
-                            : CalculateChecksum(it);
-                        if (data.Sectors[i + 1].ChecksumOrData != expected) {
-                            dataEqual = false;
-                            break;
-                        }
+                    // The write path reuses sender checksums only for unmodified sectors
+                    // when checksums are enabled. Otherwise it hashes the on-disk bytes.
+                    const ui64 expected = !incomingChecksums.empty() && !signatureCorrected
+                        ? incomingChecksums[i] ^ PersistentBufferUniqueId
+                        : CalculateChecksum(it);
+                    if (!data.Sectors[i + 1].MatchesPayload(expected, signatureCorrected)) {
+                        dataEqual = false;
+                        break;
                     }
                 }
             }
@@ -660,17 +644,21 @@ namespace NKikimr::NDDisk {
             auto headerData = TRcBuf::UninitializedPageAligned(SectorSize);
             auto sigPos = dataPos;
             sigPos.ExtractPlainDataAndAdvance(headerData.GetDataMut(), SectorSize);
-            if (memcmp(headerData.GetDataMut(), TPersistentBufferHeader::PersistentBufferHeaderSignature, 16) == 0) {
+            constexpr auto& signature = TPersistentBufferHeader::PersistentBufferHeaderSignature;
+            if (memcmp(headerData.GetData(), signature, sizeof(signature)) == 0) {
+                // A zeroing erase overwrites the first data sector with the signature followed by zeros.
+                if (std::all_of(headerData.begin() + sizeof(signature), headerData.end(), [](char byte) { return byte == 0; })) {
+                    continue;
+                }
                 TRope headerRope(std::move(headerData));
                 TPersistentBufferHeader* header = reinterpret_cast<TPersistentBufferHeader*>(headerRope.Begin().ContiguousDataMut());
-                const bool checksumsDisabled = header->Flags & TPersistentBufferHeader::CHECKSUMS_DISABLED;
                 ui64 headerChecksum = header->Checksum;
                 header->Checksum = 0;
                 // HeaderDataSize comes from disk and is not yet trusted at this point - clamp it to
                 // the sector size so a corrupted value can never cause an out-of-bounds hash read.
                 // A bogus (but in-range) value simply fails the checksum comparison below.
                 const ui32 headerDataSize = Min<ui32>(header->HeaderDataSize, SectorSize);
-                ui64 sectorChecksum = checksumsDisabled ? 0 : CalculateChecksum(headerRope.Begin(), headerDataSize);
+                ui64 sectorChecksum = CalculateChecksum(headerRope.Begin(), headerDataSize);
                 if (headerChecksum != sectorChecksum || header->PersistentBufferUniqueId != PersistentBufferUniqueId
                     || (header->NodeId != BaseInfo.PDiskActorID.NodeId()) || header->PDiskId != BaseInfo.PDiskId
                     || header->SlotId != BaseInfo.VDiskSlotId) {
@@ -688,9 +676,6 @@ namespace NKikimr::NDDisk {
                         {"headerSlotId", header->SlotId},
                         {"VDiskSlotId", BaseInfo.VDiskSlotId});
                     continue;
-                }
-                if (checksumsDisabled) {
-                    NextPersistentBufferHeaderUniqueId = Max(NextPersistentBufferHeaderUniqueId, header->HeaderUniqueId + 1);
                 }
                 if (PersistentBufferBarriersManager.AddBarrier(header, chunkIdx, sectorIdx)) {
                     continue;
@@ -720,8 +705,6 @@ namespace NKikimr::NDDisk {
                         .Size = recordHeader->Size,
                         .VChunkIndex = recordHeader->VChunkIndex,
                         .Timestamp = TInstant::Now(),
-                        .ChecksumsDisabled = checksumsDisabled,
-                        .HeaderUniqueId = header->HeaderUniqueId,
                     };
                     ui32 sectorsCnt = recordHeader->Size / SectorSize;
                     Y_ABORT_UNLESS(sectorsCnt <= TPersistentBufferLsnRecordHeader::MaxSectorsPerBufferRecord);
@@ -744,9 +727,7 @@ namespace NKikimr::NDDisk {
                     }
                 }
             } else {
-                auto& dataSectorInfo = PersistentBufferDataSectorsInfo[chunkIdx][sectorIdx];
-                dataSectorInfo.Checksum = CalculateChecksum(dataPos);
-                memcpy(&dataSectorInfo.HeaderUniqueId, dataPos.ContiguousData(), sizeof(dataSectorInfo.HeaderUniqueId));
+                PersistentBufferDataSectorChecksums[chunkIdx][sectorIdx] = CalculateChecksum(dataPos);
             }
         }
 
@@ -756,33 +737,20 @@ namespace NKikimr::NDDisk {
                 std::erase_if(pb.Records, [this](const auto& pair) {
                     // Sectors[0] is the header sector itself (see the push_back at chunk restore
                     // time above), not a payload data sector - it is never populated in
-                    // PersistentBufferDataSectorsInfo (that map is only filled for sectors that do
+                    // PersistentBufferDataSectorChecksums (that map is only filled for sectors that do
                     // NOT match the header signature). Validation below only applies to the actual
                     // payload sectors, i.e. indices [1, Sectors.size()).
                     for (size_t i = 1; i < pair.second.Sectors.size(); ++i) {
                         const auto& sector = pair.second.Sectors[i];
-                        if (pair.second.ChecksumsDisabled) {
-                            ui64 headerUniqueId = PersistentBufferDataSectorsInfo[sector.ChunkIdx][sector.SectorIdx].HeaderUniqueId;
-                            ui64 expectedId = pair.second.HeaderUniqueId;
-                            if (sector.HasSignatureCorrection) {
-                                reinterpret_cast<ui8*>(&headerUniqueId)[0] = 0;
-                                reinterpret_cast<ui8*>(&expectedId)[0] = 0;
-                            }
-                            if (headerUniqueId != expectedId) {
-                                return true;
-                            }
-                        } else if (PersistentBufferDataSectorsInfo[sector.ChunkIdx][sector.SectorIdx].Checksum != sector.ChecksumOrData) {
+                        if (PersistentBufferDataSectorChecksums[sector.ChunkIdx][sector.SectorIdx] != sector.Checksum) {
                             return true;
                         }
                     }
                     return false;
                 });
-                for (auto [_, r] : pb.Records) {
-                    pb.Size += r.Size;
-                }
             }
             std::erase_if(PersistentBuffers, [](const auto& pb) { return pb.second.Records.empty(); });
-            PersistentBufferDataSectorsInfo.clear();
+            PersistentBufferDataSectorChecksums.clear();
 
             PersistentBufferBarriersManager.RestoreBarriers(PersistentBuffers, PersistentBufferSpaceAllocator);
             UpdateRegisteredTabletsCounter();
@@ -808,7 +776,10 @@ namespace NKikimr::NDDisk {
             // same batch must only mark their data sectors.
             std::unordered_set<TPersistentBufferLocation> markedHeaderSectors;
             for (auto& [_, pb] : PersistentBuffers) {
-                for (auto& [__, record] : pb.Records) {
+                // Only records surviving both barrier and fast erase replay contribute live bytes.
+                pb.Size = 0;
+                for (const auto& [__, record] : pb.Records) {
+                    pb.Size += record.Size;
                     Y_ABORT_UNLESS(!record.Sectors.empty());
                     const auto& hs = record.Sectors[0];
                     const TPersistentBufferLocation headerLoc{.ChunkIdx = hs.ChunkIdx, .SectorIdx = hs.SectorIdx};
@@ -828,6 +799,7 @@ namespace NKikimr::NDDisk {
                 {"PBufferId", SelfId()});
             RestorePersistentBufferMonIndex();
             PersistentBufferReady = true;
+            PublishHealth();
             UpdateFreeSpaceInfo();
             *Counters.PersistentBuffer.AllocatedChunks = PersistentBufferSpaceAllocator.OwnedChunks.size();
             *Counters.PersistentBuffer.TotalBytes =
@@ -959,8 +931,6 @@ namespace NKikimr::NDDisk {
                     .VChunkIndex = record.VChunkIndex,
                     .Timestamp = TInstant::Now(),
                     .PayloadChecksums = std::move(record.PayloadChecksums),
-                    .ChecksumsDisabled = record.ChecksumsDisabled,
-                    .HeaderUniqueId = record.HeaderUniqueId,
                 };
 
                 auto& pbh = PersistentBufferHeaders[{pr.Sectors[0].ChunkIdx, pr.Sectors[0].SectorIdx}];
@@ -1175,10 +1145,7 @@ namespace NKikimr::NDDisk {
         if (instr.PayloadId) {
             payload = ev->Get()->GetPayload(*instr.PayloadId);
         }
-        std::vector<ui64> payloadChecksums;
-        if (Config.EnableChecksums) {
-            payloadChecksums.assign(record.GetChecksums().begin(), record.GetChecksums().end());
-        }
+        std::vector<ui64> payloadChecksums(record.GetChecksums().begin(), record.GetChecksums().end());
         YDB_LOG_TRACE_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::ProcessPersistentBufferWrite",
             {"marker", "BSPB"},
             {"PBufferId", SelfId()},
@@ -1238,14 +1205,9 @@ namespace NKikimr::NDDisk {
         // selector.Size, so a payload is always present here; slicing relies on this (sectorsCnt > 1).
         Y_ABORT_UNLESS(instr.PayloadId, "WritePersistentBuffer reached slicing without a payload");
         TRcBuf payloadWithHeader = ev->Get()->GetPayloadWithHeader(*instr.PayloadId);
-        ui64 persistentBufferHeaderUniqueId = 0;
-        if (!PersistentBufferFormat.EnableChecksums) {
-            persistentBufferHeaderUniqueId = NextPersistentBufferHeaderUniqueId++;
-        }
         auto parts = SlicePersistentBuffer(creds.TabletId, creds.Generation,
             selector.VChunkIndex, lsn, selector.OffsetInBytes, selector.Size, std::move(payloadWithHeader), sectors,
-            payloadChecksums, static_cast<ui8>(creds.DirectBlockGroupIndex),
-            persistentBufferHeaderUniqueId);
+            payloadChecksums, static_cast<ui8>(creds.DirectBlockGroupIndex));
 
         auto opCookie = NextCookie++;
         auto& inflightRecord = PersistentBufferDiskOperationInflight[opCookie];
@@ -1272,8 +1234,6 @@ namespace NKikimr::NDDisk {
             // move into the inflight record now that this is its last use.
             .PayloadChecksums = std::move(payloadChecksums),
             .DirectBlockGroupIndex = static_cast<ui8>(creds.DirectBlockGroupIndex),
-            .ChecksumsDisabled = !PersistentBufferFormat.EnableChecksums,
-            .HeaderUniqueId = persistentBufferHeaderUniqueId,
         });
         PersistentBufferWriteInflightsByRecord[TPersistentBufferRecordId{creds.TabletId, creds.Generation, lsn, static_cast<ui8>(creds.DirectBlockGroupIndex)}].emplace_back(
             opCookie,
@@ -1312,10 +1272,7 @@ namespace NKikimr::NDDisk {
         const TWriteInstruction instr(record.GetInstruction());
         Y_ABORT_UNLESS(instr.PayloadId, "WritePersistentBuffer without a payload");
         TRope payload = ev->Get()->GetPayload(*instr.PayloadId);
-        std::vector<ui64> payloadChecksums;
-        if (Config.EnableChecksums) {
-            payloadChecksums.assign(record.GetChecksums().begin(), record.GetChecksums().end());
-        }
+        std::vector<ui64> payloadChecksums(record.GetChecksums().begin(), record.GetChecksums().end());
         const ui32 sectorsCnt = selector.Size / SectorSize;
         Y_ABORT_UNLESS(sectorsCnt <= TPersistentBufferLsnRecordHeader::MaxSectorsPerBufferRecord && sectorsCnt > 0);
 
@@ -1371,9 +1328,6 @@ namespace NKikimr::NDDisk {
             .Attribute("lsn", static_cast<i64>(lsn));
 
         Counters.Interface.WritePersistentBuffer.Request(selector.Size);
-        ui64 headerUniqueId = PersistentBufferFormat.EnableChecksums ? 0
-            : inflight.Records.size() ? inflight.Records.back().HeaderUniqueId
-            : NextPersistentBufferHeaderUniqueId++;
         inflight.Records.push_back({
             .Sender = ev->Sender,
             .Cookie = ev->Cookie,
@@ -1389,8 +1343,6 @@ namespace NKikimr::NDDisk {
             .PartsCount = 1,
             .PayloadChecksums = std::move(payloadChecksums),
             .DirectBlockGroupIndex = static_cast<ui8>(creds.DirectBlockGroupIndex),
-            .ChecksumsDisabled = !PersistentBufferFormat.EnableChecksums,
-            .HeaderUniqueId = headerUniqueId,
         });
 
         auto& r = inflight.Records.back();
@@ -1401,28 +1353,15 @@ namespace NKikimr::NDDisk {
         inflight.DataToWrite.Insert(inflight.DataToWrite.End(), std::move(payload));
         for (ui32 i = 0; i < sectorsCnt; ++i) {
             auto it = inflight.DataToWrite.End() - r.Size + SectorSize * i;
-            if (PersistentBufferFormat.EnableChecksums) {
-                if ((ui8)it.ContiguousData()[0] == TPersistentBufferHeader::PersistentBufferHeaderSignature[0]) {
-                    r.Sectors[i + 1].HasSignatureCorrection = true;
-                    sectorsIt->HasSignatureCorrection = true;
-                    *it.ContiguousDataMut() = 0;
-                }
-                r.Sectors[i + 1].ChecksumOrData = !r.PayloadChecksums.empty() && !r.Sectors[i + 1].HasSignatureCorrection
-                    ? r.PayloadChecksums[i] ^ PersistentBufferUniqueId
-                    : CalculateChecksum(it);
-                sectorsIt->ChecksumOrData = r.Sectors[i + 1].ChecksumOrData;
-            } else {
-                ui64 originalPrefix;
-                memcpy(&originalPrefix, it.ContiguousData(), sizeof(originalPrefix));
-                r.Sectors[i + 1].ChecksumOrData = originalPrefix;
-                *sectorsIt = r.Sectors[i + 1];
-                memcpy(it.ContiguousDataMut(), &headerUniqueId, sizeof(headerUniqueId));
-                if ((ui8)it.ContiguousData()[0] == TPersistentBufferHeader::PersistentBufferHeaderSignature[0]) {
-                    r.Sectors[i + 1].HasSignatureCorrection = true;
-                    sectorsIt->HasSignatureCorrection = true;
-                    *it.ContiguousDataMut() = 0;
-                }
+            if ((ui8)it.ContiguousData()[0] == TPersistentBufferHeader::PersistentBufferHeaderSignature[0]) {
+                r.Sectors[i + 1].HasSignatureCorrection = true;
+                sectorsIt->HasSignatureCorrection = true;
+                *it.ContiguousDataMut() = 0;
             }
+            r.Sectors[i + 1].Checksum = !r.PayloadChecksums.empty() && !r.Sectors[i + 1].HasSignatureCorrection
+                ? r.PayloadChecksums[i] ^ PersistentBufferUniqueId
+                : CalculateChecksum(it);
+            sectorsIt->Checksum = r.Sectors[i + 1].Checksum;
             ++sectorsIt;
         }
         PersistentBufferWriteInflightsByRecord[TPersistentBufferRecordId{creds.TabletId, creds.Generation, lsn, static_cast<ui8>(creds.DirectBlockGroupIndex)}].emplace_back(
@@ -1458,10 +1397,8 @@ namespace NKikimr::NDDisk {
         header->SlotId = BaseInfo.VDiskSlotId;
         header->RecordLsn = 0;
         header->RecordIdx = 0;
-        header->Flags = PersistentBufferFormat.EnableChecksums ? TPersistentBufferHeader::NONE
-            : TPersistentBufferHeader::CHECKSUMS_DISABLED;
+        header->Flags = TPersistentBufferHeader::NONE;
         header->BatchSize = inflight.Records.size();
-        header->HeaderUniqueId = inflight.Records[0].HeaderUniqueId;
 
         bool anyPayloadChecksums = false;
         auto* pos = inflight.DataToWrite.Begin().UnsafeContiguousDataMut() + sizeof(TPersistentBufferHeader);
@@ -1502,9 +1439,7 @@ namespace NKikimr::NDDisk {
         // padding, never read back, so hashing it would waste CPU with no integrity benefit.
         header->HeaderDataSize = headerDataSize;
 
-        if (PersistentBufferFormat.EnableChecksums) {
-            header->Checksum = CalculateChecksum(inflight.DataToWrite.Begin(), headerDataSize);
-        }
+        header->Checksum = CalculateChecksum(inflight.DataToWrite.Begin(), headerDataSize);
 
         auto parts = SlicePersistentBufferData(inflight.DataToWrite, inflight.OccupiedSectors);
         for(auto& [chunkIdx, offset, data] : parts) {
@@ -1526,13 +1461,13 @@ namespace NKikimr::NDDisk {
         if (!CheckQuery(*ev, &Counters.Interface.WritePersistentBuffer)) {
             return;
         }
-        const auto& record = ev->Get()->Record;
+        auto& record = ev->Get()->Record;
         const TQueryCredentials creds(record.GetCredentials());
         const TBlockSelector selector(record.GetSelector());
         const ui64 lsn = record.GetLsn();
         if (selector.OffsetInBytes % SectorSize != 0 || selector.Size == 0 || selector.Size % SectorSize != 0) {
-            Counters.Interface.WritePersistentBuffer.Request(selector.Size);
-            Counters.Interface.WritePersistentBuffer.Reply(false, selector.Size);
+            Counters.Interface.WritePersistentBuffer.Request(0);
+            Counters.Interface.WritePersistentBuffer.Reply(false);
             SendReply(*ev, std::make_unique<TEvWritePersistentBufferResult>(
                 NKikimrBlobStorage::NDDisk::TReplyStatus::INCORRECT_REQUEST,
                 TStringBuilder() << "persistent buffer write selector must be aligned to "
@@ -1544,17 +1479,20 @@ namespace NKikimr::NDDisk {
                 if (record.ChecksumsSize() == 0) {
                     Counters.Checksums.WritesWithoutChecksums->Inc();
                 }
-                Counters.Interface.WritePersistentBuffer.Request(selector.Size);
-                Counters.Interface.WritePersistentBuffer.Reply(false, selector.Size);
+                Counters.Interface.WritePersistentBuffer.Request(0);
+                Counters.Interface.WritePersistentBuffer.Reply(false);
                 SendReply(*ev, std::make_unique<TEvWritePersistentBufferResult>(
                     NKikimrBlobStorage::NDDisk::TReplyStatus::INCORRECT_REQUEST,
                     "one checksum per aligned 4 KiB block is required"));
                 return;
             }
+        } else {
+            // Drop sender checksums before duplicate detection or either write path sees them.
+            record.ClearChecksums();
         }
         if (selector.Size > TPersistentBufferLsnRecordHeader::MaxSectorsPerBufferRecord * SectorSize) {
-            Counters.Interface.WritePersistentBuffer.Request(selector.Size);
-            Counters.Interface.WritePersistentBuffer.Reply(false, selector.Size);
+            Counters.Interface.WritePersistentBuffer.Request(0);
+            Counters.Interface.WritePersistentBuffer.Reply(false);
             YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::Handle(TEvWritePersistentBuffer) persistent buffer write limit",
                 {"marker", "BSPB"},
                 {"PBufferId", SelfId()},
@@ -1574,8 +1512,8 @@ namespace NKikimr::NDDisk {
             const TRope& payload = ev->Get()->GetPayload(*instr.PayloadId);
             if (const auto result = ValidatePayloadChecksums(record, payload)) {
                 const bool isCorrupted = result->Status == NKikimrBlobStorage::NDDisk::TReplyStatus::CORRUPTED;
-                Counters.Interface.WritePersistentBuffer.Request(selector.Size);
-                Counters.Interface.WritePersistentBuffer.Reply(false, selector.Size);
+                Counters.Interface.WritePersistentBuffer.Request(0);
+                Counters.Interface.WritePersistentBuffer.Reply(false);
                 if (isCorrupted) {
                     Counters.Checksums.ChecksumMismatch->Inc();
                 }
@@ -1668,8 +1606,6 @@ namespace NKikimr::NDDisk {
             {"generation", creds.Generation},
             {"lsn", lsn});
 
-        Counters.Interface.ReadPersistentBuffer.Request(selector.Size);
-
         auto span = NWilson::TSpan(TWilson::DDiskTopLevel, std::move(ev->TraceId), "DDisk.ReadPersistentBuffer",
                 NWilson::EFlags::NONE, TActivationContext::ActorSystem());
         NPrivate::AddMessageWaitAttributes(span);
@@ -1682,6 +1618,7 @@ namespace NKikimr::NDDisk {
 
         auto it = PersistentBuffers.find({creds.TabletId, generation, static_cast<ui8>(creds.DirectBlockGroupIndex)});
         if (it == PersistentBuffers.end()) {
+            Counters.Interface.ReadPersistentBuffer.Request(selector.Size);
             Counters.Interface.ReadPersistentBuffer.Reply(false, selector.Size);
             span.End();
             SendReply(*ev, std::make_unique<TEvReadPersistentBufferResult>(
@@ -1692,6 +1629,7 @@ namespace NKikimr::NDDisk {
 
         auto jt = buffer.Records.find(lsn);
         if (jt == buffer.Records.end()) {
+            Counters.Interface.ReadPersistentBuffer.Request(selector.Size);
             Counters.Interface.ReadPersistentBuffer.Reply(false, selector.Size);
             span.End();
             SendReply(*ev, std::make_unique<TEvReadPersistentBufferResult>(
@@ -1708,12 +1646,15 @@ namespace NKikimr::NDDisk {
 
         if (pr.OffsetInBytes > selector.OffsetInBytes ||
             pr.OffsetInBytes + pr.Size < selector.Size + selector.OffsetInBytes) {
-            Counters.Interface.ReadPersistentBuffer.Reply(false, selector.Size);
+            Counters.Interface.ReadPersistentBuffer.Request(0);
+            Counters.Interface.ReadPersistentBuffer.Reply(false);
             span.End();
             SendReply(*ev, std::make_unique<TEvReadPersistentBufferResult>(
                 NKikimrBlobStorage::NDDisk::TReplyStatus::INCORRECT_REQUEST, "Selector range is out of record bounds"));
             return;
         }
+
+        Counters.Interface.ReadPersistentBuffer.Request(selector.Size);
 
         ui64 operationCookie = NextCookie++;
         auto [inflightIt, inserted] = PersistentBufferDiskOperationInflight.try_emplace(operationCookie, TPersistentBufferDiskOperationInFlight{
@@ -1735,7 +1676,6 @@ namespace NKikimr::NDDisk {
             .PartsCount = 0,
             .Sectors = pr.Sectors,
             .DirectBlockGroupIndex = static_cast<ui8>(creds.DirectBlockGroupIndex),
-            .ChecksumsDisabled = pr.ChecksumsDisabled,
         });
         pr.ReadInflight.insert(operationCookie);
         if (pr.ReadInflight.size() > 1) {
@@ -1838,21 +1778,8 @@ namespace NKikimr::NDDisk {
         PersistentBufferDiskOperationInflight.erase(inflightIt);
     }
 
-    ui64 TDDiskActor::CalcPersistentBufferInMemoryCacheSize() {
-        ui64 res = 0;
-        for (auto& [_, v] : PersistentBuffers) {
-            for (auto& [__, r] : v.Records) {
-                if (r.Size == r.Data.size()) {
-                    res += r.Size;
-                }
-            }
-        }
-        return res;
-    }
-
     void TDDiskActor::SanitizePersistentBufferInMemoryCache() {
         while (PersistentBufferInMemoryCacheSize > PersistentBufferFormat.MaxInMemoryCache) {
-            Y_DEBUG_ABORT_UNLESS(PersistentBufferInMemoryCacheSize == CalcPersistentBufferInMemoryCacheSize());
             auto recordIt = PersistentBuffersInMemoryCacheUptime.begin();
             Y_ABORT_UNLESS(recordIt != PersistentBuffersInMemoryCacheUptime.end());
             auto lsnIt = recordIt->second.begin();
@@ -1860,6 +1787,7 @@ namespace NKikimr::NDDisk {
             auto& pb = PersistentBuffers.at({lsnIt->TabletId, lsnIt->Generation, lsnIt->DirectBlockGroupIndex});
             auto& pr = pb.Records.at(lsnIt->Lsn);
             Y_ABORT_UNLESS(pr.Data.size() == pr.Size);
+            Y_ABORT_UNLESS(PersistentBufferInMemoryCacheSize >= pr.Size);
             PersistentBufferInMemoryCacheSize -= pr.Size;
             *Counters.PersistentBuffer.InMemoryCacheSize = PersistentBufferInMemoryCacheSize;
             recordIt->second.erase(lsnIt);
@@ -1873,7 +1801,6 @@ namespace NKikimr::NDDisk {
     void TDDiskActor::SanitizePersistentBufferInMemoryCache(ui64 tabletId, ui32 generation, ui64 lsn, TPersistentBuffer::TRecord& record, ui8 directBlockGroupIndex) {
         if (!record.Data.empty()) {
             Y_ABORT_UNLESS(record.Data.size() == record.Size);
-            Y_DEBUG_ABORT_UNLESS(PersistentBufferInMemoryCacheSize == CalcPersistentBufferInMemoryCacheSize());
             Y_ABORT_UNLESS(PersistentBufferInMemoryCacheSize >= record.Size);
             PersistentBufferInMemoryCacheSize -= record.Size;
             *Counters.PersistentBuffer.InMemoryCacheSize = PersistentBufferInMemoryCacheSize;
@@ -1891,20 +1818,19 @@ namespace NKikimr::NDDisk {
 
     TRope TDDiskActor::TPersistentBufferDiskOperationInFlight::TRecord::JoinData(ui32 sectorSize) {
         Y_ABORT_UNLESS(DataParts.size() == PartsCount && PartsCount > 0);
+        // Part cookies are allocated in the order of the record's Sectors, which is the order of its data,
+        // so appending each next part in cookie order restores the payload.
         while (DataParts.size() > 1) {
             auto first = DataParts.begin();
             auto second = std::next(first);
-            first->second.Insert(first->second.Begin(), std::move(second->second));
+            first->second.Insert(first->second.End(), std::move(second->second));
             DataParts.erase(second);
         }
         PartsCount = 1;
         auto& payload = DataParts.begin()->second;
         for (ui32 i = 1; i < Sectors.size(); i++) {
             auto pos = payload.Position(sectorSize * (i - 1));
-            if (ChecksumsDisabled) {
-                const ui64 originalPrefix = Sectors[i].ChecksumOrData;
-                memcpy(pos.ContiguousDataMut(), &originalPrefix, sizeof(originalPrefix));
-            } else if (Sectors[i].HasSignatureCorrection) {
+            if (Sectors[i].HasSignatureCorrection) {
                 *pos.ContiguousDataMut() = TPersistentBufferHeader::PersistentBufferHeaderSignature[0];
             }
         }
@@ -2220,12 +2146,8 @@ namespace NKikimr::NDDisk {
         memset(headerData.GetDataMut() + sizeof(TPersistentBufferBarriers), 0, SectorSize - sizeof(TPersistentBufferBarriers));
         TRope headerRope(std::move(headerData));
 
-        if (PersistentBufferFormat.EnableChecksums) {
-            ((TPersistentBufferHeader*)headerRope.Begin().ContiguousDataMut())->Checksum =
-                CalculateChecksum(headerRope.Begin(), sizeof(TPersistentBufferBarriers));
-        } else {
-            ((TPersistentBufferHeader*)headerRope.Begin().ContiguousDataMut())->Flags |= TPersistentBufferHeader::CHECKSUMS_DISABLED;
-        }
+        ((TPersistentBufferHeader*)headerRope.Begin().ContiguousDataMut())->Checksum =
+            CalculateChecksum(headerRope.Begin(), sizeof(TPersistentBufferBarriers));
 
         inflightRecord->second.OccupiedSectors.emplace_back(TPersistentBufferSectorInfo{barrier.ChunkIdx, barrier.SectorIdx, 0, 0, 0});
         const bool writeInserted = PersistentBufferBarrierWrites.emplace(
@@ -2354,12 +2276,8 @@ namespace NKikimr::NDDisk {
         memcpy(fastEraseData.GetDataMut(), &fastErase.Header, sizeof(TPersistentBufferFastErases));
         memset(fastEraseData.GetDataMut() + sizeof(TPersistentBufferFastErases), 0, SectorSize - sizeof(TPersistentBufferFastErases));
         TRope headerRope(std::move(fastEraseData));
-        if (PersistentBufferFormat.EnableChecksums) {
-            ((TPersistentBufferHeader*)headerRope.Begin().ContiguousDataMut())->Checksum =
-                CalculateChecksum(headerRope.Begin(), sizeof(TPersistentBufferFastErases));
-        } else {
-            ((TPersistentBufferHeader*)headerRope.Begin().ContiguousDataMut())->Flags |= TPersistentBufferHeader::CHECKSUMS_DISABLED;
-        }
+        ((TPersistentBufferHeader*)headerRope.Begin().ContiguousDataMut())->Checksum =
+            CalculateChecksum(headerRope.Begin(), sizeof(TPersistentBufferFastErases));
 
         inflightRecord->second.OccupiedSectors.emplace_back(TPersistentBufferSectorInfo{fastErase.ChunkIdx, fastErase.SectorIdx, 0, 0, 0});
         auto chunkOffset = fastErase.SectorIdx * SectorSize;
@@ -2424,8 +2342,7 @@ namespace NKikimr::NDDisk {
                 if (it != PersistentBufferDiskOperationInflight.end()) {
                     it->second.Status = NKikimrBlobStorage::NDDisk::TReplyStatus::MISSING_RECORD;
                     it->second.ErrorMessage = "Record is erased during read operation inflight";
-                    ReplyReadPersistentBuffer(readCookie);
-                    PersistentBufferDiskOperationInflight.erase(it);
+                    ReplyReadPersistentBuffer(readCookie); // erases the inflight entry
                 }
             }
 
@@ -3007,27 +2924,21 @@ namespace NKikimr::NDDisk {
         ProcessListPersistentBuffer(ev->Get()->Ev, ev->Get()->RetriesLeft);
     }
 
-    TString TDDiskActor::PersistentBufferToString() {
-        TStringBuilder sb;
-        sb << "PersistentBuffer size:" << PersistentBuffers.size() << "\n";
-        for (auto [k, v] : PersistentBuffers) {
-            sb << "  TabletId:" << k.TabletId << " DirectBlockGroupIndex:" << (ui32)k.DirectBlockGroupIndex << "\n";
-            for (auto [lsn, pr] : v.Records) {
-                sb << "    Lsn:" << lsn << " Offset:" << pr.OffsetInBytes << " Size:" << pr.Size << " Sectors: ";
-                for (auto sector : pr.Sectors) {
-                    sb << " " << sector.ChunkIdx << ":" << sector.SectorIdx << " ";
-                }
-                sb  << "\n";
-            }
-        }
-        return sb;
-    }
+
 
     double TDDiskActor::GetPersistentBufferFreeSpace() {
+        // The buffer may own more chunks than MaxChunks (MaxChunks was lowered across a restart or
+        // InitChunks > MaxChunks), so the capacity is never less than what is already owned and the
+        // unallocated part must not wrap around.
+        const ui64 ownedChunks = PersistentBufferSpaceAllocator.OwnedChunks.size();
+        const ui64 capacityChunks = Max<ui64>(PersistentBufferFormat.MaxChunks, ownedChunks);
+        const double totalSectors = static_cast<double>(capacityChunks) * SectorInChunk;
+        if (totalSectors == 0) {
+            return 0.0;
+        }
         double freeSpace = PersistentBufferSpaceAllocator.GetFreeSpace();
-        ui32 ownedChunks = PersistentBufferSpaceAllocator.OwnedChunks.size();
-        freeSpace += (PersistentBufferFormat.MaxChunks - ownedChunks) * SectorInChunk;
-        freeSpace /= (PersistentBufferFormat.MaxChunks * SectorInChunk);
+        freeSpace += static_cast<double>(capacityChunks - ownedChunks) * SectorInChunk;
+        freeSpace /= totalSectors;
         Y_ABORT_UNLESS(freeSpace >= 0 && freeSpace <= 1);
         return freeSpace;
     }

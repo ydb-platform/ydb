@@ -88,6 +88,10 @@ namespace NKikimr::NStorage {
             return;
         }
 
+        if (!donorMode && EjectedGroups.contains(vdisk.GetGroupId())) {
+            return; // its group is gone, only the destruction of this slot is yet to come
+        }
+
         // A record that asks for a wipe is a command, not a configuration to run with: it carries the settings of the
         // moment the wipe was requested. BS_CONTROLLER answers the WIPED report with a fresh record, and the VDisk
         // starts from that one, so settings changed during the wipe (e.g. the heap allocator one) are not lost.
@@ -195,7 +199,7 @@ namespace NKikimr::NStorage {
 
             // create fake group info
             groupInfo = MakeIntrusive<TBlobStorageGroupInfo>(std::move(topology), std::move(dyn),
-                vdisk.Config.GetStoragePoolName(), Nothing(), deviceType);
+                vdisk.Config.GetStoragePoolName(), Nothing(), deviceType, vdisk.Config.GetGroupSizeInUnits());
         }
 
         const auto kind = vdisk.Config.HasVDiskKind() ? vdisk.Config.GetVDiskKind() : NKikimrBlobStorage::TVDiskKind::Default;
@@ -218,9 +222,10 @@ namespace NKikimr::NStorage {
             donors.emplace_back(slotId);
         }
 
+        const bool actorReadOnly = readOnly || pdisk.Record.GetReadOnly();
         TVDiskConfig::TBaseInfo baseInfo(vdiskId, pdiskServiceId, pdiskGuid, vslotId.PDiskId, deviceType,
             vslotId.VDiskSlotId, kind, NextLocalPDiskInitOwnerRound(), groupInfo->GetStoragePoolName(), donorMode,
-            donorDiskIds, scrubCookie, whiteboardInstanceGuid, readOnly);
+            donorDiskIds, scrubCookie, whiteboardInstanceGuid, actorReadOnly);
 
         std::unique_ptr<IActor> actor;
         auto *as = TActivationContext::ActorSystem();
@@ -251,6 +256,9 @@ namespace NKikimr::NStorage {
                 if (Cfg->DDiskConfig->HasDevNullMode()) {
                     ddiskConfig.DevNullMode = Cfg->DDiskConfig->GetDevNullMode();
                 }
+                if (const auto periodMs = Cfg->DDiskConfig->GetHealthReportPeriodMilliseconds()) {
+                    ddiskConfig.HealthReportPeriod = TDuration::MilliSeconds(periodMs);
+                }
             }
             if (Cfg->PBufferConfig) {
                 if (Cfg->PBufferConfig->HasInitChunks()) {
@@ -263,10 +271,26 @@ namespace NKikimr::NStorage {
                     pbufferFormat.MaxInMemoryCache = Cfg->PBufferConfig->GetMaxInMemoryCache();
                 }
                 if (Cfg->PBufferConfig->HasMaxChunkRestoreInflight()) {
-                    pbufferFormat.MaxChunkRestoreInflight = Cfg->PBufferConfig->GetMaxChunkRestoreInflight();
+                    auto newValue = Cfg->PBufferConfig->GetMaxChunkRestoreInflight();
+                    if (newValue == 0) {
+                        YDB_LOG_ERROR("MaxChunkRestoreInflight value should be positive, using default",
+                            {"marker", "NW126"},
+                            {"MaxChunkRestoreInflight", newValue},
+                            {"Default", pbufferFormat.MaxChunkRestoreInflight});
+                    } else {
+                        pbufferFormat.MaxChunkRestoreInflight = newValue;
+                    }
                 }
                 if (Cfg->PBufferConfig->HasUpdateFreeSpaceInfoMilliseconds()) {
-                    pbufferFormat.UpdateFreeSpaceInfoMilliseconds = Cfg->PBufferConfig->GetUpdateFreeSpaceInfoMilliseconds();
+                    auto newValue = Cfg->PBufferConfig->GetUpdateFreeSpaceInfoMilliseconds();
+                    if (newValue == 0) {
+                        YDB_LOG_ERROR("UpdateFreeSpaceInfoMilliseconds value should be positive, using default",
+                            {"marker", "NW127"},
+                            {"UpdateFreeSpaceInfoMilliseconds", newValue},
+                            {"Default", pbufferFormat.UpdateFreeSpaceInfoMilliseconds});
+                    } else {
+                        pbufferFormat.UpdateFreeSpaceInfoMilliseconds = newValue;
+                    }
                 }
                 if (Cfg->PBufferConfig->HasPerTabletStorageLimit()) {
                     pbufferFormat.PerTabletStorageLimit = Cfg->PBufferConfig->GetPerTabletStorageLimit();
@@ -294,9 +318,6 @@ namespace NKikimr::NStorage {
                 }
                 if (Cfg->PBufferConfig->HasListPersistentBufferRetryPeriodMilliseconds()) {
                     pbufferFormat.ListPersistentBufferRetryPeriodMilliseconds = Cfg->PBufferConfig->GetListPersistentBufferRetryPeriodMilliseconds();
-                }
-                if (Cfg->PBufferConfig->HasEnableChecksums()) {
-                    pbufferFormat.EnableChecksums = Cfg->PBufferConfig->GetEnableChecksums();
                 }
                 if (Cfg->PBufferConfig->HasRegistrationTimeoutMilliseconds()) {
                     pbufferFormat.RegistrationTimeoutMilliseconds = Cfg->PBufferConfig->GetRegistrationTimeoutMilliseconds();
@@ -398,6 +419,7 @@ namespace NKikimr::NStorage {
             vdiskConfig->VolatilePhantomFlagStorageBlobSizeLimit = VolatilePhantomFlagStorageBlobSizeLimitBytes;
             vdiskConfig->EnableChecksumReadValidationOnVDisk = EnableChecksumReadValidationOnVDisk;
             vdiskConfig->EnableChecksumWriteValidationOnVDisk = EnableChecksumWriteValidationOnVDisk;
+            vdiskConfig->EnableVDiskSectorPreparation = EnableVDiskSectorPreparation;
             vdiskConfig->EnableChunkKeeper = EnableChunkKeeper;
             vdiskConfig->SpaceReportPeriodSeconds = SpaceReportPeriodSeconds;
 
@@ -451,9 +473,13 @@ namespace NKikimr::NStorage {
             const ui32 numLeadingDisks = vdisk.Config.HasVDiskHeapAllocatorNumLeadingDisks()
                 ? vdisk.Config.GetVDiskHeapAllocatorNumLeadingDisks()
                 : VDiskHeapAllocatorNumLeadingDisks;
-            const ui32 heapOrderNumber = groupInfo->GetOrderNumber(TVDiskIdShort(vdiskId));
+            const ui32 btreeLeadingDisks = vdisk.Config.HasVDiskFreshLogoBlobBTreeNumLeadingDisks()
+                ? vdisk.Config.GetVDiskFreshLogoBlobBTreeNumLeadingDisks()
+                : VDiskFreshLogoBlobBTreeNumLeadingDisks;
+            const ui32 orderNumber = groupInfo->GetOrderNumber(TVDiskIdShort(vdiskId));
+            vdiskConfig->UseFreshLogoBlobBTree = orderNumber < btreeLeadingDisks;
             vdiskConfig->UseHeapAllocator = Cfg->FeatureFlags->GetEnableVDiskHeapAllocator()
-                && heapOrderNumber < numLeadingDisks;
+                && orderNumber < numLeadingDisks;
 
             // issue initial report to whiteboard before creating actor to avoid races
             Send(WhiteboardId, new NNodeWhiteboard::TEvWhiteboard::TEvVDiskStateUpdate(vdiskId, groupInfo->GetStoragePoolName(),
@@ -539,8 +565,28 @@ namespace NKikimr::NStorage {
         }
     }
 
-    void TNodeWarden::ApplyServiceSetVDisks(const NKikimrBlobStorage::TNodeWardenServiceSet& serviceSet) {
+    void TNodeWarden::ApplyServiceSetVDisks(const NKikimrBlobStorage::TNodeWardenServiceSet& serviceSet, bool isStatic) {
+        THashMap<TPDiskKey, ui64> pdiskGuids;
+        if (!isStatic) {
+            for (const auto& pdisk : StaticServices.GetPDisks()) {
+                pdiskGuids.emplace(pdisk, pdisk.GetPDiskGuid());
+            }
+            for (const auto& pdisk : DynamicServices.GetPDisks()) {
+                pdiskGuids.emplace(pdisk, pdisk.GetPDiskGuid());
+            }
+        }
         for (const auto& vdisk : serviceSet.GetVDisks()) {
+            const auto& loc = vdisk.GetVDiskLocation();
+            if (!isStatic && loc.GetNodeID() == LocalNodeId && !vdisk.GetDoDestroy() && !vdisk.GetDoWipe()
+                    && vdisk.GetEntityStatus() != NKikimrBlobStorage::DESTROY) {
+                const auto it = pdiskGuids.find(TPDiskKey(loc.GetNodeID(), loc.GetPDiskID()));
+                if (it == pdiskGuids.end() || it->second != loc.GetPDiskGuid()) {
+                    YDB_LOG_NOTICE("Ignoring VDisk with unknown or superseded PDisk identity",
+                        {"marker", "NW125"}, {"vdisk", vdisk});
+                    ControllerServicesDropped = true;
+                    continue;
+                }
+            }
             ApplyLocalVDiskInfo(vdisk);
         }
     }
@@ -555,6 +601,7 @@ namespace NKikimr::NStorage {
         // 5. Making VDisk a donor one.
         // 6. Updating VDisk generation when modifying group.
         // 7. Putting VDisk into or out of read-only
+        // 8. Refreshing the VDisk settings, including the group size for donors.
         //
         // The main idea of this command is when VDisk is created, it does not change its configuration. It may be
         // wiped out several times, it may become a donor or read-only and then it may be destroyed. That is a possible life cycle
@@ -604,7 +651,9 @@ namespace NKikimr::NStorage {
         }
 
         const TPDiskKey pdiskKey(vslotId.NodeId, vslotId.PDiskId);
-        const bool pdiskMissing = !LocalPDisks.contains(pdiskKey);
+        const auto pdiskIt = LocalPDisks.find(pdiskKey);
+        const bool pdiskMissing = pdiskIt == LocalPDisks.end()
+            || pdiskIt->second.Record.GetPDiskGuid() != loc.GetPDiskGuid();
         if (vdisk.GetDoDestroy() || vdisk.GetEntityStatus() == NKikimrBlobStorage::EEntityStatus::DESTROY) {
             if (record.UnderlyingPDiskDestroyed || pdiskMissing) {
                 PoisonLocalVDisk(record);
@@ -631,6 +680,15 @@ namespace NKikimr::NStorage {
         } else if (record.RuntimeData->DonorMode < record.Config.HasDonorMode() || record.RuntimeData->ReadOnly != record.Config.GetReadOnly()) {
             PoisonLocalVDisk(record);
             StartLocalVDiskActor(record);
+        } else if (record.RuntimeData->DonorMode && vdisk.HasGroupSizeInUnits()) {
+            auto& runtime = *record.RuntimeData;
+            if (runtime.GroupInfo->GroupSizeInUnits != vdisk.GetGroupSizeInUnits()) {
+                const TVDiskID donorId = record.GetVDiskId();
+                auto info = MakeIntrusive<TBlobStorageGroupInfo>(runtime.GroupInfo, donorId, TActorId());
+                info->GroupSizeInUnits = vdisk.GetGroupSizeInUnits();
+                runtime.GroupInfo = std::move(info);
+                Send(runtime.ServiceId, new TEvVGenerationChange(donorId, runtime.GroupInfo));
+            }
         }
     }
 
@@ -726,8 +784,9 @@ namespace NKikimr::NStorage {
         if (!vdisk.RuntimeData) {
             return;
         }
-        if (newInfo->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::DONE) {
-            return; // group is decomitted, VDisks will be deleted soon
+        if (newInfo->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::DONE || !newInfo->GetTotalVDisksNum()) {
+            // group has no VDisks anymore (it is decommitted, or it has lost its inline pile), they will be deleted soon
+            return;
         }
 
         TIntrusivePtr<TBlobStorageGroupInfo>& currentInfo = vdisk.RuntimeData->GroupInfo;
@@ -738,6 +797,17 @@ namespace NKikimr::NStorage {
 
         if (newInfo->GetActorId(orderNumber) != vdiskServiceId) {
             // this disk is in donor mode, we don't care about generation change; donor modes are operated by BSC solely
+            return;
+        }
+
+        ui32 failRealm = vdisk.GetVDiskId().FailRealm;
+        bool wasFailed = currentInfo->IsFailRealmExcluded(failRealm);
+        bool isFailed = newInfo->IsFailRealmExcluded(failRealm);
+        if (wasFailed != isFailed) {
+            PoisonLocalVDisk(vdisk);
+            // Keep receiving group updates while the previous incarnation is shutting down.
+            Groups.at(vdisk.GetGroupId()).VDisksOfGroup.PushBack(&vdisk);
+            StartLocalVDiskActor(vdisk);
             return;
         }
 

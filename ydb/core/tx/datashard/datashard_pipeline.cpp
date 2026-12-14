@@ -48,6 +48,8 @@ TPipeline::~TPipeline()
 
 void TPipeline::Reset() {
     ImmediateOps.clear();
+    Self->SetCounter(COUNTER_IMMEDIATE_TX_IN_FLY, 0);
+    Self->SetCounter(COUNTER_IMMEDIATE_WRITE_TX_IN_FLY, 0);
     ActiveOps.clear();
     ActivePlannedOps.clear();
     DataTxCache.clear();
@@ -113,13 +115,18 @@ void TPipeline::UpdateConfig(NIceDb::TNiceDb& db, const NKikimrSchemeOp::TPipeli
 bool TPipeline::AddImmediateOp(TOperation::TPtr op)
 {
     auto p = ImmediateOps.emplace(op->GetTxId(), op);
+    if (p.second && !op->IsReadOnly()) {
+        Self->IncCounter(COUNTER_IMMEDIATE_WRITE_TX_IN_FLY);
+    }
     Self->SetCounter(COUNTER_IMMEDIATE_TX_IN_FLY, ImmediateOps.size());
     return p.second;
 }
 
 void TPipeline::RemoveImmediateOp(TOperation::TPtr op)
 {
-    ImmediateOps.erase(op->GetTxId());
+    if (ImmediateOps.erase(op->GetTxId()) && !op->IsReadOnly()) {
+        Self->DecCounter(COUNTER_IMMEDIATE_WRITE_TX_IN_FLY);
+    }
     Self->SetCounter(COUNTER_IMMEDIATE_TX_IN_FLY, ImmediateOps.size());
 }
 
@@ -1240,6 +1247,13 @@ ui64 TPipeline::OutdatedCleanupStep() const
     return LastPlannedTx.Step;
 }
 
+ui64 TPipeline::AllowedSchemaStep() const {
+    // Database freeze may advance the write edge beyond the mediator step for
+    // its final resolved record. Every planned write after thaw must respect
+    // the same floor as immediate writes, including after a reboot.
+    return Max(LastPlannedTx.Step + 1, Self->SnapshotManager.GetImmediateWriteEdge().Step + 1);
+}
+
 ui64 TPipeline::AllowedDataStep() const
 {
     ui64 latestStep = 0;
@@ -1249,7 +1263,7 @@ ui64 TPipeline::AllowedDataStep() const
     }
 
     return Max(
-        LastPlannedTx.Step + 1,
+        AllowedSchemaStep(),
         latestStep ? latestStep + 1 : TAppData::TimeProvider->Now().MilliSeconds());
 }
 
@@ -1278,18 +1292,29 @@ ui64 TPipeline::GetScanTxCompleteLag(ui64 timecastStep) const
     return GetTxCompleteLag(EOperationKind::ReadTable, timecastStep);
 }
 
-void TPipeline::ProposeTx(TOperation::TPtr op, const TStringBuf &txBody, TTransactionContext &txc, const TActorContext &ctx)
+void TPipeline::ProposeTx(TActiveTransaction& op, TTransactionContext& txc, const TActorContext& ctx)
+{
+    ProposeTxImpl(op, txc, ctx);
+}
+
+void TPipeline::ProposeTx(TWriteOperation& op, TTransactionContext& txc, const TActorContext& ctx)
+{
+    ProposeTxImpl(op, txc, ctx);
+}
+
+template <typename TOp>
+void TPipeline::ProposeTxImpl(TOp& op, TTransactionContext& txc, const TActorContext& ctx)
 {
     NIceDb::TNiceDb db(txc.DB);
-    SetProposed(op->GetTxId(), op->GetTarget());
-    if (!op->HasVolatilePrepareFlag()) {
-        PreserveSchema(db, op->GetMaxStep());
+    SetProposed(op.GetTxId(), op.GetTarget());
+    if (!op.HasVolatilePrepareFlag()) {
+        PreserveSchema(db, op.GetMaxStep());
     }
-    Self->TransQueue.ProposeTx(db, op, op->GetTarget(), txBody);
+    Self->TransQueue.ProposeTx(db, op, op.GetTarget());
 
-    if (Self->IsStopping() && op->GetTarget()) {
+    if (Self->IsStopping() && op.GetTarget()) {
         // Send notification if we prepared a tx while shard was stopping
-        op->OnStopping(*Self, ctx);
+        op.OnStopping(*Self, ctx);
     }
 }
 
@@ -1590,7 +1615,11 @@ TOperation::TPtr TPipeline::BuildOperation(TEvDataShard::TEvProposeTransaction::
             return tx;
         }
 
-        if (tx->GetSnapshotTx().HasCreateVolatileSnapshot()) {
+        if (tx->GetSnapshotTx().HasChecksumCheckpoint()) {
+            tx->SetProposeBlockerFlag();
+            tx->SetGlobalReaderFlag();
+            tx->SetGlobalWriterFlag();
+        } else if (tx->GetSnapshotTx().HasCreateVolatileSnapshot()) {
             tx->SetReadOnlyFlag();
             tx->SetGlobalReaderFlag();
         } else if (tx->GetSnapshotTx().HasDropVolatileSnapshot()) {
@@ -1882,6 +1911,10 @@ TOperation::TPtr TPipeline::BuildOperation(NEvents::TDataEvents::TEvWrite::TPtr&
             if (Config.DirtyImmediate())
                 writeOp->SetForceDirtyFlag();
         }
+    }
+
+    if (writeTx->IsReadOnlyPrepare(Self->GetSysLocks())) {
+        writeOp->SetFlag(TTxFlags::ReadOnlyPrepare);
     }
 
     return writeOp;
@@ -2675,4 +2708,3 @@ void TPipeline::ProvideGlobalTxId(const TOperation::TPtr& op, ui64 globalTxId) {
 
 
 #undef YDB_LOG_THIS_FILE_COMPONENT
-

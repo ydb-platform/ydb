@@ -1,7 +1,9 @@
 #include <ydb/library/actors/core/event_pb.h>
 #include <ydb/library/actors/core/events.h>
+#include <ydb/library/actors/interconnect/event_destructor.h>
 #include <ydb/library/actors/interconnect/v2_event_serializer.h>
 #include <ydb/library/actors/interconnect/v2_serialize_window.h>
+#include <ydb/library/actors/protos/interconnect.pb.h>
 #include <ydb/library/actors/protos/unittests.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -13,9 +15,52 @@ namespace {
     constexpr size_t MaxWindow = 64 * 1024;
 
     struct TEvPayload: TEventPB<TEvPayload, TMessageWithPayload, EventSpaceBegin(TEvents::ES_PRIVATE)> {};
+
+    // Counts objects released as the two socket windows are committed independently.
+    class TCountingEventDestructor final : public IEventDestructor {
+    public:
+        ui64 GetAndResetDestroyEventsCycles() override {
+            return 0;
+        }
+
+        void DestroyEvent(
+                std::unique_ptr<IEventBase> event,
+                TIntrusivePtr<TEventSerializedData> buffer) override {
+            ObjectsDestroyed += bool(event) + bool(buffer);
+        }
+
+        size_t ObjectsDestroyed = 0;
+    };
 }
 
 Y_UNIT_TEST_SUITE(InterconnectV2SerializeWindow) {
+
+    Y_UNIT_TEST(PingGetsExactlyOneChunkOfMainCredit) {
+        NActorsInterconnect::TSystemPayloadV2 ping;
+        ping.AddRequests()->MutablePingResponse()->SetWallClock(1'800'000'000'000'000);
+        const size_t frameSize = sizeof(TEventSerializer::TChunkHeader) + ping.ByteSizeLong();
+        for (bool xdc : {false, true}) {
+            for (size_t room : {size_t{0}, frameSize - 1}) {
+                TEventSerializer serializer(false, xdc);
+                auto ev = std::make_unique<TEvPayload>();
+                ev->Record.SetMeta(TString(MinWindow, 'x'));
+                serializer.Push(std::make_unique<IEventHandle>(TActorId(2, 0, 1, 0), TActorId(1, 0, 1, 0), ev.release()));
+                serializer.Push(ping);
+                serializer.Push(ping);
+
+                TRcBuf mainBuffer = TRcBuf::Uninitialized(MinWindow), xdcBuffer = TRcBuf::Uninitialized(MinWindow);
+                std::vector<TContiguousSpan> mainSpans, xdcSpans;
+                for (size_t sent = 1; sent <= 2; ++sent) {
+                    UNIT_ASSERT_VALUES_EQUAL(serializer.ProduceOutputStream(mainBuffer, &mainSpans,
+                        xdc ? &xdcBuffer : nullptr, xdc ? &xdcSpans : nullptr, room, xdc ? MinWindow : 0), frameSize);
+                    UNIT_ASSERT_VALUES_EQUAL(serializer.GetCumulativeProducedMain(), sent * frameSize);
+                    UNIT_ASSERT_VALUES_EQUAL(serializer.GetCumulativeProducedXdc(), 0);
+                    UNIT_ASSERT_VALUES_EQUAL(serializer.HasOutOfBandTraffic(), sent == 1);
+                    UNIT_ASSERT(serializer.IsTrafficPending());
+                }
+            }
+        }
+    }
 
     Y_UNIT_TEST(StartsAtMaxAndReportsRemaining) {
         TSerializeWindow window(MinWindow, MaxWindow);
@@ -49,6 +94,23 @@ Y_UNIT_TEST_SUITE(InterconnectV2SerializeWindow) {
         window.CompleteWrite(mainBefore / 2, mainBefore, /*xdc=*/ false);
         UNIT_ASSERT_VALUES_EQUAL(window.GetMainSize(), mainBefore - MinWindow);
         UNIT_ASSERT_VALUES_EQUAL(window.GetXdcSize(), xdcBefore - MinWindow);
+    }
+
+    Y_UNIT_TEST(PipelinedCompressedWritesRecoverWindow) {
+        TSerializeWindow window(MinWindow, 2 * MinWindow, /*hasXdc=*/true);
+        for (bool xdc : {false, true}) {
+            const auto target = [&] { return xdc ? window.GetXdcSize() : window.GetMainSize(); };
+            window.CompleteWrite(64, 128, xdc, 2 * MinWindow);
+            UNIT_ASSERT_VALUES_EQUAL(target(), MinWindow);
+
+            // A half-window batch on its own gives no signal to grow.
+            window.CompleteWrite(128, 128, xdc, MinWindow / 2);
+            UNIT_ASSERT_VALUES_EQUAL(target(), MinWindow);
+
+            // The same write succeeds while the next half-window batch is already queued.
+            window.CompleteWrite(128, 128, xdc, MinWindow);
+            UNIT_ASSERT_VALUES_EQUAL(target(), 2 * MinWindow);
+        }
     }
 
     Y_UNIT_TEST(FullTargetWriteGrowsBack) {
@@ -100,7 +162,7 @@ Y_UNIT_TEST_SUITE(InterconnectV2SerializeWindow) {
 
             TRcBuf mainBuffer;
             TRcBuf xdcBuffer;
-            size_t eventsCommitted = 0;
+            TCountingEventDestructor eventDestructor;
             size_t mainUnsent = 0;
             size_t xdcUnsent = 0;
             for (size_t batch = 0; serializer.IsTrafficPending() || mainUnsent || xdcUnsent; ++batch) {
@@ -126,23 +188,20 @@ Y_UNIT_TEST_SUITE(InterconnectV2SerializeWindow) {
 
                 UNIT_ASSERT(mainUnsent || xdcUnsent || !serializer.IsTrafficPending());
 
-                std::vector<std::unique_ptr<IEventBase>> events;
-                std::vector<TIntrusivePtr<TEventSerializedData>> buffers;
                 // Complete one stream at a time so a short XDC write cannot move the main cap.
                 if (xdcUnsent) {
                     const size_t n = Min(xdcUnsent, window.GetXdcSize());
                     window.CompleteWrite(n, n, /*xdc=*/ true);
-                    serializer.CommitProducedBytes(0, n, nullptr, &events, &buffers);
+                    serializer.CommitProducedBytes(0, n, nullptr, &eventDestructor);
                     xdcUnsent -= n;
                 } else if (mainUnsent) {
                     const size_t n = Min(mainUnsent, window.GetMainSize());
                     window.CompleteWrite(n, n, /*xdc=*/ false);
-                    serializer.CommitProducedBytes(n, 0, nullptr, &events, &buffers);
+                    serializer.CommitProducedBytes(n, 0, nullptr, &eventDestructor);
                     mainUnsent -= n;
                 }
-                eventsCommitted += events.size() + buffers.size();
             }
-            UNIT_ASSERT_VALUES_EQUAL(eventsCommitted, NumEvents);
+            UNIT_ASSERT_VALUES_EQUAL(eventDestructor.ObjectsDestroyed, NumEvents);
             UNIT_ASSERT_VALUES_EQUAL(window.GetXdcSize(), MaxWindow);
             UNIT_ASSERT_VALUES_EQUAL(window.GetMainSize(), Min(MaxWindow, TSerializeWindow::MaxMainWindowWithXdc));
         }

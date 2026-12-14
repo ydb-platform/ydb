@@ -1,11 +1,13 @@
 #ifndef KIKIMR_DISABLE_S3_OPS
 
 #include "backup_restore_traits.h"
+#include "datashard_common_upload.h"
 #include "datashard_impl.h"
 #include "extstorage_usage_config.h"
 #include "import_common.h"
 #include "import_s3.h"
 #include "import_s3_engine.h"
+#include "backup_table_digest.h"
 
 #include <ydb/core/tablet_flat/flat_direct_part_writer.h>
 
@@ -95,17 +97,26 @@ public:
     bool IsComplete() const { return State_ == EState::Complete; }
     bool IsPaused() const { return State_ == EState::Paused; }
     TString Error() const { return Writer ? Writer->Error() : TString(); }
-    ui32 Step() const { return Step_; }
 
     // True while a GC barrier is held on the shard that we still own: it must be
     // released with TEvS3DirectWriteAbort if the write will not be committed.
     bool NeedsAbort() const { return Step_ != Max<ui32>() && State_ != EState::HandedOff; }
 
+    THolder<TEvDataShard::TEvS3DirectWriteAbort> MakeAbort(ui64 txId) const {
+        Y_ENSURE(NeedsAbort() && Writer);
+        auto abort = MakeHolder<TEvDataShard::TEvS3DirectWriteAbort>(txId, Step_);
+        abort->YellowMoveChannels = Writer->GetYellowMoveChannels();
+        abort->YellowStopChannels = Writer->GetYellowStopChannels();
+        return abort;
+    }
+
     // Hand over the reserved writer (received in TEvS3DirectWriteBeginResult).
-    void SetWriter(THolder<TDirectPartWriter> writer, ui32 step) {
+    void SetWriter(THolder<TDirectPartWriter> writer, ui32 step, TRowVersion rowVersion) {
         Y_ENSURE(State_ == EState::Pending);
+        Y_ENSURE(rowVersion > TRowVersion::Min());
         Writer = std::move(writer);
         Step_ = step;
+        RowVersion = rowVersion;
         State_ = EState::Writing;
     }
 
@@ -115,10 +126,9 @@ public:
 
     // Feed one parsed row. Returns false if the writer rejected it (keys not
     // strictly ascending); the whole import then fails (backup dumps are sorted).
-    bool FeedRow(const TVector<TCell>& keys, const TVector<TCell>& values,
-                 TRowVersion version, const TActorContext& ctx) {
+    bool FeedRow(const TVector<TCell>& keys, const TVector<TCell>& values, const TActorContext& ctx) {
         Y_ENSURE(Writer, "FeedRow before the writer is set");
-        return Writer->AddRow(keys, values, ValueColumnIds, version, ctx);
+        return Writer->AddRow(keys, values, ValueColumnIds, RowVersion, ctx);
     }
 
     // Signal that all rows have been fed. May reach Complete immediately if there
@@ -157,6 +167,7 @@ public:
 private:
     THolder<TDirectPartWriter> Writer;
     ui32 Step_ = Max<ui32>();
+    TRowVersion RowVersion = TRowVersion::Min();
     EState State_ = EState::Pending;
     TVector<ui32> ValueColumnIds;
 };
@@ -313,13 +324,15 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
             {"logPrefix", LogPrefix()});
 
         const auto* appData = AppData();
-        this->Send(MakeResourceBrokerID(), new TEvResourceBroker::TEvSubmitTask(
-            TStringBuilder() << "Restore { " << TxId << ":" << DataShard << " }",
-            {{ 1, 0 }},
+        auto submit = MakeHolder<TEvResourceBroker::TEvSubmitTask>(
+            TStringBuilder() << "Restore { " << TxId << ":" << TabletId << " }",
+            TResourceValues{{ 1, 0 }},
             appData->DataShardConfig.GetRestoreTaskName(),
             appData->DataShardConfig.GetRestoreTaskPriority(),
             nullptr
-        ));
+        );
+        submit->SetOwner(TabletId);
+        this->Send(MakeResourceBrokerID(), submit.Release());
 
         this->Become(&TThis::StateAllocateResource);
     }
@@ -543,13 +556,19 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
             {"logPrefix", LogPrefix()},
             {"ev", ev->Get()->ToString()});
         if (!info.DataETag) {
-            this->Send(DataShard, new TEvDataShard::TEvStoreS3DownloadInfo(TxId, {
-                ETag, ProcessedBytes, WrittenBytes, WrittenRows, ProcessedChecksumState, DownloadState
-            }));
-            return;
+            return StoreDownloadInfo();
         }
 
         ProcessDownloadInfo(info, TStringBuf("DownloadInfo"), true);
+    }
+
+    void StoreDownloadInfo() {
+        if (DataDigest) {
+            DownloadState.SetDataDigest(DataDigest->GetState().Serialize());
+        }
+        this->Send(DataShard, new TEvDataShard::TEvStoreS3DownloadInfo(TxId, {
+            ETag, ProcessedBytes, WrittenBytes, WrittenRows, ProcessedChecksumState, DownloadState
+        }));
     }
 
     void ProcessDownloadInfo(const TS3Download& info, const TStringBuf marker, bool loadState = false) {
@@ -574,6 +593,23 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
             if (Checksum && !preserveLiveEngineState) {
                 Checksum->SetState(info.ProcessedChecksumState);
             }
+            if (DataDigest && !preserveLiveEngineState) {
+                DataDigest->Reset();
+                const auto& saved = DownloadState.GetDataDigest();
+                try {
+                    if (!saved.empty()) {
+                        const auto state = NYql::NDigest::TState::Deserialize(saved);
+                        Y_ENSURE(
+                            state.GetCount() == info.WrittenRows,
+                            "Table digest does not match restore progress");
+                        DataDigest->Merge(state);
+                    } else {
+                        Y_ENSURE(!info.WrittenRows, "Committed restore rows have no table digest");
+                    }
+                } catch (const std::exception& e) {
+                    return Finish(false, e.what());
+                }
+            }
             if (auto result = Engine->RestoreFromState(info.ProcessedBytes, DownloadState); !result) {
                 const TString error = TStringBuilder() << Settings.GetDataKey(DataFormat, CompressionCodec)
                     << ": failed to restore import engine state: " << result.error();
@@ -593,10 +629,23 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
         }
 
         if (!ContentLength || ProcessedBytes >= ContentLength) {
+            if (DataDigest && !WrittenRows && DownloadState.GetDataDigest().empty()) {
+                // A legacy checkpoint for an empty shard has no digest
+                return StoreDownloadInfo();
+            }
             if (!CheckChecksum()) {
                 return;
             }
             return Finish();
+        }
+
+        if (DirectPartImportEnabled && DirectImport->State() == TDirectImportWriter::EState::Pending
+            && (info.ProcessedBytes || info.WrittenRows))
+        {
+            // Direct imports only checkpoint after attachment. A partial
+            // checkpoint belongs to the legacy upload path, even if the flag changed.
+            DirectPartImportEnabled = false;
+            DirectImport.Reset();
         }
 
         if (DirectPartImportEnabled && DirectImport->State() == TDirectImportWriter::EState::Pending) {
@@ -725,8 +774,14 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
             }
 
             if (DirectPartImportEnabled) {
+                if (auto error = CheckUploadKeySizeLimit(keys)) {
+                    return std::unexpected(std::move(error));
+                }
+                if (auto error = CheckUploadValueSizeLimit(values)) {
+                    return std::unexpected(std::move(error));
+                }
                 auto ctx = TActivationContext::AsActorContext();
-                if (!DirectImport->FeedRow(keys, values, TRowVersion::Min(), ctx)) {
+                if (!DirectImport->FeedRow(keys, values, ctx)) {
                     TString error = DirectImport->Error();
                     return std::unexpected(error.empty()
                         ? TString("failed to add row to direct import writer")
@@ -734,6 +789,16 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
                 }
             } else {
                 RequestBuilder.AddRow(keys, values);
+            }
+
+            if (DataDigest) {
+                DigestCells.assign(keys.begin(), keys.end());
+                DigestCells.insert(DigestCells.end(), values.begin(), values.end());
+                try {
+                    DataDigest->AddRow(DigestCells);
+                } catch (const std::exception& e) {
+                    return std::unexpected(TString(e.what()));
+                }
             }
 
             return {};
@@ -759,7 +824,16 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
         case IImportS3Engine::EDataStatus::Ready: {
             Y_ENSURE(!PendingBatchId, "new import batch while another batch is in flight");
             ProcessedBytes = result->Batch.ProcessedBytesAfter;
-            DownloadState = std::move(result->Batch.DownloadStateAfter);
+            auto& checkpoint = result->Batch.DownloadStateAfter;
+            if (DataDigest) {
+                if (result->Batch.Checkpoint) {
+                    checkpoint.SetDataDigest(DataDigest->GetState().Serialize());
+                } else if (DownloadState.HasDataDigest()) {
+                    // A partial batch is replayed after restart with the previous checkpoint
+                    checkpoint.SetDataDigest(std::move(*DownloadState.MutableDataDigest()));
+                }
+            }
+            DownloadState = std::move(checkpoint);
             WrittenBytes += result->Batch.DataBytes;
             WrittenRows += result->Batch.Rows;
             PendingBatchId = result->Batch.Id;
@@ -842,7 +916,7 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
                 << ": cannot begin direct part write: " << msg->Error);
         }
 
-        DirectImport->SetWriter(std::move(msg->Writer), msg->Step);
+        DirectImport->SetWriter(std::move(msg->Writer), msg->Step, msg->RowVersion);
         Process();
     }
 
@@ -895,6 +969,9 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
         info.WrittenRows = WrittenRows;
         info.ProcessedChecksumState = ProcessedChecksumState;
         info.DownloadState = DownloadState;
+        if (DataDigest) {
+            info.DownloadState.SetDataDigest(DataDigest->GetState().Serialize());
+        }
 
         YDB_LOG_INFO("[Import] Direct import completed",
             {"logPrefix", LogPrefix()},
@@ -913,13 +990,23 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
         auto* msg = ev->Get();
         if (!msg->Success) {
             return Finish(false, TStringBuilder() << Settings.GetDataKey(DataFormat, CompressionCodec)
-                << ": cannot attach direct part: " << msg->Error);
+                << ": direct part write failed: " << msg->Error);
         }
 
         Finish(true);
     }
 
     void Handle(TEvBlobStorage::TEvPutResult::TPtr& ev) {
+        HandlePutResult(ev, true);
+    }
+
+    void HandleChecksum(TEvBlobStorage::TEvPutResult::TPtr& ev) {
+        // A retry preserves the live writer. Account its outstanding puts, but
+        // let checksum download finish before resuming the data read loop.
+        HandlePutResult(ev, false);
+    }
+
+    void HandlePutResult(TEvBlobStorage::TEvPutResult::TPtr& ev, bool resume) {
         if (!DirectImport) {
             YDB_LOG_ERROR("[Import] Unexpected EvPutResult without DirectImport",
                 {"logPrefix", LogPrefix()},
@@ -935,18 +1022,20 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
                 << ": " << DirectImport->Error());
         }
 
-        if (DirectImport->IsComplete()) {
-            CompleteDirectImport();
-        } else if (DirectImport->IsPaused() && DirectImport->CanFeed()) {
-            DirectImport->Resume();
-            Process();
+        if (resume) {
+            if (DirectImport->IsComplete()) {
+                CompleteDirectImport();
+            } else if (DirectImport->IsPaused() && DirectImport->CanFeed()) {
+                DirectImport->Resume();
+                Process();
+            }
         }
     }
 
     // Release the reserved write's GC barrier if we own it and never handed it off.
     void AbortDirectImportIfNeeded() {
         if (DirectImport && DirectImport->NeedsAbort()) {
-            this->Send(DataShard, new TEvDataShard::TEvS3DirectWriteAbort(TxId, DirectImport->Step()));
+            this->Send(DataShard, DirectImport->MakeAbort(TxId).Release());
         }
         DirectImport.Reset();
     }
@@ -1216,22 +1305,24 @@ public:
         return GetSettings(task).GetLimits().GetReadBatchSize();
     }
 
-    explicit TS3Downloader(const TActorId& dataShard, ui64 txId, const NKikimrSchemeOp::TRestoreTask& task, const TTableInfo& tableInfo)
+    explicit TS3Downloader(const TActorId& dataShard, ui64 tabletId, ui64 txId, const NKikimrSchemeOp::TRestoreTask& task, const TTableInfo& tableInfo, bool directPartImportAllowed)
         : ExternalStorageConfig(NWrappers::IExternalStorageConfig::Construct(AppData()->AwsClientConfig, GetSettings(task)))
         , DataShard(dataShard)
+        , TabletId(tabletId)
         , TxId(txId)
         , Settings(TStorageSettings::FromRestoreTask<TSettings>(task))
         , DataFormat(NBackupRestoreTraits::EDataFormat::YdbDump)
         , CompressionCodec(NBackupRestoreTraits::ECompressionCodec::None)
         , TableInfo(tableInfo)
         , Scheme(task.GetTableDescription())
+        , TableChecksumAlgorithm(task.GetTableChecksumAlgorithm())
         , Retries(task.GetNumberOfRetries())
         , ReadBatchSize(GetReadBatchSize(task))
         , ReadBufferSizeLimit(AppData()->DataShardConfig.GetRestoreReadBufferSizeLimit())
         , Checksum(task.GetValidateChecksums() ? CreateChecksum() : nullptr)
         , ProcessedChecksumState(Checksum ? Checksum->GetState() : NKikimrBackup::TChecksumState())
         , Counters(GetServiceCounters(AppData()->Counters, "tablets")->GetSubgroup("subsystem", "import"))
-        , DirectPartImportEnabled(AppData()->FeatureFlags.GetEnableDataShardDirectPartImport())
+        , DirectPartImportEnabled(directPartImportAllowed && AppData()->FeatureFlags.GetEnableDataShardDirectPartImport())
     {
     }
 
@@ -1242,6 +1333,31 @@ public:
 
         if (!CheckScheme()) {
             return;
+        }
+
+        if (TableChecksumAlgorithm) {
+            try {
+                TVector<TString> names;
+                for (const auto& column : Scheme.GetColumns()) {
+                    names.push_back(column.GetName());
+                }
+                auto columnIds = TableInfo.GetKeyColumnIds();
+                const auto valueColumnIds = TableInfo.GetValueColumnIds(names);
+                columnIds.insert(columnIds.end(), valueColumnIds.begin(), valueColumnIds.end());
+                DataDigest = MakeBackupDataDigest(
+                    columnIds,
+                    [this](ui32 id) -> const auto& {
+                        return TableInfo.GetColumn(id);
+                    },
+                    NYql::NDigest::ParseAlgorithm(TableChecksumAlgorithm));
+            } catch (const std::exception& e) {
+                this->Send(
+                    DataShard,
+                    new TEvDataShard::TEvAsyncJobComplete(
+                        TAutoPtr<IDestructable>(new TImportJobProduct(false, e.what(), 0, 0))),
+                    0, TxId);
+                return PassAway();
+            }
         }
 
         AllocateResource();
@@ -1281,6 +1397,8 @@ public:
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvExternalStorage::TEvHeadObjectResponse, HandleChecksum);
             hFunc(TEvExternalStorage::TEvGetObjectResponse, HandleChecksum);
+            hFunc(TEvBlobStorage::TEvPutResult, HandleChecksum);
+            hFunc(TEvDataShard::TEvS3DirectWriteFinishResult, Handle);
 
             hFunc(TEvents::TEvWakeup, HandleChecksum);
             sFunc(TEvents::TEvPoisonPill, NotifyDied);
@@ -1330,6 +1448,7 @@ private:
 
     NWrappers::IExternalStorageConfig::TPtr ExternalStorageConfig;
     const TActorId DataShard;
+    const ui64 TabletId;
     const ui64 TxId;
     const TStorageSettings Settings;
     NBackupRestoreTraits::EDataFormat DataFormat;
@@ -1337,6 +1456,9 @@ private:
     bool DataFormatSelected = false;
     const TTableInfo TableInfo;
     const NKikimrSchemeOp::TTableDescription Scheme;
+    const TString TableChecksumAlgorithm;
+    std::unique_ptr<NTableDigest::TAccumulator> DataDigest;
+    TVector<TCell> DigestCells;
     TMaybe<TNotNullColumns> NotNullColumns; // set by the first row: the scheme is checked by then
 
     const ui32 Retries;
@@ -1394,23 +1516,25 @@ NKikimrSchemeOp::TFSSettings TS3Downloader<NKikimrSchemeOp::TFSSettings>::GetSet
 
 IActor* CreateDownloaderBySettingsType(
     const TActorId& dataShard,
+    ui64 tabletId,
     ui64 txId,
     const NKikimrSchemeOp::TRestoreTask& task,
-    const TTableInfo& tableInfo)
+    const TTableInfo& tableInfo,
+    bool directPartImportAllowed)
 {
     if (task.HasS3Settings()) {
         return new TS3Downloader<NKikimrSchemeOp::TS3Settings>(
-            dataShard, txId, task, tableInfo);
+            dataShard, tabletId, txId, task, tableInfo, directPartImportAllowed);
     } else if (task.HasFSSettings()) {
         return new TS3Downloader<NKikimrSchemeOp::TFSSettings>(
-            dataShard, txId, task, tableInfo);
+            dataShard, tabletId, txId, task, tableInfo, directPartImportAllowed);
     }
 
     Y_ABORT("Unsupported storage type in restore task");
 }
 
-IActor* CreateS3Downloader(const TActorId& dataShard, ui64 txId, const NKikimrSchemeOp::TRestoreTask& task, const TTableInfo& info) {
-    return CreateDownloaderBySettingsType(dataShard, txId, task, info);
+IActor* CreateS3Downloader(const TActorId& dataShard, ui64 tabletId, ui64 txId, const NKikimrSchemeOp::TRestoreTask& task, const TTableInfo& info, bool directPartImportAllowed) {
+    return CreateDownloaderBySettingsType(dataShard, tabletId, txId, task, info, directPartImportAllowed);
 }
 
 } // NDataShard

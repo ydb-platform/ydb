@@ -579,7 +579,7 @@ private:
             if (State->VanillaJobPath.empty()) {
                 auto f = IDqGateway::TFileResource();
                 f.SetName("dq_vanilla_job.lite");
-                f.SetObjectId(GetProgramCommitId());
+                f.SetObjectId(GetProgramHash());
                 f.SetObjectType(IDqGateway::TFileResource::EEXE_FILE);
                 uploadList->emplace(f);
             } else {
@@ -587,7 +587,7 @@ private:
                 f.SetName("dq_vanilla_job.lite");
                 const auto preparedFile = PrepareFile(
                     State->VanillaJobPath,
-                    GetProgramCommitId(),
+                    GetProgramHash(),
                     State->VanillaJobMd5);
                 f.SetObjectId(preparedFile.ObjectId);
                 f.SetLocalPath(preparedFile.Path);
@@ -912,6 +912,14 @@ private:
 
         if (State->ExternalUser && !State->Settings->_EnablePorto.Get().GetOrElse(TDqSettings::TDefault::EnablePorto)) {
             return Fallback();
+        }
+
+        if (!State->TypeCtx->ForceDq) {
+            for (auto* integration : GetUniqueIntegrations(*State->TypeCtx)) {
+                if (!integration->AllowExecuteInDq(*input, ctx)) {
+                    return Fallback();
+                }
+            }
         }
 
         TInstant startTime = TInstant::Now();
@@ -1551,11 +1559,20 @@ private:
 
         IDqGateway::TDqProgressWriter progressWriter = MakeDqProgressWriter(publicIds);
 
+        // This permission belongs to the main Pull, not its precomputes.
+        const bool canFallbackLocally =
+            pullSettings.Value("dq_can_fallback_locally", TString()) == "true";
         auto future = State->ExecutePlan(State->SessionId, executionPlanner->GetPlan(), columns, secureParams, graphParams,
-            settings, progressWriter, UploadCache_->ModulesMapping, fillSettings.Discard, executionTimeout);
+            settings, progressWriter, UploadCache_->ModulesMapping, fillSettings.Discard, executionTimeout,
+            canFallbackLocally);
 
         future.Subscribe([publicIds, progressWriter = State->ProgressWriter](const NThreading::TFuture<IDqGateway::TResult>& completedFuture) {
-            MarkProgressFinished(publicIds->AllPublicIds, completedFuture.GetValueSync().Success(), progressWriter);
+            const auto& res = completedFuture.GetValueSync();
+            MarkProgressFinished(
+                publicIds->AllPublicIds,
+                res.Success(),
+                progressWriter,
+                ExtractDqStagesStats(res.Statistics));
         });
         executionPlanner.Destroy();
 
@@ -1736,7 +1753,7 @@ private:
     }
 
     IDqGateway::TDqProgressWriter MakeDqProgressWriter(const TPublicIds::TPtr& publicIds) const {
-        IDqGateway::TDqProgressWriter dqProgressWriter = [progressWriter = State->ProgressWriter, publicIds, current = std::make_shared<IDqGateway::TProgressWriterState>()](IDqGateway::TProgressWriterState state) 
+        IDqGateway::TDqProgressWriter dqProgressWriter = [progressWriter = State->ProgressWriter, publicIds, current = std::make_shared<IDqGateway::TProgressWriterState>()](IDqGateway::TProgressWriterState state)
         {
             if (*current != state) {
                 for (const auto& publicId : publicIds->AllPublicIds) {
@@ -1768,13 +1785,21 @@ private:
         }
     }
 
-    static void MarkProgressFinished(const THashMap<ui32, ui32>& allPublicIds, bool success, const TOperationProgressWriter& progressWriter) {
+    static void MarkProgressFinished(
+        const THashMap<ui32, ui32>& allPublicIds,
+        bool success,
+        const TOperationProgressWriter& progressWriter,
+        const std::unordered_map<ui64, IDqGateway::TStageStats>& stats)
+    {
         for(const auto& publicId : allPublicIds) {
             auto state = success ? TOperationProgress::EState::Finished : TOperationProgress::EState::Failed;
             auto p = TOperationProgress(TString(DqProviderName), publicId.first, state);
             if (publicId.second) {
                 p.Counters.ConstructInPlace();
                 (success ? p.Counters->Completed : p.Counters->Failed) = p.Counters->Total = publicId.second;
+                if (const auto maybeStats = stats.find(publicId.first); maybeStats != stats.end()) {
+                    p.Counters->Custom = maybeStats->second.ToMap();
+                }
             }
             progressWriter(p);
         }
@@ -2092,7 +2117,11 @@ private:
                 YQL_LOG_CTX_ROOT_SESSION_SCOPE(logCtx);
                 const IDqGateway::TResult& res = completedFuture.GetValueSync();
 
-                MarkProgressFinished(publicIds->AllPublicIds, res.Success(), state->ProgressWriter);
+                MarkProgressFinished(
+                    publicIds->AllPublicIds,
+                    res.Success(),
+                    state->ProgressWriter,
+                    ExtractDqStagesStats(res.Statistics));
 
                 auto duration = TInstant::Now() - startTime;
                 YQL_CLOG(INFO, ProviderDq) << "Execution precomputes complete, duration: " << duration;

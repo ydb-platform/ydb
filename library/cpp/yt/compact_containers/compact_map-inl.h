@@ -400,6 +400,12 @@ TCompactMap<TKey, TValue, N, TCompare>::TCompactMap(std::initializer_list<value_
 }
 
 template <class TKey, class TValue, size_t N, class TCompare>
+bool TCompactMap<TKey, TValue, N, TCompare>::operator==(const TCompactMap& other) const
+{
+    return size() == other.size() && std::equal(begin(), end(), other.begin());
+}
+
+template <class TKey, class TValue, size_t N, class TCompare>
 bool TCompactMap<TKey, TValue, N, TCompare>::empty() const
 {
     return IsSmall() ? ArraySize_ == 0 : Map_.empty();

@@ -1,0 +1,1 @@
+SELECT id FROM `/Root/d` WHERE k IS NULL;

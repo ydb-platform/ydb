@@ -1,5 +1,7 @@
 PY2TEST()
 
+WITHOUT_LICENSE_TEXTS()
+
 SUBSCRIBER(g:python-contrib)
 
 SRCDIR(contrib/deprecated/python/enum34/enum)

@@ -12,6 +12,7 @@ PEERDIR(
     yql/essentials/core
     yql/essentials/core/dq_integration
     yql/essentials/core/expr_nodes_gen
+    yql/essentials/public/decimal
 )
 
 SRCS(
@@ -21,6 +22,7 @@ SRCS(
     kqp_opt_join_cbo_factory.cpp
     kqp_opt_join_cost_based.cpp
     kqp_opt_join_tree_node.cpp
+    kqp_opt_predicate_normalize.cpp
     kqp_opt_predicate_selectivity.cpp
     kqp_opt_stat.cpp
 )

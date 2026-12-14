@@ -3,12 +3,19 @@
 #include <library/cpp/skiff/skiff.h>
 #include <library/cpp/skiff/skiff_schema.h>
 
+#include <util/memory/blob.h>
+
 #include <util/stream/buffer.h>
 #include <util/stream/buffered.h>
 #include <util/stream/mem.h>
+
 #include <util/string/hex.h>
 
+#include <util/system/tempfile.h>
+
+#include <format>
 #include <limits>
+#include <utility>
 
 using namespace NSkiff;
 
@@ -662,50 +669,119 @@ Y_UNIT_TEST_SUITE(Skiff)
     Y_UNIT_TEST(TestStringVar)
     {
         auto schema = CreateSimpleTypeSchema(EWireType::StringVar);
+        TBufferStream bufferStream;
 
-        {
-            TBufferStream bufferStream;
+        TCheckedSkiffWriter tokenWriter(schema, &bufferStream);
+        tokenWriter.WriteStringVar("foo");
+        tokenWriter.Finish();
 
-            TCheckedSkiffWriter tokenWriter(schema, &bufferStream);
-            tokenWriter.WriteStringVar("foo");
-            tokenWriter.Finish();
-
-            TCheckedSkiffParser parser(schema, &bufferStream);
-
-            UNIT_ASSERT_VALUES_EQUAL(parser.ParseStringVar(), "foo");
-
-            parser.ValidateFinished();
-        }
-
-        {
-            TBufferStream bufferStream;
-
-            TUncheckedSkiffWriter tokenWriter(schema, &bufferStream);
-            tokenWriter.WriteVarInt64(-1);
-            tokenWriter.Finish();
-
-            TUncheckedSkiffParser parser(schema, &bufferStream);
-            UNIT_ASSERT_EXCEPTION_CONTAINS(parser.ParseStringVar(), TSkiffException, "is out of range");
-        }
+        TCheckedSkiffParser parser(schema, &bufferStream);
+        UNIT_ASSERT_VALUES_EQUAL(parser.ParseStringVar(), "foo");
+        parser.ValidateFinished();
     }
 
     Y_UNIT_TEST(TestStringLengthLimit)
     {
-        {
-            auto schema = CreateSimpleTypeSchema(EWireType::StringVar);
+        constexpr auto lengthErrorFormat = "\"{}\" length {} is out of range [0, 4294967295]";
+        constexpr i64 oversizedLength = MaxStringLength + 1;
+        auto utf8Schema = CreateSimpleTypeSchema(EWireType::Utf8Var);
+        for (i64 length : {i64{-1}, oversizedLength}) {
             TBufferStream bufferStream;
+            TUncheckedSkiffWriter writer(&bufferStream);
+            writer.WriteVarInt64(length);
+            writer.Finish();
 
-            TUncheckedSkiffWriter tokenWriter(schema, &bufferStream);
-            tokenWriter.WriteVarInt64(MaxStringLength + 1);
-            tokenWriter.Finish();
+            TUncheckedSkiffParser stringParser(&bufferStream);
+            UNIT_ASSERT_EXCEPTION_CONTAINS(
+                stringParser.ParseStringVar(),
+                TSkiffException,
+                std::format(lengthErrorFormat, "string_var", length));
 
-            TUncheckedSkiffParser parser(schema, &bufferStream);
-            UNIT_ASSERT_EXCEPTION_CONTAINS(parser.ParseStringVar(), TSkiffException, "out of range");
+            TBufferInput utf8Input(bufferStream.Buffer());
+            TCheckedSkiffParser utf8Parser(utf8Schema, &utf8Input);
+            UNIT_ASSERT_EXCEPTION_CONTAINS(
+                utf8Parser.ParseUtf8Var(),
+                TSkiffException,
+                std::format(lengthErrorFormat, "utf8_var", length));
         }
 
-        UNIT_ASSERT_NO_EXCEPTION(CreateStringFixedSchema(MaxStringLength));
-        UNIT_ASSERT_EXCEPTION_CONTAINS(CreateStringFixedSchema(-1), TSkiffException, "out of range");
-        UNIT_ASSERT_EXCEPTION_CONTAINS(CreateStringFixedSchema(MaxStringLength + 1), TSkiffException, "out of range");
+        if constexpr (std::in_range<size_t>(oversizedLength)) {
+            // An invalid first byte makes the order of the length and UTF-8 checks observable.
+            TTempFileHandle file;
+            file.Write("\xff", 1);
+            file.Resize(oversizedLength);
+            auto value = TBlob::FromFile(file);
+
+            TBufferOutput output;
+            TCheckedSkiffWriter writer(utf8Schema, &output);
+            UNIT_ASSERT_EXCEPTION_CONTAINS(
+                writer.WriteUtf8Var(value.AsStringBuf()),
+                TSkiffException,
+                std::format(lengthErrorFormat, "utf8_var", oversizedLength));
+        }
+    }
+
+    Y_UNIT_TEST(TestUtf8VarWireFormat)
+    {
+        constexpr std::pair<TStringBuf, TStringBuf> cases[] = {
+            {"", "00"},
+            {"abc", "06616263"},
+            {"A\0\u00e9\U0001f600"_sb, "104100c3a9f09f9880"},
+        };
+        auto schema = CreateSimpleTypeSchema(EWireType::Utf8Var);
+        TBufferStream bufferStream;
+
+        TCheckedSkiffWriter writer(schema, &bufferStream);
+        TString expectedHex;
+        for (const auto& [value, hex] : cases) {
+            writer.WriteUtf8Var(value);
+            expectedHex += hex;
+        }
+        writer.Finish();
+
+        UNIT_ASSERT_VALUES_EQUAL(
+            HexEncode(bufferStream.Buffer()),
+            expectedHex);
+
+        TCheckedSkiffParser parser(schema, &bufferStream);
+        for (const auto& [value, _] : cases) {
+            UNIT_ASSERT_VALUES_EQUAL(parser.ParseUtf8Var(), value);
+        }
+        parser.ValidateFinished();
+    }
+
+    Y_UNIT_TEST(TestUtf8VarValidation)
+    {
+        auto schema = CreateSimpleTypeSchema(EWireType::Utf8Var);
+        constexpr auto expectedError = "Value of wire type \"utf8_var\" contains an invalid UTF-8 sequence";
+        constexpr TStringBuf invalidValues[] = {
+            "\xe2\x82",     // truncated three-byte sequence
+            "\xed\xa0\x80", // encoded surrogate U+D800
+        };
+
+        for (auto value : invalidValues) {
+            TBufferOutput output;
+            TCheckedSkiffWriter checkedWriter(schema, &output);
+            UNIT_ASSERT_EXCEPTION_CONTAINS(
+                checkedWriter.WriteUtf8Var(value),
+                TSkiffException,
+                expectedError);
+
+            TBufferStream bufferStream;
+            TUncheckedSkiffWriter uncheckedWriter(&bufferStream);
+            uncheckedWriter.WriteUtf8Var(value);
+            uncheckedWriter.Finish();
+
+            TBufferInput input(bufferStream.Buffer());
+            TCheckedSkiffParser checkedParser(schema, &input);
+            UNIT_ASSERT_EXCEPTION_CONTAINS(
+                checkedParser.ParseUtf8Var(),
+                TSkiffException,
+                expectedError);
+
+            TUncheckedSkiffParser uncheckedParser(&bufferStream);
+            UNIT_ASSERT_VALUES_EQUAL(uncheckedParser.ParseUtf8Var(), value);
+        }
     }
 
     Y_UNIT_TEST(TestStringFixed)

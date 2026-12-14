@@ -6,6 +6,28 @@
 
 namespace NKikimr::NDataShard {
 
+TString CheckUploadKeySizeLimit(TConstArrayRef<TCell> keys) {
+    ui64 keyBytes = 0;
+    for (const auto& key : keys) {
+        keyBytes += key.Size();
+    }
+    if (keyBytes > NLimits::MaxWriteKeySize) {
+        return TStringBuilder() << "Row key size of " << keyBytes
+            << " bytes is larger than the allowed threshold " << NLimits::MaxWriteKeySize;
+    }
+    return {};
+}
+
+TString CheckUploadValueSizeLimit(TConstArrayRef<TCell> values) {
+    for (const auto& value : values) {
+        if (value.Size() > NLimits::MaxWriteValueSize) {
+            return TStringBuilder() << "Row cell size of " << value.Size()
+                << " bytes is larger than the allowed threshold " << NLimits::MaxWriteValueSize;
+        }
+    }
+    return {};
+}
+
 template <typename TEvRequest, typename TEvResponse>
 TCommonUploadOps<TEvRequest, TEvResponse>::TCommonUploadOps(typename TEvRequest::TPtr& ev, bool breakLocks, bool collectChanges)
     : Ev(ev)
@@ -21,6 +43,11 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
 {
     const auto& record = Ev->Get()->Record;
     Result = MakeHolder<TEvResponse>(self->TabletID());
+
+    if (self->IsUserTableWriteBlocked()) {
+        SetError(NKikimrTxDataShard::TError::WRONG_SHARD_STATE, "Database or table is frozen for writes");
+        return true;
+    }
 
     TInstant deadline = TInstant::MilliSeconds(record.GetCancelDeadlineMs());
     if (deadline && deadline < AppData()->TimeProvider->Now()) {
@@ -69,6 +96,27 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
 
     const bool upsertIfExists = record.GetUpsertIfExists();
     const bool writeToTableShadow = record.GetWriteToTableShadow();
+    const bool fillIfUnset = record.HasFillIfUnset();
+
+    if (fillIfUnset && (!upsertIfExists || !record.GetDisableChangeCollection() || writeToTableShadow
+        || record.GetRowScheme().ValueColumnIdsSize() != 1)) {
+        SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, "Invalid conditional column upload");
+        return true;
+    }
+
+    if (fillIfUnset) {
+        const auto& target = record.GetFillIfUnset();
+        const ui32 columnId = target.GetColumnId();
+        const ui64 buildIndexId = target.GetBuildIndexId();
+        const auto* column = tableInfo.Columns.FindPtr(columnId);
+        if (!columnId || record.GetRowScheme().GetValueColumnIds(0) != columnId
+            || !column || !column->MatchesActiveBuild(buildIndexId))
+        {
+            SetError(NKikimrTxDataShard::TError::SCHEME_CHANGED, "Generated-column build is no longer active for this column");
+            return true;
+        }
+    }
+
     const ui32 writeTableId = writeToTableShadow && shadowTableId ? shadowTableId : localTableId;
 
     const bool breakWriteConflicts = BreakLocks && (
@@ -93,6 +141,9 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
             return true;
         }
         valueCols.emplace_back(colId, col->Type);
+        if (fillIfUnset) {
+            tagsForSelect.push_back(colId);
+        }
     }
 
     TVector<TRawTypeValue> key;
@@ -103,7 +154,8 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
 
     bool pageFault = false;
     bool commitAdded = false;
-    NTable::TRowState rowState;
+    using EBlobPayloads = NTable::TRowState::EBlobPayloads;
+    NTable::TRowState rowState(tagsForSelect.size(), fillIfUnset ? EBlobPayloads::Skip : EBlobPayloads::Load);
 
     absl::flat_hash_set<ui64> volatileDependencies;
 
@@ -124,25 +176,20 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
             return true;
         }
 
+        if (auto error = CheckUploadKeySizeLimit(keyCells.GetCells())) {
+            SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, error);
+            return true;
+        }
+
         key.clear();
         size_t ki = 0;
-        ui64 keyBytes = 0;
         for (const auto& kt : tableInfo.KeyColumnTypes) {
             const TCell& c = keyCells.GetCells()[ki];
-            keyBytes += c.Size();
             key.emplace_back(TRawTypeValue(c.AsRef(), kt.GetTypeId()));
             ++ki;
         }
 
-        if (keyBytes > NLimits::MaxWriteKeySize) {
-            SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT,
-                     Sprintf("Row key size of %" PRISZT " bytes is larger than the allowed threshold %" PRIu64,
-                             keyBytes, NLimits::MaxWriteKeySize));
-            return true;
-        }
-
         if (upsertIfExists) {
-            rowState.Init(tagsForSelect.size());
             auto ready = userDb.SelectRow(fullTableId, key, tagsForSelect, rowState);
             if (ready == NTable::EReady::Page) {
                 pageFault = true;
@@ -156,18 +203,20 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
                 // in upsert if exists mode we must be sure that we insert only existing rows.
                 continue;
             }
+            if (fillIfUnset && rowState.GetCellOp(0) != NTable::ECellOp::Empty) {
+                // An explicit NULL counts as a value already written.
+                continue;
+            }
+        }
+
+        if (auto error = CheckUploadValueSizeLimit(valueCells.GetCells())) {
+            SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, error);
+            return true;
         }
 
         value.clear();
         size_t vi = 0;
         for (const auto& vt : valueCols) {
-            if (valueCells.GetCells()[vi].Size() > NLimits::MaxWriteValueSize) {
-                SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT,
-                         Sprintf("Row cell size of %" PRISZT " bytes is larger than the allowed threshold %" PRIu64,
-                                 valueCells.GetBuffer().size(), NLimits::MaxWriteValueSize));
-                return true;
-            }
-
             value.emplace_back(NTable::TUpdateOp(vt.first, NTable::ECellOp::Set, TRawTypeValue(valueCells.GetCells()[vi].AsRef(), vt.second.GetTypeId())));
             ++vi;
         }
@@ -220,6 +269,7 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
                 throw TNeedGlobalTxId();
             }
             txc.DB.UpdateTx(writeTableId, NTable::ERowOp::Upsert, key, value, globalTxId);
+            self->UpdateHnswIndex(writeTableId, NTable::ERowOp::Upsert, keyCells.GetCells(), value, txc.DB, mvccVersion, globalTxId);
             self->GetConflictsCache().GetTableCache(writeTableId).AddUncommittedWrite(keyCells.GetCells(), globalTxId, txc.DB);
             if (!commitAdded) {
                 // Make sure we see our own changes on further iterations
@@ -228,6 +278,7 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
             }
         } else {
             txc.DB.Update(writeTableId, NTable::ERowOp::Upsert, key, value, mvccVersion);
+            self->UpdateHnswIndex(writeTableId, NTable::ERowOp::Upsert, keyCells.GetCells(), value, txc.DB, mvccVersion);
             self->GetConflictsCache().GetTableCache(writeTableId).RemoveUncommittedWrites(keyCells.GetCells(), txc.DB);
         }
     }

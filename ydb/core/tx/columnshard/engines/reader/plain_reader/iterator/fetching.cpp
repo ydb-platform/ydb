@@ -23,6 +23,15 @@ TConclusion<TExecutionResult> TPredicateFilter::DoExecuteInplace(NCommon::IDataS
     return TExecutionResult::Done();
 }
 
+NColumnShard::TStepDetails TSnapshotFilter::BuildStatisticsDetails(const NCommon::TSpecialReadContext* context) const {
+    NColumnShard::TSnapshotFilterStepDetails details;
+    if (context) {
+        const auto& snapshot = context->GetReadMetadata()->GetRequestSnapshot();
+        details.Snapshots.push_back({ snapshot.GetPlanStep(), snapshot.GetTxId() });
+    }
+    return details;
+}
+
 TConclusion<TExecutionResult> TSnapshotFilter::DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& /*step*/) const {
     auto filter = MakeSnapshotFilter(source.GetStageData().GetTable().ToTable({}, source.GetContext()->GetCommonContext()->GetResolver()),
         source.GetContext()->GetReadMetadata()->GetRequestSnapshot());
@@ -46,7 +55,7 @@ TConclusion<TExecutionResult> TDeletionFilter::DoExecuteInplace(NCommon::IDataSo
     if (!filterTable) {
         return TExecutionResult::Done();
     }
-    AFL_VERIFY(filterTable->column(0)->type()->id() == arrow::boolean()->id());
+    YDB_LOG_VERIFY(filterTable->column(0)->type()->id() == arrow::boolean()->id());
     NArrow::TColumnFilter filter = NArrow::TColumnFilter::BuildAllowFilter();
     for (auto&& i : filterTable->column(0)->chunks()) {
         auto filterFlags = static_pointer_cast<arrow::BooleanArray>(i);
@@ -89,7 +98,7 @@ TConclusion<TExecutionResult> TDetectInMem::DoExecuteInplace(NCommon::IDataSourc
     } else {
         source.SetSourceInMemory(true);
     }
-    AFL_VERIFY(!source.GetAs<IDataSource>()->NeedAccessorsFetching());
+    YDB_LOG_VERIFY(!source.GetAs<IDataSource>()->NeedAccessorsFetching());
     auto plan = source.GetContext()->GetColumnsFetchingPlan(source, true);
     source.MutableAs<IDataSource>()->InitFetchingPlan(plan);
     TFetchingScriptCursor cursor(plan, 0);

@@ -56,14 +56,17 @@ TString TEvPrivate::TEvAssignStreamName::ToString() const {
     << " }";
 }
 
-TEvPrivate::TEvCreateDstResult::TEvCreateDstResult(ui64 rid, ui64 tid, const TPathId& dstPathId)
+TEvPrivate::TEvCreateDstResult::TEvCreateDstResult(ui64 rid, ui64 tid, const TPathId& dstPathId, bool waitingImport)
     : TBase(rid, tid, NKikimrScheme::StatusSuccess)
     , DstPathId(dstPathId)
+    , WaitingImport(waitingImport)
 {
 }
 
-TEvPrivate::TEvCreateDstResult::TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error)
+TEvPrivate::TEvCreateDstResult::TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error,
+        const TPathId& dstPathId)
     : TBase(rid, tid, status, error)
+    , DstPathId(dstPathId)
 {
 }
 
@@ -71,25 +74,6 @@ TString TEvPrivate::TEvCreateDstResult::ToString() const {
     return TStringBuilder() << ToStringHeader() << " {" << ToStringBody()
         << " DstPathId: " << DstPathId
     << " }";
-}
-
-TEvPrivate::TEvPrepareAttachDst::TEvPrepareAttachDst(ui64 rid, ui64 tid, const TPathId& dstPathId)
-    : ReplicationId(rid)
-    , TargetId(tid)
-    , DstPathId(dstPathId)
-{
-}
-
-TString TEvPrivate::TEvPrepareAttachDst::ToString() const {
-    return TStringBuilder() << ToStringHeader() << " {"
-        << " ReplicationId: " << ReplicationId
-        << " TargetId: " << TargetId
-        << " DstPathId: " << DstPathId
-    << " }";
-}
-
-TString TEvPrivate::TEvPrepareAttachDstResult::ToString() const {
-    return TStringBuilder() << ToStringHeader() << " {}";
 }
 
 TEvPrivate::TEvDropDstResult::TEvDropDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error)
@@ -110,31 +94,6 @@ TString TEvPrivate::TEvDropReplication::ToString() const {
     return TStringBuilder() << ToStringHeader() << " {"
         << " ReplicationId: " << ReplicationId
     << " }";
-}
-
-TEvPrivate::TEvResolveTenantResult::TEvResolveTenantResult(ui64 rid, const TString& tenant)
-    : ReplicationId(rid)
-    , Tenant(tenant)
-    , Success(true)
-{
-}
-
-TEvPrivate::TEvResolveTenantResult::TEvResolveTenantResult(ui64 rid, bool success)
-    : ReplicationId(rid)
-    , Success(success)
-{
-}
-
-TString TEvPrivate::TEvResolveTenantResult::ToString() const {
-    return TStringBuilder() << ToStringHeader() << " {"
-        << " ReplicationId: " << ReplicationId
-        << " Tenant: " << Tenant
-        << " Sucess: " << Success
-    << " }";
-}
-
-bool TEvPrivate::TEvResolveTenantResult::IsSuccess() const {
-    return Success;
 }
 
 TEvPrivate::TEvUpdateTenantNodes::TEvUpdateTenantNodes(const TString& tenant)
@@ -242,6 +201,19 @@ TString TEvPrivate::TEvResumeDeferredAlter::ToString() const {
     << " }";
 }
 
+TEvPrivate::TEvRunSchemaSyncRound::TEvRunSchemaSyncRound(ui64 rid, bool request)
+    : ReplicationId(rid)
+    , Request(request)
+{
+}
+
+TString TEvPrivate::TEvRunSchemaSyncRound::ToString() const {
+    return TStringBuilder() << ToStringHeader() << " {"
+       << " ReplicationId: " << ReplicationId
+       << " Request: " << Request
+    << " }";
+}
+
 TEvPrivate::TEvRemoveWorker::TEvRemoveWorker(ui64 rid, ui64 tid, ui64 wid)
     : Id(rid, tid, wid)
 {
@@ -279,10 +251,48 @@ TString TEvPrivate::TEvDescribeTargetsResult::ToString() const {
     << " }";
 }
 
+TEvPrivate::TEvSchemaRoundResult::TEvSchemaRoundResult(ui64 rid, ui64 roundId)
+    : ReplicationId(rid)
+    , RoundId(roundId)
+{
+}
+
+TEvPrivate::TEvSchemaRoundResult::TEvSchemaRoundResult(ui64 rid, ui64 roundId, const TString& error)
+    : ReplicationId(rid)
+    , RoundId(roundId)
+    , Success(false)
+    , Error(error)
+{
+}
+
+TString TEvPrivate::TEvSchemaRoundResult::ToString() const {
+    auto out = TStringBuilder() << ToStringHeader() << " {"
+        << " ReplicationId: " << ReplicationId
+        << " RoundId: " << RoundId
+        << " Success: " << Success
+        << " Error: " << Error
+        << " Objects [" << JoinSeq(", ", Objects) << "]"
+        << " ListedDirs: " << ListedDirs.size()
+        << " Absent [" << JoinSeq(", ", Absent) << "]"
+        << " NotReplicated [" << JoinSeq(",", NotReplicated) << "]"
+        << " Walked: " << Walked
+    << " }";
+    return out;
+}
+
 }
 
 Y_DECLARE_OUT_SPEC(, NKikimr::NReplication::NController::TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry, stream, value) {
     stream << value.Config->GetSrcPath() << " (" << value.Kind << ")";
+}
+
+Y_DECLARE_OUT_SPEC(, NKikimr::NReplication::NController::TEvPrivate::TEvSchemaRoundResult::TSeenObject, stream, value) {
+    stream << value.SrcPath << " (" << value.Kind << ", " << value.Identity << (value.Finished ? "" : ", unfinished")
+        << ", targets: " << value.Targets.size() << (value.Issue ? ", issue: " + value.Issue : TString()) << ")";
+}
+
+Y_DECLARE_OUT_SPEC(, NKikimr::NReplication::NController::TEvPrivate::TEvSchemaRoundResult::TGoneCheck, stream, value) {
+    stream << value.SrcPath << (value.Gone ? " (gone)" : "");
 }
 
 Y_DECLARE_OUT_SPEC(, NKikimr::NReplication::NController::TEvPrivate::TEvDiscoveryTargetsResult::TFailedEntry, stream, value) {

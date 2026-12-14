@@ -2,6 +2,7 @@
 
 #include "events.h"
 #include "shards_splitter.h"
+#include "workload_manager_context.h"
 
 #include "common/modification_type.h"
 
@@ -102,6 +103,7 @@ public:
     }
 
     void OnSplitByShards(const ui64 shardsCount) const {
+        RequestsCount->Inc();
         ShardsCountDistribution->Collect(shardsCount);
     }
 
@@ -141,7 +143,7 @@ private:
     void SendReply() {
         if (FailsCount.Val()) {
             Counters->OnFailedFullReply(TMonotonic::Now() - StartInstant);
-            AFL_VERIFY(Code);
+            YDB_LOG_VERIFY(Code);
             LongTxActorId.Send(LongTxActorId, new TEvPrivate::TEvShardsWriteResult(*Code, Issues));
         } else {
             Counters->OnSucceedFullReply(TMonotonic::Now() - StartInstant);
@@ -199,6 +201,7 @@ private:
     const bool RetryBySubscription;
     ui64 LastOverloadSeqNo = 0;
     TIntrusivePtr<NACLib::TUserContext> UserCtx;
+    const TWorkloadManagerContext WorkloadManagerContext;
     // Sticky: set when the shard ever answered STATUS_OVERLOADED, even if a later retry
     // succeeded. Reported to FCM so retry-by-subscription cannot launder overload into
     // success (which would grow the drain rate exactly when it must not).
@@ -223,7 +226,7 @@ public:
     TShardWriter(const ui64 shardId, const ui64 tableId, const ui64 schemaVersion, const TString& dedupId, const IShardInfo::TPtr& data,
         const NWilson::TProfileSpan& parentSpan, TWritersController::TPtr externalController, const ui32 writePartIdx,
         const std::optional<TDuration> timeout = std::nullopt,
-        TIntrusivePtr<NACLib::TUserContext> userCtx = nullptr);
+        TIntrusivePtr<NACLib::TUserContext> userCtx = nullptr, const TWorkloadManagerContext& workloadManagerContext = {});
 
     STFUNC(StateMain) {
         switch (ev->GetTypeRewrite()) {

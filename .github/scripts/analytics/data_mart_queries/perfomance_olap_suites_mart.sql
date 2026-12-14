@@ -56,6 +56,7 @@ $suites = SELECT
     MAX_BY(JSON_VALUE(Info, "$.ci_version"), Success) AS CiVersion,
     MAX_BY(JSON_VALUE(Info, "$.test_tools_version"), Success) AS TestToolsVersion,
     MAX_BY(JSON_VALUE(Info, "$.report_url"), Success) AS Report,
+    MAX(JSON_VALUE(Info, "$.ci_launch_url")) AS CiLaunchUrl,
     SUM_IF(MeanDuration, Success > 0 AND Test not in {"_Verification", "Sum"} AND JSON_VALUE(Stats, '$.import_time') IS NULL) / 1000. AS YdbSumMeans,
     SUM_IF(MeanDuration * CAST(JSON_VALUE(Stats, '$.SuccessCount') AS int), Success > 0 AND Test not in {"_Verification", "Sum"} AND JSON_VALUE(Stats, '$.import_time') IS NULL) / 1000. AS QuasiGrossTime,
     SUM_IF(COALESCE(CAST(JSON_VALUE(Stats, '$.time_with_compaction') AS Float)), Test not in {"_Verification", "Sum"}) AS SumImportWithCompactionTime,
@@ -76,6 +77,20 @@ $suites = SELECT
     SUM_IF(COALESCE(CAST(JSON_VALUE(Stats, '$.satisfaction_avg_test_pool_50') AS float)), Success > 0 AND Test not in {"_Verification", "Sum"}) AS Satisfaction50,
     SUM_IF(COALESCE(CAST(JSON_VALUE(Stats, '$.satisfaction_avg_test_pool_100') AS float)), Success > 0 AND Test not in {"_Verification", "Sum"}) AS Satisfaction100,
     SUM_IF(COALESCE(CAST(JSON_VALUE(Stats, '$.tpcc_efficiency') AS float)), Success > 0 AND Test not in {"_Verification", "Sum"}) AS TpccEfficiency,
+    -- Error areas across all tests of this suite run (new format:
+    -- ydb/tests/olap/lib/workload_result.py get_error_stats writes
+    -- $.errors.{other,ydb_infra,test_infra,request,timeout,diff,node_fail,performance}.true
+    -- for ERROR-priority problems and $.errors.warning.true for warnings;
+    -- old format wrote only {other,timeout,diff,warning}).
+    MAX(IF(JSON_VALUE(Stats, "$.errors.node_fail") = "true", 1, 0)) AS has_node_fail,
+    MAX(IF(JSON_VALUE(Stats, "$.errors.request") = "true", 1, 0)) AS has_request,
+    MAX(IF(JSON_VALUE(Stats, "$.errors.performance") = "true", 1, 0)) AS has_performance,
+    MAX(IF(JSON_VALUE(Stats, "$.errors.ydb_infra") = "true", 1, 0)) AS has_ydb_infra,
+    MAX(IF(JSON_VALUE(Stats, "$.errors.other") = "true", 1, 0)) AS has_other,
+    MAX(IF(JSON_VALUE(Stats, "$.errors.diff") = "true", 1, 0)) AS has_diff,
+    MAX(IF(JSON_VALUE(Stats, "$.errors.timeout") = "true", 1, 0)) AS has_timeout,
+    MAX(IF(JSON_VALUE(Stats, "$.errors.test_infra") = "true", 1, 0)) AS has_test_infra,
+    MAX(IF(JSON_VALUE(Stats, "$.errors.warning") = "true", 1, 0)) AS has_warning,
     Min(MIN_OF(Timestamp, CAST(RunId/1000 AS Timestamp))) AS Begin,
     Max(Timestamp) AS End,
 FROM `perfomance/olap/tests_results`
@@ -113,6 +128,33 @@ SELECT
     s.End AS End,
     d.DiffTests AS DiffTests,
     f.FailTests AS FailTests,
+    -- Main error area of the suite run, same priority as in the tests mart:
+    -- node_fail > request > performance > ydb_infra > other > diff > timeout > test_infra > warning.
+    -- Old-format rows only ever set other/timeout/diff/warning, so they keep their old colors.
+    CASE
+        WHEN s.has_node_fail > 0 THEN "node_fail"
+        WHEN s.has_request > 0 THEN "request"
+        WHEN s.has_performance > 0 THEN "performance"
+        WHEN s.has_ydb_infra > 0 THEN "ydb_infra"
+        WHEN s.has_other > 0 THEN "other"
+        WHEN s.has_diff > 0 THEN "diff"
+        WHEN s.has_timeout > 0 THEN "timeout"
+        WHEN s.has_test_infra > 0 THEN "test_infra"
+        WHEN s.has_warning > 0 THEN "warning"
+        ELSE "ok"
+    END AS ErrorArea,
+    CASE
+        WHEN s.has_node_fail > 0 THEN "magenta"
+        WHEN s.has_request > 0 THEN "crimson"
+        WHEN s.has_performance > 0 THEN "brown"
+        WHEN s.has_ydb_infra > 0 THEN "orange"
+        WHEN s.has_other > 0 THEN "red"
+        WHEN s.has_diff > 0 THEN "cyan"
+        WHEN s.has_timeout > 0 THEN "blue"
+        WHEN s.has_test_infra > 0 THEN "purple"
+        WHEN s.has_warning > 0 THEN "yellow"
+        ELSE "green"
+    END AS Color,
     CASE
         WHEN s.Db LIKE '%sas%' THEN 'sas'
         WHEN s.Db LIKE '%vla%' THEN 'vla'
@@ -141,6 +183,11 @@ SELECT
         WHEN s.Db LIKE '%static-node-1.ydb-cluster.com/Root/db%' THEN 'ansible_'
         WHEN s.Db LIKE '%ydb-vla-dev04-002%' THEN 'oltp-vla-perf1_'
         WHEN s.Db LIKE '%ydb-vla-dev04-005%' THEN 'oltp-vla-perf2_'
+        -- TPC-C acceptance and the full 2dc cluster share an endpoint.
+        WHEN s.Db LIKE '%ydb-qa-01-klg-009%' AND FIND(s.CiLaunchUrl, '&id=tpcc_acceptance&') IS NOT NULL THEN 'acceptance_klg_tpcc_'
+        WHEN s.Db LIKE '%ydb-qa-01-klg-009%' AND FIND(s.CiLaunchUrl, '&id=tpcc_regular_flow_2dc_4_2&') IS NOT NULL THEN 'nemesis_2dc_4_2_'
+        WHEN s.Db LIKE '%ydb-qa-01-klg-028%' THEN 'acceptance_klg_jepsen_'
+        WHEN s.Db LIKE '%ydb-qa-01-klg-012%' THEN 'acceptance_klg_nemesis_'
         WHEN s.Db LIKE '%ydb-qa-01-klg-015%' THEN 'oltp-klg-perf3_'
         WHEN s.Db LIKE '%ydb-qa-01-klg-014%' THEN 'oltp-klg-perf4_'
         WHEN s.Db LIKE '%ydb-qa-01-klg-022%' THEN 'oltp-klg-perf5_'

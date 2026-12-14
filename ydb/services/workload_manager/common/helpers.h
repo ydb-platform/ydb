@@ -1,7 +1,5 @@
 #pragma once
 
-#include <library/cpp/retry/retry_policy.h>
-
 #include <ydb/core/base/path.h>
 #include <ydb/core/protos/workload_manager_config.pb.h>
 #include <ydb/core/resource_pools/resource_pool_settings.h>
@@ -9,13 +7,11 @@
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/log.h>
-
-#include <yql/essentials/public/issue/yql_issue.h>
-
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
+#include <library/cpp/retry/retry_policy.h>
 #include <util/string/builder.h>
-
+#include <yql/essentials/public/issue/yql_issue.h>
 
 namespace NKikimr::NWorkloadManager {
 
@@ -23,17 +19,8 @@ inline TString GetPoolKey(const TString& databaseId, const TString& poolId) {
     return CanonizePath(TStringBuilder() << databaseId << "/" << poolId);
 }
 
-
-#define LOG_T(stream) LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << stream)
-#define LOG_D(stream) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << stream)
-#define LOG_I(stream) LOG_INFO_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << stream)
-#define LOG_N(stream) LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << stream)
-#define LOG_W(stream) LOG_WARN_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << stream)
-#define LOG_E(stream) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << stream)
-#define LOG_C(stream) LOG_CRIT_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << stream)
-
 template <typename TDerived>
-class TSchemeActorBase : public NActors::TActorBootstrapped<TDerived> {
+class TSchemeActorBase: public NActors::TActorBootstrapped<TDerived> {
     using TRetryPolicy = IRetryPolicy<bool>;
 
 protected:
@@ -53,7 +40,8 @@ public:
             return;
         }
 
-        LOG_E("Scheme service is unavailable");
+        YDB_LOG_ERROR_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Scheme service is unavailable",
+            {"logPrefix", LogPrefix()});
         OnFatalError(Ydb::StatusIds::UNAVAILABLE, NYql::TIssue("Scheme service is unavailable"));
     }
 
@@ -77,7 +65,9 @@ protected:
         if (const auto delay = RetryState->GetNextRetryDelay(longDelay)) {
             Issues.AddIssues(issues);
             this->Schedule(*delay, new TEvents::TEvWakeup());
-            LOG_W("Scheduled retry for error: " << issues.ToOneLineString());
+            YDB_LOG_WARN_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Scheduled retry",
+                {"logPrefix", LogPrefix()},
+                {"error", issues.ToOneLineString()});
             return true;
         }
 
@@ -85,19 +75,17 @@ protected:
     }
 
     bool ScheduleRetry(const TString& message, bool longDelay = false) {
-        return ScheduleRetry({NYql::TIssue(message)}, longDelay);
+        return ScheduleRetry({ NYql::TIssue(message) }, longDelay);
     }
 
 private:
     static TRetryPolicy::IRetryState::TPtr CreateRetryState() {
         return TRetryPolicy::GetExponentialBackoffPolicy(
-                  [](bool longDelay){return longDelay ? ERetryErrorClass::LongRetry : ERetryErrorClass::ShortRetry;}
-                , TDuration::MilliSeconds(100)
-                , TDuration::MilliSeconds(500)
-                , TDuration::Seconds(1)
-                , std::numeric_limits<size_t>::max()
-                , TDuration::Seconds(10)
-            )->CreateRetryState();
+            [](bool longDelay) {
+                return longDelay ? ERetryErrorClass::LongRetry : ERetryErrorClass::ShortRetry;
+            }, TDuration::MilliSeconds(100), TDuration::MilliSeconds(500), TDuration::Seconds(1), std::numeric_limits<size_t>::max(),
+            TDuration::Seconds(10))
+            ->CreateRetryState();
     }
 
 protected:
@@ -107,8 +95,9 @@ private:
     TRetryPolicy::IRetryState::TPtr RetryState;
 };
 
-
 TString DatabaseIdToDatabase(TStringBuf databaseId);
+
+bool IsServerlessDatabaseId(TStringBuf databaseId);
 
 NYql::TIssues GroupIssues(const NYql::TIssues& issues, const TString& message);
 
@@ -118,4 +107,4 @@ ui64 SaturationSub(ui64 x, ui64 y);
 
 NResourcePool::TPoolSettings PoolSettingsFromConfig(const NKikimrConfig::TWorkloadManagerConfig& workloadManagerConfig);
 
-}  // NKikimr::NWorkloadManager
+}   // namespace NKikimr::NWorkloadManager

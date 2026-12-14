@@ -1,0 +1,1 @@
+UPDATE test ON (c1, c2) VALUES (0, 0) RETURNING *;

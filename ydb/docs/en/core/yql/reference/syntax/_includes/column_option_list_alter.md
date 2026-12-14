@@ -15,17 +15,19 @@ Specifies that this column belongs to the specified column group. For more infor
 The `DEFAULT` option is supported:
 
 * Only for [row](../../../../concepts/datamodel/table.md#row-oriented-tables) tables.
-* Only with literal values.
+* With literals and constant expressions that can be evaluated when the table is created or altered.
 
 {% endnote %}
 
 Sets a default value for the column. If no value is specified for this column when inserting a row, the specified default value is used. The default value must match the column's data type.
 
+For example, `DEFAULT` can contain `2 + 2` or `CAST(2 + 2 AS Uint32)`. The evaluated value is stored in the table schema; the expression is not evaluated again when a row is inserted.
+
 ### NOT NULL
 
 The following operations are available:
 
-{% if feature_alter_column_not_null == true %}
+{% if feature_flags.enable_set_column_constraint == true %}
 * `SET NOT NULL` — sets the `NOT NULL` constraint for the column.
 {% endif %}
 * `DROP NOT NULL` — removes the `NOT NULL` constraint from the column, again allowing `NULL` values.

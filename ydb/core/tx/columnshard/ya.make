@@ -7,7 +7,9 @@ SRCS(
     columnshard_find_empty_history_intervals.cpp
     columnshard.cpp
     columnshard__init.cpp
+    columnshard__load_portions.cpp
     columnshard__locks.cpp
+    columnshard__mediator_time.cpp
     columnshard__notify_tx_completion.cpp
     columnshard__overload.cpp
     columnshard__plan_step.cpp
@@ -19,6 +21,7 @@ SRCS(
     columnshard__write.cpp
     columnshard__write_index.cpp
     columnshard_impl.cpp
+    columnshard_local_db_backup.cpp
     columnshard_private_events.cpp
     columnshard_schema.cpp
     columnshard_subdomain_path_id.cpp
@@ -27,6 +30,7 @@ SRCS(
     defs.cpp
     inflight_request_tracker.cpp
     scan_snapshot_guard.cpp
+    snapshot_ordering.cpp
     tables_manager.cpp
     write_actor.cpp
 )
@@ -38,10 +42,10 @@ PEERDIR(
     library/cpp/monlib/service/pages
     ydb/core/actorlib_impl
     ydb/core/base
-    ydb/core/cms/console
+    ydb/core/cms/console/events
     ydb/core/control/lib
     ydb/core/formats
-    ydb/core/kqp
+    ydb/core/kqp/common/events
     ydb/core/protos
     ydb/core/tablet
     ydb/core/tablet_flat
@@ -61,11 +65,14 @@ PEERDIR(
     ydb/core/tx/columnshard/engines/reader/abstract
     ydb/core/tx/columnshard/engines/writer
     ydb/core/tx/columnshard/export
+    ydb/core/tx/columnshard/flow_control_manager
     ydb/core/tx/columnshard/loading
+    ydb/core/tx/columnshard/local_db_backup
+    ydb/core/tx/columnshard/maintenance/cut_history
+    ydb/core/tx/columnshard/mediator_time
     ydb/core/tx/columnshard/normalizer
     ydb/core/tx/columnshard/operations
     ydb/core/tx/columnshard/overload_manager
-    ydb/core/tx/columnshard/flow_control_manager
     ydb/core/tx/columnshard/resource_subscriber
     ydb/core/tx/columnshard/splitter
     ydb/core/tx/columnshard/subscriber
@@ -109,7 +116,9 @@ RECURSE(
 
 RECURSE_FOR_TESTS(
     hooks/abstract
-    ut_cut_history
+    maintenance/cut_history
+    mediator_time
+    ut_local_db_backup
     ut_rw
     ut_schema
     backup

@@ -2,7 +2,7 @@
 
 #include "defs.h"
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullds_glue.h>
-#include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_logoblob.h>
+#include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_logoblob_index.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_barrier.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_block.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_rec.h>
@@ -33,159 +33,13 @@ namespace NKikimr {
     };
 
     template <>
-    struct TRecIndex<TKeyLogoBlob, TMemRecLogoBlob> : public TThrRefBase {
-        typedef TIndexRecord<TKeyLogoBlob, TMemRecLogoBlob> TRec;
-
-#pragma pack(push, 4)
-        struct TLogoBlobIdHigh {
-            union {
-                struct {
-                    ui64 TabletId; // 8 bytes
-                    ui64 StepR1 : 24; // 8 bytes
-                    ui64 Generation : 32;
-                    ui64 Channel : 8;
-                } N;
-
-                ui64 X[2];
-            } Raw;
-
-            TLogoBlobIdHigh() {
-                Raw.X[0] = Raw.X[1] = 0;
-            }
-
-            explicit TLogoBlobIdHigh(const TLogoBlobID& id) {
-                Raw.X[0] = id.GetRaw()[0];
-                Raw.X[1] = id.GetRaw()[1];
-            }
-
-            TLogoBlobIdHigh(ui64 tabletId, ui32 generation, ui32 step, ui8 channel) {
-                Raw.N.TabletId = tabletId;
-                Raw.N.Channel = channel;
-                Raw.N.Generation = generation;
-                Raw.N.StepR1 = (step & 0xFFFFFF00ull) >> 8;
-            }
-
-            bool operator == (const TLogoBlobIdHigh& r) const {
-                return Raw.X[0] == r.Raw.X[0] && Raw.X[1] == r.Raw.X[1];
-            }
-
-            bool operator != (const TLogoBlobIdHigh& r) const {
-                return !(operator == (r));
-            }
-
-            bool operator < (const TLogoBlobIdHigh& r) const {
-                return Raw.X[0] != r.Raw.X[0] ? Raw.X[0] < r.Raw.X[0] : Raw.X[1] < r.Raw.X[1];
-            }
-        };
-
-        static_assert(sizeof(TLogoBlobIdHigh) == 16, "expect sizeof(TLogoBlobIdHigh) == 16");
-
-        struct TLogoBlobIdLow {
-            union {
-                struct {
-                    ui64 PartId : 4; // 8 bytes
-                    ui64 BlobSize : 26;
-                    ui64 CrcMode : 2;
-                    ui64 Cookie : 24;
-                    ui64 StepR2 : 8;
-                } N;
-
-                ui64 X;
-            } Raw;
-
-            TLogoBlobIdLow() {
-                Raw.X = 0;
-            }
-
-            explicit TLogoBlobIdLow(const TLogoBlobID& id) {
-                Raw.X = id.GetRaw()[2];
-            }
-
-            TLogoBlobIdLow(ui32 step, ui32 cookie, ui32 crcMode, ui32 blobSize, ui32 partId) {
-                Raw.N.StepR2 = step & 0x000000FFull;
-                Raw.N.Cookie = cookie;
-                Raw.N.CrcMode = crcMode;
-                Raw.N.BlobSize = blobSize;
-                Raw.N.PartId = partId;
-            }
-
-            bool operator == (const TLogoBlobIdLow& r) const {
-                return Raw.X == r.Raw.X;
-            }
-
-            bool operator != (const TLogoBlobIdLow& r) const {
-                return !(operator == (r));
-            }
-
-            bool operator < (const TLogoBlobIdLow& r) const {
-                return Raw.X < r.Raw.X;
-            }
-        };
-
-        static_assert(sizeof(TLogoBlobIdLow) == 8, "expect sizeof(TLogoBlobIdLow) == 8");
-
-        struct TRecHigh {
-        private:
-            TLogoBlobIdHigh Key;
-            ui32 LowRangeEndIndex;
-
-        public:
-            TRecHigh(TLogoBlobIdHigh key)
-                : Key(key)
-            {}
-
-            TLogoBlobIdHigh GetKey() const {
-                return ReadUnaligned<TLogoBlobIdHigh>(&Key);
-            }
-
-            ui32 GetLowRangeEndIndex() const {
-                return LowRangeEndIndex;
-            }
-
-            void SetLowRangeEndIndex(ui32 i) {
-                LowRangeEndIndex = i;
-            }
-
-            bool operator < (const TLogoBlobIdHigh &key) const {
-                return GetKey() < key;
-            }
-        };
-
-        static_assert(sizeof(TRecHigh) == 20, "expect sizeof(TRecHigh) == 20");
-
-        struct TRecLow {
-        private:
-            TLogoBlobIdLow Key;
-            TMemRecLogoBlob MemRec;
-
-        public:
-            TRecLow(TLogoBlobIdLow key, TMemRecLogoBlob memRec)
-                : Key(key)
-                , MemRec(memRec)
-            {}
-
-            TLogoBlobIdLow GetKey() const {
-                return ReadUnaligned<TLogoBlobIdLow>(&Key);
-            }
-
-            TMemRecLogoBlob GetMemRec() const {
-                return ReadUnaligned<TMemRecLogoBlob>(&MemRec);
-            }
-
-            bool operator < (const TLogoBlobIdLow &key) const {
-                return GetKey() < key;
-            }
-        };
-
-        static_assert(sizeof(TRecLow) == 28, "expect sizeof(TRecLow) == 28");
-#pragma pack(pop)
-
-        TTrackableVector<TRecHigh> IndexHigh;
-        TTrackableVector<TRecLow> IndexLow;
+    struct TRecIndex<TKeyLogoBlob, TMemRecLogoBlob> : public TThrRefBase, public NLogoBlobIndex::TSplitIndex {
+        using TRec = TIndexRecord<TKeyLogoBlob, TMemRecLogoBlob>;
+        using TLogoBlobIdHigh = NLogoBlobIndex::TLogoBlobIdHigh;
+        using TLogoBlobIdLow = NLogoBlobIndex::TLogoBlobIdLow;
 
         TRecIndex(TVDiskContextPtr vctx)
-            : IndexHigh(TMemoryConsumer(vctx->SstIndex))
-            , IndexLow(TMemoryConsumer(vctx->SstIndex))
+            : TSplitIndex(TMemoryConsumer(vctx->SstIndex))
         {}
 
         bool IsLoaded() const {
@@ -207,32 +61,10 @@ namespace NKikimr {
             IndexLow.clear();
             IndexLow.reserve(linearIndex.size());
 
-            const TRec* rec = linearIndex.begin();
-
-            auto blobId = rec->GetKey().LogoBlobID();
-            TLogoBlobIdHigh high(blobId);
-            TLogoBlobIdLow low(blobId);
-            TLogoBlobIdHigh highPrev = high;
-
-            IndexHigh.emplace_back(high);
-            IndexLow.emplace_back(low, rec->GetMemRec());
-            ++rec;
-
-            for (; rec != linearIndex.end(); ++rec) {
-                auto blobId = rec->GetKey().LogoBlobID();
-                TLogoBlobIdHigh high(blobId);
-                TLogoBlobIdLow low(blobId);
-
-                if (Y_UNLIKELY(high != highPrev)) {
-                    IndexHigh.back().SetLowRangeEndIndex(IndexLow.size());
-                    IndexHigh.emplace_back(high);
-                    highPrev = high;
-                }
-
-                IndexLow.emplace_back(low, rec->GetMemRec());
+            for (const auto& rec : linearIndex) {
+                Append(rec.GetKey(), rec.GetMemRec());
             }
 
-            IndexHigh.back().SetLowRangeEndIndex(IndexLow.size());
             IndexHigh.shrink_to_fit();
         }
 
@@ -244,23 +76,9 @@ namespace NKikimr {
             linearIndex->clear();
             linearIndex->reserve(IndexLow.size());
 
-            const TRecHigh* high = IndexHigh.begin();
-            const TRecLow* low = IndexLow.begin();
-            const TRecLow* lowRangeEnd = low + high->GetLowRangeEndIndex();
-
-            while (low != IndexLow.end()) {
-                auto highKey = high->GetKey();
-                auto lowKey = low->GetKey();
-                TLogoBlobID blobId(highKey.Raw.X[0], highKey.Raw.X[1], lowKey.Raw.X);
-                linearIndex->emplace_back(TKeyLogoBlob(blobId), low->GetMemRec());
-
-                ++low;
-                if (Y_UNLIKELY(low == lowRangeEnd)) {
-                    ++high;
-                    if (high != IndexHigh.end()) {
-                        lowRangeEnd = IndexLow.begin() + high->GetLowRangeEndIndex();
-                    }
-                }
+            TIterator it(this);
+            for (it.SeekToFirst(); it.Valid(); it.Next()) {
+                linearIndex->emplace_back(it.GetKey(), it.GetMemRec());
             }
         }
     };

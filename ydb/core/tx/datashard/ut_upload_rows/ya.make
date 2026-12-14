@@ -1,9 +1,5 @@
 UNITTEST_FOR(ydb/core/tx/datashard)
 
-FORK_SUBTESTS()
-
-SPLIT_FACTOR(5)
-
 IF (SANITIZER_TYPE == "thread")
     SIZE(LARGE)
     INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
@@ -27,6 +23,7 @@ PEERDIR(
 YQL_LAST_ABI_VERSION()
 
 SRCS(
+    datashard_ut_fill_if_unset.cpp
     datashard_ut_upload_rows.cpp
 )
 

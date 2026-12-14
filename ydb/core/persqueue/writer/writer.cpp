@@ -71,7 +71,7 @@ TString TEvPartitionWriter::TEvWriteAccepted::ToString() const {
 }
 
 TString TEvPartitionWriter::TEvWriteResponse::DumpError() const {
-    AFL_ENSURE(!IsSuccess());
+    YDB_LOG_ENSURE(!IsSuccess());
 
     return TStringBuilder() << "Error {"
         << " SessionId: " << SessionId
@@ -169,7 +169,9 @@ class TPartitionWriter : public TBaseActor<TPartitionWriter>
     }
 
     TWriteId MakeDeferredWriteIdFromOpts() const {
-        AFL_ENSURE(Opts.DeferredPublish)("topic", Opts.TopicPath)("tablet_id", TabletId);
+        YDB_LOG_ENSURE(Opts.DeferredPublish,
+            {"topic", Opts.TopicPath},
+            {"tabletId", TabletId});
         NKikimrPQ::TWriteId proto;
         auto* deferred = proto.MutableDeferredPublicationApi();
         deferred->SetIntPublicationId(Opts.DeferredPublish->IntPublicationId);
@@ -349,7 +351,8 @@ class TPartitionWriter : public TBaseActor<TPartitionWriter>
         auto* operations = ev->Record.MutableRequest()->MutableTopicOperations();
         operations->SetTrackProducerId(Opts.TrackProducerId);
         auto* topics = operations->AddTopics();
-        topics->set_path(Opts.TopicPath);
+        topics->set_path(AppData()->FeatureFlags.GetEnableRelativePaths()
+            ? PrependDomainIfNeeded(Opts.Database, Opts.TopicPath) : Opts.TopicPath);
         auto* partitions = topics->add_partitions();
         partitions->set_partition_id(PartitionId);
 
@@ -382,6 +385,7 @@ class TPartitionWriter : public TBaseActor<TPartitionWriter>
         auto& cmd = *request.MutableCmdGetOwnership();
         cmd.SetOwner(SourceId);
         cmd.SetForce(true);
+        cmd.SetQuotaWaitTimeMs(Opts.WriteSessionQuotaWaitTime.MilliSeconds());
 
         SetWriteId(request);
         SetTopic(request);
@@ -392,7 +396,9 @@ class TPartitionWriter : public TBaseActor<TPartitionWriter>
     }
 
     void AbortDeferredStaging() {
-        AFL_ENSURE(HasWriteId())("topic", Opts.TopicPath)("tablet_id", TabletId);
+        YDB_LOG_ENSURE(HasWriteId(),
+            {"topic", Opts.TopicPath},
+            {"tabletId", TabletId});
 
         auto ev = MakeRequest(PartitionId, PipeClient);
         auto& request = *ev->Record.MutablePartitionRequest();
@@ -489,8 +495,12 @@ class TPartitionWriter : public TBaseActor<TPartitionWriter>
     }
 
     void StartUpsertDestination() {
-        AFL_ENSURE(IsDeferredPublishWriter())("topic", Opts.TopicPath)("tablet_id", TabletId);
-        AFL_ENSURE(!Opts.Database.empty())("topic", Opts.TopicPath)("tablet_id", TabletId);
+        YDB_LOG_ENSURE(IsDeferredPublishWriter(),
+            {"topic", Opts.TopicPath},
+            {"tabletId", TabletId});
+        YDB_LOG_ENSURE(!Opts.Database.empty(),
+            {"topic", Opts.TopicPath},
+            {"tabletId", TabletId});
 
         auto* event = new TEvPartitionWriter::TEvRequestDeferredDestinationUpsert;
         event->IntPublicationId = Opts.DeferredPublish->IntPublicationId;
@@ -529,8 +539,12 @@ class TPartitionWriter : public TBaseActor<TPartitionWriter>
     }
 
     void SavePartitionIdToKqpTxn(const TActorContext& ctx) {
-        AFL_ENSURE(HasWriteId())("topic", Opts.TopicPath)("tablet_id", TabletId);
-        AFL_ENSURE(HasSupportivePartitionId())("topic", Opts.TopicPath)("tablet_id", TabletId);
+        YDB_LOG_ENSURE(HasWriteId(),
+            {"topic", Opts.TopicPath},
+            {"tabletId", TabletId});
+        YDB_LOG_ENSURE(HasSupportivePartitionId(),
+            {"topic", Opts.TopicPath},
+            {"tabletId", TabletId});
 
         LOG_D("Start of a request to KQP to save PartitionId",
             {"sessionId", Opts.SessionId},
@@ -619,7 +633,11 @@ class TPartitionWriter : public TBaseActor<TPartitionWriter>
             }
         }
 
-        AFL_ENSURE(sourceIdInfo.GetSeqNo() >= 0)("topic", Opts.TopicPath)("tablet_id", TabletId)("source_id", SourceId)("seq_no", sourceIdInfo.GetSeqNo());
+        YDB_LOG_ENSURE(sourceIdInfo.GetSeqNo() >= 0,
+            {"topic", Opts.TopicPath},
+            {"tabletId", TabletId},
+            {"sourceId", SourceId},
+            {"seqNo", sourceIdInfo.GetSeqNo()});
         if (Opts.InitialSeqNo && (ui64)sourceIdInfo.GetSeqNo() < Opts.InitialSeqNo.value()) {
             sourceIdInfo.SetSeqNo(Opts.InitialSeqNo.value());
         }

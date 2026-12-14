@@ -4,6 +4,7 @@
 #include "local_rate_limiter.h"
 
 #include <ydb/library/ydb_issue/issue_helpers.h>
+#include <ydb/core/base/path.h>
 #include <ydb/core/grpc_services/base/base.h>
 
 #include <ydb/public/api/protos/ydb_clickhouse_internal.pb.h>
@@ -45,7 +46,13 @@ template <>
 void FillYdbStatus(Ydb::Coordination::SessionResponse& resp, const NYql::TIssues& issues, Ydb::StatusIds::StatusCode status);
 
 
-using TEvListEndpointsRequest = TGRpcRequestWrapper<TRpcServices::EvListEndpoints, Ydb::Discovery::ListEndpointsRequest, Ydb::Discovery::ListEndpointsResponse, true>;
+struct TEvListEndpointsRequest
+    : TGRpcRequestWrapper<TRpcServices::EvListEndpoints, Ydb::Discovery::ListEndpointsRequest, Ydb::Discovery::ListEndpointsResponse, true>
+{
+    using TGRpcRequestWrapper::TGRpcRequestWrapper;
+    using TPtr = TEventHandle<TEvListEndpointsRequest>::TPtr;
+    bool AllowLongPolling = true;
+};
 
 using TEvBiStreamPingRequest = TGRpcRequestBiStreamWrapper<TRpcServices::EvBiStreamPing, Draft::Dummy::PingRequest, Draft::Dummy::PingResponse>;
 using TEvStreamPQWriteRequest = TGRpcRequestBiStreamWrapper<TRpcServices::EvStreamPQWrite, Ydb::PersQueue::V1::StreamingWriteClientMessage, Ydb::PersQueue::V1::StreamingWriteServerMessage>;
@@ -122,7 +129,7 @@ template <ui32 TRpcId, typename TReq, typename TResp>
 void TGRpcRequestBiStreamWrapper<TRpcId, TReq, TResp>::RefreshToken(const TString& token, const TActorContext& ctx, TActorId id, NWilson::TTraceId traceId) {
     using TSelf = typename std::remove_pointer<decltype(this)>::type;
     using TRefreshToken = typename TRefreshTokenTypeForRequest<TSelf>::type;
-    RefreshTokenSendRequest(ctx, new TRefreshToken(token, this->GetDatabaseName().GetOrElse(""), GetPeerName(), GetTraceId().GetOrElse(""), id), std::move(traceId));
+    RefreshTokenSendRequest(ctx, new TRefreshToken(token, CanonizePath(this->GetDatabaseName().GetOrElse("")), GetPeerName(), GetTraceId().GetOrElse(""), id), std::move(traceId));
 }
 
 template <ui32 TRpcId>

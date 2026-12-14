@@ -5,6 +5,7 @@
 #include <ydb/core/base/counters.h>
 #include <ydb/core/persqueue/common/percentiles.h>
 #include <ydb/core/persqueue/public/counters/percentile_counter.h>
+#include <ydb/core/persqueue/public/metrics/metrics.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/persqueue/topic_parser/topic_parser.h>
 #include <ydb/library/persqueue/topic_parser/counters.h>
@@ -14,7 +15,10 @@
 #include <util/string/join.h>
 #include <util/string/vector.h>
 
-#define PQ_ENSURE(condition) AFL_ENSURE(condition)("tablet_id", TabletId)("partition_id", Partition)
+#define PQ_ENSURE(condition, ...) YDB_LOG_ENSURE(condition, \
+    {"tabletId", TabletId},                                 \
+    {"partitionId", Partition},                             \
+    __VA_ARGS__)
 
 namespace NKikimr {
 namespace NPQ {
@@ -200,7 +204,7 @@ TAccountReadQuoter::TAccountReadQuoter(
         {"kesus", KesusPath},
         {"resourcePath", ResourcePath}
     );
-    ConsumerPath = NPersQueue::ConvertOldConsumerName(user);
+    ConsumerPath = MetricsConsumerName(user);
 }
 
 

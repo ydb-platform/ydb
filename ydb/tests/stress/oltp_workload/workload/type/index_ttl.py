@@ -11,8 +11,9 @@ class WorkloadIndexTtl(WorkloadBase):
     # 288 expired keys per shard force multiple erases with the default 256-key batch limit.
     ROW_COUNT = 768
 
-    def __init__(self, client, prefix, stop):
+    def __init__(self, client, prefix, stop, *, unsupported_ttl=()):
         super().__init__(client, prefix, "index_ttl", stop)
+        self.unsupported_ttl = unsupported_ttl
         self.iterations = 0
 
     def _populate_and_build_indexes(self, table, stop):
@@ -99,6 +100,18 @@ class WorkloadIndexTtl(WorkloadBase):
             if keys != expected_keys:
                 raise AssertionError(f"{name} search keys on {table}: {keys}, expected {expected_keys}")
 
+    def _enable_ttl(self, table):
+        try:
+            self.client.query(f'ALTER TABLE `{table}` SET (TTL = Interval("P1D") ON ts);', True)
+        except ydb.Error as error:
+            if not any(f"Table with {index} index doesn't support TTL" in str(error) for index in self.unsupported_ttl):
+                raise
+            print(f"Verified server rejection of unsupported index TTL on {table}: {error}")
+            return False
+        if self.unsupported_ttl:
+            raise AssertionError(f"Server accepted TTL on {table} despite disabled index TTL for {self.unsupported_ttl}")
+        return True
+
     def _run_once(self, stop):
         table = self.get_table_path("docs")
         self.client.query(
@@ -117,7 +130,9 @@ class WorkloadIndexTtl(WorkloadBase):
                 return
             if self._checked_posting_keys(table) != initial:
                 raise AssertionError(f"Expected all {self.ROW_COUNT} keys before enabling TTL on {table}")
-            self.client.query(f'ALTER TABLE `{table}` SET (TTL = Interval("P1D") ON ts);', True)
+            if not self._enable_ttl(table):
+                self.iterations += 1
+                return
             survivors = list(range(0, self.ROW_COUNT, 4))
             deadline = time.monotonic() + 180
             while (keys := self._checked_posting_keys(table)) != survivors:

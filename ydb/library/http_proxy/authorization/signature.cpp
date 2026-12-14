@@ -2,6 +2,7 @@
 #include "signature.h"
 
 #include <ydb/library/http_proxy/error/error.h>
+#include <ydb/services/sqs_topic/queue_url/utils.h>
 
 #include <library/cpp/http/io/stream.h>
 #include <library/cpp/http/misc/parsed_request.h>
@@ -161,6 +162,38 @@ void TAwsRequestSignV4::ParseAuthorization(const THttpInput& input) {
     }
 }
 
+// Java SDK v1 signs the resource path, then URI.normalize() drops the empty
+// segment in "//". The Apache client afterwards rewrites that "//" to "/%2F".
+// Undo the rewrite and collapse the empty segment so the canonical path matches
+// the string the SDK signed. A path that is not a v1 QueueUrl is left unchanged,
+// including a literal "%2F" that the signer encoded as "%252F".
+TString CanonicalUriPath(TStringBuf wirePath) {
+    const size_t pos = wirePath.find("/%2F");
+    if (pos == TString::npos) {
+        return TString{wirePath};
+    }
+    TString restored;
+    restored.reserve(wirePath.size());
+    restored.append(wirePath.Head(pos));
+    restored.append("//");
+    restored.append(wirePath.Tail(pos + 4));
+
+    const auto parsed = NSqsTopic::ParseQueueUrlPath(restored);
+    if (!parsed.has_value() || !parsed->Database.StartsWith('/')) {
+        return TString{wirePath};
+    }
+
+    TString collapsed;
+    collapsed.reserve(restored.size());
+    for (const char c : restored) {
+        if (c == '/' && !collapsed.empty() && collapsed.back() == '/') {
+            continue;
+        }
+        collapsed.push_back(c);
+    }
+    return collapsed;
+}
+
 static TString UriEncode(const TStringBuf input, bool encodeSlash = false) {
     TStringStream result;
     for (const char ch : input) {
@@ -185,7 +218,7 @@ void TAwsRequestSignV4::MakeCanonicalRequest(const THttpInput& input, const TPar
     // METHOD
     canonicalRequest << parsed.Method << newline;
     // PATH
-    canonicalRequest << UriEncode(parsed.Path) << newline;
+    canonicalRequest << UriEncode(CanonicalUriPath(parsed.Path)) << newline;
     // CGI
     TCgiParameters cgi(parsed.Cgi);
     TMap<TString, TVector<TString>> sortedCgi;

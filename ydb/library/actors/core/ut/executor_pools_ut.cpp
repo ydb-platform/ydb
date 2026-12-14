@@ -1,6 +1,7 @@
 #include "actorsystem.h"
 #include "debug.h"
 #include "executor_pool_basic.h"
+#include "executor_pool_jail.h"
 #include "executor_pool_shared.h"
 #include "harmonizer/harmonizer.h"
 #include "hfunc.h"
@@ -272,6 +273,17 @@ Y_UNIT_TEST_SUITE(ExecutorPoolsTests) {
         UNIT_ASSERT_VALUES_EQUAL(state.PossibleMaxLimit, 8);
         UNIT_ASSERT_LE(state.CurrentLimit, state.MaxLimit);
         UNIT_ASSERT_LE(state.PossibleMaxLimit, state.MaxLimit);
+    }
+
+    Y_UNIT_TEST(JailReturnsUnassignedCpuCount) {
+        TExecutorPoolJailConfig config;
+        config.JailAffinity.Set(1);
+        config.JailAffinity.Set(4);
+        TExecutorPoolJail jail(1, config);
+
+        UNIT_ASSERT_VALUES_EQUAL(jail.SetJailCpuMask(0), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(jail.SetJailCpuMask(2), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(jail.SetJailCpuMask(3), 1u);
     }
 
     Y_UNIT_TEST(SharedPoolReportsUnitedMode) {

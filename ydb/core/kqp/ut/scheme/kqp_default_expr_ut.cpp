@@ -4640,6 +4640,107 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         fixture.Check("SELECT k, v, required FROM TestTable ORDER BY k;", "[[1;[42u];42u];[2;#;7u]]");
     }
 
+    Y_UNIT_TEST(PublicTableRpcValidatesColumnExpressions) {
+        auto config = DefaultExprAppConfig(TFixtureOptions{.GeneratedStored = true});
+        config.MutableFeatureFlags()->SetEnableGeneratedVirtual(true);
+        config.MutableFeatureFlags()->SetEnableAddColumnGeneratedVirtual(true);
+        TTestFixture fixture(TKikimrSettings(config).SetWithSampleTables(false));
+        auto* actors = fixture.Runner().GetTestServer().GetRuntime()->GetActorSystem(0);
+        using TCreateRequest = NGRpcService::TGrpcRequestOperationCall<
+            Ydb::Table::CreateTableRequest, Ydb::Table::CreateTableResponse>;
+        using TAlterRequest = NGRpcService::TGrpcRequestOperationCall<
+            Ydb::Table::AlterTableRequest, Ydb::Table::AlterTableResponse>;
+
+        const auto generated = [](Ydb::Table::ColumnMeta& column, const TString& name, const TString& sql) {
+            column.set_name(name);
+            column.mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
+            auto& expression = *column.mutable_generated_from_expression();
+            expression.set_mode(Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
+            expression.set_expression(sql);
+        };
+
+        Ydb::Table::CreateTableRequest create;
+        create.set_path("/Root/RpcExpressions");
+        create.add_primary_key("k");
+        auto& key = *create.add_columns();
+        key.set_name("k");
+        key.mutable_type()->set_type_id(Ydb::Type::INT32);
+        auto& value = *create.add_columns();
+        value.set_name("v");
+        value.mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
+        value.mutable_default_from_expression()->set_expression(DefaultExpr);
+        generated(*create.add_columns(), "g", "v + 1ul");
+
+        auto invalidCreate = create;
+        invalidCreate.mutable_columns(1)->mutable_default_from_expression()->set_expression("CAST('text' AS String)");
+        const auto rejected = NRpcService::DoLocalRpc<TCreateRequest>(std::move(invalidCreate), "/Root", Nothing(), actors).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(rejected.operation().status(), Ydb::StatusIds::BAD_REQUEST, rejected.DebugString());
+
+        auto withSerial = create;
+        withSerial.mutable_columns(0)->mutable_from_sequence()->set_name("serial");
+        auto& stored = *withSerial.mutable_columns(2)->mutable_generated_from_expression();
+        stored.set_mode(Ydb::Table::GeneratedExpression::MODE_STORED);
+        stored.set_expression("CAST(k AS Uint64)");
+        const auto rejectedSerial = NRpcService::DoLocalRpc<TCreateRequest>(std::move(withSerial), "/Root", Nothing(), actors).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(rejectedSerial.operation().status(), Ydb::StatusIds::BAD_REQUEST, rejectedSerial.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(rejectedSerial.operation().issues_size(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(rejectedSerial.operation().issues(0).message(), "cannot depend on Serial column 'k'");
+
+        const auto created = NRpcService::DoLocalRpc<TCreateRequest>(std::move(create), "/Root", Nothing(), actors).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(created.operation().status(), Ydb::StatusIds::SUCCESS, created.DebugString());
+        const auto originalGenerated = fixture.ColumnDesc("/Root/RpcExpressions", "g");
+        UNIT_ASSERT_VALUES_EQUAL(originalGenerated.GetDefaultFromExpression().GetDependencyColumnNames(0), "v");
+        fixture.Exec("INSERT INTO RpcExpressions (k) VALUES (1);");
+
+        const auto alter = [&](const TString& generatedSql) {
+            Ydb::Table::AlterTableRequest request;
+            request.set_path("/Root/RpcExpressions");
+            auto& column = *request.add_alter_columns();
+            column.set_name("v");
+            column.mutable_default_from_expression()->set_expression("RandomNumber(1) * 0ul + 50ul");
+            generated(*request.add_add_columns(), "new_generated", generatedSql);
+            return NRpcService::DoLocalRpc<TAlterRequest>(std::move(request), "/Root", Nothing(), actors).ExtractValueSync();
+        };
+
+        const auto invalidAlter = alter("g + 1ul");
+        UNIT_ASSERT_VALUES_EQUAL_C(invalidAlter.operation().status(), Ydb::StatusIds::BAD_REQUEST, invalidAlter.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(invalidAlter.DebugString(), "references another generated column: g");
+
+        const auto altered = alter("CAST(k AS Uint64) + 100ul");
+        UNIT_ASSERT_VALUES_EQUAL_C(altered.operation().status(), Ydb::StatusIds::SUCCESS, altered.DebugString());
+        const auto addedGenerated = fixture.ColumnDesc("/Root/RpcExpressions", "new_generated");
+        UNIT_ASSERT_VALUES_EQUAL(addedGenerated.GetDefaultFromExpression().GetDependencyColumnNames(0), "k");
+        fixture.Exec("INSERT INTO RpcExpressions (k) VALUES (2);");
+        fixture.Check("SELECT k, v, g, new_generated FROM RpcExpressions ORDER BY k;",
+            "[[1;[42u];[43u];[101u]];[2;[50u];[51u];[102u]]]");
+    }
+
+    Y_UNIT_TEST(PublicAlterDefaultChecksValidatedSchemaVersion) {
+        TTestFixture fixture(TKikimrSettings(DefaultExprAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
+        fixture.Exec(ValueTableDDL());
+
+        auto& runtime = *fixture.Runner().GetTestServer().GetRuntime();
+        TBlockEvents<NPrivateEvents::TEvValidateColumnExpressionsResponse> validation(runtime);
+        Y_DEFER { validation.Stop().Unblock(); };
+
+        Ydb::Table::AlterTableRequest request;
+        request.set_path("/Root/TestTable");
+        auto& column = *request.add_alter_columns();
+        column.set_name("v");
+        column.mutable_default_from_expression()->set_expression("RandomNumber(1) * 0ul + 50ul");
+        using TAlterRequest = NGRpcService::TGrpcRequestOperationCall<
+            Ydb::Table::AlterTableRequest, Ydb::Table::AlterTableResponse>;
+        auto alter = NRpcService::DoLocalRpc<TAlterRequest>(std::move(request), "/Root", Nothing(), runtime.GetActorSystem(0));
+
+        runtime.WaitFor("expression validation reply", [&] { return !validation.empty(); }, TDuration::Seconds(30));
+        fixture.Exec("ALTER TABLE TestTable ADD COLUMN extra Int64;");
+        validation.Stop().Unblock();
+
+        const auto result = runtime.WaitFuture(alter);
+        UNIT_ASSERT_VALUES_EQUAL_C(result.operation().status(), Ydb::StatusIds::PRECONDITION_FAILED, result.DebugString());
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), DefaultExpr);
+    }
+
     Y_UNIT_TEST(FullBackupCollectionRestoresExpressionDefault) {
         TTestFixture fixture(DefaultExprBackupSettings());
         fixture.Exec(ValueTableDDL());

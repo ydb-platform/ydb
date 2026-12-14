@@ -70,7 +70,7 @@ bool HasDataTieringSettings(const NKikimrSchemeOp::TTableDescription& table);
 THashSet<EAlterOperationKind> GetAlterOperationKinds(const Ydb::Table::AlterTableRequest* req);
 bool BuildAlterTableModifyScheme(const TString& path, const Ydb::Table::AlterTableRequest* req, NKikimrSchemeOp::TModifyScheme* modifyScheme,
     const TTableProfiles& profiles, const TPathId& resolvedPathId,
-    Ydb::StatusIds::StatusCode& status, TString& error);
+    Ydb::StatusIds::StatusCode& status, TString& error, bool allowExpressions = false);
 bool BuildAlterTableModifyScheme(const Ydb::Table::AlterTableRequest* req, NKikimrSchemeOp::TModifyScheme* modifyScheme,
     const TTableProfiles& profiles, const TPathId& resolvedPathId,
     Ydb::StatusIds::StatusCode& status, TString& error);
@@ -257,6 +257,8 @@ void FillMetricsSettings(Ydb::Table::CreateTableRequest& out,
     const NKikimrSchemeOp::TTableDescription& in);
 
 // in
+bool CopyValidatedExpressionDependencies(NKikimrSchemeOp::TTableDescription& table,
+    const NKikimrSchemeOp::TTableDescription& validatedSchema, Ydb::StatusIds::StatusCode& status, TString& error);
 bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
     const Ydb::Table::CreateTableRequest& in, const TTableProfiles& profiles,
     Ydb::StatusIds::StatusCode& status, TString& error, bool indexedTable = false,

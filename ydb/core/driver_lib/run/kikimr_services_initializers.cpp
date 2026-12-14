@@ -95,6 +95,7 @@
 #include <ydb/core/kafka_proxy/kafka_proxy.h>
 #include <ydb/core/kafka_proxy/kafka_transactions_coordinator.h>
 
+#include <ydb/services/workload_manager/actors/resource_pool_guard.h>
 #include <ydb/services/workload_manager/actors/workload_manager_state_actor.h>
 #include <ydb/services/workload_manager/service/service.h>
 #include <ydb/core/kqp/common/kqp.h>
@@ -2611,6 +2612,10 @@ void TWorkloadManagerServiceInitializer::InitializeServices(NActors::TActorSyste
     setup->LocalServices.push_back(std::make_pair(
         NWorkloadManager::MakeWorkloadManagerStateActorId(NodeId),
         TActorSetupCmd(NWorkloadManager::CreateWorkloadManagerStateActor(Gateway_), TMailboxType::HTSwap, appData->UserPoolId)));
+
+    setup->LocalServices.push_back(std::make_pair(
+        NWorkloadManager::MakeResourcePoolGuardId(NodeId),
+        TActorSetupCmd(NWorkloadManager::CreateResourcePoolGuard(), TMailboxType::HTSwap, appData->UserPoolId)));
 
     auto workloadManager = NWorkloadManager::CreateService(NWorkloadManager::GetWorkloadManagerCounters(appData->Counters));
     setup->LocalServices.push_back(std::make_pair(

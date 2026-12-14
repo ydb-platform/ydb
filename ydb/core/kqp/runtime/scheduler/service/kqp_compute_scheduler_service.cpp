@@ -150,10 +150,10 @@ public:
 
     void Handle(TEvAddPool::TPtr& ev) {
         const auto& msg = *ev->Get();
-        EnsurePoolRegistered(msg.DatabaseId, msg.PoolId, msg.Params, msg.Weight);
+        EnsurePoolRegistered(msg.DatabaseId, msg.PoolId, msg.Params, msg.Weight, msg.StopRemoving);
     }
 
-    void EnsurePoolRegistered(const TString& databaseId, const TString& poolId, const NResourcePool::TPoolSettings& params = {}, double weight = 1.) {
+    void EnsurePoolRegistered(const TString& databaseId, const TString& poolId, const NResourcePool::TPoolSettings& params = {}, double weight = 1., bool stopRemoving = false) {
         if (!IsValidWeight(weight) || poolId.empty()) {
             YDB_LOG_ERROR("Rejected invalid pool registration", {"database", databaseId}, {"pool", poolId}, {"weight", weight});
             return;
@@ -164,6 +164,10 @@ public:
         const NHdrf::TFullPoolId fullPoolId{databaseId, poolId};
         auto [it, inserted] = PoolSubscriptions.try_emplace(fullPoolId);
         if (!inserted) {
+            if (stopRemoving) {
+                // A pending removal confirmation may refer to a previous pool at the same path.
+                it->second.IsFirstRemoval = false;
+            }
             return;
         }
 

@@ -42,6 +42,7 @@ public:
         Snapshot_.atomic_store(std::move(snapshot));
     }
 
+    void TrackPool(const TString& databaseId, const TString& poolId) override;
     IQueryClassifierPtr TryCreateQueryClassifier(const TString& databaseId, TClassifyContext context) override;
     IClassifierPtr TryCreateBulkUpsertClassifier(const TString& databaseId, TBulkUpsertContext context) override;
 

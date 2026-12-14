@@ -29,6 +29,10 @@ public:
 
 public:
     virtual void ParseRecords(const std::vector<TMessageStreamRecord>& records) = 0;
+
+    virtual bool NeedsTimedRefresh(TInstant) const {
+        return false;
+    }
     virtual void Refresh(bool force = false) = 0;
     virtual TStatus ChangeConsumer(IParsedDataConsumer::TPtr consumer) = 0;
 

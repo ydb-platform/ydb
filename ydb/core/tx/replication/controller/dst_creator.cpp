@@ -9,7 +9,9 @@
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
+#include <ydb/core/discovery/discovery.h>
 #include <ydb/core/kqp/common/compilation/column_expressions.h>
+#include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/schema/schema.h>
 #include <ydb/core/persqueue/public/utils.h>
@@ -34,6 +36,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 
 #include <util/generic/hash.h>
+#include <util/random/random.h>
 
 #include <algorithm>
 
@@ -187,6 +190,8 @@ bool IsImported(const NKikimrSchemeOp::TTableDescription& table) {
 
 class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
     friend class TDstSchemeTxActor<TDstCreator>;
+
+    using TValidationRequest = NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest;
 
     bool IsStandby() const {
         return DesiredState == TReplication::EState::Ready;
@@ -371,46 +376,114 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         }
 
         PendingTableScheme = std::move(scheme);
-        ColumnExpressionValidator = Register(NKqp::CreateColumnExpressionValidator(SelfId(), Database, schema));
+        const auto timeout = TDuration::Minutes(1);
+        ColumnExpressionDeadline = TActivationContext::Now() + timeout;
+        ColumnExpressionRequest = MakeHolder<TValidationRequest>(schema, ColumnExpressionDeadline);
         Become(&TThis::StateValidateColumnExpressions);
+        Schedule(timeout, new TEvents::TEvWakeup(++RetryGeneration));
+
+        const auto& tenant = AppData()->TenantName;
+        if (!std::exchange(DiscoverColumnExpressionService, false) &&
+            (CanonizePath(tenant) == Database || (tenant.empty() && SplitPath(Database).size() == 1)))
+        {
+            return SendColumnExpressionRequest(SelfId().NodeId(), Database);
+        }
+        ColumnExpressionDiscoverer = Register(CreateDiscoverer(NKqp::MakeKqpResourceExchangeBoardPath, Database, SelfId()));
+    }
+
+    void SendColumnExpressionRequest(ui32 node, const TString& computeDatabase) {
+        if (TActivationContext::Now() >= ColumnExpressionDeadline) {
+            return RetryColumnExpressions(Ydb::StatusIds::TIMEOUT, "KQP column expression validation timed out");
+        }
+        ColumnExpressionService = node == SelfId().NodeId() ? NKqp::MakeKqpCompileServiceID(node)
+                                                            : NKqp::MakeKqpColumnExpressionValidationID(node);
+        ColumnExpressionRequest->Record.SetExpectedComputeDatabase(computeDatabase);
+        Send(ColumnExpressionService, ColumnExpressionRequest.Release(), IEventHandle::FlagTrackDelivery, RetryGeneration);
     }
 
     STATEFN(StateValidateColumnExpressions) {
         switch (ev->GetTypeRewrite()) {
             hFunc(NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse, Handle);
+            hFunc(TEvDiscovery::TEvDiscoveryData, Handle);
+            hFunc(TEvDiscovery::TEvError, Handle);
+            hFunc(TEvents::TEvUndelivered, HandleColumnExpressionUndelivery);
             hFunc(TEvents::TEvWakeup, Handle);
         default:
             return StateBase(ev);
         }
     }
 
+    void Handle(TEvDiscovery::TEvDiscoveryData::TPtr& ev) {
+        if (ev->Sender != ColumnExpressionDiscoverer) {
+            return;
+        }
+        ColumnExpressionDiscoverer = {};
+        const auto& discovered = *ev->Get();
+        if (discovered.InfoEntries.empty()) {
+            return RetryColumnExpressions(Ydb::StatusIds::UNAVAILABLE, "No KQP node found for replication database");
+        }
+        const auto node = std::next(discovered.InfoEntries.begin(), RandomNumber(discovered.InfoEntries.size()))->first.NodeId();
+        SendColumnExpressionRequest(node, discovered.Database);
+    }
+
+    void Handle(TEvDiscovery::TEvError::TPtr& ev) {
+        if (ev->Sender == ColumnExpressionDiscoverer) {
+            ColumnExpressionDiscoverer = {};
+            RetryColumnExpressions(Ydb::StatusIds::UNAVAILABLE, ev->Get()->Error);
+        }
+    }
+
+    void HandleColumnExpressionUndelivery(TEvents::TEvUndelivered::TPtr& ev) {
+        if (ColumnExpressionService && ev->Cookie == RetryGeneration && ev->Get()->SourceType == TValidationRequest::EventType) {
+            DiscoverColumnExpressionService = ColumnExpressionService.NodeId() == SelfId().NodeId();
+            ColumnExpressionService = {};
+            RetryColumnExpressions(Ydb::StatusIds::UNAVAILABLE, "Cannot deliver column expression validation request");
+        }
+    }
+
     void Handle(NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse::TPtr& ev) {
-        if (ev->Sender != ColumnExpressionValidator) {
+        if (!ColumnExpressionService || ev->Cookie != RetryGeneration) {
             return;
         }
-        ColumnExpressionValidator = {};
+        const bool local = ColumnExpressionService.NodeId() == SelfId().NodeId();
+        ColumnExpressionService = {};
         const auto& result = ev->Get()->Record;
-        if (NKqp::IsRetryableColumnExpressionValidationStatus(result.GetStatus())) {
-            const auto delay = ColumnExpressionValidationBackoff.Next();
-            YDB_LOG_WARN("Waiting for column expression validation",
-                {"destination", DstPath},
-                {"status", Ydb::StatusIds::StatusCode_Name(result.GetStatus())},
-                {"error", result.GetError()},
-                {"retryDelay", delay});
-            Schedule(delay, new TEvents::TEvWakeup(RetryGeneration));
-            return;
-        }
         if (result.GetStatus() != Ydb::StatusIds::SUCCESS) {
-            return Error(ConvertStatus(static_cast<NYdb::EStatus>(result.GetStatus())), result.GetError());
+            DiscoverColumnExpressionService = local && result.GetStatus() == Ydb::StatusIds::UNAVAILABLE;
+            return RetryColumnExpressions(result.GetStatus(), result.GetError());
         }
+        if (TActivationContext::Now() >= ColumnExpressionDeadline || !result.HasResult()) {
+            return RetryColumnExpressions(Ydb::StatusIds::UNAVAILABLE, "No validation result before the deadline");
+        }
+
+        ++RetryGeneration;
         const auto validatedColumnSchema = NKqp::MakeValidatedColumnDependencies(result.GetResult());
         PrepareCreateTable(std::move(PendingTableScheme), &validatedColumnSchema);
     }
 
-    void StopColumnExpressionValidation() {
-        if (const auto& actor = std::exchange(ColumnExpressionValidator, {})) {
-            Send(actor, new TEvents::TEvPoisonPill);
+    void RetryColumnExpressions(Ydb::StatusIds::StatusCode status, const TString& error) {
+        StopColumnExpressionValidation();
+        ++RetryGeneration;
+        if (!NKqp::IsRetryableColumnExpressionValidationStatus(status)) {
+            return Error(ConvertStatus(static_cast<NYdb::EStatus>(status)), error);
         }
+        const auto delay = ColumnExpressionValidationBackoff.Next();
+        YDB_LOG_WARN("Waiting for column expression validation",
+            {"destination", DstPath},
+            {"status", Ydb::StatusIds::StatusCode_Name(status)},
+            {"error", error},
+            {"retryDelay", delay});
+        Schedule(delay, new TEvents::TEvWakeup(RetryGeneration));
+    }
+
+    void StopColumnExpressionValidation() {
+        if (auto discoverer = std::exchange(ColumnExpressionDiscoverer, {})) {
+            Send(discoverer, new TEvents::TEvPoisonPill);
+        }
+        if (auto service = std::exchange(ColumnExpressionService, {})) {
+            Send(service, new NKqp::NPrivateEvents::TEvCancelColumnExpressionValidation, 0, RetryGeneration);
+        }
+        ColumnExpressionRequest.Reset();
     }
 
     void PrepareCreateTable(Ydb::Table::CreateTableRequest scheme,
@@ -1364,7 +1437,10 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         const auto state = CurrentStateFunc();
         if (state == &TThis::StateDescribeSrcPath) {
             DescribeSrcPath();
-        } else if (state == &TThis::StateValidateColumnExpressions && !ColumnExpressionValidator) {
+        } else if (state == &TThis::StateValidateColumnExpressions) {
+            if (ColumnExpressionService || ColumnExpressionDiscoverer) {
+                return RetryColumnExpressions(Ydb::StatusIds::TIMEOUT, "KQP column expression validation timed out");
+            }
             ValidateColumnExpressions(std::move(PendingTableScheme));
         } else if (state == &TThis::StateDescribeStream) {
             DescribeStream();
@@ -1397,9 +1473,10 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         // The old proxy discards its outstanding requests on shutdown.
         // Ignore late replies/retries and validate using the new credentials.
         if (CurrentStateFunc() == &TThis::StateDescribeSrcPath || CurrentStateFunc() == &TThis::StateValidateColumnExpressions) {
-            ++RetryGeneration;
             StopColumnExpressionValidation();
+            ++RetryGeneration;
             ColumnExpressionValidationBackoff.Reset();
+            DiscoverColumnExpressionService = false;
             PendingTableScheme.Clear();
             DescribeSrcPath();
         } else if (CurrentStateFunc() == &TThis::StateDescribeStream) {
@@ -1587,7 +1664,11 @@ private:
     TString Owner;
     TVector<TString> NotReplicatedIndexes;
     TTableProfiles TableProfiles;
-    TActorId ColumnExpressionValidator;
+    THolder<TValidationRequest> ColumnExpressionRequest;
+    TActorId ColumnExpressionDiscoverer;
+    TActorId ColumnExpressionService;
+    TInstant ColumnExpressionDeadline;
+    bool DiscoverColumnExpressionService = false;
     TBackoff ColumnExpressionValidationBackoff{TDuration::Seconds(10), TDuration::Minutes(1)};
     Ydb::Table::CreateTableRequest PendingTableScheme;
     NKikimrSchemeOp::TModifyScheme TxBody;

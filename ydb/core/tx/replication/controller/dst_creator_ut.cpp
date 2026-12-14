@@ -773,12 +773,17 @@ Y_UNIT_TEST_SUITE(DstCreator) {
 
             runtime.WaitFor("column expression validation started", [&] { return !requests.empty(); });
             for (const auto minDelay : {TDuration::Seconds(10), TDuration::Seconds(10), TDuration::Seconds(20)}) {
-                const auto validator = requests.front()->Sender;
+                const auto creator = requests.front()->Sender;
+                const auto compiler = requests.front()->Recipient;
+                const auto cookie = requests.front()->Cookie;
                 requests.clear();
                 const auto start = runtime.GetCurrentTime();
-                runtime.Send(new IEventHandle(validator, env.GetSender(), new TEvents::TEvWakeup()));
+                auto response = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse>();
+                response->Record.SetStatus(Ydb::StatusIds::OVERLOADED);
+                runtime.Send(new IEventHandle(creator, compiler, response.Release(), 0, cookie));
                 runtime.WaitFor("column expression validation retried", [&] { return !requests.empty(); });
-                UNIT_ASSERT_UNEQUAL(requests.front()->Sender, validator);
+                UNIT_ASSERT_VALUES_EQUAL(requests.front()->Sender, creator);
+                UNIT_ASSERT_UNEQUAL(requests.front()->Cookie, cookie);
                 UNIT_ASSERT(runtime.GetCurrentTime() - start >= minDelay);
             }
             requests.Stop().Unblock();

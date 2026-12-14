@@ -570,16 +570,17 @@ class TestRescaling(StreamingTestBase):
 
         def read_output(reader, count: int, timeout: int):
             deadline = time.monotonic() + timeout
-            records = []
-            while len(records) < count and (remaining := deadline - time.monotonic()) > 0:
+            for _ in range(count):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
                 try:
                     message = reader.receive_message(timeout=remaining)
                 except TimeoutError:
                     break
                 reader.commit(message)
                 value = message.data.decode() if isinstance(message.data, bytes) else str(message.data)
-                records.append((value, message.partition_id, message.offset, message.producer_id, message.seqno))
-            return records
+                yield value, message.partition_id, message.offset, message.producer_id, message.seqno
 
         def end_offsets(topic: str) -> dict[int, int]:
             description = client.driver.topic_client.describe_topic(topic, include_stats=True)
@@ -602,7 +603,7 @@ class TestRescaling(StreamingTestBase):
             expected_total = batches_written * len(expected)
             output_ends = None
             with client.driver.topic_client.reader(self.output_topic, consumer=self.consumer_name) as reader:
-                records = read_output(reader, len(expected), plain_or_under_sanitizer(30, 300))
+                records = list(read_output(reader, len(expected), plain_or_under_sanitizer(30, 300)))
                 actual = Counter(record[0] for record in records)
                 if actual == expected_counts:
                     self.wait_completed_checkpoints(kikimr, query_name)
@@ -612,12 +613,12 @@ class TestRescaling(StreamingTestBase):
                         return
 
                 # Preserve the original mismatch even if missing values turn up later.
+                tail = []
                 try:
-                    tail = read_output(reader, len(expected), timeout=5)
+                    tail.extend(read_output(reader, len(expected), timeout=5))
                     tail_info = str(tail)
                 except Exception as error:
-                    tail = []
-                    tail_info = f"Read failed ({error})"
+                    tail_info = f"{tail}, read failed ({error})"
 
             missing = expected_counts - actual
             extra = actual - expected_counts

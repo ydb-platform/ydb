@@ -1,6 +1,7 @@
 import shlex
 import shutil
 import subprocess
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -942,7 +943,8 @@ def test_preparation_runs_concurrently_and_preserves_part_order(monkeypatch, hos
     monkeypatch.setattr(filler, '_download_resource', download)
     monkeypatch.setattr(filler, '_prepare_part', prepare)
     datasets = [Dataset('external_a1', 'first'), Dataset('external_a1', 'second')]
-    result = filler._prepare_inputs(datasets, {'external_a1': [{'id': part} for part in range(4)]}, 'test')
+    with ExitStack() as inputs:
+        result = filler._prepare_inputs(datasets, {'external_a1': [{'id': part} for part in range(4)]}, 'test', inputs)
     expected = [(part, hosts[part % len(hosts)], str(part)) for part in range(4)]
     assert result == {0: expected, 1: expected}
     assert sorted(downloads) == sorted((host, part) for part, host, _ in expected)
@@ -1083,7 +1085,14 @@ def test_download_worker_tmpfs(monkeypatch, size, free, ram, use_shm):
     monkeypatch.setattr(fill_tables, 'execute_command', execute)
     with TableFiller('ydb') as filler:
         monkeypatch.setattr(filler, '_cleanup', lambda host, path: removed.append(path))
-        target = filler._download_worker(worker, [{'size': size}, {'size': size}])
-        assert target.directory == (directory if use_shm else worker.directory)
-        assert filler._download_worker(worker, [{'size': 1, 'file_name': 'data.tar.gz'}]) == worker
-    assert removed == ([directory] if use_shm else [])
+        with ExitStack() as inputs:
+            target = filler._download_worker(worker, [{'size': size}, {'size': size}], inputs)
+            assert target.directory == (directory if use_shm else worker.directory)
+            assert filler._download_worker(worker, [{'size': 1, 'file_name': 'data.tar.gz'}], inputs) == worker
+            commands = []
+            monkeypatch.setattr(fill_tables, 'execute_command', lambda host, cmd, **kw: commands.append(cmd[2]))
+            filler._download_resource(target, 'run', {'id': 42})
+            assert (f'YA_CACHE_DIR={directory}/ya ' in commands[0]) == use_shm
+            assert ('YA_CACHE_DIR_TOOLS=' in commands[0]) == use_shm
+            assert not removed
+        assert removed == ([directory] if use_shm else [])

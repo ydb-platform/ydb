@@ -402,7 +402,7 @@ class TableFiller:
             raise ValueError(f'No table import data on {host} in {import_path}')
         return selected or available
 
-    def _download_worker(self, worker, parts):
+    def _download_worker(self, worker, parts, inputs):
         # Keep executables and credentials outside tmpfs (which may be mounted noexec).
         if not worker.remote or not parts:
             return worker
@@ -430,7 +430,7 @@ class TableFiller:
             return worker
         if not re.fullmatch(r'/dev/shm/ydb-fill-tables\.[A-Za-z0-9]{8}', directory):
             raise RuntimeError(f'Unexpected tmpfs directory on {worker.host}: {directory!r}')
-        self._stack.callback(self._cleanup_worker, worker.host, directory, worker.directory)
+        inputs.callback(self._cleanup_worker, worker.host, directory, worker.directory)
         LOGGER.info('Using %s on %s for %d bytes of input', directory, worker.host, required)
         return replace(worker, directory=directory)
 
@@ -449,6 +449,13 @@ class TableFiller:
                 data_path += f'/{name or resource_id}'
         mkdir = shlex.join(['mkdir', '-p', str(PurePosixPath(data_path).parent)])
         download = shlex.join(['ya', 'download', *options, '--output', data_path, f'sbr:{resource_id}'])
+        if worker.remote and worker.directory.startswith('/dev/shm/'):
+            # ya stages downloads under YA_CACHE_DIR/tmp before moving them to --output.
+            # Keep its executable tools on the original filesystem (tmpfs may be noexec).
+            download = (
+                'env YA_CACHE_DIR_TOOLS="${YA_CACHE_DIR_TOOLS:-${YA_CACHE_DIR:-$HOME/.ya}/tools}" '
+                f'YA_CACHE_DIR={shlex.quote(worker.directory)}/ya {download}'
+            )
         execute_command(host, ['sh', '-c', f'{mkdir} && exec {download}'], timeout=7200)
         return data_path
 
@@ -685,11 +692,11 @@ class TableFiller:
             if not isinstance(value, str) or not re.fullmatch(r'[0-9]+', value) or not 0 < int(value) <= IMPORT_TUNING_OPTIONS[option]:
                 raise ValueError(f'{option} for {location} must be a positive integer: {value!r}')
 
-    def _prepare_inputs(self, datasets, resources, run_id):
+    def _prepare_inputs(self, datasets, resources, run_id, inputs):
         download_workers = [
             self._download_worker(worker, [
                 part for group in resources.values() for part in group[i::len(self.workers)]
-            ])
+            ], inputs)
             for i, worker in enumerate(self.workers)
         ] if resources else []
         with ThreadPoolExecutor() as executor:
@@ -747,8 +754,8 @@ class TableFiller:
         # A new namespace also allows successive fills using the same deployed CLI.
         run_id = uuid4().hex
         # Validate every replacement before any dataset can be cleared.
-        prepared = self._prepare_inputs(datasets, resources, run_id)
-        with ThreadPoolExecutor(max_workers=len(datasets)) as executor:
+        with ExitStack() as inputs, ThreadPoolExecutor(max_workers=len(datasets)) as executor:
+            prepared = self._prepare_inputs(datasets, resources, run_id, inputs)
             imported_tables = {index: set().union(*(part[2] for part in parts)) for index, parts in prepared.items()}
             for index, available in imported_tables.items():
                 dataset = datasets[index]
@@ -766,6 +773,7 @@ class TableFiller:
                 jobs.append(executor.submit(self._fill, dataset, f'{run_id}-{index}', dataset_resources, **options))
             for job in jobs:
                 job.result()
+            inputs.close()
             if compaction_timeout:
                 jobs = []
                 for index, dataset in enumerate(datasets):

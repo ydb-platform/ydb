@@ -1189,8 +1189,15 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         const TPathId destination(1, 2);
         TTopicMirrorSettings mirror;
         mirror.Config->SetConsumer("mirror");
-        const auto alterer = runtime.Register(CreateDstTopicAlterer(parent, destination.OwnerId,
-            1, 1, destination, TReplication::EState::Ready, std::move(mirror), false, {}, 4));
+        const auto alterer = runtime.Register(CreateDstTopicAlterer({
+            .Parent = parent,
+            .SchemeShardId = destination.OwnerId,
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .DstPathId = destination,
+            .DesiredState = TReplication::EState::Ready,
+            .PartitionCount = 4,
+        }, std::move(mirror)));
         runtime.EnableScheduleForActor(alterer);
 
         ui64 txId = 100;

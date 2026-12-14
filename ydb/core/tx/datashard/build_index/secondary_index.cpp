@@ -536,8 +536,7 @@ class TBuildColumnsScan final: public TBuildScanUpload<NKikimrServices::TActivit
         }
 
         // Replication needs the row IDs assigned by the backfill.
-        return tableInfo.GetSchemaChangesCdcStreams().empty()
-            && !AppData()->FeatureFlags.GetEnableChangeFeedDrivenIndexBuilds();
+        return tableInfo.GetSchemaChangesCdcStreams().empty();
     }
 
 public:

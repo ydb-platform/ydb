@@ -8457,6 +8457,34 @@ Y_UNIT_TEST_SUITE(Cdc) {
         UNIT_ASSERT_VALUES_EQUAL(table["indexes"].GetMap().size(), 0);
     }
 
+    Y_UNIT_TEST(RowIdBackfillSkipsOrdinaryChangefeed) {
+        TPortManager ports;
+        NKikimrConfig::TFeatureFlags flags;
+        flags.SetEnableChangeFeedDrivenIndexBuilds(true);
+        flags.SetEnableCompactFulltextIndex(true);
+        flags.SetEnableFulltextIndexRowId(true);
+        TServer::TPtr server = new TServer(TServerSettings(ports.GetPort(), {}, DefaultPQConfig())
+            .SetUseRealThreads(false).SetDomainName("Root").SetFeatureFlags(flags));
+        auto& runtime = *server->GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+        InitRoot(server, edge);
+        CreateShardedTable(server, edge, "/Root", "Table", SimpleTable().Columns({
+            {"key", "Utf8", true, true},
+            {"value", "Utf8", false, false},
+        }));
+        ExecSQL(server, edge, "UPSERT INTO `/Root/Table` (key, value) VALUES ('doc'u, 'cats'u);");
+        WaitTxNotification(server, edge, AsyncAlterAddStream(server, "/Root", "Table",
+            Updates(NKikimrSchemeOp::ECdcStreamFormatJson)));
+
+        ExecSQL(server, edge,
+            "ALTER TABLE `/Root/Table` ADD INDEX by_value GLOBAL USING fulltext_plain ON (value) WITH (tokenizer=standard);",
+            false);
+        ExecSQL(server, edge, "DELETE FROM `/Root/Table` WHERE key = 'doc'u;");
+        WaitForContent(server, edge, "/Root/Table/Stream", {
+            R"({"erase":{},"key":["doc"]})",
+        });
+    }
+
     Y_UNIT_TEST_TWIN(SourceFulltextSchemaFinalization, Compact) {
         for (const TString kind : {"plain", "relevance", "json"}) {
             for (ui32 outcome = 0; outcome != 3; ++outcome) {

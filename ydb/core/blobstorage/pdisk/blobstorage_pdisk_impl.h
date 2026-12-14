@@ -515,16 +515,16 @@ public:
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     // Metadata processing
     void InitFormattedMetadata();
+    void RescanFormattedMetadata();
     void ReadFormattedMetadataIfNeeded();
     void ProcessInitialReadMetadataResult(TInitialReadMetadataResult& request);
     void FinishReadingFormattedMetadata();
 
     void ProcessPushUnformattedMetadataSector(TPushUnformattedMetadataSector& request);
 
-    void ProcessMetadataRequestQueue();
-    void ProcessReadMetadata(std::unique_ptr<TRequestBase> req);
+    void ProcessMetadataRequestQueue(bool justScanned = false);
+    void EnqueueMetadataRequest(std::unique_ptr<TRequestBase> req);
     void HandleNextReadMetadata();
-    void ProcessWriteMetadata(std::unique_ptr<TRequestBase> req);
     void HandleNextWriteMetadata();
     void ProcessWriteMetadataResult(TWriteMetadataResult& request);
 

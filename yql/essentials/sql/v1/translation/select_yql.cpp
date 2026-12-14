@@ -1232,6 +1232,7 @@ public:
 
     struct TIn {
         TNodePtr Expression;
+        bool Compact = false;
     };
 
     using TVariant = std::variant<
@@ -1311,10 +1312,17 @@ private:
     TNodePtr ToSubLink(TNodePtr lambda, const TIn& in, const TContext& ctx) {
         TNodePtr compare = Y("lambda", Q(Y("value")), Y("==", in.Expression, "value"));
         TNodePtr link = Y("YqlSubLink", Q("any"), Y("Void"), Y("Void"), std::move(compare), std::move(lambda));
+        auto settings = Y();
         if (!ctx.AnsiInForEmptyOrNullableItemsCollections.Defined()) {
-            link = L(std::move(link), Q(Y(Q(Y(Q("warnNoAnsiIn"))))));
+            settings->Add(Q(Y(Q("warnNoAnsiIn"))));
         } else if (*ctx.AnsiInForEmptyOrNullableItemsCollections) {
-            link = L(std::move(link), Q(Y(Q(Y(Q("ansiIn"))))));
+            settings->Add(Q(Y(Q("ansiIn"))));
+        }
+        if (in.Compact) {
+            settings->Add(Q(Y(Q("isCompact"))));
+        }
+        if (!ctx.AnsiInForEmptyOrNullableItemsCollections.Defined() || *ctx.AnsiInForEmptyOrNullableItemsCollections || in.Compact) {
+            link = L(std::move(link), Q(std::move(settings)));
         }
         return link;
     }
@@ -1481,9 +1489,10 @@ TNodePtr BuildYqlExistsSubquery(TNodePtr node) {
     return new TYqlSubLinkNode(std::move(node), variant);
 }
 
-TNodePtr BuildYqlInSubquery(TNodePtr node, TNodePtr expression) {
+TNodePtr BuildYqlInSubquery(TNodePtr node, TNodePtr expression, bool compact) {
     TYqlSubLinkNode::TIn variant = {
         .Expression = std::move(expression),
+        .Compact = compact,
     };
     return new TYqlSubLinkNode(std::move(node), std::move(variant));
 }

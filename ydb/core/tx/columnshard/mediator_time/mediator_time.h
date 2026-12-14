@@ -12,7 +12,15 @@
 
 namespace NKikimr::NColumnShard {
 
-class TMediatorTime {
+class IMediatorTime {
+public:
+    virtual ~IMediatorTime() = default;
+
+    virtual bool Ready() const = 0;
+    virtual ui64 GetStepVerified() const = 0;
+};
+
+class TMediatorTime: public IMediatorTime {
 private:
     enum class EState {
         Unregistered,
@@ -38,11 +46,11 @@ public:
     void RegisterAndStartCatchUp(const NKikimrSubDomains::TProcessingParams& processingParams, const NActors::TActorContext& ctx);
     void Unregister(const NActors::TActorContext& ctx);
 
-    bool Ready() const {
+    bool Ready() const override {
         return State == EState::Ready;
     }
 
-    ui64 GetStepVerified() const;
+    ui64 GetStepVerified() const override;
     void WaitStep(const ui64 step, const NActors::TActorContext& ctx);
 
     void OnRegistered(const TMediatorTimecastEntry::TCPtr& entry);

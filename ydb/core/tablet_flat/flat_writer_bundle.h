@@ -50,21 +50,18 @@ namespace NWriter {
             const auto none = NTable::NPage::ECache::None;
             const auto regular = NTable::NPage::ECacheMode::Regular;
 
-            using EPageAddressing = NPageCollection::EPageAddressing;
-            const auto addressing =
-                conf.WriteBTreeIndexV2 ? EPageAddressing::ByteOffset : EPageAddressing::PageIndex;
             const bool v2Only = conf.WriteBTreeIndexV2 && !conf.WriteBTreeIndexV1;
             Blocks.resize(Groups.size() + 1);
             for (size_t group : xrange(Groups.size())) {
                 const auto channel = Groups[group].Channel;
                 Blocks[group].Reset(new TBlocks(
                     this, channel, conf.PageTableChannel.value_or(channel), Groups[group].Cache, Groups[group].CacheMode,
-                    Groups[group].MaxBlobSize, conf.StickyFlatIndex, addressing, v2Only));
+                    Groups[group].MaxBlobSize, conf.StickyFlatIndex, /* isOuter */ false, v2Only));
             }
             // Outer Blob Collection is still page-index addressing in V2
             Blocks[Groups.size()].Reset(new TBlocks(
                 this, conf.OuterChannel, conf.PageTableChannel.value_or(conf.OuterChannel), none, regular,
-                Groups[0].MaxBlobSize, conf.StickyFlatIndex, EPageAddressing::PageIndex));
+                Groups[0].MaxBlobSize, conf.StickyFlatIndex, /* isOuter */ true, v2Only));
 
             Growth = new NTable::TScreen::TCook;
         }

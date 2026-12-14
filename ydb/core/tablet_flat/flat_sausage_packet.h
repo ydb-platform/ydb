@@ -15,19 +15,14 @@ namespace NPageCollection {
         TPageCollection() = delete;
 
         TPageCollection(const TPageCollectionId& id, TSharedData raw)
-            : TPageCollection(id, TMeta(std::move(raw), id.DataGroup))
-        {}
-
-        TPageCollection(const TPageCollectionId& id, TMeta&& meta)
             : LargeGlobId(id.LargeGlobId)
-            , Meta(std::move(meta))
+            , Meta(std::move(raw), id.DataGroup)
             , SkippedInMeta(Meta.SkippedPages())
         {
             if (!Meta.Raw
                 || LargeGlobId.Bytes != Meta.Raw.size()
                 || LargeGlobId.Group == TLargeGlobId::InvalidGroup
-                || id.DataGroup == TLargeGlobId::InvalidGroup
-                || Meta.Group != id.DataGroup)
+                || id.DataGroup == TLargeGlobId::InvalidGroup)
             {
                 Y_TABLET_ERROR("Invalid page collection id");
             }
@@ -93,6 +88,20 @@ namespace NPageCollection {
             return Meta.GetLocation(pageId);
         }
 
+        std::pair<NTable::NPage::TPageOffset, NTable::NPage::EPage> GetPageOffsetAndType(
+            ui32 pageId) const override
+        {
+            return Meta.GetPageOffsetAndType(pageId);
+        }
+
+        TPageLocation CompleteLocation(
+            ui32 pageId,
+            NTable::NPage::TPageOffset offset,
+            NTable::NPage::EPage type) const override
+        {
+            return Meta.CompleteLocation(pageId, offset, type);
+        }
+
         size_t BackingSize() const noexcept override
         {
             return Meta.BackingSize();
@@ -134,17 +143,30 @@ namespace NPageCollection {
         mutable std::atomic<bool> SkipBTreeIndexV1Shadow_ = false;
     };
 
-    class TPageIndexCollection : public TPageCollection {
+    /// Page-index TPageOffset to satisfy forward cache
+    class TOuterPageCollection : public TPageCollection {
     public:
         using TPageCollection::TPageCollection;
 
-        EPageAddressing GetPageAddressing() const noexcept override {
-            return EPageAddressing::PageIndex;
-        }
-
         NTable::NPage::TPageLocation GetLocation(ui32 pageId) const override
         {
-            return Meta.GetPageIndexLocation(pageId);
+            auto info = Meta.Page(pageId);
+            return NTable::NPage::TPageLocation::FromPageIndex(
+                pageId, info.Size,
+                static_cast<NTable::NPage::EPage>(info.Type),
+                Meta.GetPageChecksum(pageId));
+        }
+
+        std::pair<NTable::NPage::TPageOffset, NTable::NPage::EPage> GetPageOffsetAndType(
+            ui32 pageId) const override
+        {
+            Y_ENSURE(
+                pageId < Meta.TotalPages(),
+                "Requested page " << pageId << " out of " << Meta.TotalPages() << " total pages");
+            return {
+                NTable::NPage::TPageOffset::FromPageIndex(pageId),
+                static_cast<NTable::NPage::EPage>(Meta.GetPageType(pageId)),
+            };
         }
     };
 }

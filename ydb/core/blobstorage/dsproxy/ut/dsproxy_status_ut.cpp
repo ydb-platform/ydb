@@ -6,7 +6,7 @@
 namespace NKikimr {
 
 Y_UNIT_TEST_SUITE(TDSProxyStatus) {
-    Y_UNIT_TEST(SpaceForNewWritesAndStartupQuorum) {
+    Y_UNIT_TEST(SpaceForNewWritesUsesCurrentRealmRoles) {
         using G = NKikimrBlobStorage::TGroupState;
         using DC = NKikimrBlobStorage::TDataCenterState;
         auto check = [](const TMirror3dcGroupState& config, unsigned healthyIncludedDisksPerRealm,

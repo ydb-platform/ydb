@@ -5668,7 +5668,7 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
                 // clang-format on
             }
             // Inlining the handler also invokes it on empty input.
-            if (!optCtx.Types->FixedPartitionsByKeysBehavior && singleGroup) {
+            if (!optCtx.Types->FixedPartitionsByKeysAndLMapBehavior && singleGroup) {
                 YQL_CLOG(DEBUG, Core) << "Drop " << node->Content() << " by constant key.";
                 // clang-format off
                 return ctx.Builder(node->Pos())
@@ -5682,7 +5682,7 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
 
         // The handler does not use its group stream argument, so only the key of each group is needed.
         if (!IsDepended(node->Tail().Tail(), node->Tail().Head().Tail())) {
-            if (optCtx.Types->FixedPartitionsByKeysBehavior && singleGroup) {
+            if (optCtx.Types->FixedPartitionsByKeysAndLMapBehavior && singleGroup) {
                 if (IsDepended(node->Tail().Tail(), node->Tail().Head().Head()) || !IsStrict(node->Child(1)->TailPtr())) {
                     return node;
                 }
@@ -5702,17 +5702,7 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
                         .Seal()
                     .Seal().Build();
                 // clang-format on
-                if (node->GetConstraintSet()) {
-                    // Take(1) invokes the independent handler at most once, preserving its constraints too.
-                    // clang-format off
-                    result = ctx.Builder(node->Pos())
-                        .Callable("AssumeConstraints")
-                            .Add(0, std::move(result))
-                            .Atom(1, NYT::NodeToYsonString(node->GetConstraintSet().ToYson(), NYson::EYsonFormat::Text), TNodeFlags::MultilineContent)
-                        .Seal().Build();
-                    // clang-format on
-                }
-                return result;
+                return PreserveConstraints(std::move(result), *node, ctx);
             }
             YQL_CLOG(DEBUG, Core) << node->Content() << " where handler isn't depended on group stream";
             // clang-format off
@@ -7950,7 +7940,7 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
     };
 
     map["PartitionsByKeys"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext& optCtx) {
-        if (!optCtx.Types->FixedPartitionsByKeysBehavior) {
+        if (!optCtx.Types->FixedPartitionsByKeysAndLMapBehavior) {
             if (IsEmpty(node->Head(), *optCtx.Types)) {
                 if (FindNode(&node->Tail(), [](const TExprNode::TPtr& child) {
                         return child->IsCallable({"EmptyIterator", "ToFlow"}) && child->ChildrenSize() > 1;

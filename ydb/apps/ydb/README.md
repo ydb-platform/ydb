@@ -17,7 +17,7 @@ You can use --help option on root or any subcommand for more info.
 
 - App entrypoint: `ydb/apps/ydb/`; main library: `ydb/public/lib/ydb_cli/`.
 - Build (release): `./ya make -r ydb/apps/ydb`.
-- User-visible changes must be recorded in [CHANGELOG.md](CHANGELOG.md).
+- For each user-visible change, add a [changelog fragment](changelog.d/README.md). The release workflow updates [CHANGELOG.md](CHANGELOG.md).
 
 ### Tests
 

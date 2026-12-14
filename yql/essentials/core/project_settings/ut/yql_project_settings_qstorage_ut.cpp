@@ -40,8 +40,12 @@ TProjectSettings CreateProgramSettings(const TProjectSettings& settings, const T
 
 void AssertProjectPragmasEqual(const TProjectSettings& actual, const TProjectSettings& expected) {
     UNIT_ASSERT_VALUES_EQUAL(actual.DefaultCluster, expected.DefaultCluster);
-    UNIT_ASSERT_VALUES_EQUAL(actual.LangVer, expected.LangVer);
     UNIT_ASSERT(actual.Attributes == expected.Attributes);
+    UNIT_ASSERT_VALUES_EQUAL(actual.Files.size(), expected.Files.size());
+    for (size_t index = 0; index < expected.Files.size(); ++index) {
+        UNIT_ASSERT_VALUES_EQUAL(actual.Files[index].Name, expected.Files[index].Name);
+        UNIT_ASSERT_VALUES_EQUAL(actual.Files[index].Content, expected.Files[index].Content);
+    }
     UNIT_ASSERT_VALUES_EQUAL(actual.Pragmas.size(), expected.Pragmas.size());
     for (size_t index = 0; index < expected.Pragmas.size(); ++index) {
         UNIT_ASSERT_VALUES_EQUAL(actual.Pragmas[index].Name, expected.Pragmas[index].Name);
@@ -78,12 +82,47 @@ Y_UNIT_TEST(RestoreSettingsBeforeCompilingLibraries) {
     UNIT_ASSERT_VALUES_EQUAL(CompileProjectLibrary(restored), expected);
 }
 
+Y_UNIT_TEST(ProjectLibrariesCompileAtStartup) {
+    NSQLTranslationV1::TLexers lexers;
+    lexers.Antlr4 = NSQLTranslationV1::MakeAntlr4LexerFactory();
+    NSQLTranslationV1::TParsers parsers;
+    parsers.Antlr4 = NSQLTranslationV1::MakeAntlr4ParserFactory(/*isAmbiguityError=*/true, /*isAmbiguityDebugging=*/false);
+    auto translator = NSQLTranslationV1::MakeTranslator(lexers, parsers);
+    auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
+    TProgramFactory factory(/*useRepeatableRandomAndTimeProviders=*/true, registry.Get(), 0, {}, "test");
+    factory.SetLanguageVersion(GetMaxLangVersion());
+    factory.EnableAutoUseYqlLibs();
+    factory.SetModules(std::make_shared<TModuleResolver>(
+        NSQLTranslation::TTranslators(nullptr, translator, nullptr), TModulesTable{}, 0,
+        THashMap<TString, TString>{}, NSQLTranslation::TExtendedSqlFlags{}));
+    TProjectSettings settings;
+    settings.Files = {{.Name = "yql_libs/base.sql", .Content = "$value = 42; EXPORT $value;"}};
+    factory.SetProjectSettings(settings);
+
+    const auto compile = [&](const TString& query, const TQContext& qContext) {
+        auto program = factory.Create("test", query, "project-libraries", EHiddenMode::Disable, qContext);
+        UNIT_ASSERT_C(program->ParseSql(), program->Issues().ToString());
+        UNIT_ASSERT_C(program->Compile("test"), program->Issues().ToString());
+    };
+    auto storage = MakeMemoryQStorage();
+    auto writer = storage->MakeWriter("query", {});
+    compile("SELECT 1", TQContext(writer));
+    writer->Commit().GetValueSync();
+
+    auto reader = storage->MakeReader("query", {});
+    UNIT_ASSERT(reader->Get({.Component = "ModuleResolver", .Label = "/home/yql_libs/base.sql"}).GetValueSync());
+    factory.SetProjectSettings({});
+    compile("SELECT 1", TQContext(reader));
+    factory.SetProjectSettings(settings);
+    compile("IMPORT yql_libs.base SYMBOLS $value; SELECT $value;", {});
+}
+
 Y_UNIT_TEST(CaptureAndReplay) {
     for (const auto mode : {EQPlayerCaptureMode::MetaOnly, EQPlayerCaptureMode::Full}) {
         TProjectSettings settings;
         settings.DefaultCluster = "project_cluster";
-        settings.LangVer = MinLangVersion;
         settings.Attributes = NYT::TNode()("project_attr", "value");
+        settings.Files.push_back({.Name = "attachment", .Content = TString("binary\0data", 11)});
         settings.AddPragma("config.flags", TVector<TString>{"NodesAllocationLimit", "0"});
         settings.AddPragma("config.flags", TVector<TString>{"DisableStrictTableProps"});
         settings.AddPragma("Empty", TVector<TString>{});

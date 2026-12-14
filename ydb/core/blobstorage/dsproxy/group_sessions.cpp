@@ -1,5 +1,4 @@
 #include "group_sessions.h"
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
 #include <ydb/core/blobstorage/backpressure/queue_backpressure_client.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_PROXY
@@ -114,13 +113,9 @@ bool TGroupSessions::GoodToGo(const TBlobStorageGroupInfo& info, bool waitForAll
     }
 
     // check if we have quorum; in force mode we wait for all disks
-    if (waitForAllVDisks) {
-        return connected.GetNumSetItems() == topology.GetTotalVDisksNum();
-    }
-    if (info.Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
-        return TMirror3dcWriteQuorumChecker::CheckQuorumForFullSync(info, connected);
-    }
-    return topology.GetQuorumChecker().CheckQuorumForGroup(connected);
+    return waitForAllVDisks
+        ? connected.GetNumSetItems() == topology.GetTotalVDisksNum()
+        : info.CheckQuorumForConfiguredGroup(connected);
 }
 
 void TGroupSessions::EnablePerPoolHugeBlobSize() {

@@ -17,6 +17,10 @@ namespace NKikimr::NDDisk {
         ui64 HasSignatureCorrection : 1;
         ui64 Reserved : 15;
         ui64 Checksum : 64;
+
+        bool MatchesPayload(ui64 checksum, bool hasSignatureCorrection) const {
+            return Checksum == checksum && HasSignatureCorrection == hasSignatureCorrection;
+        }
     };
 
     // DirectBlockGroupIndex extends the persistent buffer key from plain TabletId to

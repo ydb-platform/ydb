@@ -299,7 +299,7 @@ namespace NKikimr {
                         NKikimrBlobStorage::TAllocateVirtualGroup cmd;
                         cmd.SetHiveId(AppData()->DomainsInfo->GetHive());
                         cmd.MutableChannelProfiles()->CopyFrom(pile->Backup.GetChannelProfiles());
-                        cmd.MutableS3BackendSettings()->CopyFrom(pile->Backup.GetS3());
+                        *cmd.MutableS3BackendSettings() = State.GetBackupPileS3Backend(*pile);
                         return State.CreateVirtualGroup(cmd, StoragePoolId, bridgePileId, bridgeProxyGroupId,
                             groupSizeInUnitsOverride.value_or(StoragePool.DefaultGroupSizeInUnits));
                     }
@@ -400,17 +400,18 @@ namespace NKikimr {
                     return;
                 }
 
+                const bool layoutRepairRequested = State.SanitizingRequests.contains(groupId);
+                if (layoutRepairRequested && groupInfo->VDisksInGroup.empty()) {
+                    throw TExFitGroupError() << "Group has no VDisks to sanitize";
+                }
+
                 auto reassignment = PrepareGroupReassignment(*groupInfo);
                 if (!reassignment.ReplacedSlots.empty()) {
                     CheckBridgedPartReassignment(*groupInfo, reassignment); // before looking for the place for it
                 }
-                const bool layoutRepairRequested = State.SanitizingRequests.contains(groupId);
                 if (layoutRepairRequested) {
-                    if (groupInfo->Topology->QuorumChecker->OneStepFromDegradedOrWorse(reassignment.NonOperationalVDisks)) {
+                    if (TBlobStorageGroupInfo::OneStepFromDegradedOrWorse(reassignment.NonOperationalVDisks)) {
                         throw TExFitGroupError() << "Sanitizing requst was blocked, group is one step from DEGRADED or worse";
-                    }
-                    if (groupInfo->VDisksInGroup.empty()) {
-                        throw TExFitGroupError() << "Group has been decommitted and cannot be sanitized";
                     }
                 }
 
@@ -691,10 +692,9 @@ namespace NKikimr {
                     throw TExGroupLayoutIncorrect(groupInfo.ID.GetRawId());
                 }
                 if (!IgnoreGroupFailModelChecks) {
-                    const auto& checker = *groupInfo.Topology->QuorumChecker;
-                    if (!checker.CheckFailModelForGroup(nonOperationalVDisks)) {
+                    if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(nonOperationalVDisks)) {
                         throw TExMayLoseData(groupInfo.ID.GetRawId());
-                    } else if (!IgnoreDegradedGroupsChecks && checker.IsDegraded(nonOperationalVDisks)) {
+                    } else if (!IgnoreDegradedGroupsChecks && TBlobStorageGroupInfo::IsDegraded(nonOperationalVDisks)) {
                         throw TExMayGetDegraded(groupInfo.ID.GetRawId());
                     }
                 }

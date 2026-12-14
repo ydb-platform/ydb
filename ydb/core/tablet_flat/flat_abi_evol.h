@@ -25,7 +25,7 @@ namespace NTable {
 
         Tail = 1,
         Head = 17,
-        Edge = 33,
+        Edge = 34,
     };
 
     /* The least evolution required to read redo log events with savepoint
@@ -36,6 +36,9 @@ namespace NTable {
 
     // Secondary-group indexes outside a separate descriptor share the leading group's collection.
     constexpr ui32 SharedGroupIndexCollectionEvolution = 33;
+
+    // Data page v2 stores savepoint seq nums on uncommitted deltas.
+    constexpr ui32 SavepointSeqNumPartEvolution = 34;
 
     /* Ev | Desc                                                   | Gone
      ---------------------------------------------------------------------
@@ -115,6 +118,9 @@ namespace NTable {
      ---------------------------------------------------------------------
        33   Parts with a separate descriptor page collection and indexes
             of secondary groups sharing the leading group's data collection
+     ---------------------------------------------------------------------
+       34   Parts with savepoint seq nums on uncommitted deltas
+            (EPage::DataPage version 2)
      */
 
 }

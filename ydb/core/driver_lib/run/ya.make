@@ -20,7 +20,6 @@ SRCS(
     main.h
     run.cpp
     run.h
-    service_initializer.cpp
     service_initializer.h
 )
 
@@ -59,9 +58,14 @@ PEERDIR(
     ydb/core/counters_info
     ydb/core/driver_lib/cli_config_base
     ydb/core/driver_lib/cli_utils
+    ydb/core/driver_lib/federated_query
+    ydb/core/driver_lib/federated_query/grpc
+    ydb/core/driver_lib/federated_query/init
+    ydb/core/driver_lib/service_initializer
     ydb/core/driver_lib/version
+    ydb/core/driver_lib/workload_manager/init
     ydb/core/formats
-    ydb/core/fq/libs/init
+    ydb/core/fq/libs/config/protos
     ydb/core/fq/libs/logs
     ydb/core/graph/service
     ydb/core/graph/shard
@@ -100,7 +104,6 @@ PEERDIR(
     ydb/core/persqueue/deferred_publish
     ydb/core/persqueue/public/write_sessions_quoter
     ydb/core/protos
-    ydb/core/public_http
     ydb/core/quoter
     ydb/core/retro_tracing_impl/distributed_collector
     ydb/core/retro_tracing_impl/spans
@@ -121,10 +124,7 @@ PEERDIR(
     ydb/core/tablet_flat
     ydb/core/test_tablet
     ydb/core/tracing
-    ydb/core/transfer
     ydb/core/tx
-    ydb/core/tx/cdc_aggregator/service
-    ydb/core/tx/cdc_aggregator/tablet
     ydb/core/tx/columnshard
     ydb/core/tx/columnshard/column_fetching
     ydb/core/tx/columnshard/data_accessor/cache_policy
@@ -188,7 +188,6 @@ PEERDIR(
     ydb/services/discovery
     ydb/services/distributed_storage
     ydb/services/dynamic_config
-    ydb/services/fq
     ydb/services/kesus
     ydb/services/keyvalue
     ydb/services/local_discovery
@@ -206,7 +205,6 @@ PEERDIR(
     ydb/services/udf_store
     ydb/services/udf_store/compile_controller
     ydb/services/view
-    ydb/services/workload_manager/service
     ydb/services/ydb
     yql/essentials/minikql/comp_nodes/llvm16
     yql/essentials/public/udf/service/exception_policy

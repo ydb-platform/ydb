@@ -590,7 +590,10 @@ std::vector<std::unique_ptr<IParser>> CreateParsersForFormat(
         }
         case EFormatType::Skiff: {
             auto config = ConvertTo<TSkiffFormatConfigPtr>(&format.Attributes());
-            auto skiffSchemas = ParseSkiffSchemas(config->SkiffSchemaRegistry, config->TableSkiffSchemas);
+            auto skiffSchemas = ParseSkiffSchemas(
+                config->SkiffSchemaRegistry,
+                config->AvroSchemaRegistry,
+                config->TableSkiffSchemas);
             for (int tableIndex = 0; tableIndex < parserCount; ++tableIndex) {
                 parsers.emplace_back(CreateParserForSkiff(valueConsumers[tableIndex], skiffSchemas, config, tableIndex));
             }

@@ -487,6 +487,7 @@ message TKqpFullTextSource {
                 ENDS_WITH = 3;
                 CONTAINS = 4;
                 ILIKE = 5;
+                REGEX = 6;
             }
             optional TKqpPhyValue Pattern = 1;
             optional bytes Escape = 2;
@@ -700,6 +701,12 @@ message TKqpKillSession {
     }
 }
 
+message TKqpChecksumPublication {
+    string Table = 1;
+    repeated string Changefeeds = 2;
+    string Algorithm = 3;
+}
+
 message TKqpSchemeOperation {
     enum EFlags {
         FLAG_UNSPECIFIED = 0;
@@ -778,6 +785,7 @@ message TKqpSchemeOperation {
         NKikimrSchemeOp.TModifyScheme TruncateTable = 62;
         NKikimrForcedCompaction.TForcedCompactionSettings CompactTable = 63;
         TKqpKillSession KillSession = 64;
+        TKqpChecksumPublication PublishChecksum = 65;
     }
 }
 

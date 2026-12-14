@@ -8,27 +8,11 @@ namespace NKikimr {
 namespace NTable {
 
     struct TPageCollectionComponents {
-        NPageCollection::TMeta OpenMeta() const {
-            Y_ENSURE(RawMeta, "Page collection " << Id.Label() << " has no raw metadata");
-            return NPageCollection::TMeta(RawMeta, Id.DataGroup);
-        }
-
-        TIntrusiveConstPtr<NPageCollection::IPageCollection> MakePageCollection(
-            NPageCollection::EPageAddressing addressing) const
-        {
-            return MakePageCollection(OpenMeta(), addressing);
-        }
-
-        TIntrusiveConstPtr<NPageCollection::IPageCollection> MakePageCollection(
-            NPageCollection::TMeta&& meta,
-            NPageCollection::EPageAddressing addressing) const
-        {
-            if (addressing == NPageCollection::EPageAddressing::PageIndex) {
-                return MakeIntrusiveConst<NPageCollection::TPageIndexCollection>(
-                    Id, std::move(meta));
+        TIntrusiveConstPtr<NPageCollection::IPageCollection> MakePageCollection(bool outer) const {
+            if (outer) {
+                return MakeIntrusiveConst<NPageCollection::TOuterPageCollection>(Id, TSharedData(RawMeta));
             }
-            return MakeIntrusiveConst<NPageCollection::TPageCollection>(
-                Id, std::move(meta));
+            return MakeIntrusiveConst<NPageCollection::TPageCollection>(Id, TSharedData(RawMeta));
         }
 
         NPageCollection::TPageCollectionId Id;

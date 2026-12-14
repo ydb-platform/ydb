@@ -15,6 +15,7 @@ RECURSE_FOR_TESTS(
     join
     knn
     olap
+    new_parser
     opt
     perf
     rbo

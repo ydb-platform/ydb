@@ -1,0 +1,1 @@
+SELECT k, v FROM A; SELECT k, v FROM B;

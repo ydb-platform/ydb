@@ -144,9 +144,10 @@ public:
             Y_ENSURE(std::isfinite(elasticPercent) && elasticPercent >= 0 && elasticPercent <= 100,
                 "Elastic percent must be between 0 and 100");
             const ui64 initialDemand = args.size() > 4 ? nonNegative(4, "InitialDemand") : 0;
-            auto query = Scheduler.AddOrUpdateQuery(kDatabaseId, arg(2), qid, initialDemand);
+            auto [query, initialMemory] = Scheduler.AddOrUpdateQuery(kDatabaseId, arg(2), qid, initialDemand);
             Memories[qid] = TMemoryEntry{
                 .Memory = std::make_shared<TSchedulableMemory>(query, elasticPercent),
+                .InitialMemory = std::move(initialMemory),
                 .Pool = query->GetParent(),
             };
             Queries[qid] = query;
@@ -251,6 +252,7 @@ public:
             } else {
                 entry.Memory->DecreaseDemand(entry.Demand - bytes);
             }
+            entry.InitialMemory.reset();
             entry.Demand = bytes;
             reply << "ok";
         } else if (cmd == "free") {
@@ -316,7 +318,7 @@ public:
                 const ui64 parentShare = entry.Pool->MemoryFairShare;
                 const ui64 queryShare = queryIt != Queries.end() ? ui64(queryIt->second->MemoryFairShare) : parentShare;
                 const ui64 liveDemand = queryIt != Queries.end()
-                    ? Max<ui64>(queryIt->second->MemoryDemand, queryIt->second->InitialMemoryDemand)
+                    ? ui64(queryIt->second->MemoryDemand)
                     : entry.Demand;
                 reply << " " << qid
                       << ":" << poolId
@@ -388,6 +390,7 @@ private:
 
     struct TMemoryEntry {
         TSchedulableMemoryPtr Memory;
+        TSchedulableMemoryPtr InitialMemory;
         NHdrf::NDynamic::TPool* Pool = nullptr;
         ui64 Usage = 0;
         ui64 Demand = 0;

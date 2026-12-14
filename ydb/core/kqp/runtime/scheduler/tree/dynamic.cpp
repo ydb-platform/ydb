@@ -74,7 +74,7 @@ NSnapshot::TQuery* TQuery::TakeSnapshot() {
     newQuery->CpuThrottle = CpuThrottle;
 
     newQuery->MemoryUsage = MemoryUsage;
-    newQuery->MemoryDemand = Max<ui64>(MemoryDemand, InitialMemoryDemand);
+    newQuery->MemoryDemand = MemoryDemand;
     if (ReadOnly) {
         newQuery->MemoryLimit = 0;
     }

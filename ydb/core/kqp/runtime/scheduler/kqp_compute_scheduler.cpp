@@ -1,4 +1,5 @@
 #include "kqp_compute_scheduler_service.h"
+#include "kqp_schedulable_memory.h"
 
 #include "tree/dynamic.h"
 
@@ -117,11 +118,7 @@ ui64 TComputeScheduler::GetTotalMemoryDemand() const {
             childrenUsage += Min(childUsage, NHdrf::Infinity() - childrenUsage);
         });
         const ui64 localUsage = node->IsLeaf() && usage > childrenUsage ? usage - childrenUsage : 0;
-        ui64 declaredDemand = node->MemoryDemand;
-        if (const auto* query = dynamic_cast<const TQuery*>(node)) {
-            declaredDemand = Max<ui64>(declaredDemand, query->InitialMemoryDemand);
-        }
-        const ui64 localDemand = Max(declaredDemand, localUsage);
+        const ui64 localDemand = Max<ui64>(node->MemoryDemand, localUsage);
         const ui64 totalDemand = localDemand + Min(childrenDemand, NHdrf::Infinity() - localDemand);
         return {totalDemand, usage};
     };
@@ -191,6 +188,13 @@ TQueryPtr TComputeScheduler::EnsureReadQuery(const TPoolPtr& pool, const NHdrf::
 }
 
 TQueryPtr TComputeScheduler::AddOrUpdateQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId,
+    const NHdrf::TQueryId& queryId)
+{
+    return AddOrUpdateQuery(databaseId, poolId, queryId, 0).first;
+}
+
+std::pair<TQueryPtr, TSchedulableMemoryPtr> TComputeScheduler::AddOrUpdateQuery(
+    const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId,
     const NHdrf::TQueryId& queryId, ui64 initialMemoryDemand)
 {
     Y_ENSURE(!poolId.empty());
@@ -225,10 +229,10 @@ TQueryPtr TComputeScheduler::AddOrUpdateQuery(const NHdrf::TDatabaseId& database
         Y_ENSURE(Queries.emplace(queryId, TQueryState{1, query}).second);
     }
 
-    if (MemoryEnabled && initialMemoryDemand > 0 && query->MemoryDemand == 0 && query->MemoryUsage == 0) {
-        ui64 prev = query->InitialMemoryDemand;
-        while (prev < initialMemoryDemand && !query->InitialMemoryDemand.compare_exchange_weak(prev, initialMemoryDemand)) {
-        }
+    TSchedulableMemoryPtr initialMemory;
+    if (MemoryEnabled && initialMemoryDemand > 0) {
+        initialMemory = std::make_shared<TSchedulableMemory>(query);
+        initialMemory->IncreaseDemand(initialMemoryDemand);
     }
 
     // Reuse the pool's shares for subsequent queries without recalculating the whole tree.
@@ -241,7 +245,7 @@ TQueryPtr TComputeScheduler::AddOrUpdateQuery(const NHdrf::TDatabaseId& database
                 {
                     query->CreateSnapshot(*std::static_pointer_cast<NHdrf::NSnapshot::TPool>(poolSnapshot));
                 }
-                return query;
+                return {query, std::move(initialMemory)};
             }
         }
     }
@@ -250,7 +254,7 @@ TQueryPtr TComputeScheduler::AddOrUpdateQuery(const NHdrf::TDatabaseId& database
     // Publish its first snapshot before QueryResponse lets the caller allocate task memory.
     lock.Release();
     UpdateFairShare();
-    return query;
+    return {query, std::move(initialMemory)};
 }
 
 NHdrf::NDynamic::TQueryPtr TComputeScheduler::GetReadQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId) {
@@ -291,7 +295,6 @@ bool TComputeScheduler::RemoveQuery(const NHdrf::TQueryId& queryId, const bool i
         auto& state = queryIt->second;
         Y_ENSURE(state.AddQueryCount > 0, "Query has no registrations: " << queryId);
         if (isForceRemove || --state.AddQueryCount == 0) {
-            state.Query->InitialMemoryDemand = 0;
             state.Query->GetParent()->RemoveQuery(queryId);
             Queries.erase(queryIt);
         }

@@ -95,11 +95,6 @@ TTreeElement* TSchedulableMemory::GetLeaf() const {
     return std::visit([](const auto& leaf) -> TTreeElement* { return leaf.get(); }, Leaf);
 }
 
-TQuery* TSchedulableMemory::GetQuery() const {
-    const auto* query = std::get_if<TQueryPtr>(&Leaf);
-    return query ? query->get() : nullptr;
-}
-
 bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional) {
     if (!bytes) {
         return true;
@@ -138,14 +133,11 @@ TSchedulableMemory::~TSchedulableMemory() {
 }
 
 void TSchedulableMemory::IncreaseDemand(ui64 bytes) {
-    if (bytes) {
-        GetLeaf()->MemoryDemand += bytes;
-        Demand += bytes;
+    if (!bytes) {
+        return;
     }
-    // Hand over demand tracking from registration-time InitialMemoryDemand without a transient zero.
-    if (auto* query = GetQuery()) {
-        query->InitialMemoryDemand = 0;
-    }
+    GetLeaf()->MemoryDemand += bytes;
+    Demand += bytes;
 }
 
 void TSchedulableMemory::DecreaseDemand(ui64 bytes) {

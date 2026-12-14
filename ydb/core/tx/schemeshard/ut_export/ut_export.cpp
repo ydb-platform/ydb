@@ -5500,6 +5500,103 @@ partitioning_settings {
         UNIT_ASSERT_VALUES_EQUAL(*permissionsChecksum, "b41fd8921ff3a7314d9c702dc0e71aace6af8443e0102add0432895c5e50a326 permissions.pb");
     }
 
+    Y_UNIT_TEST(ShouldRecoverBackupEncodingBeforeAcceptance) {
+        EnvOptions().EnableChecksumsExport(false);
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(false);
+        Runtime().GetAppData().FeatureFlags.SetEnableEncryptedExport(true);
+
+        TestCreateTable(Runtime(), 100, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        Env().TestWaitNotification(Runtime(), 100);
+        UpdateRow(Runtime(), "Table", 1, "value");
+
+        ui64 backupTxId = 0;
+        TActorId schemeShard;
+        auto observer =
+            Runtime().AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+                const auto& record = ev->Get()->Record;
+                if (record.TransactionSize()
+                    && record.GetTransaction(0).GetInternal()
+                    && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpBackup)
+                {
+                    UNIT_ASSERT_VALUES_EQUAL(backupTxId, 0);
+                    backupTxId = record.GetTxId();
+                    schemeShard = ev->Sender;
+                }
+            });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(
+            Runtime(), [&](const auto& ev) {
+                const auto& record = ev->Get()->Record;
+                return backupTxId
+                    && record.GetTxId() == backupTxId
+                    && record.GetStatus() == NKikimrScheme::StatusAccepted
+                    && ev->Recipient == schemeShard;
+            });
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> tasks(Runtime(), [&](const auto& ev) {
+            return backupTxId && ev->Get()->Record.GetTxId() == backupTxId;
+        });
+
+        constexpr ui64 exportId = 101;
+        TestExport(Runtime(), exportId, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                destination_prefix: "encoded"
+                items { source_path: "/MyRoot/Table" }
+                compression: "zstd"
+                encryption_settings {
+                    encryption_algorithm: "AES-128-GCM"
+                    symmetric_key { key: "0123456789012345" }
+                }
+            }
+        )", S3Port()));
+        Runtime().WaitFor("backup acceptance and first shard task blocked", [&] {
+            return !replies.empty() && !tasks.empty();
+        });
+
+        const auto readBackupTx = [&](const auto& ev) {
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetTxId(), backupTxId);
+            NKikimrTxDataShard::TFlatSchemeTransaction tx;
+            UNIT_ASSERT(tx.ParseFromString(ev->Get()->GetTxBody()));
+            UNIT_ASSERT(tx.HasBackup());
+            return tx;
+        };
+        const auto initialTx = readBackupTx(tasks.front());
+        const auto& initialBackup = initialTx.GetBackup();
+        UNIT_ASSERT(initialBackup.HasCompression());
+        UNIT_ASSERT(initialBackup.HasEncryptionSettings());
+        UNIT_ASSERT(!initialBackup.GetEncryptionSettings().GetIV().empty());
+        UNIT_ASSERT(!initialBackup.GetComputeTableChecksum());
+
+        replies.Stop().clear();
+        tasks.clear();
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        Runtime().WaitFor("backup shard task re-proposed", [&] {
+            return !tasks.empty();
+        });
+        const auto recoveredTx = readBackupTx(tasks.front());
+        UNIT_ASSERT(recoveredTx.GetSeqNo().GetGeneration() > initialTx.GetSeqNo().GetGeneration());
+        const auto& recoveredBackup = recoveredTx.GetBackup();
+        UNIT_ASSERT(
+            recoveredBackup.GetCompression().SerializeAsString()
+            == initialBackup.GetCompression().SerializeAsString());
+        UNIT_ASSERT(
+            recoveredBackup.GetEncryptionSettings().SerializeAsString()
+            == initialBackup.GetEncryptionSettings().SerializeAsString());
+        UNIT_ASSERT(!recoveredBackup.GetComputeTableChecksum());
+
+        tasks.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), exportId);
+        TestGetExport(Runtime(), exportId, "/MyRoot");
+        CheckHasAllS3Files({ "/encoded/001/data_00.csv.zst.enc", "/encoded/export_complete.json" });
+        CheckNoSuchS3Files({ "/encoded/001/data_00.csv", "/encoded/001/table_checksum.json" });
+    }
+
     Y_UNIT_TEST(ChecksumsWithCompression) {
         EnvOptions().EnableChecksumsExport(true);
         Env(); // Init test env

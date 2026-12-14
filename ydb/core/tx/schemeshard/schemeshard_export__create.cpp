@@ -617,6 +617,21 @@ private:
         }
     }
 
+    bool RequiresSavedBackupTxId(TExportInfo& exportInfo, ui32 itemIdx) {
+        if (exportInfo.ShouldComputeTableChecksum(itemIdx)) {
+            return true;
+        }
+        return DispatchByExportKind([&]<typename TSettings>() {
+            if constexpr (requires(const TSettings& settings) { settings.has_encryption_settings(); }) {
+                TSettings settings;
+                return !settings.ParseFromString(exportInfo.Settings)
+                    || !settings.compression().empty()
+                    || settings.has_encryption_settings();
+            }
+            return false;
+        }, exportInfo);
+    }
+
     bool FillExportMetadata(TExportInfo& exportInfo, TString& issues) {
         return DispatchByExportKind([&]<typename TSettings>() {
             return FillExportMetadata<TSettings>(exportInfo, issues);
@@ -1470,7 +1485,7 @@ private:
             case EState::Transferring:
                 if (isMultipleMods) {
                     txId = GetActiveBackupTxId(*exportInfo, itemIdx);
-                    if (exportInfo->ShouldComputeTableChecksum(itemIdx)
+                    if (RequiresSavedBackupTxId(*exportInfo, itemIdx)
                         && txId != exportInfo->Items.at(itemIdx).WaitTxId)
                     {
                         txId = InvalidTxId;
@@ -1882,7 +1897,7 @@ private:
                 exportInfo->Kind == TExportInfo::EKind::S3 || needsTableChecksum;
             TStringBuf tableDigest;
             if (IsPathTypeTransferrable(item)) {
-                const auto issue = needsTableChecksum && item.Issue
+                const auto issue = item.Issue
                     ? TMaybe<TString>(item.Issue)
                     : GetIssues(
                           *exportInfo, txId, itemIdx, needsTableChecksum ? &tableDigest : nullptr);

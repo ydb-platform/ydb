@@ -211,7 +211,9 @@ TString RestoreExportBackupEncoding(
         if (!settings.encryption_settings().has_symmetric_key()) {
             return "missing symmetric encryption key in saved export settings";
         }
-        if (itemIdx >= ui32(exportInfo.ExportMetadata.SchemaMappingSize())) {
+        if (itemIdx >= ui32(exportInfo.ExportMetadata.SchemaMappingSize())
+            || exportInfo.ExportMetadata.GetSchemaMapping(itemIdx).GetIV().empty())
+        {
             return "missing per-item encryption mapping in saved export metadata";
         }
         auto& encryption = *task.MutableEncryptionSettings();

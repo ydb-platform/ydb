@@ -110,7 +110,10 @@ void FillAsyncReplicationFeeds(NKikimrSchemeOp::TBackupTask& backup, const TPath
     FillIndexAsyncReplicationFeeds(backup, snapshot, context);
 }
 
-TMaybe<std::pair<TExportInfo::TPtr, ui32>> FindChecksumExportItem(TSchemeShard* ss, TTxId backupTxId) {
+TMaybe<std::pair<TExportInfo::TPtr, ui32>> FindExportBackupItem(
+    TSchemeShard* ss,
+    TTxId backupTxId)
+{
     const auto route = ss->TxIdToExport.find(backupTxId);
     if (route == ss->TxIdToExport.end()) {
         return Nothing();
@@ -118,33 +121,51 @@ TMaybe<std::pair<TExportInfo::TPtr, ui32>> FindChecksumExportItem(TSchemeShard* 
     const auto [exportId, itemIdx] = route->second;
     auto info = ss->Exports.Value(exportId, nullptr);
     if (!info
-        || !info->ShouldComputeTableChecksum(itemIdx)
-        || info->Items.at(itemIdx).WaitTxId != backupTxId)
+        || (info->Kind != TExportInfo::EKind::S3 && info->Kind != TExportInfo::EKind::FS)
+        || itemIdx >= info->Items.size())
     {
         return Nothing();
     }
     return std::pair(std::move(info), itemIdx);
 }
 
-bool PrepareExportChecksum(
+bool MatchesExportBackupKind(const TExportInfo& info, const NKikimrSchemeOp::TBackupTask& backup) {
+    return (info.Kind == TExportInfo::EKind::S3 && backup.HasS3Settings())
+        || (info.Kind == TExportInfo::EKind::FS && backup.HasFSSettings());
+}
+
+bool PrepareExportBackup(
+    TTxId backupTxId,
     NKikimrSchemeOp::TBackupTask& backup,
-    TOperationContext& context,
-    const std::pair<TExportInfo::TPtr, ui32>& exportItem)
+    TOperationContext& context)
 {
-    const auto& [info, itemIdx] = exportItem;
+    const auto exportItem = FindExportBackupItem(context.SS, backupTxId);
+    if (!exportItem) {
+        return true;
+    }
+    const auto& [info, itemIdx] = *exportItem;
     auto& item = info->Items.at(itemIdx);
+    if (item.WaitTxId != backupTxId || !MatchesExportBackupKind(*info, backup)) {
+        return true;
+    }
     if (!info->IsWorking() || item.Issue) {
         return false;
     }
 
+    const bool computeChecksum = info->ShouldComputeTableChecksum(itemIdx);
     if (const auto error = RestoreExportBackupEncoding(*info, itemIdx, backup); error) {
-        item.Issue = TStringBuilder() << "Cannot prepare table checksum backup: " << error;
+        const TStringBuf message = computeChecksum
+            ? "Cannot prepare table checksum backup: "
+            : "Cannot prepare backup encoding: ";
+        item.Issue = TStringBuilder() << message << error;
         NIceDb::TNiceDb db(context.GetDB());
         context.SS->PersistExportItemState(db, *info, itemIdx);
         return false;
     }
 
-    backup.SetComputeTableChecksum(true);
+    if (computeChecksum) {
+        backup.SetComputeTableChecksum(true);
+    }
     return true;
 }
 
@@ -153,9 +174,11 @@ TMaybe<std::pair<TExportInfo::TPtr, ui32>> FindActiveChecksumExportItem(
     TTxId backupTxId,
     const TTxState& txState)
 {
-    auto exportItem = FindChecksumExportItem(ss, backupTxId);
+    auto exportItem = FindExportBackupItem(ss, backupTxId);
     if (txState.Cancel
         || !exportItem
+        || !exportItem->first->ShouldComputeTableChecksum(exportItem->second)
+        || exportItem->first->Items.at(exportItem->second).WaitTxId != backupTxId
         || !exportItem->first->IsWorking()
         || exportItem->first->Items.at(exportItem->second).Issue)
     {
@@ -198,6 +221,10 @@ struct TBackup {
         Y_ABORT_UNLESS(context.SS->ColumnTables.contains(pathId));
         auto table = context.SS->ColumnTables.at(pathId);
         NKikimrSchemeOp::TBackupTask backup = table->BackupSettings;
+        if (backup.HasS3Settings() && !PrepareExportBackup(opId.GetTxId(), backup, context)) {
+            // Let ColumnShard report the failed backup without creating an uploader.
+            backup.Clear();
+        }
         // Derive this on every proposal, including after a SchemeShard restart.
         backup.SetSourceDatabase(TPath::Init(pathId, context.SS).GetDomainPathString());
         backup.SetSnapshotStep(snapshotTime.Step);
@@ -237,8 +264,7 @@ struct TBackup {
         backup.SetSnapshotTxId(snapshotTime.TxId);
         FillAsyncReplicationFeeds(backup, targetPath, *table, context);
         backup.ClearComputeTableChecksum();
-        const auto exportItem = FindChecksumExportItem(context.SS, opId.GetTxId());
-        if (exportItem && !txState.Cancel && !PrepareExportChecksum(backup, context, *exportItem)) {
+        if (!txState.Cancel && !PrepareExportBackup(opId.GetTxId(), backup, context)) {
             txState.Cancel = true;
             NIceDb::TNiceDb db(context.GetDB());
             context.SS->PersistCancelTx(db, opId, txState);
@@ -376,6 +402,9 @@ struct TBackup {
 
         NIceDb::TNiceDb db(context.GetDB());
         context.SS->PersistBackupSettings(db, pathId, tx.GetBackup());
+        if (tx.GetBackup().HasS3Settings()) {
+            PersistExportBackupTxId(pathId, tx, context, db);
+        }
     }
 
     static void PersistTableTask(const TPathId& pathId, const TTxTransaction& tx, TOperationContext& context) {
@@ -386,15 +415,36 @@ struct TBackup {
 
         NIceDb::TNiceDb db(context.GetDB());
         context.SS->PersistBackupSettings(db, pathId, table->BackupSettings);
+        PersistExportBackupTxId(pathId, tx, context, db);
+    }
 
-        // Save WaitTxId with the backup task in case SchemeShard reboots before OnModifyResult.
-        if (tx.GetBackup().GetComputeTableChecksum()) {
-            const auto backupTxId = context.SS->PathsById.at(pathId)->LastTxId;
-            const auto [exportId, itemIdx] = context.SS->TxIdToExport.at(backupTxId);
-            const auto info = context.SS->Exports.at(exportId);
-            info->Items.at(itemIdx).WaitTxId = backupTxId;
-            context.SS->PersistExportItemState(db, *info, itemIdx);
+    static void PersistExportBackupTxId(
+        const TPathId& pathId,
+        const TTxTransaction& tx,
+        TOperationContext& context,
+        NIceDb::TNiceDb& db)
+    {
+        const auto& backup = tx.GetBackup();
+        if (!tx.GetInternal()
+            || (!backup.GetComputeTableChecksum()
+                && !backup.HasCompression()
+                && !backup.HasEncryptionSettings()))
+        {
+            return;
         }
+        // Save WaitTxId with the backup task in case SchemeShard reboots before OnModifyResult.
+        const auto backupTxId = context.SS->PathsById.at(pathId)->LastTxId;
+        const auto exportItem = FindExportBackupItem(context.SS, backupTxId);
+        if (!exportItem || !MatchesExportBackupKind(*exportItem->first, backup)) {
+            return;
+        }
+        const auto& [info, itemIdx] = *exportItem;
+        auto& item = info->Items.at(itemIdx);
+        if (item.WaitTxId != InvalidTxId) {
+            return;
+        }
+        item.WaitTxId = backupTxId;
+        context.SS->PersistExportItemState(db, *info, itemIdx);
     }
 
     static void PersistDone(const TPathId& pathId, TOperationContext& context) {

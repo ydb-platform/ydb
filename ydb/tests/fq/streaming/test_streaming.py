@@ -4,6 +4,7 @@ import pytest
 import random
 import string
 import time
+from datetime import datetime, timezone
 from typing import Callable
 
 import ydb
@@ -3812,30 +3813,45 @@ FROM `{table_name}`"""
         tasks_before_scaling = streaming_query_tasks_count()
         assert tasks_before_scaling > 0
 
-        def retry_count() -> int:
-            result_sets = kikimr.ydb_client.query(
-                f'SELECT RetryCount FROM `.sys/streaming_queries` WHERE Path = "{path}";'
-            )
+        def query_state():
+            result_sets = kikimr.ydb_client.query(f"""
+                SELECT RetryCount, Status, LastFailAt, LastExecutionId, Issues
+                FROM `.sys/streaming_queries` WHERE Path = "{path}";
+            """)
             assert len(result_sets) == 1
             assert len(result_sets[0].rows) == 1
-            return result_sets[0].rows[0]["RetryCount"]
+            return {"observed_at": datetime.now(timezone.utc).isoformat(), **result_sets[0].rows[0]}
 
-        retry_count_before_scaling = retry_count()
+        before = query_state()
+        last_state = before
+
+        def has_new_retry() -> bool:
+            nonlocal last_state
+            last_state = query_state()
+            return last_state["RetryCount"] > before["RetryCount"]
 
         added_slots = kikimr.cluster.register_and_start_slots(kikimr.get_database_name(), count=3)
         try:
+            slots_started_at = datetime.now(timezone.utc)
             kikimr.cluster.wait_tenant_up(kikimr.get_database_name(), token="root@builtin")
+            tenant_up_at = datetime.now(timezone.utc)
             assert len(kikimr.cluster.slots) == 5
 
-            retry_count_increased = wait_for(
-                lambda: retry_count() > retry_count_before_scaling,
+            retried = wait_for(
+                has_new_retry,
                 timeout_seconds=60 if should_restart else 30,
                 step_seconds=1,
             )
+            diagnostics = (
+                f"{path} had {tasks_before_scaling} tasks before scaling\n"
+                f"Slots {[slot.node_id for slot in added_slots]} started at {slots_started_at}\n"
+                f"Tenant ready at {tenant_up_at}\n"
+                f"Before scaling {before}\nLast poll {last_state}"
+            )
             if should_restart:
-                assert retry_count_increased, "Streaming query RetryCount did not increase after adding slots"
+                assert retried, f"Streaming query RetryCount did not increase after adding slots\n{diagnostics}"
             else:
-                assert not retry_count_increased, "Streaming query restarted after adding slots"
+                assert not retried, f"Streaming query restarted after adding slots\n{diagnostics}"
 
             # TODO
             # assert wait_for(

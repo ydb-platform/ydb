@@ -1,0 +1,58 @@
+items:
+- name: Data import and export
+  href: ../reference/ydb-cli/export-import/index.md
+  items:
+  - name: File structure of data export
+    href: ../reference/ydb-cli/export-import/file-structure.md
+  - name: Exporting data to the file system
+    href: ../reference/ydb-cli/export-import/tools-dump.md
+  - name: Importing data from the file system
+    href: ../reference/ydb-cli/export-import/tools-restore.md
+  - name: Connecting to and authenticating with S3
+    href: ../reference/ydb-cli/export-import/auth-s3.md
+  - name: Exporting data to S3
+    href: ../reference/ydb-cli/export-import/export-s3.md
+  - name: Importing data from S3
+    href: ../reference/ydb-cli/export-import/import-s3.md
+  - name: Export to NFS
+    href: ../reference/ydb-cli/export-import/export-nfs.md
+  - name: Import from NFS
+    href: ../reference/ydb-cli/export-import/import-nfs.md
+  - name: Importing data from a file to an existing table
+    href: ../reference/ydb-cli/export-import/import-file.md
+- name: Asynchronous replication
+  items:
+  - name: How it works, consistency, and restrictions
+    href: ../concepts/async-replication.md
+    when: feature_async_replication
+  - name: Preparation and configuration
+    items:
+    - name: Initial synchronization using backup and restore
+      href: ../devops/async-replication-initial-sync.md
+  - name: Related scenarios and references
+    items:
+    - name: CREATE ASYNC REPLICATION
+      href: ../yql/reference/syntax/create-async-replication.md
+    - name: ALTER ASYNC REPLICATION
+      href: ../yql/reference/syntax/alter-async-replication.md
+    - name: DROP ASYNC REPLICATION
+      href: ../yql/reference/syntax/drop-async-replication.md
+- name: Backup and restore
+  href: ../devops/backup-and-recovery/index.md
+  items:
+  - name: Backup recipes
+    href: ../recipes/backup/index.md
+    include:
+      mode: link
+      path: ../recipes/backup/toc_p.yaml
+- name: Migration
+  items:
+  - name: Choosing a migration method
+    href: ../recipes/async-replication/index.md
+  - name: Between YDB databases and clusters
+    href: ../recipes/async-replication/migration.md
+  - name: From other database management systems
+    href: ../integrations/data-migration/index.md
+    include:
+      mode: link
+      path: ../integrations/data-migration/toc-data-migration.yaml

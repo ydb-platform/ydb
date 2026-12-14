@@ -13,6 +13,10 @@ items:
   include:
     mode: link
     path: devops/toc_p.yaml
+- name: Управление базами данных
+  include:
+    mode: link
+    path: database-management/toc_p.yaml
 - name: Для разработчиков приложений
   href: dev/index.md
   include:

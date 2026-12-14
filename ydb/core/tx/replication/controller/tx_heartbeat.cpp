@@ -54,7 +54,8 @@ size_t TController::CountHeartbeatParticipants() const {
 }
 
 bool TController::ShouldShareFirstWriteTx(const TReplication& replication) const {
-    if (!replication.GetConfig().GetInitialScan() || CommittingTxId || !IndexBuilds.empty()
+    if (!replication.GetConfig().GetInitialScan() || !IndexBuilds.empty()
+        || ReplicationsWithProposedCommit.contains(replication.GetId())
         || CommittedVersions.Value(replication.GetId(), TRowVersion::Min()) != TRowVersion::Min())
     {
         return false;
@@ -252,6 +253,10 @@ public:
         }
 
         Self->CommittingTxId = nextWriteTx->WriteTxId;
+        if (Self->ReplicationsWithProposedCommit.insert(replication->GetId()).second) {
+            db.Table<Schema::Replications>().Key(replication->GetId()).Update(
+                NIceDb::TUpdate<Schema::Replications::CommitProposed>(true));
+        }
         CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(nextWriteTx->Version));
 
         return true;

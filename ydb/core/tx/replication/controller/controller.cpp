@@ -208,6 +208,7 @@ void TController::Reset() {
     UpdateLagCounters();
     GlobalWriteTxs = TGlobalWriteTxs(GlobalWriteTxsConfig, AllocatedTxIds);
     CommittedVersions.clear();
+    ReplicationsWithProposedCommit.clear();
     Workers.clear();
     SplitMergeTransitions.Clear();
     LagExpiryQueue.Clear();

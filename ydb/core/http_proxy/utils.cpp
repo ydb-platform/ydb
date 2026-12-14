@@ -3,11 +3,7 @@
 #include "http_req.h"
 
 #include <ydb/core/base/path.h>
-<<<<<<< HEAD
-=======
-#include <ydb/library/http/rfc7239_forwarded.h>
 #include <ydb/services/sqs_topic/queue_url/utils.h>
->>>>>>> 4c630c3d1c0 (Accept SQS requests posted to the QueueUrl path (#62829))
 
 #include <util/string/ascii.h>
 #include <util/string/builder.h>

@@ -683,6 +683,7 @@ class TDataShard::TTxSplitReplicationSourceOffsets : public NTabletFlatExecutor:
 private:
     TEvPrivate::TEvReplicationSourceOffsets::TPtr Ev;
     bool ProcessesSplitKeys = false;
+    bool RequestNextPage = false;
 
 public:
     TTxSplitReplicationSourceOffsets(TDataShard* ds, TEvPrivate::TEvReplicationSourceOffsets::TPtr& ev)
@@ -716,8 +717,35 @@ public:
         NIceDb::TNiceDb db(txc.DB);
         TReplicationSourceOffsetsDb rdb(txc);
 
+        using TProgress = Schema::SplitIndexProgress;
+        if (msg->IndexChanges) {
+            const auto& page = *msg->IndexChanges;
+            const auto schema = Self->FindUserTable(msg->PathId);
+            for (const auto& change : page.GetChanges()) {
+                const auto txId = change.GetWriteTxId();
+                auto record = TChangeRecordBuilder(TChangeRecord::EKind::AsyncIndex)
+                    .WithLockId(txId)
+                    .WithLockOffset(Self->GetNextChangeRecordLockOffset(txId))
+                    .WithTableId(msg->PathId)
+                    .WithPathId(TPathId::FromProto(change.GetIndexId()))
+                    .WithSchemaVersion(change.GetSchemaVersion())
+                    .WithSchema(schema)
+                    .WithBody(change.GetBody())
+                    .Build();
+                Self->PersistChangeRecord(db, *record);
+            }
+            db.Table<TProgress>().Key(msg->SrcTabletId).Update(
+                NIceDb::TUpdate<TProgress::NextLockId>(page.GetNext().GetLockId()),
+                NIceDb::TUpdate<TProgress::NextLockOffset>(page.GetNext().GetLockOffset()));
+            RequestNextPage = true;
+            return true;
+        }
+
         itSrcTablets->second.Pending.erase(msg->PathId);
         itSrcTablets->second.Received.insert(msg->PathId);
+        if (itSrcTablets->second.Snapshot && itSrcTablets->second.Snapshot->Get()->Record.GetTransferIndexChanges()) {
+            db.Table<TProgress>().Key(msg->SrcTabletId).Delete();
+        }
         db.Table<Schema::DstReplicationSourceOffsetsReceived>()
             .Key(msg->SrcTabletId, msg->PathId.OwnerId, msg->PathId.LocalPathId)
             .Update();
@@ -921,9 +949,18 @@ public:
     }
 
     void Complete(const TActorContext&) override {
-        // nothing
+        if (RequestNextPage) {
+            const auto* msg = Ev->Get();
+            Self->RequestSplitReplicationData(msg->SrcTabletId, msg->PathId, &msg->IndexChanges->GetNext());
+        }
     }
 };
+
+void TDataShard::RequestSplitReplicationData(ui64 srcTabletId, const TPathId& pathId,
+        const NKikimrTxDataShard::TSplitIndexCursor* cursor) {
+    Actors.insert(RegisterWithSameMailbox(CreateReplicationSourceOffsetsClient(
+        SelfId(), srcTabletId, pathId, TabletID(), cursor)));
+}
 
 void TDataShard::Handle(TEvDataShard::TEvInitSplitMergeDestination::TPtr& ev, const TActorContext& ctx) {
     Execute(new TTxInitSplitMergeDestination(this, ev), ctx);
@@ -935,7 +972,7 @@ void TDataShard::Handle(TEvDataShard::TEvSplitTransferSnapshot::TPtr& ev, const 
     const ui64 srcTabletGen = msg->Record.GetSrcTabletGeneration();
 
     // We delay snapshot processing until all pending source offsets are received and processed
-    if (msg->Record.GetReplicationSourceOffsetsBytes() > 0 &&
+    if ((msg->Record.GetReplicationSourceOffsetsBytes() > 0 || msg->Record.GetTransferIndexChanges()) &&
         ReceiveSnapshotsFrom.contains(srcTabletId) &&
         srcTabletGen != 0)
     {
@@ -945,8 +982,8 @@ void TDataShard::Handle(TEvDataShard::TEvSplitTransferSnapshot::TPtr& ev, const 
             for (const auto& kv : GetUserTables()) {
                 TPathId pathId(GetPathOwnerId(), kv.first);
                 if (!entry.Received.contains(pathId)) {
-                    auto actorId = RegisterWithSameMailbox(CreateReplicationSourceOffsetsClient(SelfId(), srcTabletId, pathId));
-                    Actors.insert(actorId);
+                    RequestSplitReplicationData(srcTabletId, pathId,
+                        msg->Record.GetTransferIndexChanges() ? &entry.IndexCursor : nullptr);
                     entry.Pending.insert(pathId);
                 }
             }

@@ -1604,7 +1604,7 @@ void TDataShard::ScheduleRemoveLockChanges(ui64 lockId) {
     }
 }
 
-void TDataShard::ScheduleRemoveAbandonedLockChanges() {
+void TDataShard::ScheduleRemoveAbandonedLockChanges(const NTable::TDatabase& db) {
     bool wasEmpty = PendingLockChangeRecordsToRemove.empty();
 
     for (const auto& pr : LockChangeRecords) {
@@ -1624,6 +1624,14 @@ void TDataShard::ScheduleRemoveAbandonedLockChanges() {
         if (VolatileTxManager.FindByCommitTxId(lockId)) {
             // Skip lock changes attached to volatile transactions
             continue;
+        }
+
+        if (!pr.second.Changes.empty()) {
+            const auto table = FindUserTable(pr.second.Changes.front().TableId);
+            if (table && table->IsReplicated() &&
+                (State == TShardState::SplitDstReceivingSnapshot || db.HasOpenTx(table->LocalTid, lockId))) {
+                continue;
+            }
         }
 
         PendingLockChangeRecordsToRemove.push_back(lockId);

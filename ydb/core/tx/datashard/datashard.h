@@ -419,6 +419,9 @@ namespace TEvDataShard {
         EvPublishChecksumResult,
         EvPublishChecksumResultResponse,
 
+        EvGetSplitIndexChanges,
+        EvSplitIndexChanges,
+
         EvEnd
     };
 
@@ -2074,6 +2077,12 @@ namespace TEvDataShard {
             }
         }
     };
+
+    struct TEvGetSplitIndexChanges : TEventPB<TEvGetSplitIndexChanges,
+        NKikimrTxDataShard::TEvGetSplitIndexChanges, EvGetSplitIndexChanges> {};
+
+    struct TEvSplitIndexChanges : TEventPB<TEvSplitIndexChanges,
+        NKikimrTxDataShard::TEvSplitIndexChanges, EvSplitIndexChanges> {};
 
     struct TEvGetReplicationSourceOffsets
         : public TEventPB<TEvGetReplicationSourceOffsets,

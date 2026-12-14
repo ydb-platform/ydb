@@ -340,6 +340,7 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
         PRECHARGE_SYS_TABLE(Schema::ReplicationSources);
         PRECHARGE_SYS_TABLE(Schema::ReplicationSourceOffsets);
         PRECHARGE_SYS_TABLE(Schema::DstReplicationSourceOffsetsReceived);
+        PRECHARGE_SYS_TABLE(Schema::SplitIndexProgress);
         PRECHARGE_SYS_TABLE(Schema::UserTablesStats);
         PRECHARGE_SYS_TABLE(Schema::SchemaSnapshots);
         PRECHARGE_SYS_TABLE(Schema::Locks);
@@ -699,6 +700,22 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
     }
 
     Self->ReceiveReplicationSourceOffsetsFrom.clear();
+    using TProgress = Schema::SplitIndexProgress;
+    if (Self->State == TShardState::SplitDstReceivingSnapshot && txc.DB.GetScheme().GetTableInfo(TProgress::TableId)) {
+        auto rows = db.Table<TProgress>().Select();
+        if (!rows.IsReady()) {
+            return false;
+        }
+        while (!rows.EndOfSet()) {
+            auto& cursor = Self->ReceiveReplicationSourceOffsetsFrom[rows.GetValue<TProgress::SrcTabletId>()].IndexCursor;
+            cursor.SetLockId(rows.GetValue<TProgress::NextLockId>());
+            cursor.SetLockOffset(rows.GetValue<TProgress::NextLockOffset>());
+            if (!rows.Next()) {
+                return false;
+            }
+        }
+    }
+
     if (Self->State == TShardState::SplitDstReceivingSnapshot && txc.DB.GetScheme().GetTableInfo(Schema::DstReplicationSourceOffsetsReceived::TableId)) {
         auto rowset = db.Table<Schema::DstReplicationSourceOffsetsReceived>().Select();
         if (!rowset.IsReady()) {
@@ -761,7 +778,7 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
         Self->SubscribeNewLocks();
     }
 
-    Self->ScheduleRemoveAbandonedLockChanges();
+    Self->ScheduleRemoveAbandonedLockChanges(txc.DB);
     Self->ScheduleRemoveAbandonedSchemaSnapshots();
 
     return true;

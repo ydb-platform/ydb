@@ -197,6 +197,7 @@ class TDataShard
     class TTxStartSplit;
     class TTxSplitSnapshotComplete;
     class TTxSplitReplicationSourceOffsets;
+    class TTxGetSplitIndexChanges;
     class TTxSplitTransferSnapshot;
     class TTxSplitLastSnapshotReceived;
     class TTxSplitTransferSnapshotAck;
@@ -597,6 +598,7 @@ class TDataShard
 
             const ui64 SrcTabletId;
             const TPathId PathId;
+            std::optional<NKikimrTxDataShard::TEvSplitIndexChanges> IndexChanges;
 
             // Source -> SplitKey -> MaxOffset
             // Note that keys are NOT sorted in any way
@@ -1009,6 +1011,15 @@ class TDataShard
             using TColumns = TableColumns<SrcTabletId, PathOwnerId, TablePathId>;
         };
 
+        struct SplitIndexProgress : Table<46> {
+            struct SrcTabletId : Column<1, NScheme::NTypeIds::Uint64> {};
+            struct NextLockId : Column<2, NScheme::NTypeIds::Uint64> {};
+            struct NextLockOffset : Column<3, NScheme::NTypeIds::Uint64> {};
+
+            using TKey = TableKey<SrcTabletId>;
+            using TColumns = TableColumns<SrcTabletId, NextLockId, NextLockOffset>;
+        };
+
         struct UserTablesStats : Table<27> {
             struct Tid :                 Column<1, NScheme::NTypeIds::Uint64> {};
 
@@ -1296,7 +1307,7 @@ class TDataShard
             DeadlineQueue, SchemaOperations, SplitSrcSnapshots, SplitDstReceivedSnapshots, TxArtifacts, ScanProgress,
             Snapshots, S3Uploads, S3Downloads, ChangeRecords, ChangeRecordDetails, ChangeSenders, S3UploadedParts,
             SrcChangeSenderActivations, DstChangeSenderActivations,
-            ReplicationSourceOffsets, ReplicationSources, DstReplicationSourceOffsetsReceived,
+            ReplicationSourceOffsets, ReplicationSources, DstReplicationSourceOffsetsReceived, SplitIndexProgress,
             UserTablesStats, SchemaSnapshots, Locks, LockRanges, LockConflicts,
             LockChangeRecords, LockChangeRecordDetails, ChangeRecordCommits,
             TxVolatileDetails, TxVolatileParticipants, CdcStreamScans,
@@ -1502,6 +1513,8 @@ class TDataShard
     void Handle(TEvDataShard::TEvSplit::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvSplitTransferSnapshot::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvReplicationSourceOffsets::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvDataShard::TEvGetSplitIndexChanges::TPtr& ev, const TActorContext& ctx);
+    void RequestSplitReplicationData(ui64 srcTabletId, const TPathId& pathId, const NKikimrTxDataShard::TSplitIndexCursor* cursor);
     void Handle(TEvDataShard::TEvSplitTransferSnapshotAck::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvSplitPartitioningChanged::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvGetTableStats::TPtr& ev, const TActorContext& ctx);
@@ -2492,7 +2505,7 @@ public:
     bool LoadChangeRecordCommits(NIceDb::TNiceDb& db, TVector<IDataShardChangeCollector::TChange>& records);
     void ScheduleRemoveLockChanges(ui64 lockId);
     void ScheduleAncestorGc(ILocksDb::TAncestorGcTask task);
-    void ScheduleRemoveAbandonedLockChanges();
+    void ScheduleRemoveAbandonedLockChanges(const NTable::TDatabase& db);
     void ScheduleRemoveSchemaSnapshot(const TSchemaSnapshotKey& key);
     void ScheduleRemoveAbandonedSchemaSnapshots();
 
@@ -3748,6 +3761,7 @@ private:
     THashMap<ui32, TList<TIntrusivePtr<TCompactBorrowedWaiter>>> CompactBorrowedWaiters;
 
     struct TReplicationSourceOffsetsReceiveState {
+        NKikimrTxDataShard::TSplitIndexCursor IndexCursor;
         // A set of tables for which we already received offsets
         THashSet<TPathId> Received;
         // A set of tables for which we are waiting source offsets data
@@ -4066,6 +4080,7 @@ protected:
             HFunc(NSequenceProxy::TEvSequenceProxy::TEvAdvanceSequenceResult, Handle);
             HFunc(TEvPrivate::TEvAdvanceSequencesTimeout, Handle);
             fFunc(TEvDataShard::EvGetReplicationSourceOffsets, HandleByReplicationSourceOffsetsServer);
+            HFunc(TEvDataShard::TEvGetSplitIndexChanges, Handle);
             fFunc(TEvDataShard::EvReplicationSourceOffsetsAck, HandleByReplicationSourceOffsetsServer);
             fFunc(TEvDataShard::EvReplicationSourceOffsetsCancel, HandleByReplicationSourceOffsetsServer);
             HFunc(TEvLongTxService::TEvLockStatus, Handle);

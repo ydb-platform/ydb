@@ -281,6 +281,22 @@ EExecutionStatus TAlterTableUnit::Execute(TOperation::TPtr op,
             stopped->SetSchema(schema);
             NIceDb::TNiceDb db(txc.DB);
             DataShard.PersistUserTable(db, tableId.LocalPathId, *stopped);
+            if (oldInfo->HasAsyncIndexes() && oldInfo->ReplicationConfig.HasGlobalConsistency()) {
+                const bool deferIndex = AppData()->FeatureFlags.GetEnableGlobalReplicationAsyncIndexCommit();
+                const auto tid = oldInfo->LocalTid;
+                const auto openTxs = txc.DB.GetOpenTxs(tid);
+                for (ui64 txId : openTxs) {
+                    if (!deferIndex && !DataShard.HasLockChangeRecords(txId)) {
+                        continue;
+                    }
+                    txc.DB.RemoveTx(tid, txId);
+                    DataShard.AbortHnswIndexChanges(tid, txId, txc.DB);
+                    DataShard.GetConflictsCache().GetTableCache(tid).RemoveUncommittedWrites(txId, txc.DB);
+                    txc.DB.OnCommit([shard = &DataShard, txId] {
+                        shard->ScheduleRemoveLockChanges(txId);
+                    });
+                }
+            }
             TDataShardLocksDb locksDb(DataShard, txc);
             DataShard.ReplaceUserTable(tableId, stopped, locksDb);
             DataShard.ReplicatedTables.erase(tableId);

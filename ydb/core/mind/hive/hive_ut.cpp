@@ -12403,14 +12403,33 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         send("LandingData", "");
         UNIT_ASSERT_VALUES_EQUAL(json()["ReassignTabletTypes"][0]["name"].GetStringSafe(), "Dummy");
         for (const TString& page : {"FindTablet", "ReassignTablet"}) {
-            for (const TString& filter : {"&percent=0.5", "&percent=101", "&percent=-1", "&percent=", "&group=1.5",
-                    "&group=bad", "&group=0", "&type=bad", "&tablet=bad", "&tablet=0"}) {
+            for (const TString& filter : {
+                    "&percent=0.5",
+                    "&percent=101",
+                    "&percent=-1",
+                    "&percent=",
+                    "&group=1.5",
+                    "&group=bad",
+                    "&group=0",
+                    "&type=bad",
+                    "&tablet=bad",
+                    "&tablet=0",
+            }) {
                 send(page, TStringBuilder() << (filter.StartsWith("&tablet=") ? "" : "&tablet=all") << filter);
                 const auto* response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(handle);
                 UNIT_ASSERT_STRING_CONTAINS(response->Blob, "400 Bad Request");
             }
         }
-        for (const TString& filter : {"&channel=", "&channel=bad", "&channel=256", "&channel=1,1", "&channel=1,", "&channel=1,,2", "&inflight=0", "&inflight=11"}) {
+        for (const TString& filter : {
+                "&channel=",
+                "&channel=bad",
+                "&channel=256",
+                "&channel=1,1",
+                "&channel=1,",
+                "&channel=1,,2",
+                "&inflight=0",
+                "&inflight=11",
+        }) {
             send("ReassignTablet", TStringBuilder() << "&tablet=all" << filter);
             UNIT_ASSERT_STRING_CONTAINS(runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(handle)->Blob, "400 Bad Request");
         }

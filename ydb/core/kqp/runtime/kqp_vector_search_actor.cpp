@@ -2,6 +2,7 @@
 #include "kqp_read_actor.h"
 
 #include <ydb/core/kqp/runtime/kqp_scan_data.h>
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
@@ -285,7 +286,7 @@ namespace NKikimr {
                     return;
                 }
 
-                if (Settings.GetFullRangeHnsw()) {
+                if ((Settings.GetFullRangeHnsw() || Settings.GetHnswShardRouting()) && !UsesHnswShardRouting()) {
                     YQL_ENSURE(!HasPrefix, "Full-range HNSW cannot discard a prefix filter");
                     StartPosting();
                     return;
@@ -405,10 +406,14 @@ namespace NKikimr {
             // (keyed by distance). Once full, a child no nearer than the current worst is
             // dropped, so the ranking structure never grows past LevelTop regardless of how
             // many shards contribute.
+            bool UsesHnswShardRouting() const {
+                return !HasPrefix && Settings.GetHnswShardRouting() && AppData()->FeatureFlags.GetEnableHnswIndex();
+            }
+
             bool UsesAdaptiveProbing() const {
                 const double ratio = Settings.GetHnswAdaptiveProbeRatio();
-                return Settings.GetHnswShardRouting() && Settings.GetHnswPreciseShardRouting()
-                    && !HasPrefix && !Settings.GetFullRangeHnsw() && Settings.GetIndexLevels() == 1
+                return UsesHnswShardRouting() && Settings.GetHnswPreciseShardRouting()
+                    && LevelTop >= 2 && Settings.GetIndexLevels() == 1
                     && ratio >= 1.0 && ratio <= 1000000.0;
             }
 
@@ -786,9 +791,9 @@ namespace NKikimr {
                 TIntrusivePtr<NActors::TProtoArenaHolder> arena;
                 const bool useFollowers = Settings.GetUseFollowers() && !(IsHnsw() && Snapshot.IsValid());
                 auto* src = MakeSourceSettings(arena, Settings.GetPostingTable(), useFollowers);
-                const bool routeShards = Settings.GetHnswShardRouting() && !parents.empty();
+                const bool routeShards = UsesHnswShardRouting() && !parents.empty();
                 // Unprefixed indexes can have postings before there are centroids to route on.
-                const bool fullRange = Settings.GetFullRangeHnsw() || (Settings.GetHnswShardRouting() && parents.empty());
+                const bool fullRange = !routeShards && (Settings.GetFullRangeHnsw() || Settings.GetHnswShardRouting());
                 if (fullRange) {
                     // Let the read actor resolve the whole posting table and fan out
                     // across its current partitions, including after automatic splits.
@@ -804,7 +809,6 @@ namespace NKikimr {
                 // traversal and eventually fall back to a table scan. Route to
                 // the intersecting graphs and search those graphs completely.
                 if (routeShards) {
-                    YQL_ENSURE(!HasPrefix && !Settings.GetFullRangeHnsw());
                     src->SetHnswShardRouting(true);
                     src->SetHnswPreciseShardRouting(Settings.GetHnswPreciseShardRouting());
                 }

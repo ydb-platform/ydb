@@ -399,25 +399,24 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
             return TTestActorRuntime::EEventAction::PROCESS;
         });
         Y_DEFER { runtime->SetObserverFunc(observer); };
-        const auto query = [&](bool precise, ui64 limit = 1, bool adaptive = false, ui32 probes = 1) -> TString {
-            return TStringBuilder() << "PRAGMA ydb.HNSWUseClusterRouting=\"true\"; "
-                << "PRAGMA ydb.HNSWPreciseShardRouting=\"" << (precise ? "true" : "false") << "\"; "
+        const auto query = [&](ui64 limit, bool adaptive, ui32 probes) -> TString {
+            return TStringBuilder()
                 << "PRAGMA ydb.HNSWAdaptiveProbeRatio=\"" << (adaptive ? 1.15 : 0.0) << "\"; "
                 << "PRAGMA ydb.HNSWAdaptiveOneProbeEfSearch=\"" << (adaptive ? 100u : 0u) << "\"; "
                 << "PRAGMA ydb.KMeansTreeSearchTopSize=\"" << (adaptive ? 2u : probes) << "\"; DECLARE $q AS String; "
                 << "SELECT pk FROM `/Root/HnswPrecise` VIEW vidx "
                 << "ORDER BY Knn::EuclideanDistance(emb, $q) LIMIT " << limit << ";";
         };
-        const auto run = [&](bool precise, ui64 limit = 1, bool adaptive = false, ui32 probes = 1) {
+        const auto run = [&](ui64 limit = 1, bool adaptive = false, ui32 probes = 1) {
             expectedPostingEf = adaptive ? 100 : 15;
             allowPostingFallback = adaptive && limit > 1;
-            return kikimr.RunCall([&] { return session.ExecuteDataQuery(query(precise, limit, adaptive, probes),
+            return kikimr.RunCall([&] { return session.ExecuteDataQuery(query(limit, adaptive, probes),
                 TTxControl::BeginTx(TTxSettings::SnapshotRO()).CommitTx(),
                 targetParams, statsSettings).ExtractValueSync(); });
         };
         bool ready = false;
         for (ui32 attempt = 0; attempt < 30; ++attempt) {
-            const auto result = run(false);
+            const auto result = run();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             ui64 rows = 0;
             for (const auto& phase : NYdb::TProtoAccessor::GetProto(*result.GetStats()).query_phases()) {
@@ -427,25 +426,21 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
                     }
                 }
             }
-            if (rows == (Split ? 2u : 1u)) {
+            if (rows == 1) {
                 ready = true;
                 break;
             }
             runtime->SimulateSleep(TDuration::MilliSeconds(100));
         }
         UNIT_ASSERT_C(ready, "HNSW graphs did not become ready");
-        for (const bool precise : {false, true, false}) {
-            const auto result = run(precise);
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)),
-                TStringBuilder() << "[[" << expectedPk << "u]]");
-            // A parent-only prefix range used to also select the graph just
-            // before (parent, NULL, NULL). Precise routing must skip that graph,
-            // including with composite nullable primary keys.
-            AssertTableReads(result, posting, Split && !precise ? 2u : 1u);
-        }
+        const auto routed = run();
+        UNIT_ASSERT_C(routed.IsSuccess(), routed.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(routed.GetResultSet(0)),
+            TStringBuilder() << "[[" << expectedPk << "u]]");
+        // The default routing skips the shard before (parent, NULL, NULL).
+        AssertTableReads(routed, posting, 1u);
         for (const bool adaptive : {false, true, false}) {
-            const auto result = run(true, 1, adaptive, 2);
+            const auto result = run(1, adaptive, 2);
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)),
                 TStringBuilder() << "[[" << expectedPk << "u]]");
@@ -464,7 +459,7 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
             }
         }
         for (const bool adaptive : {false, true}) {
-            const auto all = run(true, 128, adaptive, Split ? 2 : 1);
+            const auto all = run(128, adaptive, Split ? 2 : 1);
             UNIT_ASSERT_C(all.IsSuccess(), all.GetIssues().ToString());
             // Selected graphs may include rows from several clusters.
             // If one split graph cannot fill K, adaptation restores the
@@ -482,7 +477,7 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(HnswIndexViewSkipsClusterTraversal, EnableVectorSearchActor) {
+    Y_UNIT_TEST_TWIN(HnswIndexViewRoutesByDefault, EnableVectorSearchActor) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableVectorSearchActor(EnableVectorSearchActor);
         appConfig.MutableMemoryControllerConfig()->SetSharedCacheMinBytes(64_MB);
@@ -550,7 +545,7 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         auto observer = runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvDataShard::TEvRead::EventType) {
                 const auto& read = ev->Get<TEvDataShard::TEvRead>()->Record;
-                if (read.HasVectorTopK()) {
+                if (read.HasVectorTopK() && read.GetVectorTopK().GetColumn() != 2) {
                     observedEfSearch.emplace_back(read.GetVectorTopK().GetHnswEfSearch(), expectedEfSearch);
                     ++vectorReads;
                     // The level read ranks column 2; the covered posting read
@@ -593,8 +588,6 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
                 ui64 rowsRead = 0;
                 for (const auto& phase : NYdb::TProtoAccessor::GetProto(*result.GetStats()).query_phases()) {
                     for (const auto& access : phase.table_access()) {
-                        UNIT_ASSERT_C(!access.name().EndsWith("/indexImplLevelTable"),
-                            "hnsw VIEW must not traverse k-means clusters");
                         if (access.name() == posting) {
                             rowsRead += access.reads().rows();
                         }
@@ -609,46 +602,38 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
             UNIT_ASSERT_C(accelerated, "VIEW vidx did not use its partition-local HNSW graph");
             UNIT_ASSERT_GT(vectorReads, readsBefore);
         }
-        // Routing is an explicit quality/performance choice. It must traverse
-        // the centroids only for the requesting query, including when the
-        // general vector-search actor setting is disabled.
+        // A query without routing pragmas traverses the level table.
         expectedEfSearch = 15;
-        for (const bool routing : {true, false}) {
-            for (const bool fuse : {false, true}) {
-                checkRoutedPosting = routing;
-                const TString query = TStringBuilder()
-                    << "PRAGMA ydb.HNSWFuseTopSort = \"" << (fuse ? "true" : "false") << "\"; "
-                    << "PRAGMA ydb.HNSWPreciseShardRouting = \"" << (fuse ? "true" : "false") << "\"; "
-                    << (routing ? "PRAGMA ydb.HNSWUseClusterRouting = \"true\"; " : "")
-                    << "PRAGMA ydb.KMeansTreeSearchTopSize = \"1\"; "
-                    << "$q = Knn::ToBinaryStringFloat([1000.0f, 32.0f]); "
-                    << "SELECT pk FROM `/Root/HnswView` VIEW vidx "
-                    << "ORDER BY Knn::EuclideanDistance(emb, $q) LIMIT 1;";
-                const auto result = kikimr.RunCall([&] {
-                    return session.ExecuteDataQuery(query,
-                        TTxControl::BeginTx(TTxSettings::SnapshotRO()).CommitTx(),
-                        TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Basic)).ExtractValueSync();
-                });
-                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-                UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)), "[[96u]]");
-                ui64 centroidRows = 0;
-                for (const auto& phase : NYdb::TProtoAccessor::GetProto(*result.GetStats()).query_phases()) {
-                    for (const auto& access : phase.table_access()) {
-                        if (access.name().EndsWith("/indexImplLevelTable")) {
-                            centroidRows += access.reads().rows();
-                        }
+        checkRoutedPosting = true;
+        for (const bool fuse : {false, true}) {
+            const TString query = TStringBuilder()
+                << "PRAGMA ydb.HNSWFuseTopSort = \"" << (fuse ? "true" : "false") << "\"; "
+                << "PRAGMA ydb.KMeansTreeSearchTopSize = \"1\"; "
+                << "$q = Knn::ToBinaryStringFloat([1000.0f, 32.0f]); "
+                << "SELECT pk FROM `/Root/HnswView` VIEW vidx "
+                << "ORDER BY Knn::EuclideanDistance(emb, $q) LIMIT 1;";
+            const auto result = kikimr.RunCall([&] {
+                return session.ExecuteDataQuery(query,
+                    TTxControl::BeginTx(TTxSettings::SnapshotRO()).CommitTx(),
+                    TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Basic)).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)), "[[96u]]");
+            ui64 centroidRows = 0;
+            for (const auto& phase : NYdb::TProtoAccessor::GetProto(*result.GetStats()).query_phases()) {
+                for (const auto& access : phase.table_access()) {
+                    if (access.name().EndsWith("/indexImplLevelTable")) {
+                        centroidRows += access.reads().rows();
                     }
                 }
-                UNIT_ASSERT_VALUES_EQUAL(centroidRows > 0, routing);
             }
+            UNIT_ASSERT_GT(centroidRows, 0u);
         }
         // Routing chooses graphs, rather than filtering the selected graph's
         // rows to one cluster. K larger than that cluster must still return
         // all rows in this single graph, including the other cluster.
-        checkRoutedPosting = true;
         const auto routedAll = kikimr.RunCall([&] {
             return session.ExecuteDataQuery(Q_(R"(
-                PRAGMA ydb.HNSWUseClusterRouting = "true";
                 PRAGMA ydb.KMeansTreeSearchTopSize = "1";
                 $q = Knn::ToBinaryStringFloat([1000.0f, 32.0f]);
                 SELECT pk FROM `/Root/HnswView` VIEW vidx
@@ -721,7 +706,6 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         UNIT_ASSERT_C(query.IsSuccess(), query.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(query.GetResultSet(0)), "[[1]]");
         const auto routedQuery = kikimr.RunCall([&] { return session.ExecuteDataQuery(TStringBuilder()
-            << "PRAGMA ydb.HNSWUseClusterRouting=\"true\"; "
             << "$q = Knn::ToBinaryStringFloat([-1.0f, 0.0f]); SELECT pk FROM `/Root/HnswAutomatic` VIEW idx "
             << (Prefixed ? "WHERE prefix=1u " : "")
             << "ORDER BY Knn::CosineDistance(emb, $q) LIMIT 1;",

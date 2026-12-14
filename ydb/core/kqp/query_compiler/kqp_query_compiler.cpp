@@ -3266,10 +3266,10 @@ private:
             proto.SetOverlapClusters(kmeansDesc.GetSettings().overlap_clusters());
             const bool unprefixedHnsw = indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw
                 && indexDesc->KeyColumns.size() == 1;
-            const bool shardRouting = unprefixedHnsw && Config->HNSWUseClusterRouting.Get().GetOrElse(false);
-            proto.SetFullRangeHnsw(unprefixedHnsw && !shardRouting);
-            proto.SetHnswShardRouting(shardRouting);
-            proto.SetHnswPreciseShardRouting(shardRouting && Config->HNSWPreciseShardRouting.Get().GetOrElse(false));
+            // Older workers use the full-range path when they ignore the routing fields.
+            proto.SetFullRangeHnsw(unprefixedHnsw);
+            proto.SetHnswShardRouting(unprefixedHnsw);
+            proto.SetHnswPreciseShardRouting(unprefixedHnsw);
             proto.SetLevels(std::max<ui32>(1, kmeansDesc.GetSettings().levels()));
 
             const bool withOverlap = kmeansDesc.GetSettings().overlap_clusters() > 1;

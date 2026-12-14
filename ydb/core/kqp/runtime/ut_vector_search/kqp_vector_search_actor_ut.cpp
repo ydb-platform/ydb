@@ -230,6 +230,7 @@ namespace NKikimr::NKqp {
 
             TSettingsBuilder& HnswShardRouting() {
                 Settings.SetHnswShardRouting(true);
+                Settings.SetFullRangeHnsw(true);
                 return *this;
             }
 
@@ -799,6 +800,7 @@ namespace NKikimr::NKqp {
             // Unless a test is about an error, an error is a failure: tests that only assert
             // that no rows came out would otherwise stay green if the actor failed the search.
             bool ExpectErrors = false;
+            bool EnableHnswIndex = true;
         };
 
         class TSearchEnv {
@@ -808,7 +810,7 @@ namespace NKikimr::NKqp {
                 , ExpectErrors(options.ExpectErrors)
                 , TargetVector(options.Input.empty() ? TString() : options.Input.front().Target)
             {
-                Runtime.Initialize(TAppPrepare().Unwrap());
+                Runtime.Initialize(TAppPrepare().SetEnableHnswIndex(options.EnableHnswIndex).Unwrap());
                 // Every Pump ends with an empty queue, which DispatchEvents answers by waiting
                 // in 10ms steps until this timeout expires (60s by default) and then throwing.
                 // No event here comes from a real thread -- Send is delivered inline, the rest
@@ -1310,6 +1312,27 @@ namespace NKikimr::NKqp {
             }
         }
 
+        Y_UNIT_TEST(HnswShardRoutingFallsBackWhenHnswIsDisabled) {
+            TSearchEnv env(TSettingsBuilder().HnswShardRouting().Covered().TopK(1).Build(),
+                {.EnableHnswIndex = false});
+            env.Poll();
+
+            UNIT_ASSERT_VALUES_EQUAL(env.CreatedReads(EReadKind::Level), 0u);
+            const auto& settings = env.ObservedRead(EReadKind::Posting)->Settings;
+            UNIT_ASSERT(settings.HasFullRange());
+            UNIT_ASSERT(!settings.GetHnswShardRouting());
+        }
+
+        Y_UNIT_TEST(HnswAdaptiveSingleProbeKeepsLevelPushdown) {
+            TSearchEnv env(TSettingsBuilder().HnswShardRouting().HnswPreciseShardRouting()
+                .Covered().TopK(1).LevelTop(1).EfSearch(70).EuclideanMetric().AdaptiveHnsw(1.15).Build());
+            env.Poll();
+
+            const auto& level = env.ObservedRead(EReadKind::Level)->Settings;
+            UNIT_ASSERT(level.HasVectorTopK());
+            UNIT_ASSERT_VALUES_EQUAL(level.GetVectorTopK().GetLimit(), 1u);
+        }
+
         Y_UNIT_TEST(HnswShardRoutingFallsBackWithoutCentroids) {
             TSearchEnv env(TSettingsBuilder().HnswShardRouting().Covered().TopK(1).Build());
             env.Poll();
@@ -1410,7 +1433,10 @@ namespace NKikimr::NKqp {
                         case 0: settings.SetHnswAdaptiveProbeRatio(0); break;
                         case 1: settings.SetHnswAdaptiveProbeRatio(std::numeric_limits<double>::quiet_NaN()); break;
                         case 2: settings.SetHnswAdaptiveProbeRatio(std::numeric_limits<double>::infinity()); break;
-                        case 3: settings.SetHnswShardRouting(false); break;
+                        case 3:
+                            settings.SetHnswShardRouting(false);
+                            settings.SetFullRangeHnsw(false);
+                            break;
                         case 4: settings.SetHnswPreciseShardRouting(false); break;
                     }
                     CheckAdaptiveParents(std::move(settings), {{10, NearVec}, {11, FarVec}}, {10, 11}, 70, cached);

@@ -12136,6 +12136,115 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         blocked.Stop().Unblock();
     }
 
+    Y_UNIT_TEST(TestReassignTabletsWithExternalBoot) {
+        TTestBasicRuntime runtime(2, false);
+        Setup(runtime, true, 3);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 owner = MakeTabletID(false, 1);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        const auto sender = runtime.AllocateEdgeActor();
+        const auto bootOwner = runtime.AllocateEdgeActor(1);
+        const auto boot = [&](ui64 tabletId) {
+            runtime.SendToPipe(hiveTablet, bootOwner, new TEvHive::TEvInitiateTabletExternalBoot(tabletId),
+                1, GetPipeConfigWithRetries());
+            return runtime.GrabEdgeEventRethrow<TEvLocal::TEvBootTablet>(bootOwner)->Get()->Record;
+        };
+
+        THashMap<ui64, NKikimrLocal::TEvBootTablet> initialBoots;
+        for (ui64 i = 0; i < 2; ++i) {
+            auto create = MakeHolder<TEvHive::TEvCreateTablet>(owner, i, TTabletTypes::BlockStorePartition2,
+                TVector<TChannelBind>{GetChannelBind("def2"), GetChannelBind("def2"), GetChannelBind("def1")});
+            create->Record.SetTabletBootMode(NKikimrHive::TABLET_BOOT_MODE_EXTERNAL);
+            const ui64 tabletId = SendCreateTestTablet(runtime, hiveTablet, owner, std::move(create), 0, true);
+            SendLockTabletExecution(runtime, hiveTablet, tabletId, 1, NKikimrProto::OK, bootOwner);
+            initialBoots.emplace(tabletId, boot(tabletId));
+        }
+
+        // External owner (for example, NBS) owns these external boots, so Local does not report their startup to Hive.
+        ui32 bootRequests = 0;
+        auto bootObserver = runtime.AddObserver<TEvLocal::TEvBootTablet>([&](auto& ev) {
+            if (initialBoots.contains(ev->Get()->Record.GetInfo().GetTabletID())) {
+                ++bootRequests;
+            }
+        });
+        const auto hiveActor = ResolveTablet(runtime, hiveTablet);
+        TBlockEvents<TEvTabletBase::TEvBlockBlobStorageResult> blocked(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == hiveActor && initialBoots.contains(ev->Get()->TabletId);
+        });
+        auto request = std::make_unique<NHive::TEvReassignTablets::TEvCreateRequest>();
+        request->Record.SetStoragePool("def1");
+        request->Record.SetMaxInFlight(1);
+        runtime.SendToPipe(hiveTablet, sender, request.release(), 0, GetPipeConfigWithRetries());
+        const auto job = runtime.GrabEdgeEventRethrow<NHive::TEvReassignTablets::TEvCreateResponse>(sender)->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(job.GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(job.GetSelectedTablets(), initialBoots.size());
+
+        const auto get = [&] {
+            auto request = std::make_unique<NHive::TEvReassignTablets::TEvGetRequest>();
+            request->Record.SetReassignId(job.GetReassignId());
+            request->Record.SetHiveGeneration(job.GetHiveGeneration());
+            runtime.SendToPipe(hiveTablet, sender, request.release(), 0, GetPipeConfigWithRetries());
+            return runtime.GrabEdgeEventRethrow<NHive::TEvReassignTablets::TEvGetResponse>(sender)->Get()->Record;
+        };
+
+        THashSet<ui64> reassigned;
+        for (ui32 i = 0; i < initialBoots.size(); ++i) {
+            runtime.WaitFor("external tablet storage block", [&] { return !blocked.empty(); }, TDuration::Seconds(10));
+            runtime.SimulateSleep(TDuration::MilliSeconds(100));
+            UNIT_ASSERT_VALUES_EQUAL(blocked.size(), 1); // MaxInFlight also applies to external tablets.
+            const ui64 tabletId = blocked.front()->Get()->TabletId;
+            UNIT_ASSERT(reassigned.insert(tabletId).second);
+            const auto running = get();
+            UNIT_ASSERT_VALUES_EQUAL(running.GetStatus(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT(!running.GetReady());
+            UNIT_ASSERT_VALUES_EQUAL(running.GetCompletedTablets(), i);
+
+            runtime.SendToPipe(hiveTablet, bootOwner, new TEvHive::TEvInitiateTabletExternalBoot(tabletId),
+                1, GetPipeConfigWithRetries());
+            const auto reply = runtime.GrabEdgeEventRethrow<TEvHive::TEvBootTabletReply>(bootOwner);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NKikimrProto::TRYLATER);
+
+            blocked.Unblock(1);
+            runtime.SimulateSleep(TDuration::MilliSeconds(100));
+            UNIT_ASSERT_VALUES_EQUAL(GetHiveTabletInfo(runtime, hiveTablet, tabletId, sender).GetState(),
+                static_cast<ui32>(NHive::ETabletState::ReadyToWork));
+            // For external tablets we receive restart notifications earlier (when their storage is successfully blocked).
+            // This is not an actual restart, but it's the best we can do for external tablets.
+            UNIT_ASSERT_VALUES_EQUAL(get().GetCompletedTablets(), i + 1);
+        }
+
+        const auto completed = get();
+        UNIT_ASSERT_VALUES_EQUAL(completed.GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(completed.GetReady());
+        UNIT_ASSERT(!completed.GetCancelled());
+        UNIT_ASSERT_VALUES_EQUAL(completed.GetCompletedTablets(), initialBoots.size());
+        UNIT_ASSERT_VALUES_EQUAL(bootRequests, 0);
+
+        for (const auto& [tabletId, before] : initialBoots) {
+            // Externally booted tablets are expected to be booted _some time_ in the future.
+            // It's OK to boot them here while we already have restart notification.
+            const auto after = boot(tabletId);
+            UNIT_ASSERT_VALUES_EQUAL(after.GetInfo().GetTabletID(), tabletId);
+            UNIT_ASSERT_VALUES_EQUAL(after.GetInfo().GetTabletType(), TTabletTypes::BlockStorePartition2);
+            UNIT_ASSERT_GT(after.GetSuggestedGeneration(), before.GetSuggestedGeneration());
+            UNIT_ASSERT_VALUES_EQUAL(after.GetInfo().ChannelsSize(), 3);
+            for (ui32 channel : {0, 1}) {
+                UNIT_ASSERT_VALUES_EQUAL(after.GetInfo().GetChannels(channel).SerializeAsString(),
+                    before.GetInfo().GetChannels(channel).SerializeAsString());
+            }
+            const auto& history = after.GetInfo().GetChannels(2).GetHistory();
+            UNIT_ASSERT_VALUES_EQUAL(history.size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(history[0].SerializeAsString(),
+                before.GetInfo().GetChannels(2).GetHistory(0).SerializeAsString());
+            UNIT_ASSERT_GT(history[1].GetFromGeneration(), before.GetSuggestedGeneration());
+            UNIT_ASSERT_LE(history[1].GetFromGeneration(), after.GetSuggestedGeneration());
+            const auto info = GetHiveTabletInfo(runtime, hiveTablet, tabletId, sender);
+            UNIT_ASSERT_VALUES_EQUAL(info.GetNodeID(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(ActorIdFromProto(info.GetLockedToActor()), bootOwner);
+        }
+    }
+
     Y_UNIT_TEST(TestStopReassignTablets) {
         TTestBasicRuntime runtime(1, false);
         Setup(runtime, true, 3);

@@ -35,7 +35,7 @@ Before following the recipe:
 
 If a backup is selected for the initial transfer, prepare the source resources **before creating replication**:
 
-1. Account for the source serving the application, writing changes to CDC, and creating a backup at the same time. Allow **more than twice** the IOPS and disk bandwidth of the source's peak load without CDC.
+1. Account for the source serving the application, writing changes to CDC, and creating a backup at the same time. Provision **twice** the IOPS and disk bandwidth of the source's peak load without CDC.
 1. Keep **25–30% of CPU and memory free** at peak load. Check the load of individual nodes. If there is not enough headroom, increase resources before starting.
 
 Calculate backup storage capacity separately from space for tables and changefeeds.

@@ -44,7 +44,7 @@ The `source.example.com:2135` address in the example is the source endpoint. The
 
 The example explicitly selects the `'UNLIMITED'` availability period, which is also the default. For a finite period, specify a positive value of type `Interval`, for example, `AVAILABILITY_PERIOD = Interval('PT48H')`. This parameter cannot be changed using `ALTER ASYNC REPLICATION` after creation.
 
-Replication is created in the `PAUSED` state and prepares changefeeds on the source without exporting initial data. It may create `replica_table` in the `WAITING_IMPORT` state in advance. Import loads data into the prepared table; do not drop or recreate it manually.
+Replication is created in the `PAUSED` state and prepares changefeeds on the source without exporting initial data. With the parameters shown in the example (`INITIAL_SCAN = FALSE`, replication state `PAUSED`), it creates the destination table `replica_table` in the `WAITING_IMPORT` state for the subsequent import. Import loads data into the prepared table; do not drop or recreate it manually.
 
 ## 2. Wait for the Changefeeds to Be Ready {#wait-for-changefeeds}
 

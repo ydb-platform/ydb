@@ -107,7 +107,7 @@ Both methods require reading the source data and writing it to the target. Their
 | Network transfer | Initial data is transferred from the source changefeeds to the target | Data is transferred from the source to S3 and then from S3 to the target; export compression can reduce the transfer volume |
 | Setup and operation | Synchronization starts automatically when replication is created | Requires S3 storage, separate backup and restore operations, checking their completion, and starting replication |
 
-[Choosing an initial synchronization method](../recipes/async-replication/index.md#initial-sync).
+For recommendations based on data volume, see [Choosing an initial synchronization method](../recipes/async-replication/index.md#initial-sync).
 
 ### Change Data Replication {#replication-of-changes}
 
@@ -152,7 +152,7 @@ replication-scope preserves the original section address and is linked from the 
 * {{ ydb-short-name }} supports the following types of replicated objects:
 
   * [row-based tables](datamodel/table.md#row-oriented-tables), including those with synchronous secondary indexes (unique indexes are supported; vector indexes are excluded)
-  * [user topics](datamodel/topic.md), explicitly specified when replication is created, with the `EnableTopicReplication` flag enabled and the `ROW` consistency level. Auto-partitioning must be disabled; all partitions must be active, have consecutive IDs starting at zero, and have no parent or child partitions
+  * [user topics](datamodel/topic.md), explicitly specified when replication is created, with the `ROW` consistency level, if topic replication support is enabled in the cluster configuration. Auto-partitioning must be disabled; all partitions must be active, have consecutive IDs starting at zero, and have no parent or child partitions
   * [directories](datamodel/dir.md)
 
     {{ ydb-short-name }} will replicate all row-based tables that are located in the given directories and subdirectories at the time the asynchronous replication instance is created.
@@ -172,9 +172,7 @@ Possible errors during asynchronous replication can be grouped into the followin
 
 {% note warning %}
 
-After fixing the cause of a critical error, you can resume asynchronous replication.
-
-[Error handling](../recipes/async-replication/migration.md#replication-overload).
+After fixing the cause of a critical error, you can resume asynchronous replication. For the procedure, see [Errors and stopping replication](../recipes/async-replication/migration.md#replication-overload).
 
 {% endnote %}
 
@@ -206,9 +204,7 @@ The change commit interval directly affects the barrier emission interval in the
 
 ## Asynchronous Replication Completion {#done}
 
-After the replication process is completed, replicas become available both for reading and writing.
-
-[Verifying readiness for cutover](../recipes/async-replication/migration.md#readiness).
+After replication is completed, replicas become available both for reading and writing. Before completion, stop writes to the source and verify that the remaining changes have been applied, as described in [Verifying readiness for cutover](../recipes/async-replication/migration.md#readiness).
 
 {% note info %}
 

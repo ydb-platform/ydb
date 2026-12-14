@@ -185,6 +185,15 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         UNIT_ASSERT(!ahead->Get()->IsSuccess());
         UNIT_ASSERT_STRING_CONTAINS(ahead->Get()->Error, "unexpected destination partition");
 
+        auto fixed = MakeTopicDescription({.Name = "FixedDst"});
+        UNIT_ASSERT_VALUES_EQUAL(env.CreateTopic("/Root", *fixed), NMsgBusProxy::MSTATUS_OK);
+        fixed->SetName("FixedSrc");
+        fixed->SetTotalGroupCount(2);
+        UNIT_ASSERT_VALUES_EQUAL(env.CreateTopic("/Root", *fixed), NMsgBusProxy::MSTATUS_OK);
+        const auto missingRoot = checkSwitchover("/Root/FixedSrc", "/Root/FixedDst");
+        UNIT_ASSERT(!missingRoot->Get()->IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(missingRoot->Get()->Error, "missing root partition 1");
+
         // Discovery must let a switchover graph reach the creator's compatibility check.
         for (const bool switchover : {false, true}) {
             NKikimrReplication::TReplicationConfig config;

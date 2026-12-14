@@ -708,6 +708,15 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             sourceById.erase(it);
         }
 
+        // Split replay can create missing children, but never a missing root.
+        for (const auto& [id, partition] : sourceById) {
+            if (partition->GetParentPartitionIds().empty()) {
+                error = TStringBuilder() << "Topic switchover partition graph mismatch: destination is missing root partition "
+                    << id;
+                return false;
+            }
+        }
+
         return true;
     }
 

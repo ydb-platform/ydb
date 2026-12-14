@@ -58,7 +58,7 @@ namespace NActors {
         , ThreadsAffinity(affinity)
     {
         if (useRingQueue) {
-            Activations.emplace<TRingActivationQueueV4>(threads);
+            Activations.emplace<TRingActivationQueueV6>(threads);
         } else {
             Activations.emplace<TUnorderedCacheActivationQueue>();
         }

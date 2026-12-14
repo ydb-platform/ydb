@@ -35,6 +35,22 @@ public:
 
         TableGeneration = pqConfig.GetTopicsAreFirstClassCitizen() ? ESourceIdTableGeneration::PartitionMapping
                                                                    : ESourceIdTableGeneration::SrcIdMeta2;
+<<<<<<< HEAD
+=======
+
+        const bool mappingByIdEnabled = TopicId != 0 && AppData(ctx)->FeatureFlags.GetEnableTopicSourceIdMappingById();
+
+        const TString topicUniqueId = pqConfig.GetTopicsAreFirstClassCitizen()
+            ? ToString(TopicId)
+            : ToString(OwnerId) + "+" + ToString(TopicId);
+        TopicKey = mappingByIdEnabled ? topicUniqueId : TopicName;
+        // The fallback to the legacy name-based key is required only when the Id was
+        // back-filled by an alter on a pre-existing topic (IdTxStep != 0, the sentinel 0
+        // means the Id was set at create) and only during the transition window.
+        LegacyKeySelectEnabled = mappingByIdEnabled && IdTxStep != 0
+            && TAppData::TimeProvider->Now() - TInstant::MilliSeconds(IdTxStep) < NPQ::SourceIdMappingTtl;
+
+>>>>>>> 9cc0d24dd98 (topic async replication minor fixes (#62679))
         try {
             EncodedSourceId = NSourceIdEncoding::EncodeSrcId(
                         TopicHashName, sourceId, TableGeneration

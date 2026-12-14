@@ -4131,7 +4131,6 @@ void TPartition::OnProcessTxsAndUserActsWriteComplete(const TActorContext& ctx) 
         LastOffsetsSnapshotSentTime = ctx.Now();
     } else if (!changedUsers.empty()) {
         SendDataToReplicationConsumers(ctx, false, changedUsers);
-        LastOffsetsSnapshotSentTime = ctx.Now();
     }
 
     ChangeConfigActs.clear();

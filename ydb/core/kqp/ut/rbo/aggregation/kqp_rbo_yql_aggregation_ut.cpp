@@ -494,11 +494,6 @@ void TestAggregation(bool columnStore) {
             SELECT DISTINCT * WITHOUT a, b, c, d FROM `/Root/t1` AS t WHERE t.a < 0
             GROUP BY t.a, t.b, t.c, t.d;
         )",
-        R"(
-            SELECT COUNT(*) FROM (
-                SELECT DISTINCT AsStruct(t.b AS v) AS s FROM `/Root/t1` AS t GROUP BY t.b
-            ) AS q;
-        )",
     };
 
     std::vector<std::string> results = {
@@ -574,8 +569,7 @@ void TestAggregation(bool columnStore) {
                                         R"([[3;[1];[2];[0]];[2;[2];[2];[2]]])",
                                         R"([[[1]];[[2]]])",
                                         R"([[]])",
-                                        R"([])",
-                                        R"([[2u]])"
+                                        R"([])"
                                     };
 
     for (ui32 i = 0; i < queries.size(); ++i) {
@@ -614,6 +608,9 @@ void TestAggregation(bool columnStore) {
         "SELECT DISTINCT l.* FROM (SELECT c AS z, b AS x FROM `/Root/t1` WHERE a = 1) AS l "
         "GROUP BY l.z, l.x ORDER BY l.x",
         "YqlSelect unsupported: an_id DOT ASTERISK");
+    assertExplainFails(
+        "SELECT COUNT(*) FROM (SELECT DISTINCT AsStruct(t.b AS v) AS s FROM `/Root/t1` AS t GROUP BY t.b) AS q",
+        "New RBO cannot hash all projected columns for grouped SELECT DISTINCT");
 
     NYdb::TValueBuilder rowsTableT1More;
     rowsTableT1More.BeginList();

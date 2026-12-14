@@ -2942,7 +2942,7 @@ function onFreshDataLong(result) {
                 if (old_node) {
                     nodeElement = old_node.NodeElement;
                 } else {
-                    nodeElement = $('<tr id="node' + node.Id + '"><td><a href="?TabletID=' + hiveId + '&page=NodeInfo&node=' + node.Id + '" title="Node info">' + node.Id + '</a></td>'
+                    nodeElement = $('<tr id="node' + node.Id + '"><td></td>'
                         + '<td></td>'
                         + '<td></td>'
                         + '<td></td>'
@@ -2952,10 +2952,11 @@ function onFreshDataLong(result) {
                         + '<td style="text-align:center"><span role="button" tabindex="0" title="Kick tablets on this node" onclick="kickNode(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-transfer"></span></td>'
                         + '<td style="text-align:center"><span role="button" tabindex="0" title="Drain this node" onclick="drainNode(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-log-out"></span></td>'
                         + '</tr>').appendTo('#node_table > tbody').get(0);
-                    $(nodeElement.cells[0]).append('<br>', $('<a>', {
+                    $('<a>', {
                         href: nodeViewerBase + node.Id + '/internal',
-                        text: 'HTTP viewer'
-                    }));
+                        title: 'HTTP viewer',
+                        text: node.Id
+                    }).appendTo(nodeElement.cells[0]);
                     nodeElement.cells[1].innerHTML = nodeMonitoringLink(node);
                     nodeElement.cells[2].textContent = node.DataCenter || '';
                 }

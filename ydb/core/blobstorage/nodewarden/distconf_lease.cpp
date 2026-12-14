@@ -108,7 +108,7 @@ namespace NKikimr::NStorage {
 
         NKikimrBlobStorage::TEvNodeConfigBeat record;
         record.SetSeq(seq);
-        record.SetRootGuid(BeatRootGuid);
+        record.SetRootGuid(Scepter->Id);
         record.SetRootConfigGeneration(StorageConfig->GetGeneration());
         record.MutableGrants()->CopyFrom(beat.Grants);
         if (record.GetRootConfigGeneration() >= GetNewestKnownConfigGeneration()) { // the root acks its beat too
@@ -166,7 +166,7 @@ namespace NKikimr::NStorage {
             if (!record.NodeIdsSize()) {
                 // nothing to relay
             } else if (Scepter) {
-                if (const auto beat = Beats.find(record.GetSeq()); beat != Beats.end() && record.GetRootGuid() == BeatRootGuid) {
+                if (const auto beat = Beats.find(record.GetSeq()); beat != Beats.end() && record.GetRootGuid() == Scepter->Id) {
                     for (const ui32 nodeId : record.GetNodeIds()) {
                         CountBeatAck(beat->second, nodeId);
                     }
@@ -355,59 +355,57 @@ namespace NKikimr::NStorage {
         // the quorum of the new config may share no node with the beats confirmed by the quorum of the current one, as
         // the layout of the drives may change, so it is to have the quorum of the current config too; only the drives
         // having the proposal persisted count, as only their nodes refuse the beats of the roots of older configs for sure
-        for (const auto *config : {StorageConfig.get(), base}) {
-            if (config && !GetGrantKeys(*config).empty() && !HasDiskQuorumInAnyPile(*config, drives, *Cfg)) {
-                if (out) {
-                    *out << " pile-leases:no-quorum-of-generation:" << config->GetGeneration();
-                }
-                return false;
+        auto check = [&](const auto& config) {
+            if (GetGrantKeys(config).empty() || HasDiskQuorumInAnyPile(config, drives, *Cfg)) {
+                return true;
             }
-        }
-        return true;
+            if (out) {
+                *out << " pile-leases:no-quorum-of-generation:" << config.GetGeneration();
+            }
+            return false;
+        };
+        return check(*StorageConfig) && (!base || base == StorageConfig.get() || check(*base));
     }
 
-    std::vector<ui64> TDistributedConfigKeeper::GetRetiredGrantKeys(const NKikimrBlobStorage::TStorageConfig& config,
+    THashSet<ui64> TDistributedConfigKeeper::GetRetiredGrantKeys(const THashSet<ui64>& kept,
             const NKikimrBlobStorage::TStorageConfig *base) const {
-        const THashSet<ui64> kept = GetGrantKeys(config);
-        std::vector<ui64> res;
-        for (const auto *item : {StorageConfig.get(), base}) {
-            for (const ui64 key : item ? GetGrantKeys(*item) : THashSet<ui64>()) {
-                if (!kept.contains(key)) {
-                    res.push_back(key);
-                }
+        auto retired = GetGrantKeys(*StorageConfig);
+        if (base && base != StorageConfig.get()) {
+            for (const ui64 key : GetGrantKeys(*base)) {
+                retired.insert(key);
             }
         }
-        return res;
-    }
-
-    bool TDistributedConfigKeeper::RetiresGrants(const NKikimrBlobStorage::TStorageConfig& config,
-            const NKikimrBlobStorage::TStorageConfig *parent) const {
-        if (!parent) {
-            return StorageConfig->GetClusterStateDetails().HasLocalGetBlock() ||
-                config.GetClusterStateDetails().HasLocalGetBlock();
+        for (const ui64 key : kept) {
+            retired.erase(key);
         }
-        return !GetRetiredGrantKeys(config, parent).empty();
+        return retired;
     }
 
     std::optional<TMonotonic> TDistributedConfigKeeper::GetRecoveredRetirement(
-            const NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TStorageConfig& parent,
+            const NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TStorageConfig *parent,
             std::span<TSuccessfulDisk> drives) {
+        // Even a proposal keeping every grant can change the drive layout. Older roots must lose their beat quorum.
+        if ((!parent && (StorageConfig->GetClusterStateDetails().HasLocalGetBlock() ||
+                config.GetClusterStateDetails().HasLocalGetBlock())) || !HasPileLeaseQuorum(parent, drives, nullptr)) {
+            RecoveredRetirement.reset();
+            return std::nullopt;
+        }
+        auto retired = GetRetiredGrantKeys(GetGrantKeys(config), parent);
+        if (retired.empty()) {
+            RecoveredRetirement.reset();
+            return TMonotonic::Zero();
+        }
         // the nodes reporting the proposal found on their drives acknowledge no beats of the roots of older configs since
         // they have read it, which is before now; when they make the quorum the nodes accepting the proposition are to
         // make, the beats that may still get confirmed have been made before now too, and this root makes no more of the
         // ones extending the grants it retires, as the nodes may restart and forget the proposal meanwhile
-        if (!HasPileLeaseQuorum(&parent, drives, nullptr)) {
-            RecoveredRetirement.reset(); // the wait starts anew once they make it again
-            return std::nullopt;
-        }
         const TStorageConfigMeta meta(config);
         if (!RecoveredRetirement || RecoveredRetirement->Proposal != meta) {
             const TMonotonic now = TActivationContext::Monotonic();
-            const std::vector<ui64> retired = GetRetiredGrantKeys(config, &parent);
             RecoveredRetirement = TRecoveredRetirement{
                 .Proposal = meta,
-                .Grants = {retired.begin(), retired.end()},
-                .Until = Max(GetLeaseHorizon(now), GetPileLeaseRetirement(retired)),
+                .Grants = std::move(retired),
+                .Until = GetLeaseHorizon(now),
             };
             YDB_LOG_INFO("Recovered proposal waits for pile leases of the grants it retires to run out",
                 {"marker", "NWDC95"},
@@ -420,7 +418,7 @@ namespace NKikimr::NStorage {
     TMonotonic TDistributedConfigKeeper::GetPileLeaseGate(const TProposition& proposition,
             const TEvGather::TProposeStorageConfig& res) const {
         const THashSet<ui64> kept = GetGrantKeys(proposition.StorageConfig);
-        std::vector<ui64> retired = GetRetiredGrantKeys(proposition.StorageConfig, proposition.Base.get());
+        auto retired = GetRetiredGrantKeys(kept, proposition.Base.get());
 
         // the leases from the beats the nodes accepting the proposition have acknowledged (see HasPileLeaseQuorum)
         const TMonotonic now = TActivationContext::Monotonic();
@@ -436,7 +434,7 @@ namespace NKikimr::NStorage {
                 if (!item.GetEpoch()) {
                     anyGrant = Max(anyGrant.value_or(TDuration::Zero()), remaining);
                 } else if (!kept.contains(key)) {
-                    retired.push_back(key);
+                    retired.insert(key);
                     gate = Max(gate, GetLeaseHorizon(now, remaining));
                 }
             }
@@ -453,12 +451,12 @@ namespace NKikimr::NStorage {
     }
 
     void TDistributedConfigKeeper::HandlePileLeaseGate(STATEFN_SIG) {
-        if (!CurrentProposition || CurrentProposition->GateCookie != ev->Cookie || !CurrentProposition->GatedGather) {
+        if (!CurrentProposition || CurrentProposition->ScatterCookie != ev->Cookie || !CurrentProposition->GatedGather) {
             return; // the proposition has been aborted meanwhile
         }
         auto res = std::move(*CurrentProposition->GatedGather);
         CurrentProposition->GatedGather.reset();
-        ProcessProposeStorageConfig(&res);
+        ProcessProposeStorageConfig(&res, /*afterLeaseGate=*/ true);
     }
 
 } // NKikimr::NStorage

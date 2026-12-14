@@ -487,10 +487,8 @@ namespace NKikimr::NStorage {
             std::vector<TNodeIdentifier> AddedOrChangedNodeIdentifiers; // identifiers of added nodes or changed endpoints
             // the gather having the quorum, held until the pile leases of the grants the config retires have run out
             std::optional<TEvGather::TProposeStorageConfig> GatedGather;
-            ui64 GateCookie = 0; // nonzero once the proposition has been held at the gate
         };
         std::optional<TProposition> CurrentProposition;
-        ui64 NextGateCookie = 1;
 
         std::shared_ptr<TScepter> Scepter;
         ui64 ScepterCounter = 1; // increased every time Scepter gets changed
@@ -679,7 +677,7 @@ namespace NKikimr::NStorage {
             std::optional<TString> selfAssemblyUUID, bool dryRun = false, bool allowConflictingGenerationAdvance = false,
             const NKikimrBlobStorage::TStorageConfig *collectionQuorumConfig = nullptr, bool bridgeFailover = false);
 
-        void ProcessProposeStorageConfig(TEvGather::TProposeStorageConfig *res);
+        void ProcessProposeStorageConfig(TEvGather::TProposeStorageConfig *res, bool afterLeaseGate = false);
         bool IsBelowKnownAppliedConfig(const NKikimrBlobStorage::TStorageConfig& config) const;
         bool IsConflictingGenerationAdvance(const TProposition& proposition) const;
         bool IsPropositionCurrent(const TProposition& proposition) const;
@@ -979,7 +977,6 @@ namespace NKikimr::NStorage {
         std::shared_ptr<const TDiskQuorumLayout> BeatQuorumLayout;
         TStorageConfigPtr BeatQuorumLayoutConfig; // the storage config the layout has been made of
         ui64 NextBeatSeq = 1;
-        const ui64 BeatRootGuid = RandomNumber<ui64>();
         bool BeatScheduled = false;
         THashMap<ui64, TMonotonic> LastBeatExtending; // grant key -> the moment of the last beat extending it
         THashSet<ui64> RetiringGrants; // not extended while the operation in progress retires them
@@ -1015,15 +1012,10 @@ namespace NKikimr::NStorage {
         bool HasPileLeaseQuorum(const NKikimrBlobStorage::TStorageConfig *base,
             std::span<std::tuple<TNodeIdentifier, TString, std::optional<ui64>>> drives, IOutputStream *out) const;
         // the grants of the current config and of the base the config doesn't keep
-        std::vector<ui64> GetRetiredGrantKeys(const NKikimrBlobStorage::TStorageConfig& config,
-            const NKikimrBlobStorage::TStorageConfig *base) const;
-        // whether the config retires grants of the current config or of its parent, which may be unknown
-        bool RetiresGrants(const NKikimrBlobStorage::TStorageConfig& config,
-            const NKikimrBlobStorage::TStorageConfig *parent) const;
-        // when the proposal found persisted, which retires grants, may be applied; none when the nodes having it can't
-        // tell the leases of these grants, and it is to be proposed again
+        THashSet<ui64> GetRetiredGrantKeys(const THashSet<ui64>& kept, const NKikimrBlobStorage::TStorageConfig *base) const;
+        // when the proposal found persisted may be applied, or none if it must be proposed again
         std::optional<TMonotonic> GetRecoveredRetirement(const NKikimrBlobStorage::TStorageConfig& config,
-            const NKikimrBlobStorage::TStorageConfig& parent,
+            const NKikimrBlobStorage::TStorageConfig *parent,
             std::span<std::tuple<TNodeIdentifier, TString, std::optional<ui64>>> drives);
         // when the config having got the quorum may go on, as far as the leases of the grants it retires are concerned
         TMonotonic GetPileLeaseGate(const TProposition& proposition, const TEvGather::TProposeStorageConfig& res) const;

@@ -20,12 +20,10 @@ namespace NKikimr::NStorage {
         TDiskQuorumLayout(const NKikimrBlobStorage::TStorageConfig& config, TBridgePileId singleBridgePileId,
             const TNodeWardenConfig& nwConfig);
 
-        TCounts MakeCounts() const;
+        // each successfully persisted drive counts once
+        TCounts MakeCounts(std::span<const TSuccessfulDisk> successful = {}) const;
         // counts every drive of the node, which is to be counted once
         void AddNode(ui32 nodeId, TCounts& counts) const;
-        // counts the drive, unless it is in counted already
-        void AddDrive(const TNodeIdentifier& node, const TString& path, THashSet<std::tuple<ui32, TString>>& counted,
-            TCounts& counts) const;
         // the quorum in every pile of the layout, or in the one given
         bool HasQuorum(const TCounts& counts, std::optional<TBridgePileId> pile = std::nullopt,
             IOutputStream *out = nullptr, const char *name = "") const;

@@ -197,6 +197,30 @@ namespace NBridgeTest {
         }
     };
 
+    struct TBlockReads {
+        TSet<ui32> Tablet, GroupFence;
+
+        TBlockReads(TFilterChain& chain, ui64 tabletId) {
+            chain.Add([this, tabletId](ui32, std::unique_ptr<IEventHandle>& ev) {
+                if (ev->GetTypeRewrite() == TEvBlobStorage::EvVGetBlock) {
+                    const auto& record = ev->Get<TEvBlobStorage::TEvVGetBlock>()->Record;
+                    const ui32 groupId = record.GetVDiskID().GetGroupID();
+                    if (record.GetTabletId() == tabletId) {
+                        Tablet.insert(groupId);
+                    } else if (record.GetTabletId() == BridgeGroupFenceTabletId) {
+                        GroupFence.insert(groupId);
+                    }
+                }
+                return true;
+            });
+        }
+
+        void Clear() {
+            Tablet.clear();
+            GroupFence.clear();
+        }
+    };
+
     // the tablet id and the group of the block written to a VDisk
     inline std::optional<std::pair<ui64, ui32>> GetVBlock(IEventHandle& ev) {
         if (ev.GetTypeRewrite() != TEvBlobStorage::EvVBlock) {

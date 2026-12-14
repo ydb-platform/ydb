@@ -43,7 +43,6 @@ namespace NKikimr::NStorage {
         bool RecoveryProposition = false;
         bool BridgeFailover = false;
         std::vector<ui64> RetiringGrants; // the root doesn't extend their pile leases while this operation runs
-        bool LeasesRetired = false; // the proposition restarted after the pile leases of the grants it retires have run out
         std::function<void()> OnLeasesRetired; // restarts the proposition then
 
     public: // Error handling
@@ -285,7 +284,7 @@ namespace NKikimr::NStorage {
         void StartPropositionImpl(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev,
                                   const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap);
         void Handle(TEvPrivate::TEvConfigProposed::TPtr ev);
-        bool RetirePileLeases(const NKikimrBlobStorage::TStorageConfig& proposed);
+        TMonotonic RetirePileLeases(const NKikimrBlobStorage::TStorageConfig& proposed);
         void WaitOutPileLeases(TMonotonic until, std::function<void()> callback);
         void HandleLeasesRetired();
 

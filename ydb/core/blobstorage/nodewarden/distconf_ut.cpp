@@ -9449,6 +9449,49 @@ selector_config: []
         return config;
     }
 
+    Y_UNIT_TEST(RecoveredLayoutChangeNeedsPileLeaseQuorum) {
+        TCommitConfirmationFixture fixture(true, 8);
+        auto& bridge = fixture.Runtime.GetAppDataBridgeConfig();
+        bridge.AddPiles()->SetName("pile0");
+        bridge.AddPiles()->SetName("pile1");
+        bridge.SetEnableLocalLeaseConfirmation(true);
+        const auto initial = MakeBridgeStorageConfig();
+        auto& current = fixture.Config;
+        current = MakeNextConfig(initial);
+        bool changed = false;
+        UNIT_ASSERT(!NStorage::UpdatePileRegistry(bridge, &current, &bridge, &bridge, &changed));
+        UNIT_ASSERT(!NStorage::TDistributedConfigKeeper::TransformConfigBeforeCommit(&current, initial));
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&current);
+        for (const auto& node : current.GetAllNodes()) {
+            fixture.Metadata(node.GetNodeId()).MutableCommittedStorageConfig()->CopyFrom(current);
+        }
+        fixture.Start(false, &bridge);
+
+        // Remove the unused drives of nodes 4 and 8. The third datacenter in each pile now has one drive
+        // instead of two. A proposal persisted in the first and third datacenters keeps both grants.
+        auto next = MakeNextConfig(current, current.GetGeneration() + 1);
+        auto *hosts = next.MutableBlobStorageConfig()->MutableDefineBox()->MutableHost();
+        hosts->DeleteSubrange(7, 1);
+        hosts->DeleteSubrange(3, 1);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&next);
+        UNIT_ASSERT(HasTestConfigQuorum(next, {1, 3, 5, 7}, &bridge, &current));
+        UNIT_ASSERT(!HasTestConfigQuorum(current, {1, 3, 5, 7}, &bridge));
+        auto collected = MakeCollectedConfigs(current, {1, 2, 3, 4, 5, 6, 7, 8});
+        AddCollectedConfig(collected, current, {1, 2, 3, 4, 5, 6, 7, 8});
+        AddCollectedConfig(collected, next, {1, 3, 5, 7}, false);
+        auto result = ProcessCollectedConfigs(fixture, collected, true);
+        UNIT_ASSERT_C(!result.ErrorReason, result.ErrorReason.value_or(""));
+        UNIT_ASSERT(result.RequiresRecoveryProposition);
+        UNIT_ASSERT_VALUES_EQUAL(result.ConfigToPropose->GetFingerprint(), next.GetFingerprint());
+
+        // A majority of the old layout in just one pile is enough, and no grant needs to expire.
+        AddCollectedConfig(collected, next, {2}, false);
+        result = ProcessCollectedConfigs(fixture, collected, true);
+        UNIT_ASSERT_C(!result.ErrorReason, result.ErrorReason.value_or(""));
+        UNIT_ASSERT(!result.RequiresRecoveryProposition);
+        UNIT_ASSERT_VALUES_EQUAL(result.RecoveredConfig->GetFingerprint(), next.GetFingerprint());
+    }
+
     Y_UNIT_TEST(BridgeAdvanceRejectsPeerCommitAfterProposal) {
         TCommitConfirmationFixture fixture(true, 8);
         fixture.Config = MakeBridgeStorageConfig();

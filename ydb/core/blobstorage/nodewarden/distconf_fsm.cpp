@@ -726,22 +726,14 @@ namespace NKikimr::NStorage {
                     .RequiresRecoveryProposition = true,
                     .ConfigToPropose = *persistedConfig};
         }
-        const NKikimrBlobStorage::TStorageConfig *parent = nullptr;
-        bool retiresGrants = false;
         if (persistedConfig && !persistedPublished && persistedConfig->GetGeneration() > StorageConfig->GetGeneration()) {
             const TStorageConfigMeta parentMeta(persistedConfig->GetPrevConfig());
             const auto it = persistentConfigs.find(parentMeta);
-            parent = parentMeta == TStorageConfigMeta(*StorageConfig)
+            const auto *parent = parentMeta == TStorageConfigMeta(*StorageConfig)
                 ? StorageConfig.get()
                 : it != persistentConfigs.end() ? &it->second.Config : nullptr;
-            retiresGrants = RetiresGrants(*persistedConfig, parent);
-        }
-        if (!retiresGrants) {
-            RecoveredRetirement.reset(); // nothing to wait for
-        } else {
-            // the proposition retiring grants may have got no further than the pile lease gate
             auto& drives = persistentConfigs.at(TStorageConfigMeta(*persistedConfig)).HavingDisksProposedOrCommitted;
-            const auto until = parent ? GetRecoveredRetirement(*persistedConfig, *parent, drives) : std::nullopt;
+            const auto until = GetRecoveredRetirement(*persistedConfig, parent, drives);
             if (!until) { // proposed again to get through the gate
                 return {.RecoveredConfig = *StorageConfig,
                         .RequiresRecoveryProposition = true,
@@ -751,6 +743,8 @@ namespace NKikimr::NStorage {
                 return {.ErrorReason = "Waiting out pile leases of the grants the recovered configuration retires",
                         .RetryAt = *until};
             }
+        } else {
+            RecoveredRetirement.reset();
         }
 
         if (!StorageConfig->GetGeneration() && bootstrapProposalSeen && !persistedConfig) {
@@ -877,7 +871,7 @@ namespace NKikimr::NStorage {
                    && proposition.ConfigRecoveryGeneration == ConfigRecoveryGeneration);
     }
 
-    void TDistributedConfigKeeper::ProcessProposeStorageConfig(TEvGather::TProposeStorageConfig *res) {
+    void TDistributedConfigKeeper::ProcessProposeStorageConfig(TEvGather::TProposeStorageConfig *res, bool afterLeaseGate) {
         if (!CurrentProposition) {
             Y_DEBUG_ABORT("no currently proposed StorageConfig");
             return SwitchToError("no currently proposed StorageConfig");
@@ -918,7 +912,7 @@ namespace NKikimr::NStorage {
             // the config is applied, or gets its commit started, once the leases of the grants it retires have run out;
             // a failover queued meanwhile waits too, as it would have to recover the proposition having the quorum anyway
             const TMonotonic now = TActivationContext::Monotonic();
-            const TMonotonic gate = (proposition.Committing || proposition.GateCookie)
+            const TMonotonic gate = (proposition.Committing || afterLeaseGate)
                 ? TMonotonic()
                 : GetPileLeaseGate(proposition, *res);
             if (now < gate) {
@@ -926,10 +920,9 @@ namespace NKikimr::NStorage {
                     {"marker", "NWDC93"},
                     {"generation", proposition.StorageConfig.GetGeneration()},
                     {"wait", gate - now});
-                proposition.GateCookie = NextGateCookie++;
                 proposition.GatedGather.emplace(std::move(*res));
                 TActivationContext::Schedule(gate, new IEventHandle(TEvPrivate::EvPileLeaseGate, 0, SelfId(), {},
-                    nullptr, proposition.GateCookie));
+                    nullptr, proposition.ScatterCookie));
                 CurrentProposition.emplace(std::move(proposition));
                 return;
             }

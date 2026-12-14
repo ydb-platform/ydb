@@ -59,31 +59,6 @@ ui32 GetEpoch(const NKikimrBlobStorage::TStorageConfig& config, ui32 pileIndex) 
     return grant ? grant->GetEpoch() : 0;
 }
 
-// VDisk groups getting the block reads of the tablet and of the group fence
-struct TBlockReads {
-    TSet<ui32> Tablet, GroupFence;
-
-    TBlockReads(TFilterChain& chain) {
-        chain.Add([this](ui32, std::unique_ptr<IEventHandle>& ev) {
-            if (ev->GetTypeRewrite() == TEvBlobStorage::EvVGetBlock) {
-                const auto& record = ev->Get<TEvBlobStorage::TEvVGetBlock>()->Record;
-                const ui32 groupId = record.GetVDiskID().GetGroupID();
-                if (record.GetTabletId() == TabletId) {
-                    Tablet.insert(groupId);
-                } else if (record.GetTabletId() == BridgeGroupFenceTabletId) {
-                    GroupFence.insert(groupId);
-                }
-            }
-            return true;
-        });
-    }
-
-    void Clear() {
-        Tablet.clear();
-        GroupFence.clear();
-    }
-};
-
 } // namespace
 
 Y_UNIT_TEST_SUITE(BridgeLocalLeases) {
@@ -95,7 +70,7 @@ Y_UNIT_TEST_SUITE(BridgeLocalLeases) {
         const auto parts = GetPileGroups(env, group);
         UNIT_ASSERT_VALUES_EQUAL(parts.size(), 3);
         TFilterChain chain(env);
-        TBlockReads reads(chain);
+        TBlockReads reads(chain, TabletId);
         auto check = [&](ui32 pile, TDuration lease, ui32 expected, bool local) {
             reads.Clear();
             const auto response = ReadBlock(env, group, NodeOfPile(pile), lease);
@@ -117,6 +92,17 @@ Y_UNIT_TEST_SUITE(BridgeLocalLeases) {
             check(pile, {}, 11, false);
             check(pile, NBridge::MaxLocalLease + TDuration::MicroSeconds(1), 11, false);
         }
+
+        // A fenced local part sends the confirmation back through every pile, even if its own tablet block is older.
+        const auto fence = QueryPileGroup<TEvBlobStorage::TEvBlockResult>(env, parts[1], NodeOfPile(1),
+            new TEvBlobStorage::TEvBlock(BridgeGroupFenceTabletId, GetGroupInfo(env, group).GetGroupGeneration(), TInstant::Max()));
+        UNIT_ASSERT_VALUES_EQUAL(fence->Status, NKikimrProto::OK);
+        reads.Clear();
+        const auto result = ReadBlock(env, group, NodeOfPile(1), NBridge::MaxLocalLease);
+        UNIT_ASSERT_VALUES_EQUAL(result->Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(result->BlockedGeneration, 11);
+        UNIT_ASSERT_VALUES_EQUAL(reads.Tablet, TSet<ui32>(parts.begin(), parts.end()));
+        UNIT_ASSERT_VALUES_EQUAL(reads.GroupFence, TSet<ui32>{parts[1]});
     }
 
     // enabling starts a cluster state, and the grants trust only the group states BSC makes for it knowing the grants
@@ -127,7 +113,7 @@ Y_UNIT_TEST_SUITE(BridgeLocalLeases) {
         const auto parts = GetPileGroups(env, group);
         const ui32 generation = GetGroupInfo(env, group).GetGroupGeneration();
         TFilterChain chain(env);
-        TBlockReads reads(chain);
+        TBlockReads reads(chain, TabletId);
         auto setEnabled = [&](bool enabled) {
             const auto response = ReplaceMainConfig(env, [&](YAML::Node& config) {
                 config["bridge_config"]["enable_local_lease_confirmation"] = enabled;
@@ -236,7 +222,7 @@ Y_UNIT_TEST_SUITE(BridgeLocalLeases) {
         for (const ui32 i : {0, 2}) {
             UNIT_ASSERT_VALUES_EQUAL(GetEpoch(rejoined, i), GetEpoch(initial, i));
         }
-        TBlockReads reads(chain);
+        TBlockReads reads(chain, TabletId);
         WaitUntil(env, [&] {
             reads.Clear();
             const auto read = ReadBlock(env, group, NodeOfPile(1), NBridge::MaxLocalLease);
@@ -298,7 +284,7 @@ Y_UNIT_TEST_SUITE(BridgeLocalLeases) {
         UNIT_ASSERT_EQUAL_C(done->Get()->Record.GetStatus(), TInvokeResult::OK, done->Get()->Record.GetErrorReason());
         UNIT_ASSERT_EQUAL(GetPileState(env, 1), TState::SYNCHRONIZED);
         // the takedown has stopped extending the lease of the pile only while it has been running
-        TBlockReads reads(chain);
+        TBlockReads reads(chain, TabletId);
         const auto parts = GetPileGroups(env, 0);
         WaitUntil(env, [&] {
             reads.Clear();
@@ -395,7 +381,7 @@ Y_UNIT_TEST_SUITE(BridgeLocalLeases) {
         const ui32 group = CreatePoolAndGetGroup(env);
         const auto parts = GetPileGroups(env, group);
         TFilterChain chain(env);
-        TBlockReads reads(chain);
+        TBlockReads reads(chain, TabletId);
         THashSet<ui32> beaten; // the root gets no beats
         THashSet<ui32> relaying; // the root and the nodes relaying the beats to their children
         ui32 cutNode = 0;
@@ -437,40 +423,44 @@ Y_UNIT_TEST_SUITE(BridgeLocalLeases) {
         WaitUntil(env, [&] { return local(cutNode); }, "local confirmation resumed", TDuration::MilliSeconds(100), 100);
     }
 
-    // the bridge proxy stopping with the lease being confirmed locally answers the request, and the late subrequest
-    // outcome changes nothing
-    Y_UNIT_TEST(StoppedProxyAnswersLocalConfirmation) {
+    // A pending confirmation gets one response even when the local part never replies.
+    Y_UNIT_TEST_TWIN(InterruptedLocalConfirmation, stopProxy) {
         TEnvironmentSetup env(MakeSettings());
         const ui32 group = CreatePoolAndGetGroup(env);
+        const auto parts = GetPileGroups(env, group);
         const ui32 node = NodeOfPile(1);
         const auto edge = env.Runtime->AllocateEdgeActor(node, __FILE__, __LINE__);
         TFilterChain chain(env);
-        std::optional<std::tuple<TActorId, ui64>> confirming; // the recipient of the block read held, and its cookie
-        chain.Add([&](ui32, std::unique_ptr<IEventHandle>& ev) {
-            if (!confirming && ev->GetTypeRewrite() == TEvBlobStorage::EvGetBlockResult && ev->Recipient != edge &&
-                    ev->Get<TGetBlockResult>()->TabletId == TabletId) {
-                confirming.emplace(ev->Recipient, ev->Cookie);
-                return false;
-            }
-            return true;
+        TBlockReads reads(chain, TabletId);
+        auto& fence = chain.AddHold([](IEventHandle& ev) {
+            return ev.GetTypeRewrite() == TEvBlobStorage::EvGetBlockResult &&
+                ev.Get<TGetBlockResult>()->TabletId == BridgeGroupFenceTabletId;
         });
         env.Runtime->WrapInActorContext(edge, [&] {
             SendToBSProxy(edge, group, new TGetBlock(TabletId, TInstant::Max(), NBridge::MaxLocalLease));
         });
-        WaitUntil(env, [&] { return confirming.has_value(); }, "local confirmation", TDuration::MilliSeconds(10), 1000);
-        // the bridge proxy gets the replies to the requests it routes the usual way
-        const auto proxy = env.Runtime->GetNode(node)->ActorSystem->LookupLocalService(MakeBlobStorageProxyID(group));
-        UNIT_ASSERT(std::get<0>(*confirming) != proxy);
-
-        env.Runtime->Send(new IEventHandle(TEvents::TSystem::Poison, 0, proxy, {}, nullptr, 0), node);
+        fence.WaitForHeld();
+        UNIT_ASSERT_VALUES_EQUAL(reads.Tablet, TSet<ui32>{parts[1]});
+        reads.Clear();
+        if (stopProxy) {
+            const auto proxy = env.Runtime->GetNode(node)->ActorSystem->LookupLocalService(MakeBlobStorageProxyID(group));
+            env.Runtime->Send(new IEventHandle(TEvents::TSystem::Poison, 0, proxy, {}, nullptr, 0), node);
+        } else {
+            // The proxy can reply while the test is still waiting for Distconf.
+            auto& reply = chain.AddHold([&](IEventHandle& ev) { return ev.Recipient == edge; });
+            SwitchBridgePileState(env, 1, TState::SUSPENDED);
+            reply.Release();
+        }
         const auto response = env.WaitForEdgeActorEvent<TGetBlockResult>(edge, false,
             env.Runtime->GetClock() + TDuration::Seconds(10));
-        UNIT_ASSERT_C(response, "the request was lost with the bridge proxy");
-        UNIT_ASSERT_VALUES_UNEQUAL(response->Get()->Status, NKikimrProto::OK);
-
-        const auto& [recipient, cookie] = *confirming;
-        env.Runtime->Send(new IEventHandle(recipient, {}, new TGetBlockResult(NKikimrProto::ERROR, TabletId, 0), 0,
-            cookie), node);
+        UNIT_ASSERT(response);
+        if (stopProxy) {
+            UNIT_ASSERT_VALUES_UNEQUAL(response->Get()->Status, NKikimrProto::OK);
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Status, NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(reads.Tablet, (TSet<ui32>{parts[0], parts[2]}));
+        }
+        fence.Release();
         const auto late = env.WaitForEdgeActorEvent<TGetBlockResult>(edge, false,
             env.Runtime->GetClock() + TDuration::Seconds(5));
         UNIT_ASSERT(!late);
@@ -515,7 +505,7 @@ Y_UNIT_TEST_SUITE(BridgeLocalLeases) {
         WaitUntil(env, [&] { return !NBridge::GetAuthorityPileId(GetGroupInfo(env, group).GetBridgeGroupState()); },
             "all parts synchronized");
         const ui32 localPart = GetPileGroups(env, group).at(1);
-        TBlockReads reads(chain);
+        TBlockReads reads(chain, TabletId);
         const auto result = ReadBlock(env, group, NodeOfPile(1), NBridge::MaxLocalLease);
         UNIT_ASSERT_VALUES_EQUAL(result->Status, NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(result->BlockedGeneration, 10);

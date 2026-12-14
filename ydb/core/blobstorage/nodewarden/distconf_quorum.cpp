@@ -114,21 +114,21 @@ namespace NKikimr::NStorage {
         });
     }
 
-    TDiskQuorumLayout::TCounts TDiskQuorumLayout::MakeCounts() const {
-        return TCounts(Cells.size());
+    TDiskQuorumLayout::TCounts TDiskQuorumLayout::MakeCounts(std::span<const TSuccessfulDisk> successful) const {
+        TCounts counts(Cells.size());
+        THashSet<std::tuple<ui32, TString>> counted;
+        for (const auto& [node, path, guid] : successful) {
+            if (const auto it = Nodes.find(node.NodeId()); it != Nodes.end() && node == it->second.Identifier &&
+                    it->second.Paths.contains(path) && counted.emplace(node.NodeId(), path).second) {
+                ++counts[it->second.CellIndex];
+            }
+        }
+        return counts;
     }
 
     void TDiskQuorumLayout::AddNode(ui32 nodeId, TCounts& counts) const {
         if (const auto it = Nodes.find(nodeId); it != Nodes.end()) {
             counts[it->second.CellIndex] += it->second.Paths.size();
-        }
-    }
-
-    void TDiskQuorumLayout::AddDrive(const TNodeIdentifier& node, const TString& path,
-            THashSet<std::tuple<ui32, TString>>& counted, TCounts& counts) const {
-        if (const auto it = Nodes.find(node.NodeId()); it != Nodes.end() && node == it->second.Identifier &&
-                it->second.Paths.contains(path) && counted.emplace(node.NodeId(), path).second) {
-            ++counts[it->second.CellIndex];
         }
     }
 
@@ -167,22 +167,13 @@ namespace NKikimr::NStorage {
     bool HasDiskQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TSuccessfulDisk> successful,
             TBridgePileId singleBridgePileId, const TNodeWardenConfig& nwConfig, IOutputStream *out, const char *name) {
         const TDiskQuorumLayout layout(config, singleBridgePileId, nwConfig);
-        auto counts = layout.MakeCounts();
-        THashSet<std::tuple<ui32, TString>> counted;
-        for (const auto& [node, path, guid] : successful) {
-            layout.AddDrive(node, path, counted, counts);
-        }
-        return layout.HasQuorum(counts, std::nullopt, out, name);
+        return layout.HasQuorum(layout.MakeCounts(successful), std::nullopt, out, name);
     }
 
     bool HasDiskQuorumInAnyPile(const NKikimrBlobStorage::TStorageConfig& config, std::span<TSuccessfulDisk> successful,
             const TNodeWardenConfig& nwConfig) {
         const TDiskQuorumLayout layout(config, TBridgePileId(), nwConfig);
-        auto counts = layout.MakeCounts();
-        THashSet<std::tuple<ui32, TString>> counted;
-        for (const auto& [node, path, guid] : successful) {
-            layout.AddDrive(node, path, counted, counts);
-        }
+        const auto counts = layout.MakeCounts(successful);
         return std::ranges::any_of(layout.GetPiles(), [&](TBridgePileId pile) { return layout.HasQuorum(counts, pile); });
     }
 

@@ -256,8 +256,10 @@ Y_UNIT_TEST_SUITE(BridgeFailover) {
         UNIT_ASSERT(before);
         UNIT_ASSERT_VALUES_EQUAL(before->Get()->Value, 11);
 
+        const auto parts = GetPileGroups(env, 0);
         TActorId executor;
         TFilterChain chain(env);
+        TBlockReads reads(chain, tabletId);
         bool readDelivered = false;
         chain.Add([&](ui32, auto& ev) {
             if (ev->GetTypeRewrite() == TEvLeasesTablet::EvRead && ev->GetRecipientRewrite() == oldUserTablet) {
@@ -284,6 +286,8 @@ Y_UNIT_TEST_SUITE(BridgeFailover) {
             return type != TEvTablet::EvDropLease || ev->GetRecipientRewrite() != executor;
         });
         WaitUntil(env, [&] { return bool(executor); }, "first idle lease confirmation", TDuration::MilliSeconds(10), 200);
+        UNIT_ASSERT_VALUES_EQUAL(reads.Tablet, TSet<ui32>{parts.at(1)});
+        UNIT_ASSERT_VALUES_EQUAL(reads.GroupFence, reads.Tablet);
         // Delay the next idle timer until the replacement leader has committed. No client calls the old tablet.
         auto& idle = chain.AddHold([&](IEventHandle& ev) { return !ev.Sender && ev.GetRecipientRewrite() == executor; });
         for (ui32 node = 9; node <= 16; ++node) {
@@ -326,32 +330,16 @@ Y_UNIT_TEST_SUITE(BridgeFailover) {
             }
         }
         SwitchBridgePileState(env, 1, TState::NOT_SYNCHRONIZED_1);
+        WaitUntil(env, [&] { return GetPileState(env, 1) == TState::SYNCHRONIZED; }, "pile rejoined");
+
+        // The replacement leader renews its lease locally on the first read after being idle.
+        reads.Clear();
         send(newClient, newPipe, new TEvLeasesTablet::TEvRead(1));
         const auto retry = env.WaitForEdgeActorEvent<TEvLeasesTablet::TEvReadResult>(newClient, false, deadline());
         UNIT_ASSERT(retry);
         UNIT_ASSERT_VALUES_EQUAL(retry->Get()->Value, 22);
-
-        // the healthy pile keeps confirming leases locally once the other one is back
-        WaitUntil(env, [&] { return GetPileState(env, 1) == TState::SYNCHRONIZED; }, "pile rejoined");
-        const auto parts = GetPileGroups(env, 0);
-        TSet<ui32> reads;
-        chain.Add([&](ui32, auto& ev) {
-            if (ev->GetTypeRewrite() == TEvBlobStorage::EvVGetBlock) {
-                const auto& record = ev->template Get<TEvBlobStorage::TEvVGetBlock>()->Record;
-                if (record.GetTabletId() == tabletId) {
-                    reads.insert(record.GetVDiskID().GetGroupID());
-                }
-            }
-            return true;
-        });
-        const auto probe = runtime.AllocateEdgeActor(1, __FILE__, __LINE__);
-        runtime.WrapInActorContext(probe, [&] {
-            SendToBSProxy(probe, 0, new TEvBlobStorage::TEvGetBlock(tabletId, TInstant::Max(), NBridge::MaxLocalLease));
-        });
-        const auto blocked = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetBlockResult>(probe, false, deadline());
-        UNIT_ASSERT(blocked);
-        UNIT_ASSERT_VALUES_EQUAL_C(blocked->Get()->Status, NKikimrProto::OK, blocked->Get()->ToString());
-        UNIT_ASSERT_VALUES_EQUAL(reads, TSet<ui32>{parts.at(0)});
+        UNIT_ASSERT_VALUES_EQUAL(reads.Tablet, TSet<ui32>{parts.at(0)});
+        UNIT_ASSERT_VALUES_EQUAL(reads.GroupFence, reads.Tablet);
     }
 
     Y_UNIT_TEST(RejectsUnsafeMultiPileTransitions) {

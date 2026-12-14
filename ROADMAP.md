@@ -24,7 +24,7 @@ We use the following symbols as abbreviations:
 1. ✅ ㉔ **Default values** for row table columns (constant defaults released in 24.3)
     * ✅ **`ADD COLUMN ... DEFAULT`** (from 25.4)
     * ✅ **`ALTER COLUMN ... SET DEFAULT`** and **`DROP DEFAULT`** (from 26.2)
-    * 🚧 ㉗ **Arbitrary expressions in `DEFAULT`**
+    * ㉗ **Arbitrary expressions in `DEFAULT`**
 1. ✅ ㉔ **Asynchronous LLVM JIT** query compilation
 1. ✅ ㉔ **Parameters in DECLARE clause are becoming optional**, better SQL compatibility (25.1)
 1. 🚧 ㉔ **``INSERT INTO table FROM SELECT``** for large datasets (supported operations exist; removing large-write limits remains in progress)
@@ -46,7 +46,7 @@ We use the following symbols as abbreviations:
     * 🚧 ㉖ **JSON_VALUE** pushdown (from 25.4)
 1. ✅ ㉓ **Optimize data formats** for data transition between query phases
 1. ✅ ㉓ **Index Rename/Rebuild**
-    * 🚧 ㉗ **`REBUILD INDEX` for all index types**
+    * ㉗ **`REBUILD INDEX` for all index types**
 1. ✅ ㉓ **KQP Session Actor** as a replacement for KQP Worker Actor (optimize to reduce CPU usage)
 1. ㉓ Support a single **Database connection string** instead of multiple parameters ❓
 1. ✅ ㉓ **Query Processor 3.0** (a set of tasks to be more like traditional database in case of query execution functionality)

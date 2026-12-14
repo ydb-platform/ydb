@@ -156,11 +156,11 @@ struct TMessageWrapper {
 };
 
 class TInputConverter {
-    IWorker* Worker_;
+    TWorker* Worker_;
     TPlainContainerCache Cache_;
 
 public:
-    explicit TInputConverter(IWorker* worker)
+    explicit TInputConverter(TWorker* worker)
         : Worker_(worker)
     {
     }
@@ -200,7 +200,7 @@ public:
         TMemoryUsageInfo* memInfo,
         const TMessageInputSpec& /*inputSpec*/,
         THolder<IStream<TMessage*>> underlying,
-        IWorker* worker
+        TWorker* worker
     )
         : TCustomListValue(memInfo)
         , Underlying_(std::move(underlying))

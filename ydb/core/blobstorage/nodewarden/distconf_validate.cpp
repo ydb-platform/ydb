@@ -216,6 +216,11 @@ namespace NKikimr::NStorage {
             // it goes away only along with the cluster state, when the bridged cluster is rolled back
             return "non-uniform storage activation can't be disabled";
         }
+        if (const ui32 level = GetRequiredBridgeFeatureLevel(current); level >= BridgeFeatureLevelLocalLeases &&
+                GetRequiredBridgeFeatureLevel(proposed) < level && !clusterStateRemoved) {
+            // nodes not keeping pile leases could retire grants before the leases have run out
+            return "bridge feature level can't be lowered once local lease confirmation has been enabled";
+        }
 
         THashMap<ui32, std::tuple<TString, ui16>> currentNodeMap;
         for (const auto& node : current.GetAllNodes()) {
@@ -579,11 +584,27 @@ namespace NKikimr::NStorage {
             }
         }
 
+        if (config.GetClusterStateDetails().HasLocalGetBlock() && (!config.HasClusterState() ||
+                GetRequiredBridgeFeatureLevel(config) < BridgeFeatureLevelLocalLeases)) {
+            return "local lease confirmation requires a bridged cluster and the corresponding bridge feature level";
+        }
+
         if (const auto& details = config.GetClusterStateDetails(); details.HasPileRegistry()) {
             if (!config.HasClusterState()) {
                 return "PileRegistry is set for not bridged cluster";
             } else if (auto error = NBridge::ValidatePileRegistry(details.GetPileRegistry(), config.GetClusterState())) {
                 return *error;
+            }
+        }
+
+        for (const auto& pile : config.GetClusterStateDetails().GetPileRegistry().GetPiles()) {
+            if (const auto error = ValidateBackupPileConfig(pile.GetType(), pile.HasBackup() ? &pile.GetBackup() : nullptr)) {
+                return *error;
+            }
+            if (pile.GetType() == NKikimrBridge::BACKUP &&
+                    (!pile.HasName() || !pile.GetBackupDefinitionGeneration() || !pile.GetBackupConfigRevision() ||
+                    GetRequiredBridgeFeatureLevel(config) < BridgeFeatureLevelBackupPile)) {
+                return "backup storage requires a named pile, a definition generation, a profile revision and the backup pile feature level";
             }
         }
 

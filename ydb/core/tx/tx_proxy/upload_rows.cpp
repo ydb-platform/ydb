@@ -21,7 +21,8 @@ public:
         bool writeToIndexImplTable,
         bool disableChangeCollection,
         ui64 cookie,
-        TBackoff backoff)
+        TBackoff backoff,
+        std::optional<TColumnBuildTarget> columnBuild = std::nullopt)
         : TUploadRowsBase(std::move(rows), userCtx)
         , Sender(sender)
         , Database(database)
@@ -45,6 +46,7 @@ public:
                 break;
         }
 
+        ColumnBuild = columnBuild;
         Backoff = backoff;
     }
 
@@ -125,6 +127,30 @@ IActor* CreateUploadRowsInternal(const TActorId& sender,
         disableChangeCollection,
         cookie,
         backoff);
+}
+
+IActor* CreateUploadColumnBuild(const TActorId& sender,
+    const TString& database,
+    const TString& table,
+    std::shared_ptr<const TUploadTypes> types,
+    std::shared_ptr<const TUploadRows> rows,
+    TColumnBuildTarget target,
+    ui64 cookie,
+    TBackoff backoff)
+{
+    return new TUploadRowsInternal(sender,
+        database,
+        table,
+        std::move(types),
+        std::move(rows),
+        NACLib::TUserContextBuilder().Build(),
+        EUploadRowsMode::UpsertIfExists,
+        true /*writeToPrivateTable*/,
+        true /*writeToIndexImplTable*/,
+        true /*disableChangeCollection*/,
+        cookie,
+        backoff,
+        target);
 }
 
 } // namespace NTxProxy

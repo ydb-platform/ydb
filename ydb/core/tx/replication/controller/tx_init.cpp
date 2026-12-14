@@ -149,6 +149,8 @@ class TController::TTxInit: public TTxBase {
             object.Issue = rowset.GetValue<Schema::SchemaObjects::Issue>();
             StringSplitter(rowset.GetValueOrDefault<Schema::SchemaObjects::NotReplicatedIndexes>(TString()))
                 .Split('/').SkipEmpty().Collect(&object.NotReplicatedIndexes);
+            object.Kind = rowset.GetValueOrDefault<Schema::SchemaObjects::Kind>();
+            object.PartitionCount = rowset.GetValueOrDefault<Schema::SchemaObjects::PartitionCount>();
             replication->GetSchemaSync().Objects[object.Id] = std::move(object);
 
             if (!rowset.Next()) {

@@ -222,8 +222,8 @@ TStorage::TNextMessageResult TStorage::SearchForEligibleMessage(const std::optio
                 break;
             }
             if (KeepMessageOrder) {
-                // The head expired by retention after the last Compact(). Only the head of a group may be locked,
-                // so the group stays unreadable until Compact() removes the expired head.
+                // ProccessDeadlines() retires an expired head, but it runs at most once a second.
+                // Until then only the head may be locked, so the group stays unreadable.
                 break;
             }
             // The head of the group contains expired messages. Try to look in the tail of the same group.

@@ -4,6 +4,8 @@
 
 * Added draft `TBridgeClient::SetBackupCredentials()` to install or rotate the S3 keys for a backup pile.
 
+* Added draft `TTabletClient::RestartTablet()` and `TTabletClient::ExecuteTabletMiniKQL()` for tablet administration.
+
 ## v3.30.0
 
 * Added Topic reader counters `ydb.topic.reader.received.bytes` and `ydb.topic.reader.session.errors` for named readers, and `NMetrics::IDeltaCounter`, an `ICounter` whose `Add(delta)` is one operation for any delta. `received.bytes` is published only when the registry's counters implement `IDeltaCounter` (the OpenTelemetry plugin's do); with other registries the SDK requests that counter once and never increments it. `ICounter` is unchanged.

@@ -34,6 +34,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         DescribeTopic,
         CheckKnown,
         ConfirmListed, // lists a directory again for the topics whose describe failed with SCHEME_ERROR
+        CheckScan, // best effort: a failure leaves the scan unconfirmed for a later round
     };
 
     struct TRequest {
@@ -44,6 +45,8 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         TReplication::ETargetKind ObjectKind = TReplication::ETargetKind::Table;
         TBackoff Backoff = TBackoff(5);
         TString Error; // a describe that failed with SCHEME_ERROR, waiting for its confirmation
+        ui64 TargetId = 0;
+        TString StreamName;
     };
 
     static TString ChildOf(const TString& parent, const std::string& name) {
@@ -76,6 +79,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 NYdb::NScheme::TListDirectorySettings().ClientTimeout(Request.RequestTimeout)), 0, id);
             break;
         case EKind::DescribeTable:
+        case EKind::CheckScan:
             Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(req.SrcPath,
                 NYdb::NTable::TDescribeTableSettings().ClientTimeout(Request.RequestTimeout)), 0, id);
             break;
@@ -168,11 +172,11 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             if (!Request.WalkDue && Result->Version && Result->Version == Request.KnownVersion) {
                 // Nothing visible changed in the source database since the last walk.
                 Result->Walked = false;
+                Checking = true;
                 YDB_LOG_DEBUG("Schema round skipped the walk",
                     {"roundId", RoundId},
                     {"version", *Result->Version});
-                Send(Parent, Result.Release());
-                return PassAway();
+                return MaybeDone();
             }
             return StartWalk();
         }
@@ -305,6 +309,14 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
 
         const auto& result = ev->Get()->Result;
+        if (req->Kind == EKind::CheckScan) {
+            if (result.IsSuccess() && AnyOf(result.GetTableDescription().GetChangefeedDescriptions(), [&](const auto& cf) {
+                return cf.GetName() == req->StreamName && cf.GetState() == NYdb::NTable::EChangefeedState::Enabled;
+            })) {
+                Result->ScanDone.push_back(req->TargetId);
+            }
+            return MaybeDone();
+        }
         Y_ABORT_UNLESS(req->ObjectIdx < Result->Objects.size());
         if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
             return Vanished(*req);
@@ -513,6 +525,10 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             Inflight.erase(it);
             return MaybeReportFailure();
         }
+        if (it->second.Kind == EKind::CheckScan) {
+            Inflight.erase(it);
+            return MaybeDone();
+        }
         if (it->second.Kind == EKind::DescribeDatabase) {
             // The version is an optimisation: a source that does not answer it is walked.
             YDB_LOG_INFO("Source database version timed out, walking",
@@ -636,6 +652,17 @@ public:
         Become(&TThis::StateWork);
         if (!Request.Paths.empty()) {
             return Fail("Path-scoped rounds are not supported yet");
+        }
+        auto checks = Request.ScanChecks;
+        SortBy(checks, [](const auto& check) { return check.TargetId; });
+        std::rotate(checks.begin(), FindIf(checks, [&](const auto& check) {
+            return check.TargetId > Request.ScanCheckAfter;
+        }), checks.end());
+        checks.resize(Min<size_t>(checks.size(), Max<ui32>(Request.MaxScanChecks, 1)));
+        for (const auto& check : checks) {
+            SendRequest(TRequest{.Kind = EKind::CheckScan, .SrcPath = check.SrcPath, .TargetId = check.TargetId,
+                .StreamName = check.StreamName});
+            Result->LastScanCheck = check.TargetId;
         }
         if (Request.SourceDatabase) {
             // Read before the walk: a change made during the walk moves the version past this value.

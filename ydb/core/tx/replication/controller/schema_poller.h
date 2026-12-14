@@ -43,10 +43,19 @@ struct TSchemaRoundRequest {
     std::optional<ui64> KnownVersion;
     bool WalkDue = true;
     ui32 MaxInflight = 32;
+    ui32 MaxScanChecks = 64; // a round checks at most this many scans; the rest wait for later rounds
     // Topics are listed only when set (TReplicationConfig.SchemaSync.FollowTopics).
     bool FollowTopics = false;
     bool RowConsistency = true;
     TString TopicMirrorError; // why topics cannot be mirrored over the source connection; empty if they can
+
+    struct TScanCheck {
+        ui64 TargetId = 0;
+        TString SrcPath;
+        TString StreamName;
+    };
+    TVector<TScanCheck> ScanChecks; // table targets whose initial scan is not confirmed yet
+    ui64 ScanCheckAfter = 0; // checks start after this target id and wrap around
 };
 
 IActor* CreateSchemaPoller(const TActorId& parent, ui64 rid, ui64 roundId, const TActorId& proxy,

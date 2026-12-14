@@ -221,6 +221,14 @@ class TReplication::TImpl: public TLagProvider {
         request.KnownVersion = SchemaSync.Version;
         request.WalkDue = IsWalkDue(now);
         request.FollowTopics = Config.GetSchemaSync().GetFollowTopics();
+        for (const auto& [tid, target] : Targets) {
+            if (target->GetKind() == ETargetKind::Table && target->GetStreamState() == EStreamState::Ready
+                && !ScanDoneTargets.contains(tid))
+            {
+                request.ScanChecks.push_back({tid, target->GetSrcPath(), target->GetStreamName()});
+            }
+        }
+        request.ScanCheckAfter = ScanCheckCursor;
         request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
             == NKikimrReplication::TConsistencySettings::kRow;
         if (request.FollowTopics) {
@@ -282,6 +290,7 @@ public:
             TLagProvider::RemoveLag(it->second, id);
             LateTargets.erase(id);
             HeldTargets.erase(id);
+            ScanDoneTargets.erase(id);
             Targets.erase(it);
             NotifyLagChanged(previousLag);
         }
@@ -535,6 +544,8 @@ private:
     THashMap<ui64, TTarget> Targets;
     THashSet<ui64> PendingAlterTargets;
     THashSet<ui64> LateTargets;
+    THashSet<ui64> ScanDoneTargets;
+    ui64 ScanCheckCursor = 0;
     std::optional<bool> VersionCoversScope; // known after a walk
 
     struct THold {
@@ -882,6 +893,18 @@ void TReplication::HoldTarget(ui64 id, const TString& error) {
 bool TReplication::CanConfirmHold(ui64 id, ui64 roundId) const {
     const auto* hold = Impl->HeldTargets.FindPtr(id);
     return hold && roundId > hold->RoundId;
+}
+
+void TReplication::MarkInitialScanDone(ui64 id) {
+    Impl->ScanDoneTargets.insert(id);
+}
+
+bool TReplication::IsInitialScanDone(ui64 id) const {
+    return Impl->ScanDoneTargets.contains(id);
+}
+
+void TReplication::SetScanCheckCursor(ui64 id) {
+    Impl->ScanCheckCursor = id;
 }
 
 bool TReplication::IsTargetHeld(ui64 id) const {

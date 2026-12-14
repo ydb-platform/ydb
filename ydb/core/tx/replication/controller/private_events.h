@@ -395,6 +395,8 @@ struct TEvPrivate {
         bool RootNotDirectory = false;
         // Whether the source database's version moves for every change in the walked scope.
         bool VersionCoversScope = false;
+        TVector<ui64> ScanDone; // targets whose source changefeed finished its initial scan
+        ui64 LastScanCheck = 0; // the last target checked: the next round starts after it
 
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId);
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId, const TString& error);

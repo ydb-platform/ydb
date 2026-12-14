@@ -1264,6 +1264,58 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT(FindIf(result.Objects, [](const auto& t) { return t.SrcPath.StartsWith("/Root/.sys"); })
             == result.Objects.end());
     }
+
+    // A capped round checks the scans after the last one checked and wraps; confirmed targets leave the request.
+    Y_UNIT_TEST(ScanChecksRotateUnderTheCap) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 42;
+        auto setScan = [&](ui32 i, bool done) {
+            auto desc = TableProto(false);
+            auto& cf = *desc.add_changefeeds();
+            cf.set_name("cf");
+            cf.set_state(done ? Ydb::Table::ChangefeedDescription::STATE_ENABLED
+                : Ydb::Table::ChangefeedDescription::STATE_INITIAL_SCAN);
+            f.State->Tables[TStringBuilder() << "/Root/app/t" << i] = desc;
+        };
+        TVector<TSchemaRoundRequest::TScanCheck> pending;
+        for (ui32 i : {5, 3, 1, 4, 2}) {
+            setScan(i, i != 3);
+            pending.push_back({i, TStringBuilder() << "/Root/app/t" << i, "cf"});
+        }
+
+        ui64 cursor = 0;
+        auto round = [&] {
+            auto request = f.Request();
+            request.KnownVersion = 42;
+            request.WalkDue = false;
+            request.MaxScanChecks = 2;
+            request.ScanChecks = pending;
+            request.ScanCheckAfter = cursor;
+            auto* result = f.Run(std::move(request));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            cursor = result->LastScanCheck;
+            EraseIf(pending, [&](const auto& check) { return IsIn(result->ScanDone, check.TargetId); });
+            auto done = result->ScanDone;
+            Sort(done);
+            return done;
+        };
+
+        UNIT_ASSERT_VALUES_EQUAL(round(), TVector<ui64>({1, 2}));
+        UNIT_ASSERT_VALUES_EQUAL(cursor, 2);
+        UNIT_ASSERT_VALUES_EQUAL(round(), TVector<ui64>({4}));
+        UNIT_ASSERT_VALUES_EQUAL(cursor, 4);
+        // t3 still scans: the round takes t5 and wraps to t3.
+        UNIT_ASSERT_VALUES_EQUAL(round(), TVector<ui64>({5}));
+        UNIT_ASSERT_VALUES_EQUAL(cursor, 3);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/t3"), 2);
+        setScan(3, true);
+        UNIT_ASSERT_VALUES_EQUAL(round(), TVector<ui64>({3}));
+        UNIT_ASSERT(pending.empty());
+        for (ui32 i : {1, 2, 4, 5}) {
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls(TStringBuilder() << "table:/Root/app/t" << i), 1);
+        }
+    }
 }
 
 }

@@ -220,6 +220,9 @@ class TController::TTxInit: public TTxBase {
             if (workerSetComplete) {
                 Self->CompleteWorkerSets.insert({rid, tid});
             }
+            if (rowset.GetValueOrDefault<Schema::Targets::InitialScanDone>(false)) {
+                replication->MarkInitialScanDone(tid);
+            }
             if (rowset.HaveValue<Schema::Targets::HeldError>()) {
                 replication->HoldTarget(tid, rowset.GetValue<Schema::Targets::HeldError>());
             }

@@ -77,6 +77,16 @@ public:
             return true;
         }
 
+        if (result.LastScanCheck) {
+            Replication->SetScanCheckCursor(result.LastScanCheck);
+        }
+        for (const ui64 tid : result.ScanDone) {
+            if (Replication->FindTarget(tid) && !Replication->IsInitialScanDone(tid)) {
+                Replication->MarkInitialScanDone(tid);
+                db.Table<Schema::Targets>().Key(rid, tid).Update(NIceDb::TUpdate<Schema::Targets::InitialScanDone>(true));
+            }
+        }
+
         if (result.Walked) {
             Replication->SetVersionCoversScope(result.VersionCoversScope);
             ApplyRound(db, result, state, ctx);
@@ -566,10 +576,24 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
     }
     // An object that never joined stays listed with its reason: nothing replicates it.
     static constexpr TStringBuf notJoined = "Not replicated: DONE before the object joined";
+    // A table whose initial scan was not confirmed may be incomplete on the replica: listed, unlinked from its target.
+    static constexpr TStringBuf notScanned = "Replica may be incomplete: initial scan not confirmed at DONE";
     const auto rid = replication.GetId();
     auto& state = replication.GetSchemaSync();
     TMap<ui64, TSchemaObject> kept;
     for (auto& [id, object] : state.Objects) {
+        const auto* target = object.TargetId ? replication.FindTarget(object.TargetId) : nullptr;
+        const bool unscanned = target && target->GetKind() == TReplication::ETargetKind::Table
+            && replication.GetConfig().GetInitialScan() && !replication.IsInitialScanDone(object.TargetId);
+        if (object.State == ESchemaObjectState::Active && (unscanned || !object.TargetId)) {
+            if (unscanned) {
+                object.TargetId = 0;
+                object.Issue = TString(notScanned);
+                PersistSchemaObject(db, rid, object);
+            }
+            kept.emplace(id, std::move(object));
+            continue;
+        }
         const bool unjoined = !object.TargetId
             && (object.State == ESchemaObjectState::Pending || object.State == ESchemaObjectState::Blocked);
         if (!unjoined) {

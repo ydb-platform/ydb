@@ -384,6 +384,20 @@ public:
         return result;
     }
 
+    // Targets whose initial scan a round has confirmed.
+    ui32 ScanConfirmedTargets() {
+        const auto rows = LocalQuery(R"((
+            (let range '('('ReplicationId (Null) (Void)) '('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'Targets range '('InitialScanDone) '()))))
+        ))").GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        ui32 count = 0;
+        for (size_t i = 0; i < rows.ListSize(); ++i) {
+            const auto& value = rows.GetList(i).GetStruct(0);
+            count += value.HasOptional() && value.GetOptional().GetBool();
+        }
+        return count;
+    }
+
     ui64 GetReplicationId() {
         const auto result = LocalQuery(R"((
             (let range '('('Id (Null) (Void))))

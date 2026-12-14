@@ -230,6 +230,9 @@ public:
     // A catalog target whose worker failed waits, workers stopped, for a round to decide.
     void HoldTarget(ui64 id, const TString& error);
     bool IsTargetHeld(ui64 id) const;
+    void MarkInitialScanDone(ui64 id);
+    bool IsInitialScanDone(ui64 id) const;
+    void SetScanCheckCursor(ui64 id); // in memory: after a restart checks start from the first target
     bool HasHeldTargets() const;
     bool ScheduleHeldRecheck(); // false while one is pending
     void OnHeldRecheck();

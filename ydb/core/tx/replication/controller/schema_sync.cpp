@@ -79,8 +79,8 @@ void TSchemaSyncState::Serialize(NKikimrReplication::TSchemaSyncState& out) cons
     }
     out.SetObjectCount(Objects.size());
     for (const auto& [_, object] : Objects) {
-        if (object.State == ESchemaObjectState::Active) {
-            continue;
+        if (object.State == ESchemaObjectState::Active && object.TargetId) {
+            continue; // an Active row without a target is kept at DONE with its issue
         }
         auto& item = *out.AddObjects();
         item.SetSrcPath(object.SrcPath);

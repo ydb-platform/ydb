@@ -44,6 +44,7 @@ void DoneDuringRemoval(bool keep, bool reboot) {
     }
     TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), setup);
     env.WaitFor([&] { return env.Describe().TargetsSize() == setup.size() && DstExists(env, "/Root/dst/t"); }, "targets");
+    env.WaitFor([&] { return env.ScanConfirmedTargets() == setup.size(); }, "initial scans confirmed");
 
     env.SetDropStreamLimit(0);
     env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
@@ -171,6 +172,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
     Y_UNIT_TEST(DoneStopsRoundsAndErasesCatalog) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
         env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && HasObject(env.Describe(), 1); }, "initial round");
+        env.WaitFor([&] { return env.ScanConfirmedTargets() == 1; }, "initial scan confirmed");
 
         SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
         env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
@@ -239,6 +241,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(),
             {CreateT, "CREATE TABLE `/Root/src/keep` (key Uint32, value Utf8, PRIMARY KEY (key));"});
         env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
+        env.WaitFor([&] { return env.ScanConfirmedTargets() == 2; }, "initial scans confirmed");
         env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/keep` (key, value) VALUES (1u, "a"u);)");
         env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/keep") == R"([[[1u];["a"]]])"; }, "keep replicated");
 
@@ -307,6 +310,42 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
         CheckUnjoinedAtDone(env, "/Root/src/late", TObject::OBJECT_STATE_BLOCKED, reason);
         UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/late"), R"([[[7u];["mine"]]])");
+    }
+
+    // DONE before a round confirmed late's initial scan lists late with the reason; the confirmed t is not listed.
+    Y_UNIT_TEST(DoneListsTableWithUnconfirmedScan) {
+        using TObject = NKikimrReplication::TSchemaSyncState;
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1u, "a"u);)");
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && env.ScanConfirmedTargets() == 1; }, "t scanned");
+
+        // late's source stream, and so its initial scan, waits for permission.
+        env.SetCreateStreamLimit(0);
+        env.Exec(env.Source, CreateLate);
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/late` (key, value) VALUES (2u, "b"u);)");
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 2; }, "late joined");
+
+        SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
+        env.SetCreateStreamLimit(1);
+        env.PokeCreateStreamQueue();
+        env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
+        UNIT_ASSERT_VALUES_EQUAL(env.ScanConfirmedTargets(), 1);
+
+        for (bool reboot : {false, true}) {
+            if (reboot) {
+                env.RebootController();
+            }
+            const auto desc = env.Describe();
+            UNIT_ASSERT_C(desc.GetState().HasDone(), desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+            const auto object = FindObject(env, "/Root/src/late", TObject::OBJECT_STATE_ACTIVE);
+            UNIT_ASSERT_C(object.has_value(), desc.ShortDebugString());
+            UNIT_ASSERT(!object->HasTargetId());
+            UNIT_ASSERT_VALUES_EQUAL(object->GetIssue(), "Replica may be incomplete: initial scan not confirmed at DONE");
+        }
+
+        env.Exec(env.Destination, TStringBuilder() << "DROP ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath << "`;");
+        env.WaitFor([&] { return !DstExists(env, TSchemaSyncEnv::ReplicationPath); }, "replication dropped");
     }
 
     // A worker failing while DONE waits for its barrier is not held for a round: rounds stop under DONE.

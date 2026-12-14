@@ -199,7 +199,7 @@ private:
             {"selfId", SelfId()},
             {"issues", issues.ToOneLineString()});
         // Forward before the final data batch, including when it has no rows.
-        Send(ComputeActorId, ev->Release().Release());
+        Send(ComputeActorId, new TEvAsyncInputError(InputIndex, issues, NDqProto::StatusIds::UNSPECIFIED));
     }
 
     // IDqComputeActorAsyncInput implementation

@@ -17,6 +17,7 @@
 #include <ydb/library/backup/util.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/map.h>
 #include <util/generic/serialized_enum.h>
 #include <util/string/builder.h>
 #include <util/string/join.h>
@@ -188,10 +189,11 @@ void TCommandImportBase::FillCommonImportSettings(TSettings& settings) {
     }
 }
 
-bool IsSupportedObject(TStringBuf& key) {
-    return key.ChopSuffix(NDump::NFiles::TableScheme().FileName)
-        || key.ChopSuffix(NDump::NFiles::CreateView().FileName)
-        || key.ChopSuffix(NDump::NFiles::CreateTopic().FileName);
+bool IsSupportedObject(TStringBuf fileName) {
+    return fileName == NDump::NFiles::TableScheme().FileName
+        || fileName == NDump::NFiles::CreateView().FileName
+        || fileName == NDump::NFiles::CreateTopic().FileName
+        || fileName == NDump::NFiles::CreateExternalDataSource().FileName;
 }
 
 template <typename TSettings>
@@ -242,39 +244,49 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 item.Destination += "/";
             }
 
-            TVector<NImport::TImportFromS3Settings::TItem> items;
+            // --item addresses a physical S3 prefix, including backups without
+            // SchemaMapping. Collect all pages before classifying metadata-only
+            // prefixes so a later scheme.pb never yields a duplicate object.
+            enum class EMarker { Metadata, Scheme };
+            TMap<TString, EMarker> objects;
             do {
                 auto listResult = s3Client->ListObjectKeys(item.Source, token);
                 token = listResult.NextToken;
                 for (TStringBuf key : listResult.Keys) {
-                    if (IsSupportedObject(key)) {
-                        key.ChopSuffix("/");
-                        TString destination;
-                        if (const auto suffix = key.substr(item.Source.size())) {
-                            destination = item.Destination + suffix;
-                        } else {
-                            destination = NormalizePath(item.Destination);
-                        }
-                        items.push_back({TString(key), std::move(destination)});
+                    const TStringBuf fileName = key.RNextTok('/');
+                    if (IsSupportedObject(fileName)) {
+                        objects[TString(key)] = EMarker::Scheme;
+                    } else if (fileName == "metadata.json" && key) {
+                        objects.try_emplace(TString(key), EMarker::Metadata);
                     }
                 }
             } while (token);
 
-            Sort(items, [](const auto& a, const auto& b) {
-                return a.Src < b.Src;
-            });
-
-            THashSet<TString> seen;
-            for (auto& item : items) {
-                TStringBuf key = item.Src;
-                // try to skip /<index_name>/<indexImplTable>
-                key.RNextTok('/');
-                key.RNextTok('/');
-                if (seen.contains(key)) {
+            THashSet<TString> leaves;
+            for (const auto& [key, marker] : objects) {
+                // A table owns its index implementation tables and other internal
+                // objects. A directory can have independently restorable children.
+                TStringBuf parent(key);
+                bool insideObject = false;
+                while (parent) {
+                    parent.RNextTok('/');
+                    if (leaves.contains(TString(parent))) {
+                        insideObject = true;
+                        break;
+                    }
+                }
+                if (insideObject) {
                     continue;
                 }
-                seen.insert(TString{item.Src});
-                settings.AppendItem(std::move(item));
+                if (marker == EMarker::Scheme) {
+                    leaves.insert(key);
+                } else if (!s3Client->IsDirectoryBackup(key + "/metadata.json")) {
+                    continue;
+                }
+                const TString destination = key.size() < item.Source.size()
+                    ? NormalizePath(item.Destination)
+                    : item.Destination + key.substr(item.Source.size());
+                settings.AppendItem({key, destination});
             }
         }
     } catch (...) {

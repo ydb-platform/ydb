@@ -514,7 +514,7 @@ class TSchemeUploader: public TExportFilesUploader<TSchemeUploader<TSettings>, T
                     attributes.emplace(attr.GetKey(), attr.GetValue());
                 }
             }
-            Metadata.SetDirectoryAttributes(std::move(attributes));
+            Metadata.SetDirectory({.UserAttributes = std::move(attributes)});
             return true;
         }
         if (!FillExportProperties(error)) {

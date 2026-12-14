@@ -730,7 +730,7 @@ private:
             // A child creation may implicitly create its ancestors. Let a selected
             // directory install its owner, ACL and attributes first.
             if (parent.State == EState::GetScheme
-                || (parent.Metadata.GetDirectoryAttributes() && parent.State != EState::Done)) {
+                || (parent.Metadata.IsDirectory() && parent.State != EState::Done)) {
                 return;
             }
         }
@@ -1747,7 +1747,7 @@ private:
         }
 
         const auto dst = TPath::Resolve(item.DstPathName, Self);
-        const bool directory = item.Metadata.GetDirectoryAttributes().has_value();
+        const bool directory = item.Metadata.IsDirectory();
         if (directory) {
             if (dst.IsResolved() && !dst.IsDeleted()) {
                 if (!CanReuseDirectory(dst, *importInfo, item)) {
@@ -2098,7 +2098,7 @@ private:
                 break;
             }
             case EState::CreateSchemeObject:
-                if (item.Metadata.GetDirectoryAttributes()) {
+                if (item.Metadata.IsDirectory()) {
                     TString error;
                     auto propose = CreateDirectoryPropose(Self, txId, *importInfo, i, error);
                     if (!propose) {
@@ -2277,7 +2277,7 @@ private:
             }
         }
 
-        if (item.State == EState::CreateSchemeObject && item.Metadata.GetDirectoryAttributes()
+        if (item.State == EState::CreateSchemeObject && item.Metadata.IsDirectory()
             && IsIn({NKikimrScheme::StatusSuccess, NKikimrScheme::StatusAlreadyExists,
                 NKikimrScheme::StatusMultipleModifications, NKikimrScheme::StatusAccepted}, record.GetStatus())) {
             const auto dst = TPath::Resolve(item.DstPathName, Self);
@@ -2555,7 +2555,7 @@ private:
         }
 
         case EState::CreateSchemeObject:
-            if (item.Metadata.GetDirectoryAttributes()) {
+            if (item.Metadata.IsDirectory()) {
                 const auto dst = TPath::Resolve(item.DstPathName, Self);
                 if (!CanReuseDirectory(dst, *importInfo, item) || dst.IsUnderOperation()
                     || (item.DstPathId && dst->PathId != item.DstPathId)) {

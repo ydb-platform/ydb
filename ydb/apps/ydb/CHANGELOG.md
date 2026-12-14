@@ -1,6 +1,7 @@
 
 ## 2.36.0 ##
 
+* `ydb import s3 --item` now discovers empty directories and directory attributes in unencrypted S3 exports.
 * `ydb export s3` and `ydb export nfs` include empty directories on servers with directory export enabled.
 * `ydb tools dump` now prefetches the next result part while writing the current part of a column-oriented table to CSV.
 * On servers that support `PRAGMA kikimr.OptEnableOlapSortedRead`, `ydb tools dump` uses it to reduce server memory used to sort large column-oriented tables during a dump.

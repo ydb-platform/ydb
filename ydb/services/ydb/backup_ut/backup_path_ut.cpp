@@ -625,11 +625,11 @@ void ExportEmptyDirectoriesImpl(TBackupTestFixture& f) {
         names.insert(entry.ObjectPath);
         const TString prefix = NKikimr::NBackup::NormalizeItemPrefix(entry.ExportPrefix) + "/";
         const auto metadata = NKikimr::NBackup::TMetadata::Deserialize(read(prefix + "metadata.json"));
-        UNIT_ASSERT(metadata.GetDirectoryAttributes());
+        UNIT_ASSERT(metadata.IsDirectory());
         if (entry.ObjectPath.empty()) {
-            UNIT_ASSERT_VALUES_EQUAL(metadata.GetDirectoryAttributes()->at("team"), "billing");
+            UNIT_ASSERT_VALUES_EQUAL(metadata.GetDirectory().UserAttributes.at("team"), "billing");
         } else {
-            UNIT_ASSERT(metadata.GetDirectoryAttributes()->empty());
+            UNIT_ASSERT(metadata.GetDirectory().UserAttributes.empty());
         }
         read(prefix + "permissions.pb");
         read(prefix + "metadata.json.sha256");

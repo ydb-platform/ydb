@@ -626,7 +626,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         }
 
         auto nextStep = [this]() {
-            if (ImportInfo->Items.at(ItemIdx).Metadata.GetDirectoryAttributes()) {
+            if (ImportInfo->Items.at(ItemIdx).Metadata.IsDirectory()) {
                 if (NeedDownloadPermissions) {
                     StartDownloadingPermissions();
                 } else {
@@ -1252,7 +1252,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
 
     void StartDownloadingAdditionalObjects() {
         auto& item = ImportInfo->Items.at(ItemIdx);
-        if (item.Metadata.GetDirectoryAttributes()) {
+        if (item.Metadata.IsDirectory()) {
             Reply();
         } else if (item.Kesus) {
             if (!ValidateKesusMetadata()) {

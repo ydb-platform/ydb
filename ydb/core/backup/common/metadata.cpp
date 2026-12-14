@@ -31,12 +31,16 @@ const TString& TMetadata::GetSourceDatabase() const {
     return SourceDatabase;
 }
 
-void TMetadata::SetDirectoryAttributes(TMap<TString, TString> attributes) {
-    DirectoryAttributes = std::move(attributes);
+void TMetadata::SetDirectory(TDirectoryMetadata directory) {
+    Directory = std::move(directory);
 }
 
-const std::optional<TMap<TString, TString>>& TMetadata::GetDirectoryAttributes() const {
-    return DirectoryAttributes;
+bool TMetadata::IsDirectory() const {
+    return Directory.has_value();
+}
+
+const TDirectoryMetadata& TMetadata::GetDirectory() const {
+    return Directory.value();
 }
 
 void TMetadata::AddChangefeed(const TChangefeedMetadata& changefeed) {
@@ -100,9 +104,9 @@ TString TMetadata::Serialize() const {
     if (EnablePermissions) {
         m["permissions"] = static_cast<int>(*EnablePermissions);
     }
-    if (DirectoryAttributes) {
+    if (IsDirectory()) {
         m["object_type"] = "directory";
-        for (const auto& [key, value] : *DirectoryAttributes) {
+        for (const auto& [key, value] : GetDirectory().UserAttributes) {
             m["user_attributes"][key] = value;
         }
     }
@@ -174,10 +178,10 @@ TMetadata TMetadata::Deserialize(const TString& metadata) {
     if (json.Has("object_type")) {
         Y_ENSURE(parsed, "Invalid backup object metadata JSON");
         Y_ENSURE(json["object_type"].GetStringSafe() == "directory", "Unsupported backup object type");
-        result.DirectoryAttributes.emplace();
+        auto& directory = result.Directory.emplace();
         if (json.Has("user_attributes")) {
             for (const auto& [key, attribute] : json["user_attributes"].GetMapSafe()) {
-                result.DirectoryAttributes->emplace(key, attribute.GetStringSafe());
+                directory.UserAttributes.emplace(key, attribute.GetStringSafe());
             }
         }
     }

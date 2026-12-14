@@ -162,6 +162,8 @@ public:
 
     //! Discards a deferred publication. Waits for outstanding write acknowledgements tracked by this handle.
     //! Producer writes that are still queued can race with cancellation.
+    //! If a write session aborts with unacknowledged writes during the wait, this returns SESSION_EXPIRED
+    //! before sending the cancellation request. Use the same handle to retry cancellation.
     TAsyncCancelPublicationResult CancelPublication(
         const TDeferredPublication& publication,
         const TCancelPublicationSettings& settings = {});

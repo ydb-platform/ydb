@@ -399,6 +399,7 @@ public:
 
     //! @fn TSelf& Tx(const std::optional<std::reference_wrapper<TTransactionBase>>& value)
     //! Associates the write with a transaction. The message becomes visible when the transaction commits.
+    //! When writing through IProducer, keep the transaction alive and wait for a successful IProducer::Flush() before committing.
     FLUENT_SETTING_OPTIONAL(std::reference_wrapper<TTransactionBase>, Tx);
 
     //! Deferred publication identity. Incompatible with Tx.

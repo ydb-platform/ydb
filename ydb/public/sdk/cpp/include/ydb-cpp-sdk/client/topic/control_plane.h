@@ -199,7 +199,7 @@ public:
     //! Returns the read session currently associated with this partition.
     std::string GetReadSessionId() const;
     const TInstant& GetLastReadTime() const;
-    //! Returns the reported maximum delay from server write to consumption.
+    //! Returns the estimated read lag for this partition. Returns zero when the consumer is caught up.
     const TDuration& GetMaxReadTimeLag() const;
     //! Returns the reported maximum delay from message creation to server write.
     const TDuration& GetMaxWriteTimeLag() const;
@@ -299,7 +299,7 @@ public:
     void SerializeTo(Ydb::Topic::AutoPartitioningSettings& proto) const;
 
     EAutoPartitioningStrategy GetStrategy() const;
-    //! Returns the observation window used to evaluate sustained write load.
+    //! Returns the rolling window over which average write utilization is measured for automatic scaling.
     TDuration GetStabilizationWindow() const;
     //! Returns the write utilization threshold for considering a merge.
     ui32 GetDownUtilizationPercent() const;
@@ -322,7 +322,7 @@ public:
     //! Selects which automatic split and merge actions are allowed.
     FLUENT_SETTING_OPTIONAL(EAutoPartitioningStrategy, Strategy);
     //! @fn TSelf& StabilizationWindow(const std::optional<TDuration>& value)
-    //! Sets how long write load must stay beyond a threshold before a partition becomes eligible for scaling.
+    //! Sets the rolling window over which average write utilization is measured for automatic scaling.
     FLUENT_SETTING_OPTIONAL(TDuration, StabilizationWindow);
     //! @fn TSelf& DownUtilizationPercent(const std::optional<ui64>& value)
     //! Sets the write utilization threshold below which a partition becomes a merge candidate.
@@ -359,7 +359,6 @@ public:
     uint64_t GetMinActivePartitions() const;
     //! Returns the maximum number of active partitions for automatic scaling.
     uint64_t GetMaxActivePartitions() const;
-   //! Returns the maximum number of active partitions for automatic scaling.
     //! Returns the legacy total partition limit, which counted read-only partitions. Returns zero if unset.
     //! @deprecated Use GetMaxActivePartitions() for the automatic split limit.
     uint64_t GetPartitionCountLimit() const;
@@ -1114,7 +1113,7 @@ public:
         return *this;
     }
 
-    //! Sets how long write load must stay beyond a threshold before a partition becomes eligible for scaling.
+    //! Sets the rolling window over which average write utilization is measured for automatic scaling.
     TSelf StabilizationWindow(TDuration value) {
         Settings_.StabilizationWindow_ = value;
         return *this;

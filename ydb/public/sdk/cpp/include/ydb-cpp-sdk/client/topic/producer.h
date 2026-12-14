@@ -139,6 +139,7 @@ class IProducer {
 public:
     //! Queues a message for its selected partition. May wait for buffer capacity up to MaxBlockTimeout.
     //! Check the returned status before treating the message as accepted.
+    //! For transactional writes, keep the transaction alive and wait for a successful Flush() before committing.
     [[nodiscard]] virtual TWriteResult Write(TWriteMessage&& message) = 0;
 
     //! Returns a future for writes queued before this call to receive server acknowledgements.

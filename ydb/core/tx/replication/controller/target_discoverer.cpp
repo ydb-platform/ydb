@@ -21,6 +21,8 @@
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 
+#include <tuple>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -125,11 +127,13 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
         Pending.insert(idx);
     }
 
-    void DescribeTopicParent(ui32 idx) {
-        const auto& path = Paths.at(idx).first;
-        const bool isAbsolutePath = IsStartWithSlash(path);
-        const auto absolutePath = CanonizePath(isAbsolutePath ? path
+    TString CanonicalSourcePath(const TString& path) const {
+        return CanonizePath(IsStartWithSlash(path) ? path
             : Config.GetSrcConnectionParams().GetDatabase() + "/" + path);
+    }
+
+    void DescribeTopicParent(ui32 idx) {
+        const auto absolutePath = CanonicalSourcePath(Paths.at(idx).first);
         Send(YdbProxy, new TEvYdbProxy::TEvDescribePathRequest(TString(ExtractParent(absolutePath)), {}), 0, idx);
         TopicParents.insert(idx);
     }
@@ -180,7 +184,7 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 break;
             case NYdb::NScheme::ESchemeEntryType::Topic:
                 if (IsReplication()) {
-                    if (!AppData()->FeatureFlags.GetEnableTopicReplication()) {
+                    if (!TopicReplicationEnabled) {
                         return RejectTarget(ev->Cookie, "Topic replication is disabled by EnableTopicReplication");
                     }
                     return DescribeTopicParent(ev->Cookie);
@@ -330,6 +334,11 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
         if (Failed) {
             Send(Parent, new TEvPrivate::TEvDiscoveryTargetsResult(ReplicationId, std::move(Failed)));
         } else {
+            THashSet<std::tuple<TReplication::ETargetKind, TString, TString>> seen;
+            EraseIf(ToAdd, [&](const auto& target) {
+                return !seen.emplace(target.Kind, CanonicalSourcePath(target.Config->GetSrcPath()),
+                    CanonizePath(target.Config->GetDstPath())).second;
+            });
             Send(Parent, new TEvPrivate::TEvDiscoveryTargetsResult(ReplicationId, std::move(ToAdd), {}));
         }
 
@@ -365,6 +374,11 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             YDB_LOG_DEBUG("Listing succeeded",
                 {"path", path.first});
 
+            const auto addPath = [&](const auto& name) {
+                Paths.emplace_back(path.first + '/' + name, path.second + '/' + name);
+                return Paths.size() - 1;
+            };
+
             for (const auto& child : result.GetChildren()) {
                 switch (child.Type) {
                 case NYdb::NScheme::ESchemeEntryType::SubDomain:
@@ -378,10 +392,12 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                     }
                     break;
                 case NYdb::NScheme::ESchemeEntryType::Table:
-                    Paths.emplace_back(
-                        path.first  + '/' + child.Name,
-                        path.second + '/' + child.Name);
-                    DescribeTable(Paths.size() - 1);
+                    DescribeTable(addPath(child.Name));
+                    break;
+                case NYdb::NScheme::ESchemeEntryType::Topic:
+                    if (TopicReplicationEnabled) {
+                        DescribeTopic(addPath(child.Name));
+                    }
                     break;
                 default:
                     break;
@@ -469,6 +485,7 @@ public:
 
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
+        TopicReplicationEnabled = AppData()->FeatureFlags.GetEnableTopicReplication();
         for (ui32 i = 0; i < Paths.size(); ++i) {
             DescribePath(i);
         }
@@ -499,6 +516,8 @@ private:
 
     ui64 NextListingId = 1;
     THashMap<ui64, std::pair<TString, TString>> Listings;
+
+    bool TopicReplicationEnabled = false;
 
     THashSet<ui32> Pending;
     THashSet<ui32> TopicParents;

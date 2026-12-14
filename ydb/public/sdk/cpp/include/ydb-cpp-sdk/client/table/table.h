@@ -405,7 +405,7 @@ public:
     EVectorType VectorType = EVectorType::Unspecified;
     //! Number of coordinates per vector.
     uint32_t VectorDimension = 0;
-    //! Minimum partition row count for using the HNSW graph. Smaller partitions use brute-force search.
+    //! Minimum partition row count for the initial HNSW graph build.
     uint64_t MinRows = DefaultMinRows;
     //! Controls the number of graph neighbors stored per node.
     uint32_t M = DefaultM;
@@ -859,7 +859,7 @@ public:
     //! Includes user security identifiers in change records.
     TChangefeedDescription& WithUserSIDs();
     // Enable TraceIds
-    //! Includes trace identifiers in change records.
+    //! Includes trace identifiers when available in EChangefeedFormat::Json and EChangefeedFormat::DebeziumJson records.
     TChangefeedDescription& WithTraceIds();
     // Attributes
     TChangefeedDescription& AddAttribute(const std::string& key, const std::string& value);
@@ -1309,7 +1309,6 @@ public:
 
     //! Returns the primary-key columns in key order.
     const std::vector<std::string>& GetPrimaryKeyColumns() const;
-   //! Returns column types, families, nullability, and sequence metadata.
     //! Returns legacy column definitions containing the name and type.
     //! @deprecated Use GetTableColumns() for full column metadata.
     std::vector<TColumn> GetColumns() const;
@@ -1323,7 +1322,6 @@ public:
     std::vector<TChangefeedDescription> GetChangefeedDescriptions() const;
     //! Returns the TTL and tiering configuration, if present.
     std::optional<TTtlSettings> GetTtlSettings() const;
-   //! Returns the TTL and tiering configuration, if present.
     //! Always returns an empty optional.
     //! @deprecated Use GetTtlSettings() to retrieve TTL and tiering settings.
     std::optional<std::string> GetTiering() const;
@@ -1975,7 +1973,7 @@ struct TClientSettings : public TCommonClientSettingsBase<TClientSettings> {
     FLUENT_SETTING_DEFAULT(uint32_t, MinSessionCV, 20);
 
     //! @fn TSelf& AllowRequestMigration(const bool& value)
-    //! Allows requests to migrate between sessions during session balancing.
+    //! Uses the original query text as the prepared-query cache key when true and its SHA-256 hash when false.
     FLUENT_SETTING_DEFAULT(bool, AllowRequestMigration, true);
 
     //! @fn TSelf& SessionPoolSettings(const TSessionPoolSettings& value)
@@ -2029,8 +2027,8 @@ struct TStreamExecScanQuerySettings : public TRequestSettings<TStreamExecScanQue
     FLUENT_SETTING_DEFAULT(ECollectQueryStatsMode, CollectQueryStats, ECollectQueryStatsMode::None);
 
     //! @fn TSelf& CollectFullDiagnostics(const bool& value)
-    //! Requests full query compilation diagnostics.
-    //! @deprecated Set CollectQueryStats to Full or higher and read TQueryStats::GetMeta().
+    //! Current servers ignore this legacy flag and select diagnostics by execution mode and statistics level.
+    //! @deprecated For query execution, set CollectQueryStats to Full or Profile and read TQueryStats::GetMeta().
     FLUENT_SETTING_DEFAULT(bool, CollectFullDiagnostics, false);
 };
 
@@ -2958,7 +2956,7 @@ struct TReadTableSettings : public TRequestSettings<TReadTableSettings> {
     FLUENT_SETTING_OPTIONAL(uint64_t, RowLimit);
 
     //! @fn TSelf& UseSnapshot(const std::optional<bool>& value)
-    //! Controls whether to read from a server-side snapshot.
+    //! ReadTable always uses a server-side snapshot. Passing false returns BAD_REQUEST.
     FLUENT_SETTING_OPTIONAL(bool, UseSnapshot);
 
     //! @fn TSelf& BatchLimitBytes(const std::optional<uint64_t>& value)

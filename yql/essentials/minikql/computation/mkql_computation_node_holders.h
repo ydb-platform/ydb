@@ -26,8 +26,6 @@
 
 namespace NKikimr::NMiniKQL {
 
-class TMemoryUsageInfo;
-
 const ui32 CodegenArraysFallbackLimit = 1000U;
 
 template <typename Type, EMemorySubPool MemoryPool = EMemorySubPool::Default>

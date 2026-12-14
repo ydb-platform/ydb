@@ -17,6 +17,9 @@ namespace NKikimr::NPrivate {
 ////////////////////////////////////////////
 using TCountersVector = TVector<::NMonitoring::TDynamicCounters::TCounterPtr>;
 
+// (tabletId, followerId): followers of one tablet on one node are separate sources
+using TTabletKey = std::pair<ui64, ui32>;
+
 struct THistogramCounter {
     NMonitoring::THistogramPtr Histogram;
 
@@ -39,7 +42,8 @@ public:
     TAggregatedSimpleCounters(
         ::NMonitoring::TDynamicCounterPtr counterGroup,
         ::NMonitoring::TCountableBase::EVisibility visibility
-            = ::NMonitoring::TCountableBase::EVisibility::Public);
+            = ::NMonitoring::TCountableBase::EVisibility::Public,
+        bool memOnly = false);
 
     void Reserve(size_t hint);
 
@@ -51,8 +55,8 @@ public:
     ui64 GetMax(ui32 counterIndex) const;
     void SetMax(ui32 counterIndex, ui64 value);
 
-    void SetValues(ui64 tabletId, const TVector<ui64>& values, NKikimrTabletBase::TTabletTypes::EType tabletType);
-    void ForgetTablet(ui64 tabletId);
+    void SetValues(const TTabletKey& tabletId, const TVector<ui64>& values, NKikimrTabletBase::TTabletTypes::EType tabletType);
+    void ForgetTablet(const TTabletKey& tabletId);
     void RecalcAll();
 
     bool Find(const TString& name, TVector<TTabletCounterValue>& results) const;
@@ -60,12 +64,13 @@ public:
 private:
     ::NMonitoring::TDynamicCounterPtr CounterGroup;
     ::NMonitoring::TCountableBase::EVisibility Visibility;
+    bool MemOnly;
 
     TCountersVector MaxSimpleCounters;
     TCountersVector SumSimpleCounters;
     THistogramVector HistSimpleCounters;
 
-    using TCountersByTabletIdMap = THashMap<ui64, TVector<ui64>>;
+    using TCountersByTabletIdMap = THashMap<TTabletKey, TVector<ui64>>;
     TCountersByTabletIdMap CountersByTabletId;
 
     TVector<bool> ChangedCounters;
@@ -77,7 +82,8 @@ public:
     TAggregatedCumulativeCounters(
         ::NMonitoring::TDynamicCounterPtr counterGroup,
         ::NMonitoring::TCountableBase::EVisibility visibility
-            = ::NMonitoring::TCountableBase::EVisibility::Public);
+            = ::NMonitoring::TCountableBase::EVisibility::Public,
+        bool memOnly = false);
 
     void Reserve(size_t hint);
 
@@ -86,8 +92,8 @@ public:
     ui64 GetMax(ui32 counterIndex) const;
     void SetMax(ui32 counterIndex, ui64 value);
 
-    void SetValues(ui64 tabletId, const TVector<ui64>& values, NKikimrTabletBase::TTabletTypes::EType tabletType);
-    void ForgetTablet(ui64 tabletId);
+    void SetValues(const TTabletKey& tabletId, const TVector<ui64>& values, NKikimrTabletBase::TTabletTypes::EType tabletType);
+    void ForgetTablet(const TTabletKey& tabletId);
     void RecalcAll();
 
     bool Find(const TString& name, TVector<TTabletCounterValue>& results) const;
@@ -95,11 +101,12 @@ public:
 private:
     ::NMonitoring::TDynamicCounterPtr CounterGroup;
     ::NMonitoring::TCountableBase::EVisibility Visibility;
+    bool MemOnly;
 
     TCountersVector MaxCumulativeCounters;
     THistogramVector HistCumulativeCounters;
 
-    using TCountersByTabletIdMap = THashMap<ui64, TVector<ui64>>;
+    using TCountersByTabletIdMap = THashMap<TTabletKey, TVector<ui64>>;
     TCountersByTabletIdMap CountersByTabletId;
 
     TVector<bool> ChangedCounters;
@@ -111,7 +118,8 @@ public:
     TAggregatedHistogramCounters(
         ::NMonitoring::TDynamicCounterPtr counterGroup,
         ::NMonitoring::TCountableBase::EVisibility visibility
-            = ::NMonitoring::TCountableBase::EVisibility::Public);
+            = ::NMonitoring::TCountableBase::EVisibility::Public,
+        bool memOnly = false);
 
     void Reserve(size_t hint);
 
@@ -124,13 +132,13 @@ public:
         THashMap<TString, THolder<THistogramCounter>>& histogramAggregates);
 
     void SetValue(
-        ui64 tabletId,
+        const TTabletKey& tabletId,
         ui32 counterIndex,
         const NKikimr::TTabletPercentileCounter& percentileCounter,
         const char* name,
         NKikimrTabletBase::TTabletTypes::EType tabletType);
 
-    void ForgetTablet(ui64 tabletId);
+    void ForgetTablet(const TTabletKey& tabletId);
 
     NMonitoring::THistogramPtr GetHistogram(size_t i);
 
@@ -144,6 +152,7 @@ private:
 private:
     ::NMonitoring::TDynamicCounterPtr CounterGroup;
     ::NMonitoring::TCountableBase::EVisibility Visibility;
+    bool MemOnly;
 
     // monitoring counters holders, updated only during recalculation
     TVector<NMonitoring::THistogramPtr> Histograms;
@@ -153,8 +162,8 @@ private:
     // per percentile counter bounds.
     TVector<NMonitoring::TBucketBounds> BucketBounds;
 
-    // tabletId -> values
-    using TCountersByTabletIdMap = THashMap<ui64, TValuesVec>;
+    // (tabletId, followerId) -> values
+    using TCountersByTabletIdMap = THashMap<TTabletKey, TValuesVec>;
 
     // counter values (not "real" monitoring counters);
     TVector<TCountersByTabletIdMap> CountersByTabletId; // each index is map from tablet to counter value

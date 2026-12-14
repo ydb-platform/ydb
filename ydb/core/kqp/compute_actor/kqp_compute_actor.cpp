@@ -8,6 +8,7 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/kqp/federated_query/actors/lookup_actor/kikimr_lookup_factories.h>
 #include <ydb/core/kqp/runtime/kqp_compute.h>
+#include <ydb/core/kqp/runtime/common/kqp_remote_embedder_stage.h>
 #include <ydb/core/kqp/runtime/kqp_full_text_source.h>
 #include <ydb/core/kqp/runtime/kqp_read_actor.h>
 #include <ydb/core/kqp/runtime/kqp_read_table.h>
@@ -56,6 +57,10 @@ TComputationNodeFactory GetKqpActorComputeFactory(TKqpScanComputeContext* comput
 
             auto name = callable.GetType()->GetName();
 
+            if (name == "KqpRemoteEmbedderStage"sv) {
+                return WrapKqpRemoteEmbedderStage(callable, ctx, *computeCtx);
+            }
+
             if (name == "KqpWideReadTable"sv) {
                 return WrapKqpScanWideReadTable(callable, ctx, *computeCtx);
             }
@@ -91,10 +96,6 @@ TComputationNodeFactory GetKqpActorComputeFactory(TKqpScanComputeContext* comput
 
             if (name == "DqHashAggregate"sv) {
                 return WrapDqHashAggregate(callable, ctx);
-            }
-
-            if (name == "FulltextAnalyze"sv) {
-                return WrapFulltextAnalyze(callable, ctx);
             }
 
             if (name == "KqpStreamEnumerate"sv) {
@@ -162,19 +163,24 @@ IDqOutputConsumer::TPtr TKqpTaskRunnerExecutionContext::CreateOutputConsumer(con
     const NKikimr::NMiniKQL::THolderFactory& holderFactory,
     TVector<IDqOutput::TPtr>&& outputs, NUdf::IPgBuilder* /* pgBuilder */) const
 {
+    IDqOutputConsumer::TPtr output;
     switch (outputDesc.GetTypeCase()) {
         case NDqProto::TTaskOutput::kRangePartition: {
             YQL_ENSURE(false, "unsupported");
         }
 
         case NDqProto::TTaskOutput::kEffects: {
-            return MakeIntrusive<TKqpApplyEffectsConsumer>(applyCtx);
+            output = MakeIntrusive<TKqpApplyEffectsConsumer>(applyCtx);
+            break;
         }
 
         default: {
-            return DqBuildOutputConsumer(outputDesc, type, typeEnv, holderFactory, std::move(outputs), MinFillPercentage_);
+            output = DqBuildOutputConsumer(outputDesc, type, typeEnv, holderFactory, std::move(outputs), MinFillPercentage_);
+            break;
         }
     }
+    ComputeCtx_.RegisterRemoteEmbedderOutput(output.Get());
+    return output;
 }
 
 NYql::NDq::IDqAsyncIoFactory::TPtr CreateKqpAsyncIoFactory(
@@ -199,8 +205,14 @@ NYql::NDq::IDqAsyncIoFactory::TPtr CreateKqpAsyncIoFactory(
 
     if (federatedQuerySetup) {
         auto s3HttpRetryPolicy = NYql::GetFqHTTPRetryPolicy();
-        s3ActorsFactory->RegisterS3ReadActorFactory(*factory, federatedQuerySetup->CredentialsFactory, federatedQuerySetup->HttpGateway, s3HttpRetryPolicy, federatedQuerySetup->S3ReadActorFactoryConfig, nullptr, federatedQuerySetup->S3GatewayConfig.GetAllowLocalFiles());
-        s3ActorsFactory->RegisterS3WriteActorFactory(*factory,  federatedQuerySetup->CredentialsFactory, federatedQuerySetup->HttpGateway, s3HttpRetryPolicy);
+        s3ActorsFactory->RegisterS3ReadActorFactory(*factory, federatedQuerySetup->CredentialsFactory, federatedQuerySetup->HttpGateway,
+            s3HttpRetryPolicy, federatedQuerySetup->S3ReadActorFactoryConfig, nullptr, federatedQuerySetup->S3GatewayConfig.GetAllowLocalFiles(),
+            counters->GetKqpCounters()->GetSubgroup("subsystem", "S3ReadActor"));
+        s3ActorsFactory->RegisterS3WriteActorFactory(*factory, federatedQuerySetup->CredentialsFactory, federatedQuerySetup->HttpGateway,
+            {
+                .Default = s3HttpRetryPolicy,
+                .DataUpload = NYql::GetFqHTTPRetryPolicy(NYql::ERewindRetry::Enabled),
+            });
 
         if (federatedQuerySetup->ConnectorClient) {
             RegisterGenericProviderFactories(*factory, federatedQuerySetup->CredentialsFactory, federatedQuerySetup->ConnectorClient);

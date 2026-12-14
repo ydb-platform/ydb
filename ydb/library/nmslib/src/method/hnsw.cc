@@ -23,11 +23,18 @@
 *
 */
 
+#include <ydb/library/nmslib/snapshot_io/snapshot_io.h>
+
+#include <library/cpp/dot_product/dot_product.h>
+#include <util/system/cpu_id.h>
+
 #include <atomic>
 #include <cmath>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <new>
+#include <type_traits>
 
 #include "portable_prefetch.h"
 #include "portable_simd.h"
@@ -69,9 +76,79 @@
 
 namespace similarity {
 
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    __attribute__((target("avx2")))
+    static uint32_t L2SqrBytesAvx2(const uint8_t* lhs, const uint8_t* rhs, size_t qty) {
+        static_assert(Hnsw<float>::MaxLosslessL2Dimension * uint64_t{255} * 255
+            <= std::numeric_limits<uint32_t>::max());
+        __m256i sums[4] = {_mm256_setzero_si256(), _mm256_setzero_si256(),
+            _mm256_setzero_si256(), _mm256_setzero_si256()};
+        size_t offset = 0;
+        for (; qty - offset >= 64; offset += 64) {
+            for (size_t lane = 0; lane < 4; ++lane) {
+                const auto a = _mm256_cvtepu8_epi16(_mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(lhs + offset + lane * 16)));
+                const auto b = _mm256_cvtepu8_epi16(_mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(rhs + offset + lane * 16)));
+                const auto delta = _mm256_sub_epi16(a, b);
+                sums[lane] = _mm256_add_epi32(sums[lane], _mm256_madd_epi16(delta, delta));
+            }
+        }
+        for (; qty - offset >= 16; offset += 16) {
+            const auto a = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(lhs + offset)));
+            const auto b = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(rhs + offset)));
+            const auto delta = _mm256_sub_epi16(a, b);
+            sums[0] = _mm256_add_epi32(sums[0], _mm256_madd_epi16(delta, delta));
+        }
+        const auto sum = _mm256_add_epi32(_mm256_add_epi32(sums[0], sums[1]), _mm256_add_epi32(sums[2], sums[3]));
+        alignas(32) uint32_t lanes[8];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), sum);
+        uint32_t result = 0;
+        for (const auto lane : lanes) {
+            result += lane;
+        }
+        for (; offset < qty; ++offset) {
+            const int delta = int(lhs[offset]) - int(rhs[offset]);
+            result += delta * delta;
+        }
+        return result;
+    }
+
+    // Keep the rest of the library portable. Four independent accumulators
+    // avoid serializing every cache line on one FMA dependency chain.
+    __attribute__((target("avx2,fma")))
+    static float L2SqrAvx2(const float* lhs, const float* rhs, size_t& qty, float*) {
+        __m256 sums[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(),
+            _mm256_setzero_ps(), _mm256_setzero_ps()};
+        size_t offset = 0;
+        for (; qty - offset >= 32; offset += 32) {
+            for (size_t lane = 0; lane < 4; ++lane) {
+                const auto delta = _mm256_sub_ps(_mm256_loadu_ps(lhs + offset + lane * 8),
+                    _mm256_loadu_ps(rhs + offset + lane * 8));
+                sums[lane] = _mm256_fmadd_ps(delta, delta, sums[lane]);
+            }
+        }
+        for (; qty - offset >= 8; offset += 8) {
+            const auto delta = _mm256_sub_ps(_mm256_loadu_ps(lhs + offset), _mm256_loadu_ps(rhs + offset));
+            sums[0] = _mm256_fmadd_ps(delta, delta, sums[0]);
+        }
+        const auto sum = _mm256_add_ps(_mm256_add_ps(sums[0], sums[1]), _mm256_add_ps(sums[2], sums[3]));
+        alignas(32) float lanes[8];
+        _mm256_store_ps(lanes, sum);
+        float result = lanes[0] + lanes[1] + lanes[2] + lanes[3]
+            + lanes[4] + lanes[5] + lanes[6] + lanes[7];
+        for (; offset < qty; ++offset) {
+            const float delta = lhs[offset] - rhs[offset];
+            result += delta * delta;
+        }
+        return result;
+    }
+#endif
+
     float
-    NegativeDotProduct(const float *pVect1, const float *pVect2, size_t &qty, float * __restrict TmpRes) {
-        return -ScalarProduct(pVect1, pVect2, qty, TmpRes);
+    NegativeDotProduct(const float *pVect1, const float *pVect2, size_t &qty, float *) {
+        // Select AVX2/FMA at runtime when available, keeping the portable fallback.
+        return -::DotProduct(pVect1, pVect2, qty);
     }
 
     /*
@@ -90,7 +167,17 @@ namespace similarity {
         return LInfNormSIMD(pVect1, pVect2, qty);
     }
 
+    static DistFuncType L2SquaredDistFuncType(size_t dimension) {
+        return dimension % 16 == 0 ? kL2Sqr16Ext : kL2SqrExt;
+    }
+
     EfficientDistFunc getDistFunc(DistFuncType funcType) {
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+        static const bool haveAvx2Fma = NX86::HaveAVX2() && NX86::HaveFMA();
+        if ((funcType == kL2Sqr16Ext || funcType == kL2SqrExt) && haveAvx2Fma) {
+            return L2SqrAvx2;
+        }
+#endif
         switch (funcType) {
             case kL2Sqr16Ext : return L2Sqr16Ext;
             case kL2SqrExt   : return L2SqrExt;
@@ -103,6 +190,14 @@ namespace similarity {
         return nullptr;
     }
 
+    float HnswFloatL2SquaredDistance(const Object& target, const Object& vector) {
+        CHECK(target.datalength() > 0);
+        CHECK(target.datalength() == vector.datalength());
+        size_t dimension = target.datalength() / sizeof(float);
+        TMP_RES_ARRAY(tmp);
+        return getDistFunc(L2SquaredDistFuncType(dimension))(
+            reinterpret_cast<const float*>(target.data()), reinterpret_cast<const float*>(vector.data()), dimension, tmp);
+    }
 
 
 // This is the counter to keep the size of neighborhood information (for one node)
@@ -122,6 +217,61 @@ namespace similarity {
         , linkLists_(nullptr)
         , fstdistfunc_(nullptr)
     {
+    }
+
+    template <typename dist_t>
+    bool Hnsw<dist_t>::EnableLosslessL2Bytes(const std::atomic<bool>* cancelled, std::shared_ptr<void> reservation) {
+        if constexpr (!std::is_same_v<dist_t, float>) {
+            return false;
+        }
+        if (HasLosslessL2Bytes()) {
+            return true;
+        }
+        ByteL2DistFunc distance = nullptr;
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+        if (NX86::HaveAVX2()) {
+            distance = L2SqrBytesAvx2;
+        }
+#endif
+        if (!distance || (dist_func_type_ != kL2SqrExt && dist_func_type_ != kL2Sqr16Ext)
+                || vectorlength_ <= 0 || size_t(vectorlength_) > MaxLosslessL2Dimension || data_rearranged_.empty()) {
+            return false;
+        }
+        const size_t dimension = vectorlength_;
+        if (data_rearranged_.size() > std::numeric_limits<size_t>::max() / dimension) {
+            return false;
+        }
+        // Most float-only graphs can be rejected without allocating a byte copy.
+        const auto* firstObject = data_rearranged_.front();
+        const auto* first = reinterpret_cast<const float*>(firstObject->data());
+        if (firstObject->datalength() != dimension * sizeof(float)
+                || (cancelled && cancelled->load(std::memory_order_relaxed))
+                || !std::all_of(first, first + dimension, IsLosslessL2Byte)) {
+            return false;
+        }
+        std::shared_ptr<TByteL2Storage> storage;
+        try {
+            storage = std::make_shared<TByteL2Storage>();
+            storage->Reservation = std::move(reservation);
+            storage->Data.resize(data_rearranged_.size() * dimension);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        for (size_t i = 0; i < data_rearranged_.size(); ++i) {
+            if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+                return false;
+            }
+            const auto* object = data_rearranged_[i];
+            if (object->datalength() != dimension * sizeof(float)
+                    || !EncodeLosslessL2Bytes(reinterpret_cast<const float*>(object->data()),
+                        storage->Data.data() + i * dimension, dimension)) {
+                return false;
+            }
+        }
+        byteL2Dimension_ = dimension;
+        byteL2DistFunc_ = distance;
+        std::atomic_store(&byteL2Storage_, std::shared_ptr<const TByteL2Storage>(std::move(storage)));
+        return true;
     }
 
     void
@@ -186,6 +336,7 @@ namespace similarity {
     void
     Hnsw<dist_t>::CreateIndex(const AnyParams &IndexParams)
     {
+        ResetLosslessL2Bytes();
         AnyParamManager pmgr(IndexParams);
 
         pmgr.GetParamOptional("M", M_, 16);
@@ -225,6 +376,7 @@ namespace similarity {
             pmgr.CheckUnused();
             return;
         }
+        CheckBuildCancellation();
         ElList_.resize(this->data_.size());
         // One entry should be added before all the threads are started, or else add() will not work properly
         HnswNode *first = new HnswNode(this->data_[0], 0 /* id == 0 */);
@@ -238,6 +390,7 @@ namespace similarity {
         unique_ptr<ProgressDisplay> progress_bar(PrintProgress_ ? new ProgressDisplay(this->data_.size(), cerr) : NULL);
 
         ParallelFor(1, this->data_.size(), indexThreadQty_, [&](int id, int threadId) {
+            CheckBuildCancellation();
             HnswNode *node = new HnswNode(this->data_[id], id);
             add(&space_, node);
             {
@@ -362,11 +515,18 @@ namespace similarity {
             return;
         }
 
+        pmgr.CheckUnused();
+        OptimizeIndex();
+    }
+
+    template <typename dist_t>
+    void Hnsw<dist_t>::OptimizeIndex() {
         int friendsSectionSize = (maxM0_ + 1) * sizeof(int);
 
         // Checking for maximum size of the datasection:
         int dataSectionSize = 1;
         for (int i = 0; i < ElList_.size(); i++) {
+            CheckBuildCancellation();
             if (ElList_[i]->getData()->bufferlength() > dataSectionSize)
                 dataSectionSize = ElList_[i]->getData()->bufferlength();
         }
@@ -388,12 +548,11 @@ namespace similarity {
                 LOG(LIB_INFO) << "\nThe space is Euclidean";
                 vectorlength_ = ((dataSectionSize - 16) >> 2);
                 LOG(LIB_INFO) << "Vector length=" << vectorlength_;
-                if (vectorlength_ % 16 == 0) {
+                dist_func_type_ = L2SquaredDistFuncType(vectorlength_);
+                if (dist_func_type_ == kL2Sqr16Ext) {
                     LOG(LIB_INFO) << "Thus using an optimised function for base 16";
-                    dist_func_type_ = kL2Sqr16Ext;
                 } else {
                     LOG(LIB_INFO) << "Thus using function with any base";
-                    dist_func_type_ = kL2SqrExt;
                 }
             } else if (pLpSpace->getP() == 1) {
                 dist_func_type_ = kL1Norm;
@@ -419,12 +578,10 @@ namespace similarity {
             LOG(LIB_INFO) << "No appropriate custom distance function for " << space_.StrDesc();
             searchMethod_ = 0;
             LOG(LIB_INFO) << "searchMethod			  = " << searchMethod_;
-            pmgr.CheckUnused();
             return; // No optimized index
         }
         CHECK(dist_func_type_ != kDistTypeUnknown);
 
-        pmgr.CheckUnused();
         LOG(LIB_INFO) << "searchMethod			  = " << searchMethod_;
         memoryPerObject_ = dataSectionSize + friendsSectionSize;
 
@@ -440,6 +597,7 @@ namespace similarity {
         LOG(LIB_INFO) << "Making optimized index";
         data_rearranged_.resize(ElList_.size());
         for (long i = 0; i < ElList_.size(); i++) {
+            CheckBuildCancellation();
             ElList_[i]->copyDataAndLevel0LinksToOptIndex(
                 data_level0_memory_ + (size_t)i * memoryPerObject_, offsetLevel0_, offsetData_);
             data_rearranged_[i] = new Object(data_level0_memory_ + (i)*memoryPerObject_ + offsetData_);
@@ -452,6 +610,7 @@ namespace similarity {
         ////////////////////////////////////////////////////////////////////////
         if (iscosine_) {
             for (long i = 0; i < ElList_.size(); i++) {
+                CheckBuildCancellation();
                 float *v = (float *)(data_level0_memory_ + (size_t)i * memoryPerObject_ + offsetData_ + 16);
                 NormalizeVect(v, vectorlength_);
             };
@@ -462,7 +621,10 @@ namespace similarity {
         // we allocate a few extra bytes to prevent prefetch from accessing out of range memory
         linkLists_ = (char **)malloc((sizeof(void *) * ElList_.size()) + EXTRA_MEM_PAD_SIZE);
         CHECK(linkLists_);
+        // Cancellation may leave only a prefix initialized; destruction visits all slots.
+        std::fill_n(linkLists_, ElList_.size(), nullptr);
         for (long i = 0; i < ElList_.size(); i++) {
+            CheckBuildCancellation();
             if (ElList_[i]->level < 1) {
                 linkLists_[i] = nullptr;
                 continue;
@@ -746,12 +908,13 @@ namespace similarity {
     }
 
     template <typename dist_t>
-    void
-    Hnsw<dist_t>::SearchWithEf(KNNQuery<dist_t> *query, size_t efSearch) const
+    bool
+    Hnsw<dist_t>::SearchWithEf(KNNQuery<dist_t>* query, size_t efSearch,
+                             std::vector<ByteL2Result>* byteResults) const
     {
         const size_t ef = max<size_t>(efSearch, query->GetK());
         if (this->data_.empty() && this->data_rearranged_.empty()) {
-          return;
+          return false;
         }
         bool useOld = searchAlgoType_ == kOld || (searchAlgoType_ == kHybrid && ef >= 1000);
         switch (searchMethod_) {
@@ -765,15 +928,107 @@ namespace similarity {
         case 3:
         case 4:
             /// Basic search using optimized index for l2, cosine, negative dot product
+            if (byteL2DistFunc_ && (byteResults || !useOld) && SearchByteL2(query, ef, byteResults)) {
+                return true;
+            }
             if (useOld)
                 const_cast<Hnsw *>(this)->SearchOld(query, iscosine_, ef);
             else
-                const_cast<Hnsw *>(this)->SearchV1Merge(query, iscosine_, ef);
+                SearchV1Merge(query, iscosine_, ef);
             break;
         default:
                 throw runtime_error("Invalid searchMethod: " + ConvertToString(searchMethod_));
             break;
         };
+        return false;
+    }
+
+    namespace {
+        using NHnswSnapshotIO::ReadWord;
+        using NHnswSnapshotIO::WriteWord;
+    }
+
+    template <typename dist_t>
+    void Hnsw<dist_t>::SaveTopology(std::ostream& output) const {
+        WriteWord<uint32_t>(output, ElList_.size());
+        WriteWord<uint32_t>(output, maxlevel_);
+        WriteWord<uint32_t>(output, enterpointId_);
+        // Levels precede links so the loader can validate every target level.
+        for (const auto* node : ElList_)
+            WriteWord<uint32_t>(output, node->level);
+        for (const auto* node : ElList_) {
+            for (const auto& friends : node->allFriends_) {
+                WriteWord<uint32_t>(output, friends.size());
+                for (const auto* neighbor : friends)
+                    WriteWord<uint32_t>(output, neighbor->getId());
+            }
+        }
+    }
+
+    template <typename dist_t>
+    uint64_t Hnsw<dist_t>::LoadTopology(std::istream& input, uint32_t connectivity, uint64_t maxBytes) {
+        ResetLosslessL2Bytes();
+        if (!ElList_.empty() || data_level0_memory_)
+            throw std::runtime_error("HNSW topology must be loaded into a new index");
+        totalElementsStored_ = ReadWord<uint32_t>(input);
+        const auto maxLevel = ReadWord<uint32_t>(input);
+        enterpointId_ = ReadWord<uint32_t>(input);
+        if (!totalElementsStored_ || totalElementsStored_ != this->data_.size()
+                || maxLevel > 64 || enterpointId_ >= totalElementsStored_
+                || connectivity < 1 || connectivity > 1000)
+            throw std::runtime_error("Invalid HNSW topology header");
+        maxlevel_ = maxLevel;
+        M_ = maxM_ = connectivity;
+        maxM0_ = 2 * connectivity;
+        searchMethod_ = 0;
+        SetQueryTimeParams(getEmptyParams());
+        // Both graph representations and the initial visited list coexist.
+        uint64_t used = uint64_t(totalElementsStored_) * (sizeof(HnswNode) + sizeof(HnswNode*)
+            + this->data_[0]->bufferlength() + (maxM0_ + 1) * sizeof(int)
+            + sizeof(Object) + 2 * sizeof(void*) + sizeof(vl_type)) + 2 * EXTRA_MEM_PAD_SIZE;
+        if (used > maxBytes)
+            throw std::runtime_error("HNSW topology exceeds memory budget");
+        ElList_.resize(totalElementsStored_, nullptr);
+        for (unsigned id = 0; id < totalElementsStored_; ++id) {
+            const auto level = ReadWord<uint32_t>(input);
+            if (level > maxLevel)
+                throw std::runtime_error("Invalid HNSW node level");
+            used += uint64_t(level + 1) * sizeof(std::vector<HnswNode*>)
+                + uint64_t(level) * (maxM_ + 1) * sizeof(int);
+            if (used > maxBytes)
+                throw std::runtime_error("HNSW topology exceeds memory budget");
+            auto* node = new HnswNode(this->data_[id], id);
+            ElList_[id] = node;
+            node->level = level;
+            node->maxsize = maxM_;
+            node->maxsize0 = maxM0_;
+            node->allFriends_.resize(level + 1);
+        }
+        if (ElList_[enterpointId_]->level != maxlevel_)
+            throw std::runtime_error("Invalid HNSW entry point level");
+        enterpoint_ = ElList_[enterpointId_];
+        for (unsigned id = 0; id < totalElementsStored_; ++id) {
+            auto& node = *ElList_[id];
+            for (unsigned level = 0; level < node.allFriends_.size(); ++level) {
+                const auto count = ReadWord<uint32_t>(input);
+                if (count > (level ? maxM_ : maxM0_))
+                    throw std::runtime_error("Invalid HNSW neighbor count");
+                used += uint64_t(count) * sizeof(HnswNode*);
+                if (used > maxBytes)
+                    throw std::runtime_error("HNSW topology exceeds memory budget");
+                auto& friends = node.allFriends_[level];
+                friends.reserve(count);
+                for (unsigned i = 0; i < count; ++i) {
+                    const auto target = ReadWord<uint32_t>(input);
+                    if (target >= totalElementsStored_ || target == id || ElList_[target]->level < level)
+                        throw std::runtime_error("Invalid HNSW neighbor id");
+                    friends.push_back(ElList_[target]);
+                }
+            }
+        }
+        visitedlistpool = new VisitedListPool(1, totalElementsStored_);
+        OptimizeIndex();
+        return maxBytes - used;
     }
 
     template <typename dist_t>
@@ -1024,6 +1279,7 @@ namespace similarity {
     template <typename dist_t>
     void
     Hnsw<dist_t>::LoadIndex(const string &location) {
+        ResetLosslessL2Bytes();
         LOG(LIB_INFO) << "Loading index from " << location;
         std::ifstream input(location, 
                             std::ios::binary); /* text files can be opened in binary mode as well */

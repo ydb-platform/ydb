@@ -12,7 +12,39 @@
 
 
 TSpinLock TKeepAliveHttpClient::ConnectionQuarantineMutex;
-TQueue<THolder<NPrivate::THttpConnection>> TKeepAliveHttpClient::ConnectionQuarantine;
+TQueue<std::pair<TInstant, THolder<NPrivate::THttpConnection>>> TKeepAliveHttpClient::ConnectionQuarantine;
+
+namespace {
+    constexpr size_t ConnectionQuarantineMaxSize = 100;
+    // The quarantine lets the server close first (Connection: close), so the client gets no
+    // TIME_WAIT (DISTBUILD-4437). 2 s covers the server's FIN; a longer age keeps more sockets
+    // in CLOSE-WAIT, and without an age limit they sit there until a hundred requests follow.
+    constexpr TDuration ConnectionQuarantineMaxAge = TDuration::Seconds(2);
+
+    TKeepAliveHttpClient::THeaders GetRedirectHeaders(const TKeepAliveHttpClient::THeaders& headers) {
+        TKeepAliveHttpClient::THeaders redirectHeaders;
+        for (const auto& header : headers) {
+            if (AsciiEqualsIgnoreCase(header.first, "User-Agent") || AsciiEqualsIgnoreCase(header.first, "X-Request-ID")) {
+                redirectHeaders.emplace(header.first, header.second);
+            }
+        }
+        return redirectHeaders;
+    }
+
+    TString GetResponseRequestIds(const THttpInput& input) {
+        TString requestIds;
+        // S3 uses X-Amz-Request-Id instead of X-Request-ID in responses.
+        for (TStringBuf name : {TStringBuf("X-Request-ID"), TStringBuf("X-Amz-Request-Id")}) {
+            if (const auto* header = input.Headers().FindHeader(name)) {
+                requestIds += "\n";
+                requestIds += name;
+                requestIds += ": ";
+                requestIds += header->Value();
+            }
+        }
+        return requestIds;
+    }
+} // namespace
 
 TKeepAliveHttpClient::TKeepAliveHttpClient(const TString& host,
                                            ui32 port,
@@ -192,15 +224,17 @@ bool TKeepAliveHttpClient::CreateNewConnectionIfNeeded() {
 
 TKeepAliveHttpClient::~TKeepAliveHttpClient() {
     if (UseConnectionPool) {
-        THolder<NPrivate::THttpConnection> oldConnection;
+        const TInstant now = TInstant::Now();
         with_lock(ConnectionQuarantineMutex) {
-            while (ConnectionQuarantine.size() > 100) {
-                oldConnection = std::move(ConnectionQuarantine.front());
-
+            while (!ConnectionQuarantine.empty() && ConnectionQuarantine.front().first + ConnectionQuarantineMaxAge < now) {
                 ConnectionQuarantine.pop();
-                oldConnection.Reset();
             }
-            ConnectionQuarantine.push(std::move(Connection));
+            while (ConnectionQuarantine.size() > ConnectionQuarantineMaxSize) {
+                ConnectionQuarantine.pop();
+            }
+            if (Connection) {
+                ConnectionQuarantine.emplace(now, std::move(Connection));
+            }
         }
     }
 }
@@ -243,7 +277,7 @@ void TSimpleHttpClient::DoGet(const TStringBuf relativeUrl, IOutputStream* outpu
     TKeepAliveHttpClient::THttpCode code = cl.DoGet(relativeUrl, output, headers, outHeaders, std::move(cancellation));
 
     Y_ENSURE(cl.GetHttpInput());
-    ProcessResponse(relativeUrl, *cl.GetHttpInput(), output, code);
+    ProcessResponseWithHeaders(relativeUrl, *cl.GetHttpInput(), output, code, headers);
 }
 
 void TSimpleHttpClient::DoPost(const TStringBuf relativeUrl, TStringBuf body, IOutputStream* output, const THashMap<TString, TString>& headers, THttpHeaders* outHeaders, NThreading::TCancellationToken cancellation) const {
@@ -252,7 +286,7 @@ void TSimpleHttpClient::DoPost(const TStringBuf relativeUrl, TStringBuf body, IO
     TKeepAliveHttpClient::THttpCode code = cl.DoPost(relativeUrl, body, output, headers, outHeaders, std::move(cancellation));
 
     Y_ENSURE(cl.GetHttpInput());
-    ProcessResponse(relativeUrl, *cl.GetHttpInput(), output, code);
+    ProcessResponseWithHeaders(relativeUrl, *cl.GetHttpInput(), output, code, headers);
 }
 
 void TSimpleHttpClient::DoPostRaw(const TStringBuf relativeUrl, const TStringBuf rawRequest, IOutputStream* output, THttpHeaders* outHeaders, NThreading::TCancellationToken cancellation) const {
@@ -261,7 +295,7 @@ void TSimpleHttpClient::DoPostRaw(const TStringBuf relativeUrl, const TStringBuf
     TKeepAliveHttpClient::THttpCode code = cl.DoRequestRaw(rawRequest, output, outHeaders, std::move(cancellation));
 
     Y_ENSURE(cl.GetHttpInput());
-    ProcessResponse(relativeUrl, *cl.GetHttpInput(), output, code);
+    ProcessResponseWithHeaders(relativeUrl, *cl.GetHttpInput(), output, code, {});
 }
 
 namespace NPrivate {
@@ -326,12 +360,26 @@ namespace NPrivate {
     }
 }
 
-void TSimpleHttpClient::ProcessResponse(const TStringBuf relativeUrl, THttpInput& input, IOutputStream*, const unsigned statusCode) const {
+void TSimpleHttpClient::ProcessResponse(
+    const TStringBuf relativeUrl,
+    THttpInput& input,
+    IOutputStream*,
+    const unsigned statusCode) const {
     if (!(statusCode >= 200 && statusCode < 300)) {
+        TString responseRequestIds = GetResponseRequestIds(input);
         TString rest = ReadDiagnosticBody(input, statusCode);
         ythrow THttpRequestException(statusCode) << "Got " << statusCode << " at " << Host << relativeUrl << "\nFull http response:\n"
-                                                 << rest;
+                                                 << rest << responseRequestIds;
     }
+}
+
+void TSimpleHttpClient::ProcessResponseWithHeaders(
+    const TStringBuf relativeUrl,
+    THttpInput& input,
+    IOutputStream* output,
+    const unsigned statusCode,
+    const THeaders&) const {
+    ProcessResponse(relativeUrl, input, output, statusCode);
 }
 
 TSimpleHttpClient::~TSimpleHttpClient() {
@@ -376,7 +424,12 @@ void TRedirectableHttpClient::PrepareClient(TKeepAliveHttpClient& cl) const {
     };
 }
 
-void TRedirectableHttpClient::ProcessResponse(const TStringBuf relativeUrl, THttpInput& input, IOutputStream* output, const unsigned statusCode) const {
+void TRedirectableHttpClient::ProcessResponseWithHeaders(
+    const TStringBuf relativeUrl,
+    THttpInput& input,
+    IOutputStream* output,
+    const unsigned statusCode,
+    const THeaders& headers) const {
     for (auto i = input.Headers().Begin(), e = input.Headers().End(); i != e; ++i) {
         if (0 == TString::compare(i->Name(), TStringBuf("Location"))) {
             if (Opts.MaxRedirectCount() == 0) {
@@ -408,14 +461,15 @@ void TRedirectableHttpClient::ProcessResponse(const TStringBuf relativeUrl, THtt
             if (HttpsVerification) {
                 cl.EnableVerificationForHttps();
             }
-            cl.DoGet(body, output);
+            cl.DoGet(body, output, GetRedirectHeaders(headers));
             return;
         }
     }
     if (!(statusCode >= 200 && statusCode < 300)) {
+        TString responseRequestIds = GetResponseRequestIds(input);
         TString rest = ReadDiagnosticBody(input, statusCode);
         ythrow THttpRequestException(statusCode) << "Got " << statusCode << " at " << Host << relativeUrl << "\nFull http response:\n"
-                                                 << rest;
+                                                 << rest << responseRequestIds;
     }
     TransferData(&input, output);
 }

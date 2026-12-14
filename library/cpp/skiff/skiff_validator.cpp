@@ -547,6 +547,7 @@ std::shared_ptr<IValidatorNode> CreateUsageValidatorNode(const std::shared_ptr<T
         case EWireType::Double:
         case EWireType::String32:
         case EWireType::StringVar:
+        case EWireType::Utf8Var:
         case EWireType::Yson32:
             return std::make_shared<TSimpleTypeUsageValidator>(skiffSchema->GetWireType());
         case EWireType::Nothing:

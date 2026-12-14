@@ -226,6 +226,8 @@ namespace NKikimr {
         TActorId NotifyId;
         bool Scheduled;
         THashSet<ui32> StartupDataSyncPeers;
+        THashMap<ui32, TActorId> RecoveredPeers;
+        THashSet<ui32> FullSyncRequested;
         bool StartupDataSyncDoneReported = false;
         std::shared_ptr<TSjCtx> JobCtx;
 
@@ -254,6 +256,16 @@ namespace NKikimr {
             }
         }
 
+        void FinishStartupPeer(ui32 orderNumber, const TActorContext& ctx) {
+            if (StartupDataSyncPeers.erase(orderNumber) && StartupDataSyncPeers.empty()) {
+                ReportStartupDataSyncDone(ctx);
+            }
+        }
+
+        void Handle(TEvFullSyncTailCommitted::TPtr& ev, const TActorContext& ctx) {
+            FinishStartupPeer(GInfo->GetOrderNumber(ev->Get()->VDiskId), ctx);
+        }
+
         void ActualizeUnsyncedDisksNum() {
             unsigned unsyncedDisks = 0;
             for (const auto &x : *SyncerData->Neighbors) {
@@ -266,20 +278,44 @@ namespace NKikimr {
             SyncerContext->MonGroup.SyncerUnsyncedDisks() = unsyncedDisks;
         }
 
+        void RequestFullSyncWithAvailablePeers() {
+            for (const TSyncNeighbors::TValue& peer : *SyncerData->Neighbors) {
+                ui32 realm = GInfo->GetVDiskId(peer.OrderNumber).FailRealm;
+                if (!peer.Myself && !GInfo->IsFailRealmExcluded(realm)) {
+                    FullSyncRequested.insert(peer.OrderNumber);
+                }
+            }
+        }
+
         void Bootstrap(const TActorContext &ctx) {
+            // NodeWarden restarts a returning VDisk, so its new scheduler starts directly in R.
+            if (GInfo->IsFailRealmRecovering(SyncerContext->VCtx->ShortSelfVDisk.FailRealm)) {
+                RequestFullSyncWithAvailablePeers();
+            }
             // fill in SchedulerQueue
             for (const auto &x : *SyncerData->Neighbors) {
                 if (!x.Myself) {
                     Y_DEBUG_ABORT_UNLESS(x.Get().PeerSyncState.LastSyncStatus != TSyncStatusVal::Running);
+                    if (auto it = RecoveredPeers.find(x.OrderNumber); it != RecoveredPeers.end()) {
+                        // This peer has already completed a full scan in this generation.
+                        FullSyncRequested.erase(x.OrderNumber);
+                        if (it->second) {
+                            ActiveActors.Insert(it->second, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
+                            ctx.Send(it->second, new TEvAdoptFullSyncTail);
+                            continue;
+                        }
+                        RecoveredPeers.erase(it);
+                    } else {
+                        StartupDataSyncPeers.insert(x.OrderNumber);
+                    }
                     SchedulerQueue.push(&x);
-                    StartupDataSyncPeers.insert(x.OrderNumber);
                 }
             }
 
             ActualizeUnsyncedDisksNum();
 
             // if we haven't found any neighbors to sync with, notify skeleton
-            if (SchedulerQueue.empty()) {
+            if (SchedulerQueue.empty() && RecoveredPeers.empty()) {
                 Become(&TThis::NothingToDo);
             } else {
                 // start sync immediately
@@ -310,13 +346,23 @@ namespace NKikimr {
                 bool fullRecovery) {
             YDB_LOG_INFO_CTX(ctx, VDISKP(SyncerContext->VCtx->VDiskLogPrefix, "SyncerScheduler: sync job done: vDiskId# %s status# %s newSyncState# %s", vDiskId.ToString().data(), NKikimrVDiskData::TSyncerVDiskEntry::ESyncStatus_Name(peerSyncState.LastSyncStatus).data(), peerSyncState.SyncState.ToString().data()));
 
-            auto interval = fullRecovery ? TDuration::Seconds(0) : SyncTimeInterval;
+            const ui32 peerOrderNumber = GInfo->GetOrderNumber(TVDiskIdShort(vDiskId));
+            const bool fullSyncPending = FullSyncRequested.contains(peerOrderNumber);
+            const bool good = NSyncer::TPeerSyncState::Good(peerSyncState.LastSyncStatus);
+            if (fullRecovery && !good) {
+                FullSyncRequested.insert(peerOrderNumber);
+            }
+            TDuration interval;
+            if (fullRecovery && good) {
+                interval = TDuration::Zero();
+            } else if (fullSyncPending) {
+                interval = TDuration::Zero();
+            } else {
+                interval = SyncTimeInterval;
+            }
             SyncerData->Neighbors->ApplyChanges(vDiskId, peerSyncState, interval);
             ActualizeUnsyncedDisksNum();
-            const ui32 orderNumber = GInfo->GetOrderNumber(TVDiskIdShort(vDiskId));
-            if (StartupDataSyncPeers.erase(orderNumber) && StartupDataSyncPeers.empty()) {
-                ReportStartupDataSyncDone(ctx);
-            }
+            FinishStartupPeer(peerOrderNumber, ctx);
             SchedulerQueue.push(&(*SyncerData->Neighbors)[vDiskId]);
             Schedule(ctx);
         }
@@ -338,22 +384,27 @@ namespace NKikimr {
 
         void Handle(TEvSyncerJobDone::TPtr &ev, const TActorContext &ctx) {
             ActiveActors.Erase(ev->Sender);
-            TEvSyncerJobDone *msg = ev->Get();
+            const auto& task = *ev->Get()->Task;
+            const auto& current = task.GetCurrent();
+            RecoveredPeers.erase(GInfo->GetOrderNumber(TVDiskIdShort(task.VDiskId)));
+            // After a durable baseline, a failed tail handoff can resume at the committed cursor.
+            const bool fullRecovery = task.IsFullRecoveryTask() &&
+                    (!task.HasCommittedBaseline() || NSyncer::TPeerSyncState::Good(current.LastSyncStatus));
 #ifdef USE_MERGE_FULL_SYNC_SCHEME
-            if (msg->Task->IsFullRecoveryTask()) {
-                YDB_LOG_INFO_CTX(ctx, VDISKP(SyncerContext->VCtx->VDiskLogPrefix, "SyncerScheduler: need full sync for vDiskId# %s", msg->Task->VDiskId.ToString().data()));
+            if (fullRecovery && !task.HasCommittedBaseline()) {
+                YDB_LOG_INFO_CTX(ctx, VDISKP(SyncerContext->VCtx->VDiskLogPrefix, "SyncerScheduler: need full sync for vDiskId# %s", task.VDiskId.ToString().data()));
 
-                GatheredDisksForFullSync[msg->Task->VDiskId] = msg->Task->GetCurrent();
+                GatheredDisksForFullSync[task.VDiskId] = current;
                 if (!FullSyncGatherMode) {
                     EnterFullSyncGatherMode(ctx);
                 }
                 return;
             }
 #endif
-            if (msg->Task->NeedCommit()) {
-                Commit(ctx, msg->Task->VDiskId, msg->Task->GetCurrent(), msg->Task->IsFullRecoveryTask());
+            if (task.NeedCommit()) {
+                Commit(ctx, task.VDiskId, current, fullRecovery);
             } else {
-                ApplyChanges(ctx, msg->Task->VDiskId, msg->Task->GetCurrent(), msg->Task->IsFullRecoveryTask());
+                ApplyChanges(ctx, task.VDiskId, current, fullRecovery);
             }
         }
 
@@ -395,14 +446,16 @@ namespace NKikimr {
 
         void StartSyncJob(const TActorContext& ctx, const TVDiskInfoPtr& info) {
             auto vDiskId = GInfo->GetVDiskId(info->OrderNumber);
+            const TSyncerJobTask::EJobType jobType = FullSyncRequested.erase(info->OrderNumber)
+                ? TSyncerJobTask::EFullRecover : TSyncerJobTask::EJustSync;
             auto task = std::make_unique<TSyncerJobTask>(
-                    TSyncerJobTask::EJustSync,
+                    jobType,
                     vDiskId,
                     GInfo->GetActorId(info->OrderNumber),
                     TActorId(),
                     info->Get().PeerSyncState,
                     JobCtx);
-            const TActorId aid = ctx.Register(CreateSyncerJob(SyncerContext, std::move(task), ctx.SelfID));
+            const TActorId aid = ctx.Register(CreateSyncerJob(SyncerContext, std::move(task), ctx.SelfID, CommitterId));
             ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
 
             YDB_LOG_INFO_CTX(ctx, VDISKP(SyncerContext->VCtx->VDiskLogPrefix, "SyncerScheduler: start sync job: vDiskId# %s", vDiskId.ToString().data()));
@@ -485,10 +538,37 @@ namespace NKikimr {
 
         // BlobStorage Group reconfiguration
         void Handle(TEvVGenerationChange::TPtr &ev, const TActorContext &ctx) {
-            Y_UNUSED(ctx);
-            auto *msg = ev->Get();
+            const TEvVGenerationChange* msg = ev->Get();
+            if (msg->NewInfo->GroupGeneration <= GInfo->GroupGeneration) {
+                return;
+            }
+            ui32 localRealm = SyncerContext->VCtx->ShortSelfVDisk.FailRealm;
+            bool localRealmReturned = GInfo->IsFailRealmExcluded(localRealm)
+                && msg->NewInfo->IsFailRealmRecovering(localRealm);
+            for (const auto& [_, proxy] : RecoveredPeers) {
+                ctx.Send(proxy, new TEvCancelFullSyncJob);
+            }
             GInfo = msg->NewInfo;
+            if (localRealmReturned) {
+                RequestFullSyncWithAvailablePeers();
+            }
             JobCtx = TSjCtx::Create(SyncerContext, GInfo);
+
+            // Running jobs finish first; queued peers can start full sync immediately.
+            TVector<TVDiskInfoPtr> queued;
+            while (!SchedulerQueue.empty()) {
+                queued.push_back(SchedulerQueue.top());
+                SchedulerQueue.pop();
+            }
+            const TInstant now = TAppData::TimeProvider->Now();
+            for (TVDiskInfoPtr peer : queued) {
+                if (FullSyncRequested.contains(peer->OrderNumber)) {
+                    NSyncer::TPeerSyncState& peerState = (*SyncerData->Neighbors)[GInfo->GetVDiskId(peer->OrderNumber)].Get().PeerSyncState;
+                    peerState.SchTime = now;
+                }
+                SchedulerQueue.push(peer);
+            }
+            Schedule(ctx);
         }
 
         void Handle(TEvents::TEvGone::TPtr &ev, const TActorContext &ctx) {
@@ -498,6 +578,7 @@ namespace NKikimr {
 
         STRICT_STFUNC(StateFunc,
             HFunc(TEvSyncerJobDone, Handle)
+            HFunc(TEvFullSyncTailCommitted, Handle)
             HFunc(TEvSyncerCommitProxyDone, Handle)
             HFunc(NMon::TEvHttpInfo, Handle)
             HFunc(TEvLocalStatus, Handle)
@@ -529,7 +610,8 @@ namespace NKikimr {
                          const TIntrusivePtr<TBlobStorageGroupInfo> &info,
                          const TIntrusivePtr<TSyncerData> &syncerData,
                          const TActorId &committerId,
-                         const TActorId &notifyId)
+                         const TActorId &notifyId,
+                         THashMap<ui32, TActorId> recoveredPeers)
             : TActorBootstrapped<TSyncerScheduler>()
             , SyncerContext(sc)
             , GInfo(info)
@@ -540,6 +622,7 @@ namespace NKikimr {
             , CommitterId(committerId)
             , NotifyId(notifyId)
             , Scheduled(false)
+            , RecoveredPeers(std::move(recoveredPeers))
             , JobCtx(TSjCtx::Create(SyncerContext, GInfo))
         {}
     };
@@ -552,8 +635,9 @@ namespace NKikimr {
                                        const TIntrusivePtr<TBlobStorageGroupInfo> &info,
                                        const TIntrusivePtr<TSyncerData> &syncerData,
                                        const TActorId &committerId,
-                                       const TActorId &notifyId) {
-        return new TSyncerScheduler(sc, info, syncerData, committerId, notifyId);
+                                       const TActorId &notifyId,
+                                       THashMap<ui32, TActorId> recoveredPeers) {
+        return new TSyncerScheduler(sc, info, syncerData, committerId, notifyId, std::move(recoveredPeers));
     }
 
 } // NKikimr

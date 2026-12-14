@@ -26,7 +26,7 @@ Principles of operation and settings of the vector index are described in detail
 
 {% note info %}
 
-A vector index supports a distance or similarity function [from the Knn extension](../../udf/list/knn#functions-distance) specified during its construction.
+A vector index supports a distance or similarity function [from the Knn extension](../../udf/list/knn.md#functions-distance) specified during its construction.
 
 A vector index isn't automatically selected by the [optimizer](../../../../concepts/glossary.md#optimizer) and must be specified explicitly using the `VIEW IndexName` expression.
 
@@ -40,7 +40,7 @@ If the `VIEW` expression is not used, the query will perform a full table scan w
 
 {% endnote %}
 
-## KMeansTreeSearchTopSize {#KMeansTreeSearchTopSize}
+## KMeansTreeSearchTopSize {#kmeanstreesearchtopsize}
 
 Indexed vector search is based on an approximate algorithm (ANN, Approximate Nearest Neighbors). That means that indexed search may produce a result that differs from a similar full-scan nearest neighbor search.
 

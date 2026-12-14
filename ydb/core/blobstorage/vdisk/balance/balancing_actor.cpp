@@ -87,6 +87,7 @@ namespace NBalancing {
         TBatchManager BatchManager;
 
         TInstant StartTime;
+        bool RequestedReplToken = false;
         bool AquiredReplToken = false;
 
         ///////////////////////////////////////////////////////////////////////////////////////////
@@ -107,15 +108,17 @@ namespace NBalancing {
             auto msg = ev->Get();
             auto vdiskId = VDiskIDFromVDiskID(msg->Record.GetVDiskID());
             auto status = msg->Record.GetStatus();
-            bool replicated = msg->Record.GetReplicated();
+            const bool replicated = msg->Record.GetReplicated();
+            const bool durabilityReplicated = !msg->Record.HasDurabilityReplicated() || msg->Record.GetDurabilityReplicated();
             bool isReadOnly = msg->Record.GetIsReadOnly();
 
-            if (status != NKikimrProto::EReplyStatus::OK || !replicated || isReadOnly) {
+            if (status != NKikimrProto::EReplyStatus::OK || !replicated || !durabilityReplicated || isReadOnly) {
                 YDB_LOG_INFO(VDISKP(Ctx->VCtx, "VDisk is not ready. Stop balancing"),
                     {"marker", "BSVB02"},
                     {"VDiskId", vdiskId},
                     {"status", NKikimrProto::EReplyStatus_Name(status)},
                     {"replicated", replicated},
+                    {"durabilityReplicated", durabilityReplicated},
                     {"readOnly", isReadOnly});
                 Stop(TDuration::Seconds(10));
                 return;
@@ -144,7 +147,7 @@ namespace NBalancing {
             TPartsCollectorMerger merger(top.GType);
             THPTimer timer;
 
-            for (ui32 cnt = 0; It.Valid(); It.Next(), ++cnt) {
+            for (ui32 cnt = 0; It.Valid(); ++cnt) {
                 if (cnt % 128 == 127 && TDuration::Seconds(timer.Passed()) > Ctx->Cfg.JobGranularity) {
                     // actor should not block the thread for a long time, so we should yield
                     YDB_LOG_DEBUG(VDISKP(Ctx->VCtx, "Collect keys"),
@@ -155,15 +158,15 @@ namespace NBalancing {
                     return;
                 }
 
-                const auto& key = It.GetCurKey().LogoBlobID();
+                const auto key = It.GetCurKey().LogoBlobID();
 
                 if (Ctx->Cfg.BalanceOnlyHugeBlobs && !Ctx->HugeBlobCtx->IsHugeBlob(GInfo->Type, key, Ctx->MinHugeBlobInBytes)) {
-                    // skip non huge blobs
+                    It.Next();
                     continue;
                 }
 
                 merger.Clear();
-                It.PutToMerger(&merger);
+                It.PutToMergerAndAdvance(&merger);
 
                 auto [moveMask, delMask] = merger.Ingress.HandoffParts(&top, Ctx->VCtx->ShortSelfVDisk, key);
 
@@ -173,7 +176,7 @@ namespace NBalancing {
                         for (const auto& [parts, data, isHugeBlob] : merger.Parts) {
                             if (!(partsToSend & parts).Empty()) {
                                 SendOnMainParts.Data.emplace_back(TPartInfo{
-                                    .Key = It.GetCurKey().LogoBlobID(),
+                                    .Key = key,
                                     .PartsMask = parts,
                                     .PartData = data,
                                     .IsHugeBlob = isHugeBlob,
@@ -183,10 +186,10 @@ namespace NBalancing {
                     }
                 }
 
+                // TODO(kruall): Preserve canonical copies required by mirror-3-dc realm states when balancing.
                 // collect parts to delete
                 if (Ctx->Cfg.EnableDelete && TryDeleteParts.Size() < Ctx->Cfg.MaxToDeletePerEpoch) {
                     if (auto partsToDelete = merger.Ingress.LocalParts(top.GType) & delMask; !partsToDelete.Empty()) {
-                        auto key = It.GetCurKey().LogoBlobID();
                         for (ui8 partIdx = partsToDelete.FirstPosition(); partIdx < partsToDelete.GetSize(); partIdx = partsToDelete.NextPosition(partIdx)) {
                             TryDeleteParts.Data.emplace_back(TLogoBlobID(key, partIdx + 1));
                             YDB_LOG_DEBUG(VDISKP(Ctx->VCtx, "Delete"),
@@ -245,10 +248,12 @@ namespace NBalancing {
                 {"selfId", SelfId()},
                 {"PDiskId", Ctx->VDiskCfg->BaseInfo.PDiskId});
             Send(MakeBlobStorageReplBrokerID(), new TEvQueryReplToken(Ctx->VDiskCfg->BaseInfo.PDiskId), NActors::IEventHandle::FlagTrackDelivery);
+            RequestedReplToken = true;
         }
 
         void ScheduleJobQuant() {
             Y_VERIFY_DEBUG_S(!AquiredReplToken, Ctx->VCtx->VDiskLogPrefix);
+            RequestedReplToken = false;
             AquiredReplToken = true;
             Ctx->MonGroup.ReplTokenAquired()++;
 
@@ -373,8 +378,17 @@ namespace NBalancing {
                 {"tryDeleteParts", TryDeleteParts.Data.size()},
                 {"secondsBeforeNextLaunch", timeoutBeforeNextLaunch.Seconds()});
 
-            if (AquiredReplToken) {
+            TlsActivationContext->Schedule(timeoutBeforeNextLaunch, new IEventHandle(Ctx->SkeletonId, SelfId(), new TEvStartBalancing()));
+            PassAway();
+        }
+
+        void PassAway() override {
+            // the broker does not track dead actors: a token granted or requested here and not released blocks
+            // replication and balancing of every VDisk on this PDisk
+            if (RequestedReplToken || AquiredReplToken) {
                 Send(MakeBlobStorageReplBrokerID(), new TEvReleaseReplToken);
+                RequestedReplToken = false;
+                AquiredReplToken = false;
             }
 
             Send(BatchManager.SenderId, new NActors::TEvents::TEvPoison);
@@ -382,8 +396,7 @@ namespace NBalancing {
             for (const auto& kv : *QueueActorMapPtr) {
                 Send(kv.second, new TEvents::TEvPoison);
             }
-            TlsActivationContext->Schedule(timeoutBeforeNextLaunch, new IEventHandle(Ctx->SkeletonId, SelfId(), new TEvStartBalancing()));
-            PassAway();
+            TActorBootstrapped::PassAway();
         }
 
         STRICT_STFUNC(StateFunc,

@@ -1,6 +1,9 @@
+#include "explain/kqp_explain_context.h"
 #include "kqp_rbo.h"
 #include "traces/kqp_rbo_rule_trace.h"
 #include "kqp_plan_conversion_utils.h"
+
+#include <ydb/core/kqp/tracing/kqp_compile_trace.h>
 
 #include <yql/essentials/utils/log/log.h>
 
@@ -13,7 +16,8 @@ bool HasProperty(ui32 props, ui32 property) {
     return (props & property) == property;
 }
 
-std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrusivePtr<TOpRoot>>& roots) {
+std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrusivePtr<TOpRoot>>& roots, bool enableCompilerOptimizations) {
+    TExplainContext explain(enableCompilerOptimizations);
     ui64 counter = 0;
     ui32 operatorIdx = 0;
     THashMap<IOperator*, ui32> operatorIds;
@@ -21,12 +25,14 @@ std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrus
     TVector<NJson::TJsonValue> explainJsons;
 
     for (auto & rootPtr : roots) {
-        executionJsons.push_back(rootPtr->GetExecutionJson(counter, operatorIdx, operatorIds));
-        explainJsons.push_back(rootPtr->GetExplainJson(counter, operatorIds));
+        executionJsons.push_back(rootPtr->GetExecutionJson(counter, operatorIdx, operatorIds, 0, &explain));
+        explainJsons.push_back(rootPtr->GetExplainJson(counter, operatorIds, 0, &explain));
     }
 
     if (roots.size()==1) {
-        return std::make_pair(executionJsons[0], explainJsons[0]);
+        return std::make_pair(
+            enableCompilerOptimizations ? std::move(executionJsons[0]) : executionJsons[0],
+            enableCompilerOptimizations ? std::move(explainJsons[0]) : explainJsons[0]);
     } else {
         NJson::TJsonValue execResult;
         execResult["PlanNodeId"] = counter++;
@@ -35,9 +41,9 @@ std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrus
 
         auto execList = NJson::TJsonValue(NJson::EJsonValueType::JSON_ARRAY);
         for (auto & execJson : executionJsons) {
-            execList.AppendValue(execJson);
+            execList.AppendValue(enableCompilerOptimizations ? std::move(execJson) : execJson);
         }
-        execResult["Plans"] = execList;
+        execResult["Plans"] = enableCompilerOptimizations ? std::move(execList) : execList;
 
         NJson::TJsonValue explainResult;
         explainResult["PlanNodeId"] = counter++;
@@ -46,11 +52,13 @@ std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrus
 
         auto explainList = NJson::TJsonValue(NJson::EJsonValueType::JSON_ARRAY);
         for (auto & explainJson : explainJsons) {
-            explainList.AppendValue(explainJson);
+            explainList.AppendValue(enableCompilerOptimizations ? std::move(explainJson) : explainJson);
         }
-        explainResult["Plans"] = explainList;
+        explainResult["Plans"] = enableCompilerOptimizations ? std::move(explainList) : explainList;
 
-        return std::make_pair(execResult, explainResult);
+        return std::make_pair(
+            enableCompilerOptimizations ? std::move(execResult) : execResult,
+            enableCompilerOptimizations ? std::move(explainResult) : explainResult);
     }
 }
 } // namespace
@@ -60,10 +68,34 @@ bool ISimplifiedRule::MatchAndApply(TIntrusivePtr<IOperator> &input, TRBOContext
         return false;
     }
 
-    const auto* previous = input.get();
+    const auto previous = input;
+    const auto previousStage = input->Props.StageId;
+    const auto previousBindings = input->Props.StageInputEdges;
+    const auto parents = input->Parents;
     input = SimpleMatchAndApply(input, ctx, props);
     Y_ENSURE(input, "Rule returned a null plan");
-    return input.get() != previous;
+    // A pushdown moves the physical boundary from the old operator's input
+    // to its parent's input. Preserve its exact edge, including parallel ports.
+    if (previousStage && input->Props.StageId && previousStage != input->Props.StageId) {
+        for (const auto& [parent, childIndex] : parents) {
+            if (!parent || parent->Props.StageId != previousStage) {
+                continue;
+            }
+            const TStageEdge* boundary = nullptr;
+            for (const auto binding : previousBindings) {
+                if (binding) {
+                    const auto& edge = props.StageGraph.GetEdge(*binding);
+                    if (edge.Producer().Id() == *input->Props.StageId) {
+                        Y_ENSURE(!boundary, "Ambiguous stage boundary transfer");
+                        boundary = &edge;
+                    }
+                }
+            }
+            Y_ENSURE(boundary, "Missing stage boundary to transfer");
+            props.BindStageInput(*parent, childIndex, *boundary);
+        }
+    }
+    return input.get() != previous.Get();
 }
 
 TRuleBasedStage::TRuleBasedStage(TString&& stageName, TVector<std::unique_ptr<IRule>>&& rules)
@@ -75,17 +107,22 @@ TRuleBasedStage::TRuleBasedStage(TString&& stageName, TVector<std::unique_ptr<IR
 }
 
 void EnsureRequiredProps(TOpRoot& root, ui32 props, ui32& computedProps, TRBOContext& ctx, const TString& stageName) {
+    auto* trace = ctx.GetCompileTrace();
+
     if (HasProperty(props, ERuleProperties::RequireOutputIUs) && !HasProperty(computedProps, ERuleProperties::RequireOutputIUs)) {
+        TCompileTraceScope scope(trace, TCompileTraceLevels::Detail, "Compute output IUs");
         root.RecomputeOutputIUsSubtree();
         computedProps |= ERuleProperties::RequireOutputIUs;
     }
 
     if (HasProperty(props, ERuleProperties::RequireParents) && !HasProperty(computedProps, ERuleProperties::RequireParents)) {
+        TCompileTraceScope scope(trace, TCompileTraceLevels::Detail, "Compute parents");
         root.ComputeParents();
         computedProps |= ERuleProperties::RequireParents;
     }
 
     if (HasProperty(props, ERuleProperties::RequireTypes) && !HasProperty(computedProps, ERuleProperties::RequireTypes)) {
+        TCompileTraceScope scope(trace, TCompileTraceLevels::Detail, "Compute types");
         if (root.ComputeTypes(ctx) != IGraphTransformer::TStatus::Ok) {
             Y_ENSURE(false, TStringBuilder() << "RBO type annotation failed in stage " << stageName);
         }
@@ -93,16 +130,19 @@ void EnsureRequiredProps(TOpRoot& root, ui32 props, ui32& computedProps, TRBOCon
     }
 
     if (HasProperty(props, ERuleProperties::RequireMetadata) && !HasProperty(computedProps, ERuleProperties::RequireMetadata)) {
+        TCompileTraceScope scope(trace, TCompileTraceLevels::Detail, "Compute metadata");
         root.ComputePlanMetadata(ctx);
         computedProps |= ERuleProperties::RequireMetadata;
     }
 
     if (HasProperty(props, ERuleProperties::RequireStatistics) && !HasProperty(computedProps, ERuleProperties::RequireStatistics)) {
+        TCompileTraceScope scope(trace, TCompileTraceLevels::Detail, "Compute statistics");
         root.ComputePlanStatistics(ctx);
         computedProps |= ERuleProperties::RequireStatistics;
     }
 
     if (HasProperty(props, ERuleProperties::RequireLiveness) && !HasProperty(computedProps, ERuleProperties::RequireLiveness)) {
+        TCompileTraceScope scope(trace, TCompileTraceLevels::Detail, "Compute liveness");
         ComputePlanLiveness(root);
         computedProps |= ERuleProperties::RequireLiveness;
     }
@@ -128,6 +168,7 @@ void TRuleBasedStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
     const ui32 maxNumOfMatches = 1000;
     bool needToLog = NYql::NLog::YqlLogger().NeedToLog(NYql::NLog::EComponent::CoreDq, NYql::NLog::ELevel::TRACE);
     ui32 computedProps = 0;
+    auto* trace = ctx.GetCompileTrace();
 
     while (fired && numMatches < maxNumOfMatches) {
         fired = false;
@@ -152,7 +193,12 @@ void TRuleBasedStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
                 auto& op = parent ? parent->MutableChild(childIndex)
                     : subplanIU ? root.PlanProps.Subplans.MutablePlan(*subplanIU)
                     : root.MutableChild(0);
-                const bool ruleApplied = rule->MatchAndApply(op, ctx, root.PlanProps);
+                bool ruleApplied;
+                {
+                    TCompileTraceRuleScope ruleScope(trace, rule->RuleName);
+                    ruleApplied = rule->MatchAndApply(op, ctx, root.PlanProps);
+                    ruleScope.SetApplied(ruleApplied);
+                }
                 Y_ENSURE(op, "Rule left a null plan edge");
                 traceAttempt.CloseRule();
 
@@ -193,39 +239,56 @@ void TRuleBasedStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
     Y_ENSURE(numMatches < maxNumOfMatches);
 }
 
-TExprNode::TPtr TRuleBasedOptimizer::Optimize(const TVector<TIntrusivePtr<TOpRoot>>& roots, TRBOContext& rboCtx) {
+TExprNode::TPtr TRuleBasedOptimizer::Optimize(TVector<TIntrusivePtr<TOpRoot>>& roots, TRBOContext& rboCtx,
+                                              const TCheckpointHandler& onCheckpoint, bool restoredFromSnapshot) {
     bool needToLog = NYql::NLog::YqlLogger().NeedToLog(NYql::NLog::EComponent::CoreDq, NYql::NLog::ELevel::TRACE);
     auto& ctx = rboCtx.ExprCtx;
-    int stageCounter = 0;
+    auto* trace = rboCtx.GetCompileTrace();
+    auto stageIds = std::make_shared<TStageIdAllocator>();
+    Y_ENSURE(!restoredFromSnapshot || SnapshotCheckpoint, "A restored plan needs the snapshot checkpoint");
+    const size_t firstStage = restoredFromSnapshot ? *SnapshotCheckpoint : 0;
 
-    for (auto & rootPtr : roots) {
-        auto & root = *rootPtr;
-        root.PlanProps.StageGraph.StageCounter = stageCounter;
-        SubmitInitialPlanTrace(root, rboCtx);
+    for (size_t rootIndex = 0; rootIndex < roots.size(); ++rootIndex) {
+        roots[rootIndex]->PlanProps.StageGraph.SetIdAllocator(stageIds);
+        SubmitInitialPlanTrace(*roots[rootIndex], rboCtx);
 
         if (needToLog) {
-            YQL_CLOG(TRACE, CoreDq) << "Original plan:\n" << root.PlanToString(ctx);
+            YQL_CLOG(TRACE, CoreDq) << "Original plan:\n" << roots[rootIndex]->PlanToString(ctx);
         }
 
-        for (const auto& stage : Stages) {
-            if (rboCtx.NeedToLog()) {
-                rboCtx.TraceLog.stage(std::string(stage->StageName.c_str()));
-            }
-            YQL_CLOG(TRACE, CoreDq) << "Running stage: " << stage->StageName;
-            if (stage->NeedsInitialProps()) {
-                ComputeRequiredProps(root, stage->Props, rboCtx, stage->StageName);
-            }
-            if (needToLog) {
-                YQL_CLOG(TRACE, CoreDq) << "Before stage:\n" << root.PlanToString(ctx);
-            }
-            stage->RunStage(root, rboCtx);
-            if (needToLog) {
-                YQL_CLOG(TRACE, CoreDq) << "After stage:\n" << root.PlanToString(ctx);
+        {
+            TCompileTraceScope rulesTraceScope(trace, TCompileTraceLevels::Phase, "Rule-based optimization");
+            for (size_t stageIndex = firstStage; stageIndex < Stages.size(); ++stageIndex) {
+                if (onCheckpoint && stageIndex == SnapshotCheckpoint) {
+                    if (auto replacement = onCheckpoint(rootIndex, *roots[rootIndex])) {
+                        replacement->PlanProps.StageGraph.SetIdAllocator(stageIds);
+                        roots[rootIndex] = std::move(replacement);
+                    }
+                }
+                auto& root = *roots[rootIndex];
+                const auto& stage = Stages[stageIndex];
+                TCompileTraceScope traceScope(trace, TCompileTraceLevels::Step, "RBO stage: ", stage->StageName);
+                if (rboCtx.NeedToLog()) {
+                    rboCtx.TraceLog.stage(std::string(stage->StageName.c_str()));
+                }
+                YQL_CLOG(TRACE, CoreDq) << "Running stage: " << stage->StageName;
+                if (stage->NeedsInitialProps()) {
+                    ComputeRequiredProps(root, stage->Props, rboCtx, stage->StageName);
+                }
+                if (needToLog) {
+                    YQL_CLOG(TRACE, CoreDq) << "Before stage:\n" << root.PlanToString(ctx);
+                }
+                stage->RunStage(root, rboCtx);
+                if (needToLog) {
+                    YQL_CLOG(TRACE, CoreDq) << "After stage:\n" << root.PlanToString(ctx);
+                }
             }
         }
 
+        TCompileTraceScope finalizeTraceScope(trace, TCompileTraceLevels::Step, "Finalize new RBO operators");
+        auto& root = *roots[rootIndex];
         auto convertProps = ERuleProperties::RequireParents | ERuleProperties::RequireStatistics
-            | ERuleProperties::RequireLiveness;
+            | ERuleProperties::RequireLiveness | ERuleProperties::RequireTypes;
         ComputeRequiredProps(root, convertProps, rboCtx, "Physical plan generaion");
         TUnorderedIUs live;
         for (const auto& item : root) {
@@ -236,14 +299,17 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(const TVector<TIntrusivePtr<TOpRoo
             YQL_CLOG(TRACE, CoreDq) << "Final plan before generation:\n" << root.PlanToString(ctx, EPrintPlanOptions::PrintFullMetadata | EPrintPlanOptions::PrintBasicStatistics);
         }
 
-        stageCounter = root.PlanProps.StageGraph.StageCounter;
     }
 
     YQL_CLOG(TRACE, CoreDq) << "New RBO finished, generating physical plan";
 
-    auto [execJson, explainJson] = BuildPlans(roots);
-    rboCtx.ExecutionJson = execJson;
-    rboCtx.ExplainJson = explainJson;
+    {
+        TCompileTraceScope traceScope(trace, TCompileTraceLevels::Step, "Build plan JSON");
+        const bool enableCompilerOptimizations = rboCtx.KqpCtx.Config->GetEnableCompilerOptimizations();
+        auto [execJson, explainJson] = BuildPlans(roots, enableCompilerOptimizations);
+        rboCtx.ExecutionJson = enableCompilerOptimizations ? std::move(execJson) : execJson;
+        rboCtx.ExplainJson = enableCompilerOptimizations ? std::move(explainJson) : explainJson;
+    }
 
     return ConvertToPhysical(roots, rboCtx);
 }

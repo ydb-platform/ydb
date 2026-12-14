@@ -5,6 +5,7 @@
 
 #include <util/generic/buffer.h>
 #include <util/generic/intrlist.h>
+#include <util/generic/vector.h>
 #include <util/generic/yexception.h>
 #include <util/network/address.h>
 #include <util/network/socket.h>
@@ -311,6 +312,7 @@ public:
 
             bool Reply(void*) override {
                 if (!ProcessHeaders()) {
+                    NotifyFailRequest(0);
                     return true;
                 }
 
@@ -803,6 +805,11 @@ void TClientRequest::ProcessFailRequest(int failstate) {
                 "\r\n"
                 "Service Unavailable\r\n";
 
+    NotifyFailRequest(failstate);
+    Output().Flush();
+}
+
+void TClientRequest::NotifyFailRequest(int failstate) {
     TString url;
 
     if (!strnicmp(RequestString.data(), "GET ", 4)) {
@@ -830,11 +837,14 @@ void TClientRequest::ProcessFailRequest(int failstate) {
     const THttpServer::ICallBack::TFailLogData d = {
         failstate,
         url,
+        ParseHttpRetCode(Output().FirstLine()),
+        TString(TStringBuf(RequestString).After(' ').Before(' ').Before('?')),
+        &Input().Headers(),
+        TStringBuf(RequestString).After(' ').Before(' '),
     };
 
     // Handling failure...
     Conn_->HttpServ_->Cb_->OnFailRequestEx(d);
-    Output().Flush();
 }
 
 THttpServer* TClientRequest::HttpServ() const noexcept {
@@ -877,6 +887,7 @@ bool TryToBindAddresses(const THttpServerOptions& options, const std::function<v
         return false;
     }
 
+    TVector<TSocket> sockets;
     for (const auto& na : addrs) {
         for (TNetworkAddress::TIterator ai = na.Begin(); ai != na.End(); ++ai) {
             NAddr::TAddrInfo addr(&*ai);
@@ -906,9 +917,15 @@ bool TryToBindAddresses(const THttpServerOptions& options, const std::function<v
                 return false;
             }
 
-            if (callbackOnBoundAddress != nullptr) {
-                (*callbackOnBoundAddress)(socket);
-            }
+            sockets.push_back(std::move(socket));
+        }
+    }
+
+    // Publish listeners only after every address has been bound successfully.
+    // A failed attempt must release all sockets so Start() can be retried.
+    if (callbackOnBoundAddress != nullptr) {
+        for (const auto& socket : sockets) {
+            (*callbackOnBoundAddress)(socket);
         }
     }
 

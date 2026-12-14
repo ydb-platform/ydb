@@ -60,7 +60,6 @@ struct TDDiskMonTablet {
     ui64 DataChunks = 0;
     ui64 UnmappedChunks = 0;
     ui64 PendingAllocation = 0;
-    ui64 PendingIntegrity = 0;
 };
 
 struct TDDiskMonChunk {
@@ -68,22 +67,12 @@ struct TDDiskMonChunk {
     ui32 PhysicalChunk = 0;
     std::optional<ui32> IntegrityChunk;
     std::optional<ui32> IntegritySlot;
-    ui32 InFlight = 0;
+    ui32 Pins = 0;
     ui64 PendingAllocation = 0;
-    ui64 PendingIntegrity = 0;
-};
-
-struct TDDiskMonSync {
-    ui64 Id = 0;
-    ui64 TabletId = 0;
-    ui32 DirectBlockGroupIndex = 0;
-    ui64 VChunk = 0;
-    ui64 SourceRanges = 0;
-    ui64 PendingSourceRanges = 0;
-    TString Error;
 };
 
 struct TDDiskMonInfo : TTabletStatsSnapshot {
+    TString StatsError;
     std::map<ui64, ui32> StatsColorSlots;
     TDDiskMonMemory Memory;
     // Data, checksums, PB allocation and empty reserve, in bytes.
@@ -114,18 +103,16 @@ struct TDDiskMonInfo : TTabletStatsSnapshot {
     ui64 ConnectionCount = 0;
     ui64 PendingQueries = 0;
     ui64 PendingAllocation = 0;
-    ui64 PendingIntegrity = 0;
+    ui64 PendingSourceReads = 0;
     ui64 RouterInFlight = 0;
     ui64 SharedIoInFlight = 0;
     bool IoStalled = false;
     bool MoreTablets = false;
     bool MoreChunks = false;
     bool MoreConnections = false;
-    bool MoreSyncs = false;
     std::vector<TDDiskMonTablet> Tablets;
     std::vector<TDDiskMonConnection> Connections;
     std::vector<TDDiskMonChunk> Chunks;
-    std::vector<TDDiskMonSync> Syncs;
     std::vector<TDDiskMonOperation> Operations;
     std::vector<TDDiskMonOperation> DirectIo;
     std::vector<TDDiskMonField> Identity;

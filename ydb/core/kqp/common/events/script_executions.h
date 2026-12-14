@@ -18,6 +18,7 @@
 #include <util/datetime/base.h>
 #include <util/generic/maybe.h>
 #include <util/generic/string.h>
+#include <util/generic/yexception.h>
 #include <util/system/types.h>
 
 #include <optional>
@@ -128,6 +129,7 @@ struct TEvGetScriptExecutionOperationResponse : public TEventLocal<TEvGetScriptE
 
     TEvGetScriptExecutionOperationResponse(const Ydb::StatusIds::StatusCode status, NYql::TIssues issues)
         : Status(status)
+        , RequestStatus(status)
         , Issues(std::move(issues))
     {}
 
@@ -305,6 +307,28 @@ struct TEvSaveScriptResultFinished : public TEventLocal<TEvSaveScriptResultFinis
     const NYql::TIssues Issues;
 };
 
+struct TEvFetchScriptResultsRequest : public TEventWithDatabaseId<TEvFetchScriptResultsRequest, TKqpScriptExecutionEvents::EvFetchScriptResultsRequest> {
+    TEvFetchScriptResultsRequest(TString database, TString executionId, std::optional<TString> userSID, i32 resultSetIndex,
+        i64 offset, i64 rowsLimit, i64 sizeLimit, TInstant deadline)
+        : TEventWithDatabaseId(std::move(database))
+        , ExecutionId(std::move(executionId))
+        , UserSID(std::move(userSID))
+        , ResultSetIndex(resultSetIndex)
+        , Offset(offset)
+        , RowsLimit(rowsLimit)
+        , SizeLimit(sizeLimit)
+        , Deadline(deadline)
+    {}
+
+    TString ExecutionId;
+    std::optional<TString> UserSID;
+    const i32 ResultSetIndex;
+    const i64 Offset;
+    const i64 RowsLimit;
+    const i64 SizeLimit;
+    const TInstant Deadline;
+};
+
 struct TEvFetchScriptResultsResponse : public TEventLocal<TEvFetchScriptResultsResponse, TKqpScriptExecutionEvents::EvFetchScriptResultsResponse> {
     TEvFetchScriptResultsResponse(const Ydb::StatusIds::StatusCode status, std::optional<Ydb::ResultSet>&& resultSet, const bool hasMoreResults, NYql::TIssues issues)
         : Status(status)
@@ -313,9 +337,14 @@ struct TEvFetchScriptResultsResponse : public TEventLocal<TEvFetchScriptResultsR
         , Issues(std::move(issues))
     {}
 
+    TEvFetchScriptResultsResponse(const Ydb::StatusIds::StatusCode status, NYql::TIssues issues)
+        : TEvFetchScriptResultsResponse(status, std::nullopt, false, std::move(issues))
+    {}
+
     const Ydb::StatusIds::StatusCode Status = Ydb::StatusIds::STATUS_CODE_UNSPECIFIED;
     std::optional<Ydb::ResultSet> ResultSet;
     const bool HasMoreResults = false;
+    bool ResultSetNotReady = false;
     const NYql::TIssues Issues;
 };
 
@@ -427,6 +456,7 @@ struct TEvScriptFinalizeRequest : public TEventLocal<TEvScriptFinalizeRequest, T
         std::optional<TString> QueryAst;
         const i64 LeaseGeneration = 0;
         const bool CancelledByUser = false; // User cancel API; false when status is CANCELLED from execution (e.g. streaming retry).
+        bool RunnerLost = false;
         std::optional<TString> QueryPlanCompressionMethod;
         std::optional<TString> QueryAstCompressionMethod;
     };
@@ -455,6 +485,7 @@ struct TEvScriptFinalizeResponse : public TEventLocal<TEvScriptFinalizeResponse,
 struct TEvSaveScriptFinalStatusResponse : public TEventLocal<TEvSaveScriptFinalStatusResponse, TKqpScriptExecutionEvents::EvSaveScriptFinalStatusResponse> {
     bool ApplicateScriptExternalEffectRequired = false;
     bool FinalStatusAlreadySaved = false;
+    TString CheckpointGraphIdToCheck;
     bool ExecutionEntryExists = true;
     TString CustomerSuppliedId;
     TIntrusiveConstPtr<NACLib::TUserToken> UserToken;
@@ -462,6 +493,13 @@ struct TEvSaveScriptFinalStatusResponse : public TEventLocal<TEvSaveScriptFinalS
     std::vector<TString> SecretNames;
     Ydb::StatusIds::StatusCode Status = Ydb::StatusIds::STATUS_CODE_UNSPECIFIED;
     NYql::TIssues Issues;
+};
+
+// Process-local metadata returned atomically with the corresponding secret value.
+struct TSecretRevision {
+    ui64 PathOwnerId = 0;
+    ui64 LocalPathId = 0;
+    ui64 Version = 0;
 };
 
 struct TEvDescribeSecretsResponse : public TEventLocal<TEvDescribeSecretsResponse, TKqpScriptExecutionEvents::EvDescribeSecretsResponse> {
@@ -476,7 +514,17 @@ struct TEvDescribeSecretsResponse : public TEventLocal<TEvDescribeSecretsRespons
             , Status(Ydb::StatusIds::SUCCESS)
         {}
 
+        TDescription(std::vector<TString> secretValues, std::vector<TSecretRevision> revisions)
+            : SecretValues(std::move(secretValues))
+            , SecretRevisions(std::move(revisions))
+            , Status(Ydb::StatusIds::SUCCESS)
+        {
+            Y_ENSURE(SecretValues.size() == SecretRevisions->size(), "Secret values and revisions must have the same size");
+        }
+
         const std::vector<TString> SecretValues;
+        // Revisions for all values in the same order; nullopt when the resolver provides no metadata.
+        const std::optional<std::vector<TSecretRevision>> SecretRevisions;
         const Ydb::StatusIds::StatusCode Status = Ydb::StatusIds::STATUS_CODE_UNSPECIFIED;
         const NYql::TIssues Issues;
     };
@@ -511,6 +559,8 @@ struct TEvDescribeResourceIdResponse : public TEventLocal<TEvDescribeResourceIdR
 
     const TDescription Description;
 };
+
+struct TEvEnsureScriptExecutionTables : public TEventLocal<TEvEnsureScriptExecutionTables, TKqpScriptExecutionEvents::EvEnsureScriptExecutionTables> {};
 
 struct TEvScriptExecutionsTablesCreationFinished : public TEventLocal<TEvScriptExecutionsTablesCreationFinished, TKqpScriptExecutionEvents::EvScriptExecutionsTableCreationFinished> {
     TEvScriptExecutionsTablesCreationFinished(const bool success, NYql::TIssues issues)

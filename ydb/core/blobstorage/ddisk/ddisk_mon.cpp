@@ -207,10 +207,10 @@ void Diagnostics(TStringStream* out, const TDDiskMonInfo& info) {
     *out << "</tbody></table>";
     DiagnosticFields(out, "Outstanding work / now", info.Lifecycle, {
         {"Reservation in flight", "Chunk reservation in flight"},
-        {"Log callbacks", "Log callbacks"}, {"Chunk commits in flight", "Chunk map commits"},
+        {"Log waiters", "Log waiters"}, {"Chunk commits in flight", "Chunk map commits"},
         {"Pending chunk allocations", "Chunk allocations"}, {"Delayed I/O retries", "I/O retries"},
-        {"Pending checksum reads", "Checksum reads"}, {"Pending client writes", "Client writes"},
-        {"Pending sync segments", "Sync segments"}, {"Read callbacks (PDisk fallback)", "PDisk read callbacks"},
+        {"Pending checksum reads", "Checksum reads"},
+        {"Read callbacks (PDisk fallback)", "PDisk read callbacks"},
         {"Write callbacks (PDisk fallback)", "PDisk write callbacks"}});
     *out << "</section></div><div><section class=\"ddisk-identity\">";
     Fields(out, "Identity", info.Identity);
@@ -221,7 +221,6 @@ void Diagnostics(TStringStream* out, const TDDiskMonInfo& info) {
     };
     recovery("PDisk initialized", "PDisk initialization");
     recovery("Log replay complete", "DDisk log replay");
-    Field(out, "Orphan reservations remaining", DiagnosticValue(info.Recovery, "Startup orphan reservations remaining"));
     *out << "</tbody></table></section><section><h3>Log</h3>";
     DiagnosticFields(out, "Positions / LSN", info.Recovery, {
         {"NextLsn", "Next record"}, {"ChunkMapSnapshotLsn", "Chunk map snapshot"},
@@ -717,7 +716,7 @@ void WaitingRequests(TStringStream* out, const TDDiskMonInfo& info) {
     metric("DDisk initialization / recovery", info.PendingQueries);
     metric("Data chunk allocation", info.PendingAllocation);
     *out << "</tbody></table></section><section><table class=\"table table-condensed\"><tbody>";
-    metric("Previous write to the same chunk", info.PendingIntegrity);
+    metric("Sync source replies", info.PendingSourceReads);
     *out << "</tbody></table></section></div></div>";
 }
 
@@ -779,13 +778,16 @@ void Tablet(TStringStream* out, const TDDiskMonInfo& info,
         : info.MoreTablets ? TString("unknown") : TString("0 B"));
     TabletField(out, "Mapped chunks", disk != info.Tablets.end() ? ToString(disk->DataChunks)
         : info.MoreTablets ? TString("unknown") : TString("0"));
-    if (info.StatsAvailable) {
-        const double chunks = disk != info.Tablets.end() ? disk->DataChunks : 0;
-        TabletField(out, "Share of tablet space", Sprintf("%.1f%%", info.StatsChunks ? chunks * 100 / info.StatsChunks : 0));
-    }
+    // Current mappings may have changed since the periodic stats snapshot.
+    const auto sample = std::find_if(info.TabletStats.begin(), info.TabletStats.end(), [tabletId](const auto& row) {
+        return row.TabletId == tabletId;
+    });
+    const bool haveSample = info.StatsAvailable && sample != info.TabletStats.end();
+    TabletField(out, "Share of tablet space", haveSample && info.StatsChunks
+        ? Sprintf("%.1f%%", 100.0 * sample->Chunks / info.StatsChunks) : TString("-"));
     *out << "</dl></section><section><h3>DDisk operations</h3>";
-    if (info.StatsAvailable && !info.TabletStats.empty()) {
-        const auto& stats = info.TabletStats.front();
+    if (haveSample) {
+        const auto& stats = *sample;
         Table(out, {"Operation", "IOPS", "Throughput"});
         const std::array<TStringBuf, 3> names = {"Read", "Write", "Sync"};
         double iops = 0, bytes = 0;
@@ -807,7 +809,7 @@ void Tablet(TStringStream* out, const TDDiskMonInfo& info,
         *out << "<p class=\"text-muted\">Tablet operation statistics unavailable.</p>";
     }
     *out << "</section></div></section><section id=\"ddisk-chunks-panel\" class=\"ddisk-tablet-panel\" role=\"tabpanel\" aria-labelledby=\"ddisk-chunks-tab\"><h3>Chunks</h3><div class=\"table-responsive\">";
-    Table(out, {"Virtual chunk", "Physical chunk", "Allocated", "Checksum chunk", "Checksum slot", "Requests in flight", "Waiting for allocation", "Waiting for integrity"});
+    Table(out, {"Virtual chunk", "Physical chunk", "Allocated", "Checksum chunk", "Checksum slot", "Chunk pins", "Allocation pending"});
     auto chunks = info.Chunks;
     std::sort(chunks.begin(), chunks.end(), [](const auto& a, const auto& b) { return a.VChunk < b.VChunk; });
     ui32 chunkCount = 0;
@@ -829,9 +831,8 @@ void Tablet(TStringStream* out, const TDDiskMonInfo& info,
         Cell(out, chunk.PhysicalChunk ? Capacity(1, info.ChunkSize) : TString("0 B"));
         Cell(out, chunk.IntegrityChunk ? ToString(*chunk.IntegrityChunk) : TString("none"));
         Cell(out, chunk.IntegritySlot ? ToString(*chunk.IntegritySlot) : TString("none"));
-        Number(out, chunk.InFlight);
+        Number(out, chunk.Pins);
         Number(out, chunk.PendingAllocation);
-        Number(out, chunk.PendingIntegrity);
         *out << "</tr>";
     }
     EndTable(out);
@@ -1183,7 +1184,7 @@ TString RenderDDiskMonPage(const TDDiskMonInfo& info, const TPersistentBufferMon
         out << "<li" << (tab == key ? " class=\"active\"" : "") << ">" << pageLink("tab=" + TString(key), title) << "</li>";
     }
     out << "</ul>";
-    if (!pb && (tab == "overview" || tab == "space")) {
+    if (!pb && (tab == "overview" || tab == "space" || (tab == "tablets" && !pbError.empty()))) {
         out << "<p class=\"text-warning\">Shared space unavailable: " << Html(pbError.empty() ? TStringBuf("unknown") : pbError) << "</p>";
     }
     if (tab == "overview") {
@@ -1245,6 +1246,8 @@ TString RenderDDiskMonPage(const TDDiskMonInfo& info, const TPersistentBufferMon
     } else if (tab == "tablets") {
         if (info.StatsAvailable) {
             TabletResources(&out, info, pb, query);
+        } else if (!info.StatsError.empty()) {
+            out << "<p class=\"text-warning\">" << Html(info.StatsError) << "</p>";
         } else {
             Tablets(&out, info, query);
         }

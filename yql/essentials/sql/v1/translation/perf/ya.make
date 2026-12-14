@@ -1,4 +1,4 @@
-PROGRAM()
+G_BENCHMARK()
 
 SRCS(
     parse.cpp
@@ -14,5 +14,7 @@ PEERDIR(
     yql/essentials/sql/v1/translation
     yql/essentials/sql/pg_dummy
 )
+
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
 
 END()

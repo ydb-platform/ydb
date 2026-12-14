@@ -23,7 +23,7 @@ public:
     }
 
     TTxType GetTxType() const override {
-        return TXTYPE_PROPOSE;
+        return TXTYPE_ABORT_LOCK;
     }
 
 private:
@@ -40,10 +40,20 @@ void TColumnShard::SubscribeLockIfNotAlready(const ui64 lockId, const ui32 lockN
 }
 
 void TColumnShard::TransactionToAbort(const ui64 lockId) {
-    if (auto lock = OperationsManager->GetLockOptional(lockId); lock && !lock->IsTxIdAssigned()) {
+    if (auto lock = OperationsManager->GetLockOptional(lockId)) {
+        if (lock->IsTxIdAssigned()) {
+            return;
+        }
         lock->SetNeedsAborting();
-        MaybeAbortTransaction(lockId);
     }
+    TWriteGate::TWritesOfLock writes = GetWriteGate().ExtractWritesOfLock(lockId);
+    for (const TWriteTask& task : writes.QueuedWrites) {
+        task.Abort(this, "transaction is aborted", ActorContext(), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
+    }
+    for (const NOlap::TEvPassWriteGate::TPtr& ev : writes.WaitingForLoadedPortions) {
+        FailStartedWrite(*ev->Get(), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN, "transaction is aborted", ActorContext());
+    }
+    MaybeAbortTransaction(lockId);
 }
 
 void TColumnShard::AbortNotProposedTransactions() {

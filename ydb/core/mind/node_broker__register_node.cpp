@@ -19,10 +19,10 @@ public:
         , ScopeId(resolvedEv->Get()->ScopeId)
         , ServicedSubDomain(resolvedEv->Get()->ServicedSubDomain)
         , ResolveError(std::move(resolvedEv->Get()->Error))
+        , BridgeInfo(std::move(resolvedEv->Get()->BridgeInfo))
         , NodeId(0)
         , ExtendLease(false)
         , FixNodeId(false)
-        , SetLocation(false)
         , UpdateNodeAuthorizedByCertificate(false)
         , AllocateSlotIndex(false)
         , SlotIndexSubdomainChanged(false)
@@ -52,13 +52,21 @@ public:
 
     bool ShouldUpdateVersion() const
     {
-        return Node || ExtendLease || SetLocation || FixNodeId;
+        return Node || ExtendLease || NewLocation || FixNodeId;
     }
 
     void Reply(const TActorContext &ctx) const
     {
-        if (Response->Record.GetStatus().GetCode() == TStatus::OK)
-            Self->FillNodeInfo(Self->Committed.Nodes.at(NodeId), *Response->Record.MutableNode());
+        if (Response->Record.GetStatus().GetCode() == TStatus::OK) {
+            auto *node = Response->Record.MutableNode();
+            Self->FillNodeInfo(Self->Committed.Nodes.at(NodeId), *node);
+            // The node starts interconnect before receiving the pile registry. While preparing or rolling back
+            // bridge mode, an unnamed node may still start without BridgeConfig.
+            if (BridgeInfo && !BridgeInfo->IsImplicit && BridgeInfo->ImplicitPile &&
+                    !node->GetLocation().HasBridgePileName()) {
+                node->MutableLocation()->SetBridgePileName(BridgeInfo->ImplicitPile->Name);
+            }
+        }
 
         YDB_LOG_INFO_CTX(ctx, "TTxRegisterNode: reply",
             {"response", Response->Record.ShortDebugString()});
@@ -87,6 +95,11 @@ public:
             {"tenantName", (rec.HasPath() ? rec.GetPath() : "<unspecified>")});
 
         TNodeLocation loc(rec.GetLocation());
+        const bool bridgeMode = AppData()->BridgeModeEnabled;
+        auto pileWithoutBridgeMode = [&] {
+            return Error(TStatus::WRONG_REQUEST, TStringBuilder() << "Bridge pile specified while bridge mode is"
+                " disabled for " << host << ':' << port, ctx);
+        };
 
         Response = new TEvNodeBroker::TEvRegistrationResponse;
 
@@ -121,19 +134,42 @@ public:
                 return Error(TStatus::WRONG_REQUEST, errorText, ctx);
             }
 
-            if (node.Location != loc && node.Location != TNodeLocation()) {
+            if (!bridgeMode && loc.GetBridgePileName()) {
+                if (node.Location.GetBridgePileName() && node.Location.GetBridgePileName() != loc.GetBridgePileName()) {
+                    return pileWithoutBridgeMode();
+                }
+                // the node still runs with the bridge config the cluster was prepared for bridge mode with, and it is
+                // being restarted without one; piles are not used without bridge mode, so the node loses its pile; it
+                // may be started with the pile name again (e.g. restarted with the same arguments after a crash) after
+                // it has lost the name already
+                loc = WithBridgePileName(loc, std::nullopt);
+            }
+
+            // without bridge mode, the node loses the pile it had while the cluster was prepared for bridge mode; node
+            // of the implicit pile may get the name of its pile, or lose it, the pile of the node stays the same then
+            TNodeLocation expected = node.Location;
+            const auto *implicitPile = BridgeInfo ? BridgeInfo->ImplicitPile : nullptr;
+            if (!bridgeMode) {
+                expected = WithBridgePileName(expected, std::nullopt);
+            } else if (implicitPile && !expected.GetBridgePileName() && loc.GetBridgePileName() == implicitPile->Name) {
+                expected = WithBridgePileName(expected, implicitPile->Name);
+            } else if (implicitPile && expected.GetBridgePileName() == implicitPile->Name && !loc.GetBridgePileName()) {
+                expected = WithBridgePileName(expected, std::nullopt);
+            }
+
+            if (expected != loc && node.Location != TNodeLocation()) {
                 auto errorText = TStringBuilder() << "Another location is registered for " << host << ":" << port
                     << ", expected = " << node.Location.ToString()
                     << ", got = " << loc.ToString();
 
                 YDB_LOG_WARN_CTX(ctx, errorText);
                 return Error(TStatus::WRONG_REQUEST, errorText, ctx);
-            } else if (node.Location.GetBridgePileName() != loc.GetBridgePileName()) {
+            } else if (expected.GetBridgePileName() != loc.GetBridgePileName()) {
                 return Error(TStatus::WRONG_REQUEST, "Can't change bridge pile for the node", ctx);
             } else if (node.Location != loc) {
                 Self->Dirty.UpdateLocation(node, loc);
                 Self->Dirty.DbAddNode(node, txc);
-                SetLocation = true;
+                NewLocation = loc;
             }
 
             if (!node.IsFixed() && rec.GetFixedNodeId()) {
@@ -167,6 +203,10 @@ public:
                 }
             }
         } else {
+            if (!bridgeMode && loc.GetBridgePileName()) {
+                return pileWithoutBridgeMode();
+            }
+
             if (Self->Dirty.FreeIds.Empty())
                 return Error(TStatus::ERROR_TEMP, "No free node IDs", ctx);
 
@@ -219,8 +259,8 @@ public:
         }
 
         auto &node = Self->Committed.Nodes.at(NodeId);
-        if (SetLocation) {
-            Self->Committed.UpdateLocation(node, TNodeLocation(Event->Get()->Record.GetLocation()));
+        if (NewLocation) {
+            Self->Committed.UpdateLocation(node, *NewLocation);
         }
 
         if (FixNodeId) {
@@ -260,12 +300,14 @@ private:
     const NActors::TScopeId ScopeId;
     const TSubDomainKey ServicedSubDomain;
     TString ResolveError;
+    TBridgeInfo::TPtr BridgeInfo;
+    // the location stored when it changes; it may differ from the requested one in pile name
+    std::optional<TNodeLocation> NewLocation;
     TAutoPtr<TEvNodeBroker::TEvRegistrationResponse> Response;
     THolder<TNodeInfo> Node;
     ui32 NodeId;
     bool ExtendLease;
     bool FixNodeId;
-    bool SetLocation;
     bool UpdateNodeAuthorizedByCertificate;
     bool AllocateSlotIndex;
     bool SlotIndexSubdomainChanged;

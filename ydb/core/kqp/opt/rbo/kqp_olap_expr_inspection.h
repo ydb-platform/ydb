@@ -6,16 +6,17 @@
 
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
-#include <util/generic/strbuf.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
-
-#include <cstddef>
 
 namespace NKikimr::NKqp::NOpt {
 
 struct TOlapFilterInspection {
+    // The columns the operations read.
     THashSet<TString> Columns;
+    // The columns the projections write, in program order. A projection either overwrites a column it reads or adds
+    // a column to the program row.
+    TVector<TString> ProjectionColumns;
     bool HasOlapFilter = false;
     bool HasOlapApply = false;
     bool HasOlapProjections = false;
@@ -38,8 +39,6 @@ public:
 TOlapFilterInspection InspectOlapExpression(const NYql::TExprNode::TPtr& node);
 TOlapFilterInspection InspectOlapProcessLambda(const NYql::TExprNode::TPtr& lambda);
 
-TString GetOlapColumnName(TStringBuf columnName, bool stripAliasPrefix);
 TString FormatOlapFilter(const NYql::NNodes::TKqpOlapFilter& filter);
-TVector<TString> BuildReadRangeDescriptions(const NYql::TExprNode::TPtr& ranges, const TVector<TString>& keyColumns, size_t usedPrefixLen);
 
 } // namespace NKikimr::NKqp::NOpt

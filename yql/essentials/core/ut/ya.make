@@ -4,12 +4,15 @@ SRCS(
     yql_column_order_ut.cpp
     yql_default_valid_value_ut.cpp
     yql_expr_constraint_ut.cpp
+    yql_expr_csee_ut.cpp
     yql_range_frame_collector_bounds_ut.cpp
     yql_expr_optimize_ut.cpp
     yql_expr_type_annotation_ut.cpp
+    yql_flexible_stats_ut.cpp
     yql_library_compiler_ut.cpp
     yql_opt_utils_ut.cpp
     yql_udf_index_ut.cpp
+    yql_udf_resolver_ut.cpp
     yql_window_frame_settings_pg_ut.cpp
 )
 
@@ -38,7 +41,7 @@ PEERDIR(
     yql/essentials/sql/pg
     yql/essentials/sql
     yql/essentials/sql/v1/translation
-    yql/essentials/udfs/common/string
+    yql/essentials/udfs/common/string/impl
 )
 
 RESOURCE(

@@ -5,7 +5,6 @@
 #include <ydb/public/sdk/cpp/src/library/decimal/yql_decimal.h>
 
 #include <library/cpp/threading/future/wait/wait.h>
-#include <library/cpp/threading/future/subscription/wait_any.h>
 
 #include <util/digest/murmur.h>
 #include <util/string/hex.h>
@@ -31,8 +30,9 @@ TWriteSession::TWriteSession(
     const TWriteSessionSettings& settings,
     std::shared_ptr<TTopicClient::TImpl> client,
     std::shared_ptr<TGRpcConnectionsImpl> connections,
-    TDbDriverStatePtr dbDriverState)
-    : TContextOwner(settings, std::move(client), std::move(connections), std::move(dbDriverState))
+    TDbDriverStatePtr dbDriverState,
+    bool closeOnInactivePartition)
+    : TContextOwner(settings, std::move(client), std::move(connections), std::move(dbDriverState), closeOnInactivePartition)
 {
 }
 

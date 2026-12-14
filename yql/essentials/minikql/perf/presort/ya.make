@@ -1,4 +1,6 @@
-PROGRAM()
+G_BENCHMARK()
+
+SIZE(MEDIUM)
 
 PEERDIR(
     library/cpp/presort
@@ -13,5 +15,7 @@ YQL_LAST_ABI_VERSION()
 SRCS(
     presort.cpp
 )
+
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
 
 END()

@@ -11,7 +11,7 @@ message TSecretId {
 }
 
 message TSecretValue {
-    optional string Data = 1;
+    optional string Data = 1 [(Ydb.sensitive) = true];
 }
 
 message TSecretableVariable {

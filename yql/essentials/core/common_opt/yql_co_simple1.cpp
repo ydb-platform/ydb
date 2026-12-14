@@ -3440,11 +3440,6 @@ TExprNode::TPtr DoNormalizeFrames(const TExprNode::TPtr& sortSpec, const TExprNo
 
     normalized.clear();
     for (auto& winOn : frames->ChildrenList()) {
-        if (hasAnsiCumeDists(winOn)) {
-            normalized.push_back(winOn);
-            continue;
-        }
-
         TWindowFrameSettings frameSettings = TWindowFrameSettings::Parse(*winOn, ctx);
         if (frameSettings.GetFrameType() == EFrameType::FrameByRows) {
             // TODO: maybe we need to rewrite non-trivial ROWS frames also
@@ -3459,8 +3454,8 @@ TExprNode::TPtr DoNormalizeFrames(const TExprNode::TPtr& sortSpec, const TExprNo
             auto item = winOn->Child(i)->Child(1);
             // all non-aggregating window functions except first_value/last_value/nth_value work on partition, not frame,
             // so we rewrite their frames to most basic one - ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-            // (first_value/last_value/nth_value are handled by WindowTraits)
-            if (item->IsCallable("WindowTraits")) {
+            // first_value/last_value/nth_value use WindowTraits; ANSI CumeDist keeps its RANGE frame.
+            if (item->IsCallable("WindowTraits") || (item->IsCallable("CumeDist") && HasSetting(item->Tail(), "ansi"))) {
                 winOnChildrenRest.push_back(winOn->ChildPtr(i));
                 continue;
             }
@@ -4339,7 +4334,7 @@ bool IsSomeMergeLambda(const TExprNode& lambda) {
     return &body == &a || &body == &b;
 }
 
-TExprNode::TPtr NarrowTraitsLambdaOutputToFields(TCoLambda lambda, ui32 requiredArgsCount, const TSet<TString>& usedFields, TExprContext& ctx) {
+TExprNode::TPtr NarrowTraitsLambdaOutputToFields(TCoLambda lambda, const TSet<TString>& usedFields, TExprContext& ctx) {
     const TTypeAnnotationNode* bodyType = lambda.Body().Ref().GetTypeAnn();
     if (bodyType->GetKind() != ETypeAnnotationKind::Struct) {
         return nullptr;
@@ -4357,40 +4352,9 @@ TExprNode::TPtr NarrowTraitsLambdaOutputToFields(TCoLambda lambda, ui32 required
     }
     auto subsetType = ctx.MakeType<TStructExprType>(subsetItems);
 
-    const ui32 argCount = lambda.Args().Size();
-    if (argCount != requiredArgsCount) {
-        return nullptr;
-    }
-
-    const auto pos = lambda.Pos();
-    const auto& lambdaRef = lambda.Ref();
-    if (argCount == 1) {
-        return ctx.Builder(pos)
-            .Lambda()
-                .Param("state")
-                .Callable("CastStruct")
-                    .Apply(0, lambdaRef)
-                        .With(0, "state")
-                    .Seal()
-                    .Add(1, ExpandType(lambda.Body().Pos(), *subsetType, ctx))
-                .Seal()
-            .Seal()
-            .Build();
-    } else {
-        return ctx.Builder(pos)
-            .Lambda()
-                .Param("state")
-                .Param("item")
-                .Callable("CastStruct")
-                    .Apply(0, lambdaRef)
-                        .With(0, "state")
-                        .With(1, "item")
-                    .Seal()
-                    .Add(1, ExpandType(lambda.Body().Pos(), *subsetType, ctx))
-                .Seal()
-            .Seal()
-            .Build();
-    }
+    auto body = ctx.NewCallable(lambda.Body().Pos(), "CastStruct",
+                                {lambda.Body().Ptr(), ExpandType(lambda.Body().Pos(), *subsetType, ctx)});
+    return ctx.DeepCopyLambda(*ctx.ChangeChild(lambda.Ref(), TCoLambda::idx_Body, std::move(body)));
 }
 
 } // namespace
@@ -5671,8 +5635,12 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
         return node;
     };
 
-    map["Chopper"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext&) {
+    map["Chopper"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext& optCtx) {
+        const auto& groupSwitch = node->Child(2)->Tail();
+        const bool singleGroup = groupSwitch.IsCallable("Bool") && !FromString<bool>(groupSwitch.Head().Content());
+        // The key extractor has no lambda-argument dependencies, so every input item has the same key.
         if (const auto extractor = node->Child(1); !extractor->Tail().GetDependencyScope()->first) {
+            // Substitute the constant key if the handler or group-switch predicate uses its key argument.
             if (IsDepended(node->Tail().Tail(), node->Tail().Head().Head()) || IsDepended(node->Child(2)->Tail(), node->Child(2)->Head().Head())) {
                 YQL_CLOG(DEBUG, Core) << node->Content() << " by constant key.";
                 // clang-format off
@@ -5699,8 +5667,8 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
                     .Seal().Build();
                 // clang-format on
             }
-
-            if (node->Child(2)->Tail().IsCallable("Bool") && !FromString<bool>(node->Child(2)->Tail().Head().Content())) {
+            // Inlining the handler also invokes it on empty input.
+            if (!optCtx.Types->FixedPartitionsByKeysAndLMapBehavior && singleGroup) {
                 YQL_CLOG(DEBUG, Core) << "Drop " << node->Content() << " by constant key.";
                 // clang-format off
                 return ctx.Builder(node->Pos())
@@ -5712,7 +5680,30 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
             }
         }
 
+        // The handler does not use its group stream argument, so only the key of each group is needed.
         if (!IsDepended(node->Tail().Tail(), node->Tail().Head().Tail())) {
+            if (optCtx.Types->FixedPartitionsByKeysAndLMapBehavior && singleGroup) {
+                if (IsDepended(node->Tail().Tail(), node->Tail().Head().Head()) || !IsStrict(node->Child(1)->TailPtr())) {
+                    return node;
+                }
+                // One input row suffices to invoke the independent handler for the only group.
+                // clang-format off
+                auto result = ctx.Builder(node->Pos())
+                    .Callable("OrderedFlatMap")
+                        .Callable(0, "Take")
+                            .Add(0, node->HeadPtr())
+                            .Callable(1, "Uint64")
+                                .Atom(0, "1")
+                            .Seal()
+                        .Seal()
+                        .Lambda(1)
+                            .Param("item")
+                            .Set(node->Tail().TailPtr())
+                        .Seal()
+                    .Seal().Build();
+                // clang-format on
+                return PreserveConstraints(std::move(result), *node, ctx);
+            }
             YQL_CLOG(DEBUG, Core) << node->Content() << " where handler isn't depended on group stream";
             // clang-format off
             return ctx.Builder(node->Pos())
@@ -6051,8 +6042,16 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
             return node;
         }
 
-        auto newInit = NarrowTraitsLambdaOutputToFields(self.InitHandler(), 1, usedFields, ctx);
-        auto newUpdate = NarrowTraitsLambdaOutputToFields(self.UpdateHandler(), 2, usedFields, ctx);
+        const auto update = self.UpdateHandler();
+        const auto state = update.Args().Arg(1);
+        // Forwarding state is safe; other updates must retain every state field they read.
+        if (update.Body().Raw() != state.Raw() &&
+            !HaveFieldsSubset(update.Body().Ptr(), state.Ref(), usedFields, *optCtx.ParentsMap)) {
+            return node;
+        }
+
+        auto newInit = NarrowTraitsLambdaOutputToFields(self.InitHandler(), usedFields, ctx);
+        auto newUpdate = NarrowTraitsLambdaOutputToFields(self.UpdateHandler(), usedFields, ctx);
         if (!newInit || !newUpdate) {
             return node;
         }
@@ -7941,16 +7940,22 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
     };
 
     map["PartitionsByKeys"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext& optCtx) {
-        if (IsEmpty(node->Head(), *optCtx.Types)) {
-            if (FindNode(&node->Tail(),
-                    [](const TExprNode::TPtr& child) { return child->IsCallable({"EmptyIterator", "ToFlow"}) && child->ChildrenSize() > 1;})) {
-                return node;
+        if (!optCtx.Types->FixedPartitionsByKeysAndLMapBehavior) {
+            if (IsEmpty(node->Head(), *optCtx.Types)) {
+                if (FindNode(&node->Tail(), [](const TExprNode::TPtr& child) {
+                        return child->IsCallable({"EmptyIterator", "ToFlow"}) && child->ChildrenSize() > 1;
+                    })) {
+                    return node;
+                }
+                auto sequence = KeepConstraints(node->HeadPtr(), node->Tail().Head().Head(), ctx);
+                auto lambdaResult = ctx.Builder(node->Pos()).Apply(node->Tail()).With(0, sequence).Seal().Build();
+                return KeepWorld(lambdaResult, *node, ctx, *optCtx.Types);
             }
+            return node;
+        }
+        if (IsEmpty(node->Head(), *optCtx.Types) && !node->HasSideEffects() && CanRewriteToEmptyContainer(*node)) {
             YQL_CLOG(DEBUG, Core) << node->Content() << " over empty input.";
-
-            TExprNode::TPtr sequence = KeepConstraints(node->HeadPtr(), node->Tail().Head().Head(), ctx);
-            auto lambdaResult = ctx.Builder(node->Pos()).Apply(node->Tail()).With(0, sequence).Seal().Build();
-            return KeepWorld(lambdaResult, *node, ctx, *optCtx.Types);
+            return KeepWorld(MakeEmptyCollectionWithConstraintsFrom(*node, ctx, optCtx), *node, ctx, *optCtx.Types);
         }
         return node;
     };

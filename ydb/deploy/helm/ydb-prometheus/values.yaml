@@ -51,6 +51,9 @@ ydb:
     # If unspecified, will be used for both targets
     # type: <static|dynamic>
     #
+    # Scrape interval; if unspecified, the Prometheus default is used.
+    # scrapeInterval: 120s
+    #
     # Metrics path
     # If unspecified, will be used /counters/counters=%s/prometheus
     # metricsPath: <url to prometheus metrics>
@@ -89,6 +92,11 @@ ydb:
     - counter: interconnect
     - counter: vdisks
       type: static
+    # Opt-in: detailed VDisk counters and background handle-class latency, scraped separately
+    # from vdisks.
+    # - counter: vdisks_extended
+    #   type: static
+    #   scrapeInterval: 120s
     - counter: healthcheck
       type: static
       metricsPath: /healthcheck

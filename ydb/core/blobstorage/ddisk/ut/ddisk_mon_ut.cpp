@@ -75,7 +75,7 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
     Y_UNIT_TEST(WaitingRequestsExcludeBufferAndIoCounters) {
         TDDiskMonInfo info;
         info.Backend = "PDisk";
-        info.PendingIntegrity = 7;
+        info.PendingSourceReads = 7;
         TDDiskMonQuery query;
         query.Tab = "operations";
         auto html = RenderDDiskMonPage(info, nullptr, query, {});
@@ -85,7 +85,7 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
         UNIT_ASSERT(queues.Contains("<h3>Requests waiting for</h3>"));
         UNIT_ASSERT(!queues.Contains("router I/O"));
         UNIT_ASSERT(!queues.Contains("PB initialization / free space"));
-        UNIT_ASSERT(queues.Contains("Previous write to the same chunk</td><td><strong>7</strong>"));
+        UNIT_ASSERT(queues.Contains("Sync source replies</td><td><strong>7</strong>"));
         UNIT_ASSERT(!html.Contains("Logical requests and physical I/O"));
         UNIT_ASSERT(!html.Contains("<h3>Sync</h3>"));
         TPersistentBufferMonInfo pb;
@@ -621,14 +621,15 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
     Y_UNIT_TEST(ChunkFieldsAreInlineAndOverviewIsDefault) {
         TDDiskMonInfo info;
         info.ChunkSize = 34ull << 20;
-        info.Chunks.push_back({0, 240, 250, 0, 2, 3, 4});
-        info.Tablets.push_back({11, 2});
+        info.Chunks.push_back({0, 240, 250, 0, 2, 1});
+        info.Tablets.push_back({11, 12}); // Live mappings are newer than the stats snapshot.
         info.StatsAvailable = true;
         info.StatsChunks = 8;
         info.StatsIops = 100;
         info.StatsBytesPerSecond = 409600;
         TDDiskMonTabletStats stats;
         stats.TabletId = 11;
+        stats.Chunks = 2;
         stats.Rates[0] = {25, 102400};
         info.TabletStats.push_back(stats);
         TDDiskMonQuery query;
@@ -639,12 +640,17 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
         UNIT_ASSERT(!html.Contains("<h2>Virtual chunk"));
         UNIT_ASSERT(html.Contains("<th>Checksum chunk</th>"));
         UNIT_ASSERT(html.Contains("<th>Checksum slot</th>"));
-        UNIT_ASSERT(html.Contains("<th>Waiting for allocation</th>"));
-        UNIT_ASSERT(html.Contains("<th>Waiting for integrity</th>"));
-        UNIT_ASSERT(html.Contains("<td>0</td><td>240</td><td>34.00 MiB</td><td>250</td><td>0</td><td>2</td><td>3</td><td>4</td>"));
+        UNIT_ASSERT(html.Contains("<th>Allocation pending</th>"));
+        UNIT_ASSERT(html.Contains("<th>Chunk pins</th>"));
+        UNIT_ASSERT(html.Contains("<td>0</td><td>240</td><td>34.00 MiB</td><td>250</td><td>0</td><td>2</td><td>1</td>"));
         UNIT_ASSERT(html.Contains("href=\"#overview\" role=\"tab\""));
         UNIT_ASSERT(html.Contains("window.location.hash:'#overview'"));
         UNIT_ASSERT(html.Contains("<dt>Share of tablet space</dt><dd>25.0%</dd>"));
+        info.StatsChunks = 0;
+        UNIT_ASSERT(RenderDDiskMonPage(info, nullptr, query, {}).Contains("<dt>Share of tablet space</dt><dd>-</dd>"));
+        info.StatsChunks = 8;
+        info.TabletStats.clear();
+        UNIT_ASSERT(RenderDDiskMonPage(info, nullptr, query, {}).Contains("<dt>Share of tablet space</dt><dd>-</dd>"));
         UNIT_ASSERT(html.Contains("<dt>Share of IOPS</dt><dd>25.0%</dd>"));
         UNIT_ASSERT(html.Contains("<dt>Share of throughput</dt><dd>25.0%</dd>"));
         UNIT_ASSERT(!html.Contains("Shown "));

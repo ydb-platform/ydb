@@ -14,6 +14,8 @@
 #include <tuple>
 #include <type_traits>
 
+#define YDB_LOG_THIS_FILE_COMPONENT BS_DDISK
+
 namespace NKikimr::NDDisk {
 namespace {
 
@@ -131,14 +133,31 @@ class TDDiskMonRequestActor : public TActorBootstrapped<TDDiskMonRequestActor> {
     bool WaitingHistory() const {
         return std::any_of(WaitingMemory.begin(), WaitingMemory.end(), [](bool value) { return value; });
     }
-    bool WaitingBuffer = true;
-    bool SnapshotRequested = false;
+    bool WaitingBuffer = false;
 
-    void Reply(const TPersistentBufferMonInfo* pb, TStringBuf error) {
-        if (Query.Tab == "tablets" && !Query.TabletId && StatsActor && !SnapshotRequested) {
-            SnapshotRequested = true;
+    bool HasPendingRequests() const {
+        return WaitingBuffer || WaitingStats || WaitingOperations || WaitingHistory();
+    }
+
+    void MaybeReply() {
+        if (!HasPendingRequests()) {
+            Reply();
+        }
+    }
+
+    void Reply() {
+        for (auto& history : Info.SpaceHistory) {
+            history.Error = Info.SpaceHistory[0].Error;
+        }
+        Send(Recipient, new NMon::TEvHttpInfoRes(RenderDDiskMonPage(Info,
+            BufferInfo ? &*BufferInfo : nullptr, Query, BufferError),
+            SubRequestId), 0, Cookie);
+        PassAway();
+    }
+
+    void RequestData() {
+        if (Query.Tab == "tablets" && !Query.TabletId && StatsActor) {
             WaitingStats = true;
-            Schedule(TDuration::Seconds(3), new TEvents::TEvWakeup);
             auto request = std::make_unique<TEvGetTabletStatsSnapshot>();
             request->Query.SearchTabletId = Query.SearchTabletId;
             request->Query.StatsSelectedTabletId = Query.StatsSelectedTabletId;
@@ -147,16 +166,6 @@ class TDDiskMonRequestActor : public TActorBootstrapped<TDDiskMonRequestActor> {
             Send(StatsActor, request.release(), IEventHandle::FlagTrackDelivery, 10);
             return;
         }
-        for (auto& history : Info.SpaceHistory) {
-            history.Error = Info.SpaceHistory[0].Error;
-        }
-        Send(Recipient, new NMon::TEvHttpInfoRes(RenderDDiskMonPage(Info, pb, Query, error),
-            SubRequestId), 0, Cookie);
-        PassAway();
-    }
-
-    void RequestData() {
-        WaitingBuffer = false;
         if ((Query.Tab == "overview" || Query.TabletId) && StatsActor) {
             WaitingStats = true;
             auto request = std::make_unique<TEvGetTabletStats>();
@@ -178,13 +187,9 @@ class TDDiskMonRequestActor : public TActorBootstrapped<TDDiskMonRequestActor> {
                     Info.OperationHistoryError = "History request was not accepted";
                 }
             }
-            if (!WaitingOperations) {
-                Reply(nullptr, {});
-            }
             return;
         }
         if (Query.Tab != "space") {
-            Reply(BufferInfo ? &*BufferInfo : nullptr, BufferError);
             return;
         }
         auto* registry = GetInMemoryMetrics();
@@ -203,9 +208,6 @@ class TDDiskMonRequestActor : public TActorBootstrapped<TDDiskMonRequestActor> {
                 }
             }
         }
-        if (!WaitingHistory()) {
-            Reply(BufferInfo ? &*BufferInfo : nullptr, BufferError);
-        }
     }
 
     void Handle(TEvTabletStatsSnapshot::TPtr ev) {
@@ -215,13 +217,17 @@ class TDDiskMonRequestActor : public TActorBootstrapped<TDDiskMonRequestActor> {
         WaitingStats = false;
         static_cast<TTabletStatsSnapshot&>(Info) = std::move(ev->Get()->Info);
         Info.StatsColorSlots = Info.ParticipantSlots;
-        Reply(BufferInfo ? &*BufferInfo : nullptr, BufferError);
+        if (!Info.StatsAvailable) {
+            Info.StatsError = "Tablet statistics unavailable";
+        }
+        MaybeReply();
     }
 
     void Handle(TEvTabletStats::TPtr ev) {
         if (!WaitingStats || ev->Sender != StatsActor || ev->Cookie != 10) {
             return;
         }
+        WaitingStats = false;
         Info.StatsAvailable = ev->Get()->Available;
         Info.StatsChunks = ev->Get()->TotalChunks;
         Info.StatsIops = ev->Get()->TotalIops;
@@ -237,18 +243,19 @@ class TDDiskMonRequestActor : public TActorBootstrapped<TDDiskMonRequestActor> {
             }
             Info.TabletStats.push_back(value);
         }
-        Reply(BufferInfo ? &*BufferInfo : nullptr, BufferError);
+        MaybeReply();
     }
 
     void Handle(TEvPersistentBufferInfo::TPtr ev) {
         if (!WaitingBuffer || ev->Sender != PersistentBuffer || ev->Cookie != 1) {
             return;
         }
+        WaitingBuffer = false;
         BufferInfo = std::move(ev->Get()->MonInfo);
         if (!BufferInfo) {
             BufferError = "PB monitoring data unavailable";
         }
-        RequestData();
+        MaybeReply();
     }
 
     void Handle(TEvInMemoryMetricsSnapshot::TPtr ev) {
@@ -275,7 +282,7 @@ class TDDiskMonRequestActor : public TActorBootstrapped<TDDiskMonRequestActor> {
             });
             Info.RateHistory = CalculateDDiskMonRateHistory(samples);
             WaitingOperations = false;
-            Reply(nullptr, {});
+            MaybeReply();
             return;
         }
         if (ev->Cookie < 2 || ev->Cookie >= 2 + WaitingMemory.size() || !WaitingMemory[ev->Cookie - 2]) {
@@ -311,19 +318,20 @@ class TDDiskMonRequestActor : public TActorBootstrapped<TDDiskMonRequestActor> {
             });
         });
         WaitingMemory[ev->Cookie - 2] = false;
-        if (!WaitingHistory()) {
-            Reply(BufferInfo ? &*BufferInfo : nullptr, BufferError);
-        }
+        MaybeReply();
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr ev) {
         if (WaitingStats && ev->Cookie == 10) {
-            Reply(BufferInfo ? &*BufferInfo : nullptr, BufferError);
+            WaitingStats = false;
+            Info.StatsError = "Tablet statistics unavailable: request was not delivered";
+            MaybeReply();
             return;
         }
         if (WaitingBuffer && ev->Cookie == 1) {
+            WaitingBuffer = false;
             BufferError = "PersistentBuffer is unavailable";
-            RequestData();
+            MaybeReply();
         }
     }
 
@@ -333,11 +341,9 @@ class TDDiskMonRequestActor : public TActorBootstrapped<TDDiskMonRequestActor> {
         }
         if (WaitingBuffer) {
             BufferError = "PersistentBuffer did not respond within 3 seconds";
-            for (auto* history : Histories()) {
-                if (history) {
-                    history->Error = "History was not collected";
-                }
-            }
+        }
+        if (WaitingStats) {
+            Info.StatsError = "Tablet statistics unavailable: request timed out";
         }
         const auto histories = Histories();
         for (size_t i = 0; i < histories.size(); ++i) {
@@ -345,7 +351,7 @@ class TDDiskMonRequestActor : public TActorBootstrapped<TDDiskMonRequestActor> {
                 histories[i]->Error = "History request timed out";
             }
         }
-        Reply(BufferInfo ? &*BufferInfo : nullptr, BufferError);
+        Reply();
     }
 
 public:
@@ -361,26 +367,23 @@ public:
     {}
 
     void Bootstrap() {
-        if ((Query.TabletId && StatsActor) || Query.Tab == "operations") {
-            Become(&TThis::StateWork);
-            Schedule(TDuration::Seconds(3), new TEvents::TEvWakeup);
-            RequestData();
-            return;
-        }
-        if (Query.TabletId || (Query.Tab != "overview" && Query.Tab != "space" && Query.Tab != "tablets")) {
-            Reply(nullptr, {});
-            return;
-        }
         Become(&TThis::StateWork);
-        Schedule(TDuration::Seconds(3), new TEvents::TEvWakeup);
-        if (!PersistentBuffer) {
-            BufferError = "PersistentBuffer has not started or has already stopped";
-            RequestData();
-            return;
+        if (!Query.TabletId && (Query.Tab == "overview" || Query.Tab == "space" || Query.Tab == "tablets")) {
+            if (PersistentBuffer) {
+                WaitingBuffer = true;
+                auto request = std::make_unique<TEvGetPersistentBufferInfo>();
+                request->MonQuery.emplace().SummaryOnly = true;
+                Send(PersistentBuffer, request.release(), IEventHandle::FlagTrackDelivery, 1);
+            } else {
+                BufferError = "PersistentBuffer has not started or has already stopped";
+            }
         }
-        auto request = std::make_unique<TEvGetPersistentBufferInfo>();
-        request->MonQuery.emplace().SummaryOnly = true;
-        Send(PersistentBuffer, request.release(), IEventHandle::FlagTrackDelivery, 1);
+        RequestData(); // Stats and local histories do not depend on the PB reply.
+        if (HasPendingRequests()) {
+            Schedule(TDuration::Seconds(3), new TEvents::TEvWakeup);
+        } else {
+            Reply();
+        }
     }
 
     STRICT_STFUNC(StateWork,
@@ -454,19 +457,20 @@ void TDDiskActor::Handle(NMon::TEvHttpInfo::TPtr ev) {
     }
     if (query.Tab == "tablets" && !query.TabletId && TabletStatsActor && !Stopping) {
         info.DataChunks = MonMappedDataChunks;
-        info.ReservedChunks = ChunkReserve.size();
+        info.ReservedChunks = ChunkManager.GetReservedChunkCount();
         info.IntegrityChunks = IntegrityManager
             ? IntegrityManager->GetIntegrityChunkCount() : CommittedIntegrityChunks.size();
         Register(new TDDiskMonRequestActor(ev->Sender, ev->Cookie, ev->Get()->SubRequestId,
             PersistentBufferActorId, TabletStatsActor, std::move(info), std::move(query)));
         return;
     }
-    info.ReservedChunks = ChunkReserve.size();
+    info.ReservedChunks = ChunkManager.GetReservedChunkCount();
     info.AllocationsInFlight = DataChunkAllocationsInFlight.size();
     info.FormattingChunks = FormattingChunks.size();
     info.PendingRelease = PendingChunkRelease.size();
     info.TabletsWithChunks = Tablets.size();
     info.PendingQueries = PendingQueries.size();
+    info.PendingSourceReads = SyncSourceCookies.size();
     info.RouterInFlight = GetDirectIoInflight();
     info.SharedIoInFlight = CounterVal(Counters.DirectIO.RunningCount);
     info.IoStalled = IoStalled;
@@ -476,91 +480,65 @@ void TDDiskActor::Handle(NMon::TEvHttpInfo::TPtr ev) {
         info.IntegrityChunks = CommittedIntegrityChunks.size();
     }
 
-    std::map<ui64, TDDiskMonTablet> tablets;
-    std::map<ui64, TDDiskMonChunk> chunks;
-    for (const auto& [tabletId, state] : Tablets) {
-        const auto& refs = state.ChunkRefs;
-        TDDiskMonTablet tablet;
-        tablet.TabletId = tabletId;
-        for (const auto& [vchunk, ref] : refs) {
-            tablet.DataChunks += ref.ChunkIdx != 0;
-            tablet.UnmappedChunks += ref.ChunkIdx == 0;
-            tablet.PendingAllocation += ref.PendingEventsForChunk.size();
-            tablet.PendingIntegrity += ref.PendingSerializedWrites.size();
-            if (query.TabletId == tabletId && query.Tab == "tablets"
-                    && (!query.AfterVChunk || vchunk > *query.AfterVChunk)) {
+    info.DataChunks = MonMappedDataChunks;
+    info.PendingAllocation = ChunkManager.GetPendingAllocationCount();
+    // Summary and diagnostics use counters. Only tablet details need individual chunks.
+    if (query.TabletId) {
+        const ui64 id = *query.TabletId;
+        if (const auto it = Tablets.find(id); it != Tablets.end()) {
+            info.Tablets.push_back({id, it->second.Stats.Chunks});
+            std::map<ui64, TDDiskMonChunk> chunks;
+            for (const auto& [vchunk, ref] : it->second.ChunkRefs) {
+                if (query.AfterVChunk && vchunk <= *query.AfterVChunk) {
+                    continue;
+                }
                 TDDiskMonChunk chunk;
                 chunk.VChunk = vchunk;
                 chunk.PhysicalChunk = ref.ChunkIdx;
-                chunk.InFlight = ref.InFlightDataIo;
-                chunk.PendingAllocation = ref.PendingEventsForChunk.size();
-                chunk.PendingIntegrity = ref.PendingSerializedWrites.size();
+                chunk.Pins = ref.ChunkRefPins;
+                chunk.PendingAllocation = ref.AllocationPending;
                 if (IntegrityManager) {
-                    if (const auto* extent = IntegrityManager->FindExtentRef({tabletId, vchunk})) {
+                    if (const auto* extent = IntegrityManager->FindExtentRef({id, vchunk})) {
                         chunk.IntegrityChunk = extent->IntegrityChunkIdx;
                         chunk.IntegritySlot = extent->ExtentSlot;
                     }
                 }
                 AddRow(&chunks, vchunk, std::move(chunk), &info.MoreChunks);
             }
+            info.Chunks = TakeRows(std::move(chunks));
         }
-        info.DataChunks += tablet.DataChunks;
-        info.PendingAllocation += tablet.PendingAllocation;
-        info.PendingIntegrity += tablet.PendingIntegrity;
-        if (query.TabletId ? query.TabletId == tabletId
-                : !query.AfterTabletId || tabletId > *query.AfterTabletId) {
-            AddRow(&tablets, tabletId, std::move(tablet), &info.MoreTablets);
-        }
-    }
-    info.Chunks = TakeRows(std::move(chunks));
-
-    std::map<std::pair<ui64, ui32>, TDDiskMonConnection> connections;
-    for (const auto& connection : Connections) {
-        if (!connection.Active) {
-            continue;
-        }
-        ++info.ConnectionCount;
-        if (!Tablets.contains(connection.TabletId)
-                && (query.TabletId ? query.TabletId == connection.TabletId
-                    : !query.AfterTabletId || connection.TabletId > *query.AfterTabletId)) {
-            TDDiskMonTablet tablet;
-            tablet.TabletId = connection.TabletId;
-            AddRow(&tablets, connection.TabletId, std::move(tablet), &info.MoreTablets);
-        }
-        if (query.Tab == "tablets" && (!query.TabletId || query.TabletId == connection.TabletId)) {
-            AddRow(&connections, std::make_pair(connection.TabletId, connection.DirectBlockGroupIndex),
-                TDDiskMonConnection{
-                    .TabletId = connection.TabletId,
-                    .DirectBlockGroupIndex = connection.DirectBlockGroupIndex,
-                    .Generation = connection.Generation,
-                    .Sequence = connection.DDiskSessionSeqNo,
-                    .NodeId = connection.NodeId,
-                    .InterconnectSession = connection.InterconnectSessionId.ToString(),
-                }, &info.MoreConnections, query.TabletId
-                    ? TDDiskMonQuery::MaxTabletSessions : TDDiskMonQuery::MaxRows);
-        }
-    }
-    info.Tablets = TakeRows(std::move(tablets));
-    info.Connections = TakeRows(std::move(connections));
-
-    if (query.Tab == "operations") {
-        std::map<ui64, TDDiskMonSync> syncs;
-        for (const auto& [syncId, sync] : SyncsInFlight) {
-            if (query.TabletId && query.TabletId != sync.Creds.TabletId) {
+        std::map<ui32, TDDiskMonConnection> connections;
+        for (const auto& connection : Connections) {
+            if (!connection.Active || connection.TabletId != id) {
                 continue;
             }
-            AddRow(&syncs, syncId, TDDiskMonSync{
-                .Id = syncId,
-                .TabletId = sync.Creds.TabletId,
-                .DirectBlockGroupIndex = sync.Creds.DirectBlockGroupIndex,
-                .VChunk = sync.VChunkIndex,
-                .SourceRanges = sync.Requests.size(),
-                .PendingSourceRanges = sync.RequestsInFlight,
-                .Error = sync.ErrorReason,
-            }, &info.MoreSyncs);
+            AddRow(&connections, ui32(connection.DirectBlockGroupIndex), TDDiskMonConnection{
+                .TabletId = id,
+                .DirectBlockGroupIndex = connection.DirectBlockGroupIndex,
+                .Generation = connection.Generation,
+                .Sequence = connection.DDiskSessionSeqNo,
+                .NodeId = connection.NodeId,
+                .InterconnectSession = connection.InterconnectSessionId.ToString(),
+            }, &info.MoreConnections, TDDiskMonQuery::MaxTabletSessions);
         }
-        info.Syncs = TakeRows(std::move(syncs));
+        info.Connections = TakeRows(std::move(connections));
+    } else if (query.Tab == "tablets") {
+        // Local fallback when there is no stats actor. Do not walk ChunkRefs here.
+        std::map<ui64, TDDiskMonTablet> tablets;
+        for (const auto& [id, state] : Tablets) {
+            if (!query.AfterTabletId || id > *query.AfterTabletId) {
+                AddRow(&tablets, id, TDDiskMonTablet{id, state.Stats.Chunks}, &info.MoreTablets);
+            }
+        }
+        for (const auto& connection : Connections) {
+            const auto id = connection.TabletId;
+            if (connection.Active && !Tablets.contains(id) && (!query.AfterTabletId || id > *query.AfterTabletId)) {
+                AddRow(&tablets, id, TDDiskMonTablet{id}, &info.MoreTablets);
+            }
+        }
+        info.Tablets = TakeRows(std::move(tablets));
     }
+
     auto op = [](TString name, const auto& counters) {
         TDDiskMonOperation result;
         result.Name = std::move(name);
@@ -613,7 +591,6 @@ void TDDiskActor::Handle(NMon::TEvHttpInfo::TPtr ev) {
     }
     field(&info.Recovery, "PDisk initialized", PDiskParams ? "true" : "false");
     field(&info.Recovery, "Log replay complete", LogReplayComplete ? "true" : "false");
-    field(&info.Recovery, "Startup orphan reservations remaining", StartupOrphanChunks.size());
     field(&info.Recovery, "NextLsn", NextLsn);
     field(&info.Recovery, "ChunkMapSnapshotLsn",
         ChunkMapSnapshotLsn == Max<ui64>() ? TString("none") : ToString(ChunkMapSnapshotLsn));
@@ -639,22 +616,21 @@ void TDDiskActor::Handle(NMon::TEvHttpInfo::TPtr ev) {
 #define MON_CHECKSUM(NAME) field(&info.Integrity, #NAME " (DDisk + PB)", CounterVal(Counters.Checksums.NAME));
     MON_CHECKSUM(WritesWithoutChecksums)
     MON_CHECKSUM(ChecksumMismatch)
-    MON_CHECKSUM(IntegrityPairReads)
-    MON_CHECKSUM(IntegrityPairWrites)
+    MON_CHECKSUM(MetadataReads)
+    MON_CHECKSUM(ChecksumWrites)
     MON_CHECKSUM(IntegrityCorruption)
     MON_CHECKSUM(IntegrityLostWriteDetected)
 #undef MON_CHECKSUM
     field(&info.Lifecycle, "Stopping", Stopping ? "true" : "false");
     field(&info.Lifecycle, "Waiting for PB", Stopping && !PersistentBufferGone ? "true" : "false");
     field(&info.Lifecycle, "Own I/O drained", OwnDrainComplete ? "true" : "false");
-    field(&info.Lifecycle, "Reservation in flight", ReserveInFlight ? "true" : "false");
-    field(&info.Lifecycle, "Log callbacks", LogCallbacks.size());
-    field(&info.Lifecycle, "Chunk commits in flight", ChunkMapIncrementsInFlight.size());
-    field(&info.Lifecycle, "Pending chunk allocations", ChunkAllocateQueue.size());
+    field(&info.Lifecycle, "Reservation in flight", ChunkManager.IsReservationInFlight() ? "true" : "false");
+    field(&info.Lifecycle, "Log waiters", LogWaiters.size());
+    field(&info.Lifecycle, "Chunk commits in flight", std::count_if(DataChunkAllocationsInFlight.begin(),
+        DataChunkAllocationsInFlight.end(), [](const auto& entry) { return entry.second.LogIssued; }));
+    field(&info.Lifecycle, "Pending chunk allocations", ChunkManager.GetPendingAllocationCount());
     field(&info.Lifecycle, "Delayed I/O retries", DelayedRetries.size());
-    field(&info.Lifecycle, "Pending checksum reads", PendingChecksumReads.size());
-    field(&info.Lifecycle, "Pending client writes", PendingClientWrites.size());
-    field(&info.Lifecycle, "Pending sync segments", PendingSyncSegments.size());
+    field(&info.Lifecycle, "Pending checksum reads", IntegrityManager ? IntegrityManager->PendingReadCount() : 0);
     field(&info.Lifecycle, "Read callbacks (PDisk fallback)", ReadCallbacks.size());
     field(&info.Lifecycle, "Write callbacks (PDisk fallback)", WriteCallbacks.size());
     field(&info.Lifecycle, "ShortReads (DDisk + PB)", CounterVal(Counters.DirectIO.ShortReads));

@@ -41,6 +41,7 @@ PY_SRCS(
     dstool_cmd_group_show_usage_by_tablets.py
     dstool_cmd_group_state.py
     dstool_cmd_group_take_snapshot.py
+    dstool_cmd_group_update_s3.py
     dstool_cmd_group_virtual_create.py
     dstool_cmd_group_virtual_cancel.py
     dstool_cmd_group_virtual_reconfigure.py
@@ -48,12 +49,14 @@ PY_SRCS(
     dstool_cmd_pool_create_virtual.py
     dstool_cmd_pool_list.py
     dstool_cmd_pool_set.py
+    dstool_cmd_pool_set_bridge_mode.py
 
     dstool_cmd_box_list.py
 
     dstool_cmd_node_list.py
 
     dstool_cmd_cluster_balance.py
+    dstool_cmd_cluster_reanimate.py
     dstool_cmd_cluster_get.py
     dstool_cmd_cluster_set.py
     dstool_cmd_cluster_workload_run.py
@@ -65,6 +68,7 @@ PEERDIR(
     ydb/apps/dstool/protos
     ydb/core/protos
     ydb/public/api/protos
+    ydb/public/api/protos/annotations
     ydb/public/api/grpc
     ydb/public/api/grpc/draft
 )

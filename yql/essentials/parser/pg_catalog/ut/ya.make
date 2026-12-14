@@ -1,6 +1,7 @@
 UNITTEST_FOR(yql/essentials/parser/pg_catalog)
 
 SRCS(
+    category_provider_ut.cpp
     catalog_ut.cpp
     catalog_consts_ut.cpp
 )

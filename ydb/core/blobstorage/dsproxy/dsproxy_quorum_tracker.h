@@ -7,7 +7,10 @@
 namespace NKikimr {
 
     class TGroupQuorumTracker {
+        using EQuorum = TBlobStorageGroupInfo::EQuorum;
+
         const TBlobStorageGroupInfo *Info;
+        const EQuorum Quorum;
 
         // a set of disks that replied successfully (with OK)
         TBlobStorageGroupInfo::TGroupVDisks SuccessfulDisks;
@@ -25,13 +28,19 @@ namespace NKikimr {
         ui32 NumStatusRemain;
 
     public:
-        TGroupQuorumTracker(const TBlobStorageGroupInfo *info)
+        TGroupQuorumTracker(const TBlobStorageGroupInfo *info, EQuorum quorum = EQuorum::ReadWrite)
             : Info(info)
+            , Quorum(quorum)
             , SuccessfulDisks(&Info->GetTopology())
             , ErroneousDisks(&Info->GetTopology())
             , NumResendsRemain(Info->GetTotalVDisksNum())
             , NumStatusRemain(2 * Info->GetTotalVDisksNum())
         {}
+
+        // Metadata writes require a quorum of their recipients.
+        void ExcludeDisk(const TVDiskID& disk) {
+            ErroneousDisks |= TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), disk);
+        }
 
         void Output(IOutputStream &out) {
             out << "{Erroneous# ";
@@ -68,10 +77,9 @@ namespace NKikimr {
         }
 
         NKikimrProto::EReplyStatus CalculateStatus() {
-            const auto& checker = Info->GetQuorumChecker();
-            return !checker.CheckFailModelForGroup(ErroneousDisks) ? NKikimrProto::ERROR  :
-                   checker.CheckQuorumForGroup(SuccessfulDisks)    ? NKikimrProto::OK     :
-                                                                     NKikimrProto::UNKNOWN;
+            return !Info->CheckFailureModelForGroup(ErroneousDisks, Quorum) ? NKikimrProto::ERROR
+                : Info->CheckQuorumForGroup(SuccessfulDisks, Quorum) ? NKikimrProto::OK
+                : NKikimrProto::UNKNOWN;
         }
 
         NKikimrProto::EReplyStatus ProcessReplyWithCooldown(const TVDiskID& from, NKikimrProto::EReplyStatus status,

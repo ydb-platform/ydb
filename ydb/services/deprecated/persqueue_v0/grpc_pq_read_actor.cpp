@@ -809,6 +809,17 @@ void TReadSessionActor::SendAuthRequest(const TActorContext& ctx) {
 
 
 void TReadSessionActor::HandleDescribeTopicsResponse(TEvDescribeTopicsResponse::TPtr& ev, const TActorContext& ctx) {
+    for (const auto& entry : ev->Get()->Result->ResultSet) {
+        if (!entry.PQGroupInfo) {
+            continue;
+        }
+        const auto& pqDescr = entry.PQGroupInfo->Description;
+        if (const auto error = NPQ::GetWriteModeError(pqDescr.GetPQTabletConfig())) {
+            CloseSession(error->Reason, error->Code, ctx);
+            return;
+        }
+    }
+
     TString dbId, folderId;
     for (const auto& entry : ev->Get()->Result->ResultSet) {
         if (!entry.PQGroupInfo)
@@ -844,7 +855,7 @@ void TReadSessionActor::HandleDescribeTopicsResponse(TEvDescribeTopicsResponse::
 
 void TReadSessionActor::CreateInitAndAuthActor(const TActorContext& ctx) {
     AuthInitActor = ctx.Register(new V1::TReadInitAndAuthActor(
-            ctx, ctx.SelfID, InternalClientId, Cookie, Session, PqMetaCache, NewSchemeCache, Counters, Token,
+            ctx, ctx.SelfID, InternalClientId, Cookie, Session, Database, NewSchemeCache, Counters, Token,
             TopicsList, TopicsHandler.GetLocalCluster()
     ));
 }
@@ -2058,6 +2069,11 @@ const std::set<NPQ::TPartitionGraph::Node*>& TPartitionActor::GetParents(std::sh
 }
 
 void TPartitionActor::SendCommit(const ui64 readId, const ui64 offset, const TActorContext& ctx) {
+    if (!AppData(ctx)->FeatureFlags.GetEnableClientModifications()) {
+        ctx.Send(ParentId, new TEvPQProxy::TEvCloseSession(
+            "Consumer offset commits are disabled", NPersQueue::NErrorCode::PRECONDITION_FAILED));
+        return;
+    }
     // extend the lifetime for PartitionGraph
     auto partitionGraph = TopicHolder->GetPartitionGraph();
     const auto& parents = GetParents(partitionGraph);

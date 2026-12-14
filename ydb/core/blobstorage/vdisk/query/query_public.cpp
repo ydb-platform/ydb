@@ -5,6 +5,7 @@
 #include "query_stattablet.h"
 #include "query_stream.h"
 #include <ydb/core/blobstorage/vdisk/common/vdisk_response.h>
+#include <ydb/core/blobstorage/vdisk/hulldb/hull_ds_all.h>
 
 using namespace NKikimrServices;
 
@@ -14,8 +15,7 @@ namespace NKikimr {
     IActor *CreateLevelIndexExtremeQueryActor(
                 std::shared_ptr<TQueryCtx> &queryCtx,
                 const TActorId &parentId,
-                TLogoBlobsSnapshot &&logoBlobsSnapshot,
-                TBarriersSnapshot &&barrierSnapshot,
+                THullQuerySnap &&querySnap,
                 TEvBlobStorage::TEvVGet::TPtr &ev,
                 std::unique_ptr<TEvBlobStorage::TEvVGetResult> result,
                 TActorId replSchedulerId);
@@ -24,8 +24,7 @@ namespace NKikimr {
     IActor *CreateLevelIndexRangeQueryActor(
                 std::shared_ptr<TQueryCtx> &queryCtx,
                 const TActorId &parentId,
-                TLogoBlobsSnapshot &&logoBlobsSnapshot,
-                TBarriersSnapshot &&barrierSnapshot,
+                THullQuerySnap &&querySnap,
                 TEvBlobStorage::TEvVGet::TPtr &ev,
                 std::unique_ptr<TEvBlobStorage::TEvVGetResult> result,
                 TActorId replSchedulerId);
@@ -78,7 +77,7 @@ namespace NKikimr {
                     std::shared_ptr<TQueryCtx> &queryCtx,
                     TReadQueryKeepChecker &&keepChecker,
                     const TActorContext &ctx,
-                    THullDsSnap &&fullSnap,
+                    THullQuerySnap &&querySnap,
                     const TActorId &parentId,
                     TEvBlobStorage::TEvVGet::TPtr &ev,
                     std::unique_ptr<TEvBlobStorage::TEvVGetResult> result,
@@ -86,18 +85,18 @@ namespace NKikimr {
 
         const auto& record = ev->Get()->Record;
         if (queryCtx->HullCtx->BarrierValidation) {
-            ValidateReadQuery(std::move(keepChecker), fullSnap.HullCtx, ctx, record.GetExtremeQueries(),
-                &fullSnap.LogoBlobsSnap, record.GetSuppressBarrierCheck());
+            ValidateReadQuery(std::move(keepChecker), queryCtx->HullCtx, ctx, record.GetExtremeQueries(),
+                &querySnap.LogoBlobsSnap, record.GetSuppressBarrierCheck());
         }
 
         if (record.HasRangeQuery()) {
             // we pass barriers snap to the query actor when we are doing range read -- we need barriers
             // to ensure that no blobs that are subject to GC are reported to the request origin actor
-            return CreateLevelIndexRangeQueryActor(queryCtx, parentId,
-                    std::move(fullSnap.LogoBlobsSnap), std::move(fullSnap.BarriersSnap), ev, std::move(result), replSchedulerId);
+            return CreateLevelIndexRangeQueryActor(queryCtx, parentId, std::move(querySnap), ev, std::move(result),
+                    replSchedulerId);
         } else if (record.ExtremeQueriesSize() > 0) {
-            return CreateLevelIndexExtremeQueryActor(queryCtx, parentId,
-                    std::move(fullSnap.LogoBlobsSnap), std::move(fullSnap.BarriersSnap), ev, std::move(result), replSchedulerId);
+            return CreateLevelIndexExtremeQueryActor(queryCtx, parentId, std::move(querySnap), ev, std::move(result),
+                    replSchedulerId);
         } else {
             Y_ABORT_S(queryCtx->HullCtx->VCtx->VDiskLogPrefix << "Impossible case");
         }
@@ -168,7 +167,7 @@ namespace NKikimr {
     static inline IActor *RunDbStatAction(
             const TIntrusivePtr<THullCtx> &hullCtx,
             const TActorContext &ctx,
-            TLevelIndexSnapshot<TKey, TMemRec> &&levelSnap,
+            TLevelIndex<TKey, TMemRec> &index,
             const TActorId &parentId,
             TEvBlobStorage::TEvVDbStat::TPtr &ev,
             std::unique_ptr<TEvBlobStorage::TEvVDbStatResult> result)
@@ -177,10 +176,10 @@ namespace NKikimr {
         switch (record.GetAction()) {
             case NKikimrBlobStorage::DumpDb: {
                 using TDumpActor = TLevelIndexDumpActor<TKey, TMemRec>;
-                return new TDumpActor(hullCtx, parentId, std::move(levelSnap), ev, std::move(result));
+                return new TDumpActor(hullCtx, parentId, index.GetIndexSnapshot(), ev, std::move(result));
             }
             case NKikimrBlobStorage::StatDb: {
-                return CreateLevelIndexStatActor(hullCtx, parentId, std::move(levelSnap), ev, std::move(result));
+                return CreateLevelIndexStatActor(hullCtx, parentId, index.GetIndexSnapshot(), ev, std::move(result));
             }
             default: {
                 DbStatError(hullCtx->VCtx, ctx, ev, std::move(result));
@@ -189,63 +188,40 @@ namespace NKikimr {
         }
     }
 
-    template <class TKey, class TMemRec>
-    static inline IActor *RunDbStatAction(
-            const TIntrusivePtr<THullCtx> &hullCtx,
-            const TActorContext &,
-            TLevelIndexSnapshot<TKey, TMemRec> &&levelSnap,
-            const TActorId &parentId,
-            TEvGetLogoBlobIndexStatRequest::TPtr &ev,
-            std::unique_ptr<TEvGetLogoBlobIndexStatResponse> result)
-    {
-        return CreateLevelIndexStatActor(hullCtx, parentId, std::move(levelSnap), ev, std::move(result));
-    }
-
     ////////////////////////////////////////////////////////////////////////////
     // CreateDbStatActor
     // Handle a TEvVDbStat query on Hull database snapshot
     ////////////////////////////////////////////////////////////////////////////
     IActor *CreateDbStatActor(
-            const TIntrusivePtr<THullCtx> &hullCtx,
+            const THullDs &hullDs,
             const std::shared_ptr<THugeBlobCtx> &hugeBlobCtx,
             const TActorContext &ctx,
-            THullDsSnap &&fullSnap,
             const TActorId &parentId,
             TEvBlobStorage::TEvVDbStat::TPtr &ev,
             std::unique_ptr<TEvBlobStorage::TEvVDbStatResult> result) {
+        const auto& hullCtx = hullDs.HullCtx;
         const NKikimrBlobStorage::TEvVDbStat &record = ev->Get()->Record;
         switch (record.GetType()) {
             case NKikimrBlobStorage::StatLogoBlobs:
-                return RunDbStatAction(hullCtx, ctx, std::move(fullSnap.LogoBlobsSnap), parentId, ev, std::move(result));
+                return RunDbStatAction(hullCtx, ctx, *hullDs.LogoBlobs, parentId, ev, std::move(result));
 
             case NKikimrBlobStorage::StatBlocks:
-                return RunDbStatAction(hullCtx, ctx, std::move(fullSnap.BlocksSnap), parentId, ev, std::move(result));
+                return RunDbStatAction(hullCtx, ctx, *hullDs.Blocks, parentId, ev, std::move(result));
 
             case NKikimrBlobStorage::StatBarriers:
-                return RunDbStatAction(hullCtx, ctx, std::move(fullSnap.BarriersSnap), parentId, ev, std::move(result));
+                return RunDbStatAction(hullCtx, ctx, *hullDs.Barriers, parentId, ev, std::move(result));
 
             case NKikimrBlobStorage::StatTabletType:
-                return CreateTabletStatActor(hullCtx, parentId, std::move(fullSnap), ev, std::move(result));
+                return CreateTabletStatActor(hullDs, parentId, ev, std::move(result));
 
             case NKikimrBlobStorage::StatHugeType:
-                return CreateHugeStatActor(hullCtx, hugeBlobCtx, parentId, std::move(fullSnap), ev, std::move(result));
+                return CreateHugeStatActor(hullCtx, hugeBlobCtx, parentId, hullDs.LogoBlobs->GetIndexSnapshot(),
+                    ev, std::move(result));
 
             default:
                 DbStatError(hullCtx->VCtx, ctx, ev, std::move(result));
                 return nullptr;
         }
-    }
-
-    IActor *CreateDbStatActor(
-            const TIntrusivePtr<THullCtx> &hullCtx,
-            const std::shared_ptr<THugeBlobCtx> &,
-            const TActorContext &ctx,
-            THullDsSnap &&fullSnap,
-            const TActorId &parentId,
-            TEvGetLogoBlobIndexStatRequest::TPtr &ev,
-            std::unique_ptr<TEvGetLogoBlobIndexStatResponse> result)
-    {
-        return RunDbStatAction(hullCtx, ctx, std::move(fullSnap.LogoBlobsSnap), parentId, ev, std::move(result));
     }
 
     IActor *CreateMonStreamActor(THullDsSnap&& fullSnap, TEvBlobStorage::TEvMonStreamQuery::TPtr& ev) {

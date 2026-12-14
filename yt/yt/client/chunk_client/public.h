@@ -7,7 +7,10 @@
 #include <library/cpp/yt/containers/non_empty.h>
 
 #include <library/cpp/yt/compact_containers/compact_flat_map.h>
+#include <library/cpp/yt/compact_containers/compact_map.h>
 #include <library/cpp/yt/compact_containers/compact_vector.h>
+
+#include <span>
 
 namespace NYT::NChunkClient {
 
@@ -123,12 +126,33 @@ constexpr int MaxReplicationFactor = 20;
 constexpr int DefaultReplicationFactor = 3;
 constexpr int DefaultIntermediateDataReplicationFactor = 2;
 
-constexpr int MaxMediumCount = 120; // leave some room for sentinels
+//! A typical upper bound for the number of media an individual table (or chunk) might have.
+//! Used for initializing compact containers.
+constexpr int TypicalMediumCount = 4;
+//! Returns the maximum allowed number of real media objects on a cluster.
+constexpr int GetMaxMediumCount();
+
+//! Returns all sentinel medium indexes, including |GenericMediumIndex|, |AllMediaIndex|,
+//! and slots reserved for future sentinels.
+constexpr std::span<const int> GetSentinelMediumIndexes();
+//! Returns true if |mediumIndex| is valid, including sentinels.
+constexpr bool IsValidMediumIndex(int mediumIndex);
+
+//! Returns true if |mediumIndex| is valid for a master medium object, excluding sentinels.
+bool IsValidRealMediumIndex(int mediumIndex);
+
+//! Returns true if T can represent the upper bound on real medium indexes.
+template <class T>
+constexpr bool MediumIndexFitsInto();
+
+//! Returns true if every valid medium index, including sentinels, fits into |bitCount| bits.
+constexpr bool MediumIndexFitsIntoBits(int bitCount);
 
 template <typename T>
 using TMediumMap = THashMap<int, T>;
+
 template <typename T>
-using TCompactMediumMap = TCompactFlatMap<int, T, 4>;
+using TCompactMediumMap = TCompactMap<int, T, TypicalMediumCount>;
 
 //! Used as an expected upper bound in TCompactVector.
 /*
@@ -146,9 +170,6 @@ constexpr int GenericMediumIndex      = 126; // internal sentinel meaning "no sp
 constexpr int AllMediaIndex           = 127; // passed to various APIs to indicate that any medium is OK
 constexpr int DefaultStoreMediumIndex =   0;
 constexpr int DefaultSlotsMediumIndex =   0;
-
-//! Valid indexes (including sentinels) are in range |[0, MediumIndexBound)|.
-constexpr int MediumIndexBound = AllMediaIndex + 1;
 
 class TChunkReplicaWithMedium;
 using TChunkReplicaWithMediumList = TCompactVector<TChunkReplicaWithMedium, TypicalReplicaCount>;
@@ -240,3 +261,7 @@ DEFINE_ENUM_WITH_UNDERLYING_TYPE(EChunkReplicaState, i8,
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NChunkClient
+
+#define PUBLIC_INL_H_
+#include "public-inl.h"
+#undef PUBLIC_INL_H_

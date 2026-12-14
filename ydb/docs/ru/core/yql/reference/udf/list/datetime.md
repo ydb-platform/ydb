@@ -1,6 +1,6 @@
 # DateTime
 
-Модуль DateTime предоставляет набор функций для работы с датами и временем в {{ ydb-short-name }}. Они поддерживают все доступные типы данных временных меток и интервалов как с [базовым диапазоном допустимых значений](../../types/primitive.md#datetime-basic), так и с [расширенным](../../types/primitive.md#datetime-extended). Кроме того, эти функции используют собственное внутреннее представление значений, в котором каждое значение разбивается на отдельные компоненты. Это представление описано [ниже](#resource).
+Модуль DateTime предоставляет набор функций для работы с датами и временем в {{ ydb-short-name }}. Они поддерживают все доступные типы данных временных меток и интервалов как с [базовым диапазоном допустимых значений](../../types/primitive.md#datetime), так и с [расширенным](../../types/primitive.md#datetime). Кроме того, эти функции используют собственное внутреннее представление значений, в котором каждое значение разбивается на отдельные компоненты. Это представление описано [ниже](#resource).
 
 Самые простые операции с временными метками и интервалами можно выполнять и без использования модуля DateTime. Например, преобразование между строками и временными метками по [ISO 8601](https://ru.wikipedia.org/wiki/ISO_8601) доступно через [`CAST`](../../syntax/expressions.md#cast), изменить точность временной метки также можно с помощью `CAST`, а между временными метками и интервалами работают [арифметические операторы](../../syntax/expressions.md#math-operators). Модуль DateTime предназначен для задач, где этих базовых операций недостаточно и требуются более сложные преобразования.
 
@@ -16,7 +16,7 @@
     - [`Format`](#format), чтобы получить строковое представление;
     - [`Get...`](#get), чтобы получить отдельные компоненты.
 
-В {{ ydb-short-name }} поддерживается два диапазона допустимых значений временных меток: [базовый](../../types/primitive.md#datetime-basic) и [расширенный](../../types/primitive.md#datetime-extended). В модуле DateTime им соответствуют два отдельных внутренних представления: `Resource<TM>` для базовых типов данных и `Resource<TM64>` для типов данных с расширенным диапазоном допустимых значений.
+В {{ ydb-short-name }} поддерживается два диапазона допустимых значений временных меток: [базовый](../../types/primitive.md#datetime) и [расширенный](../../types/primitive.md#datetime). В модуле DateTime им соответствуют два отдельных внутренних представления: `Resource<TM>` для базовых типов данных и `Resource<TM64>` для типов данных с расширенным диапазоном допустимых значений.
 
 `Resource<TM>` и `Resource<TM64>` содержат следующие компоненты дат:
 
@@ -126,9 +126,28 @@ SELECT
     DateTime::GetDayOfWeekName($tm) as WeekDay; -- "Wednesday"
 ```
 
+## Init/Init64 {#init}
+
+Доступна начиная с версии [YQL 2026.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2026.03.md#datetime-module).
+
+Создаёт внутреннее представление даты и времени. Неуказанные или NULL-компоненты получают значения по умолчанию: год 1970, месяц 1, день 1, а для остальных компонентов — 0. Для незаданного или неизвестного часового пояса используется GMT. `Timezone` допустим только как именованный аргумент. Возвращает NULL для некорректных числовых компонентов или даты.
+
+### Список функций
+
+```yql
+DateTime::Init([ Year:Uint16?, Month:Uint8?, Day:Uint8?, Hour:Uint8?, Minute:Uint8?, Second:Uint8?, Microsecond:Uint32?, Timezone:String? ]) -> Resource<TM>?
+DateTime::Init64([ Year:Int32?, Month:Uint8?, Day:Uint8?, Hour:Uint8?, Minute:Uint8?, Second:Uint8?, Microsecond:Uint32?, Timezone:String? ]) -> Resource<TM64>?
+```
+
+```yql
+SELECT DateTime::MakeTimestamp(DateTime::Init(2024 as Year, 2 as Month, 29 as Day)); -- 2024-02-29T00:00:00Z
+```
+
 ## Update {#update}
 
 Обновление одной или нескольких компонент во [внутреннем представлении](#resource). Возвращает либо обновлённую копию, либо `NULL`, если после обновления получается некорректная дата или возникают другие противоречия.
+
+`Timezone` можно передать только как именованный аргумент.
 
 ### Список функций
 
@@ -173,6 +192,7 @@ SELECT
 ### Список функций
 
 * `DateTime::ToSeconds(Date/Datetime/Timestamp/TzDate/TzDatetime/TzTimestamp{Flags:AutoMap}) -> Uint32`;
+
 *
 
   ```text
@@ -378,9 +398,11 @@ SELECT
 *
 
   ```text
-  DateTime::Format(String, alwaysWriteFractionalSeconds:Bool?)
+  DateTime::Format(String, [AlwaysWriteFractionalSeconds:Bool?, WriteOffsetWithColon:Bool?])
   -> (Resource<TM64>{Flags:AutoMap}) -> String
   ```
+
+Параметр `WriteOffsetWithColon` доступен начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#datetime-module).
 
 Поддерживается множество спецификаторов для строки форматирования:
 
@@ -390,8 +412,8 @@ SELECT
 * `%d` — день, 2 цифры;
 * `%H` - час 2 цифры;
 * `%M` - минуты 2 цифры;
-* `%S` — секунды, 2 цифры или `XX.XXXXXX`, если есть микросекунды (и только если флаг `alwaysWriteFractionalSeconds` не установлен в `True`);
-* `%z` — `+hhmm` или `-hhmm`;
+* `%S`: секунды, 2 цифры. При ненулевых микросекундах добавляется дробная часть до 6 цифр. Если `AlwaysWriteFractionalSeconds` равен `True`, дробная часть всегда содержит ровно 6 цифр, включая `.000000` для целых секунд;
+* `%z`: `+hhmm` или `-hhmm` по умолчанию; `+hh:mm` или `-hh:mm`, если `WriteOffsetWithColon` равен `True`.
 * `%Z` - IANA имя таймзоны;
 * `%b` - короткое трехбуквенное английское название месяца (Jan);
 * `%B` - полное английское название месяца (January).
@@ -417,6 +439,8 @@ SELECT
 * `DateTime::Parse(String) -> (String{Flags:AutoMap}) -> Resource<TM>?`;
 * `DateTime::Parse64(String) -> (String{Flags:AutoMap}) -> Resource<TM64>?`.
 
+Спецификатор `%z` в `DateTime::Parse` и `DateTime::Parse64` доступен начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#datetime-module).
+
 Реализованные спецификаторы:
 
 * `%%` - символ %;
@@ -426,6 +450,7 @@ SELECT
 * `%H` — час, 2 цифры;
 * `%M` — минуты, 2 цифры;
 * `%S` — секунды, могут включать микросекунды в форматах от `XX` до `XX.XXXXXX`;
+* `%z`: смещение часового пояса в формате `±hh:mm`, `±hhmm` или `±hh`.
 * `%Z` — имя таймзоны в формате IANA (например, GMT);
 * `%b` — короткое трёхбуквенное регистронезависимое английское название месяца (например, Jan).
 * `%B` - полное регистронезависимое английское название месяца (January).

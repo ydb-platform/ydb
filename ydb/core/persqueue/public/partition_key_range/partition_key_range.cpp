@@ -1,6 +1,8 @@
 #include "partition_key_range.h"
 
 #include <ydb/core/protos/pqconfig.pb.h>
+#include <ydb/core/scheme/scheme_borders.h>
+#include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/services/lib/sharding/sharding.h>
 
@@ -10,7 +12,7 @@ namespace NKikimr {
 namespace NPQ {
 
 TString MiddleOf(const TString& from, const TString& to) {
-    AFL_ENSURE(to.empty() || from < to);
+    YDB_LOG_ENSURE(to.empty() || from < to);
 
     auto GetChar = [](const TString& str, size_t i, unsigned char defaultValue) {
         if (i >= str.size()) {
@@ -145,8 +147,40 @@ void TPartitionKeyRange::Serialize(NKikimrPQ::TPartitionKeyRange& proto) const {
 
 void TPartitionKeyRange::ParseBound(const TString& data, TMaybe<TSerializedCellVec>& bound) {
     TSerializedCellVec cells;
-    AFL_ENSURE(TSerializedCellVec::TryParse(data, cells));
+    YDB_LOG_ENSURE(TSerializedCellVec::TryParse(data, cells));
     bound.ConstructInPlace(std::move(cells));
+}
+
+namespace {
+
+bool IsUnbounded(const TMaybe<TSerializedCellVec>& bound) {
+    return !bound || bound->GetCells().empty();
+}
+
+bool IsEntirelyBefore(const TPartitionKeyRange& range, const TPartitionKeyRange& other, TConstArrayRef<NScheme::TTypeInfo> keyTypes) {
+    if (IsUnbounded(range.ToBound) || IsUnbounded(other.FromBound)) {
+        return false;
+    }
+    return ComparePrefixBorders(keyTypes,
+        other.FromBound->GetCells(), PrefixModeLeftBorderInclusive,
+        range.ToBound->GetCells(), PrefixModeRightBorderNonInclusive) >= 0;
+}
+
+} // anonymous
+
+bool Intersects(const TPartitionKeyRange& lhs, const TPartitionKeyRange& rhs, TConstArrayRef<NScheme::TTypeInfo> keyTypes) {
+    return !IsEntirelyBefore(lhs, rhs, keyTypes) && !IsEntirelyBefore(rhs, lhs, keyTypes);
+}
+
+TVector<NScheme::TTypeInfo> MakePartitionKeyTypes(const NKikimrPQ::TPQTabletConfig& tabletConfig) {
+    TVector<NScheme::TTypeInfo> keyTypes;
+    keyTypes.reserve(tabletConfig.PartitionKeySchemaSize());
+    for (const auto& component : tabletConfig.GetPartitionKeySchema()) {
+        const auto typeInfoMod = NScheme::TypeInfoModFromProtoColumnType(component.GetTypeId(),
+            component.HasTypeInfo() ? &component.GetTypeInfo() : nullptr);
+        keyTypes.push_back(typeInfoMod.TypeInfo);
+    }
+    return keyTypes;
 }
 
 } // namespace NKikimr::NPQ

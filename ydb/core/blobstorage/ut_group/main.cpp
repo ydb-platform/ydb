@@ -216,12 +216,11 @@ public:
                 failedDisks |= {top, disk.VDiskId};
             }
         }
-        auto& checker = Info->GetQuorumChecker();
         std::vector<ui32> options;
         const bool reformat = *allowReformatCounter < 3;
         for (ui32 index = 0; index < Disks.size(); ++index) {
             auto item = TBlobStorageGroupInfo::TGroupVDisks(top, Disks[index].VDiskId);
-            if ((reformat || !(failedDisks & item)) && checker.CheckFailModelForGroup(failedDisks | item)) {
+            if ((reformat || !(failedDisks & item)) && TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failedDisks | item)) {
                 options.push_back(index);
             }
         }

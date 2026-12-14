@@ -6,6 +6,8 @@
 
 #include <ydb/core/tx/tx_processing.h>
 
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr {
@@ -39,6 +41,15 @@ void TSideEffects::UpdateTenants(THashSet<TPathId>&& pathIds) {
 
 void TSideEffects::Send(TActorId dst, IEventBase* message, ui64 cookie, ui32 flags) {
     Messages.push_back(TSendRec(dst, message, cookie, flags));
+}
+
+void TSideEffects::BindMsgToPipe(TOperationId opId, TTabletId dst, TPipeMessageId cookie, ui32 msgType, TPipeMessageFragments&& fragments) {
+    BindedDeferredMessages.push_back(TBindDeferredMsgRec(opId, dst, cookie, msgType, std::move(fragments)));
+    AttachOperationToPipe(opId, dst);
+}
+
+void TSideEffects::BindMsgToPipe(TOperationId opId, TTabletId dst, TShardIdx shardIdx, ui32 msgType, TPipeMessageFragments&& fragments) {
+    BindMsgToPipe(opId, dst, TPipeMessageId(shardIdx.GetOwnerId(), shardIdx.GetLocalId()), msgType, std::move(fragments));
 }
 
 void TSideEffects::BindMsgToPipe(TOperationId opId, TTabletId dst, TPipeMessageId cookie, TAutoPtr<IEventBase> message) {
@@ -182,6 +193,7 @@ void TSideEffects::ApplyOnExecute(TSchemeShard* ss, NTabletFlatExecutor::TTransa
     DoWaitShardCreated(ss, ctx);
     DoActivateShardCreated(ss, ctx);
 
+    DoBumpDatabaseSchemaVersion(ss, txc);
     DoPersistPublishPaths(ss, txc, ctx); // before DoReadyToNotify
 
     DoReadyToNotify(ss, ctx);
@@ -617,6 +629,51 @@ void TSideEffects::DoUpdateTenant(TSchemeShard* ss, NTabletFlatExecutor::TTransa
     }
 }
 
+// Split, merge and changes of access rights, owner, logins or user attributes do not move the database schema version.
+static bool ChangesDatabaseSchema(TSchemeShard* ss, TTxId txId, const TOperation& operation) {
+    for (ui32 partId = 0; partId < operation.Parts.size(); ++partId) {
+        if (const auto* txState = ss->FindTx(TOperationId(txId, partId))) {
+            switch (txState->TxType) {
+            case TTxState::TxSplitTablePartition:
+            case TTxState::TxMergeTablePartition:
+            case TTxState::TxAlterUserAttributes:
+                continue;
+            default:
+                return true;
+            }
+        }
+        // done at propose, has no tx state
+        switch (operation.Parts[partId]->GetModifyScheme().GetOperationType()) {
+        case NKikimrSchemeOp::ESchemeOpModifyACL:
+        case NKikimrSchemeOp::ESchemeOpAlterLogin:
+            continue;
+        default:
+            return true;
+        }
+    }
+    return operation.Parts.empty();
+}
+
+// The version moves in every local transaction in which such an operation is accepted, finishes a state or a part, or publishes a path.
+void TSideEffects::DoBumpDatabaseSchemaVersion(TSchemeShard* ss, NTabletFlatExecutor::TTransactionContext& txc) {
+    const auto changesSchema = [&](TTxId txId) {
+        const auto* operation = ss->Operations.FindPtr(txId);
+        return operation && ChangesDatabaseSchema(ss, txId, **operation);
+    };
+    const auto partChangesSchema = [&](const TOperationId& opId) {
+        return changesSchema(opId.GetTxId());
+    };
+
+    const bool changed = AnyOf(ActivationParts, partChangesSchema)
+        || AnyOf(DoneOperations, partChangesSchema)
+        || AnyOf(PublishPaths, [&](const auto& kv) { return !kv.second.empty() && changesSchema(kv.first); });
+
+    if (changed) {
+        NIceDb::TNiceDb db(txc.DB);
+        ss->BumpDatabaseSchemaVersion(db);
+    }
+}
+
 void TSideEffects::DoPersistPublishPaths(TSchemeShard* ss, NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) {
     NIceDb::TNiceDb db(txc.DB);
 
@@ -674,24 +731,20 @@ void TSideEffects::DoSend(TSchemeShard* ss, const TActorContext& ctx) {
 }
 
 void TSideEffects::DoBindMsg(TSchemeShard *ss, const TActorContext &ctx) {
-    for (auto& rec: BindedMessages) {
-        TOperationId opId;
-        TTabletId tablet;
-        TPipeMessageId cookie;
-        THolder<::NActors::IEventBase> message;
-        std::tie(opId, tablet, cookie, message) = rec;
-
-        const ui32 msgType = message->Type();
-
+    auto bindOne = [ss, &ctx](
+            TOperationId opId,
+            TTabletId tablet,
+            TPipeMessageId cookie,
+            ui32 msgType,
+            TOperation::TPreSerializedMessage&& msg) {
         YDB_LOG_DEBUG_CTX(ctx, "Send tablet strongly msg",
             {"operationId", opId},
             {"fromTablet", ss->TabletID()},
             {"toTablet", tablet},
             {"cookie", cookie},
             {"msgType", msgType},
+            {"deferred", !msg.IsMaterialized()},
         );
-
-        Y_ABORT_UNLESS(message->IsSerializable());
 
         if (!ss->Operations.contains(opId.GetTxId())) {
             YDB_LOG_DEBUG_CTX(ctx, "Send tablet strongly msg: operation already done",
@@ -704,16 +757,46 @@ void TSideEffects::DoBindMsg(TSchemeShard *ss, const TActorContext &ctx) {
             return;
         }
 
-        Y_ABORT_UNLESS(ss->Operations.contains(opId.GetTxId()));
         TOperation::TPtr operation = ss->Operations.at(opId.GetTxId());
+
+        // Materialize at the send — the first moment the wire bytes are needed.
+        // Each fragment becomes a rope chunk referencing the same payload
+        // holder, so the entry parked below costs only its own bytes plus
+        // those chunk headers. Storing it already materialized: pipe resends
+        // need no re-composition. See the lifecycle comment in
+        // schemeshard__pipe_messages.h.
+        const TIntrusivePtr<TEventSerializedData> data = msg.Materialize();
+        operation->PipeBindedMessages[tablet][cookie] = std::move(msg);
+
+        ss->PipeClientCache->Send(ctx, ui64(tablet), msgType, data, cookie.second);
+    };
+
+    for (auto& rec: BindedMessages) {
+        TOperationId opId;
+        TTabletId tablet;
+        TPipeMessageId cookie;
+        THolder<::NActors::IEventBase> message;
+        std::tie(opId, tablet, cookie, message) = rec;
+
+        Y_ABORT_UNLESS(message->IsSerializable());
 
         TAllocChunkSerializer serializer;
         const bool success = message->SerializeToArcadiaStream(&serializer);
         Y_ABORT_UNLESS(success);
         TIntrusivePtr<TEventSerializedData> data = serializer.Release(message->CreateSerializationInfo(false));
-        operation->PipeBindedMessages[tablet][cookie] = TOperation::TPreSerializedMessage(msgType, data, opId);
 
-        ss->PipeClientCache->Send(ctx, ui64(tablet), msgType,  data, cookie.second);
+        bindOne(opId, tablet, cookie, message->Type(), TOperation::TPreSerializedMessage(message->Type(), std::move(data), opId));
+    }
+
+    for (auto& rec: BindedDeferredMessages) {
+        TOperationId opId;
+        TTabletId tablet;
+        TPipeMessageId cookie;
+        ui32 msgType = 0;
+        TPipeMessageFragments fragments;
+        std::tie(opId, tablet, cookie, msgType, fragments) = rec;
+
+        bindOne(opId, tablet, cookie, msgType, TOperation::TPreSerializedMessage(msgType, std::move(fragments), opId));
     }
 }
 

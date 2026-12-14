@@ -269,6 +269,9 @@ public:
     size_t GetLockedMessageGroupsIdSize() const; // from current partition only
     size_t GetEstimatedLockedMessageGroupsIdSizeFromSelfAndParents() const;
     void InitMetrics();
+    // Cursors and inflight metrics are not maintained while a snapshot and its WAL are applied.
+    // Call once after that load, before the consumer starts working.
+    void FinishInitialization();
     bool HasRetentionExpiredMessages() const;
     bool GetKeepMessageOrder() const;
     bool HasUnlockedMessageGroupsId() const;
@@ -369,6 +372,11 @@ private:
     void UpdateMessageGroupForRemovedMessage(ui64 offset, const TMessage& message);
     void UpdateMessageGroupOnMessageStatusChange(ui64 offset, const TMessage& message, EMessageStatus newStatus);
     void UpdateMessageGroupToNextMessage(ui64 offset, const TMessage& message);
+    void RetireExpiredOrderedGroupHeads();
+    bool IsBehindHeadOfOrderedGroup(ui64 offset, const TMessage& message) const;
+    bool IsNeverDelivered(ui64 offset, const TMessage& message) const;
+    void UnlinkFromOrderedMessageGroup(ui64 offset, const TMessage& message);
+    void DropLegacyLockBehindHead(ui64 offset, TMessage& message);
     void UpdateMessageGroupsParentLocks(const absl::flat_hash_set<ui32>& currLocked, const absl::flat_hash_set<ui32>& prevLocked, bool modeChanged);
     void BuildAndLinkMessageGroups();
 

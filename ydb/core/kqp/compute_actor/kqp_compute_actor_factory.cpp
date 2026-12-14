@@ -66,6 +66,8 @@ public:
 
         MkqlLightProgramMemoryLimit.store(config.GetMkqlLightProgramMemoryLimit());
         MkqlHeavyProgramMemoryLimit.store(config.GetMkqlHeavyProgramMemoryLimit());
+        TaskMemory.store(config.GetExecutionUnitMemory());
+        ElasticMemoryPercent.store(config.GetSpillingPercent());
         MinChannelBufferSize.store(config.GetMinChannelBufferSize());
         ChannelChunkSizeLimit.store(config.GetChannelChunkSizeLimit());
         MinMemAllocSize.store(config.GetMinMemAllocSize());
@@ -144,6 +146,7 @@ public:
         }
 
         runtimeSettings.TerminateHandler = [state=args.State, query=args.QueryQuotaManager, initialMemoryLimit=args.InitialMemoryLimit,
+                elasticMemory=args.ElasticMemory,
                 txId=args.TxId, executerId=args.ExecuterId, taskId=args.Task->GetId()]
             (bool success, const NYql::TIssues& issues) {
                 YDB_LOG_DEBUG("Compute actor terminated",
@@ -154,7 +157,7 @@ public:
                     {"message", issues.ToOneLineString()});
                 if (query) {
                     // the task memory is freed by now, the task quota manager returns what it grew by when it dies
-                    query->FreeTasks(1, initialMemoryLimit);
+                    query->FreeTasks(1, initialMemoryLimit, elasticMemory);
                 }
                 if (state) {
                     state->OnTaskFinished(txId, executerId, taskId, success);
@@ -186,15 +189,16 @@ public:
             YQL_ENSURE(args.ComputesByStages);
             auto& info = args.ComputesByStages->UpsertTaskWithScan(*args.Task, meta);
             info.TraceId = NWilson::TTraceId(args.TraceId);
+            // Allocate bookkeeping before registering the actor.
+            auto& actorId = info.MutableActorIds().emplace_back();
             IActor* computeActor = CreateKqpScanComputeActor(
                 args.ExecuterId, args.TxId, args.Task, AsyncIoFactory, runtimeSettings, memoryLimits,
                 std::move(args.TraceId), std::move(args.Arena),
                 std::move(schedulableOptions), args.BlockTrackingMode, std::move(args.UserToken), args.Database);
-            TActorId result = args.UseBatchPool
+            actorId = args.UseBatchPool
                 ? TlsActivationContext->Register(computeActor, TActorId(), TMailboxType::HTSwap, AppData()->BatchPoolId)
                 : TlsActivationContext->Register(computeActor);
-            info.MutableActorIds().emplace_back(result);
-            return result;
+            return actorId;
         } else {
             std::shared_ptr<TGUCSettings> GUCSettings;
             if (!args.SerializedGUCSettings.empty()) {
@@ -205,6 +209,9 @@ public:
                 std::move(args.TraceId), std::move(args.Arena),
                 FederatedQuerySetup, GUCSettings,
                 std::move(schedulableOptions), args.BlockTrackingMode, std::move(args.UserToken), args.Database);
+            if (args.UseBatchPool) {
+                return TlsActivationContext->Register(computeActor, TActorId(), TMailboxType::HTSwap, AppData()->BatchPoolId);
+            }
             return args.ShareMailbox ? TlsActivationContext->AsActorContext().RegisterWithSameMailbox(computeActor) :
                 TlsActivationContext->AsActorContext().Register(computeActor);
         }

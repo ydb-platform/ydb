@@ -18,8 +18,11 @@ SRCS(
     board_replica.cpp
     boot_type.cpp
     boot_type.h
+    bootstrapper_tablet_type.cpp
+    bootstrapper_tablet_type.h
     bridge.cpp
     bridge.h
+    bridge_failover_on_startup.h
     channel_profiles.h
     counters.cpp
     counters.h
@@ -36,6 +39,8 @@ SRCS(
     feature_flags_service.h
     fulltext.cpp
     fulltext.h
+    fulltext_regex.cpp
+    fulltext_regex.h
     group_stat.cpp
     group_stat.h
     hive.h
@@ -57,12 +62,15 @@ SRCS(
     path.cpp
     pool_stats_collector.cpp
     pool_stats_collector.h
+    reassign_tablets.h
     request_types.h
+    resource_profile.cpp
     resource_profile.h
     row_version.cpp
     row_version.h
     runtime_feature_flags.h
     services_assert.cpp
+    scan_admission.h
     shared_quota.h
     statestorage.cpp
     statestorage.h
@@ -101,6 +109,7 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/libs/re2
     contrib/libs/snowball
     library/cpp/deprecated/atomic
     library/cpp/deprecated/enum_codegen
@@ -113,6 +122,8 @@ PEERDIR(
     library/cpp/lwtrace/mon
     library/cpp/random_provider
     library/cpp/svnversion
+    library/cpp/threading/atomic_shared_ptr
+    library/cpp/threading/light_rw_lock
     library/cpp/time_provider
     ydb/core/audit/audit_config
     ydb/core/base/generated
@@ -163,13 +174,12 @@ RECURSE(
     generated
 )
 
-IF (NOT OPENSOURCE OR OPENSOURCE_PROJECT == "ydb")
 RECURSE_FOR_TESTS(
     ut
+    ut_hnsw_settings
     ut_auth
     ut_backtrace
     ut_board_subscriber
     ut_http_database_param
     ut_statestorage_proxy
 )
-ENDIF()

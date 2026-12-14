@@ -1,3 +1,4 @@
+import asyncio
 from typing import Any, Optional, TYPE_CHECKING
 
 from . import pool, scheme, table
@@ -74,6 +75,7 @@ class Driver(pool.ConnectionPool):
 
         super(Driver, self).__init__(config)
 
+        self._stop_lock = asyncio.Lock()
         self._credentials = config.credentials
 
         self.scheme_client = scheme.SchemeClient(self)
@@ -82,6 +84,9 @@ class Driver(pool.ConnectionPool):
         self.coordination_client = coordination.CoordinationClient(self)
 
     async def stop(self, timeout: int = 10) -> None:  # type: ignore[override]  # async override of sync method
-        await self.table_client._stop_pool_if_needed(timeout=timeout)
-        self.topic_client.close()
-        await super().stop(timeout=timeout)
+        async with self._stop_lock:
+            if self._stopped:
+                return
+            await self.table_client._stop_pool_if_needed(timeout=timeout)
+            self.topic_client.close()
+            await super().stop(timeout=timeout)

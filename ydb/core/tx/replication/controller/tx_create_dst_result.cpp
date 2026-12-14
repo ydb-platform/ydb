@@ -4,91 +4,6 @@
 
 namespace NKikimr::NReplication::NController {
 
-class TController::TTxPrepareAttachDst: public TTxBase {
-    TEvPrivate::TEvPrepareAttachDst::TPtr Ev;
-    bool Saved = false;
-
-public:
-    TTxPrepareAttachDst(TController* self, TEvPrivate::TEvPrepareAttachDst::TPtr& ev)
-        : TTxBase("TxPrepareAttachDst", self)
-        , Ev(ev)
-    {}
-
-    TTxType GetTxType() const override {
-        return TXTYPE_PREPARE_ATTACH_DST;
-    }
-
-    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
-        YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
-        YDB_LOG_DEBUG_CTX(ctx, "Execute",
-            {"ev", Ev->Get()->ToString()});
-
-        const auto* event = Ev->Get();
-        const auto rid = event->ReplicationId;
-        const auto tid = event->TargetId;
-        auto replication = Self->Find(rid);
-        if (!replication) {
-            YDB_LOG_WARN_CTX(ctx, "Unknown replication",
-                {"rid", rid});
-            return true;
-        }
-
-        auto* target = replication->FindTarget(tid);
-        if (!target) {
-            YDB_LOG_WARN_CTX(ctx, "Unknown target",
-                {"rid", rid},
-                {"tid", tid});
-            return true;
-        }
-
-        const bool attachmentNotStarted = target->GetDstState() != TReplication::EDstState::Attaching;
-        const bool replicationDone = replication->GetDesiredState() == TReplication::EState::Done;
-        if (replicationDone && attachmentNotStarted) {
-            YDB_LOG_DEBUG_CTX(ctx, "Attachment skipped after DONE",
-                {"rid", rid},
-                {"tid", tid});
-            return true;
-        }
-
-        switch (target->GetDstState()) {
-        case TReplication::EDstState::Creating:
-        case TReplication::EDstState::Alter:
-        case TReplication::EDstState::Attaching:
-            break;
-        default:
-            YDB_LOG_WARN_CTX(ctx, "Dst state mismatch",
-                {"rid", rid},
-                {"tid", tid},
-                {"state", target->GetDstState()});
-            return true;
-        }
-
-        YDB_LOG_NOTICE_CTX(ctx, "Prepare dst attachment",
-            {"rid", rid},
-            {"tid", tid},
-            {"pathId", event->DstPathId});
-        target->SetPendingDstPathId(event->DstPathId);
-        target->SetDstState(TReplication::EDstState::Attaching);
-        NIceDb::TNiceDb db(txc.DB);
-        db.Table<Schema::Targets>().Key(rid, tid).Update(
-            NIceDb::TUpdate<Schema::Targets::PendingDstPathOwnerId>(event->DstPathId.OwnerId),
-            NIceDb::TUpdate<Schema::Targets::PendingDstPathLocalId>(event->DstPathId.LocalPathId),
-            NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState())
-        );
-        Saved = true;
-        return true;
-    }
-
-    void Complete(const TActorContext& ctx) override {
-        YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
-        YDB_LOG_DEBUG_CTX(ctx, "Complete");
-
-        if (Saved) {
-            ctx.Send(Ev->Sender, new TEvPrivate::TEvPrepareAttachDstResult());
-        }
-    }
-};
-
 class TController::TTxCreateDstResult: public TTxBase {
     TEvPrivate::TEvCreateDstResult::TPtr Ev;
     TReplication::TPtr Replication;
@@ -127,10 +42,19 @@ public:
             return true;
         }
 
+        // Ignore results from a creator replaced by ALTER/DONE/DROP.
+        if (!target->IsExpectedDstCreator(Ev->Sender)) {
+            YDB_LOG_DEBUG_CTX(ctx, "Ignore obsolete destination creator",
+                {"rid", rid},
+                {"tid", tid},
+                {"sender", Ev->Sender});
+            Replication.Reset();
+            return true;
+        }
+
         const auto dstState = target->GetDstState();
         const bool expectsResult = dstState == TReplication::EDstState::Creating
-            || dstState == TReplication::EDstState::Alter
-            || dstState == TReplication::EDstState::Attaching;
+            || dstState == TReplication::EDstState::Alter;
         if (!expectsResult) {
             YDB_LOG_WARN_CTX(ctx, "Dst state mismatch",
                 {"rid", rid},
@@ -139,27 +63,44 @@ public:
             return true;
         }
 
-        const bool droppingAttachment = Replication->GetState() == TReplication::EState::Removing
-            && dstState == TReplication::EDstState::Attaching;
-        if (droppingAttachment) {
-            target->SetDstState(TReplication::EDstState::Removing);
-            NIceDb::TNiceDb db(txc.DB);
-            db.Table<Schema::Targets>().Key(rid, tid).Update<Schema::Targets::DstState>(target->GetDstState());
-            return true;
-        }
-
         if (Ev->Get()->IsSuccess()) {
-            const bool wasAltering = dstState == TReplication::EDstState::Alter
-                || dstState == TReplication::EDstState::Attaching;
+            const bool wasAltering = dstState == TReplication::EDstState::Alter;
             target->SetDstPathId(Ev->Get()->DstPathId);
-            target->SetPendingDstPathId({});
-            if (Replication->GetDesiredState() == TReplication::EState::Done) {
+            if (auto* object = target->GetKind() == TReplication::ETargetKind::Table ? Self->FindSchemaObject(*Replication, *target) : nullptr;
+                object && SetNotReplicatedIndexes(*object, Ev->Get()->NotReplicatedIndexes))
+            {
+                NIceDb::TNiceDb db(txc.DB);
+                PersistSchemaObject(db, rid, *object);
+            }
+            if (target->GetKind() == TReplication::ETargetKind::Topic) {
+                // Topics always go through ALTER after creation.
                 target->SetDstState(TReplication::EDstState::Alter);
+            } else if (Replication->GetDesiredState() == TReplication::EState::Done) {
+                target->SetDstState(TReplication::EDstState::Alter);
+            } else if (Ev->Get()->WaitingImport) {
+                if (Replication->GetDesiredState() == TReplication::EState::Paused) {
+                    target->SetDstState(TReplication::EDstState::WaitingImport);
+                } else {
+                    // STANDBY may arrive before placeholder creation completes.
+                    target->SetDstPathId({});
+                    target->SetDstState(TReplication::EDstState::Alter);
+                }
             } else {
-                target->SetDstState(TReplication::EDstState::Ready);
-                if (wasAltering && Replication->CheckAlterDone()) {
+                // Other attachments can keep the replication Ready while PAUSE
+                // is pending. Do not let this newly attached target start workers.
+                target->SetDstState(Replication->GetDesiredState() == TReplication::EState::Paused
+                    ? TReplication::EDstState::Paused
+                    : TReplication::EDstState::Ready);
+                const bool deferred = IsSchemaSync(Replication->GetConfig()) && Self->DeferredAlters.contains(rid);
+                if (wasAltering && !deferred && Replication->CheckAlterDone()) {
                     Replication->SetState(Replication->GetDesiredState());
                 }
+            }
+
+            // A destination success says nothing about the source: while the stream is failed,
+            // its issue is still the live one and PAUSE never resets it.
+            if (target->GetStreamState() != TReplication::EStreamState::Error) {
+                target->SetIssue({});
             }
 
             YDB_LOG_NOTICE_CTX(ctx, "Target dst created",
@@ -172,8 +113,36 @@ public:
                 << ": " << NKikimrScheme::EStatus_Name(Ev->Get()->Status)
                 << ", " << Ev->Get()->Error);
 
-            Replication->SetState(TReplication::EState::Error, TStringBuilder() << "Error in target #" << target->GetId()
-                << ": " << target->GetIssue());
+            if (auto* object = Self->FindSchemaObject(*Replication, *target)) {
+                // A failed join stays with its row; the next round tries again.
+                NIceDb::TNiceDb db(txc.DB);
+                if (const auto& own = Ev->Get()->DstPathId; own && !target->GetDstPathId()) {
+                    // Ours by its mark (a create committed before a restart): dropped with the target, never left behind.
+                    target->SetDstPathId(own);
+                    db.Table<Schema::Targets>().Key(rid, tid).Update(
+                        NIceDb::TUpdate<Schema::Targets::DstPathOwnerId>(own.OwnerId),
+                        NIceDb::TUpdate<Schema::Targets::DstPathLocalId>(own.LocalPathId));
+                }
+                db.Table<Schema::Targets>().Key(rid, tid).Update(
+                    NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+                    NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
+                Self->BlockSchemaObject(db, *Replication, object->Id, target->GetIssue(), ctx.Now());
+                YDB_LOG_ERROR_CTX(ctx, "Create dst error, schema object blocked",
+                    {"rid", rid}, {"tid", tid}, {"srcPath", object->SrcPath}, {"error", Ev->Get()->Error});
+                // This target may have been the last one a PAUSE or resume waited for.
+                const auto desired = Replication->GetDesiredState();
+                if (dstState == TReplication::EDstState::Alter && Replication->GetState() != desired
+                    && (desired == TReplication::EState::Ready || desired == TReplication::EState::Paused)
+                    && !Self->DeferredAlters.contains(rid) && Replication->CheckAlterDone())
+                {
+                    Replication->SetState(desired);
+                    db.Table<Schema::Replications>().Key(rid).Update(
+                        NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()));
+                }
+                return true;
+            }
+
+            Self->SetReplicationError(*Replication, *target);
 
             YDB_LOG_ERROR_CTX(ctx, "Create dst error",
                 {"rid", rid},
@@ -190,11 +159,10 @@ public:
         db.Table<Schema::Targets>().Key(rid, tid).Update(
             NIceDb::TUpdate<Schema::Targets::DstPathOwnerId>(target->GetDstPathId().OwnerId),
             NIceDb::TUpdate<Schema::Targets::DstPathLocalId>(target->GetDstPathId().LocalPathId),
-            NIceDb::TUpdate<Schema::Targets::PendingDstPathOwnerId>(target->GetPendingDstPathId().OwnerId),
-            NIceDb::TUpdate<Schema::Targets::PendingDstPathLocalId>(target->GetPendingDstPathId().LocalPathId),
             NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
             NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue())
         );
+        Self->ResumeSchemaObjectRemoval(db, *Replication, *target);
 
         return true;
     }
@@ -212,10 +180,6 @@ public:
 
 void TController::RunTxCreateDstResult(TEvPrivate::TEvCreateDstResult::TPtr& ev, const TActorContext& ctx) {
     Execute(new TTxCreateDstResult(this, ev), ctx);
-}
-
-void TController::RunTxPrepareAttachDst(TEvPrivate::TEvPrepareAttachDst::TPtr& ev, const TActorContext& ctx) {
-    Execute(new TTxPrepareAttachDst(this, ev), ctx);
 }
 
 }

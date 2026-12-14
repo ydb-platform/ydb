@@ -1,3 +1,4 @@
+#include <ydb/core/base/counters.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/core/formats/arrow/arrow_batch_builder.h>
@@ -333,6 +334,14 @@ std::shared_ptr<arrow::RecordBatch> MakeHappyPathBatch() {
     return MakeTestBatch<arrow::UInt64Type>({ "id" }, std::vector<uint64_t>{ 42 });
 }
 
+i64 ReadUploadRequests(TTestBasicRuntime& runtime) {
+    return GetServiceCounters(runtime.GetDynamicCounters(0), "tablets")
+        ->GetSubgroup("subsystem", "columnshard")
+        ->GetSubgroup("module_id", "CSUpload")
+        ->GetCounter("Deriviative/Requests", true)
+        ->Val();
+}
+
 using TFakeShardWriteResultFactory = std::function<std::unique_ptr<NEvents::TDataEvents::TEvWriteResult>(ui64 shardTabletId)>;
 
 std::unique_ptr<NEvents::TDataEvents::TEvWriteResult> MakeFakeShardWriteCompleted(ui64 shardTabletId) {
@@ -407,6 +416,7 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
 
         const auto completed = env.WaitCompleted();
         UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)completed->Get()->Status, Ydb::StatusIds::SCHEME_ERROR);
+        UNIT_ASSERT_VALUES_EQUAL(ReadUploadRequests(runtime), 0);
     }
 
     Y_UNIT_TEST(StartLongTxWriteRepliesWhenSplitterIsMissing) {
@@ -423,7 +433,11 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         TTestBasicRuntime runtime;
         const ui64 shardTabletId = TTestTxConfig::TxTablet0;
         bool writeObserved = false;
-        InstallFakeShardWriteResponder(runtime, shardTabletId, MakeFakeShardWriteCompleted, &writeObserved);
+        auto replyToWrite = [&runtime](ui64 tabletId) {
+            UNIT_ASSERT_VALUES_EQUAL(ReadUploadRequests(runtime), 1);
+            return MakeFakeShardWriteCompleted(tabletId);
+        };
+        InstallFakeShardWriteResponder(runtime, shardTabletId, replyToWrite, &writeObserved);
 
         TFlowControlManagerTestEnv env(runtime);
         env.StartLongTxWrite(env.BuildLongTxWrite(MakeNavigateForSingleColumnShard(shardTabletId), MakeHappyPathBatch()));
@@ -431,6 +445,7 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         const auto completed = env.WaitCompleted();
         UNIT_ASSERT(writeObserved);
         UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)completed->Get()->Status, Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(ReadUploadRequests(runtime), 1);
     }
 
     Y_UNIT_TEST(StartLongTxWriteRepliesWhenShardOverloaded) {
@@ -447,6 +462,7 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         const auto completed = env.WaitCompleted();
         UNIT_ASSERT(writeObserved);
         UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)completed->Get()->Status, Ydb::StatusIds::OVERLOADED);
+        UNIT_ASSERT_VALUES_EQUAL(ReadUploadRequests(runtime), 1);
     }
 
     Y_UNIT_TEST(GatesWhenTabletMappedToHotNode) {
@@ -2152,6 +2168,7 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         const auto completed = env.WaitCompleted();
         UNIT_ASSERT(writeObserved);
         UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)completed->Get()->Status, Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(ReadUploadRequests(runtime), 1);
     }
 
     Y_UNIT_TEST(RequestResourcesPublishesOverloadAndReady) {

@@ -4,6 +4,7 @@
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/pqrb/read_balancer__metrics.h>
 #include <ydb/core/persqueue/pqrb/read_balancer__sqs_metrics.h>
+#include <ydb/core/protos/counters_pq.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
 #include <ydb/core/testlib/basics/appdata.h>

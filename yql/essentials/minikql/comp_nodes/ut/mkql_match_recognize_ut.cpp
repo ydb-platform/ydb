@@ -8,7 +8,7 @@
 #include <yql/essentials/minikql/computation/mkql_computation_node_graph_saveload.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 #include <yql/essentials/minikql/comp_nodes/mkql_factories.h>
-#include <yql/essentials/minikql/comp_nodes/ut/mkql_program_builder_test_utils.h>
+#include <yql/essentials/minikql/comp_nodes/test_support/mkql_program_builder_test_utils.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -24,7 +24,7 @@ TIntrusivePtr<ITimeProvider> CreateTimeProvider() {
 }
 
 struct TSetup {
-    TSetup(TScopedAlloc& alloc)
+    explicit TSetup(TScopedAlloc& alloc)
         : Alloc(alloc)
     {
         FunctionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry());
@@ -89,13 +89,13 @@ THolder<IComputationGraph> BuildGraph(
         {[&](TRuntimeNode /*measureInputDataArg*/, TRuntimeNode /*matchedVarsArg*/) {
             return NTest::ConvertValueToLiteralNode(pgmBuilder, ui32(56));
         }},
-        {{NYql::NMatchRecognize::TRowPatternFactor{"A", 3, 3, false, false, false}}},
+        {{NYql::NMatchRecognize::TRowPatternFactor{.Primary = "A", .QuantityMin = 3, .QuantityMax = 3, .Greedy = false, .Output = false, .Unused = false}}},
         {"A"sv},
         {[&](TRuntimeNode /*inputDataArg*/, TRuntimeNode /*matchedVarsArg*/, TRuntimeNode /*currentRowIndexArg*/) {
             return NTest::ConvertValueToLiteralNode(pgmBuilder, bool(true));
         }},
         streamingMode,
-        {NYql::NMatchRecognize::EAfterMatchSkipTo::NextRow, ""},
+        {.To = NYql::NMatchRecognize::EAfterMatchSkipTo::NextRow, .Var = ""},
         NYql::NMatchRecognize::ERowsPerMatch::OneRow);
 
     auto graph = setup.BuildGraph(pgmReturn);

@@ -1,15 +1,45 @@
 #include "mkql_computation_node_ut.h"
-#include "mkql_program_builder_test_utils.h"
 
+#include <yql/essentials/minikql/comp_nodes/test_support/mkql_program_builder_test_utils.h>
 #include <yql/essentials/minikql/mkql_runtime_version.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/mkql_string_util.h>
 #include <yql/essentials/minikql/udf_value_test_support/udf_value_comparator_utils.h>
 
-namespace NKikimr {
-namespace NMiniKQL {
+namespace NKikimr::NMiniKQL {
 
 Y_UNIT_TEST_SUITE(TMiniKQLFiltersTest) {
+Y_UNIT_TEST_LLVM(TestTakeWhileInclusiveEmptyStream) {
+    TSetup<LLVM> setup;
+    TProgramBuilder& pb = *setup.PgmBuilder;
+    using TRow = std::tuple<TVector<ui64>, ui64>;
+    const auto input = NTest::ConvertValueToLiteralNode(pb, TVector<TRow>{});
+    const auto prefix = pb.TakeWhileInclusive(pb.Iterator(input, {}), [&](TRuntimeNode) {
+        return NTest::ConvertValueToLiteralNode(pb, /*simpleNode=*/true);
+    });
+    // YQL-21833: projecting tuple fields makes a spurious empty-stream item crash.
+    const auto projected = pb.Map(prefix, [&](TRuntimeNode row) {
+        return pb.NewTuple({pb.Length(pb.Nth(row, 0)), pb.Nth(row, 1)});
+    });
+    auto graph = setup.BuildGraph(pb.Collect(projected));
+    AssertUnboxedValueElementEqual(graph->GetValue(), TVector<std::tuple<ui64, ui64>>{});
+}
+
+Y_UNIT_TEST_LLVM(TestTakeWhileInclusiveStreamEnd) {
+    const TVector<std::pair<TVector<ui64>, TVector<ui64>>> cases{
+        {{}, {}}, {{0}, {0}}, {{0, 1}, {0, 1}}, {{0, 1, 2, 3}, {0, 1, 2}}, {{2, 3}, {2}}};
+    for (const auto& [input, expected] : cases) {
+        TSetup<LLVM> setup;
+        TProgramBuilder& pb = *setup.PgmBuilder;
+        const auto list = NTest::ConvertValueToLiteralNode(pb, input);
+        const auto prefix = pb.TakeWhileInclusive(pb.Iterator(list, {}), [&](TRuntimeNode item) {
+            return pb.AggrLess(item, NTest::ConvertValueToLiteralNode(pb, ui64(2)));
+        });
+        auto graph = setup.BuildGraph(pb.Collect(prefix));
+        AssertUnboxedValueElementEqual(graph->GetValue(), expected);
+    }
+}
+
 Y_UNIT_TEST_LLVM(TestSkipNullMembers) {
     TSetup<LLVM> setup;
     TProgramBuilder& pb = *setup.PgmBuilder;
@@ -59,8 +89,6 @@ Y_UNIT_TEST_LLVM(TestFilterNullMembers) {
 Y_UNIT_TEST_LLVM(TestFilterNullMembersMultiOptional) {
     TSetup<LLVM> setup;
     TProgramBuilder& pb = *setup.PgmBuilder;
-
-    const auto justNothing = pb.NewOptional(pb.NewEmptyOptionalDataLiteral(NUdf::TDataType<i32>::Id));
 
     using TOpt = TMaybe<TMaybe<i32>>;
     using TInRow = NTest::TStructType<NTest::TStructMember<"Key", TOpt>,
@@ -715,7 +743,7 @@ Y_UNIT_TEST_LLVM(TestDateToStringCompleteCheck) {
     TProgramBuilder& pb = *setup.PgmBuilder;
 
     const auto list = pb.ListFromRange(pb.NewDataLiteral<ui16>(0U), pb.NewDataLiteral<ui16>(NUdf::MAX_DATE), pb.NewDataLiteral<ui16>(1U));
-    const auto dateType = pb.NewDataType(NUdf::EDataSlot::Date, true);
+    const auto dateType = pb.NewDataType(NUdf::EDataSlot::Date, /*optional=*/true);
     const auto pgmReturn = pb.Not(pb.HasItems(pb.Filter(list,
                                                         [&](TRuntimeNode item) {
                                                             const auto date = pb.ToIntegral(item, dateType);
@@ -733,8 +761,8 @@ Y_UNIT_TEST_LLVM(TestTzDateToStringCompleteCheck) {
     TProgramBuilder& pb = *setup.PgmBuilder;
 
     const auto list = pb.ListFromRange(pb.NewDataLiteral<ui16>(0U), pb.NewDataLiteral<ui16>(NUdf::MAX_DATE), pb.NewDataLiteral<ui16>(1U));
-    const auto dateType = pb.NewDataType(NUdf::EDataSlot::Date, true);
-    const auto dateTypeTz = pb.NewDataType(NUdf::EDataSlot::TzDate, true);
+    const auto dateType = pb.NewDataType(NUdf::EDataSlot::Date, /*optional=*/true);
+    const auto dateTypeTz = pb.NewDataType(NUdf::EDataSlot::TzDate, /*optional=*/true);
     const auto canada = pb.NewDataLiteral<ui16>(375U);
     const auto europe = pb.NewDataLiteral<ui16>(459U);
     const auto pgmReturn = pb.Not(pb.HasItems(pb.Filter(list,
@@ -787,8 +815,8 @@ Y_UNIT_TEST_LLVM(TestDateToDatetimeCompleteCheck) {
     TProgramBuilder& pb = *setup.PgmBuilder;
 
     const auto list = pb.ListFromRange(pb.NewDataLiteral<ui16>(0U), pb.NewDataLiteral<ui16>(NUdf::MAX_DATE), pb.NewDataLiteral<ui16>(1U));
-    const auto dateType = pb.NewDataType(NUdf::EDataSlot::Date, true);
-    const auto datetimeType = pb.NewDataType(NUdf::EDataSlot::Datetime, true);
+    const auto dateType = pb.NewDataType(NUdf::EDataSlot::Date, /*optional=*/true);
+    const auto datetimeType = pb.NewDataType(NUdf::EDataSlot::Datetime, /*optional=*/true);
     const auto pgmReturn = pb.Not(pb.HasItems(pb.Filter(list,
                                                         [&](TRuntimeNode item) {
                                                             const auto date = pb.ToIntegral(item, dateType);
@@ -805,7 +833,7 @@ Y_UNIT_TEST_LLVM(TestTzDateToDatetimeCompleteCheck) {
     TProgramBuilder& pb = *setup.PgmBuilder;
 
     const auto list = pb.ListFromRange(pb.NewDataLiteral<ui16>(0U), pb.NewDataLiteral<ui16>(NUdf::MAX_DATE), pb.NewDataLiteral<ui16>(1U));
-    const auto dateType = pb.NewDataType(NUdf::EDataSlot::Date, true);
+    const auto dateType = pb.NewDataType(NUdf::EDataSlot::Date, /*optional=*/true);
     const auto datetimeType = pb.NewDataType(NUdf::EDataSlot::Datetime);
     const auto canada = pb.NewDataLiteral<ui16>(375U);
     const auto europe = pb.NewDataLiteral<ui16>(459U);
@@ -827,7 +855,7 @@ Y_UNIT_TEST_LLVM(TestDateAddTimezoneAndCastOrderCompleteCheck) {
     TProgramBuilder& pb = *setup.PgmBuilder;
 
     const auto list = pb.ListFromRange(pb.NewDataLiteral<ui16>(0U), pb.NewDataLiteral<ui16>(NUdf::MAX_DATE), pb.NewDataLiteral<ui16>(1U));
-    const auto dateType = pb.NewDataType(NUdf::EDataSlot::Date, true);
+    const auto dateType = pb.NewDataType(NUdf::EDataSlot::Date, /*optional=*/true);
     const auto datetimeType = pb.NewDataType(NUdf::EDataSlot::Datetime);
     const auto datetimeTypeTz = pb.NewDataType(NUdf::EDataSlot::TzDatetime);
     const auto canada = pb.NewDataLiteral<ui16>(375U);
@@ -1095,5 +1123,4 @@ Y_UNIT_TEST_LLVM(TestFilterWithLimitOverFlow) {
 }
 } // Y_UNIT_TEST_SUITE(TMiniKQLFiltersTest)
 
-} // namespace NMiniKQL
-} // namespace NKikimr
+} // namespace NKikimr::NMiniKQL

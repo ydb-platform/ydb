@@ -1,5 +1,5 @@
 RECURSE_FOR_TESTS(
-    ut_auditsettings
+    ut_audit
     ut_topic_cloud_events
     ut_background_cleaning
     ut_backup
@@ -19,9 +19,13 @@ RECURSE_FOR_TESTS(
     ut_consistent_copy_tables
     ut_continuous_backup
     ut_continuous_backup_reboots
+    ut_database_freeze
+    ut_default_expr
+    ut_describe_table_bench
     ut_shred
     ut_shred_reboots
     ut_export
+    ut_export_bench
     ut_export_reboots_s3
     ut_external_data_source
     ut_external_data_source_reboots
@@ -35,6 +39,7 @@ RECURSE_FOR_TESTS(
     ut_incremental_restore
     ut_incremental_restore_reboots
     ut_full_backup
+    ut_generated_columns
     ut_index
     ut_index_build
     ut_index_build_reboots
@@ -46,6 +51,7 @@ RECURSE_FOR_TESTS(
     ut_olap
     ut_olap_reboots
     ut_partition_stats
+    ut_pq_configure_bench
     ut_pq_reboots
     ut_reboots
     ut_replication
@@ -75,6 +81,7 @@ RECURSE_FOR_TESTS(
     ut_system_names
     ut_sysview
     ut_sysview_reboots
+    ut_topic_common
     ut_topic_splitmerge
     ut_topic_set_boundaries
     ut_test_shard
@@ -89,7 +96,7 @@ RECURSE_FOR_TESTS(
     ut_view
 )
 
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     defs.h
@@ -109,9 +116,13 @@ SRCS(
     schemeshard__init_populator.cpp
     schemeshard__init_root.cpp
     schemeshard__init_schema.cpp
+    schemeshard__index_shadow_data_repair.cpp
+    schemeshard__index_shadow_data_repair.h
     schemeshard__list_users.cpp
     schemeshard__local_index_migration.cpp
     schemeshard__local_index_migration.h
+    schemeshard__pipe_messages.cpp
+    schemeshard__pipe_messages.h
     schemeshard__login.cpp
     schemeshard__make_access_database_no_inheritable.cpp
     schemeshard__monitoring.cpp
@@ -119,6 +130,7 @@ SRCS(
     schemeshard__notify.cpp
     schemeshard__op_traits.h
     schemeshard__operation.cpp
+    schemeshard_operation_registry.cpp
     schemeshard__operation.h
     schemeshard__op_traits.cpp
     schemeshard__operation_alter_bsv.cpp
@@ -139,6 +151,7 @@ SRCS(
     schemeshard__operation_alter_streaming_query.cpp
     schemeshard__operation_alter_subdomain.cpp
     schemeshard__operation_alter_table.cpp
+    schemeshard__operation_repair_index_shadow_data.cpp
     schemeshard__operation_alter_user_attrs.cpp
     schemeshard__operation_assign_bsv.cpp
     schemeshard__operation_backup_backup_collection.cpp
@@ -234,7 +247,9 @@ SRCS(
     schemeshard__root_shred_manager.cpp
     schemeshard__serverless_storage_billing.cpp
     schemeshard__state_changed_reply.cpp
+    schemeshard__storage_space.cpp
     schemeshard__sync_update_tenants.cpp
+    schemeshard_database_freeze.cpp
     schemeshard__table_partitions_format.cpp
     schemeshard__table_stats.cpp
     schemeshard__table_stats_histogram.cpp
@@ -295,13 +310,16 @@ SRCS(
     schemeshard_import__get.cpp
     schemeshard_import__list.cpp
     schemeshard_import_flow_proposals.cpp
+    schemeshard_import_kesus_restorer.cpp
     schemeshard_import_scheme_query_executor.cpp
     schemeshard_info_types.cpp
+    schemeshard_tiers.cpp
     schemeshard_info_types.h
     schemeshard_path.cpp
     schemeshard_path.h
     schemeshard_path_describer.cpp
     schemeshard_path_element.cpp
+    schemeshard_path_db_ref.cpp
     schemeshard_path_element.h
     schemeshard_pq_helpers.cpp
     schemeshard_pq_helpers.h
@@ -351,6 +369,7 @@ GENERATE_ENUM_SERIALIZATION_WITH_HEADER(schemeshard__monitoring.h)  # for ESweep
 
 PEERDIR(
     contrib/libs/protobuf
+    contrib/libs/zstd
     library/cpp/deprecated/enum_codegen
     library/cpp/html/pcdata
     library/cpp/iterator
@@ -372,6 +391,9 @@ PEERDIR(
     ydb/core/kesus/tablet
     ydb/core/keyvalue
     ydb/core/keyvalue/protos
+    ydb/core/kqp/common/compilation
+    ydb/core/kqp/common/simple
+    ydb/core/kqp/query_data
     ydb/core/metering
     ydb/core/persqueue/events
     ydb/core/persqueue/public
@@ -386,9 +408,10 @@ PEERDIR(
     ydb/core/split
     ydb/core/statistics
     ydb/core/sys_view/common
-    ydb/core/sys_view/partition_stats
+    ydb/core/sys_view/partition_stats/collector
     ydb/core/tablet
     ydb/core/tablet_flat
+    ydb/core/tablet_flat/base
     ydb/core/test_tablet
     ydb/core/tx
     ydb/core/tx/datashard
@@ -396,6 +419,7 @@ PEERDIR(
     ydb/core/tx/schemeshard/generated
     ydb/core/tx/schemeshard/index
     ydb/core/tx/schemeshard/olap
+    ydb/core/tx/schemeshard/sql_backup
     ydb/core/tx/scheme_board
     ydb/core/tx/tx_allocator_client
     ydb/core/util
@@ -403,19 +427,21 @@ PEERDIR(
     ydb/core/ydb_convert
     ydb/library/aclib
     ydb/library/aclib/protos/identity
+    ydb/library/backup/proto
     ydb/library/login
     ydb/library/login/protos
     ydb/library/protobuf_printer
     ydb/public/lib/ydb_cli/dump/files
-    ydb/public/lib/ydb_cli/dump/util
+    ydb/public/lib/ydb_cli/dump/util/compatibility
+    ydb/public/sdk/cpp/src/client/topic
     yql/essentials/minikql
     yql/essentials/providers/common/proto
+    yql/essentials/public/issue
+    yql/essentials/public/udf
     ydb/services/bg_tasks
     ydb/core/tx/columnshard/bg_tasks/manager
     ydb/core/tx/tiering/tier
 )
-
-YQL_LAST_ABI_VERSION()
 
 IF (OS_WINDOWS)
     SRCS(
@@ -430,3 +456,7 @@ ELSE()
 ENDIF()
 
 END()
+
+RECURSE(
+    sql_backup
+)

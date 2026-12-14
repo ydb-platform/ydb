@@ -3,7 +3,9 @@
 #include "datashard_ut_common_kqp.h"
 
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/test_client.h>
+#include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/tx/tx_proxy/upload_rows.h>
@@ -250,70 +252,6 @@ Y_UNIT_TEST_SUITE(TTxDataShardUploadRows) {
         }
     }
 
-    Y_UNIT_TEST(TestUploadShadowRows) {
-        TPortManager pm;
-        TServerSettings serverSettings(pm.GetPort(2134));
-        serverSettings.SetDomainName("Root")
-            .SetUseRealThreads(false);
-
-        Tests::TServer::TPtr server = new TServer(serverSettings);
-        auto &runtime = *server->GetRuntime();
-        auto sender = runtime.AllocateEdgeActor();
-
-        runtime.SetLogPriority(NKikimrServices::TX_DATASHARD, NLog::PRI_DEBUG);
-
-        InitRoot(server, sender);
-
-        auto policy = NLocalDb::CreateDefaultUserTablePolicy();
-        policy->KeepEraseMarkers = true;
-
-        CreateShardedTable(server, sender, "/Root", "table-1", 1, false, policy.Get());
-
-        // Apply some blind operations on an incomplete table
-        ExecSQL(server, sender, "UPSERT INTO `/Root/table-1` (key, value) VALUES (1, 100), (3, 300), (5, 500);");
-        ExecSQL(server, sender, "DELETE FROM `/Root/table-1` ON (key) VALUES (5), (6), (8);");
-        ExecSQL(server, sender, "UPSERT INTO `/Root/table-1` (key) VALUES (6), (7), (10);");
-
-        // Write shadow data: keys from 1 to 9 historically had value=key*10
-        {
-            auto types = std::make_shared<TRowTypes>();
-            Ydb::Type type;
-            type.set_type_id(Ydb::Type::UINT32);
-            types->emplace_back("key", type);
-            types->emplace_back("value", type);
-
-            auto rows = std::make_shared<TRows>();
-            for (ui32 i = 1; i <= 9; i++) {
-                auto key = TVector<TCell>{TCell::Make(ui32(i))};
-                auto value = TVector<TCell>{TCell::Make(ui32(i * 10))};
-                TSerializedCellVec serializedKey(key);
-                TString serializedValue = TSerializedCellVec::Serialize(value);
-                rows->emplace_back(serializedKey, serializedValue);
-            }
-            auto actor = NTxProxy::CreateUploadRowsInternal(
-                    sender,
-                    "/Root",
-                    "/Root/table-1",
-                    std::move(types),
-                    rows,
-                    NTxProxy::EUploadRowsMode::WriteToTableShadow);
-            runtime.Register(actor);
-
-            auto ev = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvUploadRowsResponse>(sender);
-            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, Ydb::StatusIds::SUCCESS);
-        }
-
-        auto data = ReadShardedTable(server, "/Root/table-1");
-        UNIT_ASSERT_VALUES_EQUAL(data,
-                "key = 1, value = 100\n"
-                "key = 2, value = 20\n"
-                "key = 3, value = 300\n"
-                "key = 4, value = 40\n"
-                "key = 6, value = (empty maybe)\n"
-                "key = 7, value = 70\n"
-                "key = 9, value = 90\n"
-                "key = 10, value = (empty maybe)\n");
-    }
 
     Y_UNIT_TEST(TestUploadShadowRowsShadowData) {
         TPortManager pm;
@@ -742,9 +680,55 @@ Y_UNIT_TEST_SUITE(TTxDataShardUploadRows) {
         runtime.SetLogPriority(NKikimrServices::TX_DATASHARD, NLog::PRI_DEBUG);
 
         InitRoot(server, sender);
-        CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions().Replicated(true));
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions().Replicated(true));
+        Y_UNUSED(tableId);
+        using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
+        const auto setImportState = [&](TConfig::EImportState state) {
+            auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+            auto& tx = *request->Record.MutableTransaction()->MutableModifyScheme();
+            tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
+            tx.SetWorkingDir("/Root");
+            tx.SetInternal(true);
+            auto& desc = *tx.MutableAlterTable();
+            desc.SetName("table-1");
+            auto& config = *desc.MutableReplicationConfig();
+            config.SetMode(TConfig::REPLICATION_MODE_READ_ONLY);
+            config.SetConsistencyLevel(TConfig::CONSISTENCY_LEVEL_ROW);
+            config.SetImportState(state);
+            runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+            const auto result = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(),
+                TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress);
+            WaitTxNotification(server, sender, result->Get()->Record.GetTxId());
+        };
+        const auto checkStateAfterReboot = [&](TConfig::EImportState state) {
+            RebootTablet(runtime, shards.front(), sender);
+            const auto tables = GetTables(server, shards.front()).first;
+            const auto& config = tables.at("table-1").GetDescription().GetReplicationConfig();
+            UNIT_ASSERT_VALUES_EQUAL_C(config.GetImportState(), state, config.ShortDebugString());
+        };
+        const auto rejectUpload = [&](NTxProxy::EUploadRowsMode mode) {
+            DoUploadRows(runtime, "/Root", "/Root/table-1", {{1, 20}, {2, 30}}, mode, Ydb::StatusIds::GENERIC_ERROR);
+        };
 
-        DoUploadTestRows(server, sender, "/Root", "/Root/table-1", Ydb::Type::UINT32, Ydb::StatusIds::GENERIC_ERROR);
+        // Neither ordinary replicas nor placeholders accept index-builder writes.
+        rejectUpload(NTxProxy::EUploadRowsMode::WriteToTableShadow);
+        setImportState(TConfig::WAITING_IMPORT);
+        rejectUpload(NTxProxy::EUploadRowsMode::WriteToTableShadow);
+        setImportState(TConfig::IMPORTING);
+        checkStateAfterReboot(TConfig::IMPORTING);
+
+        // Import allows the builder, but never ordinary bulk uploads.
+        DoUploadRows(runtime, "/Root", "/Root/table-1", {{1, 10}}, NTxProxy::EUploadRowsMode::WriteToTableShadow);
+        rejectUpload(NTxProxy::EUploadRowsMode::Normal);
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "key = 1, value = 10\n");
+
+        // The final ALTER closes the import window, including after a shard restart.
+        setImportState(TConfig::IMPORTED);
+        checkStateAfterReboot(TConfig::IMPORTED);
+        rejectUpload(NTxProxy::EUploadRowsMode::WriteToTableShadow);
+        rejectUpload(NTxProxy::EUploadRowsMode::Normal);
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "key = 1, value = 10\n");
     }
 
     Y_UNIT_TEST(RetryUploadRowsToShard) {

@@ -8,6 +8,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/common_client/ssl_credentials.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/core_facility/core_facility.h>
 
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 
@@ -39,14 +40,13 @@ public:
     );
 
     NThreading::TFuture<void> DiscoveryCompleted() const;
+    void RefreshDiscovery();
 
-    void SignalDiscoveryCompleted();
+    NThreading::TFuture<TPlainStatus> RequestDiscovery(bool force = false);
+    void StartDiscovery();
+    void StopDiscovery();
     void InitCredentials(std::shared_ptr<ICredentialsProviderFactory> credentialsProviderFactory);
-    NThreading::TFuture<void> GetCredentialsReady() const;
     std::shared_ptr<ICredentialsProvider> GetCredentialsProvider() const;
-#ifndef YDB_GRPC_UNSECURE_AUTH
-    std::shared_ptr<grpc::CallCredentials> GetCallCredentials() const;
-#endif
 
     void AddPeriodicTask(TPeriodicCb&& cb, TDeadline::Duration period) override;
     void PostToResponseQueue(TPostTaskCb&& f) override;
@@ -77,15 +77,22 @@ public:
     NThreading::TPromise<void> DiscoveryCompletedPromise;
 
 private:
+    void RunDiscovery(const NYdbGrpc::IQueueClientContextPtr& lifetime);
+    void WakeDiscovery();
+    TListEndpointsResult ApplyDiscovery(TListEndpointsResult snapshot);
+
+    std::mutex DiscoveryMutex_;
+    std::condition_variable DiscoveryWake_;
+    std::weak_ptr<NYdbGrpc::IQueueClientContext> DiscoveryContext_;
+    NThreading::TPromise<TPlainStatus> DiscoveryRequest_;
+    bool ExplicitDiscoveryInFlight_ = false;
+    TDeadline::TimePoint NextDemandAt_ = TDeadline::TimePoint::min();
+
     struct TCredentials {
         std::shared_ptr<ICredentialsProvider> Provider;
-#ifndef YDB_GRPC_UNSECURE_AUTH
-        std::shared_ptr<grpc::CallCredentials> CallCredentials;
-#endif
     };
 
-    NThreading::TFuture<void> CredentialsReady;
-    NThreading::TFuture<TCredentials> Credentials;
+    TCredentials Credentials;
     mutable std::once_flag ClientTlsValidationOnceFlag_;
     mutable bool ClientTlsCredentialsValid_ = true;
     mutable std::string ClientTlsValidationDetail_;
@@ -108,7 +115,7 @@ class TDbDriverStateTracker {
         }
     };
 public:
-    TDbDriverStateTracker(IInternalClient* client);
+    explicit TDbDriverStateTracker(IInternalClient* client);
     using TNotificationCbRunner = std::function<NThreading::TFuture<void>(TDbDriverState::TCb& cb)>;
 
     TDbDriverState::TPtr GetDriverState(

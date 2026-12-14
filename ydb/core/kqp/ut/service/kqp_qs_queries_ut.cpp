@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/ut/common/columnshard.h>
@@ -852,73 +853,6 @@ Y_UNIT_TEST_SUITE(KqpQueryService) {
             // using followers resolver.
             UNIT_ASSERT(countResolveTablet[NKikimr::MakePipePerNodeCacheID(true)] > 0);
         }
-    }
-
-    Y_UNIT_TEST(ExecuteQueryWithWorkloadManager) {
-        TKikimrSettings serverSettings = TKikimrSettings().SetEnableResourcePools(true);
-        serverSettings.AppConfig.MutableFeatureFlags()->SetEnableResourcePools(true);
-        auto kikimr = TKikimrRunner(serverSettings);
-        auto db = kikimr.GetQueryClient();
-
-        TExecuteQuerySettings settings;
-
-        {  // Existing pool
-            settings.ResourcePool("default");
-
-            const TString query = "SELECT Key, Value2 FROM TwoShard WHERE Value2 > 0 ORDER BY Key";
-            auto result = db.ExecuteQuery(query, TTxControl::BeginTx().CommitTx(), settings).ExtractValueSync();
-            CheckQueryResult(result);
-        }
-
-        {  // Not existing pool (check workload manager enabled)
-            settings.ResourcePool("another_pool_id");
-
-            const TString query = "SELECT Key, Value2 FROM TwoShard WHERE Value2 > 0 ORDER BY Key";
-            auto result = db.ExecuteQuery(query, TTxControl::BeginTx().CommitTx(), settings).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::NOT_FOUND, result.GetIssues().ToOneLineString());
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Resource pool another_pool_id not found");
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Failed to resolve pool id another_pool");
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Query failed during adding/waiting in workload pool");
-        }
-    }
-
-    Y_UNIT_TEST(ExecuteQueryWithResourcePoolClassifier) {
-        NKikimrConfig::TAppConfig config;
-        config.MutableFeatureFlags()->SetEnableResourcePools(true);
-
-        auto kikimr = TKikimrRunner(TKikimrSettings(config).SetEnableResourcePools(true));
-        auto db = kikimr.GetQueryClient();
-
-        const TString userSID = TStringBuilder() << "test@" << BUILTIN_ACL_DOMAIN;
-        const TString schemeSql = TStringBuilder() << R"(
-            CREATE RESOURCE POOL MyPool WITH (
-                CONCURRENT_QUERY_LIMIT=0
-            );
-            CREATE RESOURCE POOL CLASSIFIER MyPoolClassifier WITH (
-                RESOURCE_POOL="MyPool",
-                MEMBER_NAME=")" << userSID << R"("
-            );
-            GRANT ALL ON `/Root` TO `)" << userSID << R"(`;
-        )";
-        auto schemeResult = db.ExecuteQuery(schemeSql, TTxControl::NoTx()).ExtractValueSync();
-        UNIT_ASSERT_VALUES_EQUAL_C(schemeResult.GetStatus(), EStatus::SUCCESS, schemeResult.GetIssues().ToString());
-
-        auto testUserClient = kikimr.GetQueryClient(TClientSettings().AuthToken(userSID));
-        const TDuration timeout = TDuration::Seconds(5);
-        const TInstant start = TInstant::Now();
-        while (TInstant::Now() - start <= timeout) {
-            const TString query = "SELECT 42;";
-            auto result = testUserClient.ExecuteQuery(query, TTxControl::BeginTx().CommitTx()).ExtractValueSync();
-            if (!result.IsSuccess()) {
-                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::PRECONDITION_FAILED, result.GetIssues().ToString());
-                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Resource pool MyPool was disabled due to zero concurrent query limit");
-                return;
-            }
-
-            Cerr << "Wait resource pool classifier " << TInstant::Now() - start << ": status = " << result.GetStatus() << ", issues = " << result.GetIssues().ToOneLineString() << "\n";
-            Sleep(TDuration::Seconds(1));
-        }
-        UNIT_ASSERT_C(false, "Waiting resource pool classifier timeout. Spent time " << TInstant::Now() - start << " exceeds limit " << timeout);
     }
 
     std::pair<ui32, ui32> CalcRowsAndBatches(TExecuteQueryIterator& it) {
@@ -2571,6 +2505,8 @@ Y_UNIT_TEST_SUITE(KqpQueryService) {
     Y_UNIT_TEST(DdlSecret) {
         auto setting = NKikimrKqp::TKqpSetting();
         auto serverSettings = TKikimrSettings().SetKqpSettings({setting});
+        serverSettings.FeatureFlags.SetDisableOldSecretCreation(false);
+        serverSettings.FeatureFlags.SetDisableOldSecrets(false);
 
         TKikimrRunner kikimr(serverSettings);
         auto db = kikimr.GetQueryClient();
@@ -2712,8 +2648,8 @@ Y_UNIT_TEST_SUITE(KqpQueryService) {
             )", NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
             UNIT_ASSERT(!result.IsSuccess());
 
-            UNIT_ASSERT_VALUES_EQUAL("<main>: Error: Type annotation, code: 1030\n    <main>:2:17: Error: At function: KiReadTable!\n        <main>:2:17: Error: Cannot find table 'db.[/Root/.sys/show_create]' because it does not exist or you do not have access permissions. Please check correctness of table path and user permissions., code: 2003\n",
-                result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL("<main>: Error: Type annotation, code: 1030\n    <main>:2:31: Error: At function: KiReadTable!\n        <main>:2:31: Error: Cannot find table 'db.[/Root/.sys/show_create]' because it does not exist or you do not have access permissions. Please check correctness of table path and user permissions., code: 2003\n",
+                IssuesWithoutRboFallback(result.GetIssues()).ToString());
         }
 
         {
@@ -2722,8 +2658,8 @@ Y_UNIT_TEST_SUITE(KqpQueryService) {
             )", NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
             UNIT_ASSERT(!result.IsSuccess());
 
-            UNIT_ASSERT_VALUES_EQUAL("<main>: Error: Type annotation, code: 1030\n    <main>:2:17: Error: At function: KiReadTable!\n        <main>:2:17: Error: Cannot find table 'db.[/Root/.sys/show_create]' because it does not exist or you do not have access permissions. Please check correctness of table path and user permissions., code: 2003\n",
-                result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL("<main>: Error: Type annotation, code: 1030\n    <main>:2:31: Error: At function: KiReadTable!\n        <main>:2:31: Error: Cannot find table 'db.[/Root/.sys/show_create]' because it does not exist or you do not have access permissions. Please check correctness of table path and user permissions., code: 2003\n",
+                IssuesWithoutRboFallback(result.GetIssues()).ToString());
         }
 
         {
@@ -2748,7 +2684,7 @@ Y_UNIT_TEST_SUITE(KqpQueryService) {
             UNIT_ASSERT(!result.IsSuccess());
 
             UNIT_ASSERT_VALUES_EQUAL("<main>: Error: Type annotation, code: 1030\n    <main>:2:35: Error: At function: KiReadTable!\n        <main>:2:35: Error: Cannot find table 'db.[/Root/test_show_create]' because it does not exist or you do not have access permissions. Please check correctness of table path and user permissions., code: 2003\n",
-                result.GetIssues().ToString());
+                IssuesWithoutRboFallback(result.GetIssues()).ToString());
         }
 
         {
@@ -2758,7 +2694,7 @@ Y_UNIT_TEST_SUITE(KqpQueryService) {
             UNIT_ASSERT(!result.IsSuccess());
 
             UNIT_ASSERT_VALUES_EQUAL("<main>: Error: Type annotation, code: 1030\n    <main>:2:35: Error: At function: KiReadTable!\n        <main>:2:35: Error: Cannot find table 'db.[/Root/.sys/show_create]' because it does not exist or you do not have access permissions. Please check correctness of table path and user permissions., code: 2003\n",
-                result.GetIssues().ToString());
+                IssuesWithoutRboFallback(result.GetIssues()).ToString());
         }
     }
 
@@ -2894,42 +2830,6 @@ Y_UNIT_TEST_SUITE(KqpQueryService) {
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::PRECONDITION_FAILED, result.GetIssues().ToString());
     }
 
-    Y_UNIT_TEST(DdlExecuteScript) {
-        auto setting = NKikimrKqp::TKqpSetting();
-        auto serverSettings = TKikimrSettings()
-            .SetKqpSettings({setting})
-            .SetEnableScriptExecutionOperations(true);
-
-        TKikimrRunner kikimr(serverSettings);
-        auto db = kikimr.GetQueryClient();
-
-        const TString sql = R"sql(
-            CREATE TABLE TestDdlExecuteScript (
-                Key Uint64,
-                Value String,
-                PRIMARY KEY (Key)
-            );
-        )sql";
-
-        auto scriptExecutionOperation = db.ExecuteScript(sql).ExtractValueSync();
-        UNIT_ASSERT_VALUES_EQUAL_C(scriptExecutionOperation.Status().GetStatus(), EStatus::SUCCESS, scriptExecutionOperation.Status().GetIssues().ToString());
-        UNIT_ASSERT(!scriptExecutionOperation.Metadata().ExecutionId.empty());
-
-        NYdb::NOperation::TOperationClient client(kikimr.GetDriver());
-        TMaybe<NYdb::NQuery::TScriptExecutionOperation> readyOp;
-        while (true) {
-            auto op = client.Get<NYdb::NQuery::TScriptExecutionOperation>(scriptExecutionOperation.Id()).GetValueSync();
-            if (op.Ready()) {
-                readyOp = std::move(op);
-                break;
-            }
-            UNIT_ASSERT_C(op.Status().IsSuccess(), TStringBuilder() << op.Status().GetStatus() << ":" << op.Status().GetIssues().ToString());
-            Sleep(TDuration::MilliSeconds(10));
-        }
-        UNIT_ASSERT_C(readyOp->Status().IsSuccess(), readyOp->Status().GetIssues().ToString());
-        UNIT_ASSERT_EQUAL_C(readyOp->Metadata().ExecStatus, EExecStatus::Completed, readyOp->Status().GetIssues().ToString());
-    }
-
     Y_UNIT_TEST(DdlMixedDml) {
         auto setting = NKikimrKqp::TKqpSetting();
         auto serverSettings = TKikimrSettings().SetKqpSettings({setting});
@@ -3039,8 +2939,6 @@ Y_UNIT_TEST_SUITE(KqpQueryService) {
     Y_UNIT_TEST(DdlWithExplicitTransaction) {
         auto setting = NKikimrKqp::TKqpSetting();
         auto serverSettings = TKikimrSettings().SetKqpSettings({setting});
-        serverSettings.AppConfig.MutableTableServiceConfig()->SetEnableAstCache(true);
-        serverSettings.AppConfig.MutableTableServiceConfig()->SetEnablePerStatementQueryExecution(true);
 
         TKikimrRunner kikimr(serverSettings);
         auto db = kikimr.GetQueryClient();
@@ -3099,303 +2997,7 @@ Y_UNIT_TEST_SUITE(KqpQueryService) {
         }
     }
 
-    Y_UNIT_TEST(Ddl_Dml) {
-        auto setting = NKikimrKqp::TKqpSetting();
-        auto serverSettings = TKikimrSettings().SetKqpSettings({setting});
-        serverSettings.AppConfig.MutableTableServiceConfig()->SetEnableAstCache(true);
-        serverSettings.AppConfig.MutableTableServiceConfig()->SetEnablePerStatementQueryExecution(true);
-
-        TKikimrRunner kikimr(serverSettings);
-        auto db = kikimr.GetQueryClient();
-
-        {
-            // DDl + DML with implicit transaction
-            auto result = db.ExecuteQuery(R"(
-                CREATE TABLE TestDdlDml2 (
-                    Key Uint64,
-                    Value1 String,
-                    Value2 String,
-                    PRIMARY KEY (Key)
-                );
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-
-            result = db.ExecuteQuery(R"(
-                UPSERT INTO TestDdlDml2 (Key, Value1, Value2) VALUES (1, "1", "1");
-                SELECT * FROM TestDdlDml2;
-                ALTER TABLE TestDdlDml2 DROP COLUMN Value2;
-            )", TTxControl::NoTx(), NoRetryExecuteQuerySettings()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::ABORTED, result.GetIssues().ToString());
-
-            result = db.ExecuteQuery(R"(
-                UPSERT INTO TestDdlDml2 (Key, Value1) VALUES (1, "1");
-                SELECT * FROM TestDdlDml2;
-                UPSERT INTO TestDdlDml2 (Key, Value1) VALUES (2, "2");
-                SELECT * FROM TestDdlDml2;
-                CREATE TABLE TestDdlDml33 (
-                    Key Uint64,
-                    PRIMARY KEY (Key)
-                );
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 2);
-            CompareYson(R"([[[1u];["1"]]])", FormatResultSetYson(result.GetResultSet(0)));
-            CompareYson(R"([[[1u];["1"]];[[2u];["2"]]])", FormatResultSetYson(result.GetResultSet(1)));
-            UNIT_ASSERT_EQUAL_C(result.GetIssues().Size(), 0, result.GetIssues().ToString());
-
-            result = db.ExecuteQuery(R"(
-                SELECT * FROM TestDdlDml2;
-            )", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
-            CompareYson(R"([[[1u];["1"]];[[2u];["2"]]])", FormatResultSetYson(result.GetResultSet(0)));
-
-            result = db.ExecuteQuery(R"(
-                SELECT * FROM TestDdlDml33;
-            )", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
-            CompareYson(R"([])", FormatResultSetYson(result.GetResultSet(0)));
-
-            result = db.ExecuteQuery(R"(
-                CREATE TABLE TestDdlDml4 (
-                    Key Uint64,
-                    Value1 String,
-                    Value2 String,
-                    PRIMARY KEY (Key)
-                );
-                UPSERT INTO TestDdlDml4 (Key, Value1, Value2) VALUES (1, "1", "2");
-                SELECT * FROM TestDdlDml4;
-                UPSERT INTO TestDdlDml4 (Key, Value1) VALUES (2, "2");
-                SELECT * FROM TestDdlDml5;
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SCHEME_ERROR, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 0);
-
-            result = db.ExecuteQuery(R"(
-                SELECT * FROM TestDdlDml4;
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
-            CompareYson(R"([])", FormatResultSetYson(result.GetResultSet(0)));
-        }
-
-        {
-            // Base test with ddl and dml statements
-            auto result = db.ExecuteQuery(R"(
-                DECLARE $name AS Text;
-                $a = (SELECT * FROM TestDdl1);
-                CREATE TABLE TestDdl1 (
-                    Key Uint64,
-                    Value String,
-                    PRIMARY KEY (Key)
-                );
-                UPSERT INTO TestDdl1 (Key, Value) VALUES (1, "One");
-                CREATE TABLE TestDdl2 (
-                    Key Uint64,
-                    Value String,
-                    PRIMARY KEY (Key)
-                );
-                UPSERT INTO TestDdl1 (Key, Value) VALUES (2, "Two");
-                SELECT * FROM $a;
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
-            CompareYson(R"([[[1u];["One"]];[[2u];["Two"]]])", FormatResultSetYson(result.GetResultSet(0)));
-            UNIT_ASSERT_EQUAL_C(result.GetIssues().Size(), 0, result.GetIssues().ToString());
-
-            result = db.ExecuteQuery(R"(
-                UPSERT INTO TestDdl1 (Key, Value) VALUES (3, "Three");
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_EQUAL_C(result.GetIssues().Size(), 0, result.GetIssues().ToString());
-
-            result = db.ExecuteQuery(R"(
-                SELECT * FROM TestDdl1;
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
-            CompareYson(R"([[[1u];["One"]];[[2u];["Two"]];[[3u];["Three"]]])", FormatResultSetYson(result.GetResultSet(0)));
-            UNIT_ASSERT_EQUAL_C(result.GetIssues().Size(), 0, result.GetIssues().ToString());
-
-            result = db.ExecuteQuery(R"(
-                CREATE TABLE TestDdl1 (
-                    Key Uint64,
-                    Value String,
-                    PRIMARY KEY (Key)
-                );
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::GENERIC_ERROR, result.GetIssues().ToString());
-            UNIT_ASSERT(result.GetIssues().ToOneLineString().contains("Check failed: path: '/Root/TestDdl1', error: path exist"));
-
-            result = db.ExecuteQuery(R"(
-                CREATE TABLE TestDdl2 (
-                    Key Uint64,
-                    Value String,
-                    PRIMARY KEY (Key)
-                );
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::GENERIC_ERROR, result.GetIssues().ToString());
-            UNIT_ASSERT(result.GetIssues().ToOneLineString().contains("Check failed: path: '/Root/TestDdl2', error: path exist"));
-
-            result = db.ExecuteQuery(R"(
-                UPSERT INTO TestDdl2 SELECT * FROM TestDdl1;
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 0);
-            UNIT_ASSERT_EQUAL_C(result.GetIssues().Size(), 0, result.GetIssues().ToString());
-        }
-
-        {
-            // Test with query with error
-            auto result = db.ExecuteQuery(R"(
-                SELECT * FROM TestDdl2;
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
-            CompareYson(R"([[[1u];["One"]];[[2u];["Two"]];[[3u];["Three"]]])", FormatResultSetYson(result.GetResultSet(0)));
-            UNIT_ASSERT_EQUAL_C(result.GetIssues().Size(), 0, result.GetIssues().ToString());
-
-            result = db.ExecuteQuery(R"(
-                UPSERT INTO TestDdl2 (Key, Value) VALUES (4, "Four");
-                CREATE TABLE TestDdl3 (
-                    Key Uint64,
-                    Value String,
-                    PRIMARY KEY (Key)
-                );
-                UPSERT INTO TestDdl2 (Key, Value) VALUES (5, "Five");
-                CREATE TABLE TestDdl2 (
-                    Key Uint64,
-                    Value String,
-                    PRIMARY KEY (Key)
-                );
-                CREATE TABLE TestDdl4 (
-                    Key Uint64,
-                    Value String,
-                    PRIMARY KEY (Key)
-                );
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::GENERIC_ERROR, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 0);
-            UNIT_ASSERT(result.GetIssues().ToOneLineString().contains("Check failed: path: '/Root/TestDdl2', error: path exist"));
-
-            result = db.ExecuteQuery(R"(
-                SELECT * FROM TestDdl2;
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
-            CompareYson(R"([[[1u];["One"]];[[2u];["Two"]];[[3u];["Three"]]])", FormatResultSetYson(result.GetResultSet(0)));
-            UNIT_ASSERT_EQUAL_C(result.GetIssues().Size(), 0, result.GetIssues().ToString());
-
-            result = db.ExecuteQuery(R"(
-                SELECT * FROM TestDdl3;
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
-            CompareYson(R"([])", FormatResultSetYson(result.GetResultSet(0)));
-            UNIT_ASSERT_EQUAL_C(result.GetIssues().Size(), 0, result.GetIssues().ToString());
-
-            result = db.ExecuteQuery(R"(
-                SELECT * FROM TestDdl4;
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SCHEME_ERROR, result.GetIssues().ToString());
-            UNIT_ASSERT(result.GetIssues().ToOneLineString().contains("Cannot find table 'db.[/Root/TestDdl4]'"));
-        }
-
-        {
-            // Check result sets
-            auto result = db.ExecuteQuery(R"(
-                $a = (SELECT * FROM TestDdl1);
-                SELECT * FROM $a;
-                UPSERT INTO TestDdl1 (Key, Value) VALUES (4, "Four");
-                SELECT * FROM $a;
-                CREATE TABLE TestDdl4 (
-                    Key Uint64,
-                    Value Uint64,
-                    PRIMARY KEY (Key)
-                );
-                UPSERT INTO TestDdl4 (Key, Value) VALUES (1, 1);
-                SELECT * FROM TestDdl4;
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 3);
-            CompareYson(R"([[[1u];["One"]];[[2u];["Two"]];[[3u];["Three"]]])", FormatResultSetYson(result.GetResultSet(0)));
-            CompareYson(R"([[[1u];["One"]];[[2u];["Two"]];[[3u];["Three"]];[[4u];["Four"]]])", FormatResultSetYson(result.GetResultSet(1)));
-            CompareYson(R"([[[1u];[1u]]])", FormatResultSetYson(result.GetResultSet(2)));
-            UNIT_ASSERT_EQUAL_C(result.GetIssues().Size(), 0, result.GetIssues().ToString());
-
-            result = db.ExecuteQuery(R"(
-                UPSERT INTO TestDdl2 SELECT * FROM TestDdl1;
-            )", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 0);
-            UNIT_ASSERT_EQUAL_C(result.GetIssues().Size(), 0, result.GetIssues().ToString());
-        }
-
-        {
-            // Check EVALUATE FOR
-            auto result = db.ExecuteQuery(R"(
-                EVALUATE FOR $i IN AsList(1, 2, 3) DO BEGIN
-                    SELECT $i;
-                    SELECT $i;
-                END DO;
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-        }
-
-        {
-            // Check parser errors
-            auto result = db.ExecuteQuery(R"(
-                UPSERT INTO TestDdl4 (Key, Value) VALUES (2, 2);
-                SELECT * FROM $a;
-                UPSERT INTO TestDdl4 (Key, Value) VALUES (3, 3);
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::GENERIC_ERROR, result.GetIssues().ToString());
-            UNIT_ASSERT(result.GetIssues().ToOneLineString().contains("Unknown name: $a"));
-
-            result = db.ExecuteQuery(R"(
-                SELECT * FROM TestDdl4;
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
-            CompareYson(R"([[[1u];[1u]]])", FormatResultSetYson(result.GetResultSet(0)));
-
-            result = db.ExecuteQuery(R"(
-                UPSERT INTO TestDdl4 (Key, Value) VALUES (2, 2);
-                UPSERT INTO TestDdl4 (Key, Value) VALUES (3, "3");
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::GENERIC_ERROR, result.GetIssues().ToString());
-            UNIT_ASSERT(result.GetIssues().ToOneLineString().contains("Error: Failed to convert 'Value': String to Optional<Uint64>"));
-
-            result = db.ExecuteQuery(R"(
-                SELECT * FROM TestDdl4;
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
-            CompareYson(R"([[[1u];[1u]]])", FormatResultSetYson(result.GetResultSet(0)));
-
-            result = db.ExecuteQuery(R"(
-                CREATE TABLE TestDdl5 (
-                    Key Uint64,
-                    Value Uint64,
-                    PRIMARY KEY (Key)
-                );
-                UPSERT INTO TestDdl5 (Key, Value) VALUES (1, 1);
-                UPSERT INTO TestDdl5 (Key, Value) VALUES (3, "3");
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::GENERIC_ERROR, result.GetIssues().ToString());
-            UNIT_ASSERT(result.GetIssues().ToOneLineString().contains("Error: Failed to convert 'Value': String to Optional<Uint64>"));
-
-            result = db.ExecuteQuery(R"(
-                SELECT * FROM TestDdl5;
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
-            CompareYson(R"([])", FormatResultSetYson(result.GetResultSet(0)));
-        }
-    }
-
-    Y_UNIT_TEST(CTASWithoutPerStatement) {
+    Y_UNIT_TEST(CTASStatementRestrictions) {
         auto setting = NKikimrKqp::TKqpSetting();
         auto serverSettings = TKikimrSettings()
             .SetKqpSettings({setting})
@@ -3403,8 +3005,6 @@ Y_UNIT_TEST_SUITE(KqpQueryService) {
             .SetEnableTempTables(true);
         serverSettings.AppConfig.MutableTableServiceConfig()->SetEnableOlapSink(true);
         serverSettings.AppConfig.MutableTableServiceConfig()->SetEnableCreateTableAs(true);
-        serverSettings.AppConfig.MutableTableServiceConfig()->SetEnableAstCache(false);
-        serverSettings.AppConfig.MutableTableServiceConfig()->SetEnablePerStatementQueryExecution(false);
 
         TKikimrRunner kikimr(serverSettings);
         auto db = kikimr.GetQueryClient();
@@ -3421,7 +3021,7 @@ Y_UNIT_TEST_SUITE(KqpQueryService) {
 
             UNIT_ASSERT(!result.IsSuccess());
             UNIT_ASSERT_C(
-                result.GetIssues().ToString().contains("Several CTAS statement can't be used without per-statement mode."),
+                result.GetIssues().ToString().contains("Multiple CTAS statements in one query are not supported."),
                 result.GetIssues().ToString());
         }
 
@@ -3435,7 +3035,7 @@ Y_UNIT_TEST_SUITE(KqpQueryService) {
 
             UNIT_ASSERT(!result.IsSuccess());
             UNIT_ASSERT_C(
-                result.GetIssues().ToString().contains("CTAS statement can't be used with other statements without per-statement mode."),
+                result.GetIssues().ToString().contains("CTAS cannot be combined with other statements."),
                 result.GetIssues().ToString());
         }
 
@@ -3449,7 +3049,7 @@ Y_UNIT_TEST_SUITE(KqpQueryService) {
 
             UNIT_ASSERT(!result.IsSuccess());
             UNIT_ASSERT_C(
-                result.GetIssues().ToString().contains("CTAS statement can't be used with other statements without per-statement mode."),
+                result.GetIssues().ToString().contains("CTAS cannot be combined with other statements."),
                 result.GetIssues().ToString());
         }
 
@@ -3473,48 +3073,34 @@ Y_UNIT_TEST_SUITE(KqpQueryService) {
         }
     }
 
-    Y_UNIT_TEST(SeveralCTAS) {
-        auto setting = NKikimrKqp::TKqpSetting();
-        auto serverSettings = TKikimrSettings()
-            .SetKqpSettings({setting})
+    Y_UNIT_TEST(CTASRejectsPgBeforeSplit) {
+        auto settings = TKikimrSettings()
+            .SetUseRealThreads(false)
             .SetWithSampleTables(false)
-            .SetEnableTempTables(true);
-        serverSettings.AppConfig.MutableTableServiceConfig()->SetEnableAstCache(true);
-        serverSettings.AppConfig.MutableTableServiceConfig()->SetEnableOlapSink(true);
-        serverSettings.AppConfig.MutableTableServiceConfig()->SetEnableCreateTableAs(true);
-        serverSettings.AppConfig.MutableTableServiceConfig()->SetEnablePerStatementQueryExecution(true);
+            .SetEnableTempTables(true)
+            .SetDisablePgCompatibility(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableCreateTableAs(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableDataShardCreateTableAs(true);
+        TKikimrRunner kikimr(settings);
 
-        TKikimrRunner kikimr(serverSettings);
-        auto db = kikimr.GetQueryClient();
+        bool rejectedBeforeSplit = false;
+        const auto observer = kikimr.GetTestServer().GetRuntime()->AddObserver<TEvKqp::TEvSplitResponse>(
+            [&](TEvKqp::TEvSplitResponse::TPtr& ev) {
+                const auto& result = *ev->Get();
+                rejectedBeforeSplit = result.Status == Ydb::StatusIds::BAD_REQUEST && result.Exprs.empty();
+            });
 
-        {
-            auto result = db.ExecuteQuery(R"(
-                CREATE TABLE Table1 (
-                    PRIMARY KEY (Key)
-                ) AS SELECT 1u AS Key, "1" AS Value1, "1" AS Value2;
-                CREATE TABLE Table2 (
-                    PRIMARY KEY (Key)
-                ) AS SELECT 2u AS Key, "2" AS Value1, "2" AS Value2;
-                CREATE TABLE Table3 (
-                    PRIMARY KEY (Key)
-                ) AS SELECT * FROM Table2 UNION ALL SELECT * FROM Table1;
+        auto client = kikimr.GetQueryClient();
+        const auto result = kikimr.RunCall([&] {
+            return client.ExecuteQuery(R"(
+                CREATE TABLE Table1 (PRIMARY KEY (Key)) WITH (STORE = ROW)
+                AS SELECT 1u AS Key, FromPg(42p) ?? 0 AS Value;
             )", TTxControl::NoTx(), TExecuteQuerySettings()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-        }
+        });
 
-        {
-            auto result = db.ExecuteQuery(R"(
-                SELECT * FROM Table1 ORDER BY Key;
-                SELECT * FROM Table2 ORDER BY Key;
-                SELECT * FROM Table3 ORDER BY Key;
-            )", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 3);
-            CompareYson(R"([[1u;"1";"1"]])", FormatResultSetYson(result.GetResultSet(0)));
-            CompareYson(R"([[2u;"2";"2"]])", FormatResultSetYson(result.GetResultSet(1)));
-            // Also empty now(
-            CompareYson(R"([])", FormatResultSetYson(result.GetResultSet(2)));
-        }
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::BAD_REQUEST, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "PostgreSQL compatibility is disabled");
+        UNIT_ASSERT(rejectedBeforeSplit);
     }
 
      Y_UNIT_TEST_TWIN(CTAS_BadKey, IsOlap) {
@@ -3557,173 +3143,6 @@ Y_UNIT_TEST_SUITE(KqpQueryService) {
                 result.GetIssues().ToString());
         }
      }
-
-    Y_UNIT_TEST(CheckIsolationLevelFroPerStatementMode) {
-        auto setting = NKikimrKqp::TKqpSetting();
-        auto serverSettings = TKikimrSettings().SetKqpSettings({setting});
-        serverSettings.AppConfig.MutableTableServiceConfig()->SetEnableAstCache(true);
-        serverSettings.AppConfig.MutableTableServiceConfig()->SetEnablePerStatementQueryExecution(true);
-
-        TKikimrRunner kikimr(serverSettings);
-        auto db = kikimr.GetQueryClient();
-        auto tableClient = kikimr.GetTableClient();
-        auto session = tableClient.CreateSession().GetValueSync().GetSession();
-
-        {
-            // 1 ddl statement
-            auto result = db.ExecuteQuery(R"(
-                CREATE TABLE Test1 (
-                    Key Uint64,
-                    Value1 String,
-                    Value2 String,
-                    PRIMARY KEY (Key)
-                );
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 0);
-            UNIT_ASSERT_EQUAL_C(result.GetIssues().Size(), 0, result.GetIssues().ToString());
-
-            NYdb::NTable::TDescribeTableResult describe = session.DescribeTable("/Root/Test1").GetValueSync();
-            UNIT_ASSERT_EQUAL(describe.GetStatus(), EStatus::SUCCESS);
-        }
-
-        {
-            // 2 ddl statements
-            auto result = db.ExecuteQuery(R"(
-                CREATE TABLE Test2 (
-                    Key Uint64,
-                    Value1 String,
-                    Value2 String,
-                    PRIMARY KEY (Key)
-                );
-                CREATE TABLE Test3 (
-                    Key Uint64,
-                    Value1 String,
-                    Value2 String,
-                    PRIMARY KEY (Key)
-                );
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 0);
-            UNIT_ASSERT_EQUAL_C(result.GetIssues().Size(), 0, result.GetIssues().ToString());
-
-            NYdb::NTable::TDescribeTableResult describe1 = session.DescribeTable("/Root/Test2").GetValueSync();
-            UNIT_ASSERT_EQUAL(describe1.GetStatus(), EStatus::SUCCESS);
-            NYdb::NTable::TDescribeTableResult describe2 = session.DescribeTable("/Root/Test3").GetValueSync();
-            UNIT_ASSERT_EQUAL(describe2.GetStatus(), EStatus::SUCCESS);
-        }
-
-        {
-            // 1 dml statement
-            auto result = db.ExecuteQuery(R"(
-                SELECT * FROM Test1;
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
-            UNIT_ASSERT_EQUAL_C(result.GetIssues().Size(), 0, result.GetIssues().ToString());
-        }
-
-        {
-            // 2 dml statements
-            auto result = db.ExecuteQuery(R"(
-                SELECT * FROM Test2;
-                SELECT * FROM Test3;
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 2);
-            UNIT_ASSERT_EQUAL_C(result.GetIssues().Size(), 0, result.GetIssues().ToString());
-        }
-
-        {
-            // 1 ddl 1 dml statements
-            auto result = db.ExecuteQuery(R"(
-                CREATE TABLE Test4 (
-                    Key Uint64,
-                    Value1 String,
-                    Value2 String,
-                    PRIMARY KEY (Key)
-                );
-                SELECT * FROM Test4;
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
-            UNIT_ASSERT_EQUAL_C(result.GetIssues().Size(), 0, result.GetIssues().ToString());
-            NYdb::NTable::TDescribeTableResult describe = session.DescribeTable("/Root/Test4").GetValueSync();
-            UNIT_ASSERT_EQUAL(describe.GetStatus(), EStatus::SUCCESS);
-        }
-
-        {
-            // 1 dml 1 ddl statements
-            auto result = db.ExecuteQuery(R"(
-                SELECT * FROM Test4;
-                CREATE TABLE Test5 (
-                    Key Uint64,
-                    Value1 String,
-                    Value2 String,
-                    PRIMARY KEY (Key)
-                );
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
-            UNIT_ASSERT_EQUAL_C(result.GetIssues().Size(), 0, result.GetIssues().ToString());
-            NYdb::NTable::TDescribeTableResult describe = session.DescribeTable("/Root/Test5").GetValueSync();
-            UNIT_ASSERT_EQUAL(describe.GetStatus(), EStatus::SUCCESS);
-        }
-
-        {
-            // 1 ddl 1 dml 1 ddl 1 dml statements
-            auto result = db.ExecuteQuery(R"(
-                CREATE TABLE Test6 (
-                    Key Uint64,
-                    Value1 String,
-                    Value2 String,
-                    PRIMARY KEY (Key)
-                );
-                SELECT * FROM Test6;
-                CREATE TABLE Test7 (
-                    Key Uint64,
-                    Value1 String,
-                    Value2 String,
-                    PRIMARY KEY (Key)
-                );
-                SELECT * FROM Test7;
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 2);
-            UNIT_ASSERT_EQUAL_C(result.GetIssues().Size(), 0, result.GetIssues().ToString());
-            NYdb::NTable::TDescribeTableResult describe1 = session.DescribeTable("/Root/Test6").GetValueSync();
-            UNIT_ASSERT_EQUAL(describe1.GetStatus(), EStatus::SUCCESS);
-            NYdb::NTable::TDescribeTableResult describe2 = session.DescribeTable("/Root/Test7").GetValueSync();
-            UNIT_ASSERT_EQUAL(describe2.GetStatus(), EStatus::SUCCESS);
-        }
-
-        {
-            // 1 dml 1 ddl 1 dml 1 ddl statements
-            auto result = db.ExecuteQuery(R"(
-                SELECT * FROM Test7;
-                CREATE TABLE Test8 (
-                    Key Uint64,
-                    Value1 String,
-                    Value2 String,
-                    PRIMARY KEY (Key)
-                );
-                SELECT * FROM Test8;
-                CREATE TABLE Test9 (
-                    Key Uint64,
-                    Value1 String,
-                    Value2 String,
-                    PRIMARY KEY (Key)
-                );
-            )", TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 2);
-            UNIT_ASSERT_EQUAL_C(result.GetIssues().Size(), 0, result.GetIssues().ToString());
-            NYdb::NTable::TDescribeTableResult describe1 = session.DescribeTable("/Root/Test8").GetValueSync();
-            UNIT_ASSERT_EQUAL(describe1.GetStatus(), EStatus::SUCCESS);
-            NYdb::NTable::TDescribeTableResult describe2 = session.DescribeTable("/Root/Test9").GetValueSync();
-            UNIT_ASSERT_EQUAL(describe2.GetStatus(), EStatus::SUCCESS);
-        }
-    }
 
     Y_UNIT_TEST(TableSink_ReplaceFromSelectOlap) {
         auto settings = TKikimrSettings().SetWithSampleTables(false);
@@ -6263,6 +5682,54 @@ Y_UNIT_TEST_SUITE(KqpQueryService) {
             CompareYson(R"([[240000u]])", FormatResultSetYson(result.GetResultSet(0)));
         }
     }
+
+    Y_UNIT_TEST(ExecuteQueryOnlyComments) {
+        auto kikimr = DefaultKikimrRunner();
+        auto db = kikimr.GetQueryClient();
+
+        const TVector<TString> queries = {
+            "-- Only a comment",
+            "/* Multi-line\n   comment */",
+            "-- First comment\n-- Second comment\n-- Third comment",
+            "-- Single-line\n/* Multi-line */\n-- Another single-line",
+            "   -- comment\n  ",
+            "   \n\t  ",
+            ";; /* SELECT 1 */;",
+        };
+        const TVector<NYdb::NQuery::TTxControl> txControls = {
+            NYdb::NQuery::TTxControl::NoTx(),
+            NYdb::NQuery::TTxControl::BeginTx().CommitTx(),
+        };
+        for (const auto& txControl : txControls) {
+            for (const auto& query : queries) {
+                auto result = db.ExecuteQuery(query, txControl).ExtractValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+                UNIT_ASSERT(result.GetResultSets().empty());
+            }
+        }
+
+        for (const auto& query : {"/* Unterminated comment", "-- comment\nSELECT FROM;"}) {
+            auto result = db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_C(!result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+        }
+
+        auto emptyResult = db.ExecuteQuery("", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(emptyResult.GetStatus(), EStatus::BAD_REQUEST, emptyResult.GetIssues().ToString());
+    }
+
+    Y_UNIT_TEST(ExecuteDataQueryOnlyCommentsRejected) {
+        auto kikimr = DefaultKikimrRunner();
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+
+        for (const auto& query : {"-- empty query", "/* Multi-line\n   comment */"}) {
+            auto result = session.ExecuteDataQuery(query,
+                NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            UNIT_ASSERT_C(!result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+            UNIT_ASSERT_C(HasIssue(result.GetIssues(), NYql::TIssuesIds::YQL_NO_STATEMENTS),
+                query << ": " << result.GetIssues().ToString());
+        }
+    }
+
 }
 
 } // namespace NKqp

@@ -14,12 +14,17 @@
 
 namespace NKikimr::NSecret {
 
-struct TDescribeSecretSettings {
-    IRetryPolicy<>::TPtr RetryPolicy;
+enum class ERetryPolicy {
+    ShortRetries,
+    LongRetries,
+    NoRetries
 };
 
-IRetryPolicy<>::TPtr MakeShortRetryPolicy();
-IRetryPolicy<>::TPtr MakeLongRetryPolicy();
+struct TDescribeSecretSettings {
+    // Common policy for SchemeShard and SchemeCache
+    ERetryPolicy RetryPolicy = ERetryPolicy::ShortRetries;
+
+};
 
 NThreading::TFuture<NKqp::TEvDescribeSecretsResponse::TDescription> DescribeSecret(
     const TVector<TString>& secretNames,
@@ -28,6 +33,8 @@ NThreading::TFuture<NKqp::TEvDescribeSecretsResponse::TDescription> DescribeSecr
     NActors::TActorSystem* actorSystem,
     TDescribeSecretSettings settings = {}
 );
+
+bool IsSchemeSecret(const TString& secretName);
 
 bool UseSchemaSecrets(const NKikimr::TFeatureFlags& flags, const TVector<TString>& secretNames);
 bool UseSchemaSecrets(const NKikimr::TFeatureFlags& flags, const TString& secretName);

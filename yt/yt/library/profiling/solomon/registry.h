@@ -18,7 +18,7 @@
 
 #include <yt/yt/core/ytree/fluent.h>
 
-#include <library/cpp/yt/threading/spin_lock.h>
+#include <library/cpp/yt/system/spin_lock.h>
 
 namespace NYT::NProfiling {
 
@@ -124,6 +124,9 @@ public:
 
     void Configure(const TSolomonRegistryConfigPtr& config);
 
+    //! Requires exclusive access to the registry, including all collection workers.
+    void ReconfigureWindowSize(int newWindowSize);
+
     //! Returns whether hot sensors use the rseq fast path: rseq is enabled in config and the
     //! runtime safety probe passed.
     bool IsRseqEnabled() const;
@@ -169,7 +172,7 @@ private:
     std::function<int(TStringBuf)> GridFactor_;
     TWeakProfiler SelfProfiler_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, DynamicTagsLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, DynamicTagsLock_);
     std::vector<TTag> DynamicTags_;
 
     std::atomic<bool> Disabled_ = false;

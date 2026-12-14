@@ -119,12 +119,13 @@ void TMkqlIOSpecs::Init(NCommon::TCodecContext& codecCtx,
     InitInput(codecCtx, inAttrs, {}, tableNames, nullptr, columns, {});
 }
 
-void TMkqlIOSpecs::Init(NCommon::TCodecContext& codecCtx, const TString& outSpecs) {
-    Init(codecCtx, ParseYsonSpec(false, outSpecs));
+void TMkqlIOSpecs::Init(NCommon::TCodecContext& codecCtx, const TString& outSpecs, NKikimr::NMiniKQL::IStatsRegistry* jobStats) {
+    Init(codecCtx, ParseYsonSpec(false, outSpecs), jobStats);
 }
 
-void TMkqlIOSpecs::Init(NCommon::TCodecContext& codecCtx, const NYT::TNode& outAttrs) {
+void TMkqlIOSpecs::Init(NCommon::TCodecContext& codecCtx, const NYT::TNode& outAttrs, NKikimr::NMiniKQL::IStatsRegistry* jobStats) {
     InitOutput(codecCtx, outAttrs);
+    JobStats_ = jobStats;
 }
 
 void TMkqlIOSpecs::SetTableOffsets(const TVector<ui64>& offsets) {
@@ -1058,11 +1059,12 @@ NUdf::TUnboxedValue ReadYsonValueInTableFormat(TType* type, ui64 nativeYtTypeFla
             }
 
             for (ui32 i = 0; i < structType->GetMembersCount(); ++i) {
-                if (items[i]) {
+                auto memberType = structType->GetMemberType(i);
+                if (items[i] || memberType->IsVoid() || memberType->IsNull()) {
                     continue;
                 }
 
-                YQL_ENSURE(structType->GetMemberType(i)->IsOptional(), "Missing required field: " << structType->GetMemberName(i));
+                YQL_ENSURE(memberType->IsOptional(), "Missing required field: " << structType->GetMemberName(i));
             }
 
             return ret;
@@ -1997,13 +1999,28 @@ void SkipSkiffComplexValue(NKikimr::NMiniKQL::TType* type, ui64 nativeYtTypeFlag
     YQL_ENSURE(false, "Unsupported type for skip: " << type->GetKindAsStr());
 }
 
+bool IsOptionalSingular(NKikimr::NMiniKQL::TType* type, ui64 nativeYtTypeFlags) {
+    if (nativeYtTypeFlags & NTCF_COMPLEX) {
+        return false;
+    }
+
+    if (!type->IsOptional()) {
+        return false;
+    }
+
+    auto itemType = AS_TYPE(TOptionalType, type)->GetItemType();
+    return itemType->IsVoid() || itemType->IsNull();
+}
+
 void SkipSkiffValue(NKikimr::NMiniKQL::TType* type, ui64 nativeYtTypeFlags, NCommon::TInputBuf& buf) {
     TType* unwrappedType = type;
     if (type->IsOptional()) {
         unwrappedType = AS_TYPE(TOptionalType, type)->GetItemType();
-        auto marker = buf.Read();
-        if (!marker) {
-            return;
+        if (!IsOptionalSingular(type, nativeYtTypeFlags)) {
+            auto marker = buf.Read();
+            if (!marker) {
+                return;
+            }
         }
     }
 
@@ -2033,7 +2050,7 @@ NKikimr::NUdf::TUnboxedValue ReadSkiffValue(NKikimr::NMiniKQL::TType* type, ui64
         uwrappedType = static_cast<TOptionalType*>(type)->GetItemType();
     }
 
-    if (isOptional) {
+    if (isOptional && !IsOptionalSingular(type, nativeYtTypeFlags)) {
         auto marker = buf.Read();
         if (!marker) {
             return NUdf::TUnboxedValue();
@@ -2041,11 +2058,15 @@ NKikimr::NUdf::TUnboxedValue ReadSkiffValue(NKikimr::NMiniKQL::TType* type, ui64
     }
 
     if (uwrappedType->IsVoid()) {
-        return NUdf::TUnboxedValue::Zero();
+        // Incorrect backward-compatible behavior TODO: switch
+        // return isOptional ? NUdf::TUnboxedValuePod::Zero().MakeOptional() : NUdf::TUnboxedValuePod::Zero();
+        return NUdf::TUnboxedValuePod();
     }
 
     if (uwrappedType->IsNull()) {
-        return NUdf::TUnboxedValue();
+        // Incorrect backward-compatible behavior TODO: switch
+        // return isOptional ? NUdf::TUnboxedValuePod().MakeOptional() : NUdf::TUnboxedValuePod();
+        return NUdf::TUnboxedValuePod();
     }
 
     if (uwrappedType->IsData()) {

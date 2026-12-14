@@ -37,6 +37,7 @@ namespace NKikimr {
             TEvBlobStorage::EvVCheckReadinessResult,
             TEvBlobStorage::EvVCompactResult,
             TEvBlobStorage::EvControllerNodeServiceSetUpdate,
+            TEvBlobStorage::EvControllerSetBackupCredentialsResult,
         };
 
         static const ui32 eventsIntraSystem[] = {
@@ -48,6 +49,14 @@ namespace NKikimr {
             TEvBlobStorage::EvVSyncGuidResult,
             TEvBlobStorage::EvVBaldSyncLog,
             TEvBlobStorage::EvVBaldSyncLogResult,
+            TEvBlobStorage::EvVDiskLeaderElectionHello,
+            TEvBlobStorage::EvVDiskLeaderElectionHelloResult,
+            TEvBlobStorage::EvVDiskLeaderElectionRequestVote,
+            TEvBlobStorage::EvVDiskLeaderElectionRequestVoteResult,
+            TEvBlobStorage::EvVDiskLeaderElectionHeartbeat,
+            TEvBlobStorage::EvVDiskLeaderElectionHeartbeatResult,
+            TEvBlobStorage::EvVDiskLeaderElectionLeaderRemoved,
+            TEvBlobStorage::EvVDiskLeaderElectionStateReport,
 
             // BS_CONTROLLER
             TEvBlobStorage::EvControllerSelectGroups,

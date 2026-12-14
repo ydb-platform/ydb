@@ -34,6 +34,7 @@ SRCS(
     bootstrap.proto
     bootstrapper.proto
     bridge.proto
+    bridge_storage.proto
     change_exchange.proto
     channel_purpose.proto
     cms.proto
@@ -71,6 +72,7 @@ SRCS(
     counters_testshard.proto
     counters_tx_allocator.proto
     counters_tx_proxy.proto
+    counters_wasm_compile_controller.proto
     data_events.proto
     data_format_settings.proto
     data_integrity_trails.proto
@@ -105,7 +107,10 @@ SRCS(
     kqp_tablemetadata.proto
     kqp.proto
     kqp_physical.proto
+    kqp_physical_types.proto
+    kqp_table_sink.proto
     kqp_stats.proto
+    kqp_lookup_source.proto
     labeled_counters.proto
     load_test.proto
     local.proto
@@ -134,6 +139,7 @@ SRCS(
     pqevents_global.proto
     profiler.proto
     query_stats.proto
+    reassign_tablets.proto
     recoveryshard_config.proto
     replication.proto
     resource_broker.proto
@@ -154,6 +160,7 @@ SRCS(
     subdomains.proto
     sys_view.proto
     sys_view_types.proto
+    table_metrics_settings.proto
     table_service_config.proto
     table_stats.proto
     tablet.proto

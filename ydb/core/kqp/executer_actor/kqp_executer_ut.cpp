@@ -2,8 +2,16 @@
 
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/control.h>
+#include <ydb/core/kqp/common/simple/current_query_stats.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
+#include <ydb/core/kqp/executer_actor/kqp_planner.h>
+#include <ydb/core/kqp/executer_actor/kqp_executer_stats.h>
+#include <ydb/core/kqp/node_service/kqp_node_service.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
+#include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/tx/datashard/datashard_failpoints.h>
+#include <ydb/core/tx/datashard/datashard_ut_common_kqp.h>
+#include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/status_codes.h>
 
@@ -12,7 +20,234 @@ namespace NKikimr::NKqp {
 using namespace NYdb;
 using namespace NYdb::NTable;
 
+namespace {
+
+enum class ELateRemoteTaskStart {
+    ComputeState,
+    StartResponse,
+    InternalError,
+    NotStarted,
+    Undelivered,
+};
+
+TKikimrSettings RemoteTaskSettings(ui32 channelVersion) {
+    auto settings = TKikimrSettings().SetUseRealThreads(false).SetNodeCount(2);
+    auto* config = settings.AppConfig.MutableTableServiceConfig();
+    config->SetDqChannelVersion(channelVersion);
+    config->MutableResourceManager()->SetMaxNonParallelDataQueryTasksLimit(0);
+    config->MutableResourceManager()->SetMaxNonParallelTasksExecutionLimit(0);
+    config->MutableQueryLimits()->SetWaitCAStatsTimeoutMs(1000);
+    return settings;
+}
+
+TActorId StartDistributedCount(TTestActorRuntime& runtime) {
+    auto edge = runtime.AllocateEdgeActor();
+    auto query = MakeHolder<TEvKqp::TEvQueryRequest>();
+    ActorIdToProto(edge, query->Record.MutableRequestActorId());
+    auto& request = *query->Record.MutableRequest();
+    request.SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
+    request.SetType(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY);
+    request.SetDatabase("/Root");
+    request.SetQuery("SELECT COUNT(*) FROM `/Root/EightShard`;");
+    request.MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
+    request.MutableTxControl()->set_commit_tx(true);
+    NDataShard::NKqpHelpers::SendRequest(runtime, edge, std::move(query));
+    return edge;
+}
+
+void TestLateRemoteTaskStart(ui32 channelVersion, ELateRemoteTaskStart outcome) {
+    using NYql::NDq::TEvDqCompute::TEvState;
+    using NYql::NDqProto::StatusIds;
+    constexpr auto failureStatus = StatusIds::PRECONDITION_FAILED;
+    const TString failureMessage = "Local compute actor failed";
+    const bool startsRemoteActors = outcome == ELateRemoteTaskStart::ComputeState
+        || outcome == ELateRemoteTaskStart::StartResponse;
+
+    TKikimrRunner kikimr(RemoteTaskSettings(channelVersion));
+    auto& runtime = *kikimr.GetTestServer().GetRuntime();
+
+    TActorId executer;
+    TActorId localComputeActor;
+    TActorId localExecuter;
+    TInstant shutdownDeadline;
+    TInstant responseTime;
+    THashSet<TActorId> abortedRemoteActors;
+    TBlockEvents<TEvKqpNode::TEvStartKqpTasksRequest> startRequests(runtime, [&](const auto& ev) {
+        return ev->Sender.NodeId() != ev->GetRecipientRewrite().NodeId();
+    });
+    TBlockEvents<TEvKqpNode::TEvStartKqpTasksResponse> startResponses(runtime, [&](const auto& ev) {
+        return outcome == ELateRemoteTaskStart::ComputeState && ev->GetRecipientRewrite() == executer
+            && ev->Sender.NodeId() != executer.NodeId();
+    });
+    const auto stateObserver = runtime.AddObserver<TEvState>([&](auto& ev) {
+        const auto recipient = ev->GetRecipientRewrite();
+        if (ev->Sender.NodeId() == recipient.NodeId()
+            && ev->Get()->Record.GetState() == NYql::NDqProto::COMPUTE_STATE_EXECUTING && !localComputeActor) {
+            localComputeActor = ev->Sender;
+            localExecuter = recipient;
+        }
+    });
+    TBlockEvents<TEvState> remoteHellos(runtime, [&](const auto& ev) {
+        return outcome == ELateRemoteTaskStart::StartResponse && ev->GetRecipientRewrite() == executer
+            && ev->Sender.NodeId() != executer.NodeId()
+            && ev->Get()->Record.GetState() == NYql::NDqProto::COMPUTE_STATE_EXECUTING;
+    });
+    const auto abortObserver = runtime.AddObserver<TEvKqp::TEvAbortExecution>([&](auto& ev) {
+        const auto recipient = ev->GetRecipientRewrite();
+        if (ev->Sender == executer && recipient.NodeId() != executer.NodeId()) {
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(ev->Get()->Record.GetStatusCode()), static_cast<int>(failureStatus));
+            UNIT_ASSERT(abortedRemoteActors.insert(recipient).second);
+        }
+    });
+    const auto responseObserver = runtime.AddObserver<TEvKqpExecuter::TEvTxResponse>([&](auto& ev) {
+        if (ev->Sender == executer) {
+            responseTime = runtime.GetCurrentTime();
+        }
+    });
+    TTestActorRuntimeBase::TScheduledEventFilter previousFilter;
+    previousFilter = runtime.SetScheduledEventFilter([&](auto& actorRuntime, auto& ev, auto delay, auto& deadline) {
+        if (executer && ev->GetTypeRewrite() == TEvents::TEvPoison::EventType
+            && ev->Sender == executer && ev->GetRecipientRewrite() == executer) {
+            shutdownDeadline = deadline;
+            return false;
+        }
+        return previousFilter(actorRuntime, ev, delay, deadline);
+    });
+    Y_DEFER { runtime.SetScheduledEventFilter(previousFilter); };
+
+    // Keep the compute actors alive until they receive an abort, even if a read could finish immediately.
+    NDataShard::gSkipReadIteratorResultFailPoint.Enable(-1);
+    Y_DEFER { NDataShard::gSkipReadIteratorResultFailPoint.Disable(); };
+
+    const auto edge = StartDistributedCount(runtime);
+
+    runtime.WaitFor("local compute actor and remote start request", [&] {
+        return localComputeActor && !startRequests.empty();
+    }, TDuration::Seconds(10));
+    UNIT_ASSERT_VALUES_EQUAL(startRequests.size(), 1);
+    auto& heldRequest = startRequests.front();
+    executer = heldRequest->Sender;
+    UNIT_ASSERT_VALUES_EQUAL(localExecuter, executer);
+    const auto remoteNode = heldRequest->GetRecipientRewrite().NodeId();
+    const auto remoteNodeIndex = remoteNode - runtime.GetFirstNodeId();
+    const auto& start = heldRequest->Get()->Record;
+    const auto remoteTaskCount = start.TasksSize();
+    UNIT_ASSERT_GT(remoteTaskCount, 0);
+    UNIT_ASSERT_VALUES_EQUAL(start.GetTasks(0).GetDqChannelVersion(), channelVersion);
+
+    // The local actor reports a failure through the same path as a failing query expression.
+    runtime.Send(new IEventHandle(localComputeActor, executer, new TEvKqp::TEvAbortExecution(failureStatus, failureMessage)),
+        executer.NodeId() - runtime.GetFirstNodeId(), true);
+    runtime.WaitFor("executer waiting for compute actors to shut down", [&] { return bool(shutdownDeadline); }, TDuration::Seconds(5));
+
+    switch (outcome) {
+        case ELateRemoteTaskStart::ComputeState:
+        case ELateRemoteTaskStart::StartResponse:
+            startRequests.Stop().Unblock();
+            break;
+        case ELateRemoteTaskStart::InternalError:
+        case ELateRemoteTaskStart::NotStarted: {
+            auto reply = MakeHolder<TEvKqpNode::TEvStartKqpTasksResponse>();
+            reply->Record.SetTxId(start.GetTxId());
+            const auto reason = outcome == ELateRemoteTaskStart::InternalError
+                ? NKikimrKqp::TEvStartKqpTasksResponse::INTERNAL_ERROR : NKikimrKqp::TEvStartKqpTasksResponse::NODE_SHUTTING_DOWN;
+            for (const auto& task : start.GetTasks()) {
+                auto* notStarted = reply->Record.AddNotStartedTasks();
+                notStarted->SetTaskId(task.GetId());
+                notStarted->SetRequestId(heldRequest->Cookie);
+                notStarted->SetReason(reason);
+            }
+            runtime.Send(new IEventHandle(executer, heldRequest->Recipient, reply.Release(), 0, heldRequest->Cookie),
+                remoteNodeIndex, true);
+            break;
+        }
+        case ELateRemoteTaskStart::Undelivered: {
+            auto reply = MakeHolder<TEvents::TEvUndelivered>(TEvKqpNode::TEvStartKqpTasksRequest::EventType,
+                TEvents::TEvUndelivered::ReasonActorUnknown);
+            runtime.Send(new IEventHandle(executer, heldRequest->Recipient, reply.Release(), 0, heldRequest->Cookie),
+                remoteNodeIndex, true);
+            break;
+        }
+    }
+
+    auto reply = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(edge, TDuration::Seconds(5));
+    UNIT_ASSERT(reply);
+    UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::PRECONDITION_FAILED);
+    UNIT_ASSERT_STRING_CONTAINS(reply->Get()->Record.GetResponse().DebugString(), failureMessage);
+    UNIT_ASSERT_C(responseTime && responseTime < shutdownDeadline, "Executer waited for the compute actor shutdown timeout");
+    UNIT_ASSERT_VALUES_EQUAL(startRequests.size(), startsRemoteActors ? 0 : 1);
+    if (startsRemoteActors) {
+        UNIT_ASSERT_VALUES_EQUAL(abortedRemoteActors.size(), remoteTaskCount);
+    }
+}
+
+} // namespace
+
 Y_UNIT_TEST_SUITE(KqpExecuter) {
+
+    Y_UNIT_TEST_TWIN(LateRemoteTaskComputeStateDuringShutdown, ChannelsV2) {
+        TestLateRemoteTaskStart(ChannelsV2 ? 2 : 1, ELateRemoteTaskStart::ComputeState);
+    }
+
+    Y_UNIT_TEST(LateRemoteTaskStartResponseDuringShutdown) {
+        TestLateRemoteTaskStart(2, ELateRemoteTaskStart::StartResponse);
+    }
+
+    Y_UNIT_TEST(LateRemoteTaskInternalErrorDuringShutdown) {
+        TestLateRemoteTaskStart(2, ELateRemoteTaskStart::InternalError);
+    }
+
+    Y_UNIT_TEST(LateRemoteTaskNotStartedDuringShutdown) {
+        TestLateRemoteTaskStart(2, ELateRemoteTaskStart::NotStarted);
+    }
+
+    Y_UNIT_TEST(LateRemoteTaskUndeliveredDuringShutdown) {
+        TestLateRemoteTaskStart(2, ELateRemoteTaskStart::Undelivered);
+    }
+
+    Y_UNIT_TEST(LateRemoteTaskMixedStartReplyTriggersShutdown) {
+        TKikimrRunner kikimr(RemoteTaskSettings(2));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        TBlockEvents<TEvKqpNode::TEvStartKqpTasksRequest> starts(runtime, [](const auto& ev) {
+            return ev->Sender.NodeId() != ev->GetRecipientRewrite().NodeId();
+        });
+        const auto client = StartDistributedCount(runtime);
+        runtime.WaitFor("remote start request", [&] { return !starts.empty(); }, TDuration::Seconds(10));
+        const auto& request = starts.front();
+        const auto& tasks = request->Get()->Record.GetTasks();
+        UNIT_ASSERT_GT(tasks.size(), 1);
+
+        const auto executer = request->Sender;
+        const auto nodeIndex = request->GetRecipientRewrite().NodeId() - runtime.GetFirstNodeId();
+        const auto computeActor = runtime.AllocateEdgeActor(nodeIndex);
+        auto reply = MakeHolder<TEvKqpNode::TEvStartKqpTasksResponse>();
+        reply->Record.SetTxId(request->Get()->Record.GetTxId());
+        auto* started = reply->Record.AddStartedTasks();
+        started->SetTaskId(tasks[0].GetId());
+        ActorIdToProto(computeActor, started->MutableActorId());
+        for (int i = 1; i < tasks.size(); ++i) {
+            auto* failed = reply->Record.AddNotStartedTasks();
+            failed->SetTaskId(tasks[i].GetId());
+            failed->SetReason(NKikimrKqp::TEvStartKqpTasksResponse::INTERNAL_ERROR);
+            failed->SetRequestId(request->Cookie);
+        }
+        runtime.Send(new IEventHandle(executer, request->Recipient, reply.Release(), 0, request->Cookie), nodeIndex, true);
+
+        auto abort = runtime.GrabEdgeEventRethrow<TEvKqp::TEvAbortExecution>(computeActor, TDuration::MilliSeconds(100));
+        UNIT_ASSERT_C(abort, "The executer must abort the actor from the mixed start reply");
+        UNIT_ASSERT_VALUES_EQUAL(abort->Sender, executer);
+        UNIT_ASSERT_EQUAL(abort->Get()->Record.GetStatusCode(), NYql::NDqProto::StatusIds::INTERNAL_ERROR);
+        UNIT_ASSERT_C(!runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(client, TDuration::MilliSeconds(100)),
+            "The executer must wait for the started actor's final state");
+
+        auto state = MakeHolder<NYql::NDq::TEvDqCompute::TEvState>();
+        state->Record.SetTaskId(tasks[0].GetId());
+        state->Record.SetState(NYql::NDqProto::COMPUTE_STATE_FAILURE);
+        runtime.Send(new IEventHandle(executer, computeActor, state.Release()), nodeIndex, true);
+        auto result = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(client, TDuration::MilliSeconds(100));
+        UNIT_ASSERT_C(result, "The executer waited for tasks that never started");
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetYdbStatus(), Ydb::StatusIds::INTERNAL_ERROR);
+    }
 
     /* Scenario:
         - Start query execution and receive TEvTxRequest.
@@ -68,6 +303,146 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
 
         auto result = runtime.WaitFuture(future);
         UNIT_ASSERT(!result.IsSuccess());
+    }
+
+    Y_UNIT_TEST(ResultChannelFlowControlSmoke) {
+        TKikimrSettings settings = TKikimrSettings().SetUseRealThreads(false);
+
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.RunCall([&] { return kikimr.GetQueryClient(); });
+
+        auto result = kikimr.RunCall([&] {
+            return db.ExecuteQuery("SELECT * FROM `/Root/EightShard`;",
+                NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        });
+
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).RowsCount(), 24);
+    }
+
+    Y_UNIT_TEST_TWIN(ResultChannelFlowControlPauseResume, ClientStats) {
+        TKikimrSettings settings = TKikimrSettings().SetUseRealThreads(false);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableKqpRuntimeStats(true);
+
+        TKikimrRunner kikimr(settings);
+        const ui32 totalRows = 2000;
+        kikimr.RunCall([&] { CreateManyShardsTable(kikimr, totalRows, 50, 20); return true; });
+
+        auto client = kikimr.RunCall([&] { return kikimr.GetTableClient(); });
+        auto session = kikimr.RunCall([&] { return client.CreateSession().GetValueSync().GetSession(); });
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto sender = runtime.AllocateEdgeActor();
+
+        TActorId executerId;
+        THashSet<ui32> pausedChannels;
+        bool resuming = false;
+        ui64 rowsWhilePaused = 0;
+        ui64 rowsAfterResume = 0;
+        auto streamSender = runtime.AllocateEdgeActor();
+        ui64 queryStatsReports = 0;
+        runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvKqp::TEvCurrentQueryStats::EventType) {
+                const auto& msg = *ev->Get<TEvKqp::TEvCurrentQueryStats>();
+                if (msg.SessionId == session.GetId().c_str()) {
+                    ++queryStatsReports;
+                }
+            }
+            if (ev->GetTypeRewrite() == TEvKqpExecuter::TEvStreamData::EventType && ev->Recipient == streamSender) {
+                auto& record = ev->Get<TEvKqpExecuter::TEvStreamData>()->Record;
+                auto resp = MakeHolder<TEvKqpExecuter::TEvStreamDataAck>(record.GetSeqNo(), record.GetChannelId());
+                resp->Record.SetEnough(false);
+
+                executerId = ev->Sender;
+                if (!resuming) {
+                    pausedChannels.insert(record.GetChannelId());
+                    rowsWhilePaused += record.GetResultSet().rows().size();
+                    resp->Record.SetFreeSpace(-1);
+                } else {
+                    rowsAfterResume += record.GetResultSet().rows().size();
+                    resp->Record.SetFreeSpace(100_MB);
+                }
+
+                runtime.Send(new IEventHandle(ev->Sender, sender, resp.Release()));
+                return TTestActorRuntime::EEventAction::DROP;
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        auto request = NDataShard::NKqpHelpers::MakeStreamRequest(
+            streamSender, "SELECT * FROM `/Root/ManyShardsTable`;", false);
+        request->Record.MutableRequest()->SetSessionId(session.GetId().c_str());
+        request->Record.MutableRequest()->SetDatabase("/Root");
+        request->Record.MutableRequest()->SetKeepSession(true);
+        if (ClientStats) {
+            request->Record.MutableRequest()->SetCollectStats(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_BASIC);
+            request->SetProgressStatsPeriod(TDuration::MilliSeconds(1));
+        }
+        NDataShard::NKqpHelpers::SendRequest(runtime, streamSender, std::move(request));
+
+        runtime.WaitFor("paused result channel", [&] { return !pausedChannels.empty(); });
+        runtime.SimulateSleep(TDuration::Seconds(2));
+        UNIT_ASSERT_GE(queryStatsReports, 1);
+        runtime.SimulateSleep(TDuration::Seconds(33));
+        UNIT_ASSERT_GE(queryStatsReports, 2);
+        UNIT_ASSERT(!pausedChannels.empty());
+        UNIT_ASSERT_LT_C(rowsWhilePaused, totalRows,
+            "not all rows should be delivered while every result channel is paused");
+
+        resuming = true;
+        // StreamExecuteScanQuery historically resumes with ChannelId=0 while result channel ids start from 1.
+        auto resumeAck = MakeHolder<TEvKqpExecuter::TEvStreamDataAck>(0, 0);
+        resumeAck->Record.SetEnough(false);
+        resumeAck->Record.SetFreeSpace(100_MB);
+        runtime.Send(new IEventHandle(executerId, sender, resumeAck.Release()));
+
+        auto reply = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(streamSender);
+        UNIT_ASSERT_VALUES_EQUAL_C(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS,
+            reply->Get()->Record.GetResponse().DebugString());
+
+        UNIT_ASSERT_GT(rowsAfterResume, 0);
+        UNIT_ASSERT_VALUES_EQUAL(rowsWhilePaused + rowsAfterResume, totalRows);
+    }
+
+    Y_UNIT_TEST(LocalCAsDelayFirstStatsReport) {
+        using NYql::NDq::TEvDqCompute::TEvState;
+
+        auto settings = RemoteTaskSettings(1);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableKqpRuntimeStats(true);
+        TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+
+        // Keep the local compute actor waiting for input until its first stats report.
+        TBlockEvents<TEvKqpNode::TEvStartKqpTasksRequest> startRequests(runtime, [](const auto& ev) {
+            return ev->Sender.NodeId() != ev->GetRecipientRewrite().NodeId();
+        });
+        THashMap<TActorId, TInstant> helloTimes;
+        THashMap<TActorId, TInstant> firstReportTimes;
+        const auto observer = runtime.AddObserver<TEvState>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetState() == NYql::NDqProto::COMPUTE_STATE_EXECUTING) {
+                auto& times = record.HasStats() ? firstReportTimes : helloTimes;
+                times.emplace(ev->Sender, runtime.GetCurrentTime());
+            }
+        });
+
+        auto db = kikimr.RunCall([&] { return kikimr.GetQueryClient(); });
+        auto query = kikimr.RunInThreadPool([&] {
+            return db.ExecuteQuery("SELECT COUNT(*) FROM `/Root/EightShard`;",
+                NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        });
+        runtime.WaitFor("remote task start request", [&] { return !startRequests.empty(); }, TDuration::Seconds(10));
+        const auto& request = startRequests.front()->Get()->Record;
+        const auto& channel = request.GetTasks(0).GetOutputs(0).GetChannels(0);
+        const auto consumer = ActorIdFromProto(channel.GetDstEndpoint().GetActorId());
+        UNIT_ASSERT_VALUES_EQUAL(consumer.NodeId(), startRequests.front()->Sender.NodeId());
+
+        runtime.WaitFor("first stats from the idle local CA", [&] { return firstReportTimes.contains(consumer); },
+            CurrentQueryStatsReportInterval + TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(firstReportTimes.at(consumer) - helloTimes.at(consumer), CurrentQueryStatsReportInterval);
+
+        startRequests.Stop().Unblock();
+        auto result = runtime.WaitFuture(query);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 
     // TODO: Test shard write shuffle.
@@ -221,6 +596,292 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
                                    result.GetIssues().ToString());
         UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(),
                                     "Datashard program size limit exceeded");
+    }
+}
+
+Y_UNIT_TEST_SUITE(KqpCurrentExecutionStats) {
+
+using namespace NYql::NDqProto;
+
+    Y_UNIT_TEST(RuntimeStatsPreserveExistingReporting) {
+        for (bool enabled : {false, true}) {
+            for (bool streaming : {false, true}) {
+                for (auto progressPeriod : {TDuration::Zero(), TDuration::MilliSeconds(1), TDuration::Seconds(1)}) {
+                    TUserRequestContext context;
+                    context.CurrentQueryStatsInterval = enabled ? TDuration::Seconds(30) : TDuration::Zero();
+                    context.IsStreamingQuery = streaming;
+
+                    const auto settings = MakeStatsReportingSettings(context, progressPeriod);
+                    UNIT_ASSERT_VALUES_EQUAL(settings.CollectCurrentQueryStats, enabled);
+                    UNIT_ASSERT_VALUES_EQUAL(settings.WithProgressStats, progressPeriod != TDuration::Zero());
+                    UNIT_ASSERT_VALUES_EQUAL(settings.LocalReportStatsSettings.Defined(), enabled);
+                    if (enabled) {
+                        UNIT_ASSERT_VALUES_EQUAL(settings.LocalReportStatsSettings->MinInterval,
+                            progressPeriod ? progressPeriod : TDuration::Seconds(30));
+                        UNIT_ASSERT_VALUES_EQUAL(settings.LocalReportStatsSettings->MaxInterval, TDuration::Seconds(30));
+                        UNIT_ASSERT(settings.LocalReportStatsSettings->DelayFirstReport);
+                    }
+                    UNIT_ASSERT_VALUES_EQUAL(settings.RemoteReportStatsSettings.Defined(), streaming);
+                    if (streaming) {
+                        UNIT_ASSERT_VALUES_EQUAL(settings.RemoteReportStatsSettings->MinInterval, TDuration::Seconds(1));
+                        UNIT_ASSERT_VALUES_EQUAL(settings.RemoteReportStatsSettings->MaxInterval, TDuration::Seconds(5));
+                    }
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(CurrentQueryStatsPublisherReportsRateAndStaleness) {
+        TCurrentQueryStatsPublisher publisher(TMonotonic::Seconds(10), TDuration::Seconds(30));
+        TCurrentExecStatsReport report;
+        report.Stats.ReadIngressBytes = 600;
+        report.SequenceNo = 1;
+
+        UNIT_ASSERT(publisher.Update(report));
+        auto first = publisher.Publish(TMonotonic::Seconds(30));
+        UNIT_ASSERT(first);
+        UNIT_ASSERT(!first->Stats.ReadIngressBytesRate);
+        UNIT_ASSERT(first->ScheduleNextPublish);
+
+        auto stale = publisher.Publish(TMonotonic::Seconds(60));
+        UNIT_ASSERT(stale);
+        UNIT_ASSERT(!stale->Stats.ReadIngressBytesRate);
+        UNIT_ASSERT(!stale->ScheduleNextPublish);
+
+        report.SequenceNo = 2;
+        UNIT_ASSERT(publisher.Update(report));
+        auto zero = publisher.Publish(TMonotonic::Seconds(90));
+        UNIT_ASSERT(zero);
+        UNIT_ASSERT(zero->Stats.ReadIngressBytesRate);
+        UNIT_ASSERT_VALUES_EQUAL(*zero->Stats.ReadIngressBytesRate, 0);
+
+        report.Stats.ReadIngressBytes = 1200;
+        report.SequenceNo = 3;
+        UNIT_ASSERT(publisher.Update(report));
+        auto rate = publisher.Publish(TMonotonic::Seconds(120));
+        UNIT_ASSERT(rate);
+        UNIT_ASSERT(rate->Stats.ReadIngressBytesRate);
+        UNIT_ASSERT_VALUES_EQUAL(*rate->Stats.ReadIngressBytesRate, 20);
+    }
+
+TDqComputeActorStats MakeReport(ui64 taskId, ui64 cpu, ui64 memory, ui64 tableBytes, ui64 sourceBytes) {
+    TDqComputeActorStats report;
+    report.SetMemoryUsage(memory);
+    auto& task = *report.AddTasks();
+    task.SetTaskId(taskId);
+    task.SetCpuTimeUs(cpu);
+    task.SetIngressBytes(sourceBytes);
+    auto& table = *task.AddTables();
+    table.SetTablePath("/Root/Table");
+    table.SetReadBytes(tableBytes);
+    return report;
+}
+
+    void Init(TQueryExecutionStats& stats) {
+    stats.TaskCount = 2;
+    stats.TaskCount4 = 4;
+    stats.ComputeCpuTimeUs.Resize(4);
+    stats.StartTs = TInstant::Seconds(10);
+    }
+
+    Y_UNIT_TEST(RuntimeStatsAreDisabledByDefault) {
+        TQueryExecutionStats stats(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_NONE, nullptr, nullptr, 0);
+        Init(stats);
+        stats.UpdateTaskStats(1, 1, MakeReport(1, 100, 4096, 1000, 700), nullptr, COMPUTE_STATE_EXECUTING, TDuration::Max());
+
+        const auto snapshot = stats.GetCurrentQueryResources();
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.CpuTimeUs, 100);
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.ComputeMemoryBytes, 0);
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.ReadIngressBytes, 0);
+    }
+
+    Y_UNIT_TEST(CollectWithoutFullProfile) {
+        for (auto mode : {Ydb::Table::QueryStatsCollection::STATS_COLLECTION_NONE,
+                          Ydb::Table::QueryStatsCollection::STATS_COLLECTION_BASIC}) {
+            TQueryExecutionStats stats(mode, nullptr, nullptr, 0, true);
+            Init(stats);
+            auto first = MakeReport(1, 100, 4096, 1000, 700);
+            auto second = MakeReport(2, 200, 8192, 2000, 1400);
+            stats.UpdateTaskStats(1, 1, first, nullptr, COMPUTE_STATE_EXECUTING, TDuration::Max());
+            stats.UpdateTaskStats(2, 2, second, nullptr, COMPUTE_STATE_EXECUTING, TDuration::Max());
+            stats.UpdateTaskStats(1, 1, first, nullptr, COMPUTE_STATE_EXECUTING, TDuration::Max());
+            stats.StorageCpuTimeUs = 50;
+            auto snapshot = stats.GetCurrentQueryResources();
+            UNIT_ASSERT_VALUES_EQUAL(snapshot.CpuTimeUs, 350);
+            UNIT_ASSERT_VALUES_EQUAL(snapshot.ComputeMemoryBytes, 12288);
+            UNIT_ASSERT_VALUES_EQUAL(snapshot.ReadIngressBytes, 2100);
+            UNIT_ASSERT(stats.StageStats.empty());
+
+            first.SetMemoryUsage(0);
+            first.MutableTasks(0)->SetCpuTimeUs(150);
+            stats.UpdateTaskStats(1, 1, first, nullptr, COMPUTE_STATE_EXECUTING, TDuration::Max());
+            snapshot = stats.GetCurrentQueryResources();
+            UNIT_ASSERT_VALUES_EQUAL(snapshot.ComputeMemoryBytes, 8192);
+            UNIT_ASSERT_VALUES_EQUAL(snapshot.CpuTimeUs, 400);
+
+            stats.UpdateTaskStats(2, 2, second, nullptr, COMPUTE_STATE_FINISHED, TDuration::Max());
+            snapshot = stats.GetCurrentQueryResources();
+            UNIT_ASSERT_VALUES_EQUAL(snapshot.ComputeMemoryBytes, 0);
+            UNIT_ASSERT_VALUES_EQUAL(snapshot.ReadIngressBytes, 2100);
+            UNIT_ASSERT_VALUES_EQUAL(snapshot.CpuTimeUs, 400);
+        }
+    }
+
+    Y_UNIT_TEST(ScanIngressUsesExistingStats) {
+        const TVector<IKqpGateway::TPhysicalTxData> transactions;
+        const IKqpGateway::TPhysicalTxData tx(nullptr, nullptr);
+        const NKikimrConfig::TTableServiceConfig::TAggregationConfig aggregation;
+        TKqpTasksGraph graph("/Root", transactions, nullptr, {}, aggregation, nullptr, {}, nullptr, false);
+        const NYql::NDq::TStageId stageId(0, 1);
+        graph.AddStageInfo(TStageInfo(stageId, 0, 0, TStageInfoMeta(tx)));
+        auto& stage = graph.GetStageInfo(stageId);
+        stage.Meta.TablePath = "/Root/Table";
+        auto& task = graph.AddTask(stage);
+
+        for (auto kind : {ETableKind::Datashard, ETableKind::Olap, ETableKind::SysView}) {
+            stage.Meta.TableKind = kind;
+            for (bool scan : {false, true}) {
+                task.Meta.ScanTask = scan;
+                for (auto mode : {Ydb::Table::QueryStatsCollection::STATS_COLLECTION_NONE,
+                                  Ydb::Table::QueryStatsCollection::STATS_COLLECTION_BASIC,
+                                  Ydb::Table::QueryStatsCollection::STATS_COLLECTION_FULL,
+                                  Ydb::Table::QueryStatsCollection::STATS_COLLECTION_PROFILE}) {
+                    TQueryExecutionStats stats(mode, &graph, nullptr, 0, true);
+                    Init(stats);
+                    const bool scanActor = scan && kind != ETableKind::SysView;
+                    const ui64 sourceBytes = 700;
+                    const ui64 scanBytes = scanActor ? 1000 : 0;
+                    const auto ingressBytes = sourceBytes + (CollectFullStats(mode) ? scanBytes : 0);
+                    auto report = MakeReport(task.Id, 100, 4096, 1000, ingressBytes);
+                    auto& otherTable = *report.MutableTasks(0)->AddTables();
+                    otherTable.SetTablePath("/Root/Other");
+                    otherTable.SetReadBytes(sourceBytes);
+                    stats.UpdateTaskStats(1, task.Id, report, nullptr, COMPUTE_STATE_EXECUTING, TDuration::Max());
+                    stats.UpdateTaskStats(1, task.Id, report, nullptr, COMPUTE_STATE_FINISHED, TDuration::Max());
+                    UNIT_ASSERT_VALUES_EQUAL(stats.GetCurrentQueryResources().ReadIngressBytes, sourceBytes + scanBytes);
+                    UNIT_ASSERT_VALUES_EQUAL(stats.GetCurrentQueryResources().ComputeMemoryBytes, 0);
+                    UNIT_ASSERT_VALUES_EQUAL(stats.Tables.at("/Root/Table").ReadBytes.Sum, 1000);
+                    UNIT_ASSERT_VALUES_EQUAL(stats.Tables.at("/Root/Other").ReadBytes.Sum, sourceBytes);
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(UpdateTotalsFromPartialReports) {
+        TQueryExecutionStats stats(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_NONE, nullptr, nullptr, 0, true);
+        Init(stats);
+        auto first = MakeReport(1, 100, 4096, 1000, 700);
+        auto* extra = first.MutableTasks(0)->AddTables();
+        extra->SetTablePath("/Root/Other");
+        extra->SetReadBytes(500);
+        auto second = MakeReport(2, 200, 8192, 2000, 1400);
+        stats.UpdateTaskStats(1, 1, first, nullptr, COMPUTE_STATE_EXECUTING, TDuration::Max());
+        stats.UpdateTaskStats(2, 2, second, nullptr, COMPUTE_STATE_EXECUTING, TDuration::Max());
+
+        first.MutableTasks(0)->MutableTables()->RemoveLast();
+        first.MutableTasks(0)->MutableTables(0)->SetReadBytes(1500);
+        first.MutableTasks(0)->SetIngressBytes(900);
+        first.SetMemoryUsage(2048);
+        stats.UpdateTaskStats(1, 1, first, nullptr, COMPUTE_STATE_EXECUTING, TDuration::Max());
+        stats.UpdateTaskStats(1, 1, first, nullptr, COMPUTE_STATE_EXECUTING, TDuration::Max());
+        auto snapshot = stats.GetCurrentQueryResources();
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.ReadIngressBytes, 2300);
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.ComputeMemoryBytes, 10240);
+
+        first.MutableTasks(0)->MutableTables(0)->SetReadBytes(0);
+        first.MutableTasks(0)->SetIngressBytes(0);
+        first.SetMemoryUsage(0);
+        stats.UpdateTaskStats(1, 1, first, nullptr, COMPUTE_STATE_EXECUTING, TDuration::Max());
+        snapshot = stats.GetCurrentQueryResources();
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.ReadIngressBytes, 2300);
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.ComputeMemoryBytes, 8192);
+
+        auto storage = MakeReport(0, 0, 0, 300, 0);
+        stats.UpdateTaskStats(1, 0, storage, nullptr, COMPUTE_STATE_FINISHED, TDuration::Max());
+        stats.UpdateTaskStats(1, 0, storage, nullptr, COMPUTE_STATE_FINISHED, TDuration::Max());
+        stats.UpdateTaskStats(2, 2, TDqComputeActorStats{}, nullptr, COMPUTE_STATE_FAILURE, TDuration::Max());
+        snapshot = stats.GetCurrentQueryResources();
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.ReadIngressBytes, 2300);
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.ComputeMemoryBytes, 0);
+    }
+
+    Y_UNIT_TEST(FinalReportReleasesMemoryWithoutProgressDelivery) {
+        TQueryExecutionStats stats(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_NONE, nullptr, nullptr, 0, true);
+        Init(stats);
+        auto report = MakeReport(1, 100, 4096, 1000, 700);
+        stats.UpdateTaskStats(1, 1, report, nullptr, COMPUTE_STATE_EXECUTING, TDuration::Max());
+        const auto progress = stats.TakeCurrentStats();
+        stats.UpdateTaskStats(1, 1, report, nullptr, COMPUTE_STATE_FINISHED, TDuration::Max());
+        const auto final = stats.TakeCurrentStats(true);
+        UNIT_ASSERT_GT(final.SequenceNo, progress.SequenceNo);
+        TCurrentQueryStats query;
+        TCurrentQueryStats::TSourceState source;
+        query.Update(source, final);
+        UNIT_ASSERT_VALUES_EQUAL(query.Get()->ComputeMemoryBytes, 0);
+        UNIT_ASSERT_VALUES_EQUAL(query.Get()->CpuTimeUs, 100);
+    }
+
+    Y_UNIT_TEST(AggregatePhysicalExecutions) {
+        TCurrentQueryStats query;
+        UNIT_ASSERT(!query.Get());
+        TQueryExecutionStats first(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_NONE, nullptr, nullptr, 0, true);
+        TQueryExecutionStats second(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_NONE, nullptr, nullptr, 0, true);
+        Init(first);
+        Init(second);
+        auto report = MakeReport(1, 100, 4096, 1000, 700);
+        first.UpdateTaskStats(1, 1, report, nullptr, COMPUTE_STATE_EXECUTING, TDuration::Max());
+        TCurrentQueryStats::TSourceState firstSource, secondSource, thirdSource;
+        query.Update(firstSource, first.TakeCurrentStats());
+        query.Update(firstSource, first.TakeCurrentStats());
+        second.UpdateTaskStats(1, 1, report, nullptr, COMPUTE_STATE_EXECUTING, TDuration::Max());
+        query.Update(secondSource, second.TakeCurrentStats());
+        UNIT_ASSERT_VALUES_EQUAL(query.Get()->CpuTimeUs, 200);
+        UNIT_ASSERT_VALUES_EQUAL(query.Get()->ComputeMemoryBytes, 8192);
+        UNIT_ASSERT_VALUES_EQUAL(query.Get()->ReadIngressBytes, 1400);
+        query.Update(firstSource, first.TakeCurrentStats(true));
+        UNIT_ASSERT_VALUES_EQUAL(query.Get()->ComputeMemoryBytes, 4096);
+        query.Update(secondSource, second.TakeCurrentStats(true));
+        UNIT_ASSERT_VALUES_EQUAL(query.Get()->ComputeMemoryBytes, 0);
+        UNIT_ASSERT_VALUES_EQUAL(query.Get()->CpuTimeUs, 200);
+        TQueryExecutionStats third(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_NONE, nullptr, nullptr, 0, true);
+        Init(third);
+        third.UpdateTaskStats(1, 1, report, nullptr, COMPUTE_STATE_EXECUTING, TDuration::Max());
+        query.Update(thirdSource, third.TakeCurrentStats());
+        UNIT_ASSERT_VALUES_EQUAL(query.Get()->CpuTimeUs, 300);
+        UNIT_ASSERT_VALUES_EQUAL(query.Get()->ComputeMemoryBytes, 4096);
+    }
+
+    Y_UNIT_TEST(FinishedSourceAcceptsNewExecutionSequence) {
+        TCurrentQueryStats query;
+        TCurrentQueryStats::TSourceState source;
+
+        TQueryExecutionStats first(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_NONE, nullptr, nullptr, 0, true);
+        Init(first);
+        auto report = MakeReport(1, 100, 4096, 1000, 700);
+        first.UpdateTaskStats(1, 1, report, nullptr, COMPUTE_STATE_EXECUTING, TDuration::Max());
+        UNIT_ASSERT(query.Update(source, first.TakeCurrentStats()));
+        UNIT_ASSERT(query.Finish(source));
+
+        TQueryExecutionStats second(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_NONE, nullptr, nullptr, 0, true);
+        Init(second);
+        second.UpdateTaskStats(1, 1, report, nullptr, COMPUTE_STATE_EXECUTING, TDuration::Max());
+        const auto next = second.TakeCurrentStats();
+        UNIT_ASSERT_VALUES_EQUAL(next.SequenceNo, 1);
+        UNIT_ASSERT(query.Update(source, next));
+        UNIT_ASSERT_VALUES_EQUAL(query.Get()->CpuTimeUs, 200);
+        UNIT_ASSERT_VALUES_EQUAL(query.Get()->ComputeMemoryBytes, 4096);
+    }
+
+    Y_UNIT_TEST(FailureWithoutTaskStatsReleasesMemory) {
+        TQueryExecutionStats stats(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_BASIC, nullptr, nullptr, 0, true);
+        Init(stats);
+        auto report = MakeReport(1, 100, 4096, 1000, 700);
+        stats.UpdateTaskStats(1, 1, report, nullptr, COMPUTE_STATE_EXECUTING, TDuration::Max());
+        stats.UpdateTaskStats(1, 1, TDqComputeActorStats{}, nullptr, COMPUTE_STATE_FAILURE, TDuration::Max());
+        const auto snapshot = stats.GetCurrentQueryResources();
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.ComputeMemoryBytes, 0);
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.CpuTimeUs, 100);
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.ReadIngressBytes, 700);
     }
 }
 

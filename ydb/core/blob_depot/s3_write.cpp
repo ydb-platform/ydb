@@ -8,30 +8,35 @@ namespace NKikimr::NBlobDepot {
     using TS3Manager = TBlobDepot::TS3Manager;
 
     class TS3Manager::TTxPrepareWriteS3 : public NTabletFlatExecutor::TTransactionBase<TBlobDepot> {
-        const ui32 NodeId;
         const ui64 AgentInstanceId;
         std::unique_ptr<TEvBlobDepot::TEvPrepareWriteS3::THandle> Request;
         std::unique_ptr<IEventHandle> Response;
+        const ui32 ReservedSlots;
         ui32 AllocatedLocatorCount = 0;
 
     public:
         TTxType GetTxType() const override { return NKikimrBlobDepot::TXTYPE_PREPARE_WRITE_S3; }
 
-        TTxPrepareWriteS3(TBlobDepot *self, TAgent& agent, std::unique_ptr<TEvBlobDepot::TEvPrepareWriteS3::THandle> request)
-            : TTransactionBase(self)
-            , NodeId(agent.Connection->NodeId)
+        TTxPrepareWriteS3(TBlobDepot *self, TAgent& agent,
+                std::unique_ptr<TEvBlobDepot::TEvPrepareWriteS3::THandle> request, ui32 reservedSlots)
+            : TTransactionBase(self, std::move(request->TraceId))
             , AgentInstanceId(*agent.AgentInstanceId)
             , Request(std::move(request))
+            , ReservedSlots(reservedSlots)
         {}
 
         bool Execute(TTransactionContext& txc, const TActorContext&) override {
-            AllocatedLocatorCount = 0;
-
-            TAgent& agent = Self->GetAgent(NodeId);
-            if (!agent.Connection || agent.AgentInstanceId != AgentInstanceId) {
-                // agent has been disconnected while transaction was in queue -- do nothing
+            // The response is addressed back through the pipe server this request arrived on (MakeResponseFor uses
+            // Request->Recipient as the sender), and the agent drops any response that does not come from its
+            // current pipe server. Matching NodeId and AgentInstanceId is not enough: a transient disconnect and
+            // reconnect of the same agent instance keeps both, and we would then allocate locators that the agent
+            // never hears about and therefore never commits or discards -- leaking a tablet-wide write slot.
+            TAgent *agentPtr = Self->FindAgent(Request->Recipient);
+            if (!agentPtr || agentPtr->AgentInstanceId != AgentInstanceId) {
+                // the connection this request arrived on is gone -- do nothing
                 return true;
             }
+            TAgent& agent = *agentPtr;
 
             if (!Self->Data->LoadMissingKeys(Request->Get()->Record, txc)) {
                 // we haven't loaded all of the required keys
@@ -51,15 +56,19 @@ namespace NKikimr::NBlobDepot {
                     // basic checks have failed (blocked, item was deleted, or something else)
                     responseItem->SetStatus(status);
                     responseItem->SetErrorReason(error);
+                } else if (AllocatedLocatorCount == ReservedSlots) {
+                    responseItem->SetStatus(NKikimrProto::TRYLATER);
+                    responseItem->SetErrorReason("S3 write slots exhausted; retry this item after committing or discarding the prepared items");
                 } else {
                     responseItem->SetStatus(NKikimrProto::OK);
 
                     const TS3Locator locator = Self->S3Manager->AllocateS3Locator(item.GetLen());
                     locator.ToProto(responseItem->MutableS3Locator());
 
-                    // we put it here until operation is completed; if tablet restarts and operation fails, then this
-                    // key will be deleted; we also rewrite spoiled locator because Len is different
-                    db.Table<Schema::TrashS3>().Key(locator.Generation, locator.KeyId).Update<Schema::TrashS3::Len>(locator.Len);
+                    // A restart or agent disconnect can race an already dispatched PUT.
+                    using T = Schema::TrashS3;
+                    db.Table<T>().Key(locator.Generation, locator.KeyId).Update(
+                        NIceDb::TUpdate<T::Len>(locator.Len), NIceDb::TUpdate<T::UnfinishedAgentPut>(true));
 
                     const bool inserted = agent.S3WritesInFlight.insert(locator).second;
                     Y_ABORT_UNLESS(inserted);
@@ -99,11 +108,13 @@ namespace NKikimr::NBlobDepot {
         }
 
         void Complete(const TActorContext&) override {
-            if (AllocatedLocatorCount) {
-                Self->S3Manager->OnS3WriteInFlightAdded(AllocatedLocatorCount);
-            }
             if (Response) {
                 TActivationContext::Send(Response.release());
+            }
+            // Allocated slots belong to the pipe and may already have been released on disconnect.
+            // The transaction owns the rest, including all reservations when its pipe disappeared before Execute.
+            if (ReservedSlots > AllocatedLocatorCount) {
+                Self->S3Manager->OnS3WritesInFlightAbandoned(ReservedSlots - AllocatedLocatorCount);
             }
         }
     };
@@ -121,6 +132,19 @@ namespace NKikimr::NBlobDepot {
     }
 
     void TS3Manager::HandlePrepareWriteS3(TEvBlobDepot::TEvPrepareWriteS3::TPtr ev) {
+        if (Self->IsDataCoolingEnabled()) {
+            auto [response, record] = TEvBlobDepot::MakeResponseFor(*ev);
+            for (size_t i = 0; i < ev->Get()->Record.ItemsSize(); ++i) {
+                auto *item = record->AddItems();
+                item->SetStatus(NKikimrProto::ERROR);
+                item->SetErrorReason("Async S3 uses tablet-side uploads");
+            }
+            TActivationContext::Send(response.release());
+            return;
+        }
+
+        ApplyMaxWritesInFlight();
+
         const TMonotonic now = TActivationContext::Monotonic();
         const bool timeThrottled = now < PutThrottleUntil;
         const bool concurrencyThrottled = S3WritesInFlight >= CurrentMaxWritesInFlight;
@@ -145,15 +169,23 @@ namespace NKikimr::NBlobDepot {
         }
 
         auto& agent = Self->GetAgent(ev->Recipient);
+        StartPrepareWriteS3(agent, std::move(ev));
+    }
 
+    void TS3Manager::StartPrepareWriteS3(TAgent& agent, TEvBlobDepot::TEvPrepareWriteS3::TPtr ev) {
         YDB_LOG_DEBUG_COMP(BLOB_DEPOT, "TEvPrepareWriteS3",
             {"marker", "BDTS07"},
             {"id", Self->GetLogId()},
             {"agentId", agent.Connection->NodeId},
             {"msg", ev->Get()->Record});
 
+        // Execute can enqueue the transaction, especially when a commit is draining the prepare queue.
+        // Charge each potential locator before handing the request to the executor.
+        Y_DEBUG_ABORT_UNLESS(S3WritesInFlight < CurrentMaxWritesInFlight);
+        const ui32 slots = Min<ui32>(ev->Get()->Record.ItemsSize(), CurrentMaxWritesInFlight - S3WritesInFlight);
+        OnS3WriteInFlightAdded(slots);
         Self->Execute(std::make_unique<TTxPrepareWriteS3>(Self, agent,
-            std::unique_ptr<TEvBlobDepot::TEvPrepareWriteS3::THandle>(ev.Release())));
+            std::unique_ptr<TEvBlobDepot::TEvPrepareWriteS3::THandle>(ev.Release()), slots));
     }
 
     void TS3Manager::NotifyPutSlowDown() {
@@ -202,21 +234,57 @@ namespace NKikimr::NBlobDepot {
             return;
         }
 
+        ApplyMaxWritesInFlight();
+
         while (!PendingPrepareWrites.empty() && S3WritesInFlight < CurrentMaxWritesInFlight) {
             auto ev = std::move(PendingPrepareWrites.front());
             PendingPrepareWrites.pop_front();
 
-            auto& agent = Self->GetAgent(ev->Recipient);
-            YDB_LOG_DEBUG_COMP(BLOB_DEPOT, "TEvPrepareWriteS3",
-                {"marker", "BDTS07"},
-                {"id", Self->GetLogId()},
-                {"agentId", agent.Connection->NodeId},
-                {"msg", ev->Get()->Record});
+            // the pipe server this request came through may have vanished (or have been superseded by a newer
+            // connection of the same agent) while the request was sitting in the queue -- there is no one to answer
+            // to anymore, so just drop it
+            TAgent *agent = Self->FindAgent(ev->Recipient);
+            if (!agent) {
+                YDB_LOG_DEBUG_COMP(BLOB_DEPOT, "dropping queued TEvPrepareWriteS3 of a disconnected agent",
+                    {"marker", "BDTS37"},
+                    {"id", Self->GetLogId()},
+                    {"pipeServerId", ev->Recipient},
+                    {"sender", ev->Sender});
+                continue;
+            }
 
-            Self->Execute(std::make_unique<TTxPrepareWriteS3>(Self, agent,
-                std::unique_ptr<TEvBlobDepot::TEvPrepareWriteS3::THandle>(ev.Release())));
+            StartPrepareWriteS3(*agent, std::move(ev));
         }
         Self->TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_S3_PUT_PENDING_QUEUE_SIZE] = PendingPrepareWrites.size();
+    }
+
+    void TS3Manager::DropPendingPrepareWrites(const TActorId& pipeServerId) {
+        if (PendingPrepareWrites.empty()) {
+            return;
+        }
+
+        std::deque<TEvBlobDepot::TEvPrepareWriteS3::TPtr> remain;
+        size_t numDropped = 0;
+        for (auto& ev : PendingPrepareWrites) {
+            if (ev->Recipient == pipeServerId) {
+                ++numDropped;
+            } else {
+                remain.push_back(std::move(ev));
+            }
+        }
+        // every kept item has already been moved into `remain`, so the swap has to happen unconditionally
+        PendingPrepareWrites.swap(remain);
+        if (!numDropped) {
+            return;
+        }
+        Self->TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_S3_PUT_PENDING_QUEUE_SIZE] = PendingPrepareWrites.size();
+
+        YDB_LOG_DEBUG_COMP(BLOB_DEPOT, "dropped queued TEvPrepareWriteS3 on pipe server disconnect",
+            {"marker", "BDTS38"},
+            {"id", Self->GetLogId()},
+            {"pipeServerId", pipeServerId},
+            {"numDropped", numDropped},
+            {"queueSize", PendingPrepareWrites.size()});
     }
 
     void TS3Manager::OnS3WriteInFlightAdded(ui32 count) {
@@ -229,18 +297,29 @@ namespace NKikimr::NBlobDepot {
         --S3WritesInFlight;
         Self->TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_S3_PUT_WRITES_IN_FLIGHT] = S3WritesInFlight;
 
-        if (success && CurrentMaxWritesInFlight < MaxWritesInFlight) {
+        const ui32 maxWritesInFlight = MaxWritesInFlight();
+        if (success && CurrentMaxWritesInFlight < maxWritesInFlight) {
             if (++ConsecutiveSuccessfulWriteBatches >= SuccessesPerWriteConcurrencyStepUp) {
                 ConsecutiveSuccessfulWriteBatches = 0;
                 ++CurrentMaxWritesInFlight;
-                if (CurrentMaxWritesInFlight >= MaxWritesInFlight) {
-                    CurrentMaxWritesInFlight = MaxWritesInFlight;
+                if (CurrentMaxWritesInFlight >= maxWritesInFlight) {
+                    CurrentMaxWritesInFlight = maxWritesInFlight;
                     PutBackoff.Reset();
                 }
+
                 Self->TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_S3_PUT_MAX_WRITES_IN_FLIGHT] = CurrentMaxWritesInFlight;
             }
         }
 
+        RunPendingPrepareWritesIfPossible();
+    }
+
+    void TS3Manager::OnS3WritesInFlightAbandoned(ui32 count) {
+        Y_ABORT_UNLESS(S3WritesInFlight >= count);
+        S3WritesInFlight -= count;
+        Self->TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_S3_PUT_WRITES_IN_FLIGHT] = S3WritesInFlight;
+
+        // these writes never completed, so the concurrency step-up logic must not treat them as successful batches
         RunPendingPrepareWritesIfPossible();
     }
 

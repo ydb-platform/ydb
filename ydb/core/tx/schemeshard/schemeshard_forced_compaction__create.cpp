@@ -1,7 +1,10 @@
 #include "schemeshard_forced_compaction.h"
 #include "schemeshard_impl.h"
 
-#define LOG_D(stream) LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "[" << Self->SelfTabletId() << "][ForcedCompaction] " << stream)
+#include <ydb/library/actors/core/log.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
+
 
 namespace NKikimr::NSchemeShard {
 
@@ -20,7 +23,10 @@ struct TSchemeShard::TForcedCompaction::TTxCreate: public TRwTxBase {
     void DoExecute(TTransactionContext &txc, const TActorContext &ctx) override {
         const auto& request = Request->Get()->Record;
         const auto& settings = request.GetSettings();
-        LOG_D("TForcedCompaction::TTxCreate DoExecute " << request.ShortDebugString());
+        YDB_LOG_DEBUG_CTX(ctx, "[ForcedCompaction] TForcedCompaction::TTxCreate DoExecute",
+            {"schemeshard", Self->SelfTabletId()},
+            {"request", request.ShortDebugString()},
+        );
 
         auto response = MakeHolder<TEvForcedCompaction::TEvCreateResponse>(Request->Get()->Record.GetTxId());
 
@@ -81,9 +87,7 @@ struct TSchemeShard::TForcedCompaction::TTxCreate: public TRwTxBase {
         }
 
         if (tablePath.Base()->IsColumnTable()) {
-            if (settings.cascade()) {
-                return Reply(std::move(response), Ydb::StatusIds::BAD_REQUEST, "Cascade compaction is not supported for column tables");
-            }
+            // no index impl tables to cascade into: CASCADE makes the shards rewrite the portions to the current schema
             // Only standalone column tables are supported. Tables that belong to a column store share
             // their shards, so forced compaction of a single such table is not supported (and enumerating
             // its owned shards below would fail).
@@ -200,7 +204,10 @@ struct TSchemeShard::TForcedCompaction::TTxCreate: public TRwTxBase {
     }
 
     void DoComplete(const TActorContext &ctx) override {
-        LOG_D("TForcedCompaction::TTxCreate DoComplete " << Request->Get()->Record.ShortDebugString());
+        YDB_LOG_DEBUG_CTX(ctx, "[ForcedCompaction] TForcedCompaction::TTxCreate DoComplete",
+            {"schemeshard", Self->SelfTabletId()},
+            {"request", Request->Get()->Record.ShortDebugString()},
+        );
         Self->ScheduleForcedCompactionProgress(ctx);
         SideEffects.ApplyOnComplete(Self, ctx);
     }
@@ -232,3 +239,5 @@ ITransaction* TSchemeShard::CreateTxCreateForcedCompaction(TEvForcedCompaction::
 }
 
 } // namespace NKikimr::NSchemeShard
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

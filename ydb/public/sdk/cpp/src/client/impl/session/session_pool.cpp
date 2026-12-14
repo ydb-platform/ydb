@@ -9,6 +9,8 @@
 
 #include <util/random/random.h>
 
+#include <algorithm>
+
 namespace NYdb::inline Dev {
 namespace NSessionPool {
 
@@ -58,6 +60,49 @@ bool IsSessionCloseRequested(const TStatus& status) {
 
     return false;
 }
+
+void TSessionCloseCommand::Execute(TKqpSessionCommon& session, ISessionClient* client) const {
+    // Count each session once; the first close reason wins.
+    if (Transition(session) && client && session.IsOwnedBySessionPool()) {
+        client->RecordSessionClosed(Reason);
+    }
+}
+
+namespace NSessionCloseCommands {
+
+namespace {
+
+template<EStatus Code>
+bool HasStatus(const TStatus& status) { return status.GetStatus() == Code; }
+
+bool IsBreakingTransport(const TStatus& status) {
+    const auto code = status.GetStatus();
+    return status.IsTransportError()
+        && code != EStatus::CLIENT_RESOURCE_EXHAUSTED
+        && code != EStatus::CLIENT_OUT_OF_RANGE;
+}
+
+using TStatusCloseCommand =
+    std::pair<std::function<bool(const TStatus&)>, const TSessionCloseCommand*>;
+
+} // namespace
+
+const TSessionCloseCommand* FromStatus(const TStatus& status) {
+    static const TStatusCloseCommand Commands[] = {
+        {&HasStatus<EStatus::CLIENT_DEADLINE_EXCEEDED>, &ClientTimeout},
+        {&HasStatus<EStatus::CLIENT_CANCELLED>, &ClientCancelled},
+        {&IsBreakingTransport, &TransportError},
+        {&HasStatus<EStatus::SESSION_BUSY>, &SessionBusy},
+        {&HasStatus<EStatus::BAD_SESSION>, &BadSession},
+        {&IsSessionCloseRequested, &SessionShutdown},
+    };
+    const auto command = std::ranges::find_if(
+        Commands,
+        [&status](const auto& entry) { return entry.first(status); });
+    return command == std::ranges::end(Commands) ? nullptr : command->second;
+}
+
+} // namespace NSessionCloseCommands
 
 TSessionPool::TWaitersQueue::TWaitersQueue(std::uint32_t maxQueueSize)
     : MaxQueueSize_(maxQueueSize)
@@ -121,7 +166,7 @@ void TSessionPool::ReplySessionToUser(
     std::unique_ptr<IGetSessionCtx> ctx)
 {
     Y_ABORT_UNLESS(session->GetState() == TKqpSessionCommon::S_IDLE);
-    session->MarkActive();
+    Y_ABORT_UNLESS(session->MarkActive());
     session->SetNeedUpdateActiveCounter(true);
     ctx->ReplySessionToUser(session);
 }
@@ -227,12 +272,19 @@ bool TSessionPool::ReturnSession(TKqpSessionCommon* impl, bool active) {
         if (Closed_)
             return false;
 
+        // Register before checking eligibility so shutdown cannot miss the pool.
+        impl->UpdateServerCloseHandler(this);
+        if (!impl->CanReturnToPool()) {
+            impl->UpdateServerCloseHandler(nullptr);
+            return false;
+        }
+
         if (auto maybeCtx = WaitersQueue_.TryGet()) {
+            impl->UpdateServerCloseHandler(nullptr);
             getSessionCtx = std::move(maybeCtx);
             if (!active)
                 IncrementActiveCounterUnsafe();
         } else {
-            impl->UpdateServerCloseHandler(this);
             Sessions_.emplace(std::make_pair(
                 impl->GetTimeToTouchFast(),
                 impl));
@@ -356,6 +408,7 @@ TPeriodicCb TSessionPool::CreatePeriodicTask(std::weak_ptr<ISessionClient> weakC
             for (auto& sessionImpl : sessionsToDelete) {
                 if (sessionImpl) {
                     Y_ABORT_UNLESS(sessionImpl->GetState() == TKqpSessionCommon::S_IDLE);
+                    NSessionCloseCommands::PoolIdleTimeout.Execute(*sessionImpl, strongClient.get());
                     CloseAndDeleteSession(std::move(sessionImpl), strongClient);
                 }
             }
@@ -386,7 +439,8 @@ std::int64_t TSessionPool::GetCurrentPoolSize() const {
     return Sessions_.size();
 }
 
-void TSessionPool::OnCloseSession(const TKqpSessionCommon* s, std::shared_ptr<ISessionClient> client) {
+void TSessionPool::OnCloseSession(const TKqpSessionCommon* s, std::shared_ptr<ISessionClient> client,
+    std::string_view reason) {
     std::unique_ptr<TKqpSessionCommon> session;
     {
         std::lock_guard guard(Mtx_);
@@ -407,7 +461,11 @@ void TSessionPool::OnCloseSession(const TKqpSessionCommon* s, std::shared_ptr<IS
     }
 
     if (session) {
+        // Shutdown records CloseRequested_ without changing the pooled IDLE state.
         Y_ABORT_UNLESS(session->GetState() == TKqpSessionCommon::S_IDLE);
+        if (session->MarkBroken()) {
+            RecordSessionClosed(reason);
+        }
         CloseAndDeleteSession(std::move(session), client);
     }
 }
@@ -436,6 +494,10 @@ void TSessionPool::SetStatCollector(NSdkStats::TStatCollector::TSessionPoolStatC
 
 void TSessionPool::RecordConnectionCreateTime(double seconds) {
     ExternalStatCollector_.RecordConnectionCreateTime(seconds);
+}
+
+void TSessionPool::RecordSessionClosed(std::string_view reason) {
+    ExternalStatCollector_.IncSessionClosed(reason);
 }
 
 void TSessionPool::UpdateStats() {

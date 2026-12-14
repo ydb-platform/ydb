@@ -1,7 +1,7 @@
 #include "yql_skiff_schema.h"
 
 #include <yql/essentials/providers/common/schema/parser/yql_type_parser.h>
-#include <yql/essentials/providers/common/codec/yql_codec_type_flags.h>
+#include <yql/essentials/providers/common/codec/type_flags/yql_codec_type_flags.h>
 #include <yql/essentials/public/udf/udf_data_type.h>
 
 #include <library/cpp/yson/node/node_io.h>
@@ -214,8 +214,17 @@ struct TSkiffTypeLoader {
         ythrow yexception() << "Unsupported type: Stream";
     }
     TMaybe<TType> LoadOptionalType(TType itemType, ui32 level) {
-        if (!(NativeYTTypesFlags & NTCF_COMPLEX) && level > 1) {
-            return NYT::TNode()("wire_type", "yson32");
+        if (!(NativeYTTypesFlags & NTCF_COMPLEX)) {
+            if (level > 1) {
+                return NYT::TNode()("wire_type", "yson32");
+            }
+
+            // Intended data loss in order to
+            // keep backward compatibility with existing tables
+            const auto* wireType = itemType.IsMap() ? itemType.AsMap().FindPtr("wire_type") : nullptr;
+            if (wireType && wireType->IsString() && wireType->AsString() == "nothing") {
+                return itemType;
+            }
         }
         return NYT::TNode()("wire_type", "variant8")("children", NYT::TNode()
                                                                      .Add(NYT::TNode()("wire_type", "nothing"))

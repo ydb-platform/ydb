@@ -45,6 +45,7 @@ namespace NKqp {
 
 struct TUserRequestContext;
 class TQueryData;
+class TCompileTrace;
 
 } // namespace NKqp
 
@@ -177,6 +178,11 @@ struct TKikimrQueryContext : TThrRefBase {
 
     NSQLTranslation::TTranslationSettings TranslationSettings;
 
+    // Spans of the query compilation, if it is traced.
+    TIntrusivePtr<NKikimr::NKqp::TCompileTrace> CompileTrace;
+
+    ~TKikimrQueryContext();
+
     void Reset();
 };
 
@@ -190,6 +196,9 @@ public:
     TKikimrTableMetadataPtr Metadata = nullptr;
     const TStructExprType* SchemeNode = nullptr;
     TMaybe<TString> RelativePath;
+
+    // These lambdas belong to the current query's expression context.
+    THashMap<TString, TExprNode::TPtr> DefaultExpressionLambdas;
 
     bool Load(TExprContext& ctx, bool withVirtualColumns = false);
     void ToYson(NYson::TYsonWriter& writer) const;
@@ -229,6 +238,7 @@ public:
         ETableType tableType = ETableType::Table, bool sysViewRewritten = false);
     TKikimrTableDescription& GetTable(const TString& cluster, const TString& table);
 
+    TKikimrTableDescription* EnsureTableExists(const TString& cluster, const TString& table, TPositionHandle pos, TExprContext& ctx);
     const TKikimrTableDescription* EnsureTableExists(const TString& cluster, const TString& table,
         TPositionHandle pos, TExprContext& ctx) const;
 
@@ -342,7 +352,7 @@ public:
         Closed = true;
     }
 
-    void Invalidate() {
+    virtual void Invalidate() {
         if (HasStarted()) {
             Invalidated = true;
         }
@@ -596,6 +606,11 @@ private:
     TIntrusivePtr<NKikimr::NKqp::TUserRequestContext> UserRequestContext;
     THolder<TVisitorTransformerBase> InternalTypeAnnTransformer;
 };
+
+// Compile generated expressions in the current query context before native
+// lowering, using the same validation and coercions as provider annotation.
+IGraphTransformer::TStatus CompileTableGeneratedColumnExpressions(TKikimrTableDescription& table,
+    const TString& cluster, TKikimrSessionContext& sessionCtx, TTypeAnnotationContext& typeCtx, TExprContext& ctx);
 
 TIntrusivePtr<IDataProvider> CreateKikimrDataSource(
     const NKikimr::NMiniKQL::IFunctionRegistry& functionRegistry,

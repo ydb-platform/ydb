@@ -1,8 +1,17 @@
+#include "generated_columns/default_column.h"
+#include "generated_columns/generated_column.h"
+#include "generated_columns/row_expression_dependencies.h"
 #include "yql_kikimr_provider_impl.h"
 #include "yql_kikimr_settings.h"
 #include "yql_kikimr_type_ann_pg.h"
 
+#include <ydb/core/base/appdata.h>
+#include <ydb/core/kqp/host/kqp_translate.h>
+#include <ydb/core/kqp/common/pg_policy/pg_policy.h>
+#include <ydb/core/kqp/query_data/kqp_query_data.h>
+
 #include <ydb/core/base/fulltext.h>
+#include <ydb/public/lib/scheme_types/scheme_type_id.h>
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/docapi/traits.h>
@@ -12,6 +21,7 @@
 #include <ydb/library/yql/dq/type_ann/dq_type_ann.h>
 #include <ydb/services/metadata/optimization/abstract.h>
 
+#include <yql/essentials/core/type_ann/type_ann_expr.h>
 #include <yql/essentials/core/type_ann/type_ann_impl.h>
 #include <yql/essentials/core/type_ann/type_ann_list.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
@@ -25,6 +35,7 @@
 
 #include <util/generic/is_in.h>
 
+#include <algorithm>
 #include <functional>
 
 namespace NYql {
@@ -52,6 +63,33 @@ static const TSet<TString> REPLICATION_AND_TRANSFER_SECRETS_SETTINGS = [] {
 // Its value must never be supplied by the user, so DML may not name it explicitly.
 bool IsSystemGeneratedColumn(const std::string_view name) {
     return name == NKikimr::NTableIndex::NFulltext::RowIdColumn;
+}
+
+bool CheckEqHeightHistogramColumnTypes(
+    const TVector<TString>& columnNames,
+    const TMap<TString, TKikimrColumnMetadata>& columns,
+    TPositionHandle pos,
+    TExprContext& ctx,
+    const TMap<TString, TKikimrColumnMetadata>* addedColumns = nullptr)
+{
+    for (const auto& name : columnNames) {
+        const auto* column = columns.FindPtr(name);
+        if (!column && addedColumns) {
+            column = addedColumns->FindPtr(name);
+        }
+        if (!column) {
+            ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
+                << "Statistics column: " << name << " was not found in the table"));
+            return false;
+        }
+        if (!NKikimr::NScheme::NTypeIds::IsPresortEncodable(column->TypeInfo.GetTypeId())) {
+            ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
+                << "EQ_HEIGHT_HISTOGRAM is not supported for column '" << name
+                << "' of type " << column->Type));
+            return false;
+        }
+    }
+    return true;
 }
 
 void MaybeAutoBindRowIdSequence(NYql::TKikimrTableMetadata& meta) {
@@ -174,6 +212,310 @@ bool ValidateInteger(TExprContext& ctx, const TMaybeNode<TExprBase>& value, TStr
     return true;
 }
 
+TString ColumnExpressionSubject(const TKikimrColumnMetadata& col) {
+    return col.DefaultExpression->IsGenerated()
+        ? TStringBuilder() << "Generated column " << col.Name << " expression"
+        : TStringBuilder() << "DEFAULT expression of column " << col.Name;
+}
+
+struct TColumnExpressionBatch {
+    TVector<const TKikimrColumnMetadata*> Columns;
+    TVector<TString> ColumnNames;
+    TVector<TString> Expressions;
+
+    void Add(const TString& name, const TKikimrColumnMetadata& column) {
+        Columns.push_back(&column);
+        ColumnNames.push_back(name);
+        Expressions.push_back(column.DefaultExpression->ExprText);
+    }
+
+    bool Empty() const {
+        return Columns.empty();
+    }
+
+    size_t Size() const {
+        return Columns.size();
+    }
+
+    TMaybe<ui32> GetExprTextVersion(TExprContext& ctx) const {
+        const ui32 version = Columns.front()->DefaultExpression->ExprTextVersion;
+        for (const auto* column : Columns) {
+            const ui32 columnVersion = column->DefaultExpression->ExprTextVersion;
+            if (columnVersion != version) {
+                ctx.AddError(TIssue(TStringBuilder() << ColumnExpressionSubject(*column) << " has expression text version "
+                    << columnVersion << ", but the batch uses version " << version));
+                return Nothing();
+            }
+        }
+        return version;
+    }
+};
+
+TVector<TGeneratedColumnDefinition> CollectGeneratedExpressions(const TKikimrTableDescription& table) {
+    TVector<TGeneratedColumnDefinition> batch;
+
+    for (const auto& name : table.Metadata->ColumnOrder) {
+        const auto* column = table.Metadata->Columns.FindPtr(name);
+        YQL_ENSURE(column, "Unknown generated column " << name);
+
+        if (!column->DefaultExpression || !column->DefaultExpression->IsGenerated() || table.DefaultExpressionLambdas.contains(name)) {
+            continue;
+        }
+
+        batch.push_back({name, column->DefaultExpression->ExprText, nullptr, column->DefaultExpression->ExprTextVersion});
+    }
+
+    return batch;
+}
+
+TColumnExpressionBatch CollectDefaultExpressions(const TKikimrTableDescription& table, const THashSet<TString>& columnsToCompile) {
+    TColumnExpressionBatch batch;
+    TVector<const TKikimrColumnMetadata*> selectedColumns;
+    selectedColumns.reserve(columnsToCompile.size());
+
+    for (const auto& name : columnsToCompile) {
+        const auto* column = table.Metadata->Columns.FindPtr(name);
+        if (!column || !column->DefaultExpression || column->DefaultExpression->IsGenerated()
+            || table.DefaultExpressionLambdas.contains(name))
+        {
+            continue;
+        }
+
+        selectedColumns.push_back(column);
+    }
+
+    std::sort(selectedColumns.begin(), selectedColumns.end(), [](const auto* lhs, const auto* rhs) {
+        return lhs->Name < rhs->Name;
+    });
+
+    for (const auto* column : selectedColumns) {
+        batch.Add(column->Name, *column);
+    }
+
+    return batch;
+}
+
+IGraphTransformer::TStatus CoerceColumnLambdaToColumnType(TExprNode::TPtr& lambda, const TTypeAnnotationNode* rowType,
+    const TTypeAnnotationNode& columnType, const TKikimrColumnMetadata& column, TExprContext& ctx,
+    TTypeAnnotationContext& typeCtx, bool disablePgCompatibility)
+{
+    if (!rowType) {
+        return IGraphTransformer::TStatus::Ok;
+    }
+
+    // Annotate a copy so the stored lambda is left as-is (and un-annotated) when no rewrite is needed
+    auto probe = ctx.DeepCopyLambda(*lambda);
+    if (!UpdateLambdaAllArgumentsTypes(probe, {rowType}, ctx)) {
+        return IGraphTransformer::TStatus::Error;
+    }
+    if (!NKikimr::NKqp::InstantAnnotateKqpTypes(probe, ctx, typeCtx, disablePgCompatibility) || !probe->GetTypeAnn()) {
+        ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
+            << ColumnExpressionSubject(column) << " has no inferred type"));
+        return IGraphTransformer::TStatus::Error;
+    }
+
+    // DEFAULT values are inserted directly into the write row and must match its optionality.
+    // Keep the existing GENERATED coercion, whose consumers handle the optional wrapper.
+    const bool generated = column.DefaultExpression->IsGenerated();
+    if (IsSameAnnotation(generated ? RemoveOptionality(columnType) : columnType,
+            generated ? RemoveOptionality(*probe->GetTypeAnn()) : *probe->GetTypeAnn())) {
+        return IGraphTransformer::TStatus::Ok;
+    }
+
+    TExprNode::TPtr converted = probe->TailPtr();
+    if (TryConvertTo(converted, columnType, ctx, typeCtx) == IGraphTransformer::TStatus::Error) {
+        ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
+            << ColumnExpressionSubject(column) << " is not convertible to the column type"));
+        return IGraphTransformer::TStatus::Error;
+    }
+
+    if (converted != probe->TailPtr()) {
+        lambda = ctx.NewLambda(probe->Pos(), probe->HeadPtr(), std::move(converted));
+    }
+
+    return IGraphTransformer::TStatus::Ok;
+}
+
+TColumnExpressionSql MakeColumnExpressionSql(EKikimrQueryType queryType, const TString& cluster, const TKikimrConfiguration& config,
+    TExprContext& ctx, const IModuleResolver::TPtr& modules)
+{
+    // Stored expressions have no external query parameters to infer from the enclosing query text.
+    NKikimr::NKqp::TKqpTranslationSettingsBuilder builder(queryType, cluster, {}, config.GetYqlBindingsMode(), nullptr);
+    builder.SetFromConfig(config);
+    return {builder.Build(ctx), builder.GetIsAmbiguityError(), modules};
+}
+
+IGraphTransformer::TStatus CompileGeneratedLambdas(TKikimrTableDescription& table, const TString& cluster,
+    TKikimrSessionContext& sessionCtx, TTypeAnnotationContext& typeCtx, TExprContext& ctx)
+{
+    const auto columns = CollectGeneratedExpressions(table);
+    if (columns.empty()) {
+        return IGraphTransformer::TStatus::Ok;
+    }
+    const auto sql = MakeColumnExpressionSql(sessionCtx.Query().Type, cluster, sessionCtx.Config(), ctx, typeCtx.Modules);
+    auto compiled = CompileGeneratedColumns(columns, sql, ctx, /*validate=*/false);
+    if (!compiled) {
+        return IGraphTransformer::TStatus::Error;
+    }
+
+    const bool disablePg = sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility();
+    for (size_t i = 0; i < columns.size(); ++i) {
+        const auto& name = columns[i].Name;
+        auto& lambda = compiled->at(i).Lambda;
+        if (const auto* columnType = table.GetColumnType(name)) {
+            auto status = CoerceColumnLambdaToColumnType(lambda, table.SchemeNode, *columnType,
+                table.Metadata->Columns.at(name), ctx, typeCtx, disablePg);
+            if (status != IGraphTransformer::TStatus::Ok) {
+                return status;
+            }
+        }
+        table.DefaultExpressionLambdas.emplace(name, std::move(lambda));
+    }
+    return IGraphTransformer::TStatus::Ok;
+}
+
+IGraphTransformer::TStatus ValidateDefaultColumnType(const TKikimrColumnMetadata& column,
+    const TTypeAnnotationNode& columnType, const TExprNode& lambda, TExprContext& ctx,
+    const TTypeAnnotationContext& typeCtx)
+{
+    const TTypeAnnotationNode* exprType = lambda.GetTypeAnn();
+    YQL_ENSURE(exprType);
+
+    const auto& columnUnwrapped = RemoveOptionality(columnType);
+    const auto& exprUnwrapped = RemoveOptionality(*exprType);
+
+    const auto typeMismatch = [&]() {
+        return TStringBuilder() << ColumnExpressionSubject(column)
+            << " type mismatch, expected: " << columnUnwrapped << ", actual: " << exprUnwrapped;
+    };
+
+    if (columnUnwrapped.GetKind() != exprUnwrapped.GetKind()) {
+        ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), typeMismatch()));
+        return IGraphTransformer::TStatus::Error;
+    }
+
+    if (!IsSameAnnotation(columnUnwrapped, exprUnwrapped)) {
+        TExprNode::TPtr scratch = lambda.TailPtr();
+        auto status = TryConvertTo(scratch, columnType, ctx, typeCtx);
+        if (status == IGraphTransformer::TStatus::Error) {
+            ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), typeMismatch()));
+            return IGraphTransformer::TStatus::Error;
+        }
+    }
+
+    if (columnType.GetKind() != ETypeAnnotationKind::Pg && !columnType.IsOptionalOrNull() && exprType->IsOptionalOrNull()) {
+        ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()),
+            TStringBuilder() << "Column " << column.Name
+                             << " is declared NOT NULL, but its DEFAULT expression can evaluate to NULL (type " << *exprType
+                             << "). Make the expression non-nullable, for example with COALESCE,"
+                             << " or declare the column nullable"));
+        return IGraphTransformer::TStatus::Error;
+    }
+
+    return IGraphTransformer::TStatus::Ok;
+}
+
+
+IGraphTransformer::TStatus PrepareDefaultColumnLambda(const TKikimrColumnMetadata& column,
+    const TTypeAnnotationNode& columnType, TKikimrSessionContext& sessionCtx,
+    TTypeAnnotationContext& typeCtx, TExprContext& ctx, TExprNode::TPtr& lambda)
+{
+    const auto* emptyRowType = ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{});
+    const bool disablePgCompatibility = sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility();
+    if (!lambda || !UpdateLambdaAllArgumentsTypes(lambda, {emptyRowType}, ctx)
+        || !NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, typeCtx, disablePgCompatibility))
+    {
+        return IGraphTransformer::TStatus::Error;
+    }
+    if (auto status = ValidateDefaultColumnType(column, columnType, *lambda, ctx, typeCtx);
+        status != IGraphTransformer::TStatus::Ok)
+    {
+        return status;
+    }
+    return CoerceColumnLambdaToColumnType(lambda, emptyRowType, columnType, column, ctx, typeCtx, disablePgCompatibility);
+}
+
+IGraphTransformer::TStatus PrepareAndStoreDefaultLambdas(TKikimrTableDescription& table, const TColumnExpressionBatch& batch,
+    TVector<TExprNode::TPtr>& lambdas, TKikimrSessionContext& sessionCtx, TTypeAnnotationContext& typeCtx, TExprContext& ctx)
+{
+    YQL_ENSURE(lambdas.size() == batch.Size());
+    const auto* emptyRow = ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{});
+    const bool disablePg = sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility();
+
+    for (size_t i = 0; i < batch.Size(); ++i) {
+        const auto* columnType = table.GetColumnType(batch.ColumnNames[i]);
+        YQL_ENSURE(columnType, "Unknown DEFAULT expression column " << batch.ColumnNames[i]);
+
+        auto lambda = std::move(lambdas[i]);
+        auto status = CoerceColumnLambdaToColumnType(lambda, emptyRow, *columnType, *batch.Columns[i], ctx, typeCtx, disablePg);
+        if (status != IGraphTransformer::TStatus::Ok) {
+            return status;
+        }
+
+        table.DefaultExpressionLambdas.emplace(batch.ColumnNames[i], std::move(lambda));
+    }
+
+    return IGraphTransformer::TStatus::Ok;
+}
+
+IGraphTransformer::TStatus CompileDefaultColumnLambda(const TKikimrColumnMetadata& column,
+    const TTypeAnnotationNode& columnType, const TString& cluster, TKikimrSessionContext& sessionCtx,
+    TTypeAnnotationContext& typeCtx, TExprContext& ctx, TExprNode::TPtr& lambda)
+{
+    const TString query = AssembleDefaultQuery(column.DefaultExpression->ExprText);
+    const auto sql = MakeColumnExpressionSql(EKikimrQueryType::Query, cluster, sessionCtx.Config(), ctx, typeCtx.Modules);
+    lambda = CompileDefaultExpr(query, column.DefaultExpression->ExprTextVersion, column.Name, ctx, sql);
+    return PrepareDefaultColumnLambda(column, columnType, sessionCtx, typeCtx, ctx, lambda);
+}
+
+// Validate a new expression definition. Dispatch on the column metadata used by both DDL paths.
+IGraphTransformer::TStatus ValidateColumnExpression(TKikimrColumnMetadata& column, const TTypeAnnotationNode& columnType,
+    TPositionHandle pos, const TString& cluster, TKikimrSessionContext& sessionCtx, TTypeAnnotationContext& types,
+    TExprContext& ctx, const TGeneratedColumnValidation* generatedSchema = nullptr)
+{
+    const auto& expression = *column.DefaultExpression;
+    if (expression.IsGenerated()) {
+        YQL_ENSURE(generatedSchema);
+        const auto sql = MakeColumnExpressionSql(sessionCtx.Query().Type, cluster, sessionCtx.Config(), ctx, types.Modules);
+        auto compiled = ValidateGeneratedColumn({column.Name, expression.ExprText, &columnType, expression.ExprTextVersion}, sql, *generatedSchema, ctx);
+        if (!compiled) {
+            return IGraphTransformer::TStatus::Error;
+        }
+        // The metadata can outlive ctx; keep only dependency names from the compiled expression.
+        column.DefaultExpression->Dependencies = std::move(compiled->Dependencies);
+        return IGraphTransformer::TStatus::Ok;
+    }
+
+    TIssueScopeGuard scope(ctx.IssueManager, [&] {
+        return MakeIntrusive<TIssue>(ctx.GetPosition(pos), TStringBuilder() << "Compiling DEFAULT expression of column " << column.Name);
+    });
+    TExprNode::TPtr lambda;
+    return CompileDefaultColumnLambda(column, columnType, cluster, sessionCtx, types, ctx, lambda);
+}
+
+// Compile only DEFAULT expressions that an insert-like write omitted from its input
+IGraphTransformer::TStatus CompileDefaultExpressionLambdas(TKikimrTableDescription& table,
+    const THashSet<TString>& columnsToCompile, const TString& cluster, TKikimrSessionContext& sessionCtx,
+    TTypeAnnotationContext& typeCtx, TExprContext& ctx)
+{
+    auto batch = CollectDefaultExpressions(table, columnsToCompile);
+    if (batch.Empty()) {
+        return IGraphTransformer::TStatus::Ok;
+    }
+    const auto exprTextVersion = batch.GetExprTextVersion(ctx);
+    if (!exprTextVersion) {
+        return IGraphTransformer::TStatus::Error;
+    }
+
+    const auto sql = MakeColumnExpressionSql(EKikimrQueryType::Query, cluster, sessionCtx.Config(), ctx, typeCtx.Modules);
+    auto lambdas = CompileStoredDefaultExprs(batch.Expressions, *exprTextVersion, batch.ColumnNames, ctx, sql);
+    if (!lambdas) {
+        return IGraphTransformer::TStatus::Error;
+    }
+
+    return PrepareAndStoreDefaultLambdas(table, batch, *lambdas, sessionCtx, typeCtx, ctx);
+}
+
 class TKiSourceTypeAnnotationTransformer : public TKiSourceVisitorTransformer {
 public:
     TKiSourceTypeAnnotationTransformer(TIntrusivePtr<TKikimrSessionContext> sessionCtx, TTypeAnnotationContext& types)
@@ -206,9 +548,15 @@ private:
             {
                 auto readTable = node.Cast<TKiReadTable>();
 
-                const TKikimrTableDescription* tableDesc;
-                if ((tableDesc = SessionCtx->Tables().EnsureTableExists(cluster, key.GetTablePath(), node.Pos(), ctx)) == nullptr) {
+                auto* tableDesc = SessionCtx->Tables().EnsureTableExists(cluster, key.GetTablePath(), node.Pos(), ctx);
+                if (!tableDesc) {
                     return TStatus::Error;
+                }
+
+                if (auto status = CompileGeneratedLambdas(*tableDesc, cluster, *SessionCtx, Types, ctx);
+                    status != TStatus::Ok)
+                {
+                    return status;
                 }
 
                 const auto& view = key.GetView();
@@ -332,7 +680,7 @@ private:
         return TStatus::Error;
     }
 
-    TStatus HandleRead(TExprBase node, TExprContext& ctx) override {
+    TStatus HandleRead(TExprBase node, TExprNode::TPtr&, TExprContext& ctx) override {
         ctx.AddError(TIssue(ctx.GetPosition(node.Pos()), "Failed to annotate Read!, IO rewrite should handle this"));
         return TStatus::Error;
     }
@@ -416,15 +764,30 @@ namespace {
         return type;
     }
 
+    bool ShouldPreserveDefaultExpression(const TExprBase& expression) {
+        if (expression.Ref().HasSideEffects()) {
+            return true;
+        }
+        if (NDq::IsConstantExpr(expression.Ptr())) {
+            return false;
+        }
+
+        // The same YQL rule protects classification and coercion from DDL-time evaluation.
+        return !CanEvaluateDefaultAtCompileTime(expression.Ref()) || !!FindNode(expression.Ptr(), [](const TExprNode::TPtr& node) {
+            return IsNonRowColumnNode(*node);
+        });
+    }
+
     std::optional<IGraphTransformer::TStatus> ValidateDefaultColumn(const TTypeAnnotationNode* columnType, const TTypeAnnotationNode* defaultType,
         const TExprBase& defaultExpr, TPositionHandle pos, const TString& name, const TKikimrTableDescription* table, TExprContext& ctx,
-        const TTypeAnnotationContext& typesCtx, std::function<void(TExprNode::TPtr)> onRepeat, const bool columnNotNull)
+        const TTypeAnnotationContext& typesCtx, std::function<void(TExprNode::TPtr)> onRepeat, const bool columnNotNull,
+        const bool preserveSourceExpression)
     {
-        if (!defaultType) {
+        if (!defaultType || defaultExpr.Maybe<TCoNull>().IsValid()) {
             return std::nullopt;
         }
 
-        if (defaultType->HasNull() || IsPgNullExprNode(defaultExpr)) {
+        if (!IsYqlNullExprNode(defaultExpr) && (defaultType->HasNull() || IsPgNullExprNode(defaultExpr))) {
             if (columnNotNull) {
                 if (table) {
                     ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
@@ -434,19 +797,6 @@ namespace {
                 } else {
                     ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder() << "Default expr " << name
                         << " is nullable or optional, but column has not null constraint."));
-                }
-                return IGraphTransformer::TStatus::Error;
-            }
-
-            if (defaultExpr.Maybe<TCoNull>().IsValid()) {
-                if (table) {
-                    ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
-                        << "AlterTable : " << NCommon::FullTableName(table->Metadata->Cluster, table->Metadata->Name)
-                        << " Column: \"" << name
-                        << "\". Default expr with null is not supported. Use DROP DEFAULT to replace the default value by null."));
-                } else {
-                    ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
-                        << "Default expr " << name << " is null, but default expr with null is not supported. Try to set the column without DEFAULT clause instead."));
                 }
                 return IGraphTransformer::TStatus::Error;
             }
@@ -487,24 +837,29 @@ namespace {
 
         auto defaultExprPtr = defaultExpr.Ptr();
         if (!skipAnnotationValidation && !IsSameAnnotation(*defaultTypeUnwrapped, *type)) {
+            TIssueScopeGuard issueScope(ctx.IssueManager, [&]() {
+                return MakeIntrusive<TIssue>(ctx.GetPosition(pos), typeMismatchMessage());
+            });
+
             auto status = TryConvertTo(defaultExprPtr, *columnType, ctx, typesCtx);
             if (status == IGraphTransformer::TStatus::Error) {
-                ctx.AddError(TIssue(ctx.GetPosition(pos), typeMismatchMessage()));
                 return IGraphTransformer::TStatus::Error;
             }
 
             if (status == IGraphTransformer::TStatus::Repeat) {
-                auto evaluatedExpr = ctx.Builder(defaultExprPtr->Pos())
-                    .Callable("EvaluateExpr")
-                    .Add(0, defaultExprPtr)
-                    .Seal()
-                    .Build();
-                onRepeat(std::move(evaluatedExpr));
-                return IGraphTransformer::TStatus(IGraphTransformer::TStatus::Repeat, true);
+                if (!preserveSourceExpression) {
+                    auto evaluatedExpr = ctx.Builder(defaultExprPtr->Pos())
+                        .Callable("EvaluateExpr")
+                        .Add(0, defaultExprPtr)
+                        .Seal()
+                        .Build();
+                    onRepeat(std::move(evaluatedExpr));
+                    return IGraphTransformer::TStatus(IGraphTransformer::TStatus::Repeat, true);
+                }
             }
         }
 
-        if (NDq::IsConstantExpr(defaultExprPtr) && !NDq::IsLiteralDataExpr(TExprBase(defaultExprPtr))) {
+        if (!preserveSourceExpression && NDq::IsConstantExpr(defaultExprPtr) && !NDq::IsLiteralDataExpr(TExprBase(defaultExprPtr))) {
             auto evaluatedExpr = ctx.Builder(defaultExprPtr->Pos())
                 .Callable("EvaluateExpr")
                 .Add(0, defaultExprPtr)
@@ -542,8 +897,172 @@ namespace {
         return true;
     }
 
+    // Find the SQL text captured alongside a default constraint.
+    const TExprNode* FindDefaultSourceConstraint(const TExprList& columnTuple) {
+        if (columnTuple.Size() <= 2) {
+            return nullptr;
+        }
+
+        auto constraints = columnTuple.Item(2).Maybe<TCoNameValueTuple>();
+        if (!constraints) {
+            return nullptr;
+        }
+
+        auto constraintList = constraints.Cast().Value().Maybe<TCoNameValueTupleList>();
+        if (!constraintList) {
+            return nullptr;
+        }
+
+        for (const auto& item : constraintList.Cast()) {
+            if (item.Name().Value() != "defaultSource" || !item.Value().IsValid()) {
+                continue;
+            }
+
+            const TExprNode& source = item.Value().Cast().Ref();
+            if (source.ChildrenSize() == 2 && source.Child(0)->IsAtom() && source.Child(1)->IsAtom()) {
+                return &source;
+            }
+        }
+
+        return nullptr;
+    }
+
+    bool CheckDefaultExpressionEnabled(const TKikimrConfiguration& config, TPositionHandle pos, TStringBuf columnName, TExprContext& ctx) {
+        TStringBuf reason;
+        if (!config.FeatureFlags.GetEnableDefaultFromExpression()) {
+            reason = "DEFAULT expressions are disabled";
+        } else if (!config.GetEnableIndexStreamWrite() || !config.GetEnableCompileTimeDefaults()) {
+            reason = "DEFAULT expressions require EnableIndexStreamWrite and EnableCompileTimeDefaults";
+        } else {
+            return true;
+        }
+
+        ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder() << reason << ". Column: " << columnName));
+        return false;
+    }
+
+    IGraphTransformer::TStatus ValidateColumnExpressions(const TKiCreateTable& create, TKikimrTableMetadata& meta,
+        TExprContext& ctx, TTypeAnnotationContext& typeCtx, const TString& cluster, TKikimrSessionContext& sessionCtx)
+    {
+        THashSet<TString> generatedColumns;
+        THashSet<TString> expressionColumns;
+
+        for (const auto& [name, col] : meta.Columns) {
+            if (!col.IsDefaultFromExpression()) {
+                continue;
+            }
+
+            expressionColumns.insert(name);
+            if (col.DefaultExpression->IsGenerated()) {
+                generatedColumns.insert(name);
+            }
+        }
+
+        if (expressionColumns.empty()) {
+            return IGraphTransformer::TStatus::Ok;
+        }
+
+        if (!generatedColumns.empty() && !sessionCtx.Config().GetEnableIndexStreamWrite()) {
+            ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), "Generated columns require EnableIndexStreamWrite"));
+            return IGraphTransformer::TStatus::Error;
+        }
+
+        THashSet<TString> keyColumns(meta.KeyColumnNames.begin(), meta.KeyColumnNames.end());
+
+        // Row struct type used to type-check every generated expression. A DEFAULT expression
+        // cannot reference columns, so it is typed against an empty struct instead
+        TVector<const TItemExprType*> rowTypeItems;
+        rowTypeItems.reserve(meta.Columns.size());
+        for (auto item : create.Columns()) {
+            auto columnTuple = item.Cast<TExprList>();
+            auto name = columnTuple.Item(0).Cast<TCoAtom>().Value();
+
+            const auto* columnType = columnTuple.Item(1).Ref().GetTypeAnn()->Cast<TTypeExprType>()->GetType();
+            const auto* columnMeta = meta.Columns.FindPtr(name);
+            if (columnMeta && columnMeta->NotNull && columnType->GetKind() != ETypeAnnotationKind::Pg) {
+                columnType = &RemoveOptionality(*columnType);
+            }
+
+            rowTypeItems.push_back(ctx.MakeType<TItemExprType>(name, columnType));
+        }
+
+        const auto* rowType = ctx.MakeType<TStructExprType>(rowTypeItems);
+
+        const TGeneratedColumnValidation schema{*rowType, generatedColumns, typeCtx,
+            generatedColumns.empty() ? nullptr : sessionCtx.Query().QueryData->HolderFactory().GetFunctionRegistry(),
+            sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility()};
+        TStringBuf checkedDefaultPrefix;
+        for (auto item : create.Columns()) {
+            auto columnTuple = item.Cast<TExprList>();
+            auto columnName = TString(columnTuple.Item(0).Cast<TCoAtom>().Value());
+            if (!expressionColumns.contains(columnName)) {
+                continue;
+            }
+
+            auto& columnMeta = meta.Columns[columnName];
+            if (!columnMeta.DefaultExpression->IsGenerated()) {
+                if (!CheckDefaultExpressionEnabled(sessionCtx.Config(), create.Pos(), columnName, ctx)) {
+                    return IGraphTransformer::TStatus::Error;
+                }
+                if (const auto* source = FindDefaultSourceConstraint(columnTuple);
+                    source && source->Head().Content() != checkedDefaultPrefix)
+                {
+                    checkedDefaultPrefix = source->Head().Content();
+                    if (!CheckDefaultExpressionPragmas(checkedDefaultPrefix, sessionCtx.Query().TranslationSettings,
+                            columnTuple.Pos(), ctx))
+                    {
+                        return IGraphTransformer::TStatus::Error;
+                    }
+                }
+                if (meta.TableType == ETableType::ExternalTable) {
+                    ctx.AddError(TIssue(ctx.GetPosition(columnTuple.Pos()),
+                        "DEFAULT expressions are not supported in external tables"));
+                    return IGraphTransformer::TStatus::Error;
+                }
+            } else {
+                const bool stored = columnMeta.DefaultExpression->Stored;
+                if (stored && !sessionCtx.Config().FeatureFlags.GetEnableGeneratedStored()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
+                        << "STORED GENERATED columns are disabled. Column: " << columnName));
+                    return IGraphTransformer::TStatus::Error;
+                }
+
+                if (!stored && !sessionCtx.Config().FeatureFlags.GetEnableGeneratedVirtual()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
+                        << "VIRTUAL GENERATED columns are disabled. Column: " << columnName));
+                    return IGraphTransformer::TStatus::Error;
+                }
+
+                if (keyColumns.contains(columnName)) {
+                    ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
+                        << "Generated columns cannot be part of the primary key"));
+                    return IGraphTransformer::TStatus::Error;
+                }
+            }
+
+            const auto* declaredType = columnTuple.Item(1).Ref().GetTypeAnn()->Cast<TTypeExprType>()->GetType();
+            const auto& columnType = columnMeta.NotNull ? RemoveOptionality(*declaredType) : *declaredType;
+            if (auto status = ValidateColumnExpression(columnMeta, columnType, columnTuple.Pos(), cluster, sessionCtx, typeCtx, ctx, &schema);
+                status != IGraphTransformer::TStatus::Ok)
+            {
+                return status;
+            }
+            if (columnMeta.DefaultExpression->IsGenerated() && columnMeta.DefaultExpression->Stored) {
+                for (const auto& ref : columnMeta.DefaultExpression->Dependencies) {
+                    if (meta.Columns.at(ref).IsDefaultFromSequence()) {
+                        ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
+                            << "STORED generated column '" << columnName << "' cannot depend on Serial column '" << ref << "'"));
+                        return IGraphTransformer::TStatus::Error;
+                    }
+                }
+            }
+        }
+        return IGraphTransformer::TStatus::Ok;
+    }
+
     bool ParseConstraintNode(TExprContext& ctx, const TTypeAnnotationContext& typeCtx, TKikimrColumnMetadata& columnMeta, const TExprList& columnTuple,
-        TCoNameValueTuple constraint, bool& needEval, bool isAlter = false) {
+        TCoNameValueTuple constraint, bool& needEval, const TExprNode* defaultSource, bool isAddColumn = false)
+    {
         auto nameNode = columnTuple.Item(0).Cast<TCoAtom>();
         auto typeNode = columnTuple.Item(1);
 
@@ -554,14 +1073,17 @@ namespace {
         if (constraint.Name() == "default") {
             auto defaultType = constraint.Value().Ref().GetTypeAnn();
             YQL_ENSURE(defaultType && constraint.Value().IsValid());
-
             TExprBase constrValue = constraint.Value().Cast();
+
+            // Preserve the existing constant folding before checking for a literal.
+            // Nonconstant expressions must stay unevaluated, including during coercion.
+            const bool preserveSourceExpression = defaultSource && ShouldPreserveDefaultExpression(constrValue);
 
             if (auto status = ValidateDefaultColumn(type, defaultType, constraint.Value().Cast(), constraint.Pos(),
                 columnName, nullptr, ctx, typeCtx, [&](TExprNode::TPtr expr) {
                     constraint.Ptr()->ChildRef(TCoNameValueTuple::idx_Value) = std::move(expr);
                     needEval = true;
-                }, columnMeta.NotNull))
+                }, columnMeta.NotNull, preserveSourceExpression))
             {
                 if (*status == IGraphTransformer::TStatus::Error) {
                     return false;
@@ -578,14 +1100,34 @@ namespace {
                 return false;
             }
 
-            columnMeta.SetDefaultFromLiteral();
-            if (auto err = FillLiteralProto(constrValue, actualType, columnMeta.DefaultFromLiteral)) {
-                ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()), err.value()));
-                return false;
+            if (IsYqlNullExprNode(constrValue)) {
+                columnMeta.DefaultKind = NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_NULL;
+                columnMeta.DefaultFromLiteral.Clear();
+                return true;
+            }
+
+            const bool isLiteral = IsLiteralDefaultValue(constrValue);
+            if (isLiteral || !defaultSource) {
+                columnMeta.SetDefaultFromLiteral();
+                if (auto err = FillLiteralProto(constrValue, actualType, columnMeta.DefaultFromLiteral)) {
+                    ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()), err.value()));
+                    return false;
+                }
+            } else {
+                if (isAddColumn) {
+                    ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()),
+                        "Column addition with a DEFAULT expression is not supported"));
+                    return false;
+                }
+                columnMeta.DefaultExpression = TDefaultExpressionColumnInfo{};
+                columnMeta.DefaultExpression->ExprText = TString(defaultSource->Child(1)->Content());
+                columnMeta.DefaultExpression->Stored = true;
+                columnMeta.DefaultExpression->Writable = true;
+                columnMeta.SetDefaultFromExpression();
             }
 
         } else if (constraint.Name().Value() == "serial") {
-            if (isAlter) {
+            if (isAddColumn) {
                 ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()),
                      "Column addition with serial data type is unsupported"));
                 return false;
@@ -601,8 +1143,32 @@ namespace {
             columnMeta.DefaultFromSequence = "_serial_column_" + columnMeta.Name;
             columnMeta.SetDefaultFromSequence();
             columnMeta.NotNull = true;
+        } else if (constraint.Name().Value() == "defaultSource") {
+            // Read by the "default" branch above
         } else if (constraint.Name().Value() == "not_null") {
             columnMeta.NotNull = true;
+        } else if (constraint.Name().Value() == "generated") {
+            if (isAddColumn) {
+                ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()),
+                    "Column addition with a GENERATED ALWAYS AS expression is not supported"));
+                return false;
+            }
+
+            if (columnMeta.IsDefaultKindDefined()) {
+                ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()), TStringBuilder()
+                    << "Column " << columnName << " is GENERATED and can not have a Serial/DEFAULT value at the same time"));
+                return false;
+            }
+
+            YQL_ENSURE(constraint.Value().IsValid());
+
+            const auto& generatedValue = constraint.Value().Cast().Ref();
+            YQL_ENSURE(generatedValue.ChildrenSize() >= 3);
+
+            columnMeta.DefaultExpression = TDefaultExpressionColumnInfo{};
+            columnMeta.DefaultExpression->ExprText = TString(generatedValue.Child(1)->Content());
+            columnMeta.DefaultExpression->Stored = generatedValue.Child(2)->Content() == "stored";
+            columnMeta.SetDefaultFromExpression();
         }
 
         return true;
@@ -665,6 +1231,12 @@ private:
         }
 
         MaybeAutoBindRowIdSequence(*table->Metadata);
+
+        if (auto status = CompileGeneratedLambdas(*table, TString(node.DataSink().Cluster()), *SessionCtx, Types, ctx);
+            status != TStatus::Ok)
+        {
+            return status;
+        }
 
         auto pos = ctx.GetPosition(node.Pos());
         if (auto maybeTuple = node.Input().Maybe<TExprList>()) {
@@ -772,6 +1344,13 @@ private:
                 return TStatus::Error;
             }
 
+            if (info.IsDefaultFromExpression() && info.DefaultExpression->IsGenerated() && rowType->FindItem(name)) {
+                ctx.AddError(YqlIssue(pos, TIssuesIds::KIKIMR_BAD_REQUEST, TStringBuilder()
+                    << "Column " << name << " is a GENERATED ALWAYS column and its value cannot be set explicitly"
+                    << " for table: " << table->Metadata->Name));
+                return TStatus::Error;
+            }
+
             if (rowType->FindItem(name)) {
                 continue;
             }
@@ -784,7 +1363,7 @@ private:
                 continue;
             }
 
-            if (info.IsDefaultKindDefined()) {
+            if (info.IsDefaultKindDefined() && !(info.IsDefaultFromExpression() && info.DefaultExpression->IsGenerated())) {
                 if (op == TYdbOperation::Upsert && !info.IsBuildInProgress) {
                     generateColumnsIfInsertColumnsSet.emplace(name);
                 }
@@ -915,6 +1494,15 @@ private:
             return status;
         }
 
+        if (op != TYdbOperation::UpdateOn && op != TYdbOperation::DeleteOn) {
+            if (auto status = CompileDefaultExpressionLambdas(*table, defaultConstraintColumnsSet,
+                    TString(node.DataSink().Cluster()), *SessionCtx, Types, ctx);
+                status != TStatus::Ok)
+            {
+                return status;
+            }
+        }
+
         node.Ptr()->SetTypeAnn(node.World().Ref().GetTypeAnn());
         return TStatus::Ok;
     }
@@ -965,6 +1553,12 @@ private:
 
         MaybeAutoBindRowIdSequence(*table->Metadata);
 
+        if (auto status = CompileGeneratedLambdas(*table, TString(node.DataSink().Cluster()), *SessionCtx, Types, ctx);
+            status != TStatus::Ok)
+        {
+            return status;
+        }
+
         auto rowType = table->SchemeNode;
         auto& filterLambda = node.Ptr()->ChildRef(TKiUpdateTable::idx_Filter);
         if (!UpdateLambdaAllArgumentsTypes(filterLambda, {rowType}, ctx)) {
@@ -1014,6 +1608,13 @@ private:
             if (!column) {
                 ctx.AddError(YqlIssue(ctx.GetPosition(node.Pos()), TIssuesIds::KIKIMR_BAD_REQUEST, TStringBuilder()
                     << "Column '" << item->GetName() << "' does not exist in table '" << node.Table().Value() << "'."));
+                return TStatus::Error;
+            }
+
+            if (column->IsDefaultFromExpression() && column->DefaultExpression->IsGenerated()) {
+                ctx.AddError(YqlIssue(ctx.GetPosition(node.Pos()), TIssuesIds::KIKIMR_BAD_REQUEST, TStringBuilder()
+                    << "Column " << item->GetName() << " is a GENERATED ALWAYS column and its value cannot be set explicitly"
+                    << " for table: " << table->Metadata->Name));
                 return TStatus::Error;
             }
 
@@ -1073,6 +1674,12 @@ private:
 
         if (!CheckDocApiModifiation(*table->Metadata, node.Pos(), ctx)) {
             return TStatus::Error;
+        }
+
+        if (auto status = CompileGeneratedLambdas(*table, TString(node.DataSink().Cluster()), *SessionCtx, Types, ctx);
+            status != TStatus::Ok)
+        {
+            return status;
         }
 
         auto rowType = table->SchemeNode;
@@ -1235,9 +1842,10 @@ private:
 
             if (columnTuple.Size() > 2) {
                 const auto& columnConstraints = columnTuple.Item(2).Cast<TCoNameValueTuple>();
+                const auto* defaultSource = FindDefaultSourceConstraint(columnTuple);
                 for(const auto& constraint: columnConstraints.Value().Cast<TCoNameValueTupleList>()) {
                     bool needEval = false;
-                    if (!ParseConstraintNode(ctx, Types, columnMeta, columnTuple, constraint, needEval)) {
+                    if (!ParseConstraintNode(ctx, Types, columnMeta, columnTuple, constraint, needEval, defaultSource)) {
                         return TStatus::Error;
                     }
 
@@ -1246,6 +1854,10 @@ private:
                         return TStatus(TStatus::Repeat, true);
                     }
                 }
+            }
+
+            if (columnMeta.DefaultKind == NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_NULL) {
+                columnMeta.DefaultKind = NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_UNSPECIFIED;
             }
 
             if (!ParseColumnExtra(columnTuple, columnMeta, ctx)) {
@@ -1262,6 +1874,10 @@ private:
         }
 
         MaybeAutoBindRowIdSequence(*meta);
+
+        if (auto status = ValidateColumnExpressions(create, *meta, ctx, Types, cluster, *SessionCtx); status != TStatus::Ok) {
+            return status;
+        }
 
         if (meta->TableType == ETableType::Table) {
             for (auto&& setting : create.TableSettings()) {
@@ -1291,6 +1907,16 @@ private:
                 indexType = TIndexDescription::EType::GlobalSyncUnique;
             } else if (type == "globalVectorKmeansTree") {
                 indexType = TIndexDescription::EType::GlobalSyncVectorKMeansTree;
+            } else if (type == "globalHnsw") {
+                if (!SessionCtx->Config().FeatureFlags.GetEnableHnswIndex()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(index.Pos()), "HNSW index support is disabled (EnableHnswIndex)"));
+                    return TStatus::Error;
+                }
+                if (meta->StoreType == EStoreType::Column) {
+                    ctx.AddError(TIssue(ctx.GetPosition(index.Pos()), "HNSW indexes require STORE = ROW"));
+                    return TStatus::Error;
+                }
+                indexType = TIndexDescription::EType::GlobalSyncHnsw;
             } else if (type == "globalFulltextPlain") {
                 if (!SessionCtx->Config().FeatureFlags.GetEnableFulltextIndex()) {
                     ctx.AddError(TIssue(ctx.GetPosition(index.Pos()), "Fulltext index support is disabled"));
@@ -1366,8 +1992,8 @@ private:
                 return TStatus::Error;
             }
 
-            TVector<TString> indexColums;
-            TVector<TString> dataColums;
+            TVector<TString> indexColumns;
+            TVector<TString> dataColumns;
 
             for (const auto& indexCol : index.Columns()) {
                 if (!meta->Columns.contains(TString(indexCol.Value()))) {
@@ -1375,7 +2001,7 @@ private:
                         << "Index column: " << indexCol.Value() << " was not found in the index table"));
                     return IGraphTransformer::TStatus::Error;
                 }
-                indexColums.emplace_back(TString(indexCol.Value()));
+                indexColumns.emplace_back(TString(indexCol.Value()));
             }
 
             for (const auto& dataCol : index.DataColumns()) {
@@ -1384,41 +2010,7 @@ private:
                         << "Data column: " << dataCol.Value() << " was not found in the index table"));
                     return IGraphTransformer::TStatus::Error;
                 }
-                dataColums.emplace_back(TString(dataCol.Value()));
-            }
-
-            const bool isFulltextIndex =
-                indexType == TIndexDescription::EType::GlobalFulltextPlain ||
-                indexType == TIndexDescription::EType::GlobalFulltextRelevance ||
-                indexType == TIndexDescription::EType::GlobalFulltextCompact ||
-                indexType == TIndexDescription::EType::GlobalFulltextCompactRelevance;
-            // Fulltext index key columns are [prefix..., text]; the text column is the last one.
-            // More than one key column means the index has prefix columns.
-            if (isFulltextIndex && indexColums.size() > 1) {
-                if (!SessionCtx->Config().FeatureFlags.GetEnableFulltextIndexPrefix()) {
-                    ctx.AddError(TIssue(ctx.GetPosition(index.Pos()),
-                        "Fulltext index prefix columns support is disabled"));
-                    return TStatus::Error;
-                }
-                // Relevance scoring uses a corpus-global dictionary keyed by token only; with prefix
-                // columns as the leading sort key the same token scatters across prefix groups, which
-                // the streaming dictionary/borders build cannot aggregate. Not supported yet.
-                if (indexType == TIndexDescription::EType::GlobalFulltextCompactRelevance) {
-                    ctx.AddError(TIssue(ctx.GetPosition(index.Pos()),
-                        "Fulltext index prefix columns are not supported for compact relevance indexes"));
-                    return TStatus::Error;
-                }
-                // Prefix columns must be disjoint from the primary key (doc-id) columns:
-                // the posting key is [prefix..., text, doc_id...] and a column cannot appear twice.
-                const THashSet<TString> pkColumns{meta->KeyColumnNames.begin(), meta->KeyColumnNames.end()};
-                for (size_t i = 0; i + 1 < indexColums.size(); ++i) {
-                    if (pkColumns.contains(indexColums[i])) {
-                        ctx.AddError(TIssue(ctx.GetPosition(index.Pos()), TStringBuilder()
-                            << "Fulltext index prefix column '" << indexColums[i]
-                            << "' must not be a primary key column"));
-                        return TStatus::Error;
-                    }
-                }
+                dataColumns.emplace_back(TString(dataCol.Value()));
             }
 
             NKikimrKqp::TVectorIndexKmeansTreeDescription vectorIndexKmeansTreeDescription;
@@ -1427,7 +2019,7 @@ private:
             TIndexDescription::TLocalBloomNgramFilterDescription localBloomNgramFilterDescription;
             // fulltext index has per-column analyzers settings; the text column is the last index column
             fulltextIndexDescription.mutable_settings()->add_columns()->set_column(
-                indexColums.empty() ? "<none>" : indexColums.back()
+                indexColumns.empty() ? "<none>" : indexColumns.back()
             );
             for (const auto& indexSetting : index.IndexSettings()) {
                 const auto& nameLower = to_lower(indexSetting.Name().StringValue());
@@ -1435,6 +2027,12 @@ private:
 
                 TString error;
                 switch (indexType) {
+                    case TIndexDescription::EType::GlobalSyncHnsw: {
+                        NKikimr::NKMeans::FillHnswSetting(
+                            *vectorIndexKmeansTreeDescription.MutableSettings(),
+                            nameLower, value.StringValue(), error);
+                        break;
+                    }
                     case TIndexDescription::EType::GlobalSyncVectorKMeansTree: {
                         NKikimr::NKMeans::FillSetting(
                             *vectorIndexKmeansTreeDescription.MutableSettings(),
@@ -1486,9 +2084,13 @@ private:
                     // no specialized index description
                     // no settings validation
                     break;
-                case TIndexDescription::EType::GlobalSyncVectorKMeansTree: {
+                case TIndexDescription::EType::GlobalSyncVectorKMeansTree:
+                case TIndexDescription::EType::GlobalSyncHnsw: {
                     TString error;
-                    if (!NKikimr::NKMeans::ValidateSettingsPartial(vectorIndexKmeansTreeDescription.GetSettings(), error)) {
+                    const bool valid = indexType == TIndexDescription::EType::GlobalSyncHnsw
+                        ? NKikimr::NKMeans::ValidateHnswSettingsPartial(vectorIndexKmeansTreeDescription.GetSettings(), error)
+                        : NKikimr::NKMeans::ValidateSettingsPartial(vectorIndexKmeansTreeDescription.GetSettings(), error);
+                    if (!valid) {
                         ctx.AddError(TIssue(ctx.GetPosition(index.IndexSettings().Pos()), error));
                         return IGraphTransformer::TStatus::Error;
                     }
@@ -1508,34 +2110,34 @@ private:
                     break;
                 }
                 case TIndexDescription::EType::LocalBloomFilter:
-                    if (!dataColums.empty()) {
+                    if (!dataColumns.empty()) {
                         ctx.AddError(TIssue(ctx.GetPosition(index.Pos()),
                             "Local bloom index does not support data columns"));
                         return IGraphTransformer::TStatus::Error;
                     }
                     if (meta->StoreType == EStoreType::Column) {
                         // Column-store: keep existing restriction of exactly 1 column
-                        if (indexColums.size() != 1) {
+                        if (indexColumns.size() != 1) {
                             ctx.AddError(TIssue(ctx.GetPosition(index.Pos()),
                                 "Local bloom index on column tables requires exactly one index column"));
                             return IGraphTransformer::TStatus::Error;
                         }
                     } else {
                         // Row-store: columns must be a left-prefix of PK
-                        if (indexColums.empty()) {
+                        if (indexColumns.empty()) {
                             ctx.AddError(TIssue(ctx.GetPosition(index.Pos()),
                                 "Local bloom index requires at least one PK prefix column"));
                             return IGraphTransformer::TStatus::Error;
                         }
-                        if (indexColums.size() > meta->KeyColumnNames.size()) {
+                        if (indexColumns.size() > meta->KeyColumnNames.size()) {
                             ctx.AddError(TIssue(ctx.GetPosition(index.Pos()),
                                 "Bloom filter prefix columns exceed the number of primary key columns"));
                             return IGraphTransformer::TStatus::Error;
                         }
-                        for (size_t i = 0; i < indexColums.size(); ++i) {
-                            if (indexColums[i] != meta->KeyColumnNames[i]) {
+                        for (size_t i = 0; i < indexColumns.size(); ++i) {
+                            if (indexColumns[i] != meta->KeyColumnNames[i]) {
                                 ctx.AddError(TIssue(ctx.GetPosition(index.Pos()), TStringBuilder()
-                                    << "Bloom filter column '" << indexColums[i]
+                                    << "Bloom filter column '" << indexColumns[i]
                                     << "' does not match PK column '" << meta->KeyColumnNames[i]
                                     << "' at position " << i));
                                 return IGraphTransformer::TStatus::Error;
@@ -1546,7 +2148,7 @@ private:
                     specializedIndexDescription = std::move(localBloomFilterDescription);
                     break;
                 case TIndexDescription::EType::LocalBloomNgramFilter: {
-                    if (indexColums.size() != 1 || !dataColums.empty()) {
+                    if (indexColumns.size() != 1 || !dataColumns.empty()) {
                         ctx.AddError(TIssue(ctx.GetPosition(index.Pos()),
                             "Local bloom ngram index requires exactly one index column and does not support data columns"));
                         return IGraphTransformer::TStatus::Error;
@@ -1556,14 +2158,14 @@ private:
                     break;
                 }
                 case TIndexDescription::EType::LocalMinMax: {
-                    if (!dataColums.empty()) {
+                    if (!dataColumns.empty()) {
                         ctx.AddError(TIssue(ctx.GetPosition(index.Pos()),
-                            NKikimr::NOlap::NIndexes::NMinMax::IncorrectDataColumnsErrorMessage(dataColums)));
+                            NKikimr::NOlap::NIndexes::NMinMax::IncorrectDataColumnsErrorMessage(dataColumns)));
                         return IGraphTransformer::TStatus::Error;
                     }
-                    if (indexColums.size() != 1) {
+                    if (indexColumns.size() != 1) {
                         ctx.AddError(TIssue(ctx.GetPosition(index.Pos()),
-                            NKikimr::NOlap::NIndexes::NMinMax::IncorrectIndexColumnsErrorMessage(indexColums)));
+                            NKikimr::NOlap::NIndexes::NMinMax::IncorrectIndexColumnsErrorMessage(indexColumns)));
                         return IGraphTransformer::TStatus::Error;
                     }
 
@@ -1574,8 +2176,8 @@ private:
             // IndexState and version, pathId are ignored for create table with index request
             TIndexDescription indexDesc(
                 TString(index.Name().Value()),
-                indexColums,
-                dataColums,
+                indexColumns,
+                dataColumns,
                 indexType,
                 TIndexDescription::EIndexState::Ready,
                 0,
@@ -1606,12 +2208,17 @@ private:
             }
             for (const auto& type : statistics.Types()) {
                 const auto typeName = to_upper(TString(type.Value()));
-                if (typeName != "COUNT_MIN_SKETCH") {
+                if (typeName != "COUNT_MIN_SKETCH" && typeName != "EQ_HEIGHT_HISTOGRAM") {
                     ctx.AddError(TIssue(ctx.GetPosition(type.Pos()), TStringBuilder()
                         << "Unknown statistic type: " << TString(type.Value())));
                     return TStatus::Error;
                 }
                 statisticsDesc.Types.push_back(typeName);
+            }
+            if (IsIn(statisticsDesc.Types, "EQ_HEIGHT_HISTOGRAM")
+                    && !CheckEqHeightHistogramColumnTypes(
+                        statisticsDesc.Columns, meta->Columns, statistics.Pos(), ctx)) {
+                return TStatus::Error;
             }
 
             meta->MultiColumnStatistics.push_back(statisticsDesc);
@@ -1847,6 +2454,14 @@ private:
                     return TStatus::Error;
                 }
 
+                if (const auto* ttlColumn = meta->Columns.FindPtr(ttlSettings.ColumnName);
+                    ttlColumn && ttlColumn->IsDefaultFromExpression() && !ttlColumn->DefaultExpression->Stored)
+                {
+                    ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()), TStringBuilder()
+                        << "TTL column " << ttlSettings.ColumnName << " can not be a VIRTUAL GENERATED column"));
+                    return TStatus::Error;
+                }
+
                 meta->TableSettings.TtlSettings.Set(ttlSettings);
             } else if (name == "resetTtlSettings") {
                 ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
@@ -1875,12 +2490,37 @@ private:
                 meta->TableSettings.ExternalDataChannelsCount = FromString<ui32>(
                     setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
                 );
+            } else if (name == "setMetricsLevel") {
+                if (!SessionCtx->Config().FeatureFlags.GetEnableDataShardDetailedMetrics()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                        TStringBuilder() << "METRICS_LEVEL is not supported: EnableDataShardDetailedMetrics is off"));
+                    return TStatus::Error;
+                }
+                auto raw = TString(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+                Ydb::Table::MetricsSettings::MetricsLevel level;
+                TString error;
+                if (!ParseTablesMetricsLevel(raw, level, error)) {
+                    ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()), error));
+                    return TStatus::Error;
+                }
+                meta->TableSettings.MetricsLevel = level;
+            } else if (name == "resetMetricsLevel") {
+                ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                    "Can't reset METRICS_LEVEL"));
+                return TStatus::Error;
             } else {
                 ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
                     TStringBuilder() << "Unknown table profile setting: " << name));
                 return TStatus::Error;
             }
         }
+
+        if (meta->StoreType == EStoreType::Column && meta->TableSettings.MetricsLevel) {
+            ctx.AddError(TIssue(ctx.GetPosition(create.Pos()),
+                "METRICS_LEVEL is not supported for column tables"));
+            return TStatus::Error;
+        }
+
         return TStatus::Ok;
     }
 
@@ -1918,9 +2558,17 @@ private:
             return TStatus::Error;
         }
 
-        YQL_ENSURE(!node.Actions().Empty());
+        const auto actions = node.Actions();
+        YQL_ENSURE(!actions.Empty());
 
-        for (const auto& action : node.Actions()) {
+        TMap<TString, TKikimrColumnMetadata> addedColumns;
+        THashSet<TString> droppedColumns;
+        // Statistics use the resulting schema in either ALTER action order.
+        TVector<TCoNameValueTuple> validationOrder(actions.begin(), actions.end());
+        std::stable_partition(validationOrder.begin(), validationOrder.end(), [](const auto& action) {
+            return action.Name().Value() != "addStatistics";
+        });
+        for (const auto& action : validationOrder) {
             auto name = action.Name().Value();
             if (name == "renameTo") {
                 YQL_ENSURE(action.Value().Cast<TCoAtom>().Value());
@@ -1970,9 +2618,14 @@ private:
                     columnMeta.Name = name;
                     if (columnTuple.Size() > 2) {
                         const auto& columnConstraints = columnTuple.Item(2).Cast<TCoNameValueTuple>();
+                        const auto* defaultSource = SessionCtx->Config().FeatureFlags.GetEnableDefaultFromExpression()
+                            ? FindDefaultSourceConstraint(columnTuple)
+                            : nullptr;
                         for(const auto& constraint: columnConstraints.Value().Cast<TCoNameValueTupleList>()) {
                             bool needEval = false;
-                            if (!ParseConstraintNode(ctx, Types, columnMeta, columnTuple, constraint, needEval, true)) {
+                            if (!ParseConstraintNode(ctx, Types, columnMeta, columnTuple, constraint, needEval, defaultSource,
+                                    /* isAddColumn */ true))
+                            {
                                 return TStatus::Error;
                             }
 
@@ -1993,6 +2646,11 @@ private:
                     if (table->Metadata->IsOlap() && !columnMeta.Families.empty()) {
                         ctx.AddError(TIssue(ctx.GetPosition(nameNode.Pos()),
                             "Column FAMILY is not supported for column tables"));
+                        return TStatus::Error;
+                    }
+                    if (!addedColumns.emplace(name, std::move(columnMeta)).second) {
+                        ctx.AddError(TIssue(ctx.GetPosition(nameNode.Pos()), TStringBuilder()
+                            << "Duplicate column: " << name << "."));
                         return TStatus::Error;
                     }
                 }
@@ -2018,6 +2676,7 @@ private:
                             << " Column: \"" << name << "\" is a key column. Key column drop is not supported"));
                         return TStatus::Error;
                     }
+                    droppedColumns.insert(std::move(name));
                 }
             } else if (name == "alterColumns") {
                 auto listNode = action.Value().Cast<TExprList>();
@@ -2091,10 +2750,25 @@ private:
                                 << "changeColumnConstraints can get exactly one token \\in {\"set_not_null\", \"drop_not_null\"}"));
                             return TStatus::Error;
                         }
+
+                        const auto& column = table->Metadata->Columns.at(name);
+                        if (constraint.Item(0).Cast<TCoAtom>() == "set_not_null"
+                            && SessionCtx->Config().FeatureFlags.GetEnableSetColumnConstraint()
+                            && column.IsDefaultFromExpression() && !column.DefaultExpression->IsGenerated())
+                        {
+                            const auto& type = RemoveOptionality(*GetColumnTypeFromMetadata(column, ctx));
+                            TExprNode::TPtr lambda;
+                            if (auto status = CompileDefaultColumnLambda(column, type, table->Metadata->Cluster,
+                                    *SessionCtx, Types, ctx, lambda);
+                                status != TStatus::Ok)
+                            {
+                                return status;
+                            }
+                        }
                     } else if (alterColumnAction == "setDefaultValue") {
-                        if (table->Metadata->Kind == EKikimrTableKind::Olap) {
+                        if (table->Metadata->Kind == EKikimrTableKind::Olap && !NKikimr::AppData()->FeatureFlags.GetEnableCsDefaultValues()) {
                             ctx.AddError(TIssue(ctx.GetPosition(alterColumnList.Pos()),
-                                "Default values are not supported in column tables"));
+                                "Default values for column tables are disabled"));
                             return TStatus::Error;
                         }
 
@@ -2107,7 +2781,14 @@ private:
                             return TStatus::Error;
                         }
 
-                        auto defaultExpr = alterColumnList.Item(1);
+                        if (column && column->IsDefaultFromExpression() && column->DefaultExpression->IsGenerated()) {
+                            ctx.AddError(TIssue(ctx.GetPosition(nameNode.Pos()), TStringBuilder()
+                                << "Cannot alter the DEFAULT of GENERATED column " << name));
+                            return TStatus::Error;
+                        }
+
+                        const auto setDefault = alterColumnList.Cast<TKiSetDefaultValue>();
+                        auto defaultExpr = setDefault.Expression();
                         const auto defaultType = defaultExpr.Ref().GetTypeAnn();
 
                         if (!defaultType) {
@@ -2123,34 +2804,70 @@ private:
                             columnType = GetColumnTypeFromMetadata(*column, ctx);
                         }
 
+                        const bool columnNotNull = column && (column->NotNull || column->SetNotNullInProgress);
+
+                        // Fold constants first, preserving nonconstant SQL for expression defaults.
                         if (auto status = ValidateDefaultColumn(columnType, defaultType, defaultExpr, nameNode.Pos(), name, table, ctx, Types, [&](TExprNode::TPtr expr) {
-                            alterColumnList.Ptr()->ChildRef(1) = std::move(expr);
+                            setDefault.Ptr()->ChildRef(TKiSetDefaultValue::idx_Expression) = std::move(expr);
                             ctx.Step.Repeat(TExprStep::ExprEval);
-                        }, column ? (column->NotNull || column->SetNotNullInProgress) : false))
+                        }, columnNotNull, ShouldPreserveDefaultExpression(defaultExpr)))
                         {
                             return *status;
                         }
+
+                        if (!IsYqlNullExprNode(defaultExpr) && !IsLiteralDefaultValue(defaultExpr)) {
+                            if (!CheckDefaultExpressionEnabled(SessionCtx->Config(), nameNode.Pos(), name, ctx)) {
+                                return TStatus::Error;
+                            }
+                            if (!setDefault.SqlText()) {
+                                ctx.AddError(TIssue(ctx.GetPosition(nameNode.Pos()), "DEFAULT expression SQL text is missing"));
+                                return TStatus::Error;
+                            }
+                            if (const auto prefix = setDefault.ContextPrefix();
+                                prefix && !CheckDefaultExpressionPragmas(prefix.Cast().Value(), SessionCtx->Query().TranslationSettings,
+                                    nameNode.Pos(), ctx))
+                            {
+                                return TStatus::Error;
+                            }
+                            if (!column || !columnType) {
+                                ctx.AddError(TIssue(ctx.GetPosition(nameNode.Pos()), TStringBuilder()
+                                    << "Cannot determine the type of column " << name));
+                                return TStatus::Error;
+                            }
+
+                            auto expressionColumn = *column;
+                            expressionColumn.DefaultExpression = TDefaultExpressionColumnInfo{};
+                            expressionColumn.DefaultExpression->ExprText = TString(setDefault.SqlText().Cast().Value());
+                            expressionColumn.DefaultExpression->Stored = true;
+                            expressionColumn.DefaultExpression->Writable = true;
+                            expressionColumn.SetDefaultFromExpression();
+                            const auto& targetType = columnNotNull ? RemoveOptionality(*columnType) : *columnType;
+                            if (auto status = ValidateColumnExpression(expressionColumn, targetType, nameNode.Pos(),
+                                    TString(node.DataSink().Cluster()), *SessionCtx, Types, ctx);
+                                status != TStatus::Ok)
+                            {
+                                return status;
+                            }
+                        }
                     } else if (alterColumnAction == "dropDefault") {
                         auto* column = table->Metadata->Columns.FindPtr(name);
-                        if (table->Metadata->Kind == EKikimrTableKind::Olap) {
+                        if (table->Metadata->Kind == EKikimrTableKind::Olap && !NKikimr::AppData()->FeatureFlags.GetEnableCsDefaultValues()) {
                             ctx.AddError(TIssue(ctx.GetPosition(alterColumnList.Pos()),
-                                "Default values are not supported in column tables"));
+                                "Default values for column tables are disabled"));
                             return TStatus::Error;
                         }
 
                         if (column) {
-                            if (!column->IsDefaultKindDefined()) {
-                                ctx.AddError(TIssue(ctx.GetPosition(nameNode.Pos()), TStringBuilder()
-                                    << "AlterTable : " << NCommon::FullTableName(table->Metadata->Cluster, table->Metadata->Name)
-                                    << " Column: \"" << name
-                                    << "\" has no default to drop"));
-                                return TStatus::Error;
-                            }
                             if (column->IsDefaultFromSequence()) {
                                 ctx.AddError(TIssue(ctx.GetPosition(nameNode.Pos()), TStringBuilder()
                                     << "AlterTable : " << NCommon::FullTableName(table->Metadata->Cluster, table->Metadata->Name)
                                     << " Column: \"" << name
                                     << "\". Cannot drop default for a serial/sequence column"));
+                                return TStatus::Error;
+                            }
+                            if (column->IsDefaultFromExpression() && column->DefaultExpression->IsGenerated()) {
+                                ctx.AddError(TIssue(ctx.GetPosition(nameNode.Pos()), TStringBuilder()
+                                    << "Cannot alter the DEFAULT of GENERATED column " << name));
                                 return TStatus::Error;
                             }
                         }
@@ -2263,13 +2980,71 @@ private:
                         "Column FAMILY is not supported for column tables"));
                     return TStatus::Error;
                 }
+            } else if (name == "addStatistics") {
+                if (!SessionCtx->Config().FeatureFlags.GetEnableColumnStatistics()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(action.Pos()),
+                        "Multi-column statistics support is disabled"));
+                    return TStatus::Error;
+                }
+                auto listNode = action.Value().Cast<TExprList>();
+                TVector<TString> columnNames;
+                TVector<TString> typeNames;
+                TPositionHandle columnsPos = action.Pos();
+                for (size_t i = 0; i < listNode.Size(); ++i) {
+                    auto item = listNode.Item(i).Cast<TExprList>();
+                    auto itemName = TString(item.Item(0).Cast<TCoAtom>().Value());
+                    if (itemName == "statisticsColumns") {
+                        auto columnList = item.Item(1).Cast<TCoAtomList>();
+                        columnsPos = columnList.Pos();
+                        for (auto column : columnList) {
+                            TString columnName(column.Value());
+                            if (droppedColumns.contains(columnName)) {
+                                const auto code = table->Metadata->IsOlap() ? TIssuesIds::KIKIMR_SCHEME_ERROR : TIssuesIds::KIKIMR_BAD_REQUEST;
+                                ctx.AddError(YqlIssue(ctx.GetPosition(column.Pos()), code, TStringBuilder() << "Undefined column: " << columnName));
+                                return TStatus::Error;
+                            }
+                            if (!table->Metadata->Columns.contains(columnName) && !addedColumns.contains(columnName)) {
+                                ctx.AddError(TIssue(ctx.GetPosition(column.Pos()), TStringBuilder()
+                                    << "Statistics column: " << columnName << " was not found in the table"));
+                                return TStatus::Error;
+                            }
+                            columnNames.push_back(std::move(columnName));
+                        }
+                    } else if (itemName == "statisticsTypes") {
+                        auto typeList = item.Item(1).Cast<TCoAtomList>();
+                        for (auto type : typeList) {
+                            const auto typeName = to_upper(TString(type.Value()));
+                            if (typeName != "COUNT_MIN_SKETCH" && typeName != "EQ_HEIGHT_HISTOGRAM") {
+                                ctx.AddError(TIssue(ctx.GetPosition(type.Pos()), TStringBuilder()
+                                    << "Unknown statistic type: " << TString(type.Value())));
+                                return TStatus::Error;
+                            }
+                            typeNames.push_back(typeName);
+                        }
+                    }
+                }
+                if (IsIn(typeNames, "EQ_HEIGHT_HISTOGRAM")
+                        && !CheckEqHeightHistogramColumnTypes(
+                            columnNames, table->Metadata->Columns, columnsPos, ctx, &addedColumns)) {
+                    return TStatus::Error;
+                }
+            } else if (name == "setTableSettings" && table->Metadata->IsOlap()) {
+                auto listNode = action.Value().Cast<TCoNameValueTupleList>();
+                for (const auto& setting : listNode) {
+                    auto settingName = setting.Name().Value();
+                    if (settingName == "setMetricsLevel" || settingName == "resetMetricsLevel") {
+                        ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                            "METRICS_LEVEL is not supported for column tables"));
+                        return TStatus::Error;
+                    }
+                }
             } else if (name != "setTableSettings"
                     && name != "addChangefeed"
                     && name != "dropChangefeed"
                     && name != "renameIndexTo"
                     && name != "alterIndex"
-                    && name != "addStatistics"
                     && name != "dropStatistics"
+                    && name != "rebuildIndex"
                     && name != "compact")
             {
                 ctx.AddError(TIssue(ctx.GetPosition(action.Name().Pos()),
@@ -2288,32 +3063,43 @@ private:
         for (const auto& setting : settings) {
             auto name = setting.Name().Value();
             if (name == "setMeteringMode") {
-                if (!EnsureAtom(setting.Value().Ref(), ctx)) {
-                    return false;
-                }
-                auto val = to_lower(TString(setting.Value().template Cast<TCoAtom>().Value()));
+                const auto val = to_lower(TString(
+                    setting.Value().Cast<TCoDataCtor>().Literal().template Cast<TCoAtom>().Value()));
                 Ydb::Topic::MeteringMode meteringMode;
-                auto result = GetTopicMeteringModeFromString(val, meteringMode);
-                if (!result) {
+                if (!GetTopicMeteringModeFromString(val, meteringMode)) {
                     ctx.AddError(TIssue(ctx.GetPosition(setting.Value().Ref().Pos()),
                                         TStringBuilder() << "unknown metering_mode: " << val));
+                    return false;
                 }
-
-            } else if (name == "setMinPartitions") {
-                ui32 value = FromString<ui32>(
-                        setting.Value().Cast<TCoDataCtor>().Literal().template Cast<TCoAtom>().Value()
-                );
-                minParts = value;
+            } else if (name == "setMinPartitions" || name == "setMaxPartitions") {
+                const auto literal = setting.Value().Cast<TCoDataCtor>().Literal().template Cast<TCoAtom>().Value();
+                ui32 value = 0;
+                if (!TryFromString<ui32>(literal, value)) {
+                    ctx.AddError(TIssue(ctx.GetPosition(setting.Value().Ref().Pos()),
+                        TStringBuilder() << (name == "setMinPartitions" ? "min_active_partitions" : "max_active_partitions")
+                            << " value is out of Uint32 range: " << literal));
+                    return false;
+                }
+                if (name == "setMinPartitions") {
+                    minParts = value;
+                } else {
+                    maxPartitions = value;
+                }
                 errorPos = ctx.GetPosition(setting.Value().Ref().Pos());
-            } else if (name == "setMaxPartitions") {
-                ui32 value = FromString<ui32>(
-                        setting.Value().Cast<TCoDataCtor>().Literal().template Cast<TCoAtom>().Value()
-                );
-                maxPartitions = value;
-                errorPos = ctx.GetPosition(setting.Value().Ref().Pos());
+            } else if (name == "resetMetricsLevel"
+                    || name == "resetRetentionPeriod"
+                    || name == "resetRetentionStorage"
+                    || name == "resetPartitionWriteSpeed"
+                    || name == "resetPartitionWriteBurstSpeed"
+                    || name == "resetSupportedCodecs"
+                    || name == "resetContentBasedDeduplication"
+                    || name == "resetAutoPartitioningStabilizationWindow"
+                    || name == "resetAutoPartitioningUpUtilizationPercent"
+                    || name == "resetAutoPartitioningDownUtilizationPercent") {
+                // Applied in execution: native Topic API reset or SET of the default value.
             } else if (name.StartsWith("reset")) {
                 ctx.AddError(TIssue(
-                        errorPos,
+                        ctx.GetPosition(setting.Name().Pos()),
                         TStringBuilder() << "RESET is currently not supported for topic options")
                 );
                 return false;
@@ -2359,7 +3145,7 @@ private:
     }
 
     virtual TStatus HandleCreateTopic(TKiCreateTopic node, TExprContext& ctx) override {
-        if (!CheckTopicSettings(node.Settings(), ctx)) {
+        if (!CheckTopicSettings(node.TopicSettings(), ctx) || !CheckTopicSettings(node.Settings(), ctx)) {
             return TStatus::Error;
         }
 
@@ -2435,7 +3221,7 @@ private:
     }
 
     virtual TStatus HandleAlterTopic(TKiAlterTopic node, TExprContext& ctx) override {
-        if (!CheckTopicSettings(node.Settings(), ctx)) {
+        if (!CheckTopicSettings(node.TopicSettings(), ctx) || !CheckTopicSettings(node.Settings(), ctx)) {
             return TStatus::Error;
         }
        THashSet<TString> allConsumers;
@@ -2513,6 +3299,9 @@ private:
                 "ca_cert",
                 "consistency_level",
                 "commit_interval",
+                "initial_scan",
+                "bootstrap",
+                "availability_period",
             };
             settings.insert(begin(REPLICATION_AND_TRANSFER_SECRETS_SETTINGS), end(REPLICATION_AND_TRANSFER_SECRETS_SETTINGS));
             return settings;
@@ -2654,11 +3443,41 @@ private:
     }
 
     virtual TStatus HandleTruncateTable(NNodes::TKiTruncateTable node, TExprContext& ctx) override {
-        // there is will be checking on feature flag
         node.Ptr()->SetTypeAnn(node.World().Ref().GetTypeAnn());
 
         if (!node.TablePath().Value()) {
             ctx.AddError(TIssue(ctx.GetPosition(node.TablePath().Pos()), "TablePath can't be empty."));
+            return TStatus::Error;
+        }
+
+        bool unsafe = false;
+        for (const auto& setting : node.Settings()) {
+            const auto name = setting.Name().Value();
+            if (name != "UNSAFE") {
+                ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                    TStringBuilder() << "Unknown TRUNCATE TABLE setting: " << name));
+                return TStatus::Error;
+            }
+
+            // The grammar only admits a bool literal here, so this cannot be anything else.
+            unsafe = setting.Value().Cast<TCoBool>().Literal().Value() == "true";
+        }
+
+        if (unsafe && !SessionCtx->Config().FeatureFlags.GetEnableUnsafeTruncateTable()) {
+            ctx.AddError(TIssue(ctx.GetPosition(node.Pos()),
+                "TRUNCATE TABLE ... WITH (unsafe = true) is disabled. Please contact your system administrator to enable it"));
+            return TStatus::Error;
+        }
+
+        if (unsafe && !SessionCtx->Config().EnableUnsafeTruncateTable.Get().GetOrElse(false)) {
+            ctx.AddError(TIssue(ctx.GetPosition(node.Pos()),
+                "TRUNCATE TABLE ... WITH (unsafe = true) requires PRAGMA kikimr.EnableUnsafeTruncateTable=\"true\" in the query"));
+            return TStatus::Error;
+        }
+
+        if (unsafe && !SessionCtx->Tables().EnsureTableExists(TString(node.DataSink().Cluster()),
+            TString(node.TablePath().Value()), node.Pos(), ctx))
+        {
             return TStatus::Error;
         }
 
@@ -2678,7 +3497,7 @@ private:
         }
 
         static const THashSet<TString> supportedSettings = {
-            "owner", "MAX_SHARDS", "MAX_SHARDS_IN_PATH", "MAX_PATHS", "MAX_CHILDREN_IN_DIR"
+            "owner", "MAX_SHARDS", "MAX_SHARDS_IN_PATH", "MAX_PATHS", "MAX_CHILDREN_IN_DIR", "TABLES_METRICS_LEVEL"
         };
 
         for (const auto& setting : node.Settings()) {
@@ -2711,6 +3530,24 @@ private:
             }
             if (name == "MAX_CHILDREN_IN_DIR") {
                 if (!ValidateInteger(ctx, value, name)) {
+                    return TStatus::Error;
+                }
+            }
+            if (name == "TABLES_METRICS_LEVEL") {
+                if (!SessionCtx->Config().FeatureFlags.GetEnableDataShardDetailedMetrics()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                        TStringBuilder() << "TABLES_METRICS_LEVEL is not supported: EnableDataShardDetailedMetrics is off"));
+                    return TStatus::Error;
+                }
+                if (!value.Maybe<TCoDataCtor>()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                        TStringBuilder() << "Value of the TABLES_METRICS_LEVEL must be a string or an integer."));
+                    return TStatus::Error;
+                }
+                NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel metricsLevel;
+                TString error;
+                if (!ParseDatabaseTablesMetricsLevel(value.Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value(), metricsLevel, error)) {
+                    ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()), error));
                     return TStatus::Error;
                 }
             }
@@ -2857,6 +3694,22 @@ private:
             return status;
         }
 
+        node.Ptr()->SetTypeAnn(node.World().Ref().GetTypeAnn());
+        return TStatus::Ok;
+    }
+
+    TStatus HandleKillSession(TKiKillSession node, TExprContext& ctx) override {
+        if (!EnsureWorldType(node.World().Ref(), ctx)
+            || !EnsureSpecificDataSink(node.DataSink().Ref(), KikimrProviderName, ctx)
+            || !EnsureSpecificDataType(node.SessionId().Ref(), EDataSlot::Utf8, ctx))
+        {
+            return TStatus::Error;
+        }
+        if (!node.SessionId().Maybe<TCoUtf8>() && !node.SessionId().Maybe<TCoParameter>()) {
+            ctx.AddError(TIssue(ctx.GetPosition(node.SessionId().Pos()),
+                "KILL SESSION expects a session identifier or an Utf8 parameter"));
+            return TStatus::Error;
+        }
         node.Ptr()->SetTypeAnn(node.World().Ref().GetTypeAnn());
         return TStatus::Ok;
     }
@@ -3069,6 +3922,19 @@ private:
     }
 
     virtual TStatus HandleAnalyze(NNodes::TKiAnalyzeTable node, TExprContext& ctx) override {
+        if (auto sampleRate = node.SampleRate(); sampleRate) {
+            if (!sampleRate.Maybe<TCoDouble>()) {
+                ctx.AddError(TIssue(ctx.GetPosition(sampleRate.Cast().Pos()),
+                    "ANALYZE SAMPLE rate must evaluate to Double"));
+                return TStatus::Error;
+            }
+            if (!SessionCtx->Config().FeatureFlags.GetEnableAnalyzeSampling()) {
+                ctx.AddError(TIssue(ctx.GetPosition(sampleRate.Cast().Pos()),
+                    "ANALYZE sampling is disabled"));
+                return TStatus::Error;
+            }
+        }
+
         auto table = SessionCtx->Tables().EnsureTableExists(TString(node.DataSink().Cluster()), TString(node.Table().Value()), node.Pos(), ctx);
         if (!table) {
             return TStatus::Error;
@@ -3169,6 +4035,12 @@ private:
 };
 
 } // namespace
+
+IGraphTransformer::TStatus CompileTableGeneratedColumnExpressions(TKikimrTableDescription& table,
+    const TString& cluster, TKikimrSessionContext& sessionCtx, TTypeAnnotationContext& typeCtx, TExprContext& ctx)
+{
+    return CompileGeneratedLambdas(table, cluster, sessionCtx, typeCtx, ctx);
+}
 
 TAutoPtr<IGraphTransformer> CreateKiSourceTypeAnnotationTransformer(TIntrusivePtr<TKikimrSessionContext> sessionCtx,
     TTypeAnnotationContext& types)

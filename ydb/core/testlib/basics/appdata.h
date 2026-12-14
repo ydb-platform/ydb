@@ -5,6 +5,7 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/channel_profiles.h>
 #include <ydb/core/base/domain.h>
+#include <ydb/core/base/storage_pool_kinds.h>
 #include <ydb/core/formats/factory.h>
 #include <ydb/core/scheme/scheme_type_registry.h>
 #include <ydb/core/testlib/actors/test_runtime.h>
@@ -61,11 +62,16 @@ namespace NKikimr {
             std::shared_ptr<NDataShard::IExportFactory> DataShardExportFactory;
             std::shared_ptr<NPDisk::IIoContextFactory> IoContext;
             std::shared_ptr<NSchemeShard::IOperationFactory> SchemeOperationFactory;
+            std::shared_ptr<NSysView::ISystemViewScanFactory> SystemViewScanFactory;
+            std::shared_ptr<NSchemeShard::NSqlBackup::IProvider> SqlBackupProvider;
 
             ~TMine();
         };
 
         using TFnReg = std::function<NMiniKQL::IFunctionRegistry*(const NScheme::TTypeRegistry&)>;
+
+        struct TLightweightTag {};
+        explicit TAppPrepare(TLightweightTag, std::shared_ptr<NDataShard::IExportFactory> ef = {});
 
         TAppPrepare(std::shared_ptr<NKikimr::NDataShard::IExportFactory> ef = {});
 
@@ -107,6 +113,7 @@ namespace NKikimr {
         NKikimrConfig::THiveConfig HiveConfig;
         NKikimrConfig::TDataShardConfig DataShardConfig;
         NKikimrConfig::TColumnShardConfig ColumnShardConfig;
+        NKikimrConfig::TBlobCacheConfig BlobCacheConfig;
         NKikimrConfig::TSmallBlobsQuotaConfig SmallBlobsQuotaConfig;
         NKikimrConfig::TSchemeShardConfig SchemeShardConfig;
         NKikimrConfig::TMeteringConfig MeteringConfig;

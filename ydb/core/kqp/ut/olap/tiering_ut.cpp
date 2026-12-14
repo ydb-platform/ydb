@@ -2,8 +2,10 @@
 #include "helpers/local.h"
 #include "helpers/query_executor.h"
 #include "helpers/writer.h"
+#include "tiering_test_enums.h"
 
 #include <ydb/core/kqp/ut/common/columnshard.h>
+#include <util/generic/size_literals.h>
 #include <ydb/core/kqp/ut/common/olap_indexes_enums.h>
 #include <ydb/core/tx/columnshard/data_locks/locks/list.h>
 #include <ydb/core/tx/columnshard/engines/changes/abstract/abstract.h>
@@ -15,10 +17,13 @@
 #include <ydb/core/wrappers/abstract.h>
 #include <ydb/core/wrappers/fake_storage.h>
 #include <ydb/library/aws_init/aws.h>
+#include <ydb/services/scheme_secret/service.h>
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/builder.h>
 
 #include <library/cpp/testing/hook/hook.h>
+
+#include <util/string/join.h>
 
 namespace NKikimr::NKqp {
 
@@ -46,6 +51,55 @@ private:
     std::atomic<ui64> AbortedWrites{ 0 };
 };
 
+// Wraps the real schema secrets service: while `Fail` is set, every resolution request is answered with UNAVAILABLE
+// (as if scheme shard / scheme cache were unreachable), otherwise the request is forwarded to the real service.
+class TFlakySchemaSecretsService: public TActorBootstrapped<TFlakySchemaSecretsService> {
+public:
+    struct TState {
+        std::atomic<bool> Fail = false;
+        std::atomic<ui32> FailedRequests = 0;
+    };
+
+private:
+    std::shared_ptr<TState> State;
+    TActorId Inner;
+
+public:
+    TFlakySchemaSecretsService(std::shared_ptr<TState> state)
+        : State(std::move(state)) {
+    }
+
+    void Bootstrap() {
+        Inner = Register(NSecret::TDescribeSchemaSecretsServiceFactory().CreateService());
+        Become(&TThis::StateWork);
+    }
+
+    STFUNC(StateWork) {
+        if (ev->GetTypeRewrite() == NSecret::TDescribeSchemaSecretsService::TEvResolveSecret::EventType && State->Fail.load()) {
+            auto* msg = ev->Get<NSecret::TDescribeSchemaSecretsService::TEvResolveSecret>();
+            msg->Promise.SetValue(NKqp::TEvDescribeSecretsResponse::TDescription(
+                Ydb::StatusIds::UNAVAILABLE, { NYql::TIssue("scheme shard is unavailable") }));
+            ++State->FailedRequests;
+            return;
+        }
+        Forward(ev, Inner);
+    }
+};
+
+class TFlakySchemaSecretsServiceFactory: public NSecret::IDescribeSchemaSecretsServiceFactory {
+private:
+    std::shared_ptr<TFlakySchemaSecretsService::TState> State = std::make_shared<TFlakySchemaSecretsService::TState>();
+
+public:
+    const std::shared_ptr<TFlakySchemaSecretsService::TState>& GetState() const {
+        return State;
+    }
+
+    NActors::IActor* CreateService() override {
+        return new TFlakySchemaSecretsService(State);
+    }
+};
+
 template <class TCtrl = NOlap::TWaitCompactionController>
 class TTieringTestHelper {
 private:
@@ -57,7 +111,7 @@ private:
     YDB_ACCESSOR(TString, TablePath, DEFAULT_TABLE_PATH);
 
 public:
-    TTieringTestHelper(bool enableLocalIndexAsSchemeObject = true) {
+    TTieringTestHelper(bool enableLocalIndexAsSchemeObject = true, std::function<void(TKikimrSettings&)> patchSettings = {}) {
         CsController.emplace(NYDBTest::TControllers::RegisterCSControllerGuard<TCtrl>());
         (*CsController)->SetSkipSpecialCheckForEvict(true);
 
@@ -67,7 +121,10 @@ public:
         runnerSettings.FeatureFlags.SetEnableColumnshardBool(true);
         runnerSettings.FeatureFlags.SetEnableColumnStore(true);
         runnerSettings.FeatureFlags.SetEnableLocalIndexAsSchemeObject(enableLocalIndexAsSchemeObject);
-        
+        if (patchSettings) {
+            patchSettings(runnerSettings);
+        }
+
         TestHelper.emplace(runnerSettings);
         // Shorten LongTx delays directly on AppData so MinSnapshotForNewReads advances quickly
         // for tier blob GC to run within the test's WaitCondition window.
@@ -87,17 +144,17 @@ public:
     }
 
     TTestHelper& GetTestHelper() {
-        AFL_VERIFY(TestHelper);
+        YDB_LOG_VERIFY(TestHelper);
         return *TestHelper;
     }
 
     TLocalHelper& GetOlapHelper() {
-        AFL_VERIFY(OlapHelper);
+        YDB_LOG_VERIFY(OlapHelper);
         return *OlapHelper;
     }
 
     TCtrlGuard& GetCsController() {
-        AFL_VERIFY(CsController);
+        YDB_LOG_VERIFY(CsController);
         return *CsController;
     }
 
@@ -137,6 +194,136 @@ Y_TEST_HOOK_AFTER_RUN(ShutdownAwsAPI) {
 }
 
 Y_UNIT_TEST_SUITE(KqpOlapTiering) {
+    Y_UNIT_TEST(TieringNeedActualization, ETieringTableKind, ETieringReboot) {
+        const bool inStore = Arg<0>() == ETieringTableKind::InStore;
+        const bool reboot = Arg<1>() == ETieringReboot::Reboot;
+        using namespace NWrappers::NExternalStorage;
+        auto* storage = Singleton<TFakeExternalStorage>();
+        storage->Clear();
+        TTieringTestHelper tieringHelper{true, [](TKikimrSettings& settings) {
+            settings.FeatureFlags.SetEnableTieringObjectKeyTree(true);
+        }};
+        auto& testHelper = tieringHelper.GetTestHelper();
+        auto& controller = tieringHelper.GetCsController();
+        controller->SetOverrideMaxReadStaleness(TDuration::Seconds(1));
+        controller->SetOverridePeriodicWakeupActivationPeriod(TDuration::Seconds(1));
+        const TString tablePath = inStore ? DEFAULT_TABLE_PATH : TString("/Root/olapTable");
+        const TString objectPath = inStore ? TString("/Root/olapStore") : tablePath;
+        const TString objectType = inStore ? "TABLESTORE" : "TABLE";
+        tieringHelper.SetTablePath(tablePath);
+        if (inStore) {
+            tieringHelper.GetOlapHelper().CreateTestOlapTable("olapTable", "olapStore", 1, 1);
+        } else {
+            tieringHelper.GetOlapHelper().CreateTestOlapStandaloneTable("olapTable", 1);
+        }
+
+        const auto alterOptions = [&](const TString& options) {
+            return testHelper.GetSession().ExecuteSchemeQuery(TStringBuilder()
+                << "ALTER OBJECT `" << objectPath << "` (TYPE " << objectType << ") SET (ACTION=UPSERT_OPTIONS, " << options << ");")
+                .GetValueSync();
+        };
+
+        const auto setActualization = [&](const bool enabled) {
+            const auto result = alterOptions(TStringBuilder() << "TIERING_NEED_ACTUALIZATION=`" << (enabled ? "true" : "false") << "`");
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+
+        const auto checkOption = [&](const bool expected) {
+            auto desc = testHelper.GetKikimr().GetTestClient().Ls(objectPath);
+            UNIT_ASSERT(desc);
+            const auto& path = desc->Record.GetPathDescription();
+            const auto& schema = inStore ? path.GetColumnStoreDescription().GetSchemaPresets(0).GetSchema()
+                                        : path.GetColumnTableDescription().GetSchema();
+            UNIT_ASSERT_VALUES_EQUAL(schema.GetOptions().GetTieringNeedActualization(), expected);
+        };
+
+        const auto alterPrefix = [&](const TString& prefix) {
+            const auto result = testHelper.GetSession().ExecuteSchemeQuery(TStringBuilder()
+                << "ALTER TABLE `" << tablePath << "` SET TTL Interval(\"P1D\") TO EXTERNAL DATA SOURCE `"
+                << DEFAULT_TIER_PATH << "`.`" << prefix << "` ON " << DEFAULT_COLUMN_NAME << ";").GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+
+        const auto checkRows = [&]() {
+            auto client = testHelper.GetKikimr().GetTableClient();
+            const auto rows = ExecuteScanQuery(client, TStringBuilder() << "SELECT COUNT(*) AS cnt FROM `" << tablePath << "`;");
+            UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(GetUint64(rows[0].at("cnt")), 2000);
+        };
+
+        const auto waitMigrated = [&](const TString& prefix) {
+            controller->WaitCondition(TDuration::Seconds(60), [&]() {
+                const auto keys = storage->GetBucket("olap-tier1").GetObjectKeys();
+                if (keys.empty()) {
+                    return false;
+                }
+
+                for (const auto& key : keys) {
+                    if (!key.StartsWith(prefix + "/")) {
+                        return false;
+                    }
+                }
+
+                return true;
+            });
+
+            checkRows();
+        };
+
+        checkOption(false);
+        const auto invalid = alterOptions("TIERING_NEED_ACTUALIZATION=`notabool`");
+        UNIT_ASSERT(!invalid.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(invalid.GetIssues().ToString(), "TIERING_NEED_ACTUALIZATION");
+        setActualization(false);
+        testHelper.CreateTier(DEFAULT_TIER_NAME);
+        WriteTestData(testHelper.GetKikimr(), tablePath, 0, 3600000000, 2000);
+        testHelper.SetTiering(tablePath, DEFAULT_TIER_PATH, DEFAULT_COLUMN_NAME);
+        controller->WaitActualization(TDuration::Seconds(5), true);
+        tieringHelper.CheckAllDataInTier(DEFAULT_TIER_PATH);
+        checkRows();
+
+        const auto oldKeys = storage->GetBucket("olap-tier1").GetObjectKeys();
+        UNIT_ASSERT(!oldKeys.empty());
+        for (const auto& key : oldKeys) {
+            UNIT_ASSERT_C(!key.Contains('/'), key);
+        }
+
+        const auto writesBefore = storage->GetWritesCount();
+        alterPrefix("archive/data");
+        controller->WaitActualization(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(storage->GetWritesCount(), writesBefore);
+        UNIT_ASSERT(storage->GetBucket("olap-tier1").GetObjectKeys() == oldKeys);
+        checkRows();
+
+        if (reboot) {
+            controller->DisableBackground(NYDBTest::ICSController::EBackground::TTL);
+        }
+
+        setActualization(true);
+        const auto unrelated = alterOptions("SCAN_READER_POLICY_NAME=`SIMPLE`");
+        UNIT_ASSERT_C(unrelated.IsSuccess(), unrelated.GetIssues().ToString());
+        checkOption(true);
+        if (reboot) {
+            testHelper.RebootTablets(tablePath);
+            controller->EnableBackground(NYDBTest::ICSController::EBackground::TTL);
+        }
+
+        waitMigrated("archive/data");
+
+        const auto writesBeforeAlter = storage->GetWritesCount();
+        alterPrefix("archive/migrated");
+        waitMigrated("archive/migrated");
+        UNIT_ASSERT(storage->GetWritesCount() > writesBeforeAlter);
+
+        setActualization(false);
+        checkOption(false);
+        const auto writesAfter = storage->GetWritesCount();
+        alterPrefix("another/path");
+        controller->WaitActualization(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(storage->GetWritesCount(), writesAfter);
+        checkRows();
+    }
+
     Y_UNIT_TEST(EvictionResetTiering) {
         TTieringTestHelper tieringHelper;
         auto& csController = tieringHelper.GetCsController();
@@ -371,6 +558,215 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
         }
     }
 
+    Y_UNIT_TEST(ReadAfterRestartWithTransientSchemaSecretsFailure) {
+        auto secretsServiceFactory = std::make_shared<TFlakySchemaSecretsServiceFactory>();
+        TTieringTestHelper tieringHelper(true, [&](TKikimrSettings& settings) {
+            settings.SetDescribeSchemaSecretsServiceFactory(secretsServiceFactory);
+        });
+        auto& secretsService = *secretsServiceFactory->GetState();
+        auto& csController = tieringHelper.GetCsController();
+        auto& olapHelper = tieringHelper.GetOlapHelper();
+        auto& testHelper = tieringHelper.GetTestHelper();
+        NYdb::NTable::TTableClient tableClient = testHelper.GetKikimr().GetTableClient();
+
+        olapHelper.CreateTestOlapTable();
+        {
+            auto result = testHelper.GetSession().ExecuteSchemeQuery(R"(
+                CREATE SECRET `/Root/tier1-access-key` WITH (value = "secretAccessKey");
+                CREATE SECRET `/Root/tier1-secret-key` WITH (value = "fakeSecret");
+            )").GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS, result.GetIssues().ToString());
+        }
+        {
+            auto result = testHelper.GetSession().ExecuteSchemeQuery(R"(
+                CREATE EXTERNAL DATA SOURCE `)" + DEFAULT_TIER_PATH + R"(` WITH (
+                    SOURCE_TYPE="ObjectStorage",
+                    LOCATION="http://fake.fake/olap-)" + DEFAULT_TIER_NAME + R"(",
+                    AUTH_METHOD="AWS",
+                    AWS_ACCESS_KEY_ID_SECRET_PATH="/Root/tier1-access-key",
+                    AWS_SECRET_ACCESS_KEY_SECRET_PATH="/Root/tier1-secret-key",
+                    AWS_REGION="ru-central1"
+                );
+            )").GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS, result.GetIssues().ToString());
+        }
+        tieringHelper.WriteSampleData();
+        testHelper.SetTiering(DEFAULT_TABLE_PATH, DEFAULT_TIER_PATH, DEFAULT_COLUMN_NAME);
+        csController->WaitCompactions(TDuration::Seconds(5));
+        csController->WaitActualization(TDuration::Seconds(5));
+        csController->DisableBackground(NYDBTest::ICSController::EBackground::TTL);
+        tieringHelper.CheckAllDataInTier(DEFAULT_TIER_PATH);
+
+        const TString selectQuery = R"(SELECT MAX(level) AS level FROM `/Root/olapStore/olapTable`)";
+        i32 expectedLevel;
+        {
+            auto rows = ExecuteScanQuery(tableClient, selectQuery);
+            UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
+            expectedLevel = GetInt32(rows[0].at("level"));
+        }
+
+        std::vector<ui64> tableShards;
+        {
+            auto* runtime = testHelper.GetKikimr().GetTestServer().GetRuntime();
+            const auto describeResult = DescribeTable(&testHelper.GetKikimr().GetTestServer(), runtime->AllocateEdgeActor(), DEFAULT_TABLE_PATH);
+            for (const auto shard : describeResult.GetPathDescription().GetColumnTableDescription().GetSharding().GetColumnShards()) {
+                tableShards.push_back(shard);
+            }
+        }
+        UNIT_ASSERT(!tableShards.empty());
+        const auto allTableShardsActive = [&]() {
+            for (const auto shard : tableShards) {
+                if (!csController->IsActiveTablet(shard)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        UNIT_ASSERT(allTableShardsActive());
+
+        // Fail every secret resolution while the shards are restarting
+        secretsService.Fail = true;
+        testHelper.RebootTablets(DEFAULT_TABLE_PATH);
+        const TInstant rebootDeadline = TInstant::Now() + TDuration::Seconds(30);
+        while (TInstant::Now() < rebootDeadline && (secretsService.FailedRequests.load() < tableShards.size() || !allTableShardsActive())) {
+            Sleep(TDuration::MilliSeconds(200));
+        }
+        UNIT_ASSERT_GE(secretsService.FailedRequests.load(), tableShards.size());
+        UNIT_ASSERT(allTableShardsActive());
+
+        // Secrets are resolvable again: the shard must restore access to the tier on its own
+        secretsService.Fail = false;
+
+        bool restored = false;
+        TString lastError;
+        const TInstant deadline = TInstant::Now() + TDuration::Seconds(60);
+        while (TInstant::Now() < deadline) {
+            auto it = tableClient.StreamExecuteScanQuery(selectQuery).GetValueSync();
+            UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
+            auto part = it.ReadNext().GetValueSync();
+            if (part.IsSuccess()) {
+                UNIT_ASSERT(part.HasResultSet());
+                auto resultSet = part.ExtractResultSet();
+                NYdb::TResultSetParser parser(resultSet);
+                UNIT_ASSERT(parser.TryNextRow());
+                UNIT_ASSERT_VALUES_EQUAL(GetInt32(parser.GetValue("level")), expectedLevel);
+                restored = true;
+                break;
+            }
+            lastError = part.GetIssues().ToString();
+            Cerr << "read from tier failed: " << lastError << Endl;
+            Sleep(TDuration::Seconds(3));
+        }
+        UNIT_ASSERT_C(restored, "tier access was not restored after a transient secret resolution failure: " << lastError);
+    }
+
+    Y_UNIT_TEST(InFlightReadRetriesAfterTransientSchemaSecretsFailure) {
+        auto secretsServiceFactory = std::make_shared<TFlakySchemaSecretsServiceFactory>();
+        TTieringTestHelper tieringHelper(true, [&](TKikimrSettings& settings) {
+            settings.SetDescribeSchemaSecretsServiceFactory(secretsServiceFactory);
+            // Keep the same TReadingAction alive long enough for secrets to recover and the holder to pick up the new operator.
+            auto* policy = settings.AppConfig.MutableColumnShardConfig()->MutableReadRetryPolicy();
+            policy->SetInitialRetryDelayMs(50);
+            policy->SetMaxRetryDelayMs(500);
+            policy->SetMaxRetries(200);
+        });
+        auto& secretsService = *secretsServiceFactory->GetState();
+        auto& csController = tieringHelper.GetCsController();
+        auto& olapHelper = tieringHelper.GetOlapHelper();
+        auto& testHelper = tieringHelper.GetTestHelper();
+        NYdb::NTable::TTableClient tableClient = testHelper.GetKikimr().GetTableClient();
+
+        olapHelper.CreateTestOlapTable();
+        {
+            auto result = testHelper.GetSession().ExecuteSchemeQuery(R"(
+                CREATE SECRET `/Root/tier1-access-key` WITH (value = "secretAccessKey");
+                CREATE SECRET `/Root/tier1-secret-key` WITH (value = "fakeSecret");
+            )").GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS, result.GetIssues().ToString());
+        }
+        {
+            auto result = testHelper.GetSession().ExecuteSchemeQuery(R"(
+                CREATE EXTERNAL DATA SOURCE `)" + DEFAULT_TIER_PATH + R"(` WITH (
+                    SOURCE_TYPE="ObjectStorage",
+                    LOCATION="http://fake.fake/olap-)" + DEFAULT_TIER_NAME + R"(",
+                    AUTH_METHOD="AWS",
+                    AWS_ACCESS_KEY_ID_SECRET_PATH="/Root/tier1-access-key",
+                    AWS_SECRET_ACCESS_KEY_SECRET_PATH="/Root/tier1-secret-key",
+                    AWS_REGION="ru-central1"
+                );
+            )").GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS, result.GetIssues().ToString());
+        }
+        tieringHelper.WriteSampleData();
+        testHelper.SetTiering(DEFAULT_TABLE_PATH, DEFAULT_TIER_PATH, DEFAULT_COLUMN_NAME);
+        csController->WaitCompactions(TDuration::Seconds(5));
+        csController->WaitActualization(TDuration::Seconds(5));
+        csController->DisableBackground(NYDBTest::ICSController::EBackground::TTL);
+        tieringHelper.CheckAllDataInTier(DEFAULT_TIER_PATH);
+
+        const TString selectQuery = R"(SELECT MAX(level) AS level FROM `/Root/olapStore/olapTable`)";
+        i32 expectedLevel;
+        {
+            auto rows = ExecuteScanQuery(tableClient, selectQuery);
+            UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
+            expectedLevel = GetInt32(rows[0].at("level"));
+        }
+
+        std::vector<ui64> tableShards;
+        {
+            auto* runtime = testHelper.GetKikimr().GetTestServer().GetRuntime();
+            const auto describeResult = DescribeTable(&testHelper.GetKikimr().GetTestServer(), runtime->AllocateEdgeActor(), DEFAULT_TABLE_PATH);
+            for (const auto shard : describeResult.GetPathDescription().GetColumnTableDescription().GetSharding().GetColumnShards()) {
+                tableShards.push_back(shard);
+            }
+        }
+        UNIT_ASSERT(!tableShards.empty());
+        const auto allTableShardsActive = [&]() {
+            for (const auto shard : tableShards) {
+                if (!csController->IsActiveTablet(shard)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        UNIT_ASSERT(allTableShardsActive());
+
+        secretsService.Fail = true;
+        testHelper.RebootTablets(DEFAULT_TABLE_PATH);
+        const TInstant rebootDeadline = TInstant::Now() + TDuration::Seconds(30);
+        while (TInstant::Now() < rebootDeadline && (secretsService.FailedRequests.load() < tableShards.size() || !allTableShardsActive())) {
+            Sleep(TDuration::MilliSeconds(200));
+        }
+        UNIT_ASSERT_GE(secretsService.FailedRequests.load(), tableShards.size());
+        UNIT_ASSERT(allTableShardsActive());
+
+        auto it = tableClient.StreamExecuteScanQuery(selectQuery).GetValueSync();
+        UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
+        auto partFuture = it.ReadNext();
+
+        // The scan must start while the operator is still unavailable and keep retrying on the same TReadingAction.
+        const TInstant startedReadDeadline = TInstant::Now() + TDuration::Seconds(5);
+        while (TInstant::Now() < startedReadDeadline && !partFuture.HasValue()) {
+            Sleep(TDuration::MilliSeconds(50));
+        }
+        UNIT_ASSERT_C(!partFuture.HasValue(), "in-flight scan finished before the tier recovered");
+
+        secretsService.Fail = false;
+
+        const TInstant deadline = TInstant::Now() + TDuration::Seconds(60);
+        while (!partFuture.HasValue() && TInstant::Now() < deadline) {
+            Sleep(TDuration::MilliSeconds(200));
+        }
+        UNIT_ASSERT_C(partFuture.HasValue(), "in-flight scan did not finish after secrets were restored");
+        auto part = partFuture.GetValueSync();
+        UNIT_ASSERT_C(part.IsSuccess(), part.GetIssues().ToString());
+        UNIT_ASSERT(part.HasResultSet());
+        auto resultSet = part.ExtractResultSet();
+        NYdb::TResultSetParser parser(resultSet);
+        UNIT_ASSERT(parser.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(GetInt32(parser.GetValue("level")), expectedLevel);
+    }
+
     Y_UNIT_TEST(TtlBorders) {
         TTieringTestHelper tieringHelper;
         auto& csController = tieringHelper.GetCsController();
@@ -594,7 +990,7 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
         
         {
             auto alterQuery =
-                R"(ALTER OBJECT `/Root/olapStore` (TYPE TABLESTORE) SET (ACTION=UPSERT_INDEX, NAME=index_ngramm_uid, TYPE=MAX,
+                R"(ALTER OBJECT `/Root/olapStore` (TYPE TABLESTORE) SET (ACTION=UPSERT_INDEX, NAME=index_ngramm_uid, TYPE=MIN_MAX,
                     FEATURES=`{"inherit_portion_storage" : true, "column_name" : "level"}`);
                 )";
             auto session = tableClient.CreateSession().GetValueSync().GetSession();
@@ -624,6 +1020,84 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
         }
 
         ExecuteScanQuery(tableClient, "SELECT *  FROM `/Root/olapStore/olapTable`");
+    }
+
+    // Issue #26733: a ngramm bloom index whose rebuilt filter exceeds the storage MaxBlobSize used to abort
+    // the tablet with "blob size for secondary data ... bigger than limit" during tiering actualization.
+    Y_UNIT_TEST(OversizedNGrammIndexOnTiering) {
+        TTieringTestHelper tieringHelper;
+        auto& csController = tieringHelper.GetCsController();
+        auto& olapHelper = tieringHelper.GetOlapHelper();
+        auto& testHelper = tieringHelper.GetTestHelper();
+        olapHelper.CreateTestOlapTable();
+        testHelper.CreateTier(DEFAULT_TIER_NAME);
+
+        NYdb::NTable::TTableClient tableClient = testHelper.GetKikimr().GetTableClient();
+
+        {
+            auto alterQuery =
+                R"(ALTER OBJECT `/Root/olapStore` (TYPE TABLESTORE) SET (ACTION=UPSERT_INDEX, NAME=index_ngramm_uid, TYPE=BLOOM_NGRAMM_FILTER,
+                    FEATURES=`{"column_name" : "uid", "ngramm_size" : 3, "hashes_count" : 2, "filter_size_bytes" : 512, "records_count" : 1024}`);
+                )";
+            auto session = tableClient.CreateSession().GetValueSync().GetSession();
+            auto alterResult = session.ExecuteSchemeQuery(alterQuery).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(alterResult.GetStatus(), NYdb::EStatus::SUCCESS, alterResult.GetIssues().ToString());
+        }
+
+        tieringHelper.WriteSampleData();
+        csController->WaitCompactions(TDuration::Seconds(5));
+        csController->WaitActualization(TDuration::Seconds(5));
+        testHelper.SetTiering(DEFAULT_TABLE_PATH, DEFAULT_TIER_PATH, DEFAULT_COLUMN_NAME);
+        csController->WaitCompactions(TDuration::Seconds(5));
+        csController->WaitActualization(TDuration::Seconds(5));
+        tieringHelper.CheckAllDataInTier(DEFAULT_TIER_PATH);
+
+        ExecuteScanQuery(tableClient, "SELECT * FROM `/Root/olapStore/olapTable`");
+    }
+
+    // 257 x 1 MiB inplace indexes on a single-shard table: schema creation and writes succeed, the
+    // aggregate is guarded by nothing.
+    Y_UNIT_TEST(LocalIndexesAboveCommitRedoLimitOneShard) {
+        constexpr ui32 IndexesCount = 257;
+        constexpr ui32 FilterSize = 1_MB;
+        TTieringTestHelper tieringHelper;
+        auto& csController = tieringHelper.GetCsController();
+        auto& olapHelper = tieringHelper.GetOlapHelper();
+        auto& testHelper = tieringHelper.GetTestHelper();
+        csController->SetOverrideBlobSplitSettings(NOlap::NSplitter::TSplitSettings());
+        testHelper.GetRuntime().GetAppData().FeatureFlags.SetEnableOlapRejectProbability(false);
+        olapHelper.CreateTestOlapTable("olapTable", "olapStore", 1, 1);
+
+        NYdb::NTable::TTableClient tableClient = testHelper.GetKikimr().GetTableClient();
+        auto session = tableClient.CreateSession().GetValueSync().GetSession();
+        for (ui32 i = 0; i < IndexesCount; ++i) {
+            auto alterQuery = TStringBuilder()
+                << "ALTER OBJECT `/Root/olapStore` (TYPE TABLESTORE) SET (ACTION=UPSERT_INDEX, NAME=index_local_" << i
+                << ", TYPE=BLOOM_NGRAMM_FILTER, FEATURES=`{\"column_name\" : \"uid\", \"ngramm_size\" : 3, \"hashes_count\" : 2, "
+                << "\"filter_size_bytes\" : " << FilterSize << ", \"records_count\" : 1000000, "
+                << "\"storage_id\" : \"__LOCAL_METADATA\", \"inherit_portion_storage\" : false}`);";
+            auto alterResult = session.ExecuteSchemeQuery(alterQuery).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(alterResult.GetStatus(), NYdb::EStatus::SUCCESS, alterResult.GetIssues().ToString());
+        }
+
+        WriteTestData(testHelper.GetKikimr(), DEFAULT_TABLE_PATH, 0, 3600000000, 1000);
+        auto rows = ExecuteScanQuery(tableClient, "SELECT COUNT(*) AS Cnt FROM `/Root/olapStore/olapTable`");
+        UNIT_ASSERT_VALUES_EQUAL(GetUint64(rows[0].at("Cnt")), 1000);
+
+        // TODO(#26733): enable after the aggregate inplace-index budget check in AppendIndexes. The load below
+        // wedges the shard: the first CS::GENERAL compaction persists 257 MiB of index rows in one TTxWriteIndex
+        // ("fatal commit failure: Redo commit of 269515307 bytes is more than the allowed limit",
+        // MaxCommitRedoMB = 256 MiB), the tablet dies, replays into the same compaction and restarts forever.
+        // for (ui64 i = 1; i < 10; ++i) {
+        //     WriteTestData(testHelper.GetKikimr(), DEFAULT_TABLE_PATH, 0, 3600000000 + i * 10000, 1000);
+        // }
+        // csController->WaitCompactions(TDuration::Seconds(5));
+        // csController->WaitActualization(TDuration::Seconds(5));
+        // testHelper.CreateTier(DEFAULT_TIER_NAME);
+        // testHelper.SetTiering(DEFAULT_TABLE_PATH, DEFAULT_TIER_PATH, DEFAULT_COLUMN_NAME);
+        // csController->WaitCompactions(TDuration::Seconds(5));
+        // csController->WaitActualization(TDuration::Seconds(5));
+        // tieringHelper.CheckAllDataInTier(DEFAULT_TIER_PATH);
     }
 
     Y_UNIT_TEST_DUO(MinMaxIndexInheritsTiering, InheritPortionStorage) {
@@ -680,6 +1154,126 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
         }
     }
     
+    Y_UNIT_TEST_DUO(ExtendedTtlTypes, UseIndex) {
+        TTieringTestHelper tieringHelper{true, [](TKikimrSettings& settings) {
+            settings.FeatureFlags.SetEnableColumnShardExtendedTtlTypes(true);
+        }};
+        auto& helper = tieringHelper.GetTestHelper();
+        auto& controller = tieringHelper.GetCsController();
+        auto tableClient = helper.GetKikimr().GetTableClient();
+        for (const TString type : {"DyNumber", "Date32", "Datetime64", "Timestamp64"}) {
+            for (const bool expired : {true, false}) {
+                const TString path = "/Root/ttl_" + type + (expired ? "_expired" : "_future");
+                const auto create = helper.GetSession().ExecuteSchemeQuery(TStringBuilder()
+                    << "CREATE TABLE `" << path << "` (id Uint64 NOT NULL, ts " << type << " NOT NULL, PRIMARY KEY("
+                    << (UseIndex ? "id" : "ts, id") << ")) "
+                    << "PARTITION BY HASH(id) WITH (STORE=COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT=1);"
+                    << (UseIndex ? TStringBuilder() << "ALTER TABLE `" << path << "` ADD INDEX ttl_max LOCAL USING min_max ON(ts);" : TString()))
+                    .GetValueSync();
+                UNIT_ASSERT_VALUES_EQUAL_C(create.GetStatus(), NYdb::EStatus::SUCCESS, create.GetIssues().ToString());
+                const TString value = expired ? (type == "DyNumber" ? TString("DyNumber(\"-1\")") : TStringBuilder() << "Unwrap(CAST(-1 AS " << type << "))")
+                    : type == "DyNumber" ? TString("DyNumber(\"1e125\")")
+                    : TStringBuilder() << type << "(\"2100-01-01" << (type == "Date32" ? "" : "T00:00:00Z") << "\")";
+                const auto planner = helper.GetSession().ExecuteSchemeQuery(TStringBuilder()
+                    << "ALTER OBJECT `" << path << "` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, "
+                    << R"sql(`COMPACTION_PLANNER.CLASS_NAME`=`lc-buckets`, `COMPACTION_PLANNER.FEATURES`=`{"levels":[
+                        {"class_name":"Zero","portions_live_duration":"1s","expected_blobs_size":1572864,"portions_count_available":2},
+                        {"class_name":"Zero"}]}`);)sql"
+                    ).GetValueSync();
+                UNIT_ASSERT_VALUES_EQUAL_C(planner.GetStatus(), NYdb::EStatus::SUCCESS, planner.GetIssues().ToString());
+                const auto compactionsBefore = controller->GetCompactionFinishedCounter().Val();
+                for (ui32 i = 0; i < 2; ++i) {
+                    helper.ExecuteQuery(TStringBuilder() << "UPSERT INTO `" << path << "` (id, ts) VALUES (1ul, " << value << ");");
+                }
+                controller->WaitCondition(TDuration::Seconds(60), [&]() {
+                    return controller->GetCompactionFinishedCounter().Val() > compactionsBefore;
+                });
+                const auto before = ExecuteScanQuery(tableClient, TStringBuilder() << "SELECT id FROM `" << path << "`;");
+                UNIT_ASSERT_VALUES_EQUAL(before.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(GetUint64(before[0].at("id")), 1);
+                const auto alter = helper.GetSession().ExecuteSchemeQuery(TStringBuilder()
+                    << "ALTER TABLE `" << path << "` SET TTL Interval(\"PT1S\") ON ts"
+                    << (type == "DyNumber" ? " AS SECONDS" : "") << ";").GetValueSync();
+                UNIT_ASSERT_VALUES_EQUAL_C(alter.GetStatus(), NYdb::EStatus::SUCCESS, alter.GetIssues().ToString());
+                controller->WaitTtl(TDuration::Seconds(5));
+                controller->WaitCondition(TDuration::Seconds(60), [&]() {
+                    const auto rows = ExecuteScanQuery(tableClient, TStringBuilder() << "SELECT id FROM `" << path << "`;");
+                    if (expired) {
+                        return rows.empty();
+                    }
+                    UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(GetUint64(rows[0].at("id")), 1);
+                    return true;
+                });
+            }
+        }
+    }
+
+    // Portions written before `ts` existed are compacted after `ts` and a min_max index on it were added:
+    // the index is built without the column data. TTL on `ts` then reads that index for every portion.
+    Y_UNIT_TEST(TtlOnMinMaxIndexColumnAddedAfterData) {
+        TTieringTestHelper tieringHelper{true};
+        auto& helper = tieringHelper.GetTestHelper();
+        auto& controller = tieringHelper.GetCsController();
+        auto tableClient = helper.GetKikimr().GetTableClient();
+        const TString path = "/Root/ttl_added_column";
+
+        const auto create = helper.GetSession().ExecuteSchemeQuery(TStringBuilder()
+            << "CREATE TABLE `" << path << "` (id Uint64 NOT NULL, value Utf8, PRIMARY KEY(id)) "
+            << "PARTITION BY HASH(id) WITH (STORE=COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT=1);").GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(create.GetStatus(), NYdb::EStatus::SUCCESS, create.GetIssues().ToString());
+
+        // The two portions must survive until `ts` and its index exist: compaction merging them earlier would leave
+        // nothing for the later compaction to index.
+        controller->DisableBackground(NYDBTest::ICSController::EBackground::Compaction);
+        for (ui32 i = 1; i <= 2; ++i) {
+            helper.ExecuteQuery(TStringBuilder() << "UPSERT INTO `" << path << "` (id, value) VALUES (" << i << "ul, \"v" << i << "\");");
+        }
+
+        for (const TString& alterQuery : { TStringBuilder() << "ALTER TABLE `" << path << "` ADD COLUMN ts Timestamp;",
+                 TStringBuilder() << "ALTER TABLE `" << path << "` ADD INDEX ttl_minmax LOCAL USING min_max ON(ts);" }) {
+            const auto alter = helper.GetSession().ExecuteSchemeQuery(alterQuery).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(alter.GetStatus(), NYdb::EStatus::SUCCESS, alter.GetIssues().ToString());
+        }
+
+        controller->EnableBackground(NYDBTest::ICSController::EBackground::Compaction);
+        CompactColumnTable(helper.GetKikimr(), path);
+
+        const TString indexChunksQuery = TStringBuilder()
+            << "SELECT Rows, BlobRangeSize FROM `" << path << "/.sys/primary_index_stats` "
+            << "WHERE Activity == 1 AND EntityName == \"ttl_minmax\";";
+        {
+            // The compacted portion carries a min_max chunk for `ts` although no portion had `ts` data: both an empty
+            // min_max ("0") and the absent-column placeholder are 1 byte long, so the size alone cannot tell them apart.
+            const auto indexChunks = ExecuteScanQuery(tableClient, indexChunksQuery);
+            UNIT_ASSERT_VALUES_EQUAL(indexChunks.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(GetUint64(indexChunks[0].at("Rows")), 2);
+            UNIT_ASSERT_VALUES_EQUAL(GetUint64(indexChunks[0].at("BlobRangeSize")), 1);
+        }
+
+        // TTL on `ts` makes the tiering actualizer parse the min_max chunk of every portion. The actualizer reports
+        // the index it picked (OnStatisticsUsage) right before parsing it, so the counter proves the chunk was read.
+        const i64 statisticsUsage = controller->GetStatisticsUsageCount().Val();
+        const auto ttl = helper.GetSession().ExecuteSchemeQuery(TStringBuilder()
+            << "ALTER TABLE `" << path << "` SET TTL Interval(\"PT1S\") ON ts;").GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(ttl.GetStatus(), NYdb::EStatus::SUCCESS, ttl.GetIssues().ToString());
+        controller->WaitCondition(TDuration::Seconds(30), [&]() {
+            return controller->GetStatisticsUsageCount().Val() > statisticsUsage;
+        });
+        controller->WaitTtl(TDuration::Seconds(5));
+
+        // `ts` is null in every row: nothing expires.
+        const auto rows = ExecuteScanQuery(tableClient, TStringBuilder() << "SELECT id FROM `" << path << "` ORDER BY id;");
+        UNIT_ASSERT_VALUES_EQUAL(rows.size(), 2);
+
+        // ChunkDetails parses the same chunk as the actualizer.
+        const auto details = ExecuteScanQuery(tableClient, TStringBuilder()
+            << "SELECT ChunkDetails FROM `" << path << "/.sys/primary_index_stats` "
+            << "WHERE Activity == 1 AND EntityName == \"ttl_minmax\";");
+        UNIT_ASSERT_VALUES_EQUAL(details.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(GetUtf8(details[0].at("ChunkDetails")), R"({"min":"null","max":"null"})");
+    }
+
     Y_UNIT_TEST(TieringViaIndex, ELocalIndexAsSchemeObject) {
         const bool localIndexAsSchemeObject = (Arg<0>() == ELocalIndexAsSchemeObject::SchemeObjectEnabled);
         TTieringTestHelper tieringHelper{localIndexAsSchemeObject};
@@ -715,30 +1309,17 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
             UPSERT INTO `/Root/ColumnWithTTLAndMinMaxIndex` (`id`, `ts`)
             SELECT CAST(item+1 AS Int32) AS `id`, $prev_year as `ts` FROM AS_TABLE($data1);
             )");
-        csController->WaitCompactions(TDuration::Seconds(10));
-        csController->WaitActualization(TDuration::Seconds(10));
-        tieringHelper.SetTablePath(tablePath);
-        tieringHelper.CheckAllDataInTier(DEFAULT_TIER_PATH);
-        {
-            NYdb::NTable::TTableClient tableClient = testHelper.GetKikimr().GetTableClient();
-            auto selectQuery = TStringBuilder();
-            selectQuery << R"(
-                SELECT TierName, SUM(ColumnRawBytes) as RawBytes, SUM(Rows) AS Rows
-                FROM `)" << tablePath << R"(/.sys/primary_index_portion_stats`
-                WHERE Activity == 1
-                GROUP BY TierName)";
+        auto tableClient = testHelper.GetKikimr().GetTableClient();
+        const TString activeTiersQuery = TStringBuilder()
+            << "SELECT DISTINCT TierName FROM `" << tablePath << "/.sys/primary_index_portion_stats` WHERE Activity == 1";
+        csController->WaitCondition(TDuration::Minutes(2), [&]() {
+            const auto tiers = ExecuteScanQuery(tableClient, activeTiersQuery);
+            return tiers.size() == 1 && GetUtf8(tiers[0].at("TierName")) == DEFAULT_TIER_PATH;
+        });
 
-            auto rows = ExecuteScanQuery(tableClient, selectQuery);
-            UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(GetUtf8(rows[0].at("TierName")), DEFAULT_TIER_PATH);
-        }
-        {
-            NYdb::NTable::TTableClient tableClient = testHelper.GetKikimr().GetTableClient();
-            auto rows = ExecuteScanQuery(tableClient, TStringBuilder() << "SELECT COUNT(*) AS cnt FROM `" << tablePath << "`");
-            UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(GetUint64(rows[0].at("cnt")), 1500001);
-        }
-
+        const auto rows = ExecuteScanQuery(tableClient, TStringBuilder() << "SELECT COUNT(*) AS cnt FROM `" << tablePath << "`");
+        UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(GetUint64(rows[0].at("cnt")), 1500001);
     }
 
     Y_UNIT_TEST(TieringDoesntWorkForMinMaxIndexStoredOutsideOfLocalDB, ELocalIndexAsSchemeObject) {
@@ -913,6 +1494,25 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
             UNIT_ASSERT_GT(GetUint64(rows[0].at("cnt")), 0);
         }
     }
+
+    Y_UNIT_TEST(MoveTableWithTieringRejected) {
+        TTieringTestHelper tieringHelper;
+        auto& testHelper = tieringHelper.GetTestHelper();
+        const TString tablePath = "/Root/olapTable";
+
+        tieringHelper.GetOlapHelper().CreateTestOlapStandaloneTable();
+        testHelper.CreateTier(DEFAULT_TIER_NAME);
+        testHelper.SetTiering(tablePath, DEFAULT_TIER_PATH, DEFAULT_COLUMN_NAME);
+
+        {
+            auto result = testHelper.GetSession().ExecuteSchemeQuery(
+                "ALTER TABLE `" + tablePath + "` RENAME TO `/Root/renamedTable`;"
+            ).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NYdb::EStatus::PRECONDITION_FAILED);
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "tiering");
+        }
+    }
+
 }
 
 }   // namespace NKikimr::NKqp

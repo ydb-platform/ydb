@@ -4,6 +4,8 @@
 
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+
 #include <yt/yt/core/yson/protobuf_interop.h>
 
 #include <yt/yt/core/ytree/convert.h>
@@ -341,7 +343,7 @@ std::optional<T> FindReadLimitComponent(const IAttributeDictionaryPtr& attribute
     } catch (const std::exception& ex) {
         THROW_ERROR_EXCEPTION("Error parsing %Qv component of a read limit",
             key)
-            << ex;
+            .With(ex);
     }
 }
 
@@ -476,7 +478,7 @@ std::optional<T> FindReadRangeComponent(const IAttributeDictionaryPtr& attribute
     } catch (const std::exception& ex) {
         THROW_ERROR_EXCEPTION("Error parsing %Qv component of a read range",
             key)
-            << ex;
+            .With(ex);
     }
 }
 
@@ -665,6 +667,15 @@ TReadLimit TReadLimit::Invert() const
     return result;
 }
 
+void TReadLimit::RegisterMetadata(auto&& registrar)
+{
+    PHOENIX_REGISTER_FIELD(1, KeyBound_);
+    PHOENIX_REGISTER_FIELD(2, RowIndex_);
+    PHOENIX_REGISTER_FIELD(3, Offset_);
+    PHOENIX_REGISTER_FIELD(4, ChunkIndex_);
+    PHOENIX_REGISTER_FIELD(5, TabletIndex_);
+}
+
 bool TReadLimit::operator==(const TReadLimit& other) const
 {
     return
@@ -674,6 +685,8 @@ bool TReadLimit::operator==(const TReadLimit& other) const
         ChunkIndex_ == other.ChunkIndex_ &&
         TabletIndex_ == other.TabletIndex_;
 }
+
+PHOENIX_DEFINE_TYPE(TReadLimit);
 
 ////////////////////////////////////////////////////////////////////////////////
 

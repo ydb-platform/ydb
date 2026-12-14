@@ -14,24 +14,29 @@ from ydb.core.protos.blobstorage_config_pb2 import TConfigResponse
 
 from ydb.tests.stability.nemesis.internal.nemesis.cluster_context import require_external_cluster
 from ydb.tests.stability.nemesis.internal.nemesis.monitored_actor import MonitoredAgentActor
+from ydb.tests.stability.nemesis.internal.nemesis.runners.target_payload import target_from_payload
 
 
-def _resolve_node_id_and_node(cluster, host: str | None) -> Tuple[int | None, Any]:
+def _resolve_node_id_and_node(cluster, host: str | None, node_id: int | None = None) -> Tuple[int | None, Any]:
     """
-    Map orchestrator ``payload['host']`` (same as dispatch target) to harness ``(node_id, node)``.
-    Hostnames must match cluster.yaml ``host`` / ``name`` (short hostname fallback).
+    Map orchestrator target to harness ``(node_id, node)``.
+    Prefers explicit ``node_id``; else match ``host`` against cluster.yaml hosts.
     """
+    if node_id is not None:
+        node = cluster.nodes.get(node_id)
+        if node is not None:
+            return node_id, node
     if not host or not str(host).strip():
         return None, None
     h = str(host).strip()
-    for node_id, node in cluster.nodes.items():
+    for nid, node in cluster.nodes.items():
         if node.host == h:
-            return node_id, node
+            return nid, node
     h_short = h.split(".")[0]
-    for node_id, node in cluster.nodes.items():
+    for nid, node in cluster.nodes.items():
         nh = node.host.split(".")[0] if "." in node.host else node.host
         if nh == h_short:
-            return node_id, node
+            return nid, node
     return None, None
 
 
@@ -94,36 +99,11 @@ def _local_cleanup_disks() -> None:
 
 
 def _local_start_kikimr(node: Any) -> None:
-    """Same semantics as :meth:`KikimrExternalNode.start`, without SSH."""
+    """Start one local kikimr unit without rewriting ``slot_cfg``."""
     slot_id = _kikimr_slot_id(node)
     if slot_id is None:
         subprocess.run("sudo service kikimr start", shell=True, check=True)
         return
-    slot_dir = "/Berkanavt/kikimr_{slot}".format(slot=slot_id)
-    slot_cfg = slot_dir + "/slot_cfg"
-    env_txt = slot_dir + "/env.txt"
-    cfg = """\
-tenant=/Root/db1
-grpc={grpc}
-mbus={mbus}
-ic={ic}
-mon={mon}""".format(
-        mbus=node.mbus_port,
-        grpc=node.grpc_port,
-        mon=node.mon_port,
-        ic=node.ic_port,
-    )
-    subprocess.run(["sudo", "mkdir", "-p", slot_dir], check=True)
-    subprocess.run(["sudo", "touch", env_txt], check=True)
-    p = subprocess.Popen(
-        ["sudo", "tee", slot_cfg],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-    _out, _err = p.communicate(cfg.encode("utf-8"))
-    if p.returncode != 0:
-        raise subprocess.CalledProcessError(p.returncode, "sudo tee slot_cfg", None)
     subprocess.run(
         ["sudo", "systemctl", "start", "kikimr-multi@{}".format(slot_id)],
         check=True,
@@ -147,11 +127,15 @@ class ClusterSafelyCleanupDisksNemesis(MonitoredAgentActor):
         cluster = require_external_cluster()
         if not self._state_ready(cluster):
             return
-        node_id, node = _resolve_node_id_and_node(cluster, _host_from_payload(payload))
+        target = target_from_payload(payload)
+        node_id_hint = target.node_id if target is not None else None
+        host = (target.host if target is not None else None) or _host_from_payload(payload)
+        node_id, node = _resolve_node_id_and_node(cluster, host, node_id_hint)
         if node is None:
             self._logger.error(
-                "SafelyCleanupDisks: unknown host %r (not in cluster.yaml nodes)",
-                _host_from_payload(payload),
+                "SafelyCleanupDisks: unknown host %r / node_id %r (not in cluster.yaml nodes)",
+                host,
+                node_id_hint,
             )
             return
         self._logger.info("SafelyCleanupDisks on node_id=%s host=%s", node_id, node.host)
@@ -175,27 +159,13 @@ class ClusterSafelyBreakDiskNemesis(MonitoredAgentActor):
 
     def __init__(self) -> None:
         super().__init__(scope="disk")
-        self._states: dict = {}
-        self._broken_drives: set = set()
+        self._broken_drives: dict[str, tuple[int, str]] = {}
 
     def _state_ready(self, cluster) -> bool:
         if len(cluster.nodes.values()) < 8:
             self._logger.info("Disk break is prohibited (< 8 nodes).")
             return False
         return blobstorage.cluster_has_no_unreplicated_vdisks(cluster, 1, self._logger)
-
-    def _refresh_drive_states_for_node(self, cluster, node_id: int) -> None:
-        node = cluster.nodes.get(node_id)
-        if node is None:
-            return
-        self._broken_drives = {(nid, p) for nid, p in self._broken_drives if nid != node_id}
-        self._states[node_id] = {}
-        drives = cluster.client.read_drive_status(node.host, node.ic_port).BlobStorageConfigResponse
-        for status in drives.Status:
-            for drive in status.DriveStatus:
-                self._states[node_id][drive.Path] = drive.Status
-                if drive.Status != EDriveStatus.ACTIVE:
-                    self._broken_drives.add((node_id, drive.Path))
 
     def _change_drive_status(self, cluster, node_id, path, status) -> bool:
         node = cluster.nodes[node_id]
@@ -216,30 +186,38 @@ class ClusterSafelyBreakDiskNemesis(MonitoredAgentActor):
         return response.Success
 
     def inject_fault(self, payload=None) -> None:
-        payload = payload if isinstance(payload, dict) else {}
+        target = target_from_payload(payload)
         cluster = require_external_cluster()
+        if target is None or target.node_id not in cluster.nodes:
+            raise ValueError("SafelyBreakDisk requires a known node")
+        node = cluster.nodes[target.node_id]
+        if node.host != target.host or int(node.ic_port) != target.ic_port:
+            raise ValueError("Disk target does not match the node address")
         if not self._state_ready(cluster):
-            return
-        node_id, _node = _resolve_node_id_and_node(cluster, _host_from_payload(payload))
-        if node_id is None:
-            self._logger.error(
-                "SafelyBreakDisk: unknown host %r (not in cluster.yaml nodes)",
-                _host_from_payload(payload),
-            )
-            return
-        self.extract_fault(payload)
-        self._refresh_drive_states_for_node(cluster, node_id)
-        paths = self._states.get(node_id) or {}
-        if paths:
-            path = random.choice(list(paths.keys()))
-            if self._change_drive_status(cluster, node_id, path, EDriveStatus.BROKEN):
-                self.on_success_inject_fault()
-        self._refresh_drive_states_for_node(cluster, node_id)
+            raise RuntimeError("Cluster is not ready for a disk fault")
+        key = target.identity_key()
+        if key in self._broken_drives:
+            raise RuntimeError("Disk fault already active")
+        drives = cluster.client.read_drive_status(node.host, node.ic_port).BlobStorageConfigResponse
+        active = [d.Path for status in drives.Status for d in status.DriveStatus if d.Status == EDriveStatus.ACTIVE]
+        if not drives.Success or not active or (target.disk_path and target.disk_path not in active):
+            raise RuntimeError("No active drive matching the disk target")
+        path = target.disk_path or random.choice(active)
+        # Record the exact drive before the RPC so a lost reply can still be restored.
+        self._broken_drives[key] = (target.node_id, path)
+        if not self._change_drive_status(cluster, target.node_id, path, EDriveStatus.BROKEN):
+            del self._broken_drives[key]
+            raise RuntimeError(f"YDB rejected disk fault for {path}")
+        self.on_success_inject_fault()
 
     def extract_fault(self, payload=None) -> None:
-        del payload
-        cluster = require_external_cluster()
-        for node_id, path in list(self._broken_drives):
-            self._change_drive_status(cluster, node_id, path, EDriveStatus.ACTIVE)
-        self._broken_drives.clear()
+        target = target_from_payload(payload)
+        if target is None:
+            raise ValueError("SafelyBreakDisk restore requires a target")
+        key = target.identity_key()
+        if key in self._broken_drives:
+            node_id, path = self._broken_drives[key]
+            if not self._change_drive_status(require_external_cluster(), node_id, path, EDriveStatus.ACTIVE):
+                raise RuntimeError(f"YDB rejected disk restore for {path}")
+            del self._broken_drives[key]
         self.on_success_extract_fault()

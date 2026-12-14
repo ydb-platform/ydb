@@ -61,6 +61,8 @@ message TIndexBuildSettings {
     optional google.protobuf.Any AlterMainTablePayload = 10;
 
     optional NKikimrIndexBuilder.TIndexBuildScanSettings ScanSettings = 11;
+
+    optional bool is_rebuild = 12 [ default = false ];
 }
 
 message TIndexBuild {
@@ -101,6 +103,11 @@ message TEvGetResponse {
     optional Ydb.StatusIds.StatusCode Status = 1;
     repeated Ydb.Issue.IssueMessage Issues = 2;
     optional TIndexBuild IndexBuild = 3;
+}
+
+message TEvCheckHnswBuildGate {
+    optional uint64 IndexBuildId = 1;
+    optional uint64 TableLocalId = 2;
 }
 
 message TEvCancelRequest {

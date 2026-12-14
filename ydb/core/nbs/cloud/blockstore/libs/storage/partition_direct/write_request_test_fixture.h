@@ -11,6 +11,9 @@ namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 struct TWriteClientMock: IWriteClient
 {
     THostMask AllCompletedWrites;
+    THostMask BelatedConfirmed;
+    THostMask BelatedUncertain;
+    THostMask BelatedFullyAnswered;
     std::optional<TWriteRequestResponse> Response;
 
     void OnWriteBlocksResponse(
@@ -19,14 +22,14 @@ struct TWriteClientMock: IWriteClient
 
     void OnBelatedWriteBlocksResponse(
         std::shared_ptr<TWriteRequestBundle> bundle,
-        THostMask hosts) override;
+        TWriteHostsState hosts) override;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
 struct TWriteRequestTestFixture: public TBaseFixture
 {
-    ui64 UserLsn = 123;
-    TBlockRange64 Range = TBlockRange64::WithLength(10, 10);
+    TPBufferKey UserPBufferKey{.Generation = 1, .Lsn = 123};
+    TBlockRange16 Range = TBlockRange16::WithLength(10, 10);
     TDuration HedgeDelay = TDuration::MilliSeconds(1000);
     TDuration Timeout = TDuration::MilliSeconds(1000);
     TDuration PBufferReplyTimeout = TDuration::MilliSeconds(500);
@@ -55,7 +58,8 @@ struct TWriteRequestTestFixture: public TBaseFixture
 
     TWriteRequestExecutorPtr CreateRequestExecutor(
         TRequestHeaders headers,
-        EWriteMode writeMode);
+        EWriteMode writeMode,
+        const TBlockChecksums& checksums = {});
 
     void RunScheduledHedge();
 };

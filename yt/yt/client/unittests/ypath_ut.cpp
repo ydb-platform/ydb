@@ -1,26 +1,26 @@
 #include "key_helpers.h"
 
-#include <yt/yt/core/test_framework/framework.h>
-
-#include <yt/yt/client/ypath/rich.h>
-#include <yt/yt/client/ypath/rich_constrained.h>
-
 #include <yt/yt/client/chunk_client/helpers.h>
 
 #include <yt/yt/client/table_client/comparator.h>
 #include <yt/yt/client/table_client/key_bound.h>
+
+#include <yt/yt/client/ypath/rich.h>
+#include <yt/yt/client/ypath/rich_constrained.h>
+
+#include <yt/yt/core/test_framework/framework.h>
 
 #include <yt/yt/core/yson/parser.h>
 #include <yt/yt/core/yson/writer.h>
 
 #include <yt/yt/core/ytree/convert.h>
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
+#include <yt/yt/core/ytree/helpers.h>
 #include <yt/yt/core/ytree/node.h>
 #include <yt/yt/core/ytree/tree_builder.h>
 #include <yt/yt/core/ytree/tree_visitor.h>
 #include <yt/yt/core/ytree/ypath_client.h>
 #include <yt/yt/core/ytree/ypath_service.h>
-#include <yt/yt/core/ytree/helpers.h>
 
 #include <util/string/vector.h>
 
@@ -325,6 +325,14 @@ TEST_F(TYPathTest, ParseRichYPath3)
         AreNodesEqual(
             ConvertToNode(path.Attributes()),
             ConvertToNode(EmptyAttributes())));
+}
+
+TEST_F(TYPathTest, ParseRichYPathAmpersand)
+{
+    EXPECT_EQ(NYPath::TRichYPath::Parse("&#1-2-3-4").GetPath(), "&#1-2-3-4");
+    EXPECT_ANY_THROW(NYPath::TRichYPath::Parse("&//home"));
+    EXPECT_ANY_THROW(NYPath::TRichYPath::Parse("&"));
+    EXPECT_ANY_THROW(NYPath::TRichYPath::Parse("&home"));
 }
 
 TEST_F(TYPathTest, ParseRichYPath4)
@@ -920,7 +928,7 @@ class TRichYPathToStringTest
     , public ::testing::WithParamInterface<std::string>
 { };
 
-TEST_P(TRichYPathToStringTest, TestRichYPathToString)
+TEST_P(TRichYPathToStringTest, RichYPathToString)
 {
     auto path = NYPath::TRichYPath::Parse(GetParam());
     auto newPathString = ToString(path);
@@ -1081,7 +1089,8 @@ TEST(TConstraintRichYPathTest, Context)
     EXPECT_EQ(otherPath, path);
 }
 
-void AssignPathModifyAttributes(auto left, auto right) {
+void AssignPathModifyAttributes(auto left, auto right)
+{
     EXPECT_EQ(right.GetCluster(), std::nullopt);
     left = right;
     right.SetCluster("primary");
@@ -1119,7 +1128,7 @@ TEST(TConstraintRichYPathTest, ModifyAttributesAfterCopy)
 
 TEST(TConstraintRichYPathTest, HashRandom)
 {
-    std::vector<std::pair<TString, TString>> attributesPairs{};
+    std::vector<std::pair<TString, TString>> attributesPairs;
     for (int i = 0; i < 100; ++i) {
         attributesPairs.emplace_back(Format("%v", rand()), Format("%v", rand()));
     }
@@ -1144,7 +1153,7 @@ TEST(TConstraintRichYPathTest, HashAfterRemovedAttributes)
         {"my_attribute_1", "b"},
         {"my_attribute_2", "c"},
         {"hello", "world"},
-        {"cluster", "primary"}
+        {"cluster", "primary"},
     };
 
     TRichYPath path("//home/path");
@@ -1152,7 +1161,7 @@ TEST(TConstraintRichYPathTest, HashAfterRemovedAttributes)
         path.SetAttribute(key, value);
     }
 
-    std::vector<std::pair<TString, TString>> fakeAttributesPairs{};
+    std::vector<std::pair<TString, TString>> fakeAttributesPairs;
     for (int i = 0; i < 100; ++i) {
         fakeAttributesPairs.emplace_back(Format("%v", rand()), Format("%v", rand()));
     }

@@ -1,7 +1,8 @@
 #include "kqp_opt_impl.h"
+#include "kqp_opt_generated_columns.h"
 
 #include <ydb/core/kqp/common/kqp_batch_operations.h>
-#include <ydb/core/kqp/common/kqp_user_request_context.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
@@ -19,12 +20,27 @@
 
 #include <library/cpp/containers/absl/flat_hash_set.h>
 
+#include <algorithm>
+#include <cmath>
+
 namespace NKikimr::NKqp::NOpt {
 
 using namespace NYql;
 using namespace NYql::NNodes;
 
 namespace {
+
+template <typename TOperation>
+TOperation WithPhysicalReturningColumns(const TOperation& operation, const TKikimrTableDescription& table, TExprContext& ctx) {
+    const auto logicalColumns = operation.ReturningColumns();
+    const auto physicalColumns = BuildPhysicalColumnsForVirtualGeneratedColumns(logicalColumns, table, operation.Pos(), ctx);
+
+    if (physicalColumns.Raw() == logicalColumns.Raw()) {
+        return operation;
+    }
+
+    return TOperation(ctx.ChangeChild(*operation.Raw(), TOperation::idx_ReturningColumns, physicalColumns.Ptr()));
+}
 
 TVector<TString> GetMissingInputColumnsForReturning(
     const TKiWriteTable& write, const TCoAtomList& inputColumns)
@@ -56,8 +72,18 @@ std::pair<TExprBase, TCoAtomList> ExtendInputRowsWithAbsentNullColumns(const TKi
 {
     TVector<TString> maybeMissingColumnsToReplace;
     const auto op = GetTableOp(write);
+    THashSet<TStringBuf> inputColumnsSet;
+    for (const auto& name : inputColumns) {
+        inputColumnsSet.insert(name.Value());
+    }
     if (op == TYdbOperation::Replace) {
-        for(const auto&[name, _]: tableDesc.Metadata->Columns) {
+        for (const auto& [name, column] : tableDesc.Metadata->Columns) {
+            if (column.IsDefaultFromExpression() && !column.DefaultExpression->Stored) {
+                continue;
+            }
+            if (tableDesc.Metadata->Kind == EKikimrTableKind::Olap && column.IsDefaultFromLiteral() && !inputColumnsSet.contains(name)) {
+                continue;
+            }
             maybeMissingColumnsToReplace.push_back(name);
         }
     }
@@ -73,11 +99,6 @@ std::pair<TExprBase, TCoAtomList> ExtendInputRowsWithAbsentNullColumns(const TKi
 
     if (maybeMissingColumnsToReplace.size() == 0) {
         return {input, inputColumns};
-    }
-
-    THashSet<TStringBuf> inputColumnsSet;
-    for (const auto& name : inputColumns) {
-        inputColumnsSet.insert(name.Value());
     }
 
     auto rowArg = Build<TCoArgument>(ctx, pos)
@@ -138,7 +159,7 @@ std::pair<TExprBase, TCoAtomList> ExtendInputRowsWithAbsentNullColumns(const TKi
 TExprBase BuildYqlLiteralFromTypedValue(const Ydb::TypedValue& proto, TPositionHandle pos, TExprContext& ctx) {
     NMiniKQL::TScopedAlloc alloc(__LOCATION__);
     NMiniKQL::TTypeEnvironment typeEnv(alloc);
-    NMiniKQL::TMemoryUsageInfo memInfo("BuildYqlLiteralFromTypedValue");
+    NMiniKQL::TMemoryUsageHolder memInfo("BuildYqlLiteralFromTypedValue");
     NMiniKQL::THolderFactory holderFactory(alloc.Ref(), memInfo);
 
     auto guard = typeEnv.BindAllocator();
@@ -147,11 +168,12 @@ TExprBase BuildYqlLiteralFromTypedValue(const Ydb::TypedValue& proto, TPositionH
     return TExprBase(NYql::NCommon::ValueToExprLiteral(typeAnnotation, unboxedValue, ctx, pos));
 }
 
-// Appends DEFAULT_KIND_LITERAL column values to every row in the input stream.
-std::pair<TExprBase, TCoAtomList> ExtendInputRowsWithDefaultLiteralColumns(const TExprBase& input, const TCoAtomList& inputColumns,
-    const TCoAtomList& literalDefaultColumns, const TKikimrTableDescription& tableDesc, TPositionHandle pos, TExprContext& ctx)
+// Appends both literal and expression defaults in one projection, after sequence generation.
+std::pair<TExprBase, TCoAtomList> ExtendInputRowsWithDefaultColumns(const TExprBase& input, const TCoAtomList& inputColumns,
+    const TCoAtomList& literalDefaultColumns, const TCoAtomList& defaultExprColumns,
+    const TKikimrTableDescription& tableDesc, TPositionHandle pos, TExprContext& ctx)
 {
-    if (literalDefaultColumns.Ref().ChildrenSize() == 0) {
+    if (literalDefaultColumns.Empty() && defaultExprColumns.Empty()) {
         return {input, inputColumns};
     }
 
@@ -183,7 +205,7 @@ std::pair<TExprBase, TCoAtomList> ExtendInputRowsWithDefaultLiteralColumns(const
         YQL_ENSURE(colType);
 
         TExprBase memberValue = literalExpr;
-        if (colType->IsOptionalOrNull()) {
+        if (colType->IsOptionalOrNull() && !colMeta->DefaultFromLiteral.type().has_optional_type()) {
             memberValue = Build<TCoJust>(ctx, pos)
                 .Input(literalExpr)
                 .Done();
@@ -196,6 +218,11 @@ std::pair<TExprBase, TCoAtomList> ExtendInputRowsWithDefaultLiteralColumns(const
                 .Name(nameAtom)
                 .Value(memberValue)
                 .Done());
+    }
+
+    for (const auto& member : BuildDefaultExpressionMembers(defaultExprColumns, tableDesc, pos, ctx)) {
+        allColumns.push_back(member.Cast<TCoNameValueTuple>().Name());
+        allMembers.push_back(member);
     }
 
     auto writeData = Build<TCoMap>(ctx, pos)
@@ -215,15 +242,12 @@ std::pair<TExprBase, TCoAtomList> ExtendInputRowsWithDefaultLiteralColumns(const
     return {writeData, columnList};
 }
 
-bool HasIndexesToWrite(const TKikimrTableDescription& tableData, bool useStreamIndex) {
+bool HasIndexesToWrite(const TKikimrTableDescription& tableData) {
     YQL_ENSURE(tableData.Metadata->Indexes.size() == tableData.Metadata->ImplTables.size());
     for (const auto& index : tableData.Metadata->Indexes) {
         if (index.ItUsedForWrite()) {
-            // Skip compact fulltext types to be in line with BuildAffectedIndexTables()
-            if (index.Type == TIndexDescription::EType::GlobalFulltextCompact ||
-                index.Type == TIndexDescription::EType::GlobalFulltextCompactRelevance ||
-                index.Type == TIndexDescription::EType::GlobalJsonCompact) {
-                YQL_ENSURE(useStreamIndex, "Compact fulltext index update requires EnableIndexStreamWrite");
+            if (index.IsCompact()) {
+                // Compact indexes are always updated by the sink (KqpWriteActor)
                 continue;
             }
             return true;
@@ -242,6 +266,8 @@ TString IndexTypeToName(NYql::TIndexDescription::EType type) {
             return "global sync unique secondary";
         case NYql::TIndexDescription::EType::GlobalSyncVectorKMeansTree:
             return "global sync vector_kmeans_tree";
+        case NYql::TIndexDescription::EType::GlobalSyncHnsw:
+            return "global sync hnsw";
         case NYql::TIndexDescription::EType::GlobalFulltextPlain:
         case NYql::TIndexDescription::EType::GlobalFulltextCompact:
             return "global sync fulltext_plain";
@@ -263,37 +289,37 @@ TString IndexTypeToName(NYql::TIndexDescription::EType type) {
 }
 
 TExprBase BuildReadTable(const TCoAtomList& columns, TPositionHandle pos, const TKikimrTableDescription& tableData, bool forcePrimary, TMaybe<ui64> tabletId,
-    TExprContext& ctx)
+    TExprContext& ctx, TMaybe<TKqpReadTableSettings::TSampling> sampling = {})
 {
-    TExprNode::TPtr readTable;
     const auto& tableMeta = BuildTableMeta(tableData, pos, ctx);
 
     TKqpReadTableSettings settings;
     settings.ForcePrimary = forcePrimary;
     settings.TabletId = tabletId;
+    settings.Sampling = sampling;
 
-    readTable = Build<TKqlReadTableRanges>(ctx, pos)
-        .Table(tableMeta)
-        .Ranges<TCoVoid>()
-            .Build()
-        .Columns(columns)
-        .Settings(settings.BuildNode(ctx, pos))
-        .ExplainPrompt()
-            .Build()
-        .Done().Ptr();
-
-    return TExprBase(readTable);
-
+    return BuildReadWithVirtualGeneratedColumns(columns, tableData, pos, ctx,
+        [&](const TCoAtomList& physicalColumns) -> TExprBase {
+            return Build<TKqlReadTableRanges>(ctx, pos)
+                .Table(tableMeta)
+                .Ranges<TCoVoid>()
+                    .Build()
+                .Columns(physicalColumns)
+                .Settings(settings.BuildNode(ctx, pos))
+                .ExplainPrompt()
+                    .Build()
+                .Done();
+        });
 }
 
 TExprBase BuildReadTable(const TKiReadTable& read, const TKikimrTableDescription& tableData, bool forcePrimary,
-    bool withSystemColumns, TExprContext& ctx)
+    bool withSystemColumns, TExprContext& ctx, TMaybe<TKqpReadTableSettings::TSampling> sampling)
 {
     const auto& columns = read.GetSelectColumns(ctx, tableData, withSystemColumns);
     const auto tabletId =  NYql::HasSetting(read.Settings().Ref(), "tabletid")
         ? TMaybe<ui64>{FromString<ui64>(NYql::GetSetting(read.Settings().Ref(), "tabletid")->Child(1)->Content())}
         : TMaybe<ui64>{};
-    auto readNode = BuildReadTable(columns, read.Pos(), tableData, forcePrimary, tabletId, ctx);
+    auto readNode = BuildReadTable(columns, read.Pos(), tableData, forcePrimary, tabletId, ctx, sampling);
 
     return readNode;
 }
@@ -301,17 +327,21 @@ TExprBase BuildReadTable(const TKiReadTable& read, const TKikimrTableDescription
 TExprBase BuildReadTableIndex(const TKiReadTable& read, const TKikimrTableDescription& tableData,
     const TString& indexName, bool withSystemColumns, TExprContext& ctx)
 {
-    return Build<TKqlReadTableIndexRanges>(ctx, read.Pos())
-        .Table(BuildTableMeta(tableData, read.Pos(), ctx))
-        .Ranges<TCoVoid>()
-            .Build()
-        .ExplainPrompt()
-            .Build()
-        .Columns(read.GetSelectColumns(ctx, tableData, withSystemColumns))
-        .Settings()
-            .Build()
-        .Index().Build(indexName)
-        .Done();
+    const auto logicalColumns = read.GetSelectColumns(ctx, tableData, withSystemColumns);
+    return BuildReadWithVirtualGeneratedColumns(logicalColumns, tableData, read.Pos(), ctx,
+        [&](const TCoAtomList& physicalColumns) -> TExprBase {
+            return Build<TKqlReadTableIndexRanges>(ctx, read.Pos())
+                .Table(BuildTableMeta(tableData, read.Pos(), ctx))
+                .Ranges<TCoVoid>()
+                    .Build()
+                .ExplainPrompt()
+                    .Build()
+                .Columns(physicalColumns)
+                .Settings()
+                    .Build()
+                .Index().Build(indexName)
+                .Done();
+        });
 }
 
 TExprNode::TPtr GetPgNotNullColumns(
@@ -322,6 +352,10 @@ TExprNode::TPtr GetPgNotNullColumns(
     auto pgNotNullColumns = Build<TCoAtomList>(ctx, pos);
 
     for (const auto& [column, meta] : table.Metadata->Columns) {
+        if (meta.IsDefaultFromExpression() && !meta.DefaultExpression->Stored) {
+            continue;
+        }
+
         // TODO(flown4qqqq) check correctness with SetNotNullInProgress
         if (meta.NotNull && table.GetColumnType(column)->GetKind() == ETypeAnnotationKind::Pg) {
             pgNotNullColumns.Add<TCoAtom>()
@@ -401,55 +435,59 @@ TCoAtomList BuildUpsertInputColumns(const TCoAtomList& inputColumns,
         .Done();
 }
 
-std::pair<TExprBase, TCoAtomList> BuildWriteInput(const TKiWriteTable& write, const TKikimrTableDescription& table,
+TBuildWriteInputResult BuildWriteInput(const TKiWriteTable& write, const TKikimrTableDescription& table,
     const TCoAtomList& inputColumns, const TCoAtomList& autoIncrement,
-    TPositionHandle pos, TExprContext& ctx, TKqpOptimizeContext& kqpCtx)
+    TPositionHandle pos, TExprContext& ctx, TKqpOptimizeContext& kqpCtx, bool generatedLookup)
 {
     TExprBase input = write.Input();
-    std::optional<TCoAtomList> inputCols;
 
-    // Split autoIncrement into sequence columns (handled at runtime by TKqlSequencer) and
-    // literal defaults (inlined at compile time into the row struct via TCoMap/TCoAsStruct).
-    if (kqpCtx.Config->GetEnableCompileTimeDefaults()) {
-        TVector<TExprNode::TPtr> sequenceColNodes;
-        TVector<TExprNode::TPtr> literalDefaultColNodes;
+    TVector<TExprNode::TPtr> sequenceColNodes;
+    TVector<TExprNode::TPtr> literalDefaultColNodes;
+    TVector<TExprNode::TPtr> defaultExprColNodes;
 
-        for (const auto& colAtom : autoIncrement) {
-            const auto* colMeta = table.Metadata->Columns.FindPtr(TString(colAtom.Value()));
-            if (colMeta && colMeta->IsDefaultFromLiteral() && !colMeta->DefaultFromLiteral.type().has_pg_type()) {
-                literalDefaultColNodes.push_back(colAtom.Ptr());
-            } else {
-                sequenceColNodes.push_back(colAtom.Ptr());
-            }
+    const bool isOlap = table.Metadata->Kind == EKikimrTableKind::Olap;
+    const bool compileTimeLiteralDefaults = kqpCtx.Config->GetEnableCompileTimeDefaults();
+
+    for (const auto& colAtom : autoIncrement) {
+        const TString name(colAtom.Value());
+        const auto* colMeta = table.Metadata->Columns.FindPtr(name);
+        if (isOlap && colMeta && colMeta->IsDefaultFromLiteral() && !table.GetKeyColumnIndex(name)) {
+            continue;
         }
-
-        auto sequenceCols = Build<TCoAtomList>(ctx, pos).Add(sequenceColNodes).Done();
-        auto literalDefaultCols = Build<TCoAtomList>(ctx, pos).Add(literalDefaultColNodes).Done();
-
-        TCoAtomList inputColsAfterSequencer = BuildUpsertInputColumns(inputColumns, sequenceCols, pos, ctx);
-
-        if (sequenceCols.Ref().ChildrenSize() > 0) {
-            input = BuildKqlSequencer(input, table, inputColsAfterSequencer, sequenceCols, pos, ctx);
-        }
-
-        std::tie(input, inputCols) = ExtendInputRowsWithDefaultLiteralColumns(input, inputColsAfterSequencer,
-            literalDefaultCols, table, pos, ctx);
-    } else {
-        inputCols = BuildUpsertInputColumns(inputColumns, autoIncrement, pos, ctx);
-        if (autoIncrement.Ref().ChildrenSize() > 0) {
-            input = BuildKqlSequencer(input, table, inputCols.value(), autoIncrement, pos, ctx);
+        if (colMeta && colMeta->IsDefaultFromExpression()) {
+            defaultExprColNodes.push_back(colAtom.Ptr());
+        } else if (compileTimeLiteralDefaults && colMeta && colMeta->IsDefaultFromLiteral()
+            && !colMeta->DefaultFromLiteral.type().has_pg_type())
+        {
+            literalDefaultColNodes.push_back(colAtom.Ptr());
+        } else {
+            sequenceColNodes.push_back(colAtom.Ptr());
         }
     }
 
-    YQL_ENSURE(inputCols.has_value());
-    std::tie(input, inputCols) = ExtendInputRowsWithAbsentNullColumns(write, input, inputCols.value(), table, write.Pos(), ctx, kqpCtx);
+    auto sequenceCols = Build<TCoAtomList>(ctx, pos).Add(sequenceColNodes).Done();
+    auto literalDefaultCols = Build<TCoAtomList>(ctx, pos).Add(literalDefaultColNodes).Done();
+    auto defaultExprCols = Build<TCoAtomList>(ctx, pos).Add(defaultExprColNodes).Done();
+
+    auto columnsWithSequences = BuildUpsertInputColumns(inputColumns, sequenceCols, pos, ctx);
+
+    if (!sequenceCols.Empty()) {
+        input = BuildKqlSequencer(input, table, columnsWithSequences, sequenceCols, pos, ctx);
+    }
+
+    auto [rowsWithDefaults, columnsWithDefaults] = ExtendInputRowsWithDefaultColumns(input, columnsWithSequences,
+        literalDefaultCols, defaultExprCols, table, pos, ctx);
+    auto [rowsWithNulls, columnsWithNulls] = ExtendInputRowsWithAbsentNullColumns(write, rowsWithDefaults,
+        columnsWithDefaults, table, write.Pos(), ctx, kqpCtx);
+    auto generatedRewrite = ExtendInputRowsWithStoredGeneratedColumns(write, rowsWithNulls, columnsWithNulls, table, pos, ctx,
+        generatedLookup);
 
     auto baseInput = Build<TKqpWriteConstraint>(ctx, pos)
-        .Input(input)
+        .Input(generatedRewrite.Input)
         .Columns(GetPgNotNullColumns(table, pos, ctx))
         .Done();
 
-    return {baseInput, inputCols.value()};
+    return {.Input=baseInput, .Columns=generatedRewrite.Columns, .EmittedStreamLookup=generatedRewrite.EmittedStreamLookup};
 }
 
 
@@ -473,13 +511,18 @@ TCoAtomList ExtendGenerateOnInsertColumnsList(const TKiWriteTable& write, TCoAto
 TExprBase BuildFillTable(const TKiWriteTable& write, TExprContext& ctx)
 {
     auto originalPathNode = GetSetting(write.Settings().Ref(), "OriginalPath");
-    AFL_ENSURE(originalPathNode);
-    return Build<TKqlFillTable>(ctx, write.Pos())
+    YDB_LOG_ENSURE(originalPathNode);
+    auto builder = Build<TKqlFillTable>(ctx, write.Pos())
         .Input(write.Input())
         .Table(write.Table())
         .Cluster(write.DataSink().Cluster())
-        .OriginalPath(TCoNameValueTuple(originalPathNode).Value().Cast<TCoAtom>())
-        .Done();
+        .OriginalPath(TCoNameValueTuple(originalPathNode).Value().Cast<TCoAtom>());
+    if (const auto& node = GetSetting(write.Settings().Ref(), "CtasShardingColumns")) {
+        const auto& columns = TCoNameValueTuple(node).Value().Cast<TCoAtomList>();
+        YDB_LOG_ENSURE(columns.Ref().ChildrenSize() > 0);
+        builder.CtasShardingColumns(columns);
+    }
+    return builder.Done();
 }
 
 TExprBase BuildUpsertTable(const TKiWriteTable& write, const TCoAtomList& inputColumns,
@@ -499,10 +542,17 @@ TExprBase BuildUpsertTable(const TKiWriteTable& write, const TCoAtomList& inputC
         settings = AddSetting(*settings, write.Pos(), "AllowInconsistentWrites", nullptr, ctx);
     }
 
-    const auto [input, columns] = BuildWriteInput(write, table, inputColumns, autoincrement, write.Pos(), ctx, kqpCtx);
+    const auto [input, columns, needsGeneratedLookup] = BuildWriteInput(write, table, inputColumns, autoincrement,
+        write.Pos(), ctx, kqpCtx, /* generatedLookup */ true);
 
-    const bool useStreamIndex = kqpCtx.Config->GetEnableIndexStreamWrite();
-    if (!useStreamIndex && generateColumnsIfInsert.Ref().ChildrenSize() > 0) {
+    // A partial UPSERT of a table with STORED generated columns reads the current dependency values
+    // back via a streaming lookup-join on the same table
+    if (needsGeneratedLookup) {
+        settings = AddSetting(*settings, write.Pos(), "IsConditionalUpdate", nullptr, ctx);
+    }
+
+    if (!kqpCtx.Config->GetEnableIndexStreamWrite()
+            && NeedsLegacyUpsertDefaultLookup(*table.Metadata, generateColumnsIfInsert, !write.ReturningColumns().Empty())) {
         return Build<TKqlInsertOnConflictUpdateRows>(ctx, write.Pos())
             .Table(BuildTableMeta(table, write.Pos(), ctx))
             .Input(input.Ptr())
@@ -531,7 +581,15 @@ TExprBase BuildUpsertTableWithIndex(const TKiWriteTable& write, const TCoAtomLis
 {
     auto settings = FilterSettings(write.Settings().Ref(), {"AllowInconsistentWrites"}, ctx);
     settings = AddSetting(*settings, write.Pos(), "Mode", Build<TCoAtom>(ctx, write.Pos()).Value("upsert").Done().Ptr(), ctx);
-    const auto [input, columns] = BuildWriteInput(write, table, inputColumns, autoincrement, write.Pos(), ctx, kqpCtx);
+    const auto [input, columns, needsGeneratedLookup] = BuildWriteInput(write, table, inputColumns, autoincrement,
+        write.Pos(), ctx, kqpCtx, /* generatedLookup */ true);
+
+    // A partial UPSERT of a table with STORED generated columns reads the current dependency values
+    // back via a streaming lookup-join on the same table
+    if (needsGeneratedLookup) {
+        settings = AddSetting(*settings, write.Pos(), "IsConditionalUpdate", nullptr, ctx);
+    }
+
     auto generateColumnsIfInsertNode = GetSetting(write.Settings().Ref(), "generate_columns_if_insert");
     YQL_ENSURE(generateColumnsIfInsertNode);
     TCoAtomList generateColumnsIfInsert = TCoNameValueTuple(generateColumnsIfInsertNode).Value().Cast<TCoAtomList>();
@@ -539,15 +597,12 @@ TExprBase BuildUpsertTableWithIndex(const TKiWriteTable& write, const TCoAtomLis
     generateColumnsIfInsert = ExtendGenerateOnInsertColumnsList(write, generateColumnsIfInsert, inputColumns, autoincrement, ctx);
 
     if (isStreamIndexWrite) {
-        auto indexes = BuildAffectedIndexTables(table, write.Pos(), ctx, kqpCtx, nullptr,
+        auto indexes = BuildAffectedIndexTables(table, write.Pos(), ctx, nullptr,
             [] (const TKikimrTableMetadata& meta, TPositionHandle pos, TExprContext& ctx) -> TExprBase {
                 return BuildTableMeta(meta, pos, ctx);
             });
         const auto onlyStreamIndexes = std::all_of(indexes.begin(), indexes.end(), [](const auto& index) {
-            return index.second->Type != TIndexDescription::EType::GlobalSyncVectorKMeansTree
-                && index.second->Type != TIndexDescription::EType::GlobalFulltextPlain
-                && index.second->Type != TIndexDescription::EType::GlobalFulltextRelevance
-                && index.second->Type != TIndexDescription::EType::GlobalJson;
+            return !TIndexDescription::NeedsWritePrecompute(index.second->Type);
         });
 
         if (onlyStreamIndexes) {
@@ -582,7 +637,8 @@ TExprBase BuildReplaceTable(const TKiWriteTable& write, const TCoAtomList& input
 {
     auto settings = FilterSettings(write.Settings().Ref(), {"AllowInconsistentWrites"}, ctx);
     settings = AddSetting(*settings, write.Pos(), "Mode", Build<TCoAtom>(ctx, write.Pos()).Value("replace").Done().Ptr(), ctx);
-    const auto [input, columns] = BuildWriteInput(write, table, inputColumns, autoincrement, write.Pos(), ctx, kqpCtx);
+    const auto [input, columns, _] = BuildWriteInput(write, table, inputColumns, autoincrement,
+        write.Pos(), ctx, kqpCtx, /* generatedLookup */ false);
     auto effect = Build<TKqlUpsertRows>(ctx, write.Pos())
         .Table(BuildTableMeta(table, write.Pos(), ctx))
         .Input(input.Ptr())
@@ -602,7 +658,8 @@ TExprBase BuildReplaceTableWithIndex(const TKiWriteTable& write, const TCoAtomLi
 {
     auto settings = FilterSettings(write.Settings().Ref(), {"AllowInconsistentWrites"}, ctx);
     settings = AddSetting(*settings, write.Pos(), "Mode", Build<TCoAtom>(ctx, write.Pos()).Value("replace").Done().Ptr(), ctx);
-    const auto [input, columns] = BuildWriteInput(write, table, inputColumns, autoincrement, write.Pos(), ctx, kqpCtx);
+    const auto [input, columns, _] = BuildWriteInput(write, table, inputColumns, autoincrement,
+        write.Pos(), ctx, kqpCtx, /* generatedLookup */ false);
     auto effect = Build<TKqlUpsertRowsIndex>(ctx, write.Pos())
         .Table(BuildTableMeta(table, write.Pos(), ctx))
         .Input(input.Ptr())
@@ -622,7 +679,8 @@ TExprBase BuildInsertTable(const TKiWriteTable& write, bool abort, const TCoAtom
 {
     auto settings = FilterSettings(write.Settings().Ref(), {"AllowInconsistentWrites"}, ctx);
     settings = AddSetting(*settings, write.Pos(), "Mode", Build<TCoAtom>(ctx, write.Pos()).Value("insert").Done().Ptr(), ctx);
-    const auto [input, columns] = BuildWriteInput(write, table, inputColumns, autoincrement, write.Pos(), ctx, kqpCtx);
+    const auto [input, columns, _] = BuildWriteInput(write, table, inputColumns, autoincrement,
+        write.Pos(), ctx, kqpCtx, /* generatedLookup */ false);
     auto effect = Build<TKqlInsertRows>(ctx, write.Pos())
         .Table(BuildTableMeta(table, write.Pos(), ctx))
         .Input(input.Ptr())
@@ -643,7 +701,8 @@ TExprBase BuildInsertTableWithIndex(const TKiWriteTable& write, bool abort, cons
 {
     auto settings = FilterSettings(write.Settings().Ref(), {"AllowInconsistentWrites"}, ctx);
     settings = AddSetting(*settings, write.Pos(), "Mode", Build<TCoAtom>(ctx, write.Pos()).Value("insert").Done().Ptr(), ctx);
-    const auto [input, columns] = BuildWriteInput(write, table, inputColumns, autoincrement, write.Pos(), ctx, kqpCtx);
+    const auto [input, columns, _] = BuildWriteInput(write, table, inputColumns, autoincrement,
+        write.Pos(), ctx, kqpCtx, /* generatedLookup */ false);
     return Build<TKqlInsertRowsIndex>(ctx, write.Pos())
         .Table(BuildTableMeta(table, write.Pos(), ctx))
         .Input(input.Ptr())
@@ -659,28 +718,38 @@ TExprBase BuildInsertTableWithIndex(const TKiWriteTable& write, bool abort, cons
 TExprBase BuildUpdateOnTable(const TKiWriteTable& write, const TCoAtomList& inputColumns,
     const TKikimrTableDescription& tableData, TExprContext& ctx)
 {
+    const auto generatedRewrite = ExtendInputRowsWithStoredGeneratedColumns(write, write.Input(), inputColumns,
+        tableData, write.Pos(), ctx, /* generatedLookup */ true);
+    const auto& input = generatedRewrite.Input;
+    const auto& columns = generatedRewrite.Columns;
+
     return Build<TKqlUpdateRows>(ctx, write.Pos())
         .Table(BuildTableMeta(tableData, write.Pos(), ctx))
         .Input<TKqpWriteConstraint>()
-            .Input(write.Input())
+            .Input(input)
             .Columns(GetPgNotNullColumns(tableData, write.Pos(), ctx))
         .Build()
-        .Columns(inputColumns)
+        .Columns(columns)
         .ReturningColumns(write.ReturningColumns())
         .Done();
 }
 
 
 TExprBase BuildUpdateOnTableWithIndex(const TKiWriteTable& write, const TCoAtomList& inputColumns,
-    const bool isStreamIndexWrite, const TKikimrTableDescription& tableData, TExprContext& ctx, const TKqpOptimizeContext& kqpCtx)
+    const bool isStreamIndexWrite, const TKikimrTableDescription& tableData, TExprContext& ctx)
 {
-    auto indexes = BuildAffectedIndexTables(tableData, write.Pos(), ctx, kqpCtx, nullptr,
+    auto indexes = BuildAffectedIndexTables(tableData, write.Pos(), ctx, nullptr,
         [] (const TKikimrTableMetadata& meta, TPositionHandle pos, TExprContext& ctx) -> TExprBase {
             return BuildTableMeta(meta, pos, ctx);
         });
 
+    const auto generatedRewrite = ExtendInputRowsWithStoredGeneratedColumns(write, write.Input(), inputColumns,
+        tableData, write.Pos(), ctx, /* generatedLookup */ true);
+    const auto& input = generatedRewrite.Input;
+    const auto& columns = generatedRewrite.Columns;
+
     THashSet<TStringBuf> inputColumnsSet;
-    for (const auto& column : inputColumns) {
+    for (const auto& column : columns) {
         inputColumnsSet.emplace(column.Value());
     }
 
@@ -698,10 +767,10 @@ TExprBase BuildUpdateOnTableWithIndex(const TKiWriteTable& write, const TCoAtomL
         return Build<TKqlUpdateRows>(ctx, write.Pos())
             .Table(BuildTableMeta(tableData, write.Pos(), ctx))
             .Input<TKqpWriteConstraint>()
-                .Input(write.Input())
+                .Input(input)
                 .Columns(GetPgNotNullColumns(tableData, write.Pos(), ctx))
             .Build()
-            .Columns(inputColumns)
+            .Columns(columns)
             .ReturningColumns(write.ReturningColumns())
             .Done();
     }
@@ -709,10 +778,10 @@ TExprBase BuildUpdateOnTableWithIndex(const TKiWriteTable& write, const TCoAtomL
     return Build<TKqlUpdateRowsIndex>(ctx, write.Pos())
         .Table(BuildTableMeta(tableData, write.Pos(), ctx))
         .Input<TKqpWriteConstraint>()
-            .Input(write.Input())
+            .Input(input)
             .Columns(GetPgNotNullColumns(tableData, write.Pos(), ctx))
         .Build()
-        .Columns(inputColumns)
+        .Columns(columns)
         .ReturningColumns(write.ReturningColumns())
         .IsBatch(ctx.NewAtom(write.Pos(), "false"))
         .Settings(IsUpdateSetting(isStreamIndexWrite, ctx, write.Pos()))
@@ -773,7 +842,7 @@ TExprBase BuildDeleteTable(const TKiDeleteTable& del, const TKikimrTableDescript
         withSystemColumns,
         del.Filter(),
         del.IsBatch(),
-        kqpCtx.UsePessimisticLocks,
+        kqpCtx.NeedPessimisticLocks(),
         del.Pos(),
         ctx);
     auto keysToDelete = ProjectColumns(rowsToDelete, tableData.Metadata->KeyColumnNames, ctx);
@@ -795,15 +864,23 @@ TExprBase BuildDeleteTableWithIndex(const TKiDeleteTable& del, const TKikimrTabl
         withSystemColumns,
         del.Filter(),
         del.IsBatch(),
-        kqpCtx.UsePessimisticLocks,
+        kqpCtx.NeedPessimisticLocks(),
         del.Pos(),
         ctx);
+
+    const auto logicalColumns = BuildColumnsList(tableData, del.Pos(), ctx, withSystemColumns, true /*ignoreWriteOnlyColumns*/);
+    const auto physicalColumns = BuildPhysicalColumnsForVirtualGeneratedColumns(logicalColumns, tableData, del.Pos(), ctx);
+
+    auto physicalRowsToDelete = Build<TCoExtractMembers>(ctx, del.Pos())
+        .Input(rowsToDelete)
+        .Members(physicalColumns)
+        .Done();
 
     TKqpDeleteRowsIndexSettings settings;
     settings.SkipLookup = true;
     return Build<TKqlDeleteRowsIndex>(ctx, del.Pos())
         .Table(BuildTableMeta(tableData, del.Pos(), ctx))
-        .Input(rowsToDelete)
+        .Input(physicalRowsToDelete)
         .ReturningColumns(del.ReturningColumns())
         .IsBatch(del.IsBatch())
         .Settings(settings.BuildNode(ctx, del.Pos()))
@@ -831,7 +908,59 @@ TExprBase BuildRowsToUpdate(const TKikimrTableDescription& tableData, bool withS
     return result;
 }
 
-TExprBase BuildUpdatedRows(const TExprBase& rows, const TCoLambda& update, const THashSet<TStringBuf>& updateColumns, const TPositionHandle pos, TExprContext& ctx) {
+TVector<TExprBase> BuildUpdatedRowMembers(const TKikimrTableDescription& tableData, const THashSet<TStringBuf>& updateColumns,
+    const TStructExprType& updateStructType, const TExprBase& updateStruct, const TExprBase& rowArg,
+    const TPositionHandle pos, TExprContext& ctx)
+{
+    TVector<const TKikimrColumnMetadata*> generatedColumns;
+    THashSet<TStringBuf> generatedNames;
+
+    for (const auto* colMeta : CollectStoredGeneratedColumns(tableData)) {
+        if (updateColumns.contains(colMeta->Name)) {
+            generatedColumns.push_back(colMeta);
+            generatedNames.insert(colMeta->Name);
+        }
+    }
+
+    TVector<TExprBase> members;
+    members.reserve(updateColumns.size());
+
+    for (const auto& column : updateColumns) {
+        if (generatedNames.contains(column)) {
+            continue;
+        }
+
+        TCoAtom columnAtom(ctx.NewAtom(pos, column));
+
+        TExprBase valueSource = updateStructType.FindItem(column)
+            ? updateStruct
+            : rowArg;
+
+        members.push_back(
+            Build<TCoNameValueTuple>(ctx, pos)
+                .Name(columnAtom)
+                .Value<TCoMember>()
+                    .Struct(valueSource)
+                    .Name(columnAtom)
+                    .Build()
+                .Done());
+    }
+
+    if (!generatedColumns.empty()) {
+        auto dependencyRow = BuildGeneratedDependencyRow(generatedColumns, updateStructType, updateStruct, rowArg, pos, ctx);
+
+        auto generated = BuildGeneratedColumnMembers(generatedColumns, tableData, dependencyRow, pos, ctx);
+        for (auto& member : generated.Members) {
+            members.push_back(member);
+        }
+    }
+
+    return members;
+}
+
+TExprBase BuildUpdatedRows(const TExprBase& rows, const TCoLambda& update, const THashSet<TStringBuf>& updateColumns,
+    const TKikimrTableDescription& tableData, const TPositionHandle pos, TExprContext& ctx)
+{
     auto rowArg = Build<TCoArgument>(ctx, pos)
         .Name("row")
         .Done();
@@ -841,25 +970,8 @@ TExprBase BuildUpdatedRows(const TExprBase& rows, const TCoLambda& update, const
         .With(0, rowArg)
         .Done();
 
-    const auto& updateStructType = update.Ref().GetTypeAnn()->Cast<TStructExprType>();
-    TVector<TExprBase> updateTuples;
-    for (const auto& column : updateColumns) {
-        TCoAtom columnAtom(ctx.NewAtom(pos, column));
-
-        TExprBase valueSource = updateStructType->FindItem(column)
-            ? updateStruct
-            : TExprBase(rowArg);
-
-        auto tuple = Build<TCoNameValueTuple>(ctx, pos)
-            .Name(columnAtom)
-            .Value<TCoMember>()
-                .Struct(valueSource)
-                .Name(columnAtom)
-                .Build()
-            .Done();
-
-        updateTuples.push_back(tuple);
-    }
+    auto updateTuples = BuildUpdatedRowMembers(tableData, updateColumns,
+        *update.Ref().GetTypeAnn()->Cast<TStructExprType>(), updateStruct, rowArg, pos, ctx);
 
     return Build<TCoMap>(ctx, pos)
         .Input(rows)
@@ -873,7 +985,8 @@ TExprBase BuildUpdatedRows(const TExprBase& rows, const TCoLambda& update, const
 }
 
 TExprBase BuildUpdatedAndOldRows(const TExprBase& rows, const TCoLambda& update, const THashSet<TStringBuf>& updateColumns,
-    const THashSet<TStringBuf>& oldColumns, const TPositionHandle pos, TExprContext& ctx) {
+    const THashSet<TStringBuf>& oldColumns, const TKikimrTableDescription& tableData, const TPositionHandle pos, TExprContext& ctx)
+{
     auto rowArg = Build<TCoArgument>(ctx, pos)
         .Name("row")
         .Done();
@@ -883,25 +996,8 @@ TExprBase BuildUpdatedAndOldRows(const TExprBase& rows, const TCoLambda& update,
         .With(0, rowArg)
         .Done();
 
-    const auto& updateStructType = update.Ref().GetTypeAnn()->Cast<TStructExprType>();
-    TVector<TExprBase> updateTuples;
-    for (const auto& column : updateColumns) {
-        TCoAtom columnAtom(ctx.NewAtom(pos, column));
-
-        TExprBase valueSource = updateStructType->FindItem(column)
-            ? updateStruct
-            : TExprBase(rowArg);
-
-        auto tuple = Build<TCoNameValueTuple>(ctx, pos)
-            .Name(columnAtom)
-            .Value<TCoMember>()
-                .Struct(valueSource)
-                .Name(columnAtom)
-                .Build()
-            .Done();
-
-        updateTuples.push_back(tuple);
-    }
+    auto updateTuples = BuildUpdatedRowMembers(tableData, updateColumns,
+        *update.Ref().GetTypeAnn()->Cast<TStructExprType>(), updateStruct, rowArg, pos, ctx);
 
     TVector<TExprBase> oldTuples;
     for (const auto& column : oldColumns) {
@@ -944,14 +1040,24 @@ TExprBase BuildUpdatedAndOldRows(const TExprBase& rows, const TCoLambda& update,
 }
 
 THashSet<TStringBuf> GetUpdateColumns(const TKikimrTableDescription& tableData, const TCoLambda& update) {
-    THashSet<TStringBuf> updateColumns;
+    const auto& updateStructType = update.Ref().GetTypeAnn()->Cast<TStructExprType>();
+
+    THashSet<TStringBuf> setColumns;
+    for (const auto& item : updateStructType->GetItems()) {
+        setColumns.emplace(item->GetName());
+    }
+
+    THashSet<TStringBuf> updateColumns = setColumns;
     for (const auto& keyColumn : tableData.Metadata->KeyColumnNames) {
         updateColumns.emplace(keyColumn);
     }
 
-    const auto& updateStructType = update.Ref().GetTypeAnn()->Cast<TStructExprType>();
-    for (const auto& item : updateStructType->GetItems()) {
-        updateColumns.emplace(item->GetName());
+    // A STORED generated column has to be rewritten whenever the SET clause touches one of its dependencies
+    for (const auto* colMeta : CollectStoredGeneratedColumns(tableData)) {
+        const auto& deps = colMeta->DefaultExpression->Dependencies;
+        if (std::any_of(deps.begin(), deps.end(), [&](const TString& dep) { return setColumns.contains(dep); })) {
+            updateColumns.emplace(colMeta->Name);
+        }
     }
 
     return updateColumns;
@@ -973,7 +1079,7 @@ THashSet<TStringBuf> GetUpdateLookupColumns(const TKikimrTableDescription& table
         }
 
         if (indexDesc.Type != TIndexDescription::EType::GlobalSync) {
-            AFL_ENSURE(indexDesc.Type == TIndexDescription::EType::GlobalAsync);
+            YDB_LOG_ENSURE(indexDesc.Type == TIndexDescription::EType::GlobalAsync);
             continue;
         }
 
@@ -1040,7 +1146,7 @@ TExprBase BuildUpdateTable(const TKiUpdateTable& update, const TKikimrTableDescr
         withSystemColumns,
         update.Filter(),
         update.IsBatch(),
-        kqpCtx.UsePessimisticLocks,
+        kqpCtx.NeedPessimisticLocks(),
         update.Pos(),
         ctx);
 
@@ -1049,6 +1155,7 @@ TExprBase BuildUpdateTable(const TKiUpdateTable& update, const TKikimrTableDescr
         rowsToUpdate,
         update.Update(),
         updateColumns,
+        tableData,
         update.Pos(),
         ctx);
 
@@ -1083,7 +1190,7 @@ TExprBase BuildUpdateTableWithIndex(const TKiUpdateTable& update, const TKikimrT
         withSystemColumns,
         update.Filter(),
         update.IsBatch(),
-        kqpCtx.UsePessimisticLocks,
+        kqpCtx.NeedPessimisticLocks(),
         update.Pos(),
         ctx);
 
@@ -1097,7 +1204,7 @@ TExprBase BuildUpdateTableWithIndex(const TKiUpdateTable& update, const TKikimrT
         updateColumnsList.push_back(TCoAtom(ctx.NewAtom(update.Pos(), column)));
     }
 
-    auto indexes = BuildAffectedIndexTables(tableData, update.Pos(), ctx, kqpCtx, nullptr,
+    auto indexes = BuildAffectedIndexTables(tableData, update.Pos(), ctx, nullptr,
         [] (const TKikimrTableMetadata& meta, TPositionHandle pos, TExprContext& ctx) -> TExprBase {
             return BuildTableMeta(meta, pos, ctx);
         });
@@ -1110,6 +1217,7 @@ TExprBase BuildUpdateTableWithIndex(const TKiUpdateTable& update, const TKikimrT
                 return false;
             case TIndexDescription::EType::GlobalSyncUnique:
             case TIndexDescription::EType::GlobalSyncVectorKMeansTree:
+            case TIndexDescription::EType::GlobalSyncHnsw:
             case TIndexDescription::EType::GlobalFulltextPlain:
             case TIndexDescription::EType::GlobalFulltextRelevance:
             case TIndexDescription::EType::GlobalJson:
@@ -1127,11 +1235,11 @@ TExprBase BuildUpdateTableWithIndex(const TKiUpdateTable& update, const TKikimrT
     const bool needsKqpEffect = std::any_of(indexes.begin(), indexes.end(), idxNeedsKqpEffect);
 
     const bool useStreamIndex = kqpCtx.Config->GetEnableIndexStreamWrite();
-    AFL_ENSURE(!kqpCtx.UsePessimisticLocks || useStreamIndex);
+    YDB_LOG_ENSURE(!kqpCtx.UsePessimisticLocks || useStreamIndex);
 
     // For unique or vector index rewrite UPDATE to UPDATE ON
     if (needsKqpEffect) {
-        auto updatedRows = BuildUpdatedRows(rowsToUpdate, update.Update(), updateColumns, update.Pos(), ctx);
+        auto updatedRows = BuildUpdatedRows(rowsToUpdate, update.Update(), updateColumns, tableData, update.Pos(), ctx);
         return Build<TKqlUpdateRowsIndex>(ctx, update.Pos())
             .Table(BuildTableMeta(tableData, update.Pos(), ctx))
             .Input<TKqpWriteConstraint>()
@@ -1149,7 +1257,7 @@ TExprBase BuildUpdateTableWithIndex(const TKiUpdateTable& update, const TKikimrT
 
     if (useStreamIndex) {
         const auto oldColumns = GetUpdateLookupColumns(tableData, updateColumns, update.ReturningColumns());
-        const auto updatedRows = BuildUpdatedAndOldRows(rowsToUpdate, update.Update(), updateColumns, oldColumns, update.Pos(), ctx);
+        const auto updatedRows = BuildUpdatedAndOldRows(rowsToUpdate, update.Update(), updateColumns, oldColumns, tableData, update.Pos(), ctx);
         return Build<TKqlUpsertRows>(ctx, update.Pos())
             .Table(BuildTableMeta(tableData, update.Pos(), ctx))
             .Input<TKqpWriteConstraint>()
@@ -1166,7 +1274,7 @@ TExprBase BuildUpdateTableWithIndex(const TKiUpdateTable& update, const TKikimrT
             .Done();
     }
 
-    auto updatedRows = BuildUpdatedRows(rowsToUpdate, update.Update(), updateColumns, update.Pos(), ctx);
+    auto updatedRows = BuildUpdatedRows(rowsToUpdate, update.Update(), updateColumns, tableData, update.Pos(), ctx);
 
     const auto& pk = tableData.Metadata->KeyColumnNames;
 
@@ -1234,7 +1342,7 @@ TExprBase BuildUpdateTableWithIndex(const TKiUpdateTable& update, const TKikimrT
         bool needIndexTableUpdate = indexKeyColumnsUpdated || indexDataColumnsUpdated;
 
         if (needIndexTableUpdate) {
-            auto indexRows = BuildUpdatedRows(rowsToUpdate, update.Update(), indexTableColumns, update.Pos(), ctx);
+            auto indexRows = BuildUpdatedRows(rowsToUpdate, update.Update(), indexTableColumns, tableData, update.Pos(), ctx);
 
             TVector<TCoAtom> indexColumnsList;
             for (const auto& column : indexTableColumns) {
@@ -1273,6 +1381,54 @@ TExprNode::TPtr HandleReadTable(const TKiReadTable& read, TExprContext& ctx, con
     auto& tableData = GetTableData(tablesData, read.DataSource().Cluster(), key.GetTablePath());
     auto view = key.GetView();
 
+    TMaybe<TKqpReadTableSettings::TSampling> sampling;
+    THashSet<TStringBuf> samplingSettings;
+    for (const auto& setting : read.Settings()) {
+        const auto name = setting.Name().Value();
+        if (name != "samplingrate" && name != "samplingseed" && name != "samplingmemtablestride") {
+            continue;
+        }
+        if (!sampling) {
+            sampling.ConstructInPlace();
+        }
+        if (!samplingSettings.insert(name).second || setting.Ref().ChildrenSize() != 2 ||
+            !setting.Value().Maybe<TCoAtom>())
+        {
+            ctx.AddError(TIssue(ctx.GetPosition(setting.Pos()), TStringBuilder()
+                << "Sampling hint " << name << " requires one literal value"));
+            return nullptr;
+        }
+        const auto value = setting.Value().Cast<TCoAtom>().Value();
+        bool valid = false;
+        if (name == "samplingrate") {
+            valid = TryFromString(value, sampling->Rate) && std::isfinite(sampling->Rate) &&
+                sampling->Rate > 0.0 && sampling->Rate <= 1.0;
+        } else if (name == "samplingseed") {
+            valid = !value.StartsWith('-') && TryFromString(value, sampling->Seed);
+        } else {
+            valid = !value.StartsWith('-') && TryFromString(value, sampling->MemtableStride) && sampling->MemtableStride > 0;
+        }
+        if (!valid) {
+            ctx.AddError(TIssue(ctx.GetPosition(setting.Pos()), TStringBuilder()
+                << "Invalid sampling hint " << name << ": " << value));
+            return nullptr;
+        }
+    }
+    if (sampling) {
+        if (!samplingSettings.contains("samplingrate")) {
+            ctx.AddError(TIssue(ctx.GetPosition(read.Pos()), "Sampling requires sampling_rate"));
+            return nullptr;
+        }
+        if (tableData.Metadata->Kind != EKikimrTableKind::Datashard || !tableData.Metadata->SysView.empty()) {
+            ctx.AddError(TIssue(ctx.GetPosition(read.Pos()), "Sampling is supported only for row tables"));
+            return nullptr;
+        }
+        if (view && !view->PrimaryFlag) {
+            ctx.AddError(TIssue(ctx.GetPosition(read.Pos()), "Sampling is not supported for index reads"));
+            return nullptr;
+        }
+    }
+
     if (view && !view->PrimaryFlag) {
         const auto& indexName = view->Name;
         if (!ValidateTableHasIndex(tableData.Metadata, ctx, read.Pos())) {
@@ -1296,7 +1452,7 @@ TExprNode::TPtr HandleReadTable(const TKiReadTable& read, TExprContext& ctx, con
     }
 
     const bool forcePrimary = view && view->PrimaryFlag || kqpCtx->Config->IsAutoIndexSelectionDisabled();
-    return BuildReadTable(read, tableData, forcePrimary, withSystemColumns, ctx).Ptr();
+    return BuildReadTable(read, tableData, forcePrimary, withSystemColumns, ctx, sampling).Ptr();
 }
 
 TExprBase WriteTableSimple(const TKiWriteTable& write, const TCoAtomList& inputColumns,
@@ -1336,7 +1492,7 @@ TExprBase WriteTableWithIndexUpdate(const TKiWriteTable& write, const TCoAtomLis
         case TYdbOperation::InsertRevert:
             return BuildInsertTableWithIndex(write, op == TYdbOperation::InsertAbort, inputColumns, autoincrement, tableData, ctx, kqpCtx);
         case TYdbOperation::UpdateOn:
-            return BuildUpdateOnTableWithIndex(write, inputColumns, isStreamIndexWrite, tableData, ctx, kqpCtx);
+            return BuildUpdateOnTableWithIndex(write, inputColumns, isStreamIndexWrite, tableData, ctx);
         case TYdbOperation::DeleteOn:
             return BuildDeleteTableWithIndex(write, tableData, ctx);
         default:
@@ -1386,73 +1542,75 @@ TExprNode::TPtr HandleWriteTable(const TKiWriteTable& write, TExprContext& ctx, 
         return BuildFillTable(write, ctx).Ptr();
     }
     auto& tableData = GetTableData(tablesData, write.DataSink().Cluster(), write.Table().Value());
-    if (!CheckWriteToIndex(write, tableData, ctx) || !CheckDisabledWriteToUniqIndex(write, tableData, ctx)) {
+    const auto physicalWrite = WithPhysicalReturningColumns(write, tableData, ctx);
+    if (!CheckWriteToIndex(physicalWrite, tableData, ctx) || !CheckDisabledWriteToUniqIndex(physicalWrite, tableData, ctx)) {
         return nullptr;
     }
 
-    auto inputColumnsSetting = GetSetting(write.Settings().Ref(), "input_columns");
+    auto inputColumnsSetting = GetSetting(physicalWrite.Settings().Ref(), "input_columns");
     YQL_ENSURE(inputColumnsSetting);
     auto inputColumns = TCoNameValueTuple(inputColumnsSetting).Value().Cast<TCoAtomList>();
 
-    auto defaultConstraintColumnsNode = GetSetting(write.Settings().Ref(), "default_constraint_columns");
+    auto defaultConstraintColumnsNode = GetSetting(physicalWrite.Settings().Ref(), "default_constraint_columns");
     YQL_ENSURE(defaultConstraintColumnsNode);
     auto defaultConstraintColumns = TCoNameValueTuple(defaultConstraintColumnsNode).Value().Cast<TCoAtomList>();
 
-    auto op = GetTableOp(write);
+    auto op = GetTableOp(physicalWrite);
     if (defaultConstraintColumns.Ref().ChildrenSize() > 0) {
         if (op == TYdbOperation::UpdateOn || op == TYdbOperation::DeleteOn) {
             const TString err = "Key columns are not specified.";
-            ctx.AddError(YqlIssue(ctx.GetPosition(write.Pos()), TIssuesIds::KIKIMR_BAD_REQUEST, err));
+            ctx.AddError(YqlIssue(ctx.GetPosition(physicalWrite.Pos()), TIssuesIds::KIKIMR_BAD_REQUEST, err));
             return nullptr;
         }
     }
 
     const bool useStreamIndex = kqpCtx.Config->GetEnableIndexStreamWrite();
-    if (HasIndexesToWrite(tableData, useStreamIndex)) {
-        return WriteTableWithIndexUpdate(write, inputColumns, defaultConstraintColumns, tableData, ctx, useStreamIndex, kqpCtx).Ptr();
-    } else {
-        return WriteTableSimple(write, inputColumns, defaultConstraintColumns, tableData, ctx, kqpCtx).Ptr();
-    }
+    TExprBase effect = HasIndexesToWrite(tableData)
+        ? WriteTableWithIndexUpdate(physicalWrite, inputColumns, defaultConstraintColumns, tableData, ctx, useStreamIndex, kqpCtx)
+        : WriteTableSimple(physicalWrite, inputColumns, defaultConstraintColumns, tableData, ctx, kqpCtx);
+
+    return effect.Ptr();
 }
 
 TExprNode::TPtr HandleUpdateTable(const TKiUpdateTable& update, TExprContext& ctx, TKqpOptimizeContext& kqpCtx,
     const TKikimrTablesData& tablesData, bool withSystemColumns)
 {
     const auto& tableData = GetTableData(tablesData, update.DataSink().Cluster(), update.Table().Value());
-    if (!CheckWriteToIndex(update, tableData, ctx) || !CheckDisabledWriteToUniqIndex(update, tableData, ctx)) {
+    const auto physicalUpdate = WithPhysicalReturningColumns(update, tableData, ctx);
+
+    if (!CheckWriteToIndex(physicalUpdate, tableData, ctx) || !CheckDisabledWriteToUniqIndex(physicalUpdate, tableData, ctx)) {
         return nullptr;
     }
 
-    if (update.IsBatch() == "true" && !ValidateBatchOperation(tableData, update, ctx, kqpCtx)) {
+    if (physicalUpdate.IsBatch() == "true" && !ValidateBatchOperation(tableData, physicalUpdate, ctx, kqpCtx)) {
         return nullptr;
     }
 
-    const bool useStreamIndex = kqpCtx.Config->GetEnableIndexStreamWrite();
-    if (HasIndexesToWrite(tableData, useStreamIndex)) {
-        return BuildUpdateTableWithIndex(update, tableData, withSystemColumns, ctx, kqpCtx).Ptr();
-    } else {
-        return BuildUpdateTable(update, tableData, withSystemColumns, ctx, kqpCtx).Ptr();
-    }
+    TExprBase effect = HasIndexesToWrite(tableData)
+        ? BuildUpdateTableWithIndex(physicalUpdate, tableData, withSystemColumns, ctx, kqpCtx)
+        : BuildUpdateTable(physicalUpdate, tableData, withSystemColumns, ctx, kqpCtx);
+
+    return effect.Ptr();
 }
 
 TExprNode::TPtr HandleDeleteTable(const TKiDeleteTable& del, TExprContext& ctx, TKqpOptimizeContext& kqpCtx,
     const TKikimrTablesData& tablesData, bool withSystemColumns)
 {
     auto& tableData = GetTableData(tablesData, del.DataSink().Cluster(), del.Table().Value());
-    if (!CheckWriteToIndex(del, tableData, ctx) || !CheckDisabledWriteToUniqIndex(del, tableData, ctx)) {
+    const auto physicalDelete = WithPhysicalReturningColumns(del, tableData, ctx);
+    if (!CheckWriteToIndex(physicalDelete, tableData, ctx) || !CheckDisabledWriteToUniqIndex(physicalDelete, tableData, ctx)) {
         return nullptr;
     }
 
-    if (del.IsBatch() == "true" && !ValidateBatchOperation(tableData, del, ctx, kqpCtx)) {
+    if (physicalDelete.IsBatch() == "true" && !ValidateBatchOperation(tableData, physicalDelete, ctx, kqpCtx)) {
         return nullptr;
     }
 
-    const bool useStreamIndex = kqpCtx.Config->GetEnableIndexStreamWrite();
-    if (HasIndexesToWrite(tableData, useStreamIndex)) {
-        return BuildDeleteTableWithIndex(del, tableData, withSystemColumns, ctx, kqpCtx).Ptr();
-    } else {
-        return BuildDeleteTable(del, tableData, withSystemColumns, ctx, kqpCtx).Ptr();
-    }
+    TExprBase effect = HasIndexesToWrite(tableData)
+        ? BuildDeleteTableWithIndex(physicalDelete, tableData, withSystemColumns, ctx, kqpCtx)
+        : BuildDeleteTable(physicalDelete, tableData, withSystemColumns, ctx, kqpCtx);
+
+    return effect.Ptr();
 }
 
 TExprNode::TPtr HandleExternalWrite(const TCallable& effect, TExprContext& ctx, TTypeAnnotationContext& typesCtx) {
@@ -1509,6 +1667,14 @@ TMaybe<TKqlQueryList> BuildKqlQuery(TKiDataQueryBlocks dataQueryBlocks, const TK
         TVector<TExprBase> kqlEffects;
         TNodeOnNodeOwnedMap effectsMap;
         for (const auto& effect : block.Effects()) {
+            if (auto truncate = effect.Maybe<TKiTruncateTable>()) {
+                YQL_ENSURE(block.Results().Empty() && block.Effects().ArgCount() == 1,
+                    "Unsafe truncate must occupy a separate query block");
+                kqlEffects.emplace_back(Build<TKqlUnsafeTruncate>(ctx, effect.Pos())
+                    .TablePath(truncate.Cast().TablePath())
+                    .Done());
+            }
+
             if (auto maybeWrite = effect.Maybe<TKiWriteTable>()) {
                 auto writeOp = HandleWriteTable(maybeWrite.Cast(), ctx, *kqpCtx, tablesData);
                 if (!writeOp) {

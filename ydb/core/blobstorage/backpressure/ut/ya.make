@@ -1,7 +1,5 @@
 UNITTEST_FOR(ydb/core/blobstorage/backpressure)
 
-FORK_SUBTESTS()
-
 SIZE(MEDIUM)
 
 PEERDIR(
@@ -9,9 +7,11 @@ PEERDIR(
     library/cpp/svnversion
     ydb/core/base
     ydb/core/blobstorage/dsproxy/mock
+    ydb/core/testlib/actors
 )
 
 SRCS(
+    common_ut.cpp
     queue_backpressure_client_ut.cpp
     queue_backpressure_server_ut.cpp
 )

@@ -18,6 +18,9 @@ struct TRpcRequestSettings {
         UseDiscoveryEndpoint            // Use single discovery endpoint
     } EndpointPolicy = TEndpointPolicy::UsePreferredEndpointOptionally;
     bool UseAuth = true;
+    bool IncludeObservabilityInBuildInfo = false;
+    bool InternalDiscovery = false;
+    bool DiscoveryLongPoll = false;
     NYdb::TDeadline Deadline = NYdb::TDeadline::Max();
     std::string TraceParent;
 

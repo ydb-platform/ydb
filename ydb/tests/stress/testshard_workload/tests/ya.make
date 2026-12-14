@@ -6,7 +6,7 @@ TEST_SRCS(
     test_workload.py
 )
 
-REQUIREMENTS(ram:32 cpu:4)
+REQUIREMENTS(ram:32 cpu:2)
 
 SIZE(MEDIUM)
 
@@ -15,6 +15,7 @@ DEPENDS(
 )
 
 PEERDIR(
+    library/python/port_manager
     ydb/tests/library
     ydb/tests/library/stress
     ydb/tests/stress/common

@@ -30,8 +30,9 @@ int main(int argc, char* argv[])
         auto busConfig = New<TBusServerConfig>();
 
         if (configText.AsStringBuf().Empty()) {
-            TYsonWriter writer(&Cout, EYsonFormat::Pretty);
+            TBufferedYsonWriter writer(&Cout, EYsonFormat::Pretty);
             busConfig->WriteSchema(&writer);
+            writer.Flush();
             Cout << Endl;
             return 1;
         }
@@ -42,7 +43,8 @@ int main(int argc, char* argv[])
         busConfig->SetUnrecognizedStrategy(EUnrecognizedStrategy::ThrowRecursive);
         Deserialize(*busConfig, ConvertToNode(configText));
 
-        YT_LOG_INFO("Config: %v", ConvertToYsonString(busConfig, EYsonFormat::Text));
+        YT_TLOG_INFO("Loaded config")
+            .With("Config", ConvertToYsonString(busConfig, EYsonFormat::Text));
 
         auto busServer = CreateBusServer(busConfig);
         auto server = CreateBusServer(busServer);

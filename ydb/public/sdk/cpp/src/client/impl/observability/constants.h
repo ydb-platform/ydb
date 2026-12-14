@@ -11,6 +11,11 @@
 
 namespace NYdb::inline Dev::NObservability {
 
+// SDK build-info chain versions. Bump these when the corresponding
+// observability integration changes incompatibly.
+inline constexpr std::string_view kTracingChainVersion = "0.1.0";
+inline constexpr std::string_view kMetricsChainVersion = "0.2.0";
+
 // ---------------------------------------------------------------------------
 // OTel Semconv attribute keys shared between span attributes and metric labels.
 // ---------------------------------------------------------------------------
@@ -115,6 +120,7 @@ inline constexpr std::string_view kSessionPrefixGeneric       = "ydb.session";
 
 // Leaf names for session-pool metrics (combined as "<prefix>.<leaf>").
 inline constexpr std::string_view kSessionLeafCount           = "count";
+inline constexpr std::string_view kSessionLeafClosed          = "closed";
 inline constexpr std::string_view kSessionLeafCreateTime      = "create_time";
 inline constexpr std::string_view kSessionLeafPendingRequests = "pending_requests";
 inline constexpr std::string_view kSessionLeafTimeouts        = "timeouts";
@@ -125,7 +131,37 @@ inline constexpr std::string_view kSessionLeafMax             = "max";
 inline constexpr std::string_view kSessionTagPoolNameSuffix   = "pool.name";
 inline constexpr std::string_view kSessionTagStateSuffix      = "state";
 
+// Topic reader instruments.
+inline constexpr std::string_view kTopicReaderReceivedMessages   = "ydb.topic.reader.received.messages";
+inline constexpr std::string_view kTopicReaderDeliveredMessages  = "ydb.topic.reader.delivered.messages";
+inline constexpr std::string_view kTopicReaderCommitQueued       = "ydb.topic.reader.commit.queued";
+inline constexpr std::string_view kTopicReaderCommitAcknowledged = "ydb.topic.reader.commit.acknowledged";
+
+inline constexpr std::string_view kTopicReaderReceivedBytes = "ydb.topic.reader.received.bytes";
+inline constexpr std::string_view kTopicReaderSessionErrors = "ydb.topic.reader.session.errors";
+
 } // namespace MetricName
+
+// ---------------------------------------------------------------------------
+// Metrics: instrument descriptions.
+// ---------------------------------------------------------------------------
+namespace MetricDescription {
+
+inline constexpr std::string_view kTopicReaderReceivedMessages =
+    "The number of messages accepted by the SDK for an active partition session.";
+inline constexpr std::string_view kTopicReaderDeliveredMessages =
+    "The number of messages delivered by the SDK to application code.";
+inline constexpr std::string_view kTopicReaderCommitQueued =
+    "The number of messages in commit ranges accepted by the SDK.";
+inline constexpr std::string_view kTopicReaderCommitAcknowledged =
+    "The number of messages in commit ranges completed by successful acknowledgements.";
+
+inline constexpr std::string_view kTopicReaderReceivedBytes =
+    "The number of bytes reported by received Topic read responses.";
+inline constexpr std::string_view kTopicReaderSessionErrors =
+    "The number of Topic reader stream errors that lead to recovery or termination.";
+
+} // namespace MetricDescription
 
 // ---------------------------------------------------------------------------
 // Metrics: instrument units (UCUM / Semconv recommended forms).
@@ -137,6 +173,10 @@ inline constexpr std::string_view kOperation = "{operation}";
 inline constexpr std::string_view kRequest   = "{request}";
 inline constexpr std::string_view kTimeout   = "{timeout}";
 inline constexpr std::string_view kSession   = "{session}";
+inline constexpr std::string_view kMessage   = "{message}";
+
+inline constexpr std::string_view kBytes = "By";
+inline constexpr std::string_view kError = "{error}";
 
 } // namespace MetricUnit
 
@@ -151,6 +191,16 @@ using AttrKey::kDbOperationName;
 using AttrKey::kDbResponseStatusCode;
 using AttrKey::kServerAddress;
 using AttrKey::kServerPort;
+
+// Topic metric labels.
+inline constexpr std::string_view kEndpoint   = "endpoint";
+inline constexpr std::string_view kDatabase   = "database";
+inline constexpr std::string_view kTopic      = "topic";
+inline constexpr std::string_view kConsumer   = "consumer";
+inline constexpr std::string_view kReaderName = "reader.name";
+
+inline constexpr std::string_view kRetryDecision = "retry_decision";
+inline constexpr std::string_view kStatusCode = "status_code";
 
 } // namespace MetricLabel
 

@@ -22,6 +22,9 @@
 #include <yt/yt/core/misc/blob_output.h>
 #include <yt/yt/core/misc/error.h>
 
+#include <yt/yt/core/yson/pull_parser.h>
+#include <yt/yt/core/yson/token_writer.h>
+
 #include <library/cpp/yt/memory/range.h>
 
 #include <util/stream/mem.h>
@@ -238,11 +241,23 @@ TArrowSchemaType SerializeLeafColumnType(
             };
 
         case ESimpleLogicalValueType::String:
+            return TArrowSchemaType{
+                .Type = flatbuf::Type_Binary,
+                .Offset = flatbuf::CreateBinary(*flatbufBuilder)
+                    .Union(),
+            };
+
         case ESimpleLogicalValueType::Any:
             return TArrowSchemaType{
                 .Type = flatbuf::Type_Binary,
                 .Offset = flatbuf::CreateBinary(*flatbufBuilder)
                     .Union(),
+                .CustomMetadata = {
+                    flatbuf::CreateKeyValue(
+                        *flatbufBuilder,
+                        SerializeString(flatbufBuilder, YTTypeMetadataKey),
+                        SerializeString(flatbufBuilder, YTTypeMetadataValueYson)),
+                },
             };
 
         case ESimpleLogicalValueType::TzDate:
@@ -443,7 +458,8 @@ TArrowSchemaType SerializeColumnType(
             return SerializeDictColumnType(flatbufBuilder, denullifiedType->AsDictTypeRef(), arrowConfig);
 
         case ELogicalMetatype::Tagged:
-            // Denullified type should not contain tagged type.
+        case ELogicalMetatype::AggregateState:
+            // Denullified type should not contain tagged types.
             YT_ABORT();
 
         default:
@@ -563,9 +579,9 @@ struct TRecordBatchSerializationContext final
 
     void AddBuffer(i64 size, TBodyWriter writer)
     {
-        YT_LOG_DEBUG("Buffer registered (Offset: %v, Size: %v)",
-            CurrentBodyOffset,
-            size);
+        YT_TLOG_DEBUG("Buffer registered")
+            .With("Offset", CurrentBodyOffset)
+            .With("Size", size);
 
         Buffers.emplace_back(CurrentBodyOffset, size);
         CurrentBodyOffset += AlignUp<i64>(size, ArrowAlignment);
@@ -658,10 +674,10 @@ void SerializeRleButNotDictionaryEncodedStringLikeColumn(
     YT_VERIFY(column->Values->BaseValue == 0);
     YT_VERIFY(!column->Values->ZigZagEncoded);
 
-    YT_LOG_DEBUG("Adding RLE but not dictionary-encoded string-like column (ColumnId: %v, StartIndex: %v, ValueCount: %v)",
-        column->Id,
-        column->StartIndex,
-        column->ValueCount);
+    YT_TLOG_DEBUG("Adding RLE but not dictionary-encoded string-like column")
+        .With("ColumnId", column->Id)
+        .With("StartIndex", column->StartIndex)
+        .With("ValueCount", column->ValueCount);
 
     SerializeColumnPrologue(typedColumn, context);
 
@@ -689,11 +705,11 @@ void SerializeDictionaryColumn(
     YT_VERIFY(column->Values->BaseValue == 0);
     YT_VERIFY(!column->Values->ZigZagEncoded);
 
-    YT_LOG_DEBUG("Adding dictionary column (ColumnId: %v, StartIndex: %v, ValueCount: %v, Rle: %v)",
-        column->Id,
-        column->StartIndex,
-        column->ValueCount,
-        column->Rle.has_value());
+    YT_TLOG_DEBUG("Adding dictionary column")
+        .With("ColumnId", column->Id)
+        .With("StartIndex", column->StartIndex)
+        .With("ValueCount", column->ValueCount)
+        .With("Rle", column->Rle.has_value());
 
     auto relevantDictionaryIndexes = column->GetRelevantTypedValues<ui32>();
 
@@ -732,11 +748,11 @@ void SerializeRleDictionaryColumn(
     YT_VERIFY(column->Rle->ValueColumn->Values->BaseValue == 0);
     YT_VERIFY(!column->Rle->ValueColumn->Values->ZigZagEncoded);
 
-    YT_LOG_DEBUG("Adding dictionary column (ColumnId: %v, StartIndex: %v, ValueCount: %v, Rle: %v)",
-        column->Id,
-        column->StartIndex,
-        column->ValueCount,
-        column->Rle.has_value());
+    YT_TLOG_DEBUG("Adding dictionary column")
+        .With("ColumnId", column->Id)
+        .With("StartIndex", column->StartIndex)
+        .With("ValueCount", column->ValueCount)
+        .With("Rle", column->Rle.has_value());
 
     auto dictionaryIndexes = column->Rle->ValueColumn->GetTypedValues<ui32>();
     auto rleIndexes = column->GetTypedValues<ui64>();
@@ -780,11 +796,11 @@ void SerializeIntegerColumn(
     const auto* column = typedColumn.Column;
     YT_VERIFY(column->Values);
 
-    YT_LOG_DEBUG("Adding integer column (ColumnId: %v, StartIndex: %v, ValueCount: %v, Rle: %v)",
-        column->Id,
-        column->StartIndex,
-        column->ValueCount,
-        column->Rle.has_value());
+    YT_TLOG_DEBUG("Adding integer column")
+        .With("ColumnId", column->Id)
+        .With("StartIndex", column->StartIndex)
+        .With("ValueCount", column->ValueCount)
+        .With("Rle", column->Rle.has_value());
 
     SerializeColumnPrologue(typedColumn, context);
 
@@ -856,11 +872,11 @@ void SerializeDateColumn(
     const auto* column = typedColumn.Column;
     YT_VERIFY(column->Values);
 
-    YT_LOG_DEBUG("Adding data column (ColumnId: %v, StartIndex: %v, ValueCount: %v, Rle: %v)",
-        column->Id,
-        column->StartIndex,
-        column->ValueCount,
-        column->Rle.has_value());
+    YT_TLOG_DEBUG("Adding data column")
+        .With("ColumnId", column->Id)
+        .With("StartIndex", column->StartIndex)
+        .With("ValueCount", column->ValueCount)
+        .With("Rle", column->Rle.has_value());
 
     SerializeColumnPrologue(typedColumn, context);
 
@@ -898,7 +914,9 @@ void SerializeDateColumn(
                 },
                 [&] (auto value) {
                     if (value > std::numeric_limits<i32>::max()) {
-                        THROW_ERROR_EXCEPTION("Date value cannot be represented in arrow (Value: %v, MaxAllowedValue: %v)", value, std::numeric_limits<i32>::max());
+                        THROW_ERROR_EXCEPTION("Date value %v cannot be represented in arrow: maximum allowed value is %v",
+                            value,
+                            std::numeric_limits<i32>::max());
                     }
                     *currentOutput++ = value;
                 });
@@ -912,11 +930,11 @@ void SerializeDatetimeColumn(
     const auto* column = typedColumn.Column;
     YT_VERIFY(column->Values);
 
-    YT_LOG_DEBUG("Adding datetime column (ColumnId: %v, StartIndex: %v, ValueCount: %v, Rle: %v)",
-        column->Id,
-        column->StartIndex,
-        column->ValueCount,
-        column->Rle.has_value());
+    YT_TLOG_DEBUG("Adding datetime column")
+        .With("ColumnId", column->Id)
+        .With("StartIndex", column->StartIndex)
+        .With("ValueCount", column->ValueCount)
+        .With("Rle", column->Rle.has_value());
 
     SerializeColumnPrologue(typedColumn, context);
 
@@ -965,11 +983,11 @@ void SerializeTimestampColumn(
     const auto* column = typedColumn.Column;
     YT_VERIFY(column->Values);
 
-    YT_LOG_DEBUG("Adding timestamp column (ColumnId: %v, StartIndex: %v, ValueCount: %v, Rle: %v)",
-        column->Id,
-        column->StartIndex,
-        column->ValueCount,
-        column->Rle.has_value());
+    YT_TLOG_DEBUG("Adding timestamp column")
+        .With("ColumnId", column->Id)
+        .With("StartIndex", column->StartIndex)
+        .With("ValueCount", column->ValueCount)
+        .With("Rle", column->Rle.has_value());
 
     SerializeColumnPrologue(typedColumn, context);
 
@@ -1007,7 +1025,7 @@ void SerializeTimestampColumn(
                 },
                 [&] (auto value) {
                     if (value > std::numeric_limits<i64>::max()) {
-                        THROW_ERROR_EXCEPTION("Timestamp value cannot be represented in arrow (Value: %v, MaxAllowedValue: %v)", value, std::numeric_limits<i64>::max());
+                        THROW_ERROR_EXCEPTION("Timestamp value %v cannot be represented in arrow: maximum allowed value is %v", value, std::numeric_limits<i64>::max());
                     }
                     *currentOutput++ = value;
                 });
@@ -1024,12 +1042,11 @@ void SerializeDoubleColumn(
     YT_VERIFY(column->Values->BaseValue == 0);
     YT_VERIFY(!column->Values->ZigZagEncoded);
 
-    YT_LOG_DEBUG(
-        "Adding double column (ColumnId: %v, StartIndex: %v, ValueCount: %v, Rle: %v)",
-        column->Id,
-        column->StartIndex,
-        column->ValueCount,
-        column->Rle.has_value());
+    YT_TLOG_DEBUG("Adding double column")
+        .With("ColumnId", column->Id)
+        .With("StartIndex", column->StartIndex)
+        .With("ValueCount", column->ValueCount)
+        .With("Rle", column->Rle.has_value());
 
     SerializeColumnPrologue(typedColumn, context);
 
@@ -1054,12 +1071,11 @@ void SerializeFloatColumn(
     YT_VERIFY(column->Values->BaseValue == 0);
     YT_VERIFY(!column->Values->ZigZagEncoded);
 
-    YT_LOG_DEBUG(
-        "Adding float column (ColumnId: %v, StartIndex: %v, ValueCount: %v, Rle: %v)",
-        column->Id,
-        column->StartIndex,
-        column->ValueCount,
-        column->Rle.has_value());
+    YT_TLOG_DEBUG("Adding float column")
+        .With("ColumnId", column->Id)
+        .With("StartIndex", column->StartIndex)
+        .With("ValueCount", column->ValueCount)
+        .With("Rle", column->Rle.has_value());
 
     SerializeColumnPrologue(typedColumn, context);
 
@@ -1129,13 +1145,13 @@ void SerializeStringLikeColumn(
     auto endOffset = DecodeStringOffset(offsets, avgLength, endIndex);
     auto stringsSize = endOffset - startOffset;
 
-    YT_LOG_DEBUG("Adding string-like column (ColumnId: %v, StartIndex: %v, ValueCount: %v, StartOffset: %v, EndOffset: %v, StringsSize: %v)",
-        column->Id,
-        column->StartIndex,
-        column->ValueCount,
-        startOffset,
-        endOffset,
-        stringsSize);
+    YT_TLOG_DEBUG("Adding string-like column")
+        .With("ColumnId", column->Id)
+        .With("StartIndex", column->StartIndex)
+        .With("ValueCount", column->ValueCount)
+        .With("StartOffset", startOffset)
+        .With("EndOffset", endOffset)
+        .With("StringsSize", stringsSize);
 
     SerializeColumnPrologue(typedColumn, context);
 
@@ -1185,13 +1201,13 @@ void SerializeTzColumnImpl(
     auto stringsSize = endOffset - startOffset;
     std::vector<ui32> tzOffsets(column->ValueCount + 1);
 
-    YT_LOG_DEBUG("Adding tz-type column (ColumnId: %v, StartIndex: %v, ValueCount: %v, StartOffset: %v, EndOffset: %v, StringsSize: %v)",
-        column->Id,
-        column->StartIndex,
-        column->ValueCount,
-        startOffset,
-        endOffset,
-        stringsSize);
+    YT_TLOG_DEBUG("Adding tz-type column")
+        .With("ColumnId", column->Id)
+        .With("StartIndex", column->StartIndex)
+        .With("ValueCount", column->ValueCount)
+        .With("StartOffset", startOffset)
+        .With("EndOffset", endOffset)
+        .With("StringsSize", stringsSize);
 
     SerializeColumnPrologue(typedColumn, context);
 
@@ -1292,10 +1308,10 @@ void SerializeBooleanColumn(
     YT_VERIFY(column->Values->BaseValue == 0);
     YT_VERIFY(column->Values->BitWidth == 1);
 
-    YT_LOG_DEBUG("Adding boolean column (ColumnId: %v, StartIndex: %v, ValueCount: %v)",
-        column->Id,
-        column->StartIndex,
-        column->ValueCount);
+    YT_TLOG_DEBUG("Adding boolean column")
+        .With("ColumnId", column->Id)
+        .With("StartIndex", column->StartIndex)
+        .With("ValueCount", column->ValueCount);
 
     SerializeColumnPrologue(typedColumn, context);
 
@@ -1528,6 +1544,25 @@ void AppendSimpleTypeToBuffer(
 {
     auto simpleType = CastToV1Type(logicalType).first;
 
+    if (simpleType == ESimpleLogicalValueType::Any) {
+        auto& offsetsBuffer = std::get<TTypedBlob>(buffers[currentBufferIndex++]);
+        TBlob& valueBuffer = std::get<TTypedBlob>(buffers[currentBufferIndex++]);
+
+        // TODO(dagorokhov): Use a non-owning blob output adapter (YT-30459).
+        TBlobOutput output;
+        output.Blob() = std::move(valueBuffer);
+        {
+            TCheckedInDebugYsonTokenWriter writer(&output);
+            cursor.TransferComplexValue(&writer);
+            writer.Flush();
+        }
+        valueBuffer = std::move(output.Blob());
+
+        offsetsBuffer.AppendValue<ui32>(valueBuffer.Size());
+
+        return;
+    }
+
     if (IsStringLikeType(simpleType)) {
         auto& offsetsBuffer = std::get<TTypedBlob>(buffers[currentBufferIndex++]);
         auto& valueBuffer = std::get<TTypedBlob>(buffers[currentBufferIndex++]);
@@ -1537,6 +1572,7 @@ void AppendSimpleTypeToBuffer(
         valueBuffer.Append(string.Data(), string.Size());
         offsetsBuffer.AppendValue<ui32>(valueBuffer.Size());
 
+        cursor.Next();
         return;
     }
 
@@ -1576,10 +1612,12 @@ void AppendSimpleTypeToBuffer(
                 YT_ABORT();
         }
 
+        cursor.Next();
         return;
     }
 
     if (simpleType == ESimpleLogicalValueType::Null || simpleType == ESimpleLogicalValueType::Void) {
+        cursor.Next();
         return;
     }
 
@@ -1635,6 +1673,8 @@ void AppendSimpleTypeToBuffer(
         default:
             THROW_ERROR_EXCEPTION("Column has unexpected nested type %Qlv", simpleType);
     }
+
+    cursor.Next();
 }
 
 void AppendNullSimpleTypeToBuffer(
@@ -1793,12 +1833,9 @@ void FillBuffersForComplexType(
     TYsonPullParserCursor& cursor)
 {
     switch (type->GetMetatype()) {
-        case ELogicalMetatype::Simple: {
+        case ELogicalMetatype::Simple:
             AppendSimpleTypeToBuffer(type, buffers, currentBufferIndex, cursor);
-            cursor.Next();
-
             break;
-        }
 
         case ELogicalMetatype::Optional: {
             // See https://ytsaurus.tech/docs/user-guide/storage/data-types#yson_optional
@@ -1918,6 +1955,14 @@ void FillBuffersForComplexType(
                     currentBufferIndex,
                     *cursor);
             });
+
+            for (; fieldIndex < std::ssize(fields); ++fieldIndex) {
+                const auto& field = fields[fieldIndex];
+                FillBuffersForComplexTypeWithNulls(
+                    field.Type,
+                    buffers,
+                    currentBufferIndex);
+            }
 
             break;
         }
@@ -2408,7 +2453,8 @@ public:
         NConcurrency::IAsyncOutputStreamPtr output,
         bool enableContextSaving,
         TControlAttributesConfigPtr controlAttributesConfig,
-        int keyColumnCount)
+        int keyColumnCount,
+        TArrowWriterStatisticsPtr statistics)
         : TSchemalessFormatWriterBase(
             std::move(nameTable),
             std::move(output),
@@ -2416,6 +2462,7 @@ public:
             std::move(controlAttributesConfig),
             keyColumnCount)
         , ArrowConfig_(std::move(config))
+        , Statistics_(std::move(statistics))
     {
         YT_VERIFY(tableSchemas.size() > 0);
         YT_VERIFY(columns.size() == tableSchemas.size() || columns.size() == 0);
@@ -2424,7 +2471,7 @@ public:
         TableCount_ = tableSchemas.size();
         ColumnSchemas_.resize(tableSchemas.size());
         TableIdToIndex_.resize(tableSchemas.size());
-        IsFirstBatchForSpecificTable_.assign(tableSchemas.size(), false);
+        IsTableInitialized_.assign(tableSchemas.size(), false);
 
         for (int tableIndex = 0; tableIndex < std::ssize(tableSchemas); ++tableIndex) {
             THashSet<std::string> columnNames;
@@ -2454,6 +2501,20 @@ public:
                 ColumnSchemas_[tableIndex][GetTabletIndexColumnId()] = GetSystemColumnSchema(NameTable_->GetName(GetTabletIndexColumnId()), GetTabletIndexColumnId());
             }
         }
+    }
+
+    TFuture<void> Close() override
+    {
+        try {
+            for (int tableIndex = 0; tableIndex < TableCount_; ++tableIndex) {
+                if (!IsTableInitialized_[tableIndex]) {
+                    WriteRowsForSingleTable(TRange<TUnversionedRow>(), tableIndex);
+                }
+            }
+        } catch (const std::exception& ex) {
+            SetError(TError(ex));
+        }
+        return TSchemalessFormatWriterBase::Close();
     }
 
 private:
@@ -2569,6 +2630,15 @@ private:
 
         WritePayload(output);
         MaybeFlushBuffer(/*force*/ true);
+        if (Statistics_) {
+            ++Statistics_->RecordBatchCount;
+            for (const auto& typedColumn : TypedColumns_) {
+                auto encoding = IsDictionaryEncodedColumn(*typedColumn.Column)
+                    ? EArrowEncoding::Dictionary
+                    : EArrowEncoding::Dense;
+                ++Statistics_->ColumnBatchCounts[encoding];
+            }
+        }
     }
 
     i64 GetEncodedRowBatchCount() const override
@@ -2583,6 +2653,7 @@ private:
 
 private:
     const TArrowFormatConfigPtr ArrowConfig_;
+    const TArrowWriterStatisticsPtr Statistics_;
 
     int TableCount_ = 0;
     bool IsFirstBatch_ = true;
@@ -2593,7 +2664,7 @@ private:
     std::vector<IUnversionedColumnarRowBatch::TDictionaryId> ArrowDictionaryIds_;
     std::vector<TColumnConverters> ColumnConverters_;
     std::vector<THashMap<int, int>> TableIdToIndex_;
-    std::vector<bool> IsFirstBatchForSpecificTable_;
+    std::vector<bool> IsTableInitialized_;
     TConvertedColumnRange MissingColumns_;
 
     std::vector<TArrowWriterBuffer> Buffers_;
@@ -2634,7 +2705,7 @@ private:
 
     void PrepareColumns(const TRange<const TBatchColumn*>& batchColumns, int tableIndex)
     {
-        if (!IsFirstBatchForSpecificTable_[tableIndex]) {
+        if (!IsTableInitialized_[tableIndex]) {
             int currentIndex = 0;
             for (const auto& columnSchema : ColumnSchemas_[tableIndex]) {
                 auto columnId = columnSchema.first;
@@ -2644,7 +2715,7 @@ private:
                 }
             }
 
-            IsFirstBatchForSpecificTable_[tableIndex] = true;
+            IsTableInitialized_[tableIndex] = true;
         }
 
         TypedColumns_.resize(TableIdToIndex_[tableIndex].size());
@@ -2719,7 +2790,7 @@ private:
 
     void RegisterEosMarker()
     {
-        YT_LOG_DEBUG("EOS marker registered");
+        YT_TLOG_DEBUG("EOS marker registered");
 
         Messages_.push_back(TMessage{
                 std::nullopt,
@@ -2733,10 +2804,10 @@ private:
         i64 bodySize = 0,
         std::function<void(TMutableRef)> bodyWriter = nullptr)
     {
-        YT_LOG_DEBUG("Message registered (Type: %v, MessageSize: %v, BodySize: %v)",
-            flatbuf::EnumNameMessageHeader(type),
-            flatbufBuilder.GetSize(),
-            bodySize);
+        YT_TLOG_DEBUG("Message registered")
+            .With("Type", flatbuf::EnumNameMessageHeader(type))
+            .With("MessageSize", flatbufBuilder.GetSize())
+            .With("BodySize", bodySize);
 
         YT_VERIFY((bodySize % ArrowAlignment) == 0);
         Messages_.push_back(TMessage{
@@ -2759,13 +2830,6 @@ private:
             auto nameOffset = SerializeString(&flatbufBuilder, columnSchema.Name());
 
             auto [typeType, typeOffset, childrenFields, customMetadata] = SerializeColumnType(&flatbufBuilder, columnSchema.LogicalType(), ArrowConfig_);
-
-            if (CastToV1Type(columnSchema.LogicalType()).first == ESimpleLogicalValueType::Any) {
-                customMetadata.push_back(flatbuf::CreateKeyValue(
-                    flatbufBuilder,
-                    flatbufBuilder.CreateString(YTTypeMetadataKey),
-                    flatbufBuilder.CreateString(YTTypeMetadataValueYson)));
-            }
 
             flatbuffers::Offset<flatbuf::DictionaryEncoding> dictionaryEncodingOffset;
             auto indexTypeOffset = flatbuf::CreateInt(flatbufBuilder, /*bitWidth*/ 32, /*is_signed*/ false);
@@ -2833,15 +2897,15 @@ private:
             const auto& typedColumn = TypedColumns_[columnIndex];
             auto previousYTDictionaryId = ArrowDictionaryIds_[columnIndex];
             if (ytDictionaryId == previousYTDictionaryId) {
-                YT_LOG_DEBUG("Reusing previous dictionary (ColumnId: %v, YTDictionaryId: %v, ArrowDictionaryId: %v)",
-                    typedColumn.Column->Id,
-                    ytDictionaryId,
-                    arrowDictionaryId);
+                YT_TLOG_DEBUG("Reusing previous dictionary")
+                    .With("ColumnId", typedColumn.Column->Id)
+                    .With("YTDictionaryId", ytDictionaryId)
+                    .With("ArrowDictionaryId", arrowDictionaryId);
             } else {
-                YT_LOG_DEBUG("Sending new dictionary (ColumnId: %v, YTDictionaryId: %v, ArrowDictionaryId: %v)",
-                    typedColumn.Column->Id,
-                    ytDictionaryId,
-                    arrowDictionaryId);
+                YT_TLOG_DEBUG("Sending new dictionary")
+                    .With("ColumnId", typedColumn.Column->Id)
+                    .With("YTDictionaryId", ytDictionaryId)
+                    .With("ArrowDictionaryId", arrowDictionaryId);
                 PrepareDictionaryBatch(
                     TTypedBatchColumn{dictionaryColumn, typedColumn.Type},
                     arrowDictionaryId);
@@ -2852,8 +2916,8 @@ private:
         for (int columnIndex = 0; columnIndex < std::ssize(TypedColumns_); ++columnIndex) {
             const auto& typedColumn = TypedColumns_[columnIndex];
             if (typedColumn.Column->Dictionary) {
-                YT_LOG_DEBUG("Adding dictionary batch for dictionary-encoded column (ColumnId: %v)",
-                    typedColumn.Column->Id);
+                YT_TLOG_DEBUG("Adding dictionary batch for dictionary-encoded column")
+                    .With("ColumnId", typedColumn.Column->Id);
                 prepareDictionaryBatch(
                     columnIndex,
                     typedColumn.Column->Dictionary->DictionaryId,
@@ -2861,15 +2925,15 @@ private:
             } else if (IsRleButNotDictionaryEncodedStringLikeColumn(*typedColumn.Column) ||
                 IsRleButNotDictionaryEncodedTzColumn(*typedColumn.Column))
             {
-                YT_LOG_DEBUG("Adding dictionary batch for RLE but not dictionary-encoded string-like column (ColumnId: %v)",
-                    typedColumn.Column->Id);
+                YT_TLOG_DEBUG("Adding dictionary batch for RLE but not dictionary-encoded string-like column")
+                    .With("ColumnId", typedColumn.Column->Id);
                 prepareDictionaryBatch(
                     columnIndex,
                     IUnversionedColumnarRowBatch::GenerateDictionaryId(), // any unique one will do
                     typedColumn.Column->Rle->ValueColumn);
             } else if (IsRleAndDictionaryEncodedColumn(*typedColumn.Column)) {
-                YT_LOG_DEBUG("Adding dictionary batch for RLE and dictionary-encoded column (ColumnId: %v)",
-                    typedColumn.Column->Id);
+                YT_TLOG_DEBUG("Adding dictionary batch for RLE and dictionary-encoded column")
+                    .With("ColumnId", typedColumn.Column->Id);
                 prepareDictionaryBatch(
                     columnIndex,
                     typedColumn.Column->Rle->ValueColumn->Dictionary->DictionaryId,
@@ -2955,7 +3019,7 @@ private:
 
     void WritePayload(TBlobOutput* output)
     {
-        YT_LOG_DEBUG("Started writing payload");
+        YT_TLOG_DEBUG("Started writing payload");
         for (const auto& message : Messages_) {
             // Continuation indicator
             ui32 constMax = 0xFFFFFFFF;
@@ -2990,7 +3054,7 @@ private:
 
         Buffers_.clear();
 
-        YT_LOG_DEBUG("Finished writing payload");
+        YT_TLOG_DEBUG("Finished writing payload");
     }
 };
 
@@ -3004,7 +3068,8 @@ ISchemalessFormatWriterPtr CreateWriterForArrow(
     NConcurrency::IAsyncOutputStreamPtr output,
     bool enableContextSaving,
     TControlAttributesConfigPtr controlAttributesConfig,
-    int keyColumnCount)
+    int keyColumnCount,
+    TArrowWriterStatisticsPtr statistics)
 {
     return New<TArrowWriter>(
         std::move(config),
@@ -3014,7 +3079,8 @@ ISchemalessFormatWriterPtr CreateWriterForArrow(
         std::move(output),
         enableContextSaving,
         std::move(controlAttributesConfig),
-        keyColumnCount);
+        keyColumnCount,
+        std::move(statistics));
 }
 
 ISchemalessFormatWriterPtr CreateWriterForArrow(
@@ -3025,13 +3091,14 @@ ISchemalessFormatWriterPtr CreateWriterForArrow(
     NConcurrency::IAsyncOutputStreamPtr output,
     bool enableContextSaving,
     TControlAttributesConfigPtr controlAttributesConfig,
-    int keyColumnCount)
+    int keyColumnCount,
+    TArrowWriterStatisticsPtr statistics)
 {
     TArrowFormatConfigPtr arrowConfig;
     try {
         arrowConfig = ConvertTo<TArrowFormatConfigPtr>(attributes);
     } catch (const std::exception& ex) {
-        THROW_ERROR_EXCEPTION(NFormats::EErrorCode::InvalidFormat, "Failed to parse config for arrow format") << ex;
+        THROW_ERROR_EXCEPTION(NFormats::EErrorCode::InvalidFormat, "Failed to parse config for arrow format").With(ex);
     }
     return CreateWriterForArrow(
         std::move(arrowConfig),
@@ -3041,7 +3108,8 @@ ISchemalessFormatWriterPtr CreateWriterForArrow(
         std::move(output),
         enableContextSaving,
         std::move(controlAttributesConfig),
-        keyColumnCount);
+        keyColumnCount,
+        std::move(statistics));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

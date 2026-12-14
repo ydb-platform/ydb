@@ -15,6 +15,7 @@ namespace NKikimr {
 static constexpr TDuration UpdateResponsivenessTimeout = TDuration::MilliSeconds(500);
 static constexpr TDuration ResponsivenessTrackerWindow = TDuration::Seconds(5);
 static constexpr ui32 ResponsivenessTrackerMaxQueue = 10000; // number of stat series items per single VDisk
+static constexpr TDuration DeadlineCheckInterval = TDuration::Seconds(1);
 
 class TBlobStorageGroupProxy : public TActorBootstrapped<TBlobStorageGroupProxy> {
     enum {
@@ -34,6 +35,13 @@ class TBlobStorageGroupProxy : public TActorBootstrapped<TBlobStorageGroupProxy>
     struct TEvStopBatchingGetRequests : TEventLocal<TEvStopBatchingGetRequests, EvStopBatchingGetRequests> {};
     struct TEvConfigureQueryTimeout : TEventLocal<TEvConfigureQueryTimeout, EvConfigureQueryTimeout> {};
     struct TEvEstablishingSessionTimeout : TEventLocal<TEvEstablishingSessionTimeout, EvEstablishingSessionTimeout> {};
+    struct TEvCheckDeadlines : TEventLocal<TEvCheckDeadlines, EvCheckDeadlines> {
+        ui64 Generation;
+
+        explicit TEvCheckDeadlines(ui64 generation)
+            : Generation(generation)
+        {}
+    };
 
     template <typename TEventPtr>
     struct TBatchedQueue {
@@ -70,12 +78,17 @@ class TBlobStorageGroupProxy : public TActorBootstrapped<TBlobStorageGroupProxy>
     TDeque<std::unique_ptr<IEventHandle>> InitQueue;
     std::multimap<TInstant, TActorId> DeadlineMap;
     THashMap<TActorId, std::multimap<TInstant, TActorId>::iterator, TActorId::THash> ActiveRequests;
+    TMonotonic LastRequestActivity;
+    bool IsDormant = false;
+    bool DeadlineChecksStarted = false;
+    ui64 DeadlineCheckGeneration = 0;
     ui64 UnconfiguredBufferSize = 0;
     const bool IsEjected;
     bool ForceWaitAllDrives;
     bool UseActorSystemTimeInBSQueue;
     bool IsLimitedKeyless = false;
     bool IsFullMonitoring = false; // current state of monitoring
+    bool IsBlobDepotProxy = false;
     ui32 MinHugeBlobInBytes = 0;
 
     TActorId MonActor;
@@ -216,8 +229,35 @@ class TBlobStorageGroupProxy : public TActorBootstrapped<TBlobStorageGroupProxy>
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     // Put to init queue
 
+    // The request was sent to the group's service id before the bridge proxy of the inline pile was put in front of us
+    // (requests of the bridge proxy have ForceGroupGeneration set); it has to be routed by the actor in front of the
+    // group whatever state we are in, as the inline pile may stay unreachable while other piles serve the group. It is
+    // sent to the service id again, not to the bridge proxy: the BlobDepot agent of the group being decommitted is in
+    // front of the bridge proxy then, and the bridge proxy may be gone already (e.g. the group is being deleted), so that
+    // node warden answers the request.
+    template<typename TPtr>
+    bool ResendToGroupService(TPtr& ev) {
+        if (!InlinePileBridgeProxyId || ev->Get()->ForceGroupGeneration) {
+            return false;
+        }
+        const TActorId serviceId = MakeBlobStorageProxyID(GroupId);
+        if (TActivationContext::ActorSystem()->LookupLocalService(serviceId) == SelfId()) {
+            Y_DEBUG_ABORT("DS proxy of the inline pile still owns the service id of GroupId# %" PRIu32, GroupId.GetRawId());
+            return false; // it would come back to us
+        }
+        const TActorId sender = ev->Sender;
+        const ui64 cookie = ev->Cookie;
+        NWilson::TTraceId traceId = std::move(ev->TraceId);
+        TActivationContext::Send(CreateEventForBSProxy(sender, serviceId, ev->Release().Release(), cookie,
+            std::move(traceId)));
+        return true;
+    }
+
     template<typename TEvent>
     void HandleEnqueue(TAutoPtr<TEventHandle<TEvent>> ev) {
+        if (ResendToGroupService(ev)) {
+            return;
+        }
         YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PROXY, "Dump group, handleEnqueue, marker",
             {"group", GroupId},
             {"handleEnqueue", ev->Get()->Print(false)},
@@ -288,7 +328,11 @@ class TBlobStorageGroupProxy : public TActorBootstrapped<TBlobStorageGroupProxy>
 
     // todo: in-fly tracking for cancelation and
     void PushRequest(IActor *actor, TInstant deadline);
-    void CheckDeadlines();
+    void Handle(TEvCheckDeadlines::TPtr& ev);
+    void ScheduleDeadlineCheck();
+    void HandleRequestActivity();
+    bool CanEnterDormant() const;
+    void SetDormant(bool isDormant);
     void HandleNormal(TEvBlobStorage::TEvGet::TPtr &ev);
     void HandleNormal(TEvBlobStorage::TEvGetBlock::TPtr &ev);
     void HandleNormal(TEvBlobStorage::TEvPut::TPtr &ev);
@@ -319,12 +363,20 @@ class TBlobStorageGroupProxy : public TActorBootstrapped<TBlobStorageGroupProxy>
 
     template<typename TEvent>
     void HandleError(TAutoPtr<TEventHandle<TEvent>> ev) {
+        if (ResendToGroupService(ev)) {
+            return; // other piles may serve it
+        }
         bool full = false;
         if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvBlock> || std::is_same_v<TEvent, TEvBlobStorage::TEvCollectGarbage>) {
             full = ev->Get()->IsMonitored;
         }
         EnsureMonitoring(full);
         IncMonEvent(ev->Get());
+        SendErrorResponse(ev);
+    }
+
+    template<typename TEvent>
+    void SendErrorResponse(const TAutoPtr<TEventHandle<TEvent>>& ev) {
         const NKikimrProto::EReplyStatus status = (!IsEjected || HasInvalidGroupId())
             ? NKikimrProto::ERROR
             : NKikimrProto::NO_GROUP;
@@ -372,6 +424,7 @@ public:
     // Group statistics
 
     const TDuration GroupStatUpdateInterval = TDuration::Seconds(10);
+    bool GroupStatUpdatesStarted = false;
     bool GroupStatUpdateScheduled = false;
     TGroupStat Stat;
 
@@ -398,23 +451,31 @@ public:
         IgnoreFunc(TEvConfigureQueryTimeout);
         IgnoreFunc(TEvEstablishingSessionTimeout);
         fFunc(Ev5min, Handle5min);
-        cFunc(EvCheckDeadlines, CheckDeadlines);
+        hFunc(TEvCheckDeadlines, Handle);
         hFunc(TEvGetQueuesInfo, Handle);
         hFunc(TEvExplicitMultiPut, Handle);
     )
 
+#define REQUEST_HFUNC(EVENT, HANDLER) \
+    case EVENT::EventType: { \
+        typename EVENT::TPtr *x = reinterpret_cast<typename EVENT::TPtr*>(&ev); \
+        HandleRequestActivity(); \
+        HANDLER(*x); \
+        break; \
+    }
+
 #define HANDLE_EVENTS(HANDLER) \
-    hFunc(TEvBlobStorage::TEvPut, HANDLER); \
-    hFunc(TEvBlobStorage::TEvGet, HANDLER); \
-    hFunc(TEvBlobStorage::TEvGetBlock, HANDLER); \
-    hFunc(TEvBlobStorage::TEvBlock, HANDLER); \
-    hFunc(TEvBlobStorage::TEvDiscover, HANDLER); \
-    hFunc(TEvBlobStorage::TEvRange, HANDLER); \
-    hFunc(TEvBlobStorage::TEvCollectGarbage, HANDLER); \
-    hFunc(TEvBlobStorage::TEvStatus, HANDLER); \
-    hFunc(TEvBlobStorage::TEvPatch, HANDLER); \
-    hFunc(TEvBlobStorage::TEvAssimilate, HANDLER); \
-    hFunc(TEvBlobStorage::TEvCheckIntegrity, HANDLER); \
+    REQUEST_HFUNC(TEvBlobStorage::TEvPut, HANDLER); \
+    REQUEST_HFUNC(TEvBlobStorage::TEvGet, HANDLER); \
+    REQUEST_HFUNC(TEvBlobStorage::TEvGetBlock, HANDLER); \
+    REQUEST_HFUNC(TEvBlobStorage::TEvBlock, HANDLER); \
+    REQUEST_HFUNC(TEvBlobStorage::TEvDiscover, HANDLER); \
+    REQUEST_HFUNC(TEvBlobStorage::TEvRange, HANDLER); \
+    REQUEST_HFUNC(TEvBlobStorage::TEvCollectGarbage, HANDLER); \
+    REQUEST_HFUNC(TEvBlobStorage::TEvStatus, HANDLER); \
+    REQUEST_HFUNC(TEvBlobStorage::TEvPatch, HANDLER); \
+    REQUEST_HFUNC(TEvBlobStorage::TEvAssimilate, HANDLER); \
+    REQUEST_HFUNC(TEvBlobStorage::TEvCheckIntegrity, HANDLER); \
     /**/
 
     STFUNC(StateUnconfigured) {
@@ -447,9 +508,17 @@ public:
         }
     }
 
+    template<typename TPtr>
+    void HandleWork(TPtr& ev) {
+        if (ResendToGroupService(ev)) {
+            return;
+        }
+        HandleNormal(ev);
+    }
+
     STFUNC(StateWork) {
         switch (ev->GetTypeRewrite()) {
-            HANDLE_EVENTS(HandleNormal);
+            HANDLE_EVENTS(HandleWork);
             default: return StateCommon(ev);
         }
     }
@@ -462,6 +531,7 @@ public:
     }
 
     TActorId BridgeProxyId;
+    TActorId InlinePileBridgeProxyId; // bridge proxy in front of us when we serve the inline pile of the group
 
     STFUNC(StateForward) {
         switch (ev->GetTypeRewrite()) {
@@ -480,6 +550,7 @@ public:
             case TEvBlobStorage::EvPatch:
             case TEvBlobStorage::EvAssimilate:
             case TEvBlobStorage::EvCheckIntegrity:
+            case TEvBlobStorage::EvBunchOfEvents:
                 TActivationContext::Send(IEventHandle::Forward(ev, BridgeProxyId));
                 break;
         }

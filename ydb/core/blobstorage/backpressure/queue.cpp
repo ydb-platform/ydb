@@ -55,14 +55,14 @@ TBlobStorageQueue::~TBlobStorageQueue() {
     *QueueWindowSize -= WindowSize;
 }
 
-void TBlobStorageQueue::UpdateCostModel(TInstant now, const NKikimrBlobStorage::TVDiskCostSettings& settings,
-        const TBlobStorageGroupType& type) {
-    TCostModel newCostModel(settings, type);
+bool TBlobStorageQueue::UpdateCostModel(TInstant now, TCostModel newCostModel) {
+    CostSettingsUpdate = now + TDuration::Minutes(1);
     if (newCostModel != *CostModel) {
         CostModel = std::make_shared<const TCostModel>(std::move(newCostModel));
         InvalidateCosts();
+        return true;
     }
-    CostSettingsUpdate = now + TDuration::Minutes(1);
+    return false;
 }
 
 void TBlobStorageQueue::InvalidateCosts() {
@@ -129,6 +129,7 @@ void TBlobStorageQueue::SendToVDisk(const TActorContext& ctx, const TActorId& re
     const TInstant now = ctx.Now();
 
     const bool sendMeCostSettings = now >= CostSettingsUpdate;
+    const TMonotonic costSettingsRequestedAt = sendMeCostSettings ? ctx.Monotonic() : TMonotonic::Zero();
 
     for (auto it = Queues.Waiting.begin(); !Paused && it != Queues.Waiting.end(); ) {
         Y_ABORT_UNLESS(it == Queues.Waiting.begin());
@@ -225,6 +226,7 @@ void TBlobStorageQueue::SendToVDisk(const TActorContext& ctx, const TActorId& re
         InFlightCost += item.Cost;
 
         // move item to in-flight queue
+        item.CostSettingsRequestedAt = costSettingsRequestedAt;
         SetItemQueue(item, EItemQueue::InFlight);
         const bool inserted = InFlightLookup.emplace(std::make_pair(item.SequenceId, item.MsgId), it).second;
         Y_ABORT_UNLESS(inserted);
@@ -247,32 +249,38 @@ void TBlobStorageQueue::SendToVDisk(const TActorContext& ctx, const TActorId& re
 }
 
 void TBlobStorageQueue::ReplyWithError(TItem& item, NKikimrProto::EReplyStatus status, const TString& errorReason,
-        const TActorContext& ctx) {
+        const TActorContext& ctx, const TVDiskID* currentVDiskId) {
+    auto [reply, replyStatus] = item.Event.MakeErrorReply(status, errorReason, currentVDiskId, QueueDeserializedItems,
+            QueueDeserializedBytes);
     const TDuration processingTime = TDuration::Seconds(item.ProcessingTimer.Passed());
     YDB_LOG_INFO_CTX(ctx, "Reply error",
         {"logPrefix", LogPrefix},
         {"func", __func__},
         {"type", item.Event.GetType()},
-        {"status", NKikimrProto::EReplyStatus_Name(status)},
+        {"status", NKikimrProto::EReplyStatus_Name(replyStatus)},
         {"cookie", item.Event.GetCookie()},
         {"processingTime", processingTime},
         {"marker", "BSQ03"});
 
     if (NWilson::TSpan* wilsonSpan = item.Span.GetWilsonSpanPtr()) {
-        wilsonSpan->EndError(TStringBuilder() << NKikimrProto::EReplyStatus_Name(status) << ": " << errorReason);
+        wilsonSpan->EndError(TStringBuilder() << NKikimrProto::EReplyStatus_Name(replyStatus) << ": " << errorReason);
     } else if (TNamedSpan* retroSpan = item.Span.GetRetroSpanPtr()) {
         retroSpan->EndError();
     }
     item.Span.Reset();
 
-    ctx.Send(item.Event.GetSender(), item.Event.MakeErrorReply(status, errorReason, QueueDeserializedItems,
-            QueueDeserializedBytes), 0, item.Event.GetCookie());
+    ctx.Send(item.Event.GetSender(), reply.release(), 0, item.Event.GetCookie());
 
     ++*QueueItemsRejected;
 }
 
-bool TBlobStorageQueue::Expecting(ui64 msgId, ui64 sequenceId) const {
-    return InFlightLookup.count(std::make_pair(sequenceId, msgId));
+bool TBlobStorageQueue::Expecting(ui64 msgId, ui64 sequenceId, TMonotonic& costSettingsRequestedAt) const {
+    const auto it = InFlightLookup.find(std::make_pair(sequenceId, msgId));
+    if (it == InFlightLookup.end()) {
+        return false;
+    }
+    costSettingsRequestedAt = it->second->CostSettingsRequestedAt;
+    return true;
 }
 
 bool TBlobStorageQueue::OnResponse(ui64 msgId, ui64 sequenceId, ui64 cookie, TActorId *outSender, ui64 *outCookie,
@@ -346,7 +354,8 @@ void TBlobStorageQueue::Unwind(ui64 failedMsgId, ui64 failedSequenceId, ui64 exp
     Paused = static_cast<bool>(InFlightLookup);
 }
 
-void TBlobStorageQueue::DrainQueue(NKikimrProto::EReplyStatus status, const TString& errorReason, const TActorContext &ctx) {
+void TBlobStorageQueue::DrainQueue(NKikimrProto::EReplyStatus status, const TString& errorReason,
+        const TVDiskID& currentVDiskId, const TActorContext& ctx) {
     // remove all items from in-flight map
     InFlightCost = 0;
 
@@ -356,7 +365,7 @@ void TBlobStorageQueue::DrainQueue(NKikimrProto::EReplyStatus status, const TStr
     auto flushQueue = [&](TItemList& queue) {
         for (auto it = queue.begin(); it != queue.end(); it = EraseItem(queue, it)) {
             if (it->Event.GetRelevanceStatus() != TMessageRelevance::EStatus::CancelledInternally) {
-                ReplyWithError(*it, status, errorReason, ctx);
+                ReplyWithError(*it, status, errorReason, ctx, &currentVDiskId);
             }
         }
     };

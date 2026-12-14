@@ -6,6 +6,7 @@
 #include <ydb/public/api/protos/ydb_topic.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 
+#include <util/datetime/base.h>
 #include <util/string/builder.h>
 
 namespace NKikimr::NSQS {
@@ -21,16 +22,18 @@ Ydb::Topic::CreateTopicRequest BuildCreateTopicTx(
     Ydb::Topic::CreateTopicRequest request;
     request.set_path(topicPath);
 
-    request.mutable_retention_period()->set_seconds(params.PartitionLifetimeSeconds);
+    // Topic retention is fixed. Queue retention lives on the consumer availability period
+    // and is what SetQueueAttributes changes.
+    request.mutable_retention_period()->set_seconds(TDuration::Minutes(1).Seconds());
     request.set_partition_write_speed_bytes_per_second(1048576);
     request.set_partition_write_burst_bytes(1048576);
 
     if (params.HasContentBasedDeduplication) {
         request.set_content_based_deduplication(params.ContentBasedDeduplication);
-        if (params.ContentBasedDeduplication) {
-            request.set_partition_write_speed_messages_per_second(NPQ::CONTENT_BASED_DEDUPLICATION_MESSAGE_LIMIT);
-            request.set_partition_write_burst_messages(NPQ::CONTENT_BASED_DEDUPLICATION_MESSAGE_BURST);
-        }
+    }
+    if (isFifo) {
+        request.set_partition_write_speed_messages_per_second(NPQ::FIFO_PARTITION_WRITE_SPEED_MESSAGES_PER_SECOND);
+        request.set_partition_write_burst_messages(NPQ::FIFO_PARTITION_WRITE_BURST_MESSAGES);
     }
 
     auto* partitioningSettings = request.mutable_partitioning_settings();
@@ -44,6 +47,7 @@ Ydb::Topic::CreateTopicRequest BuildCreateTopicTx(
 
     auto* consumer = request.add_consumers();
     consumer->set_name(ConsumerName);
+    consumer->mutable_availability_period()->set_seconds(params.MessageRetentionPeriod);
     auto* consumerType = consumer->mutable_shared_consumer_type();
     consumerType->set_keep_messages_order(isFifo);
     if (params.DefaultDelayMessageTimeMs) {

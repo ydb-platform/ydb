@@ -5,11 +5,13 @@
 #include <ydb/core/audit/heartbeat_actor/heartbeat_actor.h>
 
 #include <ydb/library/actors/core/actor.h>
+#include <ydb/library/actors/interconnect/address/interconnect_address.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
 
 #include <library/cpp/logger/stream.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <algorithm>
 #include <queue>
 #include <mutex>
 #include <condition_variable>
@@ -126,9 +128,10 @@ public:
         return LogQueue->Pop();
     }
 
-    void MakeHeartbeatActor(const TAuditConfig& auditConfig) {
-        auto actor = CreateHeartbeatActor(auditConfig);
-        Runtime.Register(actor.release());
+    NActors::TActorId MakeHeartbeatActor(const TAuditConfig& auditConfig,
+            TNetworkInterfacesProvider networkInterfacesProvider) {
+        auto actor = CreateHeartbeatActor(auditConfig, std::move(networkInterfacesProvider));
+        return Runtime.Register(actor.release());
     }
 
 private:
@@ -178,11 +181,9 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         UNIT_ASSERT_STRING_CONTAINS(result, R"("name":"value")");
     }
 
-    Y_UNIT_TEST(SortParts) {
-        TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT);
-
-        // Parts are intentionally given in random priority order to verify sorting
-        TAuditLogParts parts = {
+    // Parts are intentionally given in random priority order to verify sorting
+    TAuditLogParts MakeUnsortedParts() {
+        return {
             {"remote_address",  "192.168.1.1"},
             {"status",          "ERROR"},
             {"operation",       "DESCRIBE TABLE"},
@@ -199,11 +200,15 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
             {"masked_token",    "user***"},
             {"sanitized_token", "user@domain"},
         };
+    }
+
+    Y_UNIT_TEST(SortParts) {
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT);
 
         // Verify the full sorted output in one assertion:
         // known fields ordered by priority (0..12), then unknown fields lexicographically (paths < tx_id)
         UNIT_ASSERT_STRING_CONTAINS(
-            test.SendAuditLog(std::move(parts)),
+            test.SendAuditLog(MakeUnsortedParts()),
             "component=schemeshard, subject=user@domain, remote_address=192.168.1.1, "
             "sanitized_token=user@domain, masked_token=user***, operation=DESCRIBE TABLE, "
             "status=ERROR, detailed_status=UNAUTHORIZED, reason=Access denied, "
@@ -211,10 +216,48 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
             "database=/my/db, paths=/my/db/table1, /my/db/table2, tx_id=281474976710656"
         );
     }
+
+    Y_UNIT_TEST(SortPartsJson) {
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::JSON);
+
+        UNIT_ASSERT_STRING_CONTAINS(
+            test.SendAuditLog(MakeUnsortedParts()),
+            R"({"component":"schemeshard","subject":"user@domain","remote_address":"192.168.1.1",)"
+            R"("sanitized_token":"user@domain","masked_token":"user***","operation":"DESCRIBE TABLE",)"
+            R"("status":"ERROR","detailed_status":"UNAUTHORIZED","reason":"Access denied",)"
+            R"("cloud_id":"cloud-abc","folder_id":"folder-abc","resource_id":"resource-abc",)"
+            R"("database":"/my/db","paths":"/my/db/table1, /my/db/table2","tx_id":"281474976710656"})"
+        );
+    }
+
+    Y_UNIT_TEST(SortPartsJsonLogCompatible) {
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::JSON_LOG_COMPATIBLE);
+
+        UNIT_ASSERT_STRING_CONTAINS(
+            test.SendAuditLog(MakeUnsortedParts()),
+            R"("component":"schemeshard","subject":"user@domain","remote_address":"192.168.1.1",)"
+            R"("sanitized_token":"user@domain","masked_token":"user***","operation":"DESCRIBE TABLE",)"
+            R"("status":"ERROR","detailed_status":"UNAUTHORIZED","reason":"Access denied",)"
+            R"("cloud_id":"cloud-abc","folder_id":"folder-abc","resource_id":"resource-abc",)"
+            R"("database":"\/my\/db","paths":"\/my\/db\/table1, \/my\/db\/table2","tx_id":"281474976710656"})"
+        );
+    }
 }
 
 Y_UNIT_TEST_SUITE(AuditLogHeartbeatTest) {
-    Y_UNIT_TEST(LoggingHeartbeat) {
+    NAddr::TNetworkInterfaceList MakeInterfaces(std::initializer_list<TString> addresses) {
+        NAddr::TNetworkInterfaceList interfaces;
+        for (const auto& ip : addresses) {
+            const NInterconnect::TAddress address(ip, 2135);
+            NAddr::TNetworkInterface interface;
+            interface.Address = new NAddr::TOpaqueAddr(address.SockAddr());
+            interfaces.push_back(std::move(interface));
+        }
+        return interfaces;
+    }
+
+    void CheckHeartbeat(TNetworkInterfacesProvider networkInterfacesProvider,
+            std::initializer_list<TString> expectedAddresses) {
         NKikimrConfig::TAuditConfig protoCfg;
         protoCfg.MutableHeartbeat()->SetIntervalSeconds(1);
         auto* logClassSettings = protoCfg.AddLogClassConfig();
@@ -222,21 +265,71 @@ Y_UNIT_TEST_SUITE(AuditLogHeartbeatTest) {
         logClassSettings->SetEnableLogging(true);
         TAuditConfig cfg(protoCfg);
         TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT);
-        test.MakeHeartbeatActor(cfg);
+        const auto heartbeatId = test.MakeHeartbeatActor(cfg, std::move(networkInterfacesProvider));
 
-        auto waitAndCheckLog = [&]() {
+        for (const auto& expectedAddress : expectedAddresses) {
             const TString log = test.WaitAuditLog();
             UNIT_ASSERT_STRING_CONTAINS(log, "component=audit-service");
+            UNIT_ASSERT_STRING_CONTAINS(log, "remote_address=" + expectedAddress + ",");
             UNIT_ASSERT_STRING_CONTAINS(log, "subject=metadata@system");
             UNIT_ASSERT_STRING_CONTAINS(log, "sanitized_token={none}");
             UNIT_ASSERT_STRING_CONTAINS(log, "operation=HEARTBEAT");
             UNIT_ASSERT_STRING_CONTAINS(log, "status=SUCCESS");
-            UNIT_ASSERT_STRING_CONTAINS(log, "node_id=1");
-        };
+            UNIT_ASSERT_STRING_CONTAINS(log, "node_id=" + ToString(heartbeatId.NodeId()));
+        }
+    }
 
-        waitAndCheckLog();
-        waitAndCheckLog();
-        waitAndCheckLog();
+    void CheckHeartbeat(std::initializer_list<TString> addresses, const TString& expectedAddress) {
+        CheckHeartbeat([interfaces = MakeInterfaces(addresses)] { return interfaces; },
+            {expectedAddress, expectedAddress, expectedAddress});
+    }
+
+    Y_UNIT_TEST(LoggingHeartbeat) {
+        CheckHeartbeat({}, "{none}");
+    }
+
+    Y_UNIT_TEST(LoggingHeartbeatIPv4) {
+        CheckHeartbeat({"192.0.2.10"}, "192.0.2.10");
+    }
+
+    Y_UNIT_TEST(LoggingHeartbeatIPv6) {
+        CheckHeartbeat({"2001:db8::10"}, "2001:db8::10");
+    }
+
+    Y_UNIT_TEST(LoggingHeartbeatPrefersIPv4) {
+        CheckHeartbeat({"2001:db8::10", "203.0.113.10", "2001:db8::20"}, "203.0.113.10");
+    }
+
+    Y_UNIT_TEST(LoggingHeartbeatSortsIPv4Lexicographically) {
+        CheckHeartbeat({"192.0.2.2", "192.0.2.10", "192.0.2.3"}, "192.0.2.10");
+    }
+
+    Y_UNIT_TEST(LoggingHeartbeatSortsIPv6Lexicographically) {
+        CheckHeartbeat({"2001:db8::2", "2001:db8::10", "2001:db8::3"}, "2001:db8::10");
+    }
+
+    Y_UNIT_TEST(LoggingHeartbeatIgnoresInterfaceOrder) {
+        CheckHeartbeat([interfaces = MakeInterfaces({
+            "2001:db8::2", "203.0.113.2", "2001:db8::10", "203.0.113.10"
+        })]() mutable {
+            std::rotate(interfaces.begin(), interfaces.begin() + 1, interfaces.end());
+            return interfaces;
+        }, {"203.0.113.10", "203.0.113.10", "203.0.113.10", "203.0.113.10"});
+    }
+
+    Y_UNIT_TEST(LoggingHeartbeatSkipsSpecialAddresses) {
+        CheckHeartbeat({"127.0.0.1", "::1", "0.0.0.0", "::", "169.254.1.1", "fe80::1", "2001:db8::10"},
+            "2001:db8::10");
+    }
+
+    Y_UNIT_TEST(LoggingHeartbeatOnlySpecialAddresses) {
+        CheckHeartbeat({"127.0.0.1", "::1", "0.0.0.0", "::", "169.254.1.1", "fe80::1"}, "{none}");
+    }
+
+    Y_UNIT_TEST(LoggingHeartbeatRecoversInterfaceAddress) {
+        CheckHeartbeat([calls = 0, interfaces = MakeInterfaces({"192.0.2.10"})]() mutable {
+            return calls++ == 0 ? NAddr::TNetworkInterfaceList() : interfaces;
+        }, {"{none}", "192.0.2.10", "192.0.2.10"});
     }
 }
 

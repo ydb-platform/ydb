@@ -94,6 +94,12 @@ public:
                     State_->AbortHidden();
                     return TStatus::Ok;
                 }
+
+                // Confirm whole-query provider support before DqWrapIO and the first submission.
+                // A later planner may discover a veto not yet reflected in the shared fallback policy.
+                State_->WholeQueryFallbackConfirmed =
+                    !State_->TypeCtx->EvaluationInProgress &&
+                    State_->Settings->WorkersAllocationTimeout.Get().GetOrElse(0) && WholeQueryProvidersSupportFallback(input);
             }
         }
 
@@ -119,9 +125,49 @@ public:
     }
 
     void Rewind() final {
+        State_->WholeQueryFallbackConfirmed = false;
     }
 
 private:
+    // Requires explicit fallback support from sources and sinks of the original query.
+    // Providers without DQ integration do not confirm support; result sinks and Configure-only
+    // references are excluded. Recovery ownership and fallback policy are not checked here.
+    bool WholeQueryProvidersSupportFallback(const TExprNode::TPtr& queryRoot) const {
+        TVector<const TExprNode*> pending{queryRoot.Get()};
+        TNodeSet visited;
+        while (!pending.empty()) {
+            const auto* node = pending.back();
+            pending.pop_back();
+            if (!visited.insert(node).second) {
+                continue;
+            }
+            if (node->IsCallable(ConfigureName)) {
+                pending.push_back(node->Child(0));
+                continue;
+            }
+
+            const bool isSource = TCoDataSource::Match(node);
+            if (isSource || TCoDataSink::Match(node)) {
+                const auto name = node->Head().Content();
+                if (!isSource && name == ResultProviderName) {
+                    continue;
+                }
+
+                const auto& providers = isSource ? State_->TypeCtx->DataSourceMap : State_->TypeCtx->DataSinkMap;
+                const auto* provider = providers.FindPtr(name);
+                auto* integration = provider ? (*provider)->GetDqIntegration() : nullptr;
+                if (!integration || !integration->CanFallback()) {
+                    return false;
+                }
+                continue;
+            }
+            for (const auto& child : node->Children()) {
+                pending.push_back(child.Get());
+            }
+        }
+        return true;
+    }
+
     void AddInfo(TExprContext& ctx, const TString& message) const {
         YQL_CLOG(DEBUG, ProviderDq) << message;
         TIssue info("DQ cannot execute the query. Cause: " + message);
@@ -129,12 +175,52 @@ private:
         ctx.IssueManager.RaiseIssue(info);
     }
 
+    bool CheckNodeWithDataSource(const TExprNode& node, TExprContext& ctx) const {
+        auto dataSourceName = node.Child(1)->Child(0)->Content();
+        if (dataSourceName != DqProviderName && !node.IsCallable(ConfigureName)) {
+            auto dataSource = State_->TypeCtx->DataSourceMap.FindPtr(dataSourceName);
+            YQL_ENSURE(dataSource);
+            if (auto dqIntegration = (*dataSource)->GetDqIntegration()) {
+                bool pragmas = dqIntegration->CheckPragmas(node, ctx, /*skipIssues*/false);
+                bool canRead = pragmas && dqIntegration->CanRead(node, ctx, /*skipIssues*/ false);
+
+                if (!pragmas || !canRead) {
+                    if (!pragmas) {
+                        State_->TypeCtx->PureResultDataSource.clear();
+                        std::erase_if(State_->TypeCtx->AvailablePureResultDataSources,
+                            [&](const auto& name) { return name == DqProviderName; });
+                    }
+                    return false;
+                }
+            } else {
+                AddInfo(ctx, TStringBuilder() << "source '" << dataSourceName << "' is not supported by DQ");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool CheckNodeWithDataSink(const TExprNode& node, TExprContext& ctx) const {
+        auto dataSinkName = node.Child(1)->Child(0)->Content();
+        auto dataSink = State_->TypeCtx->DataSinkMap.FindPtr(dataSinkName);
+        YQL_ENSURE(dataSink);
+        if (auto dqIntegration = dataSink->Get()->GetDqIntegration()) {
+            if (auto canWrite = dqIntegration->CanWrite(node, ctx)) {
+                if (!canWrite.GetRef()) {
+                    return false;
+                } else if (!State_->Settings->EnableInsert.Get().GetOrElse(false)) {
+                    AddInfo(ctx, TStringBuilder() << "'insert' support is disabled. Use PRAGMA dq.EnableInsert to explicitly enable it");
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     void Scan(const TExprNode& node, TExprContext& ctx, bool& good, TNodeSet& visited) const {
         if (!visited.insert(&node).second) {
             return;
         }
-
-        TExprBase expr(&node);
 
         if (TCoCommit::Match(&node)) {
             for (size_t i = 0; i != node.ChildrenSize() && good; ++i) {
@@ -152,56 +238,36 @@ private:
                 AddInfo(ctx, TStringBuilder() << "sink '" << datasink.Cast().Value() << "' is not supported by DQ");
                 good = false;
             }
-        } else if (TMaybeNode<TCoEquiJoin>(&node) && !NDq::CheckJoinColumns(expr)) {
+        } else if (TMaybeNode<TCoEquiJoin>(&node) && !NDq::CheckJoinColumns(TExprBase(&node))) {
             AddInfo(ctx, TStringBuilder() << "unsupported join column");
             good = false;
         } else if (node.ChildrenSize() > 1 && TCoDataSource::Match(node.Child(1))) {
-            auto dataSourceName = node.Child(1)->Child(0)->Content();
-            if (dataSourceName != DqProviderName && !node.IsCallable(ConfigureName)) {
-                auto datasource = State_->TypeCtx->DataSourceMap.FindPtr(dataSourceName);
-                YQL_ENSURE(datasource);
-                auto dqIntegration = (*datasource)->GetDqIntegration();
-                if (dqIntegration) {
-                    bool pragmas = dqIntegration->CheckPragmas(node, ctx, false);
-                    bool canRead = pragmas && dqIntegration->CanRead(node, ctx, /*skipIssues = */ false);
-
-                    if (!pragmas || !canRead) {
-                        good = false;
-                        if (!pragmas) {
-                            State_->TypeCtx->PureResultDataSource.clear();
-                            std::erase_if(State_->TypeCtx->AvailablePureResultDataSources,
-                                          [&](const auto& name) { return name == DqProviderName; });
-                        }
-                    }
-                } else {
-                    AddInfo(ctx, TStringBuilder() << "source '" << dataSourceName << "' is not supported by DQ");
-                    good = false;
-                }
+            if (!CheckNodeWithDataSource(node, ctx)) {
+                good = false;
             }
-
             if (good) {
-                Scan(node.Head(), ctx,good, visited);
+                Scan(node.Head(), ctx, good, visited);
             }
         } else if (node.GetTypeAnn()->GetKind() == ETypeAnnotationKind::World
             && !TCoCommit::Match(&node)
             && node.ChildrenSize() > 1
             && TCoDataSink::Match(node.Child(1))) {
-            auto dataSinkName = node.Child(1)->Child(0)->Content();
-            auto dataSink = State_->TypeCtx->DataSinkMap.FindPtr(dataSinkName);
-            YQL_ENSURE(dataSink);
-            if (auto dqIntegration = dataSink->Get()->GetDqIntegration()) {
-                if (auto canWrite = dqIntegration->CanWrite(node, ctx)) {
-                    if (!canWrite.GetRef()) {
-                        good = false;
-                    } else if (!State_->Settings->EnableInsert.Get().GetOrElse(false)) {
-                        AddInfo(ctx, TStringBuilder() << "'insert' support is disabled. Use PRAGMA dq.EnableInsert to explicitly enable it");
-                        good = false;
-                    }
-                }
+            if (!CheckNodeWithDataSink(node, ctx)) {
+                good = false;
             }
             if (good) {
                 for (size_t i = 0; i != node.ChildrenSize() && good; ++i) {
                     Scan(*node.Child(i), ctx, good, visited);
+                }
+            }
+        } else if ((TCoRight::Match(&node) || TCoLeft::Match(&node)) && node.Head().ChildrenSize() > 1 && TCoDataSink::Match(node.Head().Child(1))) {
+            const auto& write = node.Head();
+            if (visited.insert(&write).second) {
+                if (!CheckNodeWithDataSink(write, ctx)) {
+                    good = false;
+                }
+                for (size_t i = 0; i != write.ChildrenSize() && good; ++i) {
+                    Scan(*write.Child(i), ctx, good, visited);
                 }
             }
         } else if (TCoScriptUdf::Match(&node)) {

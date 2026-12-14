@@ -217,7 +217,7 @@ TTo ConvertTo(const TFrom& value)
     std::unique_ptr<NYson::IBuildingYsonConsumer<TTo>> buildingConsumer;
     CreateBuildingYsonConsumer(&buildingConsumer, type);
     Serialize(value, buildingConsumer.get());
-    return buildingConsumer->Finish();
+    return std::move(*buildingConsumer).Finish();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -246,7 +246,7 @@ std::string ConvertYsonStringBufToString(const NYson::TYsonStringBuf& yson);
             default: \
                 THROW_ERROR_EXCEPTION("Cannot parse \"" #type "\" from %Qlv", \
                     token.GetType()) \
-                    << TErrorAttribute("data", str.AsStringBuf()); \
+                    .With("data", str.AsStringBuf()); \
         } \
     }
 

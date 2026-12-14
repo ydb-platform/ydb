@@ -1,5 +1,8 @@
 #include "json_pipe_req.h"
 #include "log.h"
+#include <ydb/core/base/appdata.h>
+#include <ydb/core/base/auth.h>
+#include <ydb/core/base/path.h>
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/json_writer.h>
 #include <util/generic/overloaded.h>
@@ -101,6 +104,11 @@ void IViewer::DeleteOldSharedCacheData() {
     SharedCacheState->ClearOld();
 }
 
+std::shared_ptr<NSysView::TEvSysView::TEvGetStoragePoolsResponse> IViewer::GetCachedStoragePools(bool& needUpdate) {
+    TDuration age;
+    return SharedCacheState->StoragePools.GetFromCache(age, needUpdate);
+}
+
 void IViewer::UpdateSharedCacheData(std::unique_ptr<TEvViewer::TEvUpdateSharedCacheTabletResponse> ev) {
     std::visit(TOverloaded{
         [&](const std::shared_ptr<NSysView::TEvSysView::TEvGetGroupsResponse>& r) { SharedCacheState->StorageGroups.UpdateCache(r); },
@@ -133,9 +141,50 @@ TViewerPipeClient::TViewerPipeClient(NWilson::TTraceId traceId) {
     }
 }
 
-void TViewerPipeClient::BuildParamsFromJson(TStringBuf data) {
+TString TViewerPipeClient::RestorePath(const TString& path, TStringBuf parameter) const {
+    if (!Event && !HttpEvent) {
+        return path;
+    }
+    const auto& normalizer = Event ? Event->Get()->PathNormalizer : HttpEvent->Get()->PathNormalizer;
+    if (!normalizer || !*normalizer) {
+        return path;
+    }
+    if (parameter == "database" && Params.Get(parameter).empty()) {
+        parameter = Params.Get("tenant").empty() ? "path" : "tenant";
+    }
+    const TCgiParameters query = Event ? Event->Get()->Request.GetParams() : TCgiParameters(HttpEvent->Get()->Request->URL.After('?'));
+    TString original = query.Get(parameter);
+    if (original.empty()) {
+        const TStringBuf body = Event ? Event->Get()->Request.GetPostContent() : HttpEvent->Get()->Request->Body;
+        const TStringBuf contentType = Event ? Event->Get()->Request.GetHeader("Content-Type") : HttpEvent->Get()->Request->ContentType;
+        if (NHttp::Trim(contentType.Before(';'), ' ') == "application/x-www-form-urlencoded") {
+            original = TCgiParameters(body).Get(parameter);
+        } else {
+            NJson::TJsonValue json;
+            if (NJson::ReadJsonTree(body, &json)) {
+                original = json[parameter].GetString();
+            }
+        }
+    }
+    const TString& canonical = Params.Get(parameter);
+    if (!original.empty() && !canonical.empty() && path.StartsWith(canonical)
+        && (path.size() == canonical.size() || path[canonical.size()] == '/')) {
+        if (AppData()->FeatureFlags.GetEnableRelativePaths()
+            && (parameter == "database" || parameter == "database_path" || parameter == "tenant")) {
+            original = PrependDomainIfNeeded("/" + AppData()->DomainsInfo->GetDomain()->Name, original);
+        }
+        if (parameter != "path" || original.StartsWith('/')) {
+            original = CanonizePath(original);
+        }
+        return original + path.substr(canonical.size());
+    }
+    return path;
+}
+
+void TViewerPipeClient::BuildParamsFromJson(TStringBuf data, bool pathList) {
     NJson::TJsonValue jsonData;
     if (NJson::ReadJsonTree(data, &jsonData)) {
+        NormalizePathParameters(jsonData, (Event ? Event->Get()->PathNormalizer : HttpEvent->Get()->PathNormalizer).value_or(nullptr), pathList);
         if (jsonData.IsMap()) {
             for (const auto& [key, value] : jsonData.GetMap()) {
                 switch (value.GetType()) {
@@ -160,28 +209,43 @@ void TViewerPipeClient::BuildParamsFromJson(TStringBuf data) {
     }
 }
 
-void TViewerPipeClient::BuildParamsFromFormData(TStringBuf data) {
-    for (const auto& [key, value] : TCgiParameters(data)) {
+void TViewerPipeClient::BuildParamsFromFormData(TStringBuf data, bool pathList) {
+    for (const auto& [key, value] : NormalizePathParameters(TCgiParameters(data), (Event ? Event->Get()->PathNormalizer : HttpEvent->Get()->PathNormalizer).value_or(nullptr), pathList)) {
         Params.InsertUnescaped(key, value);
     }
 }
 
 void TViewerPipeClient::SetupTracing(const TString& handlerName) {
-    auto request = GetRequest();
-    NWilson::TTraceId traceId;
-    TString traceparent = request.GetHeader("traceparent");
-    if (traceparent) {
-        traceId = NWilson::TTraceId::FromTraceparentHeader(traceparent, TComponentTracingLevels::ProductionVerbose);
+    bool limitTraceVerbosity = true;
+    if (HasAppData()) {
+        if (const auto* appData = AppData(); appData->Icb) {
+            if (auto control = appData->Icb->ViewerControls.LimitTraceVerbosity.AtomicLoad()) {
+                limitTraceVerbosity = control->Get();
+            }
+        }
     }
+
+    constexpr ui8 viewerTraceDefaultVerbosity = TComponentTracingLevels::DynamicNodesOnly;
+    const ui8 viewerTraceMaxVerbosity = limitTraceVerbosity
+        ? TComponentTracingLevels::DynamicNodesOnly
+        : NWilson::TTraceId::MAX_VERBOSITY;
+
+    auto request = GetRequest();
     TString wantTrace = request.GetHeader("X-Want-Trace");
     TString traceVerbosity = request.GetHeader("X-Trace-Verbosity");
     TString traceTTL = request.GetHeader("X-Trace-TTL");
+
+    ui8 verbosity = viewerTraceDefaultVerbosity;
+    if (traceVerbosity) {
+        verbosity = std::min(viewerTraceMaxVerbosity, FromStringWithDefault<ui8>(traceVerbosity, verbosity));
+    }
+
+    NWilson::TTraceId traceId;
+    TString traceparent = request.GetHeader("traceparent");
+    if (traceparent) {
+        traceId = NWilson::TTraceId::FromTraceparentHeader(traceparent, verbosity);
+    }
     if (!traceId && (FromStringWithDefault<bool>(wantTrace) || !traceVerbosity.empty() || !traceTTL.empty())) {
-        ui8 verbosity = TComponentTracingLevels::ProductionVerbose;
-        if (traceVerbosity) {
-            verbosity = FromStringWithDefault<ui8>(traceVerbosity, verbosity);
-            verbosity = std::min(verbosity, NWilson::TTraceId::MAX_VERBOSITY);
-        }
         ui32 ttl = Max<ui32>();
         if (traceTTL) {
             ttl = FromStringWithDefault<ui32>(traceTTL, ttl);
@@ -201,12 +265,16 @@ TViewerPipeClient::TViewerPipeClient(IViewer* viewer, NMon::TEvHttpInfo::TPtr& e
     : Viewer(viewer)
     , Event(ev)
 {
-    Params = Event->Get()->Request.GetParams();
+    const bool pathList = Event->Get()->Request.GetPath().EndsWith("/storage_stats");
+    Params = NormalizePathParameters(Event->Get()->Request.GetParams(), Event->Get()->PathNormalizer.value_or(nullptr), pathList);
     if (NHttp::Trim(Event->Get()->Request.GetHeader("Content-Type").Before(';'), ' ') == "application/json") {
-        BuildParamsFromJson(Event->Get()->Request.GetPostContent());
+        BuildParamsFromJson(Event->Get()->Request.GetPostContent(), pathList);
     }
     if (NHttp::Trim(Event->Get()->Request.GetHeader("Content-Type").Before(';'), ' ') == "application/x-www-form-urlencoded") {
-        BuildParamsFromFormData(Event->Get()->Request.GetPostContent());
+        BuildParamsFromFormData(Event->Get()->Request.GetPostContent(), pathList);
+    }
+    if (!Event->Get()->Database.empty()) {
+        Database = Event->Get()->Database;
     }
     InitConfig(Params);
     SetupTracing(handlerName);
@@ -216,13 +284,17 @@ TViewerPipeClient::TViewerPipeClient(IViewer* viewer, NHttp::TEvHttpProxy::TEvHt
     : Viewer(viewer)
     , HttpEvent(ev)
 {
-    Params = TCgiParameters(HttpEvent->Get()->Request->URL.After('?'));
+    const bool pathList = HttpEvent->Get()->Request->URL.Before('?').EndsWith("/storage_stats");
+    Params = NormalizePathParameters(TCgiParameters(HttpEvent->Get()->Request->URL.After('?')), HttpEvent->Get()->PathNormalizer.value_or(nullptr), pathList);
     NHttp::THeaders headers(HttpEvent->Get()->Request->Headers);
     if (NHttp::Trim(headers.Get("Content-Type").Before(';'), ' ') == "application/json") {
-        BuildParamsFromJson(HttpEvent->Get()->Request->Body);
+        BuildParamsFromJson(HttpEvent->Get()->Request->Body, pathList);
     }
     if (NHttp::Trim(headers.Get("Content-Type").Before(';'), ' ') == "application/x-www-form-urlencoded") {
-        BuildParamsFromFormData(HttpEvent->Get()->Request->Body);
+        BuildParamsFromFormData(HttpEvent->Get()->Request->Body, pathList);
+    }
+    if (!HttpEvent->Get()->Database.empty()) {
+        Database = HttpEvent->Get()->Database;
     }
     InitConfig(Params);
     SetupTracing(handlerName);
@@ -462,6 +534,9 @@ TViewerPipeClient::TRequestResponse<TEvViewer::TEvViewerResponse> TViewerPipeCli
         }
     }
     SendRequest(viewerServiceId, ev, flags, nodeId, response.Span.GetTraceId());
+    if (flags & IEventHandle::FlagSubscribeOnSession) {
+        SubscriptionNodeIds.push_back(nodeId);
+    }
     return response;
 }
 
@@ -687,7 +762,8 @@ TViewerPipeClient::TRequestResponse<NSysView::TEvSysView::TEvGetPDisksResponse> 
     return MakeRequestToPipe<NSysView::TEvSysView::TEvGetPDisksResponse>(pipeClient, request.release());
 }
 
-TViewerPipeClient::TRequestResponse<NSysView::TEvSysView::TEvGetVSlotsResponse> TViewerPipeClient::RequestBSControllerVDiskInfo(ui32 nodeId, ui32 pdiskId) {
+TViewerPipeClient::TRequestResponse<NSysView::TEvSysView::TEvGetVSlotsResponse> TViewerPipeClient::RequestBSControllerVDiskInfo(
+        ui32 nodeId, ui32 pdiskId, bool includeDDiskPoolNames) {
     TActorId pipeClient = ConnectTabletPipe(GetBSControllerId());
     auto request = std::make_unique<NSysView::TEvSysView::TEvGetVSlotsRequest>();
     request->Record.SetInclusiveFrom(true);
@@ -698,6 +774,9 @@ TViewerPipeClient::TRequestResponse<NSysView::TEvSysView::TEvGetVSlotsResponse> 
     request->Record.MutableTo()->SetNodeId(nodeId);
     request->Record.MutableTo()->SetPDiskId(pdiskId);
     request->Record.MutableTo()->SetVSlotId(std::numeric_limits<ui32>::max());
+    if (includeDDiskPoolNames) {
+        request->Record.SetIncludeDDiskPoolNames(true);
+    }
     return MakeRequestToPipe<NSysView::TEvSysView::TEvGetVSlotsResponse>(pipeClient, request.release());
 }
 
@@ -741,24 +820,32 @@ TViewerPipeClient::TRequestResponse<NSysView::TEvSysView::TEvGetStoragePoolsResp
     return RequestBSControllerPools();
 }
 
-TViewerPipeClient::TRequestResponse<NSysView::TEvSysView::TEvGetVSlotsResponse> TViewerPipeClient::RequestBSControllerVSlots() {
-    TActorId pipeClient = ConnectTabletPipe(GetBSControllerId());
+static auto MakeBSControllerVSlotsRequest(bool includeDDiskPoolNames) {
     auto request = std::make_unique<NSysView::TEvSysView::TEvGetVSlotsRequest>();
+    if (includeDDiskPoolNames) {
+        request->Record.SetIncludeDDiskPoolNames(true);
+    }
+    return request;
+}
+
+TViewerPipeClient::TRequestResponse<NSysView::TEvSysView::TEvGetVSlotsResponse> TViewerPipeClient::RequestBSControllerVSlots(bool includeDDiskPoolNames) {
+    TActorId pipeClient = ConnectTabletPipe(GetBSControllerId());
+    auto request = MakeBSControllerVSlotsRequest(includeDDiskPoolNames);
     return MakeRequestToPipe<NSysView::TEvSysView::TEvGetVSlotsResponse>(pipeClient, request.release());
 }
 
-TViewerPipeClient::TRequestResponse<NSysView::TEvSysView::TEvGetVSlotsResponse> TViewerPipeClient::MakeCachedRequestBSControllerVSlots() {
+TViewerPipeClient::TRequestResponse<NSysView::TEvSysView::TEvGetVSlotsResponse> TViewerPipeClient::MakeCachedRequestBSControllerVSlots(bool includeDDiskPoolNames) {
     if (UseCache && Viewer) {
         bool needUpdate = false;
         auto cachedData = Viewer->SharedCacheState->StorageVSlots.GetFromCache(CachedDataMaxAge, needUpdate);
         if (needUpdate) {
-            UpdateSharedCacheTablet(GetBSControllerId(), std::make_unique<NSysView::TEvSysView::TEvGetVSlotsRequest>());
+            UpdateSharedCacheTablet(GetBSControllerId(), MakeBSControllerVSlotsRequest(includeDDiskPoolNames));
         }
         if (cachedData) {
             return cachedData;
         }
     }
-    return RequestBSControllerVSlots();
+    return RequestBSControllerVSlots(includeDDiskPoolNames);
 }
 
 TViewerPipeClient::TRequestResponse<NSysView::TEvSysView::TEvGetPDisksResponse> TViewerPipeClient::RequestBSControllerPDisks() {
@@ -956,7 +1043,7 @@ void TViewerPipeClient::RequestTxProxyDescribe(const TString& path, const NKikim
 void TViewerPipeClient::RequestStateStorageEndpointsLookup(const TString& path) {
     RegisterWithSameMailbox(CreateBoardLookupActor(MakeEndpointsBoardPath(path),
                                                    SelfId(),
-                                                   EBoardLookupMode::Second));
+                                                   EBoardLookupMode::SecondWithAllReplies));
     ++DataRequests;
 }
 
@@ -964,7 +1051,7 @@ TViewerPipeClient::TRequestResponse<TEvStateStorage::TEvBoardInfo> TViewerPipeCl
     TRequestResponse<TEvStateStorage::TEvBoardInfo> response(Span.CreateChild(TComponentTracingLevels::THttp::Detailed, "BoardLookupActor-Endpoints"));
     RegisterWithSameMailbox(CreateBoardLookupActor(MakeEndpointsBoardPath(path),
                                                    SelfId(),
-                                                   EBoardLookupMode::Second, {}, cookie));
+                                                   EBoardLookupMode::SecondWithAllReplies, {}, cookie));
     if (response.Span) {
         response.Span.Attribute("path", path);
     }
@@ -1013,14 +1100,79 @@ bool TViewerPipeClient::IsDatabaseRequest() const {
     return DatabaseBoardInfoResponse || ResourceBoardInfoResponse;
 }
 
+bool TViewerPipeClient::AreDatabaseNodesKnown() const {
+    return (DatabaseBoardInfoResponse && DatabaseBoardInfoResponse->IsOk()) ||
+        (ResourceBoardInfoResponse && ResourceBoardInfoResponse->IsOk());
+}
+
+bool TViewerPipeClient::IsStrictDatabaseOnlyRequest() {
+    if (!StrictDatabaseOnlyRequest.has_value()) {
+        StrictDatabaseOnlyRequest = IsStrictDatabaseOnlyToken(AppData(), GetRequest().GetUserTokenObject());
+    }
+    return *StrictDatabaseOnlyRequest;
+}
+
+TString TViewerPipeClient::GetUserSID() const {
+    NACLibProto::TUserToken userToken;
+    if (!userToken.ParseFromString(GetRequest().GetUserTokenObject())) {
+        return {};
+    }
+    return userToken.GetUserSID();
+}
+
+bool TViewerPipeClient::DenyRequestIfNodesAreOutOfDatabase(std::span<const TNodeId> nodeIds) {
+    if (nodeIds.empty()) {
+        return false;
+    }
+    // We can't validate the scope of the requested nodes without the database node list,
+    // so an unresolved database denies the request.
+    if (!AreDatabaseNodesKnown()) {
+        YDB_LOG_NOTICE_COMP(
+            NKikimrServices::VIEWER,
+            "Access denied: database node list is unavailable, request cannot be validated",
+            {"logPrefix", GetLogPrefix()},
+            {"user", GetUserSID()},
+            {"database", Database});
+        ReplyAndPassAway(
+            GETHTTPACCESSDENIED(
+                "text/plain",
+                "Database node list is unavailable, request cannot be validated"),
+            "Access denied");
+        return true;
+    }
+    std::unordered_set<TNodeId> databaseNodes;
+    const auto nodes = GetDatabaseNodes();
+    databaseNodes.insert(nodes.begin(), nodes.end());
+    for (const auto& nodeId : nodeIds) {
+        if (!databaseNodes.contains(nodeId)) {
+            YDB_LOG_NOTICE_COMP(
+                NKikimrServices::VIEWER,
+                "Access denied: requested node is outside the specified database",
+                {"logPrefix", GetLogPrefix()},
+                {"user", GetUserSID()},
+                {"database", Database},
+                {"outOfDatabaseNode", nodeId});
+            ReplyAndPassAway(
+                GETHTTPACCESSDENIED(
+                    "text/plain",
+                    "Some requested nodes are outside the specified database"),
+                "Access denied");
+            return true;
+        }
+    }
+    return false;
+}
+
 void TViewerPipeClient::InitConfig(const TCgiParameters& params) {
     Followers = FromStringWithDefault(params.Get("followers"), Followers);
     Metrics = FromStringWithDefault(params.Get("metrics"), Metrics);
     WithRetry = FromStringWithDefault(params.Get("with_retry"), WithRetry);
     MaxRequestsInFlight = FromStringWithDefault(params.Get("max_requests_in_flight"), MaxRequestsInFlight);
-    Database = params.Get("database");
     if (!Database) {
-        Database = params.Get("tenant");
+        Database = params.Get("database");
+        if (!Database) {
+            Database = params.Get("tenant");
+        }
     }
     Direct = FromStringWithDefault<bool>(params.Get("direct"), Direct);
     JsonSettings.EnumAsNumbers = !FromStringWithDefault<bool>(params.Get("enums"), true);
@@ -1344,6 +1496,9 @@ bool TViewerPipeClient::NeedToRedirect(bool checkDatabaseAuth) {
     CheckDatabase = checkDatabaseAuth;
     if (NeedRedirect && request) {
         NeedRedirect = false;
+        if (AppData()->FeatureFlags.GetEnableRelativePaths()) {
+            Database = PrependDomainIfNeeded("/" + AppData()->DomainsInfo->GetDomain()->Name, Database);
+        }
         Direct |= !request.GetHeader("X-Forwarded-From-Node").empty(); // we're already forwarding
         Direct |= (Database == AppData()->TenantName) || Database.empty(); // we're already on the right node or don't use database filter
         if (Database) {

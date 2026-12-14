@@ -1,12 +1,11 @@
 #include "mkql_computation_node_ut.h"
-#include "mkql_program_builder_test_utils.h"
 
+#include <yql/essentials/minikql/comp_nodes/test_support/mkql_program_builder_test_utils.h>
 #include <yql/essentials/minikql/udf_value_test_support/udf_value_comparator_utils.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/mkql_string_util.h>
 
-namespace NKikimr {
-namespace NMiniKQL {
+namespace NKikimr::NMiniKQL {
 
 Y_UNIT_TEST_SUITE(TMiniKQLCondenseNodeTest) {
 Y_UNIT_TEST_LLVM(TestSqueeze) {
@@ -231,5 +230,4 @@ Y_UNIT_TEST_LLVM(TestCondense1ListeralListInMap) {
 }
 } // Y_UNIT_TEST_SUITE(TMiniKQLCondenseNodeTest)
 
-} // namespace NMiniKQL
-} // namespace NKikimr
+} // namespace NKikimr::NMiniKQL

@@ -2,6 +2,7 @@
 
 #include "defs.h"
 #include "ddisk_config.h"
+#include "ddisk_checksums.h"
 
 #include <ydb/core/base/events.h>
 
@@ -11,6 +12,9 @@
 
 #include <ydb/library/actors/util/rope.h>
 
+#include <util/generic/array_ref.h>
+
+#include <optional>
 #include <vector>
 
 namespace NKikimr::NDDisk {
@@ -18,16 +22,95 @@ namespace NKikimr::NDDisk {
     constexpr size_t MinSectorSize = 4096;
     constexpr size_t DataAlignment = MinSectorSize;
 
-    // Computes an XXH3-64 checksum over exactly numBytes bytes starting at it. The iterator is passed by
-    // value, so the caller's own iterator is not advanced. This is a raw data checksum with no identity
-    // or salt mixed in (unlike TDDiskActor::CalculateChecksum, which additionally mixes in
-    // PersistentBufferUniqueId for on-disk PB sector integrity - a value senders cannot know, so it
-    // cannot be used for a sender-computed, wire-level checksum like this one).
-    ui64 CalculateBlockChecksum(TRope::TConstIterator it, size_t numBytes);
+    // Public TEvWrite requests larger than this are rejected before allocation or I/O.
+    constexpr ui32 MaxWriteSize = 1u << 20;
 
-    // Splits payload into MinSectorSize (4 KiB) blocks and computes a checksum for each block, in order.
-    // payload.size() must be a non-zero multiple of MinSectorSize.
-    std::vector<ui64> CalculatePayloadChecksums(const TRope& payload);
+    static_assert(MinSectorSize == IntegrityUnitSize);
+
+    // DDisk uses the whole physical PDisk chunk and needs no room for PDisk per-sector metadata, so a
+    // PDisk formatted with PhysicalChunkSize gives it exactly this much usable space per chunk. A bigger
+    // physical chunk still works, it only means the space PDisk reserved for metadata is left unused.
+    constexpr ui64 ExpectedPDiskChunkSize = 128_MB;
+
+    // Opaque to clients; the bit layout is described at TConnectionToken in blobstorage_ddisk.proto.
+    // DDisk looks a connection up by the index and then compares the whole token with the one it issued.
+    // The 40 random bits are drawn anew for every issued token. Nothing else tells apart two tokens of the same
+    // connection slot and sequence number: one issued by a previous actor instance (the slot index and the
+    // sequence number start over after a restart), one issued 255 tokens earlier (the sequence number wraps),
+    // or one issued by the DDisk and the persistent buffer of the same VSlot. Such a pair is equal with a
+    // probability of 2^-40. The location fields are constant for an actor; they reject a token sent to a
+    // different disk and show in the log where a rejected token came from.
+    struct TConnectionToken {
+        ui64 Low = 0;
+        ui64 High = 0;
+
+        TConnectionToken() = default;
+
+        TConnectionToken(ui64 low, ui64 high)
+            : Low(low)
+            , High(high)
+        {}
+
+        // Only the low 40 bits of `random` are used.
+        static TConnectionToken Make(
+                ui32 connectionIndex,
+                ui8 sequenceNo,
+                ui16 nodeId,
+                ui16 pdiskId,
+                ui16 vslotId,
+                ui64 random
+        ) {
+            return {
+                connectionIndex | (random >> 8) << 32,
+                sequenceNo |
+                    (random & 0xff) << 8 |
+                    static_cast<ui64>(nodeId) << 16 |
+                    static_cast<ui64>(pdiskId) << 32 |
+                    static_cast<ui64>(vslotId) << 48,
+            };
+        }
+
+        explicit TConnectionToken(const NKikimrBlobStorage::NDDisk::TConnectionToken& pb)
+            : Low(pb.GetLow())
+            , High(pb.GetHigh())
+        {}
+
+        [[nodiscard]] ui32 GetConnectionIndex() const {
+            return static_cast<ui32>(Low);
+        }
+
+        [[nodiscard]] ui8 GetSequenceNo() const {
+            return static_cast<ui8>(High);
+        }
+
+        [[nodiscard]] ui16 GetNodeId() const {
+            return static_cast<ui16>(High >> 16);
+        }
+
+        [[nodiscard]] ui16 GetPDiskId() const {
+            return static_cast<ui16>(High >> 32);
+        }
+
+        [[nodiscard]] ui16 GetVSlotId() const {
+            return static_cast<ui16>(High >> 48);
+        }
+
+        [[nodiscard]] ui64 GetRandom() const {
+            return (Low >> 32) << 8 | ((High >> 8) & 0xff);
+        }
+
+        explicit operator bool() const {
+            return Low || High;
+        }
+
+        bool operator==(const TConnectionToken&) const = default;
+
+        void Serialize(NKikimrBlobStorage::NDDisk::TConnectionToken* pb) const
+        {
+            pb->SetLow(Low);
+            pb->SetHigh(High);
+        }
+    };
 
     struct TEv {
         enum {
@@ -59,17 +142,32 @@ namespace NKikimr::NDDisk {
             EvPersistentBufferInfo,
             EvDeleteTabletChunks,
             EvDeleteTabletChunksResult,
+            EvRegisterPersistentBuffer,
+            EvRegisterPersistentBufferResult,
+            EvUnregisterPersistentBuffer,
+            EvUnregisterPersistentBufferResult,
+            EvGetPersistentBufferRegistrationToken,
+            EvGetPersistentBufferRegistrationTokenResult,
+            EvTabletStatsBatch,
+            EvCollectTabletStats,
+            EvGetTabletStats,
+            EvTabletStats,
+            EvTabletStatsChanged,
         };
     };
 
     struct TQueryCredentials {
+        using TRequestCredentials = NKikimrBlobStorage::NDDisk::TRequestCredentials;
         using ERequestKind = NKikimrBlobStorage::NDDisk::TQueryCredentials::ERequestKind;
 
-        ui64 TabletId;
-        ui32 Generation;
+        ui64 TabletId = 0;
+        ui32 Generation = 0;
+        ui32 DirectBlockGroupIndex = 0;
         std::optional<ui64> DDiskInstanceGuid;
         ui64 DDiskSessionSeqNo = 0;
         ERequestKind RequestKind = NKikimrBlobStorage::NDDisk::TQueryCredentials::REQUEST_KIND_TO_DDISK;
+        std::optional<TConnectionToken> ConnectionToken;
+        bool ServerContext = false;
 
         TQueryCredentials() = default;
 
@@ -78,45 +176,49 @@ namespace NKikimr::NDDisk {
                 ui32 generation,
                 ui64 ddiskSessionSeqNo,
                 std::optional<ui64> ddiskInstanceGuid,
-                ERequestKind requestKind)
+                ERequestKind requestKind,
+                ui32 directBlockGroupIndex)
             : TabletId(tabletId)
             , Generation(generation)
+            , DirectBlockGroupIndex(directBlockGroupIndex)
             , DDiskInstanceGuid(ddiskInstanceGuid)
             , DDiskSessionSeqNo(ddiskSessionSeqNo)
             , RequestKind(requestKind)
         {}
 
-        // Tablet-originated request sent to a DDisk actor.
-        // Validation requires a registered tablet connection with matching generation and DDiskSessionSeqNo,
-        // matching DDiskInstanceGuid when it is set, and matching sender IC session.
+        // Connection metadata for a DDisk actor. Ordinary requests serialize
+        // only the token returned by TEvConnectResult.
         static TQueryCredentials ToDDisk(
                 ui64 tabletId,
                 ui32 generation,
                 ui64 ddiskSessionSeqNo,
-                std::optional<ui64> ddiskInstanceGuid) {
+                std::optional<ui64> ddiskInstanceGuid,
+                ui32 directBlockGroupIndex
+        ) {
             return TQueryCredentials(
                 tabletId,
                 generation,
                 ddiskSessionSeqNo,
                 ddiskInstanceGuid,
-                NKikimrBlobStorage::NDDisk::TQueryCredentials::REQUEST_KIND_TO_DDISK);
+                NKikimrBlobStorage::NDDisk::TQueryCredentials::REQUEST_KIND_TO_DDISK,
+                directBlockGroupIndex);
         }
 
-        // Tablet-originated request sent to a PersistentBuffer actor.
-        // Validation still requires a registered tablet connection, matching generation,
-        // matching DDiskInstanceGuid when it is set, and matching sender node. Interconnect session
-        // and DDiskSessionSeqNo are skipped because persistent buffers are not bound to a particular
-        // DDisk session.
+        // Connection metadata for a PersistentBuffer actor. Ordinary requests
+        // serialize only the token returned by TEvConnectResult.
         static TQueryCredentials ToPersistentBuffer(
                 ui64 tabletId,
                 ui32 generation,
-                std::optional<ui64> ddiskInstanceGuid) {
+                std::optional<ui64> ddiskInstanceGuid,
+                ui32 directBlockGroupIndex
+        ) {
             return TQueryCredentials(
                 tabletId,
                 generation,
                 0,
                 ddiskInstanceGuid,
-                NKikimrBlobStorage::NDDisk::TQueryCredentials::REQUEST_KIND_TO_PERSISTENT_BUFFER);
+                NKikimrBlobStorage::NDDisk::TQueryCredentials::REQUEST_KIND_TO_PERSISTENT_BUFFER,
+                directBlockGroupIndex);
         }
 
         // Internal DDisk/PersistentBuffer forwarding.
@@ -126,42 +228,80 @@ namespace NKikimr::NDDisk {
         static TQueryCredentials ForInternal(
                 ui64 tabletId,
                 ui32 generation,
-                std::optional<ui64> ddiskInstanceGuid) {
+                std::optional<ui64> ddiskInstanceGuid,
+                ui32 directBlockGroupIndex
+        ) {
             return TQueryCredentials(
                 tabletId,
                 generation,
                 0,
                 ddiskInstanceGuid,
-                NKikimrBlobStorage::NDDisk::TQueryCredentials::REQUEST_KIND_INTERNAL);
+                NKikimrBlobStorage::NDDisk::TQueryCredentials::REQUEST_KIND_INTERNAL,
+                directBlockGroupIndex);
         }
+
+        static TQueryCredentials ToDDisk(const TConnectionToken& connectionToken) {
+            TQueryCredentials creds;
+            creds.ConnectionToken.emplace(connectionToken);
+            return creds;
+        }
+
+        static TQueryCredentials ToDDisk(const NKikimrBlobStorage::NDDisk::TConnectionToken& connectionToken) {
+            return ToDDisk(TConnectionToken(connectionToken));
+        }
+
+        static TQueryCredentials ToPersistentBuffer(const TConnectionToken& connectionToken) {
+            return ToDDisk(connectionToken);
+        }
+
+        static TQueryCredentials ToPersistentBuffer(const NKikimrBlobStorage::NDDisk::TConnectionToken& connectionToken) {
+            return ToDDisk(connectionToken);
+        }
+
 
         TQueryCredentials(const NKikimrBlobStorage::NDDisk::TQueryCredentials& pb)
             : TabletId(pb.GetTabletId())
             , Generation(pb.GetGeneration())
+            , DirectBlockGroupIndex(pb.GetDirectBlockGroupIndex())
             , DDiskInstanceGuid(pb.HasDDiskInstanceGuid() ? std::make_optional(pb.GetDDiskInstanceGuid()) : std::nullopt)
             , DDiskSessionSeqNo(pb.GetDDiskSessionSeqNo())
             , RequestKind(pb.GetRequestKind())
         {}
 
+        TQueryCredentials(const TRequestCredentials& pb)
+        {
+            if (pb.HasInternal()) {
+                ServerContext = true;
+                const auto& internal = pb.GetInternal();
+                TabletId = internal.GetTabletId();
+                Generation = internal.GetGeneration();
+                DirectBlockGroupIndex = internal.GetDirectBlockGroupIndex();
+                DDiskInstanceGuid = internal.HasDDiskInstanceGuid()
+                    ? std::make_optional(internal.GetDDiskInstanceGuid())
+                    : std::nullopt;
+                DDiskSessionSeqNo = internal.GetDDiskSessionSeqNo();
+                RequestKind = internal.GetRequestKind();
+            } else if (pb.HasConnectionToken()) {
+                ConnectionToken.emplace(pb.GetConnectionToken());
+            }
+        }
+
         bool IsInternal() const {
             return RequestKind == NKikimrBlobStorage::NDDisk::TQueryCredentials::REQUEST_KIND_INTERNAL;
+        }
+
+        bool HasServerContext() const {
+            return ServerContext;
         }
 
         bool RequiresDDiskSessionSeqNoCheck() const {
             return RequestKind == NKikimrBlobStorage::NDDisk::TQueryCredentials::REQUEST_KIND_TO_DDISK;
         }
 
-        bool RequiresSenderCheck() const {
-            return !IsInternal();
-        }
-
-        bool RequiresInterconnectSessionCheck() const {
-            return RequestKind == NKikimrBlobStorage::NDDisk::TQueryCredentials::REQUEST_KIND_TO_DDISK;
-        }
-
         void Serialize(NKikimrBlobStorage::NDDisk::TQueryCredentials *pb) const {
             pb->SetTabletId(TabletId);
             pb->SetGeneration(Generation);
+            pb->SetDirectBlockGroupIndex(DirectBlockGroupIndex);
             if (DDiskInstanceGuid) {
                 pb->SetDDiskInstanceGuid(*DDiskInstanceGuid);
             }
@@ -171,6 +311,22 @@ namespace NKikimr::NDDisk {
             if (RequestKind != NKikimrBlobStorage::NDDisk::TQueryCredentials::REQUEST_KIND_TO_DDISK) {
                 pb->SetRequestKind(RequestKind);
             }
+        }
+
+        void SerializeForRequest(TRequestCredentials* pb) const
+        {
+            pb->Clear();
+            if (ConnectionToken) {
+                ConnectionToken->Serialize(pb->MutableConnectionToken());
+            } else if (IsInternal()) {
+                Serialize(pb->MutableInternal());
+            }
+        }
+
+        void SerializeResolvedForRequest(TRequestCredentials* pb) const
+        {
+            pb->Clear();
+            Serialize(pb->MutableInternal());
         }
     };
 
@@ -211,15 +367,26 @@ namespace NKikimr::NDDisk {
         std::optional<ui32> MismatchedBlockIdx; // set only when Status == CORRUPTED
     };
 
-    // Validates a sender-supplied per-block payload checksum list against the payload actually received.
-    // For now, checksum validation is opt-in: returns std::nullopt when the sender attached no checksums at all
-    // or when every checksum matches. Otherwise returns the status/reason to send back to the sender:
+    // True when the request is 4 KiB-aligned and carries exactly one checksum per block.
+    inline bool HasRequiredBlockChecksums(ui32 checksumCount, ui32 offsetInBytes, ui32 size) {
+        return offsetInBytes % IntegrityUnitSize == 0
+            && size > 0
+            && size % IntegrityUnitSize == 0
+            && checksumCount > 0
+            && static_cast<ui64>(checksumCount) * IntegrityUnitSize == size;
+    }
+
+    // Validates a per-block payload checksum list against the payload. Returns
+    // std::nullopt when every checksum matches, otherwise:
     // * INCORRECT_REQUEST if the checksum count does not match the payload size
     // * CORRUPTED at the first mismatching MinSectorSize block.
-    template<typename TRecord>
+    // An empty checksum list is treated as a match (callers that require checksums
+    // must reject that case with HasRequiredBlockChecksums first).
     [[nodiscard]]
-    std::optional<TChecksumValidationResult> ValidatePayloadChecksums(const TRecord& record, const TRope& payload) {
-        const ui32 checksumCount = static_cast<ui32>(record.ChecksumsSize());
+    inline std::optional<TChecksumValidationResult> ValidatePayloadChecksums(
+            TArrayRef<const ui64> checksums, const TRope& payload)
+    {
+        const ui32 checksumCount = static_cast<ui32>(checksums.size());
         if (checksumCount == 0) {
             return std::nullopt;
         }
@@ -236,7 +403,7 @@ namespace NKikimr::NDDisk {
 
         auto it = payload.Begin();
         for (ui32 i = 0; i < checksumCount; ++i) {
-            if (record.GetChecksums(i) != CalculateBlockChecksum(it, MinSectorSize)) {
+            if (checksums[i] != CalculateBlockChecksum(it, MinSectorSize)) {
                 return TChecksumValidationResult{
                     NKikimrBlobStorage::NDDisk::TReplyStatus::CORRUPTED,
                     TStringBuilder() << "checksum mismatch at block " << i << " of " << checksumCount,
@@ -247,6 +414,16 @@ namespace NKikimr::NDDisk {
             it += MinSectorSize;
         }
         return std::nullopt;
+    }
+
+    // Sender-supplied checksums on a write/sync protobuf. See the TArrayRef overload.
+    template<typename TRecord>
+        requires requires(const TRecord& record) { record.GetChecksums(); }
+    [[nodiscard]]
+    std::optional<TChecksumValidationResult> ValidatePayloadChecksums(const TRecord& record, const TRope& payload) {
+        const auto& checksums = record.GetChecksums();
+        std::vector<ui64> values(checksums.begin(), checksums.end());
+        return ValidatePayloadChecksums(TArrayRef<const ui64>(values), payload);
     }
 
     struct TWriteInstruction {
@@ -335,6 +512,17 @@ struct TPersistentBufferFormat {
     ui32 DeallocateFreeSpaceThresholdPercent = 90;
     // Deallocate a chunk proactively when it has been freed for this many seconds.
     ui32 DeallocateThresholdSeconds = 30;
+    // TEvListPersistentBuffer must not observe a partially-applied write/erase for its tablet: the
+    // listing is deferred (queued and retried) while any disk operation is in flight for the
+    // requesting tablet. These parameters bound how long/how often we wait before giving up and
+    // replying with an OVERLOADED error to avoid returning a potentially-stale view.
+    ui32 ListPersistentBufferMaxRetries = 10;
+    ui32 ListPersistentBufferRetryPeriodMilliseconds = 20;
+    // Registration token lifetime on the PB monotonic clock.
+    // Closed registrations are retained for twice this interval.
+    ui32 RegistrationTimeoutMilliseconds = 5000;
+    // Actor-wide admission limit; token exhaustion returns OVERLOADED.
+    ui32 MaxRegistrationTokens = 1024;
 };
 
 #define DECLARE_DDISK_EVENT(NAME) \
@@ -366,6 +554,68 @@ struct TPersistentBufferFormat {
     struct TEvPersistentBufferInfo;
     struct TEvDeleteTabletChunks;
     struct TEvDeleteTabletChunksResult;
+    struct TEvRegisterPersistentBufferResult;
+    struct TEvUnregisterPersistentBufferResult;
+
+    struct TEvGetPersistentBufferRegistrationTokenResult;
+
+    DECLARE_DDISK_EVENT(GetPersistentBufferRegistrationToken) {
+        using TResult = TEvGetPersistentBufferRegistrationTokenResult;
+        TEvGetPersistentBufferRegistrationToken() = default;
+        explicit TEvGetPersistentBufferRegistrationToken(const TQueryCredentials& creds) {
+            creds.SerializeForRequest(Record.MutableCredentials());
+        }
+    };
+
+    DECLARE_DDISK_EVENT(GetPersistentBufferRegistrationTokenResult) {
+        TEvGetPersistentBufferRegistrationTokenResult() = default;
+        TEvGetPersistentBufferRegistrationTokenResult(NKikimrBlobStorage::NDDisk::TReplyStatus::E status,
+                const std::optional<TString>& errorReason = std::nullopt) {
+            Record.SetStatus(status);
+            if (errorReason) {
+                Record.SetErrorReason(*errorReason);
+            }
+        }
+    };
+
+    DECLARE_DDISK_EVENT(RegisterPersistentBuffer) {
+        using TResult = TEvRegisterPersistentBufferResult;
+        TEvRegisterPersistentBuffer() = default;
+        TEvRegisterPersistentBuffer(const TQueryCredentials& creds, ui64 token) {
+            creds.SerializeForRequest(Record.MutableCredentials());
+            Record.SetToken(token);
+        }
+    };
+
+    DECLARE_DDISK_EVENT(RegisterPersistentBufferResult) {
+        TEvRegisterPersistentBufferResult() = default;
+        TEvRegisterPersistentBufferResult(NKikimrBlobStorage::NDDisk::TReplyStatus::E status,
+                const std::optional<TString>& errorReason = std::nullopt) {
+            Record.SetStatus(status);
+            if (errorReason) {
+                Record.SetErrorReason(*errorReason);
+            }
+        }
+    };
+
+    DECLARE_DDISK_EVENT(UnregisterPersistentBuffer) {
+        using TResult = TEvUnregisterPersistentBufferResult;
+        TEvUnregisterPersistentBuffer() = default;
+        TEvUnregisterPersistentBuffer(const TQueryCredentials& creds) {
+            creds.SerializeForRequest(Record.MutableCredentials());
+        }
+    };
+
+    DECLARE_DDISK_EVENT(UnregisterPersistentBufferResult) {
+        TEvUnregisterPersistentBufferResult() = default;
+        TEvUnregisterPersistentBufferResult(NKikimrBlobStorage::NDDisk::TReplyStatus::E status,
+                const std::optional<TString>& errorReason = std::nullopt) {
+            Record.SetStatus(status);
+            if (errorReason) {
+                Record.SetErrorReason(*errorReason);
+            }
+        }
+    };
 
     DECLARE_DDISK_EVENT(Connect) {
         using TResult = TEvConnectResult;
@@ -382,13 +632,17 @@ struct TPersistentBufferFormat {
 
         TEvConnectResult(NKikimrBlobStorage::NDDisk::TReplyStatus::E status,
                 const std::optional<TString>& errorReason = std::nullopt,
-                std::optional<ui64> ddiskInstanceGuid = std::nullopt) {
+                std::optional<ui64> ddiskInstanceGuid = std::nullopt,
+                std::optional<TConnectionToken> connectionToken = std::nullopt) {
             Record.SetStatus(status);
             if (errorReason) {
                 Record.SetErrorReason(*errorReason);
             }
             if (ddiskInstanceGuid) {
                 Record.SetDDiskInstanceGuid(*ddiskInstanceGuid);
+            }
+            if (connectionToken) {
+                connectionToken->Serialize(Record.MutableConnectionToken());
             }
         }
     };
@@ -412,10 +666,13 @@ struct TPersistentBufferFormat {
     DECLARE_DDISK_EVENT(Write) {
         using TResult = TEvWriteResult;
 
+        // Receiver-local bookkeeping: queued requests can re-enter the write handler.
+        bool PayloadAlignmentChecked = false;
+
         TEvWrite() = default;
 
         TEvWrite(const TQueryCredentials& creds, const TBlockSelector& selector, const TWriteInstruction& instruction) {
-            creds.Serialize(Record.MutableCredentials());
+            creds.SerializeForRequest(Record.MutableCredentials());
             selector.Serialize(Record.MutableSelector());
             instruction.Serialize(Record.MutableInstruction());
         }
@@ -460,7 +717,7 @@ struct TPersistentBufferFormat {
         TEvRead() = default;
 
         TEvRead(const TQueryCredentials& creds, const TBlockSelector& selector, const TReadInstruction& instruction) {
-            creds.Serialize(Record.MutableCredentials());
+            creds.SerializeForRequest(Record.MutableCredentials());
             selector.Serialize(Record.MutableSelector());
             instruction.Serialize(Record.MutableInstruction());
         }
@@ -471,13 +728,17 @@ struct TPersistentBufferFormat {
 
         TEvReadResult(NKikimrBlobStorage::NDDisk::TReplyStatus::E status,
                 const std::optional<TString>& errorReason = std::nullopt,
-                TRope data = {}) {
+                TRope data = {}, TConstArrayRef<ui64> checksums = {})
+        {
             Record.SetStatus(status);
             if (errorReason) {
                 Record.SetErrorReason(*errorReason);
             }
             if (data) {
                 TReadResult(AddPayload(std::move(data))).Serialize(Record.MutableReadResult());
+            }
+            for (const ui64 checksum : checksums) {
+                Record.AddChecksums(checksum);
             }
         }
     };
@@ -489,7 +750,7 @@ struct TPersistentBufferFormat {
 
         TEvWritePersistentBuffer(const TQueryCredentials& creds, const TBlockSelector& selector, ui64 lsn,
                 const TWriteInstruction& instruction) {
-            creds.Serialize(Record.MutableCredentials());
+            creds.SerializeForRequest(Record.MutableCredentials());
             selector.Serialize(Record.MutableSelector());
             Record.SetLsn(lsn);
             instruction.Serialize(Record.MutableInstruction());
@@ -548,7 +809,7 @@ struct TPersistentBufferFormat {
         TEvReadThenWritePersistentBuffers(const TQueryCredentials& creds, ui64 lsn, ui32 generation,
                 const std::vector<std::tuple<ui32, ui32, ui32>>& persistentBufferIds,
                 ui32 replyTimeoutMicroseconds) {
-            creds.Serialize(Record.MutableCredentials());
+            creds.SerializeForRequest(Record.MutableCredentials());
             Record.SetLsn(lsn);
             Record.SetGeneration(generation);
             Record.SetReplyTimeoutMicroseconds(replyTimeoutMicroseconds);
@@ -569,7 +830,7 @@ struct TPersistentBufferFormat {
         TEvWritePersistentBuffers(const TQueryCredentials& creds, const TBlockSelector& selector, ui64 lsn,
                 const TWriteInstruction& instruction, const std::vector<std::tuple<ui32, ui32, ui32>>& persistentBufferIds,
                 ui32 replyTimeoutMicroseconds) {
-            creds.Serialize(Record.MutableCredentials());
+            creds.SerializeForRequest(Record.MutableCredentials());
             selector.Serialize(Record.MutableSelector());
             Record.SetLsn(lsn);
             Record.SetReplyTimeoutMicroseconds(replyTimeoutMicroseconds);
@@ -585,7 +846,7 @@ struct TPersistentBufferFormat {
         TEvWritePersistentBuffers(const TQueryCredentials& creds, const TBlockSelector& selector, ui64 lsn,
                 const TWriteInstruction& instruction, const std::vector<NKikimrBlobStorage::NDDisk::TDDiskId>& persistentBufferIds,
                 ui32 replyTimeoutMicroseconds) {
-            creds.Serialize(Record.MutableCredentials());
+            creds.SerializeForRequest(Record.MutableCredentials());
             selector.Serialize(Record.MutableSelector());
             Record.SetLsn(lsn);
             Record.SetReplyTimeoutMicroseconds(replyTimeoutMicroseconds);
@@ -625,7 +886,7 @@ struct TPersistentBufferFormat {
 
         TEvReadPersistentBuffer(const TQueryCredentials& creds, const TBlockSelector& selector,
                 ui64 lsn, ui32 generation, const TReadInstruction& instruction) {
-            creds.Serialize(Record.MutableCredentials());
+            creds.SerializeForRequest(Record.MutableCredentials());
             selector.Serialize(Record.MutableSelector());
             Record.SetLsn(lsn);
             Record.SetGeneration(generation);
@@ -639,7 +900,7 @@ struct TPersistentBufferFormat {
         TEvReadPersistentBufferResult(NKikimrBlobStorage::NDDisk::TReplyStatus::E status,
                 const std::optional<TString>& errorReason = std::nullopt,
                 ui64 vChunkIndex = 0, ui32 offsetInBytes = 0, ui32 sizeInBytes = 0,
-                TRope data = {}) {
+                TRope data = {}, const std::vector<ui64>& checksums = {}) {
             Record.SetStatus(status);
             if (errorReason) {
                 Record.SetErrorReason(*errorReason);
@@ -649,6 +910,12 @@ struct TPersistentBufferFormat {
                 Record.SetOffsetInBytes(offsetInBytes);
                 Record.SetSizeInBytes(sizeInBytes);
                 TReadResult(AddPayload(std::move(data))).Serialize(Record.MutableReadResult());
+                // Raw XXH3_64(data) per MinSectorSize block, copied from the persisted record.
+                // Successful writes always store checksums, so a successful read of a live record
+                // returns exactly one value per aligned block.
+                for (ui64 checksum : checksums) {
+                    Record.AddChecksums(checksum);
+                }
             }
         }
     };
@@ -659,7 +926,7 @@ struct TPersistentBufferFormat {
         TEvErasePersistentBuffer() = default;
 
         TEvErasePersistentBuffer(const TQueryCredentials& creds, ui64 lsn) {
-            creds.Serialize(Record.MutableCredentials());
+            creds.SerializeForRequest(Record.MutableCredentials());
             Record.SetLsn(lsn);
         }
     };
@@ -670,11 +937,11 @@ struct TPersistentBufferFormat {
         TEvBatchErasePersistentBuffer() = default;
 
         TEvBatchErasePersistentBuffer(const TQueryCredentials& creds) {
-            creds.Serialize(Record.MutableCredentials());
+            creds.SerializeForRequest(Record.MutableCredentials());
         }
 
         TEvBatchErasePersistentBuffer(const TQueryCredentials& creds, const std::vector<std::tuple<ui64, ui32>>& erases) {
-            creds.Serialize(Record.MutableCredentials());
+            creds.SerializeForRequest(Record.MutableCredentials());
             for (auto& [lsn, generation] : erases) {
                 auto* erase = Record.AddErases();
                 erase->SetLsn(lsn);
@@ -716,6 +983,10 @@ struct TPersistentBufferFormat {
             ui32 LsnsCount;
             ui64 Size;
             ui32 FastErasesCount;
+            // Direct block group number this info entry belongs to. See TPersistentBufferId for
+            // rationale; defaults to 0 to preserve the pre-existing single-namespace-per-tablet
+            // behavior.
+            ui8 DirectBlockGroupIndex = 0;
         };
 
         struct TOpStats {
@@ -739,8 +1010,12 @@ struct TPersistentBufferFormat {
         ui32 DiskOperationsInflight;
         ui32 PendingEvents;
         ui64 PerTabletStorageLimit;
+        ui64 TabletsTotal = 0;
+        ui64 TabletsOffset = 0;
         std::vector<TTabletInfo> TabletInfos;
-        std::unordered_map<ui64, ui64> EraseBarriers;
+        // Keyed by (TabletId, DirectBlockGroupIndex). Unbounded, unfiltered requests return all
+        // barriers from GetBarriers(); limited or filtered requests include only returned namespaces.
+        std::map<std::pair<ui64, ui8>, ui64> EraseBarriers;
         std::vector<std::vector<std::tuple<ui32, ui32>>> FreeSpace;
         std::vector<TOpStats> OpStats;
     };
@@ -748,6 +1023,10 @@ struct TPersistentBufferFormat {
     struct TEvGetPersistentBufferInfo : public TEventLocal<TEvGetPersistentBufferInfo, TEv::EvGetPersistentBufferInfo> {
         bool DescribeFreeSpace = false;
         bool DescribeTablets = false;
+        ui64 TabletsOffset = 0;
+        // Zero returns all matching namespaces and ignores TabletsOffset.
+        ui32 TabletsLimit = 0;
+        std::optional<ui64> TabletIdFilter;
         TEvGetPersistentBufferInfo(bool describeFreeSpace = false, bool describeTablets = false)
             : DescribeFreeSpace(describeFreeSpace)
             , DescribeTablets(describeTablets)
@@ -760,7 +1039,7 @@ struct TPersistentBufferFormat {
         TEvListPersistentBuffer() = default;
 
         TEvListPersistentBuffer(const TQueryCredentials& creds) {
-            creds.Serialize(Record.MutableCredentials());
+            creds.SerializeForRequest(Record.MutableCredentials());
         }
     };
 
@@ -785,7 +1064,7 @@ struct TPersistentBufferFormat {
         TEvSync() = default;
 
         explicit TEvSync(const TQueryCredentials& creds) {
-            creds.Serialize(Record.MutableCredentials());
+            creds.SerializeForRequest(Record.MutableCredentials());
         }
 
         static void SetSource(TSource *source, const TDDiskId& ddiskId, ui64 ddiskInstanceGuid) {
@@ -878,7 +1157,7 @@ struct TPersistentBufferFormat {
         TEvDeleteTabletChunks() = default;
 
         TEvDeleteTabletChunks(const TQueryCredentials& creds) {
-            creds.Serialize(Record.MutableCredentials());
+            creds.SerializeForRequest(Record.MutableCredentials());
         }
     };
 

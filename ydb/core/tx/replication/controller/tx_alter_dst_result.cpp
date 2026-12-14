@@ -1,5 +1,7 @@
 #include "controller_impl.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
+
 namespace NKikimr::NReplication::NController {
 
 class TController::TTxAlterDstResult: public TTxBase {
@@ -18,46 +20,72 @@ public:
     }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
-        CLOG_D(ctx, "Execute: " << Ev->Get()->ToString());
+        YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
+        YDB_LOG_DEBUG_CTX(ctx, "Execute",
+            {"ev", Ev->Get()->ToString()});
 
         const auto rid = Ev->Get()->ReplicationId;
         const auto tid = Ev->Get()->TargetId;
 
         Replication = Self->Find(rid);
         if (!Replication) {
-            CLOG_W(ctx, "Unknown replication"
-                << ": rid# " << rid);
+            YDB_LOG_WARN_CTX(ctx, "Unknown replication",
+                {"rid", rid});
             return true;
         }
 
         auto* target = Replication->FindTarget(tid);
         if (!target) {
-            CLOG_W(ctx, "Unknown target"
-                << ": rid# " << rid
-                << ", tid# " << tid);
+            YDB_LOG_WARN_CTX(ctx, "Unknown target",
+                {"rid", rid},
+                {"tid", tid});
+            return true;
+        }
+
+        // ALTER replaces the actor even when the destination remains in Alter.
+        // Its predecessor's result describes the previous desired state.
+        if (!target->IsExpectedDstAlterer(Ev->Sender)) {
+            YDB_LOG_DEBUG_CTX(ctx, "Ignore obsolete destination alterer",
+                {"rid", rid},
+                {"tid", tid},
+                {"sender", Ev->Sender});
+            Replication.Reset();
             return true;
         }
 
         if (target->GetDstState() != TReplication::EDstState::Alter) {
-            CLOG_W(ctx, "Dst state mismatch"
-                << ": rid# " << rid
-                << ", tid# " << tid
-                << ", state# " << target->GetDstState());
+            YDB_LOG_WARN_CTX(ctx, "Dst state mismatch",
+                {"rid", rid},
+                {"tid", tid},
+                {"state", target->GetDstState()});
             return true;
         }
 
         if (Ev->Get()->IsSuccess()) {
-            target->SetDstState(NextState(Replication->GetDesiredState()));
+            const bool removing = Replication->GetState() == TReplication::EState::Removing;
+            if (removing) {
+                target->SetDstState(TReplication::EDstState::Done);
+            } else {
+                target->SetDstState(NextState(Replication->GetDesiredState()));
+            }
             target->UpdateConfig(Replication->GetConfig());
 
-            CLOG_N(ctx, "Target dst altered"
-                << ": rid# " << rid
-                << ", tid# " << tid);
+            // A destination success says nothing about the source: while the stream is failed,
+            // its issue is still the live one and PAUSE never resets it.
+            if (target->GetStreamState() != TReplication::EStreamState::Error) {
+                target->SetIssue({});
+            }
 
-            if (Replication->CheckAlterDone()) {
-                CLOG_N(ctx, "Replication altered"
-                    << ": rid# " << rid
-                    << ", state# " << Replication->GetDesiredState());
+            YDB_LOG_NOTICE_CTX(ctx, "Target dst altered",
+                {"rid", rid},
+                {"tid", tid});
+
+            // A deferred schema-sync alter completes only through TTxResumeDeferredAlter.
+            const bool deferred = IsSchemaSync(Replication->GetConfig()) && Self->DeferredAlters.contains(rid);
+            if (!removing && !deferred && Replication->CheckAlterDone()) {
+                YDB_LOG_NOTICE_CTX(ctx, "Replication altered",
+                    {"rid", rid},
+                    {"state", Replication->GetDesiredState()});
                 Replication->SetState(Replication->GetDesiredState());
             }
         } else {
@@ -66,17 +94,17 @@ public:
                 << ": " << NKikimrScheme::EStatus_Name(Ev->Get()->Status)
                 << ", " << Ev->Get()->Error);
 
-            Replication->SetState(TReplication::EState::Error, TStringBuilder() << "Error in target #" << target->GetId()
-                << ": " << target->GetIssue());
+            Self->SetReplicationError(*Replication, *target);
 
-            CLOG_E(ctx, "Alter dst error"
-                << ": rid# " << rid
-                << ", tid# " << tid
-                << ", " << NKikimrScheme::EStatus_Name(Ev->Get()->Status)
-                << ", " << Ev->Get()->Error);
+            YDB_LOG_ERROR_CTX(ctx, "Alter dst error",
+                {"rid", rid},
+                {"tid", tid},
+                {"status", NKikimrScheme::EStatus_Name(Ev->Get()->Status)},
+                {"error", Ev->Get()->Error});
         }
 
         NIceDb::TNiceDb db(txc.DB);
+        Self->EraseSchemaSyncOnDone(db, *Replication);
         db.Table<Schema::Replications>().Key(rid).Update(
             NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
             NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())
@@ -86,7 +114,9 @@ public:
             NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue())
         );
 
-        if (Replication->GetState() != TReplication::EState::Ready) {
+        if (Replication->GetState() != TReplication::EState::Ready
+            && Replication->GetState() != TReplication::EState::Removing)
+        {
             Replication.Reset();
         }
 
@@ -109,7 +139,8 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
-        CLOG_D(ctx, "Complete");
+        YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
+        YDB_LOG_DEBUG_CTX(ctx, "Complete");
 
         if (Replication) {
             Replication->Progress(ctx);

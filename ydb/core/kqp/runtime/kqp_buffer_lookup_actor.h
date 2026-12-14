@@ -8,10 +8,12 @@
 namespace NKikimr {
 namespace NKqp {
 
+class TWriteStatsAccumulator;
+
 struct IKqpBufferTableLookupCallbacks {
     virtual ~IKqpBufferTableLookupCallbacks() = default;
 
-    virtual void OnLookupTaskFinished() = 0;
+    virtual void OnLookupTaskFinished(ui64 cookie, const TPathId& pathId) = 0;
     virtual void OnLookupError(
         NYql::NDqProto::StatusIds::StatusCode statusCode,
         NYql::EYqlIssueCode id,
@@ -27,7 +29,9 @@ public:
         ui64 cookie,
         size_t lookupKeyPrefix,
         TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> keyColumns,
-        TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> lookupColumns) = 0;
+        TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> lookupColumns,
+        const std::optional<NKikimrDataEvents::TMvccSnapshot>& mvccSnapshot,
+        const NWilson::TTraceId& traceId) = 0;
 
     virtual void AddLookupTask(
         ui64 cookie,
@@ -36,6 +40,7 @@ public:
         ui64 cookie,
         const std::vector<TConstArrayRef<TCell>>& keys,
         bool immediateFail) = 0;
+    virtual void FinishTask(ui64 cookie) = 0;
     virtual bool HasResult(ui64 cookie) = 0;
     virtual bool IsEmpty(ui64 cookie) = 0;
     virtual void ExtractResult(ui64 cookie, std::function<void(TConstArrayRef<TCell>)>&& callback) = 0;
@@ -44,7 +49,7 @@ public:
     virtual const TVector<NScheme::TTypeInfo>& GetKeyColumnTypes() const = 0;
     virtual ui32 LookupColumnsCount(ui64 cookie) const = 0;
 
-    virtual void FillStats(NYql::NDqProto::TDqTaskStats* stats) = 0;
+    virtual void FillStats(TWriteStatsAccumulator& stats) = 0;
 
     // Clear all memory
     virtual void Terminate() = 0;
@@ -61,7 +66,6 @@ struct TKqpBufferTableLookupSettings {
     ui64 LockNodeId;
     NKikimrDataEvents::ELockMode LockMode;
     ui64 QuerySpanId = 0;
-    std::optional<NKikimrDataEvents::TMvccSnapshot> MvccSnapshot;
 
     IKqpTransactionManagerPtr TxManager;
 
@@ -72,7 +76,6 @@ struct TKqpBufferTableLookupSettings {
     TActorId SessionActorId;
     TIntrusivePtr<TKqpCounters> Counters;
 
-    NWilson::TTraceId ParentTraceId;
 
     TString Database;
     TString PoolId;

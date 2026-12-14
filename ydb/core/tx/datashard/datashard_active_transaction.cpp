@@ -10,6 +10,8 @@
 #include <ydb/library/aclib/user_context.h>
 #include <ydb/library/actors/util/memory_track.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
+
 namespace NKikimr {
 namespace NDataShard {
 
@@ -79,8 +81,8 @@ TValidatedDataTx::TValidatedDataTx(TDataShard *self,
     } else {
         Y_ENSURE(Tx.HasMiniKQL());
         if (Tx.GetLlvmRuntime()) {
-            LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD,
-                        "Using LLVM runtime to execute transaction: " << StepTxId_.TxId);
+            YDB_LOG_DEBUG_CTX(ctx, "Using LLVM runtime to execute transaction",
+                {"txId", StepTxId_.TxId});
             EngineBay.SetUseLlvmRuntime(true);
         }
         if (Tx.HasPerShardKeysSizeLimitBytes()) {
@@ -117,7 +119,10 @@ ui32 TValidatedDataTx::ExtractKeys(bool allowErrors)
     EResult result = EngineBay.Validate();
     if (allowErrors) {
         if (result != EResult::Ok) {
-            ErrStr = EngineBay.GetEngine()->GetErrors();
+            ErrStr = EngineBay.GetKeyValidator().GetBuildingColumnError();
+            if (ErrStr.empty()) {
+                ErrStr = EngineBay.GetEngine()->GetErrors();
+            }
             ErrCode = ConvertErrCode(result);
             return 0;
         }
@@ -134,7 +139,10 @@ bool TValidatedDataTx::ReValidateKeys(const NTable::TScheme& scheme)
 
     EResult result = EngineBay.ReValidateKeys();
     if (result != EResult::Ok) {
-        ErrStr = EngineBay.GetEngine()->GetErrors();
+        ErrStr = EngineBay.GetKeyValidator().GetBuildingColumnError();
+        if (ErrStr.empty()) {
+            ErrStr = EngineBay.GetEngine()->GetErrors();
+        }
         ErrCode = ConvertErrCode(result);
         return false;
     }
@@ -171,7 +179,9 @@ bool TValidatedDataTx::CheckCancelled(ui64 tabletId) {
     Cancelled = Cancelled || gCancelTxFailPoint.Check(tabletId, GetTxId());
 
     if (Cancelled) {
-        LOG_NOTICE_S(*TActivationContext::ActorSystem(), NKikimrServices::TX_DATASHARD, "CANCELLED TxId " << GetTxId() << " at " << tabletId);
+        YDB_LOG_NOTICE_CTX(*TActivationContext::ActorSystem(), "CANCELLED transaction",
+            {"txId", GetTxId()},
+            {"tabletId", tabletId});
     }
     return Cancelled;
 }
@@ -336,6 +346,13 @@ bool TActiveTransaction::BuildSchemeTx()
     }
 
     if (SchemeTx->HasAlterTable()) {
+        const auto& alter = SchemeTx->GetAlterTable();
+        const bool detachesReplica = alter.HasReplicationConfig()
+            && alter.GetReplicationConfig().GetMode() == NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE;
+        if (alter.ActivateCdcStreamsSize() && !detachesReplica) {
+            return false;
+        }
+
         SchemeTxType = TSchemaOperation::ETypeAlter;
         count++;
     }
@@ -436,9 +453,10 @@ bool TActiveTransaction::BuildSnapshotTx()
         return false;
     }
 
-    size_t count = (
-        SnapshotTx->HasCreateVolatileSnapshot() +
-        SnapshotTx->HasDropVolatileSnapshot());
+    size_t count = 0;
+    count += SnapshotTx->HasChecksumCheckpoint();
+    count += SnapshotTx->HasCreateVolatileSnapshot();
+    count += SnapshotTx->HasDropVolatileSnapshot();
     if (count != 1) {
         return false;
     }
@@ -457,7 +475,11 @@ bool TDistributedEraseTx::TryParse(const TString& serialized) {
 bool TActiveTransaction::BuildDistributedEraseTx() {
     Y_ENSURE(TxBody);
     DistributedEraseTx.Reset(new TDistributedEraseTx);
-    return DistributedEraseTx->TryParse(TxBody);
+    if (!DistributedEraseTx->TryParse(TxBody)) {
+        return false;
+    }
+    KeyedWithoutValidation = DistributedEraseTx->GetRequest().KeyColumnsSize() != 0;
+    return true;
 }
 
 //
@@ -497,7 +519,8 @@ void TActiveTransaction::ReleaseTxData(NTabletFlatExecutor::TTxMemoryProviderBas
     LocksCache().Locks.clear();
     ArtifactFlags = 0;
 
-    LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, "tx " << GetTxId() << " released its data");
+    YDB_LOG_DEBUG_CTX(ctx, "Tx released its data",
+        {"txId", GetTxId()});
 }
 
 void TActiveTransaction::DbStoreLocksAccessLog(ui64 tabletId,
@@ -511,8 +534,10 @@ void TActiveTransaction::DbStoreLocksAccessLog(ui64 tabletId,
     using TLocksVector = TVector<TSysTables::TLocksTable::TPersistentLock>;
     TLocksVector vec;
     vec.reserve(LocksAccessLog().Locks.size());
-    for (auto &pr : LocksAccessLog().Locks)
-        vec.emplace_back(pr.second);
+    for (const auto& [lockId, lock] : LocksAccessLog().Locks) {
+        Y_ENSURE(lock.CreatedOn == lock.DataShard);
+        vec.emplace_back(lock);
+    }
 
     // Historically C++ column type was TVector<TLock>
     const char* vecDataStart = reinterpret_cast<const char*>(vec.data());
@@ -521,9 +546,10 @@ void TActiveTransaction::DbStoreLocksAccessLog(ui64 tabletId,
     db.Table<Schema::TxArtifacts>().Key(GetTxId())
         .Update(NIceDb::TUpdate<Schema::TxArtifacts::Locks>(vecData));
 
-    LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD,
-                "Storing " << vec.size() << " locks for txid=" << GetTxId()
-                << " in " << tabletId);
+    YDB_LOG_TRACE_CTX(ctx, "Storing locks",
+        {"locksCount", vec.size()},
+        {"txId", GetTxId()},
+        {"tabletId", tabletId});
 }
 
 void TActiveTransaction::DbStoreArtifactFlags(ui64 tabletId,
@@ -536,9 +562,10 @@ void TActiveTransaction::DbStoreArtifactFlags(ui64 tabletId,
     db.Table<Schema::TxArtifacts>().Key(GetTxId())
         .Update<Schema::TxArtifacts::Flags>(ArtifactFlags);
 
-    LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD,
-                "Storing artifactflags=" << ArtifactFlags << " for txid=" << GetTxId()
-                << " in " << tabletId);
+    YDB_LOG_TRACE_CTX(ctx, "Storing artifactflags for tx",
+        {"artifactflags", ArtifactFlags},
+        {"txId", GetTxId()},
+        {"tabletId", tabletId});
 }
 
 ui64 TActiveTransaction::GetMemoryConsumption() const {
@@ -586,6 +613,7 @@ ERestoreDataStatus TActiveTransaction::RestoreTxData(
         LocksCache().Locks[lock.LockId] = lock;
 
     bool extractKeys = DataTx->IsTxInfoLoaded();
+    KeyedWithoutValidation = HasUserTableKeys();
     DataTx = std::make_shared<TValidatedDataTx>(self, txc, ctx, GetStepOrder(),
                                                 GetReceivedAt(), TxBody, IsMvccSnapshotRead(), userCtx);
     if (DataTx->Ready() && extractKeys) {
@@ -598,8 +626,9 @@ ERestoreDataStatus TActiveTransaction::RestoreTxData(
 
     ReleasedTxDataSize = 0;
 
-    LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, "tx " << GetTxId() << " at "
-                << self->TabletID() << " restored its data");
+    YDB_LOG_DEBUG_CTX(ctx, "Tx restored its data",
+        {"txId", GetTxId()},
+        {"tabletId", self->TabletID()});
 
     return ERestoreDataStatus::Ok;
 }
@@ -869,7 +898,8 @@ bool TActiveTransaction::OnStopping(TDataShard& self, const TActorContext& ctx) 
             auto result = std::make_unique<TEvDataShard::TEvProposeTransactionResult>(
                     kind, self.TabletID(), GetTxId(), rejectStatus);
             result->AddError(NKikimrTxDataShard::TError::WRONG_SHARD_STATE, rejectReason);
-            LOG_NOTICE_S(ctx, NKikimrServices::TX_DATASHARD, rejectReason);
+            YDB_LOG_NOTICE_CTX(ctx, "Reject tx",
+                {"rejectReason", rejectReason});
 
             ctx.Send(GetTarget(), result.release(), 0, GetCookie());
 
@@ -942,3 +972,7 @@ void TActiveTransaction::OnCleanup(TDataShard& self, std::vector<std::unique_ptr
 }
 
 }}
+
+
+#undef YDB_LOG_THIS_FILE_COMPONENT
+

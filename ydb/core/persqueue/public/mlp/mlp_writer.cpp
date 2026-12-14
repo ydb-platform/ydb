@@ -1,9 +1,13 @@
 #include "mlp_writer.h"
 
 #include <ydb/core/persqueue/public/constants.h>
+#include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/public/api/protos/ydb_topic.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/codecs.h>
+#include <ydb/library/actors/core/log.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT Service
 
 namespace NKikimr::NPQ::NMLP {
 
@@ -43,13 +47,19 @@ void TWriterActor::Handle(NDescriber::TEvDescribeTopicsResponse::TPtr& ev) {
     ChildActorId = {};
 
     auto& topics = ev->Get()->Topics;
-    AFL_ENSURE(topics.size() == 1)("s", topics.size());
+    YDB_LOG_ENSURE(topics.size() == 1,
+        {"s", topics.size()});
 
     auto& topic = topics.begin()->second;
     DescribeStatus = topic.Status;
     switch(topic.Status) {
-        case NDescriber::EStatus::SUCCESS: {
+        case NDescriber::EStatus::Success: {
             TopicInfo = topic.Info;
+            if (const auto error = GetWriteModeError(TopicInfo->Description.GetPQTabletConfig())) {
+                Status = error->Status;
+                ErrorDescription = error->Reason;
+                return ReplyErrorAndDie();
+            }
             return DoWrite();
         }
         default: {
@@ -72,7 +82,7 @@ size_t SerializeTo(TWriterSettings::TMessage& item, ::NKikimrClient::TPersQueueP
 
     cmdWrite.SetSourceId("");
     cmdWrite.SetDisableDeduplication(true);
-    cmdWrite.SetCreateTimeMS(TInstant::Now().MilliSeconds());
+    cmdWrite.SetCreateTimeMS(TAppData::TimeProvider->Now().MilliSeconds());
     cmdWrite.SetUncompressedSize(item.MessageBody.size());
     cmdWrite.SetExternalOperation(true);
     if (item.MessageGroupId) {
@@ -109,7 +119,7 @@ size_t SerializeTo(TWriterSettings::TMessage& item, ::NKikimrClient::TPersQueueP
 
     TString dataStr;
     bool res = proto.SerializeToString(&dataStr);
-    Y_ABORT_UNLESS(res);
+    YDB_LOG_ENSURE(res);
     cmdWrite.SetData(dataStr);
 
     return totalSize;
@@ -135,7 +145,8 @@ void TWriterActor::DoWrite() {
             partition = TopicInfo->PartitionChooser->GetRandomPartition();
         }
 
-        AFL_ENSURE(partition)("t", TopicInfo->Description.GetName());
+        YDB_LOG_ENSURE(partition,
+            {"t", TopicInfo->Description.GetName()});
 
         PendingMessages.push_back({
             .Index = message.Index,
@@ -168,7 +179,8 @@ void TWriterActor::DoWrite() {
         }
 
         const auto* node = TopicInfo->PartitionGraph->GetPartition(partitionId);
-        AFL_ENSURE(node)("p", partitionId);
+        YDB_LOG_ENSURE(node,
+            {"p", partitionId});
         SendToTablet(node->TabletId, request.release());
         ++PendingRequests;
     }
@@ -242,8 +254,12 @@ void TWriterActor::SendToTablet(ui64 tabletId, IEventBase *ev) {
 }
 
 bool TWriterActor::OnUnhandledException(const std::exception& exc) {
-    LOG_C("unhandled exception " << TypeName(exc) << ": " << exc.what() << Endl
-        << TBackTrace::FromCurrentException().PrintToString());
+    LOG_C(
+        "Unhandled exception",
+        {"exceptionType", TypeName(exc)},
+        {"exceptionMessage", exc.what()},
+        {"backTrace", TBackTrace::FromCurrentException().PrintToString()}
+    );
 
     PendingRequests = 0;
     ReplyIfPossible();
@@ -253,11 +269,17 @@ bool TWriterActor::OnUnhandledException(const std::exception& exc) {
 
 bool TWriterActor::IsSuccess(const NKikimrClient::TResponse& record) {
     if (record.HasErrorCode() && record.GetErrorCode() != NPersQueue::NErrorCode::OK) {
-        LOG_W("Write error: " << record.ShortDebugString());
+        LOG_W(
+            "Write",
+            {"error", record.ShortDebugString()}
+        );
         return false;
     }
     if (!record.HasPartitionResponse()) {
-        LOG_W("Missing partition response: " << record.ShortDebugString());
+        LOG_W(
+            "Missing partition",
+            {"response", record.ShortDebugString()}
+        );
         return false;
     }
 
@@ -275,6 +297,8 @@ void TWriterActor::ReplyIfPossible() {
     }
 
     auto response = std::make_unique<TEvWriteResponse>();
+    response->Status = Status;
+    response->ErrorDescription = ErrorDescription;
     response->DescribeStatus = DescribeStatus;
     if (TopicInfo) {
         response->BalancerTabletId = TopicInfo->Description.GetBalancerTabletID();

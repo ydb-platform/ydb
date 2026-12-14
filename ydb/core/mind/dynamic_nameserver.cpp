@@ -1,6 +1,7 @@
 #include "dynamic_nameserver_impl.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/bridge.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/nameservice.h>
 #include <ydb/core/mon/mon.h>
@@ -291,8 +292,9 @@ void TDynamicNameserver::ReplaceNameserverSetup(TIntrusivePtr<TTableNameserverSe
     if (StaticConfig->StaticNodeTable != newStaticConfig->StaticNodeTable) {
         StaticConfig = std::move(newStaticConfig);
         InvalidateListNodesCache();
-        for (const auto& subscriber : StaticNodeChangeSubscribers) {
-            TActivationContext::Send(new IEventHandle(SelfId(), subscriber, new TEvInterconnect::TEvListNodes));
+        for (const auto& [subscriber, onlyAliveDynamicNodes] : StaticNodeChangeSubscribers) {
+            TActivationContext::Send(new IEventHandle(SelfId(), subscriber,
+                new TEvInterconnect::TEvListNodes(false, onlyAliveDynamicNodes)));
         }
         UpdateCounters();
     }
@@ -403,10 +405,10 @@ void TDynamicNameserver::InvalidateListNodesCache()
     ListNodesCacheAlive->Invalidate();
 }
 
-void TDynamicNameserver::SendNodesList(TActorId recipient, bool onlyAliveNodes, const TActorContext &ctx)
+void TDynamicNameserver::SendNodesList(TActorId recipient, bool onlyAliveDynamicNodes, const TActorContext &ctx)
 {
     auto now = ctx.Now();
-    auto& cache = onlyAliveNodes ? ListNodesCacheAlive : ListNodesCacheAll;
+    auto& cache = onlyAliveDynamicNodes ? ListNodesCacheAlive : ListNodesCacheAll;
 
     if (cache->NeedUpdate(now)) {
         auto newNodes = MakeIntrusive<TIntrusiveVector<TEvInterconnect::TNodeInfo>>();
@@ -417,13 +419,8 @@ void TDynamicNameserver::SendNodesList(TActorId recipient, bool onlyAliveNodes, 
             ?  std::make_shared<TEvInterconnect::TEvNodesInfo::TPileMap>()
             : nullptr;
         if (newPileMap) {
-            newPileMap->resize(bridge.PilesSize());
-        }
-        THashMap<TString, size_t> pileNameMap;
-        if (bridgeModeEnabled) {
-            for (size_t i = 0; i < bridge.PilesSize(); ++i) {
-                pileNameMap.emplace(bridge.GetPiles(i).GetName(), i);
-            }
+            // until we get bridge info from storage config, piles are resolved against local bridge config
+            newPileMap->resize(BridgeInfo ? BridgeInfo->Piles.size() : bridge.PilesSize());
         }
 
         for (const auto &pr : StaticConfig->StaticNodeTable) {
@@ -440,10 +437,14 @@ void TDynamicNameserver::SendNodesList(TActorId recipient, bool onlyAliveNodes, 
         for (auto &config : DynamicConfigs) {
             for (auto &pr : config->DynamicNodes) {
                 if (EnableLongLease) {
-                    if (onlyAliveNodes && pr.second.Liveness != ENodeLiveness::Alive) {
-                        continue; // dead nodes are not included in alive-only list
+                    if (onlyAliveDynamicNodes) {
+                        if (pr.second.Liveness != ENodeLiveness::Alive) {
+                            continue; // dead nodes are not included in alive-only list
+                        }
                     }
-                } else if (pr.second.Expire <= now) {
+                }
+
+                if (pr.second.EffectiveExpire(EnableLongLease) <= now) {
                     continue; // expired nodes are not included
                 }
 
@@ -453,9 +454,13 @@ void TDynamicNameserver::SendNodesList(TActorId recipient, bool onlyAliveNodes, 
                 newExpire = std::min(newExpire, pr.second.EffectiveExpire(EnableLongLease));
                 if (newPileMap) {
                     TNodeLocation location(pr.second.Location);
-                    const auto& bridgePileName = location.GetBridgePileName();
-                    if (bridgePileName && pileNameMap.contains(*bridgePileName)) {
-                        newPileMap->at(pileNameMap[*bridgePileName]).push_back(pr.first);
+                    // pile name may be omitted for the implicit pile
+                    if (BridgeInfo) {
+                        if (const auto *pile = BridgeInfo->ResolvePile(location.GetBridgePileName())) {
+                            newPileMap->at(pile->BridgePileId.GetPileIndex()).push_back(pr.first);
+                        }
+                    } else if (const auto index = NBridge::ResolvePileIndex(bridge, location.GetBridgePileName())) {
+                        newPileMap->at(*index).push_back(pr.first);
                     }
                 }
             }
@@ -475,8 +480,8 @@ void TDynamicNameserver::SendNodesList(TActorId recipient, bool onlyAliveNodes, 
 
 void TDynamicNameserver::SendNodesList(const TActorContext &ctx)
 {
-    for (auto &[sender, onlyAliveNodes] : ListNodesQueue) {
-        SendNodesList(sender, onlyAliveNodes, ctx);
+    for (auto &[sender, onlyAliveDynamicNodes] : ListNodesQueue) {
+        SendNodesList(sender, onlyAliveDynamicNodes, ctx);
     }
     ListNodesQueue.clear();
 }
@@ -627,10 +632,10 @@ void TDynamicNameserver::Handle(TEvInterconnect::TEvListNodes::TPtr &ev,
     YDB_LOG_DEBUG("TDynamicNameserver::Handle TEvInterconnect::TEvListNodes",
         {"eventString", ev->Get()->ToString()});
 
-    const bool onlyAliveNodes = ev->Get()->OnlyAliveNodes;
+    const bool onlyAliveDynamicNodes = ev->Get()->OnlyAliveDynamicNodes;
 
     if (ProtocolState == EProtocolState::Connecting) {
-        SendNodesList(ev->Sender, onlyAliveNodes, ctx);
+        SendNodesList(ev->Sender, onlyAliveDynamicNodes, ctx);
     } else {
         if (ListNodesQueue.empty()) {
             auto dinfo = AppData(ctx)->DomainsInfo;
@@ -646,11 +651,11 @@ void TDynamicNameserver::Handle(TEvInterconnect::TEvListNodes::TPtr &ev,
                 PendingRequests.Set(domain);
             }
         }
-        ListNodesQueue.emplace_back(ev->Sender, onlyAliveNodes);
+        ListNodesQueue.emplace_back(ev->Sender, onlyAliveDynamicNodes);
     }
 
     if (ev->Get()->SubscribeToStaticNodeChanges) {
-        StaticNodeChangeSubscribers.insert(ev->Sender);
+        StaticNodeChangeSubscribers[ev->Sender] = onlyAliveDynamicNodes;
     }
 }
 

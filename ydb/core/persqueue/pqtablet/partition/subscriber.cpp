@@ -1,6 +1,8 @@
 #include "subscriber.h"
 #include <ydb/core/protos/counters_pq.pb.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::PERSQUEUE
+
 namespace NKikimr {
 namespace NPQ {
 
@@ -19,11 +21,11 @@ TMaybe<TReadInfo> TSubscriberLogic::ForgetSubscription(const ui64 cookie)
 
 void TSubscriberLogic::AddSubscription(TReadInfo&& info, const ui64 cookie)
 {
-    AFL_ENSURE(WaitingReads.empty() || WaitingReads.back().Offset == info.Offset);
+    YDB_LOG_ENSURE(WaitingReads.empty() || WaitingReads.back().Offset == info.Offset);
     info.IsSubscription = true;
     WaitingReads.push_back({info.Offset, cookie});
     bool res = ReadInfo.emplace(cookie, std::move(info)).second;
-    AFL_ENSURE(res);
+    YDB_LOG_ENSURE(res);
 }
 
 TVector<std::pair<TReadInfo, ui64>> TSubscriberLogic::CompleteSubscriptions(const ui64 endOffset)
@@ -37,7 +39,7 @@ TVector<std::pair<TReadInfo, ui64>> TSubscriberLogic::CompleteSubscriptions(cons
         auto it = ReadInfo.find(cookie);
         if (it != ReadInfo.end()) {
             it->second.Timestamp = TAppData::TimeProvider->Now();
-            AFL_ENSURE(it->second.Offset == offset);
+            YDB_LOG_ENSURE(it->second.Offset == offset);
             res.emplace_back(std::move(it->second), it->first);
             ReadInfo.erase(it);
         }
@@ -63,8 +65,14 @@ TMaybe<TReadInfo> TSubscriber::OnTimeout(TEvPQ::TEvReadTimeout::TPtr& ev) {
 }
 
 void TSubscriber::AddSubscription(TReadInfo&& info, const ui32 timeout, const ui64 cookie, const TActorContext& ctx) {
-    LOG_DEBUG_S(ctx, NKikimrServices::PERSQUEUE, "waiting read cookie " << cookie << " partition " << Partition << " user " << info.User
-                << " offset " << info.Offset << " count " << info.Count << " size " << info.Size << " timeout " << timeout);
+    YDB_LOG_DEBUG_CTX(ctx, "Waiting read cookie partition user offset count size timeout",
+        {"cookie", cookie},
+        {"partition", Partition},
+        {"user", info.User},
+        {"offset", info.Offset},
+        {"count", info.Count},
+        {"size", info.Size},
+        {"timeout", timeout});
     Subscriber.AddSubscription(std::move(info), cookie);
     if (timeout == 0)
         ctx.Send(ctx.SelfID, new TEvPQ::TEvReadTimeout(cookie));

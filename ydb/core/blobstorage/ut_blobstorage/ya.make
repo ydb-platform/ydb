@@ -3,7 +3,7 @@ UNITTEST()
 FORK_SUBTESTS()
 SPLIT_FACTOR(300)
 
-REQUIREMENTS(ram:32 cpu:4)
+REQUIREMENTS(ram:32 cpu:1)
 
 IF (SANITIZER_TYPE)
     SIZE(LARGE)
@@ -17,10 +17,12 @@ SRCS(
     assimilation.cpp
     backpressure.cpp
     block_race.cpp
+    blob_checker.cpp
     bsc_cache.cpp
     cancellation.cpp
     counting_events.cpp
     corrupted_reads.cpp
+    database_space.cpp
     deadlines.cpp
     decommit_3dc.cpp
     defrag.cpp
@@ -33,6 +35,7 @@ SRCS(
     get.cpp
     get_block.cpp
     group_mapping.cpp
+    heap_allocator.cpp
     incorrect_queries.cpp
     index_restore_get.cpp
     main.cpp
@@ -45,31 +48,39 @@ SRCS(
     recovery.cpp
     sanitize_groups.cpp
     scrub_fast.cpp
+    sector_preparation.cpp
     select_groups.cpp
     self_heal.cpp
     shred.cpp
     snapshots.cpp
     space_check.cpp
+    space_data_kind.cpp
     sync.cpp
     validation.cpp
     vdisk_malfunction.cpp
+    virtual_group.cpp
+    vrestore_part.cpp
     group_size_in_units.cpp
     pdisk_status_flags.cpp
+    retro_tracing.cpp
 )
 
 PEERDIR(
     ydb/core/base
+    ydb/core/blobstorage/syncer
     ydb/core/blobstorage/dsproxy
     ydb/core/blobstorage/groupinfo
     ydb/core/blobstorage/ut_blobstorage/lib
     ydb/core/blobstorage/vdisk/common
     ydb/core/blobstorage/vdisk/scrub
     ydb/core/blobstorage/vdisk/synclog
+    ydb/core/mind/bscontroller
 )
 
 END()
 
 RECURSE_FOR_TESTS(
+    bench_fresh_logo_blob
     ut_balancing
     ut_blob_depot
     ut_blob_depot_fat
@@ -96,5 +107,7 @@ RECURSE_FOR_TESTS(
     ut_cluster_balancing
     ut_move_pdisk
     ut_vdisk_internals
+    ut_vdisk_leader
+    ut_checksumming
     ut_oos
 )

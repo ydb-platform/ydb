@@ -1,15 +1,18 @@
 #pragma once
 
 #include "kqp_compute_actor.h"
+#include "kqp_schedulable_compute_actor.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/kqp/rm_service/kqp_rm_service.h>
 #include <ydb/core/kqp/runtime/kqp_compute.h>
 #include <ydb/core/kqp/runtime/kqp_scan_data.h>
-#include <ydb/core/kqp/runtime/scheduler/kqp_compute_actor.h>
-#include <ydb/core/sys_view/scan.h>
+#include <ydb/core/sys_view/scan_factory/scan_factory.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
+#include <ydb/services/udf_store/wasm/query_compartment_scope.h>
+
+#include <optional>
 
 
 namespace NKikimr::NKqp {
@@ -30,7 +33,7 @@ public:
         const TComputeRuntimeSettings& settings, const TComputeMemoryLimits& memoryLimits,
         NWilson::TTraceId traceId, TIntrusivePtr<NActors::TProtoArenaHolder> arena,
         const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup, const TGUCSettings::TPtr& GUCSettings,
-        NScheduler::TSchedulableActorOptions schedulableOptions,
+        NScheduler::TSchedulableOptions schedulableOptions,
         NKikimrConfig::TTableServiceConfig::EBlockTrackingMode mode,
         TIntrusiveConstPtr<NACLib::TUserToken> userToken,
         const TString& database
@@ -62,6 +65,8 @@ private:
 
     void HandleExecute(TEvKqpCompute::TEvScanError::TPtr& ev);
 
+    void HandleExecute(TEvKqpCompute::TEvScanWarning::TPtr& ev);
+
     bool IsDebugLogEnabled(const TActorSystem* actorSystem);
 
     ui64 CalculateFreeSpace() const;
@@ -77,6 +82,7 @@ private:
     const TMaybe<ui8> ArrayBufferMinFillPercentage;
     TIntrusiveConstPtr<NACLib::TUserToken> UserToken;
     const TString Database;
+    std::optional<NUdfStore::NWasm::TQueryCompartmentScope> WasmQueryCompartment_;
 };
 
 } // namespace NKikimr::NKqp

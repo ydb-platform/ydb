@@ -9,6 +9,7 @@
 #include "offsets_collector.h"
 #include "transaction.h"
 #include "direct_reader.h"
+#include "reader_metrics.h"
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/read_session.h>
 #include <ydb/public/sdk/cpp/src/client/persqueue_public/include/read_session.h>
@@ -115,6 +116,13 @@ template <bool UseMigrationProtocol>
 class TReadSessionEventsQueue;
 
 class TReadSession;
+
+enum class EDecompressionTaskState : ui8 {
+    InProcess,
+    Cleanup,
+    Ready,
+    Abandoned,
+};
 
 template <bool UseMigrationProtocol>
 class TDataDecompressionInfo;
@@ -300,6 +308,10 @@ public:
         return ServerBytesSize;
     }
 
+    i64 GetMessagesInflight() const {
+        return MessagesInflight;
+    }
+
     size_t GetNotStartedTasksCunt() const {
         return Tasks.size();
     }
@@ -308,7 +320,8 @@ public:
         size_t readyCount = 0;
         std::pair<size_t, size_t> ret;
         for (auto i = ReadyThresholds.begin(), end = ReadyThresholds.end(); i != end; ++i) {
-            if (i->Ready) {
+            const auto state = i->State.load();
+            if (state == EDecompressionTaskState::Ready || state == EDecompressionTaskState::Abandoned) {
                 ret.first = i->Batch;
                 ret.second = i->Message;
                 ++readyCount;
@@ -354,8 +367,7 @@ private:
     struct TReadyMessageThreshold {
         size_t Batch = 0; // Last ready batch with message index.
         size_t Message = 0; // Last ready message index.
-        std::atomic<bool> Ready = false;
-        std::atomic<bool> Abandoned = false; // Marked by true either when decompression is completed or message is not needed anymore
+        std::atomic<EDecompressionTaskState> State = EDecompressionTaskState::InProcess;
     };
 
     struct TDecompressionTask {
@@ -433,26 +445,30 @@ private:
 template <bool UseMigrationProtocol>
 class TDataDecompressionEvent {
 public:
-    TDataDecompressionEvent(size_t batch, size_t message, TDataDecompressionInfoPtr<UseMigrationProtocol> parent, std::atomic<bool>& ready, std::atomic<bool>& abandoned) :
+    TDataDecompressionEvent(size_t batch, size_t message, TDataDecompressionInfoPtr<UseMigrationProtocol> parent, std::atomic<EDecompressionTaskState>& state) :
         Batch{batch},
         Message{message},
         Parent{std::move(parent)},
-        Ready{ready},
-        Abandoned{abandoned}
+        State{state}
     {
     }
 
     bool IsReady() const {
-        return Ready;
+        const auto state = State.load();
+        return state == EDecompressionTaskState::Ready || state == EDecompressionTaskState::Abandoned;
+    }
+
+    bool IsAbandoned() const {
+        const auto state = State.load();
+        return state == EDecompressionTaskState::Cleanup || state == EDecompressionTaskState::Abandoned;
     }
 
     bool SetAbandoned() {
-        if (bool expected = false; Abandoned.compare_exchange_strong(expected, true)) {
+        auto expected = EDecompressionTaskState::InProcess;
+        if (State.compare_exchange_strong(expected, EDecompressionTaskState::Cleanup)) {
             return true;
         }
-
-        // If Ready=false, decompression task already successfully cancelled
-        return !Ready;
+        return expected != EDecompressionTaskState::Ready;
     }
 
     typename TDataDecompressionInfo<UseMigrationProtocol>::TDecompressedData
@@ -470,8 +486,7 @@ private:
     size_t Batch;
     size_t Message;
     TDataDecompressionInfoPtr<UseMigrationProtocol> Parent;
-    std::atomic<bool>& Ready;
-    std::atomic<bool>& Abandoned;
+    std::atomic<EDecompressionTaskState>& State;
 };
 
 template <bool UseMigrationProtocol>
@@ -536,14 +551,12 @@ struct TRawPartitionStreamEvent {
     TRawPartitionStreamEvent(size_t batch,
                              size_t message,
                              TDataDecompressionInfoPtr<UseMigrationProtocol> parent,
-                             std::atomic<bool> &ready,
-                             std::atomic<bool>& abandoned)
+                             std::atomic<EDecompressionTaskState>& state)
         : Event(std::in_place_type_t<TDataDecompressionEvent<UseMigrationProtocol>>(),
                 batch,
                 message,
                 std::move(parent),
-                ready,
-                abandoned)
+                state)
     {
     }
 
@@ -583,6 +596,10 @@ struct TRawPartitionStreamEvent {
         }
 
         return std::get<TDataDecompressionEvent<UseMigrationProtocol>>(Event).IsReady();
+    }
+
+    bool IsAbandoned() const {
+        return IsDataEvent() && GetDataEvent().IsAbandoned();
     }
 };
 
@@ -632,6 +649,13 @@ public:
     void clear() noexcept {
         NotReady.clear();
         Ready.clear();
+    }
+
+    // Drop the session ref. An empty queue must not keep
+    // TSingleClusterReadSessionImpl alive through TCallbackContext.
+    void ReleaseContext() noexcept {
+        clear();
+        CbContext.reset();
     }
 
     void SignalReadyEvents(TIntrusivePtr<TPartitionStreamImpl<UseMigrationProtocol>> stream,
@@ -789,10 +813,9 @@ public:
     void InsertDataEvent(size_t batch,
                          size_t message,
                          TDataDecompressionInfoPtr<UseMigrationProtocol> parent,
-                         std::atomic<bool>& ready,
-                         std::atomic<bool>& abandoned)
+                         std::atomic<EDecompressionTaskState>& state)
     {
-        EventsQueue.emplace_back(batch, message, std::move(parent), ready, abandoned);
+        EventsQueue.emplace_back(batch, message, std::move(parent), state);
     }
 
     bool HasEvents() const {
@@ -808,7 +831,7 @@ public:
     }
 
     TCallbackContextPtr<UseMigrationProtocol> GetCbContext() const {
-        return CbContext;
+        return CopyCallbackContext();
     }
 
     TLog GetLog() const;
@@ -836,6 +859,32 @@ public:
         if (offset > MaxCommittedOffset) {
             ClientCommits.EraseInterval(MaxCommittedOffset, offset);
             MaxCommittedOffset = offset;
+        }
+    }
+
+    const std::shared_ptr<TReaderMetrics::TTopic>& GetMetricsTopic() const {
+        return MetricsTopic;
+    }
+
+    void SetMetricsTopic(std::shared_ptr<TReaderMetrics::TTopic> topic) {
+        MetricsTopic = std::move(topic);
+    }
+
+    // Only with MetricsTopic set.
+    void OnUserCommitQueued(ui64 startOffset, ui64 endOffset) {
+        try {
+            UserCommits.InsertInterval(startOffset, endOffset);
+        } catch (...) {
+            return; // the commit is already in the business ranges: a failed measurement must not stop it
+        }
+        MetricsTopic->CommitQueued.Add(endOffset - startOffset);
+    }
+
+    void OnCommitAcknowledged(ui64 committedOffset) {
+        if (MetricsTopic) {
+            const ui64 queued = UserCommits.GetNumElements();
+            UserCommits.EraseInterval(0, committedOffset);
+            MetricsTopic->CommitAcknowledged.Add(queued - UserCommits.GetNumElements());
         }
     }
 
@@ -880,7 +929,18 @@ public:
     }
 
     TRawPartitionStreamEventQueue<UseMigrationProtocol> ExtractQueue() noexcept {
-        return std::exchange(EventsQueue, TRawPartitionStreamEventQueue(CbContext));
+        return std::exchange(EventsQueue, TRawPartitionStreamEventQueue(CopyCallbackContext()));
+    }
+
+    // Breaks stream -> callback context -> session -> stream. Called when the
+    // session is closing; later callbacks must not use this stream.
+    void DropCallbackContext() noexcept {
+        EventsQueue.ReleaseContext();
+        std::atomic_store(&CbContext, TCallbackContextPtr<UseMigrationProtocol>{});
+    }
+
+    TCallbackContextPtr<UseMigrationProtocol> CopyCallbackContext() const {
+        return std::atomic_load(&CbContext);
     }
 
     static void GetDataEventImpl(TIntrusivePtr<TPartitionStreamImpl<UseMigrationProtocol>> partitionStream,
@@ -917,6 +977,11 @@ private:
 
     TDisjointIntervalTree<ui64> Commits;
     TDisjointIntervalTree<ui64> ClientCommits;
+
+    std::shared_ptr<TReaderMetrics::TTopic> MetricsTopic;
+    // Application commit ranges awaiting acknowledgement. Unlike ClientCommits,
+    // they exclude offset gaps committed by the SDK itself.
+    TDisjointIntervalTree<ui64> UserCommits;
 
     std::mutex Lock;
 };
@@ -1004,8 +1069,7 @@ public:
                        size_t batch,
                        size_t message,
                        TDataDecompressionInfoPtr<UseMigrationProtocol> parent,
-                       std::atomic<bool>& ready,
-                       std::atomic<bool>& abandoned);
+                       std::atomic<EDecompressionTaskState>& state);
 
     void SignalEventImpl(TIntrusivePtr<TPartitionStreamImpl<UseMigrationProtocol>> partitionStream,
                          TDeferredActions<UseMigrationProtocol>& deferred,
@@ -1022,6 +1086,22 @@ public:
     }
 
     void ClearAllEvents();
+
+    // Caller holds stream->GetLock(). Then this takes Mutex: same order as
+    // SignalReadyEvents. PushEvent and GetEvent mutate the stream queue under
+    // Mutex alone, so ExtractQueue/DropCallbackContext must take it too.
+    void ExtractPartitionStreamQueue(
+        const TIntrusivePtr<TPartitionStreamImpl<UseMigrationProtocol>>& stream,
+        std::vector<TRawPartitionStreamEventQueue<UseMigrationProtocol>>& deferredDelete)
+    {
+        std::lock_guard guard(TParent::Mutex);
+        if (stream->HasEvents()) {
+            deferredDelete.push_back(stream->ExtractQueue());
+        }
+        // ExtractQueue installs a fresh queue that still owns the session.
+        // Drop it too, or the stream keeps the session (and itself) alive.
+        stream->DropCallbackContext();
+    }
 
     void SetCallbackContext(TCallbackContextPtr<UseMigrationProtocol>& ctx)  {
         CbContext = ctx;
@@ -1221,6 +1301,7 @@ public:
 
     friend class TPartitionStreamImpl<UseMigrationProtocol>;
     friend class TDirectReadSessionControlCallbacks;
+    friend class NTests::TDirectReadSessionImplTestSetup;
     friend class TDataDecompressionInfo<UseMigrationProtocol>;
 
     TSingleClusterReadSessionImpl(
@@ -1235,7 +1316,8 @@ public:
         ui64 partitionStreamIdStart,
         ui64 partitionStreamIdStep,
         TScheduleCallbackFunc scheduleCallbackFunc = {},
-        IDirectReadProcessorFactoryPtr directReadProcessorFactory = {}
+        IDirectReadProcessorFactoryPtr directReadProcessorFactory = {},
+        std::shared_ptr<TReaderMetrics> readerMetrics = {}
     )
         : Settings(settings)
         , Database(database)
@@ -1252,13 +1334,14 @@ public:
         , ReadSizeServerDelta(0)
         , ScheduleCallbackFunc(scheduleCallbackFunc)
         , DirectReadProcessorFactory(std::move(directReadProcessorFactory))
+        , ReaderMetrics(std::move(readerMetrics))
     {
     }
 
     ~TSingleClusterReadSessionImpl();
 
     void Start();
-    void ConfirmPartitionStreamCreate(const TPartitionStreamImpl<UseMigrationProtocol>* partitionStream, std::optional<ui64> readOffset, std::optional<ui64> commitOffset, std::optional<ui64> maxOffset);
+    void ConfirmPartitionStreamCreate(TPartitionStreamImpl<UseMigrationProtocol>* partitionStream, std::optional<ui64> readOffset, std::optional<ui64> commitOffset, std::optional<ui64> maxOffset);
     void ConfirmPartitionStreamDestroy(TPartitionStreamImpl<UseMigrationProtocol>* partitionStream);
     void ConfirmPartitionStreamEnd(TPartitionStreamImpl<UseMigrationProtocol>* partitionStream, std::span<const ui32> childIds);
     void RequestPartitionStreamStatus(const TPartitionStreamImpl<UseMigrationProtocol>* partitionStream);
@@ -1570,6 +1653,7 @@ private:
     // to retry sending StartDirectReadPartitionSession requests after temporary errors.
     TScheduleCallbackFunc ScheduleCallbackFunc;
     IDirectReadProcessorFactoryPtr DirectReadProcessorFactory;
+    std::shared_ptr<TReaderMetrics> ReaderMetrics;
 
     TTransactionMap Txs;
 };

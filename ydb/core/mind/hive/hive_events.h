@@ -41,7 +41,11 @@ struct TEvPrivate {
         EvUpdateBalanceCounters,
         EvProcessTabletMetrics,
         EvReassignInactiveGroupsComplete,
-        EvCompactComplete,
+        EvMoveDataComplete,
+        EvLogHangingRequests,
+        EvCheckNamedResourceEstimates,
+        EvProcessPileDrains,
+        EvApplyForcedReassign,
         EvEnd
     };
 
@@ -60,6 +64,8 @@ struct TEvPrivate {
     };
 
     struct TEvPostponeProcessBootQueue : TEventLocal<TEvPostponeProcessBootQueue, EvPostponeProcessBootQueue> {};
+
+    struct TEvProcessPileDrains : TEventLocal<TEvProcessPileDrains, EvProcessPileDrains> {};
 
     struct TEvProcessDisconnectNode : TEventLocal<TEvProcessDisconnectNode, EvProcessDisconnectNode> {
         ui32 NodeId;
@@ -91,6 +97,8 @@ struct TEvPrivate {
     };
 
     struct TEvRestartComplete : TEventLocal<TEvRestartComplete, EvRestartComplete> {
+        static constexpr char TabletDeleted[] = "delete";
+
         TFullTabletId TabletId;
         TString Status;
 
@@ -118,8 +126,12 @@ struct TEvPrivate {
 
     struct TEvRestartCancelled : TEventLocal<TEvRestartCancelled, EvRestartCancelled> {
         TFullTabletId TabletId;
+        bool CheckedBatch;
 
-        TEvRestartCancelled(TFullTabletId tabletId) : TabletId(tabletId) {}
+        TEvRestartCancelled(TFullTabletId tabletId, bool checkedBatch = false)
+            : TabletId(tabletId)
+            , CheckedBatch(checkedBatch)
+        {}
     };
 
     struct TEvProcessStorageBalancer : TEventLocal<TEvProcessStorageBalancer, EvProcessStorageBalancer> {};
@@ -157,11 +169,21 @@ struct TEvPrivate {
         TEvReassignInactiveGroupsComplete(const TString& poolName) : PoolName(poolName) {};
     };
 
-    struct TEvCompactComplete : TEventLocal<TEvCompactComplete, EvCompactComplete> {
+    struct TEvMoveDataComplete : TEventLocal<TEvMoveDataComplete, EvMoveDataComplete> {
         TString PoolName;
         bool Success;
 
-        TEvCompactComplete(const TString& poolName, bool success) : PoolName(poolName), Success(success) {}
+        TEvMoveDataComplete(const TString& poolName, bool success) : PoolName(poolName), Success(success) {}
+    };
+
+    struct TEvLogHangingRequests : TEventLocal<TEvLogHangingRequests, EvLogHangingRequests> {};
+
+    struct TEvCheckNamedResourceEstimates : TEventLocal<TEvCheckNamedResourceEstimates, EvCheckNamedResourceEstimates> {
+        TFullTabletId TabletId;
+
+        explicit TEvCheckNamedResourceEstimates(TFullTabletId tabletId)
+            : TabletId(tabletId)
+        {}
     };
 };
 

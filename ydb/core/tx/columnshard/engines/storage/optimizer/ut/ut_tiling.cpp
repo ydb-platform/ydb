@@ -24,6 +24,8 @@ namespace {
 struct TTestPortion {
     using TPtr = std::shared_ptr<TTestPortion>;
     using TConstPtr = std::shared_ptr<const TTestPortion>;
+    using TKey = ui64;
+    using TKeyRef = ui64;
 
     ui64 PortionId;
     ui64 Start;
@@ -55,6 +57,14 @@ struct TTestPortion {
         return Finish;
     }
 
+    ui64 IndexKeyStartRef() const {
+        return Start;
+    }
+
+    ui64 IndexKeyEndRef() const {
+        return Finish;
+    }
+
     ui64 GetPortionId() const {
         return PortionId;
     }
@@ -82,10 +92,10 @@ struct TTestPortion {
     void AddRuntimeFeature(const TPortionInfo::ERuntimeFeature /*feature*/) {};
 };
 
-using TTestAccumulator = Accumulator<ui64, TTestPortion>;
-using TTestLastLevel = LastLevel<ui64, TTestPortion>;
-using TTestMiddleLevel = MiddleLevel<ui64, TTestPortion>;
-using TTestTiling = Tiling<ui64, TTestPortion>;
+using TTestAccumulator = Accumulator<TTestPortion>;
+using TTestLastLevel = LastLevel<TTestPortion>;
+using TTestMiddleLevel = MiddleLevel<TTestPortion>;
+using TTestTiling = Tiling<TTestPortion>;
 
 TTestPortion::TPtr MakePortion(const ui64 id, const ui64 start, const ui64 finish, const ui64 blobBytes) {
     return std::make_shared<TTestPortion>(id, start, finish, blobBytes);
@@ -182,6 +192,41 @@ ui64 BuildPlannerAndGetNodePortionsCountLimit(const TString& className, const NJ
 
 }   // namespace
 
+Y_UNIT_TEST_SUITE(TilingCounterUnits) {
+    Y_UNIT_TEST(CurrentMaxOverloadTracksLiveClients) {
+        auto root = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        NColumnShard::TCommonCountersOwner owner("TilingCounterUnits", root);
+        TPortionCategoryCounterAgents agents(owner, "test");
+        const auto maxOverload =
+            root->GetSubgroup("module_id", "TilingCounterUnits")->GetSubgroup("category", "test")->GetCounter("Value/Overload/Max", false);
+
+        auto low = std::make_shared<TPortionCategoryCounters>(agents);
+        const auto assertMaxOverload = [&](const ui64 expected) {
+            UNIT_ASSERT_VALUES_EQUAL(low->GetMaxOverloadLevel(), expected);
+            UNIT_ASSERT_VALUES_EQUAL(maxOverload->Val(), expected);
+        };
+        low->SetOverload(3);
+        assertMaxOverload(3);
+
+        {
+            auto high = std::make_shared<TPortionCategoryCounters>(agents);
+            high->SetOverload(7);
+            assertMaxOverload(7);
+
+            low->SetOverload(17);
+            assertMaxOverload(10);
+
+            low->SetOverload(4);
+            assertMaxOverload(7);
+        }
+
+        assertMaxOverload(4);
+
+        low->SetOverload(0);
+        assertMaxOverload(0);
+    }
+}
+
 Y_UNIT_TEST_SUITE(TilingCoreUnits) {
     Y_UNIT_TEST(AccumulatorReturnsSimpleCompactionTask) {
         TAccumulatorSettings settings;
@@ -266,6 +311,43 @@ Y_UNIT_TEST_SUITE(TilingCoreUnits) {
         UNIT_ASSERT_VALUES_EQUAL(ids[0], 1);
         UNIT_ASSERT_VALUES_EQUAL(ids[1], 2);
         UNIT_ASSERT_VALUES_EQUAL(ids[2], 3);
+    }
+
+    Y_UNIT_TEST(LastLevelMeasuresOverlaps) {
+        TCounters counters;
+        TTestLastLevel lastLevel(TLastLevelSettings{}, counters);
+        lastLevel.AddPortion(MakePortion(1, 0, 10, 100));
+        lastLevel.AddPortion(MakePortion(2, 20, 30, 100));
+
+        UNIT_ASSERT_VALUES_EQUAL(lastLevel.Measure(MakePortion(3, 31, 40, 100)), 0);
+        UNIT_ASSERT_VALUES_EQUAL(lastLevel.Measure(MakePortion(4, 30, 40, 100)), 1);
+        UNIT_ASSERT_VALUES_EQUAL(lastLevel.Measure(MakePortion(5, 25, 40, 100)), 1);
+        UNIT_ASSERT_VALUES_EQUAL(lastLevel.Measure(MakePortion(6, 5, 25, 100)), 2);
+    }
+
+    Y_UNIT_TEST(LastLevelSettlesPortionInGap) {
+        TCounters counters;
+        TTestLastLevel lastLevel(TLastLevelSettings{}, counters);
+        lastLevel.AddPortion(MakePortion(1, 0, 10, 100));
+        lastLevel.AddPortion(MakePortion(2, 20, 30, 100));
+        lastLevel.AddPortion(MakePortion(3, 12, 15, 100));
+
+        TVector<ui64> ids;
+        for (const auto& p : lastLevel.Portions) {
+            ids.push_back(p->GetPortionId());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(ids, TVector<ui64>({ 1, 3, 2 }));
+        UNIT_ASSERT(lastLevel.Candidates.empty());
+    }
+
+    Y_UNIT_TEST(LastLevelMeasuresPortionBelowAll) {
+        TCounters counters;
+        TTestLastLevel lastLevel(TLastLevelSettings{}, counters);
+        lastLevel.AddPortion(MakePortion(1, 20, 30, 100));
+        lastLevel.AddPortion(MakePortion(2, 40, 50, 100));
+
+        UNIT_ASSERT_VALUES_EQUAL(lastLevel.Measure(MakePortion(3, 0, 19, 100)), 0);
+        UNIT_ASSERT_VALUES_EQUAL(lastLevel.Measure(MakePortion(4, 0, 20, 100)), 1);
     }
 
     Y_UNIT_TEST(TilingReturnsAccumulatorTask) {
@@ -410,7 +492,7 @@ Y_UNIT_TEST_SUITE(TilingCoreUnits) {
         std::mt19937_64 rng(42);
         std::shuffle(portions.begin(), portions.end(), rng);
 
-        tiling.ModifyPortions(portions, {});
+        tiling.AddLoadedPortions(portions);
 
         UNIT_ASSERT_VALUES_EQUAL(tiling.LastLevel.Portions.size(), 100);
         UNIT_ASSERT_VALUES_EQUAL(tiling.LastLevel.WidthByPortionId.size(), 100);
@@ -428,6 +510,63 @@ Y_UNIT_TEST_SUITE(TilingCoreUnits) {
 
         UNIT_ASSERT_VALUES_EQUAL(accumulatorPortions, 2);
         UNIT_ASSERT_VALUES_EQUAL(widePortionsOutsideLastLevel, 20);
+    }
+
+    Y_UNIT_TEST(LoadedBatchSettlesNarrowPortionsFirst) {
+        TTestTiling::TilingSettings settings;
+        settings.AccumulatorPortionSizeLimit = 100;
+        settings.K = 2;
+        settings.MiddleLevelCount = TILING_LAYERS_COUNT;
+        TCounters counters;
+        TTestTiling tiling(settings, counters);
+
+        tiling.AddLoadedPortions({ MakePortion(1, 0, 100, 1000), MakePortion(2, 60, 69, 1000), MakePortion(3, 40, 49, 1000),
+            MakePortion(4, 20, 29, 1000), MakePortion(5, 0, 9, 1000) });
+
+        UNIT_ASSERT_VALUES_EQUAL(tiling.InternalLevel.at(1).Level, 3);
+        UNIT_ASSERT_VALUES_EQUAL(tiling.LastLevel.Portions.size(), 4);
+    }
+
+    Y_UNIT_TEST(LoadedBatchIsMeasuredAgainstEarlierOnes) {
+        TTestTiling::TilingSettings settings;
+        settings.AccumulatorPortionSizeLimit = 100;
+        settings.K = 2;
+        settings.MiddleLevelCount = TILING_LAYERS_COUNT;
+        TCounters counters;
+        TTestTiling tiling(settings, counters);
+        tiling.AddLoadedPortions(
+            { MakePortion(1, 0, 9, 1000), MakePortion(2, 20, 29, 1000), MakePortion(3, 40, 49, 1000), MakePortion(4, 60, 69, 1000) });
+
+        tiling.AddLoadedPortions({ MakePortion(5, 0, 100, 1000) });
+
+        UNIT_ASSERT_VALUES_EQUAL(tiling.InternalLevel.at(5).Level, 3);
+    }
+
+    Y_UNIT_TEST(LoadedBatchIgnoresEvictedPortions) {
+        TTestTiling::TilingSettings settings;
+        settings.AccumulatorPortionSizeLimit = 100;
+        TCounters counters;
+        TTestTiling tiling(settings, counters);
+
+        tiling.AddLoadedPortions(
+            { std::make_shared<TTestPortion>(1, 0, 10, 1000, 1, NPortion::EVICTED), MakePortion(2, 5, 20, 1000), MakePortion(3, 15, 30, 1000) });
+
+        UNIT_ASSERT(tiling.LastLevel.PortionIds.contains(2));
+    }
+
+    Y_UNIT_TEST(ModifyPortionsAddsOneByOne) {
+        TTestTiling::TilingSettings settings;
+        settings.AccumulatorPortionSizeLimit = 100;
+        settings.K = 2;
+        settings.MiddleLevelCount = TILING_LAYERS_COUNT;
+        TCounters counters;
+        TTestTiling tiling(settings, counters);
+
+        tiling.ModifyPortions({ MakePortion(1, 0, 100, 1000), MakePortion(2, 0, 9, 1000), MakePortion(3, 20, 29, 1000),
+                                  MakePortion(4, 40, 49, 1000), MakePortion(5, 60, 69, 1000) },
+            {});
+
+        UNIT_ASSERT_VALUES_EQUAL(tiling.InternalLevel.at(1).Level, 1);
     }
 
     Y_UNIT_TEST(TilingAgingPromotesPortionDownLevelByLevel) {
@@ -494,9 +633,10 @@ Y_UNIT_TEST_SUITE(TilingCoreUnits) {
         UNIT_ASSERT(!tiling.MiddleLevels.at(3).PortionById.contains(100));
         UNIT_ASSERT_VALUES_EQUAL(tiling.MiddleLevels.at(3).WidthByPortionId.size(), 0);
         UNIT_ASSERT_VALUES_EQUAL(tiling.MiddleLevels.at(2).PortionById.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(tiling.MiddleLevels.at(2).WidthByPortionId.at(100), 4);
+        // Forced aging placement does not recalculate the natural-routing width.
+        UNIT_ASSERT_VALUES_EQUAL(tiling.MiddleLevels.at(2).WidthByPortionId.at(100), 0);
         UNIT_ASSERT_VALUES_EQUAL(tiling.InternalLevel.at(100).Level, 2);
-        UNIT_ASSERT_VALUES_EQUAL(tiling.InternalLevel.at(100).Width, 4);
+        UNIT_ASSERT_VALUES_EQUAL(tiling.InternalLevel.at(100).Width, 0);
         UNIT_ASSERT(tiling.InsertTimeByPortionId.contains(100));
         UNIT_ASSERT(tiling.InsertTimeByPortionId.at(100) >= tick1);
         UNIT_ASSERT_VALUES_EQUAL(tiling.PortionsByTime.size(), 1);
@@ -647,7 +787,7 @@ Y_UNIT_TEST_SUITE(TilingCompactionState) {
         {
             TCounters counters;
             TTestTiling tiling(MakeCountPrioritySettings(/*compatibilityMode=*/true), counters);
-            tiling.ModifyPortions(MakeAccumulatorPortions(10), {});
+            tiling.AddLoadedPortions(MakeAccumulatorPortions(10));
             UNIT_ASSERT(tiling.DoGetUsefulMetric().IsCritical());
             UNIT_ASSERT(tiling.State == TTestTiling::EState::COMPATIBILITY);
             UNIT_ASSERT(!tiling.IsOverloaded());
@@ -656,7 +796,7 @@ Y_UNIT_TEST_SUITE(TilingCompactionState) {
         {
             TCounters counters;
             TTestTiling tiling(MakeCountPrioritySettings(/*compatibilityMode=*/false), counters);
-            tiling.ModifyPortions(MakeAccumulatorPortions(10), {});
+            tiling.AddLoadedPortions(MakeAccumulatorPortions(10));
             UNIT_ASSERT(tiling.DoGetUsefulMetric().IsCritical());
             UNIT_ASSERT(tiling.State == TTestTiling::EState::REGULAR);
             UNIT_ASSERT(tiling.IsOverloaded());
@@ -665,11 +805,43 @@ Y_UNIT_TEST_SUITE(TilingCompactionState) {
         {
             TCounters counters;
             TTestTiling tiling(MakeCountPrioritySettings(/*compatibilityMode=*/true), counters);
-            tiling.ModifyPortions(MakeAccumulatorPortions(2), {});
+            tiling.AddLoadedPortions(MakeAccumulatorPortions(2));
             UNIT_ASSERT(!tiling.DoGetUsefulMetric().IsCritical());
             UNIT_ASSERT(tiling.State == TTestTiling::EState::REGULAR);
             UNIT_ASSERT(!tiling.IsOverloaded());
         }
+    }
+
+    Y_UNIT_TEST(LaterLoadedBatchEntersCompatibility) {
+        TCounters counters;
+        TTestTiling tiling(MakeCountPrioritySettings(/*compatibilityMode=*/true), counters);
+        tiling.AddLoadedPortions({ MakePortion(1, 0, 1, 10), MakePortion(2, 10, 11, 10) });
+        UNIT_ASSERT(tiling.State == TTestTiling::EState::REGULAR);
+
+        TVector<TTestPortion::TPtr> secondBatch;
+        for (ui64 i = 2; i < 10; ++i) {
+            secondBatch.push_back(MakePortion(i + 1, i * 10, i * 10 + 1, 10));
+        }
+        tiling.AddLoadedPortions(secondBatch);
+
+        UNIT_ASSERT(tiling.State == TTestTiling::EState::COMPATIBILITY);
+        UNIT_ASSERT(!tiling.IsOverloaded());
+    }
+
+    Y_UNIT_TEST(NonCriticalLoadedBatchKeepsCompatibility) {
+        TCounters counters;
+        TTestTiling tiling(MakeCountPrioritySettings(/*compatibilityMode=*/true), counters);
+        const auto firstBatch = MakeAccumulatorPortions(10);
+        tiling.AddLoadedPortions(firstBatch);
+        UNIT_ASSERT(tiling.State == TTestTiling::EState::COMPATIBILITY);
+        for (ui64 i = 0; i < 9; ++i) {
+            tiling.RemovePortion(firstBatch[i]);
+        }
+
+        tiling.AddLoadedPortions({ MakePortion(100, 1000, 1001, 10) });
+
+        UNIT_ASSERT(!tiling.DoGetUsefulMetric().IsCritical());
+        UNIT_ASSERT(tiling.State == TTestTiling::EState::COMPATIBILITY);
     }
 
     // 2) Compatibility recovery: the overload ceiling ratchets down with the load (IncPercent(10)
@@ -683,7 +855,7 @@ Y_UNIT_TEST_SUITE(TilingCompactionState) {
 
         // 9000 portions -> useful level 90, ceiling IncPercent(10) = (99, 9900).
         auto portions = MakeAccumulatorPortions(9000);
-        tiling.ModifyPortions(portions, {});
+        tiling.AddLoadedPortions(portions);
         UNIT_ASSERT(tiling.State == TTestTiling::EState::COMPATIBILITY);
         UNIT_ASSERT(!tiling.IsOverloaded());
 
@@ -725,7 +897,7 @@ Y_UNIT_TEST_SUITE(TilingCompactionState) {
 
         // Enter compatibility with a large backlog: level 90 -> ceiling IncPercent(10) = (99, 9900).
         auto portions = MakeAccumulatorPortions(9990);
-        tiling.ModifyPortions(TVector<TTestPortion::TPtr>(portions.begin(), portions.begin() + 9000), {});
+        tiling.AddLoadedPortions(TVector<TTestPortion::TPtr>(portions.begin(), portions.begin() + 9000));
         UNIT_ASSERT(tiling.State == TTestTiling::EState::COMPATIBILITY);
         UNIT_ASSERT(tiling.DoGetUsefulMetric().IsCritical());
         UNIT_ASSERT(!tiling.IsOverloaded());
@@ -744,6 +916,52 @@ Y_UNIT_TEST_SUITE(TilingCompactionState) {
         }
         UNIT_ASSERT(tiling.IsOverloaded());
         UNIT_ASSERT(tiling.State == TTestTiling::EState::COMPATIBILITY);
+    }
+
+    Y_UNIT_TEST(EmptyLoadedBatchKeepsRegular) {
+        TCounters counters;
+        TTestTiling tiling(MakeWideBandSettings(), counters);
+        auto portions = MakeAccumulatorPortions(2000);
+        tiling.AddLoadedPortions(TVector<TTestPortion::TPtr>(portions.begin(), portions.begin() + 500));
+        for (ui64 i = 500; i < 2000; ++i) {
+            tiling.AddPortion(portions[i]);
+        }
+        UNIT_ASSERT(tiling.DoGetUsefulMetric().IsCritical());
+
+        tiling.AddLoadedPortions({});
+
+        UNIT_ASSERT(tiling.State == TTestTiling::EState::REGULAR);
+    }
+
+    Y_UNIT_TEST(LoadedBatchKeepsWriteOverloadInCompatibility) {
+        TCounters counters;
+        TTestTiling tiling(MakeWideBandSettings(), counters);
+        auto portions = MakeAccumulatorPortions(10090);
+        tiling.AddLoadedPortions(TVector<TTestPortion::TPtr>(portions.begin(), portions.begin() + 9000));
+        for (ui64 i = 9000; i < 9990; ++i) {
+            tiling.AddPortion(portions[i]);
+        }
+        UNIT_ASSERT(tiling.IsOverloaded());
+
+        tiling.AddLoadedPortions(TVector<TTestPortion::TPtr>(portions.begin() + 9990, portions.end()));
+
+        UNIT_ASSERT(tiling.IsOverloaded());
+    }
+
+    Y_UNIT_TEST(LoadedBatchKeepsWriteOverloadInRegular) {
+        TCounters counters;
+        TTestTiling tiling(MakeWideBandSettings(), counters);
+        auto portions = MakeAccumulatorPortions(2100);
+        tiling.AddLoadedPortions(TVector<TTestPortion::TPtr>(portions.begin(), portions.begin() + 500));
+        UNIT_ASSERT(tiling.State == TTestTiling::EState::REGULAR);
+        for (ui64 i = 500; i < 2000; ++i) {
+            tiling.AddPortion(portions[i]);
+        }
+        UNIT_ASSERT(tiling.IsOverloaded());
+
+        tiling.AddLoadedPortions(TVector<TTestPortion::TPtr>(portions.begin() + 2000, portions.end()));
+
+        UNIT_ASSERT(tiling.IsOverloaded());
     }
 
     // Settings for the aging/promotion tests: accumulator disabled, routing purely by measure.
@@ -914,6 +1132,332 @@ Y_UNIT_TEST_SUITE(TilingNodePortionsCountLimit) {
         NJson::TJsonValue json(NJson::JSON_MAP);
         json["definitely_not_a_setting"] = 1;
         UNIT_ASSERT(ctor->DeserializeFromJson(json).IsFail());
+    }
+}
+
+Y_UNIT_TEST_SUITE(TilingAccumulatorCompactionGating) {
+    // Helper: accumulator-centric settings with a controllable threshold.
+    // Portions below AccumulatorPortionSizeLimit go to accumulator.
+    // AccumulatorSettings.Trigger.Portions is the compaction threshold.
+    static TTestTiling::TilingSettings MakeGatingSettings() {
+        TTestTiling::TilingSettings settings;
+        settings.AccumulatorPortionSizeLimit = 500;   // portions with BlobBytes < 500 → accumulator
+        settings.K = 10;
+        settings.MiddleLevelCount = 5;
+        settings.AccumulatorSettings.Trigger.Portions = 5;   // threshold = 5 portions
+        settings.AccumulatorSettings.OverloadPortions = 100;
+        settings.AccumulatorSettings.Trigger.Bytes = 1'000'000;
+        settings.AccumulatorSettings.Compaction.Portions = 100;
+        settings.AccumulatorSettings.Compaction.Bytes = 1'000'000;
+        settings.LastLevelSettings.Compaction.Portions = 100;
+        settings.LastLevelSettings.Compaction.Bytes = 1'000'000;
+        settings.LastLevelSettings.CandidatePortionsOverload = 100;
+        settings.MiddleLevelSettings.TriggerHeight = 1'000'000;
+        settings.MiddleLevelSettings.OverloadHeight = 2'000'000;
+        settings.AgingSettings.Enabled = true;
+        settings.AgingSettings.PromoteTime = TDuration::Seconds(60);
+        settings.AgingSettings.MaxPortionPromotion = 100;
+        return settings;
+    }
+
+    // 1) Accumulator portions do NOT get aging timers.
+    Y_UNIT_TEST(AccumulatorPortionsHaveNoAgingTimer) {
+        TCounters counters;
+        TTestTiling tiling(MakeGatingSettings(), counters);
+
+        // Small portions land in the accumulator (BlobBytes < 500).
+        tiling.AddPortion(MakePortion(1, 0, 10, 100));
+        tiling.AddPortion(MakePortion(2, 20, 30, 100));
+
+        UNIT_ASSERT_VALUES_EQUAL(tiling.Accumulator.Portions.size(), 2);
+        // No aging timers for level-0 portions.
+        UNIT_ASSERT(!tiling.InsertTimeByPortionId.contains(1));
+        UNIT_ASSERT(!tiling.InsertTimeByPortionId.contains(2));
+        UNIT_ASSERT_VALUES_EQUAL(tiling.PortionsByTime.size(), 0);
+    }
+
+    // 2) Below-threshold accumulator: no compaction task when middle/last levels
+    //    have work (candidates or portions).
+    Y_UNIT_TEST(BelowThresholdAccumulatorSuppressedWhenOtherLevelsHaveWork) {
+        TCounters counters;
+        TTestTiling tiling(MakeGatingSettings(), counters);
+
+        // 3 accumulator portions (below threshold=5).
+        tiling.AddPortion(MakePortion(1, 0, 1, 100));
+        tiling.AddPortion(MakePortion(2, 2, 3, 100));
+        tiling.AddPortion(MakePortion(3, 4, 5, 100));
+        UNIT_ASSERT(tiling.Accumulator.IsBelowThreshold());
+
+        // A large non-overlapping portion on the last level.
+        tiling.AddPortion(MakePortion(10, 0, 100, 1000));
+        // A large overlapping portion → last-level candidate.
+        tiling.AddPortion(MakePortion(11, 50, 150, 1000));
+        UNIT_ASSERT(!tiling.LastLevel.CandidateIds.empty());
+        UNIT_ASSERT(!tiling.AreOtherLevelsEmpty());
+
+        // The task should come from the last level, not the accumulator.
+        const auto task = tiling.GetNextOptimizationTask(NeverLocked());
+        UNIT_ASSERT(task);
+        UNIT_ASSERT_VALUES_EQUAL(task->TargetLevel, 1);   // last-level task
+    }
+
+    // 3) Below-threshold accumulator: compaction allowed when all other levels empty.
+    Y_UNIT_TEST(BelowThresholdAccumulatorCompactsWhenOtherLevelsEmpty) {
+        TCounters counters;
+        TTestTiling tiling(MakeGatingSettings(), counters);
+
+        // 3 accumulator portions (below threshold=5), no other portions.
+        tiling.AddPortion(MakePortion(1, 0, 1, 100));
+        tiling.AddPortion(MakePortion(2, 2, 3, 100));
+        tiling.AddPortion(MakePortion(3, 4, 5, 100));
+        UNIT_ASSERT(tiling.Accumulator.IsBelowThreshold());
+        UNIT_ASSERT(tiling.AreOtherLevelsEmpty());
+
+        // Accumulator compaction should be allowed since other levels are empty.
+        const auto task = tiling.GetNextOptimizationTask(NeverLocked());
+        UNIT_ASSERT(task);
+        UNIT_ASSERT_VALUES_EQUAL(task->TargetLevel, 0);   // accumulator task
+        UNIT_ASSERT_VALUES_EQUAL(task->Portions.size(), 3);
+    }
+
+    // 4) Above-threshold accumulator always compacts regardless of other levels.
+    Y_UNIT_TEST(AboveThresholdAccumulatorAlwaysCompacts) {
+        TCounters counters;
+        TTestTiling tiling(MakeGatingSettings(), counters);
+
+        // 6 accumulator portions (above threshold=5).
+        for (ui64 i = 1; i <= 6; ++i) {
+            tiling.AddPortion(MakePortion(i, i * 10, i * 10 + 1, 100));
+        }
+        UNIT_ASSERT(!tiling.Accumulator.IsBelowThreshold());
+
+        // Add last-level work to make other levels non-empty.
+        tiling.AddPortion(MakePortion(10, 0, 100, 1000));
+        tiling.AddPortion(MakePortion(11, 50, 150, 1000));
+        UNIT_ASSERT(!tiling.AreOtherLevelsEmpty());
+
+        // Accumulator compaction should still be considered (above threshold).
+        const auto task = tiling.GetNextOptimizationTask(NeverLocked());
+        UNIT_ASSERT(task);
+        // The highest-priority task wins — either accumulator or last-level;
+        // the point is that the accumulator IS considered (not gated).
+        // Verify accumulator task is available independently.
+        const auto accTask = tiling.Accumulator.DoGetNextOptimizationTask(NeverLocked());
+        UNIT_ASSERT(accTask);
+        UNIT_ASSERT_VALUES_EQUAL(accTask->TargetLevel, 0);
+    }
+
+    // 5) Middle levels having portions also prevents below-threshold accumulator compaction.
+    Y_UNIT_TEST(BelowThresholdAccumulatorSuppressedByMiddleLevels) {
+        TCounters counters;
+        TTestTiling tiling(MakeGatingSettings(), counters);
+
+        // 3 accumulator portions (below threshold).
+        tiling.AddPortion(MakePortion(1, 0, 1, 100));
+        tiling.AddPortion(MakePortion(2, 2, 3, 100));
+        tiling.AddPortion(MakePortion(3, 4, 5, 100));
+        UNIT_ASSERT(tiling.Accumulator.IsBelowThreshold());
+
+        // 10 non-overlapping baselines on last level (no candidates). K == 10, so a portion must
+        // overlap >= K baselines to route to a middle level rather than staying at level 1.
+        for (ui64 i = 0; i < 10; ++i) {
+            tiling.AddPortion(MakePortion(10 + i, i * 100, i * 100 + 9, 1000));
+        }
+        UNIT_ASSERT(tiling.LastLevel.CandidateIds.empty());
+
+        // A wide portion overlapping all baselines → middle level.
+        tiling.AddPortion(MakePortion(100, 0, 909, 1000));
+        UNIT_ASSERT(tiling.InternalLevel.at(100).Level >= 2);   // in a middle level
+        UNIT_ASSERT(!tiling.AreOtherLevelsEmpty());
+
+        // No accumulator task should be produced (below threshold + middle levels busy).
+        const auto task = tiling.GetNextOptimizationTask(NeverLocked());
+        // Either no task or the task is not from the accumulator.
+        if (task) {
+            UNIT_ASSERT(task->TargetLevel != 0);
+        }
+    }
+
+    // 6) AreOtherLevelsEmpty reports true when last level has only stable portions
+    //    (zero candidates) and all middle levels are empty.
+    Y_UNIT_TEST(AreOtherLevelsEmptyWithStableLastLevel) {
+        TCounters counters;
+        TTestTiling tiling(MakeGatingSettings(), counters);
+
+        // Non-overlapping portions on the last level → stable (no candidates).
+        tiling.AddPortion(MakePortion(10, 0, 9, 1000));
+        tiling.AddPortion(MakePortion(11, 100, 109, 1000));
+        UNIT_ASSERT(tiling.LastLevel.CandidateIds.empty());
+        UNIT_ASSERT(tiling.AreOtherLevelsEmpty());   // candidates=0, middle levels=0
+    }
+
+    // 7) A single accumulator portion settles on the last level when all other levels are empty.
+    Y_UNIT_TEST(SingleAccumulatorPortionSettlesOnLastLevel) {
+        auto settings = MakeGatingSettings();
+        settings.AgingSettings.Enabled = true;
+        settings.AgingSettings.PromoteTime = TDuration::Seconds(60);
+
+        TCounters counters;
+        TTestTiling tiling(settings, counters);
+
+        // One small portion in the accumulator, nothing else.
+        tiling.AddPortion(MakePortion(1, 0, 10, 100));
+        UNIT_ASSERT_VALUES_EQUAL(tiling.Accumulator.Portions.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(tiling.InternalLevel.at(1).Level, 0);
+        UNIT_ASSERT(tiling.AreOtherLevelsEmpty());
+
+        // PromoteExpiredPortions should move the single accumulator portion to last level.
+        const TInstant now = TInstant::Now();
+        tiling.PromoteExpiredPortions(now);
+
+        // With no existing last-level portion to merge with, it settles as the stable base portion.
+        UNIT_ASSERT_VALUES_EQUAL(tiling.Accumulator.Portions.size(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(tiling.InternalLevel.at(1).Level, 1);
+        UNIT_ASSERT(!tiling.LastLevel.CandidateIds.contains(1));
+        UNIT_ASSERT(tiling.LastLevel.PortionIds.contains(1));
+    }
+
+    // 8) Single accumulator portion NOT promoted when other levels have work.
+    Y_UNIT_TEST(SingleAccumulatorPortionNotPromotedWhenOtherLevelsBusy) {
+        auto settings = MakeGatingSettings();
+        settings.AgingSettings.Enabled = true;
+
+        TCounters counters;
+        TTestTiling tiling(settings, counters);
+
+        // One small accumulator portion.
+        tiling.AddPortion(MakePortion(1, 0, 10, 100));
+        UNIT_ASSERT_VALUES_EQUAL(tiling.Accumulator.Portions.size(), 1);
+
+        // Add overlapping last-level portions → creates a candidate.
+        tiling.AddPortion(MakePortion(10, 0, 100, 1000));
+        tiling.AddPortion(MakePortion(11, 50, 150, 1000));
+        UNIT_ASSERT(!tiling.AreOtherLevelsEmpty());
+
+        // PromoteExpiredPortions should NOT move the accumulator portion.
+        const TInstant now = TInstant::Now();
+        tiling.PromoteExpiredPortions(now);
+
+        UNIT_ASSERT_VALUES_EQUAL(tiling.Accumulator.Portions.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(tiling.InternalLevel.at(1).Level, 0);
+    }
+
+    // 9) Multiple accumulator portions are NOT promoted even when other levels empty
+    //    (only single portion triggers the exception).
+    Y_UNIT_TEST(MultipleAccumulatorPortionsNotPromoted) {
+        auto settings = MakeGatingSettings();
+        settings.AgingSettings.Enabled = true;
+
+        TCounters counters;
+        TTestTiling tiling(settings, counters);
+
+        // Two small accumulator portions, nothing else.
+        tiling.AddPortion(MakePortion(1, 0, 10, 100));
+        tiling.AddPortion(MakePortion(2, 20, 30, 100));
+        UNIT_ASSERT_VALUES_EQUAL(tiling.Accumulator.Portions.size(), 2);
+        UNIT_ASSERT(tiling.AreOtherLevelsEmpty());
+
+        const TInstant now = TInstant::Now();
+        tiling.PromoteExpiredPortions(now);
+
+        // Both portions should stay in the accumulator.
+        UNIT_ASSERT_VALUES_EQUAL(tiling.Accumulator.Portions.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(tiling.InternalLevel.at(1).Level, 0);
+        UNIT_ASSERT_VALUES_EQUAL(tiling.InternalLevel.at(2).Level, 0);
+    }
+
+    // 10) A lone accumulator portion promoted to the last level settles without a solo compaction.
+    Y_UNIT_TEST(PromotedLonePortionDoesNotCompactSolo) {
+        auto settings = MakeGatingSettings();
+        settings.AgingSettings.Enabled = true;
+
+        TCounters counters;
+        TTestTiling tiling(settings, counters);
+
+        tiling.AddPortion(MakePortion(1, 0, 10, 100));
+        tiling.PromoteExpiredPortions(TInstant::Now());
+        UNIT_ASSERT(tiling.LastLevel.PortionIds.contains(1));
+        UNIT_ASSERT(!tiling.LastLevel.CandidateIds.contains(1));
+
+        // Compaction tasks always contain at least two portions.
+        const auto task = tiling.GetNextOptimizationTask(NeverLocked());
+        UNIT_ASSERT(!task);
+    }
+
+    // 11) A non-intersecting candidate is compacted with its stable last-level neighbour.
+    Y_UNIT_TEST(NonIntersectingCandidateMergesWithStableNeighbour) {
+        TLastLevelSettings settings;
+        settings.Compaction.Bytes = 1'000'000;
+        settings.Compaction.Portions = 100;
+        settings.CandidatePortionsOverload = 100;
+
+        TCounters counters;
+        TTestLastLevel lastLevel(settings, counters);
+
+        // The first forced portion becomes the stable base when the last level is empty. The second
+        // remains a candidate and uses that base as its nearest merge partner.
+        lastLevel.AddCandidatePortion(MakePortion(1, 0, 10, 100));
+        lastLevel.AddCandidatePortion(MakePortion(2, 20, 30, 100));
+        UNIT_ASSERT(lastLevel.PortionIds.contains(1));
+        UNIT_ASSERT(!lastLevel.CandidateIds.contains(1));
+        UNIT_ASSERT(lastLevel.CandidateIds.contains(2));
+
+        const auto task = lastLevel.DoGetNextOptimizationTask(NeverLocked());
+        UNIT_ASSERT(task);
+        UNIT_ASSERT_VALUES_EQUAL(task->Portions.size(), 2);
+
+        TVector<ui64> ids;
+        for (const auto& p : task->Portions) {
+            ids.push_back(p->GetPortionId());
+        }
+        Sort(ids.begin(), ids.end());
+        UNIT_ASSERT_VALUES_EQUAL(ids[0], 1);
+        UNIT_ASSERT_VALUES_EQUAL(ids[1], 2);
+    }
+
+    // 12) A promoted lone portion converges immediately instead of producing repeated solo tasks.
+    Y_UNIT_TEST(PromotedLonePortionConvergesWithoutSoloCompaction) {
+        auto settings = MakeGatingSettings();
+        settings.AgingSettings.Enabled = true;
+
+        TCounters counters;
+        TTestTiling tiling(settings, counters);
+
+        // One small INSERTED portion, nothing else -> accumulator.
+        tiling.AddPortion(MakePortion(1, 0, 10, 100));
+
+        ui64 nextId = 100;
+        ui32 compactions = 0;
+        constexpr ui32 maxIterations = 25;
+        ui32 iter = 0;
+        for (; iter < maxIterations; ++iter) {
+            tiling.PromoteExpiredPortions(TInstant::Now());
+            const auto task = tiling.GetNextOptimizationTask(NeverLocked());
+            if (!task) {
+                break;
+            }
+            ++compactions;
+
+            // Apply the task as the real engine does: drop the inputs, add one compacted result
+            // spanning them, tagged with the task's target compaction level.
+            ui64 minStart = Max<ui64>();
+            ui64 maxFinish = 0;
+            ui64 bytes = 0;
+            for (const auto& p : task->Portions) {
+                minStart = std::min(minStart, p->IndexKeyStart());
+                maxFinish = std::max(maxFinish, p->IndexKeyEnd());
+                bytes += p->GetTotalBlobBytes();
+            }
+            std::vector<TTestPortion::TConstPtr> inputs(task->Portions.begin(), task->Portions.end());
+            for (const auto& p : inputs) {
+                tiling.RemovePortion(p);
+            }
+            tiling.AddPortion(
+                std::make_shared<TTestPortion>(nextId++, minStart, maxFinish, bytes, 1, NPortion::SPLIT_COMPACTED, task->TargetLevel));
+        }
+
+        UNIT_ASSERT_C(iter < maxIterations, "compaction never converged (looped " << compactions << " times)");
+        UNIT_ASSERT_VALUES_EQUAL(compactions, 0);
     }
 }
 

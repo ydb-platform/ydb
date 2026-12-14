@@ -14,6 +14,7 @@
 #include "viewer_describe_topic.h"
 #include "viewer_describe_transfer.h"
 #include "viewer_commit_offset.h"
+#include "viewer_computation_graph.h"
 #include "viewer_feature_flags.h"
 #include "viewer_topic_data.h"
 #include "viewer_graph.h"
@@ -31,6 +32,7 @@
 #include "viewer_query.h"
 #include "viewer_render.h"
 #include "viewer_storage.h"
+#include "viewer_storage_nbs.h"
 #include "viewer_storage_usage.h"
 #include "viewer_tabletcounters.h"
 #include "viewer_tenantinfo.h"
@@ -104,7 +106,8 @@ TBSGroupState GetBSGroupOverallStateWithoutLatency(
         } else if (failedRings.size() > 0) {
             groupState.Overall = Min(groupState.Overall, NKikimrViewer::EFlag::Yellow);
         }
-    } else if (erasure == TErasureType::ErasureSpeciesName(TErasureType::Erasure4Plus2Block)) {
+    } else if (erasure == TErasureType::ErasureSpeciesName(TErasureType::Erasure4Plus2Block)
+            || erasure == TErasureType::ErasureSpeciesName(TErasureType::Erasure8Plus2Block)) {
         if (failedDomains.size() > 2) {
             groupState.Overall = NKikimrViewer::EFlag::Red;
         } else if (failedDomains.size() > 1) {
@@ -151,9 +154,13 @@ void InitViewerCapabilitiesJsonHandler(TJsonHandlers& jsonHandlers) {
         .Method = "get",
         .Tag = "viewer",
         .Summary = "Viewer capabilities",
-        .Description = "Viewer capabilities",
+        .Description = "Viewer capabilities and settings. Settings.Database.BridgeModeEnabled reports the cached storage mode "
+            "when the caller can describe the requested database. Omitted when the mode is mixed or unavailable.",
     });
     jsonHandlers.AddHandler("/viewer/capabilities", new THttpHandler<TViewerCapabilities>(yaml));
+    jsonHandlers.Capabilities["/cms/api/json/ddisk/tablets"] = 1;
+    jsonHandlers.Capabilities["/cms/api/json/ddisk/tablet"] = 1;
+    jsonHandlers.Capabilities["/cms/api/json/ddisk/disks"] = 1;
 }
 
 void InitViewerNodelistJsonHandler(TJsonHandlers& jsonHandlers) {
@@ -240,8 +247,20 @@ void InitViewerStorageUsageJsonHandler(TJsonHandlers &handlers) {
     handlers.AddHandler("/viewer/storage_usage", new TJsonHandler<TJsonStorageUsage>(TJsonStorageUsage::GetSwagger()));
 }
 
+void InitViewerNbsDiscoveryJsonHandler(TJsonHandlers& jsonHandlers) {
+    TSimpleYamlBuilder yaml({
+        .Method = "get",
+        .Tag = "storage",
+        .Summary = "NBS storage discovery",
+        .Description = "Configured is true when the cluster has a DDisk pool, false when there are none, "
+            "and null when an older controller does not report this information. "
+            "A controller request timeout returns HTTP 504.",
+    });
+    jsonHandlers.AddHandler("/storage/nbs", new THttpHandler<TStorageNbsDiscovery>(yaml));
+}
+
 void InitViewerClusterJsonHandler(TJsonHandlers& handlers) {
-    handlers.AddHandler("/viewer/cluster", new THttpHandler<TJsonCluster>(TJsonCluster::GetSwagger()), 8);
+    handlers.AddHandler("/viewer/cluster", new THttpHandler<TJsonCluster>(TJsonCluster::GetSwagger()), 12);
 }
 
 void InitViewerLabeledCountersJsonHandler(TJsonHandlers &handlers) {
@@ -257,7 +276,7 @@ void InitViewerHiveStatsJsonHandler(TJsonHandlers& handlers) {
 }
 
 void InitViewerTenantInfoJsonHandler(TJsonHandlers &handlers) {
-    handlers.AddHandler("/viewer/tenantinfo", new THttpHandler<TJsonTenantInfo>(TJsonTenantInfo::GetSwagger()), 5);
+    handlers.AddHandler("/viewer/tenantinfo", new THttpHandler<TJsonTenantInfo>(TJsonTenantInfo::GetSwagger()), 9);
 }
 
 void InitViewerWhoAmIJsonHandler(TJsonHandlers& handlers) {
@@ -281,16 +300,18 @@ void InitViewerHealthCheckJsonHandler(TJsonHandlers& handlers) {
 }
 
 void InitViewerNodesJsonHandler(TJsonHandlers& handlers) {
-    handlers.AddHandler("/viewer/nodes", new THttpHandler<TJsonNodes>(TJsonNodes::GetSwagger()), 20);
+    handlers.AddHandler("/viewer/nodes", new THttpHandler<TJsonNodes>(TJsonNodes::GetSwagger()), 23);
+    handlers.Capabilities["/viewer/nodes/alive"] = 1;
+    handlers.Capabilities["/viewer/nodes/ddisks"] = 1;
 }
 
 void InitViewerGroupsJsonHandler(TJsonHandlers& jsonHandlers) {
-    jsonHandlers.AddHandler("/viewer/groups", new THttpHandler<TStorageGroups>(TStorageGroups::GetSwagger()), 11);
-    jsonHandlers.AddHandler("/storage/groups", new THttpHandler<TStorageGroups>(TStorageGroups::GetSwagger()), 11);
+    jsonHandlers.AddHandler("/viewer/groups", new THttpHandler<TStorageGroups>(TStorageGroups::GetSwagger()), 20);
+    jsonHandlers.AddHandler("/storage/groups", new THttpHandler<TStorageGroups>(TStorageGroups::GetSwagger()), 20);
 }
 
 void InitViewerACLJsonHandler(TJsonHandlers &jsonHandlers) {
-    jsonHandlers.AddHandler("/viewer/acl", new TJsonHandler<TJsonACL>(TJsonACL::GetSwagger()), 2);
+    jsonHandlers.AddHandler("/viewer/acl", new TJsonHandler<TJsonACL>(TJsonACL::GetSwagger()), 3);
 }
 
 void InitViewerGraphJsonHandler(TJsonHandlers &handlers) {
@@ -315,6 +336,10 @@ void InitViewerFeatureFlagsJsonHandler(TJsonHandlers& handlers) {
 
 void InitViewerPlan2SvgJsonHandler(TJsonHandlers& handlers) {
     handlers.AddHandler("/viewer/plan2svg", new TJsonHandler<TJsonPlanToSvg>(TJsonPlanToSvg::GetSwagger()));
+}
+
+void InitViewerComputationGraphJsonHandler(TJsonHandlers& handlers) {
+    handlers.AddHandler("/viewer/computation_graph", new TJsonHandler<TJsonComputationGraph>(TJsonComputationGraph::GetSwagger()));
 }
 
 void InitViewerSimpleCounterHandler(TJsonHandlers& handlers) {
@@ -356,6 +381,7 @@ void InitViewerJsonHandlers(TJsonHandlers& jsonHandlers) {
     InitViewerTabletCountersJsonHandler(jsonHandlers);
     InitViewerStorageJsonHandler(jsonHandlers);
     InitViewerStorageUsageJsonHandler(jsonHandlers);
+    InitViewerNbsDiscoveryJsonHandler(jsonHandlers);
     InitViewerClusterJsonHandler(jsonHandlers);
     InitViewerLabeledCountersJsonHandler(jsonHandlers);
     InitViewerTenantsJsonHandler(jsonHandlers);
@@ -374,6 +400,7 @@ void InitViewerJsonHandlers(TJsonHandlers& jsonHandlers) {
     InitViewerCheckAccessJsonHandler(jsonHandlers);
     InitViewerFeatureFlagsJsonHandler(jsonHandlers);
     InitViewerPlan2SvgJsonHandler(jsonHandlers);
+    InitViewerComputationGraphJsonHandler(jsonHandlers);
     InitViewerSimpleCounterHandler(jsonHandlers);
     InitViewerMultipartCounterHandler(jsonHandlers);
     InitViewerTextStreamCounterHandler(jsonHandlers);

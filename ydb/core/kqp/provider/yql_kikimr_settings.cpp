@@ -1,5 +1,6 @@
 #include "yql_kikimr_settings.h"
 
+#include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/kqp/opt/cbo/cbo_optimizer_new.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/table_service_config.pb.h>
@@ -58,8 +59,8 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, _KqpSlowLogWarningThresholdMs);
     REGISTER_SETTING(*this, _KqpSlowLogNoticeThresholdMs);
     REGISTER_SETTING(*this, _KqpSlowLogTraceThresholdMs);
-    REGISTER_SETTING(*this, _KqpYqlSyntaxVersion);
-    REGISTER_SETTING(*this, _KqpYqlAntlr4Parser);
+    REGISTER_SETTING(*this, _KqpYqlSyntaxVersion).Deprecated("ignored: YQL v1 is always used");
+    REGISTER_SETTING(*this, _KqpYqlAntlr4Parser).Deprecated("ignored: ANTLR4 parser is always used");
     REGISTER_SETTING(*this, _KqpAllowUnsafeCommit);
     REGISTER_SETTING(*this, _KqpMaxComputeActors);
     REGISTER_SETTING(*this, _KqpEnableSpilling);
@@ -69,12 +70,14 @@ TKikimrConfiguration::TKikimrConfiguration() {
 
     REGISTER_SETTING(*this, KqpPushOlapProcess);
     REGISTER_SETTING(*this, KqpForceImmediateEffectsExecution);
+    REGISTER_SETTING(*this, KqpDisablePessimisticLocks);
 
     /* Compile time */
     REGISTER_SETTING(*this, _CommitPerShardKeysSizeLimitBytes);
     REGISTER_SETTING(*this, _DefaultCluster);
     REGISTER_SETTING(*this, _ResultRowsLimit);
     REGISTER_SETTING(*this, EnableSystemColumns);
+    REGISTER_SETTING(*this, EnableUnsafeTruncateTable);
     REGISTER_SETTING(*this, UseLlvm);
     REGISTER_SETTING(*this, EnableLlvm);
     REGISTER_SETTING(*this, HashJoinMode).Parser([](const TString& v) { return FromString<NDq::EHashJoinMode>(v); });
@@ -86,10 +89,13 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, OptEnableInplaceUpdate);
     REGISTER_SETTING(*this, OptEnablePredicateExtract);
     REGISTER_SETTING(*this, OptEnableOlapPushdown);
+    REGISTER_SETTING(*this, OptEnableOlapSortedRead);
     REGISTER_SETTING(*this, OptEnableOlapPushdownAggregate);
     REGISTER_SETTING(*this, OptForceOlapPushdownDistinct);
     REGISTER_SETTING(*this, OptForceOlapPushdownDistinctLimit);
     REGISTER_SETTING(*this, OptEnableOlapPushdownProjections);
+    REGISTER_SETTING(*this, OptEnableOlapPushdownRegexp);
+    REGISTER_SETTING(*this, OptEnableOlapFastAsciiIgnoreCase);
     REGISTER_SETTING(*this, OptEnableOlapProvideComputeSharding);
     REGISTER_SETTING(*this, OptOverrideStatistics);
     REGISTER_SETTING(*this, OptimizerHints).Parser([](const TString& v) { return NKikimr::NKqp::TOptimizerHints::Parse(v); });
@@ -97,14 +103,24 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, OptShuffleEliminationWithMap);
     REGISTER_SETTING(*this, OptShuffleEliminationForAggregation);
     REGISTER_SETTING(*this, WindowFunctionsV2);
+    REGISTER_SETTING(*this, EnableNarrowWindowAggregateInput);
     REGISTER_SETTING(*this, OptDisallowFuseJoins);
     REGISTER_SETTING(*this, OptCreateStageForAggregation);
     REGISTER_SETTING(*this, OptValidateStreamingConstraints);
+    REGISTER_SETTING(*this, OptValidateStreamingCheckpoints);
     REGISTER_SETTING(*this, OptFallbackToLegacyOptimizer);
+    REGISTER_SETTING(*this, OptRboSnapshotRoundTrip);
     REGISTER_SETTING(*this, OverridePlanner);
     REGISTER_SETTING(*this, UseGraceJoinCoreForMap);
     REGISTER_SETTING(*this, UseBlockHashJoin);
+    REGISTER_SETTING(*this, UseBlockHashJoinForCross);
+    REGISTER_SETTING(*this, EnableNewRBOPhysicalStagePeephole);
     REGISTER_SETTING(*this, BlockHashJoinSwapLeftJoinSides);
+    REGISTER_SETTING(*this, EnableBlockHashJoinEqualNulls);
+    REGISTER_SETTING(*this, EnableBlockHashJoinMark);
+    REGISTER_SETTING(*this, UseScalarHashJoin);
+    REGISTER_SETTING(*this, UseScalarHashJoinForMap);
+    REGISTER_SETTING(*this, EnableLookupJoinPointPrefixes);
     REGISTER_SETTING(*this, EnableOrderPreservingLookupJoin);
     REGISTER_SETTING(*this, OptEnableParallelUnionAllConnectionsForExtend);
     REGISTER_SETTING(*this, DqChannelVersion);
@@ -113,6 +129,7 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, UseDqHashCombine);
     REGISTER_SETTING(*this, UseDqHashAggregate);
     REGISTER_SETTING(*this, DqHashOperatorsUseBlocks);
+    REGISTER_SETTING(*this, DqHashAggregationDescriptorVersion);
     REGISTER_SETTING(*this, DqHashCombineExportTypeInfo);
 
     REGISTER_SETTING(*this, OptUseFinalizeByKey);
@@ -148,9 +165,12 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, MaxSequentialReadsInFlight);
 
     REGISTER_SETTING(*this, KMeansTreeSearchTopSize);
+    REGISTER_SETTING(*this, HNSWEfSearch).Lower(1U).Upper(NKikimr::NKMeans::MaxHnswEfSearch);
     REGISTER_SETTING(*this, HybridSearchFactor);
     REGISTER_SETTING(*this, HybridSearchK);
     REGISTER_SETTING(*this, DisableCheckpoints);
+    REGISTER_SETTING(*this, UseInMemoryStreamingAggregation);
+    REGISTER_SETTING(*this, StreamingAggregationStateTablePath);
 
     REGISTER_SETTING(*this, DefaultTxMode).Parser(
         [](const TString& mode) {
@@ -164,11 +184,14 @@ TKikimrConfiguration::TKikimrConfiguration() {
                 return NKqpProto::ISOLATION_LEVEL_READ_STALE;
             } else if (mode == "ReadCommittedRW") {
                 return NKqpProto::ISOLATION_LEVEL_READ_COMMITTED_RW;
+            } else if (mode == "StrictSerializableRW") {
+                return NKqpProto::ISOLATION_LEVEL_STRICT_SERIALIZABLE;
             } else {
-                throw yexception() << "Unknown DefaultTxMode, available: [SerializableRW, SnapshotRW, SnapshotRO, StaleRO]";
+                throw yexception() << "Unknown DefaultTxMode, available: [SerializableRW, SnapshotRW, SnapshotRO, StaleRO, ReadCommittedRW, StrictSerializableRW]";
             }
         });
     REGISTER_SETTING(*this, UseKqpTasksGraphV2);
+    REGISTER_SETTING(*this, EnableCsWriteAffinity);
 
     /* CBO internal constants for tuning */
     REGISTER_SETTING(*this, OptCBOConstsMaxDepth);
@@ -204,7 +227,7 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, OptCBOConstsGraceJoinRightSidePow);
     REGISTER_SETTING(*this, OptCBOConstsGraceJoinOutputMult);
     REGISTER_SETTING(*this, OptCBOConstsGraceJoinOutputPow);
-    
+
     /* Runtime */
     REGISTER_SETTING(*this, ScanQuery);
 }
@@ -296,7 +319,7 @@ TKikimrSettings::TConstPtr TKikimrConfiguration::Snapshot() const {
 
 ui64 TKikimrConfiguration::GetEnabledSpillingNodes() const {
     ui64 mask = EnableSpillingNodes.Get().GetOrElse(ParseEnableSpillingNodes(TTableServiceConfig::GetEnableSpillingNodes()));
-    if (!WindowFunctionsV2.Get().GetOrElse(false)) {
+    if (!GetWindowFunctionsV2()) {
         mask &= ~ui64(NYql::NDq::EEnabledSpillingNodes::WideSort);
     }
     return mask;
@@ -315,6 +338,15 @@ bool TKikimrConfiguration::GetEnableParallelUnionAllConnectionsForExtend() const
 bool TKikimrConfiguration::GetEnableOlapPushdownAggregate() const {
     return ((GetOptionalFlagValue(OptEnableOlapPushdownAggregate.Get()) == EOptionalFlag::Enabled) ||
         TTableServiceConfig::GetEnableOlapPushdownAggregate());
+}
+
+bool TKikimrConfiguration::GetEnableOlapPushdownRegexp() const {
+    return ((GetOptionalFlagValue(OptEnableOlapPushdownRegexp.Get()) == EOptionalFlag::Enabled) ||
+        TTableServiceConfig::GetEnableOlapPushdownRegexp());
+}
+
+bool TKikimrConfiguration::GetEnableOlapFastAsciiIgnoreCase() const {
+    return GetOptionalFlagValue(OptEnableOlapFastAsciiIgnoreCase.Get()) == EOptionalFlag::Enabled;
 }
 
 bool TKikimrConfiguration::GetUseDqHashCombine() const {
@@ -377,12 +409,57 @@ bool TKikimrConfiguration::GetDqHashOperatorsUseBlocks() const {
     return DqHashOperatorsUseBlocks.Get().GetOrElse(TTableServiceConfig::GetDqHashOperatorsUseBlocks());
 }
 
+ui32 TKikimrConfiguration::GetDqHashAggregationDescriptorVersion() const {
+    return DqHashAggregationDescriptorVersion.Get().GetOrElse(TTableServiceConfig::GetDqHashAggregationDescriptorVersion());
+}
+
 bool TKikimrConfiguration::GetUseBlockHashJoin() const {
     return UseBlockHashJoin.Get().GetOrElse(TTableServiceConfig::GetUseBlockHashJoin());
 }
 
+bool TKikimrConfiguration::GetUseBlockHashJoinForCross() const {
+    return UseBlockHashJoinForCross.Get().GetOrElse(TTableServiceConfig::GetUseBlockHashJoinForCross());
+}
+
+bool TKikimrConfiguration::GetEnableLookupJoinPointPrefixes() const {
+    return EnableLookupJoinPointPrefixes.Get().GetOrElse(TTableServiceConfig::GetEnableLookupJoinPointPrefixes());
+}
+
+bool TKikimrConfiguration::GetEnableBlockHashJoinEqualNulls() const {
+    return EnableBlockHashJoinEqualNulls.Get().GetOrElse(TTableServiceConfig::GetEnableBlockHashJoinEqualNulls());
+}
+
+bool TKikimrConfiguration::GetEnableBlockHashJoinMark() const {
+    return EnableBlockHashJoinMark.Get().GetOrElse(TTableServiceConfig::GetEnableBlockHashJoinMark());
+}
+
+bool TKikimrConfiguration::GetUseScalarHashJoin() const {
+    return UseScalarHashJoin.Get().GetOrElse(TTableServiceConfig::GetUseScalarHashJoin());
+}
+
+bool TKikimrConfiguration::GetUseScalarHashJoinForMap() const {
+    return UseScalarHashJoinForMap.Get().GetOrElse(TTableServiceConfig::GetUseScalarHashJoinForMap());
+}
+
+bool TKikimrConfiguration::GetEnableNewRBOPhysicalStagePeephole() const {
+    return EnableNewRBOPhysicalStagePeephole.Get().GetOrElse(
+        TTableServiceConfig::GetEnableNewRBOPhysicalStagePeephole());
+}
+
 bool TKikimrConfiguration::GetUseKqpTasksGraphV2() const {
     return UseKqpTasksGraphV2.Get().GetOrElse(TTableServiceConfig::GetUseKqpTasksGraphV2());
+}
+
+bool TKikimrConfiguration::GetWindowFunctionsV2() const {
+    return WindowFunctionsV2.Get().GetOrElse(TTableServiceConfig::GetEnableWindowFunctionsV2());
+}
+
+bool TKikimrConfiguration::GetEnableNarrowWindowAggregateInput() const {
+    return EnableNarrowWindowAggregateInput.Get().GetOrElse(TTableServiceConfig::GetEnableNarrowWindowAggregateInput());
+}
+
+bool TKikimrConfiguration::GetEnableCsWriteAffinity() const {
+    return EnableCsWriteAffinity.Get().GetOrElse(false);
 }
 
 } // namespace NYql

@@ -1,12 +1,12 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     common.cpp
     decoder.cpp
     events.cpp
     fetcher.cpp
-    kqp_common.cpp
     initialization.cpp
+    kqp_common.cpp
     parsing.cpp
     request_features.cpp
 )
@@ -14,12 +14,14 @@ SRCS(
 GENERATE_ENUM_SERIALIZATION(kqp_common.h)
 
 PEERDIR(
+    contrib/libs/protobuf
+    library/cpp/json
+    library/cpp/json/writer
     ydb/core/base
     ydb/library/accessor
     ydb/library/actors/core
-    yql/essentials/core/expr_nodes
     ydb/public/api/protos
-    ydb/public/sdk/cpp/src/client/resources
+    yql/essentials/core/expr_nodes
 )
 
 END()

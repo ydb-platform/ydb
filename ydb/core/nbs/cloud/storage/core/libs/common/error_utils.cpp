@@ -14,12 +14,20 @@ NProto::TError TranslateError(
     if (errorResponse == NKikimrBlobStorage::NDDisk::TReplyStatus::UNKNOWN &&
         errorReason == CantAcquireDataErrorMessage)
     {
-        return MakeError(E_CANCELLED, errorReason);
+        return MakeCanNotAcquireDataError();
+    }
+    if (errorResponse == NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR &&
+        errorReason == CoordinatorFailedErrorMessage)
+    {
+        return MakeCoordinatorFailedError();
     }
     if (errorResponse == NKikimrBlobStorage::NDDisk::TReplyStatus::BLOCKED) {
         return MakeError(
             E_REJECTED,
             TString(TabletGenerationBlockedErrorMessage));
+    }
+    if (errorResponse == NKikimrBlobStorage::NDDisk::TReplyStatus::BROKEN) {
+        return MakeError(E_INVALID_STATE, TString(DeviceBrokenErrorMessage));
     }
 
     switch (flags) {

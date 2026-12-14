@@ -39,6 +39,7 @@ LIBRARY()
         storage_get.cpp
         storage_get_block.cpp
         storage_block.cpp
+        storage_assimilate.cpp
         storage_check_integrity.cpp
         storage_discover.cpp
         storage_range.cpp
@@ -48,7 +49,8 @@ LIBRARY()
     )
 
     PEERDIR(
-        ydb/core/blobstorage/vdisk/common
+        ydb/core/blobstorage/base
+        ydb/core/blobstorage/contracts
         ydb/core/blob_depot
         ydb/core/protos
         ydb/core/wrappers

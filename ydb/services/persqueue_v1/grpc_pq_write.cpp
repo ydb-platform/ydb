@@ -1,7 +1,8 @@
 #include "grpc_pq_write.h"
 
-#include <ydb/core/tx/scheme_board/cache.h>
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/tx/scheme_board/cache.h>
+
 #include <util/generic/queue.h>
 
 using namespace NActors;
@@ -26,7 +27,8 @@ IActor* CreatePQWriteService(const TActorId& schemeCache,
 
 TPQWriteService::TPQWriteService(const TActorId& schemeCache,
                              TIntrusivePtr<::NMonitoring::TDynamicCounters> counters, const ui32 maxSessions)
-    : SchemeCache(schemeCache)
+    : TBase(NKikimrServices::PQ_WRITE_PROXY)
+    , SchemeCache(schemeCache)
     , Counters(counters)
     , MaxSessions(maxSessions)
     , Enabled(false)
@@ -37,7 +39,7 @@ TPQWriteService::TPQWriteService(const TActorId& schemeCache,
 void TPQWriteService::Bootstrap(const TActorContext& ctx) {
     HaveClusters = !AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen(); // ToDo[migration]: switch to proper option
     if (HaveClusters) {
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::PERSQUEUE_CLUSTER_TRACKER, "TPQWriteService: send TEvClusterTracker::TEvSubscribe");
+        LOG_D("send TEvClusterTracker::TEvSubscribe");
 
         ctx.Send(NPQ::NClusterTracker::MakeClusterTrackerID(),
                  new NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe);
@@ -63,10 +65,23 @@ void TPQWriteService::Handle(NNetClassifier::TEvNetClassifier::TEvClassifierUpda
 
 
 void TPQWriteService::Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvClustersUpdate::TPtr& ev, const TActorContext& ctx) {
-    Y_ABORT_UNLESS(ev->Get()->ClustersList);
-    Y_ABORT_UNLESS(ev->Get()->ClustersList->Clusters.size());
+    YDB_LOG_ENSURE(ev->Get()->ClustersList,
+        {"localCluster", LocalCluster},
+        {"enabled", Enabled});
+    YDB_LOG_ENSURE(ev->Get()->ClustersList->Clusters.size(),
+        {"clusters", ev->Get()->ClustersList->Clusters.size()},
+        {"localCluster", LocalCluster},
+        {"enabled", Enabled});
 
     const auto& clusters = ev->Get()->ClustersList->Clusters;
+
+    ClustersListWithWriteOverrides = nullptr;
+    for (const auto& [accountName, accountClusters] : ev->Get()->ClustersList->Accounts) {
+        if (!accountClusters.ClusterClientWriteOverrides.empty()) {
+            ClustersListWithWriteOverrides = ev->Get()->ClustersList;
+            break;
+        }
+    }
 
     LocalCluster = "";
     Enabled = false;
@@ -102,8 +117,10 @@ void TPQWriteService::Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvCluster
     }
 
     if (!Enabled) {
+        NotifiedDisabledAccounts.clear();
         for (auto it = Sessions.begin(); it != Sessions.end(); ++it) {
-            Send(it->second, new TEvPQProxy::TEvDieCommand("cluster disabled", PersQueue::ErrorCode::CLUSTER_DISABLED));
+            Send(it->second, new TEvPQProxy::TEvDieCommand("cluster disabled", PersQueue::ErrorCode::CLUSTER_DISABLED,
+                ClustersListWithWriteOverrides));
         }
         return;
     }
@@ -121,18 +138,40 @@ void TPQWriteService::Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvCluster
                 const auto& createdAt = session.second;
                 if (createdAt <= closeUpToCreatedAt) {
                     const auto& workerID = Sessions[session.first];
-                    Send(workerID, new TEvPQProxy::TEvDieCommand(closeReason, PersQueue::ErrorCode::PREFERRED_CLUSTER_MISMATCHED));
+                    Send(workerID, new TEvPQProxy::TEvDieCommand(closeReason,
+                        PersQueue::ErrorCode::PREFERRED_CLUSTER_MISMATCHED, ClustersListWithWriteOverrides));
                 }
             }
         }
     }
+
+    THashSet<TString> disabledAccounts;
+    for (const auto& [accountName, accountClusters] : ev->Get()->ClustersList->Accounts) {
+        if (!LocalCluster) {
+            continue;
+        }
+        const auto writeOverride = accountClusters.ClusterClientWriteOverrides.find(*LocalCluster);
+        if (writeOverride != accountClusters.ClusterClientWriteOverrides.end() && !writeOverride->second) {
+            disabledAccounts.emplace(accountName);
+        }
+    }
+
+    for (const auto& disabledAccount : disabledAccounts) {
+        if (NotifiedDisabledAccounts.contains(disabledAccount)) {
+            continue;
+        }
+        for (auto it = Sessions.begin(); it != Sessions.end(); ++it) {
+            Send(it->second, new TEvPQProxy::TEvDieIfAccountDisabled(disabledAccount, "account disabled", PersQueue::ErrorCode::CLUSTER_DISABLED));
+        }
+    }
+    NotifiedDisabledAccounts = std::move(disabledAccounts);
 }
 
-void TPQWriteService::Handle(TEvPQProxy::TEvSessionSetPreferredCluster::TPtr& ev, const TActorContext& ctx) {
+void TPQWriteService::Handle(TEvPQProxy::TEvSessionSetPreferredCluster::TPtr& ev, const TActorContext&) {
     const auto& cookie = ev->Get()->Cookie;
     const auto& preferredCluster = ev->Get()->PreferredCluster;
     if (!Sessions.contains(cookie)) {
-        YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::PQ_WRITE_PROXY, "Got TEvSessionSetPreferredCluster message from session with cookie that is not in session collection",
+        LOG_E("Got TEvSessionSetPreferredCluster message from session with cookie that is not in session collection",
             {"cookie", cookie});
         return;
     }

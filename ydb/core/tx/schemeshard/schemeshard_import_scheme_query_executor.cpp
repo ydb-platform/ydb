@@ -4,7 +4,7 @@
 #include "schemeshard_private.h"
 
 #include <ydb/core/base/appdata_fwd.h>
-#include <ydb/core/kqp/common/events/events.h>
+#include <ydb/core/kqp/common/compilation/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 
@@ -13,13 +13,15 @@
 
 #include <library/cpp/time_provider/time_provider.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::IMPORT
+
 using namespace NKikimr::NKqp;
 
 namespace NKikimr::NSchemeShard {
 
 class TSchemeQueryExecutor: public TActorBootstrapped<TSchemeQueryExecutor> {
 
-    std::unique_ptr<TEvKqp::TEvCompileRequest> BuildCompileRequest() {
+    std::unique_ptr<NPrivateEvents::TEvCompileRequest> BuildCompileRequest() {
         UserToken.Reset(MakeIntrusive<NACLib::TUserToken>(""));
 
         TKqpQuerySettings querySettings(NKikimrKqp::EQueryType::QUERY_TYPE_SQL_GENERIC_QUERY);
@@ -40,20 +42,18 @@ class TSchemeQueryExecutor: public TActorBootstrapped<TSchemeQueryExecutor> {
 
         // TO DO: get default query timeout from the app config
         auto deadline = TAppData::TimeProvider->Now() + TDuration::Minutes(1);
-        TKqpCounters kqpCounters(AppData()->Counters, &TlsActivationContext->AsActorContext());
         IsInterestedInResult = std::make_shared<std::atomic<bool>>(true);
         UserRequestContext.Reset(MakeIntrusive<TUserRequestContext>());
 
-        return std::make_unique<TEvKqp::TEvCompileRequest>(
+        return std::make_unique<NPrivateEvents::TEvCompileRequest>(
             UserToken, // user token
             "", // client address
             Nothing(), // query uid in query cache
             query, // TKqpQueryId
             false, // keep in query cache
             true, // is query action prepare?
-            false, // per statement result
             deadline, // deadline
-            kqpCounters.GetDbCounters(Database), // db counters
+            nullptr, // db counters are supplied by the compile service
             GUCSettings, // GUC settings
             Nothing(), // application name
             IsInterestedInResult, // is still interested in result?
@@ -68,15 +68,15 @@ class TSchemeQueryExecutor: public TActorBootstrapped<TSchemeQueryExecutor> {
         Become(&TThis::StateExecute);
     }
 
-    void HandleCompileResponse(const TEvKqp::TEvCompileResponse::TPtr& ev) {
+    void HandleCompileResponse(const NPrivateEvents::TEvCompileResponse::TPtr& ev) {
         const auto* result = ev->Get()->CompileResult.get();
         if (!result) {
             return Finish(Ydb::StatusIds::GENERIC_ERROR, "empty compile response");
         }
 
-        LOG_D("TSchemeQueryExecutor HandleCompileResponse"
-            << ", self: " << SelfId()
-            << ", status: " << result->Status;
+        YDB_LOG_DEBUG("TSchemeQueryExecutor HandleCompileResponse",
+            {"self", SelfId()},
+            {"status", result->Status},
         );
 
         if (result->Status != Ydb::StatusIds::SUCCESS) {
@@ -114,18 +114,25 @@ class TSchemeQueryExecutor: public TActorBootstrapped<TSchemeQueryExecutor> {
     }
 
     void Finish(Ydb::StatusIds::StatusCode status, std::variant<TString, NKikimrSchemeOp::TModifyScheme> result) {
-        auto logMessage = TStringBuilder() << "TSchemeQueryExecutor Reply"
-            << ", self: " << SelfId()
-            << ", status: " << status;
-        LOG_I(logMessage);
+        YDB_LOG_INFO("TSchemeQueryExecutor Reply",
+            {"self", SelfId()},
+            {"status", status},
+        );
 
         std::visit([&]<typename T>(T& value) {
             if constexpr (std::is_same_v<T, TString>) {
-                logMessage << ", error: " << value;
+                YDB_LOG_DEBUG("TSchemeQueryExecutor Reply",
+                    {"self", SelfId()},
+                    {"status", status},
+                    {"error", value},
+                );
             } else if constexpr (std::is_same_v<T, NKikimrSchemeOp::TModifyScheme>) {
-                logMessage << ", prepared query: " << value.ShortDebugString().Quote();
+                YDB_LOG_DEBUG("TSchemeQueryExecutor Reply",
+                    {"self", SelfId()},
+                    {"status", status},
+                    {"preparedQuery", value.ShortDebugString().Quote()},
+                );
             }
-            LOG_D(logMessage);
             Send(ReplyTo, new TEvPrivate::TEvImportSchemeQueryResult(ImportId, ItemIdx, status, std::move(value)));
         }, result);
 
@@ -165,7 +172,7 @@ public:
 
     STATEFN(StateExecute) {
         switch (ev->GetTypeRewrite()) {
-            hFunc(TEvKqp::TEvCompileResponse, HandleCompileResponse);
+            hFunc(NPrivateEvents::TEvCompileResponse, HandleCompileResponse);
         default:
             return StateBase(ev);
         }
@@ -193,3 +200,5 @@ IActor* CreateSchemeQueryExecutor(NActors::TActorId replyTo, ui64 importId, ui32
 }
 
 } // NKikimr::NSchemeShard
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

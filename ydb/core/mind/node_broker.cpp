@@ -3,9 +3,11 @@
 
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/bridge.h>
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/nameservice.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/cms/console/config_helpers.h>
 #include <ydb/core/protos/counters_node_broker.pb.h>
 #include <ydb/core/protos/feature_flags.pb.h>
@@ -151,6 +153,8 @@ bool TNodeBroker::OnRenderAppHtmlPage(NMon::TEvRemoteHttpInfo::TPtr ev,
                 << "  MaxStaticNodeId: " << MaxStaticId << Endl
                 << "  MaxDynamicNodeId: " << MaxDynamicId << Endl
                 << "  EpochDuration: " << Committed.EpochDuration << Endl
+                << "  LeaseDuration: " << Committed.LeaseDuration << Endl
+                << "  EnableNodeBrokerLongLease: " << (EnableLongLease ? "true" : "false") << Endl
                 << "  StableNodeNamePrefix: " << Committed.StableNodeNamePrefix << Endl
                 << "  BannedIds:";
             for (auto &pr : Committed.BannedIds)
@@ -232,6 +236,7 @@ void TNodeBroker::TState::ClearState()
     Nodes.clear();
     ExpiredNodes.clear();
     RemovedNodes.clear();
+    DeadNodesCount = 0;
     Hosts.clear();
 
     RecomputeFreeIds();
@@ -295,6 +300,9 @@ void TNodeBroker::TState::AddNode(const TNodeInfo &info)
             }
             Hosts.emplace(std::make_tuple(info.Host, info.Address, info.Port), info.NodeId);
             Nodes.emplace(info.NodeId, info);
+            if (info.Liveness == ENodeLiveness::Dead) {
+                ++DeadNodesCount;
+            }
             break;
         case ENodeState::Expired:
             YDB_LOG_DEBUG_CTX(TActorContext::AsActorContext(), "TNodeBroker::AddNode: added expired node",
@@ -329,6 +337,9 @@ void TNodeBroker::TState::ExtendLease(TNodeInfo &node)
     node.ExpireV2 = Epoch.NextEnd + LeaseDuration;
 
     node.AliveUntil = Epoch.NextEnd;
+    if (node.Liveness == ENodeLiveness::Dead) {
+        --DeadNodesCount;
+    }
     node.Liveness = ENodeLiveness::Alive;
 
     YDB_LOG_DEBUG_CTX(TActorContext::AsActorContext(), "TNodeBroker::ExtendLease: extended node lease",
@@ -348,6 +359,9 @@ void TNodeBroker::TState::FixNodeId(TNodeInfo &node)
     node.ExpireV2 = TInstant::Max();
 
     node.AliveUntil = TInstant::Max();
+    if (node.Liveness == ENodeLiveness::Dead) {
+        --DeadNodesCount;
+    }
     node.Liveness = ENodeLiveness::Alive;
 
     YDB_LOG_DEBUG_CTX(TActorContext::AsActorContext(), "TNodeBroker::FixNodeId: fixed node ID",
@@ -506,7 +520,7 @@ void TNodeBroker::FillNodeInfo(const TNodeInfo &node,
     info.SetAddress(node.Address);
     info.SetExpire(node.Expire.GetValue());
     info.SetExpireV2(node.ExpireV2.GetValue());
-    info.SetLiveness(static_cast<ui32>(node.Liveness));
+    info.SetLiveness(static_cast<NKikimrNodeBroker::ELiveness>(node.Liveness));
     node.Location.Serialize(info.MutableLocation(), false);
     FillNodeName(node.SlotIndex, info);
 }
@@ -522,18 +536,15 @@ void TNodeBroker::FillNodeName(const std::optional<ui32> &slotIndex,
 
 void TNodeBroker::TState::ComputeNextEpochDiff(TStateDiff &diff)
 {
-    if (Self->EnableLongLease) {
-        for (auto &pr : Nodes) {
-            if (pr.second.AliveUntil <= Epoch.End && pr.second.Liveness == ENodeLiveness::Alive) {
-                diff.NodesToMakeDead.push_back(pr.first);
-            }
-        }
-    }
-
     for (auto &pr : Nodes) {
         auto expire = Self->EnableLongLease ? pr.second.ExpireV2 : pr.second.Expire;
-        if (expire <= Epoch.End)
+        if (expire <= Epoch.End) {
             diff.NodesToExpire.push_back(pr.first);
+        } else if (Self->EnableLongLease
+                   && pr.second.AliveUntil <= Epoch.End
+                   && pr.second.Liveness == ENodeLiveness::Alive) {
+            diff.NodesToMakeDead.push_back(pr.first);
+        }
     }
 
     for (auto &pr : ExpiredNodes)
@@ -559,6 +570,9 @@ void TNodeBroker::TState::ApplyStateDiff(const TStateDiff &diff)
             {"nodeId", it->second.IdString()});
 
         Hosts.erase(std::make_tuple(it->second.Host, it->second.Address, it->second.Port));
+        if (it->second.Liveness == ENodeLiveness::Dead) {
+            --DeadNodesCount;
+        }
         it->second.State = ENodeState::Expired;
         it->second.Version = diff.NewEpoch.Version;
         ExpiredNodes.emplace(id, std::move(it->second));
@@ -572,6 +586,9 @@ void TNodeBroker::TState::ApplyStateDiff(const TStateDiff &diff)
         LOG_DEBUG_S(TActorContext::AsActorContext(), NKikimrServices::NODE_BROKER,
                     LogPrefix() << " Node " << it->second.IdString() << " is marked as dead");
 
+        if (it->second.Liveness != ENodeLiveness::Dead) {
+            ++DeadNodesCount;
+        }
         it->second.Liveness = ENodeLiveness::Dead;
         it->second.Version = diff.NewEpoch.Version;
     }
@@ -843,6 +860,7 @@ void TNodeBroker::UpdateCommittedStateCounters() {
     TabletCounters->Simple()[COUNTER_ACTIVE_NODES].Set(Committed.Nodes.size());
     TabletCounters->Simple()[COUNTER_EXPIRED_NODES].Set(Committed.ExpiredNodes.size());
     TabletCounters->Simple()[COUNTER_REMOVED_NODES].Set(Committed.RemovedNodes.size());
+    TabletCounters->Simple()[COUNTER_DEAD_NODES].Set(Committed.DeadNodesCount);
     TabletCounters->Simple()[COUNTER_EPOCH_VERSION].Set(Committed.Epoch.Version);
 }
 
@@ -1142,6 +1160,29 @@ TNodeBroker::TDbChanges TNodeBroker::TDirtyState::DbLoadState(TTransactionContex
         }
         if (dbChanges.Merge(DbMigrateNodesV2()); !dbChanges.Ready) {
             return dbChanges;
+        }
+    }
+
+    if (!AppData()->BridgeModeEnabled) {
+        // piles are not used without bridge mode; the cluster prepared for bridge mode has been rolled back, and nodes
+        // registered then (or restarted with the pile name before this NodeBroker was) lose their pile names, so that
+        // they don't keep them through lease extensions and block the nodes when the cluster is prepared again
+        THashSet<ui32> updated(dbChanges.NewVersionUpdateNodes.begin(), dbChanges.NewVersionUpdateNodes.end());
+        for (auto *nodes : {&Nodes, &ExpiredNodes}) {
+            for (auto& [id, node] : *nodes) {
+                if (!node.Location.GetBridgePileName()) {
+                    continue;
+                }
+                YDB_LOG_NOTICE_CTX(ctx, "TNodeBroker::DbLoadState: dropping pile name of the node without bridge mode",
+                    {"dbLogPrefix", DbLogPrefix()},
+                    {"nodeId", id},
+                    {"location", node.Location});
+                node.Location = WithBridgePileName(node.Location, std::nullopt);
+                node.Version = Epoch.Version + 1;
+                if (updated.insert(id).second) {
+                    dbChanges.NewVersionUpdateNodes.push_back(id);
+                }
+            }
         }
     }
 
@@ -1618,6 +1659,7 @@ void TNodeBroker::Handle(TEvNodeBroker::TEvRegistrationRequest::TPtr &ev,
         NActors::TScopeId ScopeId;
         TSubDomainKey ServicedSubDomain;
         TString Error;
+        TBridgeInfo::TPtr BridgeInfo;
 
     public:
         static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
@@ -1630,30 +1672,49 @@ void TNodeBroker::Handle(TEvNodeBroker::TEvRegistrationRequest::TPtr &ev,
         {}
 
         void Bootstrap(const TActorContext& ctx) {
+            if (AppData()->BridgeModeEnabled) {
+                // pile names are resolved against pile registry of the cluster, which comes from the storage config
+                Become(&TThis::StateWaitStorageConfig);
+                Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenQueryStorageConfig(false),
+                    IEventHandle::FlagTrackDelivery);
+            } else {
+                // a pile name without bridge mode is refused when registering, unless the node has it already (the
+                // node then still runs with the bridge config the cluster was prepared for bridge mode with)
+                ResolveTenant(ctx);
+            }
+        }
+
+        std::optional<TString> GetBridgePileName() const {
+            return TNodeLocation(Ev->Get()->Record.GetLocation()).GetBridgePileName();
+        }
+
+        void CheckBridgePile(const TActorContext& ctx) {
+            const auto bridgePileName = GetBridgePileName();
+            const bool resolved = BridgeInfo
+                ? static_cast<bool>(BridgeInfo->ResolvePile(bridgePileName))
+                : NBridge::ResolvePileIndex(AppData()->BridgeConfig, bridgePileName).has_value();
+            if (!resolved && bridgePileName) {
+                Error = TStringBuilder() << "Incorrect bridge pile name " << *bridgePileName;
+            } else if (!resolved) {
+                // pile name may be omitted only when there is implicit pile (for cluster converted from non-bridged one)
+                Error = "Bridge pile not specified while bridge mode is enabled";
+            }
+            ResolveTenant(ctx);
+        }
+
+        void Handle(TEvNodeWardenStorageConfig::TPtr& ev, const TActorContext& ctx) {
+            BridgeInfo = std::move(ev->Get()->BridgeInfo);
+            CheckBridgePile(ctx);
+        }
+
+        void HandleStorageConfigUndelivered(const TActorContext& ctx) {
+            CheckBridgePile(ctx);
+        }
+
+        void ResolveTenant(const TActorContext& ctx) {
             Become(&TThis::StateFunc);
 
             auto& record = Ev->Get()->Record;
-
-            if (const auto& bridgePileName = TNodeLocation(record.GetLocation()).GetBridgePileName()) {
-                if (AppData()->BridgeModeEnabled) {
-                    const auto& bridge = AppData()->BridgeConfig;
-                    const auto& piles = bridge.GetPiles();
-                    bool found = false;
-                    for (int i = 0; i < piles.size(); ++i) {
-                        if (piles[i].GetName() == *bridgePileName) {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found) {
-                        Error = TStringBuilder() << "Incorrect bridge pile name " << *bridgePileName;
-                    }
-                } else {
-                    Error = "Bridge pile specified while bridge mode is disabled";
-                }
-            } else if (AppData()->BridgeModeEnabled) {
-                Error = "Bridge pile not specified while bridge mode is enabled";
-            }
 
             if (record.HasPath()) {
                 auto req = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
@@ -1706,9 +1767,15 @@ void TNodeBroker::Handle(TEvNodeBroker::TEvRegistrationRequest::TPtr &ev,
                 {"scopeId", ScopeIdToString(ScopeId)},
                 {"servicedSubDomain", ServicedSubDomain});
 
-            Send(ReplyTo, new TEvPrivate::TEvResolvedRegistrationRequest(Ev, ScopeId, ServicedSubDomain, std::move(Error)));
+            Send(ReplyTo, new TEvPrivate::TEvResolvedRegistrationRequest(Ev, ScopeId, ServicedSubDomain, std::move(Error),
+                std::move(BridgeInfo)));
             Die(ctx);
         }
+
+        STRICT_STFUNC(StateWaitStorageConfig, {
+            HFunc(TEvNodeWardenStorageConfig, Handle)
+            CFunc(TEvents::TSystem::Undelivered, HandleStorageConfigUndelivered)
+        })
 
         STRICT_STFUNC(StateFunc, {
             HFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle)
@@ -1868,19 +1935,32 @@ TStringBuf TNodeBroker::TDirtyState::DbLogPrefix() const {
     return "[DB]";
 }
 
+TNodeLocation TNodeBroker::WithBridgePileName(const TNodeLocation& location, const std::optional<TString>& pileName) {
+    NActorsInterconnect::TNodeLocation proto;
+    location.Serialize(&proto, false);
+    if (pileName) {
+        proto.SetBridgePileName(*pileName);
+    } else {
+        proto.ClearBridgePileName();
+    }
+    return TNodeLocation(proto);
+}
+
 TNodeBroker::TNodeInfo::TNodeInfo(ui32 nodeId, ENodeState state, ui64 version, const TNodeInfoSchema& schema)
     : TEvInterconnect::TNodeInfo(nodeId, schema.GetAddress(), schema.GetHost(),
                                  schema.GetResolveHost(), schema.GetPort(),
                                  TNodeLocation(schema.GetLocation()))
     , Lease(schema.GetLease())
     , Expire(TInstant::MicroSeconds(schema.GetExpire()))
-    , ExpireV2(TInstant::MicroSeconds(schema.GetExpireV2()))
+    , ExpireV2(Max(TInstant::MicroSeconds(schema.GetExpire()),
+                   TInstant::MicroSeconds(schema.GetExpireV2())))
     , AuthorizedByCertificate(schema.GetAuthorizedByCertificate())
     , SlotIndex(schema.GetSlotIndex())
     , ServicedSubDomain(schema.GetServicedSubDomain())
     , State(state)
     , Version(version)
-    , AliveUntil(TInstant::MicroSeconds(schema.GetAliveUntil()))
+    , AliveUntil(Max(TInstant::MicroSeconds(schema.GetExpire()),
+                     TInstant::MicroSeconds(schema.GetAliveUntil())))
     , Liveness(static_cast<ENodeLiveness>(schema.GetLiveness()))
 {}
 
@@ -1954,7 +2034,7 @@ TNodeInfoSchema TNodeBroker::TNodeInfo::SerializeToSchema() const {
     serialized.SetExpire(Expire.MicroSeconds());
     serialized.SetExpireV2(ExpireV2.MicroSeconds());
     serialized.SetAliveUntil(AliveUntil.MicroSeconds());
-    serialized.SetLiveness(static_cast<ui32>(Liveness));
+    serialized.SetLiveness(static_cast<NKikimrNodeBroker::ELiveness>(Liveness));
     Location.Serialize(serialized.MutableLocation(), false);
     serialized.MutableServicedSubDomain()->CopyFrom(ServicedSubDomain);
     if (SlotIndex.has_value()) {
@@ -1979,7 +2059,7 @@ bool TNodeBroker::TDbChanges::HasNodeUpdates() const {
 }
 
 TNodeBroker::TNodeBroker(const TActorId &tablet, TTabletStorageInfo *info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
         , Dirty(this)
         , Committed(this)

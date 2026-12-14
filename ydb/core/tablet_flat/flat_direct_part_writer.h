@@ -8,9 +8,8 @@
 #include "flat_part_laid.h"
 #include "flat_part_screen.h"
 #include "flat_part_store.h"
-#include "flat_sausagecache.h"
 #include "flat_sausage_chop.h"
-#include "shared_cache_pages.h"
+#include "flat_transaction_pages.h"
 #include "shared_sausagecache.h"
 #include "util_fmt_abort.h"
 
@@ -35,6 +34,7 @@ namespace NTabletFlatExecutor {
         NTable::NPage::TConf Layout;
         NWriter::TConf Writer;
         NTable::TEpoch Epoch = NTable::TEpoch::Zero();
+        NKikimrBlobStorage::TDataKind::E DataKind = NKikimrBlobStorage::TDataKind::USER;
     };
 
     /**
@@ -80,7 +80,7 @@ namespace NTabletFlatExecutor {
             , Scheme(std::move(scheme))
         {
             Bundle = new TBundle(Mask_, Cfg.Writer);
-            SharedCachePages = AppData()->SharedCachePages.Get();
+            PageCache = GetWrittenPageCache();
         }
 
         const TLogoBlobID& Mask() const noexcept { return Mask_; }
@@ -88,6 +88,8 @@ namespace NTabletFlatExecutor {
 
         bool HasError() const noexcept { return Failed; }
         const TString& Error() const noexcept { return ErrorText; }
+        const TVector<ui32>& GetYellowMoveChannels() const noexcept { return YellowMoveChannels; }
+        const TVector<ui32>& GetYellowStopChannels() const noexcept { return YellowStopChannels; }
 
         // Backpressure: false means the owner should wait for in-flight puts to
         // complete (TEvPutResult) before feeding more rows.
@@ -217,6 +219,10 @@ namespace NTabletFlatExecutor {
                     SeenYellowStopChannels[channel] = true;
                     YellowStopChannels.push_back(channel);
                 }
+                // Keep the channels available to the owner on failure, and stop
+                // before draining any more queued blobs.
+                Fail(TStringBuilder() << "Cannot write direct part: out of disk space (yellow stop) on channel " << channel);
+                return;
             }
 
             Cfg.Writer.ChannelsShares.Update(channel, msg.ApproximateFreeSpaceShare);
@@ -252,39 +258,20 @@ namespace NTabletFlatExecutor {
             for (auto &res : Results) {
                 Y_ENSURE(res.PageCollections, "Direct write produced a part without page collections");
 
-                TVector<TIntrusivePtr<TPrivatePageCache::TPageCollection>> pageCollections;
-                for (auto& pageCollection : res.PageCollections) {
-                    auto resultingPageCollection = MakeIntrusive<NTable::TLoader::TPageCollection>(pageCollection.PageCollection);
-                    auto saveCompactedPages = MakeHolder<NSharedCache::TEvSaveCompactedPages>(pageCollection.PageCollection);
-                    auto gcList = SharedCachePages->GCList;
-                    auto addPage = [&saveCompactedPages, &pageCollection, &resultingPageCollection, &gcList]
-                        (NPageCollection::TLoadedPage& loadedPage, bool sticky) {
-                        auto pageId = loadedPage.PageId;
-                        auto pageSize = pageCollection.PageCollection->Page(pageId).Size;
-                        auto sharedPage = MakeIntrusive<TPage>(pageId, pageSize, nullptr);
-                        sharedPage->ProvideBody(std::move(loadedPage.Data));
-                        saveCompactedPages->Pages.push_back(sharedPage);
-                        if (sticky) {
-                            resultingPageCollection->AddStickyPage(pageId, TSharedPageRef::MakeUsed(std::move(sharedPage), gcList));
-                        } else {
-                            resultingPageCollection->AddPage(pageId, TSharedPageRef::MakeUsed(std::move(sharedPage), gcList));
-                        }
-                    };
-                    for (auto &page : pageCollection.StickyPages) {
-                        addPage(page, true);
-                    }
-                    for (auto &page : pageCollection.RegularPages) {
-                        addPage(page, false);
-                    }
+                auto environment = PageCache.AddWrittenPages(res.PageCollections, [&ctx](THolder<IEventBase> event) {
+                    ctx.Send(MakeSharedPageCacheId(), event.Release());
+                });
 
-                    ctx.Send(MakeSharedPageCacheId(), saveCompactedPages.Release());
+                TVector<NTable::TPageCollectionComponents> comps(res.PageCollections.size());
+                NTable::TPartComponents parts{
+                    .PageCollectionComponents = std::move(comps),
+                    .Opaque = std::move(res.Overlay),
+                    .Epoch = NTable::TEpoch::Max(),
+                };
 
-                    pageCollections.push_back(std::move(resultingPageCollection));
-                }
+                NTable::TLoader loader(std::move(environment), std::move(parts));
 
-                NTable::TLoader loader(std::move(pageCollections), { }, std::move(res.Overlay));
-
-                auto fetch = loader.Run({.PreloadIndex = false, .PreloadData = false});
+                auto fetch = loader.Run({.PreloadIndex = false, .PreloadData = false, .PreferBTreeIndex = true});
                 Y_ENSURE(!fetch, "Just written part needs to load page collection pages");
 
                 result->Parts.push_back(loader.Result());
@@ -351,6 +338,7 @@ namespace NTabletFlatExecutor {
                 .HandleClass = NKikimrBlobStorage::AsyncBlob,
                 .Tactic = TEvBlobStorage::TEvPut::ETactic::TacticMaxThroughput,
                 .WriteSource = TWriteSource::FlatCompactionPut,
+                .DataKind = Cfg.DataKind,
                 .ExternalRelevanceWatcher = RelevanceTracker,
             });
 
@@ -367,7 +355,7 @@ namespace NTabletFlatExecutor {
         TAutoPtr<TPartWriter> Writer;
         NTable::TWriteStats WriteStats;
         TVector<TBundle::TResult> Results;
-        NSharedCache::TSharedCachePages *SharedCachePages = nullptr;
+        TWrittenPageCache PageCache;
 
         TOwnedCellVec PrevKey;
         bool HavePrevKey = false;

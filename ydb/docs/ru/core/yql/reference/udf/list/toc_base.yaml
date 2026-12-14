@@ -3,6 +3,7 @@ items:
   href: index.md
 - { name: DateTime,               href: datetime.md }
 - { name: Digest,                 href: digest.md }
+- { name: DigestAggregate,        href: digest-aggregate.md, when: backend_name == "YDB" }
 - { name: Histogram,              href: histogram.md }
 - { name: Hyperscan,              href: hyperscan.md }
 - { name: Ip,                     href: ip.md }
@@ -13,6 +14,7 @@ items:
 - { name: PostgreSQL,             href: postgres.md }
 - { name: Roaring,                href: roaring.md }
 - { name: Re2,                    href: re2.md }
+- { name: SimplePg,               href: simple_pg.md }
 - { name: String,                 href: string.md }
 - { name: Unicode,                href: unicode.md }
 - { name: Url,                    href: url.md }

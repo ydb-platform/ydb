@@ -386,6 +386,7 @@ struct TSkiffFormatConfig
     : public NYTree::TYsonStruct
 {
     NYTree::IMapNodePtr SkiffSchemaRegistry;
+    NYTree::IMapNodePtr AvroSchemaRegistry;
     NYTree::IListNodePtr TableSkiffSchemas;
 
     // This is temporary configuration until we support schema on mapreduce operations fully.
@@ -397,25 +398,6 @@ struct TSkiffFormatConfig
 };
 
 DEFINE_REFCOUNTED_TYPE(TSkiffFormatConfig)
-
-////////////////////////////////////////////////////////////////////////////////
-
-struct TYamlFormatConfig
-    : public NYTree::TYsonStruct
-{
-    //! Write explicit tag "!yt/uint64" for uint64 data type.
-    //! Use this option if you want to preserve information about
-    //! the original YT type (without it, numbers in range [0, 2^63-1]
-    //! will always be written as integers).
-    //! Option has no effect for parsing.
-    bool WriteUintTag;
-
-    REGISTER_YSON_STRUCT(TYamlFormatConfig);
-
-    static void Register(TRegistrar registrar);
-};
-
-DEFINE_REFCOUNTED_TYPE(TYamlFormatConfig)
 
 ////////////////////////////////////////////////////////////////////////////////
 

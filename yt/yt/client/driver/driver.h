@@ -10,6 +10,8 @@
 
 #include <yt/yt/client/signature/public.h>
 
+#include <yt/yt/core/actions/public.h>
+
 #include <yt/yt/core/concurrency/async_stream.h>
 
 #include <yt/yt/core/misc/error.h>
@@ -23,6 +25,8 @@
 #include <yt/yt/core/yson/writer.h>
 
 #include <yt/yt/core/ytree/public.h>
+
+#include <library/cpp/yt/logging/tag.h>
 
 namespace NYT::NDriver {
 
@@ -69,7 +73,7 @@ struct TDriverRequest
     std::optional<std::string> ServiceTicket;
 
     //! Additional logging tags.
-    std::optional<std::string> LoggingTags;
+    NLogging::TLoggingTagList LoggingTags;
 
     //! Provides means to return arbitrary structured data from any command.
     //! Must be filled before writing data to output stream.
@@ -166,12 +170,13 @@ DEFINE_REFCOUNTED_TYPE(IDriver)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! If |heavyCommandInvoker| is non-null, heavy commands are executed via it instead of the connection invoker.
 IDriverPtr CreateDriver(
     NApi::IConnectionPtr connection,
     TDriverConfigPtr config,
-    NSignature::ISignatureValidatorPtr signatureValidator);
+    NSignature::ISignatureValidatorPtr signatureValidator,
+    IInvokerPtr heavyCommandInvoker = nullptr);
 
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NDriver
-

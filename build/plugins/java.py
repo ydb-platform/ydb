@@ -3,9 +3,11 @@ import ymake
 import json
 import os
 import base64
+import re
 
 DELIM = '================================'
 CONTRIB_JAVA_PREFIX = 'contrib/java/'
+NULLAWAY_CONTRIB_DIR = 'contrib/java/com/uber/nullaway/nullaway'
 
 
 def split_args(s):  # TODO quotes, escapes
@@ -39,7 +41,7 @@ def extract_macro_calls2(unit, macro_value_name):
 
 
 @ymake.macro
-def JAVA_MODULE(unit: ymake.Unit, *args: tuple[str, ...]):
+def JAVA_MODULE(unit: ymake.Unit, *args: str):
     args_delim = unit.get('ARGS_DELIM')
 
     if unit.get('YA_IDE_IDEA') != 'yes':
@@ -138,18 +140,34 @@ def JAVA_MODULE(unit: ymake.Unit, *args: tuple[str, ...]):
 
     data = {k: v for k, v in data.items() if v}
 
+    _dump_java_module(unit, data)
+
+
+@ymake.macro
+def JAVA_RUNTIME_MODULE(unit: ymake.Unit, *args: str):
+    if unit.get('YA_IDE_IDEA') == 'yes':
+        _dump_java_module(
+            unit,
+            {
+                'PATH': unit.path(),
+                'RUNTIME_MANAGED_PEERS_CLOSURE': '${MANAGED_PEERS_CLOSURE}',
+            },
+        )
+
+
+def _dump_java_module(unit, data):
     dart = 'JAVA_DART: ' + base64.b64encode(json.dumps(data).encode('utf-8')).decode('utf-8') + '\n' + DELIM + '\n'
     unit.set_property(['JAVA_DART_DATA', dart])
 
 
 @ymake.macro
-def _ADD_JAVA_STYLE_CHECKS(unit: ymake.Unit, *args: tuple[str, ...]):
+def _ADD_JAVA_STYLE_CHECKS(unit: ymake.Unit, *args: str):
     if unit.get('LINT_LEVEL_VALUE') != "none" and common.get_no_lint_value(unit) != 'none':
         unit.onadd_check(['JAVA_STYLE', unit.get('LINT_LEVEL_VALUE')] + list(args))
 
 
 @ymake.macro
-def _ADD_KOTLIN_STYLE_CHECKS(unit: ymake.Unit, *args: tuple[str, ...]):
+def _ADD_KOTLIN_STYLE_CHECKS(unit: ymake.Unit, *args: str):
     """
     ktlint can be disabled using NO_LINT() and NO_LINT(ktlint)
     """
@@ -159,7 +177,7 @@ def _ADD_KOTLIN_STYLE_CHECKS(unit: ymake.Unit, *args: tuple[str, ...]):
 
 
 @ymake.macro
-def _ADD_CLASSPATH_CLASH_CHECK(unit: ymake.Unit, *args: tuple[str, ...]):
+def _ADD_CLASSPATH_CLASH_CHECK(unit: ymake.Unit, *args: str):
     jdeps_val = (unit.get('CHECK_JAVA_DEPS_VALUE') or '').lower()
     if jdeps_val and jdeps_val not in ('yes', 'no', 'strict'):
         ymake.report_configure_error('CHECK_JAVA_DEPS: "yes", "no" or "strict" required')
@@ -168,7 +186,7 @@ def _ADD_CLASSPATH_CLASH_CHECK(unit: ymake.Unit, *args: tuple[str, ...]):
 
 
 @ymake.macro
-def _ADD_CLASSPATH_CLASH_CHECK_IF_UBERJAR(unit: ymake.Unit, *args: tuple[str, ...]):
+def _ADD_CLASSPATH_CLASH_CHECK_IF_UBERJAR(unit: ymake.Unit, *args: str):
     uberjar_val = (unit.get('MAKE_UBERJAR_VALUE') or '').lower()
     if uberjar_val and uberjar_val not in ('yes', 'no'):
         ymake.report_configure_error('MAKE_UBERJAR: "yes" or "no" required')
@@ -177,7 +195,7 @@ def _ADD_CLASSPATH_CLASH_CHECK_IF_UBERJAR(unit: ymake.Unit, *args: tuple[str, ..
 
 
 @ymake.macro
-def _ADD_CLASSPATH_CLASH_CHECK_IF_NOT_UBERJAR(unit: ymake.Unit, *args: tuple[str, ...]):
+def _ADD_CLASSPATH_CLASH_CHECK_IF_NOT_UBERJAR(unit: ymake.Unit, *args: str):
     uberjar_val = (unit.get('MAKE_UBERJAR_VALUE') or '').lower()
     if uberjar_val and uberjar_val not in ('yes', 'no'):
         ymake.report_configure_error('MAKE_UBERJAR: "yes" or "no" required')
@@ -186,7 +204,7 @@ def _ADD_CLASSPATH_CLASH_CHECK_IF_NOT_UBERJAR(unit: ymake.Unit, *args: tuple[str
 
 
 @ymake.macro
-def _ADD_DETEKT_REPORT_CHECK(unit: ymake.Unit, *args: tuple[str, ...]):
+def _ADD_DETEKT_REPORT_CHECK(unit: ymake.Unit, *args: str):
     if unit.get('WITH_KOTLIN_VALUE') == 'yes' and unit.get('WITH_KOTLINC_PLUGIN_DETEKT') == 'yes':
         unit.onadd_check(['detekt.report'] + list(args))
 
@@ -195,26 +213,24 @@ def _ADD_DETEKT_REPORT_CHECK(unit: ymake.Unit, *args: tuple[str, ...]):
 
 
 @ymake.macro
-def _CHECK_JAVA_SRCDIR(unit: ymake.Unit, *args: tuple[str, ...]):
+def _CHECK_JAVA_SRCDIR(unit: ymake.Unit, *args: str):
     args = list(args)
     if 'SKIP_CHECK_SRCDIR' in args:
         return
     for arg in args:
         if '$' not in arg:
             arc_srcdir = os.path.join(unit.get('MODDIR'), arg)
-            abs_srcdir = unit.resolve(os.path.join("$S/", arc_srcdir))
-            if not os.path.exists(abs_srcdir) or not os.path.isdir(abs_srcdir):
-                unit.onsrcdir(os.path.join('${ARCADIA_ROOT}', arc_srcdir))
+            srcdir_arg = os.path.join('${ARCADIA_ROOT}', arc_srcdir).replace(os.sep, '/')
+            unit.oncheck_srcdir(srcdir_arg)
             return
         srcdir = common.resolve_common_const(unit.resolve_arc_path(arg))
         if srcdir and srcdir.startswith('$S'):
-            abs_srcdir = unit.resolve(srcdir)
-            if not os.path.exists(abs_srcdir) or not os.path.isdir(abs_srcdir):
-                unit.onsrcdir(os.path.join('${ARCADIA_ROOT}', srcdir[3:]))
+            srcdir_arg = os.path.join('${ARCADIA_ROOT}', srcdir[3:]).replace(os.sep, '/')
+            unit.oncheck_srcdir(srcdir_arg)
 
 
 @ymake.macro
-def _FILL_JAR_COPY_RESOURCES_CMD(unit: ymake.Unit, *args: tuple[str, ...]):
+def _FILL_JAR_COPY_RESOURCES_CMD(unit: ymake.Unit, *args: str):
     if len(args) == 4:
         varname, srcdir, base_classes_dir, reslist = tuple(args)
         package = ''
@@ -229,7 +245,7 @@ def _FILL_JAR_COPY_RESOURCES_CMD(unit: ymake.Unit, *args: tuple[str, ...]):
 
 
 @ymake.macro
-def _FILL_JAR_GEN_SRCS(unit: ymake.Unit, *args: tuple[str, ...]):
+def _FILL_JAR_GEN_SRCS(unit: ymake.Unit, *args: str):
     varname, jar_type, srcdir, base_classes_dir, java_list, kt_list, res_list = tuple(args[0:7])
     resolved_srcdir = unit.resolve_arc_path(srcdir)
     if not resolved_srcdir.startswith('$') or resolved_srcdir.startswith('$S'):
@@ -253,7 +269,7 @@ def _FILL_JAR_GEN_SRCS(unit: ymake.Unit, *args: tuple[str, ...]):
 
 
 @ymake.macro
-def _CHECK_RUN_JAVA_PROG_CLASSPATH(unit: ymake.Unit, *args: tuple[str, ...]):
+def _CHECK_RUN_JAVA_PROG_CLASSPATH(unit: ymake.Unit, *args: str):
     if len(args) != 1:
         ymake.report_configure_error(
             'multiple CLASSPATH elements in RUN_JAVA_PROGRAM invocation no more supported. Use JAVA_RUNTIME_PEERDIR on the JAVA_PROGRAM module instead'
@@ -313,13 +329,13 @@ def parse_words(words):
 
 
 @ymake.macro
-def GENERATE_SCRIPT(unit: ymake.Unit, *args: tuple[str, ...]):
+def GENERATE_SCRIPT(unit: ymake.Unit, *args: str):
     for out, tmpl, props in parse_words(list(args)):
         unit.on_add_gen_java_script([out, tmpl] + list(props))
 
 
 @ymake.macro
-def _JDK_VERSION_MACRO_CHECK(unit: ymake.Unit, *args: tuple[str, ...]):
+def _JDK_VERSION_MACRO_CHECK(unit: ymake.Unit, *args: str):
     if len(args) != 1:
         unit.message(["error", "Invalid syntax. Single argument required."])
     jdk_version = args[0]
@@ -332,6 +348,7 @@ def _JDK_VERSION_MACRO_CHECK(unit: ymake.Unit, *args: tuple[str, ...]):
         '24',
         '25',
         '26',
+        '27',
     )
     if jdk_version not in available_versions:
         ymake.report_configure_error(
@@ -344,6 +361,118 @@ def _JDK_VERSION_MACRO_CHECK(unit: ymake.Unit, *args: tuple[str, ...]):
             ". For more info see https://clubs.at.yandex-team.ru/arcadia/28543"
         )
         ymake.report_configure_error(msg)
+
+
+@ymake.macro
+def _CHECK_NULLAWAY_VERSION_ARGS(unit: ymake.Unit, *args: str):
+    if len(args) > 1:
+        ymake.report_configure_error('USE_NULLAWAY([Version]) accepts at most one version')
+    elif args and not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', args[0]):
+        ymake.report_configure_error(f'USE_NULLAWAY: expected a version in major.minor.patch format, got {args[0]!r}')
+
+
+@ymake.macro
+def _CHECK_NULLAWAY(unit: ymake.Unit, *args: str):
+    if not unit.enabled('USE_NULLAWAY_VALUE'):
+        return
+
+    if unit.get('ERROR_PRONE_VALUE') != 'yes':
+        ymake.report_configure_error('USE_NULLAWAY() requires USE_ERROR_PRONE()')
+        return
+
+    if unit.enabled('USE_SYSTEM_ERROR_PRONE'):
+        ymake.report_configure_error(
+            'USE_NULLAWAY: NullAway is not available with USE_SYSTEM_ERROR_PRONE, '
+            'its version is paired with the Error Prone version from java.conf'
+        )
+        return
+
+    version = unit.get_subst('NULLAWAY_REAL_VERSION')
+    if not version:
+        ymake.report_configure_error(
+            'USE_NULLAWAY: no NullAway version for JDK {}, see the Error Prone ladder in java.conf'.format(
+                unit.get('JDK_REAL_VERSION') or '<unset>'
+            )
+        )
+        return
+
+    if not os.path.isdir(unit.resolve(os.path.join('$S', NULLAWAY_CONTRIB_DIR, version))):
+        ymake.report_configure_error(
+            'USE_NULLAWAY: {} is not in Arcadia, import it into {} first'.format(version, NULLAWAY_CONTRIB_DIR)
+        )
+        return
+
+    nullaway_version = tuple(map(int, version.split('.')))
+    minimum_error_prone = None
+    if nullaway_version >= (0, 13, 0):
+        minimum_error_prone = (2, 36, 0)
+    elif nullaway_version >= (0, 11, 0):
+        minimum_error_prone = (2, 14, 0)
+    elif nullaway_version == (0, 10, 20):
+        minimum_error_prone = (2, 24, 0)
+    elif nullaway_version >= (0, 10, 15):
+        minimum_error_prone = (2, 10, 0)
+
+    error_prone_version = unit.get('ERROR_PRONE_VERSION')
+    error_prone = tuple(map(int, error_prone_version.split('.'))) if error_prone_version else ()
+    if error_prone and minimum_error_prone and error_prone < minimum_error_prone:
+        ymake.report_configure_error(
+            'USE_NULLAWAY: {} requires Error Prone {} or newer, got {} for JDK {}'.format(
+                version, '.'.join(map(str, minimum_error_prone)), error_prone_version, unit.get('JDK_REAL_VERSION')
+            )
+        )
+        return
+
+    jdk_version = unit.get('JDK_REAL_VERSION')
+    if jdk_version:
+        if nullaway_version >= (0, 13, 0) and int(jdk_version) < 17:
+            ymake.report_configure_error(f'USE_NULLAWAY: {version} requires JDK 17 or newer, got {jdk_version}')
+            return
+        if error_prone >= (2, 43, 0) and int(jdk_version) < 21:
+            ymake.report_configure_error(
+                f'USE_NULLAWAY: Error Prone {error_prone_version} requires JDK 21 or newer, got {jdk_version}'
+            )
+            return
+
+    severity = 'ERROR'  # The module's flags come after the default NullAway severity.
+    options = {}
+    for flag in split_args(unit.get_subst('JAVAC_OPTS') or ''):
+        if flag == '-XepDisableAllChecks':
+            # Error Prone clears the overrides, which is different from explicitly setting OFF.
+            severity = None
+        elif flag == '-XepAllErrorsAsWarnings' and severity == 'ERROR':
+            severity = 'WARN'
+        elif flag == '-XepDisableAllWarnings' and severity == 'WARN':
+            severity = 'OFF'
+        elif flag == '-XepAllDisabledChecksAsWarnings' and severity == 'OFF':
+            severity = 'WARN'
+        elif flag == '-Xep:NullAway':
+            severity = 'DEFAULT'
+        elif flag.startswith('-Xep:NullAway:'):
+            severity = flag.removeprefix('-Xep:NullAway:')
+        elif flag.startswith('-XepOpt:NullAway:'):
+            name, separator, value = flag.removeprefix('-XepOpt:NullAway:').partition('=')
+            options[name] = value if separator else 'true'
+    annotated_packages = 'AnnotatedPackages' in options
+    only_null_marked = options.get('OnlyNullMarked')
+    supports_only_null_marked = nullaway_version >= (0, 12, 3)
+    if severity is None or severity == 'OFF':
+        if supports_only_null_marked and not annotated_packages and only_null_marked is None:
+            unit.set(['_NULLAWAY_SCOPE_EXPORT_DEFAULT', '-XepOpt:NullAway:OnlyNullMarked'])
+        return
+
+    if not supports_only_null_marked:
+        if not annotated_packages:
+            ymake.report_configure_error('USE_NULLAWAY: set JAVAC_FLAGS(-XepOpt:NullAway:AnnotatedPackages=ru.yandex)')
+        return
+
+    if only_null_marked is None:
+        if not annotated_packages:
+            unit.set(['_NULLAWAY_SCOPE_DEFAULT', '-XepOpt:NullAway:OnlyNullMarked'])
+    elif only_null_marked.lower() not in ('true', 'false'):
+        ymake.report_configure_error('USE_NULLAWAY: OnlyNullMarked expects true or false')
+    elif annotated_packages == (only_null_marked.lower() == 'true'):
+        ymake.report_configure_error('USE_NULLAWAY: set either AnnotatedPackages or OnlyNullMarked=true')
 
 
 def _maven_coords_for_project(unit, project_dir):
@@ -385,7 +514,7 @@ def _maven_coords_for_project(unit, project_dir):
 
 
 @ymake.macro
-def _SETUP_MAVEN_EXPORT_COORDS_IF_NEED(unit: ymake.Unit, *args: tuple[str, ...]):
+def _SETUP_MAVEN_EXPORT_COORDS_IF_NEED(unit: ymake.Unit, *args: str):
     if not unit.enabled('MAVEN_EXPORT'):
         return
 
@@ -400,7 +529,7 @@ def _get_classpath(unit, dir):
 
 
 @ymake.macro
-def _SETUP_PROJECT_COORDS_IF_NEEDED(unit: ymake.Unit, *args: tuple[str, ...]):
+def _SETUP_PROJECT_COORDS_IF_NEEDED(unit: ymake.Unit, *args: str):
     if not unit.enabled('EXPORT_GRADLE'):
         return
 
@@ -418,8 +547,27 @@ def _JAVA_RESOURCE_TAR_VALIDATE_EXTRACT_ROOT(unit: ymake.Unit, extract_root: str
 
 
 @ymake.macro
-def JAVAC_FLAGS(unit: ymake.Unit, *args: tuple[str, ...]):
+def JAVAC_FLAGS(unit: ymake.Unit, *args: str):
     if '-proc:full' in args or '-proc:only' in args:
         ymake.report_configure_error(
             'Usage -proc:full and -proc:only is forbidden in JAVAC_FLAGS, please, use ANNOTATION_PROCESSOR or USE_ANNOTATION_PROCESSOR macroses'
         )
+
+
+@ymake.macro
+def ENABLE_KOTLIN_ABI_JAR(unit: ymake.Unit):
+    if not unit.enabled('WITH_KOTLIN_VALUE'):
+        ymake.report_configure_error('ENABLE_KOTLIN_ABI_JAR requires WITH_KOTLIN')
+        return
+
+    version = unit.get('_KOTLIN_VERSION')
+    try:
+        parsed_version = tuple(int(component) for component in version.split('.'))
+    except (AttributeError, ValueError):
+        ymake.report_configure_error(
+            'ENABLE_KOTLIN_ABI_JAR requires a numeric Kotlin version; found {}'.format(version or '<empty>')
+        )
+        return
+
+    if parsed_version < (2, 3, 10):
+        ymake.report_configure_error('ENABLE_KOTLIN_ABI_JAR requires Kotlin 2.3.10 or newer; found {}'.format(version))

@@ -1,11 +1,11 @@
 pkgs: attrs: with pkgs; rec {
-  version = "1.27.0";
+  version = "1.30.0";
 
   src = fetchFromGitHub {
     owner = "open-telemetry";
     repo = "opentelemetry-cpp";
     rev = "v${version}";
-    hash = "sha256-7G9uHMlV7/rHvD/g+ktxT6RTfDRSfsXQO7QHk26XVKs=";
+    hash = "sha256-AsdN70T8PBKBR674/MXoCwm7b8iI1wtqLlZLktq54hc=";
   };
 
   patches = [];

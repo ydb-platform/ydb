@@ -1,11 +1,16 @@
 #include "local_proxy.h"
 #include "local_proxy_request.h"
-#include "logging.h"
 
 #include <ydb/core/grpc_services/service_scheme.h>
 #include <ydb/core/grpc_services/service_topic.h>
+#include <ydb/library/actors/core/log.h>
+#include <ydb/core/util/proto_duration.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
+
+#include <chrono>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::LOCAL_YDB_PROXY
 
 namespace NKikimr::NReplication {
 
@@ -15,7 +20,10 @@ TLocalProxyActor::TLocalProxyActor(const TString& database)
 }
 
 void TLocalProxyActor::Bootstrap() {
-    LogPrefix = TStringBuilder() << "[" << SelfId() << ":" << Database << "] ";
+    LogPrefix = YDB_LOG_CREATE_MESSAGE(
+        {"actorClassName", "LocalTopicPartitionReaderActor"},
+        {"selfId", SelfId()},
+        {"database", Database});
     Become(&TLocalProxyActor::StateWork);
 }
 
@@ -65,7 +73,8 @@ auto CreateCallback(std::shared_ptr<T>&& ctx) {
 }
 
 void TLocalProxyActor::Handle(TEvYdbProxy::TEvAlterTopicRequest::TPtr& ev) {
-    LOG_T("Handle " << ev->Get()->ToString());
+    YDB_LOG_TRACE("Handle",
+        {"ev", ev->Get()->ToString()});
 
     auto [path, settings] = std::move(ev->Get()->GetArgs());
     path = MakeLocalPath(path);
@@ -74,7 +83,15 @@ void TLocalProxyActor::Handle(TEvYdbProxy::TEvAlterTopicRequest::TPtr& ev) {
     request->set_path(TStringBuilder() << Database << "/" << path);
 
     for (const auto& consumer : settings.AddConsumers_) {
-        request->add_add_consumers()->set_name(consumer.ConsumerName_);
+        consumer.SerializeTo(*request->add_add_consumers());
+    }
+
+    for (const auto& consumer : settings.AlterConsumers_) {
+        consumer.SerializeTo(*request->add_alter_consumers());
+    }
+
+    if (settings.SetRetentionPeriod_) {
+        request->mutable_set_retention_period()->set_seconds(settings.SetRetentionPeriod_->Seconds());
     }
 
     for (const auto& consumerName : settings.DropConsumers_) {
@@ -96,8 +113,33 @@ void TLocalProxyActor::Handle(TEvYdbProxy::TEvAlterTopicRequest::TPtr& ev) {
     NGRpcService::DoAlterTopicRequest(std::make_unique<TLocalProxyRequest>(path, Database, std::move(request), cb), *this);
 }
 
+template <typename TProto, typename TResponse>
+class TDescribeContext: public TCaptureContext {
+public:
+    using TCaptureContext::TCaptureContext;
+
+    void OnResponse(Ydb::StatusIds::StatusCode statusCode, const google::protobuf::Message* message) override {
+        NYdb::NIssue::TIssues issues;
+        TProto describe;
+        if (statusCode == Ydb::StatusIds::SUCCESS) {
+            const auto* v = dynamic_cast<const TProto*>(message);
+            if (v) {
+                describe = *v;
+            } else {
+                statusCode = Ydb::StatusIds::INTERNAL_ERROR;
+                issues.AddIssue(TStringBuilder() << "Unexpected result type " << (message ? message->GetTypeName() : "null"));
+            }
+        }
+
+        NYdb::TStatus status(static_cast<NYdb::EStatus>(statusCode), std::move(issues));
+        typename TResponse::TResult result(std::move(status), std::move(describe));
+        Send(new TResponse(std::move(result)));
+    }
+};
+
 void TLocalProxyActor::Handle(TEvYdbProxy::TEvDescribeTopicRequest::TPtr& ev) {
-    LOG_T("Handle " << ev->Get()->ToString());
+    YDB_LOG_TRACE("Handle",
+        {"ev", ev->Get()->ToString()});
 
     auto [path, _] = std::move(ev->Get()->GetArgs());
     path = MakeLocalPath(path);
@@ -105,35 +147,41 @@ void TLocalProxyActor::Handle(TEvYdbProxy::TEvDescribeTopicRequest::TPtr& ev) {
     auto request = std::make_unique<Ydb::Topic::DescribeTopicRequest>();
     request->set_path(TStringBuilder() << Database << "/" << path);
 
-    class TDescribeTopicContext: public TCaptureContext {
-    public:
-        using TCaptureContext::TCaptureContext;
-
-        void OnResponse(Ydb::StatusIds::StatusCode statusCode, const google::protobuf::Message* message) override {
-            NYdb::NIssue::TIssues issues;
-            Ydb::Topic::DescribeTopicResult describe;
-            if (statusCode == Ydb::StatusIds::SUCCESS) {
-                const auto* v = dynamic_cast<const Ydb::Topic::DescribeTopicResult*>(message);
-                if (v) {
-                    describe = *v;
-                } else {
-                    statusCode = Ydb::StatusIds::INTERNAL_ERROR;
-                    issues.AddIssue(TStringBuilder() << "Unexpected result type " << message->GetTypeName());
-                }
-            }
-
-            NYdb::TStatus status(static_cast<NYdb::EStatus>(statusCode), std::move(issues));
-            NYdb::NTopic::TDescribeTopicResult result(std::move(status), std::move(describe));
-            Send(new TEvYdbProxy::TEvDescribeTopicResponse(std::move(result)));
-        }
-    };
-
-    auto cb = CreateCallback(std::make_shared<TDescribeTopicContext>(ev->Sender, ev->Cookie));
+    using TContext = TDescribeContext<Ydb::Topic::DescribeTopicResult, TEvYdbProxy::TEvDescribeTopicResponse>;
+    auto cb = CreateCallback(std::make_shared<TContext>(ev->Sender, ev->Cookie));
     NGRpcService::DoDescribeTopicRequest(std::make_unique<TLocalProxyRequest>(path, Database, std::move(request), cb), *this);
 }
 
+void TLocalProxyActor::Handle(TEvYdbProxy::TEvDescribeConsumerRequest::TPtr& ev) {
+    YDB_LOG_TRACE("Handle",
+        {"ev", ev->Get()->ToString()});
+
+    auto [path, consumer, settings] = std::move(ev->Get()->GetArgs());
+    path = MakeLocalPath(path);
+
+    auto request = std::make_unique<Ydb::Topic::DescribeConsumerRequest>();
+    request->set_consumer(consumer);
+    request->set_include_stats(settings.IncludeStats_);
+    request->set_path(TStringBuilder() << Database << "/" << path);
+
+    using TContext = TDescribeContext<Ydb::Topic::DescribeConsumerResult, TEvYdbProxy::TEvDescribeConsumerResponse>;
+    auto cb = CreateCallback(std::make_shared<TContext>(ev->Sender, ev->Cookie));
+    if (settings.Deadline_ != NYdb::TDeadline::Max()) {
+        const auto remaining = settings.Deadline_.GetTimePoint() - NYdb::TDeadline::Clock::now();
+        if (remaining <= std::chrono::microseconds::zero()) {
+            return cb(Ydb::StatusIds::TIMEOUT, nullptr);
+        }
+
+        const TDuration timeout = std::chrono::ceil<std::chrono::microseconds>(remaining);
+        SetDuration(timeout, *request->mutable_operation_params()->mutable_operation_timeout());
+    }
+
+    NGRpcService::DoDescribeConsumerRequest(std::make_unique<TLocalProxyRequest>(path, Database, std::move(request), cb), *this);
+}
+
 void TLocalProxyActor::Handle(TEvYdbProxy::TEvDescribePathRequest::TPtr& ev) {
-    LOG_T("Handle " << ev->Get()->ToString());
+    YDB_LOG_TRACE("Handle",
+        {"ev", ev->Get()->ToString()});
 
     auto [path, _] = std::move(ev->Get()->GetArgs());
     path = MakeLocalPath(path);
@@ -169,7 +217,8 @@ void TLocalProxyActor::Handle(TEvYdbProxy::TEvDescribePathRequest::TPtr& ev) {
 }
 
 void TLocalProxyActor::Handle(TEvYdbProxy::TEvDescribeTableRequest::TPtr& ev) {
-    LOG_E("Handle " << ev->Get()->ToString());
+    YDB_LOG_ERROR("Handle",
+        {"ev", ev->Get()->ToString()});
 
     auto [path, settings] = std::move(ev->Get()->GetArgs());
 
@@ -182,12 +231,15 @@ void TLocalProxyActor::Handle(TEvYdbProxy::TEvDescribeTableRequest::TPtr& ev) {
 }
 
 STATEFN(TLocalProxyActor::StateWork) {
+    YDB_LOG_CREATE_CONTEXT(LogPrefix,
+        {"actorState", "StateWaitData"});
     switch (ev->GetTypeRewrite()) {
         hFunc(TEvYdbProxy::TEvCreateTopicReaderRequest, Handle);
         hFunc(TEvYdbProxy::TEvAlterTopicRequest, Handle);
         hFunc(TEvYdbProxy::TEvCommitOffsetRequest, Handle);
         hFunc(TEvYdbProxy::TEvDescribeTableRequest, Handle);
         hFunc(TEvYdbProxy::TEvDescribeTopicRequest, Handle);
+        hFunc(TEvYdbProxy::TEvDescribeConsumerRequest, Handle);
         hFunc(TEvYdbProxy::TEvDescribePathRequest, Handle);
         sFunc(TEvents::TEvPoison, PassAway);
     default:

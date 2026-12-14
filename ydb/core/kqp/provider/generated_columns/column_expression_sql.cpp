@@ -1,0 +1,459 @@
+#include "column_expression_impl.h"
+
+#include <ydb/core/kqp/sql/translator.h>
+#include <yql/essentials/core/sql_types/normalize_name.h>
+#include <yql/essentials/core/yql_expr_optimize.h>
+#include <yql/essentials/sql/sql.h>
+#include <yql/essentials/sql/v1/translation/sql_query.h>
+
+#include <util/generic/hash.h>
+#include <util/string/ascii.h>
+#include <util/string/builder.h>
+
+namespace NYql::NColumnExpression {
+
+TStringBuf GetEvaluationCallName(TStringBuf name) {
+    for (const TStringBuf operation : {"EvaluateAtom"_sb, "EvaluateExpr"_sb, "EvaluateType"_sb,
+        "EvaluateCode"_sb, "EvaluateExprIfPure"_sb})
+    {
+        if (AsciiEqualsIgnoreCase(name, operation)) {
+            return operation;
+        }
+    }
+    return {};
+}
+
+namespace {
+
+bool IsTypeOnlyCall(TStringBuf name) {
+    return AsciiEqualsIgnoreCase(name, "TypeOf");
+}
+
+bool IsAggregateImplementation(TStringBuf name) {
+    return name.StartsWith("aggregate") || name.StartsWith("aggregation") || name.StartsWith("aggapply")
+        || name.StartsWith("pgaggregationtraits") || name == "aggoverstate" || name == "multiaggregate"
+        || name == "sqlaggregateall";
+}
+
+bool CheckGeneratedCall(TStringBuf name, TPosition pos, bool qualified, TIssues& issues) {
+    const auto rejectExplicit = [&](TStringBuf operation) {
+        issues.AddIssue(TIssue(pos, TStringBuilder() << "Generated column expression does not support explicit " << operation));
+        return false;
+    };
+
+    for (const TStringBuf operation : {"AssumeStrict"_sb, "AssumeNonStrict"_sb, "WithSideEffectsMode"_sb,
+        "TypeHandle"_sb, "RemoveSystemMembers"_sb, "RemovePrefixMembers"_sb})
+    {
+        if (AsciiEqualsIgnoreCase(name, operation)) {
+            return rejectExplicit(operation);
+        }
+    }
+
+    if (const auto operation = GetEvaluationCallName(name); !operation.empty()) {
+        return rejectExplicit(operation);
+    }
+
+    if (AsciiEqualsIgnoreCase(name, "JoinTableRow")) {
+        issues.AddIssue(TIssue(pos, "Generated column expression uses the whole row (JoinTableRow())"));
+        return false;
+    }
+
+    if (AsciiEqualsIgnoreCase(name, "DictAggregate")) {
+        issues.AddIssue(TIssue(pos, "Generated column expression does not support dictionary aggregate factories"));
+        return false;
+    }
+
+    if (qualified) {
+        const auto lower = to_lower(TString(name));
+        if (lower == "bind" || lower == "import") {
+            return rejectExplicit(name);
+        }
+
+        if (IsAggregateImplementation(lower)) {
+            issues.AddIssue(TIssue(pos, TStringBuilder()
+                << "Generated column expression has no determinism contract for aggregate " << name));
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool IsAtom(const TAstNode& node, TStringBuf name) {
+    return node.IsAtom() && node.GetContent() == name;
+}
+
+const TAstNode* UnquoteList(const TAstNode& node) {
+    if (node.IsListOfSize(2) && IsAtom(*node.GetChild(0), "quote") && node.GetChild(1)->IsList()) {
+        return node.GetChild(1);
+    }
+    return nullptr;
+}
+
+// Follows SQL bindings to distinguish value uses from uses that only supply a type.
+template <class TCheck>
+class TGeneratedAstVisitor {
+public:
+    explicit TGeneratedAstVisitor(const TCheck& check)
+        : Check(check)
+    {}
+
+    bool VisitProgram(const TAstNode& root) const {
+        TUses uses;
+        return VisitBlock(root, false, uses);
+    }
+
+    bool VisitExpression(const TAstNode& expression) const {
+        TUses uses;
+        return Visit(expression, false, uses);
+    }
+
+private:
+    // A name is type-only if every use in its scope is type-only.
+    using TUses = THashMap<TStringBuf, bool>;
+
+    static void AddUse(TUses& uses, TStringBuf name, bool typeOnly) {
+        const auto [it, inserted] = uses.try_emplace(name, typeOnly);
+        if (!inserted) {
+            it->second &= typeOnly;
+        }
+    }
+
+    static void MergeUses(TUses& parent, const TUses& local) {
+        for (const auto& [name, typeOnly] : local) {
+            AddUse(parent, name, typeOnly);
+        }
+    }
+
+    bool VisitChildren(TArrayRef<TAstNode* const> children, bool typeOnly, TUses& uses) const {
+        for (const auto* child : children) {
+            if (!Visit(*child, typeOnly, uses)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool VisitLetBinding(const TAstNode& statement, bool typeOnly, TUses& uses) const {
+        const auto use = uses.find(statement.GetChild(1)->GetContent());
+        const bool bindingTypeOnly = typeOnly || (use != uses.end() && use->second);
+        if (use != uses.end()) {
+            uses.erase(use);
+        }
+
+        return VisitChildren(statement.GetChildren().subspan(2), bindingTypeOnly, uses);
+    }
+
+    bool VisitBlock(const TAstNode& block, bool typeOnly, TUses& parent) const {
+        TUses uses;
+        const auto statements = block.GetChildren();
+        // Going backwards makes the nearest preceding let consume the uses of its name.
+        for (auto it = statements.rbegin(); it != statements.rend(); ++it) {
+            const auto& statement = **it;
+            if (statement.IsList() && statement.GetChildrenCount() >= 3 && IsAtom(*statement.GetChild(0), "let")
+                && statement.GetChild(1)->IsAtom())
+            {
+                if (!VisitLetBinding(statement, typeOnly, uses)) {
+                    return false;
+                }
+            } else if (!Visit(statement, typeOnly, uses)) {
+                return false;
+            }
+        }
+
+        MergeUses(parent, uses);
+        return true;
+    }
+
+    bool VisitLambda(const TAstNode& node, const TAstNode& parameters, bool typeOnly, TUses& parent) const {
+        TUses uses;
+        if (!VisitChildren(node.GetChildren().subspan(2), typeOnly, uses)) {
+            return false;
+        }
+        for (const auto* parameter : parameters.GetChildren()) {
+            if (parameter->IsAtom()) {
+                uses.erase(parameter->GetContent());
+            }
+        }
+        MergeUses(parent, uses);
+        return true;
+    }
+
+    bool Visit(const TAstNode& node, bool typeOnly, TUses& uses) const {
+        if (node.IsAtom()) {
+            AddUse(uses, node.GetContent(), typeOnly);
+            return true;
+        }
+
+        const auto children = node.GetChildren();
+        if (children.empty() || !children.front()->IsAtom()) {
+            return VisitChildren(children, typeOnly, uses);
+        }
+
+        const auto name = children.front()->GetContent();
+        if (!Check(node, name, typeOnly)) {
+            return false;
+        }
+        if (name == "quote") {
+            const auto* list = UnquoteList(node);
+            return !list || VisitChildren(list->GetChildren(), typeOnly, uses);
+        }
+        const auto* quotedBody = children.size() > 1 ? UnquoteList(*children[1]) : nullptr;
+        if (quotedBody && name == "lambda") {
+            return VisitLambda(node, *quotedBody, typeOnly, uses);
+        }
+        if (quotedBody && name == "block") {
+            return VisitBlock(*quotedBody, typeOnly, uses);
+        }
+        if (name == "bind" || name == "import") {
+            return true;
+        }
+
+        return VisitChildren(children.subspan(1), typeOnly || name == "TypeOf", uses);
+    }
+
+    const TCheck& Check;
+};
+
+bool CheckEmbeddedYql(TStringBuf text, TPosition pos, TIssues& issues) {
+    const TString source = TStringBuilder() << '(' << text << ')';
+    const auto ast = ParseAst(source);
+    if (!ast.IsOk() || !ast.Root->IsListOfSize(1)) {
+        return true; // SQL translation reports malformed embedded YQL.
+    }
+
+    const auto check = [&](const TAstNode&, TStringBuf name, bool typeOnly) {
+        return typeOnly || CheckGeneratedCall(name, pos, true, issues);
+    };
+    return TGeneratedAstVisitor(check).VisitExpression(*ast.Root->GetChild(0));
+}
+
+bool IsSqlStringLiteral(const NSQLTranslation::TParsedToken& token, bool ansiLexer) {
+    return token.Name == "STRING_VALUE" && !(ansiLexer && token.Content.StartsWith('"'));
+}
+
+bool IsUnqualifiedSqlCall(const NSQLTranslation::TParsedTokenList& tokens, size_t index, bool ansiLexer) {
+    return tokens[index + 1].Name == "LPAREN" && !IsSqlStringLiteral(tokens[index], ansiLexer)
+        && (index == 0 || (tokens[index - 1].Name != "DOT" && tokens[index - 1].Name != "DOLLAR"));
+}
+
+size_t SkipParenthesizedArguments(const NSQLTranslation::TParsedTokenList& tokens, size_t opening) {
+    size_t depth = 1;
+    for (size_t i = opening + 1; i < tokens.size(); ++i) {
+        if (tokens[i].Name == "LPAREN") {
+            ++depth;
+        } else if (tokens[i].Name == "RPAREN" && --depth == 0) {
+            return i;
+        }
+    }
+
+    return tokens.size();
+}
+
+bool CheckExpressionParentheses(const NSQLTranslation::TParsedTokenList& tokens, const TString& file, TIssues& issues) {
+    // A standalone caller supplies expression text. Its parentheses must close
+    // inside that text so it cannot change the surrounding SELECT projection.
+    size_t depth = 0;
+    for (const auto& token : tokens) {
+        if (token.Name == "LPAREN") {
+            ++depth;
+        } else if (token.Name == "RPAREN") {
+            if (!depth) {
+                issues.AddIssue(TIssue(TPosition(token.LinePos + 1, token.Line, file),
+                    "Unexpected closing parenthesis in generated column expression"));
+                return false;
+            }
+            --depth;
+        }
+    }
+    if (depth) {
+        issues.AddIssue(TIssue("Unclosed parenthesis in generated column expression"));
+        return false;
+    }
+    return true;
+}
+
+bool CheckGeneratedSqlCalls(const TString& sqlText, const NSQLTranslation::TTranslationSettings& settings,
+    NSQLTranslation::ITranslator& translator, TIssues& issues)
+{
+    using namespace NSQLTranslationV1;
+
+    NSQLTranslation::TParsedTokenList tokens;
+    const auto lexer = translator.MakeLexer(settings);
+    if (!lexer->Tokenize(sqlText, settings.File, [&](NSQLTranslation::TParsedToken&& token) {
+        if (token.Name != "WS" && token.Name != "COMMENT") {
+            tokens.push_back(std::move(token));
+        }
+    }, issues, settings.MaxErrors)) {
+        return false;
+    }
+
+    if (!CheckExpressionParentheses(tokens, settings.File, issues)) {
+        return false;
+    }
+
+    TContext sqlContext({}, {}, settings, {}, tokens, issues, sqlText);
+    const auto position = [&](size_t i) { return TPosition(tokens[i].LinePos + 1, tokens[i].Line, settings.File); };
+    const auto nameAt = [&](size_t i) -> TString {
+        const auto& token = tokens[i];
+        if (token.Name == "ID_QUOTED") {
+            return IdContent(sqlContext, token.Content);
+        }
+        if (token.Name == "STRING_VALUE") {
+            if (const auto parsed = StringContentOrIdContent(sqlContext, position(i), token.Content)) {
+                return parsed->Content;
+            }
+            return {};
+        }
+        return token.Content;
+    };
+
+    // Check source operations before SQL lowering and library expansion obscure their origin.
+    for (size_t i = 0; i + 1 < tokens.size(); ++i) {
+        const auto& token = tokens[i];
+        const bool qualified = i >= 2 && tokens[i - 1].Name == "NAMESPACE";
+        if (qualified) {
+            if (!AsciiEqualsIgnoreCase(nameAt(i - 2), "YQL")) {
+                continue;
+            }
+        } else if (!IsUnqualifiedSqlCall(tokens, i, settings.AnsiLexer)) {
+            continue;
+        }
+
+        auto name = nameAt(i);
+        const auto pos = position(i);
+        if (qualified && IsSqlStringLiteral(token, settings.AnsiLexer)) {
+            if (!CheckEmbeddedYql(name, pos, issues)) {
+                return false;
+            }
+        } else if (qualified || !NormalizeName(pos, name)) {
+            if (IsTypeOnlyCall(name) && tokens[i + 1].Name == "LPAREN") {
+                i = SkipParenthesizedArguments(tokens, i + 1);
+            } else if (!CheckGeneratedCall(name, pos, qualified, issues)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+TStringBuf GetQuotedFunctionName(const TAstNode& node) {
+    if (node.GetChildrenCount() > 1) {
+        const auto& quotedName = *node.GetChild(1);
+        if (quotedName.IsListOfSize(2) && IsAtom(*quotedName.GetChild(0), "quote") && quotedName.GetChild(1)->IsAtom()) {
+            return quotedName.GetChild(1)->GetContent();
+        }
+    }
+    return {};
+}
+
+TStringBuf GetPostgreSqlFunction(TStringBuf callable, TStringBuf name) {
+    static const THashSet<TStringBuf> pgCalls = {
+        "PgCall", "PgResolvedCall", "PgResolvedCallCtx", "BlockPgResolvedCall",
+        "PgAgg", "PgAggWindowCall", "PgWindowCall", "PgAggregationTraits", "PgAggregationTraitsTuple",
+        "PgAggregationTraitsOverState", "PgWindowTraits", "PgWindowTraitsTuple",
+    };
+    if (pgCalls.contains(callable)) {
+        return name.empty() ? callable : name;
+    }
+    if ((callable.StartsWith("AggApply") || callable.StartsWith("AggBlockApply")) && name.StartsWith("pg_")) {
+        return name.SubStr(3);
+    }
+    constexpr TStringBuf simplePgPrefix = "SimplePg.";
+    if ((callable == "SqlCall" || callable == "Udf") && name.StartsWith(simplePgPrefix)) {
+        return name.SubStr(simplePgPrefix.size());
+    }
+    return {};
+}
+
+TIssue UnsupportedPostgreSqlFunction(TPosition pos, TStringBuf function) {
+    return TIssue(pos, TStringBuilder() << "Generated column expression does not support PostgreSQL function " << function);
+}
+
+bool CheckTranslatedGeneratedCalls(const TAstNode& root, TIssues& issues) {
+    const auto check = [&](const TAstNode& node, TStringBuf name, bool typeOnly) {
+        if (!typeOnly && (name == "FailMe" || name == "RaiseError" || name == "Error")) {
+            issues.AddIssue(TIssue(node.GetPosition(), TStringBuilder()
+                << "Generated column expression does not support explicit " << name));
+            return false;
+        }
+        if (const auto function = GetPostgreSqlFunction(name, GetQuotedFunctionName(node)); !function.empty()) {
+            issues.AddIssue(UnsupportedPostgreSqlFunction(node.GetPosition(), function));
+            return false;
+        }
+        return true;
+    };
+    return TGeneratedAstVisitor(check).VisitProgram(root);
+}
+
+bool CheckCompiledPgCalls(const TExprNode::TPtr& graph, TExprContext& ctx) {
+    // Compilation resolves names supplied through let bindings and imported lambdas.
+    TStringBuf function;
+    const auto call = FindNode(graph, [&](const TExprNode::TPtr& node) {
+        if (node->IsCallable() && node->ChildrenSize() && node->Head().IsAtom()) {
+            function = GetPostgreSqlFunction(node->Content(), node->Head().Content());
+        }
+        return !function.empty();
+    });
+    if (call) {
+        ctx.AddError(UnsupportedPostgreSqlFunction(ctx.GetPosition(call->Pos()), function));
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
+    const TColumnExpressionSql& sql,
+    const TString* generatedBody)
+{
+    auto translationSettings = sql.Settings;
+    translationSettings.Mode = NSQLTranslation::ESqlMode::LIMITED_VIEW;
+    // Stored expressions use the same IN semantics across DDL, reads and writes.
+    translationSettings.Flags.erase("DisableAnsiInForEmptyOrNullableItemsCollections");
+    translationSettings.Flags.insert("AnsiInForEmptyOrNullableItemsCollections");
+
+    NSQLTranslation::TTranslators translators(nullptr,
+        NKikimr::NKqp::MakeKqpSqlV1Translator(sql.IsAmbiguityError, /*enableRemoteEmbedderAlias=*/false),
+        nullptr);
+
+    NSQLTranslation::TTranslationSettings effectiveSettings = translationSettings;
+    auto queryAst = NSQLTranslation::SqlToYql(translators, sqlText, translationSettings, nullptr, nullptr,
+        generatedBody ? &effectiveSettings : nullptr);
+    ctx.IssueManager.RaiseIssues(queryAst.Issues);
+    if (generatedBody) {
+        TIssues issues;
+        const bool valid = CheckGeneratedSqlCalls(*generatedBody, effectiveSettings, *translators.V1, issues);
+        ctx.IssueManager.RaiseIssues(issues);
+        if (!valid) {
+            return nullptr;
+        }
+    }
+
+    if (!queryAst.IsOk()) {
+        return nullptr;
+    }
+
+    auto* root = queryAst.Root;
+    if (generatedBody) {
+        TIssues issues;
+        if (!CheckTranslatedGeneratedCalls(*root, issues)) {
+            ctx.IssueManager.RaiseIssues(issues);
+            return nullptr;
+        }
+    }
+
+    TExprNode::TPtr queryGraph;
+    if (!CompileExpr(*root, queryGraph, ctx, sql.Modules.get(), nullptr)) {
+        return nullptr;
+    }
+
+    if (generatedBody && !CheckCompiledPgCalls(queryGraph, ctx)) {
+        return nullptr;
+    }
+
+    return queryGraph;
+}
+
+} // namespace NYql::NColumnExpression

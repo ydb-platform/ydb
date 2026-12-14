@@ -8,10 +8,12 @@
 #include "journal_reader.h"
 #include "journal_writer.h"
 #include "private.h"
+#include "request_tags.h"
 #include "table_reader.h"
 #include "table_writer.h"
 #include "transaction.h"
 
+#include <yt/yt/client/api/distributed_file_session.h>
 #include <yt/yt/client/api/distributed_table_session.h>
 #include <yt/yt/client/api/file_reader.h>
 #include <yt/yt/client/api/file_writer.h>
@@ -20,8 +22,6 @@
 #include <yt/yt/client/api/rowset.h>
 
 #include <yt/yt/client/chaos_client/replication_card_serialization.h>
-
-#include <yt/yt/client/rpc/request_info.h>
 
 #include <yt/yt/client/signature/signature.h>
 
@@ -37,6 +37,8 @@
 #include <yt/yt/library/auth/credentials_injecting_channel.h>
 
 #include <yt/yt/core/net/address.h>
+
+#include <yt/yt/core/profiling/timing.h>
 
 #include <yt/yt/core/ytree/attribute_filter.h>
 
@@ -57,8 +59,8 @@ using namespace NYPath;
 using namespace NYTree;
 using namespace NYson;
 
-using NYT::ToProto;
 using NYT::FromProto;
+using NYT::ToProto;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -191,7 +193,7 @@ TFuture<ITransactionPtr> TClientBase::StartTransaction(
         ToProto(req->mutable_attributes(), *options.Attributes);
     }
     if (options.StartTimestamp != NullTimestamp) {
-        req->set_start_timestamp(options.StartTimestamp);
+        req->set_start_timestamp(ToProto(options.StartTimestamp));
     }
 
     SetControlMultiplexingBandIfEnabled(*req, GetRpcProxyConnection()->GetConfig());
@@ -232,7 +234,7 @@ TFuture<ITransactionPtr> TClientBase::StartTransaction(
                 pingPeriod,
                 std::move(stickyParameters),
                 rsp->sequence_number_source_id(),
-                "Transaction started");
+                "Started");
         }));
 }
 
@@ -647,21 +649,6 @@ TFuture<void> TClientBase::ExternalizeNode(
     return req->Invoke().As<void>();
 }
 
-TFuture<void> TClientBase::InternalizeNode(
-    const TYPath& path,
-    const TInternalizeNodeOptions& options)
-{
-    auto proxy = CreateApiServiceProxy();
-
-    auto req = proxy.InternalizeNode();
-    SetTimeoutOptions(*req, options);
-
-    ToProto(req->mutable_path(), path);
-    ToProto(req->mutable_transactional_options(), options);
-
-    return req->Invoke().As<void>();
-}
-
 TFuture<NObjectClient::TObjectId> TClientBase::CreateObject(
     NObjectClient::EObjectType type,
     const TCreateObjectOptions& options)
@@ -704,6 +691,8 @@ TFuture<IFileReaderPtr> TClientBase::CreateFileReader(
     ToProto(req->mutable_transactional_options(), options);
     ToProto(req->mutable_suppressable_access_tracking_options(), options);
 
+    req->Annotate().With(MakeReadFileRequestTags(*req));
+
     return NRpcProxy::CreateFileReader(std::move(req));
 }
 
@@ -724,6 +713,8 @@ IFileWriterPtr TClientBase::CreateFileWriter(
 
     ToProto(req->mutable_transactional_options(), options);
     ToProto(req->mutable_prerequisite_options(), options);
+
+    req->Annotate().With(MakeWriteFileRequestTags(path, *req));
 
     return NRpcProxy::CreateFileWriter(std::move(req));
 }
@@ -783,6 +774,8 @@ TFuture<ITableReaderPtr> TClientBase::CreateTableReader(
     const TRichYPath& path,
     const TTableReaderOptions& options)
 {
+    NProfiling::TWallTimer totalTimer;
+
     auto proxy = CreateApiServiceProxy();
     PatchProxyForStallRequests(GetRpcProxyConnection()->GetConfig(), &proxy);
     auto req = proxy.ReadTable();
@@ -790,14 +783,11 @@ TFuture<ITableReaderPtr> TClientBase::CreateTableReader(
 
     FillRequest(req.Get(), path, /*format*/ std::nullopt, options);
 
-    SetReadTableRequestInfo(
-        req,
-        path,
-        *req);
+    req->Annotate().With(MakeReadTableRequestTags(path, *req));
 
     return NRpc::CreateRpcClientInputStream(std::move(req))
-        .AsUnique().Apply(BIND([] (IAsyncZeroCopyInputStreamPtr&& inputStream) {
-            return NRpcProxy::CreateTableReader(std::move(inputStream));
+        .AsUnique().Apply(BIND([totalTimer] (IAsyncZeroCopyInputStreamPtr&& inputStream) {
+            return NRpcProxy::CreateTableReader(std::move(inputStream), totalTimer);
         }));
 }
 
@@ -816,6 +806,8 @@ TFuture<ITableWriterPtr> TClientBase::CreateTableWriter(
     }
 
     ToProto(req->mutable_transactional_options(), options);
+
+    req->Annotate().With(MakeWriteTableRequestTags(path));
 
     auto schema = New<TTableSchema>();
     return NRpc::CreateRpcClientOutputStream(
@@ -846,6 +838,8 @@ TFuture<TDistributedWriteSessionWithCookies> TClientBase::StartDistributedWriteS
     auto req = proxy.StartDistributedWriteSession();
     FillRequest(req.Get(), path, options);
 
+    req->Annotate().With(MakeStartDistributedWriteSessionRequestTags(path));
+
     SetControlMultiplexingBandIfEnabled(*req, GetRpcProxyConnection()->GetConfig());
 
     return req->Invoke()
@@ -872,6 +866,8 @@ TFuture<void> TClientBase::PingDistributedWriteSession(
 
     FillRequest(req.Get(), session, options);
 
+    req->Annotate().With(MakePingDistributedWriteSessionRequestTags(session));
+
     SetControlMultiplexingBandIfEnabled(*req, GetRpcProxyConnection()->GetConfig());
 
     return req->Invoke().AsVoid();
@@ -886,6 +882,8 @@ TFuture<void> TClientBase::FinishDistributedWriteSession(
     auto req = proxy.FinishDistributedWriteSession();
 
     FillRequest(req.Get(), sessionWithResults, options);
+
+    req->Annotate().With(MakeFinishDistributedWriteSessionRequestTags(sessionWithResults.Session));
 
     SetControlMultiplexingBandIfEnabled(*req, GetRpcProxyConnection()->GetConfig());
 
@@ -904,6 +902,8 @@ TFuture<TDistributedWriteFileSessionWithCookies> TClientBase::StartDistributedWr
 
     auto req = proxy.StartDistributedWriteFileSession();
     FillRequest(req.Get(), path, options);
+
+    req->Annotate().With(MakeStartDistributedWriteFileSessionRequestTags(path));
 
     SetControlMultiplexingBandIfEnabled(*req, GetRpcProxyConnection()->GetConfig());
 
@@ -931,6 +931,8 @@ TFuture<void> TClientBase::PingDistributedWriteFileSession(
 
     FillRequest(req.Get(), session, options);
 
+    req->Annotate().With(MakePingDistributedWriteFileSessionRequestTags(session));
+
     SetControlMultiplexingBandIfEnabled(*req, GetRpcProxyConnection()->GetConfig());
 
     return req->Invoke().AsVoid();
@@ -945,6 +947,8 @@ TFuture<void> TClientBase::FinishDistributedWriteFileSession(
     auto req = proxy.FinishDistributedWriteFileSession();
 
     FillRequest(req.Get(), session, options);
+
+    req->Annotate().With(MakeFinishDistributedWriteFileSessionRequestTags(session.Session));
 
     SetControlMultiplexingBandIfEnabled(*req, GetRpcProxyConnection()->GetConfig());
 
@@ -975,8 +979,8 @@ TFuture<TUnversionedLookupRowsResult> TClientBase::LookupRows(
         }
     }
     EnrichTracingForLookupRequest(req->TracingTags(), path, req->columns());
-    req->set_timestamp(options.Timestamp);
-    req->set_retention_timestamp(options.RetentionTimestamp);
+    req->set_timestamp(ToProto(options.Timestamp));
+    req->set_retention_timestamp(ToProto(options.RetentionTimestamp));
     req->set_keep_missing_rows(options.KeepMissingRows);
     req->set_enable_partial_result(options.EnablePartialResult);
     req->set_replica_consistency(static_cast<NProto::EReplicaConsistency>(options.ReplicaConsistency));
@@ -1028,7 +1032,7 @@ TFuture<TVersionedLookupRowsResult> TClientBase::VersionedLookupRows(
         }
     }
     EnrichTracingForLookupRequest(req->TracingTags(), path, req->columns());
-    req->set_timestamp(options.Timestamp);
+    req->set_timestamp(ToProto(options.Timestamp));
     req->set_keep_missing_rows(options.KeepMissingRows);
     req->set_enable_partial_result(options.EnablePartialResult);
     req->set_replica_consistency(static_cast<NProto::EReplicaConsistency>(options.ReplicaConsistency));
@@ -1125,8 +1129,8 @@ TFuture<std::vector<TUnversionedLookupRowsResult>> TClientBase::MultiLookupRows(
     }
 
     req->set_replica_consistency(static_cast<NProto::EReplicaConsistency>(options.ReplicaConsistency));
-    req->set_timestamp(options.Timestamp);
-    req->set_retention_timestamp(options.RetentionTimestamp);
+    req->set_timestamp(ToProto(options.Timestamp));
+    req->set_retention_timestamp(ToProto(options.RetentionTimestamp));
     req->set_multiplexing_band(static_cast<NProto::EMultiplexingBand>(options.MultiplexingBand));
     ToProto(req->mutable_tablet_read_options(), options);
 
@@ -1174,7 +1178,7 @@ void FillRequestBySelectRowsOptionsBase(
     const std::optional<NYPath::TYPath>& defaultUdfRegistryPath,
     TRequest request)
 {
-    request->set_timestamp(options.Timestamp);
+    request->set_timestamp(ToProto(options.Timestamp));
     if (options.UdfRegistryPath) {
         request->set_udf_registry_path(*options.UdfRegistryPath);
     } else if (defaultUdfRegistryPath) {
@@ -1184,6 +1188,7 @@ void FillRequestBySelectRowsOptionsBase(
     if (options.HyperLogLogPrecision) {
         request->set_hyper_log_log_precision(*options.HyperLogLogPrecision);
     }
+    request->set_merge_versioned_rows(options.MergeVersionedRows);
 }
 
 TFuture<TSelectRowsResult> TClientBase::SelectRows(
@@ -1209,7 +1214,7 @@ TFuture<TSelectRowsResult> TClientBase::SelectRows(
 
     FillRequestBySelectRowsOptionsBase(options, config->UdfRegistryPath, req);
     // TODO(ifsmirnov): retention timestamp in explain_query.
-    req->set_retention_timestamp(options.RetentionTimestamp);
+    req->set_retention_timestamp(ToProto(options.RetentionTimestamp));
     // TODO(lukyan): Move to FillRequestBySelectRowsOptionsBase
     req->SetTimeout(options.Timeout.value_or(config->DefaultSelectRowsTimeout));
 
@@ -1241,7 +1246,6 @@ TFuture<TSelectRowsResult> TClientBase::SelectRows(
     ToProto(req->mutable_suppressable_access_tracking_options(), options);
     req->set_replica_consistency(static_cast<NProto::EReplicaConsistency>(options.ReplicaConsistency));
     req->set_use_canonical_null_relations(options.UseCanonicalNullRelations);
-    req->set_merge_versioned_rows(options.MergeVersionedRows);
     ToProto(req->mutable_versioned_read_options(), options.VersionedReadOptions);
     YT_OPTIONAL_SET_PROTO(req, use_lookup_cache, options.UseLookupCache);
     YT_OPTIONAL_SET_PROTO(req, expression_builder_version, options.ExpressionBuilderVersion);
@@ -1292,7 +1296,7 @@ TFuture<TPullRowsResult> TClientBase::PullRows(
     req->set_tablet_rows_per_read(options.TabletRowsPerRead);
     ToProto(req->mutable_replication_progress(), options.ReplicationProgress);
     if (options.UpperTimestamp != NullTimestamp) {
-        req->set_upper_timestamp(options.UpperTimestamp);
+        req->set_upper_timestamp(ToProto(options.UpperTimestamp));
     }
     for (auto [tabletId, rowIndex] : options.StartReplicationRowIndexes) {
         auto* protoReplicationRowIndex = req->add_start_replication_row_indexes();
@@ -1312,10 +1316,12 @@ TFuture<TPullRowsResult> TClientBase::PullRows(
             int rowIndex = protoReplicationRowIndex.row_index();
             if (result.EndReplicationRowIndexes.contains(tabletId)) {
                 THROW_ERROR_EXCEPTION("Duplicate tablet id in end replication row indexes")
-                    << TErrorAttribute("tablet_id", tabletId);
+                    .With("tablet_id", tabletId);
             }
             InsertOrCrash(result.EndReplicationRowIndexes, std::pair(tabletId, rowIndex));
         }
+
+        FromProto(&result.SubrequestErrors, rsp->subrequest_errors());
 
         result.Rowset = DeserializeRowset(
             rsp->rowset_descriptor(),

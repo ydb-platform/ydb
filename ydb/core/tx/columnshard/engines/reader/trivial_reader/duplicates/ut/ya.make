@@ -1,7 +1,5 @@
 UNITTEST_FOR(ydb/core/tx/columnshard/engines/reader/trivial_reader/duplicates)
 
-FORK_SUBTESTS()
-
 SIZE(MEDIUM)
 
 PEERDIR(
@@ -28,6 +26,7 @@ PEERDIR(
     ydb/core/tx/columnshard/engines/storage/indexes
     ydb/core/tx/columnshard/splitter
     ydb/core/tx/columnshard/test_helper
+    ydb/core/tx/conveyor_composite/service
     ydb/core/tx/conveyor_composite/usage
     ydb/core/tx/general_cache/usage
     ydb/library/actors/core
@@ -39,6 +38,7 @@ YQL_LAST_ABI_VERSION()
 
 SRCS(
     ut_filters.cpp
+    ut_index_memory.cpp
     ut_manager.cpp
 )
 

@@ -34,6 +34,8 @@ struct TEvTabletCounters {
         EvTabletLabeledCountersRequest,
         EvTabletLabeledCountersResponse,
         EvRemoveDatabase,
+        EvTabletSetTableInfo,
+        EvTabletLabeledCountersForgetTablet,
         EvEnd
     };
 
@@ -50,15 +52,42 @@ struct TEvTabletCounters {
         TAutoPtr<TTabletCountersBase> ExecutorCounters;
         TAutoPtr<TTabletCountersBase> AppCounters;
         TIntrusivePtr<TInFlightCookie> InFlightCounter;     // Used to detect when previous event has been consumed by the aggregator
+        const ui32 FollowerId; // 0 = leader, >0 = replica
 
         TEvTabletAddCounters(TIntrusivePtr<TInFlightCookie> inFlightCounter, ui64 tabletID, NKikimrTabletBase::TTabletTypes::EType tabletType, TPathId tenantPathId,
-            TAutoPtr<TTabletCountersBase> executorCounters, TAutoPtr<TTabletCountersBase> appCounters)
+            TAutoPtr<TTabletCountersBase> executorCounters, TAutoPtr<TTabletCountersBase> appCounters,
+            ui32 followerId = 0)
             : TabletID(tabletID)
             , TabletType(tabletType)
             , TenantPathId(tenantPathId)
             , ExecutorCounters(executorCounters)
             , AppCounters(appCounters)
             , InFlightCounter(inFlightCounter)
+            , FollowerId(followerId)
+        {}
+    };
+
+    // primary user table served by a tablet
+    struct TEvTabletSetTableInfo : public TEventLocal<TEvTabletSetTableInfo, EvTabletSetTableInfo> {
+        const ui64 TabletID;
+        const TPathId TenantPathId;
+        const ui32 FollowerId; // 0 = leader, >0 = replica
+        const TPathId TableId;
+        const TString TablePath;
+        const ui64 SchemaVersion;
+        // plain to keep this free of the schemeshard proto header
+        const ui32 MetricsLevel;
+
+        TEvTabletSetTableInfo(ui64 tabletID, TPathId tenantPathId,
+            ui32 followerId, TPathId tableId, const TString& tablePath, ui64 schemaVersion,
+            ui32 metricsLevel)
+            : TabletID(tabletID)
+            , TenantPathId(tenantPathId)
+            , FollowerId(followerId)
+            , TableId(tableId)
+            , TablePath(tablePath)
+            , SchemaVersion(schemaVersion)
+            , MetricsLevel(metricsLevel)
         {}
     };
 
@@ -75,17 +104,31 @@ struct TEvTabletCounters {
         {}
     };
 
+    struct TEvTabletLabeledCountersForgetTablet
+        : public TEventLocal<TEvTabletLabeledCountersForgetTablet, EvTabletLabeledCountersForgetTablet> {
+        const ui64 TabletID;
+        const NKikimrTabletBase::TTabletTypes::EType TabletType;
+
+        TEvTabletLabeledCountersForgetTablet(ui64 tabletID, NKikimrTabletBase::TTabletTypes::EType tabletType)
+            : TabletID(tabletID)
+            , TabletType(tabletType)
+        {}
+    };
+
     //
     struct TEvTabletCountersForgetTablet : public TEventLocal<TEvTabletCountersForgetTablet, EvTabletCountersForgetTablet> {
         //
         const ui64 TabletID;
         const NKikimrTabletBase::TTabletTypes::EType TabletType;
         const TPathId TenantPathId;
+        const ui32 FollowerId; // 0 = leader, >0 = replica
 
-        TEvTabletCountersForgetTablet(ui64 tabletID, NKikimrTabletBase::TTabletTypes::EType tabletType, TPathId tenantPathId)
+        TEvTabletCountersForgetTablet(ui64 tabletID, NKikimrTabletBase::TTabletTypes::EType tabletType, TPathId tenantPathId,
+            ui32 followerId = 0)
             : TabletID(tabletID)
             , TabletType(tabletType)
             , TenantPathId(tenantPathId)
+            , FollowerId(followerId)
         {}
     };
 
@@ -125,16 +168,18 @@ struct TTabletLabeledCountersResponseContext {
 };
 
 ////////////////////////////////////////////
-void TabletCountersForgetTablet(ui64 tabletId, NKikimrTabletBase::TTabletTypes::EType tabletType, TPathId tenantPathId, bool follower, TActorIdentity identity);
+void TabletCountersForgetTablet(ui64 tabletId, NKikimrTabletBase::TTabletTypes::EType tabletType, TPathId tenantPathId, bool follower, TActorIdentity identity, ui32 followerId = 0);
 
 TStringBuf GetHistogramAggregateSimpleName(TStringBuf name);
 bool IsHistogramAggregateSimpleName(TStringBuf name);
 
 ////////////////////////////////////////////
+// A null externalGroup publishes no ydb metrics; followerGroup adds the follower ones to them
 TIntrusivePtr<NSysView::IDbCounters> CreateTabletDbCounters(
     ::NMonitoring::TDynamicCounterPtr externalGroup,
     ::NMonitoring::TDynamicCounterPtr internalGroup,
-    THolder<TTabletCountersBase> executorCounters);
+    THolder<TTabletCountersBase> executorCounters,
+    ::NMonitoring::TDynamicCounterPtr followerGroup = {});
 
 ////////////////////////////////////////////
 IActor* CreateTabletCountersAggregator(bool follower);

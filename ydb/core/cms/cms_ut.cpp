@@ -1,16 +1,28 @@
 #include "cms_impl.h"
 #include "info_collector.h"
+#include "json_proxy_ddisk.h"
 #include "ut_helpers.h"
 #include "walle.h"
 #include "cms_ut_common.h"
 
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/base/ticket_parser.h>
+#include <ydb/core/base/tabletid.h>
+#include <ydb/core/protos/blobstorage_ddisk.pb.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 
+#include <library/cpp/json/json_reader.h>
+#include <library/cpp/monlib/service/mon_service_http_request.h>
 #include <library/cpp/svnversion/svnversion.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <limits>
+#include <optional>
+#include <util/generic/algorithm.h>
+#include <util/string/printf.h>
+#include <ydb/core/base/services/blobstorage_service_id.h>
+
+#include <util/stream/null.h>
 #include <util/system/hostname.h>
 
 namespace NKikimr::NCmsTest {
@@ -22,6 +34,90 @@ using namespace NKikimrCms;
 using namespace NKikimrBlobStorage;
 
 namespace {
+
+class TFakeMonHttpRequest: public NMonitoring::IMonHttpRequest {
+public:
+    TFakeMonHttpRequest(HTTP_METHOD method, TString uri, THttpHeaders headers, TString body)
+        : Method(method)
+        , Uri(std::move(uri))
+        , Headers(std::move(headers))
+        , Body(std::move(body))
+        , Params(TStringBuf(Uri).After('?'))
+        , PostParams(Body)
+    {
+    }
+
+    IOutputStream& Output() override {
+        return Cnull;
+    }
+
+    HTTP_METHOD GetMethod() const override {
+        return Method;
+    }
+
+    TStringBuf GetPath() const override {
+        return TStringBuf(Uri).Before('?');
+    }
+
+    TStringBuf GetPathInfo() const override {
+        return GetPath();
+    }
+
+    TStringBuf GetUri() const override {
+        return Uri;
+    }
+
+    const TCgiParameters& GetParams() const override {
+        return Params;
+    }
+
+    const TCgiParameters& GetPostParams() const override {
+        return PostParams;
+    }
+
+    TStringBuf GetPostContent() const override {
+        return Body;
+    }
+
+    const THttpHeaders& GetHeaders() const override {
+        return Headers;
+    }
+
+    TStringBuf GetHeader(TStringBuf name) const override {
+        if (const auto* header = Headers.FindHeader(name)) {
+            return header->Value();
+        }
+        return {};
+    }
+
+    TStringBuf GetCookie(TStringBuf) const override {
+        return {};
+    }
+
+    TString GetRemoteAddr() const override {
+        return {};
+    }
+
+    TString GetServiceTitle() const override {
+        return {};
+    }
+
+    NMonitoring::IMonPage* GetPage() const override {
+        return nullptr;
+    }
+
+    NMonitoring::IMonHttpRequest* MakeChild(NMonitoring::IMonPage*, const TString&) const override {
+        return nullptr;
+    }
+
+private:
+    const HTTP_METHOD Method;
+    const TString Uri;
+    const THttpHeaders Headers;
+    const TString Body;
+    const TCgiParameters Params;
+    const TCgiParameters PostParams;
+};
 
 void CheckLoadLogRecord(const NKikimrCms::TLogRecord &rec,
                         const TString &host,
@@ -35,6 +131,213 @@ void CheckLoadLogRecord(const NKikimrCms::TLogRecord &rec,
     UNIT_ASSERT_VALUES_EQUAL(data.GetHost(), host);
     UNIT_ASSERT_VALUES_EQUAL(data.GetNodeId(), nodeId);
     UNIT_ASSERT_VALUES_EQUAL(data.GetVersion(), version);
+}
+
+void SetRunningSysTablet(ui32 nodeId, bool running) {
+    TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+    auto &info = TFakeNodeWhiteboardService::Info[nodeId];
+    const ui64 tabletId = MakeBSControllerID();
+    if (running) {
+        auto &tablet = info.TabletStateInfo[tabletId];
+        tablet.SetTabletId(tabletId);
+        tablet.SetType(TTabletTypes::BSController);
+        tablet.SetState(NKikimrWhiteboard::TTabletStateInfo::Active);
+        tablet.SetLeader(true);
+    } else {
+        info.TabletStateInfo.erase(tabletId);
+    }
+}
+
+TString SendCmsHttpRequest(TCmsTestEnv& env, HTTP_METHOD method, const TString& uri, const TString& body,
+        auto createHandler) {
+    TFakeMonHttpRequest httpRequest(method, uri, {}, body);
+    const auto edge = env.AllocateEdgeActor();
+    NMon::TEvHttpInfo::TPtr event = static_cast<NMon::TEvHttpInfo::THandle*>(new IEventHandle(
+        TActorId(), edge, new NMon::TEvHttpInfo(httpRequest)));
+    env.Register(createHandler(event));
+    TAutoPtr<IEventHandle> handle;
+    const auto* response = env.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(handle);
+    UNIT_ASSERT(response);
+    return response->Answer;
+}
+
+TString SendWalleHttpRequest(TCmsTestEnv& env, HTTP_METHOD method, const TString& uri, const TString& body = {}) {
+    return SendCmsHttpRequest(env, method, uri, body, CreateWalleApiHandler);
+}
+
+TString SendDDiskHttpRequest(TCmsTestEnv& env, const TString& uri) {
+    return SendCmsHttpRequest(env, HTTP_METHOD_GET, uri, {}, [](auto& event) { return new TJsonProxyDDisk(event); });
+}
+
+NJson::TJsonValue ParseHttpOkJson(const TString& response) {
+    UNIT_ASSERT_C(response.StartsWith("HTTP/1.1 200"), response);
+    const auto bodyOffset = response.find("\r\n\r\n");
+    UNIT_ASSERT_C(bodyOffset != TString::npos, response);
+    NJson::TJsonValue json;
+    UNIT_ASSERT(NJson::ReadJsonTree(TStringBuf(response).SubStr(bodyOffset + 4), &json, true));
+    return json;
+}
+
+void CheckWalleHttpTask(const TString &response, const TString &status, ui32 nodeId) {
+    const auto json = ParseHttpOkJson(response);
+    UNIT_ASSERT_VALUES_EQUAL_C(json["status"].GetString(), status, response);
+    UNIT_ASSERT_VALUES_EQUAL(json["hosts"].GetArray().size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(json["hosts"][0].GetString(), ToString(nodeId));
+}
+
+TString MakeWalleDrainDataJson(ui32 nodeId, const TString &drainData = "true",
+    const TString &action = "redeploy", const TString &taskId = "eviction") {
+    return Sprintf(R"({"id":"%s","type":"automated","issuer":"UT","action":"%s","hosts":["%u"],"drain_data":%s})",
+        taskId.c_str(), action.c_str(), nodeId, drainData.c_str());
+}
+
+void SetVDisksMoved(TCmsTestEnv &env, const TTestEnvOpts &opts, ui32 nodeId, bool moved) {
+    auto &node = TFakeNodeWhiteboardService::Info[nodeId];
+    node.VDisksMoved = moved;
+    if (moved) {
+        node.VDiskStateInfo.clear();
+    }
+    env.RegenerateBSConfig(TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig(), opts);
+}
+
+void CheckWalleHostDrainRequest(TCmsTestEnv &env, ui32 nodeId,
+    const TString &expectedStatus, bool blockedByGroup = false) {
+    const auto response = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
+        MakeWalleDrainDataJson(nodeId, "true", "redeploy", "policy"));
+    CheckWalleHttpTask(response, expectedStatus, nodeId);
+    if (blockedByGroup) {
+        // An unrelated node limit or StateStorage check must not make this test pass.
+        const auto json = ParseHttpOkJson(response);
+        const auto &reason = json["message"].GetString();
+        UNIT_ASSERT_C(reason.Contains("Issue in affected group"), reason);
+        UNIT_ASSERT_C(reason.Contains("too many unavailable vdisks"), reason);
+    }
+}
+
+TTestEnvOpts MakeWalleStaticGroupTestOptions(bool mirror3dc) {
+    TTestEnvOpts opts(mirror3dc ? 18 : 16);
+    opts.UseMirror3dcErasure = mirror3dc;
+    opts.DataCenterCount = mirror3dc ? 3 : 1;
+    return opts.WithSentinel();
+}
+
+void TestWalleHostDrainPreservesStaticGroupAvailability(bool mirror3dc) {
+    TCmsTestEnv env(MakeWalleStaticGroupTestOptions(mirror3dc));
+    const auto first = env.GetNodeId(0);
+    auto config = env.GetCmsConfig();
+    config.SetHostDrainAllowStaticToRemain(true);
+    env.SetCmsConfig(config);
+
+    // Existing permissions and failed static VDisks must still block maintenance.
+    // Static VDisks stay in place; this test does not check BSC relocation settings.
+    CheckWalleHostDrainRequest(env, first, "ok");
+    CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+        MakeWalleDrainDataJson(first, "true", "redeploy", "first")), "ok", first);
+    for (ui32 peer : {1, 2}) {
+        CheckWalleHostDrainRequest(env, env.GetNodeId(peer), "in-process", true);
+    }
+    env.RestartCms();
+    for (ui32 peer : {1, 2}) {
+        CheckWalleHostDrainRequest(env, env.GetNodeId(peer), "in-process", true);
+    }
+    env.CheckWalleRemoveTask("first");
+    CheckWalleHostDrainRequest(env, env.GetNodeId(1), "ok");
+
+    auto &vdisk = TFakeNodeWhiteboardService::Info.at(first).VDiskStateInfo.begin()->second;
+    vdisk.SetVDiskState(NKikimrWhiteboard::PDiskError);
+    for (ui32 peer : {1, 2}) {
+        CheckWalleHostDrainRequest(env, env.GetNodeId(peer), "in-process", true);
+    }
+    vdisk.SetVDiskState(NKikimrWhiteboard::OK);
+    CheckWalleHostDrainRequest(env, env.GetNodeId(1), "ok");
+    env.CheckWalleListTasks(0);
+}
+
+TVDiskID SimulateStaticVDiskRelocation(ui32 groupId, ui32 source, ui32 target) {
+    TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+    auto &config = *TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig();
+    const ui32 targetPDisk = TFakeNodeWhiteboardService::Info.at(target).PDiskStateInfo.begin()->first;
+    constexpr ui32 targetSlot = 2000;
+    std::optional<NKikimrBlobStorage::TBaseConfig::TVSlot> donorSlot;
+    std::optional<TVDiskID> relocatedId;
+
+    // Model QueryBaseConfig + Whiteboard after a static group generation change.
+    // This does not exercise BSC's decision to initiate the relocation.
+    for (auto &slot : *config.MutableVSlot()) {
+        if (slot.GetGroupId() != groupId) {
+            continue;
+        }
+        const auto nodeId = slot.GetVSlotId().GetNodeId();
+        const TVDiskID oldId(groupId, slot.GetGroupGeneration(), slot.GetFailRealmIdx(),
+            slot.GetFailDomainIdx(), slot.GetVDiskIdx());
+        const TVDiskID newId(groupId, oldId.GroupGeneration + 1, oldId);
+        auto &whiteboard = TFakeNodeWhiteboardService::Info.at(nodeId).VDiskStateInfo;
+        auto state = whiteboard.at(oldId);
+        slot.SetGroupGeneration(newId.GroupGeneration);
+        VDiskIDFromVDiskID(newId, state.MutableVDiskId());
+
+        if (nodeId == source) {
+            UNIT_ASSERT(!donorSlot);
+            donorSlot = slot;
+            donorSlot->SetGroupGeneration(oldId.GroupGeneration);
+            auto *donor = slot.AddDonors();
+            VDiskIDFromVDiskID(oldId, donor->MutableVDiskId());
+            donor->MutableVSlotId()->CopyFrom(donorSlot->GetVSlotId());
+            whiteboard.at(oldId).SetDonorMode(true);
+            slot.MutableVSlotId()->SetNodeId(target);
+            slot.MutableVSlotId()->SetPDiskId(targetPDisk);
+            slot.MutableVSlotId()->SetVSlotId(targetSlot);
+            state.SetPDiskId(targetPDisk);
+            state.SetVDiskSlotId(targetSlot);
+            state.SetReplicated(false);
+            TFakeNodeWhiteboardService::Info.at(target).VDiskStateInfo.emplace(newId, state);
+            relocatedId = newId;
+        } else {
+            whiteboard.erase(oldId);
+            whiteboard.emplace(newId, state);
+        }
+    }
+    UNIT_ASSERT(donorSlot);
+    UNIT_ASSERT(relocatedId);
+    bool updatedGroup = false;
+    for (auto &group : *config.MutableGroup()) {
+        if (group.GetGroupId() == groupId) {
+            updatedGroup = true;
+            group.SetGroupGeneration(relocatedId->GroupGeneration);
+            for (auto &slotId : *group.MutableVSlotId()) {
+                if (slotId.GetNodeId() == source) {
+                    slotId.SetNodeId(target);
+                    slotId.SetPDiskId(targetPDisk);
+                    slotId.SetVSlotId(targetSlot);
+                }
+            }
+        }
+    }
+    UNIT_ASSERT(updatedGroup);
+    // The old static slot may remain as a donor, outside the current group membership.
+    config.AddVSlot()->CopyFrom(*donorSlot);
+    return *relocatedId;
+}
+
+void TestWalleHostDrainChecksAvailabilityDuringStaticVDiskRelocation(bool mirror3dc) {
+    TCmsTestEnv env(MakeWalleStaticGroupTestOptions(mirror3dc));
+    auto config = env.GetCmsConfig();
+    config.SetHostDrainAllowStaticToRemain(true);
+    env.SetCmsConfig(config);
+    const auto source = env.GetNodeId(0);
+    const auto peer = env.GetNodeId(1);
+    const auto target = env.GetNodeId(mirror3dc ? 9 : 8);
+    CheckWalleHostDrainRequest(env, peer, "ok");
+
+    const auto relocatedId = SimulateStaticVDiskRelocation(0, source, target);
+    // The new copy is not replicated. Taking another member must be blocked by the group.
+    CheckWalleHostDrainRequest(env, peer, "in-process", true);
+
+    {
+        TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+        TFakeNodeWhiteboardService::Info.at(target).VDiskStateInfo.at(relocatedId).SetReplicated(true);
+    }
+    CheckWalleHostDrainRequest(env, peer, "ok");
 }
 
 } // anonymous namespace
@@ -95,6 +398,1340 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
             UNIT_ASSERT(group.VDisks.contains(TVDiskID(groupId, 1, 0, 5, 0)));
             UNIT_ASSERT(group.VDisks.contains(TVDiskID(groupId, 1, 0, 6, 0)));
             UNIT_ASSERT(group.VDisks.contains(TVDiskID(groupId, 1, 0, 7, 0)));
+        }
+    }
+
+    Y_UNIT_TEST(DDiskInfoReadApiEmptyState)
+    {
+        TCmsTestEnv env(8);
+
+        const auto list = env.RequestDDiskInfoList();
+        UNIT_ASSERT_VALUES_EQUAL(list.GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(list.TabletsSize(), 0);
+
+        const auto snapshot = env.RequestDDiskInfo(42);
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.GetStatus(), NKikimrProto::NOT_FOUND);
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.GetTabletId(), 42);
+    }
+
+    Y_UNIT_TEST(DDiskInfoSyncOnCmsActivation)
+    {
+        TCmsTestEnv env(8);
+        env.ConfigureDDiskPool();
+
+        const ui64 tabletId = 1001;
+        const auto allocation = env.AllocateDDiskBlockGroup(tabletId, 1);
+        UNIT_ASSERT_VALUES_EQUAL_C(allocation.GetStatus(), NKikimrProto::OK,
+            allocation.ShortDebugString());
+
+        const auto bscSnapshot = env.RequestBSControllerDDiskInfo(tabletId);
+        UNIT_ASSERT_VALUES_EQUAL_C(bscSnapshot.GetStatus(), NKikimrProto::OK,
+            bscSnapshot.ShortDebugString());
+        env.WaitForDDiskInfo(tabletId, bscSnapshot.GetRevision());
+
+        env.RestartCms();
+
+        const auto snapshot = env.WaitForDDiskInfo(tabletId, bscSnapshot.GetRevision());
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.GetTabletId(), tabletId);
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.GetRevision(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.GroupsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.GetGroups(0).GetDirectBlockGroupId(), 1);
+    }
+
+    Y_UNIT_TEST(DDiskInfoSyncOnBscUpdate)
+    {
+        TCmsTestEnv env(8);
+        env.ConfigureDDiskPool(2);
+
+        const ui64 tabletId = 1002;
+        const auto first = env.AllocateDDiskBlockGroup(tabletId, 1);
+        UNIT_ASSERT_VALUES_EQUAL_C(first.GetStatus(), NKikimrProto::OK,
+            first.ShortDebugString());
+        const auto initial = env.WaitForDDiskInfo(tabletId, 1);
+        UNIT_ASSERT_VALUES_EQUAL(initial.GroupsSize(), 1);
+
+        const auto second = env.AllocateDDiskBlockGroup(tabletId, 2);
+        UNIT_ASSERT_VALUES_EQUAL_C(second.GetStatus(), NKikimrProto::OK,
+            second.ShortDebugString());
+        const auto updated = env.WaitForDDiskInfo(tabletId, 2);
+        UNIT_ASSERT_VALUES_EQUAL(updated.GetRevision(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(updated.GroupsSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(updated.GetGroups(0).GetDirectBlockGroupId(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(updated.GetGroups(1).GetDirectBlockGroupId(), 2);
+    }
+
+    Y_UNIT_TEST(DDiskInfoSurvivesBscRestart)
+    {
+        TCmsTestEnv env(8);
+        env.ConfigureDDiskPool();
+
+        const ui64 tabletId = 1003;
+        const auto allocation = env.AllocateDDiskBlockGroup(tabletId, 1);
+        UNIT_ASSERT_VALUES_EQUAL_C(allocation.GetStatus(), NKikimrProto::OK,
+            allocation.ShortDebugString());
+        const auto before = env.WaitForDDiskInfo(tabletId, 1);
+
+        env.RestartBSController();
+
+        const auto after = env.WaitForDDiskInfo(tabletId, before.GetRevision());
+        UNIT_ASSERT_VALUES_EQUAL(after.GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetRevision(), before.GetRevision());
+        UNIT_ASSERT_VALUES_EQUAL(after.GroupsSize(), before.GroupsSize());
+        UNIT_ASSERT_VALUES_EQUAL(after.GetGroups(0).GetDirectBlockGroupId(), 1);
+    }
+
+    Y_UNIT_TEST(DDiskInfoSyncContinuesAfterBscRestart)
+    {
+        TCmsTestEnv env(8);
+        env.ConfigureDDiskPool(2);
+
+        const ui64 tabletId = 1005;
+        const auto first = env.AllocateDDiskBlockGroup(tabletId, 1);
+        UNIT_ASSERT_VALUES_EQUAL_C(first.GetStatus(), NKikimrProto::OK,
+            first.ShortDebugString());
+        env.WaitForDDiskInfo(tabletId, 1);
+
+        env.RestartBSController();
+
+        const auto second = env.AllocateDDiskBlockGroup(tabletId, 2);
+        UNIT_ASSERT_VALUES_EQUAL_C(second.GetStatus(), NKikimrProto::OK,
+            second.ShortDebugString());
+        const auto updated = env.WaitForDDiskInfo(tabletId, 2);
+        UNIT_ASSERT_VALUES_EQUAL(updated.GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(updated.GetRevision(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(updated.GroupsSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(updated.GetGroups(0).GetDirectBlockGroupId(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(updated.GetGroups(1).GetDirectBlockGroupId(), 2);
+    }
+
+    Y_UNIT_TEST(DDiskInfoPersistsWhenBscIsUnavailable)
+    {
+        TCmsTestEnv env(8);
+        env.ConfigureDDiskPool();
+
+        const ui64 tabletId = 1004;
+        const auto allocation = env.AllocateDDiskBlockGroup(tabletId, 1);
+        UNIT_ASSERT_VALUES_EQUAL_C(allocation.GetStatus(), NKikimrProto::OK,
+            allocation.ShortDebugString());
+        const auto before = env.WaitForDDiskInfo(tabletId, 1);
+
+        env.SendRestartBSController();
+        env.RestartCms();
+
+        const auto after = env.RequestDDiskInfo(tabletId);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetTabletId(), tabletId);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetRevision(), before.GetRevision());
+        UNIT_ASSERT_VALUES_EQUAL(after.GroupsSize(), before.GroupsSize());
+        UNIT_ASSERT_VALUES_EQUAL(after.GetGroups(0).GetDirectBlockGroupId(), 1);
+    }
+
+    Y_UNIT_TEST(DDiskInfoSyncLimitsInFlightRequests)
+    {
+        TCmsTestEnv env(8);
+        env.ConfigureDDiskPool(1);
+
+        const TActorId cmsActorId = ResolveTablet(env, env.CmsId);
+
+        TVector<TAutoPtr<IEventHandle>> delayedResults;
+        ui32 getRequests = 0;
+        ui32 capturedResults = 0;
+        env.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvControllerDDiskInfoGetTablet) {
+                ++getRequests;
+            } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvControllerDDiskInfoGetTabletResult
+                    && ev->Recipient == cmsActorId
+                    && capturedResults < 16) {
+                ++capturedResults;
+                delayedResults.emplace_back(ev.Release());
+                return TTestActorRuntime::EEventAction::DROP;
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        for (ui64 tabletId = 1; tabletId <= 17; ++tabletId) {
+            const auto allocation = env.AllocateDDiskBlockGroup(tabletId, tabletId);
+            UNIT_ASSERT_VALUES_EQUAL_C(allocation.GetStatus(), NKikimrProto::OK,
+                allocation.ShortDebugString());
+        }
+
+        UNIT_ASSERT_VALUES_EQUAL(getRequests, 16);
+        UNIT_ASSERT_VALUES_EQUAL(delayedResults.size(), 16);
+
+        env.Send(delayedResults.front().Release(), 0, true);
+        delayedResults.erase(delayedResults.begin());
+
+        TDispatchOptions options;
+        options.FinalEvents.emplace_back([&getRequests] (IEventHandle&) {
+            return getRequests == 17;
+        });
+        env.DispatchEvents(options);
+
+        UNIT_ASSERT_VALUES_EQUAL(getRequests, 17);
+    }
+
+    Y_UNIT_TEST(DDiskStorageMetadata)
+    {
+        TCmsTestEnv env(8);
+        env.ConfigureDDiskPool();
+        const ui64 tabletId = 72075186224038944;
+        UNIT_ASSERT_VALUES_EQUAL(env.AllocateDDiskBlockGroup(tabletId, 1).GetStatus(), NKikimrProto::OK);
+        const auto snapshot = env.RequestBSControllerDDiskInfo(tabletId);
+        env.WaitForDDiskInfo(tabletId, snapshot.GetRevision());
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            auto& tablet = TFakeNodeWhiteboardService::Info.at(env.GetNodeId(0)).TabletStateInfo[tabletId];
+            tablet.SetTabletId(tabletId);
+            tablet.SetLeader(true);
+            tablet.SetState(NKikimrWhiteboard::TTabletStateInfo::Active);
+            tablet.SetNbsDiskId("volume-42");
+            auto* group = TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)
+                ->MutableBaseConfig()->AddGroup();
+            group->SetIsProxyGroup(true); // identity-only fixture, not an ordinary storage group
+            group->SetStoragePoolName("pool-42");
+            for (const auto& dbg : snapshot.GetGroups()) {
+                auto addSlot = [&](const auto& id) {
+                    auto* slot = group->AddVSlotId();
+                    slot->SetNodeId(id.GetNodeId());
+                    slot->SetPDiskId(id.GetPDiskId());
+                    slot->SetVSlotId(id.GetDDiskSlotId());
+                };
+                for (const auto& id : dbg.GetDDiskId()) {
+                    addSlot(id);
+                }
+                for (const auto& id : dbg.GetPersistentBufferDDiskId()) {
+                    addSlot(id);
+                }
+            }
+        }
+        NKikimrCms::TDDiskTabletListRequest request;
+        request.SetFilterTabletId(ToString(tabletId));
+        auto tablets = env.RequestDDiskTabletList(request);
+        UNIT_ASSERT_VALUES_EQUAL(tablets.TabletsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(tablets.GetTablets(0).GetDiskId(), "volume-42");
+        const auto disks = env.RequestDDiskDiskList();
+        UNIT_ASSERT(disks.DisksSize() > 0);
+        for (const auto& disk : disks.GetDisks()) {
+            // Pool and actor identity are available without a live whiteboard space sample.
+            UNIT_ASSERT(!disk.HasDDiskOccupancy());
+            UNIT_ASSERT_VALUES_EQUAL(disk.GetStoragePoolName(), "pool-42");
+            const auto& id = disk.GetDiskId();
+            UNIT_ASSERT(!disk.HasDDiskPath());
+            UNIT_ASSERT_VALUES_EQUAL(disk.GetPersistentBufferId(), MakeBlobStoragePersistentBufferId(
+                id.GetNodeId(), id.GetPDiskId(), id.GetDDiskSlotId()).ToString());
+        }
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            TFakeNodeWhiteboardService::Info.at(env.GetNodeId(0)).TabletStateInfo[tabletId].ClearNbsDiskId();
+        }
+        tablets = env.RequestDDiskTabletList(request);
+        UNIT_ASSERT(!tablets.GetTablets(0).HasDiskId());
+    }
+
+    Y_UNIT_TEST(DDiskTabletListEmptyState)
+    {
+        TCmsTestEnv env(8);
+
+        const auto tablets = env.RequestDDiskTabletList();
+        UNIT_ASSERT_VALUES_EQUAL(tablets.GetStatus().GetCode(), NKikimrCms::TStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL(tablets.GetTotalCount(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(tablets.TabletsSize(), 0);
+
+        const auto disks = env.RequestDDiskDiskList();
+        UNIT_ASSERT_VALUES_EQUAL(disks.GetStatus().GetCode(), NKikimrCms::TStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL(disks.GetTotalCount(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(disks.DisksSize(), 0);
+    }
+
+    Y_UNIT_TEST(DDiskHttpRequiresCmsSupport)
+    {
+        TCmsTestEnv env(8);
+        env.ConfigureDDiskPool();
+        constexpr ui64 tabletId = 1001;
+        UNIT_ASSERT_VALUES_EQUAL(env.AllocateDDiskBlockGroup(tabletId, 1).GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(env.AllocateDDiskBlockGroup(tabletId + 1, 1).GetStatus(), NKikimrProto::OK);
+        env.WaitForDDiskInfo(tabletId + 1, 1);
+        env.WaitForDDiskInfo(tabletId, 1);
+
+        const TString layoutUri = "/api/json/ddisk/tablet?tablet_id=" + ToString(tabletId);
+        const TVector<TString> diagnosticsUris = {
+            "/api/json/ddisk/tablets?groups_only=1&fields_required=TabletId",
+            "/api/json/ddisk/tablets?only_problems=1&fields_required=TabletId",
+            "/api/json/ddisk/tablets?sort_by=degrade&fields_required=TabletId",
+            "/api/json/ddisk/tablets?fields_required=UnavailableDDiskCount",
+            "/api/json/ddisk/disks?inventory=1&fields_required=DiskId",
+            "/api/json/ddisk/disks?only_problems=1&include_component_problems=1&fields_required=DiskId",
+            "/api/json/ddisk/disks?node_id=1&fields_required=DiskId",
+            "/api/json/ddisk/disks?fields_required=DDiskStatus",
+            layoutUri + "&include_health=1",
+            "/api/json/ddisk/disks?inventory=1&tablet_id=" + ToString(tabletId) + "&node_id=1&pdisk_id=1&group_by=state&limit=0",
+        };
+        NKikimrCms::TVersionInfo legacyVersion;
+        legacyVersion.SetSupportWalleDrainData(true);
+        TString version;
+        ui32 requests = 0;
+        auto events = env.AddObserver<>([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvTabletPipe::EvClientConnected) {
+                auto* msg = ev->Get<TEvTabletPipe::TEvClientConnected>();
+                if (msg->TabletId == MakeCmsID()) {
+                    msg->VersionInfo = version;
+                }
+            } else if (ev->GetTypeRewrite() == TEvCms::EvDDiskTabletListRequest
+                    || ev->GetTypeRewrite() == TEvCms::EvDDiskInfoGetRequest
+                    || ev->GetTypeRewrite() == TEvCms::EvDDiskDiskListRequest) {
+                ++requests;
+            }
+        });
+        for (const TString& unsupported : {TString(), legacyVersion.SerializeAsString(), TString("\xff")}) {
+            version = unsupported;
+            for (const auto& uri : diagnosticsUris) {
+                const auto response = SendDDiskHttpRequest(env, uri);
+                UNIT_ASSERT_C(response.StartsWith("HTTP/1.1 503"), response);
+                UNIT_ASSERT_C(response.Contains("CMS does not support DDisk diagnostics"), response);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(requests, 0);
+
+        version = legacyVersion.SerializeAsString();
+        const auto layout = ParseHttpOkJson(SendDDiskHttpRequest(env, layoutUri));
+        UNIT_ASSERT_VALUES_EQUAL(layout["Status"].GetString(), "OK");
+        UNIT_ASSERT_VALUES_EQUAL(layout["TabletId"].GetUInteger(), tabletId);
+        UNIT_ASSERT_VALUES_EQUAL(layout["Groups"].GetArray().size(), 1);
+        UNIT_ASSERT(!layout.Has("Slots"));
+
+        // Older list responses contain only TotalCount. The proxy can recover
+        // UnfilteredCount for a paginated request without a row filter.
+        auto oldTablets = env.AddObserver<TEvCms::TEvDDiskTabletListResponse>([](auto& ev) {
+            ev->Get()->Record.ClearUnfilteredCount();
+        });
+        auto oldDisks = env.AddObserver<TEvCms::TEvDDiskDiskListResponse>([](auto& ev) {
+            ev->Get()->Record.ClearUnfilteredCount();
+        });
+        auto checkPage = [&](const TString& uri, const TString& rows, const TString& id) {
+            const auto page = ParseHttpOkJson(SendDDiskHttpRequest(env, uri));
+            UNIT_ASSERT_VALUES_EQUAL(page["Status"]["Code"].GetString(), "OK");
+            UNIT_ASSERT_VALUES_EQUAL(page["FieldsAvailable"].GetArray().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(page["FieldsAvailable"][0].GetString(), id);
+            UNIT_ASSERT(page["TotalCount"].GetUInteger() > 1);
+            UNIT_ASSERT_VALUES_EQUAL(page["UnfilteredCount"].GetUInteger(), page["TotalCount"].GetUInteger());
+            UNIT_ASSERT_VALUES_EQUAL(page[rows].GetArray().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(page[rows][0].GetMap().size(), 1);
+            UNIT_ASSERT(page[rows][0].Has(id));
+            return page[rows][0][id];
+        };
+        const auto tablet = checkPage("/api/json/ddisk/tablets?offset=1&limit=1&fields_required=TabletId",
+            "Tablets", "TabletId");
+        UNIT_ASSERT_VALUES_EQUAL(tablet.GetUInteger(), tabletId + 1);
+        const auto disk = checkPage("/api/json/ddisk/disks?offset=1&limit=1&fields_required=DiskId",
+            "Disks", "DiskId");
+        UNIT_ASSERT(disk["NodeId"].GetUInteger() > 0);
+        UNIT_ASSERT_VALUES_EQUAL(requests, 3);
+
+        const auto countsPage = ParseHttpOkJson(SendDDiskHttpRequest(env,
+            "/api/json/ddisk/disks?include_tablet_ids=0&fields_required=DDiskTabletCount,PersistentBufferTabletCount"));
+        const auto disksWithIds = env.RequestDDiskDiskList();
+        UNIT_ASSERT(disksWithIds.DisksSize() > 0);
+        UNIT_ASSERT_VALUES_EQUAL(countsPage["Disks"].GetArray().size(), disksWithIds.DisksSize());
+        for (size_t i = 0; i < disksWithIds.DisksSize(); ++i) {
+            const auto& row = countsPage["Disks"][i];
+            UNIT_ASSERT(row.Has("DiskId"));
+            UNIT_ASSERT(row.Has("DDiskTabletCount") && row.Has("PersistentBufferTabletCount"));
+            UNIT_ASSERT(!row.Has("DDiskTabletIds") && !row.Has("PersistentBufferTabletIds"));
+            UNIT_ASSERT_VALUES_EQUAL(row["DDiskTabletCount"].GetUInteger(), disksWithIds.GetDisks(i).DDiskTabletIdsSize());
+            UNIT_ASSERT_VALUES_EQUAL(row["PersistentBufferTabletCount"].GetUInteger(), disksWithIds.GetDisks(i).PersistentBufferTabletIdsSize());
+        }
+
+        const TString filteredUri = "/api/json/ddisk/tablets?filter=1001&fields_required=TabletId";
+        const auto filtered = ParseHttpOkJson(SendDDiskHttpRequest(env, filteredUri));
+        UNIT_ASSERT(!filtered.Has("UnfilteredCount"));
+        UNIT_ASSERT_VALUES_EQUAL(filtered["TotalCount"].GetUInteger(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(filtered["Tablets"].GetArray().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(filtered["Tablets"][0]["TabletId"].GetUInteger(), tabletId);
+
+        const TString diskProblemsUri = "/api/json/ddisk/disks?only_problems=1&fields_required=DiskId";
+        const auto diskProblemsWithoutCount = ParseHttpOkJson(SendDDiskHttpRequest(env, diskProblemsUri));
+        UNIT_ASSERT(!diskProblemsWithoutCount.Has("UnfilteredCount"));
+        UNIT_ASSERT(diskProblemsWithoutCount.Has("TotalCount"));
+        UNIT_ASSERT_VALUES_EQUAL(diskProblemsWithoutCount["TotalCount"].GetUInteger(), 0);
+        oldTablets.Remove();
+        oldDisks.Remove();
+        const auto diskProblems = ParseHttpOkJson(SendDDiskHttpRequest(env, diskProblemsUri));
+        UNIT_ASSERT_VALUES_EQUAL(diskProblems["TotalCount"].GetUInteger(), 0);
+        UNIT_ASSERT(diskProblems["UnfilteredCount"].GetUInteger() > 0);
+        const auto filteredPage = ParseHttpOkJson(SendDDiskHttpRequest(env, filteredUri));
+        UNIT_ASSERT_VALUES_EQUAL(filteredPage["TotalCount"].GetUInteger(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(filteredPage["UnfilteredCount"].GetUInteger(), 2);
+
+        events.Remove();
+        const auto response = SendDDiskHttpRequest(env, "/api/json/ddisk/tablets");
+        UNIT_ASSERT_C(response.StartsWith("HTTP/1.1 200"), response);
+    }
+
+    Y_UNIT_TEST(DDiskHttpTimeoutRange)
+    {
+        TCmsTestEnv env(8);
+        for (const TString timeout : {"0", "30001", "invalid"}) {
+            const auto response = SendDDiskHttpRequest(env, "/api/json/ddisk/tablets?timeout=" + timeout);
+            UNIT_ASSERT_C(response.StartsWith("HTTP/1.1 400"), response);
+            UNIT_ASSERT_C(response.Contains("timeout"), response);
+            UNIT_ASSERT_C(response.Contains("30000"), response);
+        }
+        const auto response = SendDDiskHttpRequest(env, "/api/json/ddisk/tablets?timeout=1");
+        UNIT_ASSERT_C(response.StartsWith("HTTP/1.1 200") || response.StartsWith("HTTP/1.1 408"), response);
+    }
+
+    Y_UNIT_TEST(DDiskComponentHealthConsistency)
+    {
+        TCmsTestEnv env(8);
+        env.ConfigureDDiskPool(1);
+        const auto pdisk = env.PDiskId(0, 0);
+        constexpr ui64 tabletId = 3201;
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            auto& info = TFakeNodeWhiteboardService::Info.at(pdisk.NodeId);
+            info.PDiskStateInfo.at(pdisk.DiskId).SetState(TPDiskState::Normal);
+            for (ui32 slot = 100; slot <= 102; ++slot) {
+                auto& sample = info.DDiskStateInfo.emplace_back();
+                sample.SetPDiskId(pdisk.DiskId);
+                sample.SetDDiskSlotId(slot);
+                sample.SetDDiskStatus(slot == 102 ? TDDiskStateInfo::Broken : TDDiskStateInfo::Ready);
+                sample.SetPersistentBufferStatus(slot == 102 ? TDDiskStateInfo::Ready : TDDiskStateInfo::Broken);
+                if (slot != 102) {
+                    sample.SetPersistentBufferStatusReason("buffer failure");
+                }
+            }
+        }
+        auto layout = env.AddObserver<TEvBlobStorage::TEvControllerDDiskInfoGetTabletResult>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            if (record.GetTabletId() != tabletId) {
+                return;
+            }
+            record.ClearGroups();
+            auto* group = record.AddGroups();
+            group->SetDirectBlockGroupId(1);
+            for (ui32 slot = 100; slot <= 102; ++slot) {
+                auto* id = slot == 101 ? group->AddPersistentBufferDDiskId() : group->AddDDiskId();
+                id->SetNodeId(pdisk.NodeId);
+                id->SetPDiskId(pdisk.DiskId);
+                id->SetDDiskSlotId(slot);
+            }
+            group->AddDDiskId(); // Unallocated slots do not fail.
+        });
+        UNIT_ASSERT_VALUES_EQUAL(env.AllocateDDiskBlockGroup(tabletId, 1).GetStatus(), NKikimrProto::OK);
+        env.WaitForDDiskInfo(tabletId, 1);
+        NKikimrCms::TDDiskTabletListRequest tabletsRequest;
+        tabletsRequest.SetOnlyProblems(true);
+        const auto tablets = env.RequestDDiskTabletList(tabletsRequest);
+        UNIT_ASSERT_VALUES_EQUAL(tablets.TabletsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(tablets.GetTablets(0).GetUnavailableDDiskCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(tablets.GetTablets(0).GetUnavailablePersistentBufferCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(tablets.GetTablets(0).GetDegrade(), 1);
+        const auto detail = env.RequestDDiskInfo(tabletId, true);
+        UNIT_ASSERT_VALUES_EQUAL(detail.SlotsSize(), 3);
+        const auto* buffer = FindIfPtr(detail.GetSlots(), [](const auto& slot) {
+            return slot.GetDDiskSlotId() == 101;
+        });
+        UNIT_ASSERT(buffer);
+        UNIT_ASSERT(buffer->GetPersistentBufferStatus() == TDDiskStateInfo::Broken);
+        UNIT_ASSERT_VALUES_EQUAL(buffer->GetPersistentBufferStatusReason(), "buffer failure");
+        NKikimrCms::TDDiskDiskListRequest disksRequest;
+        disksRequest.SetTabletId(tabletId);
+        disksRequest.SetOnlyProblems(true);
+        disksRequest.SetIncludeComponentProblems(true);
+        disksRequest.SetLimit(0);
+        const auto disks = env.RequestDDiskDiskList(disksRequest);
+        UNIT_ASSERT_VALUES_EQUAL(disks.GetTotalCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(disks.GetUnfilteredCount(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(disks.DisksSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(disks.GetDisks(0).GetDiskId().GetDDiskSlotId(), 101);
+        UNIT_ASSERT(disks.GetDisks(0).GetAvailable());
+        UNIT_ASSERT_VALUES_EQUAL(disks.GetDisks(0).GetState(), "Normal");
+        UNIT_ASSERT(disks.GetDisks(0).GetPersistentBufferStatus() == TDDiskStateInfo::Broken);
+        UNIT_ASSERT_VALUES_EQUAL(disks.GetDisks(0).GetPersistentBufferStatusReason(), "buffer failure");
+        UNIT_ASSERT_VALUES_EQUAL(disks.GetDisks(1).GetDiskId().GetDDiskSlotId(), 102);
+        const TString problemsUri = "/api/json/ddisk/disks?only_problems=1";
+        auto problemCount = [&](const TString& uri) {
+            const auto json = ParseHttpOkJson(SendDDiskHttpRequest(env, uri));
+            UNIT_ASSERT_VALUES_EQUAL(json["Status"]["Code"].GetString(), "OK");
+            return json["TotalCount"].GetUInteger();
+        };
+        UNIT_ASSERT_VALUES_EQUAL(problemCount(problemsUri), 0);
+        UNIT_ASSERT_VALUES_EQUAL(problemCount(problemsUri + "&include_component_problems=1"), 2);
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            TFakeNodeWhiteboardService::Info.at(pdisk.NodeId).DDiskStateInfo.clear();
+        }
+        // Missing component reports retain the existing unknown-is-available policy.
+        UNIT_ASSERT_VALUES_EQUAL(env.RequestDDiskTabletList(tabletsRequest).GetTotalCount(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(env.RequestDDiskDiskList(disksRequest).GetTotalCount(), 0);
+        const auto detailWithoutSamples = env.RequestDDiskInfo(tabletId, true);
+        UNIT_ASSERT_VALUES_EQUAL(detailWithoutSamples.SlotsSize(), 3);
+        for (const auto& slot : detailWithoutSamples.GetSlots()) {
+            UNIT_ASSERT(!slot.HasDDiskStatus());
+            UNIT_ASSERT(!slot.HasPersistentBufferStatus());
+            UNIT_ASSERT_VALUES_EQUAL(slot.GetPDiskState(), "Normal");
+        }
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            TFakeNodeWhiteboardService::Info.at(pdisk.NodeId).PDiskStateInfo.at(pdisk.DiskId).SetState(TPDiskState::DeviceIoError);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(problemCount(problemsUri), 3);
+        UNIT_ASSERT_VALUES_EQUAL(problemCount(problemsUri + "&include_component_problems=1"), 3);
+    }
+
+    Y_UNIT_TEST(DDiskTabletListDegrade)
+    {
+        for (bool swapRoles : {false, true}) {
+            TCmsTestEnv env(8);
+            env.ConfigureDDiskPool(3);
+            // Use PDisks from the same base config that CMS collects, and
+            // retain the environment's routing to the fake BSC/Whiteboard.
+            THashMap<ui32, ui32> pdiskIds;
+            {
+                TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+                const auto& config = TFakeNodeWhiteboardService::Config.GetResponse().GetStatus(0).GetBaseConfig();
+                for (const auto& pdisk : config.GetPDisk()) {
+                    pdiskIds.emplace(pdisk.GetNodeId(), pdisk.GetPDiskId());
+                }
+                for (ui32 i = 0; i < env.GetNodeCount(); ++i) {
+                    const ui32 nodeId = env.GetNodeId(i);
+                    UNIT_ASSERT(pdiskIds.contains(nodeId));
+                    auto& disks = TFakeNodeWhiteboardService::Info.at(nodeId).PDiskStateInfo;
+                    UNIT_ASSERT(disks.contains(pdiskIds.at(nodeId)));
+                    disks.at(pdiskIds.at(nodeId)).SetState(NKikimrBlobStorage::TPDiskState::Normal);
+                }
+            }
+            // Supply controlled layouts using these same PDisks.
+            TTestActorRuntime::TEventObserver prev = env.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+                if (ev->GetTypeRewrite() == TEvBlobStorage::EvControllerDDiskInfoGetTabletResult) {
+                    auto& record = ev->Get<TEvBlobStorage::TEvControllerDDiskInfoGetTabletResult>()->Record;
+                    const ui64 tabletId = record.GetTabletId();
+                    if (tabletId >= 2001 && tabletId <= 2003) {
+                        record.ClearGroups();
+                        auto addDisk = [&](auto* id, ui32 nodeIndex) {
+                            id->SetNodeId(env.GetNodeId(nodeIndex));
+                            id->SetPDiskId(pdiskIds.at(env.GetNodeId(nodeIndex)));
+                            id->SetDDiskSlotId(1);
+                        };
+                        for (ui32 i = 0; i < 3; ++i) {
+                            auto* group = record.AddGroups();
+                            group->SetDirectBlockGroupId(i + 1);
+                            // 2001: three DBGs with one failed disk in EACH role,
+                            // degrade 1. 2002: two failures in one role and one in
+                            // the other, degrade 2. 2003: healthy. Test both roles.
+                            const bool failed = tabletId == 2001 || (tabletId == 2002 && i == 0);
+                            auto addPrimary = [&] {
+                                return swapRoles ? group->AddPersistentBufferDDiskId() : group->AddDDiskId();
+                            };
+                            auto addSecondary = [&] {
+                                return swapRoles ? group->AddDDiskId() : group->AddPersistentBufferDDiskId();
+                            };
+                            addDisk(addPrimary(), failed ? 0 : 2);
+                            addDisk(addSecondary(), failed ? 0 : 3);
+                            if (tabletId == 2002 && i == 0) {
+                                addDisk(addPrimary(), 1);
+                            }
+                            group->AddDDiskId(); // Unallocated slots do not fail.
+                        }
+                    }
+                }
+                return prev(ev);
+            });
+            for (ui64 tabletId = 2001; tabletId <= 2003; ++tabletId) {
+                const auto allocation = env.AllocateDDiskBlockGroup(tabletId, 1);
+                UNIT_ASSERT_VALUES_EQUAL(allocation.GetStatus(), NKikimrProto::OK);
+                env.WaitForDDiskInfo(tabletId, 1);
+            }
+            {
+                TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+                for (ui32 i = 0; i < 2; ++i) {
+                    TFakeNodeWhiteboardService::Info[env.GetNodeId(i)]
+                        .PDiskStateInfo.at(pdiskIds.at(env.GetNodeId(i))).SetState(NKikimrBlobStorage::TPDiskState::DeviceIoError);
+                }
+                auto addSample = [&](ui32 nodeId) -> TDDiskStateInfo& {
+                    auto& sample = TFakeNodeWhiteboardService::Info.at(nodeId).DDiskStateInfo.emplace_back();
+                    sample.SetPDiskId(pdiskIds.at(nodeId));
+                    sample.SetDDiskSlotId(1);
+                    return sample;
+                };
+                addSample(env.GetNodeId(1)).SetDDiskPath("legacy-viewer-path");
+                addSample(env.GetNodeId(2)).SetDDiskStatus(TDDiskStateInfo::Ready);
+            }
+            // Exercise the HTTP parameter mapping through the actual proxy and CMS.
+            auto checkHttpOrder = [&](const TString& params, std::initializer_list<ui64> expectedIds,
+                    bool checkProjection = false) {
+                const auto response = SendDDiskHttpRequest(env, "/api/json/ddisk/tablets?" + params);
+                const auto json = ParseHttpOkJson(response);
+                UNIT_ASSERT_VALUES_EQUAL(json["Status"]["Code"].GetString(), "OK");
+                const auto& tablets = json["Tablets"].GetArray();
+                UNIT_ASSERT_VALUES_EQUAL(tablets.size(), expectedIds.size());
+                ui32 i = 0;
+                for (ui64 tabletId : expectedIds) {
+                    UNIT_ASSERT_VALUES_EQUAL(tablets[i++]["TabletId"].GetUInteger(), tabletId);
+                }
+                if (checkProjection) {
+                    const auto& fields = json["FieldsAvailable"].GetArray();
+                    UNIT_ASSERT_VALUES_EQUAL(fields.size(), 2);
+                    UNIT_ASSERT_VALUES_EQUAL(fields[0].GetString(), "TabletId");
+                    UNIT_ASSERT_VALUES_EQUAL(fields[1].GetString(), "Degrade");
+                    UNIT_ASSERT(tablets[0].Has("Degrade"));
+                    UNIT_ASSERT(!tablets[0].Has("GroupsCount"));
+                }
+            };
+            checkHttpOrder("sort_by=degrade&sort_desc=0", {2003, 2001, 2002});
+            checkHttpOrder("sort_by=degrade&sort_desc=1", {2002, 2001, 2003});
+            checkHttpOrder("group_by_degrade=1&sort_desc=0", {2002, 2001, 2003});
+            checkHttpOrder("group_by_degrade=1&sort_desc=1", {2002, 2001, 2003});
+            checkHttpOrder("group_by_degrade=0", {2001, 2002, 2003});
+            checkHttpOrder("group_by_degrade=1&offset=1&limit=1&only_problems=1", {2001});
+            checkHttpOrder("fields_required=Degrade&limit=1&timeout=30000", {2001}, true);
+
+            // Counts must also be populated when parsing is deferred until after paging.
+            for (auto sortBy : {NKikimrCms::DDISK_TABLET_SORT_BY_TABLET_ID,
+                                NKikimrCms::DDISK_TABLET_SORT_BY_LAST_CHANGED_AT}) {
+                NKikimrCms::TDDiskTabletListRequest lazyRequest;
+                lazyRequest.SetSortBy(sortBy);
+                lazyRequest.SetLimit(1);
+                for (ui32 offset = 0; offset < 3; ++offset) {
+                    lazyRequest.SetOffset(offset);
+                    const auto response = env.RequestDDiskTabletList(lazyRequest);
+                    UNIT_ASSERT_VALUES_EQUAL(response.GetStatus().GetCode(), NKikimrCms::TStatus::OK);
+                    UNIT_ASSERT_VALUES_EQUAL(response.GetTotalCount(), 3);
+                    UNIT_ASSERT_VALUES_EQUAL(response.TabletsSize(), 1);
+                    const auto& tablet = response.GetTablets(0);
+                    const ui64 tabletId = tablet.GetTabletId();
+                    UNIT_ASSERT(tabletId >= 2001 && tabletId <= 2003);
+                    UNIT_ASSERT_VALUES_EQUAL(tablet.GetGroupsCount(), 3);
+                    UNIT_ASSERT_VALUES_EQUAL(tablet.GetDegrade(), tabletId == 2003 ? 0 : tabletId - 2000);
+                    const ui32 primary = tabletId == 2001 ? 3 : tabletId == 2002 ? 2 : 0;
+                    const ui32 secondary = tabletId == 2001 ? 3 : tabletId == 2002 ? 1 : 0;
+                    UNIT_ASSERT_VALUES_EQUAL(tablet.GetUnavailableDDiskCount(), swapRoles ? secondary : primary);
+                    UNIT_ASSERT_VALUES_EQUAL(tablet.GetUnavailablePersistentBufferCount(), swapRoles ? primary : secondary);
+                }
+            }
+
+            {
+                NKikimrCms::TDDiskTabletListRequest summary;
+                summary.SetGroupBy(NKikimrCms::DDISK_TABLET_GROUP_BY_DEGRADE);
+                summary.SetGroupsOnly(true);
+                summary.SetOnlyProblems(true);
+                const auto response = env.RequestDDiskTabletList(summary);
+                UNIT_ASSERT_VALUES_EQUAL(response.GetStatus().GetCode(), NKikimrCms::TStatus::OK);
+                UNIT_ASSERT_VALUES_EQUAL(response.GetUnfilteredCount(), 3);
+                UNIT_ASSERT_VALUES_EQUAL(response.GetTotalCount(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(response.TabletsSize(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(response.GroupsSize(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(response.GetGroups(0).GetName(), "2");
+                UNIT_ASSERT_VALUES_EQUAL(response.GetGroups(1).GetName(), "1");
+                UNIT_ASSERT_VALUES_EQUAL(response.GetGroups(0).GetCount(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(response.GetGroups(1).GetCount(), 1);
+
+                const auto detail = env.RequestDDiskInfo(2002, true);
+                UNIT_ASSERT_VALUES_EQUAL(detail.GetStatus(), NKikimrProto::OK);
+                const auto& group = detail.GetGroups(0);
+                UNIT_ASSERT_VALUES_EQUAL(group.DDiskIdSize(), swapRoles ? 2 : 3);
+                UNIT_ASSERT_VALUES_EQUAL(group.PersistentBufferDDiskIdSize(), swapRoles ? 2 : 1);
+                const auto& unallocated = group.GetDDiskId(group.DDiskIdSize() - 1);
+                UNIT_ASSERT_VALUES_EQUAL(unallocated.GetNodeId(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(unallocated.GetPDiskId(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(detail.SlotsSize(), 4);
+                THashMap<ui32, const TDDiskStateInfo*> slots;
+                for (const auto& slot : detail.GetSlots()) {
+                    UNIT_ASSERT(!slot.HasDDiskPath());
+                    UNIT_ASSERT_VALUES_EQUAL(slot.GetPDiskId(), pdiskIds.at(slot.GetNodeId()));
+                    UNIT_ASSERT_VALUES_EQUAL(slot.GetDDiskSlotId(), 1);
+                    UNIT_ASSERT(!slot.GetPersistentBufferId().empty());
+                    UNIT_ASSERT(slots.emplace(slot.GetNodeId(), &slot).second);
+                }
+                for (ui32 i : {0, 1}) {
+                    const auto& slot = *slots.at(env.GetNodeId(i));
+                    UNIT_ASSERT(!slot.GetHasWhiteboardData());
+                    UNIT_ASSERT(slot.GetDDiskStatus() == TDDiskStateInfo::Broken);
+                    UNIT_ASSERT(slot.GetPersistentBufferStatus() == TDDiskStateInfo::Broken);
+                    UNIT_ASSERT_VALUES_EQUAL(slot.GetDDiskStatusReason(), "DeviceIoError");
+                    UNIT_ASSERT_VALUES_EQUAL(slot.GetPersistentBufferStatusReason(), "DeviceIoError");
+                }
+                const auto& ready = *slots.at(env.GetNodeId(2));
+                UNIT_ASSERT(ready.HasDDiskStatus());
+                UNIT_ASSERT(ready.GetDDiskStatus() == TDDiskStateInfo::Ready);
+                UNIT_ASSERT(!ready.HasPersistentBufferStatus());
+                const auto& unknown = *slots.at(env.GetNodeId(3));
+                UNIT_ASSERT(!unknown.HasDDiskStatus());
+                UNIT_ASSERT(!unknown.HasPersistentBufferStatus());
+                const auto legacy = env.RequestDDiskInfo(2002);
+                UNIT_ASSERT_VALUES_EQUAL(legacy.SlotsSize(), 0);
+            }
+
+            NKikimrCms::TDDiskTabletListRequest request;
+            request.SetGroupByDegrade(true);
+            request.SetLimit(0);
+            for (bool descending : {false, true}) {
+                request.SetSortDescending(descending);
+                const auto response = env.RequestDDiskTabletList(request);
+                UNIT_ASSERT_VALUES_EQUAL(response.GetStatus().GetCode(), NKikimrCms::TStatus::OK);
+                UNIT_ASSERT_VALUES_EQUAL(response.TabletsSize(), 3);
+                UNIT_ASSERT_VALUES_EQUAL(response.GetTablets(0).GetTabletId(), 2002);
+                UNIT_ASSERT_VALUES_EQUAL(response.GetTablets(0).GetDegrade(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(response.GetTablets(1).GetTabletId(), 2001);
+                UNIT_ASSERT_VALUES_EQUAL(response.GetTablets(1).GetDegrade(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(response.GetTablets(1).GetUnavailableDDiskCount(), 3);
+                UNIT_ASSERT_VALUES_EQUAL(response.GetTablets(2).GetTabletId(), 2003);
+                UNIT_ASSERT_VALUES_EQUAL(response.GetTablets(2).GetDegrade(), 0);
+            }
+            request.SetLimit(1);
+            request.SetOffset(1);
+            request.SetOnlyProblems(true);
+            const auto page = env.RequestDDiskTabletList(request);
+            UNIT_ASSERT_VALUES_EQUAL(page.GetTotalCount(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(page.TabletsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(page.GetTablets(0).GetTabletId(), 2001);
+            UNIT_ASSERT_VALUES_EQUAL(page.GetTablets(0).GetDegrade(), 1);
+
+            // Explicit degrade sort also works without grouping, in both directions.
+            request.SetGroupByDegrade(false);
+            request.SetSortBy(NKikimrCms::DDISK_TABLET_SORT_BY_DEGRADE);
+            request.SetOnlyProblems(false);
+            request.SetOffset(0);
+            request.SetLimit(0);
+            for (bool descending : {false, true}) {
+                request.SetSortDescending(descending);
+                const auto sorted = env.RequestDDiskTabletList(request);
+                UNIT_ASSERT_VALUES_EQUAL(sorted.TabletsSize(), 3);
+                for (ui32 i = 0; i < 3; ++i) {
+                    UNIT_ASSERT_VALUES_EQUAL(sorted.GetTablets(i).GetDegrade(), descending ? 2 - i : i);
+                }
+            }
+            request.SetOnlyProblems(true);
+
+            // Recover node 0: only the second disk in the primary role stays down.
+            {
+                TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+                TFakeNodeWhiteboardService::Info[env.GetNodeId(0)]
+                    .PDiskStateInfo.at(pdiskIds.at(env.GetNodeId(0))).SetState(NKikimrBlobStorage::TPDiskState::Normal);
+            }
+            request.SetOffset(0);
+            const auto recovered = env.RequestDDiskTabletList(request);
+            UNIT_ASSERT_VALUES_EQUAL(recovered.GetTotalCount(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(recovered.GetTablets(0).GetTabletId(), 2002);
+            UNIT_ASSERT_VALUES_EQUAL(recovered.GetTablets(0).GetDegrade(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(recovered.GetTablets(0).GetUnavailableDDiskCount(), swapRoles ? 0 : 1);
+            UNIT_ASSERT_VALUES_EQUAL(recovered.GetTablets(0).GetUnavailablePersistentBufferCount(), swapRoles ? 1 : 0);
+        }
+    }
+
+    Y_UNIT_TEST(DDiskTabletListFilterSortAndPage)
+    {
+        TCmsTestEnv env(8);
+        env.ConfigureDDiskPool(4);
+
+        // tabletId 2001 gets a single group.
+        const ui64 tabletId1 = 2001;
+        const auto a1 = env.AllocateDDiskBlockGroup(tabletId1, 1);
+        UNIT_ASSERT_VALUES_EQUAL_C(a1.GetStatus(), NKikimrProto::OK, a1.ShortDebugString());
+        env.WaitForDDiskInfo(tabletId1, 1);
+
+        // tabletId 2002 gets two groups (revision 2).
+        const ui64 tabletId2 = 2002;
+        const auto a2 = env.AllocateDDiskBlockGroup(tabletId2, 1);
+        UNIT_ASSERT_VALUES_EQUAL_C(a2.GetStatus(), NKikimrProto::OK, a2.ShortDebugString());
+        env.WaitForDDiskInfo(tabletId2, 1);
+        const auto a3 = env.AllocateDDiskBlockGroup(tabletId2, 2);
+        UNIT_ASSERT_VALUES_EQUAL_C(a3.GetStatus(), NKikimrProto::OK, a3.ShortDebugString());
+        env.WaitForDDiskInfo(tabletId2, 2);
+
+        // tabletId 2003 gets a single group.
+        const ui64 tabletId3 = 2003;
+        const auto a4 = env.AllocateDDiskBlockGroup(tabletId3, 1);
+        UNIT_ASSERT_VALUES_EQUAL_C(a4.GetStatus(), NKikimrProto::OK, a4.ShortDebugString());
+        env.WaitForDDiskInfo(tabletId3, 1);
+
+        // No filter, default sort (by tablet id ascending), no paging.
+        {
+            NKikimrCms::TDDiskTabletListRequest request;
+            request.SetLimit(0);
+            const auto resp = env.RequestDDiskTabletList(request);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetStatus().GetCode(), NKikimrCms::TStatus::OK);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetTotalCount(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(resp.TabletsSize(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetTablets(0).GetTabletId(), tabletId1);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetTablets(1).GetTabletId(), tabletId2);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetTablets(2).GetTabletId(), tabletId3);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetTablets(0).GetGroupsCount(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetTablets(1).GetGroupsCount(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetTablets(2).GetGroupsCount(), 1);
+            // No PDisk cluster info is available for the dynamically allocated
+            // DDisk pool disks in this test environment, so CMS conservatively
+            // treats them as available and reports zero unavailable disks.
+            for (const auto &tablet : resp.GetTablets()) {
+                UNIT_ASSERT_VALUES_EQUAL(tablet.GetUnavailableDDiskCount(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(tablet.GetUnavailablePersistentBufferCount(), 0);
+            }
+        }
+
+        // Filter by tablet id substring.
+        {
+            NKikimrCms::TDDiskTabletListRequest request;
+            request.SetFilterTabletId(ToString(tabletId2));
+            const auto resp = env.RequestDDiskTabletList(request);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetTotalCount(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(resp.TabletsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetTablets(0).GetTabletId(), tabletId2);
+        }
+
+        // Sort by groups count ascending.
+        {
+            NKikimrCms::TDDiskTabletListRequest request;
+            request.SetSortBy(NKikimrCms::DDISK_TABLET_SORT_BY_GROUPS_COUNT);
+            request.SetLimit(0);
+            const auto resp = env.RequestDDiskTabletList(request);
+            UNIT_ASSERT_VALUES_EQUAL(resp.TabletsSize(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetTablets(0).GetGroupsCount(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetTablets(1).GetGroupsCount(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetTablets(2).GetGroupsCount(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetTablets(2).GetTabletId(), tabletId2);
+            // Tablets with equal groups count preserve tablet id ordering as a tiebreaker.
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetTablets(0).GetTabletId(), tabletId1);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetTablets(1).GetTabletId(), tabletId3);
+        }
+
+        // Sort by tablet id descending.
+        {
+            NKikimrCms::TDDiskTabletListRequest request;
+            request.SetSortDescending(true);
+            request.SetLimit(0);
+            const auto resp = env.RequestDDiskTabletList(request);
+            UNIT_ASSERT_VALUES_EQUAL(resp.TabletsSize(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetTablets(0).GetTabletId(), tabletId3);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetTablets(1).GetTabletId(), tabletId2);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetTablets(2).GetTabletId(), tabletId1);
+        }
+
+        // Paging: page size 2, verify both pages reconstruct full ascending order.
+        {
+            NKikimrCms::TDDiskTabletListRequest request;
+            request.SetLimit(2);
+            request.SetOffset(0);
+            const auto page1 = env.RequestDDiskTabletList(request);
+            UNIT_ASSERT_VALUES_EQUAL(page1.GetTotalCount(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(page1.TabletsSize(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(page1.GetTablets(0).GetTabletId(), tabletId1);
+            UNIT_ASSERT_VALUES_EQUAL(page1.GetTablets(1).GetTabletId(), tabletId2);
+
+            request.SetOffset(2);
+            const auto page2 = env.RequestDDiskTabletList(request);
+            UNIT_ASSERT_VALUES_EQUAL(page2.GetTotalCount(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(page2.TabletsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(page2.GetTablets(0).GetTabletId(), tabletId3);
+        }
+
+        // Offset beyond available items returns an empty page but a correct total count.
+        {
+            NKikimrCms::TDDiskTabletListRequest request;
+            request.SetOffset(100);
+            const auto resp = env.RequestDDiskTabletList(request);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetTotalCount(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(resp.TabletsSize(), 0);
+        }
+
+        // OnlyProblems: with no unavailable disks known, everything is filtered out.
+        {
+            NKikimrCms::TDDiskTabletListRequest request;
+            request.SetOnlyProblems(true);
+            const auto resp = env.RequestDDiskTabletList(request);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetTotalCount(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(resp.TabletsSize(), 0);
+        }
+    }
+
+    Y_UNIT_TEST(DDiskTabletDiskUsageSortAndPage)
+    {
+        TCmsTestEnv env(8);
+        env.ConfigureDDiskPool(1);
+        THashMap<ui32, ui32> pdiskIds;
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            const auto& config = TFakeNodeWhiteboardService::Config.GetResponse().GetStatus(0).GetBaseConfig();
+            for (const auto& pdisk : config.GetPDisk()) {
+                pdiskIds.emplace(pdisk.GetNodeId(), pdisk.GetPDiskId());
+            }
+            for (ui32 i = 0; i < 8; ++i) {
+                const auto nodeId = env.GetNodeId(i);
+                auto& node = TFakeNodeWhiteboardService::Info.at(nodeId);
+                node.PDiskStateInfo.at(pdiskIds.at(nodeId)).SetState(i == 3
+                    ? NKikimrBlobStorage::TPDiskState::DeviceIoError : NKikimrBlobStorage::TPDiskState::Normal);
+                auto& sample = node.DDiskStateInfo.emplace_back();
+                sample.SetPDiskId(pdiskIds.at(nodeId));
+                sample.SetDDiskSlotId(1);
+                if (i < 4) {
+                    sample.SetDDiskOccupancy(i == 0 ? 1.2 : 0.4);
+                    sample.SetPersistentBufferOccupancy(0.2);
+                } else if (i == 4) {
+                    sample.SetDDiskOccupancy(std::numeric_limits<double>::quiet_NaN());
+                    sample.SetPersistentBufferOccupancy(std::numeric_limits<double>::infinity());
+                } else if (i == 5) {
+                    sample.SetDDiskOccupancy(-0.1);
+                    sample.SetPersistentBufferOccupancy(-0.1);
+                } else if (i == 6) {
+                    sample.SetPersistentBufferOccupancy(1.1);
+                }
+            }
+        }
+        TTestActorRuntime::TEventObserver prev = env.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvControllerDDiskInfoGetTabletResult) {
+                auto& record = ev->Get<TEvBlobStorage::TEvControllerDDiskInfoGetTabletResult>()->Record;
+                const ui64 tabletId = record.GetTabletId();
+                if (tabletId >= 3201 && tabletId <= 3203) {
+                    record.ClearGroups();
+                    auto* group = record.AddGroups();
+                    group->SetDirectBlockGroupId(1);
+                    for (ui32 i : tabletId == 3201 ? TVector<ui32>{0, 1}
+                            : tabletId == 3202 ? TVector<ui32>{1} : TVector<ui32>{1, 4}) {
+                        auto* id = group->AddDDiskId();
+                        id->SetNodeId(env.GetNodeId(i));
+                        id->SetPDiskId(pdiskIds.at(env.GetNodeId(i)));
+                        id->SetDDiskSlotId(1);
+                    }
+                }
+            }
+            return prev(ev);
+        });
+        for (ui64 tabletId = 3201; tabletId <= 3203; ++tabletId) {
+            UNIT_ASSERT_VALUES_EQUAL(env.AllocateDDiskBlockGroup(tabletId, 1).GetStatus(), NKikimrProto::OK);
+            env.WaitForDDiskInfo(tabletId, 1);
+        }
+        NKikimrCms::TDDiskTabletListRequest request;
+        request.SetSortBy(NKikimrCms::DDISK_TABLET_SORT_BY_DISK_USAGE);
+        for (bool descending : {false, true}) {
+            request.SetSortDescending(descending);
+            request.SetOffset(0);
+            request.SetLimit(0);
+            const auto response = env.RequestDDiskTabletList(request);
+            UNIT_ASSERT_VALUES_EQUAL(response.GetStatus().GetCode(), NKikimrCms::TStatus::OK);
+            UNIT_ASSERT_VALUES_EQUAL(response.GetTotalCount(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(response.TabletsSize(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(response.GetTablets(0).GetTabletId(), descending ? 3201 : 3202);
+            UNIT_ASSERT_VALUES_EQUAL(response.GetTablets(0).GetDiskUsage(), descending ? 1.2 : 0.4);
+            UNIT_ASSERT_VALUES_EQUAL(response.GetTablets(2).GetTabletId(), 3203);
+            UNIT_ASSERT(!response.GetTablets(2).HasDiskUsage());
+            request.SetOffset(1);
+            request.SetLimit(1);
+            const auto page = env.RequestDDiskTabletList(request);
+            UNIT_ASSERT_VALUES_EQUAL(page.GetTotalCount(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(page.TabletsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(page.GetTablets(0).SerializeAsString(), response.GetTablets(1).SerializeAsString());
+        }
+        request.SetGroupBy(NKikimrCms::DDISK_TABLET_GROUP_BY_DISK_USAGE);
+        request.SetOffset(0);
+        request.SetLimit(1);
+        const auto grouped = env.RequestDDiskTabletList(request);
+        UNIT_ASSERT_VALUES_EQUAL(grouped.GetTotalCount(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(grouped.GroupsSize(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(grouped.GetGroups(0).GetName(), "100");
+        UNIT_ASSERT_VALUES_EQUAL(grouped.GetGroups(1).GetName(), "40");
+        UNIT_ASSERT_VALUES_EQUAL(grouped.GetGroups(2).GetName(), "unknown");
+        for (const auto& group : grouped.GetGroups()) {
+            UNIT_ASSERT_VALUES_EQUAL(group.GetCount(), 1);
+        }
+        request.SetFilterGroup("40");
+        const auto filtered = env.RequestDDiskTabletList(request);
+        UNIT_ASSERT_VALUES_EQUAL(filtered.GetTotalCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(filtered.GetTablets(0).GetTabletId(), 3202);
+        UNIT_ASSERT_VALUES_EQUAL(filtered.GroupsSize(), 3);
+        request.SetFilterGroup("unknown");
+        UNIT_ASSERT_VALUES_EQUAL(env.RequestDDiskTabletList(request).GetTablets(0).GetTabletId(), 3203);
+        request.ClearFilterGroup();
+        request.SetGroupBy(NKikimrCms::DDISK_TABLET_GROUP_BY_DEGRADE);
+        const auto healthy = env.RequestDDiskTabletList(request);
+        UNIT_ASSERT_VALUES_EQUAL(healthy.GroupsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(healthy.GetGroups(0).GetName(), "0");
+        UNIT_ASSERT_VALUES_EQUAL(healthy.GetGroups(0).GetCount(), 3);
+        request.ClearGroupBy();
+
+        // Losing a monitoring sample must not leave the previous usage visible.
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            TFakeNodeWhiteboardService::Info.at(env.GetNodeId(1)).DDiskStateInfo.clear();
+        }
+        request.SetOffset(0);
+        request.SetLimit(0);
+        const auto missing = env.RequestDDiskTabletList(request);
+        for (const auto& tablet : missing.GetTablets()) {
+            UNIT_ASSERT(!tablet.HasDiskUsage());
+        }
+    }
+
+    Y_UNIT_TEST(DDiskOccupancyCollectionAndValidation)
+    {
+        TCmsTestEnv env(8);
+        env.ConfigureDDiskPool(1);
+        THashMap<ui32, ui32> pdiskIds;
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            const auto& config = TFakeNodeWhiteboardService::Config.GetResponse().GetStatus(0).GetBaseConfig();
+            for (const auto& pdisk : config.GetPDisk()) {
+                pdiskIds.emplace(pdisk.GetNodeId(), pdisk.GetPDiskId());
+            }
+            for (ui32 i = 0; i < 8; ++i) {
+                const auto nodeId = env.GetNodeId(i);
+                auto& node = TFakeNodeWhiteboardService::Info.at(nodeId);
+                node.PDiskStateInfo.at(pdiskIds.at(nodeId)).SetState(i == 3
+                    ? NKikimrBlobStorage::TPDiskState::DeviceIoError : NKikimrBlobStorage::TPDiskState::Normal);
+                auto& sample = node.DDiskStateInfo.emplace_back();
+                sample.SetPDiskId(pdiskIds.at(nodeId));
+                sample.SetDDiskSlotId(1);
+                if (i < 4) {
+                    sample.SetDDiskOccupancy(i == 0 ? 1.2 : 0.4);
+                    sample.SetPersistentBufferOccupancy(0.2);
+                } else if (i == 4) {
+                    sample.SetDDiskOccupancy(std::numeric_limits<double>::quiet_NaN());
+                    sample.SetPersistentBufferOccupancy(std::numeric_limits<double>::infinity());
+                } else if (i == 5) {
+                    sample.SetDDiskOccupancy(-0.1);
+                    sample.SetPersistentBufferOccupancy(-0.1);
+                } else if (i == 6) {
+                    sample.SetPersistentBufferOccupancy(1.1);
+                }
+            }
+        }
+        TTestActorRuntime::TEventObserver prev = env.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvControllerDDiskInfoGetTabletResult) {
+                auto& record = ev->Get<TEvBlobStorage::TEvControllerDDiskInfoGetTabletResult>()->Record;
+                if (record.GetTabletId() == 3101) {
+                    record.ClearGroups();
+                    auto* group = record.AddGroups();
+                    group->SetDirectBlockGroupId(1);
+                    for (ui32 i = 0; i < 8; ++i) {
+                        auto fill = [&](auto* id) {
+                            id->SetNodeId(env.GetNodeId(i));
+                            id->SetPDiskId(pdiskIds.at(env.GetNodeId(i)));
+                            id->SetDDiskSlotId(1);
+                        };
+                        if (i != 2) {
+                            fill(group->AddDDiskId());
+                        }
+                        if (i != 1) {
+                            fill(group->AddPersistentBufferDDiskId());
+                        }
+                    }
+                }
+            }
+            return prev(ev);
+        });
+        UNIT_ASSERT_VALUES_EQUAL(env.AllocateDDiskBlockGroup(3101, 1).GetStatus(), NKikimrProto::OK);
+        env.WaitForDDiskInfo(3101, 1);
+        NKikimrCms::TDDiskDiskListRequest request;
+        request.SetLimit(0);
+        request.SetSortBy(NKikimrCms::DDISK_DISK_SORT_BY_DDISK_OCCUPANCY);
+        request.SetSortDescending(true);
+        const auto response = env.RequestDDiskDiskList(request);
+        UNIT_ASSERT_VALUES_EQUAL(response.GetStatus().GetCode(), NKikimrCms::TStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL(response.DisksSize(), 8);
+        UNIT_ASSERT_VALUES_EQUAL(response.GetDisks(0).GetDDiskOccupancy(), 1.2);
+        for (const auto& disk : response.GetDisks()) {
+            const ui32 nodeId = disk.GetDiskId().GetNodeId();
+            UNIT_ASSERT_VALUES_EQUAL(disk.HasDDiskOccupancy(), nodeId == env.GetNodeId(0) || nodeId == env.GetNodeId(1));
+            UNIT_ASSERT_VALUES_EQUAL(disk.HasPersistentBufferOccupancy(), nodeId == env.GetNodeId(0) || nodeId == env.GetNodeId(2));
+            UNIT_ASSERT_VALUES_EQUAL(disk.GetAvailable(), nodeId != env.GetNodeId(3));
+        }
+        for (const auto sort : {NKikimrCms::DDISK_DISK_SORT_BY_DDISK_OCCUPANCY,
+                                NKikimrCms::DDISK_DISK_SORT_BY_PERSISTENT_BUFFER_OCCUPANCY}) {
+            for (bool descending : {false, true}) {
+                auto sortedRequest = request;
+                sortedRequest.SetSortBy(sort);
+                sortedRequest.SetSortDescending(descending);
+                const auto sorted = env.RequestDDiskDiskList(sortedRequest);
+                UNIT_ASSERT_VALUES_EQUAL(sorted.GetTotalCount(), 8);
+                UNIT_ASSERT_VALUES_EQUAL(sorted.DisksSize(), 8);
+                const bool ddisk = sort == NKikimrCms::DDISK_DISK_SORT_BY_DDISK_OCCUPANCY;
+                UNIT_ASSERT_VALUES_EQUAL(sorted.GetDisks(0).GetDiskId().GetNodeId(), env.GetNodeId(ddisk && !descending ? 1 : 0));
+                UNIT_ASSERT_VALUES_EQUAL(sorted.GetDisks(1).GetDiskId().GetNodeId(), env.GetNodeId(ddisk ? (descending ? 1 : 0) : 2));
+                for (ui32 i = 2; i < 8; ++i) {
+                    const auto& disk = sorted.GetDisks(i);
+                    UNIT_ASSERT(!(ddisk ? disk.HasDDiskOccupancy() : disk.HasPersistentBufferOccupancy()));
+                }
+                sortedRequest.SetOffset(1);
+                sortedRequest.SetLimit(2);
+                const auto page = env.RequestDDiskDiskList(sortedRequest);
+                UNIT_ASSERT_VALUES_EQUAL(page.GetTotalCount(), 8);
+                UNIT_ASSERT_VALUES_EQUAL(page.DisksSize(), 2);
+                for (ui32 i = 0; i < 2; ++i) {
+                    UNIT_ASSERT_VALUES_EQUAL(page.GetDisks(i).SerializeAsString(), sorted.GetDisks(i + 1).SerializeAsString());
+                }
+            }
+        }
+        // Each collection builds a new snapshot: absent whiteboard samples must vanish.
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            for (ui32 i = 0; i < 8; ++i) {
+                TFakeNodeWhiteboardService::Info.at(env.GetNodeId(i)).DDiskStateInfo.clear();
+            }
+        }
+        const auto empty = env.RequestDDiskDiskList(request);
+        UNIT_ASSERT_VALUES_EQUAL(empty.GetStatus().GetCode(), NKikimrCms::TStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL(empty.DisksSize(), 8);
+        for (const auto& disk : empty.GetDisks()) {
+            UNIT_ASSERT(!disk.HasDDiskOccupancy());
+            UNIT_ASSERT(!disk.HasPersistentBufferOccupancy());
+        }
+    }
+
+    Y_UNIT_TEST(DDiskConfiguredInventoryAndFilters)
+    {
+        TCmsTestEnv env(8);
+        NKikimrCms::TDDiskDiskListRequest request;
+        request.SetInventory(true);
+        request.SetLimit(0);
+        request.SetIncludeTabletIds(false);
+        const auto oldController = env.RequestDDiskDiskList(request);
+        UNIT_ASSERT_VALUES_EQUAL(oldController.GetStatus().GetCode(), NKikimrCms::TStatus::ERROR_TEMP);
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            auto& config = *TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig();
+            config.SetHasDDiskPools(false);
+        }
+        const auto ordinary = env.RequestDDiskDiskList(request);
+        UNIT_ASSERT_VALUES_EQUAL(ordinary.GetStatus().GetCode(), NKikimrCms::TStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL(ordinary.GetTotalCount(), 0);
+
+        const auto first = env.PDiskId(0, 0);
+        const auto second = env.PDiskId(1, 0);
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            auto& config = *TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig();
+            config.SetHasDDiskPools(true);
+            auto addSlot = [&](bool ddisk, const TPDiskID& pdisk, ui32 slotId) {
+                auto* group = config.AddGroup();
+                group->SetIsProxyGroup(true); // storage identity only, independent of mock VDisks
+                group->SetDDisk(ddisk);
+                group->SetStoragePoolName("typed-inventory");
+                auto* slot = group->AddVSlotId();
+                slot->SetNodeId(pdisk.NodeId);
+                slot->SetPDiskId(pdisk.DiskId);
+                slot->SetVSlotId(slotId);
+            };
+            addSlot(true, first, 1000);
+            addSlot(true, second, 1001);
+            addSlot(false, first, 1002);
+            auto& info = TFakeNodeWhiteboardService::Info.at(first.NodeId);
+            info.PDiskStateInfo.at(first.DiskId).SetState(NKikimrBlobStorage::TPDiskState::Normal);
+            auto& sample = info.DDiskStateInfo.emplace_back();
+            sample.SetPDiskId(first.DiskId);
+            sample.SetDDiskSlotId(1000);
+            sample.SetDDiskStatus(NKikimrWhiteboard::TDDiskStateInfo::Ready);
+            sample.SetPersistentBufferStatus(NKikimrWhiteboard::TDDiskStateInfo::Broken);
+            sample.SetPersistentBufferStatusReason("buffer failure");
+            sample.SetAllocatedSize(100);
+            sample.SetAvailableSize(200);
+            sample.SetTotalSize(300);
+            TFakeNodeWhiteboardService::Info.at(second.NodeId).PDiskStateInfo.at(second.DiskId)
+                .SetState(NKikimrBlobStorage::TPDiskState::DeviceIoError);
+        }
+        const auto inventory = env.RequestDDiskDiskList(request);
+        UNIT_ASSERT_VALUES_EQUAL(inventory.GetStatus().GetCode(), NKikimrCms::TStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL(inventory.GetUnfilteredCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(inventory.DisksSize(), 2);
+        const auto& healthyPDisk = inventory.GetDisks(0);
+        UNIT_ASSERT_VALUES_EQUAL(healthyPDisk.GetDiskId().GetDDiskSlotId(), 1000);
+        UNIT_ASSERT_VALUES_EQUAL(healthyPDisk.GetStoragePoolName(), "typed-inventory");
+        UNIT_ASSERT_VALUES_EQUAL(healthyPDisk.GetDDiskTabletCount(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(healthyPDisk.GetPersistentBufferTabletCount(), 0);
+        UNIT_ASSERT(healthyPDisk.GetAvailable());
+        UNIT_ASSERT(healthyPDisk.GetDDiskStatus() == NKikimrWhiteboard::TDDiskStateInfo::Ready);
+        UNIT_ASSERT(healthyPDisk.GetPersistentBufferStatus() == NKikimrWhiteboard::TDDiskStateInfo::Broken);
+        UNIT_ASSERT_VALUES_EQUAL(healthyPDisk.GetPersistentBufferStatusReason(), "buffer failure");
+        UNIT_ASSERT_VALUES_EQUAL(healthyPDisk.GetTotalSize(), 300);
+        UNIT_ASSERT_VALUES_EQUAL(healthyPDisk.GetAvailableSize(), 200);
+        UNIT_ASSERT_VALUES_EQUAL(healthyPDisk.GetAllocatedSize(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(inventory.GetDisks(1).GetDDiskStatusReason(), "DeviceIoError");
+        UNIT_ASSERT_VALUES_EQUAL(inventory.GetDisks(1).GetPersistentBufferStatusReason(), "DeviceIoError");
+        UNIT_ASSERT_VALUES_EQUAL(env.RequestDDiskDiskList().GetTotalCount(), 0);
+
+        request.SetGroupBy(NKikimrCms::DDISK_DISK_GROUP_BY_STATE);
+        request.SetGroupsOnly(true);
+        request.SetOnlyProblems(true);
+        request.SetOffset(1);
+        request.SetLimit(1);
+        const auto grouped = env.RequestDDiskDiskList(request);
+        UNIT_ASSERT_VALUES_EQUAL(grouped.GetTotalCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(grouped.GroupsSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(grouped.GetGroups(0).GetName(), "DeviceIoError");
+        UNIT_ASSERT_VALUES_EQUAL(grouped.GetGroups(1).GetName(), "Normal");
+        UNIT_ASSERT_VALUES_EQUAL(grouped.DisksSize(), 0);
+
+        request.SetGroupsOnly(false);
+        request.SetOffset(0);
+        request.SetFilterGroup("Normal");
+        const auto expanded = env.RequestDDiskDiskList(request);
+        UNIT_ASSERT_VALUES_EQUAL(expanded.GetUnfilteredCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(expanded.GetTotalCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(expanded.GetDisks(0).GetDiskId().GetNodeId(), first.NodeId);
+
+        request.ClearFilterGroup();
+        request.SetNodeId(first.NodeId);
+        request.SetPDiskId(second.DiskId);
+        UNIT_ASSERT_VALUES_EQUAL(env.RequestDDiskDiskList(request).GetTotalCount(), 0);
+        request.SetPDiskId(first.DiskId);
+        UNIT_ASSERT_VALUES_EQUAL(env.RequestDDiskDiskList(request).GetTotalCount(), 1);
+        request.SetTabletId(1); // inventory narrowed to an unknown exact tablet
+        UNIT_ASSERT_VALUES_EQUAL(env.RequestDDiskDiskList(request).GetTotalCount(), 0);
+    }
+
+    Y_UNIT_TEST(DDiskDiskListAggregationFilterSortAndPage)
+    {
+        TCmsTestEnv env(8);
+        env.ConfigureDDiskPool(4);
+
+        const ui64 tabletId1 = 3001;
+        const auto a1 = env.AllocateDDiskBlockGroup(tabletId1, 1);
+        UNIT_ASSERT_VALUES_EQUAL_C(a1.GetStatus(), NKikimrProto::OK, a1.ShortDebugString());
+        const auto info1 = env.WaitForDDiskInfo(tabletId1, 1);
+        UNIT_ASSERT_VALUES_EQUAL(info1.GroupsSize(), 1);
+
+        const ui64 tabletId2 = 3002;
+        const auto a2 = env.AllocateDDiskBlockGroup(tabletId2, 1);
+        UNIT_ASSERT_VALUES_EQUAL_C(a2.GetStatus(), NKikimrProto::OK, a2.ShortDebugString());
+        const auto info2 = env.WaitForDDiskInfo(tabletId2, 1);
+        UNIT_ASSERT_VALUES_EQUAL(info2.GroupsSize(), 1);
+
+        // Expected disk usage derived directly from the BS Controller snapshots.
+        THashSet<TString> expectedDiskKeys;
+        auto collectKeys = [&](const NKikimrBlobStorage::TEvControllerDDiskInfoGetTabletResult &info) {
+            for (const auto &group : info.GetGroups()) {
+                for (const auto &id : group.GetDDiskId()) {
+                    expectedDiskKeys.insert(TStringBuilder() << id.GetNodeId() << ":" << id.GetPDiskId() << ":" << id.GetDDiskSlotId());
+                }
+                for (const auto &id : group.GetPersistentBufferDDiskId()) {
+                    expectedDiskKeys.insert(TStringBuilder() << id.GetNodeId() << ":" << id.GetPDiskId() << ":" << id.GetDDiskSlotId());
+                }
+            }
+        };
+        collectKeys(info1);
+        collectKeys(info2);
+        UNIT_ASSERT(!expectedDiskKeys.empty());
+
+        // No filter, no paging: total count matches the number of distinct disks used.
+        NKikimrCms::TDDiskDiskListResponse full;
+        {
+            NKikimrCms::TDDiskDiskListRequest request;
+            request.SetLimit(0);
+            full = env.RequestDDiskDiskList(request);
+            UNIT_ASSERT_VALUES_EQUAL(full.GetStatus().GetCode(), NKikimrCms::TStatus::OK);
+            UNIT_ASSERT_VALUES_EQUAL(full.GetTotalCount(), expectedDiskKeys.size());
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<size_t>(full.DisksSize()), expectedDiskKeys.size());
+
+            THashSet<TString> actualDiskKeys;
+            for (const auto &disk : full.GetDisks()) {
+                actualDiskKeys.insert(TStringBuilder() << disk.GetDiskId().GetNodeId() << ":"
+                    << disk.GetDiskId().GetPDiskId() << ":" << disk.GetDiskId().GetDDiskSlotId());
+                // No cluster info is available for these disks in this environment,
+                // so they must be conservatively reported as available.
+                UNIT_ASSERT(disk.GetAvailable());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(actualDiskKeys, expectedDiskKeys);
+
+            // Results must be sorted ascending by (NodeId, PDiskId, DDiskSlotId) by default.
+            for (size_t i = 1; i < static_cast<size_t>(full.DisksSize()); ++i) {
+                const auto &prev = full.GetDisks(i - 1).GetDiskId();
+                const auto &cur = full.GetDisks(i).GetDiskId();
+                const auto prevKey = std::make_tuple(prev.GetNodeId(), prev.GetPDiskId(), prev.GetDDiskSlotId());
+                const auto curKey = std::make_tuple(cur.GetNodeId(), cur.GetPDiskId(), cur.GetDDiskSlotId());
+                UNIT_ASSERT(prevKey < curKey);
+            }
+        }
+
+        // Counts match the distinct legacy lists; compact responses omit those lists.
+        {
+            NKikimrCms::TDDiskDiskListRequest request;
+            request.SetLimit(0);
+            request.SetIncludeTabletIds(false);
+            const auto compact = env.RequestDDiskDiskList(request);
+            UNIT_ASSERT_VALUES_EQUAL(compact.GetTotalCount(), full.GetTotalCount());
+            UNIT_ASSERT_VALUES_EQUAL(compact.DisksSize(), full.DisksSize());
+            for (size_t i = 0; i < full.DisksSize(); ++i) {
+                const auto& legacy = full.GetDisks(i);
+                const auto& disk = compact.GetDisks(i);
+                UNIT_ASSERT_VALUES_EQUAL(legacy.GetDDiskTabletCount(), legacy.DDiskTabletIdsSize());
+                UNIT_ASSERT_VALUES_EQUAL(legacy.GetPersistentBufferTabletCount(), legacy.PersistentBufferTabletIdsSize());
+                UNIT_ASSERT_VALUES_EQUAL(disk.GetDDiskTabletCount(), legacy.GetDDiskTabletCount());
+                UNIT_ASSERT_VALUES_EQUAL(disk.GetPersistentBufferTabletCount(), legacy.GetPersistentBufferTabletCount());
+                UNIT_ASSERT_VALUES_EQUAL(disk.DDiskTabletIdsSize(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(disk.PersistentBufferTabletIdsSize(), 0);
+            }
+        }
+
+        // Filter by tablet id: only disks used by tabletId1 must be returned.
+        {
+            NKikimrCms::TDDiskDiskListRequest request;
+            request.SetFilterTabletId(ToString(tabletId1));
+            request.SetLimit(0);
+            const auto resp = env.RequestDDiskDiskList(request);
+            for (const auto &disk : resp.GetDisks()) {
+                bool foundInDDisk = false;
+                for (auto id : disk.GetDDiskTabletIds()) {
+                    foundInDDisk = foundInDDisk || (id == tabletId1);
+                }
+                bool foundInBuffer = false;
+                for (auto id : disk.GetPersistentBufferTabletIds()) {
+                    foundInBuffer = foundInBuffer || (id == tabletId1);
+                }
+                UNIT_ASSERT(foundInDDisk || foundInBuffer);
+            }
+            UNIT_ASSERT(resp.DisksSize() > 0);
+        }
+
+        // Filter by disk id substring: pick the first disk's key from the full list.
+        {
+            UNIT_ASSERT(full.DisksSize() > 0);
+            const auto &sample = full.GetDisks(0).GetDiskId();
+            const TString key = TStringBuilder() << sample.GetNodeId() << ":" << sample.GetPDiskId() << ":" << sample.GetDDiskSlotId();
+
+            NKikimrCms::TDDiskDiskListRequest request;
+            request.SetFilterDiskId(key);
+            const auto resp = env.RequestDDiskDiskList(request);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetTotalCount(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(resp.DisksSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetDisks(0).GetDiskId().GetNodeId(), sample.GetNodeId());
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetDisks(0).GetDiskId().GetPDiskId(), sample.GetPDiskId());
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetDisks(0).GetDiskId().GetDDiskSlotId(), sample.GetDDiskSlotId());
+        }
+
+        // Sort descending must return the exact reverse of the ascending order.
+        {
+            NKikimrCms::TDDiskDiskListRequest request;
+            request.SetSortDescending(true);
+            request.SetLimit(0);
+            const auto resp = env.RequestDDiskDiskList(request);
+            UNIT_ASSERT_VALUES_EQUAL(resp.DisksSize(), full.DisksSize());
+            for (size_t i = 0; i < static_cast<size_t>(resp.DisksSize()); ++i) {
+                const auto &a = resp.GetDisks(i).GetDiskId();
+                const auto &b = full.GetDisks(full.DisksSize() - 1 - i).GetDiskId();
+                UNIT_ASSERT_VALUES_EQUAL(a.GetNodeId(), b.GetNodeId());
+                UNIT_ASSERT_VALUES_EQUAL(a.GetPDiskId(), b.GetPDiskId());
+                UNIT_ASSERT_VALUES_EQUAL(a.GetDDiskSlotId(), b.GetDDiskSlotId());
+            }
+        }
+
+        // Paging reconstructs the full ascending list.
+        {
+            NKikimrCms::TDDiskDiskListRequest request;
+            request.SetLimit(1);
+            request.SetOffset(0);
+            const auto page1 = env.RequestDDiskDiskList(request);
+            UNIT_ASSERT_VALUES_EQUAL(page1.GetTotalCount(), full.GetTotalCount());
+            UNIT_ASSERT_VALUES_EQUAL(page1.DisksSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(page1.GetDisks(0).GetDiskId().GetNodeId(), full.GetDisks(0).GetDiskId().GetNodeId());
+            UNIT_ASSERT_VALUES_EQUAL(page1.GetDisks(0).GetDiskId().GetPDiskId(), full.GetDisks(0).GetDiskId().GetPDiskId());
+            UNIT_ASSERT_VALUES_EQUAL(page1.GetDisks(0).GetDiskId().GetDDiskSlotId(), full.GetDisks(0).GetDiskId().GetDDiskSlotId());
+        }
+
+        // OnlyProblems: no known unavailable disks, so the result must be empty.
+        {
+            NKikimrCms::TDDiskDiskListRequest request;
+            request.SetOnlyProblems(true);
+            const auto resp = env.RequestDDiskDiskList(request);
+            UNIT_ASSERT_VALUES_EQUAL(resp.GetTotalCount(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(resp.DisksSize(), 0);
         }
     }
 
@@ -212,9 +1849,11 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
                                    MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(1), 60000000, "storage"));
     }
 
-    Y_UNIT_TEST(RequestRestartServicesPartial)
+    void TestRequestRestartServicesPartial(TErasureType::EErasureSpecies erasure)
     {
-        TCmsTestEnv env(8);
+        TTestEnvOpts opts(TBlobStorageGroupType(erasure).BlobSubgroupSize());
+        opts.BlockErasure = erasure;
+        TCmsTestEnv env(opts);
 
         auto rec = env.CheckPermissionRequest
             ("user", true, false, false, true, TStatus::ALLOW_PARTIAL,
@@ -231,14 +1870,30 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         UNIT_ASSERT_VALUES_EQUAL(action1.GetDuration(), 60000000);
     }
 
+    Y_UNIT_TEST(RequestRestartServicesPartial)
+    {
+        TestRequestRestartServicesPartial(TErasureType::Erasure4Plus2Block);
+    }
+
+    Y_UNIT_TEST(RequestRestartServicesPartialBlock82)
+    {
+        TestRequestRestartServicesPartial(TErasureType::Erasure8Plus2Block);
+    }
+
     Y_UNIT_TEST(RequestRestartServicesRejectSecond)
     {
         TCmsTestEnv env(8);
 
-        env.CheckPermissionRequest("user", false, false, false, true, TStatus::ALLOW,
+        auto allowed = env.CheckPermissionRequest("user", false, false, false, true, TStatus::ALLOW,
                                    MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(0), 60000000, "storage"));
         env.CheckPermissionRequest("user", false, false, false, true, TStatus::DISALLOW_TEMP,
                                    MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(1), 60000000, "storage"));
+
+        auto denied = env.CheckPermissionRequest("other-user", false, false, false, true, TStatus::DISALLOW_TEMP,
+                                   MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(0), 60000000, "storage"));
+        UNIT_ASSERT_VALUES_EQUAL(denied.GetStatus().GetReason(),
+            TStringBuilder() << "Cannot lock node '" << env.GetNodeId(0)
+                << "': node state: 'Locked' (permission " << allowed.GetPermissions(0).GetId() << " owned by user)");
     }
 
     Y_UNIT_TEST(RequestRestartServicesWrongHost)
@@ -381,9 +2036,11 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         env.CheckRejectPermission("user", id + "-bad", false, TStatus::WRONG_REQUEST);
     }
 
-    Y_UNIT_TEST(RequestReplaceDevices)
+    void TestRequestReplaceDevices(TErasureType::EErasureSpecies erasure)
     {
-        TCmsTestEnv env(8);
+        TTestEnvOpts opts(TBlobStorageGroupType(erasure).BlobSubgroupSize());
+        opts.BlockErasure = erasure;
+        TCmsTestEnv env(opts);
 
         env.CheckPermissionRequest("user", false, false, false, true, TStatus::NO_SUCH_DEVICE,
                                    MakeAction(TAction::REPLACE_DEVICES, "::1", 60000000, "/dev/bad/device/path"));
@@ -457,6 +2114,16 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         env.CheckPermissionRequest("user", false, false, false, true, TStatus::DISALLOW,
                                    MakeAction(TAction::REPLACE_DEVICES, 1, 60000000,
                                               "vdisk-3-1-0-1-0", "vdisk-3-1-0-5-0"));
+    }
+
+    Y_UNIT_TEST(RequestReplaceDevices)
+    {
+        TestRequestReplaceDevices(TErasureType::Erasure4Plus2Block);
+    }
+
+    Y_UNIT_TEST(RequestReplaceDevicesBlock82)
+    {
+        TestRequestReplaceDevices(TErasureType::Erasure8Plus2Block);
     }
 
     Y_UNIT_TEST(RequestReplaceDevicePDisk)
@@ -1237,6 +2904,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         config.MutableClusterLimits()->SetDisabledNodesLimit(2);
         config.MutableClusterLimits()->SetDisabledNodesRatioLimit(20);
         config.SetInfoCollectionTimeout(TDuration::Minutes(1).GetValue());
+        config.MutableSentinelConfig()->SetEnable(false);
         env.SetCmsConfig(config);
 
         auto res = env.GetCmsConfig();
@@ -1247,6 +2915,39 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         UNIT_ASSERT_VALUES_EQUAL(res.GetClusterLimits().GetDisabledNodesLimit(), 2);
         UNIT_ASSERT_VALUES_EQUAL(res.GetClusterLimits().GetDisabledNodesRatioLimit(), 20);
         UNIT_ASSERT_VALUES_EQUAL(res.GetInfoCollectionTimeout(), TDuration::Minutes(1).GetValue());
+
+        auto restartAndCheckConfig = [&] {
+            TActorId cms;
+            THashSet<TActorId> ackSenders;
+            auto activeObserver = env.AddObserver<TEvTablet::TEvTabletActive>([&](auto& ev) {
+                cms = ev->Sender;
+            });
+            auto ackObserver = env.AddObserver<NConsole::TEvConsole::TEvConfigNotificationResponse>([&](auto& ev) {
+                ackSenders.insert(ev->Sender);
+            });
+            env.RestartCms();
+            // TabletActive precedes replay of the initial configuration.
+            env.WaitFor("CMS configuration replay", [&] { return cms && ackSenders.contains(cms); }, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(env.GetCmsConfig().SerializeAsString(), res.SerializeAsString());
+        };
+        restartAndCheckConfig();
+
+        config.SetDefaultRetryTime(TDuration::Minutes(12).GetValue());
+        config.MutableTenantLimits()->SetDisabledNodesLimit(3);
+        config.MutableTenantLimits()->SetDisabledNodesRatioLimit(30);
+        config.MutableClusterLimits()->SetDisabledNodesLimit(4);
+        config.MutableClusterLimits()->SetDisabledNodesRatioLimit(40);
+        config.MutableSentinelConfig()->SetDryRun(true);
+        env.SetCmsConfig(config);
+        res = env.GetCmsConfig();
+        UNIT_ASSERT_VALUES_EQUAL(res.GetDefaultRetryTime(), TDuration::Minutes(12).GetValue());
+        UNIT_ASSERT_VALUES_EQUAL(res.GetTenantLimits().GetDisabledNodesLimit(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(res.GetTenantLimits().GetDisabledNodesRatioLimit(), 30);
+        UNIT_ASSERT_VALUES_EQUAL(res.GetClusterLimits().GetDisabledNodesLimit(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(res.GetClusterLimits().GetDisabledNodesRatioLimit(), 40);
+        UNIT_ASSERT(res.GetSentinelConfig().GetDryRun());
+
+        restartAndCheckConfig();
     }
 
     Y_UNIT_TEST(RestartNodeInDownState)
@@ -1259,27 +2960,31 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
                                    MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(1), 60000000, "storage"));
     }
 
-    void TestAvailabilityMode(EAvailabilityMode mode, bool disconnectNodes)
+    void TestAvailabilityMode(EAvailabilityMode mode, bool disconnectNodes,
+            TErasureType::EErasureSpecies erasure)
     {
         Y_ABORT_UNLESS(mode == MODE_KEEP_AVAILABLE
                  || mode == MODE_FORCE_RESTART);
 
-        TCmsTestEnv env(8);
+        const ui32 nodes = TBlobStorageGroupType(erasure).BlobSubgroupSize();
+        TTestEnvOpts opts(nodes);
+        opts.BlockErasure = erasure;
+        TCmsTestEnv env(opts);
         env.AdvanceCurrentTime(TDuration::Minutes(3));
 
         auto res1 = env.ExtractPermissions
             (env.CheckPermissionRequest("user", false, false, false,
                                         true, mode, TStatus::ALLOW,
-                                        MakeAction(TAction::SHUTDOWN_HOST, env.GetNodeId(0), 60000000)));
+                                        MakeAction(TAction::SHUTDOWN_HOST, env.GetNodeId(nodes - 2), 60000000)));
         if (disconnectNodes) {
-            TFakeNodeWhiteboardService::Info[env.GetNodeId(0)].Connected = false;
+            TFakeNodeWhiteboardService::Info[env.GetNodeId(nodes - 2)].Connected = false;
         }
 
         env.CheckPermissionRequest("user", false, false, false,
                                    true, mode, TStatus::ALLOW,
-                                   MakeAction(TAction::SHUTDOWN_HOST, env.GetNodeId(1), 60000000));
+                                   MakeAction(TAction::SHUTDOWN_HOST, env.GetNodeId(nodes - 1), 60000000));
         if (disconnectNodes) {
-            TFakeNodeWhiteboardService::Info[env.GetNodeId(1)].Connected = false;
+            TFakeNodeWhiteboardService::Info[env.GetNodeId(nodes - 1)].Connected = false;
         }
 
         env.CheckPermissionRequest("user", false, false, false,
@@ -1289,6 +2994,8 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
             return;
         }
 
+        env.RestartCms();
+        env.CheckListPermissions("user", 2);
         env.CheckDonePermission("user", res1.second[0]);
 
         env.CheckPermissionRequest("user", false, false, false,
@@ -1298,7 +3005,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
             return;
         }
 
-        TFakeNodeWhiteboardService::Info[env.GetNodeId(0)].Connected = true;
+        TFakeNodeWhiteboardService::Info[env.GetNodeId(nodes - 2)].Connected = true;
 
         env.CheckPermissionRequest("user", false, false, false,
                                    true, mode, TStatus::ALLOW,
@@ -1307,22 +3014,71 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
 
     Y_UNIT_TEST(TestKeepAvailableMode)
     {
-        TestAvailabilityMode(MODE_KEEP_AVAILABLE, false);
+        TestAvailabilityMode(MODE_KEEP_AVAILABLE, false, TErasureType::Erasure4Plus2Block);
     }
 
     Y_UNIT_TEST(TestForceRestartMode)
     {
-        TestAvailabilityMode(MODE_FORCE_RESTART, false);
+        TestAvailabilityMode(MODE_FORCE_RESTART, false, TErasureType::Erasure4Plus2Block);
     }
 
     Y_UNIT_TEST(TestKeepAvailableModeDisconnects)
     {
-        TestAvailabilityMode(MODE_KEEP_AVAILABLE, true);
+        TestAvailabilityMode(MODE_KEEP_AVAILABLE, true, TErasureType::Erasure4Plus2Block);
     }
 
     Y_UNIT_TEST(TestForceRestartModeDisconnects)
     {
-        TestAvailabilityMode(MODE_FORCE_RESTART, true);
+        TestAvailabilityMode(MODE_FORCE_RESTART, true, TErasureType::Erasure4Plus2Block);
+    }
+
+    Y_UNIT_TEST(TestKeepAvailableModeBlock82)
+    {
+        TestAvailabilityMode(MODE_KEEP_AVAILABLE, false, TErasureType::Erasure8Plus2Block);
+    }
+
+    Y_UNIT_TEST(TestForceRestartModeBlock82)
+    {
+        TestAvailabilityMode(MODE_FORCE_RESTART, false, TErasureType::Erasure8Plus2Block);
+    }
+
+    Y_UNIT_TEST(TestKeepAvailableModeDisconnectsBlock82)
+    {
+        TestAvailabilityMode(MODE_KEEP_AVAILABLE, true, TErasureType::Erasure8Plus2Block);
+    }
+
+    Y_UNIT_TEST(TestForceRestartModeDisconnectsBlock82)
+    {
+        TestAvailabilityMode(MODE_FORCE_RESTART, true, TErasureType::Erasure8Plus2Block);
+    }
+
+    void TestBlockParityMaxAvailability(TErasureType::EErasureSpecies erasure)
+    {
+        TTestEnvOpts opts(TBlobStorageGroupType(erasure).BlobSubgroupSize());
+        opts.BlockErasure = erasure;
+        TCmsTestEnv env(opts);
+        auto result = env.ExtractPermissions(env.CheckPermissionRequest("user", false, false, false,
+            true, MODE_MAX_AVAILABILITY, TStatus::ALLOW,
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(opts.NodeCount - 1), 60000000, "storage")));
+        env.RestartCms();
+        env.CheckPermissionRequest("user", false, true, false, true, MODE_MAX_AVAILABILITY,
+            TStatus::DISALLOW_TEMP,
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(opts.NodeCount - 2), 60000000, "storage"));
+        env.CheckDonePermission("user", result.second[0]);
+        TFakeNodeWhiteboardService::Info[env.GetNodeId(opts.NodeCount - 1)].Connected = false;
+        env.CheckPermissionRequest("user", false, true, false, true, MODE_MAX_AVAILABILITY,
+            TStatus::DISALLOW_TEMP,
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(opts.NodeCount - 2), 60000000, "storage"));
+    }
+
+    Y_UNIT_TEST(BlockParityMaxAvailabilityBlock42)
+    {
+        TestBlockParityMaxAvailability(TErasureType::Erasure4Plus2Block);
+    }
+
+    Y_UNIT_TEST(BlockParityMaxAvailabilityBlock82)
+    {
+        TestBlockParityMaxAvailability(TErasureType::Erasure8Plus2Block);
     }
 
     void TestKeepAvailabileModeScheduled(bool disconnectNodes)
@@ -1469,6 +3225,163 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
 
         env.CheckPermissionRequest("user", false, false, false, true, MODE_MAX_AVAILABILITY, TStatus::DISALLOW_TEMP,
                                     MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(2), 60000000, "storage"));
+    }
+
+    Y_UNIT_TEST(StateStorageTwoReadWriteRingGroups)
+    {
+        TTestEnvOpts opts(5, 0);
+        opts.NRings = 3;
+        opts.RingSize = 1;
+        opts.NToSelect = 3;
+        TCmsTestEnv env(opts);
+
+        constexpr ui32 sharedNodeIndex = 2;
+        NKikimrConfig::TStateStorageConfig config;
+        config.SetSSId(1);
+        for (ui32 firstNodeIndex : {0u, sharedNodeIndex}) {
+            auto* group = config.AddRingGroups();
+            group->SetNToSelect(3);
+            for (ui32 i = 0; i < 3; ++i) {
+                group->AddNode(env.GetNodeId(firstNodeIndex + i));
+            }
+        }
+        auto info = BuildStateStorageInfo(config);
+        auto observer = env.AddObserver<TEvStateStorage::TEvListStateStorageResult>([&](auto& ev) {
+            ev->Get()->Info = info;
+        });
+
+        auto checkRestart = [&](ui32 nodeIndex, TStatus::ECode expectedStatus) {
+            return env.CheckPermissionRequest("user", false, false, false, true, MODE_KEEP_AVAILABLE, expectedStatus,
+                                              MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(nodeIndex), 60000000, "storage"));
+        };
+        auto checkDenied = [&](ui32 nodeIndex, ui32 ringGroupId) {
+            const auto response = checkRestart(nodeIndex, TStatus::DISALLOW_TEMP);
+            UNIT_ASSERT_STRING_CONTAINS(response.GetStatus().GetReason(), "Too many unavailable state storage rings");
+            UNIT_ASSERT_STRING_CONTAINS(response.GetStatus().GetReason(), TStringBuilder() << ". Ring group: " << ringGroupId
+                                        << ". Requested ring: " << nodeIndex - 2 * ringGroupId
+                                        << " (nodes: [" << env.GetNodeId(nodeIndex) << "])");
+        };
+
+        const auto firstPermission = checkRestart(0, TStatus::ALLOW);
+        checkDenied(sharedNodeIndex, 0);
+        env.CheckDonePermission("user", firstPermission.GetPermissions(0).GetId());
+
+        checkRestart(3, TStatus::ALLOW);
+        checkDenied(sharedNodeIndex, 1);
+        checkDenied(4, 1);
+
+        config.MutableRingGroups(1)->SetWriteOnly(true);
+        info = BuildStateStorageInfo(config);
+        checkRestart(sharedNodeIndex, TStatus::ALLOW);
+    }
+
+    Y_UNIT_TEST(StateStorageUnavailableRingsDiagnostics)
+    {
+        TTestEnvOpts opts(10, 0);
+        opts.NRings = 5;
+        opts.RingSize = 2;
+        opts.NToSelect = 5;
+        TCmsTestEnv env(opts.WithEnableCmsSmartAvailabilityMode());
+
+        TFakeNodeWhiteboardService::Info[env.GetNodeId(1)].Connected = false;
+        env.UpdateNodeStartTime(2, env.GetTimeProvider()->Now() + TDuration::Minutes(1));
+        env.AdvanceCurrentTime(TDuration::Seconds(90));
+        env.RestartCms();
+
+        auto expectedReason = [&](EAvailabilityMode mode, ui32 requestedRing) -> TString {
+            TStringBuilder reason;
+            reason << "Too many unavailable state storage rings. Restarting rings: 1"
+                   << ". Temporarily locked rings (restart cooldown: " << TDuration::Minutes(2) << "): 1";
+            if (mode == MODE_KEEP_AVAILABLE) {
+                reason << ". Disabled rings: 0";
+            }
+            reason << ". Maximum allowed number of unavailable rings for this mode: "
+                   << (mode == MODE_MAX_AVAILABILITY ? 1 : 2)
+                   << ". Ring group: 0. Requested ring: " << requestedRing
+                   << " (nodes: [" << env.GetNodeId(2 * requestedRing) << ", " << env.GetNodeId(2 * requestedRing + 1)
+                   << "]). Unavailable rings: [0 (nodes: [" << env.GetNodeId(0) << ", " << env.GetNodeId(1)
+                   << "], state: Restart), 1 (nodes: [" << env.GetNodeId(2) << ", " << env.GetNodeId(3)
+                   << "], state: Locked)]";
+            return reason;
+        };
+
+        for (auto mode : {MODE_MAX_AVAILABILITY, MODE_KEEP_AVAILABLE, MODE_SMART_AVAILABILITY}) {
+            const auto denied = env.CheckPermissionRequest("user", false, true, false, true, mode, TStatus::DISALLOW_TEMP,
+                                                           MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(4), 60000000, "storage"));
+            UNIT_ASSERT_VALUES_EQUAL(denied.GetStatus().GetReason(), expectedReason(mode, 2));
+        }
+
+        // An unavailable requested ring remains in the diagnostic with its actual state.
+        for (ui32 ringId : {0u, 1u}) {
+            const ui32 nodeIndex = ringId == 0 ? 0 : 3;
+            const auto denied = env.CheckPermissionRequest("user", false, true, false, true, MODE_MAX_AVAILABILITY, TStatus::DISALLOW_TEMP,
+                                                           MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(nodeIndex), 60000000, "storage"));
+            UNIT_ASSERT_VALUES_EQUAL(denied.GetStatus().GetReason(), expectedReason(MODE_MAX_AVAILABILITY, ringId));
+        }
+        env.CheckPermissionRequest("user", false, true, false, true, MODE_KEEP_AVAILABLE, TStatus::ALLOW,
+                                   MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(3), 60000000, "storage"));
+
+        const auto denied = env.CheckPermissionRequest("user", false, false, true, true, MODE_KEEP_AVAILABLE, TStatus::DISALLOW_TEMP,
+                                                       MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(4), 60000000, "storage"));
+        const auto scheduled = env.CheckGetRequest("user", denied.GetRequestId());
+        UNIT_ASSERT_VALUES_EQUAL(scheduled.RequestsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(scheduled.GetRequests(0).ActionsSize(), 1);
+        const auto& issue = scheduled.GetRequests(0).GetActions(0).GetIssue();
+        UNIT_ASSERT_VALUES_EQUAL(issue.GetType(), TAction::TIssue::TOO_MANY_UNAVAILABLE_STATE_STORAGE_RINGS);
+        UNIT_ASSERT_VALUES_EQUAL(issue.GetMessage(), expectedReason(MODE_KEEP_AVAILABLE, 2));
+        UNIT_ASSERT_VALUES_EQUAL(issue.GetMessage(), denied.GetStatus().GetReason());
+    }
+
+    Y_UNIT_TEST(StateStorageSameRequestRingDiagnostics)
+    {
+        TTestEnvOpts opts(5, 0);
+        opts.NRings = 5;
+        opts.RingSize = 1;
+        opts.NToSelect = 5;
+        TCmsTestEnv env(opts.WithEnableCmsSmartAvailabilityMode());
+        env.AdvanceCurrentTime(TDuration::Minutes(3));
+
+        const auto denied = env.CheckPermissionRequest("user", false, true, false, true, MODE_SMART_AVAILABILITY, TStatus::DISALLOW_TEMP,
+                                                       MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(0), 60000000, "storage"),
+                                                       MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(1), 60000000, "storage"));
+        const TString expected = TStringBuilder() << "Too many unavailable state storage rings. Restarting rings: 1"
+            << ". Temporarily locked rings (restart cooldown: " << TDuration::Minutes(2) << "): 0"
+            << ". Maximum allowed number of unavailable rings for this mode: 1"
+            << ". Ring group: 0. Requested ring: 1 (nodes: [" << env.GetNodeId(1)
+            << "]). Unavailable rings: [0 (nodes: [" << env.GetNodeId(0)
+            << "], state: Restart by this request)]";
+        UNIT_ASSERT_VALUES_EQUAL(denied.GetStatus().GetReason(), expected);
+    }
+
+    Y_UNIT_TEST(StateStorageDisabledRingsDiagnostics)
+    {
+        TTestEnvOpts opts(10, 0);
+        opts.NRings = 5;
+        opts.RingSize = 2;
+        opts.NToSelect = 5;
+        TCmsTestEnv env(opts);
+
+        auto info = MakeIntrusive<TStateStorageInfo>();
+        info->RingGroups = env.GetStateStorageInfo()->RingGroups;
+        auto& disabledRing = info->RingGroups[0].Rings[0];
+        disabledRing.IsDisabled = true;
+        std::swap(disabledRing.Replicas[0], disabledRing.Replicas[1]);
+        auto observer = env.AddObserver<TEvStateStorage::TEvListStateStorageResult>([&](auto& ev) {
+            ev->Get()->Info = info;
+        });
+        TFakeNodeWhiteboardService::Info[env.GetNodeId(2)].Connected = false;
+        env.RestartCms();
+
+        const auto denied = env.CheckPermissionRequest("user", false, true, false, true, MODE_KEEP_AVAILABLE, TStatus::DISALLOW_TEMP,
+                                                       MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(4), 60000000, "storage"));
+        const TString expected = TStringBuilder() << "Too many unavailable state storage rings. Restarting rings: 1"
+            << ". Temporarily locked rings (restart cooldown: " << TDuration::Minutes(2) << "): 0. Disabled rings: 1"
+            << ". Maximum allowed number of unavailable rings for this mode: 2. Ring group: 0. Requested ring: 2"
+            << " (nodes: [" << env.GetNodeId(4) << ", " << env.GetNodeId(5)
+            << "]). Unavailable rings: [0 (nodes: [" << env.GetNodeId(0) << ", " << env.GetNodeId(1)
+            << "], state: Disabled), 1 (nodes: [" << env.GetNodeId(2) << ", " << env.GetNodeId(3)
+            << "], state: Restart)]";
+        UNIT_ASSERT_VALUES_EQUAL(denied.GetStatus().GetReason(), expected);
     }
 
     Y_UNIT_TEST(StateStorageNodesFromOneRing)
@@ -2064,6 +3977,566 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         env.DestroyDefaultCmsPipe();
     }
 
+    Y_UNIT_TEST(WalleDrainDataHttpLifecycle)
+    {
+        const auto opts = TTestEnvOpts(8).WithSentinel();
+        TCmsTestEnv env(opts);
+        const auto nodeId = env.GetNodeId(0);
+
+        // ok
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+            MakeWalleDrainDataJson(nodeId)), "in-process", nodeId);
+        // forbid another eviction request for same host
+        const auto duplicate = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+            MakeWalleDrainDataJson(nodeId, "true", "redeploy", "duplicate"));
+        UNIT_ASSERT_C(duplicate.StartsWith("HTTP/1.1 400"), duplicate);
+        env.CheckWalleListTasks(1);
+
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"),
+            "in-process", nodeId);
+        env.CheckWalleListTasks("eviction", "in-process", nodeId);
+
+        env.RestartCms();
+        env.CheckWalleCheckTask("eviction", TStatus::DISALLOW_TEMP, nodeId);
+        // "move" vdisks
+        SetVDisksMoved(env, opts, nodeId, true);
+
+        // prepared
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"),
+            "ok", nodeId);
+        // A retained eviction request with no pending actions is already approved.
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"),
+            "ok", nodeId);
+        env.CheckWalleListTasks("eviction", "ok", nodeId);
+
+        const auto response = SendWalleHttpRequest(env, HTTP_METHOD_DELETE, "/api/walle/v11/tasks/eviction");
+        UNIT_ASSERT_C(response.StartsWith("HTTP/1.1 204"), response);
+        env.CheckWalleListTasks(0);
+
+        // allow immediately
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+            MakeWalleDrainDataJson(nodeId)), "ok", nodeId);
+        // check markers after restart
+        env.RestartCms();
+        env.CheckWalleCheckTask("eviction", TStatus::ALLOW, nodeId);
+        const auto duplicateAfterRestart = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+            MakeWalleDrainDataJson(nodeId, "true", "redeploy", "duplicate"));
+        UNIT_ASSERT_C(duplicateAfterRestart.StartsWith("HTTP/1.1 400"), duplicateAfterRestart);
+        env.CheckWalleListTasks(1);
+        env.CheckWalleRemoveTask("eviction");
+
+        // restore vdisks
+        SetVDisksMoved(env, opts, nodeId, false);
+        // prepare
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+            MakeWalleDrainDataJson(nodeId)), "in-process", nodeId);
+        // reject until prepared
+        env.CheckWalleRemoveTask("eviction");
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+            MakeWalleDrainDataJson(nodeId)), "in-process", nodeId);
+        env.CheckWalleRemoveTask("eviction");
+        env.CheckWalleListTasks(0);
+    }
+
+    Y_UNIT_TEST(WalleHostDrainAllowsStaticVDisksToRemain)
+    {
+        // Without WithDynamicGroups(), all generated groups are static.
+        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel());
+        const auto nodeId = env.GetNodeId(0);
+        const auto &vdisks = TFakeNodeWhiteboardService::Info[nodeId].VDiskStateInfo;
+        UNIT_ASSERT(!vdisks.empty());
+        for (const auto &entry : vdisks) {
+            UNIT_ASSERT(TClusterInfo::IsStaticGroupVDisk(entry.first));
+        }
+
+        // The default configuration retains the existing behavior.
+        auto config = env.GetCmsConfig();
+        UNIT_ASSERT(!config.GetHostDrainAllowStaticToRemain());
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+            MakeWalleDrainDataJson(nodeId)), "in-process", nodeId);
+
+        // Configuration changes also apply to pending tasks and survive a CMS restart.
+        config.SetHostDrainAllowStaticToRemain(true);
+        env.SetCmsConfig(config);
+        env.RestartCms();
+        UNIT_ASSERT(env.GetCmsConfig().GetHostDrainAllowStaticToRemain());
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"),
+            "ok", nodeId);
+        env.CheckWalleRemoveTask("eviction");
+
+        config.SetHostDrainAllowStaticToRemain(false);
+        env.SetCmsConfig(config);
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
+            MakeWalleDrainDataJson(nodeId)), "in-process", nodeId);
+        env.CheckWalleListTasks(0);
+    }
+
+    Y_UNIT_TEST(WalleHostDrainWaitsForDynamicVDisks)
+    {
+        const auto opts = TTestEnvOpts(8).WithSentinel().WithDynamicGroups();
+        TCmsTestEnv env(opts);
+        const auto nodeId = env.GetNodeId(0);
+        auto config = env.GetCmsConfig();
+        config.SetHostDrainAllowStaticToRemain(true);
+        env.SetCmsConfig(config);
+
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+            MakeWalleDrainDataJson(nodeId)), "in-process", nodeId);
+
+        // Report only dynamic VDisks as evacuated; the static VDisk stays on the host.
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            auto &vdisks = TFakeNodeWhiteboardService::Info.at(nodeId).VDiskStateInfo;
+            const auto initialCount = vdisks.size();
+            for (auto it = vdisks.begin(); it != vdisks.end();) {
+                if (TClusterInfo::IsDynamicGroupVDisk(it->first)) {
+                    it = vdisks.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            UNIT_ASSERT(!vdisks.empty());
+            UNIT_ASSERT(vdisks.size() < initialCount);
+
+            auto &config = *TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig();
+            for (int i = config.VSlotSize() - 1; i >= 0; --i) {
+                const auto &slot = config.GetVSlot(i);
+                if (slot.GetVSlotId().GetNodeId() == nodeId
+                    && TGroupID(slot.GetGroupId()).ConfigurationType() == EGroupConfigurationType::Dynamic) {
+                    config.MutableVSlot()->DeleteSubrange(i, 1);
+                }
+            }
+            for (auto &group : *config.MutableGroup()) {
+                if (TGroupID(group.GetGroupId()).ConfigurationType() != EGroupConfigurationType::Dynamic) {
+                    continue;
+                }
+                for (int i = group.VSlotIdSize() - 1; i >= 0; --i) {
+                    if (group.GetVSlotId(i).GetNodeId() == nodeId) {
+                        group.MutableVSlotId()->DeleteSubrange(i, 1);
+                    }
+                }
+            }
+        }
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"),
+            "ok", nodeId);
+        env.CheckWalleRemoveTask("eviction");
+    }
+
+    Y_UNIT_TEST(WalleHostDrainWaitsForDonorRelease)
+    {
+        TCmsTestEnv env(TTestEnvOpts(9).WithSentinel().WithDynamicGroups());
+        const ui32 source = env.GetNodeId(0);
+        const ui32 target = env.GetNodeId(8);
+        const auto targetPDisk = env.PDiskId(8);
+
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
+            MakeWalleDrainDataJson(source)), "in-process", source);
+
+        // Move current group members to a spare node, keeping dynamic donors on the source.
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            auto& config = *TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig();
+            for (auto& slot : *config.MutableVSlot()) {
+                const ui32 oldNode = slot.GetVSlotId().GetNodeId();
+                const TVDiskID oldId(slot.GetGroupId(), slot.GetGroupGeneration(),
+                    slot.GetFailRealmIdx(), slot.GetFailDomainIdx(), slot.GetVDiskIdx());
+                auto& oldStates = TFakeNodeWhiteboardService::Info.at(oldNode).VDiskStateInfo;
+                auto state = oldStates.at(oldId);
+                oldStates.erase(oldId);
+
+                if (oldNode == source) {
+                    if (!TClusterInfo::IsStaticGroupVDisk(oldId)) {
+                        auto* donor = slot.AddDonors();
+                        donor->MutableVSlotId()->CopyFrom(slot.GetVSlotId());
+                        VDiskIDFromVDiskID(oldId, donor->MutableVDiskId());
+                    }
+                    slot.MutableVSlotId()->SetNodeId(target);
+                    slot.MutableVSlotId()->SetPDiskId(targetPDisk.DiskId);
+                    state.SetReplicated(false);
+                }
+
+                slot.SetGroupGeneration(oldId.GroupGeneration + 1);
+                auto newId = oldId;
+                ++newId.GroupGeneration;
+                VDiskIDFromVDiskID(newId, state.MutableVDiskId());
+                state.SetPDiskId(slot.GetVSlotId().GetPDiskId());
+                state.SetVDiskSlotId(slot.GetVSlotId().GetVSlotId());
+                TFakeNodeWhiteboardService::Info.at(slot.GetVSlotId().GetNodeId()).VDiskStateInfo[newId] = state;
+            }
+            for (auto& group : *config.MutableGroup()) {
+                group.SetGroupGeneration(group.GetGroupGeneration() + 1);
+                for (auto& slot : *group.MutableVSlotId()) {
+                    if (slot.GetNodeId() == source) {
+                        slot.SetNodeId(target);
+                        slot.SetPDiskId(targetPDisk.DiskId);
+                    }
+                }
+            }
+        }
+
+        // The donor inventory comes from BSC even when the source reports no VDisks.
+        env.Register(CreateInfoCollector(env.GetSender(), TDuration::Minutes(1)));
+        TAutoPtr<IEventHandle> handle;
+        const auto* reply = env.GrabEdgeEventRethrow<TCms::TEvPrivate::TEvClusterInfo>(handle);
+        UNIT_ASSERT(reply->Success);
+        UNIT_ASSERT(reply->Info->Node(source).VDisks.empty());
+        UNIT_ASSERT_VALUES_EQUAL(reply->Info->Node(source).DonorVDisks.size(), 3);
+        for (const auto& id : reply->Info->Node(source).DonorVDisks) {
+            UNIT_ASSERT(!TClusterInfo::IsStaticGroupVDisk(id));
+            UNIT_ASSERT(!reply->Info->HasVDisk(id));
+        }
+        // Requests without evacuation do not wait for donors.
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
+            MakeWalleDrainDataJson(source, "false")), "ok", source);
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+            MakeWalleDrainDataJson(source)), "in-process", source);
+        env.RestartCms();
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"),
+            "in-process", source);
+
+        // Wait for BSC to release the donors, even if whiteboard already reports replication complete.
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            for (auto& [id, state] : TFakeNodeWhiteboardService::Info.at(target).VDiskStateInfo) {
+                state.SetReplicated(true);
+            }
+        }
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"),
+            "in-process", source);
+        // BSC may release donors before replacement replication finishes; CMS waits only for donor release.
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            for (auto& [id, state] : TFakeNodeWhiteboardService::Info.at(target).VDiskStateInfo) {
+                state.SetReplicated(false);
+            }
+            auto& config = *TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig();
+            for (auto& slot : *config.MutableVSlot()) {
+                slot.ClearDonors();
+            }
+        }
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"), "ok", source);
+        env.CheckWalleRemoveTask("eviction");
+    }
+
+    Y_UNIT_TEST(WalleHostDrainWaitsForStaticDonorRelease)
+    {
+        TCmsTestEnv env(MakeWalleStaticGroupTestOptions(false));
+        const auto source = env.GetNodeId(0);
+        const auto target = env.GetNodeId(8);
+        const auto relocatedId = SimulateStaticVDiskRelocation(0, source, target);
+        auto cmsConfig = env.GetCmsConfig();
+        cmsConfig.SetHostDrainAllowStaticToRemain(true);
+        env.SetCmsConfig(cmsConfig);
+
+        // Allowing static VDisks to remain must not bypass waiting for donors.
+        const auto response = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+            MakeWalleDrainDataJson(source));
+        CheckWalleHttpTask(response, "in-process", source);
+        UNIT_ASSERT_C(ParseHttpOkJson(response)["message"].GetString().Contains("Donor VDisks release"), response);
+
+        NKikimrWhiteboard::TVDiskStateInfo donorState;
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            auto& states = TFakeNodeWhiteboardService::Info.at(source).VDiskStateInfo;
+            for (auto it = states.begin(); it != states.end();) {
+                if (it->second.GetDonorMode()) {
+                    donorState = it->second;
+                    it = states.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+
+        UNIT_ASSERT(donorState.GetDonorMode());
+        // A Whiteboard reply without the VDisk still listed by BSC does not confirm donor release.
+        const auto waitingResponse = SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction");
+        CheckWalleHttpTask(waitingResponse, "in-process", source);
+        UNIT_ASSERT_C(ParseHttpOkJson(waitingResponse)["message"].GetString().Contains("Waiting for VDisk status from host"), waitingResponse);
+
+        // Whiteboard may report the state from before relocation, while BSC already reports the new placement.
+        // BSC still reports the donor, so DonorMode=false does not confirm donor release.
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            donorState.SetDonorMode(false);
+            const auto donorId = VDiskIDFromVDiskID(donorState.GetVDiskId());
+            TFakeNodeWhiteboardService::Info.at(source).VDiskStateInfo.emplace(donorId, donorState);
+            UNIT_ASSERT(!TFakeNodeWhiteboardService::Info.at(target).VDiskStateInfo.at(relocatedId).GetReplicated());
+        }
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"), "in-process", source);
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            auto& config = *TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig();
+            for (auto& slot : *config.MutableVSlot()) {
+                if (slot.GetGroupId() == relocatedId.GroupID.GetRawId()) {
+                    slot.ClearDonors();
+                }
+            }
+            TFakeNodeWhiteboardService::Info.at(source).VDiskStateInfo.at(
+                VDiskIDFromVDiskID(donorState.GetVDiskId())).SetDonorMode(true);
+        }
+        // Whiteboard alone is enough to keep waiting for the donor.
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"), "in-process", source);
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            TFakeNodeWhiteboardService::Info.at(source).VDiskStateInfo.at(
+                VDiskIDFromVDiskID(donorState.GetVDiskId())).SetDonorMode(false);
+        }
+        // Neither source reports a donor; physical removal of the old slot is not required.
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"), "ok", source);
+        env.CheckWalleRemoveTask("eviction");
+    }
+
+    Y_UNIT_TEST(WalleHostDrainWaitsForWhiteboard)
+    {
+        const auto opts = MakeWalleStaticGroupTestOptions(false);
+        TCmsTestEnv env(opts);
+        const auto source = env.GetNodeId(0);
+        const auto spare = env.GetNodeId(8);
+        auto config = env.GetCmsConfig();
+        config.SetHostDrainAllowStaticToRemain(true);
+        // Finish collection before the Walle task check times out.
+        config.SetInfoCollectionTimeout(TDuration::Seconds(1).GetValue());
+        env.SetCmsConfig(config);
+
+        bool dropSourceResponse = true;
+        TTestActorRuntime::TEventObserver prev = env.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvWhiteboard::EvVDiskStateResponse
+                && ((ev->Sender.NodeId() == source && dropSourceResponse) || ev->Sender.NodeId() == spare)) {
+                return TTestActorRuntime::EEventAction::DROP;
+            }
+            return prev(ev);
+        });
+
+        const auto response = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+            MakeWalleDrainDataJson(source));
+        CheckWalleHttpTask(response, "in-process", source);
+        UNIT_ASSERT_C(ParseHttpOkJson(response)["message"].GetString().Contains("Waiting for VDisk status from host"), response);
+
+        // Only the requested host needs complete VDisk information for this check.
+        dropSourceResponse = false;
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction"), "ok", source);
+        env.CheckWalleRemoveTask("eviction");
+        env.SetObserverFunc(prev);
+
+        // An evacuated host can be rebooted without a Whiteboard reply, even when it is down.
+        config.SetHostDrainAllowStaticToRemain(false);
+        env.SetCmsConfig(config);
+        SetVDisksMoved(env, opts, source, true);
+        TFakeNodeWhiteboardService::Info.at(source).Connected = false;
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
+            MakeWalleDrainDataJson(source, "true", "reboot")), "ok", source);
+    }
+
+    Y_UNIT_TEST(WalleHostDrainPreservesStaticGroupAvailabilityBlock42)
+    {
+        TestWalleHostDrainPreservesStaticGroupAvailability(false);
+    }
+
+    Y_UNIT_TEST(WalleHostDrainPreservesStaticGroupAvailabilityMirror3dc)
+    {
+        TestWalleHostDrainPreservesStaticGroupAvailability(true);
+    }
+
+    Y_UNIT_TEST(WalleHostDrainChecksAvailabilityDuringStaticVDiskRelocationBlock42)
+    {
+        TestWalleHostDrainChecksAvailabilityDuringStaticVDiskRelocation(false);
+    }
+
+    Y_UNIT_TEST(WalleHostDrainChecksAvailabilityDuringStaticVDiskRelocationMirror3dc)
+    {
+        TestWalleHostDrainChecksAvailabilityDuringStaticVDiskRelocation(true);
+    }
+
+    Y_UNIT_TEST(WalleDrainDataDryRun)
+    {
+        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel());
+        const auto nodeId = env.GetNodeId(0);
+
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
+            MakeWalleDrainDataJson(nodeId)), "in-process", nodeId);
+        env.CheckWalleListTasks(0);
+        // DryRun must not leave a marker that rejects a real eviction request.
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+            MakeWalleDrainDataJson(nodeId)), "in-process", nodeId);
+        env.CheckWalleRemoveTask("eviction");
+    }
+
+    Y_UNIT_TEST(WalleDrainDataValidation)
+    {
+        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel());
+        const auto nodeId = env.GetNodeId(0);
+
+        for (const TString drainData : {"1", "null", "{}", "[]", R"("")", R"("true")", R"("false")", R"("full")"}) {
+            const auto response = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+                MakeWalleDrainDataJson(nodeId, drainData));
+            UNIT_ASSERT_C(response.StartsWith("HTTP/1.1 400"), response);
+            UNIT_ASSERT_C(response.Contains("drain_data must be a boolean"), response);
+        }
+        for (const TString action : {"prepare", "deactivate", "change-disk"}) {
+            const auto response = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+                MakeWalleDrainDataJson(nodeId, "true", action));
+            UNIT_ASSERT_C(response.StartsWith("HTTP/1.1 400"), response);
+        }
+        const auto response = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+            Sprintf(R"({"id":"eviction","action":"redeploy","hosts":["%u","%u"],"drain_data":true})",
+                nodeId, env.GetNodeId(1)));
+        UNIT_ASSERT_C(response.StartsWith("HTTP/1.1 400"), response);
+        env.CheckWalleListTasks(0);
+
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
+            Sprintf(R"({"id":"ordinary","action":"redeploy","hosts":["%u"]})", nodeId)), "ok", nodeId);
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
+            MakeWalleDrainDataJson(nodeId, "false")), "ok", nodeId);
+    }
+
+    Y_UNIT_TEST(WalleDrainDataRequiresCmsSupport)
+    {
+        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel());
+        const auto nodeId = env.GetNodeId(0);
+
+        ui32 createRequests = 0;
+        TTestActorRuntime::TEventObserver prev = env.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvTabletPipe::EvClientConnected) {
+                auto *msg = ev->Get<TEvTabletPipe::TEvClientConnected>();
+                if (msg->TabletId == MakeCmsID()) {
+                    // Older CMS tablets do not provide version information on connection.
+                    msg->VersionInfo.clear();
+                }
+            } else if (ev->GetTypeRewrite() == TEvCms::EvWalleCreateTaskRequest) {
+                ++createRequests;
+            }
+            return prev(ev);
+        });
+
+        for (const TString uri : {"/api/walle/v11/tasks", "/api/walle/v11/tasks?dry_run=true"}) {
+            const auto response = SendWalleHttpRequest(env, HTTP_METHOD_POST, uri, MakeWalleDrainDataJson(nodeId));
+            UNIT_ASSERT_C(response.StartsWith("HTTP/1.1 400"), response);
+            UNIT_ASSERT_C(response.Contains("CMS does not support drain_data"), response);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(createRequests, 0);
+        env.CheckWalleListTasks(0);
+        env.CheckListPermissions(WALLE_CMS_USER, 0);
+        env.CheckListRequests(WALLE_CMS_USER, 0);
+
+        // Ordinary tasks do not require the support check.
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
+            MakeWalleDrainDataJson(nodeId, "false")), "ok", nodeId);
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
+            Sprintf(R"({"id":"ordinary","action":"redeploy","hosts":["%u"]})", nodeId)), "ok", nodeId);
+        UNIT_ASSERT_VALUES_EQUAL(createRequests, 2);
+    }
+
+    Y_UNIT_TEST(WalleDrainDataDisabledEvictVDisks)
+    {
+        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel());
+        const auto nodeId = env.GetNodeId(0);
+
+        auto config = env.GetCmsConfig();
+        config.MutableSentinelConfig()->SetEvictVDisksStatus(NKikimrCms::TCmsConfig::TSentinelConfig::DISABLED);
+        env.SetCmsConfig(config);
+        const auto disabledRequest = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+            MakeWalleDrainDataJson(nodeId));
+        UNIT_ASSERT_C(disabledRequest.StartsWith("HTTP/1.1 500"), disabledRequest);
+        UNIT_ASSERT_C(disabledRequest.Contains("Evict vdisks is disabled in Sentinel"), disabledRequest);
+        env.CheckWalleListTasks(0);
+
+        // Evict VDisks
+        config.MutableSentinelConfig()->SetEvictVDisksStatus(NKikimrCms::TCmsConfig::TSentinelConfig::FAULTY);
+        env.SetCmsConfig(config);
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+            MakeWalleDrainDataJson(nodeId)), "in-process", nodeId);
+
+        // Disable VDisks eviction
+        config.MutableSentinelConfig()->SetEvictVDisksStatus(NKikimrCms::TCmsConfig::TSentinelConfig::DISABLED);
+        env.SetCmsConfig(config);
+        const auto failedCheck = SendWalleHttpRequest(env, HTTP_METHOD_GET, "/api/walle/v11/tasks/eviction");
+        UNIT_ASSERT_C(failedCheck.StartsWith("HTTP/1.1 500"), failedCheck);
+        UNIT_ASSERT_C(failedCheck.Contains("Evict vdisks is disabled in Sentinel"), failedCheck);
+        env.CheckWalleListTasks("eviction", "in-process", nodeId);
+
+        // The pending task can still be checked and cancelled after a restart.
+        env.RestartCms();
+        env.CheckWalleCheckTask("eviction", TStatus::ERROR);
+        env.CheckWalleListTasks("eviction", "in-process", nodeId);
+        const auto removed = SendWalleHttpRequest(env, HTTP_METHOD_DELETE, "/api/walle/v11/tasks/eviction");
+        UNIT_ASSERT_C(removed.StartsWith("HTTP/1.1 204"), removed);
+        env.CheckWalleListTasks(0);
+
+        // Enable VDisks eviction again; cancellation must have removed the host marker.
+        config.MutableSentinelConfig()->SetEvictVDisksStatus(NKikimrCms::TCmsConfig::TSentinelConfig::FAULTY);
+        env.SetCmsConfig(config);
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+            MakeWalleDrainDataJson(nodeId)), "in-process", nodeId);
+        env.CheckWalleRemoveTask("eviction");
+    }
+
+    Y_UNIT_TEST(WalleDrainDataCleanupAfterRestart)
+    {
+        const auto opts = TTestEnvOpts(8).WithSentinel();
+        TCmsTestEnv env(opts);
+        const auto nodeId = env.GetNodeId(0);
+        SetVDisksMoved(env, opts, nodeId, true);
+
+        // Stop before storing the Walle task, after its permission has been saved.
+        bool storeTaskDropped = false;
+        TTestActorRuntime::TEventObserver prev = env.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvCms::EvStoreWalleTask) {
+                storeTaskDropped = true;
+                return TTestActorRuntime::EEventAction::DROP;
+            }
+            return prev(ev);
+        });
+
+        TFakeMonHttpRequest httpRequest(HTTP_METHOD_POST, "/api/walle/v11/tasks", {},
+            MakeWalleDrainDataJson(nodeId));
+        const auto edge = env.AllocateEdgeActor();
+        NMon::TEvHttpInfo::TPtr event = static_cast<NMon::TEvHttpInfo::THandle*>(new IEventHandle(
+            TActorId(), edge, new NMon::TEvHttpInfo(httpRequest)));
+        env.Register(CreateWalleApiHandler(event));
+
+        TDispatchOptions dispatchOpts;
+        dispatchOpts.FinalEvents.emplace_back([&](IEventHandle&) { return storeTaskDropped; });
+        env.DispatchEvents(dispatchOpts);
+        env.SetObserverFunc(prev);
+        UNIT_ASSERT(storeTaskDropped);
+
+        env.CheckListPermissions(WALLE_CMS_USER, 1);
+        const auto requests = env.CheckListRequests(WALLE_CMS_USER, 1);
+        UNIT_ASSERT_VALUES_EQUAL(requests.GetRequests(0).ActionsSize(), 0);
+        env.CheckWalleListTasks(0);
+
+        // The HTTP handler retries the original POST after CMS restarts.
+        // Cleanup must remove the old host marker so that this retry can succeed.
+        env.RestartCms();
+        TAutoPtr<IEventHandle> handle;
+        const auto *response = env.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(handle);
+        UNIT_ASSERT(response);
+        CheckWalleHttpTask(response->Answer, "ok", nodeId);
+        env.CheckListRequests(WALLE_CMS_USER, 1);
+        env.CheckListPermissions(WALLE_CMS_USER, 1);
+        env.CheckWalleListTasks("eviction", "ok", nodeId);
+
+        // Removing the retried task must allow another evacuation request.
+        env.CheckWalleRemoveTask("eviction");
+        env.CheckListRequests(WALLE_CMS_USER, 0);
+        env.CheckListPermissions(WALLE_CMS_USER, 0);
+        env.CheckWalleListTasks(0);
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+            MakeWalleDrainDataJson(nodeId)), "ok", nodeId);
+        env.CheckWalleRemoveTask("eviction");
+    }
+
+    Y_UNIT_TEST(WalleDrainDataRequiresSentinel)
+    {
+        TCmsTestEnv env(TTestEnvOpts(8).WithoutSentinel());
+        const auto response = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+            MakeWalleDrainDataJson(env.GetNodeId(0)));
+        UNIT_ASSERT_C(response.StartsWith("HTTP/1.1 500"), response);
+        UNIT_ASSERT_C(response.Contains("Unable to evict vdisks while Sentinel (self heal) is disabled"), response);
+        env.CheckWalleListTasks(0);
+    }
+
     Y_UNIT_TEST(VDisksEvictionShouldFailWhileSentinelIsDisabled)
     {
         TCmsTestEnv env(TTestEnvOpts(8).WithoutSentinel());
@@ -2073,6 +4546,19 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
             ),
             TStatus::ERROR
         );
+    }
+
+    Y_UNIT_TEST(VDisksEvictionUnknownHostLeavesNoRequest)
+    {
+        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel());
+        auto reply = env.CheckPermissionRequest(
+            MakePermissionRequest(TRequestOptions("user").WithEvictVDisks(),
+                MakeAction(TAction::SHUTDOWN_HOST, "unknown-host", 60000000)),
+            TStatus::NO_SUCH_HOST);
+        UNIT_ASSERT_VALUES_EQUAL(reply.PermissionsSize(), 0);
+        env.CheckListRequests("user", 0);
+        env.RestartCms();
+        env.CheckListRequests("user", 0);
     }
 
     Y_UNIT_TEST(VDisksEvictionShouldFailOnUnsupportedAction)
@@ -2250,6 +4736,8 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
 
         // Check that FAULTY BSC request is sent again
         env.CheckBSCUpdateRequests({ env.GetNodeId(0) }, NKikimrBlobStorage::FAULTY);
+        env.CheckRequest("user", request.GetRequestId(), false, TStatus::DISALLOW_TEMP, 0);
+        env.CheckRejectRequest("user", request.GetRequestId());
     }
 
     Y_UNIT_TEST(EmergencyDuringRollingRestart)
@@ -2665,6 +5153,37 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
                                     MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(5), 60000000, "storage"));
     }
 
+    Y_UNIT_TEST(BridgeModeStateStorageAfterRemovePile)
+    {
+        TTestEnvOpts opts(16, 0);
+        opts.NToSelect = 5;
+        TCmsTestEnv env(opts.WithBridgeMode());
+
+        TTestActorRuntime::TEventObserver prev = env.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvInterconnect::EvNodesInfo) {
+                auto* nodesInfo = reinterpret_cast<TEvInterconnect::TEvNodesInfo::TPtr*>(&ev);
+                ChangePileMap(nodesInfo);
+            } else if (ev->GetTypeRewrite() == TEvStateStorage::EvListStateStorageResult) {
+                auto* reply = ev->Get<TEvStateStorage::TEvListStateStorageResult>();
+                auto info = MakeIntrusive<TStateStorageInfo>();
+                // Removing pile 0 leaves pile 1 at its original index and moves its ring group to position 0.
+                auto& group = info->RingGroups.emplace_back(reply->Info->RingGroups.at(1));
+                group.State = ERingGroupState::PRIMARY;
+                group.BridgePileId = TBridgePileId::FromPileIndex(1);
+                reply->Info = std::move(info);
+            }
+            return prev(ev);
+        });
+
+        env.CheckPermissionRequest("user", false, false, false, true, MODE_MAX_AVAILABILITY, TStatus::ALLOW,
+                                   MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(0), 60000000, "storage"));
+        const auto denied = env.CheckPermissionRequest("user", false, false, false, true, MODE_MAX_AVAILABILITY, TStatus::DISALLOW_TEMP,
+                                                       MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(2), 60000000, "storage"));
+        UNIT_ASSERT_STRING_CONTAINS(denied.GetStatus().GetReason(), "Too many unavailable state storage rings");
+        UNIT_ASSERT_STRING_CONTAINS(denied.GetStatus().GetReason(), TStringBuilder() << ". Ring group: 0. Requested ring: 1"
+                                    << " (nodes: [" << env.GetNodeId(2) << "])");
+    }
+
     Y_UNIT_TEST(BridgeModeNodeLimit)
     {
         TTestEnvOpts opts(16);
@@ -2989,60 +5508,6 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         UNIT_ASSERT(sysNodeHosts.contains(resp.GetPermissions(3).GetAction().GetHost()));
     }
 
-    Y_UNIT_TEST(SysTabletsNodeSortOrderPartialWithLimit)
-    {
-        TCmsTestEnv env(TTestEnvOpts(8, 0));
-
-        // Nodes 0-5: sys tablet candidates. Nodes 6-7: no sys tablets.
-        NKikimrConfig::TBootstrap bootstrapConfig;
-        TVector<ui32> sysNodes;
-        for (ui32 i = 0; i < 6; ++i) {
-            sysNodes.push_back(env.GetNodeId(i));
-        }
-        auto addTablet = [&](NKikimrConfig::TBootstrap::ETabletType type) {
-            auto *tablet = bootstrapConfig.AddTablet();
-            tablet->SetType(type);
-            for (ui32 nodeId : sysNodes) {
-                tablet->AddNode(nodeId);
-            }
-        };
-        addTablet(NKikimrConfig::TBootstrap::FLAT_BS_CONTROLLER);
-
-        TFakeNodeWhiteboardService::BootstrapConfig = bootstrapConfig;
-        env.EnableSysNodeChecking();
-        env.RestartCms();
-
-        THashSet<TString> sysNodeHosts;
-        for (ui32 id : sysNodes) {
-            sysNodeHosts.insert(ToString(id));
-        }
-
-        // Request restart of all 8 nodes: 6 sys-tablet + 2 non-sys-tablet.
-        // In MODE_MAX_AVAILABILITY, limit is ~N/2 = 3 sys-tablet nodes can be locked.
-        // Non-sys-tablet nodes (6, 7) should get permission first,
-        // then 3 sys-tablet nodes get permission, remaining 3 get scheduled.
-        auto resp = env.CheckPermissionRequest("user", true, false, true, true,
-                                               MODE_MAX_AVAILABILITY, TStatus::ALLOW_PARTIAL,
-                                               MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(0), 60000000, "storage"),
-                                               MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(1), 60000000, "storage"),
-                                               MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(2), 60000000, "storage"),
-                                               MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(3), 60000000, "storage"),
-                                               MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(4), 60000000, "storage"),
-                                               MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(5), 60000000, "storage"),
-                                               MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(6), 60000000, "storage"),
-                                               MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(7), 60000000, "storage"));
-
-        // 2 non-sys-tablet + 3 sys-tablet = 5 permissions
-        UNIT_ASSERT_VALUES_EQUAL(resp.PermissionsSize(), 5);
-        // First 2 permissions must be non-sys-tablet nodes
-        UNIT_ASSERT(!sysNodeHosts.contains(resp.GetPermissions(0).GetAction().GetHost()));
-        UNIT_ASSERT(!sysNodeHosts.contains(resp.GetPermissions(1).GetAction().GetHost()));
-        // Remaining 3 permissions must be sys-tablet nodes
-        for (int i = 2; i < 5; ++i) {
-            UNIT_ASSERT(sysNodeHosts.contains(resp.GetPermissions(i).GetAction().GetHost()));
-        }
-    }
-
     Y_UNIT_TEST(SysTabletsNodeSortOrderScheduledRequest)
     {
         TCmsTestEnv env(TTestEnvOpts(8, 0));
@@ -3095,8 +5560,10 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
             UNIT_ASSERT(sysNodeHosts.contains(resp.GetPermissions(i).GetAction().GetHost()));
         }
 
-        // Mark all granted permissions as done
+        THashSet<TString> grantedHosts;
         for (size_t i = 0; i < resp.PermissionsSize(); ++i) {
+            const auto &host = resp.GetPermissions(i).GetAction().GetHost();
+            UNIT_ASSERT_C(grantedHosts.insert(host).second, "Duplicate permission for host " << host);
             env.CheckDonePermission("user", resp.GetPermissions(i).GetId());
         }
 
@@ -3106,8 +5573,296 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
                                       MODE_MAX_AVAILABILITY, TStatus::ALLOW, 3);
         UNIT_ASSERT_VALUES_EQUAL(resp2.PermissionsSize(), 3);
         for (size_t i = 0; i < resp2.PermissionsSize(); ++i) {
-            UNIT_ASSERT(sysNodeHosts.contains(resp2.GetPermissions(i).GetAction().GetHost()));
+            const auto &host = resp2.GetPermissions(i).GetAction().GetHost();
+            UNIT_ASSERT(sysNodeHosts.contains(host));
+            UNIT_ASSERT_C(grantedHosts.insert(host).second, "Duplicate permission for host " << host);
         }
+        for (ui32 i = 0; i < 8; ++i) {
+            UNIT_ASSERT_C(grantedHosts.contains(ToString(env.GetNodeId(i))),
+                          "Missing permission for node " << env.GetNodeId(i));
+        }
+    }
+
+    Y_UNIT_TEST(SysTabletsRunningLeaderDeferredWithoutBootstrapConfig)
+    {
+        TCmsTestEnv env(TTestEnvOpts(4, 0));
+
+        TFakeNodeWhiteboardService::BootstrapConfig.Clear();
+        env.EnableSysNodeChecking();
+        SetRunningSysTablet(env.GetNodeId(0), true);
+        env.RestartCms();
+
+        auto req = MakePermissionRequest("user", /* partial = */ true, /* dry = */ false,
+            /* schedule = */ true,
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(0), 60000000, "storage"),
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(1), 60000000, "storage"),
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(2), 60000000, "storage"));
+        req->Record.SetMaxPermissionCount(2);
+
+        auto resp = env.CheckPermissionRequest(req, TStatus::ALLOW_PARTIAL);
+        UNIT_ASSERT_VALUES_EQUAL(resp.PermissionsSize(), 2);
+        UNIT_ASSERT(!resp.GetRequestId().empty());
+
+        THashSet<TString> grantedHosts;
+        for (const auto &permission : resp.GetPermissions()) {
+            grantedHosts.insert(permission.GetAction().GetHost());
+            env.CheckDonePermission("user", permission.GetId());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(grantedHosts.size(), 2);
+        UNIT_ASSERT(grantedHosts.contains(ToString(env.GetNodeId(1))));
+        UNIT_ASSERT(grantedHosts.contains(ToString(env.GetNodeId(2))));
+
+        auto finalResp = env.CheckRequest("user", resp.GetRequestId(), false,
+                                          MODE_MAX_AVAILABILITY, TStatus::ALLOW, 1);
+        UNIT_ASSERT_VALUES_EQUAL(finalResp.GetPermissions(0).GetAction().GetHost(),
+                                 ToString(env.GetNodeId(0)));
+    }
+
+    Y_UNIT_TEST(SysTabletsNodeDeferredOnCheckRequestAfterMigration)
+    {
+        TCmsTestEnv env(TTestEnvOpts(16, 0));
+
+        // Nodes 0-9: sys tablet candidates. No running tablets initially.
+        NKikimrConfig::TBootstrap bootstrapConfig;
+        TVector<ui32> sysNodes;
+        for (ui32 i = 0; i < 10; ++i) {
+            sysNodes.push_back(env.GetNodeId(i));
+        }
+        auto addTablet = [&](NKikimrConfig::TBootstrap::ETabletType type) {
+            auto *tablet = bootstrapConfig.AddTablet();
+            tablet->SetType(type);
+            for (ui32 nodeId : sysNodes) {
+                tablet->AddNode(nodeId);
+            }
+        };
+        addTablet(NKikimrConfig::TBootstrap::FLAT_BS_CONTROLLER);
+
+        TFakeNodeWhiteboardService::BootstrapConfig = bootstrapConfig;
+        env.EnableSysNodeChecking();
+        env.RestartCms();
+
+        // Batch 1: cap of 1 permission. No running tablets yet, so order is kept:
+        // node1 is granted, [node2, node3, node4] are scheduled.
+        auto req = MakePermissionRequest("user", /* partial = */ true, /* dry = */ false,
+            /* schedule = */ true,
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(1), 60000000, "storage"),
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(2), 60000000, "storage"),
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(3), 60000000, "storage"),
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(4), 60000000, "storage"));
+        req->Record.SetMaxPermissionCount(1);
+
+        auto resp = env.CheckPermissionRequest(req, TStatus::ALLOW_PARTIAL);
+        UNIT_ASSERT_VALUES_EQUAL(resp.PermissionsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(resp.GetPermissions(0).GetAction().GetHost(),
+                                 ToString(env.GetNodeId(1)));
+        const TString requestId = resp.GetRequestId();
+        UNIT_ASSERT(!requestId.empty());
+
+        // Release the lock taken by the granted permission.
+        env.CheckDonePermission("user", resp.GetPermissions(0).GetId());
+
+        // A tablet migrates onto node2 (the first scheduled action).
+        SetRunningSysTablet(env.GetNodeId(2), true);
+        env.RestartCms();
+
+        auto resp2 = env.CheckRequest("user", requestId, false,
+                                      MODE_MAX_AVAILABILITY, TStatus::ALLOW_PARTIAL, 1);
+        UNIT_ASSERT_VALUES_EQUAL(resp2.PermissionsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(resp2.GetPermissions(0).GetAction().GetHost(),
+                                 ToString(env.GetNodeId(3)));
+    }
+
+    // Scenario for the batched permission loop:
+    //  * 16 nodes split into three separated groups
+    //      G1 (non-candidates, not in bootstrap config)     : nodes 12..15
+    //      G2 (sys-tablet candidates without running leader): nodes 2..11
+    //      G3 (candidates currently hosting a running leader): nodes 0, 1
+    //  * A single permission request lists ALL 16 nodes in a shuffled order.
+    //  * With MaxPermissionCount=4 the permissions are handed out in 4 batches:
+    //      Batch 1 must contain exactly the G1 nodes (highest priority).
+    //      Between Batch 1 and Batch 2 the BSController leader migrates from
+    //      node 0 to node 2 — a former G2 node becomes G3, a former G3 node
+    //      becomes G2. The test verifies that CheckRequest observes the new
+    //      state and defers node 2 via DISALLOW_TEMP_SYS_TABLET.
+    //      Between Batch 2 and Batch 3 another migration happens: node 1
+    //      stops being a leader, node 8 becomes one.
+    //      Batch 4 contains the remaining nodes, including the current G3
+    //      leaders that are finally allowed once no G2 candidates are left
+    //      (the deferred sys-tablet actions loop kicks in).
+    Y_UNIT_TEST(SysTabletsBatchedPermissionsWithMigrations)
+    {
+        TCmsTestEnv env(TTestEnvOpts(16, 0));
+
+        // Sys-tablet candidates: nodes 0..11.
+        NKikimrConfig::TBootstrap bootstrapConfig;
+        TVector<ui32> sysNodes;
+        for (ui32 i = 0; i < 12; ++i) {
+            sysNodes.push_back(env.GetNodeId(i));
+        }
+        auto *tablet = bootstrapConfig.AddTablet();
+        tablet->SetType(NKikimrConfig::TBootstrap::FLAT_BS_CONTROLLER);
+        for (ui32 nodeId : sysNodes) {
+            tablet->AddNode(nodeId);
+        }
+
+        TFakeNodeWhiteboardService::BootstrapConfig = bootstrapConfig;
+        env.EnableSysNodeChecking();
+        env.RestartCms();
+
+        // Initial state: nodes 0 and 1 are the only running leaders (G3).
+        SetRunningSysTablet(env.GetNodeId(0), true);
+        SetRunningSysTablet(env.GetNodeId(1), true);
+        env.RestartCms();
+
+        auto hostOf = [&](ui32 idx) { return ToString(env.GetNodeId(idx)); };
+
+        const THashSet<TString> g1Hosts = { // non-candidates
+            hostOf(12), hostOf(13), hostOf(14), hostOf(15),
+        };
+        const THashSet<TString> initialG2Hosts = { // candidates, no running leader
+            hostOf(2), hostOf(3), hostOf(4),  hostOf(5), hostOf(6),
+            hostOf(7), hostOf(8), hostOf(9), hostOf(10), hostOf(11),
+        };
+
+        // Shuffled action list mixing all three groups.
+        auto req = MakePermissionRequest("user", /* partial = */ true, /* dry = */ false,
+            /* schedule = */ true,
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(0),  60000000, "storage"),
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(12), 60000000, "storage"),
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(3),  60000000, "storage"),
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(1),  60000000, "storage"),
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(13), 60000000, "storage"),
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(5),  60000000, "storage"),
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(2),  60000000, "storage"),
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(14), 60000000, "storage"),
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(6),  60000000, "storage"),
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(15), 60000000, "storage"),
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(7),  60000000, "storage"),
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(8),  60000000, "storage"),
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(9),  60000000, "storage"),
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(10), 60000000, "storage"),
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(11), 60000000, "storage"),
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(4),  60000000, "storage"));
+        req->Record.SetMaxPermissionCount(4);
+
+        auto extractHosts = [](const NKikimrCms::TPermissionResponse &r) {
+            THashSet<TString> hosts;
+            for (size_t i = 0; i < r.PermissionsSize(); ++i) {
+                hosts.insert(r.GetPermissions(i).GetAction().GetHost());
+            }
+            return hosts;
+        };
+        auto releaseAll = [&](const NKikimrCms::TPermissionResponse &r) {
+            for (size_t i = 0; i < r.PermissionsSize(); ++i) {
+                env.CheckDonePermission("user", r.GetPermissions(i).GetId());
+            }
+        };
+
+        // Batch 1 — sort places G1 first, cap=4 exactly matches G1 size.
+        auto batch1 = env.CheckPermissionRequest(req, TStatus::ALLOW_PARTIAL);
+        UNIT_ASSERT_VALUES_EQUAL(batch1.PermissionsSize(), 4);
+        const TString requestId = batch1.GetRequestId();
+        UNIT_ASSERT(!requestId.empty());
+        {
+            auto hosts = extractHosts(batch1);
+            UNIT_ASSERT_VALUES_EQUAL(hosts.size(), 4);
+            for (const auto &h : hosts) {
+                UNIT_ASSERT_C(g1Hosts.contains(h),
+                    "Batch 1 must contain only G1 hosts, unexpected host: " << h);
+            }
+        }
+        releaseAll(batch1);
+
+        // Migration #1: leader moves from node 0 to node 2.
+        // node 0 becomes G2, node 2 becomes G3.
+        SetRunningSysTablet(env.GetNodeId(0), false);
+        SetRunningSysTablet(env.GetNodeId(2), true);
+        env.RestartCms();
+
+        // Batch 2 — deferred G2/G3 tail is reprocessed. Cap=4 is consumed by
+        // four G2 nodes. Node 2 (newly G3) must be deferred via
+        // DISALLOW_TEMP_SYS_TABLET and must NOT appear in this batch.
+        auto batch2 = env.CheckRequest("user", requestId, false,
+                                       MODE_MAX_AVAILABILITY, TStatus::ALLOW_PARTIAL, 4);
+        UNIT_ASSERT_VALUES_EQUAL(batch2.PermissionsSize(), 4);
+        THashSet<TString> batch2Hosts;
+        {
+            batch2Hosts = extractHosts(batch2);
+            UNIT_ASSERT_VALUES_EQUAL(batch2Hosts.size(), 4);
+            UNIT_ASSERT_C(!batch2Hosts.contains(hostOf(2)),
+                "New leader (node 2) must not receive permission in Batch 2");
+            for (const auto &h : batch2Hosts) {
+                UNIT_ASSERT_C(initialG2Hosts.contains(h),
+                    "Batch 2 must contain only initial G2 hosts, unexpected host: " << h);
+            }
+        }
+        releaseAll(batch2);
+
+        // Migration #2: leader moves from node 1 to node 8.
+        // node 1 becomes G2, node 8 becomes G3. Current leaders: {2, 8}.
+        SetRunningSysTablet(env.GetNodeId(1), false);
+        SetRunningSysTablet(env.GetNodeId(8), true);
+        env.RestartCms();
+
+        // Batch 3 — again cap=4 is consumed by G2 nodes. Node 8 (new leader)
+        // must be deferred. Node 2 stays deferred as well.
+        auto batch3 = env.CheckRequest("user", requestId, false,
+                                       MODE_MAX_AVAILABILITY, TStatus::ALLOW_PARTIAL, 4);
+        UNIT_ASSERT_VALUES_EQUAL(batch3.PermissionsSize(), 4);
+        THashSet<TString> batch3Hosts;
+        {
+            batch3Hosts = extractHosts(batch3);
+            UNIT_ASSERT_VALUES_EQUAL(batch3Hosts.size(), 4);
+            UNIT_ASSERT_C(!batch3Hosts.contains(hostOf(2)),
+                "Deferred leader (node 2) must not appear in Batch 3");
+            UNIT_ASSERT_C(!batch3Hosts.contains(hostOf(8)),
+                "New leader (node 8) must not appear in Batch 3");
+            // Batch 3 nodes must be candidates without a running leader now,
+            // taken from the set (initial G2 ∪ former G3) \ (still-running).
+            const THashSet<TString> allowedInBatch3 = {
+                hostOf(0), hostOf(1),
+                hostOf(3), hostOf(4),  hostOf(5), hostOf(6),
+                hostOf(7), hostOf(9), hostOf(10), hostOf(11),
+            };
+            for (const auto &h : batch3Hosts) {
+                UNIT_ASSERT_C(allowedInBatch3.contains(h),
+                    "Batch 3 host " << h << " must be a current non-leader candidate");
+                UNIT_ASSERT_C(!batch2Hosts.contains(h),
+                    "Batch 3 must not repeat Batch 2 hosts: " << h);
+            }
+        }
+        releaseAll(batch3);
+
+        // Batch 4 — only the deferred/current-leader nodes remain. Since no
+        // other candidates are left the sys-tablet deferred loop (allowDefer=false)
+        // hands out the remaining permissions even though cap>0.
+        auto batch4 = env.CheckRequest("user", requestId, false,
+                                       MODE_MAX_AVAILABILITY, TStatus::ALLOW, 4);
+        UNIT_ASSERT_VALUES_EQUAL(batch4.PermissionsSize(), 4);
+        {
+            auto batch4Hosts = extractHosts(batch4);
+            UNIT_ASSERT_VALUES_EQUAL(batch4Hosts.size(), 4);
+
+            // Every original node must appear in exactly one of the batches.
+            THashSet<TString> allGranted;
+            allGranted.insert(g1Hosts.begin(), g1Hosts.end());
+            allGranted.insert(batch2Hosts.begin(), batch2Hosts.end());
+            allGranted.insert(batch3Hosts.begin(), batch3Hosts.end());
+            allGranted.insert(batch4Hosts.begin(), batch4Hosts.end());
+            UNIT_ASSERT_VALUES_EQUAL(allGranted.size(), 16);
+            for (ui32 i = 0; i < 16; ++i) {
+                UNIT_ASSERT_C(allGranted.contains(hostOf(i)),
+                    "Node " << i << " (" << hostOf(i) << ") never received a permission");
+            }
+
+            // The current running leaders (2 and 8) must be part of the very
+            // last batch, confirming they were correctly prioritized last.
+            UNIT_ASSERT_C(batch4Hosts.contains(hostOf(2)),
+                "Current leader node 2 must be granted only in the final batch");
+            UNIT_ASSERT_C(batch4Hosts.contains(hostOf(8)),
+                "Current leader node 8 must be granted only in the final batch");
+        }
+        releaseAll(batch4);
     }
 }
 

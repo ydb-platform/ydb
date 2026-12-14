@@ -121,12 +121,14 @@ public:
 
     // Fill specific initialization
     void Init(NCommon::TCodecContext& codecCtx,
-        const TString& outSpecs
+        const TString& outSpecs,
+        NKikimr::NMiniKQL::IStatsRegistry* jobStats = nullptr
     );
 
     // Fill specific initialization
     void Init(NCommon::TCodecContext& codecCtx,
-        const NYT::TNode& outAttrs
+        const NYT::TNode& outAttrs,
+        NKikimr::NMiniKQL::IStatsRegistry* jobStats = nullptr
     );
 
     void SetUseSkiff(const TString& optLLVM, TSystemFields sysFields = {}) {
@@ -298,6 +300,12 @@ extern "C" void ReadContainerNativeYtValue(NKikimr::NMiniKQL::TType* type, ui64 
 void WriteYsonValueInTableFormat(NCommon::TOutputBuf& buf, NKikimr::NMiniKQL::TType* type, ui64 nativeYtTypeFlags, const NKikimr::NUdf::TUnboxedValuePod& value, bool topLevel);
 extern "C" void WriteYsonContainerValue(NKikimr::NMiniKQL::TType* type,
     const NKikimr::NUdf::TUnboxedValuePod& value, NCommon::TOutputBuf& buf);
+
+// Helper method used to keep backward compatibility
+// with old optional singulars behavior after switching to mandatory v3 schema
+// TODO: remove this helper and its usages
+// to switch to correct, non-backward compatible behavior
+bool IsOptionalSingular(NKikimr::NMiniKQL::TType* type, ui64 nativeYtTypeFlags);
 
 void SkipSkiffData(NKikimr::NMiniKQL::TType* type, ui64 nativeYtTypeFlags, NCommon::TInputBuf& buf);
 void SkipSkiffValue(NKikimr::NMiniKQL::TType* type, ui64 nativeYtTypeFlags, NCommon::TInputBuf& buf);

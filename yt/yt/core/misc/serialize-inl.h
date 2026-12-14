@@ -6,7 +6,6 @@
 
 #include "collection_helpers.h"
 #include "maybe_inf.h"
-#include "mpl.h"
 
 #include <yt/yt/core/phoenix/concepts.h>
 
@@ -14,13 +13,21 @@
 
 #include <library/cpp/yt/compact_containers/compact_flat_map.h>
 #include <library/cpp/yt/compact_containers/compact_flat_set.h>
+#include <library/cpp/yt/compact_containers/compact_map.h>
 #include <library/cpp/yt/compact_containers/compact_set.h>
 #include <library/cpp/yt/compact_containers/compact_vector.h>
 
 #include <library/cpp/yt/containers/enum_indexed_array.h>
 #include <library/cpp/yt/containers/non_empty.h>
 
+#include <library/cpp/yt/mpl/type_traits.h>
+
+#include <library/cpp/yt/system/atomic_object.h>
+
 #include <library/cpp/yt/assert/assert.h>
+
+#include <library/cpp/containers/absl/flat_hash_map.h>
+#include <library/cpp/containers/absl/flat_hash_set.h>
 
 #include <optional>
 #include <variant>
@@ -29,15 +36,18 @@ namespace NYT {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace NDetail {
+
+[[noreturn]] void ThrowPrematureEndOfStream(size_t bytesLoaded, size_t bytesExpected);
+
+} // namespace NDetail
+
 template <class TInput>
-void ReadRef(TInput& input, TMutableRef ref)
+Y_FORCE_INLINE void ReadRef(TInput& input, TMutableRef ref)
 {
     auto bytesLoaded = input.Load(ref.Begin(), ref.Size());
-    if (bytesLoaded != ref.Size()) {
-        TCrashOnDeserializationErrorGuard::OnError();
-        THROW_ERROR_EXCEPTION("Premature end-of-stream")
-            << TErrorAttribute("bytes_loaded", bytesLoaded)
-            << TErrorAttribute("bytes_expected", ref.Size());
+    if (bytesLoaded != ref.Size()) [[unlikely]] {
+        NDetail::ThrowPrematureEndOfStream(bytesLoaded, ref.Size());
     }
 }
 
@@ -119,8 +129,8 @@ void ReadPadding(TInput& input, size_t sizeToPad)
     if (bytesSkipped != bytesToSkip) {
         TCrashOnDeserializationErrorGuard::OnError();
         THROW_ERROR_EXCEPTION("Premature end-of-stream")
-            << TErrorAttribute("bytes_skipped", bytesSkipped)
-            << TErrorAttribute("bytes_expected", bytesToSkip);
+            .With("bytes_skipped", bytesSkipped)
+            .With("bytes_expected", bytesToSkip);
     }
 }
 
@@ -221,7 +231,7 @@ void UnpackRefs(const TSharedRef& packedRef, T* parts)
     if (size < 0) {
         TCrashOnDeserializationErrorGuard::OnError();
         THROW_ERROR_EXCEPTION("Packed ref size is negative")
-            << TErrorAttribute("size", size);
+            .With("size", size);
     }
 
     parts->clear();
@@ -233,15 +243,15 @@ void UnpackRefs(const TSharedRef& packedRef, T* parts)
         if (partSize < 0) {
             TCrashOnDeserializationErrorGuard::OnError();
             THROW_ERROR_EXCEPTION("A part of a packed ref has negative size")
-                << TErrorAttribute("index", index)
-                << TErrorAttribute("size", partSize);
+                .With("index", index)
+                .With("size", partSize);
         }
         if (packedRef.End() - input.Buf() < partSize) {
             TCrashOnDeserializationErrorGuard::OnError();
             THROW_ERROR_EXCEPTION("A part of a packed ref is too large")
-                << TErrorAttribute("index", index)
-                << TErrorAttribute("size", partSize)
-                << TErrorAttribute("bytes_left", packedRef.End() - input.Buf());
+                .With("index", index)
+                .With("size", partSize)
+                .With("bytes_left", packedRef.End() - input.Buf());
         }
 
         parts->push_back(packedRef.Slice(input.Buf(), input.Buf() + partSize));
@@ -252,7 +262,7 @@ void UnpackRefs(const TSharedRef& packedRef, T* parts)
     if (input.Buf() < packedRef.End()) {
         TCrashOnDeserializationErrorGuard::OnError();
         THROW_ERROR_EXCEPTION("Packed ref is too large")
-            << TErrorAttribute("extra_bytes", packedRef.End() - input.Buf());
+            .With("extra_bytes", packedRef.End() - input.Buf());
     }
 }
 
@@ -662,9 +672,7 @@ struct TPodSerializer
     template <class T, class C>
     Y_FORCE_INLINE static void Load(C& context, T& value)
     {
-        SERIALIZATION_DUMP_SUSPEND(context) {
-            TRangeSerializer::Load(context, TMutableRef::FromPod(value));
-        }
+        ReadRef(*context.GetInput(), TMutableRef::FromPod(value));
         TSerializationDumpPodWriter<T>::Do(context, value);
     }
 };
@@ -800,6 +808,17 @@ struct TStringSerializer
     static void Load(C& context, T& value)
     {
         size_t size = TSizeSerializer::LoadSuspended(context);
+
+        if (!context.Dumper().IsContentDumpActive()) [[likely]] {
+            if constexpr (requires { ResizeUninitialized(value, size); }) {
+                ResizeUninitialized(value, size);
+            } else {
+                value.resize(size);
+            }
+            ReadRef(*context.GetInput(), TMutableRef::FromString(value));
+            return;
+        }
+
         value.resize(size);
 
         SERIALIZATION_DUMP_SUSPEND(context) {
@@ -921,6 +940,25 @@ struct TAtomicSerializer
         T temp;
         TUnderlyingSerializer::Load(context, temp);
         value.store(std::move(temp));
+    }
+};
+
+//! NB: Makes a copy of the value during serialization.
+template <class TUnderlyingSerializer = TDefaultSerializer>
+struct TAtomicObjectSerializer
+{
+    template <class T, class C>
+    static void Save(C& context, const TAtomicObject<T>& object)
+    {
+        TUnderlyingSerializer::Save(context, object.Load());
+    }
+
+    template <class T, class C>
+    static void Load(C& context, TAtomicObject<T>& object)
+    {
+        T value;
+        TUnderlyingSerializer::Load(context, value);
+        object.Store(std::move(value));
     }
 };
 
@@ -1099,6 +1137,12 @@ struct TSorterSelector<std::map<T...>, C, TSortedTag>
 };
 
 template <class C, class... T>
+struct TSorterSelector<absl::flat_hash_set<T...>, C, TSortedTag>
+{
+    using TSorter = TCollectionSorter<absl::flat_hash_set<T...>, TValueSorterComparer<C>>;
+};
+
+template <class C, class... T>
 struct TSorterSelector<std::unordered_set<T...>, C, TSortedTag>
 {
     using TSorter = TCollectionSorter<std::unordered_set<T...>, TValueSorterComparer<C>>;
@@ -1141,6 +1185,12 @@ struct TSorterSelector<std::unordered_map<T...>, C, TSortedTag>
 };
 
 template <class C, class... T>
+struct TSorterSelector<absl::flat_hash_map<T...>, C, TSortedTag>
+{
+    using TSorter = TCollectionSorter<absl::flat_hash_map<T...>, TKeySorterComparer<C>>;
+};
+
+template <class C, class... T>
 struct TSorterSelector<THashMap<T...>, C, TSortedTag>
 {
     using TSorter = TCollectionSorter<THashMap<T...>, TKeySorterComparer<C>>;
@@ -1152,10 +1202,16 @@ struct TSorterSelector<TCompactFlatMap<K, V, N>, C, TSortedTag>
     using TSorter = TCollectionSorter<TCompactFlatMap<K, V, N>, TKeySorterComparer<C>>;
 };
 
+template <class K, class V, size_t N, class Q, class C>
+struct TSorterSelector<TCompactMap<K, V, N, Q>, C, TSortedTag>
+{
+    using TSorter = TNoopSorter<TCompactMap<K, V, N, Q>, C>;
+};
+
 template <class C, class... T>
 struct TSorterSelector<std::unordered_multimap<T...>, C, TSortedTag>
 {
-    using TSorter = TCollectionSorter<std::unordered_map<T...>, TKeyValueSorterComparer<C>>;
+    using TSorter = TCollectionSorter<std::unordered_multimap<T...>, TKeyValueSorterComparer<C>>;
 };
 
 template <class C, class... T>
@@ -1173,22 +1229,44 @@ template <
 >
 struct TVectorSerializer
 {
-    template <class TVectorType, class C>
-    static void Save(C& context, const TVectorType& objects)
+    //! Items are raw bytes laid out back-to-back, both in memory and on the wire.
+    template <class TVector, class C>
+    static constexpr bool IsPodRange =
+        std::ranges::contiguous_range<TVector> &&
+        std::same_as<TItemSerializer, TDefaultSerializer> &&
+        std::same_as<typename TSerializerTraits<typename TVector::value_type, C>::TSerializer, TPodSerializer>;
+
+    template <class TVector, class C>
+    static void Save(C& context, const TVector& objects)
     {
         TSizeSerializer::Save(context, objects.size());
 
-        typename TSorterSelector<TVectorType, C, TSortTag>::TSorter sorter(objects);
-        for (const auto& object : sorter) {
-            TItemSerializer::Save(context, object);
+        if constexpr (IsPodRange<TVector, C> && std::same_as<TSortTag, TUnsortedTag>) {
+            TRangeSerializer::Save(context, TRef(objects.data(), objects.size() * sizeof(typename TVector::value_type)));
+        } else {
+            typename TSorterSelector<TVector, C, TSortTag>::TSorter sorter(objects);
+            for (const auto& object : sorter) {
+                TItemSerializer::Save(context, object);
+            }
         }
     }
 
-    template <class TVectorType, class C>
-    static void Load(C& context, TVectorType& objects)
+    template <class TVector, class C>
+    static void Load(C& context, TVector& objects)
     {
         size_t size = TSizeSerializer::LoadSuspended(context);
         objects.resize(size);
+
+        if (!context.Dumper().IsContentDumpActive()) [[likely]] {
+            if constexpr (IsPodRange<TVector, C>) {
+                ReadRef(*context.GetInput(), TMutableRef(objects.data(), size * sizeof(typename TVector::value_type)));
+            } else {
+                for (size_t index = 0; index != size; ++index) {
+                    TItemSerializer::Load(context, objects[index]);
+                }
+            }
+            return;
+        }
 
         SERIALIZATION_DUMP_WRITE(context, "vector[%v]", size);
         SERIALIZATION_DUMP_INDENT(context) {
@@ -1208,8 +1286,8 @@ template <
 >
 struct TOptionalVectorSerializer
 {
-    template <class TVectorType, class C>
-    static void Save(C& context, const std::unique_ptr<TVectorType>& objects)
+    template <class TVector, class C>
+    static void Save(C& context, const std::unique_ptr<TVector>& objects)
     {
         if (objects) {
             TVectorSerializer<TItemSerializer, TSortTag>::Save(context, *objects);
@@ -1218,8 +1296,8 @@ struct TOptionalVectorSerializer
         }
     }
 
-    template <class TVectorType, class C>
-    static void Load(C& context, std::unique_ptr<TVectorType>& objects)
+    template <class TVector, class C>
+    static void Load(C& context, std::unique_ptr<TVector>& objects)
     {
         size_t size = TSizeSerializer::LoadSuspended(context);
         if (size == 0) {
@@ -1227,7 +1305,7 @@ struct TOptionalVectorSerializer
             return;
         }
 
-        objects.reset(new TVectorType());
+        objects.reset(new TVector());
         objects->resize(size);
 
         SERIALIZATION_DUMP_WRITE(context, "vector[%v]", size);
@@ -1365,7 +1443,7 @@ struct TEnumIndexedArraySerializer
     {
         using NYT::Save;
 
-        auto keys = TEnumTraits<E>::GetDomainValues();
+        const auto& keys = TEnumTraits<E>::template GetDomainValues</*AllowAmbiguousValues*/ true>();
         size_t count = 0;
         for (auto key : keys) {
             if (!vector.IsValidIndex(key)) {
@@ -1941,6 +2019,12 @@ struct TSerializerTraits<THashSet<T, H, E, A>, C, void>
     using TSerializer = TSetSerializer<>;
 };
 
+template <class T, class H, class E, class A, class C>
+struct TSerializerTraits<absl::flat_hash_set<T, H, E, A>, C, void>
+{
+    using TSerializer = TSetSerializer<>;
+};
+
 template <class T, size_t N, class Q, class C>
 struct TSerializerTraits<TCompactSet<T, N, Q>, C, void>
 {
@@ -2007,6 +2091,12 @@ struct TSerializerTraits<std::unordered_map<K, V, H, P, A>, C, void>
     using TSerializer = TMapSerializer<>;
 };
 
+template <class K, class V, class H, class P, class A, class C>
+struct TSerializerTraits<absl::flat_hash_map<K, V, H, P, A>, C, void>
+{
+    using TSerializer = TMapSerializer<>;
+};
+
 template <class K, class V, class Q, class A, class C>
 struct TSerializerTraits<THashMap<K, V, Q, A>, C, void>
 {
@@ -2015,6 +2105,12 @@ struct TSerializerTraits<THashMap<K, V, Q, A>, C, void>
 
 template <class K, class V, size_t N, class C>
 struct TSerializerTraits<TCompactFlatMap<K, V, N>, C, void>
+{
+    using TSerializer = TMapSerializer<>;
+};
+
+template <class K, class V, size_t N, class Q, class C>
+struct TSerializerTraits<TCompactMap<K, V, N, Q>, C, void>
 {
     using TSerializer = TMapSerializer<>;
 };
@@ -2081,22 +2177,15 @@ struct TSerializerTraits<TMaybeInf<T>, C, void>
 };
 
 template <class T, class C>
-struct TSerializerTraits<NThreading::TAtomicObject<T>, C, void>
+struct TSerializerTraits<TAtomicObject<T>, C, void>
 {
+    // NB: Neither default is safe: in-place serialization holds the spinlock across IO that
+    // may wait for a future (Cf. checkpointable_stream.cpp), and copying an arbitrary T may
+    // be too expensive. The caller chooses; see TAtomicObjectSerializer.
     struct TSerializer
     {
-        static void Save(C& context, const NThreading::TAtomicObject<T>& object)
-        {
-            object.Read([&] (const T& value) {
-                TDefaultSerializer::Save(context, value);
-            });
-        }
-        static void Load(C& context, NThreading::TAtomicObject<T>& object)
-        {
-            object.Transform([&] (T& value) {
-                TDefaultSerializer::Load(context, value);
-            });
-        }
+        static void Save(C& context, const TAtomicObject<T>& object) = delete;
+        static void Load(C& context, TAtomicObject<T>& object) = delete;
     };
 };
 

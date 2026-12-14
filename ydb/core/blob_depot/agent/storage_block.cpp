@@ -19,25 +19,19 @@ namespace NKikimr::NBlobDepot {
             using TBlobStorageQuery::TBlobStorageQuery;
 
             void Initiate() override {
-                // lookup existing blocks to try fail-fast
-                const auto& [blockedGeneration, issuerGuid] = Agent.BlocksManager.GetBlockForTablet(Request.TabletId);
-                if (Request.Generation < blockedGeneration || (Request.Generation == blockedGeneration && (
-                        Request.IssuerGuid != issuerGuid || !Request.IssuerGuid || !issuerGuid))) {
-                    // we don't consider ExpirationTimestamp here because blocked generation may only increase
-                    return EndWithError(NKikimrProto::ALREADY, "block race detected");
-                }
-
                 // issue request to the tablet
                 NKikimrBlobDepot::TEvBlock block;
                 block.SetTabletId(Request.TabletId);
                 block.SetBlockedGeneration(Request.Generation);
                 block.SetIssuerGuid(Request.IssuerGuid);
-                Agent.Issue(std::move(block), this, std::make_shared<TBlockContext>(TActivationContext::Monotonic()));
-
-                if (Agent.Recommissioning) {
-                    Agent.SendToProxy(Agent.DecommitGroupId.value(), std::make_unique<TEvBlobStorage::TEvBlock>(
-                        Request.TabletId, Request.Generation, Request.Deadline, Request.IssuerGuid), this, nullptr);
+                if (Request.Version) {
+                    block.SetVersion(*Request.Version);
                 }
+                block.SetWriteSourceOp(WriteSourceToProto(Request.WriteSource));
+                if (ShouldSkipBridgeAccountingForSubrequests()) {
+                    block.SetSkipBridgeAccountingForSubrequests(true);
+                }
+                Agent.Issue(std::move(block), this, std::make_shared<TBlockContext>(TActivationContext::Monotonic()));
             }
 
             void ProcessResponse(ui64 /*id*/, TRequestContext::TPtr context, TResponse response) override {
@@ -53,13 +47,21 @@ namespace NKikimr::NBlobDepot {
             void HandleBlockResult(TRequestContext::TPtr context, TEvBlobDepot::TEvBlockResult& msg) {
                 if (!msg.Record.HasStatus()) {
                     EndWithError(NKikimrProto::ERROR, "incorrect TEvBlockResult response");
-                } else if (const auto status = msg.Record.GetStatus(); status != NKikimrProto::OK) {
-                    EndWithError(status, msg.Record.GetErrorReason());
+                } else if (const auto status = msg.Record.GetStatus(); status != NKikimrProto::OK &&
+                        !(Request.IsIdempotent && status == NKikimrProto::ALREADY)) {
+                    EndWithError(status, msg.Record.GetErrorReason(),
+                        msg.Record.GetIsTabletStorageInfoVersionObsolete(), msg.Record.GetActualGeneration());
                 } else {
                     // update blocks cache
                     auto& blockContext = context->Obtain<TBlockContext>();
-                    Agent.BlocksManager.SetBlockForTablet(Request.TabletId, Request.Generation, blockContext.Timestamp,
-                        TDuration::MilliSeconds(msg.Record.GetTimeToLiveMs()));
+                    if (msg.Record.GetStatus() == NKikimrProto::OK &&
+                            (Request.WriteSource != TWriteSource::SyncerMergeBlock || !(Request.TabletId >> 63))) {
+                        // Only QueryBlocks registers a renewable read lease with the managed tablet.
+                        const auto ttl = Agent.ManagedBridgeChild ? TDuration::Zero()
+                            : TDuration::MilliSeconds(msg.Record.GetTimeToLiveMs());
+                        Agent.BlocksManager.SetBlockForTablet(Request.TabletId, Request.Generation,
+                            blockContext.Timestamp, ttl);
+                    }
                     EndWithSuccess(std::make_unique<TEvBlobStorage::TEvBlockResult>(NKikimrProto::OK));
                 }
             }

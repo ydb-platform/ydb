@@ -1,5 +1,7 @@
 #include "log_settings.h"
 
+#include <ydb/library/actors/struct_log/log_sink.h>
+
 #include <util/stream/str.h>
 
 namespace NActors {
@@ -219,6 +221,10 @@ namespace NActors {
             UseLocalTimestamps = value;
         }
 
+        void TSettings::SetEnableStructuredLogInJson(bool value) {
+            EnableStructuredLogInJson = value;
+        }
+
         EComponent TSettings::FindComponent(const TStringBuf& componentName) const {
             if (componentName.empty())
                 return InvalidComponent;
@@ -229,6 +235,14 @@ namespace NActors {
             }
 
             return InvalidComponent;
+        }
+
+        TSettings::~TSettings() {
+            if (Sinks) {
+                for (auto sink: *Sinks) {
+                    sink.second->Stop();
+                }
+            }
         }
 
     }

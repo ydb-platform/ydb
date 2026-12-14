@@ -27,7 +27,8 @@ public:
 
     const T& Top() {
         auto loadLevelIt = Load.begin();
-        AFL_VERIFY(loadLevelIt != Load.end())("error", "Load queue is empty. Please add at least one element to load queue");
+        YDB_LOG_VERIFY(loadLevelIt != Load.end(),
+            {"error", "Load queue is empty. Please add at least one element to load queue"});
         return *loadLevelIt->second.begin();
     }
 
@@ -36,7 +37,8 @@ public:
             return;
         }
         auto it = Items.find(item);
-        AFL_VERIFY(it != Items.end())("error", "Load item is not found");
+        YDB_LOG_VERIFY(it != Items.end(),
+            {"error", "Load item is not found"});
         TLoad& load = it->second;
         auto loadLevelIt = Load.find(load);
         loadLevelIt->second.erase(item);
@@ -49,7 +51,8 @@ public:
 
     TLoad GetLoad(const T& item) const {
         auto it = Items.find(item);
-        AFL_VERIFY(it != Items.end())("error", "Load item is not found");
+        YDB_LOG_VERIFY(it != Items.end(),
+            {"error", "Load item is not found"});
         return it->second;
     }
 };
@@ -67,10 +70,16 @@ public:
 
     void SetConsumption(size_t managerIndex, ui64 newConsumption) {
         std::lock_guard lock(Mutex);
-        AFL_VERIFY(managerIndex < ManagerConsumption.size())("error", "Manager index is out of range")("index", managerIndex)("managersCount", ManagerConsumption.size());
+        YDB_LOG_VERIFY(managerIndex < ManagerConsumption.size(),
+            {"error", "Manager index is out of range"},
+            {"index", managerIndex},
+            {"managersCount", ManagerConsumption.size()});
 
         auto& managerConsumption = ManagerConsumption[managerIndex];
-        AFL_VERIFY(managerConsumption <= TotalConsumption)("error", "Manager consumption is more than total consumption")("managerConsumption", managerConsumption)("totalConsumption", TotalConsumption);
+        YDB_LOG_VERIFY(managerConsumption <= TotalConsumption,
+            {"error", "Manager consumption is more than total consumption"},
+            {"managerConsumption", managerConsumption},
+            {"totalConsumption", TotalConsumption});
 
         TotalConsumption -= managerConsumption;
         TotalConsumption += newConsumption;
@@ -108,17 +117,21 @@ private:
     TVector<std::shared_ptr<TStageFeatures>> DefaultStages;
     const NMemory::EMemoryConsumerKind ConsumerKind;
     const ui64 HardLimitMultiplier;
+    // Background processes go to the extra manager after the regular buckets and are not balanced by LoadQueue.
+    const bool HasBackgroundBucket;
+    i64 BackgroundLoad = 0;
     TIntrusivePtr<TMemoryConsumptionAggregator> MemoryConsumptionAggregator;
 
 public:
     TMemoryLimiterActor(const TConfig& config, const TString& name, TIntrusivePtr<::NMonitoring::TDynamicCounters> signals,
-        const NMemory::EMemoryConsumerKind consumerKind, ui64 hardLimitMultiplier)
+        const NMemory::EMemoryConsumerKind consumerKind, ui64 hardLimitMultiplier, const bool hasBackgroundBucket = false)
         : Config(config)
         , Name(name)
         , Signals(signals)
         , ConsumerKind(consumerKind)
         , HardLimitMultiplier(hardLimitMultiplier)
-        , MemoryConsumptionAggregator(new TMemoryConsumptionAggregator(Config.GetCountBuckets())) {
+        , HasBackgroundBucket(hasBackgroundBucket)
+        , MemoryConsumptionAggregator(new TMemoryConsumptionAggregator(Config.GetCountBuckets() + (HasBackgroundBucket ? 1 : 0))) {
     }
 
     void Handle(NEvents::TEvExternal::TEvStartTask::TPtr& ev);
@@ -151,13 +164,16 @@ public:
             hFunc(NMemory::TEvConsumerLimit, Handle);
             hFunc(NMon::TEvHttpInfo, Handle);
             default:
-                AFL_VERIFY(false)("ev_type", ev->GetTypeName());
+                YDB_LOG_VERIFY(false,
+                    {"evType", ev->GetTypeName()});
         }
     }
 private:
-    size_t AcquireManager(ui64 externalProcessId);
+    size_t AcquireManager(ui64 externalProcessId, const bool background = false);
     size_t ReleaseManager(ui64 externalProcessId);
     std::optional<size_t> GetManager(ui64 externalProcessId);
+    bool IsBackgroundManager(const size_t index) const;
+    i64 GetLoad(const size_t index) const;
 };
 
 }   // namespace NKikimr::NOlap::NGroupedMemoryManager

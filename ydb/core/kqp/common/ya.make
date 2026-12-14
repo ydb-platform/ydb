@@ -1,29 +1,25 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     control.cpp
+    kqp.cpp
+    kqp.h
     kqp_batch_operations.cpp
     kqp_event_ids.h
-    kqp_event_impl.cpp
+    kqp_expr_helpers.cpp
+    kqp_expr_helpers.h
     kqp_lwtrace_probes.cpp
     kqp_lwtrace_probes.h
     kqp_resolve.cpp
     kqp_resolve.h
     kqp_row_builder.cpp
-    kqp_ru_calc.cpp
-    kqp_script_executions.cpp
+    kqp_shard_meta.cpp
     kqp_timeouts.cpp
     kqp_timeouts.h
-    kqp_tx_manager.cpp
     kqp_tx.cpp
-    kqp_types.cpp
-    kqp_types.h
-    kqp_user_request_context.cpp
-    kqp_user_request_context.h
+    kqp_tx_manager.cpp
     kqp_yql.cpp
     kqp_yql.h
-    kqp.cpp
-    kqp.h
 )
 
 PEERDIR(
@@ -34,11 +30,14 @@ PEERDIR(
     ydb/core/engine
     ydb/core/grpc_services/cancelation
     ydb/core/kqp/common/compilation
+    ydb/core/kqp/common/compile_cache
     ydb/core/kqp/common/events
     ydb/core/kqp/common/shutdown
     ydb/core/kqp/common/simple
+    ydb/core/kqp/common/stats
     ydb/core/kqp/expr_nodes
     ydb/core/kqp/provider
+    ydb/core/kqp/script_executions/common
     ydb/core/protos
     ydb/core/scheme
     ydb/core/tx/long_tx_service/public
@@ -53,11 +52,10 @@ PEERDIR(
     yql/essentials/core/dq_integration
     yql/essentials/core/issue
     yql/essentials/core/services
+    yql/essentials/minikql
     yql/essentials/parser/pg_wrapper/interface
     yql/essentials/public/issue
 )
-
-YQL_LAST_ABI_VERSION()
 
 GENERATE_ENUM_SERIALIZATION(kqp_tx_info.h)
 GENERATE_ENUM_SERIALIZATION(kqp_yql.h)
@@ -67,8 +65,12 @@ END()
 
 RECURSE(
     compilation
+    compile_cache
+    dynamic_function_registry
     events
-    simple
     result_set_format
+    simple
+    stats
     ut
+    warmup
 )

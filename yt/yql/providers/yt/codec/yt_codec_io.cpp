@@ -495,6 +495,11 @@ public:
     }
 
     void Finish() override {
+        if (OnRecordBoundaryCallback_) {
+            // TOutputBuf has flushed all bytes. An exact block boundary can leave
+            // the final Skiff row-end marker in an otherwise empty codec buffer.
+            OnRecordBoundaryCallback_();
+        }
         Target_.Finish();
         Finished_ = true;
     }
@@ -1498,6 +1503,7 @@ public:
             auto streamReaderResult = arrow::ipc::RecordBatchStreamReader::Open(InputStream_.get());
             if (!streamReaderResult.ok() && InputStream_->EOSReached() && InputStream_->Tell().ValueOrDie() == 0) {
                 // Workaround for YT-23495
+                // TODO(dagorokhov): remove the 0-byte workaround (YT-28650)
                 return false;
             }
             StreamReader_ = ARROW_RESULT(streamReaderResult);
@@ -1527,6 +1533,10 @@ public:
 
             // InputStream EOS hasn't reached yet - next Arrow IPC stream must be present
             StreamReader_.reset();
+            return ReadNext();
+        }
+
+        if (batch->num_rows() == 0) {
             return ReadNext();
         }
 
@@ -2050,6 +2060,15 @@ public:
     {
         Fields_ = GetFields(Specs_.Outputs[tableIndex].RowType, columns);
         NativeYtTypeFlags_ = Specs_.Outputs[tableIndex].NativeYtTypeFlags;
+
+        if (!(NativeYtTypeFlags_ & NTCF_COMPLEX)) {
+            // Backward compatibility with old optional singulars behavior
+            for (TField& field : Fields_) {
+                if (field.Optional && (field.Type->IsVoid() || field.Type->IsNull())) {
+                    field.Optional = false;
+                }
+            }
+        }
     }
 
 protected:
@@ -2202,7 +2221,8 @@ TMkqlWriterImpl::TOutput::TOutput(IOutputStream& stream, size_t blockCount, size
 {
 }
 
-TMkqlWriterImpl::TOutput::TOutput(NYT::TRawTableWriterPtr stream, size_t blockSize, NKikimr::NMiniKQL::TStatTimer& timerWrite)
+TMkqlWriterImpl::TOutput::TOutput(NYT::TRawTableWriterPtr stream, size_t blockSize,
+    NKikimr::NMiniKQL::TStatTimer& timerWrite)
     : Writer_(MakeBlockWriter(*stream, 0, blockSize))
     , Buf_(*Writer_, &timerWrite)
 {
@@ -2234,9 +2254,10 @@ TMkqlWriterImpl::TMkqlWriterImpl(const TVector<NYT::TRawTableWriterPtr>& streams
     }
 }
 
-TMkqlWriterImpl::TMkqlWriterImpl(NYT::TRawTableWriterPtr stream, size_t blockSize)
+TMkqlWriterImpl::TMkqlWriterImpl(NYT::TRawTableWriterPtr stream, size_t blockSize, ERawWriterMode mode)
     : TimerEncode_(OutputEncodeTime)
     , TimerWrite_(OutputWriteTime)
+    , RpcStream_(mode == ERawWriterMode::RpcSkiff ? stream : NYT::TRawTableWriterPtr{})
 {
     Outputs_.push_back(MakeHolder<TOutput>(stream, blockSize, TimerWrite_));
 }
@@ -2251,7 +2272,7 @@ void TMkqlWriterImpl::SetSpecs(const TMkqlIOSpecs& specs, const TVector<TString>
     Specs_ = &specs;
     JobStats_ = specs.JobStats_;
 
-#ifndef MKQL_DISABLE_CODEGEN
+#if !defined(MKQL_DISABLE_CODEGEN) && !defined(__aarch64__) && !defined(_win_)
     THashMap<TStructType*, std::pair<llvm::Function*, llvm::Function*>> llvmFunctions;
     if (Specs_->UseSkiff_ && Specs_->OptLLVM_ != "OFF" && NCodegen::ICodegen::IsCodegenAvailable()) {
         for (size_t i: xrange(Specs_->Outputs.size())) {
@@ -2301,7 +2322,7 @@ void TMkqlWriterImpl::SetSpecs(const TMkqlIOSpecs& specs, const TVector<TString>
                 YQL_ENSURE(columns.empty());
                 Encoders_.emplace_back(new TSkiffEmptySchemaEncoder(out->Buf_, *Specs_));
             }
-#ifndef MKQL_DISABLE_CODEGEN
+#if !defined(MKQL_DISABLE_CODEGEN) && !defined(__aarch64__) && !defined(_win_)
             else if (auto p = llvmFunctions.FindPtr(Specs_->Outputs[i].RowType)) {
                 Encoders_.emplace_back(new TSkiffLLVMEncoder(out->Buf_, *Specs_,
                     (TSkiffLLVMEncoder::TRowWriter)Codegen_->GetPointerToFunction(p->first),
@@ -2319,7 +2340,25 @@ void TMkqlWriterImpl::SetSpecs(const TMkqlIOSpecs& specs, const TVector<TString>
     }
 }
 
-void TMkqlWriterImpl::AddRow(const NUdf::TUnboxedValuePod row) {
+void TMkqlWriterImpl::CheckRpcWriteError() const {
+    if (RpcWriteError_) {
+        std::rethrow_exception(RpcWriteError_);
+    }
+}
+
+void TMkqlWriterImpl::AbortFailedRpcWrite() noexcept {
+    if (RpcStream_ && !RpcWriteError_) {
+        RpcWriteError_ = std::current_exception();
+        try {
+            RpcStream_->Abort();
+        } catch (...) {
+            // Keep the write error primary even though the raw interface can throw.
+        }
+    }
+}
+
+void TMkqlWriterImpl::AddRow(const NUdf::TUnboxedValuePod row) try {
+    CheckRpcWriteError();
     const auto guard = Guard<TStatTimer>(TimerEncode_);
     if (Encoders_.size() == 1U) {
         Encoders_.front()->EncodeNext(row);
@@ -2340,9 +2379,13 @@ void TMkqlWriterImpl::AddRow(const NUdf::TUnboxedValuePod row) {
             throw TMemoryLimitExceededException();
         }
     }
+} catch (...) {
+    AbortFailedRpcWrite();
+    throw;
 }
 
-void TMkqlWriterImpl::AddFlatRow(const NUdf::TUnboxedValuePod* row) {
+void TMkqlWriterImpl::AddFlatRow(const NUdf::TUnboxedValuePod* row) try {
+    CheckRpcWriteError();
     YQL_ENSURE(Encoders_.size() == 1U, "Expected single table.");
     const auto guard = Guard<TStatTimer>(TimerEncode_);
     Encoders_.front()->EncodeNext(row);
@@ -2355,13 +2398,20 @@ void TMkqlWriterImpl::AddFlatRow(const NUdf::TUnboxedValuePod* row) {
             throw TMemoryLimitExceededException();
         }
     }
+} catch (...) {
+    AbortFailedRpcWrite();
+    throw;
 }
 
-void TMkqlWriterImpl::Finish() {
+void TMkqlWriterImpl::Finish() try {
+    CheckRpcWriteError();
     if (!IsFinished_) {
         IsFinished_ = true;
         DoFinish(false);
     }
+} catch (...) {
+    AbortFailedRpcWrite();
+    throw;
 }
 
 void TMkqlWriterImpl::Abort() {

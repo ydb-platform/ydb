@@ -194,6 +194,8 @@ TString EntryTypeToString(NScheme::ESchemeEntryType entry) {
         return "block-store-volume";
     case NScheme::ESchemeEntryType::CoordinationNode:
         return "coordination-node";
+    case NScheme::ESchemeEntryType::SolomonVolume:
+        return "solomon-volume";
     case NScheme::ESchemeEntryType::ExternalDataSource:
         return "external-data-source";
     case NScheme::ESchemeEntryType::ExternalTable:
@@ -279,10 +281,14 @@ void PrintAllPermissions(
     const std::string& owner,
     const std::vector<NScheme::TPermissions>& permissions,
     const std::vector<NScheme::TPermissions>& effectivePermissions,
+    bool interruptInheritance,
     IOutputStream& out
 ) {
     out << "Owner: " << owner << Endl << Endl << "Permissions: " << Endl;
     PrintPermissions(permissions, out);
+    if (interruptInheritance) {
+        out << Endl << "Is permission inheritance interrupted: true" << Endl;
+    }
     out << Endl << "Effective permissions: " << Endl;
     PrintPermissions(effectivePermissions, out);
 }

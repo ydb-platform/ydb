@@ -1,6 +1,6 @@
 #pragma once
 
-#include <yql/essentials/public/purecalc/common/interface.h>
+#include <yql/essentials/public/purecalc/interface/interface.h>
 
 namespace NYql::NPureCalc {
 namespace NPrivate {
@@ -17,7 +17,6 @@ public:
     {
     }
 
-public:
     T* Fetch() override {
         if (I_ >= Data_.size()) {
             return nullptr;

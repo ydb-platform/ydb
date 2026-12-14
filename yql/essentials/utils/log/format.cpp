@@ -102,7 +102,8 @@ public:
     void WriteData(const TLogRecord& rec) final {
         if (rec.MetaFlags.empty()) {
             // NB. For signal handler.
-            return TForwardingLogBackend::WriteData(rec);
+            TForwardingLogBackend::WriteData(rec);
+            return;
         }
 
         TString message;
@@ -119,7 +120,7 @@ public:
         message.append('\n');
 
         const TLogRecord formatted(rec.Priority, message.data(), message.size());
-        return TForwardingLogBackend::WriteData(formatted);
+        TForwardingLogBackend::WriteData(formatted);
     }
 
 protected:
@@ -144,14 +145,12 @@ private:
     bool IsStrict_;
 };
 
-} // namespace
-
-TString LegacyFormat(const TLogRecord& rec) {
+TString LegacyFormatImpl(const TLogRecord& rec, TStringBuf timestamp) {
     const auto get = RequiredContextAccessor(rec);
     const auto opt = OptionalContextAccessor(rec);
 
     TStringBuilder out;
-    out << get(EContextKey::DateTime) << ' '
+    out << timestamp << ' '
         << get(EContextKey::Level) << ' '
         << get(EContextKey::ProcessName)
         << "(pid=" << get(EContextKey::ProcessID)
@@ -168,6 +167,19 @@ TString LegacyFormat(const TLogRecord& rec) {
 
     PrintBody(out, rec, unknownContextBegin);
     return out;
+}
+
+} // namespace
+
+TString LegacyFormat(const TLogRecord& rec) {
+    return LegacyFormatImpl(rec, RequiredContextAccessor(rec)(EContextKey::DateTime));
+}
+
+TString LegacyFormatWithYtTimestamp(const TLogRecord& rec) {
+    auto timestamp = RequiredContextAccessor(rec)(EContextKey::DateTime);
+    const auto seconds = timestamp.NextTok('.');
+    // The logger records milliseconds; padding preserves their original precision.
+    return LegacyFormatImpl(rec, TStringBuilder() << seconds << ',' << timestamp << "000");
 }
 
 TString JsonFormat(const TLogRecord& rec) {

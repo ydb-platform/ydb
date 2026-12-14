@@ -45,7 +45,6 @@ SRCS(
     compression/stream.cpp
     compression/lz.cpp
     compression/lzma.cpp
-    compression/public.cpp
     compression/snappy.cpp
     compression/zlib.cpp
     compression/zstd.cpp
@@ -104,6 +103,7 @@ SRCS(
 
     crypto/config.cpp
     crypto/crypto.cpp
+    crypto/helpers.cpp
     crypto/tls.cpp
 
     logging/appendable_compressed_file.cpp
@@ -151,7 +151,9 @@ SRCS(
     misc/id_generator.cpp
     misc/inotify.cpp
     misc/fair_share_hierarchical_queue.cpp
+    misc/jitter.cpp
     misc/linear_probe.cpp
+    misc/mex_set.cpp
     misc/relaxed_mpsc_queue.cpp
     misc/parser_helpers.cpp
     misc/pattern_formatter.cpp
@@ -196,7 +198,6 @@ SRCS(
 
     phoenix/context.cpp
     phoenix/descriptors.cpp
-    phoenix/load.cpp
     phoenix/schemas.cpp
     phoenix/type_def.cpp
     phoenix/type_registry.cpp
@@ -212,6 +213,7 @@ SRCS(
     GLOBAL rpc/configure_dispatcher.cpp
     rpc/dispatcher.cpp
     rpc/dynamic_channel_pool.cpp
+    rpc/dynamic_channel_pool_provider.cpp
     rpc/endpoint_address.cpp
     rpc/hedging_channel.cpp
     rpc/helpers.cpp
@@ -359,6 +361,7 @@ PEERDIR(
     contrib/libs/lz4
     contrib/libs/openssl
 
+    library/cpp/containers/absl
     library/cpp/openssl/init
     library/cpp/openssl/io
     library/cpp/threading/thread_local
@@ -370,6 +373,7 @@ PEERDIR(
     library/cpp/yt/logging
     library/cpp/yt/logging/plain_text_formatter
     library/cpp/yt/misc
+    library/cpp/yt/mpl
     library/cpp/yt/memory
     library/cpp/yt/string
     library/cpp/yt/yson
@@ -390,6 +394,7 @@ PEERDIR(
     library/cpp/yt/system
     library/cpp/yt/threading
 
+    yt/yt/library/cgroup
     yt/yt/library/syncmap
     yt/yt/library/undumpable
     yt/yt/library/ytprof/api
@@ -424,6 +429,7 @@ END()
 RECURSE(
     http
     test_framework
+    yaml
 )
 
 IF (NOT OPENSOURCE AND OS_LINUX)
@@ -433,6 +439,7 @@ IF (NOT OPENSOURCE AND OS_LINUX)
         concurrency/benchmarks
         bus/benchmarks
         logging/benchmark
+        phoenix/benchmarks
         rpc/benchmark
         ypath/benchmarks
         yson/benchmark
@@ -454,6 +461,7 @@ ENDIF()
 RECURSE_FOR_TESTS(
     actions/unittests
     concurrency/unittests
+    dns/unittests
     http/unittests
     misc/unittests
     net/unittests
@@ -479,6 +487,7 @@ IF (NOT OS_WINDOWS)
         phoenix/unittests
         profiling/unittests
         rpc/grpc/unittests
+        rpc/http/unittests
         rpc/unittests
         ypath/unittests
         ytree/unittests

@@ -3,16 +3,19 @@
 #include <yt/yt/core/logging/log.h>
 
 #include <yt/yt/core/misc/common.h>
-#include <yt/yt/core/misc/error_code.h>
 #include <yt/yt/core/misc/fs.h>
 
 #include <yt/yt/core/ytree/convert.h>
 
 #include <yt/yt/core/misc/fs.h>
 
+#include <library/cpp/yt/error/error_code.h>
+
 #include <library/cpp/yt/misc/enum.h>
 
 #include <library/cpp/yt/system/handle_eintr.h>
+
+#include <util/generic/size_literals.h>
 
 #include <util/stream/file.h>
 
@@ -29,10 +32,17 @@
 #include <util/folder/iterator.h>
 #include <util/folder/filelist.h>
 
+#include <algorithm>
+#include <charconv>
+#include <cstddef>
+#include <cstring>
+#include <limits>
+
 #ifdef _unix_
     #include <stdio.h>
     #include <dirent.h>
     #include <errno.h>
+    #include <grp.h>
     #include <pwd.h>
     #include <sys/ioctl.h>
     #include <sys/types.h>
@@ -46,7 +56,6 @@
     #include <fcntl.h>
     #include <pty.h>
     #include <pwd.h>
-    #include <grp.h>
     #include <utmp.h>
     #include <sys/prctl.h>
     #include <sys/sysmacros.h>
@@ -56,6 +65,9 @@
 #ifdef _darwin_
     #include <util.h>
     #include <pthread.h>
+#endif
+#ifdef _win_
+    #include <util/system/winint.h>
 #endif
 
 #ifdef _linux_
@@ -73,7 +85,7 @@ namespace NYT {
 
 namespace {
 
-YT_DEFINE_GLOBAL(const NLogging::TLogger, Logger, "Proc");
+YT_DEFINE_LEAKY_GLOBAL(const NLogging::TLogger, Logger, "Proc");
 
 std::string LinuxErrorCodeFormatter(int code)
 {
@@ -339,7 +351,8 @@ std::vector<size_t> GetCurrentProcessThreadIds()
             }
         }
     } catch (const std::exception& ex) {
-        YT_LOG_ERROR(ex, "Error listing /proc/self/task");
+        YT_TLOG_ERROR("Error listing /proc/self/task")
+            .With(ex);
         return {};
     }
     return result;
@@ -350,7 +363,7 @@ std::vector<size_t> GetCurrentProcessThreadIds()
 
 bool IsUserspaceThread(size_t tid)
 {
-#if defined(__linux__)
+#if defined(_linux_)
     TFileInput file(Format("/proc/%v/stat", tid));
     auto line = file.ReadLine();
     // The format of /proc/PID/stat is: "pid (comm) state ...".
@@ -378,7 +391,7 @@ bool IsUserspaceThread(size_t tid)
 
 std::string GetCurrentProcessName()
 {
-#if defined(__linux__)
+#if defined(_linux_)
     return std::string(Trim(TUnbufferedFileInput("/proc/self/comm").ReadAll(), "\n"));
 #elif defined(_win_)
     char path[MAX_PATH];
@@ -396,7 +409,7 @@ std::string GetCurrentProcessName()
 
 std::string GetCurrentProcessCommandLine()
 {
-#if defined(__linux__)
+#if defined(_linux_)
     auto cmdline = TUnbufferedFileInput("/proc/self/cmdline").ReadAll();
     auto delimiterPos = cmdline.find('\0');
     return delimiterPos == std::string::npos ? cmdline : cmdline.substr(0, delimiterPos);
@@ -414,8 +427,8 @@ void ChownChmodDirectory(const std::string& path, const std::optional<uid_t>& us
         auto res = HandleEintr(::chown, path.data(), *userId, -1);
         if (res != 0) {
             THROW_ERROR_EXCEPTION("Failed to change owner for directory %v", path)
-                << TErrorAttribute("owner_uid", *userId)
-                << TError::FromSystem();
+                .With("owner_uid", *userId)
+                .With(TError::FromSystem());
         }
     }
 
@@ -423,8 +436,8 @@ void ChownChmodDirectory(const std::string& path, const std::optional<uid_t>& us
         auto res = HandleEintr(::chmod, path.data(), *permissions);
         if (res != 0) {
             THROW_ERROR_EXCEPTION("Failed to set permissions for directory %v", path)
-                << TErrorAttribute("permissions", *permissions)
-                << TError::FromSystem();
+                .With("permissions", *permissions)
+                .With(TError::FromSystem());
         }
     }
 #else
@@ -452,7 +465,7 @@ void SetThreadPriority(int tid, int priority)
     auto res = ::setpriority(PRIO_PROCESS, tid, priority);
     if (res != 0) {
         THROW_ERROR_EXCEPTION("Failed to set priority for thread %v",
-            tid) << TError::FromSystem();
+            tid).With(TError::FromSystem());
     }
 #else
     YT_ABORT();
@@ -498,8 +511,8 @@ std::vector<TProcessCgroup> GetProcessCgroups(int pid)
         auto fields = SplitString(line, ":", 3, KEEP_EMPTY_TOKENS);
         if (fields.size() != 3) {
             THROW_ERROR_EXCEPTION("Failed parse process cgroups")
-                << TErrorAttribute("line", line)
-                << TErrorAttribute("fields", fields);
+                .With("line", line)
+                .With("fields", fields);
         }
 
         TProcessCgroup group;
@@ -705,21 +718,21 @@ TError StatusToError(int status)
             EProcessErrorCode::Signal,
             "Process terminated by signal %v",
             signalNumber)
-            << TErrorAttribute("signal", signalNumber);
+            .With("signal", signalNumber);
     } else if (WIFSTOPPED(status)) {
         int signalNumber = WSTOPSIG(status);
         return TError(
             EProcessErrorCode::Signal,
             "Process stopped by signal %v",
             signalNumber)
-            << TErrorAttribute("signal", signalNumber);
+            .With("signal", signalNumber);
     } else if (WIFEXITED(status)) {
         int exitCode = WEXITSTATUS(status);
         return TError(
             EProcessErrorCode::NonZeroExitCode,
             "Process exited with code %v",
             exitCode)
-            << TErrorAttribute("exit_code", exitCode);
+            .With("exit_code", exitCode);
     } else {
         return TError("Unknown status %v", status);
     }
@@ -738,7 +751,7 @@ TError ProcessInfoToError(const siginfo_t& processInfo)
                     EProcessErrorCode::NonZeroExitCode,
                     "Process exited with code %v",
                     exitCode)
-                    << TErrorAttribute("exit_code", exitCode);
+                    .With("exit_code", exitCode);
             }
         }
 
@@ -749,8 +762,8 @@ TError ProcessInfoToError(const siginfo_t& processInfo)
                 EProcessErrorCode::Signal,
                 "Process terminated by signal %v",
                 signal)
-                << TErrorAttribute("signal", signal)
-                << TErrorAttribute("core_dumped", processInfo.si_code == CLD_DUMPED);
+                .With("signal", signal)
+                .With("core_dumped", processInfo.si_code == CLD_DUMPED);
         }
 
         default:
@@ -814,9 +827,9 @@ void SafeDup2(int oldFD, int newFD)
 {
     if (!TryDup2(oldFD, newFD)) {
         THROW_ERROR_EXCEPTION("dup2 failed")
-            << TErrorAttribute("old_fd", oldFD)
-            << TErrorAttribute("new_fd", newFD)
-            << TError::FromSystem();
+            .With("old_fd", oldFD)
+            .With("new_fd", newFD)
+            .With(TError::FromSystem());
     }
 }
 
@@ -825,13 +838,13 @@ void SafeSetCloexec(int fd)
     int getResult = ::fcntl(fd, F_GETFD);
     if (getResult == -1) {
         THROW_ERROR_EXCEPTION("Error creating pipe: fcntl failed to get descriptor flags")
-            << TError::FromSystem();
+            .With(TError::FromSystem());
     }
 
     int setResult = ::fcntl(fd, F_SETFD, getResult | FD_CLOEXEC);
     if (setResult == -1) {
         THROW_ERROR_EXCEPTION("Error creating pipe: fcntl failed to set descriptor flags")
-            << TError::FromSystem();
+            .With(TError::FromSystem());
     }
 }
 
@@ -840,7 +853,12 @@ void SetUid(int uid)
     // Set unprivileged uid for user process.
     if (setuid(0) != 0) {
         THROW_ERROR_EXCEPTION("Unable to set zero uid")
-            << TError::FromSystem();
+            .With(TError::FromSystem());
+    }
+
+    if (setgroups(0, nullptr) != 0) {
+        THROW_ERROR_EXCEPTION("Unable to clear supplementary groups")
+            .With(TError::FromSystem());
     }
 
     errno = 0;
@@ -852,27 +870,27 @@ void SetUid(int uid)
 
     if (setresgid(gid, gid, gid) != 0) {
         THROW_ERROR_EXCEPTION("Unable to set gids")
-            << TErrorAttribute("uid", uid)
-            << TErrorAttribute("gid", gid)
-            << TError::FromSystem();
+            .With("uid", uid)
+            .With("gid", gid)
+            .With(TError::FromSystem());
     }
 
     if (setresuid(uid, uid, uid) != 0) {
         THROW_ERROR_EXCEPTION("Unable to set uids")
-            << TErrorAttribute("uid", uid)
-            << TError::FromSystem();
+            .With("uid", uid)
+            .With(TError::FromSystem());
     }
 #else
     if (setuid(uid) != 0) {
         THROW_ERROR_EXCEPTION("Unable to set uid")
-            << TErrorAttribute("uid", uid)
-            << TError::FromSystem();
+            .With("uid", uid)
+            .With(TError::FromSystem());
     }
 
     if (setgid(uid) != 0) {
         THROW_ERROR_EXCEPTION("Unable to set gid")
-            << TErrorAttribute("gid", uid)
-            << TError::FromSystem();
+            .With("gid", uid)
+            .With(TError::FromSystem());
     }
 #endif
 }
@@ -883,14 +901,14 @@ void SafePipe(int fd[2])
     auto result = ::pipe2(fd, O_CLOEXEC);
     if (result == -1) {
         THROW_ERROR_EXCEPTION("Error creating pipe")
-            << TError::FromSystem();
+            .With(TError::FromSystem());
     }
 #else
     {
         int result = ::pipe(fd);
         if (result == -1) {
             THROW_ERROR_EXCEPTION("Error creating pipe")
-                << TError::FromSystem();
+                .With(TError::FromSystem());
         }
     }
     SafeSetCloexec(fd[0]);
@@ -903,7 +921,7 @@ int SafeDup(int fd)
     auto result = ::dup(fd);
     if (result == -1) {
         THROW_ERROR_EXCEPTION("Error duplicating fd")
-            << TError::FromSystem();
+            .With(TError::FromSystem());
     }
     return result;
 }
@@ -932,7 +950,7 @@ void SafeOpenPty(int* masterFD, int* slaveFD, int height, int width)
         int result = ::openpty(masterFD, slaveFD, nullptr, &tt, wsPtr);
         if (result == -1) {
             THROW_ERROR_EXCEPTION("Error creating pty: pty creation failed")
-                << TError::FromSystem();
+                .With(TError::FromSystem());
         }
     }
     SafeSetCloexec(*masterFD);
@@ -948,7 +966,7 @@ void SafeLoginTty(int slaveFD)
     int result = ::login_tty(slaveFD);
     if (result == -1) {
         THROW_ERROR_EXCEPTION("Error attaching pty to standard streams")
-            << TError::FromSystem();
+            .With(TError::FromSystem());
     }
 #else
     Y_UNUSED(slaveFD);
@@ -963,7 +981,7 @@ void SafeSetTtyWindowSize(int fd, int height, int width)
         int result = ::ioctl(fd, TIOCGWINSZ, &ws);
         if (result == -1) {
             THROW_ERROR_EXCEPTION("Error reading tty window size")
-                << TError::FromSystem();
+                .With(TError::FromSystem());
         }
         if (ws.ws_row != height || ws.ws_col != width) {
             ws.ws_row = height;
@@ -971,7 +989,7 @@ void SafeSetTtyWindowSize(int fd, int height, int width)
             result = ::ioctl(fd, TIOCSWINSZ, &ws);
             if (result == -1) {
                 THROW_ERROR_EXCEPTION("Error setting tty window size")
-                    << TError::FromSystem();
+                    .With(TError::FromSystem());
             }
         }
     }
@@ -998,7 +1016,7 @@ void SafeMakeNonblocking(int fd)
 {
     if (!TryMakeNonblocking(fd)) {
         THROW_ERROR_EXCEPTION("Failed to set nonblocking mode for descriptor %v", fd)
-            << TError::FromSystem();
+            .With(TError::FromSystem());
     }
 }
 
@@ -1019,7 +1037,7 @@ void SafeSetPipeCapacity(int fd, int capacity)
 {
     if (!TrySetPipeCapacity(fd, capacity)) {
         THROW_ERROR_EXCEPTION("Failed to set capacity for descriptor %v", fd)
-            << TError::FromSystem();
+            .With(TError::FromSystem());
     }
 }
 
@@ -1049,7 +1067,7 @@ void SafeEnableEmptyPipeEpollEvent(TFileDescriptor fd)
 {
     if (!TryEnableEmptyPipeEpollEvent(fd)) {
         THROW_ERROR_EXCEPTION("Failed to enable empty pipe epoll event for descriptor %v", fd)
-            << TError::FromSystem();
+            .With(TError::FromSystem());
     }
 }
 
@@ -1073,7 +1091,7 @@ void SafeSetUid(int uid)
 {
     if (!TrySetUid(uid)) {
         THROW_ERROR_EXCEPTION("Failed to set uid to %v", uid)
-            << TError::FromSystem();
+            .With(TError::FromSystem());
     }
 }
 
@@ -1082,7 +1100,7 @@ std::string SafeGetUsernameByUid(int uid)
     int bufferSize = ::sysconf(_SC_GETPW_R_SIZE_MAX);
     if (bufferSize < 0) {
         THROW_ERROR_EXCEPTION("Failed to get username, sysconf(_SC_GETPW_R_SIZE_MAX) failed")
-            << TError::FromSystem();
+            .With(TError::FromSystem());
     }
     char buffer[bufferSize];
     struct passwd pwd, * pwdptr = nullptr;
@@ -1134,11 +1152,6 @@ TError StatusToError(int /*status*/)
     YT_UNIMPLEMENTED();
 }
 
-void CloseAllDescriptors()
-{
-    YT_UNIMPLEMENTED();
-}
-
 void SafePipe(TFileDescriptor /*fd*/ [2])
 {
     YT_UNIMPLEMENTED();
@@ -1185,36 +1198,62 @@ std::string SafeGetUsernameByUid(int /*uid*/)
 }
 #endif
 
-std::vector<int> CloseAllDescriptors(const std::vector<int>& exceptFor)
+bool TryCloseDescriptors(TFunctionRef<bool(int) noexcept> fdFilter) noexcept
 {
 #ifdef _linux_
-    std::vector<int> fds;
-    for (const auto& entry : TDirIterator("/proc/self/fd", TDirIterator::TOptions().SetMaxLevel(1))) {
-        if (entry.fts_type != FTS_SL) {
-            continue;
+    bool success = true;
+    auto closeIfSelected = [&] (int descriptor) noexcept {
+        if (fdFilter(descriptor)) {
+            success &= TryClose(descriptor, /*ignoreBadFD*/ true);
         }
-        const char* begin = entry.fts_name;
-        char* end = nullptr;
-        int fd = static_cast<int>(strtol(begin, &end, 10));
-        if (begin == end ||
-            (std::find(exceptFor.begin(), exceptFor.end(), fd) != exceptFor.end()))
-        {
-            continue;
+    };
+
+#ifdef SYS_getdents64
+    const int directory = ::open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (directory >= 0) {
+        // A lowered descriptor limit can exclude sockets that are still open.
+        char buffer[4_KB];
+        ssize_t size;
+        while ((size = HandleEintr(::syscall, SYS_getdents64, directory, buffer, sizeof(buffer))) > 0) {
+            for (const char* entry = buffer; entry < buffer + size;) {
+                decltype(dirent64::d_reclen) recordSize;
+                std::memcpy(&recordSize, entry + offsetof(dirent64, d_reclen), sizeof(recordSize));
+
+                int descriptor;
+                if (std::from_chars(entry + offsetof(dirent64, d_name), entry + recordSize, descriptor).ec == std::errc{} &&
+                    descriptor != directory)
+                {
+                    closeIfSelected(descriptor);
+                }
+                entry += recordSize;
+            }
         }
-        // We can add descriptor from TDirIterator here but it will be ignored with ignoreBadFD flag.
-        fds.push_back(fd);
+        ::close(directory);
+        if (size == 0) {
+            return success;
+        }
     }
-
-    bool ignoreBadFD = true;
-    for (int fd : fds) {
-        YT_VERIFY(TryClose(fd, ignoreBadFD));
-    }
-
-    return fds;
-#else
-    Y_UNUSED(exceptFor);
-    return {};
 #endif
+
+    rlimit limit;
+    const int descriptorLimit = ::getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_max != RLIM_INFINITY
+        ? static_cast<int>(std::min<rlim_t>(limit.rlim_max, std::numeric_limits<int>::max()))
+        : NSystemInfo::MaxOpenFiles();
+    for (int descriptor = 0; descriptor < descriptorLimit; ++descriptor) {
+        if (::fcntl(descriptor, F_GETFD) >= 0 || errno != EBADF) {
+            closeIfSelected(descriptor);
+        }
+    }
+    return success;
+#else
+    Y_UNUSED(fdFilter);
+    return true;
+#endif
+}
+
+void CloseDescriptors(TFunctionRef<bool(int) noexcept> fdFilter) noexcept
+{
+    YT_VERIFY(TryCloseDescriptors(fdFilter));
 }
 
 int GetFileDescriptorCount()
@@ -1230,10 +1269,31 @@ int GetFileDescriptorCount()
         // Don't count opened /proc/self/fd.
         --descriptorCount;
     } catch (const std::exception& ex) {
-        YT_LOG_ERROR(ex, "Error listing /proc/self/fd");
+        YT_TLOG_ERROR("Error listing /proc/self/fd")
+            .With(ex);
     }
 #endif
     return descriptorCount;
+}
+
+std::optional<i64> GetFileDescriptorLimit()
+{
+#ifdef _unix_
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_NOFILE, &limit) != 0) {
+        YT_TLOG_ERROR("Error getting RLIMIT_NOFILE")
+            .With(TError::FromSystem());
+        return std::nullopt;
+    }
+
+    if (limit.rlim_cur == RLIM_INFINITY) {
+        return std::nullopt;
+    }
+
+    return static_cast<i64>(limit.rlim_cur);
+#else
+    return std::nullopt;
+#endif
 }
 
 void SafeCreateStderrFile(std::string fileName)
@@ -1242,7 +1302,7 @@ void SafeCreateStderrFile(std::string fileName)
     if (freopen(fileName.data(), "a", stderr) == nullptr) {
         auto lastError = TError::FromSystem();
         THROW_ERROR_EXCEPTION("Stderr redirection failed")
-            << lastError;
+            .With(lastError);
     }
 #endif
 }
@@ -1321,7 +1381,7 @@ void SendSignal(const std::vector<int>& pids, const std::string& signalName)
     for (int pid : pids) {
         if (kill(pid, *sig) != 0 && errno != ESRCH) {
             THROW_ERROR_EXCEPTION("Unable to kill process %v", pid)
-                << TError::FromSystem();
+                .With(TError::FromSystem());
         }
     }
 #else
@@ -1409,8 +1469,9 @@ std::vector<TMemoryMapping> ParseMemoryMappings(const std::string& rawSMaps)
             if (!condition) {
                 Cerr << "Failed to parse smaps: " << rawSMaps << Endl;
                 Cerr << "Failed line: " << line << Endl;
-                YT_LOG_ERROR("Failed to parse smaps (SMaps: %v)", rawSMaps);
-                YT_LOG_ERROR("Failed line (Line: %v)", line);
+                YT_TLOG_ERROR("Failed to parse smaps")
+                    .With("SMaps", rawSMaps)
+                    .With("Line", line);
                 YT_ABORT();
             }
         };
@@ -1605,7 +1666,7 @@ static bool TryParseField(const std::vector<TStringBuf>& fields, int index, TDur
 
 TBlockDeviceStat ParseBlockDeviceStat(const std::string& statLine)
 {
-    std::vector<TStringBuf> buffer = StringSplitter(statLine).Split(' ');
+    std::vector<TStringBuf> buffer = StringSplitter(statLine).Split(' ').SkipEmpty();
     TBlockDeviceStat result;
     TryParseField(buffer, 0, result.ReadsCompleted);
     TryParseField(buffer, 1, result.ReadsMerged);
@@ -1737,7 +1798,8 @@ TTaskDiskStatistics GetSelfThreadTaskDiskStatistics()
         } catch (const TSystemError& ex) {
             if (ex.Status() == ENOENT) {
                 supported = false;
-                YT_LOG_WARNING(ex, "Task I/O accounting is not supported by kernel");
+                YT_TLOG_WARNING("Task I/O accounting is not supported by kernel")
+                    .With(ex);
             } else {
                 throw;
             }
@@ -1758,7 +1820,7 @@ TFile MemfdCreate(const std::string& name)
     int fd = memfd_create(name.c_str(), 0);
     if (fd == -1) {
         THROW_ERROR_EXCEPTION("Unable to create memfd")
-                << TError::FromSystem();
+                .With(TError::FromSystem());
     }
 
     return TFile{fd};
@@ -1801,8 +1863,7 @@ std::vector<int> ParseLinuxKernelVersion()
 
     std::vector<int> parsedVersion;
 
-    TStringBuf significantVersion, remainder;
-    TStringBuf(version).Split('-', significantVersion, remainder);
+    auto significantVersion = version.substr(0, version.find_first_not_of("0123456789."));
 
     StringSplitter(significantVersion).Split('.').ParseInto(&parsedVersion);
 

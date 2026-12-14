@@ -385,6 +385,19 @@ DEFINE_REFCOUNTED_TYPE(TInsertRowsFormatConfig)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Same as #TInsertRowsFormatConfig, but disables null-to-entity conversion by default.
+struct TPushQueueProducerFormatConfig
+    : public TInsertRowsFormatConfig
+{
+    REGISTER_YSON_STRUCT(TPushQueueProducerFormatConfig);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TPushQueueProducerFormatConfig)
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct TChunkReaderOptions
     : public virtual NYTree::TYsonStruct
 {
@@ -460,6 +473,8 @@ struct TMinHashDigestConfig
 {
     int WriteTimestampCount;
     int DeleteTimestampCount;
+
+    i64 GetTotalTimestampCount() const;
 
     REGISTER_YSON_STRUCT(TMinHashDigestConfig);
 

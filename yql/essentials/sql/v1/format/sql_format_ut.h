@@ -1,6 +1,14 @@
 // NOLINTBEGIN(misc-definitions-in-headers)
 #pragma once
 
+Y_UNIT_TEST(KeywordSpellings) {
+    const auto keywords = NSQLFormat::GetKeywords();
+    UNIT_ASSERT(keywords.contains("SELECT"));
+    UNIT_ASSERT(keywords.contains("SKIP"));
+    UNIT_ASSERT(!keywords.contains("TSKIP"));
+    UNIT_ASSERT(!keywords.contains("ID_PLAIN"));
+}
+
 Y_UNIT_TEST(Syntax) {
     TCases cases = {
         {"--!syntax_v0\nselect 1", "--!syntax_v0\nselect 1"},
@@ -50,6 +58,12 @@ Y_UNIT_TEST(TruncateTable) {
 
         {"use plato;truncate table `/Root/test/table` with();",
          "USE plato;\n\nTRUNCATE TABLE `/Root/test/table` WITH ();\n"},
+
+        {"use plato;truncate table `/Root/test/table` with(unsafe = true);",
+         "USE plato;\n\nTRUNCATE TABLE `/Root/test/table` WITH (unsafe = TRUE);\n"},
+
+        {"use plato;truncate table `/Root/test/table` with(unsafe = true,other = false);",
+         "USE plato;\n\nTRUNCATE TABLE `/Root/test/table` WITH (unsafe = TRUE, other = FALSE);\n"},
     };
 
     TSetup setup;
@@ -205,12 +219,24 @@ Y_UNIT_TEST(SecretOperations) {
         {// create with more than one setting
          "use plato; create secret `secret-name` with (value=\"secret_value\",inherit_permissions=fALSe);\n",
          "USE plato;\n\nCREATE SECRET `secret-name` WITH (value = 'secret_value', inherit_permissions = FALSE);\n"},
+        {// create if not exists
+         "use plato; create secret if not exists `secret-name` with (value=\"secret_value\");\n",
+         "USE plato;\n\nCREATE SECRET IF NOT EXISTS `secret-name` WITH (value = 'secret_value');\n"},
+        {// create or replace
+         "use plato; create or replace secret `secret-name` with (value=\"secret_value\");\n",
+         "USE plato;\n\nCREATE OR REPLACE SECRET `secret-name` WITH (value = 'secret_value');\n"},
         {// alter
          "use plato; alter secret `secret-name` with (value=\"secret_value\");\n",
          "USE plato;\n\nALTER SECRET `secret-name` WITH (value = 'secret_value');\n"},
+        {// alter if exists
+         "use plato; alter secret if exists `secret-name` with (value=\"secret_value\");\n",
+         "USE plato;\n\nALTER SECRET IF EXISTS `secret-name` WITH (value = 'secret_value');\n"},
         {// drop
          "use plato; drop secret `secret-name`;\n",
          "USE plato;\n\nDROP SECRET `secret-name`;\n"},
+        {// drop if exists
+         "use plato; drop secret if exists `secret-name`;\n",
+         "USE plato;\n\nDROP SECRET IF EXISTS `secret-name`;\n"},
     };
 
     TSetup setup;
@@ -229,6 +255,26 @@ Y_UNIT_TEST(ShowCreateView) {
 Y_UNIT_TEST(ShowCreateExternalDataSource) {
     TCases cases = {
         {"use plato;show create external data source source;", "USE plato;\n\nSHOW CREATE EXTERNAL DATA SOURCE source;\n"},
+    };
+
+    TSetup setup;
+    setup.Run(cases);
+}
+
+Y_UNIT_TEST(ShowCreateExternalTable) {
+    TCases cases = {
+        {"use plato;show create external table mytable;", "USE plato;\n\nSHOW CREATE EXTERNAL TABLE mytable;\n"},
+    };
+
+    TSetup setup;
+    setup.Run(cases);
+}
+
+Y_UNIT_TEST(ShowCreateStreamingQuery) {
+    TCases cases = {
+        {"show create streaming query my_query;", "SHOW CREATE STREAMING QUERY my_query;\n"},
+        {"use ydb;show create streaming query `/Root/MyFolder/MyQuery`;",
+         "USE ydb;\n\nSHOW CREATE STREAMING QUERY `/Root/MyFolder/MyQuery`;\n"},
     };
 
     TSetup setup;
@@ -352,6 +398,24 @@ Y_UNIT_TEST(DropTable) {
     setup.Run(cases);
 }
 
+Y_UNIT_TEST(TtlTieringObjectKeyPrefix) {
+    TSetup setup;
+    setup.Run({{"alter table t set ttl interval('P1D') to external data source `eds`.`archive/data` on ts",
+                "ALTER TABLE t\n\tSET ttl interval('P1D') TO EXTERNAL DATA SOURCE `eds`.`archive/data` ON ts\n;\n"}});
+}
+
+Y_UNIT_TEST(SymlinkOperations) {
+    TCases cases = {
+        {"create symlink plato.link to target", "CREATE SYMLINK plato.link TO target;\n"},
+        {"create symlink if not exists link to target", "CREATE SYMLINK IF NOT EXISTS link TO target;\n"},
+        {"drop symlink link", "DROP SYMLINK link;\n"},
+        {"drop symlink if exists plato.link", "DROP SYMLINK IF EXISTS plato.link;\n"},
+    };
+
+    TSetup setup;
+    setup.Run(cases);
+}
+
 Y_UNIT_TEST(CreateTable) {
     TCases cases = {
         {"create table user(user int32)", "CREATE TABLE user (\n\tuser int32\n);\n"},
@@ -432,6 +496,31 @@ Y_UNIT_TEST(CreateTable) {
         {"create  table\tuser(key int32, val String encoding(off))", "CREATE TABLE user (\n\tkey int32,\n\tval String ENCODING (off)\n);\n"},
         {"create  table\tuser(key int32, val String encoding())", "CREATE TABLE user (\n\tkey int32,\n\tval String ENCODING ()\n);\n"},
         {"create table user(key int32, val String encoding(dict(max_size=100)))", "CREATE TABLE user (\n\tkey int32,\n\tval String ENCODING (dict (max_size = 100))\n);\n"},
+        {"create table user(key int32, val int64 generated always as (key+1) stored)",
+         "CREATE TABLE user (\n\tkey int32,\n\tval int64 GENERATED ALWAYS AS (key + 1) STORED\n);\n"},
+        {"create table user(key int32, val int64 generated always as (key+1) virtual)",
+         "CREATE TABLE user (\n\tkey int32,\n\tval int64 GENERATED ALWAYS AS (key + 1) VIRTUAL\n);\n"},
+        {"create table user(key int32, val int64 generated always as (key+1))",
+         "CREATE TABLE user (\n\tkey int32,\n\tval int64 GENERATED ALWAYS AS (key + 1)\n);\n"},
+        {"create table user(key int32, val int64 as (key+1) stored)",
+         "CREATE TABLE user (\n\tkey int32,\n\tval int64 AS (key + 1) STORED\n);\n"},
+        {"create table user(key int32, val int64 as (key+1))",
+         "CREATE TABLE user (\n\tkey int32,\n\tval int64 AS (key + 1)\n);\n"},
+        {"create table user(key int32, val int64 GeNeRaTeD AlWaYs As (key+1) StOrEd)",
+         "CREATE TABLE user (\n\tkey int32,\n\tval int64 GENERATED ALWAYS AS (key + 1) STORED\n);\n"},
+        {"create table user(key int32, val int64 (not null, generated always as (key+1) stored))",
+         "CREATE TABLE user (\n\tkey int32,\n\tval int64 (NOT NULL, GENERATED ALWAYS AS (key + 1) STORED)\n);\n"},
+    };
+
+    TSetup setup;
+    setup.Run(cases);
+}
+
+Y_UNIT_TEST(KillSession) {
+    TCases cases = {
+        {"kill session `ydb://session/3?node_id=1&id=test`",
+         "KILL SESSION `ydb://session/3?node_id=1&id=test`;\n"},
+        {"KiLl SeSsIoN $session_id", "KILL SESSION $session_id;\n"},
     };
 
     TSetup setup;
@@ -504,6 +593,26 @@ Y_UNIT_TEST(AsyncReplication) {
          "DROP ASYNC REPLICATION user;\n"},
         {"drop async replication user cascade",
          "DROP ASYNC REPLICATION user CASCADE;\n"},
+        {"drop async replication user force",
+         "DROP ASYNC REPLICATION user FORCE;\n"},
+        {"drop async replication user cascade force",
+         "DROP ASYNC REPLICATION user CASCADE FORCE;\n"},
+    };
+
+    TSetup setup;
+    setup.Run(cases);
+}
+
+Y_UNIT_TEST(ForceIdentifier) {
+    TCases cases = {
+        {"drop async replication fOrCe",
+         "DROP ASYNC REPLICATION fOrCe;\n"},
+        {"drop async replication fOrCe force",
+         "DROP ASYNC REPLICATION fOrCe FORCE;\n"},
+        {"drop async replication fOrCe cascade force",
+         "DROP ASYNC REPLICATION fOrCe CASCADE FORCE;\n"},
+        {"create topic fOrCe (consumer fOrCe)",
+         "CREATE TOPIC fOrCe (\n\tCONSUMER fOrCe\n);\n"},
     };
 
     TSetup setup;
@@ -691,6 +800,18 @@ Y_UNIT_TEST(AlterTable) {
          "ALTER TABLE t\n\tALTER COLUMN c SET ENCODING ()\n;\n"},
         {"alter table t alter column c set encoding(dict(max_size=100))",
          "ALTER TABLE t\n\tALTER COLUMN c SET ENCODING (dict (max_size = 100))\n;\n"},
+        {"alter table user add column val int64 generated always as (key+1) stored",
+         "ALTER TABLE user\n\tADD COLUMN val int64 GENERATED ALWAYS AS (key + 1) STORED\n;\n"},
+        {"alter table user add column val int64 generated always as (key+1) virtual",
+         "ALTER TABLE user\n\tADD COLUMN val int64 GENERATED ALWAYS AS (key + 1) VIRTUAL\n;\n"},
+        {"alter table user add column val int64 generated always as (key+1)",
+         "ALTER TABLE user\n\tADD COLUMN val int64 GENERATED ALWAYS AS (key + 1)\n;\n"},
+        {"alter table user add column val int64 as (key+1) stored",
+         "ALTER TABLE user\n\tADD COLUMN val int64 AS (key + 1) STORED\n;\n"},
+        {"alter table user add val int64 GeNeRaTeD AlWaYs As (key+1) StOrEd",
+         "ALTER TABLE user\n\tADD val int64 GENERATED ALWAYS AS (key + 1) STORED\n;\n"},
+        {"alter table user add column val int64 (not null, generated always as (key+1) stored)",
+         "ALTER TABLE user\n\tADD COLUMN val int64 (NOT NULL, GENERATED ALWAYS AS (key + 1) STORED)\n;\n"},
     };
 
     TSetup setup;
@@ -1205,6 +1326,63 @@ Y_UNIT_TEST(Select) {
          "SELECT\n\t1\nUNION ALL\nSELECT\n\t2\n;\n"},
         {"select * from $user where key == 1 -- comment",
          "SELECT\n\t*\nFROM\n\t$user\nWHERE\n\tkey == 1 -- comment\n;\n"},
+    };
+
+    TSetup setup;
+    setup.Run(cases);
+}
+
+Y_UNIT_TEST(GroupingElementLists) {
+    TCases cases = {
+        {R"sql(select 1 from user group by cube (a, b))sql",
+         TrimIndent(R"sql(
+            SELECT
+                1
+            FROM
+                user
+            GROUP BY
+                CUBE (
+                    a,
+                    b
+                )
+            ;
+
+         )sql")},
+        {R"sql(select 1 from user group by rollup (a, b))sql",
+         TrimIndent(R"sql(
+            SELECT
+                1
+            FROM
+                user
+            GROUP BY
+                ROLLUP (
+                    a,
+                    b
+                )
+            ;
+
+         )sql")},
+        {R"sql(select 1 from user group by grouping sets (cube (a, b), rollup (c, d), e))sql",
+         TrimIndent(R"sql(
+            SELECT
+                1
+            FROM
+                user
+            GROUP BY
+                GROUPING SETS (
+                    CUBE (
+                        a,
+                        b
+                    ),
+                    ROLLUP (
+                        c,
+                        d
+                    ),
+                    e
+                )
+            ;
+
+         )sql")},
     };
 
     TSetup setup;
@@ -1760,52 +1938,79 @@ Y_UNIT_TEST(UnaryOp) {
 }
 
 Y_UNIT_TEST(MatchRecognize) {
-    TCases cases = {{R"(
-pragma FeatureR010="prototype";
-USE plato;
-SELECT
-    *
-FROM Input MATCH_RECOGNIZE(
-    PARTITION BY a, b, c
-    ORDER BY ts
-    MEASURES LAST(B1.ts) AS b1, LAST(B3.ts) AS b3
-    ONE ROW PER MATCH AFTER MATCH SKIP TO NEXT ROW INITIAL
-    PATTERN ( A B2 + B3 )
-    SUBSET U = (C, D), W = (Q, P)
-    DEFINE A as A, B as B
-);
-)",
-                     R"(PRAGMA FeatureR010 = 'prototype';
+    TCases cases = {
+        {TrimIndent(R"sql(
+                USE plato;
+                SELECT
+                    *
+                FROM Input MATCH_RECOGNIZE(
+                    PARTITION BY a, b, c
+                    ORDER BY ts
+                    MEASURES LAST(B1.ts) AS b1, LAST(B3.ts) AS b3
+                    ONE ROW PER MATCH AFTER MATCH SKIP TO NEXT ROW INITIAL
+                    PATTERN ( A B2 + B3 )
+                    SUBSET U = (C, D), W = (Q, P)
+                    DEFINE A as A, B as B
+                );
+        )sql"),
+         TrimIndent(R"sql(
+                USE plato;
 
-USE plato;
+                SELECT
+                    *
+                FROM
+                    Input MATCH_RECOGNIZE (
+                        PARTITION BY
+                            a,
+                            b,
+                            c
+                        ORDER BY
+                            ts
+                        MEASURES
+                            LAST(B1.ts) AS b1,
+                            LAST(B3.ts) AS b3
+                        ONE ROW PER MATCH
+                        AFTER MATCH SKIP TO NEXT ROW
+                        INITIAL PATTERN (A B2 + B3)
+                        SUBSET
+                            U = (C, D),
+                            W = (Q, P)
+                        DEFINE
+                            A AS A,
+                            B AS B
+                    )
+                ;
 
-SELECT
-    *
-FROM
-    Input MATCH_RECOGNIZE (
-        PARTITION BY
-            a,
-            b,
-            c
-        ORDER BY
-            ts
-        MEASURES
-            LAST(B1.ts) AS b1,
-            LAST(B3.ts) AS b3
-        ONE ROW PER MATCH
-        AFTER MATCH SKIP TO NEXT ROW
-        INITIAL PATTERN (A B2 + B3)
-        SUBSET
-            U = (C, D),
-            W = (Q, P)
-        DEFINE
-            A AS A,
-            B AS B
-    )
-;
-)"}};
+        )sql")},
+    };
     TSetup setup;
     setup.Run(cases);
+}
+
+Y_UNIT_TEST(MatchRecognizeSkipKeywordCase) {
+    const TString expected = TrimIndent(R"sql(
+        SELECT
+            *
+        FROM
+            plato.Input MATCH_RECOGNIZE (
+                AFTER MATCH SKIP TO NEXT ROW
+                PATTERN (a)
+                DEFINE
+                    a AS TRUE
+            )
+        ;
+
+    )sql");
+    TCases cases;
+    for (const TString& keyword : {"skip", "sKiP", "SKIP"}) {
+        TString query = "SELECT * FROM plato.Input MATCH_RECOGNIZE (AFTER MATCH {skip} TO NEXT ROW PATTERN (a) DEFINE a AS TRUE);";
+        SubstGlobal(query, "{skip}", keyword);
+        cases.emplace_back(query, expected);
+    }
+    for (bool ansiLexer : {false, true}) {
+        TSetup setup(ansiLexer);
+        setup.Run(cases);
+    }
 }
 
 Y_UNIT_TEST(CreateTableTrailingComma) {
@@ -2184,7 +2389,28 @@ Y_UNIT_TEST(Analyze) {
         {"analyze table (col1, col2, col3)",
          "ANALYZE table (col1, col2, col3);\n"},
         {"analyze table",
-         "ANALYZE table;\n"}};
+         "ANALYZE table;\n"},
+        {"analyze table (col1,col2) sample 0.05",
+         "ANALYZE table (col1, col2) SAMPLE 0.05;\n"},
+        {"analyze table sample 1",
+         "ANALYZE table SAMPLE 1;\n"},
+        {"analyze table sample (0.1/2)",
+         "ANALYZE table SAMPLE (0.1 / 2);\n"},
+        {"analyze table sample $rate",
+         "ANALYZE table SAMPLE $rate;\n"}};
+
+    TSetup setup;
+    setup.Run(cases);
+}
+
+Y_UNIT_TEST(ChecksumTable) {
+    TCases cases = {
+        {"checkSUM table my_table", "CHECKSUM TABLE my_table;\n"},
+        {"checksum table plato.`some/path` with(ALGORITHM=\"Sha256\")",
+         "CHECKSUM TABLE plato.`some/path` WITH (ALGORITHM = 'Sha256');\n"},
+        {"checksum table $table with (algorithm='CityHash128',)",
+         "CHECKSUM TABLE $table WITH (algorithm = 'CityHash128',\n);\n"},
+    };
 
     TSetup setup;
     setup.Run(cases);
@@ -2258,9 +2484,45 @@ Y_UNIT_TEST(CreateStreamingQuery) {
                     {"creAte sTReaMing qUErY If Not ExIsTs TheQuery As dO BeGin ;;\n\nInSeRT iNTo TheTable SELect 1;; eNd Do",
                      "CREATE STREAMING QUERY IF NOT EXISTS TheQuery AS DO BEGIN\nINSERT INTO TheTable\nSELECT\n\t1\n;\nEND DO;\n"},
                     {"creAte oR ReplAce sTReaMing qUErY TheQuery As dO BeGin ;;\n\nInSeRT iNTo TheTable SELect 1;; eNd Do",
-                     "CREATE OR REPLACE STREAMING QUERY TheQuery AS DO BEGIN\nINSERT INTO TheTable\nSELECT\n\t1\n;\nEND DO;\n"},
-                    {"creAte sTReaMing qUErY TheQuery wiTh (option = tRuE,nested_setting= (x=TrUe), other =(a = b, c=TrUe)) As dO BeGin ;;\n\nInSeRT iNTo TheTable SELect 1;; eNd Do",
-                     "CREATE STREAMING QUERY TheQuery WITH (\n\toption = TRUE,\n\tnested_setting = (\n\t\tx = TRUE\n\t),\n\tother = (\n\t\ta = b,\n\t\tc = TRUE\n\t)\n) AS DO BEGIN\nINSERT INTO TheTable\nSELECT\n\t1\n;\nEND DO;\n"}};
+                     "CREATE OR REPLACE STREAMING QUERY TheQuery AS DO BEGIN\nINSERT INTO TheTable\nSELECT\n\t1\n;\nEND DO;\n"}};
+
+    TSetup setup;
+    setup.Run(cases);
+}
+
+Y_UNIT_TEST(CreateStreamingQuerySettingExpressions) {
+    TCases cases = {
+        {TrimIndent(R"sql(
+            use plato;
+            $pool="my_"||"pool";
+            create streaming query MyQuery with (RUN=not true,RESOURCE_POOL=$pool,READ_FROM=CurrentUtcTimestamp( ))
+            as do begin
+                use plato;
+                insert into Output select * from Input;
+            end do;
+        )sql"),
+         TrimIndent(R"sql(
+            USE plato;
+
+            $pool = 'my_' || 'pool';
+
+            CREATE STREAMING QUERY MyQuery WITH (
+                RUN = NOT TRUE,
+                RESOURCE_POOL = $pool,
+                READ_FROM = CurrentUtcTimestamp()
+            ) AS DO BEGIN
+            USE plato;
+
+            INSERT INTO Output
+            SELECT
+                *
+            FROM
+                Input
+            ;
+            END DO;
+
+        )sql")},
+    };
 
     TSetup setup;
     setup.Run(cases);
@@ -2270,11 +2532,59 @@ Y_UNIT_TEST(AlterStreamingQuery) {
     TCases cases = {{"aLTer sTReaMing qUErY TheQuery As dO BeGin ;;\n\nInSeRT iNTo TheTable SELect 1;; eNd Do",
                      "ALTER STREAMING QUERY TheQuery AS DO BEGIN\nINSERT INTO TheTable\nSELECT\n\t1\n;\nEND DO;\n"},
                     {"aLTer sTReaMing qUErY If ExIsTs TheQuery As dO BeGin ;;\n\nInSeRT iNTo TheTable SELect 1;; eNd Do",
-                     "ALTER STREAMING QUERY IF EXISTS TheQuery AS DO BEGIN\nINSERT INTO TheTable\nSELECT\n\t1\n;\nEND DO;\n"},
-                    {"aLTer sTReaMing qUErY TheQuery sEt (option = tRuE,nested_setting= (x=TrUe), other =(a = b, c=TrUe))",
-                     "ALTER STREAMING QUERY TheQuery SET (\n\toption = TRUE,\n\tnested_setting = (\n\t\tx = TRUE\n\t),\n\tother = (\n\t\ta = b,\n\t\tc = TRUE\n\t)\n);\n"},
-                    {"aLTer sTReaMing qUErY TheQuery sEt (option = tRuE,nested_setting= (x=TrUe), other =(a = b, c=TrUe)) As dO BeGin ;;\n\nInSeRT iNTo TheTable SELect 1;; eNd Do",
-                     "ALTER STREAMING QUERY TheQuery SET (\n\toption = TRUE,\n\tnested_setting = (\n\t\tx = TRUE\n\t),\n\tother = (\n\t\ta = b,\n\t\tc = TRUE\n\t)\n) AS DO BEGIN\nINSERT INTO TheTable\nSELECT\n\t1\n;\nEND DO;\n"}};
+                     "ALTER STREAMING QUERY IF EXISTS TheQuery AS DO BEGIN\nINSERT INTO TheTable\nSELECT\n\t1\n;\nEND DO;\n"}};
+
+    TSetup setup;
+    setup.Run(cases);
+}
+
+Y_UNIT_TEST(AlterStreamingQuerySettingExpressions) {
+    TCases cases = {
+        {TrimIndent(R"sql(
+            alter streaming query MyQuery set (
+                RUN=not true,RESOURCE_POOL="my_"||"pool",
+                READ_FROM=Unwrap(CurrentUtcTimestamp( )+Interval("PT1S"))
+            );
+        )sql"),
+         TrimIndent(R"sql(
+            ALTER STREAMING QUERY MyQuery SET (
+                RUN = NOT TRUE,
+                RESOURCE_POOL = 'my_' || 'pool',
+                READ_FROM = Unwrap(CurrentUtcTimestamp() + Interval('PT1S'))
+            );
+
+        )sql")},
+        {TrimIndent(R"sql(
+            use plato;
+            $pool="my_"||"pool";
+            alter streaming query MyQuery set (RUN=not true,RESOURCE_POOL=$pool,READ_FROM=CurrentUtcTimestamp( ))
+            as do begin
+                use plato;
+                insert into Output select * from Input;
+            end do;
+        )sql"),
+         TrimIndent(R"sql(
+            USE plato;
+
+            $pool = 'my_' || 'pool';
+
+            ALTER STREAMING QUERY MyQuery SET (
+                RUN = NOT TRUE,
+                RESOURCE_POOL = $pool,
+                READ_FROM = CurrentUtcTimestamp()
+            ) AS DO BEGIN
+            USE plato;
+
+            INSERT INTO Output
+            SELECT
+                *
+            FROM
+                Input
+            ;
+            END DO;
+
+        )sql")},
+    };
 
     TSetup setup;
     setup.Run(cases);

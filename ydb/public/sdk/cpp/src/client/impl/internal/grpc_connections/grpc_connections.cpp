@@ -3,86 +3,13 @@
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/exceptions/exceptions.h>
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
+#include <ydb/public/sdk/cpp/src/client/impl/observability/metric_exporter.h>
 
 #include <string>
-#include <thread>
 #include <utility>
 
 
 namespace NYdb::inline Dev {
-
-namespace {
-    thread_local ui32 SdkResponseCallbackDepth = 0;
-
-    template<class TCallback>
-    void RunAfterCurrentSdkCallback(std::shared_ptr<TDriverStopState> stopState, TCallback&& callback) {
-        // A fresh detached thread that runs to completion and exits: deferring onto a single
-        // long-lived worker instead was tried and regressed (a permanently-blocked worker
-        // faults at process teardown). Teardown-from-callback is rare, so on-demand is fine.
-        try {
-            std::thread([stopState = std::move(stopState), callback = std::forward<TCallback>(callback)]() mutable {
-                // Wait until every in-flight SDK callback (including the one that scheduled
-                // us) has returned before touching the driver, so we never free it or join
-                // its threads from under a live callback frame.
-                if (stopState) {
-                    stopState->WaitCallbacksDrained();
-                }
-                callback();
-            }).detach();
-        } catch (...) {
-            Y_ABORT("Failed to defer YDB driver action from SDK callback thread");
-        }
-    }
-
-    TQueueClientCallbackGuardFactory MakeSdkCallbackGuardFactory(std::shared_ptr<TDriverStopState> stopState) {
-        return [stopState = std::move(stopState)] {
-            return std::make_unique<TSdkCallbackGuard>(stopState);
-        };
-    }
-
-    class TSdkQueueClientContext final : public NYdbGrpc::IQueueClientContext {
-    public:
-        TSdkQueueClientContext(IQueueClientContextPtr underlying, std::shared_ptr<TDriverStopState> stopState)
-            : Underlying_(std::move(underlying))
-            , StopState_(std::move(stopState))
-        {
-            Y_ABORT_UNLESS(Underlying_);
-            Y_ABORT_UNLESS(StopState_);
-        }
-
-        IQueueClientContextPtr CreateContext() override {
-            auto child = Underlying_->CreateContext();
-            if (!child) {
-                return nullptr;
-            }
-            return std::make_shared<TSdkQueueClientContext>(std::move(child), StopState_);
-        }
-
-        TQueueClientCallbackGuardFactory GetCallbackGuardFactory() override {
-            return MakeSdkCallbackGuardFactory(StopState_);
-        }
-
-        grpc::CompletionQueue* CompletionQueue() override {
-            return Underlying_->CompletionQueue();
-        }
-
-        bool IsCancelled() const override {
-            return Underlying_->IsCancelled();
-        }
-
-        bool Cancel() override {
-            return Underlying_->Cancel();
-        }
-
-        void SubscribeCancel(std::function<void()> callback) override {
-            Underlying_->SubscribeCancel(std::move(callback));
-        }
-
-    private:
-        IQueueClientContextPtr Underlying_;
-        std::shared_ptr<TDriverStopState> StopState_;
-    };
-}
 
 namespace {
 
@@ -101,7 +28,7 @@ TPlainStatus InitCancelledStatus() {
     return TPlainStatus(EStatus::CLIENT_CANCELLED, "Client is stopped");
 }
 
-TCredentialsWaitResult ReadyResult(const NThreading::TFuture<void>& future) {
+TCredentialsWaitResult ReadyResult(NThreading::TFuture<void> future) {
     try {
         future.GetValue();
         return {};
@@ -112,85 +39,21 @@ TCredentialsWaitResult ReadyResult(const NThreading::TFuture<void>& future) {
     }
 }
 
-bool ScheduledSuccessfully(const NThreading::TFuture<bool>& future) {
-    try {
-        return future.GetValue();
-    } catch (...) {
-        return false;
-    }
-}
-
 } // anonymous namespace
-
-bool TDriverStopState::TryEnterCallback() noexcept {
-    std::unique_lock lock(Mutex_);
-    if (Stopped_) {
-        return false;
-    }
-    ++InFlightCallbacks_;
-    return true;
-}
-
-void TDriverStopState::LeaveCallback() noexcept {
-    std::unique_lock lock(Mutex_);
-    Y_ABORT_UNLESS(InFlightCallbacks_ > 0);
-    if (--InFlightCallbacks_ == 0) {
-        Drained_.notify_all();
-    }
-}
-
-void TDriverStopState::WaitCallbacksDrained() {
-    std::unique_lock lock(Mutex_);
-    Drained_.wait(lock, [this] {
-        return InFlightCallbacks_ == 0;
-    });
-}
-
-void TDriverStopState::MarkStopped() noexcept {
-    std::unique_lock lock(Mutex_);
-    Stopped_ = true;
-    if (InFlightCallbacks_ == 0) {
-        Drained_.notify_all();
-    }
-}
-
-TSdkCallbackGuard::TSdkCallbackGuard(std::shared_ptr<TDriverStopState> stopState)
-    : StopState_(std::move(stopState))
-{
-    Entered_ = !StopState_ || StopState_->TryEnterCallback();
-    if (Entered_) {
-        ++SdkResponseCallbackDepth;
-    }
-}
-
-TSdkCallbackGuard::~TSdkCallbackGuard() {
-    if (!Entered_) {
-        return;
-    }
-
-    --SdkResponseCallbackDepth;
-
-    if (StopState_) {
-        StopState_->LeaveCallback();
-    }
-}
-
-bool TSdkCallbackGuard::IsEntered() const noexcept {
-    return Entered_;
-}
 
 NThreading::TFuture<void> TGRpcConnectionsImpl::CredentialsReadyToWaitFor(
     const TDbDriverStatePtr& dbState,
     const TRpcRequestSettings& requestSettings,
-    const IQueueClientContextPtr& context) const
+    const IQueueClientContextPtr& context,
+    NThreading::TFuture<std::string>& authInfo) const
 {
-    if (!requestSettings.UseAuth) {
+    if (!requestSettings.UseAuth || authInfo.Initialized()) {
         return {};
     }
-    auto ready = dbState->GetCredentialsReady();
-    return ready.HasValue() && !(context && context->IsCancelled())
+    authInfo = dbState->GetCredentialsProvider()->GetAuthInfoAsync();
+    return authInfo.HasValue() && !(context && context->IsCancelled())
         ? NThreading::TFuture<void>{}
-        : ready;
+        : authInfo.IgnoreResult();
 }
 
 void TGRpcConnectionsImpl::DeferUntilCredentialsReady(
@@ -199,32 +62,37 @@ void TGRpcConnectionsImpl::DeferUntilCredentialsReady(
     NThreading::TFuture<void> credentialsReady,
     TCredentialsCallback callback)
 {
+    if (!TryCreateContext(context)) {
+        callback(InitCancelledStatus());
+        return;
+    }
+
     auto cancelled = NThreading::NewPromise<void>();
     if (!credentialsReady.IsReady()) {
-        TryCreateContext(context);
-        if (context) {
-            context->SubscribeCancel([cancelled]() mutable {
-                cancelled.TrySetValue();
-            });
-        } else {
-            cancelled.SetValue();
-        }
-    } else if (context && context->IsCancelled()) {
+        context->SubscribeCancel([cancelled]() mutable {
+            cancelled.TrySetValue();
+        });
+    } else if (context->IsCancelled()) {
         cancelled.SetValue();
     }
 
     auto scheduleContext = context;
-    auto schedule = [this, scheduleContext, stopState = StopState_](TDeadline deadline) {
-        TSdkCallbackGuard guard(stopState);
-        if (!guard.IsEntered()) {
-            return NThreading::MakeFuture(false);
-        }
-        const auto now = TDeadline::Clock::now();
-        const auto timeout = deadline.GetTimePoint() <= now
-            ? TDuration::Zero()
-            : TDuration::MicroSeconds(std::chrono::duration_cast<std::chrono::microseconds>(
-                deadline.GetTimePoint() - now).count());
-        return ScheduleFuture(timeout, scheduleContext);
+    auto scheduleCallback = [this, scheduleContext, driverScope = DriverScope_]
+        (TDeadline deadline, std::function<void(bool)> callback) {
+        // Future continuations may outlive TGRpcConnectionsImpl. Acquire the guard before
+        // dereferencing this, so destruction either waits for scheduling or prevents it.
+        driverScope->RunGuarded(
+            [&] {
+                const auto now = TDeadline::Clock::now();
+                const auto timeout = deadline.GetTimePoint() <= now
+                    ? TDuration::Zero()
+                    : TDuration::MicroSeconds(std::chrono::duration_cast<std::chrono::microseconds>(
+                        deadline.GetTimePoint() - now).count());
+                // Register the callback directly on the alarm. ScheduleFuture(timeout).Subscribe(...)
+                // may run the callback inline when the future becomes ready before Subscribe().
+                ScheduleCallback(timeout, std::move(callback), scheduleContext);
+            },
+            [&] { callback(false); });
     };
 
     NThreading::TFuture<TCredentialsWaitResult> wait;
@@ -236,42 +104,32 @@ void TGRpcConnectionsImpl::DeferUntilCredentialsReady(
     } else {
         auto result = NThreading::NewPromise<TCredentialsWaitResult>();
         wait = result.GetFuture();
-        credentialsReady.Subscribe([result](const NThreading::TFuture<void>& future) mutable {
+        credentialsReady.Subscribe([result](NThreading::TFuture<void> future) mutable {
             result.TrySetValue(ReadyResult(future));
         });
-        cancelled.GetFuture().Subscribe([result](const NThreading::TFuture<void>&) mutable {
+        cancelled.GetFuture().Subscribe([result](NThreading::TFuture<void>) mutable {
             result.TrySetValue(InitCancelledStatus());
         });
         if (requestSettings.Deadline != TDeadline::Max()) {
-            try {
-                schedule(requestSettings.Deadline).Subscribe(
-                    [result](const NThreading::TFuture<bool>& future) mutable {
-                        result.TrySetValue(ScheduledSuccessfully(future)
-                            ? TPlainStatus(EStatus::CLIENT_DEADLINE_EXCEEDED,
-                                "Request deadline exceeded while waiting for credentials")
-                            : InitCancelledStatus());
-                    });
-            } catch (...) {
-                result.TrySetValue(InitCancelledStatus());
-            }
+            scheduleCallback(requestSettings.Deadline,
+                [result](bool scheduledSuccessfully) mutable {
+                    result.TrySetValue(scheduledSuccessfully
+                        ? TPlainStatus(EStatus::CLIENT_DEADLINE_EXCEEDED,
+                            "Request deadline exceeded while waiting for credentials")
+                        : InitCancelledStatus());
+                });
         }
     }
 
-    wait.Subscribe([callback = std::move(callback), schedule = std::move(schedule)]
-        (const NThreading::TFuture<TCredentialsWaitResult>& future) mutable {
-        NThreading::TFuture<bool> scheduled;
-        try {
-            scheduled = schedule(TDeadline::Now());
-        } catch (...) {
-            callback(InitCancelledStatus());
-            return;
-        }
-        scheduled.Subscribe([callback = std::move(callback), status = future.GetValue()]
-            (const NThreading::TFuture<bool>& future) mutable {
-            callback(ScheduledSuccessfully(future)
-                ? std::move(status)
-                : TCredentialsWaitResult(InitCancelledStatus()));
-        });
+    wait.Subscribe([callback = std::move(callback), scheduleCallback = std::move(scheduleCallback)]
+        (NThreading::TFuture<TCredentialsWaitResult> future) mutable {
+        scheduleCallback(TDeadline::Now(),
+            [callback = std::move(callback), status = future.GetValue()]
+            (bool scheduledSuccessfully) mutable {
+                callback(scheduledSuccessfully
+                    ? std::move(status)
+                    : TCredentialsWaitResult(InitCancelledStatus()));
+            });
     });
 }
 
@@ -284,13 +142,9 @@ bool IsTokenCorrect(const std::string& in) {
     return true;
 }
 
-std::string GetAuthInfo(TDbDriverStatePtr p) {
+std::string GetAuthInfo(NThreading::TFuture<std::string> authInfo) {
     try {
-        auto credentialsProvider = p->GetCredentialsProvider();
-        if (!credentialsProvider) {
-            throw TAuthenticationError("Credentials provider is not initialized");
-        }
-        auto token = credentialsProvider->GetAuthInfo();
+        auto token = authInfo.GetValue();
         if (!IsTokenCorrect(token)) {
             throw TAuthenticationError("token is incorrect, illegal characters found");
         }
@@ -313,8 +167,16 @@ std::string CreateSDKBuildInfo() {
     return std::string("ydb-cpp-sdk/") + GetSdkSemver();
 }
 
-std::string BuildFullBuildInfo(const IConnectionsParams& params) {
+std::string BuildFullBuildInfo(const IConnectionsParams& params, bool includeObservability) {
     auto result = CreateSDKBuildInfo();
+    if (includeObservability && params.GetTraceProvider()) {
+        result += " ydb-sdk-tracing/";
+        result += NObservability::kTracingChainVersion;
+    }
+    if (includeObservability && params.GetExternalMetricRegistry()) {
+        result += " ydb-sdk-metrics/";
+        result += NObservability::kMetricsChainVersion;
+    }
     auto extra = params.GetBuildInfoExtra();
     if (!extra.empty()) {
         result += ';';
@@ -442,7 +304,6 @@ private:
 TGRpcConnectionsImpl::TGRpcConnectionsImpl(std::shared_ptr<IConnectionsParams> params)
     : MetricRegistryPtr_(nullptr)
     , ClientThreadsNum_(params->GetClientThreadsNum())
-    , StopState_(std::make_shared<TDriverStopState>())
     , DefaultDiscoveryEndpoint_(params->GetEndpoint())
     , SslCredentials_(params->GetSslCredentials())
     , DefaultDatabase_(params->GetDatabase())
@@ -465,17 +326,27 @@ TGRpcConnectionsImpl::TGRpcConnectionsImpl(std::shared_ptr<IConnectionsParams> p
     , TcpKeepAliveSettings_(params->GetTcpKeepAliveSettings())
     , TcpNoDelay_(params->GetTcpNoDelay())
     , SocketIdleTimeout_(TDeadline::SafeDurationCast(params->GetSocketIdleTimeout()))
+    , GrpcChannelCloseTimeout_(params->GetGrpcChannelCloseTimeout())
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
     , ChannelPool_(TcpKeepAliveSettings_, params->GetSocketIdleTimeout(), TcpNoDelay_)
 #endif
     , MetricRegistry_(params->GetExternalMetricRegistry())
     , TraceProvider_(params->GetTraceProvider())
-    , BuildInfo_(BuildFullBuildInfo(*params))
+    , BuildInfoWithoutObservability_(BuildFullBuildInfo(*params, false))
+    , BuildInfo_(BuildFullBuildInfo(*params, true))
     , NetworkThreadsNum_(params->GetNetworkThreadsNum())
     , UsePerChannelTcpConnection_(params->GetUsePerChannelTcpConnection())
     , GRpcClientLow_(NetworkThreadsNum_)
     , Log(params->GetLog())
+    , DriverScope_(GetSdkRuntime().CreateDriverScope(GRpcClientLow_))
 {
+    if (MetricRegistry_) {
+        MetricExporter_ = std::make_shared<NObservability::TMetricExporter>(
+            [scope = DriverScope_](const std::function<void()>& work) {
+                scope->RunGuarded(work, [] {});
+            });
+        MetricExporter_->Start();
+    }
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
     if (SocketIdleTimeout_ != TDeadline::Duration::max()) {
         auto channelPoolUpdateWrapper = [this]
@@ -512,21 +383,11 @@ TGRpcConnectionsImpl::TGRpcConnectionsImpl(std::shared_ptr<IConnectionsParams> p
 
 TGRpcConnectionsImpl::~TGRpcConnectionsImpl() {
     Stop(true);
-    StopState_->MarkStopped();
-    StopState_->WaitCallbacksDrained();
+    DriverScope_->CloseCallbacksAndWait();
 }
 
 bool TGRpcConnectionsImpl::IsCurrentThreadInSdkCallback() noexcept {
-    return SdkResponseCallbackDepth != 0;
-}
-
-void TGRpcConnectionsImpl::DeferOrRunNow(std::shared_ptr<TDriverStopState> stopState, std::function<void()> action) {
-    if (!IsCurrentThreadInSdkCallback() && !NYdbGrpc::IsGRpcCompletionThread()) {
-        action();
-        return;
-    }
-
-    RunAfterCurrentSdkCallback(std::move(stopState), std::move(action));
+    return TDriverScope::IsCurrentThreadInCallback();
 }
 
 void TGRpcConnectionsDeleter::operator()(TGRpcConnectionsImpl* connections) const noexcept {
@@ -534,7 +395,7 @@ void TGRpcConnectionsDeleter::operator()(TGRpcConnectionsImpl* connections) cons
         return;
     }
 
-    TGRpcConnectionsImpl::DeferOrRunNow(connections->StopState_, [connections] {
+    connections->DriverScope_->DeferOrRun([connections] {
         delete connections;
     });
 }
@@ -543,7 +404,7 @@ void TGRpcConnectionsImpl::AddPeriodicTask(TPeriodicCb&& cb, TDeadline::Duration
     std::shared_ptr<IQueueClientContext> context;
     if (!TryCreateContext(context)) {
         NYdb::NIssue::TIssues issues;
-        RunGuarded(StopState_,
+        DriverScope_->RunGuarded(
             [&] { cb(std::move(issues), EStatus::CLIENT_INTERNAL_ERROR); },
             [&] { cb(std::move(issues), EStatus::CLIENT_CANCELLED); });
     } else {
@@ -557,9 +418,9 @@ void TGRpcConnectionsImpl::AddPeriodicTask(TPeriodicCb&& cb, TDeadline::Duration
 }
 
 void TGRpcConnectionsImpl::PostToResponseQueue(std::function<void()>&& f) {
-    auto stopState = StopState_;
-    ResponseQueue_->Post([f = std::move(f), stopState = std::move(stopState)]() mutable {
-        RunGuarded(stopState,
+    auto driverScope = DriverScope_;
+    ResponseQueue_->Post([f = std::move(f), driverScope = std::move(driverScope)]() mutable {
+        driverScope->RunGuarded(
             [&] { auto callback = std::move(f); callback(); },
             [] {});
     });
@@ -642,15 +503,11 @@ TDbDriverStatePtr TGRpcConnectionsImpl::GetDriverState(
 }
 
 IQueueClientContextPtr TGRpcConnectionsImpl::CreateContext() {
-    auto context = GRpcClientLow_.CreateContext();
-    if (!context) {
-        return nullptr;
-    }
-    return std::make_shared<TSdkQueueClientContext>(std::move(context), StopState_);
+    return DriverScope_->CreateContext();
 }
 
 TQueueClientCallbackGuardFactory TGRpcConnectionsImpl::GetCallbackGuardFactory() {
-    return MakeSdkCallbackGuardFactory(StopState_);
+    return DriverScope_->GetCallbackGuardFactory();
 }
 
 bool TGRpcConnectionsImpl::TryCreateContext(IQueueClientContextPtr& context) {
@@ -664,26 +521,23 @@ bool TGRpcConnectionsImpl::TryCreateContext(IQueueClientContextPtr& context) {
     return true;
 }
 
-void TGRpcConnectionsImpl::WaitIdle() {
-    GRpcClientLow_.WaitIdle();
-}
-
 void TGRpcConnectionsImpl::Stop(bool wait) {
-    auto stopState = StopState_;
+    auto driverScope = DriverScope_;
     StateTracker_.SendNotification(
         TDbDriverState::ENotifyType::STOP,
-        [stopState = std::move(stopState)](TDbDriverState::TCb& cb) {
-            TSdkCallbackGuard guard(stopState);
-            if (guard.IsEntered()) {
-                return cb();
-            }
-
-            return NThreading::MakeFuture();
+        [driverScope = std::move(driverScope)](TDbDriverState::TCb& cb) {
+            return driverScope->RunGuarded(
+                [&] { return cb(); },
+                [] { return NThreading::MakeFuture(); });
         }).Wait();
+    DriverScope_->Cancel();
     GRpcClientLow_.Stop(wait);
     if (wait) {
         StopResponseQueue();
-        StopState_->WaitCallbacksDrained();
+        DriverScope_->WaitCallbacksDrained();
+        if (MetricExporter_) {
+            MetricExporter_->Stop();
+        }
     }
 }
 
@@ -709,47 +563,51 @@ void TGRpcConnectionsImpl::SetGrpcCompressionAlgorithm(NYdbGrpc::TGRpcClientConf
     }
 }
 
-TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr dbState) {
+TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr dbState,
+    const std::string& hash, TDeadline deadline, IQueueClientContextPtr context) {
     Ydb::Discovery::ListEndpointsRequest request;
     request.set_database(TStringType{dbState->Database});
+    request.set_snapshot_hash(hash.data(), hash.size());
 
     auto promise = NThreading::NewPromise<TListEndpointsResult>();
-
-    auto extractor = [promise]
-        (google::protobuf::Any* any, TPlainStatus status) mutable {
-            Ydb::Discovery::ListEndpointsResult result;
-            if (any) {
-                any->UnpackTo(&result);
-            }
-            TListEndpointsResult val{result, status};
-            promise.SetValue(std::move(val));
-        };
+    auto extractor = [promise](google::protobuf::Any* any, TPlainStatus status) mutable {
+        Ydb::Discovery::ListEndpointsResult result;
+        if (any) {
+            any->UnpackTo(&result);
+        }
+        promise.SetValue(TListEndpointsResult{std::move(result), std::move(status)});
+    };
 
     TRpcRequestSettings rpcSettings;
-    rpcSettings.Deadline = TDeadline::AfterDuration(GET_ENDPOINTS_TIMEOUT);
+    rpcSettings.InternalDiscovery = dbState->DiscoveryMode != EDiscoveryMode::Off;
+    rpcSettings.DiscoveryLongPoll = !hash.empty();
+    rpcSettings.Deadline = deadline;
+    rpcSettings.IncludeObservabilityInBuildInfo = true;
 
     RunDeferred<Ydb::Discovery::V1::DiscoveryService, Ydb::Discovery::ListEndpointsRequest, Ydb::Discovery::ListEndpointsResponse>(
-        std::move(request),
-        extractor,
-        &Ydb::Discovery::V1::DiscoveryService::Stub::AsyncListEndpoints,
-        dbState->shared_from_this(),
-        INITIAL_DEFERRED_CALL_DELAY,
-        rpcSettings);
+        std::move(request), std::move(extractor), &Ydb::Discovery::V1::DiscoveryService::Stub::AsyncListEndpoints,
+        std::move(dbState), INITIAL_DEFERRED_CALL_DELAY, rpcSettings, std::move(context));
 
-    std::weak_ptr<TDbDriverState> weakState = dbState;
+    return promise.GetFuture();
+}
 
-    auto stopState = StopState_;
-    return promise.GetFuture().Apply([this, weakState, stopState = std::move(stopState)](NThreading::TFuture<TListEndpointsResult> future){
-        auto strong = weakState.lock();
-        auto result = future.ExtractValue();
-        TSdkCallbackGuard guard(stopState);
-        if (!guard.IsEntered()) {
-            return NThreading::MakeFuture<TListEndpointsResult>(std::move(result));
+void TGRpcConnectionsImpl::CompleteDiscovery(NThreading::TPromise<TPlainStatus> completed,
+    TPlainStatus status, NThreading::TPromise<void> ready) {
+    // Hand off via the CQ so neither callbacks nor a full response queue block discovery.
+    ScheduleCallback(TDuration::Zero(), [this, completed = std::move(completed), status = std::move(status), ready = std::move(ready)](bool ok) mutable {
+        auto deliver = [completed = std::move(completed), ready = std::move(ready)](TPlainStatus result) mutable {
+            ready.TrySetValue();
+            completed.SetValue(std::move(result));
+        };
+        if (ok) {
+            ResponseQueue_->Post([deliver = std::move(deliver), status = std::move(status), driverScope = DriverScope_]() mutable {
+                driverScope->RunGuarded(
+                    [&] { deliver(std::move(status)); },
+                    [&] { deliver(MakeClientStoppedStatus()); });
+            });
+        } else {
+            deliver(MakeClientStoppedStatus());
         }
-        if (strong && result.DiscoveryStatus.IsTransportError()) {
-            strong->StatCollector.IncDiscoveryFailDueTransportError();
-        }
-        return NThreading::MakeFuture<TListEndpointsResult>(MutateDiscovery(std::move(result), strong.get()));
     });
 }
 
@@ -832,10 +690,9 @@ const TLog& TGRpcConnectionsImpl::GetLog() const {
     return Log;
 }
 
-void TGRpcConnectionsImpl::EnqueueResponse(IObjectInQueue* action) {
-    auto stopState = StopState_;
-    ResponseQueue_->Post([action, stopState = std::move(stopState)]() {
-        RunGuarded(stopState,
+void TGRpcConnectionsImpl::EnqueueResponse(IObjectInQueue* action, bool internalDiscovery) {
+    auto deliver = [action, driverScope = DriverScope_] {
+        driverScope->RunGuarded(
             [&] { action->Process(nullptr); },
             [&] {
                 if (auto* response = dynamic_cast<TQueueResponse*>(action)) {
@@ -844,7 +701,12 @@ void TGRpcConnectionsImpl::EnqueueResponse(IObjectInQueue* action) {
                     delete action;
                 }
             });
-    });
+    };
+    if (internalDiscovery) {
+        deliver();
+    } else {
+        ResponseQueue_->Post(std::move(deliver));
+    }
 }
 
 void TGRpcConnectionsImpl::StopResponseQueue() {
@@ -853,19 +715,14 @@ void TGRpcConnectionsImpl::StopResponseQueue() {
     });
 }
 
-TCallMeta TGRpcConnectionsImpl::MakeCallMeta(const TRpcRequestSettings& requestSettings, const TDbDriverStatePtr& dbState) const {
+TCallMeta TGRpcConnectionsImpl::MakeCallMeta(const TRpcRequestSettings& requestSettings, const TDbDriverStatePtr& dbState,
+    NThreading::TFuture<std::string> authInfo) const {
     TCallMeta meta;
     meta.Timeout = requestSettings.Deadline;
-#ifndef YDB_GRPC_UNSECURE_AUTH
-    if (requestSettings.UseAuth) {
-        meta.CallCredentials = dbState->GetCallCredentials();
-    }
-#else
     auto credentialsProvider = dbState->GetCredentialsProvider();
     if (requestSettings.UseAuth && credentialsProvider && credentialsProvider->IsValid()) {
-        meta.Aux.push_back({YDB_AUTH_TICKET_HEADER, GetAuthInfo(dbState)});
+        meta.Aux.push_back({YDB_AUTH_TICKET_HEADER, GetAuthInfo(authInfo)});
     }
-#endif
     if (!requestSettings.TraceId.empty()) {
         meta.Aux.push_back({YDB_TRACE_ID_HEADER, requestSettings.TraceId});
     }
@@ -892,7 +749,9 @@ TCallMeta TGRpcConnectionsImpl::MakeCallMeta(const TRpcRequestSettings& requestS
 
     static const std::string clientPid = GetClientPIDHeaderValue();
 
-    meta.Aux.push_back({YDB_SDK_BUILD_INFO_HEADER, BuildInfo_});
+    meta.Aux.push_back({
+        YDB_SDK_BUILD_INFO_HEADER,
+        requestSettings.IncludeObservabilityInBuildInfo ? BuildInfo_ : BuildInfoWithoutObservability_});
     meta.Aux.push_back({YDB_CLIENT_PID, clientPid});
     meta.Aux.insert(meta.Aux.end(), requestSettings.Header.begin(), requestSettings.Header.end());
 

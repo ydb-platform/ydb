@@ -14,6 +14,9 @@
 #include <ydb/library/yql/dq/opt/dq_opt_stat.h>
 #include <yql/essentials/core/yql_cost_function.h>
 
+#include <util/generic/algorithm.h>
+#include <util/generic/set.h>
+
 
 namespace NYql::NDq {
 
@@ -349,6 +352,57 @@ TExprNode::TPtr MaybeAssumeChopped(TPositionHandle pos, TExprNode::TPtr sorted,
         .Build();
 }
 
+TExprNode::TPtr BuildWideSort(TPositionHandle pos, const TExprNode::TPtr& input, const TExprNode::TPtr& sortDirections,
+    const TExprNode& sortKeySelector, const TStructExprType& structType, TExprContext& ctx)
+{
+    constexpr size_t wideLimit = 101;
+    const auto keyExprs = sortKeySelector.Tail().IsList()
+        ? sortKeySelector.Tail().ChildrenList()
+        : TExprNode::TListType{sortKeySelector.TailPtr()};
+    if (structType.GetSize() + keyExprs.size() > wideLimit) {
+        return {};
+    }
+
+    const auto& selectorArg = sortKeySelector.Head().Head();
+    auto row = ctx.NewArgument(pos, "row");
+    TExprNode::TListType wideItems;
+    TExprNode::TListType wideArgs;
+    TExprNode::TListType narrowItems;
+    for (const auto* item : structType.GetItems()) {
+        auto name = ctx.NewAtom(pos, item->GetName());
+        wideItems.push_back(ctx.NewCallable(pos, "Member", {row, name}));
+        wideArgs.push_back(ctx.NewArgument(pos, "field"));
+        narrowItems.push_back(ctx.NewList(pos, {std::move(name), wideArgs.back()}));
+    }
+
+    THashSet<ui32> usedIndexes;
+    TExprNode::TListType keys;
+    for (ui32 i = 0; i < keyExprs.size(); ++i) {
+        const auto& key = keyExprs[i];
+        ui32 index = wideItems.size();
+        if (key->IsCallable("Member") && &key->Head() == &selectorArg) {
+            index = *structType.FindItem(key->Tail().Content());
+        } else {
+            wideItems.push_back(ctx.ReplaceNode(TExprNode::TPtr(key), selectorArg, row));
+            wideArgs.push_back(ctx.NewArgument(pos, "key"));
+        }
+        // WideSort rejects repeated keys
+        if (usedIndexes.insert(index).second) {
+            keys.push_back(ctx.NewList(pos, {
+                ctx.NewAtom(pos, index),
+                sortDirections->IsList() ? sortDirections->ChildPtr(i) : sortDirections}));
+        }
+    }
+
+    auto wide = ctx.NewCallable(pos, "ExpandMap", {
+        ctx.NewCallable(pos, "ToFlow", {input}),
+        ctx.NewLambda(pos, ctx.NewArguments(pos, {std::move(row)}), std::move(wideItems))});
+    auto sorted = ctx.NewCallable(pos, "WideSort", {std::move(wide), ctx.NewList(pos, std::move(keys))});
+    return ctx.NewCallable(pos, "NarrowMap", {std::move(sorted),
+        ctx.NewLambda(pos, ctx.NewArguments(pos, std::move(wideArgs)),
+            ctx.NewCallable(pos, "AsStruct", std::move(narrowItems)))});
+}
+
 template <typename TPartition>
 TExprNode::TPtr BuildSortForPartitionsByKeys(const TPartition& partition, const TExprNode::TPtr& input, TExprContext& ctx) {
     const auto pos = partition.Pos();
@@ -368,13 +422,21 @@ TExprNode::TPtr BuildSortForPartitionsByKeys(const TPartition& partition, const 
         sortKeySelector = ctx.DeepCopyLambda(keyExtractor.Ref());
     }
 
-    auto sorted = ctx.Builder(pos)
-        .Callable("Sort")
-            .Add(0, input)
-            .Add(1, std::move(sortDirections))
-            .Add(2, std::move(sortKeySelector))
-        .Seal()
-        .Build();
+    TExprNode::TPtr sorted;
+    if (const auto* itemType = GetSeqItemType(partition.Input().Ref().GetTypeAnn());
+        itemType && itemType->GetKind() == ETypeAnnotationKind::Struct)
+    {
+        sorted = BuildWideSort(pos, input, sortDirections, *sortKeySelector, *itemType->template Cast<TStructExprType>(), ctx);
+    }
+    if (!sorted) {
+        sorted = ctx.Builder(pos)
+            .Callable("Sort")
+                .Add(0, input)
+                .Add(1, std::move(sortDirections))
+                .Add(2, std::move(sortKeySelector))
+            .Seal()
+            .Build();
+    }
 
     return MaybeAssumeChopped(pos, std::move(sorted),
         keyExtractor.Body().Ref(), keyExtractor.Args().Arg(0).Ref(),
@@ -503,12 +565,31 @@ TExprBase DqBuildPartitionsStageStub(
 
     if constexpr(std::is_base_of<TCoPartitionsByKeys, TPartition>::value) {
         if (useSortForPartitionsByKeys) {
-            // Sort + AssumeChopped, then apply handler via ForwardList/ToFlow
             const auto pos = node.Pos();
-            auto sorted = BuildSortForPartitionsByKeys(partition, newPartitionsInput, ctx);
-
-            auto handlerResult = ctx.ReplaceNode(handler.Body().Ptr(), handler.Args().Arg(0).Ref(),
-                ctx.NewCallable(pos, "ForwardList", {std::move(sorted)}));
+            const bool fixedEmptyInput = typeCtx && typeCtx->FixedPartitionsByKeysAndLMapBehavior;
+            // clang-format off
+            auto stageHandler = ctx.Builder(pos)
+                .Lambda()
+                    .Param("flow")
+                    .Callable("ToFlow")
+                        .Apply(0, handler.Ref())
+                            .With(0)
+                                .Callable("ForwardList")
+                                    .Arg(0, "flow")
+                                .Seal()
+                            .Done()
+                        .Seal()
+                    .Seal()
+                .Seal().Build();
+            // clang-format on
+            if (fixedEmptyInput && !IsDepended(handler.Body().Ref(), handler.Args().Arg(0).Ref())) {
+                stageHandler = MakeFirstRowFlatMap(stageHandler, ctx);
+            } else {
+                newPartitionsInput = BuildSortForPartitionsByKeys(partition, newPartitionsInput, ctx);
+                if (fixedEmptyInput) {
+                    stageHandler = MakeSingleGroupChopper(stageHandler, ctx);
+                }
+            }
 
             auto partitionStage = Build<TDqStage>(ctx, node.Pos())
                 .Inputs()
@@ -516,7 +597,10 @@ TExprBase DqBuildPartitionsStageStub(
                     .Build()
                 .Program()
                     .Args(inputArgs)
-                    .Body(TExprBase(ctx.NewCallable(pos, "ToFlow", {std::move(handlerResult)})))
+                    .template Body<TExprApplier>()
+                        .Apply(TCoLambda(stageHandler))
+                        .With(0, TExprBase(newPartitionsInput))
+                    .Build()
                     .Build()
                 .Settings(TDqStageSettings().SetPartitionMode(TDqStageSettings::EPartitionMode::Aggregate).BuildNode(ctx, node.Pos()))
                 .Done();
@@ -849,6 +933,9 @@ TMaybeNode<TDqConnection> DqPushLambdaToStageUnionAll(const TDqConnection& conne
         .Index().Build(connection.Output().Index())
         .Done();
 
+    // Keep all consumers of the old output on the same node after the stage remap.
+    optCtx.RemapNode(connection.Output().Ref(), output.Ptr());
+
     return TDqConnection(ctx.ChangeChild(connection.Ref(), TDqConnection::idx_Output, output.Ptr()));
 }
 
@@ -1098,7 +1185,7 @@ TExprBase DqPushFlatmapToStage(TExprBase node, TExprContext& ctx, IOptimizationC
 
 template <typename BaseLMap>
 TExprBase DqPushBaseLMapToStage(TExprBase node, TExprContext& ctx, IOptimizationContext& optCtx,
-    const TParentsMap& parentsMap, bool allowStageMultiUsage = true)
+    const TParentsMap& parentsMap, bool allowStageMultiUsage, bool fixedEmptyInputBehavior)
 {
     if (!node.Maybe<BaseLMap>().Input().template Maybe<TDqCnUnionAll>()) {
         return node;
@@ -1122,7 +1209,7 @@ TExprBase DqPushBaseLMapToStage(TExprBase node, TExprContext& ctx, IOptimization
         .Args({"arg"})
         .template Body<TCoToFlow>()
             .template Input<TExprApplier>()
-                .Apply(lmap.Lambda())
+                .Apply(fixedEmptyInputBehavior ? TCoLambda(MakeNonEmptyLMapHandler(lmap.Lambda().Ptr(), ctx)) : lmap.Lambda())
                 .template With<TCoFromFlow>(0)
                     .Input("arg")
                 .Build()
@@ -1161,19 +1248,19 @@ TExprBase DqPushBaseLMapToStage(TExprBase node, TExprContext& ctx, IOptimization
 }
 
 TExprBase DqPushOrderedLMapToStage(TExprBase node, TExprContext& ctx, IOptimizationContext& optCtx,
-    const TParentsMap& parentsMap, bool allowStageMultiUsage)
+    const TParentsMap& parentsMap, bool allowStageMultiUsage, bool fixedEmptyInputBehavior)
 {
-    return DqPushBaseLMapToStage<TCoOrderedLMap>(node, ctx, optCtx, parentsMap, allowStageMultiUsage);
+    return DqPushBaseLMapToStage<TCoOrderedLMap>(node, ctx, optCtx, parentsMap, allowStageMultiUsage, fixedEmptyInputBehavior);
 }
 
 TExprBase DqPushLMapToStage(TExprBase node, TExprContext& ctx, IOptimizationContext& optCtx,
-    const TParentsMap& parentsMap, bool allowStageMultiUsage)
+    const TParentsMap& parentsMap, bool allowStageMultiUsage, bool fixedEmptyInputBehavior)
 {
-    return DqPushBaseLMapToStage<TCoLMap>(node, ctx, optCtx, parentsMap, allowStageMultiUsage);
+    return DqPushBaseLMapToStage<TCoLMap>(node, ctx, optCtx, parentsMap, allowStageMultiUsage, fixedEmptyInputBehavior);
 }
 
 template <typename BaseLMap>
-TExprBase DqBuildLMapOverMuxStageStub(TExprBase node, TExprContext& ctx, NYql::IOptimizationContext&, const NYql::TParentsMap& parentsMap) {
+TExprBase DqBuildLMapOverMuxStageStub(TExprBase node, TExprContext& ctx, NYql::IOptimizationContext&, const NYql::TParentsMap& parentsMap, bool fixedEmptyInputBehavior) {
     if (!node.Maybe<BaseLMap>()) {
         return node;
     }
@@ -1227,9 +1314,21 @@ TExprBase DqBuildLMapOverMuxStageStub(TExprBase node, TExprContext& ctx, NYql::I
             .Add(muxArgs)
             .Build()
         .Done().Ptr();
-    auto lmapLambda = ctx.DeepCopyLambda(lmap.Lambda().Ref());
-    Y_ABORT_UNLESS(lmapLambda->Child(0)->ChildrenSize() == 1, "unexpected number of arguments in lmap lambda");
-    auto newBody = ctx.ReplaceNodes(lmapLambda->Child(1), {{lmapLambda->Child(0)->Child(0), newMux}});
+    auto lmapLambda = fixedEmptyInputBehavior ? MakeNonEmptyLMapHandler(lmap.Lambda().Ptr(), ctx) : ctx.DeepCopyLambda(lmap.Lambda().Ref());
+    if (fixedEmptyInputBehavior) {
+        // clang-format off
+        newMux = ctx.Builder(node.Pos())
+            .Callable("ToStream")
+                .Add(0, std::move(newMux))
+            .Seal().Build();
+        // clang-format on
+    }
+    // clang-format off
+    auto newBody = ctx.Builder(node.Pos())
+        .Apply(*lmapLambda)
+            .With(0, std::move(newMux))
+        .Seal().Build();
+    // clang-format on
     auto lmapStage = Build<TDqStage>(ctx, lmap.Pos())
         .Inputs()
             .Add(inputConns)
@@ -1250,15 +1349,15 @@ TExprBase DqBuildLMapOverMuxStageStub(TExprBase node, TExprContext& ctx, NYql::I
 }
 
 TExprBase DqBuildOrderedLMapOverMuxStage(TExprBase node, TExprContext& ctx, IOptimizationContext& optCtx,
-    const TParentsMap& parentsMap)
+    const TParentsMap& parentsMap, bool fixedEmptyInputBehavior)
 {
-    return DqBuildLMapOverMuxStageStub<TCoOrderedLMap>(node, ctx, optCtx, parentsMap);
+    return DqBuildLMapOverMuxStageStub<TCoOrderedLMap>(node, ctx, optCtx, parentsMap, fixedEmptyInputBehavior);
 }
 
 TExprBase DqBuildLMapOverMuxStage(TExprBase node, TExprContext& ctx, IOptimizationContext& optCtx,
-    const TParentsMap& parentsMap)
+    const TParentsMap& parentsMap, bool fixedEmptyInputBehavior)
 {
-    return DqBuildLMapOverMuxStageStub<TCoLMap>(node, ctx, optCtx, parentsMap);
+    return DqBuildLMapOverMuxStageStub<TCoLMap>(node, ctx, optCtx, parentsMap, fixedEmptyInputBehavior);
 }
 
 TExprBase DqPushCombineToStage(TExprBase node, TExprContext& ctx, IOptimizationContext& optCtx,
@@ -1509,6 +1608,76 @@ TExprBase DqBuildPartitionsStage(
 )
 {
     return DqBuildPartitionsStageStub<TCoPartitionsByKeys>(std::move(node), ctx, optCtx, parentsMap, allowStageMultiUsage, typeCtx, enableShuffleElimination, useSortForPartitionsByKeys);
+}
+
+TExprBase DqNarrowPartitionsByKeysInput(TExprBase node, TExprContext& ctx, const TParentsMap& parentsMap,
+    bool allowStageMultiUsage)
+{
+    const auto partition = node.Cast<TCoPartitionsByKeys>();
+    const auto dqUnion = partition.Input().Maybe<TDqCnUnionAll>();
+    if (!dqUnion || !IsSingleConsumerConnection(dqUnion.Cast(), parentsMap, allowStageMultiUsage)) {
+        return node;
+    }
+    const auto* itemType = GetSeqItemType(partition.Input().Ref().GetTypeAnn());
+    if (!itemType || itemType->GetKind() != ETypeAnnotationKind::Struct) {
+        return node;
+    }
+    const auto& rowType = *itemType->Cast<TStructExprType>();
+    if (rowType.GetSize() < 2) {
+        return node;
+    }
+
+    const auto& stream = partition.ListHandlerLambda().Args().Arg(0).Ref();
+    const auto streamParents = parentsMap.find(&stream);
+    if (streamParents == parentsMap.end() || streamParents->second.size() != 1) {
+        return node;
+    }
+    const auto* condense = *streamParents->second.begin();
+    if (!condense->IsCallable(TCoCondense1::CallableName()) || &condense->Head() != &stream) {
+        return node;
+    }
+
+    TSet<TStringBuf> fields;
+    const auto collect = [&](const TExprNode& lambda) {
+        // DependsOn(row) has the type and value of row, so Member(DependsOn(row), ...) reads a field too.
+        return HaveFieldsSubset(lambda.TailPtr(), lambda.Head().Head(), fields, parentsMap, /*allowDependsOn=*/false);
+    };
+    const auto* switchLambda = condense->Child(TCoCondense1::idx_SwitchHandler);
+    const auto& row = switchLambda->Head().Head();
+    const auto& switchBody = switchLambda->Tail();
+    if (switchBody.IsCallable("IsKeySwitch") && &switchBody.Head() == &row && switchBody.Child(1) != &row
+        && parentsMap.at(&row).size() == 1)
+    {
+        switchLambda = switchBody.Child(2);
+    }
+    if (!collect(partition.KeySelectorLambda().Ref()) || !collect(*switchLambda)
+        || !collect(*condense->Child(TCoCondense1::idx_InitHandler))
+        || !collect(*condense->Child(TCoCondense1::idx_UpdateHandler))
+        || (partition.SortKeySelectorLambda().Maybe<TCoLambda>() && !collect(partition.SortKeySelectorLambda().Ref())))
+    {
+        return node;
+    }
+
+    if (fields.empty()) {
+        const auto& items = rowType.GetItems();
+        const auto fixed = FindIf(items, [](const TItemExprType* item) { return IsFixedSizeData(item->GetItemType()); });
+        fields.insert((fixed != items.end() ? *fixed : items.front())->GetName());
+    }
+    if (fields.size() >= rowType.GetSize()) {
+        return node;
+    }
+
+    TExprNode::TListType members;
+    for (const auto& name : fields) {
+        members.push_back(ctx.NewAtom(partition.Pos(), name));
+    }
+    return Build<TCoPartitionsByKeys>(ctx, node.Pos())
+        .InitFrom(partition)
+        .Input<TCoExtractMembers>()
+            .Input(partition.Input())
+            .Members(ctx.NewList(partition.Pos(), std::move(members)))
+            .Build()
+        .Done();
 }
 
 TExprBase DqBuildPartitionStage(
@@ -2536,7 +2705,7 @@ TExprBase DqBuildStageWithParallelConnectionForDqPureExpr(TExprBase node, TExprC
  * is needed for handling UNION ALL case, which generates top-level Extend where some arguments
  * can be pure expressions not wrapped in DqStage (e.g. ... UNION ALL SELECT 1).
  */
-TExprBase DqBuildExtendStage(TExprBase node, TExprContext& ctx, bool enableParallelUnionAllConnections) {
+TExprBase DqBuildExtendStage(TExprBase node, TExprContext& ctx, bool enableParallelUnionAllConnections, bool keepMerge) {
     if (!node.Maybe<TCoExtendBase>()) {
         return node;
     }
@@ -2544,7 +2713,7 @@ TExprBase DqBuildExtendStage(TExprBase node, TExprContext& ctx, bool enableParal
     auto extend = node.Cast<TCoExtendBase>();
     TVector<TCoArgument> inputArgs;
     TVector<TExprBase> inputConns;
-    TVector<TExprBase> extendArgs;
+    TExprNode::TListType extendArgs;
     ui32 originalDqConnectionCount = 0;
 
     for (const auto& arg: extend) {
@@ -2566,7 +2735,7 @@ TExprBase DqBuildExtendStage(TExprBase node, TExprContext& ctx, bool enableParal
 
             inputConns.push_back(dqConnection);
             inputArgs.push_back(programArg);
-            extendArgs.push_back(programArg);
+            extendArgs.push_back(programArg.Ptr());
             ++originalDqConnectionCount;
         } else if (IsDqCompletePureExpr(arg)) {
             auto newFlowArg = Build<TCoToFlow>(ctx, node.Pos())
@@ -2579,12 +2748,12 @@ TExprBase DqBuildExtendStage(TExprBase node, TExprContext& ctx, bool enableParal
                 .Done();
 
                 inputArgs.push_back(newArg);
-                extendArgs.push_back(newArg);
+                extendArgs.push_back(newArg.Ptr());
 
                 // Create a `ParallelUnionAll` connection for pure expr.
                 inputConns.push_back(DqBuildStageWithParallelConnectionForDqPureExpr(newFlowArg, ctx));
             } else {
-                extendArgs.push_back(newFlowArg);
+                extendArgs.push_back(newFlowArg.Ptr());
             }
         } else {
             return node;
@@ -2596,15 +2765,16 @@ TExprBase DqBuildExtendStage(TExprBase node, TExprContext& ctx, bool enableParal
         return node;
     }
 
+    // Keep original callable name to preserve constraints if any
+    auto newExtend = ctx.NewCallable(extend.Pos(), keepMerge && extend.Maybe<TCoMerge>() ? TCoMerge::CallableName() : TCoExtend::CallableName(), std::move(extendArgs));
+
     auto stage = Build<TDqStage>(ctx, node.Pos())
         .Inputs()
             .Add(inputConns)
             .Build()
         .Program()
             .Args(inputArgs)
-            .Body<TCoExtend>()
-                .Add(extendArgs)
-                .Build()
+            .Body(newExtend)
             .Build()
         .Settings(TDqStageSettings().BuildNode(ctx, node.Pos()))
         .Done();
@@ -3118,7 +3288,9 @@ TExprBase DqBuildJoin(
     bool shuffleElimination,
     bool shuffleEliminationWithMap,
     bool buildCollectStage,
-    bool blockHashJoinBuildSideLeft
+    bool blockHashJoinBuildSideLeft,
+    bool useScalarHashJoin,
+    bool useScalarHashJoinForMap
 ) {
     if (!node.Maybe<TDqJoin>()) {
         return node;
@@ -3132,6 +3304,7 @@ TExprBase DqBuildJoin(
 
     if (streaming) {
         useGraceCoreForMap = false;
+        useScalarHashJoinForMap = false;
     }
 
     auto joinAlgo = FromString<EJoinAlgoType>(join.JoinAlgo().StringValue());
@@ -3167,7 +3340,17 @@ TExprBase DqBuildJoin(
     }
 
     if (useHashJoin && (hashJoin == EHashJoinMode::GraceAndSelf || hashJoin == EHashJoinMode::Grace || shuffleMapJoin)) {
-        return DqBuildHashJoin(join, hashJoin, ctx, optCtx, typeCtx, shuffleElimination, shuffleEliminationWithMap, useBlockHashJoin, blockHashJoinBuildSideLeft);
+        return DqBuildHashJoin(
+            join,
+            hashJoin,
+            ctx,
+            optCtx,
+            typeCtx,
+            shuffleElimination,
+            shuffleEliminationWithMap,
+            useBlockHashJoin,
+            blockHashJoinBuildSideLeft,
+            useScalarHashJoin);
     }
 
     if (joinType == "Full"sv || joinType == "Exclusion"sv) {
@@ -3178,7 +3361,8 @@ TExprBase DqBuildJoin(
     // separate stage to receive data from both sides of join.
     // TODO: We can push MapJoin to existing stage for data query, if it doesn't have table reads. This
     //       requires some additional knowledge, probably with use of constraints.
-    return DqBuildPhyJoin(join, pushLeftStage, ctx, optCtx, useGraceCoreForMap, buildCollectStage);
+    useScalarHashJoinForMap = useScalarHashJoinForMap && DqCanUseScalarHashJoin(join, ctx);
+    return DqBuildPhyJoin(join, pushLeftStage, ctx, optCtx, useGraceCoreForMap, buildCollectStage, useScalarHashJoinForMap);
 }
 
 TExprBase DqPrecomputeToInput(const TExprBase& node, TExprContext& ctx) {
@@ -3677,6 +3861,7 @@ TMaybeNode<TExprBase> DqRewriteStreamLookupJoin(TExprBase node, TExprContext& ct
     TExprNode::TPtr isMultiget;
     TExprNode::TPtr isMultiMatches;
     TExprNode::TPtr fullscanLimit;
+    TExprNode::TPtr shuffleMode;
     if (const auto maybeOptions = join.JoinAlgoOptions()) {
         for (auto&& option: maybeOptions.Cast()) {
             auto&& name = option.Name().Value();
@@ -3690,6 +3875,8 @@ TMaybeNode<TExprBase> DqRewriteStreamLookupJoin(TExprBase node, TExprContext& ct
                 isMultiget = option.Value().Cast().Ptr();
             } else if (name == "FullscanLimit"sv) {
                 fullscanLimit = option.Value().Cast().Ptr();
+            } else if (name == "ShuffleMode"sv) {
+                shuffleMode = option.Value().Cast().Ptr();
             }
         }
     }
@@ -3736,24 +3923,28 @@ TMaybeNode<TExprBase> DqRewriteStreamLookupJoin(TExprBase node, TExprContext& ct
         .MaxCachedRows(maxCachedRows)
         .MaxDelayedRows(maxDelayedRows);
 
-    if (fullscanLimit && !isMultiMatches) { // gaps are not allowed in optional
+    // gaps are not allowed in optional (fill in reverse order)
+    if (shuffleMode && !fullscanLimit) {
+        fullscanLimit = ctx.NewCallable(pos, "Void", {});
+    }
+    if (fullscanLimit && !isMultiMatches) {
         isMultiMatches = ctx.NewAtom(pos, false);
     }
-
-    if (isMultiMatches && !isMultiget) { // ditto
+    if (isMultiMatches && !isMultiget) {
         isMultiget = ctx.NewAtom(pos, false);
     }
 
     if (isMultiget) {
         cn.IsMultiget(isMultiget);
     }
-
     if (isMultiMatches) {
         cn.IsMultiMatches(isMultiMatches);
     }
-
     if (fullscanLimit) {
         cn.FullscanLimit(fullscanLimit);
+    }
+    if (shuffleMode) {
+        cn.ShuffleMode(shuffleMode);
     }
 
     auto lambda = Build<TCoLambda>(ctx, pos)
@@ -3780,7 +3971,8 @@ TExprBase DqPushWatermarkGeneratorToStage(
     TExprBase node,
     TExprContext& ctx,
     IOptimizationContext& optCtx,
-    const TParentsMap& parentsMap
+    const TParentsMap& parentsMap,
+    bool allowStageMultiUsage
 ) {
     const auto maybeWatermarkGenerator = node.Maybe<TDqPhyWatermarkGenerator>();
     if (!maybeWatermarkGenerator) {
@@ -3794,7 +3986,7 @@ TExprBase DqPushWatermarkGeneratorToStage(
     }
     const auto connection = maybeConnection.Cast();
 
-    if (!IsSingleConsumerConnection(connection, parentsMap)) {
+    if (!IsSingleConsumerConnection(connection, parentsMap, allowStageMultiUsage)) {
         return node;
     }
 

@@ -1,10 +1,14 @@
 RECURSE(
     blobsan
     cfg
+    datashard_read_load
     disk_obliterator
+    pdisktool
     mnc
     include_sanitizer
     partcheck
+    tli_analysis
+    ydb_bench
     query_replay
     query_replay_yt
     stress_tool

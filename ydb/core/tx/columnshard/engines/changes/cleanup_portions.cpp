@@ -20,7 +20,7 @@ void TCleanupPortionsColumnEngineChanges::DoDebugString(TStringOutput& out) cons
 }
 
 void TCleanupPortionsColumnEngineChanges::DoWriteIndexOnExecute(NColumnShard::TColumnShard* self, TWriteIndexContext& context) {
-    AFL_VERIFY(FetchedDataAccessors);
+    YDB_LOG_VERIFY(FetchedDataAccessors);
     PortionsToRemove.ApplyOnExecute(self, context, *FetchedDataAccessors);
 
     THashSet<TInternalPathId> pathIds;
@@ -34,7 +34,7 @@ void TCleanupPortionsColumnEngineChanges::DoWriteIndexOnExecute(NColumnShard::TC
 
     for (auto&& p : PortionsToDrop) {
         const auto& accessor = FetchedDataAccessors->GetPortionAccessorVerified(p->GetPortionId());
-        accessor.RemoveFromDatabase(context.DBWrapper);
+        context.EngineLogs.GetGranuleVerified(p->GetPathId()).ErasePortionOnExecute(context.DBWrapper, accessor);
         accessor.FillBlobIdsByStorage(blobIdsByStorage, context.EngineLogs.GetVersionedIndex());
         pathIds.emplace(p->GetPathId());
     }

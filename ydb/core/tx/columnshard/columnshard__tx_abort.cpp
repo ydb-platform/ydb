@@ -1,5 +1,9 @@
 #include "columnshard_impl.h"
 
+#include <ydb/library/actors/core/log.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT TX_COLUMNSHARD
+
 namespace NKikimr::NColumnShard {
 
 class TTxTxAbort: public TTransactionBase<TColumnShard> {
@@ -12,7 +16,8 @@ public:
     }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
-        LOG_S_DEBUG("TTxTxAbort.Execute at tablet " << Self->TabletID());
+        YDB_LOG_DEBUG("TTxTxAbort.Execute at tablet",
+            {"tabletId", Self->TabletID()});
 
         auto txOperator = Self->ProgressTxController->GetTxOperator(TxId, ETxOperatorStatus::InProgress, /*optional*/ true);
         if (txOperator) {
@@ -23,21 +28,20 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
-        if (!DoComplete) {
-            return;
+        if (DoComplete) {
+            auto txOperator = Self->ProgressTxController->GetTxOperator(TxId, ETxOperatorStatus::Any, /*optional*/ true);
+            if (txOperator) {
+                txOperator->CompleteOnAbort(*Self, ctx);
+            }
         }
 
-        auto txOperator = Self->ProgressTxController->GetTxOperator(TxId, ETxOperatorStatus::Any, /*optional*/ true);
-        if (txOperator) {
-            txOperator->CompleteOnAbort(*Self, ctx);
-        }
-
+        // A cancel retry may arrive after the operator has been removed. Reply with the saved result in that case too.
         if (const auto* backupTx = Self->LastCompletedBackupTransactionsByTxId.FindPtr(TxId)) {
             auto event = MakeHolder<TEvColumnShard::TEvNotifyTxCompletionResult>(Self->TabletID(), TxId);
             auto& opResult = *event->Record.MutableOpResult();
             opResult = backupTx->GetOpResult();
             ctx.Send(Subscriber, event.Release(), 0, 0);
-        } else {   // for backward compatibility (remove it after stable-26.3.1)
+        } else if (DoComplete) {   // for backward compatibility (remove it after stable-26.3.1)
             auto event = MakeHolder<TEvColumnShard::TEvNotifyTxCompletionResult>(Self->TabletID(), TxId);
             auto& opResult = *event->Record.MutableOpResult();
             opResult.SetSuccess(false);

@@ -7,7 +7,8 @@
 #include <yt/yt/core/yson/producer.h>
 
 #include <yt/yt/core/misc/guid.h>
-#include <yt/yt/core/misc/mpl.h>
+#include <library/cpp/yt/mpl/concepts.h>
+#include <library/cpp/yt/mpl/type_traits.h>
 #include <yt/yt/core/misc/statistic_path.h>
 
 #include <yt/yt/core/yson/writer.h>
@@ -158,11 +159,10 @@ void Serialize(const std::array<T, N>& value, NYson::IYsonConsumer* consumer);
 template <class... T>
 void Serialize(const std::tuple<T...>& value, NYson::IYsonConsumer* consumer);
 
-// Helper struct for serializing/deserializing keys of associative containers.
-template <class T>
-struct TAssociativeContainerKeyHelper;
-
-// Any associative container (except TCompactFlatMap/TCompactSet). Keys are serialized with TAssociativeContainerKeyHelper.
+// Any associative container (except TCompactFlatMap/TCompactSet).
+// Map keys are serialized and ordered by TAssociativeContainerKeyTraits.
+// Compare must define a strict weak ordering and distinguish keys with different
+// serialized forms to keep unordered-map output deterministic.
 template <NMpl::CAssociative TContainer>
 void Serialize(const TContainer& value, NYson::IYsonConsumer* consumer);
 
@@ -283,7 +283,7 @@ void Deserialize(std::array<T, N>& value, INodePtr node);
 template <class... T>
 void Deserialize(std::tuple<T...>& value, INodePtr node);
 
-// For any associative container. Keys are serialized with TAssociativeContainerKeyHelper.
+// For any associative container. Map keys are deserialized with TAssociativeContainerKeyTraits.
 template <NMpl::CAssociative TContainer>
 void Deserialize(TContainer& mapping, INodePtr node);
 

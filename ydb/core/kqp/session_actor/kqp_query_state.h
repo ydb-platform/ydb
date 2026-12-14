@@ -1,18 +1,23 @@
 #pragma once
 
+#include <ydb/core/kqp/tracing/kqp_query_rendering.h>
+
 #include "kqp_query_stats.h"
+#include <ydb/core/kqp/common/simple/current_query_stats.h>
 #include "kqp_worker_common.h"
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/wilson/wilson_span.h>
 #include <ydb/library/actors/wilson/wilson_trace.h>
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/cputime.h>
 #include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/core/kqp/common/kqp_resolve.h>
 #include <ydb/core/kqp/common/kqp_timeouts.h>
 #include <ydb/core/kqp/common/kqp_tx.h>
-#include <ydb/core/kqp/common/kqp_user_request_context.h>
+#include <ydb/core/kqp/common/buffer/events.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/common/kqp.h>
 #include <ydb/core/kqp/common/simple/temp_tables.h>
 #include <ydb/core/kqp/compile_service/kqp_compile_service.h>
@@ -26,11 +31,9 @@
 #include <map>
 #include <memory>
 
-namespace NKikimr::NKqp {
+namespace NKikimr {
 
-namespace NWorkload {
-class IQueryClassifier;
-} // namespace NWorkload
+namespace NKqp {
 
 class TKqpQueryCache;
 
@@ -49,6 +52,9 @@ public:
 
         void SetValue(const TTxId& id);
         TTxId GetValue();
+        bool HasValue() const {
+            return Id.Defined();
+        }
 
         void Reset();
 
@@ -68,11 +74,16 @@ public:
         , ProxyRequestId(ev->Cookie)
         , ParametersSize(ev->Get()->GetParametersSize())
         , QueryPhysicalGraph(ev->Get()->GetQueryPhysicalGraph())
-        , Generation(ev->Get()->GetGeneration())
         , RequestActorId(ev->Get()->GetRequestActorId())
         , IsDocumentApiRestricted_(IsDocumentApiRestricted(ev->Get()->GetRequestType()))
         , IsWarmupCompilation_(ev->Get()->GetIsWarmupCompilation())
+        , DisablePgCompatibility_(ev->Get()->DisablePgCompatibility.value_or(
+            AppData()->FeatureFlags.GetDisablePgCompatibility()
+            && !(ev->Get()->IsInternalCall()
+                && ev->Get()->GetType() == NKikimrKqp::QUERY_TYPE_SQL_SCAN
+                && IsAnalyzeRequest(ev->Get()->GetRequestType()))))
         , StartTime(TInstant::Now())
+        , RuntimeStats(startedAt, ev->Get()->GetUserRequestContext()->CurrentQueryStatsInterval)
         , KeepSession(ev->Get()->GetKeepSession() || longSession)
         , UserToken(ev->Get()->GetUserToken())
         , UserTraceId((ev->Get()->GetUserCtx() != nullptr && ev->Get()->GetUserCtx()->GetUserTraceId()) ? ev->Get()->GetUserCtx()->GetUserTraceId().Clone() : NWilson::TTraceId())
@@ -85,10 +96,10 @@ public:
         RequestEv.reset(ev->Release().Release());
 
         if (!RequestEv->GetYdbParameters().empty()) {
-            QueryParameterTypes = std::make_shared<std::map<TString, Ydb::Type>>();
+            auto queryParameterTypes = std::make_shared<std::map<TString, Ydb::Type>>();
 
             for (const auto& [name, typedValue] : RequestEv->GetYdbParameters()) {
-                QueryParameterTypes->insert({name, typedValue.Gettype()});
+                queryParameterTypes->insert({name, typedValue.Gettype()});
 
                 if ((typedValue.type().has_list_type() || typedValue.type().has_tuple_type()) &&
                     typedValue.value().items().size() > static_cast<i32>(runtimeParameterSizeLimit))
@@ -96,6 +107,8 @@ public:
                     RuntimeParameterSizeLimitSatisfied = false;
                 }
             }
+
+            QueryParameterTypes = std::move(queryParameterTypes);
         }
 
         YQL_ENSURE(RequestEv->HasAction());
@@ -105,9 +118,15 @@ public:
         SetQueryDeadlines(tableServiceConfig, queryServiceConfig);
         KqpSessionSpan = NWilson::TSpan(
             TWilsonKqp::KqpSession, std::move(ev->TraceId),
-            "Session.query." + NKikimrKqp::EQueryAction_Name(QueryAction), NWilson::EFlags::AUTO_END);
-        if (KqpSessionSpan && AppData()) {
-            KqpSessionSpan.Attribute("database", AppData()->TenantName);
+            QueryTraceSpanName(QueryAction), NWilson::EFlags::AUTO_END);
+        AddQueryTraceAttributes(KqpSessionSpan, QueryType, QueryAction,
+            Database ? Database : AppData()->TenantName, RequestEv->GetQuery());
+        AddQuerySessionTraceAttributes(KqpSessionSpan, sessionId,
+            RequestEv->HasTxControl() ? &RequestEv->GetTxControl() : nullptr);
+        KqpSessionSpan.Attribute("ydb.actor.type", TString("TKqpSessionActor"));
+        if (KqpSessionSpan) {
+            const auto fallback = FallbackQueryTraceName(QueryType, QueryAction);
+            TraceDescription = {fallback, fallback};
         }
         if (IS_INFO_LOG_ENABLED(NKikimrServices::TLI)) {
             if (KqpSessionSpan) {
@@ -126,7 +145,12 @@ public:
         UserRequestContext->PoolId = RequestEv->GetPoolId();
         UserRequestContext->PoolConfig = RequestEv->GetPoolConfig();
         UserRequestContext->DatabaseId = RequestEv->GetDatabaseId();
-        QueryClassifier = RequestEv->GetWmQueryClassifier();
+        UserRequestContext->UseBatchPool = IsAnalyzeRequest(RequestEv->GetRequestType())
+            || (RequestEv->IsInternalCall()
+                && RequestEv->GetRequestType() == NRequestTypes::ChecksumTable
+                && (QueryType == NKikimrKqp::QUERY_TYPE_SQL_DML
+                    || QueryType == NKikimrKqp::QUERY_TYPE_PREPARED_DML
+                    || QueryType == NKikimrKqp::QUERY_TYPE_AST_DML));
 
         if (RequestEv->GetSaveQueryPhysicalGraph() && !QueryPhysicalGraph) {
             YQL_ENSURE(QueryType == NKikimrKqp::EQueryType::QUERY_TYPE_SQL_GENERIC_SCRIPT);
@@ -141,6 +165,7 @@ public:
     // this counter may be used as a cookie by a session actor to reject events
     // with cookie less than current QueryId.
     ui64 QueryId = 0;
+    TMaybe<TRowVersion> ExternalMvccVersion;
     ui64 QuerySpanId = 0;
     TString Database;
     TMaybe<TString> ApplicationName;
@@ -149,9 +174,9 @@ public:
     TActorId Sender;
     ui64 ProxyRequestId = 0;
     std::unique_ptr<TEvKqp::TEvQueryRequest> RequestEv;
-    std::shared_ptr<NWorkload::IQueryClassifier> QueryClassifier;
     ui64 ParametersSize = 0;
     TPreparedQueryHolder::TConstPtr PreparedQuery;
+    TString QueryTextForLogging;
     TKqpCompileResult::TConstPtr CompileResult;
     TVector<NKikimrKqp::TParameterDescription> ResultParams;
     TKqpStatsCompile CompileStats;
@@ -161,7 +186,6 @@ public:
     NKikimrKqp::EQueryType QueryType;
     bool SaveQueryPhysicalGraph = false;
     std::shared_ptr<const NKikimrKqp::TQueryPhysicalGraph> QueryPhysicalGraph;
-    const i64 Generation = 0;
 
     TActorId RequestActorId;
 
@@ -169,11 +193,13 @@ public:
     TIntrusivePtr<TUserRequestContext> UserRequestContext;
     bool IsDocumentApiRestricted_ = false;
     bool IsWarmupCompilation_ = false;
+    const bool DisablePgCompatibility_;
 
     TInstant StartTime;
     TInstant ContinueTime;
     NYql::TKikimrQueryDeadlines QueryDeadlines;
     TKqpQueryStats QueryStats;
+    TCurrentQueryStatsPublisher RuntimeStats;
     TString QueryAst;
     bool KeepSession = false;
     TIntrusiveConstPtr<NACLib::TUserToken> UserToken;
@@ -186,17 +212,22 @@ public:
 
     NLWTrace::TOrbit Orbit;
     NWilson::TSpan KqpSessionSpan;
+    NWilson::TSpan AdmissionSpan;
+    NWilson::TSpan AcquireSnapshotSpan;
+    TQueryTraceDescription TraceDescription;
     ETableReadType MaxReadType = ETableReadType::Other;
 
     TQueryTxId TxId; // User tx
     bool Commit = false;
     bool Commited = false;
 
+    std::optional<TCommitTimestamp> CommitTimestamp;
+
     NTopic::TTopicOperations TopicOperations;
     TDuration CpuTime;
     std::optional<NCpuTime::TCpuTimer> CurrentTimer;
 
-    std::shared_ptr<std::map<TString, Ydb::Type>> QueryParameterTypes;
+    std::shared_ptr<const std::map<TString, Ydb::Type>> QueryParameterTypes;
 
     TKqpTempTablesState::TConstPtr TempTablesState;
     TMaybe<TActorId> PoolHandlerActor;
@@ -210,11 +241,7 @@ public:
 
     NYql::TIssues Issues;
 
-    TVector<TQueryAst> Statements;
-    TMaybe<TQueryTxId> ImplicitTxId = {}; // Implicit tx for all statements
-    ui32 CurrentStatementId = 0;
-    ui32 StatementResultIndex = 0;
-    ui32 StatementResultSize = 0;
+    TMaybe<TQueryTxId> ImplicitTxId = {}; // Implicit tx for the query
 
     TMaybe<TString> CommandTagName;
     THashSet<ui32> ParticipantNodes;
@@ -224,6 +251,10 @@ public:
     i32 RuntimeParameterSizeLimit = 0;
     bool RuntimeParameterSizeLimitSatisfied = false;
 
+
+    bool GetDisablePgCompatibility() const {
+        return DisablePgCompatibility_;
+    }
 
     bool IsLocalExecution(ui32 nodeId) const {
         if (RequestEv->GetRequestCtx() == nullptr) {
@@ -251,6 +282,10 @@ public:
         return RequestEv->GetQuery();
     }
 
+    bool UsedNewRbo() const {
+        return CompileResult && CompileResult->UsedNewRbo;
+    }
+
     const TString& GetPreparedQuery() const {
         return RequestEv->GetPreparedQuery();
     }
@@ -267,7 +302,7 @@ public:
         return RequestEv->GetRequestType();
     }
 
-    std::shared_ptr<std::map<TString, Ydb::Type>> GetQueryParameterTypes() const {
+    std::shared_ptr<const std::map<TString, Ydb::Type>> GetQueryParameterTypes() const {
         return QueryParameterTypes;
     }
 
@@ -360,6 +395,13 @@ public:
                 if (input.GetTypeCase() == NKqpProto::TKqpPhyConnection::kSequencer) {
                     addTable(input.GetSequencer().GetTable());
                 }
+
+                if (input.HasVectorSearch()) {
+                    const auto& vectorSearch = input.GetVectorSearch();
+                    addTable(vectorSearch.GetTable());
+                    addTable(vectorSearch.GetLevelTable());
+                    addTable(vectorSearch.GetPostingTable());
+                }
             }
 
             for (const auto& source : stage.GetSources()) {
@@ -378,13 +420,19 @@ public:
                     for (const auto& indexTable : fullText.GetIndexTables()) {
                         addTable(indexTable.GetTable());
                     }
+                    // In rowid mode the plan also pins the schema version of the unique secondary
+                    // index impl table used to resolve __ydb_row_id -> PK (see TUniqueIndexReader).
+                    // It is not part of the fulltext index's own impl tables, and it advances
+                    // independently, so track it as well.
+                    if (fullText.HasUniqueIndexImplTable()) {
+                        addTable(fullText.GetUniqueIndexImplTable().GetTable());
+                    }
                 }
             }
 
-            auto fillFromSink = [&addTable](const auto& sink) {
-                YQL_ENSURE(sink.GetInternalSink().GetSettings().template Is<NKikimrKqp::TKqpTableSinkSettings>());
-                NKikimrKqp::TKqpTableSinkSettings settings;
-                YQL_ENSURE(sink.GetInternalSink().GetSettings().UnpackTo(&settings), "Failed to unpack settings");
+            auto fillFromSink = [&addTable](const NKqpProto::TKqpInternalSink& sink) {
+                YQL_ENSURE(sink.HasTableSinkSettings());
+                const auto& settings = sink.GetTableSinkSettings();
                 addTable(settings.GetTable());
                 for (const auto& index : settings.GetIndexes()) {
                     addTable(index.GetTable());
@@ -393,13 +441,13 @@ public:
 
             for (const auto& sink : stage.GetSinks()) {
                 if (sink.GetTypeCase() == NKqpProto::TKqpSink::kInternalSink) {
-                    fillFromSink(sink);
+                    fillFromSink(sink.GetInternalSink());
                 }
             }
 
             for (const auto& transform : stage.GetOutputTransforms()) {
                 if (transform.GetTypeCase() == NKqpProto::TKqpOutputTransform::kInternalSink) {
-                    fillFromSink(transform);
+                    fillFromSink(transform.GetInternalSink());
                 }
             }
         }
@@ -411,7 +459,7 @@ public:
         }
     }
 
-    void FillViews(const google::protobuf::RepeatedPtrField< ::NKqpProto::TKqpTableInfo>& views);
+    void FiilTablesAndViews(const google::protobuf::RepeatedPtrField< ::NKqpProto::TKqpTableInfo>& infos);
 
     bool NeedCheckTableVersions() const {
         return CompileStats.FromCache;
@@ -420,7 +468,7 @@ public:
     TString ExtractQueryText() const {
         if (CompileResult) {
             if (CompileResult->Query) {
-                return CompileResult->Query->Text;
+                return CompileResult->Query->Text();
             }
             return {};
         }
@@ -503,6 +551,12 @@ public:
 
     bool ShouldAcquireLocks(const TKqpPhyTxHolder::TConstPtr& tx) {
         Y_UNUSED(tx);
+        YDB_LOG_ENSURE(UserRequestContext);
+        if (UserRequestContext->IsStreamingQuery) {
+            // Streaming queries are long-running: held-open read locks would be
+            // broken by any concurrent write and abort the query.
+            return false;
+        }
         if (*TxCtx->EffectiveIsolationLevel != NKqpProto::ISOLATION_LEVEL_SERIALIZABLE &&
                 *TxCtx->EffectiveIsolationLevel != NKqpProto::ISOLATION_LEVEL_STRICT_SERIALIZABLE &&
                 *TxCtx->EffectiveIsolationLevel != NKqpProto::ISOLATION_LEVEL_SNAPSHOT_RW &&
@@ -515,7 +569,7 @@ public:
             return false;
         }
 
-        AFL_ENSURE(!TxCtx->TxManager->BrokenLocks());
+        YDB_LOG_ENSURE(!TxCtx->TxManager->BrokenLocks());
         if (TxCtx->LockHandle.GetLockId() && !TxCtx->TxManager->GetLockIssue()) {
             return true;  // Continue to acquire locks
         }
@@ -581,28 +635,7 @@ public:
     }
 
     NKqpProto::EIsolationLevel GetIsolationLevel(TKqpTransactionContext* txCtx = nullptr) const;
-
-    bool ProcessingLastStatement() const {
-        return CurrentStatementId + 1 >= Statements.size();
-    }
-
-    void PrepareCurrentStatement() {
-        QueryData = std::make_shared<TQueryData>(TxCtx->TxAlloc);
-        PreparedQuery = {};
-        CompileResult = {};
-        CurrentTx = 0;
-        TableVersions = {};
-        MaxReadType = ETableReadType::Other;
-        TopicOperations = {};
-        ReplayMessage = {};
-    }
-
-    void PrepareNextStatement() {
-        CurrentStatementId++;
-        StatementResultIndex += StatementResultSize;
-        StatementResultSize = 0;
-        PrepareCurrentStatement();
-    }
+    bool UsePessimisticLocks(TKqpTransactionContext* txCtx) const;
 
     // validate the compiled query response and ensure that all table versions are not
     // changed since the last compilation.
@@ -613,25 +646,34 @@ public:
     // same the context of the compiled query to the query state.
     bool SaveAndCheckCompileResult(TKqpCompileResult::TConstPtr compileResult);
     bool SaveAndCheckCompileResult(TEvKqp::TEvCompileResponse* ev);
-    bool SaveAndCheckParseResult(TEvKqp::TEvParseResponse&& ev);
     bool SaveAndCheckSplitResult(TEvKqp::TEvSplitResponse* ev);
+
+    // A physical graph and a prepared query are served without a key.
+    bool NeedQueryId() const;
+    TMaybe<TKqpQueryId> BuildQueryId(const TKqpEncodedGUC& encodedGUCSettings, TKqpTransactionContext* txCtx) const;
+
+    struct TCacheLookup {
+        TMaybe<TString> Uid;
+        bool KeepInCache = false;
+    };
+    TCacheLookup GetCacheLookup(const TMaybe<TKqpQueryId>& query) const;
 
     bool TryGetFromCache(
         TKqpQueryCache& cache,
-        const TGUCSettings::TPtr& gUCSettingsPtr,
+        TMaybe<TKqpQueryId>& query,
         TIntrusivePtr<TKqpCounters>& counters,
         const TActorId& sender,
-        TKqpTransactionContext* txCtx = nullptr,
         EWarmupAttributionMode warmupAttribution = EWarmupAttributionMode::None);
 
     // build the compilation request.
-    std::unique_ptr<TEvKqp::TEvCompileRequest> BuildCompileRequest(std::shared_ptr<std::atomic<bool>> cookie, const TGUCSettings::TPtr& gUCSettingsPtr, TKqpTransactionContext* txCtx = nullptr);
+    std::unique_ptr<TEvKqp::TEvCompileRequest> BuildCompileRequest(std::shared_ptr<std::atomic<bool>> cookie,
+        const TGUCSettings::TPtr& gUCSettingsPtr, TMaybe<TKqpQueryId> query, TKqpTransactionContext* txCtx = nullptr);
     // TODO(gvit): get rid of code duplication in these requests,
     // use only one of these requests.
-    std::unique_ptr<TEvKqp::TEvRecompileRequest> BuildReCompileRequest(std::shared_ptr<std::atomic<bool>> cookie, const TGUCSettings::TPtr& gUCSettingsPtr, TKqpTransactionContext* txCtx = nullptr);
+    std::unique_ptr<TEvKqp::TEvRecompileRequest> BuildReCompileRequest(std::shared_ptr<std::atomic<bool>> cookie, const TGUCSettings::TPtr& gUCSettingsPtr, TMaybe<TKqpQueryId> query, TKqpTransactionContext* txCtx = nullptr);
 
-    std::unique_ptr<TEvKqp::TEvCompileRequest> BuildSplitRequest(std::shared_ptr<std::atomic<bool>> cookie, const TGUCSettings::TPtr& gUCSettingsPtr);
-    std::unique_ptr<TEvKqp::TEvCompileRequest> BuildCompileSplittedRequest(std::shared_ptr<std::atomic<bool>> cookie, const TGUCSettings::TPtr& gUCSettingsPtr, TKqpTransactionContext* txCtx = nullptr);
+    std::unique_ptr<TEvKqp::TEvCompileRequest> BuildSplitRequest(std::shared_ptr<std::atomic<bool>> cookie, const TGUCSettings::TPtr& gUCSettingsPtr, const TKqpEncodedGUC& encodedGUCSettings);
+    std::unique_ptr<TEvKqp::TEvCompileRequest> BuildCompileSplittedRequest(std::shared_ptr<std::atomic<bool>> cookie, const TGUCSettings::TPtr& gUCSettingsPtr, const TKqpEncodedGUC& encodedGUCSettings, TKqpTransactionContext* txCtx = nullptr);
 
     bool ProcessingLastStatementPart();
     bool PrepareNextStatementPart();
@@ -651,6 +693,13 @@ public:
         }
 
         return cStats;
+    }
+
+    bool GetCollectAffectedRows() const {
+        // Ignore the flag when stats are not collected at all: shards would
+        // pay the extra precharge/RowExists overhead for a discarded result.
+        return RequestEv->GetCollectAffectedRows()
+            && GetStatsMode() != Ydb::Table::QueryStatsCollection::STATS_COLLECTION_NONE;
     }
 
     bool ReportStats() const {
@@ -712,5 +761,6 @@ public:
 
 };
 
+} //namespace NKqp
 
-}
+} //namespace NKikimr

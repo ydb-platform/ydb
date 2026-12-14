@@ -1,9 +1,7 @@
 #include "cdc_stream_heartbeat.h"
 #include "datashard_impl.h"
 
-#define LOG_D(stream) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::TX_DATASHARD, "[CdcStreamHeartbeat] " << stream)
-#define LOG_I(stream) LOG_INFO_S(*TlsActivationContext, NKikimrServices::TX_DATASHARD, "[CdcStreamHeartbeat] " << stream)
-#define LOG_W(stream) LOG_WARN_S(*TlsActivationContext, NKikimrServices::TX_DATASHARD, "[CdcStreamHeartbeat] " << stream)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
 
 namespace NKikimr::NDataShard {
 
@@ -31,15 +29,16 @@ public:
     }
 
     TTxType GetTxType() const override { return TXTYPE_CDC_STREAM_EMIT_HEARTBEATS; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
-        if (Self->State != TShardState::Ready) {
+        if (Self->State != TShardState::Ready || Self->DatabaseFreeze.GetStage() >= NKikimrTxDataShard::TDatabaseFreezeState::DRAIN_CDC) {
             return true;
         }
 
-        LOG_I("Emit change records"
-            << ": edge# " << Edge
-            << ", at tablet# " << Self->TabletID());
+        YDB_LOG_INFO("[CdcStreamHeartbeat] Emitting CDC stream heartbeat change records",
+            {"edge", Edge},
+            {"tabletId", Self->TabletID()});
 
         NIceDb::TNiceDb db(txc.DB);
         const auto heartbeats = Self->GetCdcStreamHeartbeatManager().EmitHeartbeats(txc.DB, Edge);
@@ -64,7 +63,7 @@ public:
                 .Step = record.GetStep(),
                 .TxId = record.GetTxId(),
                 .PathId = record.GetPathId(),
-                .BodySize = record.GetBody().size(),
+                .BodySize = record.GetBodySize(),
                 .TableId = record.GetTableId(),
                 .SchemaVersion = record.GetSchemaVersion(),
             });
@@ -74,8 +73,9 @@ public:
     }
 
     void Complete(const TActorContext&) override {
-        LOG_I("Enqueue " << ChangeRecords.size() << " change record(s)"
-            << ": at tablet# " << Self->TabletID());
+        YDB_LOG_INFO("[CdcStreamHeartbeat] Enqueuing CDC stream heartbeat change records",
+            {"changeRecordsCount", ChangeRecords.size()},
+            {"tabletId", Self->TabletID()});
         Self->EnqueueChangeRecords(std::move(ChangeRecords));
         Self->EmitHeartbeats();
     }
@@ -83,10 +83,10 @@ public:
 }; // TTxCdcStreamEmitHeartbeats
 
 void TDataShard::EmitHeartbeats() {
-    LOG_D("Emit heartbeats"
-        << ": at tablet# " << TabletID());
+    YDB_LOG_DEBUG("[CdcStreamHeartbeat] Scheduling CDC stream heartbeat emission",
+        {"tabletId", TabletID()});
 
-    if (State != TShardState::Ready) {
+    if (State != TShardState::Ready || DatabaseFreeze.GetStage() >= NKikimrTxDataShard::TDatabaseFreezeState::DRAIN_CDC) {
         return;
     }
 
@@ -256,6 +256,25 @@ THashMap<TPathId, TCdcStreamHeartbeatManager::THeartbeatInfo> TCdcStreamHeartbea
     return heartbeats;
 }
 
+THashMap<TPathId, TCdcStreamHeartbeatManager::THeartbeatInfo> TCdcStreamHeartbeatManager::EmitFinalHeartbeats(
+        NTable::TDatabase& db, const TRowVersion& edge)
+{
+    NIceDb::TNiceDb nicedb(db);
+    THashMap<TPathId, THeartbeatInfo> result;
+    for (auto& [streamId, info] : CdcStreams) {
+        if (info.Last < edge) {
+            info.Last = edge;
+            PersistUpdate(nicedb, info.TablePathId, streamId, info);
+            result.emplace(streamId, info);
+        }
+    }
+    Schedule.clear();
+    for (const auto& [streamId, info] : CdcStreams) {
+        Schedule.emplace(streamId, NextVersion(info.Last, info.Interval));
+    }
+    return result;
+}
+
 void TCdcStreamHeartbeatManager::PersistUpdate(NIceDb::TNiceDb& db,
         const TPathId& tablePathId, const TPathId& streamPathId, const THeartbeatInfo& info)
 {
@@ -279,3 +298,6 @@ void TCdcStreamHeartbeatManager::PersistRemove(NIceDb::TNiceDb& db,
 }
 
 }
+
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

@@ -57,12 +57,20 @@ namespace NKikimr {
             // do nothing by default, all work is done in template specialization for logo blobs
         }
 
-        // Transforms record according to the built handoff map. It returns item we need to write, pointer is
-        // valid until next call. Nullptr indicates that item is to be removed completely.
+        // Apply the current key's deletion mask to the record being written.
         void Transform(const TKey& /*key*/, TMemRec& /*memRec*/, TDataMerger& dataMerger) {
             // do nothing by default, all work is done in template specialization for logo blobs
-            Counter++;
             Y_VERIFY_DEBUG_S(dataMerger.Empty(), HullCtx->VCtx->VDiskLogPrefix);
+        }
+
+        // Advance once per input key, including keys dropped by GC.
+        void Next() {
+            ++Counter;
+        }
+
+        // Rewind for the write pass after planning.
+        void RestartTransform() {
+            Counter = 0;
         }
 
     private:
@@ -71,7 +79,7 @@ namespace NKikimr {
         const bool RunHandoff;
         const TActorId SkeletonId;
 
-        std::vector<ui8> DelMap;
+        std::vector<NMatrix::TVectorType::TRaw> DelMap;
         size_t Counter = 0;
         TStat Stat;
     };
@@ -79,8 +87,6 @@ namespace NKikimr {
     template<>
     inline void THandoffMap<TKeyLogoBlob, TMemRecLogoBlob>::Transform(const TKeyLogoBlob& key, TMemRecLogoBlob& memRec,
             TDataMerger& dataMerger) {
-        Y_DEFER { Counter++; };
-
         if (!RunHandoff) {
             return;
         }
@@ -125,14 +131,9 @@ namespace NKikimr {
 
         if (RunHandoff) {
 
-            auto newItem = [this] (const TIterator& /*subsIt*/, const TIndexRecordMerger& /*subsMerger*/) {
+            auto doMerge = [this](const TKeyLogoBlob& key, const TIndexRecordMerger&, const TIndexRecordMerger& dbMerger) {
                 Stat.ItemsTotal++;
-            };
-
-            auto doMerge = [this] (const TIterator& /*subsIt*/, const TLevelIt& dbIt,
-                                   const TIndexRecordMerger& /*subsMerger*/, const TIndexRecordMerger& dbMerger) {
-                // check ingress
-                TLogoBlobID id(dbIt.GetCurKey().LogoBlobID());
+                const TLogoBlobID& id = key.LogoBlobID();
                 TIngress globalIngress = dbMerger.GetMemRec().GetIngress();
                 auto del = globalIngress.GetVDiskHandoffDeletedVec(Top.get(), HullCtx->VCtx->ShortSelfVDisk, id) & globalIngress.LocalParts(Top->GType);
                 DelMap.push_back(del.Raw());
@@ -152,8 +153,7 @@ namespace NKikimr {
             // for the whole level index
             TLevelIt dbIt(HullCtx, std::addressof(levelSnap)); // addressof instead of "&" fixes ICE for MSVC (CROWDFUNDING-8)
 
-            MergeIteratorWithWholeDb<TIterator, TLevelIt, TIndexRecordMerger>(Top->GType, subsIt, dbIt,
-                                                                              newItem, doMerge, crash);
+            MergeIteratorWithWholeDb<TIndexRecordMerger>(Top->GType, subsIt, dbIt, doMerge, crash);
         }
 
         YDB_LOG_INFO_CTX_COMP(*TlsActivationContext, NKikimrServices::BS_HANDOFF, VDISKP(HullCtx->VCtx->VDiskLogPrefix, "THandoffMap: map build: %s", Stat.ToStringBuildPlanStat().data()));

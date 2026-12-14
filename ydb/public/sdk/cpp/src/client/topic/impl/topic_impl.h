@@ -13,6 +13,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
 #include <ydb/public/api/grpc/ydb_topic_v1.grpc.pb.h>
+#include <google/protobuf/util/time_util.h>
 
 namespace NYdb::inline Dev::NTopic {
 struct TOffsetsRange {
@@ -288,6 +289,32 @@ public:
             TRpcRequestSettings::Make(settings));
     }
 
+    TAsyncStatus ResetOffset(const std::string& path, const std::string& consumerName,
+        const TResetOffsetSettings& settings)
+    {
+        Ydb::Topic::ResetOffsetRequest request = MakeOperationRequest<Ydb::Topic::ResetOffsetRequest>(settings);
+        request.set_path(TStringType{path});
+        request.set_consumer(TStringType{consumerName});
+        switch (settings.Position_) {
+            case TResetOffsetSettings::EPosition::Earliest:
+                request.mutable_earliest();
+                break;
+            case TResetOffsetSettings::EPosition::Latest:
+                request.mutable_latest();
+                break;
+            case TResetOffsetSettings::EPosition::FromWrittenAt:
+                *request.mutable_from_written_at()->mutable_written_at() =
+                    ::google::protobuf::util::TimeUtil::MillisecondsToTimestamp(settings.FromWrittenAt_.MilliSeconds());
+                break;
+            case TResetOffsetSettings::EPosition::Unspecified:
+                break;
+        }
+        return RunSimple<Ydb::Topic::V1::TopicService, Ydb::Topic::ResetOffsetRequest, Ydb::Topic::ResetOffsetResponse>(
+            std::move(request),
+            &Ydb::Topic::V1::TopicService::Stub::AsyncResetOffset,
+            TRpcRequestSettings::Make(settings));
+    }
+
     TAsyncStatus UpdateOffsetsInTransaction(const TTransactionId& tx,
                                             const std::vector<TTopicOffsets>& topics,
                                             const std::string& consumerName,
@@ -334,7 +361,7 @@ public:
         return std::make_shared<TTypedProducer<T>>(producer);
     }
 
-    std::shared_ptr<IWriteSession> CreateWriteSession(const TWriteSessionSettings& settings);
+    std::shared_ptr<IWriteSession> CreateWriteSession(const TWriteSessionSettings& settings, bool closeOnInactivePartition = false);
 
     using IReadSessionConnectionProcessorFactory =
         ISessionConnectionProcessorFactory<Ydb::Topic::StreamReadMessage::FromClient,

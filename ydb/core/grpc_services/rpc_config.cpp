@@ -3,6 +3,7 @@
 #include <ydb/library/yaml_config/tools/util/defaults.h>
 #include <ydb/library/yaml_config/public/yaml_config.h>
 #include <ydb/library/yaml_config/yaml_config.h>
+#include <ydb/library/yaml_json/yaml_to_json.h>
 #include "rpc_config_base.h"
 
 #include <ydb/core/base/path.h>
@@ -14,6 +15,8 @@
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
 #include <ydb/library/services/services.pb.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::GRPC_SERVER
 
 namespace {
 
@@ -124,13 +127,18 @@ bool ConvertGetConfigToFetchConfigResult(
             default:
                 // Any other value that comes from a newer Console is skipped with a warning
                 // so we don't fail on forward-compatible additions
-                ALOG_NOTICE(NKikimrServices::GRPC_SERVER,
-                    "Convert Ydb::DynamicConfig::ConfigIdentity to Ydb::Config::FetchConfigResult: "
-                    << "skipped unknown config identity '" << DescribeConfigIdentity(srcIdentity) << "'" );
+                YDB_LOG_NOTICE("Convert Ydb::DynamicConfig::ConfigIdentity to Ydb::Config::FetchConfigResult: skipped unknown config identity",
+                    {"srcIdentity", DescribeConfigIdentity(srcIdentity)});
                 break;
         }
     }
     return true;
+}
+
+bool IsDomainDatabaseOrEmpty(const TMaybe<TString>& databaseName) {
+    return !databaseName || databaseName->empty()
+        || NKikimr::CanonizePath(*databaseName)
+            == NKikimr::CanonizePath(NKikimr::AppData()->DomainsInfo->Domain->Name);
 }
 
 } // namespace
@@ -227,7 +235,15 @@ void CopyFromConfigResponse(const NKikimrBlobStorage::TConfigResponse &from, Ydb
             newDrive->set_shared_with_os(drive.GetSharedWithOs());
             newDrive->set_read_centric(drive.GetReadCentric());
             newDrive->set_kind(drive.GetKind());
-            newDrive->set_expected_slot_count(hostConfig.GetDefaultHostPDiskConfig().GetExpectedSlotCount());
+            const auto& pdiskConfig = drive.HasPDiskConfig()
+                ? drive.GetPDiskConfig()
+                : hostConfig.GetDefaultHostPDiskConfig();
+            if (pdiskConfig.GetExpectedSlotSize()) {
+                newDrive->set_expected_slot_size(pdiskConfig.GetExpectedSlotSize());
+                newDrive->set_max_slots(pdiskConfig.GetMaxSlots());
+            } else {
+                newDrive->set_expected_slot_count(pdiskConfig.GetExpectedSlotCount());
+            }
         }
     }
     auto boxes = boxStatus.GetBox();
@@ -286,6 +302,13 @@ public:
                   NKikimrIssues::TIssuesIds::ACCESS_DENIED, self->ActorContext());
             return;
         }
+        if (!IsDomainDatabaseOrEmpty(Request_->GetDatabaseName())) {
+            self->Reply(Ydb::StatusIds::BAD_REQUEST,
+                "Cluster configuration replacement cannot be performed on a tenant database. "
+                "Specify the domain database or omit the database.",
+                NKikimrIssues::TIssuesIds::DEFAULT_ERROR, self->ActorContext());
+            return;
+        }
         self->Become(&TReplaceStorageConfigRequest::StateFunc);
         self->Send(MakeBlobStorageNodeWardenID(ctx.SelfID.NodeId()), new TEvNodeWardenQueryStorageConfig(false));
     }
@@ -325,6 +348,7 @@ public:
         cmd->SetUserToken(Request_->GetSerializedToken());
         cmd->SetPeerName(Request_->GetPeerName());
         cmd->SetDryRun(protoRequest->dry_run());
+        cmd->SetAllowUnknownFields(protoRequest->allow_unknown_fields() || protoRequest->bypass_checks());
     }
 
     void FillDistconfResult(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult& /*record*/,
@@ -332,17 +356,23 @@ public:
     {}
 
     bool IsDistconfEnableQuery() const {
-        NKikimrConfig::TAppConfig newConfig;
-        try {
-            auto shim = ConvertConfigReplaceRequest(*GetProtoRequest());
-            auto config = shim.StorageConfig
-                ? NFyaml::TDocument::Parse(*shim.StorageConfig)
-                : NFyaml::TDocument::Parse(shim.MainConfig.value_or(TString{"{}"}));
-            newConfig = NYamlConfig::YamlToProto(config.Root(), true, true);
-        } catch (const std::exception&) {
-            return false; // assuming no distconf enabled in this config
+        const auto shim = ConvertConfigReplaceRequest(*GetProtoRequest());
+        if (!shim.StorageConfig && !shim.MainConfig) {
+            return false;
         }
-        return newConfig.GetSelfManagementConfig().GetEnabled();
+        const auto& yaml = shim.StorageConfig ? *shim.StorageConfig : *shim.MainConfig;
+        const auto document = YAML::Load(yaml);
+        Y_ENSURE(document.IsMap(), "YAML root must be an object");
+        const auto nested = document["config"];
+        const auto& config = nested || document["metadata"] ? nested : document;
+        Y_ENSURE(config && config.IsMap(), "'config' must be an object");
+        const auto selfManagement = config["self_management_config"];
+        if (!selfManagement || selfManagement.IsNull()) {
+            return false;
+        }
+        Y_ENSURE(selfManagement.IsMap(), "'self_management_config' must be an object");
+        const auto enabled = selfManagement["enabled"];
+        return enabled && NYaml::Yaml2Json(enabled, false).GetBooleanRobust();
     }
 
     std::unique_ptr<IEventBase> ProcessControllerQuery() override {
@@ -503,8 +533,20 @@ public:
             return;
         }
 
-        if (!NKikimr::IsAdministrator(AppData(), Request_->GetInternalToken().Get())) {
-            self->Reply(Ydb::StatusIds::UNAUTHORIZED, "User is not a cluster administrator.",
+        const auto* userToken = Request_->GetInternalToken().Get();
+        const auto& request = *GetProtoRequest();
+        const auto transform = request.all().config_transform_case();
+        const bool isNodeBootstrap = request.has_seed_node_fetch_requestor() &&
+            request.mode_case() == Ydb::Config::FetchConfigRequest::ModeCase::kAll &&
+            (transform == Ydb::Config::FetchConfigRequest::FetchModeAll::ConfigTransformCase::CONFIG_TRANSFORM_NOT_SET ||
+             transform == Ydb::Config::FetchConfigRequest::FetchModeAll::ConfigTransformCase::kNone);
+
+        if (!NKikimr::IsAdministrator(AppData(), userToken) &&
+            !(isNodeBootstrap && NKikimr::IsTokenAllowed(userToken, AppData()->RegisterDynamicNodeAllowedSIDs))) {
+            const char* errorMessage = isNodeBootstrap
+                ? "User is not a cluster administrator and is not authorized to register dynamic nodes."
+                : "User is not a cluster administrator.";
+            self->Reply(Ydb::StatusIds::UNAUTHORIZED, errorMessage,
                   NKikimrIssues::TIssuesIds::ACCESS_DENIED, self->ActorContext());
             return;
         }
@@ -678,12 +720,21 @@ void DoBootstrapCluster(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvide
                 return;
             }
 
+            if (!IsDomainDatabaseOrEmpty(Request().GetDatabaseName())) {
+                Reply(Ydb::StatusIds::BAD_REQUEST,
+                    "Cluster bootstrap cannot be performed on a tenant database. "
+                    "Specify the domain database or omit the database.",
+                    NKikimrIssues::TIssuesIds::DEFAULT_ERROR, ctx);
+                return;
+            }
+
             const auto& request = *GetProtoRequest();
 
             auto ev = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
             auto& record = ev->Record;
             auto *cmd = record.MutableBootstrapCluster();
             cmd->SetSelfAssemblyUUID(request.self_assembly_uuid());
+            cmd->SetAllowUnknownFields(request.allow_unknown_fields());
             Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), ev.release());
         }
 

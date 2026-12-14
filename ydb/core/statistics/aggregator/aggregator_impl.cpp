@@ -1,4 +1,5 @@
 #include "aggregator_impl.h"
+#include "analyze_scan_budget.h"
 
 #include <ydb/core/statistics/aggregator/analyze_actor.h>
 #include <ydb/core/statistics/database/database.h>
@@ -10,18 +11,20 @@
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/base/path.h>
 
 #include <library/cpp/monlib/service/pages/templates.h>
 
 #include <algorithm>
 #include <limits>
+#include <tuple>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::STATISTICS
 
 namespace NKikimr::NStat {
 
 TStatisticsAggregator::TStatisticsAggregator(const NActors::TActorId& tablet, TTabletStorageInfo* info)
-    : TActor(&TThis::StateInit)
+    : TTabletActor(&TThis::StateInit)
     , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
 {
     auto seed = std::random_device{}();
@@ -50,10 +53,26 @@ void TStatisticsAggregator::OnActivateExecutor(const TActorContext& ctx) {
 
     auto appData = AppData(ctx);
     Y_ABORT_UNLESS(appData);
-    StatisticsConfig = appData->StatisticsConfig;
+    EnableStatistics = appData->FeatureFlags.GetEnableStatistics();
+    EnableColumnStatistics = appData->FeatureFlags.GetEnableColumnStatistics();
+    EnableBackgroundAnalyzeChangeRatio = appData->FeatureFlags.GetEnableBackgroundAnalyzeChangeRatio();
+    EnableAnalyzeSampling = appData->FeatureFlags.GetEnableAnalyzeSampling();
 
+    InitAnalyzeCounters();
     Executor()->RegisterExternalTabletCounters(TabletCountersPtr);
-    Execute(CreateTxInitSchema(), ctx);
+
+    // The local dispatcher can already have a lower limit than the node's startup config.
+    ctx.Send(NConsole::MakeConfigsDispatcherID(ctx.SelfID.NodeId()),
+        new NConsole::TEvConfigsDispatcher::TEvGetConfigRequest(TVector<ui32>{
+            NKikimrConsole::TConfigItem::FeatureFlagsItem, NKikimrConsole::TConfigItem::StatisticsConfigItem}),
+        IEventHandle::FlagTrackDelivery);
+}
+
+void TStatisticsAggregator::StartRecovery(const NKikimrConfig::TAppConfig& config) {
+    ApplyConfig(config);
+    ScanBudgetActorId = Register(CreateAnalyzeScanBudget(
+        StatisticsConfig.GetAnalyzeMaxTotalScanActorsInFlight(), StatisticsConfig.GetAnalyzeMaxPerNodeScanActorsInFlight()));
+    Execute(CreateTxInitSchema(), TActivationContext::AsActorContext());
 }
 
 void TStatisticsAggregator::DefaultSignalTabletActive(const TActorContext& ctx) {
@@ -73,21 +92,31 @@ void TStatisticsAggregator::HandleConfig(NConsole::TEvConfigsDispatcher::TEvSetC
         {"tabletId", TabletID()});
 }
 
-void TStatisticsAggregator::HandleConfig(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev) {
-    const auto& record = ev->Get()->Record;
-    const auto& config = record.GetConfig();
+void TStatisticsAggregator::ApplyConfig(const NKikimrConfig::TAppConfig& config) {
+    StatisticsConfig = config.HasStatisticsConfig() ? config.GetStatisticsConfig() : AppData()->StatisticsConfig;
     if (config.HasFeatureFlags()) {
         const auto& featureFlags = config.GetFeatureFlags();
         EnableStatistics = featureFlags.GetEnableStatistics();
-
-        bool enableColumnStatisticsOld = EnableColumnStatistics;
         EnableColumnStatistics = featureFlags.GetEnableColumnStatistics();
-        if (!enableColumnStatisticsOld && EnableColumnStatistics) {
-            InitializeStatisticsTable();
-        }
+        EnableBackgroundAnalyzeChangeRatio = featureFlags.GetEnableBackgroundAnalyzeChangeRatio();
+        EnableAnalyzeSampling = featureFlags.GetEnableAnalyzeSampling();
     }
+}
 
-    StatisticsConfig = config.GetStatisticsConfig();
+void TStatisticsAggregator::HandleConfig(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev) {
+    YDB_LOG_DEBUG("EvConfigNotification",
+        {"tabletId", TabletID()});
+
+    const auto& record = ev->Get()->Record;
+    const bool wasEnabled = EnableColumnStatistics;
+    ApplyConfig(record.GetConfig());
+    if (!wasEnabled && EnableColumnStatistics) {
+        InitializeStatisticsTable();
+        StartTraversalScheduler();
+    }
+    Send(ScanBudgetActorId, new TEvAnalyzeScanBudget::TEvConfigure(
+        StatisticsConfig.GetAnalyzeMaxTotalScanActorsInFlight(), StatisticsConfig.GetAnalyzeMaxPerNodeScanActorsInFlight()));
+    AnalyzeCountersDirty = true;
 
     auto response = std::make_unique<NConsole::TEvConsole::TEvConfigNotificationResponse>(record);
     Send(ev->Sender, response.release(), 0, ev->Cookie);
@@ -460,60 +489,73 @@ TDuration TStatisticsAggregator::GetPropagateInterval() {
     }
 }
 
-void TStatisticsAggregator::Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
-    if (!TraversalPathId) {
-        return;
+void TStatisticsAggregator::Handle(TEvStatistics::TEvStatTableCreationResponse::TPtr&) {
+    YDB_LOG_DEBUG("EvStatTableCreationResponse",
+        {"tabletId", TabletID()});
+
+    IsStatisticsTableCreated = true;
+    ResolveStatisticsTablePathId();
+    std::vector<TPathId> waiting;
+    for (const auto& [path, traversal] : ActiveTraversals) {
+        if (traversal.WaitingToSave || traversal.WaitingToDelete) {
+            waiting.push_back(path);
+        }
     }
-    auto tabletId = ev->Get()->TabletId;
-    if (TraversalIsColumnTable) {
-        if (tabletId == HiveId) {
-            YDB_LOG_ERROR("TEvDeliveryProblem to Hive",
-                {"tabletId", TabletID()},
-                {"hiveId", tabletId});
-            Schedule(HiveRetryInterval, new TEvPrivate::TEvRequestDistribution);
-        } else {
-            for (TForceTraversalOperation& operation : ForceTraversals) {
-                for (TForceTraversalTable& operationTable : operation.Tables) {
-                    for (TAnalyzedShard& shard : operationTable.AnalyzedShards) {
-                        if (shard.ShardTabletId == tabletId) {
-                            YDB_LOG_ERROR("TEvDeliveryProblem to ColumnShard",
-                                {"tabletId", TabletID()},
-                                {"columnShardId", tabletId});
-                            shard.Status = TAnalyzedShard::EStatus::DeliveryProblem;
-                            return;
-                        }
-                    }
-                }
+    for (const auto& path : waiting) {
+        auto it = ActiveTraversals.find(path);
+        if (it != ActiveTraversals.end() && !it->second.Finishing) {
+            if (it->second.WaitingToDelete) {
+                DeleteStatisticsFromTable(it->second);
+            } else {
+                SaveStatisticsToTable(it->second);
             }
-            YDB_LOG_CRIT("TEvDeliveryProblem to unexpected tablet",
-                {"tabletId", TabletID()},
-                {"destinationTabletId", tabletId});
         }
-    } else {
-        YDB_LOG_ERROR("TEvDeliveryProblem to DataShard",
-            {"tabletId", TabletID()},
-            {"dataShardId", tabletId});
-        if (DatashardRanges.empty()) {
-            return;
-        }
-        auto& range = DatashardRanges.front();
-        if (tabletId != range.DataShardId) {
-            return;
-        }
-        Resolve();
     }
 }
 
-void TStatisticsAggregator::Handle(TEvStatistics::TEvStatTableCreationResponse::TPtr&) {
-    IsStatisticsTableCreated = true;
-    if (PendingSaveStatistics) {
-        PendingSaveStatistics = false;
-        SaveStatisticsToTable();
+void TStatisticsAggregator::ResolveStatisticsTablePathId() {
+    if (StatisticsTablePathId || Database.empty() || !IsStatisticsTableCreated) {
+        return;
     }
-    if (PendingDeleteStatistics) {
-        PendingDeleteStatistics = false;
-        DeleteStatisticsFromTable();
+
+    using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+    TNavigate::TEntry entry;
+    entry.RequestType = TNavigate::TEntry::ERequestType::ByPath;
+    entry.Path = SplitPath(Database + "/" + StatisticsTablePath);
+    entry.Operation = TNavigate::OpPath;
+    entry.ShowPrivatePath = true;
+
+    auto request = std::make_unique<TNavigate>();
+    request->DatabaseName = Database;
+    request->ResultSet.emplace_back(std::move(entry));
+
+    Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.release()));
+}
+
+void TStatisticsAggregator::Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+    if (StatisticsTablePathId) {
+        return;
     }
+
+    auto* request = ev->Get()->Request.Get();
+    if (!request || request->ResultSet.empty()) {
+        YDB_LOG_WARN("Failed to resolve statistics table path id: empty navigate result",
+            {"tabletId", TabletID()});
+        return;
+    }
+
+    const auto& entry = request->ResultSet[0];
+    if (entry.Status != NSchemeCache::TSchemeCacheNavigate::EStatus::Ok || !entry.TableId.PathId) {
+        YDB_LOG_WARN("Failed to resolve statistics table path id",
+            {"tabletId", TabletID()},
+            {"status", entry.Status});
+        return;
+    }
+
+    StatisticsTablePathId = entry.TableId.PathId;
+    YDB_LOG_DEBUG("Resolved statistics table path id",
+        {"tabletId", TabletID()},
+        {"pathId", StatisticsTablePathId});
 }
 
 void TStatisticsAggregator::Handle(TEvStatistics::TEvAnalyzeStatus::TPtr& ev) {
@@ -524,7 +566,7 @@ void TStatisticsAggregator::Handle(TEvStatistics::TEvAnalyzeStatus::TPtr& ev) {
     auto& outRecord = response->Record;
     outRecord.SetOperationId(operationId);
 
-    if (ForceTraversalOperationId == operationId) {
+    if (HasActiveOperation(operationId)) {
         outRecord.SetStatus(NKikimrStat::TEvAnalyzeStatusResponse::STATUS_IN_PROGRESS);
     } else {
         auto forceTraversalOperation = ForceTraversalOperation(operationId);
@@ -545,73 +587,88 @@ void TStatisticsAggregator::Handle(TEvStatistics::TEvAnalyzeStatus::TPtr& ev) {
     Send(ev->Sender, response.release(), 0, ev->Cookie);
 }
 
-void TStatisticsAggregator::PassAway() {
-    if (AnalyzeActorId) {
-        Send(AnalyzeActorId, new TEvents::TEvPoison());
-    }
+bool TStatisticsAggregator::HasActiveOperation(const TString& operationId) const {
+    return !operationId.empty() && std::any_of(ActiveTraversals.begin(), ActiveTraversals.end(),
+        [&](const auto& entry) { return entry.second.OperationId == operationId; });
+}
 
+TStatisticsAggregator::TTraversal* TStatisticsAggregator::FindTraversalByActor(
+        TActorId actor, TActorId TTraversal::* field) {
+    for (auto& [pathId, traversal] : ActiveTraversals) {
+        if (traversal.*field == actor && !traversal.Finishing) {
+            return &traversal;
+        }
+    }
+    return nullptr;
+}
+
+void TStatisticsAggregator::PassAway() {
+    for (const auto& [pathId, traversal] : ActiveTraversals) {
+        if (traversal.AnalyzeActorId) {
+            Send(traversal.AnalyzeActorId, new TEvents::TEvPoison());
+        }
+    }
+    if (ScanBudgetActorId) {
+        Send(ScanBudgetActorId, new TEvents::TEvPoison());
+    }
     IActor::PassAway();
 }
 
-void TStatisticsAggregator::Handle(TEvPrivate::TEvResolve::TPtr&) {
-    Resolve();
-}
-
-void TStatisticsAggregator::Handle(TEvPrivate::TEvRequestDistribution::TPtr&) {
-    ++HiveRequestRound;
-
-    auto reqDistribution = std::make_unique<TEvHive::TEvRequestTabletDistribution>();
-    reqDistribution->Record.MutableTabletIds()->Add(TabletsForReqDistribution.begin(), TabletsForReqDistribution.end());
-    Send(MakePipePerNodeCacheID(false),
-        new TEvPipeCache::TEvForward(reqDistribution.release(), HiveId, true));
-}
-
-void TStatisticsAggregator::Handle(TEvStatistics::TEvAggregateKeepAlive::TPtr& ev) {
-    const auto round = ev->Get()->Record.GetRound();
-    if (round == GlobalTraversalRound && AggregationRequestBeginTime) {
-        TInstant now = AppData(TlsActivationContext->AsActorContext())->TimeProvider->Now();
-        TDuration time = now - AggregationRequestBeginTime;
-        TabletCounters->Simple()[COUNTER_AGGREGATION_TIME].Set(time.MicroSeconds());
-    }
-
-    auto ack = std::make_unique<TEvStatistics::TEvAggregateKeepAliveAck>();
-    ack->Record.SetRound(round);
-    Send(ev->Sender, ack.release());
-    Schedule(KeepAliveTimeout, new TEvPrivate::TEvAckTimeout(++KeepAliveSeqNo));
-}
-
 void TStatisticsAggregator::Handle(TEvStatistics::TEvSaveStatisticsQueryResponse::TPtr& ev) {
-    SaveQueryActorId = {};
+    auto it = ActiveTraversals.find(ev->Get()->PathId);
+    if (it == ActiveTraversals.end() || it->second.SaveQueryActorId != ev->Sender || it->second.Finishing) {
+        return;
+    }
+    auto& traversal = it->second;
+    YDB_LOG_DEBUG("EvSaveStatisticsQueryResponse",
+        {"tabletId", TabletID()},
+        {"pathId", traversal.PathId},
+        {"success", ev->Get()->Success});
 
+    traversal.SaveQueryActorId = {};
     if (ev->Get()->Success) {
-        if (!StatisticsToSave.empty()) {
-            // There are some more pending statistics items to save.
-            SaveStatisticsToTable();
-        } else if (!AnalyzeActorId) {
-            // If we saved everything and the analyze actor has already finished,
-            // finish the traversal.
-            DispatchFinishTraversalTx(NKikimrStat::TEvAnalyzeResponse::STATUS_SUCCESS);
-        }
+        traversal.Published = true;
+        SaveStatisticsToTable(traversal);
     } else {
-        NYql::TIssue error(TStringBuilder() << "Could not save statistics for "
-            "table id: " << TraversalPathId.LocalPathId);
-        DispatchFinishTraversalTx(NKikimrStat::TEvAnalyzeResponse::STATUS_ERROR, {error});
+        YDB_LOG_WARN("SaveStatisticsQuery failed",
+            {"tabletId", TabletID()},
+            {"pathId", traversal.PathId});
+
+        NYql::TIssue error(TStringBuilder() << "Could not save statistics for table id: " << traversal.PathId.LocalPathId);
+        DispatchFinishTraversalTx(traversal, NKikimrStat::TEvAnalyzeResponse::STATUS_ERROR, {error});
     }
 }
 
-void TStatisticsAggregator::Handle(TEvStatistics::TEvDeleteStatisticsQueryResponse::TPtr&) {
-    NYql::TIssue error(TStringBuilder() << "Could not find table id: "
-        << TraversalPathId.LocalPathId << ", deleted its statistics");
-    DispatchFinishTraversalTx(NKikimrStat::TEvAnalyzeResponse::STATUS_ERROR, {error});
+void TStatisticsAggregator::Handle(TEvStatistics::TEvDeleteStatisticsQueryResponse::TPtr& ev) {
+    auto* traversal = FindTraversalByActor(ev->Sender, &TTraversal::DeleteQueryActorId);
+    if (!traversal) {
+        return;
+    }
+    YDB_LOG_WARN("EvDeleteStatisticsQueryResponse",
+        {"tabletId", TabletID()},
+        {"pathId", traversal->PathId},
+        {"success", ev->Get()->Success});
+
+    traversal->DeleteQueryActorId = {};
+    NYql::TIssue error(TStringBuilder() << "Could not find table id: " << traversal->PathId.LocalPathId
+        << (ev->Get()->Success ? ", deleted its statistics" : ", statistics cleanup failed"));
+    DispatchFinishTraversalTx(*traversal, NKikimrStat::TEvAnalyzeResponse::STATUS_ERROR, {error});
 }
 
 void TStatisticsAggregator::Handle(TEvStatistics::TEvAnalyzeActorResult::TPtr& ev) {
-    if (ev->Sender != AnalyzeActorId) {
+    auto* traversal = FindTraversalByActor(ev->Sender, &TTraversal::AnalyzeActorId);
+    if (!traversal) {
         return;
     }
+    YDB_LOG_DEBUG("EvAnalyzeActorResult",
+        {"tabletId", TabletID()},
+        {"pathId", traversal->PathId},
+        {"status", static_cast<int>(ev->Get()->Status)},
+        {"final", ev->Get()->Final},
+        {"statisticsCount", ev->Get()->Statistics.size()});
 
     if (ev->Get()->Final) {
-        AnalyzeActorId = {};
+        traversal->AnalyzeActorId = {};
     }
 
     using EStatus = TEvStatistics::TEvAnalyzeActorResult::EStatus;
@@ -619,45 +676,58 @@ void TStatisticsAggregator::Handle(TEvStatistics::TEvAnalyzeActorResult::TPtr& e
     case EStatus::Success:
         std::move(
             ev->Get()->Statistics.begin(), ev->Get()->Statistics.end(),
-            std::back_inserter(StatisticsToSave));
-        SaveStatisticsToTable();
+            std::back_inserter(traversal->StatisticsToSave));
+        SaveStatisticsToTable(*traversal);
         return;
     case EStatus::TableNotFound:
-        DeleteStatisticsFromTable();
+        DeleteStatisticsFromTable(*traversal);
         return;
-    case EStatus::InternalError:
-        DispatchFinishTraversalTx(
-            NKikimrStat::TEvAnalyzeResponse::STATUS_ERROR, std::move(ev->Get()->Issues));
+    case EStatus::InternalError: {
+        const auto* table = ForceTraversalTable(traversal->OperationId, traversal->PathId);
+        YDB_LOG_WARN("EvAnalyzeActorResult InternalError",
+            {"tabletId", TabletID()},
+            {"operationId", traversal->OperationId.Quote()},
+            {"database", traversal->Database},
+            {"pathId", traversal->PathId},
+            {"tablePath", table ? table->Path : TString()},
+            {"analyzeActorId", ev->Sender},
+            {"issues", ev->Get()->Issues.ToOneLineString()});
+        DispatchFinishTraversalTx(*traversal, NKikimrStat::TEvAnalyzeResponse::STATUS_ERROR,
+            std::move(ev->Get()->Issues));
         return;
+    }
     }
 }
 
 void TStatisticsAggregator::Handle(TEvStatistics::TEvAnalyzeCancel::TPtr& ev) {
     const auto& operationId = ev->Get()->Record.GetOperationId();
-    if (operationId != ForceTraversalOperationId) {
-        YDB_LOG_NOTICE("Got unexpected TEvAnalyzeCancel, ignoring",
-            {"operationId", operationId.Quote()},
-            {"expected", ForceTraversalOperationId.Quote()});
+    if (operationId.empty()) {
         return;
     }
-
-    YDB_LOG_DEBUG("Got TEvAnalyzeCancel,",
+    for (auto& [path, traversal] : ActiveTraversals) {
+        if (traversal.OperationId == operationId && !traversal.Finishing) {
+            YDB_LOG_DEBUG("Got TEvAnalyzeCancel",
+                {"operationId", operationId.Quote()},
+                {"pathId", path});
+            DispatchFinishTraversalTx(traversal, NKikimrStat::TEvAnalyzeResponse::STATUS_CANCELLED);
+            return;
+        }
+    }
+    YDB_LOG_NOTICE("Got unexpected TEvAnalyzeCancel, ignoring",
         {"operationId", operationId.Quote()});
-    DispatchFinishTraversalTx(NKikimrStat::TEvAnalyzeResponse::STATUS_CANCELLED);
 }
 
 void TStatisticsAggregator::Handle(TEvStatistics::TEvAnalyzeActorProgress::TPtr& ev) {
     const auto& msg = *ev->Get();
-    auto* op = ForceTraversalOperation(msg.OperationId);
-    if (!op || IsTerminalAnalyzeState(op->State)) {
+    const auto it = ActiveTraversals.find(msg.PathId);
+    if (it == ActiveTraversals.end() || it->second.AnalyzeActorId != ev->Sender ||
+            it->second.OperationId != msg.OperationId || it->second.Finishing) {
         return;
     }
-    auto* table = ForceTraversalTable(msg.OperationId, msg.PathId);
-    if (!table) {
-        return;
+    if (auto* table = ForceTraversalTable(msg.OperationId, msg.PathId)) {
+        table->ShardsTotal = msg.ShardsTotal;
+        table->ShardsDone  = std::max(table->ShardsDone, msg.ShardsDone);
     }
-    table->ShardsTotal = msg.ShardsTotal;
-    table->ShardsDone  = std::max(table->ShardsDone, msg.ShardsDone);
 }
 
 void TStatisticsAggregator::InitializeStatisticsTable() {
@@ -671,313 +741,188 @@ void TStatisticsAggregator::InitializeStatisticsTable() {
         std::make_unique<TEvStatistics::TEvStatTableCreationResponse>(), Database));
 }
 
-void TStatisticsAggregator::Navigate() {
-    Y_ABORT_UNLESS(NavigatePathId);
-
-    using TNavigate = NSchemeCache::TSchemeCacheNavigate;
-    TNavigate::TEntry entry;
-    entry.TableId = NavigatePathId;
-    entry.RequestType = TNavigate::TEntry::ERequestType::ByTableId;
-    entry.Operation = TNavigate::OpTable;
-
-    auto request = std::make_unique<TNavigate>();
-    request->DatabaseName = NavigateDatabase;
-    request->ResultSet.emplace_back(entry);
-
-    Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.release()));
-}
-
-void TStatisticsAggregator::Resolve() {
-    Y_ABORT_UNLESS(NavigatePathId);
-
-    ++ResolveRound;
-
-    TVector<TCell> plusInf;
-    TTableRange range(TraversalStartKey.GetCells(), true, plusInf, true, false);
-    auto keyDesc = MakeHolder<TKeyDesc>(
-        NavigatePathId, range, TKeyDesc::ERowOperation::Read, KeyColumnTypes, Columns);
-
-    auto request = std::make_unique<NSchemeCache::TSchemeCacheRequest>();
-    request->DatabaseName = NavigateDatabase;
-    request->ResultSet.emplace_back(std::move(keyDesc));
-
-    Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvResolveKeySet(request.release()));
-}
-
-void TStatisticsAggregator::ScanNextDatashardRange() {
-    // Datashard traversal is temporary disabled
-    Y_FAIL();
-
-    if (DatashardRanges.empty()) {
-        for (auto& [tag, sketch] : CountMinSketches) {
-            TString strSketch(sketch->AsStringBuf());
-            StatisticsToSave.emplace_back(tag, EStatType::COUNT_MIN_SKETCH, std::move(strSketch));
-        }
-        SaveStatisticsToTable();
-        return;
-    }
-
-    auto& range = DatashardRanges.front();
-    auto request = std::make_unique<NStat::TEvStatistics::TEvStatisticsRequest>();
-    auto& record = request->Record;
-    auto* path = record.MutableTable()->MutablePathId();
-    path->SetOwnerId(TraversalPathId.OwnerId);
-    path->SetLocalId(TraversalPathId.LocalPathId);
-    record.SetStartKey(TraversalStartKey.GetBuffer());
-
-    Send(MakePipePerNodeCacheID(false),
-        new TEvPipeCache::TEvForward(request.release(), range.DataShardId, true),
-        IEventHandle::FlagTrackDelivery);
-}
-
-void TStatisticsAggregator::SaveStatisticsToTable() {
+void TStatisticsAggregator::SaveStatisticsToTable(TTraversal& traversal) {
     constexpr ui64 MAX_BATCH_SIZE = 30_MB;
 
     if (!IsStatisticsTableCreated) {
-        PendingSaveStatistics = true;
+        traversal.WaitingToSave = true;
         return;
     }
-    if (SaveQueryActorId) {
+    if (traversal.SaveQueryActorId) {
         // Next query will be dispatched when the current SaveQuery actor finishes.
         return;
     }
 
-    PendingSaveStatistics = false;
+    traversal.WaitingToSave = false;
 
     size_t dataSize = 0;
     std::vector<TStatisticsItem> items;
-    while (!StatisticsToSave.empty()) {
-        auto& item = StatisticsToSave.front();
+    while (!traversal.StatisticsToSave.empty()) {
+        auto& item = traversal.StatisticsToSave.front();
         if (!items.empty() && dataSize + item.Data.size() > MAX_BATCH_SIZE) {
             break;
         }
         dataSize += item.Data.size();
         items.push_back(std::move(item));
-        StatisticsToSave.pop_front();
+        traversal.StatisticsToSave.pop_front();
     };
 
-    if (items.empty()) {
-        Send(SelfId(), new TEvStatistics::TEvSaveStatisticsQueryResponse(
-            Ydb::StatusIds::SUCCESS, {}, TraversalPathId));
+    if (items.empty() && (traversal.AnalyzeActorId || traversal.Published)) {
+        if (!traversal.AnalyzeActorId) {
+            DispatchFinishTraversalTx(traversal, NKikimrStat::TEvAnalyzeResponse::STATUS_SUCCESS);
+        }
         return;
     }
     size_t itemsSize = items.size();
 
-    SaveQueryActorId = Register(
-        CreateSaveStatisticsQuery(SelfId(), Database, TraversalPathId, std::move(items)));
+    // Even an empty final result advances the write fence for a superseded attempt.
+    traversal.SaveQueryActorId = Register(
+        CreateSaveStatisticsQuery(SelfId(), Database, traversal.PathId, std::move(items), traversal.Attempt));
     YDB_LOG_DEBUG("Dispatched SaveStatisticsQuery",
         {"tabletId", TabletID()},
-        {"actorId", SaveQueryActorId},
+        {"actorId", traversal.SaveQueryActorId},
         {"itemsSize", itemsSize},
         {"dataSize", HumanReadableSize(dataSize, ESizeFormat::SF_BYTES)},
-        {"itemsLeft", StatisticsToSave.size()});
+        {"itemsLeft", traversal.StatisticsToSave.size()});
 }
 
-void TStatisticsAggregator::DeleteStatisticsFromTable() {
+void TStatisticsAggregator::DeleteStatisticsFromTable(TTraversal& traversal) {
     if (!IsStatisticsTableCreated) {
-        PendingDeleteStatistics = true;
+        traversal.WaitingToDelete = true;
         return;
     }
 
-    PendingDeleteStatistics = false;
+    traversal.WaitingToDelete = false;
 
-    Register(CreateDeleteStatisticsQuery(SelfId(), Database, TraversalPathId));
+    traversal.DeleteQueryActorId = Register(CreateDeleteStatisticsQuery(SelfId(), Database, traversal.PathId, traversal.Attempt));
 }
 
-void TStatisticsAggregator::ScheduleNextAnalyze(NIceDb::TNiceDb& db, const TActorContext& ctx) {
-    if (ForceTraversals.empty()) {
-        YDB_LOG_TRACE("ScheduleNextAnalyze. Empty ForceTraversals",
-            {"tabletId", TabletID()});
+void TStatisticsAggregator::ScheduleTraversalsForScan(NIceDb::TNiceDb& db, const TActorContext& ctx,
+        bool allowBackground, std::vector<std::pair<TPathId, ui64>>& starts) {
+    const size_t limit = std::max<ui32>(1, StatisticsConfig.GetAnalyzeMaxTablesInFlight());
+    if (ActiveTraversals.size() >= limit) {
+        YDB_LOG_TRACE("Analyze table limit reached",
+            {"tabletId", TabletID()},
+            {"activeTables", ActiveTraversals.size()},
+            {"limit", limit});
         return;
     }
-    YDB_LOG_DEBUG("ScheduleNextAnalyze",
-        {"tabletId", TabletID()});
-    Y_ABORT_UNLESS(!TraversalPathId);
-    Y_ABORT_UNLESS(!AnalyzeActorId);
+    auto reserve = [&](TPathId pathId, const TString& operationId, const TString& database) {
+        PendingBackgroundChecks.erase(pathId);
+        auto& traversal = ActiveTraversals.try_emplace(pathId).first->second;
+        traversal.PathId = pathId;
+        traversal.OperationId = operationId;
+        traversal.Database = database;
+        traversal.StartTime = ctx.Now();
+        traversal.Attempt = AllocateTraversalAttempt();
+        PersistTraversal(db, traversal);
+        starts.emplace_back(pathId, traversal.Attempt);
+    };
 
-    for (TForceTraversalOperation& operation : ForceTraversals) {
-        // Skip terminal operations (history entries) — they have no pending work.
+    for (auto& operation : ForceTraversals) {
+        // Terminal operations are history entries with no pending work.
         if (IsTerminalAnalyzeState(operation.State)) {
             continue;
         }
-
-        for (TForceTraversalTable& operationTable : operation.Tables) {
-            if (operationTable.Status == TForceTraversalTable::EStatus::None
-                || (operationTable.Status == TForceTraversalTable::EStatus::AnalyzeStarted
-                    && operation.RequestingActorReattached)) {
-                std::optional<bool> isKnown = IsKnownTable(operationTable.PathId);
-                if (!isKnown.has_value()) {
-                    YDB_LOG_DEBUG("ScheduleNextAnalyze. Don't start analyze for table as there is still no info from its SchemeShard",
-                        {"tabletId", TabletID()},
-                        {"pathId", operationTable.PathId});
-                    continue;
-                }
-
-                ForceTraversalOperationId = operation.OperationId;
-                PersistSysParam(db, Schema::SysParam_ForceTraversalOperationId, ForceTraversalOperationId);
-                TraversalDatabase = operation.DatabaseName;
-                TraversalPathId = operationTable.PathId;
-
-                if (!*isKnown) {
-                    YDB_LOG_DEBUG("ScheduleNextAnalyze. table was deleted, deleting its statistics",
-                        {"tabletId", TabletID()},
-                        {"pathId", operationTable.PathId});
-                    DeleteStatisticsFromTable();
-                    return;
-                }
-
-                TraversalStartTime = TInstant::Now();
-                LastTraversalWasForce = true;
-
-                UpdateForceTraversalTableStatus(
-                    TForceTraversalTable::EStatus::AnalyzeStarted, operation.OperationId, operationTable, db);
-
-                // operation.Types field is not used, TAnalyzeActor will determine suitable
-                // statistic types itself.
-                auto analyzeActorConfig = TAnalyzeActor::TConfig{
-                    .MaxTotalScanActorsInFlight = StatisticsConfig.GetAnalyzeMaxTotalScanActorsInFlight(),
-                    .MaxPerNodeScanActorsInFlight = StatisticsConfig.GetAnalyzeMaxPerNodeScanActorsInFlight(),
-                };
-                AnalyzeActorId = ctx.Register(new TAnalyzeActor(
-                    SelfId(), operation.OperationId, operation.DatabaseName, operationTable.PathId,
-                    operationTable.ColumnTags, analyzeActorConfig));
-                YDB_LOG_DEBUG("ScheduleNextAnalyze. started analyzing table",
+        for (auto& table : operation.Tables) {
+            using EStatus = TForceTraversalTable::EStatus;
+            if (table.Status != EStatus::None) {
+                continue;
+            }
+            if (ActiveTraversals.contains(table.PathId)) {
+                continue;
+            }
+            if (!IsKnownTable(table.PathId).has_value() && !PendingBackgroundChecks.contains(table.PathId)) {
+                YDB_LOG_DEBUG("Waiting for SchemeShard statistics before starting ANALYZE",
                     {"tabletId", TabletID()},
-                    {"operationId", operation.OperationId.Quote()},
-                    {"pathId", operationTable.PathId},
-                    {"analyzeActorId", AnalyzeActorId});
-
+                    {"pathId", table.PathId});
+                continue;
+            }
+            // The keyed reservation is the durable start marker. A previous binary
+            // can requeue this table from its legacy None status on downgrade.
+            table.Status = EStatus::AnalyzeStarted;
+            reserve(table.PathId, operation.OperationId, operation.DatabaseName);
+            if (ActiveTraversals.size() == limit) {
                 return;
             }
         }
-
-        YDB_LOG_DEBUG("ScheduleNextAnalyze. All the force traversal tables sent the requests",
-            {"tabletId", TabletID()},
-            {"operationId", operation.OperationId.Quote()});
-        continue;
     }
 
-    YDB_LOG_DEBUG("ScheduleNextAnalyze. All the force traversal operations sent the requests",
-        {"tabletId", TabletID()});
-}
-
-void TStatisticsAggregator::ScheduleNextBackgroundTraversal(NIceDb::TNiceDb& db) {
-    YDB_LOG_DEBUG("ScheduleNextBackgroundTraversal",
-        {"tabletId", TabletID()});
-    Y_ABORT_UNLESS(!TraversalPathId);
-
-    TString databaseName;
-    TPathId pathId;
-
-    if (!ScheduleTraversalsByTime.Empty()){
-        auto* oldestTable = ScheduleTraversalsByTime.Top();
-        if (TInstant::Now() < oldestTable->LastUpdateTime + ScheduleTraversalPeriod) {
-            YDB_LOG_TRACE("Background traversal is skipped. The oldest table update time is too fresh",
-                {"tabletId", TabletID()},
-                {"pathId", oldestTable->PathId},
-                {"lastUpdateTime", oldestTable->LastUpdateTime});
-            return;
+    if (!allowBackground || !StatisticsTablePathId || !StatisticsConfig.GetEnableBackgroundColumnStatsCollection()) {
+        return;
+    }
+    while (ActiveTraversals.size() < limit && !PendingBackgroundChecks.empty()) {
+        reserve(*PendingBackgroundChecks.begin(), {}, {});
+    }
+    while (ActiveTraversals.size() < limit && !ScheduleTraversalsByTime.Empty()) {
+        auto* table = ScheduleTraversalsByTime.Top();
+        if (IsStatisticsTable(table->PathId) || ActiveTraversals.contains(table->PathId)) {
+            // Active paths re-enter this heap on completion.
+            ScheduleTraversalsByTime.Remove(table);
+            continue;
         }
-
-        databaseName = ""; // it's intentional, because ScheduleTraversalsByTime is filled by SchemeShards
-        pathId = oldestTable->PathId;
-    }
-
-    if (!pathId) {
-        YDB_LOG_TRACE("No traversal request to send",
-            {"tabletId", TabletID()});
-        return;
-    }
-
-    TraversalDatabase = databaseName;
-    TraversalPathId = pathId;
-    TraversalStartTime = TInstant::Now();
-    LastTraversalWasForce = false;
-
-    std::optional<bool> isColumnTable = IsColumnTable(pathId);
-    if (!isColumnTable){
-        DeleteStatisticsFromTable();
-        return;
-    }
-
-    // Datashard traversal is temporary disabled
-    if (!*isColumnTable) {
-        YDB_LOG_DEBUG("ScheduleNextBackgroundTraversal. Skip traversal for datashard table",
-            {"tabletId", TabletID()},
-            {"pathId", pathId});
-        DeleteStatisticsFromTable();
-        return;
-    }
-
-    TraversalIsColumnTable = *isColumnTable;
-
-    YDB_LOG_DEBUG("Start background traversal navigate for path",
-        {"tabletId", TabletID()},
-        {"pathId", pathId});
-
-    StartTraversal(db);
-}
-
-void TStatisticsAggregator::StartTraversal(NIceDb::TNiceDb& db) {
-    PersistTraversal(db);
-
-    TraversalStartKey = TSerializedCellVec();
-    PersistStartKey(db);
-
-    NavigateDatabase = TraversalDatabase;
-    NavigatePathId = TraversalPathId;
-    Navigate();
-}
-
-void TStatisticsAggregator::FinishTraversal(
-    NIceDb::TNiceDb& db,
-    std::optional<Ydb::Table::AnalyzeState::State> forceTerminalState,
-    NYql::TIssues issues)
-{
-    auto pathId = TraversalPathId;
-
-    auto pathIt = ScheduleTraversals.find(pathId);
-    if (pathIt != ScheduleTraversals.end()) {
-        auto& traversalTable = pathIt->second;
-        traversalTable.LastUpdateTime = TraversalStartTime;
-        db.Table<Schema::ScheduleTraversals>().Key(pathId.OwnerId, pathId.LocalPathId).Update(
-            NIceDb::TUpdate<Schema::ScheduleTraversals::LastUpdateTime>(TraversalStartTime.MicroSeconds()));
-
-        if (ScheduleTraversalsByTime.Has(&traversalTable)) {
-            ScheduleTraversalsByTime.Update(&traversalTable);
-        }
-    }
-
-    auto forceTraversalOperation = CurrentForceTraversalOperation();
-    if (forceTraversalOperation) {
-        if (forceTerminalState.has_value()) {
-            MarkForceTraversalOperationFinished(ForceTraversalOperationId,
-                *forceTerminalState, TActivationContext::Now(), db, std::move(issues));
-        } else {
-            auto operationTable = CurrentForceTraversalTable();
-
-            UpdateForceTraversalTableStatus(
-                TForceTraversalTable::EStatus::TraversalFinished,
-                forceTraversalOperation->OperationId, *operationTable, db);
-
-            bool tablesRemained = std::any_of(forceTraversalOperation->Tables.begin(), forceTraversalOperation->Tables.end(),
-            [](const TForceTraversalTable& elem) { return elem.Status != TForceTraversalTable::EStatus::TraversalFinished;});
-            if (!tablesRemained) {
-                MarkForceTraversalOperationFinished(ForceTraversalOperationId,
-                    Ydb::Table::AnalyzeState::STATE_DONE, TActivationContext::Now(), db);
+        // Zero is the persisted marker for a table awaiting its first collection.
+        if (table->LastUpdateTime && ctx.Now() < table->LastUpdateTime + ScheduleTraversalPeriod) {
+            if (EnableBackgroundAnalyzeChangeRatio) {
+                for (const auto* stale : FindStaleTables(limit - ActiveTraversals.size())) {
+                    reserve(stale->PathId, {}, {});
+                }
             }
+            break;
         }
+        reserve(table->PathId, {}, {});
+    }
+}
+
+TStatisticsAggregator::TTraversalReply TStatisticsAggregator::FinishTraversal(
+        NIceDb::TNiceDb& db, TTraversal& traversal,
+        NKikimrStat::TEvAnalyzeResponse::EStatus status, const NYql::TIssues& issues) {
+    const auto pathId = traversal.PathId;
+    const TString operationId = traversal.OperationId;
+    YDB_LOG_DEBUG("FinishTraversal",
+        {"tabletId", TabletID()},
+        {"status", static_cast<int>(status)},
+        {"pathId", pathId},
+        {"operationId", operationId.Quote()});
+
+    const bool succeeded = status == NKikimrStat::TEvAnalyzeResponse::STATUS_SUCCESS;
+    RemoveTraversal(db, traversal, succeeded);
+    AnalyzeCountersDirty = true;
+
+    if (operationId.empty()) {
+        if (succeeded) {
+            BackgroundAnalyzeCompletedCounter->Inc();
+        } else {
+            BackgroundAnalyzeFailedCounter->Inc();
+        }
+        // A queued user ANALYZE may require statistics added after this traversal started.
+        return {};
     }
 
-    ResetTraversalState(db);
-}
+    auto* operation = ForceTraversalOperation(operationId);
+    if (!operation || IsTerminalAnalyzeState(operation->State)) {
+        return {};
+    }
+    auto state = Ydb::Table::AnalyzeState::STATE_DONE;
+    if (succeeded) {
+        if (auto* table = ForceTraversalTable(operationId, pathId)) {
+            UpdateForceTraversalTableStatus(
+                TForceTraversalTable::EStatus::TraversalFinished, operationId, *table, db);
+        }
+        if (std::any_of(operation->Tables.begin(), operation->Tables.end(),
+                [](const auto& t) { return t.Status != TForceTraversalTable::EStatus::TraversalFinished; })) {
+            return {};
+        }
+    } else {
+        state = status == NKikimrStat::TEvAnalyzeResponse::STATUS_CANCELLED
+            ? Ydb::Table::AnalyzeState::STATE_CANCELLED : Ydb::Table::AnalyzeState::STATE_FAILED;
+        DiscardOperationTraversals(operationId, db);
+    }
 
-TString TStatisticsAggregator::LastTraversalWasForceString() const {
-    return LastTraversalWasForce ? "force" : "background";
-}
-
-TStatisticsAggregator::TForceTraversalOperation* TStatisticsAggregator::CurrentForceTraversalOperation() {
-    return ForceTraversalOperation(ForceTraversalOperationId);
+    TTraversalReply reply{operation->ReplyToActorId, operationId};
+    operation->ReplyToActorId = {};
+    MarkForceTraversalOperationFinished(operationId, state, TActivationContext::Now(), db, issues);
+    return reply;
 }
 
 TStatisticsAggregator::TForceTraversalOperation* TStatisticsAggregator::ForceTraversalOperation(const TString& operationId) {
@@ -1002,24 +947,15 @@ std::optional<bool> TStatisticsAggregator::IsKnownTable(const TPathId& pathId) c
     return false;
 }
 
-std::optional<bool> TStatisticsAggregator::IsColumnTable(const TPathId& pathId) const {
-    auto itPath = ScheduleTraversals.find(pathId);
-    if (itPath != ScheduleTraversals.end()) {
-        bool ret = itPath->second.IsColumnTable;
-        YDB_LOG_DEBUG("IsColumnTable",
-            {"tabletId", TabletID()},
-            {"pathId", pathId},
-            {"tableType", (ret ? "column" : "datashard")});
-        return ret;
-    } else {
-        YDB_LOG_ERROR("IsColumnTable. traversal path is not known to schemeshard",
-            {"tabletId", TabletID()},
-            {"pathId", pathId});
-        return {};
-    }
+bool TStatisticsAggregator::IsStatisticsTable(const TPathId& pathId) const {
+    return StatisticsTablePathId && pathId == StatisticsTablePathId;
 }
 
 void TStatisticsAggregator::DeleteForceTraversalOperation(const TString& operationId, NIceDb::TNiceDb& db) {
+    YDB_LOG_DEBUG("DeleteForceTraversalOperation",
+        {"tabletId", TabletID()},
+        {"operationId", operationId.Quote()});
+
     db.Table<Schema::ForceTraversalOperations>().Key(operationId).Delete();
 
     auto operation = ForceTraversalOperation(operationId);
@@ -1073,6 +1009,11 @@ void TStatisticsAggregator::MarkForceTraversalOperationFinished(
         return;
     }
 
+    YDB_LOG_DEBUG("MarkForceTraversalOperationFinished",
+        {"tabletId", TabletID()},
+        {"operationId", operationId.Quote()},
+        {"state", static_cast<int>(state)});
+
     // When the long-running operation API is disabled, fall back to pre-PR behavior:
     // delete the operation on completion instead of retaining it as history.
     if (!AppData()->FeatureFlags.GetEnableAnalyzeLongRunningOperation()) {
@@ -1115,7 +1056,7 @@ void TStatisticsAggregator::FillAnalyzeOperationProto(
         auto* ts = proto.MutableEndTime();
         ts->set_seconds(op.EndTime.Seconds());
         ts->set_nanos(op.EndTime.NanoSeconds() % 1'000'000'000);
-    } else if (ForceTraversalOperationId == op.OperationId) {
+    } else if (HasActiveOperation(op.OperationId)) {
         state = Ydb::Table::AnalyzeState::STATE_IN_PROGRESS;
     } else {
         state = Ydb::Table::AnalyzeState::STATE_ENQUEUED;
@@ -1156,6 +1097,9 @@ void TStatisticsAggregator::FillAnalyzeOperationProto(
 }
 
 TStatisticsAggregator::TForceTraversalTable* TStatisticsAggregator::ForceTraversalTable(const TString& operationId, const TPathId& pathId) {
+    if (operationId.empty()) {
+        return nullptr;
+    }
     for (TForceTraversalOperation& operation : ForceTraversals) {
         if (operation.OperationId == operationId) {
             for (TForceTraversalTable& operationTable : operation.Tables) {
@@ -1167,10 +1111,6 @@ TStatisticsAggregator::TForceTraversalTable* TStatisticsAggregator::ForceTravers
     }
 
     return nullptr;
-}
-
-TStatisticsAggregator::TForceTraversalTable* TStatisticsAggregator::CurrentForceTraversalTable() {
-    return ForceTraversalTable(ForceTraversalOperationId, TraversalPathId);
 }
 
 void TStatisticsAggregator::UpdateForceTraversalTableStatus(const TForceTraversalTable::EStatus status, const TString& operationId, TStatisticsAggregator::TForceTraversalTable& table, NIceDb::TNiceDb& db) {
@@ -1185,56 +1125,105 @@ void TStatisticsAggregator::PersistSysParam(NIceDb::TNiceDb& db, ui64 id, const 
         NIceDb::TUpdate<Schema::SysParams::Value>(value));
 }
 
-void TStatisticsAggregator::PersistTraversal(NIceDb::TNiceDb& db) {
-    PersistSysParam(db, Schema::SysParam_TraversalTableDatabase, ToString(TraversalDatabase));
-    PersistSysParam(db, Schema::SysParam_TraversalTableOwnerId, ToString(TraversalPathId.OwnerId));
-    PersistSysParam(db, Schema::SysParam_TraversalTableLocalPathId, ToString(TraversalPathId.LocalPathId));
-    PersistSysParam(db, Schema::SysParam_TraversalStartTime, ToString(TraversalStartTime.MicroSeconds()));
-    PersistSysParam(db, Schema::SysParam_TraversalIsColumnTable, ToString(TraversalIsColumnTable));
-    PersistSysParam(db, Schema::SysParam_ForceTraversalOperationId, ForceTraversalOperationId);
+void TStatisticsAggregator::PersistTraversal(NIceDb::TNiceDb& db, const TTraversal& traversal) {
+    db.Table<Schema::ActiveTraversals>().Key(traversal.PathId.OwnerId, traversal.PathId.LocalPathId).Update(
+        NIceDb::TUpdate<Schema::ActiveTraversals::OperationId>(traversal.OperationId),
+        NIceDb::TUpdate<Schema::ActiveTraversals::DatabaseName>(traversal.Database),
+        NIceDb::TUpdate<Schema::ActiveTraversals::StartTime>(traversal.StartTime.MicroSeconds()));
 }
 
-void TStatisticsAggregator::PersistStartKey(NIceDb::TNiceDb& db) {
-    PersistSysParam(db, Schema::SysParam_TraversalStartKey, TraversalStartKey.GetBuffer());
+void TStatisticsAggregator::DeletePersistedTraversal(NIceDb::TNiceDb& db, TPathId pathId) {
+    db.Table<Schema::ActiveTraversals>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
 }
 
-void TStatisticsAggregator::PersistGlobalTraversalRound(NIceDb::TNiceDb& db) {
-    PersistSysParam(db, Schema::SysParam_GlobalTraversalRound, ToString(GlobalTraversalRound));
+ui64 TStatisticsAggregator::AllocateTraversalAttempt() {
+    Y_ABORT_UNLESS(AttemptSequence < Max<ui32>());
+    return (ui64(Executor()->Generation()) << 32) | ++AttemptSequence;
 }
 
-void TStatisticsAggregator::ResetTraversalState(NIceDb::TNiceDb& db) {
-    ForceTraversalOperationId.clear();
-    TraversalDatabase = "";
-    TraversalPathId = {};
-    TraversalStartTime = TInstant::MicroSeconds(0);
-    if (AnalyzeActorId) {
-        Send(AnalyzeActorId, new TEvents::TEvPoison());
-        AnalyzeActorId = {};
+void TStatisticsAggregator::StartTraversal(const TActorContext& ctx, TTraversal& traversal) {
+    const auto& operationId = traversal.OperationId;
+    const auto& pathId = traversal.PathId;
+    // Clamp oversample to [1, 256] and maxStateBytes to (0, MaxStatisticSize].
+    const ui32 oversampleFactor = std::max<ui32>(1, std::min<ui32>(
+        StatisticsConfig.GetAnalyzeHistogramOversampleFactor(),
+        TAnalyzeActor::MaxHistogramOversampleFactor));
+    const ui64 maxStateBytes = std::max<ui64>(1, std::min<ui64>(
+        StatisticsConfig.GetAnalyzeHistogramMaxStateBytes(),
+        TAnalyzeActor::MaxStatisticSize));
+    const auto* table = ForceTraversalTable(operationId, pathId);
+    const auto scheduled = ScheduleTraversals.find(pathId);
+    const auto schemeShardId = scheduled != ScheduleTraversals.end() ? scheduled->second.SchemeShardId : pathId.OwnerId;
+    auto analyzeActorConfig = TAnalyzeActor::TConfig{
+        .ColumnTableWholeTableScanMaxBytes = StatisticsConfig.GetAnalyzeColumnTableWholeTableScanMaxBytes(),
+        .RowTableWholeTableScanMaxBytes = StatisticsConfig.GetAnalyzeRowTableWholeTableScanMaxBytes(),
+        .TableBytesSize = GetTableBaseStats(pathId, schemeShardId).BytesSize,
+        .CollectPrimaryKeyHistogram = StatisticsConfig.GetAnalyzeCollectPrimaryKeyHistogram(),
+        .HistogramOversampleFactor = oversampleFactor,
+        .HistogramMaxStateBytes = maxStateBytes,
+        .SampleRate = table ? table->SampleRate : 1.0,
+    };
+    // TAnalyzeActor determines the statistic types from the schema, independently of operation.Types.
+    traversal.AnalyzeActorId = ctx.Register(new TAnalyzeActor(
+        SelfId(), operationId, traversal.Database, pathId, table ? table->ColumnTags : TVector<ui32>{},
+        analyzeActorConfig, ScanBudgetActorId),
+        TMailboxType::HTSwap, AppData()->BatchPoolId);
+    YDB_LOG_DEBUG("Started analyzing table",
+        {"tabletId", TabletID()},
+        {"operationId", operationId.Quote()},
+        {"pathId", pathId},
+        {"analyzeActorId", traversal.AnalyzeActorId});
+}
+
+void TStatisticsAggregator::RemoveTraversal(NIceDb::TNiceDb& db, TTraversal& traversal, bool succeeded) {
+    const auto path = traversal.PathId;
+    if (traversal.AnalyzeActorId) {
+        Send(traversal.AnalyzeActorId, new TEvents::TEvPoison());
     }
-    SaveQueryActorId = {};
-    PersistTraversal(db);
-
-    TraversalStartKey = TSerializedCellVec();
-    PersistStartKey(db);
-
-    StatisticsToSave.clear();
-
-    for (auto& [tag, _] : CountMinSketches) {
-        db.Table<Schema::ColumnStatistics>().Key(tag).Delete();
+    if (auto it = ScheduleTraversals.find(path); it != ScheduleTraversals.end()) {
+        auto& scheduled = it->second;
+        const auto* table = ForceTraversalTable(traversal.OperationId, path);
+        // A sample does not refresh the full statistics used by background ANALYZE.
+        if (!table || table->SampleRate == 1.0) {
+            // Every full scan attempt starts the background cooldown, including a cancelled scan.
+            scheduled.LastUpdateTime = traversal.StartTime;
+            if (succeeded) {
+                const auto current = GetTableBaseStats(path, scheduled.SchemeShardId).Counters;
+                // A scan can finish before the first full SchemeShard report arrives.
+                // Keep the never-analyzed marker in that case. A baseline of (0, 0)
+                // would make the first real report look like a large change.
+                if (current.RowCount || current.RowUpdates || current.RowDeletes) {
+                    scheduled.LastAnalyzeRowUpdates = current.RowUpdates;
+                    scheduled.LastAnalyzeRowDeletes = current.RowDeletes;
+                }
+            }
+            using TSchedule = Schema::ScheduleTraversals;
+            db.Table<TSchedule>().Key(path.OwnerId, path.LocalPathId).Update(
+                NIceDb::TUpdate<TSchedule::LastUpdateTime>(scheduled.LastUpdateTime.MicroSeconds()),
+                NIceDb::TUpdate<TSchedule::LastAnalyzeRowUpdates>(scheduled.LastAnalyzeRowUpdates),
+                NIceDb::TUpdate<TSchedule::LastAnalyzeRowDeletes>(scheduled.LastAnalyzeRowDeletes));
+            if (ScheduleTraversalsByTime.Has(&scheduled)) {
+                ScheduleTraversalsByTime.Update(&scheduled);
+            }
+        }
+        if (!IsStatisticsTable(path) && !ScheduleTraversalsByTime.Has(&scheduled)) {
+            ScheduleTraversalsByTime.Add(&scheduled);
+        }
     }
-    CountMinSketches.clear();
+    DeletePersistedTraversal(db, path);
+    ActiveTraversals.erase(path);
+}
 
-    DatashardRanges.clear();
-
-    KeyColumnTypes.clear();
-    Columns.clear();
-    ColumnNames.clear();
-
-    TabletsForReqDistribution.clear();
-
-    ResolveRound = 0;
-    HiveRequestRound = 0;
-    TraversalRound = 0;
+void TStatisticsAggregator::DiscardOperationTraversals(const TString& operationId, NIceDb::TNiceDb& db) {
+    if (operationId.empty()) {
+        return;
+    }
+    for (auto it = ActiveTraversals.begin(); it != ActiveTraversals.end();) {
+        auto& traversal = (it++)->second;
+        if (traversal.OperationId == operationId) {
+            RemoveTraversal(db, traversal, /*succeeded=*/false);
+        }
+    }
 }
 
 TString TStatisticsAggregator::TForceTraversalTable::GetStatusString() const {
@@ -1330,10 +1319,6 @@ bool TStatisticsAggregator::OnRenderAppHtmlPage(NMon::TEvRemoteHttpInfo::TPtr ev
             str << "PendingRequests: " << PendingRequests.size() << Endl;
             str << "ProcessUrgentInFlight: " << ProcessUrgentInFlight << Endl << Endl;
 
-            str << "Columns: " << Columns.size() << Endl;
-            str << "DatashardRanges: " << DatashardRanges.size() << Endl;
-            str << "CountMinSketches: " << CountMinSketches.size() << Endl << Endl;
-
             str << "ScheduleTraversalsByTime: " << ScheduleTraversalsByTime.Size() << Endl;
             if (!ScheduleTraversalsByTime.Empty()) {
                 auto* oldestTable = ScheduleTraversalsByTime.Top();
@@ -1352,41 +1337,33 @@ bool TStatisticsAggregator::OnRenderAppHtmlPage(NMon::TEvRemoteHttpInfo::TPtr ev
                 PrintContainerStart(ForceTraversals, 2, str, extr);
             }
 
-            str << Endl;
-            str << "NavigatePathId: " << NavigatePathId << Endl;
-
-            str << Endl;
-            str << "ForceTraversalOperationId: " << ForceTraversalOperationId.Quote() << Endl;
-            if (ForceTraversalOperationId) {
-                auto forceTraversal = CurrentForceTraversalOperation();
-                str << "  CreatedAt: " << forceTraversal->CreatedAt << Endl;
-                str << ", ReplyToActorId: " << forceTraversal->ReplyToActorId << Endl;
-                str << ", RequestingActorReattached: " << forceTraversal->RequestingActorReattached << Endl;
-                str << ", Types: " << forceTraversal->Types << Endl;
-                str << ", Tables size: " << forceTraversal->Tables.size() << Endl;
-                str << ", Tables: " << Endl;
-
-                for (size_t i = 0; i < forceTraversal->Tables.size(); ++i) {
-                    const TForceTraversalTable& table = forceTraversal->Tables[i];
-                    str << "    Table[" << i << "] PathId: " << table.PathId << Endl;
-                    str << "        Status: " << table.GetStatusString() << Endl;
-                    str << "        AnalyzedShards size: " << table.AnalyzedShards.size() << Endl;
-                    str << "        ColumnTags: " << JoinVectorIntoString(table.ColumnTags, ",") << Endl;
+            // Per-table change counters (from cached BaseStatistics).
+            for (auto& [shardId, serializedStats] : BaseStatistics) {
+                const auto& tables = serializedStats.GetTables();
+                str << "CachedChangeCounters for SchemeShard " << shardId << ": " << tables.size() << Endl;
+                for (const auto& [pathId, table] : tables) {
+                    str << "  " << pathId
+                        << " RowUpdates=" << table.Counters.RowUpdates
+                        << " RowDeletes=" << table.Counters.RowDeletes
+                        << " RowCount=" << table.Counters.RowCount << Endl;
                 }
             }
-            str << "AnalyzeActorId: " << AnalyzeActorId << Endl;
 
             str << Endl;
-            str << "TraversalStartTime: " << TraversalStartTime.ToStringUpToSeconds() << Endl;
-            str << "TraversalDatabase: " << TraversalDatabase << Endl;
-            str << "TraversalPathId: " << TraversalPathId << Endl;
-            str << "TraversalIsColumnTable: " << TraversalIsColumnTable << Endl;
-            str << "TraversalStartKey: " << TraversalStartKey.GetBuffer() << Endl;
-
-            str << Endl;
-            str << "GlobalTraversalRound: " << GlobalTraversalRound << Endl;
-            str << "TraversalRound: " << TraversalRound << Endl;
-            str << "HiveRequestRound: " << HiveRequestRound << Endl;
+            str << "ActiveTraversals: " << ActiveTraversals.size() << Endl;
+            for (const auto& [path, traversal] : ActiveTraversals) {
+                str << "  Path: " << path << " Operation: " << traversal.OperationId.Quote()
+                    << " Database: " << traversal.Database << " StartTime: " << traversal.StartTime
+                    << " AnalyzeActorId: " << traversal.AnalyzeActorId
+                    << " SaveQueryActorId: " << traversal.SaveQueryActorId << Endl;
+                if (auto* operation = ForceTraversalOperation(traversal.OperationId)) {
+                    str << "    CreatedAt: " << operation->CreatedAt << " ReplyToActorId: " << operation->ReplyToActorId << Endl;
+                    if (auto* table = ForceTraversalTable(traversal.OperationId, path)) {
+                        str << "    Status: " << table->GetStatusString()
+                            << " ColumnTags: " << JoinVectorIntoString(table->ColumnTags, ",") << Endl;
+                    }
+                }
+            }
         }
     }
 
@@ -1394,22 +1371,186 @@ bool TStatisticsAggregator::OnRenderAppHtmlPage(NMon::TEvRemoteHttpInfo::TPtr ev
     return true;
 }
 
- void TStatisticsAggregator::ReportBaseStatisticsCounters() {
-    ui64 totalRowCount = 0;
-    ui64 totalBytesSize = 0;
-    for (const auto& [_, serializedStats] : BaseStatistics) {
+TStatisticsAggregator::TBaseStatisticsTotals TStatisticsAggregator::CalculateBaseStatisticsTotals(
+    const NKikimrStat::TSchemeShardStats& stats)
+{
+    TBaseStatisticsTotals totals;
+    for (const auto& entry : stats.GetEntries()) {
+        totals.RowCount += entry.GetRowCount();
+        totals.BytesSize += entry.GetBytesSize();
+    }
+    return totals;
+}
+
+void TStatisticsAggregator::RebuildBaseStatisticsCounters() {
+    BaseStatisticsTotals = {};
+    for (auto& [_, serializedStats] : BaseStatistics) {
+        serializedStats.CommittedTotals = {};
         if (!serializedStats.Committed) {
             continue;
         }
         NKikimrStat::TSchemeShardStats stats;
-        Y_PROTOBUF_SUPPRESS_NODISCARD stats.ParseFromString(*serializedStats.Committed);
-        for (const auto& entry: stats.GetEntries()) {
-            totalRowCount += entry.GetRowCount();
-            totalBytesSize += entry.GetBytesSize();
+        if (stats.ParseFromString(*serializedStats.Committed)) {
+            serializedStats.IndexTables(stats);
+        }
+        serializedStats.CommittedTotals = CalculateBaseStatisticsTotals(stats);
+        BaseStatisticsTotals.RowCount += serializedStats.CommittedTotals.RowCount;
+        BaseStatisticsTotals.BytesSize += serializedStats.CommittedTotals.BytesSize;
+    }
+    ReportBaseStatisticsCounters();
+}
+
+void TStatisticsAggregator::ReportBaseStatisticsCounters() {
+    TabletCounters->Simple()[COUNTER_BASE_STATISTICS_TOTAL_ROW_COUNT].Set(BaseStatisticsTotals.RowCount);
+    TabletCounters->Simple()[COUNTER_BASE_STATISTICS_TOTAL_BYTES_SIZE].Set(BaseStatisticsTotals.BytesSize);
+}
+
+void TStatisticsAggregator::TSerializedBaseStats::IndexTables(const NKikimrStat::TSchemeShardStats& stats) {
+    auto& tables = ParsedTables.emplace();
+    tables.reserve(stats.EntriesSize());
+    for (const auto& entry : stats.GetEntries()) {
+        TTableBaseStats table{
+            .Counters = {entry.GetRowUpdates(), entry.GetRowDeletes(), entry.GetRowCount()},
+        };
+        if (entry.HasBytesSize()) {
+            table.BytesSize = entry.GetBytesSize();
+        }
+        tables.emplace(TPathId::FromProto(entry.GetPathId()), table);
+    }
+}
+
+const THashMap<TPathId, TStatisticsAggregator::TTableBaseStats>& TStatisticsAggregator::TSerializedBaseStats::GetTables() {
+    if (!ParsedTables) {
+        NKikimrStat::TSchemeShardStats stats;
+        if (Latest && stats.ParseFromString(*Latest)) {
+            IndexTables(stats);
+        } else {
+            ParsedTables.emplace();
         }
     }
-    TabletCounters->Simple()[COUNTER_BASE_STATISTICS_TOTAL_ROW_COUNT].Set(totalRowCount);
-    TabletCounters->Simple()[COUNTER_BASE_STATISTICS_TOTAL_BYTES_SIZE].Set(totalBytesSize);
- }
+    return *ParsedTables;
+}
+
+TStatisticsAggregator::TTableBaseStats TStatisticsAggregator::GetTableBaseStats(const TPathId& pathId, TSSId schemeShardId) {
+    auto shard = BaseStatistics.find(schemeShardId);
+    if (shard == BaseStatistics.end()) {
+        return {};
+    }
+    return shard->second.GetTables().Value(pathId, TTableBaseStats{});
+}
+
+bool TStatisticsAggregator::IsChangeRatioAboveThreshold(
+    const TChangeCounters& lastAnalyze, const TChangeCounters& current) const
+{
+    if (!EnableBackgroundAnalyzeChangeRatio) {
+        return false;
+    }
+    if (lastAnalyze.RowUpdates == Max<ui64>() || lastAnalyze.RowDeletes == Max<ui64>()) {
+        // Never analyzed — but only treat as stale once SchemeShard has sent
+        // real counters. Otherwise FinishTraversal would keep baselining at
+        // zero and we would re-analyze on every scheduling tick.
+        return current.RowCount > 0 || current.RowUpdates > 0 || current.RowDeletes > 0;
+    }
+    // RowUpdates and RowDeletes are monotonic cumulative counters, so current
+    // should not fall below the snapshot taken at the last ANALYZE. Guard
+    // against underflow.
+    if (current.RowCount == 0) {
+        return false;
+    }
+    if (current.RowUpdates <= lastAnalyze.RowUpdates && current.RowDeletes <= lastAnalyze.RowDeletes) {
+        return false;
+    }
+
+    // RowUpdates and RowDeletes are monotonic cumulative counters, so current
+    // should not fall below the snapshot taken at the last ANALYZE. Guard
+    // against underflow.
+    ui64 updatesSinceAnalyze = current.RowUpdates > lastAnalyze.RowUpdates
+        ? current.RowUpdates - lastAnalyze.RowUpdates : 0;
+    ui64 deletesSinceAnalyze = current.RowDeletes > lastAnalyze.RowDeletes
+        ? current.RowDeletes - lastAnalyze.RowDeletes : 0;
+    ui64 changesSinceAnalyze = updatesSinceAnalyze + deletesSinceAnalyze;
+    auto threshold = StatisticsConfig.GetBackgroundAnalyzeChangeRatioThresholdPercent();
+
+
+    double changeRatio = static_cast<double>(changesSinceAnalyze) / current.RowCount * 100.0;
+    return changeRatio >= static_cast<double>(threshold);
+}
+
+std::vector<const TStatisticsAggregator::TScheduleTraversal*> TStatisticsAggregator::FindStaleTables(size_t limit) {
+    // The time-ordered heap cannot identify tables above the change-ratio threshold.
+    // Examine the candidates and keep the oldest stale tables up to the limit.
+    Y_DEBUG_ABORT_UNLESS(limit > 0);
+    std::vector<const TScheduleTraversal*> oldest;
+    auto older = [](const TScheduleTraversal* l, const TScheduleTraversal* r) {
+        return std::tie(l->LastUpdateTime, l->PathId) < std::tie(r->LastUpdateTime, r->PathId);
+    };
+
+    for (const auto& [pathId, traversal] : ScheduleTraversals) {
+        if (IsStatisticsTable(pathId) || ActiveTraversals.contains(pathId)) {
+            continue;
+        }
+        // The newest selected table is at the front of the bounded heap.
+        if (oldest.size() == limit && !older(&traversal, oldest.front())) {
+            continue;
+        }
+        const auto current = GetTableBaseStats(pathId, traversal.SchemeShardId).Counters;
+        TChangeCounters lastAnalyze{traversal.LastAnalyzeRowUpdates, traversal.LastAnalyzeRowDeletes, 0};
+        if (!IsChangeRatioAboveThreshold(lastAnalyze, current)) {
+            continue;
+        }
+        if (oldest.size() == limit) {
+            std::pop_heap(oldest.begin(), oldest.end(), older);
+            oldest.pop_back();
+        }
+        oldest.push_back(&traversal);
+        std::push_heap(oldest.begin(), oldest.end(), older);
+    }
+    std::sort_heap(oldest.begin(), oldest.end(), older);
+    return oldest;
+}
+
+void TStatisticsAggregator::InitAnalyzeCounters() {
+    // Initialize dynamic counters for background ANALYZE monitoring.
+    // Uses GetSubgroup to create a single metric with a "status" label:
+    //   BackgroundAnalyze{status="pending"}   — gauge: tables needing ANALYZE
+    //   BackgroundAnalyze{status="completed"} — cumulative: successful ANALYZE
+    //   BackgroundAnalyze{status="failed"}    — cumulative: failed ANALYZE
+    auto analyzeCounters = GetServiceCounters(AppData()->Counters, "statistics")
+        ->GetSubgroup("subsystem", "background_analyze");
+    BackgroundAnalyzePendingCounter = analyzeCounters
+        ->GetSubgroup("status", "pending")->GetCounter("BackgroundAnalyze", false);
+    BackgroundAnalyzeCompletedCounter = analyzeCounters
+        ->GetSubgroup("status", "completed")->GetCounter("BackgroundAnalyze", true);
+    BackgroundAnalyzeFailedCounter = analyzeCounters
+        ->GetSubgroup("status", "failed")->GetCounter("BackgroundAnalyze", true);
+}
+
+void TStatisticsAggregator::Handle(TEvPrivate::TEvReportAnalyzeCounters::TPtr&) {
+    if (AnalyzeCountersDirty) {
+        ReportAnalyzeCounters();
+        AnalyzeCountersDirty = false;
+    }
+    Schedule(AnalyzeCountersReportPeriod, new TEvPrivate::TEvReportAnalyzeCounters());
+}
+
+void TStatisticsAggregator::ReportAnalyzeCounters() {
+    if (!EnableBackgroundAnalyzeChangeRatio) {
+        *BackgroundAnalyzePendingCounter = 0;
+        return;
+    }
+
+    ui64 pendingTables = 0;
+    for (const auto& [pathId, traversal] : ScheduleTraversals) {
+        if (!traversal.IsColumnTable) {
+            continue;
+        }
+        const auto current = GetTableBaseStats(pathId, traversal.SchemeShardId).Counters;
+        TChangeCounters lastAnalyze{traversal.LastAnalyzeRowUpdates, traversal.LastAnalyzeRowDeletes, 0};
+        if (IsChangeRatioAboveThreshold(lastAnalyze, current)) {
+            ++pendingTables;
+        }
+    }
+    *BackgroundAnalyzePendingCounter = pendingTables;
+}
 
 } // NKikimr::NStat

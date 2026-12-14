@@ -1,11 +1,19 @@
+#include <ydb/tests/stress/kv_volume_tool/endpoint_select.h>
+
+#include <ydb/public/api/grpc/ydb_discovery_v1.grpc.pb.h>
 #include <ydb/public/api/grpc/ydb_keyvalue_v1.grpc.pb.h>
+#include <ydb/public/api/protos/ydb_issue_message.pb.h>
 #include <ydb/public/api/protos/ydb_keyvalue.pb.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
 #include <library/cpp/getopt/last_getopt.h>
 
+#include <util/generic/size_literals.h>
 #include <util/stream/output.h>
 #include <util/string/builder.h>
+#include <util/string/join.h>
+#include <util/string/printf.h>
+#include <util/string/split.h>
 #include <util/system/env.h>
 #include <util/stream/file.h>
 #include <util/string/strip.h>
@@ -17,7 +25,18 @@
 #include <grpcpp/client_context.h>
 #include <grpcpp/security/credentials.h>
 
+#include <grpcpp/support/channel_arguments.h>
+#include <grpc/impl/channel_arg_names.h>
+
+#if defined(_win_)
+#include <fcntl.h>
+#include <io.h>
+#endif
+
+#include <cstdio>
 #include <chrono>
+#include <cinttypes>
+#include <csignal>
 #include <memory>
 #include <thread>
 #include <atomic>
@@ -25,6 +44,8 @@
 #include <vector>
 #include <algorithm>
 #include <random>
+#include <tuple>
+#include <type_traits>
 
 
 using namespace std::chrono_literals;
@@ -34,23 +55,60 @@ static TString AuthToken;
 
 namespace {
 
+constexpr int TryNextNode = -1;
 constexpr auto GrpcDeadline = 30s;
-constexpr ui64 GrpcMaxMessageSize = 64000000;
-constexpr ui64 FileTransferChunkSize = 32 * 1024 * 1024;
+constexpr ui64 GrpcMaxMessageSize = 64_MB;
+constexpr ui64 FileTransferChunkSize = 32_MB;
+constexpr ui64 MinValueSizeForRateLimit = 64_KB;
 constexpr const char* YdbAuthHeader = "x-ydb-auth-ticket";
 constexpr const char* YdbDatabaseHeader = "x-ydb-database";
+// W3C trace context, https://w3c.github.io/trace-context/#header-name
+constexpr const char* OtelTraceHeader = "traceparent";
 
 TString GetAuthToken() {
     return AuthToken;
 }
 
-void AdjustContext(grpc::ClientContext& ctx, const TString& database) {
+TString MakeVolumePath(const TString& database, const TString& path) {
+    if (database.empty() || path.StartsWith(database)) {
+        return path;
+    }
+    if (database.back() == '/') {
+        return database + path;
+    }
+    return database + "/" + path;
+}
+
+struct TTraceContext {
+    TString Traceparent;
+    TString TraceId;
+};
+
+// Generates a traceparent header: "00-<32 hex trace id>-<16 hex span id>-01".
+// Only the id fields are random; the version and sampled flag are fixed.
+// The server picks the tracing level from the matching external_throttling rule in
+// tracing_config, so the sampled flag here is informational only.
+TTraceContext MakeTraceparent() {
+    static thread_local std::mt19937_64 rng(std::random_device{}());
+    const ui64 hi = rng() | 1;
+    const ui64 lo = rng();
+    const ui64 spanId = rng() | 1;
+    TTraceContext ctx;
+    ctx.TraceId = Sprintf("%016" PRIx64 "%016" PRIx64, hi, lo);
+    ctx.Traceparent = Sprintf("00-%s-%016" PRIx64 "-01", ctx.TraceId.c_str(), spanId);
+    return ctx;
+}
+
+void AdjustContext(grpc::ClientContext& ctx, const TString& database, const TString& traceparent = {}) {
     auto token = GetAuthToken();
     if (!token.empty()) {
         ctx.AddMetadata(YdbAuthHeader, token);
     }
     if (!database.empty()) {
         ctx.AddMetadata(YdbDatabaseHeader, database);
+    }
+    if (!traceparent.empty()) {
+        ctx.AddMetadata(OtelTraceHeader, traceparent);
     }
     ctx.set_deadline(std::chrono::system_clock::now() + GrpcDeadline);
 }
@@ -80,26 +138,395 @@ std::shared_ptr<grpc::ChannelCredentials> MakeChannelCredentials(bool useTls) {
     return grpc::InsecureChannelCredentials();
 }
 
-std::shared_ptr<grpc::Channel> CreateGrpcChannel(const TString& endpoint, bool useTls) {
+struct TNodeEndpoint {
+    TString HostPort;
+    bool UseTls = false;
+    TString SslTargetNameOverride;
+    float LoadFactor = 0;
+    bool Local = false;
+};
+
+std::shared_ptr<grpc::Channel> MakeGrpcChannel(const TNodeEndpoint& node, ui32 channelId = 0) {
     grpc::ChannelArguments args;
-    args.SetMaxSendMessageSize(GrpcMaxMessageSize);
     args.SetMaxReceiveMessageSize(GrpcMaxMessageSize);
-    return grpc::CreateCustomChannel(endpoint, MakeChannelCredentials(useTls), args);
+    args.SetMaxSendMessageSize(GrpcMaxMessageSize);
+    // Default gRPC shares one TCP connection across all Channel objects to the same
+    // target. Each load worker must get its own connection.
+    args.SetInt(GRPC_ARG_USE_LOCAL_SUBCHANNEL_POOL, 1);
+    args.SetInt(GRPC_ARG_CHANNEL_ID, static_cast<int>(channelId));
+    if (!node.SslTargetNameOverride.empty()) {
+        args.SetSslTargetNameOverride(std::string(node.SslTargetNameOverride));
+    }
+    return grpc::CreateCustomChannel(std::string(node.HostPort), MakeChannelCredentials(node.UseTls), args);
 }
 
-TString MakeVolumePath(const TString& database, const TString& path) {
-    if (database.empty() || path.StartsWith(database)) {
-        return path;
-    }
-    if (database.back() == '/') {
-        return database + path;
-    }
-    return database + "/" + path;
+bool IsNodeUnavailable(const grpc::Status& status) {
+    const grpc::StatusCode code = status.error_code();
+    return code == grpc::StatusCode::UNAVAILABLE || code == grpc::StatusCode::DEADLINE_EXCEEDED || code == grpc::StatusCode::UNIMPLEMENTED;
 }
 
-int DescribeVolume(const TString& endpoint, const TString& database, const TString& path, bool useTls) {
-    auto channel = CreateGrpcChannel(endpoint, useTls);
-    auto stub = Ydb::KeyValue::V1::KeyValueService::NewStub(channel);
+int FailGrpc(const grpc::Status& status) {
+    if (IsNodeUnavailable(status)) {
+        return TryNextNode;
+    }
+    Cerr << "gRPC call failed: " << status.error_message() << Endl;
+    return 1;
+}
+
+int FailOperation(const char* name, const Ydb::Operations::Operation& operation) {
+    if (operation.status() == Ydb::StatusIds::UNAVAILABLE) {
+        return TryNextNode;
+    }
+    Cerr << name << " failed with status: " << StatusToString(operation.status()) << Endl;
+    if (operation.issues_size() > 0) {
+        Cerr << "Issues:" << Endl;
+        for (const auto& issue : operation.issues()) {
+            Cerr << "  " << issue.message() << Endl;
+        }
+    }
+    return 1;
+}
+
+using TKvStub = Ydb::KeyValue::V1::KeyValueService::Stub;
+
+struct TNodeSession {
+    std::shared_ptr<TVector<TNodeEndpoint>> Nodes = std::make_shared<TVector<TNodeEndpoint>>();
+    size_t Index = 0;
+    size_t PreferredIndex = 0;
+    ui32 ChannelId = 0;
+    bool Ready = false;
+    TString DiscoveryHostPort;
+    bool DiscoveryUseTls = false;
+    TString Database;
+    const std::atomic<bool>* Stop = nullptr;
+    std::chrono::steady_clock::time_point Deadline = std::chrono::steady_clock::time_point::max();
+    std::shared_ptr<grpc::Channel> Channel;
+    std::unique_ptr<TKvStub> KvStub;
+
+    static TNodeSession Discover(const TString& endpoint, bool useTls, const TString& database) {
+        TNodeSession session;
+        session.DiscoveryHostPort = endpoint;
+        session.DiscoveryUseTls = useTls;
+        session.Database = database;
+        if (!session.ReloadEndpoints()) {
+            return session;
+        }
+        session.Ready = true;
+        session.Reopen();
+        return session;
+    }
+
+    const TVector<TNodeEndpoint>& Endpoints() const {
+        return *Nodes;
+    }
+
+    TNodeSession Spawn(
+        size_t index,
+        ui32 channelId,
+        const std::atomic<bool>* stop = nullptr,
+        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max()) const
+    {
+        TNodeSession session;
+        session.Nodes = Nodes;
+        session.PreferredIndex = index;
+        session.Index = Nodes->empty() ? 0 : index % Nodes->size();
+        session.ChannelId = channelId;
+        session.Ready = Ready;
+        session.DiscoveryHostPort = DiscoveryHostPort;
+        session.DiscoveryUseTls = DiscoveryUseTls;
+        session.Database = Database;
+        session.Stop = stop;
+        session.Deadline = deadline;
+        if (session.Ready) {
+            session.Reopen();
+        }
+        return session;
+    }
+
+    template <typename TFn>
+    int Call(TFn&& fn) {
+        if (!Ready || Nodes->empty()) {
+            Cerr << "Discovery returned no endpoints" << Endl;
+            return 1;
+        }
+        const int code = Retry([&] {
+            return fn(*KvStub);
+        }, true);
+        if (code != TryNextNode) {
+            return code;
+        }
+        Cerr << "Failed to connect to any discovered endpoint:" << Endl;
+        for (const auto& node : *Nodes) {
+            Cerr << "  " << node.HostPort << Endl;
+        }
+        return 1;
+    }
+
+    template <typename TFn>
+    bool Call(TFn&& fn, TString& errorOut) {
+        if (!Ready || Nodes->empty()) {
+            errorOut = "discovery returned no endpoints";
+            return false;
+        }
+        const int code = Retry([&] {
+            errorOut.clear();
+            return fn(*KvStub);
+        }, false);
+        if (code == TryNextNode && errorOut.empty()) {
+            errorOut = "all discovered endpoints are unavailable";
+        }
+        return code == 0;
+    }
+
+private:
+    static constexpr int DiscoveryRounds = 2;
+
+    bool Stopped() const {
+        if (Stop && Stop->load(std::memory_order_relaxed)) {
+            return true;
+        }
+        return std::chrono::steady_clock::now() >= Deadline;
+    }
+
+    bool WaitBeforeRediscovery() const {
+        for (int step = 0; step < 10; ++step) {
+            if (Stopped()) {
+                return false;
+            }
+            std::this_thread::sleep_for(100ms);
+        }
+        return !Stopped();
+    }
+
+    template <typename TFn>
+    int Retry(TFn&& fn, bool logAlways) {
+        for (int round = 0; round < DiscoveryRounds; ++round) {
+            if (round > 0) {
+                if (Stopped() || !WaitBeforeRediscovery() || !ReloadEndpoints()) {
+                    break;
+                }
+                Reopen();
+            }
+            const size_t count = Nodes->size();
+            for (size_t attempt = 0; attempt < count; ++attempt) {
+                if (attempt > 0 && Stopped()) {
+                    break;
+                }
+                if (VerboseMode) {
+                    Cerr << "Trying endpoint: " << (*Nodes)[Index].HostPort << Endl;
+                }
+                const int code = fn();
+                if (code != TryNextNode) {
+                    return code;
+                }
+                if (attempt + 1 == count || Stopped()) {
+                    break;
+                }
+                if (logAlways || VerboseMode) {
+                    Cerr << "Endpoint " << (*Nodes)[Index].HostPort << " is unavailable, trying the next one" << Endl;
+                }
+                Index = (Index + 1) % count;
+                Reopen();
+            }
+        }
+        return TryNextNode;
+    }
+
+    void Reopen() {
+        Channel = MakeGrpcChannel((*Nodes)[Index], ChannelId);
+        KvStub = Ydb::KeyValue::V1::KeyValueService::NewStub(Channel);
+    }
+
+    static void OrderNodes(TVector<TNodeEndpoint>& nodes) {
+        std::stable_sort(nodes.begin(), nodes.end(), [](const TNodeEndpoint& left, const TNodeEndpoint& right) {
+            if (left.Local != right.Local) {
+                return left.Local;
+            }
+            return left.LoadFactor < right.LoadFactor;
+        });
+    }
+
+    bool ReloadEndpoints() {
+        auto fresh = std::make_shared<TVector<TNodeEndpoint>>();
+        if (!FetchEndpoints(*fresh)) {
+            return false;
+        }
+        OrderNodes(*fresh);
+        Nodes = std::move(fresh);
+        Index = PreferredIndex % Nodes->size();
+        return true;
+    }
+
+    bool FetchEndpoints(TVector<TNodeEndpoint>& nodes) const {
+        TNodeEndpoint bootstrap;
+        bootstrap.HostPort = DiscoveryHostPort;
+        bootstrap.UseTls = DiscoveryUseTls;
+
+        auto channel = MakeGrpcChannel(bootstrap);
+        auto stub = Ydb::Discovery::V1::DiscoveryService::NewStub(channel);
+
+        Ydb::Discovery::ListEndpointsRequest request;
+        request.set_database(Database);
+
+        if (VerboseMode) {
+            TString requestText;
+            google::protobuf::TextFormat::PrintToString(request, &requestText);
+            Cerr << "=== Discovery request ===" << Endl;
+            Cerr << requestText << Endl;
+        }
+
+        Ydb::Discovery::ListEndpointsResponse response;
+        grpc::ClientContext context;
+        AdjustContext(context, Database);
+
+        grpc::Status status = stub->ListEndpoints(&context, request, &response);
+
+        if (VerboseMode) {
+            TString responseText;
+            google::protobuf::TextFormat::PrintToString(response, &responseText);
+            Cerr << "=== Discovery response ===" << Endl;
+            Cerr << responseText << Endl;
+        }
+
+        if (!status.ok()) {
+            Cerr << "Discovery gRPC call failed: " << status.error_message() << Endl;
+            return false;
+        }
+
+        if (response.operation().status() != Ydb::StatusIds::SUCCESS) {
+            Cerr << "Discovery failed with status: " << StatusToString(response.operation().status()) << Endl;
+            if (response.operation().issues_size() > 0) {
+                Cerr << "Issues:" << Endl;
+                for (const auto& issue : response.operation().issues()) {
+                    Cerr << "  " << issue.message() << Endl;
+                }
+            }
+            return false;
+        }
+
+        Ydb::Discovery::ListEndpointsResult result;
+        if (!response.operation().result().UnpackTo(&result)) {
+            Cerr << "Failed to unpack ListEndpointsResult" << Endl;
+            return false;
+        }
+
+        const TString selfLocation = result.self_location();
+        for (const auto& info : result.endpoints()) {
+            if (info.port() == 0) {
+                continue;
+            }
+            for (auto& candidate : NKvVolumeTool::SelectEndpoints(info, DiscoveryUseTls)) {
+                TNodeEndpoint node;
+                node.HostPort = std::move(candidate.HostPort);
+                node.UseTls = DiscoveryUseTls;
+                node.SslTargetNameOverride = std::move(candidate.SslTargetNameOverride);
+                node.LoadFactor = info.load_factor();
+                node.Local = !selfLocation.empty() && info.location() == selfLocation;
+                nodes.push_back(std::move(node));
+            }
+        }
+
+        if (nodes.empty()) {
+            Cerr << "Discovery returned no endpoints" << Endl;
+            return false;
+        }
+
+        if (VerboseMode) {
+            Cerr << "Discovered " << nodes.size() << " endpoints";
+            if (!selfLocation.empty()) {
+                Cerr << ", self location: " << selfLocation;
+            }
+            Cerr << Endl;
+            for (const auto& node : nodes) {
+                Cerr << "  " << node.HostPort
+                     << " load=" << node.LoadFactor
+                     << (node.Local ? " local" : "")
+                     << Endl;
+            }
+        }
+
+        return true;
+    }
+};
+
+std::atomic<bool>* LoadStopFlag = nullptr;
+
+void HandleLoadSignal(int) {
+    if (LoadStopFlag) {
+        LoadStopFlag->store(true, std::memory_order_relaxed);
+    }
+}
+
+class TByteRateLimiter {
+public:
+    explicit TByteRateLimiter(ui64 bytesPerSec)
+        : BytesPerSec(bytesPerSec)
+        , Start(std::chrono::steady_clock::now())
+    {
+    }
+
+    void Acquire(ui64 bytes) {
+        if (BytesPerSec == 0) {
+            return;
+        }
+        while (true) {
+            ui64 already = Consumed.load(std::memory_order_relaxed);
+            const double elapsed = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - Start).count();
+            const ui64 budget = static_cast<ui64>(elapsed * BytesPerSec);
+            if (already <= budget) {
+                if (Consumed.compare_exchange_weak(already, already + bytes, std::memory_order_relaxed)) {
+                    return;
+                }
+                continue;
+            }
+            const double waitSec = static_cast<double>(already - budget) / BytesPerSec;
+            auto wait = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::duration<double>(waitSec));
+            if (wait < 1ms) {
+                wait = 1ms;
+            }
+            std::this_thread::sleep_for(wait);
+        }
+    }
+
+private:
+    const ui64 BytesPerSec;
+    const std::chrono::steady_clock::time_point Start;
+    std::atomic<ui64> Consumed{0};
+};
+
+double ToMiBps(ui64 bytes, double seconds) {
+    if (seconds <= 0) {
+        return 0;
+    }
+    return static_cast<double>(bytes) / (1.0 * 1_MB) / seconds;
+}
+
+template <typename TCallback>
+class TScopedTimer {
+public:
+    explicit TScopedTimer(TCallback&& callback) {
+        const auto begin = std::chrono::steady_clock::now();
+        Result_ = callback();
+        Duration_ = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - begin);
+    }
+
+    std::chrono::milliseconds GetDuration() const noexcept {
+        return Duration_;
+    }
+
+    const std::invoke_result_t<TCallback>& GetResult() const noexcept {
+        return Result_;
+    }
+
+private:
+    std::invoke_result_t<TCallback> Result_{};
+    std::chrono::milliseconds Duration_{0};
+};
+
+int DescribeVolume(TKvStub& stub, const TString& database, const TString& path) {
 
     Ydb::KeyValue::DescribeVolumeRequest request;
     request.set_path(path);
@@ -115,7 +542,7 @@ int DescribeVolume(const TString& endpoint, const TString& database, const TStri
     grpc::ClientContext context;
     AdjustContext(context, database);
 
-    grpc::Status status = stub->DescribeVolume(&context, request, &response);
+    grpc::Status status = stub.DescribeVolume(&context, request, &response);
 
     if (VerboseMode) {
         TString responseText;
@@ -125,19 +552,11 @@ int DescribeVolume(const TString& endpoint, const TString& database, const TStri
     }
 
     if (!status.ok()) {
-        Cerr << "gRPC call failed: " << status.error_message() << Endl;
-        return 1;
+        return FailGrpc(status);
     }
 
     if (response.operation().status() != Ydb::StatusIds::SUCCESS) {
-        Cerr << "DescribeVolume failed with status: " << StatusToString(response.operation().status()) << Endl;
-        if (response.operation().issues_size() > 0) {
-            Cerr << "Issues:" << Endl;
-            for (const auto& issue : response.operation().issues()) {
-                Cerr << "  " << issue.message() << Endl;
-            }
-        }
-        return 1;
+        return FailOperation("DescribeVolume", response.operation());
     }
 
     Ydb::KeyValue::DescribeVolumeResult result;
@@ -169,9 +588,7 @@ int DescribeVolume(const TString& endpoint, const TString& database, const TStri
     return 0;
 }
 
-int CreateVolume(const TString& endpoint, const TString& database, const TString& path, ui32 partitionCount, const TVector<TString>& channelMedia, bool useTls) {
-    auto channel = CreateGrpcChannel(endpoint, useTls);
-    auto stub = Ydb::KeyValue::V1::KeyValueService::NewStub(channel);
+int CreateVolume(TKvStub& stub, const TString& database, const TString& path, ui32 partitionCount, const TVector<TString>& channelMedia) {
 
     Ydb::KeyValue::CreateVolumeRequest request;
     request.set_path(path);
@@ -195,7 +612,7 @@ int CreateVolume(const TString& endpoint, const TString& database, const TString
     grpc::ClientContext context;
     AdjustContext(context, database);
 
-    grpc::Status status = stub->CreateVolume(&context, request, &response);
+    grpc::Status status = stub.CreateVolume(&context, request, &response);
 
     if (VerboseMode) {
         TString responseText;
@@ -205,28 +622,18 @@ int CreateVolume(const TString& endpoint, const TString& database, const TString
     }
 
     if (!status.ok()) {
-        Cerr << "gRPC call failed: " << status.error_message() << Endl;
-        return 1;
+        return FailGrpc(status);
     }
 
     if (response.operation().status() != Ydb::StatusIds::SUCCESS) {
-        Cerr << "CreateVolume failed with status: " << StatusToString(response.operation().status()) << Endl;
-        if (response.operation().issues_size() > 0) {
-            Cerr << "Issues:" << Endl;
-            for (const auto& issue : response.operation().issues()) {
-                Cerr << "  " << issue.message() << Endl;
-            }
-        }
-        return 1;
+        return FailOperation("CreateVolume", response.operation());
     }
 
     Cout << "Volume created successfully" << Endl;
     return 0;
 }
 
-int RemoveVolume(const TString& endpoint, const TString& database, const TString& path, bool useTls) {
-    auto channel = CreateGrpcChannel(endpoint, useTls);
-    auto stub = Ydb::KeyValue::V1::KeyValueService::NewStub(channel);
+int RemoveVolume(TKvStub& stub, const TString& database, const TString& path) {
 
     Ydb::KeyValue::DropVolumeRequest request;
     request.set_path(path);
@@ -242,7 +649,7 @@ int RemoveVolume(const TString& endpoint, const TString& database, const TString
     grpc::ClientContext context;
     AdjustContext(context, database);
 
-    grpc::Status status = stub->DropVolume(&context, request, &response);
+    grpc::Status status = stub.DropVolume(&context, request, &response);
 
     if (VerboseMode) {
         TString responseText;
@@ -252,28 +659,18 @@ int RemoveVolume(const TString& endpoint, const TString& database, const TString
     }
 
     if (!status.ok()) {
-        Cerr << "gRPC call failed: " << status.error_message() << Endl;
-        return 1;
+        return FailGrpc(status);
     }
 
     if (response.operation().status() != Ydb::StatusIds::SUCCESS) {
-        Cerr << "DropVolume failed with status: " << StatusToString(response.operation().status()) << Endl;
-        if (response.operation().issues_size() > 0) {
-            Cerr << "Issues:" << Endl;
-            for (const auto& issue : response.operation().issues()) {
-                Cerr << "  " << issue.message() << Endl;
-            }
-        }
-        return 1;
+        return FailOperation("DropVolume", response.operation());
     }
 
     Cout << "Volume removed successfully" << Endl;
     return 0;
 }
 
-int AlterVolume(const TString& endpoint, const TString& database, const TString& path, ui32 partitionCount, const TVector<TString>& channelMedia, bool useTls) {
-    auto channel = CreateGrpcChannel(endpoint, useTls);
-    auto stub = Ydb::KeyValue::V1::KeyValueService::NewStub(channel);
+int AlterVolume(TKvStub& stub, const TString& database, const TString& path, ui32 partitionCount, const TVector<TString>& channelMedia) {
 
     Ydb::KeyValue::AlterVolumeRequest request;
     request.set_path(path);
@@ -300,7 +697,7 @@ int AlterVolume(const TString& endpoint, const TString& database, const TString&
     grpc::ClientContext context;
     AdjustContext(context, database);
 
-    grpc::Status status = stub->AlterVolume(&context, request, &response);
+    grpc::Status status = stub.AlterVolume(&context, request, &response);
 
     if (VerboseMode) {
         TString responseText;
@@ -310,28 +707,18 @@ int AlterVolume(const TString& endpoint, const TString& database, const TString&
     }
 
     if (!status.ok()) {
-        Cerr << "gRPC call failed: " << status.error_message() << Endl;
-        return 1;
+        return FailGrpc(status);
     }
 
     if (response.operation().status() != Ydb::StatusIds::SUCCESS) {
-        Cerr << "AlterVolume failed with status: " << StatusToString(response.operation().status()) << Endl;
-        if (response.operation().issues_size() > 0) {
-            Cerr << "Issues:" << Endl;
-            for (const auto& issue : response.operation().issues()) {
-                Cerr << "  " << issue.message() << Endl;
-            }
-        }
-        return 1;
+        return FailOperation("AlterVolume", response.operation());
     }
 
     Cout << "Volume altered successfully" << Endl;
     return 0;
 }
 
-int ReadValue(const TString& endpoint, const TString& database, const TString& path, ui64 partitionId, const TString& key, ui64 offset, ui64 size, bool useTls) {
-    auto channel = CreateGrpcChannel(endpoint, useTls);
-    auto stub = Ydb::KeyValue::V1::KeyValueService::NewStub(channel);
+int ReadValue(TKvStub& stub, const TString& database, const TString& path, ui64 partitionId, const TString& key, ui64 offset, ui64 size) {
 
     Ydb::KeyValue::ReadRequest request;
     request.set_path(path);
@@ -351,7 +738,7 @@ int ReadValue(const TString& endpoint, const TString& database, const TString& p
     grpc::ClientContext context;
     AdjustContext(context, database);
 
-    grpc::Status status = stub->Read(&context, request, &response);
+    grpc::Status status = stub.Read(&context, request, &response);
 
     if (VerboseMode) {
         TString responseText;
@@ -361,19 +748,11 @@ int ReadValue(const TString& endpoint, const TString& database, const TString& p
     }
 
     if (!status.ok()) {
-        Cerr << "gRPC call failed: " << status.error_message() << Endl;
-        return 1;
+        return FailGrpc(status);
     }
 
     if (response.operation().status() != Ydb::StatusIds::SUCCESS) {
-        Cerr << "Read failed with status: " << StatusToString(response.operation().status()) << Endl;
-        if (response.operation().issues_size() > 0) {
-            Cerr << "Issues:" << Endl;
-            for (const auto& issue : response.operation().issues()) {
-                Cerr << "  " << issue.message() << Endl;
-            }
-        }
-        return 1;
+        return FailOperation("Read", response.operation());
     }
 
     Ydb::KeyValue::ReadResult result;
@@ -394,9 +773,7 @@ int ReadValue(const TString& endpoint, const TString& database, const TString& p
     return 0;
 }
 
-int WriteValue(const TString& endpoint, const TString& database, const TString& path, ui64 partitionId, const TString& key, const TString& value, ui32 storageChannel, bool useTls) {
-    auto channel = CreateGrpcChannel(endpoint, useTls);
-    auto stub = Ydb::KeyValue::V1::KeyValueService::NewStub(channel);
+int WriteValue(TKvStub& stub, const TString& database, const TString& path, ui64 partitionId, const TString& key, const TString& value, ui32 storageChannel) {
 
     Ydb::KeyValue::ExecuteTransactionRequest request;
     request.set_path(path);
@@ -421,7 +798,7 @@ int WriteValue(const TString& endpoint, const TString& database, const TString& 
     grpc::ClientContext context;
     AdjustContext(context, database);
 
-    grpc::Status status = stub->ExecuteTransaction(&context, request, &response);
+    grpc::Status status = stub.ExecuteTransaction(&context, request, &response);
 
     if (VerboseMode) {
         TString responseText;
@@ -431,19 +808,11 @@ int WriteValue(const TString& endpoint, const TString& database, const TString& 
     }
 
     if (!status.ok()) {
-        Cerr << "gRPC call failed: " << status.error_message() << Endl;
-        return 1;
+        return FailGrpc(status);
     }
 
     if (response.operation().status() != Ydb::StatusIds::SUCCESS) {
-        Cerr << "Write failed with status: " << StatusToString(response.operation().status()) << Endl;
-        if (response.operation().issues_size() > 0) {
-            Cerr << "Issues:" << Endl;
-            for (const auto& issue : response.operation().issues()) {
-                Cerr << "  " << issue.message() << Endl;
-            }
-        }
-        return 1;
+        return FailOperation("Write", response.operation());
     }
 
     Ydb::KeyValue::ExecuteTransactionResult result;
@@ -512,19 +881,15 @@ int ExecuteTransaction(
     }
 
     if (!status.ok()) {
+        if (IsNodeUnavailable(status)) {
+            return TryNextNode;
+        }
         Cerr << "gRPC call failed: " << status.error_message() << Endl;
         return 1;
     }
 
     if (response.operation().status() != Ydb::StatusIds::SUCCESS) {
-        Cerr << operationName << " failed with status: " << StatusToString(response.operation().status()) << Endl;
-        if (response.operation().issues_size() > 0) {
-            Cerr << "Issues:" << Endl;
-            for (const auto& issue : response.operation().issues()) {
-                Cerr << "  " << issue.message() << Endl;
-            }
-        }
-        return 1;
+        return FailOperation(operationName, response.operation());
     }
 
     Ydb::KeyValue::ExecuteTransactionResult result;
@@ -536,7 +901,7 @@ int ExecuteTransaction(
     return 0;
 }
 
-bool ReadValueChunk(
+int ReadValueChunk(
     Ydb::KeyValue::V1::KeyValueService::Stub& stub,
     const TString& database,
     const TString& path,
@@ -575,27 +940,23 @@ bool ReadValueChunk(
     }
 
     if (!status.ok()) {
+        if (IsNodeUnavailable(status)) {
+            return TryNextNode;
+        }
         Cerr << "gRPC call failed: " << status.error_message() << Endl;
-        return false;
+        return 1;
     }
 
     if (response.operation().status() != Ydb::StatusIds::SUCCESS) {
-        Cerr << "Read failed with status: " << StatusToString(response.operation().status()) << Endl;
-        if (response.operation().issues_size() > 0) {
-            Cerr << "Issues:" << Endl;
-            for (const auto& issue : response.operation().issues()) {
-                Cerr << "  " << issue.message() << Endl;
-            }
-        }
-        return false;
+        return FailOperation("Read", response.operation());
     }
 
     if (!response.operation().result().UnpackTo(&result)) {
         Cerr << "Failed to unpack ReadResult" << Endl;
-        return false;
+        return 1;
     }
 
-    return true;
+    return 0;
 }
 
 void CleanupPartKeys(
@@ -621,121 +982,154 @@ void CleanupPartKeys(
     }
 }
 
-int UploadFile(const TString& endpoint, const TString& database, const TString& path, ui64 partitionId, const TString& key, const TString& filePath, ui32 storageChannel, bool useTls) {
-    const i64 fileSize = GetFileLength(filePath);
-    if (fileSize < 0) {
-        Cerr << "Failed to get file size: " << filePath << Endl;
-        return 1;
+void SetBinaryStdio() {
+#if defined(_win_)
+    if (_setmode(_fileno(stdin), _O_BINARY) == -1 || _setmode(_fileno(stdout), _O_BINARY) == -1) {
+        throw std::runtime_error("Failed to set binary mode for stdin/stdout");
+    }
+#else
+    // POSIX standard streams are always binary; no mode switch is needed.
+#endif
+}
+
+bool IsStdioPath(const TString& path) {
+    return path == "-";
+}
+
+int UploadFile(TKvStub& stub, const TString& database, const TString& path, ui64 partitionId, const TString& key, const TString& filePath, ui32 storageChannel) {
+    const bool stdio = IsStdioPath(filePath);
+    const i64 fileSize = stdio ? 0 : GetFileLength(filePath);
+    if (stdio) {
+        SetBinaryStdio();
+        Cout << "Uploading data from stdin" << Endl;
+    } else {
+        if (fileSize < 0) {
+            Cerr << "Failed to get file size: " << filePath << Endl;
+            return 1;
+        }
+        Cout << "Uploading file: " << filePath << " (" << fileSize << " bytes)" << Endl;
     }
 
-    Cout << "Uploading file: " << filePath << " (" << fileSize << " bytes)" << Endl;
+    TVector<TString> partKeys;
+    if (!stdio) {
+        partKeys.reserve((fileSize + FileTransferChunkSize - 1) / FileTransferChunkSize);
+    }
 
-    auto channel = CreateGrpcChannel(endpoint, useTls);
-    auto stub = Ydb::KeyValue::V1::KeyValueService::NewStub(channel);
+    std::unique_ptr<TFileInput> fileInput;
+    IInputStream* input = nullptr;
+    if (stdio) {
+        input = &Cin;
+    } else {
+        fileInput = std::make_unique<TFileInput>(filePath);
+        input = fileInput.get();
+    }
 
-    if (static_cast<ui64>(fileSize) <= FileTransferChunkSize) {
-        TFileInput fileInput(filePath);
-        const TString value = fileInput.ReadAll();
+    TVector<char> buffer(FileTransferChunkSize);
+    ui64 partIndex = 0;
+    ui64 totalBytes = 0;
+    size_t readBytes = input->Load(buffer.data(), buffer.size());
+    char nextByte = 0;
+    bool hasNext = readBytes == buffer.size() && input->ReadChar(nextByte);
+    const bool singlePart = !hasNext;
+
+    while (true) {
+        const TString partKey = singlePart ? key : MakePartKey(key, partIndex);
+        if (!singlePart) {
+            partKeys.push_back(partKey);
+        }
 
         Ydb::KeyValue::ExecuteTransactionRequest request;
         request.set_path(path);
         request.set_partition_id(partitionId);
 
         auto* write = request.add_commands()->mutable_write();
-        write->set_key(key);
-        write->set_value(value);
+        write->set_key(partKey);
+        write->set_value(TStringBuf(buffer.data(), readBytes));
         if (storageChannel > 0) {
             write->set_storage_channel(storageChannel);
         }
 
-        if (ExecuteTransaction(*stub, database, std::move(request), "Write") != 0) {
-            return 1;
-        }
-    } else {
-        TVector<TString> partKeys;
-        partKeys.reserve((fileSize + FileTransferChunkSize - 1) / FileTransferChunkSize);
-
-        TFileInput fileInput(filePath);
-        TVector<char> buffer(FileTransferChunkSize);
-        ui64 partIndex = 0;
-
-        while (true) {
-            const size_t readBytes = fileInput.Read(buffer.data(), buffer.size());
-            if (readBytes == 0) {
-                break;
+        Cout << "Uploading part " << partIndex << ": key=" << partKey << " (" << readBytes << " bytes)" << Endl;
+        if (const int code = ExecuteTransaction(stub, database, std::move(request), "Write"); code != 0) {
+            if (stdio || code != TryNextNode) {
+                CleanupPartKeys(stub, database, path, partitionId, partKeys);
+                return code != TryNextNode ? code : 1;
             }
-
-            const TString partKey = MakePartKey(key, partIndex);
-            partKeys.push_back(partKey);
-
-            Ydb::KeyValue::ExecuteTransactionRequest request;
-            request.set_path(path);
-            request.set_partition_id(partitionId);
-
-            auto* write = request.add_commands()->mutable_write();
-            write->set_key(partKey);
-            write->set_value(TStringBuf(buffer.data(), readBytes));
-            if (storageChannel > 0) {
-                write->set_storage_channel(storageChannel);
-            }
-
-            Cout << "Uploading part " << partIndex << ": key=" << partKey << " (" << readBytes << " bytes)" << Endl;
-            if (ExecuteTransaction(*stub, database, std::move(request), "Write") != 0) {
-                CleanupPartKeys(*stub, database, path, partitionId, partKeys);
-                return 1;
-            }
-
-            ++partIndex;
+            return code;
         }
 
-        Ydb::KeyValue::ExecuteTransactionRequest request;
-        request.set_path(path);
-        request.set_partition_id(partitionId);
-
-        auto* concat = request.add_commands()->mutable_concat();
-        for (const auto& partKey : partKeys) {
-            concat->add_input_keys(partKey);
+        totalBytes += readBytes;
+        if (singlePart) {
+            Cout << "File uploaded successfully: " << filePath << " -> key=" << key << " (" << totalBytes << " bytes)" << Endl;
+            return 0;
         }
-        concat->set_output_key(key);
-        concat->set_keep_inputs(false);
-
-        Cout << "Concatenating " << partKeys.size() << " part(s) into key=" << key << Endl;
-        if (ExecuteTransaction(*stub, database, std::move(request), "Concat") != 0) {
-            CleanupPartKeys(*stub, database, path, partitionId, partKeys);
-            return 1;
+        ++partIndex;
+        if (!hasNext) {
+            break;
         }
+        buffer[0] = nextByte;
+        readBytes = 1 + input->Load(buffer.data() + 1, buffer.size() - 1);
+        hasNext = readBytes == buffer.size() && input->ReadChar(nextByte);
     }
 
-    Cout << "File uploaded successfully: " << filePath << " -> key=" << key << " (" << fileSize << " bytes)" << Endl;
+    Ydb::KeyValue::ExecuteTransactionRequest request;
+    request.set_path(path);
+    request.set_partition_id(partitionId);
+
+    auto* concat = request.add_commands()->mutable_concat();
+    for (const auto& partKey : partKeys) {
+        concat->add_input_keys(partKey);
+    }
+    concat->set_output_key(key);
+    concat->set_keep_inputs(false);
+
+    Cout << "Concatenating " << partKeys.size() << " part(s) into key=" << key << Endl;
+    if (const int code = ExecuteTransaction(stub, database, std::move(request), "Concat"); code != 0) {
+        if (stdio || code != TryNextNode) {
+            CleanupPartKeys(stub, database, path, partitionId, partKeys);
+        }
+        return stdio ? 1 : code;
+    }
+
+    Cout << "File uploaded successfully: " << filePath << " -> key=" << key << " (" << totalBytes << " bytes)" << Endl;
     return 0;
 }
 
-int DownloadFile(const TString& endpoint, const TString& database, const TString& path, ui64 partitionId, const TString& key, const TString& filePath, bool useTls) {
-    auto channel = CreateGrpcChannel(endpoint, useTls);
-    auto stub = Ydb::KeyValue::V1::KeyValueService::NewStub(channel);
+int DownloadFile(TKvStub& stub, const TString& database, const TString& path, ui64 partitionId, const TString& key, const TString& filePath) {
+    if (IsStdioPath(filePath)) {
+        SetBinaryStdio();
+    }
 
     ui64 offset = 0;
     ui64 totalBytes = 0;
-    std::unique_ptr<TFileOutput> out;
+    std::unique_ptr<TFileOutput> outHolder;
+    IOutputStream* out = nullptr;
 
     while (true) {
         Ydb::KeyValue::ReadResult result;
-        if (!ReadValueChunk(*stub, database, path, partitionId, key, offset, FileTransferChunkSize, result)) {
-            return 1;
+        if (const int code = ReadValueChunk(stub, database, path, partitionId, key, offset, FileTransferChunkSize, result); code != 0) {
+            return (IsStdioPath(filePath) && code == TryNextNode) ? 1 : code;
         }
 
         if (result.value().empty()) {
             if (offset == 0) {
-                TFileOutput emptyOut(filePath);
-                emptyOut.Finish();
-                Cout << "File downloaded successfully: key=" << key << " -> " << filePath << " (0 bytes)" << Endl;
+                if (!IsStdioPath(filePath)) {
+                    TFileOutput emptyOut(filePath);
+                    emptyOut.Finish();
+                    Cerr << "File downloaded successfully: key=" << key << " -> " << filePath << " (0 bytes)" << Endl;
+                }
                 return 0;
             }
             break;
         }
 
         if (!out) {
-            out = std::make_unique<TFileOutput>(filePath);
+            if (IsStdioPath(filePath)) {
+                out = &Cout;
+            } else {
+                outHolder = std::make_unique<TFileOutput>(filePath);
+                out = outHolder.get();
+            }
         }
 
         out->Write(result.value().data(), result.value().size());
@@ -751,11 +1145,50 @@ int DownloadFile(const TString& endpoint, const TString& database, const TString
         out->Finish();
     }
 
-    Cout << "File downloaded successfully: key=" << key << " -> " << filePath << " (" << totalBytes << " bytes)" << Endl;
+    Cerr << "File downloaded successfully: key=" << key << " -> " << filePath << " (" << totalBytes << " bytes)" << Endl;
     return 0;
 }
 
-bool DoWriteValue(Ydb::KeyValue::V1::KeyValueService::Stub& stub, const TString& database, const TString& path, ui64 partitionId, const TString& key, const TString& value, ui32 storageChannel) {
+void AppendIssue(TStringBuilder& out, const Ydb::Issue::IssueMessage& issue, bool& first) {
+    if (!first) {
+        out << "; ";
+    }
+    first = false;
+    out << issue.message();
+    for (const auto& nested : issue.issues()) {
+        AppendIssue(out, nested, first);
+    }
+}
+
+TString FormatOperationIssues(const Ydb::Operations::Operation& operation) {
+    TStringBuilder issues;
+    bool first = true;
+    for (const auto& issue : operation.issues()) {
+        AppendIssue(issues, issue, first);
+    }
+    return issues;
+}
+
+int FromGrpcStatus(const grpc::Status& status, TString* errorOut) {
+    if (errorOut) {
+        *errorOut = TStringBuilder() << "gRPC error: " << status.error_message()
+            << " (code=" << static_cast<int>(status.error_code()) << ")";
+    }
+    return IsNodeUnavailable(status) ? TryNextNode : 1;
+}
+
+int FromOperationStatus(const Ydb::Operations::Operation& operation, TString* errorOut) {
+    if (operation.status() == Ydb::StatusIds::SUCCESS) {
+        return 0;
+    }
+    if (errorOut) {
+        *errorOut = TStringBuilder() << "status=" << StatusToString(operation.status())
+            << " issues=[" << FormatOperationIssues(operation) << "]";
+    }
+    return operation.status() == Ydb::StatusIds::UNAVAILABLE ? TryNextNode : 1;
+}
+
+int DoWriteValue(Ydb::KeyValue::V1::KeyValueService::Stub& stub, const TString& database, const TString& path, ui64 partitionId, const TString& key, const TString& value, ui32 storageChannel, TString* errorOut = nullptr, const TString& traceparent = {}) {
     Ydb::KeyValue::ExecuteTransactionRequest request;
     request.set_path(path);
     request.set_partition_id(partitionId);
@@ -770,13 +1203,42 @@ bool DoWriteValue(Ydb::KeyValue::V1::KeyValueService::Stub& stub, const TString&
 
     Ydb::KeyValue::ExecuteTransactionResponse response;
     grpc::ClientContext context;
-    AdjustContext(context, database);
+    AdjustContext(context, database, traceparent);
 
     grpc::Status status = stub.ExecuteTransaction(&context, request, &response);
-    return status.ok() && response.operation().status() == Ydb::StatusIds::SUCCESS;
+    if (!status.ok()) {
+        return FromGrpcStatus(status, errorOut);
+    }
+    return FromOperationStatus(response.operation(), errorOut);
 }
 
-bool DoReadValue(Ydb::KeyValue::V1::KeyValueService::Stub& stub, const TString& database, const TString& path, ui64 partitionId, const TString& key) {
+int DoWriteBatch(Ydb::KeyValue::V1::KeyValueService::Stub& stub, const TString& database, const TString& path, ui64 partitionId, const TVector<TString>& keys, const TString& value, ui32 storageChannel, TString* errorOut = nullptr, const TString& traceparent = {}) {
+    Ydb::KeyValue::ExecuteTransactionRequest request;
+    request.set_path(path);
+    request.set_partition_id(partitionId);
+
+    for (const auto& key : keys) {
+        auto* command = request.add_commands();
+        auto* write = command->mutable_write();
+        write->set_key(key);
+        write->set_value(value);
+        if (storageChannel > 0) {
+            write->set_storage_channel(storageChannel);
+        }
+    }
+
+    Ydb::KeyValue::ExecuteTransactionResponse response;
+    grpc::ClientContext context;
+    AdjustContext(context, database, traceparent);
+
+    grpc::Status status = stub.ExecuteTransaction(&context, request, &response);
+    if (!status.ok()) {
+        return FromGrpcStatus(status, errorOut);
+    }
+    return FromOperationStatus(response.operation(), errorOut);
+}
+
+int DoReadValue(Ydb::KeyValue::V1::KeyValueService::Stub& stub, const TString& database, const TString& path, ui64 partitionId, const TString& key, TString* errorOut = nullptr, const TString& traceparent = {}) {
     Ydb::KeyValue::ReadRequest request;
     request.set_path(path);
     request.set_partition_id(partitionId);
@@ -786,29 +1248,13 @@ bool DoReadValue(Ydb::KeyValue::V1::KeyValueService::Stub& stub, const TString& 
 
     Ydb::KeyValue::ReadResponse response;
     grpc::ClientContext context;
-    AdjustContext(context, database);
+    AdjustContext(context, database, traceparent);
 
     grpc::Status status = stub.Read(&context, request, &response);
-    return status.ok() && response.operation().status() == Ydb::StatusIds::SUCCESS;
-}
-
-bool DoDeleteValue(Ydb::KeyValue::V1::KeyValueService::Stub& stub, const TString& database, const TString& path, ui64 partitionId, const TString& key) {
-    Ydb::KeyValue::ExecuteTransactionRequest request;
-    request.set_path(path);
-    request.set_partition_id(partitionId);
-
-    auto* command = request.add_commands();
-    auto* deleteRange = command->mutable_delete_range();
-    auto* range = deleteRange->mutable_range();
-    range->set_from_key_inclusive(key);
-    range->set_to_key_inclusive(key);
-
-    Ydb::KeyValue::ExecuteTransactionResponse response;
-    grpc::ClientContext context;
-    AdjustContext(context, database);
-
-    grpc::Status status = stub.ExecuteTransaction(&context, request, &response);
-    return status.ok() && response.operation().status() == Ydb::StatusIds::SUCCESS;
+    if (!status.ok()) {
+        return FromGrpcStatus(status, errorOut);
+    }
+    return FromOperationStatus(response.operation(), errorOut);
 }
 
 ui64 Percentile(TVector<ui64>& values, double q) {
@@ -818,168 +1264,6 @@ ui64 Percentile(TVector<ui64>& values, double q) {
     std::sort(values.begin(), values.end());
     const size_t index = Min(values.size() - 1, static_cast<size_t>(q * (values.size() - 1)));
     return values[index];
-}
-
-int LoadVolume(
-    const TString& endpoint,
-    const TString& database,
-    const TString& path,
-    ui32 partitionCount,
-    ui32 storageChannel,
-    ui32 seconds,
-    ui32 threads,
-    ui32 valueSize,
-    ui32 readPercent,
-    ui32 deletePercent,
-    ui32 reportPeriod,
-    bool useTls)
-{
-    if (partitionCount == 0) {
-        Cerr << "--partition-count must be specified for load command" << Endl;
-        return 1;
-    }
-    if (threads == 0) {
-        Cerr << "--threads must be greater than zero" << Endl;
-        return 1;
-    }
-    if (seconds == 0) {
-        Cerr << "--seconds must be greater than zero" << Endl;
-        return 1;
-    }
-    if (reportPeriod == 0) {
-        reportPeriod = 1;
-    }
-    if (readPercent > 100) {
-        Cerr << "--read-percent must be in range [0, 100]" << Endl;
-        return 1;
-    }
-    if (deletePercent > 100) {
-        Cerr << "--delete-percent must be in range [0, 100]" << Endl;
-        return 1;
-    }
-
-    std::atomic<bool> stop{false};
-    std::atomic<ui64> totalOps{0};
-    std::atomic<ui64> totalErrors{0};
-    std::atomic<ui64> windowOps{0};
-    std::atomic<ui64> windowErrors{0};
-
-    std::mutex latencyMutex;
-    TVector<ui64> windowLatenciesMs;
-
-    const auto started = std::chrono::steady_clock::now();
-    const auto deadline = started + std::chrono::seconds(seconds);
-    const TString value(valueSize, 'x');
-    const ui64 runId = static_cast<ui64>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count());
-
-    auto record = [&](bool ok, ui64 latencyMs) {
-        totalOps.fetch_add(1, std::memory_order_relaxed);
-        windowOps.fetch_add(1, std::memory_order_relaxed);
-        if (!ok) {
-            totalErrors.fetch_add(1, std::memory_order_relaxed);
-            windowErrors.fetch_add(1, std::memory_order_relaxed);
-        }
-        {
-            std::lock_guard<std::mutex> guard(latencyMutex);
-            windowLatenciesMs.push_back(latencyMs);
-        }
-    };
-
-    TVector<std::thread> workers;
-    workers.reserve(threads);
-
-    for (ui32 t = 0; t < threads; ++t) {
-        workers.emplace_back([&, t] {
-            auto channel = CreateGrpcChannel(endpoint, useTls);
-            auto stub = Ydb::KeyValue::V1::KeyValueService::NewStub(channel);
-            std::mt19937 rng(static_cast<unsigned>(runId + t));
-            std::uniform_int_distribution<int> percent(1, 100);
-
-            ui64 i = 0;
-            while (!stop.load(std::memory_order_relaxed) && std::chrono::steady_clock::now() < deadline) {
-                const ui64 partitionId = (t + i) % partitionCount;
-                const TString key = TStringBuilder() << "load_" << runId << "_" << t << "_" << i;
-
-                auto begin = std::chrono::steady_clock::now();
-                bool ok = DoWriteValue(*stub, database, path, partitionId, key, value, storageChannel);
-                auto end = std::chrono::steady_clock::now();
-                record(ok, std::chrono::duration_cast<std::chrono::milliseconds>(end - begin).count());
-
-                if (ok && readPercent > 0 && static_cast<ui32>(percent(rng)) <= readPercent) {
-                    begin = std::chrono::steady_clock::now();
-                    ok = DoReadValue(*stub, database, path, partitionId, key);
-                    end = std::chrono::steady_clock::now();
-                    record(ok, std::chrono::duration_cast<std::chrono::milliseconds>(end - begin).count());
-                }
-
-                if (ok && deletePercent > 0 && static_cast<ui32>(percent(rng)) <= deletePercent) {
-                    begin = std::chrono::steady_clock::now();
-                    ok = DoDeleteValue(*stub, database, path, partitionId, key);
-                    end = std::chrono::steady_clock::now();
-                    record(ok, std::chrono::duration_cast<std::chrono::milliseconds>(end - begin).count());
-                }
-
-                ++i;
-            }
-        });
-    }
-
-    Cout << "Window\tOps\tOps/Sec\tErrors\tp50(ms)\tp95(ms)\tp99(ms)\tpMax(ms)" << Endl;
-
-    ui32 window = 0;
-    while (std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::seconds(reportPeriod));
-        ++window;
-
-        const ui64 ops = windowOps.exchange(0, std::memory_order_relaxed);
-        const ui64 errors = windowErrors.exchange(0, std::memory_order_relaxed);
-
-        TVector<ui64> latencies;
-        {
-            std::lock_guard<std::mutex> guard(latencyMutex);
-            latencies.swap(windowLatenciesMs);
-        }
-
-        ui64 p50 = 0;
-        ui64 p95 = 0;
-        ui64 p99 = 0;
-        ui64 pMax = 0;
-        if (!latencies.empty()) {
-            p50 = Percentile(latencies, 0.50);
-            p95 = Percentile(latencies, 0.95);
-            p99 = Percentile(latencies, 0.99);
-            pMax = *std::max_element(latencies.begin(), latencies.end());
-        }
-
-        Cout << window
-             << "\t" << ops
-             << "\t" << (static_cast<double>(ops) / reportPeriod)
-             << "\t" << errors
-             << "\t" << p50
-             << "\t" << p95
-             << "\t" << p99
-             << "\t" << pMax
-             << Endl;
-    }
-
-    stop.store(true, std::memory_order_relaxed);
-    for (auto& worker : workers) {
-        worker.join();
-    }
-
-    const auto finished = std::chrono::steady_clock::now();
-    const double elapsed = std::chrono::duration<double>(finished - started).count();
-
-    Cout << Endl;
-    Cout << "Total\tOps\tOps/Sec\tErrors" << Endl;
-    Cout << static_cast<ui64>(elapsed)
-         << "\t" << totalOps.load(std::memory_order_relaxed)
-         << "\t" << (static_cast<double>(totalOps.load(std::memory_order_relaxed)) / elapsed)
-         << "\t" << totalErrors.load(std::memory_order_relaxed)
-         << Endl;
-
-    return totalErrors.load(std::memory_order_relaxed) == 0 ? 0 : 2;
 }
 
 struct TOptions {
@@ -998,14 +1282,685 @@ struct TOptions {
     ui64 ReadOffset = 0;
     ui64 ReadSize = 0;
     ui32 StorageChannel = 0;
+    TVector<ui32> S3Channels;
+    ui32 LocalChannel = 0;
+    ui32 S3Threads = 3;
+    ui32 LocalThreads = 1;
+    TString S3ErrorFile = "s3_errors.log";
     ui32 Seconds = 10;
     ui32 Threads = 1;
+    ui32 ReadThreads = 0;
     ui32 ValueSize = 1024;
     ui32 ReadPercent = 100;
     ui32 DeletePercent = 0;
     ui32 ReportPeriod = 1;
+    ui64 WriteRateMibps = 0;
+    ui64 KeyCount = 0;
+    ui32 BatchSize = 1;
+    ui32 TraceEveryN = 0;
+    ui32 PartitionOffset = 0;
     bool Verbose = false;
 };
+
+ui32 StickyPartitionId(ui32 threadIndex, ui32 partitionCount) {
+    return threadIndex % partitionCount;
+}
+
+struct TLoadContext {
+    static constexpr ui64 MaxLoggedErrors = 50;
+
+    TLoadContext(const TOptions& options, TNodeSession& session, const TString& path)
+        : Options(options)
+        , Session(session)
+        , Path(path)
+        , ReportPeriod(options.ReportPeriod == 0 ? 1 : options.ReportPeriod)
+        , DedicatedReaders(options.ReadThreads > 0)
+        , InlineReadPercent(DedicatedReaders ? 0 : options.ReadPercent)
+        , Value(options.ValueSize, 'x')
+        , Started(std::chrono::steady_clock::now())
+        , Deadline(options.Seconds == 0
+            ? std::chrono::steady_clock::time_point::max()
+            : Started + std::chrono::seconds(options.Seconds))
+        , RunId(static_cast<ui64>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count()))
+        , WriteLimiter(options.WriteRateMibps * 1_MB)
+        , WrittenPerThread(new std::atomic<ui64>[options.Threads])
+    {
+        for (ui32 i = 0; i < options.Threads; ++i) {
+            WrittenPerThread[i].store(0, std::memory_order_relaxed);
+        }
+    }
+
+    bool StillRunning() const {
+        return !Stop.load(std::memory_order_relaxed) && std::chrono::steady_clock::now() < Deadline;
+    }
+
+    TTraceContext NextTraceparent(std::atomic<ui64>& counter) {
+        if (Options.TraceEveryN == 0) {
+            return {};
+        }
+        if (counter.fetch_add(1, std::memory_order_relaxed) % Options.TraceEveryN != 0) {
+            return {};
+        }
+        return MakeTraceparent();
+    }
+
+    void LogError(const char* op, ui64 partitionId, const TString& key, ui64 latencyMs, const TString& error) {
+        const ui64 n = LoggedErrors.fetch_add(1, std::memory_order_relaxed);
+        if (n >= MaxLoggedErrors) {
+            return;
+        }
+        std::lock_guard<std::mutex> guard(ErrorMutex);
+        Cerr << "ERROR\t" << op
+             << "\tchannel=" << Options.StorageChannel
+             << "\tpartition=" << partitionId
+             << "\tkey=" << key
+             << "\tlatency_ms=" << latencyMs
+             << "\t" << error
+             << Endl;
+        Cerr.Flush();
+    }
+
+    void LogTrace(const char* op, ui64 partitionId, ui64 latencyMs, bool ok, const TString& traceId) {
+        std::lock_guard<std::mutex> guard(ErrorMutex);
+        Cerr << "TRACE\t" << op
+             << "\tchannel=" << Options.StorageChannel
+             << "\tpartition=" << partitionId
+             << "\tlatency_ms=" << latencyMs
+             << "\tok=" << (ok ? 1 : 0)
+             << "\ttrace_id=" << traceId
+             << Endl;
+        Cerr.Flush();
+    }
+
+    void Record(bool ok, ui64 latencyMs, bool isWrite) {
+        if (isWrite) {
+            TotalWriteOps.fetch_add(1, std::memory_order_relaxed);
+            WindowWriteOps.fetch_add(1, std::memory_order_relaxed);
+            if (ok) {
+                TotalWriteBytes.fetch_add(Options.ValueSize, std::memory_order_relaxed);
+                WindowWriteBytes.fetch_add(Options.ValueSize, std::memory_order_relaxed);
+            } else {
+                WindowWriteErrors.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else {
+            TotalReadOps.fetch_add(1, std::memory_order_relaxed);
+            WindowReadOps.fetch_add(1, std::memory_order_relaxed);
+            if (ok) {
+                TotalReadBytes.fetch_add(Options.ValueSize, std::memory_order_relaxed);
+                WindowReadBytes.fetch_add(Options.ValueSize, std::memory_order_relaxed);
+            } else {
+                WindowReadErrors.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (!ok) {
+            TotalErrors.fetch_add(1, std::memory_order_relaxed);
+            WindowErrors.fetch_add(1, std::memory_order_relaxed);
+        }
+        {
+            std::lock_guard<std::mutex> guard(LatencyMutex);
+            if (isWrite) {
+                WindowWriteLatenciesMs.push_back(latencyMs);
+            } else {
+                WindowReadLatenciesMs.push_back(latencyMs);
+            }
+        }
+    }
+
+    const TOptions& Options;
+    TNodeSession& Session;
+    const TString Path;
+    const ui32 ReportPeriod;
+    const bool DedicatedReaders;
+    const ui32 InlineReadPercent;
+    const TString Value;
+    const std::chrono::steady_clock::time_point Started;
+    const std::chrono::steady_clock::time_point Deadline;
+    const ui64 RunId;
+    TByteRateLimiter WriteLimiter;
+
+    std::atomic<bool> Stop{false};
+    std::atomic<ui64> TotalWriteOps{0};
+    std::atomic<ui64> TotalWriteBytes{0};
+    std::atomic<ui64> TotalReadOps{0};
+    std::atomic<ui64> TotalReadBytes{0};
+    std::atomic<ui64> TotalErrors{0};
+    std::atomic<ui64> WindowWriteOps{0};
+    std::atomic<ui64> WindowWriteBytes{0};
+    std::atomic<ui64> WindowReadOps{0};
+    std::atomic<ui64> WindowReadBytes{0};
+    std::atomic<ui64> WindowErrors{0};
+    std::atomic<ui64> WindowWriteErrors{0};
+    std::atomic<ui64> WindowReadErrors{0};
+    std::mutex LatencyMutex;
+    TVector<ui64> WindowWriteLatenciesMs;
+    TVector<ui64> WindowReadLatenciesMs;
+    std::mutex ErrorMutex;
+    std::atomic<ui64> LoggedErrors{0};
+    std::atomic<ui64> WriteTraceCounter{0};
+    std::atomic<ui64> ReadTraceCounter{0};
+    std::unique_ptr<std::atomic<ui64>[]> WrittenPerThread;
+};
+
+std::unique_ptr<TLoadContext> BuildLoadContext(
+    const TOptions& options,
+    TNodeSession& session,
+    const TString& path)
+{
+    return std::make_unique<TLoadContext>(options, session, path);
+}
+
+std::thread BuildWriteWorker(TLoadContext& ctx, ui32 t) {
+    return std::thread([&ctx, t] {
+        TNodeSession session = ctx.Session.Spawn(t, t + 1, &ctx.Stop, ctx.Deadline);
+        std::mt19937 rng(static_cast<unsigned>(ctx.RunId + t));
+        std::uniform_int_distribution<int> percent(1, 100);
+
+        while (ctx.StillRunning()) {
+            const ui64 batchBytes = static_cast<ui64>(ctx.Options.ValueSize) * ctx.Options.BatchSize;
+            ctx.WriteLimiter.Acquire(batchBytes);
+
+            const ui64 written = ctx.WrittenPerThread[t].load(std::memory_order_relaxed);
+            const ui32 globalThread = t + ctx.Options.PartitionOffset;
+            const ui32 partitionId = StickyPartitionId(globalThread, ctx.Options.PartitionCount);
+
+            TVector<TString> keys;
+            keys.reserve(ctx.Options.BatchSize);
+            for (ui32 b = 0; b < ctx.Options.BatchSize; ++b) {
+                const ui64 ki = (ctx.Options.KeyCount > 0) ? ((written + b) % ctx.Options.KeyCount) : (written + b);
+                keys.push_back(TStringBuilder() << "load_" << ctx.RunId << "_" << globalThread << "_" << ki);
+            }
+
+            TString error;
+            const TTraceContext trace = ctx.NextTraceparent(ctx.WriteTraceCounter);
+            TScopedTimer timer([&] {
+                return session.Call([&](auto& stub) {
+                    return (ctx.Options.BatchSize == 1)
+                        ? DoWriteValue(stub, ctx.Options.Database, ctx.Path, partitionId, keys[0], ctx.Value, ctx.Options.StorageChannel, &error, trace.Traceparent)
+                        : DoWriteBatch(stub, ctx.Options.Database, ctx.Path, partitionId, keys, ctx.Value, ctx.Options.StorageChannel, &error, trace.Traceparent);
+                }, error);
+            });
+            const bool ok = timer.GetResult();
+            const ui64 latencyMs = timer.GetDuration().count();
+
+            for (ui32 b = 0; b < ctx.Options.BatchSize; ++b) {
+                ctx.Record(ok, latencyMs, true);
+            }
+            if (ok) {
+                ctx.WrittenPerThread[t].fetch_add(ctx.Options.BatchSize, std::memory_order_relaxed);
+            } else {
+                ctx.LogError("write", partitionId, keys[0], latencyMs, error);
+            }
+            if (!trace.TraceId.empty()) {
+                ctx.LogTrace("write", partitionId, latencyMs, ok, trace.TraceId);
+            }
+
+            if (ok && ctx.InlineReadPercent > 0 && static_cast<ui32>(percent(rng)) <= ctx.InlineReadPercent) {
+                TString readError;
+                TScopedTimer readTimer([&] {
+                    return session.Call([&](auto& stub) {
+                        return DoReadValue(stub, ctx.Options.Database, ctx.Path, partitionId, keys[0]);
+                    }, readError);
+                });
+                ctx.Record(readTimer.GetResult(), readTimer.GetDuration().count(), false);
+            }
+        }
+    });
+}
+
+std::thread BuildReadWorker(TLoadContext& ctx, ui32 t) {
+    return std::thread([&ctx, t] {
+        TNodeSession session = ctx.Session.Spawn(ctx.Options.Threads + t, ctx.Options.Threads + t + 1, &ctx.Stop, ctx.Deadline);
+        std::mt19937 rng(static_cast<unsigned>(ctx.RunId + 100000 + t));
+        std::uniform_int_distribution<ui32> threadDist(0, ctx.Options.Threads - 1);
+
+        while (ctx.StillRunning()) {
+            const ui32 writer = threadDist(rng);
+            const ui64 written = ctx.WrittenPerThread[writer].load(std::memory_order_relaxed);
+            if (written == 0) {
+                std::this_thread::sleep_for(1ms);
+                continue;
+            }
+            const ui64 usable = (ctx.Options.KeyCount > 0) ? Min(written, ctx.Options.KeyCount) : written;
+            std::uniform_int_distribution<ui64> keyDist(0, usable - 1);
+            const ui64 keyIndex = keyDist(rng);
+            const ui32 globalWriter = writer + ctx.Options.PartitionOffset;
+            const ui32 partitionId = StickyPartitionId(globalWriter, ctx.Options.PartitionCount);
+            const TString key = TStringBuilder() << "load_" << ctx.RunId << "_" << globalWriter << "_" << keyIndex;
+
+            TString error;
+            const TTraceContext trace = ctx.NextTraceparent(ctx.ReadTraceCounter);
+            TScopedTimer timer([&] {
+                return session.Call([&](auto& stub) {
+                    return DoReadValue(stub, ctx.Options.Database, ctx.Path, partitionId, key, &error, trace.Traceparent);
+                }, error);
+            });
+            const bool ok = timer.GetResult();
+            const ui64 latencyMs = timer.GetDuration().count();
+            ctx.Record(ok, latencyMs, false);
+            if (!ok) {
+                ctx.LogError("read", partitionId, key, latencyMs, error);
+            }
+            if (!trace.TraceId.empty()) {
+                ctx.LogTrace("read", partitionId, latencyMs, ok, trace.TraceId);
+            }
+        }
+    });
+}
+
+int LoadVolume(const TOptions& options, TNodeSession& session, const TString& path) {
+    if (options.PartitionCount == 0) {
+        Cerr << "--partition-count must be specified for load command" << Endl;
+        return 1;
+    }
+    if (options.Threads == 0) {
+        Cerr << "--threads must be greater than zero" << Endl;
+        return 1;
+    }
+    if (options.ReadPercent > 100) {
+        Cerr << "--read-percent must be in range [0, 100]" << Endl;
+        return 1;
+    }
+
+    if (options.WriteRateMibps > 0 && options.ValueSize < MinValueSizeForRateLimit) {
+        Cerr << "WARNING: --value-size is small for a high write rate; "
+             << "consider --value-size " << 1_MB << " (1 MiB) to reach 4 GiB/s" << Endl;
+    }
+
+    auto context = BuildLoadContext(options, session, path);
+    TLoadContext& ctx = *context;
+
+    LoadStopFlag = &ctx.Stop;
+    const auto prevInt = std::signal(SIGINT, HandleLoadSignal);
+    const auto prevTerm = std::signal(SIGTERM, HandleLoadSignal);
+
+    Cout << "Load started:" << Endl;
+    Cout << "  endpoints: " << ctx.Session.Endpoints().size() << Endl;
+    for (const auto& ep : ctx.Session.Endpoints()) {
+        Cout << "    " << ep.HostPort << Endl;
+    }
+    Cout << "  storage channel: " << options.StorageChannel << Endl;
+    Cout << "  write threads: " << options.Threads << Endl;
+    Cout << "  partitions: sticky, thread t -> partition (t + " << options.PartitionOffset << ") % " << options.PartitionCount;
+    if (options.Threads > options.PartitionCount) {
+        Cout << " (" << options.Threads << " threads / " << options.PartitionCount
+             << " tablets, pipelined)";
+    }
+    Cout << Endl;
+    Cout << "  read threads: " << options.ReadThreads
+         << (ctx.DedicatedReaders ? " (dedicated)" : " (inline via --read-percent)") << Endl;
+    if (!ctx.DedicatedReaders) {
+        Cout << "  read-percent: " << ctx.InlineReadPercent << Endl;
+    }
+    Cout << "  batch-size: " << options.BatchSize << " keys per RPC" << Endl;
+    Cout << "  value-size: " << options.ValueSize << " bytes" << Endl;
+    Cout << "  tracing: ";
+    if (options.TraceEveryN == 0) {
+        Cout << "off";
+    } else {
+        Cout << "every " << options.TraceEveryN << "-th RPC (traceparent header, see TRACE lines in stderr)";
+    }
+    Cout << Endl;
+    Cout << "  write-rate: ";
+    if (options.WriteRateMibps == 0) {
+        Cout << "unlimited";
+    } else {
+        Cout << options.WriteRateMibps << " MiB/s";
+    }
+    Cout << Endl;
+    Cout << "  key-count per write thread: ";
+    if (options.KeyCount == 0) {
+        Cout << "unique (no overwrite)";
+    } else {
+        Cout << options.KeyCount << " (overwrite working set)";
+    }
+    Cout << Endl;
+    Cout << "  duration: ";
+    if (options.Seconds == 0) {
+        Cout << "until SIGINT/SIGTERM";
+    } else {
+        Cout << options.Seconds << " seconds";
+    }
+    Cout << Endl;
+    Cout << Endl;
+
+    TVector<std::thread> workers;
+    workers.reserve(options.Threads + options.ReadThreads);
+    for (ui32 t = 0; t < options.Threads; ++t) {
+        workers.push_back(BuildWriteWorker(ctx, t));
+    }
+    for (ui32 t = 0; t < options.ReadThreads; ++t) {
+        workers.push_back(BuildReadWorker(ctx, t));
+    }
+
+    Cout << "Window\tWOps\tWMiB/s\tWErr\tROps\tRMiB/s\tRErr\tWp50\tWp95\tWp99\tRp50\tRp95\tRp99" << Endl;
+
+    ui32 window = 0;
+    while (ctx.StillRunning()) {
+        std::this_thread::sleep_for(std::chrono::seconds(ctx.ReportPeriod));
+        if (!ctx.StillRunning()) {
+            break;
+        }
+        ++window;
+
+        const ui64 writeOps = ctx.WindowWriteOps.exchange(0, std::memory_order_relaxed);
+        const ui64 writeBytes = ctx.WindowWriteBytes.exchange(0, std::memory_order_relaxed);
+        const ui64 writeErrors = ctx.WindowWriteErrors.exchange(0, std::memory_order_relaxed);
+        const ui64 readOps = ctx.WindowReadOps.exchange(0, std::memory_order_relaxed);
+        const ui64 readBytes = ctx.WindowReadBytes.exchange(0, std::memory_order_relaxed);
+        const ui64 readErrors = ctx.WindowReadErrors.exchange(0, std::memory_order_relaxed);
+        ctx.WindowErrors.exchange(0, std::memory_order_relaxed);
+
+        TVector<ui64> writeLatencies;
+        TVector<ui64> readLatencies;
+        {
+            std::lock_guard<std::mutex> guard(ctx.LatencyMutex);
+            writeLatencies.swap(ctx.WindowWriteLatenciesMs);
+            readLatencies.swap(ctx.WindowReadLatenciesMs);
+        }
+
+        auto stats = [](TVector<ui64>& latencies) {
+            ui64 p50 = 0;
+            ui64 p95 = 0;
+            ui64 p99 = 0;
+            if (!latencies.empty()) {
+                p50 = Percentile(latencies, 0.50);
+                p95 = Percentile(latencies, 0.95);
+                p99 = Percentile(latencies, 0.99);
+            }
+            return std::tuple<ui64, ui64, ui64>{p50, p95, p99};
+        };
+        const auto [wp50, wp95, wp99] = stats(writeLatencies);
+        const auto [rp50, rp95, rp99] = stats(readLatencies);
+
+        Cout << Join("\t",
+            window,
+            writeOps,
+            ToMiBps(writeBytes, ctx.ReportPeriod),
+            writeErrors,
+            readOps,
+            ToMiBps(readBytes, ctx.ReportPeriod),
+            readErrors,
+            wp50, wp95, wp99,
+            rp50, rp95, rp99) << Endl;
+        Cout.Flush();
+    }
+
+    ctx.Stop.store(true, std::memory_order_relaxed);
+    for (auto& worker : workers) {
+        worker.join();
+    }
+
+    std::signal(SIGINT, prevInt);
+    std::signal(SIGTERM, prevTerm);
+    LoadStopFlag = nullptr;
+
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - ctx.Started).count();
+
+    Cout << Endl;
+    Cout << "Total\tSec\tWOps\tWMiB/s\tROps\tRMiB/s\tErrors" << Endl;
+    Cout << Join("\t",
+        static_cast<ui64>(elapsed),
+        elapsed,
+        ctx.TotalWriteOps.load(std::memory_order_relaxed),
+        ToMiBps(ctx.TotalWriteBytes.load(std::memory_order_relaxed), elapsed),
+        ctx.TotalReadOps.load(std::memory_order_relaxed),
+        ToMiBps(ctx.TotalReadBytes.load(std::memory_order_relaxed), elapsed),
+        ctx.TotalErrors.load(std::memory_order_relaxed)) << Endl;
+    Cout.Flush();
+
+    return ctx.TotalErrors.load(std::memory_order_relaxed) == 0 ? 0 : 2;
+}
+
+int LoadVolumeChannels(const TOptions& options, TNodeSession& session, const TString& path) {
+    if (options.PartitionCount == 0) {
+        Cerr << "--partition-count must be specified for load-channels command" << Endl;
+        return 1;
+    }
+    if (options.S3Threads == 0 && options.LocalThreads == 0) {
+        Cerr << "at least one of --s3-threads or --local-threads must be greater than zero" << Endl;
+        return 1;
+    }
+    if (options.S3Threads > 0 && options.S3Channels.empty()) {
+        Cerr << "--s3-channel must be specified when --s3-threads > 0" << Endl;
+        return 1;
+    }
+    if (options.Seconds == 0) {
+        Cerr << "--seconds must be greater than zero" << Endl;
+        return 1;
+    }
+    const ui32 reportPeriod = options.ReportPeriod == 0 ? 1 : options.ReportPeriod;
+    if (options.ReadPercent > 100) {
+        Cerr << "--read-percent must be in range [0, 100]" << Endl;
+        return 1;
+    }
+
+    const ui32 totalThreads = options.S3Threads + options.LocalThreads;
+
+    Cout << "Multi-channel load started:" << Endl;
+    Cout << "  S3 channels:";
+    if (options.S3Channels.empty()) {
+        Cout << " <none>";
+    } else {
+        for (ui32 channel : options.S3Channels) {
+            Cout << " " << channel;
+        }
+    }
+    Cout << ", threads: " << options.S3Threads << Endl;
+    Cout << "  Local channel: " << options.LocalChannel << ", threads: " << options.LocalThreads << Endl;
+    Cout << "  Total threads: " << totalThreads << Endl;
+    Cout << "  S3 error file: " << options.S3ErrorFile << Endl;
+    Cout << Endl;
+
+    std::atomic<bool> stop{false};
+    std::atomic<ui64> totalOps{0};
+    std::atomic<ui64> totalErrors{0};
+    std::atomic<ui64> s3Ops{0};
+    std::atomic<ui64> s3Errors{0};
+    std::atomic<ui64> localOps{0};
+    std::atomic<ui64> localErrors{0};
+    std::atomic<ui64> windowOps{0};
+    std::atomic<ui64> windowErrors{0};
+    std::atomic<ui64> windowS3Ops{0};
+    std::atomic<ui64> windowS3Errors{0};
+    std::atomic<ui64> windowLocalOps{0};
+    std::atomic<ui64> windowLocalErrors{0};
+
+    std::mutex latencyMutex;
+    TVector<ui64> windowLatenciesMs;
+
+    std::mutex s3ErrorMutex;
+    TFileOutput s3ErrorOut(options.S3ErrorFile);
+    s3ErrorOut << "ts_ms\top\tchannel\tpartition\tkey\tlatency_ms\terror" << Endl;
+
+    const auto started = std::chrono::steady_clock::now();
+    const auto deadline = started + std::chrono::seconds(options.Seconds);
+    const TString value(options.ValueSize, 'x');
+    const ui64 runId = static_cast<ui64>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+
+    auto logS3Error = [&](const char* op, ui32 channel, ui64 partitionId, const TString& key, ui64 latencyMs, const TString& error) {
+        const ui64 tsMs = static_cast<ui64>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+        std::lock_guard<std::mutex> guard(s3ErrorMutex);
+        s3ErrorOut << tsMs
+                   << "\t" << op
+                   << "\t" << channel
+                   << "\t" << partitionId
+                   << "\t" << key
+                   << "\t" << latencyMs
+                   << "\t" << error
+                   << Endl;
+        s3ErrorOut.Flush();
+    };
+
+    auto record = [&](bool ok, ui64 latencyMs, bool isS3) {
+        totalOps.fetch_add(1, std::memory_order_relaxed);
+        windowOps.fetch_add(1, std::memory_order_relaxed);
+
+        auto& typeOps = isS3 ? s3Ops : localOps;
+        auto& typeWindowOps = isS3 ? windowS3Ops : windowLocalOps;
+        std::atomic<ui64>& typeErrors = isS3 ? s3Errors : localErrors;
+        std::atomic<ui64>& typeWindowErrors = isS3 ? windowS3Errors : windowLocalErrors;
+
+        typeOps.fetch_add(1, std::memory_order_relaxed);
+        typeWindowOps.fetch_add(1, std::memory_order_relaxed);
+        if (!ok) {
+            typeErrors.fetch_add(1, std::memory_order_relaxed);
+            typeWindowErrors.fetch_add(1, std::memory_order_relaxed);
+            totalErrors.fetch_add(1, std::memory_order_relaxed);
+            windowErrors.fetch_add(1, std::memory_order_relaxed);
+        }
+        {
+            std::lock_guard<std::mutex> guard(latencyMutex);
+            windowLatenciesMs.push_back(latencyMs);
+        }
+    };
+
+    struct TWorkerConfig {
+        ui32 ThreadIndex = 0;
+        ui32 StorageChannel = 0;
+        TString KeyPrefix;
+        bool IsS3 = false;
+    };
+
+    TVector<TWorkerConfig> workerConfigs;
+    workerConfigs.reserve(totalThreads);
+
+    for (ui32 t = 0; t < options.S3Threads; ++t) {
+        TWorkerConfig config;
+        config.ThreadIndex = t;
+        config.StorageChannel = options.S3Channels[t % options.S3Channels.size()];
+        config.KeyPrefix = TStringBuilder() << "s3_load_" << runId << "_" << t;
+        config.IsS3 = true;
+        workerConfigs.push_back(std::move(config));
+    }
+
+    for (ui32 t = 0; t < options.LocalThreads; ++t) {
+        TWorkerConfig config;
+        config.ThreadIndex = options.S3Threads + t;
+        config.StorageChannel = options.LocalChannel;
+        config.KeyPrefix = TStringBuilder() << "local_load_" << runId << "_" << t;
+        config.IsS3 = false;
+        workerConfigs.push_back(std::move(config));
+    }
+
+    TVector<std::thread> workers;
+    workers.reserve(totalThreads);
+
+    for (const auto& config : workerConfigs) {
+        workers.emplace_back([&, config] {
+            TNodeSession worker = session.Spawn(config.ThreadIndex, config.ThreadIndex + 1, &stop, deadline);
+            std::mt19937 rng(static_cast<unsigned>(runId + config.ThreadIndex));
+            std::uniform_int_distribution<int> percent(1, 100);
+
+            ui64 i = 0;
+            while (!stop.load(std::memory_order_relaxed) && std::chrono::steady_clock::now() < deadline) {
+                const ui32 partitionId = StickyPartitionId(config.ThreadIndex, options.PartitionCount);
+                const TString key = TStringBuilder() << config.KeyPrefix << "_" << i;
+
+                TString error;
+                TScopedTimer writeTimer([&] {
+                    return worker.Call([&](auto& stub) {
+                        return DoWriteValue(stub, options.Database, path, partitionId, key, value, config.StorageChannel, config.IsS3 ? &error : nullptr);
+                    }, error);
+                });
+                const bool writeOk = writeTimer.GetResult();
+                const ui64 latencyMs = writeTimer.GetDuration().count();
+                record(writeOk, latencyMs, config.IsS3);
+                if (!writeOk && config.IsS3) {
+                    logS3Error("write", config.StorageChannel, partitionId, key, latencyMs, error);
+                }
+
+                if (writeOk && options.ReadPercent > 0 && static_cast<ui32>(percent(rng)) <= options.ReadPercent) {
+                    error.clear();
+                    TScopedTimer readTimer([&] {
+                        return worker.Call([&](auto& stub) {
+                            return DoReadValue(stub, options.Database, path, partitionId, key, config.IsS3 ? &error : nullptr);
+                        }, error);
+                    });
+                    const bool readOk = readTimer.GetResult();
+                    const ui64 readLatencyMs = readTimer.GetDuration().count();
+                    record(readOk, readLatencyMs, config.IsS3);
+                    if (!readOk && config.IsS3) {
+                        logS3Error("read", config.StorageChannel, partitionId, key, readLatencyMs, error);
+                    }
+                }
+
+                ++i;
+            }
+        });
+    }
+
+    Cout << "Window\tOps\tOps/Sec\tErrors\tS3Ops\tS3Err\tLocalOps\tLocalErr\tp50(ms)\tp95(ms)\tp99(ms)\tpMax(ms)" << Endl;
+
+    ui32 window = 0;
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::seconds(reportPeriod));
+        ++window;
+
+        const ui64 ops = windowOps.exchange(0, std::memory_order_relaxed);
+        const ui64 errors = windowErrors.exchange(0, std::memory_order_relaxed);
+        const ui64 s3WindowOps = windowS3Ops.exchange(0, std::memory_order_relaxed);
+        const ui64 s3WindowErrors = windowS3Errors.exchange(0, std::memory_order_relaxed);
+        const ui64 localWindowOps = windowLocalOps.exchange(0, std::memory_order_relaxed);
+        const ui64 localWindowErrors = windowLocalErrors.exchange(0, std::memory_order_relaxed);
+
+        TVector<ui64> latencies;
+        {
+            std::lock_guard<std::mutex> guard(latencyMutex);
+            latencies.swap(windowLatenciesMs);
+        }
+
+        ui64 p50 = 0;
+        ui64 p95 = 0;
+        ui64 p99 = 0;
+        ui64 pMax = 0;
+        if (!latencies.empty()) {
+            p50 = Percentile(latencies, 0.50);
+            p95 = Percentile(latencies, 0.95);
+            p99 = Percentile(latencies, 0.99);
+            pMax = *std::max_element(latencies.begin(), latencies.end());
+        }
+
+        Cout << Join("\t",
+            window,
+            ops,
+            static_cast<double>(ops) / reportPeriod,
+            errors,
+            s3WindowOps,
+            s3WindowErrors,
+            localWindowOps,
+            localWindowErrors,
+            p50, p95, p99, pMax) << Endl;
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    for (auto& worker : workers) {
+        worker.join();
+    }
+
+    const auto finished = std::chrono::steady_clock::now();
+    const double elapsed = std::chrono::duration<double>(finished - started).count();
+
+    Cout << Endl;
+    Cout << "Total\tOps\tOps/Sec\tErrors\tS3Ops\tS3Err\tLocalOps\tLocalErr" << Endl;
+    Cout << Join("\t",
+        static_cast<ui64>(elapsed),
+        totalOps.load(std::memory_order_relaxed),
+        static_cast<double>(totalOps.load(std::memory_order_relaxed)) / elapsed,
+        totalErrors.load(std::memory_order_relaxed),
+        s3Ops.load(std::memory_order_relaxed),
+        s3Errors.load(std::memory_order_relaxed),
+        localOps.load(std::memory_order_relaxed),
+        localErrors.load(std::memory_order_relaxed)) << Endl;
+
+    if (s3Errors.load(std::memory_order_relaxed) > 0) {
+        Cout << "S3 errors written to: " << options.S3ErrorFile << Endl;
+    }
+
+    return totalErrors.load(std::memory_order_relaxed) == 0 ? 0 : 2;
+}
 
 TOptions ParseOptions(int argc, char** argv) {
     TOptions options;
@@ -1013,7 +1968,7 @@ TOptions ParseOptions(int argc, char** argv) {
     NLastGetopt::TOpts opts = NLastGetopt::TOpts::Default();
     opts.SetTitle("KeyValue volume management tool");
     opts.SetFreeArgsNum(1);
-    opts.SetFreeArgTitle(0, "COMMAND", "Command to execute: create, describe, alter, remove, read, write, upload, download or load");
+    opts.SetFreeArgTitle(0, "COMMAND", "Command to execute: create, describe, alter, remove, read, write, upload, download, load or load-channels");
 
     opts.AddLongOption('e', "endpoint", "YDB endpoint (e.g., grpc://localhost:2135)")
         .Required()
@@ -1045,7 +2000,7 @@ TOptions ParseOptions(int argc, char** argv) {
     opts.AddLongOption("value", "Value to write")
         .StoreResult(&options.Value);
 
-    opts.AddLongOption("file", "Path to local file (source for upload, destination for download)")
+    opts.AddLongOption("file", "Path to local file (source for upload, destination for download); use - for stdin/stdout")
         .StoreResult(&options.FilePath);
 
     opts.AddLongOption("read-offset", "Offset in bytes for read operation (default: 0)")
@@ -1060,19 +2015,54 @@ TOptions ParseOptions(int argc, char** argv) {
         .StoreResult(&options.StorageChannel)
         .DefaultValue("0");
 
-    opts.AddLongOption("seconds", "Load duration in seconds (for load command)")
+    opts.AddLongOption("s3-channel", "S3 storage channel ID (for load-channels command, can be specified multiple times)")
+        .AppendTo(&options.S3Channels);
+
+    opts.AddLongOption("local-channel", "Local storage channel ID (for load-channels command, default: 0)")
+        .StoreResult(&options.LocalChannel)
+        .DefaultValue("0");
+
+    opts.AddLongOption("s3-threads", "Number of worker threads writing to S3 channels (for load-channels command, default: 3)")
+        .StoreResult(&options.S3Threads)
+        .DefaultValue("3");
+
+    opts.AddLongOption("local-threads", "Number of worker threads writing to local channel (for load-channels command, default: 1)")
+        .StoreResult(&options.LocalThreads)
+        .DefaultValue("1");
+
+    opts.AddLongOption("s3-error-file", "File to write S3 channel errors (for load-channels command, default: s3_errors.log)")
+        .StoreResult(&options.S3ErrorFile)
+        .DefaultValue("s3_errors.log");
+
+    opts.AddLongOption("seconds", "Load duration in seconds (for load/load-channels commands, 0 = until SIGINT/SIGTERM)")
         .StoreResult(&options.Seconds)
         .DefaultValue("10");
 
-    opts.AddLongOption("threads", "Number of worker threads (for load command)")
+    opts.AddLongOption("threads", "Number of write worker threads (for load command)")
         .StoreResult(&options.Threads)
         .DefaultValue("1");
 
-    opts.AddLongOption("value-size", "Value size in bytes (for load command)")
+    opts.AddLongOption("read-threads", "Number of dedicated reader threads (for load command, default: 0). When > 0, writers only write")
+        .StoreResult(&options.ReadThreads)
+        .DefaultValue("0");
+
+    opts.AddLongOption("write-rate-mibps", "Target write rate in MiB/s (for load command, 0 = unlimited). Use 4096 for 4 GiB/s")
+        .StoreResult(&options.WriteRateMibps)
+        .DefaultValue("0");
+
+    opts.AddLongOption("key-count", "Distinct keys per write thread (for load command, 0 = unique keys). Reuse/overwrite when > 0")
+        .StoreResult(&options.KeyCount)
+        .DefaultValue("0");
+
+    opts.AddLongOption("batch-size", "Number of keys to write per single ExecuteTransaction RPC (for load command, default: 1)")
+        .StoreResult(&options.BatchSize)
+        .DefaultValue("1");
+
+    opts.AddLongOption("value-size", "Value size in bytes (for load/load-channels commands)")
         .StoreResult(&options.ValueSize)
         .DefaultValue("1024");
 
-    opts.AddLongOption("read-percent", "Percent of successful writes followed by read, 0..100 (for load command)")
+    opts.AddLongOption("read-percent", "Percent of successful writes followed by read, 0..100 (for load/load-channels; ignored if --read-threads > 0)")
         .StoreResult(&options.ReadPercent)
         .DefaultValue("100");
 
@@ -1080,7 +2070,14 @@ TOptions ParseOptions(int argc, char** argv) {
         .StoreResult(&options.DeletePercent)
         .DefaultValue("0");
 
-    opts.AddLongOption("report-period", "Report period in seconds (for load command)")
+    opts.AddLongOption("trace-every-n", "Send a traceparent header on every N-th RPC and log its trace id with the measured latency (for load command, 0 = off). Requires an external_throttling rule for KeyValue.ExecuteTransaction / KeyValue.Read in the cluster tracing_config")
+        .StoreResult(&options.TraceEveryN)
+        .DefaultValue("0");
+    opts.AddLongOption("partition-offset", "Starting partition offset for sticky partition assignment (for load command, wraps modulo --partition-count). Also applied to key naming. Use to run multiple kvtool instances on different hosts without partition overlap (e.g. host1: --partition-offset 0, host2: --partition-offset 256)")
+        .StoreResult(&options.PartitionOffset)
+        .DefaultValue("0");
+
+    opts.AddLongOption("report-period", "Report period in seconds (for load/load-channels commands)")
         .StoreResult(&options.ReportPeriod)
         .DefaultValue("1");
 
@@ -1103,8 +2100,9 @@ TOptions ParseOptions(int argc, char** argv) {
 
     if (options.Command != "create" && options.Command != "describe" && options.Command != "alter" &&
         options.Command != "remove" && options.Command != "read" && options.Command != "write" &&
-        options.Command != "upload" && options.Command != "download" && options.Command != "load") {
-        throw std::runtime_error("command must be 'create', 'describe', 'alter', 'remove', 'read', 'write', 'upload', 'download' or 'load'");
+        options.Command != "upload" && options.Command != "download" &&
+        options.Command != "load" && options.Command != "load-channels") {
+        throw std::runtime_error("command must be 'create', 'describe', 'alter', 'remove', 'read', 'write', 'upload', 'download', 'load' or 'load-channels'");
     }
 
     if (options.Command == "create" && options.PartitionCount == 0) {
@@ -1135,7 +2133,6 @@ TOptions ParseOptions(int argc, char** argv) {
         throw std::runtime_error("for write command, --value must be specified");
     }
 
-    
     if (options.Command == "upload" && !options.PartitionIdSpecified) {
         throw std::runtime_error("for upload command, --partition-id must be specified");
     }
@@ -1164,6 +2161,22 @@ TOptions ParseOptions(int argc, char** argv) {
         throw std::runtime_error("for load command, --partition-count must be specified");
     }
 
+    if (options.Command == "load" && options.DeletePercent > 100) {
+        throw std::runtime_error("for load command, --delete-percent must be in range [0, 100]");
+    }
+
+    if (options.Command == "load-channels" && options.PartitionCount == 0) {
+        throw std::runtime_error("for load-channels command, --partition-count must be specified");
+    }
+
+    if (options.Command == "load-channels" && options.S3Threads > 0 && options.S3Channels.empty()) {
+        throw std::runtime_error("for load-channels command, --s3-channel must be specified when --s3-threads > 0");
+    }
+
+    if (options.Command == "load-channels" && options.S3Threads == 0 && options.LocalThreads == 0) {
+        throw std::runtime_error("for load-channels command, at least one of --s3-threads or --local-threads must be greater than zero");
+    }
+
     return options;
 }
 
@@ -1173,6 +2186,7 @@ int main(int argc, char** argv) {
     try {
         TOptions options = ParseOptions(argc, argv);
 
+        // Load auth token from file or environment variable
         if (options.TokenFile) {
             TAutoPtr<TMappedFileInput> fileInput(new TMappedFileInput(options.TokenFile));
             AuthToken = Strip(fileInput->ReadAll());
@@ -1196,28 +2210,40 @@ int main(int argc, char** argv) {
             Cerr << Endl;
         }
 
-        if (options.Command == "create") {
-            return CreateVolume(hostPort, options.Database, volumePath, options.PartitionCount, options.ChannelMedia, useTls);
-        } else if (options.Command == "describe") {
-            return DescribeVolume(hostPort, options.Database, volumePath, useTls);
-        } else if (options.Command == "alter") {
-            return AlterVolume(hostPort, options.Database, volumePath, options.PartitionCount, options.ChannelMedia, useTls);
-        } else if (options.Command == "remove") {
-            return RemoveVolume(hostPort, options.Database, volumePath, useTls);
-        } else if (options.Command == "read") {
-            return ReadValue(hostPort, options.Database, volumePath, options.PartitionId, options.Key, options.ReadOffset, options.ReadSize, useTls);
-        } else if (options.Command == "write") {
-            return WriteValue(hostPort, options.Database, volumePath, options.PartitionId, options.Key, options.Value, options.StorageChannel, useTls);
-        } else if (options.Command == "upload") {
-            return UploadFile(hostPort, options.Database, volumePath, options.PartitionId, options.Key, options.FilePath, options.StorageChannel, useTls);
-        } else if (options.Command == "download") {
-            return DownloadFile(hostPort, options.Database, volumePath, options.PartitionId, options.Key, options.FilePath, useTls);
-        } else if (options.Command == "load") {
-            return LoadVolume(hostPort, options.Database, volumePath, options.PartitionCount, options.StorageChannel, options.Seconds, options.Threads, options.ValueSize, options.ReadPercent, options.DeletePercent, options.ReportPeriod, useTls);
+        TNodeSession session = TNodeSession::Discover(hostPort, useTls, options.Database);
+        if (!session.Ready) {
+            return 1;
         }
 
-        Cerr << "Unknown command: " << options.Command << Endl;
-        return 1;
+        if (options.Command == "load") {
+            return LoadVolume(options, session, volumePath);
+        }
+        if (options.Command == "load-channels") {
+            return LoadVolumeChannels(options, session, volumePath);
+        }
+
+        return session.Call([&](TKvStub& stub) {
+            if (options.Command == "create") {
+                return CreateVolume(stub, options.Database, volumePath, options.PartitionCount, options.ChannelMedia);
+            } else if (options.Command == "describe") {
+                return DescribeVolume(stub, options.Database, volumePath);
+            } else if (options.Command == "alter") {
+                return AlterVolume(stub, options.Database, volumePath, options.PartitionCount, options.ChannelMedia);
+            } else if (options.Command == "remove") {
+                return RemoveVolume(stub, options.Database, volumePath);
+            } else if (options.Command == "read") {
+                return ReadValue(stub, options.Database, volumePath, options.PartitionId, options.Key, options.ReadOffset, options.ReadSize);
+            } else if (options.Command == "write") {
+                return WriteValue(stub, options.Database, volumePath, options.PartitionId, options.Key, options.Value, options.StorageChannel);
+            } else if (options.Command == "upload") {
+                return UploadFile(stub, options.Database, volumePath, options.PartitionId, options.Key, options.FilePath, options.StorageChannel);
+            } else if (options.Command == "download") {
+                return DownloadFile(stub, options.Database, volumePath, options.PartitionId, options.Key, options.FilePath);
+            }
+
+            Cerr << "Unknown command: " << options.Command << Endl;
+            return 1;
+        });
     } catch (const std::exception& e) {
         Cerr << "Error: " << e.what() << Endl;
         return 1;

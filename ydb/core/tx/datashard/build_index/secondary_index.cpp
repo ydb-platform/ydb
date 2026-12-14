@@ -28,6 +28,8 @@
 
 #include <deque>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BUILD_INDEX
+
 namespace NKikimr::NDataShard {
 
 static std::shared_ptr<NTxProxy::TUploadTypes> BuildTypes(const TUserTable& tableInfo, const NKikimrIndexBuilder::TColumnBuildSettings& buildSettings) {
@@ -45,7 +47,8 @@ static std::shared_ptr<NTxProxy::TUploadTypes> BuildTypes(const TUserTable& tabl
     }
     for (size_t i = 0; i < buildSettings.columnSize(); i++) {
         const auto& column = buildSettings.column(i);
-        result->emplace_back(column.GetColumnName(), column.default_from_literal().type());
+        const auto& type = column.default_from_literal().type();
+        result->emplace_back(column.GetColumnName(), type.has_optional_type() ? type.optional_type().item() : type);
     }
     return result;
 }
@@ -104,9 +107,9 @@ bool BuildExtraColumns(TVector<TCell>& cells, const NKikimrIndexBuilder::TColumn
 }
 
 template <NKikimrServices::TActivity::EType Activity>
-class TBuildScanUpload: public TActor<TBuildScanUpload<Activity>>, public IActorExceptionHandler, public NTable::IScan {
+class TBuildScanUpload: public NActors::TActorWithExceptionHandler<TActor<TBuildScanUpload<Activity>>>, public NTable::IScan {
     using TThis = TBuildScanUpload<Activity>;
-    using TBase = TActor<TThis>;
+    using TBase = NActors::TActorWithExceptionHandler<TActor<TThis>>;
 
 protected:
     const TIndexBuildScanSettings ScanSettings;
@@ -170,8 +173,6 @@ protected:
 
     template <typename TAddRow>
     EScan FeedImpl([[maybe_unused]] TArrayRef<const TCell> key, const TRow& /*row*/, TAddRow&& addRow) {
-        // LOG_T("Feed key " << DebugPrintPoint(KeyTypes, key, *AppData()->TypeRegistry) << " " << Debug());
-
         addRow();
 
         if (!ReadBuf.HasReachedLimits(ScanSettings)) {
@@ -199,7 +200,8 @@ public:
     TInitialState Prepare(IDriver* driver, TIntrusiveConstPtr<TScheme>) override {
         TActivationContext::AsActorContext().RegisterWithSameMailbox(this);
 
-        LOG_I("Prepare " << Debug());
+        YDB_LOG_INFO("Scan actor prepared",
+            {"debug", Debug()});
 
         Driver = driver;
 
@@ -207,7 +209,9 @@ public:
     }
 
     EScan Seek(TLead& lead, ui64 seq) override {
-        LOG_T("Seek no " << seq << " " << Debug());
+        YDB_LOG_TRACE("Seek",
+            {"seekSequence", seq},
+            {"debug", Debug()});
         if (seq) {
             if (!WriteBuf.IsEmpty()) {
                 return EScan::Sleep;
@@ -272,9 +276,13 @@ public:
         UploadStatusToMessage(progress->Record);
 
         if (progress->Record.GetStatus() == NKikimrIndexBuilder::DONE) {
-            LOG_N("Done " << Debug() << " " << progress->Record.ShortDebugString());
+            YDB_LOG_NOTICE("Scan completed successfully",
+                {"debug", Debug()},
+                {"progressRecord", progress->Record.ShortDebugString()});
         } else {
-            LOG_E("Failed " << Debug() << " " << progress->Record.ShortDebugString());
+            YDB_LOG_ERROR("Scan failed",
+                {"debug", Debug()},
+                {"progressRecord", progress->Record.ShortDebugString()});
         }
         this->Send(ProgressActorId, progress.Release());
 
@@ -309,10 +317,10 @@ public:
     }
 
     EScan PageFault() override {
-        LOG_T("Page fault"
-              << " ReadBuf empty: " << ReadBuf.IsEmpty()
-              << " WriteBuf empty: " << WriteBuf.IsEmpty()
-              << " " << Debug());
+        YDB_LOG_TRACE("Page fault, flushing read buffer to upload buffer",
+            {"readBufferEmpty", ReadBuf.IsEmpty()},
+            {"writeBufferEmpty", WriteBuf.IsEmpty()},
+            {"debug", Debug()});
 
         if (!ReadBuf.IsEmpty() && WriteBuf.IsEmpty()) {
             ReadBuf.FlushTo(WriteBuf);
@@ -328,12 +336,15 @@ protected:
             HFunc(TEvTxUserProxy::TEvUploadRowsResponse, Handle);
             CFunc(TEvents::TSystem::Wakeup, HandleWakeup);
             default:
-                LOG_E("TBuildIndexScan: StateWork unexpected event type: " << ev->GetTypeRewrite() << " event: " << ev->ToString());
+                YDB_LOG_ERROR("Unexpected event in scan actor",
+                    {"eventType", ev->GetTypeRewrite()},
+                    {"eventDetails", ev->ToString()});
         }
     }
 
-    void HandleWakeup(const NActors::TActorContext& /*ctx*/) {
-        LOG_D("Retry upload " << Debug());
+    virtual void HandleWakeup(const NActors::TActorContext& /*ctx*/) {
+        YDB_LOG_DEBUG("Retrying row upload",
+            {"debug", Debug()});
 
         if (!WriteBuf.IsEmpty()) {
             RetryUpload();
@@ -341,16 +352,19 @@ protected:
     }
 
     void Handle(TEvTxUserProxy::TEvUploadRowsResponse::TPtr& ev, const TActorContext& ctx) {
-        LOG_D("Handle TEvUploadRowsResponse "
-              << Debug()
-              << " Uploader: " << Uploader.ToString()
-              << " ev->Sender: " << ev->Sender.ToString());
+        YDB_LOG_DEBUG("Received row upload response",
+            {"debug", Debug()},
+            {"uploaderActorId", Uploader},
+            {"senderActorId", ev->Sender});
 
         if (Uploader) {
             Y_ENSURE(Uploader == ev->Sender,
                        "Mismatch"
                            << " Uploader: " << Uploader.ToString()
                            << " ev->Sender: " << ev->Sender.ToString());
+            // The uploader has replied and is about to die, so a new one may be
+            // registered for the next batch.
+            Uploader = {};
         } else {
             Y_ENSURE(Driver == nullptr);
             return;
@@ -389,13 +403,15 @@ protected:
         }
 
         if (RetryCount < ScanSettings.GetMaxBatchRetries() && UploadStatus.IsRetriable()) {
-            LOG_N("Got retriable error, " << Debug());
+            YDB_LOG_NOTICE("Row upload failed with retriable error",
+                {"debug", Debug()});
 
             ctx.Schedule(GetRetryWakeupTimeoutBackoff(RetryCount), new TEvents::TEvWakeup());
             return;
         }
 
-        LOG_N("Got error, abort scan, " << Debug());
+        YDB_LOG_NOTICE("Row upload failed, aborting scan",
+            {"debug", Debug()});
 
         Driver->Touch(EScan::Final);
     }
@@ -405,13 +421,26 @@ protected:
     }
 
     void Upload(bool isRetry = false) {
+        if (Uploader) {
+            // Only one upload may be in flight: WriteBuf is not cleared until the
+            // current uploader replies, and a late reply from a superseded uploader
+            // would trip the sender check in Handle().
+            YDB_LOG_DEBUG("Upload already in flight, skipping",
+                {"uploaderActorId", Uploader},
+                {"isRetry", isRetry},
+                {"debug", Debug()});
+            return;
+        }
+
         if (isRetry) {
             ++RetryCount;
         } else {
             RetryCount = 0;
         }
 
-        LOG_D("Upload, last key " << DebugPrintPoint(KeyTypes, WriteBuf.GetLastKey().GetCells(), *AppData()->TypeRegistry) << " " << Debug());
+        YDB_LOG_DEBUG("Uploading row batch",
+            {"lastKey", DebugPrintPoint(KeyTypes, WriteBuf.GetLastKey().GetCells(), *AppData()->TypeRegistry)},
+            {"debug", Debug()});
 
         auto actor = NTxProxy::CreateUploadRowsInternal(
             this->SelfId(),
@@ -465,6 +494,7 @@ public:
 class TBuildColumnsScan final: public TBuildScanUpload<NKikimrServices::TActivity::BUILD_COLUMNS_SCAN_ACTOR> {
     TVector<TCell> Value;
     TString ValueSerialized;
+    ui32 SequenceRetryCount = 0;
 
     struct TSequenceColumn {
         size_t ColumnIdx;
@@ -599,7 +629,8 @@ public:
 private:
     STFUNC(SequenceStateFunc) {
         switch (ev->GetTypeRewrite()) {
-            hFunc(NSequenceProxy::TEvSequenceProxy::TEvNextValResult, HandleNextVal);
+            HFunc(NSequenceProxy::TEvSequenceProxy::TEvNextValResult, HandleNextVal);
+            CFunc(TEvents::TSystem::Wakeup, HandleWakeup);
             default:
                 this->StateWork(ev);
         }
@@ -647,13 +678,27 @@ private:
         }
     }
 
-    void HandleNextVal(NSequenceProxy::TEvSequenceProxy::TEvNextValResult::TPtr& ev) {
+    void HandleWakeup(const NActors::TActorContext& ctx) override {
+        if (!SequenceColumns.empty()) {
+            TopUpSequenceRequests();
+        }
+        TBuildScanUpload<NKikimrServices::TActivity::BUILD_COLUMNS_SCAN_ACTOR>::HandleWakeup(ctx);
+    }
+
+    void HandleNextVal(NSequenceProxy::TEvSequenceProxy::TEvNextValResult::TPtr& ev, const NActors::TActorContext& ctx) {
         const size_t colIdx = ev->Cookie;
         Y_ENSURE(colIdx < SequenceColumns.size());
         auto& seqCol = SequenceColumns[colIdx];
         if (seqCol.InFlight > 0) {
             --seqCol.InFlight;
         }
+
+        if (ev->Get()->Status == Ydb::StatusIds::UNAVAILABLE) {
+            // Retry UNAVAILABLE errors
+            ctx.Schedule(GetRetryWakeupTimeoutBackoff(SequenceRetryCount++), new TEvents::TEvWakeup());
+            return;
+        }
+        SequenceRetryCount = 0;
 
         if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
             UploadStatus.StatusCode = ev->Get()->Status;
@@ -736,7 +781,9 @@ public:
         , Ev(std::move(ev)) {
     }
 
-    bool Execute(TTransactionContext& txc, const TActorContext& ctx) {
+    bool IsKeyedOperation() const override { return false; }
+
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         auto& request = Ev->Get()->Record;
         const ui64 buildId = request.GetId();
         const ui64 seqNoGeneration = request.GetSeqNoGeneration();
@@ -764,7 +811,7 @@ public:
         return true;
     }
 
-    void Complete(const TActorContext&) {
+    void Complete(const TActorContext&) override {
         // nothing
     }
 
@@ -779,7 +826,9 @@ public:
         , Ev(std::move(ev)) {
     }
 
-    bool Execute(TTransactionContext& txc, const TActorContext&) {
+    bool IsKeyedOperation() const override { return false; }
+
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
         auto& record = Ev->Get()->Record;
         BuildId = record.GetId();
         const ui64 seqNoGeneration = record.GetRequestSeqNoGeneration();
@@ -800,7 +849,7 @@ public:
         return true;
     }
 
-    void Complete(const TActorContext& ctx) {
+    void Complete(const TActorContext& ctx) override {
         if (!ShouldSkip) {
             auto copy = MakeHolder<TEvDataShard::TEvBuildIndexProgressResponse>();
             copy->Record = Ev->Get()->Record;
@@ -844,9 +893,10 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
         auto response = MakeHolder<TEvDataShard::TEvBuildIndexProgressResponse>();
         FillScanResponseCommonFields(*response, request.GetId(), TabletID(), seqNo);
 
-        LOG_N("Starting TBuildIndexScan TabletId: " << TabletID()
-            << " " << request.ShortDebugString()
-            << " row version " << rowVersion);
+        YDB_LOG_NOTICE("Starting secondary index build scan",
+            {"tabletId", TabletID()},
+            {"request", request.ShortDebugString()},
+            {"rowVersion", rowVersion});
 
         // Note: it's very unlikely that we have volatile txs before this snapshot
         if (VolatileTxManager.HasVolatileTxsAtSnapshot(rowVersion)) {
@@ -862,9 +912,10 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
         };
         auto trySendBadRequest = [&] {
             if (response->Record.GetStatus() == NKikimrIndexBuilder::EBuildStatus::BAD_REQUEST) {
-                LOG_E("Rejecting TBuildIndexScan bad request TabletId: " << TabletID()
-                    << " " << request.ShortDebugString()
-                    << " with response " << response->Record.ShortDebugString());
+                YDB_LOG_ERROR("Rejecting invalid secondary index build scan request",
+                    {"tabletId", TabletID()},
+                    {"request", request.ShortDebugString()},
+                    {"responseRecord", response->Record.ShortDebugString()});
                 ctx.Send(ev->Sender, std::move(response));
                 return true;
             } else {
@@ -877,7 +928,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
         if (request.GetTabletId() != TabletID()) {
             badRequest(TStringBuilder() << "Wrong shard " << request.GetTabletId() << " this is " << TabletID());
         }
-        if (!IsStateActive()) {
+        if (!IsStateActive() || IsUserTableWriteBlocked()) {
             badRequest(TStringBuilder() << "Shard " << TabletID() << " is " << State << " and not ready for requests");
         }
         if (!GetUserTables().contains(tableId.PathId.LocalPathId)) {
@@ -950,3 +1001,6 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
 }
 
 }
+
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

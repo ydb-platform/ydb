@@ -1,33 +1,22 @@
 import functools
-import re
+import hashlib
+import json
 import os
-from enum import auto, StrEnum
-from typing import Any, Literal, TYPE_CHECKING
+import shlex
+from typing import Any, TYPE_CHECKING
 
 # noinspection PyUnresolvedReferences
 import ymake
 
 import _dart_fields as df
 import ytest
-from _common import (
-    rootrel_arc_src,
-    sort_uniq,
-    to_yesno,
-    split_list_by_value,
-)
+from _common import rootrel_arc_src
 from _dart_fields import create_dart_record
 
 if TYPE_CHECKING:
     from lib.nots.erm_json_lite import ErmJsonLite
     from lib.nots.package_manager import PackageManager
     from lib.nots.semver import Version
-    from lib.nots.typescript import TsConfig
-
-# 1 is 60 files per chunk for TIMEOUT(60) - default timeout for SIZE(SMALL)
-# 0.5 is 120 files per chunk for TIMEOUT(60) - default timeout for SIZE(SMALL)
-# 0.2 is 300 files per chunk for TIMEOUT(60) - default timeout for SIZE(SMALL)
-# 0.0 - not to use chunks
-ESLINT_FILE_PROCESSING_TIME_DEFAULT = 0.0  # seconds per file
 
 REQUIRED_MISSING = "~~required~~"
 
@@ -39,21 +28,23 @@ TS_LINT_DART_FIELDS = (
     df.SourceFolderPath.normalized,  # required
     df.TestName.name_from_macro_args,  # required, we use it to pass script name to runner
     df.TestRecipes.value,  # from macro USE_RECIPE()
+    df.TestData.from_unit,  # from macro DATA(), including recipe runtime inputs
     df.Size.from_macro_args_and_unit,
     df.CustomDependencies.test_depends_only,  # from macro DEPENDS()
     df.NodejsRootVarName.value,
     df.TsResources.value,
+    df.TsTestForPath.value,
     df.TsCheckType.value,
     df.TsCheckHasCoverage.value,
+    df.TsCheckCommand.value,
     df.Requirements.from_unit_with_cpu,  # from macro REQUIREMENTS()
 )
 
 TS_TEST_DART_FIELDS = TS_LINT_DART_FIELDS + (
     df.TestEnv.value,  # from macro ENV()
-    df.TestData.from_unit,  # from macro DATA()
     df.TestTimeout.from_unit,  # from macro TIMEOUT()
     df.Tag.from_unit,  # from macro TAG()
-    df.TsTestForPath.value,
+    df.DockerImage.value,  # from macro DOCKER_IMAGE()
 )
 
 
@@ -73,230 +64,11 @@ class COLORS:
     reset = _wrap_color(49)
 
 
-class TsTestType(StrEnum):
-    ESLINT = auto()
-    HERMIONE = auto()
-    JEST = auto()
-    VITEST = auto()
-    PLAYWRIGHT = auto()
-    PLAYWRIGHT_LARGE = auto()
-    TSC_TYPECHECK = auto()
-    TS_STYLELINT = auto()
-    TS_BIOME = auto()
-    TS_CHECK = auto()
-
-
-class UnitType:
-    MessageType = Literal["INFO", "WARN", "ERROR"]
-    PluginArgs = str | list[str] | tuple[str]
-
-    def message(self, args: list[MessageType | str]) -> None:
-        """
-        Print message to the log
-        """
-
-    def get(self, var_name: str) -> str | None:
-        """
-        Get variable value
-        """
-
-    def set(self, args: PluginArgs) -> None:
-        """
-        Set variable value
-        """
-
-    def enabled(self, var_name: str) -> None:
-        """
-        Set variable value to "yes"
-        """
-
-    def disabled(self, var_name: str) -> None:
-        """
-        Set variable value to "no"
-        """
-
-    def set_property(self, args: PluginArgs) -> None:
-        """
-        TODO (set vs set_property?)
-        """
-
-    def resolve(self, path: str) -> str:
-        """
-        Resolve path TODO?
-        """
-
-    def resolve_arc_path(self, path: str) -> str:
-        """
-        Resolve path TODO?
-        """
-
-    def path(self) -> str:
-        """
-        Get the project path
-        """
-
-    def ondepends(self, deps: PluginArgs) -> None:
-        """
-        Run DEPENDS(...)
-        """
-
-    def onpeerdir(self, args: str | list[str]) -> None:
-        """
-        Run PEERDIR(...)
-        """
-
-
-class NotsUnitType(UnitType):
-    def on_ts_configure(self):
-        """
-        Run base configuration for TS module
-        """
-
-    def on_node_modules_configure(self):
-        """
-        Calculates inputs and outputs of node_modules, fills `_NODE_MODULES_INOUTS` variable
-        """
-
-    def on_peerdir_ts_resource(self, *resources: str):
-        """
-        Ensure dependency installed on the project
-
-        Also check its version (is it supported by erm)
-        """
-
-    def on_do_ts_yndexing(self) -> None:
-        """
-        Turn on code navigation indexing
-        """
-
-    def on_setup_install_node_modules_recipe(self, args: UnitType.PluginArgs) -> None:
-        """
-        Setup test recipe to install node_modules before running tests
-        """
-
-    def on_setup_extract_node_modules_recipe(self, args: UnitType.PluginArgs) -> None:
-        """
-        Setup test recipe to extract workspace-node_modules.tar before running tests
-        """
-
-    def on_setup_extract_output_tars_recipe(self, args: UnitType.PluginArgs) -> None:
-        """
-        Setup test recipe to extract peer's output before running tests
-        """
-
-    def on_ts_proto_auto_configure(self) -> None:
-        """
-        Configure auto TS_PROTO
-        """
-
-    def on_ts_proto_auto_prepare_deps_configure(self) -> None:
-        """
-        Configure prepare deps for auto TS_PROTO
-        """
-
-
-TS_TEST_FIELDS_BASE = (
-    df.BinaryPath.normalized,
-    df.BuildFolderPath.normalized,
-    df.ForkMode.test_fork_mode,
-    df.NodejsRootVarName.value,
-    df.ScriptRelPath.first_flat,
-    df.SourceFolderPath.normalized,
-    df.SplitFactor.from_unit,
-    df.TestData.from_unit,
-    df.TestedProjectName.filename_without_ext,
-    df.TestEnv.value,
-    df.TestName.value,
-    df.TestRecipes.value,
-    df.TestTimeout.from_unit,
-    df.TsConfigPath.from_unit,
-)
-
-TS_TEST_SPECIFIC_FIELDS = {
-    TsTestType.ESLINT: (
-        df.Size.from_unit,
-        df.TestCwd.moddir,
-        df.Tag.from_unit,
-        df.Requirements.from_unit,
-        df.EslintConfigPath.value,
-    ),
-    TsTestType.HERMIONE: (
-        df.Tag.from_unit_fat_external_no_retries,
-        df.Requirements.from_unit_with_full_network,
-        df.ConfigPath.value,
-        df.TsTestDataDirs.value,
-        df.TsTestDataDirsRename.value,
-        df.TsResources.value,
-        df.TsTestForPath.value,
-    ),
-    TsTestType.JEST: (
-        df.Size.from_unit,
-        df.Tag.from_unit,
-        df.Requirements.from_unit,
-        df.ConfigPath.value,
-        df.TsTestDataDirs.value,
-        df.TsTestDataDirsRename.value,
-        df.TsResources.value,
-        df.TsTestForPath.value,
-        df.DockerImage.value,
-    ),
-    TsTestType.VITEST: (
-        df.Size.from_unit,
-        df.Tag.from_unit,
-        df.Requirements.from_unit,
-        df.ConfigPath.value,
-        df.TsTestDataDirs.value,
-        df.TsTestDataDirsRename.value,
-        df.TsResources.value,
-        df.TsTestForPath.value,
-        df.DockerImage.value,
-    ),
-    TsTestType.PLAYWRIGHT: (
-        df.Size.from_unit,
-        df.Tag.from_unit,
-        df.Requirements.from_unit,
-        df.ConfigPath.value,
-        df.TsTestDataDirs.value,
-        df.TsTestDataDirsRename.value,
-        df.TsResources.value,
-        df.TsTestForPath.value,
-        df.DockerImage.value,
-    ),
-    TsTestType.PLAYWRIGHT_LARGE: (
-        df.ConfigPath.value,
-        df.Size.from_unit,
-        df.Tag.from_unit_fat_external_no_retries,
-        df.Requirements.from_unit_with_full_network,
-        df.TsResources.value,
-        df.TsTestDataDirs.value,
-        df.TsTestDataDirsRename.value,
-        df.TsTestForPath.value,
-    ),
-    TsTestType.TSC_TYPECHECK: (
-        df.Size.from_unit,
-        df.TestCwd.moddir,
-        df.Tag.from_unit,
-        df.Requirements.from_unit,
-    ),
-    TsTestType.TS_STYLELINT: (
-        df.Size.from_unit,
-        df.TsStylelintConfig.value,
-        df.TestFiles.stylesheets,
-        df.NodeModulesBundleFilename.value,
-    ),
-    TsTestType.TS_BIOME: (
-        df.TsBiomeConfig.value,
-        df.TestFiles.ts_biome_srcs,
-        df.NodeModulesBundleFilename.value,
-    ),
-}
-
-
 class PluginLogger(object):
-    unit: UnitType = None
+    unit: ymake.Unit | None = None
     prefix = ""
 
-    def reset(self, unit: NotsUnitType | None, prefix=""):
+    def reset(self, unit: ymake.Unit | None, prefix=""):
         self.unit = unit
         self.prefix = prefix
 
@@ -335,15 +107,11 @@ class PluginLogger(object):
 logger = PluginLogger()
 
 
-def _wrap_file_path(s: str) -> str:
-    return f"'{s}'" if " " in s else s
-
-
 def _escape_space(s: str) -> str:
     return s.replace(' ', '\\ ')
 
 
-def _parse_list_var(unit: UnitType, var_name: str, sep: str) -> list[str]:
+def _parse_list_var(unit: ymake.Unit, var_name: str, sep: str) -> list[str]:
     return [x.strip() for x in unit.get(var_name).removeprefix(f"${var_name}").split(sep) if x.strip()]
 
 
@@ -369,25 +137,7 @@ def _with_report_configure_error(fn):
         finally:
             logger.reset(*last_state)
 
-    # Fix annotation for unit type
-    annotations = getattr(fn, '__annotations__', {}).copy()
-    annotations['unit'] = ymake.Unit
-    _wrapper.__annotations__ = annotations
-
     return _wrapper
-
-
-def _get_var_name(s: str) -> tuple[bool, str]:
-    if not s.startswith("$"):
-        return False, ""
-
-    PLAIN_VAR_PATTERN = r"^\$\w+$"
-    WRAPPED_VAR_PATTERN = r"^\$\{\w+\}$"
-    if re.match(PLAIN_VAR_PATTERN, s):
-        return True, s[1:]
-    if re.match(WRAPPED_VAR_PATTERN, s):
-        return True, s[2:-1]
-    return False, ""
 
 
 def _is_real_file(path: str) -> bool:
@@ -410,17 +160,11 @@ def _build_cmd_input_paths(paths: list[str] | tuple[str], hide=False, disable_in
     return _build_directives([hide_part, disable_ip_part, input_part], paths)
 
 
-def _build_cmd_output_paths(paths: list[str] | tuple[str], hide=False):
-    hide_part = "hide" if hide else ""
-
-    return _build_directives([hide_part, "output"], paths)
-
-
-def _arc_path(unit: NotsUnitType, path: str) -> str:
+def _arc_path(unit: ymake.Unit, path: str) -> str:
     return unit.resolve(unit.resolve_arc_path(path))
 
 
-def _create_erm_json(unit: NotsUnitType):
+def _create_erm_json(unit: ymake.Unit):
     from lib.nots.erm_json_lite import ErmJsonLite
 
     erm_packages_path = _arc_path(unit, unit.get("ERM_PACKAGES_PATH"))
@@ -428,37 +172,73 @@ def _create_erm_json(unit: NotsUnitType):
     return ErmJsonLite.load(erm_packages_path)
 
 
-def _get_source_path(unit: NotsUnitType) -> str:
-    sources_path = unit.get("TS_TEST_FOR_DIR") if unit.get("TS_TEST_FOR") else unit.path()
+def _get_source_path(unit: ymake.Unit) -> str:
+    sources_path = unit.get("TS_FOR_DIR") if unit.get("TS_FOR") else unit.path()
     return sources_path
 
 
-def _create_pm(unit: NotsUnitType) -> 'PackageManager':
+def _create_pm(unit: ymake.Unit) -> 'PackageManager':
     from lib.nots.package_manager import PackageManager
 
     sources_path = _get_source_path(unit)
-    module_path = unit.get("TS_TEST_FOR_PATH") if unit.get("TS_TEST_FOR") else unit.get("MODDIR")
+    module_path = unit.get("TS_FOR_PATH") if unit.get("TS_FOR") else unit.get("MODDIR")
 
     return PackageManager(
         sources_path=unit.resolve(sources_path),
         build_root="$B",
         build_path=unit.path().replace("$S", "$B", 1),
-        nodejs_bin_path=None,
-        script_path=None,
         module_path=module_path,
-        inject_peers=unit.get("_INJECT_PEERS_ARG") is not None,
+    )
+
+
+def _use_hermetic_node_modules(unit: ymake.Unit) -> bool:
+    # Only supported TS module and check macros set the capability flag.
+    # Deprecated builders keep their legacy node_modules installation flow.
+    local_cli = unit.get_subst("TS_LOCAL_CLI") == "yes"
+    module_supports_hermetic_node_modules = unit.get("_SUPPORTS_HERMETIC_NODE_MODULES") == "yes"
+    hermetic_node_modules_enabled = unit.get_subst("TS_HERMETIC_NODE_MODULES") == "yes"
+
+    return not local_cli and module_supports_hermetic_node_modules and hermetic_node_modules_enabled
+
+
+def _configure_hermetic_node_modules(unit: ymake.Unit) -> None:
+    unit.set(["_HERMETIC_NODE_MODULES_ARG", "--hermetic-node-modules yes"])
+    unit.set(["NOTS_TOOL_REQUIREMENTS__NO_UID__", '${hide;requirements:"cpu:4 ram_disk:4"}'])
+    if unit.get("OS_LINUX") == "yes" and unit.get("ARCH_X86_64") == "yes":
+        unit.onpeerdir(["devtools/frontend_build_platform/nots/squashfs"])
+        unit.set(
+            [
+                "_SQUASHFS_TOOLS_ARG",
+                "--squashfs-tools-path $SQUASHFS_TOOLS_RESOURCE_GLOBAL",
+            ]
+        )
+        unit.set(
+            [
+                "_SQUASHFS_TOOLS_RECIPE_ARG",
+                "--squashfs-tools-path $SQUASHFS_TOOLS_RESOURCE_GLOBAL",
+            ]
+        )
+
+
+def _setup_prebuilder_resource(unit: ymake.Unit) -> None:
+    unit.on_peerdir_ts_resource("@yatool/prebuilder")
+    unit.set(
+        [
+            "_YATOOL_PREBUILDER_ARG",
+            "--yatool-prebuilder-path $YATOOL_PREBUILDER_ROOT/node_modules/@yatool/prebuilder",
+        ]
     )
 
 
 @ymake.macro
 @_with_report_configure_error
-def _SET_APPEND_WITH_DIRECTIVE(unit: NotsUnitType, var_name: str, directive: str, *values: tuple[str, ...]) -> None:
+def _SET_APPEND_WITH_DIRECTIVE(unit: ymake.Unit, var_name: str, directive: str, *values: str) -> None:
     wrapped = [f'${{{directive}:"{v}"}}' for v in values]
 
     __set_append(unit, var_name, " ".join(wrapped))
 
 
-def _check_nodejs_version(unit: NotsUnitType, major: int) -> None:
+def _check_nodejs_version(unit: ymake.Unit, major: int) -> None:
     if major < 20:
         raise Exception(
             "Node.js {} is unsupported. Update Node.js please. See https://nda.ya.ru/t/Yk0qYZe17DeVKP".format(major)
@@ -474,32 +254,52 @@ def _check_nodejs_version(unit: NotsUnitType, major: int) -> None:
 
 
 @ymake.macro
+def _NOTS_CHECK_HOST_PLATFORM(unit: ymake.Unit) -> None:
+    if unit.get("HOST_OS_WINDOWS") == "yes" and unit.get("_NOTS_HOST_ERROR_REPORTED") != "yes":
+        ymake.report_configure_error("Tier-0 frontend builds do not support Windows hosts. Use a Linux or macOS host.")
+        unit.set(["_NOTS_HOST_ERROR_REPORTED", "yes"])
+
+
+@ymake.macro
 @_with_report_configure_error
-def _PEERDIR_TS_RESOURCE(unit: NotsUnitType, *resources: tuple[str, ...]) -> None:
+def _PEERDIR_TS_RESOURCE(unit: ymake.Unit, *resources: str) -> None:
+    if unit.get("HOST_OS_WINDOWS") == "yes":
+        _NOTS_CHECK_HOST_PLATFORM(unit)
+        return
+
     from lib.nots.package_manager import PackageManager
 
     pj = PackageManager.load_package_json_from_dir(unit.resolve(_get_source_path(unit)), empty_if_missing=True)
     erm_json = _create_erm_json(unit)
+    with open(_arc_path(unit, unit.get("NODEJS_CATALOG_PATH")), encoding="utf-8") as catalog:
+        erm_json.data["nodejs"] = json.load(catalog)
     dirs = []
 
     nodejs_version = _select_matching_version(erm_json, "nodejs", pj.get_nodejs_version())
 
     _check_nodejs_version(unit, nodejs_version.major)
     for tool in resources:
+        if tool == "pnpm":
+            dirs.append("build/external_resources/pnpm")
+            unit.set(["PNPM_ROOT", "$PNPM_RESOURCE_GLOBAL"])
+            unit.set(["PNPM-ROOT-VAR-NAME", "PNPM_RESOURCE_GLOBAL"])
+            continue
         dir_name = erm_json.canonize_name(tool)
         if erm_json.use_resource_directly(tool):
-            # raises the configuration error when the version is unsupported
-            _select_matching_version(erm_json, tool, pj.get_dep_specifier(tool), dep_is_required=True)
+            # These tools are installed with the project dependencies, not as build resources.
+            continue
         elif tool == "nodejs":
-            dirs.append(os.path.join("build", "platform", dir_name, str(nodejs_version)))
+            dirs.append(os.path.join("build", "platform", dir_name, f"v{nodejs_version.major}", f"v{nodejs_version}"))
             _set_resource_vars(unit, erm_json, tool, nodejs_version)
 
-            if nodejs_version.major >= 25 and unit.get("OS_LINUX") == "yes":
-                dirs.append(os.path.join("build", "platform", dir_name, "libatomic"))
-                unit.set(["_LD_LIBRARY_PATH_ARGS", "--ld-library-path $LIBATOMIC_1_2_0_RESOURCE_GLOBAL"])
+            if nodejs_version.major >= 25:
+                if unit.get("OS_LINUX") == "yes":
+                    unit.set(["_TARGET_NEEDS_LIBATOMIC", "yes"])
+                if unit.get("HOST_OS_LINUX") == "yes":
+                    unit.set(["_LD_LIBRARY_PATH_ARGS", "--ld-library-path $NODEJS_ROOT/libs"])
 
         elif erm_json.is_resource_multiplatform(tool):
-            v = _select_matching_version(erm_json, tool, pj.get_dep_specifier(tool))
+            v = erm_json.select_version_of(tool)
             sb_resources = [
                 sbr for sbr in erm_json.get_sb_resources(tool, v) if sbr.get("nodejs") == nodejs_version.major
             ]
@@ -510,7 +310,7 @@ def _PEERDIR_TS_RESOURCE(unit: NotsUnitType, *resources: tuple[str, ...]) -> Non
             else:
                 unit.message(["WARN", "Missing {}@{} for {}".format(tool, str(v), nodejs_dir)])
         else:
-            v = _select_matching_version(erm_json, tool, pj.get_dep_specifier(tool))
+            v = erm_json.select_version_of(tool)
             dirs.append(os.path.join("build", "external_resources", dir_name, str(v)))
             _set_resource_vars(unit, erm_json, tool, v, nodejs_version.major)
 
@@ -520,66 +320,33 @@ def _PEERDIR_TS_RESOURCE(unit: NotsUnitType, *resources: tuple[str, ...]) -> Non
 
 @ymake.macro
 @_with_report_configure_error
-def _TS_CONFIGURE(unit: NotsUnitType) -> None:
-    from lib.nots.package_manager import PackageJson
-    from lib.nots.package_manager.utils import build_pj_path
-    from lib.nots.typescript import TsConfig
+def _TS_RUNTIME_BIN_CONFIGURE(unit: ymake.Unit) -> None:
+    if unit.get("_WITH_NODEJS_BIN") != "yes" and unit.get("_WITH_BUN_BIN") != "yes":
+        return
 
-    tsconfig_paths = unit.get("TS_CONFIG_PATH").split()
-    # for use in CMD as inputs
-    __set_append(
-        unit, "TS_CONFIG_FILES", _build_cmd_input_paths(tsconfig_paths, hide=True, disable_include_processor=True)
-    )
+    # Reserve the output namespace instead of merging runtime files with user sources.
+    for source_path in {unit.path(), _get_source_path(unit)}:
+        runtime_path = os.path.join(unit.resolve(source_path), ".nots-runtime")
+        # ya make exposes output directories as symlinks in the source tree.
+        if os.path.exists(runtime_path) and not os.path.islink(runtime_path):
+            ymake.report_configure_error(".nots-runtime is reserved for WITH_NODEJS_BIN/WITH_BUN_BIN outputs")
+            return
 
-    mod_dir = unit.get("MODDIR")
-    cur_dir = unit.get("TS_TEST_FOR_PATH") if unit.get("TS_TEST_FOR") else mod_dir
-    pj_path = build_pj_path(_arc_path(unit, cur_dir))
-    dep_paths = PackageJson.load(pj_path).get_dep_paths_by_names()
-
-    # reversed for using the first tsconfig as the config for include processor (legacy)
-    for tsconfig_path in reversed(tsconfig_paths):
-        abs_tsconfig_path = _arc_path(unit, tsconfig_path)
-        if not abs_tsconfig_path:
-            raise Exception("tsconfig not found: {}".format(tsconfig_path))
-
-        source_dir = _arc_path(unit, _get_source_path(unit))
-        tsconfig = TsConfig.load(abs_tsconfig_path, source_dir)
-        config_files = tsconfig.inline_extend(dep_paths)
-        config_files = [rootrel_arc_src(path, unit) for path in config_files]
-
-        use_tsconfig_outdir = unit.get("TS_CONFIG_USE_OUTDIR") == "yes"
-        tsconfig.validate(use_tsconfig_outdir)
-
-        # add tsconfig files from which root tsconfig files were extended
-        __set_append(
-            unit, "TS_CONFIG_FILES", _build_cmd_input_paths(config_files, hide=True, disable_include_processor=True)
-        )
-
-        # region include processor
-        unit.set(["TS_CONFIG_ROOT_DIR", tsconfig.compiler_option("rootDir")])  # also for hermione
-        if use_tsconfig_outdir:
-            unit.set(["TS_CONFIG_OUT_DIR", tsconfig.compiler_option("outDir")])  # also for hermione
-
-        unit.set(["TS_CONFIG_SOURCE_MAP", to_yesno(tsconfig.compiler_option("sourceMap"))])
-        unit.set(["TS_CONFIG_DECLARATION", to_yesno(tsconfig.compiler_option("declaration"))])
-        unit.set(["TS_CONFIG_DECLARATION_MAP", to_yesno(tsconfig.compiler_option("declarationMap"))])
-        unit.set(["TS_CONFIG_PRESERVE_JSX", to_yesno(tsconfig.compiler_option("jsx") == "preserve")])
-        # endregion
-
-        _filter_inputs_by_rules_from_tsconfig(unit, tsconfig)
-
-    # Code navigation
-    if unit.get("TS_YNDEXING") == "yes":
-        unit.on_do_ts_yndexing()
-
-    # Style tests
-    _setup_eslint(unit)
-    _setup_tsc_typecheck(unit)
-    _setup_stylelint(unit)
-    _setup_biome(unit)
+    if unit.get("_WITH_NODEJS_BIN") == "yes":
+        unit.set(["COPY_NODEJS_CMD", '$COPY_CMD $WITH_NODEJS_ROOT/node ${output:".nots-runtime/node"}'])
+        # Resource selection marks the target's requirement independently of the host.
+        if unit.get("_TARGET_NEEDS_LIBATOMIC") == "yes":
+            unit.set(
+                [
+                    "COPY_LIBATOMIC_CMD",
+                    '$COPY_CMD $WITH_NODEJS_ROOT/libs/libatomic.so.1 ${output:".nots-runtime/libatomic.so.1"}',
+                ]
+            )
+    if unit.get("_WITH_BUN_BIN") == "yes":
+        unit.set(["COPY_BUN_CMD", '$COPY_CMD $WITH_BUN_RESOURCE_GLOBAL/bun ${output:".nots-runtime/bun"}'])
 
 
-def _should_setup_build_env(unit: NotsUnitType) -> bool:
+def _should_setup_build_env(unit: ymake.Unit) -> bool:
     build_env_for = unit.get("TS_BUILD_ENV_FOR")
     if build_env_for is None:
         return True
@@ -591,7 +358,7 @@ def _should_setup_build_env(unit: NotsUnitType) -> bool:
 
 @ymake.macro
 @_with_report_configure_error
-def _SETUP_BUILD_ENV(unit: NotsUnitType) -> None:
+def _SETUP_BUILD_ENV(unit: ymake.Unit) -> None:
     build_env_var = unit.get("TS_BUILD_ENV")
     build_env_defaults_list = _parse_list_var(
         unit, "TS_BUILD_ENV_DEFAULTS_LIST", unit.get("TS_BUILD_ENV_DEFAULTS_LIST_SEP")
@@ -621,7 +388,7 @@ def _SETUP_BUILD_ENV(unit: NotsUnitType) -> None:
     unit.set(["NOTS_TOOL_BUILD_ENV", " ".join(options)])
 
 
-def __set_append(unit: NotsUnitType, var_name: str, value: UnitType.PluginArgs, delimiter: str = " ") -> None:
+def __set_append(unit: ymake.Unit, var_name: str, value: str | list[str] | tuple[str], delimiter: str = " ") -> None:
     """
     SET_APPEND() python naive implementation - append value/values to the list of values
     """
@@ -639,234 +406,17 @@ def __strip_prefix(prefix: str, line: str) -> str:
     return line
 
 
-def _filter_inputs_by_rules_from_tsconfig(unit: NotsUnitType, tsconfig: 'TsConfig') -> None:
-    """
-    Reduce file list from the TS_GLOB_FILES variable following tsconfig.json rules
-    """
-    mod_dir = unit.get("MODDIR")
-    target_path = os.path.join("${ARCADIA_ROOT}", mod_dir, "")  # To have "/" in the end
-
-    for from_var, to_var in [("TS_GLOB_FILES", "TS_INPUT_FILES"), ("TS_GLOB_TEST_FILES", "TS_INPUT_TEST_FILES")]:
-        # TS_GLOB_* variables contain space-separated paths.
-        # Spaces in paths cause issues, so we split by target_path instead of space.
-        # https://st.yandex-team.ru/DEVTOOLSSUPPORT-69193
-        all_files = __strip_prefix(target_path, unit.get(from_var)).split(f" {target_path}")
-        filtered_files = tsconfig.filter_files(all_files)
-        __set_append(unit, to_var, [_wrap_file_path(f) for f in filtered_files])
+def _set_ts_build_command(unit: ymake.Unit, command: str) -> None:
+    unit.set(["_TS_BUILD_COMMAND", command])
+    unit.set(["_TS_BUILD_COMMAND_ARG", '--build-command "{}"'.format(command.replace('"', '\\"'))])
 
 
-def _is_tests_enabled(unit: NotsUnitType) -> bool:
+def _is_tests_enabled(unit: ymake.Unit) -> bool:
     return unit.get("CPP_ANALYSIS_MODE") != "yes"
 
 
-def _setup_eslint(unit: NotsUnitType) -> None:
-    if not _is_tests_enabled(unit):
-        return
-
-    if unit.get("_NO_LINT_VALUE") == "none":
-        return
-
-    test_files = df.TestFiles.ts_lint_srcs(unit, (), {})
-    if not test_files:
-        return
-
-    user_recipes = unit.get_subst("TEST_RECIPES_VALUE")
-    pm = _create_pm(unit)
-
-    unit.on_setup_install_node_modules_recipe(pm.module_path)
-
-    test_type = TsTestType.ESLINT
-
-    from lib.nots.package_manager import constants
-
-    peers = _create_pm(unit).get_local_peers_from_package_json()
-    deps = df.CustomDependencies.nots_with_recipies(unit, (peers,), {}).split()
-
-    if deps:
-        unit.ondepends(deps)
-
-    flat_args = (test_type, "MODDIR")
-
-    dart_record = create_dart_record(
-        TS_TEST_FIELDS_BASE + TS_TEST_SPECIFIC_FIELDS[test_type],
-        unit,
-        flat_args,
-        {},
-    )
-    dart_record[df.TestFiles.KEY] = test_files
-    dart_record[df.NodeModulesBundleFilename.KEY] = constants.NODE_MODULES_WORKSPACE_BUNDLE_FILENAME
-
-    extra_deps = df.CustomDependencies.test_depends_only(unit, (), {}).split()
-    dart_record[df.CustomDependencies.KEY] = " ".join(sort_uniq(deps + extra_deps))
-
-    if unit.get("TS_LOCAL_CLI") != "yes":
-        # disable chunks for `ya tool nots`
-        dart_record[df.LintFileProcessingTime.KEY] = str(ESLINT_FILE_PROCESSING_TIME_DEFAULT)
-
-    data = ytest.dump_test(unit, dart_record)
-    if data:
-        unit.set_property(["DART_DATA", data])
-    unit.set(["TEST_RECIPES_VALUE", user_recipes])
-
-
-@_with_report_configure_error
-def _setup_tsc_typecheck(unit: NotsUnitType) -> None:
-    if not _is_tests_enabled(unit):
-        return
-
-    if unit.get("_TS_TYPECHECK_VALUE") == "none":
-        return
-
-    test_files = df.TestFiles.tsc_typecheck_input_files(unit, (), {})
-    if not test_files:
-        return
-
-    tsconfig_paths = unit.get("_TS_TYPECHECK_TSCONFIG").split(" ")
-    if len(tsconfig_paths) > 1:
-        raise Exception(
-            f"You have set several tsconfig files for TS_TYPECHECK: {tsconfig_paths}. "
-            f"Only one tsconfig is allowed for `TS_TYPECHECK(<config_filename>)` macro."
-        )
-
-    tsconfig_path = tsconfig_paths[0]
-    if not tsconfig_path:
-        tsconfig_paths = unit.get("TS_CONFIG_PATH").split()
-        if len(tsconfig_paths) > 1:
-            macros = " or ".join([f"TS_TYPECHECK({p})" for p in tsconfig_paths])
-            raise Exception(f"Module uses several tsconfig files, specify which one to use for typecheck: {macros}")
-
-        tsconfig_path = tsconfig_paths[0]
-
-    abs_tsconfig_path = _arc_path(unit, tsconfig_path)
-    if not abs_tsconfig_path:
-        raise Exception(f"tsconfig for typecheck not found: {tsconfig_path}")
-
-    user_recipes = unit.get_subst("TEST_RECIPES_VALUE")
-    pm = _create_pm(unit)
-
-    unit.on_setup_install_node_modules_recipe(pm.module_path)
-
-    test_type = TsTestType.TSC_TYPECHECK
-
-    from lib.nots.package_manager import constants
-
-    peers = _create_pm(unit).get_local_peers_from_package_json()
-    deps = df.CustomDependencies.nots_with_recipies(unit, (peers,), {}).split()
-
-    if deps:
-        unit.ondepends(deps)
-
-    flat_args = (test_type,)
-
-    dart_record = create_dart_record(
-        TS_TEST_FIELDS_BASE + TS_TEST_SPECIFIC_FIELDS[test_type],
-        unit,
-        flat_args,
-        {},
-    )
-    dart_record[df.TestFiles.KEY] = test_files
-    dart_record[df.NodeModulesBundleFilename.KEY] = constants.NODE_MODULES_WORKSPACE_BUNDLE_FILENAME
-
-    extra_deps = df.CustomDependencies.test_depends_only(unit, (), {}).split()
-    dart_record[df.CustomDependencies.KEY] = " ".join(sort_uniq(deps + extra_deps))
-    dart_record[df.TsConfigPath.KEY] = tsconfig_path
-
-    data = ytest.dump_test(unit, dart_record)
-    if data:
-        unit.set_property(["DART_DATA", data])
-    unit.set(["TEST_RECIPES_VALUE", user_recipes])
-
-
-@_with_report_configure_error
-def _setup_stylelint(unit: NotsUnitType) -> None:
-    if not _is_tests_enabled(unit):
-        return
-
-    if unit.get("_TS_STYLELINT_VALUE") == "no":
-        return
-
-    test_files = df.TestFiles.stylesheets(unit, (), {})
-    if not test_files:
-        return
-
-    from lib.nots.package_manager import constants
-
-    recipes_value = unit.get_subst("TEST_RECIPES_VALUE")
-    pm = _create_pm(unit)
-
-    unit.on_setup_install_node_modules_recipe(pm.module_path)
-
-    test_type = TsTestType.TS_STYLELINT
-
-    peers = pm.get_local_peers_from_package_json()
-
-    deps = df.CustomDependencies.nots_with_recipies(unit, (peers,), {}).split()
-    if deps:
-        unit.ondepends(deps)
-
-    flat_args = (test_type,)
-    spec_args = dict(nm_bundle=constants.NODE_MODULES_WORKSPACE_BUNDLE_FILENAME)
-
-    dart_record = create_dart_record(
-        TS_TEST_FIELDS_BASE + TS_TEST_SPECIFIC_FIELDS[test_type], unit, flat_args, spec_args
-    )
-
-    extra_deps = df.CustomDependencies.test_depends_only(unit, (), {}).split()
-    dart_record[df.CustomDependencies.KEY] = " ".join(sort_uniq(deps + extra_deps))
-
-    data = ytest.dump_test(unit, dart_record)
-    if data:
-        unit.set_property(["DART_DATA", data])
-
-    unit.set(["TEST_RECIPES_VALUE", recipes_value])
-
-
-@_with_report_configure_error
-def _setup_biome(unit: NotsUnitType) -> None:
-    if not _is_tests_enabled(unit):
-        return
-
-    if unit.get("_TS_BIOME_VALUE") == "no":
-        return
-
-    test_files = df.TestFiles.ts_biome_srcs(unit, (), {})
-    if not test_files:
-        return
-
-    from lib.nots.package_manager import constants
-
-    recipes_value = unit.get("TEST_RECIPES_VALUE")
-    pm = _create_pm(unit)
-    unit.on_setup_install_node_modules_recipe(pm.module_path)
-    unit.on_setup_extract_output_tars_recipe([unit.get("MODDIR")])
-
-    test_type = TsTestType.TS_BIOME
-
-    peers = _create_pm(unit).get_local_peers_from_package_json()
-
-    deps = df.CustomDependencies.nots_with_recipies(unit, (peers,), {}).split()
-    if deps:
-        unit.ondepends(deps)
-
-    flat_args = (test_type,)
-    spec_args = dict(nm_bundle=constants.NODE_MODULES_WORKSPACE_BUNDLE_FILENAME)
-
-    dart_record = create_dart_record(
-        TS_TEST_FIELDS_BASE + TS_TEST_SPECIFIC_FIELDS[test_type], unit, flat_args, spec_args
-    )
-
-    extra_deps = df.CustomDependencies.test_depends_only(unit, (), {}).split()
-    dart_record[df.CustomDependencies.KEY] = " ".join(sort_uniq(deps + extra_deps))
-
-    data = ytest.dump_test(unit, dart_record)
-    if data:
-        unit.set_property(["DART_DATA", data])
-
-    unit.set(["TEST_RECIPES_VALUE", recipes_value])
-
-
 def _set_resource_vars(
-    unit: NotsUnitType, erm_json: 'ErmJsonLite', tool: str, version: 'Version', nodejs_major: int = None
+    unit: ymake.Unit, erm_json: 'ErmJsonLite', tool: str, version: 'Version', nodejs_major: int = None
 ) -> None:
     resource_name = erm_json.canonize_name(tool).upper()
 
@@ -882,16 +432,11 @@ def _set_resource_vars(
     unit.set(["{}_ROOT".format(resource_name), "${}".format(yamake_resource_var)])
     unit.set(["{}-ROOT-VAR-NAME".format(resource_name), yamake_resource_var])
 
+    if tool == "nodejs":
+        unit.set(["WITH_NODEJS_ROOT", "$WITH_{}".format(yamake_resource_var)])
 
-def _select_matching_version(
-    erm_json: 'ErmJsonLite', resource_name: str, range_str: str, dep_is_required=False
-) -> 'Version':
-    if dep_is_required and range_str is None:
-        raise Exception(
-            "Please install the '{tool}' package to the project. Run the command:\n"
-            "   ya tool nots add -D {tool}".format(tool=resource_name)
-        )
 
+def _select_matching_version(erm_json: 'ErmJsonLite', resource_name: str, range_str: str) -> 'Version':
     try:
         version = erm_json.select_version_of(resource_name, range_str)
         if version:
@@ -914,7 +459,7 @@ def _select_matching_version(
         )
 
 
-def _is_ts_proto_auto(unit: NotsUnitType) -> bool:
+def _is_ts_proto_auto(unit: ymake.Unit) -> bool:
     """TS_PROTO without package.json"""
     from lib.nots.package_manager.utils import build_pj_path
 
@@ -929,18 +474,14 @@ def _is_ts_proto_auto(unit: NotsUnitType) -> bool:
 
 @ymake.macro
 @_with_report_configure_error
-def _TS_PROTO_CONFIGURE(unit: NotsUnitType) -> None:
+def _TS_PROTO_CONFIGURE(unit: ymake.Unit) -> None:
     if _is_ts_proto_auto(unit):
         unit.on_ts_proto_auto_configure()
         return
 
-    in_pj = _build_directives(["hide", "input"], ["package.json"])
-    out_pj = _build_directives(["hide", "output"], ["package.json"])
-    __set_append(unit, "_TS_PROTO_IMPL_INOUTS", [in_pj, out_pj])
-
+    if unit.get("_TS_PROTO_NON_RECURSIVE") == "yes":
+        raise ValueError("TS_PROTO_NON_RECURSIVE() requires auto-proto (a module without package.json)")
     unit.set(["_TS_PROTO_AUTO_ARGS", ""])
-
-    unit.on_ts_configure()
     unit.on_node_modules_configure()
 
     if unit.get("_GRPC_ENABLED") == "yes":
@@ -967,12 +508,23 @@ def _TS_PROTO_CONFIGURE(unit: NotsUnitType) -> None:
 
 @ymake.macro
 @_with_report_configure_error
-def _TS_PROTO_AUTO_CONFIGURE(unit: NotsUnitType) -> None:
-    out_files = _build_directives(["hide", "output"], ["package.json", "pnpm-lock.yaml"])
-    __set_append(unit, "_TS_PROTO_IMPL_INOUTS", out_files)
-
+def _TS_PROTO_AUTO_CONFIGURE(unit: ymake.Unit) -> None:
     deps_path = unit.get("_TS_PROTO_AUTO_DEPS")
     unit.onpeerdir([deps_path])
+
+    if _use_hermetic_node_modules(unit):
+        from lib.nots.package_manager import constants
+        from lib.nots.package_manager.utils import b_rooted
+
+        _configure_hermetic_node_modules(unit)
+        __set_append(
+            unit,
+            "_NODE_MODULES_INOUTS",
+            _build_directives(
+                ["hide", "input"],
+                [b_rooted(os.path.join(unit.get("MODDIR"), constants.NODE_MODULES_LAYER_FILENAME))],
+            ),
+        )
 
     if unit.get("_GRPC_ENABLED") == "yes":
         SUPPORTED_OUTPUT_SERVICES_VALUES = ["grpc-js", "generic-definitions", "default", "false", "none"]
@@ -1000,43 +552,143 @@ def _TS_PROTO_AUTO_CONFIGURE(unit: NotsUnitType) -> None:
 
 @ymake.macro
 @_with_report_configure_error
-def _PREPARE_DEPS_CONFIGURE(unit: NotsUnitType) -> None:
+def _PREPARE_DEPS_CONFIGURE(unit: ymake.Unit) -> None:
+    if unit.get("TS_PROTO_PREPARE_DEPS") == "yes" and unit.get("_TS_PROTO_NON_RECURSIVE") == "yes":
+        if not _is_ts_proto_auto(unit):
+            raise ValueError("TS_PROTO_NON_RECURSIVE() requires auto-proto (a module without package.json)")
+        peers = sorted(set((unit.get_subst("_TS_PROTO_PEERS") or "").split()))
+        unit.onpeerdir([peer for peer in peers if not _is_real_file(unit.resolve("$S/" + peer + "/package.json"))])
+
     if _is_ts_proto_auto(unit):
         unit.on_ts_proto_auto_prepare_deps_configure()
         return
 
+    _prepare_deps_configure(unit)
+
+
+def _configure_tarballs_platform(unit):
+    os_name = next(
+        (
+            name
+            for flag, name in (("HOST_OS_LINUX", "linux"), ("HOST_OS_DARWIN", "darwin"), ("HOST_OS_WINDOWS", "win32"))
+            if unit.get(flag) == "yes"
+        ),
+        None,
+    )
+    cpu = next(
+        (
+            name
+            for flag, name in (("HOST_ARCH_X86_64", "x64"), ("HOST_ARCH_ARM64", "arm64"), ("HOST_ARCH_X86", "ia32"))
+            if unit.get(flag) == "yes"
+        ),
+        None,
+    )
+    if not os_name or not cpu:
+        return None
+    # A C++ MUSL target flag does not describe the libc of the Node.js/pnpm
+    # executable in the action. Keep libc-specific archives when it is unknown.
+    platform = (os_name, cpu, "unknown")
+    unit.set(["_PREPARE_DEPS_PLATFORM_ARG", "--tarballs-platform " + " ".join(platform)])
+    return platform
+
+
+def _configure_pnpm_settings(unit, pm, pj):
+    from lib.nots.package_manager.common_config import load_effective_pnpm_config
+
+    effective_config = load_effective_pnpm_config(pj, pm.sources_root)
+    config_path, _, _ = effective_config
+    if config_path:
+        __set_append(unit, "_MAKEFILE_INCLUDE_LIKE_DEPS", "${ARCADIA_ROOT}/" + config_path)
+    local_path = os.path.join(os.path.dirname(pj.path), "nots.yaml")
+    if os.path.isfile(local_path):
+        relative_path = os.path.relpath(local_path, pm.sources_root)
+        __set_append(unit, "_MAKEFILE_INCLUDE_LIKE_DEPS", "${ARCADIA_ROOT}/" + relative_path)
+    return effective_config
+
+
+def _prepare_deps_configure(unit: ymake.Unit) -> None:
+
     pm = _create_pm(unit)
     pj = pm.load_package_json_from_dir(pm.sources_path)
-    has_deps = pj.has_dependencies()
-    local_cli = unit.get("TS_LOCAL_CLI") == "yes"
-    ins, outs, resources = pm.calc_prepare_deps_inouts_and_resources(unit.get("_TARBALLS_STORE"), has_deps, local_cli)
+    from lib.nots.package_manager.common_config import common_config_inputs
+    from lib.nots.package_manager.utils import b_rooted, s_rooted
+
+    local_cli = unit.get_subst("TS_LOCAL_CLI") == "yes"
+    use_hermetic_node_modules = _use_hermetic_node_modules(unit)
+    effective_config = _configure_pnpm_settings(unit, pm, pj)
+    _, _, settings = effective_config
+    has_deps = pj.has_dependencies() or bool(settings.get("overrides"))
+    platform = _configure_tarballs_platform(unit)
+    ins, outs, resources = pm.calc_prepare_deps_inouts_and_resources(
+        unit.get("_TARBALLS_STORE"),
+        has_deps,
+        local_cli,
+        platform=platform,
+        supported_architectures=settings.get("supportedArchitectures"),
+    )
+    ins.extend(s_rooted(p) for p in common_config_inputs(pj, pm.sources_root, effective_config))
+    if use_hermetic_node_modules:
+        from lib.nots.package_manager import constants
+
+        _configure_hermetic_node_modules(unit)
+        if pj.get_use_prebuilder():
+            _setup_prebuilder_resource(unit)
+        unit.onpeerdir(pm.get_workspace_package_paths(pj, settings))
+        __set_append(unit, "_PREPARE_DEPS_INOUTS", "${hide:PEERS} ${hide:PEERS_LATE_OUTS}")
+        ins.extend(
+            s_rooted(os.path.normpath(os.path.join(pm.module_path, patch_path)))
+            for patch_path in pj.get_pnpm_patched_dependencies().values()
+        )
+        outs.append(b_rooted(os.path.join(pm.module_path, constants.NODE_MODULES_LAYER_FILENAME)))
+
+        if has_deps and unit.get("_WITH_NODE_MODULES_PROD") == "yes":
+            unit.set(["_NODE_MODULES_BUNDLE_ARG", "--nm-bundle-prod yes"])
+            unit.set(["_PREPARE_DEPS_BUNDLE_ARGS", "$_TS_OUTPUT_PREFIX_ARG"])
+            outs.append(b_rooted(os.path.join(pm.module_path, constants.PREPARED_NODE_MODULES_BUNDLE_FILENAME)))
 
     if has_deps:
-        unit.onpeerdir(pm.get_local_peers_from_package_json())
-        __set_append(unit, "_PREPARE_DEPS_INOUTS", _build_directives(["hide", "input"], sorted(ins)))
-        __set_append(unit, "_PREPARE_DEPS_INOUTS", _build_directives(["hide", "output"], sorted(outs)))
         unit.set(["_PREPARE_DEPS_RESOURCES", " ".join([f'${{resource:"{uri}"}}' for uri in sorted(resources)])])
         unit.set(["_PREPARE_DEPS_USE_RESOURCES_FLAG", "--resource-root $(RESOURCE_ROOT)"])
 
-    else:
-        __set_append(unit, "_PREPARE_DEPS_INOUTS", _build_directives(["output"], sorted(outs)))
-        unit.set(["_PREPARE_DEPS_CMD", "$_PREPARE_NO_DEPS_CMD"])
+    tarballs_prefix = os.path.join("$B", pm.module_path, unit.get("_TARBALLS_STORE"), "")
+    ordered_outs = sorted(outs, key=lambda path: (path.startswith(tarballs_prefix), path))
+    __set_append(unit, "_PREPARE_DEPS_INOUTS", _build_directives(["hide", "input"], sorted(ins)))
+    __set_append(unit, "_PREPARE_DEPS_INOUTS", _build_directives(["hide", "output"], ordered_outs))
 
 
 @ymake.macro
 @_with_report_configure_error
-def _TS_PROTO_AUTO_PREPARE_DEPS_CONFIGURE(unit: NotsUnitType) -> None:
+def _TS_PROTO_AUTO_PREPARE_DEPS_CONFIGURE(unit: ymake.Unit) -> None:
+    from lib.nots.package_manager import constants
+    from lib.nots.package_manager.utils import b_rooted, s_rooted
+
     deps_path = unit.get("_TS_PROTO_AUTO_DEPS")
     unit.onpeerdir([deps_path])
-
-    pm = _create_pm(unit)
-    local_cli = unit.get("TS_LOCAL_CLI") == "yes"
-    _, outs, _ = pm.calc_prepare_deps_inouts_and_resources(store_path="", has_deps=False, local_cli=local_cli)
+    moddir = unit.get("MODDIR")
+    manifests = (constants.PACKAGE_JSON_FILENAME, constants.PNPM_LOCKFILE_FILENAME)
+    inputs = [s_rooted(os.path.join(deps_path, name)) for name in manifests]
+    outs = [b_rooted(os.path.join(moddir, name)) for name in manifests]
+    if _use_hermetic_node_modules(unit):
+        _configure_hermetic_node_modules(unit)
+        outs.append(b_rooted(os.path.join(moddir, constants.NODE_MODULES_LAYER_FILENAME)))
+    __set_append(unit, "_PREPARE_DEPS_INOUTS", _build_directives(["hide", "input"], inputs))
     __set_append(unit, "_PREPARE_DEPS_INOUTS", _build_directives(["hide", "output"], sorted(outs)))
-    unit.set(["_PREPARE_DEPS_TS_PROTO_AUTO_FLAG", f"--ts-proto-auto-deps-path {deps_path}"])
+
+    package_name = unit.get("_TS_PROTO_AUTO_PACKAGE_NAME")
+    proto_peers = (
+        sorted(set((unit.get("_TS_PROTO_PEERS") or "").split())) if unit.get("_TS_PROTO_NON_RECURSIVE") == "yes" else []
+    )
+    proto_peers_flag = f" --ts-proto-workspace-peers {' '.join(proto_peers)}" if proto_peers else ""
+    unit.set(
+        [
+            "_PREPARE_DEPS_TS_PROTO_AUTO_FLAG",
+            f"--ts-proto-auto-deps-path {deps_path} --ts-proto-auto-package-name {package_name}{proto_peers_flag}",
+        ]
+    )
+    __set_append(unit, "_PREPARE_DEPS_INOUTS", "${hide:PEERS} ${hide:PEERS_LATE_OUTS}")
 
 
-def _node_modules_bundle_needed(unit: NotsUnitType, arc_path: str) -> bool:
+def _node_modules_bundle_needed(unit: ymake.Unit, arc_path: str) -> bool:
     if unit.get("_WITH_NODE_MODULES") == "yes":
         return True
 
@@ -1046,10 +698,90 @@ def _node_modules_bundle_needed(unit: NotsUnitType, arc_path: str) -> bool:
     return arc_path in nm_required_for
 
 
+def _library_for_paths(target: str, source: str) -> tuple[str, str]:
+    source = os.path.normpath(source)
+    target = os.path.normpath(target)
+    if source.startswith(("/", ".")) or not target.startswith(source + "/"):
+        raise ValueError("TS_LIBRARY_FOR expects an Arcadia-relative path to a parent project")
+    suffix = "__" + target[len(source) + 1 :].replace("/", "__")
+    target_hash = hashlib.sha256(target.encode("utf-8")).hexdigest()[:32]
+    return source, source + suffix + "." + target_hash
+
+
 @ymake.macro
 @_with_report_configure_error
-def _TS_LIBRARY_CONFIGURE(unit: NotsUnitType) -> None:
+def _TS_LIBRARY_FOR_ARGS(unit: ymake.Unit, source: str) -> None:
+    source, build = _library_for_paths(unit.get("MODDIR"), source)
+    _SET_TS_FOR_VARS(unit, "$S/" + source)
+    unit.set(["_FOR_MOD_PATH", "${ARCADIA_ROOT}/" + source])
+    unit.set(["_TS_LIBRARY_OUTPUT_FILE", '${output:"$B/' + build + '/output.tar"}'])
+    unit.set(["_TS_LIBRARY_FOR_BUILD_DIR", "${ARCADIA_BUILD_ROOT}/" + build])
+    unit.set(["_TS_LIBRARY_FOR", "yes"])
+    unit.set(["_TS_LIBRARY_OUTPUT_ARGS", '${hide;output:"$B/' + build + '/output.tar.uuid"}'])
+    for filename in ("package.json", "pnpm-lock.yaml"):
+        __set_append(unit, "_MAKEFILE_INCLUDE_LIKE_DEPS", "${ARCADIA_ROOT}/" + source + "/" + filename)
+    unit.set(["_TS_LIBRARY_FOR_BASE_ARGS", "--moddir " + source + " --build-suffix " + build[len(source) :]])
+    pm = _create_pm(unit)
+    pj = pm.load_package_json_from_dir(unit.resolve("$S/" + source))
+    _configure_pnpm_settings(unit, pm, pj)
+    if pj.get_use_prebuilder():
+        _setup_prebuilder_resource(unit)
+
+
+@ymake.macro
+@_with_report_configure_error
+def _TS_LIBRARY_FOR_INSTALL(unit: ymake.Unit) -> None:
+    if _use_hermetic_node_modules(unit):
+        _configure_hermetic_node_modules(unit)
+    else:
+        # A workspace package exports output.tar as its primary target-platform result.
+        peers = _create_pm(unit).get_workspace_package_paths()
+        __set_append(unit, "_NODE_MODULES_INOUTS", _build_directives(["hide", "result"], peers))
+
+
+def _configure_ts_program(unit: ymake.Unit) -> None:
+    if (
+        _node_modules_bundle_needed(unit, unit.get("MODDIR"))
+        or unit.get("_WITH_NODEJS_BIN") == "yes"
+        or unit.get("_WITH_BUN_BIN") == "yes"
+    ):
+        raise ValueError("TS_PROGRAM does not support separate node_modules or runtime outputs")
+
+    system = ""
+    if unit.get("OS_LINUX") == "yes" and unit.get("MUSL") != "yes":
+        system = "linux"
+    elif unit.get("OS_DARWIN") == "yes":
+        system = "darwin"
+    arch = ""
+    if unit.get("ARCH_X86_64") == "yes":
+        arch = "x64"
+    elif unit.get("ARCH_ARM64") == "yes" or unit.get("ARCH_AARCH64") == "yes":
+        arch = "arm64"
+    if not system or not arch:
+        raise ValueError("TS_PROGRAM supports glibc Linux and macOS on x86_64 and arm64")
+
+    # The host bundle runs the script. WITH_BUN supplies the target executable.
+    __set_append(
+        unit,
+        "NOTS_TOOL_BUILD_ENV",
+        [
+            f"--env TS_PROGRAM_BUN_TARGET=bun-{system}-{arch}",
+            "--env TS_PROGRAM_BUN_TARGET_BIN=${WITH_BUN_RESOURCE_GLOBAL}/bun",
+        ],
+    )
+    __set_append(unit, "TS_GLOB_EXCLUDE_ADDITIONAL", unit.get_subst("REALPRJNAME"))
+
+
+@ymake.macro
+@_with_report_configure_error
+def _TS_LIBRARY_CONFIGURE(unit: ymake.Unit) -> None:
+    if unit.get("_TS_LIBRARY_FOR") == "yes" and _node_modules_bundle_needed(unit, unit.get("MODDIR")):
+        ymake.report_configure_error("TS_LIBRARY_FOR does not support WITH_NODE_MODULES or NODE_MODULES_FOR")
+        return
+    if unit.get("_TS_LIBRARY_FOR") == "yes" and unit.get("VCS_INFO_FILE"):
+        unit.set(["_NOTS_VCS_INFO_FILE", "${BINDIR}/" + unit.get("VCS_INFO_FILE")])
     is_ts_package = unit.get("_TS_PACKAGE") == "yes"
+    is_ts_program = unit.get("_TS_MOD_NAME") == "TS_PROGRAM"
     ts_build_script = unit.get("_TS_BUILD_SCRIPT")
     ts_outputs = _parse_list_var(unit, "_TS_OUTPUTS", " ")
 
@@ -1074,57 +806,85 @@ def _TS_LIBRARY_CONFIGURE(unit: NotsUnitType) -> None:
             )
             return
 
-    pm = _create_pm(unit)
-    pj = pm.load_package_json_from_dir(pm.sources_path)
-
-    # remove "^./" and "/$"
-    # build/, ./build, ./build/ => build
-    # build/a/, ./build/a/, ./build/a => build/a
+    # remove leading "./" or "/" and trailing "/"
+    # build/, /build, ./build, ./build/ => build
+    # build/a/, /build/a, ./build/a/, ./build/a => build/a
     def _normalize_path(p):
         if p.startswith("./"):
             p = p[2:]
-        return p.rstrip("/")
+        return p.strip("/")
 
-    # checks that build outputs contains in package.json#files
-    # TS_OUTPUTS(build) -- files: ["build/esm", "build/cjs"] ✅
-    # TS_OUTPUTS(build) -- files: ["./build", "./build/", "build/"] ✅
-    # TS_OUTPUTS(build/dist) -- files: ["build"] ✅
-    # TS_OUTPUTS(dist) -- files: ["build"] ❌
-    # TS_OUTPUTS(dist) -- files: ["build/dist"] ❌
-    normalized_pj_files = [_normalize_path(f) for f in pj.get_files()]
     normalized_ts_outputs = [_normalize_path(f) for f in ts_outputs]
+    if normalized_ts_outputs:
+        unit.set(["_TS_OUTPUTS_JOINED", "|".join(normalized_ts_outputs)])
 
-    missing_outputs = []
-    for output in normalized_ts_outputs:
-        found = any(
-            pj_file == output or pj_file.startswith(output + "/") or output.startswith(pj_file + "/")
-            for pj_file in normalized_pj_files
-        )
-        if not found:
-            missing_outputs.append(output)
+    if is_ts_program:
+        _configure_ts_program(unit)
+    else:
+        pm = _create_pm(unit)
+        pj = pm.load_package_json_from_dir(pm.sources_path)
+        # checks that build outputs contains in package.json#files
+        # TS_OUTPUTS(build) -- files: ["build/esm", "build/cjs"] ✅
+        # TS_OUTPUTS(build) -- files: ["/build", "./build", "./build/", "build/"] ✅
+        # TS_OUTPUTS(build/dist) -- files: ["build"] ✅
+        # TS_OUTPUTS(dist) -- files: ["build"] ❌
+        # TS_OUTPUTS(dist) -- files: ["build/dist"] ❌
+        normalized_pj_files = [_normalize_path(f) for f in pj.get_files()]
 
-    if missing_outputs:
-        ymake.report_configure_error(
-            "\n"
-            f"Directories from {COLORS.cyan}TS_BUILD_OUTPUTS(){COLORS.reset} are expected to be listed in {COLORS.cyan}package.json#files{COLORS.reset}.\n"
-            f"Following directories are missing in {COLORS.cyan}package.json#files{COLORS.reset}: {COLORS.red}{', '.join(missing_outputs)}{COLORS.reset}"
-        )
+        missing_outputs = []
+        for output in normalized_ts_outputs:
+            found = any(
+                pj_file == output or pj_file.startswith(output + "/") or output.startswith(pj_file + "/")
+                for pj_file in normalized_pj_files
+            )
+            if not found:
+                missing_outputs.append(output)
+
+        if missing_outputs and unit.get("_TS_LIBRARY_FOR") != "yes":
+            ymake.report_configure_error(
+                "\n"
+                f"Directories from {COLORS.cyan}TS_BUILD_OUTPUTS(){COLORS.reset} are expected to be listed in {COLORS.cyan}package.json#files{COLORS.reset}.\n"
+                f"Following directories are missing in {COLORS.cyan}package.json#files{COLORS.reset}: {COLORS.red}{', '.join(missing_outputs)}{COLORS.reset}"
+            )
+
+    build_command = unit.get("_TS_BUILD_COMMAND")
+    if unit.get("_TS_LIBRARY_FOR") == "yes" and build_command:
+        _set_ts_build_command(unit, build_command)
 
     # Code navigation
     if unit.get("TS_YNDEXING") == "yes":
         unit.on_do_ts_yndexing()
 
 
+def _parse_ts_checks(checks_raw: str, check_separator: str) -> list[list[str]]:
+    ts_check_list = []
+    for check in checks_raw.removeprefix("$_TS_CHECK_LIST").split(check_separator):
+        fields = check.strip().split(maxsplit=3)
+        if fields:
+            if len(fields) == 3:
+                fields.append("")
+            ts_check_list.append(fields)
+    return ts_check_list
+
+
+def _ts_check_size(check_type: str, timeout_medium: str) -> str | None:
+    if timeout_medium == "yes":
+        return "MEDIUM"
+    if check_type == "lint":
+        return "SMALL"
+    return None
+
+
 @ymake.macro
 @_with_report_configure_error
-def _TS_CHECK_CONFIGURE(unit: NotsUnitType, validation_mode: str) -> None:
+def _TS_CHECK_CONFIGURE(unit: ymake.Unit, validation_mode: str) -> None:
     if not _is_tests_enabled(unit):
         return
 
     if unit.enabled('TS_COVERAGE'):
         unit.on_peerdir_ts_resource("nyc")
 
-    ts_check_list = split_list_by_value(_parse_list_var(unit, "_TS_CHECK_LIST", " "), unit.get("_TS_CHECK_SEPARATOR"))
+    ts_check_list = _parse_ts_checks(unit.get("_TS_CHECK_LIST"), unit.get("_TS_CHECK_SEPARATOR"))
     if not ts_check_list:
         if validation_mode == "TS_TEST_FOR":
             ymake.report_configure_error(
@@ -1139,34 +899,46 @@ def _TS_CHECK_CONFIGURE(unit: NotsUnitType, validation_mode: str) -> None:
         return
 
     pm = _create_pm(unit)
-    unit.on_setup_install_node_modules_recipe(pm.module_path)
-    unit.on_setup_extract_output_tars_recipe(pm.module_path)
+    pj = pm.load_package_json_from_dir(pm.sources_path)
+    # User recipes may consume node_modules and build outputs (e.g. container contexts).
+    user_recipes = unit.get_subst("TEST_RECIPES_VALUE").strip()
+    unit.set(["TEST_RECIPES_VALUE", ""])
+    if _use_hermetic_node_modules(unit):
+        unit.on_setup_extract_node_modules_layer_recipe(pm.module_path)
+    else:
+        from lib.nots.package_manager.common_config import common_config_inputs
 
-    peers = pm.get_local_peers_from_package_json()
-    if peers:
-        unit.ondepends(peers)
+        # The recipe installs from the isolated test source sandbox, not build inputs.
+        unit.ondata(["arcadia/" + filename for filename in common_config_inputs(pj, pm.sources_root)])
+        unit.on_setup_install_node_modules_recipe(pm.module_path)
+    # Checks can read siblings by path even when node_modules comes from a layer.
+    peers = pm.get_workspace_package_paths(pj)
+    unit.ondepends(peers)
+    unit.on_setup_extract_output_tars_recipe([pm.module_path, *peers])
+    __set_append(unit, "TEST_RECIPES_VALUE", user_recipes)
 
     test_env_value = None
 
     if unit.get("_LD_LIBRARY_PATH_ARGS"):
-        tev_raw = unit.get("TEST_ENV_VALUE")
-        unit.set(["TEST_ENV_VALUE", '"LD_LIBRARY_PATH=$LIBATOMIC_1_2_0_RESOURCE_GLOBAL"'])
-        test_env_value = df.TestEnv.value(unit, [], {})
-        unit.set(["TEST_ENV_VALUE", tev_raw])
+        declared_env = unit.get_subst("TEST_ENV_VALUE")
+        nodejs_resource = unit.get("NODEJS-ROOT-VAR-NAME")
+        test_env_value = df.prepare_env(f'{declared_env} "LD_LIBRARY_PATH=${nodejs_resource}/libs"')
 
-    pj_scripts = pm.load_package_json_from_dir(pm.sources_path).data.get("scripts", {})
+    pj_scripts = pj.data.get("scripts", {})
 
-    for script_name, is_medium, check_type in ts_check_list:
+    for script_name, check_type, timeout_medium, command in ts_check_list:
         cov_script_name = f"{script_name}:coverage"
         flat_args = ("ts_check",)
         spec_args = dict(
             NAME=[script_name],  # df.TestName.name_from_macro_args expects array
             TS_CHECK_TYPE=check_type,
-            TS_CHECK_HAS_COVERAGE="yes" if cov_script_name in pj_scripts else "no",
+            TS_CHECK_HAS_COVERAGE="yes" if not command and cov_script_name in pj_scripts else "no",
+            TS_CHECK_COMMAND=command,
             erm_json=_create_erm_json(unit),
         )
-        if is_medium == "yes":
-            spec_args["SIZE"] = "MEDIUM"  # if not set read from macro SIZE
+        size = _ts_check_size(check_type, timeout_medium)
+        if size:
+            spec_args["SIZE"] = size
 
         dart_fields = TS_LINT_DART_FIELDS if check_type == "lint" else TS_TEST_DART_FIELDS
 
@@ -1183,22 +955,73 @@ def _TS_CHECK_CONFIGURE(unit: NotsUnitType, validation_mode: str) -> None:
 
 @ymake.macro
 @_with_report_configure_error
-def _NODE_MODULES_CONFIGURE(unit: NotsUnitType) -> None:
+def _NODE_MODULES_CONFIGURE(unit: ymake.Unit) -> None:
     pm = _create_pm(unit)
     pj = pm.load_package_json_from_dir(pm.sources_path)
-    has_deps = pj.has_dependencies()
+    effective_config = _configure_pnpm_settings(unit, pm, pj)
+    _, _, settings = effective_config
+    has_deps = pj.has_dependencies() or bool(settings.get("overrides"))
+    prod_bundle = unit.get("_WITH_NODE_MODULES_PROD") == "yes"
+    use_hermetic_node_modules = _use_hermetic_node_modules(unit)
+    if use_hermetic_node_modules:
+        _configure_hermetic_node_modules(unit)
+
+    if not has_deps and settings.get("pnpmfile"):
+        from lib.nots.package_manager.common_config import common_config_inputs
+        from lib.nots.package_manager.utils import s_rooted
+
+        __set_append(
+            unit,
+            "_NODE_MODULES_INOUTS",
+            _build_directives(
+                ["hide", "input"], [s_rooted(p) for p in common_config_inputs(pj, pm.sources_root, effective_config)]
+            ),
+        )
 
     if has_deps:
-        unit.onpeerdir(pm.get_local_peers_from_package_json())
         nm_bundle_needed = _node_modules_bundle_needed(unit, pm.module_path)
-        if nm_bundle_needed:
-            unit.set(["_NODE_MODULES_BUNDLE_ARG", "--nm-bundle yes"])
+        from lib.nots.package_manager import constants
+        from lib.nots.package_manager.utils import b_rooted, s_rooted
 
-        ins, outs = pm.calc_node_modules_inouts(nm_bundle_needed)
+        copy_prepared_bundle = nm_bundle_needed and prod_bundle and use_hermetic_node_modules
+        if copy_prepared_bundle:
+            prepared_bundle = b_rooted(os.path.join(pm.module_path, constants.PREPARED_NODE_MODULES_BUNDLE_FILENAME))
+            bundle = b_rooted(os.path.join(pm.module_path, constants.NODE_MODULES_WORKSPACE_BUNDLE_FILENAME))
+            unit.set(
+                [
+                    "_NODE_MODULES_BUNDLE_COPY_CMD",
+                    f'$COPY_CMD ${{input:"{prepared_bundle}"}} ${{output:"{bundle}"}}',
+                ]
+            )
+        elif nm_bundle_needed:
+            bundle_args = "--nm-bundle yes"
+            if prod_bundle:
+                bundle_args += " --nm-bundle-prod yes"
+            unit.set(["_NODE_MODULES_BUNDLE_ARG", bundle_args])
+
+        if not use_hermetic_node_modules and (unit.get("_TS_PACKAGE") != "yes" or nm_bundle_needed):
+            unit.onpeerdir(pm.get_workspace_package_paths(pj, settings))
+            __set_append(unit, "_NODE_MODULES_INOUTS", "${hide:PEERS_LATE_OUTS}")
+
+        ins = []
+        if not use_hermetic_node_modules or settings.get("pnpmfile"):
+            from lib.nots.package_manager.common_config import common_config_inputs
+
+            ins.extend(s_rooted(p) for p in common_config_inputs(pj, pm.sources_root, effective_config))
+            # Legacy builders materialize node_modules in the build action and
+            # copy pnpm patches from the source tree there. Declare those files
+            # explicitly so they are available in a distbuild sandbox.
+            ins.extend(
+                s_rooted(os.path.normpath(os.path.join(pm.module_path, patch_path)))
+                for patch_path in pj.get_pnpm_patched_dependencies().values()
+            )
 
         __set_append(unit, "_NODE_MODULES_INOUTS", _build_directives(["hide", "input"], sorted(ins)))
-        if not unit.get("TS_TEST_FOR"):
-            __set_append(unit, "_NODE_MODULES_INOUTS", _build_directives(["hide", "output"], sorted(outs)))
+        if nm_bundle_needed and not copy_prepared_bundle and not unit.get("TS_FOR"):
+            from lib.nots.package_manager.utils import build_nm_bundle_path
+
+            bundle = b_rooted(build_nm_bundle_path(pm.module_path))
+            __set_append(unit, "_NODE_MODULES_INOUTS", _build_directives(["hide", "output"], [bundle]))
 
         lf = pm.load_lockfile_from_dir(pm.sources_path)
 
@@ -1206,121 +1029,24 @@ def _NODE_MODULES_CONFIGURE(unit: NotsUnitType) -> None:
             lf.validate_importers()
 
         if pj.get_use_prebuilder():
-            unit.on_peerdir_ts_resource("@yatool/prebuilder")
-            unit.set(
-                [
-                    "_YATOOL_PREBUILDER_ARG",
-                    "--yatool-prebuilder-path $YATOOL_PREBUILDER_ROOT/node_modules/@yatool/prebuilder",
-                ]
-            )
+            _setup_prebuilder_resource(unit)
 
-            # YATOOL_PREBUILDER_0_7_0_RESOURCE_GLOBAL
-            prebuilder_major = unit.get("YATOOL_PREBUILDER-ROOT-VAR-NAME").split("_")[2]
-            logger.info(f"Detected prebuilder {COLORS.green}{prebuilder_major}.x.x{COLORS.reset}")
+            is_valid, validation_messages = pj.validate_prebuilds(settings.get("overrides", {}))
 
-            if prebuilder_major == "0":
-                # TODO: FBP-1408
-                is_valid, invalid_keys = lf.validate_has_addons_flags()
-
-                if not is_valid:
-                    ymake.report_configure_error(
-                        "Project is configured to use @yatool/prebuilder. \n"
-                        + "Some packages in the pnpm-lock.yaml are misconfigured.\n"
-                        + f"Run {COLORS.green}`ya tool nots update-lockfile`{COLORS.reset} to fix lockfile.\n"
-                        + "All packages with `requiresBuild:true` have to be marked with `hasAddons:true/false`.\n"
-                        + "Misconfigured keys: \n"
-                        + "  - "
-                        + "\n  - ".join(invalid_keys)
-                    )
-            else:
-                requires_build_packages = lf.get_requires_build_packages()
-                is_valid, validation_messages = pj.validate_prebuilds(requires_build_packages)
-
-                if not is_valid:
-                    ymake.report_configure_error(
-                        "Project is configured to use @yatool/prebuilder. \n"
-                        + "Some packages are misconfigured.\n"
-                        + f"Run {COLORS.green}`ya tool nots update-lockfile`{COLORS.reset} to fix pnpm-lock.yaml and package.json.\n"
-                        + "Validation details: \n"
-                        + "\n".join(validation_messages)
-                    )
-
-
-@ymake.macro
-@_with_report_configure_error
-def _TS_TEST_FOR_CONFIGURE(
-    unit: NotsUnitType, test_runner: str, default_config: str, node_modules_filename: str
-) -> None:
-    test_runner = TsTestType(test_runner)
-    if not _is_tests_enabled(unit):
-        return
-
-    if unit.enabled('TS_COVERAGE'):
-        unit.on_peerdir_ts_resource("nyc")
-
-    for_mod_path = df.TsTestForPath.value(unit, (), {})
-    unit.onpeerdir([for_mod_path])
-
-    # user-defined recipes should be in the end
-    user_recipes = unit.get_subst("TEST_RECIPES_VALUE").strip()
-    unit.set(["TEST_RECIPES_VALUE", ""])
-
-    if test_runner in [TsTestType.JEST, TsTestType.VITEST]:
-        unit.on_setup_install_node_modules_recipe([for_mod_path])
-    else:
-        unit.on_setup_extract_node_modules_recipe([for_mod_path])
-
-    unit.on_setup_extract_output_tars_recipe([for_mod_path])
-
-    __set_append(unit, "TEST_RECIPES_VALUE", user_recipes)
-
-    build_root = "$B" if test_runner in [TsTestType.HERMIONE, TsTestType.PLAYWRIGHT_LARGE] else "$(BUILD_ROOT)"
-    unit.set(["TS_TEST_NM", os.path.join(build_root, for_mod_path, node_modules_filename)])
-
-    config_path = unit.get("TS_TEST_CONFIG_PATH")
-    if not config_path:
-        config_path = os.path.join(for_mod_path, default_config)
-        unit.set(["TS_TEST_CONFIG_PATH", config_path])
-
-    test_files = df.TestFiles.ts_test_srcs(unit, (), {})
-    if not test_files:
-        ymake.report_configure_error(f"No tests found for {test_runner}")
-        return
-
-    from lib.nots.package_manager import constants
-
-    peers = _create_pm(unit).get_local_peers_from_package_json()
-    deps = df.CustomDependencies.nots_with_recipies(unit, (peers,), {}).split()
-
-    if deps:
-        unit.ondepends(deps)
-
-    flat_args = (test_runner, "TS_TEST_FOR_PATH")
-    spec_args = {'erm_json': _create_erm_json(unit)}
-
-    dart_record = create_dart_record(
-        TS_TEST_FIELDS_BASE + TS_TEST_SPECIFIC_FIELDS[test_runner],
-        unit,
-        flat_args,
-        spec_args,
-    )
-    dart_record[df.TestFiles.KEY] = test_files
-    dart_record[df.NodeModulesBundleFilename.KEY] = constants.NODE_MODULES_WORKSPACE_BUNDLE_FILENAME
-
-    extra_deps = df.CustomDependencies.test_depends_only(unit, (), {}).split()
-    dart_record[df.CustomDependencies.KEY] = " ".join(sort_uniq(deps + extra_deps))
-    if test_runner in [TsTestType.HERMIONE, TsTestType.PLAYWRIGHT_LARGE]:
-        dart_record[df.Size.KEY] = "LARGE"
-
-    data = ytest.dump_test(unit, dart_record)
-    if data:
-        unit.set_property(["DART_DATA", data])
+            if not is_valid:
+                ymake.report_configure_error(
+                    "Project is configured to use @yatool/prebuilder. \n"
+                    + "Some packages are misconfigured.\n"
+                    + f"Run {COLORS.green}ya tool nots update-lockfile{COLORS.reset} to fix pnpm-lock.yaml and package.json.\n"
+                    + "Validation details: \n"
+                    + "\n".join(validation_messages)
+                )
 
 
 # noinspection PyUnusedLocal
 @ymake.macro
 @_with_report_configure_error
-def _VALIDATE_TS_TEST_FOR_ARGS(unit: NotsUnitType, for_mod: str, root: str) -> None:
+def _VALIDATE_TS_TEST_FOR_ARGS(unit: ymake.Unit, for_mod: str, root: str) -> None:
     if for_mod == "." or for_mod == "./":
         ymake.report_configure_error(f"Tests should be for parent module but got path '{for_mod}'")
         return
@@ -1347,35 +1073,15 @@ def _VALIDATE_TS_TEST_FOR_ARGS(unit: NotsUnitType, for_mod: str, root: str) -> N
 
 @ymake.macro
 @_with_report_configure_error
-def _SET_TS_TEST_FOR_VARS(unit: NotsUnitType, for_mod: str) -> None:
-    unit.set(["TS_TEST_FOR", "yes"])
-    unit.set(["TS_TEST_FOR_DIR", unit.resolve_arc_path(for_mod)])
-    unit.set(["TS_TEST_FOR_PATH", rootrel_arc_src(for_mod, unit)])
-
-
-def __on_ts_files(unit: NotsUnitType, files_in: list[str], files_out: list[str]) -> None:
-    for f in files_in:
-        if f.startswith(".."):
-            ymake.report_configure_error(
-                "TS_FILES* macroses are only allowed to use files inside the project directory.\n"
-                f"Got path '{f}'.\n"
-                "Docs: https://docs.yandex-team.ru/frontend-in-arcadia/references/TS_PACKAGE#ts-files."
-            )
-
-    new_items = _build_cmd_input_paths(paths=files_in, hide=True, disable_include_processor=True)
-    __set_append(unit, "_TS_FILES_INOUTS", new_items)
+def _SET_TS_FOR_VARS(unit: ymake.Unit, for_mod: str) -> None:
+    unit.set(["TS_FOR", "yes"])
+    unit.set(["TS_FOR_DIR", unit.resolve_arc_path(for_mod)])
+    unit.set(["TS_FOR_PATH", rootrel_arc_src(for_mod, unit)])
 
 
 @ymake.macro
 @_with_report_configure_error
-def _TS_FILES(unit: NotsUnitType, *files: tuple[str, ...]) -> None:
-    files = list(files)
-    __on_ts_files(unit, files, files)
-
-
-@ymake.macro
-@_with_report_configure_error
-def _TS_LARGE_FILES(unit: NotsUnitType, destination: str, *files: tuple[str, ...]) -> None:
+def _TS_LARGE_FILES(unit: ymake.Unit, destination: str, *files: str) -> None:
     if destination == REQUIRED_MISSING:
         ymake.report_configure_error(
             "Macro TS_LARGE_FILES() requires to use DESTINATION parameter.\n"
@@ -1396,63 +1102,21 @@ def _TS_LARGE_FILES(unit: NotsUnitType, destination: str, *files: tuple[str, ...
     new_items = [f'$MOVE_FILE {i} {o}' for (i, o) in zip(in_files, out_files)]
     __set_append(unit, "_TS_PROJECT_SETUP_CMD", new_items, " && ")
 
-    __on_ts_files(unit, in_files, out_files)
+    inputs = _build_cmd_input_paths(paths=in_files, hide=True, disable_include_processor=True)
+    __set_append(unit, "_TS_LARGE_FILES_INPUTS", inputs)
 
 
 @ymake.macro
 @_with_report_configure_error
-def _DEPENDS_ON_MOD(unit: NotsUnitType) -> None:
+def _DEPENDS_ON_MOD(unit: ymake.Unit) -> None:
     if unit.get("_TS_TEST_DEPENDS_ON_BUILD"):
-        for_mod_path = unit.get("TS_TEST_FOR_PATH")
+        for_mod_path = unit.get("TS_FOR_PATH")
         unit.ondepends([for_mod_path])
 
 
 @ymake.macro
 @_with_report_configure_error
-def _RUN_JAVASCRIPT_AFTER_BUILD_PROCESS_INPUTS(unit: NotsUnitType, js_script: str) -> None:
-    inputs = unit.get("_RUN_JAVASCRIPT_AFTER_BUILD_INPUTS").split(" ")
-
-    def process_input(input: str) -> str:
-        is_var, var_name = _get_var_name(input)
-        if is_var:
-            return f"${{hide;input:{var_name}}}"
-        return _build_cmd_input_paths([input], hide=True)
-
-    processed_inputs = [process_input(i) for i in inputs if i]
-
-    js_script = os.path.normpath(js_script)
-    if not js_script.startswith("node_modules/"):
-        processed_inputs.append(_build_cmd_input_paths([js_script], hide=True))
-
-    unit.set(["_RUN_JAVASCRIPT_AFTER_BUILD_INPUTS", " ".join(processed_inputs)])
-
-
-@ymake.macro
-@_with_report_configure_error
-def _TS_NEXT_EXPERIMENTAL_BUILD_MODE(unit: NotsUnitType) -> None:
-    from lib.nots.package_manager import PackageManager
-    from lib.nots.semver import Version
-
-    pj = PackageManager.load_package_json_from_dir(unit.resolve(_get_source_path(unit)))
-    erm_json = _create_erm_json(unit)
-    version = _select_matching_version(erm_json, "next", pj.get_dep_specifier("next"))
-
-    var_name = "TS_NEXT_COMMAND"
-
-    if version >= Version.from_str("14.1.2"):
-        # For Next >=v14: build --experimental-build-mode=compile
-        # https://github.com/vercel/next.js/commit/47f73cd8ec79d0a6c248139088aa536453b23ae1
-        unit.set([var_name, "build --experimental-build-mode=compile"])
-    elif version >= Version.from_str("13.5.3"):
-        # For Next <v14: experimental-compile
-        unit.set([var_name, "experimental-compile"])
-    else:
-        raise Exception(f"Unsupported Next.js version: {version} for TS_NEXT_EXPERIMENTAL_BUILD_MODE()")
-
-
-@ymake.macro
-@_with_report_configure_error
-def _ESCAPE_SPACES(unit: NotsUnitType, var_name: str) -> None:
+def _ESCAPE_SPACES(unit: ymake.Unit, var_name: str) -> None:
     prefix = "${ARCADIA_ROOT}/"
     files = __strip_prefix(prefix, unit.get(var_name)).split(f" {prefix}")
     unit.set([var_name, ""])
@@ -1461,13 +1125,45 @@ def _ESCAPE_SPACES(unit: NotsUnitType, var_name: str) -> None:
 
 @ymake.macro
 @_with_report_configure_error
-def _TS_CONF_ERROR(unit: NotsUnitType, *messages: tuple[str, ...]) -> None:
+def _TS_CONF_ERROR(unit: ymake.Unit, *messages: str) -> None:
     msg = " ".join(messages).replace("\\n", "\n").format(COLORS=COLORS)
     ymake.report_configure_error(msg)
 
 
 @ymake.macro
 @_with_report_configure_error
-def _TS_CHECK_PREPARE_DEPS_CONFIGURE(unit: NotsUnitType) -> None:
-    test_mod = unit.get("TS_TEST_FOR_PATH")
+def _TS_CHECK_PREPARE_DEPS_CONFIGURE(unit: ymake.Unit) -> None:
+    test_mod = unit.get("TS_FOR_PATH")
     unit.onpeerdir([test_mod])
+
+
+@ymake.macro
+@_with_report_configure_error
+def _TS_OUTPUT_PREFIX(unit: ymake.Unit, *args: str) -> None:
+    if len(args) > 1:
+        raise ValueError("TS_OUTPUT_PREFIX accepts at most one path")
+    prefix = args[0] if args else unit.get("MODDIR")
+    unit.set(["_TS_OUTPUT_PREFIX_ARG", shlex.quote("--output-prefix=" + prefix)])
+
+
+@ymake.macro
+@_with_report_configure_error
+def _NOTS_TOOL_CONFIGURE(unit: ymake.Unit):
+    if unit.get("HOST_OS_WINDOWS") == "yes":
+        _NOTS_CHECK_HOST_PLATFORM(unit)
+        return
+
+    # Build the source runner and its workspace peers with the pinned bundle.
+    bootstrap = (
+        unit.get("TS_USE_PREBUILT_NOTS_TOOL") != "yes"
+        and unit.get("MODDIR") in unit.get("_NOTS_BOOTSTRAP_MODULES").split()
+    )
+    tool_path = "devtools/frontend_build_platform/nots/" + ("bootstrap" if bootstrap else "builder")
+
+    unit.onpeerdir(["build/platform/bun"])
+    tool = '${tool:"' + tool_path + '"} ${hide:TS_FAKEID} ${hide;input:T0_SETTINGS_PATH}'
+    tool += ' ${hide;input:"devtools/frontend_build_platform/nots/tier0-settings/src/settings.schema.json"}'
+    tool += ' ${hide;input:"devtools/frontend_build_platform/nots/tier0-settings/src/pnpmfile.mjs"}'
+    unit.set(["NOTS_TOOL", tool])
+    unit.set(["_NOTS_RECIPE_DEPENDS", tool_path])
+    unit.set(["_NOTS_RECIPE", tool_path + "/nots-recipe"])

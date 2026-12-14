@@ -2,7 +2,11 @@
 
 // todo(gvit): remove
 #include <ydb/core/base/event_filter.h>
+#include <library/cpp/threading/atomic_shared_ptr/atomic_shared_ptr.h>
 #include <util/generic/hash_set.h>
+
+#include <memory>
+#include <utility>
 
 class TProgramShouldContinue;
 class IRandomProvider;
@@ -17,6 +21,10 @@ namespace NActors {
 }
 
 namespace NKikimr {
+    class TScanAdmissionControl;
+    namespace NPathAliasing {
+        class TPathNormalizer;
+    }
     namespace NGRpcService {
         class TInFlightLimiterRegistry;
     }
@@ -54,10 +62,12 @@ namespace NKikimrStream {
 
 namespace NKikimrConfig {
     class TAppConfig;
+    class TStateStorageConfig;
     class TStreamingConfig;
     class TMeteringConfig;
     class TSqsConfig;
     class TKafkaProxyConfig;
+    class THttpProxyConfig;
     class TAuthConfig;
 
     class THiveConfig;
@@ -88,6 +98,7 @@ namespace NKikimrConfig {
     class TRecoveryShardConfig;
     class TClusterDiagnosticsConfig;
     class TLongTxServiceConfig;
+    class TUdfStoreConfig;
 }
 
 namespace NKikimrReplication {
@@ -118,6 +129,11 @@ namespace NKikimr {
     class TDynamicControlBoard;
     class TFeatureFlags;
     class TMetricsConfig;
+
+    namespace NWorkloadManager {
+        class IGateway;
+        using IGatewayPtr = std::shared_ptr<IGateway>;
+    }
 }
 
 namespace NKikimr {
@@ -165,7 +181,14 @@ namespace NPQ {
     class IPersQueueMirrorReaderFactory;
 }
 
+namespace NSysView {
+    class ISystemViewScanFactory;
+}
+
 namespace NSchemeShard {
+    namespace NSqlBackup {
+        class IProvider;
+    }
     class IOperationFactory;
 }
 
@@ -207,7 +230,22 @@ struct TAppData {
     const TFormatFactory* FormatFactory = nullptr;
     const NSQS::IEventsWriterFactory* SqsEventsWriterFactory = nullptr;
     const NSchemeShard::IOperationFactory *SchemeOperationFactory = nullptr;
+    const NSchemeShard::NSqlBackup::IProvider* SqlBackupProvider = nullptr;
     const NYamlConfig::IConfigSwissKnife *ConfigSwissKnife = nullptr;
+    const NSysView::ISystemViewScanFactory* SystemViewScanFactory = nullptr;
+
+    using TPathNormalizerPtr = std::shared_ptr<const NPathAliasing::TPathNormalizer>;
+    // Publish immutable snapshots without changing their ownership type in consumers.
+    TTrueAtomicSharedPtr<TPathNormalizerPtr> PathNormalizer;
+
+    TPathNormalizerPtr GetPathNormalizer() const {
+        auto snapshot = PathNormalizer.atomic_load();
+        return snapshot ? *snapshot : nullptr;
+    }
+
+    void SetPathNormalizer(TPathNormalizerPtr normalizer) {
+        PathNormalizer.atomic_store(MakeTrueAtomicShared<TPathNormalizerPtr>(std::move(normalizer)));
+    }
 
     NSQS::IAuthFactory* SqsAuthFactory = nullptr;
 
@@ -240,6 +278,7 @@ struct TAppData {
     TIntrusivePtr<NKikimr::TDynamicControlBoard> Dcb;
     TIntrusivePtr<NGRpcService::TInFlightLimiterRegistry> InFlightLimiterRegistry;
     TIntrusivePtr<NSharedCache::TSharedCachePages> SharedCachePages;
+    std::shared_ptr<TScanAdmissionControl> BuildIndexScanAdmission;
 
     TIntrusivePtr<NInterconnect::TPollerThreads> PollerThreads;
 
@@ -249,6 +288,7 @@ struct TAppData {
     NKikimrPQ::TPQConfig& PQConfig;
     NKikimrPQ::TPQClusterDiscoveryConfig& PQClusterDiscoveryConfig;
     NKikimrConfig::TKafkaProxyConfig& KafkaProxyConfig;
+    NKikimrConfig::THttpProxyConfig& HttpProxyConfig;
     NKikimrNetClassifier::TNetClassifierConfig& NetClassifierConfig;
     NKikimrNetClassifier::TNetClassifierDistributableConfig& NetClassifierDistributableConfig;
     NKikimrConfig::TSqsConfig& SqsConfig;
@@ -279,6 +319,7 @@ struct TAppData {
     NKikimrConfig::TDataErasureConfig& ShredConfig;
     NKikimrConfig::THealthCheckConfig& HealthCheckConfig;
     NKikimrConfig::TWorkloadManagerConfig& WorkloadManagerConfig;
+    NWorkloadManager::IGatewayPtr WorkloadManagerGateway;
     NKikimrConfig::TQueryServiceConfig& QueryServiceConfig;
     NKikimrConfig::TBridgeConfig& BridgeConfig;
     NKikimrConfig::TStatisticsConfig& StatisticsConfig;
@@ -287,6 +328,7 @@ struct TAppData {
     NKikimrConfig::TRecoveryShardConfig& RecoveryShardConfig;
     NKikimrConfig::TClusterDiagnosticsConfig& ClusterDiagnosticsConfig;
     NKikimrConfig::TLongTxServiceConfig& LongTxServiceConfig;
+    NKikimrConfig::TUdfStoreConfig& UdfStoreConfig;
     bool EnforceUserTokenRequirement = false;
     bool EnforceUserTokenCheckRequirement = false; // check token if it was specified
     bool AlwaysSetSystemOwner = false;

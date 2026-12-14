@@ -27,13 +27,6 @@
 namespace NKikimr {
 namespace NGRpcService {
 
-#define LOG_T(stream) LOG_TRACE_S(*TlsActivationContext, NKikimrServices::TX_PROXY, LogPrefix << stream)
-#define LOG_D(stream) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::TX_PROXY, LogPrefix << stream)
-#define LOG_I(stream) LOG_INFO_S(*TlsActivationContext, NKikimrServices::TX_PROXY, LogPrefix << stream)
-#define LOG_N(stream) LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::TX_PROXY, LogPrefix << stream)
-#define LOG_W(stream) LOG_WARN_S(*TlsActivationContext, NKikimrServices::TX_PROXY, LogPrefix << stream)
-#define LOG_E(stream) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::TX_PROXY, LogPrefix << stream)
-
 TActorId CreatePipeClient(ui64 id, const TActorContext& ctx) {
     NTabletPipe::TClientConfig clientConfig;
     clientConfig.RetryPolicy = {.RetryLimitCount = 3};
@@ -220,6 +213,7 @@ void ToOperation(const NKikimrSetColumnConstraint::TSetColumnConstraint& constra
     if (constraint.HasUserSID()) {
         operation->set_created_by(constraint.GetUserSID());
     }
+    operation->mutable_issues()->CopyFrom(constraint.GetIssues());
 
     switch (constraint.GetState()) {
         case Ydb::Table::SetNotNullState::STATE_DONE:
@@ -246,6 +240,18 @@ void ToOperation(const NKikimrSetColumnConstraint::TSetColumnConstraint& constra
     }
 
     operation->mutable_metadata()->PackFrom(metadata);
+}
+
+bool TryGetReassignTabletsId(const NOperationId::TOperationId& operationId, ui64& hiveId, ui64& generation, ui64& reassignId) {
+    try {
+        auto read = [&](const char* key, ui64& value) {
+            const auto& values = operationId.GetValue(key);
+            return values.size() == 1 && TryFromString(*values[0], value) && value != 0;
+        };
+        return read("hive_id", hiveId) && read("hive_generation", generation) && read("reassign_id", reassignId);
+    } catch (const yexception&) {
+        return false;
+    }
 }
 
 bool TryGetUlidId(const NOperationId::TOperationId& operationId, TString& binaryId) {

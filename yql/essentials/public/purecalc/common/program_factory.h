@@ -29,9 +29,10 @@ private:
 
 public:
     explicit TProgramFactory(const TProgramFactoryOptions&);
+    TProgramFactory(const TProgramFactoryOptions&, TArrayRef<const NYql::NUdf::TYqlUdfStaticLibrary* const> staticLibraries,
+                    const THashMap<TString, TString>& resources = {});
     ~TProgramFactory() override;
 
-public:
     void AddUdfModule(
         const TStringBuf& moduleName,
         NKikimr::NUdf::TUniquePtr<NKikimr::NUdf::IUdfModule>&& module) override;

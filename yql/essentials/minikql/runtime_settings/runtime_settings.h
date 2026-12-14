@@ -2,10 +2,18 @@
 
 #include <yql/essentials/providers/common/config/yql_setting.h>
 
+#include <util/datetime/base.h>
 #include <util/generic/map.h>
 #include <util/generic/ptr.h>
+#include <util/generic/set.h>
+#include <util/generic/strbuf.h>
+#include <util/generic/string.h>
+
+#include <utility>
 
 namespace NYql {
+
+using TUdfModuleSet = TSet<TString>;
 
 enum class EDatumValidationMode {
     None,
@@ -22,13 +30,17 @@ class TRuntimeSetting {
 public:
     using TConfSetting = NYql::NCommon::TConfSetting<TType, NYql::NCommon::EConfSettingType::Static>;
 
-    explicit TRuntimeSetting(const TType& value)
-        : DefaultValue_(value)
+    explicit TRuntimeSetting(TType value)
+        : DefaultValue_(std::move(value))
     {
     }
 
-    TType Get() const {
+    const TType& Get() const {
         return Setting_.Get().GetOrElse(DefaultValue_);
+    }
+
+    bool IsSet() const {
+        return Setting_.Get().Defined();
     }
 
     void Set(const TType& value) {
@@ -42,19 +54,30 @@ private:
     TType DefaultValue_;
 };
 
-struct TRuntimeSettings {
+namespace NPrivate {
+
+struct TRuntimeHostSettings {
+    TRuntimeSetting<EDatumValidationMode> DatumValidation{DefaultDatumValidationMode};
+    // Noop feature.
+    // Used for testing only.
+    TRuntimeSetting<bool> TestHostSetting{false};
+    // UDF call profiling (YQL-21019).
+    TRuntimeSetting<bool> UdfProfileEnable{false};
+    TRuntimeSetting<TDuration> UdfProfileMinTimeUs{TDuration::MicroSeconds(1000)};
+    TRuntimeSetting<ui64> UdfProfileGraceCount{10};
+    TRuntimeSetting<TUdfModuleSet> UdfProfileExcludeModules{{}};
+    TRuntimeSetting<ui32> UdfProfileHLLPrecision{14};
+};
+
+} // namespace NPrivate
+
+struct TRuntimeSettings: public NPrivate::TRuntimeHostSettings {
     using TPtr = TSharedPtr<TRuntimeSettings, TAtomicCounter>;
     using TConstPtr = TSharedPtr<const TRuntimeSettings, TAtomicCounter>;
 
     TRuntimeSettings();
     virtual ~TRuntimeSettings();
 
-    // =============================== Host settings ===============================
-    TRuntimeSetting<EDatumValidationMode> DatumValidation{DefaultDatumValidationMode};
-    // Noop feature.
-    // Used for testing only.
-    TRuntimeSetting<bool> TestHostSetting{false};
-    // =============================== Host settings end ===========================
     using TUdfSettings = TMap<TString, TString>;
 
     TStringBuf GetUdfSetting(TStringBuf module, TStringBuf settingName) const {

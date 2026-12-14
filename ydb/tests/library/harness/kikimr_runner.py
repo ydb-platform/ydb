@@ -31,6 +31,19 @@ from ydb.tests.library.clients.kikimr_monitoring import KikimrMonitor
 
 logger = logging.getLogger(__name__)
 
+# Same sentinel as TConfigState::CheckGeneration: cmdGen == Max<ui64>() skips the check.
+_ITEM_CONFIG_GENERATION_ANY = (1 << 64) - 1
+
+
+def _allow_applied_bs_config_retry(request):
+    for command in request.Command:
+        name = command.WhichOneof("Command")
+        if not name:
+            continue
+        submessage = getattr(command, name)
+        if "ItemConfigGeneration" in submessage.DESCRIPTOR.fields_by_name:
+            submessage.ItemConfigGeneration = _ITEM_CONFIG_GENERATION_ANY
+
 
 def get_unique_path_for_current_test(output_path, sub_folder):
     # TODO: remove current function, don't rely on test environment, use explicit paths
@@ -57,12 +70,13 @@ def ensure_path_exists(path):
 class KiKiMRNode(daemon.Daemon, kikimr_node_interface.NodeInterface):
     def __init__(self, server, node_id, config_path, port_allocator, cluster_name, configurator,
                  udfs_dir=None, role='node', node_broker_port=None, tenant_affiliation=None, encryption_key=None,
-                 binary_path=None, data_center=None, use_config_store=False, seed_nodes_file=None):
+                 binary_path=None, data_center=None, use_config_store=False, seed_nodes_file=None, bridge_pile_name=None):
 
         super(kikimr_node_interface.NodeInterface, self).__init__()
         self.server = server
         self.node_id = node_id
         self.data_center = data_center
+        self.bridge_pile_name = bridge_pile_name
         self.__config_path = config_path
         self.__cluster_name = cluster_name
         self.__configurator = configurator
@@ -75,12 +89,33 @@ class KiKiMRNode(daemon.Daemon, kikimr_node_interface.NodeInterface):
         self.grpc_port = port_allocator.grpc_port
         self.mon_port = port_allocator.mon_port
         self.mon_uses_https = self.__configurator.monitoring_tls_cert_path is not None
+        self._monitor_ca_file = self.__configurator.monitoring_tls_ca_path
+        if self.__configurator.monitoring_tls_client_certificate_required:
+            # Without proper client cert the cluster setup cannot be checked via monitoring:
+            # __wait_for_bs_controller_to_start polls /counters/json and hangs.
+            missing = []
+            if not self.__configurator.monitoring_tls_admin_client_cert_path:
+                missing.append('monitoring_tls_admin_client_cert_path')
+            if not self.__configurator.monitoring_tls_admin_client_key_path:
+                missing.append('monitoring_tls_admin_client_key_path')
+            if not self.__configurator.monitoring_tls_ca_path:
+                missing.append('monitoring_tls_ca_path')
+            if missing:
+                raise ValueError(
+                    'monitoring TLS client certificate is required, but the following configurator '
+                    'fields are not set: %s' % ', '.join(missing)
+                )
+            self._monitor_client_cert_file = self.__configurator.monitoring_tls_admin_client_cert_path
+            self._monitor_client_key_file = self.__configurator.monitoring_tls_admin_client_key_path
+        else:
+            self._monitor_client_cert_file = None
+            self._monitor_client_key_file = None
         self.ic_port = port_allocator.ic_port
         self.grpc_ssl_port = port_allocator.grpc_ssl_port
         self.http_proxy_port = None
         self.kafka_api_port = None
         if configurator.kafka_proxy_enabled:
-            self.kafka_api_port = configurator.get_kafka_api_port(node_id)
+            self.kafka_api_port = configurator.get_kafka_api_port(node_id, port_allocator=port_allocator)
         if not configurator.simple_config and configurator.http_proxy_enabled:
             self.http_proxy_port = port_allocator.http_proxy_port
         self.sqs_port = None
@@ -90,6 +125,7 @@ class KiKiMRNode(daemon.Daemon, kikimr_node_interface.NodeInterface):
         self.__role = role
         self.__node_broker_port = node_broker_port
         self.__seed_nodes_file = seed_nodes_file
+        self.__use_node_id_auto_detection = False
 
         self.__working_dir = ensure_path_exists(
             os.path.join(
@@ -211,11 +247,14 @@ class KiKiMRNode(daemon.Daemon, kikimr_node_interface.NodeInterface):
                 self.host,
                 self.__node_broker_port))
         else:
-            command.append("--node=%d" % self.node_id)
+            command.append("--node=%s" % ("static" if self.__use_node_id_auto_detection else self.node_id))
 
         if self.__configurator.grpc_ssl_enable:
             command.append(
                 "--ca=%s" % self.__configurator.grpc_tls_ca_path
+            )
+            command.append(
+                "--grpc-ca=%s" % self.__configurator.grpc_tls_ca_path
             )
 
         if self.__configurator.protected_mode:
@@ -224,6 +263,12 @@ class KiKiMRNode(daemon.Daemon, kikimr_node_interface.NodeInterface):
             )
             command.append(
                 "--key=%s" % self.__configurator.grpc_tls_key_path
+            )
+            command.append(
+                "--grpc-cert=%s" % self.__configurator.grpc_tls_cert_path
+            )
+            command.append(
+                "--grpc-key=%s" % self.__configurator.grpc_tls_key_path
             )
 
         if self.__configurator.domain_name:
@@ -295,6 +340,9 @@ class KiKiMRNode(daemon.Daemon, kikimr_node_interface.NodeInterface):
                 "--data-center=%s" % self.data_center
             )
 
+        if self.bridge_pile_name is not None:
+            command.append("--bridge-pile-name=%s" % self.bridge_pile_name)
+
         if self.__configurator.module is not None:
             command.append(
                 "--module=%s" % self.__configurator.module
@@ -323,14 +371,15 @@ class KiKiMRNode(daemon.Daemon, kikimr_node_interface.NodeInterface):
         finally:
             logger.info("Stopped node %s", self)
 
-    def kill(self):
+    def force_stop(self):
         self.__prepare_to_shutdown()
+        super(KiKiMRNode, self).kill()
+        logger.info("Force-stopped node %s", self)
 
-        try:
-            super(KiKiMRNode, self).kill()
-            self.start()
-        finally:
-            logger.info("Killed node %s", self)
+    def kill(self):
+        """Simulate a node crash followed by a restart."""
+        self.force_stop()
+        self.start()
 
     def send_signal(self, signal):
         self.daemon.process.send_signal(signal)
@@ -401,6 +450,10 @@ class KiKiMRNode(daemon.Daemon, kikimr_node_interface.NodeInterface):
 
     def set_seed_nodes_file(self, seed_nodes_file):
         self.__seed_nodes_file = seed_nodes_file
+        self.update_command(self.__make_run_command())
+
+    def enable_node_id_auto_detection(self):
+        self.__use_node_id_auto_detection = True
         self.update_command(self.__make_run_command())
 
     def set_log_file_prefix(self, prefix):
@@ -700,11 +753,13 @@ class KiKiMR(kikimr_cluster_interface.KiKiMRClusterInterface):
         )
         return self._nodes[node_index]
 
-    def __register_slots(self, database, count=1, encryption_key=None, seed_nodes_file=None):
-        return [self.__register_slot(database, encryption_key, seed_nodes_file=seed_nodes_file) for _ in range(count)]
+    def __register_slots(self, database, count=1, encryption_key=None, seed_nodes_file=None, bridge_pile_name=None):
+        return [self.__register_slot(database, encryption_key, seed_nodes_file=seed_nodes_file,
+                                     bridge_pile_name=bridge_pile_name) for _ in range(count)]
 
-    def register_and_start_slots(self, database, count=1, encryption_key=None, seed_nodes_file=None):
-        slots = self.__register_slots(database, count, encryption_key, seed_nodes_file=seed_nodes_file)
+    def register_and_start_slots(self, database, count=1, encryption_key=None, seed_nodes_file=None, bridge_pile_name=None):
+        slots = self.__register_slots(database, count, encryption_key, seed_nodes_file=seed_nodes_file,
+                                      bridge_pile_name=bridge_pile_name)
         for slot in slots:
             slot.start()
         return slots
@@ -719,7 +774,7 @@ class KiKiMR(kikimr_cluster_interface.KiKiMRClusterInterface):
             writer.write('Keys { ContainerPath: "%s" Pin: "" Id: "%s" Version: 1 } ' % (secret_path, slug))
         return keyfile_path
 
-    def __register_slot(self, tenant_affiliation=None, encryption_key=None, seed_nodes_file=None):
+    def __register_slot(self, tenant_affiliation=None, encryption_key=None, seed_nodes_file=None, bridge_pile_name=None):
         slot_index = next(self._slot_index_allocator)
         node_broker_port = (
             self.nodes[1].grpc_ssl_port if self.__configurator.grpc_ssl_enable
@@ -747,6 +802,7 @@ class KiKiMR(kikimr_cluster_interface.KiKiMRClusterInterface):
             encryption_key=encryption_key,
             binary_path=self.__configurator.get_binary_path(slot_index),
             seed_nodes_file=seed_nodes_file,
+            bridge_pile_name=bridge_pile_name,
         )
         return self._slots[slot_index]
 
@@ -755,6 +811,7 @@ class KiKiMR(kikimr_cluster_interface.KiKiMRClusterInterface):
             del self._slots[i.node_id]
 
     def unregister_and_stop_slots(self, slots):
+        slots = [self._slots[i.node_id] for i in slots if i.node_id in self._slots]
         self.__unregister_slots(slots)
         for i in slots:
             i.stop()
@@ -763,7 +820,7 @@ class KiKiMR(kikimr_cluster_interface.KiKiMRClusterInterface):
         ret = None
         try:
             if kill:
-                node.kill()
+                node.force_stop()
             else:
                 node.stop()
         except daemon.DaemonError as exceptions:
@@ -804,6 +861,11 @@ class KiKiMR(kikimr_cluster_interface.KiKiMRClusterInterface):
         for node in self.nodes.values():
             node.stop()
             node.start()
+
+    def restart_slots(self):
+        for slot in list(self.slots.values()):
+            slot.stop()
+            slot.start()
 
     def prepare_node(self, configurator=None, seed_nodes_file=None):
         try:
@@ -949,8 +1011,19 @@ class KiKiMR(kikimr_cluster_interface.KiKiMRClusterInterface):
         timeout = 240
         sleep = 5
         retries, success = timeout / sleep, False
+        attempt = 0
         while retries > 0 and not success:
             try:
+                # Each command in the request is its own BS controller transaction.
+                # The invoke may already have been committed when the CLI call fails,
+                # which bumps ItemConfigGeneration. Resending generation 0 is then
+                # rejected. Max<ui64> skips CheckGeneration and redefines the same item.
+                if attempt:
+                    logger.warning(
+                        "Retrying blobstorage config invoke with ItemConfigGeneration bypass; "
+                        "a previous attempt may already have been committed"
+                    )
+                    _allow_applied_bs_config_retry(request)
                 self.__call_kikimr_new_cli(
                     [
                         "admin",
@@ -965,6 +1038,7 @@ class KiKiMR(kikimr_cluster_interface.KiKiMRClusterInterface):
             except Exception as e:
                 logger.error("Failed to execute, %s", str(e))
                 retries -= 1
+                attempt += 1
                 time.sleep(sleep)
 
                 if retries == 0:
@@ -1009,7 +1083,10 @@ class KiKiMR(kikimr_cluster_interface.KiKiMRClusterInterface):
                 node.host,
                 node.mon_port,
                 use_https=getattr(node, 'mon_uses_https', False),
-                token=token
+                token=token,
+                client_cert_file=getattr(node, '_monitor_client_cert_file', None),
+                client_key_file=getattr(node, '_monitor_client_key_file', None),
+                ca_file=getattr(node, '_monitor_ca_file', None),
             )
             for node in self.nodes.values()
         ]

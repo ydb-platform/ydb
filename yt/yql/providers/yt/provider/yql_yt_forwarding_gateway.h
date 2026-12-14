@@ -1,3 +1,5 @@
+#pragma once
+
 #include "yql_yt_provider.h"
 
 using namespace NThreading;
@@ -39,6 +41,8 @@ public:
 
     TFuture<TCommitResult> Commit(TCommitOptions&& options) override;
 
+    TFuture<TUnlockTablesResult> UnlockTables(TUnlockTablesOptions&& options) override;
+
     TFuture<TDropTrackablesResult> DropTrackables(TDropTrackablesOptions&& options) override;
 
     TFuture<TPathStatResult> PathStat(TPathStatOptions&& options) override;
@@ -50,6 +54,8 @@ public:
     TString GetDefaultClusterName() const override;
 
     TString GetClusterServer(const TString& cluster) const override;
+
+    TString GetClusterYtName(const TString& cluster) const override;
 
     NYT::TRichYPath GetRealTable(const TString& sessionId, const TString& cluster, const TString& table, ui32 epoch, const TString& tmpFolder, bool temp, bool anonymous) const override;
 

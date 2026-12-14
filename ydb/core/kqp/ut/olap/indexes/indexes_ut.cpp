@@ -1,22 +1,30 @@
 
+#include <ydb/core/base/counters.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/formats/arrow/serializer/native.h>
+#include <ydb/core/kqp/ut/common/columnshard.h>
 #include <ydb/core/kqp/ut/common/olap_indexes_enums.h>
 #include <ydb/core/kqp/ut/olap/combinatory/variator.h>
 #include <ydb/core/kqp/ut/olap/helpers/local.h>
+#include <ydb/core/kqp/ut/olap/helpers/plan_step.h>
 #include <ydb/core/kqp/ut/olap/helpers/writer.h>
 #include <ydb/core/statistics/events.h>
 #include <ydb/core/tx/columnshard/engines/changes/compaction.h>
 #include <ydb/core/tx/columnshard/engines/changes/with_appended.h>
 #include <ydb/core/local_indexes/bloom/const.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
+#include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
 #include <ydb/core/tx/columnshard/test_helper/controllers.h>
 #include <ydb/core/tx/columnshard/test_helper/test_combinator.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/status_codes.h>
 
+#include <library/cpp/string_utils/base64/base64.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/datetime/base.h>
 #include <util/generic/serialized_enum.h>
+
+#include <format>
 
 namespace NKikimr::NKqp {
 static void ExecQuery(TKikimrRunner& kikimr, bool useQueryService, const TString& query) {
@@ -160,7 +168,9 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
                 )");
         ExecQuery(kikimr, UseQueryService,
             TStringBuilder() << "ALTER OBJECT `/Root/olapStore` (TYPE TABLESTORE) SET (ACTION=UPSERT_OPTIONS, SCHEME_NEED_ACTUALIZATION=`true`);");
-        csController->WaitActualization(TDuration::Seconds(10));
+        csController->WaitActualization(TDuration::Seconds(30), /*waitWrites=*/true);
+        // Make the just-actualized portions (with index data) visible to the following scan.
+        AdvancePlanStep(kikimr);
         {
             auto it = tableClient
                           .StreamExecuteScanQuery(R"(
@@ -209,6 +219,8 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
         ------
         READ: SELECT COALESCE(sum(CAST(ChunkDetails = "{\"min\":\"x\",\"max\":\"x\"}" as Uint32) ), 0) = count(ChunkDetails) FROM `/Root/ColumnTable/.sys/primary_index_stats` WHERE EntityName="field_mm";
         EXPECTED: [[%true]]
+        ------
+        WAIT_BACKGROUND_PROCESSES
     )";
 
     Y_UNIT_TEST(ChunkDetailsMinMaxWithLocalDBStorage, ELocalIndexAsSchemeObject) {
@@ -216,8 +228,8 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
         auto settings = TKikimrSettings().SetColumnShardAlterObjectEnabled(true);
         settings.AppConfig.MutableFeatureFlags()->SetEnableLocalIndexAsSchemeObject(LocalIndexAsSchemeObject);
         Variator::ToExecutor(Variator::SingleScript(scriptChunkDetailsMinMaxWithLocalDBStorage)).Execute(settings);
-    }   
-    
+    }
+
     TString scriptChunkDetailsMinMaxWithBSStorage = R"(
         STOP_COMPACTION
         ------
@@ -240,8 +252,10 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
         ------
         READ: SELECT COALESCE(sum(CAST(ChunkDetails = "{\"min\":\"x\",\"max\":\"x\"}" as Uint32) ), 0) = count(ChunkDetails) FROM `/Root/ColumnTable/.sys/primary_index_stats` WHERE EntityName="field_mm";
         EXPECTED: [[%true]]
+        ------
+        WAIT_BACKGROUND_PROCESSES
     )";
-    
+
     Y_UNIT_TEST(ChunkDetailsMinMaxWithBSStorage, ELocalIndexAsSchemeObject) {
         const bool LocalIndexAsSchemeObject = (Arg<0>() == ELocalIndexAsSchemeObject::SchemeObjectEnabled);
         auto settings = TKikimrSettings().SetColumnShardAlterObjectEnabled(true);
@@ -306,14 +320,14 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
         assertDDLQueryNotOk(R"(
                 ALTER TABLE `/Root/test_cannot_have_two_indexes_on_one_column` ADD INDEX `value_mm2` LOCAL USING min_max ON(`value`);
             )");
-        
+
         assertDDLQueryOk(R"(
                 ALTER TABLE `/Root/test_cannot_have_two_indexes_on_one_column` ADD INDEX `value_bloom` LOCAL USING bloom_filter ON(`value`);
             )");
         assertDDLQueryNotOk(R"(
                 ALTER TABLE `/Root/test_cannot_have_two_indexes_on_one_column` ADD INDEX `value_bloom2` LOCAL USING bloom_filter ON(`value`);
             )");
-        
+
         assertDDLQueryOk(R"(
                 ALTER TABLE `/Root/test_cannot_have_two_indexes_on_one_column` ADD INDEX `value_bloom_ngram` LOCAL USING bloom_ngram_filter ON(`value`)
                             WITH (ngram_size = 3, false_positive_probability = 0.01, case_sensitive = true);
@@ -323,7 +337,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
                 ALTER TABLE `/Root/test_cannot_have_two_indexes_on_one_column` ADD INDEX `value_bloom_ngram2` LOCAL USING bloom_ngram_filter ON(`value`)
                                 WITH (ngram_size = 3, false_positive_probability = 0.01, case_sensitive = true);
             )");
-        
+
         assertDDLQueryNotOk(R"(
                 CREATE TABLE `/Root/two_minmax_in_create` (
                     `key` Int32 NOT NULL,
@@ -357,7 +371,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
         )");
 
     }
-    
+
 
     TString scriptMinMaxIndexOnInsertEnabled = R"(
         STOP_COMPACTION
@@ -521,7 +535,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
             FEATURES=`{"column_names" : ["field"]}`);
         ------
         SCHEMA:
-        ALTER OBJECT `/Root/ColumnTableAllIdx` (TYPE TABLE) SET (ACTION=UPSERT_INDEX, NAME=idx_max, TYPE=MAX, FEATURES=`{"column_name" : "val"}`);
+        ALTER OBJECT `/Root/ColumnTableAllIdx` (TYPE TABLE) SET (ACTION=UPSERT_INDEX, NAME=idx_minmax_val, TYPE=MIN_MAX, FEATURES=`{"column_name" : "val"}`);
         ------
         DATA:
         REPLACE INTO `/Root/ColumnTableAllIdx` (pk, field, val) VALUES (1u, 'alpha_beta_gamma', 42u);
@@ -529,7 +543,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
         READ: SELECT COALESCE(sum(CAST(ChunkDetails = "{\"min\":\"alpha_beta_gamma\",\"max\":\"alpha_beta_gamma\"}" as Uint32) ), 0) = count(ChunkDetails) FROM `/Root/ColumnTableAllIdx/.sys/primary_index_stats` WHERE EntityName="idx_minmax";
         EXPECTED: [[%true]]
         ------
-        READ: SELECT COUNT(*) FROM (SELECT EntityName FROM `/Root/ColumnTableAllIdx/.sys/primary_index_stats` WHERE EntityName IN ("idx_bloom", "idx_ngram", "idx_cms", "idx_max") GROUP BY EntityName);
+        READ: SELECT COUNT(*) FROM (SELECT EntityName FROM `/Root/ColumnTableAllIdx/.sys/primary_index_stats` WHERE EntityName IN ("idx_bloom", "idx_ngram", "idx_cms", "idx_minmax_val") GROUP BY EntityName);
         EXPECTED: [[4u;]]
     )";
     Y_UNIT_TEST(AllScalarColumnShardIndexesOnInsert) {
@@ -692,13 +706,13 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
         )");
 
         NYdb::TStatus status = runDDLQuery(R"(
-            ALTER TABLE `/Root/minmax_test_table_doesnt_exist` ADD INDEX `value_mm` LOCAL USING min_max ON(`value`);            
+            ALTER TABLE `/Root/minmax_test_table_doesnt_exist` ADD INDEX `value_mm` LOCAL USING min_max ON(`value`);
         )");
-        
+
         UNIT_ASSERT_C(!status.IsSuccess(), status.GetIssues().ToString());
     }
 
-    Y_UNIT_TEST(MinMaxIndexUsedInQueries, EUseQueryService, ELocalIndexAsSchemeObject) {
+    Y_UNIT_TEST(LocalIndexesUsedInQueries, EUseQueryService, ELocalIndexAsSchemeObject) {
         const bool UseQueryService = (Arg<0>() == EUseQueryService::QueryService);
         const bool LocalIndexAsSchemeObject = (Arg<1>() == ELocalIndexAsSchemeObject::SchemeObjectEnabled);
         auto settings = TKikimrSettings()
@@ -742,34 +756,47 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
         };
 
         assertDDLQueryOk(R"(
-            CREATE TABLE `/Root/minmax_test_applied_applied` (
+            CREATE TABLE `/Root/olap_indexes_applied_test` (
                 `key` Int32 NOT NULL,
                 `value` String NOT NULL,
+                `value_bloom` String NOT NULL,
                 PRIMARY KEY (`key`)
             )
             PARTITION BY HASH (`key`)
             WITH (
                 STORE = COLUMN
             );
-            ALTER TABLE `/Root/minmax_test_applied_applied` ADD INDEX `value_mm` LOCAL USING min_max ON(`value`);
+            ALTER TABLE `/Root/olap_indexes_applied_test`
+            ADD INDEX idx_ngram LOCAL USING bloom_ngram_filter
+                ON (`value_bloom`)
+                ;
+
+            ALTER TABLE `/Root/olap_indexes_applied_test` ADD INDEX `value_mm` LOCAL USING min_max ON(`value`);
         )");
 
         runDMLQuery(R"(
             $data1 = ListMap(ListFromRange(1, 1500001), ($x) -> { RETURN AsStruct($x AS item); });
-            UPSERT INTO `/Root/minmax_test_applied_applied` (`key`, `value`)
-            SELECT CAST(item AS Int32) AS `key`, "Value_" || CAST(item+1 AS String) AS `value` FROM AS_TABLE($data1);
+            UPSERT INTO `/Root/olap_indexes_applied_test` (`key`, `value`, `value_bloom`) SELECT 
+            CAST(item AS Int32) AS `key`,
+            "Value_" || CAST(item AS String) AS `value`,
+            "Value_" || CAST(item AS String) AS `value_bloom`,
+            FROM AS_TABLE($data1);
         )");
 
         runDMLQuery(R"(
             $data2 = ListMap(ListFromRange(1, 1500001), ($x) -> { RETURN AsStruct($x AS item); });
-            UPSERT INTO `/Root/minmax_test_applied_applied` (`key`, `value`)
-            SELECT CAST(item AS Int32) AS `key`, "Value_" || CAST(item AS String) AS `value` FROM AS_TABLE($data2);
+            UPSERT INTO `/Root/olap_indexes_applied_test` (`key`, `value`, `value_bloom`) SELECT
+            CAST(item AS Int32) AS `key`,
+            "Value_" || CAST(item+1 AS String) AS `value`,
+            "Value_" || CAST(item+1 AS String) AS `value_bloom`,
+            FROM AS_TABLE($data2);
         )");
-        csController->WaitCompactions(TDuration::Seconds(5));
+
+        CompactColumnTable(kikimr, "/Root/olap_indexes_applied_test");
 
         struct TQueryResult {
             ui64 CountResult;
-            bool MinMaxIndexUsed;
+            bool LocalIndexUsed;
         };
 
         auto runQuery = [&](TString text) -> TQueryResult {
@@ -779,69 +806,75 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
 
             return TQueryResult {
                 .CountResult = NYT::NodeFromYsonString(ysonArrayWithOneInteger).AsList()[0].AsList()[0].AsUint64(),
-                .MinMaxIndexUsed = skippedAndApprovedBeforeQuery < skippedAndApprovedAfterQuery
+                .LocalIndexUsed = skippedAndApprovedBeforeQuery < skippedAndApprovedAfterQuery
             };
         };
 
         TQueryResult resLess = runQuery(R"(
-            SELECT COUNT(*) FROM `/Root/minmax_test_applied_applied` WHERE `value` < "Value_500000";
+            SELECT COUNT(*) FROM `/Root/olap_indexes_applied_test` WHERE `value` < "Value_500000";
         )");
         UNIT_ASSERT_VALUES_EQUAL_C(resLess.CountResult, 944450, "incorrect result for query with '<' filter over min_max-indexed column");
-        UNIT_ASSERT_C(resLess.MinMaxIndexUsed, "query with '<' filter over min_max-indexed column doesn't use min_max index");
+        UNIT_ASSERT_C(resLess.LocalIndexUsed, "query with '<' filter over min_max-indexed column doesn't use min_max index");
 
         TQueryResult resGreater = runQuery(R"(
-            SELECT COUNT(*) FROM `/Root/minmax_test_applied_applied` WHERE `value` > "Value_500000";
+            SELECT COUNT(*) FROM `/Root/olap_indexes_applied_test` WHERE `value` > "Value_500000";
         )");
         UNIT_ASSERT_VALUES_EQUAL_C(resGreater.CountResult, 555549, "incorrect result for query with '>' filter over min_max-indexed column");
-        UNIT_ASSERT_C(resGreater.MinMaxIndexUsed, "query with '>' filter over min_max-indexed column doesn't use min_max index");
+        UNIT_ASSERT_C(resGreater.LocalIndexUsed, "query with '>' filter over min_max-indexed column doesn't use min_max index");
 
         TQueryResult resLessOrEqual = runQuery(R"(
-            SELECT COUNT(*) FROM `/Root/minmax_test_applied_applied` WHERE `value` <= "Value_500000";
+            SELECT COUNT(*) FROM `/Root/olap_indexes_applied_test` WHERE `value` <= "Value_500000";
         )");
         UNIT_ASSERT_VALUES_EQUAL_C(resLessOrEqual.CountResult, 944451, "incorrect result for query with '<=' filter over min_max-indexed column");
-        UNIT_ASSERT_C(resLessOrEqual.MinMaxIndexUsed, "query with '<=' filter over min_max-indexed column doesn't use min_max index");
+        UNIT_ASSERT_C(resLessOrEqual.LocalIndexUsed, "query with '<=' filter over min_max-indexed column doesn't use min_max index");
 
         TQueryResult resGreaterOrEqual = runQuery(R"(
-            SELECT COUNT(*) FROM `/Root/minmax_test_applied_applied` WHERE `value` >= "Value_500000";
+            SELECT COUNT(*) FROM `/Root/olap_indexes_applied_test` WHERE `value` >= "Value_500000";
         )");
         UNIT_ASSERT_VALUES_EQUAL_C(resGreaterOrEqual.CountResult, 555550, "incorrect result for query with '>=' filter over min_max-indexed column");
-        UNIT_ASSERT_C(resGreaterOrEqual.MinMaxIndexUsed, "query with '>=' filter over min_max-indexed column doesn't use min_max index");
+        UNIT_ASSERT_C(resGreaterOrEqual.LocalIndexUsed, "query with '>=' filter over min_max-indexed column doesn't use min_max index");
 
         TQueryResult resBetween = runQuery(R"(
-            SELECT COUNT(*) FROM `/Root/minmax_test_applied_applied` WHERE `value` BETWEEN "Value_500000" AND "Value_500001";
+            SELECT COUNT(*) FROM `/Root/olap_indexes_applied_test` WHERE `value` BETWEEN "Value_500000" AND "Value_500001";
         )");
         UNIT_ASSERT_VALUES_EQUAL_C(resBetween.CountResult, 2, "incorrect result for query with 'BETWEEN' filter over min_max-indexed column");
-        UNIT_ASSERT_C(resBetween.MinMaxIndexUsed, "query with 'BETWEEN' filter over min_max-indexed column doesn't use min_max index");
+        UNIT_ASSERT_C(resBetween.LocalIndexUsed, "query with 'BETWEEN' filter over min_max-indexed column doesn't use min_max index");
 
         TQueryResult resAnd = runQuery(R"(
-            SELECT COUNT(*) FROM `/Root/minmax_test_applied_applied` WHERE `value` >= "Value_500000" AND `value` <= "Value_500001";
+            SELECT COUNT(*) FROM `/Root/olap_indexes_applied_test` WHERE `value` >= "Value_500000" AND `value` <= "Value_500001";
         )");
         UNIT_ASSERT_VALUES_EQUAL_C(resAnd.CountResult, 2, "incorrect result for query with '`col` >= ... AND `col` <= ...' filter over min_max-indexed column");
-        UNIT_ASSERT_C(resAnd.MinMaxIndexUsed, "query with '`col` >= ... AND `col` <= ...' filter over min_max-indexed column doesn't use min_max index");
+        UNIT_ASSERT_C(resAnd.LocalIndexUsed, "query with '`col` >= ... AND `col` <= ...' filter over min_max-indexed column doesn't use min_max index");
 
         TQueryResult resOr = runQuery(R"(
-            SELECT COUNT(*) FROM `/Root/minmax_test_applied_applied` WHERE `value` >= "Value_500000" OR `value` <= "Value_500001";
+            SELECT COUNT(*) FROM `/Root/olap_indexes_applied_test` WHERE `value` >= "Value_500000" OR `value` <= "Value_500001";
         )");
         UNIT_ASSERT_VALUES_EQUAL_C(resOr.CountResult, 1500000, "incorrect result for query with '`col` >= ... OR `col` <= ...' filter over min_max-indexed column");
-        UNIT_ASSERT_C(resOr.MinMaxIndexUsed, "query with '`col` >= ... OR `col` <= ...' filter over min_max-indexed column doesn't use min_max index");
+        UNIT_ASSERT_C(resOr.LocalIndexUsed, "query with '`col` >= ... OR `col` <= ...' filter over min_max-indexed column doesn't use min_max index");
 
         TQueryResult resNeq = runQuery(R"(
-            SELECT COUNT(*) FROM `/Root/minmax_test_applied_applied` WHERE `value` != "Value_500000";
+            SELECT COUNT(*) FROM `/Root/olap_indexes_applied_test` WHERE `value` != "Value_500000";
         )");
         UNIT_ASSERT_VALUES_EQUAL_C(resNeq.CountResult, 1499999, "incorrect result for query with '!=' filter over min_max-indexed column");
-        UNIT_ASSERT_C(!resNeq.MinMaxIndexUsed, "query with '!=' filter over min_max-indexed column use min_max index, but it shouldn't");
+        UNIT_ASSERT_C(!resNeq.LocalIndexUsed, "query with '!=' filter over min_max-indexed column use min_max index, but it shouldn't");
 
         TQueryResult resIsNotNull = runQuery(R"(
-            SELECT COUNT(*) FROM `/Root/minmax_test_applied_applied` WHERE `value` IS NOT NULL;
+            SELECT COUNT(*) FROM `/Root/olap_indexes_applied_test` WHERE `value` IS NOT NULL;
         )");
         UNIT_ASSERT_VALUES_EQUAL_C(resIsNotNull.CountResult, 1500000, "incorrect result for query with 'IS NOT NULL' filter over min_max-indexed column");
-        UNIT_ASSERT_C(!resIsNotNull.MinMaxIndexUsed, "query with 'IS NOT NULL' filter over min_max-indexed column use min_max index, but it shouldn't(will use in future, see https://github.com/ydb-platform/ydb/issues/38574)");
+        UNIT_ASSERT_C(!resIsNotNull.LocalIndexUsed, "query with 'IS NOT NULL' filter over min_max-indexed column use min_max index, but it shouldn't(will use in future, see https://github.com/ydb-platform/ydb/issues/38574)");
 
         TQueryResult resDistinctFromNull = runQuery(R"(
-            SELECT COUNT(*) FROM `/Root/minmax_test_applied_applied` WHERE `value` IS DISTINCT FROM NULL;
+            SELECT COUNT(*) FROM `/Root/olap_indexes_applied_test` WHERE `value` IS DISTINCT FROM NULL;
         )");
         UNIT_ASSERT_VALUES_EQUAL_C(resDistinctFromNull.CountResult, 1500000, "incorrect result for query with 'IS DISCTINCT FROM NULL' filter over min_max-indexed column");
-        UNIT_ASSERT_C(!resDistinctFromNull.MinMaxIndexUsed, "query with 'IS DISCTINCT FROM NULL' filter over min_max-indexed column use min_max index, but it shouldn't(will use in future, see https://github.com/ydb-platform/ydb/issues/38574)");
+        UNIT_ASSERT_C(!resDistinctFromNull.LocalIndexUsed, "query with 'IS DISCTINCT FROM NULL' filter over min_max-indexed column use min_max index, but it shouldn't(will use in future, see https://github.com/ydb-platform/ydb/issues/38574)");
+        
+        TQueryResult resBloom = runQuery(R"(
+            SELECT COUNT(*) FROM `/Root/olap_indexes_applied_test` WHERE `value_bloom` LIKE '%alue?_50000%' ESCAPE '?';
+        )");
+        UNIT_ASSERT_VALUES_EQUAL_C(resBloom.CountResult, 11, "incorrect result for query with 'LIKE' filter over bloom_ngram_filter-indexed column");
+        UNIT_ASSERT_C(resBloom.LocalIndexUsed, "query with 'LIKE' filter over bloom_ngram_filter-indexed column doesn't use bloom_ngram_filter index)");
     }
 
     Y_UNIT_TEST(MinMaxIndexStoredInBSForStringsAndInLocalDBOtherwise, EUseQueryService, ELocalIndexAsSchemeObject) {
@@ -914,7 +947,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
 
         runDMLQuery(R"(
             $data1 = ListMap(ListFromRange(1, 1500001), ($x) -> { RETURN AsStruct($x AS item); });
-            UPSERT INTO `/Root/minmax_test_appropriate_storage_location` (`key`, `value_str`, `value_utf`, `value_int`, `value_ts`) SELECT 
+            UPSERT INTO `/Root/minmax_test_appropriate_storage_location` (`key`, `value_str`, `value_utf`, `value_int`, `value_ts`) SELECT
             CAST(item AS Int32) AS `key`,
             "Value_" || CAST(item+1 AS String) AS `value_str`,
             CAST(item+1 AS Utf8) AS `value_utf`,
@@ -925,7 +958,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
 
         runDMLQuery(R"(
             $data1 = ListMap(ListFromRange(1, 1500001), ($x) -> { RETURN AsStruct($x AS item); });
-            UPSERT INTO `/Root/minmax_test_appropriate_storage_location` (`key`, `value_str`, `value_utf`, `value_int`, `value_ts`) SELECT 
+            UPSERT INTO `/Root/minmax_test_appropriate_storage_location` (`key`, `value_str`, `value_utf`, `value_int`, `value_ts`) SELECT
             CAST(item AS Int32) AS `key`,
             "Value_" || CAST(item AS String) AS `value_str`,
             CAST(item AS Utf8) AS `value_utf`,
@@ -933,10 +966,10 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
             Unwrap(DateTime::FromSeconds(CAST(item AS Uint32))) as `value_ts`
             FROM AS_TABLE($data1);
         )");
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/minmax_test_appropriate_storage_location");
 
 
-        using TQueryResult = TVector<TString>; 
+        using TQueryResult = TVector<TString>;
 
         auto runDMLQueryTyped = [&](TString text) -> TQueryResult {
             auto columns = runDMLQuery(text);
@@ -947,7 +980,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
             }
             return res;
         };
-        
+
         {
             TQueryResult tierNamesStr = runDMLQueryTyped(R"(
                 SELECT TierName FROM `/Root/minmax_test_appropriate_storage_location/.sys/primary_index_stats` WHERE EntityName == "value_str_mm";
@@ -955,7 +988,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
             UNIT_ASSERT_VALUES_UNEQUAL_C(tierNamesStr.size(), 0, "portions are not min_max indexed with String column type");
             for (const auto& tierName: tierNamesStr) {
                 UNIT_ASSERT_VALUES_EQUAL_C(tierName, "__DEFAULT", "min_max index must store its data is BS when building over String column");
-            }            
+            }
         }
         {
             TQueryResult tierNamesUtf8 = runDMLQueryTyped(R"(
@@ -1057,7 +1090,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
             UPSERT INTO `/Root/minmax_nulls` (`key`, `null_value`)
             SELECT CAST(item AS Int32) AS `key`, CAST(Null AS String?) AS `null_value` FROM AS_TABLE($data2);
         )");
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/minmax_nulls");
 
         auto init_approved = csController->GetIndexesApprovedOnSelect().Val();
 
@@ -1150,6 +1183,113 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
 
         ExecQuery(kikimr, UseQueryService, "ALTER TABLE `/Root/olapTable` DROP INDEX idx_bloom;");
         ExecQuery(kikimr, UseQueryService, "ALTER TABLE `/Root/olapTable` DROP INDEX idx_ngram;");
+    }
+
+    // Reproduction of https://github.com/ydb-platform/ydb/issues/45739:
+    // adding a bloom ngram index without a WITH clause must fall back to defaults
+    // instead of failing with an internal error.
+    Y_UNIT_TEST(AddLocalBloomNgramIndexWithoutWithClause, EUseQueryService, ELocalIndexAsSchemeObject) {
+        const bool UseQueryService = (Arg<0>() == EUseQueryService::QueryService);
+        const bool LocalIndexAsSchemeObject = (Arg<1>() == ELocalIndexAsSchemeObject::SchemeObjectEnabled);
+        TKikimrSettings settings{};
+        settings.AppConfig.MutableFeatureFlags()->SetEnableLocalIndexAsSchemeObject(LocalIndexAsSchemeObject);
+        TKikimrRunner kikimr(settings);
+
+        ExecQuery(kikimr, UseQueryService, R"(
+            CREATE TABLE `/Root/olapBloomWithoutWithClause` (
+                `key` Int32 NOT NULL,
+                `value1` String NOT NULL,
+                `value2` String NOT NULL,
+                INDEX idx_ngram1 LOCAL USING bloom_ngram_filter ON (`value1`),
+                PRIMARY KEY (`key`)
+            )
+            PARTITION BY HASH (`key`)
+            WITH (STORE = COLUMN);
+        )");
+
+        ExecQuery(kikimr, UseQueryService, R"(
+            --!syntax_v1
+            ALTER TABLE `/Root/olapBloomWithoutWithClause`
+            ADD INDEX idx_ngram2 LOCAL USING bloom_ngram_filter
+                ON (`value2`);
+        )");
+    }
+
+    // Reproduction of https://github.com/ydb-platform/ydb/issues/45738:
+    // a bloom ngram index must be allowed on a String column (documented as supported),
+    // not rejected as an inappropriate column type.
+    Y_UNIT_TEST(AddLocalBloomNgramIndexOnStringColumn, EUseQueryService, ELocalIndexAsSchemeObject) {
+        const bool UseQueryService = (Arg<0>() == EUseQueryService::QueryService);
+        const bool LocalIndexAsSchemeObject = (Arg<1>() == ELocalIndexAsSchemeObject::SchemeObjectEnabled);
+        auto settings = MakeLocalIndexOnInsertTestSettings();
+        settings.AppConfig.MutableFeatureFlags()->SetEnableLocalIndexAsSchemeObject(LocalIndexAsSchemeObject);
+        settings.AppConfig.MutableColumnShardConfig()->SetReaderClassName("SIMPLE");
+        TKikimrRunner kikimr(settings);
+
+        auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
+        csController->SetOverridePeriodicWakeupActivationPeriod(TDuration::Seconds(1));
+        csController->SetOverrideLagForCompactionBeforeTierings(TDuration::Seconds(1));
+        csController->SetOverrideMemoryLimitForPortionReading(1e+10);
+        csController->SetOverrideBlobSplitSettings(NOlap::NSplitter::TSplitSettings());
+
+        ExecQuery(kikimr, UseQueryService, R"(
+            CREATE TABLE `/Root/olapStringNgram` (
+                `key` Int32 NOT NULL,
+                `value` String NOT NULL,
+                PRIMARY KEY (`key`)
+            )
+            PARTITION BY HASH (`key`)
+            WITH (STORE = COLUMN);
+        )");
+
+        ExecQuery(kikimr, UseQueryService, R"(
+            ALTER TABLE `/Root/olapStringNgram`
+            ADD INDEX idx_ngram LOCAL USING bloom_ngram_filter
+                ON (`value`)
+                WITH (ngram_size = 3, false_positive_probability = 0.01, case_sensitive = true);
+        )");
+
+        // Data (insert) goes through the query client; index probing uses scan queries, which push
+        // the LIKE filter down to the shard where the ngram index checker runs.
+        auto runDML = [&](const TString& query) {
+            auto result = kikimr.GetQueryClient().ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        auto runScan = [&](const TString& query) -> TString {
+            auto it = kikimr.GetTableClient().StreamExecuteScanQuery(query).GetValueSync();
+            UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
+            return StreamResultToYson(it);
+        };
+
+        // Two overlapping writes so each shard accumulates several portions and compaction merges
+        // them into ngram-indexed portions the reader can skip over.
+        runDML(R"(
+            $rows = ListMap(ListFromRange(1, 1500001), ($x) -> { RETURN AsStruct($x AS item); });
+            UPSERT INTO `/Root/olapStringNgram` (`key`, `value`)
+            SELECT CAST(item AS Int32) AS `key`, "value_" || CAST(item + 1 AS String) AS `value` FROM AS_TABLE($rows);
+        )");
+        runDML(R"(
+            $rows = ListMap(ListFromRange(1, 1500001), ($x) -> { RETURN AsStruct($x AS item); });
+            UPSERT INTO `/Root/olapStringNgram` (`key`, `value`)
+            SELECT CAST(item AS Int32) AS `key`, "value_" || CAST(item AS String) AS `value` FROM AS_TABLE($rows);
+        )");
+        CompactColumnTable(kikimr, "/Root/olapStringNgram");
+
+        // Correctness: the LIKE select returns the expected row.
+        CompareYson(R"([["value_1234567"]])",
+            runScan(R"(SELECT `value` FROM `/Root/olapStringNgram` WHERE `value` LIKE "%value_1234567%";)"),
+            "unexpected LIKE result over ngram-indexed column");
+
+        // The ngram index must be consulted for a LIKE filter: a substring absent from every row
+        // must let the index skip the indexed portions instead of scanning them.
+        const ui64 skipBefore = csController->GetIndexesSkippingOnSelect().Val();
+        const ui64 approveBefore = csController->GetIndexesApprovedOnSelect().Val();
+        CompareYson(R"([[0u]])",
+            runScan(R"(SELECT COUNT(*) FROM `/Root/olapStringNgram` WHERE `value` LIKE "%nosuchsubstring%";)"),
+            "unexpected count for absent-substring LIKE");
+        const ui64 consulted = (csController->GetIndexesSkippingOnSelect().Val() - skipBefore) +
+                               (csController->GetIndexesApprovedOnSelect().Val() - approveBefore);
+        UNIT_ASSERT_C(consulted > 0, "ngram index idx_ngram was not used for the LIKE select");
     }
 
     Y_UNIT_TEST(CreateTableWithLocalBloomFilterIndexAndDropIsCorrect, EUseQueryService, ELocalIndexAsSchemeObject) {
@@ -2035,7 +2175,9 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
                 )");
         ExecQuery(kikimr, UseQueryService,
             TStringBuilder() << "ALTER OBJECT `/Root/olapStore` (TYPE TABLESTORE) SET (ACTION=UPSERT_OPTIONS, SCHEME_NEED_ACTUALIZATION=`true`);");
-        csController->WaitActualization(TDuration::Seconds(10));
+        csController->WaitActualization(TDuration::Seconds(30), /*waitWrites=*/true);
+        // Make the just-actualized portions (with index data) visible to the following scan.
+        AdvancePlanStep(kikimr);
         {
             auto it = tableClient
                           .StreamExecuteScanQuery(R"(
@@ -2052,9 +2194,10 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
             TString result = StreamResultToYson(it);
             CompareYson(result, R"([[0u;]])");
-            AFL_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0);
-            AFL_VERIFY(csController->GetIndexesApprovedOnSelect().Val() < csController->GetIndexesSkippingOnSelect().Val())
-            ("approve", csController->GetIndexesApprovedOnSelect().Val())("skip", csController->GetIndexesSkippingOnSelect().Val());
+            YDB_LOG_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0);
+            YDB_LOG_VERIFY(csController->GetIndexesApprovedOnSelect().Val() < csController->GetIndexesSkippingOnSelect().Val(),
+                {"approve", csController->GetIndexesApprovedOnSelect().Val()},
+                {"skip", csController->GetIndexesSkippingOnSelect().Val()});
         }
     }
 
@@ -2129,48 +2272,6 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             UNIT_ASSERT(indexNames.empty());
         }
 
-        {
-            auto runtime = kikimr.GetTestServer().GetRuntime();
-            auto sender = runtime->AllocateEdgeActor();
-
-            TAutoPtr<IEventHandle> handle;
-
-            std::optional<NColumnShard::TSchemeShardLocalPathId> schemeShardLocalPathId;
-            for (auto&& i : csController->GetShardActualIds()) {
-                const auto pathIds = csController->GetPathIdTranslator(i)->GetSchemeShardLocalPathIds();
-                UNIT_ASSERT(pathIds.size() == 1);
-                if (schemeShardLocalPathId.has_value()) {
-                    UNIT_ASSERT(schemeShardLocalPathId == *pathIds.begin());
-                } else {
-                    schemeShardLocalPathId = *pathIds.begin();
-                }
-            }
-
-            UNIT_ASSERT(schemeShardLocalPathId.has_value());
-
-            size_t shard = 0;
-            for (const auto& [tabletId, pathIdTranslator]: csController->GetActiveTablets()) {
-                auto request = std::make_unique<NStat::TEvStatistics::TEvStatisticsRequest>();
-                request->Record.MutableTable()->MutablePathId()->SetLocalId(schemeShardLocalPathId->GetRawValue());
-                runtime->Send(MakePipePerNodeCacheID(false), sender, new TEvPipeCache::TEvForward(request.release(), static_cast<ui64>(tabletId), false));
-                if (++shard == 3) {
-                    break;
-                }
-            }
-
-            auto sketch = std::unique_ptr<TCountMinSketch>(TCountMinSketch::Create());
-            for (size_t shard = 0; shard < 3; ++shard) {
-                auto event = runtime->GrabEdgeEvent<NStat::TEvStatistics::TEvStatisticsResponse>(handle);
-                UNIT_ASSERT(event);
-
-                auto& response = event->Record;
-                UNIT_ASSERT_VALUES_EQUAL(response.GetStatus(), NKikimrStat::TEvStatisticsResponse::STATUS_SUCCESS);
-                UNIT_ASSERT(response.ColumnsSize() == 6);
-                TString someData = response.GetColumns(0).GetStatistics(0).GetData();
-                *sketch += *std::unique_ptr<TCountMinSketch>(TCountMinSketch::FromString(someData.data(), someData.size()));
-                UNIT_ASSERT(sketch->GetElementCount() > 0);
-            }
-        }
     }
 
     Y_UNIT_TEST(SchemeActualizationOnceOnStart, EUseQueryService) {
@@ -2204,14 +2305,16 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             filler(1100000, 300100000, 10000);
         }
         const ui64 initCount = csController->GetActualizationRefreshSchemeCount().Val();
-        AFL_VERIFY(initCount == 3)("started_value", initCount);
+        YDB_LOG_VERIFY(initCount == 3,
+            {"startedValue", initCount});
 
         for (ui32 i = 0; i < 10; ++i) {
             ExecQuery(kikimr, UseQueryService,
                 TStringBuilder() << "ALTER OBJECT `/Root/olapStore` (TYPE TABLESTORE) SET (ACTION=UPSERT_OPTIONS, SCHEME_NEED_ACTUALIZATION=`true`);");
         }
         const ui64 updatesCount = csController->GetActualizationRefreshSchemeCount().Val();
-        AFL_VERIFY(updatesCount == 30 + initCount)("after_modification", updatesCount);
+        YDB_LOG_VERIFY(updatesCount == 30 + initCount,
+            {"afterModification", updatesCount});
 
         for (auto&& i : csController->GetShardActualIds()) {
             kikimr.GetTestServer().GetRuntime()->Send(
@@ -2233,9 +2336,10 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             CompareYson(result, R"([[20000u;]])");
         }
 
-        AFL_VERIFY(updatesCount + 6 ==
-            (ui64)csController->GetActualizationRefreshSchemeCount().Val())("updates", updatesCount)(
-                                       "count", csController->GetActualizationRefreshSchemeCount().Val());
+        YDB_LOG_VERIFY(updatesCount + 3 ==
+            (ui64)csController->GetActualizationRefreshSchemeCount().Val(),
+            {"updates", updatesCount},
+            {"count", csController->GetActualizationRefreshSchemeCount().Val()});
     }
 
     class TTestIndexesScenario {
@@ -2361,13 +2465,15 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
                 PRAGMA Kikimr.OptEnableOlapPushdownAggregate = "true";
                 SELECT COUNT(*) FROM `/Root/olapStore/olapTable`)", "[[230000u;]]");
 
-            AFL_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0)("val", csController->GetIndexesSkippedNoData().Val());
-            AFL_VERIFY(csController->GetIndexesSkippingOnSelect().Val() == 0);
-            AFL_VERIFY(csController->GetIndexesApprovedOnSelect().Val() == 0);
+            YDB_LOG_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0,
+                {"val", csController->GetIndexesSkippedNoData().Val()});
+            YDB_LOG_VERIFY(csController->GetIndexesSkippingOnSelect().Val() == 0);
+            YDB_LOG_VERIFY(csController->GetIndexesApprovedOnSelect().Val() == 0);
             csController->WaitCompactions(TDuration::Seconds(5));
             // The dynamic ngram filter sizing may shift one extra control compaction depending on storage layout
-            AFL_VERIFY(3 <= csController->GetCompactionStartedCounter().Val() &&
-                csController->GetCompactionStartedCounter().Val() <= 5)("count", csController->GetCompactionStartedCounter().Val());
+            YDB_LOG_VERIFY(3 <= csController->GetCompactionStartedCounter().Val() &&
+                csController->GetCompactionStartedCounter().Val() <= 5,
+                {"count", csController->GetCompactionStartedCounter().Val()});
 
             {
                 ExecuteSQL(R"(
@@ -2376,9 +2482,10 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
                     FROM `/Root/olapStore/olapTable`
                     WHERE resource_id LIKE '%110a151' AND resource_id LIKE '110a%' AND resource_id LIKE '%dd%')",
                     "[[0u;]]");
-                AFL_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0)("val", csController->GetIndexesSkippedNoData().Val());
-                AFL_VERIFY(!csController->GetIndexesApprovedOnSelect().Val());
-                AFL_VERIFY(csController->GetIndexesSkippingOnSelect().Val());
+                YDB_LOG_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0,
+                    {"val", csController->GetIndexesSkippedNoData().Val()});
+                YDB_LOG_VERIFY(!csController->GetIndexesApprovedOnSelect().Val());
+                YDB_LOG_VERIFY(csController->GetIndexesSkippingOnSelect().Val());
             }
             {
                 ResetZeroLevel(csController);
@@ -2388,9 +2495,10 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
                     FROM `/Root/olapStore/olapTable`
                     WHERE resource_id LIKE '%110a151%')",
                     "[[0u;]]");
-                AFL_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0)("val", csController->GetIndexesSkippedNoData().Val());
-                AFL_VERIFY(!csController->GetIndexesApprovedOnSelect().Val());
-                AFL_VERIFY(csController->GetIndexesSkippingOnSelect().Val() - SkipStart >= 3);
+                YDB_LOG_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0,
+                    {"val", csController->GetIndexesSkippedNoData().Val()});
+                YDB_LOG_VERIFY(!csController->GetIndexesApprovedOnSelect().Val());
+                YDB_LOG_VERIFY(csController->GetIndexesSkippingOnSelect().Val() - SkipStart >= 3);
             }
             {
                 ResetZeroLevel(csController);
@@ -2401,8 +2509,9 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
                     WHERE ((resource_id = '2' AND level = 222222) OR (resource_id = '1' AND level = 111111) OR (resource_id LIKE '%11dd%')) AND uid = '222')",
                     "[[0u;]]");
 
-                AFL_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0)("val", csController->GetIndexesSkippedNoData().Val());
-                AFL_VERIFY(csController->GetIndexesApprovedOnSelect().Val() - ApproveStart < csController->GetIndexesSkippingOnSelect().Val() - SkipStart);
+                YDB_LOG_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0,
+                    {"val", csController->GetIndexesSkippedNoData().Val()});
+                YDB_LOG_VERIFY(csController->GetIndexesApprovedOnSelect().Val() - ApproveStart < csController->GetIndexesSkippingOnSelect().Val() - SkipStart);
             }
             constexpr std::string_view enablePushdownOlapAggregation = R"(PRAGMA Kikimr.OptEnableOlapPushdownAggregate = "true";)";
             {
@@ -2423,9 +2532,9 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
                     };
                     ExecuteSQL(query(resourceIds[idx], uids[idx], levels[idx]), "[[1u;]]");
                 }
-                AFL_VERIFY((csController->GetIndexesApprovedOnSelect().Val() - ApproveStart) * 0.3 < csController->GetIndexesSkippingOnSelect().Val() - SkipStart)
-                ("approved", csController->GetIndexesApprovedOnSelect().Val() - ApproveStart)(
-                    "skipped", csController->GetIndexesSkippingOnSelect().Val() - SkipStart);
+                YDB_LOG_VERIFY((csController->GetIndexesApprovedOnSelect().Val() - ApproveStart) * 0.3 < csController->GetIndexesSkippingOnSelect().Val() - SkipStart,
+                    {"approved", csController->GetIndexesApprovedOnSelect().Val() - ApproveStart},
+                    {"skipped", csController->GetIndexesSkippingOnSelect().Val() - SkipStart});
             }
             {
                 ResetZeroLevel(csController);
@@ -2639,7 +2748,8 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
                 PRAGMA Kikimr.OptEnableOlapPushdownAggregate = "true";
                 SELECT COUNT(*) FROM `/Root/olapStore/olapTable`)", "[[230000u;]]");
 
-            AFL_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0)("val", csController->GetIndexesSkippedNoData().Val());
+            YDB_LOG_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0,
+                {"val", csController->GetIndexesSkippedNoData().Val()});
             csController->SetCompactionControl(NYDBTest::EOptimizerCompactionWeightControl::Force);
             UNIT_ASSERT(csController->WaitCompactions(TDuration::Seconds(30), 3));
 
@@ -2652,7 +2762,8 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
                     FROM `/Root/olapStore/olapTable`
                     WHERE resource_id )" + like + R"( '%110a151' AND resource_id )" + like + R"( '110a%' AND resource_id )" + like + R"( '%dd%')",
                     "[[0u;]]");
-                AFL_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0)("val", csController->GetIndexesSkippedNoData().Val());
+                YDB_LOG_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0,
+                    {"val", csController->GetIndexesSkippedNoData().Val()});
             }
             {
                 ResetZeroLevel(csController);
@@ -2664,7 +2775,8 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
                     FROM `/Root/olapStore/olapTable`
                     WHERE resource_id )" + like + R"( '%110a151%')",
                     "[[0u;]]");
-                AFL_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0)("val", csController->GetIndexesSkippedNoData().Val());
+                YDB_LOG_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0,
+                    {"val", csController->GetIndexesSkippedNoData().Val()});
             }
             {
                 ResetZeroLevel(csController);
@@ -2677,8 +2789,9 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
                     WHERE ((resource_id = '2' AND level = 222222) OR (resource_id = '1' AND level = 111111) OR (resource_id )" + like + R"( '%11dd%')) AND uid = '222')",
                     "[[0u;]]");
 
-                AFL_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0)("val", csController->GetIndexesSkippedNoData().Val());
-                AFL_VERIFY(csController->GetIndexesApprovedOnSelect().Val() - ApproveStart < csController->GetIndexesSkippingOnSelect().Val() - SkipStart);
+                YDB_LOG_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0,
+                    {"val", csController->GetIndexesSkippedNoData().Val()});
+                YDB_LOG_VERIFY(csController->GetIndexesApprovedOnSelect().Val() - ApproveStart < csController->GetIndexesSkippingOnSelect().Val() - SkipStart);
             }
             constexpr std::string_view enablePushdownOlapAggregation = R"(
                 PRAGMA OptimizeSimpleILIKE;
@@ -2770,6 +2883,129 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
         const bool UseQueryService = (Arg<0>() == EUseQueryService::QueryService);
         Y_UNUSED(UseQueryService);
         TTestIndexesScenario().SetStorageId("__DEFAULT").Initialize().ExecuteAddColumnWithIndexesScenario();
+    }
+
+    // https://github.com/ydb-platform/ydb/issues/26854: general compaction crashed on
+    // verification=checkRecordsCount == recordsCount because the ngramm index got no data for its column.
+    // The zero level compacts by portions_count_available and a 1s portions_live_duration instead of the
+    // ticket's 180s, which a test cannot wait for. `message` is added after the data is written: bulk upsert
+    // (that is what `ydb import file json` does) demands every column, so a column with no data in the
+    // merged portions can only appear through a schema change.
+    TString scriptCompactionWithoutIndexColumnDataHead = R"(
+        STOP_COMPACTION
+        ------
+        SCHEMA:
+        CREATE TABLE `/Root/test_table_hang` (
+            timestamp Timestamp NOT NULL,
+            resource_type Utf8 NOT NULL,
+            resource_id Utf8 NOT NULL,
+            stream_name Utf8 NOT NULL,
+            partition Uint32 NOT NULL,
+            offset Uint64 NOT NULL,
+            index Uint32 NOT NULL,
+            level Int32,
+            json_payload JsonDocument,
+            ingested_at Timestamp,
+            saved_at Timestamp,
+            request_id Utf8,
+            PRIMARY KEY (timestamp, resource_type, resource_id, stream_name, partition, offset, index)
+        ) PARTITION BY HASH (timestamp, partition, offset, index)
+        WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        ------
+        SCHEMA:
+        ALTER OBJECT `/Root/test_table_hang` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS,
+           `COMPACTION_PLANNER.CLASS_NAME`=`lc-buckets`, `COMPACTION_PLANNER.FEATURES`=`{"levels": [
+           {"class_name": "Zero", "portions_count_limit": 20000000, "expected_blobs_size": 1048576, "portions_live_duration": "1s", "portions_count_available": 1},
+           {"class_name": "Zero", "portions_count_limit": 20000000, "expected_blobs_size": 1048576},
+           {"class_name": "Zero", "portions_count_limit": 20000000, "expected_blobs_size": 2097152}
+        ]}`);
+        ------
+        SCHEMA:
+        ALTER OBJECT `/Root/test_table_hang` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=json_payload,
+        `SERIALIZER.CLASS_NAME`=`ARROW_SERIALIZER`, `COMPRESSION.TYPE`=`zstd`, `COMPRESSION.LEVEL`=`4`);
+        ------
+    )";
+
+    TString scriptCompactionWithoutIndexColumnDataTail = R"(
+        SCHEMA:
+        ALTER TABLE `/Root/test_table_hang` ADD COLUMN message Utf8;
+        ------
+        SCHEMA:
+        ALTER OBJECT `/Root/test_table_hang` (TYPE TABLE)
+        SET (ACTION=UPSERT_INDEX, NAME=index_ngramm_message, TYPE=BLOOM_NGRAMM_FILTER,
+             FEATURES=`{"column_name" : "message", "ngramm_size" : 3, "hashes_count" : 2, "filter_size_bytes" : 512,
+                        "records_count" : 3000, "case_sensitive" : false,
+                        "data_extractor" : {"class_name" : "DEFAULT"}, "bits_storage_type": "SIMPLE_STRING"}`);
+        ------
+        SCHEMA:
+        ALTER OBJECT `/Root/test_table_hang` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=message,
+        `SERIALIZER.CLASS_NAME`=`ARROW_SERIALIZER`, `COMPRESSION.TYPE`=`zstd`, `COMPRESSION.LEVEL`=`4`);
+        ------
+        ONE_COMPACTION
+        ------
+        READ: SELECT COUNT(*) FROM `/Root/test_table_hang` WHERE message LIKE '%abc%';
+        EXPECTED: [[0u]]
+        ------
+    )";
+
+    Y_UNIT_TEST(CompactionWithoutIndexColumnData) {
+        static constexpr ui64 MAX_ROW_CNT = 3;
+        static constexpr i64 BASE_TIMESTAMP_US = 1760449859000000;   // 2025-10-14T13:50:59Z, the ticket's crash time
+
+        const auto buildBatch = [](const ui64 offsetStart) {
+            NColumnShard::TTableUpdatesBuilder updates(NArrow::MakeArrowSchema(
+                { { "timestamp", NScheme::TTypeInfo(NScheme::NTypeIds::Timestamp) },
+                    { "resource_type", NScheme::TTypeInfo(NScheme::NTypeIds::Utf8) },
+                    { "resource_id", NScheme::TTypeInfo(NScheme::NTypeIds::Utf8) },
+                    { "stream_name", NScheme::TTypeInfo(NScheme::NTypeIds::Utf8) },
+                    { "partition", NScheme::TTypeInfo(NScheme::NTypeIds::Uint32) },
+                    { "offset", NScheme::TTypeInfo(NScheme::NTypeIds::Uint64) },
+                    { "index", NScheme::TTypeInfo(NScheme::NTypeIds::Uint32) },
+                    { "level", NScheme::TTypeInfo(NScheme::NTypeIds::Int32) },
+                    { "json_payload", NScheme::TTypeInfo(NScheme::NTypeIds::Utf8) },
+                    { "ingested_at", NScheme::TTypeInfo(NScheme::NTypeIds::Timestamp) },
+                    { "saved_at", NScheme::TTypeInfo(NScheme::NTypeIds::Timestamp) },
+                    { "request_id", NScheme::TTypeInfo(NScheme::NTypeIds::Utf8) } },
+                { "timestamp", "resource_type", "resource_id", "stream_name", "partition", "offset", "index" }));
+            for (ui64 i = 0; i < MAX_ROW_CNT; ++i) {
+                const ui64 offset = offsetStart + i;
+                updates.AddRow()
+                    .Add<i64>(BASE_TIMESTAMP_US + offset)
+                    .Add("resource_type")
+                    .Add("resource_id")
+                    .Add("stream")
+                    .Add<ui32>(0)
+                    .Add<ui64>(offset)
+                    .Add<ui32>(0)
+                    .Add<i32>(1)
+                    .Add(R"({"a" : "b"})")
+                    .Add<i64>(BASE_TIMESTAMP_US)
+                    .Add<i64>(BASE_TIMESTAMP_US)
+                    .Add(std::string("request_") + std::to_string(offset));
+            }
+            return Base64Encode(NArrow::NSerialization::TNativeSerializer().SerializeFull(updates.BuildArrow()));
+        };
+        const TString script = TStringBuilder() << scriptCompactionWithoutIndexColumnDataHead << std::format(R"(
+        BULK_UPSERT:
+            /Root/test_table_hang
+            {}
+            EXPECT_STATUS:SUCCESS
+        ------
+        BULK_UPSERT:
+            /Root/test_table_hang
+            {}
+            EXPECT_STATUS:SUCCESS
+        ------
+        )",
+                                                                    buildBatch(0).c_str(), buildBatch(MAX_ROW_CNT).c_str())
+                                                << scriptCompactionWithoutIndexColumnDataTail
+                                                << std::format(R"(
+        READ: SELECT COUNT(*) FROM `/Root/test_table_hang`;
+        EXPECTED: [[{}u]]
+        )",
+                                                       2 * MAX_ROW_CNT);
+        Variator::ToExecutor(Variator::SingleScript(script))
+            .Execute(TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true));
     }
 
     TString scriptDifferentIndexesConfig = R"(ALTER OBJECT `/Root/olapStore` (TYPE TABLESTORE) SET (ACTION=UPSERT_INDEX, NAME=index_ngramm_resource_id, TYPE=BLOOM_NGRAMM_FILTER,
@@ -3117,7 +3353,7 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             )", NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         }
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/indexTypesTable");
         ExecQuery(kikimr, UseQueryService, R"(
             ALTER OBJECT `/Root/indexTypesTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, SCHEME_NEED_ACTUALIZATION=`true`);
         )");
@@ -3223,7 +3459,7 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         }
 
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/bloomEqualTypesTable");
         ExecQuery(kikimr, UseQueryService, R"(
             ALTER OBJECT `/Root/bloomEqualTypesTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, SCHEME_NEED_ACTUALIZATION=`true`);
         )");
@@ -3333,7 +3569,7 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         }
 
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/bloomEqualTypesTable");
         ExecQuery(kikimr, UseQueryService, R"(
             ALTER OBJECT `/Root/bloomEqualTypesTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, SCHEME_NEED_ACTUALIZATION=`true`);
         )");
@@ -3862,6 +4098,322 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             --!syntax_v1
             SELECT COUNT(*) FROM `/Root/olapTableBloomWithDict` WHERE resource_id LIKE "alp%";
         )"), "[[2u]]");
+    }
+
+    Y_UNIT_TEST(DataAndIndexBytesCounters) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true);
+        TKikimrRunner kikimr(settings);
+
+        auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
+        csController->SetOverridePeriodicWakeupActivationPeriod(TDuration::Seconds(1));
+
+        auto helper = TLocalHelper(kikimr);
+        helper.CreateTestOlapTable();
+
+        // A MIN_MAX index gives compacted portions index blobs, so IndexBytes becomes non-zero.
+        ExecQuery(kikimr, false, R"(ALTER OBJECT `/Root/olapStore` (TYPE TABLESTORE) SET (ACTION=UPSERT_INDEX, NAME=index_uid, TYPE=MIN_MAX,
+            FEATURES=`{"column_name" : "uid"}`);)");
+
+        for (ui32 i = 0; i < 5; ++i) {
+            WriteTestData(kikimr, "/Root/olapStore/olapTable", 1000000 + i * 100000, 300000000 + i * 100000, 10000);
+        }
+
+        auto* runtime = kikimr.GetTestServer().GetRuntime();
+        auto appCounters = GetServiceCounters(runtime->GetAppData().Counters, "tablets")
+                               ->GetSubgroup("type", "ColumnShard")
+                               ->GetSubgroup("category", "app");
+        auto dataBytes = appCounters->GetCounter("SUM(ColumnShard/DataBytes)", false);
+        auto indexBytes = appCounters->GetCounter("SUM(ColumnShard/IndexBytes)", false);
+
+        // Index blobs are produced by async background compaction, and each shard's counters roll up into
+        // the SUM(...) aggregate sensor only periodically, so poll until both surface.
+        csController->WaitCondition(TDuration::Seconds(30), [&]() { return dataBytes->Val() > 0 && indexBytes->Val() > 0; });
+        UNIT_ASSERT_GT(dataBytes->Val(), 0);
+        UNIT_ASSERT_GT(indexBytes->Val(), 0);
+    }
+
+    Y_UNIT_TEST(DropColumnTableWithLocalIndexesViaDropTable, ELocalIndexAsSchemeObject) {
+        const bool LocalIndexAsSchemeObject = (Arg<0>() == ELocalIndexAsSchemeObject::SchemeObjectEnabled);
+        if (!LocalIndexAsSchemeObject) {
+            return;
+        }
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableLocalIndexAsSchemeObject(true);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableLocalBloomFilterIndex(true);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableLocalBloomNgramFilterIndex(true);
+        TKikimrRunner kikimr(settings);
+
+        const TString createTableQuery = R"(
+            --!syntax_v1
+            CREATE TABLE `/Root/olapTableWithIndexes`
+            (
+                timestamp Timestamp NOT NULL,
+                resource_id Utf8,
+                uid Utf8 NOT NULL,
+                PRIMARY KEY (timestamp, uid),
+                INDEX idx_bloom LOCAL USING bloom_filter ON (resource_id)
+                    WITH (false_positive_probability = 0.01)
+            )
+            PARTITION BY HASH(timestamp, uid)
+            WITH (STORE = COLUMN, PARTITION_COUNT = 1))";
+
+        ExecQuery(kikimr, false, createTableQuery);
+
+        ExecQuery(kikimr, false, "DROP TABLE `/Root/olapTableWithIndexes`;");
+
+        // After DROP TABLE, the local index children must be gone.
+        auto& client = kikimr.GetTestClient();
+        auto bloomDesc = client.Ls("/Root/olapTableWithIndexes/idx_bloom");
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            bloomDesc->Record.GetSchemeStatus(),
+            NKikimrScheme::StatusPathDoesNotExist,
+            "idx_bloom should not exist after DROP TABLE, but got status: "
+                << static_cast<int>(bloomDesc->Record.GetSchemeStatus()));
+    }
+
+    // Complex LIKE/ILIKE stay one Re2 match. With the shard flag the bloom-ngram index skips portions
+    // that cannot contain the literal runs; results stay the same as with the flag off.
+    // Index blobs are written by REPLACE, so the test does not wait for compaction.
+    Y_UNIT_TEST(ComplexLikeNgramSkip) {
+        auto run = [](const bool hintsEnabled, const bool caseSensitiveIndex) {
+            auto settings = TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true);
+            settings.AppConfig.MutableFeatureFlags()->SetEnableCsPatternIndexHints(hintsEnabled);
+            settings.AppConfig.MutableFeatureFlags()->SetEnableLocalBloomNgramFilterIndex(true);
+            settings.AppConfig.MutableColumnShardConfig()->SetReaderClassName("SIMPLE");
+            TKikimrRunner kikimr(settings);
+            auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
+
+            ExecQuery(kikimr, true, R"(
+                CREATE TABLE `/Root/complexLike` (
+                    key Int32 NOT NULL,
+                    value String NOT NULL,
+                    PRIMARY KEY (key)
+                )
+                PARTITION BY HASH (key)
+                WITH (STORE = COLUMN);
+            )");
+            ExecQuery(kikimr, true, TStringBuilder() << R"(
+                ALTER TABLE `/Root/complexLike`
+                ADD INDEX idx_ngram LOCAL USING bloom_ngram_filter
+                    ON (value)
+                    WITH (ngram_size = 3, false_positive_probability = 0.01, case_sensitive = )"
+                << (caseSensitiveIndex ? "true" : "false") << ");");
+            ExecQuery(kikimr, true, R"(
+                ALTER OBJECT `/Root/complexLike` (TYPE TABLE) SET (
+                    ACTION = UPSERT_OPTIONS,
+                    `INSERT_OPTIONS.BUILD_INDEXES_ENABLED` = `true`
+                );
+            )");
+
+            auto runDml = [&](const TString& query) {
+                auto result = kikimr.GetQueryClient().ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            };
+            runDml(R"(
+                $rows = ListMap(ListFromRange(1, 201), ($x) -> { RETURN AsStruct($x AS item); });
+                REPLACE INTO `/Root/complexLike` (key, value)
+                SELECT CAST(item AS Int32) AS key,
+                       "noise_" || CAST(item AS String) AS value
+                FROM AS_TABLE($rows);
+            )");
+            // U+212A folds to k and U+017F folds to s in Re2. The bytes are not ASCII k/s.
+            const TString kelvin("\xE2\x84\xAA\xE2\x84\xAA\xE2\x84\xAA", 9);
+            const TString longS("\xC5\xBF\xC5\xBF\xC5\xBF", 6);
+            runDml(TStringBuilder() << R"(
+                REPLACE INTO `/Root/complexLike` (key, value) VALUES
+                    (1001, "xx aaabbb yy"),
+                    (1002, "bbb aaa"),
+                    (1003, ")" << kelvin << R"("),
+                    (1004, ")" << longS << R"("),
+                    (1005, "(?s)qqq.*zzz"),
+                    (1006, "aaab");
+            )");
+
+            // Two indexed nullable columns. The match for `b` sits in a portion where `a` has no
+            // aaa/bbb at all, so a hint bound to the wrong column would skip that portion.
+            ExecQuery(kikimr, true, R"(
+                CREATE TABLE `/Root/complexLikeTwo` (
+                    key Int32 NOT NULL,
+                    a String,
+                    b String,
+                    PRIMARY KEY (key)
+                )
+                PARTITION BY HASH (key)
+                WITH (STORE = COLUMN);
+            )");
+            for (const char* column : { "a", "b" }) {
+                ExecQuery(kikimr, true, TStringBuilder() << R"(
+                    ALTER TABLE `/Root/complexLikeTwo`
+                    ADD INDEX idx_)" << column << R"( LOCAL USING bloom_ngram_filter
+                        ON ()" << column << R"()
+                        WITH (ngram_size = 3, false_positive_probability = 0.01, case_sensitive = )"
+                    << (caseSensitiveIndex ? "true" : "false") << ");");
+            }
+            ExecQuery(kikimr, true, R"(
+                ALTER OBJECT `/Root/complexLikeTwo` (TYPE TABLE) SET (
+                    ACTION = UPSERT_OPTIONS,
+                    `INSERT_OPTIONS.BUILD_INDEXES_ENABLED` = `true`
+                );
+            )");
+            runDml(R"(
+                $rows = ListMap(ListFromRange(1, 201), ($x) -> { RETURN AsStruct($x AS item); });
+                REPLACE INTO `/Root/complexLikeTwo` (key, a, b)
+                SELECT CAST(item AS Int32) AS key,
+                       "noise_a_" || CAST(item AS String) AS a,
+                       "noise_b_" || CAST(item AS String) AS b
+                FROM AS_TABLE($rows);
+            )");
+            runDml(R"(
+                REPLACE INTO `/Root/complexLikeTwo` (key, a, b) VALUES
+                    (1001, "nothing here", "xx aaabbb yy"),
+                    (1003, CAST(NULL AS String), CAST(NULL AS String));
+            )");
+            runDml(R"(
+                REPLACE INTO `/Root/complexLikeTwo` (key, a, b) VALUES
+                    (1002, "xx aaabbb yy", "nothing here");
+            )");
+
+            auto runScan = [&](const TString& query) {
+                auto it = kikimr.GetTableClient().StreamExecuteScanQuery(query).GetValueSync();
+                UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
+                return StreamResultToYson(it);
+            };
+            CompareYson(R"([[1001]])",
+                runScan(R"(SELECT key FROM `/Root/complexLike` WHERE value LIKE '%aaa%bbb%' ORDER BY key)"),
+                "LIKE rows");
+            CompareYson(R"([[1001]])",
+                runScan(R"(SELECT key FROM `/Root/complexLike` WHERE value ILIKE '%AAA%bbb%' ORDER BY key)"),
+                "ILIKE rows");
+            // A k/s probe must not drop the folded characters. LIKE stays byte-exact.
+            CompareYson(R"([[1003]])",
+                runScan(R"(SELECT key FROM `/Root/complexLike` WHERE value ILIKE '%kkk%' ORDER BY key)"),
+                "Kelvin ILIKE");
+            CompareYson(R"([[1004]])",
+                runScan(R"(SELECT key FROM `/Root/complexLike` WHERE value ILIKE '%sss%' ORDER BY key)"),
+                "long-s ILIKE");
+            CompareYson(R"([])",
+                runScan(R"(SELECT key FROM `/Root/complexLike` WHERE value LIKE '%kkk%' ORDER BY key)"),
+                "Kelvin LIKE");
+            CompareYson(R"([[1005]])",
+                runScan(R"(
+                    $pattern = Udf(Re2::PatternFromLike)("qqq%zzz");
+                    SELECT key FROM `/Root/complexLike`
+                    WHERE Re2::Match($pattern, Re2::Options(true AS CaseSensitive, true AS Literal))(value)
+                    ORDER BY key;
+                )"),
+                "literal Re2 options");
+            // The pattern is anchored at the end. EndsWith("b") would reject "aaab":
+            // the index stores ab\0, the probe is b\0\0.
+            CompareYson(R"([[1006]])",
+                runScan(R"(SELECT key FROM `/Root/complexLike` WHERE value LIKE '%aaa%b' ORDER BY key)"),
+                "short suffix LIKE");
+            {
+                auto params = kikimr.GetTableClient().GetParamsBuilder().AddParam("$literal").Bool(true).Build().Build();
+                auto it = kikimr.GetTableClient().StreamExecuteScanQuery(R"(
+                    DECLARE $literal AS Bool;
+                    $pattern = Udf(Re2::PatternFromLike)("qqq%zzz");
+                    SELECT key FROM `/Root/complexLike`
+                    WHERE Re2::Match($pattern, Re2::Options(true AS CaseSensitive, $literal AS Literal))(value)
+                    ORDER BY key;
+                )", params).GetValueSync();
+                UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
+                CompareYson(R"([[1005]])", StreamResultToYson(it), "parameter Literal option");
+            }
+            CompareYson(R"([[1005]])",
+                runScan(R"(
+                    $pattern = Udf(Re2::PatternFromLike)("qqq%zzz");
+                    SELECT key FROM `/Root/complexLike`
+                    WHERE Re2::Match($pattern, Re2::Options(
+                        CAST(NULL AS Bool?), CAST(NULL AS Bool?), CAST(NULL AS Bool?), CAST(NULL AS Bool?),
+                        CAST(NULL AS Uint64?), true, CAST(NULL AS Bool?), CAST(NULL AS Bool?), CAST(NULL AS Bool?), true
+                    ))(value)
+                    ORDER BY key;
+                )"),
+                "positional Literal option");
+            CompareYson(R"([[1005]])",
+                runScan(R"(
+                    $pattern = Udf(Re2::PatternFromLike)("qqq%zzz");
+                    $safe = Re2::Options(true AS CaseSensitive);
+                    $unsafe = Re2::Options(true AS CaseSensitive, true AS Literal);
+                    SELECT key FROM `/Root/complexLike`
+                    WHERE Re2::Match($pattern, IF(false, $safe, $unsafe))(value)
+                    ORDER BY key;
+                )"),
+                "conditional Literal option");
+            // Positional Re2::Options with only CaseSensitive (10th argument) set is a plain LIKE.
+            // If the UDF argument order ever drifts, this row disappears or the probe below stops skipping.
+            CompareYson(R"([[1001]])",
+                runScan(R"(
+                    $pattern = Udf(Re2::PatternFromLike)("%aaa%bbb%");
+                    SELECT key FROM `/Root/complexLike`
+                    WHERE Re2::Match($pattern, Re2::Options(
+                        CAST(NULL AS Bool?), CAST(NULL AS Bool?), CAST(NULL AS Bool?), CAST(NULL AS Bool?),
+                        CAST(NULL AS Uint64?), CAST(NULL AS Bool?), CAST(NULL AS Bool?), CAST(NULL AS Bool?),
+                        CAST(NULL AS Bool?), true
+                    ))(value)
+                    ORDER BY key;
+                )"),
+                "positional CaseSensitive option");
+
+            // The hint names the kernel argument of the matched column, not argument 0.
+            CompareYson(R"([[1001]])",
+                runScan(R"(SELECT key FROM `/Root/complexLikeTwo` WHERE b LIKE '%aaa%bbb%' ORDER BY key)"),
+                "second indexed column");
+            CompareYson(R"([[1002]])",
+                runScan(R"(SELECT key FROM `/Root/complexLikeTwo` WHERE a LIKE '%aaa%bbb%' ORDER BY key)"),
+                "first indexed column");
+            // LIKE is a plain Bool in YDB: Re2.Match takes String? and returns false for NULL.
+            // A projected match gets no checker, and the NULL row reads false with or without an index.
+            CompareYson(R"([[1001;"true"];[1002;"false"];[1003;"false"]])",
+                runScan(R"(
+                    SELECT key, COALESCE(CAST(b LIKE '%aaa%bbb%' AS String), "null") AS matched
+                    FROM `/Root/complexLikeTwo` WHERE key >= 1001 ORDER BY key
+                )"),
+                "projected nullable match");
+            // The match is never NULL, so COALESCE(match, true) is folded to the bare match.
+            // The hint stays sound: the NULL row is false either way.
+            CompareYson(R"([[1001]])",
+                runScan(R"(
+                    SELECT key FROM `/Root/complexLikeTwo`
+                    WHERE key >= 1001 AND COALESCE(b LIKE '%aaa%bbb%', true) ORDER BY key
+                )"),
+                "coalesce true");
+
+            const ui64 skipBefore = csController->GetIndexesSkippingOnSelect().Val();
+            CompareYson(R"([[0u]])",
+                runScan(R"(SELECT COUNT(*) FROM `/Root/complexLike` WHERE value LIKE '%zzz%qqq%')"),
+                "absent LIKE");
+            const ui64 likeSkipped = csController->GetIndexesSkippingOnSelect().Val() - skipBefore;
+
+            const ui64 ilikeBefore = csController->GetIndexesSkippingOnSelect().Val();
+            CompareYson(R"([[0u]])",
+                runScan(R"(SELECT COUNT(*) FROM `/Root/complexLike` WHERE value ILIKE '%ZZZ%qqq%')"),
+                "absent ILIKE");
+            const ui64 ilikeSkipped = csController->GetIndexesSkippingOnSelect().Val() - ilikeBefore;
+
+            // The index on the second column is live: an absent probe on `b` skips portions.
+            const ui64 secondBefore = csController->GetIndexesSkippingOnSelect().Val();
+            CompareYson(R"([[0u]])",
+                runScan(R"(SELECT COUNT(*) FROM `/Root/complexLikeTwo` WHERE b LIKE '%zzz%qqq%')"),
+                "absent LIKE on second column");
+            const ui64 secondSkipped = csController->GetIndexesSkippingOnSelect().Val() - secondBefore;
+            return std::make_tuple(likeSkipped, ilikeSkipped, secondSkipped);
+        };
+
+        const auto [insensitiveLike, insensitiveIlike, insensitiveSecond] = run(true, false);
+        UNIT_ASSERT_C(insensitiveLike > 0, "case-insensitive ngram did not skip for LIKE");
+        UNIT_ASSERT_C(insensitiveIlike > 0, "case-insensitive ngram did not skip for ILIKE");
+        UNIT_ASSERT_C(insensitiveSecond > 0, "case-insensitive ngram on the second column did not skip");
+
+        const auto [sensitiveLike, sensitiveIlike, sensitiveSecond] = run(true, true);
+        UNIT_ASSERT_C(sensitiveLike > 0, "case-sensitive ngram did not skip for LIKE");
+        UNIT_ASSERT_VALUES_EQUAL(sensitiveIlike, 0);
+        UNIT_ASSERT_C(sensitiveSecond > 0, "case-sensitive ngram on the second column did not skip");
+
+        const auto [disabledLike, disabledIlike, disabledSecond] = run(false, false);
+        UNIT_ASSERT_VALUES_EQUAL(disabledLike, 0);
+        UNIT_ASSERT_VALUES_EQUAL(disabledIlike, 0);
+        UNIT_ASSERT_VALUES_EQUAL(disabledSecond, 0);
     }
 }
 

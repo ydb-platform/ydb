@@ -10,6 +10,7 @@ import platform
 import random
 import shutil
 import socket
+import stat
 import string
 import sys
 import tarfile
@@ -22,6 +23,7 @@ except (ImportError, ModuleNotFoundError):
     # Python 3
     import urllib.request as urllib_request
     from urllib.error import HTTPError, URLError
+
     # Explicitly enable local imports
     # Don't forget to add imported scripts to inputs of the calling command!
     sys.path.append(os.path.dirname(os.path.abspath(__file__)))
@@ -70,7 +72,7 @@ def hardlink_or_copy(src, dst):
         except OSError as e:
             if e.errno == errno.EEXIST:
                 return
-            elif e.errno in (errno.EXDEV, errno.EMLINK, errno.EINVAL, errno.EACCES):
+            elif e.errno in (errno.EXDEV, errno.EMLINK, errno.EINVAL, errno.EACCES, errno.EPERM):
                 sys.stderr.write(
                     "Can't make hardlink (errno={}) - fallback to copy: {} -> {}\n".format(e.errno, src, dst)
                 )
@@ -226,9 +228,10 @@ def size_printer(display_name, size):
         now = dt.datetime.now()
         if last_stamp[0] + dt.timedelta(seconds=10) < now:
             if size:
-                print("##status##{} - [[imp]]{:.1f}%[[rst]]".format(
-                    display_name, 100.0 * sz[0] / size if size else 0
-                ), file=sys.stderr)
+                print(
+                    "##status##{} - [[imp]]{:.1f}%[[rst]]".format(display_name, 100.0 * sz[0] / size if size else 0),
+                    file=sys.stderr,
+                )
             last_stamp[0] = now
 
     return printer
@@ -275,7 +278,7 @@ def fetch_url(url, unpack, resource_file_name, expected_md5=None, expected_sha1=
     logging.info('File sha1 %s (expected %s)', real_sha1, expected_sha1)
 
     if expected_md5 and real_md5 != expected_md5:
-        report_to_snowden({'headers': req.headers.headers, 'expected_md5': expected_md5, 'real_md5': real_md5})
+        report_to_snowden({'headers': dict(req.headers.items()), 'expected_md5': expected_md5, 'real_md5': real_md5})
 
         raise BadChecksumFetchError(
             'Downloaded {}, but expected {} for {}'.format(
@@ -286,7 +289,9 @@ def fetch_url(url, unpack, resource_file_name, expected_md5=None, expected_sha1=
         )
 
     if expected_sha1 and real_sha1 != expected_sha1:
-        report_to_snowden({'headers': req.headers.headers, 'expected_sha1': expected_sha1, 'real_sha1': real_sha1})
+        report_to_snowden(
+            {'headers': dict(req.headers.items()), 'expected_sha1': expected_sha1, 'real_sha1': real_sha1}
+        )
 
         raise BadChecksumFetchError(
             'Downloaded {}, but expected {} for {}'.format(
@@ -297,7 +302,7 @@ def fetch_url(url, unpack, resource_file_name, expected_md5=None, expected_sha1=
         )
 
     if expected_file_size and expected_file_size != real_file_size:
-        report_to_snowden({'headers': req.headers.headers, 'file_size': real_file_size})
+        report_to_snowden({'headers': dict(req.headers.items()), 'file_size': real_file_size})
 
         raise IncompleteFetchError(
             'Downloaded {}, but expected {} for {}'.format(
@@ -315,16 +320,13 @@ def chmod(filename, mode):
         # https://docs.microsoft.com/en-us/windows/win32/fileio/hard-links-and-junctions:
         # hard to reset read-only attribute for removal if there are multiple hardlinks
         return
-    stat = os.stat(filename)
-    if stat.st_mode & 0o777 != mode:
+    metadata = os.stat(filename)
+    mode = stat.S_IMODE(mode)
+    if stat.S_IMODE(metadata.st_mode) != mode:
         try:
             os.chmod(filename, mode)
         except OSError:
-            import pwd
-
-            sys.stderr.write(
-                "{} st_mode: {} pwuid: {}\n".format(filename, stat.st_mode, pwd.getpwuid(os.stat(filename).st_uid))
-            )
+            sys.stderr.write("{} st_mode: {} uid: {}\n".format(filename, metadata.st_mode, metadata.st_uid))
             raise
 
 

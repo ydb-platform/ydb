@@ -56,31 +56,58 @@ const TEndpointKey& TKqpSessionCommon::GetEndpointKey() const {
 }
 
 // Can be called from interceptor, need lock
-void TKqpSessionCommon::MarkBroken() {
+bool TKqpSessionCommon::MarkBroken() {
     std::lock_guard guard(Lock_);
+    const bool firstTerminal = !CloseRequested_ && State_ != EState::S_BROKEN;
     if (State_ == EState::S_ACTIVE) {
         NeedUpdateActiveCounter_ = true;
     }
     State_ = EState::S_BROKEN;
+    return firstTerminal;
 }
 
-void TKqpSessionCommon::MarkAsClosing() {
+bool TKqpSessionCommon::MarkAsClosing() {
     std::lock_guard guard(Lock_);
+    if (CloseRequested_ || State_ == S_BROKEN) {
+        return false;
+    }
+    CloseRequested_ = true;
+    // Idle sessions may already be selected for checkout. Leave their state
+    // intact, but remember shutdown even before the pool installs its handler.
+    if (State_ == S_IDLE) {
+        return true;
+    }
     if (State_ == EState::S_ACTIVE) {
         NeedUpdateActiveCounter_ = true;
     }
 
     State_ = EState::S_CLOSING;
+    return true;
 }
 
-void TKqpSessionCommon::MarkActive() {
+bool TKqpSessionCommon::MarkActive() {
+    std::lock_guard guard(Lock_);
+    if (State_ == EState::S_BROKEN || State_ == EState::S_CLOSING) {
+        return false;
+    }
     State_ = EState::S_ACTIVE;
     NeedUpdateActiveCounter_ = false;
+    return true;
 }
 
-void TKqpSessionCommon::MarkIdle() {
+bool TKqpSessionCommon::MarkIdle() {
+    std::lock_guard guard(Lock_);
+    if (CloseRequested_ || State_ == EState::S_BROKEN) {
+        return false;
+    }
     State_ = EState::S_IDLE;
     NeedUpdateActiveCounter_ = false;
+    return true;
+}
+
+bool TKqpSessionCommon::CanReturnToPool() const {
+    std::lock_guard guard(Lock_);
+    return State_ == S_IDLE && !CloseRequested_;
 }
 
 bool TKqpSessionCommon::IsOwnedBySessionPool() const {
@@ -89,7 +116,7 @@ bool TKqpSessionCommon::IsOwnedBySessionPool() const {
 
 TKqpSessionCommon::EState TKqpSessionCommon::GetState() const {
     // See comments in InjectSessionStatusInterception about lock
-    std::lock_guard guard(const_cast<TAdaptiveLock&>(Lock_));
+    std::lock_guard guard(Lock_);
     return State_;
 }
 
@@ -138,7 +165,7 @@ void TKqpSessionCommon::UpdateServerCloseHandler(IServerCloseHandler* handler) {
     CloseHandler_.store(handler);
 }
 
-void TKqpSessionCommon::CloseFromServer(std::weak_ptr<ISessionClient> client) noexcept {
+void TKqpSessionCommon::CloseFromServer(std::weak_ptr<ISessionClient> client, std::string_view reason) noexcept {
     auto strong = client.lock();
     if (!strong) {
         // Session closed on the server after stopping client - do nothing
@@ -148,7 +175,7 @@ void TKqpSessionCommon::CloseFromServer(std::weak_ptr<ISessionClient> client) no
 
     IServerCloseHandler* h = CloseHandler_.load();
     if (h) {
-        h->OnCloseSession(this, strong);
+        h->OnCloseSession(this, strong, reason);
     }
 }
 

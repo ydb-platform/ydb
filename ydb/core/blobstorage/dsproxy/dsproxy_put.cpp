@@ -7,7 +7,6 @@
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 
 #include <ydb/core/blobstorage/lwtrace_probes/blobstorage_probes.h>
-#include <ydb/core/util/stlog.h>
 #include <ydb/library/actors/retro_tracing/collector/retro_collector.h>
 
 #include <util/generic/ymath.h>
@@ -505,6 +504,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
             Done = true;
             return true;
         }
+        SendLatencyReport();
         return false;
     }
 
@@ -573,7 +573,10 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
             }
             TEvBlobStorage::TEvPut *put;
 
-            DecryptInplace(item.Buffer, 0, 0, item.Buffer.size(), item.BlobId, *Info);
+            // VDisk requests are sent only after the whole buffer is encrypted, so it is restarted as it is, with
+            // AlreadyEncrypted set, and the new request must not encrypt it again; groups without encryption never
+            // set the flag
+            Y_DEBUG_ABORT_UNLESS(item.AlreadyEncrypted || Info->GetEncryptionMode() == TBlobStorageGroupInfo::EEM_NONE);
 
             ev->Bunch.emplace_back(new IEventHandle(
                 TActorId() /*recipient*/,
@@ -585,11 +588,13 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
                     .HandleClass = HandleClass,
                     .Tactic = Tactic,
                     .WriteSource = item.WriteSource,
+                    .DataKind = item.DataKind,
                     .IssueKeepFlag = item.IssueKeepFlag,
                     .IgnoreBlock = item.IgnoreBlock,
                     .AlreadyEncrypted = item.AlreadyEncrypted,
                     .ReduceInterpileTraffic = false /* this could not reach proxy */,
                     .IsZeroEntry = item.IsZeroEntry,
+                    .ExternalRelevanceWatcher = std::move(item.ExternalRelevanceWatcher),
                 }),
                 0 /*flags*/,
                 item.Cookie,
@@ -597,6 +602,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
                 item.Span.GetTraceId()
             ));
             put->RestartCounter = counter;
+            put->IsProxySubrequest = item.IsProxySubrequest;
             put->ExecutionRelay = std::move(item.ExecutionRelay);
         }
         return ev;
@@ -615,7 +621,8 @@ public:
         : TBlobStorageGroupRequestActor(params)
         , PutImpl(Info, GroupQueues, params.Common.Event, Mon,
                 params.EnableRequestMod3x3ForMinLatency, params.Common.Source,
-                params.Common.Cookie, Span.GetTraceId(), params.AccelerationParams)
+                params.Common.Cookie, Span.GetTraceId(), params.AccelerationParams,
+                params.Common.EnableChecksumCalcAndValidationOnDsProxy)
         , WaitingVDiskResponseCount(Info->GetTotalVDisksNum())
         , HandleClass(params.Common.Event->HandleClass)
         , ReportedBytes(0)
@@ -646,7 +653,8 @@ public:
     TBlobStorageGroupPutRequest(TBlobStorageGroupMultiPutParameters& params)
         : TBlobStorageGroupRequestActor(params)
         , PutImpl(Info, GroupQueues, params.Events, Mon, params.HandleClass, params.Tactic,
-                params.EnableRequestMod3x3ForMinLatency, params.AccelerationParams)
+                params.EnableRequestMod3x3ForMinLatency, params.AccelerationParams,
+                params.Common.EnableChecksumCalcAndValidationOnDsProxy)
         , WaitingVDiskResponseCount(Info->GetTotalVDisksNum())
         , IsManyPuts(true)
         , HandleClass(params.HandleClass)
@@ -697,8 +705,8 @@ public:
 
         Become(&TBlobStorageGroupPutRequest::StateWait);
 
-        if (ReduceInterpileTraffic) {
-            return InterpileBootstrap();
+        if (Info->GetEncryptionMode() == TBlobStorageGroupInfo::EEM_NONE) {
+            BlobsEncrypted = PutImpl.Blobs.size();
         }
 
         TInstant now = TActivationContext::Now();
@@ -727,13 +735,15 @@ public:
         );
 
         ScheduleNextWakeup(TInstant::Zero());
+        StartPut();
+    }
 
-        PartSets.resize(PutImpl.Blobs.size());
-        for (auto& partSet : PartSets) {
-            partSet.resize(Info->Type.TotalPartCount());
-        }
-        if (Info->GetEncryptionMode() == TBlobStorageGroupInfo::EEM_NONE) {
-            BlobsEncrypted = PartSets.size();
+    void StartPut() {
+        if (!ReduceInterpileTraffic) {
+            PartSets.resize(PutImpl.Blobs.size());
+            for (auto& partSet : PartSets) {
+                partSet.resize(Info->Type.TotalPartCount());
+            }
         }
         ResumeBootstrap();
         CheckRequests(TEvents::TSystem::Bootstrap);
@@ -766,7 +776,7 @@ public:
         if (InterpileOptions.empty()) {
             // fall back to ordinary algorithm
             ReduceInterpileTraffic = false;
-            return Bootstrap();
+            return StartPut(); // keep the original deadlines and timer when falling back
         }
 
         const ui32 nodeId = InterpileOptions.front();
@@ -790,6 +800,9 @@ public:
     }
 
     void Handle(TEvInterpilePutResult::TPtr ev) {
+        for (const auto& item : ev->Get()->Record.GetItems()) {
+            AccountRacingGeneration(item.GetRacingGeneration());
+        }
         TPutImpl::TPutResultVec putResults;
         PutImpl.ProcessInterpilePutResult(*ev->Get(), LogCtx, putResults);
         if (!ReplyAndDieWithLastResponse(putResults)) {
@@ -797,6 +810,38 @@ public:
             Y_DEBUG_ABORT_S(ErrorReason);
             ReplyAndDie(NKikimrProto::ERROR);
         }
+    }
+
+    void EncryptNextChunk() {
+        auto& blob = PutImpl.Blobs[BlobsEncrypted];
+        if (blob.AlreadyEncrypted || blob.Buffer.empty()) {
+            blob.AlreadyEncrypted = true;
+            ++BlobsEncrypted;
+            Y_ABORT_UNLESS(CurrentEncryptionOffset == 0);
+            return;
+        }
+
+        const ui32 size = Min<ui32>(blob.Buffer.size() - CurrentEncryptionOffset, MaxBytesToEncryptAtOnce);
+        EncryptInplace(blob.Buffer, CurrentEncryptionOffset, size, blob.BlobId, *Info);
+        CurrentEncryptionOffset += size;
+        if (CurrentEncryptionOffset == blob.Buffer.size()) {
+            blob.AlreadyEncrypted = true;
+            ++BlobsEncrypted;
+            CurrentEncryptionOffset = 0;
+        }
+    }
+
+    bool EncryptQuantum() {
+        const ui64 endTime = GetCycleCountFast() + DurationToCycles(MaxQuantumDuration);
+        bool firstIteration = true;
+        while (BlobsEncrypted < PutImpl.Blobs.size()) {
+            if (!firstIteration && endTime <= GetCycleCountFast()) {
+                return false;
+            }
+            firstIteration = false;
+            EncryptNextChunk();
+        }
+        return true;
     }
 
     bool EncodeQuantum() {
@@ -810,19 +855,7 @@ public:
             firstIteration = false;
 
             if (BlobsEncrypted <= BlobsSplit) { // first we encrypt the blob (if encryption is enabled)
-                auto& blob = PutImpl.Blobs[BlobsEncrypted];
-                if (blob.AlreadyEncrypted) {
-                    ++BlobsEncrypted;
-                    Y_ABORT_UNLESS(CurrentEncryptionOffset == 0);
-                    continue;
-                }
-                const ui32 size = Min<ui32>(blob.Buffer.size() - CurrentEncryptionOffset, MaxBytesToEncryptAtOnce);
-                EncryptInplace(blob.Buffer, CurrentEncryptionOffset, size, blob.BlobId, *Info);
-                CurrentEncryptionOffset += size;
-                if (CurrentEncryptionOffset == blob.Buffer.size()) {
-                    ++BlobsEncrypted;
-                    CurrentEncryptionOffset = 0;
-                }
+                EncryptNextChunk();
             } else { // BlobsSplit < BlobsEncrypted -- then we split it
                 auto& blob = PutImpl.Blobs[BlobsSplit];
                 const auto crcMode = static_cast<TErasureType::ECrcMode>(blob.BlobId.CrcMode());
@@ -892,12 +925,15 @@ public:
     }
 
     void ResumeBootstrap() {
-        if (EncodeQuantum()) {
+        const bool done = ReduceInterpileTraffic ? EncryptQuantum() : EncodeQuantum();
+        if (!done) {
+            TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvResume, 0, SelfId(), {}, nullptr, 0));
+        } else if (ReduceInterpileTraffic) {
+            InterpileBootstrap();
+        } else {
             PutImpl.GenerateInitialRequests(LogCtx, PartSets);
             Action();
             BootstrapInProgress = false;
-        } else {
-            TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvResume, 0, SelfId(), {}, nullptr, 0));
         }
         SanityCheck();
     }

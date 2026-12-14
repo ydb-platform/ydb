@@ -25,6 +25,21 @@ struct TIndexObjectCounts {
 
 TIndexObjectCounts GetIndexObjectCounts(const NKikimrSchemeOp::TIndexCreationConfig& indexDesc);
 
+void FilterIndexTableTierIds(NKikimrSchemeOp::TPartitionConfig& config);
+
+ui64 GetHnswPostingPartitionLimit(const NSchemeShard::TSubDomainInfo& domain,
+    const NKikimrSchemeOp::TTableDescription& levelTable);
+
+// Non-prefixed HNSW posting keys are [flagged leaf id, base primary key...].
+// Explicit layouts are preserved; otherwise estimate construction memory and
+// spread partitions across populated leaf ids and existing base-key boundaries.
+void ConfigureHnswPostingPartitions(const NSchemeShard::TTableInfo::TPtr& baseTable,
+    const Ydb::Table::KMeansTreeSettings& settings, ui64 maxPartitions,
+    NKikimrSchemeOp::TTableDescription& posting);
+
+// Compact posting lists encode integer document ids and cannot represent NULL.
+bool IsCompactFulltextIndex(NKikimrSchemeOp::EIndexType indexType);
+
 // Fulltext index key columns are ordered [prefix..., text]; the text column is always last.
 // Returns the leading prefix columns (empty for a non-prefixed index).
 inline TVector<TString> GetFulltextPrefixColumns(const NProtoBuf::RepeatedPtrField<TString>& keyColumnNames) {
@@ -126,7 +141,7 @@ NKikimrSchemeOp::TTableDescription CalcFulltextRowIdSrcImplTableDesc(
     const NSchemeShard::TTableInfo::TPtr& baseTableInfo,
     const NKikimrSchemeOp::TPartitionConfig& baseTablePartitionConfig,
     const THashSet<TString>& indexDataColumns,
-    const TString& indexColumn,
+    const TVector<TString>& indexColumns,
     const NKikimrSchemeOp::TTableDescription& indexTableDesc,
     const NKikimrSchemeOp::TFulltextIndexDescription& indexDesc);
 
@@ -134,7 +149,7 @@ NKikimrSchemeOp::TTableDescription CalcFulltextRowIdSrcImplTableDesc(
     const NKikimrSchemeOp::TTableDescription& baseTableDescr,
     const NKikimrSchemeOp::TPartitionConfig& baseTablePartitionConfig,
     const THashSet<TString>& indexDataColumns,
-    const TString& indexColumn,
+    const TVector<TString>& indexColumns,
     const NKikimrSchemeOp::TTableDescription& indexTableDesc,
     const NKikimrSchemeOp::TFulltextIndexDescription& indexDesc);
 
@@ -142,15 +157,13 @@ NKikimrSchemeOp::TTableDescription CalcFulltextDocsImplTableDesc(
     const NSchemeShard::TTableInfo::TPtr& baseTableInfo,
     const NKikimrSchemeOp::TPartitionConfig& baseTablePartitionConfig,
     const THashSet<TString>& indexDataColumns,
-    const NKikimrSchemeOp::TTableDescription& indexTableDesc,
-    const NKikimrSchemeOp::TFulltextIndexDescription& indexDesc);
+    const NKikimrSchemeOp::TTableDescription& indexTableDesc);
 
 NKikimrSchemeOp::TTableDescription CalcFulltextDocsImplTableDesc(
     const NKikimrSchemeOp::TTableDescription& baseTableDescr,
     const NKikimrSchemeOp::TPartitionConfig& baseTablePartitionConfig,
     const THashSet<TString>& indexDataColumns,
-    const NKikimrSchemeOp::TTableDescription& indexTableDesc,
-    const NKikimrSchemeOp::TFulltextIndexDescription& indexDesc);
+    const NKikimrSchemeOp::TTableDescription& indexTableDesc);
 
 NKikimrSchemeOp::TTableDescription CalcFulltextDictImplTableDesc(
     const NSchemeShard::TTableInfo::TPtr& baseTableInfo,
@@ -167,16 +180,25 @@ NKikimrSchemeOp::TTableDescription CalcFulltextDictImplTableDesc(
 NKikimrSchemeOp::TTableDescription CalcFulltextStatsImplTableDesc(
     const NSchemeShard::TTableInfo::TPtr& baseTableInfo,
     const NKikimrSchemeOp::TPartitionConfig& baseTablePartitionConfig,
-    const NKikimrSchemeOp::TTableDescription& indexTableDesc);
+    const NKikimrSchemeOp::TTableDescription& indexTableDesc,
+    const TVector<TString>& prefixColumns);
 
 NKikimrSchemeOp::TTableDescription CalcFulltextStatsImplTableDesc(
     const NKikimrSchemeOp::TTableDescription& baseTableDescr,
     const NKikimrSchemeOp::TPartitionConfig& baseTablePartitionConfig,
-    const NKikimrSchemeOp::TTableDescription& indexTableDesc);
+    const NKikimrSchemeOp::TTableDescription& indexTableDesc,
+    const TVector<TString>& prefixColumns);
+
+TVector<NKikimrSchemeOp::TTableDescription> CalcIndexImplTables(
+    const NKikimrSchemeOp::TTableDescription& baseTable,
+    const NKikimrSchemeOp::TIndexCreationConfig& indexDesc);
 
 TTableColumns ExtractInfo(const NSchemeShard::TTableInfo::TPtr& tableInfo);
 TTableColumns ExtractInfo(const NKikimrSchemeOp::TTableDescription& tableDesc);
 TIndexColumns ExtractInfo(const NKikimrSchemeOp::TIndexCreationConfig& indexDesc);
+
+bool IsVirtualGeneratedIndexColumn(const NSchemeShard::TTableInfo::TPtr& tableInfo, const TString& columnName);
+bool IsVirtualGeneratedIndexColumn(const NKikimrSchemeOp::TTableDescription& tableDesc, const TString& columnName);
 
 void FillIndexTableColumns(
     const TMap<ui32, NSchemeShard::TTableInfo::TColumn>& baseTableColumns,
@@ -195,7 +217,8 @@ bool IsCompatibleKeyTypes(
     bool uniformTable,
     TString& explain);
 
-// Fulltext and JSON indexes require exactly one Int64/Int32/Uint64/Uint32 primary key column
+// Fulltext and JSON indexes without RowId require exactly one Int64/Int32/Uint64/Uint32 primary key column
+bool IsSingleIntegerPrimaryKey(const TTableColumns& baseTableColumns, const TColumnTypes& baseColumnTypes);
 bool CheckSingleIntegerPrimaryKey(
     const TTableColumns& baseTableColumns,
     const TColumnTypes& baseColumnTypes,
@@ -277,6 +300,24 @@ bool CommonCheck(const TTableDesc& tableDesc, const NKikimrSchemeOp::TIndexCreat
         return false;
     }
 
+    for (const auto& columnName : indexKeys.KeyColumns) {
+        if (IsVirtualGeneratedIndexColumn(tableDesc, columnName)) {
+            status = NKikimrScheme::EStatus::StatusInvalidParameter;
+            error = TStringBuilder() << "VIRTUAL generated column '" << columnName
+                                     << "' cannot be used as an index key";
+            return false;
+        }
+    }
+
+    for (const auto& columnName : indexKeys.DataColumns) {
+        if (IsVirtualGeneratedIndexColumn(tableDesc, columnName)) {
+            status = NKikimrScheme::EStatus::StatusInvalidParameter;
+            error = TStringBuilder() << "VIRTUAL generated column '" << columnName
+                                     << "' cannot be used as an index data column";
+            return false;
+        }
+    }
+
     if (!IsCompatibleIndex(GetIndexType(indexDesc), baseTableColumns, indexKeys, error)) {
         status = NKikimrScheme::EStatus::StatusInvalidParameter;
         return false;
@@ -290,7 +331,67 @@ bool CommonCheck(const TTableDesc& tableDesc, const NKikimrSchemeOp::TIndexCreat
 
     implTableColumns = CalcTableImplDescription(GetIndexType(indexDesc), baseTableColumns, indexKeys);
 
-    switch (GetIndexType(indexDesc)) {
+    const auto indexType = GetIndexType(indexDesc);
+
+    auto checkInvertedIndex = [&](const char* typeName) {
+        // We have already checked this in IsCompatibleIndex
+        Y_ABORT_UNLESS(indexKeys.KeyColumns.size() >= 1);
+
+        // Fulltext index key columns are [prefix..., text]; more than one key column means the
+        // index has prefix columns. Enforce the feature flag server-side so direct scheme
+        // operations or older clients cannot bypass the KQP-side check.
+        if (indexKeys.KeyColumns.size() > 1) {
+            if (!AppData()->FeatureFlags.GetEnableFulltextIndexPrefix()) {
+                status = NKikimrScheme::EStatus::StatusPreconditionFailed;
+                error = "Prefixed fulltext/json index support is disabled";
+                return false;
+            }
+
+            if (indexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance) {
+                // Old prefixed fulltext_relevance index requires updating stats in kqp/effects,
+                // but it's not implemented and won't be because the index type is EOL.
+                status = NKikimrScheme::EStatus::StatusInvalidParameter;
+                error = "Only compact prefixed fulltext indexes with relevance are supported";
+                return false;
+            }
+
+            const THashSet<TString> pkColumns{baseTableColumns.Keys.begin(), baseTableColumns.Keys.end()};
+            size_t pkIncluded = 0;
+            for (size_t i = 0; i < indexKeys.KeyColumns.size()-1; ++i) {
+                const auto& col = indexKeys.KeyColumns[i];
+                if (pkColumns.contains(col)) {
+                    pkIncluded++;
+                }
+                // Prefix columns must have types allowed for the primary key
+                Y_ABORT_UNLESS(baseColumnTypes.contains(col));
+                auto typeInfo = baseColumnTypes.at(col);
+                if (!NKikimr::IsAllowedKeyType(typeInfo)) {
+                    status = NKikimrScheme::EStatus::StatusInvalidParameter;
+                    error = TStringBuilder() << "Column " << col
+                        << " has wrong key type " << NScheme::TypeName(typeInfo);
+                    return false;
+                }
+            }
+            if (pkIncluded >= pkColumns.size()) {
+                status = NKikimrScheme::EStatus::StatusInvalidParameter;
+                error = TStringBuilder() << typeName << " index prefix must not contain all primary key columns";
+                return false;
+            }
+        }
+
+        // __ydb_row_id opt-in: when MaybeEnableFulltextRowIdMode() has set the flag,
+        // skip the single-integer-PK requirement (the doc_id is __ydb_row_id, not the PK).
+        if (!indexDesc.GetFulltextIndexDescription().GetUseRowIdAsDocId()) {
+            if (!CheckSingleIntegerPrimaryKey(baseTableColumns, baseColumnTypes, typeName, error)) {
+                status = NKikimrScheme::EStatus::StatusInvalidParameter;
+                return false;
+            }
+        }
+
+        return true;
+    };
+
+    switch (indexType) {
         case NKikimrSchemeOp::EIndexTypeGlobal:
         case NKikimrSchemeOp::EIndexTypeGlobalAsync:
         case NKikimrSchemeOp::EIndexTypeGlobalUnique:
@@ -299,7 +400,8 @@ bool CommonCheck(const TTableDesc& tableDesc, const NKikimrSchemeOp::TIndexCreat
                 return false;
             }
             break;
-        case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree: {
+        case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
+        case NKikimrSchemeOp::EIndexTypeGlobalHnsw: {
             // We have already checked this in IsCompatibleIndex
             Y_ABORT_UNLESS(indexKeys.KeyColumns.size() >= 1);
 
@@ -323,27 +425,16 @@ bool CommonCheck(const TTableDesc& tableDesc, const NKikimrSchemeOp::TIndexCreat
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance: {
-            // We have already checked this in IsCompatibleIndex
-            Y_ABORT_UNLESS(indexKeys.KeyColumns.size() >= 1);
-
-            // Fulltext index key columns are [prefix..., text]; more than one key column means the
-            // index has prefix columns. Enforce the feature flag server-side so direct scheme
-            // operations or older clients cannot bypass the KQP-side check.
-            if (indexKeys.KeyColumns.size() > 1 && !AppData()->FeatureFlags.GetEnableFulltextIndexPrefix()) {
+            if (NKikimr::NFulltext::HasSuperLemmer(indexDesc.GetFulltextIndexDescription().GetSettings())
+                && !AppData()->FeatureFlags.GetEnableSuperLemmer()) {
                 status = NKikimrScheme::EStatus::StatusPreconditionFailed;
-                error = "Fulltext index prefix columns support is disabled";
+                error = "SuperLemmer support is disabled";
                 return false;
             }
 
-            // __ydb_row_id opt-in: when MaybeEnableFulltextRowIdMode() has set the flag,
-            // skip the single-integer-PK requirement (the doc_id is __ydb_row_id, not the PK).
-            if (!indexDesc.GetFulltextIndexDescription().GetUseRowIdAsDocId()) {
-                if (!CheckSingleIntegerPrimaryKey(baseTableColumns, baseColumnTypes, "Fulltext", error)) {
-                    status = NKikimrScheme::EStatus::StatusInvalidParameter;
-                    return false;
-                }
+            if (!checkInvertedIndex("Fulltext")) {
+                return false;
             }
-
 
             // Here we only check that fulltext index columns matches table description
             // the rest will be checked in NFulltext::ValidateSettings (called separately outside of CommonCheck)
@@ -367,21 +458,7 @@ bool CommonCheck(const TTableDesc& tableDesc, const NKikimrSchemeOp::TIndexCreat
         }
         case NKikimrSchemeOp::EIndexTypeGlobalJson:
         case NKikimrSchemeOp::EIndexTypeGlobalJsonCompact: {
-            Y_ABORT_UNLESS(indexKeys.KeyColumns.size() >= 1);
-
-            // __ydb_row_id opt-in: when the rowid mode has been enabled (ClassifyFulltextRowId /
-            // MaybeEnableFulltextRowIdMode), skip the single-integer-PK requirement - the doc_id is
-            // __ydb_row_id, not the PK. Mirrors the fulltext case above.
-            if (!indexDesc.GetFulltextIndexDescription().GetUseRowIdAsDocId()) {
-                if (!CheckSingleIntegerPrimaryKey(baseTableColumns, baseColumnTypes, "JSON", error)) {
-                    status = NKikimrScheme::EStatus::StatusInvalidParameter;
-                    return false;
-                }
-            }
-
-            if (indexKeys.KeyColumns.size() != 1) {
-                status = NKikimrScheme::EStatus::StatusInvalidParameter;
-                error = TStringBuilder() << "JSON index requires exactly one key column, but " << indexKeys.KeyColumns.size() << " are requested";
+            if (!checkInvertedIndex("JSON")) {
                 return false;
             }
 
@@ -391,13 +468,15 @@ bool CommonCheck(const TTableDesc& tableDesc, const NKikimrSchemeOp::TIndexCreat
                 return false;
             }
 
-            for (const auto& column : indexKeys.KeyColumns) {
-                auto typeInfo = baseColumnTypes.at(column);
+            // Only the last key column must be Json/JsonDocument (prefix columns can be any type).
+            {
+                const auto& jsonColumn = indexKeys.KeyColumns.back();
+                auto typeInfo = baseColumnTypes.at(jsonColumn);
                 if (typeInfo.GetTypeId() != NScheme::NTypeIds::Json &&
                     typeInfo.GetTypeId() != NScheme::NTypeIds::JsonDocument)
                 {
                     status = NKikimrScheme::EStatus::StatusInvalidParameter;
-                    error = TStringBuilder() << "JSON column '" << column <<
+                    error = TStringBuilder() << "JSON column '" << jsonColumn <<
                         "' must have type 'Json' or 'JsonDocument' but got " << NScheme::TypeName(typeInfo);
                     return false;
                 }

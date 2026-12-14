@@ -158,6 +158,11 @@ struct TConfig
     bool ForceIpV6;
     bool UseHosts;
 
+    /// @brief Use https if no schema was provided in proxy url.
+    bool PreferHttps;
+
+    bool UseTLS;
+
     TDuration HostListUpdateInterval;
 
     TNode Spec;
@@ -230,6 +235,14 @@ struct TConfig
     // @brief Minimum byte size for files to undergo deduplication at upload
     i64 CacheUploadDeduplicationThreshold;
 
+    /// @brief Take a shared lock on the file cache directory during operation preparation.
+    ///
+    /// Prevents periodic cleaners from removing the cache directory between its creation and operation files upload to the cache.
+    ///
+    /// Only non-default file storages are locked.
+    /// The default one is expected to be protected on the cluster side.
+    bool LockFileStorage = false;
+
     bool MountSandboxInTmpfs;
 
     /// @brief Set upload options (e.g.) for files created by library.
@@ -291,16 +304,14 @@ struct TConfig
     /// Path to document node with cluster config for |IClient::GetDynamicConfiguration|.
     TString ConfigRemotePatchPath = "//sys/client_config";
 
-    /// Pattern for generating operation web link in |GetOperationWebInterfaceUrl|.
-    TPatchableField<TString> OperationLinkPattern = TPatchableField<TString>("operation_link_pattern", "https://yt.yandex-team.ru/{cluster_ui_host}/operations/{operation_id}");
+    /// Template for generating operation web link in |GetOperationWebInterfaceUrl|.
+    TPatchableField<TString> OperationLinkTemplate = TPatchableField<TString>("operation_link_template", "https://yt.yandex-team.ru/{cluster_ui_host}/operations/{operation_id}");
 
     /// Allow to create trace_id on client side and propogate with request
     bool EnableClientTracing = true;
 
-    /// Use a separate connection for lightweight control requests.
-    /// If this option is set to true, a separate connection is opened for lightweight requests (for example, ping_transaction).
-    /// This is needed so that important lightweight requests do not wait for heavy requests, such as file writes, to complete.
-    /// However, using this option increases the number of open TCP connections.
+    /// If true, all RPC requests share a single connection,
+    //  and the native client sends lightweight control requests via a separate multiplexing band.
     bool EnableControlMultiplexingBand = false;
 
     static bool GetBool(const char* var, bool defaultValue = false);

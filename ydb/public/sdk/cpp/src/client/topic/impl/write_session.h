@@ -21,12 +21,15 @@ class TWriteSession : public IWriteSession,
 private:
     friend class TSimpleBlockingWriteSession;
     friend class TTopicClient;
+    friend struct TProducerRetryPolicyTestHelper;
+    friend struct TWriteSessionConnectTestHelper;
 
 public:
     TWriteSession(const TWriteSessionSettings& settings,
             std::shared_ptr<TTopicClient::TImpl> client,
             std::shared_ptr<TGRpcConnectionsImpl> connections,
-            TDbDriverStatePtr dbDriverState);
+            TDbDriverStatePtr dbDriverState,
+            bool closeOnInactivePartition = false);
 
     std::optional<TWriteSessionEvent::TEvent> GetEvent(bool block = false) override;
     std::vector<TWriteSessionEvent::TEvent> GetEvents(bool block = false,
@@ -46,6 +49,7 @@ public:
                       TTransactionBase* tx = nullptr) override;
 
     NThreading::TFuture<void> WaitEvent() override;
+    NThreading::TFuture<bool> Flush() override;
 
     // Empty maybe - block till all work is done. Otherwise block at most at closeTimeout duration.
     bool Close(TDuration closeTimeout = TDuration::Max()) override;

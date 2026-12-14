@@ -1,37 +1,22 @@
 #include "ymq_proxy.h"
-
-#include <ydb/core/grpc_services/service_ymq.h>
-#include <ydb/core/grpc_services/grpc_request_proxy.h>
-#include <ydb/core/grpc_services/rpc_deferrable.h>
-#include <ydb/core/grpc_services/rpc_scheme_base.h>
-#include <ydb/core/protos/sqs.pb.h>
-#include <ydb/core/persqueue/pqtablet/partition/partition.h>
-#include <ydb/core/persqueue/public/pq_rl_helpers.h>
-#include <ydb/core/persqueue/public/write_meta/write_meta.h>
-
-#include <ydb/public/api/protos/ydb_topic.pb.h>
-#include <ydb/services/lib/actors/pq_schema_actor.h>
-#include <ydb/services/lib/sharding/sharding.h>
-#include <ydb/services/persqueue_v1/actors/persqueue_utils.h>
-
-#include <util/folder/path.h>
-#include <ydb/core/ymq/actor/auth_factory.h>
-
-#include <ydb/library/http_proxy/error/error.h>
-
-#include <ydb/services/ymq/rpc_params.h>
-
+#include "rpc_params.h"
 #include "utils.h"
-#include "ydb/core/ymq/actor/log.h"
+
+#include <ydb/core/grpc_services/rpc_deferrable.h>
+#include <ydb/core/grpc_services/service_ymq.h>
+#include <ydb/core/protos/sqs.pb.h>
+#include <ydb/core/ymq/actor/actor.h>
+#include <ydb/library/actors/core/log.h>
+#include <ydb/library/http_proxy/error/error.h>
+#include <ydb/library/services/services.pb.h>
+
+#include <yql/essentials/public/issue/yql_issue.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::SQS
 
 
 using namespace NActors;
 using namespace NKikimrClient;
-
-using grpc::Status;
-
 
 namespace NKikimr::NYmq::V1 {
 
@@ -46,7 +31,6 @@ namespace NKikimr::NYmq::V1 {
     }
 
     using namespace NGRpcService;
-    using namespace NGRpcProxy::V1;
 
     // Names of queue attributes
     static const TString APPROXIMATE_NUMBER_OF_MESSAGES = "ApproximateNumberOfMessages";
@@ -55,6 +39,7 @@ namespace NKikimr::NYmq::V1 {
     static const TString CONTENT_BASED_DEDUPLICATION = "ContentBasedDeduplication";
     static const TString CREATED_TIMESTAMP = "CreatedTimestamp";
     static const TString DELAY_SECONDS = "DelaySeconds";
+    static const TString FIFO_QUEUE = "FifoQueue";
     static const TString LAST_MODIFIED_TIMESTAMP = "LastModifiedTimestamp";
     static const TString MAXIMUM_MESSAGE_SIZE = "MaximumMessageSize";
     static const TString MESSAGE_RETENTION_PERIOD = "MessageRetentionPeriod";
@@ -133,6 +118,7 @@ namespace NKikimr::NYmq::V1 {
         , UserSid(GetMetaValue(request, USER_SID))
         , RequestId(GetMetaValue(request, REQUEST_ID))
         , SecurityToken(GetMetaValue(request, SECURITY_TOKEN))
+        , SanitizedToken(GetMetaValue(request, SANITIZED_TOKEN))
         , SourceAddress(GetMetaValue(request, SOURCE_ADDRESS))
         {
         }
@@ -154,13 +140,14 @@ namespace NKikimr::NYmq::V1 {
             request->MutableAuth()->SetUserName(CloudId);
             request->MutableAuth()->SetFolderId(FolderId);
             request->MutableAuth()->SetUserSID(UserSid);
+            request->MutableAuth()->SetSanitizedToken(SanitizedToken);
             request->MutableAuth()->SetSourceAddress(SourceAddress);
 
             if (SecurityToken) {
                 request->MutableCredentials()->SetOAuthToken(SecurityToken);
             }
 
-            auto actor = CreateProxyActionActor(sqsRequest, CreateReplyCallback(), true);
+            auto actor = NSQS::CreateProxyActionActor(sqsRequest, CreateReplyCallback(), true);
             ctx.RegisterWithSameMailbox(actor);
 
             TBase::Die(ctx);
@@ -176,6 +163,7 @@ namespace NKikimr::NYmq::V1 {
         const TString UserSid;
         const TString RequestId;
         const TString SecurityToken;
+        const TString SanitizedToken;
 
     protected:
         const TString SourceAddress;
@@ -489,6 +477,9 @@ namespace NKikimr::NYmq::V1 {
             }
             if (attrs.HasDelaySeconds()) {
                 AddAttribute(result, DELAY_SECONDS, attrs.GetDelaySeconds());
+            }
+            if (attrs.HasFifoQueue()) {
+                AddAttribute(result, FIFO_QUEUE, attrs.GetFifoQueue());
             }
             if (attrs.HasLastModifiedTimestamp()) {
                 AddAttribute(result, LAST_MODIFIED_TIMESTAMP, attrs.GetLastModifiedTimestamp());

@@ -1,10 +1,13 @@
 #include <ydb/core/statistics/ut_common/ut_common.h>
 
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
+#include <ydb/core/base/hive.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/statistics/events.h>
 #include <ydb/core/statistics/service/service.h>
+#include <ydb/core/protos/config.pb.h>
 
 #include <ydb/core/grpc_services/base/base.h>
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
@@ -21,15 +24,34 @@ namespace NStat {
 
 namespace {
 
-void PrepareTable(TTestEnv& env, const TString& tableName) {
-    CreateUniformTable(env, "Database", tableName);
+void SetMatchingWholeTableScanMaxBytes(NKikimrConfig::TStatisticsConfig* cfg, bool columnShard, ui64 value) {
+    if (columnShard) {
+        cfg->SetAnalyzeColumnTableWholeTableScanMaxBytes(value);
+    } else {
+        cfg->SetAnalyzeRowTableWholeTableScanMaxBytes(value);
+    }
 }
 
-} // namespace
+void SetOtherWholeTableScanMaxBytes(NKikimrConfig::TStatisticsConfig* cfg, bool columnShard, ui64 value) {
+    if (columnShard) {
+        cfg->SetAnalyzeRowTableWholeTableScanMaxBytes(value);
+    } else {
+        cfg->SetAnalyzeColumnTableWholeTableScanMaxBytes(value);
+    }
+}
+
+TTableInfo PrepareFourShardTable(TTestEnv& env, bool columnShard) {
+    if (columnShard) {
+        return PrepareColumnTable(env, "Database", "Table", /*shardCount=*/4);
+    }
+    return PrepareUniformTableWithData(env, "Database", "Table");
+}
+
+} // anonymous namespace
 
 Y_UNIT_TEST_SUITE(AnalyzeOpList) {
 
-    Y_UNIT_TEST(ListEmpty) {
+    Y_UNIT_TEST_TWIN(ListEmpty, ColumnShard) {
         TTestEnv env(1, 1);
         auto& runtime = *env.GetServer().GetRuntime();
         CreateDatabase(env, "Database");
@@ -42,25 +64,70 @@ Y_UNIT_TEST_SUITE(AnalyzeOpList) {
         UNIT_ASSERT_VALUES_EQUAL(result.GetNextPageToken(), "");
     }
 
-    Y_UNIT_TEST(ListAfterAnalyze) {
+    Y_UNIT_TEST(RejectDuplicateTablePaths) {
         TTestEnv env(1, 1);
         auto& runtime = *env.GetServer().GetRuntime();
         CreateDatabase(env, "Database");
-        PrepareTable(env, "Table");
+        const auto table = CreateEmptyTable(env, "Database", "T", false);
+        const auto sender = runtime.AllocateEdgeActor();
+        auto request = MakeAnalyzeRequest({table.PathId, table.PathId}, "repeated", "/Root/Database");
+        runtime.SendToPipe(table.SaTabletId, sender, request.release());
+        const auto reply = runtime.GrabEdgeEventRethrow<TEvStatistics::TEvAnalyzeResponse>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NKikimrStat::TEvAnalyzeResponse::STATUS_ERROR);
+        UNIT_ASSERT_VALUES_EQUAL(TestListAnalyzeOps(runtime, table.SaTabletId, "/Root/Database").EntriesSize(), 0);
+    }
 
-        ui64 saTabletId;
-        auto pathId = ResolvePathId(runtime, "/Root/Database/Table", nullptr, &saTabletId);
+    Y_UNIT_TEST_TWIN(MultiTableFailureStopsSiblings, ColumnShard) {
+        TTestEnv env(1, 1, false, [](Tests::TServerSettings& settings) {
+            settings.AppConfig->MutableStatisticsConfig()->SetAnalyzeMaxTablesInFlight(3);
+        });
+        auto& runtime = *env.GetServer().GetRuntime();
+        CreateDatabase(env, "Database");
+        const auto a = CreateEmptyTable(env, "Database", "A", ColumnShard);
+        const auto b = CreateEmptyTable(env, "Database", "B", ColumnShard);
+        const auto c = CreateEmptyTable(env, "Database", "C", ColumnShard);
+        WaitForSchemeShardStatsUpdate(runtime, a.PathId.OwnerId, true);
+        const auto group = runtime.AllocateEdgeActor();
+        const auto other = runtime.AllocateEdgeActor();
+
+        using TResult = TEvStatistics::TEvAnalyzeActorResult;
+        TBlockEvents<TResult> results(runtime, [](const auto& ev) { return ev->Get()->Final; });
+        runtime.SendToPipe(a.SaTabletId, group,
+            MakeAnalyzeRequest({a.PathId, b.PathId}, "group", "/Root/Database").release());
+        runtime.WaitFor("both tables in the group", [&] { return results.size() == 2; }, TDuration::Seconds(30));
+        runtime.SendToPipe(a.SaTabletId, other,
+            MakeAnalyzeRequest({c.PathId}, "other", "/Root/Database").release());
+        runtime.WaitFor("independent table", [&] { return results.size() == 3; }, TDuration::Seconds(30));
+
+        results.front()->Get()->Status = TResult::EStatus::InternalError;
+        results.front()->Get()->Issues.AddIssue(NYql::TIssue("injected scan failure"));
+        results.Unblock(1);
+        auto failure = runtime.GrabEdgeEventRethrow<TEvStatistics::TEvAnalyzeResponse>(group);
+        UNIT_ASSERT_VALUES_EQUAL(failure->Get()->Record.GetStatus(), NKikimrStat::TEvAnalyzeResponse::STATUS_ERROR);
+        results.Stop().Unblock();
+        auto success = runtime.GrabEdgeEventRethrow<TEvStatistics::TEvAnalyzeResponse>(other);
+        UNIT_ASSERT_VALUES_EQUAL(success->Get()->Record.GetStatus(), NKikimrStat::TEvAnalyzeResponse::STATUS_SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(
+            TestGetAnalyzeOp(runtime, a.SaTabletId, "/Root/Database", "group").GetAnalyzeOperation().GetState(),
+            Ydb::Table::AnalyzeState::STATE_FAILED);
+        UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TEvStatistics::TEvAnalyzeResponse>(group, TDuration::Seconds(1)));
+    }
+
+    Y_UNIT_TEST_TWIN(ListAfterAnalyze, ColumnShard) {
+        TTestEnv env(1, 1);
+        auto& runtime = *env.GetServer().GetRuntime();
+        CreateDatabase(env, "Database");
+        const auto tableInfo = PrepareTable(env, "Database", "Table", ColumnShard);
 
         const TString opId = "op1";
-        TAnalyzedTable analyzedTable(pathId);
+        TAnalyzedTable analyzedTable(tableInfo.PathId);
         auto req = MakeAnalyzeRequest({analyzedTable}, opId, "/Root/Database");
-        // Set path in the table proto
-        req->Record.MutableTables(0)->SetPath("/Root/Database/Table");
+        req->Record.MutableTables(0)->SetPath(tableInfo.Path);
         auto sender = runtime.AllocateEdgeActor();
-        runtime.SendToPipe(saTabletId, sender, req.release());
+        runtime.SendToPipe(tableInfo.SaTabletId, sender, req.release());
         runtime.GrabEdgeEventRethrow<TEvStatistics::TEvAnalyzeResponse>(sender);
 
-        auto result = TestListAnalyzeOps(runtime, saTabletId, "/Root/Database");
+        auto result = TestListAnalyzeOps(runtime, tableInfo.SaTabletId, "/Root/Database");
         UNIT_ASSERT_GE(result.EntriesSize(), 1);
         bool found = false;
         for (int i = 0; i < (int)result.EntriesSize(); ++i) {
@@ -74,7 +141,7 @@ Y_UNIT_TEST_SUITE(AnalyzeOpList) {
         UNIT_ASSERT_C(found, "Operation not found in list");
     }
 
-    Y_UNIT_TEST(ListUnknownDb) {
+    Y_UNIT_TEST_TWIN(ListUnknownDb, ColumnShard) {
         TTestEnv env(1, 1);
         auto& runtime = *env.GetServer().GetRuntime();
         CreateDatabase(env, "Database");
@@ -86,7 +153,7 @@ Y_UNIT_TEST_SUITE(AnalyzeOpList) {
         TestListAnalyzeOps(runtime, saTabletId, "", 100, {}, Ydb::StatusIds::BAD_REQUEST);
     }
 
-    Y_UNIT_TEST(FeatureFlagOff) {
+    Y_UNIT_TEST_TWIN(FeatureFlagOff, ColumnShard) {
         const TString opId = "opOff";
         TTestEnv env(1, 1, /*useRealThreads=*/false,
             [](Tests::TServerSettings& settings) {
@@ -94,20 +161,17 @@ Y_UNIT_TEST_SUITE(AnalyzeOpList) {
             });
         auto& runtime = *env.GetServer().GetRuntime();
         CreateDatabase(env, "Database");
-        PrepareTable(env, "Table");
+        const auto tableInfo = PrepareTable(env, "Database", "Table", ColumnShard);
 
-        ui64 saTabletId;
-        auto pathId = ResolvePathId(runtime, "/Root/Database/Table", nullptr, &saTabletId);
+        Analyze(runtime, tableInfo.SaTabletId, {{tableInfo.PathId}}, opId, "/Root/Database");
 
-        Analyze(runtime, saTabletId, {{pathId}}, opId, "/Root/Database");
-
-        TestListAnalyzeOps(runtime, saTabletId, "/Root/Database", 100, {},
+        TestListAnalyzeOps(runtime, tableInfo.SaTabletId, "/Root/Database", 100, {},
             Ydb::StatusIds::UNSUPPORTED);
-        TestGetAnalyzeOp(runtime, saTabletId, "/Root/Database", opId,
+        TestGetAnalyzeOp(runtime, tableInfo.SaTabletId, "/Root/Database", opId,
             Ydb::StatusIds::UNSUPPORTED);
-        TestCancelAnalyzeOp(runtime, saTabletId, "/Root/Database", opId,
+        TestCancelAnalyzeOp(runtime, tableInfo.SaTabletId, "/Root/Database", opId,
             Ydb::StatusIds::UNSUPPORTED);
-        TestForgetAnalyzeOp(runtime, saTabletId, "/Root/Database", opId,
+        TestForgetAnalyzeOp(runtime, tableInfo.SaTabletId, "/Root/Database", opId,
             Ydb::StatusIds::UNSUPPORTED);
 
         // Turn the flag back on so the Get handler proceeds to the lookup, then verify
@@ -116,11 +180,11 @@ Y_UNIT_TEST_SUITE(AnalyzeOpList) {
         for (ui32 nodeIdx = 0; nodeIdx < runtime.GetNodeCount(); ++nodeIdx) {
             runtime.GetAppData(nodeIdx).FeatureFlags.SetEnableAnalyzeLongRunningOperation(true);
         }
-        TestGetAnalyzeOp(runtime, saTabletId, "/Root/Database", opId,
+        TestGetAnalyzeOp(runtime, tableInfo.SaTabletId, "/Root/Database", opId,
             Ydb::StatusIds::NOT_FOUND);
     }
 
-    Y_UNIT_TEST(GetNotFound) {
+    Y_UNIT_TEST_TWIN(GetNotFound, ColumnShard) {
         TTestEnv env(1, 1);
         auto& runtime = *env.GetServer().GetRuntime();
         CreateDatabase(env, "Database");
@@ -133,23 +197,20 @@ Y_UNIT_TEST_SUITE(AnalyzeOpList) {
             Ydb::StatusIds::NOT_FOUND);
     }
 
-    Y_UNIT_TEST(AnalyzeSameOpIdDifferentDb) {
+    Y_UNIT_TEST_TWIN(AnalyzeSameOpIdDifferentDb, ColumnShard) {
         TTestEnv env(1, 1);
         auto& runtime = *env.GetServer().GetRuntime();
         CreateDatabase(env, "Database");
-        PrepareTable(env, "Table");
-
-        ui64 saTabletId;
-        auto pathId = ResolvePathId(runtime, "/Root/Database/Table", nullptr, &saTabletId);
+        const auto tableInfo = PrepareTable(env, "Database", "Table", ColumnShard);
 
         const TString sharedOpId = "opSame";
         const TString firstDb = "/Root/Database";
         const TString secondDb = "/Root/OtherTenant";
 
         // First analyze runs to completion → STATE_DONE in firstDb history.
-        Analyze(runtime, saTabletId, {{pathId}}, sharedOpId, firstDb);
+        Analyze(runtime, tableInfo.SaTabletId, {{tableInfo.PathId}}, sharedOpId, firstDb);
         {
-            auto result = TestGetAnalyzeOp(runtime, saTabletId, firstDb, sharedOpId);
+            auto result = TestGetAnalyzeOp(runtime, tableInfo.SaTabletId, firstDb, sharedOpId);
             UNIT_ASSERT_VALUES_EQUAL_C(
                 result.GetAnalyzeOperation().GetState(),
                 Ydb::Table::AnalyzeState::STATE_DONE,
@@ -160,25 +221,25 @@ Y_UNIT_TEST_SUITE(AnalyzeOpList) {
         // entry collides on opId but lives under a different database; TxAnalyze
         // must drop the older entry rather than replaying its cached terminal
         // response (which would belong to firstDb, not secondDb).
-        TAnalyzedTable analyzedTable(pathId);
+        TAnalyzedTable analyzedTable(tableInfo.PathId);
         auto req = MakeAnalyzeRequest({analyzedTable}, sharedOpId, secondDb);
-        req->Record.MutableTables(0)->SetPath("/Root/Database/Table");
+        req->Record.MutableTables(0)->SetPath(tableInfo.Path);
         auto sender = runtime.AllocateEdgeActor();
-        runtime.SendToPipe(saTabletId, sender, req.release());
+        runtime.SendToPipe(tableInfo.SaTabletId, sender, req.release());
         // Drain enough simulated time for the TxAnalyze to commit (the second
         // operation may or may not run a full traversal — we only care about the
         // collision resolution, not the analysis itself).
         runtime.SimulateSleep(TDuration::MilliSeconds(100));
 
         // The first entry (firstDb) was replaced: Get under firstDb is now NOT_FOUND.
-        TestGetAnalyzeOp(runtime, saTabletId, firstDb, sharedOpId,
+        TestGetAnalyzeOp(runtime, tableInfo.SaTabletId, firstDb, sharedOpId,
             Ydb::StatusIds::NOT_FOUND);
 
         // The new entry is present under secondDb (state is whatever the active
         // schedule produced — at minimum it must not be the cached DONE response
         // from the firstDb operation; we'd see that as STATE_DONE here if the
         // replay path had fired).
-        auto result = TestGetAnalyzeOp(runtime, saTabletId, secondDb, sharedOpId);
+        auto result = TestGetAnalyzeOp(runtime, tableInfo.SaTabletId, secondDb, sharedOpId);
         const auto state = result.GetAnalyzeOperation().GetState();
         UNIT_ASSERT_C(
             state == Ydb::Table::AnalyzeState::STATE_ENQUEUED ||
@@ -189,20 +250,17 @@ Y_UNIT_TEST_SUITE(AnalyzeOpList) {
                 << (int)state);
     }
 
-    Y_UNIT_TEST(ListTerminalHistory) {
+    Y_UNIT_TEST_TWIN(ListTerminalHistory, ColumnShard) {
         TTestEnv env(1, 1);
         auto& runtime = *env.GetServer().GetRuntime();
         CreateDatabase(env, "Database");
-        PrepareTable(env, "Table");
-
-        ui64 saTabletId;
-        auto pathId = ResolvePathId(runtime, "/Root/Database/Table", nullptr, &saTabletId);
+        const auto tableInfo = PrepareTable(env, "Database", "Table", ColumnShard);
 
         // Run a full analyze and wait for completion
-        Analyze(runtime, saTabletId, {{pathId}}, "opHistory", "/Root/Database");
+        Analyze(runtime, tableInfo.SaTabletId, {{tableInfo.PathId}}, "opHistory", "/Root/Database");
 
         // Should still be listed as DONE
-        auto result = TestListAnalyzeOps(runtime, saTabletId, "/Root/Database");
+        auto result = TestListAnalyzeOps(runtime, tableInfo.SaTabletId, "/Root/Database");
         bool foundDone = false;
         for (int i = 0; i < (int)result.EntriesSize(); ++i) {
             const auto& entry = result.GetEntries(i);
@@ -221,21 +279,18 @@ Y_UNIT_TEST_SUITE(AnalyzeOpList) {
         UNIT_ASSERT_C(foundDone, "DONE operation not found in history");
     }
 
-    Y_UNIT_TEST(ProgressAfterDone) {
+    Y_UNIT_TEST_TWIN(ProgressAfterDone, ColumnShard) {
         // After analyze completes, the operation is visible as DONE with progress = 100.
         // Note: TEvAnalyzeActorProgress is a local event (not serializable over pipe),
         // so progress field testing is done via the full end-to-end analyze flow here.
         TTestEnv env(1, 1);
         auto& runtime = *env.GetServer().GetRuntime();
         CreateDatabase(env, "Database");
-        PrepareTable(env, "Table");
+        const auto tableInfo = PrepareTable(env, "Database", "Table", ColumnShard);
 
-        ui64 saTabletId;
-        auto pathId = ResolvePathId(runtime, "/Root/Database/Table", nullptr, &saTabletId);
+        Analyze(runtime, tableInfo.SaTabletId, {{tableInfo.PathId}}, "opProgress", "/Root/Database");
 
-        Analyze(runtime, saTabletId, {{pathId}}, "opProgress", "/Root/Database");
-
-        auto result = TestGetAnalyzeOp(runtime, saTabletId, "/Root/Database", "opProgress");
+        auto result = TestGetAnalyzeOp(runtime, tableInfo.SaTabletId, "/Root/Database", "opProgress");
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Ydb::StatusIds::SUCCESS,
             result.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL_C(
@@ -250,16 +305,16 @@ Y_UNIT_TEST_SUITE(AnalyzeOpList) {
             "DonePaths should equal Paths after completion");
     }
 
-    Y_UNIT_TEST(ProgressIntermediateColumnShards) {
-        // For a column table with several shards the AnalyzeActor reports progress
-        // to the Statistics Aggregator as each shard's scan completes. Verify that
-        // intermediate progress (0 < ShardsDone < ShardsTotal) is reflected by
-        // GetAnalyzeOperation while the analyze is still in flight.
-        constexpr int kShardCount = 4;
-        TTestEnv env(1, 1);
+    Y_UNIT_TEST_TWIN(ProgressIntermediate, ColumnShard) {
+        // Threshold 0: per-shard (column) or per-range (row) scans so progress is visible.
+        TTestEnv env(1, 1, /*useRealThreads=*/false,
+            [](Tests::TServerSettings& settings) {
+                SetMatchingWholeTableScanMaxBytes(
+                    settings.AppConfig->MutableStatisticsConfig(), ColumnShard, 0);
+            });
         auto& runtime = *env.GetServer().GetRuntime();
         CreateDatabase(env, "Database");
-        auto tableInfo = PrepareColumnTable(env, "Database", "Table", kShardCount);
+        const auto tableInfo = PrepareFourShardTable(env, ColumnShard);
 
         const ui64 saTabletId = tableInfo.SaTabletId;
         const TPathId pathId = tableInfo.PathId;
@@ -269,13 +324,12 @@ Y_UNIT_TEST_SUITE(AnalyzeOpList) {
         // from the AnalyzeActor to the Statistics Aggregator.
         TBlockEvents<TEvStatistics::TEvAnalyzeActorResult> blockResult(runtime);
 
-        // Allow progress events with ShardsDone in {0, 1, 2}; block ShardsDone >= 3.
-        // Once a (4, >=3) event is observed (blocked), the SA has already processed
-        // the prior (4, 0), (4, 1), (4, 2) events from the AnalyzeActor's mailbox
-        // and stored ShardsDone = 2.
+        // Block progress events at or above the cap (shardsTotal - 1) so the SA
+        // stores the last unblocked ShardsDone value while the analyze is mid-flight.
+        constexpr ui32 blockThreshold = 3;
         TBlockEvents<TEvStatistics::TEvAnalyzeActorProgress> blockHigh(runtime,
             [](auto& ev) {
-                return ev->Get()->ShardsDone >= 3;
+                return ev->Get()->ShardsDone >= blockThreshold;
             });
 
         TAnalyzedTable analyzedTable(pathId);
@@ -284,8 +338,8 @@ Y_UNIT_TEST_SUITE(AnalyzeOpList) {
         auto sender = runtime.AllocateEdgeActor();
         runtime.SendToPipe(saTabletId, sender, req.release());
 
-        // Wait until the AnalyzeActor has tried to report ShardsDone >= 3.
-        runtime.WaitFor("intermediate progress reported",
+        // Wait until the AnalyzeActor has tried to report ShardsDone >= blockThreshold.
+        runtime.WaitFor("progress reported",
             [&]{ return !blockHigh.empty(); });
 
         auto result = TestGetAnalyzeOp(runtime, saTabletId, "/Root/Database", opId);
@@ -296,8 +350,7 @@ Y_UNIT_TEST_SUITE(AnalyzeOpList) {
         UNIT_ASSERT_VALUES_EQUAL_C(op.GetState(),
             Ydb::Table::AnalyzeState::STATE_IN_PROGRESS,
             "Expected STATE_IN_PROGRESS while analyze is mid-flight");
-        // Internally the SA stored shardsDone=2 out of shardsTotal=4 → 50% progress.
-        // The shard counters are not part of the public API; only progress is.
+        // 4 shards/subranges, 2 done → 50%.
         UNIT_ASSERT_DOUBLES_EQUAL(op.GetProgress(), 50.0f, 0.01f);
         // The active table appears in InProgressPaths while traversal is running.
         UNIT_ASSERT_VALUES_EQUAL(op.InProgressPathsSize(), 1);
@@ -305,20 +358,104 @@ Y_UNIT_TEST_SUITE(AnalyzeOpList) {
         UNIT_ASSERT_VALUES_EQUAL(op.DonePathsSize(), 0);
     }
 
-    Y_UNIT_TEST(ForgetTerminal) {
+    Y_UNIT_TEST_TWIN(SmallTableWholeTableScan, ColumnShard) {
+        // Default 10 GiB threshold: one whole-table scan, no Hive. Other type's knob is 0.
+        TTestEnv env(1, 1, /*useRealThreads=*/false,
+            [](Tests::TServerSettings& settings) {
+                SetOtherWholeTableScanMaxBytes(
+                    settings.AppConfig->MutableStatisticsConfig(), ColumnShard, 0);
+            });
+        auto& runtime = *env.GetServer().GetRuntime();
+        CreateDatabase(env, "Database");
+        const auto tableInfo = PrepareFourShardTable(env, ColumnShard);
+        WaitForSchemeShardStatsUpdate(runtime, tableInfo.PathId.OwnerId, /*requireFull=*/true);
+
+        ui32 hiveDistributionRequests = 0;
+        auto observer = runtime.AddObserver<TEvHive::TEvRequestTabletDistribution>(
+            [&](auto&) { ++hiveDistributionRequests; });
+
+        Analyze(runtime, tableInfo.SaTabletId, {{tableInfo.PathId}}, "opWhole", "/Root/Database");
+
+        UNIT_ASSERT_VALUES_EQUAL(hiveDistributionRequests, 0);
+        ValidateStatistics(runtime, tableInfo.PathId);
+    }
+
+    Y_UNIT_TEST_TWIN(PerShardOrRangeScanWhenSizeUnknown, ColumnShard) {
+        // Missing BytesSize must not be treated as 0 (small); use partitioned scans.
         TTestEnv env(1, 1);
         auto& runtime = *env.GetServer().GetRuntime();
         CreateDatabase(env, "Database");
-        PrepareTable(env, "Table");
 
-        ui64 saTabletId;
-        auto pathId = ResolvePathId(runtime, "/Root/Database/Table", nullptr, &saTabletId);
+        bool reportZeroBytes = false;
+        auto overrideBytesSize = runtime.AddObserver<TEvStatistics::TEvSchemeShardStats>(
+            [&](auto& ev) {
+                NKikimrStat::TSchemeShardStats statRecord;
+                if (!statRecord.ParseFromString(ev->Get()->Record.GetStats())) {
+                    return;
+                }
+                for (auto& entry : *statRecord.MutableEntries()) {
+                    if (reportZeroBytes) {
+                        entry.SetBytesSize(0);
+                    } else {
+                        entry.ClearBytesSize();
+                    }
+                }
+                TString stats;
+                UNIT_ASSERT(statRecord.SerializeToString(&stats));
+                ev->Get()->Record.SetStats(stats);
+            });
 
-        Analyze(runtime, saTabletId, {{pathId}}, "opForget", "/Root/Database");
+        const auto tableInfo = PrepareFourShardTable(env, ColumnShard);
+        WaitForSchemeShardStatsUpdate(runtime, tableInfo.PathId.OwnerId, /*requireFull=*/true);
+
+        ui32 hiveDistributionRequests = 0;
+        auto observer = runtime.AddObserver<TEvHive::TEvRequestTabletDistribution>(
+            [&](auto&) { ++hiveDistributionRequests; });
+
+        Analyze(runtime, tableInfo.SaTabletId, {{tableInfo.PathId}}, "opUnknownSize", "/Root/Database");
+
+        UNIT_ASSERT_GT(hiveDistributionRequests, 0);
+        ValidateStatistics(runtime, tableInfo.PathId);
+
+        // A later report with an explicit zero must replace the cached unknown size.
+        reportZeroBytes = true;
+        WaitForSchemeShardStatsUpdate(runtime, tableInfo.PathId.OwnerId, /*requireFull=*/true);
+        hiveDistributionRequests = 0;
+        Analyze(runtime, tableInfo.SaTabletId, {{tableInfo.PathId}}, "opZeroSize", "/Root/Database");
+        UNIT_ASSERT_VALUES_EQUAL(hiveDistributionRequests, 0);
+    }
+
+    Y_UNIT_TEST_TWIN(PerShardOrRangeScanWhenThresholdDisabled, ColumnShard) {
+        TTestEnv env(1, 1, /*useRealThreads=*/false,
+            [](Tests::TServerSettings& settings) {
+                SetMatchingWholeTableScanMaxBytes(
+                    settings.AppConfig->MutableStatisticsConfig(), ColumnShard, 0);
+            });
+        auto& runtime = *env.GetServer().GetRuntime();
+        CreateDatabase(env, "Database");
+        const auto tableInfo = PrepareFourShardTable(env, ColumnShard);
+
+        ui32 hiveDistributionRequests = 0;
+        auto observer = runtime.AddObserver<TEvHive::TEvRequestTabletDistribution>(
+            [&](auto&) { ++hiveDistributionRequests; });
+
+        Analyze(runtime, tableInfo.SaTabletId, {{tableInfo.PathId}}, "opPerShard", "/Root/Database");
+
+        UNIT_ASSERT_GT(hiveDistributionRequests, 0);
+        ValidateStatistics(runtime, tableInfo.PathId);
+    }
+
+    Y_UNIT_TEST_TWIN(ForgetTerminal, ColumnShard) {
+        TTestEnv env(1, 1);
+        auto& runtime = *env.GetServer().GetRuntime();
+        CreateDatabase(env, "Database");
+        const auto tableInfo = PrepareTable(env, "Database", "Table", ColumnShard);
+
+        Analyze(runtime, tableInfo.SaTabletId, {{tableInfo.PathId}}, "opForget", "/Root/Database");
 
         // Should be listed
         {
-            auto result = TestListAnalyzeOps(runtime, saTabletId, "/Root/Database");
+            auto result = TestListAnalyzeOps(runtime, tableInfo.SaTabletId, "/Root/Database");
             bool found = false;
             for (int i = 0; i < (int)result.EntriesSize(); ++i) {
                 if (result.GetEntries(i).GetOperationId() == "opForget") {
@@ -330,38 +467,35 @@ Y_UNIT_TEST_SUITE(AnalyzeOpList) {
         }
 
         // Forget it
-        TestForgetAnalyzeOp(runtime, saTabletId, "/Root/Database", "opForget");
+        TestForgetAnalyzeOp(runtime, tableInfo.SaTabletId, "/Root/Database", "opForget");
 
         // Should be gone
-        TestGetAnalyzeOp(runtime, saTabletId, "/Root/Database", "opForget",
+        TestGetAnalyzeOp(runtime, tableInfo.SaTabletId, "/Root/Database", "opForget",
             Ydb::StatusIds::NOT_FOUND);
     }
 
-    Y_UNIT_TEST(CancelDone) {
+    Y_UNIT_TEST_TWIN(CancelDone, ColumnShard) {
         // Cancelling an already-done operation is idempotent (returns SUCCESS).
         TTestEnv env(1, 1);
         auto& runtime = *env.GetServer().GetRuntime();
         CreateDatabase(env, "Database");
-        PrepareTable(env, "Table");
+        const auto tableInfo = PrepareTable(env, "Database", "Table", ColumnShard);
 
-        ui64 saTabletId;
-        auto pathId = ResolvePathId(runtime, "/Root/Database/Table", nullptr, &saTabletId);
-
-        Analyze(runtime, saTabletId, {{pathId}}, "opCancel", "/Root/Database");
+        Analyze(runtime, tableInfo.SaTabletId, {{tableInfo.PathId}}, "opCancel", "/Root/Database");
 
         // Operation should be DONE; cancelling it returns SUCCESS (idempotent)
-        TestCancelAnalyzeOp(runtime, saTabletId, "/Root/Database", "opCancel",
+        TestCancelAnalyzeOp(runtime, tableInfo.SaTabletId, "/Root/Database", "opCancel",
             Ydb::StatusIds::SUCCESS);
 
         // State should still be DONE
-        auto result = TestGetAnalyzeOp(runtime, saTabletId, "/Root/Database", "opCancel");
+        auto result = TestGetAnalyzeOp(runtime, tableInfo.SaTabletId, "/Root/Database", "opCancel");
         UNIT_ASSERT_VALUES_EQUAL_C(
             result.GetAnalyzeOperation().GetState(),
             Ydb::Table::AnalyzeState::STATE_DONE,
             "Cancel of DONE op should not change state");
     }
 
-    Y_UNIT_TEST(CancelAndForgetNonTerminal) {
+    Y_UNIT_TEST_TWIN(CancelAndForgetNonTerminal, ColumnShard) {
         //   * One active op (IN_PROGRESS) held mid-flight by blocking the SA-internal
         //     per-table result.
         //   * One queued op (ENQUEUED) that can't start while the active one runs.
@@ -369,17 +503,13 @@ Y_UNIT_TEST_SUITE(AnalyzeOpList) {
         //     1. Forget on the IN_PROGRESS op  -> PRECONDITION_FAILED.
         //     2. Forget on the ENQUEUED op     -> PRECONDITION_FAILED.
         //     3. Cancel the ENQUEUED op        -> SUCCESS, immediately STATE_CANCELLED
-        //        (TxAnalyzeOpCancel::Execute: not active -> marks finished inline).
         //        The active op must remain IN_PROGRESS.
-        //     4. Cancel the IN_PROGRESS op     -> SUCCESS synchronously; the state
-        //        flip is deferred via DispatchFinishTraversalTx which marks the op
-        //        STATE_CANCELLED and poisons the SA-internal AnalyzeActor via
-        //        ResetTraversalState. Verified by polling Get until STATE_CANCELLED.
-        constexpr int kShardCount = 4;
+        //     4. Cancel the IN_PROGRESS op and deliver its delayed result. Its
+        //        terminal state must remain STATE_CANCELLED.
         TTestEnv env(1, 1);
         auto& runtime = *env.GetServer().GetRuntime();
         CreateDatabase(env, "Database");
-        auto tableInfo = PrepareColumnTable(env, "Database", "Table", kShardCount);
+        const auto tableInfo = PrepareTable(env, "Database", "Table", ColumnShard);
 
         const ui64 saTabletId = tableInfo.SaTabletId;
         const TPathId pathId = tableInfo.PathId;
@@ -399,8 +529,7 @@ Y_UNIT_TEST_SUITE(AnalyzeOpList) {
         runtime.WaitFor("active AnalyzeActor running",
             [&]{ return !blockResult.empty(); });
 
-        // Submit op2 — TxScheduleTraversal is a no-op because TraversalPathId is
-        // already set for op1, so op2 sits in ForceTraversals as STATE_ENQUEUED.
+        // The active traversal owns this path, so op2 stays queued.
         {
             auto req = MakeAnalyzeRequest({analyzedTable}, queuedOpId, "/Root/Database");
             req->Record.MutableTables(0)->SetPath(tableInfo.Path);
@@ -460,31 +589,12 @@ Y_UNIT_TEST_SUITE(AnalyzeOpList) {
             Ydb::Table::AnalyzeState::STATE_IN_PROGRESS,
             "active op must remain IN_PROGRESS after a queued sibling is cancelled");
 
-        // (4) Cancel active op: SUCCESS synchronously, but the state flip is
-        // deferred via DispatchFinishTraversalTx. Unblock the analyze result so
-        // the poisoned AnalyzeActor can finish tearing down, then poll until
-        // STATE_CANCELLED is observed. DONE must never be observed.
-        TestCancelAnalyzeOp(runtime, saTabletId, "/Root/Database", activeOpId,
-            Ydb::StatusIds::SUCCESS);
-        blockResult.Unblock();
-        blockResult.Stop();
-
-        bool foundCancelled = false;
-        for (int i = 0; i < 60 && !foundCancelled; ++i) {
-            const auto state =
-                TestGetAnalyzeOp(runtime, saTabletId, "/Root/Database", activeOpId)
-                    .GetAnalyzeOperation().GetState();
-            UNIT_ASSERT_VALUES_UNEQUAL_C(
-                state, Ydb::Table::AnalyzeState::STATE_DONE,
-                "cancelled active op must not transition to DONE");
-            if (state == Ydb::Table::AnalyzeState::STATE_CANCELLED) {
-                foundCancelled = true;
-                break;
-            }
-            runtime.SimulateSleep(TDuration::MilliSeconds(100));
-        }
-        UNIT_ASSERT_C(foundCancelled,
-            "cancelled active op did not transition to STATE_CANCELLED");
+        // Cancellation commits before its response. A delayed result must not undo it.
+        TestCancelAnalyzeOp(runtime, saTabletId, "/Root/Database", activeOpId, Ydb::StatusIds::SUCCESS);
+        blockResult.Stop().Unblock();
+        UNIT_ASSERT_VALUES_EQUAL(
+            TestGetAnalyzeOp(runtime, saTabletId, "/Root/Database", activeOpId).GetAnalyzeOperation().GetState(),
+            Ydb::Table::AnalyzeState::STATE_CANCELLED);
     }
 
     Y_UNIT_TEST(ListAnalyzeNoStatisticsAggregator) {

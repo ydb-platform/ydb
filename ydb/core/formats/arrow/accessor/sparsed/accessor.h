@@ -44,7 +44,7 @@ private:
             , Size(size)
             , IsDefault(defaultFlag)
         {
-            AFL_VERIFY(Size);
+            YDB_LOG_VERIFY(Size);
         }
 
         bool operator<(const TInternalChunkInfo& item) const {
@@ -58,12 +58,12 @@ private:
     TSparsedArrayChunk(const ui32 recordsCount, const TSparsedArrayChunk& original)
         : TSparsedArrayChunk(original)
     {
-        AFL_VERIFY(!original.GetNotDefaultRecordsCount());
+        YDB_LOG_VERIFY(!original.GetNotDefaultRecordsCount());
         RecordsCount = recordsCount;
-        AFL_VERIFY(RemapExternalToInternal.size() == 1);
-        AFL_VERIFY(RemapExternalToInternal[0].GetStartExt() == 0);
-        AFL_VERIFY(RemapExternalToInternal[0].GetStartInt() == 0);
-        AFL_VERIFY(RemapExternalToInternal[0].GetIsDefault());
+        YDB_LOG_VERIFY(RemapExternalToInternal.size() == 1);
+        YDB_LOG_VERIFY(RemapExternalToInternal[0].GetStartExt() == 0);
+        YDB_LOG_VERIFY(RemapExternalToInternal[0].GetStartInt() == 0);
+        YDB_LOG_VERIFY(RemapExternalToInternal[0].GetIsDefault());
         RemapExternalToInternal[0] = TInternalChunkInfo(0, 0, recordsCount, true);
     }
 
@@ -83,6 +83,15 @@ public:
         }
         for (; prevIndex < RecordsCount; ++prevIndex) {
             visitor(DefaultsArray);
+        }
+    }
+
+    void VisitDistinctValues(const IChunkedArray::TValuesSimpleVisitor& visitor) const {
+        if (GetNotDefaultRecordsCount() < GetRecordsCount()) {
+            visitor(DefaultsArray);
+        }
+        if (GetNotDefaultRecordsCount()) {
+            visitor(ColValue);
         }
     }
 
@@ -115,7 +124,7 @@ public:
         if (!!DefaultValue) {
             return ColValue->null_count();
         } else {
-            AFL_VERIFY(GetNotDefaultRecordsCount() <= GetRecordsCount());
+            YDB_LOG_VERIFY(GetNotDefaultRecordsCount() <= GetRecordsCount());
             return GetRecordsCount() - GetNotDefaultRecordsCount();
         }
     }
@@ -141,11 +150,15 @@ private:
         Record.VisitValues(visitor);
     }
 
+    virtual void DoVisitDistinctValues(const IChunkedArray::TValuesSimpleVisitor& visitor) const override {
+        Record.VisitDistinctValues(visitor);
+    }
+
     virtual std::optional<bool> DoCheckOneValueAccessor(std::shared_ptr<arrow::Scalar>& value) const override {
         if (Record.GetNotDefaultRecordsCount()) {
             return false;
         } else {
-            value = DefaultValue;
+            value = DefaultValue ? DefaultValue : arrow::MakeNullScalar(GetDataType());
             return true;
         }
     }
@@ -155,6 +168,10 @@ protected:
 
     virtual ui32 DoGetNullsCount() const override {
         return Record.GetNullsCount();
+    }
+    virtual std::optional<bool> DoHasNulls() const override {
+        return ((!DefaultValue || !DefaultValue->is_valid) && Record.GetNotDefaultRecordsCount() < GetRecordsCount()) ||
+            Record.GetColValue()->null_count() != 0;
     }
     virtual ui32 DoGetValueRawBytes() const override {
         return Record.GetValueRawBytes();
@@ -199,7 +216,7 @@ protected:
             result = schemaResult;
             return true;
         });
-        AFL_VERIFY(result);
+        YDB_LOG_VERIFY(result);
         return result;
     }
 
@@ -237,7 +254,7 @@ public:
     }
 
     const TSparsedArrayChunk& GetSparsedChunk(const ui64 position) const {
-        AFL_VERIFY(position < Record.GetRecordsCount());
+        YDB_LOG_VERIFY(position < Record.GetRecordsCount());
         return Record;
     }
 
@@ -253,52 +270,73 @@ public:
         return Record.GetRecords();
     }
 
-    template <class TDataType>
-    class TSparsedBuilder {
+    class TSparsedBuilderBase {
     private:
         std::unique_ptr<arrow::ArrayBuilder> IndexBuilder;
         std::unique_ptr<arrow::ArrayBuilder> ValueBuilder;
-        ui32 RecordsCount = 0;
+        const std::shared_ptr<arrow::DataType> ValueType;
         const std::shared_ptr<arrow::Scalar> DefaultValue;
         std::optional<ui32> LastRecordIndex;
 
-    public:
-        TSparsedBuilder(const std::shared_ptr<arrow::Scalar>& defaultValue, const ui32 reserveItems, const ui32 reserveData)
-            : DefaultValue(defaultValue)
-        {
-            IndexBuilder = NArrow::MakeBuilder(arrow::uint32(), reserveItems, 0);
-            ValueBuilder = NArrow::MakeBuilder(arrow::TypeTraits<TDataType>::type_singleton(), reserveItems, reserveData);
-        }
-
-        void AddRecord(const ui32 recordIndex, const std::string_view value) {
-            if (!!LastRecordIndex) {
-                AFL_VERIFY(*LastRecordIndex < recordIndex);
+        void AdvanceRecordIndex(const ui32 recordIndex) {
+            if (LastRecordIndex) {
+                YDB_LOG_VERIFY(*LastRecordIndex < recordIndex,
+                    {"last", LastRecordIndex},
+                    {"index", recordIndex});
             }
             LastRecordIndex = recordIndex;
-            AFL_VERIFY(NArrow::Append<arrow::UInt32Type>(*IndexBuilder, recordIndex));
-            AFL_VERIFY(NArrow::Append<TDataType>(*ValueBuilder, arrow::util::string_view(value.data(), value.size())));
-            ++RecordsCount;
+        }
+
+    protected:
+        arrow::ArrayBuilder& GetValueBuilder() {
+            return *ValueBuilder;
+        }
+
+        template <class TAppender>
+        void AddAt(const ui32 recordIndex, const TAppender& append) {
+            AdvanceRecordIndex(recordIndex);
+            YDB_LOG_VERIFY(NArrow::Append<arrow::UInt32Type>(*IndexBuilder, recordIndex));
+            append(*ValueBuilder);
+        }
+
+    public:
+        TSparsedBuilderBase(std::unique_ptr<arrow::ArrayBuilder> valueBuilder, const std::shared_ptr<arrow::DataType>& valueType,
+            const std::shared_ptr<arrow::Scalar>& defaultValue, const ui32 reserveItems)
+            : IndexBuilder(NArrow::MakeBuilder(arrow::uint32(), reserveItems, 0))
+            , ValueBuilder(std::move(valueBuilder))
+            , ValueType(valueType)
+            , DefaultValue(defaultValue)
+        {
+            YDB_LOG_VERIFY(!!ValueBuilder);
         }
 
         void AddNull(const ui32 recordIndex) {
-            if (!!LastRecordIndex) {
-                AFL_VERIFY(*LastRecordIndex < recordIndex);
-            }
-            LastRecordIndex = recordIndex;
+            AdvanceRecordIndex(recordIndex);
             if (!!DefaultValue && DefaultValue->type->id() != arrow::null()->id()) {
-                AFL_VERIFY(NArrow::Append<arrow::UInt32Type>(*IndexBuilder, recordIndex));
+                YDB_LOG_VERIFY(NArrow::Append<arrow::UInt32Type>(*IndexBuilder, recordIndex));
                 TStatusValidator::Validate(ValueBuilder->AppendNull());
             }
         }
 
         std::shared_ptr<IChunkedArray> Finish(const ui32 recordsCount) {
-            TSparsedArray::TBuilder builder(DefaultValue, arrow::TypeTraits<TDataType>::type_singleton());
-            std::vector<std::unique_ptr<arrow::ArrayBuilder>> builders;
-            builders.emplace_back(std::move(IndexBuilder));
-            builders.emplace_back(std::move(ValueBuilder));
-            builder.AddChunk(recordsCount, arrow::RecordBatch::Make(TSparsedArray::BuildSchema(arrow::TypeTraits<TDataType>::type_singleton()),
-                                               RecordsCount, NArrow::Finish(std::move(builders))));
+            TBuilder builder(DefaultValue, ValueType);
+            builder.AddChunk(recordsCount, NArrow::FinishBuilder(std::move(IndexBuilder)), NArrow::FinishBuilder(std::move(ValueBuilder)));
             return builder.Finish();
+        }
+    };
+
+    template <class TDataType>
+    class TSparsedBuilder: public TSparsedBuilderBase {
+    public:
+        TSparsedBuilder(const std::shared_ptr<arrow::Scalar>& defaultValue, const ui32 reserveItems, const ui32 reserveData)
+            : TSparsedBuilderBase(NArrow::MakeBuilder(arrow::TypeTraits<TDataType>::type_singleton(), reserveItems, reserveData),
+                  arrow::TypeTraits<TDataType>::type_singleton(), defaultValue, reserveItems) {
+        }
+
+        void AddRecord(const ui32 recordIndex, const std::string_view value) {
+            AddAt(recordIndex, [&](arrow::ArrayBuilder& builder) {
+                YDB_LOG_VERIFY(NArrow::Append<TDataType>(builder, arrow::util::string_view(value.data(), value.size())));
+            });
         }
     };
 
@@ -329,11 +367,11 @@ public:
         void AddChunk(TSparsedArrayChunk&& chunk) {
             RecordsCount += chunk.GetRecordsCount();
             Chunks.emplace_back(std::move(chunk));
-            AFL_VERIFY(Chunks.size() == 1);
+            YDB_LOG_VERIFY(Chunks.size() == 1);
         }
 
         std::shared_ptr<TSparsedArray> Finish() {
-            AFL_VERIFY(Chunks.size() == 1);
+            YDB_LOG_VERIFY(Chunks.size() == 1);
             return std::shared_ptr<TSparsedArray>(new TSparsedArray(std::move(Chunks.front()), DefaultValue, Type));
         }
     };

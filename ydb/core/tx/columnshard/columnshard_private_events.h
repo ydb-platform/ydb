@@ -92,6 +92,14 @@ struct TEvPrivate {
         EvBackupImportRecordBatch,
         EvBackupImportRecordBatchResult,
 
+        EvRetryConfigSubscription,
+        EvUpdateChannelApproximateFreeSpace,
+
+        EvPrefetchPortionsMetadata,
+
+        EvBackupExportReset,
+
+        EvPassWriteGate,
         EvEnd
     };
 
@@ -113,7 +121,7 @@ struct TEvPrivate {
         }
 
         NOlap::NResourceBroker::NSubscribe::TResourceContainer<NOlap::TDataAccessorsResult> ExtractResult() {
-            AFL_VERIFY(Result);
+            YDB_LOG_VERIFY(Result);
             auto result = std::move(*Result);
             Result.reset();
             return result;
@@ -184,8 +192,8 @@ struct TEvPrivate {
             : Requests(std::move(requests))
             , Callback(callback)
         {
-            AFL_VERIFY(Callback);
-            AFL_VERIFY(Requests.size());
+            YDB_LOG_VERIFY(Callback);
+            YDB_LOG_VERIFY(Requests.size());
         }
     };
 
@@ -361,12 +369,26 @@ struct TEvPrivate {
         TEvPingSnapshotsUsage() = default;
     };
 
+    struct TEvPrefetchPortionsMetadata: public TEventLocal<TEvPrefetchPortionsMetadata, EvPrefetchPortionsMetadata> {};
+
+    struct TEvUpdateChannelApproximateFreeSpace: public TEventLocal<TEvUpdateChannelApproximateFreeSpace, EvUpdateChannelApproximateFreeSpace> {
+        const ui32 Channel;
+        const float ApproximateFreeSpaceShare;
+
+        TEvUpdateChannelApproximateFreeSpace(ui32 channel, float approximateFreeSpaceShare)
+            : Channel(channel)
+            , ApproximateFreeSpaceShare(approximateFreeSpaceShare)
+        {
+        }
+    };
+
     class TEvWriteBlobsResult: public TEventLocal<TEvWriteBlobsResult, EvWriteBlobsResult> {
     public:
         enum EErrorClass {
             Internal,
             Request,
-            ConstraintViolation
+            ConstraintViolation,
+            LocksBroken
         };
 
     private:
@@ -384,6 +406,8 @@ struct TEvPrivate {
                     return NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST;
                 case EErrorClass::ConstraintViolation:
                     return NKikimrDataEvents::TEvWriteResult::STATUS_CONSTRAINT_VIOLATION;
+                case EErrorClass::LocksBroken:
+                    return NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN;
             }
         }
 
@@ -453,23 +477,36 @@ struct TEvPrivate {
     3. TEvBackupExportState - internal message for iscan iface
     */
     struct TEvBackupExportRecordBatch: public TEventLocal<TEvBackupExportRecordBatch, EvBackupExportRecordBatch> {
-        explicit TEvBackupExportRecordBatch(const std::shared_ptr<arrow::RecordBatch>& data, bool isLast)
+        explicit TEvBackupExportRecordBatch(const std::shared_ptr<arrow::RecordBatch>& data, bool isLast, ui32 generation = 0)
             : Data(data)
             , IsLast(isLast)
+            , Generation(generation)
         {
         }
 
         std::shared_ptr<arrow::RecordBatch> Data;
         bool IsLast;
+        ui32 Generation;
     };
 
     struct TEvBackupExportRecordBatchResult: public TEventLocal<TEvBackupExportRecordBatchResult, EvBackupExportRecordBatchResult> {
-        explicit TEvBackupExportRecordBatchResult(bool isFinish)
+        explicit TEvBackupExportRecordBatchResult(bool isFinish, ui32 generation = 0)
             : IsFinish(isFinish)
+            , Generation(generation)
         {
         }
 
         bool IsFinish = false;
+        ui32 Generation;
+    };
+
+    struct TEvBackupExportReset: public TEventLocal<TEvBackupExportReset, EvBackupExportReset> {
+        explicit TEvBackupExportReset(ui32 generation)
+            : Generation(generation)
+        {
+        }
+
+        ui32 Generation;
     };
 
     struct TEvBackupExportState: public TEventLocal<TEvBackupExportState, EvBackupExportState> {
@@ -511,6 +548,8 @@ struct TEvPrivate {
     struct TEvBackupImportRecordBatchResult: public TEventLocal<TEvBackupImportRecordBatchResult, EvBackupImportRecordBatchResult> {
         explicit TEvBackupImportRecordBatchResult() = default;
     };
+
+    struct TEvRetryConfigSubscription: public TEventLocal<TEvRetryConfigSubscription, EvRetryConfigSubscription> {};
 };
 
 }   // namespace NKikimr::NColumnShard

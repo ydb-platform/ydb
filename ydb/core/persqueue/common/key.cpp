@@ -1,4 +1,5 @@
 #include "key.h"
+#include <ydb/library/actors/core/log.h>
 
 namespace NKikimr::NPQ {
 
@@ -29,7 +30,7 @@ TKey TKey::ForBody(EType type,
                    const ui16 partNo,
                    const ui32 count,
                    const ui16 internalPartsCount,
-                   const TMaybe<ui32>& offsetDelta)
+                   const TMaybe<ui64>& offsetDelta)
 {
     return {type, partition, offset, partNo, count, internalPartsCount, Nothing(), offsetDelta};
 }
@@ -40,7 +41,7 @@ TKey TKey::ForHead(EType type,
                    const ui16 partNo,
                    const ui32 count,
                    const ui16 internalPartsCount,
-                   const TMaybe<ui32>& offsetDelta)
+                   const TMaybe<ui64>& offsetDelta)
 {
     return {type, partition, offset, partNo, count, internalPartsCount, ESuffix::Head, offsetDelta};
 }
@@ -51,9 +52,35 @@ TKey TKey::ForFastWrite(EType type,
                         const ui16 partNo,
                         const ui32 count,
                         const ui16 internalPartsCount,
-                        const TMaybe<ui32>& offsetDelta)
+                        const TMaybe<ui64>& offsetDelta)
 {
     return {type, partition, offset, partNo, count, internalPartsCount, ESuffix::FastWrite, offsetDelta};
+}
+
+void TKey::SetOffsetDelta(const TMaybe<ui64>& offsetDelta)
+{
+    EnsureValidBodySize();
+    if (offsetDelta.Defined()) {
+        // Preserve the existing on-disk range and 10-digit representation.
+        YDB_LOG_ENSURE(*offsetDelta <= Max<ui32>(),
+            {"offsetDelta", *offsetDelta});
+    }
+    OffsetDelta = offsetDelta;
+    const TMaybe<char> suffix = GetSuffix();
+    const ui32 bodySize = offsetDelta.Defined() ? KeySizeWithOffsetDelta() : KeySize();
+    Resize(bodySize + suffix.Defined());
+    if (offsetDelta.Defined()) {
+        Data()[KeySize()] = '_';
+        memcpy(PtrOffsetDelta(), Sprintf("%.10" PRIu64, *offsetDelta).data(), 10);
+    }
+    if (suffix.Defined()) {
+        Data()[bodySize] = *suffix;
+    }
+}
+
+void TKey::SetOffsetDelta(ui64 offsetDelta)
+{
+    SetOffsetDelta(TMaybe<ui64>(offsetDelta));
 }
 
 bool TKey::IsFastWrite() const
@@ -103,7 +130,9 @@ void TKeyPrefix::SetTypeImpl(EType type, bool isServicePartition)
             c = ServiceTypeTxMeta;
             break;
         default:
-            Y_ABORT();
+            YDB_LOG_ENSURE(false,
+                {"type", static_cast<int>(type)},
+                {"typeChar", c});
         }
     }
 

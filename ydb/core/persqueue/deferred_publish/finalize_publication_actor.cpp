@@ -14,12 +14,17 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <yql/essentials/public/issue/yql_issue.h>
+#include <ydb/library/actors/core/log.h>
 
 namespace NKikimr::NPQ::NDeferredPublish {
 
 namespace {
 
 using namespace NKikimr::NKqp;
+
+TString MetadataUserToken() {
+    return NACLib::TSystemUsers::Metadata().SerializeAsString();
+}
 
 TString MakeDeletePublicationSql() {
     return TStringBuilder() << R"(
@@ -42,7 +47,9 @@ NKikimrKqp::TTopicDeferredPublicationRequest::EOp MapFinalizeOp(EFinalizePublica
         case EFinalizePublicationOp::Cancel:
             return NKikimrKqp::TTopicDeferredPublicationRequest::Cancel;
         default:
-            Y_ABORT("unexpected EFinalizePublicationOp");
+            YDB_LOG_ENSURE(false,
+                {"reason", "unexpected EFinalizePublicationOp"},
+                {"op", static_cast<int>(op)});
     }
 }
 
@@ -53,8 +60,12 @@ bool BuildDeferredPublicationRequest(
     NKikimrKqp::TTopicDeferredPublicationRequest* request,
     NYql::TIssues* issues)
 {
-    Y_ABORT_UNLESS(request != nullptr);
-    Y_ABORT_UNLESS(issues != nullptr);
+    YDB_LOG_ENSURE(request != nullptr,
+        {"op", static_cast<int>(op)},
+        {"intPublicationId", intPublicationId});
+    YDB_LOG_ENSURE(issues != nullptr,
+        {"op", static_cast<int>(op)},
+        {"intPublicationId", intPublicationId});
 
     request->Clear();
     request->SetOp(MapFinalizeOp(op));
@@ -111,13 +122,11 @@ public:
         TString database,
         ui64 intPublicationId,
         EFinalizePublicationOp op,
-        TString userToken,
         TString callerSid)
         : ReplyTo(replyTo)
         , Database(std::move(database))
         , IntPublicationId(intPublicationId)
         , Op(op)
-        , UserToken(std::move(userToken))
         , CallerSid(std::move(callerSid))
     {}
 
@@ -158,19 +167,11 @@ private:
         Become(&TFinalizePublicationActor::StateDeleteOnly);
     }
 
-    void SetCreateSessionIdentity(TEvKqp::TEvCreateSessionRequest& ev) {
-        if (!UserToken.empty()) {
-            NACLibProto::TUserToken token;
-            if (token.ParseFromString(UserToken)) {
-                ev.Record.SetUserSID(token.GetUserSID());
-            }
-        }
-    }
-
     void StartKqpSession() {
         auto ev = MakeHolder<TEvKqp::TEvCreateSessionRequest>();
         ev->Record.MutableRequest()->SetDatabase(Database);
-        SetCreateSessionIdentity(*ev);
+        // Registry and topic finalize ops run as metadata@system, like Begin/List query actors.
+        ev->Record.SetUserSID(BUILTIN_ACL_METADATA);
         Send(MakeKqpProxyID(SelfId().NodeId()), ev.Release());
         Step = EStep::KqpCreateSession;
         Become(&TFinalizePublicationActor::StateKqp);
@@ -178,9 +179,7 @@ private:
 
     void SendKqpBeginTx() {
         auto ev = MakeHolder<TEvKqp::TEvQueryRequest>();
-        if (!UserToken.empty()) {
-            ev->Record.SetUserToken(UserToken);
-        }
+        ev->Record.SetUserToken(MetadataUserToken());
         ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_BEGIN_TX);
         ev->Record.MutableRequest()->MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
         ev->Record.MutableRequest()->SetSessionId(KqpSessionId);
@@ -197,9 +196,7 @@ private:
                 .Build();
 
         auto ev = MakeHolder<TEvKqp::TEvQueryRequest>();
-        if (!UserToken.empty()) {
-            ev->Record.SetUserToken(UserToken);
-        }
+        ev->Record.SetUserToken(MetadataUserToken());
         ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
         ev->Record.MutableRequest()->SetQuery(MakeDeletePublicationSql());
@@ -218,9 +215,7 @@ private:
 
     void SendKqpDeferredPublication() {
         auto ev = MakeHolder<TEvKqp::TEvQueryRequest>();
-        if (!UserToken.empty()) {
-            ev->Record.SetUserToken(UserToken);
-        }
+        ev->Record.SetUserToken(MetadataUserToken());
         ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_UNDEFINED);
         ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_TOPIC);
         ev->Record.MutableRequest()->SetDatabase(Database);
@@ -235,9 +230,7 @@ private:
 
     void SendKqpCommit() {
         auto ev = MakeHolder<TEvKqp::TEvQueryRequest>();
-        if (!UserToken.empty()) {
-            ev->Record.SetUserToken(UserToken);
-        }
+        ev->Record.SetUserToken(MetadataUserToken());
         ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_COMMIT_TX);
         ev->Record.MutableRequest()->MutableTxControl()->set_tx_id(TxId);
         ev->Record.MutableRequest()->MutableTxControl()->set_commit_tx(true);
@@ -264,7 +257,10 @@ private:
             return ReplyAndPassAway(response.Status, response.Issues);
         }
 
-        Y_ABORT_UNLESS(response.Data.Defined());
+        YDB_LOG_ENSURE(response.Data.Defined(),
+            {"database", Database},
+            {"intPublicationId", IntPublicationId},
+            {"op", static_cast<int>(Op)});
         ListDestinationsData = *response.Data;
 
         if (!IsPublicationOwnedByCaller(CallerSid, ListDestinationsData->CreatedBy)) {
@@ -309,7 +305,10 @@ private:
         }
 
         KqpSessionId = record.GetResponse().GetSessionId();
-        Y_ABORT_UNLESS(!KqpSessionId.empty());
+        YDB_LOG_ENSURE(!KqpSessionId.empty(),
+            {"database", Database},
+            {"intPublicationId", IntPublicationId},
+            {"op", static_cast<int>(Op)});
         SendKqpBeginTx();
     }
 
@@ -322,7 +321,11 @@ private:
         switch (Step) {
             case EStep::KqpBeginTx: {
                 TxId = record.GetResponse().GetTxMeta().id();
-                Y_ABORT_UNLESS(!TxId.empty());
+                YDB_LOG_ENSURE(!TxId.empty(),
+                    {"database", Database},
+                    {"intPublicationId", IntPublicationId},
+                    {"op", static_cast<int>(Op)},
+                    {"kqpSession", KqpSessionId});
                 SendKqpDelete();
                 return;
             }
@@ -369,7 +372,6 @@ private:
     const TString Database;
     const ui64 IntPublicationId;
     const EFinalizePublicationOp Op;
-    const TString UserToken;
     const TString CallerSid;
 
     TMaybe<TListDestinationsData> ListDestinationsData;
@@ -386,10 +388,9 @@ NActors::IActor* CreateFinalizePublicationActor(
     const TString& database,
     ui64 intPublicationId,
     EFinalizePublicationOp op,
-    const TString& userToken,
     const TString& callerSid)
 {
-    return new TFinalizePublicationActor(replyTo, database, intPublicationId, op, userToken, callerSid);
+    return new TFinalizePublicationActor(replyTo, database, intPublicationId, op, callerSid);
 }
 
 } // namespace NKikimr::NPQ::NDeferredPublish

@@ -2,6 +2,7 @@
 #include "defs.h"
 #include "tablet_flat_executor.h"
 #include "flat_database.h"
+#include "flat_transaction_pages.h"
 #include "flat_dbase_change.h"
 #include "flat_sausagecache.h"
 #include "flat_part_store.h"
@@ -39,7 +40,9 @@
 #include <util/thread/singleton.h>
 
 #include <map>
+#include <memory>
 #include <optional>
+#include <type_traits>
 #include <variant>
 
 namespace NKikimr {
@@ -61,8 +64,7 @@ class TCommitManager;
 class TScans;
 class TMemory;
 struct TIdEmitter;
-struct TPageCollectionReadEnv;
-struct TPageCollectionTxEnv;
+struct TTransactionEnv;
 struct TProdCompact;
 struct TProdBackup;
 struct TSeat;
@@ -90,63 +92,72 @@ struct TPendingPartSwitch {
 
     using TLargeGlobLoaders = TList<TLargeGlobLoader>;
 
-    struct TMetaStage {
-        NTable::TPartComponents PartComponents;
+    struct TLoaderStage {
+        NTable::TLoader Loader;
         TLargeGlobLoaders Loaders;
+        const NPageCollection::IPageCollection* Fetching = nullptr;
 
-        explicit TMetaStage(NTable::TPartComponents&& pc)
-            : PartComponents(std::move(pc))
-        {
-            for (size_t idx = 0; idx < PartComponents.PageCollectionComponents.size(); ++idx) {
-                if (!PartComponents.PageCollectionComponents[idx].PageCollection) {
-                    Loaders.emplace_back(idx, PartComponents.PageCollectionComponents[idx].LargeGlobId);
-                }
-            }
-        }
-
-        bool Finished() const {
-            return !Loaders;
-        }
+        TLoaderStage(THolder<NTable::IPartLoaderEnv> environment, NTable::TPartComponents&& pc)
+            : Loader(std::move(environment), std::move(pc))
+        { }
 
         bool Accept(TLargeGlobLoaders::iterator it, const TLogoBlobID& id, TString body) {
             if (it->Accept(id, std::move(body))) {
-                PartComponents.PageCollectionComponents[it->Index].ParsePageCollection(it->Finish());
+                const auto result = Loader.SaveMetadata(it->Index, it->Finish());
                 Loaders.erase(it);
-                return !Loaders;
+                Y_ENSURE(result != NTable::EMetadataLoadResult::Error, "Empty collection metadata");
+                return result == NTable::EMetadataLoadResult::Ready;
             }
-
             return false;
         }
     };
 
-    struct TLoaderStage {
-        NTable::TLoader Loader;
-        const NPageCollection::IPageCollection* Fetching = nullptr;
-
-        explicit TLoaderStage(NTable::TPartComponents&& pc)
-            : Loader(std::move(pc))
-        { }
-    };
-
-    struct TResultStage {
-        NTable::TPartView PartView;
-
-        explicit TResultStage(NTable::TPartView&& partView)
-            : PartView(std::move(partView))
-        { }
-    };
-
     struct TNewBundle {
-        std::variant<TMetaStage, TLoaderStage, TResultStage> Stage;
+        ui32 TierId;
 
-        explicit TNewBundle(NTable::TPartComponents pc)
-            : Stage(std::in_place_type<TMetaStage>, std::move(pc))
-        { }
+        TNewBundle(THolder<NTable::IPartLoaderEnv> environment, NTable::TPartComponents pc, ui32 tierId)
+            : TierId(tierId)
+            , Load(std::move(environment), std::move(pc))
+        {}
 
-        template<class T>
-        inline T* GetStage() {
-            return std::get_if<T>(&Stage);
+        TNewBundle(const TNewBundle&) = delete;
+        TNewBundle& operator=(const TNewBundle&) = delete;
+
+        ~TNewBundle() {
+            if (Stage == EStage::Loading) {
+                std::destroy_at(&Load);
+            } else {
+                std::destroy_at(&Result);
+            }
         }
+
+        TLoaderStage* GetLoaderStage() noexcept {
+            return Stage == EStage::Loading ? &Load : nullptr;
+        }
+
+        NTable::TPartView* GetResult() noexcept {
+            return Stage == EStage::Result ? &Result : nullptr;
+        }
+
+        void SetResult(NTable::TPartView&& partView) noexcept {
+            static_assert(std::is_nothrow_move_constructible_v<NTable::TPartView>);
+            Y_DEBUG_ABORT_UNLESS(Stage == EStage::Loading);
+            std::destroy_at(&Load);
+            std::construct_at(&Result, std::move(partView));
+            Stage = EStage::Result;
+        }
+
+    private:
+        enum class EStage : ui8 {
+            Loading,
+            Result,
+        };
+
+        union {
+            TLoaderStage Load;
+            NTable::TPartView Result;
+        };
+        EStage Stage = EStage::Loading;
     };
 
     struct TTxStatusLoadStage {
@@ -263,6 +274,8 @@ struct TPendingPartSwitch {
     TVector<TIntrusiveConstPtr<NTable::TColdPart>> NewColdParts;
     TPendingBlobs PendingBlobs;
     size_t PendingLoads = 0;
+    size_t PendingParts = 0;
+    TIntrusivePtr<IPageMetadataWorkingSet> MetadataWorkingSet;
 
     TVector<TChangedBundle> Changed;
     TVector<TBundleDelta> Deltas;
@@ -298,15 +311,9 @@ struct TTransactionWaitPad : public NPageCollection::TPagesWaitPad {
 
 struct TCompactionChangesCtx;
 
-struct TExecutorCaches {
-    THashMap<TLogoBlobID, TIntrusivePtr<TPrivatePageCache::TPageCollection>> PageCollections;
-    THashMap<TLogoBlobID, TSharedData> TxStatusCaches;
-};
-
 class TExecutor
-    : public TActor<TExecutor>
+    : public NActors::TActorWithExceptionHandler<TActor<TExecutor>>
     , public NFlatExecutorSetup::IExecutor
-    , public IActorExceptionHandler
     , private NTable::ICompactionBackend
     , private ILoadBlob
 {
@@ -328,6 +335,7 @@ class TExecutor
             EvLeaseExtend,
             EvActivateLowExecution,
             EvRetryGcRequest,
+            EvVacuumProgress,
 
             EvEnd
         };
@@ -342,6 +350,7 @@ class TExecutor
         struct TEvActivateCompactionChanges : public TEventLocal<TEvActivateCompactionChanges, EvActivateCompactionChanges> {};
         struct TEvBrokenTransaction : public TEventLocal<TEvBrokenTransaction, EvBrokenTransaction> {};
         struct TEvLeaseExtend : public TEventLocal<TEvLeaseExtend, EvLeaseExtend> {};
+        struct TEvVacuumProgress : public TEventLocal<TEvVacuumProgress, EvVacuumProgress> {};
 
         struct TEvRetryGcRequest : public TEventLocal<TEvRetryGcRequest, EvRetryGcRequest> {
             const ui32 Channel;
@@ -370,6 +379,7 @@ class TExecutor
     const TIntrusivePtr<ITimeProvider> Time = nullptr;
     NFlatExecutorSetup::ITablet * Owner;
     const TActorId OwnerActorId;
+    const NActors::TActorActivityType OwnerActivityType;
     TAutoPtr<NUtil::ILogger> Logger;
 
     ui32 FollowerId = 0;
@@ -450,8 +460,13 @@ class TExecutor
     TWaitingSnaps WaitingSnapshots;
 
     ui64 BootAttempt = 0;
-    THolder<TExecutorBootLogic> BootLogic;
     THolder<TPrivatePageCache> PrivatePageCache;
+    TPrivatePageCacheBackend PageCache{ PrivatePageCache };
+    // Boot steps borrow PageCache and may run while boot logic is destroyed
+    THolder<TExecutorBootLogic> BootLogic;
+    // Registered parts in non-default tiers, keyed by part label.
+    THashMap<TLogoBlobID, ui32> PartTiers;
+
     THolder<TExecutorCounters> Counters;
     THolder<TTabletCountersBase> AppCounters;
     THolder<TTabletCountersBase> CountersBaseline;
@@ -487,6 +502,7 @@ class TExecutor
 
     bool LogBatchFlushScheduled = false;
     bool NeedLogSnapshot = false;
+    bool VacuumProgressScheduled = false;
 
     mutable bool HadRejectProbabilityByTxInFly = false;
     mutable bool HadRejectProbabilityByOverload = false;
@@ -500,6 +516,16 @@ class TExecutor
     bool HasYellowCheckInFly = false;
 
     TDeque<TPendingPartSwitch> PendingPartSwitches;
+    TIntrusivePtr<IPageMetadataWorkingSet> ActiveMetadataWorkingSet;
+    struct TPartMetadataIO;
+
+    struct TPendingMetadataLoad {
+        TPendingPartSwitch* Switch;
+        TPendingPartSwitch::TNewBundle* Bundle;
+        ui32 Slot;
+    };
+
+    THashMap<const void*, TPendingMetadataLoad> PendingMetadataLoads;
     size_t ReadyPartSwitches = 0;
 
     ui64 UsedTabletMemory = 0;
@@ -516,6 +542,7 @@ class TExecutor
     TControlWrapper MaxTxInFly;
 
     THashSet<TActorId> MoveDataSubscribers;
+    bool MoveDataVacuumInProgress = false;
 
     ui64 Stamp() const noexcept;
     void Registered(TActorSystem*, const TActorId&) override;
@@ -523,16 +550,23 @@ class TExecutor
     void Broken(EBrokenReason reason);
     void Active(const TActorContext &ctx);
     void ActivateFollower(const TActorContext &ctx);
-    void RecreatePrivateCache();
+    void ReRegisterPageCollections();
     void ReflectSchemeSettings();
     void OnYellowChannels(TVector<ui32> yellowMoveChannels, TVector<ui32> yellowStopChannels) override;
     void CheckYellow(TVector<ui32> &&yellowMoveChannels, TVector<ui32> &&yellowStopChannels, bool terminal = false);
     void SendReassignYellowChannels(const TVector<ui32> &yellowChannels);
     void CheckCollectionBarrier(TIntrusivePtr<TBarrier> &barrier);
+    void ScheduleVacuumProgress();
+    void DriveVacuumProgress();
     void UtilizeSubset(const NTable::TSubset&, const NTable::NFwd::TSeen&,
         THashSet<TLogoBlobID> reusedBundles, TLogCommit *commit);
     void UtilizeSubset(const NTable::TSubset&, TLogCommit *commit);
-    bool PrepareExternalPart(TPendingPartSwitch &partSwitch, NTable::TPartComponents &&pc);
+    TPendingPartSwitch& NewPartSwitch(ui32 step);
+    void ActivateMetadataWorkingSet(TPendingPartSwitch& partSwitch);
+    void StartPendingMetadata();
+    void CancelPendingMetadata() noexcept;
+    void HandlePartMetadata(const TPageCacheMetadataResult& metadata, NActors::IEventHandle& ev);
+    bool PrepareExternalPart(TPendingPartSwitch &partSwitch, NTable::TPartComponents &&pc, ui32 level);
     bool PrepareExternalPart(TPendingPartSwitch &partSwitch, TPendingPartSwitch::TNewBundle &bundle);
     bool PrepareExternalTxStatus(TPendingPartSwitch &partSwitch, const NPageCollection::TLargeGlobId &dataId, NTable::TEpoch epoch, const TString &data);
     bool PrepareExternalTxStatus(TPendingPartSwitch &partSwitch, TPendingPartSwitch::TNewTxStatus &txStatus);
@@ -548,32 +582,47 @@ class TExecutor
     std::unique_ptr<TSeat> RemoveTransaction(ui64 id);
     void FinishCancellation(TSeat* seat, bool activateMore = true);
     void ExecuteTransaction(TSeat* seat);
-    void CommitTransactionLog(std::unique_ptr<TSeat>, TPageCollectionTxEnv&, TAutoPtr<NTable::TChange>,
-                              THPTimer &bookkeepingTimer);
+    void ExecuteTransaction(TSeat* seat, ITransactionPages& pages, TTransactionEnv& txEnv, THPTimer& cpuTimer,
+        TActiveTransactionZone& activeTransaction);
+    void CommitTransactionLog(std::unique_ptr<TSeat>, ITransactionPages&, TTransactionEnv&, TAutoPtr<NTable::TChange>,
+        THPTimer& bookkeepingTimer);
     void UnpinTransactionPages(TSeat &seat);
     void ReleaseTxData(TSeat &seat, ui64 requested);
-    void PostponeTransaction(TSeat*, TPageCollectionTxEnv&, TAutoPtr<NTable::TChange>, THPTimer &bookkeepingTimer);
+    void PostponeTransaction(
+        TSeat*, ITransactionPages&, TTransactionEnv&, TAutoPtr<NTable::TChange>, THPTimer& bookkeepingTimer);
     void EnqueueActivation(TSeat* seat, bool activate);
     void PlanTransactionActivation();
     void MakeLogSnapshot();
-    void TryActivateWaitingTransaction(TIntrusivePtr<NPageCollection::TPagesWaitPad>&& waitPad, TVector<NSharedCache::TEvResult::TLoaded>&& pages, TPrivatePageCache::TPageCollection* collectionInfo);
+    void TryActivateWaitingTransaction(
+        TIntrusivePtr<NPageCollection::TPagesWaitPad>&& waitPad, NActors::IEventBase* result);
     void ActivateWaitingTransaction(TTransactionWaitPad& transaction);
     void LogWaitingTransaction(const TTransactionWaitPad& transaction);
-    void AddPartStorePageCollections(const NTable::TPartView &partView, const THashMap<NTable::TTag, ECacheMode>& cacheModes);
-    void AddPageCollection(const TIntrusivePtr<TPrivatePageCache::TPageCollection> &pageCollection);
+    void AddPartStorePageCollections(ui32 tableId, const NTable::TPartView& partView,
+        const THashMap<NTable::TTag, ECacheMode>& cacheModes, const THashSet<NTable::TTag>& stickyColumns,
+        bool replayStickyWalks = false);
     void DropPartStorePageCollections(const NTable::TPart &part);
     void DropPageCollection(const TLogoBlobID& pageCollectionId);
+    TPageCacheStats GetPageCollectionStats() const;
     void StartNewBackup();
     void FailBackup(const TString& error);
     void ScheduleRetryBackup();
-    TStringBuilder BackupLogPrefix() const;
 
-    void UpdateCacheModesForPartStore(NTable::TPartView& partView, const THashMap<NTable::TTag, ECacheMode>& cacheModes);
+    NActors::NStructuredLog::TStructuredMessage GetLogPrefix() const;
+
+    void UpdateCacheModesForPartStore(ui32 tableId, const NTable::TPartView& partView, const THashMap<NTable::TTag, ECacheMode>& cacheModes,
+        const THashSet<NTable::TTag>& stickyColumns);
+    void ResetMovedPartCacheModes(ui32 destinationTable, const TVector<NTable::TPartView>& parts);
     void UpdateCachePagesForDatabase(bool pendingOnly = false);
-    void RequestStickyPagesForPartStore(NTable::TPartView& partView, const THashSet<NTable::TTag>& stickyColumns);
+    void RequestStickyPagesForPartStore(ui32 tableId, NTable::TPartView& partView,
+        const THashMap<NTable::TTag, ECacheMode>& cacheModes, const THashSet<NTable::TTag>& stickyColumns);
+    TVector<ECacheMode> GetPartStoreCacheModes(
+        ui32 tableId, const NTable::TPartView& partView, const THashMap<NTable::TTag, ECacheMode>& cacheModes);
+
     THashSet<NTable::TTag> GetStickyColumns(ui32 tableId);
     THashMap<NTable::TTag, ECacheMode> GetCacheModes(ui32 tableId);
-    ECacheMode GetCacheMode(const TVector<NTable::TPartScheme::TColumn>& columns, const THashMap<NTable::TTag, ECacheMode>& cacheModes);
+    std::optional<ECacheMode> GetTierCacheMode(ui32 tableId, const TLogoBlobID& label) const;
+    static ECacheMode GetCacheMode(std::optional<ECacheMode> tierMode, const TVector<NTable::TPartScheme::TColumn>& columns,
+        const THashMap<NTable::TTag, ECacheMode>& cacheModes);
     THolder<TScanSnapshot> PrepareScanSnapshot(ui32 table,
         const NTable::TCompactionParams* params, TRowVersion snapshot = TRowVersion::Max());
     void ReleaseScanLocks(TIntrusivePtr<TBarrier>, const NTable::TSubset&);
@@ -601,8 +650,8 @@ class TExecutor
     void Handle(TEvents::TEvFlushLog::TPtr &ev);
     void Handle(TEvBlobStorage::TEvCollectGarbageResult::TPtr&);
     void Handle(TEvPrivate::TEvRetryGcRequest::TPtr &ev, const TActorContext &ctx);
-    void Handle(NSharedCache::TEvResult::TPtr &ev);
-    void Handle(NSharedCache::TEvUpdated::TPtr &ev);
+    void HandlePageCacheEvent(NActors::IEventHandle& ev);
+    void HandlePageCacheResult(NActors::IEventHandle& ev);
     void Handle(NResourceBroker::TEvResourceBroker::TEvResourceAllocated::TPtr&);
     void Handle(NOps::TEvScanStat::TPtr &ev, const TActorContext &ctx);
     void Handle(NOps::TEvResult::TPtr &ev);
@@ -649,6 +698,8 @@ class TExecutor
     TVector<NTable::TPartView> TableParts(ui32 table) override;
     TVector<TIntrusiveConstPtr<NTable::TColdPart>> TableColdParts(ui32 table) override;
     const NTable::TRowVersionRanges& TableRemovedRowVersions(ui32 table) override;
+    bool IsDataTieringEnabled() const override;
+    void RequestMemCompactionRetry(ui32 table) override;
     ui64 BeginCompaction(THolder<NTable::TCompactionParams> params) override;
     bool CancelCompaction(ui64 compactionId) override;
     void RequestChanges(ui32 table) override;
@@ -686,6 +737,7 @@ public:
     void Execute(TAutoPtr<ITransaction> transaction, const TActorContext &ctx) override;
     ui64 Enqueue(TAutoPtr<ITransaction> transaction) override;
     ui64 EnqueueLowPriority(TAutoPtr<ITransaction> transaction) override;
+    bool TryExecuteReadyTransaction() override;
     bool CancelTransaction(ui64 id) override;
 
     void LeaseConfirmed(ui64 confirmedCookie);
@@ -712,10 +764,11 @@ public:
     bool CompactTables() override;
     THolder<TDirectPartWriter> BeginWritePart(ui32 tableId) override;
     void ReleaseWritePart(ui32 step) override;
-    void MoveData(TEvTablet::TEvMoveData::TPtr &ev) override;
 
     void StartVacuum(TVacuumTag tag) override;
     void VacuumComplete(TVacuumGeneration generation, const TActorContext& ctx) override;
+    void MoveData(TEvTablet::TEvMoveData::TPtr &ev) override;
+    void StartMoveDataVacuumFromOwner() override;
 
     void Handle(NMemory::TEvMemTableRegistered::TPtr &ev);
     void Handle(NMemory::TEvMemTableCompact::TPtr &ev);
@@ -738,6 +791,7 @@ public:
     void UpdateConfig(TEvTablet::TEvUpdateConfig::TPtr &ev) override;
 
     void SendUserAuxUpdateToFollowers(TString upd, const TActorContext &ctx) override;
+    ui32 CreateFollowerSnapshotCheckpoint() override;
 
     THashMap<TLogoBlobID, TVector<ui64>> GetBorrowedParts() const override;
     bool HasLoanedParts() const override;

@@ -1,6 +1,9 @@
 #include "sourceid.h"
 
 #include <util/generic/size_literals.h>
+#include <ydb/library/actors/core/log.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::PERSQUEUE
 
 namespace NKikimr::NPQ {
 
@@ -92,8 +95,29 @@ void THeartbeatProcessor::ForgetHeartbeat(const TString& sourceId, const TRowVer
     }
 }
 
-void THeartbeatProcessor::ForgetSourceId(const TString& sourceId) {
+void THeartbeatProcessor::ForgetHeartbeatSourceId(const TString& sourceId) {
     SourceIdsWithHeartbeat.erase(sourceId);
+}
+
+void TSchemaChangeProcessor::ApplySchemaChange(const TString& sourceId, const TRowVersion& version) {
+    SourceIdsWithSchemaChange.insert(sourceId);
+    SourceIdsBySchemaChange[version].insert(sourceId);
+}
+
+void TSchemaChangeProcessor::ForgetSchemaChange(const TString& sourceId, const TRowVersion& version) {
+    auto it = SourceIdsBySchemaChange.find(version);
+    if (it == SourceIdsBySchemaChange.end()) {
+        return;
+    }
+
+    it->second.erase(sourceId);
+    if (it->second.empty()) {
+        SourceIdsBySchemaChange.erase(it);
+    }
+}
+
+void TSchemaChangeProcessor::ForgetSchemaChangeSourceId(const TString& sourceId) {
+    SourceIdsWithSchemaChange.erase(sourceId);
 }
 
 TSourceIdInfo::TSourceIdInfo(ui64 seqNo, ui64 offset, TInstant createTs, TMaybe<i16> producerEpoch)
@@ -151,8 +175,23 @@ TSourceIdInfo TSourceIdInfo::Updated(ui64 seqNo, ui64 offset, TInstant writeTs, 
     return copy;
 }
 
+TSourceIdInfo TSourceIdInfo::Updated(ui64 seqNo, ui64 offset, TInstant writeTs, TSchemaChangeInfo&& schemaChange, TMaybe<i16> producerEpoch) const {
+    auto copy = Updated(seqNo, offset, writeTs, producerEpoch);
+    copy.LastSchemaChange = std::move(schemaChange);
+
+    return copy;
+}
+
+TSourceIdInfo TSourceIdInfo::Updated(TSchemaChangeInfo&& schemaChange) const {
+    auto copy = *this;
+    copy.LastSchemaChange = std::move(schemaChange);
+
+    return copy;
+}
+
 TSourceIdInfo TSourceIdInfo::Parse(const TString& data, TInstant now) {
-    AFL_ENSURE(data.size() >= 2 * sizeof(ui64))("description", "Data must contain at least SeqNo & Offset");
+    YDB_LOG_ENSURE(data.size() >= 2 * sizeof(ui64),
+        {"description", "Data must contain at least SeqNo & Offset"});
     ui32 pos = 0;
 
     TSourceIdInfo result;
@@ -162,15 +201,19 @@ TSourceIdInfo TSourceIdInfo::Parse(const TString& data, TInstant now) {
     result.CreateTimestamp = TInstant::MilliSeconds(ReadAs<ui64>(data, pos, now.MilliSeconds()));
     result.ProducerEpoch = ReadAs<TMaybe<i16>>(data, pos);
 
-    AFL_ENSURE(result.SeqNo <= (ui64)Max<i64>())("description", "SeqNo is too big")("seqNo", result.SeqNo);
-    AFL_ENSURE(result.Offset <= (ui64)Max<i64>())("description", "Offset is too big")("offset", result.Offset);
+    YDB_LOG_ENSURE(result.SeqNo <= (ui64)Max<i64>(),
+        {"description", "SeqNo is too big"},
+        {"seqNo", result.SeqNo});
+    YDB_LOG_ENSURE(result.Offset <= (ui64)Max<i64>(),
+        {"description", "Offset is too big"},
+        {"offset", result.Offset});
 
     return result;
 }
 
 void TSourceIdInfo::Serialize(TBuffer& data) const {
-    AFL_ENSURE(!Explicit);
-    AFL_ENSURE(!KeyRange);
+    YDB_LOG_ENSURE(!Explicit);
+    YDB_LOG_ENSURE(!KeyRange);
 
     data.Resize(4 * sizeof(ui64) + sizeof(TMaybe<i16>));
     ui32 pos = 0;
@@ -202,6 +245,9 @@ TSourceIdInfo TSourceIdInfo::Parse(const NKikimrPQ::TMessageGroupInfo& proto) {
     if (proto.HasLastHeartbeat()) {
         result.LastHeartbeat = THeartbeat::Parse(proto.GetLastHeartbeat());
     }
+    if (proto.HasLastSchemaChange()) {
+        result.LastSchemaChange = TSchemaChangeInfo::Parse(proto.GetLastSchemaChange());
+    }
 
     return result;
 }
@@ -224,6 +270,9 @@ void TSourceIdInfo::Serialize(NKikimrPQ::TMessageGroupInfo& proto) const {
     }
     if (LastHeartbeat) {
         LastHeartbeat->Serialize(*proto.MutableLastHeartbeat());
+    }
+    if (LastSchemaChange) {
+        LastSchemaChange->Serialize(*proto.MutableLastSchemaChange());
     }
 }
 
@@ -261,9 +310,13 @@ void TSourceIdStorage::DeregisterSourceId(const TString& sourceId) {
         return;
     }
 
-    ForgetSourceId(sourceId);
+    ForgetHeartbeatSourceId(sourceId);
+    ForgetSchemaChangeSourceId(sourceId);
     if (const auto& heartbeat = it->second.LastHeartbeat) {
         ForgetHeartbeat(sourceId, heartbeat->Version);
+    }
+    if (const auto& schemaChange = it->second.LastSchemaChange) {
+        ForgetSchemaChange(sourceId, schemaChange->Version);
     }
 
     if (it->second.Explicit) {
@@ -289,7 +342,7 @@ bool TSourceIdStorage::DropOldSourceIds(TEvKeyValue::TEvRequest* request, TInsta
         maxDeleteSourceIds = Min(maxDeleteSourceIds, MAX_DELETE_COMMAND_COUNT);
     }
 
-    AFL_ENSURE(maxDeleteSourceIds <= InMemorySourceIds.size());
+    YDB_LOG_ENSURE(maxDeleteSourceIds <= InMemorySourceIds.size());
 
     const auto ttl = TDuration::Seconds(config.GetSourceIdLifetimeSeconds());
     ui32 size = request->Record.ByteSize();
@@ -300,7 +353,7 @@ bool TSourceIdStorage::DropOldSourceIds(TEvKeyValue::TEvRequest* request, TInsta
         }
 
         auto it = InMemorySourceIds.find(sourceId);
-        AFL_ENSURE(it != InMemorySourceIds.end());
+        YDB_LOG_ENSURE(it != InMemorySourceIds.end());
         if (it->second.Explicit) {
             continue;
         }
@@ -315,9 +368,9 @@ bool TSourceIdStorage::DropOldSourceIds(TEvKeyValue::TEvRequest* request, TInsta
 
                 size += cmd.ByteSize();
                 if (size >= MAX_DELETE_COMMAND_SIZE || toDelOffsets.size() >= MAX_DELETE_COMMAND_COUNT) {
-                    LOG_INFO_S(*TlsActivationContext, NKikimrServices::PERSQUEUE, "DropOldSourceIds reached proto size limit"
-                        << ": size# " << size
-                        << ", count# " << toDelOffsets.size());
+                    YDB_LOG_INFO("DropOldSourceIds reached proto size limit",
+                        {"size", size},
+                        {"count", toDelOffsets.size()});
                     reachedLimit = true;
                     break;
                 }
@@ -338,10 +391,10 @@ bool TSourceIdStorage::DropOldSourceIds(TEvKeyValue::TEvRequest* request, TInsta
     for (auto& t : toDelOffsets) {
         // delete sourceId from memory
         size_t res = InMemorySourceIds.erase(t.second);
-        AFL_ENSURE(res == 1);
+        YDB_LOG_ENSURE(res == 1);
         // delete sourceID from offsets
         res = SourceIdsByOffset[0].erase(t);
-        AFL_ENSURE(res == 1);
+        YDB_LOG_ENSURE(res == 1);
         // save owners to drop and delete records from map
         auto it = SourceIdOwners.find(t.second);
         if (it != SourceIdOwners.end()) {
@@ -354,7 +407,7 @@ bool TSourceIdStorage::DropOldSourceIds(TEvKeyValue::TEvRequest* request, TInsta
 }
 
 void TSourceIdStorage::LoadSourceIdInfo(const TString& key, const TString& data, TInstant now) {
-    AFL_ENSURE(key.size() >= TKeyPrefix::MarkedSize());
+    YDB_LOG_ENSURE(key.size() >= TKeyPrefix::MarkedSize());
 
     const auto mark = TKeyPrefix::EMark(key[TKeyPrefix::MarkPosition()]);
     switch (mark) {
@@ -363,24 +416,26 @@ void TSourceIdStorage::LoadSourceIdInfo(const TString& key, const TString& data,
     case TKeyPrefix::MarkProtoSourceId:
         return LoadProtoSourceIdInfo(key, data);
     default:
-        Y_FAIL_S("Unexpected mark: " << (char)mark);
+        YDB_LOG_ENSURE(false,
+            {"reason", "Unexpected mark"},
+            {"mark", (char)mark});
     }
 }
 
 void TSourceIdStorage::LoadRawSourceIdInfo(const TString& key, const TString& data, TInstant now) {
-    AFL_ENSURE(key.size() >= TKeyPrefix::MarkedSize());
-    AFL_ENSURE(key[TKeyPrefix::MarkPosition()] == TKeyPrefix::MarkSourceId);
+    YDB_LOG_ENSURE(key.size() >= TKeyPrefix::MarkedSize());
+    YDB_LOG_ENSURE(key[TKeyPrefix::MarkPosition()] == TKeyPrefix::MarkSourceId);
 
     RegisterSourceIdInfo(key.substr(TKeyPrefix::MarkedSize()), TSourceIdInfo::Parse(data, now), true);
 }
 
 void TSourceIdStorage::LoadProtoSourceIdInfo(const TString& key, const TString& data) {
-    AFL_ENSURE(key.size() >= TKeyPrefix::MarkedSize());
-    AFL_ENSURE(key[TKeyPrefix::MarkPosition()] == TKeyPrefix::MarkProtoSourceId);
+    YDB_LOG_ENSURE(key.size() >= TKeyPrefix::MarkedSize());
+    YDB_LOG_ENSURE(key[TKeyPrefix::MarkPosition()] == TKeyPrefix::MarkProtoSourceId);
 
     NKikimrPQ::TMessageGroupInfo proto;
     const bool ok = proto.ParseFromString(data);
-    AFL_ENSURE(ok);
+    YDB_LOG_ENSURE(ok);
 
     RegisterSourceIdInfo(key.substr(TKeyPrefix::MarkedSize()), TSourceIdInfo::Parse(proto), true);
 }
@@ -390,27 +445,37 @@ void TSourceIdStorage::RegisterSourceIdInfo(const TString& sourceId, TSourceIdIn
     if (it != InMemorySourceIds.end()) {
         if (!load || it->second.Offset < sourceIdInfo.Offset) {
             const auto res = SourceIdsByOffset[sourceIdInfo.Explicit].erase(std::make_pair(it->second.Offset, sourceId));
-            AFL_ENSURE(res == 1);
+            YDB_LOG_ENSURE(res == 1);
         } else {
             return;
         }
     }
 
     const bool res = SourceIdsByOffset[sourceIdInfo.Explicit].emplace(sourceIdInfo.Offset, sourceId).second;
-    AFL_ENSURE(res);
+    YDB_LOG_ENSURE(res);
 
     if (sourceIdInfo.Explicit) {
         ExplicitSourceIds.insert(sourceId);
     }
 
     if (const auto& heartbeat = sourceIdInfo.LastHeartbeat) {
-        AFL_ENSURE(sourceIdInfo.Explicit);
+        YDB_LOG_ENSURE(sourceIdInfo.Explicit);
 
         if (it != InMemorySourceIds.end() && it->second.LastHeartbeat) {
             ForgetHeartbeat(sourceId, it->second.LastHeartbeat->Version);
         }
 
         ApplyHeartbeat(sourceId, heartbeat->Version);
+    }
+
+    if (const auto& schemaChange = sourceIdInfo.LastSchemaChange) {
+        YDB_LOG_ENSURE(sourceIdInfo.Explicit);
+
+        if (it != InMemorySourceIds.end() && it->second.LastSchemaChange) {
+            ForgetSchemaChange(sourceId, it->second.LastSchemaChange->Version);
+        }
+
+        ApplySchemaChange(sourceId, schemaChange->Version);
     }
 
     InMemorySourceIds[sourceId] = std::move(sourceIdInfo);
@@ -441,12 +506,23 @@ TInstant TSourceIdStorage::MinAvailableTimestamp(TInstant now) const {
     for (ui32 i = 0 ; i < 2; ++i) {
         if (!SourceIdsByOffset[i].empty()) {
             auto it = InMemorySourceIds.find(SourceIdsByOffset[i].begin()->second);
-            AFL_ENSURE(it != InMemorySourceIds.end());
+            YDB_LOG_ENSURE(it != InMemorySourceIds.end());
             ds = Min(ds, it->second.WriteTimestamp);
         }
     }
 
     return ds;
+}
+
+TRowVersion TSourceIdStorage::GetCommittedSchemaChangeVersion() const {
+    if (ExplicitSourceIds.empty() || ExplicitSourceIds.size() != SourceIdsWithSchemaChange.size()) {
+        return TRowVersion::Min();
+    }
+
+    // Each explicit source with a schema change is in exactly one version bucket;
+    // the map is ordered, so the minimum committed version is begin()->first.
+    YDB_LOG_ENSURE(!SourceIdsBySchemaChange.empty());
+    return SourceIdsBySchemaChange.begin()->first;
 }
 
 /// TSourceIdWriter
@@ -572,6 +648,8 @@ TMaybe<THeartbeat> THeartbeatEmitter::CanEmit() const {
             if (Heartbeats.contains(sourceId) && Heartbeats.at(sourceId).Version > version) {
                 --rest;
             } else {
+                // Early exit: if any source in this bucket hasn't advanced past `version`,
+                // the bucket is still active (rest > 0 regardless of iteration order).
                 break;
             }
         }
@@ -600,19 +678,125 @@ TMaybe<THeartbeat> THeartbeatEmitter::CanEmit() const {
 }
 
 TMaybe<THeartbeat> THeartbeatEmitter::GetFromStorage(TSourceIdsByHeartbeat::const_iterator it) const {
-    AFL_ENSURE(!it->second.empty());
+    YDB_LOG_ENSURE(!it->second.empty());
     const auto& someSourceId = *it->second.begin();
 
-    AFL_ENSURE(Storage.InMemorySourceIds.contains(someSourceId));
+    YDB_LOG_ENSURE(Storage.InMemorySourceIds.contains(someSourceId));
     return Storage.InMemorySourceIds.at(someSourceId).LastHeartbeat;
 }
 
 TMaybe<THeartbeat> THeartbeatEmitter::GetFromDiff(TSourceIdsByHeartbeat::const_iterator it) const {
-    AFL_ENSURE(!it->second.empty());
+    YDB_LOG_ENSURE(!it->second.empty());
     const auto& someSourceId = *it->second.begin();
 
-    AFL_ENSURE(Heartbeats.contains(someSourceId));
+    YDB_LOG_ENSURE(Heartbeats.contains(someSourceId));
     return Heartbeats.at(someSourceId);
+}
+
+/// TSchemaChangeEmitter
+TSchemaChangeEmitter::TSchemaChangeEmitter(const TSourceIdStorage& storage)
+    : Storage(storage)
+{
+}
+
+void TSchemaChangeEmitter::Process(const TString& sourceId, TSchemaChangeInfo&& schemaChange) {
+    auto it = Storage.InMemorySourceIds.find(sourceId);
+    if (it != Storage.InMemorySourceIds.end() && it->second.LastSchemaChange) {
+        if (schemaChange.Version <= it->second.LastSchemaChange->Version) {
+            return;
+        }
+    }
+
+    if (!Storage.SourceIdsWithSchemaChange.contains(sourceId)) {
+        NewSourceIdsWithSchemaChange.insert(sourceId);
+    }
+
+    if (SchemaChanges.contains(sourceId)) {
+        ForgetSchemaChange(sourceId, SchemaChanges.at(sourceId).Version);
+    }
+
+    ApplySchemaChange(sourceId, schemaChange.Version);
+    SchemaChanges[sourceId] = std::move(schemaChange);
+}
+
+TMaybe<TSchemaChangeInfo> TSchemaChangeEmitter::CanEmit() const {
+    if (Storage.ExplicitSourceIds.size() != (Storage.SourceIdsWithSchemaChange.size() + NewSourceIdsWithSchemaChange.size())) {
+        // there is no quorum
+        return Nothing();
+    }
+
+    if (SourceIdsBySchemaChange.empty()) {
+        // there is no new schema changes, nothing to emit
+        return Nothing();
+    }
+
+    if (Storage.SourceIdsBySchemaChange.empty()) {
+        // got quorum, memory state
+        return GetFromDiff(SourceIdsBySchemaChange.begin());
+    }
+
+    if (!NewSourceIdsWithSchemaChange.empty()) {
+        // got quorum, mixed state
+        if (Storage.SourceIdsBySchemaChange.begin()->first < SourceIdsBySchemaChange.begin()->first) {
+            return GetFromStorage(Storage.SourceIdsBySchemaChange.begin());
+        } else {
+            return GetFromDiff(SourceIdsBySchemaChange.begin());
+        }
+    }
+
+    TMaybe<TRowVersion> emitVersion;
+
+    for (auto it = Storage.SourceIdsBySchemaChange.begin(), end = Storage.SourceIdsBySchemaChange.end(); it != end; ++it) {
+        const auto& [version, sourceIds] = *it;
+        auto rest = sourceIds.size();
+
+        for (const auto& sourceId : sourceIds) {
+            if (SchemaChanges.contains(sourceId) && SchemaChanges.at(sourceId).Version > version) {
+                --rest;
+            } else {
+                // Early exit: if any source in this bucket hasn't advanced past `version`,
+                // the bucket is still active (rest > 0 regardless of iteration order).
+                break;
+            }
+        }
+
+        if (rest) {
+            break;
+        }
+
+        if (auto next = std::next(it); next != end && next->first < SourceIdsBySchemaChange.begin()->first) {
+            emitVersion = next->first;
+        } else {
+            emitVersion = SourceIdsBySchemaChange.begin()->first;
+            break;
+        }
+    }
+
+    if (emitVersion) {
+        if (auto it = Storage.SourceIdsBySchemaChange.find(*emitVersion); it != Storage.SourceIdsBySchemaChange.end()) {
+            return GetFromStorage(it);
+        } else {
+            return GetFromDiff(SourceIdsBySchemaChange.begin());
+        }
+    }
+
+    return Nothing();
+}
+
+TMaybe<TSchemaChangeInfo> TSchemaChangeEmitter::GetFromStorage(TSourceIdsBySchemaChange::const_iterator it) const {
+    YDB_LOG_ENSURE(!it->second.empty());
+    const auto& someSourceId = *it->second.begin();
+
+    YDB_LOG_ENSURE(Storage.InMemorySourceIds.contains(someSourceId));
+    return Storage.InMemorySourceIds.at(someSourceId).LastSchemaChange;
+}
+
+TMaybe<TSchemaChangeInfo> TSchemaChangeEmitter::GetFromDiff(TSourceIdsBySchemaChange::const_iterator it) const {
+    YDB_LOG_ENSURE(!it->second.empty());
+    const auto& someSourceId = *it->second.begin();
+
+    YDB_LOG_ENSURE(SchemaChanges.contains(someSourceId));
+    return SchemaChanges.at(someSourceId);
 }
 
 }

@@ -2,13 +2,16 @@
 
 #include <library/cpp/yt/memory/type_erasure.h>
 
+#include <array>
+#include <memory>
+
 namespace NYT {
 namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
 struct TTestCpo1
-    : public TTagInvokeCpoBase<TTestCpo1>
+    : public NMpl::TTagInvokeCpoBase<TTestCpo1>
 { };
 
 inline constexpr TTestCpo1 TestCpo = {};
@@ -17,7 +20,7 @@ struct TCustomized
 {
     int Value = 42;
 
-    friend int TagInvoke(TTagInvokeTag<TestCpo>, const TCustomized& this_)
+    friend int TagInvoke(NMpl::TTagInvokeTag<TestCpo>, const TCustomized& this_)
     {
         return this_.Value + 1;
     }
@@ -25,7 +28,7 @@ struct TCustomized
 
 struct TOtherCustomized
 {
-    friend int TagInvoke(TTagInvokeTag<TestCpo>, const TOtherCustomized&)
+    friend int TagInvoke(NMpl::TTagInvokeTag<TestCpo>, const TOtherCustomized&)
     {
         return 0;
     }
@@ -83,7 +86,7 @@ TEST(TAnyRefTest, EmptyRef)
 
     TAnyRef<> any{concrete};
 
-    static_assert(!std::invocable<TTagInvokeTag<TestCpo>, decltype(any)>);
+    static_assert(!std::invocable<NMpl::TTagInvokeTag<TestCpo>, decltype(any)>);
     const auto& conc = any.AnyCast<TCustomized>();
     EXPECT_EQ(conc.Value, 11);
 }
@@ -145,21 +148,21 @@ struct TCustomized2
         ++DtorCount;
     }
 
-    friend const TNoCopy& TagInvoke(TTagInvokeTag<TestCpo>, TCustomized2&)
+    friend const TNoCopy& TagInvoke(NMpl::TTagInvokeTag<TestCpo>, TCustomized2&)
     {
         static TNoCopy noCp;
         noCp.Val = 11;
         return noCp;
     }
 
-    friend int TagInvoke(TTagInvokeTag<TestCpo>, TCustomized2&& this_)
+    friend int TagInvoke(NMpl::TTagInvokeTag<TestCpo>, TCustomized2&& this_)
     {
         auto v = std::move(this_);
 
         return 1212;
     }
 
-    friend int TagInvoke(TTagInvokeTag<TestCpo>, TCustomized2&, int)
+    friend int TagInvoke(NMpl::TTagInvokeTag<TestCpo>, TCustomized2&, int)
     {
         return 42;
     }
@@ -236,6 +239,15 @@ TEST(TAnyRefTest, StaticVTableForAnyRef)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TLargeOwningValue
+{
+    std::shared_ptr<int> Lifetime;
+    std::array<i64, 4> Padding{};
+    int Value = 42;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 TEST(TAnyObjectTest, JustWorks)
 {
     TCustomized concrete{.Value = 42};
@@ -256,7 +268,7 @@ TEST(TAnyObjectTest, EmptyAny)
 
     TAnyObject<> any{concrete};
 
-    static_assert(!std::invocable<TTagInvokeTag<TestCpo>, decltype(any)>);
+    static_assert(!std::invocable<NMpl::TTagInvokeTag<TestCpo>, decltype(any)>);
     const auto& conc = any.AnyCast<TCustomized>();
     EXPECT_EQ(conc.Value, 11);
 }
@@ -353,6 +365,61 @@ TEST(TAnyObjectTest, StaticVTableForAnyRef)
 TEST(TAnyObjectTest, AnyMoveOnly)
 {
     TAnyUnique<> any{std::in_place_type<TNoCopy>};
+}
+
+TEST(TAnyObjectTest, LargeMoveConstructionKeepsValueAlive)
+{
+    std::weak_ptr<int> lifetime;
+    {
+        TAnyObject<> source(TLargeOwningValue{.Lifetime = std::make_shared<int>(42)});
+        lifetime = source.AnyCast<TLargeOwningValue>().Lifetime;
+
+        auto target = std::move(source);
+
+        EXPECT_FALSE(source.IsValid());
+        ASSERT_FALSE(lifetime.expired());
+        EXPECT_EQ(target.AnyCast<TLargeOwningValue>().Value, 42);
+    }
+    EXPECT_TRUE(lifetime.expired());
+}
+
+TEST(TAnyObjectTest, LargeMoveAssignmentReleasesOldValue)
+{
+    std::weak_ptr<int> lifetime;
+    std::weak_ptr<int> oldLifetime;
+    {
+        TAnyObject<> source(TLargeOwningValue{.Lifetime = std::make_shared<int>(42)});
+        TAnyObject<> target(TLargeOwningValue{.Lifetime = std::make_shared<int>(17), .Value = 17});
+        lifetime = source.AnyCast<TLargeOwningValue>().Lifetime;
+        oldLifetime = target.AnyCast<TLargeOwningValue>().Lifetime;
+
+        target = std::move(source);
+
+        EXPECT_FALSE(source.IsValid());
+        EXPECT_TRUE(oldLifetime.expired());
+        ASSERT_FALSE(lifetime.expired());
+        EXPECT_EQ(target.AnyCast<TLargeOwningValue>().Value, 42);
+    }
+    EXPECT_TRUE(lifetime.expired());
+}
+
+TEST(TAnyObjectTest, LargeCopyKeepsIndependentValue)
+{
+    std::weak_ptr<int> lifetime;
+    {
+        TAnyObject<> source(TLargeOwningValue{.Lifetime = std::make_shared<int>(42)});
+        lifetime = source.AnyCast<TLargeOwningValue>().Lifetime;
+
+        auto copy = source;
+        copy.AnyCast<TLargeOwningValue>().Value = 17;
+        EXPECT_EQ(source.AnyCast<TLargeOwningValue>().Value, 42);
+        EXPECT_EQ(copy.AnyCast<TLargeOwningValue>().Value, 17);
+
+        source = TAnyObject<>();
+        ASSERT_FALSE(lifetime.expired());
+        EXPECT_EQ(copy.AnyCast<TLargeOwningValue>().Value, 17);
+    }
+    EXPECT_TRUE(lifetime.expired());
 }
 
 ////////////////////////////////////////////////////////////////////////////////

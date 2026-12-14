@@ -1,6 +1,5 @@
 #include "external_idp_provider.h"
 
-#include <ydb/core/security/external_idp/external_idp_log.h>
 #include <ydb/core/security/util/counters.h>
 #include <ydb/core/security/util/jwk.h>
 
@@ -20,7 +19,8 @@
 #include <library/cpp/string_utils/base64/base64.h>
 
 #include <util/datetime/base.h>
-#include <util/generic/hash.h>
+#include <util/generic/hash_multi_map.h>
+#include <util/generic/iterator_range.h>
 #include <util/generic/scope.h>
 #include <util/generic/string.h>
 #include <util/random/random.h>
@@ -32,10 +32,15 @@
 
 #include <contrib/libs/jwt-cpp/include/jwt-cpp/jwt.h>
 
+#include <algorithm>
 #include <chrono>
 #include <exception>
 #include <functional>
+#include <set>
+#include <stdexcept>
 #include <unordered_map>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::EXTERNAL_IDP_PROVIDER
 
 namespace NKikimr {
 
@@ -48,31 +53,45 @@ constexpr TStringBuf JWKS_URI = "jwks_uri";
 constexpr TStringBuf ISSUER = "issuer";
 constexpr TStringBuf WELL_KNOWN_DISCOVERY_URI = ".well-known/openid-configuration";
 
+using TJwtVerifier = jwt::verifier<jwt::default_clock>;
+
+template <typename TAlgorithm>
+void AllowAlgorithm(TJwtVerifier& verifier, const std::string& pem) {
+    verifier.allow_algorithm(TAlgorithm(pem));
+}
+
 // Asymmetric algorithms supported for external IdP JWT verification.
 // HMAC (HS*) algorithms are deliberately excluded: they require a shared secret,
 // not a public key. Including them would enable the "algorithm confusion" attack
 // where an attacker signs a token with HS256 using the (public) RSA key.
-template <typename TVerifier>
-const std::unordered_map<NSecurity::EJwkAlg, std::function<void(TVerifier&, const TString&)>> SUPPORTED_ALGOS = {
-    {NSecurity::EJwkAlg::ES256,
-        [](TVerifier& v, const TString& pubkey) { v.allow_algorithm(jwt::algorithm::es256(pubkey.c_str())); }},
-    {NSecurity::EJwkAlg::ES384,
-        [](TVerifier& v, const TString& pubkey) { v.allow_algorithm(jwt::algorithm::es384(pubkey.c_str())); }},
-    {NSecurity::EJwkAlg::ES512,
-        [](TVerifier& v, const TString& pubkey) { v.allow_algorithm(jwt::algorithm::es512(pubkey.c_str())); }},
-    {NSecurity::EJwkAlg::PS256,
-        [](TVerifier& v, const TString& pubkey) { v.allow_algorithm(jwt::algorithm::ps256(pubkey.c_str())); }},
-    {NSecurity::EJwkAlg::PS384,
-        [](TVerifier& v, const TString& pubkey) { v.allow_algorithm(jwt::algorithm::ps384(pubkey.c_str())); }},
-    {NSecurity::EJwkAlg::PS512,
-        [](TVerifier& v, const TString& pubkey) { v.allow_algorithm(jwt::algorithm::ps512(pubkey.c_str())); }},
-    {NSecurity::EJwkAlg::RS256,
-        [](TVerifier& v, const TString& pubkey) { v.allow_algorithm(jwt::algorithm::rs256(pubkey.c_str())); }},
-    {NSecurity::EJwkAlg::RS384,
-        [](TVerifier& v, const TString& pubkey) { v.allow_algorithm(jwt::algorithm::rs384(pubkey.c_str())); }},
-    {NSecurity::EJwkAlg::RS512,
-        [](TVerifier& v, const TString& pubkey) { v.allow_algorithm(jwt::algorithm::rs512(pubkey.c_str())); }},
+const std::unordered_map<NSecurity::EJwkAlg, void (*)(TJwtVerifier&, const std::string&)> SUPPORTED_ALGOS = {
+    {NSecurity::EJwkAlg::ES256, AllowAlgorithm<jwt::algorithm::es256>},
+    {NSecurity::EJwkAlg::ES384, AllowAlgorithm<jwt::algorithm::es384>},
+    {NSecurity::EJwkAlg::ES512, AllowAlgorithm<jwt::algorithm::es512>},
+    {NSecurity::EJwkAlg::PS256, AllowAlgorithm<jwt::algorithm::ps256>},
+    {NSecurity::EJwkAlg::PS384, AllowAlgorithm<jwt::algorithm::ps384>},
+    {NSecurity::EJwkAlg::PS512, AllowAlgorithm<jwt::algorithm::ps512>},
+    {NSecurity::EJwkAlg::RS256, AllowAlgorithm<jwt::algorithm::rs256>},
+    {NSecurity::EJwkAlg::RS384, AllowAlgorithm<jwt::algorithm::rs384>},
+    {NSecurity::EJwkAlg::RS512, AllowAlgorithm<jwt::algorithm::rs512>},
 };
+
+bool AllowKeyAlgorithms(TJwtVerifier& verifier, const NSecurity::TJwk& jwk, const std::string& pem, std::string& error) {
+    bool added = false;
+    for (const auto& [alg, allow] : SUPPORTED_ALGOS) {
+        if ((jwk.Algorithm.has_value() && jwk.Algorithm.value() != alg) || NSecurity::GetKeyType(alg) != jwk.Type) {
+            continue;
+        }
+        try {
+            allow(verifier, pem);
+            added = true;
+        } catch (const std::runtime_error& e) {
+            // Without an explicit alg, an EC key can reject other curves' algorithms.
+            error = e.what();
+        }
+    }
+    return added;
+}
 
 TString BuildKey(const TString& kty, const TString& kid) {
     return TStringBuilder() << kty << '-' << kid;
@@ -95,7 +114,7 @@ TDuration ApplyDownwardJitter(const TDuration& jitter) {
 }
 
 TDuration CalculateRetry(const TDuration& minPeriod, const TDuration& maxPeriod, ui64 attempt) {
-    const auto backoff = minPeriod + TDuration::Seconds(1ul << Min(attempt, 10ul));
+    const auto backoff = minPeriod + TDuration::Seconds(1ul << Min<ui64>(attempt, 10));
     const auto clamped = Min(backoff, maxPeriod);
     return ApplyDownwardJitter(clamped);
 }
@@ -152,6 +171,14 @@ private:
 
 class TJwksCache {
 public:
+    struct TKey {
+        TString Pem;
+        std::optional<NSecurity::EJwkAlg> Algorithm;
+        TJwtVerifier Verifier;
+    };
+    using TKeysMap = THashMultiMap<TString, TKey>;
+    using TKeys = TIteratorRange<TKeysMap::const_iterator>;
+
     TJwksCache() = default;
     TJwksCache(
         const NKikimrProto::TExternalIdpConfig::TJwksCacheSettings& settings,
@@ -161,15 +188,15 @@ public:
     bool IsStale(const TInstant& now) const;
 
     size_t Count() const;
-    TMaybe<TString> Get(const TString& key) const;
-    void Update(const TInstant& now, THashMap<TString, TString> keys);
+    TKeys Get(const TString& key) const;
+    void Update(const TInstant& now, TKeysMap keys);
 
     void Clear();
 
     TString GetHtml(const TInstant& now) const;
 
 private:
-    THashMap<TString, TString> Keys;
+    TKeysMap Keys;
 
     TDuration Timeout{TDuration::Max()};
     TInstant LastUpdate{TInstant::Zero()};
@@ -220,7 +247,7 @@ private:
     NKikimrProto::TExternalIdpConfig Config;
     NActors::TActorId HttpProxyId;
 
-    TDuration AllowedClockSkew{TDuration::Zero()};
+    TJwtVerifier VerifierWithClaims = jwt::verify();
     TRecurringPeriod DiscoveryRefresh;
     TRecurringPeriod JwksRefresh;
 
@@ -343,15 +370,14 @@ size_t TJwksCache::Count() const {
     return Keys.size();
 }
 
-TMaybe<TString> TJwksCache::Get(const TString& key) const {
-    const auto it = Keys.find(key);
-    return (it == Keys.end()) ? Nothing() : MakeMaybe(it->second);
+TJwksCache::TKeys TJwksCache::Get(const TString& key) const {
+    return MakeIteratorRange(Keys.equal_range(key));
 }
 
-void TJwksCache::Update(const TInstant& now, THashMap<TString, TString> keys) {
+void TJwksCache::Update(const TInstant& now, TKeysMap keys) {
     Keys = std::move(keys);
     LastUpdate = now;
-    KeyCount->Set(static_cast<i64>(Keys.size()));
+    KeyCount->Set(static_cast<i64>(Count()));
 }
 
 void TJwksCache::Clear() {
@@ -381,13 +407,19 @@ TString TJwksCache::GetHtml(const TInstant& now) const {
     if (Count() > 0) {
         html << "<table class='table table-hover simple-table1'>";
         html << "<caption>Keys</caption>";
+        html << "<tr>"
+            << "<th scope=\"col\">Kid</th>"
+            << "<th scope=\"col\">Algorithm</th>"
+            << "<th scope=\"col\">Public key</th>"
+            << "</tr>";
 
-        html << "<tr><th scope=\"col\">Kid</th><th scope=\"col\">Public key</th></tr>";
-        for (const auto& [kid, pem] : Keys) {
-            html << "<tr>";
-            html << "<td scope=\"row\">" << EncodeHtmlPcdata(kid) << "</td>";
-            html << "<td>" << EncodeHtmlPcdata(pem) << "</td>";
-            html << "</tr>";
+        for (const auto& [kid, key] : Keys) {
+            const auto algorithm = key.Algorithm.has_value() ? ToString(key.Algorithm.value()) : "Not specified";
+            html << "<tr>"
+                << "<td scope=\"row\">" << EncodeHtmlPcdata(kid) << "</td>"
+                << "<td>" << EncodeHtmlPcdata(algorithm) << "</td>"
+                << "<td>" << EncodeHtmlPcdata(key.Pem) << "</td>"
+                << "</tr>";
         }
 
         html << "</table>";
@@ -413,12 +445,11 @@ void TExternalIdpProvider::Bootstrap(const TActorContext& ctx) {
     RegisterPages(ctx);
     RegisterFields(ctx);
 
-    BLOG_D(
-        "Initializing ExternalIdp"
-            << " issuer=" << Config.GetIssuer()
-            << " audience=" << Config.GetAudience()
-            << " subject_claim_name=" << Config.GetSubjectClaimName()
-            << " groups_claim_name=" << Config.GetGroupsClaimName()
+    YDB_LOG_DEBUG("Initializing ExternalIdp",
+        {"issuer", Config.GetIssuer()},
+        {"audience", Config.GetAudience()},
+        {"subjectClaimName", Config.GetSubjectClaimName()},
+        {"groupsClaimName", Config.GetGroupsClaimName()}
     );
 
     Become(&TThis::StateWork, REFRESH_PERIOD, new NActors::TEvents::TEvWakeup());
@@ -466,15 +497,18 @@ void TExternalIdpProvider::RegisterFields(const TActorContext& ctx) {
     }
 
     if (Config.HasIssuer() && !Config.GetIssuer().empty() && !IsHttpsUrl(Config.GetIssuer())) {
-        BLOG_E(
-            "IdP issuer must use https:// scheme, refusing to fetch keys over plaintext;"
-            " disabling External IdP provider issuer=" << Config.GetIssuer()
+        YDB_LOG_ERROR("Issuer must use https:// scheme, refusing to fetch keys over plaintext; disabling External IdP provider",
+            {"issuer", Config.GetIssuer()}
         );
         Config.ClearIssuer();
     }
 
     if (const auto skewStr = Config.GetAllowedClockSkew(); !skewStr.empty()) {
-        AllowedClockSkew = TDuration::Parse(skewStr);
+        VerifierWithClaims.leeway(TDuration::Parse(skewStr).Seconds());
+    }
+    VerifierWithClaims.with_issuer(Config.GetIssuer());
+    if (!Config.GetAudience().empty()) {
+        VerifierWithClaims.with_audience(std::set<std::string>{Config.GetAudience()});
     }
 
     DiscoveryRefresh = TRecurringPeriod(
@@ -509,7 +543,9 @@ void TExternalIdpProvider::Handle(TEvExternalIdpProvider::TEvAuthenticateRequest
             TEvExternalIdpProvider::EStatus::BAD_REQUEST, "Token is not in correct format"
         );
     } catch (const std::exception& e) {
-        BLOG_E("Failed to decode token: " << e.what());
+        YDB_LOG_ERROR("Failed to decode token",
+            {"error", e.what()}
+        );
         return ReplyError(
             ev->Sender, msg->Key,
             TEvExternalIdpProvider::EStatus::UNAUTHORIZED, "Failed to decode token"
@@ -537,7 +573,7 @@ void TExternalIdpProvider::Handle(TEvExternalIdpProvider::TEvAuthenticateRequest
     }
 
     NSecurity::EJwkAlg alg;
-    if (!TryFromString(decoded->get_algorithm(), alg)) {
+    if (!TryFromString(decoded->get_algorithm(), alg) || !SUPPORTED_ALGOS.contains(alg)) {
         return ReplyError(
             ev->Sender, msg->Key, TEvExternalIdpProvider::EStatus::BAD_REQUEST,
             TStringBuilder() << "Unsupported JWT algorithm for token in"
@@ -560,54 +596,38 @@ void TExternalIdpProvider::Handle(TEvExternalIdpProvider::TEvAuthenticateRequest
         );
     }
 
-    const auto pem = JwksCache.Get(BuildKey(ToString(kty.value()), kid));
-    if (!pem.Defined()) {
+    const auto keys = JwksCache.Get(BuildKey(ToString(kty.value()), kid));
+    if (keys.empty()) {
         return ReplyError(
             ev->Sender, msg->Key, TEvExternalIdpProvider::EStatus::UNAVAILABLE,
             TStringBuilder() << "No matching key was found for token in"
                 << " issuer=" << Config.GetIssuer()
                 << " token='" << MaskTicket(msg->Token) << "'"
                 << " kid=" << kid
-                << " kty=" << *kty
+                << " kty=" << kty.value()
                 << " algorithm=" << alg,
             true
         );
     }
 
-    auto verifier = jwt::verify();
-
-    if (AllowedClockSkew != TDuration::Zero()) {
-        verifier.leeway(AllowedClockSkew.Seconds());
+    bool verified = false;
+    TString verificationError = "No key matches the token algorithm";
+    for (const auto& [keyId, key] : keys) {
+        if (key.Algorithm.has_value() && key.Algorithm.value() != alg) {
+            continue;
+        }
+        try {
+            key.Verifier.verify(*decoded);
+            verified = true;
+            break;
+        } catch (const std::exception& e) {
+            verificationError = e.what();
+        }
     }
-
-    if (const auto it = SUPPORTED_ALGOS<decltype(verifier)>.find(alg); it != SUPPORTED_ALGOS<decltype(verifier)>.end()) {
-        it->second(verifier, *pem);
-    } else {
-        return ReplyError(
-            ev->Sender, msg->Key, TEvExternalIdpProvider::EStatus::BAD_REQUEST,
-            TStringBuilder() << "Unsupported JWT algorithm for token in"
-                << " issuer=" << Config.GetIssuer()
-                << " token='" << MaskTicket(msg->Token) << "'"
-                << " kid=" << kid
-                << " algorithm=" << alg
+    if (!verified) {
+        YDB_LOG_ERROR("Failed to verify token",
+            {"error", verificationError}
         );
-    }
-    verifier.with_issuer(Config.GetIssuer());
-
-    {
-        std::set<std::string> audiences;
-        if (Config.HasAudience() && !Config.GetAudience().empty()) {
-            audiences.insert(Config.GetAudience());
-        }
-        if (!audiences.empty()) {
-            verifier.with_audience(std::move(audiences));
-        }
-    }
-
-    try {
-        verifier.verify(*decoded);
-    } catch (const std::exception& e) {
-        BLOG_E("Failed to verify token: " << e.what());
         return ReplyError(
             ev->Sender, msg->Key,
             TEvExternalIdpProvider::EStatus::UNAUTHORIZED, "Failed to verify token"
@@ -624,19 +644,17 @@ void TExternalIdpProvider::Handle(TEvExternalIdpProvider::TEvAuthenticateRequest
             return sub;
         }
         if (!decoded->has_payload_claim(subClaim)) {
-            BLOG_W(
-                "Unknown claim for subject is used for token, fallback to 'sub'"
-                    << " issuer=" << Config.GetIssuer()
-                    << " subject_claim_name=" << subClaim
+            YDB_LOG_WARN("Unknown claim for subject is used for token, fallback to 'sub'",
+                {"issuer", Config.GetIssuer()},
+                {"subjectClaimName", subClaim}
             );
             return sub;
         }
         const auto& claim = decoded->get_payload_claim(subClaim);
         if (claim.get_type() != jwt::claim::type::string) {
-            BLOG_W(
-                "Value in subject claim is not a string, fallback to 'sub'"
-                    << " issuer=" << Config.GetIssuer()
-                    << " subject_claim_name=" << subClaim
+            YDB_LOG_WARN("Value in subject claim is not a string, fallback to 'sub'",
+                {"issuer", Config.GetIssuer()},
+                {"subjectClaimName", subClaim}
             );
             return sub;
         }
@@ -665,18 +683,16 @@ void TExternalIdpProvider::Handle(TEvExternalIdpProvider::TEvAuthenticateRequest
                 }
             }
             if (skipped > 0) {
-                BLOG_W(
-                    "Ignored non-string element(s) in groups claim"
-                        << " issuer=" << Config.GetIssuer()
-                        << " groups_claim_name=" << groupsClaim
-                        << " ignored=" << skipped
+                YDB_LOG_WARN("Ignored non-string element(s) in groups claim",
+                    {"issuer", Config.GetIssuer()},
+                    {"groupsClaimName", groupsClaim},
+                    {"ignored", skipped}
                 );
             }
         } else {
-            BLOG_W(
-                "Groups claim is not an array, no groups extracted"
-                    << " issuer=" << Config.GetIssuer()
-                    << " groups_claim_name=" << groupsClaim
+            YDB_LOG_WARN("Groups claim is not an array, no groups extracted",
+                {"issuer", Config.GetIssuer()},
+                {"groupsClaimName", groupsClaim}
             );
         }
     }
@@ -687,24 +703,22 @@ void TExternalIdpProvider::Handle(TEvExternalIdpProvider::TEvAuthenticateRequest
             std::chrono::duration_cast<std::chrono::seconds>(exp.time_since_epoch()).count()
         );
     } else {
-        BLOG_W(
-            "`exp` claim is not set, use default expiration period"
-                << " issuer=" << Config.GetIssuer()
-                << " default_expiration_period=" << DEFAULT_EXPIRATION_PERIOD.Seconds()
+        YDB_LOG_WARN("`exp` claim is not set, use default expiration period",
+            {"issuer", Config.GetIssuer()},
+            {"defaultExpirationPeriod", DEFAULT_EXPIRATION_PERIOD.Seconds()}
         );
         resp->ExpiresAt = now + DEFAULT_EXPIRATION_PERIOD;
     }
 
     CounterAuthSuccess->Inc();
 
-    BLOG_D(
-        "Authentication succeeded in ExternalIdp"
-            << " issuer=" << Config.GetIssuer()
-            << " key=" << MaskTicket(msg->Key)
-            << " status=" << resp->Status
-            << " user=" << resp->User
-            << " groups=[" << JoinSeq(", ", resp->Groups) << "]"
-            << " expires_at=" << resp->ExpiresAt
+    YDB_LOG_DEBUG("Authentication succeeded in ExternalIdp",
+        {"issuer", Config.GetIssuer()},
+        {"key", MaskTicket(msg->Key)},
+        {"status", resp->Status},
+        {"user", resp->User},
+        {"groups", JoinSeq(", ", resp->Groups)},
+        {"expiresAt", resp->ExpiresAt}
     );
 
     Send(ev->Sender, resp.Release());
@@ -716,7 +730,10 @@ void TExternalIdpProvider::StartDiscoveryFetch(const TInstant& now) {
     }
     const auto discoveryUrl = BuildDiscoveryUrl(Config.GetIssuer());
 
-    BLOG_D("Discovery fetch IdP issuer=" << Config.GetIssuer() << " url=" << discoveryUrl);
+    YDB_LOG_DEBUG("Discovery fetch IdP",
+        {"issuer", Config.GetIssuer()},
+        {"url", discoveryUrl}
+    );
 
     const auto request = NHttp::THttpOutgoingRequest::CreateRequestGet(discoveryUrl);
     const auto timeout = DiscoveryRefresh.OnRequestSending(now, request);
@@ -728,7 +745,10 @@ void TExternalIdpProvider::StartJwksFetch(const TInstant& now) {
         return;
     }
 
-    BLOG_D("JWKS fetch IdP issuer=" << Config.GetIssuer() << " url=" << JwksUrl);
+    YDB_LOG_DEBUG("JWKS fetch IdP",
+        {"issuer", Config.GetIssuer()},
+        {"url", JwksUrl}
+    );
 
     const auto request = NHttp::THttpOutgoingRequest::CreateRequestGet(JwksUrl);
     const auto timeout = JwksRefresh.OnRequestSending(now, request);
@@ -747,7 +767,10 @@ void TExternalIdpProvider::Handle(NHttp::TEvHttpProxy::TEvHttpIncomingResponse::
         return HandleJwksResponse(*msg, now);
     }
 
-    BLOG_E("Got unexpected HTTP response for issuer=" << Config.GetIssuer() << " request=" << msg->Request->AsString());
+    YDB_LOG_ERROR("Got unexpected HTTP response",
+        {"issuer", Config.GetIssuer()},
+        {"request", msg->Request->AsString()}
+    );
 }
 
 void TExternalIdpProvider::HandleDiscoveryResponse(
@@ -763,48 +786,62 @@ void TExternalIdpProvider::HandleDiscoveryResponse(
     };
 
     if (resp.Response == nullptr) {
-        BLOG_E("IdP issuer=" << Config.GetIssuer() << " message=Discovery failed: " << resp.Error);
+        YDB_LOG_ERROR("Discovery failed",
+            {"issuer", Config.GetIssuer()},
+            {"error", resp.Error}
+        );
         return;
     }
 
     if (resp.Response->Status != "200") {
-        BLOG_E(
-            "IdP issuer=" << Config.GetIssuer() << " message=Discovery fetch network error"
-                << " (" << resp.Response->Status << ") " << resp.Response->Message
+        YDB_LOG_ERROR("Discovery fetch network error",
+            {"issuer", Config.GetIssuer()},
+            {"responseStatus", resp.Response->Status},
+            {"responseMessage", resp.Response->Message}
         );
         return;
     }
 
     NJson::TJsonValue json;
     if (!NJson::ReadJsonTree(TString{resp.Response->Body}, &json)) {
-        BLOG_E("IdP issuer=" << Config.GetIssuer() << " message=Invalid JSON in discovery response");
+        YDB_LOG_ERROR("Invalid JSON in discovery response",
+            {"issuer", Config.GetIssuer()}
+        );
         return;
     }
     if (!Config.HasIssuer() || Config.GetIssuer().empty()) {
-        BLOG_E("IdP issuer=" << Config.GetIssuer() << " message=Discovery failed with empty issuer in config");
+        YDB_LOG_ERROR("Discovery failed with empty issuer in config",
+            {"issuer", Config.GetIssuer()}
+        );
         return;
     }
     if (!json.Has(ISSUER) || !json[ISSUER].IsString() || Config.GetIssuer() != json[ISSUER].GetString()) {
-        BLOG_E("IdP issuer=" << Config.GetIssuer() << " message=Discovery document mismatch '" << ISSUER << "'");
+        YDB_LOG_ERROR("Discovery document '" << ISSUER << "' mismatch",
+            {"issuer", Config.GetIssuer()}
+        );
         return;
     }
     if (!json.Has(JWKS_URI) || !json[JWKS_URI].IsString() || json[JWKS_URI].GetString().empty()) {
-        BLOG_E("IdP issuer=" << Config.GetIssuer() << " message=Discovery document missing '" << JWKS_URI << "'");
+        YDB_LOG_ERROR("Discovery document '" << JWKS_URI << "' missing",
+            {"issuer", Config.GetIssuer()}
+        );
         return;
     }
 
     const auto jwksUri = json[JWKS_URI].GetString();
     if (!IsHttpsUrl(jwksUri)) {
-        BLOG_E(
-            "IdP issuer=" << Config.GetIssuer()
-                << " message=Discovery document '" << JWKS_URI << "' must use https:// scheme"
-                << " jwks_uri=" << jwksUri
+        YDB_LOG_ERROR("Discovery document '" << JWKS_URI << "' must use https:// scheme",
+            {"issuer", Config.GetIssuer()},
+            {"jwksUri", jwksUri}
         );
         return;
     }
     JwksUrl = jwksUri;
 
-    BLOG_D("Discovery ok IdP issuer=" << Config.GetIssuer() << " jwks_uri=" << JwksUrl);
+    YDB_LOG_DEBUG("Discovery ok IdP",
+        {"issuer", Config.GetIssuer()},
+        {"jwksUri", JwksUrl}
+    );
     isSuccess = true;
 }
 
@@ -821,51 +858,84 @@ void TExternalIdpProvider::HandleJwksResponse(
     };
 
     if (resp.Response == nullptr) {
-        BLOG_E("IdP issuer=" << Config.GetIssuer() << " message=JWKS response failed: " << resp.Error);
+        YDB_LOG_ERROR("JWKS response failed",
+            {"issuer", Config.GetIssuer()},
+            {"error", resp.Error}
+        );
         return;
     }
 
     if (resp.Response->Status != "200") {
-        BLOG_E(
-            "IdP issuer=" << Config.GetIssuer() << " message=JWKS fetch network error"
-                << " (" << resp.Response->Status << ")" << " " << resp.Response->Message
+        YDB_LOG_ERROR("JWKS fetch network error",
+            {"issuer", Config.GetIssuer()},
+            {"responseStatus", resp.Response->Status},
+            {"responseMessage", resp.Response->Message}
         );
         return;
     }
 
     NJson::TJsonValue json;
     if (!NJson::ReadJsonTree(TString{resp.Response->Body}, &json)) {
-        BLOG_E("IdP issuer=" << Config.GetIssuer() << " message=Invalid JSON in JWKS response");
+        YDB_LOG_ERROR("Invalid JSON in JWKS response",
+            {"issuer", Config.GetIssuer()}
+        );
         return;
     }
 
-    const auto arr = NSecurity::ParseJwkSet(json);
+    auto arr = NSecurity::ParseJwkSet(json);
     if (!arr.has_value()) {
-        BLOG_E("IdP issuer=" << Config.GetIssuer() << " message=Failed to parse JWKS");
+        YDB_LOG_ERROR("Failed to parse JWKS",
+            {"issuer", Config.GetIssuer()}
+        );
         return;
     }
 
-    THashMap<TString, TString> newKeys;
-    for (const auto& jwk : arr->Keys) {
-        auto pubkey = jwk.CalculatePublicKey();
-        if (!pubkey.has_value()) {
-            BLOG_W("Skipping JWKS key with kid='" << jwk.KeyId << "': unsupported key format (no x5c)");
+    TJwksCache::TKeysMap newKeys;
+    for (auto& jwk : arr->Keys) {
+        if (jwk.Usage.has_value() && jwk.Usage.value() == NSecurity::EJwkUsage::ENC) {
             continue;
         }
-        newKeys[BuildKey(ToString(jwk.Type), TString{jwk.KeyId})] = std::move(pubkey.value());
+        if (jwk.Algorithm.has_value() && !SUPPORTED_ALGOS.contains(jwk.Algorithm.value())) {
+            continue;
+        }
+        if (jwk.KeyOperations.has_value()) {
+            const auto& operations = jwk.KeyOperations.value();
+            const auto verify = std::find(operations.begin(), operations.end(), NSecurity::EJwkKeyOps::VERIFY);
+            if (verify == operations.end()) {
+                continue;
+            }
+        }
+
+        // Check x5c for the operation this cache performs. This also requires digitalSignature
+        // when the issuer omitted both use and key_ops.
+        jwk.KeyOperations = {NSecurity::EJwkKeyOps::VERIFY};
+        std::string error;
+        auto pubkey = jwk.CalculatePublicKey(error);
+        auto verifier = VerifierWithClaims;
+        if (!pubkey.has_value() || !AllowKeyAlgorithms(verifier, jwk, *pubkey, error)) {
+            YDB_LOG_WARN("Skipping JWKS key: invalid or unsupported public key",
+                {"jwkKeyId", jwk.KeyId},
+                {"reason", error}
+            );
+            continue;
+        }
+        newKeys.emplace(BuildKey(ToString(jwk.Type), TString{jwk.KeyId}),
+            TJwksCache::TKey{std::move(pubkey.value()), jwk.Algorithm, std::move(verifier)});
     }
     if (newKeys.empty()) {
-        BLOG_E("IdP issuer=" << Config.GetIssuer() << " message=No supported keys in JWKS response");
+        YDB_LOG_ERROR("No supported keys in JWKS response",
+            {"issuer", Config.GetIssuer()}
+        );
         return;
     }
 
     const auto oldKeyCount = JwksCache.Count();
     JwksCache.Update(now, std::move(newKeys));
 
-    BLOG_D(
-        "JWKS refreshed IdP issuer=" << Config.GetIssuer()
-            << " old_keys=" << oldKeyCount
-            << " new_keys=" << JwksCache.Count()
+    YDB_LOG_DEBUG("JWKS refreshed IdP",
+        {"issuer", Config.GetIssuer()},
+        {"oldKeys", oldKeyCount},
+        {"newKeys", JwksCache.Count()}
     );
     isSuccess = true;
 }
@@ -939,13 +1009,12 @@ void TExternalIdpProvider::ReplyError(
 {
     CounterAuthFailed->Inc();
 
-    BLOG_W(
-        "Authentication failed in ExternalIdp"
-            << " issuer=" << Config.GetIssuer()
-            << " key=" << MaskTicket(key)
-            << " status=" << status
-            << " retryable=" << retryable
-            << " message=" << message
+    YDB_LOG_WARN("Authentication failed in ExternalIdp",
+        {"issuer", Config.GetIssuer()},
+        {"key", MaskTicket(key)},
+        {"status", status},
+        {"retryable", retryable},
+        {"message", message}
     );
 
     auto resp = MakeHolder<TEvExternalIdpProvider::TEvAuthenticateResponse>(key);

@@ -12,8 +12,9 @@
 #include "transactions/operators/ev_write/secondary.h"
 #include "transactions/operators/ev_write/sync.h"
 
-#include <ydb/core/tx/columnshard/tablet/write_queue.h>
+#include <ydb/core/tx/columnshard/operations/write_task.h>
 #include <ydb/core/tx/columnshard/tracing/probes.h>
+#include <ydb/core/tx/columnshard/tracing/write_orbit.h>
 #include <ydb/core/tx/conveyor_composite/usage/service.h>
 #include <ydb/core/tx/data_events/events.h>
 
@@ -67,24 +68,6 @@ void TColumnShard::OverloadWriteFail(const EOverloadStatus overloadReason, const
     ctx.Send(writeMeta.GetSource(), event.release(), 0, cookie);
 }
 
-TColumnShard::EOverloadStatus TColumnShard::CheckOverloadedWait(const TInternalPathId pathId) const {
-    if (AppDataVerified().FeatureFlags.GetEnableSmallBlobsQuotaEnforcement() && SpaceWatcher->SubDomainSmallBlobsQuotaExceeded) {
-        return EOverloadStatus::SmallBlobsQuota;
-    }
-    Counters.GetCSCounters().OnIndexMetadataLimit(NOlap::IColumnEngine::GetMetadataLimit());
-    if (TablesManager.GetPrimaryIndex()) {
-        if (TablesManager.GetPrimaryIndex()->IsOverloadedByMetadata(NOlap::IColumnEngine::GetMetadataLimit())) {
-            return EOverloadStatus::OverloadMetadata;
-        }
-        auto& engineForLogs = TablesManager.GetPrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>();
-        auto badPortionsCounter = engineForLogs.GetBadPortionsCounter();
-        if (engineForLogs.GetGranuleVerified(pathId).GetOptimizerPlanner().IsOverloaded(badPortionsCounter)) {
-            return EOverloadStatus::OverloadCompaction;
-        }
-    }
-    return EOverloadStatus::None;
-}
-
 void TColumnShard::Handle(NPrivateEvents::NWrite::TEvWritePortionResult::TPtr& ev, const TActorContext& ctx) {
     TMemoryProfileGuard mpg("TEvWritePortionResult");
     YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE,
@@ -99,10 +82,11 @@ void TColumnShard::Handle(NPrivateEvents::NWrite::TEvWritePortionResult::TPtr& e
                 {"event", "data_write_finished"},
                 {"writingId", i.GetWriteMeta().GetId()});
             i.MutableWriteMeta().OnStage(NEvWrite::EWriteStage::SuccessWritingToLocalDB);
+            const bool isDelete = i.GetWriteMeta().GetModificationType() == NEvWrite::EModificationType::Delete;
             if (i.GetWriteMeta().IsBulk()) {
-                Counters.OnWritePutBulkBlobsSuccess(now - i.GetWriteMeta().GetWriteStartInstant(), i.GetRecordsCount());
+                Counters.OnWritePutBulkBlobsSuccess(now - i.GetWriteMeta().GetWriteStartInstant(), i.GetRecordsCount(), isDelete);
             } else {
-                Counters.OnWritePutBlobsSuccess(now - i.GetWriteMeta().GetWriteStartInstant(), i.GetRecordsCount());
+                Counters.OnWritePutBlobsSuccess(now - i.GetWriteMeta().GetWriteStartInstant(), i.GetRecordsCount(), isDelete);
             }
             Counters.GetWritesMonitor()->OnFinishWrite(i.GetDataSize(), 1);
         }
@@ -129,17 +113,20 @@ void TColumnShard::Handle(NPrivateEvents::NWrite::TEvWritePortionResult::TPtr& e
     }
 }
 
+void TColumnShard::Handle(TEvPrivate::TEvUpdateChannelApproximateFreeSpace::TPtr& ev, const TActorContext& /*ctx*/) {
+    StoragesManager->GetDefaultOperator()->UpdateChannelApproximateFreeSpace(ev->Get()->Channel, ev->Get()->ApproximateFreeSpaceShare);
+}
+
 void TColumnShard::Handle(TEvPrivate::TEvWriteBlobsResult::TPtr& ev, const TActorContext& ctx) {
     YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE,
         {"tabletId", TabletID()},
         {"event", "TEvWriteBlobsResult"});
 
     auto& putResult = ev->Get()->GetPutResult();
-    AFL_VERIFY(putResult.GetPutStatus() != NKikimrProto::OK);
+    YDB_LOG_VERIFY(putResult.GetPutStatus() != NKikimrProto::OK);
     OnYellowChannels(putResult);
     NOlap::TWritingBuffer& wBuffer = ev->Get()->MutableWritesBuffer();
     auto baseAggregations = wBuffer.GetAggregations();
-    wBuffer.InitReplyReceived(TMonotonic::Now());
 
     for (auto&& aggr : baseAggregations) {
         const auto& writeMeta = aggr->GetWriteMeta();
@@ -154,17 +141,17 @@ void TColumnShard::Handle(TEvPrivate::TEvWriteBlobsResult::TPtr& ev, const TActo
         Counters.GetCSCounters().OnWritePutBlobsFail(TMonotonic::Now() - writeMeta.GetWriteStartInstant());
         Counters.GetTabletCounters()->IncCounter(COUNTER_WRITE_FAIL);
 
-        AFL_VERIFY(!writeMeta.HasLongTxId());
+        YDB_LOG_VERIFY(!writeMeta.HasLongTxId());
         auto operation = OperationsManager->GetOperationVerified((TOperationWriteId)writeMeta.GetWriteId());
-        LWPROBE(EvWriteResult, TabletID(), writeMeta.GetSource().ToString(), 0, operation->GetCookie(), "write_blob_result", false,
-            ev->Get()->GetErrorMessage() ? ev->Get()->GetErrorMessage() : "put data fails");
-        auto result = NEvents::TDataEvents::TEvWriteResult::BuildError(TabletID(), operation->GetLockId(), ev->Get()->GetWriteResultStatus(),
-            ev->Get()->GetErrorMessage() ? ev->Get()->GetErrorMessage() : "put data fails");
+        const TString errorMessage = ev->Get()->GetErrorMessage() ? ev->Get()->GetErrorMessage() : "put data fails";
+        NColumnShard::TrackWriteFailed(writeMeta, "write_blob_result", ToString(ev->Get()->GetWriteResultStatus()), errorMessage);
+        auto result = NEvents::TDataEvents::TEvWriteResult::BuildError(
+            TabletID(), operation->GetLockId(), ev->Get()->GetWriteResultStatus(), errorMessage);
         ctx.Send(writeMeta.GetSource(), result.release(), 0, operation->GetCookie());
         Counters.GetCSCounters().OnFailedWriteResponse(EWriteFailReason::PutBlob);
         wBuffer.RemoveData(aggr, StoragesManager->GetInsertOperator());
     }
-    AFL_VERIFY(wBuffer.IsEmpty());
+    YDB_LOG_VERIFY(wBuffer.IsEmpty());
 }
 
 void TColumnShard::Handle(TEvPrivate::TEvWriteDraft::TPtr& ev, const TActorContext& ctx) {
@@ -183,7 +170,7 @@ public:
     }
 
     bool IsPrimary() const {
-        AFL_VERIFY(NeedSyncLocks());
+        YDB_LOG_VERIFY(NeedSyncLocks());
         return TabletId == ArbiterColumnShard;
     }
 
@@ -194,9 +181,10 @@ public:
 
     TConclusionStatus Parse(const NEvents::TDataEvents::TEvWrite& evWrite) {
         TxId = evWrite.Record.GetTxId();
-        NActors::TLogContextGuard lGuard = NActors::TLogContextBuilder::Build()("tx_id", TxId);
+        YDB_LOG_CREATE_CONTEXT(
+            {"txId", TxId});
         const auto& locks = evWrite.Record.GetLocks();
-        AFL_VERIFY(!locks.GetLocks().empty());
+        YDB_LOG_VERIFY(!locks.GetLocks().empty());
         auto& lock = locks.GetLocks()[0];
         LockId = lock.GetLockId();
         SendingShards = std::set<ui64>(locks.GetSendingShards().begin(), locks.GetSendingShards().end());
@@ -315,7 +303,7 @@ public:
         }
         proto.SetLockId(WriteCommit->GetLockId());
         TxOperator = Self->GetProgressTxController().StartProposeOnExecute(
-            TTxController::TTxInfo(kind, WriteCommit->GetTxId(), Source, Self->GetProgressTxController().GetAllowedStep(), Cookie, {}),
+            TTxController::TTxInfo(kind, WriteCommit->GetTxId(), Source, Self->GetSnapshotOrdering().GetMinStepForTxProposal(), Cookie, {}),
             proto.SerializeAsString(), txc);
         return true;
     }
@@ -335,11 +323,12 @@ private:
     std::shared_ptr<TTxController::ITransactionOperator> TxOperator;
 };
 
-void TColumnShard::ProposeTransaction(std::shared_ptr<TCommitOperation> op, const TActorId source, const ui64 cookie) {
-    if (auto lock = OperationsManager->GetLockOptional(op->GetLockId()); lock) {
-        lock->SetTxId(op->GetTxId());
+bool TColumnShard::ProposeTransaction(std::shared_ptr<TCommitOperation> op, const TActorId source, const ui64 cookie) {
+    if (auto lock = OperationsManager->GetLockOptional(op->GetLockId()); lock && !lock->TryProposeTransaction(op->GetTxId())) {
+        return false;
     }
     Execute(new TProposeWriteTransaction(this, op, source, cookie));
+    return true;
 }
 
 void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActorContext& ctx) {
@@ -347,6 +336,7 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
     YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE,
         {"tabletId", TabletID()},
         {"event", "TEvWrite"});
+    const TMonotonic receivedAt = TMonotonic::Now();
 
     const auto& record = ev->Get()->Record;
     const auto source = ev->Sender;
@@ -356,10 +346,28 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
     if (record.HasTimeoutSeconds()) {
         writeTimeout = TDuration::Seconds(record.GetTimeoutSeconds());
     }
+    const TString sender = source.ToString();
+    const TDuration timeout = writeTimeout.value_or(TDuration::Max());
+    const ui64 txId = record.GetTxId();
+    auto orbit = std::make_shared<NLWTrace::TOrbit>();
+    bool startTracked = false;
+
+    const auto trackStart = [&](ui64 pathId, ui64 size, const TString& modificationType, bool isBulk) {
+        if (startTracked) {
+            return;
+        }
+        startTracked = true;
+        TrackStartWrite(*orbit, pathId, TabletID(), txId, cookie, sender, timeout, size, modificationType, isBulk);
+    };
+    const auto trackFailed = [&](ui64 pathId, ui64 size, const TString& modificationType, bool isBulk, const TString& type,
+                                 const TString& status, const TString& reason) {
+        trackStart(pathId, size, modificationType, isBulk);
+        TrackWriteFailed(*orbit, pathId, TabletID(), txId, cookie, sender, type, status, reason);
+    };
 
     if (!TablesManager.GetPrimaryIndex()) {
-        LWPROBE(EvWrite, TabletID(), source.ToString(), cookie, record.GetTxId(), writeTimeout.value_or(TDuration::Max()), 0, "", false, false,
-            ToString(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST), "schema not ready for writing");
+        trackFailed(
+            0, 0, "", false, "immediate error", ToString(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST), "schema not ready for writing");
         Counters.GetTabletCounters()->IncCounter(COUNTER_WRITE_FAIL);
         auto result = NEvents::TDataEvents::TEvWriteResult::BuildError(
             TabletID(), 0, NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST, "schema not ready for writing");
@@ -371,8 +379,8 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
     YDB_LOG_TRACE_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
         {"evWrite", record.DebugString()});
     if (behaviourConclusion.IsFail()) {
-        LWPROBE(EvWrite, TabletID(), source.ToString(), cookie, record.GetTxId(), writeTimeout.value_or(TDuration::Max()), 0, "", false, false,
-            ToString(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST), "invalid write event: " + behaviourConclusion.GetErrorMessage());
+        trackFailed(0, 0, "", false, "immediate error", ToString(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST),
+            "invalid write event: " + behaviourConclusion.GetErrorMessage());
         Counters.GetTabletCounters()->IncCounter(COUNTER_WRITE_FAIL);
         auto result = NEvents::TDataEvents::TEvWriteResult::BuildError(TabletID(), 0, NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST,
             "invalid write event: " + behaviourConclusion.GetErrorMessage());
@@ -382,29 +390,27 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
     auto behaviour = *behaviourConclusion;
 
     if (behaviour == EOperationBehaviour::AbortWriteLock) {
-        LWPROBE(EvWrite, TabletID(), source.ToString(), cookie, record.GetTxId(), writeTimeout.value_or(TDuration::Max()), 0, "AbortWriteLock",
-            true, false, ToString(NKikimrDataEvents::TEvWriteResult::STATUS_UNSPECIFIED), "");
+        trackStart(0, 0, "AbortWriteLock", true);
         auto lockId = record.GetLocks().GetLocks()[0].GetLockId();
         TransactionToAbort(lockId);
         // answer kqp right away, the actual aborting may happen later (or might already happened)
-        LWPROBE(EvWriteResult, TabletID(), source.ToString(), lockId, cookie, "abort", true, "");
+        TrackWriteFinished(*orbit, 0, TabletID(), lockId, cookie, sender, "abort", TMonotonic::Now() - receivedAt);
         auto result = NEvents::TDataEvents::TEvWriteResult::BuildCompleted(TabletID(), lockId);
         ctx.Send(source, result.release(), 0, cookie);
         return;
     }
 
-    const auto sendError = [&](const TString& message, const NKikimrDataEvents::TEvWriteResult::EStatus status) {
+    const auto sendError = [&](const TString& message, const NKikimrDataEvents::TEvWriteResult::EStatus status, ui64 pathId = 0, ui64 size = 0,
+                               const TString& modificationType = TString(), bool isBulk = false) {
         Counters.GetTabletCounters()->IncCounter(COUNTER_WRITE_FAIL);
-        LWPROBE(EvWriteResult, TabletID(), source.ToString(), record.GetTxId(), cookie, "immediate error", false, message);
+        trackFailed(pathId, size, modificationType, isBulk, "immediate error", ToString(status), message);
         auto result = NEvents::TDataEvents::TEvWriteResult::BuildError(TabletID(), record.GetTxId(), status, message);
         ctx.Send(source, result.release(), 0, cookie);
     };
 
-    if (behaviour == EOperationBehaviour::WriteWithLock) {
-        if (auto lock = OperationsManager->GetLockOptional(record.GetLockTxId()); lock && lock->NeedsAborting()) {
-            sendError("lock is already aborted", NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
-            return;
-        }
+    if (behaviour == EOperationBehaviour::WriteWithLock && GetWriteGate().IsLockAborted(record.GetLockTxId())) {
+        sendError("transaction is aborted", NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
+        return;
     }
 
     const auto inFlightLocksRangesBytes = NOlap::TPKRangesFilter::GetFiltersTotalMemorySize();
@@ -423,66 +429,54 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
         auto commitOperation = std::make_shared<TCommitOperation>(TabletID());
         auto conclusionParse = commitOperation->Parse(*ev->Get());
         if (conclusionParse.IsFail()) {
-            LWPROBE(EvWrite, TabletID(), source.ToString(), cookie, record.GetTxId(), writeTimeout.value_or(TDuration::Max()), 0,
-                "CommitWriteLock", true, false, ToString(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST),
-                conclusionParse.GetErrorMessage());
-            sendError(conclusionParse.GetErrorMessage(), NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST);
-        } else {
-            auto* lockInfo = OperationsManager->GetLockOptional(commitOperation->GetLockId());
-            if (!lockInfo) {
-                LWPROBE(EvWrite, TabletID(), source.ToString(), cookie, record.GetTxId(), writeTimeout.value_or(TDuration::Max()), 0,
-                    "CommitWriteLock", true, false, ToString(NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN),
-                    "haven't lock for commit: " + ::ToString(commitOperation->GetLockId()));
-                sendError("haven't lock for commit: " + ::ToString(commitOperation->GetLockId()),
-                    NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
-            } else {
-                THashSet<TSchemeShardLocalPathId> schemeShardLocalPathIds;
-                for (const auto& op : lockInfo->GetWriteOperations()) {
-                    schemeShardLocalPathIds.insert(op->GetPathId().GetSchemeShardLocalPathId());
-                }
-                for (const auto& ev : lockInfo->GetEvents()) {
-                    schemeShardLocalPathIds.insert(ev->GetPathId().GetSchemeShardLocalPathId());
-                }
-                for (const auto& p : schemeShardLocalPathIds) {
-                    if (!TablesManager.ResolveInternalPathId(p, false)) {
-                        //Table is renamed or dropped
-                        sendError("unknown table: " + ::ToString(p), NKikimrDataEvents::TEvWriteResult::STATUS_SCHEME_CHANGED);
-                        return;
-                    }
-                }
-                if (commitOperation->NeedSyncLocks()) {
-                    if (lockInfo->GetGeneration() != commitOperation->GetGeneration()) {
-                        LWPROBE(EvWrite, TabletID(), source.ToString(), cookie, record.GetTxId(), writeTimeout.value_or(TDuration::Max()), 0,
-                            "CommitWriteLock", true, false, ToString(NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN),
-                            "tablet lock have another generation: " + ::ToString(lockInfo->GetGeneration()) +
-                                " != " + ::ToString(commitOperation->GetGeneration()));
-                        sendError("tablet lock have another generation: " + ::ToString(lockInfo->GetGeneration()) + " != " +
-                                      ::ToString(commitOperation->GetGeneration()), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
-                    } else if (lockInfo->GetInternalGenerationCounter() != commitOperation->GetInternalGenerationCounter()) {
-                        LWPROBE(EvWrite, TabletID(), source.ToString(), cookie, record.GetTxId(), writeTimeout.value_or(TDuration::Max()), 0,
-                            "CommitWriteLock", true, false, ToString(NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN),
-                            "tablet lock have another internal generation counter: " + ::ToString(lockInfo->GetInternalGenerationCounter()) +
-                                " != " + ::ToString(commitOperation->GetInternalGenerationCounter()));
-                        sendError(
-                            "tablet lock have another internal generation counter: " + ::ToString(lockInfo->GetInternalGenerationCounter()) +
-                                " != " + ::ToString(commitOperation->GetInternalGenerationCounter()),
-                            NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
-                    } else {
-                        ProposeTransaction(commitOperation, source, cookie);
-                    }
-                } else {
-                    ProposeTransaction(commitOperation, source, cookie);
-                }
+            sendError(conclusionParse.GetErrorMessage(), NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST, 0, 0, "CommitWriteLock", true);
+            return;
+        }
+        auto* lockInfo = OperationsManager->GetLockOptional(commitOperation->GetLockId());
+        if (!lockInfo) {
+            sendError("missing lock for commit: " + ::ToString(commitOperation->GetLockId()),
+                NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN, 0, 0, "CommitWriteLock", true);
+            return;
+        }
+        THashSet<TSchemeShardLocalPathId> schemeShardLocalPathIds;
+        for (const auto& op : lockInfo->GetWriteOperations()) {
+            schemeShardLocalPathIds.insert(op->GetPathId().GetSchemeShardLocalPathId());
+        }
+        for (const auto& ev : lockInfo->GetEvents()) {
+            schemeShardLocalPathIds.insert(ev->GetPathId().GetSchemeShardLocalPathId());
+        }
+        for (const auto& p : schemeShardLocalPathIds) {
+            if (!TablesManager.ResolveInternalPathId(p, false)) {
+                //Table is renamed or dropped
+                sendError(
+                    "unknown table: " + ::ToString(p), NKikimrDataEvents::TEvWriteResult::STATUS_SCHEME_CHANGED, 0, 0, "CommitWriteLock", true);
+                return;
             }
+        }
+        if (commitOperation->NeedSyncLocks()) {
+            if (lockInfo->GetGeneration() != commitOperation->GetGeneration()) {
+                sendError("tablet lock have another generation: " + ::ToString(lockInfo->GetGeneration()) +
+                              " != " + ::ToString(commitOperation->GetGeneration()), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN, 0,
+                    0, "CommitWriteLock", true);
+                return;
+            }
+            if (lockInfo->GetInternalGenerationCounter() != commitOperation->GetInternalGenerationCounter()) {
+                sendError("tablet lock have another internal generation counter: " + ::ToString(lockInfo->GetInternalGenerationCounter()) +
+                              " != " + ::ToString(commitOperation->GetInternalGenerationCounter()),
+                    NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN, 0, 0, "CommitWriteLock", true);
+                return;
+            }
+        }
+        if (!ProposeTransaction(commitOperation, source, cookie)) {
+            sendError("lock is being aborted: " + ::ToString(commitOperation->GetLockId()),
+                NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN, 0, 0, "CommitWriteLock", true);
         }
         return;
     }
 
     if (record.GetOperations().size() != 1) {
-        LWPROBE(EvWriteResult, TabletID(), source.ToString(), record.GetTxId(), cookie, "immediate error", false,
+        trackFailed(0, 0, "", false, "immediate error", ToString(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST),
             "only single operation is supported");
-        LWPROBE(EvWrite, TabletID(), source.ToString(), cookie, record.GetTxId(), writeTimeout.value_or(TDuration::Max()), 0, "", false, false,
-            ToString(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST), "only single operation is supported");
         Counters.GetTabletCounters()->IncCounter(COUNTER_WRITE_FAIL);
         auto result = NEvents::TDataEvents::TEvWriteResult::BuildError(
             TabletID(), 0, NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST, "only single operation is supported");
@@ -494,52 +488,41 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
     const std::optional<NEvWrite::EModificationType> mType =
         TEnumOperator<NEvWrite::EModificationType>::DeserializeFromProto(operation.GetType());
     if (!mType) {
-        LWPROBE(EvWrite, TabletID(), source.ToString(), cookie, record.GetTxId(), writeTimeout.value_or(TDuration::Max()), 0, "", false,
-            operation.GetIsBulk(), ToString(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST),
-            "operation " + NKikimrDataEvents::TEvWrite::TOperation::EOperationType_Name(operation.GetType()) + " is not supported");
         sendError("operation " + NKikimrDataEvents::TEvWrite::TOperation::EOperationType_Name(operation.GetType()) + " is not supported",
-            NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST);
+            NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST, 0, 0, "", operation.GetIsBulk());
         return;
     }
 
     if (!operation.GetTableId().HasSchemaVersion()) {
-        LWPROBE(EvWrite, TabletID(), source.ToString(), cookie, record.GetTxId(), writeTimeout.value_or(TDuration::Max()), 0, "", false,
-            operation.GetIsBulk(), ToString(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST), "schema version not set");
-        sendError("schema version not set", NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST);
+        sendError("schema version not set", NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST, 0, 0, "", operation.GetIsBulk());
         return;
     }
 
     auto schema = TablesManager.GetPrimaryIndex()->GetVersionedIndex().GetSchemaOptional(operation.GetTableId().GetSchemaVersion());
     if (!schema) {
-        LWPROBE(EvWrite, TabletID(), source.ToString(), cookie, record.GetTxId(), writeTimeout.value_or(TDuration::Max()), 0, "", false,
-            operation.GetIsBulk(), ToString(NKikimrDataEvents::TEvWriteResult::STATUS_SCHEME_CHANGED), "unknown schema version");
-        sendError("unknown schema version", NKikimrDataEvents::TEvWriteResult::STATUS_SCHEME_CHANGED);
+        sendError("unknown schema version", NKikimrDataEvents::TEvWriteResult::STATUS_SCHEME_CHANGED, 0, 0, "", operation.GetIsBulk());
         return;
     }
 
     const auto schemeShardLocalPathId = TSchemeShardLocalPathId::FromProto(operation.GetTableId());
     const auto& internalPathId = TablesManager.ResolveInternalPathId(schemeShardLocalPathId, false);
     if (!internalPathId) {
-        LWPROBE(EvWrite, TabletID(), source.ToString(), cookie, record.GetTxId(), writeTimeout.value_or(TDuration::Max()), 0, "", false,
-            operation.GetIsBulk(), ToString(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST), "unknown table");
         YDB_LOG_WARN_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
             {"event", "unknown_table"},
             {"pathId", schemeShardLocalPathId});
-        sendError("unknown table", NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST);
+        sendError("unknown table", NKikimrDataEvents::TEvWriteResult::STATUS_SCHEME_CHANGED, 0, 0, "", operation.GetIsBulk());
         return;
     }
     const auto& pathId = TUnifiedPathId::BuildValid(*internalPathId, schemeShardLocalPathId);
-    if (!TablesManager.IsReadyForStartWrite(*internalPathId, false)) {
-        LWPROBE(EvWrite, TabletID(), source.ToString(), cookie, record.GetTxId(), writeTimeout.value_or(TDuration::Max()), 0, "", false,
-            operation.GetIsBulk(), ToString(NKikimrDataEvents::TEvWriteResult::STATUS_INTERNAL_ERROR), "table not writable");
-        sendError("table not writable", NKikimrDataEvents::TEvWriteResult::STATUS_INTERNAL_ERROR);
+    if (!GetWriteGate().IsTableWritable(*internalPathId)) {
+        sendError("table is dropped", NKikimrDataEvents::TEvWriteResult::STATUS_SCHEME_CHANGED, internalPathId->GetRawValue(), 0, "",
+            operation.GetIsBulk());
         return;
     }
 
     if (TablesManager.GetTable(*internalPathId).IsReadOnly(schemeShardLocalPathId)) {
-        LWPROBE(EvWrite, TabletID(), source.ToString(), cookie, record.GetTxId(), writeTimeout.value_or(TDuration::Max()), 0, "", false,
-            operation.GetIsBulk(), ToString(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST), "table is read only");
-        sendError("table is read only", NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST);
+        sendError("table is read only", NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST, internalPathId->GetRawValue(), 0, "",
+            operation.GetIsBulk());
         return;
     }
 
@@ -547,41 +530,23 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
 
     auto arrowData = std::make_shared<TArrowData>(schema);
     if (!arrowData->Parse(operation, NEvWrite::TPayloadReader<NEvents::TDataEvents::TEvWrite>(*ev->Get()))) {
-        LWPROBE(EvWrite, TabletID(), source.ToString(), cookie, record.GetTxId(), writeTimeout.value_or(TDuration::Max()), arrowData->GetSize(),
-            "", false, operation.GetIsBulk(), ToString(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST), "parsing data error");
-        sendError("parsing data error", NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST);
+        sendError("parsing data error", NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST, internalPathId->GetRawValue(),
+            arrowData->GetSize(), "", operation.GetIsBulk());
         return;
     }
 
     if (!AppDataVerified().ColumnShardConfig.GetWritingEnabled()) {
-        LWPROBE(EvWrite, TabletID(), source.ToString(), cookie, record.GetTxId(), writeTimeout.value_or(TDuration::Max()), arrowData->GetSize(),
-            "", false, operation.GetIsBulk(), ToString(NKikimrDataEvents::TEvWriteResult::STATUS_CANCELLED), "writing disabled");
-        sendError("writing disabled", NKikimrDataEvents::TEvWriteResult::STATUS_CANCELLED);
+        sendError("writing disabled", NKikimrDataEvents::TEvWriteResult::STATUS_CANCELLED, internalPathId->GetRawValue(), arrowData->GetSize(),
+            "", operation.GetIsBulk());
         return;
     }
 
     const bool isDelete = *mType == NEvWrite::EModificationType::Delete;
-    const bool outOfSpace = SpaceWatcher->SubDomainOutOfSpace && !isDelete;
-    if (outOfSpace) {
-        YDB_LOG_WARN_COMP(NKikimrServices::TX_COLUMNSHARD, "",
-            {"event", "skip_writing"},
-            {"reason", "quota_exceeded"},
-            {"source", "dataevent"});
-    }
-    auto overloadStatus = outOfSpace ? TOverloadStatus{ EOverloadStatus::Disk,
-        "The disk quota has been exhausted. Please increase the available database disk resources or delete unused data." }
-                                     : CheckOverloadedImmediate(*internalPathId);
-    if (overloadStatus.Status == EOverloadStatus::None) {
-        overloadStatus = ResourcesStatusToOverloadStatus(Counters.GetWritesMonitor()->OnStartWrite(arrowData->GetSize()));
-    }
-    if (overloadStatus.Status != EOverloadStatus::None) {
-        const NKikimrDataEvents::TEvWriteResult::EStatus writeStatus =
-            outOfSpace ? NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED
-                       : NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED;
-        LWPROBE(EvWriteResult, TabletID(), source.ToString(), record.GetTxId(), cookie, "immediate error", false, "overload data error");
-        LWPROBE(EvWrite, TabletID(), source.ToString(), cookie, record.GetTxId(), writeTimeout.value_or(TDuration::Max()), arrowData->GetSize(),
-            "", false, operation.GetIsBulk(), ToString(writeStatus), "overload data error " + ToString(overloadStatus.Status));
-        auto result = NEvents::TDataEvents::TEvWriteResult::BuildError(TabletID(), 0, writeStatus,
+    if (const std::optional<TWriteGate::TRejection> rejection = GetWriteGate().TryStartWrite(isDelete, arrowData->GetSize())) {
+        const TOverloadStatus& overloadStatus = rejection->Overload;
+        trackFailed(internalPathId->GetRawValue(), arrowData->GetSize(), "", operation.GetIsBulk(), "immediate error",
+            ToString(rejection->Answer), "overload data error " + ToString(overloadStatus.Status));
+        auto result = NEvents::TDataEvents::TEvWriteResult::BuildError(TabletID(), 0, rejection->Answer,
             TStringBuilder{} << "Column shard " << TabletID() << " is overloaded. Reason: " << overloadStatus.Reason);
 
         if ((overloadStatus.Status == EOverloadStatus::ShardWritesSizeInFly || overloadStatus.Status == EOverloadStatus::ShardWritesInFly) &&
@@ -642,20 +607,81 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
                 {"source", source},
                 {"cookie", cookie});
 
-            LWPROBE(EvWrite, TabletID(), source.ToString(), cookie, record.GetTxId(), writeTimeout.value_or(TDuration::Max()), 0, "", false,
-                operation.GetIsBulk(), ToString(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST), errorMessage);
-            sendError(errorMessage, NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST);
+            sendError(errorMessage, NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST, internalPathId->GetRawValue(), 0, "",
+                operation.GetIsBulk());
             return;
         }
     }
 
-    LWPROBE(EvWrite, TabletID(), source.ToString(), cookie, record.GetTxId(), writeTimeout.value_or(TDuration::Max()), arrowData->GetSize(), "",
-        true, operation.GetIsBulk(), "", "");
+    const ui64 rawPathId = internalPathId->GetRawValue();
+    const TString modificationType = NKikimrDataEvents::TEvWrite::TOperation::EOperationType_Name(operation.GetType());
+    trackStart(rawPathId, arrowData->GetSize(), modificationType, isBulk);
+    LWTRACK(WriteEnqueued, *orbit, rawPathId, TabletID(), record.GetTxId(), cookie, TMonotonic::Now() - receivedAt);
 
-    WriteTasksQueue->Enqueue(TWriteTask(arrowData, schema, source, ev->Recipient, granuleShardingVersionId, pathId, cookie, mvccSnapshot, lockId,
-        record.GetLockNodeId(), lockMode, *mType, behaviour, writeTimeout, record.GetTxId(), isBulk,
-        record.HasOverloadSubscribe() ? record.GetOverloadSubscribe() : std::optional<ui64>()));
-    WriteTasksQueue->Drain(false, ctx);
+    GetWriteGate().AddToWriteQueue(TWriteTask(arrowData, schema, source, granuleShardingVersionId, pathId, cookie, mvccSnapshot, lockId,
+        record.GetLockNodeId(), lockMode, *mType, behaviour, writeTimeout, record.GetTxId(), isBulk, std::move(orbit), receivedAt));
+    DrainWriteQueue(ctx);
+}
+
+void TColumnShard::DrainWriteQueue(const TActorContext& ctx, const bool isRetryWakeup) {
+    TWriteGate::TDrainedWrites drained = GetWriteGate().DrainWriteQueue(ctx, isRetryWakeup);
+    for (const TWriteTask& task : drained.TableDropped) {
+        task.Abort(this, "table is dropped", ctx, NKikimrDataEvents::TEvWriteResult::STATUS_SCHEME_CHANGED);
+    }
+    for (const TWriteTask& task : drained.LockAborted) {
+        task.Abort(this, "transaction is aborted", ctx, NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
+    }
+    for (const auto& [task, overload] : drained.TimedOut) {
+        if (overload != EOverloadStatus::None) {
+            task.FailByOverload(this, overload, ctx);
+        } else {
+            task.Abort(this, "timeout", ctx, NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED);
+        }
+    }
+    for (const NOlap::TEvPassWriteGate::TPtr& ev : drained.TimedOutWaitingForLoadedPortions) {
+        FailStartedWrite(*ev->Get(), NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED, "timeout", ctx);
+    }
+    for (const TWriteTask& task : drained.ToStart) {
+        task.Execute(this, ctx);
+    }
+}
+
+void TColumnShard::FailStartedWrite(const NOlap::TEvPassWriteGate& batch, const NKikimrDataEvents::TEvWriteResult::EStatus status,
+    const TString& reason, const TActorContext& ctx) {
+    const NEvWrite::TWriteData& writeData = batch.GetWriteData();
+    const NEvWrite::TWriteMeta& writeMeta = writeData.GetWriteMeta();
+    const TWriteOperation::TPtr operation = OperationsManager->GetOperationVerified((TOperationWriteId)writeMeta.GetWriteId());
+    OperationsManager->SetOperationFinished(operation->GetWriteId());
+    Counters.GetWritesMonitor()->OnFinishWrite(writeData.GetSize(), 1);
+    TrackWriteFailed(writeMeta, "wait_loaded_portions", ToString(status), reason);
+    writeMeta.OnStage(NEvWrite::EWriteStage::Replied);
+    ctx.Send(writeMeta.GetSource(),
+        NEvents::TDataEvents::TEvWriteResult::BuildError(TabletID(), operation->GetLockId(), status, reason).release(), 0,
+        operation->GetCookie());
+    writeMeta.OnStage(NEvWrite::EWriteStage::Aborted);
+    // only an ephemeral lock is ours to drop; a pending abort of a transaction waits for its operations to finish, as after a landed write
+    if (operation->GetBehaviour() == EOperationBehaviour::NoTxWrite) {
+        TransactionToAbort(operation->GetLockId());
+    } else {
+        MaybeAbortTransaction(operation->GetLockId());
+    }
+}
+
+void TColumnShard::Handle(NOlap::TEvPassWriteGate::TPtr& ev, const TActorContext& ctx) {
+    switch (GetWriteGate().PassPreparedBatch(ev, ctx)) {
+        case TWriteGate::EBatchDecision::Pass:
+            NConveyorComposite::TInsertServiceOperator::SendTaskToExecute(std::make_shared<NOlap::TStartWritingPreparedBatchTask>(
+                std::move(ev->Get()->MutableWriteData()), ev->Get()->GetBatch(), ev->Get()->GetContext()));
+            return;
+        case TWriteGate::EBatchDecision::Hold:
+            return;
+        case TWriteGate::EBatchDecision::TableDropped:
+            FailStartedWrite(*ev->Get(), NKikimrDataEvents::TEvWriteResult::STATUS_SCHEME_CHANGED, "table is dropped", ctx);
+            return;
+        case TWriteGate::EBatchDecision::LockAborted:
+            FailStartedWrite(*ev->Get(), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN, "transaction is aborted", ctx);
+            return;
+    }
 }
 
 }   // namespace NKikimr::NColumnShard

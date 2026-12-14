@@ -6,6 +6,7 @@ checkstyle {
 }
 
 tasks.withType<Checkstyle>() {
+    maxHeapSize.set("1G")
     exclude(
         "**/codegen.collect/**",
         "**/generated/**"

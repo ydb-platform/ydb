@@ -1,5 +1,9 @@
 #include "runtime_settings_configuration.h"
 
+#include <library/cpp/hyperloglog/hyperloglog.h>
+
+#include <util/generic/singleton.h>
+
 namespace NYql {
 
 namespace {
@@ -36,26 +40,29 @@ auto MakeDatumValidationModeSerializer() {
 } // namespace
 
 #define REGISTER_RUNTIME_SETTING(setting) \
-    (*this).AddSetting(#setting, setting.Setting_)
+    AddSetting(#setting, [](auto& settings) -> auto& { return settings.setting.Setting_; })
+
+const TRuntimeSettingsConfiguration& TRuntimeSettingsConfiguration::Get() {
+    struct TInstance {
+        const TRuntimeSettingsConfiguration Configuration;
+    };
+    return Singleton<TInstance>()->Configuration;
+}
 
 TRuntimeSettingsConfiguration::TRuntimeSettingsConfiguration()
-    : TRuntimeSettingsConfiguration(TRuntimeSettings())
-{
-}
-
-TRuntimeSettingsConfiguration::TRuntimeSettingsConfiguration(const TQContext& QContext)
-    : TRuntimeSettingsConfiguration(TRuntimeSettings(), QContext)
-{
-}
-
-TRuntimeSettingsConfiguration::TRuntimeSettingsConfiguration(const TRuntimeSettings& settings, const TQContext& QContext)
-    : TSettingDispatcher("runtime_settings", QContext)
-    , TRuntimeSettings(settings)
+    : NCommon::TDispatcher<TRuntimeSettings>("runtime_settings", /*strictConfigValidation=*/false, /*normalizeSettingNames=*/false)
 {
     REGISTER_RUNTIME_SETTING(DatumValidation)
         .Parser(MakeDatumValidationModeParser())
         .Serializer(MakeDatumValidationModeSerializer());
     REGISTER_RUNTIME_SETTING(TestHostSetting);
+    REGISTER_RUNTIME_SETTING(UdfProfileEnable);
+    REGISTER_RUNTIME_SETTING(UdfProfileMinTimeUs);
+    REGISTER_RUNTIME_SETTING(UdfProfileGraceCount);
+    REGISTER_RUNTIME_SETTING(UdfProfileExcludeModules);
+    REGISTER_RUNTIME_SETTING(UdfProfileHLLPrecision)
+        .Lower(THyperLogLogBase::PRECISION_MIN)
+        .Upper(THyperLogLogBase::PRECISION_MAX);
 }
 
 } // namespace NYql

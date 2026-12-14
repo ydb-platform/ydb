@@ -2,6 +2,8 @@
 #include "arrow_metadata_constants.h"
 #include "arrow_helpers.h"
 
+#include <yt/yt/core/yson/pull_parser.h>
+
 #include <yt/yt/client/formats/parser.h>
 
 #include <yt/yt/client/table_client/helpers.h>
@@ -21,6 +23,7 @@
 #include <util/generic/buffer.h>
 
 #include <util/stream/buffer.h>
+#include <util/stream/mem.h>
 
 #include <contrib/libs/apache/arrow_next/cpp/src/arrow/api.h>
 #include <contrib/libs/apache/arrow_next/cpp/src/arrow/type_fwd.h>
@@ -652,6 +655,18 @@ bool HasYsonTypeInMetadata(const std::shared_ptr<arrow20::Field>& schemaField)
     return GetArrowMetadataYTType(schemaField) == YTTypeMetadataValueYson;
 }
 
+void ValidateYsonValue(TStringBuf value)
+{
+    try {
+        ValidateAnyValue(value);
+    } catch (const std::exception& ex) {
+        THROW_ERROR_EXCEPTION("Value of a column with metadata %Qv=%Qv is not a valid YSON",
+            YTTypeMetadataKey,
+            YTTypeMetadataValueYson)
+            .With(ex);
+    }
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 class TArraySimpleVisitor
@@ -781,12 +796,27 @@ public:
     // String types.
     arrow20::Status Visit(const arrow20::StringType& /*type*/) override
     {
-        return ParseStringLikeArray<arrow20::StringArray>();
+        return VisitStringLike<arrow20::StringArray>();
+    }
+
+    arrow20::Status Visit(const arrow20::LargeStringType& /*type*/) override
+    {
+        return VisitStringLike<arrow20::LargeStringArray>();
     }
 
     arrow20::Status Visit(const arrow20::BinaryType& /*type*/) override
     {
-        return ParseStringLikeArray<arrow20::BinaryArray>();
+        return VisitStringLike<arrow20::BinaryArray>();
+    }
+
+    arrow20::Status Visit(const arrow20::LargeBinaryType& /*type*/) override
+    {
+        return VisitStringLike<arrow20::LargeBinaryArray>();
+    }
+
+    arrow20::Status Visit(const arrow20::FixedSizeBinaryType& /*type*/) override
+    {
+        return VisitStringLike<arrow20::FixedSizeBinaryArray>();
     }
 
     // Boolean type.
@@ -803,14 +833,14 @@ public:
 
     arrow20::Status Visit(const arrow20::Decimal128Type& type) override
     {
-        return ParseStringLikeArray<arrow20::Decimal128Array>([&] (TStringBuf value, i64 columnId) {
+        return ParseStringLike<arrow20::Decimal128Array>([&] (TStringBuf value, i64 columnId) {
             return MakeDecimalBinaryValue<TDecimal::TValue128>(value, columnId, type.precision());
         });
     }
 
     arrow20::Status Visit(const arrow20::Decimal256Type& type) override
     {
-        return ParseStringLikeArray<arrow20::Decimal256Array>([&] (TStringBuf value, i64 columnId) {
+        return ParseStringLike<arrow20::Decimal256Array>([&] (TStringBuf value, i64 columnId) {
             return MakeDecimalBinaryValue<TDecimal::TValue256>(value, columnId, type.precision());
         });
     }
@@ -982,7 +1012,7 @@ private:
     }
 
     template <typename ArrayType>
-    arrow20::Status ParseStringLikeArray(auto makeUnversionedValueFunc)
+    arrow20::Status ParseStringLike(auto makeUnversionedValueFunc)
     {
         auto array = std::static_pointer_cast<ArrayType>(Array_);
         YT_VERIFY(array->length() <= std::ssize(*RowValues_));
@@ -1006,17 +1036,31 @@ private:
     }
 
     template <typename ArrayType>
-    arrow20::Status ParseStringLikeArray()
+    arrow20::Status VisitStringLike()
     {
-        // Note that MakeUnversionedValue actually has third argument in its signature,
-        // which leads to a "too few arguments" in the point of its invocation if we try to pass
-        // it directly to ParseStringLikeArray.
-        return ParseStringLikeArray<ArrayType>([this] (TStringBuf value, i64 columnId) {
-            if (HasYsonTypeInMetadata(SchemaField_)) {
-                return MakeUnversionedAnyValue(value, columnId);
-            } else {
-                return MakeUnversionedStringValue(value, columnId);
-            }
+        if ((!ColumnType_ || *ColumnType_ == ESimpleLogicalValueType::Any) &&
+            HasYsonTypeInMetadata(SchemaField_))
+        {
+            return ParseYson<ArrayType>();
+        } else {
+            return ParseString<ArrayType>();
+        }
+    }
+
+    template <typename ArrayType>
+    arrow20::Status ParseYson()
+    {
+        return ParseStringLike<ArrayType>([] (TStringBuf value, i64 columnId) {
+            ValidateYsonValue(value);
+            return MakeUnversionedAnyValue(value, columnId);
+        });
+    }
+
+    template <typename ArrayType>
+    arrow20::Status ParseString()
+    {
+        return ParseStringLike<ArrayType>([] (TStringBuf value, i64 columnId) {
+            return MakeUnversionedStringValue(value, columnId);
         });
     }
 
@@ -1248,13 +1292,31 @@ public:
     arrow20::Status Visit(const arrow20::StringType& type) override
     {
         CheckArrowTypeMatch(YTType_->AsSimpleTypeRef().GetElement(), type.type_name(), Array_->type());
-        return ParseStringLikeArray<arrow20::StringArray>();
+        return VisitStringLike<arrow20::StringArray>();
+    }
+
+    arrow20::Status Visit(const arrow20::LargeStringType& type) override
+    {
+        CheckArrowTypeMatch(YTType_->AsSimpleTypeRef().GetElement(), type.type_name(), Array_->type());
+        return VisitStringLike<arrow20::LargeStringArray>();
     }
 
     arrow20::Status Visit(const arrow20::BinaryType& type) override
     {
         CheckArrowTypeMatch(YTType_->AsSimpleTypeRef().GetElement(), type.type_name(), Array_->type());
-        return ParseStringLikeArray<arrow20::BinaryArray>();
+        return VisitStringLike<arrow20::BinaryArray>();
+    }
+
+    arrow20::Status Visit(const arrow20::LargeBinaryType& type) override
+    {
+        CheckArrowTypeMatch(YTType_->AsSimpleTypeRef().GetElement(), type.type_name(), Array_->type());
+        return VisitStringLike<arrow20::LargeBinaryArray>();
+    }
+
+    arrow20::Status Visit(const arrow20::FixedSizeBinaryType& type) override
+    {
+        CheckArrowTypeMatch(YTType_->AsSimpleTypeRef().GetElement(), type.type_name(), Array_->type());
+        return VisitStringLike<arrow20::FixedSizeBinaryArray>();
     }
 
     // Boolean types.
@@ -1293,14 +1355,14 @@ public:
 
     arrow20::Status Visit(const arrow20::Decimal128Type& type) override
     {
-        return ParseStringLikeArray<arrow20::Decimal128Array>([&] (TStringBuf value) {
+        return ParseStringLike<arrow20::Decimal128Array>([&] (TStringBuf value) {
             WriteDecimalBinary<TDecimal::TValue128>(value, type.precision());
         });
     }
 
     arrow20::Status Visit(const arrow20::Decimal256Type& type) override
     {
-        return ParseStringLikeArray<arrow20::Decimal256Array>([&] (TStringBuf value) {
+        return ParseStringLike<arrow20::Decimal256Array>([&] (TStringBuf value) {
             WriteDecimalBinary<TDecimal::TValue256>(value, type.precision());
         });
     }
@@ -1355,22 +1417,45 @@ private:
     }
 
     template <typename ArrayType>
-    arrow20::Status ParseStringLikeArray()
+    arrow20::Status VisitStringLike()
     {
-        return ParseStringLikeArray<ArrayType>([&] (TStringBuf value) {
+        if (YTType_->AsSimpleTypeRef().GetElement() == ESimpleLogicalValueType::Any &&
+            HasYsonTypeInMetadata(SchemaField_))
+        {
+            return ParseYson<ArrayType>();
+        } else {
+            return ParseString<ArrayType>();
+        }
+    }
+
+    template <typename ArrayType>
+    arrow20::Status ParseYson()
+    {
+        return ParseStringLike<ArrayType>([&] (TStringBuf value) {
+            ValidateYsonValue(value);
+            TMemoryInput input(value);
+            NYson::TYsonPullParser parser(&input, NYson::EYsonType::Node);
+            parser.TransferComplexValue(Writer_);
+        });
+    }
+
+    template <typename ArrayType>
+    arrow20::Status ParseString()
+    {
+        return ParseStringLike<ArrayType>([&] (TStringBuf value) {
             Writer_->WriteBinaryString(value);
         });
     }
 
     template <typename ArrayType>
-    arrow20::Status ParseStringLikeArray(auto writeStringValue)
+    arrow20::Status ParseStringLike(auto writeValue)
     {
         auto array = std::static_pointer_cast<ArrayType>(Array_);
         if (array->IsNull(RowIndex_)) {
             Writer_->WriteEntity();
         } else {
             auto element = array->GetView(RowIndex_);
-            writeStringValue(TStringBuf(element.data(), element.size()));
+            writeValue(TStringBuf(element.data(), element.size()));
         }
         return arrow20::Status::OK();
     }
@@ -1529,8 +1614,8 @@ private:
                     ThrowOnError(listValue->type()->Accept(&visitor));
                 } catch (const std::exception& ex) {
                     THROW_ERROR_EXCEPTION("Failed to parse arrow type \"list\"")
-                        << TErrorAttribute("offset", offset)
-                        << ex;
+                        .With("offset", offset)
+                        .With(ex);
                 }
                 Writer_->WriteItemSeparator();
             }
@@ -1572,8 +1657,8 @@ private:
                     ThrowOnError(keyList->type()->Accept(&keyVisitor));
                 } catch (const std::exception& ex) {
                     THROW_ERROR_EXCEPTION("Failed to parse arrow key field of type \"map\"")
-                        << TErrorAttribute("offset", offset)
-                        << ex;
+                        .With("offset", offset)
+                        .With(ex);
                 }
 
                 Writer_->WriteItemSeparator();
@@ -1583,8 +1668,8 @@ private:
                     ThrowOnError(valueList->type()->Accept(&valueVisitor));
                 } catch (const std::exception& ex) {
                     THROW_ERROR_EXCEPTION("Failed to parse arrow value field type \"map\"")
-                        << TErrorAttribute("offset", offset)
-                        << ex;
+                        .With("offset", offset)
+                        .With(ex);
                 }
 
                 Writer_->WriteItemSeparator();
@@ -1621,8 +1706,8 @@ private:
             } else {
                 if (std::ssize(structFields) != array->num_fields()) {
                     THROW_ERROR_EXCEPTION("The number of fields in the Arrow \"struct\" type does not match the number of fields in the YT \"struct\" type")
-                        << TErrorAttribute("arrow_field_count", array->num_fields())
-                        << TErrorAttribute("yt_field_count", std::ssize(structFields));
+                        .With("arrow_field_count", array->num_fields())
+                        .With("yt_field_count", std::ssize(structFields));
                 }
             }
 
@@ -1637,7 +1722,7 @@ private:
                     ThrowOnError(arrowField->type()->Accept(&visitor));
                 } catch (const std::exception& ex) {
                     THROW_ERROR_EXCEPTION("Failed to parse arrow struct field %Qv", field.Name)
-                        << ex;
+                        .With(ex);
                 }
 
                 Writer_->WriteItemSeparator();
@@ -1662,7 +1747,7 @@ private:
             }
             if (array->num_fields() != 1) {
                 THROW_ERROR_EXCEPTION("The number of fields in the Arrow \"struct\" type is not equal to 1 for the YT \"optional\" type")
-                    << TErrorAttribute("arrow_field_count", array->num_fields());
+                    .With("arrow_field_count", array->num_fields());
             }
 
             const auto& arrowField = array->field(0);
@@ -1671,7 +1756,7 @@ private:
                 ThrowOnError(arrowField->type()->Accept(&visitor));
             } catch (const std::exception& ex) {
                 THROW_ERROR_EXCEPTION("Failed to parse arrow struct field for the YT \"optional\" type")
-                    << ex;
+                    .With(ex);
             }
 
             Writer_->WriteItemSeparator();
@@ -1911,7 +1996,8 @@ void PrepareArray(
                     columnId);
 
             case ELogicalMetatype::Tagged:
-                // Denullified type should not contain tagged type.
+            case ELogicalMetatype::AggregateState:
+                // Denullified type should not contain tagged types.
                 YT_ABORT();
                 break;
         }
@@ -1998,7 +2084,7 @@ public:
                     Options_.MaxAllocationBytes);
             } catch (const std::exception& ex) {
                 THROW_ERROR_EXCEPTION("Failed to parse column %Qv", columnName)
-                    << ex;
+                    .With(ex);
             }
         }
 
@@ -2049,7 +2135,7 @@ class TLimitingArrowMemoryPool
     : public arrow20::MemoryPool
 {
 public:
-    explicit TLimitingArrowMemoryPool(int64_t maxSingleAllocationBytes)
+    explicit TLimitingArrowMemoryPool(i64 maxSingleAllocationBytes)
         : MaxSingleAllocationBytes_(maxSingleAllocationBytes)
     { }
 
@@ -2099,7 +2185,7 @@ public:
     }
 
 private:
-    const int64_t MaxSingleAllocationBytes_;
+    const i64 MaxSingleAllocationBytes_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2108,7 +2194,7 @@ class TArrowParser
     : public IParser
 {
 public:
-    explicit TArrowParser(IValueConsumer* valueConsumer, TArrowParserOptions options = {})
+    TArrowParser(IValueConsumer* valueConsumer, TArrowParserOptions options = {})
         : Listener_(std::make_shared<TListener>(valueConsumer, options))
         , Options_(std::move(options))
         , MemoryPool_(Options_.MaxAllocationBytes.value_or(std::numeric_limits<int64_t>::max()))
@@ -2158,12 +2244,20 @@ public:
 
     void Finish() override
     {
+        // TODO(dagorokhov): reject empty (0-byte) input (YT-28650)
         if (LastState_ == EListenerState::InProgress) {
             THROW_ERROR_EXCEPTION("Unexpected end of stream");
         }
     }
 
 private:
+    const std::shared_ptr<TListener> Listener_;
+    const TArrowParserOptions Options_;
+
+    TLimitingArrowMemoryPool MemoryPool_;
+    std::shared_ptr<arrow20::ipc::StreamDecoder> Decoder_;
+    EListenerState LastState_ = EListenerState::Empty;
+
     std::shared_ptr<arrow20::ipc::StreamDecoder> MakeDecoder()
     {
         arrow20::ipc::IpcReadOptions ipcOptions;
@@ -2172,18 +2266,12 @@ private:
             // Limit the number of variadic buffers per BinaryView column.
             // A crafted IPC stream can declare a huge variadic_buffer_count, causing
             // std::vector<shared_ptr<Buffer>>::resize() to allocate via operator new
-            // (not the memory pool). Cap at MaxAllocationBytes / sizeof(shared_ptr<Buffer>).
+            // (not the memory pool).
             ipcOptions.max_variadic_buffer_count =
                 *Options_.MaxAllocationBytes / static_cast<int64_t>(sizeof(std::shared_ptr<arrow20::Buffer>));
         }
         return std::make_shared<arrow20::ipc::StreamDecoder>(Listener_, ipcOptions);
     }
-
-    const std::shared_ptr<TListener> Listener_;
-    const TArrowParserOptions Options_;
-    TLimitingArrowMemoryPool MemoryPool_;
-    std::shared_ptr<arrow20::ipc::StreamDecoder> Decoder_;
-    EListenerState LastState_ = EListenerState::Empty;
 };
 
 } // namespace
@@ -2192,7 +2280,7 @@ private:
 
 std::unique_ptr<IParser> CreateParserForArrow(IValueConsumer* consumer, const TArrowParserOptions& options)
 {
-    return std::make_unique<TArrowParser>(consumer, std::move(options));
+    return std::make_unique<TArrowParser>(consumer, options);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

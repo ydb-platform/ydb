@@ -2,6 +2,8 @@
 
 #include <ydb/library/security/util.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_SLOW_LOG
+
 namespace NKikimr::NKqp {
 
 using namespace NYql;
@@ -125,13 +127,14 @@ void SlowLogQuery(const TActorContext &ctx, const TKikimrConfiguration* config, 
             resultsSize += result.ByteSize();
         }
 
-        LOG_LOG_S(ctx, priority, NKikimrServices::KQP_SLOW_LOG, requestInfo
-            << "Slow query, duration: " << duration.ToString()
-            << ", status: " << status
-            << ", user: " << username
-            << ", results: " << resultsSize << 'b'
-            << ", text: \"" << EscapeC(protectedQueryText) << '"'
-            << ", parameters: " << paramsSize);
+        YDB_LOG_CTX(ctx, priority, "Slow query, b",
+            {"requestInfo", requestInfo},
+            {"duration", duration},
+            {"status", status},
+            {"user", username},
+            {"results", resultsSize},
+            {"text", EscapeC(protectedQueryText)},
+            {"parameters", paramsSize});
     }
 }
 
@@ -177,7 +180,8 @@ bool IsSameProtoType(const NKikimrMiniKQL::TType& actual, const NKikimrMiniKQL::
 
 bool CanCacheQuery(const NKqpProto::TKqpPhyQuery& query) {
     for (const auto& tx : query.GetTransactions()) {
-        if (tx.GetType() == NKqpProto::TKqpPhyTx::TYPE_SCHEME) {
+        // Keep CHECKSUM TABLE plans cacheable so Table API clients can execute them by prepared query ID.
+        if ((tx.GetType() == NKqpProto::TKqpPhyTx::TYPE_SCHEME && !tx.GetSchemeOperation().HasPublishChecksum()) || FindTableTruncateSink(tx)) {
             return false;
         }
 

@@ -2,7 +2,9 @@
 #include "json_pipe_req.h"
 #include "log.h"
 #include "viewer_helper.h"
+#include <ydb/core/blobstorage/vdisk/common/vdisk_outofspace.h>
 #include <ydb/library/actors/interconnect/interconnect.h>
+#include <algorithm>
 
 namespace NKikimr::NViewer {
 
@@ -110,6 +112,20 @@ enum class EGroupFields : ui8 {
     MaxVDiskRawUsage,
     MaxNormalizedOccupancy,
     CapacityAlert,
+    GroupSizeInUnits,
+    BridgeSyncStatus,
+    BridgeSyncStage,
+    BridgeSyncLastError,
+    BridgeSyncLastProgressTimestamp,
+    BridgeSyncCopyBytesPerSecond,
+    BridgeSyncRemainingBytes,
+    BridgeSyncRemainingBytesComplete,
+    BridgeSyncRunning,
+    BridgeSyncLastErrorTimestamp,
+    BridgeSyncErrorCount,
+    BridgeMode,
+    BridgeGroups,
+    BridgeSyncSecondsLeft,
     COUNT
 };
 
@@ -152,12 +168,28 @@ public:
     std::unordered_map<TNodeId, TRequestResponse<TEvWhiteboard::TEvPDiskStateResponse>> PDiskStateResponse;
     ui64 PDiskStateRequestsInFlight = 0;
 
+    // Ids requested by a query param. ToApply field is emptied as soon as the corresponding filter has
+    // been applied to the group view, while Requested field keeps the original set - it's needed to
+    // validate that the request doesn't reach out of the database.
+    template<typename TId>
+    struct TIdsFilter {
+        std::unordered_set<TId> Requested; // as they came from the query params
+        std::unordered_set<TId> ToApply; // not applied to the group view yet
+
+        void Parse(const TString& value) {
+            SplitIds(value, ',', Requested);
+            ToApply = Requested;
+        }
+    };
+
     TString Filter;
-    std::unordered_set<TString> DatabaseStoragePools;
+    std::unordered_set<TString> DatabaseStoragePools; // storage pools of the requested database
+    bool DatabaseStoragePoolsApplied = false; // the pre-filter by DatabaseStoragePools is already applied
+    bool DatabaseDescriptionReceived = false; // the description of the requested database (with its storage pools) was received
     std::unordered_set<TString> FilterStoragePools;
-    std::unordered_set<TGroupId> FilterGroupIds;
-    std::unordered_set<TNodeId> FilterNodeIds;
-    std::unordered_set<ui32> FilterPDiskIds;
+    TIdsFilter<TGroupId> FilterGroupIds;
+    TIdsFilter<TNodeId> FilterNodeIds;
+    TIdsFilter<ui32> FilterPDiskIds;
 
     enum class EWith {
         Everything,
@@ -195,9 +227,12 @@ public:
         ui64 EnforcedDynamicSlotSize = 0;
         ui32 SlotCount = 0;
         ui32 SlotSizeInUnits = 0;
+        ui64 ExpectedSlotSize = 0;
+        std::optional<ui64> UserChunkPoolSize;
         ui32 NumActiveSlots = 0;
         ui64 Category = 0;
         TString DecommitStatus;
+        TString MaintenanceStatus;
         NKikimrViewer::EFlag DiskSpace = NKikimrViewer::EFlag::Grey;
         float PDiskUsage = 0;
 
@@ -221,11 +256,18 @@ public:
         ui64 GetSlotTotalSize() const {
             if (EnforcedDynamicSlotSize) {
                 return EnforcedDynamicSlotSize;
+            } else if (ExpectedSlotSize) {
+                return ExpectedSlotSize;
             } else if (SlotCount) {
                 return TotalSize / SlotCount;
             } else {
                 return TotalSize / 16;
             }
+        }
+
+        ui64 GetOwnerQuota(ui32 groupSizeInUnits) const {
+            return TPDiskConfig::GetOwnerQuota(GetSlotTotalSize(), groupSizeInUnits, SlotSizeInUnits,
+                ExpectedSlotSize, UserChunkPoolSize);
         }
 
         float GetDiskSpaceUsage() const {
@@ -277,6 +319,7 @@ public:
         TString Erasure;
         TErasureType::EErasureSpecies ErasureSpecies = TErasureType::ErasureNone;
         TString State;
+        NKikimrViewer::TStorageGroupStateInfo StateInfo;
         ui32 StateSortKey = 0;
         ui32 EncryptionMode = 0;
         ui32 GroupSizeInUnits = 0;
@@ -295,6 +338,8 @@ public:
         NKikimrViewer::EFlag DiskSpace = NKikimrViewer::EFlag::Grey;
         float DiskSpaceUsage = 0; // the highest
         TString PileName;
+        const NKikimrSysView::TGroupInfo* BscInfo = nullptr;
+        bool IsSinglePileOrdinaryGroup = false;
         float MaxPDiskUsage = 0;
         float MaxVDiskSlotUsage = 0;
         float MaxVDiskRawUsage = 0;
@@ -302,6 +347,15 @@ public:
         NKikimrBlobStorage::TPDiskSpaceColor::E CapacityAlert = {};
         std::vector<TVDisk> VDisks;
         std::vector<TNodeId> VDiskNodeIds; // filter nodes to request disk info from the whiteboard. could be duplicated.
+
+        TGroupId GetBridgeGroupId() const {
+            return BscInfo && BscInfo->HasProxyGroupId() ? BscInfo->GetProxyGroupId() : GroupId;
+        }
+
+        bool IsBridgeGroup(bool hasIndexedParts) const {
+            return BscInfo && !IsSinglePileOrdinaryGroup &&
+                (BscInfo->HasBridgePileId() || BscInfo->HasProxyGroupId() || hasIndexedParts);
+        }
 
         static TString PrintDomains(const std::vector<ui8>& failedDomains) {
             TString result;
@@ -362,10 +416,11 @@ public:
         }
 
         // none: ok, dead:1
-        // block-4-2: ok, replicating:1 starting:1, degraded:1, degraded:2, dead:3
+        // block-4-2 / block-8-2: ok, replicating:1 starting:1, degraded:1, degraded:2, dead:3
         // mirror-3-dc: ok, degraded:1(1), degraded:1(2), degraded:1(3), degraded:2(3,1), dead:3(3,1,1)
 
         void CalcState() {
+            StateInfo.Clear();
             MissingDisks = 0;
             ui32 startingDisks = 0;
             ui32 replicatingDisks = 0;
@@ -395,6 +450,7 @@ public:
             if (MissingDisks == 0) {
                 Overall = NKikimrViewer::EFlag::Green;
                 State = "ok";
+                StateInfo.SetStatus("ok");
                 StateSortKey = 0;
             } else {
                 if (ErasureSpecies == TErasureType::ErasureNone) {
@@ -408,7 +464,10 @@ public:
                         StateSortKey = 100;
                     }
                     State = TStringBuilder() << state << ':' << MissingDisks;
-                } else if (ErasureSpecies == TErasureType::Erasure4Plus2Block) {
+                    StateInfo.SetStatus(state);
+                    StateInfo.MutableCount()->MutableDisks()->SetValue(static_cast<ui32>(MissingDisks));
+                } else if (ErasureSpecies == TErasureType::Erasure4Plus2Block
+                        || ErasureSpecies == TErasureType::Erasure8Plus2Block) {
                     TString state;
                     if (MissingDisks > 2) {
                         Overall = NKikimrViewer::EFlag::Red;
@@ -435,6 +494,8 @@ public:
                         }
                     }
                     State = TStringBuilder() << state << ':' << MissingDisks;
+                    StateInfo.SetStatus(state);
+                    StateInfo.MutableCount()->MutableDisks()->SetValue(static_cast<ui32>(MissingDisks));
                 } else if (ErasureSpecies == TErasureType::ErasureMirror3dc) {
                     std::sort(failedDomainsPerRealm.begin(), failedDomainsPerRealm.end(), std::greater<ui8>());
                     while (!failedDomainsPerRealm.empty() && failedDomainsPerRealm.back() == 0) {
@@ -466,6 +527,13 @@ public:
                         }
                     }
                     State = TStringBuilder() << state << ':' << PrintDomains(failedDomainsPerRealm);
+                    if (!state.empty()) {
+                        StateInfo.SetStatus(state);
+                        StateInfo.MutableCount()->MutableFailRealms()->SetValue(static_cast<ui32>(failedDomainsPerRealm.size()));
+                        for (ui8 failedDomains : failedDomainsPerRealm) {
+                            StateInfo.AddFailedDomainsPerRealm(failedDomains);
+                        }
+                    }
                 }
             }
         }
@@ -483,16 +551,18 @@ public:
                     DiskSpace = std::max(DiskSpace, vdisk.DiskSpace);
                     DiskSpaceUsage = std::max(DiskSpaceUsage, itPDisk->second.GetDiskSpaceUsage());
                     MaxPDiskUsage = std::max(MaxPDiskUsage, itPDisk->second.PDiskUsage);
-                    ui64 slotSize = itPDisk->second.GetSlotTotalSize() * TPDiskConfig::GetOwnerWeight(GroupSizeInUnits, itPDisk->second.SlotSizeInUnits);
-                    // when a vdisk overgrows its nominal slot, keep its real AvailableSize
-                    if (slotSize > vdisk.AllocatedSize) {
-                        ui64 slotAvailable = slotSize - vdisk.AllocatedSize;
+                    const ui64 slotSize = itPDisk->second.GetOwnerQuota(GroupSizeInUnits);
+                    // Nominal slot-weight-based quotas may be exceeded; fixed quotas remain hard limits.
+                    if (itPDisk->second.ExpectedSlotSize || slotSize > vdisk.AllocatedSize) {
+                        ui64 slotAvailable = slotSize > vdisk.AllocatedSize ? slotSize - vdisk.AllocatedSize : 0;
                         if (slotAvailable < vdisk.AvailableSize || vdisk.AvailableSize == 0) {
                             vdisk.AvailableSize = slotAvailable;
                         }
                     }
-                    limit += slotSize ? slotSize : vdisk.AllocatedSize + vdisk.AvailableSize;
-                    available += vdisk.AvailableSize;
+                    const ui64 vdiskLimit = slotSize || (itPDisk->second.ExpectedSlotSize && itPDisk->second.UserChunkPoolSize)
+                        ? slotSize : vdisk.AllocatedSize + vdisk.AvailableSize;
+                    limit += Min(vdiskLimit, Max<ui64>() - limit);
+                    available += Min(vdisk.AvailableSize, Max<ui64>() - available);
                 }
                 allocated += vdisk.AllocatedSize;
             }
@@ -529,6 +599,10 @@ public:
 
         ui64 GetLatencyForSort() const {
             return PutTabletLogLatency;
+        }
+
+        NKikimrBridge::ESynchronizationStatus GetBridgeSyncStatus() const {
+            return BscInfo && BscInfo->HasBridgeSyncStatus() ? BscInfo->GetBridgeSyncStatus() : NKikimrBridge::UNKNOWN;
         }
 
         TString GetGroupName(EGroupFields groupBy) const {
@@ -573,6 +647,9 @@ public:
                 case EGroupFields::CapacityAlert:
                     groupName = NKikimrBlobStorage::TPDiskSpaceColor::E_Name(CapacityAlert);
                     break;
+                case EGroupFields::BridgeSyncStatus:
+                    groupName = NKikimrBridge::ESynchronizationStatus_Name(GetBridgeSyncStatus());
+                    break;
                 default:
                     break;
             }
@@ -593,6 +670,8 @@ public:
                     return GetGroupName(groupBy);
                 case EGroupFields::State:
                     return StateSortKey;
+                case EGroupFields::BridgeSyncStatus:
+                    return static_cast<ui32>(GetBridgeSyncStatus());
                 case EGroupFields::Usage:
                     return Usage;
                 case EGroupFields::DiskSpaceUsage:
@@ -670,14 +749,29 @@ public:
     std::unordered_map<TVSlotId, const NKikimrWhiteboard::TVDiskStateInfo*> VDisksByVSlotId;
     std::unordered_map<TPDiskId, const NKikimrWhiteboard::TPDiskStateInfo*> PDisksByPDiskId;
     std::unordered_map<TBridgePileId, TString> PileNames;
+    std::unordered_map<TGroupId, TGroupView> BridgeGroups;
 
     TFieldsType FieldsRequested; // fields that were requested by user
     TFieldsType FieldsRequired; // fields that are required to calculate the response
     TFieldsType FieldsAvailable;
     const TFieldsType FieldsAll = TFieldsType().set();
+    const TFieldsType FieldsBridgeSync = TFieldsType().set(+EGroupFields::BridgeSyncStatus)
+                                                     .set(+EGroupFields::BridgeSyncStage)
+                                                     .set(+EGroupFields::BridgeSyncLastError)
+                                                     .set(+EGroupFields::BridgeSyncLastProgressTimestamp)
+                                                     .set(+EGroupFields::BridgeSyncCopyBytesPerSecond)
+                                                     .set(+EGroupFields::BridgeSyncRemainingBytes)
+                                                     .set(+EGroupFields::BridgeSyncRemainingBytesComplete)
+                                                     .set(+EGroupFields::BridgeSyncRunning)
+                                                     .set(+EGroupFields::BridgeSyncLastErrorTimestamp)
+                                                     .set(+EGroupFields::BridgeSyncErrorCount)
+                                                     .set(+EGroupFields::BridgeMode)
+                                                     .set(+EGroupFields::BridgeGroups)
+                                                     .set(+EGroupFields::BridgeSyncSecondsLeft);
     const TFieldsType FieldsBsGroups = TFieldsType().set(+EGroupFields::GroupId)
                                                     .set(+EGroupFields::Erasure)
-                                                    .set(+EGroupFields::Latency);
+                                                    .set(+EGroupFields::Latency)
+                                                    .set(+EGroupFields::GroupSizeInUnits) | FieldsBridgeSync;
     const TFieldsType FieldsBsPools = TFieldsType().set(+EGroupFields::PoolName)
                                                    .set(+EGroupFields::Kind)
                                                    .set(+EGroupFields::MediaType)
@@ -702,7 +796,8 @@ public:
     const TFieldsType FieldsWbGroups = TFieldsType().set(+EGroupFields::GroupId)
                                                     .set(+EGroupFields::Erasure)
                                                     .set(+EGroupFields::PoolName)
-                                                    .set(+EGroupFields::Encryption);
+                                                    .set(+EGroupFields::Encryption)
+                                                    .set(+EGroupFields::GroupSizeInUnits);
     const TFieldsType FieldsWbDisks = TFieldsType().set(+EGroupFields::NodeId)
                                                    .set(+EGroupFields::PDiskId)
                                                    .set(+EGroupFields::VDisk)
@@ -711,6 +806,7 @@ public:
                                                    .set(+EGroupFields::Write);
 
     const std::unordered_map<EGroupFields, TFieldsType> DependentFields = {
+        { EGroupFields::BridgeMode, TFieldsType().set(+EGroupFields::PoolName) },
         { EGroupFields::DiskSpaceUsage, TFieldsType().set(+EGroupFields::PDisk)
                                                      .set(+EGroupFields::VDisk) },
         { EGroupFields::Available, TFieldsType().set(+EGroupFields::PDisk)
@@ -736,6 +832,10 @@ public:
 
     bool FieldsNeeded(TFieldsType fields) const {
         return (FieldsRequired & (fields & ~FieldsAvailable)).any();
+    }
+
+    bool CanShowBridgeSync() {
+        return !IsStrictDatabaseOnlyRequest() || DatabaseStoragePoolsApplied;
     }
 
     bool NeedFilter = false;
@@ -767,7 +867,7 @@ public:
             result = EGroupFields::Erasure;
         } else if (field == "Degraded" || field == "MissingDisks") {
             result = EGroupFields::MissingDisks;
-        } else if (field == "State") {
+        } else if (field == "State" || field == "StateInfo") {
             result = EGroupFields::State;
         } else if (field == "Usage") {
             result = EGroupFields::Usage;
@@ -811,6 +911,34 @@ public:
             result = EGroupFields::MaxNormalizedOccupancy;
         } else if (field == "MaxVDiskRawUsage") {
             result = EGroupFields::MaxVDiskRawUsage;
+        } else if (field == "GroupSizeInUnits") {
+            result = EGroupFields::GroupSizeInUnits;
+        } else if (field == "BridgeSyncStatus") {
+            result = EGroupFields::BridgeSyncStatus;
+        } else if (field == "BridgeSyncStage") {
+            result = EGroupFields::BridgeSyncStage;
+        } else if (field == "BridgeSyncLastError") {
+            result = EGroupFields::BridgeSyncLastError;
+        } else if (field == "BridgeSyncLastProgressTimestamp") {
+            result = EGroupFields::BridgeSyncLastProgressTimestamp;
+        } else if (field == "BridgeSyncCopyBytesPerSecond") {
+            result = EGroupFields::BridgeSyncCopyBytesPerSecond;
+        } else if (field == "BridgeSyncRemainingBytes") {
+            result = EGroupFields::BridgeSyncRemainingBytes;
+        } else if (field == "BridgeSyncRemainingBytesComplete") {
+            result = EGroupFields::BridgeSyncRemainingBytesComplete;
+        } else if (field == "BridgeSyncSecondsLeft") {
+            result = EGroupFields::BridgeSyncSecondsLeft;
+        } else if (field == "BridgeSyncRunning") {
+            result = EGroupFields::BridgeSyncRunning;
+        } else if (field == "BridgeSyncLastErrorTimestamp") {
+            result = EGroupFields::BridgeSyncLastErrorTimestamp;
+        } else if (field == "BridgeSyncErrorCount") {
+            result = EGroupFields::BridgeSyncErrorCount;
+        } else if (field == "BridgeMode") {
+            result = EGroupFields::BridgeMode;
+        } else if (field == "BridgeGroups") {
+            result = EGroupFields::BridgeGroups;
         }
         return result;
     }
@@ -827,22 +955,22 @@ public:
         if (!filterStoragePool.empty()) {
             FilterStoragePools.emplace(filterStoragePool);
         }
-        SplitIds(Params.Get("node_id"), ',', FilterNodeIds);
-        SplitIds(Params.Get("pdisk_id"), ',', FilterPDiskIds);
-        SplitIds(Params.Get("group_id"), ',', FilterGroupIds);
+        FilterNodeIds.Parse(Params.Get("node_id"));
+        FilterPDiskIds.Parse(Params.Get("pdisk_id"));
+        FilterGroupIds.Parse(Params.Get("group_id"));
         if (!FilterStoragePools.empty()) {
             FieldsRequired.set(+EGroupFields::PoolName);
             NeedFilter = true;
         }
-        if (!FilterNodeIds.empty()) {
+        if (!FilterNodeIds.ToApply.empty()) {
             FieldsRequired.set(+EGroupFields::NodeId);
             NeedFilter = true;
         }
-        if (!FilterPDiskIds.empty()) {
+        if (!FilterPDiskIds.ToApply.empty()) {
             FieldsRequired.set(+EGroupFields::PDiskId);
             NeedFilter = true;
         }
-        if (!FilterGroupIds.empty()) {
+        if (!FilterGroupIds.ToApply.empty()) {
             FieldsRequired.set(+EGroupFields::PoolName);
             NeedFilter = true;
         }
@@ -900,7 +1028,9 @@ public:
             FieldsRequired |= FieldsBsPDisks;
         }
         TString fieldsRequired = Params.Get("fields_required");
-        if (!fieldsRequired.empty()) {
+        if (fieldsRequired.empty()) {
+            FieldsRequired |= FieldsBridgeSync;
+        } else {
             if (fieldsRequired == "all") {
                 FieldsRequired = FieldsAll;
             } else {
@@ -930,12 +1060,29 @@ public:
             return;
         }
         if (!Viewer->CheckAccessViewer(TBase::GetRequest())) {
-            FieldsRequired.reset(+EGroupFields::NodeId); // fields that are not available for database users
+            // fields that are not available for database users
+            FieldsRequired.reset(+EGroupFields::NodeId);
             FieldsRequired.reset(+EGroupFields::PDiskId);
             FieldsRequired.reset(+EGroupFields::PDisk);
             FieldsRequired.reset(+EGroupFields::PileName);
+            FieldsRequired.reset(+EGroupFields::BridgeGroups);
         }
         FieldsRequested = FieldsRequired; // no dependent fields
+
+        if (IsStrictDatabaseOnlyRequest()) {
+            // Database-only users normally don't fetch NodeId/PDiskId (see CheckAccessViewer above),
+            // but we need that data from BSC to validate the scope of node_id/pdisk_id/group_id params.
+            // Required fields should be set *after* FieldsRequested, so they are not rendered in the response.
+            if (!FilterGroupIds.Requested.empty() || !FilterNodeIds.Requested.empty() || !FilterPDiskIds.Requested.empty()) {
+                FieldsRequired.set(+EGroupFields::PoolName);
+            }
+            if (!FilterNodeIds.Requested.empty()) {
+                FieldsRequired.set(+EGroupFields::NodeId);
+            }
+            if (!FilterPDiskIds.Requested.empty()) {
+                FieldsRequired.set(+EGroupFields::PDiskId);
+            }
+        }
         for (auto field = +EGroupFields::GroupId; field != +EGroupFields::COUNT; ++field) {
             if (FieldsRequired.test(field)) {
                 auto itDependentFields = DependentFields.find(static_cast<EGroupFields>(field));
@@ -984,9 +1131,90 @@ public:
         }
     }
 
+    // Storage objects that belong to the requested database: its groups, the nodes and the pdisks
+    // holding the vdisks of those groups, plus the nodes of the database itself.
+    struct TDatabaseStorageScope {
+        std::unordered_set<TGroupId> GroupIds;
+        std::unordered_set<TNodeId> NodeIds;
+        std::unordered_set<ui32> PDiskIds;
+    };
+
+    // Returns nothing if the storage of the database could not be determined - an empty scope would
+    // be indistinguishable from a database that legitimately owns nothing.
+    std::optional<TDatabaseStorageScope> GetDatabaseStorageScope() {
+        if (DatabaseStoragePools.empty() || !FieldsAvailable.test(+EGroupFields::PoolName)) {
+            return std::nullopt; // we don't know which groups belong to the database
+        }
+        TDatabaseStorageScope scope;
+        if (AreDatabaseNodesKnown()) {
+            for (TNodeId nodeId : GetDatabaseNodes()) {
+                scope.NodeIds.insert(nodeId);
+            }
+        }
+        for (const TGroup& group : GroupData) {
+            if (DatabaseStoragePools.count(group.PoolName)) {
+                scope.GroupIds.insert(group.GroupId);
+            }
+        }
+
+        // We can't use GroupView for getting disks of groups because it shrinks every time a filter is applied.
+        // However, VSlotsByVSlotId contains all vslots of the cluster and no filter ever touches it.
+        for (const auto& [vslotId, info] : VSlotsByVSlotId) {
+            if (info && scope.GroupIds.count(info->GetGroupId())) {
+                scope.NodeIds.insert(vslotId.NodeId);
+                scope.PDiskIds.insert(vslotId.PDiskId);
+            }
+        }
+        return scope;
+    }
+
+    // Strict database-only users must not be able to address storage objects outside their database.
+    // Returns true if the response has been already sent.
+    bool DenyRequestIfStorageIdsAreOutOfDatabase() {
+        if (FilterGroupIds.Requested.empty() && FilterNodeIds.Requested.empty() && FilterPDiskIds.Requested.empty()) {
+            return false;
+        }
+        const std::optional<TDatabaseStorageScope> scope = GetDatabaseStorageScope();
+        if (!scope) {
+            YDB_LOG_NOTICE_COMP(NKikimrServices::VIEWER, "Access denied: the storage of the database is unknown",
+                {"logPrefix", GetLogPrefix()},
+                {"user", GetUserSID()},
+                {"database", Database});
+            TBase::ReplyAndPassAway(
+                GETHTTPACCESSDENIED("text/plain",
+                    "Database storage list is unavailable, request cannot be validated"),
+                "Access denied");
+            return true;
+        }
+        auto denyIfOutOfScope = [this](TStringBuf objects, const auto& requested, const auto& allowed) {
+            for (const auto& id : requested) {
+                if (allowed.count(id)) {
+                    continue;
+                }
+                YDB_LOG_NOTICE_COMP(NKikimrServices::VIEWER, "Access denied: requested storage id is outside the database",
+                    {"logPrefix", GetLogPrefix()},
+                    {"user", GetUserSID()},
+                    {"database", Database},
+                    {"objects", objects},
+                    {"outOfDatabaseId", id},
+                    {"requestedCount", requested.size()},
+                    {"databaseScopeCount", allowed.size()});
+                TBase::ReplyAndPassAway(
+                    GETHTTPACCESSDENIED("text/plain", TStringBuilder()
+                        << "Some requested " << objects << " are outside the specified database"),
+                    "Access denied");
+                return true;
+            }
+            return false;
+        };
+        return denyIfOutOfScope("storage groups", FilterGroupIds.Requested, scope->GroupIds)
+            || denyIfOutOfScope("nodes", FilterNodeIds.Requested, scope->NodeIds)
+            || denyIfOutOfScope("PDisk identifiers", FilterPDiskIds.Requested, scope->PDiskIds);
+    }
+
     void ApplyFilter() {
         // database pre-filter, affects TotalGroups count
-        if (!DatabaseStoragePools.empty()) {
+        if (!DatabaseStoragePools.empty() && !DatabaseStoragePoolsApplied) {
             if (FieldsAvailable.test(+EGroupFields::PoolName)) {
                 TGroupView groupView;
                 for (TGroup* group : GroupView) {
@@ -995,7 +1223,7 @@ public:
                     }
                 }
                 GroupView.swap(groupView);
-                DatabaseStoragePools.clear();
+                DatabaseStoragePoolsApplied = true;
                 FoundGroups = TotalGroups = GroupView.size();
                 GroupsByGroupId.clear();
             } else {
@@ -1003,16 +1231,19 @@ public:
             }
         }
         // group id pre-filter, affects TotalGroups count
-        if (!FilterGroupIds.empty()) {
+        if (!FilterGroupIds.ToApply.empty()) {
+            if (!FieldsAvailable.test(+EGroupFields::GroupId)) {
+                return;
+            }
             TGroupView groupView;
             for (TGroup* group : GroupView) {
-                if (FilterGroupIds.count(group->GroupId)) {
+                if (FilterGroupIds.ToApply.count(group->GroupId)) {
                     groupView.push_back(group);
                 }
             }
             GroupView.swap(groupView);
             FoundGroups = TotalGroups = GroupView.size();
-            FilterGroupIds.clear();
+            FilterGroupIds.ToApply.clear();
             GroupsByGroupId.clear();
         }
         // storage pool pre-filter, affects TotalGroups count
@@ -1033,12 +1264,12 @@ public:
             }
         }
         // node_id + pdisk_id pre-filter, affects TotalGroups count
-        if (!FilterNodeIds.empty() && !FilterPDiskIds.empty()) {
+        if (!FilterNodeIds.ToApply.empty() && !FilterPDiskIds.ToApply.empty()) {
             if (FieldsAvailable.test(+EGroupFields::NodeId) && FieldsAvailable.test(+EGroupFields::PDiskId)) {
                 TGroupView groupView;
                 for (TGroup* group : GroupView) {
                     for (const auto& vdisk : group->VDisks) {
-                        if (FilterNodeIds.count(vdisk.VSlotId.NodeId) && FilterPDiskIds.count(vdisk.VSlotId.PDiskId)) {
+                        if (FilterNodeIds.ToApply.count(vdisk.VSlotId.NodeId) && FilterPDiskIds.ToApply.count(vdisk.VSlotId.PDiskId)) {
                             groupView.push_back(group);
                             break;
                         }
@@ -1046,20 +1277,20 @@ public:
                 }
                 GroupView.swap(groupView);
                 FoundGroups = TotalGroups = GroupView.size();
-                FilterNodeIds.clear();
-                FilterPDiskIds.clear();
+                FilterNodeIds.ToApply.clear();
+                FilterPDiskIds.ToApply.clear();
                 GroupsByGroupId.clear();
             } else {
                 return;
             }
         }
         // node_id pre-filter, affects TotalGroups count
-        if (!FilterNodeIds.empty()) {
+        if (!FilterNodeIds.ToApply.empty()) {
             if (FieldsAvailable.test(+EGroupFields::NodeId)) {
                 TGroupView groupView;
                 for (TGroup* group : GroupView) {
                     for (const auto& vdisk : group->VDisks) {
-                        if (FilterNodeIds.count(vdisk.VSlotId.NodeId)) {
+                        if (FilterNodeIds.ToApply.count(vdisk.VSlotId.NodeId)) {
                             groupView.push_back(group);
                             break;
                         }
@@ -1067,19 +1298,19 @@ public:
                 }
                 GroupView.swap(groupView);
                 FoundGroups = TotalGroups = GroupView.size();
-                FilterNodeIds.clear();
+                FilterNodeIds.ToApply.clear();
                 GroupsByGroupId.clear();
             } else {
                 return;
             }
         }
         // pdisk_id pre-filter, affects TotalGroups count
-        if (!FilterPDiskIds.empty()) {
+        if (!FilterPDiskIds.ToApply.empty()) {
             if (FieldsAvailable.test(+EGroupFields::PDiskId)) {
                 TGroupView groupView;
                 for (TGroup* group : GroupView) {
                     for (const auto& vdisk : group->VDisks) {
-                        if (FilterPDiskIds.count(vdisk.VSlotId.PDiskId)) {
+                        if (FilterPDiskIds.ToApply.count(vdisk.VSlotId.PDiskId)) {
                             groupView.push_back(group);
                             break;
                         }
@@ -1087,7 +1318,7 @@ public:
                 }
                 GroupView.swap(groupView);
                 FoundGroups = TotalGroups = GroupView.size();
-                FilterPDiskIds.clear();
+                FilterPDiskIds.ToApply.clear();
                 GroupsByGroupId.clear();
             } else {
                 return;
@@ -1141,7 +1372,8 @@ public:
                     GroupsByGroupId.clear();
                 }
             }
-            if (!FilterGroup.empty() && FieldsAvailable.test(+FilterGroupBy)) {
+            if (!FilterGroup.empty() && FieldsAvailable.test(+FilterGroupBy) &&
+                    (FilterGroupBy != EGroupFields::BridgeSyncStatus || CanShowBridgeSync())) {
                 TGroupView groupView;
                 for (TGroup* group : GroupView) {
                     if (group->GetGroupName(FilterGroupBy) == FilterGroup) {
@@ -1152,7 +1384,9 @@ public:
                 FilterGroup.clear();
                 GroupsByGroupId.clear();
             }
-            NeedFilter = (With != EWith::Everything) || !Filter.empty() || !FilterStoragePools.empty() || !FilterNodeIds.empty() || !FilterPDiskIds.empty() || !FilterGroupIds.empty() || !FilterGroup.empty();
+            NeedFilter = (With != EWith::Everything) ||
+                !Filter.empty() || !FilterStoragePools.empty() || !FilterGroup.empty() ||
+                !FilterNodeIds.ToApply.empty() || !FilterPDiskIds.ToApply.empty() || !FilterGroupIds.ToApply.empty();
             FoundGroups = GroupView.size();
         }
     }
@@ -1177,6 +1411,9 @@ public:
     }
 
     void ApplyGroup() {
+        if (GroupBy == EGroupFields::BridgeSyncStatus && !CanShowBridgeSync()) {
+            return;
+        }
         if (!NeedFilter && NeedGroup && FieldsAvailable.test(+GroupBy)) {
             switch (GroupBy) {
                 case EGroupFields::GroupId:
@@ -1186,6 +1423,7 @@ public:
                 case EGroupFields::Encryption:
                 case EGroupFields::MediaType:
                 case EGroupFields::PileName:
+                case EGroupFields::BridgeSyncStatus:
                     GroupCollection();
                     SortCollection(GroupGroups, [](const TGroupGroup& groupGroup) { return groupGroup.SortKey; });
                     NeedGroup = false;
@@ -1215,12 +1453,28 @@ public:
                 case EGroupFields::MaxVDiskSlotUsage:
                 case EGroupFields::MaxNormalizedOccupancy:
                 case EGroupFields::MaxVDiskRawUsage:
+                case EGroupFields::GroupSizeInUnits:
+                case EGroupFields::BridgeSyncStage:
+                case EGroupFields::BridgeSyncLastError:
+                case EGroupFields::BridgeSyncLastProgressTimestamp:
+                case EGroupFields::BridgeSyncCopyBytesPerSecond:
+                case EGroupFields::BridgeSyncRemainingBytes:
+                case EGroupFields::BridgeSyncRemainingBytesComplete:
+                case EGroupFields::BridgeSyncSecondsLeft:
+                case EGroupFields::BridgeSyncRunning:
+                case EGroupFields::BridgeSyncLastErrorTimestamp:
+                case EGroupFields::BridgeSyncErrorCount:
+                case EGroupFields::BridgeMode:
+                case EGroupFields::BridgeGroups:
                     break;
             }
         }
     }
 
     void ApplySort() {
+        if ((SortBy == EGroupFields::BridgeSyncStatus || SortBy == EGroupFields::BridgeMode) && !CanShowBridgeSync()) {
+            return;
+        }
         if (NeedSort && FieldsAvailable.test(+SortBy)) {
             switch (SortBy) {
                 case EGroupFields::GroupId:
@@ -1271,6 +1525,17 @@ public:
                 case EGroupFields::State:
                     SortCollection(GroupView, [](const TGroup* group) { return group->StateSortKey; }, ReverseSort);
                     break;
+                case EGroupFields::BridgeSyncStatus:
+                    SortCollection(GroupView, [](const TGroup* group) { return group->GetBridgeSyncStatus(); }, ReverseSort);
+                    break;
+                case EGroupFields::BridgeMode:
+                    if (GetStoragePoolsResponse && !GetStoragePoolsResponseProcessed) {
+                        return;
+                    }
+                    std::stable_partition(GroupView.begin(), GroupView.end(), [this](const TGroup* group) {
+                        return group->IsBridgeGroup(BridgeGroups.contains(group->GetBridgeGroupId())) == ReverseSort;
+                    });
+                    break;
                 case EGroupFields::Latency:
                     SortCollection(GroupView, [](const TGroup* group) { return group->GetLatencyForSort(); }, ReverseSort);
                     break;
@@ -1290,10 +1555,24 @@ public:
                 case EGroupFields::MaxVDiskRawUsage:
                     SortCollection(GroupView, [](const TGroup* group) { return group->MaxVDiskRawUsage; }, ReverseSort);
                     break;
+                case EGroupFields::GroupSizeInUnits:
+                    SortCollection(GroupView, [](const TGroup* group) { return group->GroupSizeInUnits; }, ReverseSort);
+                    break;
                 case EGroupFields::PDiskId:
                 case EGroupFields::NodeId:
                 case EGroupFields::PDisk:
                 case EGroupFields::VDisk:
+                case EGroupFields::BridgeSyncStage:
+                case EGroupFields::BridgeSyncLastError:
+                case EGroupFields::BridgeSyncLastProgressTimestamp:
+                case EGroupFields::BridgeSyncCopyBytesPerSecond:
+                case EGroupFields::BridgeSyncRemainingBytes:
+                case EGroupFields::BridgeSyncRemainingBytesComplete:
+                case EGroupFields::BridgeSyncSecondsLeft:
+                case EGroupFields::BridgeSyncRunning:
+                case EGroupFields::BridgeSyncLastErrorTimestamp:
+                case EGroupFields::BridgeSyncErrorCount:
+                case EGroupFields::BridgeGroups:
                 case EGroupFields::COUNT:
                     break;
             }
@@ -1423,10 +1702,10 @@ public:
         if (!FilterStoragePools.empty() && NeedToWaitForFieldBeforeHive(EGroupFields::PoolName)) {
             return true;
         }
-        if (!FilterNodeIds.empty() && NeedToWaitForFieldBeforeHive(EGroupFields::NodeId)) {
+        if (!FilterNodeIds.ToApply.empty() && NeedToWaitForFieldBeforeHive(EGroupFields::NodeId)) {
             return true;
         }
-        if (!FilterPDiskIds.empty() && NeedToWaitForFieldBeforeHive(EGroupFields::PDiskId)) {
+        if (!FilterPDiskIds.ToApply.empty() && NeedToWaitForFieldBeforeHive(EGroupFields::PDiskId)) {
             return true;
         }
         if (With == EWith::MissingDisks && NeedToWaitForFieldBeforeHive(EGroupFields::MissingDisks)) {
@@ -1478,7 +1757,11 @@ public:
                 GroupData.reserve(GetGroupsResponse->Get()->Record.EntriesSize());
                 for (const NKikimrSysView::TGroupEntry& entry : GetGroupsResponse->Get()->Record.GetEntries()) {
                     const NKikimrSysView::TGroupInfo& info = entry.GetInfo();
+                    if (info.GetDDisk()) {
+                        continue;
+                    }
                     TGroup& group = GroupData.emplace_back();
+                    group.BscInfo = &info;
                     group.GroupId = entry.GetKey().GetGroupId();
                     group.GroupGeneration = info.GetGeneration();
                     group.BoxId = info.GetBoxId();
@@ -1500,6 +1783,9 @@ public:
                 }
                 for (TGroup& group : GroupData) {
                     GroupView.emplace_back(&group);
+                    if (group.BscInfo->HasBridgePileId()) {
+                        BridgeGroups[group.GetBridgeGroupId()].push_back(&group);
+                    }
                 }
                 GroupsByGroupId.clear();
                 FoundGroups = TotalGroups = GroupView.size();
@@ -1517,6 +1803,20 @@ public:
                     const auto& key = entry.GetKey();
                     const NKikimrSysView::TStoragePoolInfo& pool = entry.GetInfo();
                     indexStoragePool.emplace(std::make_pair(key.GetBoxId(), key.GetStoragePoolId()), &pool);
+                }
+                if (FieldsRequired.test(+EGroupFields::BridgeMode) && !BridgeGroups.empty()) {
+                    // A filter can hide the logical group, whose pool determines the mode of its retained part.
+                    for (TGroup& group : GroupData) {
+                        const auto parts = BridgeGroups.find(group.GroupId);
+                        if (parts == BridgeGroups.end() || parts->second.size() != 1) {
+                            continue;
+                        }
+                        const auto pool = indexStoragePool.find({group.BoxId, group.PoolId});
+                        if (pool != indexStoragePool.end() && pool->second->HasBridgeMode() && !pool->second->GetBridgeMode()) {
+                            group.IsSinglePileOrdinaryGroup = true;
+                            parts->second.front()->IsSinglePileOrdinaryGroup = true;
+                        }
+                    }
                 }
                 ui64 rootSchemeshardId = AppData()->DomainsInfo->Domain->SchemeRoot;
                 for (TGroup* group : GroupView) {
@@ -1551,11 +1851,11 @@ public:
                     }
                 }
                 FieldsAvailable |= FieldsBsPools;
-                ApplyEverything();
             } else {
                 AddProblem("bsc-storage-pools-no-data");
             }
             GetStoragePoolsResponseProcessed = true;
+            ApplyEverything();
         }
         if (FieldsAvailable.test(+EGroupFields::GroupId) && GetVSlotsResponse && GetVSlotsResponse->IsDone() && !GetVSlotsResponseProcessed) {
             if (GetVSlotsResponse->IsOk()) {
@@ -1608,9 +1908,14 @@ public:
                     pDisk.EnforcedDynamicSlotSize = info.GetEnforcedDynamicSlotSize();
                     pDisk.SlotCount = info.GetExpectedSlotCount();
                     pDisk.SlotSizeInUnits = info.GetSlotSizeInUnits();
+                    pDisk.ExpectedSlotSize = info.GetExpectedSlotSize();
+                    if (info.HasUserChunkPoolSize()) {
+                        pDisk.UserChunkPoolSize = info.GetUserChunkPoolSize();
+                    }
                     pDisk.NumActiveSlots = info.GetNumActiveSlots();
                     pDisk.Category = info.GetCategory();
                     pDisk.DecommitStatus = info.GetDecommitStatus();
+                    pDisk.MaintenanceStatus = info.GetMaintenanceStatus();
                 }
                 FieldsAvailable |= FieldsBsPDisks;
                 ApplyEverything();
@@ -1638,7 +1943,7 @@ public:
             if (FieldsNeeded(FieldsHive) && !CollectedHiveData && !NeedToWaitBeforeCollectingHiveData()) {
                 CollectHiveData();
             }
-            if (FieldsAvailable.test(+EGroupFields::GroupId) && FieldsNeeded(FieldsHive) && NavigateKeySetInFlight == 0 && HiveStorageStatsInFlight == 0) {
+            if (CollectedHiveData && FieldsAvailable.test(+EGroupFields::GroupId) && FieldsNeeded(FieldsHive) && NavigateKeySetInFlight == 0 && HiveStorageStatsInFlight == 0) {
                 if (GroupsByGroupId.empty()) {
                     RebuildGroupsByGroupId();
                 }
@@ -1689,6 +1994,7 @@ public:
                     }
                 }
                 if (Database && firstNavigate) { // filter by database
+                    DatabaseDescriptionReceived = true;
                     for (const auto& storagePool : domainDescription->Description.GetStoragePools()) {
                         TString storagePoolName = storagePool.GetName();
                         DatabaseStoragePools.emplace(storagePoolName);
@@ -1835,9 +2141,21 @@ public:
     void ProcessWhiteboardGroups() {
         if (GroupData.empty()) {
             std::unordered_map<ui32, const NKikimrWhiteboard::TBSGroupStateInfo*> latestGroupInfo;
+            std::unordered_set<ui32> ddiskGroups;
+            if (GetGroupsResponse && GetGroupsResponse->IsOk()) {
+                for (const auto& entry : GetGroupsResponse->Get()->Record.GetEntries()) {
+                    if (entry.GetInfo().GetDDisk()) {
+                        ddiskGroups.insert(entry.GetKey().GetGroupId());
+                    }
+                }
+            }
             for (const auto& [nodeId, bsGroupStateResponse] : BSGroupStateResponse) {
                 if (bsGroupStateResponse.IsOk()) {
                     for (const NKikimrWhiteboard::TBSGroupStateInfo& info : bsGroupStateResponse->Record.GetBSGroupStateInfo()) {
+                        if (info.GetDDisk()) {
+                            ddiskGroups.insert(info.GetGroupID());
+                            continue;
+                        }
                         TString storagePoolName = info.GetStoragePoolName();
                         if (storagePoolName.empty()) {
                             continue;
@@ -1857,6 +2175,10 @@ public:
                 }
             }
             for (const auto& [groupId, info] : latestGroupInfo) {
+                // A legacy Whiteboard report can omit the DDisk flag for a group identified by the controller or another node.
+                if (ddiskGroups.contains(groupId)) {
+                    continue;
+                }
                 TGroup& group = GroupData.emplace_back();
                 group.GroupId = groupId;
                 group.GroupGeneration = info->GetGroupGeneration();
@@ -1878,6 +2200,7 @@ public:
                 GroupView.emplace_back(&group);
             }
             FieldsAvailable |= FieldsWbGroups;
+            FieldsAvailable.set(+EGroupFields::BridgeSyncStatus);
             FoundGroups = TotalGroups = GroupView.size();
             ApplyEverything();
         }
@@ -1989,22 +2312,21 @@ public:
                     if (pDisk.SlotCount < info.GetExpectedSlotCount()) {
                         pDisk.SlotCount = info.GetExpectedSlotCount();
                     }
+                    if (info.GetExpectedSlotSize()) {
+                        pDisk.ExpectedSlotSize = info.GetExpectedSlotSize();
+                    }
+                    if (info.HasUserChunkPoolSize()) {
+                        pDisk.UserChunkPoolSize = info.GetUserChunkPoolSize();
+                    }
                     if (pDisk.NumActiveSlots < info.GetNumActiveSlots()) {
                         pDisk.NumActiveSlots = info.GetNumActiveSlots();
                     }
                     pDisk.SlotSizeInUnits = info.GetSlotSizeInUnits();
                     pDisk.SetCategory(info.GetCategory());
-                    //pDisk.DecommitStatus = info.GetDecommitStatus();
-                    float usage = pDisk.TotalSize ? 100.0 * (pDisk.TotalSize - pDisk.AvailableSize) / pDisk.TotalSize : 0;
-                    if (usage >= 95) {
-                        pDisk.DiskSpace = NKikimrViewer::EFlag::Red;
-                    } else if (usage >= 90) {
-                        pDisk.DiskSpace = NKikimrViewer::EFlag::Orange;
-                    } else if (usage >= 85) {
-                        pDisk.DiskSpace = NKikimrViewer::EFlag::Yellow;
-                    } else {
-                        pDisk.DiskSpace = NKikimrViewer::EFlag::Green;
+                    if (info.HasPDiskCapacityAlert()) {
+                        pDisk.DiskSpace = GetViewerFlag(TOutOfSpaceState::ToWhiteboardFlag(info.GetPDiskCapacityAlert()));
                     }
+                    // DecommitStatus and MaintenanceStatus are absent in Whiteboard because it's BSC-level info only
                 }
             }
         }
@@ -2058,7 +2380,10 @@ public:
             return;
         }
         if (BSGroupStateResponse.count(nodeId) == 0) {
-            BSGroupStateResponse.emplace(nodeId, MakeWhiteboardRequest(nodeId, new TEvWhiteboard::TEvBSGroupStateRequest()));
+            auto groupRequest = new TEvWhiteboard::TEvBSGroupStateRequest();
+            groupRequest->Record.MutableFieldsRequired()->CopyFrom(GetDefaultWhiteboardFields<NKikimrWhiteboard::TBSGroupStateInfo>());
+            groupRequest->Record.AddFieldsRequired(NKikimrWhiteboard::TBSGroupStateInfo::kGroupSizeInUnitsFieldNumber);
+            BSGroupStateResponse.emplace(nodeId, MakeWhiteboardRequest(nodeId, groupRequest));
             ++BSGroupStateRequestsInFlight;
         }
     }
@@ -2074,6 +2399,8 @@ public:
             vdiskRequest->Record.AddFieldsRequired(NKikimrWhiteboard::TVDiskStateInfo::kNormalizedOccupancyFieldNumber);
             vdiskRequest->Record.AddFieldsRequired(NKikimrWhiteboard::TVDiskStateInfo::kVDiskRawUsageFieldNumber);
             vdiskRequest->Record.AddFieldsRequired(NKikimrWhiteboard::TVDiskStateInfo::kCapacityAlertFieldNumber);
+            vdiskRequest->Record.AddFieldsRequired(NKikimrWhiteboard::TVDiskStateInfo::kGroupSizeInUnitsFieldNumber);
+            vdiskRequest->Record.AddFieldsRequired(NKikimrWhiteboard::TVDiskStateInfo::kDetailedReplicationStatusFieldNumber);
             VDiskStateResponse.emplace(nodeId, MakeWhiteboardRequest(nodeId, vdiskRequest));
             ++VDiskStateRequestsInFlight;
         }
@@ -2081,6 +2408,9 @@ public:
             auto pdiskRequest = new TEvWhiteboard::TEvPDiskStateRequest();
             pdiskRequest->Record.MutableFieldsRequired()->CopyFrom(GetDefaultWhiteboardFields<NKikimrWhiteboard::TPDiskStateInfo>());
             pdiskRequest->Record.AddFieldsRequired(NKikimrWhiteboard::TPDiskStateInfo::kPDiskUsageFieldNumber);
+            pdiskRequest->Record.AddFieldsRequired(NKikimrWhiteboard::TPDiskStateInfo::kSlotSizeInUnitsFieldNumber);
+            pdiskRequest->Record.AddFieldsRequired(NKikimrWhiteboard::TPDiskStateInfo::kPDiskCapacityAlertFieldNumber);
+            pdiskRequest->Record.AddFieldsRequired(NKikimrWhiteboard::TPDiskStateInfo::kUserChunkPoolSizeFieldNumber);
             PDiskStateResponse.emplace(nodeId, MakeWhiteboardRequest(nodeId, pdiskRequest));
             ++PDiskStateRequestsInFlight;
         }
@@ -2092,6 +2422,9 @@ public:
             auto itVDiskStateResponse = VDiskStateResponse.find(nodeId);
             if (itVDiskStateResponse != VDiskStateResponse.end()) {
                 if (itVDiskStateResponse->second.Error("NodeDisconnected")) {
+                    if (FallbackToWhiteboard) {
+                        AddProblem("wb-incomplete-disks");
+                    }
                     VDiskRequestDone();
                 }
             }
@@ -2100,6 +2433,9 @@ public:
             auto itPDiskStateResponse = PDiskStateResponse.find(nodeId);
             if (itPDiskStateResponse != PDiskStateResponse.end()) {
                 if (itPDiskStateResponse->second.Error("NodeDisconnected")) {
+                    if (FallbackToWhiteboard) {
+                        AddProblem("wb-incomplete-disks");
+                    }
                     PDiskRequestDone();
                 }
             }
@@ -2108,6 +2444,9 @@ public:
             auto itBSGroupStateResponse = BSGroupStateResponse.find(nodeId);
             if (itBSGroupStateResponse != BSGroupStateResponse.end()) {
                 if (itBSGroupStateResponse->second.Error("NodeDisconnected")) {
+                    if (FallbackToWhiteboard) {
+                        AddProblem("wb-incomplete-groups");
+                    }
                     BSGroupRequestDone();
                 }
             }
@@ -2237,6 +2576,7 @@ public:
             jsonVDisk.SetDiskSpace(vdisk.DiskSpace);
         }
         auto itVDiskByVSlotId = VDisksByVSlotId.find(vdisk.VSlotId);
+        jsonVDisk.SetHasWhiteboardData(itVDiskByVSlotId != VDisksByVSlotId.end());
         if (itVDiskByVSlotId != VDisksByVSlotId.end()) {
             auto& whiteboard = *jsonVDisk.MutableWhiteboard();
             whiteboard.CopyFrom(*(itVDiskByVSlotId->second));
@@ -2260,12 +2600,14 @@ public:
                 jsonPDisk.SetAvailableSize(pdisk.AvailableSize);
                 jsonPDisk.SetStatus(pdisk.Status);
                 jsonPDisk.SetDecommitStatus(pdisk.DecommitStatus);
+                jsonPDisk.SetMaintenanceStatus(pdisk.MaintenanceStatus);
                 jsonPDisk.SetSlotSize(pdisk.GetSlotTotalSize());
                 jsonPDisk.SetSlotCount(pdisk.SlotCount);
                 if (pdisk.DiskSpace != NKikimrViewer::Grey) {
                     jsonPDisk.SetDiskSpace(pdisk.DiskSpace);
                 }
                 auto itPDiskByPDiskId = PDisksByPDiskId.find(vdisk.VSlotId);
+                jsonPDisk.SetHasWhiteboardData(itPDiskByPDiskId != PDisksByPDiskId.end());
                 if (itPDiskByPDiskId != PDisksByPDiskId.end()) {
                     jsonPDisk.MutableWhiteboard()->CopyFrom(*(itPDiskByPDiskId->second));
                 }
@@ -2275,6 +2617,7 @@ public:
             for (const TVSlotId& donorId : vdisk.Donors) {
                 NKikimrViewer::TStorageVDisk& jsonDonor = *jsonVDisk.AddDonors();
                 TVDisk donor;
+                donor.VSlotId = donorId;
                 auto itVSlotInfo = VSlotsByVSlotId.find(donorId);
                 if (itVSlotInfo != VSlotsByVSlotId.end()) {
                     FillVDiskFromVSlotInfo(donor, donorId, *(itVSlotInfo->second));
@@ -2290,7 +2633,25 @@ public:
 
     void ReplyAndPassAway() override {
         AddEvent("ReplyAndPassAway");
+        if (IsStrictDatabaseOnlyRequest() && DenyRequestIfStorageIdsAreOutOfDatabase()) {
+            return;
+        }
         ApplyEverything();
+        const bool databaseUnknown = Database && !DatabaseDescriptionReceived;
+        if (databaseUnknown) {
+            AddProblem("no-database-info");
+        }
+        if (FoundGroups != 0) {
+            if (NeedFilter || databaseUnknown) {
+                AddProblem("filter-not-applied");
+            }
+            if (NeedGroup) {
+                AddProblem("group-not-applied");
+            }
+            if (NeedSort) {
+                AddProblem("sort-not-applied");
+            }
+        }
         ApplyLimitForced(); // in case we had a problem and don't want to return too much data
         NKikimrViewer::TStorageGroupsInfo json;
         json.SetVersion(Viewer->GetCapabilityVersion("/storage/groups"));
@@ -2317,6 +2678,7 @@ public:
             json.AddProblems(problem);
         }
         if (GroupGroups.empty()) {
+            const bool showBridgeSync = CanShowBridgeSync();
             for (const TGroup* group : GroupView) {
                 NKikimrViewer::TStorageGroupInfo& jsonGroup = *json.AddStorageGroups();
                 jsonGroup.SetGroupId(::ToString(group->GroupId));
@@ -2358,6 +2720,9 @@ public:
                 }
                 if (FieldsAvailable.test(+EGroupFields::State) && FieldsRequested.test(+EGroupFields::State)) {
                     jsonGroup.SetState(group->State);
+                    if (!group->StateInfo.GetStatus().empty()) {
+                        jsonGroup.MutableStateInfo()->CopyFrom(group->StateInfo);
+                    }
                     if (group->GroupGeneration) {
                         jsonGroup.SetGroupGeneration(group->GroupGeneration);
                     }
@@ -2397,6 +2762,71 @@ public:
                 if (FieldsAvailable.test(+EGroupFields::PileName) && FieldsRequested.test(+EGroupFields::PileName)) {
                     jsonGroup.SetPileName(group->PileName);
                 }
+                if (showBridgeSync && group->BscInfo) {
+                    const auto& info = *group->BscInfo;
+                    const auto peers = BridgeGroups.find(group->GetBridgeGroupId());
+                    if (FieldsRequested.test(+EGroupFields::BridgeMode)) {
+                        jsonGroup.SetBridgeMode(group->IsBridgeGroup(peers != BridgeGroups.end()));
+                    }
+                    if (FieldsRequested.test(+EGroupFields::BridgeGroups) && peers != BridgeGroups.end()) {
+                        for (const TGroup* peer : peers->second) {
+                            if (peer->GroupId != group->GroupId) {
+                                auto& link = *jsonGroup.AddBridgeGroups();
+                                link.SetGroupId(::ToString(peer->GroupId));
+                                link.SetPileName(peer->PileName);
+                                if (peer->BscInfo->HasBridgeSyncStatus()) {
+                                    link.SetBridgeSyncStatus(peer->BscInfo->GetBridgeSyncStatus());
+                                }
+                            }
+                        }
+                    }
+                    if (FieldsAvailable.test(+EGroupFields::BridgeSyncStatus) && FieldsRequested.test(+EGroupFields::BridgeSyncStatus) &&
+                            info.HasBridgeSyncStatus()) {
+                        jsonGroup.SetBridgeSyncStatus(info.GetBridgeSyncStatus());
+                    }
+                    if (FieldsAvailable.test(+EGroupFields::BridgeSyncStage) && FieldsRequested.test(+EGroupFields::BridgeSyncStage) &&
+                            info.HasBridgeSyncStage()) {
+                        jsonGroup.SetBridgeSyncStage(info.GetBridgeSyncStage());
+                    }
+                    if (FieldsAvailable.test(+EGroupFields::BridgeSyncLastError) && FieldsRequested.test(+EGroupFields::BridgeSyncLastError) &&
+                            !info.GetBridgeSyncLastError().empty()) {
+                        jsonGroup.SetBridgeSyncLastError(info.GetBridgeSyncLastError());
+                    }
+                    if (FieldsAvailable.test(+EGroupFields::BridgeSyncLastProgressTimestamp) && FieldsRequested.test(+EGroupFields::BridgeSyncLastProgressTimestamp) &&
+                            info.HasBridgeSyncLastProgressTimestamp()) {
+                        jsonGroup.SetBridgeSyncLastProgressTimestamp(info.GetBridgeSyncLastProgressTimestamp());
+                    }
+                    if (FieldsAvailable.test(+EGroupFields::BridgeSyncCopyBytesPerSecond) && FieldsRequested.test(+EGroupFields::BridgeSyncCopyBytesPerSecond) &&
+                            info.HasBridgeSyncCopyBytesPerSecond()) {
+                        jsonGroup.SetBridgeSyncCopyBytesPerSecond(info.GetBridgeSyncCopyBytesPerSecond());
+                    }
+                    if (FieldsAvailable.test(+EGroupFields::BridgeSyncRemainingBytes) && FieldsRequested.test(+EGroupFields::BridgeSyncRemainingBytes) &&
+                            info.HasBridgeSyncRemainingBytes()) {
+                        jsonGroup.SetBridgeSyncRemainingBytes(info.GetBridgeSyncRemainingBytes());
+                    }
+                    if (FieldsAvailable.test(+EGroupFields::BridgeSyncRemainingBytesComplete) && FieldsRequested.test(+EGroupFields::BridgeSyncRemainingBytesComplete) &&
+                            info.HasBridgeSyncRemainingBytesComplete()) {
+                        jsonGroup.SetBridgeSyncRemainingBytesComplete(info.GetBridgeSyncRemainingBytesComplete());
+                    }
+                    if (FieldsRequested.test(+EGroupFields::BridgeSyncSecondsLeft) &&
+                            (info.GetBridgeSyncStatus() == NKikimrBridge::SYNCING || info.GetBridgeSyncStatus() == NKikimrBridge::PENDING) &&
+                            info.HasBridgeSyncRemainingBytes() &&
+                            info.GetBridgeSyncRemainingBytesComplete() && info.GetBridgeSyncCopyBytesPerSecond()) {
+                        jsonGroup.SetBridgeSyncSecondsLeft(info.GetBridgeSyncRemainingBytes() / info.GetBridgeSyncCopyBytesPerSecond());
+                    }
+                    if (FieldsAvailable.test(+EGroupFields::BridgeSyncRunning) && FieldsRequested.test(+EGroupFields::BridgeSyncRunning) &&
+                            info.HasBridgeSyncRunning()) {
+                        jsonGroup.SetBridgeSyncRunning(info.GetBridgeSyncRunning());
+                    }
+                    if (FieldsAvailable.test(+EGroupFields::BridgeSyncLastErrorTimestamp) && FieldsRequested.test(+EGroupFields::BridgeSyncLastErrorTimestamp) &&
+                            info.HasBridgeSyncLastErrorTimestamp()) {
+                        jsonGroup.SetBridgeSyncLastErrorTimestamp(info.GetBridgeSyncLastErrorTimestamp());
+                    }
+                    if (FieldsAvailable.test(+EGroupFields::BridgeSyncErrorCount) && FieldsRequested.test(+EGroupFields::BridgeSyncErrorCount) &&
+                            info.HasBridgeSyncErrorCount()) {
+                        jsonGroup.SetBridgeSyncErrorCount(info.GetBridgeSyncErrorCount());
+                    }
+                }
                 if (FieldsAvailable.test(+EGroupFields::MaxPDiskUsage) && FieldsRequested.test(+EGroupFields::MaxPDiskUsage)) {
                     jsonGroup.SetMaxPDiskUsage(group->MaxPDiskUsage);
                 }
@@ -2411,6 +2841,9 @@ public:
                 }
                 if (FieldsAvailable.test(+EGroupFields::CapacityAlert) && FieldsRequested.test(+EGroupFields::CapacityAlert)) {
                     jsonGroup.SetCapacityAlert(NKikimrBlobStorage::TPDiskSpaceColor::E_Name(group->CapacityAlert));
+                }
+                if (FieldsAvailable.test(+EGroupFields::GroupSizeInUnits) && FieldsRequested.test(+EGroupFields::GroupSizeInUnits)) {
+                    jsonGroup.SetGroupSizeInUnits(group->GroupSizeInUnits);
                 }
             }
         } else {
@@ -2504,6 +2937,9 @@ public:
                           * `Erasure`
                           * `MissingDisks`
                           * `State`
+                          * `StateInfo` (alias for `State`)
+                          * `BridgeMode` (ordinary groups first, or bridge groups first with `-BridgeMode`)
+                          * `BridgeSyncStatus`
                           * `Usage`
                           * `GroupId`
                           * `Used`
@@ -2520,6 +2956,7 @@ public:
                           * `MaxVDiskSlotUsage `
                           * `MaxNormalizedOccupancy`
                           * `MaxVDiskRawUsage`
+                          * `GroupSizeInUnits`
                     required: false
                     type: string
                   - name: group
@@ -2537,6 +2974,8 @@ public:
                           * `MediaType`
                           * `MissingDisks`
                           * `State`
+                          * `StateInfo` (alias for `State`)
+                          * `BridgeSyncStatus`
                           * `Latency`
                           * `CapacityAlert`
                     required: false
@@ -2556,6 +2995,8 @@ public:
                           * `MediaType`
                           * `MissingDisks`
                           * `State`
+                          * `StateInfo` (alias for `State`)
+                          * `BridgeSyncStatus`
                           * `Latency`
                           * `CapacityAlert`
                     required: false
@@ -2568,14 +3009,31 @@ public:
                   - name: fields_required
                     in: query
                     description: >
-                        list of fields required in response (the more - the heavier could be request):
+                        list of fields required in response (the more - the heavier could be request).
+                        When absent or empty, bridge fields are returned along with GroupId.
+                        An explicit list selects bridge fields individually; `all` requests every available field.
+                        Supported fields:
                           * `GroupId` (always required)
                           * `PoolName`
                           * `Kind`
                           * `MediaType`
                           * `Erasure`
                           * `MissingDisks`
-                          * `State`
+                          * `State` (also returns structured `StateInfo`)
+                          * `StateInfo` (alias for `State`)
+                          * `BridgeMode`
+                          * `BridgeGroups`
+                          * `BridgeSyncStatus`
+                          * `BridgeSyncStage`
+                          * `BridgeSyncLastError`
+                          * `BridgeSyncLastProgressTimestamp`
+                          * `BridgeSyncCopyBytesPerSecond`
+                          * `BridgeSyncRemainingBytes`
+                          * `BridgeSyncRemainingBytesComplete`
+                          * `BridgeSyncSecondsLeft`
+                          * `BridgeSyncRunning`
+                          * `BridgeSyncLastErrorTimestamp`
+                          * `BridgeSyncErrorCount`
                           * `Usage`
                           * `Used`
                           * `Limit`
@@ -2594,6 +3052,7 @@ public:
                           * `MaxNormalizedOccupancy`
                           * `MaxVDiskRawUsage`
                           * `CapacityAlert`
+                          * `GroupSizeInUnits`
                     required: false
                     type: string
                   - name: offset
@@ -2638,13 +3097,39 @@ public:
         properties["NeedLimit"]["description"] = "true if limit couldn't be applied";
         properties["Problems"]["description"] = "list of problems collecting the data";
         YAML::Node storageGroupProperties(properties["StorageGroups"]["items"]["properties"]);
+        YAML::Node stateInfo(storageGroupProperties["StateInfo"]);
+        stateInfo["description"] =
+            "Structured group state. Can be omitted even when State is present if CalcState cannot determine a known status.";
+        stateInfo["properties"]["Status"]["description"] = "one of: ok, starting, replicating, degraded, dead";
+        YAML::Node count(stateInfo["properties"]["Count"]);
+        count["description"] =
+            "Number after the colon in State, with explicit units: Disks.Value for none/block-4-2/block-8-2, "
+            "FailRealms.Value for mirror-3-dc. Exactly one count kind is present. Omitted for ok.";
+        count["properties"].remove("Kind"); // protobuf oneof name is not a JSON property
+        for (const char* kind : {"Disks", "FailRealms"}) {
+            YAML::Node alternative;
+            alternative["required"].push_back(kind);
+            count["oneOf"].push_back(alternative);
+        }
+        count["properties"]["Disks"]["properties"]["Value"]["description"] =
+            "Number of missing or not-ready disks for none/block-4-2/block-8-2.";
+        count["properties"]["FailRealms"]["properties"]["Value"]["description"] =
+            "Number of affected fail realms for mirror-3-dc. "
+            "Only disks with a known non-READY status contribute; disks without status data are excluded.";
+        stateInfo["properties"]["FailedDomainsPerRealm"]["description"] =
+            "For mirror-3-dc, non-zero failed-domain counts per affected fail realm, sorted in descending order. "
+            "Only disks with a known non-READY status contribute; disks without status data are excluded, "
+            "so the sum can differ from MissingDisks. "
+            "Matches the values in parentheses in State. Omitted for other erasure schemes and ok.";
         storageGroupProperties["State"]["description"] =
             "could be one of: \n"
             " * `ok` - group is okay\n"
             " * `starting:n` - group is okay, but n disks are starting\n"
             " * `replicating:n` - group is okay, all disks are available, but n disks are replicating\n"
             " * `degraded:n(m, m...)` - group is okay, but n data centers / racks are not available (with m devices)\n"
-            " * `dead:n` - group is not okay, n data centers / racks are not available\n";
+            " * `dead:n` - group is not okay, n data centers / racks are not available\n"
+            "When a known state cannot be determined, the legacy value can be `:0()` "
+            "(mirror-3-dc with missing disk status data), or State can be omitted.";
         storageGroupProperties["Kind"]["description"] = "kind of the disks in this group (specified by the user)";
         storageGroupProperties["MediaType"]["description"] = "actual physical media type of the disks in this group";
         storageGroupProperties["MissingDisks"]["description"] = "number of disks missing";
@@ -2660,6 +3145,38 @@ public:
         storageGroupProperties["MaxNormalizedOccupancy"]["description"] = "max VDisk.NormalizedOccupancy across VDisks in this group";
         storageGroupProperties["MaxVDiskRawUsage"]["description"] = "max VDisk.RawUsage across VDisks in this group";
         storageGroupProperties["CapacityAlert"]["description"] = "worst VDisk.CapacityAlert in this group";
+        storageGroupProperties["BridgeSyncStatus"]["description"] =
+            "Bridge synchronization status from BSC: NOT_REQUIRED, SYNCED, SYNCING, UNKNOWN or PENDING. "
+            "Omitted when unavailable. Groups without an observed status use UNKNOWN for grouping and sorting.";
+        storageGroupProperties["BridgeMode"]["description"] =
+            "Whether the group belongs to a bridge group. If the logical group's pool is ordinary and only one physical part "
+            "remains, both IDs report false, even when the part belongs to another pool. Omitted without BSC data.";
+        storageGroupProperties["BridgeGroups"]["description"] =
+            "Other physical parts of the same logical group, with GroupId, PileName and the observed BridgeSyncStatus when available. "
+            "Includes peers outside the current filter or page. A proxy in an ordinary pool still links to its retained part. "
+            "Omitted when empty or unavailable.";
+        storageGroupProperties["BridgeSyncStage"]["description"] =
+            "Bridge synchronization stage as reported by the storage controller. Omitted when unavailable.";
+        storageGroupProperties["BridgeSyncLastError"]["description"] =
+            "Last synchronization error reported by the storage controller. Omitted when no error text is available.";
+        storageGroupProperties["BridgeSyncLastProgressTimestamp"]["description"] =
+            "Unix microseconds when BSC last confirmed scan/data progress or a committed stage advance in this synchronization round. "
+            "Omitted until progress is observed after a BSC restart. Unchanged reports do not advance this timestamp.";
+        storageGroupProperties["BridgeSyncCopyBytesPerSecond"]["description"] =
+            "Average copy rate over the last minute, in blob bytes per second.";
+        storageGroupProperties["BridgeSyncRemainingBytes"]["description"] =
+            "Blob bytes left to copy. A lower bound while BridgeSyncRemainingBytesComplete is false. Omitted when unavailable.";
+        storageGroupProperties["BridgeSyncRemainingBytesComplete"]["description"] =
+            "The remaining-byte estimate is based on a full scan of the current or preceding stage.";
+        storageGroupProperties["BridgeSyncSecondsLeft"]["description"] =
+            "Estimated seconds left at the current copy rate. Requires a complete remaining-byte estimate and a positive rate.";
+        storageGroupProperties["BridgeSyncRunning"]["description"] =
+            "BSC currently has an assigned syncer for this physical group. Omitted when unavailable.";
+        storageGroupProperties["BridgeSyncLastErrorTimestamp"]["description"] =
+            "BSC observation time of the latest reported failed synchronization attempt on the current stage, in Unix microseconds. "
+            "The failure may be retryable and its timestamp may precede the latest progress.";
+        storageGroupProperties["BridgeSyncErrorCount"]["description"] =
+            "Number of reported synchronization failures on the current stage.";
         return node;
     }
 };

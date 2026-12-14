@@ -9,6 +9,7 @@
 #include <ydb/core/base/blobstorage.h>
 #include <ydb/core/base/hive.h>
 #include <ydb/core/base/location.h>
+#include <ydb/core/base/storage_pool_kinds.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
@@ -24,8 +25,10 @@
 #include <yql/essentials/public/issue/protos/issue_severity.pb.h>
 #include <ydb/core/protos/blobstorage_config.pb.h>
 #include <ydb/core/protos/feature_flags.pb.h>
+#include <ydb/public/api/protos/ydb_cms.pb.h>
 
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/library/actors/protos/interconnect.pb.h>
 
 #include <util/generic/set.h>
 
@@ -541,6 +544,7 @@ public:
         bool IsExternalStatisticsAggregator;
         bool IsExternalBackupController;
         bool IsGraphShardEnabled = false;
+        bool IsWasmCompileControllerEnabled = false;
         bool AreResourcesShared;
         THashSet<TTenant::TPtr> HostedTenants;
 
@@ -760,7 +764,7 @@ public:
 
     ITransaction *CreateTxAlterTenant(TEvConsole::TEvAlterTenantRequest::TPtr &ev);
     ITransaction *CreateTxCreateTenant(TEvConsole::TEvCreateTenantRequest::TPtr &ev);
-    ITransaction *CreateTxRemoveComputationalUnits(TTenant::TPtr tenant);
+    ITransaction *CreateTxRemoveComputationalUnits(TTenant::TPtr tenant, TActorId worker);
     ITransaction *CreateTxRemoveTenant(TEvConsole::TEvRemoveTenantRequest::TPtr &ev);
     ITransaction *CreateTxRemoveTenantDone(TTenant::TPtr tenant);
     ITransaction *CreateTxRemoveTenantFailed(TTenant::TPtr tenant,
@@ -768,7 +772,7 @@ public:
     ITransaction *CreateTxUpdateConfirmedSubdomain(const TString &name,
                                                    ui64 version,
                                                    TActorId worker);
-    ITransaction *CreateTxUpdateTenantState(const TString &name,
+    ITransaction *CreateTxUpdateTenantState(TTenant::TPtr tenant,
                                             TTenant::EState state,
                                             TActorId worker = TActorId());
     ITransaction *CreateTxUpdateSubDomainKey(const TString &path,

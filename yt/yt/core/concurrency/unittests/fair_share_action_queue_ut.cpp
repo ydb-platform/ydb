@@ -26,7 +26,7 @@ using namespace NProfiling;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TTestFairShareActionQueue
+class TFairShareActionQueueTest
     : public ::testing::Test
 {
 public:
@@ -115,7 +115,7 @@ public:
         }
         EXPECT_EQ(enqueuedPerThread, totalFromBuckets);
 
-        for (auto bucket : TEnumTraits<EBuckets>::GetDomainValues()) {
+        for (auto bucket : TEnumTraits<EBuckets>::template GetDomainValues</*AllowAmbiguousValues*/ true>()) {
             int totalFromBucketQueues = 0;
 
             for (auto queue : bucketToQueues[bucket]) {
@@ -137,7 +137,7 @@ DEFINE_ENUM(EQueues,
     ((Queue3) (2))
 );
 
-TEST_F(TTestFairShareActionQueue, TestProfiling)
+TEST_F(TFairShareActionQueueTest, Profiling)
 {
     auto registry = New<TSolomonRegistry>();
 

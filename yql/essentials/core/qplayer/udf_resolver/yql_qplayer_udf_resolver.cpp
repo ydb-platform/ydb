@@ -50,7 +50,8 @@ public:
     }
 
     bool LoadMetadata(const TVector<TImport*>& imports,
-                      const TVector<TFunction*>& functions, TExprContext& ctx, NUdf::ELogLevel logLevel, THoldingFileStorage& storage) const final {
+                      const TVector<TFunction*>& functions, TExprContext& ctx, NUdf::ELogLevel logLevel,
+                      THoldingFileStorage& storage, const NUdf::ISecureParamsProvider* secureParamsProvider) const final {
         if (QContext_.CanRead()) {
             for (auto& import : imports) {
                 auto key = MakeKey(import);
@@ -76,7 +77,7 @@ public:
             return true;
         }
 
-        auto res = Inner_->LoadMetadata(imports, functions, ctx, logLevel, storage);
+        auto res = Inner_->LoadMetadata(imports, functions, ctx, logLevel, storage, secureParamsProvider);
         if (res && QContext_.CanWrite()) {
             for (const auto& import : imports) {
                 auto key = MakeKey(import);
@@ -128,7 +129,7 @@ private:
             ("FileAlias", NYT::TNode(import->FileAlias))
             ("PosColumn", NYT::TNode(import->Pos.Column))
             ("PosRow", NYT::TNode(import->Pos.Row))
-            ("PosFile", NYT::TNode(import->Pos.File));
+            ("PosFile", NYT::TNode(TStringBuf(import->Pos.File)));
         // clang-format on
 
         return MakeHash(NYT::NodeToCanonicalYsonString(node, NYT::NYson::EYsonFormat::Binary));
@@ -234,7 +235,6 @@ private:
         }
     }
 
-private:
     const IUdfResolver::TPtr Inner_;
     const TQContext QContext_;
 };

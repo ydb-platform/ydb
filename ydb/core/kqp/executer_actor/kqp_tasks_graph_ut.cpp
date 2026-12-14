@@ -42,10 +42,12 @@
 
 #include <util/string/join.h>
 
+#include <algorithm>
+
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/kqp/common/compilation/events.h>
 #include <ydb/core/kqp/common/events/events.h>
-#include <ydb/core/kqp/common/kqp_user_request_context.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/common/simple/query_id.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/common/simple/settings.h>
@@ -63,6 +65,8 @@
 #include <ydb/public/lib/ydb_cli/common/format.h>
 #include <yql/essentials/core/pg_settings/guc_settings.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_EXECUTER
+
 namespace NKikimr::NKqp {
 
 using namespace NYql::NDq;
@@ -78,20 +82,47 @@ struct TTaskDistribution {
     // BuildTransformChannels), relying entirely on the placement stage keeping copy-group columns co-located.
     TVector<TString> CrossNodeCopyChannels;
 
+    // ColumnShardHashV1 shuffle-elimination mapping check (see CheckShuffleEliminationHashMapping): one entry per
+    // hash bucket routed to a task that does not read the matching shard. Should always be empty.
+    TVector<TString> ShuffleEliminationHashErrors;
+
+    // How many scan stages actually saved a ColumnShardHashV1 mapping - guards the check above from passing vacuously
+    // on a query the optimizer decided not to shuffle-eliminate.
+    ui32 ShuffleEliminationMappings = 0;
+
+    // Of those, how many were checked in a configuration where the two node orderings involved actually differ (see
+    // CheckShuffleEliminationHashMapping). When they coincide the check holds trivially and proves nothing, so a
+    // test that means to cover the mapping must require this to be non-zero.
+    ui32 ShuffleEliminationOrderSensitiveMappings = 0;
+
+    // StageId of the first stage of each transaction, see TKqpTasksGraph::GetStageIdBases(). The tests address a
+    // stage by its transaction-local index, while the graph keys stages by a graph-wide unique StageId.
+    TVector<ui64> StageIdBases;
+
+    THashMap<TStageId, TVector<NKikimrTxDataShard::TKqpReadRangesSourceSettings>> ReadRangesSources;
+
+    // Stages with at least one HashShuffle input (their task count is chosen by GetMaxTasksAggregation) -> total
+    // number of tasks of the stages feeding them through HashShuffle.
+    THashMap<TStageId, ui32> HashShuffleInputTasks;
+
+    TStageId Key(ui32 txIdx, ui32 stageIdx) const {
+        return TStageId(txIdx, StageIdBases.at(txIdx) + stageIdx);
+    }
+
     ui32 Count(ui32 txIdx = 0, ui32 stageIdx = 0) const {
-        auto it = TasksPerStage.find(TStageId(txIdx, stageIdx));
+        auto it = TasksPerStage.find(Key(txIdx, stageIdx));
         return it != TasksPerStage.end() ? it->second : 0;
     }
 
     // Number of distinct nodes the stage's tasks landed on.
     ui32 NodesUsed(ui32 txIdx = 0, ui32 stageIdx = 0) const {
-        auto it = TasksPerStageNode.find(TStageId(txIdx, stageIdx));
+        auto it = TasksPerStageNode.find(Key(txIdx, stageIdx));
         return it != TasksPerStageNode.end() ? static_cast<ui32>(it->second.size()) : 0;
     }
 
     // Tasks of the stage placed on a given node.
     ui32 OnNode(ui64 nodeId, ui32 txIdx = 0, ui32 stageIdx = 0) const {
-        auto it = TasksPerStageNode.find(TStageId(txIdx, stageIdx));
+        auto it = TasksPerStageNode.find(Key(txIdx, stageIdx));
         if (it == TasksPerStageNode.end()) {
             return 0;
         }
@@ -114,7 +145,7 @@ struct TTaskDistribution {
     // Node-count agnostic, so it stays compact and stable regardless of how many cluster nodes there are.
     THashMap<ui32, ui32> NodeHistogram(ui32 txIdx = 0, ui32 stageIdx = 0) const {
         THashMap<ui32, ui32> histogram;
-        auto it = TasksPerStageNode.find(TStageId(txIdx, stageIdx));
+        auto it = TasksPerStageNode.find(Key(txIdx, stageIdx));
         if (it != TasksPerStageNode.end()) {
             for (const auto& [_, tasks] : it->second) {
                 histogram[tasks]++;
@@ -137,6 +168,9 @@ struct TBuildConfig {
     // across node IDs 1..NodeCount.  Ignored when ShardToNode is non-empty.
     ui32 NodeCount = 1;
 
+    // Sampled sources are always collected; optionally inspect ordinary read-range sources too.
+    bool CollectReadRangesSources = false;
+
     // Available memory per node (bytes), stored in TKqpNodeResources for
     // TKqpPlanner.  Does NOT affect BuildAllTasks() task counts.
     ui64 MemoryBytesPerNode = 8ULL << 30;
@@ -151,6 +185,20 @@ struct TBuildConfig {
 
     ui64 NodeTotalMemoryBytes = 0;
     ui32 NodeComputeActors = 0;
+
+    // Nodes in the resource snapshot that own no shards, like the compute-only nodes of a database. Get IDs right
+    // after the shard-owning ones.
+    ui32 ExtraNodeCount = 0;
+
+    // Emit the resource snapshot in descending node-id order instead of ascending.
+    //
+    // The snapshot order becomes TMaxTasksGraph::NodeIdByIdx (AddNodes), which is the order PlaceTasks() lays tasks
+    // into stageInfo.Tasks. By default this test builds the snapshot by walking ShardToNode - a TMap - so nodes come
+    // out ascending, which happens to coincide with the THashMap<nodeId> traversal order used inside
+    // BuildScanTasksFromShards, and any dependency on the difference between the two orders stays invisible. In
+    // production the RM board delivers the snapshot in arbitrary order, so reversing it here is a legitimate
+    // scenario - and the only way to make that difference observable.
+    bool ReverseSnapshotNodeOrder = false;
 };
 
 namespace {
@@ -162,6 +210,10 @@ class TStubResourceManager : public NRm::IKqpResourceManager {
 public:
     const TIntrusivePtr<TKqpCounters>& GetCounters() const override {
         return Counters_;
+    }
+
+    NRm::TMemoryResourceCookies GetMemoryResourceCookies(const TString&, const TString&, double) override {
+        return {};
     }
 
     NRm::TKqpRMAllocateResult AllocateResources(NRm::TTxState&, ui64, const NRm::TKqpResourcesRequest&) override {
@@ -272,7 +324,15 @@ public:
             const auto& stage = stageInfo.Meta.GetStage(stageInfo.Id);
             if (stage.SourcesSize() > 0 && stage.GetSources(0).GetTypeCase() == NKqpProto::TKqpSource::kReadRangesSource) {
                 bool isFullScan = false;
-                stageInfo.Meta.PrunedPartitions.emplace_back(pruner.Prune(stage.GetSources(0).GetReadRangesSource(), stageInfo, isFullScan));
+                const auto& source = stage.GetSources(0).GetReadRangesSource();
+                stageInfo.Meta.PrunedPartitions.emplace_back(pruner.Prune(source, stageInfo, isFullScan));
+                const auto& partitions = stageInfo.Meta.PrunedPartitions.back();
+                if (!partitions.empty() && (stage.GetIsSinglePartition()
+                    || source.GetSequentialInFlightShards() > 0 && partitions.size() > source.GetSequentialInFlightShards()))
+                {
+                    auto [startShard, shardInfo] = pruner.MakeVirtualTablePartition(source, stageInfo);
+                    stageInfo.Meta.VirtualPartition.emplace(startShard, std::move(shardInfo));
+                }
             } else if (Graph->GetMeta().IsScan || stageInfo.Meta.IsOlap()) {
                 for (const auto& op : stage.GetTableOps()) {
                     bool isFullScan = false;
@@ -303,11 +363,18 @@ public:
         // GetUsableThreads() reads the actor-system pool, not the snapshot.
         TVector<NKikimrKqp::TKqpNodeResources> snapshot;
         {
+            TVector<ui64> nodeIds;
             THashSet<ui64> seen;
             for (const auto& [_, nodeId] : shardToNode) {
-                if (!seen.insert(nodeId).second) {
-                    continue;
+                if (seen.insert(nodeId).second) {
+                    nodeIds.push_back(nodeId);
                 }
+            }
+            const ui64 maxNodeId = nodeIds.empty() ? 0 : *std::max_element(nodeIds.begin(), nodeIds.end());
+            for (ui32 i = 1; i <= Config.ExtraNodeCount; ++i) {
+                nodeIds.push_back(maxNodeId + i);
+            }
+            for (const ui64 nodeId : nodeIds) {
                 auto& res = snapshot.emplace_back();
                 res.SetNodeId(nodeId);
                 if (Config.MemoryBytesPerNode > 0) {
@@ -324,6 +391,10 @@ public:
             }
         }
 
+        if (Config.ReverseSnapshotNodeOrder) {
+            std::reverse(snapshot.begin(), snapshot.end());
+        }
+
         Graph->BuildAllTasks({}, snapshot, nullptr);
 
         // Mirror the executer's placement phase. On revisions where BuildAllTasks() does not assign nodes itself,
@@ -332,12 +403,19 @@ public:
         // per-node distribution below is read uniformly from Meta.ExpectedNodeId.
         RunPlannerPlacement(snapshot);
 
-        LOG_DEBUG_S(*NActors::TlsActivationContext, NKikimrServices::KQP_EXECUTER,
-            "Tasks graph after BuildAllTasks:\n" << Graph->DumpToString());
+        YDB_LOG_DEBUG("Tasks graph after BuildAllTasks",
+            {"tasksGraphDump", Graph->DumpToString()});
 
         auto reply = MakeHolder<TEvBuildTasksDone>();
+        reply->Result.StageIdBases = Graph->GetStageIdBases();
         for (const auto& [stageId, stageInfo] : Graph->GetStagesInfo()) {
             reply->Result.TasksPerStage[stageId] = static_cast<ui32>(stageInfo.Tasks.size());
+            for (const auto& input : stageInfo.Meta.GetStage(stageId).GetInputs()) {
+                if (input.GetTypeCase() == NKqpProto::TKqpPhyConnection::kHashShuffle) {
+                    const auto inputStageId = Graph->MakeStageId(stageId.TxId, input.GetStageIndex());
+                    reply->Result.HashShuffleInputTasks[stageId] += static_cast<ui32>(Graph->GetStageInfo(inputStageId).Tasks.size());
+                }
+            }
             for (ui64 taskId : stageInfo.Tasks) {
                 const auto& task = Graph->GetTask(taskId);
                 if (task.Meta.ExpectedNodeId) {
@@ -345,9 +423,15 @@ public:
                 } else {
                     ++reply->Result.UnplacedTasks;
                 }
+                for (const auto& input : task.Inputs) {
+                    if (input.Meta.SourceSettings && (Config.CollectReadRangesSources || input.Meta.SourceSettings->HasSampling())) {
+                        reply->Result.ReadRangesSources[stageId].push_back(*input.Meta.SourceSettings);
+                    }
+                }
             }
         }
         CheckCrossNodeCopyChannels(reply->Result.CrossNodeCopyChannels);
+        CheckShuffleEliminationHashMapping(reply->Result);
         ctx.Send(Owner, reply.Release());
         Die(ctx);
     }
@@ -368,7 +452,6 @@ private:
         TString database = "/Root";
         TIntrusiveConstPtr<NACLib::TUserToken> userToken;
         TMaybe<NKikimrKqp::TRlPath> rlPath;
-        TActorId checkpointCoordinator;
         std::shared_ptr<NRm::IKqpResourceManager> resourceManager = std::make_shared<TStubResourceManager>();
         std::shared_ptr<NComputeActor::IKqpNodeComputeActorFactory> caFactory; // unused on this path
 
@@ -380,7 +463,7 @@ private:
             .UserToken = userToken,
             .Deadline = TInstant::Max(),
             .StatsMode = Ydb::Table::QueryStatsCollection::STATS_COLLECTION_NONE,
-            .WithProgressStats = false,
+            .StatsReportingSettings = {},
             .RlPath = rlPath,
             .ExecuterSpan = executerSpan,
             .ResourcesSnapshot = snapshot,
@@ -398,7 +481,7 @@ private:
             .ArrayBufferMinFillPercentage = Nothing(),
             .BufferPageAllocSize = Nothing(),
             .Query = nullptr,
-            .CheckpointCoordinator = checkpointCoordinator,
+            .EnableCheckpoints = false,
             .EnableWatermarks = false,
         });
 
@@ -451,6 +534,112 @@ private:
         }
     }
 
+    // ColumnShardHashV1 shuffle-elimination invariant.
+    //
+    // A scan stage over a column table whose shuffle was eliminated saves TaskIndexByHash: hash bucket -> task. At
+    // runtime the shuffling stage's consumer (dq_output_consumer.cpp, TColumnShardHashV1::Finish) uses that value as
+    // an *index into its output channel vector*, and those channels were created one per task of the destination
+    // stage, walking stageInfo.Tasks in order (BuildHashShuffleChannels). So the saved value must be the position of
+    // the reading task in stageInfo.Tasks - the placed, node-major order - and not a position in any other
+    // enumeration of the same tasks.
+    //
+    // The check re-derives the expected mapping straight from what the tasks actually read: for every task at
+    // position i of the stage and every shard it reads, TaskIndexByHash[hashOf(shard)] must be i. When it is not,
+    // rows hash to a task that does not hold the matching shard - the value still fits the channel vector, so
+    // nothing fires at runtime and the join silently returns wrong results.
+    //
+    // A caveat the first version of this check walked straight into: the invariant is only observable when the two
+    // orderings involved actually differ. BuildScanTasksFromShards walks nodes through a THashMap<nodeId>, while
+    // stageInfo.Tasks is node-major in TMaxTasksGraph::NodeIdByIdx order (the resource-snapshot order). With the
+    // default test setup both come out ascending by node id and every enumeration of the tasks coincides, so the
+    // check passes no matter what the mapping does. Hence OrderSensitive below: the stage counts as covered only
+    // when the placed node order really differs from the hash-map traversal order, and the test asserts that at
+    // least one such stage was seen (TBuildConfig::ReverseSnapshotNodeOrder arranges it).
+    void CheckShuffleEliminationHashMapping(TTaskDistribution& result) const {
+        auto& errors = result.ShuffleEliminationHashErrors;
+
+        for (const auto& [stageId, stageInfo] : Graph->GetStagesInfo()) {
+            const auto& params = stageInfo.Meta.ColumnShardHashV1Params;
+            if (!stageInfo.Meta.ColumnTableInfoPtr || !params.TaskIndexByHash) {
+                continue; // not a column-table scan stage, or this stage saved no mapping.
+            }
+
+            const auto& sharding = stageInfo.Meta.ColumnTableInfoPtr->Description.GetSharding();
+            THashMap<ui64 /* shardId */, ui64 /* hash */> hashByShardId;
+            for (std::size_t si = 0; si < sharding.ColumnShardsSize(); ++si) {
+                hashByShardId[sharding.GetColumnShards(si)] = si;
+            }
+
+            THashMap<ui64 /* hash */, ui64 /* position in stageInfo.Tasks */> expected;
+            for (std::size_t i = 0; i < stageInfo.Tasks.size(); ++i) {
+                const auto& task = Graph->GetTask(stageInfo.Tasks[i]);
+                if (!task.Meta.Reads) {
+                    continue;
+                }
+                for (const auto& read : *task.Meta.Reads) {
+                    auto it = hashByShardId.find(read.ShardId);
+                    if (it != hashByShardId.end()) {
+                        expected[it->second] = i;
+                    }
+                }
+            }
+
+            if (expected.empty()) {
+                continue; // stage reads nothing from this table (fully pruned): nothing to compare against.
+            }
+            ++result.ShuffleEliminationMappings;
+
+            // Node order as the tasks are laid out in the stage (first appearance) vs the order the same node ids
+            // come out of a THashMap - the container BuildScanTasksFromShards groups shards by. Equal orders mean
+            // the comparison below cannot tell a positional mapping from a traversal-order one.
+            TVector<ui64> placedNodeOrder;
+            THashMap<ui64 /* nodeId */, ui32> nodesProbe;
+            for (ui64 taskId : stageInfo.Tasks) {
+                const auto& node = Graph->GetTask(taskId).Meta.ExpectedNodeId;
+                if (!node) {
+                    continue;
+                }
+                if (nodesProbe[*node]++ == 0) {
+                    placedNodeOrder.push_back(*node);
+                }
+            }
+            TVector<ui64> hashedNodeOrder;
+            hashedNodeOrder.reserve(nodesProbe.size());
+            for (const auto& [nodeId, _] : nodesProbe) {
+                hashedNodeOrder.push_back(nodeId);
+            }
+            if (placedNodeOrder != hashedNodeOrder) {
+                ++result.ShuffleEliminationOrderSensitiveMappings;
+            }
+
+            const auto nodeOf = [&](ui64 position) -> TString {
+                if (position >= stageInfo.Tasks.size()) {
+                    return "<out of range>";
+                }
+                const auto& node = Graph->GetTask(stageInfo.Tasks[position]).Meta.ExpectedNodeId;
+                return node ? ToString(*node) : TString("<none>");
+            };
+
+            for (const auto& [hash, expectedPosition] : expected) {
+                if (hash >= params.TaskIndexByHash->size()) {
+                    errors.push_back(TStringBuilder()
+                        << "stage " << stageId << ": hash " << hash << " is out of TaskIndexByHash range "
+                        << params.TaskIndexByHash->size());
+                    continue;
+                }
+
+                const ui64 actualPosition = (*params.TaskIndexByHash)[hash];
+                if (actualPosition != expectedPosition) {
+                    errors.push_back(TStringBuilder()
+                        << "stage " << stageId << ": shard " << sharding.GetColumnShards(hash) << " (hash " << hash
+                        << ") is read by task at position " << expectedPosition << " (node " << nodeOf(expectedPosition)
+                        << "), but TaskIndexByHash routes it to position " << actualPosition
+                        << " (node " << nodeOf(actualPosition) << ")");
+                }
+            }
+        }
+    }
+
     void ReplyError(const NActors::TActorContext& ctx, TString msg) {
         auto reply = MakeHolder<TEvBuildTasksDone>();
         reply->ErrorMessage = std::move(msg);
@@ -494,6 +683,7 @@ public:
             .SetWithSampleTables(false)
             .SetUseRealThreads(true);
         settings.AppConfig.MutableFeatureFlags()->SetEnableColumnStatistics(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
 
         if constexpr (N > 0) {
             using TExecutor = NKikimrConfig::TActorSystemConfig::TExecutor;
@@ -572,7 +762,7 @@ private:
     }
 
     // Sends TEvCompileRequest directly to the compile service and returns the
-    // full TKqpCompileResult (including QueryAst).
+    // full TKqpCompileResult (including the prepared physical query).
     // AddObserver cannot be used here: with UseRealThreads=true, actor-to-actor
     // sends bypass the test-runtime observer hook.
     TKqpCompileResult::TConstPtr CompileQueryFull(const TString& sql) {
@@ -597,7 +787,6 @@ private:
                 TMaybe<TKqpQueryId>(std::move(queryId)),
                 /*keepInCache*/          true,
                 /*isQueryActionPrepare*/ false,
-                /*perStatementResult*/   false,
                 /*deadline*/             TInstant::Max(),
                 /*dbCounters*/           nullptr,
                 // GUCSettings must be non-null: compile actor calls ->ExportToJson().
@@ -627,11 +816,12 @@ public:
         Execute(TString(CreateTables));
     }
 
-    TTaskDistribution BuildTasks(const TString& query) {
+    TTaskDistribution BuildTasks(const TString& query, bool reverseSnapshotNodeOrder = false) {
         TBuildConfig cfg;
         cfg.NodeCount = NODE_COUNT;
         cfg.NodeComputeActors = 1u << 20;
         cfg.NodeTotalMemoryBytes = 256ULL << 30;
+        cfg.ReverseSnapshotNodeOrder = reverseSnapshotNodeOrder;
 
         return TKqpTasksGraphBuildFixture::BuildTasks(OptimizerHints + query, cfg);
     }
@@ -706,11 +896,226 @@ inline void AssertNoCrossNodeCopyChannels(const TTaskDistribution& dist) {
     UNIT_ASSERT_C(dist.CrossNodeCopyChannels.empty(), JoinSeq("\n", dist.CrossNodeCopyChannels));
 }
 
+// Blanket invariant for queries with shuffle elimination over column tables: every hash bucket must be routed to the
+// task that actually reads the matching shard (see CheckShuffleEliminationHashMapping). minMappings guards against
+// the check going vacuous if the optimizer stops eliminating the shuffle for the query.
+inline void AssertShuffleEliminationHashMapping(const TTaskDistribution& dist, ui32 minMappings = 1) {
+    UNIT_ASSERT_C(dist.ShuffleEliminationMappings >= minMappings,
+        "expected at least " << minMappings << " shuffle-eliminated scan stage(s) with a ColumnShardHashV1 mapping, got "
+            << dist.ShuffleEliminationMappings << ": the query no longer covers the invariant");
+    // Without this the check below is satisfied by any mapping at all - see CheckShuffleEliminationHashMapping.
+    UNIT_ASSERT_C(dist.ShuffleEliminationOrderSensitiveMappings >= minMappings,
+        "expected at least " << minMappings << " shuffle-eliminated scan stage(s) placed in a node order that differs"
+            " from the THashMap<nodeId> traversal order, got " << dist.ShuffleEliminationOrderSensitiveMappings
+            << " (of " << dist.ShuffleEliminationMappings << " mapping(s)): the scenario cannot observe the invariant");
+    UNIT_ASSERT_C(dist.ShuffleEliminationHashErrors.empty(),
+        "\n" << JoinSeq("\n", dist.ShuffleEliminationHashErrors));
+}
+
 // ============================================================================
 // Tests
 // ============================================================================
 
 Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
+
+    Y_UNIT_TEST_F(ReadRangesSourceScanTaskOverride, TKqpTasksGraphBuildFixture<4>) {
+        Execute(R"(
+            CREATE TABLE `/Root/ScanOverride` (Key Uint64 NOT NULL, Value Uint64, PRIMARY KEY (Key))
+            WITH (STORE = ROW, UNIFORM_PARTITIONS = 16, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 16);
+        )");
+        TBuildConfig config;
+        config.NodeCount = 4;
+        const TString query = R"(
+            PRAGMA ydb.OverridePlanner = @@[{"tx":0,"stage":0,"tasks":8}]@@;
+            SELECT SUM(Value) FROM `/Root/ScanOverride` WITH (sampling_rate="0.5", sampling_seed="42");
+        )";
+        const auto checkScan = [&](const TString& sql, ui32 expectedTasks) {
+            const auto dist = BuildTasks(sql, config);
+            UNIT_ASSERT_VALUES_EQUAL(dist.ReadRangesSources.size(), 1);
+            const auto& sources = dist.ReadRangesSources.at(dist.Key(0, 0));
+            UNIT_ASSERT_VALUES_EQUAL(sources.size(), expectedTasks);
+            const auto histogram = dist.NodeHistogram(0, 0);
+            UNIT_ASSERT_VALUES_EQUAL(histogram.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(histogram.at(expectedTasks / config.NodeCount), config.NodeCount);
+
+            THashSet<TString> ranges;
+            for (const auto& source : sources) {
+                for (const auto& range : source.GetRanges().GetKeyRanges()) {
+                    UNIT_ASSERT(ranges.insert(range.SerializeAsString()).second);
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(ranges.size(), 16);
+        };
+        checkScan(query, 8);
+        checkScan(TStringBuilder() << "PRAGMA ydb.MaxTasksPerStage = \"4\";\n" << query, 4);
+    }
+
+    Y_UNIT_TEST_F(OrdinaryReadRangesSourceScanTaskOverride, TKqpTasksGraphBuildFixture<4>) {
+        Execute(R"(
+            CREATE TABLE `/Root/ScanOverride` (Key Uint64 NOT NULL, Value Uint64, PRIMARY KEY (Key))
+            WITH (STORE = ROW, UNIFORM_PARTITIONS = 16, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 16);
+        )");
+        TBuildConfig config;
+        config.NodeCount = 3;
+        config.CollectReadRangesSources = true;
+        const auto dist = BuildTasks(R"(
+            PRAGMA ydb.OverridePlanner = @@[{"tx":0,"stage":0,"tasks":8}]@@;
+            PRAGMA ydb.MaxTasksPerStage = "5";
+            SELECT SUM(Value) FROM `/Root/ScanOverride`;
+        )", config);
+
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 0), 5);
+        const auto histogram = dist.NodeHistogram(0, 0);
+        UNIT_ASSERT_VALUES_EQUAL(histogram.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(histogram.at(1), 1);
+        UNIT_ASSERT_VALUES_EQUAL(histogram.at(2), 2);
+
+        const auto& sources = dist.ReadRangesSources.at(dist.Key(0, 0));
+        UNIT_ASSERT_VALUES_EQUAL(sources.size(), 5);
+        THashSet<TString> ranges;
+        for (const auto& source : sources) {
+            UNIT_ASSERT(!source.HasSampling());
+            UNIT_ASSERT(source.GetRanges().KeyRangesSize() > 0);
+            for (const auto& range : source.GetRanges().GetKeyRanges()) {
+                UNIT_ASSERT(ranges.insert(range.SerializeAsString()).second);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(ranges.size(), 16);
+    }
+
+    Y_UNIT_TEST_F(SamplingBudgetAcrossNodes, TKqpTasksGraphBuildFixture<4>) {
+        Execute(R"(
+            CREATE TABLE `/Root/Sampled` (Key Uint64 NOT NULL, Value Uint64, PRIMARY KEY (Key))
+            WITH (UNIFORM_PARTITIONS = 32, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 32);
+        )");
+        TBuildConfig config;
+        config.NodeCount = 32;
+        const auto dist = BuildTasks(R"(
+            SELECT SUM(Value) FROM `/Root/Sampled`
+            WITH (sampling_rate="0.5", sampling_seed="42", sampling_memtable_stride="16");
+        )", config);
+
+        UNIT_ASSERT_VALUES_EQUAL(dist.ReadRangesSources.size(), 1);
+        const auto& [stageId, sources] = *dist.ReadRangesSources.begin();
+        UNIT_ASSERT(sources.size() > 1);
+        UNIT_ASSERT(sources.size() <= 12);
+        UNIT_ASSERT(dist.TasksPerStageNode.at(stageId).size() > 1);
+        ui64 slots = 0;
+        ui32 ranges = 0;
+        for (const auto& source : sources) {
+            UNIT_ASSERT(source.GetMaxInFlightShards() > 0);
+            slots += source.GetMaxInFlightShards();
+            ranges += source.GetRanges().KeyRangesSize();
+            UNIT_ASSERT_VALUES_EQUAL(source.GetSampling().GetRate(), 0.5);
+            UNIT_ASSERT_VALUES_EQUAL(source.GetSampling().GetSeed(), 42);
+            UNIT_ASSERT_VALUES_EQUAL(source.GetSampling().GetMemtableStride(), 16);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(slots, 12);
+        UNIT_ASSERT_VALUES_EQUAL(ranges, 32);
+    }
+
+    Y_UNIT_TEST_F(SamplingBudgetSharedBySources, TKqpTasksGraphBuildFixture<4>) {
+        Execute(R"(
+            CREATE TABLE `/Root/SampledA` (Key Uint64 NOT NULL, Value Uint64, PRIMARY KEY (Key))
+            WITH (UNIFORM_PARTITIONS = 16, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 16);
+            CREATE TABLE `/Root/SampledB` (Key Uint64 NOT NULL, Value Uint64, PRIMARY KEY (Key))
+            WITH (UNIFORM_PARTITIONS = 16, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 16);
+        )");
+        TBuildConfig config;
+        config.NodeCount = 16;
+        const auto dist = BuildTasks(R"(
+            SELECT SUM(Value) FROM `/Root/SampledA` WITH (sampling_rate="0.5", sampling_seed="42")
+            UNION ALL
+            SELECT SUM(Value) FROM `/Root/SampledB` WITH (sampling_rate="0.5", sampling_seed="43");
+        )", config);
+
+        UNIT_ASSERT_VALUES_EQUAL(dist.ReadRangesSources.size(), 2);
+        ui64 slots = 0;
+        ui32 actors = 0;
+        ui32 ranges = 0;
+        for (const auto& [_, sources] : dist.ReadRangesSources) {
+            UNIT_ASSERT(!sources.empty());
+            actors += sources.size();
+            for (const auto& source : sources) {
+                UNIT_ASSERT(source.GetMaxInFlightShards() > 0);
+                slots += source.GetMaxInFlightShards();
+                ranges += source.GetRanges().KeyRangesSize();
+            }
+        }
+        UNIT_ASSERT(actors <= 12);
+        UNIT_ASSERT_VALUES_EQUAL(slots, 12);
+        UNIT_ASSERT_VALUES_EQUAL(ranges, 32);
+    }
+
+    Y_UNIT_TEST_F(SamplingBudgetAllowsSplitChildren, TKqpTasksGraphBuildFixture<4>) {
+        Execute(R"(
+            CREATE TABLE `/Root/Sampled` (Key Uint64 NOT NULL, Value Uint64, PRIMARY KEY (Key))
+            WITH (UNIFORM_PARTITIONS = 2, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 2);
+        )");
+        const auto dist = BuildTasks(R"(
+            SELECT SUM(Value) FROM `/Root/Sampled` WITH (sampling_rate="0.5", sampling_seed="42");
+        )");
+
+        UNIT_ASSERT_VALUES_EQUAL(dist.ReadRangesSources.size(), 1);
+        const auto& sources = dist.ReadRangesSources.begin()->second;
+        UNIT_ASSERT(!sources.empty());
+        UNIT_ASSERT(sources.size() <= 2);
+        ui64 slots = 0;
+        for (const auto& source : sources) {
+            UNIT_ASSERT(source.GetMaxInFlightShards() > 1);
+            slots += source.GetMaxInFlightShards();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(slots, 12);
+    }
+
+    Y_UNIT_TEST_F(MaxTasksPerStageLimitsHashShuffle, TKqpTasksGraphBuildFixture<4>) {
+        Execute(R"(
+            CREATE TABLE `/Root/Shuffled` (Key Uint64 NOT NULL, Value Uint64, PRIMARY KEY (Key))
+            WITH (UNIFORM_PARTITIONS = 16, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 16);
+        )");
+        TBuildConfig config;
+        config.NodeCount = 8;
+        const TString query = R"(
+            SELECT Value, COUNT(*) FROM `/Root/Shuffled` GROUP BY Value;
+        )";
+        constexpr ui32 maxTasksPerStage = 3;
+
+        const auto unlimited = BuildTasks(query, config);
+        UNIT_ASSERT_VALUES_EQUAL(unlimited.HashShuffleInputTasks.size(), 1);
+        const auto& unlimitedStage = unlimited.HashShuffleInputTasks.begin()->first;
+        UNIT_ASSERT_GT_C(unlimited.TasksPerStage.at(unlimitedStage), maxTasksPerStage,
+            "without the pragma the shuffle stage must get more tasks, otherwise the limit is not checked");
+
+        const auto limited = BuildTasks(TStringBuilder()
+            << "PRAGMA ydb.MaxTasksPerStage = \"" << maxTasksPerStage << "\";" << query, config);
+        AssertNoCrossNodeCopyChannels(limited);
+        UNIT_ASSERT_VALUES_EQUAL(limited.UnplacedTasks, 0);
+        UNIT_ASSERT_VALUES_EQUAL(limited.HashShuffleInputTasks.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(limited.TasksPerStage.at(limited.HashShuffleInputTasks.begin()->first), maxTasksPerStage);
+    }
+
+    // The database has more nodes than the stage before HashShuffle has tasks (as with a streaming query reading a
+    // topic with few partitions): the shuffle stage must not get a task on every node of the database.
+    Y_UNIT_TEST_F(HashShuffleTasksLimitedByInputTasks, TKqpTasksGraphBuildFixture<4>) {
+        Execute(R"(
+            CREATE TABLE `/Root/Shuffled` (Key Uint64 NOT NULL, Value Uint64, PRIMARY KEY (Key))
+            WITH (UNIFORM_PARTITIONS = 4, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 4);
+        )");
+        TBuildConfig config;
+        config.NodeCount = 4;
+        config.ExtraNodeCount = 12;
+        const auto dist = BuildTasks(R"(
+            SELECT Value, COUNT(*) FROM `/Root/Shuffled` GROUP BY Value;
+        )", config);
+        AssertNoCrossNodeCopyChannels(dist);
+        UNIT_ASSERT_VALUES_EQUAL(dist.UnplacedTasks, 0);
+
+        UNIT_ASSERT_VALUES_EQUAL(dist.HashShuffleInputTasks.size(), 1);
+        const auto& [stageId, inputTasks] = *dist.HashShuffleInputTasks.begin();
+        UNIT_ASSERT_C(inputTasks > 0 && inputTasks < config.NodeCount + config.ExtraNodeCount,
+            "input tasks " << inputTasks << " must be fewer than nodes, otherwise the case is not checked");
+        UNIT_ASSERT_VALUES_EQUAL(dist.TasksPerStage.at(stageId), inputTasks);
+    }
 
     Y_UNIT_TEST_F(TpchQuery01, TKqpTasksGraphTpchFixture) {
         const TString& queryText = R"(
@@ -1199,10 +1604,9 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
         auto dist = BuildTasks(queryText);
         AssertNoCrossNodeCopyChannels(dist);
 
-        UNIT_ASSERT_VALUES_EQUAL(dist.TasksPerStage.size(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(dist.TasksPerStage.size(), 2u);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  0), 3840);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  1), 1);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  2), 1);
 
         UNIT_ASSERT_VALUES_EQUAL(dist.NodesUsed(), NODE_COUNT);
         UNIT_ASSERT_VALUES_EQUAL(dist.UnplacedTasks, 0);
@@ -1210,7 +1614,6 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
         AssertNodeDistribution(dist, 0, {
             /* stage 0 */ { {32, 120} },
             /* stage 1 */ { {1, 1} },
-            /* stage 2 */ { {1, 1} },
         });
     }
 
@@ -1992,28 +2395,34 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
         auto dist = BuildTasks(queryText);
         AssertNoCrossNodeCopyChannels(dist);
 
-        UNIT_ASSERT_VALUES_EQUAL(dist.TasksPerStage.size(), 8u);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  0), 570);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  1), 570);
+        UNIT_ASSERT_VALUES_EQUAL(dist.TasksPerStage.size(), 10u);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  0), 690);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  1), 517);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  2), 1);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  3), 1);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  4), 570);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  5), 256);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  6), 256);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  7), 1);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(1,  0), 215);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(1,  1), 215);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(1,  2), 1);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(1,  3), 215);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(1,  4), 256);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(1,  5), 256);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(1,  6), 1);
 
         UNIT_ASSERT_VALUES_EQUAL(dist.NodesUsed(), NODE_COUNT);
         UNIT_ASSERT_VALUES_EQUAL(dist.UnplacedTasks, 0);
 
         AssertNodeDistribution(dist, 0, {
-            /* stage 0 */ { {4, 30}, {5, 90} },
-            /* stage 1 */ { {4, 30}, {5, 90} },
+            /* stage 0 */ { {5, 30}, {6, 90} },
+            /* stage 1 */ { {4, 83}, {5, 37} },
             /* stage 2 */ { {1, 1} },
-            /* stage 3 */ { {1, 1} },
-            /* stage 4 */ { {4, 30}, {5, 90} },
-            /* stage 5 */ { {2, 104}, {3, 16} },
-            /* stage 6 */ { {2, 104}, {3, 16} },
-            /* stage 7 */ { {1, 1} },
+        });
+        AssertNodeDistribution(dist, 1, {
+            /* stage 3 */ { {1, 25}, {2, 95} },
+            /* stage 4 */ { {1, 25}, {2, 95} },
+            /* stage 5 */ { {1, 1} },
+            /* stage 6 */ { {1, 25}, {2, 95} },
+            /* stage 7 */ { {2, 104}, {3, 16} },
+            /* stage 8 */ { {2, 104}, {3, 16} },
+            /* stage 9 */ { {1, 1} },
         });
     }
 
@@ -2298,12 +2707,11 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
         auto dist = BuildTasks(queryText);
         AssertNoCrossNodeCopyChannels(dist);
 
-        UNIT_ASSERT_VALUES_EQUAL(dist.TasksPerStage.size(), 5u);
+        UNIT_ASSERT_VALUES_EQUAL(dist.TasksPerStage.size(), 4u);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  0), 256);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  1), 1680);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  2), 256);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  3), 1);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  4), 1);
 
         UNIT_ASSERT_VALUES_EQUAL(dist.NodesUsed(), NODE_COUNT);
         UNIT_ASSERT_VALUES_EQUAL(dist.UnplacedTasks, 0);
@@ -2313,7 +2721,6 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
             /* stage 1 */ { {14, 120} },
             /* stage 2 */ { {2, 104}, {3, 16} },
             /* stage 3 */ { {1, 1} },
-            /* stage 4 */ { {1, 1} },
         });
     }
 
@@ -2426,6 +2833,96 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
             /* stage 9 */ { {2, 104}, {3, 16} },
             /* stage 10 */ { {1, 1} },
         });
+    }
+
+    Y_UNIT_TEST_F(TpchQuery20ScanTaskOverride, TKqpTasksGraphTpchFixture) {
+        const TString overrideQuery = R"(
+            PRAGMA ydb.OverridePlanner = @@[{"tx":0,"stage":0,"tasks":251}]@@;
+            $z0_5_35 = cast("0.5" as decimal(35,2));
+            $border = Date("1994-01-01");
+            $threshold = (
+            select
+                $z0_5_35 * sum(l_quantity) as threshold,
+                l_partkey as l_partkey,
+                l_suppkey as l_suppkey
+            from
+                `/Root/lineitem`
+            where
+                l_shipdate >= $border
+                and l_shipdate < ($border + Interval("P365D"))
+            group by
+                l_partkey, l_suppkey
+            );
+            $parts = (
+            select
+                p_partkey
+            from
+                `/Root/part`
+            where
+                p_name like 'forest%'
+            );
+            $join1 = (
+            select
+                ps.ps_suppkey as ps_suppkey,
+                ps.ps_availqty as ps_availqty,
+                ps.ps_partkey as ps_partkey
+            from
+                `/Root/partsupp` as ps
+            join any
+                $parts as p
+            on
+                ps.ps_partkey = p.p_partkey
+            );
+            $join2 = (
+            select
+                distinct(j.ps_suppkey) as ps_suppkey
+            from
+                $join1 as j
+            join any
+                $threshold as t
+            on
+                j.ps_partkey = t.l_partkey and j.ps_suppkey = t.l_suppkey
+            where
+                j.ps_availqty > t.threshold
+            );
+            $join3 = (
+            select
+                j.ps_suppkey as ps_suppkey,
+                s.s_name as s_name,
+                s.s_address as s_address,
+                s.s_nationkey as s_nationkey
+            from
+                $join2 as j
+            join any
+                `/Root/supplier` as s
+            on
+                j.ps_suppkey = s.s_suppkey
+            );
+            select
+                j.s_name as s_name,
+                j.s_address as s_address
+            from
+                $join3 as j
+            join
+                `/Root/nation` as n
+            on
+                j.s_nationkey = n.n_nationkey
+            where
+                n.n_name = 'CANADA'
+            order by
+                s_name;
+        )";
+        const auto checkScan = [&](const TString& query, ui32 expected) {
+            const auto distribution = BuildTasks(query);
+            UNIT_ASSERT_VALUES_EQUAL(distribution.Count(0, 0), expected);
+            const auto histogram = distribution.NodeHistogram(0, 0);
+            const ui32 perNode = expected / NODE_COUNT;
+            const ui32 remainder = expected % NODE_COUNT;
+            UNIT_ASSERT_VALUES_EQUAL(histogram.at(perNode), NODE_COUNT - remainder);
+            UNIT_ASSERT_VALUES_EQUAL(histogram.at(perNode + 1), remainder);
+        };
+        checkScan(overrideQuery, 251);
+        checkScan(TStringBuilder() << "PRAGMA ydb.MaxTasksPerStage = \"230\";\n" << overrideQuery, 230);
     }
 
     Y_UNIT_TEST_F(TpchQuery21, TKqpTasksGraphTpchFixture) {
@@ -2567,28 +3064,32 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
         auto dist = BuildTasks(queryText);
         AssertNoCrossNodeCopyChannels(dist);
 
-        UNIT_ASSERT_VALUES_EQUAL(dist.TasksPerStage.size(), 8u);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  0), 256);
+        UNIT_ASSERT_VALUES_EQUAL(dist.TasksPerStage.size(), 9u);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  0), 1110);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  1), 1);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  2), 1);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  3), 256);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  4), 390);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  5), 438);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  6), 438);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  7), 1);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(1,  0), 256);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(1,  1), 1);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(1,  2), 256);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(1,  3), 346);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(1,  4), 416);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(1,  5), 416);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(1,  6), 1);
 
         UNIT_ASSERT_VALUES_EQUAL(dist.NodesUsed(), NODE_COUNT);
         UNIT_ASSERT_VALUES_EQUAL(dist.UnplacedTasks, 0);
 
         AssertNodeDistribution(dist, 0, {
-            /* stage 0 */ { {2, 104}, {3, 16} },
+            /* stage 0 */ { {9, 90}, {10, 30} },
             /* stage 1 */ { {1, 1} },
-            /* stage 2 */ { {1, 1} },
-            /* stage 3 */ { {2, 104}, {3, 16} },
-            /* stage 4 */ { {3, 90}, {4, 30} },
-            /* stage 5 */ { {3, 42}, {4, 78} },
-            /* stage 6 */ { {3, 42}, {4, 78} },
-            /* stage 7 */ { {1, 1} },
+        });
+        AssertNodeDistribution(dist, 1, {
+            /* stage 2 */ { {2, 104}, {3, 16} },
+            /* stage 3 */ { {1, 1} },
+            /* stage 4 */ { {2, 104}, {3, 16} },
+            /* stage 5 */ { {2, 14}, {3, 106} },
+            /* stage 6 */ { {3, 64}, {4, 56} },
+            /* stage 7 */ { {3, 64}, {4, 56} },
+            /* stage 8 */ { {1, 1} },
         });
     }
 
@@ -2752,6 +3253,37 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
             /* stage 23 */ { {2, 79}, {3, 41} },
             /* stage 24 */ { {1, 1} },
         });
+    }
+
+    // Two column tables joined on the sharding key of the probe side: the optimizer eliminates the shuffle on
+    // `lineitem` and shuffles `orders` into lineitem's shards with ColumnShardHashV1. The mapping saved by the scan
+    // stage must address tasks by their position in the placed stageInfo.Tasks vector - the same order the shuffle's
+    // output channels are created in.
+    //
+    // The resource snapshot is reversed on purpose: it is what fixes NodeIdByIdx and therefore the order PlaceTasks()
+    // lays the tasks out in, and with the default (ascending) snapshot that order coincides with the THashMap<nodeId>
+    // traversal inside BuildScanTasksFromShards, leaving the mapping untestable. AssertShuffleEliminationHashMapping
+    // re-checks that the two orders really did diverge, so the test cannot go quietly vacuous again.
+    Y_UNIT_TEST_F(ShuffleEliminationHashMapping, TKqpTasksGraphTpchFixture) {
+        const TString& queryText = R"(
+            select
+                l.l_orderkey as l_orderkey,
+                o.o_orderdate as o_orderdate,
+                l.l_extendedprice as l_extendedprice
+            from
+                `/Root/lineitem` as l
+            inner join
+                `/Root/orders` as o
+            on l.l_orderkey = o.o_orderkey
+            where
+                o.o_orderdate >= Date('1995-01-01');
+        )";
+
+        auto dist = BuildTasks(queryText, /* reverseSnapshotNodeOrder */ true);
+        AssertNoCrossNodeCopyChannels(dist);
+        AssertShuffleEliminationHashMapping(dist);
+
+        UNIT_ASSERT_VALUES_EQUAL(dist.UnplacedTasks, 0);
     }
 
 } // Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild)

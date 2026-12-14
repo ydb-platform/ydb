@@ -1,4 +1,3 @@
-#include "logging.h"
 #include "service.h"
 #include "table_writer.h"
 #include "topic_reader.h"
@@ -10,24 +9,34 @@
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/domain.h>
 #include <ydb/core/base/statestorage.h>
-#include <ydb/core/fq/libs/row_dispatcher/purecalc_compilation/compile_service.h>
 #include <ydb/core/protos/counters_replication.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
-#include <ydb/core/transfer/transfer_writer.h>
+#include <ydb/core/tx/replication/common/transfer_writer_stats.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/library/actors/core/log.h>
 
+#include <library/cpp/openssl/crypto/sha.h>
+
+#include <util/digest/multi.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/set.h>
 #include <util/generic/map.h>
 #include <util/generic/size_literals.h>
 
+#include <util/string/hex.h>
+
 #include <tuple>
+#include <variant>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_SERVICE
 
 namespace NKikimr::NReplication::NService {
 
 class TSessionInfo {
     using TMetricsConfig = NKikimrProto::NMetricsConfig::TMetricsConfig;
+    using TVersionTxId = NKikimrReplication::TEvTxIdResult::TVersionTxId;
 
     class TWorkerInfo {
         friend class TSessionInfo;
@@ -171,15 +180,33 @@ public:
 
         ActorId = ev->Sender;
         Generation = generation;
+        SupportsIndexMetadata = ev->Get()->Record.GetSupportsIndexMetadata();
+        SupportsSourceOffsets = ev->Get()->Record.GetSupportsSourceOffsets();
 
         auto status = MakeHolder<TEvService::TEvStatus>();
         auto& record = status->Record;
+        record.SetSupportsSourceOffsets(true);
 
         for (const auto& [id, _] : Workers) {
             id.Serialize(*record.AddWorkers());
         }
 
         ops->Send(ActorId, status.Release());
+
+        // the previous controller (or session) might not have handled them
+        for (const auto& [id, record] : DataEnded) {
+            auto ev = MakeHolder<TEvService::TEvWorkerDataEnd>();
+            ev->Record.CopyFrom(record);
+            ops->Send(ActorId, ev.Release());
+        }
+
+        for (const auto& [id, versions] : PendingIndexTxIds) {
+            if (HasWorker(id) && !versions.empty()) {
+                auto request = MakeHolder<TEvService::TEvGetTxId>(versions);
+                id.Serialize(*request->Record.MutableWorker());
+                ops->Send(ActorId, request.Release());
+            }
+        }
 
         TVector<TRowVersion> versionsWithoutTxId;
         for (const auto& [version, _] : PendingTxId) {
@@ -188,6 +215,28 @@ public:
 
         if (versionsWithoutTxId) {
             ops->Send(ActorId, new TEvService::TEvGetTxId(versionsWithoutTxId));
+        }
+    }
+
+    void SetIndexBuildWorker(const TWorkerId& id) { IndexBuildWorkers.insert(id); }
+
+    void Handle(const TActorContext& ctx, TEvService::TEvSourceOffsetReport::TPtr& ev) {
+        if (!SupportsSourceOffsets) {
+            return; // old controller: do not authorize further source commits
+        }
+        const auto id = GetWorkerId(ev->Sender);
+        YDB_LOG_VERIFY_DEBUG(HasWorker(id),
+            {"worker", id});
+        auto& record = ev->Get()->Record;
+        id.Serialize(*record.MutableWorker());
+        ctx.Send(ev->Forward(ActorId));
+    }
+
+    void Handle(IActorOps* ops, TEvService::TEvIndexBuildProgress::TPtr& ev) {
+        const auto id = GetWorkerId(ev->Sender);
+        if (HasWorker(id) && IndexBuildWorkers.contains(id)) {
+            id.Serialize(*ev->Get()->Record.MutableWorker());
+            ops->Send(ActorId, ev->ReleaseBase().Release(), ev->Flags, ev->Cookie);
         }
     }
 
@@ -250,6 +299,10 @@ public:
             ops->Schedule(TDuration::Zero(), new TEvWorker::TEvStatsWakeup(0, ControllerTabletId));
         }
 
+        IndexBuildWorkers.erase(id);
+        PendingIndexTxIds.erase(id);
+        DataEnded.erase(id);
+        RemoveWorkerHeartbeat(id);
         Workers.erase(it);
     }
 
@@ -261,6 +314,10 @@ public:
         // actor already stopped
         SendWorkerStatus(ops, it->second, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED, std::forward<Args>(args)...);
 
+        IndexBuildWorkers.erase(it->second);
+        PendingIndexTxIds.erase(it->second);
+        DataEnded.erase(it->second);
+        RemoveWorkerHeartbeat(it->second);
         Workers.erase(it->second);
 
         PendingStatsValues.erase(it->second);
@@ -336,6 +393,7 @@ public:
             record.AddChildPartitionsIds(id);
         }
 
+        DataEnded[id] = record;
         ops->Send(ActorId, ev.Release());
     }
 
@@ -348,12 +406,26 @@ public:
     }
 
     void Handle(IActorOps* ops, TEvService::TEvGetTxId::TPtr& ev) {
-        TMap<TRowVersion, ui64> result;
+        const auto id = GetWorkerId(ev->Sender);
+        if (IndexBuildWorkers.contains(id)) {
+            id.Serialize(*ev->Get()->Record.MutableWorker());
+            for (const auto& version : ev->Get()->Record.GetVersions()) {
+                PendingIndexTxIds[id].insert(TRowVersion::FromProto(version));
+            }
+            ops->Send(ActorId, ev->ReleaseBase().Release(), ev->Flags, ev->Cookie);
+            return;
+        }
+
+        TMap<TRowVersion, TVersionTxId> result;
         TVector<TRowVersion> versionsWithoutTxId;
 
         for (const auto& v : ev->Get()->Record.GetVersions()) {
             const auto version = TRowVersion::FromProto(v);
-            if (auto it = TxIds.upper_bound(version); it != TxIds.end()) {
+            if (auto it = TxIds.upper_bound(version);
+                it != TxIds.end()
+                && it->second.HasBegin()
+                && TRowVersion::FromProto(it->second.GetBegin()) <= version)
+            {
                 result[it->first] = it->second;
             } else {
                 versionsWithoutTxId.push_back(version);
@@ -371,23 +443,46 @@ public:
     }
 
     void Handle(IActorOps* ops, TEvService::TEvTxIdResult::TPtr& ev) {
-        THashMap<TActorId, TMap<TRowVersion, ui64>> results;
+        if (ev->Get()->Record.HasWorker()) {
+            const auto id = TWorkerId::Parse(ev->Get()->Record.GetWorker());
+            if (!HasWorker(id)) {
+                return;
+            }
+
+            auto& pending = PendingIndexTxIds[id];
+            for (const auto& assignment : ev->Get()->Record.GetVersionTxIds()) {
+                const auto begin = TRowVersion::FromProto(assignment.GetBegin());
+                const auto end = TRowVersion::FromProto(assignment.GetVersion());
+                for (auto it = pending.lower_bound(begin); it != pending.end() && *it < end;) {
+                    it = pending.erase(it);
+                }
+            }
+            ops->Send(GetWorkerActorId(id), ev->ReleaseBase().Release(), ev->Flags, ev->Cookie);
+            return;
+        }
+
+        THashMap<TActorId, TMap<TRowVersion, TVersionTxId>> results;
 
         for (const auto& kv : ev->Get()->Record.GetVersionTxIds()) {
+            const auto begin = TRowVersion::FromProto(kv.GetBegin());
             const auto version = TRowVersion::FromProto(kv.GetVersion());
-            TxIds.emplace(version, kv.GetTxId());
+            TxIds.emplace(version, kv);
 
-            for (auto it = PendingTxId.begin(); it != PendingTxId.end();) {
+            for (auto it = PendingTxId.lower_bound(begin); it != PendingTxId.end();) {
                 if (it->first >= version) {
                     break;
                 }
 
                 for (const auto& actorId : it->second) {
-                    results[actorId].emplace(version, kv.GetTxId());
+                    results[actorId].emplace(version, kv);
                 }
 
                 PendingTxId.erase(it++);
             }
+        }
+
+        while (TxIds.size() > MaxCachedTxIdsPerSession) {
+            TxIds.erase(TxIds.begin());
         }
 
         for (const auto& [actorId, result] : results) {
@@ -423,13 +518,27 @@ public:
         WorkersWithHeartbeat.insert(id);
         WorkersByHeartbeat[version].insert(id);
 
-        if (Workers.size() == WorkersWithHeartbeat.size()) {
-            while (!TxIds.empty() && WorkersByHeartbeat.begin()->first < TxIds.begin()->first) {
+        if (Workers.size() - IndexBuildWorkers.size() == WorkersWithHeartbeat.size()) {
+            while (!TxIds.empty() && TxIds.begin()->first <= WorkersByHeartbeat.begin()->first) {
                 TxIds.erase(TxIds.begin());
             }
         }
 
         id.Serialize(*record.MutableWorker());
+        ops->Send(ActorId, ev->ReleaseBase().Release(), ev->Flags, ev->Cookie);
+    }
+
+    void Handle(IActorOps* ops, TEvService::TEvSchemaChangeReport::TPtr& ev) {
+        const auto id = GetWorkerId(ev->Sender);
+        if (!Workers.contains(id)) {
+            return;
+        }
+
+        id.Serialize(*ev->Get()->Record.MutableWorker());
+        if (!SupportsIndexMetadata) {
+            ev->Get()->Record.MutableSchema()->ClearIndexes();
+        }
+
         ops->Send(ActorId, ev->ReleaseBase().Release(), ev->Flags, ev->Cookie);
     }
 
@@ -440,13 +549,27 @@ public:
     }
 
 private:
-    static void SendTxIdResult(IActorOps* ops, const TActorId& recipient, const TMap<TRowVersion, ui64>& result) {
+    void RemoveWorkerHeartbeat(const TWorkerId& id) {
+        const auto version = Workers.at(id).Heartbeat;
+        WorkersWithHeartbeat.erase(id);
+        const auto it = WorkersByHeartbeat.find(version);
+        if (it != WorkersByHeartbeat.end()) {
+            it->second.erase(id);
+            if (it->second.empty()) {
+                WorkersByHeartbeat.erase(it);
+            }
+        }
+    }
+
+    static void SendTxIdResult(
+        IActorOps* ops,
+        const TActorId& recipient,
+        const TMap<TRowVersion, TVersionTxId>& result)
+    {
         auto ev = MakeHolder<TEvService::TEvTxIdResult>();
 
-        for (const auto& [version, txId] : result) {
-            auto& item = *ev->Record.AddVersionTxIds();
-            version.ToProto(item.MutableVersion());
-            item.SetTxId(txId);
+        for (const auto& [_, item] : result) {
+            ev->Record.AddVersionTxIds()->CopyFrom(item);
         }
 
         ops->Send(recipient, ev.Release());
@@ -455,26 +578,66 @@ private:
 private:
     TActorId ActorId;
     ui64 Generation;
+    bool SupportsIndexMetadata = false;
+    bool SupportsSourceOffsets = false;
     const ui64 ControllerTabletId;
     THashMap<TWorkerId, TWorkerInfo> Workers;
     THashMap<TActorId, TWorkerId> ActorIdToWorkerId;
     THashMap<TWorkerId, TMap<ui64, i64>> PendingStatsValues;
 
-    TMap<TRowVersion, ui64> TxIds;
+    THashSet<TWorkerId> IndexBuildWorkers;
+    THashMap<TWorkerId, TSet<TRowVersion>> PendingIndexTxIds;
+    THashMap<TWorkerId, NKikimrReplication::TEvWorkerDataEnd> DataEnded;
+    TMap<TRowVersion, TVersionTxId> TxIds;
     TMap<TRowVersion, THashSet<TActorId>> PendingTxId;
     THashSet<TWorkerId> WorkersWithHeartbeat;
     TMap<TRowVersion, THashSet<TWorkerId>> WorkersByHeartbeat;
 
 }; // TSessionInfo
 
-struct TConnectionParams: std::tuple<TString, TString, bool, TString, TString> {
+struct TStaticCredentialsKey {
+    TString User;
+    TString PasswordFingerprint;
+
+    bool operator==(const TStaticCredentialsKey&) const = default;
+
+    size_t Hash() const {
+        return MultiHash(User, PasswordFingerprint);
+    }
+};
+
+struct TOAuthCredentialsKey {
+    TString TokenFingerprint;
+
+    bool operator==(const TOAuthCredentialsKey&) const = default;
+
+    size_t Hash() const {
+        return THash<TString>()(TokenFingerprint);
+    }
+};
+
+struct TIamCredentialsKey {
+    TString ServiceAccountId;
+    TString ResourceId;
+
+    bool operator==(const TIamCredentialsKey&) const = default;
+
+    size_t Hash() const {
+        return MultiHash(ServiceAccountId, ResourceId);
+    }
+};
+
+using TCredentialsKey = std::variant<TStaticCredentialsKey, TOAuthCredentialsKey, TIamCredentialsKey>;
+
+struct TConnectionParams: std::tuple<TString, TString, bool, TString, TCredentialsKey> {
     explicit TConnectionParams(
             const TString& endpoint,
             const TString& database,
             bool ssl,
             const TString& caCert,
-            const TString& user)
-        : std::tuple<TString, TString, bool, TString, TString>(endpoint, database, ssl, caCert, user)
+            TCredentialsKey credentials)
+        : std::tuple<TString, TString, bool, TString, TCredentialsKey>(
+            endpoint, database, ssl, caCert, std::move(credentials))
     {
     }
 
@@ -494,6 +657,17 @@ struct TConnectionParams: std::tuple<TString, TString, bool, TString, TString> {
         return std::get<3>(*this);
     }
 
+    size_t Hash() const {
+        const auto& credentials = std::get<4>(*this);
+        return MultiHash(Endpoint(), Database(), EnableSsl(), CaCert(), credentials.index(),
+            std::visit([](const auto& key) { return key.Hash(); }, credentials));
+    }
+
+    static TString FingerprintCredential(const TString& credential) {
+        const auto digest = NOpenSsl::NSha256::Calc(credential.data(), credential.size());
+        return HexEncode(digest.data(), digest.size());
+    }
+
     static TConnectionParams FromProto(const NKikimrReplication::TConnectionParams& params) {
         const auto& endpoint = params.GetEndpoint();
         const auto& database = params.GetDatabase();
@@ -502,11 +676,14 @@ struct TConnectionParams: std::tuple<TString, TString, bool, TString, TString> {
 
         switch (params.GetCredentialsCase()) {
         case NKikimrReplication::TConnectionParams::kStaticCredentials:
-            return TConnectionParams(endpoint, database, ssl, caCert, params.GetStaticCredentials().GetUser());
+            return TConnectionParams(endpoint, database, ssl, caCert, TStaticCredentialsKey{
+                params.GetStaticCredentials().GetUser(), FingerprintCredential(params.GetStaticCredentials().GetPassword())});
         case NKikimrReplication::TConnectionParams::kOAuthToken:
-            return TConnectionParams(endpoint, database, ssl, caCert, params.GetOAuthToken().GetToken());
+            return TConnectionParams(endpoint, database, ssl, caCert, TOAuthCredentialsKey{
+                FingerprintCredential(params.GetOAuthToken().GetToken())});
         case NKikimrReplication::TConnectionParams::kIamCredentials:
-            return TConnectionParams(endpoint, database, ssl, caCert, params.GetIamCredentials().GetServiceAccountId());
+            return TConnectionParams(endpoint, database, ssl, caCert, TIamCredentialsKey{
+                params.GetIamCredentials().GetServiceAccountId(), params.GetIamCredentials().GetResourceId()});
         default:
             Y_ABORT("Unexpected credentials");
         }
@@ -517,21 +694,23 @@ struct TConnectionParams: std::tuple<TString, TString, bool, TString, TString> {
 } // NKikimr::NReplication::NService
 
 template <>
-struct THash<NKikimr::NReplication::NService::TConnectionParams> : THash<std::tuple<TString, TString, bool, TString, TString>> {};
+struct THash<NKikimr::NReplication::NService::TConnectionParams> {
+    size_t operator()(const NKikimr::NReplication::NService::TConnectionParams& params) const {
+        return params.Hash();
+    }
+};
 
 namespace NKikimr::NReplication {
 
 namespace NService {
 
 class TReplicationService: public TActorBootstrapped<TReplicationService> {
-    TStringBuf GetLogPrefix() const {
-        if (!LogPrefix) {
-            LogPrefix = TStringBuilder()
-                << "[Service]"
-                << SelfId() << " ";
-        }
 
-        return LogPrefix.GetRef();
+    NActors::NStructuredLog::TStructuredMessage GetLogPrefix() const {
+        return YDB_LOG_CREATE_MESSAGE(
+            {"actorClassName", "TReplicationService"},
+            {"actorActivityType", ActorActivityType()},
+            {"selfId", SelfId()});
     }
 
     void RunBoardPublisher() {
@@ -547,7 +726,8 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
     }
 
     void Handle(TEvService::TEvHandshake::TPtr& ev) {
-        LOG_T("Handle " << ev->Get()->ToString());
+        YDB_LOG_TRACE("Handle",
+            {"ev", ev->Get()->ToString()});
 
         const auto& record = ev->Get()->Record;
         const auto& controller = record.GetController();
@@ -560,9 +740,9 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
         auto& session = it->second;
 
         if (session.GetGeneration() > controller.GetGeneration()) {
-            LOG_W("Ignore stale controller"
-                << ": controller# " << controller.GetTabletId()
-                << ", generation# " << controller.GetGeneration());
+            YDB_LOG_WARN("Ignore stale controller",
+                {"controller", controller.GetTabletId()},
+                {"generation", controller.GetGeneration()});
             return;
         }
 
@@ -587,7 +767,7 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
     }
 
     std::function<IActor*(void)> ReaderFn(const TString& database, const NKikimrReplication::TRemoteTopicReaderSettings& settings,
-        bool autoCommit, bool reportStats
+        bool autoCommit, bool reportStats, bool failOnDataLoss
     ) {
         TActorId ydbProxy;
         const auto& params = settings.GetConnectionParams();
@@ -608,8 +788,11 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
         auto topicReaderSettings = TEvYdbProxy::TTopicReaderSettings()
             .MaxMemoryUsageBytes(1_MB)
             .ConsumerName(settings.GetConsumerName())
+            .RetryOnSchemeError(settings.GetRetryOnSchemeError())
             .AutoCommit(autoCommit)
             .ReportStats(reportStats)
+            .FailOnDataLoss(failOnDataLoss)
+            .CheckStatusForDataLoss(failOnDataLoss && AppData()->ReplicationConfig.GetEnableStatusBasedDataLossDetection())
             .AppendTopics(NYdb::NTopic::TTopicReadSettings()
                 .Path(settings.GetTopicPath())
                 .AppendPartitionIds(settings.GetTopicPartitionId())
@@ -632,8 +815,8 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
         const auto mode = consistencySettings.HasGlobal()
             ? EWriteMode::Consistent
             : EWriteMode::Simple;
-        return [database, tablePathId = TPathId::FromProto(writerSettings.GetPathId()), mode]() {
-            return CreateLocalTableWriter(database, tablePathId, mode);
+        return [database, writerSettings, mode]() {
+            return CreateLocalTableWriter(database, TPathId::FromProto(writerSettings.GetPathId()), mode, &writerSettings);
         };
     }
 
@@ -643,9 +826,7 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
             const ITransferWriterFactory* transferWriterFactory)
     {
         if (!CompilationService) {
-            CompilationService = Register(
-                NFq::NRowDispatcher::CreatePurecalcCompileService({}, MakeIntrusive<NMonitoring::TDynamicCounters>())
-            );
+            CompilationService = Register(transferWriterFactory->CreateCompilationService());
         }
 
         return [
@@ -663,7 +844,8 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
     }
 
     void Handle(TEvService::TEvRunWorker::TPtr& ev) {
-        LOG_T("Handle " << ev->Get()->ToString());
+        YDB_LOG_TRACE("Handle",
+            {"ev", ev->Get()->ToString()});
 
         const auto& record = ev->Get()->Record;
         const auto& controller = record.GetController();
@@ -671,34 +853,38 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
 
         auto it = Sessions.find(controller.GetTabletId());
         if (it == Sessions.end()) {
-            LOG_W("Cannot run worker"
-                << ": controller# " << controller.GetTabletId()
-                << ", worker# " << id
-                << ", reason# " << R"("unknown session")");
+            YDB_LOG_WARN("Cannot run worker",
+                {"controller", controller.GetTabletId()},
+                {"worker", id},
+                {"reason", R"("unknown session")"});
             return;
         }
 
         auto& session = it->second;
         if (session.GetGeneration() != controller.GetGeneration()) {
-            LOG_W("Cannot run worker"
-                << ": controller# " << controller.GetTabletId()
-                << ", generation# " << controller.GetGeneration()
-                << ", worker# " << id
-                << ", reason# " << R"("generation mismatch")");
+            YDB_LOG_WARN("Cannot run worker",
+                {"controller", controller.GetTabletId()},
+                {"generation", controller.GetGeneration()},
+                {"worker", id},
+                {"reason", R"("generation mismatch")"});
             return;
+        }
+
+        if (record.GetCommand().GetLocalTableWriter().GetIndexBuild()) {
+            session.SetIndexBuildWorker(id);
         }
 
         if (session.HasWorker(id)) {
             return session.SendWorkerStatus(this, id, NKikimrReplication::TEvWorkerStatus::STATUS_RUNNING);
         }
 
-        LOG_I("Run worker"
-            << ": worker# " << id);
+        YDB_LOG_INFO("Run worker",
+            {"worker", id});
 
         const auto& cmd = record.GetCommand();
         // TODO: validate settings
         const auto& readerSettings = cmd.GetRemoteTopicReader();
-        bool autoCommit = true;
+        bool autoCommit = !cmd.GetTrackSourceOffsets();
         bool reportStats = false;
         ui32 poolId = AppData()->UserPoolId;
         std::function<IActor*(void)> writerFn;
@@ -710,7 +896,7 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
             const auto& writerSettings = cmd.GetTransferWriter();
             const auto* transferWriterFactory = AppData()->TransferWriterFactory.get();
             if (!transferWriterFactory) {
-                LOG_C("Run transfer but TransferWriterFactory does not exists.");
+                YDB_LOG_CRIT("Run transfer but TransferWriterFactory does not exists");
                 return;
             }
             autoCommit = false;
@@ -723,8 +909,10 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
         const auto actorId = session.RegisterWorker(this, id,
             CreateWorker(
                 SelfId(),
-                ReaderFn(cmd.GetDatabase(), readerSettings, autoCommit, reportStats),
-                std::move(writerFn)),
+                ReaderFn(cmd.GetDatabase(), readerSettings, autoCommit, reportStats,
+                    cmd.HasLocalTableWriter() && AppData()->ReplicationConfig.GetEnableDataLossDetection()),
+                std::move(writerFn), cmd.GetTrackSourceOffsets(),
+                cmd.HasProcessedSourceOffset() ? TMaybe<ui64>(cmd.GetProcessedSourceOffset()) : Nothing()),
             poolId,
             cmd.GetReplicationLocation(),
             cmd.GetMetricsLevel()
@@ -733,7 +921,8 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
     }
 
     void Handle(TEvService::TEvStopWorker::TPtr& ev) {
-        LOG_T("Handle " << ev->Get()->ToString());
+        YDB_LOG_TRACE("Handle",
+            {"ev", ev->Get()->ToString()});
 
         const auto& record = ev->Get()->Record;
         const auto& controller = record.GetController();
@@ -741,20 +930,20 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
 
         auto it = Sessions.find(controller.GetTabletId());
         if (it == Sessions.end()) {
-            LOG_W("Cannot stop worker"
-                << ": controller# " << controller.GetTabletId()
-                << ", worker# " << id
-                << ", reason# " << R"("unknown session")");
+            YDB_LOG_WARN("Cannot stop worker",
+                {"controller", controller.GetTabletId()},
+                {"worker", id},
+                {"reason", R"("unknown session")"});
             return;
         }
 
         auto& session = it->second;
         if (session.GetGeneration() != controller.GetGeneration()) {
-            LOG_W("Cannot stop worker"
-                << ": controller# " << controller.GetTabletId()
-                << ", generation# " << controller.GetGeneration()
-                << ", worker# " << id
-                << ", reason# " << R"("generation mismatch")");
+            YDB_LOG_WARN("Cannot stop worker",
+                {"controller", controller.GetTabletId()},
+                {"generation", controller.GetGeneration()},
+                {"worker", id},
+                {"reason", R"("generation mismatch")"});
             return;
         }
 
@@ -762,14 +951,15 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
             return session.SendWorkerStatus(this, id, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED);
         }
 
-        LOG_I("Stop worker"
-            << ": worker# " << id);
+        YDB_LOG_INFO("Stop worker",
+            {"worker", id});
         WorkerActorIdToSession.erase(session.GetWorkerActorId(id));
         session.StopWorker(this, id);
     }
 
     void Handle(TEvService::TEvGetTxId::TPtr& ev) {
-        LOG_D("Handle " << ev->Get()->ToString());
+        YDB_LOG_DEBUG("Handle",
+            {"ev", ev->Get()->ToString()});
 
         auto* session = SessionFromWorker(ev->Sender);
         if (!session) {
@@ -777,8 +967,8 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
         }
 
         if (!session->HasWorker(ev->Sender)) {
-            LOG_E("Cannot find worker"
-                << ": worker# " << ev->Sender);
+            YDB_LOG_ERROR("Cannot find worker",
+                {"worker", ev->Sender});
             return;
         }
 
@@ -786,25 +976,26 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
     }
 
     void Handle(TEvService::TEvTxIdResult::TPtr& ev) {
-        LOG_D("Handle " << ev->Get()->ToString());
+        YDB_LOG_DEBUG("Handle",
+            {"ev", ev->Get()->ToString()});
 
         const auto& record = ev->Get()->Record;
         const auto& controller = record.GetController();
 
         auto it = Sessions.find(controller.GetTabletId());
         if (it == Sessions.end()) {
-            LOG_W("Cannot process tx id result"
-                << ": controller# " << controller.GetTabletId()
-                << ", reason# " << R"("unknown session")");
+            YDB_LOG_WARN("Cannot process tx id result",
+                {"controller", controller.GetTabletId()},
+                {"reason", R"("unknown session")"});
             return;
         }
 
         auto& session = it->second;
         if (session.GetGeneration() != controller.GetGeneration()) {
-            LOG_W("Cannot process tx id result"
-                << ": controller# " << controller.GetTabletId()
-                << ", generation# " << controller.GetGeneration()
-                << ", reason# " << R"("generation mismatch")");
+            YDB_LOG_WARN("Cannot process tx id result",
+                {"controller", controller.GetTabletId()},
+                {"generation", controller.GetGeneration()},
+                {"reason", R"("generation mismatch")"});
             return;
         }
 
@@ -812,7 +1003,8 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
     }
 
     void Handle(TEvService::TEvHeartbeat::TPtr& ev) {
-        LOG_D("Handle " << ev->Get()->ToString());
+        YDB_LOG_DEBUG("Handle",
+            {"ev", ev->Get()->ToString()});
 
         auto* session = SessionFromWorker(ev->Sender);
         if (!session) {
@@ -820,19 +1012,78 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
         }
 
         if (!session->HasWorker(ev->Sender)) {
-            LOG_E("Cannot find worker"
-                << ": worker# " << ev->Sender);
+            YDB_LOG_ERROR("Cannot find worker",
+                {"worker", ev->Sender});
             return;
         }
 
-        LOG_I("Heartbeat"
-            << ": worker# " << ev->Sender
-            << ", version# " << TRowVersion::FromProto(ev->Get()->Record.GetVersion()));
+        YDB_LOG_INFO("Heartbeat",
+            {"worker", ev->Sender},
+            {"version", TRowVersion::FromProto(ev->Get()->Record.GetVersion())});
         session->Handle(this, ev);
     }
 
+    void Handle(TEvService::TEvSourceOffsetReport::TPtr& ev) {
+        auto* session = SessionFromWorker(ev->Sender);
+        if (session && session->HasWorker(ev->Sender)) {
+            session->Handle(ActorContext(), ev);
+        }
+    }
+
+    void Handle(TEvService::TEvIndexBuildProgress::TPtr& ev) {
+        auto* session = SessionFromWorker(ev->Sender);
+        if (session && session->HasWorker(ev->Sender)) {
+            session->Handle(this, ev);
+        }
+    }
+
+    void Handle(TEvService::TEvIndexBuildProgressResult::TPtr& ev) {
+        const auto& record = ev->Get()->Record;
+        const auto session = Sessions.find(record.GetController().GetTabletId());
+        if (record.HasWorker() && record.HasController() && session != Sessions.end()
+            && session->second.GetGeneration() == record.GetController().GetGeneration())
+        {
+            const auto id = TWorkerId::Parse(record.GetWorker());
+            if (session->second.HasWorker(id)) {
+                Send(session->second.GetWorkerActorId(id), ev->ReleaseBase().Release(), ev->Flags, ev->Cookie);
+            }
+        }
+    }
+
+    void Handle(TEvService::TEvSchemaChangeReport::TPtr& ev) {
+        YDB_LOG_TRACE("Handle",
+            {"ev", ev->Get()->ToString()});
+
+        auto* session = SessionFromWorker(ev->Sender);
+        if (!session || !session->HasWorker(ev->Sender)) {
+            return;
+        }
+
+        session->Handle(this, ev);
+    }
+
+    void Handle(TEvService::TEvSchemaChangeResult::TPtr& ev) {
+        YDB_LOG_TRACE("Handle",
+            {"ev", ev->Get()->ToString()});
+
+        const auto& record = ev->Get()->Record;
+        if (!record.HasWorker() || !record.HasController()) {
+            return;
+        }
+
+        const auto& controller = record.GetController();
+        const auto session = Sessions.find(controller.GetTabletId());
+        if (session != Sessions.end() && session->second.GetGeneration() == controller.GetGeneration()) {
+            const auto id = TWorkerId::Parse(record.GetWorker());
+            if (session->second.HasWorker(id)) {
+                Send(session->second.GetWorkerActorId(id), ev->ReleaseBase().Release(), ev->Flags, ev->Cookie);
+            }
+        }
+    }
+
     void Handle(TEvWorker::TEvDataEnd::TPtr& ev) {
-        LOG_T("Handle " << ev->Get()->ToString());
+        YDB_LOG_TRACE("Handle",
+            {"ev", ev->Get()->ToString()});
 
         auto* session = SessionFromWorker(ev->Sender);
         if (!session) {
@@ -840,19 +1091,20 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
         }
 
         if (!session->HasWorker(ev->Sender)) {
-            LOG_E("Cannot find worker"
-                << ": worker# " << ev->Sender);
+            YDB_LOG_ERROR("Cannot find worker",
+                {"worker", ev->Sender});
             return;
         }
 
-        LOG_I("Worker has ended"
-            << ": worker# " << ev->Sender);
+        YDB_LOG_INFO("Worker has ended",
+            {"worker", ev->Sender});
         session->SendWorkerDataEnd(this, session->GetWorkerId(ev->Sender), ev->Get()->PartitionId,
             std::move(ev->Get()->AdjacentPartitionsIds), std::move(ev->Get()->ChildPartitionsIds));
     }
 
     void Handle(TEvWorker::TEvStatsWakeup::TPtr& ev) {
-        LOG_T("Handle " << ev->Get()->ToString());
+        YDB_LOG_TRACE("Handle",
+            {"ev", ev->Get()->ToString()});
 
         if (ev->Get()->SessionToAdd) {
             SessionsToWake.insert(ev->Get()->SessionToAdd);
@@ -879,7 +1131,8 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
     }
 
     void Handle(TEvWorker::TEvGone::TPtr& ev) {
-        LOG_T("Handle " << ev->Get()->ToString());
+        YDB_LOG_TRACE("Handle",
+            {"ev", ev->Get()->ToString()});
 
         auto* session = SessionFromWorker(ev->Sender);
         if (!session) {
@@ -887,24 +1140,30 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
         }
 
         if (!session->HasWorker(ev->Sender)) {
-            LOG_E("Cannot find worker"
-                << ": worker# " << ev->Sender);
+            YDB_LOG_ERROR("Cannot find worker",
+                {"worker", ev->Sender});
             return;
         }
 
-        LOG_I("Worker has gone"
-            << ": worker# " << ev->Sender);
+        YDB_LOG_INFO("Worker has gone",
+            {"worker", ev->Sender});
         WorkerActorIdToSession.erase(ev->Sender);
         session->StopWorker(this, ev->Sender, ToReason(ev->Get()->Status), ev->Get()->ErrorDescription);
     }
 
     void Handle(TEvWorker::TEvStatus::TPtr& ev) {
-        LOG_T("Handle " << ev->Get()->ToString());
+        YDB_LOG_TRACE("Handle",
+            {"ev", ev->Get()->ToString()});
 
         auto* session = SessionFromWorker(ev->Sender);
         if (session && session->HasWorker(ev->Sender)) {
             const auto& workerId = session->GetWorkerId(ev->Sender);
-            if (ev->Get()->DetailedStats) {
+            if (!ev->Get()->SourceOffsetMismatch.empty()) {
+                session->SendWorkerStatus(this, workerId,
+                    NKikimrReplication::TEvWorkerStatus::STATUS_RUNNING,
+                    NKikimrReplication::TEvWorkerStatus::REASON_SOURCE_OFFSET_MISMATCH,
+                    ev->Get()->SourceOffsetMismatch, ev->Get()->SourceCommittedOffset);
+            } else if (ev->Get()->DetailedStats) {
                 session->ApplyWorkerStats(workerId, std::move(ev->Get()->DetailedStats));
             } else {
                 session->SendWorkerStatus(this, workerId, ev->Get()->Lag);
@@ -915,16 +1174,16 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
     TSessionInfo* SessionFromWorker(const TActorId& id) {
         auto wit = WorkerActorIdToSession.find(id);
         if (wit == WorkerActorIdToSession.end()) {
-            LOG_W("Unknown worker has gone"
-                << ": worker# " << id);
+            YDB_LOG_WARN("Unknown worker has gone",
+                {"worker", id});
             return nullptr;
         }
 
         auto it = Sessions.find(wit->second);
         if (it == Sessions.end()) {
-            LOG_E("Cannot find session"
-                << ": worker# " << id
-                << ", session# " << wit->second);
+            YDB_LOG_ERROR("Cannot find session",
+                {"worker", id},
+                {"session", wit->second});
             return nullptr;
         }
 
@@ -934,6 +1193,8 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
     static NKikimrReplication::TEvWorkerStatus::EReason ToReason(TEvWorker::TEvGone::EStatus status) {
         switch (status) {
         case TEvWorker::TEvGone::SCHEME_ERROR:
+        case TEvWorker::TEvGone::DATA_ERROR:
+        case TEvWorker::TEvGone::DATA_LOSS:
             return NKikimrReplication::TEvWorkerStatus::REASON_ERROR;
         default:
             return NKikimrReplication::TEvWorkerStatus::REASON_UNSPECIFIED;
@@ -941,6 +1202,7 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
     }
 
     void PassAway() override {
+        YDB_LOG_CREATE_CONTEXT(GetLogPrefix());
         if (auto actorId = std::exchange(BoardPublisher, {})) {
             Send(actorId, new TEvents::TEvPoison());
         }
@@ -966,11 +1228,14 @@ public:
     }
 
     void Bootstrap() {
+        YDB_LOG_CREATE_CONTEXT(GetLogPrefix());
         Become(&TThis::StateWork);
         RunBoardPublisher();
     }
 
     STATEFN(StateWork) {
+        YDB_LOG_CREATE_CONTEXT(GetLogPrefix(),
+            {"actorStateFunc", "StateWork"});
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvService::TEvHandshake, Handle);
             hFunc(TEvService::TEvRunWorker, Handle);
@@ -978,6 +1243,11 @@ public:
             hFunc(TEvService::TEvGetTxId, Handle);
             hFunc(TEvService::TEvTxIdResult, Handle);
             hFunc(TEvService::TEvHeartbeat, Handle);
+            hFunc(TEvService::TEvSchemaChangeReport, Handle);
+            hFunc(TEvService::TEvIndexBuildProgress, Handle);
+            hFunc(TEvService::TEvSourceOffsetReport, Handle);
+            hFunc(TEvService::TEvIndexBuildProgressResult, Handle);
+            hFunc(TEvService::TEvSchemaChangeResult, Handle);
             hFunc(TEvWorker::TEvDataEnd, Handle);
             hFunc(TEvWorker::TEvStatsWakeup, Handle)
             hFunc(TEvWorker::TEvGone, Handle);
@@ -987,7 +1257,6 @@ public:
     }
 
 private:
-    mutable TMaybe<TString> LogPrefix;
     TActorId BoardPublisher;
     THashMap<ui64, TSessionInfo> Sessions;
 

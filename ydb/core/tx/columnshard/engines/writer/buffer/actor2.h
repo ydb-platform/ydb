@@ -79,8 +79,10 @@ private:
     const ui64 TabletId;
     NActors::TActorId ParentActorId;
     std::optional<TDuration> FlushDuration;
+    bool FlushScheduled = false;
     ui64 SumSize = 0;
     void Flush();
+    void ScheduleFlush();
 
 public:
     TActor(ui64 tabletId, const TActorId& parent);
@@ -99,7 +101,7 @@ public:
             hFunc(TEvAddInsertedDataToBuffer, Handle);
             hFunc(TEvFlushBuffer, Handle);
             default:
-                AFL_VERIFY(false);
+                YDB_LOG_VERIFY(false);
         }
     }
 };

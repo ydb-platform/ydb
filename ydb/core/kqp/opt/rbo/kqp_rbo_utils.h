@@ -12,35 +12,34 @@ namespace NKqp {
 using namespace NYql;
 
 class IOperator;
+class TOpRoot;
+class TOpAggregate;
+class TExpression;
 
-const TInfoUnitSet& EmptyInfoUnitSet();
-bool ContainsInfoUnit(const TVector<TInfoUnit>& units, const TInfoUnit& unit);
-bool AddInfoUnit(TInfoUnitSet& target, const TInfoUnit& iu);
-bool AddInfoUnits(TInfoUnitSet& target, const TVector<TInfoUnit>& ius);
-bool AddInfoUnits(TInfoUnitSet& target, const TInfoUnitSet& ius);
-TInfoUnitSet MakeInfoUnitSet(const TVector<TInfoUnit>& ius);
+// Transfer properties to a newly constructed root, rebind expressions in both
+// the operator graph and scalar subplans, then refresh outputs and parent links.
+// Expressions must not retain pointers to the previous owner after this call.
+void FinalizeRoot(TOpRoot& root, TPlanProps&& props);
 
-bool IsGeneratedIgnoreIU(const TInfoUnit& iu);
-TInfoUnit MakeGeneratedIgnoreIU(TPlanProps& props);
-TVector<TInfoUnit> GetSubplanResultIUs(const TIntrusivePtr<IOperator>& op);
+bool ReferencesUnresolvedSubplan(const TExpression& expr, const TPlanProps& props);
+// Ordered keys for a new aggregation shuffle, expressed in input/output column IDs.
+// Positions correspond; preserved input partitioning may use a different order or subset.
+TOrderedIUs<> GetAggregateInputShuffle(const TOpAggregate& aggregate);
+TOrderedIUs<> GetAggregateOutputShuffle(const TOpAggregate& aggregate);
+TOrderedIUs<> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, const TRBOContext& ctx);
+bool CanEliminateAggregateShuffle(const TOpAggregate& aggregate, const TRBOContext& ctx);
 
 bool JoinOutputsLeft(const TString& joinKind);
 bool JoinOutputsRight(const TString& joinKind);
 TString GetValidJoinKind(const TString& joinKind);
 
-TVector<TInfoUnit> IUSetDiff(TVector<TInfoUnit> left, TVector<TInfoUnit> right);
-TVector<TInfoUnit> IUSetIntersect(TVector<TInfoUnit> left, TVector<TInfoUnit> right);
-TVector<TInfoUnit> IUSetIntersect(TVector<TInfoUnit> left, const TInfoUnitSet& right);
-TVector<TInfoUnit> IUSetUnion(TVector<TInfoUnit> left, TVector<TInfoUnit> right);
+bool SortMatchesKeyOrder(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen);
+// Whether a sort orders all its keys in one direction, as a datashard read in the key order (true) or in the reverse
+// order (false) returns rows; nothing if the sort has no keys or mixes the directions.
+std::optional<bool> GetKeyReadDirection(const TSortIUs& sortElements);
 
-bool IUIsSubset(TVector<TInfoUnit> left, TVector<TInfoUnit> right);
+bool IsCostBasedIndexSelectionEnabled(const NOpt::TKqpOptimizeContext& kqpCtx);
+bool IsCostBasedLookupJoinSelectionEnabled(const NOpt::TKqpOptimizeContext& kqpCtx);
 
-template <class T> void AddUnique(TVector<T>& toAdd, TVector<T>& target) {
-    for (const auto & e : toAdd) {
-        if (std::find(target.begin(), target.end(), e) == target.end()) {
-            target.push_back(e);
-        }
-    }
-}
 }
 }

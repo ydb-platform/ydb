@@ -61,6 +61,7 @@ TTopicDescription::TTopicDescription(Ydb::Topic::DescribeTopicResult&& result)
 {
     Owner_ = Proto_.self().owner();
     CreationTimestamp_ = NScheme::TVirtualTimestamp(Proto_.self().created_at());
+    InterruptInheritance_ = Proto_.self().interrupt_permission_inheritance();
     PermissionToSchemeEntry(Proto_.self().permissions(), &Permissions_);
     PermissionToSchemeEntry(Proto_.self().effective_permissions(), &EffectivePermissions_);
 
@@ -240,6 +241,12 @@ void TTopicDescription::SerializeTo(Ydb::Topic::CreateTopicRequest& request) con
     *request.mutable_supported_codecs() = Proto_.supported_codecs();
     request.set_partition_write_speed_bytes_per_second(Proto_.partition_write_speed_bytes_per_second());
     request.set_partition_write_burst_bytes(Proto_.partition_write_burst_bytes());
+    request.set_partition_write_speed_messages_per_second(Proto_.partition_write_speed_messages_per_second());
+    request.set_partition_write_burst_messages(Proto_.partition_write_burst_messages());
+    request.set_partition_total_read_speed_messages_per_second(Proto_.partition_total_read_speed_messages_per_second());
+    request.set_partition_read_without_consumer_speed_bytes_per_second(Proto_.partition_read_without_consumer_speed_bytes_per_second());
+    request.set_partition_read_without_consumer_speed_messages_per_second(Proto_.partition_read_without_consumer_speed_messages_per_second());
+    request.set_content_based_deduplication(Proto_.content_based_deduplication());
     *request.mutable_attributes() = Proto_.attributes();
     *request.mutable_consumers() = Proto_.consumers();
     request.set_metering_mode(Proto_.metering_mode());
@@ -282,6 +289,10 @@ const std::vector<NScheme::TPermissions>& TTopicDescription::GetPermissions() co
 
 const std::vector<NScheme::TPermissions>& TTopicDescription::GetEffectivePermissions() const {
     return EffectivePermissions_;
+}
+
+bool TTopicDescription::GetInterruptInheritance() const {
+    return InterruptInheritance_;
 }
 
 TPartitioningSettings::TPartitioningSettings(const Ydb::Topic::PartitioningSettings& settings)
@@ -627,6 +638,11 @@ std::shared_ptr<IWriteSession> TTopicClient::CreateWriteSession(const TWriteSess
 TAsyncStatus TTopicClient::CommitOffset(const std::string& path, uint64_t partitionId, const std::string& consumerName, uint64_t offset,
     const TCommitOffsetSettings& settings) {
     return Impl_->CommitOffset(path, partitionId, consumerName, offset, settings);
+}
+
+TAsyncStatus TTopicClient::ResetOffset(const std::string& path, const std::string& consumerName,
+    const TResetOffsetSettings& settings) {
+    return Impl_->ResetOffset(path, consumerName, settings);
 }
 
 namespace {

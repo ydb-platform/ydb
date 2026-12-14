@@ -1,4 +1,5 @@
 #include "blob.h"
+#include "blob_offset.h"
 #include "header.h"
 
 #include <util/string/builder.h>
@@ -6,6 +7,8 @@
 #include <util/system/unaligned_mem.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/core/base/appdata.h>
+
+#include <algorithm>
 
 namespace NKikimr {
 namespace NPQ {
@@ -56,8 +59,13 @@ TClientBlob::TClientBlob(TString&& sourceId, ui64 seqNo, TString&& data, const T
         , ExplicitHashKey(std::move(explicitHashKey))
         , LogicalMessageCount(logicalMessageCount)
         , IsBatch(isBatch) {
-    Y_ENSURE(PartitionKey.size() <= 256);
-    Y_ENSURE(LogicalMessageCount >= 1 && LogicalMessageCount <= MAX_LOGICAL_MESSAGE_COUNT);
+    YDB_LOG_ENSURE(PartitionKey.size() <= 256,
+        {"partitionKeySize", PartitionKey.size()});
+    YDB_LOG_ENSURE(ExplicitHashKey.size() <= Max<ui8>(),
+        {"explicitHashKeySize", ExplicitHashKey.size()});
+    YDB_LOG_ENSURE(LogicalMessageCount >= 1 && LogicalMessageCount <= MAX_LOGICAL_MESSAGE_COUNT,
+        {"logicalMessageCount", LogicalMessageCount},
+        {"maxLogicalMessageCount", MAX_LOGICAL_MESSAGE_COUNT});
 }
 
 
@@ -133,7 +141,7 @@ TBatch::TBatch(const NKikimrPQ::TBatchHeader &header, const char* data)
 }
 
 TBatch TBatch::FromBlobs(const ui64 offset, std::deque<TClientBlob>&& blobs) {
-    AFL_ENSURE(!blobs.empty());
+    YDB_LOG_ENSURE(!blobs.empty());
     TBatch batch(offset, blobs.front().GetPartNo());
     for (auto& b : blobs) {
         batch.AddBlob(b);
@@ -158,7 +166,16 @@ void TBatch::AddBlob(const TClientBlob &b) {
         offsetDelta += b.LogicalMessageCount;
     }
 
+    ui64 offsetFromBatchStart = 0;
+    if (!Blobs.empty()) {
+        const auto& previous = Blobs.back();
+        offsetFromBatchStart = previous.OffsetFromBatchStart;
+        if (previous.IsLastPart()) {
+            offsetFromBatchStart += previous.LogicalMessageCount;
+        }
+    }
     Blobs.push_back(b);
+    Blobs.back().OffsetFromBatchStart = offsetFromBatchStart;
     unpackedSize += b.GetSerializedSize();
     if (b.IsLastPart()) {
         count += b.LogicalMessageCount;
@@ -166,7 +183,7 @@ void TBatch::AddBlob(const TClientBlob &b) {
         InternalPartsPos.push_back(i);
     }
 
-    if (Header.HasOffsetDelta() || b.LogicalMessageCount > 1) {
+    if (CanWriteOffsetDeltaInKeys() || Header.HasOffsetDelta() || b.LogicalMessageCount > 1) {
         Header.SetOffsetDelta(offsetDelta);
     } else {
         Header.ClearOffsetDelta();
@@ -232,14 +249,15 @@ TInstant TBatch::GetEndWriteTimestamp() const {
 }
 
 ui32 TBatch::GetPackedSize() const {
-    AFL_ENSURE(Packed);
+    YDB_LOG_ENSURE(Packed);
     return sizeof(ui16) + PackedData.size() + Header.ByteSize();
 }
 
 TPosition TBatch::FindPos(const ui64 offset, const ui16 partNo) const {
-    AFL_ENSURE(!Packed);
+    YDB_LOG_ENSURE(!Packed);
+    const TPosition notFound{Max<ui32>(), 0, 0};
     if (offset < GetOffset() || (offset == GetOffset() && partNo < GetPartNo())) {
-        return TPosition{Max<ui32>(), 0, 0};
+        return notFound;
     }
 
     if (!HasOffsetDelta()) {
@@ -255,34 +273,49 @@ TPosition TBatch::FindPos(const ui64 offset, const ui16 partNo) const {
         }
 
         if (pos >= Blobs.size()) {
-            return TPosition{Max<ui32>(), 0, 0};
+            return notFound;
         }
 
         if (!Blobs[pos].PartData && partNo == 0) {
             return TPosition{pos, offset, partNo};
         } else if (!Blobs[pos].PartData) {
-            return TPosition{Max<ui32>(), 0, 0};
+            return notFound;
         }
 
         return partNo == Blobs[pos].GetPartNo() ?
             TPosition{pos, offset, partNo} :
-            TPosition{Max<ui32>(), 0, 0};
+            notFound;
     }
 
-    ui64 curOffset = GetOffset();
-    ui16 curPartNo = GetPartNo();
-    for (size_t i = 0; i < Blobs.size(); ++i) {
-        if (curOffset <= offset && curOffset + Blobs[i].LogicalMessageCount > offset && curPartNo == partNo) {
-            return TPosition{static_cast<ui32>(i), curOffset, curPartNo};
-        }
-        if (Blobs[i].IsLastPart()) {
-            curOffset += Blobs[i].LogicalMessageCount;
-            curPartNo = 0;
-        } else {
-            ++curPartNo;
-        }
+    const ui64 relativeOffset = offset - GetOffset();
+    if (GetPartNo() == 0 && InternalPartsPos.empty() && GetOffsetDelta() == Blobs.size()) {
+        return relativeOffset < Blobs.size() && partNo == 0
+            ? TPosition{static_cast<ui32>(relativeOffset), offset, partNo}
+            : notFound;
     }
-    return TPosition{Max<ui32>(), 0, 0};
+
+    const auto next = std::ranges::upper_bound(Blobs, relativeOffset, {}, &TClientBlob::OffsetFromBatchStart);
+    if (next == Blobs.begin()) {
+        return notFound;
+    }
+
+    // Parts of the same record share an offset and are stored in consecutive order.
+    const size_t lastPos = next - Blobs.begin() - 1;
+    const auto& last = Blobs[lastPos];
+    const ui16 lastPartNo = last.GetPartNo();
+    if (partNo > lastPartNo || static_cast<size_t>(lastPartNo - partNo) > lastPos) {
+        return notFound;
+    }
+
+    const size_t pos = lastPos - (lastPartNo - partNo);
+    const auto& blob = Blobs[pos];
+    const ui64 blobOffsetFromBatchStart = blob.OffsetFromBatchStart;
+    if (blobOffsetFromBatchStart != last.OffsetFromBatchStart || blob.GetPartNo() != partNo
+        || relativeOffset - blobOffsetFromBatchStart >= blob.LogicalMessageCount) {
+        return notFound;
+    }
+
+    return TPosition{static_cast<ui32>(pos), GetOffset() + blobOffsetFromBatchStart, partNo};
 }
 
 
@@ -309,12 +342,24 @@ ui32 THead::FindPos(const ui64 offset, const ui16 partNo) const {
         --i;
     }
 
-    if (i == 0) {
-        if (Batches[i].IsGreaterThan(offset, partNo)) {
-            return Max<ui32>();
-        } else {
-            return 0;
+    if (Batches[i].IsGreaterThan(offset, partNo)) {
+        return Max<ui32>();
+    }
+
+    // Parts of one client batch share its starting offset, even when the batch
+    // contains several logical messages. For example, a client batch covering
+    // offsets [100, 105) may have parts 0, 1 and 2 in separate storage batches:
+    //     B0: (100, 0)    B1: (100, 1)    B2: (100, 2)
+    // For a read at (103, 0), the search above stops at B2, but we need B0.
+    // Walk back while the current batch starts after the requested part and
+    // the previous batch still covers the requested offset. OffsetDelta in
+    // its header lets us check this without unpacking the batch.
+    while (i > 0 && Batches[i].GetPartNo() > partNo) {
+        const auto& previous = Batches[i - 1];
+        if (!previous.HasOffsetDelta() || previous.GetOffset() + previous.GetOffsetDelta() <= offset) {
+            break;
         }
+        --i;
     }
 
     return i;
@@ -323,11 +368,21 @@ ui32 THead::FindPos(const ui64 offset, const ui16 partNo) const {
 void THead::AddBatch(const TBatch& batch) {
     auto& b = Batches.emplace_back(batch);
     InternalPartsCount += b.GetInternalPartsCount();
+
+    if (batch.HasOffsetDelta()) {
+        TrailingOffsetDelta = batch.GetOffsetDelta() - batch.GetCount();
+    } else if (!batch.Packed && !batch.Blobs.empty()) {
+        const auto& lastBlob = batch.Blobs.back();
+        TrailingOffsetDelta = !lastBlob.IsLastPart() ? lastBlob.LogicalMessageCount : 0;
+    } else {
+        TrailingOffsetDelta = 0;
+    }
 }
 
 void THead::ClearBatches() {
     Batches.clear();
     InternalPartsCount = 0;
+    TrailingOffsetDelta = 0;
 }
 
 const std::deque<TBatch>& THead::GetBatches() const {
@@ -339,12 +394,12 @@ const TBatch& THead::GetBatch(ui32 idx) const {
 }
 
 const TBatch& THead::GetLastBatch() const {
-    AFL_ENSURE(!Batches.empty());
+    YDB_LOG_ENSURE(!Batches.empty());
     return Batches.back();
 }
 
 TBatch THead::ExtractFirstBatch() {
-    AFL_ENSURE(!Batches.empty());
+    YDB_LOG_ENSURE(!Batches.empty());
     auto batch = std::move(Batches.front());
     InternalPartsCount -= batch.GetInternalPartsCount();
     Batches.pop_front();
@@ -352,16 +407,17 @@ TBatch THead::ExtractFirstBatch() {
 }
 
 void THead::AddBlob(const TClientBlob& blob) {
-    AFL_ENSURE(!Batches.empty());
+    YDB_LOG_ENSURE(!Batches.empty());
     auto& batch = Batches.back();
     InternalPartsCount -= batch.GetInternalPartsCount();
     batch.AddBlob(blob);
     InternalPartsCount += batch.GetInternalPartsCount();
+    TrailingOffsetDelta = !blob.IsLastPart() ? blob.LogicalMessageCount : 0;
 }
 
 void THead::Clear()
 {
-    Offset = PartNo = PackedSize = 0;
+    Offset = PartNo = PackedSize = TrailingOffsetDelta = 0;
     ClearBatches();
 }
 
@@ -381,9 +437,9 @@ ui32 THead::GetCount() const
         return 0;
 
     //how much offsets before last batch and how much offsets in last batch
-    AFL_ENSURE(Batches.front().GetOffset() == Offset)
-        ("front.Offset", Batches.front().GetOffset())
-        ("offset", Offset);
+    YDB_LOG_ENSURE(Batches.front().GetOffset() == Offset,
+        {"frontOffset", Batches.front().GetOffset()},
+        {"offset", Offset});
 
     return Batches.back().GetOffset() - Offset + Batches.back().GetCount();
 }
@@ -393,17 +449,7 @@ ui64 THead::GetOffsetDelta() const
     if (Batches.empty())
         return 0;
 
-    if (Batches.back().HasOffsetDelta()) {
-        return Batches.back().GetOffset() - Offset + Batches.back().GetOffsetDelta();
-    }
-
-    ui64 lastBatchOffsetDelta = 0;
-    if (!Batches.back().Blobs.empty()) {
-        const auto& lastBlob = Batches.back().Blobs.back();
-        lastBatchOffsetDelta = Batches.back().GetCount() + (!lastBlob.IsLastPart() ? 1 : 0);
-    }
-
-    return Batches.back().GetOffset() - Offset + lastBatchOffsetDelta;
+    return GetCount() + TrailingOffsetDelta;
 }
 
 
@@ -412,12 +458,12 @@ ui64 THead::GetOffsetDelta() const
 //
 
 THead::TBatchAccessor THead::MutableBatch(ui32 idx) {
-    AFL_ENSURE(idx < Batches.size());
+    YDB_LOG_ENSURE(idx < Batches.size());
     return TBatchAccessor(Batches[idx]);
 }
 
 THead::TBatchAccessor THead::MutableLastBatch() {
-    AFL_ENSURE(!Batches.empty());
+    YDB_LOG_ENSURE(!Batches.empty());
     return TBatchAccessor(Batches.back());
 }
 
@@ -571,7 +617,7 @@ TPartitionedBlob::TCompactHeadResult TPartitionedBlob::CompactHead(bool glueHead
     if (glueHead) {
         for (ui32 pp = 0; pp < head.Batches.size(); ++pp) {
             endWriteTimestamp = std::max(endWriteTimestamp, head.Batches[pp].GetEndWriteTimestamp());
-            AFL_ENSURE(head.Batches[pp].Packed);
+            YDB_LOG_ENSURE(head.Batches[pp].Packed);
             head.Batches[pp].SerializeTo(valueD);
         }
     }
@@ -580,13 +626,13 @@ TPartitionedBlob::TCompactHeadResult TPartitionedBlob::CompactHead(bool glueHead
             TBatch *b = &newHead.Batches[pp];
             TBatch batch;
             if (!b->Packed) {
-                AFL_ENSURE(pp + 1 == newHead.Batches.size());
+                YDB_LOG_ENSURE(pp + 1 == newHead.Batches.size());
                 batch = newHead.Batches[pp];
                 batch.Pack();
                 b = &batch;
             }
             endWriteTimestamp = std::max(endWriteTimestamp,b->GetEndWriteTimestamp());
-            AFL_ENSURE(b->Packed);
+            YDB_LOG_ENSURE(b->Packed);
             b->SerializeTo(valueD);
         }
     }
@@ -599,20 +645,20 @@ ui64 TPartitionedBlob::GetOffsetDelta() const {
 
     // check the invariant that there is not holes in the glued content
     if (headIncluded && newHeadIncluded) {
-        AFL_ENSURE(NewHead.Offset == Head.GetNextOffset())
-            ("Head.Offset", Head.Offset)
-            ("Head.GetNextOffset()", Head.GetNextOffset())
-            ("NewHead.Offset", NewHead.Offset);
+        YDB_LOG_ENSURE(NewHead.Offset == Head.GetNextOffset(),
+            {"headOffset", Head.Offset},
+            {"headNextOffset", Head.GetNextOffset()},
+            {"newHeadOffset", NewHead.Offset});
     }
 
     // check the invariant that the offset is the end of the glued content
     if (!Blobs.empty() && (headIncluded || newHeadIncluded)) {
         const ui64 gluedContentEnd = newHeadIncluded ? NewHead.GetNextOffset() : Head.GetNextOffset();
-        AFL_ENSURE(Offset == gluedContentEnd)
-            ("Offset", Offset)
-            ("gluedContentEnd", gluedContentEnd)
-            ("GlueHead", GlueHead)
-            ("GlueNewHead", GlueNewHead);
+        YDB_LOG_ENSURE(Offset == gluedContentEnd,
+            {"offset", Offset},
+            {"gluedContentEnd", gluedContentEnd},
+            {"glueHead", GlueHead},
+            {"glueNewHead", GlueNewHead});
     }
 
     ui64 offsetDelta = 0;
@@ -621,15 +667,18 @@ ui64 TPartitionedBlob::GetOffsetDelta() const {
     }
     if (newHeadIncluded) {
         offsetDelta += NewHead.GetOffsetDelta();
-    }
-
-    if (!Blobs.empty()) {
-        for (const auto& blob : Blobs) {
-            if (!blob.PartData || blob.PartData->PartNo == 0) {
-                offsetDelta += blob.LogicalMessageCount;
-            }
+        if (headIncluded) {
+            offsetDelta -= Head.TrailingOffsetDelta;
         }
     }
+
+    for (size_t i = 0; i < Blobs.size(); ++i) {
+        const auto& blob = Blobs[i];
+        if (!blob.PartData || blob.PartData->PartNo == 0 || (i == 0 && !headIncluded && !newHeadIncluded)) {
+            offsetDelta += blob.LogicalMessageCount;
+        }
+    }
+
     return offsetDelta;
 }
 
@@ -638,15 +687,14 @@ auto TPartitionedBlob::CreateFormedBlob(ui32 size, bool useRename) -> std::optio
     HeadPartNo = NextPartNo;
     ui32 count = (GlueHead ? Head.GetCount() : 0) + (GlueNewHead ? NewHead.GetCount() : 0);
 
-    AFL_ENSURE(Offset >= (GlueHead ? Head.Offset : NewHead.Offset));
+    YDB_LOG_ENSURE(Offset >= (GlueHead ? Head.Offset : NewHead.Offset));
 
-    AFL_ENSURE(NewHead.GetNextOffset() >= (GlueHead ? Head.Offset : NewHead.Offset));
+    YDB_LOG_ENSURE(NewHead.GetNextOffset() >= (GlueHead ? Head.Offset : NewHead.Offset));
 
     const ui64 offsetDelta = CanWriteOffsetDeltaInKeys() ? GetOffsetDelta() : 0;
-    TMaybe<ui32> keyOffsetDelta;
+    TMaybe<ui64> keyOffsetDelta;
     if (offsetDelta > 0) {
-        AFL_ENSURE(offsetDelta <= Max<ui32>());
-        keyOffsetDelta = static_cast<ui32>(offsetDelta);
+        keyOffsetDelta = offsetDelta;
     }
 
     TKey tmpKey, dataKey;
@@ -698,10 +746,10 @@ auto TPartitionedBlob::CreateFormedBlob(ui32 size, bool useRename) -> std::optio
         Blobs.clear();
         batch.Pack();
         endWriteTimestamp = std::max(endWriteTimestamp, batch.GetEndWriteTimestamp());
-        AFL_ENSURE(batch.Packed);
+        YDB_LOG_ENSURE(batch.Packed);
         batch.SerializeTo(valueD);
     }
-    AFL_ENSURE(valueD.size() <= MaxBlobSize && (valueD.size() + size + 1_MB > MaxBlobSize || HeadSize + BlobsSize + size + GetMaxHeaderSize() <= MaxBlobSize));
+    YDB_LOG_ENSURE(valueD.size() <= MaxBlobSize && (valueD.size() + size + 1_MB > MaxBlobSize || HeadSize + BlobsSize + size + GetMaxHeaderSize() <= MaxBlobSize));
     HeadSize = 0;
     BlobsSize = 0;
     TClientBlob::CheckBlob(tmpKey, valueD);
@@ -715,9 +763,11 @@ auto TPartitionedBlob::CreateFormedBlob(ui32 size, bool useRename) -> std::optio
 
 auto TPartitionedBlob::Add(TClientBlob&& blob) -> std::optional<TFormedBlobInfo>
 {
-    AFL_ENSURE(NewHead.Offset >= Head.Offset)("Head.Offset", Head.Offset)("NewHead.Offset", NewHead.Offset);
+    YDB_LOG_ENSURE(NewHead.Offset >= Head.Offset,
+        {"headOffset", Head.Offset},
+        {"newHeadOffset", NewHead.Offset});
     const ui32 size = blob.GetSerializedSize();
-    AFL_ENSURE(InternalPartsCount < 1000); //just check for future packing
+    YDB_LOG_ENSURE(InternalPartsCount < 1000); //just check for future packing
     if (HeadSize + BlobsSize + size + GetMaxHeaderSize() > MaxBlobSize) {
         NeedCompactHead = true;
     }
@@ -732,7 +782,7 @@ auto TPartitionedBlob::Add(TClientBlob&& blob) -> std::optional<TFormedBlobInfo>
     }
     BlobsSize += size + GetMaxHeaderSize();
     ++NextPartNo;
-    Blobs.push_back(blob);
+    Blobs.push_back(std::move(blob));
     if (!IsComplete()) {
         ++InternalPartsCount;
     }
@@ -803,20 +853,22 @@ TBlobIterator::TBlobIterator(const TKey& key, const TString& blob)
     , Count(0)
     , InternalPartsCount(0)
 {
-    AFL_ENSURE(Data != End)("Key", Key.ToString())("blob.size", blob.size());
+    YDB_LOG_ENSURE(Data != End,
+        {"key", Key},
+        {"blobSize", blob.size()});
     ParseBatch();
-    AFL_ENSURE(Header.GetPartNo() == Key.GetPartNo());
+    YDB_LOG_ENSURE(Header.GetPartNo() == Key.GetPartNo());
 }
 
 void TBlobIterator::ParseBatch() {
-    AFL_ENSURE(Data < End);
+    YDB_LOG_ENSURE(Data < End);
     Header = ExtractHeader(Data, End - Data);
     //AFL_ENSURE(Header.GetOffset() == Offset);
     Count += Header.GetCount();
     Offset += Header.GetCount();
     InternalPartsCount += Header.GetInternalPartsCount();
-    AFL_ENSURE(Count <= Key.GetCount());
-    AFL_ENSURE(InternalPartsCount <= Key.GetInternalPartsCount());
+    YDB_LOG_ENSURE(Count <= Key.GetCount());
+    YDB_LOG_ENSURE(InternalPartsCount <= Key.GetInternalPartsCount());
 }
 
 bool TBlobIterator::IsValid()
@@ -826,11 +878,11 @@ bool TBlobIterator::IsValid()
 
 bool TBlobIterator::Next()
 {
-    AFL_ENSURE(IsValid());
+    YDB_LOG_ENSURE(IsValid());
     Data += Header.GetPayloadSize() + sizeof(ui16) + Header.ByteSize();
     if (Data == End) { //this was last batch
-        AFL_ENSURE(Count == Key.GetCount());
-        AFL_ENSURE(InternalPartsCount == Key.GetInternalPartsCount());
+        YDB_LOG_ENSURE(Count == Key.GetCount());
+        YDB_LOG_ENSURE(InternalPartsCount == Key.GetInternalPartsCount());
         return false;
     }
     ParseBatch();
@@ -839,7 +891,7 @@ bool TBlobIterator::Next()
 
 TBatch TBlobIterator::GetBatch()
 {
-    AFL_ENSURE(IsValid());
+    YDB_LOG_ENSURE(IsValid());
 
     return TBatch(Header, Data + sizeof(ui16) + Header.ByteSize());
 }
@@ -853,6 +905,42 @@ TVector<TBatch> GetUnpackedBatches(const TKey& key, const TString& blob)
         batches.push_back(std::move(batch));
     }
     return batches;
+}
+
+TMaybe<ui64> FindFirstOffsetAtOrAfterTimestamp(
+    TInstant timestamp,
+    ui64 startOffset,
+    const TVector<TClientBlob>& blobs)
+{
+    ui64 offset = startOffset;
+    for (const auto& blob : blobs) {
+        if (blob.GetPartNo() == 0 && blob.WriteTimestamp >= timestamp) {
+            return offset;
+        }
+        if (blob.IsLastPart()) {
+            offset += blob.LogicalMessageCount;
+        }
+    }
+    return Nothing();
+}
+
+TMaybe<ui64> FindFirstOffsetAtOrAfterTimestamp(
+    TInstant timestamp,
+    ui64 blobKeyOffset,
+    const TVector<TBatch>& unpackedBatches)
+{
+    if (unpackedBatches.empty()) {
+        return Nothing();
+    }
+    const ui64 firstHeaderOffset = unpackedBatches.front().GetOffset();
+    for (const auto& batch : unpackedBatches) {
+        const ui64 startOffset = HeaderOffsetToKeySpace(
+            blobKeyOffset, firstHeaderOffset, batch.GetOffset());
+        if (auto found = FindFirstOffsetAtOrAfterTimestamp(timestamp, startOffset, batch.Blobs)) {
+            return found;
+        }
+    }
+    return Nothing();
 }
 
 }// NPQ

@@ -24,6 +24,7 @@
 #include <util/generic/queue.h>
 #include <util/generic/stack.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
+#include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 
 namespace NKikimr::NCms {
 
@@ -33,7 +34,7 @@ using NTabletFlatExecutor::ITransaction;
 using NTabletFlatExecutor::TTransactionBase;
 using NTabletFlatExecutor::TTransactionContext;
 
-class TCms : public TActor<TCms>, public TTabletExecutedFlat {
+class TCms : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TCms>>, public TTabletExecutedFlat {
 public:
     struct TEvPrivate {
         enum EEv {
@@ -45,6 +46,7 @@ public:
             EvCleanupLog,
             EvStartCollecting,
             EvProcessQueue,
+            EvPersistDDiskInfo,
 
             EvEnd
         };
@@ -76,6 +78,10 @@ public:
         struct TEvCleanupLog : public TEventLocal<TEvCleanupLog, EvCleanupLog> {};
 
         struct TEvProcessQueue : public TEventLocal<TEvProcessQueue, EvProcessQueue> {};
+
+        struct TEvPersistDDiskInfo : public TEventLocal<TEvPersistDDiskInfo, EvPersistDDiskInfo> {
+            NKikimrBlobStorage::TEvControllerDDiskInfoGetTabletResult Record;
+        };
     };
 
     void PersistNodeTenants(TTransactionContext &txc, const TActorContext &ctx);
@@ -88,7 +94,7 @@ public:
     static void AddHostState(const TClusterInfoPtr &clusterInfo, const TNodeInfo &node, NKikimrCms::TClusterStateResponse &resp, TInstant timestamp);
 
 private:
-    using TActorBase = TActor<TCms>;
+    using TActorBase = NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TCms>>;
     using EStatusCode = NKikimrCms::TStatus::ECode;
 
     class TTxGetLogTail;
@@ -107,6 +113,7 @@ private:
     class TTxUpdateConfig;
     class TTxUpdateDowntimes;
     class TTxStoreFirstBootTimestamp;
+    class TTxPersistDDiskInfo;
 
     struct TActionOptions {
         TDuration PermissionDuration;
@@ -115,6 +122,7 @@ private:
         bool PartialPermissionAllowed;
         i32 Priority;
         TString RequestId;
+        bool CapEnabled = false;
 
         TActionOptions(TDuration dur)
             : PermissionDuration(dur)
@@ -156,6 +164,7 @@ private:
     ITransaction *CreateTxUpdateConfig(TEvConsole::TEvConfigNotificationRequest::TPtr &ev);
     ITransaction *CreateTxUpdateDowntimes();
     ITransaction *CreateTxStoreFirstBootTimestamp();
+    ITransaction *CreateTxPersistDDiskInfo(TEvPrivate::TEvPersistDDiskInfo::TPtr &ev);
 
     static void AuditLog(const TActorContext &ctx, const TString &message) {
         NCms::AuditLog("CMS tablet", message, ctx);
@@ -252,6 +261,7 @@ private:
             CFunc(TEvPrivate::EvCleanupWalle, CleanupWalleTasks);
             cFunc(TEvPrivate::EvStartCollecting, StartCollecting);
             cFunc(TEvPrivate::EvProcessQueue, ProcessQueue);
+            HFunc(TEvPrivate::TEvPersistDDiskInfo, Handle);
             FFunc(TEvCms::EvClusterStateRequest, EnqueueRequest);
             HFuncChecked(TEvCms::TEvPermissionRequest, CheckAndEnqueueRequest);
             HFunc(TEvCms::TEvManageRequestRequest, Handle);
@@ -267,6 +277,15 @@ private:
             HFunc(TEvCms::TEvStoreWalleTask, Handle);
             HFunc(TEvCms::TEvRemoveWalleTask, Handle);
             // public api begin
+            HFunc(TEvCms::TEvDDiskInfoListRequest, Handle);
+            HFunc(TEvCms::TEvDDiskInfoGetRequest, HandleDDiskInfoGet);
+            // Route through EnqueueRequest (like EvClusterStateRequest) so that
+            // a fresh ClusterInfo collection is triggered before the request is
+            // actually processed -- otherwise the DDisk viewer (which relies on
+            // ClusterInfo for PDisk and node state) could serve up to a minute
+            // of stale state on every page load.
+            FFunc(TEvCms::EvDDiskTabletListRequest, EnqueueRequest);
+            FFunc(TEvCms::EvDDiskDiskListRequest, EnqueueRequest);
             HFunc(TEvCms::TEvListClusterNodesRequest, Handle);
             HFunc(TEvCms::TEvCreateMaintenanceTaskRequest, Handle);
             HFunc(TEvCms::TEvRefreshMaintenanceTaskRequest, Handle);
@@ -281,12 +300,16 @@ private:
             HFunc(TEvCms::TEvSetMarkerRequest, Handle);
             HFunc(TEvCms::TEvGetLogTailRequest, Handle);
             HFunc(TEvCms::TEvGetSentinelStateRequest, Handle);
+            HFunc(NStorage::TEvNodeConfigGetSelfHealState, Handle);
             FFunc(TEvCms::EvGetClusterInfoRequest, EnqueueRequest);
             HFunc(TEvConsole::TEvConfigNotificationRequest, Handle);
             HFunc(TEvConsole::TEvReplaceConfigSubscriptionsResponse, Handle);
             HFunc(NKikimr::TEvNodeWardenStorageConfig, Handle);
             HFunc(TEvTabletPipe::TEvClientDestroyed, Handle);
             HFunc(TEvTabletPipe::TEvClientConnected, Handle);
+            HFunc(TEvBlobStorage::TEvControllerDDiskInfoListTabletsResult, Handle);
+            HFunc(TEvBlobStorage::TEvControllerDDiskInfoGetTabletResult, Handle);
+            HFunc(TEvBlobStorage::TEvControllerDDiskInfoTabletRevisionChanged, Handle);
             IgnoreFunc(TEvTabletPipe::TEvServerConnected);
             IgnoreFunc(TEvTabletPipe::TEvServerDisconnected);
             IgnoreFunc(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse);
@@ -371,6 +394,13 @@ private:
         const TNodeInfo &node,
         TErrorInfo &error,
         const TActorContext &ctx) const;
+    bool CheckStateStorageRingGroup(ui32 ringGroupId,
+        ui32 currentRing,
+        const TActionOptions& options,
+        TInstant now,
+        TDuration duration,
+        TInstant defaultDeadline,
+        TErrorInfo& error) const;
     void AcceptPermissions(NKikimrCms::TPermissionResponse &resp, const TString &requestId,
         const TString &owner, i32 priority, const TActorContext &ctx, bool check = false);
     void ScheduleUpdateClusterInfo(const TActorContext &ctx, bool now = false);
@@ -423,9 +453,21 @@ private:
     void AddHostExtensions(const TString &host, NKikimrCms::TPermission &perm) const;
 
     void OnBSCPipeDestroyed(const TActorContext &ctx);
+    void StartDDiskSync(const TActorContext &ctx);
+    void QueueDDiskInfoRequest(ui64 tabletId, ui64 knownRevision, const TActorContext &ctx);
+    void SendQueuedDDiskInfoRequests(const TActorContext &ctx);
 
+    void Handle(TEvCms::TEvDDiskInfoListRequest::TPtr &ev, const TActorContext &ctx);
+    void Handle(TEvCms::TEvDDiskInfoGetRequest::TPtr &ev, const TActorContext &ctx);
+    void HandleDDiskInfoGet(TEvCms::TEvDDiskInfoGetRequest::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvCms::TEvDDiskTabletListRequest::TPtr &ev, const TActorContext &ctx);
+    void Handle(TEvCms::TEvDDiskDiskListRequest::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvPrivate::TEvClusterInfo::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvPrivate::TEvLogAndSend::TPtr &ev, const TActorContext &ctx);
+    void Handle(TEvPrivate::TEvPersistDDiskInfo::TPtr &ev, const TActorContext &ctx);
+    void Handle(TEvBlobStorage::TEvControllerDDiskInfoListTabletsResult::TPtr &ev, const TActorContext &ctx);
+    void Handle(TEvBlobStorage::TEvControllerDDiskInfoGetTabletResult::TPtr &ev, const TActorContext &ctx);
+    void Handle(TEvBlobStorage::TEvControllerDDiskInfoTabletRevisionChanged::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvPrivate::TEvUpdateClusterInfo::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvCms::TEvManageRequestRequest::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvCms::TEvManagePermissionRequest::TPtr &ev, const TActorContext &ctx);
@@ -455,6 +497,7 @@ private:
     void Handle(TEvCms::TEvSetMarkerRequest::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvCms::TEvGetLogTailRequest::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvCms::TEvGetSentinelStateRequest::TPtr &ev, const TActorContext &ctx);
+    void Handle(NStorage::TEvNodeConfigGetSelfHealState::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvCms::TEvGetClusterInfoRequest::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvConsole::TEvConfigNotificationRequest::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvConsole::TEvReplaceConfigSubscriptionsResponse::TPtr &ev, const TActorContext &ctx);
@@ -471,6 +514,10 @@ private:
 
     TQueue<TRequestsQueueItem> Queue;
     TQueue<TRequestsQueueItem> NextQueue;
+
+    static constexpr ui32 MaxDDiskInfoRequestsInFlight = 16;
+    ui32 DDiskInfoRequestsInFlight = 0;
+    TQueue<THolder<TEvBlobStorage::TEvControllerDDiskInfoGetTablet>> DDiskInfoRequestQueue;
 
     TCmsStatePtr State;
     TLogger Logger;
@@ -497,7 +544,7 @@ private:
 
 public:
     TCms(const TActorId &tablet, TTabletStorageInfo *info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
         , State(new TCmsState)
         , Logger(State)

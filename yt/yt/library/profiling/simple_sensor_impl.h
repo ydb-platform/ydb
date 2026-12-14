@@ -4,7 +4,7 @@
 #include <yt/yt/library/profiling/summary.h>
 #include <yt/yt/library/profiling/histogram_snapshot.h>
 
-#include <library/cpp/yt/threading/spin_lock.h>
+#include <library/cpp/yt/system/spin_lock.h>
 
 namespace NYT::NProfiling {
 
@@ -20,6 +20,7 @@ public:
     double GetValue() override;
 
     void Record(double value) override;
+    void RecordBatch(i64 count, double sum, double min, double max, double last) override;
 
     TSummarySnapshot<double> GetSummary() override;
     TSummarySnapshot<double> GetSummaryAndReset() override;
@@ -40,6 +41,7 @@ public:
     TDuration GetValue() override;
 
     void Record(TDuration value) override;
+    void RecordBatch(i64 count, TDuration sum, TDuration min, TDuration max, TDuration last) override;
 
     TSummarySnapshot<TDuration> GetSummary() override;
     TSummarySnapshot<TDuration> GetSummaryAndReset() override;
@@ -84,12 +86,13 @@ class TSimpleSummary
 {
 public:
     void Record(T value) override;
+    void RecordBatch(i64 count, T sum, T min, T max, T last) override;
 
     TSummarySnapshot<T> GetSummary() override;
     TSummarySnapshot<T> GetSummaryAndReset() override;
 
 private:
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, Lock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
     TSummarySnapshot<T> Value_;
 };
 
@@ -107,6 +110,7 @@ public:
     explicit THistogram(const TSensorOptions& options);
 
     void Record(TDuration value) override;
+    void RecordBatch(i64 count, TDuration sum, TDuration min, TDuration max, TDuration last) override;
 
     void Add(double value, int count) noexcept override;
     void Remove(double value, int count) noexcept override;

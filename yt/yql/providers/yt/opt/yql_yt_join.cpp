@@ -4,6 +4,8 @@
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/utils/yql_panic.h>
 
+#include <algorithm>
+
 namespace NYql {
 
 TChoice Invert(TChoice choice) {
@@ -24,6 +26,14 @@ bool IsLeftOrRight(TChoice choice) {
 
 TChoice Merge(TChoice a, TChoice b) {
     return TChoice(ui8(a) | ui8(b));
+}
+
+ui64 TMapJoinSettings::CalculatePartCount(ui64 rows, ui64 size, ui64 memSize, bool useShards) const {
+    if (rows && size && useShards) {
+        YQL_ENSURE(MapJoinLimit && memSize);
+        return std::min((memSize + MapJoinLimit - 1) / MapJoinLimit, rows);
+    }
+    return 1;
 }
 
 TMaybe<ui64> TMapJoinSettings::CalculatePartSize(ui64 rows) const {
@@ -443,39 +453,42 @@ TCommonJoinCoreLambdas MakeCommonJoinCoreLambdas(TPositionHandle pos, TExprConte
     return result;
 }
 
-TExprNode::TPtr PrepareForCommonJoinCore(TPositionHandle pos, TExprContext& ctx, const TExprNode::TPtr& input,
+TExprNode::TPtr FlattenCommonJoinPayloadRow(TPositionHandle pos, TExprContext& ctx, const TExprNode::TPtr& row,
     const TExprNode::TPtr& reduceLambdaZero, const TExprNode::TPtr& reduceLambdaOne)
 {
     return ctx.Builder(pos)
-        .Callable("OrderedMap")
-            .Add(0, input)
-            .Lambda(1)
-                .Param("item")
-                .Callable("FlattenMembers")
-                    .List(0)
-                        .Atom(0, "")
-                        .Callable(1, "RemoveMember")
-                            .Arg(0, "item")
-                            .Atom(1, "_yql_join_payload")
-                        .Seal()
+        .Callable("FlattenMembers")
+            .List(0)
+                .Atom(0, "")
+                .Callable(1, "RemoveMember")
+                    .Add(0, row)
+                    .Atom(1, "_yql_join_payload")
+                .Seal()
+            .Seal()
+            .List(1)
+                .Atom(0, "")
+                .Callable(1, "Visit")
+                    .Callable(0, "Member")
+                        .Add(0, row)
+                        .Atom(1, "_yql_join_payload")
                     .Seal()
-                    .List(1)
-                        .Atom(0, "")
-                        .Callable(1, "Visit")
-                            .Callable(0, "Member")
-                                .Arg(0, "item")
-                                .Atom(1, "_yql_join_payload")
-                            .Seal()
-                            .Atom(1, "0", TNodeFlags::Default)
-                            .Add(2, reduceLambdaZero)
-                            .Atom(3, "1", TNodeFlags::Default)
-                            .Add(4, reduceLambdaOne)
-                        .Seal()
-                    .Seal()
+                    .Atom(1, "0", TNodeFlags::Default)
+                    .Add(2, reduceLambdaZero)
+                    .Atom(3, "1", TNodeFlags::Default)
+                    .Add(4, reduceLambdaOne)
                 .Seal()
             .Seal()
         .Seal()
         .Build();
+}
+
+TExprNode::TPtr PrepareForCommonJoinCore(TPositionHandle pos, TExprContext& ctx, const TExprNode::TPtr& input,
+    const TExprNode::TPtr& reduceLambdaZero, const TExprNode::TPtr& reduceLambdaOne)
+{
+    auto item = ctx.NewArgument(pos, "item");
+    auto lambda = ctx.NewLambda(pos, ctx.NewArguments(pos, { item }),
+        FlattenCommonJoinPayloadRow(pos, ctx, item, reduceLambdaZero, reduceLambdaOne));
+    return ctx.NewCallable(pos, "OrderedMap", { input, std::move(lambda) });
 }
 
 // generate Reduce-only transformations which filter out null keys for each optional and non-convertible key

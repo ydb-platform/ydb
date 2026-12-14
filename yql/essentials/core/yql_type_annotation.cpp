@@ -5,10 +5,12 @@
 #include "yql_type_helpers.h"
 
 #include <yql/essentials/ast/yql_constraint.h>
+#include <yql/essentials/core/langver/feature.gen.h>
 #include <yql/essentials/utils/log/log.h>
-#include <yql/essentials/minikql/runtime_settings/runtime_settings_configuration.h>
+#include <yql/essentials/minikql/runtime_settings/runtime_settings.h>
 
 #include <util/stream/file.h>
+#include <util/string/builder.h>
 #include <util/string/join.h>
 
 namespace NYql {
@@ -24,6 +26,17 @@ TTypeAnnotationContext::TTypeAnnotationContext()
 
 TTypeAnnotationContext::~TTypeAnnotationContext() = default;
 
+void TTypeAnnotationContext::UpdateDecimalConversionMode(EDecimalConversionMode decimalConversionMode) {
+    DecimalConversionMode_ = decimalConversionMode;
+}
+
+EDecimalConversionMode TTypeAnnotationContext::GetDecimalConversionMode() const {
+    if (IsAvailableOn(LangVer, BackportMode, NFeature::AlwaysWithFixDecimalConversionMode)) {
+        return EDecimalConversionMode::WithCommonTypeFixup;
+    }
+    return DecimalConversionMode_;
+}
+
 bool TTypeAnnotationContext::Initialize(TExprContext& ctx) {
     if (!InitializeResult) {
         InitializeResult = DoInitialize(ctx);
@@ -32,15 +45,110 @@ bool TTypeAnnotationContext::Initialize(TExprContext& ctx) {
     return *InitializeResult;
 }
 
-bool TTypeAnnotationContext::DoInitialize(TExprContext& ctx) {
-    THashMap<TString, NLayers::ILayersIntegrationPtr> layersIntegrations;
+bool TTypeAnnotationContext::ValidateProjectSettings(TExprContext& ctx) const {
+    if (!StrictConfigValidation) {
+        return true;
+    }
+    bool valid = true;
+    for (const auto& pragma : ProjectSettings.Pragmas) {
+        bool accepted = AcceptedSqlProjectSettings.contains(pragma.Name);
+        for (const auto& [name, provider] : DataSourceMap) {
+            accepted = accepted || provider->AcceptsProjectSetting(pragma);
+        }
+        for (const auto& provider : DataSinks) {
+            accepted = accepted || provider->AcceptsProjectSetting(pragma);
+        }
+        if (!accepted) {
+            TIssue issue(TPosition(), TStringBuilder()
+                                          << "Unknown or disallowed project setting " << pragma.Name.Quote() << " (values: " << JoinSeq(", ", pragma.Value) << ")");
+            issue.SetCode(EYqlIssueCode::TIssuesIds_EIssueCode_DEFAULT_ERROR, TSeverityIds::S_ERROR);
+            ctx.AddError(issue);
+            valid = false;
+        }
+    }
+    return valid;
+}
 
+std::expected<TString, TIssue> TTypeAnnotationContext::ResolveToken(TStringBuf name, const TPosition& position, bool validateOnly) const {
+    const auto separator = name.find(':');
+    if (separator == TStringBuf::npos) {
+        return std::unexpected(TIssue(position, TStringBuilder() << "malformed token name: " << name));
+    }
+
+    const auto prefix = name.substr(0, separator);
+    const auto id = name.substr(separator + 1);
+
+    if (prefix == "api") {
+        if (id != "oauth" && id != "cookie") {
+            return std::unexpected(TIssue(position, TStringBuilder() << "unknown token: " << id << ", prefix: " << prefix));
+        }
+        if (validateOnly) {
+            return TString();
+        }
+        const auto& credentials = Credentials->GetUserCredentials();
+        const auto& token = id == "oauth" ? credentials.OauthToken : credentials.BlackboxSessionIdCookie;
+        if (token.empty()) {
+            return std::unexpected(TIssue(position, id == "oauth" ? "got empty Oauth token string" : "got empty session cookie"));
+        }
+        return token;
+    }
+
+    const auto getCredential = [&](const TCredential& credential) -> std::expected<TString, TIssue> {
+        if (credential.Content.empty()) {
+            return std::unexpected(TIssue(position, TStringBuilder() << "got empty credential content for id: " << id));
+        }
+        return credential.Content;
+    };
+
+    if (prefix == "token") {
+        if (validateOnly) {
+            return TString();
+        }
+        if (const auto* credential = Credentials->FindCredential(id)) {
+            return getCredential(*credential);
+        }
+    } else if (prefix == "cluster") {
+        if (validateOnly) {
+            return TString();
+        }
+        if (const auto* credential = Credentials->FindCredential(id)) {
+            return getCredential(*credential);
+        }
+        auto clusterName = id;
+        if (!clusterName.SkipPrefix("default_")) {
+            return std::unexpected(TIssue(position, TStringBuilder() << "cluster token alias must start with default_: " << id));
+        }
+
+        const TString cluster(clusterName);
+        const auto resolve = [&](const TVector<TIntrusivePtr<IDataProvider>>& providers) -> TMaybe<TString> {
+            for (const auto& provider : providers) {
+                if (!provider->GetValidClusters().contains(cluster)) {
+                    continue;
+                }
+                if (auto token = provider->ResolveClusterToken(cluster); token && !token->empty()) {
+                    return token;
+                }
+            }
+            return {};
+        };
+
+        if (auto token = resolve(DataSources)) {
+            return std::move(*token);
+        }
+        if (auto token = resolve(DataSinks)) {
+            return std::move(*token);
+        }
+    } else {
+        return std::unexpected(TIssue(position, TStringBuilder() << "unknown token prefix: " << prefix));
+    }
+
+    return std::unexpected(TIssue(position, TStringBuilder() << "unknown token id: " << id << ", prefix: " << prefix));
+}
+
+bool TTypeAnnotationContext::DoInitialize(TExprContext& ctx) {
     for (auto& [name, source] : DataSourceMap) {
         if (!source->Initialize(ctx)) {
             return false;
-        }
-        if (auto layersIntegration = source->GetLayersIntegration()) {
-            layersIntegrations[name] = layersIntegration;
         }
     }
 
@@ -50,13 +158,25 @@ bool TTypeAnnotationContext::DoInitialize(TExprContext& ctx) {
         }
     }
 
+    if (!ValidateProjectSettings(ctx)) {
+        return false;
+    }
+
     Y_ENSURE(UserDataStorage);
     UserDataStorage->FillUserDataUrls();
 
     DisableConstraintCheck.emplace(TUniqueConstraintNode::Name());
     DisableConstraintCheck.emplace(TDistinctConstraintNode::Name());
 
-    LayersRegistry = NLayers::MakeLayersRegistry(RemoteLayerProviderByName, layersIntegrations);
+    if (LayersRegistryFactory) {
+        THashMap<TString, NLayers::ILayersIntegrationPtr> layersIntegrations;
+        for (auto& [name, source] : DataSourceMap) {
+            if (auto layersIntegration = source->GetLayersIntegration()) {
+                layersIntegrations[name] = layersIntegration;
+            }
+        }
+        LayersRegistry = LayersRegistryFactory(RemoteLayerProviderByName, layersIntegrations);
+    }
     return true;
 }
 
@@ -72,7 +192,9 @@ void TTypeAnnotationContext::Reset() {
     StatisticsMap.clear();
     NoBlockRewriteCallableStats.clear();
     NoBlockRewriteTypeStats.clear();
-    LayersRegistry->ClearLayers();
+    if (LayersRegistry) {
+        LayersRegistry->ClearLayers();
+    }
 }
 
 void TTypeAnnotationContext::IncNoBlockCallable(TStringBuf callableName) {
@@ -97,7 +219,7 @@ void TTypeAnnotationContext::IncNoBlockType(NUdf::EDataSlot slot) {
 
 namespace {
 
-template<typename T>
+template <typename T>
 TVector<T> GetMaxByCount(const THashMap<T, size_t>& stats, size_t maxCount) {
     TVector<T> result;
     result.reserve(stats.size());
@@ -106,19 +228,19 @@ TVector<T> GetMaxByCount(const THashMap<T, size_t>& stats, size_t maxCount) {
     }
     size_t n = std::min(maxCount, stats.size());
     std::partial_sort(result.begin(), result.begin() + n, result.end(),
-        [&stats](const T& l, const T& r) {
-            const auto& cntLeft = stats.find(l)->second;
-            const auto& cntRight = stats.find(r)->second;
-            if (cntLeft != cntRight) {
-                return cntLeft < cntRight;
-            }
-            return l < r;
-        });
+                      [&stats](const T& l, const T& r) {
+                          const auto& cntLeft = stats.find(l)->second;
+                          const auto& cntRight = stats.find(r)->second;
+                          if (cntLeft != cntRight) {
+                              return cntLeft < cntRight;
+                          }
+                          return l < r;
+                      });
     result.resize(n);
     return result;
 }
 
-}
+} // namespace
 
 TVector<TString> TTypeAnnotationContext::GetTopNoBlocksCallables(size_t maxCount) const {
     return GetMaxByCount(NoBlockRewriteCallableStats, maxCount);
@@ -136,17 +258,11 @@ TString TColumnOrder::Find(const TString& name) const {
     return it->second;
 }
 
-TColumnOrder& TColumnOrder::operator=(const TColumnOrder& rhs) {
-    GeneratedToOriginal_ = rhs.GeneratedToOriginal_;
-    Order_ = rhs.Order_;
-    UseCountLcase_ = rhs.UseCountLcase_;
-    UseCount_ = rhs.UseCount_;
-    return *this;
-}
+TColumnOrder& TColumnOrder::operator=(const TColumnOrder& rhs) = default;
 
 TColumnOrder::TColumnOrder(const TVector<TString>& order) {
     Reserve(order.size());
-    for (auto& e: order) {
+    for (auto& e : order) {
         AddColumn(e);
     }
 }
@@ -156,6 +272,9 @@ TString TColumnOrder::AddColumn(const TString& name) {
     ++UseCountLcase_[lcase];
     if (uint64_t count = ++UseCount_[name]; count > 1) {
         TString generated = name + "_generated_" + ToString(count);
+        while (GeneratedToOriginal_.contains(generated)) {
+            generated = name + "_generated_" + ToString(++count);
+        }
         GeneratedToOriginal_[generated] = name;
         Order_.emplace_back(name, generated);
         ++UseCount_[generated];
@@ -200,7 +319,7 @@ void TColumnOrder::Clear() {
 
 void TColumnOrder::EraseIf(const std::function<bool(const TString&)>& fn) {
     TColumnOrder newOrder;
-    for (const auto& e: Order_) {
+    for (const auto& e : Order_) {
         if (!fn(e.LogicalName)) {
             newOrder.AddColumn(e.LogicalName);
         }
@@ -210,7 +329,7 @@ void TColumnOrder::EraseIf(const std::function<bool(const TString&)>& fn) {
 
 void TColumnOrder::EraseIf(const std::function<bool(const TOrderedItem&)>& fn) {
     TColumnOrder newOrder;
-    for (const auto& e: Order_) {
+    for (const auto& e : Order_) {
         if (!fn(e)) {
             newOrder.AddColumn(e.LogicalName);
         }
@@ -228,7 +347,7 @@ TString FormatColumnOrder(const TMaybe<TColumnOrder>& columnOrder, TMaybe<size_t
         if (maxColumns.Defined() && columnOrder->Size() > *maxColumns) {
             size_t i = 0;
             ss << "[";
-            for (auto& [e, gen_e]: *columnOrder) {
+            for (auto& [e, gen_e] : *columnOrder) {
                 if (i++ >= *maxColumns) {
                     break;
                 }
@@ -241,8 +360,7 @@ TString FormatColumnOrder(const TMaybe<TColumnOrder>& columnOrder, TMaybe<size_t
         } else {
             ss << "[";
             size_t i = 0;
-            for (auto& [e, gen_e]: *columnOrder) {
-
+            for (auto& [e, gen_e] : *columnOrder) {
                 ss << "(" << e << "->" << gen_e << ")";
                 if (++i != columnOrder->Size()) {
                     ss << ", ";
@@ -269,13 +387,12 @@ ui64 AddColumnOrderHash(const TMaybe<TColumnOrder>& columnOrder, ui64 hash) {
     return hash;
 }
 
-
 TMaybe<TColumnOrder> TTypeAnnotationContext::LookupColumnOrder(const TExprNode& node) const {
     return ColumnOrderStorage->Lookup(node.UniqueId());
 }
 
 IGraphTransformer::TStatus TTypeAnnotationContext::SetColumnOrder(const TExprNode& node,
-    const TColumnOrder& columnOrder, TExprContext& ctx)
+                                                                  const TColumnOrder& columnOrder, TExprContext& ctx)
 {
     if (!DeriveColumnOrder) {
         return IGraphTransformer::TStatus::Ok;
@@ -286,7 +403,7 @@ IGraphTransformer::TStatus TTypeAnnotationContext::SetColumnOrder(const TExprNod
 
     if (auto existing = ColumnOrderStorage->Lookup(node.UniqueId())) {
         ctx.AddError(TIssue(ctx.GetPosition(node.Pos()),
-            TStringBuilder() << "Column order " << FormatColumnOrder(existing) << " is already set for node " << node.Content()));
+                            TStringBuilder() << "Column order " << FormatColumnOrder(existing) << " is already set for node " << node.Content()));
         return IGraphTransformer::TStatus::Error;
     }
 
@@ -300,7 +417,7 @@ IGraphTransformer::TStatus TTypeAnnotationContext::SetColumnOrder(const TExprNod
         auto worldType = nodeType->Cast<TTupleExprType>()->GetItems()[0];
         if (worldType->GetKind() != ETypeAnnotationKind::World) {
             ctx.AddError(TIssue(ctx.GetPosition(node.Pos()),
-                TStringBuilder() << "Expected world type as type of first tuple element, but got: " << *worldType));
+                                TStringBuilder() << "Expected world type as type of first tuple element, but got: " << *worldType));
             return IGraphTransformer::TStatus::Error;
         }
 
@@ -313,8 +430,8 @@ IGraphTransformer::TStatus TTypeAnnotationContext::SetColumnOrder(const TExprNod
         auto it = allColumns.find(gen_col);
         if (it == allColumns.end()) {
             ctx.AddError(TIssue(ctx.GetPosition(node.Pos()),
-                TStringBuilder() << "Unable to set column order " << FormatColumnOrder(columnOrder) << " for node "
-                                 << node.Content() << " with type: " << *node.GetTypeAnn()));
+                                TStringBuilder() << "Unable to set column order " << FormatColumnOrder(columnOrder) << " for node "
+                                                 << node.Content() << " with type: " << *node.GetTypeAnn()));
             return IGraphTransformer::TStatus::Error;
         }
         allColumns.erase(it);
@@ -322,8 +439,8 @@ IGraphTransformer::TStatus TTypeAnnotationContext::SetColumnOrder(const TExprNod
 
     if (!allColumns.empty() && !(allColumns.size() == 1 && *allColumns.begin() == BlockLengthColumnName)) {
         ctx.AddError(TIssue(ctx.GetPosition(node.Pos()),
-            TStringBuilder() << "Some columns are left unordered with column order " << FormatColumnOrder(columnOrder) << " for node "
-                             << node.Content() << " with type: " << *node.GetTypeAnn()));
+                            TStringBuilder() << "Some columns are left unordered with column order " << FormatColumnOrder(columnOrder) << " for node "
+                                             << node.Content() << " with type: " << *node.GetTypeAnn()));
         return IGraphTransformer::TStatus::Error;
     }
 
@@ -336,8 +453,7 @@ IGraphTransformer::TStatus TTypeAnnotationContext::SetColumnOrder(const TExprNod
 TString TTypeAnnotationContext::GetDefaultDataSource() const {
     if (!PureResultDataSource.empty()) {
         YQL_ENSURE(Find(AvailablePureResultDataSources.begin(),
-            AvailablePureResultDataSources.end(), PureResultDataSource)
-            != AvailablePureResultDataSources.end());
+                        AvailablePureResultDataSources.end(), PureResultDataSource) != AvailablePureResultDataSources.end());
         return PureResultDataSource;
     }
 
@@ -352,6 +468,10 @@ bool SplitUdfName(TStringBuf name, TStringBuf& moduleName, TStringBuf& funcName)
 }
 
 TString TModuleResolver::NormalizeModuleName(const TString& path) {
+    if (path.StartsWith("/dynlib/")) {
+        return path;
+    }
+
     if (path.EndsWith(".sql") || path.EndsWith(".yql")) {
         return path.substr(0, path.size() - 4);
     }
@@ -449,30 +569,32 @@ bool TModuleResolver::AddFromFile(const std::string_view& file, TExprContext& ct
         if (it != Libs_.end() && it->second.contains(packageVersion)) {
             // TODO (YQL-7170): find better fix
             // ctx.AddError(TIssue({0,0,TString(fullName)}, TStringBuilder() << "File is already loaded as library"));
-            return true;  // false
+            return true; // false
         }
     }
 
     TString body;
     if (!QContext_.CanRead()) {
         switch (block->Type) {
-        case EUserDataType::RAW_INLINE_DATA:
-            body = block->Data;
-            break;
-        case EUserDataType::PATH:
-            body = TFileInput(block->Data).ReadAll();
-            break;
-        case EUserDataType::URL:
-            if (!UrlLoader_) {
-                ctx.AddError(TIssue(pos, TStringBuilder() << "Unable to load file \"" << file
-                    << "\" from url, because url loader is not available"));
-                return false;
-            }
+            case EUserDataType::RAW_INLINE_DATA:
+                body = block->Data;
+                break;
+            case EUserDataType::PATH:
+                body = TFileInput(block->Data).ReadAll();
+                break;
+            case EUserDataType::URL: {
+                if (!UrlLoader_) {
+                    ctx.AddError(TIssue(pos, TStringBuilder() << "Unable to load file \"" << file
+                                                              << "\" from url, because url loader is not available"));
+                    return false;
+                }
 
-            body = UrlLoader_->Load(block->Data, block->UrlToken);
-            break;
-        default:
-            throw yexception() << "Unknown block type " << block->Type;
+                auto blockForDownload = UserData_->GetUserDataBlockForDownload(UserData_->ComposeUserDataKey(fullName));
+                body = UrlLoader_->Load(blockForDownload.Data, blockForDownload.UrlToken);
+                break;
+            }
+            default:
+                throw yexception() << "Unknown block type " << block->Type;
         }
     }
 
@@ -501,11 +623,11 @@ bool TModuleResolver::AddFromMemory(const std::string_view& file, const TString&
         if (it != Libs_.end() && it->second.contains(packageVersion)) {
             // TODO (YQL-7170): find better fix
             // ctx.AddError(TIssue({0,0,TString(fullName)}, TStringBuilder() << "File is already loaded as library"));
-            return true;  // false
+            return true; // false
         }
     }
 
-    return AddFromMemory(fullName, moduleName, IsSExpr(isYql, isYqls, body), body, ctx, syntaxVersion, packageVersion, pos, exports, imports);
+    return AddFromMemory(fullName, moduleName, IsSExpr(isYql, isYqls, body), body, ctx, syntaxVersion, packageVersion, pos, Nothing(), exports, imports);
 }
 
 bool TModuleResolver::IsSExpr(bool isYql, bool isYqls, const TString& body) const {
@@ -524,17 +646,37 @@ bool TModuleResolver::IsSExpr(bool isYql, bool isYqls, const TString& body) cons
     }
 }
 
-bool TModuleResolver::AddFromMemory(const TString& fullName, const TString& moduleName, bool sExpr, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos, std::vector<TString>* exports, std::vector<TString>* imports) {
+bool TModuleResolver::AddDynamicLibrary(TStringBuf name, const TString& body, TStringBuf syntax, TLangVersion langVer, TExprContext& ctx, TPosition pos) {
+    if (name.empty()) {
+        ctx.AddError(TIssue(pos, "Dynamic library name must not be empty"));
+        return false;
+    }
+    if (name.Contains('/')) {
+        ctx.AddError(TIssue(pos, "Dynamic library name must not contain '/': " + TString(name)));
+        return false;
+    }
+    if (syntax != "yql" && syntax != "yqls") {
+        ctx.AddError(TIssue(pos, "Dynamic library syntax must be 'yql' or 'yqls'"));
+        return false;
+    }
+    const TString moduleName = TStringBuilder() << "/dynlib/" << name;
+    if (GetModule(moduleName) || Libs_.contains(moduleName)) {
+        return true;
+    }
+    return AddFromMemory(moduleName, moduleName, syntax == "yqls", body, ctx, 1, 0, pos, langVer);
+}
+
+bool TModuleResolver::AddFromMemory(const TString& fullName, const TString& moduleName, bool sExpr, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos, TMaybe<TLangVersion> langVer, std::vector<TString>* exports, std::vector<TString>* imports) {
     auto query = body;
     if (QContext_.CanRead()) {
-        auto item = QContext_.GetReader()->Get({.Component=ModuleResolverComponent, .Label=fullName}).GetValueSync();
+        auto item = QContext_.GetReader()->Get({.Component = ModuleResolverComponent, .Label = fullName}).GetValueSync();
         if (!item) {
             throw yexception() << "Missing replay data";
         }
 
         query = item->Value;
     } else if (QContext_.CanWrite()) {
-        QContext_.GetWriter()->Put({.Component=ModuleResolverComponent, .Label=fullName}, query).GetValueSync();
+        QContext_.GetWriter()->Put({.Component = ModuleResolverComponent, .Label = fullName}, query).GetValueSync();
     }
 
     const auto addSubIssues = [](TIssue&& issue, const TIssues& issues) {
@@ -550,6 +692,10 @@ bool TModuleResolver::AddFromMemory(const TString& fullName, const TString& modu
     } else {
         NSQLTranslation::TTranslationSettings settings;
         settings.Mode = NSQLTranslation::ESqlMode::LIBRARY;
+        if (GetProjectSettings()) {
+            settings.ProjectSettings = *GetProjectSettings();
+        }
+        settings.LangVer = langVer.GetOrElse(settings.LangVer);
         settings.File = fullName;
         settings.ClusterMapping = ClusterMapping_;
         ParseTranslationSettings(SqlFlags_, settings);
@@ -686,7 +832,9 @@ IModuleResolver::TPtr TModuleResolver::CreateMutableChild() const {
         throw yexception() << "Module resolver should not contain user data and URL loader";
     }
 
-    return std::make_shared<TModuleResolver>(Translators_, &Modules_, LibsContext_.NextUniqueId, ClusterMapping_, SqlFlags_, OptimizeLibraries_, KnownPackages_, Libs_, FileAliasPrefix_, ModuleChecker_);
+    auto child = std::make_shared<TModuleResolver>(Translators_, &Modules_, LibsContext_.NextUniqueId, ClusterMapping_, SqlFlags_, OptimizeLibraries_, KnownPackages_, Libs_, FileAliasPrefix_, ModuleChecker_);
+    child->SetProjectSettings(GetProjectSettings());
+    return child;
 }
 
 void TModuleResolver::SetFileAliasPrefix(TString&& prefix) {

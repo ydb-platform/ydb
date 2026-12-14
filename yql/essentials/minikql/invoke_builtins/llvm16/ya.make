@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 PEERDIR(
     yql/essentials/minikql/codegen/llvm16
@@ -17,6 +17,11 @@ PEERDIR(
 INCLUDE(../ya.make.inc)
 
 PROVIDES(mkql_invoke_builtins)
+
+PEERDIR_FROM_POLICY(
+    ALLOW
+    toloka/analytics/programs/yql_parser
+)
 
 END()
 

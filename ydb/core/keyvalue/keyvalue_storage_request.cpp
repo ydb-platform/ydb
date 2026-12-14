@@ -115,7 +115,7 @@ public:
 
     void Handle(TEvBlobStorage::TEvPutResult::TPtr &ev, const TActorContext &ctx) {
         const TDuration duration = TDuration::Seconds(PutTimer.Passed());
-        IntermediateResults->Stat.PutLatencies.push_back(duration.MilliSeconds());
+        IntermediateResults->Stat.PutLatencies.emplace_back(ev->Get()->Id.Channel(), duration.MilliSeconds());
 
         auto groupId = ev->Get()->GroupId;
         CheckYellow(ev->Get()->StatusFlags, groupId);
@@ -289,7 +289,9 @@ public:
         InFlightQueries -= request.ReadQueue.size();
 
         ui64 durationMs = (TAppData::TimeProvider->Now() - request.SentAt).MilliSeconds();
-        IntermediateResults->Stat.GetLatencies.push_back(durationMs);
+        Y_ABORT_UNLESS(!request.ReadQueue.empty());
+        IntermediateResults->Stat.GetLatencies.emplace_back(
+                request.ReadQueue.front().ReadItem->LogoBlobId.Channel(), durationMs);
 
         auto resetReadItems = [&](NKikimrProto::EReplyStatus status) {
             Y_ABORT_UNLESS(status != NKikimrProto::UNKNOWN);
@@ -352,14 +354,17 @@ public:
                 read.Value.Write(readItem.ValueOffset, std::move(response.Buffer));
             } else {
                 if (response.Status == NKikimrProto::NODATA) {
-                    const ui32 refCount = StateLifetimeToken.lock() ? State->GetRefCount(readItem.LogoBlobId) : 0;
-                    if (refCount != 0) {
+                    const auto lifetime = StateLifetimeToken.lock();
+                    const ui32 refCount = lifetime ? State->GetRefCount(readItem.LogoBlobId) : 0;
+                    const ui64 readRefCount = lifetime ? State->GetReadBlobRefCount(readItem.LogoBlobId) : 0;
+                    if (refCount != 0 || readRefCount != 0) {
                         TStringStream str;
                         str << "NODATA received for TEvGet, but blob is still referenced"
                             << " TabletId# " << TabletInfo->TabletID
                             << " BlobId# " << readItem.LogoBlobId.ToString()
                             << " GroupId# " << groupId
-                            << " RefCount# " << refCount;
+                            << " RefCount# " << refCount
+                            << " ReadBlobRefCount# " << readRefCount;
                         Y_DEBUG_ABORT_UNLESS(false, "%s", str.Str().c_str());
                         ReplyErrorAndDie(ctx, str.Str());
                         return;

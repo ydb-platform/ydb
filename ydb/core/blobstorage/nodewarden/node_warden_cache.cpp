@@ -43,6 +43,14 @@ void TNodeWarden::EnqueueSyncOp(std::function<std::function<void()>(const TActor
     }
 }
 
+bool TNodeWarden::ParseCache(const TString& data, NKikimrBlobStorage::TNodeWardenCache& cache) {
+    google::protobuf::TextFormat::Parser parser;
+    parser.AllowUnknownField(true);
+    // Unknown wire fields are printed by number. An upgraded node can now recognize them.
+    parser.AllowFieldNumber(true);
+    return parser.ParseFromString(data, &cache);
+}
+
 std::function<std::function<void()>(const TActorContext&)> TNodeWarden::WrapCacheOp(TWrappedCacheOp operation) {
     return [cfg = Cfg, op = std::move(operation), instanceId = InstanceId, availDomainId = AvailDomainId,
             writeError = CacheFileWriteError](const TActorContext&) {
@@ -54,7 +62,7 @@ std::function<std::function<void()>(const TActorContext&)> TNodeWarden::WrapCach
                     // some error and needs to be rebuilt from scratch; unlikely case
 
                     NKikimrBlobStorage::TNodeWardenCache proto;
-                    if (!google::protobuf::TextFormat::ParseFromString(data, &proto)) {
+                    if (!ParseCache(data, proto)) {
                         proto.Clear();
                     }
 
@@ -143,7 +151,7 @@ TNodeWarden::TWrappedCacheOp TNodeWarden::UpdateServiceSet(const NKikimrBlobStor
                             pred = item.GetGroupGeneration() <= it->second->GetGroupGeneration();
                         }
                         if (pred) {
-                            cache->Mutable(i)->CopyFrom(item);
+                            cache->Mutable(i)->CopyFrom(*it->second);
                         }
                     } else {
                         cache->DeleteSubrange(i--, 1);
@@ -179,8 +187,13 @@ TNodeWarden::TWrappedCacheOp TNodeWarden::UpdateServiceSet(const NKikimrBlobStor
             std::map<TVSlotId, const NKikimrBlobStorage::TNodeWardenServiceSet::TVDisk*> vdisks;
             for (const auto& x : newServices.GetVDisks()) {
                 const TVSlotId key(x.GetVDiskLocation());
-                Y_ABORT_UNLESS(!pdisksToDestroy.count({key.NodeId, key.PDiskId}) || x.GetDoDestroy(), "inconsistent ServiceSet");
-                vdisks.emplace(key, pdisksToDestroy.count({key.NodeId, key.PDiskId}) ? nullptr : &x);
+                const bool pdiskDestroyed = pdisksToDestroy.count({key.NodeId, key.PDiskId});
+                const bool vdiskDestroyed = x.GetDoDestroy() ||
+                    (x.HasEntityStatus() && x.GetEntityStatus() == NKikimrBlobStorage::DESTROY);
+                Y_ABORT_UNLESS(!pdiskDestroyed || vdiskDestroyed, "inconsistent ServiceSet");
+                const bool destroy = pdiskDestroyed || vdiskDestroyed;
+                // applyDiff treats nullptr as a tombstone: it removes the matching VDisk from the cache and skips insertion.
+                vdisks.emplace(key, destroy ? nullptr : &x);
             }
             applyDiff(services->MutableVDisks(), vdisks);
         }

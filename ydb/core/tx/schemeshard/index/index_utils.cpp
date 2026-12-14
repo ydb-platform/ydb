@@ -1,11 +1,103 @@
 #include <ydb/core/tx/schemeshard/schemeshard_info_types.h>
+#include <ydb/core/tx/schemeshard/schemeshard_generated_column_utils.h>
 #include <ydb/core/tx/schemeshard/index/index_utils.h>
 
+#include <ydb/core/base/domain.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/persqueue/public/utils.h>
 
 namespace NKikimr {
 namespace NTableIndex {
+
+ui64 GetHnswPostingPartitionLimit(const NSchemeShard::TSubDomainInfo& domain,
+        const NKikimrSchemeOp::TTableDescription& levelTable) {
+    const auto& limits = domain.GetSchemeLimits();
+    const ui64 used = domain.GetShardsInside() - domain.GetBackupShards();
+    const ui64 levelShards = NSchemeShard::TTableInfo::ShardsToCreate(levelTable);
+    if (used >= limits.MaxShards || levelShards >= limits.MaxShards - used) {
+        return 0;
+    }
+    return Min(limits.MaxShardsInPath, limits.MaxShards - used - levelShards);
+}
+
+void ConfigureHnswPostingPartitions(const NSchemeShard::TTableInfo::TPtr& baseTable,
+        const Ydb::Table::KMeansTreeSettings& settings, ui64 maxPartitions,
+        NKikimrSchemeOp::TTableDescription& posting) {
+    if (posting.SplitBoundarySize() || posting.HasUniformPartitionsCount()
+            || !settings.clusters() || !settings.levels() || !settings.settings().vector_dimension()) {
+        return;
+    }
+    ui64 firstLeaf = 1;
+    ui64 leaves = settings.clusters();
+    for (ui32 level = 1; level < settings.levels(); ++level) {
+        if (leaves > (NKMeans::PostingParentFlag - firstLeaf) / settings.clusters()) {
+            return;
+        }
+        firstLeaf += leaves;
+        leaves *= settings.clusters();
+    }
+    if (firstLeaf >= NKMeans::PostingParentFlag || leaves > NKMeans::PostingParentFlag - firstLeaf) {
+        return;
+    }
+    auto* policy = posting.MutablePartitionConfig()->MutablePartitioningPolicy();
+    if (policy->GetMaxPartitionsCount()) {
+        maxPartitions = Min<ui64>(maxPartitions, policy->GetMaxPartitionsCount());
+    }
+    const auto& baseParts = baseTable->GetPartitions();
+    if (baseParts.empty() || !maxPartitions) {
+        return;
+    }
+    // Planning estimate, not a memory grant: scan input, graph vector copies,
+    // links and per-row bookkeeping. Real size/skew is checked after upload.
+    const ui64 bytesPerRow = 3ull * settings.settings().vector_dimension() * sizeof(float)
+        + 512 + 2ull * (settings.settings().has_m() ? settings.settings().m() : 16) * sizeof(ui32) + 64;
+    const ui64 rows = baseTable->GetStats().Aggregated.RowCount;
+    const ui64 bytes = rows > Max<ui64>() / bytesPerRow ? Max<ui64>() : rows * bytesPerRow;
+    const ui64 targetBytes = policy->GetSizeToSplit() ? policy->GetSizeToSplit() : 2_GB;
+    // Keep tiny/unknown tables compact even when the base has many empty
+    // partitions; expose base-shard parallelism once there is useful work.
+    const ui64 parallelParts = rows / baseParts.size() >= 10000 ? baseParts.size() : 1;
+    const ui64 desired = Max<ui64>(parallelParts, Max<ui64>(policy->GetMinPartitionsCount(),
+        bytes ? 1 + (bytes - 1) / targetBytes : 1));
+    // A bounded initial layout; later size splits handle skew and large leaves.
+    constexpr ui64 MaxInitialPartitions = 32;
+    if (policy->GetMinPartitionsCount() > Min(maxPartitions, MaxInitialPartitions)) {
+        return; // Preserve an explicitly requested larger minimum.
+    }
+    const ui64 parts = Min<ui64>(Min(maxPartitions, MaxInitialPartitions), Min<ui64>(desired,
+        leaves > Max<ui64>() / baseParts.size() ? Max<ui64>() : leaves * baseParts.size()));
+    if (parts <= 1) {
+        return;
+    }
+    if (parts <= leaves) {
+        for (ui64 i = 1; i < parts; ++i) {
+            const ui64 parent = NKMeans::SetPostingParentFlag(firstLeaf + leaves / parts * i + leaves % parts * i / parts);
+            posting.AddSplitBoundary()->SetSerializedKeyPrefix(TSerializedCellVec::Serialize({TCell::Make(parent)}));
+        }
+    } else {
+        for (ui64 leaf = 0; leaf < leaves; ++leaf) {
+            const ui64 parent = NKMeans::SetPostingParentFlag(firstLeaf + leaf);
+            if (leaf) {
+                posting.AddSplitBoundary()->SetSerializedKeyPrefix(TSerializedCellVec::Serialize({TCell::Make(parent)}));
+            }
+            const ui64 slices = parts / leaves + (leaf < parts % leaves);
+            for (ui64 slice = 1; slice < slices; ++slice) {
+                const auto& baseEnd = baseParts[slice * baseParts.size() / slices - 1]->EndOfRange;
+                const TSerializedCellVec key(baseEnd);
+                TVector<TCell> cells{TCell::Make(parent)};
+                cells.insert(cells.end(), key.GetCells().begin(), key.GetCells().end());
+                posting.AddSplitBoundary()->SetSerializedKeyPrefix(TSerializedCellVec::Serialize(cells));
+            }
+        }
+    }
+    policy->SetMinPartitionsCount(Max<ui64>(policy->GetMinPartitionsCount(), parts));
+}
+
+bool IsCompactFulltextIndex(NKikimrSchemeOp::EIndexType indexType) {
+    return indexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact
+        || indexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance
+        || indexType == NKikimrSchemeOp::EIndexTypeGlobalJsonCompact;
+}
 
 TIndexObjectCounts GetIndexObjectCounts(const NKikimrSchemeOp::TIndexCreationConfig& indexDesc) {
     TIndexObjectCounts res;
@@ -18,7 +110,8 @@ TIndexObjectCounts GetIndexObjectCounts(const NKikimrSchemeOp::TIndexCreationCon
         case NKikimrSchemeOp::EIndexTypeGlobalAsync:
         case NKikimrSchemeOp::EIndexTypeGlobalUnique:
             break;
-        case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree: {
+        case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
+        case NKikimrSchemeOp::EIndexTypeGlobalHnsw: {
             const bool prefixVectorIndex = indexDesc.GetKeyColumnNames().size() > 1;
             res.IndexTableCount = (prefixVectorIndex ? 3 : 2);
             res.SequenceCount = (prefixVectorIndex ? 1 : 0);
@@ -87,6 +180,27 @@ TIndexColumns ExtractInfo(const NKikimrSchemeOp::TIndexCreationConfig &indexDesc
     return result;
 }
 
+bool IsVirtualGeneratedIndexColumn(const NKikimrSchemeOp::TTableDescription& tableDesc, const TString& columnName) {
+    for (const auto& column : tableDesc.GetColumns()) {
+        if (column.GetName() == columnName) {
+            return column.HasDefaultFromExpression() && !column.GetDefaultFromExpression().GetStored();
+        }
+    }
+    return false;
+}
+
+bool IsVirtualGeneratedIndexColumn(const NSchemeShard::TTableInfo::TPtr& tableInfo, const TString& columnName) {
+    for (const auto& [_, column] : tableInfo->Columns) {
+        if (column.IsDropped()) {
+            continue;
+        }
+        if (column.Name == columnName) {
+            return NSchemeShard::IsVirtualGeneratedColumn(column);
+        }
+    }
+    return false;
+}
+
 TTableColumns ExtractInfo(const NSchemeShard::TTableInfo::TPtr &tableInfo) {
     TTableColumns result;
     for (auto& item: tableInfo->Columns) {
@@ -111,6 +225,21 @@ TTableColumns ExtractInfo(const NSchemeShard::TTableInfo::TPtr &tableInfo) {
     return result;
 }
 
+void FilterIndexTableTierIds(NKikimrSchemeOp::TPartitionConfig& config) {
+    if (!config.HasCompactionPolicy()) {
+        return;
+    }
+    THashSet<ui32> familyIds{0}; // The default family can be implicit.
+    for (const auto& family : config.GetColumnFamilies()) {
+        familyIds.insert(family.GetId());
+    }
+    for (auto& generation : *config.MutableCompactionPolicy()->MutableGeneration()) {
+        if (!familyIds.contains(generation.GetTierId())) {
+            generation.ClearTierId();
+        }
+    }
+}
+
 namespace {
 
 NKikimrSchemeOp::TPartitionConfig PartitionConfigForIndexes(
@@ -120,12 +249,6 @@ NKikimrSchemeOp::TPartitionConfig PartitionConfigForIndexes(
     // KIKIMR-6687
     NKikimrSchemeOp::TPartitionConfig result;
 
-    if (baseTablePartitionConfig.HasNamedCompactionPolicy()) {
-        result.SetNamedCompactionPolicy(baseTablePartitionConfig.GetNamedCompactionPolicy());
-    }
-    if (baseTablePartitionConfig.HasCompactionPolicy()) {
-        result.MutableCompactionPolicy()->CopyFrom(baseTablePartitionConfig.GetCompactionPolicy());
-    }
     // skip optional uint64 FollowerCount = 3;
     if (baseTablePartitionConfig.HasExecutorCacheSize()) {
         result.SetExecutorCacheSize(baseTablePartitionConfig.GetExecutorCacheSize());
@@ -148,18 +271,37 @@ NKikimrSchemeOp::TPartitionConfig PartitionConfigForIndexes(
     if (baseTablePartitionConfig.HasPipelineConfig()) {
         result.MutablePipelineConfig()->CopyFrom(baseTablePartitionConfig.GetPipelineConfig());
     }
-    if (baseTablePartitionConfig.ColumnFamiliesSize()) {
-        // Indexes don't need column families unless it's the default column family
-        for (const auto& family : baseTablePartitionConfig.GetColumnFamilies()) {
-            const bool isDefaultFamily = (
-                (!family.HasId() && !family.HasName()) ||
-                (family.HasId() && family.GetId() == 0) ||
-                (family.HasName() && family.GetName() == "default"));
-            if (isDefaultFamily) {
-                result.AddColumnFamilies()->CopyFrom(family);
-            }
+    for (const auto& family : baseTablePartitionConfig.GetColumnFamilies()) {
+        const bool isDefaultFamily = (
+            (!family.HasId() && !family.HasName()) ||
+            (family.HasId() && family.GetId() == 0) ||
+            (family.HasName() && family.GetName() == "default"));
+        if (isDefaultFamily) {
+            result.AddColumnFamilies()->CopyFrom(family);
         }
     }
+    // Resolve presets before filtering their generation-to-family references.
+    if (indexTableDesc.GetPartitionConfig().HasCompactionPolicy()) {
+        // An explicitly provided impl table compaction policy (e.g. the import keeps erase markers
+        // while the index data is being restored) takes precedence over the base table one
+        result.MutableCompactionPolicy()->CopyFrom(indexTableDesc.GetPartitionConfig().GetCompactionPolicy());
+    } else if (baseTablePartitionConfig.HasNamedCompactionPolicy()) {
+        const auto& name = baseTablePartitionConfig.GetNamedCompactionPolicy();
+        const auto* preset = HasAppData() && !name.empty()
+            ? AppData()->DomainsInfo->NamedCompactionPolicies.FindPtr(name) : nullptr;
+        if (preset) {
+            (*preset)->Serialize(*result.MutableCompactionPolicy());
+        } else {
+            // Keep an unresolved name for normal CREATE validation.
+            result.SetNamedCompactionPolicy(name);
+        }
+    } else if (baseTablePartitionConfig.HasCompactionPolicy()) {
+        result.MutableCompactionPolicy()->CopyFrom(baseTablePartitionConfig.GetCompactionPolicy());
+    } else if (HasAppData()) {
+        // Older tables may have no stored policy. Derive their index from the domain default.
+        AppData()->DomainsInfo->GetDefaultUserTablePolicy()->Serialize(*result.MutableCompactionPolicy());
+    }
+    FilterIndexTableTierIds(result);
     if (baseTablePartitionConfig.HasResourceProfile()) {
         result.SetResourceProfile(baseTablePartitionConfig.GetResourceProfile());
     }
@@ -442,16 +584,8 @@ auto CalcFulltextCompactImplTableDescImpl(
     const TVector<TString>& prefixColumns,
     bool isBuild)
 {
-    // In rowid mode the doc id is the synthetic Uint64 __ydb_row_id (its dense low-bits seq), so the
-    // source table may have any (incl. composite, non-integer) primary key. Otherwise the legacy
-    // single-integer-PK doc id is used and __ydb_max_id inherits that PK's type.
-    const bool useRowId = indexDesc && indexDesc->GetUseRowIdAsDocId();
-
     auto tableColumns = ExtractInfo(baseTable);
     THashSet<TString> indexColumns;
-    if (!useRowId) {
-        Y_ENSURE(tableColumns.Keys.size() == 1);
-    }
     for (const auto & keyColumn: tableColumns.Keys) {
         indexColumns.insert(keyColumn);
     }
@@ -468,6 +602,7 @@ auto CalcFulltextCompactImplTableDescImpl(
         tokenColumnType = textColumnInfo.GetTypeId();
     }
 
+    bool useRowId = !IsSingleIntegerPrimaryKey(tableColumns, baseColumnTypes);
     NScheme::TTypeId idType = useRowId
         ? NScheme::NTypeIds::Uint64
         : baseColumnTypes.at(tableColumns.Keys.at(0)).GetTypeId();
@@ -544,7 +679,7 @@ auto CalcFulltextRowIdSrcImplTableDescImpl(
     const auto& baseTable,
     const NKikimrSchemeOp::TPartitionConfig& baseTablePartitionConfig,
     const THashSet<TString>& indexDataColumns,
-    const TString& indexColumn,
+    const TVector<TString>& indexColumns,
     const NKikimrSchemeOp::TTableDescription& indexTableDesc,
     const NKikimrSchemeOp::TFulltextIndexDescription& indexDesc)
 {
@@ -552,8 +687,10 @@ auto CalcFulltextRowIdSrcImplTableDescImpl(
     // The indexed column is passed explicitly: fulltext builds carry it in the fulltext settings, but JSON
     // builds carry no settings (the column lives in buildInfo.IndexColumns), so we cannot read it here.
     THashSet<TString> valueColumns = indexDataColumns;
-    Y_ENSURE(indexColumn);
-    valueColumns.insert(indexColumn);
+    Y_ENSURE(indexColumns.size());
+    for (auto& indexColumn: indexColumns) {
+        valueColumns.insert(indexColumn);
+    }
 
     NKikimrSchemeOp::TTableDescription implTableDesc;
     implTableDesc.SetName(NTableIndex::ImplTable);
@@ -587,7 +724,18 @@ auto CalcFulltextImplTableDescImpl(
     const TVector<TString>& prefixColumns)
 {
     auto tableColumns = ExtractInfo(baseTable);
-    const bool useRowId = indexDesc.GetUseRowIdAsDocId();
+    TColumnTypes baseColumnTypes;
+    TString error;
+    Y_ENSURE(ExtractTypes(baseTable, baseColumnTypes, error), error);
+    NScheme::TTypeId tokenColumnType;
+    if (indexType == NKikimrSchemeOp::EIndexTypeGlobalJson) {
+        tokenColumnType = NScheme::NTypeIds::String;
+    } else {
+        Y_ENSURE(indexDesc.GetSettings().columns().size() == 1);
+        auto textColumnInfo = baseColumnTypes.at(indexDesc.GetSettings().columns().at(0).column());
+        tokenColumnType = textColumnInfo.GetTypeId();
+    }
+
     THashSet<TString> indexColumns;
     Y_ENSURE(indexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain ||
         indexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance ||
@@ -596,6 +744,7 @@ auto CalcFulltextImplTableDescImpl(
         indexColumns = indexDataColumns;
     }
     TVector<TString> docIdKeys;
+    bool useRowId = !IsSingleIntegerPrimaryKey(tableColumns, baseColumnTypes);
     if (useRowId) {
         docIdKeys.push_back(NFulltext::RowIdColumn);
         indexColumns.insert(NFulltext::RowIdColumn);
@@ -610,18 +759,6 @@ auto CalcFulltextImplTableDescImpl(
     // so the posting key is [prefix..., __ydb_token, doc_id...] with no duplicate key column.
     for (const auto& prefixColumn : prefixColumns) {
         indexColumns.insert(prefixColumn);
-    }
-
-    TColumnTypes baseColumnTypes;
-    TString error;
-    Y_ENSURE(ExtractTypes(baseTable, baseColumnTypes, error), error);
-    NScheme::TTypeId tokenColumnType;
-    if (indexType == NKikimrSchemeOp::EIndexTypeGlobalJson) {
-        tokenColumnType = NScheme::NTypeIds::String;
-    } else {
-        Y_ENSURE(indexDesc.GetSettings().columns().size() == 1);
-        auto textColumnInfo = baseColumnTypes.at(indexDesc.GetSettings().columns().at(0).column());
-        tokenColumnType = textColumnInfo.GetTypeId();
     }
 
     NKikimrSchemeOp::TTableDescription implTableDesc;
@@ -657,13 +794,16 @@ auto CalcFulltextDocsImplTableDescImpl(
     const auto& baseTable,
     const NKikimrSchemeOp::TPartitionConfig& baseTablePartitionConfig,
     const THashSet<TString>& indexDataColumns,
-    const NKikimrSchemeOp::TTableDescription& indexTableDesc,
-    const NKikimrSchemeOp::TFulltextIndexDescription& indexDesc)
+    const NKikimrSchemeOp::TTableDescription& indexTableDesc)
 {
     auto tableColumns = ExtractInfo(baseTable);
-    const bool useRowId = indexDesc.GetUseRowIdAsDocId();
+    TColumnTypes baseColumnTypes;
+    TString error;
+    Y_ENSURE(ExtractTypes(baseTable, baseColumnTypes, error), error);
+
     THashSet<TString> indexColumns = indexDataColumns;
     TVector<TString> docIdKeys;
+    bool useRowId = !IsSingleIntegerPrimaryKey(tableColumns, baseColumnTypes);
     if (useRowId) {
         docIdKeys.push_back(NFulltext::RowIdColumn);
         indexColumns.insert(NFulltext::RowIdColumn);
@@ -732,20 +872,29 @@ auto CalcFulltextDictImplTableDescImpl(
 auto CalcFulltextStatsImplTableDescImpl(
     const auto& baseTable,
     const NKikimrSchemeOp::TPartitionConfig& baseTablePartitionConfig,
-    const NKikimrSchemeOp::TTableDescription& indexTableDesc)
+    const NKikimrSchemeOp::TTableDescription& indexTableDesc,
+    const TVector<TString>& prefixColumns)
 {
     auto tableColumns = ExtractInfo(baseTable);
 
     NKikimrSchemeOp::TTableDescription implTableDesc;
     implTableDesc.SetName(NTableIndex::NFulltext::StatsTable);
     SetImplTablePartitionConfig(baseTablePartitionConfig, indexTableDesc, implTableDesc);
-    {
+
+    if (prefixColumns.size()) {
+        // Key is prefix
+        const THashSet<TString> prefixColumnsSet{prefixColumns.begin(), prefixColumns.end()};
+        FillIndexImplTableColumns(GetColumns(baseTable), prefixColumns, prefixColumnsSet, implTableDesc);
+    } else {
+        // Key is a single unused uint32 __ydb_id column always equal to 0
         auto col = implTableDesc.AddColumns();
         col->SetName(NFulltext::IdColumn);
         col->SetType("Uint32");
         col->SetTypeId(Ydb::Type::UINT32);
         col->SetNotNull(true);
+        implTableDesc.AddKeyColumnNames(NFulltext::IdColumn);
     }
+
     {
         auto col = implTableDesc.AddColumns();
         col->SetName(NFulltext::DocCountColumn);
@@ -760,7 +909,6 @@ auto CalcFulltextStatsImplTableDescImpl(
         col->SetTypeId(NFulltext::DocCountType);
         col->SetNotNull(true);
     }
-    implTableDesc.AddKeyColumnNames(NFulltext::IdColumn);
 
     implTableDesc.SetSystemColumnNamesAllowed(true);
 
@@ -938,42 +1086,40 @@ NKikimrSchemeOp::TTableDescription CalcFulltextRowIdSrcImplTableDesc(
     const NSchemeShard::TTableInfo::TPtr& baseTableInfo,
     const NKikimrSchemeOp::TPartitionConfig& baseTablePartitionConfig,
     const THashSet<TString>& indexDataColumns,
-    const TString& indexColumn,
+    const TVector<TString>& indexColumns,
     const NKikimrSchemeOp::TTableDescription& indexTableDesc,
     const NKikimrSchemeOp::TFulltextIndexDescription& indexDesc)
 {
-    return CalcFulltextRowIdSrcImplTableDescImpl(baseTableInfo, baseTablePartitionConfig, indexDataColumns, indexColumn, indexTableDesc, indexDesc);
+    return CalcFulltextRowIdSrcImplTableDescImpl(baseTableInfo, baseTablePartitionConfig, indexDataColumns, indexColumns, indexTableDesc, indexDesc);
 }
 
 NKikimrSchemeOp::TTableDescription CalcFulltextRowIdSrcImplTableDesc(
     const NKikimrSchemeOp::TTableDescription& baseTableDescr,
     const NKikimrSchemeOp::TPartitionConfig& baseTablePartitionConfig,
     const THashSet<TString>& indexDataColumns,
-    const TString& indexColumn,
+    const TVector<TString>& indexColumns,
     const NKikimrSchemeOp::TTableDescription& indexTableDesc,
     const NKikimrSchemeOp::TFulltextIndexDescription& indexDesc)
 {
-    return CalcFulltextRowIdSrcImplTableDescImpl(baseTableDescr, baseTablePartitionConfig, indexDataColumns, indexColumn, indexTableDesc, indexDesc);
+    return CalcFulltextRowIdSrcImplTableDescImpl(baseTableDescr, baseTablePartitionConfig, indexDataColumns, indexColumns, indexTableDesc, indexDesc);
 }
 
 NKikimrSchemeOp::TTableDescription CalcFulltextDocsImplTableDesc(
     const NSchemeShard::TTableInfo::TPtr& baseTableInfo,
     const NKikimrSchemeOp::TPartitionConfig& baseTablePartitionConfig,
     const THashSet<TString>& indexDataColumns,
-    const NKikimrSchemeOp::TTableDescription& indexTableDesc,
-    const NKikimrSchemeOp::TFulltextIndexDescription& indexDesc)
+    const NKikimrSchemeOp::TTableDescription& indexTableDesc)
 {
-    return CalcFulltextDocsImplTableDescImpl(baseTableInfo, baseTablePartitionConfig, indexDataColumns, indexTableDesc, indexDesc);
+    return CalcFulltextDocsImplTableDescImpl(baseTableInfo, baseTablePartitionConfig, indexDataColumns, indexTableDesc);
 }
 
 NKikimrSchemeOp::TTableDescription CalcFulltextDocsImplTableDesc(
     const NKikimrSchemeOp::TTableDescription& baseTableDescr,
     const NKikimrSchemeOp::TPartitionConfig& baseTablePartitionConfig,
     const THashSet<TString>& indexDataColumns,
-    const NKikimrSchemeOp::TTableDescription& indexTableDesc,
-    const NKikimrSchemeOp::TFulltextIndexDescription& indexDesc)
+    const NKikimrSchemeOp::TTableDescription& indexTableDesc)
 {
-    return CalcFulltextDocsImplTableDescImpl(baseTableDescr, baseTablePartitionConfig, indexDataColumns, indexTableDesc, indexDesc);
+    return CalcFulltextDocsImplTableDescImpl(baseTableDescr, baseTablePartitionConfig, indexDataColumns, indexTableDesc);
 }
 
 NKikimrSchemeOp::TTableDescription CalcFulltextDictImplTableDesc(
@@ -997,17 +1143,136 @@ NKikimrSchemeOp::TTableDescription CalcFulltextDictImplTableDesc(
 NKikimrSchemeOp::TTableDescription CalcFulltextStatsImplTableDesc(
     const NSchemeShard::TTableInfo::TPtr& baseTableInfo,
     const NKikimrSchemeOp::TPartitionConfig& baseTablePartitionConfig,
-    const NKikimrSchemeOp::TTableDescription& indexTableDesc)
+    const NKikimrSchemeOp::TTableDescription& indexTableDesc,
+    const TVector<TString>& prefixColumns)
 {
-    return CalcFulltextStatsImplTableDescImpl(baseTableInfo, baseTablePartitionConfig, indexTableDesc);
+    return CalcFulltextStatsImplTableDescImpl(baseTableInfo, baseTablePartitionConfig, indexTableDesc, prefixColumns);
 }
 
 NKikimrSchemeOp::TTableDescription CalcFulltextStatsImplTableDesc(
     const NKikimrSchemeOp::TTableDescription& baseTableDescr,
     const NKikimrSchemeOp::TPartitionConfig& baseTablePartitionConfig,
-    const NKikimrSchemeOp::TTableDescription& indexTableDesc)
+    const NKikimrSchemeOp::TTableDescription& indexTableDesc,
+    const TVector<TString>& prefixColumns)
 {
-    return CalcFulltextStatsImplTableDescImpl(baseTableDescr, baseTablePartitionConfig, indexTableDesc);
+    return CalcFulltextStatsImplTableDescImpl(baseTableDescr, baseTablePartitionConfig, indexTableDesc, prefixColumns);
+}
+
+TVector<NKikimrSchemeOp::TTableDescription> CalcIndexImplTables(
+    const NKikimrSchemeOp::TTableDescription& baseTable,
+    const NKikimrSchemeOp::TIndexCreationConfig& indexDesc
+) {
+    TVector<NKikimrSchemeOp::TTableDescription> impl;
+    const auto indexType = GetIndexType(indexDesc);
+    const auto& fulltextDesc = indexDesc.GetFulltextIndexDescription();
+    const auto& basePartitionConfig = baseTable.GetPartitionConfig();
+    const auto prefixColumns = GetFulltextPrefixColumns(indexDesc.GetKeyColumnNames());
+    const THashSet<TString> indexDataColumns{indexDesc.GetDataColumnNames().begin(), indexDesc.GetDataColumnNames().end()};
+    const auto baseTableColumns = ExtractInfo(baseTable);
+    const auto indexColumns = ExtractInfo(indexDesc);
+
+    switch (indexType) {
+    case NKikimrSchemeOp::EIndexTypeGlobal:
+    case NKikimrSchemeOp::EIndexTypeGlobalAsync:
+    case NKikimrSchemeOp::EIndexTypeGlobalUnique: {
+        NKikimrSchemeOp::TTableDescription userIndexDesc;
+        if (indexDesc.IndexImplTableDescriptionsSize() == 1) {
+            userIndexDesc = indexDesc.GetIndexImplTableDescriptions(0);
+        }
+        const auto implTableColumns = CalcTableImplDescription(indexType, baseTableColumns, indexColumns);
+        const auto uniqueKeySize = indexType == NKikimrSchemeOp::EIndexTypeGlobalUnique
+            ? static_cast<ui32>(indexDesc.GetKeyColumnNames().size()) : 0;
+        impl.push_back(CalcImplTableDesc(baseTable, implTableColumns, userIndexDesc, uniqueKeySize));
+        break;
+    }
+    case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
+    case NKikimrSchemeOp::EIndexTypeGlobalHnsw: {
+        // Backup metadata can reach this path before index validation. Let the
+        // caller reject materialization when no vector column was specified.
+        if (indexColumns.KeyColumns.empty()) {
+            break;
+        }
+        const bool prefixVectorIndex = indexDesc.GetKeyColumnNames().size() > 1;
+        NKikimrSchemeOp::TTableDescription levelTableDesc, postingTableDesc, prefixTableDesc;
+        if (static_cast<int>(indexDesc.IndexImplTableDescriptionsSize()) == 2 + static_cast<int>(prefixVectorIndex)) {
+            levelTableDesc = indexDesc.GetIndexImplTableDescriptions(NTableIndex::NKMeans::LevelTablePosition);
+            postingTableDesc = indexDesc.GetIndexImplTableDescriptions(NTableIndex::NKMeans::PostingTablePosition);
+            if (prefixVectorIndex) {
+                prefixTableDesc = indexDesc.GetIndexImplTableDescriptions(NTableIndex::NKMeans::PrefixTablePosition);
+            }
+        }
+        auto postingDataColumns = indexDataColumns;
+        if (indexType == NKikimrSchemeOp::EIndexTypeGlobalHnsw) {
+            postingDataColumns.insert(indexColumns.KeyColumns.back());
+        }
+        impl.push_back(CalcVectorKmeansTreeLevelImplTableDesc(basePartitionConfig, levelTableDesc));
+        impl.push_back(CalcVectorKmeansTreePostingImplTableDesc(baseTable, basePartitionConfig, postingDataColumns, postingTableDesc));
+        if (prefixVectorIndex) {
+            const THashSet<TString> prefixKeys{indexDesc.GetKeyColumnNames().begin(), indexDesc.GetKeyColumnNames().end() - 1};
+            const auto implTableColumns = CalcTableImplDescription(indexType, baseTableColumns, indexColumns);
+            impl.push_back(CalcVectorKmeansTreePrefixImplTableDesc(prefixKeys, baseTable, basePartitionConfig, implTableColumns, prefixTableDesc));
+        }
+        break;
+    }
+    case NKikimrSchemeOp::EIndexTypeGlobalJson:
+    case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain: {
+        NKikimrSchemeOp::TTableDescription userIndexDesc;
+        if (indexDesc.IndexImplTableDescriptionsSize() == 1) {
+            userIndexDesc = indexDesc.GetIndexImplTableDescriptions(0);
+        }
+        impl.push_back(CalcFulltextImplTableDesc(
+            baseTable, basePartitionConfig, indexDataColumns, userIndexDesc, fulltextDesc, indexType, prefixColumns));
+        break;
+    }
+    case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance: {
+        NKikimrSchemeOp::TTableDescription userIndexDesc, docsTableDesc, dictTableDesc, statsTableDesc;
+        if (indexDesc.IndexImplTableDescriptionsSize() == 4) {
+            dictTableDesc = indexDesc.GetIndexImplTableDescriptions(NTableIndex::NFulltext::DictTablePosition);
+            docsTableDesc = indexDesc.GetIndexImplTableDescriptions(NTableIndex::NFulltext::DocsTablePosition);
+            statsTableDesc = indexDesc.GetIndexImplTableDescriptions(NTableIndex::NFulltext::StatsTablePosition);
+            userIndexDesc = indexDesc.GetIndexImplTableDescriptions(NTableIndex::NFulltext::PostingTablePosition);
+        }
+        impl.push_back(CalcFulltextImplTableDesc(
+            baseTable, basePartitionConfig, indexDataColumns, userIndexDesc, fulltextDesc, indexType, prefixColumns));
+        impl.push_back(CalcFulltextDocsImplTableDesc(
+            baseTable, basePartitionConfig, indexDataColumns, docsTableDesc));
+        impl.push_back(CalcFulltextDictImplTableDesc(
+            baseTable, basePartitionConfig, dictTableDesc, fulltextDesc));
+        impl.push_back(CalcFulltextStatsImplTableDesc(
+            baseTable, basePartitionConfig, statsTableDesc, prefixColumns));
+        break;
+    }
+    case NKikimrSchemeOp::EIndexTypeGlobalJsonCompact:
+    case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
+    case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance: {
+        NKikimrSchemeOp::TTableDescription userIndexDesc, docsTableDesc, statsTableDesc;
+        if (indexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance) {
+            if (indexDesc.IndexImplTableDescriptionsSize() == 4) {
+                docsTableDesc = indexDesc.GetIndexImplTableDescriptions(NTableIndex::NFulltext::DocsTablePosition);
+                statsTableDesc = indexDesc.GetIndexImplTableDescriptions(NTableIndex::NFulltext::StatsTablePosition);
+                userIndexDesc = indexDesc.GetIndexImplTableDescriptions(NTableIndex::NFulltext::PostingTablePosition);
+            }
+        } else if (indexDesc.IndexImplTableDescriptionsSize() == 1) {
+            userIndexDesc = indexDesc.GetIndexImplTableDescriptions(0);
+        }
+        impl.push_back(CalcFulltextCompactImplTableDesc(
+            baseTable, basePartitionConfig, userIndexDesc, &fulltextDesc, indexType, prefixColumns, false));
+        if (indexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance) {
+            impl.push_back(CalcFulltextDocsImplTableDesc(
+                baseTable, basePartitionConfig, indexDataColumns, docsTableDesc));
+            impl.push_back(CalcFulltextStatsImplTableDesc(
+                baseTable, basePartitionConfig, statsTableDesc, prefixColumns));
+        }
+        break;
+    }
+    case NKikimrSchemeOp::EIndexTypeInvalid:
+    case NKikimrSchemeOp::EIndexTypeLocalBloomFilter:
+    case NKikimrSchemeOp::EIndexTypeLocalBloomNgramFilter:
+    case NKikimrSchemeOp::EIndexTypeLocalMinMax:
+    case NKikimrSchemeOp::EIndexTypeLocalCountMinSketch:
+        break;
+    }
+    return impl;
 }
 
 bool ExtractTypes(const NKikimrSchemeOp::TTableDescription& baseTableDescr, TColumnTypes& columnTypes, TString& explain) {
@@ -1074,6 +1339,12 @@ bool CheckSingleIntegerPrimaryKey(
     }
 
     return true;
+}
+
+bool IsSingleIntegerPrimaryKey(const TTableColumns& baseTableColumns, const TColumnTypes& baseColumnTypes)
+{
+    return baseTableColumns.Keys.size() == 1 &&
+        IsIntegerPrimaryKeyType(baseColumnTypes.at(baseTableColumns.Keys[0]).GetTypeId());
 }
 
 TFulltextRowIdClassification ClassifyFulltextRowId(

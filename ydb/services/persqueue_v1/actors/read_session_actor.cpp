@@ -1,10 +1,10 @@
 #include "read_session_actor.h"
 
-
 #include "helpers.h"
 #include "read_init_auth_actor.h"
 
 #include <ydb/core/persqueue/public/constants.h>
+#include <ydb/core/persqueue/public/metrics/metrics.h>
 #include <ydb/library/persqueue/topic_parser/counters.h>
 
 #include <library/cpp/protobuf/util/repeated_field_utils.h>
@@ -15,8 +15,6 @@
 
 #include <utility>
 
-#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::PQ_READ_PROXY
-
 namespace NKikimr::NGRpcProxy::V1 {
 
 using namespace NKikimrClient;
@@ -25,14 +23,15 @@ using namespace PersQueue::V1;
 
 // TODO: add here tracking of bytes in/out
 
-template <bool UseMigrationProtocol>
-TReadSessionActor<UseMigrationProtocol>::TReadSessionActor(
+template <EProtocol Protocol>
+TReadSessionActor<Protocol>::TReadSessionActor(
         TEvStreamReadRequest* request, const ui64 cookie,
         const TActorId& schemeCache, const TActorId& newSchemeCache,
         TIntrusivePtr<NMonitoring::TDynamicCounters> counters,
         const TMaybe<TString> clientDC,
         const NPersQueue::TTopicsListController& topicsHandler)
-    : TRlHelpers({}, request, READ_BLOCK_SIZE, false)
+    : TBase(NKikimrServices::PQ_READ_PROXY)
+    , TRlHelpers({}, request, READ_BLOCK_SIZE, false)
     , Request(request)
     , ClientDC(clientDC.GetOrElse("other"))
     , StartTimestamp(TInstant::Now())
@@ -68,10 +67,13 @@ TReadSessionActor<UseMigrationProtocol>::TReadSessionActor(
     if (auto value = Request->GetPeerMetaValues(NYdb::YDB_SDK_BUILD_INFO_HEADER)) {
         SdkBuildInfo = *value;
     }
+    if (auto value = Request->GetPeerMetaValues("x-ydb-supports-replication-messages")) {
+        SupportsReplicationMessages = *value == "true";
+    }
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Bootstrap(const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Bootstrap(const TActorContext& ctx) {
     if (!AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()) {
         ++(*GetServiceCounters(Counters, "pqproxy|readSession")
            ->GetNamedCounter("sensor", "SessionsCreatedTotal", true));
@@ -83,21 +85,19 @@ void TReadSessionActor<UseMigrationProtocol>::Bootstrap(const TActorContext& ctx
     }
 
     StartTime = ctx.Now();
-    this->Become(&TReadSessionActor<UseMigrationProtocol>::TThis::StateFunc);
+    this->Become(&TReadSessionActor<Protocol>::TThis::StateFunc);
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(typename IContext::TEvNotifiedWhenDone::TPtr&, const TActorContext& ctx) {
-    YDB_LOG_INFO_CTX(ctx, "Grpc closed",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX});
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(typename IContext::TEvNotifiedWhenDone::TPtr&, const TActorContext& ctx) {
+    LOG_I("Grpc closed");
     Die(ctx);
 }
 
-template <bool UseMigrationProtocol>
-bool TReadSessionActor<UseMigrationProtocol>::ReadFromStreamOrDie(const TActorContext& ctx) {
+template <EProtocol Protocol>
+bool TReadSessionActor<Protocol>::ReadFromStreamOrDie(const TActorContext& ctx) {
     if (!Request->Read()) {
-        YDB_LOG_INFO_CTX(ctx, "Grpc read failed at start",
-            {"PQLOGPREFIX", PQ_LOG_PREFIX});
+        LOG_I("Grpc read failed at start");
         Die(ctx);
         return false;
     }
@@ -105,11 +105,11 @@ bool TReadSessionActor<UseMigrationProtocol>::ReadFromStreamOrDie(const TActorCo
     return true;
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(typename IContext::TEvReadFinished::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(typename IContext::TEvReadFinished::TPtr& ev, const TActorContext& ctx) {
     auto& request = ev->Get()->Record;
 
-    if constexpr (UseMigrationProtocol) {
+    if constexpr (Protocol == EProtocol::PQv1) {
         const auto token = request.token();
         request.set_token("");
 
@@ -118,27 +118,25 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(typename IContext::TEvReadF
         }
     }
 
-    YDB_LOG_DEBUG_CTX(ctx, "Grpc read done",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+    LOG_D("Grpc read done",
         {"success", ev->Get()->Success},
         {"data", request});
 
     if (!ev->Get()->Success) {
-        YDB_LOG_INFO_CTX(ctx, "Grpc read failed",
-            {"PQLOGPREFIX", PQ_LOG_PREFIX});
+        LOG_I("Grpc read failed");
         ctx.Send(ctx.SelfID, new TEvPQProxy::TEvDone());
         return;
     }
 
     auto getAssignId = [](auto& request) {
-        if constexpr (UseMigrationProtocol) {
+        if constexpr (Protocol == EProtocol::PQv1) {
             return request.assign_id();
         } else {
             return request.partition_session_id();
         }
     };
 
-    if constexpr (UseMigrationProtocol) {
+    if constexpr (Protocol == EProtocol::PQv1) {
         switch (request.request_case()) {
             case TClientMessage::kInitRequest: {
                 return (void)ctx.Send(ctx.SelfID, new TEvReadInit(request, Request->GetPeerName()));
@@ -294,8 +292,8 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(typename IContext::TEvReadF
     }
 }
 
-template <bool UseMigrationProtocol>
-bool TReadSessionActor<UseMigrationProtocol>::WriteToStreamOrDie(const TActorContext& ctx, TServerMessage&& response, bool finish) {
+template <EProtocol Protocol>
+bool TReadSessionActor<Protocol>::WriteToStreamOrDie(const TActorContext& ctx, TServerMessage&& response, bool finish) {
     const ui64 sz = response.ByteSize();
     ActiveWrites.push(sz);
 
@@ -313,27 +311,25 @@ bool TReadSessionActor<UseMigrationProtocol>::WriteToStreamOrDie(const TActorCon
     }
 
     if (!res) {
-        YDB_LOG_INFO_CTX(ctx, "Grpc write failed at start",
-            {"PQLOGPREFIX", PQ_LOG_PREFIX});
+        LOG_I("Grpc write failed at start");
         Die(ctx);
     }
 
     return res;
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(typename IContext::TEvWriteFinished::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(typename IContext::TEvWriteFinished::TPtr& ev, const TActorContext& ctx) {
     if (!ev->Get()->Success) {
-        YDB_LOG_INFO_CTX(ctx, "Grpc write failed",
-            {"PQLOGPREFIX", PQ_LOG_PREFIX});
+        LOG_I("Grpc write failed");
         return Die(ctx);
     }
 
-    AFL_ENSURE(!ActiveWrites.empty());
+    YDB_LOG_ENSURE(!ActiveWrites.empty());
     const auto sz = ActiveWrites.front();
     ActiveWrites.pop();
 
-    AFL_ENSURE(BytesInflight_ >= sz);
+    YDB_LOG_ENSURE(BytesInflight_ >= sz);
     BytesInflight_ -= sz;
     if (BytesInflight) {
         (*BytesInflight) -= sz;
@@ -342,8 +338,13 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(typename IContext::TEvWrite
     ProcessReads(ctx);
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Die(const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Die(const TActorContext& ctx) {
+    if (Dead) {
+        return;
+    }
+    Dead = true;
+
     if (AuthInitActor) {
         ctx.Send(AuthInitActor, new TEvents::TEvPoisonPill());
     }
@@ -356,7 +357,7 @@ void TReadSessionActor<UseMigrationProtocol>::Die(const TActorContext& ctx) {
         if (!info.Released) {
             // TODO: counters
             auto it = TopicCounters.find(info.Topic->GetInternalName());
-            AFL_ENSURE(it != TopicCounters.end());
+            YDB_LOG_ENSURE(it != TopicCounters.end());
             it->second.PartitionsInfly.Dec();
             it->second.PartitionsReleased.Inc();
             if (info.Releasing) {
@@ -386,18 +387,16 @@ void TReadSessionActor<UseMigrationProtocol>::Die(const TActorContext& ctx) {
         Request->AuditLogRequestEnd(Ydb::StatusIds::SUCCESS);
     }
 
-    YDB_LOG_INFO_CTX(ctx, "Is DEAD",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX});
+    LOG_I("Is DEAD");
     ctx.Send(GetPQReadServiceActorID(), new TEvPQProxy::TEvSessionDead(Cookie));
-    TRlHelpers::PassAway(TActorBootstrapped<TReadSessionActor>::SelfId());
-    TActorBootstrapped<TReadSessionActor>::Die(ctx);
+    TRlHelpers::PassAway(TBase::SelfId());
+    TBase::Die(ctx);
 }
 
-template <bool UseMigrationProtocol>
-bool TReadSessionActor<UseMigrationProtocol>::OnUnhandledException(const std::exception& exc) {
+template <EProtocol Protocol>
+bool TReadSessionActor<Protocol>::OnUnhandledException(const std::exception& exc) {
     auto ctx = *NActors::TlsActivationContext;
-    YDB_LOG_CRIT_CTX(ctx, "Unhandled exception",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+    LOG_C("Unhandled exception",
         {"typeName", TypeName(exc)},
         {"exception", exc.what()},
         {"backTrace", TBackTrace::FromCurrentException().PrintToString()});
@@ -407,23 +406,23 @@ bool TReadSessionActor<UseMigrationProtocol>::OnUnhandledException(const std::ex
     return true;
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvDone::TPtr&, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvDone::TPtr&, const TActorContext& ctx) {
     CloseSession(PersQueue::ErrorCode::OK, "reads done signal, closing everything", ctx);
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvCloseSession::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvCloseSession::TPtr& ev, const TActorContext& ctx) {
     CloseSession(ev->Get()->ErrorCode, ev->Get()->Reason, ctx);
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvDieCommand::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvDieCommand::TPtr& ev, const TActorContext& ctx) {
     CloseSession(ev->Get()->ErrorCode, ev->Get()->Reason, ctx);
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvCommitCookie::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvCommitCookie::TPtr& ev, const TActorContext& ctx) {
     RequestNotChecked = true;
 
     auto it = Partitions.find(ev->Get()->AssignId);
@@ -442,8 +441,8 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvCommitCookie
     ctx.Send(it->second.Actor, new TEvPQProxy::TEvCommitCookie(ev->Get()->AssignId, std::move(ev->Get()->CommitInfo)));
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvCommitRange::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvCommitRange::TPtr& ev, const TActorContext& ctx) {
     RequestNotChecked = true;
 
     auto it = Partitions.find(ev->Get()->AssignId);
@@ -468,8 +467,8 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvCommitRange:
     ctx.Send(it->second.Actor, new TEvPQProxy::TEvCommitRange(ev->Get()->AssignId, std::move(ev->Get()->CommitInfo)));
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvAuth::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvAuth::TPtr& ev, const TActorContext& ctx) {
     const auto& auth = ev->Get()->Auth;
     if (!auth.empty() && auth != Auth) {
         Auth = auth;
@@ -477,8 +476,8 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvAuth::TPtr& 
     }
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvDirectReadAck::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvDirectReadAck::TPtr& ev, const TActorContext& ctx) {
     auto it = Partitions.find(ev->Get()->AssignId);
     if (it == Partitions.end()) {
         // do nothing - already released partition
@@ -487,8 +486,7 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvDirectReadAc
 
     auto directReadId = ev->Get()->DirectReadId;
 
-    YDB_LOG_DEBUG_CTX(ctx, "Got DirectReadAck from client",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+    LOG_D("Got DirectReadAck from client",
         {"partition", it->second.Partition},
         {"directReadId", directReadId},
         {"bytesInflight", BytesInflight_});
@@ -509,8 +507,8 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvDirectReadAc
     ProcessReads(ctx);
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::ProcessDirectReads(TPartitionsMap::iterator it, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::ProcessDirectReads(TPartitionsMap::iterator it, const TActorContext& ctx) {
     auto& pendingAcks = it->second.PendingDirectReadAcks;
     auto& directReads = it->second.DirectReads;
     while (!pendingAcks.empty()) {
@@ -520,8 +518,7 @@ void TReadSessionActor<UseMigrationProtocol>::ProcessDirectReads(TPartitionsMap:
             return;
         }
 
-        YDB_LOG_DEBUG_CTX(ctx, "Processing direct read ack",
-            {"PQLOGPREFIX", PQ_LOG_PREFIX},
+        LOG_D("Processing direct read ack",
             {"directReadId", directReadId});
         pendingAcks.pop();
         BytesInflight_ -= drIt->second.ByteSize;
@@ -534,24 +531,58 @@ void TReadSessionActor<UseMigrationProtocol>::ProcessDirectReads(TPartitionsMap:
 
         ctx.Send(it->second.Actor, new TEvPQProxy::TEvDirectReadAck(assignId, directReadId));
     }
+
+    // All in-flight direct reads are acked: flush the deferred window-exhausted
+    // end_partition_session (if any) so the client stops the partition session
+    // only after it has received every data batch.
+    SendWindowExhaustedIfNeeded(it, ctx);
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvStartRead::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::SendWindowExhaustedIfNeeded(TPartitionsMap::iterator it, const TActorContext& ctx) {
+    auto& partitionInfo = it->second;
+    if (!partitionInfo.WindowExhausted || !partitionInfo.DirectReads.empty()) {
+        return;
+    }
+
+    partitionInfo.WindowExhausted = false;
+
+    if (partitionInfo.Releasing || partitionInfo.ReleaseSent) {
+        // The partition is already being released: a stop_partition_session
+        // request is on its way to the client (or the partition was never
+        // announced to it). The stop is the authoritative teardown signal,
+        // so a separate end_partition_session would be redundant and could
+        // arrive out of order with it.
+        return;
+    }
+
+    if constexpr (Protocol == EProtocol::Topic) {
+        TServerMessage result;
+        result.set_status(Ydb::StatusIds::SUCCESS);
+        auto* r = result.mutable_end_partition_session();
+        r->set_partition_session_id(partitionInfo.Partition.AssignId);
+
+        LOG_I("Sending to client end partition stream event (max_offset reached, direct reads drained)");
+        SendControlMessage(partitionInfo.Partition, std::move(result), ctx);
+    }
+
+    partitionInfo.WindowExhaustedSent = true;
+}
+
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvStartRead::TPtr& ev, const TActorContext& ctx) {
     RequestNotChecked = true;
 
     auto it = Partitions.find(ev->Get()->AssignId);
     if (it == Partitions.end() || it->second.Releasing) {
         // do nothing - already released partition
-        YDB_LOG_WARN_CTX(ctx, "Got irrelevant StartRead from client",
-            {"PQLOGPREFIX", PQ_LOG_PREFIX},
+        LOG_W("Got irrelevant StartRead from client",
             {"partition", ev->Get()->AssignId},
             {"offset", ev->Get()->ReadOffset});
         return;
     }
 
-    YDB_LOG_INFO_CTX(ctx, "Got StartRead from client",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+    LOG_I("Got StartRead from client",
         {"partition", it->second.Partition},
         {"readOffset", ev->Get()->ReadOffset},
         {"commitOffset", ev->Get()->CommitOffset},
@@ -564,8 +595,8 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvStartRead::T
     ));
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvReleased::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvReleased::TPtr& ev, const TActorContext& ctx) {
     RequestNotChecked = true;
 
     auto it = Partitions.find(ev->Get()->AssignId);
@@ -575,8 +606,7 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvReleased::TP
 
     auto& partitionInfo = it->second;
 
-    YDB_LOG_INFO_CTX(ctx, "Got Released from client",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+    LOG_I("Got Released from client",
         {"partition", partitionInfo.Partition});
 
     if (!partitionInfo.LockSent) {
@@ -599,10 +629,12 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvReleased::TP
                 return CloseSession(PersQueue::ErrorCode::BAD_REQUEST, TStringBuilder()
                     << "releasing partition, but not all direct reads are done " << partitionInfo.Partition, ctx);
             }
-            SendReleaseSignal(it->second, true, ctx);
+            if (!SendReleaseSignal(partitionInfo, true, ctx)) {
+                return;
+            }
         }
     } else {
-        AFL_ENSURE(DirectRead);
+        YDB_LOG_ENSURE(DirectRead);
         if (!partitionInfo.Stopping) {
             return CloseSession(PersQueue::ErrorCode::BAD_REQUEST, TStringBuilder()
                 << "release of partition that is not requested is forbiden for " << partitionInfo.Partition, ctx);
@@ -614,8 +646,8 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvReleased::TP
     ReleasePartition(it, true, ctx);
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvGetStatus::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvGetStatus::TPtr& ev, const TActorContext& ctx) {
     auto it = Partitions.find(ev->Get()->AssignId);
     if (it == Partitions.end() || it->second.Releasing) {
         // Ignore request - client asking status after releasing of partition.
@@ -625,17 +657,17 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvGetStatus::T
     ctx.Send(it->second.Actor, new TEvPQProxy::TEvGetStatus(ev->Get()->AssignId));
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::DropPartition(TPartitionsMapIterator& it, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::DropPartition(TPartitionsMapIterator& it, const TActorContext& ctx) {
     ctx.Send(it->second.Actor, new TEvents::TEvPoisonPill());
 
     bool res = ActualPartitionActors.erase(it->second.Actor);
-    AFL_ENSURE(res);
+    YDB_LOG_ENSURE(res);
 
     if (--NumPartitionsFromTopic[it->second.Topic->GetInternalName()] == 0) {
         // TODO: counters
         res = TopicCounters.erase(it->second.Topic->GetInternalName());
-        AFL_ENSURE(res);
+        YDB_LOG_ENSURE(res);
     }
 
     if (SessionsActive) {
@@ -648,7 +680,7 @@ void TReadSessionActor<UseMigrationProtocol>::DropPartition(TPartitionsMapIterat
             (*BytesInflight) -= dr.ByteSize;
         }
 
-        AFL_ENSURE((ui64)readId > it->second.MaxProcessedDirectReadId);
+        YDB_LOG_ENSURE((ui64)readId > it->second.MaxProcessedDirectReadId);
         ReadSizeBudget += dr.ByteSize; // bring back all not performed reads in budget
     }
 
@@ -663,8 +695,8 @@ void TReadSessionActor<UseMigrationProtocol>::DropPartition(TPartitionsMapIterat
     ProcessReads(ctx);
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvCommitDone::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvCommitDone::TPtr& ev, const TActorContext& ctx) {
     if (!ActualPartitionActors.contains(ev->Sender)) {
         return;
     }
@@ -679,7 +711,7 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvCommitDone::
     }
 
     auto& partition = partitionIt->second;
-    AFL_ENSURE(partition.Offset < msg->Offset);
+    YDB_LOG_ENSURE(partition.Offset < msg->Offset);
     partition.NextRanges.EraseInterval(partition.Offset, msg->Offset);
 
     if (msg->StartCookie == Max<ui64>()) { // means commit at start
@@ -690,7 +722,7 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvCommitDone::
     result.set_status(Ydb::StatusIds::SUCCESS);
 
     if (!RangesMode) {
-        if constexpr (UseMigrationProtocol) {
+        if constexpr (Protocol == EProtocol::PQv1) {
             for (ui64 i = msg->StartCookie; i <= msg->LastCookie; ++i) {
                 auto c = result.mutable_committed()->add_cookies();
                 c->set_partition_cookie(i);
@@ -699,10 +731,12 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvCommitDone::
                 partition.ReadIdCommitted = i;
             }
         } else { // commit on cookies not supported in this case
-            AFL_ENSURE(false);
+            YDB_LOG_ENSURE(false,
+                {"reason", "cookie commits not supported"},
+                {"protocol", static_cast<int>(Protocol)});
         }
     } else {
-        if constexpr (UseMigrationProtocol) {
+        if constexpr (Protocol == EProtocol::PQv1) {
             auto c = result.mutable_committed()->add_offset_ranges();
             c->set_assign_id(msg->AssignId);
             c->set_start_offset(partition.Offset);
@@ -718,8 +752,7 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvCommitDone::
     partition.EndOffset = msg->EndOffset;
     partition.ReadingFinished = msg->ReadingFinishedSent;
 
-    YDB_LOG_DEBUG_CTX(ctx, "Replying for commits",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+    LOG_D("Replying for commits",
         {"assignId", msg->AssignId},
         {"from", msg->StartCookie},
         {"to", msg->LastCookie},
@@ -731,8 +764,8 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvCommitDone::
     NotifyChildren(partition, ctx);
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::NotifyChildren(const TPartitionActorInfo& partition, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::NotifyChildren(const TPartitionActorInfo& partition, const TActorContext& ctx) {
     if (partition.IsLastOffsetCommitted()) {
         auto topicName = partition.Topic->GetInternalName();
         auto topicIt = Topics.find(partition.Topic->GetInternalName());
@@ -747,7 +780,7 @@ void TReadSessionActor<UseMigrationProtocol>::NotifyChildren(const TPartitionAct
         if (!directChildren.empty()) {
             for (auto& [_, actorInfo]: Partitions) {
                 for (auto& child: directChildren) {
-                    if (actorInfo.Partition.Partition == child->Id) {
+                    if (actorInfo.Partition.Partition == child->Id && actorInfo.Topic->GetInternalName() == topicName) {
                         ctx.Send(actorInfo.Actor, new TEvPQProxy::TEvParentCommitedToFinish(partition.Partition.Partition));
                     }
                 }
@@ -756,8 +789,8 @@ void TReadSessionActor<UseMigrationProtocol>::NotifyChildren(const TPartitionAct
     }
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvReadSessionStatus::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvReadSessionStatus::TPtr& ev, const TActorContext& ctx) {
     auto result = MakeHolder<TEvPQProxy::TEvReadSessionStatusResponse>();
 
     for (const auto& [_, info] : Partitions) {
@@ -782,8 +815,14 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvReadSessionS
     ctx.Send(ev->Sender, result.Release());
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(typename TEvReadInit::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(typename TEvReadInit::TPtr& ev, const TActorContext& ctx) {
+    if constexpr (Protocol == EProtocol::Topic) {
+        for (const auto& settings : ev->Get()->Request.init_request().topics_read_settings()) {
+            Request->CountResourcePath(settings.path());
+        }
+    }
+
     if (!Topics.empty()) {
         return CloseSession(PersQueue::ErrorCode::BAD_REQUEST, "got second init request", ctx);
     }
@@ -818,7 +857,7 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(typename TEvReadInit::TPtr&
 
     PeerName = ev->Get()->PeerName;
 
-    if constexpr (UseMigrationProtocol) {
+    if constexpr (Protocol == EProtocol::PQv1) {
         RangesMode = init.ranges_mode();
         MaxReadMessagesCount = NormalizeMaxReadMessagesCount(init.read_params().max_read_messages_count());
         PartitionMaxInFlightBytes = 0;
@@ -851,16 +890,18 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(typename TEvReadInit::TPtr&
     }
 
 
-    auto getTopicPath = [](const auto& settings) {
-        if constexpr (UseMigrationProtocol) {
+    auto getTopicPath = [&](const auto& settings) {
+        if constexpr (Protocol == EProtocol::PQv1) {
             return settings.topic();
         } else {
-            return settings.path();
+            return TopicsHandler.GetConverterFactory()->GetNoDCMode()
+                ? Request->NormalizePath(settings.path())
+                : TString(settings.path());
         }
     };
 
     auto getReadFrom = [](const auto& settings) {
-        if constexpr (UseMigrationProtocol) {
+        if constexpr (Protocol == EProtocol::PQv1) {
             return settings.start_from_written_at_ms();
         } else {
             return ::google::protobuf::util::TimeUtil::TimestampToMilliseconds(settings.read_from());
@@ -888,27 +929,36 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(typename TEvReadInit::TPtr&
                 "unauthenticated access is forbidden, please provide credentials", ctx);
         }
     } else {
-        AFL_ENSURE(Request->GetYdbToken());
+        YDB_LOG_ENSURE(Request->GetYdbToken());
         Auth = *(Request->GetYdbToken());
         Token = new NACLib::TUserToken(Request->GetSerializedToken());
     }
 
-    TopicsList = TopicsHandler.GetReadTopicsList(TopicsToResolve, ReadOnlyLocal, database);
+    TopicsList = TopicsHandler.GetReadTopicsList(TopicsToResolve, ReadOnlyLocal, database,
+        Protocol == EProtocol::Topic && AppData(ctx)->FeatureFlags.GetEnableRelativePaths());
 
     if (!TopicsList.IsValid) {
         return CloseSession(PersQueue::ErrorCode::BAD_REQUEST, TopicsList.Reason, ctx);
     }
 
     for (const auto& topic : init.topics_read_settings()) {
-        auto it = TopicsList.ClientTopics.find(getTopicPath(topic));
+        const TString path = getTopicPath(topic);
+        auto it = TopicsList.ClientTopics.find(path);
         if (it == TopicsList.ClientTopics.end()) {
             return CloseSession(PersQueue::ErrorCode::ACCESS_DENIED,
-                TStringBuilder() << "unknown topic " << getTopicPath(topic), ctx);
+                TStringBuilder() << "unknown topic " << path, ctx);
         }
 
         for (const auto& converter : it->second) {
             const auto internalName = converter->GetOriginalPath();
-            if constexpr (UseMigrationProtocol) {
+            if constexpr (Protocol != EProtocol::PQv1) {
+                auto [alias, inserted] = AliasedTopicPaths.emplace(internalName,
+                    TStringBuf(topic.path()).StartsWith('/') && topic.path() != path ? TString(topic.path()) : TString());
+                if (!inserted && alias->second != topic.path()) {
+                    alias->second.clear(); // Ambiguous request: keep the existing response path.
+                }
+            }
+            if constexpr (Protocol == EProtocol::PQv1) {
                 for (const i64 pg : topic.partition_group_ids()) {
                     if (pg <= 0) {
                         return CloseSession(PersQueue::ErrorCode::BAD_REQUEST,
@@ -946,8 +996,7 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(typename TEvReadInit::TPtr&
         }
     }
 
-    YDB_LOG_INFO_CTX(ctx, "Read init",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+    LOG_I("Read init",
         {"from", PeerName},
         {"request", ev->Get()->Request});
 
@@ -966,27 +1015,27 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(typename TEvReadInit::TPtr&
     }
 }
 
-template<bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::SetupBytesReadByUserAgentCounter() {
-    static constexpr auto protocol = UseMigrationProtocol ? "pqv1" : "topic";
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::SetupBytesReadByUserAgentCounter() {
+    static constexpr auto protocol = Protocol == EProtocol::PQv1 ? "pqv1" : "topic";
     BytesReadByUserAgent = GetServiceCounters(Counters, "pqproxy|userAgents", false)
         ->GetSubgroup("host", "")
         ->GetSubgroup("protocol", protocol)
-        ->GetSubgroup("consumer", ClientPath)
+        ->GetSubgroup("consumer", ReadWithoutConsumer ? ClientPath : NPQ::MetricsConsumerName(ClientId))
         ->GetSubgroup("sdk_build_info", CleanupCounterValueString(SdkBuildInfo))
         ->GetSubgroup("user_agent", DropUserAgentSuffix(CleanupCounterValueString(UserAgent)))
         ->GetExpiringNamedCounter("sensor", "BytesReadByUserAgent", true);
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::SetupCounters() {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::SetupCounters() {
     if (SessionsCreated) {
         return;
     }
 
     auto subGroup = GetServiceCounters(Counters, "pqproxy|readSession");
     if (!ReadWithoutConsumer) {
-        subGroup = subGroup->GetSubgroup("Client", ClientId)->GetSubgroup("ConsumerPath", ClientPath);
+        subGroup = subGroup->GetSubgroup("Client", ClientId)->GetSubgroup("ConsumerPath", NPQ::MetricsConsumerName(ClientId));
     }
     const TString name = "sensor";
 
@@ -1011,14 +1060,14 @@ void TReadSessionActor<UseMigrationProtocol>::SetupCounters() {
     SetupBytesReadByUserAgentCounter();
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::SetupTopicCounters(const NPersQueue::TTopicConverterPtr& topic) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::SetupTopicCounters(const NPersQueue::TTopicConverterPtr& topic) {
     auto& topicCounters = TopicCounters[topic->GetInternalName()];
     auto subGroup = GetServiceCounters(Counters, "pqproxy|readSession");
     auto aggr = NPersQueue::GetLabels(topic);
     TVector<std::pair<TString, TString>> cons;
     if (!ReadWithoutConsumer) {
-        cons = {{"Client", ClientId}, {"ConsumerPath", ClientPath}};
+        cons = {{"Client", ClientId}, {"ConsumerPath", NPQ::MetricsConsumerName(ClientId)}};
     }
 
     topicCounters.PartitionsLocked       = NPQ::TMultiCounter(subGroup, aggr, cons, {"PartitionsLocked"}, true);
@@ -1037,15 +1086,15 @@ void TReadSessionActor<UseMigrationProtocol>::SetupTopicCounters(const NPersQueu
     SetupBytesReadByUserAgentCounter();
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::SetupTopicCounters(const NPersQueue::TTopicConverterPtr& topic,
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::SetupTopicCounters(const NPersQueue::TTopicConverterPtr& topic,
         const TString& cloudId, const TString& dbId, const TString& dbPath, const bool isServerless, const TString& folderId)
 {
     auto& topicCounters = TopicCounters[topic->GetInternalName()];
     auto subGroup = NPersQueue::GetCountersForTopic(Counters, isServerless);
     auto subgroups = NPersQueue::GetSubgroupsForTopic(topic, cloudId, dbId, dbPath, folderId);
     if (!ReadWithoutConsumer)
-        subgroups.push_back({"consumer", ClientPath});
+        subgroups.push_back({"consumer", NPQ::MetricsConsumerName(ClientId)});
 
     topicCounters.PartitionsLocked       = NPQ::TMultiCounter(subGroup, {}, subgroups, {"api.grpc.topic.stream_read.partition_session.started"}, true, "name");
     topicCounters.PartitionsReleased     = NPQ::TMultiCounter(subGroup, {}, subgroups, {"api.grpc.topic.stream_read.partition_session.stopped"}, true, "name");
@@ -1062,10 +1111,9 @@ void TReadSessionActor<UseMigrationProtocol>::SetupTopicCounters(const NPersQueu
     SetupBytesReadByUserAgentCounter();
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvAuthResultOk::TPtr& ev, const TActorContext& ctx) {
-    YDB_LOG_INFO_CTX(ctx, "Auth ok",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvAuthResultOk::TPtr& ev, const TActorContext& ctx) {
+    LOG_I("Auth ok",
         {"topics", ev->Get()->TopicAndTablets.size()},
         {"initDone", InitDone});
 
@@ -1099,7 +1147,25 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvAuthResultOk
             }
         }
         for (const auto& [name, t] : ev->Get()->TopicAndTablets) { // TODO: return something from Init and Auth Actor (Full Path - ?)
+            if (const auto error = NPQ::GetWriteModeError(t.WriteMode)) {
+                CloseSession(ConvertOldCode(error->Code), error->Reason, ctx);
+                return;
+            }
+
             auto internalName = t.TopicNameConverter->GetInternalName();
+            if constexpr (Protocol != EProtocol::PQv1) {
+                auto it = AliasedTopicPaths.find(name);
+                if (it != AliasedTopicPaths.end() && name != internalName) {
+                    auto value = std::move(it->second);
+                    AliasedTopicPaths.erase(it);
+                    auto [alias, inserted] = AliasedTopicPaths.emplace(internalName, TString());
+                    if (inserted) {
+                        alias->second = std::move(value);
+                    } else if (alias->second != value) {
+                        alias->second.clear();
+                    }
+                }
+            }
             {
                 auto it = TopicGroups.find(name);
                 if (it != TopicGroups.end()) {
@@ -1138,7 +1204,7 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvAuthResultOk
         }
 
         if (IsQuotaRequired()) {
-            AFL_ENSURE(MaybeRequestQuota(1, EWakeupTag::RlInit, ctx));
+            YDB_LOG_ENSURE(MaybeRequestQuota(1, EWakeupTag::RlInit, ctx));
         } else  if (!InitSession(ctx)) {
             return;
         }
@@ -1163,8 +1229,8 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvAuthResultOk
     }
 }
 
-template <bool UseMigrationProtocol>
-bool TReadSessionActor<UseMigrationProtocol>::InitSession(const TActorContext& ctx) {
+template <EProtocol Protocol>
+bool TReadSessionActor<Protocol>::InitSession(const TActorContext& ctx) {
     TServerMessage result;
     result.set_status(Ydb::StatusIds::SUCCESS);
 
@@ -1182,7 +1248,7 @@ bool TReadSessionActor<UseMigrationProtocol>::InitSession(const TActorContext& c
             holder->PipeClient = CreatePipeClient(holder->TabletID, ctx);
         }
 
-        AFL_ENSURE(holder->FullConverter);
+        YDB_LOG_ENSURE(holder->FullConverter);
         auto it = TopicGroups.find(holder->FullConverter->GetInternalName());
         if (it != TopicGroups.end()) {
             holder->Groups = it->second;
@@ -1222,8 +1288,8 @@ bool TReadSessionActor<UseMigrationProtocol>::InitSession(const TActorContext& c
     return true;
 }
 
-template <bool UseMigrationProtocol>
-bool TReadSessionActor<UseMigrationProtocol>::SendLockPartitionToSelf(ui32 partitionId, TString topicName, const TTopicHolder::TPtr& topic, const TActorContext& ctx) {
+template <EProtocol Protocol>
+bool TReadSessionActor<Protocol>::SendLockPartitionToSelf(ui32 partitionId, TString topicName, const TTopicHolder::TPtr& topic, const TActorContext& ctx) {
     auto partitionIt = topic->Partitions.find(partitionId);
     if (partitionIt == topic->Partitions.end()) {
         CloseSession(PersQueue::ErrorCode::BAD_REQUEST, TStringBuilder() << "no partition " << partitionId << " in topic " << topicName, ctx);
@@ -1243,10 +1309,9 @@ bool TReadSessionActor<UseMigrationProtocol>::SendLockPartitionToSelf(ui32 parti
     return true;
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::RegisterSession(const TString& topic, const TActorId& pipe, const TVector<ui32>& groups, const TActorContext& ctx) {
-    YDB_LOG_INFO_CTX(ctx, "Register session",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::RegisterSession(const TString& topic, const TActorId& pipe, const TVector<ui32>& groups, const TActorContext& ctx) {
+    LOG_I("Register session",
         {"topic", topic});
 
     auto request = MakeHolder<TEvPersQueue::TEvRegisterReadSession>();
@@ -1264,11 +1329,11 @@ void TReadSessionActor<UseMigrationProtocol>::RegisterSession(const TString& top
     NTabletPipe::SendData(ctx, pipe, request.Release());
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPersQueue::TEvLockPartition::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPersQueue::TEvLockPartition::TPtr& ev, const TActorContext& ctx) {
     const auto& record = ev->Get()->Record;
-    AFL_ENSURE(record.GetSession() == Session);
-    AFL_ENSURE(record.GetClientId() == ClientId);
+    YDB_LOG_ENSURE(record.GetSession() == Session);
+    YDB_LOG_ENSURE(record.GetClientId() == ClientId);
 
     auto path = record.GetPath();
     if (path.empty()) {
@@ -1277,8 +1342,7 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPersQueue::TEvLockPartit
 
     auto converterIter = FullPathToConverter.find(NPersQueue::NormalizeFullPath(path));
     if (converterIter == FullPathToConverter.end()) {
-        YDB_LOG_DEBUG_CTX(ctx, "Ignored ev lock not recognized",
-            {"PQLOGPREFIX", PQ_LOG_PREFIX},
+        LOG_D("Ignored ev lock not recognized",
             {"path", path},
             {"reason", "path"});
         return;
@@ -1289,8 +1353,7 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPersQueue::TEvLockPartit
 
     auto topicIt = Topics.find(name);
     if (topicIt == Topics.end() || (!ReadWithoutConsumer && topicIt->second->PipeClient != ActorIdFromProto(record.GetPipeClient()))) {
-        YDB_LOG_ALERT_CTX(ctx, "Ignored ev lock is unknown",
-            {"PQLOGPREFIX", PQ_LOG_PREFIX},
+        LOG_A("Ignored ev lock is unknown",
             {"path", name},
             {"reason", "topic"});
         return;
@@ -1321,15 +1384,15 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPersQueue::TEvLockPartit
 
     // TODO: counters
     auto it = TopicCounters.find(name);
-    AFL_ENSURE(it != TopicCounters.end());
+    YDB_LOG_ENSURE(it != TopicCounters.end());
 
-    AFL_ENSURE(record.GetGeneration() > 0);
+    YDB_LOG_ENSURE(record.GetGeneration() > 0);
     const ui64 assignId = NextAssignId++;
-    AFL_ENSURE(converterIter->second != nullptr);
+    YDB_LOG_ENSURE(converterIter->second != nullptr);
 
     BalancerGeneration[assignId] = {record.GetGeneration(), record.GetStep()};
     const TPartitionId partitionId{converterIter->second, record.GetPartition(), assignId};
-    auto [error, maxLag, readTimestampMs] = GetReadFrom(converter, ctx);
+    auto [error, maxLag, readTimestampMs] = GetReadFrom(converter);
     if (error) {
         return CloseSession(PersQueue::ErrorCode::ERROR, error, ctx);
     }
@@ -1337,7 +1400,7 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPersQueue::TEvLockPartit
     std::unordered_set<ui64> notCommitedToFinishParents;
     for (auto& parent: partitionNode->DirectParents) {
         for (auto& [_, actorInfo]: Partitions) { // TODO: map
-            if (actorInfo.Partition.Partition == parent->Id && !actorInfo.IsLastOffsetCommitted()) {
+            if (actorInfo.Partition.Partition == parent->Id && actorInfo.Topic->GetInternalName() == name && !actorInfo.IsLastOffsetCommitted()) {
                 notCommitedToFinishParents.emplace(actorInfo.Partition.Partition);
             }
         }
@@ -1347,7 +1410,7 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPersQueue::TEvLockPartit
     const TActorId actorId = ctx.Register(new TPartitionActor(
         ctx.SelfID, ClientId, ClientPath, Cookie, Session, partitionId, record.GetGeneration(),
         record.GetStep(), record.GetTabletId(), it->second, ClientDC, RangesMode,
-        converterIter->second, database, DirectRead, UseMigrationProtocol, maxLag, readTimestampMs,
+        converterIter->second, database, DirectRead, Protocol, maxLag, readTimestampMs,
         topic, notCommitedToFinishParents, PartitionMaxInFlightBytes, BatchingSupported));
 
     if (SessionsActive) {
@@ -1355,20 +1418,19 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPersQueue::TEvLockPartit
     }
 
     bool res = Partitions.emplace(assignId, TPartitionActorInfo(actorId, partitionId, converterIter->second, ctx.Now())).second;
-    AFL_ENSURE(res);
+    YDB_LOG_ENSURE(res);
 
     if (SessionsActive) {
         PartsPerSession.IncFor(Partitions.size(), 1);
     }
 
     res = ActualPartitionActors.insert(actorId).second;
-    AFL_ENSURE(res);
+    YDB_LOG_ENSURE(res);
 
     it->second.PartitionsLocked.Inc();
     it->second.PartitionsInfly.Inc();
 
-    YDB_LOG_INFO_CTX(ctx, "Assign",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+    LOG_I("Assign",
         {"from", PeerName},
         {"user", (Token ? Token->GetUserSID() : "-")},
         {"topic", converter->GetPrintableString()},
@@ -1377,8 +1439,8 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPersQueue::TEvLockPartit
     ctx.Send(actorId, new TEvPQProxy::TEvLockPartition(0, {}, false, false, {}));
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvPartitionStatus::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvPartitionStatus::TPtr& ev, const TActorContext& ctx) {
     if (!ActualPartitionActors.contains(ev->Sender)) {
         return;
     }
@@ -1410,7 +1472,7 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvPartitionSta
         it->second.ConsumerHasAnyCommits = ev->Get()->ClientHasAnyCommits;
         it->second.EndOffset = ev->Get()->EndOffset;
 
-        if constexpr (UseMigrationProtocol) {
+        if constexpr (Protocol == EProtocol::PQv1) {
             result.mutable_assigned()->mutable_topic()->set_path(it->second.Topic->GetFederationPath());
             result.mutable_assigned()->set_cluster(it->second.Topic->GetCluster());
             result.mutable_assigned()->set_partition(ev->Get()->Partition.Partition);
@@ -1420,7 +1482,10 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvPartitionSta
             result.mutable_assigned()->set_end_offset(ev->Get()->EndOffset);
         } else {
             auto database = Request->GetDatabaseName().GetOrElse(AppData(ctx)->PQConfig.GetDatabase());
-            if (AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen() || database == AppData(ctx)->PQConfig.GetDatabase() || database == AppData(ctx)->PQConfig.GetTestDatabaseRoot()) {
+            auto alias = AliasedTopicPaths.find(topicName);
+            if (alias != AliasedTopicPaths.end() && !alias->second.empty() && it->second.Topic->GetClientsideName().StartsWith("/")) {
+                result.mutable_start_partition_session_request()->mutable_partition_session()->set_path(alias->second);
+            } else if (AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen() || database == AppData(ctx)->PQConfig.GetDatabase() || database == AppData(ctx)->PQConfig.GetTestDatabaseRoot() || database == "/Root") {
                 result.mutable_start_partition_session_request()->mutable_partition_session()->set_path(it->second.Topic->GetFederationPathWithDC());
             } else {
                 result.mutable_start_partition_session_request()->mutable_partition_session()->set_path(it->second.Topic->GetModernName());
@@ -1437,6 +1502,9 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvPartitionSta
 
             result.mutable_start_partition_session_request()->mutable_partition_offsets()->set_start(ev->Get()->Offset);
             result.mutable_start_partition_session_request()->mutable_partition_offsets()->set_end(ev->Get()->EndOffset);
+            if (ev->Get()->RetainedStartOffset) {
+                result.mutable_start_partition_session_request()->set_retained_start_offset(*ev->Get()->RetainedStartOffset);
+            }
 
             if (DirectRead) {
                 result.mutable_start_partition_session_request()->mutable_partition_location()->set_node_id(ev->Get()->NodeId);
@@ -1450,7 +1518,7 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvPartitionSta
                 << "Inconsistent state #02", ctx);
         }
 
-        if constexpr (UseMigrationProtocol) {
+        if constexpr (Protocol == EProtocol::PQv1) {
             result.mutable_partition_status()->mutable_topic()->set_path(it->second.Topic->GetFederationPath());
             result.mutable_partition_status()->set_cluster(it->second.Topic->GetCluster());
             result.mutable_partition_status()->set_partition(ev->Get()->Partition.Partition);
@@ -1471,13 +1539,13 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvPartitionSta
         }
     }
 
-    YDB_LOG_DEBUG_CTX(ctx, "Sending to client partition status",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX});
-    SendControlMessage(it->second.Partition, std::move(result), ctx, false);
+    LOG_D("Sending to client partition status");
+    // A status read_offset must not overtake the data already read at that offset.
+    SendControlMessage(it->second.Partition, std::move(result), ctx);
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvUpdateSession::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvUpdateSession::TPtr& ev, const TActorContext& ctx) {
     if (!ActualPartitionActors.contains(ev->Sender)) {
         return;
     }
@@ -1502,48 +1570,47 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvUpdateSessio
             << "Inconsistent state #03", ctx);
     }
 
-    if constexpr (!UseMigrationProtocol) {
+    if constexpr (Protocol == EProtocol::Topic) {
         result.mutable_update_partition_session()->set_partition_session_id(assignId);
         result.mutable_update_partition_session()->mutable_partition_location()->set_node_id(ev->Get()->NodeId);
         result.mutable_update_partition_session()->mutable_partition_location()->set_generation(ev->Get()->Generation);
 
     }
 
-    YDB_LOG_INFO_CTX(ctx, "Sending to client update partition stream event",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX});
+    LOG_I("Sending to client update partition stream event");
     SendControlMessage(partitionInfo.Partition, std::move(result), ctx);
 }
 
 
 
-template <bool UseMigrationProtocol>
-bool TReadSessionActor<UseMigrationProtocol>::SendControlMessage(TPartitionId id, TServerMessage&& message, const TActorContext& ctx, bool buffer) {
+template <EProtocol Protocol>
+bool TReadSessionActor<Protocol>::SendControlMessage(TPartitionId id, TServerMessage&& message, const TActorContext& ctx, bool buffer) {
     id.AssignId = 0;
 
     auto it = PartitionToControlMessages.find(id);
     if (!buffer || it == PartitionToControlMessages.end()) {
         return WriteToStreamOrDie(ctx, std::move(message));
     } else {
-        AFL_ENSURE(it->second.Infly);
+        YDB_LOG_ENSURE(it->second.Infly);
         it->second.ControlMessages.push_back(std::move(message));
     }
 
     return true;
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPersQueue::TEvError::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPersQueue::TEvError::TPtr& ev, const TActorContext& ctx) {
     CloseSession(ConvertOldCode(ev->Get()->Record.GetCode()), ev->Get()->Record.GetDescription(), ctx);
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::SendReleaseSignal(TPartitionActorInfo& partition, bool kill, const TActorContext& ctx) {
+template <EProtocol Protocol>
+bool TReadSessionActor<Protocol>::SendReleaseSignal(TPartitionActorInfo& partition, bool kill, const TActorContext& ctx) {
     TServerMessage result;
     result.set_status(Ydb::StatusIds::SUCCESS);
 
     if (kill) partition.Stopping = true;
 
-    if constexpr (UseMigrationProtocol) {
+    if constexpr (Protocol == EProtocol::PQv1) {
         result.mutable_release()->mutable_topic()->set_path(partition.Topic->GetFederationPath());
         result.mutable_release()->set_cluster(partition.Topic->GetCluster());
         result.mutable_release()->set_partition(partition.Partition.Partition);
@@ -1563,25 +1630,26 @@ void TReadSessionActor<UseMigrationProtocol>::SendReleaseSignal(TPartitionActorI
     }
 
     if (!SendControlMessage(partition.Partition, std::move(result), ctx)) {
-        return;
+        return false;
     }
 
-    AFL_ENSURE(partition.LockSent);
+    YDB_LOG_ENSURE(partition.LockSent);
 
     partition.ReleaseSent = true;
+    return true;
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPersQueue::TEvReleasePartition::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPersQueue::TEvReleasePartition::TPtr& ev, const TActorContext& ctx) {
     const auto& record = ev->Get()->Record;
-    AFL_ENSURE(record.GetSession() == Session);
-    AFL_ENSURE(record.GetClientId() == ClientId);
+    YDB_LOG_ENSURE(record.GetSession() == Session);
+    YDB_LOG_ENSURE(record.GetClientId() == ClientId);
 
     auto pathIter = FullPathToConverter.find(NPersQueue::NormalizeFullPath(record.GetPath()));
-    AFL_ENSURE(pathIter != FullPathToConverter.end());
+    YDB_LOG_ENSURE(pathIter != FullPathToConverter.end());
 
     auto it = Topics.find(pathIter->second->GetInternalName());
-    AFL_ENSURE(it != Topics.end());
+    YDB_LOG_ENSURE(it != Topics.end());
 
     if (it->second->PipeClient != ActorIdFromProto(record.GetPipeClient())) {
         return;
@@ -1590,17 +1658,16 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPersQueue::TEvReleasePar
     auto& converter = it->second->FullConverter;
 
     auto tit = TopicCounters.find(converter->GetInternalName());
-    AFL_ENSURE(tit != TopicCounters.end());
+    YDB_LOG_ENSURE(tit != TopicCounters.end());
     auto& counters = tit->second;
 
     auto doRelease = [&](TPartitionsMap::iterator& it) {
-        AFL_ENSURE(it != Partitions.end());
+        YDB_LOG_ENSURE(it != Partitions.end());
         auto& partitionInfo = it->second;
 
         counters.PartitionsToBeReleased.Inc();
 
-        YDB_LOG_INFO_CTX(ctx, "Releasing",
-            {"PQLOGPREFIX", PQ_LOG_PREFIX},
+        LOG_I("Releasing",
             {"partition", it->second.Partition});
         partitionInfo.Releasing = true;
 
@@ -1615,8 +1682,7 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPersQueue::TEvReleasePar
     bool found = false;
 
     // Release partitions by partition id
-    YDB_LOG_DEBUG_CTX(ctx, "Gone release",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+    LOG_D("Gone release",
         {"partition", partitionId});
 
     for (auto it = Partitions.begin(); it != Partitions.end(); ++it) {
@@ -1638,8 +1704,8 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPersQueue::TEvReleasePar
     }
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvPartitionReleased::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvPartitionReleased::TPtr& ev, const TActorContext& ctx) {
     if (!ActualPartitionActors.contains(ev->Sender)) {
         return;
     }
@@ -1661,13 +1727,13 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvPartitionRel
     ReleasePartition(it, false, ctx); // no reads could be here - this is release from partition
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::InformBalancerAboutRelease(typename TPartitionsMap::iterator it, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::InformBalancerAboutRelease(typename TPartitionsMap::iterator it, const TActorContext& ctx) {
     const auto& partitionInfo = it->second;
     const auto& converter = partitionInfo.Topic;
 
     auto jt = Topics.find(converter->GetInternalName());
-    AFL_ENSURE(jt != Topics.end());
+    YDB_LOG_ENSURE(jt != Topics.end());
     const auto& topicInfo = jt->second;
 
     auto request = MakeHolder<TEvPersQueue::TEvPartitionReleased>();
@@ -1679,14 +1745,13 @@ void TReadSessionActor<UseMigrationProtocol>::InformBalancerAboutRelease(typenam
     req.SetTopic(converter->GetPrimaryPath());
     req.SetPartition(partitionInfo.Partition.Partition);
 
-    YDB_LOG_INFO_CTX(ctx, "Released",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+    LOG_I("Released",
         {"partition", partitionInfo.Partition});
     NTabletPipe::SendData(ctx, topicInfo->PipeClient, request.Release());
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::CloseSession(PersQueue::ErrorCode::ErrorCode code, const TString& reason, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::CloseSession(PersQueue::ErrorCode::ErrorCode code, const TString& reason, const TActorContext& ctx) {
     if (code != PersQueue::ErrorCode::OK) {
         if (InternalErrorCode(code) && SLIErrors) {
             SLIErrors.Inc();
@@ -1702,26 +1767,23 @@ void TReadSessionActor<UseMigrationProtocol>::CloseSession(PersQueue::ErrorCode:
         result.set_status(ConvertPersQueueInternalCodeToStatus(code));
         FillIssue(result.add_issues(), code, reason);
 
-        YDB_LOG_INFO_CTX(ctx, "Closed with error",
-            {"PQLOGPREFIX", PQ_LOG_PREFIX},
+        LOG_I("Closed with error",
             {"reason", reason});
         if (!WriteToStreamOrDie(ctx, std::move(result), true)) {
             return;
         }
     } else {
-        YDB_LOG_INFO_CTX(ctx, "Closed",
-            {"PQLOGPREFIX", PQ_LOG_PREFIX});
+        LOG_I("Closed");
         const Ydb::StatusIds::StatusCode statusCode = ConvertPersQueueInternalCodeToStatus(code);
         if (!Request->Finish(statusCode)) {
-            YDB_LOG_INFO_CTX(ctx, "Grpc double finish failed",
-                {"PQLOGPREFIX", PQ_LOG_PREFIX});
+            LOG_I("Grpc double finish failed");
         }
     }
     Die(ctx);
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvTabletPipe::TEvClientConnected::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvTabletPipe::TEvClientConnected::TPtr& ev, const TActorContext& ctx) {
     const auto* msg = ev->Get();
 
     if (msg->Status != NKikimrProto::OK) {
@@ -1735,18 +1797,18 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvTabletPipe::TEvClientCon
     }
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev, const TActorContext& ctx) {
     ProcessBalancerDead(ev->Get()->TabletId, ev->Sender, ctx);
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::ReleasePartition(TPartitionsMapIterator& it, bool couldBeReads, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::ReleasePartition(TPartitionsMapIterator& it, bool couldBeReads, const TActorContext& ctx) {
     auto& partition = it->second;
 
     // TODO: counters
     auto jt = TopicCounters.find(partition.Topic->GetInternalName());
-    AFL_ENSURE(jt != TopicCounters.end());
+    YDB_LOG_ENSURE(jt != TopicCounters.end());
     auto& counters = jt->second;
 
     counters.PartitionsReleased.Inc();
@@ -1756,18 +1818,17 @@ void TReadSessionActor<UseMigrationProtocol>::ReleasePartition(TPartitionsMapIte
         counters.PartitionsToBeReleased.Dec();
     }
 
-    AFL_ENSURE(couldBeReads || !partition.Reading);
+    YDB_LOG_ENSURE(couldBeReads || !partition.Reading);
     typename TFormedReadResponse<TServerMessage>::TPtr response;
 
-    YDB_LOG_INFO_CTX(ctx, "Got all from client, actual releasing",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+    LOG_I("Got all from client, actual releasing",
         {"partition", partition.Partition});
 
 
     // process reads
     if (partition.Reading) {
         auto readIt = PartitionToReadResponse.find(partition.Actor);
-        AFL_ENSURE(readIt != PartitionToReadResponse.end());
+        YDB_LOG_ENSURE(readIt != PartitionToReadResponse.end());
         if (--readIt->second->RequestsInfly == 0) {
             response = readIt->second;
         }
@@ -1782,7 +1843,7 @@ void TReadSessionActor<UseMigrationProtocol>::ReleasePartition(TPartitionsMapIte
         if (const auto ru = CalcRuConsumption(PrepareResponse(response))) {
             response->RequiredQuota = ru;
             if (MaybeRequestQuota(ru, EWakeupTag::RlAllowed, ctx)) {
-                AFL_ENSURE(!PendingQuota);
+                YDB_LOG_ENSURE(!PendingQuota);
                 PendingQuota = response;
             } else {
                 WaitingQuota.push_back(response);
@@ -1793,16 +1854,16 @@ void TReadSessionActor<UseMigrationProtocol>::ReleasePartition(TPartitionsMapIte
     }
 }
 
-template <bool UseMigrationProtocol>
-TActorId TReadSessionActor<UseMigrationProtocol>::CreatePipeClient(ui64 tabletId, const TActorContext& ctx) {
+template <EProtocol Protocol>
+TActorId TReadSessionActor<Protocol>::CreatePipeClient(ui64 tabletId, const TActorContext& ctx) {
     NTabletPipe::TClientConfig clientConfig;
     clientConfig.CheckAliveness = false;
     clientConfig.RetryPolicy = RetryPolicyForPipes;
     return ctx.RegisterWithSameMailbox(NTabletPipe::CreateClient(ctx.SelfID, tabletId, clientConfig));
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::ProcessBalancerDead(ui64 tabletId, const TActorId& pipe, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::ProcessBalancerDead(ui64 tabletId, const TActorId& pipe, const TActorContext& ctx) {
     for (auto& [topicName, topic] : Topics) {
         if (topic->TabletID == tabletId) {
             if (topic->PipeClient != pipe) {
@@ -1810,8 +1871,7 @@ void TReadSessionActor<UseMigrationProtocol>::ProcessBalancerDead(ui64 tabletId,
                 break;
             }
 
-            YDB_LOG_INFO_CTX(ctx, "Balancer dead, restarting all from topic",
-                {"PQLOGPREFIX", PQ_LOG_PREFIX},
+            LOG_I("Balancer dead, restarting all from topic",
                 {"topic", topic->FullConverter->GetPrintableString()});
 
             // Drop all partitions from this topic
@@ -1822,11 +1882,14 @@ void TReadSessionActor<UseMigrationProtocol>::ProcessBalancerDead(ui64 tabletId,
                     auto jt = it;
                     ++it;
 
-                    if (jt->second.LockSent) {
-                        SendReleaseSignal(jt->second, true, ctx);
+                    if (jt->second.LockSent && !SendReleaseSignal(jt->second, true, ctx)) {
+                        return;
                     }
 
                     ReleasePartition(jt, true, ctx);
+                    if (Dead) {
+                        return;
+                    }
                 } else {
                     ++it;
                 }
@@ -1849,13 +1912,13 @@ void TReadSessionActor<UseMigrationProtocol>::ProcessBalancerDead(ui64 tabletId,
     }
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(NGRpcService::TGRpcRequestProxy::TEvRefreshTokenResponse::TPtr& ev , const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(NGRpcService::TGRpcRequestProxy::TEvRefreshTokenResponse::TPtr& ev , const TActorContext& ctx) {
     if (ev->Get()->Authenticated && ev->Get()->InternalToken && !ev->Get()->InternalToken->GetSerializedToken().empty()) {
         Token = ev->Get()->InternalToken;
         ForceACLCheck = true;
 
-        if constexpr (!UseMigrationProtocol) {
+        if constexpr (Protocol == EProtocol::Topic) {
             TServerMessage result;
             result.set_status(Ydb::StatusIds::SUCCESS);
             result.mutable_update_token_response();
@@ -1876,19 +1939,18 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(NGRpcService::TGRpcRequestP
     }
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvRead::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvRead::TPtr& ev, const TActorContext& ctx) {
     RequestNotChecked = true;
 
     if (!ReadFromStreamOrDie(ctx)) {
         return;
     }
 
-    YDB_LOG_DEBUG_CTX(ctx, "Got read request",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+    LOG_D("Got read request",
         {"guid", ev->Get()->Guid});
 
-    if constexpr (UseMigrationProtocol) {
+    if constexpr (Protocol == EProtocol::PQv1) {
         Reads.emplace_back(ev->Release());
     } else {
         ReadSizeBudget += ev->Get()->MaxSize;
@@ -1899,13 +1961,13 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvRead::TPtr& 
 
 template <typename TServerMessage>
 i64 TFormedReadResponse<TServerMessage>::ApplyResponse(TServerMessage&& resp) {
-    constexpr bool UseMigrationProtocol = std::is_same_v<TServerMessage, PersQueue::V1::MigrationStreamingReadServerMessage>;
+    constexpr EProtocol Protocol = std::is_same_v<TServerMessage, PersQueue::V1::MigrationStreamingReadServerMessage> ? EProtocol::PQv1 : EProtocol::Topic;
 
-    if constexpr (UseMigrationProtocol) {
-        AFL_ENSURE(resp.data_batch().partition_data_size() == 1);
+    if constexpr (Protocol == EProtocol::PQv1) {
+        YDB_LOG_ENSURE(resp.data_batch().partition_data_size() == 1);
         Response.mutable_data_batch()->add_partition_data()->Swap(resp.mutable_data_batch()->mutable_partition_data(0));
     } else {
-        AFL_ENSURE(resp.read_response().partition_data_size() == 1);
+        YDB_LOG_ENSURE(resp.read_response().partition_data_size() == 1);
         Response.mutable_read_response()->add_partition_data()->Swap(resp.mutable_read_response()->mutable_partition_data(0));
     }
 
@@ -1920,8 +1982,8 @@ i64 TFormedReadResponse<TServerMessage>::ApplyResponse(TServerMessage&& resp) {
 template <typename TServerMessage>
 i64 TFormedReadResponse<TServerMessage>::ApplyDirectReadResponse(TEvPQProxy::TEvDirectReadResponse::TPtr& ev) {
 
-    constexpr bool UseMigrationProtocol = std::is_same_v<TServerMessage, PersQueue::V1::MigrationStreamingReadServerMessage>;
-    AFL_ENSURE(!UseMigrationProtocol);
+    constexpr EProtocol Protocol = std::is_same_v<TServerMessage, PersQueue::V1::MigrationStreamingReadServerMessage> ? EProtocol::PQv1 : EProtocol::Topic;
+    YDB_LOG_ENSURE(Protocol == EProtocol::Topic);
 
     IsDirectRead = true;
     AssignId = ev->Get()->AssignId;
@@ -1933,8 +1995,37 @@ i64 TFormedReadResponse<TServerMessage>::ApplyDirectReadResponse(TEvPQProxy::TEv
     return diff;
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(typename TEvReadResponse::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPersQueue::TEvReplicationData::TPtr& ev, const TActorContext& ctx) {
+    if (!SupportsReplicationMessages) {
+        return;
+    }
+    const auto& record = ev->Get()->Record;
+    if (!ActualPartitionActors.contains(ev->Sender) || !Partitions.contains(record.GetPartitionSessionId())) {
+        return;
+    }
+    if constexpr (Protocol == EProtocol::Topic) {
+        TServerMessage response;
+        response.set_status(Ydb::StatusIds::SUCCESS);
+        auto* partitionData = response.mutable_read_response()->add_partition_data();
+        partitionData->set_partition_session_id(record.GetPartitionSessionId());
+        auto* batch = partitionData->add_batches();
+        batch->set_codec(Ydb::Topic::CODEC_RAW);
+        auto* message = batch->add_message_data();
+        message->set_offset(0);
+        message->set_data(record.GetPayload());
+        message->set_uncompressed_size(record.GetPayload().size());
+        auto* metadata = message->add_metadata_items();
+        metadata->set_key("_ydb_service_replication_message");
+        metadata->set_value("true");
+        if (!WriteToStreamOrDie(ctx, std::move(response))) {
+            return;
+        }
+    }
+}
+
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(typename TEvReadResponse::TPtr& ev, const TActorContext& ctx) {
     if (!ActualPartitionActors.contains(ev->Sender)) {
         return;
     }
@@ -1943,7 +2034,7 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(typename TEvReadResponse::T
     ui64 partitionCookie;
     ui64 assignId;
 
-    if constexpr (UseMigrationProtocol) {
+    if constexpr (Protocol == EProtocol::PQv1) {
         if (response.data_batch().partition_data_size() != 1) {
             return CloseSession(PersQueue::ErrorCode::ErrorCode::BAD_REQUEST, "partition_data must contains one element", ctx);
         }
@@ -1962,7 +2053,7 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(typename TEvReadResponse::T
     typename TFormedReadResponse<TServerMessage>::TPtr formedResponse;
     {
         auto it = PartitionToReadResponse.find(ev->Sender);
-        AFL_ENSURE(it != PartitionToReadResponse.end());
+        YDB_LOG_ENSURE(it != PartitionToReadResponse.end());
         formedResponse = it->second;
     }
 
@@ -1980,12 +2071,11 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(typename TEvReadResponse::T
 
     partitionInfo.Reading = false;
 
-    if constexpr (UseMigrationProtocol) {
+    if constexpr (Protocol == EProtocol::PQv1) {
         partitionInfo.ReadIdToResponse = partitionCookie + 1;
     }
 
-    YDB_LOG_DEBUG_CTX(ctx, "Read done",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+    LOG_D("Read done",
         {"guid", formedResponse->Guid},
         {"partition", partitionInfo.Partition},
         {"size", response.ByteSize()});
@@ -2007,7 +2097,7 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(typename TEvReadResponse::T
         if (const auto ru = CalcRuConsumption(PrepareResponse(formedResponse))) {
             formedResponse->RequiredQuota = ru;
             if (MaybeRequestQuota(ru, EWakeupTag::RlAllowed, ctx)) {
-                AFL_ENSURE(!PendingQuota);
+                YDB_LOG_ENSURE(!PendingQuota);
                 PendingQuota = formedResponse;
             } else {
                 WaitingQuota.push_back(formedResponse);
@@ -2018,13 +2108,13 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(typename TEvReadResponse::T
     }
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvDirectReadResponse::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvDirectReadResponse::TPtr& ev, const TActorContext& ctx) {
     if (!ActualPartitionActors.contains(ev->Sender)) {
         return;
     }
 
-    Y_DEBUG_ABORT_UNLESS(!UseMigrationProtocol);
+    Y_DEBUG_ABORT_UNLESS(Protocol == EProtocol::Topic);
 
     ui64 assignId;
 
@@ -2033,7 +2123,7 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvDirectReadRe
     typename TFormedReadResponse<TServerMessage>::TPtr formedResponse;
     {
         auto it = PartitionToReadResponse.find(ev->Sender);
-        AFL_ENSURE(it != PartitionToReadResponse.end());
+        YDB_LOG_ENSURE(it != PartitionToReadResponse.end());
         formedResponse = it->second;
     }
 
@@ -2043,11 +2133,10 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvDirectReadRe
             << "unknown partition_session_id " << assignId << " #06", ctx);
     }
 
-    AFL_ENSURE(it->second.Reading);
+    YDB_LOG_ENSURE(it->second.Reading);
     it->second.Reading = false;
 
-    YDB_LOG_DEBUG_CTX(ctx, "Direct read preparation done",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+    LOG_D("Direct read preparation done",
         {"guid", formedResponse->Guid},
         {"partition", it->second.Partition},
         {"size", ev->Get()->ByteSize},
@@ -2056,19 +2145,19 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvDirectReadRe
     const i64 diff = formedResponse->ApplyDirectReadResponse(ev);
 
     --formedResponse->RequestsInfly;
-    AFL_ENSURE(formedResponse->RequestsInfly == 0);
+    YDB_LOG_ENSURE(formedResponse->RequestsInfly == 0);
 
     BytesInflight_ += diff;
     if (BytesInflight) {
         (*BytesInflight) += diff;
     }
 
-    AFL_ENSURE(formedResponse->RequestsInfly == 0);
+    YDB_LOG_ENSURE(formedResponse->RequestsInfly == 0);
 
     if (const auto ru = CalcRuConsumption(PrepareResponse(formedResponse))) {
         formedResponse->RequiredQuota = ru;
         if (MaybeRequestQuota(ru, EWakeupTag::RlAllowed, ctx)) {
-            AFL_ENSURE(!PendingQuota);
+            YDB_LOG_ENSURE(!PendingQuota);
             PendingQuota = formedResponse;
         } else {
             WaitingQuota.push_back(formedResponse);
@@ -2082,8 +2171,8 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvDirectReadRe
 
 
 
-template <bool UseMigrationProtocol>
-ui64 TReadSessionActor<UseMigrationProtocol>::PrepareResponse(typename TFormedReadResponse<TServerMessage>::TPtr formedResponse) {
+template <EProtocol Protocol>
+ui64 TReadSessionActor<Protocol>::PrepareResponse(typename TFormedReadResponse<TServerMessage>::TPtr formedResponse) {
 
     if (formedResponse->IsDirectRead) {
         return formedResponse->DirectReadByteSize;
@@ -2091,7 +2180,7 @@ ui64 TReadSessionActor<UseMigrationProtocol>::PrepareResponse(typename TFormedRe
 
     formedResponse->ByteSizeBeforeFiltering = formedResponse->Response.ByteSize();
 
-    if constexpr (UseMigrationProtocol) {
+    if constexpr (Protocol == EProtocol::PQv1) {
         formedResponse->HasMessages = HasMessages(formedResponse->Response.data_batch());
     } else {
         formedResponse->HasMessages = HasMessages(formedResponse->Response.read_response());
@@ -2101,8 +2190,8 @@ ui64 TReadSessionActor<UseMigrationProtocol>::PrepareResponse(typename TFormedRe
 }
 
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::ProcessAnswer(typename TFormedReadResponse<TServerMessage>::TPtr formedResponse, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::ProcessAnswer(typename TFormedReadResponse<TServerMessage>::TPtr formedResponse, const TActorContext& ctx) {
     ui32 readDurationMs = (ctx.Now() - formedResponse->Start - formedResponse->WaitQuotaTime).MilliSeconds();
 
     const ui64 diff = formedResponse->ByteSizeBeforeFiltering;
@@ -2129,9 +2218,9 @@ void TReadSessionActor<UseMigrationProtocol>::ProcessAnswer(typename TFormedRead
         }
     }
 
-    AFL_ENSURE(formedResponse->RequestsInfly == 0);
+    YDB_LOG_ENSURE(formedResponse->RequestsInfly == 0);
 
-    if constexpr (!UseMigrationProtocol) {
+    if constexpr (Protocol == EProtocol::Topic) {
         formedResponse->Response.mutable_read_response()->set_bytes_size(sizeEstimation);
     }
 
@@ -2146,19 +2235,17 @@ void TReadSessionActor<UseMigrationProtocol>::ProcessAnswer(typename TFormedRead
         it->second.DirectReads[formedResponse->DirectReadId] = {formedResponse->DirectReadId, sizeEstimation};
         it->second.LastDirectReadId = formedResponse->DirectReadId;
 
-        AFL_ENSURE(diff == 0); // diff is zero; sizeEstimation already counted in inflight;
+        YDB_LOG_ENSURE(diff == 0); // diff is zero; sizeEstimation already counted in inflight;
 
         ProcessDirectReads(it, ctx);
     } else if (formedResponse->HasMessages) {
-        YDB_LOG_DEBUG_CTX(ctx, "Response to read",
-            {"PQLOGPREFIX", PQ_LOG_PREFIX},
+        LOG_D("Response to read",
             {"guid", formedResponse->Guid});
         if (!WriteToStreamOrDie(ctx, std::move(formedResponse->Response))) {
             return;
         }
     } else {
-        YDB_LOG_DEBUG_CTX(ctx, "Empty read result, start new reading",
-            {"PQLOGPREFIX", PQ_LOG_PREFIX},
+        LOG_D("Empty read result, start new reading",
             {"guid", formedResponse->Guid});
     }
     BytesInflight_ -= diff;
@@ -2168,7 +2255,7 @@ void TReadSessionActor<UseMigrationProtocol>::ProcessAnswer(typename TFormedRead
 
     for (const auto& id : formedResponse->PartitionsTookPartInControlMessages) {
         auto it = PartitionToControlMessages.find(id);
-        AFL_ENSURE(it != PartitionToControlMessages.end());
+        YDB_LOG_ENSURE(it != PartitionToControlMessages.end());
 
         if (--it->second.Infly == 0) {
             for (auto& r : it->second.ControlMessages) {
@@ -2188,7 +2275,7 @@ void TReadSessionActor<UseMigrationProtocol>::ProcessAnswer(typename TFormedRead
     RequestedBytes -= formedResponse->RequestedBytes;
     ReadsInfly--;
 
-    if constexpr (!UseMigrationProtocol) {
+    if constexpr (Protocol == EProtocol::Topic) {
         ReadSizeBudget += formedResponse->RequestedBytes;
         ReadSizeBudget -= sizeEstimation;
     }
@@ -2196,12 +2283,11 @@ void TReadSessionActor<UseMigrationProtocol>::ProcessAnswer(typename TFormedRead
     // Bring back available partitions.
     // If some partition was removed from partitions container, it is not bad because it will be checked during read processing.
     AvailablePartitions.insert(formedResponse->PartitionsBecameAvailable.begin(), formedResponse->PartitionsBecameAvailable.end());
-    YDB_LOG_DEBUG_CTX(ctx, "Process answer. Aval",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+    LOG_D("Process answer. Aval",
         {"parts", AvailablePartitions.size()});
 
 
-    if constexpr (UseMigrationProtocol) {
+    if constexpr (Protocol == EProtocol::PQv1) {
         if (!formedResponse->HasMessages) {
             // process new read
             // Start new reading request with the same guid
@@ -2213,8 +2299,8 @@ void TReadSessionActor<UseMigrationProtocol>::ProcessAnswer(typename TFormedRead
     ProcessReads(ctx);
 }
 
-template <bool UseMigrationProtocol>
-ui32 TReadSessionActor<UseMigrationProtocol>::NormalizeMaxReadMessagesCount(ui32 sourceValue) {
+template <EProtocol Protocol>
+ui32 TReadSessionActor<Protocol>::NormalizeMaxReadMessagesCount(ui32 sourceValue) {
     ui32 count = Min<ui32>(sourceValue, Max<i32>());
 
     if (count == 0) {
@@ -2224,8 +2310,8 @@ ui32 TReadSessionActor<UseMigrationProtocol>::NormalizeMaxReadMessagesCount(ui32
     return count;
 }
 
-template <bool UseMigrationProtocol>
-ui32 TReadSessionActor<UseMigrationProtocol>::NormalizeMaxReadSize(ui32 sourceValue) {
+template <EProtocol Protocol>
+ui32 TReadSessionActor<Protocol>::NormalizeMaxReadSize(ui32 sourceValue) {
     ui32 size = Min<ui32>(sourceValue, MAX_READ_SIZE);
 
     if (size == 0) {
@@ -2235,18 +2321,16 @@ ui32 TReadSessionActor<UseMigrationProtocol>::NormalizeMaxReadSize(ui32 sourceVa
     return size;
 }
 
-template <bool UseMigrationProtocol>
-std::tuple<TString, ui32, ui64> TReadSessionActor<UseMigrationProtocol>::GetReadFrom(const NPersQueue::TTopicConverterPtr& topic, const TActorContext& ctx) const {
+template <EProtocol Protocol>
+std::tuple<TString, ui32, ui64> TReadSessionActor<Protocol>::GetReadFrom(const NPersQueue::TTopicConverterPtr& topic) const {
     auto jt = ReadFromTimestamp.find(topic->GetInternalName());
     if (jt == ReadFromTimestamp.end()) {
-        YDB_LOG_ALERT_CTX(ctx, "Error searching for topic",
-            {"PQLOGPREFIX", PQ_LOG_PREFIX},
+        LOG_A("Error searching for topic",
             {"internalName", topic->GetInternalName()},
             {"prettyName", topic->GetPrintableString()});
 
         for (const auto& kv : ReadFromTimestamp) {
-            YDB_LOG_ALERT_CTX(ctx, "Have topic",
-                {"PQLOGPREFIX", PQ_LOG_PREFIX},
+            LOG_A("Have topic",
                 {"topic", kv.first});
         }
 
@@ -2256,16 +2340,16 @@ std::tuple<TString, ui32, ui64> TReadSessionActor<UseMigrationProtocol>::GetRead
     ui64 readTimestampMs = Max(ReadTimestampMs, jt->second);
 
     auto lagsIt = MaxLagByTopic.find(topic->GetInternalName());
-    AFL_ENSURE(lagsIt != MaxLagByTopic.end());
+    YDB_LOG_ENSURE(lagsIt != MaxLagByTopic.end());
     const ui32 maxLag = lagsIt->second;
 
     return {TString{}, maxLag, readTimestampMs};
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::ProcessReads(const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::ProcessReads(const TActorContext& ctx) {
     auto shouldContinueReads = [this]() {
-        if constexpr (UseMigrationProtocol) {
+        if constexpr (Protocol == EProtocol::PQv1) {
             return !Reads.empty() && ReadsInfly < MAX_INFLY_READS;
         } else {
             return ReadSizeBudget > 0;
@@ -2277,7 +2361,7 @@ void TReadSessionActor<UseMigrationProtocol>::ProcessReads(const TActorContext& 
         ui32 partitionsAsked = 0;
 
         TString guid;
-        if constexpr (UseMigrationProtocol) {
+        if constexpr (Protocol == EProtocol::PQv1) {
             guid = Reads.front()->Guid;
         } else {
             guid = CreateGuidAsString();
@@ -2301,22 +2385,21 @@ void TReadSessionActor<UseMigrationProtocol>::ProcessReads(const TActorContext& 
             count -= ccount;
 
             ui64 csize = (ui64)Min<double>(part.SizeLag * LAG_GROW_MULTIPLIER, size);
-            if constexpr (!UseMigrationProtocol) {
+            if constexpr (Protocol == EProtocol::Topic) {
                 csize = Min<i64>(csize, ReadSizeBudget);
             }
 
             size -= csize;
-            AFL_ENSURE(csize < Max<i32>());
+            YDB_LOG_ENSURE(csize < Max<i32>());
 
-            auto [error, maxLag, readTimestampMs] = GetReadFrom(it->second.Topic, ctx);
+            auto [error, maxLag, readTimestampMs] = GetReadFrom(it->second.Topic);
             if (error) {
                 return CloseSession(PersQueue::ErrorCode::ERROR, error, ctx);
             }
 
             auto ev = MakeHolder<TEvPQProxy::TEvRead>(guid, ccount, csize, maxLag, readTimestampMs);
 
-            YDB_LOG_DEBUG_CTX(ctx, "Performing read request ms",
-                {"PQLOGPREFIX", PQ_LOG_PREFIX},
+            LOG_D("Performing read request ms",
                 {"guid", ev->Guid},
                 {"from", it->second.Partition},
                 {"count", ccount},
@@ -2324,7 +2407,7 @@ void TReadSessionActor<UseMigrationProtocol>::ProcessReads(const TActorContext& 
                 {"partitionsAsked", partitionsAsked},
                 {"maxTimeLag", maxLag});
 
-            AFL_ENSURE(!it->second.Reading);
+            YDB_LOG_ENSURE(!it->second.Reading);
             it->second.Reading = true;
 
             formedResponse->PartitionsTookPartInRead.insert(it->second.Actor);
@@ -2333,7 +2416,7 @@ void TReadSessionActor<UseMigrationProtocol>::ProcessReads(const TActorContext& 
             PartitionToControlMessages[id].Infly++;
 
             bool res = formedResponse->PartitionsTookPartInControlMessages.insert(id).second;
-            AFL_ENSURE(res);
+            YDB_LOG_ENSURE(res);
 
             RequestedBytes += csize;
             formedResponse->RequestedBytes += csize;
@@ -2342,10 +2425,10 @@ void TReadSessionActor<UseMigrationProtocol>::ProcessReads(const TActorContext& 
 
             ctx.Send(it->second.Actor, ev.Release());
             res = PartitionToReadResponse.emplace(it->second.Actor, formedResponse).second;
-            AFL_ENSURE(res);
+            YDB_LOG_ENSURE(res);
 
             // Do not aggregate messages from different partitions together.
-            if constexpr (!UseMigrationProtocol) {
+            if constexpr (Protocol == EProtocol::Topic) {
                 break;
             }
 
@@ -2371,20 +2454,19 @@ void TReadSessionActor<UseMigrationProtocol>::ProcessReads(const TActorContext& 
             (*BytesInflight) += diff;
         }
 
-        if constexpr (UseMigrationProtocol) {
+        if constexpr (Protocol == EProtocol::PQv1) {
             Reads.pop_front();
         }
     }
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvPartitionReady::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvPartitionReady::TPtr& ev, const TActorContext& ctx) {
     if (!ActualPartitionActors.contains(ev->Sender)) {
         return;
     }
 
-    YDB_LOG_DEBUG_CTX(ctx, "Partition ready for read",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+    LOG_D("Partition ready for read",
         {"partition", ev->Get()->Partition},
         {"readOffset", ev->Get()->ReadOffset},
         {"endOffset", ev->Get()->EndOffset},
@@ -2399,16 +2481,15 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvPartitionRea
         ev->Get()->WTime,
         ev->Get()->SizeLag,
         ev->Get()->EndOffset - ev->Get()->ReadOffset).second;
-    AFL_ENSURE(res);
-    YDB_LOG_DEBUG_CTX(ctx, "TEvPartitionReady. Aval",
-        {"PQLOGPREFIX", PQ_LOG_PREFIX},
+    YDB_LOG_ENSURE(res);
+    LOG_D("TEvPartitionReady. Aval",
         {"parts", AvailablePartitions.size()});
 
     ProcessReads(ctx);
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx) {
     const auto tag = static_cast<EWakeupTag>(ev->Get()->Tag);
     OnWakeup(tag);
 
@@ -2433,14 +2514,14 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvents::TEvWakeup::TPtr& e
                 PendingQuota = nullptr;
             }
             if (PendingQuota) {
-                AFL_ENSURE(MaybeRequestQuota(PendingQuota->RequiredQuota, EWakeupTag::RlAllowed, ctx));
+                YDB_LOG_ENSURE(MaybeRequestQuota(PendingQuota->RequiredQuota, EWakeupTag::RlAllowed, ctx));
             }
             break;
 
         case EWakeupTag::RlNoResource:
         case EWakeupTag::RlInitNoResource:
             if (PendingQuota) {
-                AFL_ENSURE(MaybeRequestQuota(PendingQuota->RequiredQuota, EWakeupTag::RlAllowed, ctx));
+                YDB_LOG_ENSURE(MaybeRequestQuota(PendingQuota->RequiredQuota, EWakeupTag::RlAllowed, ctx));
             } else {
                 return CloseSession(PersQueue::ErrorCode::OVERLOAD, "throughput limit exceeded", ctx);
             }
@@ -2448,8 +2529,8 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvents::TEvWakeup::TPtr& e
     }
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::RecheckACL(const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::RecheckACL(const TActorContext& ctx) {
     const auto timeout = TDuration::Seconds(AppData(ctx)->PQConfig.GetACLRetryTimeoutSec());
 
     ctx.Schedule(timeout, new TEvents::TEvWakeup(EWakeupTag::RecheckAcl));
@@ -2460,22 +2541,21 @@ void TReadSessionActor<UseMigrationProtocol>::RecheckACL(const TActorContext& ct
         ForceACLCheck = false;
         RequestNotChecked = false;
 
-        YDB_LOG_DEBUG_CTX(ctx, "Checking auth because of timeout",
-            {"PQLOGPREFIX", PQ_LOG_PREFIX});
+        LOG_D("Checking auth because of timeout");
         RunAuthActor(ctx);
     }
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::RunAuthActor(const TActorContext& ctx) {
-    AFL_ENSURE(!AuthInitActor);
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::RunAuthActor(const TActorContext& ctx) {
+    YDB_LOG_ENSURE(!AuthInitActor);
     AuthInitActor = ctx.Register(new TReadInitAndAuthActor(
-        ctx, ctx.SelfID, ClientId, Cookie, Session, SchemeCache, NewSchemeCache, Counters, Token, TopicsList,
+        ctx, ctx.SelfID, ClientId, Cookie, Session, Request->GetDatabaseName().GetOrElse(TString()), NewSchemeCache, Counters, Token, TopicsList,
         TopicsHandler.GetLocalCluster(), ReadWithoutConsumer));
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvReadingStarted::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvReadingStarted::TPtr& ev, const TActorContext& ctx) {
     auto* msg = ev->Get();
 
     auto it = Topics.find(msg->Topic);
@@ -2487,42 +2567,62 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvReadingStart
     NTabletPipe::SendData(ctx, topic->PipeClient, new TEvPersQueue::TEvReadingPartitionStartedRequest(topic->PipeClient, ClientId, msg->PartitionId));
 }
 
-template <bool UseMigrationProtocol>
-void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvReadingFinished::TPtr& ev, const TActorContext& ctx) {
+template <EProtocol Protocol>
+typename TReadSessionActor<Protocol>::TPartitionsMap::iterator TReadSessionActor<Protocol>::ResolvePartitionActorEvent(const TActorId& sender, const TString& topic, ui32 partitionId, ui64 assignId) {
+    if (!ActualPartitionActors.contains(sender)) {
+        return Partitions.end();
+    }
+
+    auto partitionIt = Partitions.find(assignId);
+    if (partitionIt == Partitions.end()) {
+        return Partitions.end();
+    }
+
+    if (partitionIt->second.Topic->GetInternalName() != topic
+            || partitionIt->second.Partition.Partition != partitionId) {
+        return Partitions.end();
+    }
+
+    return partitionIt;
+}
+
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvReadingFinished::TPtr& ev, const TActorContext& ctx) {
     auto* msg = ev->Get();
 
-    auto it = Topics.find(msg->Topic);
-    if (it == Topics.end()) {
+    auto partitionIt = ResolvePartitionActorEvent(ev->Sender, msg->Topic, msg->PartitionId, msg->AssignId);
+    if (partitionIt == Partitions.end()) {
+        // Stale/late event: the partition may have already been released or the
+        // session is shutting down. Ignore it instead of tearing down the whole
+        // session, matching the other stale-event paths in this actor. Do not
+        // notify the balancer either: it must not learn about a partition this
+        // session no longer holds.
         return;
     }
+    auto& partitionInfo = partitionIt->second;
 
-    auto& topic = it->second;
-    NTabletPipe::SendData(ctx, topic->PipeClient, new TEvPersQueue::TEvReadingPartitionFinishedRequest(topic->PipeClient, ClientId, msg->PartitionId, AutoPartitioningSupport, msg->FirstMessage));
-
-    TPartitionActorInfo* partitionInfo = nullptr;
-    for (auto& [_, p] : Partitions) {
-        if (p.Partition.Partition == msg->PartitionId) {
-            partitionInfo = &p;
-            break;
-        }
+    // The topic holder for the partition's topic. The partition's topic is
+    // registered in Topics; the guard keeps this handler safe independently of
+    // ResolvePartitionActorEvent.
+    auto topicIt = Topics.find(partitionInfo.Topic->GetInternalName());
+    if (topicIt == Topics.end()) {
+        return;
     }
+    auto& topic = topicIt->second;
 
-    if (!partitionInfo) {
-        return CloseSession(PersQueue::ErrorCode::ERROR, TStringBuilder()
-            << "Inconsistent state #04", ctx);
-    }
+    NTabletPipe::SendData(ctx, topic->PipeClient, new TEvPersQueue::TEvReadingPartitionFinishedRequest(topic->PipeClient, ClientId, partitionInfo.Partition.Partition, AutoPartitioningSupport, msg->FirstMessage));
 
-    partitionInfo->EndOffset = msg->EndOffset;
-    partitionInfo->ReadingFinished = true;
+    partitionInfo.EndOffset = msg->EndOffset;
+    partitionInfo.ReadingFinished = true;
 
-    NotifyChildren(*partitionInfo, ctx);
+    NotifyChildren(partitionInfo, ctx);
 
-    if constexpr (!UseMigrationProtocol) {
+    if constexpr (Protocol == EProtocol::Topic) {
         if (AutoPartitioningSupport) {
             TServerMessage result;
             result.set_status(Ydb::StatusIds::SUCCESS);
             auto* r = result.mutable_end_partition_session();
-            r->set_partition_session_id(partitionInfo->Partition.AssignId);
+            r->set_partition_session_id(partitionInfo.Partition.AssignId);
 
             for (auto p : msg->AdjacentPartitionIds) {
                 r->add_adjacent_partition_ids(p);
@@ -2530,18 +2630,76 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvReadingFinis
             for (auto p : msg->ChildPartitionIds) {
                 r->add_child_partition_ids(p);
                 if (ReadWithoutConsumer && topic->Groups.empty()) {
-                    if (!SendLockPartitionToSelf(p, it->first, topic, ctx)) {
+                    if (!SendLockPartitionToSelf(p, partitionInfo.Topic->GetInternalName(), topic, ctx)) {
                         return;
                     }
                 }
             }
 
-            YDB_LOG_INFO_CTX(ctx, "Sending to client end partition stream event",
-                {"PQLOGPREFIX", PQ_LOG_PREFIX});
-            SendControlMessage(partitionInfo->Partition, std::move(result), ctx);
+            if (partitionInfo.WindowExhaustedSent) {
+                // The client already received end_partition_session for this
+                // partition session when its max_offset window was exhausted.
+                // A second one (even with child partition ids after a split)
+                // would be a duplicate for the same partition session id.
+                LOG_I("Suppressing duplicate end partition stream event (max_offset exhaustion already reported)",
+                    {"partition", partitionInfo.Partition});
+            } else {
+                LOG_I("Sending to client end partition stream event");
+                SendControlMessage(partitionInfo.Partition, std::move(result), ctx);
+            }
+
+            // A real finish supersedes a deferred exhaustion EOF: drop the
+            // latch so a later flush in SendWindowExhaustedIfNeeded cannot
+            // emit a duplicate empty end_partition_session.
+            partitionInfo.WindowExhausted = false;
         }
     }
 
+}
+
+template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvReadWindowExhausted::TPtr& ev, const TActorContext& ctx) {
+    auto* msg = ev->Get();
+
+    auto partitionIt = ResolvePartitionActorEvent(ev->Sender, msg->Topic, msg->PartitionId, msg->AssignId);
+    if (partitionIt == Partitions.end()) {
+        // Stale/late event: the partition may have already been released or the
+        // session is shutting down. Ignore it instead of tearing down the whole
+        // session, matching the other stale-event paths in this actor.
+        return;
+    }
+    auto& partitionInfo = partitionIt->second;
+
+    // Do NOT update EndOffset and do NOT mark the partition as ReadingFinished.
+
+    // The partition is still alive: the client's read window (max_offset) is
+    // exhausted, not the partition itself. The read balancer is deliberately
+    // NOT notified - it treats Finish as a closed-by-split/merge partition.
+    // The partition stays locked to this session until the session is closed;
+    // the balancer releases it on session disconnect.
+
+    if constexpr (Protocol == EProtocol::Topic) {
+        // Unlike TEvReadingFinished (auto-partitioning close), this EOF signal is
+        // sent unconditionally: it reflects the client's own max_offset window and
+        // is independent of auto-partitioning support, so it must reach every
+        // Topic-protocol client that set max_offset.
+        //
+        // For direct read the last data batch goes to StreamDirectRead while
+        // this EOF goes to the control StreamRead, so the client could receive
+        // the EOF first, stop the partition session and drop the batch. Defer
+        // the EOF until all in-flight direct reads are acked.
+        partitionInfo.WindowExhausted = true;
+        // A formed read response for this partition may still be in flight
+        // (e.g. parked in the quota queue under METERING_MODE_REQUEST_UNITS)
+        // and not yet counted in DirectReads. In that case only latch the
+        // flag and leave the sending to ProcessDirectReads, which runs after
+        // ProcessAnswer inserts the read into DirectReads and once more on
+        // every direct_read_ack. Regular (non-direct) reads never reach
+        // ProcessDirectReads, so for them the EOF must be sent right away.
+        if (!DirectRead || PartitionToReadResponse.find(ev->Sender) == PartitionToReadResponse.end()) {
+            SendWindowExhaustedIfNeeded(partitionIt, ctx);
+        }
+    }
 }
 
 
@@ -2550,7 +2708,7 @@ template struct TFormedReadResponse<PersQueue::V1::MigrationStreamingReadServerM
 template struct TFormedReadResponse<Topic::StreamReadMessage::FromServer>;
 
 // explicit instantation
-template class TReadSessionActor<true>;
-template class TReadSessionActor<false>;
+template class TReadSessionActor<EProtocol::PQv1>;
+template class TReadSessionActor<EProtocol::Topic>;
 
 }

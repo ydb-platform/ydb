@@ -1,5 +1,8 @@
 #include "kqp_rbo_transformer.h"
 
+#include <ydb/core/kqp/common/kqp_yql.h>
+#include <ydb/core/kqp/opt/logical/kqp_opt_log_rules.h>
+
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_opt_utils.h>
@@ -17,9 +20,14 @@ namespace {
 struct TAggregationTraits {
     TVector<TExprNode::TPtr> AggTraitsList;
     TVector<TInfoUnit> KeyColumns;
+
+    // GROUP BY keys alone still need an Aggregate: it emits one row per distinct key, like DISTINCT.
+    bool NeedsAggregate() const {
+        return !AggTraitsList.empty() || !KeyColumns.empty();
+    }
 };
 
-const THashSet<TString> SupportedAggregationFunctions{"sum", "min", "max", "count", "avg", "variance_1_1"};
+const THashSet<TString> SupportedAggregationFunctions{"sum", "min", "max", "count", "avg", "variance_1_1", "some"};
 
 TString GetColumnNameFromGroupRef(TExprNode::TPtr groupRef,
                                   const TVector<std::pair<TInfoUnit, TExprNode::TPtr>>& groupByKeysExpressionsMap) {
@@ -52,6 +60,119 @@ TExprNode::TPtr GetCallable(TExprNode::TPtr input, const TString& callableName) 
     return FindNode(input, isCallable);
 }
 
+TCoLambda ReplaceGroupRefs(TCoLambda lambda, const TVector<std::pair<TInfoUnit, TExprNode::TPtr>>& groupByKeysExpressionsMap,
+                           TExprContext& ctx) {
+    const auto groupRefs = FindNodes(lambda.Body().Ptr(), [](const TExprNode::TPtr& node) {
+        return node->IsCallable("YqlGroupRef");
+    });
+    if (groupRefs.empty()) {
+        return lambda;
+    }
+
+    TNodeOnNodeOwnedMap replacements;
+    for (const auto& groupRef : groupRefs) {
+        // clang-format off
+        replacements[groupRef.Get()] = Build<TCoMember>(ctx, groupRef->Pos())
+            .Struct(lambda.Args().Arg(0))
+            .Name<TCoAtom>()
+                .Value(GetColumnNameFromGroupRef(groupRef, groupByKeysExpressionsMap))
+            .Build()
+        .Done().Ptr();
+        // clang-format on
+    }
+
+    return TCoLambda(ctx.ReplaceNodes(lambda.Ptr(), replacements));
+}
+
+using TGroupingIndicators = TVector<std::pair<TInfoUnit, TInfoUnit>>;
+
+TVector<TInfoUnit> GetGroupingIndicatorColumns(const TGroupingIndicators& groupingIndicators) {
+    TVector<TInfoUnit> columns;
+    columns.reserve(groupingIndicators.size());
+    for (const auto& [key, indicator] : groupingIndicators) {
+        Y_UNUSED(key);
+        columns.push_back(indicator);
+    }
+    return columns;
+}
+
+TExprNode::TListType CollectGroupingCalls(const TExprNode::TPtr& root) {
+    return FindNodes(root, [](const TExprNode::TPtr& node) {
+        return node->IsCallable("YqlGrouping");
+    });
+}
+
+ui32 GetGroupingKeyIndex(const TExprNode::TPtr& groupRef) {
+    Y_ENSURE(groupRef->IsCallable("YqlGroupRef"), "GROUPING() argument must be a group by key");
+    Y_ENSURE(groupRef->ChildrenSize() > 2, "Invalid children size for `GroupRef`");
+    return FromString<ui32>(TString(groupRef->Child(2)->Content()));
+}
+
+std::set<ui32> CollectGroupingKeyIndexes(const TExprNode::TListType& groupingCalls) {
+    std::set<ui32> keyIndexes;
+    for (const auto& groupingCall : groupingCalls) {
+        for (const auto& groupRef : groupingCall->Children()) {
+            keyIndexes.insert(GetGroupingKeyIndex(groupRef));
+        }
+    }
+    return keyIndexes;
+}
+
+TExprNode::TPtr ReplaceGroupingCalls(TExprNode::TPtr root, const THashMap<ui32, TInfoUnit>& indicatorByKeyIndex, TExprContext& ctx) {
+    TNodeOnNodeOwnedMap replacements;
+    for (const auto& groupingCall : CollectGroupingCalls(root)) {
+        TExprNode::TPtr mask;
+        for (const auto& groupRef : groupingCall->Children()) {
+            const auto indicatorIt = indicatorByKeyIndex.find(GetGroupingKeyIndex(groupRef));
+
+            TExprNode::TPtr indicator;
+            if (indicatorIt != indicatorByKeyIndex.end()) {
+                // clang-format off
+                indicator = Build<TCoMember>(ctx, groupingCall->Pos())
+                    .Struct(groupRef->HeadPtr())
+                    .Name<TCoAtom>()
+                        .Value(indicatorIt->second.GetFullName())
+                    .Build()
+                .Done().Ptr();
+                // clang-format on
+            } else {
+                // clang-format off
+                indicator = Build<TCoUint64>(ctx, groupingCall->Pos())
+                    .Literal().Build("0")
+                .Done().Ptr();
+                // clang-format on
+            }
+
+            if (!mask) {
+                mask = indicator;
+                continue;
+            }
+
+            // clang-format off
+            mask = ctx.Builder(groupingCall->Pos())
+                .Callable("+")
+                    .Callable(0, "*")
+                        .Add(0, mask)
+                        .Callable(1, "Uint64")
+                            .Atom(0, "2")
+                        .Seal()
+                    .Seal()
+                    .Add(1, indicator)
+                .Seal()
+                .Build();
+            // clang-format on
+        }
+
+        Y_ENSURE(mask, "GROUPING() must have at least one argument");
+        replacements[groupingCall.Get()] = std::move(mask);
+    }
+
+    if (replacements.empty()) {
+        return root;
+    }
+    return ctx.ReplaceNodes(std::move(root), replacements);
+}
+
 bool IsAggregation(TExprNode::TPtr node) { return node->IsCallable("YqlAgg"); }
 
 TString GetAggregationFunction(TExprNode::TPtr node) {
@@ -61,7 +182,16 @@ TString GetAggregationFunction(TExprNode::TPtr node) {
     return TString(node->Content());
 }
 
-void CollectAggregationsImpl(TExprNode::TPtr node, TVector<TExprNode::TPtr>& aggregations) {
+bool IsNestedSelectNode(const TExprNode::TPtr& node) {
+    return node->IsCallable({"YqlSelect", "KqpExprSublink", "KqpInSublink", "KqpExistsSublink"});
+}
+
+void CollectAggregationsImpl(const TExprNode::TPtr& node, TVector<TExprNode::TPtr>& aggregations,
+                             THashSet<const TExprNode*>& visited) {
+    if (!visited.insert(node.Get()).second || IsNestedSelectNode(node)) {
+        return;
+    }
+
     if (IsAggregation(node)) {
         if (node->ChildrenSize() == 2) {
             Y_ENSURE(node->ChildPtr(0)->Content() == "count", "Unsupported aggregation function for *");
@@ -85,13 +215,14 @@ void CollectAggregationsImpl(TExprNode::TPtr node, TVector<TExprNode::TPtr>& agg
     }
 
     for (ui32 i = 0; i < node->ChildrenSize(); ++i) {
-        CollectAggregationsImpl(node->ChildPtr(i), aggregations);
+        CollectAggregationsImpl(node->ChildPtr(i), aggregations, visited);
     }
 }
 
 TVector<TExprNode::TPtr> CollectAggregations(TExprNode::TPtr node) {
     TVector<TExprNode::TPtr> aggregations;
-    CollectAggregationsImpl(node, aggregations);
+    THashSet<const TExprNode*> visited;
+    CollectAggregationsImpl(node, aggregations, visited);
     return aggregations;
 }
 
@@ -181,6 +312,40 @@ TExprNode::TPtr BuildAggregate(TExprNode::TPtr resultExpr, const TVector<TExprNo
     // clang-format on
 }
 
+TExprNode::TPtr BuildGroupingSets(TExprNode::TPtr aggregate, const TVector<TVector<TInfoUnit>>& groupingSets,
+                                  const TGroupingIndicators& groupingIndicators, TExprContext& ctx, TPositionHandle pos) {
+    TVector<TKqpOpGroupingSet> groupingSetNodes;
+    groupingSetNodes.reserve(groupingSets.size());
+    for (const auto& groupingSet : groupingSets) {
+        TVector<TCoAtom> keys;
+        keys.reserve(groupingSet.size());
+        for (const auto& key : groupingSet) {
+            keys.push_back(Build<TCoAtom>(ctx, pos).Value(key.GetFullName()).Done());
+        }
+        groupingSetNodes.push_back(Build<TKqpOpGroupingSet>(ctx, pos).Add(keys).Done());
+    }
+
+    TVector<TKqpOpGroupingIndicator> groupingIndicatorNodes;
+    groupingIndicatorNodes.reserve(groupingIndicators.size());
+    for (const auto& [key, indicator] : groupingIndicators) {
+        TVector<TCoAtom> pair{Build<TCoAtom>(ctx, pos).Value(key.GetFullName()).Done(),
+                              Build<TCoAtom>(ctx, pos).Value(indicator.GetFullName()).Done()};
+        groupingIndicatorNodes.push_back(Build<TKqpOpGroupingIndicator>(ctx, pos).Add(pair).Done());
+    }
+
+    // clang-format off
+    return Build<TKqpOpGroupingSets>(ctx, pos)
+        .Input(aggregate)
+        .GroupingSets<TKqpOpGroupingSetList>()
+            .Add(groupingSetNodes)
+        .Build()
+        .GroupingIndicators<TKqpOpGroupingIndicatorList>()
+            .Add(groupingIndicatorNodes)
+        .Build()
+    .Done().Ptr();
+    // clang-format on
+}
+
 TVector<std::pair<TInfoUnit, TExprNode::TPtr>> BuildExpressionsFromColumns(const TVector<TInfoUnit>& colNames, TExprContext& ctx,
                                                                            TPositionHandle pos) {
     TVector<std::pair<TInfoUnit, TExprNode::TPtr>> renameExprMap;
@@ -205,7 +370,7 @@ TVector<std::pair<TInfoUnit, TExprNode::TPtr>> BuildExpressionsFromColumns(const
 TExprNode::TPtr BuildAggregateExpressionMap(TExprNode::TPtr resultExpr,
                                             const TVector<std::tuple<TInfoUnit, TExprNode::TPtr, bool>>& aggFieldsExpressionsMap,
                                             const TVector<std::pair<TInfoUnit, TExprNode::TPtr>>& groupByKeysExpressionsMap,
-                                            TExprContext& ctx, TPositionHandle pos) {
+                                            TExprContext& ctx, TPositionHandle pos, bool project = true) {
     // Add expressions
     TVector<TExprNode::TPtr> mapElements;
     for (const auto& [colName, expr, forceOptional] : aggFieldsExpressionsMap) {
@@ -238,11 +403,17 @@ TExprNode::TPtr BuildAggregateExpressionMap(TExprNode::TPtr resultExpr,
     }
 
     // clang-format off
-    return Build<TKqpOpMap>(ctx, pos)
+    auto builder = Build<TKqpOpMap>(ctx, pos)
         .Input(resultExpr)
         .MapElements()
             .Add(mapElements)
-        .Build()
+        .Build();
+
+    if (!project) {
+        return builder.Done().Ptr();
+    }
+
+    return builder
         .Project()
             .Value("true")
         .Build()
@@ -277,9 +448,13 @@ TVector<TInfoUnit> GetSortDependencies(TExprNode::TPtr sort,
     for (const auto& sortItem : sort->Child(1)->Children()) {
         auto sortLambda = TCoLambda(sortItem->ChildPtr(1));
         TVector<TInfoUnit> lambdaMembers;
-        auto groupRef = GetCallable(sortLambda.Body().Ptr(), "YqlGroupRef");
-        if (groupRef) {
-            lambdaMembers.emplace_back(GetColumnNameFromGroupRef(groupRef, groupByKeysExpressionsMap));
+        const auto groupRefs = FindNodes(sortLambda.Body().Ptr(), [](const TExprNode::TPtr& node) {
+            return node->IsCallable("YqlGroupRef");
+        });
+        if (!groupRefs.empty()) {
+            for (const auto& groupRef : groupRefs) {
+                lambdaMembers.emplace_back(GetColumnNameFromGroupRef(groupRef, groupByKeysExpressionsMap));
+            }
         } else {
             GetAllMembers(sortLambda.Ptr(), lambdaMembers);
         }
@@ -293,6 +468,42 @@ TVector<TInfoUnit> GetSortDependencies(TExprNode::TPtr sort,
     return result;
 }
 
+// A DISTINCT row can be sorted using its projected values. Bind a grouped expression
+// to its SELECT name before visiting its children, e.g. (b % 2) + 1 when b % 2 AS k is selected.
+TExprNode::TPtr BindDistinctSort(TExprNode::TPtr sort, const TVector<std::pair<TString, TExprNode::TPtr>>& projectedGroups,
+                                 const THashMap<TStringBuf, TExprNode::TPtr>& projectedMembers, TExprContext& ctx) {
+    TNodeOnNodeOwnedMap replacements;
+    for (const auto& item : sort->Tail().Children()) {
+        const auto& lambda = *item->Child(1);
+        const auto row = lambda.Head().HeadPtr();
+        VisitExpr(lambda.TailPtr(), [&](const TExprNode::TPtr& node) {
+            if (node->IsCallable({"YqlSelect", "YqlSubLink"})) {
+                return false;
+            }
+            if (!node->IsCallable()) {
+                return true;
+            }
+            for (const auto& [name, projection] : projectedGroups) {
+                if (projection->Tail().IsCallable(node->Content()) &&
+                    CompareExprTreeParts(*node, projection->Tail(), {{row.Get(), 0}, {projection->Head().Child(0), 0}})) {
+                    replacements[node.Get()] = ctx.NewCallable(node->Pos(), "Member", {row, ctx.NewAtom(node->Pos(), name)});
+                    return false;
+                }
+            }
+            if (node->IsCallable("YqlGroupRef") && node->Child(0) == row.Get()) {
+                // A star can project a grouping key as a Member of the input row.
+                const auto* name = node->ChildrenSize() == 4 ? projectedMembers.FindPtr(node->Tail().Content()) : nullptr;
+                // The legacy optimizer also rejects SELECT DISTINCT queries that order by an unselected grouping key.
+                Y_ENSURE(name, "for SELECT DISTINCT, ORDER BY expressions must appear in select list");
+                replacements[node.Get()] = ctx.NewCallable(node->Pos(), "Member", {row, *name});
+                return false;
+            }
+            return true;
+        });
+    }
+    return ctx.ReplaceNodes(std::move(sort), replacements);
+}
+
 TExprNode::TPtr BuildSort(TExprNode::TPtr input, TExprNode::TPtr sort,
                           const TVector<std::pair<TInfoUnit, TExprNode::TPtr>>& groupByKeysExpressionsMap, TExprContext& ctx) {
     TVector<TExprNode::TPtr> sortElements;
@@ -303,21 +514,7 @@ TExprNode::TPtr BuildSort(TExprNode::TPtr input, TExprNode::TPtr sort,
         auto direction = sortItem->Child(2);
         auto nullsFirst = sortItem->Child(3);
 
-        auto groupRef = GetCallable(sortLambda.Body().Ptr(), "YqlGroupRef");
-        if (groupRef) {
-            const TString aggColName = GetColumnNameFromGroupRef(groupRef, groupByKeysExpressionsMap);
-            // clang-format off
-            sortLambda = Build<TCoLambda>(ctx, input->Pos())
-                .Args({"arg"})
-                .Body<TCoMember>()
-                    .Struct("arg")
-                    .Name<TCoAtom>()
-                        .Value(aggColName)
-                    .Build()
-                .Build()
-            .Done();
-            // clang-format on
-        }
+        sortLambda = ReplaceGroupRefs(sortLambda, groupByKeysExpressionsMap, ctx);
 
         // clang-format off
         sortElements.push_back(Build<TKqpOpSortElement>(ctx, input->Pos())
@@ -355,6 +552,56 @@ TExprNode::TPtr GetTableSourceType(const NYql::TKikimrTableDescription& desc, TE
     // clang-format off
     return Build<TCoAtom>(ctx, pos)
         .Value(source)
+    .Done().Ptr();
+    // clang-format on
+}
+
+// The settings of a table read that the relational optimizer keeps: ForcePrimary, set by VIEW PRIMARY KEY or when
+// automatic index selection is disabled, so that the read is not redirected to an index.
+TExprNode::TPtr BuildOpReadSettings(const TKqlReadTableRangesBase& read, TExprContext& ctx, TPositionHandle pos) {
+    TKqpReadTableSettings settings;
+    settings.ForcePrimary = TKqpReadTableSettings::Parse(read).ForcePrimary;
+    return settings.BuildNode(ctx, pos).Ptr();
+}
+
+// Imports a read of the index named by VIEW as a read of the main table which carries the index name. The rules read
+// the index then, as the old optimizer does: with the ranges of the predicate and the columns the query needs, or by a
+// lookup join. Null for an index which only the expansion of the read here reads.
+TExprNode::TPtr BuildViewIndexOpRead(const TKqlReadTableIndexRanges& read, TStringBuf alias, const TKqpOptimizeContext& kqpCtx,
+                                     ui64& uniqueSourceIdCounter, TExprContext& ctx, TPositionHandle pos) {
+    if (!read.Ranges().Maybe<TCoVoid>()) {
+        return nullptr;
+    }
+    const auto& tableDesc = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, read.Table().Path());
+    if (tableDesc.Metadata->Kind != EKikimrTableKind::Datashard) {
+        return nullptr;
+    }
+    const auto [indexMeta, index] = tableDesc.Metadata->GetIndex(read.Index().Value());
+    if (!indexMeta || !index) {
+        return nullptr;
+    }
+    switch (index->Type) {
+        case TIndexDescription::EType::GlobalSync:
+        case TIndexDescription::EType::GlobalSyncUnique:
+        case TIndexDescription::EType::GlobalAsync:
+            break;
+        default:
+            return nullptr;
+    }
+
+    if (kqpCtx.Config->GetEnableFallbackOnRowTables()) {
+        Y_ENSURE(false, "Fallback due to row table flag");
+    }
+
+    // clang-format off
+    return Build<TKqpOpRead>(ctx, pos)
+        .Table(read.Table())
+        .Alias().Build(alias)
+        .Columns(read.Columns())
+        .SourceType(GetTableSourceType(tableDesc, ctx, pos))
+        .UniqueId().Value(ToString(uniqueSourceIdCounter++)).Build()
+        .Settings(BuildOpReadSettings(read, ctx, pos))
+        .Index(read.Index())
     .Done().Ptr();
     // clang-format on
 }
@@ -476,35 +723,6 @@ void ExtractJoinKeysAndPredicates(TExprNode::TPtr node, TVector<TInfoUnit>& join
     }
 }
 
-void SplitJoinPredicatesByAliases(const TVector<TExprNode::TPtr>& joinPredicates, const TVector<TString>& leftSideAliases, const TString& rightSideAlias,
-                                  TVector<TExprNode::TPtr>& leftSidePredicates, TVector<TExprNode::TPtr>& rightSidePredicates, TVector<TExprNode::TPtr>& joinFilters) {
-    for (const auto& predicate : joinPredicates) {
-        TVector<TInfoUnit> members;
-        GetAllMembers(predicate, members);
-        bool isLeftSidePredicate = false;
-        bool isRightSidePredicate = false;
-        for (const auto& member : members) {
-            const auto alias = member.GetAlias();
-            if (std::find(leftSideAliases.begin(), leftSideAliases.end(), alias) != leftSideAliases.end()) {
-                isLeftSidePredicate = true;
-            } else if (alias == rightSideAlias) {
-                isRightSidePredicate = true;
-            } else {
-                Y_ENSURE(false, "Invalid alias in join predicate" + member.GetAlias());
-            }
-        }
-
-        if (isLeftSidePredicate && isRightSidePredicate) {
-            joinFilters.push_back(predicate);
-        }
-        else if (isLeftSidePredicate) {
-            leftSidePredicates.push_back(predicate);
-        } else {
-            rightSidePredicates.push_back(predicate);
-        }
-    }
-}
-
 TExprNode::TPtr CombineByAnd(TVector<TExprNode::TPtr> &predicates, TExprContext &ctx, TPositionHandle pos) {
     Y_ENSURE(predicates.size());
     if (predicates.size() == 1) {
@@ -518,6 +736,7 @@ TExprNode::TPtr CombineByAnd(TVector<TExprNode::TPtr> &predicates, TExprContext 
     // clang-format on
 }
 
+[[maybe_unused]]
 TExprNode::TPtr BuildFilter(TExprNode::TPtr input, TExprNode::TPtr lambdaArg, TVector<TExprNode::TPtr> &predicates, TExprContext &ctx, TPositionHandle pos) {
     auto predicate = CombineByAnd(predicates, ctx, pos);
     // clang-format off
@@ -680,11 +899,137 @@ void EliminateDuplicateAggregations(TVector<std::tuple<TInfoUnit, TExprNode::TPt
     // clang-format on
 }
 
+struct TWindowFuncTraits {
+    TString Function;
+    TString Kind;
+    TVector<TString> Arguments;
+    TString ResultColName;
+};
+
+struct TWindowSortKey {
+    TString Column;
+    TString Direction;
+    TString NullsFirst;
+};
+
+struct TWindowTraits {
+    TString Name;
+    TVector<TString> PartitionKeys;
+    TVector<TWindowSortKey> SortKeys;
+    TString FrameType = "Rows";
+    TString BeginKind = "UnboundedPreceding";
+    ui64 BeginValue = 0;
+    TString EndKind = "CurrentRow";
+    ui64 EndValue = 0;
+    TVector<TWindowFuncTraits> Funcs;
+};
+
+const THashSet<TString> SupportedWindowFunctions{"sum", "min", "max", "count", "avg", "rank", "denserank", "rownumber"};
+
+TString NormalizeColumnName(const TString& colName) {
+    if (!colName.StartsWith("_alias_")) {
+        return colName;
+    }
+    const auto [alias, column] = SplitAliasedMemberName(colName);
+    return alias + "." + column;
+}
+
+bool IsWindowCall(const TExprNode::TPtr& node) {
+    return node->IsCallable("YqlWin") || node->IsCallable("YqlAggWin");
+}
+
+void CollectWindowCallsImpl(const TExprNode::TPtr& node, TVector<TExprNode::TPtr>& calls,
+                            THashSet<const TExprNode*>& visited) {
+    if (!visited.insert(node.Get()).second || IsNestedSelectNode(node)) {
+        return;
+    }
+
+    if (IsWindowCall(node)) {
+        calls.push_back(node);
+        return;
+    }
+    for (ui32 i = 0; i < node->ChildrenSize(); ++i) {
+        CollectWindowCallsImpl(node->ChildPtr(i), calls, visited);
+    }
+}
+
+TVector<TExprNode::TPtr> CollectWindowCalls(const TExprNode::TPtr& node) {
+    TVector<TExprNode::TPtr> calls;
+    THashSet<const TExprNode*> visited;
+    CollectWindowCallsImpl(node, calls, visited);
+    return calls;
+}
+
+// YqlWin holds the name directly, YqlAggWin wraps it in a YqlWinFactory.
+TString GetWindowFunctionName(const TExprNode::TPtr& call) {
+    if (call->IsCallable("YqlWin")) {
+        return TString(call->Child(0)->Content());
+    }
+    const auto factory = call->ChildPtr(0);
+    Y_ENSURE(factory->IsCallable("YqlWinFactory"), "Expected YqlWinFactory, got " << factory->Content());
+    return TString(factory->Child(0)->Content());
+}
+
+TString GetWindowName(const TExprNode::TPtr& call) {
+    return TString(call->Child(1)->Content());
+}
+
+TString GetSettingValue(const TExprNode& settings, const TString& name) {
+    for (const auto& setting : settings.Children()) {
+        if (setting->ChildrenSize() >= 2 && setting->Child(0)->Content() == name) {
+            return TString(setting->Child(1)->Content());
+        }
+    }
+    return {};
+}
+
+bool HasSettingValue(const TExprNode& settings, const TString& name) {
+    for (const auto& setting : settings.Children()) {
+        if (setting->ChildrenSize() >= 1 && setting->Child(0)->Content() == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+ui64 GetFrameBoundValue(const TExprNode& settings, const TString& name) {
+    for (const auto& setting : settings.Children()) {
+        if (setting->ChildrenSize() >= 2 && setting->Child(0)->Content() == name) {
+            auto value = setting->ChildPtr(1);
+            // FIXME: That means this value could be evaluated at the compile time. Add more tests 1 + 2 for the frame bound.
+            while (value->IsCallable("EvaluateExpr")) {
+                value = value->ChildPtr(0);
+            }
+            Y_ENSURE(value->IsCallable() && value->ChildrenSize() >= 1, "Unsupported window frame bound expression");
+            return FromString<ui64>(TString(value->Child(0)->Content()));
+        }
+    }
+    return 0;
+}
+
+TString FrameBoundKindFromAtom(const TString& atom) {
+    if (atom == "up") {
+        return "UnboundedPreceding";
+    } else if (atom == "p") {
+        return "Preceding";
+    } else if (atom == "c") {
+        return "CurrentRow";
+    } else if (atom == "f") {
+        return "Following";
+    }
+    Y_ENSURE(atom == "uf", "Unknown window frame bound: " << atom);
+    return "UnboundedFollowing";
+}
+
 TExprNode::TPtr BuildAggregationPipeline(TExprNode::TPtr resultExpr, TVector<std::tuple<TInfoUnit, TExprNode::TPtr, bool>>&& expressionsMapPreAgg,
-                                         TVector<std::pair<TInfoUnit, TExprNode::TPtr>>&& groupByKeysExpressionsMap, TAggregationTraits&& aggTraits,
+                                         const TVector<std::pair<TInfoUnit, TExprNode::TPtr>>& groupByKeysExpressionsMap, TAggregationTraits&& aggTraits,
                                          TAggregationTraits&& distinctAggregationTraitsPostAggregate, TExprNode::TPtr& havingFilterLambda,
-                                         TVector<std::tuple<TInfoUnit, TExprNode::TPtr, bool>>&& expressionsMapPostAgg, TExprContext& ctx,
-                                         TPositionHandle pos) {
+                                         TVector<std::tuple<TInfoUnit, TExprNode::TPtr, bool>>&& expressionsMapPostAgg,
+                                         const TVector<TVector<TInfoUnit>>& groupingSets, const TGroupingIndicators& groupingIndicators,
+                                         TExprContext& ctx, TPositionHandle pos, bool additivePostAggMap = false) {
+    Y_ENSURE(groupingIndicators.empty() || (!groupingSets.empty() && aggTraits.NeedsAggregate()),
+             "GROUPING() is supported only for grouping sets over an aggregation");
+
     // While processing aggregations and having we could have the same aggregations functions on the same column, here we want to eliminate them.
     // TODO: Make a special rule in optimizer for that and support more cases, currently we support only simple one aka:
     // select f(a) ... having f(a) > val ...;
@@ -696,8 +1041,12 @@ TExprNode::TPtr BuildAggregationPipeline(TExprNode::TPtr resultExpr, TVector<std
         resultExpr = BuildAggregateExpressionMap(resultExpr, expressionsMapPreAgg, groupByKeysExpressionsMap, ctx, pos);
     }
     // Build Aggreegate.
-    if (!aggTraits.AggTraitsList.empty()) {
+    if (aggTraits.NeedsAggregate()) {
         resultExpr = BuildAggregate(resultExpr, aggTraits.AggTraitsList, aggTraits.KeyColumns, /*distinct=*/false, ctx, pos);
+        if (!groupingSets.empty()) {
+            // Emit grouping sets.
+            resultExpr = BuildGroupingSets(resultExpr, groupingSets, groupingIndicators, ctx, pos);
+        }
     }
      // Build a having filter for aggregation result.
     if (havingFilterLambda) {
@@ -710,7 +1059,12 @@ TExprNode::TPtr BuildAggregationPipeline(TExprNode::TPtr resultExpr, TVector<std
     }
     // In case we have an expression on aggregation - f(...) x b.
     if (!expressionsMapPostAgg.empty()) {
-        resultExpr = BuildAggregateExpressionMap(resultExpr, expressionsMapPostAgg, BuildExpressionsFromColumns(aggTraits.KeyColumns, ctx, pos), ctx, pos);
+        TVector<TInfoUnit> passThroughColumns = aggTraits.KeyColumns;
+        const auto indicatorColumns = GetGroupingIndicatorColumns(groupingIndicators);
+        passThroughColumns.insert(passThroughColumns.end(), indicatorColumns.begin(), indicatorColumns.end());
+
+        resultExpr = BuildAggregateExpressionMap(resultExpr, expressionsMapPostAgg, BuildExpressionsFromColumns(passThroughColumns, ctx, pos), ctx, pos,
+                                                 /*project=*/!additivePostAggMap);
     }
     // Build distinct aggregate post aggregate.
     if (!distinctAggregationTraitsPostAggregate.AggTraitsList.empty()) {
@@ -739,7 +1093,8 @@ void ProcessAggregations(TExprNode::TPtr lambdaToProcess, TString&& resultColNam
     //
     // map (expr1 -> a, expr2 -> b) - > agg(a, b) -> map(expr(a, b) -> c)
     //
-    if (auto aggregations = CollectAggregations(lambda.Body().Ptr()); !aggregations.empty()) {
+    const bool hasWindowCalls = !CollectWindowCalls(lambda.Body().Ptr()).empty();
+    if (auto aggregations = CollectAggregations(lambda.Body().Ptr()); !aggregations.empty() || hasWindowCalls) {
         for (const auto& aggregation : aggregations) {
             const TString aggFuncName = GetAggregationFunction(aggregation->ChildPtr(0));
             TInfoUnit aggColName;
@@ -813,6 +1168,7 @@ void ProcessAggregations(TExprNode::TPtr lambdaToProcess, TString&& resultColNam
 
         TNodeOnNodeOwnedMap nodeReplacementMap;
         auto exprLambdaArg = ctx.NewArgument(pos, "_post_lambda_arg_");
+        nodeReplacementMap[lambda.Args().Arg(0).Raw()] = exprLambdaArg;
         for (const auto& [aggregation, colName] : aggregationsForReplacement) {
             // clang-format off
             auto member = Build<TCoMember>(ctx, pos)
@@ -831,11 +1187,11 @@ void ProcessAggregations(TExprNode::TPtr lambdaToProcess, TString&& resultColNam
         auto exprLambda = Build<TCoLambda>(ctx, pos)
             .Args({exprLambdaArg})
             .Body(newBody)
-        .Done().Ptr();
+        .Done();
         // clang-format on
 
         auto colName = TInfoUnit(resultColName);
-        expressionsMapPostAgg.push_back({colName, exprLambda, false});
+        expressionsMapPostAgg.push_back({colName, ReplaceGroupRefs(exprLambda, groupByKeysExpressionsMap, ctx).Ptr(), false});
 
         // Case for distinct after aggregation.
         if (distinctAll) {
@@ -868,6 +1224,330 @@ void ProcessAggregations(TExprNode::TPtr lambdaToProcess, TString&& resultColNam
     }
 }
 
+TString ResolveWindowKeyColumn(TExprNode::TPtr lambdaPtr, const TString& purpose, THashSet<TString>& aggregationUniqueColNames,
+                               TVector<std::tuple<TInfoUnit, TExprNode::TPtr, bool>>& expressionsMapPreAgg,
+                               TVector<std::pair<TInfoUnit, TExprNode::TPtr>>& groupByKeysExpressionsMap, TAggregationTraits& aggTraits,
+                               TAggregationTraits& distinctAggregationTraitsPostAggregate,
+                               TVector<std::tuple<TInfoUnit, TExprNode::TPtr, bool>>& expressionsMapPostAgg, ui64& uniqueAggColumnId,
+                               TExprContext& ctx, TPositionHandle pos) {
+    auto lambda = TCoLambda(ctx.DeepCopyLambda(*lambdaPtr));
+    auto body = lambda.Body().Ptr();
+
+    if (const auto groupRef = GetCallable(body, "YqlGroupRef"); groupRef && groupRef.Get() == body.Get()) {
+        return NormalizeColumnName(GetColumnNameFromGroupRef(groupRef, groupByKeysExpressionsMap));
+    }
+
+    if (body->IsCallable("Member") && CollectWindowCalls(body).empty()) {
+        return NormalizeColumnName(TCoMember(body).Name().StringValue());
+    }
+
+    lambda = ReplaceGroupRefs(lambda, groupByKeysExpressionsMap, ctx);
+
+    TString colName = GenerateUniqueColumnName(uniqueAggColumnId, purpose, "win_key");
+    ProcessAggregations(lambda.Ptr(), TString(colName), aggregationUniqueColNames, expressionsMapPreAgg, groupByKeysExpressionsMap, aggTraits,
+                        distinctAggregationTraitsPostAggregate, expressionsMapPostAgg, uniqueAggColumnId, /*distinctAll=*/false, ctx, pos);
+
+    const auto alreadyAdded = std::any_of(expressionsMapPostAgg.begin(), expressionsMapPostAgg.end(),
+                                          [&](const auto& entry) { return std::get<0>(entry).GetFullName() == colName; });
+    if (!alreadyAdded) {
+        expressionsMapPostAgg.emplace_back(TInfoUnit(colName), lambda.Ptr(), false);
+    }
+    return colName;
+}
+
+THashMap<TString, TWindowTraits> ProcessWindowSettings(TExprNode::TPtr windowSetting, THashSet<TString>& aggregationUniqueColNames,
+                                                       TVector<std::tuple<TInfoUnit, TExprNode::TPtr, bool>>& expressionsMapPreAgg,
+                                                       TVector<std::pair<TInfoUnit, TExprNode::TPtr>>& groupByKeysExpressionsMap,
+                                                       TAggregationTraits& aggTraits, TAggregationTraits& distinctAggregationTraitsPostAggregate,
+                                                       TVector<std::tuple<TInfoUnit, TExprNode::TPtr, bool>>& expressionsMapPostAgg,
+                                                       ui64& uniqueAggColumnId, TExprContext& ctx, TPositionHandle pos) {
+    THashMap<TString, TWindowTraits> windows;
+    for (const auto& yqlWindow : windowSetting->Child(1)->Children()) {
+        Y_ENSURE(yqlWindow->IsCallable("YqlWindow"), "Expected YqlWindow, got " << yqlWindow->Content());
+
+        TWindowTraits traits;
+        traits.Name = TString(yqlWindow->Child(0)->Content());
+
+        for (const auto& group : yqlWindow->Child(2)->Children()) {
+            Y_ENSURE(group->IsCallable("YqlGroup"), "Expected YqlGroup in PARTITION BY, got " << group->Content());
+            traits.PartitionKeys.push_back(ResolveWindowKeyColumn(group->ChildPtr(1), "win_partition", aggregationUniqueColNames, expressionsMapPreAgg,
+                                                                  groupByKeysExpressionsMap, aggTraits, distinctAggregationTraitsPostAggregate,
+                                                                  expressionsMapPostAgg, uniqueAggColumnId, ctx, pos));
+        }
+
+        for (const auto& sortItem : yqlWindow->Child(3)->Children()) {
+            Y_ENSURE(sortItem->IsCallable("YqlSort"), "Expected YqlSort in the window ORDER BY, got " << sortItem->Content());
+            TWindowSortKey key;
+            key.Column = ResolveWindowKeyColumn(sortItem->ChildPtr(1), "win_sort", aggregationUniqueColNames, expressionsMapPreAgg,
+                                                groupByKeysExpressionsMap, aggTraits, distinctAggregationTraitsPostAggregate, expressionsMapPostAgg,
+                                                uniqueAggColumnId, ctx, pos);
+            key.Direction = TString(sortItem->Child(2)->Content());
+            key.NullsFirst = TString(sortItem->Child(3)->Content());
+            traits.SortKeys.push_back(std::move(key));
+        }
+
+        const auto& frame = *yqlWindow->Child(4);
+        const auto frameType = GetSettingValue(frame, "type");
+        // It seems like groups are not supported even in yql.
+        Y_ENSURE(frameType != "groups", "New RBO does not support GROUPS window frames");
+        Y_ENSURE(!HasSettingValue(frame, "exclude"), "New RBO does not support window frame exclusion");
+        traits.FrameType = frameType == "range" ? "Range" : "Rows";
+
+        const auto fromAtom = GetSettingValue(frame, "from");
+        traits.BeginKind = fromAtom ? FrameBoundKindFromAtom(fromAtom) : "UnboundedPreceding";
+        traits.BeginValue = GetFrameBoundValue(frame, "from_value");
+
+        const auto toAtom = GetSettingValue(frame, "to");
+        // If no explicit end for the frame:
+        // 1) If order by is not specified - unbounded following.
+        // 2) If order is specified - current row.
+        traits.EndKind = toAtom ? FrameBoundKindFromAtom(toAtom) : (traits.SortKeys.empty() ? "UnboundedFollowing" : "CurrentRow");
+        traits.EndValue = GetFrameBoundValue(frame, "to_value");
+
+        windows.emplace(traits.Name, std::move(traits));
+    }
+
+    return windows;
+}
+
+void ProcessWindowCalls(THashMap<TString, TWindowTraits>& windows, TVector<std::tuple<TInfoUnit, TExprNode::TPtr, bool>>& expressionsMapPostAgg,
+                        TVector<std::tuple<TInfoUnit, TExprNode::TPtr, bool>>& expressionsMapPostWindow, TVector<TString>& usedWindowsInOrder,
+                        ui64& uniqueAggColumnId, TExprContext& ctx, TPositionHandle pos) {
+    TVector<std::tuple<TInfoUnit, TExprNode::TPtr, bool>> remainingPostAgg;
+    TVector<std::tuple<TInfoUnit, TExprNode::TPtr, bool>> hoistedArguments;
+
+    for (auto& entry : expressionsMapPostAgg) {
+        auto& [colName, lambdaPtr, forceOptional] = entry;
+        auto lambda = TCoLambda(lambdaPtr);
+        auto calls = CollectWindowCalls(lambda.Body().Ptr());
+        if (calls.empty()) {
+            remainingPostAgg.push_back(entry);
+            continue;
+        }
+
+        TNodeOnNodeOwnedMap replacement;
+        for (const auto& call : calls) {
+            const auto windowName = GetWindowName(call);
+            auto it = windows.find(windowName);
+            Y_ENSURE(it != windows.end(), "Unknown window " << windowName);
+            auto& traits = it->second;
+
+            TWindowFuncTraits func;
+            func.Function = GetWindowFunctionName(call);
+            func.Kind = call->IsCallable("YqlWin") ? "Native" : "Aggregate";
+            Y_ENSURE(SupportedWindowFunctions.contains(func.Function), "Window function " << func.Function << " is not supported");
+
+            for (ui32 i = 4; i < call->ChildrenSize(); ++i) {
+                auto argument = call->ChildPtr(i);
+                if (argument->IsCallable("Member")) {
+                    // Strip a prefix.
+                    func.Arguments.push_back(NormalizeColumnName(TCoMember(argument).Name().StringValue()));
+                    continue;
+                }
+                const auto argColName = GenerateUniqueColumnName(uniqueAggColumnId, "win_arg", "win_col");
+                // clang-format off
+                auto argLambda = Build<TCoLambda>(ctx, pos)
+                    .Args({"_win_arg_"})
+                    .Body<TExprApplier>()
+                        .Apply(TExprBase(argument))
+                        .With(lambda.Args().Arg(0), "_win_arg_")
+                    .Build()
+                .Done().Ptr();
+                // clang-format on
+                hoistedArguments.emplace_back(TInfoUnit(argColName), argLambda, false);
+                func.Arguments.push_back(argColName);
+            }
+
+            func.ResultColName = GenerateUniqueColumnName(uniqueAggColumnId, "win_result", "win_col");
+            if (traits.Funcs.empty()) {
+                usedWindowsInOrder.push_back(windowName);
+            }
+            traits.Funcs.push_back(func);
+
+            // clang-format off
+            replacement[call.Get()] = Build<TCoMember>(ctx, pos)
+                .Struct(lambda.Args().Arg(0))
+                .Name<TCoAtom>()
+                    .Value(func.ResultColName)
+                .Build()
+            .Done().Ptr();
+            // clang-format on
+        }
+
+        // clang-format off
+        auto newLambda = Build<TCoLambda>(ctx, pos)
+            .Args(lambda.Args())
+            .Body(ctx.ReplaceNodes(lambda.Body().Ptr(), replacement))
+        .Done().Ptr();
+        // clang-format on
+        expressionsMapPostWindow.emplace_back(colName, newLambda, forceOptional);
+    }
+
+    for (auto& hoisted : hoistedArguments) {
+        remainingPostAgg.push_back(hoisted);
+    }
+    expressionsMapPostAgg = std::move(remainingPostAgg);
+}
+
+void KeepWindowInputsAfterAggregation(const THashMap<TString, TWindowTraits>& windows, const TVector<TString>& usedWindowsInOrder,
+                                      const TVector<TInfoUnit>& aggKeyColumns,
+                                      TVector<std::tuple<TInfoUnit, TExprNode::TPtr, bool>>& expressionsMapPostAgg, TExprContext& ctx,
+                                      TPositionHandle pos) {
+    THashSet<TString> alreadyProduced;
+    for (const auto& key : aggKeyColumns) {
+        alreadyProduced.insert(key.GetFullName());
+    }
+    for (const auto& entry : expressionsMapPostAgg) {
+        alreadyProduced.insert(std::get<0>(entry).GetFullName());
+    }
+
+    auto keep = [&](const TString& colName) {
+        if (colName.empty() || !alreadyProduced.insert(colName).second) {
+            return;
+        }
+        // clang-format off
+        auto passThrough = Build<TCoLambda>(ctx, pos)
+            .Args({"_win_keep_arg_"})
+            .Body<TCoMember>()
+                .Struct("_win_keep_arg_")
+                .Name<TCoAtom>().Value(colName).Build()
+            .Build()
+        .Done().Ptr();
+        // clang-format on
+        expressionsMapPostAgg.emplace_back(TInfoUnit(colName), passThrough, false);
+    };
+
+    for (const auto& windowName : usedWindowsInOrder) {
+        const auto& spec = windows.at(windowName);
+        for (const auto& key : spec.PartitionKeys) {
+            keep(key);
+        }
+        for (const auto& key : spec.SortKeys) {
+            keep(key.Column);
+        }
+        for (const auto& func : spec.Funcs) {
+            for (const auto& argument : func.Arguments) {
+                keep(argument);
+            }
+        }
+    }
+}
+
+TExprNode::TPtr BuildWindowOperators(TExprNode::TPtr input, const THashMap<TString, TWindowTraits>& windows,
+                                     const TVector<TString>& usedWindowsInOrder,
+                                     const TVector<std::tuple<TInfoUnit, TExprNode::TPtr, bool>>& expressionsMapPostWindow, TExprContext& ctx,
+                                     TPositionHandle pos) {
+    for (const auto& windowName : usedWindowsInOrder) {
+        const auto& spec = windows.at(windowName);
+
+        TVector<TExprNode::TPtr> funcNodes;
+        for (const auto& func : spec.Funcs) {
+            TVector<TExprNode::TPtr> argumentNodes;
+            for (const auto& argument : func.Arguments) {
+                argumentNodes.push_back(Build<TCoAtom>(ctx, pos).Value(argument).Done().Ptr());
+            }
+
+            // clang-format off
+            funcNodes.push_back(Build<TKqpOpWindowFunc>(ctx, pos)
+                .Function().Value(func.Function).Build()
+                .Kind().Value(func.Kind).Build()
+                .ResultColName().Value(func.ResultColName).Build()
+                .Arguments().Add(argumentNodes).Build()
+            .Done().Ptr());
+            // clang-format on
+        }
+
+        TVector<TExprNode::TPtr> partitionKeyNodes;
+        for (const auto& key : spec.PartitionKeys) {
+            partitionKeyNodes.push_back(Build<TCoAtom>(ctx, pos).Value(key).Done().Ptr());
+        }
+
+        TVector<TExprNode::TPtr> sortNodes;
+        for (const auto& key : spec.SortKeys) {
+            // clang-format off
+            auto sortLambda = Build<TCoLambda>(ctx, pos)
+                .Args({"_win_sort_arg_"})
+                .Body<TCoMember>()
+                    .Struct("_win_sort_arg_")
+                    .Name<TCoAtom>().Value(key.Column).Build()
+                .Build()
+            .Done().Ptr();
+
+            sortNodes.push_back(Build<TKqpOpSortElement>(ctx, pos)
+                .Input(input)
+                .Direction().Value(key.Direction).Build()
+                .NullsFirst().Value(key.NullsFirst).Build()
+                .Lambda(sortLambda)
+            .Done().Ptr());
+            // clang-format on
+        }
+
+        // clang-format off
+        auto frameNode = Build<TKqpOpWindowFrame>(ctx, pos)
+            .FrameType().Value(spec.FrameType).Build()
+            .BeginKind().Value(spec.BeginKind).Build()
+            .BeginValue().Value(ToString(spec.BeginValue)).Build()
+            .EndKind().Value(spec.EndKind).Build()
+            .EndValue().Value(ToString(spec.EndValue)).Build()
+        .Done().Ptr();
+
+        input = Build<TKqpOpWindow>(ctx, pos)
+            .Input(input)
+            .WindowFuncs().Add(funcNodes).Build()
+            .PartitionKeys().Add(partitionKeyNodes).Build()
+            .SortExpressions().Add(sortNodes).Build()
+            .Frame(frameNode)
+        .Done().Ptr();
+        // clang-format on
+    }
+
+    if (expressionsMapPostWindow.empty()) {
+        return input;
+    }
+
+    TVector<TExprNode::TPtr> mapElements;
+    for (const auto& [colName, expr, forceOptional] : expressionsMapPostWindow) {
+        // clang-format off
+        mapElements.push_back(Build<TKqpOpMapElementLambda>(ctx, pos)
+            .Input(input)
+            .Variable().Value(colName.GetFullName()).Build()
+            .Lambda(expr)
+            .ForceOptional().Value(forceOptional ? "True" : "False").Build()
+        .Done().Ptr());
+        // clang-format on
+    }
+
+    // clang-format off
+    return Build<TKqpOpMap>(ctx, pos)
+        .Input(input)
+        .MapElements().Add(mapElements).Build()
+    .Done().Ptr();
+    // clang-format on
+}
+
+bool CanHashDistinctProjection(const TExprNode& setItem) {
+    // Keep the existing lowering if a projected value cannot be a DqPhyHashCombine key.
+    // An outer query may discard that value and still use the grouped rows.
+    const auto type = setItem.GetTypeAnn();
+    if (!type) {
+        return false;
+    }
+    const auto* row = type->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
+    return AllOf(row->GetItems(), [](const TItemExprType* item) {
+        return IsDataOrOptionalOfData(item->GetItemType());
+    });
+}
+
+TVector<TInfoUnit> GetProjectionKeys(const TVector<TString>& projection) {
+    TVector<TInfoUnit> keys;
+    keys.reserve(projection.size());
+    for (const auto& name : projection) {
+        // A SELECT alias is a literal output name, even when it contains a dot.
+        keys.emplace_back(TString{}, name);
+    }
+    return keys;
+}
+
 void ProcessAggregationsInHaving(TExprNode::TPtr having, THashSet<TString>& aggregationUniqueColNames,
                                  TVector<std::tuple<TInfoUnit, TExprNode::TPtr, bool>>& expressionsMapPreAgg,
                                  TVector<std::pair<TInfoUnit, TExprNode::TPtr>>& groupByKeysExpressionsMap, TAggregationTraits& aggTraits,
@@ -898,7 +1578,7 @@ void ProcessAggregationsInResultItems(TExprNode::TPtr result, THashSet<TString>&
     // For each result item, we want to process result lambda to extract aggregations and pre/post expressions.
     for (ui32 i = 0, e = result->Child(1)->ChildrenSize(); i < e; ++i) {
         auto resultItem = result->Child(1)->ChildPtr(i);
-        ProcessAggregations(resultItem->ChildPtr(2), TString(resultItem->Child(0)->Content()), aggregationUniqueColNames, expressionsMapPreAgg,
+        ProcessAggregations(resultItem->TailPtr(), TString(resultItem->Child(0)->Content()), aggregationUniqueColNames, expressionsMapPreAgg,
                             groupByKeysExpressionsMap, aggTraits, distinctAggregationTraitsPostAggregate, expressionsMapPostAgg, uniqueAggColumnId, distinctAll,
                             ctx, pos);
     }
@@ -970,15 +1650,13 @@ TExprNode::TPtr BuildLimit(TExprNode::TPtr input, TExprNode::TPtr limit, TExprNo
     return limitBuilder.Done().Ptr();
 }
 
-bool HasRollup(const TVector<TVector<TVector<TString>>>& groupBySets) {
+bool HasRollup(const TVector<TVector<TVector<ui32>>>& groupingSetComponents) {
     bool hasRollup = false;
-    for (const auto& groupBySet : groupBySets) {
-        if (!hasRollup) {
-            hasRollup = groupBySet.size() > 1;
-        }
+    for (const auto& component : groupingSetComponents) {
+        hasRollup = hasRollup || component.size() > 1;
     }
 
-    Y_ENSURE(!hasRollup || (hasRollup && groupBySets.size() == 1), "Unsupported group sets.");
+    Y_ENSURE(!hasRollup || groupingSetComponents.size() == 1, "Unsupported grouping sets. Only rollup is supported.");
     return hasRollup;
 }
 
@@ -989,8 +1667,13 @@ TExprNode::TListType FindSublinks(const TExprNode::TPtr& node) {
     });
 }
 
+bool IsAsTable(const TExprNode::TPtr input) {
+    return TCoParameter::Match(input.Get()) ||
+           (input->IsCallable("ToList") && TCoParameter::Match(input->HeadPtr().Get()));
+}
+
 TExprNode::TPtr RewriteSublinks(TExprNode::TPtr& node, TExprContext& ctx, const TTypeAnnotationContext& typeCtx, const TKqpOptimizeContext& kqpCtx,
-                              ui64& uniqueSourceIdCounter, THashMap<const TExprNode*, TExprNode::TPtr>& translated) {
+                              ui64& uniqueSourceIdCounter, ui64& uniqueColumnIdCounter, THashMap<const TExprNode*, TExprNode::TPtr>& translated) {
 
     auto sublinks = FindSublinks(node);
     YQL_CLOG(TRACE, ProviderKikimr) << "Sublinks size: " << sublinks.size();
@@ -998,30 +1681,30 @@ TExprNode::TPtr RewriteSublinks(TExprNode::TPtr& node, TExprContext& ctx, const 
     if (sublinks.empty()) {
         return node;
     }
-    
-    while (auto currentSize = sublinks.size()) {
-        auto& sublink = sublinks[currentSize-1];
+
+    while (!sublinks.empty()) {
+        auto& sublink = sublinks.back();
 
         TNodeOnNodeOwnedMap nodeReplacementMap;
         TExprNode::TPtr newNode;
 
-        auto newSubquery = RewriteSelect(sublink->ChildPtr(4), ctx, typeCtx, kqpCtx, uniqueSourceIdCounter, translated, false);
+        auto newSubquery = RewriteSelect(sublink->ChildPtr(4), ctx, typeCtx, kqpCtx, uniqueSourceIdCounter, uniqueColumnIdCounter, translated, false);
+        auto sublinkType = sublink->Child(0)->Content();
 
-        if (sublink->Child(0)->Content() == "expr") {
+        if (sublinkType == "expr") {
             // clang-format off
             newNode = Build<TKqpExprSublink>(ctx, node->Pos())
                 .Subquery(newSubquery)
                 .Done().Ptr();
             // clang-format on
-        } else if (sublink->Child(0)->Content() == "any") {
-            // clang-format off
-            newNode = Build<TKqpInSublink>(ctx, node->Pos())
-                .Subquery(newSubquery)
-                .OuterType(sublink->Child(2))
-                .InLambda(sublink->Child(3))
-                .Done().Ptr();
-            // clang-format on
-        } else if (sublink->Child(0)->Content() == "exists") {
+        } else if (sublinkType == "any") {
+            TExprNode::TListType children{newSubquery, sublink->ChildPtr(2), sublink->ChildPtr(3)};
+            // The YqlSubLink settings say whether IN is ANSI, which decides the type of its result.
+            if (sublink->ChildrenSize() > 5) {
+                children.push_back(sublink->ChildPtr(5));
+            }
+            newNode = ctx.NewCallable(node->Pos(), TKqpInSublink::CallableName(), std::move(children));
+        } else if (sublinkType == "exists") {
             // clang-format off
             newNode = Build<TKqpExistsSublink>(ctx, node->Pos())
                 .Subquery(newSubquery)
@@ -1036,32 +1719,336 @@ TExprNode::TPtr RewriteSublinks(TExprNode::TPtr& node, TExprContext& ctx, const 
         node = ctx.ReplaceNodes(std::move(node), nodeReplacementMap);
         sublinks = FindSublinks(node);
     }
-
     return node;
+}
+} // anonymous namespace
+
+namespace {
+
+TExprNode::TPtr RewriteReadOrEffectInput(const TExprNode::TPtr& node, TExprContext& ctx,
+    const TKqpOptimizeContext& kqpCtx, ui64& uniqueSourceIdCounter) {
+    if (TKqpOpRoot::Match(node.Get())) {
+        return TKqpOpRoot(node).Input().Ptr();
+    }
+    if (auto sequencer = TMaybeNode<TKqlSequencer>(node)) {
+        // Import sequencing as its own operator. The surrounding row maps are
+        // rewritten normally and can bind the columns this operator defines.
+        return Build<TKqlSequencer>(ctx, node->Pos()).InitFrom(sequencer.Cast())
+            .Input(RewriteReadOrEffectInput(sequencer.Cast().Input().Ptr(), ctx, kqpCtx, uniqueSourceIdCounter))
+            .Done().Ptr();
+    }
+    if (TKqlReadTableIndexRanges::Match(node.Get())) {
+        if (auto read = BuildViewIndexOpRead(TKqlReadTableIndexRanges(node), "", kqpCtx, uniqueSourceIdCounter, ctx, node->Pos())) {
+            return read;
+        }
+        // Reuse index metadata/covering expansion, then import its read and
+        // optional main-table lookup into the relational plan.
+        auto expanded = NOpt::KqpRewriteIndexRead(TExprBase(node), ctx, kqpCtx).Ptr();
+        Y_ENSURE(expanded != node, "Could not expand an explicit index read");
+        return RewriteReadOrEffectInput(expanded, ctx, kqpCtx, uniqueSourceIdCounter);
+    }
+    if (TKqlStreamLookupTable::Match(node.Get())) {
+        const auto lookup = TKqlStreamLookupTable(node);
+        return Build<TKqlStreamLookupTable>(ctx, node->Pos()).InitFrom(lookup)
+            .LookupKeys(RewriteReadOrEffectInput(lookup.LookupKeys().Ptr(), ctx, kqpCtx, uniqueSourceIdCounter))
+            .Done().Ptr();
+    }
+    if (TKqlReadTableRanges::Match(node.Get())) {
+        const auto read = TKqlReadTableRanges(node);
+        Y_ENSURE(read.Ranges().Maybe<TCoVoid>(), "Unexpected ranges in a predicate write");
+        Y_ENSURE(!TKqpReadTableSettings::Parse(read).Sampling, "Sampling in a predicate write");
+        const auto& table = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, read.Table().Path());
+        auto sourceType = GetTableSourceType(table, ctx, node->Pos());
+        if (kqpCtx.Config->GetEnableFallbackOnRowTables() && sourceType->Content() == "Row") {
+            Y_ENSURE(false, "Fallback due to row table flag");
+        }
+        return Build<TKqpOpRead>(ctx, node->Pos())
+            .Table(read.Table())
+            .Alias().Build("")
+            .Columns(read.Columns())
+            .SourceType(sourceType)
+            .UniqueId().Value(ToString(uniqueSourceIdCounter++)).Build()
+            .Settings(BuildOpReadSettings(read, ctx, node->Pos()))
+            .Done().Ptr();
+    }
+    if (TCoFilter::Match(node.Get()) || TCoOrderedFilter::Match(node.Get())) {
+        return Build<TKqpOpFilter>(ctx, node->Pos())
+            .Input(RewriteReadOrEffectInput(node->HeadPtr(), ctx, kqpCtx, uniqueSourceIdCounter))
+            .Lambda(node->ChildPtr(1)).Done().Ptr();
+    }
+    if (TCoExtractMembers::Match(node.Get())) {
+        return Build<TKqpOpProject>(ctx, node->Pos())
+            .Input(RewriteReadOrEffectInput(node->HeadPtr(), ctx, kqpCtx, uniqueSourceIdCounter))
+            .ProjectList(node->ChildPtr(1)).Done().Ptr();
+    }
+    Y_ENSURE(TCoMap::Match(node.Get()) || TCoOrderedMap::Match(node.Get()),
+        "Unsupported input to table effect: " << node->Content());
+    const auto map = TCoMapBase(node);
+    auto newInput = RewriteReadOrEffectInput(map.Input().Ptr(), ctx, kqpCtx, uniqueSourceIdCounter);
+    auto lambda = map.Lambda();
+    auto asStruct = lambda.Body().Maybe<TCoAsStruct>();
+    Y_ENSURE(asStruct, "New RBO cannot import a table-effect Map whose body is not AsStruct");
+
+    TVector<TExprNode::TPtr> mapElements;
+
+    for (auto ch : asStruct.Cast()) {
+        Y_ENSURE(ch.Size()==2);
+        auto name = ch.Item(0);
+        auto expr = ch.Item(1);
+
+        // clang-format off
+        mapElements.push_back(Build<TKqpOpMapElementLambda>(ctx, node->Pos())
+            .Input(newInput)
+            .Variable(name.Cast<TCoAtom>())
+            .Lambda<TCoLambda>()
+                .Args({"_map_arg_"})
+                .Body<TExprApplier>()
+                    .Apply(expr)
+                    .With(TCoLambda(lambda).Args().Arg(0), "_map_arg_")
+                .Build()
+            .Build()
+            .ForceOptional().Value("False").Build()
+        .Done().Ptr());
+        // clang-format on
+    }
+
+    // clang-format off
+    newInput = Build<TKqpOpMap>(ctx, node->Pos())
+        .Input(newInput)
+        .MapElements()
+            .Add(mapElements)
+        .Build()
+        .Project()
+            .Value("true")
+        .Build()
+    .Done().Ptr();
+    // clang-format on
+    return newInput;
 }
 
 } // anonymous namespace
 
+TExprNode::TPtr RewriteTableEffect(const TExprNode::TPtr& node, TExprContext& ctx,
+    const TKqpOptimizeContext& kqpCtx, ui64& uniqueSourceIdCounter) {
+    Y_ENSURE(!kqpCtx.Config->GetEnableFallbackOnDML(), "Fallback due to DML fallback flag");
+    auto effectInput = node->ChildPtr(1);
+    while (auto constraint = TMaybeNode<TKqpWriteConstraint>(effectInput)) {
+        // The frontend also wraps ordinary writes in an empty constraint node.
+        // Nonempty columns require PG runtime NOT NULL checks, which New RBO
+        // does not support. Reject them before stripping the wrapper.
+        Y_ENSURE(constraint.Cast().Columns().Size() == 0,
+            "PG write constraints are not supported in New RBO");
+        effectInput = constraint.Cast().Input().Ptr();
+    }
+    auto newInput = RewriteReadOrEffectInput(effectInput, ctx, kqpCtx, uniqueSourceIdCounter);
+
+    TString effectType = TString(node->Content());
+
+    TKqlTableEffect tableEffect(node);
+    const auto& table = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, tableEffect.Table().Path());
+    for (const auto& index : table.Metadata->Indexes) {
+        Y_ENSURE(!index.ItUsedForWrite() || index.IsWrittenBySink(kqpCtx.Config->GetEnableIndexStreamWrite()),
+            "New RBO requires sink-maintained indexes (EnableIndexStreamWrite for global secondary indexes)");
+    }
+    TVector<TExprNode::TPtr> emptyList;
+
+    if (TKqlInsertRows::Match(node.Get()) || TKqlInsertRowsIndex::Match(node.Get())) {
+        TKqlInsertRowsBase insert(node);
+
+        TExprNode::TPtr settings = node->ChildPtr(TKqlInsertRows::idx_Settings);
+
+        return Build<TKqpOpRoot>(ctx, node->Pos())
+            .Input<TKqpOpTableEffect>()
+                .Input(newInput)
+                .GenerateColumnsIfInsert().Build()
+                .Table(tableEffect.Table())
+                .EffectType().Value(effectType).Build()
+                .Columns(insert.Columns())
+                .ReturningColumns(insert.ReturningColumns())
+                .IsBatch().Build()
+                .DefaultColumns().Build()
+                .Settings(settings)
+                .OnConflict(insert.OnConflict())
+            .Build()
+            .ColumnOrder(insert.ReturningColumns())
+            .Done().Ptr();
+    } else if (TKqlUpdateRows::Match(node.Get())){
+        TKqlUpdateRows update(node);
+
+        return Build<TKqpOpRoot>(ctx, node->Pos())
+            .Input<TKqpOpTableEffect>()
+                .Input(newInput)
+                .GenerateColumnsIfInsert().Build()
+                .Table(tableEffect.Table())
+                .EffectType().Value(effectType).Build()
+                .Columns(update.Columns())
+                .ReturningColumns(update.ReturningColumns())
+                .IsBatch().Build()
+                .DefaultColumns().Build()
+                .Settings().Build()
+                .OnConflict().Build()
+            .Build()
+            .ColumnOrder(update.ReturningColumns())
+            .Done().Ptr();
+    } else if (TKqlUpdateRowsIndex::Match(node.Get())){
+        TKqlUpdateRowsIndex update(node);
+
+        return Build<TKqpOpRoot>(ctx, node->Pos())
+            .Input<TKqpOpTableEffect>()
+                .Input(newInput)
+                .GenerateColumnsIfInsert().Build()
+                .Table(tableEffect.Table())
+                .EffectType().Value(effectType).Build()
+                .Columns(update.Columns())
+                .ReturningColumns(update.ReturningColumns())
+                .IsBatch(update.IsBatch())
+                .DefaultColumns().Build()
+                .Settings(update.Settings())
+                .OnConflict().Build()
+            .Build()
+            .ColumnOrder(update.ReturningColumns())
+            .Done().Ptr();
+    } else if (TKqlUpsertRows::Match(node.Get())){
+        TKqlUpsertRows upsert(node);
+
+        return Build<TKqpOpRoot>(ctx, node->Pos())
+            .Input<TKqpOpTableEffect>()
+                .Input(newInput)
+                .GenerateColumnsIfInsert().Build()
+                .Table(tableEffect.Table())
+                .EffectType().Value(effectType).Build()
+                .Columns(upsert.Columns())
+                .ReturningColumns(upsert.ReturningColumns())
+                .IsBatch(upsert.IsBatch())
+                .DefaultColumns(upsert.DefaultColumns())
+                .Settings(upsert.Settings())
+                .OnConflict().Build()
+            .Build()
+            .ColumnOrder(upsert.ReturningColumns())
+            .Done().Ptr();
+    } else if (TKqlUpsertRowsIndex::Match(node.Get())) {
+        const auto upsert = TKqlUpsertRowsIndex(node);
+        return Build<TKqpOpRoot>(ctx, node->Pos())
+            .Input<TKqpOpTableEffect>()
+                .Input(newInput)
+                .GenerateColumnsIfInsert().Build()
+                .Table(tableEffect.Table())
+                .EffectType().Value(effectType).Build()
+                .Columns(upsert.Columns())
+                .ReturningColumns(upsert.ReturningColumns())
+                .IsBatch(upsert.IsBatch())
+                .DefaultColumns(upsert.GenerateColumnsIfInsert())
+                .Settings(upsert.Settings())
+                .OnConflict().Build()
+            .Build()
+            .ColumnOrder(upsert.ReturningColumns())
+            .Done().Ptr();
+    } else if (TKqlDeleteRows::Match(node.Get())) {
+        TKqlDeleteRows deleteRows(node);
+
+        return Build<TKqpOpRoot>(ctx, node->Pos())
+            .Input<TKqpOpTableEffect>()
+                .Input(newInput)
+                .GenerateColumnsIfInsert().Build()
+                .Table(tableEffect.Table())
+                .EffectType().Value(effectType).Build()
+                .Columns().Add(emptyList).Build()
+                .ReturningColumns(deleteRows.ReturningColumns())
+                .IsBatch(deleteRows.IsBatch())
+                .DefaultColumns().Add(emptyList).Build()
+                .Settings(deleteRows.Settings() ? deleteRows.Settings().Cast().Ptr() : ctx.NewList(node->Pos(), {}))
+                .OnConflict().Build()
+            .Build()
+            .ColumnOrder(deleteRows.ReturningColumns())
+            .Done().Ptr();
+    } else if (TKqlDeleteRowsIndex::Match(node.Get())) {
+        TKqlDeleteRowsIndex deleteRows(node);
+
+        return Build<TKqpOpRoot>(ctx, node->Pos())
+            .Input<TKqpOpTableEffect>()
+                .Input(newInput)
+                .GenerateColumnsIfInsert().Build()
+                .Table(tableEffect.Table())
+                .EffectType().Value(effectType).Build()
+                .Columns().Add(emptyList).Build()
+                .ReturningColumns(deleteRows.ReturningColumns())
+                .IsBatch(deleteRows.IsBatch())
+                .DefaultColumns().Add(emptyList).Build()
+                .Settings().Build()
+                .OnConflict().Build()
+            .Build()
+            .ColumnOrder(deleteRows.ReturningColumns())
+            .Done().Ptr();
+    }
+    else {
+        Y_ENSURE(false, "Unsupported table effects operation");
+    }
+}
+
 TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, const TTypeAnnotationContext& typeCtx, const TKqpOptimizeContext& kqpCtx,
-                              ui64& uniqueSourceIdCounter, THashMap<const TExprNode*, TExprNode::TPtr>& translated, bool generateRoot) {
-    
+                              ui64& uniqueSourceIdCounter, ui64& uniqueColumnIdCounter, THashMap<const TExprNode*, TExprNode::TPtr>& translated,
+                              bool generateRoot) {
+
     if(translated.contains(input.Get())) {
         return translated.at(input.Get());
     }
     TVector<TString> finalColumnOrder;
-    // Start from beggining for each proccesed select;
-    ui64 uniqueAggColumnId = 0;
+    bool starResult = false;
+    // Generated column names must be unique across the whole query.
+    ui64& uniqueAggColumnId = uniqueColumnIdCounter;
 
     TExprNode::TPtr node = input;
 
     if (generateRoot) {
-        node = RewriteSublinks(node, ctx, typeCtx, kqpCtx, uniqueSourceIdCounter, translated);
+        node = RewriteSublinks(node, ctx, typeCtx, kqpCtx, uniqueSourceIdCounter, uniqueColumnIdCounter, translated);
     }
 
+    const auto& originalSetItems = GetSetting(input->Head(), "set_items")->Tail();
     auto setItems = GetSetting(node->Head(), "set_items")->TailPtr();
+    auto limit = GetSetting(node->Head(), "limit");
+    auto offset = GetSetting(node->Head(), "offset");
     TVector<TExprNode::TPtr> setItemsResults;
     for (ui32 i = 0; i < setItems->ChildrenSize(); ++i) {
         auto setItem = setItems->ChildPtr(i);
+
+        if (auto values = GetSetting(setItem->Tail(), "values")) {
+            starResult = false;
+            Y_ENSURE(!GetSetting(setItem->Tail(), "result"), "VALUES cannot have a result projection");
+            // VALUES supplies rows directly. Do not silently discard SELECT clauses
+            // that would need their own relational operators.
+            for (const auto setting : {"from", "where", "group_exprs", "group_sets", "having", "window", "distinct_all", "distinct_on"}) {
+                Y_ENSURE(!GetSetting(setItem->Tail(), setting), "Unsupported VALUES setting: " << setting);
+            }
+
+            const auto pos = setItem->Pos();
+            auto row = ctx.NewArgument(pos, "row");
+            TExprNode::TListType members;
+            TColumnOrder order;
+            finalColumnOrder.clear();
+            for (ui32 column = 0; column < values->Child(1)->ChildrenSize(); ++column) {
+                auto name = values->Child(1)->ChildPtr(column);
+                members.push_back(ctx.NewList(pos, {name,
+                    ctx.NewCallable(pos, "Nth", {row, ctx.NewAtom(pos, ToString(column))})}));
+                order.AddColumn(TString(name->Content()));
+                finalColumnOrder.emplace_back(name->Content());
+            }
+
+            // Match the ordinary SQL VALUES lowering: its input is a list of
+            // tuples, whereas EmptySource consumes a list of named structs.
+            auto rows = ctx.NewCallable(pos, "OrderedMap", {values->ChildPtr(2),
+                ctx.NewLambda(pos, ctx.NewArguments(pos, {row}), ctx.NewCallable(pos, "AsStruct", std::move(members)))});
+            if (!GetSetting(setItem->Tail(), "unknowns_allowed")) {
+                rows = ctx.NewCallable(pos, "YqlReplaceUnknown", {rows});
+            }
+            rows = KeepColumnOrder(order, rows, ctx);
+
+            auto source = Build<TKqpOpEmptySource>(ctx, pos).Input(rows).Done().Ptr();
+            if (auto sort = GetSetting(setItem->Tail(), "sort")) {
+                source = BuildSort(source, sort, {}, ctx);
+            }
+            setItemsResults.push_back(source);
+            continue;
+        }
 
         TVector<TExprNode::TPtr> resultElements;
         // In pg syntax duplicate attributes are allowed in the results, but we need to rename them
@@ -1093,17 +2080,33 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
 
                 if (TKqlReadTableRanges::Match(childExpr.Get())) {
                     auto readExpr = TKqlReadTableRanges(childExpr);
+                    YQL_ENSURE(!TKqpReadTableSettings::Parse(readExpr).Sampling,
+                        "Sampling is not supported by the relational optimizer");
                     const auto& tableDesc = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, readExpr.Table().Path());
+                    auto sourceType = GetTableSourceType(tableDesc, ctx, node->Pos());
+                    if (kqpCtx.Config->GetEnableFallbackOnRowTables() && sourceType->Content() == "Row") {
+                        Y_ENSURE(false, "Fallback due to row table flag");
+                    }
 
                     // clang-format off
                     fromExpr = Build<TKqpOpRead>(ctx, node->Pos())
                         .Table(readExpr.Table())
                         .Alias(alias)
                         .Columns(readExpr.Columns())
-                        .SourceType(GetTableSourceType(tableDesc, ctx, node->Pos()))
+                        .SourceType(sourceType)
                         .UniqueId().Value(std::to_string(uniqueSourceIdCounter++)).Build()
+                        .Settings(BuildOpReadSettings(readExpr, ctx, node->Pos()))
                     .Done().Ptr();
                     // clang-format on
+                }
+                else if (TKqlReadTableIndexRanges::Match(childExpr.Get())) {
+                    fromExpr = BuildViewIndexOpRead(TKqlReadTableIndexRanges(childExpr), alias->Content(), kqpCtx,
+                                                    uniqueSourceIdCounter, ctx, node->Pos());
+                    if (!fromExpr) {
+                        fromExpr = Build<TKqpOpReplaceAlias>(ctx, node->Pos())
+                            .Input(RewriteReadOrEffectInput(childExpr, ctx, kqpCtx, uniqueSourceIdCounter))
+                            .Alias(alias).Done().Ptr();
+                    }
                 }
                 else if (childExpr->IsCallable("YqlSelect")){
                     TExprNode::TPtr subquery;
@@ -1111,7 +2114,24 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                     if (translated.contains(childExpr.Get())) {
                         subquery = translated.at(childExpr.Get());
                     } else {
-                        subquery = RewriteSelect(childExpr, ctx, typeCtx, kqpCtx, uniqueSourceIdCounter, translated, false);
+                        subquery = RewriteSelect(childExpr, ctx, typeCtx, kqpCtx, uniqueSourceIdCounter, uniqueColumnIdCounter, translated, false);
+                    }
+
+                    // The legacy frontend moves ORDER BY into its generated
+                    // INSERT wrapper, but leaves a single SELECT's LIMIT/OFFSET
+                    // on the source. Apply that limit after the wrapper's sort.
+                    // The into_values marker identifies this wrapper; do not
+                    // move limits across explicit SQL subquery boundaries.
+                    if (GetSetting(fromItem->Tail(), "into_values") && setItems->ChildrenSize() == 1
+                        && from->Child(1)->ChildrenSize() == 1 && GetSetting(setItem->Tail(), "sort")
+                        && !limit && !offset) {
+                        limit = GetSetting(childExpr->Head(), "limit");
+                        offset = GetSetting(childExpr->Head(), "offset");
+                        if (limit) {
+                            Y_ENSURE(TKqpOpLimit::Match(subquery.Get()), "Expected limit on INSERT source");
+                            // Keep the cached source intact for other consumers.
+                            subquery = TKqpOpLimit(subquery).Input().Ptr();
+                        }
                     }
 
                     // We need to rename all the IUs in the subquery to reflect the new alias
@@ -1120,8 +2140,39 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                         .Alias(alias)
                         .Done().Ptr();
                 }
+                else if (IsAsTable(childExpr)) {
+                    auto param = childExpr->IsCallable("ToList") ? childExpr->HeadPtr() : childExpr;
+
+                    // clang-format off
+                    auto source = Build<TKqpOpEmptySource>(ctx, node->Pos())
+                        .Input(param)
+                    .Done();
+
+                    fromExpr = Build<TKqpOpReplaceAlias>(ctx, node->Pos())
+                        .Input(source)
+                        .Alias(alias)
+                    .Done().Ptr();
+                    // clang-format on
+                }
                 else {
                     Y_ENSURE(false, TStringBuilder() << "Unsupported callable: " << childExpr->Content());
+                }
+
+                auto into_values = GetSetting(fromItem->Tail(), "into_values");
+                if (into_values) {
+                    auto columnList = fromItem->ChildPtr(2);
+                    TVector<TExprNode::TPtr> columns;
+                    for (const auto & c : columnList->Children()) {
+                        TString columnName(c->Content());
+                        TString fullColumnName = TString(alias->Content()) + "." + columnName;
+                        columns.push_back(ctx.NewAtom(node->Pos(), fullColumnName));
+                    }
+                    fromExpr = Build<TKqpOpReplaceColumns>(ctx, node->Pos())
+                        .Input(fromExpr)
+                        .Columns()
+                            .Add(columns)
+                        .Build()
+                        .Done().Ptr();
                 }
 
                 aliasToInputMap.insert({TString(alias->Content()), fromExpr});
@@ -1139,6 +2190,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
         TVector<TString> leftSideAliases;
         TString rightSideAlias;
 
+        THashMap<TString, TExprNode::TListType> implicitUsingColumns;
         if (joinOps) {
             for (ui32 i = 0; i < joinOps->Tail().ChildrenSize(); ++i) {
                 ui32 tableInputsCount = 0;
@@ -1160,7 +2212,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                     TVector<TExprNode::TPtr> joinPredicates;
                     TExprNode::TPtr joinLambda;
                     Y_ENSURE(join->ChildrenSize() > 1 && join->Child(1)->ChildrenSize() > 1);
-                
+
                     auto yqlWhere = join->ChildPtr(1);
                     Y_ENSURE(yqlWhere->IsCallable("YqlWhere"), yqlWhere->Content());
                     Y_ENSURE(yqlWhere->ChildPtr(1)->IsLambda(), "YqlWhere invalid child type.");
@@ -1188,14 +2240,8 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
 
                     if (joinLambda) {
                         auto lambdaArg = TCoLambda(joinLambda).Args().Arg(0).Ptr();
-                        SplitJoinPredicatesByAliases(joinPredicates, leftSideAliases, rightSideAlias, leftSidePredicates, rightSidePredicates, joinFilterPredicates);
-                        if (leftSidePredicates.size()) {
-                            leftInput = BuildFilter(leftInput, lambdaArg, leftSidePredicates, ctx, node->Pos());
-                        }
-                        if (rightSidePredicates.size()) {
-                            rightInput = BuildFilter(rightInput, lambdaArg, rightSidePredicates, ctx, node->Pos());
-                        }
-                        for (auto & joinFilter : joinFilterPredicates) {
+
+                        for (auto & joinFilter : joinPredicates) {
                             auto joinF = BuildJoinFilter(leftInput, rightInput, lambdaArg, joinFilter, ctx, node->Pos());
                             joinFilters.push_back(joinF);
                         }
@@ -1218,6 +2264,18 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                         .Build()
                     .Done().Ptr();
                     // clang-format on
+                    // Typed SQL records the equal-named ON keys merged by star
+                    // expansion. A later equality extends the same merged key.
+                    if (join->ChildrenSize() > 2) {
+                        for (const auto& pair : join->Child(2)->Children()) {
+                            const auto name = SplitAliasedMemberName(TString(pair->Head().Content())).second;
+                            auto& columns = implicitUsingColumns[name];
+                            if (columns.empty()) {
+                                columns.push_back(pair->HeadPtr());
+                            }
+                            columns.push_back(pair->TailPtr());
+                        }
+                    }
                     tableInputsCount = 0;
                     leftSideAliases.push_back(rightSideAlias);
                 }
@@ -1324,8 +2382,8 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
         THashSet<TString> aggregationUniqueColNames;
         // Group by fields for renames or expressions.
         TVector<std::pair<TInfoUnit, TExprNode::TPtr>> groupByKeysExpressionsMap;
-        // Specifies a group sets.
-        TVector<TVector<TVector<TString>>> groupBySets;
+        // Grouping-set components as indexes into groupByKeysExpressionsMap.
+        TVector<TVector<TVector<ui32>>> groupingSetComponents;
 
         // Some additional information needed to build an aggregation pipeline.
         const bool distinctAll = !!GetSetting(setItem->Tail(), "distinct_all");
@@ -1341,23 +2399,22 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
             const auto groupSetsList = groupSetsExpr->TailPtr();
             for (ui32 i = 0; i < groupSetsList->ChildrenSize(); ++i) {
                 const auto setList = groupSetsList->ChildPtr(i);
-                TVector<TVector<TString>> groupBySet;
+                TVector<TVector<ui32>> groupingSetComponent;
                 for (ui32 j = 0; j < setList->ChildrenSize(); ++j) {
                     const auto setIndexes = setList->ChildPtr(j);
-                    TVector<TString> groupByIndexes;
-                    if (setIndexes->ChildrenSize() == 0) {
-                        groupByIndexes.emplace_back("empty");
-                    } else {
-                        for (ui32 k = 0; k < setIndexes->ChildrenSize(); ++k) {
-                            groupByIndexes.emplace_back(TString(setIndexes->ChildPtr(k)->Content()));
-                        }
+                    TVector<ui32> groupByIndexes;
+                    for (ui32 k = 0; k < setIndexes->ChildrenSize(); ++k) {
+                        ui32 groupIndex = 0;
+                        Y_ENSURE(TryFromString<ui32>(setIndexes->ChildPtr(k)->Content(), groupIndex));
+                        groupByIndexes.emplace_back(groupIndex);
                     }
-                    groupBySet.emplace_back(std::move(groupByIndexes));
+                    groupingSetComponent.emplace_back(std::move(groupByIndexes));
                 }
-                groupBySets.emplace_back(std::move(groupBySet));
+                groupingSetComponents.emplace_back(std::move(groupingSetComponent));
             }
         }
-        const bool hasRollup = HasRollup(groupBySets);
+        // TODO: Add support for other combination of grouping sets, currently only rollup is supported.
+        const bool hasRollup = HasRollup(groupingSetComponents);
 
         const auto groupExprsExpr = GetSetting(setItem->Tail(), "group_exprs");
         if (groupExprsExpr) {
@@ -1400,109 +2457,110 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
             }
         }
 
+        TGroupingIndicators groupingIndicators;
+        if (const auto groupingCalls = CollectGroupingCalls(setItem); !groupingCalls.empty()) {
+            THashMap<ui32, TInfoUnit> indicatorByKeyIndex;
+            if (hasRollup) {
+                for (const auto keyIndex : CollectGroupingKeyIndexes(groupingCalls)) {
+                    Y_ENSURE(keyIndex < groupByKeysExpressionsMap.size(), "GROUPING() argument is out of range");
+                    const TInfoUnit indicator(GenerateUniqueColumnName(uniqueAggColumnId, "grouping_result", "grouping_col"));
+                    indicatorByKeyIndex.emplace(keyIndex, indicator);
+                    groupingIndicators.emplace_back(groupByKeysExpressionsMap[keyIndex].first, indicator);
+                }
+            }
+
+            setItem = ReplaceGroupingCalls(setItem, indicatorByKeyIndex, ctx);
+        }
+
         auto having = GetSetting(setItem->Tail(), "having");
         if (having) {
             ProcessAggregationsInHaving(having, aggregationUniqueColNames, expressionsMapPreAgg, groupByKeysExpressionsMap, aggregationTraits,
                                         distinctAggregationTraitsPostAggregate, havingFilterLambda, uniqueAggColumnId, distinctAll, ctx, node->Pos());
         }
 
+        THashMap<TString, TWindowTraits> windows;
+        TVector<TString> usedWindowsInOrder;
+        TVector<std::tuple<TInfoUnit, TExprNode::TPtr, bool>> expressionsMapPostWindow;
+        if (auto windowSetting = GetSetting(setItem->Tail(), "window")) {
+            windows = ProcessWindowSettings(windowSetting, aggregationUniqueColNames, expressionsMapPreAgg, groupByKeysExpressionsMap, aggregationTraits,
+                                            distinctAggregationTraitsPostAggregate, expressionsMapPostAgg, uniqueAggColumnId, ctx, node->Pos());
+        }
+
         auto result = GetSetting(setItem->Tail(), "result");
+        Y_ENSURE(result, "New RBO expects either 'values' or 'result' at a set item");
+        starResult = result->Child(1)->ChildrenSize() == 1 && result->Child(1)->Head().Head().IsList();
+
+        auto sort = GetSetting(setItem->Tail(), "sort");
+        // Different groups can produce the same SELECT expression. Deduplicate its evaluated value.
+        const bool groupedDistinct = distinctAll && !hasRollup && !groupByKeysExpressionsMap.empty()
+            && CanHashDistinctProjection(*originalSetItems.Child(i));
+        const bool bindDistinctSort = groupedDistinct && sort && GetSetting(setItem->Tail(), "final_extra_sort_keys");
+        const bool distinctInAggregate = distinctAll && !groupedDistinct;
+
         // Process all aggregations in result item.
         ProcessAggregationsInResultItems(result, aggregationUniqueColNames, expressionsMapPreAgg, groupByKeysExpressionsMap, aggregationTraits,
-                                         distinctAggregationTraitsPostAggregate, expressionsMapPostAgg, uniqueAggColumnId, distinctAll, ctx, node->Pos());
+                                         distinctAggregationTraitsPostAggregate, expressionsMapPostAgg, uniqueAggColumnId, distinctInAggregate, ctx, node->Pos());
 
-        if (hasRollup) {
-            Y_ENSURE(groupBySets.size() == 1, "Invalid group sets size for rollup.");
-            Y_ENSURE(distinctAggregationTraitsPostAggregate.AggTraitsList.empty(), "Unsupported rollup with distinct all.");
-            const auto groupBySet = groupBySets.front();
-            TExprNode::TPtr rollupResultExpr;
+        // A windowed query without an aggregate has no projection to pass columns through, so
+        // its post-aggregate map keeps the input columns instead of listing them.
+        bool additivePostAggMap = false;
+        if (!windows.empty()) {
+            ProcessWindowCalls(windows, expressionsMapPostAgg, expressionsMapPostWindow, usedWindowsInOrder, uniqueAggColumnId, ctx, node->Pos());
+            additivePostAggMap = !usedWindowsInOrder.empty() && !hasRollup && !aggregationTraits.NeedsAggregate() &&
+                                 distinctAggregationTraitsPostAggregate.AggTraitsList.empty();
+            if (!additivePostAggMap) {
+                TVector<TInfoUnit> alreadyProducedColumns = aggregationTraits.KeyColumns;
+                const auto indicatorColumns = GetGroupingIndicatorColumns(groupingIndicators);
+                alreadyProducedColumns.insert(alreadyProducedColumns.end(), indicatorColumns.begin(), indicatorColumns.end());
 
-            for (const auto& groupByIndexes : groupBySet) {
-                auto aggregationTraitsForSet = aggregationTraits;
-                // We have to use keys based on group set.
-                aggregationTraitsForSet.KeyColumns.clear();
-                TVector<std::pair<TInfoUnit, TExprNode::TPtr>> groupByKeysExpressionsMapForSet;
-                TAggregationTraits distinctAggregationTraitsPostAggregateForSet = distinctAggregationTraitsPostAggregate;
-                TVector<std::tuple<TInfoUnit, TExprNode::TPtr, bool>> expressionsMapPostAggForSet = expressionsMapPostAgg;
-                TVector<std::tuple<TInfoUnit, TExprNode::TPtr, bool>> expressionsMapPreAggForSet = expressionsMapPreAgg;
-                THashSet<ui32> indexInGroupBySet;
-
-                for (const TString& groupByIndex : groupByIndexes) {
-                    // For empty set - no keys.
-                    if (groupByIndex != "empty") {
-                        ui32 groupIndex = 0;
-                        Y_ENSURE(TryFromString<ui32>(groupByIndex, groupIndex));
-                        Y_ENSURE(groupIndex < groupByKeysExpressionsMap.size());
-                        indexInGroupBySet.insert(groupIndex);
-                    }
-                }
-
-                for (ui32 i = 0; i < groupByKeysExpressionsMap.size(); ++i) {
-                    const auto groupByKeyPair = groupByKeysExpressionsMap[i];
-                    const auto keyColumn = groupByKeyPair.first;
-                    if (indexInGroupBySet.contains(i)) {
-                        aggregationTraitsForSet.KeyColumns.emplace_back(keyColumn);
-                        groupByKeysExpressionsMapForSet.emplace_back(std::move(groupByKeyPair));
-                    } else {
-                        const TTypeAnnotationNode* groupByKeyType = groupByKeyPair.second->GetTypeAnn();
-                        Y_ENSURE(groupByKeyType, "No type for group by key with rollup");
-
-                        if (groupByKeyType->IsOptionalOrNull()) {
-                            groupByKeyType = groupByKeyType->Cast<TOptionalExprType>()->GetItemType();
-                        }
-
-                        // clang-format off
-                        auto nullColumn = Build<TCoLambda>(ctx, node->Pos())
-                            .Args({"arg"})
-                            .Body<TCoNothing>()
-                                .OptionalType<TCoOptionalType>()
-                                    .ItemType(ExpandType(node->Pos(), *groupByKeyType, ctx))
-                                .Build()
-                            .Build()
-                        .Done().Ptr();
-                        // clang-format on
-                        expressionsMapPostAggForSet.emplace_back(keyColumn, nullColumn, false);
-                    }
-                }
-
-                auto aggregationForGroupSetResultExpr = BuildAggregationPipeline(
-                    resultExpr, std::move(expressionsMapPreAggForSet), std::move(groupByKeysExpressionsMapForSet),
-                    std::move(aggregationTraitsForSet),
-                    std::move(distinctAggregationTraitsPostAggregateForSet), havingFilterLambda, std::move(expressionsMapPostAggForSet), ctx, node->Pos());
-
-                if (rollupResultExpr) {
-                    // clang-format off
-                    rollupResultExpr = Build<TKqpOpSetOp>(ctx, node->Pos())
-                        .LeftInput(rollupResultExpr)
-                        .RightInput(aggregationForGroupSetResultExpr)
-                        .SetOp()
-                            .Value("union_all")
-                        .Build()
-                    .Done().Ptr();
-                    // clang-format on
-                } else {
-                    rollupResultExpr = aggregationForGroupSetResultExpr;
-                }
+                KeepWindowInputsAfterAggregation(windows, usedWindowsInOrder, alreadyProducedColumns, expressionsMapPostAgg, ctx, node->Pos());
             }
-            resultExpr = rollupResultExpr;
-        } else {
-            // Build an aggregation pipeline.
-            resultExpr = BuildAggregationPipeline(resultExpr, std::move(expressionsMapPreAgg), std::move(groupByKeysExpressionsMap),
-                                                  std::move(aggregationTraits), std::move(distinctAggregationTraitsPostAggregate), havingFilterLambda,
-                                                  std::move(expressionsMapPostAgg), ctx, node->Pos());
+        }
+
+        TVector<TVector<TInfoUnit>> groupingSets;
+        if (hasRollup) {
+            Y_ENSURE(distinctAggregationTraitsPostAggregate.AggTraitsList.empty(), "Unsupported grouping sets with distinct all.");
+            for (const auto& groupingSetIndexes : groupingSetComponents.front()) {
+                THashSet<ui32> indexes(groupingSetIndexes.begin(), groupingSetIndexes.end());
+                TVector<TInfoUnit> groupingSet;
+                for (const auto index : groupingSetIndexes) {
+                    Y_ENSURE(index < groupByKeysExpressionsMap.size(), "Grouping key index is out of range");
+                }
+                for (ui32 index = 0; index < groupByKeysExpressionsMap.size(); ++index) {
+                    if (indexes.contains(index)) {
+                        groupingSet.emplace_back(groupByKeysExpressionsMap[index].first);
+                    }
+                }
+                groupingSets.emplace_back(std::move(groupingSet));
+            }
+        }
+
+        // Build an aggregation pipeline.
+        // We emit grouping sets op and will rewrite it in rbo.
+        resultExpr = BuildAggregationPipeline(resultExpr, std::move(expressionsMapPreAgg), groupByKeysExpressionsMap,
+                                              std::move(aggregationTraits), std::move(distinctAggregationTraitsPostAggregate), havingFilterLambda,
+                                              std::move(expressionsMapPostAgg), groupingSets, groupingIndicators, ctx, node->Pos(),
+                                              additivePostAggMap);
+
+        if (!usedWindowsInOrder.empty()) {
+            resultExpr = BuildWindowOperators(resultExpr, windows, usedWindowsInOrder, expressionsMapPostWindow, ctx, node->Pos());
         }
 
         finalColumnOrder.clear();
         TVector<TString> finalProjection;
+        TVector<std::pair<TString, TExprNode::TPtr>> projectedGroups;
+        THashMap<TStringBuf, TExprNode::TPtr> projectedMembers;
         auto processResultColumn = [&](TExprNode::TPtr column, TExprNode::TPtr itemLambda) {
             TString columnName = TString(column->Content());
             auto lambda = TCoLambda(ctx.DeepCopyLambda(*(itemLambda)));
 
-            auto aggregation = GetCallable(lambda.Body().Ptr(), "YqlAgg");
-            auto groupRef = GetCallable(lambda.Body().Ptr(), "YqlGroupRef");
-            // Eliminate aggregation or reference to a group by expression from result lambda.
+            auto body = lambda.Body().Ptr();
+            // The post-aggregation or post-window map already computed the entire SELECT item.
+            const bool materialized = !CollectAggregations(body).empty() || !CollectWindowCalls(body).empty();
+            auto groupRef = materialized ? nullptr : GetCallable(body, "YqlGroupRef");
+            const bool isDirectGroupRef = groupRef && groupRef.Get() == body.Get();
             auto aggColName = columnName;
-            if (aggregation || groupRef || distinctAll) {
+            if (materialized || distinctInAggregate || isDirectGroupRef) {
                 if (groupRef) {
                     aggColName = GetColumnNameFromGroupRef(groupRef, groupByKeysExpressionsMap);
                 }
@@ -1518,6 +2576,8 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                     .Build()
                 .Done();
                 // clang-format on
+            } else if (groupRef) {
+                lambda = ReplaceGroupRefs(lambda, groupByKeysExpressionsMap, ctx);
             }
 
             if (resultElementCounters.contains(columnName)) {
@@ -1544,9 +2604,20 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                 .ForceOptional().Value("False").Build()
             .Done().Ptr());
             // clang-format on
-            
+
+            if (bindDistinctSort) {
+                const auto& value = itemLambda->Tail();
+                if (value.IsCallable("Member") && value.Child(0) == itemLambda->Head().Child(0)) {
+                    projectedMembers.emplace(value.Tail().Content(), variable.Ptr());
+                } else if (GetCallable(itemLambda->TailPtr(), "YqlGroupRef")) {
+                    projectedGroups.emplace_back(columnName, itemLambda);
+                }
+            }
             finalProjection.push_back(columnName);
         };
+
+        auto into_values = GetSetting(setItem->Tail(), "into_values");
+
 
         // Process result items
         for (auto resultItem : result->Child(1)->Children()) {
@@ -1554,7 +2625,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
 
             // We can have a single column or mutlitple columns in the item
             if (maybeColumn->IsAtom()) {
-                processResultColumn(maybeColumn, resultItem->Child(2));
+                processResultColumn(maybeColumn, resultItem->TailPtr());
             }
             // In case of a list of columns, we have different cases:
             // - Each column can be a list of input/output column names
@@ -1566,36 +2637,54 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                     auto columnSpec = maybeColumn->Child(i);
                     TExprNode::TPtr outputColumn;
                     TExprNode::TPtr inputColumn;
+                    TExprNode::TPtr mapLambda;
 
                     // Output column is given as the second element of the list
                     if (columnSpec->IsList()) {
                         outputColumn = columnSpec->Child(0);
                         inputColumn = columnSpec->Child(1);
+                        // The bound name still points to an original input,
+                        // while the star row exposes the merged key. Preserve
+                        // its coalescing instead of selecting only that input.
+                        const auto* rowType = resultItem->Tail().GetTypeAnn()->Cast<TStructExprType>();
+                        const auto* columns = implicitUsingColumns.FindPtr(TString(outputColumn->Content()));
+                        if (columns && !rowType->FindItem(inputColumn->Content()) && rowType->FindItem(outputColumn->Content())) {
+                            auto row = ctx.NewArgument(columnSpec->Pos(), "row");
+                            TExprNode::TListType values;
+                            for (const auto& column : *columns) {
+                                values.push_back(ctx.NewCallable(columnSpec->Pos(), "Member", {row, column}));
+                            }
+                            mapLambda = ctx.NewLambda(columnSpec->Pos(), ctx.NewArguments(columnSpec->Pos(), {row}),
+                                ctx.NewCallable(columnSpec->Pos(), "Coalesce", std::move(values)));
+                        }
                     }
                     else {
                         outputColumn = columnSpec;
-                        auto starLambda = resultItem->Child(2);
+                        auto starLambda = resultItem->TailPtr();
                         Y_ENSURE(starLambda->IsLambda());
                         // Output column can be found in the struct inside lambda
-                        if (starLambda->Child(1)->IsCallable("AsStruct")) {
-                            auto member = starLambda->Child(1)->Child(i);
-                            inputColumn = member->Child(1)->Child(1);
-                        } 
+                        if (starLambda->Tail().IsCallable("AsStruct")) {
+                            const auto& value = starLambda->Tail().Child(i)->Tail();
+                            Y_ENSURE(value.IsCallable("Member"), "New RBO supports only direct input columns in qualified star projections");
+                            inputColumn = value.TailPtr();
+                        }
                         // Input is the same as output
                         else {
                             inputColumn = outputColumn;
                         }
                     }
 
-                    // clang-format off
-                    auto mapLambda = Build<TCoLambda>(ctx, node->Pos())
-                        .Args({"arg"})
-                        .Body<TCoMember>()
-                            .Struct("arg")
-                            .Name(inputColumn)
-                        .Build()
-                        .Done().Ptr();
+                    if (!mapLambda) {
+                        // clang-format off
+                        mapLambda = Build<TCoLambda>(ctx, node->Pos())
+                            .Args({"arg"})
+                            .Body<TCoMember>()
+                                .Struct("arg")
+                                .Name(inputColumn)
+                            .Build()
+                            .Done().Ptr();
                         // clang-format on
+                    }
 
                     processResultColumn(outputColumn, mapLambda);
                 }
@@ -1604,9 +2693,10 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
             }
         }
 
-        // Sort clause may contain extra columns that we need to keep in the projection in order for sort to work
-        auto sort = GetSetting(setItem->Tail(), "sort");
-        if (sort) {
+        if (bindDistinctSort) {
+            sort = BindDistinctSort(sort, projectedGroups, projectedMembers, ctx);
+        } else if (sort) {
+            // Carry extra input columns through the projection for ORDER BY.
             auto sortDependencies = GetSortDependencies(sort, groupByKeysExpressionsMap);
             for (const auto& iu : sortDependencies) {
                 if (std::find(finalProjection.begin(), finalProjection.end(), iu.GetFullName()) == finalProjection.end()) {
@@ -1633,9 +2723,22 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
         .Done().Ptr();
         // clang-format on
 
+        if (groupedDistinct) {
+            if (finalProjection.empty()) {
+                // All zero-column rows are equal. An empty input must still produce zero rows.
+                setItemPtr = Build<TKqpOpLimit>(ctx, node->Pos())
+                    .Input(setItemPtr)
+                    .Count<TCoUint64>().Literal().Build("1").Build()
+                    .Done().Ptr();
+            } else {
+                setItemPtr = BuildAggregate(setItemPtr, {}, GetProjectionKeys(finalProjection), /*distinctAll=*/false, ctx, node->Pos());
+            }
+        }
         if (sort) {
             setItemPtr = BuildSort(setItemPtr, sort, groupByKeysExpressionsMap, ctx);
+        }
 
+        if (sort || groupedDistinct) {
             TVector<TExprNode::TPtr> projectElements;
 
             for (const auto& column : finalProjection) {
@@ -1658,7 +2761,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                     .Value("true")
                 .Build()
                 .Ordered()
-                    .Value("True")
+                    .Value(sort ? "True" : "False")
                 .Build()
             .Done().Ptr();
             // clang-format on
@@ -1708,15 +2811,25 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
         opResult = BuildSort(opResult, sort, {}, ctx);
     }
 
+    // A plain SELECT * has no explicit result-column hints. Without
+    // OrderedColumns, the old pipeline exports it in canonical struct-field
+    // order (alphabetically), even though type annotation knows the source's
+    // declaration order. Resolve that presentation order here, before building
+    // the root, so physical export can always use the resolved root columns.
+    // Keep intermediate projections intact: their order is needed by outer
+    // queries and positional operations. Explicit SELECT lists and
+    // OrderedColumns retain their projection order, including for UNION ALL.
+    if (generateRoot && starResult && !typeCtx.OrderedColumns) {
+        ::Sort(finalColumnOrder);
+    }
+
     TVector<TCoAtom> columnAtomList;
     for (const auto& column : finalColumnOrder) {
         columnAtomList.push_back(Build<TCoAtom>(ctx, node->Pos()).Value(column).Done());
     }
     auto columnOrder = Build<TCoAtomList>(ctx, node->Pos()).Add(columnAtomList).Done().Ptr();
 
-    auto limit = GetSetting(node->Head(), "limit");
     if (limit) {
-        auto offset = GetSetting(node->Head(), "offset");
         opResult = BuildLimit(opResult, limit, offset, ctx, node->Pos());
     }
 

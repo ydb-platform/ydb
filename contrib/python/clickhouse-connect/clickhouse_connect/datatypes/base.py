@@ -2,6 +2,7 @@ import array
 import logging
 from abc import ABC
 from collections.abc import Collection, MutableSequence, Sequence
+from dataclasses import dataclass
 from math import log
 from typing import Any, NamedTuple
 
@@ -16,8 +17,33 @@ from clickhouse_connect.driver.query import QueryContext
 from clickhouse_connect.driver.types import ByteSource
 
 logger = logging.getLogger(__name__)
-ch_read_formats = {}
-ch_write_formats = {}
+ch_read_formats: dict[type, str] = {}
+ch_write_formats: dict[type, str] = {}
+
+
+@dataclass(frozen=True)
+class _TypeArgs:
+    """Models the strict type-hint validator contract, not the full server grammar.
+
+    The default describes a zero-argument type.
+    """
+
+    min_args: int = 0
+    max_args: int | None = 0
+    nested: tuple[int, ...] = ()
+    variadic_nested: int | None = None
+    integer_bounds: tuple[tuple[int | str, int | None, int | None], ...] = ()
+
+    def bounds_for(self, index: int | str) -> tuple[int | None, int | None] | None:
+        for bound_index, minimum, maximum in self.integer_bounds:
+            if bound_index == index:
+                return minimum, maximum
+        return None
+
+    def nested_indexes(self, arg_count: int) -> tuple[int, ...]:
+        if self.variadic_nested is None:
+            return self.nested
+        return self.nested + tuple(range(self.variadic_nested, arg_count))
 
 
 class TypeDef(NamedTuple):
@@ -25,12 +51,12 @@ class TypeDef(NamedTuple):
     Immutable tuple that contains all additional information needed to construct a particular ClickHouseType
     """
 
-    wrappers: tuple = ()
-    keys: tuple = ()
-    values: tuple = ()
+    wrappers: tuple[str, ...] = ()
+    keys: tuple[Any, ...] = ()
+    values: tuple[Any, ...] = ()
 
     @property
-    def arg_str(self):
+    def arg_str(self) -> str:
         return f"({', '.join(str(v) for v in self.values)})" if self.values else ""
 
 
@@ -45,10 +71,11 @@ class ClickHouseType(ABC):  # noqa: B024
     np_type = "O"  # Default to Numpy Object type
     nano_divisor = 0  # Only relevant for date like objects
     byte_size = 0
-    valid_formats = "native"
+    valid_formats: str | tuple[str, ...] = "native"
+    _type_args = _TypeArgs()
 
-    python_type = None
-    base_type = None
+    python_type: type | None = None
+    base_type: str | None = None
 
     @property
     def _null_time_unit(self):
@@ -110,7 +137,7 @@ class ClickHouseType(ABC):  # noqa: B024
     def insert_name(self):
         return self.name
 
-    def data_size(self, sample: Sequence) -> int:
+    def data_size(self, sample: Collection) -> int:
         if self.low_card:
             values = set(sample)
             d_size = self._data_size(values) + 2
@@ -123,10 +150,12 @@ class ClickHouseType(ABC):  # noqa: B024
     def _data_size(self, sample: Collection) -> int:
         if self.byte_size:
             return self.byte_size
+        if len(sample) == 0:
+            return 1
         total = 0
         for x in sample:
             total += len(str(x))
-        return total / len(sample) + 1
+        return total // len(sample) + 1
 
     def write_column_prefix(self, dest: bytearray):
         """
@@ -264,9 +293,9 @@ class ClickHouseType(ABC):  # noqa: B024
     def _write_column_low_card(self, column: Sequence, dest: bytearray, ctx: InsertContext):
         if len(column) == 0:
             return
-        keys = []
-        index = []
-        rev_map = {}
+        keys: list[int] = []
+        index: list[Any] = []
+        rev_map: dict[Any, int] = {}
         rmg = rev_map.get
         if self.nullable:
             index.append(None)
@@ -319,15 +348,16 @@ class ArrayType(ClickHouseType, ABC, registered=False):
     """
 
     _signed = True
-    _array_type = None
-    _struct_type = None
+    _array_type: str | None = None
+    _struct_type: str | None = None
     valid_formats = "string", "native"
-    python_type = int
+    python_type: type = int
 
     def __init_subclass__(cls, registered: bool = True):
         super().__init_subclass__(registered)
         if cls._array_type in ("i", "I") and int_size == 2:
-            cls._array_type = "L" if cls._array_type.isupper() else "l"
+            array_type_char = cls._array_type
+            cls._array_type = "L" if array_type_char.isupper() else "l"
         if isinstance(cls._array_type, str) and cls._array_type:
             cls._struct_type = "<" + cls._array_type
             cls.byte_size = array.array(cls._array_type).itemsize
@@ -335,14 +365,17 @@ class ArrayType(ClickHouseType, ABC, registered=False):
     def _read_column_binary(self, source: ByteSource, num_rows: int, ctx: QueryContext, _read_state: Any):
         if ctx.use_numpy:
             return driver_ctypes.numpy_conv.read_numpy_array(source, self.np_type, num_rows)
+        assert self._array_type is not None
         return source.read_array(self._array_type, num_rows)
 
     def _read_nullable_column(self, source: ByteSource, num_rows: int, ctx: QueryContext, _read_state: Any) -> Sequence:
+        assert self._array_type is not None
         return data_conv.read_nullable_array(source, self._array_type, num_rows, self._active_null(ctx))
 
     def _build_lc_column(self, index: Sequence, keys: array.array, ctx: QueryContext):
         if ctx.use_numpy:
-            return options.np.fromiter((index[key] for key in keys), dtype=index.dtype, count=len(index))
+            # index is a numpy array when ctx.use_numpy is True
+            return options.np.fromiter((index[key] for key in keys), dtype=index.dtype, count=len(index))  # type: ignore[attr-defined]
         return super()._build_lc_column(index, keys, ctx)
 
     def _finalize_column(self, column: Sequence, ctx: QueryContext) -> Sequence:
@@ -357,6 +390,7 @@ class ArrayType(ClickHouseType, ABC, registered=False):
     def _write_column_binary(self, column: Sequence | MutableSequence, dest: bytearray, ctx: InsertContext):
         if len(column) and self.nullable:
             column = [0 if x is None else x for x in column]
+        assert self._array_type is not None
         write_array(self._array_type, column, dest, ctx.column_name)
 
     def _active_null(self, ctx: QueryContext):
@@ -377,7 +411,7 @@ class UnsupportedType(ClickHouseType, ABC, registered=False):
         super().__init__(type_def)
         self._name_suffix = type_def.arg_str
 
-    def _read_column_binary(self, source: Sequence, num_rows: int, ctx: QueryContext, read_state: Any):
+    def _read_column_binary(self, _source: ByteSource, _num_rows: int, _ctx: QueryContext, _read_state: Any):
         raise NotSupportedError(f"{self.name} deserialization not supported")
 
     def _write_column_binary(self, column: Sequence | MutableSequence, dest: bytearray, ctx: InsertContext):

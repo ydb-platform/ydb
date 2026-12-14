@@ -6,6 +6,7 @@
 #include <ydb/core/tx/columnshard/engines/writer/write_controller.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 
+#include <util/generic/scope.h>
 #include <util/string/join.h>
 
 namespace NKikimr::NYDBTest::NColumnShard {
@@ -19,6 +20,7 @@ private:
     YDB_READONLY(TAtomicCounter, CompactionStartedCounter, 0);
     YDB_READONLY(TAtomicCounter, CleaningFinishedCounter, 0);
     YDB_READONLY(TAtomicCounter, CleaningStartedCounter, 0);
+    YDB_READONLY(TAtomicCounter, PortionsErasedCounter, 0);
 
     YDB_READONLY(TAtomicCounter, FilteredRecordsCount, 0);
 
@@ -87,6 +89,9 @@ protected:
     }
 
 public:
+    // A timed guess: returns once no compaction has started for `d`. Only for tables in a column store and for planners
+    // other than tiling++, where ALTER TABLE ... COMPACT cannot wait. A test on a standalone tiling++ table asks for the
+    // compaction instead (NKqp::CompactColumnTable).
     bool WaitCompactions(const TDuration d, const ui32 maxCount = 0) const {
         TInstant start = TInstant::Now();
         ui32 compactionsStart = GetCompactionStartedCounter().Val();
@@ -106,6 +111,14 @@ public:
     }
 
     bool WaitCleaning(const TDuration d, NActors::TTestBasicRuntime* testRuntime = nullptr) const {
+        // This helper measures inactivity using wall time. Keep the legacy waits
+        // until it uses the runtime's clock (https://github.com/ydb-platform/ydb/pull/55845).
+        const bool wasFast = testRuntime && testRuntime->SetFastSimulatedTime(false);
+        Y_DEFER {
+            if (testRuntime) {
+                testRuntime->SetFastSimulatedTime(wasFast);
+            }
+        };
         TInstant start = TInstant::Now();
         const ui32 countStart0 = GetCleaningStartedCounter().Val();
         ui32 countStart = countStart0;
@@ -167,22 +180,40 @@ public:
                 Sleep(TDuration::Seconds(1));
             }
         }
-        AFL_VERIFY(false)("reason", "condition not reached");
+        YDB_LOG_VERIFY(false,
+            {"reason", "condition not reached"});
     }
 
-    void WaitActualization(const TDuration d) const {
+    void WaitActualization(const TDuration d, const bool waitWrites = false) const {
+        const i64 ttlStartedBaseline = GetTTLStartedCounter().Val();
         TInstant start = TInstant::Now();
         const i64 startVal = NeedActualizationCount.Val();
-        i64 predVal = NeedActualizationCount.Val();
-        while (TInstant::Now() - start < d && (!startVal || NeedActualizationCount.Val())) {
-            Cerr << "waiting actualization: " << NeedActualizationCount.Val() << "/" << TInstant::Now() - start << Endl;
-            if (NeedActualizationCount.Val() != predVal) {
-                predVal = NeedActualizationCount.Val();
+        i64 predNeed = startVal;
+        i64 predStarted = ttlStartedBaseline;
+        i64 predFinished = GetTTLFinishedCounter().Val();
+        while (TInstant::Now() - start < d) {
+            const i64 need = NeedActualizationCount.Val();
+            const i64 started = GetTTLStartedCounter().Val();
+            const i64 finished = GetTTLFinishedCounter().Val();
+            if (need != predNeed || (waitWrites && (started != predStarted || finished != predFinished))) {
+                predNeed = need;
+                predStarted = started;
+                predFinished = finished;
                 start = TInstant::Now();
+            }
+            if (waitWrites) {
+                if (need == 0 && started == finished && started > ttlStartedBaseline) {
+                    return;
+                }
+            } else if (startVal && need == 0) {
+                return;
             }
             Sleep(TDuration::Seconds(1));
         }
-        AFL_VERIFY(!NeedActualizationCount.Val());
+        YDB_LOG_VERIFY(!NeedActualizationCount.Val());
+        if (waitWrites) {
+            YDB_LOG_VERIFY(GetTTLStartedCounter().Val() == GetTTLFinishedCounter().Val());
+        }
     }
 
     virtual void OnCleanupSchemasFinished() override {

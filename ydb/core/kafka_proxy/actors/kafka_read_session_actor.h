@@ -54,7 +54,8 @@ namespace NKafka {
      *           <----------------
      */
 
-class TKafkaReadSessionActor: public NActors::TActorBootstrapped<TKafkaReadSessionActor> {
+class TKafkaReadSessionActor: public TKafkaExceptionHandler<TKafkaReadSessionActor, NActors::TActorBootstrapped<TKafkaReadSessionActor>>
+{
 
 enum EReadSessionSteps {
     WAIT_JOIN_GROUP,
@@ -79,7 +80,7 @@ struct TNextRequestError {
 };
 
 public:
-    using TBase = NActors::TActorBootstrapped<TKafkaReadSessionActor>;
+    using TBase = TKafkaExceptionHandler<TKafkaReadSessionActor, NActors::TActorBootstrapped<TKafkaReadSessionActor>>;
     TKafkaReadSessionActor(const TContext::TPtr context, ui64 cookie)
         : Context(context),
           Cookie(cookie)
@@ -89,10 +90,14 @@ public:
 
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() { return NKikimrServices::TActivity::KAFKA_READ_SESSION_ACTOR; }
 
+    NActors::TActorId GetKafkaConnectionId() const {
+        return Context ? Context->ConnectionId : NActors::TActorId{};
+    }
+
 private:
     using TActorContext = NActors::TActorContext;
 
-    TString LogPrefix();
+    NStructuredLog::TStructuredMessage LogPrefix();
 
     void Die(const TActorContext& ctx) override;
 

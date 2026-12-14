@@ -5,7 +5,6 @@
 #include "params.h"
 #include "serviceid.h"
 
-#include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/schema/schema.h>
 #include <ydb/core/ymq/base/limits.h>
 #include <ydb/core/ymq/base/dlq_helpers.h>
@@ -164,22 +163,15 @@ private:
     void UpdateTopic() {
         Ydb::Topic::AlterTopicRequest request;
         request.set_path(GetTopicName());
-        if (ValidatedAttributes_.MessageRetentionPeriod) {
-            request.mutable_set_retention_period()->set_seconds(*ValidatedAttributes_.MessageRetentionPeriod);
-        }
 
         auto* consumer = request.add_alter_consumers();
         consumer->set_name(ConsumerName);
+        if (ValidatedAttributes_.MessageRetentionPeriod) {
+            consumer->mutable_set_availability_period()->set_seconds(*ValidatedAttributes_.MessageRetentionPeriod);
+        }
 
         if (ValidatedAttributes_.ContentBasedDeduplication) {
             request.set_set_content_based_deduplication(*ValidatedAttributes_.ContentBasedDeduplication);
-            if (*ValidatedAttributes_.ContentBasedDeduplication) {
-                request.set_set_partition_write_speed_messages_per_second(NPQ::CONTENT_BASED_DEDUPLICATION_MESSAGE_LIMIT);
-                request.set_set_partition_write_burst_messages(NPQ::CONTENT_BASED_DEDUPLICATION_MESSAGE_BURST);
-            } else {
-                request.set_set_partition_write_speed_messages_per_second(NPQ::DEFAULT_PARTITION_WRITE_SPEED_MESSAGES_PER_SECOND);
-                request.set_set_partition_write_burst_messages(NPQ::DEFAULT_PARTITION_WRITE_SPEED_MESSAGES_PER_SECOND);
-            }
         }
 
         auto* type = consumer->mutable_alter_shared_consumer_type();

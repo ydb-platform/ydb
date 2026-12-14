@@ -1,11 +1,10 @@
 #include "mkql_computation_node_ut.h"
 
+#include <yql/essentials/minikql/comp_nodes/test_support/mkql_block_test_helper.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/computation/mkql_block_builder.h>
-#include <yql/essentials/minikql/comp_nodes/ut/mkql_block_test_helper.h>
 
-namespace NKikimr {
-namespace NMiniKQL {
+namespace NKikimr::NMiniKQL {
 
 using namespace NTest;
 
@@ -89,8 +88,8 @@ Y_UNIT_TEST(TestWithStrings) {
 }
 
 Y_UNIT_TEST(TestWithTaggedTypes) {
-    using TaggedIntA = TTagged<ui32, TTag::A>;
-    using TaggedIntB = TTagged<ui32, TTag::B>;
+    using TaggedIntA = TTagged<ui32, ETag::A>;
+    using TaggedIntB = TTagged<ui32, ETag::B>;
 
     // Test with tagged types
     TestExistKernel(
@@ -129,5 +128,4 @@ Y_UNIT_TEST(TestWithSingularTypes) {
 
 } // Y_UNIT_TEST_SUITE(TMiniKQLBlockExistsTest)
 
-} // namespace NMiniKQL
-} // namespace NKikimr
+} // namespace NKikimr::NMiniKQL

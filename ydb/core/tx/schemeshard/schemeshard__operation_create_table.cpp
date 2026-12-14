@@ -3,11 +3,18 @@
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
 
+#include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/subdomain.h>
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/mind/hive/hive.h>
 #include <ydb/core/protos/datashard_config.pb.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>  // for IsAllowedKeyType
+
+#include <util/generic/algorithm.h>
+#include <util/generic/is_in.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace {
 
@@ -22,10 +29,28 @@ void PrepareScheme(NKikimrSchemeOp::TTableDescription& schema) {
     schema.ClearKeyColumnIds();
 }
 
-bool CheckColumnTypesConstraints(NKikimrSchemeOp::TTableDescription& desc, TString& errMsg) {
+bool CheckColumnConstraints(const NKikimrSchemeOp::TTableDescription& desc, TString& errMsg) {
     THashSet<TString> keyColumns(desc.GetKeyColumnNames().begin(), desc.GetKeyColumnNames().end());
+    THashSet<TString> sequenceColumns;
+    for (const auto& column : desc.GetColumns()) {
+        if (column.HasDefaultFromSequence()) {
+            sequenceColumns.insert(column.GetName());
+        }
+    }
 
     for (const auto& column : desc.GetColumns()) {
+        if (const auto& expression = column.GetDefaultFromExpression();
+            column.HasDefaultFromExpression() && expression.GetStored() && !expression.GetWritable())
+        {
+            for (const auto& dependency : expression.GetDependencyColumnNames()) {
+                if (sequenceColumns.contains(dependency)) {
+                    errMsg = TStringBuilder() << "STORED generated column '" << column.GetName()
+                        << "' cannot depend on Serial column '" << dependency << "'";
+                    return false;
+                }
+            }
+        }
+
         const auto& type = column.GetType();
         if (type == "Uuid") {
             if (!AppData()->FeatureFlags.GetEnableUuidAsPrimaryKey() && keyColumns.contains(column.GetName())) {
@@ -91,14 +116,19 @@ bool InitPartitioning(const NKikimrSchemeOp::TTableDescription& op,
     partitions.emplace_back(InvalidShardIdx, TString());
 
     // Check that range ends are sorted in ascending order
-    TVector<TCell> prevKey(keyColTypeIds.size()); // Start from (NULL, NULL, .., NULL)
+    // Start from (NULL, NULL, .., NULL)
+    // The parsed cells point directly into the source buffers
+    // (partitions elements), which are alive and unmodified for the
+    // whole scope of this check.
+    TVector<TCell> prevKey(keyColTypeIds.size());
+    TVector<TCell> key;
     for (ui32 i = 0; i < partitions.size(); ++i) {
-        TSerializedCellVec key(partitions[i].EndOfRange);
-        if (CompareBorders<true, true>(prevKey, key.GetCells(), true, true, keyColTypeIds) >= 0) {
+        Y_ENSURE(TSerializedCellVec::TryParseCells(partitions[i].EndOfRange, key));
+        if (CompareBorders<true, true>(prevKey, key, true, true, keyColTypeIds) >= 0) {
             errStr = Sprintf("Partition ranges are not sorted at index %u", i);
             return false;
         }
-        prevKey.assign(key.GetCells().begin(), key.GetCells().end());
+        prevKey.swap(key);
     }
 
     return true;
@@ -181,48 +211,66 @@ std::optional<TString> InferDefaultPoolKind(const TStoragePools& storagePools, c
     return result;
 }
 
+void FillInitialHnswCentroid(const TSchemeShard& ss, TPathId tableId, TTxId txId,
+        NKikimrTxDataShard::TFlatSchemeTransaction& tx)
+{
+    const auto& path = ss.PathsById.at(tableId);
+    if (path->Name != NTableIndex::NKMeans::LevelTable) {
+        return;
+    }
+    const auto indexIt = ss.Indexes.find(path->ParentPathId);
+    if (indexIt == ss.Indexes.end()) {
+        return;
+    }
+    const auto& indexPath = ss.PathsById.at(path->ParentPathId);
+    const auto& basePath = ss.PathsById.at(indexPath->ParentPathId);
+    if (indexPath->CreateTxId != txId || basePath->CreateTxId != txId) {
+        // Online index builds populate their own level table.
+        return;
+    }
+    const auto index = indexIt->second->AlterData ? indexIt->second->AlterData : indexIt->second;
+    if (index->Type != NKikimrSchemeOp::EIndexTypeGlobalHnsw || index->IndexKeys.size() != 1) {
+        return;
+    }
+    const auto& hnsw = std::get<NKikimrSchemeOp::THnswIndexDescription>(index->SpecializedIndexDescription);
+    TString error;
+    auto clusters = NKikimr::NKMeans::CreateClusters(
+        NKikimr::NKMeans::MakeDistanceSettings(hnsw.GetSettings().settings()), 0, error);
+    Y_ENSURE(clusters, error);
+    tx.SetInitialHnswCentroid(clusters->GetEmptyRow());
+}
+
 class TConfigureParts: public TSubOperationState {
+    virtual const char* Name() const override final { return "TConfigureParts"; }
+
 private:
     TOperationId OperationId;
-
-    TString DebugHint() const override {
-        return TStringBuilder()
-                << "TCreateTable TConfigureParts"
-                << " operationId# " << OperationId;
-    }
 
 public:
     TConfigureParts(TOperationId id)
         : OperationId(id)
     {
-        IgnoreMessages(DebugHint(), {TEvHive::TEvCreateTabletReply::EventType});
+        IgnoreMessages({TEvHive::TEvCreateTabletReply::EventType});
     }
 
     bool HandleReply(TEvDataShard::TEvProposeTransactionResult::TPtr& ev, TOperationContext& context) override {
-        TTabletId ssId = context.SS->SelfTabletId();
-
-        LOG_INFO_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   DebugHint() << " HandleReply TEvProposeTransactionResult"
-                               << " at tabletId# " << ssId);
-        LOG_DEBUG_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    DebugHint() << " HandleReply TEvProposeTransactionResult"
-                                << " message: " << ev->Get()->Record.ShortDebugString());
+        YDB_LOG_INFO_CTX(context.Ctx, "");
+        YDB_LOG_DEBUG_CTX(context.Ctx, "",
+            {"message", ev->Get()->Record.ShortDebugString()},
+        );
 
          return NTableState::CollectProposeTransactionResults(OperationId, ev, context);
     }
 
     bool ProgressState(TOperationContext& context) override {
-        TTabletId ssId = context.SS->SelfTabletId();
-
-        LOG_INFO_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   DebugHint() << " ProgressState"
-                   << " at tabletId# " << ssId);
+        YDB_LOG_INFO_CTX(context.Ctx, "");
 
         TTxState* txState = context.SS->FindTx(OperationId);
         Y_ABORT_UNLESS(txState->TxType == TTxState::TxCreateTable);
 
         NKikimrTxDataShard::TFlatSchemeTransaction txTemplate;
         context.SS->FillAsyncIndexInfo(txState->TargetPathId, txTemplate);
+        FillInitialHnswCentroid(*context.SS, txState->TargetPathId, OperationId.GetTxId(), txTemplate);
 
         txState->ClearShardsInProgress();
 
@@ -232,11 +280,10 @@ public:
 
             auto seqNo = context.SS->StartRound(*txState);
 
-            LOG_DEBUG_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                        DebugHint() << " ProgressState"
-                        << " Propose modify scheme on datashard"
-                        << " datashardId: " << datashardId
-                        << " seqNo: " << seqNo);
+            YDB_LOG_DEBUG_CTX(context.Ctx, "ProgressState: Propose modify scheme on datashard",
+                {"datashardId", datashardId},
+                {"seqNo", seqNo},
+            );
 
             NKikimrTxDataShard::TFlatSchemeTransaction tx(txTemplate);
             auto tableDesc = tx.MutableCreateTable();
@@ -248,11 +295,10 @@ public:
                 event->Record.SetSubDomainPathId(subDomainPathId);
             }
 
-            LOG_DEBUG_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                        DebugHint() << " ProgressState"
-                                    << " Propose modify scheme on datashard"
-                                    << " datashardId: " << datashardId
-                                    << " message: " << event->Record.ShortDebugString());
+            YDB_LOG_DEBUG_CTX(context.Ctx, "ProgressState: Propose modify scheme on datashard",
+                {"datashardId", datashardId},
+                {"message", event->Record.ShortDebugString()},
+            );
 
             context.OnComplete.BindMsgToPipe(OperationId, datashardId, shardIdx, event.Release());
         }
@@ -263,33 +309,25 @@ public:
 };
 
 class TPropose: public TSubOperationState {
+    virtual const char* Name() const override final { return "TPropose"; }
+
 private:
     TOperationId OperationId;
-
-    TString DebugHint() const override {
-        return TStringBuilder()
-                << "TCreateTable TPropose"
-                << " operationId# " << OperationId;
-    }
 
 public:
     TPropose(TOperationId id)
         : OperationId(id)
     {
-        IgnoreMessages(DebugHint(), {TEvHive::TEvCreateTabletReply::EventType, TEvDataShard::TEvProposeTransactionResult::EventType});
+        IgnoreMessages({TEvHive::TEvCreateTabletReply::EventType, TEvDataShard::TEvProposeTransactionResult::EventType});
     }
 
     bool HandleReply(TEvDataShard::TEvSchemaChanged::TPtr& ev, TOperationContext& context) override {
-        TTabletId ssId = context.SS->SelfTabletId();
         const auto& evRecord = ev->Get()->Record;
 
-        LOG_INFO_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                     DebugHint() << " HandleReply TEvSchemaChanged"
-                     << " at tablet: " << ssId);
-        LOG_DEBUG_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    DebugHint() << " HandleReply TEvSchemaChanged"
-                     << " triggered early"
-                     << ", message: " << evRecord.ShortDebugString());
+        YDB_LOG_INFO_CTX(context.Ctx, "");
+        YDB_LOG_DEBUG_CTX(context.Ctx, "HandleReply TEvSchemaChanged triggered early",
+            {"message", evRecord.ShortDebugString()},
+        );
 
         NTableState::CollectSchemaChanged(OperationId, ev, context);
         return false;
@@ -297,12 +335,10 @@ public:
 
     bool HandleReply(TEvPrivate::TEvOperationPlan::TPtr& ev, TOperationContext& context) override {
         TStepId step = TStepId(ev->Get()->StepId);
-        TTabletId ssId = context.SS->SelfTabletId();
 
-        LOG_INFO_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                     DebugHint() << " HandleReply TEvOperationPlan"
-                     << " at tablet: " << ssId
-                     << ", stepId: " << step);
+        YDB_LOG_INFO_CTX(context.Ctx, "",
+            {"step", step},
+        );
 
         TTxState* txState = context.SS->FindTx(OperationId);
         Y_ABORT_UNLESS(txState->TxType == TTxState::TxCreateTable);
@@ -315,7 +351,7 @@ public:
         path->StepCreated = step;
         context.SS->PersistCreateStep(db, pathId, step);
 
-        TTableInfo::TPtr table = context.SS->Tables[pathId];
+        TTableInfo::TPtr table = context.SS->Tables.at(pathId);
         Y_ABORT_UNLESS(table);
         table->AlterVersion = NEW_TABLE_ALTER_VERSION;
 
@@ -356,11 +392,7 @@ public:
     }
 
     bool ProgressState(TOperationContext& context) override {
-        TTabletId ssId = context.SS->SelfTabletId();
-
-        LOG_INFO_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                     DebugHint() << " HandleReply ProgressState"
-                     << " at tablet: " << ssId);
+        YDB_LOG_INFO_CTX(context.Ctx, "");
 
         TTxState* txState = context.SS->FindTx(OperationId);
         Y_ABORT_UNLESS(txState);
@@ -379,7 +411,10 @@ public:
 };
 
 class TCreateTable: public TSubOperation {
+    virtual const char* Name() const override final { return "TCreateTable"; }
+
     bool AllowShadowData = false;
+    bool AllowPgForBackup = false;
     THashSet<TString> LocalSequences;
 
     static TTxState::ETxState NextState() {
@@ -427,6 +462,10 @@ public:
         AllowShadowData = true;
     }
 
+    void SetAllowPgForBackup(bool allowPgForBackup) {
+        AllowPgForBackup = allowPgForBackup;
+    }
+
     void SetLocalSequences(const THashSet<TString>& localSequences) {
         LocalSequences = localSequences;
     }
@@ -435,7 +474,7 @@ public:
         return AllowShadowData || AppData()->AllowShadowDataInSchemeShardForTests;
     }
 
-    THolder<TProposeResponse> Propose(const TString& owner, TOperationContext& context) override {
+    THolder<TProposeResponse> Propose(const TString& owner, TProposeContext& context) override {
         const TTabletId ssId = context.SS->SelfTabletId();
 
         const auto acceptExisted = !Transaction.GetFailOnExist();
@@ -444,18 +483,14 @@ public:
         const TString& parentPathStr = Transaction.GetWorkingDir();
         const TString& name = schema.GetName();
 
-        LOG_NOTICE_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                     "TCreateTable Propose"
-                        << ", path: " << parentPathStr << "/" << name
-                        << ", opId: " << OperationId
-                        << ", at schemeshard: " << ssId);
+        YDB_LOG_NOTICE_CTX(context.Ctx, "",
+            {"path", TStringBuilder() << parentPathStr << "/" << name},
+        );
 
-        LOG_DEBUG_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    "TCreateTable Propose"
-                        << ", path: " << parentPathStr << "/" << name
-                        << ", opId: " << OperationId
-                        << ", schema: " << schema.ShortDebugString()
-                        << ", at schemeshard: " << ssId);
+        YDB_LOG_DEBUG_CTX(context.Ctx, "",
+            {"path", TStringBuilder() << parentPathStr << "/" << name},
+            {"schema", schema.ShortDebugString()},
+        );
 
         auto result = MakeHolder<TProposeResponse>(NKikimrScheme::StatusAccepted, ui64(OperationId.GetTxId()), ui64(ssId));
 
@@ -484,7 +519,8 @@ public:
                     checks.IsInsideTableIndexPath();
                     // Not build index impl tables can be created only as part of create index
                     // build index impl tables created multiple times during index construction
-                    if (!NTableIndex::IsBuildImplTable(name)) {
+                    // Internal operations (e.g. rebuild index) are allowed to create impl tables
+                    if (!NTableIndex::IsBuildImplTable(name) && !Transaction.GetInternal()) {
                         checks
                             .IsUnderCreating(NKikimrScheme::StatusNameConflict)
                             .IsUnderTheSameOperation(OperationId.GetTxId());
@@ -579,9 +615,7 @@ public:
         }
 
         if (parentPath.Base()->IsTableIndex()) {
-            LOG_DEBUG_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                         "Creating private table for table index"
-                         << ", opId: " << OperationId);
+            YDB_LOG_DEBUG_CTX(context.Ctx, "Creating private table for table index");
 
             if (schema.HasTTLSettings()) {
                 result->SetError(NKikimrScheme::StatusInvalidParameter, "TTL on index table is not supported");
@@ -608,7 +642,7 @@ public:
 
         TString errStr;
 
-        if (!CheckColumnTypesConstraints(schema, errStr)) {
+        if (!CheckColumnConstraints(schema, errStr)) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
             return result;
         }
@@ -617,7 +651,9 @@ public:
 
         std::optional<TString> defaultPoolKind = InferDefaultPoolKind(domainInfo->EffectiveStoragePools(), schema.GetPartitionConfig());
         NKikimrSchemeOp::TPartitionConfig compilationPartitionConfig;
-        if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, TPartitionConfigMerger::DefaultConfig(AppData(), defaultPoolKind), schema.GetPartitionConfig(), schema.GetColumns(), AppData(), isServerless, errStr)
+        const bool tieringPolicySpecified = schema.GetPartitionConfig().HasTieringPolicy();
+        if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, TPartitionConfigMerger::DefaultConfig(AppData(), defaultPoolKind),
+                schema.GetPartitionConfig(), schema.GetColumns(), AppData(), isServerless, errStr)
             || !TPartitionConfigMerger::VerifyCreateParams(compilationPartitionConfig, AppData(), IsShadowDataAllowed(), errStr)) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
             return result;
@@ -631,12 +667,21 @@ public:
 
         const NScheme::TTypeRegistry* typeRegistry = AppData()->TypeRegistry;
         const TSchemeLimits& limits = domainInfo->GetSchemeLimits();
+        const bool disablePgCompatibility = !AllowPgForBackup && AppData()->FeatureFlags.GetDisablePgCompatibility();
+        const bool checkIndexPgCompatibility = disablePgCompatibility && parentPath.Base()->IsTableIndex()
+            && (Transaction.GetInternal() || (context.IsAllowedPrivateTables
+                && Transaction.GetOperationType() == NKikimrSchemeOp::ESchemeOpInitiateBuildIndexImplTable));
         const TTableInfo::TCreateAlterDataFeatureFlags featureFlags = {
             .EnableTablePgTypes = AppData()->FeatureFlags.GetEnableTablePgTypes(),
+            .DisablePgCompatibility = disablePgCompatibility && !checkIndexPgCompatibility,
             .EnableTableDatetime64 = AppData()->FeatureFlags.GetEnableTableDatetime64(),
             .EnableParameterizedDecimal = AppData()->FeatureFlags.GetEnableParameterizedDecimal(),
             .EnableDetailedMetrics = AppData()->FeatureFlags.GetEnableDataShardDetailedMetrics(),
             .EnableColumnStatistics = AppData()->FeatureFlags.GetEnableColumnStatistics(),
+            .EnableGeneratedStored = AppData()->FeatureFlags.GetEnableGeneratedStored(),
+            .EnableGeneratedVirtual = AppData()->FeatureFlags.GetEnableGeneratedVirtual(),
+            .EnableDataTiering = AppData()->FeatureFlags.GetEnableDataTiering(),
+            .EnableDefaultFromExpression = AppData()->FeatureFlags.GetEnableDefaultFromExpression(),
         };
         TTableInfo::TAlterDataPtr alterData = TTableInfo::CreateAlterData(
             nullptr,
@@ -646,11 +691,31 @@ public:
             *domainInfo,
             featureFlags,
             errStr,
-            LocalSequences);
+            LocalSequences, false, tieringPolicySpecified);
 
         if (!alterData.Get()) {
             result->SetError(NKikimrScheme::StatusSchemeError, errStr);
             return result;
+        }
+
+        if (checkIndexPgCompatibility) {
+            const auto& indexInfo = *context.SS->Indexes.at(parentPath.Base()->PathId);
+            const auto& index = indexInfo.AlterData ? *indexInfo.AlterData : indexInfo;
+            const auto& baseTable = *context.SS->Tables.at(parentPath.Parent().Base()->PathId);
+            for (const auto& [_, column] : alterData->Columns) {
+                if (column.PType.GetTypeId() != NScheme::NTypeIds::Pg) {
+                    continue;
+                }
+                const bool inheritedKey = AnyOf(baseTable.KeyColumnIds, [&](ui32 keyId) {
+                    const auto& key = baseTable.Columns.at(keyId);
+                    return key.Name == column.Name && key.PType == column.PType && key.PTypeMod == column.PTypeMod;
+                });
+                if (!inheritedKey || IsIn(index.IndexKeys, column.Name) || IsIn(index.IndexDataColumns, column.Name)) {
+                    result->SetError(NKikimrScheme::StatusSchemeError,
+                        TStringBuilder() << "PostgreSQL compatibility is disabled for index column '" << column.Name << "'");
+                    return result;
+                }
+            }
         }
 
         TTableInfo::TPtr tableInfo = new TTableInfo(std::move(*alterData));
@@ -740,9 +805,8 @@ public:
             newTable->SetIncrementalRestoreTable();
         }
 
-        context.SS->Tables[newTable->PathId] = tableInfo;
+        context.SS->Tables.Set(newTable->PathId, tableInfo);
         context.SS->TabletCounters->Simple()[COUNTER_TABLE_COUNT].Add(1);
-        context.SS->IncrementPathDbRefCount(newTable->PathId, "new path created");
 
         if ((parentPath.Base()->IsDirectory() || parentPath.Base()->IsDomainRoot()) && parentPath.Base()->HasActiveChanges()) {
             TTxId parentTxId = parentPath.Base()->PlannedToCreate() ? parentPath.Base()->CreateTxId : parentPath.Base()->LastTxId;
@@ -794,29 +858,26 @@ public:
         dstPath.Base()->IncShardsInside(shardsToCreate);
         IncAliveChildrenDirect(OperationId, parentPath, context); // for correct discard of ChildrenExist prop
 
-        LOG_TRACE_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "TCreateTable Propose creating new table"
-                << " opId# " << OperationId
-                << " path# " << dstPath.PathString()
-                << " pathId# " << newTable->PathId
-                << " schemeshard# " << ssId
-                << " tx# " << Transaction.DebugString()
-                );
+        YDB_LOG_TRACE_CTX(context.Ctx, "TCreateTable Propose creating new table",
+            {"path", dstPath.PathString()},
+            {"pathId", newTable->PathId},
+            {"tx", Transaction.DebugString()},
+        );
 
         SetState(NextState());
         return result;
     }
 
-    void AbortPropose(TOperationContext&) override {
+    void AbortPropose(TProposeContext&) override {
         Y_ABORT("no AbortPropose for TCreateTable");
     }
 
     void AbortUnsafe(TTxId forceDropTxId, TOperationContext& context) override {
-        LOG_NOTICE_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                     "TCreateTable AbortUnsafe"
-                         << ", opId: " << OperationId
-                         << ", forceDropId: " << forceDropTxId
-                         << ", at schemeshard: " << context.SS->TabletID());
+        YDB_LOG_NOTICE_CTX(context.Ctx, "TCreateTable AbortUnsafe",
+            {"operationId", OperationId},
+            {"forceDropId", forceDropTxId},
+            {"schemeshard", context.SS->TabletID()},
+        );
 
         context.OnComplete.DoneOperation(OperationId);
     }
@@ -853,9 +914,11 @@ bool SetName<TTag>(
 
 } // namespace NOperation
 
-ISubOperation::TPtr CreateNewTable(TOperationId id, const TTxTransaction& tx, const THashSet<TString>& localSequences) {
+ISubOperation::TPtr CreateNewTable(TOperationId id, const TTxTransaction& tx, const THashSet<TString>& localSequences, bool allowPgForBackup) {
     auto obj = MakeSubOperation<TCreateTable>(id, tx);
-    static_cast<TCreateTable*>(obj.Get())->SetLocalSequences(localSequences);
+    auto* table = static_cast<TCreateTable*>(obj.Get());
+    table->SetLocalSequences(localSequences);
+    table->SetAllowPgForBackup(allowPgForBackup);
     return obj;
 }
 
@@ -880,3 +943,5 @@ ISubOperation::TPtr CreateInitializeBuildIndexImplTable(TOperationId id, TTxStat
 }
 
 }
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

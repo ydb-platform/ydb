@@ -1269,6 +1269,67 @@ TMap<TSet<TVector<NYamlConfig::TLabel>>, TVector<int>> ExpectedResolved =
     },
 };
 
+Y_UNIT_TEST_SUITE(DynamicNodeNameservice) {
+    struct TFixture : public NUnitTest::TBaseFixture {
+        NKikimrConfig::TAppConfig Console;
+        NKikimrConfig::TAppConfig Yaml;
+        NKikimrConfig::TAppConfig Registration;
+
+        TFixture() {
+            auto* legacy = Console.MutableNameserviceConfig();
+            legacy->SetClusterUUID("cluster-uuid");
+            auto* oldNode = legacy->AddNode();
+            oldNode->SetNodeId(1);
+            oldNode->MutableWalleLocation()->SetDataCenter("BRO");
+
+            Yaml.SetYamlConfigEnabled(true);
+            auto* bridge = Yaml.MutableBridgeConfig();
+            bridge->AddPiles()->SetName("original");
+            bridge->AddPiles()->SetName("added");
+            for (ui32 id : {1u, 2u}) {
+                auto* node = Registration.MutableNameserviceConfig()->AddNode();
+                node->SetNodeId(id);
+                node->SetInterconnectHost(id == 1 ? "static-1" : "static-2");
+                node->MutableLocation()->SetBridgePileName(id == 1 ? "original" : "added");
+            }
+        }
+
+        NKikimrConfig::TStaticNameserviceConfig ExpectedNameservice(const NKikimrConfig::TAppConfig& nodes) const {
+            auto expected = Console.GetNameserviceConfig();
+            expected.MutableNode()->CopyFrom(nodes.GetNameserviceConfig().GetNode());
+            return expected;
+        }
+    };
+
+    Y_UNIT_TEST_F(BridgedYamlHostsSurviveLegacyConsoleItem, TFixture) {
+        Yaml.MutableNameserviceConfig()->CopyFrom(Registration.GetNameserviceConfig());
+        Yaml.MutableNameserviceConfig()->MutableNode(1)->SetInterconnectHost("from-yaml");
+        const auto expected = ExpectedNameservice(Yaml);
+
+        const auto source = NYamlConfig::ReplaceUnmanagedKinds(Console, Yaml, Registration);
+
+        UNIT_ASSERT(source == NYamlConfig::ENameserviceNodesOverride::Yaml);
+        UNIT_ASSERT_NO_DIFF(expected.DebugString(), Yaml.GetNameserviceConfig().DebugString());
+    }
+
+    Y_UNIT_TEST_F(BridgedYamlWithoutHostsUsesRegisteredStaticNodes, TFixture) {
+        const auto source = NYamlConfig::ReplaceUnmanagedKinds(Console, Yaml, Registration);
+
+        UNIT_ASSERT(source == NYamlConfig::ENameserviceNodesOverride::NodeRegistration);
+        UNIT_ASSERT_NO_DIFF(ExpectedNameservice(Registration).DebugString(), Yaml.GetNameserviceConfig().DebugString());
+    }
+
+    Y_UNIT_TEST_F(OrdinaryYamlUsesConsoleNodes, TFixture) {
+        Yaml.ClearBridgeConfig();
+        Yaml.MutableNameserviceConfig()->CopyFrom(Registration.GetNameserviceConfig());
+
+        const auto source = NYamlConfig::ReplaceUnmanagedKinds(Console, Yaml, Registration);
+
+        UNIT_ASSERT(source == NYamlConfig::ENameserviceNodesOverride::None);
+        UNIT_ASSERT_NO_DIFF(Console.GetNameserviceConfig().DebugString(), Yaml.GetNameserviceConfig().DebugString());
+    }
+}
+
 Y_UNIT_TEST_SUITE(YamlConfigOpaqueConfigMarker) {
 
     Y_UNIT_TEST(OpaqueConfigFieldsIncludesExistingOpaqueFields) {
@@ -1389,6 +1450,54 @@ config:
 }
 
 Y_UNIT_TEST_SUITE(YamlConfig) {
+    Y_UNIT_TEST(BlobStorageExecutorIsConvertedToProto) {
+        auto doc = NFyaml::TDocument::Parse(R"(
+actor_system_config:
+  executor:
+  - name: BS0
+    type: BASIC
+    threads: 2
+    placement: 1
+  - name: BS1
+    type: BASIC
+    threads: 2
+    placement: 3
+  blob_storage_executor: [0, 1]
+)");
+
+        const auto config = NYamlConfig::YamlToProto(doc.Root(), false, false);
+
+        const auto& actorSystemConfig = config.GetActorSystemConfig();
+        UNIT_ASSERT_VALUES_EQUAL(actorSystemConfig.BlobStorageExecutorSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(actorSystemConfig.GetBlobStorageExecutor(0), 0);
+        UNIT_ASSERT_VALUES_EQUAL(actorSystemConfig.GetBlobStorageExecutor(1), 1);
+        UNIT_ASSERT_VALUES_EQUAL(actorSystemConfig.GetExecutor(0).GetPlacement(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(actorSystemConfig.GetExecutor(1).GetPlacement(), 3);
+    }
+
+    Y_UNIT_TEST(InterconnectSessionExecutorIsConvertedToProto) {
+        auto doc = NFyaml::TDocument::Parse(R"(
+actor_system_config:
+  executor:
+  - name: ICSession0
+    type: BASIC
+    threads: 1
+    placement: 0
+  - name: ICSession1
+    type: BASIC
+    threads: 1
+    placement: 1
+  interconnect_session_executor: [0, 1]
+)");
+
+        const auto config = NYamlConfig::YamlToProto(doc.Root(), false, false);
+
+        const auto& actorSystemConfig = config.GetActorSystemConfig();
+        UNIT_ASSERT_VALUES_EQUAL(actorSystemConfig.InterconnectSessionExecutorSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(actorSystemConfig.GetInterconnectSessionExecutor(0), 0);
+        UNIT_ASSERT_VALUES_EQUAL(actorSystemConfig.GetInterconnectSessionExecutor(1), 1);
+    }
+
     Y_UNIT_TEST(CollectLabels) {
         auto doc = NFyaml::TDocument::Parse(WholeConfig);
 

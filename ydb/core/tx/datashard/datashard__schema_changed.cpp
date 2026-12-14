@@ -1,5 +1,7 @@
 #include "datashard_txs.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
+
 namespace NKikimr {
 namespace NDataShard {
 
@@ -14,12 +16,13 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_SCHEMA_CHANGED; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         TxId = Ev->Get()->Record.GetTxId();
 
-        LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " Got TEvSchemaChangedResult from SS at "
-                    << Self->TabletID());
+        YDB_LOG_DEBUG_CTX(ctx, "Got TEvSchemaChangedResult from SS",
+            {"tabletId", Self->TabletID()});
 
         NIceDb::TNiceDb db(txc.DB);
         Self->Pipeline.CompleteSchemaTx(db, TxId);
@@ -41,3 +44,7 @@ ITransaction* TDataShard::CreateTxSchemaChanged(TEvDataShard::TEvSchemaChangedRe
 }
 
 }}
+
+
+#undef YDB_LOG_THIS_FILE_COMPONENT
+

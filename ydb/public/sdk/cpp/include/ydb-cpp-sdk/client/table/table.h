@@ -13,6 +13,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/operation/operation.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/tx/tx.h>
 
+#include <cstdint>
 #include <memory>
 #include <variant>
 
@@ -55,13 +56,13 @@ class LocalBloomNgramFilterIndex;
 namespace NYdb::inline Dev {
 
 namespace NRetry::Async {
-template <typename TClient, typename TStatusType>
-class TRetryContext;
+    template <typename TClient, typename TOperation, bool WithSession>
+    class TRetryContext;
 } // namespace NRetry::Async
 
 namespace NRetry::Sync {
-template <typename TClient, typename TStatusType>
-class TRetryContext;
+    template <typename TClient, typename TOperation, bool WithSession>
+    class TRetryContext;
 } // namespace NRetry::Sync
 
 namespace NRetry {
@@ -128,6 +129,16 @@ struct TSequenceDescription {
         bool NextUsed;
     };
     std::optional<TSetVal> SetVal;
+    // Name of the sequence: serial columns use `_serial_column_<column>` by default, while
+    // sequences provisioned for index columns have their own names.
+    std::string Name;
+    std::optional<int64_t> MinValue;
+    std::optional<int64_t> MaxValue;
+    std::optional<int64_t> StartValue;
+    std::optional<uint64_t> Cache;
+    std::optional<int64_t> Increment;
+    std::optional<bool> Cycle;
+    std::optional<TType> DataType;
 };
 
 struct TTableColumn {
@@ -324,6 +335,11 @@ struct TGlobalIndexSettings {
 
 struct TVectorIndexSettings {
 public:
+    static constexpr uint64_t DefaultMinRows = 10000;
+    static constexpr uint32_t DefaultM = 16;
+    static constexpr uint32_t DefaultEfConstruction = 200;
+    static constexpr uint64_t DefaultDeltaRows = 10000;
+
     enum class EMetric {
         Unspecified = 0,
         InnerProduct,
@@ -339,11 +355,22 @@ public:
         Uint8,
         Int8,
         Bit,
+        Float16,
+        BFloat16,
+        Float8E4M3, // E4M3FN
+        Float8E5M2,
+        Uint4 = 9, // Packed unsigned 4-bit coordinates [0, 15].
+        Int4 = 10, // Packed signed 4-bit coordinates [-8, 7].
     };
 
     EMetric Metric = EMetric::Unspecified;
     EVectorType VectorType = EVectorType::Unspecified;
     uint32_t VectorDimension = 0;
+    uint64_t MinRows = DefaultMinRows;
+    uint32_t M = DefaultM;
+    uint32_t EfConstruction = DefaultEfConstruction;
+    // Rebuild after more than this many distinct rows change since the graph snapshot.
+    uint64_t DeltaRows = DefaultDeltaRows;
 
     static TVectorIndexSettings FromProto(const Ydb::Table::VectorIndexSettings& proto);
 
@@ -369,6 +396,12 @@ public:
         Uint8,
         Int8,
         Bit,
+        Float16,
+        BFloat16,
+        Float8E4M3, // E4M3FN
+        Float8E5M2,
+        Uint4 = 9, // Packed unsigned 4-bit coordinates [0, 15].
+        Int4 = 10, // Packed signed 4-bit coordinates [-8, 7].
     };
 
     TVectorIndexSettings Settings;
@@ -377,11 +410,24 @@ public:
     uint32_t OverlapClusters = 0;
     double OverlapRatio = 0;
 
+    // Maintain the index on table writes. Enabled when unset.
+    // When false, rebuild the index to reflect table changes.
+    std::optional<bool> AutoUpdate = std::nullopt;
+
     static TKMeansTreeSettings FromProto(const Ydb::Table::KMeansTreeSettings& proto);
 
     void SerializeTo(Ydb::Table::KMeansTreeSettings& settings) const;
 
     void Out(IOutputStream &o) const;
+};
+
+struct THnswIndexSettings {
+    TKMeansTreeSettings VectorSettings;
+    std::vector<std::string> DataColumns;
+    TGlobalIndexSettings LevelTableSettings;
+    TGlobalIndexSettings PostingTableSettings;
+    // Used only by CreatePrefixedHnswIndex.
+    TGlobalIndexSettings PrefixTableSettings;
 };
 
 struct TFulltextIndexSettings {
@@ -391,6 +437,7 @@ public:
         Whitespace,
         Standard,
         Keyword,
+        Alphanumeric,
     };
 
     struct TAnalyzers {
@@ -405,6 +452,13 @@ public:
         std::optional<bool> UseFilterLength;
         std::optional<int32_t> FilterLengthMin;
         std::optional<int32_t> FilterLengthMax;
+        std::optional<bool> UseFilterSnowball;
+        std::optional<bool> UseFilterSuperLemmer;
+
+        static TAnalyzers Standard();
+        static TAnalyzers Snowball(std::string language);
+        static TAnalyzers SuperLemmer(std::string language);
+        static TAnalyzers Keyword();
     };
 
     struct TColumnAnalyzers {
@@ -507,6 +561,18 @@ public:
         const TGlobalIndexSettings& levelTableSettings = {},
         const TGlobalIndexSettings& postingTableSettings = {},
         const TGlobalIndexSettings& prefixTableSettings = {}
+    );
+
+    static TIndexDescription CreateHnswIndex(
+        const std::string& name,
+        const std::string& vectorColumn,
+        const THnswIndexSettings& settings
+    );
+
+    static TIndexDescription CreatePrefixedHnswIndex(
+        const std::string& name,
+        const std::vector<std::string>& indexColumns,
+        const THnswIndexSettings& settings
     );
 
     static TIndexDescription CreateFulltextPlainIndex(
@@ -644,9 +710,33 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TChangefeedCompressionNone {
+    friend bool operator==(const TChangefeedCompressionNone&, const TChangefeedCompressionNone&) {
+        return true;
+    }
+};
+
+struct TChangefeedCompressionZstd {
+    explicit TChangefeedCompressionZstd(std::optional<int32_t> level = std::nullopt)
+        : Level(level)
+    {}
+
+    friend bool operator==(const TChangefeedCompressionZstd& lhs, const TChangefeedCompressionZstd& rhs) {
+        return lhs.Level == rhs.Level;
+    }
+
+    std::optional<int32_t> Level;
+};
+
+using TChangefeedCompression = std::variant<
+    TChangefeedCompressionNone,
+    TChangefeedCompressionZstd
+>;
+
 //! Represents changefeed description
 class TChangefeedDescription {
     friend class NYdb::TProtoAccessor;
+    friend bool operator==(const TChangefeedDescription& lhs, const TChangefeedDescription& rhs);
 
 public:
     class TInitialScanProgress {
@@ -688,6 +778,9 @@ public:
     TChangefeedDescription& SetAttributes(std::unordered_map<std::string, std::string>&& attrs);
     // Value that will be emitted in the `awsRegion` field of the record in DynamoDBStreamsJson format
     TChangefeedDescription& WithAwsRegion(const std::string& value);
+    // Compress change records. Resolved timestamp messages remain uncompressed.
+    // ZSTD uses level 3 when level is not specified.
+    TChangefeedDescription& WithCompression(TChangefeedCompression compression);
 
     const std::string& GetName() const;
     EChangefeedMode GetMode() const;
@@ -701,6 +794,7 @@ public:
     bool GetTraceIds() const;
     const std::unordered_map<std::string, std::string>& GetAttributes() const;
     const std::string& GetAwsRegion() const;
+    const TChangefeedCompression& GetCompression() const;
     const std::optional<TInitialScanProgress>& GetInitialScanProgress() const;
 
     void SerializeTo(Ydb::Table::Changefeed& proto) const;
@@ -732,6 +826,8 @@ private:
     bool TraceIds_ = false;
     std::unordered_map<std::string, std::string> Attributes_;
     std::string AwsRegion_;
+    TChangefeedCompression Compression_ = TChangefeedCompressionNone{};
+    bool CompressionCodecValid_ = true;
     std::optional<TInitialScanProgress> InitialScanProgress_;
 };
 
@@ -792,12 +888,15 @@ class TTtlDeleteAction {};
 class TTtlEvictToExternalStorageAction {
 public:
     TTtlEvictToExternalStorageAction(const std::string& storageName);
+    TTtlEvictToExternalStorageAction(const std::string& storageName, const std::optional<std::string>& objectKeyPrefix);
     void SerializeTo(Ydb::Table::EvictionToExternalStorageSettings& proto) const;
 
     std::string GetStorage() const;
+    const std::optional<std::string>& GetObjectKeyPrefix() const;
 
 private:
     std::string Storage_;
+    std::optional<std::string> ObjectKeyPrefix_;
 };
 
 class TTtlTierSettings {
@@ -1022,6 +1121,7 @@ public:
     const std::string& GetName() const;
     std::optional<std::string> GetData() const;
     std::optional<EColumnFamilyCompression> GetCompression() const;
+    std::optional<std::int32_t> GetCompressionLevel() const;
     std::optional<EColumnFamilyCacheMode> GetCacheMode() const;
     std::optional<bool> GetKeepInMemory() const;
 
@@ -1038,6 +1138,7 @@ enum class EStoreType {
 enum class EMultiColumnStatisticsType {
     Unknown = 0,
     CountMinSketch = 1,
+    EqHeightHistogram = 2,
 };
 
 //! Represents multi-column table statistics description
@@ -1099,6 +1200,7 @@ public:
     const std::string& GetOwner() const;
     const std::vector<NScheme::TPermissions>& GetPermissions() const;
     const std::vector<NScheme::TPermissions>& GetEffectivePermissions() const;
+    bool GetInterruptInheritance() const;
 
     const std::vector<TKeyRange>& GetKeyRanges() const;
 
@@ -1171,6 +1273,8 @@ private:
     // vector KMeansTree
     void AddVectorKMeansTreeIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const TKMeansTreeSettings& indexSettings);
     void AddVectorKMeansTreeIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const std::vector<std::string>& dataColumns, const TKMeansTreeSettings& indexSettings);
+    void AddHnswIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const TKMeansTreeSettings& indexSettings);
+    void AddHnswIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const std::vector<std::string>& dataColumns, const TKMeansTreeSettings& indexSettings);
     // fulltext
     void AddFulltextIndex(const std::string& indexName, EIndexType type, const std::vector<std::string>& indexColumns, const TFulltextIndexSettings& indexSettings);
     void AddFulltextIndex(const std::string& indexName, EIndexType type, const std::vector<std::string>& indexColumns, const std::vector<std::string>& dataColumns, const TFulltextIndexSettings& indexSettings);
@@ -1263,6 +1367,7 @@ public:
 
     TColumnFamilyBuilder& SetData(const std::string& media);
     TColumnFamilyBuilder& SetCompression(EColumnFamilyCompression compression);
+    TColumnFamilyBuilder& SetCompressionLevel(std::int32_t level);
     TColumnFamilyBuilder& SetCacheMode(EColumnFamilyCacheMode cacheMode);
     TColumnFamilyBuilder& SetKeepInMemory(bool enabled);
 
@@ -1327,6 +1432,11 @@ public:
 
     TTableColumnFamilyBuilder& SetCompression(EColumnFamilyCompression compression) {
         Builder_.SetCompression(compression);
+        return *this;
+    }
+
+    TTableColumnFamilyBuilder& SetCompressionLevel(std::int32_t level) {
+        Builder_.SetCompressionLevel(level);
         return *this;
     }
 
@@ -1428,6 +1538,8 @@ public:
     // vector KMeansTree
     TTableBuilder& AddVectorKMeansTreeIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const TKMeansTreeSettings& indexSettings);
     TTableBuilder& AddVectorKMeansTreeIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const std::vector<std::string>& dataColumns, const TKMeansTreeSettings& indexSettings);
+    TTableBuilder& AddHnswIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const TKMeansTreeSettings& indexSettings);
+    TTableBuilder& AddHnswIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const std::vector<std::string>& dataColumns, const TKMeansTreeSettings& indexSettings);
 
     // fulltext
     TTableBuilder& AddFulltextIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const TFulltextIndexSettings& indexSettings);
@@ -1667,13 +1779,13 @@ enum class EDataFormat {
 };
 
 class TTableClient {
+    template <typename, typename, bool>
+    friend class NRetry::Async::TRetryContext;
+    template <typename, typename, bool>
+    friend class NRetry::Sync::TRetryContext;
     friend class TSession;
     friend class TTransaction;
     friend class TSessionPool;
-    friend class NRetry::Sync::TRetryContext<TTableClient, TStatus>;
-    friend class NRetry::Async::TRetryContext<TTableClient, TAsyncStatus>;
-    friend class NRetry::Async::TRetryContext<TTableClient, TAsyncBulkUpsertResult>;
-    friend class NRetry::Async::TRetryContext<TTableClient, TAsyncReadRowsResult>;
 
 public:
     using TOperationFunc = std::function<TAsyncStatus(TSession session)>;
@@ -2001,6 +2113,11 @@ public:
 
     TAlterColumnFamilyBuilder& SetCompression(EColumnFamilyCompression compression) {
         Builder_.SetCompression(compression);
+        return *this;
+    }
+
+    TAlterColumnFamilyBuilder& SetCompressionLevel(std::int32_t level) {
+        Builder_.SetCompressionLevel(level);
         return *this;
     }
 

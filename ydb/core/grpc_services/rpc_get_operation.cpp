@@ -7,11 +7,14 @@
 #include "rpc_operation_request_base.h"
 #include "rpc_restore_base.h"
 
+#include <ydb/core/base/auth.h>
+#include <ydb/core/base/reassign_tablets.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/grpc_services/base/base.h>
 #include <ydb/core/grpc_services/rpc_common/rpc_common.h>
-#include <ydb/core/kqp/common/kqp.h>
+#include <ydb/core/kqp/common/events/events.h>
+#include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/common/events/script_executions.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/statistics/events.h>
@@ -24,6 +27,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard_set_column_constraint.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/public/api/protos/draft/ydb_tablet.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/library/operation_id/operation_id.h>
 
 #include <yql/essentials/public/issue/yql_issue_message.h>
@@ -31,6 +35,8 @@
 #include <google/protobuf/text_format.h>
 
 #include <util/string/cast.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_PROXY
 
 namespace NKikimr {
 namespace NGRpcService {
@@ -73,6 +79,8 @@ class TGetOperationRPC
             return "[GetAnalyze]";
         case TOperationId::SET_NOT_NULL:
             return "[GetSetNotNull]";
+        case TOperationId::REASSIGN_TABLETS:
+            return "[GetReassignTablets]";
         default:
             return "[Untagged]";
         }
@@ -96,6 +104,8 @@ class TGetOperationRPC
             return new NSchemeShard::TEvBackup::TEvGetFullBackupRequest(GetDatabaseName(), RawOperationId_);
         case TOperationId::SET_NOT_NULL:
             return new NSchemeShard::TEvSetColumnConstraint::TEvGetRequest(GetDatabaseName(), RawOperationId_);
+        case TOperationId::REASSIGN_TABLETS:
+            return new NHive::TEvReassignTablets::TEvGetRequest(RawOperationId_, HiveGeneration_);
         default:
             Y_ABORT("unreachable");
         }
@@ -235,7 +245,14 @@ public:
                 ResolveStatisticsAggregatorForAnalyze();
                 break;
             case TOperationId::SCRIPT_EXECUTION:
+                if (!CheckScriptExecutionApi()) {
+                    return;
+                }
+
                 SendGetScriptExecutionOperation();
+                break;
+            case TOperationId::REASSIGN_TABLETS:
+                SendGetReassignTabletsOperation();
                 break;
             default:
                 SendNotifyTxCompletion(ctx);
@@ -258,6 +275,7 @@ public:
             HFunc(NSchemeShard::TEvIndexBuilder::TEvGetResponse, Handle);
             HFunc(NSchemeShard::TEvForcedCompaction::TEvGetResponse, Handle);
             HFunc(NSchemeShard::TEvSetColumnConstraint::TEvGetResponse, Handle);
+            HFunc(NHive::TEvReassignTablets::TEvGetResponse, Handle);
             HFunc(NKqp::TEvGetScriptExecutionOperationResponse, Handle);
             HFunc(NSchemeShard::TEvBackup::TEvGetIncrementalBackupResponse, Handle);
             HFunc(NSchemeShard::TEvBackup::TEvGetBackupCollectionRestoreResponse, Handle);
@@ -347,11 +365,26 @@ private:
         Send(NKqp::MakeKqpProxyID(SelfId().NodeId()), new NKqp::TEvGetScriptExecutionOperation(GetDatabaseName(), OperationId_, GetUserSID(*Request)));
     }
 
+    void SendGetReassignTabletsOperation() {
+        if (!IsAdministrator(AppData(), Request->GetInternalToken().Get())) {
+            Request->RaiseIssue(NYql::TIssue("Cluster administrator access is required"));
+            return ReplyWithStatus(StatusIds::UNAUTHORIZED);
+        }
+        ui64 hiveId = 0;
+        if (!TryGetReassignTabletsId(OperationId_, hiveId, HiveGeneration_, RawOperationId_)) {
+            return ReplyWithStatus(StatusIds::BAD_REQUEST);
+        }
+        SendRequest(hiveId);
+    }
+
     void Handle(NSchemeShard::TEvExport::TEvGetExportResponse::TPtr& ev, const TActorContext& ctx) {
         const auto& record = ev->Get()->Record.GetResponse();
 
-        LOG_D("Handle TEvExport::TEvGetExportResponse"
-            << ": record# " << record.ShortDebugString());
+        YDB_LOG_DEBUG("Handle TEvExport::TEvGetExportResponse",
+            {"logPrefix", GetLogPrefix()},
+            {"selfId", this->SelfId()},
+            {"txId", this->TxId},
+            {"record", record.ShortDebugString()});
 
         TEvGetOperationRequest::TResponse resp;
         *resp.mutable_operation() = TExportConv::ToOperation(record.GetEntry());
@@ -361,8 +394,11 @@ private:
     void Handle(NSchemeShard::TEvImport::TEvGetImportResponse::TPtr& ev, const TActorContext& ctx) {
         const auto& record = ev->Get()->Record.GetResponse();
 
-        LOG_D("Handle TEvImport::TEvGetImportResponse"
-            << ": record# " << record.ShortDebugString());
+        YDB_LOG_DEBUG("Handle TEvImport::TEvGetImportResponse",
+            {"logPrefix", GetLogPrefix()},
+            {"selfId", this->SelfId()},
+            {"txId", this->TxId},
+            {"record", record.ShortDebugString()});
 
         TEvGetOperationRequest::TResponse resp;
         *resp.mutable_operation() = TImportConv::ToOperation(record.GetEntry());
@@ -372,8 +408,11 @@ private:
     void Handle(NSchemeShard::TEvIndexBuilder::TEvGetResponse::TPtr& ev, const TActorContext& ctx) {
         const auto& record = ev->Get()->Record;
 
-        LOG_D("Handle TEvIndexBuilder::TEvGetResponse"
-            << ": record# " << record.ShortDebugString());
+        YDB_LOG_DEBUG("Handle TEvIndexBuilder::TEvGetResponse",
+            {"logPrefix", GetLogPrefix()},
+            {"selfId", this->SelfId()},
+            {"txId", this->TxId},
+            {"record", record.ShortDebugString()});
 
         if (record.GetStatus() != Ydb::StatusIds::SUCCESS) {
             ReplyGetOperationResponse(true, ctx, record.GetStatus());
@@ -388,8 +427,11 @@ private:
     void Handle(NSchemeShard::TEvForcedCompaction::TEvGetResponse::TPtr& ev, const TActorContext& ctx) {
         const auto& record = ev->Get()->Record;
 
-        LOG_D("Handle TEvForcedCompaction::TEvGetResponse"
-            << ": record# " << record.ShortDebugString());
+        YDB_LOG_DEBUG("Handle TEvForcedCompaction::TEvGetResponse",
+            {"logPrefix", GetLogPrefix()},
+            {"selfId", this->SelfId()},
+            {"txId", this->TxId},
+            {"record", record.ShortDebugString()});
 
         if (record.GetStatus() != Ydb::StatusIds::SUCCESS) {
             ReplyGetOperationResponse(true, ctx, record.GetStatus());
@@ -404,8 +446,11 @@ private:
     void Handle(NSchemeShard::TEvSetColumnConstraint::TEvGetResponse::TPtr& ev, const TActorContext& ctx) {
         const auto& record = ev->Get()->Record;
 
-        LOG_D("Handle TEvSetColumnConstraint::TEvGetResponse"
-            << ": record# " << record.ShortDebugString());
+        YDB_LOG_DEBUG("Handle TEvSetColumnConstraint::TEvGetResponse",
+            {"logPrefix", GetLogPrefix()},
+            {"selfId", this->SelfId()},
+            {"txId", this->TxId},
+            {"record", record.ShortDebugString()});
 
         if (record.GetStatus() != Ydb::StatusIds::SUCCESS) {
             ReplyGetOperationResponse(true, ctx, record.GetStatus());
@@ -415,6 +460,18 @@ private:
             ::NKikimr::NGRpcService::ToOperation(record.GetSetColumnConstraint(), resp.mutable_operation());
             Reply(resp, ctx);
         }
+    }
+
+    void Handle(NHive::TEvReassignTablets::TEvGetResponse::TPtr& ev, const TActorContext& ctx) {
+        const auto& record = ev->Get()->Record;
+        if (record.GetStatus() != StatusIds::SUCCESS) {
+            return ReplyWithError(record.GetStatus(), record.GetIssues(), ctx);
+        }
+        Ydb::Tablet::ReassignTabletsMetadata metadata;
+        metadata.set_selected_tablets(record.GetSelectedTablets());
+        metadata.set_completed_tablets(record.GetCompletedTablets());
+        const auto status = record.GetCancelled() ? StatusIds::CANCELLED : StatusIds::SUCCESS;
+        ReplyGetOperationResponse(record.GetReady(), ctx, metadata, status);
     }
 
     void Handle(NKqp::TEvGetScriptExecutionOperationResponse::TPtr& ev, const TActorContext& ctx) {
@@ -439,8 +496,11 @@ private:
     void Handle(NSchemeShard::TEvBackup::TEvGetIncrementalBackupResponse::TPtr& ev, const TActorContext& ctx) {
         const auto& record = ev->Get()->Record;
 
-        LOG_D("Handle TEvBackup::TEvGetIncrementalBackupResponse"
-            << ": record# " << record.ShortDebugString());
+        YDB_LOG_DEBUG("Handle TEvBackup::TEvGetIncrementalBackupResponse",
+            {"logPrefix", GetLogPrefix()},
+            {"selfId", this->SelfId()},
+            {"txId", this->TxId},
+            {"record", record.ShortDebugString()});
 
         TEvGetOperationRequest::TResponse resp;
         *resp.mutable_operation() = TIncrementalBackupConv::ToOperation(record.GetIncrementalBackup());
@@ -450,8 +510,11 @@ private:
     void Handle(NSchemeShard::TEvBackup::TEvGetBackupCollectionRestoreResponse::TPtr& ev, const TActorContext& ctx) {
         const auto& record = ev->Get()->Record;
 
-        LOG_D("Handle TEvBackup::TEvGetBackupCollectionRestoreResponse"
-            << ": record# " << record.ShortDebugString());
+        YDB_LOG_DEBUG("Handle TEvBackup::TEvGetBackupCollectionRestoreResponse",
+            {"logPrefix", GetLogPrefix()},
+            {"selfId", this->SelfId()},
+            {"txId", this->TxId},
+            {"record", record.ShortDebugString()});
 
         TEvGetOperationRequest::TResponse resp;
         *resp.mutable_operation() = TBackupCollectionRestoreConv::ToOperation(record.GetBackupCollectionRestore());
@@ -461,8 +524,11 @@ private:
     void Handle(NSchemeShard::TEvBackup::TEvGetFullBackupResponse::TPtr& ev, const TActorContext& ctx) {
         const auto& record = ev->Get()->Record;
 
-        LOG_D("Handle TEvBackup::TEvGetFullBackupResponse"
-            << ": record# " << record.ShortDebugString());
+        YDB_LOG_DEBUG("Handle TEvBackup::TEvGetFullBackupResponse",
+            {"logPrefix", GetLogPrefix()},
+            {"selfId", this->SelfId()},
+            {"txId", this->TxId},
+            {"record", record.ShortDebugString()});
 
         TEvGetOperationRequest::TResponse resp;
         *resp.mutable_operation() = TFullBackupConv::ToOperation(record.GetFullBackup());
@@ -522,6 +588,7 @@ private:
 
     TOperationId OperationId_;
     ui64 RawOperationId_ = 0;
+    ui64 HiveGeneration_ = 0;
     TString AnalyzeOperationId_;   // 16-byte binary ULID for ANALYZE ops
     TActorId PipeActorId_;
     TActorId SAPipeClient_;

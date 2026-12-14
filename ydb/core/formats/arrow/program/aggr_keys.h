@@ -18,7 +18,7 @@ private:
     std::vector<std::string> GetRegistryFunctionNames() const override {
         return { GetFunctionName(AggregationType), GetHouseFunctionName(AggregationType) };
     }
-    virtual TConclusion<arrow::Datum> Call(const TExecFunctionContext& context, const TAccessorsCollection& resources) const override;
+    virtual TConclusion<TFunctionResult> Call(const TExecFunctionContext& context, const TAccessorsCollection& resources) const override;
 
     TConclusion<arrow::Datum> PrepareResult(arrow::Datum&& datum) const override {
         if (!datum.is_scalar()) {
@@ -141,7 +141,7 @@ public:
         : Inputs(input)
         , Output(output)
         , AggregationId(aggregationId) {
-        AFL_VERIFY(Inputs.size() <= 1);
+        YDB_LOG_VERIFY(Inputs.size() <= 1);
     }
 
     TString DebugString() const;
@@ -165,7 +165,7 @@ private:
 
     virtual std::shared_ptr<IResourcesAggregator> BuildResultsAggregator() const override;
 
-    virtual TConclusion<EExecutionResult> DoExecute(const TProcessorContext& context, const TExecutionNodeContext& nodeContext) const override;
+    virtual TConclusion<TExecutionResult> DoExecute(const TProcessorContext& context, const TExecutionNodeContext& nodeContext) const override;
 
     TWithKeysAggregationProcessor(std::vector<TColumnChainInfo>&& input, std::vector<TColumnChainInfo>&& output,
         std::vector<TColumnChainInfo>&& aggregationKeys, std::vector<TWithKeysAggregationOption>&& aggregations)
@@ -174,7 +174,9 @@ private:
         , Aggregations(std::move(aggregations)) {
     }
     virtual bool IsAggregation() const override {
-        return true;
+        // The reader uses this to select execution that can change the number of rows.
+        // Key-only aggregation currently passes its input through unchanged.
+        return !Aggregations.empty();
     }
     virtual NJson::TJsonValue DoDebugJson() const override {
         NJson::TJsonValue result = NJson::JSON_MAP;

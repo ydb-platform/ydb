@@ -60,6 +60,9 @@ struct TUserInfoBase {
     ui32 Generation = 0;
     ui32 Step = 0;
     i64 Offset = 0;
+    // True if the consumer has committed past GetStartOffset() (a real position in the
+    // live data range). False if still at/before the retention boundary. Exposed to
+    // proxies as ClientHasAnyCommits; used for first-commit distributed commits on splits.
     bool AnyCommits = false;
 
     bool Important = false;
@@ -68,6 +71,7 @@ struct TUserInfoBase {
 
     ui64 PartitionSessionId = 0;
     TActorId PipeClient;
+    TActorId ReadSessionActor;
 
     std::optional<TString> CommittedMetadata = std::nullopt;
 };
@@ -83,7 +87,8 @@ struct TUserInfo: public TUserInfoBase, public TAtomicRefCount<TUserInfo> {
         const ui32 partition, const TString& session, ui64 partitionSession, ui32 gen, ui32 step, i64 offset,
         const ui64 readOffsetRewindSum, const TString& dcId, TInstant readFromTimestamp,
         const TString& dbPath, bool meterRead, const TActorId& pipeClient, bool anyCommits,
-        const std::optional<TString>& committedMetadata = std::nullopt
+        const std::optional<TString>& committedMetadata = std::nullopt,
+        bool exportCounters = true
     );
 
     void ForgetSubscription(i64 endOffset, const TInstant& now);
@@ -96,6 +101,7 @@ struct TUserInfo: public TUserInfoBase, public TAtomicRefCount<TUserInfo> {
     void ResetDetailedMetrics();
     void SetupStreamCounters(NMonitoring::TDynamicCounterPtr subgroup);
     void SetupTopicCounters(const TActorContext& ctx, const TString& dcId, const TString& partition);
+    void ResetCounters();
 
     void UpdateReadOffset(const i64 offset, TInstant writeTimestamp, TInstant createTimestamp, TInstant now, bool force = false);
     void AddTimestampToCache(const ui64 offset, TInstant writeTimestamp, TInstant createTimestamp, bool isUserRead, TInstant now);
@@ -116,6 +122,8 @@ private:
     void SetImportant(bool important, TDuration availabilityPeriod);
 
 public:
+
+    NKikimrPQ::TPQTabletConfig::EConsumerType Type = NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_STREAMING;
 
     bool ActualTimestamps = false;
     // WriteTimestamp of the last committed message
@@ -171,6 +179,7 @@ public:
     ui32 Partition;
 
     TVector<NSlidingWindow::TSlidingWindow<NSlidingWindow::TSumOperation<ui64>>> AvgReadBytes;
+    NSlidingWindow::TSlidingWindow<NSlidingWindow::TSumOperation<ui64>> AvgReadMessages;
 
     NSlidingWindow::TSlidingWindow<NSlidingWindow::TMaxOperation<ui64>> WriteLagMs;
     ui64 ConsumerBatchRecompressionCpuElapsedMicrosec = 0;
@@ -246,6 +255,7 @@ public:
     };
 
     void SetupDetailedMetrics(const TActorContext& ctx);
+    void SetupCounters(const TActorContext& ctx);
     void ResetDetailedMetrics();
 
     void SetImportant(TUserInfo& userInfo, bool important, TDuration availabilityPeriod);

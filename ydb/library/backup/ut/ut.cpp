@@ -11,12 +11,102 @@
 
 #include <util/folder/tempdir.h>
 #include <util/generic/strbuf.h>
+#include <util/stream/file.h>
 
 #include <contrib/libs/protobuf/src/google/protobuf/text_format.h>
 
+#include <cmath>
+#include <limits>
 #include <optional>
 
 namespace NYdb {
+
+Y_UNIT_TEST_SUITE(BackupToolColumnTableReadQuery) {
+
+Y_UNIT_TEST(FirstReadHasNoCondition) {
+    const auto desc = NTable::TTableBuilder()
+        .AddNullableColumn("a", EPrimitiveType::Int64)
+        .AddNonNullableColumn("b", EPrimitiveType::Int32)
+        .AddNullableColumn("v", EPrimitiveType::Utf8)
+        .SetPrimaryKeyColumns({"a", "b"})
+        .Build();
+
+    const auto [query, params] = NBackup::BuildSelectQueryAndParams(desc, "/Root/t", Nothing());
+    UNIT_ASSERT_VALUES_EQUAL(query, "SELECT `a`, `b`, `v` FROM `/Root/t` ORDER BY `a`, `b`;");
+    UNIT_ASSERT(params.GetValues().empty());
+
+    const auto [sortedQuery, sortedParams] = NBackup::BuildSelectQueryAndParams(desc, "/Root/t", Nothing(), true);
+    UNIT_ASSERT_VALUES_EQUAL(sortedQuery, TString(NBackup::OlapSortedReadPragmaSql) + query);
+    UNIT_ASSERT(sortedParams.GetValues().empty());
+}
+
+Y_UNIT_TEST(ResumeConditionDependsOnNullCellsOfSavedKey) {
+    const auto desc = NTable::TTableBuilder()
+        .AddNullableColumn("a", EPrimitiveType::Int64)
+        .AddNullableColumn("b", EPrimitiveType::Int32)
+        .AddNullableColumn("v", EPrimitiveType::Utf8)
+        .SetPrimaryKeyColumns({"a", "b"})
+        .Build();
+
+    const auto conditionFor = [&](const TValue& lastPK) {
+        const auto [query, params] = NBackup::BuildSelectQueryAndParams(desc, "/Root/t", lastPK);
+        const auto [sortedQuery, sortedParams] = NBackup::BuildSelectQueryAndParams(desc, "/Root/t", lastPK, true);
+        UNIT_ASSERT_VALUES_EQUAL(sortedQuery, TString(NBackup::OlapSortedReadPragmaSql) + query);
+        UNIT_ASSERT(sortedParams.GetValue("$pk").has_value());
+        UNIT_ASSERT_C(query.StartsWith("DECLARE $pk AS Tuple<"), query);
+        UNIT_ASSERT(params.GetValue("$pk").has_value());
+        const TString prefix = "SELECT `a`, `b`, `v` FROM `/Root/t` WHERE ";
+        const TString suffix = " ORDER BY `a`, `b`;";
+        const size_t from = query.find(prefix);
+        UNIT_ASSERT_C(from != TString::npos && query.EndsWith(suffix), query);
+        return query.substr(from + prefix.size(), query.size() - from - prefix.size() - suffix.size());
+    };
+    const auto key = [](std::optional<i64> a, std::optional<i32> b) {
+        return TValueBuilder()
+            .BeginTuple()
+                .AddElement().OptionalInt64(a)
+                .AddElement().OptionalInt32(b)
+            .EndTuple()
+            .Build();
+    };
+
+    // no NULL cells: the plain tuple comparison, which KQP turns into a key range
+    UNIT_ASSERT_VALUES_EQUAL(conditionFor(key(1, 5)), "(`a`, `b`) > $pk");
+    // a plain "(a, b) > $pk" is NULL, hence false, for a NULL cell on either side; with a NULL saved cell the
+    // comparison is expanded so that NULL is the smallest value, consistently with ORDER BY
+    UNIT_ASSERT_VALUES_EQUAL(conditionFor(key(std::nullopt, 5)),
+        "(`a` IS NOT NULL) OR (`a` IS NULL AND `b` > $pk.1)");
+    UNIT_ASSERT_VALUES_EQUAL(conditionFor(key(1, std::nullopt)),
+        "(`a` > $pk.0) OR (`a` = $pk.0 AND `b` IS NOT NULL)");
+    UNIT_ASSERT_VALUES_EQUAL(conditionFor(key(std::nullopt, std::nullopt)),
+        "(`a` IS NOT NULL) OR (`a` IS NULL AND `b` IS NOT NULL)");
+}
+
+Y_UNIT_TEST(ResumeConditionForSingleColumnKey) {
+    const auto desc = NTable::TTableBuilder()
+        .AddNullableColumn("a", EPrimitiveType::Int64)
+        .AddNullableColumn("v", EPrimitiveType::Utf8)
+        .SetPrimaryKeyColumns({"a"})
+        .Build();
+    const auto conditionFor = [&](std::optional<i64> a) {
+        const auto lastPK = TValueBuilder().BeginTuple().AddElement().OptionalInt64(a).EndTuple().Build();
+        const auto [query, params] = NBackup::BuildSelectQueryAndParams(desc, "/Root/t", lastPK);
+        const auto [sortedQuery, sortedParams] = NBackup::BuildSelectQueryAndParams(desc, "/Root/t", lastPK, true);
+        UNIT_ASSERT_VALUES_EQUAL(sortedQuery, TString(NBackup::OlapSortedReadPragmaSql) + query);
+        UNIT_ASSERT(sortedParams.GetValue("$pk").has_value());
+        const TString prefix = "SELECT `a`, `v` FROM `/Root/t` WHERE ";
+        const TString suffix = " ORDER BY `a`;";
+        const size_t from = query.find(prefix);
+        UNIT_ASSERT_C(from != TString::npos && query.EndsWith(suffix), query);
+        return query.substr(from + prefix.size(), query.size() - from - prefix.size() - suffix.size());
+    };
+
+    // never "(`a`) > $pk": in YQL that is the scalar `a` compared with a tuple, which does not compile
+    UNIT_ASSERT_VALUES_EQUAL(conditionFor(1), "(`a` > $pk.0)");
+    UNIT_ASSERT_VALUES_EQUAL(conditionFor(std::nullopt), "(`a` IS NOT NULL)");
+}
+
+}
 
 Y_UNIT_TEST_SUITE(BackupToolValuePrintParse) {
 
@@ -105,72 +195,77 @@ Y_UNIT_TEST(ParseValuesFromFile) {
             .AddNullableColumn("ColInt", colType[2])
             .Build();
 
-    NBackup::TQueryFromFileIterator it("table_path", dataFileName, tableDesc.GetColumns(), 4096, 0, 0);
+    NBackup::TQueryBuilder qb("table_path", tableDesc.GetColumns());
+    qb.Begin();
+
+    TFileInput input(dataFileName);
+    TString line;
+    while (input.ReadLine(line)) {
+        qb.AddLine(line);
+    }
+    TParams params = qb.EndAndGetResultingParams();
+
+    auto value = params.GetValue("$items");
+    UNIT_ASSERT(value);
+    TValueParser parser(*value);
+
+    UNIT_ASSERT(parser.GetKind() == TTypeParser::ETypeKind::List);
+    parser.OpenList();
 
     ui32 rowsRead = 0;
-    while (!it.Empty()) {
-        auto params = it.ReadNextGetParams();
-
-        auto value = params.GetValue("$items");
-        UNIT_ASSERT(value);
-        TValueParser parser(*value);
-
-        UNIT_ASSERT(parser.GetKind() == TTypeParser::ETypeKind::List);
-        parser.OpenList();
-        while (parser.TryNextListItem()) {
-            UNIT_ASSERT(parser.GetKind() == TTypeParser::ETypeKind::Struct);
-            parser.OpenStruct();
-            for (ui32 col = 0; col < ColSize; ++col) {
-                const bool nextMemberOk = parser.TryNextMember();
-                UNIT_ASSERT(nextMemberOk);
-                UNIT_ASSERT(parser.GetKind() == TTypeParser::ETypeKind::Optional);
-                parser.OpenOptional();
-                UNIT_ASSERT(parser.GetPrimitiveType() == colType[col]);
-                switch (col) {
-                case 0: {
-                    UNIT_ASSERT(parser.GetPrimitiveType() == EPrimitiveType::Uint32);
-                    parser.CloseOptional();
-                    const std::optional<ui32> val = parser.GetOptionalUint32();
-                    if (rowsRead % 2 == 0) {
-                        UNIT_ASSERT(!val);
-                    } else {
-                        UNIT_ASSERT(val);
-                        UNIT_ASSERT(*val == rowsRead);
-                    }
-                    break;
-                }
-                case 1: {
-                    UNIT_ASSERT(parser.GetPrimitiveType() == EPrimitiveType::String);
-                    parser.CloseOptional();
-                    TString col2str = TStringBuilder() << "TestString" << 2 * rowsRead << "with number";
-                    const std::optional<TString> val = parser.GetOptionalString();
-                    if (rowsRead % 2 == 0) {
-                        UNIT_ASSERT(val);
-                        UNIT_ASSERT_STRINGS_EQUAL(*val, col2str);
-                    } else {
-                        UNIT_ASSERT(!val);
-                    }
-                    break;
-                }
-                case 2: {
-                    UNIT_ASSERT(parser.GetPrimitiveType() == EPrimitiveType::Int64);
-                    parser.CloseOptional();
-                    const std::optional<i64> val = parser.GetOptionalInt64();
-                    UNIT_ASSERT(val);
-                    UNIT_ASSERT(*val == rowsRead*rowsRead);
-                    break;
-                }
-                default:
-                    UNIT_FAIL("Unexpected columt number");
-                }
-            }
+    while (parser.TryNextListItem()) {
+        UNIT_ASSERT(parser.GetKind() == TTypeParser::ETypeKind::Struct);
+        parser.OpenStruct();
+        for (ui32 col = 0; col < ColSize; ++col) {
             const bool nextMemberOk = parser.TryNextMember();
-            UNIT_ASSERT(!nextMemberOk);
-            parser.CloseStruct();
-            ++rowsRead;
+            UNIT_ASSERT(nextMemberOk);
+            UNIT_ASSERT(parser.GetKind() == TTypeParser::ETypeKind::Optional);
+            parser.OpenOptional();
+            UNIT_ASSERT(parser.GetPrimitiveType() == colType[col]);
+            switch (col) {
+            case 0: {
+                UNIT_ASSERT(parser.GetPrimitiveType() == EPrimitiveType::Uint32);
+                parser.CloseOptional();
+                const std::optional<ui32> val = parser.GetOptionalUint32();
+                if (rowsRead % 2 == 0) {
+                    UNIT_ASSERT(!val);
+                } else {
+                    UNIT_ASSERT(val);
+                    UNIT_ASSERT(*val == rowsRead);
+                }
+                break;
+            }
+            case 1: {
+                UNIT_ASSERT(parser.GetPrimitiveType() == EPrimitiveType::String);
+                parser.CloseOptional();
+                TString col2str = TStringBuilder() << "TestString" << 2 * rowsRead << "with number";
+                const std::optional<TString> val = parser.GetOptionalString();
+                if (rowsRead % 2 == 0) {
+                    UNIT_ASSERT(val);
+                    UNIT_ASSERT_STRINGS_EQUAL(*val, col2str);
+                } else {
+                    UNIT_ASSERT(!val);
+                }
+                break;
+            }
+            case 2: {
+                UNIT_ASSERT(parser.GetPrimitiveType() == EPrimitiveType::Int64);
+                parser.CloseOptional();
+                const std::optional<i64> val = parser.GetOptionalInt64();
+                UNIT_ASSERT(val);
+                UNIT_ASSERT(*val == rowsRead*rowsRead);
+                break;
+            }
+            default:
+                UNIT_FAIL("Unexpected column number");
+            }
         }
-        parser.CloseList();
+        const bool nextMemberOk = parser.TryNextMember();
+        UNIT_ASSERT(!nextMemberOk);
+        parser.CloseStruct();
+        ++rowsRead;
     }
+    parser.CloseList();
     UNIT_ASSERT(rowsRead == RowSize);
 }
 
@@ -336,6 +431,119 @@ Y_UNIT_TEST(ResultSetFloatPrintTest) {
         << "-inf,inf" << Endl
         << "nan,nan" << Endl;
     TestResultSetParsedOk(resultSetStr, expect);
+}
+
+Y_UNIT_TEST(ParseFloatNanInfFromString) {
+    // Verify that ydb tools restore can parse float/double special values
+    // produced by ydb tools dump (nan, -nan, inf, -inf, -0.0)
+    auto tableDesc = NTable::TTableBuilder()
+        .AddNullableColumn("ColFloat", EPrimitiveType::Float)
+        .AddNullableColumn("ColDouble", EPrimitiveType::Double)
+        .Build();
+
+    NBackup::TQueryBuilder qb("path/to/table", tableDesc.GetColumns());
+    qb.Begin();
+    // All these must not throw
+    qb.AddLine("nan,nan");
+    qb.AddLine("-nan,-nan");
+    qb.AddLine("inf,inf");
+    qb.AddLine("-inf,-inf");
+    qb.AddLine("-0.0,-0.0");
+    qb.AddLine("1.5,2.5");
+    TParams params = qb.EndAndGetResultingParams();
+
+    auto value = params.GetValue("$items");
+    UNIT_ASSERT(value);
+
+    TValueParser parser(*value);
+    UNIT_ASSERT(parser.GetKind() == TTypeParser::ETypeKind::List);
+
+    parser.OpenList();
+
+    // Row 0: nan, nan
+    UNIT_ASSERT(parser.TryNextListItem());
+    parser.OpenStruct();
+    UNIT_ASSERT(parser.TryNextMember());
+    parser.OpenOptional();
+    UNIT_ASSERT(std::isnan(parser.GetFloat()));
+    parser.CloseOptional();
+    UNIT_ASSERT(parser.TryNextMember());
+    parser.OpenOptional();
+    UNIT_ASSERT(std::isnan(parser.GetDouble()));
+    parser.CloseOptional();
+    parser.CloseStruct();
+
+    // Row 1: -nan, -nan (treated as nan)
+    UNIT_ASSERT(parser.TryNextListItem());
+    parser.OpenStruct();
+    UNIT_ASSERT(parser.TryNextMember());
+    parser.OpenOptional();
+    UNIT_ASSERT(std::isnan(parser.GetFloat()));
+    parser.CloseOptional();
+    UNIT_ASSERT(parser.TryNextMember());
+    parser.OpenOptional();
+    UNIT_ASSERT(std::isnan(parser.GetDouble()));
+    parser.CloseOptional();
+    parser.CloseStruct();
+
+    // Row 2: inf, inf
+    UNIT_ASSERT(parser.TryNextListItem());
+    parser.OpenStruct();
+    UNIT_ASSERT(parser.TryNextMember());
+    parser.OpenOptional();
+    UNIT_ASSERT(std::isinf(parser.GetFloat()) && parser.GetFloat() > 0);
+    parser.CloseOptional();
+    UNIT_ASSERT(parser.TryNextMember());
+    parser.OpenOptional();
+    UNIT_ASSERT(std::isinf(parser.GetDouble()) && parser.GetDouble() > 0);
+    parser.CloseOptional();
+    parser.CloseStruct();
+
+    // Row 3: -inf, -inf
+    UNIT_ASSERT(parser.TryNextListItem());
+    parser.OpenStruct();
+    UNIT_ASSERT(parser.TryNextMember());
+    parser.OpenOptional();
+    UNIT_ASSERT(std::isinf(parser.GetFloat()) && parser.GetFloat() < 0);
+    parser.CloseOptional();
+    UNIT_ASSERT(parser.TryNextMember());
+    parser.OpenOptional();
+    UNIT_ASSERT(std::isinf(parser.GetDouble()) && parser.GetDouble() < 0);
+    parser.CloseOptional();
+    parser.CloseStruct();
+
+    // Row 4: -0.0, -0.0
+    UNIT_ASSERT(parser.TryNextListItem());
+    parser.OpenStruct();
+    UNIT_ASSERT(parser.TryNextMember());
+    parser.OpenOptional();
+    const auto floatValue = parser.GetFloat();
+    UNIT_ASSERT_EQUAL(floatValue, 0.0f);
+    UNIT_ASSERT(std::signbit(floatValue));
+    parser.CloseOptional();
+    UNIT_ASSERT(parser.TryNextMember());
+    parser.OpenOptional();
+    const auto doubleValue = parser.GetDouble();
+    UNIT_ASSERT_EQUAL(doubleValue, 0.0);
+    UNIT_ASSERT(std::signbit(doubleValue));
+    parser.CloseOptional();
+    parser.CloseStruct();
+
+    // Row 5: 1.5, 2.5
+    UNIT_ASSERT(parser.TryNextListItem());
+    parser.OpenStruct();
+    UNIT_ASSERT(parser.TryNextMember());
+    parser.OpenOptional();
+    UNIT_ASSERT_EQUAL(parser.GetFloat(), 1.5f);
+    parser.CloseOptional();
+    UNIT_ASSERT(parser.TryNextMember());
+    parser.OpenOptional();
+    UNIT_ASSERT_EQUAL(parser.GetDouble(), 2.5);
+    parser.CloseOptional();
+    parser.CloseStruct();
+
+    UNIT_ASSERT(!parser.TryNextListItem());
+    parser.CloseList();
 }
 
 
@@ -600,6 +808,11 @@ Y_UNIT_TEST(PathParseTest) {
     UNIT_CHECK_GENERATED_EXCEPTION(RelPathFromAbsolute("/my_db", "my_db/my_folder"), yexception);
     UNIT_CHECK_GENERATED_EXCEPTION(RelPathFromAbsolute("/my_db", "/other_db/my_folder"), yexception);
 
+    UNIT_ASSERT_EQUAL(RelPathFromAbsolute("/Root/dev", "/Root/dev/orders"), "orders");
+    UNIT_ASSERT_EQUAL(RelPathFromAbsolute("/Root/develop", "/Root/develop/orders"), "orders");
+    UNIT_CHECK_GENERATED_EXCEPTION(RelPathFromAbsolute("/Root/dev", "/Root/develop/orders"), yexception);
+    UNIT_CHECK_GENERATED_EXCEPTION(RelPathFromAbsolute("/Root/dev", "/Root/develop"), yexception);
+
     UNIT_ASSERT_EQUAL(RelPathFromAbsolute("/ru/my_db/", "/ru/my_db/my_folder"), "my_folder");
     UNIT_ASSERT_EQUAL(RelPathFromAbsolute("/ru/my_db/", "/ru/my_db/"), "/");
     UNIT_ASSERT_EQUAL(RelPathFromAbsolute("/ru/my_db/", "/ru/my_db"), "/");
@@ -607,6 +820,18 @@ Y_UNIT_TEST(PathParseTest) {
     UNIT_CHECK_GENERATED_EXCEPTION(RelPathFromAbsolute("/ru/my_db", "/ru"), yexception);
     UNIT_CHECK_GENERATED_EXCEPTION(RelPathFromAbsolute("/ru/my_db", "/"), yexception);
     UNIT_CHECK_GENERATED_EXCEPTION(RelPathFromAbsolute("/ru/my_db", ""), yexception);
+}
+
+Y_UNIT_TEST(UnknownOlapSortedReadPragma) {
+    UNIT_ASSERT(NBackup::IsUnknownOlapSortedReadPragma(
+        "Unknown setting name 'OptEnableOlapSortedRead'"));
+    UNIT_ASSERT(NBackup::IsUnknownOlapSortedReadPragma(
+        "error: UNKNOWN SETTING name \"optenableolapsortedread\""));
+    UNIT_ASSERT(!NBackup::IsUnknownOlapSortedReadPragma(
+        "Unknown setting name 'OptEnableOlapPushdown'"));
+    UNIT_ASSERT(!NBackup::IsUnknownOlapSortedReadPragma(
+        "OptEnableOlapSortedRead is disabled"));
+    UNIT_ASSERT(!NBackup::IsUnknownOlapSortedReadPragma(""));
 }
 
 Y_UNIT_TEST(UnknownFieldsHidden) {

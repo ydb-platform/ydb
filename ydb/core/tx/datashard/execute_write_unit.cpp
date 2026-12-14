@@ -12,6 +12,65 @@
 namespace NKikimr {
 namespace NDataShard {
 
+// Adds optional Count/Rows/Bytes fields of src on top of dst (both absent in dst stay absent).
+template <typename T>
+static void MergeOpStats(T& dst, const T& src) {
+    if (src.HasCount()) {
+        dst.SetCount(src.GetCount() + (dst.HasCount() ? dst.GetCount() : 0));
+    }
+    if (src.HasRows()) {
+        dst.SetRows(src.GetRows() + (dst.HasRows() ? dst.GetRows() : 0));
+    }
+    if (src.HasBytes()) {
+        dst.SetBytes(src.GetBytes() + (dst.HasBytes() ? dst.GetBytes() : 0));
+    }
+}
+
+// Adds the statistics of already applied (duplicate) operations on top of the fresh
+// statistics of the newly applied operations: the writer never saw the replies of the
+// lost deliveries, so the reply of a partially duplicate batch must report the sum.
+// PerShardStats of the lost delivery are not merged: FillExecutionStats is invoked on
+// the reply before it is sent and clears PerShardStats, filling in only the current
+// shard, so merged entries would never reach the writer anyway.
+static void MergeDuplicateTxStats(NKikimrQueryStats::TTxStats& dst, const NKikimrQueryStats::TTxStats& src) {
+    Y_ENSURE(src.TableAccessStatsSize() <= 1);
+    if (src.TableAccessStatsSize() == 1) {
+        const auto& srcTable = src.GetTableAccessStats(0);
+        auto* dstTable = dst.MutableTableAccessStats(0);
+        if (srcTable.HasSelectRow()) {
+            MergeOpStats(*dstTable->MutableSelectRow(), srcTable.GetSelectRow());
+        }
+        if (srcTable.HasSelectRange()) {
+            MergeOpStats(*dstTable->MutableSelectRange(), srcTable.GetSelectRange());
+        }
+        if (srcTable.HasUpdateRow()) {
+            MergeOpStats(*dstTable->MutableUpdateRow(), srcTable.GetUpdateRow());
+        }
+        if (srcTable.HasEraseRow()) {
+            MergeOpStats(*dstTable->MutableEraseRow(), srcTable.GetEraseRow());
+        }
+        if (srcTable.HasAffectedRows()) {
+            dstTable->SetAffectedRows(srcTable.GetAffectedRows() + (dstTable->HasAffectedRows() ? dstTable->GetAffectedRows() : 0));
+        }
+    }
+
+    if (src.HasLocksBrokenAsBreaker()) {
+        dst.SetLocksBrokenAsBreaker(src.GetLocksBrokenAsBreaker() + (dst.HasLocksBrokenAsBreaker() ? dst.GetLocksBrokenAsBreaker() : 0));
+    }
+    if (src.HasLocksBrokenAsVictim()) {
+        dst.SetLocksBrokenAsVictim(src.GetLocksBrokenAsVictim() + (dst.HasLocksBrokenAsVictim() ? dst.GetLocksBrokenAsVictim() : 0));
+    }
+    for (ui64 id : src.GetBreakerQuerySpanIds()) {
+        dst.AddBreakerQuerySpanIds(id);
+    }
+    for (ui64 id : src.GetDeferredBreakerQuerySpanIds()) {
+        dst.AddDeferredBreakerQuerySpanIds(id);
+    }
+    for (ui32 id : src.GetDeferredBreakerNodeIds()) {
+        dst.AddDeferredBreakerNodeIds(id);
+    }
+}
+
 class TExecuteWriteUnit : public TExecutionUnit {
 public:
     TExecuteWriteUnit(TDataShard& self, TPipeline& pipeline)
@@ -117,6 +176,91 @@ public:
         return otherLocksBroken.size();
     }
 
+    static TString SerializeWriteSeqNumResult(const NKikimrDataEvents::TEvWriteResult& record) {
+        NKikimrDataEvents::TWriteSeqNumResult stored;
+        if (record.HasTxStats()) {
+            *stored.MutableTxStats() = record.GetTxStats();
+        }
+        TString serialized;
+        Y_ENSURE(stored.SerializeToString(&serialized));
+        return serialized;
+    }
+
+    // Classify the whole request on copies of the logical locks. ApplyLocks only
+    // publishes these updates after every fresh operation has executed successfully.
+    std::optional<EExecutionStatus> CheckWriteSeqNum(
+            TWriteOperation* writeOp, TSetupSysLocks& guardLocks, bool allowAncestorLocks) {
+        writeOp->DuplicateWriteOpIdxs.clear();
+        writeOp->DuplicateTxStats.clear();
+        const auto& operations = writeOp->GetWriteTx()->GetOperations();
+        if (operations.empty() || !operations.front().GetWriteSeqNum().WriteSeqNum) {
+            return std::nullopt;
+        }
+        if (!allowAncestorLocks && AnyOf(operations, [](const auto& op) { return !op.GetAncestors().empty(); })) {
+            writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST,
+                "Ancestor operations require EnableDataShardLocksTransferOnSplit");
+            return EExecutionStatus::Executed;
+        }
+        // TPipeline::BuildOperation validates that all operations have WSNs with the same WriterIndex.
+        const ui64 writerIndex = operations.front().GetWriteSeqNum().WriterIndex;
+        auto& update = guardLocks.WriteSeqNumUpdate.Emplace(writerIndex, guardLocks.SysLocksTable.AvailableAncestorLocks());
+        ui64 minWriteSeqNum = operations.front().GetWriteSeqNum().WriteSeqNum;
+        THashSet<TString> replayedResults;
+        for (size_t index = 0; index < operations.size(); ++index) {
+            const auto& op = operations[index];
+            auto result = update.StageOperation(guardLocks.Lock.Get(), DataShard.TabletID(),
+                op.GetAncestors(), op.GetWriteSeqNum().WriteSeqNum, op.GetTableId().PathId);
+            using EStatus = TLocksUpdate::TWriteSeqNumUpdate::EStatus;
+            if (result.Status == EStatus::AncestorLimit) {
+                // Publish only the rejection. None of this request's staged paths
+                // or row operations may be applied, including its valid prefix.
+                guardLocks.WriteSeqNumUpdate.Clear();
+                writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN, result.Error);
+                if (!guardLocks.SysLocksTable.RejectAncestorLimit()) {
+                    return EExecutionStatus::Executed;
+                }
+                DataShard.SubscribeNewLocks();
+                writeOp->SetWaitCompletionFlag(true);
+                return EExecutionStatus::ExecutedNoMoreRestarts;
+            }
+            if (result.Status != EStatus::Fresh && result.Status != EStatus::Duplicate) {
+                auto status = NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST;
+                if (result.Status == EStatus::LocksBroken) {
+                    status = NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN;
+                } else if (result.Status == EStatus::WrongShardState) {
+                    status = NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE;
+                }
+                writeOp->SetError(status, result.Error);
+                guardLocks.WriteSeqNumUpdate.Clear();
+                return EExecutionStatus::Executed;
+            }
+            minWriteSeqNum = Min(minWriteSeqNum, op.GetWriteSeqNum().WriteSeqNum);
+            if (result.Status != EStatus::Duplicate) {
+                continue;
+            }
+            writeOp->DuplicateWriteOpIdxs.insert(index);
+            if (!result.SerializedResult.empty() && replayedResults.insert(result.SerializedResult).second) {
+                NKikimrDataEvents::TWriteSeqNumResult stored;
+                if (!stored.ParseFromString(result.SerializedResult)) {
+                    writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_INTERNAL_ERROR, TStringBuilder()
+                        << "Failed to parse stored write result for writer " << writerIndex
+                        << " seq num " << op.GetWriteSeqNum().WriteSeqNum << " at shard " << DataShard.TabletID());
+                    guardLocks.WriteSeqNumUpdate.Clear();
+                    return EExecutionStatus::Executed;
+                }
+                if (stored.HasTxStats()) {
+                    writeOp->DuplicateTxStats.push_back(stored.GetTxStats());
+                }
+            }
+        }
+        // StageOperation requires ancestor operations to precede current ones.
+        // Only a pure current request proves the writer has finished every ancestor.
+        if (operations.front().GetAncestors().empty()) {
+            update.GcWriteSeqNum = minWriteSeqNum;
+        }
+        return std::nullopt;
+    }
+
     void AddLocksToResult(TWriteOperation* writeOp, ui64 querySpanId, const TActorContext& ctx,
         const NKikimrDataEvents::TKqpLocks* kqpLocks = nullptr)
     {
@@ -126,17 +270,76 @@ public:
         HandleBreakerLocks(locksBrokenByTx, writeOp->GetTxId(), querySpanId,
             DataShard.SysLocksTable(), writeResult.Record, ctx,
             "Write transaction broke other locks", kqpLocks);
-        LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, "add locks to result: " << locks.size());
+        YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "Add locks",
+            {"result", locks.size()});
         for (const auto& lock : locks) {
             if (lock.IsError()) {
-                LOG_NOTICE_S(ctx, NKikimrServices::TX_DATASHARD, "Lock is not set for " << *writeOp << " at " << DataShard.TabletID() << " lock " << lock);
+                YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "TExecuteWriteUnit::AddLocksToResult: lock is not set",
+                    {"operation", *writeOp},
+                    {"tabletId", DataShard.TabletID()},
+                    {"lock", lock});
             }
 
-            writeResult.AddTxLock(lock.LockId, lock.DataShard, lock.Generation, lock.Counter, lock.SchemeShard, lock.PathId, lock.HasWrites);
+            writeResult.AddTxLock(lock.LockId, lock.DataShard, lock.Generation, lock.Counter, lock.SchemeShard, lock.PathId, lock.HasWrites,
+                lock.WriterIndex, lock.WriteSeqNum, lock.CreatedOn);
 
-            LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, "add lock to result: " << writeResult.Record.GetTxLocks().rbegin()->ShortDebugString());
+            YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "Add lock",
+                {"result", writeResult.Record.GetTxLocks().rbegin()->ShortDebugString()});
         }
         DataShard.SubscribeNewLocks(ctx);
+
+        // If all seqnums target the current shard (DataShard == 0), validate the lock's seqnum.
+        // For ancestor-shard-only batches, the current-shard seqnum on the lock is 0 (not set).
+        ui64 maxCurrentShardRequested = 0;
+        ui64 writerIndex = 0;
+        bool hasCurrentShardSeqNum = false;
+        bool hasAncestorShardSeqNum = false;
+        const ui64 tabletId = DataShard.TabletID();
+        for (const auto& op : writeOp->GetWriteTx()->GetOperations()) {
+            const ui64 requested = op.GetWriteSeqNum().WriteSeqNum;
+            if (requested) {
+                writerIndex = op.GetWriteSeqNum().WriterIndex;
+                const ui64 ds = op.GetAncestors().empty() ? 0 : op.GetAncestors().front();
+                if (ds == 0 || ds == tabletId) {
+                    hasCurrentShardSeqNum = true;
+                    if (requested > maxCurrentShardRequested) {
+                        maxCurrentShardRequested = requested;
+                    }
+                } else {
+                    hasAncestorShardSeqNum = true;
+                }
+            }
+        }
+        if (hasCurrentShardSeqNum && !hasAncestorShardSeqNum) {
+            for (const auto& lock : locks) {
+                Y_ENSURE(lock.IsError()
+                             || (lock.WriterIndex == writerIndex && lock.WriteSeqNum >= maxCurrentShardRequested),
+                         "Uncommitted write " << writerIndex << ":" << maxCurrentShardRequested
+                         << " reported lock with " << lock.WriterIndex << ":" << lock.WriteSeqNum);
+            }
+        }
+    }
+
+    void StoreWriteSeqNumResult(TWriteOperation* writeOp, TSetupSysLocks& guardLocks, ILocksDb* db) {
+        if (!guardLocks.WriteSeqNumUpdate || !guardLocks.WriteSeqNumUpdate->Applied) {
+            return;
+        }
+        auto& update = *guardLocks.WriteSeqNumUpdate;
+
+        auto lock = guardLocks.Lock;
+        if (!lock) {
+            return;
+        }
+
+        auto serialized = SerializeWriteSeqNumResult(writeOp->GetWriteResult()->Record);
+        for (const auto& branch : update.Branches) {
+            if (branch.Key.Owner == DataShard.TabletID()) {
+                lock->SetWriteSeqNumResult(update.WriterIndex, serialized, db);
+            } else {
+                lock->SetAncestorBranchResult(branch.Key, update.WriterIndex, branch.Branch.ShardsPath,
+                    branch.Branch.WriteSeqNum, serialized, db);
+            }
+        }
     }
 
     void ResetChanges(TDataShardUserDb& userDb, TTransactionContext& txc) {
@@ -149,7 +352,9 @@ public:
 
     bool CheckForVolatileReadDependencies(TDataShardUserDb& userDb, TWriteOperation& writeOp, TTransactionContext& txc, const TActorContext& ctx) {
         if (!userDb.GetVolatileReadDependencies().empty()) {
-            LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, "Operation " << writeOp << " at " << DataShard.TabletID() << " aborting because volatile read dependencies");
+            YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "TExecuteWriteUnit::CheckForVolatileReadDependencies: aborting because volatile read dependencies",
+                {"writeOp", writeOp},
+                {"tabletId", DataShard.TabletID()});
 
             for (ui64 txId : userDb.GetVolatileReadDependencies()) {
                 writeOp.AddVolatileDependency(txId);
@@ -201,7 +406,9 @@ public:
     };
 
     EExecutionStatus OnTabletNotReadyException(TDataShardUserDb& userDb, TWriteOperation& writeOp, size_t operationIndexToPrecharge, TTransactionContext& txc, const TActorContext& ctx) {
-        LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, "Tablet " << DataShard.TabletID() << " is not ready for " << writeOp << " execution");
+        YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "TExecuteWriteUnit::OnTabletNotReadyException: tablet is not ready for execution",
+            {"tabletId", DataShard.TabletID()},
+            {"writeOp", writeOp});
 
         // Precharge
         if (operationIndexToPrecharge != SIZE_MAX) {
@@ -220,15 +427,22 @@ public:
 
                 TSmallVec<TRawTypeValue> key;
 
-                if (operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_INSERT ||
+                const bool operationNeedsRead =
+                    operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_INSERT ||
                     operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPDATE ||
                     operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_INCREMENT ||
                     operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT_INCREMENT ||
-                    userDb.NeedToReadBeforeWrite(fullTableId))
-                {
+                    (operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT
+                        && validatedOperation.GetDefaultFilledColumnCount() != 0) ||
+                    (operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_DELETE
+                        && userDb.GetCollectAffectedRows());
+
+                if (operationNeedsRead || userDb.NeedToReadBeforeWrite(fullTableId)) {
+                    const auto* collector = userDb.GetChangeCollector(fullTableId);
                     for (ui32 rowIdx = 0; rowIdx < matrix.GetRowCount(); ++rowIdx) {
                         FillKey(scheme, userTable, tableInfo, validatedOperation, rowIdx, key);
-                        userDb.PrechargeRow(fullTableId, key);
+                        const bool needsMvccRead = collector && collector->NeedHistoricalPrecharge(fullTableId, key);
+                        userDb.PrechargeRow(fullTableId, key, needsMvccRead);
                     }
                 }
             }
@@ -241,28 +455,64 @@ public:
         return EExecutionStatus::Restart;
     }
 
-    bool OnUniqueConstrainException(TDataShardUserDb& userDb, TWriteOperation& writeOp, ui64 lockTxId, ui64 querySpanId, TTransactionContext& txc, const TActorContext& ctx) {
+    bool OnUniqueConstrainException(TDataShardUserDb& userDb, TWriteOperation& writeOp, ui64 lockTxId, TTransactionContext& txc, const TActorContext& ctx) {
         if (CheckForVolatileReadDependencies(userDb, writeOp, txc, ctx)) {
             return false;
         }
 
         if (userDb.GetSnapshotReadConflict()) {
-            LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, "Operation " << writeOp << " at " << DataShard.TabletID() << " aborting. Conflict with another transaction.");
+            YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "TExecuteWriteUnit::OnUniqueConstrainException: aborting, conflict with another transaction",
+                {"writeOp", writeOp},
+                {"tabletId", DataShard.TabletID()});
             writeOp.SetError(NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN, "Read conflict with concurrent transaction.");
             writeOp.GetWriteResult()->Record.MutableTxStats()->SetLocksBrokenAsVictim(1);
             NDataIntegrity::LogVictimDetected(ctx, DataShard.TabletID(), "Write transaction was a victim of broken locks",
-                                              lockTxId ? DataShard.SysLocksTable().GetVictimQuerySpanIdForLock(lockTxId) : Nothing(),
-                                              querySpanId ? TMaybe<ui64>(querySpanId) : Nothing());
+                                              lockTxId ? DataShard.SysLocksTable().GetVictimQuerySpanIdForLock(lockTxId) : Nothing());
             if (lockTxId) {
                 FillDeferredBreakerInfo(lockTxId, writeOp.GetWriteResult()->Record.MutableTxStats());
             }
         } else {
-            LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, "Operation " << writeOp << " at " << DataShard.TabletID() << " aborting. Conflict with existing key.");
+            YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "TExecuteWriteUnit::OnUniqueConstrainException: aborting, conflict with existing key",
+                {"writeOp", writeOp},
+                {"tabletId", DataShard.TabletID()});
             writeOp.SetError(NKikimrDataEvents::TEvWriteResult::STATUS_CONSTRAINT_VIOLATION, "Conflict with existing key.");
         }
 
         ResetChanges(userDb, txc);
         return true;
+    }
+
+    void DoUnsafeTruncateToUserDb(const TValidatedWriteTxOperation& validatedOperation, TConstArrayRef<ui64> preserveLockTxIds,
+        ui64 txId, const TRowVersion& mvccVersion, TTransactionContext& txc, const TActorContext& ctx)
+    {
+        const ui64 tableId = validatedOperation.GetTableId().PathId.LocalPathId;
+        const TTableId fullTableId(DataShard.GetPathOwnerId(), tableId);
+        const TUserTable& userTable = *DataShard.GetUserTables().at(tableId);
+        const ui32 localTid = userTable.LocalTid;
+
+        // Every lock of this table is broken, except those of the user transaction that issued
+        // the unsafe truncate - it must survive its own statement. Unlike the schema TRUNCATE
+        // this does not go through SysLocks.RemoveSchema, which cannot spare anything.
+        const auto lockStats = DataShard.SysLocksTable().BreakAllLocksExcept(fullTableId, preserveLockTxIds);
+
+        DataShard.GetConflictsCache().GetTableCache(localTid).RemoveAllUncommittedWrites(txc.DB);
+
+        txc.DB.Truncate(localTid);
+        if (!DataShard.GetUserTables().at(tableId)->HnswIndexes.empty()) {
+            txc.DB.OnCommit([self = &DataShard, localTid] { self->InvalidateHnswTable(localTid); });
+        }
+
+        // Unlike the schema TRUNCATE (see truncate_unit.cpp), the snapshot low watermark is
+        // deliberately left alone. Reads of the issuing transaction carry the MVCC version pinned
+        // when that transaction started, so advancing the watermark would break the transaction
+        // that asked for the unsafe truncate. The cost is that a concurrent reader holding an older
+        // snapshot silently observes an empty table - that is what "unsafe" stands for.
+
+        DataShard.IncCounter(COUNTER_UNSAFE_TRUNCATE);
+
+        NDataIntegrity::LogIntegrityTrailsUnsafeTruncate(ctx, DataShard.TabletID(), txId, tableId,
+            TStringBuilder() << mvccVersion.Step << ":" << mvccVersion.TxId,
+            lockStats.Broken, lockStats.Preserved);
     }
 
     void DoUpdateToUserDb(TDataShardUserDb& userDb, const TValidatedWriteTxOperation& validatedOperation, TTransactionContext& txc) {
@@ -362,7 +612,12 @@ public:
         TWriteOperation* writeOp = TWriteOperation::CastWriteOperation(op);
         const ui64 tabletId = DataShard.TabletID();
 
-        LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, "Executing write operation for " << *op << " at " << tabletId);
+        const bool allowAncestorLocks =
+            AppData()->FeatureFlags.GetEnableDataShardLocksTransferOnSplit();
+
+        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "TExecuteWriteUnit::Execute: executing write operation",
+            {"operation", *op},
+            {"tabletId", tabletId});
 
         if (writeOp->GetWriteResult() || op->HasResultSentFlag() || op->IsImmediate() && CheckRejectDataTx(op, ctx)) {
             return EExecutionStatus::Executed;
@@ -430,6 +685,7 @@ public:
         userDb.SetLockTxId(writeTx->GetLockTxId());
         userDb.SetLockNodeId(writeTx->GetLockNodeId());
         userDb.SetLockMode(writeTx->GetLockMode());
+        userDb.SetCollectAffectedRows(writeTx->GetCollectAffectedRows());
 
         if (op->HasVolatilePrepareFlag() || op->GetRemainReadSets()) {
             userDb.SetVolatileTxId(txId);
@@ -473,7 +729,10 @@ public:
 
             ui64 consumedMemory = writeTx->GetTxSize();
             if (MaybeRequestMoreTxMemory(consumedMemory, txc)) {
-                LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, "Operation " << *op << " at " << tabletId << " requested " << txc.GetRequestedMemory() << " more memory");
+                YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "TExecuteWriteUnit::Execute: requested more memory",
+                    {"operation", *op},
+                    {"tabletId", tabletId},
+                    {"requestedMemory", txc.GetRequestedMemory()});
 
                 DataShard.IncCounter(COUNTER_TX_WAIT_RESOURCE);
                 return EExecutionStatus::Restart;
@@ -481,17 +740,20 @@ public:
 
             if (guardLocks.LockTxId) {
                 auto abortLock = [&]() {
-                    LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, "Operation " << *op << " at " << tabletId << " aborting because it cannot acquire locks");
+                    YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "TExecuteWriteUnit::Execute: aborting because it cannot acquire locks",
+                        {"operation", *op},
+                        {"tabletId", tabletId});
                     writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN, "Operation is aborting because it cannot acquire locks");
                     writeOp->GetWriteResult()->Record.MutableTxStats()->SetLocksBrokenAsVictim(1);
                     NDataIntegrity::LogVictimDetected(ctx, tabletId, "Write transaction was a victim of broken locks",
-                                                      DataShard.SysLocksTable().GetVictimQuerySpanIdForLock(guardLocks.LockTxId),
-                                                      guardLocks.QuerySpanId ? TMaybe<ui64>(guardLocks.QuerySpanId) : Nothing());
+                                                      DataShard.SysLocksTable().GetVictimQuerySpanIdForLock(guardLocks.LockTxId));
                     FillDeferredBreakerInfo(guardLocks.LockTxId, writeOp->GetWriteResult()->Record.MutableTxStats());
                     return EExecutionStatus::Executed;
                 };
 
-                switch (DataShard.SysLocksTable().EnsureCurrentLock()) {
+                const bool hasWriteSeqNum = !writeTx->GetOperations().empty()
+                    && writeTx->GetOperations().front().GetWriteSeqNum().WriteSeqNum;
+                switch (DataShard.SysLocksTable().EnsureCurrentLock(!hasWriteSeqNum)) {
                     case EEnsureCurrentLock::Success:
                         // Lock is valid, we may continue with reads and side-effects
                         break;
@@ -518,7 +780,17 @@ public:
                         return abortLock();
 
                     case EEnsureCurrentLock::Missing:
-                        Y_ENSURE(false, "unreachable");
+                        Y_ENSURE(hasWriteSeqNum);
+                        break;
+                }
+
+                if (auto status = CheckWriteSeqNum(writeOp, guardLocks, allowAncestorLocks)) {
+                    return *status;
+                }
+                // Create a missing physical lock after WSN validation; discard staged updates on failure.
+                if (hasWriteSeqNum && !guardLocks.Lock && sysLocks.EnsureCurrentLock() != EEnsureCurrentLock::Success) {
+                    guardLocks.WriteSeqNumUpdate.Clear();
+                    return abortLock();
                 }
             }
 
@@ -531,12 +803,18 @@ public:
                 }
             };
 
+            const bool requireReadOnlyLocks = op->IsReadOnly() || op->HasFlag(TTxFlags::ReadOnlyPrepare);
+
             auto [validated, brokenLocks] = op->HasVolatilePrepareFlag()
-                                                ? KqpValidateVolatileTx(tabletId, sysLocks, kqpLocks, useGenericReadSets, txId, op->DelayedInReadSets(), awaitingDecisions, outReadSets)
-                                                : KqpValidateLocks(tabletId, sysLocks, kqpLocks, useGenericReadSets, inReadSets);
+                ? KqpValidateVolatileTx(sysLocks, kqpLocks, useGenericReadSets, txId,
+                    op->DelayedInReadSets(), awaitingDecisions, outReadSets, allowAncestorLocks, requireReadOnlyLocks)
+                : KqpValidateLocks(sysLocks, kqpLocks, useGenericReadSets, inReadSets,
+                    allowAncestorLocks, requireReadOnlyLocks);
 
             if (!validated) {
-                LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, "Operation " << *op << " at " << tabletId << " aborting because locks are not valid");
+                YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "TExecuteWriteUnit::Execute: aborting because locks are not valid",
+                    {"operation", *op},
+                    {"tabletId", tabletId});
                 writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN, "Operation is aborting because locks are not valid");
                 writeOp->GetWriteResult()->Record.MutableTxStats()->SetLocksBrokenAsVictim(brokenLocks.size());
 
@@ -544,8 +822,7 @@ public:
                 TMaybe<ui64> victimQuerySpanId = brokenLocks.empty() ? Nothing()
                     : sysLocks.GetVictimQuerySpanIdForLock(brokenLocks[0].GetLockId());
                 NDataIntegrity::LogVictimDetected(ctx, tabletId, "Write transaction was a victim of broken locks",
-                                                  victimQuerySpanId,
-                                                  guardLocks.QuerySpanId ? TMaybe<ui64>(guardLocks.QuerySpanId) : Nothing());
+                                                  victimQuerySpanId);
 
                 {
                     auto* txStats = writeOp->GetWriteResult()->Record.MutableTxStats();
@@ -558,7 +835,7 @@ public:
                     writeOp->GetWriteResult()->Record.MutableTxLocks()->Add()->Swap(&brokenLock);
                 }
 
-                KqpEraseLocks(tabletId, kqpLocks, sysLocks);
+                KqpEraseLocks(kqpLocks, sysLocks, allowAncestorLocks);
                 auto [_, locksBrokenByTxCleanup] = sysLocks.ApplyLocks();
                 HandleBreakerLocks(locksBrokenByTxCleanup, writeOp->GetTxId(), guardLocks.QuerySpanId,
                     sysLocks, writeOp->GetWriteResult()->Record, ctx,
@@ -578,10 +855,13 @@ public:
 
             const bool isArbiter = op->HasVolatilePrepareFlag() && KqpLocksIsArbiter(tabletId, kqpLocks);
 
-            KqpCommitLocks(tabletId, kqpLocks, sysLocks, userDb);
+            KqpCommitLocks(kqpLocks, sysLocks, userDb, allowAncestorLocks);
 
             if (writeTx->HasOperations()) {
                 for (validatedOperationIndex = 0; validatedOperationIndex < writeTx->GetOperations().size(); ++validatedOperationIndex) {
+                    if (writeOp->DuplicateWriteOpIdxs.contains(validatedOperationIndex)) {
+                        continue;
+                    }
                     const TValidatedWriteTxOperation& validatedOperation = writeTx->GetOperations()[validatedOperationIndex];
                     if (writeOp->WriteRequest) {
                         const auto& protoOperations = writeOp->WriteRequest->Record.GetOperations();
@@ -592,13 +872,24 @@ public:
                             }
                         }
                     }
+                    if (validatedOperation.GetOperationType() == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UNSAFE_TRUNCATE) {
+                        DoUnsafeTruncateToUserDb(validatedOperation, writeTx->GetPreserveLockTxIds(),
+                            writeOp->GetTxId(), mvccVersion, txc, ctx);
+                        continue;
+                    }
+
                     DoUpdateToUserDb(userDb, validatedOperation, txc);
-                    LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, "Executed write operation for " << *writeOp << " at " << DataShard.TabletID() << ", row count=" << validatedOperation.GetMatrix().GetRowCount());
+                    YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "TExecuteWriteUnit::Execute: executed write operation for row",
+                        {"operation", *writeOp},
+                        {"tabletId", DataShard.TabletID()},
+                        {"count", validatedOperation.GetMatrix().GetRowCount()});
                 }
                 validatedOperationIndex = SIZE_MAX;
                 DataShard.AddRecentWriteForTli(mvccVersion, guardLocks.QuerySpanId, writeOp->GetTarget().NodeId());
             } else {
-                LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, "Skip empty write operation for " << *writeOp << " at " << DataShard.TabletID());
+                YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "TExecuteWriteUnit::Execute: skip empty write operation",
+                    {"operation", *writeOp},
+                    {"tabletId", DataShard.TabletID()});
             }
 
             if (CheckForVolatileReadDependencies(userDb, *writeOp, txc, ctx))
@@ -685,7 +976,13 @@ public:
 
             const auto& counters = userDb.GetCounters();
             KqpUpdateDataShardStatCounters(DataShard, counters);
-            KqpFillTxStats(DataShard, counters, *writeResult->Record.MutableTxStats());
+            auto* txStats = writeResult->Record.MutableTxStats();
+            KqpFillTxStats(DataShard, counters, *txStats);
+            for (const auto& stats : writeOp->DuplicateTxStats) {
+                MergeDuplicateTxStats(*txStats, stats);
+            }
+
+            StoreWriteSeqNumResult(writeOp, guardLocks, &locksDb);
 
         } catch (const TNeedGlobalTxId&) {
             Y_ENSURE(op->GetGlobalTxId() == 0,
@@ -716,6 +1013,8 @@ public:
                 txc.DB.RollbackChanges();
             }
 
+            guardLocks.WriteSeqNumUpdate.Clear();
+
             if (auto status = ensureAbortOutReadSets()) {
                 return *status;
             }
@@ -723,7 +1022,7 @@ public:
             writeOp->ReleaseTxData(txc);
             return EExecutionStatus::Executed;
         } catch (const TUniqueConstrainException&) {
-            if (!OnUniqueConstrainException(userDb, *writeOp, guardLocks.LockTxId, guardLocks.QuerySpanId, txc, ctx)) {
+            if (!OnUniqueConstrainException(userDb, *writeOp, guardLocks.LockTxId, txc, ctx)) {
                 return EExecutionStatus::Continue;
             }
 
@@ -731,6 +1030,8 @@ public:
             const auto& counters = userDb.GetCounters();
             KqpUpdateDataShardStatCounters(DataShard, counters);
             KqpFillTxStats(DataShard, counters, *writeOp->GetWriteResult()->Record.MutableTxStats());
+
+            guardLocks.WriteSeqNumUpdate.Clear();
 
             if (auto status = ensureAbortOutReadSets()) {
                 return *status;
@@ -743,17 +1044,19 @@ public:
                 return EExecutionStatus::Continue;
             }
 
-            LOG_TRACE_S(ctx, NKikimrServices::TX_DATASHARD, "Operation " << *writeOp << " at " << DataShard.TabletID() << " aborting. Conflict with another transaction.");
+            YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "TExecuteWriteUnit::Execute: aborting, write conflict with concurrent transaction",
+                {"operation", *writeOp},
+                {"tabletId", DataShard.TabletID()});
             writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN, "Write conflict with concurrent transaction.");
             writeOp->GetWriteResult()->Record.MutableTxStats()->SetLocksBrokenAsVictim(1);
             NDataIntegrity::LogVictimDetected(ctx, DataShard.TabletID(), "Write transaction was a victim of broken locks",
-                                              guardLocks.LockTxId ? DataShard.SysLocksTable().GetVictimQuerySpanIdForLock(guardLocks.LockTxId) : Nothing(),
-                                              guardLocks.QuerySpanId ? TMaybe<ui64>(guardLocks.QuerySpanId) : Nothing());
+                                              guardLocks.LockTxId ? DataShard.SysLocksTable().GetVictimQuerySpanIdForLock(guardLocks.LockTxId) : Nothing());
             if (guardLocks.LockTxId) {
                 FillDeferredBreakerInfo(guardLocks.LockTxId, writeOp->GetWriteResult()->Record.MutableTxStats());
             }
 
             ResetChanges(userDb, txc);
+            guardLocks.WriteSeqNumUpdate.Clear();
 
             if (auto status = ensureAbortOutReadSets()) {
                 return *status;
@@ -763,7 +1066,11 @@ public:
         } catch (const TKeySizeConstraintException&) {
             writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_CONSTRAINT_VIOLATION, TStringBuilder() << "Size of key in secondary index is more than " << NLimits::MaxWriteKeySize);
             txc.DB.RollbackChanges();
-            LOG_ERROR_S(ctx, NKikimrDataEvents::TEvWriteResult::STATUS_CONSTRAINT_VIOLATION, "Operation " << *writeOp << " at " << DataShard.TabletID() << " aborting. Size of key of secondary index is too big.");
+            YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrDataEvents::TEvWriteResult::STATUS_CONSTRAINT_VIOLATION, "TExecuteWriteUnit::Execute: aborting, secondary index key is too big",
+                {"operation", *writeOp},
+                {"tabletId", DataShard.TabletID()});
+
+            guardLocks.WriteSeqNumUpdate.Clear();
 
             if (auto status = ensureAbortOutReadSets()) {
                 return *status;

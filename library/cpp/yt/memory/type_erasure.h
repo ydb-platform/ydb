@@ -33,8 +33,8 @@ concept CAnyRefErasable = (TTypeErasableTraits<std::remove_cvref_t<T>, TCpos>::V
 template <class T, bool EnableCopy, class... TCpos>
 concept CAnyObjectErasable =
     CAnyRefErasable<T, TCpos...> &&
-    std::movable<std::remove_cvref_t<T>> &&
-    (!EnableCopy || std::copyable<std::remove_cvref_t<T>>);
+    std::is_move_constructible_v<std::remove_cvref_t<T>> &&
+    (!EnableCopy || std::is_copy_constructible_v<std::remove_cvref_t<T>>);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -132,7 +132,7 @@ struct TAnyRefPublicHelper
 template <>
 struct TAnyRefPublicHelper<>
 {
-    using T = TAnyRef<false, TTagInvokeTag<NoopCpo>>;
+    using T = TAnyRef<false, NMpl::TTagInvokeTag<NoopCpo>>;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -154,9 +154,9 @@ struct TRebindVTable
 {
     using TVTable = TVTable<
         TStorage,
-        TTagInvokeTag<Deleter>,
-        TTagInvokeTag<Mover<TStorage>>,
-        TTagInvokeTag<Copier<TStorage>>,
+        NMpl::TTagInvokeTag<Deleter>,
+        NMpl::TTagInvokeTag<Mover<TStorage>>,
+        NMpl::TTagInvokeTag<Copier<TStorage>>,
         TCpos...>;
 };
 
@@ -165,8 +165,8 @@ struct TRebindVTable<false, TStorage, TCpos...>
 {
     using TVTable = TVTable<
         TStorage,
-        TTagInvokeTag<Deleter>,
-        TTagInvokeTag<Mover<TStorage>>,
+        NMpl::TTagInvokeTag<Deleter>,
+        NMpl::TTagInvokeTag<Mover<TStorage>>,
         TCpos...>;
 };
 
@@ -218,7 +218,7 @@ public:
             auto* mover = GetVTable().template GetFunctor<Mover<TStorage>>();
             mover(std::move(other).GetStorage(), GetStorage());
 
-            other.Reset();
+            other.Holder_.Reset();
         }
     }
 
@@ -236,18 +236,18 @@ public:
             auto* mover = GetVTable().template GetFunctor<Mover<TStorage>>();
             mover(std::move(other).GetStorage(), GetStorage());
 
-            other.Reset();
+            other.Holder_.Reset();
         }
 
         return *this;
     }
 
     TAnyObject(const TAnyObject& other) requires EnableCopy
-        : Holder_(other.Holder_)
     {
-        if (IsValid()) {
-            auto* copier = GetVTable().template GetFunctor<Copier<TStorage>>();
+        if (other.IsValid()) {
+            auto* copier = other.GetVTable().template GetFunctor<Copier<TStorage>>();
             copier(other.GetStorage(), GetStorage());
+            Holder_ = other.Holder_;
         }
     }
 
@@ -259,11 +259,10 @@ public:
 
         Reset();
 
-        Holder_ = other.Holder_;
-
-        if (IsValid()) {
-            auto* copier = GetVTable().template GetFunctor<Copier<TStorage>>();
+        if (other.IsValid()) {
+            auto* copier = other.GetVTable().template GetFunctor<Copier<TStorage>>();
             copier(other.GetStorage(), GetStorage());
+            Holder_ = other.Holder_;
         }
 
         return *this;
@@ -345,12 +344,9 @@ public:
 private:
     using TVTable = typename TRebindVTable<EnableCopy, TStorage, TCpos...>::TVTable;
     using THolder = TVTableHolder<TStorage, TVTable, UseStaticVTable>;
-    using TTraits = std::allocator_traits<std::allocator<std::byte>>;
 
     TStorage Storage_ = {};
     THolder Holder_ = {};
-
-    static inline std::allocator<std::byte> Allocator = {};
 
     Y_FORCE_INLINE void Reset() noexcept
     {
@@ -371,18 +367,9 @@ private:
 
         Reset();
 
-        Holder_ = THolder::template Create<TWrapped>();
-
-        if constexpr (TStorage::template IsStatic<TWrapped>) {
-            Storage_.Set();
-        } else {
-            Storage_.Set(TTraits::allocate(Allocator, sizeof(TWrapped)));
-        }
-
-        TTraits::template construct<TWrapped>(
-            Allocator,
-            &Storage_.template As<TWrapped>(),
-            std::forward<TArgs>(args)...);
+        auto holder = THolder::template Create<TWrapped>();
+        TWrapped::Construct(Storage_, std::forward<TArgs>(args)...);
+        Holder_ = std::move(holder);
     }
 };
 

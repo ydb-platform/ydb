@@ -8,6 +8,7 @@
 #include <ydb/library/yql/dq/opt/dq_opt.h>
 #include <ydb/library/yql/dq/opt/dq_opt_join.h>
 #include <ydb/library/yql/dq/opt/dq_opt_phy.h>
+#include <ydb/library/yql/dq/type_ann/dq_type_ann.h>
 #include <ydb/library/yql/providers/dq/common/yql_dq_settings.h>
 #include <ydb/library/yql/providers/dq/expr_nodes/dqs_expr_nodes.h>
 
@@ -40,12 +41,14 @@ public:
         AddHandler(0, &TDqReadWrap::Match, HNDL(BuildStageWithReadWrap));
         AddHandler(0, &TKqlReadTable::Match, HNDL(BuildReadTableStage));
         AddHandler(0, &TKqlReadTableFullTextIndex::Match, HNDL(BuildReadTableFullTextIndexStage));
+        AddHandler(0, &TKqlReadTableVectorIndex::Match, HNDL(BuildReadTableVectorIndexStage));
         AddHandler(0, &TKqlReadTableRanges::Match, HNDL(BuildReadTableRangesStage));
         AddHandler(0, &TKqlStreamLookupTable::Match, HNDL(BuildStreamLookupTableStages));
         AddHandler(0, &TKqlIndexLookupJoin::Match, HNDL(BuildStreamIdxLookupJoinStagesKeepSorted));
         AddHandler(0, &TKqlIndexLookupJoin::Match, HNDL(BuildStreamIdxLookupJoinStages));
         AddHandler(0, &TKqlSequencer::Match, HNDL(BuildSequencerStages));
         AddHandler(0, IsSort, HNDL(RemoveRedundantSortOverReadTable));
+        AddHandler(0, &TDqCnMerge::Match, HNDL(ReadOlapWithMerge));
         AddHandler(0, &TCoTake::Match, HNDL(ApplyLimitToReadTable));
         AddHandler(0, &TCoTake::Match, HNDL(ApplyLimitToFullTextIndex));
         AddHandler(0, &TCoTopSort::Match, HNDL(ApplyLimitToOlapReadTable));
@@ -114,7 +117,7 @@ public:
         AddHandler(0, &TCoAggregateMergeFinalize::Match, HNDL(ExpandAggregatePhase));
         AddHandler(0, &TCoAggregateMergeManyFinalize::Match, HNDL(ExpandAggregatePhase));
         AddHandler(0, &TCoAggregateFinalize::Match, HNDL(ExpandAggregatePhase));
-        AddHandler(0, &TDqPhyWatermarkGenerator::Match, HNDL(PushWatermarkGeneratorToStage));
+        AddHandler(0, &TDqPhyWatermarkGenerator::Match, HNDL(PushWatermarkGeneratorToStage<false>));
 
         AddHandler(1, &TCoFlatMapBase::Match, HNDL(BuildFlatmapStage<false>));
         AddHandler(1, &TCoSkipNullMembers::Match, HNDL(PushSkipNullMembersToStage<true>));
@@ -134,6 +137,8 @@ public:
         AddHandler(1, &TCoTakeBase::Match, HNDL(BuildTakeSkipStage<true>));
         AddHandler(1, &TCoSortBase::Match, HNDL(BuildSortStage<true>));
         AddHandler(1, &TCoTakeBase::Match, HNDL(BuildTakeStage<true>));
+        AddHandler(1, &TCoTakeBase::Match, HNDL(BuildDependentLimitStage));
+        AddHandler(1, &TCoTopBase::Match, HNDL(BuildDependentLimitStage));
         AddHandler(1, &TCoLength::Match, HNDL(RewriteLengthOfStageOutput<true>));
         AddHandler(1, &TDqJoin::Match, HNDL(RewriteLeftPureJoin<true>));
         AddHandler(1, &TDqJoin::Match, HNDL(BuildJoin<true>));
@@ -152,6 +157,7 @@ public:
         AddHandler(1, &TKqpWriteConstraint::Match, HNDL(BuildWriteConstraint<true>));
         AddHandler(1, &TKqpWriteConstraint::Match, HNDL(BuildWriteConstraint<true>));
         AddHandler(1, &TKqpReadOlapTableRanges::Match, HNDL(AddColumnForEmptyColumnsOlapRead));
+        AddHandler(1, &TDqPhyWatermarkGenerator::Match, HNDL(PushWatermarkGeneratorToStage<true>));
 
 
         AddHandler(2, &TDqStage::Match, HNDL(RewriteKqpReadTableSysView));
@@ -168,6 +174,12 @@ public:
     }
 
 protected:
+    TMaybeNode<TExprBase> ReadOlapWithMerge(TExprBase node, TExprContext& ctx) {
+        auto output = KqpReadOlapWithMerge(node, ctx, KqpCtx);
+        DumpAppliedRule("ReadOlapWithMerge", node.Ptr(), output.Ptr(), ctx);
+        return output;
+    }
+
     TMaybeNode<TExprBase> BuildReturning(TExprBase node, TExprContext& ctx) {
         TExprBase output = KqpBuildReturning(node, ctx, TypesCtx, KqpCtx);
         DumpAppliedRule("BuildReturning", node.Ptr(), output.Ptr(), ctx);
@@ -201,6 +213,12 @@ protected:
     TMaybeNode<TExprBase> BuildReadTableFullTextIndexStage(TExprBase node, TExprContext& ctx) {
         TExprBase output = KqpBuildReadTableFullTextIndexStage(node, ctx, KqpCtx);
         DumpAppliedRule("BuildReadTableFullTextIndexStage", node.Ptr(), output.Ptr(), ctx);
+        return output;
+    }
+
+    TMaybeNode<TExprBase> BuildReadTableVectorIndexStage(TExprBase node, TExprContext& ctx) {
+        TExprBase output = KqpBuildReadTableVectorIndexStage(node, ctx, KqpCtx);
+        DumpAppliedRule("BuildReadTableVectorIndexStage", node.Ptr(), output.Ptr(), ctx);
         return output;
     }
 
@@ -287,8 +305,8 @@ protected:
         return output;
     }
 
-    TMaybeNode<TExprBase> ApplyLimitToReadTable(TExprBase node, TExprContext& ctx) {
-        TExprBase output = KqpApplyLimitToReadTable(node, ctx, KqpCtx);
+    TMaybeNode<TExprBase> ApplyLimitToReadTable(TExprBase node, TExprContext& ctx, const TGetParents& getParents) {
+        TExprBase output = KqpApplyLimitToReadTable(node, ctx, KqpCtx, getParents());
         DumpAppliedRule("ApplyLimitToReadTable", node.Ptr(), output.Ptr(), ctx);
         return output;
     }
@@ -540,8 +558,15 @@ protected:
     TMaybeNode<TExprBase> BuildPartitionsStage(TExprBase node, TExprContext& ctx,
         IOptimizationContext& optCtx, const TGetParents& getParents)
     {
+        if (KqpCtx.Config->GetEnableNarrowWindowAggregateInput()) {
+            TExprBase narrowed = DqNarrowPartitionsByKeysInput(node, ctx, *getParents(), IsGlobal);
+            if (narrowed.Raw() != node.Raw()) {
+                DumpAppliedRule("NarrowPartitionsByKeysInput", node.Ptr(), narrowed.Ptr(), ctx);
+                return narrowed;
+            }
+        }
         bool enableShuffleElimination = KqpCtx.Config->OptShuffleEliminationForAggregation.Get().GetOrElse(KqpCtx.Config->GetDefaultEnableShuffleEliminationForAggregation());
-        const bool windowFunctionsV2 = KqpCtx.Config->WindowFunctionsV2.Get().GetOrElse(false);
+        const bool windowFunctionsV2 = KqpCtx.Config->GetWindowFunctionsV2();
         TExprBase output = DqBuildPartitionsStage(node, ctx, optCtx, *getParents(), IsGlobal, &TypesCtx, enableShuffleElimination, windowFunctionsV2);
         DumpAppliedRule("BuildPartitionsStage", node.Ptr(), output.Ptr(), ctx);
         return output;
@@ -620,6 +645,47 @@ protected:
         return output;
     }
 
+    TMaybeNode<TExprBase> BuildDependentLimitStage(TExprBase node, TExprContext& ctx, const TGetParents& getParents) {
+        const auto input = node.Cast<TCoInputBase>().Input();
+        const auto skip = input.Maybe<TCoSkip>();
+        const auto connection = (skip ? skip.Cast().Input() : input).Maybe<TDqCnUnionAll>();
+        if (!connection || !IsSingleConsumerConnection(connection.Cast(), *getParents())) {
+            return node;
+        }
+
+        const auto top = node.Maybe<TCoTopBase>();
+        const auto count = top ? top.Cast().Count() : node.Cast<TCoTakeBase>().Count();
+        if (!IsDqCompletePureExpr(count) || !IsDqDependsOnStage(count, connection.Cast().Output().Stage())) {
+            return node;
+        }
+        if (skip && !IsDqCompletePureExpr(skip.Cast().Count())) {
+            return node;
+        }
+        if (top && !(IsDqCompletePureExpr(top.Cast().SortDirections()) && IsDqCompletePureExpr(top.Cast().KeySelectorLambda()))) {
+            return node;
+        }
+
+        // Leave the producer unlimited because its rows are needed to compute the count.
+        const auto rows = Build<TCoArgument>(ctx, node.Pos()).Name("rows").Done();
+        auto items = skip ? ctx.ChangeChild(skip.Cast().Ref(), TCoSkip::idx_Input, rows.Ptr()) : rows.Ptr();
+        auto body = ctx.ChangeChild(node.Ref(), TCoInputBase::idx_Input, std::move(items));
+        auto output = Build<TDqCnUnionAll>(ctx, node.Pos())
+            .Output()
+                .Stage<TDqStage>()
+                    .Inputs().Add(connection.Cast()).Build()
+                    .Program()
+                        .Args(rows)
+                        .Body(std::move(body))
+                        .Build()
+                    .Settings(TDqStageSettings().BuildNode(ctx, node.Pos()))
+                    .Build()
+                .Index().Build("0")
+                .Build()
+            .Done();
+        DumpAppliedRule("BuildDependentLimitStage", node.Ptr(), output.Ptr(), ctx);
+        return output;
+    }
+
     template <bool IsGlobal>
     TMaybeNode<TExprBase> RewriteLengthOfStageOutput(TExprBase node, TExprContext& ctx,
         IOptimizationContext& optCtx, const TGetParents& getParents)
@@ -658,8 +724,9 @@ protected:
         return output;
     }
 
+    template <bool IsGlobal>
     TMaybeNode<TExprBase> PushWatermarkGeneratorToStage(TExprBase node, TExprContext& ctx, IOptimizationContext& optCtx, const TGetParents& getParents) {
-        TMaybeNode<TExprBase> output = DqPushWatermarkGeneratorToStage(node, ctx, optCtx, *getParents());
+        TMaybeNode<TExprBase> output = DqPushWatermarkGeneratorToStage(node, ctx, optCtx, *getParents(), IsGlobal);
         if (output) {
             DumpAppliedRule("PushWatermarkGeneratorToStage", node.Ptr(), output.Cast().Ptr(), ctx);
         }
@@ -678,7 +745,9 @@ protected:
         TExprBase output = DqBuildJoin(node, ctx, optCtx, *getParents(), IsGlobal,
             pushLeftStage, TypesCtx, KqpCtx.Config->GetHashJoinMode(), false, KqpCtx.Config->UseGraceJoinCoreForMap.Get().GetOrElse(false), KqpCtx.Config->GetUseBlockHashJoin(), KqpCtx.Config->OptShuffleElimination.Get().GetOrElse(KqpCtx.Config->GetDefaultEnableShuffleElimination()), shuffleEliminationWithMap,
             rightCollectStage,
-            KqpCtx.Config->BlockHashJoinSwapLeftJoinSides.Get().GetOrElse(false)
+            KqpCtx.Config->BlockHashJoinSwapLeftJoinSides.Get().GetOrElse(false),
+            KqpCtx.Config->GetUseScalarHashJoin(),
+            KqpCtx.Config->GetUseScalarHashJoinForMap()
         );
         DumpAppliedRule("BuildJoin", node.Ptr(), output.Ptr(), ctx);
         return output;
@@ -694,7 +763,7 @@ protected:
     TMaybeNode<TExprBase> PushLMapToStage(TExprBase node, TExprContext& ctx,
         IOptimizationContext& optCtx, const TGetParents& getParents)
     {
-        TExprBase output = DqPushLMapToStage(node, ctx, optCtx, *getParents(), IsGlobal);
+        TExprBase output = DqPushLMapToStage(node, ctx, optCtx, *getParents(), IsGlobal, TypesCtx.FixedPartitionsByKeysAndLMapBehavior);
         DumpAppliedRule("PushLMapToStage", node.Ptr(), output.Ptr(), ctx);
         return output;
     }
@@ -703,7 +772,7 @@ protected:
     TMaybeNode<TExprBase> PushOrderedLMapToStage(TExprBase node, TExprContext& ctx,
         IOptimizationContext& optCtx, const TGetParents& getParents)
     {
-        TExprBase output = DqPushOrderedLMapToStage(node, ctx, optCtx, *getParents(), IsGlobal);
+        TExprBase output = DqPushOrderedLMapToStage(node, ctx, optCtx, *getParents(), IsGlobal, TypesCtx.FixedPartitionsByKeysAndLMapBehavior);
         DumpAppliedRule("PushOrderedLMapToStage", node.Ptr(), output.Ptr(), ctx);
         return output;
     }

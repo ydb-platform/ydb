@@ -1,52 +1,77 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
+#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 
 #include <ydb/core/base/subdomain.h>
 #include <ydb/core/mind/hive/hive.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace {
 
 using namespace NKikimr;
 using namespace NSchemeShard;
 
+// Vector index builds keep a second main table snapshot for the delta scan, we should drop it too
+TTxId GetExtraSnapshotTxId(TSchemeShard* ss, TTxState* txState, const TPathId& pathId) {
+    if (!txState->BuildIndexId) {
+        return {};
+    }
+    const auto* buildInfoPtr = ss->IndexBuilds.FindPtr(TIndexBuildId(ui64(txState->BuildIndexId)));
+    if (!buildInfoPtr || !*buildInfoPtr) {
+        return {};
+    }
+    const auto& buildInfo = **buildInfoPtr;
+    if (!buildInfo.IsBuildVectorIndex() || buildInfo.TablePathId != pathId) {
+        return {};
+    }
+    if (const auto it = ss->TablesWithSnapshots.find(pathId); it != ss->TablesWithSnapshots.end()) {
+        for (const TTxId txId : it->second) {
+            if (txId != buildInfo.InitiateTxId) {
+                return txId;
+            }
+        }
+    }
+    return {};
+}
+
+// TFinalizeBuildIndex is called without buildId from replication.
+// It's also called not just for the main table but also for index tables with snapshots.
+TTxId ResolveFinalizeSnapshotTxId(TSchemeShard* ss, const TPathId& pathId, TTxId buildId) {
+    if (buildId) {
+        if (const auto* buildInfoPtr = ss->IndexBuilds.FindPtr(TIndexBuildId(ui64(buildId)));
+                buildInfoPtr && *buildInfoPtr && (*buildInfoPtr)->TablePathId == pathId) {
+            Y_ABORT_UNLESS((*buildInfoPtr)->InitiateTxId);
+            return (*buildInfoPtr)->InitiateTxId;
+        }
+    }
+    return ss->GetSingleTableSnapshot(pathId);
+}
+
 class TConfigureParts: public TSubOperationState {
+    virtual const char* Name() const override final { return "TConfigureParts"; }
 private:
     TOperationId OperationId;
-
-    TString DebugHint() const override {
-        return TStringBuilder()
-            << "TFinalizeBuildIndex TConfigureParts"
-            << " operationId# " << OperationId;
-    }
-
 public:
     TConfigureParts(TOperationId id)
         : OperationId(id)
     {
-        IgnoreMessages(DebugHint(), {TEvHive::TEvCreateTabletReply::EventType});
+        IgnoreMessages({TEvHive::TEvCreateTabletReply::EventType});
     }
 
     bool HandleReply(TEvDataShard::TEvProposeTransactionResult::TPtr& ev, TOperationContext& context) override {
-        TTabletId ssId = context.SS->SelfTabletId();
-
-        LOG_INFO_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   DebugHint() << " HandleReply TEvProposeTransactionResult"
-                               << " at tabletId# " << ssId);
-        LOG_DEBUG_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    DebugHint() << " HandleReply TEvProposeTransactionResult"
-                                << " message: " << ev->Get()->Record.ShortDebugString());
+        YDB_LOG_INFO_CTX(context.Ctx, "");
+        YDB_LOG_DEBUG_CTX(context.Ctx, "",
+            {"message", ev->Get()->Record.ShortDebugString()},
+        );
 
         return NTableState::CollectProposeTransactionResults(OperationId, ev, context);
     }
 
     bool ProgressState(TOperationContext& context) override {
-        TTabletId ssId = context.SS->SelfTabletId();
-
-        LOG_INFO_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   DebugHint() << " ProgressState"
-                               << " at tabletId# " << ssId);
+        YDB_LOG_INFO_CTX(context.Ctx, "");
 
         TTxState* txState = context.SS->FindTx(OperationId);
         Y_ABORT_UNLESS(txState->TxType == TTxState::TxFinalizeBuildIndex);
@@ -57,7 +82,7 @@ public:
 
         txState->ClearShardsInProgress();
 
-        const TTxId snapshotTxId = context.SS->TablesWithSnapshots.at(pathId);
+        const TTxId snapshotTxId = ResolveFinalizeSnapshotTxId(context.SS, pathId, txState->BuildIndexId);
         const TStepId snapshotStepId = context.SS->SnapshotsStepIds.at(snapshotTxId);
 
         for (ui32 i = 0; i < txState->Shards.size(); ++i) {
@@ -72,6 +97,10 @@ public:
 
             op->SetSnapshotTxId(ui64(snapshotTxId));
             op->SetSnapshotStep(ui64(snapshotStepId));
+            if (const auto extraTxId = GetExtraSnapshotTxId(context.SS, txState, pathId)) {
+                op->SetExtraSnapshotTxId(ui64(extraTxId));
+                op->SetExtraSnapshotStep(ui64(context.SS->SnapshotsStepIds.at(extraTxId)));
+            }
             op->SetTableSchemaVersion(table->AlterVersion+1);
             op->SetBuildIndexId(ui64(txState->BuildIndexId));
             if (txState->BuildIndexOutcome) {
@@ -80,13 +109,10 @@ public:
 
             context.SS->FillSeqNo(tx, seqNo);
 
-            LOG_DEBUG_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                        DebugHint() << " ProgressState"
-                                    << " SEND TFlatSchemeTransaction to datashard: " << datashardId
-                                    << " with drop snapshot request"
-                                    << " operationId: " << OperationId
-                                    << " seqNo: " << seqNo
-                                    << " at schemeshard: " << ssId);
+            YDB_LOG_DEBUG_CTX(context.Ctx, "Sending TFlatSchemeTransaction to datashard with drop snapshot request",
+                {"datashard", datashardId},
+                {"seqNo", seqNo},
+            );
 
             auto event = context.SS->MakeDataShardProposal(txState->TargetPathId, OperationId, tx.SerializeAsString(), context.Ctx);
             context.OnComplete.BindMsgToPipe(OperationId, datashardId, shardIdx, event.Release());
@@ -98,33 +124,23 @@ public:
 };
 
 class TPropose: public TSubOperationState {
+    virtual const char* Name() const override final { return "TPropose"; }
 private:
     TOperationId OperationId;
-
-    TString DebugHint() const override {
-        return TStringBuilder()
-            << "TFinalizeBuildIndex TPropose"
-            << " operationId# " << OperationId;
-    }
-
 public:
     TPropose(TOperationId id)
         : OperationId(id)
     {
-        IgnoreMessages(DebugHint(), {TEvHive::TEvCreateTabletReply::EventType, TEvDataShard::TEvProposeTransactionResult::EventType});
+        IgnoreMessages({TEvHive::TEvCreateTabletReply::EventType, TEvDataShard::TEvProposeTransactionResult::EventType});
     }
 
     bool HandleReply(TEvDataShard::TEvSchemaChanged::TPtr& ev, TOperationContext& context) override {
-        TTabletId ssId = context.SS->SelfTabletId();
         const auto& evRecord = ev->Get()->Record;
 
-        LOG_INFO_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   DebugHint() << " HandleReply TEvSchemaChanged"
-                               << " at tablet: " << ssId);
-        LOG_DEBUG_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    DebugHint() << " HandleReply TEvSchemaChanged"
-                                << " triggered early"
-                                << ", message: " << evRecord.ShortDebugString());
+        YDB_LOG_INFO_CTX(context.Ctx, "");
+        YDB_LOG_DEBUG_CTX(context.Ctx, "Schema changed triggered early",
+            {"message", evRecord.ShortDebugString()},
+        );
 
         NTableState::CollectSchemaChanged(OperationId, ev, context);
         return false;
@@ -132,27 +148,26 @@ public:
 
     bool HandleReply(TEvPrivate::TEvOperationPlan::TPtr& ev, TOperationContext& context) override {
         TStepId step = TStepId(ev->Get()->StepId);
-        TTabletId ssId = context.SS->SelfTabletId();
 
-        LOG_INFO_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   DebugHint() << " HandleReply TEvOperationPlan"
-                               << " at tablet: " << ssId
-                               << ", stepId: " << step);
+        YDB_LOG_INFO_CTX(context.Ctx, "",
+            {"step", step},
+        );
 
         TTxState* txState = context.SS->FindTx(OperationId);
         Y_ABORT_UNLESS(txState->TxType == TTxState::TxFinalizeBuildIndex);
 
         NIceDb::TNiceDb db(context.GetDB());
         TPathId tableId = txState->TargetPathId;
-        TTxId snapshotTxId = context.SS->TablesWithSnapshots.at(tableId);
-        context.SS->SnapshotsStepIds.erase(snapshotTxId);
-        context.SS->SnapshotTables.at(snapshotTxId).erase(tableId);
-        if (context.SS->SnapshotTables.at(snapshotTxId).empty()) {
-            context.SS->SnapshotTables.erase(snapshotTxId);
-        }
-        context.SS->TablesWithSnapshots.erase(tableId);
+        const TTxId snapshotTxId = ResolveFinalizeSnapshotTxId(context.SS, tableId, txState->BuildIndexId);
+        context.SS->RemoveTableSnapshot(tableId, snapshotTxId);
 
         context.SS->PersistDropSnapshot(db, snapshotTxId, tableId);
+
+        if (const TTxId extraTxId = GetExtraSnapshotTxId(context.SS, txState, tableId)) {
+            context.SS->RemoveTableSnapshot(tableId, extraTxId);
+            context.SS->PersistDropSnapshot(db, extraTxId, tableId);
+            context.SS->TabletCounters->Simple()[COUNTER_SNAPSHOTS_COUNT].Sub(1);
+        }
 
         const TTableInfo::TPtr tableInfo = context.SS->Tables.at(txState->TargetPathId);
         tableInfo->AlterVersion += 1;
@@ -164,15 +179,14 @@ public:
             if (!column.second.IsBuildInProgress)
                 continue;
 
-            LOG_INFO_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                       DebugHint() << " HandleReply ProgressState"
-                                   << " at tablet: " << ssId
-                                   << " terminating build column process at column "
-                                   << column.second.Name);
+            YDB_LOG_INFO_CTX(context.Ctx, "Terminating build column process",
+                {"column", column.second.Name},
+            );
 
             column.second.IsBuildInProgress = false;
             context.SS->PersistTableFinishColumnBuilding(db, txState->TargetPathId, tableInfo, column.first);
         }
+        tableInfo->ResetDescriptionCache();
 
         context.SS->PersistTableAlterVersion(db, txState->TargetPathId, tableInfo);
 
@@ -187,11 +201,7 @@ public:
     }
 
     bool ProgressState(TOperationContext& context) override {
-        TTabletId ssId = context.SS->SelfTabletId();
-
-        LOG_INFO_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   DebugHint() << " HandleReply ProgressState"
-                               << " at tablet: " << ssId);
+        YDB_LOG_INFO_CTX(context.Ctx, "");
 
         TTxState* txState = context.SS->FindTx(OperationId);
         Y_ABORT_UNLESS(txState);
@@ -210,38 +220,28 @@ public:
 };
 
 class TCreateTxShards: public TSubOperationState {
+    virtual const char* Name() const override final { return "TCreateTxShards"; }
 private:
     TOperationId OperationId;
-
-    TString DebugHint() const override {
-        return TStringBuilder()
-            << "TFinalizeBuildIndex TCreateTxShards"
-            << " operationId: " << OperationId;
-    }
-
 public:
     TCreateTxShards(TOperationId id)
         : OperationId(id)
     {
-        IgnoreMessages(DebugHint(), {});
+        IgnoreMessages({});
     }
 
     bool ProgressState(TOperationContext& context) override {
-        TTabletId ssId = context.SS->SelfTabletId();
-
         TTxState* txState = context.SS->FindTx(OperationId);
         Y_ABORT_UNLESS(txState);
 
-        LOG_INFO_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   DebugHint() << " ProgressState"
-                               << ", operation type: " << TTxState::TypeName(txState->TxType)
-                               << ", at tablet# " << ssId);
+        YDB_LOG_INFO_CTX(context.Ctx, "",
+            {"txType", TTxState::TypeName(txState->TxType)},
+        );
 
         if (NTableState::CheckPartitioningChangedForTableModification(*txState, context)) {
-            LOG_INFO_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                       DebugHint() << " ProgressState"
-                                   << " SourceTablePartitioningChangedForModification"
-                                   << ", tx type: " << TTxState::TypeName(txState->TxType));
+            YDB_LOG_INFO_CTX(context.Ctx, "SourceTablePartitioningChangedForModification",
+                {"txType", TTxState::TypeName(txState->TxType)},
+            );
             NTableState::UpdatePartitioningForTableModification(OperationId, *txState, context);
         }
 
@@ -255,6 +255,8 @@ public:
 };
 
 class TFinalizeBuildIndex: public TSubOperation {
+    virtual const char* Name() const override final { return "TFinalizeBuildIndex"; }
+
     static TTxState::ETxState NextState() {
         return TTxState::CreateParts;
     }
@@ -296,7 +298,7 @@ class TFinalizeBuildIndex: public TSubOperation {
 public:
     using TSubOperation::TSubOperation;
 
-    THolder<TProposeResponse> Propose(const TString&, TOperationContext& context) override {
+    THolder<TProposeResponse> Propose(const TString&, TProposeContext& context) override {
         const TTabletId ssId = context.SS->SelfTabletId();
 
         auto finalizeMainTable = Transaction.GetFinalizeBuildIndexMainTable();
@@ -304,11 +306,9 @@ public:
         const TString& parentPathStr = Transaction.GetWorkingDir();
         const TString& tableName = finalizeMainTable.GetTableName();
 
-        LOG_NOTICE_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                     "TFinalizeBuildIndex Propose"
-                         << ", path: " << parentPathStr << "/" << tableName
-                         << ", opId: " << OperationId
-                         << ", at schemeshard: " << ssId);
+        YDB_LOG_NOTICE_CTX(context.Ctx, "",
+            {"path", TStringBuilder() << parentPathStr << "/" << tableName},
+        );
 
         auto result = MakeHolder<TProposeResponse>(NKikimrScheme::StatusAccepted, ui64(OperationId.GetTxId()), ui64(ssId));
 
@@ -358,24 +358,24 @@ public:
             return result;
         }
 
-        if (!context.SS->TablesWithSnapshots.contains(tablePathId)) {
+        if (finalizeMainTable.HasExtraSnapshotTxId() &&
+            !context.SS->HasTableSnapshot(tablePathId, TTxId(finalizeMainTable.GetExtraSnapshotTxId())))
+        {
             errStr = TStringBuilder()
-                << "No snapshot presents for table"
+                << "No extra snapshot with requested txId presents for table"
                 << ", tableId:" << tablePathId
-                << ", txId: " << OperationId.GetTxId();
+                << ", requested snapshotTxId: " << finalizeMainTable.GetExtraSnapshotTxId();
             result->SetError(TEvSchemeShard::EStatus::StatusPathDoesNotExist, errStr);
             return result;
         }
 
-        TTxId snapshotTxId = context.SS->TablesWithSnapshots.at(tablePathId);
-        if (TTxId(finalizeMainTable.GetSnapshotTxId()) != snapshotTxId) {
+        const TTxId snapshotTxId = TTxId(finalizeMainTable.GetSnapshotTxId());
+        if (!context.SS->HasTableSnapshot(tablePathId, snapshotTxId)) {
             errStr = TStringBuilder()
                 << "No snapshot with requested txId presents for table"
                 << ", tableId:" << tablePathId
                 << ", txId: " << OperationId.GetTxId()
-                << ", requested snapshotTxId: " << finalizeMainTable.GetSnapshotTxId()
-                << ", snapshotTxId: " << snapshotTxId
-                << ", snapshotStepId: " << context.SS->SnapshotsStepIds.at(snapshotTxId);
+                << ", requested snapshotTxId: " << finalizeMainTable.GetSnapshotTxId();
             result->SetError(TEvSchemeShard::EStatus::StatusPathDoesNotExist, errStr);
             return result;
         }
@@ -405,16 +405,16 @@ public:
         return result;
     }
 
-    void AbortPropose(TOperationContext&) override {
+    void AbortPropose(TProposeContext&) override {
         Y_ABORT("no AbortPropose for TFinalizeBuildIndex");
     }
 
     void AbortUnsafe(TTxId forceDropTxId, TOperationContext& context) override {
-        LOG_NOTICE_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                     "TFinalizeBuildIndex AbortUnsafe"
-                         << ", opId: " << OperationId
-                         << ", forceDropId: " << forceDropTxId
-                         << ", at schemeshard: " << context.SS->TabletID());
+        YDB_LOG_NOTICE_CTX(context.Ctx, "TFinalizeBuildIndex AbortUnsafe",
+            {"operationId", OperationId},
+            {"forceDropId", forceDropTxId},
+            {"schemeshard", context.SS->TabletID()},
+        );
 
         context.OnComplete.DoneOperation(OperationId);
     }
@@ -434,3 +434,5 @@ ISubOperation::TPtr CreateFinalizeBuildIndexMainTable(TOperationId id, TTxState:
 }
 
 }
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

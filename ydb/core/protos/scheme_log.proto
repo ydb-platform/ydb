@@ -51,11 +51,17 @@ message TAlterRecord {
     //_ Table: Attributes of family columns
 
     optional uint32 Codec = 11;     // Read NPage::ECodec for details
+    optional uint32 CodecLevel = 38 [default = 1]; // ZSTD compression level; 0 means the native ZSTD default
     optional bool InMemory = 12;    // Deprecated, replaced with Cache
     optional uint32 Cache = 13;     // Read NPage::ECache for details
     optional uint32 Large = 14;     // When keep values in single blobs
     optional uint32 Small = 18;     // When pack values to outer blobs
     optional uint32 CacheMode = 27; // NPage::ECacheMode
+    // Omitted fields preserve the family's current index placement.
+    optional bool KeyIndexInDescriptor = 36 [default = true];     // Main group index is in the descriptor page collection
+    optional bool GroupIndexesInDescriptor = 37 [default = true]; // Other group indexes are in the descriptor page collection
+    // AddFamily records identify the family that represents an entire named tier.
+    optional bool IsNamedTier = 39 [default = false];
 
     //_ Table: Attributes of single colimn
 
@@ -69,6 +75,12 @@ message TAlterRecord {
     reserved 29; // deprecated -> ByKeyFilterPrefixes
     repeated NKikimrSchemeOp.TByKeyFilterPrefix ByKeyFilterPrefixes = 30; // Bloom filters on PK prefixes
     optional uint32 SpecialTableType = 32;
+
+    //_ Table: Families drop and data tiering (SetTable records, ignored by older versions)
+
+    repeated uint32 DropFamilies = 33;
+    optional NKikimrSchemeOp.TTieringPolicySettings TieringPolicy = 34; // Tiers are families of the table
+    optional bool ResetTieringPolicy = 35 [default = false];
 
     optional uint64 ExecutorCacheSize = 100;
     optional NKikimrCompaction.TCompactionPolicy CompactionPolicy = 101;

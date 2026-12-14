@@ -363,7 +363,7 @@ RewriteInputForConstraint(const TExprBase& inputRows, const THashSet<TStringBuf>
         }
     }
 
-    AFL_ENSURE(!hasUniqIndex || !usedIndexes.empty());
+    YDB_LOG_ENSURE(!hasUniqIndex || !usedIndexes.empty());
 
     if (!hasUniqIndex) {
         missedKeyInput.clear();
@@ -648,21 +648,13 @@ TMaybeNode<TExprList> KqpPhyUpsertIndexEffectsImpl(TKqpPhyUpsertIndexMode mode, 
     }
 
     auto filter = (mode == TKqpPhyUpsertIndexMode::UpdateOn) ? &inputColumnsSet : nullptr;
-    const auto indexes = BuildAffectedIndexTables(table, pos, ctx, kqpCtx, filter);
+    const auto indexes = BuildAffectedIndexTables(table, pos, ctx, filter);
 
     const bool useStreamIndex = kqpCtx.Config->GetEnableIndexStreamWrite();
     const bool needPrecompute = !useStreamIndex
         || !columnsWithDefaultsSet.empty()
         || std::any_of(indexes.begin(), indexes.end(), [](const auto& index) {
-            switch (index.second->Type) {
-                case TIndexDescription::EType::GlobalSyncVectorKMeansTree:
-                case TIndexDescription::EType::GlobalFulltextPlain:
-                case TIndexDescription::EType::GlobalFulltextRelevance:
-                case TIndexDescription::EType::GlobalJson:
-                    return true;
-                default:
-                    return false;
-            }
+            return TIndexDescription::NeedsWritePrecompute(index.second->Type);
         });
 
     if (!needPrecompute) {
@@ -976,7 +968,7 @@ TMaybeNode<TExprList> KqpPhyUpsertIndexEffectsImpl(TKqpPhyUpsertIndexMode mode, 
         }
 
         const TKikimrTableDescription *prefixTable = nullptr;
-        if (indexDesc->Type == TIndexDescription::EType::GlobalSyncVectorKMeansTree && indexDesc->KeyColumns.size() > 1) {
+        if (TIndexDescription::IsVectorIndex(indexDesc->Type) && indexDesc->KeyColumns.size() > 1) {
             prefixTable = &kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, TStringBuilder() << mainTableNode.Path().Value()
                 << "/" << indexDesc->Name << "/" << NKikimr::NTableIndex::NKMeans::PrefixTable);
         }
@@ -1003,7 +995,8 @@ TMaybeNode<TExprList> KqpPhyUpsertIndexEffectsImpl(TKqpPhyUpsertIndexMode mode, 
                 case TIndexDescription::EType::GlobalSyncUnique:
                     // deleteIndexKeys are already correct
                     break;
-                case TIndexDescription::EType::GlobalSyncVectorKMeansTree: {
+                case TIndexDescription::EType::GlobalSyncVectorKMeansTree:
+                case TIndexDescription::EType::GlobalSyncHnsw: {
                     if (indexDesc->KeyColumns.size() > 1) {
                         deleteIndexKeys = BuildVectorIndexPrefixRows(table, *prefixTable, false, indexDesc, deleteIndexKeys, indexTableColumnsWithoutData, pos, ctx);
                     }
@@ -1047,7 +1040,7 @@ TMaybeNode<TExprList> KqpPhyUpsertIndexEffectsImpl(TKqpPhyUpsertIndexMode mode, 
                 case TIndexDescription::EType::GlobalFulltextCompact:
                 case TIndexDescription::EType::GlobalFulltextCompactRelevance:
                 case TIndexDescription::EType::GlobalJsonCompact:
-                    YQL_ENSURE(false, "Compact fulltext index update requires EnableIndexStreamWrite");
+                    YQL_ENSURE(false, "Compact indexes are always updated by KqpWriteActor");
                 case TIndexDescription::EType::LocalBloomFilter:
                 case TIndexDescription::EType::LocalBloomNgramFilter:
                 case TIndexDescription::EType::LocalMinMax:
@@ -1083,7 +1076,8 @@ TMaybeNode<TExprList> KqpPhyUpsertIndexEffectsImpl(TKqpPhyUpsertIndexMode mode, 
                 case TIndexDescription::EType::GlobalSyncUnique:
                     // upsertIndexRows are already correct
                     break;
-                case TIndexDescription::EType::GlobalSyncVectorKMeansTree: {
+                case TIndexDescription::EType::GlobalSyncVectorKMeansTree:
+                case TIndexDescription::EType::GlobalSyncHnsw: {
                     if (indexDesc->KeyColumns.size() > 1) {
                         if (prefixTable->Metadata->Columns.at(NTableIndex::NKMeans::IdColumn).DefaultKind == NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_SEQUENCE) {
                             auto res = BuildVectorIndexPrefixRowsWithNew(table, *prefixTable, indexDesc, upsertIndexRows, indexTableColumns, pos, ctx);
@@ -1096,7 +1090,10 @@ TMaybeNode<TExprList> KqpPhyUpsertIndexEffectsImpl(TKqpPhyUpsertIndexMode mode, 
                     }
                     upsertIndexRows = BuildVectorIndexPostingRows(table, mainTableNode,
                         indexDesc->Name, indexTableColumns, upsertIndexRows, true, pos, ctx);
-                    indexTableColumns = BuildVectorIndexPostingColumns(table, indexDesc);
+                    const auto& postingTable = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, TStringBuilder()
+                        << mainTableNode.Path().Value() << "/" << indexDesc->Name << "/"
+                        << NKikimr::NTableIndex::NKMeans::PostingTable);
+                    indexTableColumns = BuildVectorIndexPostingColumns(table, postingTable, indexDesc);
                     break;
                 }
                 case TIndexDescription::EType::GlobalFulltextPlain:
@@ -1130,7 +1127,7 @@ TMaybeNode<TExprList> KqpPhyUpsertIndexEffectsImpl(TKqpPhyUpsertIndexMode mode, 
                 case TIndexDescription::EType::GlobalFulltextCompact:
                 case TIndexDescription::EType::GlobalFulltextCompactRelevance:
                 case TIndexDescription::EType::GlobalJsonCompact:
-                    YQL_ENSURE(false, "Compact fulltext index update requires EnableIndexStreamWrite");
+                    YQL_ENSURE(false, "Compact indexes are always updated by KqpWriteActor");
                 case TIndexDescription::EType::LocalBloomFilter:
                 case TIndexDescription::EType::LocalBloomNgramFilter:
                 case TIndexDescription::EType::LocalMinMax:

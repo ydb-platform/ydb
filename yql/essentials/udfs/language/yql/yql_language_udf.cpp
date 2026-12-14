@@ -2,8 +2,8 @@
 
 #include <yql/essentials/public/udf/udf_helpers.h>
 
-#include <yql/essentials/sql/v1/context.h>
-#include <yql/essentials/sql/v1/sql_translation.h>
+#include <yql/essentials/sql/v1/translation/context.h>
+#include <yql/essentials/sql/v1/translation/sql_translation.h>
 #include <yql/essentials/sql/v1/reflect/sql_reflect.h>
 #include <yql/essentials/sql/v1/lexer/antlr4/lexer.h>
 #include <yql/essentials/sql/v1/lexer/antlr4_ansi/lexer.h>
@@ -66,6 +66,9 @@ public:
         fullName.SkipPrefix("NSQLv1Generated.");
         for (int i = 0; i < descr->field_count(); ++i) {
             const NProtoBuf::FieldDescriptor* fd = descr->field(i);
+            if (fd->name() == "StartTokenIndex" || fd->name() == "EndTokenIndex") {
+                continue;
+            }
             NProtoBuf::TConstField field(msg, fd);
             if (!field.HasValue()) {
                 continue;
@@ -125,11 +128,6 @@ private:
             }
             case TRule_table_hint::kAltTableHint4: {
                 const auto& alt = msg.GetAlt_table_hint4();
-                Freqs_[std::make_pair(parent, alt.GetToken1().GetValue())] += 1;
-                break;
-            }
-            case TRule_table_hint::kAltTableHint5: {
-                const auto& alt = msg.GetAlt_table_hint5();
                 Freqs_[std::make_pair(parent, alt.GetToken1().GetValue())] += 1;
                 break;
             }
@@ -292,6 +290,9 @@ private:
     void VisitAllFields(const NProtoBuf::Message& msg, const NProtoBuf::Descriptor* descr) {
         for (int i = 0; i < descr->field_count(); ++i) {
             const NProtoBuf::FieldDescriptor* fd = descr->field(i);
+            if (fd->cpp_type() != NProtoBuf::FieldDescriptor::CPPTYPE_MESSAGE) {
+                continue;
+            }
             NProtoBuf::TConstField field(msg, fd);
             if (field.IsMessage()) {
                 for (size_t j = 0; j < field.Size(); ++j) {
@@ -312,6 +313,7 @@ bool GetParseTree(
     NYql::TIssues& issues,
     NSQLTranslationV1::TLexers& lexers,
     NSQLTranslationV1::TParsers& parsers,
+    NSQLTranslation::TParsedTokenList& tokens,
     google::protobuf::Message*& message,
     bool isAmbiguityError = false)
 {
@@ -322,11 +324,7 @@ bool GetParseTree(
     lexers.Antlr4 = NSQLTranslationV1::MakeAntlr4LexerFactory();
     lexers.Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiLexerFactory();
     auto lexer = NSQLTranslationV1::MakeLexer(lexers, settings.AnsiLexer);
-    auto onNextToken = [&](NSQLTranslation::TParsedToken&& token) {
-        Y_UNUSED(token);
-    };
-
-    if (!lexer->Tokenize(query, "", onNextToken, issues, NSQLTranslation::SQL_MAX_PARSER_ERRORS)) {
+    if (!NSQLTranslation::Tokenize(*lexer, query, "", tokens, issues, NSQLTranslation::SQL_MAX_PARSER_ERRORS)) {
         return false;
     }
 
@@ -383,12 +381,13 @@ SIMPLE_UDF(TRuleFreq, TOptional<TRuleFreqResult>(TAutoMap<char*>)) {
         NSQLTranslationV1::TLexers lexers;
         NSQLTranslationV1::TParsers parsers;
 
+        NSQLTranslation::TParsedTokenList tokens;
         google::protobuf::Message* tree;
-        if (!GetParseTree(query, settings, issues, lexers, parsers, tree)) {
+        if (!GetParseTree(query, settings, issues, lexers, parsers, tokens, tree)) {
             return {};
         }
 
-        TContext ctx(lexers, parsers, settings, {}, issues, query);
+        TContext ctx(lexers, parsers, settings, {}, tokens, issues, query);
         TRuleFreqVisitor visitor(ctx);
         visitor.Visit(*tree);
 
@@ -420,8 +419,9 @@ try {
     NSQLTranslationV1::TLexers lexers;
     NSQLTranslationV1::TParsers parsers;
 
+    NSQLTranslation::TParsedTokenList tokens;
     google::protobuf::Message* tree;
-    if (!GetParseTree(query, settings, issues, lexers, parsers, tree, /*isAmbiguityError=*/true)) {
+    if (!GetParseTree(query, settings, issues, lexers, parsers, tokens, tree, /*isAmbiguityError=*/true)) {
         return valueBuilder->NewString(issues.ToString());
     }
 
@@ -434,15 +434,16 @@ using TSql2YqlResult = TTuple<
     /*IsOk=*/bool,
     /*Issues=*/TListType<char*>>;
 
-SIMPLE_UDF(TSql2Yql, TSql2YqlResult(
-                         TAutoMap<char*> /* query */,
-                         TAutoMap<char*> /* langversion */,
-                         TAutoMap<char*> /* gateways */))
+SIMPLE_UDF_WITH_OPTIONAL_ARGS(TSql2Yql, TSql2YqlResult(TAutoMap<char*>,
+                                                       TAutoMap<char*>,
+                                                       TAutoMap<char*>,
+                                                       TOptional<char*>), 1)
 try {
     NYqlLangModule::TSql2YqlInput input = {
         .Query = TString(args[0].AsStringRef()),
         .LangVersion = TString(args[1].AsStringRef()),
         .GatewaysCfg = TString(args[2].AsStringRef()),
+        .GatewaysCfgPatch = args[3] ? TString(args[3].AsStringRef()) : TString(),
     };
 
     NYqlLangModule::TSql2YqlOutput output = NYqlLangModule::Sql2Yql(input);

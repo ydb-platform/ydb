@@ -5,10 +5,7 @@
 #include <ydb/core/mind/hive/hive.h>
 #include <ydb/core/tx/replication/controller/public_events.h>
 
-#define LOG_D(stream) LOG_DEBUG_S (context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "[" << context.SS->TabletID() << "] " << stream)
-#define LOG_I(stream) LOG_INFO_S  (context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "[" << context.SS->TabletID() << "] " << stream)
-#define LOG_N(stream) LOG_NOTICE_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "[" << context.SS->TabletID() << "] " << stream)
-#define LOG_W(stream) LOG_WARN_S  (context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "[" << context.SS->TabletID() << "] " << stream)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr::NSchemeShard {
 
@@ -69,23 +66,19 @@ static constexpr TReplicationStrategy ReplicationStrategy;
 static constexpr TTransferStrategy TransferStrategy;
 
 class TConfigureParts: public TSubOperationState {
-    TString DebugHint() const override {
-        return TStringBuilder()
-            << "TAlterReplication TConfigureParts"
-            << " opId# " << OperationId << " ";
-    }
+    virtual const char* Name() const override final { return "TConfigureParts"; }
 
 public:
     explicit TConfigureParts(TOperationId id)
         : OperationId(id)
     {
-        IgnoreMessages(DebugHint(), {
+        IgnoreMessages({
             TEvHive::TEvCreateTabletReply::EventType,
         });
     }
 
     bool ProgressState(TOperationContext& context) override {
-        LOG_I(DebugHint() << "ProgressState");
+        YDB_LOG_INFO_CTX(context.Ctx, "");
 
         auto* txState = context.SS->FindTx(OperationId);
         Y_ABORT_UNLESS(txState);
@@ -105,8 +98,9 @@ public:
             const auto tabletId = context.SS->ShardInfos.at(shard.Idx).TabletID;
 
             if (tabletId == InvalidTabletId) {
-                LOG_D(DebugHint() << "Shard is not created yet"
-                    << ": shardIdx# " << shard.Idx);
+                YDB_LOG_DEBUG_CTX(context.Ctx, "Shard is not created yet",
+                    {"shardIdx", shard.Idx},
+                );
                 context.OnComplete.WaitShardCreated(shard.Idx, OperationId);
             } else {
                 auto ev = MakeHolder<NReplication::TEvController::TEvAlterReplication>();
@@ -130,13 +124,14 @@ public:
                 if (auto it = attrs.find("database_id"); it != attrs.end()) {
                     location.SetYcResourceId(it->second);
                 }
-                if (auto it = attrs.find("monitoring_project_id"); it != attrs.end()) {
+                if (auto it = attrs.find(NSchemeShard::ATTR_MONITORING_PROJECT_ID); it != attrs.end()) {
                     location.SetMonitoringProjectId(it->second);
                 }
 
-                LOG_D(DebugHint() << "Send TEvAlterReplication to controller"
-                    << ": tabletId# " << tabletId
-                    << ", ev# " << ev->ToString());
+                YDB_LOG_DEBUG_CTX(context.Ctx, "Send TEvAlterReplication to controller",
+                    {"tabletId", tabletId},
+                    {"message", ev->ToString()},
+                );
                 context.OnComplete.BindMsgToPipe(OperationId, tabletId, pathId, ev.Release());
             }
 
@@ -147,7 +142,9 @@ public:
     }
 
     bool HandleReply(NReplication::TEvController::TEvAlterReplicationResult::TPtr& ev, TOperationContext& context) override {
-        LOG_I(DebugHint() << "HandleReply " << ev->Get()->ToString());
+        YDB_LOG_INFO_CTX(context.Ctx, "",
+            {"message", ev->Get()->ToString()},
+        );
 
         const auto tabletId = TTabletId(ev->Get()->Record.GetOrigin());
         const auto status = ev->Get()->Record.GetStatus();
@@ -156,9 +153,10 @@ public:
         case NKikimrReplication::TEvAlterReplicationResult::SUCCESS:
             break;
         default:
-            LOG_W(DebugHint() << "Ignoring unexpected TEvAlterReplicationResult"
-                << " tabletId# " << tabletId
-                << " status# " << static_cast<int>(status));
+            YDB_LOG_WARN_CTX(context.Ctx, "Ignoring unexpected TEvAlterReplicationResult",
+                {"tabletId", tabletId},
+                {"status", static_cast<int>(status)},
+            );
             return false;
         }
 
@@ -169,17 +167,29 @@ public:
 
         const auto shardIdx = context.SS->MustGetShardIdx(tabletId);
         if (!txState->ShardsInProgress.erase(shardIdx)) {
-            LOG_W(DebugHint() << "Ignoring duplicate TEvAlterReplicationResult");
+            YDB_LOG_WARN_CTX(context.Ctx, "Ignoring duplicate TEvAlterReplicationResult");
             return false;
         }
 
         context.OnComplete.UnbindMsgFromPipe(OperationId, tabletId, txState->TargetPathId);
 
+        NIceDb::TNiceDb db(context.GetDB());
+        const auto& record = ev->Get()->Record;
+        auto alterData = context.SS->Replications.at(txState->TargetPathId)->AlterData;
+        Y_ABORT_UNLESS(alterData);
+        if (record.HasSchemaSyncEnabled() && !record.GetSchemaSyncEnabled()
+            && alterData->Description.GetConfig().GetSchemaSync().GetEnabled())
+        {
+            // The controller fell back to the fixed set of targets.
+            alterData->Description.MutableConfig()->MutableSchemaSync()->SetEnabled(false);
+            alterData->Description.MutableConfig()->MutableSchemaSync()->ClearFollowTopics();
+            context.SS->PersistReplicationAlter(db, txState->TargetPathId, *alterData);
+        }
+
         if (!txState->ShardsInProgress.empty()) {
             return false;
         }
 
-        NIceDb::TNiceDb db(context.GetDB());
         context.SS->ChangeTxState(db, OperationId, TTxState::Propose);
         context.OnComplete.ActivateTx(OperationId);
 
@@ -192,24 +202,20 @@ private:
 }; // TConfigureParts
 
 class TPropose: public TSubOperationState {
-    TString DebugHint() const override {
-        return TStringBuilder()
-            << "TAlterReplication TPropose"
-            << " opId# " << OperationId << " ";
-    }
+    virtual const char* Name() const override final { return "TPropose"; }
 
 public:
     explicit TPropose(TOperationId id)
         : OperationId(id)
     {
-        IgnoreMessages(DebugHint(), {
+        IgnoreMessages({
             TEvHive::TEvCreateTabletReply::EventType,
             NReplication::TEvController::TEvAlterReplicationResult::EventType,
         });
     }
 
     bool ProgressState(TOperationContext& context) override {
-        LOG_I(DebugHint() << "ProgressState");
+        YDB_LOG_INFO_CTX(context.Ctx, "");
 
         const auto* txState = context.SS->FindTx(OperationId);
         Y_ABORT_UNLESS(txState);
@@ -222,8 +228,9 @@ public:
     bool HandleReply(TEvPrivate::TEvOperationPlan::TPtr& ev, TOperationContext& context) override {
         const auto step = TStepId(ev->Get()->StepId);
 
-        LOG_I(DebugHint() << "HandleReply TEvOperationPlan"
-            << ": step# " << step);
+        YDB_LOG_INFO_CTX(context.Ctx, "",
+            {"step", step},
+        );
 
         const auto* txState = context.SS->FindTx(OperationId);
         Y_ABORT_UNLESS(txState);
@@ -240,7 +247,7 @@ public:
         Y_ABORT_UNLESS(alterData);
 
         NIceDb::TNiceDb db(context.GetDB());
-        context.SS->Replications[pathId] = alterData;
+        context.SS->Replications.Set(pathId, alterData);
         context.SS->PersistReplicationAlterRemove(db, pathId);
         context.SS->PersistReplication(db, pathId, *alterData);
 
@@ -257,6 +264,9 @@ private:
 }; // TPropose
 
 class TAlterReplication: public TSubOperation {
+    virtual const char* Name() const override final { return "TAlterReplication"; }
+
+private:
     static TTxState::ETxState NextState() {
         return TTxState::CreateParts;
     }
@@ -317,6 +327,11 @@ class TAlterReplication: public TSubOperation {
     }
 
     bool ValidateAlterConfig(TProposeResponse& result, const NKikimrSchemeOp::TReplicationDescription& desc, const NKikimrReplication::TReplicationConfig& newConf) {
+        if (newConf.HasAvailabilityPeriod()) {
+            result.SetError(NKikimrScheme::StatusInvalidParameter, "Availability period can only be set when creating replication");
+            return false;
+        }
+
         switch (desc.GetState().GetStateCase()) {
         using TState = NKikimrReplication::TReplicationState;
         case TState::kStandBy:
@@ -336,6 +351,18 @@ class TAlterReplication: public TSubOperation {
                 conf.GetSrcConnectionParams().GetStaticCredentials().HasUser();
         };
 
+        if (desc.GetConfig().GetSchemaSync().GetEnabled() && newConf.HasSrcConnectionParams()) {
+            const auto& oldParams = desc.GetConfig().GetSrcConnectionParams();
+            const auto& newParams = newConf.GetSrcConnectionParams();
+            if ((newParams.HasEndpoint() && newParams.GetEndpoint() != oldParams.GetEndpoint())
+                || (newParams.HasDatabase() && newParams.GetDatabase() != oldParams.GetDatabase()))
+            {
+                result.SetError(NKikimrScheme::StatusInvalidParameter,
+                    "Cannot change the source endpoint or database of a replication with schema sync");
+                return false;
+            }
+        }
+
         if (newConf.HasSrcConnectionParams() && newConf.GetSrcConnectionParams().HasStaticCredentials()) {
             if (!isUserSet(newConf) && !(desc.HasConfig() && isUserSet(desc.GetConfig()))) {
                 result.SetError(NKikimrScheme::StatusInvalidParameter, "User is not set");
@@ -343,6 +370,13 @@ class TAlterReplication: public TSubOperation {
             }
         }
         return true;
+    }
+
+    bool IsSchemaSyncFallback(const NKikimrSchemeOp::TReplicationDescription& op) const {
+        auto rest = op.GetConfig();
+        rest.ClearSchemaSync();
+        return Transaction.GetInternal() && !op.GetConfig().GetSchemaSync().GetEnabled()
+            && !rest.ByteSizeLong() && !op.HasAlterTransfer();
     }
 
 public:
@@ -360,7 +394,7 @@ public:
     {
     }
 
-    THolder<TProposeResponse> Propose(const TString&, TOperationContext& context) override {
+    THolder<TProposeResponse> Propose(const TString&, TProposeContext& context) override {
         const auto& workingDir = Transaction.GetWorkingDir();
         const auto& op = Transaction.GetAlterReplication();
         const auto& name = op.GetName();
@@ -368,10 +402,10 @@ public:
             ? TPathId::FromProto(op.GetPathId())
             : InvalidPathId;
 
-        LOG_N("TAlterReplication Propose"
-            << ": opId# " << OperationId
-            << ", path# " << workingDir << "/" << name
-            << ", pathId# " << pathId);
+        YDB_LOG_NOTICE_CTX(context.Ctx, "",
+            {"path", workingDir + "/" + name},
+            {"pathId", pathId},
+        );
 
         auto result = MakeHolder<TProposeResponse>(NKikimrScheme::StatusAccepted, ui64(OperationId.GetTxId()), ui64(context.SS->SelfTabletId()));
 
@@ -434,7 +468,14 @@ public:
             return result;
         }
 
-        if (op.HasConfig() && !ValidateAlterConfig(*result, replication->Description, op.GetConfig())) {
+        // Only the controller reports its fallback to the fixed set of targets, in any state.
+        const bool schemaSyncFallback = op.HasConfig() && op.GetConfig().HasSchemaSync();
+        if (schemaSyncFallback && !IsSchemaSyncFallback(op)) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, "Schema sync can only be set when creating replication");
+            return result;
+        }
+
+        if (op.HasConfig() && !schemaSyncFallback && !ValidateAlterConfig(*result, replication->Description, op.GetConfig())) {
             return result;
         }
 
@@ -446,6 +487,12 @@ public:
 
         if (op.HasState()) {
             alterData->Description.MutableState()->CopyFrom(op.GetState());
+        }
+
+        if (schemaSyncFallback && alterData->Description.GetConfig().HasSchemaSync()) {
+            auto& schemaSync = *alterData->Description.MutableConfig()->MutableSchemaSync();
+            schemaSync.SetEnabled(false);
+            schemaSync.ClearFollowTopics();
         }
 
         if (op.HasConfig()) {
@@ -551,14 +598,16 @@ public:
         return result;
     }
 
-    void AbortPropose(TOperationContext&) override {
+    void AbortPropose(TProposeContext&) override {
         Y_ABORT("no AbortPropose for TAlterReplication");
     }
 
     void AbortUnsafe(TTxId txId, TOperationContext& context) override {
-        LOG_N("TAlterReplication AbortUnsafe"
-            << ": opId# " << OperationId
-            << ", txId# " << txId);
+        YDB_LOG_NOTICE_CTX(context.Ctx, "TAlterReplication AbortUnsafe",
+            {"schemeshard", context.SS->TabletID()},
+            {"operationId", OperationId},
+            {"txId", txId},
+        );
         context.OnComplete.DoneOperation(OperationId);
     }
 
@@ -586,3 +635,5 @@ ISubOperation::TPtr CreateAlterTransfer(TOperationId id, TTxState::ETxState stat
 }
 
 }
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

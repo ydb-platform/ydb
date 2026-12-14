@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     yql_yt_block_input.cpp
@@ -14,6 +14,7 @@ SRCS(
     yql_yt_datasink.cpp
     yql_yt_datasource_constraints.cpp
     yql_yt_datasource_exec.cpp
+    yql_yt_datasource_trackable.cpp
     yql_yt_datasource_type_ann.cpp
     yql_yt_datasource.cpp
     yql_yt_epoch.cpp
@@ -54,6 +55,7 @@ SRCS(
     yql_yt_ytflow_optimize.cpp
 
     phy_opt/yql_yt_phy_opt.cpp
+    phy_opt/yql_yt_phy_opt_alter.cpp
     phy_opt/yql_yt_phy_opt_content.cpp
     phy_opt/yql_yt_phy_opt_create.cpp
     phy_opt/yql_yt_phy_opt_fuse.cpp
@@ -85,11 +87,12 @@ PEERDIR(
     yt/cpp/mapreduce/interface
     yql/essentials/ast
     yql/essentials/core/extract_predicate
+    yql/essentials/core/langver
     yql/essentials/public/langver
     yql/essentials/public/udf
     yql/essentials/sql
     yql/essentials/sql/settings/flags
-    yql/essentials/sql/v1
+    yql/essentials/sql/v1/translation
     yql/essentials/sql/v1/lexer/antlr4
     yql/essentials/sql/v1/lexer/antlr4_ansi
     yql/essentials/sql/v1/proto_parser/antlr4
@@ -131,12 +134,15 @@ PEERDIR(
     yt/yql/providers/yt/lib/hash
     yt/yql/providers/yt/lib/key_filter
     yt/yql/providers/yt/lib/mkql_helpers
+    yt/yql/providers/yt/lib/nile
+    yt/yql/providers/yt/lib/qlfilter
     yt/yql/providers/yt/lib/res_pull
     yt/yql/providers/yt/lib/row_spec
     yt/yql/providers/yt/lib/schema
     yt/yql/providers/yt/lib/skiff
     yt/yql/providers/yt/lib/temp_files
     yt/yql/providers/yt/lib/yson_helpers
+    yt/yql/providers/yt/lib/yt_rpc_helpers
     yt/yql/providers/yt/lib/yt_token_resolver
     yt/yql/providers/yt/opt
     yt/yql/providers/yt/gateway/qplayer
@@ -145,8 +151,6 @@ PEERDIR(
     yt/yql/providers/ytflow/integration/interface
     yt/yql/providers/ytflow/integration/proto
 )
-
-YQL_LAST_ABI_VERSION()
 
 GENERATE_ENUM_SERIALIZATION(yql_yt_op_settings.h)
 

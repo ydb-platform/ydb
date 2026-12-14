@@ -35,15 +35,14 @@ struct TMapJoinSettings {
     ui64 LeftSize = 0;
     ui64 RightSize = 0;
     ui64 LeftMemSize = 0;
-    ui64 LeftMemSizeUsingBlocks = 0;
     ui64 RightMemSize = 0;
-    ui64 RightMemSizeUsingBlocks = 0;
     bool LeftUnique = false;
     bool RightUnique = false;
     ui64 LeftCount = 0;
     ui64 RightCount = 0;
 
     TMaybe<ui64> CalculatePartSize(ui64 rows) const;
+    ui64 CalculatePartCount(ui64 rows, ui64 size, ui64 memSize, bool useShards) const;
 };
 
 THashSet<TString> BuildJoinKeys(const TJoinLabel& label, const TExprNode& keys);
@@ -75,6 +74,10 @@ TCommonJoinCoreLambdas MakeCommonJoinCoreLambdas(TPositionHandle pos, TExprConte
     ui32 tableIndex, bool useSortedReduce, ui32 sortIndex,
     const TMap<TStringBuf, TVector<TStringBuf>>& renameMap,
     bool myData, bool otherData, const TVector<TString>& ytReduceByColumns);
+
+// Flatten one {keys, _yql_sort, _yql_join_payload: Variant} row into the flat CommonJoinCoreInputType.
+TExprNode::TPtr FlattenCommonJoinPayloadRow(TPositionHandle pos, TExprContext& ctx, const TExprNode::TPtr& row,
+    const TExprNode::TPtr& reduceLambdaZero, const TExprNode::TPtr& reduceLambdaOne);
 TExprNode::TPtr PrepareForCommonJoinCore(TPositionHandle pos, TExprContext& ctx, const TExprNode::TPtr& input,
     const TExprNode::TPtr& reduceLambdaZero, const TExprNode::TPtr& reduceLambdaOne);
 

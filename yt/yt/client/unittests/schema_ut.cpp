@@ -410,6 +410,62 @@ TEST(TTableSchemaTest, ColumnSchemaValidation)
 
 }
 
+TEST(TTableSchemaTest, AggregateStateColumnSchemaValidation)
+{
+    EXPECT_NO_THROW(
+        ValidateColumnSchema(
+            TColumnSchema("agg", AggregateStateLogicalType(EAggregateFunction::Avg, SimpleLogicalType(ESimpleLogicalValueType::Int64))),
+            /*isTableSorted*/ false,
+            /*isTableDynamic*/ false));
+
+    EXPECT_THROW(
+        ValidateColumnSchema(
+            TColumnSchema("agg", AggregateStateLogicalType(EAggregateFunction::Avg, SimpleLogicalType(ESimpleLogicalValueType::Int64)), ESortOrder::Ascending),
+            /*isTableSorted*/ true,
+            /*isTableDynamic*/ false),
+        std::exception);
+
+}
+
+TEST(TTableSchemaTest, ValidateNoAggregateStateType)
+{
+    auto aggregateStateType = [] {
+        return AggregateStateLogicalType(
+            EAggregateFunction::Avg,
+            SimpleLogicalType(ESimpleLogicalValueType::Int64));
+    };
+
+    std::vector<TLogicalTypePtr> typesWithAggregateState = {
+        aggregateStateType(),
+        OptionalLogicalType(aggregateStateType()),
+        ListLogicalType(aggregateStateType()),
+        StructLogicalType({{"field", "field", aggregateStateType()}}, {}),
+        TupleLogicalType({aggregateStateType()}),
+        VariantStructLogicalType({{"field", "field", aggregateStateType()}}),
+        VariantTupleLogicalType({aggregateStateType()}),
+        DictLogicalType(aggregateStateType(), SimpleLogicalType(ESimpleLogicalValueType::Int64)),
+        DictLogicalType(SimpleLogicalType(ESimpleLogicalValueType::Int64), aggregateStateType()),
+        TaggedLogicalType("tag", aggregateStateType()),
+        ListLogicalType(StructLogicalType({
+            {"field", "field", OptionalLogicalType(aggregateStateType())}
+        }, {})),
+    };
+
+    for (const auto& logicalType : typesWithAggregateState) {
+        TTableSchema schema({TColumnSchema("column", logicalType)});
+        EXPECT_THROW_WITH_SUBSTRING(
+            ValidateNoAggregateStateType(schema),
+            "AggregateState type is not available yet");
+    }
+
+    TTableSchema schemaWithoutAggregateState({
+        TColumnSchema("column", ListLogicalType(StructLogicalType({
+            {"field", "field", OptionalLogicalType(SimpleLogicalType(ESimpleLogicalValueType::Int64))}
+        }, {})))
+    });
+    EXPECT_NO_THROW(ValidateNoAggregateStateType(schemaWithoutAggregateState));
+}
+
 TEST(TTableSchemaTest, ValidateTableSchemaTest)
 {
     auto expectBad = [] (const auto& schemaString) {
@@ -422,6 +478,31 @@ TEST(TTableSchemaTest, ValidateTableSchemaTest)
     expectBad("[{name=x;type=int64;sort_order=ascending;expression=y}; {name=y;type=uint64;sort_order=ascending}; {name=a;type=int64}]");
     expectBad("[{name=x;type=int64;sort_order=ascending;expression=x}; {name=y;type=uint64;sort_order=ascending}; {name=a;type=int64}]");
     expectBad("[{name=x;type=int64;sort_order=ascending;expression=\"uint64(y)\"}; {name=y;type=uint64;sort_order=ascending}; {name=a;type=int64}]");
+}
+
+TEST(TTableSchemaTest, ValidateShuffleColumns)
+{
+    auto makeSchema = [] (ESimpleLogicalValueType producerIdType) {
+        return TTableSchema({
+            TColumnSchema("key", SimpleLogicalType(ESimpleLogicalValueType::String), ESortOrder::Ascending),
+            TColumnSchema(ShuffleProducerIdColumnName, SimpleLogicalType(producerIdType), ESortOrder::Ascending),
+            TColumnSchema(ShuffleRowIdColumnName, SimpleLogicalType(ESimpleLogicalValueType::Int64), ESortOrder::Ascending),
+        });
+    };
+
+    auto schema = makeSchema(ESimpleLogicalValueType::Int64);
+    EXPECT_THROW(ValidateTableSchema(schema), std::exception);
+    EXPECT_NO_THROW(ValidateTableSchema(
+        schema,
+        /*isTableDynamic*/ false,
+        TSchemaValidationOptions{.AllowShuffleColumns = true}));
+
+    EXPECT_THROW(
+        ValidateTableSchema(
+            makeSchema(ESimpleLogicalValueType::String),
+            /*isTableDynamic*/ false,
+            TSchemaValidationOptions{.AllowShuffleColumns = true}),
+        std::exception);
 }
 
 TEST(TTableSchemaTest, ColumnSchemaProtobufBackwardCompatibility)
@@ -466,6 +547,192 @@ TEST(TTableSchemaTest, EqualIgnoringRequiredness)
     EXPECT_TRUE(schema1 != schema2);
     EXPECT_TRUE(IsEqualIgnoringRequiredness(schema1, schema2));
     EXPECT_FALSE(IsEqualIgnoringRequiredness(schema1, schema3));
+}
+
+TEST(TTableSchemaTest, EqualIgnoringRequirednessEmpty)
+{
+    auto empty1 = TTableSchema();
+    auto empty2 = TTableSchema();
+    EXPECT_TRUE(IsEqualIgnoringRequiredness(empty1, empty2));
+}
+
+TEST(TTableSchemaTest, EqualIgnoringRequirednessSameInstance)
+{
+    auto schema = TTableSchema({
+        TColumnSchema("foo", Optional(Int64())),
+        TColumnSchema("bar", String()),
+    });
+    EXPECT_TRUE(IsEqualIgnoringRequiredness(schema, schema));
+}
+
+TEST(TTableSchemaTest, EqualIgnoringRequirednessBothRequired)
+{
+    auto schema1 = TTableSchema({
+        TColumnSchema("foo", Int64()),
+        TColumnSchema("bar", String()),
+    });
+
+    auto schema2 = TTableSchema({
+        TColumnSchema("foo", Int64()),
+        TColumnSchema("bar", String()),
+    });
+
+    EXPECT_TRUE(IsEqualIgnoringRequiredness(schema1, schema2));
+}
+
+TEST(TTableSchemaTest, EqualIgnoringRequirednessBothOptional)
+{
+    auto schema1 = TTableSchema({
+        TColumnSchema("foo", Optional(Int64())),
+    });
+
+    auto schema2 = TTableSchema({
+        TColumnSchema("foo", Optional(Int64())),
+    });
+
+    EXPECT_TRUE(IsEqualIgnoringRequiredness(schema1, schema2));
+}
+
+TEST(TTableSchemaTest, EqualIgnoringRequirednessColumnCountMismatch)
+{
+    auto schema1 = TTableSchema({
+        TColumnSchema("foo", Int64()),
+    });
+
+    auto schema2 = TTableSchema({
+        TColumnSchema("foo", Int64()),
+        TColumnSchema("bar", String()),
+    });
+
+    EXPECT_FALSE(IsEqualIgnoringRequiredness(schema1, schema2));
+}
+
+TEST(TTableSchemaTest, EqualIgnoringRequirednessNameMismatch)
+{
+    auto schema1 = TTableSchema({
+        TColumnSchema("foo", Optional(Int64())),
+    });
+
+    auto schema2 = TTableSchema({
+        TColumnSchema("bar", Int64()),
+    });
+
+    EXPECT_FALSE(IsEqualIgnoringRequiredness(schema1, schema2));
+}
+
+TEST(TTableSchemaTest, EqualIgnoringRequirednessStrictMismatch)
+{
+    auto schema1 = TTableSchema({
+        TColumnSchema("foo", Optional(Int64())),
+    }, /*strict*/ true);
+
+    auto schema2 = TTableSchema({
+        TColumnSchema("foo", Int64()),
+    }, /*strict*/ false);
+
+    EXPECT_FALSE(IsEqualIgnoringRequiredness(schema1, schema2));
+}
+
+TEST(TTableSchemaTest, EqualIgnoringRequirednessUniqueKeysMismatch)
+{
+    auto schema1 = TTableSchema({
+        TColumnSchema("foo", Optional(Int64()), ESortOrder::Ascending),
+    }, /*strict*/ true, /*uniqueKeys*/ true);
+
+    auto schema2 = TTableSchema({
+        TColumnSchema("foo", Int64(), ESortOrder::Ascending),
+    }, /*strict*/ true, /*uniqueKeys*/ false);
+
+    EXPECT_FALSE(IsEqualIgnoringRequiredness(schema1, schema2));
+}
+
+TEST(TTableSchemaTest, EqualIgnoringRequirednessSortOrderMismatch)
+{
+    auto schema1 = TTableSchema({
+        TColumnSchema("foo", Optional(Int64()), ESortOrder::Ascending),
+    });
+
+    auto schema2 = TTableSchema({
+        TColumnSchema("foo", Int64()),
+    });
+
+    EXPECT_FALSE(IsEqualIgnoringRequiredness(schema1, schema2));
+}
+
+TEST(TTableSchemaTest, EqualIgnoringRequirednessMultipleColumnsMix)
+{
+    auto schema1 = TTableSchema({
+        TColumnSchema("k", Int64(), ESortOrder::Ascending),
+        TColumnSchema("v1", Optional(String())),
+        TColumnSchema("v2", Optional(Int64())),
+    }, /*strict*/ true, /*uniqueKeys*/ true);
+
+    auto schema2 = TTableSchema({
+        TColumnSchema("k", Optional(Int64()), ESortOrder::Ascending),
+        TColumnSchema("v1", String()),
+        TColumnSchema("v2", Int64()),
+    }, /*strict*/ true, /*uniqueKeys*/ true);
+
+    EXPECT_TRUE(schema1 != schema2);
+    EXPECT_TRUE(IsEqualIgnoringRequiredness(schema1, schema2));
+}
+
+TEST(TTableSchemaTest, EqualIgnoringRequirednessNestedOptionalDropsOnlyOuter)
+{
+    auto schema1 = TTableSchema({
+        TColumnSchema("foo", Optional(Optional(Int64()))),
+    });
+
+    auto schema2 = TTableSchema({
+        TColumnSchema("foo", Optional(Int64())),
+    });
+
+    // Only outer Optional is stripped: schema1 becomes Optional(Int64()), schema2 becomes Int64().
+    EXPECT_FALSE(IsEqualIgnoringRequiredness(schema1, schema2));
+
+    auto schema3 = TTableSchema({
+        TColumnSchema("foo", Optional(Optional(Int64()))),
+    });
+
+    EXPECT_TRUE(IsEqualIgnoringRequiredness(schema1, schema3));
+
+    auto schema4 = TTableSchema({
+        TColumnSchema("foo", Int64()),
+    });
+
+    EXPECT_TRUE(IsEqualIgnoringRequiredness(schema2, schema4));
+}
+
+TEST(TTableSchemaTest, EqualIgnoringRequirednessCompositeTypes)
+{
+    auto schema1 = TTableSchema({
+        TColumnSchema("foo", Optional(List(Int64()))),
+    });
+
+    auto schema2 = TTableSchema({
+        TColumnSchema("foo", List(Int64())),
+    });
+
+    EXPECT_TRUE(IsEqualIgnoringRequiredness(schema1, schema2));
+
+    auto schema3 = TTableSchema({
+        TColumnSchema("foo", List(Optional(Int64()))),
+    });
+
+    EXPECT_FALSE(IsEqualIgnoringRequiredness(schema1, schema3));
+}
+
+TEST(TTableSchemaTest, EqualIgnoringRequirednessDifferentInnerType)
+{
+    auto schema1 = TTableSchema({
+        TColumnSchema("foo", Optional(Int64())),
+    });
+
+    auto schema2 = TTableSchema({
+        TColumnSchema("foo", Optional(Uint64())),
+    });
+
+    EXPECT_FALSE(IsEqualIgnoringRequiredness(schema1, schema2));
 }
 
 TEST(TTableSchemaTest, ValidateTableSchemaNestedColumns)
@@ -570,17 +837,17 @@ TEST(TTableSchemaTest, ValidateTableSchemaNestedColumns)
 
 TEST(TTableSchemaTest, WithSystemColumns)
 {
-    const auto schema1 = TTableSchema({
-        TColumnSchema("foo", Int64()),
-    });
+    const TColumnSchema keyColumn("foo", Int64(), ESortOrder::Ascending);
+    const TColumnSchema tableIndexColumn(TableIndexColumnName, Optional(Int64()));
+    const TColumnSchema rowIndexColumn(RowIndexColumnName, Optional(Int64()));
+    const TColumnSchema rangeIndexColumn(RangeIndexColumnName, Optional(Int64()));
+    const auto schema1 = TTableSchema({keyColumn});
 
     const auto schema2Ptr = schema1.WithSystemColumns({
         .EnableRangeIndex = true,
     });
 
-    EXPECT_EQ(schema2Ptr->Columns().size(), 2u);
-    EXPECT_TRUE(schema2Ptr->FindColumn("foo"));
-    EXPECT_TRUE(schema2Ptr->FindColumn(RangeIndexColumnName));
+    EXPECT_EQ(*schema2Ptr, TTableSchema({keyColumn, rangeIndexColumn}));
 
     const auto schema3Ptr = schema1.WithSystemColumns({
         .EnableTableIndex = true,
@@ -588,17 +855,15 @@ TEST(TTableSchemaTest, WithSystemColumns)
         .EnableRangeIndex = true,
     });
 
-    EXPECT_EQ(schema3Ptr->Columns().size(), 4u);
-    EXPECT_TRUE(schema3Ptr->FindColumn("foo"));
-    EXPECT_TRUE(schema3Ptr->FindColumn(TableIndexColumnName));
-    EXPECT_TRUE(schema3Ptr->FindColumn(RowIndexColumnName));
-    EXPECT_TRUE(schema3Ptr->FindColumn(RangeIndexColumnName));
+    EXPECT_EQ(*schema3Ptr, TTableSchema({keyColumn, tableIndexColumn, rowIndexColumn, rangeIndexColumn}));
 
-    EXPECT_EQ(*schema3Ptr, *schema2Ptr->WithSystemColumns({
+    const auto schema4Ptr = schema2Ptr->WithSystemColumns({
         .EnableTableIndex = true,
         .EnableRowIndex = true,
         .EnableRangeIndex = true,
-    }));
+    });
+
+    EXPECT_EQ(*schema4Ptr, TTableSchema({keyColumn, rangeIndexColumn, tableIndexColumn, rowIndexColumn}));
 
     EXPECT_THROW_WITH_SUBSTRING(
         TTableSchema({

@@ -1,9 +1,20 @@
-YQL_UDF_TEST()
+YQL_UDF_MINITEST()
 
-DEPENDS(yql/essentials/udfs/common/datetime2)
+DEPENDS(
+    yql/essentials/udfs/common/datetime2/impl
+)
 
-TIMEOUT(600)
+IF (SANITIZER_TYPE)
+    TIMEOUT(1200)
+    SIZE(LARGE)
+    TAG(ya:fat)
+ELSE()
+    TIMEOUT(600)
+    SIZE(MEDIUM)
+ENDIF()
 
-SIZE(MEDIUM)
+DATA(
+    arcadia/yql/essentials/data/language/langver.json
+)
 
 END()

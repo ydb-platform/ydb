@@ -10,16 +10,26 @@
 #include <yql/essentials/minikql/mkql_block_map_join_utils.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/mkql_program_builder.h>
+#include <yql/essentials/utils/hash.h>
+#include <yql/essentials/utils/prefetch.h>
 
+#include <library/cpp/hyperloglog/hyperloglog.h>
+
+#include <util/digest/numeric.h>
 #include <util/generic/serialized_enum.h>
 
-namespace NKikimr {
-namespace NMiniKQL {
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <numeric>
+#include <span>
+#include <utility>
+
+namespace NKikimr::NMiniKQL {
 
 namespace {
 
 using TKeyItemsRef = TConstArrayRef<NYql::NUdf::TBlockItem>;
-using TKeyItemsMutableRef = TArrayRef<NYql::NUdf::TBlockItem>;
 
 size_t CalcMaxBlockLength(const TVector<TType*>& items) {
     return CalcBlockLen(std::accumulate(items.cbegin(), items.cend(), 0ULL,
@@ -59,8 +69,8 @@ public:
         const auto& pgBuilder = ctx.Builder->GetPgBuilder();
         MaxLength_ = CalcMaxBlockLength(outputItems);
         TBlockTypeHelper helper;
-        for (size_t i = 0; i < inputItems.size(); i++) {
-            TType* blockItemType = AS_TYPE(TBlockType, inputItems[i])->GetItemType();
+        for (const auto inputItem : inputItems) {
+            TType* blockItemType = AS_TYPE(TBlockType, inputItem)->GetItemType();
             Readers_.push_back(MakeBlockReader(TTypeInfoHelper(), blockItemType));
             Converters_.push_back(MakeBlockItemConverter(TTypeInfoHelper(), blockItemType, pgBuilder));
             Hashers_.push_back(helper.MakeHasher(blockItemType));
@@ -121,8 +131,8 @@ public:
 
         if (!rightColumns.empty()) {
             Y_ENSURE(LeftIOMap_.size() + rightColumns.size() == OutputWidth_);
-            for (size_t i = 0; i < rightColumns.size(); i++) {
-                AddItem(rightColumns[i], builderIndex++);
+            for (auto rightColumn : rightColumns) {
+                AddItem(rightColumn, builderIndex++);
             }
         } else {
             while (builderIndex < OutputWidth_) {
@@ -306,12 +316,11 @@ public:
         }
 
     private:
-        TRowIterator(const TBlockStorage* blockStorage)
+        explicit TRowIterator(const TBlockStorage* blockStorage)
             : BlockStorage_(blockStorage)
         {
         }
 
-    private:
         size_t CurrentBlockOffset_ = 0;
         size_t CurrentItemOffset_ = 0;
 
@@ -350,13 +359,16 @@ public:
     }
 
     bool FetchNextBlock() {
-        if (!ListIter_.Next(Block_)) {
-            IsFinished_ = true;
-            return false;
-        }
-        BlockItems_ = Block_.GetElements();
-
-        Y_ENSURE(!IsFinished_, "Got data on finished stream");
+        size_t blockSize;
+        do {
+            if (!ListIter_.Next(Block_)) {
+                IsFinished_ = true;
+                return false;
+            }
+            BlockItems_ = Block_.GetElements();
+            Y_ENSURE(!IsFinished_, "Got data on finished stream");
+            blockSize = ::GetBlockCount(BlockItems_[BlockLengthIndex_]);
+        } while (blockSize == 0);
 
         std::vector<arrow::Datum> blockColumns(Readers_.size());
         for (size_t i = 0; i < Readers_.size(); i++) {
@@ -374,7 +386,7 @@ public:
             }
         }
 
-        auto blockSize = ::GetBlockCount(BlockItems_[BlockLengthIndex_]);
+        Y_ENSURE(blockSize <= std::numeric_limits<size_t>::max() - RowCount_, "Block storage row count overflow");
         Data_.emplace_back(blockSize, std::move(blockColumns));
         RowCount_ += blockSize;
 
@@ -506,7 +518,6 @@ private:
         DependsOn(List_);
     }
 
-private:
     TVector<TType*> Types_;
     size_t BlockLengthIndex_ = 0;
 
@@ -518,211 +529,113 @@ private:
 class TBlockIndex: public TComputationValue<TBlockIndex> {
     using TBase = TComputationValue<TBlockIndex>;
 
-    struct TIndexNode {
-        TBlockStorage::TRowEntry Entry;
-        TIndexNode* Next;
-
-        TIndexNode() = delete;
-        TIndexNode(TBlockStorage::TRowEntry entry, TIndexNode* next = nullptr)
-            : Entry(entry)
-            , Next(next)
-        {
-        }
-    };
-
-    class TIndexMapValue {
-    public:
-        TIndexMapValue()
-            : Raw(0)
-        {
-        }
-
-        TIndexMapValue(TBlockStorage::TRowEntry entry) {
-            TIndexEntryUnion un;
-            un.Entry = entry;
-
-            Y_ENSURE(((un.Raw << 1) >> 1) == un.Raw);
-            Raw = (un.Raw << 1) | 1;
-        }
-
-        TIndexMapValue(TIndexNode* entryList)
-            : EntryList(entryList)
-        {
-        }
-
-        bool IsInplace() const {
-            return Raw & 1;
-        }
-
-        TIndexNode* GetList() const {
-            Y_ENSURE(!IsInplace());
-            return EntryList;
-        }
-
-        TBlockStorage::TRowEntry GetEntry() const {
-            Y_ENSURE(IsInplace());
-
-            TIndexEntryUnion un;
-            un.Raw = Raw >> 1;
-            return un.Entry;
-        }
-
-    private:
-        union TIndexEntryUnion {
-            TBlockStorage::TRowEntry Entry;
-            ui64 Raw;
-        };
-
-        union {
-            TIndexNode* EntryList;
-            ui64 Raw;
-        };
-    };
-
-    using TIndexMap = TRobinHoodHashFixedMap<
-        ui64,
-        TIndexMapValue,
-        std::equal_to<ui64>,
-        std::hash<ui64>,
-        TMKQLHugeAllocator<char>>;
-
-    static_assert(sizeof(TIndexMapValue) == 8);
-    static_assert(std::max(TIndexMap::GetCellSize(), static_cast<ui32>(sizeof(TIndexNode))) == BlockMapJoinIndexEntrySize);
+    using TIndexMap = TRobinHoodHashFixedMap<ui64, ui32, std::equal_to<>, std::hash<ui64>, TMKQLHugeAllocator<char>>;
+    using TBatchRequest = TRobinHoodBatchRequestItem<ui64>;
+    static_assert(TIndexMap::GetCellSize() == BlockMapJoinIndexEntrySize);
+    static constexpr ui32 EndOfChain = ui32{1} << BlockMapJoinOffsetBits;
+    static_assert(GetMaxSupportedBlockMapJoinRowCount() == EndOfChain);
 
 public:
+    template <bool SingleShot>
     class TIterator {
         friend class TBlockIndex;
 
-        enum class EIteratorType {
-            EMPTY,
-            INPLACE,
-            LIST
-        };
-
     public:
         TIterator() = default;
-
         TIterator(const TIterator&) = delete;
         TIterator& operator=(const TIterator&) = delete;
-
         TIterator(TIterator&& other) {
             *this = std::move(other);
         }
 
         TIterator& operator=(TIterator&& other) {
             if (this != &other) {
-                Type_ = other.Type_;
-                BlockIndex_ = other.BlockIndex_;
-                ItemsToLookup_ = std::move(other.ItemsToLookup_);
-
-                switch (Type_) {
-                    case EIteratorType::EMPTY:
-                        break;
-
-                    case EIteratorType::INPLACE:
-                        Entry_ = other.Entry_;
-                        EntryConsumed_ = other.EntryConsumed_;
-                        break;
-
-                    case EIteratorType::LIST:
-                        Node_ = other.Node_;
-                        break;
-                }
-
-                other.BlockIndex_ = nullptr;
+                BlockIndex_ = std::exchange(other.BlockIndex_, nullptr);
+                Row_ = other.Row_;
+                Entry_ = other.Entry_;
+                Empty_ = other.Empty_;
+                ItemsToLookup_ = other.ItemsToLookup_;
             }
             return *this;
         }
 
         TMaybe<TBlockStorage::TRowEntry> Next() {
             Y_ENSURE(IsValid());
-
-            switch (Type_) {
-                case EIteratorType::EMPTY:
-                    return Nothing();
-
-                case EIteratorType::INPLACE:
-                    if (EntryConsumed_) {
-                        return Nothing();
-                    }
-
-                    EntryConsumed_ = true;
-                    return BlockIndex_->IsKeyEquals(Entry_, ItemsToLookup_) ? TMaybe<TBlockStorage::TRowEntry>(Entry_) : Nothing();
-
-                case EIteratorType::LIST:
-                    for (; Node_ != nullptr; Node_ = Node_->Next) {
-                        if (BlockIndex_->IsKeyEquals(Node_->Entry, ItemsToLookup_)) {
-                            auto entry = Node_->Entry;
-                            Node_ = Node_->Next;
-                            return entry;
-                        }
-                    }
-
-                    return Nothing();
+            if (Empty_) {
+                return Nothing();
             }
+            const auto entry = Entry_;
+            if (SingleShot || BlockIndex_->Any_) {
+                Empty_ = true;
+            } else {
+                AdvanceRow();
+                SeekMatch();
+            }
+            return entry;
         }
 
         bool IsValid() const {
-            return BlockIndex_;
+            return BlockIndex_ != nullptr;
         }
-
         bool IsEmpty() const {
             Y_ENSURE(IsValid());
-
-            switch (Type_) {
-                case EIteratorType::EMPTY:
-                    return true;
-                case EIteratorType::INPLACE:
-                    return EntryConsumed_;
-                case EIteratorType::LIST:
-                    return Node_ == nullptr;
-            }
+            return Empty_;
         }
-
         void Reset() {
             *this = TIterator();
         }
 
     private:
-        TIterator(const TBlockIndex* blockIndex)
-            : Type_(EIteratorType::EMPTY)
-            , BlockIndex_(blockIndex)
+        explicit TIterator(const TBlockIndex* blockIndex)
+            : BlockIndex_(blockIndex)
         {
         }
 
-        TIterator(const TBlockIndex* blockIndex, TBlockStorage::TRowEntry entry, TKeyItemsRef itemsToLookup)
-            : Type_(EIteratorType::INPLACE)
-            , BlockIndex_(blockIndex)
-            , Entry_(entry)
-            , EntryConsumed_(false)
-            , ItemsToLookup_(std::move(itemsToLookup))
+        TIterator(const TBlockIndex* blockIndex, ui32 row, TKeyItemsRef items)
+            : BlockIndex_(blockIndex)
+            , Row_(row)
+            , Empty_(false)
+            , ItemsToLookup_(items)
         {
+            PrefetchNextRow();
+            SeekMatch();
         }
 
-        TIterator(const TBlockIndex* blockIndex, TIndexNode* node, TKeyItemsRef itemsToLookup)
-            : Type_(EIteratorType::LIST)
-            , BlockIndex_(blockIndex)
-            , Node_(node)
-            , ItemsToLookup_(std::move(itemsToLookup))
-        {
+        // IsEmpty is also used by semi/anti joins, so it must reflect actual key equality.
+        void SeekMatch() {
+            while (!Empty_) {
+                Entry_ = BlockIndex_->ResolveRow(Row_ & ~EndOfChain);
+                if (BlockIndex_->IsKeyEquals(Entry_, ItemsToLookup_)) {
+                    return;
+                }
+                AdvanceRow();
+            }
         }
 
-    private:
-        EIteratorType Type_;
+        void AdvanceRow() {
+            Empty_ = Row_ & EndOfChain;
+            if (!Empty_) {
+                Row_ = BlockIndex_->NextRows_[Row_];
+                PrefetchNextRow();
+            }
+        }
+
+        void PrefetchNextRow() const {
+            if constexpr (!SingleShot) {
+                if (!BlockIndex_->Any_ && !(Row_ & EndOfChain)) {
+                    NYql::PrefetchForRead(&BlockIndex_->NextRows_[Row_]);
+                }
+            }
+        }
+
         const TBlockIndex* BlockIndex_ = nullptr;
-
-        union {
-            TIndexNode* Node_;
-            struct {
-                TBlockStorage::TRowEntry Entry_;
-                bool EntryConsumed_;
-            };
-        };
-
+        // The top bit marks a terminal row; its link is never read.
+        ui32 Row_ = 0;
+        TBlockStorage::TRowEntry Entry_{};
+        bool Empty_ = true;
         TKeyItemsRef ItemsToLookup_;
     };
 
-public:
     TBlockIndex(
         TMemoryUsageInfo* memInfo,
         const TVector<ui32>& keyColumns,
@@ -741,105 +654,37 @@ public:
         if (Index_) {
             return;
         }
-
-        auto& blockStorage = *static_cast<TBlockStorage*>(BlockStorage_.GetResource());
-        Y_ENSURE(blockStorage.IsFinished(), "Index build should be done after all data has been read");
-
-        Index_ = std::make_unique<TIndexMap>(CalculateRHHashTableCapacity(blockStorage.GetRowCount()));
-        const size_t keyWidth = KeyColumns_.size();
-        for (size_t blockOffset = 0; blockOffset < blockStorage.GetBlockCount(); blockOffset++) {
-            const auto& block = blockStorage.GetBlock(blockOffset);
-            auto blockSize = block.Size;
-
-            std::array<TRobinHoodBatchRequestItem<ui64>, PrefetchBatchSize> insertBatch;
-            std::array<TBlockStorage::TRowEntry, PrefetchBatchSize> insertBatchEntries;
-            // Consumed synchronously below, so a local buffer suffices.
-            TVector<NYql::NUdf::TBlockItem> insertBatchKeyItems(PrefetchBatchSize * keyWidth);
-            ui32 insertBatchLen = 0;
-            auto keySlot = [&](size_t i) { return TKeyItemsMutableRef(&insertBatchKeyItems[i * keyWidth], keyWidth); };
-
-            auto processInsertBatch = [&]() {
-                Index_->BatchInsert({insertBatch.data(), insertBatchLen}, [&](size_t i, TIndexMap::iterator iter, bool isNew) {
-                    auto valuePtr = Index_->GetMutablePayloadPtr(iter);
-                    if (isNew) {
-                        // Store single entry inplace
-                        WriteUnaligned<TIndexMapValue>(valuePtr, TIndexMapValue(insertBatchEntries[i]));
-                        Index_->CheckGrow();
-                    } else {
-                        if (Any_ && ContainsKey(ReadUnaligned<TIndexMapValue>(valuePtr), keySlot(i))) {
-                            return;
-                        }
-
-                        auto currentValue = ReadUnaligned<TIndexMapValue>(valuePtr);
-                        // Store as list
-                        if (currentValue.IsInplace()) {
-                            WriteUnaligned<TIndexMapValue>(valuePtr, TIndexMapValue(InsertIndexNode(currentValue.GetEntry())));
-                            currentValue = ReadUnaligned<TIndexMapValue>(valuePtr);
-                        }
-
-                        WriteUnaligned<TIndexMapValue>(valuePtr, TIndexMapValue(InsertIndexNode(insertBatchEntries[i], currentValue.GetList())));
-                    }
-                });
-            };
-
-            Y_ENSURE(blockOffset <= std::numeric_limits<ui32>::max());
-            Y_ENSURE(blockSize <= std::numeric_limits<ui32>::max());
-            for (size_t itemOffset = 0; itemOffset < blockSize; itemOffset++) {
-                auto keyHash = GetKey(block, itemOffset, keySlot(insertBatchLen));
-                if (!keyHash) {
-                    continue;
-                }
-
-                insertBatchEntries[insertBatchLen] = TBlockStorage::TRowEntry(blockOffset, itemOffset);
-                insertBatch[insertBatchLen].ConstructKey(*keyHash);
-                insertBatchLen++;
-
-                if (insertBatchLen == PrefetchBatchSize) {
-                    processInsertBatch();
-                    insertBatchLen = 0;
-                }
-            }
-
-            if (insertBatchLen > 0) {
-                processInsertBatch();
-            }
+        const auto& storage = Storage();
+        Y_ENSURE(storage.IsFinished(), "Index build should be done after all data has been read");
+        Y_ENSURE(storage.GetRowCount() <= GetMaxSupportedBlockMapJoinRowCount(), "Block map join dictionary exceeds row limit " << GetMaxSupportedBlockMapJoinRowCount());
+        BuildBlockStarts();
+        const size_t capacity = EstimateCapacity();
+        Index_ = std::make_unique<TIndexMap>(CalculateRHHashTableCapacity(capacity));
+        if (!InsertBlocks()) {
+            // Release the underestimated table before allocating its replacement to avoid a growth memory peak.
+            Index_.reset();
+            Index_ = std::make_unique<TIndexMap>(CalculateRHHashTableCapacity(storage.GetRowCount()));
+            // Reachable duplicate links are rewritten on insertion; terminal rows never read stale links.
+            Y_ENSURE(InsertBlocks(), "Block map join index exceeds capacity sized for dictionary rows");
         }
     }
 
-    template <typename TGetKey>
-    void BatchLookup(size_t batchSize, std::array<TIterator, PrefetchBatchSize>& iterators, TGetKey&& getKey) {
+    template <bool SingleShot, typename TGetKey>
+    void BatchLookup(size_t batchSize, std::array<TIterator<SingleShot>, PrefetchBatchSize>& iterators, TGetKey&& getKey) {
         Y_ENSURE(batchSize <= PrefetchBatchSize);
-
-        std::array<TRobinHoodBatchRequestItem<ui64>, PrefetchBatchSize> lookupBatch;
+        std::array<TBatchRequest, PrefetchBatchSize> batch;
         std::array<TKeyItemsRef, PrefetchBatchSize> itemsBatch;
-        std::array<bool, PrefetchBatchSize> notNullBatch = {};
-
-        for (size_t i = 0; i < batchSize; i++) {
-            const auto& [items, keyHash] = getKey(i);
-            if (!keyHash) {
-                lookupBatch[i].ConstructKey(0);
-                continue;
-            }
-
-            notNullBatch[i] = true;
-            lookupBatch[i].ConstructKey(*keyHash);
+        std::array<bool, PrefetchBatchSize> notNull{};
+        for (size_t i = 0; i < batchSize; ++i) {
+            const auto [items, hash] = getKey(i);
+            notNull[i] = hash.Defined();
+            batch[i].ConstructKey(hash.GetOrElse(0));
             itemsBatch[i] = items;
         }
-
-        Index_->BatchLookup({lookupBatch.data(), batchSize}, [&](size_t i, TIndexMap::iterator iter) {
-            if (!notNullBatch[i] || !iter) {
-                // Empty iterator
-                iterators[i] = TIterator(this);
-                return;
-            }
-
-            const auto* valuePtr = Index_->GetPayloadPtr(iter);
-            const TIndexMapValue value = ReadUnaligned<TIndexMapValue>(valuePtr);
-            if (value.IsInplace()) {
-                iterators[i] = TIterator(this, value.GetEntry(), std::move(itemsBatch[i]));
-            } else {
-                iterators[i] = TIterator(this, value.GetList(), std::move(itemsBatch[i]));
-            }
+        Index_->BatchLookup({batch.data(), batchSize}, [&](size_t index, TIndexMap::iterator slot) {
+            iterators[index] = notNull[index] && slot
+                                   ? TIterator<SingleShot>(this, ReadUnaligned<ui32>(Index_->GetPayloadPtr(slot)), itemsBatch[index])
+                                   : TIterator<SingleShot>(this);
         });
     }
 
@@ -862,42 +707,144 @@ public:
     }
 
 private:
-    TMaybe<ui64> GetKey(const TBlockStorage::TBlock& block, size_t offset, TKeyItemsMutableRef keyItems) const {
+    TMaybe<ui64> GetKey(const TBlockStorage::TBlock& block, size_t offset) const {
         auto& blockStorage = *static_cast<TBlockStorage*>(BlockStorage_.GetResource());
 
         ui64 keyHash = 0;
-        for (size_t i = 0; i < KeyColumns_.size(); i++) {
-            const ui32 keyColumn = KeyColumns_[i];
+        for (const ui32 keyColumn : KeyColumns_) {
             auto item = blockStorage.GetItemFromBlock(block, keyColumn, offset);
             if (!item) {
                 return {};
             }
 
             keyHash = CombineHashes(keyHash, blockStorage.GetItemHashers()[keyColumn]->Hash(item));
-            keyItems[i] = item;
         }
 
         return keyHash;
     }
 
-    TIndexNode* InsertIndexNode(TBlockStorage::TRowEntry entry, TIndexNode* currentHead = nullptr) {
-        return &IndexNodes_.emplace_back(entry, currentHead);
+    const TBlockStorage& Storage() const {
+        return *static_cast<const TBlockStorage*>(BlockStorage_.GetResource());
     }
 
-    bool ContainsKey(const TIndexMapValue& chain, TKeyItemsRef keyItems) const {
-        if (chain.IsInplace()) {
-            return IsKeyEquals(chain.GetEntry(), keyItems);
-        } else {
-            for (TIndexNode* node = chain.GetList(); node != nullptr; node = node->Next) {
-                if (IsKeyEquals(node->Entry, keyItems)) {
-                    return true;
+    void BuildBlockStarts() {
+        const auto& storage = Storage();
+        Y_ENSURE(storage.GetBlockCount() <= std::numeric_limits<ui32>::max(), "Too many dictionary blocks");
+        BlockStarts_.resize(storage.GetBlockCount());
+        ui64 start = 0;
+        for (size_t block = 0; block < storage.GetBlockCount(); ++block) {
+            const auto blockSize = storage.GetBlock(block).Size;
+            Y_ENSURE(blockSize <= GetMaxSupportedBlockMapJoinRowCount() - start,
+                     "Block map join dictionary exceeds row limit " << GetMaxSupportedBlockMapJoinRowCount());
+            // Stored blocks are nonempty, so each start fits below the row limit.
+            BlockStarts_[block] = static_cast<ui32>(start);
+            start += blockSize;
+        }
+    }
+
+    TBlockStorage::TRowEntry ResolveRow(ui32 row) const {
+        const auto end = std::upper_bound(BlockStarts_.begin(), BlockStarts_.end(), row);
+        const size_t block = end - BlockStarts_.begin() - 1;
+        return {static_cast<ui32>(block), static_cast<ui32>(row - BlockStarts_[block])};
+    }
+
+    size_t EstimateCapacity() const {
+        const auto& storage = Storage();
+        if (!RHHashTableNeedsGrow(storage.GetRowCount(), CalculateRHHashTableCapacity(1))) {
+            return storage.GetRowCount();
+        }
+        // Precision 14 gives about 0.8% standard error; 5% headroom limits growth risk.
+        constexpr unsigned Precision = 14;
+        constexpr size_t MarginDivisor = 20;
+        auto counter = THyperLogLogWithAlloc<TMKQLAllocator<ui8>>::Create(Precision);
+        for (size_t blockOffset = 0; blockOffset < storage.GetBlockCount(); ++blockOffset) {
+            const auto& block = storage.GetBlock(blockOffset);
+            for (size_t row = 0; row < block.Size; ++row) {
+                if (const auto hash = GetKey(block, row)) {
+                    // The current Arrow integer hasher uses std::hash (identity on our
+                    // 64-bit platform); combining a single key only XORs it with a constant.
+                    // HLL needs well-distributed bits and does not hash internally, so remix here.
+                    counter.Update(NYql::SplitMix(*hash));
                 }
-
-                node = node->Next;
             }
+        }
+        const size_t estimate = counter.Estimate();
+        // BatchInsert reserves room for a whole batch even when its hashes already exist.
+        return std::min(storage.GetRowCount(), estimate + (estimate + MarginDivisor - 1) / MarginDivisor + PrefetchBatchSize);
+    }
 
+    bool InsertBlocks() {
+        const auto& storage = Storage();
+        if (Any_) {
+            // Keep the first dictionary row for each full key.
+            for (size_t block = 0; block < storage.GetBlockCount(); ++block) {
+                if (!InsertBlock<true>(block)) {
+                    return false;
+                }
+            }
+        } else {
+            // Prepending in reverse input order makes duplicate iteration follow dictionary order.
+            for (size_t block = storage.GetBlockCount(); block > 0; --block) {
+                if (!InsertBlock<false>(block - 1)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    template <bool Any>
+    bool InsertBlock(size_t blockOffset) {
+        const auto& block = Storage().GetBlock(blockOffset);
+        std::array<TBatchRequest, PrefetchBatchSize> batch;
+        std::array<ui32, PrefetchBatchSize> rows;
+        TVector<NUdf::TBlockItem> keyItems(Any ? KeyColumns_.size() : 0);
+        size_t count = 0;
+        for (size_t index = 0; index < block.Size; ++index) {
+            const size_t row = Any ? index : block.Size - index - 1;
+            if (const auto hash = GetKey(block, row)) {
+                batch[count].ConstructKey(*hash);
+                rows[count] = static_cast<ui32>(BlockStarts_[blockOffset] + row);
+                if (++count == batch.size()) {
+                    if (!InsertBatch<Any>({batch.data(), count}, rows, blockOffset, keyItems)) {
+                        return false;
+                    }
+                    count = 0;
+                }
+            }
+        }
+        return InsertBatch<Any>({batch.data(), count}, rows, blockOffset, keyItems);
+    }
+
+    template <bool Any>
+    bool InsertBatch(std::span<TBatchRequest> batch, const std::array<ui32, PrefetchBatchSize>& rows,
+                     size_t blockOffset, TArrayRef<NUdf::TBlockItem> keyItems) {
+        // Match BatchInsert's conservative growth check, even when the batch contains duplicate hashes.
+        if (RHHashTableNeedsGrow(Index_->GetSize() + batch.size(), Index_->GetCapacity())) {
             return false;
         }
+        Index_->BatchInsert(batch, [&](size_t index, TIndexMap::iterator slot, bool isNew) {
+            auto* payload = Index_->GetMutablePayloadPtr(slot);
+            const ui32 row = rows[index];
+            if (!isNew) {
+                if constexpr (Any) {
+                    const auto& storage = Storage();
+                    const auto& block = storage.GetBlock(blockOffset);
+                    for (size_t column = 0; column < KeyColumns_.size(); ++column) {
+                        keyItems[column] = storage.GetItemFromBlock(block, KeyColumns_[column], row - BlockStarts_[blockOffset]);
+                    }
+                    if (!TIterator<true>(this, ReadUnaligned<ui32>(payload), keyItems).IsEmpty()) {
+                        return;
+                    }
+                }
+                if (NextRows_.empty()) {
+                    NextRows_.resize(Storage().GetRowCount());
+                }
+                NextRows_[row] = ReadUnaligned<ui32>(payload);
+            }
+            WriteUnaligned<ui32>(payload, row | (ui32(isNew) << BlockMapJoinOffsetBits));
+        });
+        return true;
     }
 
     NUdf::TStringRef GetResourceTag() const override {
@@ -908,12 +855,13 @@ private:
         return this;
     }
 
-private:
     const TVector<ui32>& KeyColumns_;
     NUdf::TUnboxedValue BlockStorage_;
 
     std::unique_ptr<TIndexMap> Index_;
-    std::deque<TIndexNode> IndexNodes_;
+    // Links carry the same terminal bit as index payloads; terminal rows need no link.
+    TVector<ui32, TMKQLAllocator<ui32>> NextRows_;
+    TVector<ui32, TMKQLAllocator<ui32>> BlockStarts_;
 
     const bool Any_;
     const TStringBuf ResourceTag_;
@@ -950,7 +898,6 @@ private:
         DependsOn(BlockStorage_);
     }
 
-private:
     const TVector<ui32> KeyColumns_;
     IComputationNode* const BlockStorage_;
     const bool Any_;
@@ -967,11 +914,11 @@ class TBlockMapJoinCoreWraper: public TMutableComputationNode<TBlockMapJoinCoreW
 public:
     TBlockMapJoinCoreWraper(
         TComputationMutables& mutables,
-        const TVector<TType*>&& resultItemTypes,
-        const TVector<TType*>&& leftItemTypes,
-        const TVector<ui32>&& leftKeyColumns,
-        const TVector<ui32>&& leftIOMap,
-        const TVector<ui32>&& rightIOMap,
+        TVector<TType*>&& resultItemTypes,
+        TVector<TType*>&& leftItemTypes,
+        TVector<ui32>&& leftKeyColumns,
+        TVector<ui32>&& leftIOMap,
+        TVector<ui32>&& rightIOMap,
         IComputationNode* leftStream,
         IComputationNode* rightBlockIndex)
         : TBaseComputation(mutables, EValueRepresentation::Boxed)
@@ -994,6 +941,7 @@ public:
             ResultItemTypes_);
 
         return ctx.HolderFactory.Create<TStreamValue>(ctx.HolderFactory,
+                                                      ResultItemTypes_.size(),
                                                       std::move(joinState),
                                                       LeftKeyColumns_,
                                                       RightIOMap_,
@@ -1003,20 +951,21 @@ public:
     }
 
 private:
-    class TStreamValue: public TComputationValue<TStreamValue> {
-        using TBase = TComputationValue<TStreamValue>;
+    class TStreamValue: public TBlockStreamValue<TStreamValue> {
+        using TBase = TBlockStreamValue<TStreamValue>;
 
     public:
         TStreamValue(
             TMemoryUsageInfo* memInfo,
             const THolderFactory& holderFactory,
+            size_t outputWidth,
             NUdf::TUnboxedValue&& joinState,
             const TVector<ui32>& leftKeyColumns,
             const TVector<ui32>& rightIOMap,
             NUdf::TUnboxedValue&& leftStream,
             NUdf::TUnboxedValue&& rightBlockIndex,
             NYql::EDatumValidationMode validationMode)
-            : TBase(memInfo)
+            : TBase(memInfo, holderFactory, outputWidth)
             , JoinState_(joinState)
             , LeftKeyColumns_(leftKeyColumns)
             , RightIOMap_(rightIOMap)
@@ -1028,8 +977,7 @@ private:
             LookupBatchKeyItems_.resize(PrefetchBatchSize * LeftKeyColumns_.size());
         }
 
-    private:
-        NUdf::EFetchStatus WideFetch(NUdf::TUnboxedValue* output, ui32 width) {
+        NUdf::EFetchStatus DoWideFetch(NUdf::TUnboxedValue* output, ui32 width) {
             auto& joinState = *static_cast<TJoinState*>(JoinState_.AsBoxed().Get());
             auto& indexState = *static_cast<TIndexState*>(RightBlockIndex_.GetResource());
             auto& storageState = *static_cast<TStorageState*>(indexState.GetBlockStorage().GetResource());
@@ -1139,6 +1087,7 @@ private:
             return TKeyItemsRef(slot, keyWidth);
         }
 
+    private:
         NUdf::TUnboxedValue JoinState_;
 
         const TVector<ui32>& LeftKeyColumns_;
@@ -1146,7 +1095,7 @@ private:
         const TVector<ui32>& RightIOMap_;
         bool RightInputConsumed_ = false;
 
-        std::array<typename TIndexState::TIterator, PrefetchBatchSize> LookupBatchIterators_;
+        std::array<TIndexState::TIterator<WithoutRight>, PrefetchBatchSize> LookupBatchIterators_;
         // Backs the lookup iterators' key views; reused per batch, which is safe only
         // because a batch is fully drained before the next BatchLookup overwrites it.
         TVector<NYql::NUdf::TBlockItem> LookupBatchKeyItems_;
@@ -1165,7 +1114,6 @@ private:
         this->DependsOn(RightBlockIndex_);
     }
 
-private:
     const TVector<TType*> ResultItemTypes_;
 
     const TVector<TType*> LeftItemTypes_;
@@ -1188,10 +1136,10 @@ class TBlockCrossJoinCoreWraper: public TMutableComputationNode<TBlockCrossJoinC
 public:
     TBlockCrossJoinCoreWraper(
         TComputationMutables& mutables,
-        const TVector<TType*>&& resultItemTypes,
-        const TVector<TType*>&& leftItemTypes,
-        const TVector<ui32>&& leftIOMap,
-        const TVector<ui32>&& rightIOMap,
+        TVector<TType*>&& resultItemTypes,
+        TVector<TType*>&& leftItemTypes,
+        TVector<ui32>&& leftIOMap,
+        TVector<ui32>&& rightIOMap,
         IComputationNode* leftStream,
         IComputationNode* rightBlockStorage)
         : TBaseComputation(mutables, EValueRepresentation::Boxed)
@@ -1213,7 +1161,8 @@ public:
             ResultItemTypes_);
 
         return ctx.HolderFactory.Create<TStreamValue>(ctx.HolderFactory,
-                                                      std::move(joinState),
+                                                      ResultItemTypes_.size(),
+                                                      joinState,
                                                       RightIOMap_,
                                                       std::move(LeftStream_->GetValue(ctx)),
                                                       std::move(RightBlockStorage_->GetValue(ctx)),
@@ -1221,19 +1170,20 @@ public:
     }
 
 private:
-    class TStreamValue: public TComputationValue<TStreamValue> {
-        using TBase = TComputationValue<TStreamValue>;
+    class TStreamValue: public TBlockStreamValue<TStreamValue> {
+        using TBase = TBlockStreamValue<TStreamValue>;
 
     public:
         TStreamValue(
             TMemoryUsageInfo* memInfo,
             const THolderFactory& holderFactory,
+            size_t outputWidth,
             NUdf::TUnboxedValue&& joinState,
             const TVector<ui32>& rightIOMap,
             NUdf::TUnboxedValue&& leftStream,
             NUdf::TUnboxedValue&& rightBlockStorage,
             NYql::EDatumValidationMode validationMode)
-            : TBase(memInfo)
+            : TBase(memInfo, holderFactory, outputWidth)
             , JoinState_(joinState)
             , RightIOMap_(rightIOMap)
             , LeftStream_(leftStream)
@@ -1243,8 +1193,7 @@ private:
         {
         }
 
-    private:
-        NUdf::EFetchStatus WideFetch(NUdf::TUnboxedValue* output, ui32 width) {
+        NUdf::EFetchStatus DoWideFetch(NUdf::TUnboxedValue* output, ui32 width) {
             auto& joinState = *static_cast<TJoinState*>(JoinState_.AsBoxed().Get());
             auto& storageState = *static_cast<TStorageState*>(RightBlockStorage_.GetResource());
 
@@ -1307,6 +1256,7 @@ private:
             return NUdf::EFetchStatus::Ok;
         }
 
+    private:
         NUdf::TUnboxedValue JoinState_;
 
         const TVector<ui32>& RightIOMap_;
@@ -1326,7 +1276,6 @@ private:
         this->DependsOn(RightBlockStorage_);
     }
 
-private:
     const TVector<TType*> ResultItemTypes_;
 
     const TVector<TType*> LeftItemTypes_;
@@ -1416,8 +1365,8 @@ IComputationNode* WrapBlockMapJoinCore(TCallable& callable, const TComputationNo
     MKQL_ENSURE(joinStreamType->GetItemType()->IsMulti(),
                 "Expected Multi as a resulting item type");
     const auto joinComponents = GetWideComponents(joinStreamType);
-    MKQL_ENSURE(joinComponents.size() > 0, "Expected at least one column");
-    const TVector<TType*> joinItems(joinComponents.cbegin(), joinComponents.cend());
+    MKQL_ENSURE(!joinComponents.empty(), "Expected at least one column");
+    TVector<TType*> joinItems(joinComponents.cbegin(), joinComponents.cend());
 
     const auto leftType = callable.GetInput(0).GetStaticType();
     MKQL_ENSURE(leftType->IsStream(), "Expected WideStream as a left stream");
@@ -1425,8 +1374,8 @@ IComputationNode* WrapBlockMapJoinCore(TCallable& callable, const TComputationNo
     MKQL_ENSURE(leftStreamType->GetItemType()->IsMulti(),
                 "Expected Multi as a left stream item type");
     const auto leftStreamComponents = GetWideComponents(leftStreamType);
-    MKQL_ENSURE(leftStreamComponents.size() > 0, "Expected at least one column");
-    const TVector<TType*> leftStreamItems(leftStreamComponents.cbegin(), leftStreamComponents.cend());
+    MKQL_ENSURE(!leftStreamComponents.empty(), "Expected at least one column");
+    TVector<TType*> leftStreamItems(leftStreamComponents.cbegin(), leftStreamComponents.cend());
 
     const auto joinKindNode = callable.GetInput(3);
     const auto rawKind = AS_VALUE(TDataLiteral, joinKindNode)->AsValue().Get<ui32>();
@@ -1567,5 +1516,4 @@ IComputationNode* WrapBlockMapJoinCore(TCallable& callable, const TComputationNo
 #undef JOIN_WRAPPER
 }
 
-} // namespace NMiniKQL
-} // namespace NKikimr
+} // namespace NKikimr::NMiniKQL

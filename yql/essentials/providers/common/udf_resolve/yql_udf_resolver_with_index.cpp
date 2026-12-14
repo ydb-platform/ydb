@@ -28,7 +28,6 @@ class TUdfResolverWithIndex: public IUdfResolver {
     public:
         using TPtr = TIntrusivePtr<TResourceFile>;
 
-    public:
         TResourceFile(TString alias, const TVector<TString>& modules, TFileLinkPtr link)
             : Link(std::move(link))
         {
@@ -50,7 +49,6 @@ class TUdfResolverWithIndex: public IUdfResolver {
             return MakeIntrusive<TResourceFile>(std::move(alias), TVector<TString>(modules.begin(), modules.end()), std::move(link));
         }
 
-    public:
         TFileLinkPtr Link;
         TUserDataBlock Block;
         TImport Import;
@@ -84,7 +82,8 @@ public:
     }
 
     bool LoadMetadata(const TVector<TImport*>& imports, const TVector<TFunction*>& functions,
-                      TExprContext& ctx, NUdf::ELogLevel logLevel, THoldingFileStorage& storage) const override {
+                      TExprContext& ctx, NUdf::ELogLevel logLevel, THoldingFileStorage& storage,
+                      const NUdf::ISecureParamsProvider* secureParamsProvider) const override {
         with_lock (Lock_) {
             bool hasErrors = false;
             THashSet<TString> requiredModules;
@@ -111,7 +110,7 @@ public:
 
             fallbackImports.insert(fallbackImports.end(), additionalImports.begin(), additionalImports.end());
 
-            return Fallback_->LoadMetadata(fallbackImports, fallbackFunctions, ctx, logLevel, storage) && !hasErrors;
+            return Fallback_->LoadMetadata(fallbackImports, fallbackFunctions, ctx, logLevel, storage, secureParamsProvider) && !hasErrors;
         }
     }
 
@@ -277,7 +276,6 @@ private:
         return file;
     }
 
-private:
     mutable TMutex Lock_;
     const TUdfIndex::TPtr UdfIndex_;
     const IUdfResolver::TPtr Fallback_;

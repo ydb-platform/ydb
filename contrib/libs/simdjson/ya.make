@@ -5,14 +5,15 @@ LIBRARY()
 LICENSE(
     Apache-2.0 AND
     BSD-3-Clause AND
+    BSL-1.0 AND
     MIT
 )
 
 LICENSE_TEXTS(.yandex_meta/licenses.list.txt)
 
-VERSION(4.6.4)
+VERSION(5.4.1)
 
-ORIGINAL_SOURCE(https://github.com/simdjson/simdjson/archive/v4.6.4.tar.gz)
+ORIGINAL_SOURCE(https://github.com/simdjson/simdjson/archive/v5.4.1.tar.gz)
 
 ADDINCL(
     GLOBAL contrib/libs/simdjson/include
@@ -25,7 +26,6 @@ NO_UTIL()
 
 CFLAGS(
     -DSIMDJSON_AVX512_ALLOWED=1
-    -DSIMDJSON_DEVELOPMENT_CHECKS
     -DSIMDJSON_UTF8VALIDATION=1
 )
 

@@ -8,6 +8,7 @@
 #include <ydb/core/base/location.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/core/testlib/test_client.h>
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/core/driver_lib/cli_config_base/config_base.h>
 
 #include <ydb/public/api/grpc/ydb_scheme_v1.grpc.pb.h>
@@ -53,9 +54,11 @@ struct TKikimrServerForTestNodeRegistration : TBasicKikimrWithGrpcAndRootSchema<
         bool EnforceUserToken = false;
         bool EnforceCheckUserToken = false; // Takes effect when EnforceUserToken = false
         bool EnableDynamicNodeAuth = false;
+        bool EnableClientCertificateRequired = false;
         bool EnableWrongIdentity = false;
         bool SetNodeAuthValues = false;
         std::vector<TString> RegisterNodeAllowedSids = {"DefaultClientAuth@cert", BUILTIN_ACL_ROOT};
+        bool EnableRelativePaths = false;
     };
 
     TKikimrServerForTestNodeRegistration(const TServerInitialization& serverInitialization)
@@ -65,6 +68,7 @@ struct TKikimrServerForTestNodeRegistration : TBasicKikimrWithGrpcAndRootSchema<
 private:
     static NKikimrConfig::TAppConfig GetAppConfig(const TServerInitialization& serverInitialization) {
         auto config = NKikimrConfig::TAppConfig();
+        config.MutableFeatureFlags()->SetEnableRelativePaths(serverInitialization.EnableRelativePaths);
 
         auto& securityConfig = *config.MutableDomainsConfig()->MutableSecurityConfig();
         if (serverInitialization.EnforceUserToken) {
@@ -76,6 +80,11 @@ private:
         if (serverInitialization.EnableDynamicNodeAuth) {
             config.MutableClientCertificateAuthorization()->SetRequestClientCertificate(true);
             // config.MutableFeatureFlags()->SetEnableDynamicNodeAuthorization(true);
+        }
+        if (serverInitialization.EnableClientCertificateRequired) {
+            auto* clientCertificateAuthorization = config.MutableClientCertificateAuthorization();
+            clientCertificateAuthorization->SetRequestClientCertificate(true);
+            clientCertificateAuthorization->SetClientCertificateRequired(true);
         }
 
         std::vector<TString> tmpRegisterNodeAllowedSids(serverInitialization.RegisterNodeAllowedSids);
@@ -165,6 +174,34 @@ void CheckAccessDenied(const NDiscovery::TNodeRegistrationResult& result, const 
 void CheckAccessDeniedRegisterNode(const NDiscovery::TNodeRegistrationResult& result, const TString& expectedError) {
     UNIT_ASSERT_C(!result.IsSuccess(), result.GetIssues().ToOneLineString());
     UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToOneLineString(), expectedError);
+}
+
+Y_UNIT_TEST_TWIN(DatabasePathKeepsLegacySemantics, enableRelativePaths) {
+    TKikimrServerForTestNodeRegistration server({.EnableRelativePaths = enableRelativePaths});
+    TDriverConfig config;
+    config.UseSecureConnection(TKikimrTestWithAuthAndSsl::GetCACertAndKey().Certificate.c_str())
+        .SetDatabase("Root")
+        .SetEndpoint(TStringBuilder() << "localhost:" << server.GetPort())
+        .SetAuthToken(BUILTIN_ACL_ROOT);
+    TDriver driver(config);
+    NDiscovery::TDiscoveryClient client(driver);
+
+    auto absoluteSettings = GetNodeRegistrationSettings();
+    absoluteSettings.Path("/Root");
+    auto absolute = client.NodeRegistration(absoluteSettings).GetValueSync();
+    CheckGood(absolute);
+    UNIT_ASSERT_VALUES_EQUAL(absolute.GetDomainPath(), "Root");
+
+    auto relativeSettings = GetNodeRegistrationSettings();
+    relativeSettings.Path("Root");
+    auto relative = client.NodeRegistration(relativeSettings).GetValueSync();
+    CheckGood(relative);
+    UNIT_ASSERT_VALUES_EQUAL(relative.GetScopeTabletId(), absolute.GetScopeTabletId());
+    UNIT_ASSERT_VALUES_EQUAL(relative.GetScopePathId(), absolute.GetScopePathId());
+    UNIT_ASSERT_VALUES_EQUAL(relative.GetDomainPath(), "Root");
+    CheckGood(client.NodeRegistration(GetNodeRegistrationSettings()).GetValueSync());
+    CheckGood(RegisterNode(config.SetDatabase("/Root")));
+    driver.Stop(true);
 }
 
 Y_UNIT_TEST(ServerWithCertVerification_ClientWithCorrectCerts_EmptyAllowedSids) {
@@ -897,6 +934,73 @@ Y_UNIT_TEST(ServerWithoutCertVerification_ClientDoesNotProvideClientCerts) {
         CheckAccessDeniedRegisterNode(RegisterNode(config.SetAuthToken("wrong_token")), "Cannot authorize node. Access denied");
 
     }
+}
+
+Y_UNIT_TEST(ServerWithClientCertificateRequired_ClientDoesNotProvideClientCerts) {
+    const TCertAndKey& caCert = TKikimrTestWithAuthAndSsl::GetCACertAndKey();
+    const TString expectedTransportError = "connections to all backends failing";
+    {
+        TKikimrServerForTestNodeRegistration server({
+            .EnforceUserToken = true,
+            .EnableClientCertificateRequired = true,
+        });
+        ui16 grpc = server.GetPort();
+        TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + server.ServerSettings->DomainName;
+
+        SetLogPriority(server);
+
+        TDriverConfig config;
+        config.UseSecureConnection(caCert.Certificate.c_str())
+            .SetDatabase(database)
+            .SetEndpoint(location);
+
+        CheckAccessDenied(RegisterNode(config), expectedTransportError);
+        CheckAccessDenied(RegisterNode(config.SetAuthToken(BUILTIN_ACL_ROOT)), expectedTransportError);
+        CheckAccessDenied(RegisterNode(config.SetAuthToken("wrong_token")), expectedTransportError);
+    }
+    {
+        TKikimrServerForTestNodeRegistration serverDoesNotRequireToken({
+            .EnforceUserToken = false,
+            .EnableClientCertificateRequired = true,
+        });
+        ui16 grpc = serverDoesNotRequireToken.GetPort();
+        TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + serverDoesNotRequireToken.ServerSettings->DomainName;
+
+        SetLogPriority(serverDoesNotRequireToken);
+
+        TDriverConfig config;
+        config.UseSecureConnection(caCert.Certificate.c_str())
+            .SetDatabase(database)
+            .SetEndpoint(location);
+
+        CheckAccessDenied(RegisterNode(config), expectedTransportError);
+        CheckAccessDenied(RegisterNode(config.SetAuthToken(BUILTIN_ACL_ROOT)), expectedTransportError);
+        CheckAccessDenied(RegisterNode(config.SetAuthToken("wrong_token")), expectedTransportError);
+    }
+}
+
+Y_UNIT_TEST(ServerWithClientCertificateRequired_ClientProvidesClientCerts) {
+    const TCertAndKey& caCert = TKikimrTestWithAuthAndSsl::GetCACertAndKey();
+    const TCertAndKey clientServerCert = GenerateSignedCert(caCert, TProps::AsClientServer());
+    TKikimrServerForTestNodeRegistration server({
+        .EnableClientCertificateRequired = true,
+    });
+    ui16 grpc = server.GetPort();
+    TString location = TStringBuilder() << "localhost:" << grpc;
+    const TString database = "/" + server.ServerSettings->DomainName;
+
+    SetLogPriority(server);
+
+    TDriverConfig config;
+    config.UseSecureConnection(caCert.Certificate.c_str())
+        .UseClientCertificate(clientServerCert.Certificate.c_str(), clientServerCert.PrivateKey.c_str())
+        .SetDatabase(database)
+        .SetEndpoint(location);
+
+    CheckGood(RegisterNode(config));
+    CheckGood(RegisterNode(config.SetAuthToken(BUILTIN_ACL_ROOT)));
 }
 
 Y_UNIT_TEST(ServerWithCertVerification_AuthNotRequired) {

@@ -7,9 +7,54 @@
 
 #include <util/generic/guid.h>
 
+#include <initializer_list>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+
 namespace NYdb::inline Dev::NTopic {
 
 static const std::string DRIVER_IS_STOPPING_DESCRIPTION = "Driver is stopping";
+
+namespace {
+
+struct TActiveReaderNames {
+    std::mutex Lock;
+    std::unordered_map<const NMetrics::IMetricRegistry*, std::unordered_set<std::string_view>> Names;
+};
+
+TActiveReaderNames& ActiveReaderNames() {
+    // Sessions owned by static objects can release leases during process shutdown.
+    static auto* const names = new TActiveReaderNames;
+    return *names;
+}
+
+} // namespace
+
+bool TReadSession::TReaderNameLease::TryAcquire(const NMetrics::IMetricRegistry* registry, std::string_view name) {
+    auto& active = ActiveReaderNames();
+    std::lock_guard guard(active.Lock);
+    auto [it, inserted] = active.Names.try_emplace(registry, std::initializer_list<std::string_view>{name});
+    if (!inserted && !it->second.insert(name).second) {
+        return false;
+    }
+
+    Registry = registry;
+    Name = name;
+    return true;
+}
+
+TReadSession::TReaderNameLease::~TReaderNameLease() {
+    if (Registry) {
+        auto& active = ActiveReaderNames();
+        std::lock_guard guard(active.Lock);
+        auto it = active.Names.find(Registry);
+        it->second.erase(Name);
+        if (it->second.empty()) {
+            active.Names.erase(it);
+        }
+    }
+}
 
 void SetReadInTransaction(TReadSessionEvent::TEvent& event)
 {
@@ -70,6 +115,9 @@ void TReadSession::Start() {
         return;
     }
 
+    ReaderMetrics = TReaderMetrics::Create(
+        Connections, DbDriverState->DiscoveryEndpoint, DbDriverState->Database, Settings);
+
     LOG_LAZY(Log, TLOG_INFO, GetLogPrefix() << "Starting read session");
 
     TDeferredActions<false> deferred;
@@ -110,7 +158,8 @@ void TReadSession::CreateClusterSessionsImpl(TDeferredActions<false>& deferred) 
         [this](TDuration delay, std::function<void(bool)> cb, NYdbGrpc::IQueueClientContextPtr) {
             Connections->ScheduleCallback(delay, cb);
         },
-        Client->CreateDirectReadSessionConnectionProcessorFactory()
+        Client->CreateDirectReadSessionConnectionProcessorFactory(),
+        ReaderMetrics
     );
 
     deferred.DeferStartSession(CbContext);
@@ -134,6 +183,15 @@ bool TReadSession::ValidateSettings() {
         issues.AddIssue("Too small max memory usage. Valid values start from 1 megabyte.");
     }
 
+    if (!issues && !Settings.ReaderName_.empty()) {
+        if (auto registry = Connections->GetExternalMetricRegistry();
+            registry && !ReaderNameLease.TryAcquire(registry.get(), Settings.ReaderName_))
+        {
+            issues.AddIssue(std::string("Reader name '") + Settings.ReaderName_
+                + "' is already in use for this metric registry.");
+        }
+    }
+
     if (issues) {
         Abort(EStatus::BAD_REQUEST, MakeIssueWithSubIssues("Invalid read session settings", issues));
         return false;
@@ -150,6 +208,9 @@ std::vector<TReadSessionEvent::TEvent> TReadSession::GetEvents(bool block, std::
     auto res = EventsQueue->GetEvents(block, maxEventsCount, maxByteSize);
     if (EventsQueue->IsClosed()) {
         Abort(EStatus::ABORTED, "Aborted");
+    }
+    if (ReaderMetrics) {
+        CountDeliveredMessages(res);
     }
     return res;
 }
@@ -171,6 +232,9 @@ std::optional<TReadSessionEvent::TEvent> TReadSession::GetEvent(bool block, size
     auto res = EventsQueue->GetEvent(block, maxByteSize);
     if (EventsQueue->IsClosed()) {
         Abort(EStatus::ABORTED, "Aborted");
+    }
+    if (ReaderMetrics && res) {
+        CountDeliveredMessages(*res);
     }
     return res;
 }
@@ -208,6 +272,7 @@ bool TReadSession::Close(TDuration timeout) {
     std::shared_ptr<TCallbackContext<TCountersLogger<false>>> dumpCountersContextToCancel;
     TInstant closeDeadline;
     bool result = false;
+    bool zeroTimeout = false;
     {
         TDeferredActions<false> deferred;
         with_lock(Lock) {
@@ -217,58 +282,74 @@ bool TReadSession::Close(TDuration timeout) {
 
             if (!timeout) {
                 AbortImpl(EStatus::ABORTED, "Close with zero timeout", deferred);
+                zeroTimeout = true;
+            } else {
+                Closing = true;
+                session = CbContext->TryGet();
+            }
+        }
+        if (zeroTimeout) {
+            // deferred posts callbacks as this block ends, then we drop the
+            // stream -> session cycle without waiting for ~TReadSession.
+        } else {
+            session->Close(callback);
+
+            callback(); // For the case when there are no subsessions yet.
+
+            auto timeoutCallback = [=](bool) mutable {
+                promise.TrySetValue(false);
+            };
+
+            auto timeoutContext = Connections->CreateContext();
+            if (!timeoutContext) {
+                AbortImpl(EStatus::ABORTED, DRIVER_IS_STOPPING_DESCRIPTION, deferred);
                 return false;
             }
+            closeDeadline = TInstant::Now() + timeout;
+            Connections->ScheduleCallback(timeout,
+                                          std::move(timeoutCallback),
+                                          timeoutContext);
 
-            Closing = true;
-            session = CbContext->TryGet();
+            // Wait.
+            NThreading::TFuture<bool> resultFuture = promise.GetFuture();
+            result = resultFuture.GetValueSync();
+            if (result) {
+                Cancel(timeoutContext);
+
+                NYdb::NIssue::TIssues issues;
+                issues.AddIssue("Session was gracefully closed");
+                EventsQueue->Close(TSessionClosedEvent(EStatus::SUCCESS, std::move(issues)), deferred);
+            } else {
+                ++*Settings.Counters_->Errors;
+                session->Abort();
+
+                NYdb::NIssue::TIssues issues;
+                issues.AddIssue(TStringBuilder() << "Session was closed after waiting " << timeout);
+                EventsQueue->Close(TSessionClosedEvent(EStatus::TIMEOUT, std::move(issues)), deferred);
+            }
+            {
+                std::lock_guard guard(Lock);
+                Aborting = true; // Set abort flag for doing nothing on destructor.
+                cbContextToCancel = CbContext;
+                dumpCountersContextToCancel = DumpCountersContext;
+            }
+            if (!session->WaitAllDecompressionTasks(closeDeadline)) {
+                LOG_LAZY(Log, TLOG_WARNING, GetLogPrefix() << "Some decompression tasks are still running after read session close timeout");
+            }
+            ClearAllEvents();
+            session->ClearAllPartitionStreamEvents();
         }
-        session->Close(callback);
-
-        callback(); // For the case when there are no subsessions yet.
-
-        auto timeoutCallback = [=](bool) mutable {
-            promise.TrySetValue(false);
-        };
-
-        auto timeoutContext = Connections->CreateContext();
-        if (!timeoutContext) {
-            AbortImpl(EStatus::ABORTED, DRIVER_IS_STOPPING_DESCRIPTION, deferred);
-            return false;
+    }
+    if (zeroTimeout) {
+        if (CbContext) {
+            if (auto abortedSession = CbContext->LockShared()) {
+                ClearAllEvents();
+                abortedSession->ClearAllPartitionStreamEvents();
+            } else {
+                ClearAllEvents();
+            }
         }
-        closeDeadline = TInstant::Now() + timeout;
-        Connections->ScheduleCallback(timeout,
-                                      std::move(timeoutCallback),
-                                      timeoutContext);
-
-        // Wait.
-        NThreading::TFuture<bool> resultFuture = promise.GetFuture();
-        result = resultFuture.GetValueSync();
-        if (result) {
-            Cancel(timeoutContext);
-
-            NYdb::NIssue::TIssues issues;
-            issues.AddIssue("Session was gracefully closed");
-            EventsQueue->Close(TSessionClosedEvent(EStatus::SUCCESS, std::move(issues)), deferred);
-        } else {
-            ++*Settings.Counters_->Errors;
-            session->Abort();
-
-            NYdb::NIssue::TIssues issues;
-            issues.AddIssue(TStringBuilder() << "Session was closed after waiting " << timeout);
-            EventsQueue->Close(TSessionClosedEvent(EStatus::TIMEOUT, std::move(issues)), deferred);
-        }
-        {
-            std::lock_guard guard(Lock);
-            Aborting = true; // Set abort flag for doing nothing on destructor.
-            cbContextToCancel = CbContext;
-            dumpCountersContextToCancel = DumpCountersContext;
-        }
-        if (!session->WaitAllDecompressionTasks(closeDeadline)) {
-            LOG_LAZY(Log, TLOG_WARNING, GetLogPrefix() << "Some decompression tasks are still running after read session close timeout");
-        }
-        ClearAllEvents();
-        session->ClearAllPartitionStreamEvents();
+        return false;
     }
     if (cbContextToCancel) {
         cbContextToCancel->Cancel();

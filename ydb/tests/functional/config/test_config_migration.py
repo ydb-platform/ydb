@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import logging
+import requests
 import yaml
 import time
 import pytest
@@ -121,7 +122,39 @@ def get_configuration_version(dynconfig_client, list_nodes=False):
     return result
 
 
-def verify_configuration_version(dynconfig_client, expected_v1, expected_v2, expected_unknown=0, timeout_seconds=10):
+def verify_configuration_version_counters(cluster, expected_v1, expected_v2):
+    expected = {
+        "ConfigurationV1": expected_v1,
+        "ConfigurationV2": expected_v2,
+    }
+    actual = {name: 0 for name in expected}
+
+    for node in cluster.nodes.values():
+        response = requests.get(
+            f"http://localhost:{node.mon_port}/counters/counters=config/json",
+            timeout=5,
+        )
+        response.raise_for_status()
+        sensors = response.json().get("sensors", [])
+
+        for name in expected:
+            matching_sensors = [
+                sensor for sensor in sensors
+                if sensor.get("labels", {}).get("subsystem") == "configs_dispatcher"
+                and sensor.get("labels", {}).get("sensor") == name
+            ]
+            assert len(matching_sensors) == 1, \
+                f"Expected one {name} sensor on node {node.node_id}, got {matching_sensors}"
+            sensor = matching_sensors[0]
+            assert sensor.get("kind") == "GAUGE", \
+                f"Expected {name} to be a GAUGE on node {node.node_id}, got {sensor.get('kind')}"
+            actual[name] += sensor.get("value", 0)
+
+    assert actual == expected, f"Configuration version counters: expected {expected}, got {actual}"
+
+
+def verify_configuration_version(cluster, dynconfig_client, expected_v1, expected_v2,
+                                 expected_unknown=0, timeout_seconds=10):
     start_time = time.time()
     last_result = None
     while time.time() - start_time < timeout_seconds:
@@ -132,7 +165,11 @@ def verify_configuration_version(dynconfig_client, expected_v1, expected_v2, exp
                 last_result.v1_nodes, last_result.v2_nodes, last_result.unknown_nodes,
                 expected_v1, expected_v2, expected_unknown,
             )
-            return last_result
+            try:
+                verify_configuration_version_counters(cluster, expected_v1, expected_v2)
+                return last_result
+            except requests.RequestException:
+                pass
         logger.debug(
             "configuration version not ready yet: v1=%s v2=%s unknown=%s (expected v1=%s v2=%s unknown=%s)",
             last_result.v1_nodes, last_result.v2_nodes, last_result.unknown_nodes,
@@ -149,25 +186,38 @@ def verify_configuration_version(dynconfig_client, expected_v1, expected_v2, exp
     assert_that(last_result.v1_nodes == expected_v1)
     assert_that(last_result.v2_nodes == expected_v2)
     assert_that(last_result.unknown_nodes == expected_unknown)
+    verify_configuration_version_counters(cluster, expected_v1, expected_v2)
     return last_result
+
+
+def kv_request_until_available(request, timeout_seconds=60):
+    # A partition has been seen to answer UNAVAILABLE right after nodes report Green following a restart.
+    # Any other error, as well as unavailability outlasting the timeout, is returned to the caller.
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        response = request()
+        if response.operation.status != StatusIds.UNAVAILABLE or time.monotonic() >= deadline:
+            return response
+        logger.debug(f"Partition is not available yet: {response}")
+        time.sleep(1)
 
 
 def check_kikimr_is_operational(cluster, table_path, tablet_ids):
     for partition_id, tablet_id in enumerate(tablet_ids):
-        write_resp = cluster.kv_client.kv_write(
+        write_resp = kv_request_until_available(lambda: cluster.kv_client.kv_write(
             table_path, partition_id, "key", value_for("key", tablet_id)
-        )
+        ))
 
         if write_resp.operation.status != StatusIds.SUCCESS:
             logger.debug(f"Failed write response: {write_resp}")
 
         assert_that(write_resp.operation.status == StatusIds.SUCCESS)
 
-        read_resp = cluster.kv_client.kv_read(
+        read_resp = kv_request_until_available(lambda: cluster.kv_client.kv_read(
             table_path, partition_id, "key"
-        )
+        ))
 
-        if write_resp.operation.status != StatusIds.SUCCESS:
+        if read_resp.operation.status != StatusIds.SUCCESS:
             logger.debug(f"Failed read response: {read_resp}")
 
         assert_that(read_resp.operation.status == StatusIds.SUCCESS)
@@ -224,7 +274,7 @@ def wait_for_all_nodes_start(swagger_client, expected_nodes_count, timeout_secon
 
 def migration_to_v2(cluster, config_client, dynconfig_client, swagger_client, table_path, tablet_ids, extract_storage_pool_types=False):
     nodes_count = len(cluster.nodes)
-    verify_configuration_version(dynconfig_client, nodes_count, 0)
+    verify_configuration_version(cluster, dynconfig_client, nodes_count, 0)
 
     # 1 step: fetch config with dynconfig client
     fetched_config = fetch_config_dynconfig(dynconfig_client)
@@ -275,7 +325,7 @@ def migration_to_v2(cluster, config_client, dynconfig_client, swagger_client, ta
     wait_for_all_nodes_start(swagger_client, len(cluster.nodes))
 
     time.sleep(2)
-    verify_configuration_version(dynconfig_client, nodes_count, 0)
+    verify_configuration_version(cluster, dynconfig_client, nodes_count, 0)
 
     check_kikimr_is_operational(cluster, table_path, tablet_ids)
 
@@ -304,7 +354,7 @@ def migration_to_v2(cluster, config_client, dynconfig_client, swagger_client, ta
     cluster.restart_nodes()
     wait_for_all_nodes_start(swagger_client, len(cluster.nodes))
 
-    verify_configuration_version(dynconfig_client, nodes_count, 0)
+    verify_configuration_version(cluster, dynconfig_client, nodes_count, 0)
     check_kikimr_is_operational(cluster, table_path, tablet_ids)
 
     # 11.5 step: fetch config
@@ -354,13 +404,13 @@ def migration_to_v2(cluster, config_client, dynconfig_client, swagger_client, ta
     fetched_config = fetch_config(config_client)
     assert_that(fetched_config is not None)
     replace_config(config_client, fetched_config)
-    verify_configuration_version(dynconfig_client, 0, nodes_count)
+    verify_configuration_version(cluster, dynconfig_client, 0, nodes_count)
     check_kikimr_is_operational(cluster, table_path, tablet_ids)
 
 
 def migration_to_v1(cluster, config_client, dynconfig_client, swagger_client, table_path, tablet_ids):
     nodes_count = len(cluster.nodes)
-    verify_configuration_version(dynconfig_client, 0, nodes_count)
+    verify_configuration_version(cluster, dynconfig_client, 0, nodes_count)
     check_kikimr_is_operational(cluster, table_path, tablet_ids)
 
     # step 1: fetch config with storage section
@@ -392,7 +442,7 @@ def migration_to_v1(cluster, config_client, dynconfig_client, swagger_client, ta
     logger.debug("Restarting nodes")
     cluster.restart_nodes()
     wait_for_all_nodes_start(swagger_client, len(cluster.nodes))
-    verify_configuration_version(dynconfig_client, nodes_count, 0)
+    verify_configuration_version(cluster, dynconfig_client, nodes_count, 0)
 
     # step 4.5: check that v2 API is not working
     def check_v2_disabled(response):
@@ -418,7 +468,7 @@ def migration_to_v1(cluster, config_client, dynconfig_client, swagger_client, ta
 
     # verify V1
     check_kikimr_is_operational(cluster, table_path, tablet_ids)
-    verify_configuration_version(dynconfig_client, nodes_count, 0)
+    verify_configuration_version(cluster, dynconfig_client, nodes_count, 0)
     v1_fetch_config = fetch_config_dynconfig(dynconfig_client)
     replace_config_dynconfig(dynconfig_client, v1_fetch_config)
 

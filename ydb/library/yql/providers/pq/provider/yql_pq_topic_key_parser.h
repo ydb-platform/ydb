@@ -1,7 +1,6 @@
 #pragma once
-#include <yql/essentials/ast/yql_expr.h>
-
 #include <util/generic/string.h>
+#include <yql/essentials/ast/yql_expr.h>
 
 namespace NYql {
 
@@ -106,4 +105,4 @@ private:
     TExprNode::TPtr SharedReading;
 };
 
-} // namespace NYql
+}   // namespace NYql

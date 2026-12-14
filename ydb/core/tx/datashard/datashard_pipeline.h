@@ -149,7 +149,7 @@ public:
     ui64 OutdatedReadSetStep() const;
     ui64 OutdatedCleanupStep() const;
     ui64 AllowedDataStep() const;
-    ui64 AllowedSchemaStep() const { return LastPlannedTx.Step + 1; }
+    ui64 AllowedSchemaStep() const;
     ui64 VacantSchemaStep() const { return KeepSchemaStep + 1; }
 
     TStepOrder GetLastPlannedTx() const { return LastPlannedTx; }
@@ -201,7 +201,8 @@ public:
 
     // TTransQueue wrappers
 
-    void ProposeTx(TOperation::TPtr op, const TStringBuf &txBody, TTransactionContext &txc, const TActorContext &ctx);
+    void ProposeTx(TActiveTransaction& op, TTransactionContext& txc, const TActorContext& ctx);
+    void ProposeTx(TWriteOperation& op, TTransactionContext& txc, const TActorContext& ctx);
     void ProposeComplete(const TOperation::TPtr &op, const TActorContext &ctx);
     void PersistTxFlags(TOperation::TPtr op, TTransactionContext &txc);
     void UpdateSchemeTxBody(ui64 txId, const TStringBuf &txBody, TTransactionContext &txc);
@@ -390,11 +391,12 @@ public:
     size_t WaitingCoroutinesCount() const { return WaitingCoroutines.Size(); }
 
     /**
-     * Waits until the specified snapshot is potentially readable
-     *
-     * Returns true on success and false when there are too many waiting requests already.
+     * Waits until the specified snapshot is potentially readable. This means that a read
+     * operation at this snapshot will be allowed to enter the pipeline and that the dependency
+     * tracker has all the info about planned writes at or below the snapshot. Note that this
+     * does *not* mean that all relevant changes are already executed against the localdb.
      */
-    async<bool> WaitForSnapshot(const TRowVersion& snapshot);
+    async<void> WaitForSnapshot(const TRowVersion& snapshot);
 
     TRowVersion GetReadEdge() const;
     TRowVersion GetUnreadableEdge() const;
@@ -440,6 +442,9 @@ public:
     void ProvideGlobalTxId(const TOperation::TPtr& op, ui64 globalTxId);
 
 private:
+    template <typename TOp>
+    void ProposeTxImpl(TOp& op, TTransactionContext& txc, const TActorContext& ctx);
+
     struct TStoredExecutionProfile {
         TBasicOpInfo OpInfo;
         TVector<std::pair<EExecutionUnitKind, TExecutionProfile::TUnitProfile>> UnitProfiles;

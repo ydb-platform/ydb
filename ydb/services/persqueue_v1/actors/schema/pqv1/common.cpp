@@ -2,6 +2,7 @@
 
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/persqueue/public/constants.h>
+#include <ydb/core/persqueue/public/utils.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/library/jwt/jwt.h>
 #include <ydb/public/sdk/cpp/src/library/persqueue/obfuscate/obfuscate.h>
 
@@ -38,6 +39,9 @@ TResult AddConsumerImpl(
     auto* consumer = config->AddConsumers();
 
     consumer->SetName(consumerName);
+    if (rr.has_replicate_offsets()) {
+        consumer->SetReplicateOffsets(rr.replicate_offsets());
+    }
 
     if (rr.starting_message_timestamp_ms() < 0) {
         return {Ydb::StatusIds::BAD_REQUEST, 
@@ -109,6 +113,38 @@ TResult AddConsumerImpl(
         return r;
     }
 
+    // Per-consumer read quota for a single partition is stored in TPartitionConfig.ReadQuota keyed by consumer name.
+    if (rr.has_read_speed_bytes_per_second()) {
+        if (rr.read_speed_bytes_per_second() < 0) {
+            return {Ydb::StatusIds::BAD_REQUEST, TStringBuilder()
+                << "read_speed_bytes_per_second can't be negative, provided "
+                << rr.read_speed_bytes_per_second()};
+        }
+        auto* readQuota = NPQ::GetOrAddReadQuota(*config, consumerName);
+        if (rr.read_speed_bytes_per_second() == 0) {
+            readQuota->ClearSpeedInBytesPerSecond();
+            readQuota->ClearBurstSize();
+        } else {
+            readQuota->SetSpeedInBytesPerSecond(rr.read_speed_bytes_per_second());
+            readQuota->SetBurstSize(rr.read_speed_bytes_per_second());
+        }
+    }
+    if (rr.has_read_speed_messages_per_second()) {
+        if (rr.read_speed_messages_per_second() < 0) {
+            return {Ydb::StatusIds::BAD_REQUEST, TStringBuilder()
+                << "read_speed_messages_per_second can't be negative, provided "
+                << rr.read_speed_messages_per_second()};
+        }
+        auto* readQuota = NPQ::GetOrAddReadQuota(*config, consumerName);
+        if (rr.read_speed_messages_per_second() == 0) {
+            readQuota->ClearSpeedInMessagesPerSecond();
+            readQuota->ClearBurstSizeInMessages();
+        } else {
+            readQuota->SetSpeedInMessagesPerSecond(rr.read_speed_messages_per_second());
+            readQuota->SetBurstSizeInMessages(rr.read_speed_messages_per_second());
+        }
+    }
+
     if (consumersAdvancedMonitoringSettings) {
         consumersAdvancedMonitoringSettings->UpdateConsumerConfig(rr.consumer_name(), *consumer);
     }
@@ -130,7 +166,7 @@ TResult ApplyChangesInt( // create and alter
 
     pqDescr->SetName(name);
 
-    auto minParts = 1;
+    i64 minParts = 1;
     auto* pqTabletConfig = pqDescr->MutablePQTabletConfig();
     auto partConfig = pqTabletConfig->MutablePartitionConfig();
 
@@ -166,14 +202,40 @@ TResult ApplyChangesInt( // create and alter
         minParts = settings.partitions_count();
     } else {
         const auto& autoPartitioningSettings = settings.auto_partitioning_settings();
-        if (autoPartitioningSettings.min_active_partitions() > 0) {
-            minParts = autoPartitioningSettings.min_active_partitions();
+        const auto autoMin = autoPartitioningSettings.min_active_partitions();
+        if (autoMin < 0) {
+            return {Ydb::StatusIds::BAD_REQUEST, TStringBuilder()
+                << "Partitions count must be positive, provided " << autoMin};
+        }
+        if (autoMin > 0) {
+            minParts = autoMin;
+        } else {
+            minParts = settings.partitions_count();
+        }
+    }
+    if (minParts <= 0) {
+        error = TStringBuilder() << "Partitions count must be positive, provided " << settings.partitions_count();
+        return {Ydb::StatusIds::BAD_REQUEST, std::move(error)};
+    }
+    if (auto r = ValidateTopicPartitionCount(minParts, "Partitions count"); !r) {
+        return r;
+    }
+
+    if (settings.has_auto_partitioning_settings()) {
+        const auto& autoPartitioningSettings = settings.auto_partitioning_settings();
+        const auto maxParts = autoPartitioningSettings.max_active_partitions();
+        if (maxParts < 0) {
+            return {Ydb::StatusIds::BAD_REQUEST, TStringBuilder()
+                << "Max active partitions must be non-negative, provided " << maxParts};
+        }
+        if (auto r = ValidateTopicPartitionCount(maxParts, "Max active partitions"); !r) {
+            return r;
         }
 
         auto pqTabletConfigPartStrategy = pqTabletConfig->MutablePartitionStrategy();
 
         pqTabletConfigPartStrategy->SetMinPartitionCount(minParts);
-        pqTabletConfigPartStrategy->SetMaxPartitionCount(IfEqualThenDefault<int64_t>(autoPartitioningSettings.max_active_partitions(), 0L, minParts));
+        pqTabletConfigPartStrategy->SetMaxPartitionCount(IfEqualThenDefault<int64_t>(maxParts, 0L, minParts));
         pqTabletConfigPartStrategy->SetScaleUpPartitionWriteSpeedThresholdPercent(IfEqualThenDefault(autoPartitioningSettings.partition_write_speed().up_utilization_percent(), 0 ,30));
         pqTabletConfigPartStrategy->SetScaleDownPartitionWriteSpeedThresholdPercent(IfEqualThenDefault(autoPartitioningSettings.partition_write_speed().down_utilization_percent(), 0, 90));
         pqTabletConfigPartStrategy->SetScaleThresholdSeconds(IfEqualThenDefault<int64_t>(autoPartitioningSettings.partition_write_speed().stabilization_window().seconds(), 0L, 300L));
@@ -195,20 +257,21 @@ TResult ApplyChangesInt( // create and alter
             return r;
         }
     }
-    if (minParts <= 0) {
-        error = TStringBuilder() << "Partitions count must be positive, provided " << settings.partitions_count();
-        return {Ydb::StatusIds::BAD_REQUEST, std::move(error)};
-    }
     pqDescr->SetTotalGroupCount(minParts);
     pqTabletConfig->SetRequireAuthWrite(true);
     pqTabletConfig->SetRequireAuthRead(true);
 
     TConsumersAdvancedMonitoringSettings consumersAdvancedMonitoringSettings;
-    if (auto r = ProcessTopicAttributes(settings.attributes(), pqDescr, operation, pqConfig.GetTopicsAreFirstClassCitizen(), consumersAdvancedMonitoringSettings); !r) {
+    auto attributes = settings.attributes();
+    // PQv1 replication settings are applied below, after consumers and mirror rules are built.
+    for (const auto* name : {"_ydb_replication_consumer", "_ydb_mirror_consumer_offsets"}) {
+        attributes.erase(name);
+    }
+    if (auto r = ProcessTopicAttributes(attributes, pqDescr, operation, pqConfig.GetTopicsAreFirstClassCitizen(), consumersAdvancedMonitoringSettings); !r) {
         return r;
     }
 
-    bool local = !settings.client_write_disabled();
+    const bool local = !settings.client_write_disabled();
 
     if (operation == EOperation::Create && !pqConfig.GetTopicsAreFirstClassCitizen()) {
         auto converter = NPersQueue::TTopicNameConverter::ForFederation(
@@ -319,11 +382,65 @@ TResult ApplyChangesInt( // create and alter
         }
     }
 
+    // Total read speed for a single partition (across all consumers).
+     if (settings.partition_total_read_speed_bytes_per_second() > 0) {
+        partConfig->SetReadSpeedInBytesPerSecond(settings.partition_total_read_speed_bytes_per_second());
+        partConfig->SetReadBurstBytes(settings.partition_total_read_speed_bytes_per_second());
+    } else if (settings.partition_total_read_speed_bytes_per_second() == 0) {
+        partConfig->ClearReadSpeedInBytesPerSecond();
+        partConfig->ClearReadBurstBytes();
+    } else {
+        return {Ydb::StatusIds::BAD_REQUEST, TStringBuilder()
+            << "partition_total_read_speed_bytes_per_second can't be negative, provided "
+            << settings.partition_total_read_speed_bytes_per_second()};
+    }
+    if (settings.partition_total_read_speed_messages_per_second() > 0) {
+        partConfig->SetReadSpeedInMessagesPerSecond(settings.partition_total_read_speed_messages_per_second());
+        partConfig->SetReadBurstMessages(settings.partition_total_read_speed_messages_per_second());
+    } else if (settings.partition_total_read_speed_messages_per_second() == 0) {
+        partConfig->ClearReadSpeedInMessagesPerSecond();
+        partConfig->ClearReadBurstMessages();
+    } else {
+        return {Ydb::StatusIds::BAD_REQUEST, TStringBuilder()
+            << "partition_total_read_speed_messages_per_second can't be negative, provided "
+            << settings.partition_total_read_speed_messages_per_second()};
+    }
+
+
+    // Read speed for reading a single partition without a consumer is stored in
+    // TPartitionConfig.ReadQuota keyed by CLIENTID_WITHOUT_CONSUMER.
+    if (settings.partition_read_without_consumer_speed_bytes_per_second() < 0) {
+        return {Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "partition_read_without_consumer_speed_bytes_per_second can't be negative, provided " << settings.partition_read_without_consumer_speed_bytes_per_second()};
+    }
+    if (settings.partition_read_without_consumer_speed_messages_per_second() < 0) {
+        return {Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "partition_read_without_consumer_speed_messages_per_second can't be negative, provided " << settings.partition_read_without_consumer_speed_messages_per_second()};
+    }
+    if (settings.partition_read_without_consumer_speed_bytes_per_second()
+            || settings.partition_read_without_consumer_speed_messages_per_second()) {
+        auto* readQuota = NPQ::GetOrAddReadQuota(*pqTabletConfig, NPQ::CLIENTID_WITHOUT_CONSUMER);
+        if (settings.partition_read_without_consumer_speed_bytes_per_second() == 0) {
+            readQuota->ClearSpeedInBytesPerSecond();
+            readQuota->ClearBurstSize();
+        } else if (settings.partition_read_without_consumer_speed_bytes_per_second()) {
+            readQuota->SetSpeedInBytesPerSecond(settings.partition_read_without_consumer_speed_bytes_per_second());
+            readQuota->SetBurstSize(settings.partition_read_without_consumer_speed_bytes_per_second());
+        }
+        if (settings.partition_read_without_consumer_speed_messages_per_second() == 0) {
+            readQuota->ClearSpeedInMessagesPerSecond();
+            readQuota->ClearBurstSizeInMessages();
+        }
+        else if (settings.partition_read_without_consumer_speed_messages_per_second()) {
+            readQuota->SetSpeedInMessagesPerSecond(settings.partition_read_without_consumer_speed_messages_per_second());
+            readQuota->SetBurstSizeInMessages(settings.partition_read_without_consumer_speed_messages_per_second());
+        }
+    }
+
     if (!Ydb::PersQueue::V1::TopicSettings::Format_IsValid((int)settings.supported_format()) || settings.supported_format() == 0) {
         error = TStringBuilder() << "Unknown format version with value " << (int)settings.supported_format();
         return {Ydb::StatusIds::BAD_REQUEST, std::move(error)};
     }
     pqTabletConfig->SetFormatVersion(settings.supported_format() - 1);
+    pqTabletConfig->SetContentBasedDeduplication(settings.content_based_deduplication());
 
     auto ct = pqTabletConfig->MutableCodecs();
     if (settings.supported_codecs().size() > NPQ::MAX_SUPPORTED_CODECS_COUNT) {
@@ -360,9 +477,7 @@ TResult ApplyChangesInt( // create and alter
 
     if (settings.has_remote_mirror_rule()) {
         auto mirrorFrom = partConfig->MutableMirrorFrom();
-        if (!local) {
-            mirrorFrom->SetSyncWriteTime(true);
-        }
+        // SyncWriteTime removed; runtime always syncs write time when mirroring.
         {
             TString endpoint = settings.remote_mirror_rule().endpoint();
             if (endpoint.StartsWith(GRPCS_ENDPOINT_PREFIX)) {
@@ -441,6 +556,31 @@ TResult ApplyChangesInt( // create and alter
         }
         if (settings.remote_mirror_rule().database()) {
             mirrorFrom->SetDatabase(settings.remote_mirror_rule().database());
+        }
+    }
+
+    if (auto it = settings.attributes().find("_ydb_replication_consumer"); it != settings.attributes().end() && !it->second.empty()) {
+        const auto name = NPersQueue::ConvertNewConsumerName(it->second, pqConfig);
+        auto* consumer = NPQ::GetConsumer(*pqTabletConfig, name);
+        if (!consumer) {
+            return {Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Unknown _ydb_replication_consumer: " << it->second};
+        }
+        if (consumer->GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_MLP) {
+            return {Ydb::StatusIds::BAD_REQUEST, "_ydb_replication_consumer cannot be a shared consumer"};
+        }
+        consumer->SetType(NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION);
+    }
+
+    if (auto it = settings.attributes().find("_ydb_mirror_consumer_offsets"); it != settings.attributes().end()) {
+        bool enabled = false;
+        if (!it->second.empty() && !TryFromString(it->second, enabled)) {
+            return {Ydb::StatusIds::BAD_REQUEST, "Attribute _ydb_mirror_consumer_offsets must be bool"};
+        }
+        if (enabled && !partConfig->HasMirrorFrom()) {
+            return {Ydb::StatusIds::BAD_REQUEST, "Attribute _ydb_mirror_consumer_offsets requires remote_mirror_rule"};
+        }
+        if (partConfig->HasMirrorFrom()) {
+            partConfig->MutableMirrorFrom()->SetMirrorConsumerOffsets(enabled);
         }
     }
 

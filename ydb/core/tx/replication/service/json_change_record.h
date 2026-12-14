@@ -3,6 +3,7 @@
 #include "lightweight_schema.h"
 
 #include <ydb/core/change_exchange/change_record.h>
+#include <ydb/core/io_formats/json/json_number_tokens.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
 
 #include <library/cpp/json/json_reader.h>
@@ -12,6 +13,11 @@
 
 namespace NKikimrTxDataShard {
     class TEvApplyReplicationChanges_TChange;
+    class TEvApplyReplicationChanges_TUpdates;
+}
+
+namespace NKikimrReplication {
+    class TSchemaChange;
 }
 
 namespace NKikimr::NReplication::NService {
@@ -27,6 +33,8 @@ public:
     ui64 GetTxId() const override;
     EKind GetKind() const override;
 
+    bool IsValidJson(TString& error) const;
+
     void Serialize(NKikimrTxDataShard::TEvApplyReplicationChanges_TChange& record, TMemoryPool& pool) const;
 
     TConstArrayRef<TCell> GetKey(TMemoryPool& pool) const;
@@ -35,8 +43,20 @@ public:
     void Accept(NChangeExchange::IVisitor& visitor) const override;
     void RewriteTxId(ui64 value) override;
 
+    // Parses the complete snapshot in a CDC schema record. Unlike the row-data
+    // parser this is fallible: malformed control records must put replication
+    // into an error state, never terminate an actor process.
+    bool TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema, TString& error) const;
+
 private:
+    void ParseJsonBody();
+    bool TransformValue(NKikimrTxDataShard::TEvApplyReplicationChanges_TUpdates& to, TStringBuf section,
+        TMemoryPool& pool, TString& error) const;
+
     NJson::TJsonValue JsonBody;
+    NFormats::TJsonNumberTokens JsonNumbers;
+    bool JsonParsed = false;
+    TString JsonError;
     TLightweightSchema::TCPtr Schema;
     ui64 WriteTxId = 0;
 
@@ -53,16 +73,15 @@ public:
         return static_cast<TSelf&>(*this);
     }
 
-    template <typename T>
-    TSelf& WithBody(T&& body) {
-        auto res = NJson::ReadJsonTree(body, &GetRecord()->JsonBody);
-        Y_ABORT_UNLESS(res);
-        return static_cast<TBase*>(this)->WithBody(std::forward<T>(body));
-    }
-
     TSelf& WithSchema(TLightweightSchema::TCPtr schema) {
         GetRecord()->Schema = schema;
         return static_cast<TSelf&>(*this);
+    }
+
+    TIntrusivePtr<TChangeRecord> Build() {
+        auto record = TBase::Build();
+        record->ParseJsonBody();
+        return record;
     }
 
 }; // TChangeRecordBuilder

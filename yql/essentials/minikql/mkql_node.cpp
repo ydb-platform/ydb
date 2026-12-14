@@ -8,6 +8,7 @@
 
 #include <util/stream/str.h>
 #include <util/string/join.h>
+#include <util/generic/algorithm.h>
 
 namespace NKikimr::NMiniKQL {
 
@@ -17,16 +18,16 @@ namespace NKikimr::NMiniKQL {
 
 using namespace NDetail;
 
-TTypeEnvironment::TTypeEnvironment(TScopedAlloc& alloc)
+TTypeEnvironment::TTypeEnvironment(TScopedAlloc& alloc, bool voidWithEffects)
     : Alloc_(alloc)
+    , VoidWithEffects_(voidWithEffects)
     , Arena_(&Alloc_.Ref())
     , EmptyStruct_(nullptr)
     , EmptyTuple_(nullptr)
 {
 }
 
-TTypeEnvironment::~TTypeEnvironment() {
-}
+TTypeEnvironment::~TTypeEnvironment() = default;
 
 void TTypeEnvironment::ClearCookies() const {
     if (TypeOfType_) {
@@ -201,6 +202,10 @@ TInternName TTypeEnvironment::InternName(const TStringBuf& name) const {
     return TInternName(*NamesPool_.insert(TStringBuf(data, name.size())).first);
 }
 
+TType* TTypeEnvironment::InternType(TType* type) const {
+    return *TypesPool_.emplace(type).first;
+}
+
 #define LITERALS_LIST(xx)                                                \
     xx(Void, TVoid)                                                      \
         xx(Null, TNull)                                                  \
@@ -219,8 +224,10 @@ TInternName TTypeEnvironment::InternName(const TStringBuf& name) const {
 void TNode::Accept(INodeVisitor& visitor) {
     const auto kind = Type_->GetKind();
     switch (kind) {
-        case TType::EKind::Type:
-            return static_cast<TType&>(*this).Accept(visitor);
+        case TType::EKind::Type: {
+            static_cast<TType&>(*this).Accept(visitor);
+            return;
+        }
 
 #define APPLY(kind, type)    \
     case TType::EKind::kind: \
@@ -281,8 +288,10 @@ TNode* TNode::CloneOnCallableWrite(const TTypeEnvironment& env) const {
 void TNode::Freeze(const TTypeEnvironment& env) {
     const auto kind = Type_->GetKind();
     switch (kind) {
-        case TType::EKind::Type:
-            return static_cast<TType&>(*this).Freeze(env);
+        case TType::EKind::Type: {
+            static_cast<TType&>(*this).Freeze(env);
+            return;
+        }
 
 #define APPLY(kind, type)    \
     case TType::EKind::kind: \
@@ -819,10 +828,16 @@ ui32 TStructType::GetMemberIndex(const TStringBuf& name) const {
 }
 
 TMaybe<ui32> TStructType::FindMemberIndex(const TStringBuf& name) const {
-    for (ui32 i = 0; i < MembersCount_; ++i) {
-        if (Members_[i].first == name) {
-            return i;
-        }
+    if (!MembersCount_) {
+        return {};
+    }
+    const auto* begin = Members_;
+    const auto* end = begin + MembersCount_;
+    const auto* member = LowerBound(begin, end, name, [](const auto& member, TStringBuf name) {
+        return member.first.Str() < name;
+    });
+    if (member != end && member->first == name) {
+        return static_cast<ui32>(member - Members_);
     }
 
     return {};
@@ -1033,12 +1048,12 @@ TNode* TListLiteral::DoCloneOnCallableWrite(const TTypeEnvironment& env) const {
                                                              newTypeNode ? static_cast<TListType*>(newTypeNode) : GetType(), env, /*validate=*/false);
 }
 
-void TListLiteral::DoFreeze(const TTypeEnvironment&) {
+void TListLiteral::DoFreeze(const TTypeEnvironment& env) {
     ui32 voidCount = 0;
     for (ui32 i = 0; i < Count_; ++i) {
         auto& node = Items_[i];
         node.Freeze();
-        if (node.HasValue() && node.GetValue()->GetType()->IsVoid()) {
+        if (env.GetVoidWithEffects() && node.HasValue() && node.GetValue()->GetType()->IsVoid()) {
             ++voidCount;
         }
     }

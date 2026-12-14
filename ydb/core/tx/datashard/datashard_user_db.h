@@ -13,10 +13,6 @@ namespace NACLib {
     class TUserContext;
 }
 
-namespace NKikimr::NFulltext {
-    class IDeltaReader;
-};
-
 namespace NKikimr::NMiniKQL {
     struct TEngineHostCounters;
 }
@@ -247,7 +243,8 @@ public:
 
     bool PrechargeRow(
         const TTableId& tableId,
-        const TArrayRef<const TRawTypeValue> key);
+        const TArrayRef<const TRawTypeValue> key,
+        bool needsMvccRead);
 
 private:
     void EnsureVolatileTxId();
@@ -286,6 +283,7 @@ private:
     YDB_ACCESSOR_DEF(ui64, LockTxId);
     YDB_ACCESSOR_DEF(ui32, LockNodeId);
     YDB_ACCESSOR(ELockMode, LockMode, ELockMode::Optimistic);
+    YDB_ACCESSOR_DEF(bool, CollectAffectedRows);
     YDB_ACCESSOR_DEF(ui64, VolatileTxId);
     YDB_ACCESSOR_DEF(bool, IsImmediateTx);
     YDB_ACCESSOR_DEF(bool, IsWriteTx);

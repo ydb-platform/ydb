@@ -4,7 +4,8 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/counters.h>
-#include <ydb/core/kqp/common/kqp.h>
+#include <ydb/core/kqp/common/events/events.h>
+#include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/load_test/events.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
@@ -470,7 +471,7 @@ public:
             actualDurationMs += test.Report.GetDurationMs();
         }
 
-        size_t rps = oks * 1000 / actualDurationMs ? actualDurationMs : 1;
+        size_t rps = oks * 1000 / (actualDurationMs ? actualDurationMs : 1);
 
         TIntrusivePtr<TEvLoad::TLoadReport> report(new TEvLoad::TLoadReport());
         report->Duration = duration;

@@ -256,6 +256,9 @@ public:
         }
         Self->ProcessVDiskStatus(record.GetVDiskStatus());
 
+        // the node resubscribes to database space state after every registration
+        Self->DatabaseSpace.UnsubscribeNode(nodeId);
+
         Response = std::make_unique<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>(NKikimrProto::OK, nodeId);
 
         TSet<TGroupId> groupIDsToRead;
@@ -297,7 +300,7 @@ public:
         Self->ApplySyncerState(nodeId, record.GetSyncerState(), groupIDsToRead, /*comprehensive=*/ true);
         Self->SerializeSyncers(nodeId, &Response->Record, groupIDsToRead);
 
-        Self->ReadGroups(groupIDsToRead, false, Response.get(), nodeId);
+        Self->ReadGroups(groupIDsToRead, true, Response.get(), nodeId);
         Y_ABORT_UNLESS(groupIDsToRead.empty());
 
         Self->ReadGroups(groupsToDiscard, true, Response.get(), nodeId);
@@ -334,8 +337,7 @@ public:
         db.Table<Schema::Node>().Key(nodeId).Update<Schema::Node::LastConnectTimestamp>(node.LastConnectTimestamp);
 
         for (const TGroupId groupId : groupsToSubscribe) {
-            node.GroupsRequested.insert(groupId);
-            Self->GroupToNode.emplace(groupId, nodeId);
+            Self->SubscribeNodeToGroup(nodeId, node, groupId);
         }
 
         for (const auto& status : record.GetShredStatus()) {
@@ -416,6 +418,9 @@ public:
                 Y_ABORT_UNLESS(node);
                 Y_ABORT_UNLESS(!node->Registered);
                 node->Registered = true;
+                // a share taken in Execute may be older than the one already sent to the node during the commit
+                Self->FillBridgeSyncNodeRate(nodeId, &Response->Record);
+                Self->OnStandbyWriterRegistered(nodeId, &Response->Record);
                 Self->SendInReply(*Request, std::move(Response));
                 Self->Execute(new TTxUpdateNodeDrives(std::move(UpdateNodeDrivesRecord), Self));
             }
@@ -453,15 +458,34 @@ void TBlobStorageController::ReadGroups(TSet<TGroupId>& groupIDsToRead, bool dis
         const TGroupId groupId = *it;
         TGroupInfo *group = FindGroup(groupId);
         if (group || discard) {
+            if (group && group->IsBackupPileMember() && nodeId) {
+                // A syncer assignment supplies the child and its parent without a GetGroup request.
+                // The warden can keep using both proxies after the assignment finishes.
+                if (auto* node = FindNode(nodeId); node && node->ConnectedServerId) {
+                    SubscribeNodeToGroup(nodeId, *node, groupId);
+                    if (group->BridgeProxyGroupId) {
+                        SubscribeNodeToGroup(nodeId, *node, *group->BridgeProxyGroupId);
+                    }
+                }
+            }
             NKikimrBlobStorage::TNodeWardenServiceSet *serviceSetProto = result->Record.MutableServiceSet();
-            NKikimrBlobStorage::TGroupInfo *groupProto = serviceSetProto->AddGroups();
             if (!group) {
+                auto *groupProto = serviceSetProto->AddGroups();
                 groupProto->SetGroupID(groupId.GetRawId());
                 groupProto->SetEntityStatus(NKikimrBlobStorage::DESTROY);
             } else if (group->Listable()) {
-                SerializeGroupInfo(groupProto, *group, StoragePools);
+                const TStoragePoolInfo& info = StoragePools.at(group->StoragePoolId);
+
+                TMaybe<TKikimrScopeId> scopeId;
+                if (info.SchemeshardId && info.PathItemId) {
+                    scopeId.ConstructInPlace(*info.SchemeshardId, *info.PathItemId);
+                } else {
+                    Y_ABORT_UNLESS(!info.SchemeshardId && !info.PathItemId);
+                }
+
+                SerializeGroupInfo(serviceSetProto->AddGroups(), *group, info, scopeId);
             } else if (nodeId) {
-                // group is not listable, so we have to postpone the request from NW
+                // Publish the group once its BlobDepot setup succeeds or fails.
                 group->WaitingNodes.insert(nodeId);
                 GetNode(nodeId).WaitingForGroups.insert(group->ID);
             }
@@ -529,6 +553,7 @@ void TBlobStorageController::ReadVSlot(const TVSlotInfo& vslot, TEvBlobStorage::
         const TStoragePoolInfo& info = StoragePools.at(group->StoragePoolId);
         vDisk->SetStoragePoolName(info.Name);
         vDisk->SetGroupSizeInUnits(group->GroupSizeInUnits);
+        info.FillVDiskOverrides(vDisk);
 
         const TVSlotFinder vslotFinder{[this](TVSlotId vslotId, auto&& callback) {
             if (const TVSlotInfo *vslot = FindVSlot(vslotId)) {
@@ -591,6 +616,7 @@ void TBlobStorageController::OnWardenConnected(TNodeId nodeId, TActorId serverId
         }
         ScrubState.OnNodeDisconnected(nodeId);
         EraseKnownDrivesOnDisconnected(&node);
+        OnStandbyWriterLost(nodeId);
     }
     node.ConnectedServerId = serverId;
     node.Registered = false;
@@ -599,6 +625,12 @@ void TBlobStorageController::OnWardenConnected(TNodeId nodeId, TActorId serverId
     for (auto it = PDisks.lower_bound(TPDiskId::MinForNode(nodeId)); it != PDisks.end() && it->first.NodeId == nodeId; ++it) {
         it->second->UpdateOperational(true);
         SysViewChangedPDisks.insert(it->first);
+    }
+
+    // the warden (possibly restarted) numbers its metrics reports anew
+    const TVSlotId startingId(nodeId, Min<Schema::VSlot::PDiskID::Type>(), Min<Schema::VSlot::VSlotID::Type>());
+    for (auto it = VSlots.lower_bound(startingId); it != VSlots.end() && it->first.NodeId == nodeId; ++it) {
+        it->second->LastMetricsSequence = 0;
     }
 
     node.LastConnectTimestamp = TInstant::Now();
@@ -615,6 +647,8 @@ void TBlobStorageController::OnWardenDisconnected(TNodeId nodeId, TActorId serve
     node.ConnectedServerId = {};
     node.InterconnectSessionId = {};
     node.Registered = false;
+    DatabaseSpace.UnsubscribeNode(nodeId);
+    OnStandbyWriterLost(nodeId);
 
     for (const TGroupId groupId : std::exchange(node.WaitingForGroups, {})) {
         if (TGroupInfo *group = FindGroup(groupId)) {
@@ -675,6 +709,9 @@ void TBlobStorageController::OnWardenDisconnected(TNodeId nodeId, TActorId serve
     node.LastDisconnectTimestamp = now;
     node.DisconnectedTimestampMono = mono;
     Execute(new TTxUpdateNodeDisconnectTimestamp(nodeId, this));
+    if (!StandbySealingTargets.empty()) {
+        ProcessSyncers(); // the seals waiting for the node stop waiting in a while
+    }
 }
 
 void TBlobStorageController::EraseKnownDrivesOnDisconnected(TNodeInfo *nodeInfo) {

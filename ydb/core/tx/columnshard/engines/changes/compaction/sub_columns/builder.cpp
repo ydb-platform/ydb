@@ -13,7 +13,7 @@ namespace NKikimr::NOlap::NCompaction::NSubColumns {
 
 std::shared_ptr<NArrow::NAccessor::IChunkedArray> TMergedBuilder::MaybeDictionaryEncode(
     const std::shared_ptr<NArrow::NAccessor::IChunkedArray>& accessor, const ui32 filledRecordsCount, const EValueType valueType) const {
-    if (!NArrow::NAccessor::NSubColumns::DictionaryApplicableForValueType(valueType)) {
+    if (!NArrow::NAccessor::NSubColumns::CanBeDictionaryEncoded(valueType)) {
         return accessor;
     }
     const auto enumerateNotNull = [&accessor](const auto& consumer) {
@@ -37,8 +37,9 @@ std::shared_ptr<NArrow::NAccessor::IChunkedArray> TMergedBuilder::MaybeDictionar
     if (!Settings.IsDictionary(filledRecordsCount, enumerateNotNull)) {
         return accessor;
     }
-    const NArrow::NAccessor::TChunkConstructionData cData(
-        accessor->GetRecordsCount(), nullptr, arrow::binary(), NArrow::NSerialization::TSerializerContainer::GetDefaultSerializer());
+    const NArrow::NAccessor::TChunkConstructionData cData(accessor->GetRecordsCount(), nullptr,
+        NArrow::NAccessor::NSubColumns::GetArrowTypeForValueType(valueType),
+        NArrow::NSerialization::TSerializerContainer::GetDefaultSerializer());
     return NArrow::NAccessor::NDictionary::TConstructor().Construct(accessor, cData).DetachResult();
 }
 
@@ -49,7 +50,7 @@ TColumnPortionResult TMergedBuilder::Finish(const TColumnMergeContext& cmContext
     std::vector<TColumnPortionResult> portions;
     IColumnMerger::TPortionColumnChunkWriter<NArrow::NAccessor::TSubColumnsArray, NArrow::NAccessor::NSubColumns::TConstructor> pColumn(
         NArrow::NAccessor::NSubColumns::TConstructor(), cmContext.GetColumnId());
-    AFL_VERIFY(Result.size());
+    YDB_LOG_VERIFY(Result.size());
     for (auto&& p : Result) {
         pColumn.AddChunk(p, cmContext);
     }
@@ -57,7 +58,7 @@ TColumnPortionResult TMergedBuilder::Finish(const TColumnMergeContext& cmContext
 }
 
 void TMergedBuilder::FlushData() {
-    AFL_VERIFY(RecordIndex);
+    YDB_LOG_VERIFY(RecordIndex);
     auto portionOthersData = OthersBuilder->Finish(Remapper.BuildRemapInfo(OthersBuilder->GetStatsByKeyIndex(), Settings, RecordIndex));
     std::vector<std::shared_ptr<NArrow::NAccessor::IChunkedArray>> arrays;
     TDictStats::TBuilder statsBuilder;
@@ -84,13 +85,10 @@ void TMergedBuilder::Initialize() {
         const auto valueType = ResultColumnStats.GetValueType(i);
         switch (ResultColumnStats.GetAccessorType(i)) {
             case NArrow::NAccessor::IChunkedArray::EType::Array:
-                ColumnBuilders.emplace_back(
-                    TPlainRuntimeBuilder(NArrow::NAccessor::NSubColumns::GetArrowTypeForValueType(valueType)), valueType);
+                ColumnBuilders.emplace_back(TEncodingPlainBuilder(valueType, 0, 0), valueType);
                 break;
             case NArrow::NAccessor::IChunkedArray::EType::SparsedArray:
-                // Native scalars are never sparsed, so a sparsed column is always binary-backed.
-                AFL_VERIFY(valueType == EValueType::BinaryJson || valueType == EValueType::String)("value_type", (ui32)valueType);
-                ColumnBuilders.emplace_back(TSparsedBuilder(nullptr, 0, 0), valueType);
+                ColumnBuilders.emplace_back(TEncodingSparsedBuilder(valueType, 0, 0), valueType);
                 break;
             case NArrow::NAccessor::IChunkedArray::EType::Undefined:
             case NArrow::NAccessor::IChunkedArray::EType::SerializedChunkedArray:
@@ -101,7 +99,7 @@ void TMergedBuilder::Initialize() {
             // Dictionary is never planned here by construction: GetAccessorType() defers it to
             // MaybeDictionaryEncode after materialization, so the plan only yields Array/Sparsed.
             case NArrow::NAccessor::IChunkedArray::EType::Dictionary:
-                AFL_VERIFY(false);
+                YDB_LOG_VERIFY(false);
         }
     }
     OthersBuilder = TOthersData::MakeMergedBuilder();

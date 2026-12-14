@@ -1,20 +1,28 @@
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/keyvalue/keyvalue_events.h>
 #include <ydb/core/persqueue/events/global.h>
+#include <ydb/core/persqueue/events/internal.h>
+#include <ydb/core/persqueue/pqtablet/blob/blob.h>
+#include <ydb/core/persqueue/pqtablet/blob/header.h>
 #include <ydb/core/persqueue/pqtablet/partition/partition.h>
+#include <ydb/core/persqueue/public/write_id.h>
 #include <ydb/core/persqueue/ut/common/pq_ut_common.h>
 #include <ydb/core/quoter/public/quoter.h>
 #include <ydb/core/security/ticket_parser.h>
+#include <ydb/core/tx/tx_processing.h>
 
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_messages_int.h>
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/fake_scheme_shard.h>
 #include <ydb/core/testlib/tablet_helpers.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/scope.h>
 #include <util/stream/mem.h>
 #include <util/stream/output.h>
 #include <util/stream/zlib.h>
@@ -78,6 +86,7 @@ void TestPartitionMetaOffsetsSurviveRestart(TTestContext& tc, bool enableRetenti
 
 TString MakeKafkaBatchPayload(
     const TVector<TString>& values,
+    ui64 baseSequence = 1,
     NKafka::ECompressionType compression = NKafka::ECompressionType::NONE,
     const TVector<TString>& keys = {})
 {
@@ -92,7 +101,7 @@ TString MakeKafkaBatchPayload(
     batch.MaxTimestamp = 1000 + values.size() - 1;
     batch.ProducerId = 42;
     batch.ProducerEpoch = 0;
-    batch.BaseSequence = 1;
+    batch.BaseSequence = baseSequence;
 
     batch.Records.reserve(values.size());
     for (size_t i = 0; i < values.size(); ++i) {
@@ -142,7 +151,7 @@ void CmdWriteKafkaBatch(
             auto* write = req->AddCmdWrite();
             write->SetSourceId(sourceId);
             write->SetSeqNo(seqNo);
-            const TString kafkaBatchPayload = MakeKafkaBatchPayload(values, batchCompression, keys);
+            const TString kafkaBatchPayload = MakeKafkaBatchPayload(values, seqNo, batchCompression, keys);
             NKikimrPQClient::TDataChunk dataChunk;
             dataChunk.SetChunkType(NKikimrPQClient::TDataChunk::REGULAR);
             dataChunk.SetCodec(static_cast<NPersQueueCommon::ECodec>(static_cast<int>(Ydb::Topic::CODEC_KAFKA_BATCH) - 1));
@@ -353,6 +362,23 @@ bool TryPQGetPartInfo(ui64 expectedStartOffset, ui64 expectedEndOffset, TTestCon
     return false;
 }
 
+ui64 GetLastWriteTimestamp(i32 partitionId, TTestContext& tc) {
+    tc.Runtime->SendToPipe(tc.TabletId, tc.Edge, new TEvPersQueue::TEvStatus(), 0, GetPipeConfigWithRetries());
+
+    TAutoPtr<IEventHandle> handle;
+    auto* result = tc.Runtime->GrabEdgeEvent<TEvPersQueue::TEvStatusResponse>(handle);
+    UNIT_ASSERT(result);
+
+    for (const auto& partition : result->Record.GetPartResult()) {
+        if (partition.GetPartition() == partitionId) {
+            return partition.GetLastWriteTimestampMs();
+        }
+    }
+
+    UNIT_FAIL("Partition " << partitionId << " is missing in status response");
+    return 0;
+}
+
 void WaitRetentionCleanup(TTestContext& tc,
                           ui64 expectedStartOffset,
                           ui64 expectedEndOffset,
@@ -375,6 +401,81 @@ void WaitRetentionCleanup(TTestContext& tc,
     }
 
     PQGetPartInfo(expectedStartOffset, expectedEndOffset, tc);
+}
+
+Y_UNIT_TEST_TWIN(ReadAndCommitRestrictedByWriteMode, kafka) {
+    for (const size_t size : {16u, 600u * 1024, 3u * 1024 * 1024}) {
+        for (const ui32 count : {1u, 2u}) {
+            TTestContext tc;
+            TFinalizer finalizer(tc);
+            tc.Prepare();
+            tc.Runtime->SetScheduledLimit(5000);
+            SetEnableTopicMessagesBatching(tc);
+            const TVector<TConsumerPreparationParameters> consumers = {
+                {.Name = "replication", .Type = NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION},
+            };
+            PQTabletPrepare({.partitions = 1, .writeSpeed = 50_MB}, consumers, *tc.Runtime, tc.TabletId, tc.Edge);
+
+            const TString data(size, 'x');
+            if (kafka) {
+                CmdWriteKafkaBatch(0, "source", 1, TVector<TString>(count, data), tc, 10);
+            } else {
+                TVector<std::pair<ui64, TString>> messages;
+                for (ui32 i = 0; i < count; ++i) {
+                    messages.emplace_back(i + 1, data);
+                }
+                CmdWrite(0, "source", messages, tc, false, {}, true, "", -1, 10);
+            }
+
+            TPQCmdReadSettings readSettings{"", 0, 0, count, 16_MB, count};
+            auto checkRead = [&] {
+                const auto result = CmdReadAndGetResult(readSettings, tc);
+                UNIT_ASSERT(result.ResultSize() > 0);
+                UNIT_ASSERT_VALUES_EQUAL(result.GetResult(0).GetOffset(), 10);
+            };
+            checkRead();
+
+            ui32 version = 1'000'000;
+            auto setMode = [&](NKikimrPQ::TPQTabletConfig::EWriteMode mode) {
+                auto config = MakePQTabletConfig({.partitions = 1, .writeSpeed = 50_MB}, consumers, *tc.Runtime, ++version);
+                config.SetWriteMode(mode);
+                SendPQTabletConfig(*tc.Runtime, tc.TabletId, tc.Edge, config, version, version);
+            };
+            i64 committed = CmdGetOffset(0, "user", 0, tc);
+            ui64 offset = 10;
+            for (auto mode : {NKikimrPQ::TPQTabletConfig::WRITE_UNAVAILABLE, NKikimrPQ::TPQTabletConfig::WRITE_PROHIBITED}) {
+                setMode(mode);
+                auto checkError = [&] {
+                    TAutoPtr<IEventHandle> handle;
+                    const auto* response = tc.Runtime->GrabEdgeEvent<TEvPersQueue::TEvResponse>(handle);
+                    UNIT_ASSERT(response);
+                    const auto expected = mode == NKikimrPQ::TPQTabletConfig::WRITE_UNAVAILABLE
+                        ? NPersQueue::NErrorCode::ERROR : NPersQueue::NErrorCode::BAD_REQUEST;
+                    UNIT_ASSERT_C(response->Record.GetErrorCode() == expected, response->Record.DebugString());
+                    UNIT_ASSERT(response->Record.GetPartitionResponse().GetCloseSession());
+                    UNIT_ASSERT(!response->Record.GetPartitionResponse().HasCmdReadResult());
+                };
+                BeginCmdRead(readSettings, tc);
+                checkError();
+
+                auto request = MakeHolder<TEvPersQueue::TEvRequest>();
+                auto* partition = request->Record.MutablePartitionRequest();
+                partition->SetPartition(0);
+                partition->MutableCmdSetClientOffset()->SetClientId("user");
+                partition->MutableCmdSetClientOffset()->SetOffset(offset);
+                tc.Runtime->SendToPipe(tc.TabletId, tc.Edge, request.Release(), 0, GetPipeConfigWithRetries());
+                checkError();
+                CmdGetOffset(0, "user", committed, tc);
+                CmdSetOffset(0, "replication", offset, false, tc);
+                CmdGetOffset(0, "replication", offset, tc);
+
+                setMode(NKikimrPQ::TPQTabletConfig::WRITE_AVAILABLE);
+                checkRead();
+                CmdSetOffset(0, "user", offset, false, tc);
+                committed = CmdGetOffset(0, "user", offset++, tc);
+            }
+        }
+    }
 }
 
 Y_UNIT_TEST(TestCompaction) {
@@ -423,6 +524,145 @@ Y_UNIT_TEST(TestCompaction) {
     });
 }
 
+// Regression for https://github.com/ydb-platform/ydb/issues/49436:
+// failed/partial KV/cache read for compaction (cookie=ReadBlobsForCompaction) must not
+// unpack empty blobs in CompactRequestedBlob/GetBatches. After the failure goes
+// away, a later compaction must keep the same messages (no loss / no duplicates).
+enum class ECompactionBlobReadInjection {
+    // Production shape from #49436: Error set, all RawValues cleared.
+    ErrorAndAllBlobsEmpty,
+    // Exercises the empty-blob branch with HasError==false. Keep Blobs[0] nonempty
+    // to satisfy TEvBlobResponse::Check(); clear a later blob (OVERRUN/crop-like).
+    OkWithLaterBlobEmpty,
+};
+
+void TestCompactionSurvivesFailedBlobRead(ECompactionBlobReadInjection injection) {
+    TTestContext tc;
+    TFinalizer finalizer(tc);
+    tc.EnableDetailedPQLog = true;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(50000);
+    // High threshold so writes do not trigger async compaction before we inject the failure.
+    // ForceCompaction still runs because it passes force=true.
+    tc.Runtime->GetAppData(0).PQConfig.MutableCompactionConfig()->SetBlobsCount(300);
+
+    // Blobs below low watermark are read+rewritten (not renamed) during compaction.
+    PQTabletPrepare({.partitions = 1, .lowWatermark = 10_MB, .writeSpeed = 50_MB},
+                    {{"user1", true}}, tc);
+
+    const TString sourceId = "sourceid_compaction_fail_read";
+    constexpr ui64 startOffset = 100;
+    constexpr ui64 initialMessages = 8;
+    constexpr ui64 totalMessages = 9;
+    const ui64 endOffset = startOffset + totalMessages;
+    TVector<TString> payloads;
+    payloads.reserve(totalMessages);
+    TVector<i32> expectedOffsets;
+    expectedOffsets.reserve(totalMessages);
+    for (ui64 i = 0; i < totalMessages; ++i) {
+        expectedOffsets.push_back(static_cast<i32>(startOffset + i));
+    }
+    for (ui64 i = 0; i < initialMessages; ++i) {
+        payloads.emplace_back(TString(200_KB, static_cast<char>('a' + i)));
+        TVector<std::pair<ui64, TString>> data;
+        data.emplace_back(i + 1, payloads.back());
+        CmdWrite(0, sourceId, data, tc, false, {}, i == 0, "", -1, static_cast<i64>(startOffset + i));
+    }
+
+    bool injected = false;
+    tc.Runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+        if (auto* event = ev->CastAsLocal<TEvPQ::TEvBlobResponse>()) {
+            if (!injected && event->GetCookie() == TPartition::ERequestCookie::ReadBlobsForCompaction) {
+                injected = true;
+
+                TVector<TRequestedBlob> blobs = event->GetBlobs();
+                UNIT_ASSERT_C(!blobs.empty(), "compaction blob read response has no blobs");
+
+                TErrorInfo error;
+                switch (injection) {
+                    case ECompactionBlobReadInjection::ErrorAndAllBlobsEmpty:
+                        for (auto& blob : blobs) {
+                            blob.Clear();
+                        }
+                        error = TErrorInfo(NPersQueue::NErrorCode::ERROR, "injected BS/KV failure");
+                        break;
+                    case ECompactionBlobReadInjection::OkWithLaterBlobEmpty:
+                        UNIT_ASSERT_C(blobs.size() >= 2,
+                            "need at least two blobs to clear a later one while keeping Blobs[0]");
+                        UNIT_ASSERT_C(!blobs[0].Empty(), "Blobs[0] must stay nonempty for Check()");
+                        for (size_t i = 1; i < blobs.size(); ++i) {
+                            blobs[i].Clear();
+                        }
+                        // Default TErrorInfo is OK → HasError() == false.
+                        break;
+                }
+
+                const TActorId recipient = ev->Recipient;
+                const TActorId sender = ev->Sender;
+                auto* poisoned = new TEvPQ::TEvBlobResponse(
+                    /*cookie=*/0,
+                    std::move(blobs),
+                    error);
+                poisoned->Check();
+                ev.Reset(new IEventHandle(recipient, sender, poisoned));
+            }
+        }
+        return TTestActorRuntimeBase::EEventAction::PROCESS;
+    });
+
+    CmdRunCompaction(0, tc);
+
+    TDispatchOptions options;
+    options.CustomFinalCondition = [&] { return injected; };
+    tc.Runtime->DispatchEvents(options);
+    UNIT_ASSERT(injected);
+
+    // After the fix: tablet stays alive and accepts further writes.
+    // Before the fix: AFL_ENSURE(Data != End) aborts while handling the poisoned response.
+    payloads.emplace_back(TString(1_KB, 'y'));
+    TVector<std::pair<ui64, TString>> more;
+    more.emplace_back(totalMessages, payloads.back());
+    CmdWrite(0, sourceId, more, tc, false, {}, false, "", -1, static_cast<i64>(startOffset + initialMessages));
+    PQGetPartInfo(startOffset, endOffset, tc);
+
+    // Error is gone: next forced compaction must succeed and preserve the log.
+    tc.Runtime->SetObserverFunc([](TAutoPtr<IEventHandle>&) {
+        return TTestActorRuntimeBase::EEventAction::PROCESS;
+    });
+    CmdRunCompaction(0, tc);
+
+    auto assertExactLog = [&](const char* stage) {
+        PQGetPartInfo(startOffset, endOffset, tc);
+
+        TPQCmdReadSettings readSettings{
+            "", 0, static_cast<i64>(startOffset), static_cast<ui32>(totalMessages + 1), 64_MB,
+            static_cast<ui32>(totalMessages), false,
+            expectedOffsets, 0, 0, "user1"};
+        const auto readResult = CmdReadAndGetResult(readSettings, tc);
+        UNIT_ASSERT_VALUES_EQUAL_C(readResult.ResultSize(), totalMessages, stage);
+        for (ui64 i = 0; i < totalMessages; ++i) {
+            const auto& msg = readResult.GetResult(i);
+            UNIT_ASSERT_VALUES_EQUAL_C(msg.GetOffset(), startOffset + i, stage);
+            UNIT_ASSERT_VALUES_EQUAL_C(msg.GetSeqNo(), i + 1, stage);
+            UNIT_ASSERT_VALUES_EQUAL_C(msg.GetSourceId(), sourceId, stage);
+            UNIT_ASSERT_VALUES_EQUAL_C(msg.GetData(), payloads[i], stage);
+        }
+    };
+
+    assertExactLog("after successful compaction");
+
+    // Restart forces a fresh load from KV (compaction zone), not in-memory FastWrite state.
+    PQTabletRestart(tc);
+    assertExactLog("after restart");
+}
+
+Y_UNIT_TEST(CompactionSurvivesFailedBlobRead) {
+    TestCompactionSurvivesFailedBlobRead(ECompactionBlobReadInjection::ErrorAndAllBlobsEmpty);
+}
+
+Y_UNIT_TEST(CompactionSurvivesEmptyLaterBlobWithoutError) {
+    TestCompactionSurvivesFailedBlobRead(ECompactionBlobReadInjection::OkWithLaterBlobEmpty);
+}
 
 Y_UNIT_TEST(BatchedMessagesWriteWithoutFeatureFlagFails) {
     TTestContext tc;
@@ -434,6 +674,40 @@ Y_UNIT_TEST(BatchedMessagesWriteWithoutFeatureFlagFails) {
 
     CmdWriteBatched(0, "sourceid_batch_disabled", 1, TString(16, 'a'), 5, tc, -1, false, std::nullopt, NPersQueue::NErrorCode::BAD_REQUEST);
     PQGetPartInfo(0, 0, tc);
+}
+
+Y_UNIT_TEST(CmdWriteRejectsExplicitHashLongerThan255) {
+    TTestContext tc;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(5000);
+    PQTabletPrepare({.partitions = 1, .writeSpeed = 50_MB}, {{"user1", true}}, tc);
+
+    const TString ownerCookie = CmdSetOwner(tc.Runtime.Get(), tc.TabletId, tc.Edge, 0).first;
+    auto request = MakeHolder<TEvPersQueue::TEvRequest>();
+    auto* partitionRequest = request->Record.MutablePartitionRequest();
+    partitionRequest->SetPartition(0);
+    partitionRequest->SetOwnerCookie(ownerCookie);
+    partitionRequest->SetMessageNo(1);
+
+    auto* write = partitionRequest->AddCmdWrite();
+    write->SetSourceId("source");
+    write->SetSeqNo(1);
+    write->SetData("data");
+    write->SetLogicalMessageCount(1);
+    write->SetExplicitHash(TString(256, 'h'));
+
+    tc.Runtime->SendToPipe(tc.TabletId, tc.Edge, request.Release(), 0, GetPipeConfigWithRetries());
+
+    TAutoPtr<IEventHandle> handle;
+    auto* response = tc.Runtime->GrabEdgeEventIf<TEvPersQueue::TEvResponse>(handle,
+        [](const TEvPersQueue::TEvResponse& event) {
+            return event.Record.GetErrorCode() != NPersQueue::NErrorCode::OK;
+        });
+    UNIT_ASSERT(response);
+    UNIT_ASSERT_VALUES_EQUAL(
+        static_cast<ui32>(response->Record.GetErrorCode()),
+        static_cast<ui32>(NPersQueue::NErrorCode::BAD_REQUEST));
+    UNIT_ASSERT_VALUES_EQUAL(response->Record.GetErrorReason(), "too long explicit hash");
 }
 
 Y_UNIT_TEST(BatchedMessagesWriteWithoutMaxSeqNoFails) {
@@ -921,6 +1195,811 @@ Y_UNIT_TEST(BatchedMessagesCompaction) {
     CmdReadAndAssertBatched(readSettings, tc, writes, dataSize);
 }
 
+struct TExpectedReadMessage {
+    ui64 SeqNo = 0;
+    ui64 LogicalMessageCount = 1;
+    ui64 Offset = 0;
+    TString Data;
+};
+
+TPQCmdReadSettings MakeBatchAwareReadSettings(
+    ui64 offset,
+    ui32 count,
+    ui32 size = 64_MB,
+    const TString& user = "user1")
+{
+    TPQCmdReadSettings settings{"", 0, static_cast<i64>(offset), count, size, 0, false, {}, 0, 0, user};
+    settings.CanReadBatches = true;
+    return settings;
+}
+
+void AssertReadMessage(
+    const NKikimrClient::TCmdReadResult::TResult& actual,
+    const TExpectedReadMessage& expected)
+{
+    UNIT_ASSERT_VALUES_EQUAL(actual.GetOffset(), expected.Offset);
+    UNIT_ASSERT_VALUES_EQUAL(actual.GetSeqNo(), static_cast<i64>(expected.SeqNo));
+    UNIT_ASSERT_VALUES_EQUAL(actual.GetLogicalMessageCount(), expected.LogicalMessageCount);
+    UNIT_ASSERT_VALUES_EQUAL(actual.GetData(), expected.Data);
+}
+
+Y_UNIT_TEST(RejectForwardedWriteFromStoppedMirrorer) {
+    TTestContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    TActorId tablet;
+    auto init = tc.Runtime->AddObserver<TEvPQ::TEvInitComplete>([&](auto& ev) {
+        tablet = ev->Recipient;
+    });
+    TActorId mirrorer;
+    auto credentials = tc.Runtime->AddObserver<TEvPQ::TEvInitCredentials>([&](auto& ev) {
+        mirrorer = ev->Sender;
+        ev.Reset();
+    });
+
+    auto config = MakePQTabletConfig({.partitions = 1, .writeSpeed = 50_MB}, {}, *tc.Runtime, 1);
+    auto applyConfig = [&] {
+        SendPQTabletConfig(*tc.Runtime, tc.TabletId, tc.Edge, config, tc.NextPqConfigTxId++, tc.NextPqConfigPlanStep++);
+        tc.Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    };
+    config.MutablePartitionConfig()->MutableMirrorFrom()->SetMirrorConsumerOffsets(true);
+    applyConfig();
+    UNIT_ASSERT(tablet && mirrorer);
+    const auto oldMirrorer = mirrorer;
+
+    auto request = MakeHolder<TEvPersQueue::TEvRequest>();
+    request->FromMirrorer = true;
+    auto* partition = request->Record.MutablePartitionRequest();
+    partition->SetPartition(0);
+    partition->SetMessageNo(0);
+    partition->SetCmdWriteOffset(0);
+    auto* message = partition->AddCmdWrite();
+    message->SetSeqNo(1);
+    message->SetDisableDeduplication(true);
+    message->SetLogicalMessageCount(1);
+    message->SetData("payload");
+    TBlockEvents<TEvPQ::TEvWrite> writes(*tc.Runtime);
+    tc.Runtime->Send(tablet, oldMirrorer, request.Release());
+    tc.Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    UNIT_ASSERT_VALUES_EQUAL(writes.size(), 1);
+
+    config.SetVersion(2);
+    config.MutablePartitionConfig()->ClearMirrorFrom();
+    applyConfig();
+    config.SetVersion(3);
+    config.MutablePartitionConfig()->MutableMirrorFrom()->SetMirrorConsumerOffsets(true);
+    applyConfig();
+    UNIT_ASSERT_UNEQUAL(mirrorer, oldMirrorer);
+
+    TBlockEvents<TEvPQ::TEvError> errors(*tc.Runtime);
+    writes.Stop().Unblock();
+    tc.Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    UNIT_ASSERT_VALUES_EQUAL(errors.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(errors.front()->Get()->Error, "Mirroring has stopped");
+    errors.Stop().Unblock();
+    PQGetPartInfo(0, 0, tc);
+}
+
+void TestMirroredOffsetSurvivesRestart(bool kafkaBatch) {
+    for (bool prefill : {false, true}) {
+        TTestContext tc;
+        TFinalizer finalizer(tc);
+        tc.Prepare();
+        tc.Runtime->SetScheduledLimit(50000);
+        tc.Runtime->GetAppData(0).PQConfig.MutableCompactionConfig()->SetBlobsCount(0);
+        SetEnableTopicMessagesBatching(tc);
+
+        TActorId partitionActor;
+        tc.Runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvPQ::TEvInitComplete::EventType
+                && ev->Get<TEvPQ::TEvInitComplete>()->Partition == TPartitionId(0)) {
+                partitionActor = ev->Sender;
+            }
+            return TTestActorRuntimeBase::EEventAction::PROCESS;
+        });
+        PQTabletPrepare({.partitions = 1, .specVersion = 1, .writeSpeed = 50_MB}, {{"user1", true}}, tc);
+        PQGetPartInfo(0, 0, tc);
+        UNIT_ASSERT(partitionActor);
+        tc.Runtime->SetObserverFunc(TTestActorRuntimeBase::DefaultObserverFunc);
+
+        TVector<TExpectedReadMessage> expected;
+        if (prefill) {
+            CmdWrite(0, "sourceid_before_gap", {{1, "before-gap"}}, tc);
+            expected.push_back({.SeqNo = 1, .Offset = 0, .Data = "before-gap"});
+        }
+        TActorId mirrorer;
+        auto observeMirrorer = tc.Runtime->AddObserver<TEvPQ::TEvInitCredentials>([&](auto& ev) {
+            mirrorer = ev->Sender;
+            ev.Reset();
+        });
+        auto config = MakePQTabletConfig({.partitions = 1, .writeSpeed = 50_MB},
+            {{.Name = "user1", .Important = true}}, *tc.Runtime, 2);
+        config.MutablePartitionConfig()->MutableMirrorFrom()->SetMirrorConsumerOffsets(true);
+        SendPQTabletConfig(*tc.Runtime, tc.TabletId, tc.Edge, config, tc.NextPqConfigTxId++, tc.NextPqConfigPlanStep++);
+        tc.Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT(mirrorer);
+        constexpr ui64 mirroredOffset = 1000;
+        // Only an empty partition advances its boundaries to the replicated position.
+        const ui64 expectedStartOffset = prefill ? 0 : mirroredOffset;
+        const ui64 expectedEndOffset = prefill ? 1 : mirroredOffset;
+        auto replicationData = MakeHolder<TEvPQ::TEvReplicationData>();
+        replicationData->MirroredOffset = mirroredOffset;
+        tc.Runtime->Send(new IEventHandle(partitionActor, mirrorer, replicationData.Release(), 0, 17));
+        tc.Runtime->SimulateSleep(TDuration::Seconds(1));
+        PQGetPartInfo(expectedStartOffset, expectedEndOffset, tc);
+
+        config.SetVersion(3);
+        config.MutablePartitionConfig()->ClearMirrorFrom();
+        SendPQTabletConfig(*tc.Runtime, tc.TabletId, tc.Edge, config, tc.NextPqConfigTxId++, tc.NextPqConfigPlanStep++);
+        PQTabletRestart(tc);
+        PQGetPartInfo(expectedStartOffset, expectedEndOffset, tc);
+
+        const TVector<TString> values = {"after-gap", TString(1_MB, 'x')};
+        if (kafkaBatch) {
+            // No explicit write offset: both native and Kafka writes must use the restored floor.
+            CmdWriteKafkaBatch(0, "sourceid_after_gap", 1, values, tc);
+            NKikimrPQClient::TDataChunk chunk;
+            chunk.SetChunkType(NKikimrPQClient::TDataChunk::REGULAR);
+            chunk.SetCodec(static_cast<NPersQueueCommon::ECodec>(static_cast<int>(Ydb::Topic::CODEC_KAFKA_BATCH) - 1));
+            chunk.SetData(MakeKafkaBatchPayload(values));
+            expected.push_back({.SeqNo = 1, .LogicalMessageCount = 2,
+                .Offset = mirroredOffset, .Data = chunk.SerializeAsString()});
+        } else {
+            CmdWrite(0, "sourceid_after_gap", {{1, values[0]}, {2, values[1]}}, tc);
+            expected.push_back({.SeqNo = 1, .Offset = mirroredOffset, .Data = values[0]});
+            expected.push_back({.SeqNo = 2, .Offset = mirroredOffset + 1, .Data = values[1]});
+        }
+
+        auto checkReads = [&] {
+            for (ui64 readOffset : {ui64(0), mirroredOffset / 2}) {
+                size_t index = prefill && readOffset > 0 ? 1 : 0;
+                while (index < expected.size()) {
+                    const auto result = CmdReadAndGetResult(MakeBatchAwareReadSettings(readOffset, mirroredOffset + 2), tc);
+                    UNIT_ASSERT(result.ResultSize() > 0);
+                    UNIT_ASSERT(index + result.ResultSize() <= expected.size());
+                    for (const auto& message : result.GetResult()) {
+                        AssertReadMessage(message, expected[index++]);
+                        readOffset = message.GetOffset() + message.GetLogicalMessageCount();
+                    }
+                }
+            }
+        };
+        checkReads();
+        PQTabletRestart(tc);
+        checkReads();
+    }
+}
+
+Y_UNIT_TEST(MirroredOffsetSurvivesRestart) {
+    TestMirroredOffsetSurvivesRestart(false);
+}
+
+Y_UNIT_TEST(MirroredOffsetSurvivesRestartKafkaBatch) {
+    TestMirroredOffsetSurvivesRestart(true);
+}
+
+void ReadAndAssertBatchAwareMessages(
+    TTestContext& tc,
+    const TVector<TExpectedReadMessage>& expected,
+    ui64 endOffset)
+{
+    size_t readIdx = 0;
+    while (readIdx < expected.size()) {
+        const ui64 offset = expected[readIdx].Offset;
+        auto readSettings = MakeBatchAwareReadSettings(
+            offset,
+            static_cast<ui32>(endOffset - offset));
+
+        const auto readResult = CmdReadAndGetResult(readSettings, tc);
+        UNIT_ASSERT_C(readResult.ResultSize() > 0,
+            "read returned no messages at offset " << offset);
+        UNIT_ASSERT_C(readIdx + readResult.ResultSize() <= expected.size(),
+            "read returned more physical messages than expected at offset " << offset);
+
+        for (ui32 i = 0; i < readResult.ResultSize(); ++i) {
+            AssertReadMessage(readResult.GetResult(i), expected[readIdx + i]);
+        }
+
+        readIdx += readResult.ResultSize();
+    }
+
+    UNIT_ASSERT_VALUES_EQUAL(readIdx, expected.size());
+}
+
+size_t FindExpectedMessageForOffset(const TVector<TExpectedReadMessage>& expected, ui64 offset) {
+    for (size_t i = 0; i < expected.size(); ++i) {
+        const auto& msg = expected[i];
+        const ui64 nextOffset = msg.Offset + msg.LogicalMessageCount;
+        if (msg.Offset <= offset && offset < nextOffset) {
+            return i;
+        }
+    }
+
+    UNIT_FAIL("offset " << offset << " is not covered by expected messages");
+    return 0;
+}
+
+TExpectedReadMessage MakeExpectedMessage(ui64 offset, ui64 logicalMessageCount, size_t dataSize, char fill) {
+    return {
+        .SeqNo = offset + 1,
+        .LogicalMessageCount = logicalMessageCount,
+        .Offset = offset,
+        .Data = TString(dataSize, fill),
+    };
+}
+
+void WriteBatchedMessage(
+    TTestContext& tc,
+    const TString& sourceId,
+    const TExpectedReadMessage& msg)
+{
+    CmdWriteBatched(
+        0,
+        sourceId,
+        msg.SeqNo,
+        msg.Data,
+        msg.LogicalMessageCount,
+        tc,
+        static_cast<i64>(msg.Offset));
+}
+
+void WritePlainMessage(
+    TTestContext& tc,
+    const TString& sourceId,
+    const TExpectedReadMessage& msg)
+{
+    CmdWrite(
+        0,
+        sourceId,
+        {{msg.SeqNo, msg.Data}},
+        tc,
+        false,
+        {},
+        false,
+        "",
+        -1,
+        static_cast<i64>(msg.Offset));
+}
+
+struct TTransactionalOwnership {
+    TString OwnerCookie;
+    TActorId Pipe;
+    ui32 SupportivePartition = 0;
+};
+
+TTransactionalOwnership CreateTransactionalOwnership(
+    TTestContext& tc,
+    const TWriteId& writeId,
+    ui64 cookie = 123)
+{
+    auto pipe = tc.Runtime->ConnectToPipe(
+        tc.TabletId,
+        tc.Edge,
+        0,
+        GetPipeConfigWithRetries());
+
+    auto event = MakeHolder<TEvPersQueue::TEvRequest>();
+    auto* request = event->Record.MutablePartitionRequest();
+    request->SetTopic("/topic");
+    request->SetPartition(0);
+    request->SetCookie(cookie);
+    request->SetNeedSupportivePartition(true);
+    SetWriteId(*request, writeId);
+    ActorIdToProto(pipe, request->MutablePipeClient());
+
+    auto* cmdGetOwnership = request->MutableCmdGetOwnership();
+    cmdGetOwnership->SetOwner("default");
+    cmdGetOwnership->SetForce(true);
+
+    tc.Runtime->SendToPipe(
+        tc.TabletId,
+        tc.Edge,
+        event.Release(),
+        0,
+        GetPipeConfigWithRetries(),
+        pipe);
+
+    TAutoPtr<IEventHandle> handle;
+    auto* response = tc.Runtime->GrabEdgeEvent<TEvPersQueue::TEvResponse>(handle);
+    UNIT_ASSERT(response);
+    UNIT_ASSERT_VALUES_EQUAL(response->Record.GetStatus(), NMsgBusProxy::MSTATUS_OK);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(response->Record.GetErrorCode()), static_cast<int>(NPersQueue::NErrorCode::OK));
+    UNIT_ASSERT(response->Record.GetPartitionResponse().HasCmdGetOwnershipResult());
+
+    const auto& result = response->Record.GetPartitionResponse().GetCmdGetOwnershipResult();
+    UNIT_ASSERT(result.HasOwnerCookie());
+    UNIT_ASSERT(result.HasSupportivePartition());
+
+    return {
+        .OwnerCookie = result.GetOwnerCookie(),
+        .Pipe = pipe,
+        .SupportivePartition = static_cast<ui32>(result.GetSupportivePartition()),
+    };
+}
+
+void WriteTransactionalBatchedMessage(
+    TTestContext& tc,
+    const TTransactionalOwnership& ownership,
+    const TWriteId& writeId,
+    const TString& sourceId,
+    const TExpectedReadMessage& msg,
+    ui32 messageNo)
+{
+    auto event = MakeHolder<TEvPersQueue::TEvRequest>();
+    auto* request = event->Record.MutablePartitionRequest();
+    request->SetTopic("/topic");
+    request->SetPartition(0);
+    request->SetCookie(messageNo);
+    request->SetOwnerCookie(ownership.OwnerCookie);
+    request->SetMessageNo(messageNo);
+    SetWriteId(*request, writeId);
+    ActorIdToProto(ownership.Pipe, request->MutablePipeClient());
+
+    auto* cmdWrite = request->AddCmdWrite();
+    cmdWrite->SetSourceId(sourceId);
+    cmdWrite->SetSeqNo(msg.SeqNo);
+    cmdWrite->SetData(msg.Data);
+    cmdWrite->SetCreateTimeMS(TInstant::Now().MilliSeconds());
+    cmdWrite->SetUncompressedSize(msg.Data.size());
+    cmdWrite->SetLogicalMessageCount(msg.LogicalMessageCount);
+    cmdWrite->SetMaxSeqNo(msg.SeqNo + msg.LogicalMessageCount - 1);
+    cmdWrite->SetIgnoreQuotaDeadline(true);
+
+    tc.Runtime->SendToPipe(
+        tc.TabletId,
+        tc.Edge,
+        event.Release(),
+        0,
+        GetPipeConfigWithRetries(),
+        ownership.Pipe);
+
+    TAutoPtr<IEventHandle> handle;
+    auto* response = tc.Runtime->GrabEdgeEvent<TEvPersQueue::TEvResponse>(handle);
+    UNIT_ASSERT(response);
+    UNIT_ASSERT_VALUES_EQUAL(response->Record.GetStatus(), NMsgBusProxy::MSTATUS_OK);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(response->Record.GetErrorCode()), static_cast<int>(NPersQueue::NErrorCode::OK));
+    UNIT_ASSERT(response->Record.HasPartitionResponse());
+    UNIT_ASSERT(response->Record.GetPartitionResponse().HasCookie());
+    UNIT_ASSERT_VALUES_EQUAL(response->Record.GetPartitionResponse().GetCookie(), messageNo);
+    UNIT_ASSERT_VALUES_EQUAL(response->Record.GetPartitionResponse().CmdWriteResultSize(), 1);
+}
+
+void ProposeTopicWriteTransaction(
+    TTestContext& tc,
+    const TWriteId& writeId,
+    ui32 supportivePartition,
+    ui64 txId)
+{
+    auto event = MakeHolder<TEvPersQueue::TEvProposeTransactionBuilder>();
+    ActorIdToProto(tc.Edge, event->Record.MutableSourceActor());
+    event->Record.SetTxId(txId);
+
+    auto* body = event->Record.MutableData();
+    body->AddSendingShards(tc.TabletId);
+    body->AddReceivingShards(tc.TabletId);
+    body->SetImmediate(false);
+    SetWriteId(*body, writeId);
+
+    auto* operation = body->MutableOperations()->Add();
+    operation->SetPartitionId(0);
+    operation->SetPath("/topic");
+    operation->MutableWrite()->MutableTopic()->SetSupportivePartition(supportivePartition);
+
+    tc.Runtime->SendToPipe(tc.TabletId, tc.Edge, event.Release(), 0, GetPipeConfigWithRetries());
+}
+
+void WaitProposeTransactionResult(
+    TTestContext& tc,
+    ui64 txId,
+    NKikimrPQ::TEvProposeTransactionResult::EStatus status)
+{
+    TAutoPtr<IEventHandle> handle;
+    auto* event = tc.Runtime->GrabEdgeEvent<TEvPersQueue::TEvProposeTransactionResult>(handle);
+    UNIT_ASSERT(event);
+    UNIT_ASSERT(event->Record.HasTxId());
+    UNIT_ASSERT_VALUES_EQUAL(event->Record.GetTxId(), txId);
+    UNIT_ASSERT(event->Record.HasStatus());
+    UNIT_ASSERT_EQUAL_C(
+        event->Record.GetStatus(),
+        status,
+        "expected " << NKikimrPQ::TEvProposeTransactionResult_EStatus_Name(status)
+            << ", got " << NKikimrPQ::TEvProposeTransactionResult_EStatus_Name(event->Record.GetStatus()));
+}
+
+void SendPlanStep(TTestContext& tc, ui64 step, ui64 txId)
+{
+    auto event = MakeHolder<TEvTxProcessing::TEvPlanStep>();
+    event->Record.SetStep(step);
+    auto* tx = event->Record.AddTransactions();
+    tx->SetTxId(txId);
+    ActorIdToProto(tc.Edge, tx->MutableAckTo());
+
+    tc.Runtime->SendToPipe(tc.TabletId, tc.Edge, event.Release(), 0, GetPipeConfigWithRetries());
+}
+
+void WaitPlanStepAck(TTestContext& tc, ui64 step, ui64 txId)
+{
+    TAutoPtr<IEventHandle> handle;
+    auto* event = tc.Runtime->GrabEdgeEvent<TEvTxProcessing::TEvPlanStepAck>(handle);
+    UNIT_ASSERT(event);
+    UNIT_ASSERT(event->Record.HasStep());
+    UNIT_ASSERT_VALUES_EQUAL(event->Record.GetStep(), step);
+    UNIT_ASSERT_VALUES_EQUAL(event->Record.TxIdSize(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(event->Record.GetTxId(0), txId);
+}
+
+void WaitPlanStepAccepted(TTestContext& tc, ui64 step)
+{
+    TAutoPtr<IEventHandle> handle;
+    auto* event = tc.Runtime->GrabEdgeEvent<TEvTxProcessing::TEvPlanStepAccepted>(handle);
+    UNIT_ASSERT(event);
+    UNIT_ASSERT(event->Record.HasStep());
+    UNIT_ASSERT_VALUES_EQUAL(event->Record.GetStep(), step);
+}
+
+void CommitTopicWriteTransaction(
+    TTestContext& tc,
+    const TWriteId& writeId,
+    ui32 supportivePartition,
+    ui64 txId,
+    ui64 step)
+{
+    ProposeTopicWriteTransaction(tc, writeId, supportivePartition, txId);
+    WaitProposeTransactionResult(tc, txId, NKikimrPQ::TEvProposeTransactionResult::PREPARED);
+    SendPlanStep(tc, step, txId);
+    WaitProposeTransactionResult(tc, txId, NKikimrPQ::TEvProposeTransactionResult::COMPLETE);
+    WaitPlanStepAck(tc, step, txId);
+    WaitPlanStepAccepted(tc, step);
+}
+
+void CancelTopicWriteTransaction(
+    TTestContext& tc,
+    const TWriteId& writeId,
+    ui32 supportivePartition,
+    ui64 txId)
+{
+    ProposeTopicWriteTransaction(tc, writeId, supportivePartition, txId);
+    WaitProposeTransactionResult(tc, txId, NKikimrPQ::TEvProposeTransactionResult::PREPARED);
+
+    auto event = MakeHolder<TEvDataShard::TEvCancelTransactionProposal>(txId);
+    tc.Runtime->SendToPipe(tc.TabletId, tc.Edge, event.Release(), 0, GetPipeConfigWithRetries());
+}
+
+// Write many topic batches with different logical counts and payload sizes, compact them,
+// restart the tablet, and verify that a batch-aware reader sees every physical batch intact.
+Y_UNIT_TEST(BatchedMessagesManyShapesCompactionReadAll) {
+    TTestContext tc;
+    tc.EnableDetailedPQLog = true;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(100000);
+    SetEnableTopicMessagesBatching(tc);
+
+    // Keep written blobs below the low watermark so forced compaction rewrites them
+    // into the compacted zone instead of only renaming existing blobs.
+    PQTabletPrepare({
+        .partitions = 1,
+        .lowWatermark = 10_MB,
+        .writeSpeed = 50_MB,
+    }, {
+        {"user1", true},
+        {"user2", true},
+        {"user3", true},
+        {"user4", true},
+        {"user5", true},
+        {"user6", true},
+        {"user7", true},
+        {"user8", true},
+        {"user9", true},
+    }, tc);
+
+    const TString sourceId = "sourceid_batch_many_shapes_compact";
+    const TVector<ui64> messageCounts = {1, 2, 5, 17, 33};
+    const TVector<size_t> dataSizes = {16, 1_KB, 64_KB, 512_KB, 1536_KB};
+    TVector<TExpectedReadMessage> expected;
+    ui64 offset = 0;
+
+    for (ui32 cycle = 0; cycle < 8; ++cycle) {
+        for (ui32 i = 0; i < messageCounts.size(); ++i) {
+            expected.push_back(MakeExpectedMessage(
+                offset,
+                messageCounts[i],
+                dataSizes[i],
+                static_cast<char>('a' + (cycle + i) % 26)));
+            WriteBatchedMessage(tc, sourceId, expected.back());
+            offset += messageCounts[i];
+        }
+    }
+
+    PQGetPartInfo(0, offset, tc);
+
+    CmdRunCompaction(0, tc);
+    PQTabletRestart(tc);
+    PQGetPartInfo(0, offset, tc);
+
+    ReadAndAssertBatchAwareMessages(tc, expected, offset);
+}
+
+// Write several compacted topic batches and start reads from batch starts, middles,
+// ends, and cross-batch boundaries to verify offset-to-parent-batch mapping.
+Y_UNIT_TEST(BatchedMessagesManyShapesCompactionReadFromEveryBoundary) {
+    TTestContext tc;
+    tc.EnableDetailedPQLog = true;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(100000);
+    SetEnableTopicMessagesBatching(tc);
+
+    // This test reads from starts, middles, ends, and the next offset after
+    // several compacted batches to exercise offset-to-parent-batch mapping.
+    PQTabletPrepare({
+        .partitions = 1,
+        .lowWatermark = 10_MB,
+        .writeSpeed = 50_MB,
+    }, {
+        {"user1", true},
+        {"user2", true},
+        {"user3", true},
+        {"user4", true},
+        {"user5", true},
+        {"user6", true},
+        {"user7", true},
+        {"user8", true},
+    }, tc);
+
+    const TString sourceId = "sourceid_batch_many_shapes_boundaries";
+    const TVector<TExpectedReadMessage> expected = {
+        MakeExpectedMessage(0, 5, 2_MB, 'a'),
+        MakeExpectedMessage(5, 1, 16, 'b'),
+        MakeExpectedMessage(6, 17, 1_MB, 'c'),
+        MakeExpectedMessage(23, 2, 7_MB, 'd'),
+    };
+
+    for (const auto& msg : expected) {
+        WriteBatchedMessage(tc, sourceId, msg);
+    }
+
+    constexpr ui64 endOffset = 25;
+    PQGetPartInfo(0, endOffset, tc);
+
+    CmdRunCompaction(0, tc);
+    PQTabletRestart(tc);
+    PQGetPartInfo(0, endOffset, tc);
+
+    const TVector<ui64> readOffsets = {
+        0, 2, 4, 5, 6, 14, 22, 23,
+    };
+
+    for (size_t i = 0; i < readOffsets.size(); ++i) {
+        const ui64 readOffset = readOffsets[i];
+        auto readSettings = MakeBatchAwareReadSettings(
+            readOffset,
+            1,
+            64_MB,
+            "user" + ToString(i + 1));
+        const auto readResult = CmdReadAndGetResult(readSettings, tc);
+        UNIT_ASSERT_VALUES_EQUAL(readResult.ResultSize(), 1u);
+        AssertReadMessage(
+            readResult.GetResult(0),
+            expected[FindExpectedMessageForOffset(expected, readOffset)]);
+    }
+}
+
+struct TExpectedKafkaRecord {
+    ui64 Offset = 0;
+    ui64 SeqNo = 0;
+    TString Value;
+    NPersQueueCommon::ECodec Codec = NPersQueueCommon::RAW;
+};
+
+void ReadAndAssertKafkaBatchCutRecords(
+    TTestContext& tc,
+    const TVector<TExpectedKafkaRecord>& expected)
+{
+    size_t readIdx = 0;
+    while (readIdx < expected.size()) {
+        const auto& first = expected[readIdx];
+        TPQCmdReadSettings readSettings{
+            "",
+            0,
+            static_cast<i64>(first.Offset),
+            static_cast<ui32>(expected.size() - readIdx),
+            64_MB,
+            0,
+            false,
+            {},
+            0,
+            0,
+            "user1"};
+        readSettings.CanReadBatches = false;
+
+        const auto readResult = CmdReadAndGetResult(readSettings, tc);
+        UNIT_ASSERT_C(readResult.ResultSize() > 0,
+            "read returned no Kafka records at offset " << first.Offset);
+        UNIT_ASSERT_C(readIdx + readResult.ResultSize() <= expected.size(),
+            "read returned more Kafka records than expected at offset " << first.Offset);
+
+        for (ui32 i = 0; i < readResult.ResultSize(); ++i) {
+            const auto& exp = expected[readIdx + i];
+            AssertKafkaBatchCutMessage(
+                readResult.GetResult(i),
+                exp.Offset,
+                exp.SeqNo,
+                exp.Value,
+                exp.Codec);
+        }
+
+        readIdx += readResult.ResultSize();
+    }
+
+    UNIT_ASSERT_VALUES_EQUAL(readIdx, expected.size());
+}
+
+// Write Kafka batches with different record counts, payload sizes, and compression,
+// compact them, restart, and verify that a non-batch-aware reader receives all cut records.
+Y_UNIT_TEST(KafkaBatchesManyShapesBlobCompactionReadAll) {
+    TTestContext tc;
+    tc.EnableDetailedPQLog = true;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(100000);
+    SetEnableTopicMessagesBatching(tc);
+
+    // Kafka batches are written as physical batched messages, compacted as blobs,
+    // then read by a non-batch-aware reader which cuts them back into records.
+    PQTabletPrepare({.partitions = 1, .lowWatermark = 10_MB, .writeSpeed = 50_MB}, {{"user1", true}}, tc);
+
+    TVector<TExpectedKafkaRecord> expected;
+    ui64 offset = 0;
+    ui64 seqNo = 1;
+    ui32 batchIdx = 0;
+
+    auto writeKafkaBatch = [&](TVector<TString> values, NKafka::ECompressionType compression) {
+        const TString sourceId = "sourceid_kafka_many_shapes_" + ToString(batchIdx++);
+        CmdWriteKafkaBatch(0, sourceId, seqNo, values, tc, static_cast<i64>(offset), compression);
+
+        const auto expectedCodec = compression == NKafka::ECompressionType::GZIP
+            ? NPersQueueCommon::GZIP
+            : NPersQueueCommon::RAW;
+        for (const auto& value : values) {
+            expected.push_back({
+                .Offset = offset++,
+                .SeqNo = seqNo++,
+                .Value = value,
+                .Codec = expectedCodec,
+            });
+        }
+    };
+
+    writeKafkaBatch({"small-0", "small-1", "small-2"}, NKafka::ECompressionType::NONE);
+    writeKafkaBatch({TString(512_KB, 'a')}, NKafka::ECompressionType::NONE);
+    writeKafkaBatch({"gzip-0", TString(128_KB, 'b'), "gzip-2"}, NKafka::ECompressionType::GZIP);
+    writeKafkaBatch({TString(2_MB, 'c'), TString(1_MB, 'd')}, NKafka::ECompressionType::NONE);
+
+    PQGetPartInfo(0, offset, tc);
+
+    CmdRunCompaction(0, tc);
+    PQTabletRestart(tc);
+    PQGetPartInfo(0, offset, tc);
+
+    ReadAndAssertKafkaBatchCutRecords(tc, expected);
+}
+
+// Stage topic batches in a topic transaction, commit them, compact the parent partition,
+// restart, and verify that committed batches are readable from compacted storage.
+Y_UNIT_TEST(TransactionalBatchesCompactionReadAll) {
+    TTestContext tc;
+    tc.EnableDetailedPQLog = true;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(100000);
+    SetEnableTopicMessagesBatching(tc);
+
+    PQTabletPrepare({.partitions = 1, .lowWatermark = 10_MB, .writeSpeed = 50_MB}, {{"user1", true}}, tc);
+
+    const TString sourceId = "sourceid_tx_batch_compaction_commit";
+    const TWriteId writeId(1, 1001);
+    const auto ownership = CreateTransactionalOwnership(tc, writeId);
+    const TVector<TExpectedReadMessage> expected = {
+        MakeExpectedMessage(0, 5, 64_KB, 't'),
+        MakeExpectedMessage(5, 17, 1536_KB, 'u'),
+        MakeExpectedMessage(22, 3, 16, 'v'),
+    };
+
+    for (ui32 i = 0; i < expected.size(); ++i) {
+        WriteTransactionalBatchedMessage(tc, ownership, writeId, sourceId, expected[i], i);
+    }
+
+    CommitTopicWriteTransaction(
+        tc,
+        writeId,
+        ownership.SupportivePartition,
+        91001,
+        101);
+
+    constexpr ui64 endOffset = 25;
+    PQGetPartInfo(0, endOffset, tc);
+
+    CmdRunCompaction(0, tc);
+    PQTabletRestart(tc);
+    PQGetPartInfo(0, endOffset, tc);
+
+    ReadAndAssertBatchAwareMessages(tc, expected, endOffset);
+}
+
+// Stage a topic batch in a topic transaction, cancel the transaction, compact and restart,
+// and verify that rolled-back staged data never appears in the parent partition.
+Y_UNIT_TEST(TransactionalBatchesRollbackIsNotReadAfterCompaction) {
+    TTestContext tc;
+    tc.EnableDetailedPQLog = true;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(100000);
+    SetEnableTopicMessagesBatching(tc);
+
+    PQTabletPrepare({.partitions = 1, .lowWatermark = 10_MB, .writeSpeed = 50_MB}, {{"user1", true}}, tc);
+
+    const TString committedSourceId = "sourceid_tx_batch_compaction_rollback_committed";
+    const TExpectedReadMessage committed = MakeExpectedMessage(0, 3, 32_KB, 'c');
+    WriteBatchedMessage(tc, committedSourceId, committed);
+    PQGetPartInfo(0, 3, tc);
+
+    const TString rolledBackSourceId = "sourceid_tx_batch_compaction_rollback";
+    const TWriteId writeId(1, 1002);
+    const auto ownership = CreateTransactionalOwnership(tc, writeId);
+    const TExpectedReadMessage rolledBack = MakeExpectedMessage(3, 5, 512_KB, 'x');
+
+    WriteTransactionalBatchedMessage(tc, ownership, writeId, rolledBackSourceId, rolledBack, 0);
+    CancelTopicWriteTransaction(tc, writeId, ownership.SupportivePartition, 91002);
+
+    PQGetPartInfo(0, 3, tc);
+
+    CmdRunCompaction(0, tc);
+    PQTabletRestart(tc);
+    PQGetPartInfo(0, 3, tc);
+
+    ReadAndAssertBatchAwareMessages(tc, {committed}, 3);
+}
+
+// Mix plain topic messages with topic batches, compact once, append more data,
+// compact again, and verify that the whole compacted history is readable.
+Y_UNIT_TEST(MixedPlainAndBatchedMessagesDoubleCompactionReadAll) {
+    TTestContext tc;
+    tc.EnableDetailedPQLog = true;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(100000);
+    SetEnableTopicMessagesBatching(tc);
+
+    // First compaction moves the initial mix into the compacted zone; the second
+    // compaction folds newer fast-write-zone messages into the already compacted data.
+    PQTabletPrepare({.partitions = 1, .lowWatermark = 10_MB, .writeSpeed = 50_MB}, {{"user1", true}}, tc);
+
+    const TString sourceId = "sourceid_mixed_plain_batch_double_compact";
+    TVector<TExpectedReadMessage> expected;
+
+    expected.push_back(MakeExpectedMessage(0, 1, 64, 'p'));
+    WritePlainMessage(tc, sourceId, expected.back());
+    expected.push_back(MakeExpectedMessage(1, 5, 32_KB, 'a'));
+    WriteBatchedMessage(tc, sourceId, expected.back());
+    expected.push_back(MakeExpectedMessage(6, 1, 512_KB, 'q'));
+    WritePlainMessage(tc, sourceId, expected.back());
+    expected.push_back(MakeExpectedMessage(7, 17, 2_MB, 'b'));
+    WriteBatchedMessage(tc, sourceId, expected.back());
+
+    PQGetPartInfo(0, 24, tc);
+    CmdRunCompaction(0, tc);
+    PQTabletRestart(tc);
+    PQGetPartInfo(0, 24, tc);
+
+    expected.push_back(MakeExpectedMessage(24, 1, 16, 'r'));
+    WritePlainMessage(tc, sourceId, expected.back());
+    expected.push_back(MakeExpectedMessage(25, 3, 7_MB, 'c'));
+    WriteBatchedMessage(tc, sourceId, expected.back());
+
+    constexpr ui64 endOffset = 28;
+    PQGetPartInfo(0, endOffset, tc);
+    CmdRunCompaction(0, tc);
+    PQTabletRestart(tc);
+    PQGetPartInfo(0, endOffset, tc);
+
+    ReadAndAssertBatchAwareMessages(tc, expected, endOffset);
+}
+
 void WaitCompactionConsumerOffset(TTestContext& tc, ui64 expectedOffset) {
     i64 consumerOffset = -1;
     for (ui32 attempt = 0; attempt < 20 && consumerOffset < static_cast<i64>(expectedOffset); ++attempt) {
@@ -995,6 +2074,373 @@ Y_UNIT_TEST(KafkaBatchKeyCompactificationKeepsPhysicalBatchIfAnyRecordIsActual) 
 
 Y_UNIT_TEST(KafkaBatchKeyCompactificationDropsPhysicalBatchWhenAllRecordsAreStale) {
     RunKafkaBatchKeyCompactificationTest(true);
+}
+
+void SetOffsetDeltaWithoutBatching(TTestContext& tc, bool enabled) {
+    for (ui32 nodeIdx = 0; nodeIdx < tc.Runtime->GetNodeCount(); ++nodeIdx) {
+        auto& flags = tc.Runtime->GetAppData(nodeIdx).FeatureFlags;
+        flags.SetEnableTopicMessagesBatching(false);
+        flags.SetEnableTopicWriteOffsetDeltaInKeys(enabled);
+    }
+    InitMaxHeaderSize(tc.Runtime->GetAppData(0).FeatureFlags);
+}
+
+TString MakeOrdinaryTestPayload(size_t size, ui32 seed, bool pseudorandom) {
+    TString payload(size, static_cast<char>('a' + seed % 26));
+    if (pseudorandom) {
+        // Fixed-seed xorshift32: reproducible bytes without long repeated runs.
+        ui32 state = 0x9e3779b9u ^ seed;
+        for (char& byte : payload) {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            byte = static_cast<char>(state & 0xff);
+        }
+    }
+    return payload;
+}
+
+void AssertOrdinaryMessage(TTestContext& tc, ui64 readOffset, ui64 expectedOffset,
+                          ui64 seqNo, const TString& payload) {
+    TPQCmdReadSettings settings{"", 0, static_cast<i64>(readOffset), 1, 64_MB, 1, false, {}, 0, 0, "user1"};
+    settings.ReadToBlobEnd = false;
+    // Do not let the reader hide accidentally stored client batches by cutting them.
+    settings.CanReadBatches = true;
+    const auto result = CmdReadAndGetResult(settings, tc);
+    UNIT_ASSERT_VALUES_EQUAL_C(result.ResultSize(), 1u, "readOffset=" << readOffset);
+    const auto& message = result.GetResult(0);
+    UNIT_ASSERT_VALUES_EQUAL(message.GetOffset(), expectedOffset);
+    UNIT_ASSERT_VALUES_EQUAL(message.GetSeqNo(), seqNo);
+    UNIT_ASSERT_VALUES_EQUAL(message.GetLogicalMessageCount(), 1u);
+    UNIT_ASSERT(!message.GetIsBatch());
+    UNIT_ASSERT_VALUES_EQUAL(message.GetData(), payload);
+}
+
+void CompactOrdinaryMessages(TTestContext& tc) {
+    bool completed = false;
+    auto observer = tc.Runtime->AddObserver<TEvKeyValue::TEvResponse>([&](TEvKeyValue::TEvResponse::TPtr& ev) {
+        if (ev->Get()->Record.GetCookie() == TPartition::ERequestCookie::WriteBlobsForCompaction) {
+            completed = true;
+        }
+    });
+    CmdRunCompaction(0, tc);
+    TDispatchOptions options;
+    options.CustomFinalCondition = [&] { return completed; };
+    tc.Runtime->DispatchEvents(options, TDuration::Seconds(10));
+    observer.Remove();
+    UNIT_ASSERT_C(completed, "forced compaction did not complete");
+}
+
+void CheckOrdinaryMessagesReadTail(bool enableOffsetDelta, bool pseudorandom = false) {
+    TTestContext tc;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(50000);
+    const auto previousFlags = tc.Runtime->GetAppData(0).FeatureFlags;
+    Y_DEFER { InitMaxHeaderSize(previousFlags); };
+    SetOffsetDeltaWithoutBatching(tc, enableOffsetDelta);
+    tc.Runtime->GetAppData(0).PQConfig.MutableCompactionConfig()->SetBlobsCount(1000);
+    tc.Runtime->GetAppData(0).PQConfig.MutableCompactionConfig()->SetBlobsSize(32_MB);
+    PQTabletPrepare({.partitions = 1, .writeSpeed = 50_MB}, {{"user1", true}}, tc);
+
+    TVector<std::pair<ui64, TString>> data;
+    for (ui64 i = 0; i < 10; ++i) {
+        // Exceed the internal 500 KiB packing boundary in one write request.
+        data.emplace_back(i + 1, MakeOrdinaryTestPayload(100_KB, i + 1, pseudorandom));
+    }
+    CmdWrite({.Partition = 0, .SourceId = "sourceid_ordinary_tail", .Data = data, .TestContext = tc, .Offset = 100});
+    PQGetPartInfo(100, 110, tc);
+
+    const auto check = [&]() {
+        // Start at the tail: a read from the beginning can mask an incorrect key boundary.
+        for (ui64 i = data.size(); i > 0; --i) {
+            AssertOrdinaryMessage(tc, 100 + i - 1, 100 + i - 1, data[i - 1].first, data[i - 1].second);
+        }
+    };
+    check();
+    PQTabletRestart(tc);
+    check();
+    CompactOrdinaryMessages(tc);
+    PQTabletRestart(tc);
+    check();
+}
+
+Y_UNIT_TEST(OffsetDeltaWithoutBatchingReadTailFlagDisabled) {
+    CheckOrdinaryMessagesReadTail(false);
+}
+
+Y_UNIT_TEST(OffsetDeltaWithoutBatchingReadTailFlagEnabled) {
+    CheckOrdinaryMessagesReadTail(true);
+}
+
+Y_UNIT_TEST(OffsetDeltaWithoutBatchingReadTailRandomDataFlagDisabled) {
+    CheckOrdinaryMessagesReadTail(false, true);
+}
+
+Y_UNIT_TEST(OffsetDeltaWithoutBatchingReadTailRandomDataFlagEnabled) {
+    CheckOrdinaryMessagesReadTail(true, true);
+}
+
+void CheckOrdinaryMessagesFlagToggle(bool withGaps, bool pseudorandom = false) {
+    TTestContext tc;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(50000);
+    const auto previousFlags = tc.Runtime->GetAppData(0).FeatureFlags;
+    Y_DEFER { InitMaxHeaderSize(previousFlags); };
+    SetOffsetDeltaWithoutBatching(tc, false);
+    tc.Runtime->GetAppData(0).PQConfig.MutableCompactionConfig()->SetBlobsCount(1000);
+    tc.Runtime->GetAppData(0).PQConfig.MutableCompactionConfig()->SetBlobsSize(32_MB);
+    PQTabletPrepare({.partitions = 1, .writeSpeed = 50_MB}, {{"user1", true}}, tc);
+
+    TVector<std::pair<ui64, TString>> messages;
+    TVector<ui64> offsets;
+    ui64 nextOffset = 100;
+    for (bool enabled : {false, true, false}) {
+        SetOffsetDeltaWithoutBatching(tc, enabled);
+        PQTabletRestart(tc);
+
+        TVector<std::pair<ui64, TString>> data;
+        for (ui64 i = 0; i < 8; ++i) {
+            const ui64 seqNo = messages.size() + 1;
+            data.emplace_back(seqNo, MakeOrdinaryTestPayload(100_KB, seqNo, pseudorandom));
+            messages.push_back(data.back());
+            offsets.push_back(nextOffset + i);
+        }
+        CmdWrite({.Partition = 0, .SourceId = "sourceid_ordinary_toggle", .Data = data, .TestContext = tc,
+                  .Offset = static_cast<i64>(nextOffset)});
+        nextOffset += data.size();
+        PQGetPartInfo(100, nextOffset, tc);
+
+        const auto check = [&]() {
+            for (size_t i = 0; i < messages.size(); ++i) {
+                AssertOrdinaryMessage(tc, offsets[i], offsets[i], messages[i].first, messages[i].second);
+                if (i > 0 && offsets[i] > offsets[i - 1] + 1) {
+                    AssertOrdinaryMessage(tc, offsets[i - 1] + 1, offsets[i], messages[i].first, messages[i].second);
+                }
+            }
+        };
+        check();
+        CompactOrdinaryMessages(tc);
+        PQTabletRestart(tc);
+        check();
+        if (withGaps) {
+            nextOffset += 100;
+        }
+    }
+}
+
+Y_UNIT_TEST(OffsetDeltaWithoutBatchingToggle) {
+    CheckOrdinaryMessagesFlagToggle(false);
+}
+
+Y_UNIT_TEST(OffsetDeltaWithoutBatchingToggleWithGaps) {
+    CheckOrdinaryMessagesFlagToggle(true);
+}
+
+Y_UNIT_TEST(OffsetDeltaWithoutBatchingToggleRandomData) {
+    CheckOrdinaryMessagesFlagToggle(false, true);
+}
+
+Y_UNIT_TEST(OffsetDeltaWithoutBatchingToggleWithGapsRandomData) {
+    CheckOrdinaryMessagesFlagToggle(true, true);
+}
+
+void CheckOrdinaryMultipartMessages(bool acrossBlobs, bool pseudorandom = false) {
+    TTestContext tc;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(50000);
+    const auto previousFlags = tc.Runtime->GetAppData(0).FeatureFlags;
+    Y_DEFER { InitMaxHeaderSize(previousFlags); };
+    SetOffsetDeltaWithoutBatching(tc, true);
+    tc.Runtime->GetAppData(0).PQConfig.MutableCompactionConfig()->SetBlobsCount(1000);
+    // Keep the 10 MiB write below the automatic compaction threshold as well.
+    tc.Runtime->GetAppData(0).PQConfig.MutableCompactionConfig()->SetBlobsSize(32_MB);
+    PQTabletPrepare({.partitions = 1, .writeSpeed = 50_MB}, {{"user1", true}}, tc);
+
+    const TVector<std::pair<ui64, TString>> data = {
+        {1, MakeOrdinaryTestPayload(1_KB, 1, pseudorandom)},
+        {2, MakeOrdinaryTestPayload(acrossBlobs ? 10_MB : 700_KB, 2, pseudorandom)},
+        {3, MakeOrdinaryTestPayload(1_KB, 3, pseudorandom)},
+    };
+    CmdWrite({.Partition = 0, .SourceId = "sourceid_ordinary_multipart", .Data = data, .TestContext = tc, .Offset = 100});
+    PQGetPartInfo(100, 103, tc);
+
+    const auto dataPrefix = TKeyPrefix(TKeyPrefix::TypeData, TPartitionId(0)).ToString();
+    bool hasMultipart = false;
+    bool hasContinuationKey = false;
+    for (const auto& rawKey : GetTabletKeys(tc)) {
+        if (rawKey.StartsWith(dataPrefix)) {
+            const auto key = TKey::FromString(rawKey);
+            hasMultipart |= key.GetInternalPartsCount() > 0;
+            hasContinuationKey |= key.GetPartNo() > 0;
+        }
+    }
+    UNIT_ASSERT(hasMultipart);
+    UNIT_ASSERT_VALUES_EQUAL(hasContinuationKey, acrossBlobs);
+
+    const auto check = [&]() {
+        for (ui64 i = 0; i < data.size(); ++i) {
+            AssertOrdinaryMessage(tc, 100 + i, 100 + i, data[i].first, data[i].second);
+        }
+    };
+    check();
+    PQTabletRestart(tc);
+    check();
+    CompactOrdinaryMessages(tc);
+    PQTabletRestart(tc);
+    check();
+}
+
+Y_UNIT_TEST(OffsetDeltaWithoutBatchingMultipartInOneBlob) {
+    CheckOrdinaryMultipartMessages(false);
+}
+
+Y_UNIT_TEST(OffsetDeltaWithoutBatchingMultipartAcrossBlobs) {
+    CheckOrdinaryMultipartMessages(true);
+}
+
+Y_UNIT_TEST(OffsetDeltaWithoutBatchingMultipartInOneBlobRandomData) {
+    CheckOrdinaryMultipartMessages(false, true);
+}
+
+Y_UNIT_TEST(OffsetDeltaWithoutBatchingMultipartAcrossBlobsRandomData) {
+    CheckOrdinaryMultipartMessages(true, true);
+}
+
+TVector<TKey> GetOrdinaryDataKeys(TTestContext& tc) {
+    TVector<TKey> keys;
+    const auto prefix = TKeyPrefix(TKeyPrefix::TypeData, TPartitionId(0)).ToString();
+    for (const auto& rawKey : GetTabletKeys(tc)) {
+        if (rawKey.StartsWith(prefix)) {
+            keys.push_back(TKey::FromString(rawKey));
+        }
+    }
+    return keys;
+}
+
+TKey FindOrdinaryHeadKey(TTestContext& tc, ui64 offset, ui32 count) {
+    TMaybe<TKey> found;
+    for (const auto& key : GetOrdinaryDataKeys(tc)) {
+        if (key.IsHead() && key.GetOffset() == offset && key.GetCount() == count) {
+            UNIT_ASSERT_C(!found, "Multiple matching head keys");
+            found = key;
+        }
+    }
+    UNIT_ASSERT_C(found, "No head key with offset=" << offset << ", count=" << count);
+    return *found;
+}
+
+TString ReadOrdinaryStoredBlob(TTestContext& tc, const TKey& key) {
+    auto request = MakeHolder<TEvKeyValue::TEvRequest>();
+    request->Record.AddCmdRead()->SetKey(key.ToString());
+    tc.Runtime->SendToPipe(tc.TabletId, tc.Edge, request.Release(), 0, GetPipeConfigWithRetries());
+    TAutoPtr<IEventHandle> handle;
+    const auto* response = tc.Runtime->GrabEdgeEvent<TEvKeyValue::TEvResponse>(handle);
+    UNIT_ASSERT_VALUES_EQUAL(response->Record.ReadResultSize(), 1);
+    const auto& result = response->Record.GetReadResult(0);
+    UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), static_cast<ui32>(NKikimrProto::OK));
+    return result.GetValue();
+}
+
+void CheckPersistedMixedHeadCompaction(bool enableAfterFirstWrite, bool multipart) {
+    TTestContext tc;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(50000);
+    const auto previousFlags = tc.Runtime->GetAppData(0).FeatureFlags;
+    Y_DEFER { InitMaxHeaderSize(previousFlags); };
+    SetOffsetDeltaWithoutBatching(tc, !enableAfterFirstWrite);
+    auto& config = tc.Runtime->GetAppData(0).PQConfig;
+    config.MutableCompactionConfig()->SetBlobsCount(1000);
+    config.MutableCompactionConfig()->SetBlobsSize(32_MB);
+    if (multipart) {
+        // Put the tail of the 9 MiB message below the 2 MiB level boundary.
+        // The following 1 MiB write will cross it, merging both head keys.
+        config.SetMaxBlobsPerLevel(256);
+    }
+    PQTabletPrepare({.partitions = 1, .writeSpeed = 50_MB}, {{"user1", true}}, tc);
+
+    const TVector<std::pair<ui64, TString>> first = {
+        {1, MakeOrdinaryTestPayload(multipart ? 9_MB : 100_KB, 1, true)},
+    };
+    const TVector<std::pair<ui64, TString>> second = {
+        {2, MakeOrdinaryTestPayload(multipart ? 1_MB : 100_KB, 2, true)},
+    };
+    CmdWrite({.Partition = 0, .SourceId = "sourceid_mixed_head", .Data = first, .TestContext = tc, .Offset = 100});
+    CompactOrdinaryMessages(tc);
+    PQGetPartInfo(100, 101, tc);
+    const auto firstKey = FindOrdinaryHeadKey(tc, 100, 1);
+    UNIT_ASSERT_VALUES_EQUAL(firstKey.HasOffsetDelta(), !enableAfterFirstWrite);
+    UNIT_ASSERT_VALUES_EQUAL(firstKey.GetPartNo() > 0, multipart);
+    const TString firstBlob = ReadOrdinaryStoredBlob(tc, firstKey);
+    if (multipart) {
+        bool hasBeginning = false;
+        for (const auto& key : GetOrdinaryDataKeys(tc)) {
+            hasBeginning |= !key.HasSuffix() && key.GetOffset() == 100 && key.GetPartNo() == 0;
+        }
+        UNIT_ASSERT_C(hasBeginning, "The first message must span a body blob and a head blob");
+    }
+
+    SetOffsetDeltaWithoutBatching(tc, enableAfterFirstWrite);
+    PQTabletRestart(tc);
+    CmdWrite({.Partition = 0, .SourceId = "sourceid_mixed_head", .Data = second, .TestContext = tc, .Offset = 101});
+    bool hasNewKey = false;
+    for (const auto& key : GetOrdinaryDataKeys(tc)) {
+        if (key.IsFastWrite() && key.GetOffset() == 101 && key.GetCount() == 1) {
+            UNIT_ASSERT_VALUES_EQUAL(key.HasOffsetDelta(), enableAfterFirstWrite);
+            hasNewKey = true;
+        }
+    }
+    UNIT_ASSERT(hasNewKey);
+    UNIT_ASSERT(FindOrdinaryHeadKey(tc, 100, 1) == firstKey);
+
+    CompactOrdinaryMessages(tc);
+    PQGetPartInfo(100, 102, tc);
+    const auto mergedKey = FindOrdinaryHeadKey(tc, 100, 2);
+    // Compaction writes the merged key in the current format, preserving the packed batch headers.
+    UNIT_ASSERT_VALUES_EQUAL(mergedKey.HasOffsetDelta(), enableAfterFirstWrite);
+    if (enableAfterFirstWrite) {
+        // offset=100, endOffset=102, offsetDelta=2, including a multipart message's tail.
+        UNIT_ASSERT_VALUES_EQUAL(*mergedKey.GetOffsetDelta(), 2);
+    }
+    UNIT_ASSERT_VALUES_EQUAL(mergedKey.GetPartNo(), firstKey.GetPartNo());
+    const TString mergedBlob = ReadOrdinaryStoredBlob(tc, mergedKey);
+    // This is the path that copies packed head batches without rewriting them.
+    UNIT_ASSERT(mergedBlob.StartsWith(firstBlob));
+    bool hasOldHeader = false;
+    bool hasNewHeader = false;
+    for (TBlobIterator it(mergedKey, mergedBlob); it.IsValid(); it.Next()) {
+        const auto batch = it.GetBatch();
+        UNIT_ASSERT(batch.GetOffset() == 100 || batch.GetOffset() == 101);
+        const bool old = batch.GetOffset() == 100;
+        UNIT_ASSERT_VALUES_EQUAL(batch.HasOffsetDelta(), old ? !enableAfterFirstWrite : enableAfterFirstWrite);
+        hasOldHeader |= old;
+        hasNewHeader |= !old;
+    }
+    UNIT_ASSERT(hasOldHeader && hasNewHeader);
+
+    const auto check = [&] {
+        AssertOrdinaryMessage(tc, 101, 101, 2, second[0].second);
+        AssertOrdinaryMessage(tc, 100, 100, 1, first[0].second);
+    };
+    check();
+    PQTabletRestart(tc);
+    UNIT_ASSERT(FindOrdinaryHeadKey(tc, 100, 2) == mergedKey);
+    check();
+}
+
+Y_UNIT_TEST(OffsetDeltaWithoutBatchingPersistedMixedHeadAfterEnable) {
+    CheckPersistedMixedHeadCompaction(true, false);
+}
+
+Y_UNIT_TEST(OffsetDeltaWithoutBatchingPersistedMixedHeadAfterDisable) {
+    CheckPersistedMixedHeadCompaction(false, false);
+}
+
+Y_UNIT_TEST(OffsetDeltaWithoutBatchingPersistedMultipartMixedHeadAfterEnable) {
+    CheckPersistedMixedHeadCompaction(true, true);
+}
+
+Y_UNIT_TEST(OffsetDeltaWithoutBatchingPersistedMultipartMixedHeadAfterDisable) {
+    CheckPersistedMixedHeadCompaction(false, true);
 }
 
 Y_UNIT_TEST(OffsetDeltaInKeysCanBeDisabledAfterWrites) {
@@ -2224,6 +3670,53 @@ Y_UNIT_TEST(TestWritePQ) {
     TestWritePQImpl(false);
 }
 
+Y_UNIT_TEST(TestWriteWithMinOffset) {
+    for (const size_t messageSize : {size_t(100), size_t(1_MB)}) {
+        TTestContext tc;
+        TFinalizer finalizer(tc);
+        tc.Prepare();
+        tc.Runtime->SetScheduledLimit(5000);
+        auto& config = tc.Runtime->GetAppData(0).PQConfig;
+        config.SetMinOffset(100);
+        PQTabletPrepare({.partitions = 1}, {{"user", true}}, tc);
+
+        const TString data(messageSize, 'x');
+        CmdWrite(0, "sourceid", {{1, data}, {2, data}}, tc);
+        CmdWrite(0, "sourceid", {{3, data}}, tc);
+        PQGetPartInfo(100, 103, tc);
+        CmdRead(0, 0, Max<i32>(), Max<i32>(), 3, false, tc, {100, 101, 102});
+
+        // Raising the minimum introduces a gap in an existing partition.
+        config.SetMinOffset(200);
+        CmdWrite(0, "sourceid", {{4, data}}, tc);
+        PQGetPartInfo(100, 201, tc);
+        CmdRead(0, 103, Max<i32>(), Max<i32>(), 1, false, tc, {200});
+
+        // A lower minimum must not move the next offset backwards, including after restart.
+        config.SetMinOffset(50);
+        PQTabletRestart(tc);
+        CmdWrite(0, "sourceid", {{5, data}}, tc);
+        PQGetPartInfo(100, 202, tc);
+        CmdRead(0, 201, Max<i32>(), Max<i32>(), 1, false, tc, {201});
+    }
+}
+
+Y_UNIT_TEST(TestWriteWithMinOffsetPreservesExplicitOffset) {
+    TTestContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    tc.Runtime->GetAppData(0).PQConfig.SetMinOffset(100);
+    PQTabletPrepare({.partitions = 1}, {{"user", true}}, tc);
+
+    CmdWrite({.Partition = 0, .SourceId = "sourceid", .Data = {{1, "data"}}, .TestContext = tc, .Offset = 10});
+    PQGetPartInfo(10, 11, tc);
+    CmdRead(0, 0, Max<i32>(), Max<i32>(), 1, false, tc, {10});
+
+    CmdWrite(0, "sourceid", {{2, "data"}}, tc);
+    PQGetPartInfo(10, 101, tc);
+    CmdRead(0, 11, Max<i32>(), Max<i32>(), 1, false, tc, {100});
+}
+
 Y_UNIT_TEST(Read_From_Different_Zones_What_Was_Written_With_Gaps)
 {
     // The test creates messages in different zones. There are gaps in the offsets between the zones.
@@ -3209,7 +4702,58 @@ Y_UNIT_TEST(TestWriteTimeStampEstimate) {
 
 }
 
+Y_UNIT_TEST(TestWriteTimestampAfterRestart) {
+    TTestContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
 
+    tc.Runtime->SetScheduledLimit(150);
+    tc.Runtime->SetDispatchTimeout(TDuration::Seconds(1));
+
+    PQTabletPrepare({.partitions = 1, .AddDefaultConsumer = false}, {}, tc);
+
+    const TInstant writeTimestamp = TInstant::MilliSeconds(1'000'000);
+    tc.Runtime->UpdateCurrentTime(writeTimestamp);
+
+    TVector<std::pair<ui64, TString>> data{{1, "abacaba"}};
+    CmdWrite(0, "sourceid0", data, tc);
+
+    UNIT_ASSERT_VALUES_EQUAL(GetLastWriteTimestamp(0, tc), writeTimestamp.MilliSeconds());
+
+    tc.Runtime->UpdateCurrentTime(TInstant::MilliSeconds(5'000'000));
+    PQTabletRestart(tc);
+
+    PQGetPartInfo(0, 1, tc);
+    UNIT_ASSERT_VALUES_EQUAL(GetLastWriteTimestamp(0, tc), writeTimestamp.MilliSeconds());
+}
+
+Y_UNIT_TEST(TestWriteTimestampAfterRestartOfCleanedUpPartition) {
+    TTestContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+
+    SetEnableTopicRetentionDeleteLastBlob(tc);
+    tc.Runtime->SetScheduledLimit(500);
+    tc.Runtime->SetDispatchTimeout(TDuration::Seconds(1));
+    tc.Runtime->GetAppData(0).PQConfig.MutableCompactionConfig()->SetBlobsCount(300);
+
+    constexpr ui32 retentionSeconds = 5;
+    PQTabletPrepare({.deleteTime = retentionSeconds, .partitions = 1, .AddDefaultConsumer = false}, {}, tc);
+
+    const TInstant writeTimestamp = TInstant::MilliSeconds(1'000'000);
+    tc.Runtime->UpdateCurrentTime(writeTimestamp);
+
+    TVector<std::pair<ui64, TString>> data{{1, "abacaba"}};
+    CmdWrite(0, "sourceid0", data, tc);
+
+    UNIT_ASSERT_VALUES_EQUAL(GetLastWriteTimestamp(0, tc), writeTimestamp.MilliSeconds());
+
+    WaitRetentionCleanup(tc, 1, 1, retentionSeconds);
+    PQTabletRestart(tc);
+
+    PQGetPartInfo(1, 1, tc);
+    UNIT_ASSERT_VALUES_EQUAL(GetLastWriteTimestamp(0, tc), writeTimestamp.MilliSeconds());
+}
 
 Y_UNIT_TEST(TestWriteTimeLag) {
     TTestContext tc;
@@ -3435,8 +4979,13 @@ Y_UNIT_TEST(TestReadAndDeleteConsumer) {
 
         static ui32 pqConfigVersion = 1'000;
 
-        PQTabletPrepare({.maxCountInPartition=100, .deleteTime=TDuration::Days(2).Seconds(), .partitions=1, .specVersion=pqConfigVersion++},
-                        {{"user1", true}, {"user2", true}}, tc);
+        TTabletPreparationParameters prepareParams{
+            .maxCountInPartition=100,
+            .deleteTime=TDuration::Days(2).Seconds(),
+            .partitions=1,
+            .specVersion=pqConfigVersion++,
+        };
+        PQTabletPrepare(prepareParams, {{"user1", true}, {"user2", true}}, tc);
         CmdWrite(0, "sourceid1", data, tc, false, {}, true);
 
         // Reset tablet cache
@@ -3445,8 +4994,6 @@ Y_UNIT_TEST(TestReadAndDeleteConsumer) {
         TAutoPtr<IEventHandle> handle;
         TEvPersQueue::TEvResponse* readResult = nullptr;
         THolder<TEvPersQueue::TEvRequest> readRequest;
-        TEvPersQueue::TEvUpdateConfigResponse* consumerDeleteResult = nullptr;
-        THolder<TEvPersQueue::TEvUpdateConfig> consumerDeleteRequest;
 
         // Read request
         {
@@ -3461,20 +5008,12 @@ Y_UNIT_TEST(TestReadAndDeleteConsumer) {
             read->SetTimeoutMs(5000);
         }
 
-        // Consumer delete request
-        {
-            consumerDeleteRequest.Reset(new TEvPersQueue::TEvUpdateConfig());
-            consumerDeleteRequest->MutableRecord()->SetTxId(42);
-            auto& cfg = *consumerDeleteRequest->MutableRecord()->MutableTabletConfig();
-            cfg.SetVersion(pqConfigVersion++);
-            cfg.AddPartitionIds(0);
-            cfg.AddPartitions()->SetPartitionId(0);
-            cfg.SetLocalDC(true);
-            cfg.SetTopic("topic");
-            auto& cons = *cfg.AddConsumers();
-            cons.SetName("user2");
-            cons.SetImportant(true);
-        }
+        TVector<TConsumerPreparationParameters> remainingConsumers{{
+            .Name = "user2",
+            .Important = true,
+        }};
+        auto consumerDeleteConfig = MakePQTabletConfig(
+            prepareParams, remainingConsumers, *tc.Runtime, pqConfigVersion++);
 
         TActorId edge = tc.Runtime->AllocateEdgeActor();
 
@@ -3488,13 +5027,8 @@ Y_UNIT_TEST(TestReadAndDeleteConsumer) {
         });
 
         // Delete consumer while read request is still in progress
-        tc.Runtime->SendToPipe(tc.TabletId, edge, consumerDeleteRequest.Release(), 0, GetPipeConfigWithRetries());
-        consumerDeleteResult = tc.Runtime->GrabEdgeEvent<TEvPersQueue::TEvUpdateConfigResponse>(handle);
-        {
-            //Cerr << "Got consumer delete response: " << consumerDeleteResult->Record << Endl;
-            UNIT_ASSERT(consumerDeleteResult->Record.HasStatus());
-            UNIT_ASSERT_VALUES_EQUAL((int)consumerDeleteResult->Record.GetStatus(), (int)NKikimrPQ::EStatus::OK);
-        }
+        SendPQTabletConfig(*tc.Runtime, tc.TabletId, edge, consumerDeleteConfig,
+                           tc.NextPqConfigTxId++, tc.NextPqConfigPlanStep++);
 
         // Resend intercepted blob responses and wait for read result
         captureBlobResponsesObserver.Remove();
@@ -3734,7 +5268,7 @@ Y_UNIT_TEST(PQ_Tablet_Does_Not_Remove_The_Blob_Until_The_Reading_Is_Complete)
     TAutoPtr<IEventHandle> blobResponseEvent;
     auto observe = [&](TAutoPtr<IEventHandle>& ev) {
         if (auto* event = ev->CastAsLocal<TEvPQ::TEvBlobResponse>()) {
-            if (event->GetCookie() == 0) { // ERequestCookie::ReadBlobsForCompaction
+            if (event->GetCookie() == TPartition::ERequestCookie::ReadBlobsForCompaction) {
                 return TTestActorRuntimeBase::EEventAction::PROCESS;
             }
             blobResponseEvent = ev;
@@ -4183,6 +5717,53 @@ Y_UNIT_TEST(TestRetentionDeletesLastBlob) {
     PQGetPartInfo(1, 2, tc);
 
     WaitRetentionCleanup(tc, 2, 2, retentionSeconds);
+}
+
+void TestLegacyRetentionIdlePartition(bool subDomainOutOfSpace) {
+    TTestContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(5000);
+    tc.Runtime->GetAppData(0).PQConfig.MutableCompactionConfig()->SetBlobsCount(0);
+
+    constexpr ui32 retentionSeconds = 5;
+
+    PQTabletPrepare({.maxCountInPartition = 1000, .deleteTime = retentionSeconds, .partitions = 1,
+        .lowWatermark = 100, .meteringMode = NKikimrPQ::TPQTabletConfig::METERING_MODE_REQUEST_UNITS,
+        .AddDefaultConsumer = false}, {}, tc);
+
+    TString s{32, 'c'};
+    ui32 pp = 8 + 4 + 2 + 9;
+    TVector<std::pair<ui64, TString>> data;
+    for (ui32 i = 0; i < 10; ++i) {
+        data.push_back({i + 1, s.substr(pp)});
+    }
+    CmdWrite(0, "sourceid0", data, tc, false, {}, true);
+    CmdWrite(0, "sourceid1", data, tc, false);
+    CmdWrite(0, "sourceid2", data, tc, false);
+    PQGetPartInfo(0, 30, tc);
+
+    if (subDomainOutOfSpace) {
+        tc.Runtime->SendToPipe(tc.TabletId, tc.Edge, new TEvPQ::TEvSubDomainStatus(true), 0, GetPipeConfigWithRetries());
+        TDispatchOptions options;
+        options.FinalEvents.emplace_back(TEvPQ::EvSubDomainStatus, 2);
+        tc.Runtime->DispatchEvents(options);
+    }
+
+    for (ui32 i = 0; i < 10; ++i) {
+        tc.Runtime->AdvanceCurrentTime(TDuration::Seconds(retentionSeconds + 1));
+        DispatchUntilWakeup(tc);
+    }
+
+    PQGetPartInfo(20, 30, tc);
+}
+
+Y_UNIT_TEST(TestLegacyRetentionIdlePartition) {
+    TestLegacyRetentionIdlePartition(false);
+}
+
+Y_UNIT_TEST(TestLegacyRetentionIdlePartitionSubDomainOutOfSpace) {
+    TestLegacyRetentionIdlePartition(true);
 }
 
 Y_UNIT_TEST(TestRetentionDeletesLastBlobInFwz) {

@@ -1,5 +1,6 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_impl.h"
 #include "schemeshard_path_element.h"
 #include "schemeshard_info_types.h"
@@ -60,6 +61,17 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveTable(TOperationId nextId, cons
 
     TPath dstPath = TPath::Resolve(dstStr, context.SS);
 
+    // Dropping a column table is currently incompatible with move-table (KIKIMR-22715).
+    if (dstPath.IsResolved()
+            && !dstPath.IsDeleted()
+            && dstPath.Base()->IsColumnTable()
+            && dstPath.IsUnderDeleting()
+            && !AppData()->FeatureFlags.GetEnableMoveWithColumnTableReplace())
+    {
+        return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed,
+            "Unsupported: feature flag EnableMoveWithColumnTableReplace is off")};
+    }
+
     result.push_back(CreateMoveTable(NextPartId(nextId, result), MoveTableTask(srcPath, dstPath)));
 
     for (auto& child: srcPath.Base()->GetChildren()) {
@@ -76,6 +88,10 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveTable(TOperationId nextId, cons
 
         if (srcChildPath.IsSequence()) {
             continue;
+        }
+
+        if (srcChildPath.IsTableIndex() && NCdcStreamAtTable::HasCdcStreamOnImplTables(srcChildPath)) {
+            return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, "Cannot move table with cdc streams")};
         }
 
         TPath dstIndexPath = dstPath.Child(name);

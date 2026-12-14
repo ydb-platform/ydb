@@ -6,6 +6,7 @@
 #include <ydb/core/tx/columnshard/operations/write_data.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
 #include <ydb/core/tx/columnshard/test_helper/shard_writer.h>
+#include <ydb/core/tx/columnshard/test_helper/test_combinator.h>
 
 #include <ydb/library/formats/arrow/simple_builder/array.h>
 #include <ydb/library/formats/arrow/simple_builder/batch.h>
@@ -71,26 +72,31 @@ public:
     }
 };
 
+template <bool Standalone>
 class TSchemaVersionsCleaner: public NYDBTest::ILocalDBModifier {
 public:
     virtual void Apply(NTabletFlatExecutor::TTransactionContext& txc) const override {
         using namespace NColumnShard;
         NIceDb::TNiceDb db(txc.DB);
+
+        constexpr ui32 presetId = Standalone ? 0 : 1;
+
         // Add invalid widow schema, if SchemaVersionCleaner will not erase it, then test will fail
         {
             NKikimrTxColumnShard::TSchemaPresetVersionInfo info;
-            info.SetId(1);
+            info.SetId(presetId);
             info.SetSinceStep(5);
             info.SetSinceTxId(1);
             info.MutableSchema()->SetVersion(0);
-            db.Table<Schema::SchemaPresetVersionInfo>().Key(1, 5, 1).Update(
-                NIceDb::TUpdate<Schema::SchemaPresetVersionInfo::InfoProto>(info.SerializeAsString()));
+            db.Table<Schema::SchemaPresetVersionInfo>()
+                .Key(presetId, 5, 1)
+                .Update(NIceDb::TUpdate<Schema::SchemaPresetVersionInfo::InfoProto>(info.SerializeAsString()));
         }
 
         {
             // Add invalid widow table version, if SchemaVersionCleaner will not erase it, then test will fail
             NKikimrTxColumnShard::TTableVersionInfo versionInfo;
-            versionInfo.SetSchemaPresetId(1);
+            versionInfo.SetSchemaPresetId(presetId);
             versionInfo.SetSinceStep(5);
             versionInfo.SetSinceTxId(1);
             db.Table<Schema::TableVersionInfo>().Key(1, 5, 1).Update(
@@ -301,7 +307,8 @@ public:
         while (!rowset.EndOfSet()) {
             auto metadataString = rowset.GetValue<NColumnShard::Schema::IndexColumnsV2::Metadata>();
             NKikimrTxColumnShard::TIndexPortionAccessor metaProto;
-            AFL_VERIFY(metaProto.ParseFromArray(metadataString.data(), metadataString.size()))("event", "cannot parse metadata as protobuf");
+            YDB_LOG_VERIFY(metaProto.ParseFromArray(metadataString.data(), metadataString.size()),
+                {"event", "cannot parse metadata as protobuf"});
             {
                 auto chunk = metaProto.AddChunks();
                 chunk->SetSSColumnId(ColumnId);
@@ -309,7 +316,7 @@ public:
                 chunk->MutableChunkMetadata()->SetNumRows(20048);
                 chunk->MutableChunkMetadata()->SetRawBytes(1);
             }
-            AFL_VERIFY(portions.emplace(NOlap::TPortionAddress(TInternalPathId::FromRawValue(rowset.GetValue<NColumnShard::Schema::IndexColumnsV2::PathId>()), rowset.GetValue<NColumnShard::Schema::IndexColumnsV2::PortionId>()), std::move(metaProto)).second);
+            YDB_LOG_VERIFY(portions.emplace(NOlap::TPortionAddress(TInternalPathId::FromRawValue(rowset.GetValue<NColumnShard::Schema::IndexColumnsV2::PathId>()), rowset.GetValue<NColumnShard::Schema::IndexColumnsV2::PortionId>()), std::move(metaProto)).second);
             UNIT_ASSERT(rowset.Next());
         }
 
@@ -332,7 +339,7 @@ constexpr ui64 SchemeShardPathId = 1;
 Y_UNIT_TEST_SUITE(Normalizers) {
     template <class TInitDBModifier, class TVerifyDBModifier = TNoopLocalDBModifier,
         class TController = TInitVerifyDBController<TInitDBModifier, TVerifyDBModifier>>
-    void TestNormalizerImpl(const TNormalizerChecker& checker = TNormalizerChecker()) {
+    void TestNormalizerImpl(const TNormalizerChecker& checker, bool standalone = true) {
         using namespace NArrow;
         auto csControllerGuard = NYDBTest::TControllers::RegisterCSControllerGuard<TController>();
         checker.OnControllerRegistered(*csControllerGuard.operator->());
@@ -348,7 +355,7 @@ Y_UNIT_TEST_SUITE(Normalizers) {
         const std::vector<NArrow::NTest::TTestColumn> schema = { NArrow::NTest::TTestColumn("key1", TTypeInfo(NTypeIds::Uint64)),
             NArrow::NTest::TTestColumn("key2", TTypeInfo(NTypeIds::Uint64)), NArrow::NTest::TTestColumn("field", TTypeInfo(NTypeIds::Utf8)) };
         const std::vector<ui32> columnsIds = { 1, 2, 3 };
-        auto planStep = PrepareTablet(runtime, tableId, schema, 2);
+        auto planStep = PrepareTablet(runtime, tableId, schema, 2, standalone);
         const ui64 baseTxId = 111;
 
         NConstruction::IArrayBuilder::TPtr key1Column =
@@ -370,7 +377,7 @@ Y_UNIT_TEST_SUITE(Normalizers) {
             ui64 commitTxId = baseTxId;
             for (ui32 p = 0; p < portionCount; ++p) {
                 auto batch = batchFull->Slice(p * rowsPerCommit, rowsPerCommit);
-                AFL_VERIFY(writer.Write(batch, {1, 2, 3}, commitTxId) == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+                YDB_LOG_VERIFY(writer.Write(batch, {1, 2, 3}, commitTxId) == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
                 planStep = writer.StartCommit(commitTxId);
                 PlanWriteTx(runtime, writer.GetSender(), NOlap::TSnapshot(planStep, commitTxId));
                 ++commitTxId;
@@ -444,7 +451,7 @@ Y_UNIT_TEST_SUITE(Normalizers) {
         TestNormalizerImpl<TInsertedPortionsCleaner>(TLocalNormalizerChecker());
     }
 
-    Y_UNIT_TEST(SchemaVersionsNormalizer) {
+    Y_UNIT_TEST_DUO(SchemaVersionsNormalizer, Standalone) {
         class TLocalNormalizerChecker: public TNormalizerChecker {
         public:
             virtual void CorrectFeatureFlagsOnStart(TFeatureFlags& featuresFlags) const override {
@@ -458,7 +465,7 @@ Y_UNIT_TEST_SUITE(Normalizers) {
             }
         };
 
-        TestNormalizerImpl<TSchemaVersionsCleaner>(TLocalNormalizerChecker());
+        TestNormalizerImpl<TSchemaVersionsCleaner<Standalone>>(TLocalNormalizerChecker(), Standalone);
     }
 
     Y_UNIT_TEST(CleanEmptyPortionsNormalizer) {
@@ -965,7 +972,7 @@ Y_UNIT_TEST_SUITE(Normalizers) {
 
         auto batch = NConstruction::TRecordBatchConstructor({ idColumn, jsonColumn }).BuildBatch(20048);
         NTxUT::TShardWriter writer(runtime, TTestTxConfig::TxTablet0, tableId, 222);
-        AFL_VERIFY(writer.Write(batch, columnsIds, txId) == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        YDB_LOG_VERIFY(writer.Write(batch, columnsIds, txId) == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
         planStep = writer.StartCommit(txId);
         PlanWriteTx(runtime, writer.GetSender(), NOlap::TSnapshot(planStep, txId));
 

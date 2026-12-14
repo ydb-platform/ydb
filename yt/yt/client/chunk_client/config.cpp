@@ -185,8 +185,8 @@ void TReplicationReaderConfig::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("partial_peer_probing_timeouts", &TThis::PartialPeerProbingTimeouts)
         .Default();
-    registrar.Parameter("io_consumed_report_window", &TThis::IoConsumedReportWindow)
-        .Default(TDuration::Minutes(5));
+    registrar.Parameter("io_fair_share_weight", &TThis::IoFairShareWeight)
+        .Default();
 
     registrar.Postprocessor([] (TThis* config) {
         // Seems unreasonable to make backoff greater than half of total session timeout.
@@ -278,6 +278,8 @@ void TErasureReaderConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("enable_auto_repair", &TThis::EnableAutoRepair)
         .Default(true);
+    registrar.Parameter("enable_session_failure_history", &TThis::EnableSessionFailureHistory)
+        .Default(false);
     registrar.Parameter("replication_reader_speed_limit_per_sec", &TThis::ReplicationReaderSpeedLimitPerSec)
         .Default(5_MB);
     registrar.Parameter("slow_reader_expiration_timeout", &TThis::SlowReaderExpirationTimeout)
@@ -320,6 +322,11 @@ void TReplicationWriterConfig::Register(TRegistrar registrar)
         .GreaterThan(0);
     registrar.Parameter("node_channel", &TThis::NodeChannel)
         .DefaultNew();
+    registrar.Parameter("retry_on_transport_timeout", &TThis::RetryOnTransportTimeout)
+        .Default(false)
+        .DontSerializeDefault();
+    registrar.Parameter("transport_timeout_node_channel", &TThis::TransportTimeoutNodeChannel)
+        .DefaultNew();
     registrar.Parameter("node_rpc_timeout", &TThis::NodeRpcTimeout)
         .Default(TDuration::Seconds(300));
     registrar.Parameter("probe_put_blocks_timeout", &TThis::ProbePutBlocksTimeout)
@@ -342,7 +349,7 @@ void TReplicationWriterConfig::Register(TRegistrar registrar)
         .Default(false);
     registrar.Parameter("sync_on_close", &TThis::SyncOnClose)
         .Default(true);
-    registrar.Parameter("enable_direct_io", &TThis::EnableDirectIO)
+    registrar.Parameter("use_direct_io", &TThis::UseDirectIO)
         .Default(false);
     registrar.Parameter("enable_early_finish", &TThis::EnableEarlyFinish)
         .Default(false);
@@ -361,16 +368,19 @@ void TReplicationWriterConfig::Register(TRegistrar registrar)
         .Default(false);
 
     registrar.Parameter("use_send_blocks", &TThis::UseSendBlocks)
-        .Default(true);
+        .Default(true)
+        .DontSerializeDefault();
 
     registrar.Parameter("preallocate_disk_space", &TThis::PreallocateDiskSpace)
         .Default(false);
-    registrar.Parameter("io_consumed_report_window", &TThis::IoConsumedReportWindow)
-        .Default(TDuration::Minutes(1));
+    registrar.Parameter("io_fair_share_weight", &TThis::IoFairShareWeight)
+        .Default();
 
     registrar.Preprocessor([] (TThis* config) {
         config->NodeChannel->RetryBackoffTime = TDuration::Seconds(10);
         config->NodeChannel->RetryAttempts = 100;
+        config->TransportTimeoutNodeChannel->RetryBackoffTime = TDuration::Seconds(1);
+        config->TransportTimeoutNodeChannel->RetryAttempts = 3;
     });
 
     registrar.Postprocessor([] (TThis* config) {

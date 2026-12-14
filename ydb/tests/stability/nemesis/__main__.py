@@ -1,6 +1,7 @@
 import argparse
 import json
 import logging
+import os
 import sys
 import warnings
 
@@ -9,10 +10,15 @@ import warnings
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 from ydb.tests.library.harness.kikimr_cluster import ExternalKiKiMRCluster  # noqa: E402
+from ydb.tests.library.wardens.fetched_counters import fetch_liveness_counters  # noqa: E402
 from ydb.tests.stability.nemesis.internal.config import Settings, get_orchestrator_settings  # noqa: E402
 from ydb.tests.stability.nemesis.internal.orchestrator.install import get_hosts_from_yaml, install_on_hosts, stop_agent_services  # noqa: E402
 from ydb.tests.tools.nemesis.library import monitor  # noqa: E402
-from ydb.tests.stability.nemesis.internal.orchestrator.orchestrator_warden_execution import run_orchestrator_liveness_cli_batch  # noqa: E402
+from ydb.tests.stability.nemesis.internal.orchestrator.orchestrator_warden_catalog import ORCHESTRATOR_LIVENESS_CHECKS  # noqa: E402
+from ydb.tests.stability.nemesis.internal.orchestrator.orchestrator_warden_execution import (  # noqa: E402
+    liveness_check_result_dict,
+    unreachable_slots_check,
+)
 
 
 _DESCRIPTION = """\
@@ -75,6 +81,7 @@ def parse_args():
 
     # ---- Cluster configuration ----
     cfg = parser.add_argument_group("cluster configuration")
+    cfg.add_argument("--cluster-endpoint", help="Bootstrap viewer URL; discover and refresh cluster topology")
     cfg.add_argument(
         '--yaml-config-location',
         metavar='PATH',
@@ -185,7 +192,7 @@ def run_liveness_checks(settings: Settings):
             "checks": [],
             "error_message": "No hosts found in config"
         }
-        print(json.dumps(result))
+        print(json.dumps(result), flush=True)
         return
 
     # Create cluster object
@@ -201,9 +208,36 @@ def run_liveness_checks(settings: Settings):
         kikimr_path=None,
         yaml_config=cluster_yaml)
 
+    counters, unreachable_slots = fetch_liveness_counters(cluster)
+
     checks: list = []
+    slot_error = unreachable_slots_check(unreachable_slots)
+    if slot_error is not None:
+        checks.append(slot_error)
+        print(
+            "liveness done %s status=%s violations=%d" % (
+                slot_error["name"],
+                slot_error["status"],
+                len(slot_error["violations"]),
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
     try:
-        checks = run_orchestrator_liveness_cli_batch(cluster)
+        for spec in ORCHESTRATOR_LIVENESS_CHECKS:
+            # Flushed before the check: a timeout kill keeps this line in the pipe.
+            print("liveness start %s" % spec.name, file=sys.stderr, flush=True)
+            row = liveness_check_result_dict(spec, cluster, counters)
+            checks.append(row)
+            print(
+                "liveness done %s status=%s violations=%d" % (
+                    spec.name,
+                    row.get("status"),
+                    len(row.get("violations") or []),
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
         result = {
             "status": "completed",
             "checks": checks,
@@ -215,21 +249,25 @@ def run_liveness_checks(settings: Settings):
             "error_message": str(e),
         }
 
-    # Output JSON to stdout
-    print(json.dumps(result))
+    # Output JSON to stdout. flush: the parent may SIGKILL this process on timeout.
+    print(json.dumps(result), flush=True)
 
 
 def main():
     args = parse_args()
-
     # Build kwargs from argv (only include non-None values)
     argv_kwargs = {}
+    if args.cluster_endpoint:
+        os.environ["CLUSTER_ENDPOINT"] = args.cluster_endpoint
     if args.nemesis_type is not None:
         argv_kwargs['nemesis_type'] = args.nemesis_type
     if args.app_host is not None:
         argv_kwargs['app_host'] = args.app_host
     if args.app_port is not None:
         argv_kwargs['app_port'] = args.app_port
+        if args.command == "run":
+            # The agent runners and orchestrator router also read Settings directly.
+            os.environ["APP_PORT"] = str(args.app_port)
     if args.yaml_config_location is not None:
         argv_kwargs['yaml_config_location'] = args.yaml_config_location
     if args.database_config_location is not None:
@@ -242,6 +280,9 @@ def main():
         argv_kwargs['kikimr_logs_directory'] = args.kikimr_logs_directory
 
     settings = get_orchestrator_settings(**argv_kwargs)
+
+    if (args.command == "run" and settings.cluster_endpoint and args.app_host is None and not os.getenv("APP_HOST")):
+        settings.app_host = "127.0.0.1"
 
     # Check for command-line arguments
     if args.command == "install":
@@ -283,13 +324,15 @@ def main():
         # Second Flask app + thread: no conflict as long as nemesis_mon_port != app_port.
         monitor.setup_page(settings.app_host, settings.nemesis_mon_port)
         # threaded=True is important for concurrent request handling
-        from ydb.tests.stability.nemesis.app import app
-        app.run(
-            host=settings.app_host,
-            port=settings.app_port,
-            threaded=True,
-            debug=False
-        )
+        from ydb.tests.stability.nemesis.app import app, require_failure_model_or_die, initialize_app, cleanup_app
+        from ydb.tests.stability.nemesis.internal.shutdown import serve_until_stopped
+        # No usable cluster.yaml → no failure model → no chaos: exit instead of serving unguarded.
+        require_failure_model_or_die(app)
+        with app.app_context():
+            initialize_app()
+        raise SystemExit(serve_until_stopped(
+            app, cleanup_app, host=settings.app_host, port=settings.app_port,
+        ))
     else:
         raise ValueError(f"Unknown command: {args.command}")
 

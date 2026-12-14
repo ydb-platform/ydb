@@ -3,11 +3,10 @@
 #include "udf_version.h"
 #include "udf_types.h"
 #include "udf_ptr.h"
+#include "udf_static_library.h"
 #include "udf_string.h"
 #include "udf_type_size_check.h"
 #include "udf_value.h"
-
-#include <functional>
 
 #include <stdarg.h>
 
@@ -33,6 +32,9 @@
         }                                                                                             \
         extern "C" YQL_UDF_API void SetBackTraceCallback(::NYql::NUdf::TBackTraceCallback callback) { \
             ::NYql::NUdf::SetBackTraceCallbackImpl(callback);                                         \
+        }                                                                                             \
+        extern "C" YQL_UDF_API ::NYql::NUdf::TUnwindFrameCallback GetUnwindFrameCallback() noexcept { \
+            return ::NYql::NUdf::GetUnwindFrameCallbackImpl();                                        \
         }
 #else
     #define REGISTER_MODULES(...)                                    \
@@ -50,15 +52,14 @@ namespace NYql::NUdf {
 class IFunctionTypeInfoBuilder;
 
 struct TStaticSymbols {
-    void* (*UdfAllocateFunc)(ui64 size);
-    void (*UdfFreeFunc)(const void* mem);
+    // Keep the remaining function offsets compatible with already compiled UDFs.
+    void* (*Reserved1)(ui64 size) = nullptr;
+    void (*Reserved2)(const void* mem) = nullptr;
     void (*UdfTerminate)(const char* message);
     void (*UdfRegisterObject)(TBoxedValue* object);
     void (*UdfUnregisterObject)(TBoxedValue* object);
-#if UDF_ABI_COMPATIBILITY_VERSION_CURRENT >= UDF_ABI_COMPATIBILITY_VERSION(2, 8)
     void* (*UdfAllocateWithSizeFunc)(ui64 size);
     void (*UdfFreeWithSizeFunc)(const void* mem, ui64 size);
-#endif
 #if UDF_ABI_COMPATIBILITY_VERSION_CURRENT >= UDF_ABI_COMPATIBILITY_VERSION(2, 37)
     void* (*UdfArrowAllocateFunc)(ui64 size);
     void* (*UdfArrowReallocateFunc)(const void* mem, ui64 prevSize, ui64 size);
@@ -68,10 +69,8 @@ struct TStaticSymbols {
 
 #if UDF_ABI_COMPATIBILITY_VERSION_CURRENT >= UDF_ABI_COMPATIBILITY_VERSION(2, 37)
 UDF_ASSERT_TYPE_SIZE(TStaticSymbols, 80);
-#elif UDF_ABI_COMPATIBILITY_VERSION_CURRENT >= UDF_ABI_COMPATIBILITY_VERSION(2, 8)
-UDF_ASSERT_TYPE_SIZE(TStaticSymbols, 56);
 #else
-UDF_ASSERT_TYPE_SIZE(TStaticSymbols, 40);
+UDF_ASSERT_TYPE_SIZE(TStaticSymbols, 56);
 #endif
 
 inline TStaticSymbols GetStaticSymbols();
@@ -136,7 +135,6 @@ public:
         };
     };
 
-public:
     virtual ~IUdfModule() = default;
 
     virtual void GetAllFunctions(IFunctionsSink& sink) const = 0;
@@ -164,7 +162,6 @@ public:
         };
     };
 
-public:
     virtual ~IRegistrator() = default;
 
     virtual void AddModule(
@@ -174,12 +171,10 @@ public:
 
 UDF_ASSERT_TYPE_SIZE(IRegistrator, 8);
 
-using TBackTraceCallback = void (*)();
-
-using TRegisterFunctionPtr = void (*)(IRegistrator& registrator, ui32 flags);
 using TAbiVersionFunctionPtr = ui32 (*)();
 using TBindSymbolsFunctionPtr = void (*)(const TStaticSymbols& symbols);
-using TSetBackTraceCallbackPtr = void (*)(TBackTraceCallback callback);
+using TUnwindFrameCallback = void (*)(void* context, const void* frame, bool registerFrame) noexcept;
+using TGetUnwindFrameCallbackPtr = TUnwindFrameCallback (*)() noexcept;
 
 template <typename TModule>
 static inline void RegisterHelper(IRegistrator& registrator) {
@@ -195,24 +190,21 @@ static inline void RegisterHelper(IRegistrator& registrator) {
 }
 
 void SetBackTraceCallbackImpl(TBackTraceCallback callback);
+TUnwindFrameCallback GetUnwindFrameCallbackImpl() noexcept;
 
-using TUdfModuleWrapper = std::function<std::pair<TStringRef, TUniquePtr<IUdfModule>>()>;
+void AddToStaticUdfRegistry(const TYqlUdfStaticLibrary* library);
 
-void AddToStaticUdfRegistry(TUdfModuleWrapper&&);
-
-template <typename TModule>
+template <typename... TModules>
 static inline void AddToStaticUdfRegistry() {
-    AddToStaticUdfRegistry([]() {
-        TUniquePtr<TModule> ptr(new TModule());
-        auto name = ptr->Name();
-        return TUdfModuleWrapper::result_type(name, ptr.Release());
-    });
-}
-
-template <typename THead1, typename THead2, typename... TTail>
-static inline void AddToStaticUdfRegistry() {
-    AddToStaticUdfRegistry<THead1>();
-    AddToStaticUdfRegistry<THead2, TTail...>();
+    static constexpr TYqlUdfStaticLibrary Library{
+        .StructSize = sizeof(TYqlUdfStaticLibrary),
+        .AbiVersion = CurrentAbiVersion(),
+        .Register = [](IRegistrator& registrator, ui32 flags) {
+            Y_UNUSED(flags);
+            RegisterHelper<TModules...>(registrator);
+        },
+    };
+    AddToStaticUdfRegistry(&Library);
 }
 
 } // namespace NYql::NUdf
@@ -223,31 +215,26 @@ extern "C" YQL_UDF_API ui32 AbiVersion();
 extern "C" YQL_UDF_API void BindSymbols(const NYql::NUdf::TStaticSymbols& symbols);
 #endif
 extern "C" YQL_UDF_API void SetBackTraceCallback(NYql::NUdf::TBackTraceCallback callback);
+extern "C" YQL_UDF_API NYql::NUdf::TUnwindFrameCallback GetUnwindFrameCallback() noexcept;
 
 namespace NYql::NUdf {
 
 #ifndef BUILD_UDF
 
-Y_PRAGMA_DIAGNOSTIC_PUSH
-Y_PRAGMA_NO_DEPRECATED
-
 inline TStaticSymbols GetStaticSymbols() {
-    return {.UdfAllocateFunc = &UdfAllocate, .UdfFreeFunc = &UdfFree, .UdfTerminate = &UdfTerminate, .UdfRegisterObject = &UdfRegisterObject, .UdfUnregisterObject = &UdfUnregisterObject
-    #if UDF_ABI_COMPATIBILITY_VERSION_CURRENT >= UDF_ABI_COMPATIBILITY_VERSION(2, 8)
-            ,
-            .UdfAllocateWithSizeFunc = &UdfAllocateWithSize,
-            .UdfFreeWithSizeFunc = &UdfFreeWithSize
-    #endif
+    return {
+        .UdfTerminate = &UdfTerminate,
+        .UdfRegisterObject = &UdfRegisterObject,
+        .UdfUnregisterObject = &UdfUnregisterObject,
+        .UdfAllocateWithSizeFunc = &UdfAllocateWithSize,
+        .UdfFreeWithSizeFunc = &UdfFreeWithSize,
     #if UDF_ABI_COMPATIBILITY_VERSION_CURRENT >= UDF_ABI_COMPATIBILITY_VERSION(2, 37)
-            ,
-            .UdfArrowAllocateFunc = &UdfArrowAllocate,
-            .UdfArrowReallocateFunc = &UdfArrowReallocate,
-            .UdfArrowFreeFunc = &UdfArrowFree
+        .UdfArrowAllocateFunc = &UdfArrowAllocate,
+        .UdfArrowReallocateFunc = &UdfArrowReallocate,
+        .UdfArrowFreeFunc = &UdfArrowFree,
     #endif
     };
 }
-
-Y_PRAGMA_DIAGNOSTIC_POP
 
 #endif
 

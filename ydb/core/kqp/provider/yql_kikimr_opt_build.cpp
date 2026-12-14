@@ -14,6 +14,8 @@
 #include <yql/essentials/providers/result/expr_nodes/yql_res_expr_nodes.h>
 #include <yql/essentials/utils/log/log.h>
 
+#include <algorithm>
+
 namespace NYql {
 
 namespace {
@@ -106,6 +108,7 @@ struct TKiExploreTxResults {
     TVector<TKiQueryBlock> QueryBlocks;
     bool HasExecute;
     bool HasErrors;
+    bool HasKillSession = false;
 
     THashSet<const TExprNode*> GetSyncSet() const {
         THashSet<const TExprNode*> syncSet;
@@ -120,6 +123,10 @@ struct TKiExploreTxResults {
         hasScheme = false;
         hasData = false;
         for (auto& queryBlock : QueryBlocks) {
+            // Unsafe truncate is a data effect with no TableOperations entry.
+            for (const auto& effect : queryBlock.Effects) {
+                hasData = hasData || effect.Maybe<TKiTruncateTable>();
+            }
             for (auto& node : queryBlock.TableOperations) {
                 auto op = FromString<TYdbOperation>(TString(node.Operation()));
                 hasScheme = hasScheme || (op & KikimrSchemeOps());
@@ -190,7 +197,7 @@ struct TKiExploreTxResults {
     }
 
     void AddWriteOpToQueryBlock(const TExprBase& effect, const TString& name, const TVector<TIndexDescription>& indexes,
-        bool needMainTableRead, bool isUpdate, const THashSet<std::string_view>& updateColumns) {
+        bool needMainTableRead, bool isUpdate, const THashSet<std::string_view>& updateColumns, bool canCreateIndexPrefix = true) {
         THashMap<TString, TPrimitiveYdbOperations> ops;
         if (needMainTableRead || isUpdate) {
             ops[name] |= TPrimitiveYdbOperation::Read;
@@ -208,7 +215,7 @@ struct TKiExploreTxResults {
             TString indexTable;
             TString dictTable;
             TString dataTable;
-            if (index.Type == TIndexDescription::EType::GlobalSyncVectorKMeansTree) {
+            if (TIndexDescription::IsVectorIndex(index.Type)) {
                 YQL_ENSURE(indexTables.size() >= 2, "K-means tree index should have at least 2 tables");
                 dataTable = indexTable = indexTables[1];
                 YQL_ENSURE(indexTable.EndsWith(NKikimr::NTableIndex::NKMeans::PostingTable));
@@ -217,14 +224,19 @@ struct TKiExploreTxResults {
                 YQL_ENSURE(indexTables.size() == 1, "Global fulltext plain index should have 1 table");
                 dataTable = indexTable = indexTables[0];
                 YQL_ENSURE(indexTable.EndsWith(NKikimr::NTableIndex::ImplTable));
-            } else if (index.Type == TIndexDescription::EType::GlobalFulltextRelevance ||
-                index.Type == TIndexDescription::EType::GlobalFulltextCompactRelevance) {
+            } else if (index.Type == TIndexDescription::EType::GlobalFulltextRelevance) {
                 YQL_ENSURE(indexTables.size() == 4, "Global fulltext relevance index should have 4 tables");
                 indexTable = indexTables[3];
                 YQL_ENSURE(indexTable.EndsWith(NKikimr::NTableIndex::ImplTable));
                 dictTable = indexTables[0];
                 YQL_ENSURE(dictTable.EndsWith(NKikimr::NTableIndex::NFulltext::DictTable));
                 dataTable = indexTables[1];
+                YQL_ENSURE(dataTable.EndsWith(NKikimr::NTableIndex::NFulltext::DocsTable));
+            } else if (index.Type == TIndexDescription::EType::GlobalFulltextCompactRelevance) {
+                YQL_ENSURE(indexTables.size() == 3, "Global fulltext compact relevance index should have 3 tables");
+                indexTable = indexTables[2];
+                YQL_ENSURE(indexTable.EndsWith(NKikimr::NTableIndex::ImplTable));
+                dataTable = indexTables[0];
                 YQL_ENSURE(dataTable.EndsWith(NKikimr::NTableIndex::NFulltext::DocsTable));
             } else {
                 YQL_ENSURE(indexTables.size() == 1, "Only index with one impl table is supported");
@@ -233,8 +245,7 @@ struct TKiExploreTxResults {
 
             if (!isUpdate) {
                 ops[indexTable] = TPrimitiveYdbOperation::Write;
-                if (index.Type == TIndexDescription::EType::GlobalFulltextRelevance ||
-                    index.Type == TIndexDescription::EType::GlobalFulltextCompactRelevance) {
+                if (!dictTable.empty()) {
                     ops[dictTable] |= TPrimitiveYdbOperation::Read|TPrimitiveYdbOperation::Write;
                 }
             } else {
@@ -242,8 +253,7 @@ struct TKiExploreTxResults {
                     if (updateColumns.contains(column)) {
                         // delete old index values and upsert rows into index table
                         ops[indexTable] = TPrimitiveYdbOperation::Write;
-                        if (index.Type == TIndexDescription::EType::GlobalFulltextRelevance ||
-                            index.Type == TIndexDescription::EType::GlobalFulltextCompactRelevance) {
+                        if (!dictTable.empty()) {
                             ops[dictTable] |= TPrimitiveYdbOperation::Read|TPrimitiveYdbOperation::Write;
                         }
                         break;
@@ -255,6 +265,13 @@ struct TKiExploreTxResults {
                         ops[dataTable] = TPrimitiveYdbOperation::Write;
                         break;
                     }
+                }
+            }
+            if (index.Type == TIndexDescription::EType::GlobalSyncHnsw && indexTables.size() == 3 && ops.contains(indexTable)) {
+                auto& prefixOps = ops[indexTables[2]];
+                prefixOps |= TPrimitiveYdbOperation::Read;
+                if (canCreateIndexPrefix) {
+                    prefixOps |= TPrimitiveYdbOperation::Write;
                 }
             }
         }
@@ -486,7 +503,37 @@ bool ExploreNode(TExprBase node, TExprContext& ctx, const TKiDataSink& dataSink,
         } else {
             const auto& tableData = tablesData->ExistingTable(cluster, table);
             YQL_ENSURE(tableData.Metadata);
-            txRes.AddWriteOpToQueryBlock(node, tableData.Metadata->Name, tableData.Metadata->Indexes, tableOp & KikimrReadOps(), false, {});
+
+            const bool hasReturning = !write.ReturningColumns().Empty();
+            bool needMainTableRead = bool(tableOp & KikimrReadOps())
+                || (hasReturning && tableOp != TYdbOperation::Replace && tableOp != TYdbOperation::Upsert);
+            if (hasReturning && tableOp == TYdbOperation::Upsert) {
+                auto inputColumnsSetting = GetSetting(write.Settings().Ref(), "input_columns");
+                YQL_ENSURE(inputColumnsSetting);
+                auto inputColumns = TCoNameValueTuple(inputColumnsSetting).Value().Cast<TCoAtomList>();
+                THashSet<TStringBuf> inputColumnsSet;
+                for (const auto& col : inputColumns) {
+                    inputColumnsSet.insert(col.Value());
+                }
+                for (const auto& returnCol : write.ReturningColumns().Cast<TCoAtomList>()) {
+                    if (!inputColumnsSet.contains(returnCol.Value())) {
+                        needMainTableRead = true;
+                        break;
+                    }
+                }
+            }
+            // With EnableIndexStreamWrite=false, an UPSERT can look up omitted defaults even without RETURNING.
+            // If the flag were always true, this check could move into the hasReturning block above because
+            // AddWriteOpToQueryBlock already accounts for reads needed by index writes.
+            if (tableOp == TYdbOperation::Upsert && !needMainTableRead) {
+                auto setting = GetSetting(write.Settings().Ref(), "generate_columns_if_insert");
+                YQL_ENSURE(setting);
+                const auto insertOnlyColumns = TCoNameValueTuple(setting).Value().Cast<TCoAtomList>();
+                needMainTableRead = NeedsLegacyUpsertDefaultLookup(*tableData.Metadata, insertOnlyColumns, hasReturning);
+            }
+
+            txRes.AddWriteOpToQueryBlock(node, tableData.Metadata->Name, tableData.Metadata->Indexes, needMainTableRead, false, {},
+                tableOp != TYdbOperation::DeleteOn);
         }
 
         if (!write.ReturningColumns().Empty()) {
@@ -577,7 +624,11 @@ bool ExploreNode(TExprBase node, TExprContext& ctx, const TKiDataSink& dataSink,
             txRes.PrepareForResult();
         }
 
-        txRes.AddWriteOpToQueryBlock(node, tableData.Metadata->Name, tableData.Metadata->Indexes, tableOp & KikimrReadOps(), false, {});
+        const bool needMainTableRead = bool(tableOp & KikimrReadOps())
+            || !del.ReturningColumns().Empty(); // For RETURNING row existence must be checked.
+
+        txRes.AddWriteOpToQueryBlock(node, tableData.Metadata->Name, tableData.Metadata->Indexes, needMainTableRead, false, {},
+            /*canCreateIndexPrefix=*/false);
         if (!del.ReturningColumns().Empty()) {
             txRes.AddResult(
                 Build<TResWrite>(ctx, del.Pos())
@@ -711,6 +762,16 @@ bool ExploreNode(TExprBase node, TExprContext& ctx, const TKiDataSink& dataSink,
         return true;
     }
 
+    if (auto maybeKillSession = node.Maybe<TKiKillSession>()) {
+        if (!checkDataSink(maybeKillSession.Cast().DataSink())) {
+            return false;
+        }
+
+        txRes.Ops.insert(node.Raw());
+        txRes.HasKillSession = true;
+        return true;
+    }
+
     if (auto maybeExecQuery = node.Maybe<TKiExecDataQuery>()) {
         auto execQuery = maybeExecQuery.Cast();
         if (!checkDataSink(execQuery.DataSink())) {
@@ -739,7 +800,30 @@ bool ExploreNode(TExprBase node, TExprContext& ctx, const TKiDataSink& dataSink,
         }
 
         txRes.Ops.insert(node.Raw());
-        txRes.AddTableOperation(BuildYdbOpNode(cluster, TYdbOperation::TruncateTable, truncateTable.Pos(), ctx));
+
+        // The settings themselves are validated in HandleTruncateTable; here the two forms only
+        // need telling apart, because only the plain one is a scheme operation.
+        bool unsafe = false;
+        for (const auto& setting : truncateTable.Settings()) {
+            if (setting.Name().Value() == "UNSAFE") {
+                unsafe = setting.Value().Cast<TCoBool>().Literal().Value() == "true";
+            }
+        }
+
+        if (!unsafe) {
+            txRes.AddTableOperation(BuildYdbOpNode(cluster, TYdbOperation::TruncateTable, truncateTable.Pos(), ctx));
+            return true;
+        }
+
+        // The unsafe form is a data plane operation and must keep its place in statement order.
+        // Reads record no table operations, so nothing else would ever start a new block here and
+        // a truncate between two SELECTs would sink into the block they share. Give it a block of
+        // its own, and start another one so whatever follows lands after it.
+        // No TKiOperation is recorded: BuildYdbOpNode leaves the table name empty, and every
+        // consumer of the operation list resolves that name against the table metadata.
+        txRes.AddQueryBlock();
+        txRes.QueryBlocks.back().Effects.emplace_back(truncateTable);
+        txRes.AddQueryBlock();
         return true;
     }
 
@@ -904,6 +988,7 @@ TVector<TKiDataQueryBlock> MakeKiDataQueryBlocks(TExprBase node, const TKiExplor
                     node.Maybe<TKiWriteTable>() ||
                     node.Maybe<TKiUpdateTable>() ||
                     node.Maybe<TKiDeleteTable>() ||
+                    node.Maybe<TKiTruncateTable>() ||
                     IsDqRead(node, ctx, types, false) ||
                     IsDqWrite(node, ctx, types))
                 {
@@ -969,11 +1054,12 @@ TExprNode::TPtr KiBuildQuery(TExprBase node, TExprContext& ctx, TStringBuf datab
             auto type = GetShowCreateType(content.Settings().Ref());
             YQL_ENSURE(!type.empty());
 
+            const auto rewritten = GetSetting(content.Ref(), "sysViewRewritten");
             auto sysViewRewrittenValue = Build<TCoNameValueTuple>(ctx, node.Pos())
                 .Name()
                     .Build("sysViewRewritten")
                 .Value<TCoAtom>()
-                    .Value(key.GetTablePath())
+                    .Value(rewritten ? TString(rewritten->Tail().Content()) : key.GetTablePath())
                     .Build()
                 .Done();
 
@@ -1052,7 +1138,7 @@ TExprNode::TPtr KiBuildQuery(TExprBase node, TExprContext& ctx, TStringBuf datab
             YQL_ENSURE(!path.empty(), "Unexpected empty path for SHOW CREATE " << pathType.to_upper());
 
             auto tempTablePath = tablesData->GetTempTablePath(path);
-            if (tempTablePath) {
+            if (tempTablePath && pathType != "StreamingQuery") {
                 path = tempTablePath.value();
             }
 
@@ -1136,6 +1222,21 @@ TExprNode::TPtr KiBuildQuery(TExprBase node, TExprContext& ctx, TStringBuf datab
         return txExplore.HasErrors ? nullptr : node.Ptr();
     }
 
+    if (txExplore.HasKillSession) {
+        bool hasData = txExplore.HasExecute;
+        for (const auto& block : txExplore.QueryBlocks) {
+            // Constant SELECTs have results but no table operations.
+            hasData |= !block.Results.empty() || !block.Effects.empty();
+        }
+        if (hasData) {
+            ctx.AddError(YqlIssue(ctx.GetPosition(commit.Pos()), TIssuesIds::KIKIMR_MIXED_SCHEME_DATA_TX,
+                "KILL SESSION cannot be combined with data queries in a single compiled query. "
+                "Use separate queries."));
+            return nullptr;
+        }
+        return MakeSchemeTx(commit, ctx);
+    }
+
     if (txExplore.HasExecute) {
         return node.Ptr();
     }
@@ -1156,6 +1257,9 @@ TExprNode::TPtr KiBuildQuery(TExprBase node, TExprContext& ctx, TStringBuf datab
         return MakeSchemeTx(commit, ctx);
     }
 
+    // An unsafe truncate deliberately does not go through MakeSchemeTx: it is a data plane
+    // operation and must be able to sit between data statements of one query. It rides along as a
+    // block of its own and becomes its own physical transaction further down the pipeline.
     auto dataQueryBlocks = MakeKiDataQueryBlocks(commit.World(), txExplore, ctx, types);
 
     TKiExecDataQuerySettings execSettings;
@@ -1319,6 +1423,21 @@ TExprNode::TPtr KiBuildResult(TExprBase node, const TString& cluster, TExprConte
             .Build()
         .Settings(execSettings.BuildNode(ctx, node.Pos()))
         .Done().Ptr();
+}
+
+bool NeedsLegacyUpsertDefaultLookup(const TKikimrTableMetadata& table, const TCoAtomList& insertOnlyColumns, bool hasReturning) {
+    if (insertOnlyColumns.Empty() || table.IsOlap()) {
+        return false;
+    }
+    // Insert-only columns are omitted from the UPSERT. Their values are filled in only when the UPSERT inserts a row.
+    // The legacy plan reads their stored values on a key conflict. For a DataShard UPSERT without RETURNING
+    // or index writes, one writable expression default lets the shard handle all insert-only columns locally.
+    return table.Kind != EKikimrTableKind::Datashard || hasReturning
+        || std::ranges::any_of(table.Indexes, &TIndexDescription::ItUsedForWrite)
+        || std::none_of(insertOnlyColumns.begin(), insertOnlyColumns.end(), [&](const TCoAtom& name) {
+            const auto& column = table.Columns.at(name.Value());
+            return column.IsDefaultFromExpression() && column.DefaultExpression->Writable;
+        });
 }
 
 TYdbOperation GetTableOp(const TKiWriteTable& write) {

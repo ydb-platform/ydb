@@ -2,6 +2,7 @@
 #include "worker.h"
 #include <ydb/core/tx/conveyor/usage/config.h>
 #include <ydb/core/tx/conveyor/usage/events.h>
+#include <ydb/core/tx/conveyor/usage/service.h>
 #include <ydb/library/signals/owner.h>
 #include <ydb/library/accessor/positive_integer.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -134,7 +135,7 @@ public:
     }
 
     ~TCPUGroup() {
-        AFL_VERIFY(ProcessesCount == 0);
+        YDB_LOG_VERIFY(ProcessesCount == 0);
     }
 
     bool DecProcesses() {
@@ -160,7 +161,7 @@ public:
     }
 
     bool DecRegistration() {
-        AFL_VERIFY(LinksCount);
+        YDB_LOG_VERIFY(LinksCount);
         --LinksCount;
         return LinksCount == 0;
     }
@@ -172,7 +173,7 @@ public:
     TProcess(const ui64 processId, TCPUGroup::TPtr cpuGroup)
         : ProcessId(processId)
         , CPUGroup(std::move(cpuGroup)) {
-        AFL_VERIFY(CPUGroup);
+        YDB_LOG_VERIFY(CPUGroup);
         IncRegistration();
     }
 
@@ -204,12 +205,12 @@ class TWorkersPool {
         }
 
         void OnStartTask() {
-            AFL_VERIFY(!RunningTask);
+            YDB_LOG_VERIFY(!RunningTask);
             RunningTask = true;
         }
 
         void OnStopTask() {
-            AFL_VERIFY(RunningTask);
+            YDB_LOG_VERIFY(RunningTask);
             RunningTask = false;
         }
     };
@@ -292,5 +293,12 @@ public:
 
     void Bootstrap();
 };
+
+template <class TConveyorPolicy>
+NActors::IActor* CreateService(const TConfig& config, TIntrusivePtr<::NMonitoring::TDynamicCounters> conveyorSignals) {
+    using TOperator = TServiceOperatorImpl<TConveyorPolicy>;
+    TOperator::Register(config);
+    return new TDistributor(config, TOperator::GetConveyorName(), TConveyorPolicy::EnableProcesses, conveyorSignals);
+}
 
 }

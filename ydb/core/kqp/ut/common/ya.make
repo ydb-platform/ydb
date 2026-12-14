@@ -12,6 +12,7 @@ PEERDIR(
     ydb/core/kqp/federated_query
     ydb/core/testlib
     ydb/library/testlib/common
+    ydb/library/yql/udfs/digest
     ydb/library/yql/providers/s3/actors_factory
     yql/essentials/public/udf
     yql/essentials/udfs/common/datetime2
@@ -20,6 +21,7 @@ PEERDIR(
     yql/essentials/udfs/common/math
     yql/essentials/udfs/common/re2
     yql/essentials/udfs/common/string
+    ydb/core/formats/arrow/program/olap_kernels
     yql/essentials/udfs/common/unicode_base
     yql/essentials/utils/backtrace
     ydb/public/lib/yson_value

@@ -9,9 +9,12 @@
 #include <yt/yt/core/concurrency/system_invokers.h>
 
 #include <yt/yt/core/misc/lazy_ptr.h>
-#include <yt/yt/core/misc/ring_queue.h>
+
+#include <library/cpp/yt/containers/ring_queue.h>
 
 #include <library/cpp/yt/memory/leaky_ref_counted_singleton.h>
+
+#include <library/cpp/yt/misc/immortal.h>
 
 #include <stack>
 
@@ -97,9 +100,10 @@ private:
     };
 };
 
-IInvokerPtr GetSyncInvoker()
+const IInvokerPtr& GetSyncInvoker()
 {
-    return LeakyRefCountedSingleton<TSyncInvoker>();
+    static const TImmortal<IInvokerPtr> Invoker(LeakyRefCountedSingleton<TSyncInvoker>());
+    return *Invoker;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -138,12 +142,13 @@ public:
     { }
 };
 
-IInvokerPtr GetNullInvoker()
+const IInvokerPtr& GetNullInvoker()
 {
-    return LeakyRefCountedSingleton<TNullInvoker>();
+    static const TImmortal<IInvokerPtr> Invoker(LeakyRefCountedSingleton<TNullInvoker>());
+    return *Invoker;
 }
 
-IInvokerPtr GetFinalizerInvoker()
+const IInvokerPtr& GetFinalizerInvoker()
 {
     return NConcurrency::GetFinalizerInvoker();
 }

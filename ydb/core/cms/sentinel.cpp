@@ -33,6 +33,7 @@ ui32 TNodeStatusComputer::GetCurrentNodeState() const {
 
 bool TNodeStatusComputer::Compute() {
     if (DefinitelyBad() || DefinitelyGood()) {
+        HasObservedState = true;
         if (ActualState != CurrentState) {
             ActualState = CurrentState;
             return true;
@@ -189,6 +190,15 @@ EPDiskStatus TPDiskStatusComputer::Compute(EPDiskStatus current, TString& reason
     }
 }
 
+EMaintenanceStatus::E TPDiskStatusComputer::ComputeMaintenanceStatus(EMaintenanceStatus::E current) const {
+    // NOT_SET status to set means that CMS does not manage the maintenance status
+    if (current == EMaintenanceStatus::NOT_SET || MaintenanceStatus == EMaintenanceStatus::NOT_SET) {
+        return current;
+    }
+
+    return MaintenanceStatus;
+}
+
 EPDiskState TPDiskStatusComputer::GetState() const {
     return State;
 }
@@ -225,6 +235,21 @@ bool TPDiskStatusComputer::IsInitialDeploymentGracePeriod() const {
     }
 }
 
+void TPDiskStatusComputer::SetMaintenanceStatus(EMaintenanceStatus::E status) {
+    MaintenanceStatus = status;
+}
+
+void TPDiskStatusComputer::ResetMaintenanceStatus(bool managed) {
+    // CMS manages the maintenance status only if that is what VDisks are evicted with. Otherwise it leaves the status
+    // as is, but still withdraws the request it made before the eviction mode was changed.
+    const bool requested = MaintenanceStatus == EMaintenanceStatus::LONG_TERM_MAINTENANCE_PLANNED;
+    if (managed || requested) {
+        MaintenanceStatus = EMaintenanceStatus::NO_REQUEST;
+    } else {
+        MaintenanceStatus = EMaintenanceStatus::NOT_SET;
+    }
+}
+
 /// TPDiskStatus
 
 TPDiskStatus::TPDiskStatus(
@@ -236,6 +261,22 @@ TPDiskStatus::TPDiskStatus(
         const TDuration& initialDeploymentGracePeriod)
     : TPDiskStatusComputer(defaultStateLimit, goodStateLimit, stateLimits, cmsFirstBootTimestamp, initialDeploymentGracePeriod)
     , Current(initialStatus)
+    , CurrentMaintenanceStatus(EMaintenanceStatus::NOT_SET)
+    , ChangingAllowed(true)
+{
+}
+
+TPDiskStatus::TPDiskStatus(
+        EPDiskStatus initialStatus,
+        EMaintenanceStatus::E initialMaintenanceStatus,
+        const ui32& defaultStateLimit,
+        const ui32& goodStateLimit,
+        const TLimitsMap& stateLimits,
+        TInstant cmsFirstBootTimestamp,
+        const TDuration& initialDeploymentGracePeriod)
+    : TPDiskStatusComputer(defaultStateLimit, goodStateLimit, stateLimits, cmsFirstBootTimestamp, initialDeploymentGracePeriod)
+    , Current(initialStatus)
+    , CurrentMaintenanceStatus(initialMaintenanceStatus)
     , ChangingAllowed(true)
 {
 }
@@ -244,13 +285,22 @@ void TPDiskStatus::AddState(EPDiskState state, bool isNodeLocked) {
     TPDiskStatusComputer::AddState(state, isNodeLocked);
 }
 
-bool TPDiskStatus::IsChanged() const {
+bool TPDiskStatus::IsDriveStatusChanged() const {
     TString unused;
     return Current != Compute(Current, unused);
 }
 
+bool TPDiskStatus::IsChanged() const {
+    return IsDriveStatusChanged() || IsMaintenanceStatusChanged();
+}
+
+bool TPDiskStatus::IsMaintenanceStatusChanged() const {
+    return CurrentMaintenanceStatus != ComputeMaintenanceStatus(CurrentMaintenanceStatus);
+}
+
 void TPDiskStatus::ApplyChanges(TString& reason) {
-    Current = Compute(Current, reason);
+    ApplyDriveStatusChanges(reason);
+    ApplyMaintenanceStatusChanges();
 }
 
 void TPDiskStatus::ApplyChanges() {
@@ -258,8 +308,20 @@ void TPDiskStatus::ApplyChanges() {
     ApplyChanges(unused);
 }
 
+void TPDiskStatus::ApplyDriveStatusChanges(TString& reason) {
+    Current = Compute(Current, reason);
+}
+
+void TPDiskStatus::ApplyMaintenanceStatusChanges() {
+    CurrentMaintenanceStatus = ComputeMaintenanceStatus(CurrentMaintenanceStatus);
+}
+
 EPDiskStatus TPDiskStatus::GetStatus() const {
     return Current;
+}
+
+EMaintenanceStatus::E TPDiskStatus::GetMaintenanceStatus() const {
+    return CurrentMaintenanceStatus;
 }
 
 bool TPDiskStatus::IsNewStatusGood() const {
@@ -298,6 +360,7 @@ void TPDiskStatus::DisallowChanging() {
 
 TPDiskInfo::TPDiskInfo(
         EPDiskStatus initialStatus,
+        EMaintenanceStatus::E initialMaintenanceStatus,
         const ui32& defaultStateLimit,
         const ui32& goodStateLimit,
         const TLimitsMap& stateLimits,
@@ -305,6 +368,7 @@ TPDiskInfo::TPDiskInfo(
         const TDuration& initialDeploymentGracePeriod)
     : TPDiskStatus(
         initialStatus,
+        initialMaintenanceStatus,
         defaultStateLimit,
         goodStateLimit,
         stateLimits,
@@ -312,6 +376,7 @@ TPDiskInfo::TPDiskInfo(
         initialDeploymentGracePeriod
     )
     , ActualStatus(initialStatus)
+    , ActualMaintenanceStatus(initialMaintenanceStatus)
 {
     Touch();
 }
@@ -662,6 +727,7 @@ class TConfigUpdater: public TUpdaterBase<TEvSentinel::TEvConfigUpdated, TConfig
 
                 pdisks.emplace(id, new TPDiskInfo(
                     pdisk.GetDriveStatus(),
+                    pdisk.GetMaintenanceStatus(),
                     Config.DefaultStateLimit,
                     Config.GoodStateLimit,
                     Config.StateLimits,
@@ -835,7 +901,7 @@ class TStateUpdater: public TUpdaterBase<TEvSentinel::TEvStateUpdated, TStateUpd
         MarkNode(nodeId, TNodeInfo::ENodeState::GOOD);
 
         if (!record.PDiskStateInfoSize()) {
-            YDB_LOG_ERROR("There is no pdisk info",
+            YDB_LOG_DEBUG("There is no pdisk info",
                 {"name", Name()},
                 {"nodeId", nodeId});
             MarkNodePDisks(nodeId, NKikimrBlobStorage::TPDiskState::Missing);
@@ -1055,9 +1121,10 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
         }
     }
 
-    void RemoveUntouched() {
-        EraseNodesIf(SentinelState->PDisks, [](const auto& kv) {
-            return !kv.second->IsTouched();
+    void RemoveObsoletePDisks() {
+        // Reconcile the CMS and BSC snapshots only after both replies have arrived.
+        EraseNodesIf(SentinelState->PDisks, [this](const auto& kv) {
+            return !kv.second->IsTouched() || !SentinelState->Nodes.contains(kv.first.NodeId);
         });
     }
 
@@ -1067,7 +1134,9 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
         }));
     }
 
-    void LogStatusChange(const TPDiskID& id, EPDiskStatus status, EPDiskStatus requiredStatus, const TString& reason) {
+    void LogStatusChange(const TPDiskID& id, EPDiskStatus status, EPDiskStatus requiredStatus,
+                         EMaintenanceStatus::E maintenanceStatus, EMaintenanceStatus::E requiredMaintenanceStatus,
+                         const TString& reason) {
         auto ev = MakeHolder<TCms::TEvPrivate::TEvLogAndSend>();
 
         ev->LogData.SetRecordType(NKikimrCms::TLogRecordData::PDISK_MONITOR_ACTION);
@@ -1075,6 +1144,8 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
         id.Serialize(action.MutablePDiskId());
         action.SetCurrentStatus(status);
         action.SetRequiredStatus(requiredStatus);
+        action.SetCurrentMaintenanceStatus(maintenanceStatus);
+        action.SetRequiredMaintenanceStatus(requiredMaintenanceStatus);
 
         Y_ABORT_UNLESS(SentinelState->Nodes.contains(id.NodeId));
         action.SetHost(SentinelState->Nodes[id.NodeId].Host);
@@ -1097,7 +1168,7 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
             {"name", Name()},
             {"timeDelta", (Now() - ConfigUpdater.StartedAt)});
 
-        RemoveUntouched();
+        RemoveObsoletePDisks();
         *Counters->PDisksTotal = SentinelState->PDisks.size();
 
         ScheduleUpdate<TEvSentinel::TEvUpdateConfig, TStateUpdater>(
@@ -1109,6 +1180,11 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
         YDB_LOG_DEBUG("UpdateState",
             {"name", Name()});
         StartUpdater<TStateUpdater>(StateUpdater);
+    }
+
+    bool IsPileCutOff(ui32 nodeId) const {
+        const auto *pile = CmsState->BridgeInfo ? CmsState->BridgeInfo->GetPileForNode(nodeId) : nullptr;
+        return pile && !NBridge::PileStateTraits(pile->State).AllowsConnection;
     }
 
     void OnStateUpdated() {
@@ -1145,21 +1221,48 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
                 continue;
             }
 
+            if (IsPileCutOff(id.NodeId)) {
+                // nodes of the pile that is disconnected or is not in the cluster can't be reached on purpose, which says
+                // nothing about their drives; the drives are judged anew once the pile connects back
+                info.Reset();
+                info.IgnoreReason = NKikimrCms::TPDiskInfo::PILE_CUT_OFF;
+                continue;
+            } else if (info.IgnoreReason == NKikimrCms::TPDiskInfo::PILE_CUT_OFF) {
+                info.IgnoreReason = NKikimrCms::TPDiskInfo::NOT_IGNORED; // the pile has connected back
+            }
+
             bool hasGoodState = NKikimrBlobStorage::TPDiskState::Normal == info.GetState();
 
-            if (it->second.HasFaultyMarker() && Config.EvictVDisksStatus.Defined()) {
-                hasGoodState = false;
-                info.SetForcedStatus(*Config.EvictVDisksStatus);
-            } else {
-                info.ResetForcedStatus();
+            info.ResetForcedStatus();
+            info.ResetMaintenanceStatus(Config.EvictVDisksStatus == EEvictVDisksStatus::Maintenance);
+
+            if (it->second.HasFaultyMarker()) {
+                switch (Config.EvictVDisksStatus) {
+                    case EEvictVDisksStatus::Faulty:
+                        hasGoodState = false;
+                        info.SetForcedStatus(EPDiskStatus::FAULTY);
+                        break;
+                    case EEvictVDisksStatus::Maintenance:
+                        info.SetMaintenanceStatus(EMaintenanceStatus::LONG_TERM_MAINTENANCE_PLANNED);
+                        break;
+                    case EEvictVDisksStatus::Disabled:
+                        break;
+                }
             }
+
             all.AddPDisk(id, hasGoodState);
-            if (info.IsChanged()) {
+
+            const bool driveChanged = info.IsDriveStatusChanged();
+            const bool maintenanceChanged = info.IsMaintenanceStatusChanged();
+
+            if (driveChanged) {
                 if (info.IsNewStatusGood() || info.HasForcedStatus()) {
                     alwaysAllowed.insert(id);
                 } else {
                     changed.AddPDisk(id, hasGoodState);
                 }
+            } else if (maintenanceChanged) {
+                alwaysAllowed.insert(id);
             } else {
                 info.AllowChanging();
             }
@@ -1176,30 +1279,21 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
             SentinelState->ChangeRequests.clear();
         }
 
-        for (const auto& id : allowed) {
-            Y_ABORT_UNLESS(SentinelState->PDisks.contains(id));
-            TPDiskInfo::TPtr info = SentinelState->PDisks.at(id);
-
-            info->IgnoreReason = NKikimrCms::TPDiskInfo::NOT_IGNORED;
-
-            if (!info->IsChangingAllowed()) {
-                info->AllowChanging();
-                continue;
-            }
-
-            const EPDiskStatus status = info->GetStatus();
-            TString reason;
-            info->ApplyChanges(reason);
-            const EPDiskStatus requiredStatus = info->GetStatus();
-
+        auto queueStatusChange = [&](const TPDiskID& id, TPDiskInfo::TPtr info,
+                EPDiskStatus status, EPDiskStatus requiredStatus,
+                EMaintenanceStatus::E maintenanceStatus, EMaintenanceStatus::E requiredMaintenanceStatus,
+                const TString& reason)
+        {
             YDB_LOG_NOTICE("PDisk status changed",
                 {"name", Name()},
                 {"PDiskId", id},
                 {"status", status},
                 {"requiredStatus", requiredStatus},
+                {"maintenanceStatus", maintenanceStatus},
+                {"requiredMaintenanceStatus", requiredMaintenanceStatus},
                 {"reason", reason},
                 {"dryRun", Config.DryRun});
-            LogStatusChange(id, status, requiredStatus, reason);
+            LogStatusChange(id, status, requiredStatus, maintenanceStatus, requiredMaintenanceStatus, reason);
 
             if (!Config.DryRun) {
                 auto [_, inserted] = SentinelState->ChangeRequests.insert_or_assign(id, info);
@@ -1207,6 +1301,43 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
                     (*Counters->PDisksPendingChange)++;
                 }
             }
+        };
+
+        for (const auto& id : allowed) {
+            Y_ABORT_UNLESS(SentinelState->PDisks.contains(id));
+            TPDiskInfo::TPtr info = SentinelState->PDisks.at(id);
+
+            info->IgnoreReason = NKikimrCms::TPDiskInfo::NOT_IGNORED;
+
+            const bool driveChanged = info->IsDriveStatusChanged();
+            const bool maintenanceChanged = info->IsMaintenanceStatusChanged();
+
+            if (driveChanged && !info->IsChangingAllowed()) {
+                info->AllowChanging();
+                if (maintenanceChanged) {
+                    const EPDiskStatus status = info->GetStatus();
+                    const EMaintenanceStatus::E maintenanceStatus = info->GetMaintenanceStatus();
+                    info->ApplyMaintenanceStatusChanges();
+                    queueStatusChange(id, info, status, status,
+                        maintenanceStatus, info->GetMaintenanceStatus(), "maintenance only");
+                }
+                continue;
+            }
+
+            const EPDiskStatus status = info->GetStatus();
+            const EMaintenanceStatus::E maintenanceStatus = info->GetMaintenanceStatus();
+            TString reason;
+            if (driveChanged) {
+                info->ApplyDriveStatusChanges(reason);
+            }
+            if (maintenanceChanged) {
+                info->ApplyMaintenanceStatusChanges();
+                if (!driveChanged) {
+                    reason = "maintenance only";
+                }
+            }
+            queueStatusChange(id, info, status, info->GetStatus(),
+                maintenanceStatus, info->GetMaintenanceStatus(), reason);
         }
 
         for (const auto& [id, reason] : disallowed) {
@@ -1214,6 +1345,14 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
             auto& pdisk = SentinelState->PDisks.at(id);
             pdisk->DisallowChanging();
             pdisk->IgnoreReason = reason;
+
+            if (pdisk->IsMaintenanceStatusChanged()) {
+                const EPDiskStatus status = pdisk->GetStatus();
+                const EMaintenanceStatus::E maintenanceStatus = pdisk->GetMaintenanceStatus();
+                pdisk->ApplyMaintenanceStatusChanges();
+                queueStatusChange(id, pdisk, status, status,
+                    maintenanceStatus, pdisk->GetMaintenanceStatus(), "maintenance only");
+            }
         }
 
         if (issues) {
@@ -1230,7 +1369,7 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
         SendDistconfRequest();
     }
 
-    void SendDistconfRequest() {
+    std::unique_ptr<NStorage::TEvNodeConfigInvokeOnRoot> MakeDistconfRequest() const {
         const auto& config = Config.StateStorageSelfHealConfig;
 
         auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
@@ -1243,10 +1382,30 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
         updateRequest.SetReplicasSpecificVolume(config.ReplicasSpecificVolume);
 
         for (auto& [nodeId, node] : SentinelState->Nodes) {
-            SentinelState->NeedSelfHealStateStorage |= node.Compute();
             auto& nodeState = *updateRequest.AddNodesState();
             nodeState.SetNodeId(nodeId);
             nodeState.SetState(node.GetCurrentNodeState());
+        }
+
+        return request;
+    }
+
+    void Handle(NStorage::TEvNodeConfigGetSelfHealState::TPtr& ev) {
+        // ActualState starts as GOOD. Do not expose it before whiteboard
+        // observations have passed the configured good/bad thresholds.
+        if (SentinelState->Nodes.empty() || !AllOf(SentinelState->Nodes, [](const auto& entry) {
+                return entry.second.IsReady();
+            })) {
+            return; // The current distconf root will retry if Sentinel is warming up.
+        }
+        SentinelState->LastStateStorageSelfHeal = Now();
+        Send(ev->Sender, MakeDistconfRequest(), 0, ev->Cookie);
+    }
+
+    void SendDistconfRequest() {
+        const auto& config = Config.StateStorageSelfHealConfig;
+        for (auto& [nodeId, node] : SentinelState->Nodes) {
+            SentinelState->NeedSelfHealStateStorage |= node.Compute();
         }
 
         if (SentinelState->LastStateStorageSelfHeal == TInstant::Zero()) {
@@ -1260,12 +1419,25 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
 
             YDB_LOG_DEBUG("Sending self heal request",
                 {"name", Name()});
-            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), std::move(request));
+            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), MakeDistconfRequest());
         }
     }
 
     void SendBSCRequests() {
+        // the change judged while the pile was connected is not to be made (or retried) once the pile is cut off; BSC
+        // also skips such changes for it, as this node may learn of the cut off later than BSC does
+        EraseNodesIf(SentinelState->ChangeRequests, [&](const auto& item) {
+            if (IsPileCutOff(item.first.NodeId)) {
+                YDB_LOG_NOTICE("PDisk status change dropped, its pile is cut off from the cluster",
+                    {"name", Name()},
+                    {"PDiskId", item.first});
+                return true;
+            }
+            return false;
+        });
+
         if (SentinelState->ChangeRequests.empty()) {
+            SentinelState->StatusChangeAttempt = 0;
             return;
         }
 
@@ -1283,6 +1455,10 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
             command.MutableHostKey()->SetNodeId(id.NodeId);
             command.SetPDiskId(id.DiskId);
             command.SetStatus(info->GetStatus());
+            command.SetSkipIfPileCutOff(true);
+            if (info->GetMaintenanceStatus() != info->ActualMaintenanceStatus) {
+                command.SetMaintenanceStatus(info->GetMaintenanceStatus());
+            }
         }
         request->Record.MutableRequest()->SetIgnoreDisintegratedGroupsChecks(true);
 
@@ -1389,6 +1565,9 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
                     entry.MutableInfo()->SetLastStatusChange(info->LastStatusChange.ToString());
                     entry.MutableInfo()->SetIgnoreReason(info->IgnoreReason);
                     entry.MutableInfo()->SetStatusChangeFailed(info->StatusChangeFailed);
+                    entry.MutableInfo()->SetMaintenanceStatus(info->ActualMaintenanceStatus);
+                    entry.MutableInfo()->SetDesiredMaintenanceStatus(info->GetMaintenanceStatus());
+                    entry.MutableInfo()->SetPrevDesiredMaintenanceStatus(info->PrevMaintenanceStatus);
                 }
             }
 
@@ -1429,6 +1608,8 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
             info.StatusChangeFailed = false;
             info.PrevStatus = info.ActualStatus;
             info.ActualStatus = info.GetStatus();
+            info.PrevMaintenanceStatus = info.ActualMaintenanceStatus;
+            info.ActualMaintenanceStatus = info.GetMaintenanceStatus();
             info.LastStatusChange = Now();
             info.PrevStatusChangeAttempt = info.StatusChangeAttempt;
             info.StatusChangeAttempt = SentinelState->StatusChangeAttempt;
@@ -1555,6 +1736,7 @@ public:
             sFunc(TEvSentinel::TEvBSCPipeDisconnected, OnPipeDisconnected);
 
             hFunc(TEvCms::TEvGetSentinelStateRequest, Handle);
+            hFunc(NStorage::TEvNodeConfigGetSelfHealState, Handle);
             hFunc(TEvBlobStorage::TEvControllerConfigResponse, Handle);
 
             sFunc(TEvents::TEvWakeup, OnRetry);

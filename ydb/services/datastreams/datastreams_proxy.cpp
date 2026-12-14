@@ -3,17 +3,20 @@
 #include "shard_iterator.h"
 #include "next_token.h"
 
+#include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/grpc_services/service_datastreams.h>
 #include <ydb/core/grpc_services/grpc_request_proxy.h>
 #include <ydb/core/grpc_services/rpc_deferrable.h>
 #include <ydb/core/grpc_services/rpc_scheme_base.h>
-#include <ydb/core/persqueue/pqtablet/partition/partition.h>
+#include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/pq_rl_helpers.h>
 #include <ydb/core/persqueue/public/write_meta/write_meta.h>
 #include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 
 #include <ydb/public/api/protos/ydb_topic.pb.h>
+#include <ydb/public/lib/base/msgbus_status.h>
+#include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 #include <ydb/services/datastreams/codes/datastreams_codes.h>
 #include <ydb/services/lib/actors/pq_schema_actor.h>
 #include <ydb/services/lib/sharding/sharding.h>
@@ -24,6 +27,7 @@
 #include <util/folder/path.h>
 
 #include <iterator>
+#include <ydb/library/actors/core/log.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::PQ_READ_PROXY
 
@@ -48,6 +52,10 @@ namespace NKikimr::NDataStreams::V1 {
         const TRequest* GetRequest(NGRpcService::IRequestOpCtx *request)
         {
             return dynamic_cast<const TRequest*>(request->GetRequest());
+        }
+
+        bool IsKafkaBatchDataChunk(const NKikimrPQClient::TDataChunk& proto) {
+            return proto.HasCodec() && proto.GetCodec() + 1 == static_cast<i32>(Ydb::Topic::CODEC_KAFKA_BATCH);
         }
 
         ui32 PartitionWriteSpeedInBytesPerSec(ui32 speedInKbPerSec) {
@@ -791,7 +799,8 @@ namespace NKikimr::NDataStreams::V1 {
 
     void TDescribeStreamActor::HandleCacheNavigateResponse(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
         const NSchemeCache::TSchemeCacheNavigate* result = ev->Get()->Request.Get();
-        Y_ABORT_UNLESS(result->ResultSet.size() == 1); // describe only one topic
+        YDB_LOG_ENSURE(result->ResultSet.size() == 1,
+            {"resultSetSize", result->ResultSet.size()}); // describe only one topic
         const auto& response = result->ResultSet.front();
         const TString path = JoinSeq("/", response.Path);
 
@@ -799,7 +808,8 @@ namespace NKikimr::NDataStreams::V1 {
             return;
         }
 
-        Y_ABORT_UNLESS(response.PQGroupInfo);
+        YDB_LOG_ENSURE(response.PQGroupInfo,
+            {"path", path});
 
         PQGroup = response.PQGroupInfo->Description;
         SelfInfo = response.Self->Info;
@@ -1070,7 +1080,8 @@ namespace NKikimr::NDataStreams::V1 {
 
     void TListStreamConsumersActor::HandleCacheNavigateResponse(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
         const NSchemeCache::TSchemeCacheNavigate* result = ev->Get()->Request.Get();
-        Y_ABORT_UNLESS(result->ResultSet.size() == 1); // describe only one topic
+        YDB_LOG_ENSURE(result->ResultSet.size() == 1,
+            {"resultSetSize", result->ResultSet.size()}); // describe only one topic
 
         if (ReplyIfNotTopic(ev)) {
             return;
@@ -1569,7 +1580,7 @@ namespace NKikimr::NDataStreams::V1 {
                         Result.set_millis_behind_latest(0);
 
                         if (IsQuotaRequired()) {
-                            Y_ABORT_UNLESS(MaybeRequestQuota(1, EWakeupTag::RlAllowed, ctx));
+                            YDB_LOG_ENSURE(MaybeRequestQuota(1, EWakeupTag::RlAllowed, ctx));
                         } else {
                             SendResponse(ctx);
                         }
@@ -1609,6 +1620,9 @@ namespace NKikimr::NDataStreams::V1 {
                 }
 
                 auto proto(NKikimr::GetDeserializedData(r.GetData()));
+                if (IsKafkaBatchDataChunk(proto)) {
+                    NKafka::SetKafkaBatchBaseOffset(*proto.MutableData(), r.GetOffset());
+                }
                 auto record = Result.add_records();
                 record->set_data(proto.GetData());
                 record->set_encryption_type(Ydb::DataStreams::V1::EncryptionType::NONE);
@@ -1638,7 +1652,7 @@ namespace NKikimr::NDataStreams::V1 {
 
         if (IsQuotaRequired()) {
             const auto ru = 1 + CalcRuConsumption(GetPayloadSize());
-            Y_ABORT_UNLESS(MaybeRequestQuota(ru, EWakeupTag::RlAllowed, ctx));
+            YDB_LOG_ENSURE(MaybeRequestQuota(ru, EWakeupTag::RlAllowed, ctx));
         } else {
             SendResponse(ctx);
         }
@@ -2014,9 +2028,11 @@ namespace NKikimr::NDataStreams::V1 {
         }
 
         const NSchemeCache::TSchemeCacheNavigate* result = ev->Get()->Request.Get();
-        Y_ABORT_UNLESS(result->ResultSet.size() == 1); // describe only one topic
+        YDB_LOG_ENSURE(result->ResultSet.size() == 1,
+            {"resultSetSize", result->ResultSet.size()}); // describe only one topic
         const auto& response = result->ResultSet.front();
-        Y_ABORT_UNLESS(response.PQGroupInfo);
+        YDB_LOG_ENSURE(response.PQGroupInfo,
+            {"path", JoinSeq("/", response.Path)});
         const TString path = JoinSeq("/", response.Path);
 
         PQGroup = response.PQGroupInfo->Description;
@@ -2127,7 +2143,8 @@ DECLARE_RPC_NI(StopStreamEncryption);
 
 void DoDataStreamsDecreaseStreamRetentionPeriodRequest(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider&) {
     auto* req = dynamic_cast<TEvDataStreamsDecreaseStreamRetentionPeriodRequest*>(p.release());
-    Y_ABORT_UNLESS(req != nullptr, "Wrong using of TGRpcRequestWrapper");
+    YDB_LOG_ENSURE(req != nullptr,
+        {"reason", "Wrong using of TGRpcRequestWrapper"});
     TActivationContext::AsActorContext().Register(new TSetStreamRetentionPeriodActor<TEvDataStreamsDecreaseStreamRetentionPeriodRequest>(req, false));
 }
 template<>
@@ -2137,7 +2154,8 @@ IActor* TEvDataStreamsDecreaseStreamRetentionPeriodRequest::CreateRpcActor(NKiki
 
 void DoDataStreamsIncreaseStreamRetentionPeriodRequest(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider&) {
     auto* req = dynamic_cast<TEvDataStreamsIncreaseStreamRetentionPeriodRequest*>(p.release());
-    Y_ABORT_UNLESS(req != nullptr, "Wrong using of TGRpcRequestWrapper");
+    YDB_LOG_ENSURE(req != nullptr,
+        {"reason", "Wrong using of TGRpcRequestWrapper"});
     TActivationContext::AsActorContext().Register(new TSetStreamRetentionPeriodActor<TEvDataStreamsIncreaseStreamRetentionPeriodRequest>(req, true));
 }
 template<>

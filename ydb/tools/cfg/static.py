@@ -4,6 +4,7 @@ import copy
 import base64
 import collections
 import itertools
+import json
 import logging
 import subprocess
 import tempfile
@@ -30,6 +31,7 @@ from ydb.tools.cfg import base, types, utils
 from ydb.tools.cfg.templates import (
     dynamic_cfg_new_style,
     kikimr_cfg_for_dynamic_node,
+    kikimr_cfg_for_dynamic_node_new_style,
     kikimr_cfg_for_dynamic_slot,
     kikimr_cfg_for_static_node,
     kikimr_cfg_for_static_node_new_style,
@@ -57,6 +59,7 @@ class StaticConfigGenerator(object):
         local_binary_path=None,
         skip_location=False,
         schema_validator=None,
+        grpcs_port=None,
         **kwargs
     ):
         self.__proto_configs = {}
@@ -82,6 +85,7 @@ class StaticConfigGenerator(object):
         self._skip_location = skip_location
         self.__node_broker_port = node_broker_port
         self.__grpc_port = grpc_port
+        self.__grpcs_port = grpcs_port
         self.__ic_port = ic_port
         self.__mon_port = mon_port
         self.__kikimr_home = cfg_home
@@ -214,7 +218,16 @@ class StaticConfigGenerator(object):
 
     @property
     def grpc_txt(self):
-        return self.__proto_config("grpc.txt", config_pb2.TGRpcConfig, self.__cluster_details.grpc_config)
+        grpc_config = copy.deepcopy(self.__cluster_details.grpc_config)
+        bootstrap = grpc_config.get("xds_bootstrap", {})
+        node = bootstrap.get("node", {})
+        if isinstance(node.get("meta"), dict):
+            node["meta"] = json.dumps(node["meta"])
+        for server in bootstrap.get("xds_servers", []):
+            for credentials in server.get("channel_creds", []):
+                if isinstance(credentials.get("config"), dict):
+                    credentials["config"] = json.dumps(credentials["config"])
+        return self.__proto_config("grpc.txt", config_pb2.TGRpcConfig, grpc_config)
 
     @property
     def dyn_ns_txt(self):
@@ -530,6 +543,10 @@ class StaticConfigGenerator(object):
         return self.__cluster_details.get_service("deduplication_grouped_memory_limiter_config")
 
     @property
+    def small_blobs_quota_config(self):
+        return self.__cluster_details.get_service("small_blobs_quota_config")
+
+    @property
     def statistics_config(self):
         return self.__cluster_details.get_service("statistics_config")
 
@@ -568,8 +585,28 @@ class StaticConfigGenerator(object):
     @property
     def kikimr_cfg(self):
         if self.__is_dynamic_node:
+            if self.__cluster_details.use_new_style_kikimr_cfg:
+                return kikimr_cfg_for_dynamic_node_new_style(
+                    self.__cluster_details.node_broker_port or self.__node_broker_port,
+                    self._database,
+                    self.__ic_port,
+                    self.__grpc_port,
+                    self.__mon_port,
+                    self.__kikimr_home,
+                    self._enable_cores,
+                    self.__cluster_details.default_log_level,
+                    kikimr_binaries_base_path='/Berkanavt/kikimr',
+                    mon_address=self.__cluster_details.monitor_address,
+                    cert_params=self.__cluster_details.ic_cert_params,
+                    use_auth_token_file=self._use_auth_token_file,
+                    dynamic_node=self.__cluster_details.get_service("dynamic_node"),
+                    grpcs_port=self.__grpcs_port,
+                    node_broker_use_tls=self.__cluster_details.node_broker_use_tls,
+                    grpc_client_cert_params=self.__cluster_details.grpc_client_cert_params,
+                )
+
             return kikimr_cfg_for_dynamic_node(
-                self.__node_broker_port,
+                self.__cluster_details.node_broker_port or self.__node_broker_port,
                 self._database,
                 self.__ic_port,
                 self.__mon_port,
@@ -585,6 +622,7 @@ class StaticConfigGenerator(object):
                 audit_txt_enabled=self.audit_txt_enabled,
                 fq_txt_enabled=self.fq_txt_enabled,
                 use_auth_token_file=self._use_auth_token_file,
+                grpc_port=self.__grpc_port,
             )
 
         if self.__cluster_details.use_new_style_kikimr_cfg:
@@ -692,11 +730,17 @@ class StaticConfigGenerator(object):
                     # inside config.yaml we should use field drive in host_configs section
                     host_config['drive'] = host_config.pop('drives')
                     for drive in host_config['drive']:
+                        pdisk_config = {}
                         if 'expected_slot_count' in drive:
                             # inside config.yaml we should use pdisk_config section for expected_slot_count
-                            drive['pdisk_config'] = {
-                                'expected_slot_count': drive.pop('expected_slot_count')
-                            }
+                            pdisk_config['expected_slot_count'] = drive.pop('expected_slot_count')
+                        if 'expected_slot_size' in drive:
+                            # inside config.yaml we should use pdisk_config section for expected_slot_size/max_slots
+                            pdisk_config['expected_slot_size'] = drive.pop('expected_slot_size')
+                        if 'max_slots' in drive:
+                            pdisk_config['max_slots'] = drive.pop('max_slots')
+                        if pdisk_config:
+                            drive.setdefault('pdisk_config', {}).update(pdisk_config)
 
                         # support type-safe `pdisk_config` directly in `host_configs`, for example:
                         # - path: /dev/disk/by-partlabel/ydb_disk_hdd_04
@@ -858,6 +902,9 @@ class StaticConfigGenerator(object):
         if self.deduplication_grouped_memory_limiter_config:
             normalized_config["deduplication_grouped_memory_limiter_config"] = self.deduplication_grouped_memory_limiter_config
 
+        if self.small_blobs_quota_config:
+            normalized_config["small_blobs_quota_config"] = self.small_blobs_quota_config
+
         if self.statistics_config:
             normalized_config["statistics_config"] = self.statistics_config
 
@@ -902,6 +949,9 @@ class StaticConfigGenerator(object):
 
         if self.__cluster_details.s3_proxy_resolver_config is not None:
             normalized_config["s3_proxy_resolver_config"] = self.__cluster_details.s3_proxy_resolver_config
+
+        if self.__cluster_details.resource_path_prefix_mapping is not None:
+            normalized_config["resource_path_prefix_mapping"] = self.__cluster_details.resource_path_prefix_mapping
 
         if not utils.need_generate_bs_config(self.__cluster_details.blob_storage_config):
             normalized_config["blob_storage_config"] = self.__cluster_details.blob_storage_config
@@ -1004,7 +1054,14 @@ class StaticConfigGenerator(object):
                             vdisk_location['pdisk_category'] = int(vdisk_location['pdisk_category'])
                             if 'pdisk_config' in vdisk_location:
                                 if 'expected_slot_count' in vdisk_location['pdisk_config']:
-                                    vdisk_location['pdisk_config']['expected_slot_count'] = int(vdisk_location['pdisk_config']['expected_slot_count'])
+                                    vdisk_location['pdisk_config']['expected_slot_count'] = int(
+                                        vdisk_location['pdisk_config']['expected_slot_count'])
+                                if 'expected_slot_size' in vdisk_location['pdisk_config']:
+                                    vdisk_location['pdisk_config']['expected_slot_size'] = int(
+                                        vdisk_location['pdisk_config']['expected_slot_size'])
+                                if 'max_slots' in vdisk_location['pdisk_config']:
+                                    vdisk_location['pdisk_config']['max_slots'] = int(
+                                        vdisk_location['pdisk_config']['max_slots'])
 
         if self.__cluster_details.channel_profile_config is not None:
             normalized_config["channel_profile_config"] = self.__cluster_details.channel_profile_config
@@ -1181,7 +1238,7 @@ class StaticConfigGenerator(object):
         boot_config = self.__proto_configs["boot.txt"]
         tablet_name = tablet_type.name
         tablet_config = self._tablet_config(tablet_name, index)
-        if not tablet_config.get("enabled", True):
+        if not tablet_config.get("enabled", not tablet_type.is_optional):
             return
 
         tablet_id = tablet_type.tablet_id_for(index)
@@ -1237,6 +1294,7 @@ class StaticConfigGenerator(object):
                 (tablet_types.NODE_BROKER, 1),
                 (tablet_types.TENANT_SLOT_BROKER, 1),
                 (tablet_types.CONSOLE, 1),
+                (tablet_types.DBS_CONTROLLER, 1),
             ]
         return all_tablets
 
@@ -1292,6 +1350,9 @@ class StaticConfigGenerator(object):
 
                 if drive.expected_slot_count is not None:
                     drive_pb.PDiskConfig.ExpectedSlotCount = drive.expected_slot_count
+                if drive.expected_slot_size:  # zero means 'not set', as on the C++ side
+                    drive_pb.PDiskConfig.ExpectedSlotSize = drive.expected_slot_size
+                    drive_pb.PDiskConfig.MaxSlots = drive.max_slots
 
                 if drive.disk_scope is not None:
                     drive_pb.DiskScope = drive.disk_scope
@@ -1375,6 +1436,9 @@ class StaticConfigGenerator(object):
 
                 if drive.expected_slot_count is not None:
                     drive_pb.PDiskConfig.ExpectedSlotCount = drive.expected_slot_count
+                if drive.expected_slot_size:  # zero means 'not set', as on the C++ side
+                    drive_pb.PDiskConfig.ExpectedSlotSize = drive.expected_slot_size
+                    drive_pb.PDiskConfig.MaxSlots = drive.max_slots
 
                 if drive.disk_scope is not None:
                     drive_pb.DiskScope = drive.disk_scope
@@ -1718,6 +1782,11 @@ class StaticConfigGenerator(object):
         ss_cfg = domains_cfg.StateStorage.add(SSId=ssid)
         n_to_select = ss.get("n_to_select", self.__n_to_select)
         ss_cfg.Ring.NToSelect = n_to_select
+        if ss.get("use_ring_index_for_node_selection", False):
+            raise RuntimeError(
+                "Changing replica selection in state_storages requires a staged ring group migration. "
+                "Use StateStorage SelfHeal or configure a new write-only ring group."
+            )
         if n_to_select % 2 != 1:
             raise RuntimeError("Invalid n to select %d, should be odd!" % n_to_select)
         return ss_cfg
@@ -1730,6 +1799,8 @@ class StaticConfigGenerator(object):
         by_node_id_index = {node.node_id: node for node in self.__cluster_details.hosts}
         already_appear = set()
         for ring in ss.get("rings", []):
+            if "use_ring_index_for_node_selection" in ring:
+                raise RuntimeError("use_ring_index_for_node_selection must be set on the ring group")
             ring_cfg = ss_cfg.Ring.Ring.add()
             this_ring_racks = set()
             node_ids = ring.get("node_ids", [])
@@ -1812,15 +1883,25 @@ class StaticConfigGenerator(object):
 
     def _configure_default_state_storage(self, domains_config, domain_id):
         state_storage_cfg = domains_config.StateStorage.add(SSId=domain_id)
+        explicit_node_ids = self.__cluster_details.explicit_state_storage_node_ids
+        if explicit_node_ids:
+            state_storage_cfg.Ring.NToSelect = self.__n_to_select
+            state_storage_cfg.Ring.Node.extend(explicit_node_ids)
+            return
+
+        node_limit = {
+            types.Erasure.BLOCK_4_2: 8,
+            types.Erasure.MIRROR_3_DC: 9,
+        }.get(self.__cluster_details.static_erasure)
         if self.__n_to_select < 5 or types.FailDomainType.is_body_fail_domain(self.__cluster_details.fail_domain_type):
             state_storage_cfg.Ring.NToSelect = self.__n_to_select
-            state_storage_cfg.Ring.Node.extend(self.__cluster_details.state_storage_node_ids)
+            state_storage_cfg.Ring.Node.extend(self.__cluster_details.state_storage_node_ids[:node_limit])
             return
 
         if self.__cluster_details.allow_incorrect_state_storage:
             logger.warning("Using unsafe option: " "state storage in the cluster is probably broken")
             state_storage_cfg.Ring.NToSelect = self.__n_to_select
-            state_storage_cfg.Ring.Node.extend(self.__cluster_details.state_storage_node_ids)
+            state_storage_cfg.Ring.Node.extend(self.__cluster_details.state_storage_node_ids[:node_limit])
             return
 
         selected_ids = []
@@ -1866,7 +1947,7 @@ class StaticConfigGenerator(object):
             raise RuntimeError("Unable to build valid quorum in state storage")
 
         state_storage_cfg.Ring.NToSelect = self.__n_to_select
-        state_storage_cfg.Ring.Node.extend(selected_ids)
+        state_storage_cfg.Ring.Node.extend(selected_ids[:node_limit])
 
     def __generate_log_txt(self):
         log_config = self.__cluster_details.log_config
@@ -2056,7 +2137,10 @@ class StaticConfigGenerator(object):
             domain = ""
             if len(self.__cluster_details.domains) == 1:
                 domain = self.__cluster_details.domains[0].domain_name
-            return dynamic_cfg_new_style(self._enable_cores, use_auth_token_file=self.__use_auth_token_file, domain=domain)
+            return dynamic_cfg_new_style(
+                self._enable_cores, use_auth_token_file=self.__use_auth_token_file, domain=domain, node_broker_port=self.__cluster_details.node_broker_port or self.__node_broker_port,
+                node_broker_use_tls=self.__cluster_details.node_broker_use_tls, grpc_client_cert_params=self.__cluster_details.grpc_client_cert_params,
+            )
         return kikimr_cfg_for_dynamic_slot(
             self._enable_cores, cert_params=self.__cluster_details.ic_cert_params
         )

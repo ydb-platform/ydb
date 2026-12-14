@@ -11,6 +11,10 @@ PEERDIR(
     yql/essentials/sql/v1/ide/completion
     yql/essentials/sql/v1/ide/completion/name/service/ranking
     yql/essentials/sql/v1/ide/completion/name/service/static
+    yql/essentials/sql/v1/ide/pure_ast
+    yql/essentials/utils/string
 )
+
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
 
 END()

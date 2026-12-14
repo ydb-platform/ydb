@@ -16,7 +16,8 @@ TActorId TNodeWarden::StartEjectedProxy(ui32 groupId) {
     YDB_LOG_DEBUG("StartErrorProxy",
         {"marker", "NW10"},
         {"groupId", groupId});
-    return Register(CreateBlobStorageGroupEjectedProxy(groupId, DsProxyNodeMon), TMailboxType::ReadAsFilled, AppData()->SystemPoolId);
+    return Register(CreateBlobStorageGroupEjectedProxy(groupId, DsProxyNodeMon, DormantTimeoutMinutes),
+        TMailboxType::ReadAsFilled, AppData()->SystemPoolId);
 }
 
 #define ADD_CONTROLS_FOR_DEVICE_TYPES(prefix)   \
@@ -34,6 +35,25 @@ void TNodeWarden::StartLocalProxy(ui32 groupId) {
         return DsProxyPerPoolCounters->GetPoolCounters(info->GetStoragePoolName(), info->GetDeviceType());
     };
 
+    auto makeParameters = [&](TControlWrapper dormantTimeoutMinutes) {
+        return TBlobStorageProxyParameters{
+            .UseActorSystemTimeInBSQueue = Cfg->UseActorSystemTimeInBSQueue,
+            .Controls = TBlobStorageProxyControlWrappers{
+                .EnablePutBatching = EnablePutBatching,
+                .EnableVPatch = EnableVPatch,
+                .LongRequestThresholdMs = LongRequestThresholdMs,
+                .MaxPutTimeoutSeconds = MaxPutTimeoutSeconds,
+                .DormantTimeoutMinutes = dormantTimeoutMinutes,
+                .EnableStorageRetroTraceGeneration = EnableStorageRetroTraceGeneration,
+                .EnableStorageRetroTraceCollectionSlowRequests = EnableStorageRetroTraceCollectionSlowRequests,
+                .EnableChecksumCalcAndValidationOnDsProxy = EnableChecksumCalcAndValidationOnDsProxy,
+                ADD_CONTROLS_FOR_DEVICE_TYPES(SlowDiskThreshold),
+                ADD_CONTROLS_FOR_DEVICE_TYPES(PredictedDelayMultiplier),
+                ADD_CONTROLS_FOR_DEVICE_TYPES(MaxNumOfSlowDisks),
+            }
+        };
+    };
+
     YDB_LOG_DEBUG("StartLocalProxy",
         {"marker", "NW12"},
         {"groupId", groupId},
@@ -44,7 +64,25 @@ void TNodeWarden::StartLocalProxy(ui32 groupId) {
         // create mock proxy
         proxy.reset(CreateBlobStorageGroupProxyMockActor(TGroupId::FromValue(groupId)));
     } else if (auto info = NeedGroupInfo(groupId)) {
-        if (info->BlobDepotId) {
+        // create proxy serving physical part of the group
+        auto createPhysicalProxy = [&](TControlWrapper dormantTimeoutMinutes) -> IActor* {
+            if (info->IsInlinePile()) {
+                // create proxy for the inline pile of the group and the bridge proxy in front of it
+                const TActorId innerProxyId = as->Register(CreateBlobStorageGroupProxyConfigured(info->MakeInlinePileView(),
+                    group.NodeLayoutInfo, false, DsProxyNodeMon, getCounters(info), makeParameters(dormantTimeoutMinutes)),
+                    TMailboxType::ReadAsFilled, AppData()->SystemPoolId);
+                group.InlinePileProxy = true;
+                return CreateInlinePileBridgeProxyActor(info, innerProxyId);
+            } else if (info->IsBridged()) {
+                return CreateBridgeProxyActor(info);
+            } else {
+                // create proxy with configuration
+                return CreateBlobStorageGroupProxyConfigured(TIntrusivePtr<TBlobStorageGroupInfo>(info),
+                    group.NodeLayoutInfo, false, DsProxyNodeMon, getCounters(info), makeParameters(dormantTimeoutMinutes));
+            }
+        };
+
+        if (info->BlobDepotId.value_or(0)) { // zero is reported when BlobDepot has failed to be created
             TActorId proxyActorId;
 
             switch (info->DecommitStatus) {
@@ -54,23 +92,10 @@ void TNodeWarden::StartLocalProxy(ui32 groupId) {
 
                 case NKikimrBlobStorage::TGroupDecommitStatus::IN_PROGRESS:
                 case NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING:
-                    // create proxy that will be used by blob depot agent to fetch underlying data
-                    proxyActorId = as->Register(CreateBlobStorageGroupProxyConfigured(
-                        TIntrusivePtr<TBlobStorageGroupInfo>(info), group.NodeLayoutInfo, false, DsProxyNodeMon,
-                        getCounters(info), TBlobStorageProxyParameters{
-                            .UseActorSystemTimeInBSQueue = Cfg->UseActorSystemTimeInBSQueue,
-                            .Controls = TBlobStorageProxyControlWrappers{
-                                .EnablePutBatching = EnablePutBatching,
-                                .EnableVPatch = EnableVPatch,
-                                .LongRequestThresholdMs = LongRequestThresholdMs,
-                                .MaxPutTimeoutSeconds = MaxPutTimeoutSeconds,
-                                .EnableStorageRetroTraceGeneration = EnableStorageRetroTraceGeneration,
-                                .EnableStorageRetroTraceCollectionSlowRequests = EnableStorageRetroTraceCollectionSlowRequests,
-                                ADD_CONTROLS_FOR_DEVICE_TYPES(SlowDiskThreshold),
-                                ADD_CONTROLS_FOR_DEVICE_TYPES(PredictedDelayMultiplier),
-                                ADD_CONTROLS_FOR_DEVICE_TYPES(MaxNumOfSlowDisks),
-                            }
-                        }), TMailboxType::ReadAsFilled, AppData()->SystemPoolId);
+                    // create proxy that will be used by blob depot agent to fetch underlying data; for bridged group
+                    // it is the bridge proxy, as the data resides in the piles
+                    proxyActorId = as->Register(createPhysicalProxy(TControlWrapper(0, 0, 1'000'000)),
+                        TMailboxType::ReadAsFilled, AppData()->SystemPoolId);
                     [[fallthrough]];
                 case NKikimrBlobStorage::TGroupDecommitStatus::DONE:
                     proxy.reset(NBlobDepot::CreateBlobDepotAgent(groupId, info, proxyActorId));
@@ -81,44 +106,13 @@ void TNodeWarden::StartLocalProxy(ui32 groupId) {
                 case NKikimrBlobStorage::TGroupDecommitStatus_E_TGroupDecommitStatus_E_INT_MAX_SENTINEL_DO_NOT_USE_:
                     Y_UNREACHABLE();
             }
-        } else if (info->IsBridged()) {
-            proxy.reset(CreateBridgeProxyActor(info));
         } else {
-            // create proxy with configuration
-            proxy.reset(CreateBlobStorageGroupProxyConfigured(TIntrusivePtr<TBlobStorageGroupInfo>(info),
-                group.NodeLayoutInfo, false, DsProxyNodeMon, getCounters(info), TBlobStorageProxyParameters{
-                        .UseActorSystemTimeInBSQueue = Cfg->UseActorSystemTimeInBSQueue,
-                        .Controls = TBlobStorageProxyControlWrappers{
-                            .EnablePutBatching = EnablePutBatching,
-                            .EnableVPatch = EnableVPatch,
-                            .LongRequestThresholdMs = LongRequestThresholdMs,
-                            .MaxPutTimeoutSeconds = MaxPutTimeoutSeconds,
-                            .EnableStorageRetroTraceGeneration = EnableStorageRetroTraceGeneration,
-                            .EnableStorageRetroTraceCollectionSlowRequests = EnableStorageRetroTraceCollectionSlowRequests,
-                            ADD_CONTROLS_FOR_DEVICE_TYPES(SlowDiskThreshold),
-                            ADD_CONTROLS_FOR_DEVICE_TYPES(PredictedDelayMultiplier),
-                            ADD_CONTROLS_FOR_DEVICE_TYPES(MaxNumOfSlowDisks),
-                        }
-                    }
-                )
-            );
+            proxy.reset(createPhysicalProxy(DormantTimeoutMinutes));
         }
     } else {
         // create proxy without configuration
-        proxy.reset(CreateBlobStorageGroupProxyUnconfigured(groupId, DsProxyNodeMon, TBlobStorageProxyParameters{
-            .UseActorSystemTimeInBSQueue = Cfg->UseActorSystemTimeInBSQueue,
-            .Controls = TBlobStorageProxyControlWrappers{
-                .EnablePutBatching = EnablePutBatching,
-                .EnableVPatch = EnableVPatch,
-                .LongRequestThresholdMs = LongRequestThresholdMs,
-                .MaxPutTimeoutSeconds = MaxPutTimeoutSeconds,
-                .EnableStorageRetroTraceGeneration = EnableStorageRetroTraceGeneration,
-                .EnableStorageRetroTraceCollectionSlowRequests = EnableStorageRetroTraceCollectionSlowRequests,
-                ADD_CONTROLS_FOR_DEVICE_TYPES(SlowDiskThreshold),
-                ADD_CONTROLS_FOR_DEVICE_TYPES(PredictedDelayMultiplier),
-                ADD_CONTROLS_FOR_DEVICE_TYPES(MaxNumOfSlowDisks),
-            }
-        }));
+        proxy.reset(CreateBlobStorageGroupProxyUnconfigured(groupId, DsProxyNodeMon,
+            makeParameters(DormantTimeoutMinutes)));
 
         Y_DEBUG_ABORT_UNLESS(!EjectedGroups.contains(groupId));
     }
@@ -126,8 +120,23 @@ void TNodeWarden::StartLocalProxy(ui32 groupId) {
     // subscribe for group information changes through distconf cache
     Send(SelfId(), new TEvNodeWardenQueryCache(Sprintf("G%08" PRIx32, groupId), true));
 
-    group.ProxyId = as->Register(proxy.release(), TMailboxType::ReadAsFilled, AppData()->SystemPoolId);
-    as->RegisterLocalService(MakeBlobStorageProxyID(groupId), group.ProxyId);
+    auto id = as->Register(proxy.release(), TMailboxType::ReadAsFilled, AppData()->SystemPoolId);
+
+    // determine if we want to inject BS errors
+    if (Cfg->BlobStorageConfig->GetServiceSet().HasFailureInjectionConfig()) {
+        auto const& fiConfig = Cfg->BlobStorageConfig->GetServiceSet().GetFailureInjectionConfig();
+        if (fiConfig.GetFailureProbability() > 0) {
+            const auto gid = TGroupId::FromValue(groupId);
+            if (IsDynamicGroup(gid) || fiConfig.GetIncludeStaticGroups()) {
+                id = as->Register(
+                    CreateBlobStorageGroupFailureInjectingActor(id, gid, fiConfig),
+                    TMailboxType::ReadAsFilled, AppData()->SystemPoolId);
+            }
+        }
+    }
+
+    group.ProxyId = id;
+    as->RegisterLocalService(MakeBlobStorageProxyID(groupId), id);
 }
 
 void TNodeWarden::StartVirtualGroupAgent(ui32 groupId) {
@@ -236,7 +245,9 @@ void TNodeWarden::Handle(TEvNodeWardenQueryCacheResult::TPtr ev) {
         Y_DEBUG_ABORT_UNLESS(success);
         if (success) {
             Y_DEBUG_ABORT_UNLESS(groupInfo.GetGroupGeneration() == generation);
-            ApplyGroupInfo(groupId, generation, &groupInfo, false, false);
+            if (ApplyGroupInfo(groupId, generation, &groupInfo, false, false)) {
+                UpdateSyncerCounters();
+            }
         } else {
             Y_DEBUG_ABORT("failed to parse group configuration");
         }
@@ -262,12 +273,17 @@ void TNodeWarden::Handle(TEvInterpilePut::TPtr ev) {
             .Deadline = item.HasDeadline() ? TInstant::FromValue(item.GetDeadline()) : TInstant::Max(),
             .HandleClass = msg.Record.GetHandleClass(),
             .Tactic = static_cast<TEvBlobStorage::TEvPut::ETactic>(msg.Record.GetTactic()),
+            .WriteSource = WriteSourceFromProto(item.GetWriteSourceOp()),
+            .DataKind = item.GetDataKind(),
             .IssueKeepFlag = item.GetIssueKeepFlag(),
             .IgnoreBlock = item.GetIgnoreBlock(),
             .AlreadyEncrypted = item.GetAlreadyEncrypted(),
             .ReduceInterpileTraffic = false,
             .IsZeroEntry = item.GetIsZeroEntry(),
         });
+        for (const auto& check : item.GetExtraBlockChecks()) {
+            ev->ExtraBlockChecks.emplace_back(check.GetTabletId(), check.GetGeneration());
+        }
         ev->ForceGroupGeneration = groupGeneration;
         SendToBSProxy(SelfId(), groupId, ev.release(), cookie, std::move(traceId));
         ++common->RepliesRemaining;
@@ -283,6 +299,18 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvPutResult::TPtr ev) {
     item->SetStatus(msg.Status);
     if (msg.ErrorReason) {
         item->SetErrorReason(msg.ErrorReason);
+    }
+    if (msg.RacingGeneration) {
+        item->SetRacingGeneration(msg.RacingGeneration);
+    }
+    if (msg.WrittenBeyondBarrier) {
+        item->SetWrittenBeyondBarrier(true);
+    }
+    if (msg.StatusFlags.Raw) {
+        item->SetStatusFlags(msg.StatusFlags.Raw);
+    }
+    if (msg.ApproximateFreeSpaceShare) {
+        item->SetApproximateFreeSpaceShare(msg.ApproximateFreeSpaceShare);
     }
     if (!--common.RepliesRemaining) {
         auto ev = std::make_unique<TEvInterpilePutResult>();

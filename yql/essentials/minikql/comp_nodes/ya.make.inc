@@ -1,6 +1,9 @@
 INCLUDE(${ARCADIA_ROOT}/yql/essentials/minikql/computation/header.ya.make.inc)
 INCLUDE(${ARCADIA_ROOT}/yql/essentials/minikql/invoke_builtins/header.ya.make.inc)
 
+ENABLE(TIDY_ALLOW_GENERATED)
+SET(TIDY_HEADER_FILTER "${ARCADIA_ROOT}/yql/essentials/minikql/comp_nodes/")
+
 SET(ORIG_SRC_DIR ${ARCADIA_ROOT}/yql/essentials/minikql/comp_nodes)
 
 SET(ORIG_SOURCES
@@ -17,10 +20,12 @@ SET(ORIG_SOURCES
     mkql_block_coalesce.cpp
     mkql_block_container.cpp
     mkql_block_decimal.cpp
+    mkql_block_dynamic_variant.cpp
     mkql_block_exists.cpp
     mkql_block_getelem.cpp
     mkql_block_guess.cpp
     mkql_block_variant.cpp
+    mkql_block_variant_item.cpp
     mkql_block_way.cpp
     mkql_block_if.cpp
     mkql_block_just.cpp
@@ -40,6 +45,7 @@ SET(ORIG_SOURCES
     mkql_collect.cpp
     mkql_combine.cpp
     mkql_contains.cpp
+    mkql_decimal_add_sub.cpp
     mkql_decimal_div.cpp
     mkql_decimal_mod.cpp
     mkql_decimal_mul.cpp
@@ -49,6 +55,7 @@ SET(ORIG_SOURCES
     mkql_element.cpp
     mkql_ensure.cpp
     mkql_enumerate.cpp
+    mkql_erased.cpp
     mkql_exists.cpp
     mkql_expand_map.cpp
     mkql_extend.cpp
@@ -131,6 +138,7 @@ SET(ORIG_SOURCES
     mkql_tooptional.cpp
     mkql_tostring.cpp
     mkql_udf.cpp
+    mkql_udf_profile.cpp
     mkql_unwrap.cpp
     mkql_varitem.cpp
     mkql_visitall.cpp
@@ -148,6 +156,15 @@ SET(ORIG_SOURCES
     mkql_window_range_pg_caller.h
     mkql_withcontext.cpp
     mkql_zip.cpp
+    mkql_block_agg_state_helper.cpp
+    mkql_block_coalesce_blending_helper.cpp
+    mkql_counters.cpp
+    mkql_factories.cpp
+    mkql_match_recognize_matched_vars.cpp
+    mkql_match_recognize_nfa.cpp
+    mkql_match_recognize_save_load.cpp
+    mkql_match_recognize_version.cpp
+    mkql_saveload.cpp
 )
 
 ADDINCL(
@@ -171,6 +188,7 @@ COPY(
 PEERDIR(
     contrib/libs/apache/arrow
     contrib/libs/xxhash
+    library/cpp/hyperloglog
     yql/essentials/types/binary_json
     yql/essentials/minikql
     yql/essentials/minikql/arrow
@@ -179,6 +197,7 @@ PEERDIR(
     yql/essentials/public/udf/arrow
     yql/essentials/parser/pg_wrapper/interface
     yql/essentials/utils
+    yql/essentials/utils/meta
     yql/essentials/public/issue/protos
 )
 
@@ -189,7 +208,5 @@ CFLAGS(
 )
 
 ENDIF()
-
-YQL_LAST_ABI_VERSION()
 
 PROVIDES(MINIKQL_COMP_NODES)

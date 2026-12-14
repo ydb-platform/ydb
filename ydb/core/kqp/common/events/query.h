@@ -2,8 +2,8 @@
 
 #include <ydb/core/resource_pools/resource_pool_settings.h>
 #include <ydb/core/protos/kqp.pb.h>
-#include <ydb/core/kqp/common/result_set_format/kqp_result_set_format_settings.h>
-#include <ydb/core/kqp/common/kqp_user_request_context.h>
+#include <ydb/core/kqp/common/result_set_format/settings/settings.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/common/simple/kqp_event_ids.h>
 #include <ydb/core/grpc_services/base/iface.h>
 #include <ydb/core/grpc_services/cancelation/cancelation_event.h>
@@ -18,9 +18,8 @@
 
 #include <memory>
 
-namespace NKikimr::NKqp::NWorkload {
+namespace NKikimr::NWorkloadManager {
 class ISessionUpdater;
-class IQueryClassifier;
 }
 
 namespace NKikimr::NKqp::NPrivateEvents {
@@ -254,6 +253,8 @@ public:
         return Record.GetRequestType();
     }
 
+    TMaybe<TString> GetMvccVersion() const;
+
     const TIntrusiveConstPtr<NACLib::TUserToken>& GetUserToken() const {
         if (RequestCtx && RequestCtx->GetInternalToken()) {
             return RequestCtx->GetInternalToken();
@@ -341,6 +342,10 @@ public:
         return Record.GetRequest().GetCollectDiagnostics();
     }
 
+    bool GetCollectAffectedRows() const {
+        return Record.GetRequest().GetCollectAffectedRows();
+    }
+
     ui32 CalculateSerializedSize() const override {
         PrepareRemote();
         return Record.ByteSize();
@@ -368,20 +373,12 @@ public:
         return UserRequestContext;
     }
 
-    void SetWmSessionUpdater(const std::shared_ptr<NWorkload::ISessionUpdater>& wmSessionUpdater) {
+    void SetWmSessionUpdater(const std::shared_ptr<NWorkloadManager::ISessionUpdater>& wmSessionUpdater) {
         WmSessionUpdater = wmSessionUpdater;
     }
 
-    std::shared_ptr<NWorkload::ISessionUpdater> GetWmSessionUpdater() const {
+    std::shared_ptr<NWorkloadManager::ISessionUpdater> GetWmSessionUpdater() const {
         return WmSessionUpdater;
-    }
-
-    void SetWmQueryClassifier(std::shared_ptr<NWorkload::IQueryClassifier> classifier) {
-        WmQueryClassifier = std::move(classifier);
-    }
-
-    std::shared_ptr<NWorkload::IQueryClassifier> GetWmQueryClassifier() const {
-        return WmQueryClassifier;
     }
 
     void SetProgressStatsPeriod(TDuration progressStatsPeriod) {
@@ -469,14 +466,6 @@ public:
         QueryPhysicalGraph = std::make_shared<const NKikimrKqp::TQueryPhysicalGraph>(std::move(queryPhysicalGraph));
     }
 
-    void SetGeneration(i64 generation) {
-        Generation = generation;
-    }
-
-    i64 GetGeneration() const {
-        return Generation;
-    }
-
     void SetDisableDefaultTimeout(bool disableDefaultTimeout) {
         DisableDefaultTimeout = disableDefaultTimeout;
     }
@@ -486,6 +475,8 @@ public:
     }
 
     mutable NKikimrKqp::TEvQueryRequest Record;
+    std::optional<bool> DisablePgCompatibility;
+    bool ParentReportsSysViewStats = false; // Local subquery whose execution stats are included in its parent's report.
 
 private:
     void PrepareRemote() const;
@@ -519,10 +510,8 @@ private:
     std::optional<NFormats::TArrowFormatSettings> ArrowFormatSettings;
     bool SaveQueryPhysicalGraph = false;  // Used only in execute script queries
     std::shared_ptr<const NKikimrKqp::TQueryPhysicalGraph> QueryPhysicalGraph;
-    i64 Generation = 0;
     bool DisableDefaultTimeout = false;
-    std::shared_ptr<NWorkload::ISessionUpdater> WmSessionUpdater;
-    std::shared_ptr<NWorkload::IQueryClassifier> WmQueryClassifier;
+    std::shared_ptr<NWorkloadManager::ISessionUpdater> WmSessionUpdater;
 };
 
 struct TEvDataQueryStreamPart: public TEventPB<TEvDataQueryStreamPart,
@@ -543,10 +532,12 @@ struct TEvQueryResponse: public TEventPBWithArena<TEvQueryResponse, NKikimrKqp::
     using TBaseEv = TEventPBWithArena<TEvQueryResponse, NKikimrKqp::TEvQueryResponse, TKqpEvents::EvQueryResponse> ;
     using TBaseEv::TEventPBBase;
 
-    TEvQueryResponse() = default;
-    explicit TEvQueryResponse(TIntrusivePtr<NActors::TProtoArenaHolder> arena)
-        : TEventPBBase(arena ? std::move(arena) : MakeIntrusive<NActors::TProtoArenaHolder>())
-    {}
+    TEvQueryResponse();
+    explicit TEvQueryResponse(TIntrusivePtr<NActors::TProtoArenaHolder> arena);
+    ~TEvQueryResponse() override;
+
+    // Local worker-to-session statistics when the client did not request them.
+    std::unique_ptr<NKqpProto::TKqpStatsQuery> WorkerStats;
 };
 
 } // namespace NKikimr::NKqp

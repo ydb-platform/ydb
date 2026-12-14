@@ -11,6 +11,7 @@
 #include <ydb/core/driver_lib/run/config.h>
 #include <ydb/core/driver_lib/cli_config_base/config_base.h>
 #include <ydb/core/protos/config.pb.h>
+#include <ydb/core/protos/feature_flags.pb.h>
 #include <ydb/core/protos/node_broker.pb.h>
 #include <ydb/core/protos/alloc.pb.h>
 #include <ydb/core/protos/resource_broker.pb.h>
@@ -59,6 +60,8 @@ constexpr TStringBuf NODE_KIND_YDB = "ydb";
 constexpr TStringBuf NODE_KIND_YQ = "yq";
 constexpr const char *CONFIG_NAME = "config.yaml";
 constexpr const char *STORAGE_CONFIG_NAME = "storage.yaml";
+constexpr const char *AUTH_FILE = "auth-file";
+constexpr const char *AUTH_TOKEN_FILE = "auth-token-file";
 
 constexpr static ui32 DefaultLogLevel = NActors::NLog::PRI_WARN; // log settings
 constexpr static ui32 DefaultLogSamplingLevel = NActors::NLog::PRI_DEBUG; // log settings
@@ -116,6 +119,7 @@ struct TYamlConfigs {
     TString MainSource;
     std::optional<TString> StorageSource;
     bool LoadedFromStore = false;
+    bool AllowUnknownFields = false;
 };
 
 inline TString DescribeFetchConfigFailure(TStringBuf context, const IStorageConfigResult& result) {
@@ -389,6 +393,7 @@ struct TCommonAppOptions {
     ui32 GRpcPublicPort = 0;
     ui32 GRpcsPublicPort = 0;
     ui32 KafkaPort = 0;
+    TString KafkaListenAddress = "";
     TVector<TString> GRpcPublicAddressesV4;
     TVector<TString> GRpcPublicAddressesV6;
     TString GRpcPublicTargetNameOverride = "";
@@ -441,6 +446,20 @@ struct TCommonAppOptions {
             .RequiredArgument("ADDR").StoreResult(&NodeAddress);
         opts.AddLongOption("bridge-pile-name", "pile name for bridged mode")
             .RequiredArgument("PILE").StoreResult(&BridgePileName);
+        // The configs dispatcher replays the startup arguments when rebuilding its candidate configuration.
+        // Only the server command acts on these options.
+        opts.AddLongOption("bridge-failover-pile", "Disconnect this primary pile once at startup after it has been stopped or fenced")
+            .RequiredArgument("PILE");
+        opts.AddLongOption("bridge-failover-new-primary", "Make this synchronized pile the new primary by starting a node in it")
+            .RequiredArgument("PILE");
+        opts.AddLongOption("bridge-failover-expected-generation",
+            "Latest committed bridge cluster-state generation. Independently verify the generation and that the new "
+            "primary was SYNCHRONIZED in that state before attempting failover. The starting pile's local state can be stale")
+            .RequiredArgument("GENERATION");
+        opts.AddLongOption("bridge-failover-attempt-file",
+            "Unused absolute path in a trusted directory on persistent local storage. The server creates this file "
+            "before attempting startup failover. Keep the file and remove the startup failover options after the attempt")
+            .RequiredArgument("PATH");
         opts.AddLongOption("node-host", "hostname for dynamic node")
             .RequiredArgument("NAME").StoreResult(&NodeHost);
         opts.AddLongOption("node-resolve-host", "resolve hostname for dynamic node")
@@ -470,6 +489,7 @@ struct TCommonAppOptions {
         opts.AddLongOption("grpc-public-port", "set public gRPC port for discovery").RequiredArgument("PORT").StoreResult(&GRpcPublicPort);
         opts.AddLongOption("grpcs-public-port", "set public gRPC SSL port for discovery").RequiredArgument("PORT").StoreResult(&GRpcsPublicPort);
         opts.AddLongOption("kafka-port", "enable kafka proxy to listen on port").OptionalArgument("PORT").StoreResult(&KafkaPort);
+        opts.AddLongOption("kafka-address", "set kafka proxy listen address").RequiredArgument("ADDR").StoreResult(&KafkaListenAddress);
         // Should be provided in yaml config: TGRpcConfig.PublicAddressesV4
         opts.AddLongOption("grpc-public-address-v4", "set public ipv4 address for discovery").RequiredArgument("ADDR").Hidden().EmplaceTo(&GRpcPublicAddressesV4);
         // Should be provided in yaml config: TGRpcConfig.PublicAddressesV6
@@ -730,6 +750,11 @@ struct TCommonAppOptions {
             auto& conf = *appConfig.MutableKafkaProxyConfig();
             conf.SetEnableKafkaProxy(true);
             conf.SetListeningPort(KafkaPort);
+            ConfigUpdateTracer.AddUpdate(NKikimrConsole::TConfigItem::KafkaProxyConfigItem, TConfigItemInfo::EUpdateKind::UpdateExplicitly);
+        }
+        if (KafkaListenAddress) {
+            auto& conf = *appConfig.MutableKafkaProxyConfig();
+            conf.SetListeningAddress(KafkaListenAddress);
             ConfigUpdateTracer.AddUpdate(NKikimrConsole::TConfigItem::KafkaProxyConfigItem, TConfigItemInfo::EUpdateKind::UpdateExplicitly);
         }
         if (HttpProxyPort) {
@@ -1156,9 +1181,9 @@ ui32 NextValidKind(ui32 kind);
 bool HasCorrespondingManagedKind(ui32 kind, const NKikimrConfig::TAppConfig& appConfig);
 NClient::TKikimr GetKikimr(const TGrpcSslSettings& cf, const TString& addr, const IEnv& env);
 NKikimrConfig::TAppConfig GetYamlConfigFromResult(const IConfigurationResult& result, const TMap<TString, TString>& labels);
-TMaybe<NKikimrConfig::TAppConfig> GetActualDynConfig(
+NKikimrConfig::TAppConfig GetActualDynConfig(
     const NKikimrConfig::TAppConfig& yamlConfig,
-    const TMaybe<NKikimrConfig::TAppConfig>& regularConfig,
+    const NKikimrConfig::TAppConfig& regularConfig,
     IConfigUpdateTracer& ConfigUpdateTracer);
 void UpdateConfigUpdateTracer(
     IConfigUpdateTracer& ConfigUpdateTracer);
@@ -1188,6 +1213,7 @@ class TInitialConfiguratorImpl
 
     NKikimrConfig::TAppConfig BaseConfig;
     NKikimrConfig::TAppConfig AppConfig;
+    bool HasStaticConfig = false;
 
     NConfig::TCommonAppOptions CommonAppOptions;
     NConfig::TMbusAppOptions MbusAppOptions;
@@ -1201,6 +1227,9 @@ public:
 
     void ValidateOptions(const NLastGetopt::TOpts& opts, const NLastGetopt::TOptsParseResult& parseResult) override {
         MbusAppOptions.ValidateCliOptions(opts, parseResult);
+        if (parseResult.Has("bridge-failover-pile") && !CommonAppOptions.IsStaticNode()) {
+            throw TMisuseException() << "Startup bridge failover requires a static storage node";
+        }
     }
 
     void Parse(const TVector<TString>& freeArgs, NYamlConfig::IConfigSwissKnife* csk) override {
@@ -1208,7 +1237,7 @@ public:
 
         NConfig::TConfigRefs refs{ConfigUpdateTracer, ErrorCollector, ProtoConfigFileProvider};
 
-        Option("auth-file", TCfg::TAuthConfigFieldTag{});
+        Option(AUTH_FILE, TCfg::TAuthConfigFieldTag{});
         LoadBootstrapConfig(ProtoConfigFileProvider, ErrorCollector, freeArgs, BaseConfig);
 
         TYamlConfigs yamlConfigs;
@@ -1233,6 +1262,7 @@ public:
                     csk->VerifyMainConfig(*yamlConfigs.Main);
                 }
                 yamlConfigs.LoadedFromStore = true;
+                yamlConfigs.AllowUnknownFields = true;
             } else {
                 yamlConfigs.Storage.reset();
                 yamlConfigs.StorageSource.reset();
@@ -1256,6 +1286,7 @@ public:
                 InitConfigFromSeedNodes(yamlConfigs.Main.emplace(), yamlConfigs.Storage);
                 Y_ABORT_UNLESS(yamlConfigs.Main);
                 yamlConfigs.MainSource = "main YAML config fetched from seed nodes";
+                yamlConfigs.AllowUnknownFields = true;
                 if (yamlConfigs.Storage) {
                     yamlConfigs.StorageSource = "storage YAML config fetched from seed nodes";
                 }
@@ -1264,11 +1295,13 @@ public:
             }
         }
 
+        HasStaticConfig = !freeArgs.empty() || yamlConfigs.Main.has_value();
+
         if (yamlConfigs.Main) {
             ApplyMainYamlConfig(refs, yamlConfigs, AppConfig);
         }
 
-        OptionMerge("auth-token-file", TCfg::TAuthConfigFieldTag{});
+        OptionMerge(AUTH_TOKEN_FILE, TCfg::TAuthConfigFieldTag{});
 
         // start memorylog as soon as possible
         Option("memorylog-file", TCfg::TMemoryLogConfigFieldTag{}, &TInitialConfiguratorImpl::InitMemLog);
@@ -1320,8 +1353,8 @@ public:
         Option("pq-file", TCfg::TPQConfigFieldTag{});
         Option("pqcd-file", TCfg::TPQClusterDiscoveryConfigFieldTag{});
         Option("netclassifier-file", TCfg::TNetClassifierConfigFieldTag{});
-        Option("auth-file", TCfg::TAuthConfigFieldTag{});
-        OptionMerge("auth-token-file", TCfg::TAuthConfigFieldTag{});
+        Option(AUTH_FILE, TCfg::TAuthConfigFieldTag{});
+        OptionMerge(AUTH_TOKEN_FILE, TCfg::TAuthConfigFieldTag{});
         Option("key-file", TCfg::TKeyConfigFieldTag{});
         Option("pdisk-key-file", TCfg::TPDiskKeyConfigFieldTag{});
         Option("sqs-file", TCfg::TSqsConfigFieldTag{});
@@ -1486,6 +1519,8 @@ public:
             cf.NodeResolveHost = cf.NodeHost;
         }
 
+        const auto& authConfig = AppConfig.GetAuthConfig();
+        const bool useToken = HasStaticConfig || ProtoConfigFileProvider.Has(AUTH_FILE) || ProtoConfigFileProvider.Has(AUTH_TOKEN_FILE);
         const TNodeRegistrationSettings settings {
             domainName,
             cf.NodeHost,
@@ -1495,7 +1530,7 @@ public:
             cf.FixedNodeID,
             cf.InterconnectPort,
             cf.CreateNodeLocation(),
-            AppConfig.GetAuthConfig().GetNodeRegistrationToken(),
+            useToken ? authConfig.GetNodeRegistrationToken() : TString{},
         };
 
         auto result = NodeBrokerClient.RegisterDynamicNode(cf.GrpcSslSettings, addrs, settings, Env, Logger);
@@ -1602,10 +1637,21 @@ public:
         }
 
         NKikimrConfig::TAppConfig yamlConfig = GetYamlConfigFromResult(*result, Labels);
-        NYamlConfig::ReplaceUnmanagedKinds(result->GetConfig(), yamlConfig);
+        const auto nodesOverride = NYamlConfig::ReplaceUnmanagedKinds(result->GetConfig(), yamlConfig, AppConfig);
 
         InitDebug.OldConfig.CopyFrom(result->GetConfig());
         ApplyActualDynConfigFromYaml(yamlConfig, result->GetConfig());
+        using EUpdateKind = TConfigItemInfo::EUpdateKind;
+        switch (nodesOverride) {
+            case NYamlConfig::ENameserviceNodesOverride::Yaml:
+                ConfigUpdateTracer.AddUpdate(NKikimrConsole::TConfigItem::NameserviceConfigItem, EUpdateKind::NameserviceNodesFromConsoleYaml);
+                break;
+            case NYamlConfig::ENameserviceNodesOverride::NodeRegistration:
+                ConfigUpdateTracer.AddUpdate(NKikimrConsole::TConfigItem::NameserviceConfigItem, EUpdateKind::NameserviceNodesFromNodeRegistration);
+                break;
+            case NYamlConfig::ENameserviceNodesOverride::None:
+                break;
+        }
     }
 
     void RegisterCliOptions(NLastGetopt::TOpts& opts) override {
@@ -1765,15 +1811,12 @@ public:
         }
     }
 
-    bool ApplyActualDynConfigFromYaml(const NKikimrConfig::TAppConfig& yamlConfig, const TMaybe<NKikimrConfig::TAppConfig>& regularConfigOpt) {
+    void ApplyActualDynConfigFromYaml(const NKikimrConfig::TAppConfig& yamlConfig, const NKikimrConfig::TAppConfig& regularConfig) {
         InitDebug.YamlConfig.CopyFrom(yamlConfig);
-        auto appConfig = GetActualDynConfig(yamlConfig, regularConfigOpt, ConfigUpdateTracer);
-        if (!appConfig) {
-            return false;
-        }
-        Logger.Out() << "Successfully applied dynamic config from YAML" << Endl;
-        ApplyConfigForNode(*appConfig);
-        return true;
+        auto appConfig = GetActualDynConfig(yamlConfig, regularConfig, ConfigUpdateTracer);
+        Logger.Out() << "Successfully applied dynamic config from "
+            << (yamlConfig.GetYamlConfigEnabled() ? "YAML" : "Console protobuf") << Endl;
+        ApplyConfigForNode(appConfig);
     }
 
     void InitConfigFromSeedNodesDynamic() {

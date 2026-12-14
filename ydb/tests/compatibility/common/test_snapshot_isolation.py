@@ -98,12 +98,16 @@ class TableType(Enum):
 class TestSnapshotIsolation(RollingUpgradeAndDowngradeFixture):
     @pytest.fixture(autouse=True, scope="function")
     def setup(self):
+        if any(version[:2] == (26, 1) for version in self.versions):
+            pytest.skip("26.1 lacks the reader and lock-response behavior required by this scenario")
+
         yield from self.setup_cluster(
             table_service_config={
                 "enable_snapshot_isolation_rw": True,
             },
             column_shard_config={
                 "enable_cursor_v1": True,
+                "reader_class_name": "TRIVIAL",
             },
         )
 
@@ -586,5 +590,4 @@ class TestSnapshotIsolation(RollingUpgradeAndDowngradeFixture):
         self.run_basic(TableType.ROW)
 
     def test_column_tables(self):
-        pytest.skip("TODO: re-enable when column table SI test passes")
-        # self.run_basic(TableType.COLUMN)
+        self.run_basic(TableType.COLUMN)

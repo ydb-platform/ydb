@@ -1,3 +1,6 @@
+# Fails on Windows.
+NO_BUILD_IF(OS_WINDOWS)
+
 G_BENCHMARK()
 
 TAG(ya:fat)
@@ -27,5 +30,7 @@ PEERDIR(
 
 YQL_LAST_ABI_VERSION()
 
+
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
 
 END()

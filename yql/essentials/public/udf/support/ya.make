@@ -1,15 +1,14 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     udf_support.cpp
 )
 
 PEERDIR(
+    yql/essentials/minikql/codegen/unwind
     yql/essentials/public/udf
 )
 
 PROVIDES(YqlUdfSdkSupport)
-
-YQL_LAST_ABI_VERSION()
 
 END()

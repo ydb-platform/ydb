@@ -1,4 +1,4 @@
-import ydb.core.protos.blobstorage_config_pb2 as kikimr_bsconfig
+import ydb.core.protos.blobstorage_base3_pb2 as kikimr_bs3
 import ydb.apps.dstool.lib.common as common
 import ydb.apps.dstool.lib.table as table
 from google.protobuf import text_format
@@ -33,6 +33,7 @@ def do(args):
         'Guid',
         'NumStaticSlots',
         'NumActiveSlots',
+        'NumDonorSlots',
         'ExpectedSlotCount',
         'SlotSizeInUnits',
         'PDiskConfig',
@@ -74,6 +75,10 @@ def do(args):
     if args.all_columns or args.check_leaked_slots or (args.columns and 'NumActiveSlots' in args.columns):
         num_active_slots_map = common.build_pdisk_usage_map(base_config, count_donors=True)
 
+    donors_per_pdisk_map = None
+    if args.all_columns or (args.columns and 'NumDonorSlots' in args.columns):
+        donors_per_pdisk_map = common.build_donors_per_pdisk_map(base_config)
+
     pdisk_whiteboard_info = {}
     if args.check_leaked_slots:
         pdisk_node_ids = sorted({pdisk.NodeId for pdisk in base_config.PDisk})
@@ -97,15 +102,17 @@ def do(args):
         row['PDiskId'] = pdisk.PDiskId
         row['FQDN'] = node_to_fqdn[pdisk.NodeId]
         row['Path'] = pdisk.Path
-        row['Status'] = kikimr_bsconfig.EDriveStatus.Name(pdisk.DriveStatus)
-        row['DecommitStatus'] = kikimr_bsconfig.EDecommitStatus.Name(pdisk.DecommitStatus)
-        row['MaintenanceStatus'] = kikimr_bsconfig.TMaintenanceStatus.E.Name(pdisk.MaintenanceStatus)
+        row['Status'] = kikimr_bs3.EDriveStatus.Name(pdisk.DriveStatus)
+        row['DecommitStatus'] = kikimr_bs3.EDecommitStatus.Name(pdisk.DecommitStatus)
+        row['MaintenanceStatus'] = kikimr_bs3.TMaintenanceStatus.E.Name(pdisk.MaintenanceStatus)
         row['Type'] = common.EPDiskType.Name(pdisk.Type)
         row['BoxId'] = pdisk.BoxId
         row['Kind'] = pdisk.Kind
         row['Guid'] = pdisk.Guid
         row['NumStaticSlots'] = pdisk.NumStaticSlots
         row['NumActiveSlots'] = num_active_slots_map.get((pdisk.NodeId, pdisk.PDiskId), 0) if num_active_slots_map else None
+        if donors_per_pdisk_map is not None:
+            row['NumDonorSlots'] = donors_per_pdisk_map.get((pdisk.NodeId, pdisk.PDiskId), 0)
         if args.check_leaked_slots:
             wb_info = pdisk_whiteboard_info.get((pdisk.NodeId, pdisk.PDiskId), {})
             pdisk_reported = wb_info.get('NumActiveSlots')

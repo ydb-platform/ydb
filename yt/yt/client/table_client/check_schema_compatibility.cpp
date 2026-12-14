@@ -82,7 +82,7 @@ std::pair<ESchemaCompatibility, TError> CheckTableSchemaCompatibilityImpl(
                     currentTypeCompatibility.first,
                     TError("Column %v input type is incompatible with output type",
                         inputColumn->GetDiagnosticNameString())
-                        << currentTypeCompatibility.second
+                        .With(currentTypeCompatibility.second)
                 };
             }
 
@@ -183,9 +183,11 @@ std::pair<ESchemaCompatibility, TError> CheckTableSchemaCompatibilityImpl(
         return result;
     }
 
-    // Check that output key columns form a prefix of input key columns.
-    int cmp = outputSchema.GetKeyColumnCount() - inputSchema.GetKeyColumnCount();
-    if (cmp > 0) {
+    int inputKeyColumnCount = inputSchema.GetKeyColumnCount();
+    int outputKeyColumnCount = outputSchema.GetKeyColumnCount();
+    if (outputKeyColumnCount > inputKeyColumnCount &&
+        (!options.AllowKeyColumnAppend || !inputSchema.IsSorted()))
+    {
         return {
             ESchemaCompatibility::Incompatible,
             TError("Output key columns are wider than input key columns"),
@@ -199,7 +201,7 @@ std::pair<ESchemaCompatibility, TError> CheckTableSchemaCompatibilityImpl(
                 TError("Input schema \"unique_keys\" attribute is false"),
             };
         }
-        if (cmp != 0) {
+        if (outputKeyColumnCount < inputKeyColumnCount) {
             return {
                 ESchemaCompatibility::Incompatible,
                 TError("Input key columns are wider than output key columns"),
@@ -207,12 +209,9 @@ std::pair<ESchemaCompatibility, TError> CheckTableSchemaCompatibilityImpl(
         }
     }
 
-    auto inputKeySchema = inputSchema.ToKeys();
-    auto outputKeySchema = outputSchema.ToKeys();
-
-    for (int index = 0; index < outputKeySchema->GetColumnCount(); ++index) {
-        const auto& inputColumn = inputKeySchema->Columns()[index];
-        const auto& outputColumn = outputKeySchema->Columns()[index];
+    for (int index = 0; index < std::min(inputKeyColumnCount, outputKeyColumnCount); ++index) {
+        const auto& inputColumn = inputSchema.Columns()[index];
+        const auto& outputColumn = outputSchema.Columns()[index];
         if (!options.IgnoreStableNamesDifference && inputColumn.StableName() != outputColumn.StableName()) {
             return {
                 ESchemaCompatibility::Incompatible,
@@ -232,6 +231,16 @@ std::pair<ESchemaCompatibility, TError> CheckTableSchemaCompatibilityImpl(
         }
     }
 
+    for (int index = inputKeyColumnCount; index < outputKeyColumnCount; ++index) {
+        const auto& column = outputSchema.Columns()[index];
+        if (inputSchema.FindColumn(column.Name()) || inputSchema.FindColumnByStableName(column.StableName())) {
+            return {
+                ESchemaCompatibility::Incompatible,
+                TError("Existing column %v cannot be appended to the key", column.GetDiagnosticNameString()),
+            };
+        }
+    }
+
     return result;
 }
 
@@ -247,9 +256,9 @@ std::pair<ESchemaCompatibility, TError> CheckTableSchemaCompatibility(
     auto [result, error] = CheckTableSchemaCompatibilityImpl(inputSchema, outputSchema, options);
     if (result != ESchemaCompatibility::FullyCompatible) {
         error = TError(NTableClient::EErrorCode::IncompatibleSchemas, "Table schemas are incompatible")
-            << error
-            << TErrorAttribute("input_table_schema", inputSchema)
-            << TErrorAttribute("output_table_schema", outputSchema);
+            .With(error)
+            .With("input_table_schema", inputSchema)
+            .With("output_table_schema", outputSchema);
     }
     return std::pair(result, std::move(error));
 }

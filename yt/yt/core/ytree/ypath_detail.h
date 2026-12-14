@@ -285,6 +285,10 @@ protected:
     //! Can be |nullptr|.
     virtual ISystemAttributeProvider* GetBuiltinAttributeProvider();
 
+    virtual void ValidateBuiltinAttributeUpdate(
+        TInternedAttributeKey key,
+        const NYson::TYsonString& value);
+
     TResolveResult ResolveAttributes(
         const NYPath::TYPath& path,
         const IYPathServiceContextPtr& context) override;
@@ -387,7 +391,7 @@ public:
 
 private:
     std::atomic<bool> Initialized_ = false;
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, InitializationLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, InitializationLock_);
 
     THashSet<TInternedAttributeKey> BuiltinKeys_;
 };
@@ -401,7 +405,7 @@ public:
 
 private:
     std::atomic<bool> Initialized_ = false;
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, InitializationLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, InitializationLock_);
 
     THashSet<std::string> CustomKeys_;
 };
@@ -415,7 +419,7 @@ public:
 
 private:
     std::atomic<bool> Initialized_ = false;
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, InitializationLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, InitializationLock_);
 
     THashSet<std::string> OpaqueKeys_;
 };

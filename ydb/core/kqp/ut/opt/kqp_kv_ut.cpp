@@ -4,9 +4,12 @@
 #include <ydb/core/tx/datashard/datashard.h>
 #include <yql/essentials/parser/pg_catalog/catalog.h>
 #include <yql/essentials/parser/pg_wrapper/interface/codec.h>
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
 #include <yql/essentials/utils/log/log.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <util/system/env.h>
+
+#include <array>
 
 
 extern "C" {
@@ -472,6 +475,129 @@ Y_UNIT_TEST_SUITE(KqpKv) {
         UNIT_ASSERT_VALUES_EQUAL(UseExtBlobsPrecharge ? 2 : 10, blobRequestCount);
     }
 
+    Y_UNIT_TEST(ReadRows_InternalErrorRetry) {
+        auto settings = TKikimrSettings()
+            .SetWithSampleTables(false)
+            .SetUseRealThreads(false);
+        auto kikimr = TKikimrRunner{settings};
+        auto db = kikimr.GetTableClient();
+        auto session = GetValue(kikimr, db.CreateSession()).GetSession();
+        auto create = GetValue(kikimr, session.ExecuteSchemeQuery(R"(
+            CREATE TABLE TestTable (
+                Key Uint64 NOT NULL,
+                PRIMARY KEY (Key)
+            );
+        )"));
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+
+        auto keys = TValueBuilder()
+            .BeginList()
+                .AddListItem()
+                    .BeginStruct()
+                        .AddMember("Key").Uint64(1)
+                    .EndStruct()
+            .EndList()
+            .Build();
+        auto* runtime = kikimr.GetTestServer().GetRuntime();
+        auto readWithErrors = [&](ui32 errors, bool schemaChanged, ui32 expectedAttempts) {
+            ui32 attempts = 0;
+            auto observer = runtime->AddObserver<TEvDataShard::TEvReadResult>(
+                [&](auto& ev) {
+                    if (++attempts <= errors) {
+                        auto* status = ev->Get()->Record.MutableStatus();
+                        status->SetCode(Ydb::StatusIds::INTERNAL_ERROR);
+                        if (schemaChanged) {
+                            auto* issue = status->AddIssues();
+                            issue->set_issue_code(NYql::TIssuesIds::KIKIMR_SCHEMA_CHANGED);
+                            issue->set_message("Table is being dropped");
+                        }
+                    }
+                });
+            auto result = GetValue(kikimr, db.ReadRows("/Root/TestTable", TValue(keys.GetType(), keys.GetProto())));
+            UNIT_ASSERT_VALUES_EQUAL(attempts, expectedAttempts);
+            return result;
+        };
+
+        auto recovered = readWithErrors(1, false, 2);
+        UNIT_ASSERT_C(recovered.IsSuccess(), recovered.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(readWithErrors(5, false, 5).GetStatus(), EStatus::INTERNAL_ERROR);
+        auto dropping = readWithErrors(1, true, 1);
+        UNIT_ASSERT_VALUES_EQUAL(dropping.GetStatus(), EStatus::INTERNAL_ERROR);
+        UNIT_ASSERT_C(HasIssue(dropping.GetIssues(), NYql::TIssuesIds::KIKIMR_SCHEMA_CHANGED,
+            [](const auto& issue) { return issue.GetMessage() == "Table is being dropped"; }),
+            dropping.GetIssues().ToString());
+    }
+
+    Y_UNIT_TEST(ReadRows_RetryAfterPartialResults) {
+        auto settings = TKikimrSettings()
+            .SetWithSampleTables(false)
+            .SetUseRealThreads(false);
+        auto kikimr = TKikimrRunner{settings};
+        auto db = kikimr.GetTableClient();
+        auto session = GetValue(kikimr, db.CreateSession()).GetSession();
+        auto create = GetValue(kikimr, session.ExecuteSchemeQuery(R"(
+            CREATE TABLE TestTable (
+                Key Uint64 NOT NULL,
+                PRIMARY KEY (Key)
+            );
+        )"));
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+
+        TValueBuilder keys;
+        keys.BeginList();
+        for (ui64 key = 1; key <= 4; ++key) {
+            keys.AddListItem().BeginStruct().AddMember("Key").Uint64(key).EndStruct();
+        }
+        keys.EndList();
+        const auto rows = keys.Build();
+        auto upsert = GetValue(kikimr, db.BulkUpsert("/Root/TestTable", TValue(rows.GetType(), rows.GetProto())));
+        UNIT_ASSERT_C(upsert.IsSuccess(), upsert.GetIssues().ToString());
+
+        auto* runtime = kikimr.GetTestServer().GetRuntime();
+        constexpr std::array<ui32, 2> rowsPerBatch{2, 1};
+        TVector<size_t> requestSizes;
+        auto readObserver = runtime->AddObserver<TEvDataShard::TEvRead>(
+            [&](auto& ev) {
+                auto* request = ev->Get();
+                if (requestSizes.size() < rowsPerBatch.size()) {
+                    request->Record.SetMaxRowsInResult(rowsPerBatch[requestSizes.size()]);
+                }
+                requestSizes.push_back(request->Keys.size());
+            });
+        TVector<size_t> partialBatchSizes;
+        size_t failedAttempts = 0;
+        auto resultObserver = runtime->AddObserver<TEvDataShard::TEvReadResult>(
+            [&](auto& ev) {
+                auto* reply = ev->Get();
+                auto& record = reply->Record;
+                if (record.GetStatus().GetCode() != Ydb::StatusIds::SUCCESS
+                        || failedAttempts == rowsPerBatch.size()) {
+                    return;
+                }
+                if (!record.GetFinished()) {
+                    UNIT_ASSERT(record.HasContinuationToken());
+                    partialBatchSizes.push_back(reply->GetRowsCount());
+                    return;
+                }
+
+                // Fail only the terminal reply, after DataShard has finished the iterator.
+                ++failedAttempts;
+                record.MutableStatus()->SetCode(Ydb::StatusIds::INTERNAL_ERROR);
+            });
+
+        auto result = GetValue(kikimr, db.ReadRows("/Root/TestTable", TValue(rows.GetType(), rows.GetProto())));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(failedAttempts, 2);
+        UNIT_ASSERT_VALUES_EQUAL(partialBatchSizes, (TVector<size_t>{2, 1}));
+        UNIT_ASSERT_VALUES_EQUAL(requestSizes, (TVector<size_t>{4, 2, 1}));
+        TResultSetParser parser(result.GetResultSet());
+        UNIT_ASSERT_VALUES_EQUAL(parser.RowsCount(), 4);
+        for (ui64 key = 1; key <= 4; ++key) {
+            UNIT_ASSERT(parser.TryNextRow());
+            UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Key").GetUint64(), key);
+        }
+    }
+
     Y_UNIT_TEST(ReadRows_TimeoutCancelsReads) {
         auto settings = TKikimrSettings()
             .SetWithSampleTables(false)
@@ -559,6 +685,126 @@ Y_UNIT_TEST_SUITE(KqpKv) {
         UNIT_ASSERT_VALUES_EQUAL(cancelCount, 1);
     }
 
+    Y_UNIT_TEST(ReadRows_AllTypesMatchSelect) {
+        struct TTypeCase {
+            TStringBuf Name;
+            TStringBuf Type;
+            TStringBuf Value;
+        };
+
+        const TVector<TTypeCase> typeCases = {
+            {"Bool", "Bool", "true"},
+            {"Int8", "Int8", R"(Int8("-8"))"},
+            {"Uint8", "Uint8", R"(Uint8("8"))"},
+            {"Int16", "Int16", R"(Int16("-16"))"},
+            {"Uint16", "Uint16", R"(Uint16("16"))"},
+            {"Int32", "Int32", R"(Int32("-32"))"},
+            {"Uint32", "Uint32", R"(Uint32("32"))"},
+            {"Int64", "Int64", R"(Int64("-64"))"},
+            {"Uint64", "Uint64", R"(Uint64("64"))"},
+            {"Float", "Float", R"(Float("1.25"))"},
+            {"Double", "Double", R"(Double("2.5"))"},
+            {"String", "String", R"(String("bytes"))"},
+            {"Utf8", "Utf8", R"(Utf8("text"))"},
+            {"Date", "Date", R"(Date("2021-01-02"))"},
+            {"Datetime", "Datetime", R"(Datetime("2021-01-02T03:04:05Z"))"},
+            {"Timestamp", "Timestamp", R"(Timestamp("2021-01-02T03:04:05.123456Z"))"},
+            {"Interval", "Interval", R"(Interval("P1DT2H3M4.567890S"))"},
+            {"Date32", "Date32", R"(Date32("-2021-01-02"))"},
+            {"Datetime64", "Datetime64", R"(Datetime64("-2021-01-02T03:04:05Z"))"},
+            {"Timestamp64", "Timestamp64", R"(Timestamp64("-2021-01-02T03:04:05.123456Z"))"},
+            {"Interval64", "Interval64", R"(Interval64("P2DT3H4M5.678901S"))"},
+            {"Json", "Json", R"(Json("[1]"))"},
+            {"Yson", "Yson", R"(Yson("[2]"))"},
+            {"JsonDocument", "JsonDocument", R"(JsonDocument(@@{"value":3}@@))"},
+            {"Uuid", "Uuid", R"(Uuid("5b99a330-04ef-4f1a-9b64-ba6d5f44eafe"))"},
+            {"Decimal", "Decimal(22,9)", R"(Decimal("123.456789", 22, 9))"},
+            {"DyNumber", "DyNumber", R"(DyNumber("1.25e3"))"},
+        };
+
+        auto settings = TKikimrSettings()
+            .SetWithSampleTables(false);
+        auto kikimr = TKikimrRunner{settings};
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+
+        const TString tableName = "/Root/ReadRowsAllTypes";
+        TStringBuilder createQuery;
+        createQuery << "CREATE TABLE `" << tableName << "` (\n"
+                    << "    `Key` Uint64 NOT NULL";
+        for (const auto& typeCase : typeCases) {
+            createQuery << ",\n    `Optional" << typeCase.Name << "` " << typeCase.Type
+                        << ",\n    `NotNull" << typeCase.Name << "` " << typeCase.Type << " NOT NULL";
+        }
+        createQuery << ",\n    PRIMARY KEY (`Key`)\n);";
+
+        auto schemeResult = session.ExecuteSchemeQuery(createQuery).GetValueSync();
+        UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
+
+        TStringBuilder upsertQuery;
+        upsertQuery << "UPSERT INTO `" << tableName << "` (`Key`";
+        for (const auto& typeCase : typeCases) {
+            upsertQuery << ", `Optional" << typeCase.Name << "`"
+                        << ", `NotNull" << typeCase.Name << "`";
+        }
+        upsertQuery << R"() VALUES (Uint64("1"))";
+        for (const auto& typeCase : typeCases) {
+            upsertQuery << ", " << typeCase.Value << ", " << typeCase.Value;
+        }
+        upsertQuery << R"(), (Uint64("2"))";
+        for (const auto& typeCase : typeCases) {
+            upsertQuery << ", NULL, " << typeCase.Value;
+        }
+        upsertQuery << ");";
+
+        auto upsertResult = session.ExecuteDataQuery(
+            upsertQuery,
+            TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(upsertResult.IsSuccess(), upsertResult.GetIssues().ToString());
+
+        std::vector<std::string> resultColumns{"Key"};
+        TStringBuilder selectQuery;
+        selectQuery << "SELECT `Key`";
+        for (const auto& typeCase : typeCases) {
+            const TString optionalColumn = TStringBuilder() << "Optional" << typeCase.Name;
+            const TString notNullColumn = TStringBuilder() << "NotNull" << typeCase.Name;
+            resultColumns.emplace_back(optionalColumn.data(), optionalColumn.size());
+            resultColumns.emplace_back(notNullColumn.data(), notNullColumn.size());
+            selectQuery << ", `" << optionalColumn << "`, `" << notNullColumn << "`";
+        }
+        selectQuery << R"( FROM `)" << tableName
+                    << R"(` WHERE `Key` IN (Uint64("1"), Uint64("2")) ORDER BY `Key`;)";
+
+        auto queryResult = session.ExecuteDataQuery(
+            selectQuery,
+            TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(queryResult.IsSuccess(), queryResult.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(queryResult.GetResultSets().size(), 1);
+
+        TValueBuilder keys;
+        keys.BeginList()
+            .AddListItem()
+                .BeginStruct()
+                    .AddMember("Key").Uint64(1)
+                .EndStruct()
+            .AddListItem()
+                .BeginStruct()
+                    .AddMember("Key").Uint64(2)
+                .EndStruct()
+            .EndList();
+
+        auto readRowsResult = db.ReadRows(tableName, keys.Build(), resultColumns).GetValueSync();
+        UNIT_ASSERT_C(readRowsResult.IsSuccess(), readRowsResult.GetIssues().ToString());
+
+        const auto queryResultSet = TProtoAccessor::GetProto(queryResult.GetResultSet(0));
+        const auto readRowsResultSet = TProtoAccessor::GetProto(readRowsResult.GetResultSet());
+        UNIT_ASSERT_C(
+            queryResultSet.SerializeAsString() == readRowsResultSet.SerializeAsString(),
+            TStringBuilder()
+                << "SELECT result:\n" << queryResultSet.DebugString()
+                << "ReadRows result:\n" << readRowsResultSet.DebugString());
+    }
+
     TVector<::ReadRowsPgParam> readRowsPgParams
     {
         {.TypeId = BOOLOID, .TypeMod={}, .ValueContent="t"},
@@ -617,6 +863,7 @@ Y_UNIT_TEST_SUITE(KqpKv) {
 
     Y_UNIT_TEST(ReadRows_PgValue) {
         auto settings = TKikimrSettings()
+            .SetDisablePgCompatibility(false)
             .SetWithSampleTables(false);
         auto kikimr = TKikimrRunner{settings};
 
@@ -692,6 +939,7 @@ Y_UNIT_TEST_SUITE(KqpKv) {
 
     Y_UNIT_TEST(ReadRows_PgKey) {
         auto settings = TKikimrSettings()
+            .SetDisablePgCompatibility(false)
             .SetWithSampleTables(false);
         auto kikimr = TKikimrRunner{settings};
 

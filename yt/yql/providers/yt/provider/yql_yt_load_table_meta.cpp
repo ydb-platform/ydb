@@ -139,14 +139,17 @@ public:
                         }
                     }
 
-                    // skip if table already has loaded metadata and has only read intents
-                    if (State_->Types->IsReadOnly || State_->Types->UseTableMetaFromGraph || tableDesc.HasWriteLock || !HasModifyIntents(tableDesc.Intents)) {
+                    const bool hasRequiredLocks = (tableDesc.HasWriteLock || !HasModifyIntents(tableDesc.Intents))
+                        && (tableDesc.HasSymlinkLock || !HasSymlinkIntents(tableDesc.Intents))
+                        && (tableDesc.HasReferenceLock
+                            || !tableDesc.Intents.HasFlags(TYtTableIntent::Referenced)
+                            || !tableDesc.Meta->DoesExist);
+                    // Reuse metadata when all required protection is satisfied.
+                    if (State_->Types->IsReadOnly || State_->Types->UseTableMetaFromGraph || hasRequiredLocks) {
                         // Intents/views can be updated since evaluation phase
                         if (!tableDesc.FillViews(
-                            clusterAndTable.first, clusterAndTable.second, State_->Types->QContext, ctx,
-                            State_->Types->Modules.get(), State_->Types->UrlListerManager.Get(), *State_->Types->RandomProvider,
+                            clusterAndTable.first, clusterAndTable.second, ctx, *State_->Types,
                             State_->Configuration->ViewIsolation.Get().GetOrElse(false),
-                            State_->Types->UdfResolver,
                             ExtractViewCompilationSqlFlags(State_)
                         )) {
                             return TStatus::Error;
@@ -231,6 +234,8 @@ public:
             if (LoadCtx->Result.Data[i].WriteLock) {
                 tableDesc.HasWriteLock = true;
             }
+            tableDesc.HasSymlinkLock |= LoadCtx->Result.Data[i].SymlinkLock;
+            tableDesc.HasReferenceLock |= LoadCtx->Result.Data[i].ReferenceLock;
 
             TIssueScopeGuard issueScope(ctx.IssueManager, [tableName]() {
                 return MakeIntrusive<TIssue>(TStringBuilder() << "Table " << tableName);
@@ -245,7 +250,12 @@ public:
                     if (!rowSpec->Parse(tableDesc.Meta->Attrs, parseExpressionColumns, ctx)) {
                         return TStatus::Error;
                     }
-                    if (!State_->Configuration->UseNativeDescSort.Get().GetOrElse(false) && rowSpec->ClearNativeDescendingSort(ctx)) {
+                    // Schema changes and their predicted epochs must retain the physical sort order.
+                    if (!(tableDesc.Intents & TYtTableIntent::Alter)
+                        && !(tableDesc.RowSpec && tableDesc.RowSpec->IsSorted())
+                        && !State_->Configuration->UseNativeDescSort.Get().GetOrElse(false)
+                        && rowSpec->ClearNativeDescendingSort(ctx))
+                    {
                         if (!ctx.AddWarning(YqlIssue(TPosition(), EYqlIssueCode::TIssuesIds_EIssueCode_YT_NATIVE_DESC_SORT_IGNORED, "Native descending sort is ignored"))) {
                             return TStatus::Error;
                         }
@@ -305,10 +315,8 @@ public:
 
                 if (0 == LoadCtx->Epoch) {
                     if (!tableDesc.Fill(
-                        cluster, tableName, State_->Types->QContext, ctx,
-                        State_->Types->Modules.get(), State_->Types->UrlListerManager.Get(), *State_->Types->RandomProvider,
+                        cluster, tableName, ctx, *State_->Types,
                         State_->Configuration->ViewIsolation.Get().GetOrElse(false),
-                        State_->Types->UdfResolver,
                         ExtractViewCompilationSqlFlags(State_)
                     )) {
                         return TStatus::Error;

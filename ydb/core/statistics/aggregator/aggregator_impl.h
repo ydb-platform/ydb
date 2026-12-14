@@ -7,6 +7,7 @@
 #include <ydb/core/protos/analyze_operation.pb.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
 
+#include <ydb/core/base/counters.h>
 #include <ydb/core/base/hive.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/base/tablet_pipecache.h>
@@ -22,8 +23,11 @@
 #include <yql/essentials/core/minsketch/count_min_sketch.h>
 #include <ydb/core/util/intrusive_heap.h>
 
+#include <library/cpp/monlib/dynamic_counters/counters.h>
+
 #include <util/generic/intrlist.h>
 
+#include <optional>
 #include <random>
 
 namespace NKikimr::NStat {
@@ -34,7 +38,7 @@ inline bool IsTerminalAnalyzeState(Ydb::Table::AnalyzeState::State state) {
         || state == Ydb::Table::AnalyzeState::STATE_FAILED;
 }
 
-class TStatisticsAggregator : public TActor<TStatisticsAggregator>, public NTabletFlatExecutor::TTabletExecutedFlat {
+class TStatisticsAggregator : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TStatisticsAggregator>>, public NTabletFlatExecutor::TTabletExecutedFlat {
 public:
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
         return NKikimrServices::TActivity::STATISTICS_AGGREGATOR;
@@ -43,6 +47,8 @@ public:
     TStatisticsAggregator(const NActors::TActorId& tablet, TTabletStorageInfo* info);
 
 private:
+    friend struct TStatisticsAggregatorTestAccess;
+
     using TSSId = ui64;
     using TNodeId = ui32;
 
@@ -54,18 +60,9 @@ private:
     struct TTxConfigure;
     struct TTxSchemeShardStats;
     struct TTxAnalyze;
-    struct TTxAnalyzeShardRequest;
-    struct TTxAnalyzeShardResponse;
-    struct TTxAnalyzeShardDeliveryProblem;
     struct TTxAnalyzeDeadline;
-    struct TTxNavigate;
-    struct TTxResolve;
-    struct TTxDatashardScanResponse;
     struct TTxFinishTraversal;
     struct TTxScheduleTraversal;
-    struct TTxAggregateStatisticsResponse;
-    struct TTxResponseTabletDistribution;
-    struct TTxAckTimeout;
     struct TTxAnalyzeOpList;
     struct TTxAnalyzeOpGet;
     struct TTxAnalyzeOpCancel;
@@ -78,12 +75,9 @@ private:
             EvProcessUrgent,
             EvPropagateTimeout,
             EvScheduleTraversal,
-            EvRequestDistribution,
-            EvResolve,
-            EvAckTimeout,
-            EvSendAnalyze,
-            EvAnalyzeDeliveryProblem,
             EvAnalyzeDeadline,
+            EvScheduleForceTraversal,
+            EvReportAnalyzeCounters,
 
             EvEnd
         };
@@ -93,18 +87,9 @@ private:
         struct TEvProcessUrgent : public TEventLocal<TEvProcessUrgent, EvProcessUrgent> {};
         struct TEvPropagateTimeout : public TEventLocal<TEvPropagateTimeout, EvPropagateTimeout> {};
         struct TEvScheduleTraversal : public TEventLocal<TEvScheduleTraversal, EvScheduleTraversal> {};
-        struct TEvRequestDistribution : public TEventLocal<TEvRequestDistribution, EvRequestDistribution> {};
-        struct TEvResolve : public TEventLocal<TEvResolve, EvResolve> {};
-        struct TEvSendAnalyze : public TEventLocal<TEvSendAnalyze, EvSendAnalyze> {};
-        struct TEvAnalyzeDeliveryProblem : public TEventLocal<TEvAnalyzeDeliveryProblem, EvAnalyzeDeliveryProblem> {};
+        struct TEvScheduleForceTraversal : public TEventLocal<TEvScheduleForceTraversal, EvScheduleForceTraversal> {};
         struct TEvAnalyzeDeadline : public TEventLocal<TEvAnalyzeDeadline, EvAnalyzeDeadline> {};
-
-        struct TEvAckTimeout : public TEventLocal<TEvAckTimeout, EvAckTimeout> {
-            size_t SeqNo = 0;
-            explicit TEvAckTimeout(size_t seqNo) {
-                SeqNo = seqNo;
-            }
-        };
+        struct TEvReportAnalyzeCounters : public TEventLocal<TEvReportAnalyzeCounters, EvReportAnalyzeCounters> {};
 
     };
 
@@ -112,6 +97,8 @@ private:
     void OnDetach(const TActorContext& ctx) override;
     void OnTabletDead(TEvTablet::TEvTabletDead::TPtr& ev, const TActorContext& ctx) override;
     void OnActivateExecutor(const TActorContext& ctx) override;
+    void ApplyConfig(const NKikimrConfig::TAppConfig& config);
+    void StartRecovery(const NKikimrConfig::TAppConfig& config);
     void DefaultSignalTabletActive(const TActorContext& ctx) override;
     bool OnRenderAppHtmlPage(NMon::TEvRemoteHttpInfo::TPtr ev, const TActorContext &ctx) override;
     void SubscribeForConfigChanges(const TActorContext& ctx);
@@ -132,7 +119,6 @@ private:
     void Handle(TEvTabletPipe::TEvServerDisconnected::TPtr& ev);
     void Handle(TEvPrivate::TEvFastPropagateCheck::TPtr& ev);
     void Handle(TEvStatistics::TEvPropagateStatisticsResponse::TPtr& ev);
-    void Handle(TEvStatistics::TEvAnalyzeShardResponse::TPtr& ev);
     void Handle(TEvPrivate::TEvProcessUrgent::TPtr& ev);
     void Handle(TEvPrivate::TEvPropagateTimeout::TPtr& ev);
 
@@ -145,24 +131,20 @@ private:
     TDuration GetPropagateInterval();
 
     void Handle(TEvStatistics::TEvAnalyze::TPtr& ev);
-    void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev);
-    void Handle(TEvTxProxySchemeCache::TEvResolveKeySetResult::TPtr& ev);
-    void Handle(NStat::TEvStatistics::TEvStatisticsResponse::TPtr& ev);
-    void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev);
     void Handle(TEvStatistics::TEvStatTableCreationResponse::TPtr& ev);
+    void ResolveStatisticsTablePathId();
+    void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev);
+    bool IsStatisticsTable(const TPathId& pathId) const;
     void Handle(TEvStatistics::TEvSaveStatisticsQueryResponse::TPtr& ev);
     void Handle(TEvStatistics::TEvDeleteStatisticsQueryResponse::TPtr& ev);
     void Handle(TEvStatistics::TEvAnalyzeActorResult::TPtr& ev);
     void Handle(TEvPrivate::TEvScheduleTraversal::TPtr& ev);
+    void Handle(TEvPrivate::TEvScheduleForceTraversal::TPtr& ev);
+    void StartTraversalScheduler();
+    bool HasScanUserDependencies = false;
+    void RefreshScanUserDependencies();
+    void ScheduleAnalyzeDeadlineCheck();
     void Handle(TEvStatistics::TEvAnalyzeStatus::TPtr& ev);
-    void Handle(TEvHive::TEvResponseTabletDistribution::TPtr& ev);
-    void Handle(TEvStatistics::TEvAggregateStatisticsResponse::TPtr& ev);
-    void Handle(TEvPrivate::TEvResolve::TPtr& ev);
-    void Handle(TEvPrivate::TEvRequestDistribution::TPtr& ev);
-    void Handle(TEvStatistics::TEvAggregateKeepAlive::TPtr& ev);
-    void Handle(TEvPrivate::TEvAckTimeout::TPtr& ev);
-    void Handle(TEvPrivate::TEvSendAnalyze::TPtr& ev);
-    void Handle(TEvPrivate::TEvAnalyzeDeliveryProblem::TPtr& ev);
     void Handle(TEvPrivate::TEvAnalyzeDeadline::TPtr& ev);
     void Handle(TEvStatistics::TEvAnalyzeCancel::TPtr& ev);
     void Handle(TEvStatistics::TEvAnalyzeOpListRequest::TPtr& ev);
@@ -170,44 +152,97 @@ private:
     void Handle(TEvStatistics::TEvAnalyzeOpCancelRequest::TPtr& ev);
     void Handle(TEvStatistics::TEvAnalyzeOpForgetRequest::TPtr& ev);
     void Handle(TEvStatistics::TEvAnalyzeActorProgress::TPtr& ev);
+    void Handle(TEvPrivate::TEvReportAnalyzeCounters::TPtr& ev);
 
     void PassAway() final;
 
-    void InitializeStatisticsTable();
-    void Navigate();
-    void Resolve();
-    void ScanNextDatashardRange();
-    void SaveStatisticsToTable();
-    void DeleteStatisticsFromTable();
+    struct TTraversal {
+        TPathId PathId;
+        TString OperationId; // Empty for background collection.
+        TString Database;
+        TInstant StartTime;
+        ui64 Attempt = 0;
 
-    void DispatchFinishTraversalTx(
-        NKikimrStat::TEvAnalyzeResponse::EStatus status,
-        NYql::TIssues issues = NYql::TIssues());
+        TActorId AnalyzeActorId;
+        TActorId SaveQueryActorId;
+        TActorId DeleteQueryActorId;
+        std::deque<TStatisticsItem> StatisticsToSave;
+        bool Published = false;
+        bool WaitingToSave = false;
+        bool WaitingToDelete = false;
+        bool Finishing = false;
+    };
+
+    struct TTraversalReply {
+        TActorId Recipient;
+        TString OperationId;
+    };
+
+    void ExpireAnalyzeOperations(NIceDb::TNiceDb& db, TInstant now, std::vector<TTraversalReply>& expired);
+    void ReplyToExpiredAnalyzeOperations(const TActorContext& ctx, const std::vector<TTraversalReply>& expired);
+
+    void InitializeStatisticsTable();
+    void SaveStatisticsToTable(TTraversal& traversal);
+    void DeleteStatisticsFromTable(TTraversal& traversal);
+    void DispatchFinishTraversalTx(TTraversal& traversal,
+        NKikimrStat::TEvAnalyzeResponse::EStatus status, NYql::TIssues issues = {});
 
     void PersistSysParam(NIceDb::TNiceDb& db, ui64 id, const TString& value);
-    void PersistTraversal(NIceDb::TNiceDb& db);
-    void PersistStartKey(NIceDb::TNiceDb& db);
-    void PersistGlobalTraversalRound(NIceDb::TNiceDb& db);
+    void PersistTraversal(NIceDb::TNiceDb& db, const TTraversal& traversal);
+    void DeletePersistedTraversal(NIceDb::TNiceDb& db, TPathId pathId);
+    ui64 AllocateTraversalAttempt();
+    void StartTraversal(const TActorContext& ctx, TTraversal& traversal);
+    bool HasActiveOperation(const TString& operationId) const;
+    void DiscardOperationTraversals(const TString& operationId, NIceDb::TNiceDb& db);
+    void RemoveTraversal(NIceDb::TNiceDb& db, TTraversal& traversal, bool succeeded);
+    TTraversal* FindTraversalByActor(TActorId actor, TActorId TTraversal::* field);
+    void ScheduleTraversalsForScan(NIceDb::TNiceDb& db, const TActorContext& ctx, bool allowBackground,
+        std::vector<std::pair<TPathId, ui64>>& starts);
+    TTraversalReply FinishTraversal(NIceDb::TNiceDb& db, TTraversal& traversal,
+        NKikimrStat::TEvAnalyzeResponse::EStatus status, const NYql::TIssues& issues);
 
-    void ResetTraversalState(NIceDb::TNiceDb& db);
-    void ScheduleNextAnalyze(NIceDb::TNiceDb& db, const TActorContext& ctx);
-    void ScheduleNextBackgroundTraversal(NIceDb::TNiceDb& db);
-    void StartTraversal(NIceDb::TNiceDb& db);
-    void FinishTraversal(
-        NIceDb::TNiceDb& db,
-        std::optional<Ydb::Table::AnalyzeState::State> forceTerminalState,
-        NYql::TIssues issues = {});
+    struct TBaseStatisticsTotals {
+        ui64 RowCount = 0;
+        ui64 BytesSize = 0;
+    };
 
+    static TBaseStatisticsTotals CalculateBaseStatisticsTotals(const NKikimrStat::TSchemeShardStats& stats);
+    void RebuildBaseStatisticsCounters();
     void ReportBaseStatisticsCounters();
+    void ReportAnalyzeCounters();
+    void InitAnalyzeCounters();
+
+    // Per-table change counters parsed from BaseStatistics.
+    struct TChangeCounters {
+        ui64 RowUpdates = 0;
+        ui64 RowDeletes = 0;
+        ui64 RowCount = 0;
+    };
+
+    struct TTableBaseStats {
+        TChangeCounters Counters;
+        std::optional<ui64> BytesSize;
+    };
+
+    bool IsChangeRatioAboveThreshold(
+        const TChangeCounters& lastAnalyze, const TChangeCounters& current) const;
+    TTableBaseStats GetTableBaseStats(const TPathId& pathId, TSSId schemeShardId);
 
     std::optional<bool> IsKnownTable(const TPathId& pathId) const;
-    std::optional<bool> IsColumnTable(const TPathId& pathId) const;
-
-    TString LastTraversalWasForceString() const;
 
     static constexpr TDuration AnalyzeOpHistoryRetention = TDuration::Days(7);
 
     STFUNC(StateInit) {
+        namespace NConfigEvents = NConsole::TEvConfigsDispatcher;
+        if (ev->GetTypeRewrite() == NConfigEvents::EvGetConfigResponse) {
+            StartRecovery(*ev->Get<NConfigEvents::TEvGetConfigResponse>()->Config);
+            return;
+        }
+        if (ev->GetTypeRewrite() == TEvents::TEvUndelivered::EventType &&
+                ev->Get<TEvents::TEvUndelivered>()->SourceType == NConfigEvents::EvGetConfigRequest) {
+            StartRecovery(NKikimrConfig::TAppConfig::default_instance());
+            return;
+        }
         StateInitImpl(ev, SelfId());
     }
 
@@ -225,29 +260,18 @@ private:
             hFunc(TEvTabletPipe::TEvServerDisconnected, Handle);
             hFunc(TEvPrivate::TEvFastPropagateCheck, Handle);
             hFunc(TEvStatistics::TEvPropagateStatisticsResponse, Handle);
-            hFunc(TEvStatistics::TEvAnalyzeShardResponse, Handle);
             hFunc(TEvPrivate::TEvProcessUrgent, Handle);
             hFunc(TEvPrivate::TEvPropagateTimeout, Handle);
 
             hFunc(TEvStatistics::TEvAnalyze, Handle);
-            hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
-            hFunc(TEvTxProxySchemeCache::TEvResolveKeySetResult, Handle);
-            hFunc(NStat::TEvStatistics::TEvStatisticsResponse, Handle);
-            hFunc(TEvPipeCache::TEvDeliveryProblem, Handle);
             hFunc(TEvStatistics::TEvStatTableCreationResponse, Handle);
+            hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
             hFunc(TEvStatistics::TEvSaveStatisticsQueryResponse, Handle);
             hFunc(TEvStatistics::TEvDeleteStatisticsQueryResponse, Handle);
             hFunc(TEvStatistics::TEvAnalyzeActorResult, Handle);
             hFunc(TEvPrivate::TEvScheduleTraversal, Handle);
+            hFunc(TEvPrivate::TEvScheduleForceTraversal, Handle);
             hFunc(TEvStatistics::TEvAnalyzeStatus, Handle);
-            hFunc(TEvHive::TEvResponseTabletDistribution, Handle);
-            hFunc(TEvStatistics::TEvAggregateStatisticsResponse, Handle);
-            hFunc(TEvPrivate::TEvResolve, Handle);
-            hFunc(TEvPrivate::TEvRequestDistribution, Handle);
-            hFunc(TEvStatistics::TEvAggregateKeepAlive, Handle);
-            hFunc(TEvPrivate::TEvAckTimeout, Handle);
-            hFunc(TEvPrivate::TEvSendAnalyze, Handle);
-            hFunc(TEvPrivate::TEvAnalyzeDeliveryProblem, Handle);
             hFunc(TEvPrivate::TEvAnalyzeDeadline, Handle);
             hFunc(TEvStatistics::TEvAnalyzeCancel, Handle);
             hFunc(TEvStatistics::TEvAnalyzeOpListRequest, Handle);
@@ -255,6 +279,7 @@ private:
             hFunc(TEvStatistics::TEvAnalyzeOpCancelRequest, Handle);
             hFunc(TEvStatistics::TEvAnalyzeOpForgetRequest, Handle);
             hFunc(TEvStatistics::TEvAnalyzeActorProgress, Handle);
+            hFunc(TEvPrivate::TEvReportAnalyzeCounters, Handle);
 
             default:
                 if (!HandleDefaultEvents(ev, SelfId())) {
@@ -272,10 +297,17 @@ private:
     TTabletCountersBase* TabletCounters;
     TAutoPtr<TTabletCountersBase> TabletCountersPtr;
 
-    TInstant AggregationRequestBeginTime;
+    // Dynamic counters for background ANALYZE monitoring (with status label via GetSubgroup)
+    NMonitoring::TDynamicCounters::TCounterPtr BackgroundAnalyzePendingCounter;
+    NMonitoring::TDynamicCounters::TCounterPtr BackgroundAnalyzeCompletedCounter;
+    NMonitoring::TDynamicCounters::TCounterPtr BackgroundAnalyzeFailedCounter;
+    bool AnalyzeCountersDirty = true;
+    static constexpr TDuration AnalyzeCountersReportPeriod = TDuration::Seconds(1);
 
     bool EnableStatistics = false;
     bool EnableColumnStatistics = false;
+    bool EnableBackgroundAnalyzeChangeRatio = false;
+    bool EnableAnalyzeSampling = false;
 
     NKikimrConfig::TStatisticsConfig StatisticsConfig;
 
@@ -288,8 +320,14 @@ private:
     struct TSerializedBaseStats {
         std::shared_ptr<TString> Committed; // Value that is safely persisted in local DB. Can be nullptr.
         std::shared_ptr<TString> Latest; // Value from the latest update.
+        TBaseStatisticsTotals CommittedTotals;
+        std::optional<THashMap<TPathId, TTableBaseStats>> ParsedTables; // Populated on demand and reset when Latest changes.
+
+        void IndexTables(const NKikimrStat::TSchemeShardStats& stats);
+        const THashMap<TPathId, TTableBaseStats>& GetTables();
     };
     std::unordered_map<TSSId, TSerializedBaseStats> BaseStatistics;
+    TBaseStatisticsTotals BaseStatisticsTotals;
 
     std::unordered_map<TSSId, size_t> SchemeShards; // all connected schemeshards
     std::unordered_map<TActorId, TSSId> SchemeShardPipes; // schemeshard pipe servers
@@ -315,22 +353,13 @@ private:
     bool ProcessUrgentInFlight = false;
 
     bool IsStatisticsTableCreated = false;
-    bool PendingSaveStatistics = false;
-    std::deque<TStatisticsItem> StatisticsToSave;
-    bool PendingDeleteStatistics = false;
+    TPathId StatisticsTablePathId;
 
-    std::vector<NScheme::TTypeInfo> KeyColumnTypes;
-    TVector<TKeyDesc::TColumnOp> Columns;
-    std::unordered_map<ui32, TString> ColumnNames;
-
-    struct TRange {
-        TSerializedCellVec EndKey;
-        ui64 DataShardId = 0;
-    };
-    std::deque<TRange> DatashardRanges;
 
     // period for both force and schedule traversals
     static constexpr TDuration TraversalPeriod = TDuration::Seconds(1);
+    // A periodic tick or its transaction is pending.
+    bool TraversalSchedulerStarted = false;
     // if table traverse time is older, than traserse it on schedule
     static constexpr TDuration ScheduleTraversalPeriod = TDuration::Hours(24);
 
@@ -339,6 +368,9 @@ private:
         ui64 SchemeShardId = 0;
         TInstant LastUpdateTime;
         bool IsColumnTable = false;
+
+        ui64 LastAnalyzeRowUpdates = Max<ui64>();
+        ui64 LastAnalyzeRowDeletes = Max<ui64>();
 
         size_t HeapIndexByTime = -1;
 
@@ -355,50 +387,18 @@ private:
         };
     };
 
-    size_t ResolveRound = 0;
-    static constexpr size_t MaxResolveRoundCount = 5;
-    static constexpr TDuration ResolveRetryInterval = TDuration::Seconds(1);
+    // Select up to limit eligible tables above the change-ratio threshold, oldest first.
+    std::vector<const TScheduleTraversal*> FindStaleTables(size_t limit);
 
-    ui64 HiveId = 0;
-    std::unordered_set<ui64> TabletsForReqDistribution;
-
-    size_t HiveRequestRound = 0;
-    static constexpr size_t MaxHiveRequestRoundCount = 5;
-    static constexpr TDuration HiveRetryInterval = TDuration::Seconds(1);
-
-    size_t TraversalRound = 0;
-    static constexpr size_t MaxTraversalRoundCount = 5;
-
-    size_t KeepAliveSeqNo = 0;
-    static constexpr TDuration KeepAliveTimeout = TDuration::Seconds(3);
-
-    static constexpr size_t SendAnalyzeCount = 100;
-    static constexpr TDuration SendAnalyzePeriod = TDuration::Seconds(1);
-    static constexpr TDuration AnalyzeDeliveryProblemPeriod = TDuration::Seconds(1);
     static constexpr TDuration AnalyzeDeadline = TDuration::Days(1);
     static constexpr TDuration AnalyzeDeadlinePeriod = TDuration::Seconds(1);
+    bool AnalyzeDeadlineCheckScheduled = false;
 
-    TString NavigateDatabase;
-    TPathId NavigatePathId;
-
-    // alternate between forced and scheduled traversals
-    bool LastTraversalWasForce = false;
-
-private: // stored in local db
-
-    TString ForceTraversalOperationId;
-
-    TString TraversalDatabase;
-    TPathId TraversalPathId;
-    bool TraversalIsColumnTable = false;
-    TSerializedCellVec TraversalStartKey;
-    TInstant TraversalStartTime;
-    TActorId AnalyzeActorId;
-    TActorId SaveQueryActorId;
-
-    size_t GlobalTraversalRound = 1;
-
-    std::unordered_map<ui32, std::unique_ptr<TCountMinSketch>> CountMinSketches;
+    std::unordered_map<TPathId, TTraversal> ActiveTraversals;
+    // Interrupted background traversals whose tables disappeared from SchemeShard's schedule.
+    std::unordered_set<TPathId> PendingBackgroundChecks;
+    TActorId ScanBudgetActorId;
+    ui32 AttemptSequence = 0;
 
     std::unordered_map<TPathId, TScheduleTraversal> ScheduleTraversals;
     std::unordered_map<ui64, std::unordered_set<TPathId>> ScheduleTraversalsBySchemeShard;
@@ -407,24 +407,12 @@ private: // stored in local db
     TTraversalsByTime ScheduleTraversalsByTime;
 
 
-    struct TAnalyzedShard {
-        ui64 ShardTabletId;
-
-        enum class EStatus : ui8 {
-            None,
-            DeliveryProblem,
-            AnalyzeStarted,
-            AnalyzeFinished,
-        };
-        EStatus Status = EStatus::None;
-    };
-
     struct TForceTraversalTable {
         TPathId PathId;
         TVector<ui32> ColumnTags;
-        std::vector<TAnalyzedShard> AnalyzedShards;
         TString Path;            // full table path, persisted in ForceTraversalTables
-        ui32 ShardsTotal = 0;   // set by TEvAnalyzeActorProgress; 1 for row tables
+        double SampleRate = 1.0;
+        ui32 ShardsTotal = 0;   // set by TEvAnalyzeActorProgress
         ui32 ShardsDone  = 0;   // incremented per scan completion (current batch)
 
         enum class EStatus : ui8 {
@@ -444,7 +432,6 @@ private: // stored in local db
         std::vector<TForceTraversalTable> Tables;
         TString Types;
         TActorId ReplyToActorId;
-        bool RequestingActorReattached = false;
         TInstant CreatedAt;
         // Terminal state (STATE_UNSPECIFIED means non-terminal; live state is derived at read time)
         Ydb::Table::AnalyzeState::State State = Ydb::Table::AnalyzeState::STATE_UNSPECIFIED;
@@ -457,7 +444,6 @@ private: // stored in local db
     std::list<TForceTraversalOperation> ForceTraversals;
 
 private:
-    TForceTraversalOperation* CurrentForceTraversalOperation();
     TForceTraversalOperation* ForceTraversalOperation(const TString& operationId);
     void DeleteForceTraversalOperation(const TString& operationId, NIceDb::TNiceDb& db);
 
@@ -469,7 +455,6 @@ private:
     void RecalcForceTraversalInflightMaxTimeCounter(TInstant now);
 
     TForceTraversalTable* ForceTraversalTable(const TString& operationId, const TPathId& pathId);
-    TForceTraversalTable* CurrentForceTraversalTable();
     void UpdateForceTraversalTableStatus(const TForceTraversalTable::EStatus status, const TString& operationId, TStatisticsAggregator::TForceTraversalTable& table, NIceDb::TNiceDb& db);
 
     // Mark a force-traversal operation as terminal (DONE/CANCELLED).

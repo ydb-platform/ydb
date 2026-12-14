@@ -207,12 +207,9 @@ public:
         return MembersCount_;
     }
     ui32 GetMemberIndex(TStringRef name) const {
-        ui32 index = 0;
-        for (TStringRef memberName : MembersNames_) {
-            if (memberName == name) {
-                return index;
-            }
-            index++;
+        const auto member = LowerBound(MembersNames_.begin(), MembersNames_.end(), name);
+        if (member != MembersNames_.end() && *member == name) {
+            return static_cast<ui32>(member - MembersNames_.begin());
         }
         return Max<ui32>();
     }
@@ -222,7 +219,7 @@ public:
     const TType* GetMemberType(ui32 i) const {
         return MembersTypes_[i];
     }
-    TStringRef* GetMemberNames() {
+    const TStringRef* GetMemberNames() const {
         return MembersNames_.data();
     }
     const TType** GetMemberTypes() {
@@ -244,7 +241,6 @@ private:
         }
     }
 
-private:
     ui32 MembersCount_ = Max<ui32>();
     TSmallVec<TStringRef> MembersNames_;
     TSmallVec<const TType*> MembersTypes_;
@@ -269,7 +265,6 @@ private:
         ItemType_ = itemType;
     }
 
-private:
     const TType* ItemType_ = nullptr;
 };
 
@@ -292,7 +287,6 @@ private:
         ItemType_ = itemType;
     }
 
-private:
     const TType* ItemType_ = nullptr;
 };
 
@@ -326,7 +320,6 @@ private:
         }
     }
 
-private:
     ui32 ElementsCount_ = Max<ui32>();
     TSmallVec<const TType*> ElementsTypes_;
 };
@@ -354,7 +347,6 @@ private:
         ValueType_ = valueType;
     }
 
-private:
     const TType* KeyType_ = nullptr;
     const TType* ValueType_ = nullptr;
 };
@@ -418,7 +410,6 @@ private:
         }
     }
 
-private:
     const TType* ReturnType_ = nullptr;
     ui32 ArgsCount_ = ~0;
     TSmallVec<const TType*> ArgsTypes_;
@@ -448,7 +439,6 @@ private:
         ItemType_ = itemType;
     }
 
-private:
     const TType* ItemType_ = nullptr;
 };
 
@@ -471,7 +461,6 @@ private:
         UnderlyingType_ = underlyingType;
     }
 
-private:
     const TType* UnderlyingType_ = nullptr;
 };
 
@@ -576,7 +565,6 @@ private:
         IsScalar_ = isScalar;
     }
 
-private:
     const TType* ItemType_ = nullptr;
     bool IsScalar_ = false;
 };
@@ -606,7 +594,6 @@ private:
         IsDynamic_ = isDynamic;
     }
 
-private:
     const TType* ItemType_ = nullptr;
     bool IsDynamic_ = false;
 };

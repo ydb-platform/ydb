@@ -1,4 +1,5 @@
-#include "table_index.h"
+#include <ydb/core/base/table_index.h>
+#include <ydb/core/base/appdata.h>
 
 #include <util/string/cast.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
@@ -42,6 +43,8 @@ bool ContainsSystemColumn(const auto& columns) {
 
 const TString ImplTables[] = {
     ImplTable,
+    TString{ImplTable} + NFulltext::RowIdSrcBuildSuffix,
+    TString{ImplTable} + NKMeans::BuildSuffix0,
     NKMeans::LevelTable,
     NKMeans::PostingTable,
     NKMeans::PrefixTable,
@@ -80,6 +83,13 @@ constexpr std::string_view GlobalFulltextWithRelevanceImplTables[] = {
 };
 static_assert(std::is_sorted(std::begin(GlobalFulltextWithRelevanceImplTables), std::end(GlobalFulltextWithRelevanceImplTables)));
 
+constexpr std::string_view GlobalFulltextCompactRelevanceImplTables[] = {
+    NFulltext::DocsTable,
+    NFulltext::StatsTable,
+    ImplTable,
+};
+static_assert(std::is_sorted(std::begin(GlobalFulltextCompactRelevanceImplTables), std::end(GlobalFulltextCompactRelevanceImplTables)));
+
 bool IsSecondaryIndex(NKikimrSchemeOp::EIndexType indexType) {
     switch (indexType) {
         case NKikimrSchemeOp::EIndexTypeGlobal:
@@ -87,6 +97,7 @@ bool IsSecondaryIndex(NKikimrSchemeOp::EIndexType indexType) {
         case NKikimrSchemeOp::EIndexTypeGlobalUnique:
             return true;
         case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
+        case NKikimrSchemeOp::EIndexTypeGlobalHnsw:
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
         case NKikimrSchemeOp::EIndexTypeGlobalJson:
@@ -109,6 +120,7 @@ TTableColumns CalcTableImplDescription(NKikimrSchemeOp::EIndexType indexType, co
     auto takeKeyColumns = index.KeyColumns.size();
     if (!isSecondaryIndex) { // vector and fulltext indexes have special embedding and text key columns
         Y_ASSERT(indexType == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree
+            || indexType == NKikimrSchemeOp::EIndexTypeGlobalHnsw
             || indexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain
             || indexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance
             || indexType == NKikimrSchemeOp::EIndexTypeGlobalJson
@@ -154,7 +166,36 @@ TString InvalidIndexType(NKikimrSchemeOp::EIndexType indexType) {
     return TStringBuilder() << "Invalid index type " << static_cast<int>(indexType);
 }
 
-std::optional<NKikimrSchemeOp::EIndexType> TryConvertIndexType(Ydb::Table::TableIndex::TypeCase type) {
+std::optional<NKikimrSchemeOp::EIndexType> TryConvertIndexType(NYdb::NTable::EIndexType type, bool enableCompactFulltext) {
+    switch (type) {
+        case NYdb::NTable::EIndexType::GlobalSync:
+            return NKikimrSchemeOp::EIndexTypeGlobal;
+        case NYdb::NTable::EIndexType::GlobalAsync:
+            return NKikimrSchemeOp::EIndexTypeGlobalAsync;
+        case NYdb::NTable::EIndexType::GlobalUnique:
+            return NKikimrSchemeOp::EIndexTypeGlobalUnique;
+        case NYdb::NTable::EIndexType::GlobalVectorKMeansTree:
+            return NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree;
+        case NYdb::NTable::EIndexType::GlobalHnsw:
+            return NKikimrSchemeOp::EIndexTypeGlobalHnsw;
+        case NYdb::NTable::EIndexType::GlobalFulltextPlain:
+            return enableCompactFulltext
+                ? NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact
+                : NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain;
+        case NYdb::NTable::EIndexType::GlobalFulltextRelevance:
+            return enableCompactFulltext
+                ? NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance
+                : NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance;
+        case NYdb::NTable::EIndexType::GlobalJson:
+            return enableCompactFulltext
+                ? NKikimrSchemeOp::EIndexTypeGlobalJsonCompact
+                : NKikimrSchemeOp::EIndexTypeGlobalJson;
+        default:
+            return std::nullopt;
+    }
+}
+
+std::optional<NKikimrSchemeOp::EIndexType> TryConvertIndexType(Ydb::Table::TableIndex::TypeCase type, bool enableFulltextCompact) {
     switch (type) {
         case Ydb::Table::TableIndex::TypeCase::TYPE_NOT_SET:
         case Ydb::Table::TableIndex::TypeCase::kGlobalIndex:
@@ -165,19 +206,27 @@ std::optional<NKikimrSchemeOp::EIndexType> TryConvertIndexType(Ydb::Table::Table
             return NKikimrSchemeOp::EIndexTypeGlobalUnique;
         case Ydb::Table::TableIndex::TypeCase::kGlobalVectorKmeansTreeIndex:
             return NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree;
+        case Ydb::Table::TableIndex::TypeCase::kGlobalHnswIndex:
+            return NKikimrSchemeOp::EIndexTypeGlobalHnsw;
         case Ydb::Table::TableIndex::TypeCase::kGlobalFulltextPlainIndex:
-            return NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain;
+            return enableFulltextCompact
+                ? NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact
+                : NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain;
         case Ydb::Table::TableIndex::TypeCase::kGlobalFulltextRelevanceIndex:
-            return NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance;
+            return enableFulltextCompact
+                ? NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance
+                : NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance;
         case Ydb::Table::TableIndex::TypeCase::kGlobalJsonIndex:
-            return NKikimrSchemeOp::EIndexTypeGlobalJson;
+            return enableFulltextCompact
+                ? NKikimrSchemeOp::EIndexTypeGlobalJsonCompact
+                : NKikimrSchemeOp::EIndexTypeGlobalJson;
         default:
             return std::nullopt;
     }
 }
 
-NKikimrSchemeOp::EIndexType ConvertIndexType(Ydb::Table::TableIndex::TypeCase type) {
-    const auto result = TryConvertIndexType(type);
+NKikimrSchemeOp::EIndexType ConvertIndexType(Ydb::Table::TableIndex::TypeCase type, bool enableFulltextCompact) {
+    const auto result = TryConvertIndexType(type, enableFulltextCompact);
     Y_ENSURE(result);
     return *result;
 }
@@ -188,6 +237,7 @@ bool IsLocalTableIndex(Ydb::Table::TableIndex::TypeCase type) {
         case Ydb::Table::TableIndex::kGlobalAsyncIndex:
         case Ydb::Table::TableIndex::kGlobalUniqueIndex:
         case Ydb::Table::TableIndex::kGlobalVectorKmeansTreeIndex:
+        case Ydb::Table::TableIndex::kGlobalHnswIndex:
         case Ydb::Table::TableIndex::kGlobalFulltextPlainIndex:
         case Ydb::Table::TableIndex::kGlobalFulltextRelevanceIndex:
         case Ydb::Table::TableIndex::kGlobalJsonIndex:
@@ -274,6 +324,7 @@ bool IsCompatibleIndex(NKikimrSchemeOp::EIndexType indexType, const TTableColumn
     } else {
         // Vector and fulltext indexes allow to add all columns both to index & data
         Y_ASSERT(indexType == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree
+            || indexType == NKikimrSchemeOp::EIndexTypeGlobalHnsw
             || indexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain
             || indexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance
             || indexType == NKikimrSchemeOp::EIndexTypeGlobalJson
@@ -296,12 +347,15 @@ bool DoesIndexSupportTTL(NKikimrSchemeOp::EIndexType indexType) {
         case NKikimrSchemeOp::EIndexTypeGlobalAsync:
             return true;
         case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
-        case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
-        case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
-        case NKikimrSchemeOp::EIndexTypeGlobalJson:
+            return AppData()->FeatureFlags.GetEnableVectorIndexTtl();
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance:
         case NKikimrSchemeOp::EIndexTypeGlobalJsonCompact:
+            return AppData()->FeatureFlags.GetEnableFulltextIndexTtl();
+        case NKikimrSchemeOp::EIndexTypeGlobalHnsw:
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
+        case NKikimrSchemeOp::EIndexTypeGlobalJson:
             return false;
         default:
             Y_DEBUG_ABORT_S(InvalidIndexType(indexType));
@@ -319,6 +373,7 @@ std::span<const std::string_view> GetImplTables(
         case NKikimrSchemeOp::EIndexTypeGlobalUnique:
             return GlobalSecondaryImplTables;
         case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
+        case NKikimrSchemeOp::EIndexTypeGlobalHnsw:
             if (indexKeys.size() == 1) {
                 return GlobalKMeansTreeImplTables;
             } else {
@@ -328,8 +383,9 @@ std::span<const std::string_view> GetImplTables(
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
             return GlobalFulltextPlainImplTables;
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
-        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance:
             return GlobalFulltextWithRelevanceImplTables;
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance:
+            return GlobalFulltextCompactRelevanceImplTables;
         case NKikimrSchemeOp::EIndexTypeGlobalJson:
         case NKikimrSchemeOp::EIndexTypeGlobalJsonCompact:
             return GlobalFulltextPlainImplTables;
@@ -348,6 +404,19 @@ bool IsBuildImplTable(std::string_view tableName) {
         || tableName.ends_with(NKMeans::BuildSuffix1)
         // transient compact-fulltext rowid-mode source table - dropped on apply like the *build tables
         || tableName.ends_with(NFulltext::RowIdSrcBuildSuffix);
+}
+
+bool HasReplicatedImplTables(NKikimrSchemeOp::EIndexType indexType) {
+    switch (indexType) {
+    case NKikimrSchemeOp::EIndexTypeGlobalAsync:
+    case NKikimrSchemeOp::EIndexTypeLocalBloomFilter:
+    case NKikimrSchemeOp::EIndexTypeLocalBloomNgramFilter:
+    case NKikimrSchemeOp::EIndexTypeLocalMinMax:
+    case NKikimrSchemeOp::EIndexTypeLocalCountMinSketch:
+        return false;
+    default:
+        return true;
+    }
 }
 
 namespace NFulltext {

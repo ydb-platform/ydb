@@ -15,6 +15,7 @@ namespace NKikimr::NBlobDepot {
             record.MoveToTrash(this, it->second);
             records.insert(&record);
             InFlightTrashSize -= it->second.BlobSize();
+            HotBytesPendingTrashCommit -= it->second.BlobSize();
             AllInFlightTrashBlobs.erase(it->second);
         }
         InFlightTrashBlobs.erase(first, last);
@@ -25,12 +26,18 @@ namespace NKikimr::NBlobDepot {
 
         auto [s3first, s3last] = InFlightTrashS3.equal_range(cookie);
         for (auto it = s3first; it != s3last; ++it) {
-            Self->S3Manager->AddTrashToCollect(it->second);
-            InFlightTrashSize -= it->second.Len;
+            const auto& [locator, watchForLatePut] = it->second;
+            if (watchForLatePut) {
+                Self->S3Manager->RunPutProbe();
+            }
+            Self->S3Manager->AddTrashToCollect(locator);
+            InFlightTrashSize -= locator.Len;
         }
         InFlightTrashS3.erase(s3first, s3last);
 
         Self->TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_IN_FLIGHT_TRASH_SIZE] = InFlightTrashSize;
+        Self->ScheduleHotWriteAdmission();
+        Self->S3Manager->MaybeScheduleCooling();
     }
 
     void TData::HandleTrash(TRecordsPerChannelGroup& record) {
@@ -97,13 +104,9 @@ namespace NKikimr::NBlobDepot {
 
         if (TGenStep(leastExpectedBlobId) <= nextGenStep) {
             // remove invalidated step from allocations
-            auto blobSeqId = TBlobSeqId::FromSequentalNumber(record.Channel, generation, channel.NextBlobSeqId);
+            const auto blobSeqId = TBlobSeqId::FromSequentalNumber(record.Channel, generation, channel.NextBlobSeqId);
             Y_ABORT_UNLESS(record.LastConfirmedGenStep < TGenStep(blobSeqId));
-            if (blobSeqId.Step <= invalidatedStep) {
-                blobSeqId.Step = invalidatedStep + 1;
-                blobSeqId.Index = 0;
-                channel.NextBlobSeqId = blobSeqId.ToSequentialNumber();
-            }
+            channel.AdvanceNextBlobSeqId(generation, invalidatedStep);
 
             // recalculate least expected blob id -- it may change if the given id set was empty
             leastExpectedBlobId = channel.GetLeastExpectedBlobId(generation);
@@ -310,6 +313,11 @@ namespace NKikimr::NBlobDepot {
         TrimChannelHistory(channel, groupId, std::move(trashDeleted));
         TRecordsPerChannelGroup& record = GetRecordsPerChannelGroup(channel, groupId);
         record.ClearInFlight(this);
+
+        if (Self->MoveData.Phase == TMoveDataState::EPhase::CheckingTrash &&
+                Self->MoveData.Groups.contains(groupId)) {
+            Self->CheckTrash();
+        }
     }
 
     void TData::CollectTrashByHardBarrier(ui8 channel, ui32 groupId, TGenStep hardGenStep,
@@ -324,6 +332,11 @@ namespace NKikimr::NBlobDepot {
         TRecordsPerChannelGroup& record = GetRecordsPerChannelGroup(channel, groupId);
         record.HardGenStep = hardGenStep;
         record.ClearInFlight(this);
+
+        if (Self->MoveData.Phase == TMoveDataState::EPhase::CheckingTrash &&
+                Self->MoveData.Groups.contains(groupId)) {
+            Self->CheckTrash();
+        }
     }
 
     void TData::TrimChannelHistory(ui8 channel, ui32 groupId, std::vector<TLogoBlobID> trashDeleted) {

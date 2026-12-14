@@ -1,6 +1,8 @@
 #include "hive_impl.h"
 #include "hive_log.h"
 
+#include <ydb/core/base/tabletid.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::HIVE
 
 namespace NKikimr {
@@ -11,6 +13,7 @@ class TTxCreateTablet : public TTransactionBase<THive> {
     const ui64 OwnerId;
     const ui64 OwnerIdx;
     const TTabletTypes::EType TabletType;
+    const TBridgePileId BackupPileId;
 
     const TActorId Sender;
     const ui64 Cookie;
@@ -31,6 +34,7 @@ class TTxCreateTablet : public TTransactionBase<THive> {
     NKikimrHive::TForwardRequest ForwardRequest;
 
     NKikimrHive::EBalancerPolicy BalancerPolicy;
+    bool IsBackup = false;
 
     TSideEffects SideEffects;
 
@@ -41,6 +45,7 @@ public:
         , OwnerId(RequestData.GetOwner())
         , OwnerIdx(RequestData.GetOwnerIdx())
         , TabletType((TTabletTypes::EType)RequestData.GetTabletType())
+        , BackupPileId(TBridgePileId::FromProto(&RequestData, &NKikimrHive::TEvCreateTablet::GetBackupPileId))
         , Sender(sender)
         , Cookie(cookie)
         , TabletId(0)
@@ -50,6 +55,7 @@ public:
         , AllowedDomains(RequestData.GetAllowedDomains().begin(), RequestData.GetAllowedDomains().end())
         , BootMode(RequestData.GetTabletBootMode())
         , BalancerPolicy(RequestData.GetBalancerPolicy())
+        , IsBackup(RequestData.GetIsBackup())
     {
         const ui32 allowedNodeIdsSize = RequestData.AllowedNodeIDsSize();
         AllowedNodeIds.reserve(allowedNodeIdsSize);
@@ -126,7 +132,9 @@ public:
 
         if (newChannels.any()) {
             tablet.ChannelProfileNewGroup |= newChannels;
-            tablet.State = ETabletState::GroupAssignment;
+            if (tablet.IsReadyToReassignTablet()) {
+                tablet.State = ETabletState::GroupAssignment;
+            }
             tablet.ChannelProfileReassignReason = NKikimrHive::TEvReassignTablet::HIVE_REASSIGN_REASON_NO;
             tablet.BoundChannels = BoundChannels;
             for (auto& bind : tablet.BoundChannels) {
@@ -203,6 +211,18 @@ public:
             {"request", RequestData.ShortDebugString()});
         SideEffects.Reset(Self->SelfId());
         ErrorReason = NKikimrHive::ERROR_REASON_UNKNOWN;
+        if (BackupPileId) {
+            if (OwnerId != MakeBSControllerID() || TabletType != TTabletTypes::BlobDepot || Self->AreWeSubDomainHive() ||
+                    !RequestData.GetBackupPileAddedGeneration() || !FollowerGroups.empty()) {
+                ErrorReason = NKikimrHive::ERROR_REASON_INVALID_ARGUMENTS;
+                ReplyToSender(NKikimrProto::ERROR);
+                return true;
+            }
+            if (!Self->FindBackupPile(BackupPileId, RequestData.GetBackupPileAddedGeneration())) {
+                ReplyToSender(NKikimrProto::NOTREADY);
+                return true;
+            }
+        }
         for (const auto& domain : AllowedDomains) {
             if (!Self->SeenDomain(domain)) {
                 ++Self->ConfigurationGeneration;
@@ -232,6 +252,12 @@ public:
                     // make sure tablet type matches the requested one
                     TTabletTypes::EType existingTabletType = tablet->Type;
                     TabletId = tabletId;
+                    if (tablet->NodeFilter.BackupPileId != BackupPileId || tablet->NodeFilter.BackupPileAddedGeneration !=
+                            RequestData.GetBackupPileAddedGeneration()) {
+                        ErrorReason = NKikimrHive::ERROR_REASON_INVALID_ARGUMENTS;
+                        ReplyToSender(NKikimrProto::ERROR);
+                        return true;
+                    }
                     if (existingTabletType != TabletType || tablet->SeizedByChild) {
                         if (tablet->SeizedByChild) {
                             YDB_LOG_WARN("THive::TTxCreateTablet::Execute existing tablet seized by child, operation postponed",
@@ -262,9 +288,9 @@ public:
                     if (BootMode == NKikimrHive::TABLET_BOOT_MODE_EXTERNAL) {
                         // Make sure any running tablets are stopped
                         for (TFollowerTabletInfo& follower : tablet->Followers) {
-                            follower.InitiateStop(SideEffects);
+                            follower.InitiateStop(SideEffects, EHiveEventReason::BootingSuppressed);
                         }
-                        tablet->InitiateStop(SideEffects);
+                        tablet->InitiateStop(SideEffects, EHiveEventReason::BootingSuppressed);
                     }
 
                     if (tablet->State == ETabletState::StoppingInGroupAssignment) {
@@ -287,6 +313,12 @@ public:
                     db.Table<Schema::Tablet>().Key(TabletId).Update<Schema::Tablet::BootMode>(BootMode);
                     tablet->BalancerPolicy = BalancerPolicy;
                     db.Table<Schema::Tablet>().Key(TabletId).Update<Schema::Tablet::BalancerPolicy>(BalancerPolicy);
+                    if (RequestData.HasIsBackup()) {
+                        tablet->IsBackup = IsBackup;
+                        db.Table<Schema::Tablet>().Key(TabletId).Update<Schema::Tablet::IsBackup>(IsBackup);
+                    }
+                    // allowed nodes and balancer policy decide whether the tablet is balanced between data centers
+                    Self->UpdateTabletCountedForDataCenterBalance(*tablet);
 
                     UpdateChannelsBinding(*tablet, db);
 
@@ -394,6 +426,8 @@ public:
         tablet.ActorsToNotify.push_back(Sender);
         tablet.NodeFilter.AllowedNodes = AllowedNodeIds;
         tablet.NodeFilter.AllowedDataCenters = AllowedDataCenterIds;
+        tablet.NodeFilter.BackupPileId = BackupPileId;
+        tablet.NodeFilter.BackupPileAddedGeneration = RequestData.GetBackupPileAddedGeneration();
         tablet.Owner = ownerIdx;
         tablet.DataCentersPreference = DataCentersPreference;
         tablet.BootMode = BootMode;
@@ -401,11 +435,14 @@ public:
         tablet.AssignDomains(ObjectDomain, AllowedDomains);
         tablet.Statistics.SetLastAliveTimestamp(now.MilliSeconds());
         tablet.BalancerPolicy = BalancerPolicy;
+        tablet.IsBackup = IsBackup;
+        Self->RecordTabletEvent(tablet, EHiveEventType::Created, EHiveEventReason::OwnerRequest,
+            TStringBuilder() << "type=" << TTabletTypes::TypeToStr(tablet.Type) << " channels=" << BoundChannels.size());
 
         TDomainInfo* domain = Self->FindDomain(ObjectDomain);
         if (domain && domain->Stopped) {
             tablet.State = ETabletState::Stopped;
-            tablet.BecomeStopped();
+            tablet.BecomeStopped(EHiveEventReason::TenantStopped);
             tablet.StoppedByTenant = true;
         }
 
@@ -416,6 +453,8 @@ public:
                                                         NIceDb::TUpdate<Schema::Tablet::State>(tablet.State),
                                                         NIceDb::TUpdate<Schema::Tablet::ActorsToNotify>(TVector<TActorId>(1, Sender)),
                                                         NIceDb::TUpdate<Schema::Tablet::AllowedNodes>(tablet.NodeFilter.AllowedNodes),
+                                                        NIceDb::TUpdate<Schema::Tablet::BackupPileId>(BackupPileId.GetLocalDb()),
+                                                        NIceDb::TUpdate<Schema::Tablet::BackupPileAddedGeneration>(tablet.NodeFilter.BackupPileAddedGeneration),
                                                         NIceDb::TUpdate<Schema::Tablet::NewAllowedDataCenterIds>(tablet.NodeFilter.AllowedDataCenters),
                                                         NIceDb::TUpdate<Schema::Tablet::DataCentersPreference>(tablet.DataCentersPreference),
                                                         NIceDb::TUpdate<Schema::Tablet::AllowedDomains>(AllowedDomains),
@@ -424,7 +463,9 @@ public:
                                                         NIceDb::TUpdate<Schema::Tablet::ObjectDomain>(ObjectDomain),
                                                         NIceDb::TUpdate<Schema::Tablet::Statistics>(tablet.Statistics),
                                                         NIceDb::TUpdate<Schema::Tablet::BalancerPolicy>(tablet.BalancerPolicy),
-                                                        NIceDb::TUpdate<Schema::Tablet::StoppedByTenant>(tablet.StoppedByTenant));
+                                                        NIceDb::TUpdate<Schema::Tablet::StoppedByTenant>(tablet.StoppedByTenant),
+                                                        NIceDb::TUpdate<Schema::Tablet::IsBackup>(tablet.IsBackup),
+                                                        NIceDb::TUpdate<Schema::Tablet::ConfirmedStorageVersion>(tablet.ConfirmedStorageVersion));
 
         Self->PendingCreateTablets.erase({OwnerId, OwnerIdx});
 
@@ -525,7 +566,7 @@ public:
             {"ownerIdx", ownerIdx},
             {"tabletId", TabletId},
             {"sideEffects", SideEffects});
-        SideEffects.Complete(ctx);
+        SideEffects.Complete(ctx, Self->Requests);
         Self->TabletCounters->Simple()[NHive::COUNTER_SEQUENCE_FREE].Set(Self->Sequencer.FreeSize());
         Self->TabletCounters->Simple()[NHive::COUNTER_SEQUENCE_ALLOCATED].Set(Self->Sequencer.AllocatedSequencesSize());
     }

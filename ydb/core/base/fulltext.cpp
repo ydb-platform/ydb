@@ -1,12 +1,21 @@
 #include "fulltext.h"
 #include "fulltext_query.h"
+#include "fulltext_regex.h"
+#include "superlemmer.h"
 
 #include <contrib/libs/snowball/include/libstemmer.h>
 
+#include <util/charset/unidata.h>
 #include <util/charset/utf8.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/xrange.h>
+#include <util/string/join.h>
+#include <util/string/strip.h>
+#include <util/string/vector.h>
 
 #include <algorithm>
+#include <array>
+#include <memory>
 
 namespace NKikimr::NFulltext {
 
@@ -27,6 +36,8 @@ namespace {
             return Ydb::Table::FulltextIndexSettings::WHITESPACE;
         else if (tokenizer == "standard")
             return Ydb::Table::FulltextIndexSettings::STANDARD;
+        else if (tokenizer == "alphanumeric")
+            return Ydb::Table::FulltextIndexSettings::ALPHANUMERIC;
         else if (tokenizer == "keyword")
             return Ydb::Table::FulltextIndexSettings::KEYWORD;
         else {
@@ -49,6 +60,201 @@ namespace {
             error = TStringBuilder() << "Invalid " << name << ": " << value;
         }
         return result;
+    }
+
+    bool ApplyAnalyzer(const TString& analyzer_, Ydb::Table::FulltextIndexSettings::Analyzers& analyzers, TString& error) {
+        const TString analyzer = to_lower(analyzer_);
+        if (analyzer == "standard") {
+            analyzers.set_tokenizer(Ydb::Table::FulltextIndexSettings::STANDARD);
+            analyzers.set_use_filter_lowercase(true);
+            analyzers.set_use_filter_stopwords(true);
+        } else if (analyzer == "snowball") {
+            analyzers.set_tokenizer(Ydb::Table::FulltextIndexSettings::STANDARD);
+            analyzers.set_use_filter_lowercase(true);
+            analyzers.set_use_filter_stopwords(true);
+            analyzers.set_use_filter_snowball(true);
+        } else if (analyzer == "keyword") {
+            analyzers.set_tokenizer(Ydb::Table::FulltextIndexSettings::KEYWORD);
+        } else {
+            error = TStringBuilder() << "Invalid analyzer: " << analyzer_;
+            return false;
+        }
+        return true;
+    }
+
+    const THashSet<TStringBuf>* GetStopwords(const TString& language) {
+        static const THashSet<TStringBuf> English = {
+            "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "if", "in", "into", "is", "it",
+            "no", "not", "of", "on", "or", "such", "that", "the", "their", "then", "there", "these", "they",
+            "this", "to", "was", "will", "with"
+        };
+        static const THashSet<TStringBuf> Russian = {
+            "а", "без", "более", "бы", "был", "была", "были", "было", "быть", "в", "вам", "вас", "весь",
+            "во", "вот", "все", "всего", "всех", "вы", "где", "да", "даже", "для", "до", "его", "ее", "если",
+            "есть", "еще", "же", "за", "здесь", "и", "из", "или", "им", "их", "к", "как", "ко", "когда",
+            "кто", "ли", "либо", "мне", "может", "мы", "на", "надо", "наш", "не", "него", "нее", "нет", "ни",
+            "них", "но", "ну", "о", "об", "однако", "он", "она", "они", "оно", "от", "очень", "по", "под",
+            "при", "с", "со", "так", "также", "такой", "там", "те", "тем", "то", "того", "тоже", "той", "только",
+            "том", "ты", "у", "уже", "хотя", "чего", "чей", "чем", "что", "чтобы", "чье", "чья", "эта", "эти", "это", "я"
+        };
+
+        if (language == "english") {
+            return &English;
+        }
+        if (language == "russian") {
+            return &Russian;
+        }
+        return nullptr;
+    }
+
+    TVector<TString> ParseLanguages(const TString& value) {
+        TVector<TString> languages;
+        THashSet<TString> seen;
+
+        for (TString language : SplitString(value, ",")) {
+            language = StripString(language);
+            if (seen.insert(language).second) {
+                languages.push_back(std::move(language));
+            }
+        }
+
+        return languages;
+    }
+
+    enum class ELanguageScript : ui8 {
+        Armenian,
+        Cyrillic,
+        Greek,
+        Hebrew,
+        Latin,
+        Tamil,
+    };
+
+    constexpr ui32 ScriptBit(ELanguageScript script) {
+        return 1u << static_cast<ui8>(script);
+    }
+
+    std::optional<ui32> GetSnowballLanguageScripts(const TString& language) {
+        if (language == "armenian") {
+            return ScriptBit(ELanguageScript::Armenian);
+        }
+        if (language == "english") {
+            return ScriptBit(ELanguageScript::Latin);
+        }
+        if (language == "greek") {
+            return ScriptBit(ELanguageScript::Greek);
+        }
+        if (language == "russian") {
+            return ScriptBit(ELanguageScript::Cyrillic);
+        }
+        if (language == "tamil") {
+            return ScriptBit(ELanguageScript::Tamil);
+        }
+        if (language == "yiddish") {
+            return ScriptBit(ELanguageScript::Hebrew);
+        }
+        return std::nullopt;
+    }
+
+    std::optional<ELanguageScript> GetCharacterScript(wchar32 c) {
+        if (c >= 0x0530 && c <= 0x058F) {
+            return ELanguageScript::Armenian;
+        }
+        if ((c >= 0x0370 && c <= 0x03FF) || (c >= 0x1F00 && c <= 0x1FFF)) {
+            return ELanguageScript::Greek;
+        }
+        if ((c >= 0x0590 && c <= 0x05FF) || (c >= 0xFB1D && c <= 0xFB4F)) {
+            return ELanguageScript::Hebrew;
+        }
+        if ((c >= 0x0041 && c <= 0x005A) || (c >= 0x0061 && c <= 0x007A) ||
+            (c >= 0x00C0 && c <= 0x024F) || (c >= 0x1E00 && c <= 0x1EFF) ||
+            (c >= 0x2C60 && c <= 0x2C7F) || (c >= 0xA720 && c <= 0xA7FF) ||
+            (c >= 0xAB30 && c <= 0xAB6F))
+        {
+            return ELanguageScript::Latin;
+        }
+        if ((c >= 0x0400 && c <= 0x052F) || (c >= 0x1C80 && c <= 0x1C8F) ||
+            (c >= 0x2DE0 && c <= 0x2DFF) || (c >= 0xA640 && c <= 0xA69F))
+        {
+            return ELanguageScript::Cyrillic;
+        }
+        if (c >= 0x0B80 && c <= 0x0BFF) {
+            return ELanguageScript::Tamil;
+        }
+        return std::nullopt;
+    }
+
+    std::optional<ELanguageScript> DetectWordScript(const TString& word) {
+        const unsigned char* ptr = reinterpret_cast<const unsigned char*>(word.data());
+        const unsigned char* end = ptr + word.size();
+        while (ptr < end) {
+            wchar32 symbol;
+            size_t symbolBytes = 0;
+            if (SafeReadUTF8Char(symbol, symbolBytes, ptr, end) != RECODE_OK) {
+                return std::nullopt;
+            }
+            if (const auto script = GetCharacterScript(symbol)) {
+                return script;
+            }
+            ptr += symbolBytes;
+        }
+        return std::nullopt;
+    }
+
+    struct TSnowballStemmerDeleter {
+        void operator()(sb_stemmer* stemmer) const {
+            sb_stemmer_delete(stemmer);
+        }
+    };
+
+    using TSnowballStemmerPtr = std::unique_ptr<sb_stemmer, TSnowballStemmerDeleter>;
+
+    struct TSnowballStemmer {
+        TString Language;
+        ui32 Scripts;
+        TSnowballStemmerPtr Stemmer;
+    };
+
+    TSnowballStemmerPtr MakeSnowballStemmer(const TString& language) {
+        TSnowballStemmerPtr stemmer(sb_stemmer_new(language.c_str(), nullptr));
+        if (Y_UNLIKELY(!stemmer)) {
+            ythrow yexception() << "sb_stemmer_new returned nullptr";
+        }
+        return stemmer;
+    }
+
+    TSnowballStemmer& GetSnowballStemmer(const TString& language) {
+        static thread_local std::array<TSnowballStemmer, 6> Stemmers = {{
+            {"armenian", ScriptBit(ELanguageScript::Armenian), MakeSnowballStemmer("armenian")},
+            {"english", ScriptBit(ELanguageScript::Latin), MakeSnowballStemmer("english")},
+            {"greek", ScriptBit(ELanguageScript::Greek), MakeSnowballStemmer("greek")},
+            {"russian", ScriptBit(ELanguageScript::Cyrillic), MakeSnowballStemmer("russian")},
+            {"tamil", ScriptBit(ELanguageScript::Tamil), MakeSnowballStemmer("tamil")},
+            {"yiddish", ScriptBit(ELanguageScript::Hebrew), MakeSnowballStemmer("yiddish")},
+        }};
+
+        const auto stemmer = std::find_if(Stemmers.begin(), Stemmers.end(), [&](const auto& item) {
+            return item.Language == language;
+        });
+        if (stemmer != Stemmers.end()) {
+            return *stemmer;
+        }
+
+        ythrow yexception() << "language is not supported by snowball";
+    }
+
+    void ApplySnowball(sb_stemmer& stemmer, TString& token) {
+        const sb_symbol* stemmed = sb_stemmer_stem(
+            &stemmer,
+            reinterpret_cast<const sb_symbol*>(token.data()),
+            token.size()
+        );
+        if (Y_UNLIKELY(stemmed == nullptr)) {
+            ythrow yexception() << "unable to allocate memory for sb_stemmer_stem result";
+        }
+
+        const size_t resultLength = sb_stemmer_length(&stemmer);
+        token = std::string(reinterpret_cast<const char*>(stemmed), resultLength);
     }
 
     inline bool IsNonStandard(wchar32 c) {
@@ -92,6 +298,301 @@ namespace {
         }
     }
 
+    // --- Lucene StandardTokenizer character classification (UAX#29-based) ---
+
+    inline bool IsHangulScript(wchar32 c) {
+        return IsHangulLeading(c) || IsHangulVowel(c) || IsHangulTrailing(c)
+            || (c >= 0xAC00 && c <= 0xD7A3)     // Hangul Syllables
+            || (c >= 0x3130 && c <= 0x318F)     // Hangul Compatibility Jamo
+            || (c >= 0xA960 && c <= 0xA97F)     // Hangul Jamo Extended-A
+            || (c >= 0xD7B0 && c <= 0xD7FF);    // Hangul Jamo Extended-B
+    }
+
+    inline bool IsSouthEastAsian(wchar32 c) {
+        // LB:Complex_Context — Thai, Lao, Myanmar, Khmer
+        return (c >= 0x0E01 && c <= 0x0E5B)     // Thai
+            || (c >= 0x0E81 && c <= 0x0EDF)     // Lao
+            || (c >= 0x1000 && c <= 0x109F)     // Myanmar
+            || (c >= 0x1780 && c <= 0x17FF)     // Khmer
+            || (c >= 0x19E0 && c <= 0x19FF)     // Khmer Symbols
+            || (c >= 0xAA60 && c <= 0xAA7F)     // Myanmar Extended-A
+            || (c >= 0xA9E0 && c <= 0xA9FF);    // Myanmar Extended-B
+    }
+
+    inline bool IsExtendNumLet(wchar32 c) {
+        // WB:ExtendNumLet — Pc (Connector_Punctuation) category
+        return c == '_'
+            || c == 0x203F || c == 0x2040 || c == 0x2054
+            || c == 0xFE33 || c == 0xFE34
+            || (c >= 0xFE4D && c <= 0xFE4F)
+            || c == 0xFF3F;
+    }
+
+    inline bool IsExtendOrFormat(wchar32 c) {
+        // WB:Extend + WB:Format + ZWJ — transparent inside tokens
+        return IsJoinCntrl(c) || IsCombining(c) || IsFormatCntrl(c) || c == 0x200D;
+    }
+
+    inline bool IsMidLetterChar(wchar32 c) {
+        // WB:MidLetter ∪ WB:MidNumLet ∪ WB:SingleQuote (valid between letters)
+        switch (c) {
+            case 0x0027: // APOSTROPHE
+            case 0x002E: // FULL STOP
+            case 0x003A: // COLON
+            case 0x00B7: // MIDDLE DOT
+            case 0x0387: // GREEK ANO TELEIA
+            case 0x05F4: // HEBREW PUNCTUATION GERSHAYIM
+            case 0x2018: // LEFT SINGLE QUOTATION MARK
+            case 0x2019: // RIGHT SINGLE QUOTATION MARK
+            case 0x2024: // ONE DOT LEADER
+            case 0x2027: // HYPHENATION POINT
+            case 0xFE13: // PRESENTATION FORM FOR VERTICAL COLON
+            case 0xFE52: // SMALL FULL STOP
+            case 0xFE55: // SMALL COLON
+            case 0xFF07: // FULLWIDTH APOSTROPHE
+            case 0xFF0E: // FULLWIDTH FULL STOP
+            case 0xFF1A: // FULLWIDTH COLON
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    inline bool IsMidNumberChar(wchar32 c) {
+        // WB:MidNum ∪ WB:MidNumLet ∪ WB:SingleQuote (valid between digits)
+        switch (c) {
+            case 0x0027: // APOSTROPHE
+            case 0x002C: // COMMA
+            case 0x002E: // FULL STOP
+            case 0x003B: // SEMICOLON
+            case 0x037E: // GREEK QUESTION MARK
+            case 0x0589: // ARMENIAN FULL STOP
+            case 0x060C: // ARABIC COMMA
+            case 0x060D: // ARABIC DATE SEPARATOR
+            case 0x066C: // ARABIC THOUSANDS SEPARATOR
+            case 0x07F8: // NKO COMMA
+            case 0x2018: // LEFT SINGLE QUOTATION MARK
+            case 0x2019: // RIGHT SINGLE QUOTATION MARK
+            case 0x2024: // ONE DOT LEADER
+            case 0x2044: // FRACTION SLASH
+            case 0xFE10: // PRESENTATION FORM FOR VERTICAL COMMA
+            case 0xFE50: // SMALL COMMA
+            case 0xFE52: // SMALL FULL STOP
+            case 0xFF07: // FULLWIDTH APOSTROPHE
+            case 0xFF0C: // FULLWIDTH COMMA
+            case 0xFF0E: // FULLWIDTH FULL STOP
+            case 0xFF1B: // FULLWIDTH SEMICOLON
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    inline bool IsHebrew(wchar32 c) {
+        return c >= 0x0590 && c <= 0x05FF; // Primary Hebrew Block
+    }
+
+    inline bool IsKatakanaOrSymbol(wchar32 c) {
+        return IsKatakana(c) ||
+            c >= 0x3000 && c <= 0x303F; // CJK Symbols and Punctuation
+    }
+
+    // Alphabetic letter excluding script-specific types handled separately
+    inline bool IsALetter(wchar32 c) {
+        return IsAlphabetic(c)
+            && !IsKatakanaOrSymbol(c) && !IsHiragana(c) && !IsIdeographic(c)
+            && !IsHangulScript(c) && !IsSouthEastAsian(c);
+    }
+
+    // Simplified Lucene StandardTokenizer (UAX#29 word break rules).
+    // Token types: ALPHANUM (letters+digits with mid-connectors), NUM (digits),
+    //   KATAKANA (sequences), HANGUL (sequences), IDEOGRAPHIC (single),
+    //   HIRAGANA (single), SOUTHEAST_ASIAN (sequences).
+    // Emoji sequences are not tokenized (skipped).
+    void TokenizeStandard(const TStringBuf text, TVector<TString>& tokens, const std::unordered_set<wchar32>& ignoredDelimiter) {
+        const ui8* p = (const ui8*)text.data();
+        const ui8* end = p + text.size();
+
+        auto tryRead = [&](const ui8* at, wchar32& c, size_t& n) -> bool {
+            if (at >= end) {
+                return false;
+            }
+            return SafeReadUTF8Char(c, n, at, end) == RECODE_OK;
+        };
+
+        auto isLetter = [&](wchar32 c) {
+            return IsALetter(c) || !ignoredDelimiter.empty() && ignoredDelimiter.contains(c);
+        };
+
+        wchar32 c;
+        size_t n;
+
+        auto trySingleChar = [&](auto check) {
+            if (check(c)) {
+                const ui8* s = p;
+                p += n;
+                while (tryRead(p, c, n) && IsExtendOrFormat(c)) {
+                    p += n;
+                }
+                tokens.emplace_back((const char*)s, p - s);
+                return true;
+            }
+            return false;
+        };
+
+        auto tryMultiChar = [&](auto check) {
+            if (check(c)) {
+                const ui8* s = p;
+                p += n;
+                while (tryRead(p, c, n) && (check(c) || IsExtendOrFormat(c))) {
+                    p += n;
+                }
+                tokens.emplace_back((const char*)s, p - s);
+                return true;
+            }
+            return false;
+        };
+
+        while (p < end) {
+            if (!tryRead(p, c, n)) {
+                tokens.clear();
+                return;
+            }
+            if (IsExtendOrFormat(c)) {
+                p += n;
+                continue;
+            }
+
+            // Alphanumeric token (with mid-letter/mid-number connectors)
+            if (isLetter(c) || IsDecdigit(c) || IsExtendNumLet(c)) {
+                enum EPrev { LETTER, DIGIT, NEITHER, MID_LETTER, MID_DIGIT, HEBREW };
+                const ui8* s = p;
+                EPrev prev = IsHebrew(c) ? HEBREW : isLetter(c) ? LETTER : IsDecdigit(c) ? DIGIT : NEITHER;
+                bool hasContent = (prev != NEITHER);
+                bool joined = false;
+                p += n;
+                const ui8* safeEnd = p;
+
+                while (p < end) {
+                    if (!tryRead(p, c, n)) {
+                        tokens.clear();
+                        return;
+                    }
+                    if (IsExtendOrFormat(c)) {
+                        p += n;
+                        safeEnd = p;
+                        joined = c == 0x200D; // ZWJ
+                        continue;
+                    }
+                    if (isLetter(c)) {
+                        p += n;
+                        prev = IsHebrew(c) ? HEBREW : LETTER;
+                        safeEnd = p;
+                        hasContent = true;
+                    } else if (prev == HEBREW && c == '\'') {
+                        p += n;
+                        safeEnd = p;
+                        prev = LETTER;
+                    } else if (prev == HEBREW && c == '\"') {
+                        size_t n2;
+                        if (tryRead(p + n, c, n2) && IsHebrew(c)) {
+                            p += n + n2;
+                            safeEnd = p;
+                        }
+                        prev = LETTER;
+                    } else if (IsDecdigit(c)) {
+                        p += n;
+                        prev = DIGIT;
+                        safeEnd = p;
+                        hasContent = true;
+                    } else if (IsExtendNumLet(c)) {
+                        p += n;
+                        safeEnd = p;
+                        if (prev == DIGIT) {
+                            prev = MID_DIGIT;
+                        } else if (prev == LETTER) {
+                            prev = MID_LETTER;
+                        }
+                    } else if (prev != HEBREW && prev != LETTER && prev != DIGIT && IsKatakanaOrSymbol(c)) {
+                        p += n;
+                        safeEnd = p;
+                        prev = NEITHER;
+                        hasContent = true;
+                    } else if ((prev == LETTER || prev == MID_LETTER) && IsMidLetterChar(c)) {
+                        // Lookahead past connector + extend/format chars
+                        const ui8* q = p + n;
+                        wchar32 c2;
+                        size_t n2;
+                        while (tryRead(q, c2, n2) && IsExtendOrFormat(c2)) {
+                            q += n2;
+                        }
+                        if (tryRead(q, c2, n2) && isLetter(c2)) {
+                            p = q + n2;
+                            prev = LETTER;
+                            safeEnd = p;
+                        } else {
+                            break;
+                        }
+                    } else if ((prev == DIGIT || prev == MID_DIGIT) && IsMidNumberChar(c)) {
+                        const ui8* q = p + n;
+                        wchar32 c2;
+                        size_t n2;
+                        while (tryRead(q, c2, n2) && IsExtendOrFormat(c2)) {
+                            q += n2;
+                        }
+                        if (tryRead(q, c2, n2) && IsDecdigit(c2)) {
+                            p = q + n2;
+                            prev = DIGIT;
+                            safeEnd = p;
+                        } else {
+                            break;
+                        }
+                    } else if (joined && !IsWhitespace(c)) {
+                        p += n;
+                        safeEnd = p;
+                    } else {
+                        break;
+                    }
+                    joined = false;
+                }
+
+                if (hasContent) {
+                    tokens.emplace_back((const char*)s, safeEnd - s);
+                }
+                p = safeEnd;
+                continue;
+            }
+
+            // Single-character token types
+            if (trySingleChar(IsIdeographic)) {
+                continue;
+            }
+            if (trySingleChar(IsHiragana)) {
+                continue;
+            }
+
+            // Sequence token types
+            if (IsKatakanaOrSymbol(c)) {
+                const ui8* s = p;
+                p += n;
+                while (tryRead(p, c, n) && (IsKatakanaOrSymbol(c) || IsExtendOrFormat(c) || IsExtendNumLet(c))) {
+                    p += n;
+                }
+                tokens.emplace_back((const char*)s, p - s);
+                continue;
+            }
+            if (tryMultiChar(IsHangulScript)) {
+                continue;
+            }
+            if (tryMultiChar(IsSouthEastAsian)) {
+                continue;
+            }
+
+            // Other characters (whitespace, punctuation, emoji, etc.) — skip
+            p += n;
+        }
+    }
+
     TVector<TString> Tokenize(const TStringBuf text, const Ydb::Table::FulltextIndexSettings::Tokenizer& tokenizer, const std::unordered_set<wchar32> ignoredDelimiter) {
         TVector<TString> tokens;
         switch (tokenizer) {
@@ -102,12 +603,15 @@ namespace {
                         : IsWhitespace(c);
                 });
                 break;
-            case Ydb::Table::FulltextIndexSettings::STANDARD:
+            case Ydb::Table::FulltextIndexSettings::ALPHANUMERIC:
                 Tokenize(text, tokens, [&ignoredDelimiter](const wchar32 c) {
                     return !ignoredDelimiter.empty() && ignoredDelimiter.contains(c)
                         ? false
                         : IsNonStandard(c);
                 });
+                break;
+            case Ydb::Table::FulltextIndexSettings::STANDARD:
+                TokenizeStandard(text, tokens, ignoredDelimiter);
                 break;
             case Ydb::Table::FulltextIndexSettings::KEYWORD:
                 if (UTF8Detect(text) != NotUTF8) {
@@ -139,12 +643,37 @@ namespace {
         return length;
     }
 
+    bool HasUncertainHebrewPrefix(TStringBuf text) {
+        const auto* ptr = reinterpret_cast<const unsigned char*>(text.data());
+        const auto* end = ptr + text.size();
+        while (ptr < end) {
+            wchar32 symbol;
+            size_t bytes = 0;
+            if (SafeReadUTF8Char(symbol, bytes, ptr, end) != RECODE_OK) {
+                return false;
+            }
+            if (IsHebrew(symbol)) {
+                return true;
+            }
+            if (IsALetter(symbol) || IsDecdigit(symbol) || (IsWhitespace(symbol) && !IsKatakanaOrSymbol(symbol))) {
+                return false;
+            }
+            ptr += bytes;
+        }
+        return false;
+    }
+
     bool ValidateSettings(const Ydb::Table::FulltextIndexSettings::Analyzers& settings, TString& error) {
         if (!settings.has_tokenizer() || settings.tokenizer() == Ydb::Table::FulltextIndexSettings::TOKENIZER_UNSPECIFIED) {
             error = "tokenizer should be set";
             return false;
         }
 
+        if (settings.use_filter_snowball() && settings.use_filter_superlemmer()) {
+            error = "cannot set use_filter_snowball and use_filter_superlemmer at the same time";
+            return false;
+        }
+        const auto languages = ParseLanguages(settings.language());
         if (settings.use_filter_snowball()) {
             if (settings.use_filter_ngram() || settings.use_filter_edge_ngram()) {
                 error = "cannot set use_filter_snowball with use_filter_ngram or use_filter_edge_ngram at the same time";
@@ -156,27 +685,59 @@ namespace {
                 return false;
             }
 
-            bool supportedLanguage = false;
-            for (auto ptr = sb_stemmer_list(); *ptr != nullptr; ++ptr) {
-                if (settings.language() == *ptr) {
-                    supportedLanguage = true;
-                    break;
+            ui32 scripts = 0;
+            for (const auto& language : languages) {
+                const auto languageScripts = GetSnowballLanguageScripts(language);
+                if (!languageScripts) {
+                    error = "language is not supported by snowball";
+                    return false;
                 }
+                if (scripts & *languageScripts) {
+                    error = "snowball cannot detect a word language when configured languages use the same script";
+                    return false;
+                }
+                scripts |= *languageScripts;
             }
-            if (!supportedLanguage) {
-                error = "language is not supported by snowball";
+        }
+
+        if (settings.use_filter_superlemmer()) {
+            if (settings.use_filter_ngram() || settings.use_filter_edge_ngram()) {
+                error = "cannot set use_filter_superlemmer with use_filter_ngram or use_filter_edge_ngram at the same time";
                 return false;
             }
-        } else if (settings.has_language()) {
+
+            if (!settings.has_language()) {
+                error = "language required when use_filter_superlemmer is set";
+                return false;
+            }
+
+            for (const auto& language : languages) {
+                if (!IsSuperLemmerSupportedLanguage(language)) {
+                    error = "language is not supported by superlemmer";
+                    return false;
+                }
+            }
+        }
+
+        if (settings.has_language() && !settings.use_filter_snowball() && !settings.use_filter_superlemmer()) {
             // Currently, language is only used for stemming (use_filter_snowball).
             // In the future, it may be used for other language-sensitive operations (e.g., stopword filtering).
-            error = "language setting is only supported with use_filter_snowball at present; other uses may be supported in the future";
+            error = "language setting is only supported with use_filter_snowball or use_filter_superlemmer at present; other uses may be supported in the future";
             return false;
         }
 
         if (settings.use_filter_stopwords()) {
-            error = "Unsupported use_filter_stopwords setting";
-            return false;
+            auto stopWordsLanguages = languages;
+            if (stopWordsLanguages.size() == 0) {
+                stopWordsLanguages.push_back("english");
+            }
+
+            for (const auto& language : stopWordsLanguages) {
+                if (!GetStopwords(language)) {
+                    error = "language is not supported by stopword filter";
+                    return false;
+                }
+            }
         }
 
         if (settings.use_filter_ngram() || settings.use_filter_edge_ngram()) {
@@ -252,14 +813,14 @@ void BuildNgrams(const TString& token, size_t lengthMin, size_t lengthMax, bool 
     while (ngram_begin_ptr < end) {
         const unsigned char* ngram_end_ptr = ngram_begin_ptr;
         size_t ngram_length = 0;
-        while (ngram_end_ptr < end) {
+        while (ngram_end_ptr < end && ngram_length < lengthMax) {
             if (SafeReadUTF8Char(symbol, symbolBytes, ngram_end_ptr, end) != RECODE_OK) {
                 Y_ASSERT(false); // should already be validated during tokenization
                 return;
             }
             ngram_length++;
             ngram_end_ptr += symbolBytes;
-            if (lengthMin <= ngram_length && ngram_length <= lengthMax) {
+            if (lengthMin <= ngram_length) {
                 ngrams.emplace_back((const char*)ngram_begin_ptr, ngram_end_ptr - ngram_begin_ptr);
             }
         }
@@ -286,11 +847,30 @@ Ydb::Table::FulltextIndexSettings::Analyzers GetAnalyzersForQuery(Ydb::Table::Fu
 
 TVector<TString> Analyze(const TStringBuf text, const Ydb::Table::FulltextIndexSettings::Analyzers& settings, const std::unordered_set<wchar32>& ignoredDelimiters) {
     TVector<TString> tokens = Tokenize(text, settings.tokenizer(), ignoredDelimiters);
+    const auto languages = ParseLanguages(settings.language());
 
     if (settings.use_filter_lowercase()) {
         for (auto i : xrange(tokens.size())) {
             tokens[i] = ToLowerUTF8(tokens[i]);
         }
+    }
+
+    if (settings.use_filter_stopwords()) {
+        auto stopWordsLanguages = languages;
+        if (stopWordsLanguages.size() == 0) {
+            stopWordsLanguages.push_back("english");
+        }
+        tokens.erase(std::remove_if(tokens.begin(), tokens.end(), [&](const TString& token) {
+            const TString lowerToken = ToLowerUTF8(token);
+            for (const auto& language : stopWordsLanguages) {
+                const THashSet<TStringBuf>* stopwords = GetStopwords(language);
+                Y_ENSURE(stopwords);
+                if (stopwords->contains(lowerToken)) {
+                    return true;
+                }
+            }
+            return false;
+        }), tokens.end());
     }
 
     if (settings.use_filter_length() && (settings.has_filter_length_min() || settings.has_filter_length_max())) {
@@ -307,24 +887,37 @@ TVector<TString> Analyze(const TStringBuf text, const Ydb::Table::FulltextIndexS
     }
 
     if (settings.use_filter_snowball()) {
-        struct sb_stemmer* stemmer = sb_stemmer_new(settings.language().c_str(), nullptr);
-        if (Y_UNLIKELY(stemmer == nullptr)) {
-            ythrow yexception() << "sb_stemmer_new returned nullptr";
-        }
-        Y_DEFER { sb_stemmer_delete(stemmer); };
-
-        for (auto& token : tokens) {
-            const sb_symbol* stemmed = sb_stemmer_stem(
-                stemmer,
-                reinterpret_cast<const sb_symbol*>(token.data()),
-                token.size()
-            );
-            if (Y_UNLIKELY(stemmed == nullptr)) {
-                ythrow yexception() << "unable to allocate memory for sb_stemmer_stem result";
+        Y_ENSURE(settings.has_language());
+        if (languages.size() == 1) {
+            auto& stemmer = GetSnowballStemmer(languages.front());
+            for (auto& token : tokens) {
+                ApplySnowball(*stemmer.Stemmer, token);
+            }
+        } else {
+            TVector<TSnowballStemmer*> selectedStemmers;
+            selectedStemmers.reserve(languages.size());
+            for (const auto& language : languages) {
+                selectedStemmers.push_back(&GetSnowballStemmer(language));
             }
 
-            const size_t resultLength = sb_stemmer_length(stemmer);
-            token = std::string(reinterpret_cast<const char*>(stemmed), resultLength);
+            for (auto& token : tokens) {
+                const auto script = DetectWordScript(token);
+                if (!script) {
+                    continue;
+                }
+                const auto stemmer = std::find_if(selectedStemmers.begin(), selectedStemmers.end(), [&](const auto& item) {
+                    return item->Scripts & ScriptBit(*script);
+                });
+                if (stemmer != selectedStemmers.end()) {
+                    ApplySnowball(*(*stemmer)->Stemmer, token);
+                }
+            }
+        }
+    }
+
+    if (settings.use_filter_superlemmer()) {
+        for (auto& token : tokens) {
+            ApplySuperLemmerInplace(settings.language(), token);
         }
     }
 
@@ -364,6 +957,188 @@ TVector<TString> BuildSearchTerms(const TString& query, const Ydb::Table::Fullte
                 break;
             }
         }
+    }
+    return searchTerms;
+}
+
+TVector<TString> BuildStringMatchTerms(TStringBuf text, TStringBuf mode, std::optional<char> escape,
+    const Ydb::Table::FulltextIndexSettings::Analyzers& settings)
+{
+    if (mode == "REGEX") {
+        return BuildRegexCandidates(text, settings).UniqueTerms();
+    }
+    if (mode == "REGEX_EXACT") {
+        return ExactRegexPostingTerms(text, settings);
+    }
+    if (mode == "ILIKE" && !settings.use_filter_lowercase()) {
+        return {};
+    }
+    const bool like = mode == "LIKE" || mode == "ILIKE";
+    const bool contains = mode == "CONTAINS" || mode == "REGEX_LITERAL";
+    const bool startsWithAny = mode == "ENDS_WITH" || contains;
+    const bool endsWithAny = mode == "STARTS_WITH" || contains;
+    Y_ENSURE(like || mode == "EXACT" || startsWithAny || endsWithAny, "Unknown string match mode: " << mode);
+    // Preserve legacy Re2::PatternFromLike's ignored escapes and avoid unsafe
+    // terms from its escaped-backslash and NUL quoting bugs.
+    if (like && escape) {
+        if (*escape == '\0' || *escape == '%' || *escape == '_' || *escape == '\\') {
+            escape.reset();
+        } else if (text.find(TString(1, *escape) + '\\') != TStringBuf::npos ||
+            ((*escape == 'x' || *escape == '0') && text.find('\0') != TStringBuf::npos))
+        {
+            return {};
+        }
+    }
+    const bool ngram = settings.use_filter_ngram() || settings.use_filter_edge_ngram();
+    const bool edge = settings.use_filter_edge_ngram();
+    const bool wholeTokens = !ngram || settings.use_filter_stopwords() || settings.use_filter_length();
+    auto analyzers = GetAnalyzersForQuery(settings);
+    if (wholeTokens) {
+        analyzers.set_use_filter_length(settings.use_filter_length());
+    }
+    TVector<TString> searchTerms;
+    TString literal;
+    bool followsWildcard = startsWithAny;
+
+    auto appendAnalyzed = [&](TStringBuf text) {
+        for (const auto& token : Analyze(text, analyzers)) {
+            if (!ngram) {
+                searchTerms.push_back(token);
+                continue;
+            }
+            const i64 length = GetLengthUTF8(token);
+            if (length >= analyzers.filter_ngram_min_length()) {
+                const size_t upper = std::min(static_cast<i64>(analyzers.filter_ngram_max_length()), length);
+                BuildNgrams(token, upper, upper, edge, searchTerms);
+            }
+        }
+    };
+
+    auto appendLiteral = [&](bool precedesWildcard) {
+        // Hebrew quote lookahead depends on the unknown preceding token state.
+        const bool quotedPrefix = analyzers.tokenizer() == Ydb::Table::FulltextIndexSettings::STANDARD
+            && literal.find_first_of("\"'") != TString::npos && HasUncertainHebrewPrefix(literal);
+        const bool trimStart = followsWildcard && (edge || wholeTokens || quotedPrefix);
+        const bool trimEnd = precedesWildcard && wholeTokens;
+        if (trimStart || trimEnd) {
+            // Prefix grams and whole-token indexes require known token boundaries.
+            const auto* ptr = reinterpret_cast<const unsigned char*>(literal.data());
+            const auto* end = ptr + literal.size();
+            size_t start = trimStart ? literal.size() : 0;
+            size_t finish = trimEnd ? 0 : literal.size();
+            wchar32 previous = 0x200D; // An unknown prefix may end in a ZWJ.
+            TVector<TString> separatorTokens;
+            while (ptr < end) {
+                wchar32 symbol;
+                size_t bytes = 0;
+                if (SafeReadUTF8Char(symbol, bytes, ptr, end) != RECODE_OK) {
+                    literal.clear();
+                    return;
+                }
+                bool delimiter = analyzers.tokenizer() == Ydb::Table::FulltextIndexSettings::ALPHANUMERIC
+                    ? IsNonStandard(symbol)
+                    : analyzers.tokenizer() != Ydb::Table::FulltextIndexSettings::KEYWORD && IsWhitespace(symbol) &&
+                        (analyzers.tokenizer() != Ydb::Table::FulltextIndexSettings::STANDARD || !IsKatakanaOrSymbol(symbol));
+                if (!delimiter && analyzers.tokenizer() == Ydb::Table::FulltextIndexSettings::STANDARD &&
+                    previous != 0x200D && !(previous == '"' && IsHebrew(symbol)) && IsNonStandard(symbol) &&
+                    !IsExtendNumLet(symbol) && !IsExtendOrFormat(symbol) &&
+                    !IsMidLetterChar(symbol) && !IsMidNumberChar(symbol) && symbol != '\"' && symbol != '\'')
+                {
+                    // A ZWJ or Hebrew double quote can absorb punctuation into the preceding token.
+                    // Otherwise reuse the tokenizer to distinguish punctuation from script-specific tokens.
+                    separatorTokens.clear();
+                    TokenizeStandard(TStringBuf(reinterpret_cast<const char*>(ptr), bytes), separatorTokens, {});
+                    delimiter = separatorTokens.empty();
+                }
+                if (delimiter) {
+                    const size_t offset = ptr - reinterpret_cast<const unsigned char*>(literal.data());
+                    if (trimStart && start == literal.size()) {
+                        start = offset + bytes;
+                    }
+                    if (trimEnd) {
+                        finish = offset;
+                    }
+                }
+                ptr += bytes;
+                previous = symbol;
+            }
+            literal = start <= finish ? literal.substr(start, finish - start) : TString();
+        }
+        if (ngram && !edge && followsWildcard && !trimStart &&
+            analyzers.tokenizer() == Ydb::Table::FulltextIndexSettings::STANDARD)
+        {
+            // An unknown prefix ending in ZWJ can absorb one leading symbol or
+            // script character. Further literal ZWJs can continue that context.
+            const auto* begin = reinterpret_cast<const unsigned char*>(literal.data());
+            const auto* ptr = begin;
+            const auto* end = begin + literal.size();
+            bool mayBeJoined = true;
+            while (ptr < end) {
+                wchar32 symbol;
+                size_t bytes = 0;
+                if (SafeReadUTF8Char(symbol, bytes, ptr, end) != RECODE_OK) {
+                    literal.clear();
+                    return;
+                }
+                if (IsExtendNumLet(symbol) || IsExtendOrFormat(symbol)) {
+                    mayBeJoined = symbol == 0x200D;
+                    ptr += bytes;
+                    continue;
+                }
+                if (mode == "REGEX_LITERAL" && IsDecdigit(symbol) && IsSouthEastAsian(symbol)) {
+                    // A preceding Southeast Asian token can absorb this digit and split it from the next letter.
+                    return;
+                }
+                if (IsALetter(symbol) || IsDecdigit(symbol) ||
+                    (IsWhitespace(symbol) && !IsKatakanaOrSymbol(symbol)) || !mayBeJoined) {
+                    break;
+                }
+                ptr += bytes;
+                mayBeJoined = false;
+            }
+            const size_t trim = ptr - begin;
+            if (trim) {
+                // Preserve original token boundaries: trimming then tokenizing
+                // "カ_タabc" would incorrectly join "_タabc" into one token.
+                const auto tokens = Tokenize(literal, analyzers.tokenizer(), {});
+                size_t offset = 0;
+                for (const auto& token : tokens) {
+                    const size_t start = literal.find(token, offset);
+                    Y_ASSERT(start != TString::npos);
+                    offset = start + token.size();
+                    if (offset > trim) {
+                        appendAnalyzed(TStringBuf(token).SubStr(trim > start ? trim - start : 0));
+                    }
+                }
+                literal.clear();
+                return;
+            }
+        }
+        if (literal.empty() && (followsWildcard || precedesWildcard)) {
+            return;
+        }
+        appendAnalyzed(literal);
+        literal.clear();
+    };
+
+    if (!like) {
+        literal = TString(text);
+        appendLiteral(endsWithAny);
+    } else {
+        for (size_t i = 0; i < text.size(); ++i) {
+            const char c = text[i];
+            if (escape && c == *escape) {
+                if (i + 1 < text.size()) {
+                    literal.push_back(text[++i]);
+                }
+            } else if (c == '%' || c == '_') {
+                appendLiteral(true);
+                followsWildcard = true;
+            } else {
+                literal.push_back(c);
+            }
+        }
+        appendLiteral(false);
     }
     return searchTerms;
 }
@@ -479,6 +1254,15 @@ bool ValidateSettings(const Ydb::Table::FulltextIndexSettings& settings, TString
     return true;
 }
 
+bool HasSuperLemmer(const Ydb::Table::FulltextIndexSettings& settings) {
+    for (const auto& column : settings.columns()) {
+        if (column.has_analyzers() && column.analyzers().use_filter_superlemmer()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool FillSetting(Ydb::Table::FulltextIndexSettings& settings, const TString& nameLower, const TString& value, TString& error) {
     error = "";
 
@@ -486,7 +1270,9 @@ bool FillSetting(Ydb::Table::FulltextIndexSettings& settings, const TString& nam
         ? settings.add_columns()->mutable_analyzers()
         : settings.mutable_columns()->rbegin()->mutable_analyzers();
 
-    if (nameLower == "tokenizer") {
+    if (nameLower == "analyzer") {
+        return ApplyAnalyzer(value, *analyzers, error);
+    } else if (nameLower == "tokenizer") {
         analyzers->set_tokenizer(ParseTokenizer(value, error));
     } else if (nameLower == "language") {
         analyzers->set_language(value);
@@ -510,6 +1296,8 @@ bool FillSetting(Ydb::Table::FulltextIndexSettings& settings, const TString& nam
         analyzers->set_filter_length_max(ParseInt32(nameLower, value, error));
     } else if (nameLower == "use_filter_snowball") {
         analyzers->set_use_filter_snowball(ParseBool(nameLower, value, error));
+    } else if (nameLower == "use_filter_superlemmer") {
+        analyzers->set_use_filter_superlemmer(ParseBool(nameLower, value, error));
     } else {
         error = TStringBuilder() << "Unknown index setting: " << nameLower;
         return false;
@@ -545,15 +1333,21 @@ void AddVarintWithFlag(TVector<ui8>& buf, ui64 num, bool flag) {
 ui64 ReadVarint(TConstArrayRef<ui8> buf, size_t& pos) {
     ui64 r = 0;
     ui32 o = 0;
+    bool terminated = false;
     while (pos < buf.size()) {
         ui64 c = buf[pos++];
-        r |= ((c & 0x7F) << o);
+        const ui64 payload = c & 0x7F;
+        Y_ENSURE(payload <= (Max<ui64>() >> o), "Fulltext delta contains an overflowing varint");
+        r |= (payload << o);
         if (!(c & 0x80)) {
+            Y_ENSURE(o == 0 || payload != 0, "Fulltext delta contains a non-canonical varint");
+            terminated = true;
             break;
         }
         o += 7;
         Y_ENSURE(o < 64);
     }
+    Y_ENSURE(terminated, "Fulltext delta contains a truncated varint");
     return r;
 }
 
@@ -566,7 +1360,9 @@ ui64 ReadVarintWithFlag(TConstArrayRef<ui8> buf, size_t& pos, bool& flag) {
     flag = !!(c & 0x40);
     ui64 r = c & 0x3F;
     if (c & 0x80) {
-        r |= ReadVarint(buf, pos) << 6;
+        const ui64 tail = ReadVarint(buf, pos);
+        Y_ENSURE(tail <= (Max<ui64>() >> 6), "Fulltext delta contains an overflowing flagged varint");
+        r |= tail << 6;
     }
     return r;
 }
@@ -586,16 +1382,26 @@ bool TDeltaReader::Read(ui64& docId, ui32& freq) {
     }
     ui64 prevPos = Pos;
     bool hasFreq = false;
-    if (WithFreq) {
-        docId = LastId + ReadVarintWithFlag(Buf, Pos, hasFreq);
-    } else {
-        docId = LastId + ReadVarint(Buf, Pos);
-    }
+    const ui64 delta = WithFreq
+        ? ReadVarintWithFlag(Buf, Pos, hasFreq)
+        : ReadVarint(Buf, Pos);
     if (!prevPos && Sign) {
-        // Decode first item as zigzag
-        docId = (docId >> 1) ^ -(docId & 1);
+        // Decode first item as zigzag. Every ui64 representation maps to one valid i64 value.
+        docId = (delta >> 1) ^ -(delta & 1);
+    } else if (Sign) {
+        // Signed postings are ordered as i64, while their positive delta intentionally uses modular
+        // ui64 arithmetic when crossing -1 -> 0.
+        docId = LastId + delta;
+        Y_ENSURE(static_cast<i64>(docId) > static_cast<i64>(LastId),
+            "Fulltext delta contains an overflowing signed document id");
+    } else {
+        Y_ENSURE(delta <= Max<ui64>() - LastId, "Fulltext delta contains an overflowing document id");
+        docId = LastId + delta;
     }
-    freq = hasFreq ? ReadVarint(Buf, Pos) : 1;
+    const ui64 decodedFreq = hasFreq ? ReadVarint(Buf, Pos) : 1;
+    Y_ENSURE(decodedFreq <= Max<ui32>(), "Fulltext delta contains an overflowing frequency");
+    Y_ENSURE(!hasFreq || decodedFreq > 1, "Fulltext delta contains a non-canonical frequency");
+    freq = static_cast<ui32>(decodedFreq);
     if (Sign ? ((i64)docId > (i64)MaxId) : (docId > MaxId)) {
         Pos = prevPos;
         return false;
@@ -666,6 +1472,7 @@ void TMultiDeltaReader::Reset(bool withFreq, bool sign) {
     Sign = sign;
     OneLeft = false;
     Started = false;
+    NextItem = {};
 }
 
 void TMultiDeltaReader::Add(bool added, TDeltaReader* rdr) {
@@ -708,7 +1515,8 @@ void TMultiDeltaReader::SetMaxId(ui64 maxId) {
 void TMultiDeltaReader::Start() {
     Y_ENSURE(!Started);
     Started = true;
-    if (Readers.size() == 1) {
+    if (Readers.size() == 1 && Readers[0].Added) {
+        // Single deleted segment should never happen, don't use OneLeft with it
         OneLeft = true;
     } else {
         for (size_t i = 0; i < Readers.size(); i++) {
@@ -738,22 +1546,19 @@ void TMultiDeltaReader::Consume(ui32 rdrId, TReaderRef& rdr) {
     ui64 docId = 0;
     ui32 freq = 1;
     if (rdr.Reader->Read(docId, freq)) {
-        Items.push_back(TItem{docId, (rdr.Added ? (i32)freq : -(i32)freq), rdrId});
+        const i64 signedFreq = static_cast<i64>(freq);
+        Items.push_back(TItem{docId, rdr.Added ? signedFreq : -signedFreq, rdrId});
         std::push_heap(Items.begin(), Items.end(), Sign ? CompareSigned : CompareItems);
     }
 }
 
-bool TMultiDeltaReader::Read(ui64& docId, ui32& freq) {
+bool TMultiDeltaReader::Read(ui64& docId, i64& freq) {
     Y_ENSURE(Started);
     if (OneLeft) {
-        if (!Readers[0].Added) {
-            // Single deleted segment = should not happen, but empty
-            ui64 unusedDoc = 0;
-            ui32 unusedFreq = 1;
-            while (Readers[0].Reader->Read(unusedDoc, unusedFreq)) {
-            }
-        }
-        return Readers[0].Reader->Read(docId, freq);
+        ui32 ufreq = 0;
+        bool ok = Readers[0].Reader->Read(docId, ufreq);
+        freq = ufreq;
+        return ok;
     }
     TItem cur = NextItem;
     while (Items.size() > 0) {
@@ -762,8 +1567,8 @@ bool TMultiDeltaReader::Read(ui64& docId, ui32& freq) {
             // Add frequencies
             cur.Freq += NextItem.Freq;
         } else {
-            if (cur.Freq > 0) {
-                // Finished, item has positive frequency (not canceled by updates)
+            if (cur.Freq != 0) {
+                // Finished, item has non-zero frequency (not self-canceled by updates)
                 // Leave NextItem as is
                 docId = cur.DocId;
                 freq = cur.Freq;
@@ -775,11 +1580,24 @@ bool TMultiDeltaReader::Read(ui64& docId, ui32& freq) {
         }
     }
     NextItem = {};
-    if (cur.Freq > 0) {
-        // Finished, item has positive frequency (not canceled by updates)
+    if (cur.Freq != 0) {
+        // Finished, item has non-zero frequency (not self-canceled by updates)
         docId = cur.DocId;
         freq = cur.Freq;
         return true;
+    }
+    return false;
+}
+
+bool TMultiDeltaReader::ReadPositive(ui64& docId, ui32& ufreq) {
+    bool ok;
+    i64 freq = 0;
+    while (ok = Read(docId, freq)) {
+        if (freq > 0) {
+            Y_ENSURE(freq <= Max<ui32>(), "Merged fulltext frequency exceeds ui32");
+            ufreq = (ui32)freq;
+            return true;
+        }
     }
     return false;
 }

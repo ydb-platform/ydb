@@ -159,7 +159,8 @@ void TCommandImportBase::ExtractParams(TConfig& config) {
     TClientCommand::ExtractParams(config);
     for (auto& item : Items) {
         if (item.Destination) {
-            if (CommonDestinationPath && item.Destination[0] != '/') {
+            if (CommonDestinationPath && item.Destination[0] != '/'
+                && (config.Database.empty() || config.Database.StartsWith('/'))) {
                 item.Destination = CommonDestinationPath + "/" + item.Destination;
             }
             NConsoleClient::AdjustPath(item.Destination, config);
@@ -191,7 +192,8 @@ void TCommandImportBase::FillCommonImportSettings(TSettings& settings) {
 bool IsSupportedObject(TStringBuf& key) {
     return key.ChopSuffix(NDump::NFiles::TableScheme().FileName)
         || key.ChopSuffix(NDump::NFiles::CreateView().FileName)
-        || key.ChopSuffix(NDump::NFiles::CreateTopic().FileName);
+        || key.ChopSuffix(NDump::NFiles::CreateTopic().FileName)
+        || key.ChopSuffix(NDump::NFiles::CreateExternalDataSource().FileName);
 }
 
 template <typename TSettings>
@@ -235,7 +237,7 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
             if (!item.Source.empty() && item.Source.back() != '/') {
                 item.Source += "/";
             }
-            if (!item.Destination.empty() && item.Destination.back() == '.') {
+            if (item.Destination.StartsWith('/') && item.Destination.EndsWith("/.")) {
                 item.Destination.pop_back();
             }
             if (item.Destination.empty() || item.Destination.back() != '/') {
@@ -294,7 +296,7 @@ void TCommandImportBase::FillItemsFromIncludeParam(TSettings& settings) const {
 
 /// S3
 TCommandImportFromS3::TCommandImportFromS3()
-    : TCommandImportBase("s3", "Create import from S3.\nFor more info go to: ydb.tech/docs/en/reference/ydb-cli/export-import/import-s3")
+    : TCommandImportBase("s3", TStringBuilder() << "Create import from S3.\nFor more info go to: " << HttpsLink("ydb.tech/docs/en/reference/ydb-cli/export-import/import-s3", NConsoleClient::AutoColors(Cout)))
 {
     TItemS3::DefineFields({
         {"Source", {{"source", "src", "s"}, "S3 object key prefix", true}},

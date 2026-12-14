@@ -184,6 +184,7 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
                 const TString query = TStringBuilder() << R"(
                     PRAGMA TablePathPrefix='/Root';
                     PRAGMA ydb.UseBlockHashJoin='true';
+                    PRAGMA ydb.UseScalarHashJoinFallback='true';
                     PRAGMA ydb.OptimizerHints='JoinType(L R Shuffle)';
                     $l = SELECT id, )" << key << R"( AS join_key FROM L WHERE k IS NOT NULL;
                     $r = SELECT id, )" << key << R"( AS join_key

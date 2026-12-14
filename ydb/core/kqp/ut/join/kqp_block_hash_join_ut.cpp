@@ -896,11 +896,15 @@ Y_UNIT_TEST_SUITE(KqpBlockHashJoin) {
         }
     }
 
-    Y_UNIT_TEST(UnsupportedTypeFallbackToScalarHashJoin) {
+    Y_UNIT_TEST_TWIN(UnsupportedTypeHashJoinFallback, UseScalarHashJoinFallback) {
         TKikimrSettings settings = TKikimrSettings().SetWithSampleTables(false);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableOlapSink(true);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
-        settings.AppConfig.MutableTableServiceConfig()->SetUseBlockHashJoin(true);
+        auto* tableService = settings.AppConfig.MutableTableServiceConfig();
+        tableService->SetEnableOlapSink(true);
+        tableService->SetEnableNewRBO(false);
+        tableService->SetUseBlockHashJoin(true);
+        if (UseScalarHashJoinFallback) {
+            tableService->SetUseScalarHashJoinFallback(true);
+        }
         TKikimrRunner kikimr(settings);
 
         auto queryClient = kikimr.GetQueryClient();
@@ -959,9 +963,9 @@ Y_UNIT_TEST_SUITE(KqpBlockHashJoin) {
         auto astOpt = explainResult.GetStats()->GetAst();
         UNIT_ASSERT(astOpt.has_value());
         TString ast = TString(*astOpt);
-        UNIT_ASSERT_C(ast.Contains("ScalarHashJoinCore"), ast);
+        UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("ScalarHashJoinCore"), UseScalarHashJoinFallback, ast);
+        UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("GraceJoinCore"), !UseScalarHashJoinFallback, ast);
         UNIT_ASSERT_C(!ast.Contains("BlockHashJoinCore"), ast);
-        UNIT_ASSERT_C(!ast.Contains("GraceJoinCore"), ast);
     }
 
     Y_UNIT_TEST(BlockHashJoinWithTypeRemapping) {

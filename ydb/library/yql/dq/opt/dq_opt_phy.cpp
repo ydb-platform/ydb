@@ -3290,7 +3290,8 @@ TExprBase DqBuildJoin(
     bool buildCollectStage,
     bool blockHashJoinBuildSideLeft,
     bool useScalarHashJoin,
-    bool useScalarHashJoinForMap
+    bool useScalarHashJoinForMap,
+    bool enableScalarHashJoinFallback
 ) {
     if (!node.Maybe<TDqJoin>()) {
         return node;
@@ -3350,7 +3351,8 @@ TExprBase DqBuildJoin(
             shuffleEliminationWithMap,
             useBlockHashJoin,
             blockHashJoinBuildSideLeft,
-            useScalarHashJoin);
+            useScalarHashJoin,
+            enableScalarHashJoinFallback);
     }
 
     if (joinType == "Full"sv || joinType == "Exclusion"sv) {

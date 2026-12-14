@@ -1553,7 +1553,8 @@ TExprBase DqBuildHashJoin(
     bool shuffleEliminationWithMap,
     bool useBlockHashJoin,
     bool blockHashJoinBuildSideLeft,
-    bool useScalarHashJoin
+    bool useScalarHashJoin,
+    bool enableScalarHashJoinFallback
 ) {
 
     Y_UNUSED(blockHashJoinBuildSideLeft);
@@ -1583,7 +1584,8 @@ TExprBase DqBuildHashJoin(
         return AllOf(type->GetItems(), [](const TItemExprType* item) { return !BlocksBlockHashJoin(item->GetItemType()); });
     };
     useBlockHashJoin = allowBlockHashJoinWithFallback && supportsBlockHashJoin(leftStructType) && supportsBlockHashJoin(rightStructType);
-    const bool useScalarHashJoinFallback = allowBlockHashJoinWithFallback && !useBlockHashJoin && DqCanUseScalarHashJoin(join, ctx);
+    const bool useScalarHashJoinFallback = enableScalarHashJoinFallback && allowBlockHashJoinWithFallback
+        && !useBlockHashJoin && DqCanUseScalarHashJoin(join, ctx);
     const bool useBlockOrScalarHashJoin = useBlockHashJoin || useScalarHashJoinFallback;
 
     const auto& leftItems = leftStructType->GetItems();

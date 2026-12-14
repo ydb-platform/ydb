@@ -1566,7 +1566,7 @@ private:
                 for (size_t i = 0; i < tableMeta->Indexes.size(); ++i) {
                     const auto& candidate = tableMeta->Indexes[i];
                     if (candidate.Type == TIndexDescription::EType::GlobalSyncUnique
-                        && candidate.State == TIndexDescription::EIndexState::Ready
+                        && candidate.IsReadyForRead()
                         && candidate.KeyColumns.size() == 1
                         && candidate.KeyColumns[0] == NKikimr::NTableIndex::NFulltext::RowIdColumn)
                     {

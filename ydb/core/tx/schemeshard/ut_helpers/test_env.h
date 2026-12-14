@@ -59,6 +59,7 @@ namespace NSchemeShardUT_Private {
         OPTION(THashSet<TString>, SystemBackupSIDs, {});
         OPTION(std::optional<bool>, EnableMoveIndex, std::nullopt);
         OPTION(std::optional<bool>, EnableRebuildIndex, std::nullopt);
+        OPTION(std::optional<bool>, EnableRebuildGlobalSyncIndexes, std::nullopt);
         OPTION(std::optional<bool>, EnableChangefeedInitialScan, std::nullopt);
         OPTION(std::optional<bool>, EnableCdcKeyRangePartitioning, std::nullopt);
         OPTION(std::optional<bool>, EnableNotNullDataColumns, std::nullopt);

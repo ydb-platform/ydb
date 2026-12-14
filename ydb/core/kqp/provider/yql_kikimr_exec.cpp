@@ -3411,7 +3411,6 @@ public:
                     auto listNode = action.Value().Cast<TExprList>();
                     auto add_index = alterTableRequest.add_add_indexes();
                     TString rebuildIndexName;
-                    bool hasUserColumns = false;
 
                     // Parse the same way as addIndex
                     for (size_t i = 0; i < listNode.Size(); ++i) {
@@ -3429,7 +3428,6 @@ public:
                             for (auto column : columnList) {
                                 add_index->add_index_columns(TString(column.Value()));
                             }
-                            hasUserColumns = columnList.Size() > 0;
                         } else if (n == "dataColumns") {
                             auto columnList = columnTuple.Item(1).Cast<TCoAtomList>();
                             for (auto column : columnList) {
@@ -3455,40 +3453,62 @@ public:
                         return SyncError();
                     }
 
-                    if (!NYql::TIndexDescription::IsVectorIndex(existingIndex->Type)) {
-                        ctx.AddError(TIssue(ctx.GetPosition(action.Pos()),
-                            TStringBuilder() << "REBUILD INDEX is only supported for vector indexes"));
+                    Ydb::Table::KMeansTreeSettings* vectorSettings = nullptr;
+                    switch (existingIndex->Type) {
+                        case NYql::TIndexDescription::EType::GlobalSync:
+                            add_index->mutable_global_index();
+                            break;
+                        case NYql::TIndexDescription::EType::GlobalAsync:
+                            ctx.AddError(TIssue(ctx.GetPosition(action.Pos()),
+                                "REBUILD INDEX is not supported for GLOBAL ASYNC indexes"));
+                            return SyncError();
+                        case NYql::TIndexDescription::EType::GlobalSyncUnique:
+                            add_index->mutable_global_unique_index();
+                            break;
+                        case NYql::TIndexDescription::EType::GlobalSyncVectorKMeansTree:
+                            vectorSettings = add_index->mutable_global_vector_kmeans_tree_index()->mutable_vector_settings();
+                            break;
+                        case NYql::TIndexDescription::EType::GlobalSyncHnsw:
+                            if (!SessionCtx->Config().FeatureFlags.GetEnableHnswIndex()) {
+                                ctx.AddError(TIssue(ctx.GetPosition(action.Pos()),
+                                    "HNSW index support is disabled (EnableHnswIndex)"));
+                                return SyncError();
+                            }
+                            vectorSettings = add_index->mutable_global_hnsw_index()->mutable_vector_settings();
+                            break;
+                        case NYql::TIndexDescription::EType::GlobalFulltextPlain:
+                        case NYql::TIndexDescription::EType::GlobalFulltextCompact:
+                            add_index->mutable_global_fulltext_plain_index();
+                            break;
+                        case NYql::TIndexDescription::EType::GlobalFulltextRelevance:
+                        case NYql::TIndexDescription::EType::GlobalFulltextCompactRelevance:
+                            add_index->mutable_global_fulltext_relevance_index();
+                            break;
+                        case NYql::TIndexDescription::EType::GlobalJson:
+                        case NYql::TIndexDescription::EType::GlobalJsonCompact:
+                            add_index->mutable_global_json_index();
+                            break;
+                        default:
+                            ctx.AddError(TIssue(ctx.GetPosition(action.Pos()),
+                                "REBUILD INDEX is only supported for global indexes"));
+                            return SyncError();
+                    }
+
+                    if (vectorSettings) {
+                        // Older SchemeShards use the supplied keys when choosing vector build parameters.
+                        if (add_index->index_columns().empty()) {
+                            add_index->mutable_index_columns()->Assign(existingIndex->KeyColumns.begin(), existingIndex->KeyColumns.end());
+                        }
+                        if (add_index->data_columns().empty()) {
+                            add_index->mutable_data_columns()->Assign(existingIndex->DataColumns.begin(), existingIndex->DataColumns.end());
+                        }
+                    } else if (!SessionCtx->Config().FeatureFlags.GetEnableRebuildGlobalSyncIndexes()) {
+                        ctx.AddError(YqlIssue(ctx.GetPosition(action.Pos()), TIssuesIds::KIKIMR_PRECONDITION_FAILED,
+                            "REBUILD INDEX is disabled (EnableRebuildGlobalSyncIndexes)"));
                         return SyncError();
                     }
 
-                    Ydb::Table::GlobalVectorKMeansTreeIndex* vectorIndex = nullptr;
-                    if (existingIndex->Type == NYql::TIndexDescription::EType::GlobalSyncHnsw) {
-                        if (!SessionCtx->Config().FeatureFlags.GetEnableHnswIndex()) {
-                            ctx.AddError(TIssue(ctx.GetPosition(action.Pos()),
-                                "HNSW index support is disabled (EnableHnswIndex)"));
-                            return SyncError();
-                        }
-                        vectorIndex = add_index->mutable_global_hnsw_index();
-                    } else {
-                        vectorIndex = add_index->mutable_global_vector_kmeans_tree_index();
-                    }
-
-                    // If user didn't provide ON columns, inherit from existing index
-                    if (!hasUserColumns) {
-                        for (const auto& col : existingIndex->KeyColumns) {
-                            add_index->add_index_columns(col);
-                        }
-                    }
-                    // Inherit data columns if user didn't provide any
-                    if (add_index->data_columns().empty()) {
-                        for (const auto& col : existingIndex->DataColumns) {
-                            add_index->add_data_columns(col);
-                        }
-                    }
-
-                    // Parse user-provided index settings (don't pre-populate with existing;
-                    // schemeshard will merge with existing settings in Prepare)
-                    auto* vectorSettings = vectorIndex->mutable_vector_settings();
+                    Ydb::Table::FulltextIndexSettings::Analyzers explicitAnalyzerSettings;
                     for (size_t i = 0; i < listNode.Size(); ++i) {
                         auto item = listNode.Item(i);
                         auto columnTuple = item.Cast<TExprList>();
@@ -3501,8 +3521,8 @@ public:
                                 const auto& settingName = to_lower(indexSetting.Name().StringValue());
                                 const auto& value = indexSetting.Value().Cast<TCoAtom>();
 
-                                if (settingName == "distance" || settingName == "similarity"
-                                    || settingName == "vector_type" || settingName == "vector_dimension")
+                                if (vectorSettings && (settingName == "distance" || settingName == "similarity"
+                                    || settingName == "vector_type" || settingName == "vector_dimension"))
                                 {
                                     ctx.AddError(TIssue(ctx.GetPosition(value.Pos()),
                                         "Can't override parameters distance, similarity, vector_type or vector_dimension on index rebuild"));
@@ -3517,10 +3537,20 @@ public:
                                     } else {
                                         error = TStringBuilder() << "Invalid " << settingName << ": " << value.StringValue();
                                     }
-                                } else {
-                                    const auto fillSetting = add_index->type_case() == Ydb::Table::TableIndex::kGlobalHnswIndex
+                                } else if (vectorSettings) {
+                                    const auto fillSetting = add_index->has_global_hnsw_index()
                                         ? NKikimr::NKMeans::FillHnswSetting : NKikimr::NKMeans::FillSetting;
                                     fillSetting(*vectorSettings, settingName, value.StringValue(), error);
+                                } else if (add_index->has_global_fulltext_plain_index() || add_index->has_global_fulltext_relevance_index()) {
+                                    auto* overrides = alterTableRequest.mutable_fulltext_analyzer_overrides();
+                                    if (settingName == "analyzer") {
+                                        overrides->set_replace(true);
+                                        NKikimr::NFulltext::FillSetting(*overrides->mutable_analyzers(), settingName, value.StringValue(), error);
+                                    } else {
+                                        NKikimr::NFulltext::FillSetting(explicitAnalyzerSettings, settingName, value.StringValue(), error);
+                                    }
+                                } else {
+                                    error = TStringBuilder() << "Unknown index setting: " << settingName;
                                 }
                                 if (error) {
                                     ctx.AddError(TIssue(ctx.GetPosition(value.Pos()), error));
@@ -3530,15 +3560,11 @@ public:
                         }
                     }
 
-                    // NB: don't run ValidateSettingsPartial here. On rebuild the nested
-                    // VectorIndexSettings (metric/vector_type/vector_dimension) is inherited
-                    // from the existing index and cannot be provided by the user, so it is
-                    // always empty at this point and the check would spuriously fail with
-                    // "vector index settings should be set". levels/clusters are already
-                    // bounds-checked in FillSetting, and full validation runs on the
-                    // schemeshard side after merging with the existing index settings.
-
-                    // Mark as rebuild via flags
+                    if (alterTableRequest.has_fulltext_analyzer_overrides()) {
+                        // Explicit options take precedence over the preset in either SQL order.
+                        alterTableRequest.mutable_fulltext_analyzer_overrides()->mutable_analyzers()->MergeFrom(explicitAnalyzerSettings);
+                    }
+                    // SchemeShard inherits omitted fields and validates the complete replacement.
                     alterTableFlags |= NKqpProto::TKqpSchemeOperation::FLAG_REBUILD_INDEX;
 
                 } else if (name == "compact") {

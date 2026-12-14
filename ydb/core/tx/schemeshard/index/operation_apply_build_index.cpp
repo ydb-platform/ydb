@@ -1,4 +1,4 @@
-#include <ydb/core/tx/schemeshard/index/index_build_info.h>
+#include <ydb/core/tx/schemeshard/index/common.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
@@ -122,6 +122,44 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
     }
 
     TVector<ISubOperation::TPtr> result;
+    const auto* build = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
+    if (build && (*build)->SubState == TIndexBuildInfo::ESubState::RebuildRestoringPolicy) {
+        const auto index = table.Child(indexName);
+        if (!tx.GetInternal() || (*build)->ApplyTxId != nextId.GetTxId()
+            || !index.IsResolved() || index.IsDeleted()
+            || !(*build)->OwnsRebuildShadow(table->PathId, indexName, index->CreateTxId)
+            || table.LockedBy() != (*build)->LockTxId) {
+            return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, "Invalid rebuild policy restoration")};
+        }
+        // A reboot may replay the proposal after its ALTER committed but before the builder
+        // persisted the reply. Never reuse that transaction id for another implementation table.
+        if (index->LastTxId == nextId.GetTxId()) {
+            return {CreateReject(nextId, NKikimrScheme::StatusAlreadyExists, "Rebuild policy transaction already applied")};
+        }
+        const auto impl = FindRebuildPolicyRestoreTable(context.SS, **build);
+        if (!impl) {
+            // The previous proposal may already have applied before the builder received its reply.
+            return {CreateReject(nextId, NKikimrScheme::StatusAlreadyExists, "Rebuild policy already restored")};
+        }
+        auto indexAlter = TransactionTemplate(table.PathString(), NKikimrSchemeOp::ESchemeOpAlterTableIndex);
+        indexAlter.SetInternal(true);
+        *indexAlter.MutableLockGuard() = tx.GetLockGuard();
+        indexAlter.MutableAlterTableIndex()->SetName(indexName);
+        indexAlter.MutableAlterTableIndex()->SetState(NKikimrSchemeOp::EIndexStateReady);
+        result.push_back(CreateAlterTableIndex(NextPartId(nextId, result), indexAlter));
+
+        // Use the ordinary ALTER protocol for one implementation table per transaction. This
+        // also works when the shards published the build snapshot on an older version.
+        auto alter = TransactionTemplate(index.PathString(), NKikimrSchemeOp::ESchemeOpAlterTable);
+        alter.SetInternal(true);
+        alter.MutableAlterTable()->SetName(impl->LeafName());
+        auto& policy = *alter.MutableAlterTable()->MutablePartitionConfig()->MutableCompactionPolicy();
+        policy = context.SS->Tables.at((*impl)->PathId)->PartitionConfig().GetCompactionPolicy();
+        const auto source = table.Child((*build)->IndexName).Child(impl->LeafName());
+        policy.SetKeepEraseMarkers(context.SS->Tables.at(source->PathId)->PartitionConfig().GetCompactionPolicy().GetKeepEraseMarkers());
+        result.push_back(CreateAlterTable(NextPartId(nextId, result), alter));
+        return result;
+    }
     {
         auto finalize = TransactionTemplate(table.Parent().PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpFinalizeBuildIndexMainTable);
         *finalize.MutableLockGuard() = tx.GetLockGuard();
@@ -180,6 +218,7 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
     // IsBuildIndex()
     if (!indexName.empty()) {
         TPath index = table.Child(indexName);
+        const bool rebuildGlobal = build && !(*build)->RebuildIndexName.empty() && !(*build)->IsBuildVectorIndex();
         Y_ABORT_UNLESS(index.Base()->GetChildren().size() >= 1);
         for (auto& indexChildItems : index.Base()->GetChildren()) {
             const auto& indexImplTableName = indexChildItems.first;
@@ -204,6 +243,16 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
             } else {
                 result.push_back(FinalizeIndexImplTable(context, index, partId, indexImplTableName,
                     indexChildItems.second, tx.GetLockGuard(), tx.GetInternal()));
+            }
+            // Replacement moves implementation tables to new paths. Release their build locks
+            // with finalization while the source table remains locked until replacement finishes.
+            if (rebuildGlobal && !NTableIndex::IsBuildImplTable(indexImplTableName)
+                && index.Child(indexImplTableName).IsLocked()) {
+                auto unlock = TransactionTemplate(index.PathString(), NKikimrSchemeOp::ESchemeOpDropLock);
+                unlock.SetInternal(tx.GetInternal());
+                *unlock.MutableLockGuard() = tx.GetLockGuard();
+                unlock.MutableLockConfig()->SetName(indexImplTableName);
+                result.push_back(DropLock(NextPartId(nextId, result), unlock));
             }
         }
     }
@@ -287,6 +336,8 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
         result.push_back(CreateDropTableIndex(NextPartId(nextId, result), tableIndexDropping));
 
         Y_ABORT_UNLESS(index.Base()->GetChildren().size() >= 1);
+        const auto& indexInfo = *context.SS->Indexes.at(index->PathId);
+        const bool dropOwnedSequence = indexInfo.IsRebuildShadow && NTableIndex::IsCompactFulltextIndex(indexInfo.Type);
         for (auto& indexChildItems : index.Base()->GetChildren()) {
             const auto partId = NextPartId(nextId, result);
             bool rejected = false;
@@ -295,6 +346,17 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
                 return {std::move(op)};
             }
             result.push_back(std::move(op));
+            if (dropOwnedSequence) {
+                if (auto reject = CascadeDropTableChildren(result, nextId, index.Child(indexChildItems.first))) {
+                    return {std::move(reject)};
+                }
+            }
+        }
+        // The snapshot finalizer writes during Propose. Check the additional sequence part
+        // before proposing anything so an occupied slot cannot leave a partial operation.
+        TString error;
+        if (dropOwnedSequence && !context.SS->CheckInFlightLimit(TTxState::TxDropSequence, error)) {
+            return {CreateReject(nextId, NKikimrScheme::StatusResourceExhausted, error)};
         }
     }
 

@@ -344,7 +344,7 @@ TMaybe<TString> ChooseIndexForLookupJoin(
             continue;
         }
 
-        if (index.State != TIndexDescription::EIndexState::Ready) {
+        if (!index.IsReadyForRead()) {
             continue;
         }
 

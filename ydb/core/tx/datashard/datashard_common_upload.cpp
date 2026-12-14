@@ -55,7 +55,12 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
         return true;
     }
 
-    const ui64 tableId = record.GetTableId();
+    const bool seedCounters = record.HasIndexBuildCounterTableId();
+    if (seedCounters && (record.HasTableId() || record.GetWriteToTableShadow() || record.GetUpsertIfExists())) {
+        SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, "Incompatible counter seed upload options");
+        return true;
+    }
+    const ui64 tableId = seedCounters ? record.GetIndexBuildCounterTableId() : record.GetTableId();
     const TTableId fullTableId(self->GetPathOwnerId(), tableId);
     const ui64 localTableId = self->GetLocalTableId(fullTableId);
     if (localTableId == 0) {
@@ -95,6 +100,10 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
     }
 
     const bool upsertIfExists = record.GetUpsertIfExists();
+    if (seedCounters && !shadowTableId) {
+        // Snapshot installation finished before a delayed retry arrived.
+        return true;
+    }
     const bool writeToTableShadow = record.GetWriteToTableShadow();
     const ui32 writeTableId = writeToTableShadow && shadowTableId ? shadowTableId : localTableId;
 
@@ -119,6 +128,13 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
             SetError(NKikimrTxDataShard::TError::SCHEME_ERROR, Sprintf("Missing column with id=%" PRIu32, colId));
             return true;
         }
+        if (seedCounters) {
+            if (col->Type.GetTypeId() != NScheme::NTypeIds::Uint64 || col->IsKey) {
+                SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, "Expected a Uint64 snapshot counter");
+                return true;
+            }
+            tagsForSelect.push_back(colId);
+        }
         valueCols.emplace_back(colId, col->Type);
     }
 
@@ -127,6 +143,29 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
 
     TSerializedCellVec keyCells;
     TSerializedCellVec valueCells;
+
+    if (seedCounters) {
+        // Validate the entire batch before recording receipts or volatile writes.
+        for (const auto& row : record.GetRows()) {
+            if (!TSerializedCellVec::TryParse(row.GetKeyColumns(), keyCells)
+                || !TSerializedCellVec::TryParse(row.GetValueColumns(), valueCells)
+                || keyCells.GetCells().size() != tableInfo.KeyColumnTypes.size()
+                || valueCells.GetCells().size() != valueCols.size()) {
+                SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, "Invalid snapshot counter row");
+                return true;
+            }
+            if (auto error = CheckUploadKeySizeLimit(keyCells.GetCells())) {
+                SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, error);
+                return true;
+            }
+            for (const auto& cell : valueCells.GetCells()) {
+                if (cell.Size() != sizeof(ui64)) {
+                    SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, "Invalid snapshot counter");
+                    return true;
+                }
+            }
+        }
+    }
 
     bool pageFault = false;
     bool commitAdded = false;
@@ -164,7 +203,21 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
             ++ki;
         }
 
-        if (upsertIfExists) {
+        if (seedCounters) {
+            // The empty shadow row is a receipt for this key. It is committed with the live
+            // counter update and removed with the shadow at publication.
+            NTable::TRowState receipt;
+            if (txc.DB.Select(shadowTableId, key, {}, receipt, 0, mvccVersion) == NTable::EReady::Page) {
+                pageFault = true;
+                continue;
+            }
+            if (receipt != NTable::ERowOp::Absent && receipt != NTable::ERowOp::Erase) {
+                continue;
+            }
+        }
+
+        bool rowExists = false;
+        if (upsertIfExists || seedCounters) {
             rowState.Init(tagsForSelect.size());
             auto ready = userDb.SelectRow(fullTableId, key, tagsForSelect, rowState);
             if (ready == NTable::EReady::Page) {
@@ -175,7 +228,8 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
                 continue;
             }
 
-            if (rowState == NTable::ERowOp::Erase || rowState == NTable::ERowOp::Absent) {
+            rowExists = rowState != NTable::ERowOp::Erase && rowState != NTable::ERowOp::Absent;
+            if (upsertIfExists && !rowExists) {
                 // in upsert if exists mode we must be sure that we insert only existing rows.
                 continue;
             }
@@ -187,9 +241,20 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
         }
 
         value.clear();
+        TVector<ui64> totals;
+        if (seedCounters) {
+            totals.reserve(valueCols.size());
+        }
         size_t vi = 0;
-        for (const auto& vt : valueCols) {
-            value.emplace_back(NTable::TUpdateOp(vt.first, NTable::ECellOp::Set, TRawTypeValue(valueCells.GetCells()[vi].AsRef(), vt.second.GetTypeId())));
+        for (const auto& [tag, type] : valueCols) {
+            const auto& cell = valueCells.GetCells()[vi];
+            TRawTypeValue raw(cell.AsRef(), type.GetTypeId());
+            if (seedCounters) {
+                const ui64 delta = rowExists && !rowState.Get(vi).IsNull() ? rowState.Get(vi).AsValue<ui64>() : 0;
+                totals.push_back(cell.AsValue<ui64>() + delta);
+                raw = TRawTypeValue(&totals.back(), sizeof(ui64), type.GetTypeId());
+            }
+            value.emplace_back(tag, NTable::ECellOp::Set, raw);
             ++vi;
         }
 
@@ -236,6 +301,11 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
             }
         }
 
+        if (seedCounters) {
+            // With write dependencies, the direct upload still commits locally here.
+            // Its volatile transaction has no participants and only defers physical commit.
+            txc.DB.Update(shadowTableId, NTable::ERowOp::Upsert, key, {}, mvccVersion);
+        }
         if (!volatileDependencies.empty()) {
             if (!globalTxId) {
                 throw TNeedGlobalTxId();

@@ -369,7 +369,7 @@ static bool BuildAlterTableAddIndexRequestImpl(const TRequest* req, NKikimrIndex
         return false;
     }
 
-    if (!desc.index_columns_size()) {
+    if (!desc.index_columns_size() && !(flags & NKqpProto::TKqpSchemeOperation::FLAG_REBUILD_INDEX)) {
         code = Ydb::StatusIds::BAD_REQUEST;
         error = "At least one column must be specified";
         return false;
@@ -415,7 +415,13 @@ bool BuildAlterTableAddIndexRequest(const NKikimrKqp::TKqpAlterTableRequest* req
     ui64 flags,
     Ydb::StatusIds::StatusCode& code, TString& error)
 {
-    return BuildAlterTableAddIndexRequestImpl(req, settings, flags, code, error);
+    if (!BuildAlterTableAddIndexRequestImpl(req, settings, flags, code, error)) {
+        return false;
+    }
+    if (settings->is_rebuild() && req->has_fulltext_analyzer_overrides()) {
+        *settings->mutable_fulltext_analyzer_overrides() = req->fulltext_analyzer_overrides();
+    }
+    return true;
 }
 
 // For DataShard LocalBloomFilter: converts ADD INDEX ... LOCAL USING bloom_filter into
@@ -2566,6 +2572,11 @@ template <typename TYdbProto>
 void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescription& in) {
 
     for (const auto& tableIndex : in.GetTableIndexes()) {
+        if constexpr (std::is_same_v<TYdbProto, Ydb::Table::DescribeTableResult>) {
+            if (tableIndex.GetIsRebuildShadow()) {
+                continue;
+            }
+        }
         auto index = out.add_indexes();
 
         index->set_name(tableIndex.GetName());

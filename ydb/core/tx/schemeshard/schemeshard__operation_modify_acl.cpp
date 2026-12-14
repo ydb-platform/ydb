@@ -1,3 +1,4 @@
+#include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
 
@@ -94,6 +95,13 @@ public:
                     TStringBuilder() << "Owner SID " << owner << " not found in database `" << databaseName << "`");
                 return result;
             }
+        }
+
+        // Ownership propagates through visible children. Defer the change while the
+        // replacement paths have been allocated but may still be inactive.
+        if (owner && path->IsTable() && path.IsUnderOperation() && IsGlobalIndexReplacement(context.SS, path->LastTxId)) {
+            result->SetError(NKikimrScheme::StatusMultipleModifications, "Cannot change table owner during index replacement");
+            return result;
         }
 
         THashSet<TPathId> subTree;

@@ -25,6 +25,9 @@ bool ValidateColumnsMatches(const TVector<TString>& columns, const Ydb::Table::F
 
 bool ValidateSettings(const Ydb::Table::FulltextIndexSettings& settings, TString& error);
 bool HasSuperLemmer(const Ydb::Table::FulltextIndexSettings& settings);
+void ApplyRebuildAnalyzerOverrides(Ydb::Table::FulltextIndexSettings::Analyzers& analyzers,
+    const Ydb::Table::FulltextIndexSettings::Analyzers& overrides, bool replace);
+bool FillSetting(Ydb::Table::FulltextIndexSettings::Analyzers& analyzers, const TString& nameLower, const TString& value, TString& error);
 bool FillSetting(Ydb::Table::FulltextIndexSettings& settings, const TString& nameLower, const TString& value, TString& error);
 
 class TDeltaWriter {

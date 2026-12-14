@@ -75,6 +75,7 @@ private:
         TEraseBuffer EraseBuffer;
         TString Table;
         EDestinationKind Kind = EDestinationKind::Upload;
+        NTxProxy::EUploadRowsMode UploadMode = NTxProxy::EUploadRowsMode::WriteToTableShadow;
         std::shared_ptr<NTxProxy::TUploadTypes> Types;
         // Last source-table key whose entries for this destination have been
         // durably uploaded. Updated when an upload of this destination acks
@@ -114,10 +115,12 @@ public:
         , ScanSettings(scanSettings)
     {}
 
-    TBufferData* AddDestination(TString table, std::shared_ptr<NTxProxy::TUploadTypes> types) {
+    TBufferData* AddDestination(TString table, std::shared_ptr<NTxProxy::TUploadTypes> types,
+            NTxProxy::EUploadRowsMode mode = NTxProxy::EUploadRowsMode::WriteToTableShadow) {
         auto& dst = Destinations[std::make_pair(table, EDestinationKind::Upload)];
         dst.Table = std::move(table);
         dst.Types = std::move(types);
+        dst.UploadMode = mode;
         return &dst.Buffer;
     }
 
@@ -376,6 +379,7 @@ private:
         if (destination && (!byLimit || destination.HasReachedLimits(ScanSettings))) {
             Uploading.Table = destination.Table;
             Uploading.Kind = destination.Kind;
+            Uploading.UploadMode = destination.UploadMode;
             Uploading.Types = destination.Types;
             if (destination.Kind == EDestinationKind::Erase) {
                 destination.EraseBuffer.FlushTo(Uploading.EraseBuffer);
@@ -418,7 +422,7 @@ private:
             Y_ENSURE(!Uploading.Buffer.IsEmpty());
             auto actor = NTxProxy::CreateUploadRowsInternal(
                 Owner, Database, Uploading.Table, Uploading.Types, Uploading.Buffer.GetRowsData(),
-                NTxProxy::EUploadRowsMode::WriteToTableShadow,
+                Uploading.UploadMode,
                 true /*writeToPrivateTable*/,
                 true /*writeToIndexImplTable*/);
             UploaderId = TlsActivationContext->Register(actor, Owner, TMailboxType::HTSwap, AppData()->BatchPoolId);

@@ -1,3 +1,4 @@
+#include "index/index_build_info.h"
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard__operation.h"
@@ -30,6 +31,19 @@ void DropPath(NIceDb::TNiceDb& db,
     Y_ABORT_UNLESS(txState.PlanStep);
     path->SetDropped(txState.PlanStep, operationId.GetTxId());
     context.SS->PersistDropStep(db, path->PathId, txState.PlanStep, operationId);
+
+    if (path.IsLocked()) {
+        const auto* id = context.SS->TxIdToIndexBuilds.FindPtr(path.LockedBy());
+        if (id) {
+            const auto& build = *context.SS->IndexBuilds.at(*id);
+            const auto index = path.Parent();
+            if (!build.IsBuildVectorIndex() && build.OwnsRebuildShadow(index->ParentPathId, index.LeafName(), index->CreateTxId)) {
+                context.SS->LockedPaths.erase(path->PathId);
+                context.SS->PersistUnLock(db, path->PathId);
+                context.SS->TabletCounters->Simple()[COUNTER_LOCKS_COUNT].Sub(1);
+            }
+        }
+    }
 
     context.SS->TabletCounters->Simple()[COUNTER_TABLE_COUNT].Sub(1);
     const i64 partitionsCount = txState.Shards.size();

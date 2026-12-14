@@ -2,6 +2,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/index/index_utils.h>
 
+#include <ydb/core/base/domain.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
@@ -52,6 +53,90 @@ ISubOperation::TPtr CreateBuildColumn(TOperationId opId, const TTxTransaction& t
     }
 }
 
+namespace {
+
+std::optional<TString> PrepareRebuildImplTable(const TTableInfo& source, NKikimrSchemeOp::TTableDescription& replacement) {
+    // The impl table can be tuned independently of its base table. Only partitioning and
+    // replicas have REBUILD overrides; the index builder supplies the new schema and build flags.
+    auto config = source.PartitionConfig();
+    const auto& generated = replacement.GetPartitionConfig();
+    *config.MutablePartitioningPolicy() = generated.GetPartitioningPolicy();
+    if (generated.FollowerGroupsSize()) {
+        config.MutableFollowerGroups()->CopyFrom(generated.GetFollowerGroups());
+        config.ClearFollowerCount();
+        config.ClearCrossDataCenterFollowerCount();
+        config.ClearAllowFollowerPromotion();
+    }
+
+    if (config.GetFreezeState() == NKikimrSchemeOp::Freeze) {
+        return "REBUILD INDEX: cannot replace a frozen implementation table";
+    }
+    config.ClearFreezeState();
+    config.ClearStorageRooms(); // Recomputed for the new shards.
+    config.ClearDropByKeyFilterPrefixLengths(); // ALTER command.
+    config.ClearShadowData();
+    config.ClearUniqueIndexKeySize();
+    if (generated.HasUniqueIndexKeySize()) {
+        config.SetUniqueIndexKeySize(generated.GetUniqueIndexKeySize());
+    }
+    config.ClearSpecialTableType();
+    if (generated.HasSpecialTableType()) {
+        config.SetSpecialTableType(generated.GetSpecialTableType());
+    }
+    if (!config.HasCompactionPolicy()) {
+        AppData()->DomainsInfo->GetDefaultUserTablePolicy()->Serialize(*config.MutableCompactionPolicy());
+    }
+    if (replacement.GetName() == NTableIndex::ImplTable) {
+        config.MutableCompactionPolicy()->SetKeepEraseMarkers(generated.GetCompactionPolicy().GetKeepEraseMarkers());
+    } else if (replacement.GetName() == NTableIndex::NFulltext::DocsTable) {
+        config.MutableCompactionPolicy()->SetKeepEraseMarkers(true);
+    }
+
+    for (const auto& prefix : config.GetByKeyFilterPrefixes()) {
+        if (prefix.GetPrefixLength() > replacement.KeyColumnNamesSize()) {
+            return TStringBuilder() << "REBUILD INDEX: cannot preserve bloom filter prefix of length " << prefix.GetPrefixLength();
+        }
+    }
+    if (config.ByKeyFilterPrefixesSize() && !config.GetEnableFilterByKey()) {
+        // An explicit false is an ALTER command to remove all prefixes. On CREATE false is the default.
+        config.ClearEnableFilterByKey();
+    }
+    for (const auto& [id, column] : source.Columns) {
+        if (column.IsDropped() || column.Family == 0 || IsIn(replacement.GetKeyColumnNames(), column.Name)) {
+            continue;
+        }
+        for (auto& desc : *replacement.MutableColumns()) {
+            if (desc.GetName() == column.Name) {
+                desc.SetFamily(column.Family);
+                break;
+            }
+        }
+    }
+    if (config.HasTieringPolicy()) {
+        auto* policy = config.MutableTieringPolicy();
+        const auto* column = source.Columns.FindPtr(policy->GetColumnTag());
+        if (!column || column->IsDropped()) {
+            return TStringBuilder() << "REBUILD INDEX: missing tiering policy column " << policy->GetColumnTag();
+        }
+        const auto* desc = FindIfPtr(replacement.GetColumns(), [&](const auto& c) { return c.GetName() == column->Name; });
+        if (!desc || desc->GetType() != NScheme::TypeName(column->PType, column->PTypeMod)) {
+            return TStringBuilder() << "REBUILD INDEX: cannot preserve tiering policy on column '" << column->Name << "'";
+        }
+        // CREATE resolves the column name to its replacement tag.
+        policy->ClearColumnTag();
+        policy->SetColumnName(column->Name);
+    }
+    for (const auto& stat : source.MultiColumnStatistics()) {
+        auto* copy = replacement.AddMultiColumnStatistics();
+        *copy = stat;
+        copy->ClearColumnIds(); // CREATE resolves the column names against the replacement schema.
+    }
+    *replacement.MutablePartitionConfig() = std::move(config);
+    return {};
+}
+
+} // namespace
+
 TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransaction& tx, TOperationContext& context) {
     Y_ABORT_UNLESS(tx.GetOperationType() == NKikimrSchemeOp::EOperationType::ESchemeOpCreateIndexBuild);
 
@@ -59,6 +144,11 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
     NKikimrSchemeOp::TIndexCreationConfig indexDesc = op.GetIndex();
     const bool isOnlineRebuild = op.GetIsRebuild() && op.HasRebuildIndexName();
     const bool isRebuild = op.GetIsRebuild() && !isOnlineRebuild;
+
+    const bool isVectorIndex = GetIndexType(indexDesc) == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree
+        || GetIndexType(indexDesc) == NKikimrSchemeOp::EIndexTypeGlobalHnsw;
+
+    const bool rebuildGlobal = isOnlineRebuild && !isVectorIndex;
 
     switch (GetIndexType(indexDesc)) {
         case NKikimrSchemeOp::EIndexTypeGlobal:
@@ -98,11 +188,9 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
             return {CreateReject(opId, NKikimrScheme::EStatus::StatusPreconditionFailed, InvalidIndexType(indexDesc.GetType()))};
     }
 
-    if (op.GetIsRebuild()
-            && GetIndexType(indexDesc) != NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree
-            && GetIndexType(indexDesc) != NKikimrSchemeOp::EIndexTypeGlobalHnsw) {
+    if (isRebuild && !isVectorIndex) {
         return {CreateReject(opId, NKikimrScheme::EStatus::StatusPreconditionFailed,
-            "REBUILD INDEX is only supported for vector indexes")};
+            "In-place rebuild is only supported for vector indexes")};
     }
 
     auto counts = GetIndexObjectCounts(indexDesc);
@@ -139,7 +227,11 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
         if (!checks) {
             return {CreateReject(opId, checks.GetStatus(), checks.GetError())};
         }
-        if (context.SS->Indexes.at(source.Base()->PathId)->State != NKikimrSchemeOp::EIndexStateReady) {
+        const auto& originalIndex = context.SS->Indexes.at(source.Base()->PathId);
+        if (originalIndex->Type != GetIndexType(indexDesc)) {
+            return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed, "REBUILD INDEX cannot change index type")};
+        }
+        if (originalIndex->State != NKikimrSchemeOp::EIndexStateReady) {
             return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed, "REBUILD INDEX requires a Ready index")};
         }
         indexDesc.SetName(op.GetRebuildIndexName());
@@ -202,7 +294,7 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
     }
 
     TString errStr;
-    if (!isRebuild) {
+    if (!isRebuild && !rebuildGlobal) {
         if (!NTableIndex::MaybeEnableFulltextRowIdMode(tableInfo, table.Base()->GetChildren(), context.SS->Indexes.AsMap(), indexDesc, errStr)) {
             return {CreateReject(opId, NKikimrScheme::EStatus::StatusInvalidParameter, errStr)};
         }
@@ -213,9 +305,6 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
     if (!NTableIndex::CommonCheck(tableInfo, indexDesc, domainInfo->GetSchemeLimits(), false, implTableColumns, status, errStr)) {
         return {CreateReject(opId, status, errStr)};
     }
-
-    const bool isVectorIndex = GetIndexType(indexDesc) == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree
-        || GetIndexType(indexDesc) == NKikimrSchemeOp::EIndexTypeGlobalHnsw;
 
     TVector<ISubOperation::TPtr> result;
 
@@ -273,11 +362,24 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
     }
 
     auto createImplTable = [&](NKikimrSchemeOp::TTableDescription&& implTableDesc, const THashSet<TString>& localSequences = {}) {
-        // Index impl tables inherit their base table's detailed metrics level. Gated on the
-        // feature flag: the base table's setting may have been persisted while the flag was on,
-        // and an unguarded copy would make the impl table's TCreateTable reject the whole build.
-        if (AppData()->FeatureFlags.GetEnableDataShardDetailedMetrics() && tableInfo->HasDetailedMetricsSettings()) {
-            *implTableDesc.MutableDetailedMetricsSettings()->MutableConfigured() = tableInfo->GetDetailedMetricsSettings();
+        auto settingsSource = tableInfo;
+        if (rebuildGlobal) {
+            const auto source = table.Child(op.GetIndex().GetName()).Child(implTableDesc.GetName());
+            if (!source.IsResolved() || source.IsDeleted() || !source->IsTable()) {
+                return CreateReject(NextPartId(opId, result), NKikimrScheme::StatusPreconditionFailed,
+                    TStringBuilder() << "REBUILD INDEX: source implementation table is missing: " << source.PathString());
+            }
+            settingsSource = context.SS->Tables.at(source.Base()->PathId);
+            if (auto error = PrepareRebuildImplTable(*settingsSource, implTableDesc)) {
+                return CreateReject(NextPartId(opId, result), NKikimrScheme::StatusPreconditionFailed,
+                    TStringBuilder() << *error << " in " << source.PathString());
+            }
+        }
+        // A rebuild must preserve configured metrics. Let CREATE reject the replacement
+        // if the metrics flag was disabled after those settings were stored.
+        if (settingsSource->HasDetailedMetricsSettings()
+            && (rebuildGlobal || AppData()->FeatureFlags.GetEnableDataShardDetailedMetrics())) {
+            *implTableDesc.MutableDetailedMetricsSettings()->MutableConfigured() = settingsSource->GetDetailedMetricsSettings();
         }
 
         // Only the posting table is written incrementally (by the build, the delta scan

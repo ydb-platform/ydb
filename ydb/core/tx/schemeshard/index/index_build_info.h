@@ -151,6 +151,7 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
         FulltextIndexPrefixBorders = 204,
 
         RebuildReplacing = 300,
+        RebuildRestoringPolicy = 301,
     };
 
     struct TColumnBuildInfo {
@@ -219,6 +220,9 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
         BuildFulltext = 30,
     };
 
+    // Older coordinators suspend builds with an unknown persisted kind.
+    static constexpr ui32 PersistedFulltextBuildWithCounterReceipts = 31;
+
     TActorId CreateSender;
     ui64 SenderCookie = 0;
 
@@ -232,10 +236,18 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
 
     EBuildKind BuildKind = EBuildKind::BuildKindUnspecified;
     bool IsRebuild = false;
+    bool UseCounterSeedReceipts = false;
 
     TString IndexName;
     // Empty for builds started before online rebuilds were supported.
     TString RebuildIndexName;
+    TLocalPathId RebuildSourceLocalId = InvalidLocalPathId;
+    ui64 RebuildSourceVersion = 0;
+
+    bool OwnsRebuildShadow(const TPathId& table, const TString& name, TTxId createTxId) const {
+        return !RebuildIndexName.empty() && RebuildIndexName == name
+            && InitiateTxId == createTxId && TablePathId == table;
+    }
 
     const TString& GetBuildIndexName() const {
         return RebuildIndexName.empty() ? IndexName : RebuildIndexName;
@@ -649,9 +661,11 @@ public:
 
         // note: please note that here we specify BuildSecondaryIndex as operation default,
         // because previously this table was dedicated for build secondary index operations only.
-        indexInfo->BuildKind = TIndexBuildInfo::EBuildKind(
-            row.template GetValueOrDefault<Schema::IndexBuild::BuildKind>(
-                ui32(TIndexBuildInfo::EBuildKind::BuildSecondaryIndex)));
+        const auto persistedKind = row.template GetValueOrDefault<Schema::IndexBuild::BuildKind>(
+            ui32(TIndexBuildInfo::EBuildKind::BuildSecondaryIndex));
+        indexInfo->UseCounterSeedReceipts = persistedKind == PersistedFulltextBuildWithCounterReceipts;
+        indexInfo->BuildKind = indexInfo->UseCounterSeedReceipts
+            ? EBuildKind::BuildFulltext : EBuildKind(persistedKind);
         if (!IsValidBuildKind(indexInfo->BuildKind)) {
             indexInfo->IsBroken = true;
             indexInfo->AddIssue(TStringBuilder() << "Unknown build kind: " << ui32(indexInfo->BuildKind));
@@ -668,6 +682,8 @@ public:
 
         indexInfo->IndexName = row.template GetValue<Schema::IndexBuild::IndexName>();
         indexInfo->RebuildIndexName = row.template GetValueOrDefault<Schema::IndexBuild::RebuildIndexName>();
+        indexInfo->RebuildSourceLocalId = row.template GetValueOrDefault<Schema::IndexBuild::RebuildSourceLocalId>(InvalidLocalPathId);
+        indexInfo->RebuildSourceVersion = row.template GetValueOrDefault<Schema::IndexBuild::RebuildSourceVersion>();
         indexInfo->IndexType = row.template GetValue<Schema::IndexBuild::IndexType>();
 
         indexInfo->CancelRequested =
@@ -1082,6 +1098,8 @@ public:
     std::vector<ui32> GetSecondaryIndexKeyTags(TSchemeShard* ss) const;
     void FillIndexPresharding(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription& implDesc) const;
     bool HasPartitionSettings() const;
+    std::span<const std::string_view> GetImplTableDescriptionNames() const;
+    bool HasRebuildPartitionLayout(std::string_view tableName) const;
     void SerializeToProto(TSchemeShard* ss, NKikimrIndexBuilder::TColumnBuildSettings* to) const;
     void SerializeToProto(TSchemeShard* ss, NKikimrSchemeOp::TIndexBuildConfig* to) const;
 

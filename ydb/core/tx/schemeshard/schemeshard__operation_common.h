@@ -62,6 +62,9 @@ void IncAliveChildrenDirect(const TOperationId& opId, const TPath& parentPath, T
 void DecAliveChildrenDirect(const TOperationId& opId, TPathElement::TPtr parentPath, TOperationContext& context, bool isBackup = false);
 
 
+bool IsGlobalIndexReplacement(const TSchemeShard* ss, TTxId txId);
+const TString& GetMovePathOwner(TSchemeShard* ss, TTxId txId, const TPath& src, const TString& dstPath);
+
 NKikimrSchemeOp::TModifyScheme MoveTableTask(NKikimr::NSchemeShard::TPath& src, NKikimr::NSchemeShard::TPath& dst);
 NKikimrSchemeOp::TModifyScheme MoveTableIndexTask(NKikimr::NSchemeShard::TPath& src, NKikimr::NSchemeShard::TPath& dst);
 NKikimrSchemeOp::TModifyScheme MoveLocalIndexTask(const TString& tablePath, const TString& srcIndexPath, const TString& dstIndexName);

@@ -3436,7 +3436,7 @@ TMaybeNode<TExprBase> KqpSelectJsonIndex(const NYql::NNodes::TExprBase& node, NY
         if (indexInfo.Type != TIndexDescription::EType::GlobalJson && indexInfo.Type != TIndexDescription::EType::GlobalJsonCompact) {
             continue;
         }
-        if (indexInfo.State != TIndexDescription::EIndexState::Ready) {
+        if (!indexInfo.IsReadyForRead()) {
             continue;
         }
 
@@ -3517,7 +3517,7 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverJsonRead(
         return {};
     }
 
-    if (indexDesc->State != TIndexDescription::EIndexState::Ready) {
+    if (!indexDesc->IsReadyForRead()) {
         return {};
     }
 
@@ -4087,7 +4087,7 @@ TMaybeNode<TExprBase> KqpRewriteHybridRankTopSort(const TExprBase& node, TExprCo
                 if (!idx) {
                     return addError(TStringBuilder() << "fulltext index '" << *indexOverride << "' was not found");
                 }
-                if (idx->State != TIndexDescription::EIndexState::Ready) {
+                if (!idx->IsReadyForRead()) {
                     return addError(TStringBuilder() << "fulltext index '" << *indexOverride << "' is not ready");
                 }
                 if (!isFulltextRelevanceIndex(*idx)) {
@@ -4108,7 +4108,7 @@ TMaybeNode<TExprBase> KqpRewriteHybridRankTopSort(const TExprBase& node, TExprCo
                 ui32 matches = 0;
                 const TIndexDescription* unboundPrefixedIndex = nullptr;
                 for (const auto& idx : tableDesc.Metadata->Indexes) {
-                    if (idx.State == TIndexDescription::EIndexState::Ready
+                    if (idx.IsReadyForRead()
                         && isFulltextRelevanceIndex(idx)
                         && !idx.KeyColumns.empty() && idx.KeyColumns.back() == b.ScoredColumn)
                     {
@@ -4180,7 +4180,7 @@ TMaybeNode<TExprBase> KqpRewriteHybridRankTopSort(const TExprBase& node, TExprCo
                 if (!idx) {
                     return addError(TStringBuilder() << "vector index '" << *indexOverride << "' was not found");
                 }
-                if (idx->State != TIndexDescription::EIndexState::Ready) {
+                if (!idx->IsReadyForRead()) {
                     return addError(TStringBuilder() << "vector index '" << *indexOverride << "' is not ready");
                 }
                 if (auto err = checkVectorIndex(*idx)) {
@@ -4206,7 +4206,7 @@ TMaybeNode<TExprBase> KqpRewriteHybridRankTopSort(const TExprBase& node, TExprCo
                 ui32 matches = 0;
                 const TIndexDescription* unboundPrefixedIndex = nullptr;
                 for (const auto& idx : tableDesc.Metadata->Indexes) {
-                    if (idx.State == TIndexDescription::EIndexState::Ready
+                    if (idx.IsReadyForRead()
                         && TIndexDescription::IsVectorIndex(idx.Type)
                         && idx.KeyColumns.back() == b.ScoredColumn
                         && IsVectorIndexMetricCompatible(idx, knnMethodName, !b.IsSimilarity))

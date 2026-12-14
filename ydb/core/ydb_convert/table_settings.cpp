@@ -523,7 +523,7 @@ bool FillAlterTableSettingsDesc(NKikimrSchemeOp::TTableDescription& tableDesc,
 bool FillIndexTablePartitioning(
     std::vector<NKikimrSchemeOp::TTableDescription>& indexImplTableDescriptions,
     const Ydb::Table::TableIndex& index,
-    Ydb::StatusIds::StatusCode& code, TString& error
+    Ydb::StatusIds::StatusCode& code, TString& error, bool isRebuild
 ) {
     auto fillIndexPartitioning = [&](const Ydb::Table::GlobalIndexSettings& settings, NKikimrSchemeOp::TTableDescription& indexImplTableDescription) {
         auto& partitionConfig = *indexImplTableDescription.MutablePartitionConfig();
@@ -532,10 +532,19 @@ bool FillIndexTablePartitioning(
             if (!FillPartitioningPolicy(partitionConfig, settings, code, error)) {
                 return false;
             }
+            if (isRebuild && partitionConfig.HasPartitioningPolicy() && !settings.partitioning_settings().min_partitions_count()
+                && settings.partitions_case() == Ydb::Table::GlobalIndexSettings::PARTITIONS_NOT_SET) {
+                // A size/load override inherits the source minimum, not the creation default.
+                partitionConfig.MutablePartitioningPolicy()->ClearMinPartitionsCount();
+            }
         }
         if (settings.partitions_case() != Ydb::Table::GlobalIndexSettings::PARTITIONS_NOT_SET) {
             if (!FillPartitions(indexImplTableDescription, settings, code, error)) {
                 return false;
+            }
+            if (isRebuild && settings.has_partition_at_keys() && settings.partition_at_keys().split_points().empty()) {
+                // Preserve an explicit one-partition layout when persisting the build.
+                indexImplTableDescription.SetUniformPartitionsCount(1);
             }
         }
         if (settings.has_read_replicas_settings()) {

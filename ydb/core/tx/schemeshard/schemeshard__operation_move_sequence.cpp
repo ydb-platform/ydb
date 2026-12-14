@@ -857,7 +857,7 @@ public:
         context.DbChanges.PersistAlterSequence(allocatedPathId);
         context.DbChanges.PersistTxState(OperationId);
 
-        dstPath.MaterializeLeaf(srcPath.Base()->Owner, allocatedPathId, /*allowInactivePath*/ true);
+        dstPath.MaterializeLeaf(GetMovePathOwner(context.SS, OperationId.GetTxId(), srcPath, dstPathStr), allocatedPathId, /*allowInactivePath*/ true);
         result->SetPathId(dstPath->PathId.LocalPathId);
         dstPath->CreateTxId = OperationId.GetTxId();
         dstPath->LastTxId = OperationId.GetTxId();

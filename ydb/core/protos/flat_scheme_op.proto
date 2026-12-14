@@ -1500,6 +1500,7 @@ message TIndexDescription {
     repeated string KeyColumnNames = 5;
 
     optional uint64 SchemaVersion = 6; // Schema version of abstract index (not impl table)
+    optional bool IsRebuildShadow = 16; // Maintained by writes until it replaces the live index.
 
     optional uint64 PathOwnerId = 7;
 

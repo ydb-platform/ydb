@@ -24,6 +24,7 @@ SRCS(
     kqp_default_expr_ut.cpp
     kqp_generated_columns_ut.cpp
     kqp_scheme_ut.cpp
+    kqp_rebuild_index_ut.cpp
     kqp_secrets_ut.cpp
     kqp_scheme_fulltext_ut.cpp
     kqp_scheme_index_copy_ut.cpp
@@ -40,8 +41,10 @@ PEERDIR(
     library/cpp/threading/local_executor
     ydb/core/kqp
     ydb/core/kqp/ut/common
+    ydb/core/kqp/ut/indexes/common
     ydb/library/yql/dq/transform
     ydb/core/tx/replication/service
+    ydb/core/tx/schemeshard/ut_helpers
     ydb/public/lib/ydb_cli/dump/util
     ydb/library/yql/udfs/common/hybrid_search
     ydb/library/yql/udfs/common/knn

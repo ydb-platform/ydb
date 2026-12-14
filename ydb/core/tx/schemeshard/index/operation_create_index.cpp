@@ -1,3 +1,4 @@
+#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
@@ -225,6 +226,11 @@ public:
                 result->SetError(TEvSchemeShard::EStatus::StatusInvalidParameter, errStr);
                 return result;
             }
+        }
+
+        if (const auto* buildId = context.SS->TxIdToIndexBuilds.FindPtr(OperationId.GetTxId())) {
+            const auto& build = *context.SS->IndexBuilds.at(*buildId);
+            newIndexData->AlterData->IsRebuildShadow = build.OwnsRebuildShadow(parentPath->PathId, name, OperationId.GetTxId());
         }
 
         auto guard = context.DbGuard();

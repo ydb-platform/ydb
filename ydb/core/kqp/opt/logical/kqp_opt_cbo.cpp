@@ -140,7 +140,7 @@ bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& no
             continue;
         }
 
-        if (index.State != TIndexDescription::EIndexState::Ready) {
+        if (!index.IsReadyForRead()) {
             continue;
         }
 

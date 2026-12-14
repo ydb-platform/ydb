@@ -4,6 +4,7 @@
 
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/tablet_flat/shared_cache_events.h>
 #include <ydb/core/testlib/test_client.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
@@ -152,6 +153,73 @@ Y_UNIT_TEST_SUITE(TTxDataShardUploadRows) {
         DoUploadTestRows(server, sender, "/Root", "/Root/table-doesnt-exist", Ydb::Type::UINT32, Ydb::StatusIds::SCHEME_ERROR);
 
         DoUploadTestRows(server, sender, "/Root", "/Root/table-1", Ydb::Type::INT32, Ydb::StatusIds::SCHEME_ERROR);
+    }
+
+    Y_UNIT_TEST(CounterSeedCollectsLivePageFaults) {
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        settings.AppConfig->MutableSharedCacheConfig()->SetMemoryLimit(0);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.GetAppData().AllowShadowDataInSchemeShardForTests = true;
+        runtime.GetAppData().FeatureFlags.SetEnableLocalDBBtreeIndex(false);
+        InitRoot(server, sender);
+
+        auto policy = NLocalDb::CreateDefaultUserTablePolicy();
+        policy->MinDataPageSize = 1;
+        auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1",
+            TShardedTableOptions().Policy(policy.Get()).ExecutorCacheSize(1)
+                .ShadowData(EShadowDataMode::Enabled)
+                .Columns({{"key", "Uint32", true, false}, {"value", "Uint64", false, false}}));
+        const auto shard = shards.at(0);
+
+        NKikimrTxDataShard::TEvUploadRowsRequest seed;
+        seed.SetIndexBuildCounterTableId(tableId.PathId.LocalPathId);
+        seed.MutableRowScheme()->AddKeyColumnIds(1);
+        seed.MutableRowScheme()->AddValueColumnIds(2);
+        TStringBuilder insert, expected;
+        insert << "UPSERT INTO `/Root/table-1` (key, value) VALUES ";
+        for (ui32 key = 1; key <= 32; ++key) {
+            if (key > 1) {
+                insert << ", ";
+            }
+            insert << "(" << key << ", 10)";
+            expected << "key = " << key << ", value = 17\n";
+            auto* row = seed.AddRows();
+            row->SetKeyColumns(TSerializedCellVec::Serialize(TVector<TCell>{TCell::Make(key)}));
+            row->SetValueColumns(TSerializedCellVec::Serialize(TVector<TCell>{TCell::Make(ui64(7))}));
+        }
+        ExecSQL(server, sender, insert);
+        const auto compacted = CompactTable(runtime, shard, tableId);
+        UNIT_ASSERT_VALUES_EQUAL_C(compacted.GetStatus(), NKikimrTxDataShard::TEvCompactTableResult::OK, compacted.DebugString());
+        RebootTablet(runtime, shard, sender);
+
+        size_t maxDataPages = 0;
+        auto pages = runtime.AddObserver<NSharedCache::TEvRequest>([&](const auto& ev) {
+            const auto& request = *ev->Get();
+            if (request.PageCollection->Label().TabletID() == shard) {
+                size_t dataPages = 0;
+                for (const auto& page : request.Pages) {
+                    dataPages += page.Type == NTable::NPage::EPage::DataPage;
+                }
+                maxDataPages = Max(maxDataPages, dataPages);
+            }
+        });
+        auto upload = [&] {
+            auto request = MakeHolder<TEvDataShard::TEvUploadRowsRequest>();
+            request->Record = seed;
+            runtime.SendToPipe(shard, sender, request.Release());
+            const auto response = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvUploadRowsResponse>(sender);
+            UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(),
+                ui32(NKikimrTxDataShard::TError::OK), response->Get()->Record.DebugString());
+        };
+        upload();
+        pages.Remove();
+        UNIT_ASSERT_GT(maxDataPages, 1u);
+        upload();
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), expected);
     }
 
     Y_UNIT_TEST(TestUploadRowsDropColumnRace) {

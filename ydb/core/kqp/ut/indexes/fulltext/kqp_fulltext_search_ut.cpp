@@ -7365,9 +7365,10 @@ Y_UNIT_TEST(PrefixedRelevanceStatsEmptyDoc) {
 }
 
 // Feature flags for a prefixed fulltext index whose doc-id is an auto-provisioned __ydb_row_id.
-static TKikimrRunner KikimrPrefixRowId(bool compact = false) {
+static TKikimrRunner KikimrPrefixRowId(bool compact = false, bool rebuild = false) {
     NKikimrConfig::TFeatureFlags featureFlags;
     featureFlags.SetEnableFulltextIndex(true);
+    featureFlags.SetEnableRebuildGlobalSyncIndexes(rebuild);
     featureFlags.SetEnableFulltextIndexPrefix(true);
     featureFlags.SetEnableUniqConstraint(true);
     featureFlags.SetEnableAddUniqueIndex(true);
@@ -7538,8 +7539,8 @@ TString PrefixedRowIdSearch(NYdb::NQuery::TQueryClient& db, const TString& tenan
 }
 }
 
-Y_UNIT_TEST_TWIN(PrefixedRowIdUpsertSupported, Compact) {
-    auto kikimr = KikimrPrefixRowId(Compact);
+Y_UNIT_TEST_QUAD(PrefixedRowIdUpsertSupported, Compact, Rebuild) {
+    auto kikimr = KikimrPrefixRowId(Compact, Rebuild);
     auto db = kikimr.GetQueryClient();
     SetupPrefixedRowIdDocs(db);
 
@@ -7549,6 +7550,13 @@ Y_UNIT_TEST_TWIN(PrefixedRowIdUpsertSupported, Compact) {
     )sql", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
     UNIT_ASSERT_VALUES_EQUAL_C(r.GetStatus(), EStatus::SUCCESS, r.GetIssues().ToString());
     UNIT_ASSERT_VALUES_EQUAL(PrefixedRowIdSearch(db, "red", "cats"), "a1,a2");
+
+    if (Rebuild) {
+        auto rebuild = db.ExecuteQuery("ALTER TABLE `/Root/Docs` REBUILD INDEX fulltext_idx;",
+            NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(rebuild.IsSuccess(), rebuild.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(PrefixedRowIdSearch(db, "red", "cats"), "a1,a2");
+    }
 
     // UPSERT the existing seeded row with new text: doc-id reused, old postings replaced.
     r = db.ExecuteQuery(R"sql(

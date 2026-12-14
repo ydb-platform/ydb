@@ -1243,6 +1243,10 @@ message TEvUploadRowsRequest {
     optional bool DisableChangeCollection = 11 [ default = false ];
     optional string DatabaseId = 13;
     optional string PoolId = 14;
+
+    // Counter seeds require an atomic receipt. Send this instead of TableId so older shards
+    // reject the request before writing an ordinary shadow row.
+    optional uint64 IndexBuildCounterTableId = 15;
 }
 
 message TEvUploadRowsResponse {
@@ -2475,6 +2479,10 @@ message TEvBuildFulltextDictRequest {
     optional string StatsTableName = 19;
     optional bool SkipFirstPrefix = 20;
     optional bool SkipLastPrefix = 21;
+
+    // Replaces IndexType when the scan uploads counters using the receipt protocol.
+    // Older scanners reject the default FulltextPlain type before starting any uploads.
+    optional EFulltextIndexType CounterSeedIndexType = 22;
 }
 
 message TEvBuildFulltextDictResponse {

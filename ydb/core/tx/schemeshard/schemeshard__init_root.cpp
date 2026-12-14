@@ -755,7 +755,8 @@ struct TSchemeShard::TTxMigrate : public TSchemeShard::TRwTxBase {
             db.Table<Schema::MigratedTableIndex>().Key(pathId.OwnerId, pathId.LocalPathId).Update(
                 NIceDb::TUpdate<Schema::MigratedTableIndex::AlterVersion>(tableIndexDescr.GetAlterVersion()),
                 NIceDb::TUpdate<Schema::MigratedTableIndex::IndexType>(NKikimrSchemeOp::EIndexType(tableIndexDescr.GetType())),
-                NIceDb::TUpdate<Schema::MigratedTableIndex::State>(NKikimrSchemeOp::EIndexState(tableIndexDescr.GetState())));
+                NIceDb::TUpdate<Schema::MigratedTableIndex::State>(NKikimrSchemeOp::EIndexState(tableIndexDescr.GetState())),
+                NIceDb::TUpdate<Schema::MigratedTableIndex::IsRebuildShadow>(tableIndexDescr.GetIsRebuildShadow()));
 
             for (ui32 keyId = 0; keyId < tableIndexDescr.KeysSize(); ++keyId) {
                 db.Table<Schema::MigratedTableIndexKeys>().Key(pathId.OwnerId, pathId.LocalPathId, keyId).Update(

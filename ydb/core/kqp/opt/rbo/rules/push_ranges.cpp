@@ -458,7 +458,7 @@ bool IsSelectableIndex(const TIndexDescription& index) {
         && index.Type != TIndexDescription::EType::LocalMinMax
         && index.Type != TIndexDescription::EType::LocalBloomFilter
         && index.Type != TIndexDescription::EType::LocalBloomNgramFilter
-        && index.State == TIndexDescription::EIndexState::Ready;
+        && index.IsReadyForRead();
 }
 
 bool IsCovering(const TOpRead& read, const TKikimrTableMetadata& indexMeta, const TInfoUnitRegistry& registry) {

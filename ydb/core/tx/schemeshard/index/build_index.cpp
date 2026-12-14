@@ -145,6 +145,12 @@ void TSchemeShard::PersistCreateBuildIndex(NIceDb::TNiceDb& db, const TIndexBuil
             NIceDb::TUpdate<Schema::IndexBuild::IsRebuild>(true),
             NIceDb::TUpdate<Schema::IndexBuild::RebuildIndexName>(info.RebuildIndexName)
         );
+        if (info.RebuildSourceLocalId != InvalidLocalPathId) {
+            persistedBuildIndex.Update(
+                NIceDb::TUpdate<Schema::IndexBuild::RebuildSourceLocalId>(info.RebuildSourceLocalId),
+                NIceDb::TUpdate<Schema::IndexBuild::RebuildSourceVersion>(info.RebuildSourceVersion)
+            );
+        }
     }
     // Persist details of the index build operation: ImplTableDescriptions and SpecializedIndexDescription.
     // We have chosen TIndexCreationConfig's string representation as the serialization format.
@@ -253,13 +259,18 @@ void TSchemeShard::PersistBuildIndexSpecializedDescription(NIceDb::TNiceDb& db, 
 }
 
 void TSchemeShard::PersistBuildIndexState(NIceDb::TNiceDb& db, const TIndexBuildInfo& indexInfo) {
-    db.Table<Schema::IndexBuild>().Key(indexInfo.Id).Update(
+    auto row = db.Table<Schema::IndexBuild>().Key(indexInfo.Id);
+    row.Update(
         NIceDb::TUpdate<Schema::IndexBuild::State>(ui32(indexInfo.State)),
         NIceDb::TUpdate<Schema::IndexBuild::SubState>(ui32(indexInfo.SubState)),
         NIceDb::TUpdate<Schema::IndexBuild::Issue>(indexInfo.GetIssue()),
         NIceDb::TUpdate<Schema::IndexBuild::StartTime>(indexInfo.StartTime.Seconds()),
         NIceDb::TUpdate<Schema::IndexBuild::EndTime>(indexInfo.EndTime.Seconds())
     );
+    if (indexInfo.UseCounterSeedReceipts) {
+        row.Update(NIceDb::TUpdate<Schema::IndexBuild::BuildKind>(indexInfo.IsFinished()
+            ? ui32(indexInfo.BuildKind) : TIndexBuildInfo::PersistedFulltextBuildWithCounterReceipts));
+    }
 }
 
 void TSchemeShard::PersistBuildIndexCancelRequest(NIceDb::TNiceDb& db, const TIndexBuildInfo& indexInfo) {

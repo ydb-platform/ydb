@@ -31,6 +31,7 @@ void FillNotice(const TPathId& pathId, TOperationContext& context, NKikimrTxData
 bool IsIndexTypeSupportedForCdc(NKikimrSchemeOp::EIndexType type);
 
 bool HasCdcStreamOnImplTables(const TPath& indexPath);
+TString CheckIndexRebuildReplication(const TPath& indexPath);
 
 // A stream on an index impl table not accompanied by an index alter must still respect the base table lock.
 bool CheckIndexBaseLock(const NKikimrSchemeOp::TModifyScheme& tx, const TPath& workingDirPath,

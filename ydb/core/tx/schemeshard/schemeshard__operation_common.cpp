@@ -1,4 +1,5 @@
 #include "schemeshard__operation_common.h"
+#include "index/index_build_info.h"
 
 #include "schemeshard__tenant_shred_manager.h"
 
@@ -1326,6 +1327,27 @@ void DecAliveChildrenDirect(const TOperationId& opId, TPathElement::TPtr parentP
             context.OnComplete.PublishToSchemeBoard(opId, grandParentDir->PathId);
         }
     }
+}
+
+bool IsGlobalIndexReplacement(const TSchemeShard* ss, TTxId txId) {
+    const auto* id = ss->TxIdToIndexBuilds.FindPtr(txId);
+    if (!id) {
+        return false;
+    }
+    const auto& build = *ss->IndexBuilds.at(*id);
+    return build.IsRebuild && !build.IsBuildVectorIndex() && build.ApplyTxId == txId
+        && build.SubState == TIndexBuildInfo::ESubState::RebuildReplacing;
+}
+
+const TString& GetMovePathOwner(TSchemeShard* ss, TTxId txId, const TPath& src, const TString& dstPath) {
+    if (IsGlobalIndexReplacement(ss, txId)) {
+        // The old index subtree is still active until the move is planned.
+        const auto replaced = TPath::Resolve(dstPath, ss);
+        if (replaced.IsResolved() && !replaced.IsDeleted()) {
+            return replaced->Owner;
+        }
+    }
+    return src->Owner;
 }
 
 NKikimrSchemeOp::TModifyScheme MoveTableTask(NKikimr::NSchemeShard::TPath& src, NKikimr::NSchemeShard::TPath& dst) {

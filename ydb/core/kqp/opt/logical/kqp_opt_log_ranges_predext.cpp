@@ -202,7 +202,7 @@ TExprBase KqpTopSortSelectIndex(TExprBase node, TExprContext& ctx, const TKqpOpt
             continue;
         }
 
-        if (indexInfo.State != TIndexDescription::EIndexState::Ready) {
+        if (!indexInfo.IsReadyForRead()) {
             continue;
         }
 
@@ -401,7 +401,7 @@ TMaybe<std::pair<TExprBase, TExprNode::TPtr>> BuildNewRead(TCoFlatMapBase flatma
                     && index.Type != TIndexDescription::EType::LocalMinMax
                     && index.Type != TIndexDescription::EType::LocalBloomFilter
                     && index.Type != TIndexDescription::EType::LocalBloomNgramFilter
-                    && index.State == TIndexDescription::EIndexState::Ready)
+                    && index.IsReadyForRead())
                 {
                     auto& tableDesc = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, mainTableDesc.Metadata->GetIndexMetadata(index.Name).first->Name);
 

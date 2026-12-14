@@ -1263,41 +1263,75 @@ bool HasSuperLemmer(const Ydb::Table::FulltextIndexSettings& settings) {
     return false;
 }
 
-bool FillSetting(Ydb::Table::FulltextIndexSettings& settings, const TString& nameLower, const TString& value, TString& error) {
-    error = "";
+void ApplyRebuildAnalyzerOverrides(Ydb::Table::FulltextIndexSettings::Analyzers& analyzers,
+    const Ydb::Table::FulltextIndexSettings::Analyzers& overrides, bool replace)
+{
+    if (replace) {
+        analyzers = overrides;
+        return;
+    }
+    analyzers.MergeFrom(overrides);
+    // Drop dependent options inherited from filters that were switched off. Explicit
+    // options still go through validation, including contradictory combinations.
+    if (!analyzers.use_filter_length()) {
+        if (!overrides.has_filter_length_min()) {
+            analyzers.clear_filter_length_min();
+        }
+        if (!overrides.has_filter_length_max()) {
+            analyzers.clear_filter_length_max();
+        }
+    }
+    if (!analyzers.use_filter_ngram() && !analyzers.use_filter_edge_ngram()) {
+        if (!overrides.has_filter_ngram_min_length()) {
+            analyzers.clear_filter_ngram_min_length();
+        }
+        if (!overrides.has_filter_ngram_max_length()) {
+            analyzers.clear_filter_ngram_max_length();
+        }
+    }
+    if (!analyzers.use_filter_snowball() && !analyzers.use_filter_superlemmer() && !overrides.has_language()) {
+        analyzers.clear_language();
+    }
+}
 
-    Ydb::Table::FulltextIndexSettings::Analyzers* analyzers = settings.columns().empty()
+bool FillSetting(Ydb::Table::FulltextIndexSettings& settings, const TString& nameLower, const TString& value, TString& error) {
+    auto* analyzers = settings.columns().empty()
         ? settings.add_columns()->mutable_analyzers()
         : settings.mutable_columns()->rbegin()->mutable_analyzers();
+    return FillSetting(*analyzers, nameLower, value, error);
+}
+
+bool FillSetting(Ydb::Table::FulltextIndexSettings::Analyzers& analyzers, const TString& nameLower, const TString& value, TString& error) {
+    error.clear();
 
     if (nameLower == "analyzer") {
-        return ApplyAnalyzer(value, *analyzers, error);
+        return ApplyAnalyzer(value, analyzers, error);
     } else if (nameLower == "tokenizer") {
-        analyzers->set_tokenizer(ParseTokenizer(value, error));
+        analyzers.set_tokenizer(ParseTokenizer(value, error));
     } else if (nameLower == "language") {
-        analyzers->set_language(value);
+        analyzers.set_language(value);
     } else if (nameLower == "use_filter_lowercase") {
-        analyzers->set_use_filter_lowercase(ParseBool(nameLower, value, error));
+        analyzers.set_use_filter_lowercase(ParseBool(nameLower, value, error));
     } else if (nameLower == "use_filter_stopwords") {
-        analyzers->set_use_filter_stopwords(ParseBool(nameLower, value, error));
+        analyzers.set_use_filter_stopwords(ParseBool(nameLower, value, error));
     } else if (nameLower == "use_filter_ngram") {
-        analyzers->set_use_filter_ngram(ParseBool(nameLower, value, error));
+        analyzers.set_use_filter_ngram(ParseBool(nameLower, value, error));
     } else if (nameLower == "use_filter_edge_ngram") {
-        analyzers->set_use_filter_edge_ngram(ParseBool(nameLower, value, error));
+        analyzers.set_use_filter_edge_ngram(ParseBool(nameLower, value, error));
     } else if (nameLower == "filter_ngram_min_length") {
-        analyzers->set_filter_ngram_min_length(ParseInt32(nameLower, value, error));
+        analyzers.set_filter_ngram_min_length(ParseInt32(nameLower, value, error));
     } else if (nameLower == "filter_ngram_max_length") {
-        analyzers->set_filter_ngram_max_length(ParseInt32(nameLower, value, error));
+        analyzers.set_filter_ngram_max_length(ParseInt32(nameLower, value, error));
     } else if (nameLower == "use_filter_length") {
-        analyzers->set_use_filter_length(ParseBool(nameLower, value, error));
+        analyzers.set_use_filter_length(ParseBool(nameLower, value, error));
     } else if (nameLower == "filter_length_min") {
-        analyzers->set_filter_length_min(ParseInt32(nameLower, value, error));
+        analyzers.set_filter_length_min(ParseInt32(nameLower, value, error));
     } else if (nameLower == "filter_length_max") {
-        analyzers->set_filter_length_max(ParseInt32(nameLower, value, error));
+        analyzers.set_filter_length_max(ParseInt32(nameLower, value, error));
     } else if (nameLower == "use_filter_snowball") {
-        analyzers->set_use_filter_snowball(ParseBool(nameLower, value, error));
+        analyzers.set_use_filter_snowball(ParseBool(nameLower, value, error));
     } else if (nameLower == "use_filter_superlemmer") {
-        analyzers->set_use_filter_superlemmer(ParseBool(nameLower, value, error));
+        analyzers.set_use_filter_superlemmer(ParseBool(nameLower, value, error));
     } else {
         error = TStringBuilder() << "Unknown index setting: " << nameLower;
         return false;

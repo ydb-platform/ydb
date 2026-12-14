@@ -7,6 +7,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/public/lib/value/value.h>
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/json_writer.h>
@@ -62,9 +63,257 @@ TCdcIndexTestCase MakeCdcIndexTestCase(NKikimrSchemeOp::EIndexType type) {
     };
 }
 
+struct TIndexRebuildWithChangefeed {
+    TTestBasicRuntime Runtime;
+    TTestEnv Env;
+    ui64 TxId = 100;
+    const TString Table = "/MyRoot/Table";
+    const TString IndexPath = Table + "/Index";
+
+    TIndexRebuildWithChangefeed()
+        : Env(Runtime, TTestEnvOptions().EnableRebuildGlobalSyncIndexes(true).EnableChangefeedsOnIndexTables(true))
+    {
+        TestCreateTable(Runtime, ++TxId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        Env.TestWaitNotification(Runtime, TxId);
+        WriteRow(Runtime, ++TxId, Table, 0, 1, "alpha");
+        WriteRow(Runtime, ++TxId, Table, 0, 2, "beta");
+        const ui64 build = Start(false);
+        Wait(build, Ydb::Table::IndexBuildState::STATE_DONE);
+        TestForgetBuildIndex(Runtime, ++TxId, TTestTxConfig::SchemeShard, "/MyRoot", build);
+        CheckIndex({{1, "alpha"}, {2, "beta"}});
+    }
+
+    ui64 Start(bool rebuild = true, Ydb::StatusIds::StatusCode expected = Ydb::StatusIds::SUCCESS) {
+        Ydb::Table::TableIndex index;
+        index.set_name("Index");
+        index.mutable_global_index();
+        if (!rebuild) {
+            index.add_index_columns("value");
+        }
+        const ui64 id = ++TxId;
+        auto* request = CreateBuildIndexRequest(id, "/MyRoot", Table, index);
+        request->Record.MutableSettings()->set_is_rebuild(rebuild);
+        const auto sender = Runtime.AllocateEdgeActor();
+        Runtime.SendToPipe(TTestTxConfig::SchemeShard, sender, request);
+        const auto response = Runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
+        UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(), expected,
+            response->Get()->Record.DebugString());
+        if (expected == Ydb::StatusIds::PRECONDITION_FAILED) {
+            UNIT_ASSERT_STRING_CONTAINS(response->Get()->Record.DebugString(),
+                "Cannot rebuild index with cdc streams");
+        }
+        return id;
+    }
+
+    void Wait(ui64 id, Ydb::Table::IndexBuildState::State state) {
+        const auto sender = Runtime.AllocateEdgeActor();
+        Runtime.SendToPipe(TTestTxConfig::SchemeShard, sender, new TEvSchemeShard::TEvNotifyTxCompletion(id));
+        const auto notification = Runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvNotifyTxCompletionResult>(
+            sender, TDuration::Seconds(30));
+        UNIT_ASSERT_C(notification, "Index build did not finish: "
+            << TestGetBuildIndex(Runtime, TTestTxConfig::SchemeShard, "/MyRoot", id).DebugString());
+        const auto result = TestGetBuildIndex(Runtime, TTestTxConfig::SchemeShard, "/MyRoot", id);
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetIndexBuild().GetState(), state, result.DebugString());
+    }
+
+    TMap<ui32, TString> IndexRows() {
+        const auto description = DescribePrivatePath(Runtime, IndexPath + "/indexImplTable", true);
+        const auto& path = description.GetPathDescription();
+        TMap<ui32, TString> rows;
+        for (const auto& partition : path.GetTablePartitions()) {
+            const auto result = ReadTable(Runtime, partition.GetDatashardId(), "indexImplTable",
+                {"value", "key"}, {"key", "value"});
+            const auto value = NClient::TValue::Create(result);
+            const auto list = value["Result"]["List"];
+            for (size_t i = 0; i < list.Size(); ++i) {
+                const auto row = list[int(i)];
+                UNIT_ASSERT(rows.emplace(ui32(row["key"]), TString(row["value"])).second);
+            }
+        }
+        return rows;
+    }
+
+    void CheckIndex(const TMap<ui32, TString>& rows) {
+        const auto description = DescribePrivatePath(Runtime, IndexPath);
+        TestDescribeResult(description, {NLs::PathExist, NLs::IndexState(NKikimrSchemeOp::EIndexStateReady),
+            NLs::IndexType(NKikimrSchemeOp::EIndexTypeGlobal)});
+        const auto& index = description.GetPathDescription().GetTableIndex();
+        UNIT_ASSERT_VALUES_EQUAL(index.KeyColumnNamesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(index.GetKeyColumnNames(0), "value");
+        UNIT_ASSERT_VALUES_EQUAL(IndexRows(), rows);
+    }
+
+    void CheckCleanup(ui64 id) {
+        TestDescribeResult(DescribePrivatePath(Runtime, TStringBuilder() << Table << "/__ydb_rebuild_" << id),
+            {NLs::PathNotExist});
+        TestDescribeResult(DescribePath(Runtime, Table), {NLs::IndexesCount(1)});
+        TestForgetBuildIndex(Runtime, ++TxId, TTestTxConfig::SchemeShard, "/MyRoot", id);
+        UNIT_ASSERT_VALUES_EQUAL(TestListBuildIndex(Runtime, TTestTxConfig::SchemeShard, "/MyRoot").EntriesSize(), 0);
+    }
+
+    TString StreamScheme(const TString& name) const {
+        return Sprintf(R"(
+            TableName: "Table"
+            StreamDescription {
+                Name: "%s"
+                Mode: ECdcStreamModeUpdate
+                Format: ECdcStreamFormatJson
+            }
+        )", name.c_str());
+    }
+};
+
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TCdcStreamTests) {
+    Y_UNIT_TEST(RebuildIndexPreservesImplementationChangefeed) {
+        TIndexRebuildWithChangefeed test;
+        auto& runtime = test.Runtime;
+        TestCreateCdcStream(runtime, ++test.TxId, test.IndexPath, R"(
+            TableName: "indexImplTable"
+            StreamDescription { Name: "Stream" Mode: ECdcStreamModeKeysOnly Format: ECdcStreamFormatProto }
+        )");
+        test.Env.TestWaitNotification(runtime, test.TxId);
+        const TString impl = test.IndexPath + "/indexImplTable";
+        const TString stream = impl + "/Stream";
+        TMap<TString, ui64> pathIds;
+        for (const auto& path : {test.IndexPath, impl, stream, stream + "/streamImpl"}) {
+            pathIds.emplace(path, DescribePrivatePath(runtime, path).GetPathDescription().GetSelf().GetPathId());
+        }
+        for (ui32 attempt = 0; attempt < 2; ++attempt) {
+            const ui64 rejected = test.Start(true, Ydb::StatusIds::PRECONDITION_FAILED);
+            TestDescribeResult(DescribePrivatePath(runtime, TStringBuilder() << test.Table << "/__ydb_rebuild_" << rejected),
+                {NLs::PathNotExist});
+            UNIT_ASSERT_VALUES_EQUAL(TestListBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot").EntriesSize(), 0);
+            for (const auto& [path, id] : pathIds) {
+                UNIT_ASSERT_VALUES_EQUAL_C(DescribePrivatePath(runtime, path).GetPathDescription().GetSelf().GetPathId(), id, path);
+            }
+            test.CheckIndex({{1, "alpha"}, {2, "beta"}});
+        }
+        TestDropCdcStream(runtime, ++test.TxId, test.IndexPath, R"(
+            TableName: "indexImplTable" StreamName: "Stream"
+        )");
+        test.Env.TestWaitNotification(runtime, test.TxId);
+        const ui64 retry = test.Start();
+        test.Wait(retry, Ydb::Table::IndexBuildState::STATE_DONE);
+        test.CheckIndex({{1, "alpha"}, {2, "beta"}});
+        test.CheckCleanup(retry);
+        UNIT_ASSERT(DescribePrivatePath(runtime, test.IndexPath).GetPathDescription().GetSelf().GetPathId()
+            != pathIds.at(test.IndexPath));
+        TestDescribeResult(DescribePrivatePath(runtime, stream), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(RebuildIndexRejectsChangefeedBeforeReplacement) {
+        TIndexRebuildWithChangefeed test;
+        auto& runtime = test.Runtime;
+        const TMap<ui32, TString> rows = {{1, "alpha"}, {2, "beta"}};
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> replacement(runtime, [](const auto& event) {
+            const auto& record = event->Get()->Record;
+            return record.TransactionSize() && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpMoveIndex;
+        });
+        Y_DEFER { replacement.Stop().Unblock(); };
+        const ui64 build = test.Start();
+        runtime.WaitFor("index rebuild replacement", [&] { return !replacement.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", build)
+            .GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_APPLYING);
+        TestDescribeResult(DescribePrivatePath(runtime, TStringBuilder() << test.Table << "/__ydb_rebuild_" << build),
+            {NLs::IndexState(NKikimrSchemeOp::EIndexStateReady)});
+        test.CheckIndex(rows);
+
+        TestCreateCdcStream(runtime, ++test.TxId, test.IndexPath, R"(
+            TableName: "indexImplTable"
+            StreamDescription {
+                Name: "Stream_continuousBackupImpl"
+                Mode: ECdcStreamModeKeysOnly
+                Format: ECdcStreamFormatProto
+            }
+        )", {NKikimrScheme::StatusMultipleModifications});
+        replacement.Stop().Unblock();
+        test.Wait(build, Ydb::Table::IndexBuildState::STATE_DONE);
+        test.CheckCleanup(build);
+        test.CheckIndex(rows);
+        TestDescribeResult(DescribePrivatePath(runtime, test.IndexPath + "/indexImplTable/Stream_continuousBackupImpl"),
+            {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(RebuildIndexBlocksChangefeedSchemaChanges) {
+        TIndexRebuildWithChangefeed test;
+        auto& runtime = test.Runtime;
+        const TMap<ui32, TString> rows = {{1, "alpha"}, {2, "beta"}};
+        TestCreateCdcStream(runtime, ++test.TxId, "/MyRoot", test.StreamScheme("Stream"));
+        test.Env.TestWaitNotification(runtime, test.TxId);
+        const ui64 streamId = DescribePrivatePath(runtime, test.Table + "/Stream").GetPathDescription().GetSelf().GetPathId();
+        const ui64 liveId = DescribePrivatePath(runtime, test.IndexPath).GetPathDescription().GetSelf().GetPathId();
+        TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> filling(runtime);
+        Y_DEFER { filling.Stop().Unblock(); };
+        const ui64 build = test.Start();
+        runtime.WaitFor("index rebuild scan", [&] { return !filling.empty(); });
+
+        TestCreateCdcStream(runtime, ++test.TxId, "/MyRoot", test.StreamScheme("Another"),
+            {NKikimrScheme::StatusMultipleModifications});
+        TestAlterCdcStream(runtime, ++test.TxId, "/MyRoot", R"(
+            TableName: "Table" StreamName: "Stream" Disable {}
+        )", {NKikimrScheme::StatusMultipleModifications});
+        TestDropCdcStream(runtime, ++test.TxId, "/MyRoot", R"(
+            TableName: "Table" StreamName: "Stream"
+        )", {NKikimrScheme::StatusMultipleModifications});
+        TestDescribeResult(DescribePrivatePath(runtime, test.Table + "/Another"), {NLs::PathNotExist});
+        const auto stream = DescribePrivatePath(runtime, test.Table + "/Stream");
+        TestDescribeResult(stream, {NLs::StreamState(NKikimrSchemeOp::ECdcStreamStateReady)});
+        UNIT_ASSERT_VALUES_EQUAL(stream.GetPathDescription().GetSelf().GetPathId(), streamId);
+        test.CheckIndex(rows);
+        UNIT_ASSERT_VALUES_EQUAL(DescribePrivatePath(runtime, test.IndexPath).GetPathDescription().GetSelf().GetPathId(), liveId);
+
+        TestCreateTable(runtime, ++test.TxId, "/MyRoot", R"(
+            Name: "Other"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )");
+        test.Env.TestWaitNotification(runtime, test.TxId);
+        TestCreateCdcStream(runtime, ++test.TxId, "/MyRoot", R"(
+            TableName: "Other"
+            StreamDescription { Name: "Stream" Mode: ECdcStreamModeKeysOnly Format: ECdcStreamFormatProto }
+        )");
+        test.Env.TestWaitNotification(runtime, test.TxId);
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Other/Stream"),
+            {NLs::StreamState(NKikimrSchemeOp::ECdcStreamStateReady)});
+
+        TestCancelBuildIndex(runtime, ++test.TxId, TTestTxConfig::SchemeShard, "/MyRoot", build);
+        filling.Stop().Unblock();
+        test.Wait(build, Ydb::Table::IndexBuildState::STATE_CANCELLED);
+        test.CheckCleanup(build);
+        test.CheckIndex(rows);
+        UNIT_ASSERT_VALUES_EQUAL(DescribePrivatePath(runtime, test.IndexPath).GetPathDescription().GetSelf().GetPathId(), liveId);
+
+        // The same CDC operations must succeed once cancellation releases the table lock.
+        TestCreateCdcStream(runtime, ++test.TxId, "/MyRoot", test.StreamScheme("Another"));
+        test.Env.TestWaitNotification(runtime, test.TxId);
+        TestDropCdcStream(runtime, ++test.TxId, "/MyRoot", R"(
+            TableName: "Table" StreamName: "Stream"
+        )");
+        test.Env.TestWaitNotification(runtime, test.TxId);
+        TestDescribeResult(DescribePrivatePath(runtime, test.Table + "/Stream"), {NLs::PathNotExist});
+        const ui64 anotherId = DescribePrivatePath(runtime, test.Table + "/Another").GetPathDescription().GetSelf().GetPathId();
+        const ui64 retry = test.Start();
+        test.Wait(retry, Ydb::Table::IndexBuildState::STATE_DONE);
+        test.CheckIndex(rows);
+        test.CheckCleanup(retry);
+        UNIT_ASSERT(DescribePrivatePath(runtime, test.IndexPath).GetPathDescription().GetSelf().GetPathId() != liveId);
+        const auto another = DescribePrivatePath(runtime, test.Table + "/Another");
+        TestDescribeResult(another, {NLs::StreamState(NKikimrSchemeOp::ECdcStreamStateReady)});
+        UNIT_ASSERT_VALUES_EQUAL(another.GetPathDescription().GetSelf().GetPathId(), anotherId);
+        TestDropCdcStream(runtime, ++test.TxId, "/MyRoot", R"(
+            TableName: "Table" StreamName: "Another"
+        )");
+        test.Env.TestWaitNotification(runtime, test.TxId);
+        TestDescribeResult(DescribePrivatePath(runtime, test.Table + "/Another"), {NLs::PathNotExist});
+    }
+
     Y_UNIT_TEST(Basic) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));

@@ -363,7 +363,9 @@ RewriteInputForConstraint(const TExprBase& inputRows, const THashSet<TStringBuf>
         }
     }
 
-    YDB_LOG_ENSURE(!hasUniqIndex || !usedIndexes.empty());
+    // A partial write can omit the entire unique key. Its columns are then
+    // populated by the lookup below, including while a replacement is filling.
+    YDB_LOG_ENSURE(!hasUniqIndex || !usedIndexes.empty() || !missedKeyInput.empty());
 
     if (!hasUniqIndex) {
         missedKeyInput.clear();

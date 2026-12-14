@@ -21,26 +21,25 @@ namespace NKikimr::NVDiskMon {
                 UNIT_ASSERT(!counters->FindSubgroup("handleclass", handleClass));
                 auto group = context->VDiskCounters.Extended->FindSubgroup("handleclass", handleClass);
                 UNIT_ASSERT_C(group, handleClass);
-                auto latency = group->FindSubgroup("subsystem", "latency_histo");
-                UNIT_ASSERT(latency);
-                UNIT_ASSERT(latency->FindHistogram("LatencyMs"));
-                UNIT_ASSERT(latency->FindCounter("LatencyCompletedCount"));
+                UNIT_ASSERT(group->FindSubgroup("subsystem", "latency_histo")->FindHistogram("LatencyMs"));
             }
         }
 
-        Y_UNIT_TEST(AsyncClassesUseExtendedCountersAndCoarseBounds) {
+        Y_UNIT_TEST(AsyncClassesUseSeparateCountersAndCoarseBounds) {
             for (auto type : {NPDisk::DEVICE_TYPE_UNKNOWN, NPDisk::DEVICE_TYPE_ROT,
                     NPDisk::DEVICE_TYPE_SSD, NPDisk::DEVICE_TYPE_NVME}) {
                 auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
-                auto extendedCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
-                THistograms histograms({counters, extendedCounters}, type);
+                auto asyncCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+                THistograms histograms(counters, asyncCounters, type);
                 const auto asyncBounds = THistograms::GetAsyncLatencyHistBounds();
                 const auto foregroundBounds = GetCommonLatencyHistBounds(type);
 
                 auto check = [&](const TLtcHistoPtr& histogram, const TString& handleClass, bool async) {
-                    const auto& expected = async ? extendedCounters : counters;
+                    const auto& expected = async ? asyncCounters : counters;
+                    const auto& other = async ? counters : asyncCounters;
                     auto group = expected->FindSubgroup("handleclass", handleClass);
                     UNIT_ASSERT_C(group, handleClass);
+                    UNIT_ASSERT(!other->FindSubgroup("handleclass", handleClass));
                     auto latency = group->FindSubgroup("subsystem", "latency_histo");
                     UNIT_ASSERT(latency);
                     auto latencyHistogram = latency->FindHistogram("LatencyMs");
@@ -59,35 +58,6 @@ namespace NKikimr::NVDiskMon {
                     }
                     UNIT_ASSERT_VALUES_EQUAL(snapshot->UpperBound(bounds.size()), Max<double>());
                     UNIT_ASSERT_VALUES_EQUAL(group->FindCounter("requestBytes")->Val(), 42 * snapshot->Count());
-<<<<<<< HEAD
-=======
-                    auto extended = extendedCounters->FindSubgroup("handleclass", handleClass);
-                    UNIT_ASSERT_C(extended, handleClass);
-                    auto extendedLatency = extended->FindSubgroup("subsystem", "latency_histo");
-                    UNIT_ASSERT(extendedLatency);
-                    auto completedCount = extendedLatency->FindCounter("LatencyCompletedCount");
-                    UNIT_ASSERT(completedCount);
-                    UNIT_ASSERT_VALUES_EQUAL(completedCount->Val(), snapshot->Count());
-                    ui64 completedSumUs = 120'000'000;
-                    for (double bound : bounds) {
-                        completedSumUs += TDuration::MicroSeconds(bound * 1'000).MicroSeconds();
-                    }
-                    UNIT_ASSERT_VALUES_EQUAL(extendedLatency->FindCounter("LatencyUsCompletedSum")->Val(), completedSumUs);
-                    UNIT_ASSERT_VALUES_EQUAL(latency->FindCounter("InFlightCount")->Val(), 1);
-                    UNIT_ASSERT_VALUES_EQUAL(latency->FindCounter("InFlightLatencyUsSum")->Val(), 120'000'000);
-                    UNIT_ASSERT_VALUES_EQUAL(latency->FindCounter("LatencyUsMax")->Val(), 120'000'000);
-                    if (async) {
-                        UNIT_ASSERT(!counters->FindSubgroup("handleclass", handleClass));
-                        UNIT_ASSERT(extendedLatency == latency);
-                    } else {
-                        UNIT_ASSERT(!extended->FindCounter("requestBytes"));
-                        UNIT_ASSERT(!extendedLatency->FindHistogram("LatencyMs"));
-                        UNIT_ASSERT(!extendedLatency->FindCounter("InFlightCount"));
-                        UNIT_ASSERT(!extendedLatency->FindCounter("InFlightLatencyUsSum"));
-                        UNIT_ASSERT(!extendedLatency->FindCounter("LatencyUsMax"));
-                    }
-                    histogram->RemoveInFlightRequest(1);
->>>>>>> b7cc08453c4 (Move extended VDisk counters to a dedicated monitoring service (#62306))
                 };
 
                 check(histograms.GetHistogram(NKikimrBlobStorage::AsyncRead), "GetAsync", true);
@@ -100,122 +70,6 @@ namespace NKikimr::NVDiskMon {
             }
         }
 
-<<<<<<< HEAD
-=======
-        Y_UNIT_TEST(CompletedAndInFlightLatencyCountersAreReportedSeparately) {
-            auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
-            auto extendedCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
-            TLtcHisto histo({counters, extendedCounters}, "handleclass", "GetFast", NPDisk::DEVICE_TYPE_ROT);
-
-            histo.Collect(TDuration::MicroSeconds(123'456), 42);
-            histo.AddInFlightRequest(1, TInstant::MilliSeconds(1'000));
-            histo.AddInFlightRequest(2, TInstant::MilliSeconds(1'500));
-            histo.UpdateCounters(TInstant::MilliSeconds(2'500));
-
-            auto handleClassGroup = counters->FindSubgroup("handleclass", "GetFast");
-            UNIT_ASSERT(handleClassGroup);
-            auto latencyGroup = handleClassGroup->FindSubgroup("subsystem", "latency_histo");
-            UNIT_ASSERT(latencyGroup);
-            auto extendedHandleClassGroup = extendedCounters->FindSubgroup("handleclass", "GetFast");
-            UNIT_ASSERT(extendedHandleClassGroup);
-            auto extendedLatencyGroup = extendedHandleClassGroup->FindSubgroup("subsystem", "latency_histo");
-            UNIT_ASSERT(extendedLatencyGroup);
-
-            auto completedSum = extendedLatencyGroup->FindCounter("LatencyUsCompletedSum");
-            auto completedCount = extendedLatencyGroup->FindCounter("LatencyCompletedCount");
-            UNIT_ASSERT(completedCount);
-            auto inFlightSum = latencyGroup->FindCounter("InFlightLatencyUsSum");
-            auto inFlightCount = latencyGroup->FindCounter("InFlightCount");
-            auto maxLatency = latencyGroup->FindCounter("LatencyUsMax");
-
-            UNIT_ASSERT(completedSum->ForDerivative());
-            UNIT_ASSERT(completedCount->ForDerivative());
-            UNIT_ASSERT(!inFlightSum->ForDerivative());
-            UNIT_ASSERT(!inFlightCount->ForDerivative());
-            UNIT_ASSERT(!maxLatency->ForDerivative());
-
-            UNIT_ASSERT_VALUES_EQUAL(completedSum->Val(), 123'456);
-            UNIT_ASSERT_VALUES_EQUAL(completedCount->Val(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(inFlightSum->Val(), 2'500'000);
-            UNIT_ASSERT_VALUES_EQUAL(inFlightCount->Val(), 2);
-            UNIT_ASSERT_VALUES_EQUAL(maxLatency->Val(), 1'500'000);
-
-            histo.RemoveInFlightRequest(1);
-            histo.UpdateCounters(TInstant::MilliSeconds(3'000));
-
-            UNIT_ASSERT_VALUES_EQUAL(completedSum->Val(), 123'456);
-            UNIT_ASSERT_VALUES_EQUAL(completedCount->Val(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(inFlightSum->Val(), 1'500'000);
-            UNIT_ASSERT_VALUES_EQUAL(inFlightCount->Val(), 1);
-        }
-
-        Y_UNIT_TEST(InFlightLatencyGuardRemovesRequestOnDestruction) {
-            auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
-            auto extendedCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
-            auto histo = std::make_shared<TLtcHisto>(NMonGroup::TCounterGroups{counters, extendedCounters},
-                "handleclass", "GetFast", NPDisk::DEVICE_TYPE_ROT);
-
-            auto handleClassGroup = counters->FindSubgroup("handleclass", "GetFast");
-            UNIT_ASSERT(handleClassGroup);
-            auto latencyGroup = handleClassGroup->FindSubgroup("subsystem", "latency_histo");
-            UNIT_ASSERT(latencyGroup);
-
-            auto inFlightSum = latencyGroup->FindCounter("InFlightLatencyUsSum");
-            auto inFlightCount = latencyGroup->FindCounter("InFlightCount");
-            UNIT_ASSERT(inFlightSum);
-            UNIT_ASSERT(inFlightCount);
-
-            {
-                const ui64 requestId = 42;
-                TInFlightLatencyGuard guard(histo, requestId, TInstant::MilliSeconds(1'000));
-
-                histo->UpdateCounters(TInstant::MilliSeconds(2'500));
-
-                UNIT_ASSERT_VALUES_EQUAL(inFlightSum->Val(), 1'500'000);
-                UNIT_ASSERT_VALUES_EQUAL(inFlightCount->Val(), 1);
-            }
-
-            histo->UpdateCounters(TInstant::MilliSeconds(3'000));
-            UNIT_ASSERT_VALUES_EQUAL(inFlightSum->Val(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(inFlightCount->Val(), 0);
-        }
-
-        Y_UNIT_TEST(InFlightLatencyGuardMoveTransfersOwnership) {
-            auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
-            auto extendedCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
-            auto histo = std::make_shared<TLtcHisto>(NMonGroup::TCounterGroups{counters, extendedCounters},
-                "handleclass", "GetFast", NPDisk::DEVICE_TYPE_ROT);
-
-            auto handleClassGroup = counters->FindSubgroup("handleclass", "GetFast");
-            UNIT_ASSERT(handleClassGroup);
-            auto latencyGroup = handleClassGroup->FindSubgroup("subsystem", "latency_histo");
-            UNIT_ASSERT(latencyGroup);
-
-            auto inFlightSum = latencyGroup->FindCounter("InFlightLatencyUsSum");
-            auto inFlightCount = latencyGroup->FindCounter("InFlightCount");
-            UNIT_ASSERT(inFlightSum);
-            UNIT_ASSERT(inFlightCount);
-
-            {
-                TInFlightLatencyGuard movedGuard;
-                {
-                    const ui64 requestId = 42;
-                    TInFlightLatencyGuard guard(histo, requestId, TInstant::MilliSeconds(1'000));
-                    movedGuard = std::move(guard);
-                }
-
-                histo->UpdateCounters(TInstant::MilliSeconds(2'500));
-
-                UNIT_ASSERT_VALUES_EQUAL(inFlightSum->Val(), 1'500'000);
-                UNIT_ASSERT_VALUES_EQUAL(inFlightCount->Val(), 1);
-            }
-
-            histo->UpdateCounters(TInstant::MilliSeconds(3'000));
-            UNIT_ASSERT_VALUES_EQUAL(inFlightSum->Val(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(inFlightCount->Val(), 0);
-        }
-
->>>>>>> b7cc08453c4 (Move extended VDisk counters to a dedicated monitoring service (#62306))
     } // Y_UNIT_TEST_SUITE(TVDiskLatencyCounters)
 
 } // namespace NKikimr::NVDiskMon

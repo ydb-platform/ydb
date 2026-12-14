@@ -34,24 +34,13 @@ namespace NKikimr {
                 TReplQuoter::TPtr replPDiskWriteQuoter,
                 TReplQuoter::TPtr replNodeRequestQuoter,
                 TReplQuoter::TPtr replNodeResponseQuoter,
-<<<<<<< HEAD
-                TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskAsyncCounters)
-        : TBSProxyContext(vdiskCounters->GetSubgroup("subsystem", "memhull"))
-        , VDiskActorId(vdiskActorId)
-        , Top(std::move(top))
-        , VDiskCounters(vdiskCounters)
-        , VDiskAsyncCounters(vdiskAsyncCounters ? std::move(vdiskAsyncCounters) : vdiskCounters)
-=======
-                TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskSpaceReportCounters,
                 TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskExtendedCounters)
         : TBSProxyContext(vdiskCounters->GetSubgroup("subsystem", "memhull"))
         , VDiskActorId(vdiskActorId)
         , Top(std::move(top))
         , VDiskCounters{vdiskCounters, std::move(vdiskExtendedCounters)}
-        , VDiskSpaceReportCounters(std::move(vdiskSpaceReportCounters))
->>>>>>> b7cc08453c4 (Move extended VDisk counters to a dedicated monitoring service (#62306))
         , VDiskMemCounters(vdiskCounters->GetSubgroup("subsystem", "memhull"))
-        , Histograms(VDiskCounters, type)
+        , Histograms(VDiskCounters.Regular, VDiskCounters.Extended, type)
         , IFaceMonGroup(std::make_shared<NMonGroup::TVDiskIFaceGroup>(VDiskCounters, "subsystem", "interface"))
         , GroupId(selfVDisk.GroupID)
         , ShortSelfVDisk(selfVDisk)

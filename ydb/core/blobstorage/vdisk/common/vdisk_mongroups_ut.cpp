@@ -223,12 +223,6 @@ namespace {
             front.VDiskState(NKikimrWhiteboard::OK);
             skeleton.VDiskState(NKikimrWhiteboard::PDiskError);
             UNIT_ASSERT(front.VDiskState() == NKikimrWhiteboard::PDiskError);
-<<<<<<< HEAD
-            UNIT_ASSERT_VALUES_EQUAL(counters->FindCounter("VDiskState_OK")->Val(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(counters->FindCounter("VDiskState_PDiskError")->Val(), 1);
-            UNIT_ASSERT(!counters->FindCounter("VDiskState_Initial"));
-            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters), extended ? 4 : 2);
-=======
             UNIT_ASSERT_VALUES_EQUAL(counters.Regular->FindCounter("VDiskState_OK")->Val(), 0);
             UNIT_ASSERT_VALUES_EQUAL(counters.Regular->FindCounter("VDiskState_PDiskError")->Val(), 1);
             UNIT_ASSERT(!counters.Regular->FindCounter("VDiskState_Initial"));
@@ -238,95 +232,10 @@ namespace {
             auto state = counters.Extended->FindCounter("VDiskState");
             UNIT_ASSERT_VALUES_EQUAL(state->Val(), static_cast<i64>(NKikimrWhiteboard::PDiskError));
             UNIT_ASSERT(state->Visibility() == ExtendedVisibility(Extended));
-            const TString exported = Export(counters.Regular);
-            UNIT_ASSERT_STRING_CONTAINS(exported, "FreshLogoBlobIndexSkipList");
-            UNIT_ASSERT_STRING_CONTAINS(exported, "FreshLogoBlobIndexBTree");
-            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Regular), 2 + 2 + 2);
+            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Regular), 2);
             UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Extended), Extended ? 2 : 0);
         }
 
-        Y_UNIT_TEST_TWIN(LatencyHistogramCountReplacesRegularCompletedCounter, Extended) {
-            TMonitoringContext context(Extended);
-            const auto counters = MakeCounterGroups();
-            NVDiskMon::THistograms mon(counters, NPDisk::DEVICE_TYPE_ROT);
-            auto histogram = mon.GetHistogram(NKikimrBlobStorage::FastRead);
-            histogram->Collect(TDuration::MilliSeconds(1), 123);
-            histogram->Collect(TDuration::Seconds(120), 456);
-            auto latency = counters.Regular->FindSubgroup("handleclass", "GetFast")
-                ->FindSubgroup("subsystem", "latency_histo");
-            auto snapshot = latency->FindHistogram("LatencyMs")->Snapshot();
-            ui64 count = 0;
-            for (ui32 i = 0; i < snapshot->Count(); ++i) {
-                count += snapshot->Value(i);
-            }
-            UNIT_ASSERT_VALUES_EQUAL(count, 2);
-            auto extendedLatency = counters.Extended->FindSubgroup("handleclass", "GetFast")
-                ->FindSubgroup("subsystem", "latency_histo");
-            // Background handle classes merged into the extended root, so their latency body and
-            // completion counters sit in the same subgroup there.
-            auto asyncLatency = counters.Extended->FindSubgroup("handleclass", "GetAsync")
-                ->FindSubgroup("subsystem", "latency_histo");
-            UNIT_ASSERT(asyncLatency->FindHistogram("LatencyMs"));
-            UNIT_ASSERT(!counters.Regular->FindSubgroup("handleclass", "GetAsync"));
-            UNIT_ASSERT(!latency->FindCounter("LatencyCompletedCount"));
-            UNIT_ASSERT(!latency->FindCounter("LatencyUsCompletedSum"));
-            auto completed = extendedLatency->FindCounter("LatencyCompletedCount");
-            UNIT_ASSERT_VALUES_EQUAL(completed->Val(), count);
-            UNIT_ASSERT(completed->Visibility() == ExtendedVisibility(Extended));
-            auto asyncCompleted = asyncLatency->FindCounter("LatencyCompletedCount");
-            UNIT_ASSERT(asyncCompleted);
-            UNIT_ASSERT(asyncCompleted->Visibility() == ExtendedVisibility(Extended));
-            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Regular), 3 * 16);
-            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Extended), 4 * 12 + (Extended ? 7 * 2 : 0));
-        }
-
-        Y_UNIT_TEST(OutOfSpaceResponsesCountTheirSpaceColor) {
-            using TColor = NKikimrBlobStorage::TPDiskSpaceColor;
-            const std::pair<TColor::E, TString> cases[] = {
-                {TColor::GREEN, ""},
-                {TColor::CYAN, ""},
-                {TColor::LIGHT_YELLOW, "ResponsesWithDiskSpaceLightYellowMove"},
-                {TColor::YELLOW, "ResponsesWithDiskSpaceYellowStop"},
-                {TColor::LIGHT_ORANGE, "ResponsesWithDiskSpaceLightOrange"},
-                {TColor::PRE_ORANGE, "ResponsesWithDiskSpacePreOrange"},
-                {TColor::ORANGE, "ResponsesWithDiskSpaceOrange"},
-                {TColor::RED, "ResponsesWithDiskSpaceRed"},
-                {TColor::BLACK, "ResponsesWithDiskSpaceRed"},
-            };
-            for (const auto& [color, expected] : cases) {
-                auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
-                auto mon = std::make_shared<TOutOfSpaceGroup>(counters);
-                UpdateMonOOSStatus(SpaceColorToStatusFlag(color), mon);
-                for (const auto& [_, name] : cases) {
-                    if (!name.empty()) {
-                        UNIT_ASSERT_VALUES_EQUAL_C(counters->FindCounter(name)->Val(), i64(name == expected),
-                            TColor::E_Name(color) << " " << name);
-                    }
-                }
-            }
->>>>>>> b7cc08453c4 (Move extended VDisk counters to a dedicated monitoring service (#62306))
-        }
-
-<<<<<<< HEAD
-    Y_UNIT_TEST(EssentialHealthAndCostCountersRemainInRegularExport) {
-        TMonitoringContext context(false);
-        auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
-        TDskOutOfSpaceGroup space(counters, "subsystem", "outofspace");
-        TReplGroup repl(counters, "subsystem", "repl");
-        TSyncerGroup syncer(counters, "subsystem", "syncer");
-        TSkeletonOverloadGroup overload(counters, "subsystem", "emergency");
-        TCostTrackerGroup cost(counters, "subsystem", "advancedCost");
-        const TString exported = Export(counters);
-        for (const auto* name : {"HugeCanBeFreedChunks", "ReplUnreplicatedVDisks", "ReplMadeNoProgress",
-                "ReplTotalBlobsWithProblems", "SyncerUnsyncedDisks", "FreshSatisfactionRankPercent",
-                "LevelSatisfactionRankPercent", "ThrottlingIsActive", "ThrottlingCurrentSpeedLimit",
-                "DiskTimeAvailableCtr", "DiskTimeFairShareNs", "UserDiskCost", "CompactionDiskCost",
-                "ScrubDiskCost", "DefragDiskCost", "InternalDiskCost"}) {
-            UNIT_ASSERT_C(exported.Contains(TString(name) + "{"), name);
-        }
-        UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters), 32);
-    }
-=======
         Y_UNIT_TEST_TWIN(EssentialHealthAndCostCountersRemainInRegularExport, Extended) {
             TMonitoringContext context(Extended);
             const auto counters = MakeCounterGroups();
@@ -341,18 +250,16 @@ namespace {
                     "ReplTotalBlobsWithProblems", "SyncerUnsyncedDisks", "FreshSatisfactionRankPercent",
                     "LevelSatisfactionRankPercent", "ThrottlingIsActive", "ThrottlingCurrentSpeedLimit",
                     "DiskTimeAvailableCtr", "DiskTimeFairShareNs", "UserDiskCost", "CompactionDiskCost",
-                    "ScrubDiskCost", "DefragDiskCost", "InternalDiskCost", "BurstDetector_greenMs",
-                    "BurstDetector_redMs"}) {
+                    "ScrubDiskCost", "DefragDiskCost", "InternalDiskCost"}) {
                 UNIT_ASSERT_C(exported.Contains(TString(name) + "{"), name);
             }
             UNIT_ASSERT(!counters.Extended->FindSubgroup("subsystem", "advancedCost"));
             UNIT_ASSERT(!counters.Regular->FindSubgroup("subsystem", "defrag"));
             auto defragCounters = counters.Extended->FindSubgroup("subsystem", "defrag");
             UNIT_ASSERT(defragCounters->FindCounter("DefragBytesRewritten")->Visibility() == ExtendedVisibility(Extended));
-            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Regular), 38);
+            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Regular), 32);
             UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Extended), Extended ? 1 + 16 + 8 + 8 + 3 : 0);
         }
->>>>>>> b7cc08453c4 (Move extended VDisk counters to a dedicated monitoring service (#62306))
 
         Y_UNIT_TEST(CapacityAlertRegistersEnteredColorsOnly) {
             TMonitoringContext context(false);

@@ -701,19 +701,9 @@ namespace NKikimr {
         TVDiskID SelfVDiskId;
         TActorId SkeletonId;
         std::vector<std::pair<TString, TString>> CountersChain;
-<<<<<<< HEAD
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskCountersBase;
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskCounters;
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskAsyncCountersBase;
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskAsyncCounters;
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> SkeletonFrontGroup;
-=======
         NMonGroup::TCounterGroups VDiskCountersBase;
         NMonGroup::TCounterGroups VDiskCounters;
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskSpaceReportCountersBase;
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskSpaceReportCounters;
         NMonGroup::TCounterGroups SkeletonFrontGroup;
->>>>>>> b7cc08453c4 (Move extended VDisk counters to a dedicated monitoring service (#62306))
         ::NMonitoring::TDynamicCounters::TCounterPtr AccessDeniedMessages;
         std::unique_ptr<TIntQueueClass> IntQueueAsyncGets;
         std::unique_ptr<TIntQueueClass> IntQueueFastGets;
@@ -795,22 +785,8 @@ namespace NKikimr {
             VCtx = MakeIntrusive<TVDiskContext>(ctx.SelfID, GInfo->PickTopology(), VDiskCounters.Regular, SelfVDiskId,
                         TActivationContext::ActorSystem(), baseInfo.DeviceType, baseInfo.PDiskId, baseInfo.DonorMode,
                         baseInfo.ReplPDiskReadQuoter, baseInfo.ReplPDiskWriteQuoter, baseInfo.ReplNodeRequestQuoter,
-<<<<<<< HEAD
-                        baseInfo.ReplNodeResponseQuoter, VDiskAsyncCounters);
-=======
-                        baseInfo.ReplNodeResponseQuoter, VDiskSpaceReportCounters, VDiskCounters.Extended);
+                        baseInfo.ReplNodeResponseQuoter, VDiskCounters.Extended);
 
-            // report every change of local chunk space color to the NodeWarden right away (it forwards the report to
-            // BS_CONTROLLER); from then on NodeWarden takes this VDisk's color from these reports only
-            if (TActorSystem *actorSystem = VCtx->ActorSystem; actorSystem && !baseInfo.DonorMode) {
-                const ui32 nodeId = ctx.SelfID.NodeId();
-                VCtx->GetOutOfSpaceState().SetLocalChunkColorChangedCallback([actorSystem, nodeId, vdiskId = SelfVDiskId,
-                        pdiskId = baseInfo.PDiskId, vslotId = baseInfo.VDiskSlotId](NPDisk::TStatusFlags flags, ui64 sequence) {
-                    actorSystem->Send(MakeBlobStorageNodeWardenID(nodeId), new TEvBlobStorage::TEvControllerUpdateDiskStatus(
-                        vdiskId, nodeId, pdiskId, vslotId, flags, sequence));
-                });
-            }
->>>>>>> b7cc08453c4 (Move extended VDisk counters to a dedicated monitoring service (#62306))
 
             // create IntQueues
             IntQueueAsyncGets = std::make_unique<TIntQueueClass>(
@@ -2386,22 +2362,11 @@ namespace NKikimr {
             , SelfVDiskId(GInfo->GetVDiskId(Config->BaseInfo.VDiskIdShort))
             , SkeletonId()
             , CountersChain(CreateCountersChain(Config, GInfo))
-<<<<<<< HEAD
-            , VDiskCountersBase(GetServiceCounters(counters, "vdisks"))
-            , VDiskCounters(CreateVDiskCounters(VDiskCountersBase, CountersChain))
-            , VDiskAsyncCountersBase(GetServiceCounters(counters, "vdisks_async"))
-            , VDiskAsyncCounters(CreateVDiskCounters(VDiskAsyncCountersBase, CountersChain))
-            , SkeletonFrontGroup(VDiskCounters->GetSubgroup("subsystem", "skeletonfront"))
-            , AccessDeniedMessages(SkeletonFrontGroup->GetCounter("AccessDeniedMessages", true))
-=======
             , VDiskCountersBase{GetServiceCounters(counters, "vdisks"), GetServiceCounters(counters, "vdisks_extended")}
             , VDiskCounters{CreateVDiskCounters(VDiskCountersBase.Regular, CountersChain),
                     CreateVDiskCounters(VDiskCountersBase.Extended, CountersChain)}
-            , VDiskSpaceReportCountersBase(GetServiceCounters(counters, "vdisk_space_report"))
-            , VDiskSpaceReportCounters(CreateVDiskCounters(VDiskSpaceReportCountersBase, CountersChain))
             , SkeletonFrontGroup(VDiskCounters.GetSubgroup("subsystem", "skeletonfront"))
             , AccessDeniedMessages(SkeletonFrontGroup.Regular->GetCounter("AccessDeniedMessages", true))
->>>>>>> b7cc08453c4 (Move extended VDisk counters to a dedicated monitoring service (#62306))
 
             , ExtQueueAsyncGets(NKikimrBlobStorage::EVDiskQueueId::GetAsyncRead,
                                 "AsyncGet",
@@ -2459,18 +2424,8 @@ namespace NKikimr {
             const TActorContext& ctx = TActivationContext::AsActorContext();
             DisconnectClients(ctx);
             ActiveActors.KillAndClear(ctx);
-<<<<<<< HEAD
-            VDiskCountersBase->RemoveSubgroupChain(CountersChain);
-            VDiskAsyncCountersBase->RemoveSubgroupChain(CountersChain);
-=======
-            // Zero before the unlink so a scrape during teardown does not keep a stale 1.
-            if (!Config->BaseInfo.DonorMode) {
-                VDiskMonGroup.ClearIndexAndAllocatorModes();
-            }
             VDiskCountersBase.Regular->RemoveSubgroupChain(CountersChain);
             VDiskCountersBase.Extended->RemoveSubgroupChain(CountersChain);
-            VDiskSpaceReportCountersBase->RemoveSubgroupChain(CountersChain);
->>>>>>> b7cc08453c4 (Move extended VDisk counters to a dedicated monitoring service (#62306))
             TActivationContext::Send(new IEventHandle(TEvents::TSystem::Gone, 0,
                 MakeBlobStorageNodeWardenID(SelfId().NodeId()), SelfId(), nullptr, 0));
             TActorBootstrapped::PassAway();

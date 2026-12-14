@@ -41,13 +41,7 @@ namespace NKikimr {
         // ActorId of the main VDisk actor (currently ActorId of SkeletonFront)
         const TActorId VDiskActorId;
         const std::shared_ptr<TBlobStorageGroupInfo::TTopology> Top;
-<<<<<<< HEAD
-        const TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskCounters;
-        const TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskAsyncCounters;
-=======
         const NMonGroup::TCounterGroups VDiskCounters;
-        const TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskSpaceReportCounters;
->>>>>>> b7cc08453c4 (Move extended VDisk counters to a dedicated monitoring service (#62306))
         const TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskMemCounters;
         // latency histograms
         NVDiskMon::THistograms Histograms;
@@ -110,12 +104,7 @@ namespace NKikimr {
                 TReplQuoter::TPtr replPDiskWriteQuoter = nullptr,
                 TReplQuoter::TPtr replNodeRequestQuoter = nullptr,
                 TReplQuoter::TPtr replNodeResponseQuoter = nullptr,
-<<<<<<< HEAD
-                TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskAsyncCounters = nullptr);
-=======
-                TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskSpaceReportCounters = nullptr,
                 TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskExtendedCounters = MakeIntrusive<NMonitoring::TDynamicCounters>());
->>>>>>> b7cc08453c4 (Move extended VDisk counters to a dedicated monitoring service (#62306))
 
         // The function checks response from PDisk. Normally, it's OK.
         // Other alternatives are: 1) shutdown; 2) FAIL

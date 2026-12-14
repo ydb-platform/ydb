@@ -13,7 +13,8 @@ namespace NKikimr {
         class THistograms {
         public:
             THistograms(
-                const NMonGroup::TCounterGroups& counters,
+                const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
+                const TIntrusivePtr<::NMonitoring::TDynamicCounters>& asyncCounters,
                 NPDisk::EDeviceType type);
             const NVDiskMon::TLtcHistoPtr &GetHistogram(NKikimrBlobStorage::EGetHandleClass handleClass) const;
             const NVDiskMon::TLtcHistoPtr &GetHistogram(NKikimrBlobStorage::EPutHandleClass handleClass) const;

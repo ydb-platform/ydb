@@ -131,24 +131,6 @@ namespace NKikimr {
             return FindSubgroup(group, "subsystem", "latency_histo");
         }
 
-<<<<<<< HEAD
-=======
-        TIntrusivePtr<NMonitoring::TDynamicCounters> GetPutUserDataLatencyGroup(
-            const TIntrusivePtr<NMonitoring::TDynamicCounters>& counters,
-            const TIntrusivePtr<TVDiskConfig>& config,
-            const TIntrusivePtr<TBlobStorageGroupInfo>& info) {
-            return GetLatencyGroup(counters, config, info, "PutUserData");
-        }
-
-        TIntrusivePtr<NMonitoring::TDynamicCounters> GetSkeletonFrontGroup(
-            const TIntrusivePtr<NMonitoring::TDynamicCounters>& counters,
-            const TIntrusivePtr<TVDiskConfig>& config,
-            const TIntrusivePtr<TBlobStorageGroupInfo>& info,
-            const TString& service = "vdisks") {
-            auto group = GetVDiskGroup(counters, config, info, service);
-            return FindSubgroup(group, "subsystem", "skeletonfront");
-        }
-
         THashSet<TString> ScrapeSensors(const NMonitoring::TDynamicCounterPtr& counters, const TString& service) {
             NMonitoring::TDynamicCountersPage page("counters", "Counters", counters);
             THttpRequestMock http;
@@ -165,7 +147,7 @@ namespace NKikimr {
             for (const auto& metric : consumer.Metrics) {
                 const auto sensor = metric.Labels.Find("sensor");
                 UNIT_ASSERT(sensor);
-                if (sensor->Value() == "LatencyCompletedCount") {
+                if (sensor->Value() == "SkeletonFront/HugePutsForeground/DelayedCount") {
                     for (const auto& [name, expected] : std::initializer_list<std::pair<TStringBuf, TStringBuf>>{
                             {"storagePool", StoragePoolName}, {"group", "000000000"}, {"orderNumber", "00"},
                             {"pdisk", "000000001"}, {"media", "rot"}}) {
@@ -179,7 +161,6 @@ namespace NKikimr {
             return sensors;
         }
 
->>>>>>> b7cc08453c4 (Move extended VDisk counters to a dedicated monitoring service (#62306))
         void SendRecoveryStatus(
             TTestBasicRuntime& runtime,
             const TActorId& skeletonFrontId,
@@ -263,8 +244,6 @@ namespace NKikimr {
             UNIT_ASSERT(regular.contains("LatencyMs"));
             // Background handle classes share the extended root, and their histogram is ungated.
             UNIT_ASSERT(extended.contains("LatencyMs"));
-            UNIT_ASSERT(!regular.contains("LatencyCompletedCount"));
-            UNIT_ASSERT_VALUES_EQUAL(extended.contains("LatencyCompletedCount"), Enabled);
             UNIT_ASSERT(!regular.contains("SkeletonFront/HugePutsForeground/DelayedCount"));
             UNIT_ASSERT_VALUES_EQUAL(extended.contains("SkeletonFront/HugePutsForeground/DelayedCount"), Enabled);
         }
@@ -286,253 +265,6 @@ namespace NKikimr {
             UNIT_ASSERT(!extendedCounters->FindSubgroup("storagePool", StoragePoolName));
         }
 
-<<<<<<< HEAD
-=======
-        Y_UNIT_TEST(DroppedDelayedPutUserDataRemovesInFlightLatency) {
-            TTestEnv env(0);
-
-            const TString data(MinHugeBlobInBytes, 'x');
-            const TLogoBlobID blobId(1, 1, 1, 0, data.size(), 0);
-            auto put = MakeUserDataPut(blobId, data, env.GetVDiskId());
-            SendToSkeletonFront(
-                env.Runtime,
-                env.SkeletonFrontId,
-                env.EdgeActor,
-                put.release(),
-                TEvBlobStorage::EvVPut);
-
-            auto latencyGroup = GetPutUserDataLatencyGroup(env.Counters, env.Config, env.GroupInfo);
-            auto inFlightCount = FindCounter(latencyGroup, "InFlightCount");
-            auto inFlightLatencyUsSum = FindCounter(latencyGroup, "InFlightLatencyUsSum");
-            auto maxLatencyUs = FindCounter(latencyGroup, "LatencyUsMax");
-            auto skeletonFrontGroup = GetSkeletonFrontGroup(env.Counters, env.Config, env.GroupInfo);
-            auto extendedFrontGroup = GetSkeletonFrontGroup(env.Counters, env.Config, env.GroupInfo, "vdisks_extended");
-            auto hugePutsForegroundDelayedCount = FindCounter(extendedFrontGroup, "SkeletonFront/HugePutsForeground/DelayedCount");
-            auto hugePutsForegroundInFlightCount = FindCounter(skeletonFrontGroup, "SkeletonFront/HugePutsForeground/InFlightCount");
-
-            env.Runtime.AdvanceCurrentTime(TDuration::MilliSeconds(10));
-            UpdateStats(env.Runtime, env.SkeletonFrontId, env.EdgeActor);
-            UNIT_ASSERT_VALUES_EQUAL(hugePutsForegroundDelayedCount->Val(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(hugePutsForegroundInFlightCount->Val(), 0);
-            UNIT_ASSERT_VALUES_EQUAL_C(inFlightCount->Val(), 1,
-                                       "delayed# " << hugePutsForegroundDelayedCount->Val()
-                                                   << " queueInFlight# " << hugePutsForegroundInFlightCount->Val());
-            UNIT_ASSERT_GT(inFlightLatencyUsSum->Val(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(maxLatencyUs->Val(), inFlightLatencyUsSum->Val());
-            const ui64 maxLatencyUsBeforeError = maxLatencyUs->Val();
-
-            SendToSkeletonFront(
-                env.Runtime,
-                env.SkeletonFrontId,
-                env.EdgeActor,
-                new TEvPDiskErrorStateChange(NKikimrProto::CORRUPTED, 0, "test error"),
-                TEvBlobStorage::EvPDiskErrorStateChange);
-
-            auto result = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVPutResult>(env.EdgeActor, TDuration::Seconds(1));
-            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrProto::ERROR);
-
-            // TQueueInplace::Pop() keeps the popped slot alive, so the forceError path has
-            // to reset the guard explicitly before the next counter snapshot is published.
-            UpdateStats(env.Runtime, env.SkeletonFrontId, env.EdgeActor);
-            UNIT_ASSERT_VALUES_EQUAL(inFlightCount->Val(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(inFlightLatencyUsSum->Val(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(maxLatencyUs->Val(), maxLatencyUsBeforeError);
-            UNIT_ASSERT_VALUES_EQUAL(hugePutsForegroundDelayedCount->Val(), 0);
-        }
-
-        Y_UNIT_TEST(CompletedDelayedPutUserDataRemovesInFlightLatency) {
-            TTestEnv env(1);
-
-            const TString data(MinHugeBlobInBytes, 'x');
-            const TLogoBlobID firstBlobId(1, 1, 1, 0, data.size(), 0);
-            auto firstPut = MakeUserDataPut(firstBlobId, data, env.GetVDiskId());
-            SendToSkeletonFront(
-                env.Runtime,
-                env.SkeletonFrontId,
-                env.EdgeActor,
-                firstPut.release(),
-                TEvBlobStorage::EvVPut);
-            auto firstForwarded = GrabForwardedVPut(env);
-
-            const TLogoBlobID secondBlobId(1, 1, 2, 0, data.size(), 0);
-            auto secondPut = MakeUserDataPut(secondBlobId, data, env.GetVDiskId());
-            SendToSkeletonFront(
-                env.Runtime,
-                env.SkeletonFrontId,
-                env.EdgeActor,
-                secondPut.release(),
-                TEvBlobStorage::EvVPut);
-
-            auto latencyGroup = GetPutUserDataLatencyGroup(env.Counters, env.Config, env.GroupInfo);
-            auto inFlightCount = FindCounter(latencyGroup, "InFlightCount");
-            auto inFlightLatencyUsSum = FindCounter(latencyGroup, "InFlightLatencyUsSum");
-            auto maxLatencyUs = FindCounter(latencyGroup, "LatencyUsMax");
-            auto skeletonFrontGroup = GetSkeletonFrontGroup(env.Counters, env.Config, env.GroupInfo);
-            auto extendedFrontGroup = GetSkeletonFrontGroup(env.Counters, env.Config, env.GroupInfo, "vdisks_extended");
-            auto hugePutsForegroundDelayedCount = FindCounter(extendedFrontGroup, "SkeletonFront/HugePutsForeground/DelayedCount");
-            auto hugePutsForegroundInFlightCount = FindCounter(skeletonFrontGroup, "SkeletonFront/HugePutsForeground/InFlightCount");
-
-            env.Runtime.AdvanceCurrentTime(TDuration::MilliSeconds(10));
-            UpdateStats(env.Runtime, env.SkeletonFrontId, env.EdgeActor);
-            UNIT_ASSERT_VALUES_EQUAL(hugePutsForegroundDelayedCount->Val(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(hugePutsForegroundInFlightCount->Val(), 1);
-            UNIT_ASSERT_VALUES_EQUAL_C(inFlightCount->Val(), 2,
-                                       "delayed# " << hugePutsForegroundDelayedCount->Val()
-                                                   << " queueInFlight# " << hugePutsForegroundInFlightCount->Val());
-            UNIT_ASSERT_GT(inFlightLatencyUsSum->Val(), 0);
-            UNIT_ASSERT_GT(maxLatencyUs->Val(), 0);
-            UNIT_ASSERT_LE(maxLatencyUs->Val(), inFlightLatencyUsSum->Val());
-
-            CompleteForwardedVPut(env, std::move(firstForwarded));
-            auto secondForwarded = GrabForwardedVPut(env);
-            UNIT_ASSERT_VALUES_EQUAL(
-                LogoBlobIDFromLogoBlobID(secondForwarded->Get<TEvBlobStorage::TEvVPut>()->Record.GetBlobID()),
-                secondBlobId);
-
-            env.Runtime.AdvanceCurrentTime(TDuration::MilliSeconds(10));
-            UpdateStats(env.Runtime, env.SkeletonFrontId, env.EdgeActor);
-            UNIT_ASSERT_VALUES_EQUAL(hugePutsForegroundDelayedCount->Val(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(hugePutsForegroundInFlightCount->Val(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(inFlightCount->Val(), 1);
-            UNIT_ASSERT_GT(inFlightLatencyUsSum->Val(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(maxLatencyUs->Val(), inFlightLatencyUsSum->Val());
-            const ui64 maxLatencyUsBeforeComplete = maxLatencyUs->Val();
-
-            CompleteForwardedVPut(env, std::move(secondForwarded));
-
-            UpdateStats(env.Runtime, env.SkeletonFrontId, env.EdgeActor);
-            UNIT_ASSERT_VALUES_EQUAL(hugePutsForegroundDelayedCount->Val(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(hugePutsForegroundInFlightCount->Val(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(inFlightCount->Val(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(inFlightLatencyUsSum->Val(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(maxLatencyUs->Val(), maxLatencyUsBeforeComplete);
-        }
-
-        Y_UNIT_TEST(MaxLatencyUsesMaxInFlightRequestLatency) {
-            TTestEnv env(2);
-
-            const TDuration firstAgeBeforeSecond = TDuration::MilliSeconds(10);
-            const TDuration ageAfterSecond = TDuration::MilliSeconds(20);
-
-            const TString data(MinHugeBlobInBytes, 'x');
-            const TLogoBlobID firstBlobId(1, 1, 1, 0, data.size(), 0);
-            auto firstPut = MakeUserDataPut(firstBlobId, data, env.GetVDiskId());
-            SendToSkeletonFront(
-                env.Runtime,
-                env.SkeletonFrontId,
-                env.EdgeActor,
-                firstPut.release(),
-                TEvBlobStorage::EvVPut);
-            auto firstForwarded = GrabForwardedVPut(env);
-
-            auto latencyGroup = GetPutUserDataLatencyGroup(env.Counters, env.Config, env.GroupInfo);
-            auto inFlightCount = FindCounter(latencyGroup, "InFlightCount");
-            auto inFlightLatencyUsSum = FindCounter(latencyGroup, "InFlightLatencyUsSum");
-            auto maxLatencyUs = FindCounter(latencyGroup, "LatencyUsMax");
-
-            env.Runtime.AdvanceCurrentTime(firstAgeBeforeSecond);
-            UpdateStats(env.Runtime, env.SkeletonFrontId, env.EdgeActor);
-
-            UNIT_ASSERT_VALUES_EQUAL(inFlightCount->Val(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(inFlightLatencyUsSum->Val(), firstAgeBeforeSecond.MicroSeconds());
-            UNIT_ASSERT_VALUES_EQUAL(maxLatencyUs->Val(), firstAgeBeforeSecond.MicroSeconds());
-
-            const TLogoBlobID secondBlobId(1, 1, 2, 0, data.size(), 0);
-            auto secondPut = MakeUserDataPut(secondBlobId, data, env.GetVDiskId());
-            SendToSkeletonFront(
-                env.Runtime,
-                env.SkeletonFrontId,
-                env.EdgeActor,
-                secondPut.release(),
-                TEvBlobStorage::EvVPut);
-            auto secondForwarded = GrabForwardedVPut(env);
-            UpdateStats(env.Runtime, env.SkeletonFrontId, env.EdgeActor);
-
-            UNIT_ASSERT_VALUES_EQUAL(inFlightCount->Val(), 2);
-            UNIT_ASSERT_VALUES_EQUAL(inFlightLatencyUsSum->Val(), firstAgeBeforeSecond.MicroSeconds());
-            UNIT_ASSERT_VALUES_EQUAL(maxLatencyUs->Val(), firstAgeBeforeSecond.MicroSeconds());
-
-            env.Runtime.AdvanceCurrentTime(ageAfterSecond);
-            UpdateStats(env.Runtime, env.SkeletonFrontId, env.EdgeActor);
-
-            const auto expectedMaxLatencyUs = (firstAgeBeforeSecond + ageAfterSecond).MicroSeconds();
-            const auto expectedInFlightLatencyUsSum = expectedMaxLatencyUs + ageAfterSecond.MicroSeconds();
-            UNIT_ASSERT_VALUES_EQUAL(inFlightCount->Val(), 2);
-            UNIT_ASSERT_VALUES_EQUAL(inFlightLatencyUsSum->Val(), expectedInFlightLatencyUsSum);
-            UNIT_ASSERT_VALUES_EQUAL(maxLatencyUs->Val(), expectedMaxLatencyUs);
-
-            CompleteForwardedVPut(env, std::move(firstForwarded));
-            UpdateStats(env.Runtime, env.SkeletonFrontId, env.EdgeActor);
-
-            const auto remainingRequestLatencyUs = ageAfterSecond.MicroSeconds();
-            const auto maxLatencyUsBeforeRoll = maxLatencyUs->Val();
-            UNIT_ASSERT_VALUES_EQUAL(inFlightCount->Val(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(inFlightLatencyUsSum->Val(), remainingRequestLatencyUs);
-            UNIT_ASSERT_VALUES_EQUAL(maxLatencyUsBeforeRoll, expectedMaxLatencyUs);
-
-            for (size_t i = 0; i < MaxTrackerSlots; ++i) {
-                UpdateStats(env.Runtime, env.SkeletonFrontId, env.EdgeActor);
-            }
-
-            UNIT_ASSERT_VALUES_EQUAL(inFlightCount->Val(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(inFlightLatencyUsSum->Val(), remainingRequestLatencyUs);
-            UNIT_ASSERT_LT(maxLatencyUs->Val(), maxLatencyUsBeforeRoll);
-            UNIT_ASSERT_VALUES_EQUAL(maxLatencyUs->Val(), remainingRequestLatencyUs);
-
-            CompleteForwardedVPut(env, std::move(secondForwarded));
-        }
-
-        Y_UNIT_TEST(PatchInFlightLatencyUsesExtQueueId) {
-            const TLogoBlobID originalBlobId(1, 1, 1, 0, 1, 0);
-            const TLogoBlobID patchedBlobId(1, 1, 2, 0, 1, 0);
-
-            CheckPatchInFlightLatencyUsesExtQueueId(
-                [&](const TVDiskID& vdiskId) {
-                    return std::make_unique<TEvBlobStorage::TEvVPatchStart>(
-                        originalBlobId,
-                        patchedBlobId,
-                        vdiskId,
-                        TInstant::Max(),
-                        TMaybe<ui64>(),
-                        false);
-                },
-                TEvBlobStorage::EvVPatchStart,
-                NKikimrBlobStorage::EVDiskQueueId::GetFastRead,
-                "GetFast",
-                "GetAsync");
-
-            CheckPatchInFlightLatencyUsesExtQueueId(
-                [&](const TVDiskID& vdiskId) {
-                    return std::make_unique<TEvBlobStorage::TEvVPatchDiff>(
-                        TLogoBlobID(originalBlobId, 1),
-                        TLogoBlobID(patchedBlobId, 1),
-                        vdiskId,
-                        0,
-                        TInstant::Max(),
-                        TMaybe<ui64>());
-                },
-                TEvBlobStorage::EvVPatchDiff,
-                NKikimrBlobStorage::EVDiskQueueId::PutAsyncBlob,
-                "PutAsyncBlob",
-                "PutTabletLog");
-
-            CheckPatchInFlightLatencyUsesExtQueueId(
-                [&](const TVDiskID& vdiskId) {
-                    return std::make_unique<TEvBlobStorage::TEvVPatchXorDiff>(
-                        TLogoBlobID(originalBlobId, 1),
-                        TLogoBlobID(patchedBlobId, 1),
-                        vdiskId,
-                        1,
-                        TInstant::Max(),
-                        TMaybe<ui64>());
-                },
-                TEvBlobStorage::EvVPatchXorDiff,
-                NKikimrBlobStorage::EVDiskQueueId::PutAsyncBlob,
-                "PutAsyncBlob",
-                "PutTabletLog");
-        }
-
->>>>>>> b7cc08453c4 (Move extended VDisk counters to a dedicated monitoring service (#62306))
     } // Y_UNIT_TEST_SUITE(TSkeletonFrontLatency)
 
 } // NKikimr

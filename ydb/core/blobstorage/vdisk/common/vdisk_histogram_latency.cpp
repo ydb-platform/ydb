@@ -6,7 +6,7 @@ namespace NKikimr {
     namespace NVDiskMon {
 
         TLtcHisto::TLtcHisto(
-                const NMonGroup::TCounterGroups& counters,
+                const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
                 const TString &name,
                 const TString &value,
                 NPDisk::EDeviceType type)
@@ -14,29 +14,20 @@ namespace NKikimr {
         {}
 
         TLtcHisto::TLtcHisto(
-                const NMonGroup::TCounterGroups& counters,
+                const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
                 const TString &name,
                 const TString &value,
                 NMonitoring::TBucketBounds bounds)
         {
-            const auto group = counters.GetSubgroup(name, value);
-            ThroughputBytes = group.Regular->GetCounter("requestBytes", true);
+            auto group = counters->GetSubgroup(name, value);
+            ThroughputBytes = group->GetCounter("requestBytes", true);
 
             // Set up Histo
-            const auto [histoGroup, extendedHistoGroup] = group.GetSubgroup("subsystem", "latency_histo");
+            TIntrusivePtr<::NMonitoring::TDynamicCounters> histoGroup;
+            histoGroup = group->GetSubgroup("subsystem", "latency_histo");
 
             auto h = NMonitoring::ExplicitHistogram(std::move(bounds));
             Histo = histoGroup->GetHistogram("LatencyMs", std::move(h));
-<<<<<<< HEAD
-=======
-            LatencyUsMax.Init(histoGroup->GetCounter("LatencyUsMax", false));
-            LatencyUsCompletedSum = extendedHistoGroup->GetCounter("LatencyUsCompletedSum", true,
-                NMonGroup::GetVDiskCounterVisibility());
-            LatencyCompletedCount = extendedHistoGroup->GetCounter("LatencyCompletedCount", true,
-                NMonGroup::GetVDiskCounterVisibility());
-            InFlightLatencyUsSum = histoGroup->GetCounter("InFlightLatencyUsSum", false);
-            InFlightCount = histoGroup->GetCounter("InFlightCount", false);
->>>>>>> b7cc08453c4 (Move extended VDisk counters to a dedicated monitoring service (#62306))
         }
 
         void TLtcHisto::Collect(TDuration d, ui64 size) {

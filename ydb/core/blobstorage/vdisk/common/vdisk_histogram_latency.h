@@ -1,7 +1,6 @@
 #pragma once
 
 #include "defs.h"
-#include "vdisk_counter_groups.h"
 
 #include <ydb/core/base/blobstorage.h>
 
@@ -21,12 +20,12 @@ namespace NKikimr {
         /////////////////////////////////////////////////////////////////////////////////////////
         class TLtcHisto {
         public:
-            TLtcHisto(const NMonGroup::TCounterGroups& counters,
+            TLtcHisto(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
                     const TString &name,
                     const TString &value,
                     NPDisk::EDeviceType type);
 
-            TLtcHisto(const NMonGroup::TCounterGroups& counters,
+            TLtcHisto(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
                     const TString &name,
                     const TString &value,
                     NMonitoring::TBucketBounds bounds);

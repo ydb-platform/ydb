@@ -303,26 +303,6 @@ namespace {
             }
         }
 
-    Y_UNIT_TEST(EssentialHealthAndCostCountersRemainInRegularExport) {
-        TMonitoringContext context(false);
-        auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
-        TDskOutOfSpaceGroup space(counters, "subsystem", "outofspace");
-        TReplGroup repl(counters, "subsystem", "repl");
-        TSyncerGroup syncer(counters, "subsystem", "syncer");
-        TSkeletonOverloadGroup overload(counters, "subsystem", "emergency");
-        TCostTrackerGroup cost(counters, "subsystem", "advancedCost");
-        const TString exported = Export(counters);
-        for (const auto* name : {"HugeCanBeFreedChunks", "ReplUnreplicatedVDisks", "ReplMadeNoProgress",
-                "ReplTotalBlobsWithProblems", "ReplIsWaitingForToken", "ReplTokenPriority",
-                "ReplTokenPreemptions", "ReplTokenGrants",
-                "SyncerUnsyncedDisks", "FreshSatisfactionRankPercent", "LevelSatisfactionRankPercent",
-                "ThrottlingIsActive", "ThrottlingCurrentSpeedLimit", "DiskTimeAvailableCtr",
-                "DiskTimeFairShareNs", "UserDiskCost", "CompactionDiskCost", "ScrubDiskCost",
-                "DefragDiskCost", "InternalDiskCost", "BurstDetector_greenMs", "BurstDetector_redMs"}) {
-            UNIT_ASSERT_C(exported.Contains(TString(name) + "{"), name);
-        }
-        UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters), 42);
-    }
         Y_UNIT_TEST_TWIN(EssentialHealthAndCostCountersRemainInRegularExport, Extended) {
             TMonitoringContext context(Extended);
             const auto counters = MakeCounterGroups();
@@ -334,18 +314,19 @@ namespace {
             TDefragGroup defrag(counters, "subsystem", "defrag");
             const TString exported = Export(counters.Regular);
             for (const auto* name : {"HugeCanBeFreedChunks", "ReplUnreplicatedVDisks", "ReplMadeNoProgress",
-                    "ReplTotalBlobsWithProblems", "SyncerUnsyncedDisks", "FreshSatisfactionRankPercent",
-                    "LevelSatisfactionRankPercent", "ThrottlingIsActive", "ThrottlingCurrentSpeedLimit",
-                    "DiskTimeAvailableCtr", "DiskTimeFairShareNs", "UserDiskCost", "CompactionDiskCost",
-                    "ScrubDiskCost", "DefragDiskCost", "InternalDiskCost", "BurstDetector_greenMs",
-                    "BurstDetector_redMs"}) {
+                    "ReplTotalBlobsWithProblems", "ReplIsWaitingForToken", "ReplTokenPriority",
+                    "ReplTokenPreemptions", "ReplTokenGrants", "SyncerUnsyncedDisks",
+                    "FreshSatisfactionRankPercent", "LevelSatisfactionRankPercent", "ThrottlingIsActive",
+                    "ThrottlingCurrentSpeedLimit", "DiskTimeAvailableCtr", "DiskTimeFairShareNs",
+                    "UserDiskCost", "CompactionDiskCost", "ScrubDiskCost", "DefragDiskCost",
+                    "InternalDiskCost", "BurstDetector_greenMs", "BurstDetector_redMs"}) {
                 UNIT_ASSERT_C(exported.Contains(TString(name) + "{"), name);
             }
             UNIT_ASSERT(!counters.Extended->FindSubgroup("subsystem", "advancedCost"));
             UNIT_ASSERT(!counters.Regular->FindSubgroup("subsystem", "defrag"));
             auto defragCounters = counters.Extended->FindSubgroup("subsystem", "defrag");
             UNIT_ASSERT(defragCounters->FindCounter("DefragBytesRewritten")->Visibility() == ExtendedVisibility(Extended));
-            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Regular), 38);
+            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Regular), 42);
             UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Extended), Extended ? 1 + 16 + 8 + 8 + 3 : 0);
         }
 

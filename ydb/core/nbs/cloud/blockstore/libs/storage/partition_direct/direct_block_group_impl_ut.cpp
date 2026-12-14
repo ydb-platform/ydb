@@ -2527,6 +2527,101 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         AssertLastListRequestToken(*transportPtr, pbuffers[0], token);
     }
 
+    // A host removed while the listing waits for its PBuffer connect fails its
+    // listing and is not listed again: the restore is published without it,
+    // and the late connect result is ignored.
+    Y_UNIT_TEST_F(ShouldRestoreWithoutHostRemovedWhileConnecting, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto* transportPtr = transport.get();
+
+        const auto& pbuffers = transportPtr->GetPBufferIds();
+        const TPBufferKey key{.Generation = 1, .Lsn = 17};
+        transportPtr->ListResponsesByPBufferId[pbuffers[1]] =
+            MakeFuture(TStorageTransportMock::MakeListing({key}));
+
+        auto firstConnect = transportPtr->SetPendingConnect(
+            EConnectionType::PBuffer,
+            pbuffers[0]);
+
+        auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+        auto initialReady = RunAndGetInitialReady(dbg, false);
+        WaitReady(executor, initialReady);
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+        DrainExecutor(executor);
+        UNIT_ASSERT(!restored.HasValue());
+
+        RunOnExecutor(
+            executor,
+            [dbg]
+            {
+                dbg->OnRemoveHostSucceeded(0, 1);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+
+        const auto response = WaitFuture(executor, restored, WaitTimeout);
+        UNIT_ASSERT_C(!HasError(response.Error), FormatError(response.Error));
+        UNIT_ASSERT_VALUES_EQUAL(1, response.Meta.size());
+        UNIT_ASSERT_VALUES_EQUAL(1, response.Meta[0].HostIndex);
+        UNIT_ASSERT_VALUES_EQUAL(
+            0,
+            CountListRequests(*transportPtr, pbuffers[0]));
+
+        firstConnect.SetValue(TStorageTransportMock::MakeConnectResult());
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+    }
+
+    // A host removed while the listing waits for an earlier host fails its
+    // listing when its turn comes and is not listed again.
+    Y_UNIT_TEST_F(ShouldSkipHostRemovedDuringPBufferListing, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto* transportPtr = transport.get();
+
+        const auto& pbuffers = transportPtr->GetPBufferIds();
+        const THostIndex removed = pbuffers.size() - 1;
+        const TPBufferKey key{.Generation = 1, .Lsn = 17};
+        transportPtr->ListResponsesByPBufferId[pbuffers[0]] =
+            MakeFuture(TStorageTransportMock::MakeListing({key}));
+
+        auto firstConnect = transportPtr->SetPendingConnect(
+            EConnectionType::PBuffer,
+            pbuffers[0]);
+
+        auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+        auto initialReady = RunAndGetInitialReady(dbg, false);
+        WaitReady(executor, initialReady);
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+
+        RunOnExecutor(
+            executor,
+            [dbg, removed]
+            {
+                dbg->OnRemoveHostSucceeded(removed, 1);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        firstConnect.SetValue(TStorageTransportMock::MakeConnectResult());
+
+        const auto response = WaitFuture(executor, restored, WaitTimeout);
+        UNIT_ASSERT_C(!HasError(response.Error), FormatError(response.Error));
+        UNIT_ASSERT_VALUES_EQUAL(1, response.Meta.size());
+        UNIT_ASSERT_VALUES_EQUAL(0, response.Meta[0].HostIndex);
+        UNIT_ASSERT_VALUES_EQUAL(
+            0,
+            CountListRequests(*transportPtr, pbuffers[removed]));
+    }
+
     // A blocked generation stops all reconnects, so the waiters of pending
     // connects, like the startup listing, are released.
     Y_UNIT_TEST_F(ShouldReleaseConnectWaitersOnBlockedGeneration, TDBGFixture)

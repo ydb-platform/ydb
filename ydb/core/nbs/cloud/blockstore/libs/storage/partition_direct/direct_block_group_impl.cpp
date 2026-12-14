@@ -1402,7 +1402,11 @@ NThreading::TFuture<TListPBufferResponse> TDirectBlockGroup::ListPBuffers(
     if (hostIndex >= Connections.GetSlotCount()) {
         return MakeFuture(TListPBufferResponse{.Error = MakeError(E_FAIL)});
     }
-    Y_ABORT_UNLESS(!Connections.IsSlotDead(hostIndex));
+    // The host may be removed while the listing waits for an earlier host.
+    if (Connections.IsSlotDead(hostIndex)) {
+        return MakeFuture(TListPBufferResponse{
+            .Error = MakeError(E_REJECTED, "host removed")});
+    }
 
     // Hold a local copy of the connect future,
     // do not put an address of changeable field into a wait.
@@ -2161,6 +2165,12 @@ void TDirectBlockGroup::DoListPBuffers(THostMask hosts)
         if (!Connections.IsSlotDead(host)) {
             hostsToList.Set(host);
         }
+    }
+
+    // The hosts left to list are removed, so nothing is hidden there anymore.
+    if (hostsToList.Empty()) {
+        OnPBuffersListed({});
+        return;
     }
 
     auto restoreExecutor = std::make_shared<TRestoreRequestExecutor>(

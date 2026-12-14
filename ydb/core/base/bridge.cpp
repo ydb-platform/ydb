@@ -40,13 +40,25 @@ namespace NKikimr {
         std::optional<size_t> ResolvePileIndex(const NKikimrConfig::TBridgeConfig& bridgeConfig,
                 const std::optional<TString>& pileName) {
             if (!pileName) {
-                return GetImplicitPileIndex(bridgeConfig.PilesSize());
+                return bridgeConfig.PilesSize() == 1 ? std::make_optional<size_t>(0) : std::nullopt;
             }
             const auto& piles = bridgeConfig.GetPiles();
             for (int i = 0; i < piles.size(); ++i) {
                 if (piles.Get(i).GetName() == *pileName) {
                     return i;
                 }
+            }
+            return std::nullopt;
+        }
+
+        std::optional<size_t> ResolveStartupPileIndex(const NKikimrConfig::TBridgeConfig& bridgeConfig,
+                const std::optional<TString>& pileName, bool isDynamicNode) {
+            if (const auto index = ResolvePileIndex(bridgeConfig, pileName)) {
+                return index;
+            } else if (!pileName && isDynamicNode && bridgeConfig.PilesSize()) {
+                // the only pile of the cluster being converted takes the first slot of the registry, see
+                // ConvertStorageConfigToBridge; its groups become inline piles in the same pile
+                return GetInlinePileId().GetPileIndex();
             }
             return std::nullopt;
         }
@@ -70,8 +82,8 @@ namespace NKikimr {
             for (const auto& pile : bridgeConfig.GetPiles()) {
                 registry.AddPiles()->SetName(pile.GetName());
             }
-            if (const auto index = GetImplicitPileIndex(bridgeConfig.PilesSize())) {
-                TBridgePileId::FromPileIndex(*index).CopyToProto(&registry,
+            if (bridgeConfig.PilesSize() == 1) {
+                TBridgePileId::FromPileIndex(0).CopyToProto(&registry,
                     &NKikimrBridge::TPileRegistry::SetImplicitPileId);
             }
             return registry;

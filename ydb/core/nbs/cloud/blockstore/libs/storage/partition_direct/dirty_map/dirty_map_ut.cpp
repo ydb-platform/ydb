@@ -225,6 +225,81 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
     }
 
+    // H0 has a copy, and its other write fails after the reply. No erase
+    // follows, so the belated answer itself has to move the restore barrier.
+    Y_UNIT_TEST(ShouldAdvanceRestoreBarrierOnBelatedWriteError)
+    {
+        auto dirtyMap = MakeDirtyMap(MakeTestVChunkConfig());
+        const auto key = MakeKey(5);
+        const auto range = TBlockRange16::WithLength(10, 10);
+        const auto pending = THostMask::MakeOne(THostIndex{0});
+
+        dirtyMap->RegisterInflightWrite(key, range);
+        dirtyMap->WriteFinished(
+            key,
+            range,
+            {.Requested = MakePrimaryHosts(),
+             .WithCopy = MakePrimaryHosts(),
+             .Confirmed = MakePrimaryHosts().Exclude(pending)});
+        FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
+        EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
+        UNIT_ASSERT(dirtyMap->GetTargetRestoreBarrier() < key);
+
+        dirtyMap->OnBelatedWrite(
+            key,
+            {.Requested = pending, .WithCopy = pending, .Uncertain = pending});
+        UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedErase());
+        UNIT_ASSERT(key <= dirtyMap->GetTargetRestoreBarrier());
+
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+    }
+
+    // The same, but the persisted restore barrier is already above the
+    // record: the belated error forgets it at once.
+    Y_UNIT_TEST(ShouldForgetRecordUnderRestoreBarrierOnBelatedWriteError)
+    {
+        auto dirtyMap = MakeDirtyMap(MakeTestVChunkConfig());
+        const auto key = MakeKey(5);
+        const auto newerKey = MakeKey(6);
+        const auto range = TBlockRange16::WithLength(10, 10);
+        const auto newerRange = TBlockRange16::WithLength(30, 10);
+        const auto pending = THostMask::MakeOne(THostIndex{0});
+        const auto silent = THostMask::MakeOne(THostIndex{3});
+
+        dirtyMap->RegisterInflightWrite(key, range);
+        dirtyMap->WriteFinished(
+            key,
+            range,
+            {.Requested = MakePrimaryHosts(),
+             .WithCopy = MakePrimaryHosts(),
+             .Confirmed = MakePrimaryHosts().Exclude(pending)});
+
+        // The newer record leaves H3 to the restore barrier.
+        dirtyMap->RegisterInflightWrite(newerKey, newerRange);
+        dirtyMap->WriteFinished(
+            newerKey,
+            newerRange,
+            {.Requested = MakePrimaryHosts().Union(silent),
+             .WithCopy = MakePrimaryHosts(),
+             .Confirmed = MakePrimaryHosts()});
+        FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
+        EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
+
+        UNIT_ASSERT(newerKey <= dirtyMap->GetTargetRestoreBarrier());
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+
+        dirtyMap->OnBelatedWrite(
+            key,
+            {.Requested = pending, .WithCopy = pending, .Uncertain = pending});
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+    }
+
     Y_UNIT_TEST(ShouldEraseBelatedCopyBeforeForgettingRecord)
     {
         const auto vchunkConfig = MakeTestVChunkConfig();

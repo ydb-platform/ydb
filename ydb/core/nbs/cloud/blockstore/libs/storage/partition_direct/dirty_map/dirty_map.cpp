@@ -467,6 +467,13 @@ void TBlocksDirtyMap::OnBelatedWrite(
 {
     if (auto item = Inflight.GetValue(pBufferKey)) {
         item->Value.OnBelatedWrite(hosts);
+        // The answer may be the last thing the record waited for. Forget the
+        // record if the persisted barrier covers it, else move the target.
+        if (MaybeCoverByRestoreBarrier(pBufferKey, item->Value)) {
+            ReadyToErase.erase(pBufferKey);
+            RemovePBuffer(pBufferKey);
+        }
+        MaybeAdvanceRestoreBarrier();
         return;
     }
 

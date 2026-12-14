@@ -154,6 +154,7 @@ private:
         TString Message;
     };
 
+    // Tracks one batch across changes to the destination DDisk.
     struct TInflightFlush
     {
         std::shared_ptr<TFlushRequestExecutor> Request;

@@ -11,6 +11,38 @@
 
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
+TPendingRecoveryTransport::TPendingRecoveryTransport()
+{
+    const auto& buffers = GetPBufferIds();
+    ListResponsesByPBufferId[buffers.front()] = PendingList.GetFuture();
+    PendingConnect =
+        SetPendingConnect(EConnectionType::PBuffer, buffers.back());
+}
+
+NThreading::TFuture<void> TPendingRecoveryTransport::GetListsStarted() const
+{
+    return ListsStarted.GetFuture();
+}
+
+void TPendingRecoveryTransport::CompleteRecovery()
+{
+    PendingList.SetValue(MakeListing({}));
+    PendingConnect.SetValue(MakeConnectResult());
+}
+
+NThreading::TFuture<TPendingRecoveryTransport::TEvListPersistentBufferResult>
+TPendingRecoveryTransport::ListPBufferEntries(
+    const NTransport::THostConnection& connection)
+{
+    auto result = TStorageTransportMock::ListPBufferEntries(connection);
+    if (RequestedPBufferIds.size() == GetPBufferIds().size() - 1) {
+        ListsStarted.SetValue();
+    }
+    return result;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 TBlockedDetectedState TDBGFixture::GetBlockedDetected(
     const TExecutorPtr& executor,
     const std::shared_ptr<TDirectBlockGroup>& dbg,

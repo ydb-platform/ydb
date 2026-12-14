@@ -200,39 +200,12 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
 
     Y_UNIT_TEST_F(ShouldCancelPersistentBufferRecoveryOnStop, TDBGFixture)
     {
-        // Signal when startup has issued every list whose connection is ready.
-        class TStartupTransport final: public TStorageTransportMock
-        {
-        public:
-            TPromise<void> ListsStarted = NewPromise<void>();
-
-            TFuture<TListPersistentBufferResult> ListPBufferEntries(
-                const NTransport::THostConnection& connection) override
-            {
-                auto result =
-                    TStorageTransportMock::ListPBufferEntries(connection);
-                if (RequestedPBufferIds.size() == GetPBufferIds().size() - 1) {
-                    ListsStarted.SetValue();
-                }
-                return result;
-            }
-        };
-
         auto executor = MakeExecutor();
-        auto transport = std::make_shared<TStartupTransport>();
+        auto transport = std::make_shared<TPendingRecoveryTransport>();
         const auto buffers = transport->GetPBufferIds();
-        auto listsStarted = transport->ListsStarted.GetFuture();
-
-        auto pendingList = NewPromise<TListPersistentBufferResult>();
-        transport->ListResponsesByPBufferId[buffers.front()] =
-            pendingList.GetFuture();
-        auto pendingConnect = transport->SetPendingConnect(
-            EConnectionType::PBuffer,
-            buffers.back());
-
         auto dbg = MakeDirectBlockGroup(executor, transport);
         RunAndGetInitialReady(dbg, true /* dropScheduledCallbacks */);
-        listsStarted.GetValue(WaitTimeout);
+        transport->GetListsStarted().GetValue(WaitTimeout);
 
         auto restored = RunOnExecutor(
                             executor,
@@ -258,8 +231,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         DrainExecutor(executor);
         UNIT_ASSERT(weakDbg.expired());
 
-        pendingList.SetValue(TStorageTransportMock::MakeListing({}));
-        pendingConnect.SetValue(TStorageTransportMock::MakeConnectResult());
+        transport->CompleteRecovery();
         DrainExecutor(executor);
         const auto requestedAfterStop =
             RunOnExecutor(

@@ -99,14 +99,16 @@ std::shared_ptr<TVChunk> StartWithRestoredRecord(
     TBaseFixture& fixture,
     THostMask replicas)
 {
-    fixture.DirectBlockGroup->RestoreDBGPBuffersHandler = [replicas](ui32)
+    fixture.DirectBlockGroup->RestoreDBGPBuffersHandler =
+        [replicas](ui32 vChunkIndex)
     {
+        Y_UNUSED(vChunkIndex);
         TDBGRestoreResponse response;
         for (auto host: replicas) {
-            response.Meta.push_back({
-                .PBufferKey = MakeKey(42),
-                .Range = TBlockRange16::WithLength(0, 1),
-                .HostIndex = host});
+            response.Meta.push_back(
+                {.PBufferKey = MakeKey(42),
+                 .Range = TBlockRange16::WithLength(0, 1),
+                 .HostIndex = host});
         }
         return MakeFuture(std::move(response));
     };
@@ -121,13 +123,8 @@ void SetPersistedHostState(
     EHostState state)
 {
     const auto executor = vchunk.GetExecutor();
-    RunOnExecutor(
-        executor,
-        [&vchunk, host, state]
-        {
-            vchunk.SetHostState(host, state);
-            return true;
-        })
+    executor
+        ->Execute([&vchunk, host, state] { vchunk.SetHostState(host, state); })
         .GetValue(TDuration::Seconds(10));
     UNIT_ASSERT_VALUES_EQUAL(1u, fixture.ReplyUpdateRequests());
     DrainExecutor(executor);
@@ -180,44 +177,35 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         DirectBlockGroup->Oracle.FlushRequestCooldown = TDuration::Minutes(1);
         auto vchunk = StartWithRestoredRecord(*this, VChunkConfig.GetDDisks());
         const auto executor = DirectBlockGroup->GetExecutor();
-        const auto sync =
-            RunOnExecutor(
-                executor,
-                [&vchunk]
-                {
-                    return vchunk->BeginRangeSync(
-                        0,
-                        TBlockRange16::WithLength(0, 1));
-                })
-                .GetValue(TDuration::Seconds(10));
+        const auto sync = RunOnExecutor(
+                              executor,
+                              [&vchunk] {
+                                  return vchunk->BeginRangeSync(
+                                      0,
+                                      TBlockRange16::WithLength(0, 1));
+                              })
+                              .GetValue(TDuration::Seconds(10));
         UNIT_ASSERT(!sync.ReadyToStart.IsReady());
         UNIT_ASSERT(!ScheduledTasks.empty());
         UNIT_ASSERT(FlushPromises.empty());
 
         vchunk->Stop().GetValue(TDuration::Seconds(10));
         UNIT_ASSERT(sync.ReadyToStart.HasValue());
-        RunOnExecutor(
-            executor,
-            [&]
-            {
-                vchunk->EndRangeSync(sync.SyncId, false);
-                return true;
-            })
+        executor->Execute([&] { vchunk->EndRangeSync(sync.SyncId, false); })
             .GetValue(TDuration::Seconds(10));
         vchunk.reset();
         DrainExecutor(executor);
         std::weak_ptr<TDirectBlockGroupMock> group = DirectBlockGroup;
         DirectBlockGroup.reset();
         UNIT_ASSERT(group.expired());
-        RunOnExecutor(
-            executor,
-            [&]
-            {
-                for (auto& task: ScheduledTasks) {
-                    task.Callback();
-                }
-                return true;
-            })
+        executor
+            ->Execute(
+                [&]
+                {
+                    for (auto& task: ScheduledTasks) {
+                        task.Callback();
+                    }
+                })
             .GetValue(TDuration::Seconds(10));
         UNIT_ASSERT(FlushPromises.empty());
     }
@@ -307,25 +295,15 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
             return MakeFuture(TDBGWriteBlocksResponse{});
         };
 
-        RunOnExecutor(
-            executor,
-            [&]
-            {
-                vchunk->BalanceDDisks(0, 3);
-                return true;
-            })
+        executor->Execute([&] { vchunk->BalanceDDisks(0, 3); })
             .GetValue(timeout);
         UNIT_ASSERT_VALUES_EQUAL(1u, ReplyUpdateRequests());
         DrainExecutor(executor);
         UNIT_ASSERT_VALUES_EQUAL(1u, reads);
 
-        RunOnExecutor(
-            executor,
-            [&]
-            {
-                vchunk->SetHostState(4, EHostState::TemporaryOffline);
-                return true;
-            })
+        executor
+            ->Execute(
+                [&] { vchunk->SetHostState(4, EHostState::TemporaryOffline); })
             .GetValue(timeout);
         auto stopped = vchunk->Stop();
         DrainExecutor(executor);
@@ -334,13 +312,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         DrainExecutor(executor);
         UNIT_ASSERT_VALUES_EQUAL(1u, reads);
 
-        RunOnExecutor(
-            executor,
-            [&]
-            {
-                read.SetValue(TDBGReadBlocksResponse{});
-                return true;
-            })
+        executor->Execute([&] { read.SetValue(TDBGReadBlocksResponse{}); })
             .GetValue(timeout);
         stopped.GetValue(timeout);
         UNIT_ASSERT_VALUES_EQUAL(1u, reads);
@@ -373,13 +345,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         DrainExecutor(executor);
         UNIT_ASSERT(!stopped.IsReady());
 
-        RunOnExecutor(
-            executor,
-            [&]
-            {
-                write.SetValue(TDBGWriteBlocksResponse{});
-                return true;
-            })
+        executor->Execute([&] { write.SetValue(TDBGWriteBlocksResponse{}); })
             .GetValue(timeout);
         stopped.GetValue(timeout);
         UNIT_ASSERT_VALUES_EQUAL(1u, writes);
@@ -400,8 +366,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         {
             return (++reads == 1 ? oldRead : newRead).GetFuture();
         };
-        DirectBlockGroup->WriteBlocksToDDiskHandler =
-            [&writes](const auto&...)
+        DirectBlockGroup->WriteBlocksToDDiskHandler = [&writes](const auto&...)
         {
             ++writes;
             return MakeFuture(TDBGWriteBlocksResponse{});
@@ -413,13 +378,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         SetPersistedHostState(*this, *vchunk, 3, EHostState::Online);
         UNIT_ASSERT_VALUES_EQUAL(1u, reads);
 
-        RunOnExecutor(
-            executor,
-            [&]
-            {
-                oldRead.SetValue(TDBGReadBlocksResponse{});
-                return true;
-            })
+        executor->Execute([&] { oldRead.SetValue(TDBGReadBlocksResponse{}); })
             .GetValue(timeout);
         UNIT_ASSERT_VALUES_EQUAL(0u, writes);
         UNIT_ASSERT_VALUES_EQUAL(2u, reads);
@@ -427,13 +386,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         auto stopped = vchunk->Stop();
         DrainExecutor(executor);
         UNIT_ASSERT(!stopped.IsReady());
-        RunOnExecutor(
-            executor,
-            [&]
-            {
-                newRead.SetValue(TDBGReadBlocksResponse{});
-                return true;
-            })
+        executor->Execute([&] { newRead.SetValue(TDBGReadBlocksResponse{}); })
             .GetValue(timeout);
         stopped.GetValue(timeout);
         UNIT_ASSERT_VALUES_EQUAL(1u, writes);

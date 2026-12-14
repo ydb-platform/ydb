@@ -89,19 +89,9 @@ public:
 class TShutdownTransport final: public NTransport::TStorageTransportMock
 {
 public:
-    NThreading::TPromise<void> ListStarted = NThreading::NewPromise();
     NThreading::TPromise<void> ReadStarted = NThreading::NewPromise();
     NThreading::TPromise<TEvReadResult> ReadResponse =
         NThreading::NewPromise<TEvReadResult>();
-
-    // Signals that the real DBG has started listing persistent buffers.
-    NThreading::TFuture<TEvListPersistentBufferResult> ListPBufferEntries(
-        const NTransport::THostConnection& connection) override
-    {
-        auto result = TStorageTransportMock::ListPBufferEntries(connection);
-        ListStarted.TrySetValue();
-        return result;
-    }
 
     // Returns a reply controlled by the test once the read reaches transport.
     NThreading::TFuture<TEvReadResult> ReadFromDDisk(
@@ -185,13 +175,7 @@ struct TShutdownFixture: public TDBGFixture
     // Runs the queued callbacks on the same executor as the real scheduler.
     void DeliverTimers(const TExecutorPtr& executor)
     {
-        RunOnExecutor(
-            executor,
-            [&]
-            {
-                Scheduler->RunAllScheduledTasks();
-                return true;
-            })
+        executor->Execute([&] { Scheduler->RunAllScheduledTasks(); })
             .GetValue(DefaultWaitFutureTimeout);
         DrainExecutor(executor, DefaultWaitFutureTimeout);
     }
@@ -354,19 +338,12 @@ Y_UNIT_TEST_SUITE(TFastPathServiceTest)
     Y_UNIT_TEST_F(ShouldCancelDBGRecoveryWhenStoppingService, TShutdownFixture)
     {
         auto executor = MakeExecutor();
-        auto transport = std::make_shared<TShutdownTransport>();
+        auto transport = std::make_shared<TPendingRecoveryTransport>();
         const auto buffers = transport->GetPBufferIds();
-        auto list = NThreading::NewPromise<
-            TShutdownTransport::TEvListPersistentBufferResult>();
-        transport->ListResponsesByPBufferId[buffers.front()] = list.GetFuture();
-        auto connect = transport->SetPendingConnect(
-            TShutdownTransport::EConnectionType::PBuffer,
-            buffers.back());
-
         auto group = MakeDirectBlockGroup(executor, transport);
         auto service = MakeService(group);
         service->Run();
-        transport->ListStarted.GetFuture().GetValue(DefaultWaitFutureTimeout);
+        transport->GetListsStarted().GetValue(DefaultWaitFutureTimeout);
         auto recovered = RunOnExecutor(
                              executor,
                              [&] { return group->RestoreDBGPBuffers(0); })
@@ -381,15 +358,14 @@ Y_UNIT_TEST_SUITE(TFastPathServiceTest)
         service.reset();
 
         // Keep the group alive so late callbacks exercise its stopped state.
-        list.SetValue(TShutdownTransport::MakeListing({}));
-        connect.SetValue(TShutdownTransport::MakeConnectResult());
+        transport->CompleteRecovery();
         DeliverTimers(executor);
         const auto listed = RunOnExecutor(
                                 executor,
                                 [&] { return transport->RequestedPBufferIds; })
                                 .GetValue(DefaultWaitFutureTimeout);
         UNIT_ASSERT(
-            listed == TVector<TShutdownTransport::TDDiskId>(
+            listed == TVector<TPendingRecoveryTransport::TDDiskId>(
                           buffers.begin(),
                           buffers.end() - 1));
     }
@@ -422,13 +398,10 @@ Y_UNIT_TEST_SUITE(TFastPathServiceTest)
         // Queue a reconnect before stopping the group.
         const auto disk = transport->GetDDiskIds().back();
         auto reconnectScheduled = Scheduler->WaitForTaskSchedule();
-        RunOnExecutor(
-            executor,
-            [&]
-            {
-                transport->FireDisconnect(EConnectionType::DDisk, disk);
-                return true;
-            })
+        executor
+            ->Execute(
+                [&]
+                { transport->FireDisconnect(EConnectionType::DDisk, disk); })
             .GetValue(DefaultWaitFutureTimeout);
         reconnectScheduled.GetValue(DefaultWaitFutureTimeout);
 
@@ -485,13 +458,14 @@ Y_UNIT_TEST_SUITE(TFastPathServiceTest)
         auto service = MakeService(group);
         service->Run().GetValue(DefaultWaitFutureTimeout);
 
-        RunOnExecutor(
-            executor,
-            [group]
-            {
-                group->SetHostState(0, EHostState::Online, EHostState::Offline);
-                return true;
-            })
+        executor
+            ->Execute(
+                [group] {
+                    group->SetHostState(
+                        0,
+                        EHostState::Online,
+                        EHostState::Offline);
+                })
             .GetValue(DefaultWaitFutureTimeout);
         transport->ReadStarted.GetFuture().GetValue(DefaultWaitFutureTimeout);
         const auto snapshot = service->GatherVChunkMonSnapshot(0).GetValue(
@@ -533,14 +507,13 @@ Y_UNIT_TEST_SUITE(TFastPathServiceTest)
 
         service->Run().GetValue(timeout);
         const auto executor = group->GetExecutor();
-        RunOnExecutor(
-            executor,
-            [&]
-            {
-                auto vChunk = group->VChunks.front().lock();
-                vChunk->BalanceDDisks(0, 3);
-                return true;
-            })
+        executor
+            ->Execute(
+                [&]
+                {
+                    auto vChunk = group->VChunks.front().lock();
+                    vChunk->BalanceDDisks(0, 3);
+                })
             .GetValue(timeout);
         readStarted.GetFuture().GetValue(timeout);
 
@@ -548,13 +521,8 @@ Y_UNIT_TEST_SUITE(TFastPathServiceTest)
         DrainExecutor(executor, timeout);
         const bool stoppedBeforeRead = stopped.HasValue();
 
-        RunOnExecutor(
-            executor,
-            [&]
-            {
-                readResponse.SetValue(TDBGReadBlocksResponse{});
-                return true;
-            })
+        executor
+            ->Execute([&] { readResponse.SetValue(TDBGReadBlocksResponse{}); })
             .GetValue(timeout);
 
         UNIT_ASSERT(!stoppedBeforeRead);

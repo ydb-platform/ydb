@@ -242,16 +242,14 @@ namespace NKikimr::NDDisk {
         return result;
     }
 
-    void TPersistentBufferSpaceAllocator::TChunkSpaceOccupation::MarkOccupied(ui32 fromSectorIdx, ui32 toSectorIdx) {
-        Y_ABORT_UNLESS(FreeSpace >= toSectorIdx - fromSectorIdx + 1);
-        auto oldFreeSpace = FreeSpace;
-        FreeSpace -= toSectorIdx - fromSectorIdx + 1;
-        TSpaceRange searchSpace{fromSectorIdx, toSectorIdx};
-        auto it = FreeSectors.lower_bound(searchSpace);
-        if (it == FreeSectors.end() || it->First > fromSectorIdx) {
-            it--;
+    bool TPersistentBufferSpaceAllocator::TChunkSpaceOccupation::TryMarkOccupied(ui32 fromSectorIdx, ui32 toSectorIdx) {
+        auto it = FreeSectors.upper_bound({fromSectorIdx, toSectorIdx});
+        if (it == FreeSectors.begin() || std::prev(it)->Last < toSectorIdx) {
+            return false;
         }
-        Y_ABORT_UNLESS(it != FreeSectors.end() && it->First <= fromSectorIdx && it->Last >= toSectorIdx);
+        --it;
+        const auto oldFreeSpace = FreeSpace;
+        FreeSpace -= toSectorIdx - fromSectorIdx + 1;
         ui32 iFirst = it->First;
         ui32 iLast = it->Last;
         FreeSectorsPriorityQueue.erase(*it);
@@ -269,6 +267,7 @@ namespace NKikimr::NDDisk {
             Y_ABORT_UNLESS(inserted2);
         }
         Owner.UpdateChunkInSortedQueue(ChunkIdx, FreeSpace, oldFreeSpace);
+        return true;
     }
 
     void TPersistentBufferSpaceAllocator::Free(const std::span<TPersistentBufferSectorInfo> locations) {
@@ -298,17 +297,24 @@ namespace NKikimr::NDDisk {
     }
 
     void TPersistentBufferSpaceAllocator::MarkOccupied(std::span<const TPersistentBufferSectorInfo> locations) {
+        Y_ABORT_UNLESS(TryMarkOccupied(locations));
+    }
+
+    bool TPersistentBufferSpaceAllocator::TryMarkOccupied(std::span<const TPersistentBufferSectorInfo> locations) {
         for (ui32 i = 1, startLoc = 0; i <= locations.size(); i++) {
             if (i == locations.size()
                 || locations[i].ChunkIdx != locations[startLoc].ChunkIdx
                 || locations[i].SectorIdx != locations[startLoc].SectorIdx + i - startLoc) {
                 const auto& it = FreeSpaceMap.find(locations[startLoc].ChunkIdx);
-                Y_ABORT_UNLESS(it != FreeSpaceMap.end());
-                it->second.MarkOccupied(locations[startLoc].SectorIdx, locations[i - 1].SectorIdx);
+                if (it == FreeSpaceMap.end()
+                        || !it->second.TryMarkOccupied(locations[startLoc].SectorIdx, locations[i - 1].SectorIdx)) {
+                    return false;
+                }
                 FreeSpace -= locations[i - 1].SectorIdx - locations[startLoc].SectorIdx + 1;
                 startLoc = i;
             }
         }
+        return true;
     }
 
     ui32 TPersistentBufferSpaceAllocator::TChunkSpaceOccupation::VerifyFreeSpace() {

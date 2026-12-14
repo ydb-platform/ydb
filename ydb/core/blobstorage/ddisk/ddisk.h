@@ -999,6 +999,7 @@ struct TPersistentBufferFormat {
             double WindowSeconds = 0; // measurement window for Requests / latencies
         };
 
+        TString BrokenReason;
         TInstant StartedAt;
         ui32 AllocatedChunks;
         ui32 MaxChunks;

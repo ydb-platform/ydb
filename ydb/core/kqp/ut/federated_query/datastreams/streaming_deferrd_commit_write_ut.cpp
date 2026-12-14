@@ -239,6 +239,29 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
         return found;
     }
 
+    void WaitForPublicationWrites(
+        ui64 count, const TString& queryName, TDeferredPublishClient& client, std::optional<ui64> previousPublication = std::nullopt) {
+        WaitFor(TStreamingTestFixture::TEST_OPERATION_TIMEOUT, "deferred topic writes", [&](TString& error) {
+            const auto result = client.ListPublications().ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            ui64 registered = 0;
+            for (const auto& publication : result.GetPublications()) {
+                if (!publication.ExtPublicationId.contains(queryName) || publication.IntPublicationId == previousPublication) {
+                    continue;
+                }
+
+                const auto info = client.DescribePublication(TDeferredPublication(publication.IntPublicationId)).ExtractValueSync();
+                UNIT_ASSERT_C(info.IsSuccess(), info.GetIssues().ToString());
+                if (!info.GetPublication().Destinations.empty()) {
+                    ++registered;
+                }
+            }
+
+            error = TStringBuilder() << registered << " / " << count << " publications registered writes for " << queryName;
+            return registered >= count;
+        });
+    }
+
     Y_UNIT_TEST_TWIN_F(StreamingQueryWithDeferredComitPublicationCreation, LocalTopics, TStreamingWithSchemaSecretsTestFixture) {
         InternalInitFederatedQuerySetupFactory = true;
         {
@@ -266,7 +289,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
                 GetDeferredPublishClient(LocalTopics, "", NYdb::CreateLoginCredentialsProviderFactory({ .User = "root", .Password = "1234" }));
         }
 
-        constexpr TDuration CHECKPOINT_INTERVAL = TDuration::Seconds(10);
+        auto unblockCheckpoints = BlockCheckpointCreation();
+        constexpr TDuration CHECKPOINT_INTERVAL = TDuration::Seconds(1);
         const auto queryName = TStringBuilder() << Name_ << "StreamingQuery";
         ExecQuery(fmt::format(R"(
             CREATE STREAMING QUERY `{query_name}` WITH (
@@ -296,11 +320,16 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
             WriteTopicMessage(inputTopicName, TStringBuilder() << "test-" << i, /* partition */ 0, LocalTopics);
             ReadTopicMessage(secondOutputTopicName, TStringBuilder() << "test-" << i << "-second", disposition, LocalTopics);
 
-            CheckNoCheckpointUpdate(checkpointId, CHECKPOINT_INTERVAL / 2);
+            WaitForPublicationWrites(1, queryName, *sdkClient);
+            UNIT_ASSERT_VALUES_EQUAL(GetLastCheckpointSeqNo(checkpointId), i + 1);
             ValidatePublicationsCount(/* count */ 1, queryName, *sdkClient);
             EnsureTopicEndOffset(firstOutputTopicName, /* endOffset */ i, LocalTopics);
 
-            WaitCheckpointUpdate(checkpointId);
+            // Arm the next hold before releasing this checkpoint, including for the final DROP.
+            const auto unblockNextCheckpoint = BlockCheckpointCreation(std::pair(1, i + 2));
+            unblockCheckpoints();
+            WaitCheckpointUpdate(checkpointId, std::pair(1, i + 1));
+            unblockCheckpoints = unblockNextCheckpoint;
             ValidatePublicationsCount(/* count */ 0, queryName, *sdkClient);
             ReadTopicMessage(firstOutputTopicName, TStringBuilder() << "test-" << i << "-first", disposition, LocalTopics);
         }
@@ -309,7 +338,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
         WriteTopicMessage(inputTopicName, "test-f", /* partition */ 0, LocalTopics);
         ReadTopicMessage(secondOutputTopicName, "test-f-second", disposition, LocalTopics);
 
-        Sleep(TDuration::Seconds(1));
+        WaitForPublicationWrites(1, queryName, *sdkClient);
+        ValidatePublicationsCount(1, queryName, *sdkClient);
 
         ExecQuery(fmt::format(R"(
             DROP STREAMING QUERY `{query_name}`;)", "query_name"_a = queryName));
@@ -861,7 +891,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
                 GetDeferredPublishClient(LocalTopics, "", NYdb::CreateLoginCredentialsProviderFactory({ .User = "root", .Password = "1234" }));
         }
 
-        constexpr TDuration CHECKPOINT_INTERVAL = TDuration::Seconds(10);
+        const auto unblockCheckpoints = BlockCheckpointCreation();
+        constexpr TDuration CHECKPOINT_INTERVAL = TDuration::Seconds(1);
         const auto queryName = TStringBuilder() << Name_ << "StreamingQuery";
         ExecQuery(fmt::format(R"(
             CREATE STREAMING QUERY `{query_name}` WITH (
@@ -899,12 +930,14 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
         WriteTopicMessage(inputTopicName, "message1", /* partition */ 0, LocalTopics);
         WriteTopicMessage(inputTopicName, "message2", /* partition */ 1, LocalTopics);
         ReadTopicMessages(outputTopicName3, { "message1", "message2" }, disposition, /* sort */ true, LocalTopics);
-        CheckNoCheckpointUpdate(checkpointId, CHECKPOINT_INTERVAL / 2);
+        WaitForPublicationWrites(4, queryName, *sdkClient);
+        UNIT_ASSERT_VALUES_EQUAL(GetLastCheckpointSeqNo(checkpointId), 1);
         ValidatePublicationsCount(/* count */ 4, queryName, *sdkClient);
 
         EnsureTopicEndOffset(outputTopicName1, /* endOffset */ 0, LocalTopics);
         EnsureTopicEndOffset(outputTopicName2, /* endOffset */ 0, LocalTopics);
-        WaitCheckpointUpdate(checkpointId);
+        unblockCheckpoints();
+        WaitCheckpointUpdate(checkpointId, std::pair(1, 1));
         ValidatePublicationsCount(/* count */ 0, queryName, *sdkClient);
 
         ReadTopicMessages(outputTopicName1, { "message1", "message2" }, disposition, /* sort */ true, LocalTopics);
@@ -954,7 +987,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
         std::shared_ptr<TDeferredPublishClient> sdkClient =
             GetDeferredPublishClient(/* local */ false, "", NYdb::CreateLoginCredentialsProviderFactory({ .User = "root", .Password = "1234" }));
 
-        constexpr TDuration CHECKPOINT_INTERVAL = TDuration::Seconds(10);
+        const auto unblockCheckpoints = BlockCheckpointCreation();
+        constexpr TDuration CHECKPOINT_INTERVAL = TDuration::Seconds(1);
         const auto queryName = TStringBuilder() << Name_ << "StreamingQuery";
         ExecQuery(fmt::format(R"(
             CREATE STREAMING QUERY `{query_name}` WITH (
@@ -991,11 +1025,13 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
         WriteTopicMessage(inputTopicName, "message1", /* partition */ 0);
         WriteTopicMessage(inputTopicName, "message2", /* partition */ 1);
         ReadTopicMessages(outputTopicName, { "message1", "message2" }, disposition, /* sort */ true);
-        CheckNoCheckpointUpdate(checkpointId, CHECKPOINT_INTERVAL / 2);
+        WaitForPublicationWrites(4, queryName, *sdkClient);
+        UNIT_ASSERT_VALUES_EQUAL(GetLastCheckpointSeqNo(checkpointId), 1);
         ValidatePublicationsCount(/* count */ 4, queryName, *sdkClient);
 
         EnsureTopicEndOffset(outputTopicName, /* endOffset  */ 2);
-        WaitCheckpointUpdate(checkpointId);
+        unblockCheckpoints();
+        WaitCheckpointUpdate(checkpointId, std::pair(1, 1));
         ValidatePublicationsCount(/* count */ 0, queryName, *sdkClient);
 
         ReadTopicMessages(
@@ -1041,7 +1077,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
                 GetDeferredPublishClient(LocalTopics, "", NYdb::CreateLoginCredentialsProviderFactory({ .User = "root", .Password = "1234" }));
         }
 
-        constexpr TDuration CHECKPOINT_INTERVAL = TDuration::Seconds(10);
+        const auto unblockCheckpoints = BlockCheckpointCreation();
+        constexpr TDuration CHECKPOINT_INTERVAL = TDuration::Seconds(1);
         const auto queryName = TStringBuilder() << Name_ << "StreamingQuery";
         ExecQuery(fmt::format(R"(
             CREATE STREAMING QUERY `{query_name}` WITH (
@@ -1087,6 +1124,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
         const TString publicationPrefix = TStringBuilder() << "__ydb_streaming:/Root/" << queryName << ':';
         std::optional<std::string> writerIdentity;
         i64 publicationGeneration = 0;
+        std::function<void()> unblockNextCheckpoint;
         {
             WriteTopicMessages(inputTopicName,
                 {
@@ -1095,7 +1133,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
             ReadTopicMessage(secondOutputTopicName, "A-2025-08-24T00:00:00.000000Z-1", dispositionSecond, LocalTopics);
             dispositionSecond = TInstant::Now();
 
-            CheckNoCheckpointUpdate(checkpointId, CHECKPOINT_INTERVAL / 2);
+            WaitForPublicationWrites(1, queryName, *sdkClient);
+            UNIT_ASSERT_VALUES_EQUAL(GetLastCheckpointSeqNo(checkpointId), 1);
             const auto publications = ValidatePublicationsCount(/* count */ 1, queryName, *sdkClient);
             writerIdentity = publications[0].WriterIdentity;
             UNIT_ASSERT(writerIdentity);
@@ -1104,14 +1143,17 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
             publicationGeneration = FromString<i64>(TStringBuf(publications[0].ExtPublicationId).RBefore(':').RAfter(':'));
             EnsureTopicEndOffset(firstOutputTopicName, /* endOffset */ 0, LocalTopics);
 
-            WaitCheckpointUpdate(checkpointId);
+            unblockNextCheckpoint = BlockCheckpointCreation(std::pair(1, 2));
+            unblockCheckpoints();
+            WaitCheckpointUpdate(checkpointId, std::pair(1, 1));
             ValidatePublicationsCount(/* count */ 0, queryName, *sdkClient);
             ReadTopicMessage(firstOutputTopicName, "A-2025-08-24T00:00:00.000000Z-1", dispositionFirst, LocalTopics);
             dispositionFirst = TInstant::Now();
         }
 
-        Sleep(TDuration::Seconds(1));
         const ui64 checkpointSeqNo = GetLastCheckpointSeqNo(checkpointId);
+        UNIT_ASSERT_VALUES_EQUAL(checkpointSeqNo, 2);
+        ui64 previousPublication = 0;
 
         // Write second message
         {
@@ -1119,8 +1161,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
             ReadTopicMessage(secondOutputTopicName, "A-2025-08-25T00:00:00.000000Z-1", dispositionSecond, LocalTopics);
             dispositionSecond = TInstant::Now();
 
-            CheckNoCheckpointUpdate(checkpointId, CHECKPOINT_INTERVAL / 4);
-            ValidatePublicationsCount(/* count */ 1, queryName, *sdkClient);
+            WaitForPublicationWrites(1, queryName, *sdkClient);
+            previousPublication = ValidatePublicationsCount(/* count */ 1, queryName, *sdkClient)[0].IntPublicationId;
             EnsureTopicEndOffset(firstOutputTopicName, /* endOffset */ 1, LocalTopics);
         }
 
@@ -1149,7 +1191,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
                 { "A-2025-08-25T00:00:00.000000Z-1",   // Duplicated
                     "A-2025-08-26T00:00:00.000000Z-1", "B-2025-08-26T00:00:00.000000Z-1" }, dispositionSecond, /* sort */ true, LocalTopics);
 
-            CheckNoCheckpointUpdate(checkpointId, CHECKPOINT_INTERVAL / 2);
+            WaitForPublicationWrites(1, queryName, *sdkClient, previousPublication);
+            UNIT_ASSERT_VALUES_EQUAL(GetLastCheckpointSeqNo(checkpointId), checkpointSeqNo);
             const auto publications = ValidatePublicationsCount(/* count */ 1, queryName, *sdkClient);
             UNIT_ASSERT_VALUES_EQUAL(publications[0].WriterIdentity, writerIdentity);
             UNIT_ASSERT(TStringBuf(publications[0].ExtPublicationId).StartsWith(*writerIdentity + ':'));
@@ -1157,7 +1200,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
             UNIT_ASSERT_GT(newGeneration, publicationGeneration);
             EnsureTopicEndOffset(firstOutputTopicName, /* endOffset */ 1, LocalTopics);
 
-            WaitCheckpointUpdate(checkpointId);
+            unblockNextCheckpoint();
+            WaitCheckpointUpdate(checkpointId, std::pair(1, checkpointSeqNo));
             ValidatePublicationsCount(/* count */ 0, queryName, *sdkClient);
             ReadTopicMessages(firstOutputTopicName, { "A-2025-08-25T00:00:00.000000Z-1", "A-2025-08-26T00:00:00.000000Z-1",
                                                         "B-2025-08-26T00:00:00.000000Z-1" }, dispositionFirst, /* sort */ true, LocalTopics);
@@ -1333,7 +1377,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
                 GetDeferredPublishClient(LocalTopics, "", NYdb::CreateLoginCredentialsProviderFactory({ .User = "root", .Password = "1234" }));
         }
 
-        constexpr TDuration CHECKPOINT_INTERVAL = TDuration::Seconds(10);
+        const auto unblockCheckpoints = BlockCheckpointCreation();
+        constexpr TDuration CHECKPOINT_INTERVAL = TDuration::Seconds(1);
         const auto queryName = TStringBuilder() << Name_ << "StreamingQuery";
         ExecQuery(fmt::format(R"(
             CREATE STREAMING QUERY `{query_name}` WITH (
@@ -1353,7 +1398,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
         const auto& checkpointId = GetStreamingQueryCheckpointId(queryName);
 
         WriteTopicMessage(inputTopicName, "message1", /* partition */ 0, LocalTopics);
-        CheckNoCheckpointUpdate(checkpointId, CHECKPOINT_INTERVAL / 2);
+        WaitForPublicationWrites(1, queryName, *sdkClient);
+        UNIT_ASSERT_VALUES_EQUAL(GetLastCheckpointSeqNo(checkpointId), 1);
         const std::vector<TPublicationSummary>& publications = ValidatePublicationsCount(/* count */ 1, queryName, *sdkClient);
         EnsureTopicEndOffset(outputTopicName, /* endOffset */ 0, LocalTopics);
 
@@ -1372,19 +1418,23 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
             ValidatePublicationsCount(/* count */ 1, testExtId, *sdkClient);
         }
 
-        WaitCheckpointUpdate(checkpointId);
+        const auto unblockNextCheckpoint = BlockCheckpointCreation(std::pair(1, 2));
+        unblockCheckpoints();
+        WaitCheckpointUpdate(checkpointId, std::pair(1, 1));
         ValidatePublicationsCount(/* count */ 1, queryName, *sdkClient);
         ValidatePublicationsCount(/* count */ 1, testExtId, *sdkClient);
         ReadTopicMessage(outputTopicName, "message1", disposition, LocalTopics);
 
         disposition = TInstant::Now();
         WriteTopicMessage(inputTopicName, "message2", /* partition */ 0, LocalTopics);
-        CheckNoCheckpointUpdate(checkpointId, CHECKPOINT_INTERVAL / 2);
+        WaitForPublicationWrites(1, queryName, *sdkClient);
+        UNIT_ASSERT_VALUES_EQUAL(GetLastCheckpointSeqNo(checkpointId), 2);
         ValidatePublicationsCount(/* count */ 2, queryName, *sdkClient);
         ValidatePublicationsCount(/* count */ 1, testExtId, *sdkClient);
         EnsureTopicEndOffset(outputTopicName, /* endOffset */ 1, LocalTopics);
 
-        WaitCheckpointUpdate(checkpointId);
+        unblockNextCheckpoint();
+        WaitCheckpointUpdate(checkpointId, std::pair(1, 2));
         ValidatePublicationsCount(/* count */ 1, queryName, *sdkClient);
         ValidatePublicationsCount(/* count */ 1, testExtId, *sdkClient);
         ReadTopicMessage(outputTopicName, "message2", disposition, LocalTopics);
@@ -1421,7 +1471,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
                 GetDeferredPublishClient(LocalTopics, "", NYdb::CreateLoginCredentialsProviderFactory({ .User = "root", .Password = "1234" }));
         }
 
-        constexpr TDuration CHECKPOINT_INTERVAL = TDuration::Seconds(10);
+        const auto unblockCheckpoints = BlockCheckpointCreation();
+        constexpr TDuration CHECKPOINT_INTERVAL = TDuration::Seconds(1);
         const auto queryName = TStringBuilder() << Name_ << "StreamingQuery";
         ExecQuery(fmt::format(R"(
             CREATE STREAMING QUERY `{query_name}` WITH (
@@ -1441,7 +1492,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
         const auto& checkpointId = GetStreamingQueryCheckpointId(queryName);
 
         WriteTopicMessage(inputTopicName, "message1", /* partition */ 0, LocalTopics);
-        CheckNoCheckpointUpdate(checkpointId, CHECKPOINT_INTERVAL / 2);
+        WaitForPublicationWrites(1, queryName, *sdkClient);
+        UNIT_ASSERT_VALUES_EQUAL(GetLastCheckpointSeqNo(checkpointId), 1);
         const std::vector<TPublicationSummary>& publications = ValidatePublicationsCount(/* count */ 1, queryName, *sdkClient);
         EnsureTopicEndOffset(outputTopicName, /* endOffset */ 0, LocalTopics);
 
@@ -1454,17 +1506,21 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
             UNIT_ASSERT_EQUAL(GetLastCheckpointSeqNo(checkpointId), checkpointSeqNo);
         }
 
-        WaitCheckpointUpdate(checkpointId);
+        const auto unblockNextCheckpoint = BlockCheckpointCreation(std::pair(1, 2));
+        unblockCheckpoints();
+        WaitCheckpointUpdate(checkpointId, std::pair(1, 1));
         ValidatePublicationsCount(/* count */ 0, queryName, *sdkClient);
         EnsureTopicEndOffset(outputTopicName, /* endOffset */ 1, LocalTopics);
 
         disposition = TInstant::Now();
         WriteTopicMessage(inputTopicName, "message2", /* partition */ 0, LocalTopics);
-        CheckNoCheckpointUpdate(checkpointId, CHECKPOINT_INTERVAL / 2);
+        WaitForPublicationWrites(1, queryName, *sdkClient);
+        UNIT_ASSERT_VALUES_EQUAL(GetLastCheckpointSeqNo(checkpointId), 2);
         ValidatePublicationsCount(/* count */ 1, queryName, *sdkClient);
         EnsureTopicEndOffset(outputTopicName, /* endOffset */ 1, LocalTopics);
 
-        WaitCheckpointUpdate(checkpointId);
+        unblockNextCheckpoint();
+        WaitCheckpointUpdate(checkpointId, std::pair(1, 2));
         ValidatePublicationsCount(/* count */ 0, queryName, *sdkClient);
         ReadTopicMessage(outputTopicName, "message2", disposition, LocalTopics);
 
@@ -1486,6 +1542,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
         constexpr char pqSourceName[] = "pqSourceName";
         CreatePqSourceBasicAuth(pqSourceName, /* useSchemaSecrets  */ true);
 
+        const auto unblockCheckpoints = BlockCheckpointCreation();
         constexpr TDuration CHECKPOINT_INTERVAL = TDuration::Seconds(10);
         const auto queryName = TStringBuilder() << Name_ << "StreamingQuery";
         ExecQuery(fmt::format(R"(
@@ -1509,10 +1566,13 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
         const auto seqNo = CheckNoCheckpointUpdate(checkpointId, CHECKPOINT_INTERVAL / 2);
         publicationController.EnsureOpenedPublications(/* count */ 1, queryName);
 
+        auto writeSession = pqGateway->WaitWriteSession(outputTopicName);
+        writeSession->EnsureEmpty();
+        unblockCheckpoints();
         publicationController.WaitCommits(/* count */ 1);
         CheckNoCheckpointUpdate(checkpointId, CHECKPOINT_INTERVAL, seqNo);   // Checkpoint waits for publication commit
-        auto writeSession = pqGateway->ExtractWriteSession(outputTopicName);
         writeSession->EnsureEmpty();
+        const auto unblockNextCheckpoint = BlockCheckpointCreation(std::pair(1, seqNo + 1));
         publicationController.AcceptCommits(EStatus::UNAVAILABLE, { NIssue::TIssue("Test commit failure") });
 
         // Commit must be retried after query restart with correct publication id
@@ -1521,6 +1581,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
         publicationController.EnsureOpenedPublications(/* count */ 0, queryName);
         writeSession->ExpectMessage("message1");
         writeSession->ExpectSessionClosed();
+        WaitCheckpointUpdate(checkpointId, std::pair(1, seqNo));
 
         // Check that checkpointing works for restarted query
         pqGateway->WaitReadSession(inputTopicName)->AddDataReceivedEvent(0, "message2");
@@ -1529,7 +1590,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
         publicationController.EnsureOpenedPublications(/* count */ 1, queryName);
         writeSession->EnsureEmpty();
 
-        WaitCheckpointUpdate(checkpointId);
+        unblockNextCheckpoint();
+        WaitCheckpointUpdate(checkpointId, std::pair(1, seqNo + 1));
         publicationController.EnsureOpenedPublications(/* count */ 0, queryName);
         writeSession->ExpectMessage("message2");
 
@@ -1554,6 +1616,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
         constexpr char pqSourceName[] = "pqSourceName";
         CreatePqSourceBasicAuth(pqSourceName, /* useSchemaSecrets  */ true);
 
+        const auto unblockCheckpoints = BlockCheckpointCreation();
         constexpr TDuration CHECKPOINT_INTERVAL = TDuration::Seconds(10);
         const auto queryName = TStringBuilder() << Name_ << "StreamingQuery";
         ExecQuery(fmt::format(R"(
@@ -1579,8 +1642,15 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
         auto writeSession = pqGateway->WaitWriteSession(outputTopicName);
         writeSession->LockAcks();
         writeSession->Unlock();
+        writeSession->WaitAcks(/* count */ 1);
+        writeSession->EnsureEmpty();
+        unblockCheckpoints();
+        WaitFor(TEST_OPERATION_TIMEOUT, "checkpoint start", [&] {
+            return GetLastCheckpointSeqNo(checkpointId) == seqNo + 1;
+        });
         CheckNoCheckpointUpdate(checkpointId, CHECKPOINT_INTERVAL, seqNo);   // Checkpoint waits for acks
         writeSession->EnsureEmpty();
+        const auto unblockNextCheckpoint = BlockCheckpointCreation(std::pair(1, seqNo + 1));
         writeSession->UnlockAcks(TWriteSessionEvent::TWriteAck::EES_DISCARDED);
 
         // Check that checkpointing works for restarted query
@@ -1591,7 +1661,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
         publicationController.EnsureOpenedPublications(/* count */ 1, queryName);
         newWriteSession->EnsureEmpty();
 
-        WaitCheckpointUpdate(checkpointId);
+        unblockNextCheckpoint();
+        WaitCheckpointUpdate(checkpointId, std::pair(1, seqNo));
         publicationController.EnsureOpenedPublications(/* count */ 0, queryName);
         newWriteSession->ExpectMessage("message2");
         writeSession->EnsureEmpty();   // There is no commits on failed publication
@@ -1613,6 +1684,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
         constexpr char pqSourceName[] = "pqSourceName";
         CreatePqSourceBasicAuth(pqSourceName, /* useSchemaSecrets  */ true);
 
+        const auto unblockCheckpoints = BlockCheckpointCreation();
         constexpr TDuration CHECKPOINT_INTERVAL = TDuration::Seconds(10);
         const auto queryName = TStringBuilder() << Name_ << "StreamingQuery";
         ExecQuery(fmt::format(R"(
@@ -1648,6 +1720,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
         writeSession->WaitAcks(/* count */ 2);
         UNIT_ASSERT_VALUES_EQUAL(GetLastCheckpointSeqNo(checkpointId), seqNo);
 
+        unblockCheckpoints();
         // Wait for new checkpoint start
         WaitFor(CHECKPOINT_INTERVAL, "checkpoint start", [&]() {
             return GetLastCheckpointSeqNo(checkpointId) != seqNo;

@@ -188,6 +188,12 @@ private:
 
     void MaybeStartPersist();
     void DoPersistDirtyMap();
+    // Both config and dirty-map commits publish the same persisted state.
+    // Return false if shutdown has made the completion obsolete.
+    [[nodiscard]] bool TryFinishPersist(
+        ui32 stateGeneration,
+        THostMask freshDDisks,
+        TPBufferKey restoreBarrier);
     void OnDirtyMapPersisted(
         ui32 stateGeneration,
         THostMask freshDDisks,

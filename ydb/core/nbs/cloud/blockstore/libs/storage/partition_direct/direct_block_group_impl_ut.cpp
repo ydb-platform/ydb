@@ -62,6 +62,18 @@ T GetResponse(const TFuture<TFuture<T>>& outer, TDuration timeout = WaitTimeout)
     return outer.GetValue(timeout).GetValue(timeout);
 }
 
+// Defer all DDisk sessions and return the promises in host order.
+TVector<TStorageTransportMock::TConnectPromise> DeferDDiskConnects(
+    TStorageTransportMock& transport)
+{
+    TVector<TStorageTransportMock::TConnectPromise> connects;
+    for (const auto& disk: transport.GetDDiskIds()) {
+        connects.push_back(
+            transport.SetPendingConnect(EConnectionType::DDisk, disk));
+    }
+    return connects;
+}
+
 // Resolves pending connect promises in the half-open range [from, to)
 void ResolveConnects(
     TVector<TStorageTransportMock::TConnectPromise>& promises,
@@ -999,15 +1011,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
     {
         auto executor = MakeExecutor();
         auto transport = std::make_shared<TStorageTransportMock>();
-        const auto& ddisks = transport->GetDDiskIds();
-
-        // All DDisk connects are deferred -> the sessions stay NotLocked until
-        // the test resolves them.
-        TVector<TStorageTransportMock::TConnectPromise> connectDDiskPromises;
-        for (const auto& ddiskId: ddisks) {
-            connectDDiskPromises.push_back(
-                transport->SetPendingConnect(EConnectionType::DDisk, ddiskId));
-        }
+        auto connectDDiskPromises = DeferDDiskConnects(*transport);
 
         const auto& pbuffers = transport->GetPBufferIds();
         TVector<TStorageTransportMock::TConnectPromise> connectPBufferPromises;
@@ -1040,11 +1044,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
     {
         auto executor = MakeExecutor();
         auto transport = std::make_shared<TStorageTransportMock>();
-        TVector<TStorageTransportMock::TConnectPromise> connects;
-        for (const auto& disk: transport->GetDDiskIds()) {
-            connects.push_back(
-                transport->SetPendingConnect(EConnectionType::DDisk, disk));
-        }
+        auto connects = DeferDDiskConnects(*transport);
 
         auto group = MakeDirectBlockGroup(executor, transport);
         auto ready = RunAndGetInitialReady(group);
@@ -1180,12 +1180,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         auto transportB =
             std::make_shared<TStorageTransportMock>(baseNodeId + 100);
 
-        const auto& ddisksB = transportB->GetDDiskIds();
-        TVector<TStorageTransportMock::TConnectPromise> connectPromisesB;
-        for (const auto& ddiskId: ddisksB) {
-            connectPromisesB.push_back(
-                transportB->SetPendingConnect(EConnectionType::DDisk, ddiskId));
-        }
+        auto connectPromisesB = DeferDDiskConnects(*transportB);
         auto dbgB = MakeDirectBlockGroup(executorB, std::move(transportB));
 
         // Mirror fast_path_service.cpp: WaitAll over per-DBG initial-ready
@@ -2382,14 +2377,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         auto* transportPtr = transport.get();
 
         const auto& ddisks = transportPtr->GetDDiskIds();
-        // Defer every DDisk connect so we control when the quorum is reached.
-        // PBuffers connect immediately -> PBuffer quorum is satisfied.
-        TVector<TStorageTransportMock::TConnectPromise> firstConnects;
-        for (const auto& ddiskId: ddisks) {
-            firstConnects.push_back(transportPtr->SetPendingConnect(
-                EConnectionType::DDisk,
-                ddiskId));
-        }
+        auto firstConnects = DeferDDiskConnects(*transportPtr);
 
         auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
         auto initialReady = RunAndGetInitialReady(dbg, false);
@@ -2766,14 +2754,7 @@ Y_UNIT_TEST_SUITE(TDDiskSessionSeqNoTest)
     {
         auto executor = MakeExecutor();
         auto transport = std::make_shared<TStorageTransportMock>();
-        const auto& ddisks = transport->GetDDiskIds();
-
-        // Defer every DDisk connect so no session gets confirmed.
-        TVector<TStorageTransportMock::TConnectPromise> connectPromises;
-        for (const auto& ddiskId: ddisks) {
-            connectPromises.push_back(
-                transport->SetPendingConnect(EConnectionType::DDisk, ddiskId));
-        }
+        DeferDDiskConnects(*transport);
 
         auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
         auto initialReady = RunAndGetInitialReady(dbg);

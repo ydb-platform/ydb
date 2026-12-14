@@ -194,6 +194,61 @@ Y_UNIT_TEST_SUITE(TReadRequestTest)
         UNIT_ASSERT_VALUES_EQUAL(RangeData, readBuffer);
     }
 
+    Y_UNIT_TEST_F(ShouldReportSplitReadErrorAccordingToPolicy, TBaseFixture)
+    {
+        Init();
+        ExpectedRange = TBlockRange16::WithLength(0, 2);
+        RangeData = GenerateRandomString(ExpectedRange.Size() * BlockSize);
+        const auto dirty = TBlockRange16::WithLength(1, 1);
+        const auto hosts = VChunkConfig.GetDesiredPBuffers();
+        DirtyMap->RegisterInflightWrite(MakeKey(100), dirty);
+        DirtyMap->WriteFinished(
+            MakeKey(100),
+            dirty,
+            MakeAnsweredHosts(hosts, hosts));
+        DirectBlockGroup->ReadBlocksFromPBufferHandler = [](const auto&...)
+        {
+            return MakeFuture(TDBGReadBlocksResponse{.Error = MakeError(E_IO)});
+        };
+
+        for (const auto completion:
+             {EReadCompletion::FailFast, EReadCompletion::WaitAll})
+        {
+            auto request =
+                std::make_shared<TReadBlocksLocalRequest>(TRequestHeaders{
+                    .VolumeConfig = PartitionDirectService->GetVolumeConfig(),
+                    .RequestId = 1,
+                    .Range = ConvertRangeSafe<TBlockRange64>(ExpectedRange)});
+            TString buffer(RangeData.size(), '\0');
+            request->Sglist = TGuardedSgList(
+                TSgList{TBlockDataRef{buffer.data(), buffer.size()}});
+            auto read = CreateReadRequestExecutor(
+                Runtime->GetActorSystem(0),
+                LogTitle,
+                VChunkConfig,
+                DirectBlockGroup,
+                DirtyMap->MakeReadHint(ExpectedRange),
+                MakeIntrusive<TCallContext>(1),
+                std::move(request),
+                NWilson::TTraceId(),
+                completion);
+
+            auto result = read->GetFuture();
+            read->Run();
+            UNIT_ASSERT_VALUES_EQUAL(1u, ReadPromises.size());
+            UNIT_ASSERT_VALUES_EQUAL(
+                completion == EReadCompletion::FailFast,
+                result.IsReady());
+
+            // A late successful DDisk read must not hide the PBuffer failure.
+            SetReadResult({}, false);
+            UNIT_ASSERT(result.IsReady());
+            UNIT_ASSERT_VALUES_EQUAL(
+                E_REJECTED,
+                result.GetValue().Error.GetCode());
+        }
+    }
+
     Y_UNIT_TEST_F(ShouldHedgeReading, TBaseFixture)
     {
         Init();

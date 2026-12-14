@@ -32,7 +32,8 @@ public:
         TReadHint readHint,
         TCallContextPtr callContext,
         std::shared_ptr<TReadBlocksLocalRequest> request,
-        NWilson::TTraceId traceId);
+        NWilson::TTraceId traceId,
+        EReadCompletion completion);
 
     ~TReadMultipleLocationRequestExecutor() override;
 
@@ -54,10 +55,13 @@ private:
     const TCallContextPtr CallContext;
     const std::shared_ptr<TReadBlocksLocalRequest> Request;
     const NWilson::TTraceId TraceId;
+    const EReadCompletion Completion;
 
     TGuardedSgList SgList;
     TVector<TReadSingleLocationRequestExecutorPtr> SubRequestExecutors;
     size_t CompletedCount{0};
+    NProto::TError FirstError;
+    size_t FirstFailedIndex = 0;
     NThreading::TPromise<TResponse> Promise =
         NThreading::NewPromise<TResponse>();
 };

@@ -295,6 +295,8 @@ void TDDiskDataCopier::CopyRange(
     auto callContext = MakeIntrusive<TCallContext>(requestId);
     callContext->RootTraceId = copyRangeState->Span.GetTraceId();
 
+    // EndRangeSync schedules a flush retry. Even on error, all read locks
+    // must be released before that retry can run.
     auto readExecutor = CreateReadRequestExecutor(
         ActorSystem,
         LogTitle,
@@ -303,7 +305,8 @@ void TDDiskDataCopier::CopyRange(
         std::move(readHint),
         std::move(callContext),
         std::move(readRequest),
-        NWilson::TTraceId());
+        NWilson::TTraceId(),
+        EReadCompletion::WaitAll);
 
     auto future = readExecutor->GetFuture();
     future.Subscribe(

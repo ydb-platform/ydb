@@ -166,7 +166,10 @@ to repair a lagging DDisk after restart.
 selected by `GetFreshRange`. It takes the volume copy budget, establishes a
 range-sync barrier, and waits for conflicting flushes. It then obtains normal
 dirty-map read hints and reads the current data, potentially combining PB and
-DDisk sources, before `WriteBlocksToDDisk` writes the destination.
+DDisk sources, before `WriteBlocksToDDisk` writes the destination. On a
+read error the copier waits for every subrequest to release its range lock
+before ending the sync. This lets the next cleanup retry overlapping writes.
+Client reads still report the first error immediately.
 
 Copies are currently capped at 1 MiB; progress notifications occur every
 8 MiB. Retryable errors use backoff; non-retryable errors complete the copier

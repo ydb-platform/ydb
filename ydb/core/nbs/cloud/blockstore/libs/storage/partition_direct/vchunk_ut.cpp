@@ -147,6 +147,40 @@ void SetPersistedHostState(
     DrainExecutor(executor);
 }
 
+// Start copying from host 0 to host 3 and persist the new configuration.
+void StartBalancing(TBaseFixture& fixture, TVChunk& vchunk)
+{
+    const auto executor = vchunk.GetExecutor();
+    executor->Execute([&] { vchunk.BalanceDDisks(0, 3); })
+        .GetValue(TDuration::Seconds(10));
+    UNIT_ASSERT_VALUES_EQUAL(1u, fixture.ReplyUpdateRequests());
+    DrainExecutor(executor);
+}
+
+// Persist both the host-state change and the resulting demotion.
+void DemoteCopyTarget(TBaseFixture& fixture, TVChunk& vchunk)
+{
+    SetPersistedHostState(fixture, vchunk, 3, EHostState::TemporaryOffline);
+    UNIT_ASSERT_VALUES_EQUAL(1u, fixture.ReplyUpdateRequests());
+    DrainExecutor(vchunk.GetExecutor());
+}
+
+void WriteBlock(
+    TBaseFixture& fixture,
+    TVChunk& vchunk,
+    ui16 block,
+    size_t replicas)
+{
+    const auto timeout = TDuration::Seconds(10);
+    fixture.RangeData = GenerateRandomString(fixture.BlockSize);
+    fixture.ExpectedRange = TBlockRange16::WithLength(block, 1);
+    auto write = StartWrite(fixture, vchunk, block + 1);
+    UNIT_ASSERT(fixture.WaitWriteRequests(replicas, timeout));
+    fixture.SetWriteResult(TDBGWriteBlocksResponse{}, true);
+    UNIT_ASSERT_VALUES_EQUAL(S_OK, write.GetValue(timeout).Error.GetCode());
+    DrainExecutor(vchunk.GetExecutor());
+}
+
 }   // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -309,10 +343,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
             return MakeFuture(TDBGWriteBlocksResponse{});
         };
 
-        executor->Execute([&] { vchunk->BalanceDDisks(0, 3); })
-            .GetValue(timeout);
-        UNIT_ASSERT_VALUES_EQUAL(1u, ReplyUpdateRequests());
-        DrainExecutor(executor);
+        StartBalancing(*this, *vchunk);
         UNIT_ASSERT_VALUES_EQUAL(1u, reads);
 
         executor
@@ -380,39 +411,75 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         {
             return copy.GetFuture();
         };
-        executor->Execute([&] { vchunk->BalanceDDisks(0, 3); })
-            .GetValue(timeout);
-        UNIT_ASSERT_VALUES_EQUAL(1u, ReplyUpdateRequests());
-        DrainExecutor(executor);
-
-        RangeData = GenerateRandomString(BlockSize);
-        auto writeBlock = [&](ui16 block, size_t replicas)
-        {
-            ExpectedRange = TBlockRange16::WithLength(block, 1);
-            auto write = StartWrite(*this, *vchunk, block);
-            UNIT_ASSERT(WaitWriteRequests(replicas, timeout));
-            SetWriteResult(TDBGWriteBlocksResponse{}, true);
-            UNIT_ASSERT_VALUES_EQUAL(
-                S_OK,
-                write.GetValue(timeout).Error.GetCode());
-            DrainExecutor(executor);
-        };
+        StartBalancing(*this, *vchunk);
 
         // The copy covers both writes. The first cleanup runs during I/O.
-        writeBlock(10, 4);
+        WriteBlock(*this, *vchunk, 10, 4);
         RunScheduledTasks().GetValue(timeout);
         UNIT_ASSERT(FlushPromises.empty());
 
-        SetPersistedHostState(*this, *vchunk, 3, EHostState::TemporaryOffline);
-        // Persist the demotion while the old copy is still draining.
-        UNIT_ASSERT_VALUES_EQUAL(1u, ReplyUpdateRequests());
-        DrainExecutor(executor);
-        writeBlock(11, 3);
+        DemoteCopyTarget(*this, *vchunk);
+        WriteBlock(*this, *vchunk, 11, 3);
         RunScheduledTasks().GetValue(timeout);
         UNIT_ASSERT(FlushPromises.empty());
 
         // No more writes arrive to trigger cleanup.
         executor->Execute([&] { copy.SetValue(TDBGWriteBlocksResponse{}); })
+            .GetValue(timeout);
+        RunScheduledTasks().GetValue(timeout);
+        UNIT_ASSERT_VALUES_EQUAL(3u, FlushPromises.size());
+        SetFlushResult(
+            TDBGFlushResponse{.Errors{MakeError(S_OK), MakeError(S_OK)}},
+            true);
+        DrainExecutor(executor);
+        vchunk->Stop().GetValue(timeout);
+    }
+
+    Y_UNIT_TEST_F(ShouldRetryFlushAfterFailedSplitCopyRead, TBaseFixture)
+    {
+        Init();
+        auto vchunk = StartTouchedVChunk(*this, 10);
+        const auto executor = vchunk->GetExecutor();
+        const auto timeout = TDuration::Seconds(10);
+
+        // The copier reads block 0 from PBuffer and the rest from DDisk.
+        WriteBlock(*this, *vchunk, 0, 3);
+        auto pbuffer = NewPromise<TDBGReadBlocksResponse>();
+        auto ddisk = NewPromise<TDBGReadBlocksResponse>();
+        size_t pbufferReads = 0;
+        size_t ddiskReads = 0;
+        DirectBlockGroup->ReadBlocksFromPBufferHandler =
+            [pbuffer, &pbufferReads](const auto&...)
+        {
+            ++pbufferReads;
+            return pbuffer.GetFuture();
+        };
+        DirectBlockGroup->ReadBlocksFromDDiskHandler =
+            [ddisk, &ddiskReads](const auto&...)
+        {
+            ++ddiskReads;
+            return ddisk.GetFuture();
+        };
+        StartBalancing(*this, *vchunk);
+        UNIT_ASSERT_VALUES_EQUAL(1u, pbufferReads);
+        UNIT_ASSERT_VALUES_EQUAL(1u, ddiskReads);
+
+        DemoteCopyTarget(*this, *vchunk);
+        // All PBuffer replicas fail while the DDisk read still locks block 10.
+        executor
+            ->Execute(
+                [&] {
+                    pbuffer.SetValue(
+                        TDBGReadBlocksResponse{.Error = MakeError(E_IO)});
+                })
+            .GetValue(timeout);
+        UNIT_ASSERT_VALUES_EQUAL(3u, pbufferReads);
+        WriteBlock(*this, *vchunk, 10, 3);
+        RunScheduledTasks().GetValue(timeout);
+        UNIT_ASSERT(FlushPromises.empty());
+
+        // Releasing the last lock must trigger a retry without another write.
+        executor->Execute([&] { ddisk.SetValue(TDBGReadBlocksResponse{}); })
             .GetValue(timeout);
         RunScheduledTasks().GetValue(timeout);
         UNIT_ASSERT_VALUES_EQUAL(3u, FlushPromises.size());

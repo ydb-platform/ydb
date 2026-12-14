@@ -1141,6 +1141,22 @@ void TVChunk::DoPersistDirtyMap()
         });
 }
 
+bool TVChunk::TryFinishPersist(
+    ui32 stateGeneration,
+    THostMask freshDDisks,
+    TPBufferKey restoreBarrier)
+{
+    Y_ABORT_UNLESS(Persisting);
+    Persisting = false;
+    if (Stopped) {
+        return false;
+    }
+
+    BlocksDirtyMap->StatePersisted(stateGeneration, restoreBarrier);
+    PersistedFreshDDisks = freshDDisks;
+    return true;
+}
+
 void TVChunk::OnDirtyMapPersisted(
     ui32 stateGeneration,
     THostMask freshDDisks,
@@ -1155,13 +1171,10 @@ void TVChunk::OnDirtyMapPersisted(
         LogTitle.GetWithTime().c_str(),
         stateGeneration);
 
-    Y_ABORT_UNLESS(Persisting);
-    Persisting = false;
-    if (Stopped) {
+    if (!TryFinishPersist(stateGeneration, freshDDisks, restoreBarrier)) {
         return;
     }
-    BlocksDirtyMap->StatePersisted(stateGeneration, restoreBarrier);
-    PersistedFreshDDisks = freshDDisks;
+
     // Covered records left the map and no longer block newer overlapping ones.
     DoErase(
         false,   // force
@@ -1398,15 +1411,10 @@ void TVChunk::OnConfigPersisted(
     TPBufferKey restoreBarrier)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
-    Y_ABORT_UNLESS(Persisting);
-
-    Persisting = false;
-    if (Stopped) {
+    if (!TryFinishPersist(stateGeneration, freshDDisks, restoreBarrier)) {
         return;
     }
 
-    BlocksDirtyMap->StatePersisted(stateGeneration, restoreBarrier);
-    PersistedFreshDDisks = freshDDisks;
     ApplyConfig(config, message);
     DirectBlockGroup->CommitDDiskPromotion(config);
     DoErase(

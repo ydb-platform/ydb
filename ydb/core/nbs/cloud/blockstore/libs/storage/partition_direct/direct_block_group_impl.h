@@ -343,9 +343,8 @@ private:
     bool Stopped = false;
     NThreading::TPromise<void> StopPromise = NThreading::NewPromise();
 
-    // One-shot signal of the FIRST time the locked quorum was reached. Used
-    // ONLY to gate the synchronous tablet start (wait for readiness before
-    // opening the endpoint). It does NOT reflect the current runtime readiness.
+    // One-shot startup result returned by Run(). Subsequent changes in
+    // runtime readiness do not affect it.
     NThreading::TPromise<void> InitialReadyPromise = NThreading::NewPromise();
 
     NThreading::TFuture<void> ActivePBufferListing;

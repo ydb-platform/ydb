@@ -85,13 +85,8 @@ Y_UNIT_TEST_SUITE(TLevelIndexMonitoring) {
         addSst(MaxCounterLevels + 1, 4);
         index->UpdateLevelStat(stat);
         checkSorted({3, 90, 18, 27, 180, 270});
-<<<<<<< HEAD
         UNIT_ASSERT_VALUES_EQUAL(index->GetIndexSnapshot().AllLevelsDataInplaced, 200);
-        UNIT_ASSERT(!stat.Group->FindSubgroup("level", ToString(MaxCounterLevels)));
-=======
-        UNIT_ASSERT_VALUES_EQUAL(index->GetAllLevelsDataInplaced(), 200);
         UNIT_ASSERT(!stat.Group.Extended->FindSubgroup("level", ToString(MaxCounterLevels)));
->>>>>>> b7cc08453c4 (Move extended VDisk counters to a dedicated monitoring service (#62306))
 
         sorted.clear();
         index->UpdateLevelStat(stat);

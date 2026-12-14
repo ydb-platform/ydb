@@ -1194,7 +1194,20 @@ protected:
         }
     }
 
-    char* FindOrInsertRecord(TArrayRef<TUnboxedValuePod> keyBuf, ui64 hash, ui32 bucketId, bool& isNew,
+    Y_NO_INLINE char* CreateRecord(TArrayRef<TUnboxedValuePod> keyBuf, ui32 bucketId,
+        TArrayRef<const TDqHashCombineString> strings) {
+        auto* record = static_cast<char*>(Store->Alloc(bucketId));
+        RecordLayout.GetStateLayout().Clear(record + StatesOffset);
+        try {
+            RecordLayout.GetKeyLayout().PackWithRefs(keyBuf, record, strings);
+        } catch (...) {
+            Store->CancelAlloc(bucketId);
+            throw;
+        }
+        return record;
+    }
+
+    Y_FORCE_INLINE char* FindOrInsertRecord(TArrayRef<TUnboxedValuePod> keyBuf, ui64 hash, ui32 bucketId, bool& isNew,
         TArrayRef<const TDqHashCombineString> strings = {}) {
         const auto& keyLayout = RecordLayout.GetKeyLayout();
         const ui32 rhHash = GlobalHashToRhItemHash(hash);
@@ -1205,24 +1218,12 @@ protected:
 #endif
                 return keyLayout.EqualsLogical(stored, keyBuf, strings);
             }, [&](char*) {
-                auto* allocated = static_cast<char*>(Store->Alloc(bucketId));
-                RecordLayout.Clear(allocated);
-                try {
-                    keyLayout.PackWithRefs(keyBuf, allocated, strings);
-                } catch (...) {
-                    keyLayout.Destroy(allocated);
-                    Store->CancelAlloc(bucketId);
-                    throw;
-                }
-                return allocated;
+                return CreateRecord(keyBuf, bucketId, strings);
             });
         return Map->GetKeyValue(mapIt);
     }
 
-    ui64 HashKey(TArrayRef<const TUnboxedValuePod> values, TArrayRef<const TDqHashCombineString> strings) const {
-        if (strings.empty()) {
-            return Hasher(values.data());
-        }
+    ui64 HashKeyWithStrings(TArrayRef<const TUnboxedValuePod> values, TArrayRef<const TDqHashCombineString> strings) const {
         return Hasher.HashValues([&](size_t index) -> std::optional<NUdf::THashType> {
             if (Nodes.NativeStringKeys[index]) {
                 const auto& string = strings[index];
@@ -1232,15 +1233,15 @@ protected:
         });
     }
 
-    EFillState ProcessFetchedRow(TUnboxedValue* const* input, TArrayRef<const TDqHashCombineString> strings = {}) {
+    EFillState ProcessFetchedRow(TUnboxedValue* const* input) {
         TArrayRef<TUnboxedValuePod> keyBuf(TempKeyBuffer);
         LoadItemAndKey(input, keyBuf.data());
         Y_DEFER { DiscardComputedKey(keyBuf); };
-        return ProcessFetchedRow(input, keyBuf, HashKey(keyBuf, strings), strings);
+        return ProcessFetchedRow(input, keyBuf, Hasher(keyBuf.data()));
     }
 
-    EFillState ProcessPrefetchedRow(TUnboxedValue* const* input, TArrayRef<TUnboxedValuePod> keyBuf, ui64 hash,
-        TArrayRef<const TDqHashCombineString> strings) {
+    Y_FORCE_INLINE EFillState ProcessPrefetchedRow(TUnboxedValue* const* input, TArrayRef<TUnboxedValuePod> keyBuf, ui64 hash,
+        const TDqHashCombineString* strings) {
         LoadItem(input);
         for (ui32 i = 0U; i < Nodes.KeyNodes.size(); ++i) {
             Nodes.KeyNodes[i]->RefValue(Ctx) = keyBuf[i];
@@ -1249,7 +1250,8 @@ protected:
     }
 
     EFillState ProcessFetchedRow(TUnboxedValue* const* input, TArrayRef<TUnboxedValuePod> keyBuf, ui64 hash,
-        TArrayRef<const TDqHashCombineString> strings) {
+        const TDqHashCombineString* stringData = nullptr) {
+        const TArrayRef<const TDqHashCombineString> strings(stringData, stringData ? keyBuf.size() : 0);
         ui64 bucketId = 0;
         if (EnableSpilling) {
             // Lower 16 bits of the same hash value are used by the hash shuffle connection to distribute keys among tasks,
@@ -1358,7 +1360,8 @@ protected:
         return PassthroughKeys && SpillingStack.empty() && !BypassActivated;
     }
 
-    void CollectPrefetchRow(TUnboxedValue* const* input, TArrayRef<const TDqHashCombineString> strings) {
+    template <bool NativeStrings = false>
+    void CollectPrefetchRow(TUnboxedValue* const* input) {
         const size_t slot = PrefetchCount;
         TUnboxedValue* rowSlot = PrefetchRows.data() + slot * InputUnpackedWidth;
         for (size_t i = 0; i < InputUnpackedWidth; ++i) {
@@ -1370,10 +1373,12 @@ protected:
             keySlot[i] = *input[PassthroughKeysSourceItems[i]];
         }
 
-        if (!strings.empty()) {
-            std::copy(strings.begin(), strings.end(), PrefetchStringKeys.begin() + slot * KeyTypes.size());
+        if constexpr (NativeStrings) {
+            PrefetchHashes[slot] = HashKeyWithStrings({keySlot, KeyTypes.size()},
+                {PrefetchStringKeys.data() + slot * KeyTypes.size(), KeyTypes.size()});
+        } else {
+            PrefetchHashes[slot] = Hasher(keySlot);
         }
-        PrefetchHashes[slot] = HashKey({keySlot, KeyTypes.size()}, strings);
         ++PrefetchCount;
     }
 
@@ -1399,10 +1404,7 @@ protected:
                 PrefetchRowPtrs[i] = &rowSlot[i];
             }
             TArrayRef<TUnboxedValuePod> keyBuf(PrefetchKeys.data() + slot * KeyTypes.size(), KeyTypes.size());
-            TArrayRef<const TDqHashCombineString> strings;
-            if (!PrefetchStringKeys.empty()) {
-                strings = {PrefetchStringKeys.data() + slot * KeyTypes.size(), KeyTypes.size()};
-            }
+            const auto* strings = PrefetchStringKeys.empty() ? nullptr : PrefetchStringKeys.data() + slot * KeyTypes.size();
             const EFillState result = ProcessPrefetchedRow(PrefetchRowPtrs.data(), keyBuf, PrefetchHashes[slot], strings);
             std::fill_n(rowSlot, InputUnpackedWidth, TUnboxedValue());
             if (result != EFillState::ContinueFilling) {
@@ -1423,13 +1425,13 @@ protected:
         return PrefetchPos;
     }
 
-    EFillState ProcessInputRow(TUnboxedValue* const* input, TArrayRef<const TDqHashCombineString> strings = {}) {
+    EFillState ProcessInputRow(TUnboxedValue* const* input) {
         ++InputRows;
         if (CanPrefetch()) {
-            CollectPrefetchRow(input, strings);
+            CollectPrefetchRow(input);
             return PrefetchCount == DqAggregationPrefetchBatchSize ? ProcessPrefetchBatch() : EFillState::ContinueFilling;
         }
-        return ProcessFetchedRow(input, strings);
+        return ProcessFetchedRow(input);
     }
 
     EFillState ProcessInputFinished() {
@@ -1481,8 +1483,8 @@ public:
         , TestParams(testParams)
     {
         TempKeyBuffer.resize(KeyTypes.size(), {});
-        NativeInputKeys.resize(InputUnpackedWidth);
         if (RecordLayout.GetKeyLayout().GetStringCount()) {
+            NativeInputKeys.resize(InputUnpackedWidth);
             for (ui32 k = 0; k < KeyTypes.size(); ++k) {
                 if (Nodes.NativeStringKeys[k]) {
                     NativeInputKeys[Nodes.NativeStringKeySources[k]] = k;
@@ -2066,7 +2068,6 @@ public:
 
         NativeOutputKeys.resize(OutputColumns);
         if (RecordLayout.GetKeyLayout().GetStringCount()) {
-            StringKeyBuffer.resize(KeyTypes.size());
             for (size_t i = 0; i < OutputColumns; ++i) {
                 const auto key = Nodes.DirectFinishKeys[i];
                 if (key && Nodes.NativeStringKeys[*key]) {
@@ -2101,6 +2102,7 @@ public:
         CallTestStateCallback();
     }
 
+    template <bool NativeStrings = false>
     void UnpackNextRowFromCurrentInputBlock() {
         for (size_t i = 0; i < InputColumns; ++i) {
             const auto& datum = TArrowBlock::From(InputBuffer[i]).GetDatum();
@@ -2114,11 +2116,11 @@ public:
                 MKQL_ENSURE(!!array, "Array value must not be empty");
                 blockItem = InputReaders[i]->GetItem(*array, CurrentInputBatchPtr);
             }
-            if (NativeInputKeys[i] && SpillingStack.empty()) {
+            if (NativeStrings && NativeInputKeys[i]) {
                 const auto string = blockItem ? TDqHashCombineString::Borrow(blockItem.AsStringRef()) : TDqHashCombineString{};
                 for (size_t k = 0; k < KeyTypes.size(); ++k) {
                     if (Nodes.NativeStringKeys[k] && Nodes.NativeStringKeySources[k] == i) {
-                        StringKeyBuffer[k] = string;
+                        PrefetchStringKeys[PrefetchCount * KeyTypes.size() + k] = string;
                     }
                 }
                 RowBuffer[i] = TUnboxedValuePod{};
@@ -2259,20 +2261,38 @@ public:
         if (!BypassActivated) {
             MKQL_ENSURE(!Draining && !SourceEmpty, "Can't fill while draining or when the source is exhausted");
 
+            if (!PrefetchStringKeys.empty() && CanPrefetch()) {
+                return ProcessNativeStringBlock();
+            }
             while (CurrentInputBatchPtr < CurrentInputBatchSize) {
                 UnpackNextRowFromCurrentInputBlock();
-                const TArrayRef<const TDqHashCombineString> strings = SpillingStack.empty()
-                    ? TArrayRef<const TDqHashCombineString>(StringKeyBuffer) : TArrayRef<const TDqHashCombineString>{};
-                const EFillState result = ProcessInputRow(RowBufferPointers.data(), strings);
+                const EFillState result = ProcessInputRow(RowBufferPointers.data());
                 if (result != EFillState::ContinueFilling) {
                     return result;
                 }
             }
-            return PrefetchCount ? ProcessPrefetchBatch() : EFillState::ContinueFilling;
+            return EFillState::ContinueFilling;
         } else {
             ProcessBypassedBlock(output);
             return EFillState::ImmediateOutput;
         }
+    }
+
+    EFillState ProcessNativeStringBlock() {
+        // Borrowed keys must be consumed before the input block is released
+        while (CurrentInputBatchPtr < CurrentInputBatchSize) {
+            do {
+                UnpackNextRowFromCurrentInputBlock<true>();
+                ++InputRows;
+                CollectPrefetchRow<true>(RowBufferPointers.data());
+            } while (PrefetchCount < DqAggregationPrefetchBatchSize && CurrentInputBatchPtr < CurrentInputBatchSize);
+
+            const auto result = ProcessPrefetchBatch();
+            if (result != EFillState::ContinueFilling || !SpillingStack.empty()) {
+                return result;
+            }
+        }
+        return EFillState::ContinueFilling;
     }
 
     void ProcessBypassedBlock(TUnboxedValue* const* output)
@@ -2352,8 +2372,14 @@ public:
             }
 
             Y_DEFER {
-                RecordLayout.GetKeyLayout().Destroy(tuple);
-                RecordLayout.GetStateLayout().Destroy(static_cast<char*>(tuple) + StatesOffset);
+                const auto& keys = RecordLayout.GetKeyLayout();
+                if (keys.GetStringCount() || keys.GetUnboxedCount()) {
+                    keys.Destroy(tuple);
+                }
+                const auto& state = RecordLayout.GetStateLayout();
+                if (state.GetUnboxedCount()) {
+                    state.Destroy(static_cast<char*>(tuple) + StatesOffset);
+                }
             };
             FinalizeRecord(tuple, OutputBufferPointers.data(), false);
 
@@ -2408,7 +2434,6 @@ private:
     std::vector<std::unique_ptr<IBlockItemConverter>> OutputItemConverters;
 
     TUnboxedValueVector RowBuffer;
-    std::vector<TDqHashCombineString> StringKeyBuffer;
     std::vector<std::optional<ui32>> NativeOutputKeys;
     std::vector<TUnboxedValue*> RowBufferPointers;
 

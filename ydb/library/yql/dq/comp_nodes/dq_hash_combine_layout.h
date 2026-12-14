@@ -67,7 +67,7 @@ public:
     void Destroy(void* storage) const;
 
     Y_FORCE_INLINE bool Equals(const void* left, const void* right) const;
-    Y_FORCE_INLINE bool EqualsLogical(const void* packed, TArrayRef<const NUdf::TUnboxedValuePod> logical,
+    inline bool EqualsLogical(const void* packed, TArrayRef<const NUdf::TUnboxedValuePod> logical,
         TArrayRef<const TDqHashCombineString> strings = {}) const;
 
     const TDqHashCombineString& GetString(const void* storage, size_t logicalIndex) const {

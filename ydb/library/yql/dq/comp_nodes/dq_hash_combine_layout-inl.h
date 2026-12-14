@@ -366,7 +366,7 @@ Y_FORCE_INLINE bool TDqHashCombineTupleLayout::Equals(const void* left, const vo
     return true;
 }
 
-Y_FORCE_INLINE bool TDqHashCombineTupleLayout::EqualsLogical(
+inline bool TDqHashCombineTupleLayout::EqualsLogical(
     const void* packed, TArrayRef<const NUdf::TUnboxedValuePod> logical,
     TArrayRef<const TDqHashCombineString> strings) const
 {

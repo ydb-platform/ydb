@@ -43,7 +43,7 @@ struct TWideUnboxedHasherFib {
     }
 
     template <typename TGetHash>
-    NUdf::THashType HashValues(TGetHash&& getHash) const {
+    Y_FORCE_INLINE NUdf::THashType HashValues(TGetHash&& getHash) const {
         NUdf::THashType hash;
 
         if (Types.size() == 1U) {

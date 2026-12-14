@@ -1794,7 +1794,7 @@ public:
             return NUdf::EFetchStatus::Yield;
         }
         if (Row == 217) return NUdf::EFetchStatus::Finish;
-        const size_t count = std::min<size_t>(7, 217 - Row);
+        const size_t count = std::min<size_t>(Row ? 21 : 7, 217 - Row);
         TTypeInfoHelper helper;
         std::vector<std::unique_ptr<IArrayBuilder>> builders;
         for (auto* type : Types) {

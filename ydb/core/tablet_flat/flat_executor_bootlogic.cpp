@@ -423,7 +423,12 @@ TAutoPtr<NBoot::TResult> TExecutorBootLogic::ExtractState() {
                 }
                 if (const auto* partStore = part.As<const NTable::TPartStore>()) {
                     for (ui32 slot : xrange(partStore->GetPageCollectionCount())) {
-                        SeenBlob(partStore->GetPageCollection(slot)->Label());
+                        const auto* collection = partStore->GetPageCollection(slot);
+                        SeenBlob(collection->Label());
+                        // Payload blobs share a channel and generation, but the label may be on another channel.
+                        if (collection->BackingSize()) {
+                            SeenBlob(collection->Glob(0).Logo);
+                        }
                     }
                 }
             }

@@ -3853,6 +3853,22 @@ public:
                 return SyncError();
             }
 
+            // The gateway omits empty strings. Reject explicit empty replacements
+            // while we can still distinguish them from omitted IAM settings.
+            if (settings.Settings.IamCredentials) {
+                for (auto setting : alterReplication.ReplicationSettings()) {
+                    const auto name = setting.Name().Value();
+                    if ((name == "service_account_id" || name == "initial_token" || name == "resource_id"
+                            || name == "initial_token_secret_name" || name == "initial_token_secret_path")
+                        && setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value().empty())
+                    {
+                        ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                            TStringBuilder() << to_upper(TString(name)) << " must not be empty"));
+                        return SyncError();
+                    }
+                }
+            }
+
             auto cluster = TString(alterReplication.DataSink().Cluster());
             auto future = Gateway->AlterReplication(cluster, settings);
 

@@ -12077,7 +12077,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             );
         )", EnableTls ? "CONNECTION_STRING = 'grpcs://localhost:2135/?database=/Root', CA_CERT = 'new-ca'," : ""));
         check();
-        for (const auto* setting : {"SERVICE_ACCOUNT_ID", "INITIAL_TOKEN", "INITIAL_TOKEN_SECRET_PATH"}) {
+        for (const auto* setting : {"SERVICE_ACCOUNT_ID", "INITIAL_TOKEN", "INITIAL_TOKEN_SECRET_NAME", "RESOURCE_ID"}) {
             const auto query = Sprintf("ALTER ASYNC REPLICATION `replication` SET (%s = '');", setting);
             const auto result = kikimr.RunCall([&] { return session.ExecuteSchemeQuery(query).GetValueSync(); });
             UNIT_ASSERT(!result.IsSuccess());

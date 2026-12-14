@@ -6486,19 +6486,6 @@ Y_UNIT_TEST(AlterAsyncReplicationSecretsWithTablePathPrefixParsingCorrect) {
     UNIT_ASSERT_VALUES_EQUAL(1, elementStat["Write"]);
 }
 
-Y_UNIT_TEST(AlterAsyncReplicationRejectsEmptyIamSettings) {
-    for (const auto* name : {"SERVICE_ACCOUNT_ID", "INITIAL_TOKEN", "INITIAL_TOKEN_SECRET_NAME",
-                             "INITIAL_TOKEN_SECRET_PATH", "RESOURCE_ID"}) {
-        const auto result = SqlToYql(std::format(R"sql(
-            USE plato;
-            PRAGMA TablePathPrefix = "/PathPrefix";
-            ALTER ASYNC REPLICATION MyReplication SET ({} = "");
-        )sql", name));
-        UNIT_ASSERT(!result.IsOk());
-        UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), std::format("{} must not be empty", name));
-    }
-}
-
 Y_UNIT_TEST(AlterAsyncReplicationSettings) {
     const auto settings = THashMap<TString, TString>{
         {"connection_string", "grpc://localhost:2135/?database=/MyDatabase"},

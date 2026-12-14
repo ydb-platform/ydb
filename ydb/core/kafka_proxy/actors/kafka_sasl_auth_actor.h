@@ -108,6 +108,7 @@ private:
             {"event", (*ev.Get()).GetTypeName()});
         switch (ev->GetTypeRewrite()) {
             HFunc(TEvTicketParser::TEvAuthorizeTicketResult, Handle);
+            CFunc(TEvents::TSystem::Wakeup, HandleTimeout);
             CFunc(TEvents::TEvPoison::EventType, CleanupAndDie);
         }
     }

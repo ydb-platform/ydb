@@ -1,5 +1,4 @@
 #include <util/charset/utf8.h>
-#include <util/generic/algorithm.h>
 #include <util/string/hex.h>
 
 #include <library/cpp/json/writer/json.h>
@@ -118,21 +117,30 @@ TString GetJsonLogCompatibleLog(TInstant time, const TAuditLogParts& parts) {
     return ss.Str();
 }
 
-TString GetTxtLog(TInstant time, const TAuditLogParts& parts) {
-    const bool isLogin = AnyOf(parts, [](const auto& field) {
-        return field.first == "component" && (field.second == "grpc-login" || field.second == "kafka-login");
-    }) && AnyOf(parts, [](const auto& field) {
-        return field.first == "operation" && field.second == "LOGIN";
-    });
+static bool IsLoginOrLogout(const TAuditLogParts& parts) {
+    TStringBuf component;
+    TStringBuf operation;
+    for (const auto& [key, value] : parts) {
+        if (key == "component") {
+            component = value;
+        } else if (key == "operation") {
+            operation = value;
+        }
+    }
+    return (operation == "LOGIN" && (component == "grpc-login" || component == "kafka-login"))
+        || (operation == "LOGOUT" && component == "web-login");
+}
 
+TString GetTxtLog(TInstant time, const TAuditLogParts& parts) {
+    const bool isLoginOrLogout = IsLoginOrLogout(parts);
     TStringStream ss;
     ss << time << ": ";
     for (auto it = parts.begin(); it != parts.end(); it++) {
         if (it != parts.begin())
             ss << ", ";
         ss << it->first << "=";
-        if (isLogin && (it->first == "subject" || it->first == "login_user" || it->first == "reason")) {
-            // LDAP names and diagnostics can contain the TXT separator. Keep ordinary DN commas intact.
+        if (isLoginOrLogout && (it->first == "subject" || it->first == "login_user" || it->first == "reason")) {
+            // Encode the TXT separator as "\u002C " and literal backslashes as "\\" on both login and logout.
             NEscJ::EscapeJ<false, true>(it->second, ss, "\"", it->second.Contains(", ") ? "," : "");
         } else {
             ss << it->second;

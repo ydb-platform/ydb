@@ -157,6 +157,13 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         UNIT_ASSERT_STRING_CONTAINS(result, "name=value");
         UNIT_ASSERT_STRING_CONTAINS(result, R"(subject=Doe\u002C Jane@ldap)");
         UNIT_ASSERT_STRING_CONTAINS(result, R"(login_user=Doe\\u002C Jane@ldap)");
+
+        const auto logout = test.SendAuditLog({
+            {"component", "web-login"},
+            {"operation", "LOGOUT"},
+            {"subject", "Doe, Jane@ldap"},
+        });
+        UNIT_ASSERT_STRING_CONTAINS(logout, R"(subject=Doe\u002C Jane@ldap,)");
     }
 
     Y_UNIT_TEST(LoggingTxtKeepsCertificateSubject) {

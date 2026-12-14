@@ -15,32 +15,45 @@
 
 #include <util/random/random.h>
 
+#include <atomic>
+
 using namespace NKafka;
 using namespace NYdb;
 
 namespace {
 
+struct TLoginAudit {
+    NThreading::TPromise<TString> FirstLine = NThreading::NewPromise<TString>();
+    std::atomic<size_t> Count = 0;
+
+    TString WaitForLine() const {
+        UNIT_ASSERT_C(FirstLine.GetFuture().Wait(TDuration::Seconds(10)), "LOGIN audit record was not emitted");
+        return FirstLine.GetFuture().GetValue();
+    }
+};
+
 class TLoginAuditLogBackend : public TLogBackend {
 public:
-    explicit TLoginAuditLogBackend(NThreading::TPromise<TString> line)
-        : Line(std::move(line))
+    explicit TLoginAuditLogBackend(std::shared_ptr<TLoginAudit> audit)
+        : Audit(std::move(audit))
     {}
 
     void WriteData(const TLogRecord& record) override {
         if (TStringBuf(record.Data, record.Len).Contains("component=kafka-login")) {
-            Line.TrySetValue(TString(record.Data, record.Len));
+            ++Audit->Count;
+            Audit->FirstLine.TrySetValue(TString(record.Data, record.Len));
         }
     }
 
     void ReopenLog() override {}
 
 private:
-    NThreading::TPromise<TString> Line;
+    std::shared_ptr<TLoginAudit> Audit;
 };
 
-NKikimr::Tests::TServerSettings::TLoggerInitializer CreateLoginAuditLogger(NThreading::TPromise<TString> line) {
-    return [line](NKikimr::TTestActorRuntime& runtime) {
-        runtime.AuditLogBackends[NKikimrConfig::TAuditConfig::TXT].emplace_back(new TLoginAuditLogBackend(line));
+NKikimr::Tests::TServerSettings::TLoggerInitializer CreateLoginAuditLogger(std::shared_ptr<TLoginAudit> audit) {
+    return [audit](NKikimr::TTestActorRuntime& runtime) {
+        runtime.AuditLogBackends[NKikimrConfig::TAuditConfig::TXT].emplace_back(new TLoginAuditLogBackend(audit));
     };
 }
 
@@ -89,14 +102,29 @@ private:
     const NActors::TActorId Recheck;
 };
 
+class TDelayedTicketParser : public NActors::TActor<TDelayedTicketParser> {
+public:
+    TDelayedTicketParser() : TActor(&TDelayedTicketParser::StateWork) {}
+
+    STFUNC(StateWork) {
+        using namespace NKikimr;
+        if (ev->GetTypeRewrite() == TEvTicketParser::TEvAuthorizeTicket::EventType) {
+            // Deliver the existing SASL deadline before the late reply, without waiting a minute.
+            Send(ev->Sender, new NActors::TEvents::TEvWakeup());
+            Send(ev->Sender, new TEvTicketParser::TEvAuthorizeTicketResult(
+                ev->Get<TEvTicketParser::TEvAuthorizeTicket>()->Ticket, TEvTicketParser::TError{}), 0, ev->Cookie);
+        }
+    }
+};
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(KafkaPlainMessage) {
     Y_UNIT_TEST_TWIN(AuditSubjectFromAuthentication, ValidPassword) {
-        auto auditLine = NThreading::NewPromise<TString>();
+        auto audit = std::make_shared<TLoginAudit>();
         TInsecureTestServer testServer(TTestServerSettings{
             .KafkaApiMode = "2",
-            .LoggerInitializer = CreateLoginAuditLogger(auditLine),
+            .LoggerInitializer = CreateLoginAuditLogger(audit),
         });
         TKafkaTestClient client(testServer.Port);
         client.SaslHandshake("PLAIN");
@@ -105,17 +133,16 @@ Y_UNIT_TEST_SUITE(KafkaPlainMessage) {
             ValidPassword ? "ourUserPassword" : "wrong-password");
         UNIT_ASSERT_VALUES_EQUAL(response->ErrorCode, static_cast<TKafkaInt16>(ValidPassword
             ? EKafkaErrors::NONE_ERROR : EKafkaErrors::SASL_AUTHENTICATION_FAILED));
-        UNIT_ASSERT_C(auditLine.GetFuture().Wait(TDuration::Seconds(10)), "LOGIN audit record was not emitted");
-        UNIT_ASSERT_STRING_CONTAINS(auditLine.GetFuture().GetValue(), ValidPassword ? "subject=ouruser," : "subject={none},");
+        UNIT_ASSERT_STRING_CONTAINS(audit->WaitForLine(), ValidPassword ? "subject=ouruser," : "subject={none},");
     }
 
     Y_UNIT_TEST_TWIN(TicketParserErrorAllowsAnonymousAuthentication, Retryable) {
-        auto auditLine = NThreading::NewPromise<TString>();
+        auto audit = std::make_shared<TLoginAudit>();
         TInsecureTestServer testServer(TTestServerSettings{
             .KafkaApiMode = "2",
             .CheckACL = true,
             .TokenRecheckIntervalMs = 0,
-            .LoggerInitializer = CreateLoginAuditLogger(auditLine),
+            .LoggerInitializer = CreateLoginAuditLogger(audit),
         });
         auto* runtime = testServer.KikimrServer->GetRuntime();
         runtime->GetAppData().EnforceUserTokenRequirement = false;
@@ -131,8 +158,7 @@ Y_UNIT_TEST_SUITE(KafkaPlainMessage) {
         auto response = client.ApiVersions();
         UNIT_ASSERT_VALUES_EQUAL(response->ErrorCode, static_cast<TKafkaInt16>(EKafkaErrors::NONE_ERROR));
 
-        UNIT_ASSERT_C(auditLine.GetFuture().Wait(TDuration::Seconds(10)), "LOGIN audit record was not emitted");
-        const auto& line = auditLine.GetFuture().GetValue();
+        const auto& line = audit->WaitForLine();
         UNIT_ASSERT_STRING_CONTAINS(line, "subject={none},");
         UNIT_ASSERT_STRING_CONTAINS(line, "status=SUCCESS,");
         UNIT_ASSERT_STRING_CONTAINS(line, "login_user=ouruser");
@@ -143,12 +169,12 @@ Y_UNIT_TEST_SUITE(KafkaPlainMessage) {
 
     Y_UNIT_TEST(AnonymousLoginKeepsTicketForRecheck) {
         using namespace NKikimr;
-        auto auditLine = NThreading::NewPromise<TString>();
+        auto audit = std::make_shared<TLoginAudit>();
         TInsecureTestServer testServer(TTestServerSettings{
             .KafkaApiMode = "2",
             .CheckACL = true,
             .TokenRecheckIntervalMs = 100,
-            .LoggerInitializer = CreateLoginAuditLogger(auditLine),
+            .LoggerInitializer = CreateLoginAuditLogger(audit),
         });
         auto* runtime = testServer.KikimrServer->GetRuntime();
         runtime->GetAppData().EnforceUserTokenRequirement = false;
@@ -173,19 +199,18 @@ Y_UNIT_TEST_SUITE(KafkaPlainMessage) {
 
         UNIT_ASSERT_VALUES_EQUAL(token->GetUserSID(), "ouruser");
         UNIT_ASSERT(!token->GetSanitizedToken().empty());
-        UNIT_ASSERT_C(auditLine.GetFuture().Wait(TDuration::Seconds(10)), "LOGIN audit record was not emitted");
-        const auto& line = auditLine.GetFuture().GetValue();
+        const auto& line = audit->WaitForLine();
         UNIT_ASSERT_STRING_CONTAINS(line, "subject={none},");
         UNIT_ASSERT_STRING_CONTAINS(line, "sanitized_token=" + token->GetSanitizedToken() + ",");
     }
 
     Y_UNIT_TEST_TWIN(TicketParserRejectionHasNoAuthenticatedSubject, WithDetails) {
-        auto auditLine = NThreading::NewPromise<TString>();
+        auto audit = std::make_shared<TLoginAudit>();
         TInsecureTestServer testServer(TTestServerSettings{
             .KafkaApiMode = "2",
             .CheckACL = true,
             .TokenRecheckIntervalMs = 0,
-            .LoggerInitializer = CreateLoginAuditLogger(auditLine),
+            .LoggerInitializer = CreateLoginAuditLogger(audit),
         });
         auto* runtime = testServer.KikimrServer->GetRuntime();
         runtime->GetAppData().EnforceUserTokenCheckRequirement = true;
@@ -198,8 +223,7 @@ Y_UNIT_TEST_SUITE(KafkaPlainMessage) {
         UNIT_ASSERT_VALUES_EQUAL(response->ErrorCode, static_cast<TKafkaInt16>(EKafkaErrors::SASL_AUTHENTICATION_FAILED));
         UNIT_ASSERT(response->ErrorMessage.has_value());
         UNIT_ASSERT_VALUES_EQUAL(*response->ErrorMessage, "Authentication failure.");
-        UNIT_ASSERT_C(auditLine.GetFuture().Wait(TDuration::Seconds(10)), "LOGIN audit record was not emitted");
-        const auto& line = auditLine.GetFuture().GetValue();
+        const auto& line = audit->WaitForLine();
         UNIT_ASSERT_STRING_CONTAINS(line, "subject={none},");
         UNIT_ASSERT_STRING_CONTAINS(line, "status=ERROR,");
         UNIT_ASSERT_STRING_CONTAINS(line, "detailed_status=UNAUTHORIZED,");
@@ -519,14 +543,18 @@ Y_UNIT_TEST_SUITE(KafkaScramFinalMessage) {
         return result;
     }
 
-    // Test successful final SCRAM message with correct credentials
-    Y_UNIT_TEST(FinalMsgCorrectCredentials) {
-        auto auditLine = NThreading::NewPromise<TString>();
+    Y_UNIT_TEST_TWIN(FinalMsgCorrectCredentials, TicketTimeout) {
+        auto audit = std::make_shared<TLoginAudit>();
         TInsecureTestServer testServer(TTestServerSettings{
             .KafkaApiMode = "2",
-            .LoggerInitializer = CreateLoginAuditLogger(auditLine),
+            .LoggerInitializer = CreateLoginAuditLogger(audit),
         });
+        if (TicketTimeout) {
+            auto* runtime = testServer.KikimrServer->GetRuntime();
+            runtime->RegisterService(NKikimr::MakeTicketParserID(), runtime->Register(new TDelayedTicketParser()));
+        }
         TKafkaTestClient client(testServer.Port);
+        client.SetSocketTimeout(10);
 
         TString userName = "ouruser";
         TString userPassword = "ourUserPassword";
@@ -551,11 +579,23 @@ Y_UNIT_TEST_SUITE(KafkaScramFinalMessage) {
         TString encodedClientProof = Base64Encode(clientProof);
 
         auto response2 = client.SaslScramAuthenticateFinalMsg(firstMsgResult.ServerNonce, encodedClientProof);
+        if (TicketTimeout) {
+            UNIT_ASSERT_VALUES_EQUAL(response2->ErrorCode, static_cast<TKafkaInt16>(EKafkaErrors::SASL_AUTHENTICATION_FAILED));
+            UNIT_ASSERT(response2->AuthBytes.has_value());
+            const auto& bytes = *response2->AuthBytes;
+            UNIT_ASSERT_VALUES_EQUAL(TStringBuf(reinterpret_cast<const char*>(bytes.data()), bytes.size()), "e=other-error");
+            const auto line = audit->WaitForLine();
+            UNIT_ASSERT_STRING_CONTAINS(line, "subject={none},");
+            UNIT_ASSERT_STRING_CONTAINS(line, "status=ERROR,");
+            UNIT_ASSERT_STRING_CONTAINS(line, "detailed_status=TIMEOUT,");
+            UNIT_ASSERT_STRING_CONTAINS(line, "reason=Login timeout,");
+            UNIT_ASSERT_VALUES_EQUAL(audit->Count.load(), 1);
+            return;
+        }
         UNIT_ASSERT_VALUES_EQUAL(response2->ErrorCode, static_cast<TKafkaInt16>(EKafkaErrors::NONE_ERROR));
         UNIT_ASSERT(!response2->ErrorMessage.has_value() || response2->ErrorMessage->empty());
         UNIT_ASSERT(response2->AuthBytes.has_value());
-        UNIT_ASSERT_C(auditLine.GetFuture().Wait(TDuration::Seconds(10)), "LOGIN audit record was not emitted");
-        UNIT_ASSERT_STRING_CONTAINS(auditLine.GetFuture().GetValue(), "subject=ouruser,");
+        UNIT_ASSERT_STRING_CONTAINS(audit->WaitForLine(), "subject=ouruser,");
 
         const auto& authBytes2 = response2->AuthBytes.value();
         std::string serverFinalMessage(reinterpret_cast<const char*>(authBytes2.data()), authBytes2.size());
@@ -601,11 +641,11 @@ Y_UNIT_TEST_SUITE(KafkaScramFinalMessage) {
 
     // Test final SCRAM message with incorrect client proof
     Y_UNIT_TEST_TWIN(FinalMsgIncorrectProof, HideAuthenticationFailureReasons) {
-        auto auditLine = NThreading::NewPromise<TString>();
+        auto audit = std::make_shared<TLoginAudit>();
         TInsecureTestServer testServer(TTestServerSettings{
             .KafkaApiMode = "2",
             .HideAuthenticationFailureReasons = HideAuthenticationFailureReasons,
-            .LoggerInitializer = CreateLoginAuditLogger(auditLine),
+            .LoggerInitializer = CreateLoginAuditLogger(audit),
         });
         TKafkaTestClient client(testServer.Port);
 
@@ -626,8 +666,7 @@ Y_UNIT_TEST_SUITE(KafkaScramFinalMessage) {
         UNIT_ASSERT_VALUES_UNEQUAL(response2->ErrorCode, static_cast<TKafkaInt16>(EKafkaErrors::NONE_ERROR));
         UNIT_ASSERT_VALUES_EQUAL(response2->ErrorCode, static_cast<TKafkaInt16>(EKafkaErrors::SASL_AUTHENTICATION_FAILED));
 
-        UNIT_ASSERT_C(auditLine.GetFuture().Wait(TDuration::Seconds(10)), "LOGIN audit record was not emitted");
-        UNIT_ASSERT_STRING_CONTAINS(auditLine.GetFuture().GetValue(), "subject={none},");
+        UNIT_ASSERT_STRING_CONTAINS(audit->WaitForLine(), "subject={none},");
 
         UNIT_ASSERT(response2->ErrorMessage.has_value());
         if (HideAuthenticationFailureReasons) {

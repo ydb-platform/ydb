@@ -214,10 +214,6 @@ void TKafkaSaslAuthActor::FinishLoginAudit(Ydb::StatusIds::StatusCode status, co
 void TKafkaSaslAuthActor::Handle(NKikimr::TEvTicketParser::TEvAuthorizeTicketResult::TPtr& ev, const NActors::TActorContext& ctx) {
     if (ev->Get()->HasError()) {
         if (AppData()->EnforceUserTokenRequirement || AppData()->EnforceUserTokenCheckRequirement) {
-            if (Context->SaslMechanism == "SCRAM-SHA-256") {
-                AuthResponse = NLogin::NSasl::BuildErrorMsg(NLogin::NSasl::EScramServerError::OtherError);
-            }
-
             const auto& error = ev->Get()->Error;
             FinishLoginAudit(Ydb::StatusIds::UNAUTHORIZED, "Login ticket rejected",
                 error.HasLogMessage() ? error.LogMessage : error.Message);
@@ -233,6 +229,7 @@ void TKafkaSaslAuthActor::Handle(NKikimr::TEvTicketParser::TEvAuthorizeTicketRes
 
 void TKafkaSaslAuthActor::HandleTimeout(const NActors::TActorContext& ctx) {
     const TString reason = "Login timeout";
+    FinishLoginAudit(Ydb::StatusIds::TIMEOUT, reason);
     SendResponseAndDie(EKafkaErrors::SASL_AUTHENTICATION_FAILED, Ydb::StatusIds::TIMEOUT, "", reason, ctx);
 }
 
@@ -275,6 +272,10 @@ void TKafkaSaslAuthActor::SendResponseAndDie(EKafkaErrors errorCode, Ydb::Status
     const TString& errorMessage, const TString& details, const NActors::TActorContext& ctx)
 {
     auto isFailed = errorCode != EKafkaErrors::NONE_ERROR;
+    if (isFailed && CurrentStateFunc() == &TThis::StateTicketResolve && Context->SaslMechanism == "SCRAM-SHA-256") {
+        // A rejected or timed-out ticket must not return the SCRAM success signature.
+        AuthResponse = NLogin::NSasl::BuildErrorMsg(NLogin::NSasl::EScramServerError::OtherError);
+    }
 
     auto responseToClient = std::make_shared<TSaslAuthenticateResponseData>();
     responseToClient->ErrorCode = errorCode;

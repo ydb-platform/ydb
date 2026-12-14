@@ -7,6 +7,8 @@
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/compile_service/kqp_column_expression_validation.h>
+#include <ydb/core/kqp/provider/yql_kikimr_provider.h>
+#include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/datashard/datashard.h>
@@ -21,6 +23,7 @@
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/library/yql/dq/transform/yql_common_dq_transform.h>
+#include <yql/essentials/parser/pg_wrapper/interface/type_desc.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_backup.h>
@@ -570,11 +573,24 @@ private:
     TDriver WriterDriver;
 };
 
+auto ValidateColumnExpressions(TTestActorRuntime& runtime, const TActorId& service, const TActorId& edge,
+    THolder<NPrivateEvents::TEvValidateColumnExpressionsRequest> request, ui64 cookie = 0)
+{
+    runtime.Send(new IEventHandle(service, edge, request.Release(), 0, cookie));
+    auto response = runtime.GrabEdgeEvent<NPrivateEvents::TEvValidateColumnExpressionsResponse>(edge, TDuration::Seconds(30));
+    UNIT_ASSERT(response);
+    return response;
+}
+
 class TCompileAdmissionTest {
-    static TKikimrSettings MakeSettings(ui32 maxActive, ui32 queueSize) {
+    static TKikimrSettings MakeSettings(ui32 maxActive, ui32 queueSize,
+        const NKikimrConfig::TTableServiceConfig::TColumnExpressionValidationConfig& validationLimits, ui32 compileTimeoutMs)
+    {
         auto config = DefaultExprAppConfig();
         config.MutableTableServiceConfig()->SetCompileMaxActiveRequests(maxActive);
         config.MutableTableServiceConfig()->SetCompileRequestQueueSize(queueSize);
+        *config.MutableTableServiceConfig()->MutableColumnExpressionValidationConfig() = validationLimits;
+        config.MutableTableServiceConfig()->SetCompileTimeoutMs(compileTimeoutMs);
         config.MutableTableServiceConfig()->SetEnableCreateTableAs(true);
         config.MutableTableServiceConfig()->SetEnableDataShardCreateTableAs(true);
         return TKikimrSettings(config).SetWithSampleTables(false).SetUseRealThreads(false);
@@ -583,8 +599,10 @@ class TCompileAdmissionTest {
     TTestFixture Fixture;
 
 public:
-    explicit TCompileAdmissionTest(ui32 maxActive = 1, ui32 queueSize = 1)
-        : Fixture(MakeSettings(maxActive, queueSize))
+    explicit TCompileAdmissionTest(ui32 maxActive = 1, ui32 queueSize = 1,
+        const NKikimrConfig::TTableServiceConfig::TColumnExpressionValidationConfig& validationLimits = {},
+        ui32 compileTimeoutMs = 60000)
+        : Fixture(MakeSettings(maxActive, queueSize, validationLimits, compileTimeoutMs))
     {}
 
     TTestActorRuntime& Runtime = *Fixture.Runner().GetTestServer().GetRuntime();
@@ -622,8 +640,8 @@ public:
         Runtime.Send(new IEventHandle(CompileService, Edge, request.Release()));
     }
 
-    void SendValidation(ui64 cookie = 0, TActorId sender = {}, TActorId owner = {}, ui32 columnCount = 1,
-        TInstant deadline = TInstant::Max())
+    static auto MakeValidationRequest(ui32 columnCount = 1, TInstant deadline = TInstant::Max(),
+        const TString& expressionText = "RandomNumber(1)")
     {
         NKikimrSchemeOp::TTableDescription schema;
         for (ui32 i = 0; i < columnCount; ++i) {
@@ -634,19 +652,24 @@ public:
             auto& expression = *column.MutableDefaultFromExpression();
             expression.SetWritable(true);
             expression.SetStored(true);
-            expression.SetExprText("RandomNumber(1)");
+            expression.SetExprText(expressionText);
         }
 
-        auto request = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(schema, deadline);
+        return MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(schema, deadline);
+    }
+
+    void SendValidation(ui64 cookie = 0, TActorId sender = {}, TActorId owner = {}, ui32 columnCount = 1,
+        TInstant deadline = TInstant::Max(), const TString& expectedComputeDatabase = {},
+        const TString& expressionText = "RandomNumber(1)")
+    {
+        auto request = MakeValidationRequest(columnCount, deadline, expressionText);
         if (owner) {
             NActors::ActorIdToProto(owner, request->Record.MutableOwner());
         }
+        if (expectedComputeDatabase) {
+            request->Record.SetExpectedComputeDatabase(expectedComputeDatabase);
+        }
         Runtime.Send(new IEventHandle(CompileService, sender ? sender : Edge, request.Release(), 0, cookie));
-    }
-
-    void CancelValidation(ui64 cookie) {
-        Runtime.Send(new IEventHandle(CompileService, Edge,
-            new NPrivateEvents::TEvCancelColumnExpressionValidation(), 0, cookie));
     }
 
     auto ReceiveValidation(TActorId recipient = {}) {
@@ -957,11 +980,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             return bool(runtime.GetLocalServiceId(service, nodeIndex));
         }, TDuration::Seconds(30));
         const auto validate = [&] {
-            runtime.Send(new IEventHandle(service, edge,
-                new NPrivateEvents::TEvValidateColumnExpressionsRequest(schema)));
-            auto result = runtime.GrabEdgeEvent<NPrivateEvents::TEvValidateColumnExpressionsResponse>(edge, TDuration::Seconds(30));
-            UNIT_ASSERT(result);
-            return result;
+            return ValidateColumnExpressions(runtime, service, edge,
+                MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(schema));
         };
 
         const auto valid = validate();
@@ -1022,6 +1042,33 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         }
     }
 
+    Y_UNIT_TEST(ColumnExpressionValidationColumnTypeConversion) {
+        using namespace NYql;
+        TExprContext ctx;
+        const NScheme::TTypeInfo ordinary(NScheme::NTypeIds::Uint64);
+        const NScheme::TTypeInfo decimal(NScheme::TDecimalType(22, 9));
+        const auto* pgDescription = NKikimr::NPg::TypeDescFromPgTypeName("pgint4");
+        UNIT_ASSERT(pgDescription);
+        const NScheme::TTypeInfo pg(pgDescription);
+        const auto* pgType = ctx.MakeType<TPgExprType>(NKikimr::NPg::PgTypeIdFromTypeDesc(pgDescription));
+        for (bool notNull : {false, true}) {
+            const auto nullable = [&](const TTypeAnnotationNode* type) -> const TTypeAnnotationNode* {
+                return notNull ? type : ctx.MakeType<TOptionalExprType>(type);
+            };
+            UNIT_ASSERT(MakeKikimrColumnType(ordinary, notNull, ctx)
+                == nullable(ctx.MakeType<TDataExprType>(EDataSlot::Uint64)));
+            UNIT_ASSERT(MakeKikimrColumnType(ordinary, notNull, ctx, "Uint32")
+                == nullable(ctx.MakeType<TDataExprType>(EDataSlot::Uint32)));
+            UNIT_ASSERT_EXCEPTION(MakeKikimrColumnType(ordinary, notNull, ctx, ""), yexception);
+            // Deliberately invalid ordinary names exercise the special-type branches.
+            const auto* decimalType = nullable(ctx.MakeType<TDataExprParamsType>(EDataSlot::Decimal, "22", "9"));
+            UNIT_ASSERT(MakeKikimrColumnType(decimal, notNull, ctx) == decimalType);
+            UNIT_ASSERT(MakeKikimrColumnType(decimal, notNull, ctx, "") == decimalType);
+            UNIT_ASSERT(MakeKikimrColumnType(pg, notNull, ctx) == pgType);
+            UNIT_ASSERT(MakeKikimrColumnType(pg, notNull, ctx, "") == pgType);
+        }
+    }
+
     Y_UNIT_TEST(ColumnExpressionValidationChecksMemoryBudget) {
         constexpr ui64 stringLimit = 64 * 1024;
         constexpr ui64 nodeLimit = 512;
@@ -1039,11 +1086,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();
         const auto validate = [&](const NKikimrSchemeOp::TTableDescription& schema) {
-            runtime.Send(new IEventHandle(MakeKqpCompileServiceID(runtime.GetNodeId()), edge,
-                new NPrivateEvents::TEvValidateColumnExpressionsRequest(schema)));
-            auto result = runtime.GrabEdgeEvent<NPrivateEvents::TEvValidateColumnExpressionsResponse>(edge, TDuration::Seconds(30));
-            UNIT_ASSERT(result);
-            return result;
+            return ValidateColumnExpressions(runtime, MakeKqpCompileServiceID(runtime.GetNodeId()), edge,
+                MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(schema));
         };
 
         NKikimrSchemeOp::TTableDescription wide;
@@ -1060,6 +1104,9 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             expression.SetWritable(writable);
             expression.SetStored(true);
             expression.SetExprText(writable ? "RandomNumber(1)" : "key + 1ul");
+            if (!writable) {
+                expression.AddDependencyColumnNames("previously_recorded_dependency");
+            }
         }
 
         const auto accepted = validate(wide);
@@ -1106,6 +1153,53 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(result->Get()->Record.GetIssues()), TStringBuilder() << "too many SQL tokens, allowed: " << nodeLimit);
             UNIT_ASSERT(!result->Get()->Record.HasResult());
         }
+        // Expected lexer exits must leave the service able to validate another request.
+        expression.SetWritable(true);
+        expression.SetExprText("RandomNumber(1)");
+        const auto recovered = validate(oversized);
+        UNIT_ASSERT_VALUES_EQUAL_C(recovered->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
+            recovered->Get()->Record.DebugString());
+    }
+
+    Y_UNIT_TEST(ColumnExpressionValidationChecksDefaultWireContract) {
+        TCompileAdmissionTest test;
+        for (bool dependencies : {false, true}) {
+            auto request = TCompileAdmissionTest::MakeValidationRequest();
+            auto& expression = *request->Record.MutableInput()->MutableArbitraryDefaults(0)->MutableDefaultFromExpression();
+            if (dependencies) {
+                expression.AddDependencyColumnNames("unexpected");
+            } else {
+                expression.SetStored(false);
+            }
+            const auto response = ValidateColumnExpressions(test.Runtime, test.CompileService, test.Edge, std::move(request), 17);
+            UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 17u);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST);
+            UNIT_ASSERT(!response->Get()->Record.HasResult());
+            UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(response->Get()->Record.GetIssues()), dependencies
+                ? "DEFAULT expression column 'value0' cannot have dependencies"
+                : "Writable expression column 'value0' must be stored");
+        }
+
+        // The schema constructor normalizes old DEFAULT dependency metadata.
+        NKikimrSchemeOp::TTableDescription schema;
+        auto& column = *schema.AddColumns();
+        column.SetName("value");
+        column.SetType("Uint64");
+        auto& expression = *column.MutableDefaultFromExpression();
+        expression.SetWritable(true);
+        expression.SetStored(true);
+        expression.SetExprText("RandomNumber(1)");
+        expression.AddDependencyColumnNames("old_metadata");
+        auto request = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(schema);
+        UNIT_ASSERT_VALUES_EQUAL(request->Record.GetInput().GetArbitraryDefaults(0)
+            .GetDefaultFromExpression().DependencyColumnNamesSize(), 0);
+        const auto valid = ValidateColumnExpressions(test.Runtime, test.CompileService, test.Edge, std::move(request), 18);
+        UNIT_ASSERT_VALUES_EQUAL(valid->Cookie, 18u);
+        UNIT_ASSERT_VALUES_EQUAL(valid->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        NKikimrSchemeOp::TTableDescription expected;
+        expected.AddColumns()->SetName("value");
+        expected.MutableColumns(0)->MutableDefaultFromExpression();
+        UNIT_ASSERT_VALUES_EQUAL(valid->Get()->Record.GetResult().SerializeAsString(), expected.SerializeAsString());
     }
 
     Y_UNIT_TEST_TWIN(ColumnExpressionValidationChecksWriteFlags, EnableIndexStreamWrite) {
@@ -1126,10 +1220,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             expression.SetWritable(writable);
             expression.SetStored(true);
             expression.SetExprText(writable ? "RandomNumber(1)" : "1ul");
-            runtime.Send(new IEventHandle(MakeKqpCompileServiceID(runtime.GetNodeId()), edge,
-                new NPrivateEvents::TEvValidateColumnExpressionsRequest(schema)));
-            const auto result = runtime.GrabEdgeEvent<NPrivateEvents::TEvValidateColumnExpressionsResponse>(edge, TDuration::Seconds(30));
-            UNIT_ASSERT(result);
+            const auto result = ValidateColumnExpressions(runtime, MakeKqpCompileServiceID(runtime.GetNodeId()), edge,
+                MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(schema));
             if (!writable && EnableIndexStreamWrite) {
                 UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, result->Get()->Record.DebugString());
             } else {
@@ -1158,11 +1250,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
         for (const bool stored : {false, true}) {
             expression.SetStored(stored);
-            runtime.Send(new IEventHandle(MakeKqpCompileServiceID(runtime.GetNodeId()), edge,
-                new NPrivateEvents::TEvValidateColumnExpressionsRequest(schema)));
-            const auto response = runtime.GrabEdgeEvent<NPrivateEvents::TEvValidateColumnExpressionsResponse>(
-                edge, TDuration::Seconds(30));
-            UNIT_ASSERT(response);
+            const auto response = ValidateColumnExpressions(runtime, MakeKqpCompileServiceID(runtime.GetNodeId()), edge,
+                MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(schema));
             const auto& result = response->Get()->Record;
             if (stored == EnableStored) {
                 UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Ydb::StatusIds::SUCCESS, result.DebugString());
@@ -1175,6 +1264,92 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         }
     }
 
+    Y_UNIT_TEST(ColumnExpressionValidationRejectsOversizedIngress) {
+        NKikimrConfig::TTableServiceConfig::TColumnExpressionValidationConfig limits;
+        limits.SetMaxRequestBytes(256);
+        limits.SetMaxColumns(2);
+        limits.SetMaxQueuedBytes(TCompileAdmissionTest::MakeValidationRequest()->Record.SpaceUsedLong());
+        TCompileAdmissionTest test(1, 1, limits);
+        auto bootstraps = test.BlockWorkerBootstraps();
+        Y_DEFER { bootstraps.Stop().Unblock(); };
+        test.SendValidation(1, {}, {}, 1, TInstant::Max(), {}, TString(512, ' '));
+        auto response = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(response->Get()->Record.DebugString(), "serialized byte safety limit");
+        test.SendValidation(2, {}, {}, 3);
+        response = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(response->Get()->Record.DebugString(), "column count safety limit");
+        test.SendValidation(3, {}, {}, 2);
+        response = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 3u);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(response->Get()->Record.DebugString(), "decoded memory byte safety limit");
+        UNIT_ASSERT(bootstraps.empty());
+        bootstraps.Stop();
+        test.SendValidation(4);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation()->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+    }
+
+    Y_UNIT_TEST(ColumnExpressionValidationQueueBytesAreReleased) {
+        NKikimrConfig::TTableServiceConfig::TColumnExpressionValidationConfig limits;
+        const TString expression = TString("RandomNumber(1)") + TString(160, ' ');
+        const auto charge = TCompileAdmissionTest::MakeValidationRequest(1, TInstant::Max(), expression)->Record.SpaceUsedLong();
+        limits.SetMaxQueuedBytes(charge);
+        TCompileAdmissionTest test(1, 3, limits);
+        auto bootstraps = test.BlockWorkerBootstraps();
+        Y_DEFER { bootstraps.Stop().Unblock(); };
+        const auto active = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(1, active);
+        test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
+        bootstraps.Stop();
+        test.SendValidation(2, {}, {}, 1, test.Runtime.GetCurrentTime() + TDuration::Seconds(1), {}, expression);
+        const auto probe = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(3, probe, {}, 1, TInstant::Max(), {}, expression);
+        const auto overloaded = test.ReceiveValidation(probe);
+        UNIT_ASSERT_VALUES_EQUAL(overloaded->Cookie, 3u);
+        UNIT_ASSERT_VALUES_EQUAL(overloaded->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
+        UNIT_ASSERT_STRING_CONTAINS(overloaded->Get()->Record.DebugString(), "queue memory byte budget");
+        test.SendQuery();
+        test.Runtime.SimulateSleep(TDuration::Seconds(2));
+        test.SendValidation(4, {}, {}, 1, TInstant::Max(), {}, expression);
+        const auto expired = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL(expired->Cookie, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(expired->Get()->Record.GetStatus(), Ydb::StatusIds::TIMEOUT);
+        test.SendValidation(5, probe, {}, 1, TInstant::Max(), {}, expression);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
+        bootstraps.Unblock();
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(active)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        test.CheckQuerySucceeded();
+        const auto admitted = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL(admitted->Cookie, 4u);
+        UNIT_ASSERT_VALUES_EQUAL(admitted->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        // Dequeue also releases the byte budget for subsequent requests.
+        test.SendValidation(6, {}, {}, 1, TInstant::Max(), {}, expression);
+        const auto next = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL(next->Cookie, 6u);
+        UNIT_ASSERT_VALUES_EQUAL(next->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+    }
+
+    Y_UNIT_TEST(ColumnExpressionValidationUsesServerCompileTimeout) {
+        TCompileAdmissionTest test(1, 1, {}, 1000);
+        auto bootstraps = test.BlockWorkerBootstraps();
+        Y_DEFER { bootstraps.Stop().Unblock(); };
+        test.SendValidation(1, {}, {}, 2);
+        test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
+        test.Runtime.SimulateSleep(TDuration::Seconds(2));
+        bootstraps.Stop().Unblock();
+        const auto timedOut = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL(timedOut->Cookie, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(timedOut->Get()->Record.GetStatus(), Ydb::StatusIds::TIMEOUT);
+        UNIT_ASSERT(!timedOut->Get()->Record.HasResult());
+        UNIT_ASSERT_STRING_CONTAINS(timedOut->Get()->Record.DebugString(), "timed out");
+        test.SendValidation(2);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation()->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+    }
+
     Y_UNIT_TEST(ColumnExpressionValidationSharesCompileQueue) {
         TCompileAdmissionTest test;
         auto bootstraps = test.BlockWorkerBootstraps();
@@ -1182,46 +1357,19 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
         test.SendQuery();
         test.Runtime.WaitFor("admitted query compilation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
-        bootstraps.Stop();
 
-        NActors::TBlockEvents<TEvColumnExpressionValidationContinue> steps(test.Runtime);
         test.SendValidation(1);
         const auto probe = test.Runtime.AllocateEdgeActor();
         test.SendValidation(2, probe);
         const auto busy = test.ReceiveValidation(probe);
         UNIT_ASSERT_VALUES_EQUAL(busy->Cookie, 2u);
         UNIT_ASSERT_VALUES_EQUAL_C(busy->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED, busy->Get()->Record.DebugString());
-        UNIT_ASSERT(steps.empty());
+        UNIT_ASSERT_VALUES_EQUAL(bootstraps.size(), 1u);
 
-        steps.Stop();
-        bootstraps.Unblock();
+        bootstraps.Stop().Unblock();
         test.CheckQuerySucceeded();
         const auto validated = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(validated->Cookie, 1u);
-        UNIT_ASSERT_VALUES_EQUAL_C(validated->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, validated->Get()->Record.DebugString());
-    }
-
-    Y_UNIT_TEST(QueuedColumnExpressionValidationCanBeCancelled) {
-        TCompileAdmissionTest test;
-        auto bootstraps = test.BlockWorkerBootstraps();
-        Y_DEFER { bootstraps.Stop().Unblock(); };
-        test.SendQuery();
-        test.Runtime.WaitFor("admitted query compilation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
-        bootstraps.Stop();
-
-        test.SendValidation(1);
-        test.CancelValidation(2);
-        test.SendValidation(3);
-        const auto duplicate = test.ReceiveValidation();
-        UNIT_ASSERT_VALUES_EQUAL(duplicate->Cookie, 3u);
-        UNIT_ASSERT_VALUES_EQUAL(duplicate->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
-
-        test.CancelValidation(1);
-        test.SendValidation(4);
-        bootstraps.Unblock();
-        test.CheckQuerySucceeded();
-        const auto validated = test.ReceiveValidation();
-        UNIT_ASSERT_VALUES_EQUAL(validated->Cookie, 4u);
         UNIT_ASSERT_VALUES_EQUAL_C(validated->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, validated->Get()->Record.DebugString());
     }
 
@@ -1231,7 +1379,6 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         Y_DEFER { bootstraps.Stop().Unblock(); };
         test.SendQuery();
         test.Runtime.WaitFor("admitted query compilation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
-        bootstraps.Stop();
 
         const auto deadline = test.Runtime.GetCurrentTime() + TDuration::Seconds(1);
         test.SendValidation(1, {}, {}, 1, deadline);
@@ -1240,14 +1387,75 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
         test.Runtime.SimulateSleep(TDuration::Seconds(2));
 
-        NActors::TBlockEvents<TEvColumnExpressionValidationContinue> steps(test.Runtime);
-        Y_DEFER { steps.Stop().Unblock(); };
-        bootstraps.Unblock();
+        bootstraps.Unblock(1);
         test.CheckQuerySucceeded();
         const auto timedOut = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(timedOut->Cookie, 1u);
         UNIT_ASSERT_VALUES_EQUAL(timedOut->Get()->Record.GetStatus(), Ydb::StatusIds::TIMEOUT);
-        UNIT_ASSERT(steps.empty());
+        UNIT_ASSERT(bootstraps.empty());
+    }
+
+    Y_UNIT_TEST_TWIN(ExpiredQueuedValidationReleasesCapacityBeforeWorkerDone, RetryValidation) {
+        TCompileAdmissionTest test;
+        auto bootstraps = test.BlockWorkerBootstraps();
+        Y_DEFER { bootstraps.Stop().Unblock(); };
+        const auto active = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(1, active);
+        test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
+        bootstraps.Stop();
+
+        const auto sender = test.Runtime.AllocateEdgeActor();
+        const auto owner = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(2, sender, owner, 1, test.Runtime.GetCurrentTime() + TDuration::Seconds(1));
+        const auto probe = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(3, probe);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
+        test.Runtime.SimulateSleep(TDuration::Seconds(2));
+
+        if constexpr (RetryValidation) {
+            test.SendValidation(4, {}, owner);
+        } else {
+            test.SendQuery();
+        }
+        // Observe expiry and admission while the only active worker is still blocked.
+        const auto timedOut = test.ReceiveValidation(sender);
+        UNIT_ASSERT_VALUES_EQUAL(timedOut->Cookie, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(timedOut->Get()->Record.GetStatus(), Ydb::StatusIds::TIMEOUT);
+        test.SendValidation(5, probe);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
+
+        bootstraps.Unblock();
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(active)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        if constexpr (RetryValidation) {
+            const auto response = test.ReceiveValidation();
+            UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 4u);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        } else {
+            test.CheckQuerySucceeded();
+        }
+    }
+
+    Y_UNIT_TEST(ExpiredValidationReturnsTimeoutBeforeAdmissionChecks) {
+        TCompileAdmissionTest test;
+        auto bootstraps = test.BlockWorkerBootstraps();
+        Y_DEFER { bootstraps.Stop().Unblock(); };
+        test.SendValidation(1);
+        test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
+        bootstraps.Stop();
+
+        const auto queued = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(2, queued);
+        const auto probe = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(3, probe);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
+        test.SendValidation(4, probe, test.Edge, 1, test.Runtime.GetCurrentTime());
+        const auto response = test.ReceiveValidation(probe);
+        UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 4u);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::TIMEOUT);
+
+        bootstraps.Unblock();
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation()->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(queued)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
     }
 
     Y_UNIT_TEST(ColumnExpressionValidationChecksExpectedComputeDatabase) {
@@ -1280,6 +1488,56 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto assigned = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL_C(assigned->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
             assigned->Get()->Record.DebugString());
+    }
+
+    Y_UNIT_TEST_TWIN(ColumnExpressionValidationFencesTenantReassignment, ReturnToOriginal) {
+        TCompileAdmissionTest test;
+        auto bootstraps = test.BlockWorkerBootstraps();
+        Y_DEFER { bootstraps.Stop().Unblock(); };
+        const auto sender = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(11, sender, {}, 1, TInstant::Max(), "/Root");
+        test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
+        bootstraps.Stop();
+
+        const auto assign = [&](const TString& database) {
+            auto pool = MakeHolder<TEvTenantPool::TEvTenantPoolStatus>();
+            pool->Record.AddSlots()->SetAssignedTenant(database);
+            test.Runtime.Send(new IEventHandle(test.CompileServiceActor, test.Edge, pool.Release()));
+        };
+        assign("/Root/Other");
+        if constexpr (ReturnToOriginal) {
+            assign("/Root");
+        }
+        const TString database = ReturnToOriginal ? "/Root" : "/Root/Other";
+        test.SendValidation(12, {}, {}, 1, TInstant::Max(), database);
+        const auto probe = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(13, probe);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
+
+        bootstraps.Unblock();
+        const auto stale = test.ReceiveValidation(sender);
+        UNIT_ASSERT_VALUES_EQUAL(stale->Cookie, 11u);
+        UNIT_ASSERT_VALUES_EQUAL(stale->Get()->Record.GetStatus(), Ydb::StatusIds::UNAVAILABLE);
+        UNIT_ASSERT(!stale->Get()->Record.HasResult());
+        const auto next = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL(next->Cookie, 12u);
+        UNIT_ASSERT_VALUES_EQUAL(next->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+
+        // Repeated assignment notifications must not invalidate an active request.
+        auto nextBootstraps = test.BlockWorkerBootstraps();
+        Y_DEFER { nextBootstraps.Stop().Unblock(); };
+        test.SendValidation(14, sender, {}, 1, TInstant::Max(), database);
+        test.Runtime.WaitFor("admitted validation after reassignment", [&] { return !nextBootstraps.empty(); }, TDuration::Seconds(30));
+        nextBootstraps.Stop();
+        assign(database);
+        test.SendValidation(15);
+        test.SendValidation(16, probe);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
+        nextBootstraps.Unblock();
+        const auto unchanged = test.ReceiveValidation(sender);
+        UNIT_ASSERT_VALUES_EQUAL(unchanged->Cookie, 14u);
+        UNIT_ASSERT_VALUES_EQUAL(unchanged->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation()->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
     }
 
     Y_UNIT_TEST_TWIN(QueryWaitsForColumnExpressionValidation, SplitFirst) {
@@ -1355,53 +1613,25 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL_C(next->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, next->Get()->Record.DebugString());
     }
 
-    Y_UNIT_TEST_TWIN(CancelledColumnExpressionValidationHoldsSlotUntilDone, AfterFirstColumn) {
+    Y_UNIT_TEST(ColumnExpressionValidationHoldsSlotUntilDone) {
         TCompileAdmissionTest test;
-        NActors::TBlockEvents<TEvColumnExpressionValidationContinue> steps(test.Runtime,
-            [](const auto& ev) { return ev->Sender == ev->GetRecipientRewrite(); });
-        test.SendValidation(1, {}, {}, 2);
-        test.Runtime.WaitFor("column validation preparation", [&] { return !steps.empty(); }, TDuration::Seconds(30));
-        if constexpr (AfterFirstColumn) {
-            steps.Unblock(1);
-            test.Runtime.WaitFor("first column validation step", [&] { return !steps.empty(); }, TDuration::Seconds(30));
-            steps.Unblock(1);
-            test.Runtime.WaitFor("second column validation step", [&] { return !steps.empty(); }, TDuration::Seconds(30));
-        }
-
-        const auto worker = steps.front()->Sender;
-        auto step = steps.front()->Release();
-        steps.pop_front();
-        steps.Stop();
-
-        NActors::TBlockEvents<TEvColumnExpressionValidationDone> completions(test.Runtime,
-            [&](const auto& ev) { return ev->Sender == worker; });
+        NActors::TBlockEvents<TEvColumnExpressionValidationDone> completions(test.Runtime);
         Y_DEFER { completions.Stop().Unblock(); };
-        test.CancelValidation(1);
-        test.Runtime.WaitFor("cancelled column validation completion", [&] { return !completions.empty(); }, TDuration::Seconds(30));
-        UNIT_ASSERT(!completions.front()->Get()->Response);
+        test.SendValidation(1);
+        test.Runtime.WaitFor("column validation done", [&] { return !completions.empty(); }, TDuration::Seconds(30));
 
-        test.Runtime.Send(new IEventHandle(worker, test.Edge, step.Release(), IEventHandle::FlagTrackDelivery), 0, true);
-        const auto undelivered = test.Runtime.GrabEdgeEvent<TEvents::TEvUndelivered>(test.Edge, TDuration::Seconds(30));
-        UNIT_ASSERT_C(undelivered, "The cancelled worker accepted another validation step");
-        UNIT_ASSERT_VALUES_EQUAL(undelivered->Get()->SourceType, TEvColumnExpressionValidationContinue::EventType);
-        UNIT_ASSERT_VALUES_EQUAL(undelivered->Get()->Reason, TEvents::TEvUndelivered::ReasonActorUnknown);
-
-        test.SendValidation(2);
-        const auto retry = test.ReceiveValidation();
-        UNIT_ASSERT_VALUES_EQUAL(retry->Cookie, 2u);
-        UNIT_ASSERT_VALUES_EQUAL_C(retry->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED, retry->Get()->Record.DebugString());
-
-        NActors::TBlockEvents<NPrivateEvents::TEvValidateColumnExpressionsResponse> cancelledReplies(test.Runtime,
-            [&](const auto& ev) { return ev->GetRecipientRewrite() == test.Edge && ev->Cookie == 1; });
         test.SendQuery();
-        completions.Stop().Unblock();
-        test.CheckQuerySucceeded();
-        UNIT_ASSERT(cancelledReplies.empty());
+        const auto probe = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(2, probe);
+        const auto busy = test.ReceiveValidation(probe);
+        UNIT_ASSERT_VALUES_EQUAL(busy->Cookie, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(busy->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
 
-        test.SendValidation(3);
+        completions.Stop().Unblock();
         const auto result = test.ReceiveValidation();
-        UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 3u);
+        UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 1u);
         UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, result->Get()->Record.DebugString());
+        test.CheckQuerySucceeded();
     }
 
     Y_UNIT_TEST(PreparedWritesUseExecutionTimeDefaults) {

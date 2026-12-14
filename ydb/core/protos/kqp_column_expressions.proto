@@ -8,6 +8,7 @@ import "ydb/public/api/protos/ydb_issue_message.proto";
 import "ydb/public/api/protos/ydb_status_codes.proto";
 
 message TColumnExpressionValidationInput {
+    // Writable DEFAULT expressions must be stored and carry no dependency names.
     repeated NKikimrSchemeOp.TColumnDescription ArbitraryDefaults = 1;
 
     // Each column carries its expression and any previously recorded dependency names.
@@ -31,10 +32,8 @@ message TEvValidateColumnExpressionsRequest {
 message TEvValidateColumnExpressionsResponse {
     optional Ydb.StatusIds.StatusCode Status = 1;
     repeated Ydb.Issue.IssueMessage Issues = 2;
-    // On success, contains one column per expression with its name and inferred dependencies.
+    // On success, contains one column per expression. Only column Name and
+    // DefaultFromExpression.DependencyColumnNames are populated (DEFAULT has none).
+    // Expression text, expression mode and all other column/table fields are absent.
     optional NKikimrSchemeOp.TTableDescription Result = 3;
-}
-
-message TEvCancelColumnExpressionValidation {
-    optional NActorsProto.TActorId Owner = 1;
 }

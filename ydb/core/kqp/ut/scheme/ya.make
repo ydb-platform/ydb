@@ -39,6 +39,7 @@ PEERDIR(
     yql/essentials/types/binary_json
     library/cpp/threading/local_executor
     ydb/core/kqp
+    ydb/core/kqp/provider
     ydb/core/kqp/ut/common
     ydb/library/yql/dq/transform
     ydb/core/tx/replication/service

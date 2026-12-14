@@ -688,6 +688,10 @@ class TDiscoverer: public TActorBootstrapped<TDiscoverer> {
     TString LookupDatabase;
     TActorId BoardLookup;
     bool ResolveResources = false;
+    bool RecheckMapping = false;
+    bool CheckingMapping = false;
+    TPathId LogicalDomainId;
+    TPathId ComputeDomainId;
     ui64 LookupCookie = 0;
 
     bool IsLongPoll() const {
@@ -792,6 +796,10 @@ public:
             {"entry", entry.ToString()});
 
         if (response->ErrorCount > 0) {
+            if (CheckingMapping) {
+                return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::RESOLVE_ERROR,
+                    "Database compute mapping could not be rechecked"));
+            }
             switch (entry.Status) {
             case NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown:
             case NSchemeCache::TSchemeCacheNavigate::EStatus::RootUnknown:
@@ -824,6 +832,21 @@ public:
         }
 
         auto info = entry.DomainInfo;
+        const auto computeDomainId = NeedResolveResources(info) ? info->ResourcesDomainKey : info->DomainKey;
+        if (CheckingMapping) {
+            if (info->DomainKey != LogicalDomainId || computeDomainId != ComputeDomainId) {
+                return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::RESOLVE_ERROR,
+                    "Database compute mapping changed during node lookup"));
+            }
+            CheckingMapping = false;
+            MaybeReply();
+            return;
+        }
+        if (!CacheId && !ResolveResources) {
+            LogicalDomainId = info->DomainKey;
+            ComputeDomainId = computeDomainId;
+            RecheckMapping = info->IsServerless();
+        }
         if (IsLongPoll() && !ResolveResources) {
             Poll.DatabaseId = info->DomainKey;
         }
@@ -868,8 +891,19 @@ public:
         if (LookupResponse->Status != TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::DISCOVERY, "Lookup error",
                 {"status", ui64(LookupResponse->Status)});
+            if (!CacheId) {
+                return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::RESOLVE_ERROR,
+                    TStringBuilder() << "Compute nodes are unavailable for database '" << LookupDatabase << "'"));
+            }
             return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::RESOLVE_ERROR,
                 "Database nodes resolve failed with no certain result"));
+        }
+
+        if (RecheckMapping && !LookupResponse->InfoEntries.empty()) {
+            RecheckMapping = false;
+            CheckingMapping = true;
+            Navigate(Database, /*syncVersion=*/true);
+            return;
         }
 
         LookupResponse->Database = LookupDatabase;
@@ -926,7 +960,7 @@ public:
     }
 
     template <typename T>
-    void Navigate(const T& id) {
+    void Navigate(const T& id, bool syncVersion = false) {
         YDB_LOG_TRACE_COMP(NKikimrServices::DISCOVERY, "Navigate",
             {"path", id});
 
@@ -937,6 +971,7 @@ public:
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
         entry.RedirectRequired = false;
         FillNavigateKey(id, entry);
+        entry.SyncVersion = syncVersion;
 
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
         SchemeCacheResponse.Reset();

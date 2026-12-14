@@ -3,6 +3,7 @@
 #include <ydb/core/kqp/sql/translator.h>
 #include <yql/essentials/core/sql_types/normalize_name.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
+#include <yql/essentials/parser/common/error.h>
 #include <yql/essentials/sql/sql.h>
 #include <yql/essentials/sql/v1/proto_parser/parse_tree.h>
 #include <yql/essentials/sql/v1/proto_parser/range.h>
@@ -278,20 +279,53 @@ bool CheckExpressionParentheses(const NSQLTranslation::TParsedTokenList& tokens,
     return true;
 }
 
+bool RemoveGeneratedSelectPrefix(NSQLTranslation::TParsedTokenList& tokens) {
+    // The standalone pass lexed exactly "SELECT " + raw text. Trivia can span
+    // the boundary (including leading newlines), so discard it before rebasing.
+    if (tokens.size() < 2 || tokens[0].Name != "SELECT" || tokens[0].Content != "SELECT"
+        || tokens[0].Line != 1 || tokens[0].LinePos != 0
+        || tokens[1].Name != "WS" || !tokens[1].Content.StartsWith(' ')
+        || tokens[1].Line != 1 || tokens[1].LinePos != 6)
+    {
+        return false;
+    }
+    NSQLTranslation::TParsedTokenList sourceTokens;
+    sourceTokens.reserve(tokens.size());
+    for (size_t i = 1; i < tokens.size(); ++i) {
+        auto& token = tokens[i];
+        if (token.Name == "WS" || token.Name == "COMMENT") {
+            continue;
+        }
+        if (token.Line == 1) {
+            if (token.LinePos < 7) {
+                return false;
+            }
+            token.LinePos -= 7;
+        }
+        sourceTokens.push_back(std::move(token));
+    }
+    tokens = std::move(sourceTokens);
+    return true;
+}
+
 bool CheckGeneratedSqlCalls(const TString& sqlText, const NSQLTranslation::TTranslationSettings& settings,
-    NSQLTranslation::ITranslator& translator, TIssues& issues)
+    NSQLTranslation::ITranslator& translator, TIssues& issues,
+    const NSQLTranslation::TParsedTokenList* standaloneTokens = nullptr)
 {
     using namespace NSQLTranslationV1;
 
-    NSQLTranslation::TParsedTokenList tokens;
-    const auto lexer = translator.MakeLexer(settings);
-    if (!lexer->Tokenize(sqlText, settings.File, [&](NSQLTranslation::TParsedToken&& token) {
-        if (token.Name != "WS" && token.Name != "COMMENT") {
-            tokens.push_back(std::move(token));
+    NSQLTranslation::TParsedTokenList lexedTokens;
+    if (!standaloneTokens) {
+        const auto lexer = translator.MakeLexer(settings);
+        if (!lexer->Tokenize(sqlText, settings.File, [&](NSQLTranslation::TParsedToken&& token) {
+            if (token.Name != "WS" && token.Name != "COMMENT") {
+                lexedTokens.push_back(std::move(token));
+            }
+        }, issues, settings.MaxErrors)) {
+            return false;
         }
-    }, issues, settings.MaxErrors)) {
-        return false;
     }
+    const auto& tokens = standaloneTokens ? *standaloneTokens : lexedTokens;
 
     if (!CheckExpressionParentheses(tokens, settings.File, issues)) {
         return false;
@@ -488,14 +522,23 @@ const google::protobuf::Message* ParseSingleColumnExpression(const TString& quer
         return nullptr;
     }
 
+    bool tokenLimitExceeded = false;
     const auto lexer = translator.MakeLexer(settings);
     const auto onToken = [&](NSQLTranslation::TParsedToken&& token) {
         if (maxTokens && tokens.size() >= *maxTokens) {
-            ythrow yexception() << subject << " has too many SQL tokens, allowed: " << *maxTokens;
+            tokenLimitExceeded = true;
+            // Both ANTLR lexer collectors recognize this signal and stop without
+            // turning the expected quota exit into a synthetic lexer error.
+            throw NAST::TTooManyErrors{};
         }
         tokens.push_back(std::move(token));
     };
-    if (!lexer->Tokenize(query, settings.File, onToken, issues, settings.MaxErrors)) {
+    const bool tokenized = lexer->Tokenize(query, settings.File, onToken, issues, settings.MaxErrors);
+    if (tokenLimitExceeded) {
+        issues.AddIssue(TIssue(TStringBuilder() << subject << " has too many SQL tokens, allowed: " << *maxTokens));
+        return nullptr;
+    }
+    if (!tokenized) {
         return nullptr;
     }
 
@@ -513,7 +556,7 @@ const google::protobuf::Message* ParseSingleColumnExpression(const TString& quer
     return message;
 }
 
-TAstParseResult TranslateDefaultExpression(const TString& query, const TString& columnName,
+TAstParseResult TranslateDefaultExpression(const TString& query, const TString& subject,
     NSQLTranslation::ITranslator& translator, NSQLTranslation::TTranslationSettings settings, TMaybe<ui64> maxTokens)
 {
     TAstParseResult result;
@@ -523,7 +566,6 @@ TAstParseResult TranslateDefaultExpression(const TString& query, const TString& 
     }
 
     NSQLTranslation::TParsedTokenList tokens;
-    const TString subject = TStringBuilder() << "DEFAULT expression of column " << columnName;
     const auto* message = ParseSingleColumnExpression(query, subject, translator, settings, tokens, result.Issues, maxTokens);
     if (!message) {
         return result;
@@ -538,8 +580,13 @@ TAstParseResult TranslateDefaultExpression(const TString& query, const TString& 
 
 TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
     const TColumnExpressionSql& sql,
-    const TString* generatedBody, const TString* defaultColumn)
+    const TExpressionCompileMode& mode)
 {
+    const auto* generated = std::get_if<TGeneratedExpression>(&mode);
+    const auto* defaultExpression = std::get_if<TDefaultExpression>(&mode);
+    if (sql.IsDeadlineExpired()) {
+        return nullptr;
+    }
     auto translationSettings = sql.Settings;
     translationSettings.Mode = NSQLTranslation::ESqlMode::LIMITED_VIEW;
     // Stored expressions use the same IN semantics across DDL, reads and writes.
@@ -551,39 +598,55 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
         nullptr);
 
     const auto maxTokens = sql.EnforceMemoryBudget ? TMaybe<ui64>(ctx.NodesAllocationLimit) : Nothing();
-    if (generatedBody && sql.CheckStandaloneGeneratedExpression) {
+    NSQLTranslation::TParsedTokenList standaloneTokens;
+    bool reuseStandaloneTokens = false;
+    bool standaloneAnsiLexer = false;
+    if (generated && sql.CheckStandaloneGeneratedExpression) {
         // Check the raw body before wrapping it. In the generated SELECT envelope a
         // standalone comma would otherwise turn multiple expressions into a tuple.
-        const TString query = TStringBuilder() << "SELECT " << *generatedBody;
+        const TString query = TStringBuilder() << "SELECT " << generated->Body;
         auto settings = translationSettings;
         google::protobuf::Arena arena;
         settings.Arena = &arena;
 
-        NSQLTranslation::TParsedTokenList tokens;
         TIssues issues;
         const auto* parsed = ParseSingleColumnExpression(query, "Generated column expression", *translators.V1,
-            settings, tokens, issues, maxTokens);
+            settings, standaloneTokens, issues, maxTokens);
         ctx.IssueManager.RaiseIssues(issues);
         if (!parsed) {
             return nullptr;
         }
+        standaloneAnsiLexer = settings.AnsiLexer;
+        reuseStandaloneTokens = RemoveGeneratedSelectPrefix(standaloneTokens);
     }
 
+    if (sql.IsDeadlineExpired()) {
+        return nullptr;
+    }
     NSQLTranslation::TTranslationSettings effectiveSettings = translationSettings;
-    auto queryAst = defaultColumn
-        ? TranslateDefaultExpression(sqlText, *defaultColumn, *translators.V1, translationSettings, maxTokens)
-        : NSQLTranslation::SqlToYql(translators, sqlText, translationSettings, nullptr, nullptr, generatedBody ? &effectiveSettings : nullptr);
+    auto queryAst = defaultExpression
+        ? TranslateDefaultExpression(sqlText, defaultExpression->Subject, *translators.V1, translationSettings, maxTokens)
+        : NSQLTranslation::SqlToYql(translators, sqlText, translationSettings, nullptr, nullptr, generated ? &effectiveSettings : nullptr);
     ctx.IssueManager.RaiseIssues(queryAst.Issues);
-    if (generatedBody) {
+    if (sql.IsDeadlineExpired()) {
+        return nullptr;
+    }
+    if (generated) {
         TIssues issues;
-        const bool valid = CheckGeneratedSqlCalls(*generatedBody, effectiveSettings, *translators.V1, issues);
+        // TTranslator::MakeLexer selects its supplied lexer only by AnsiLexer.
+        // Reuse only the SQLv1 raw body checked above under the same lexer mode.
+        const bool sameLexer = reuseStandaloneTokens && effectiveSettings.SyntaxVersion == 1
+            && !effectiveSettings.Syntax && !effectiveSettings.PgParser
+            && effectiveSettings.AnsiLexer == standaloneAnsiLexer;
+        const bool valid = CheckGeneratedSqlCalls(generated->Body, effectiveSettings, *translators.V1, issues,
+            sameLexer ? &standaloneTokens : nullptr);
         ctx.IssueManager.RaiseIssues(issues);
         if (!valid) {
             return nullptr;
         }
     }
 
-    if (!queryAst.IsOk()) {
+    if (sql.IsDeadlineExpired() || !queryAst.IsOk()) {
         return nullptr;
     }
 
@@ -592,7 +655,7 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
         return nullptr;
     }
 
-    if (generatedBody) {
+    if (generated) {
         TIssues issues;
         if (!CheckTranslatedGeneratedCalls(*root, issues)) {
             ctx.IssueManager.RaiseIssues(issues);
@@ -600,6 +663,9 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
         }
     }
 
+    if (sql.IsDeadlineExpired()) {
+        return nullptr;
+    }
     TExprNode::TPtr queryGraph;
     if (!CompileExpr(*root, queryGraph, ctx, sql.Modules.get(), nullptr)
         || !CheckColumnExpressionMemoryBudget(*queryGraph, ctx, sql))
@@ -607,7 +673,10 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
         return nullptr;
     }
 
-    if (generatedBody && !CheckCompiledPgCalls(queryGraph, ctx)) {
+    if (sql.IsDeadlineExpired()) {
+        return nullptr;
+    }
+    if (generated && !CheckCompiledPgCalls(queryGraph, ctx)) {
         return nullptr;
     }
 

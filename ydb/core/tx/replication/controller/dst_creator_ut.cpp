@@ -772,10 +772,16 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             describes.Stop().Unblock();
 
             runtime.WaitFor("column expression validation started", [&] { return !requests.empty(); });
-            const auto validator = requests.front()->Sender;
-            requests.Stop();
-            requests.clear();
-            runtime.Send(new IEventHandle(validator, env.GetSender(), new TEvents::TEvWakeup()));
+            for (const auto minDelay : {TDuration::Seconds(10), TDuration::Seconds(10), TDuration::Seconds(20)}) {
+                const auto validator = requests.front()->Sender;
+                requests.clear();
+                const auto start = runtime.GetCurrentTime();
+                runtime.Send(new IEventHandle(validator, env.GetSender(), new TEvents::TEvWakeup()));
+                runtime.WaitFor("column expression validation retried", [&] { return !requests.empty(); });
+                UNIT_ASSERT_UNEQUAL(requests.front()->Sender, validator);
+                UNIT_ASSERT(runtime.GetCurrentTime() - start >= minDelay);
+            }
+            requests.Stop().Unblock();
         }
         auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
         UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);

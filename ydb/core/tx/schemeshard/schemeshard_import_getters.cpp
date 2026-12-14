@@ -319,6 +319,9 @@ protected:
 
 // Downloads scheme-related objects from backup storage.
 class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
+    static constexpr auto ColumnExpressionValidationTimeout = TDuration::Minutes(3);
+    static constexpr auto ColumnExpressionValidationRetryDelay = TDuration::Seconds(3);
+
     static TString GetItemSource(const TImportInfo& importInfo, ui32 itemIdx) {
         TString srcPrefix = importInfo.GetItemSrcPrefix(itemIdx);
 
@@ -748,7 +751,11 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return Reply(status, error);
         }
 
-        ColumnExpressionValidator = Register(NKqp::CreateColumnExpressionValidator(SelfId(), Database, schema));
+        if (!ColumnExpressionValidationDeadline) {
+            ColumnExpressionValidationDeadline = TActivationContext::Now() + ColumnExpressionValidationTimeout;
+        }
+        ColumnExpressionValidator = Register(NKqp::CreateColumnExpressionValidator(
+            SelfId(), Database, schema, ColumnExpressionValidationDeadline));
         Become(&TThis::StateValidateColumnExpressions);
     }
 
@@ -764,8 +771,13 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
 
         const auto& result = ev->Get()->Record;
         if (NKqp::IsRetryableColumnExpressionValidationStatus(result.GetStatus())) {
-            Schedule(TDuration::Seconds(3), new TEvents::TEvWakeup());
-            return;
+            if (TActivationContext::Now() + ColumnExpressionValidationRetryDelay < ColumnExpressionValidationDeadline) {
+                Schedule(ColumnExpressionValidationRetryDelay, new TEvents::TEvWakeup());
+                return;
+            }
+
+            return Reply(result.GetStatus(), TStringBuilder()
+                << "Column expression validation ran out of time: " << result.GetError());
         }
         if (result.GetStatus() != Ydb::StatusIds::SUCCESS) {
             return Reply(result.GetStatus(), result.GetError());
@@ -1454,6 +1466,7 @@ private:
     const TString Database;
     const std::weak_ptr<const TImportDatabaseCheck> DatabaseCheck;
     TActorId ColumnExpressionValidator;
+    TInstant ColumnExpressionValidationDeadline;
 
     const TString MetadataKey;
     TString SchemeKey;

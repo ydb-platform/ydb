@@ -25,6 +25,7 @@
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/core/util/backoff.h>
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/topic_description.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -390,7 +391,14 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         ColumnExpressionValidator = {};
         const auto& result = ev->Get()->Record;
         if (NKqp::IsRetryableColumnExpressionValidationStatus(result.GetStatus())) {
-            return Retry();
+            const auto delay = ColumnExpressionValidationBackoff.Next();
+            YDB_LOG_WARN("Waiting for column expression validation",
+                {"destination", DstPath},
+                {"status", Ydb::StatusIds::StatusCode_Name(result.GetStatus())},
+                {"error", result.GetError()},
+                {"retryDelay", delay});
+            Schedule(delay, new TEvents::TEvWakeup(RetryGeneration));
+            return;
         }
         if (result.GetStatus() != Ydb::StatusIds::SUCCESS) {
             return Error(ConvertStatus(static_cast<NYdb::EStatus>(result.GetStatus())), result.GetError());
@@ -1391,6 +1399,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         if (CurrentStateFunc() == &TThis::StateDescribeSrcPath || CurrentStateFunc() == &TThis::StateValidateColumnExpressions) {
             ++RetryGeneration;
             StopColumnExpressionValidation();
+            ColumnExpressionValidationBackoff.Reset();
             PendingTableScheme.Clear();
             DescribeSrcPath();
         } else if (CurrentStateFunc() == &TThis::StateDescribeStream) {
@@ -1579,6 +1588,7 @@ private:
     TVector<TString> NotReplicatedIndexes;
     TTableProfiles TableProfiles;
     TActorId ColumnExpressionValidator;
+    TBackoff ColumnExpressionValidationBackoff{TDuration::Seconds(10), TDuration::Minutes(1)};
     Ydb::Table::CreateTableRequest PendingTableScheme;
     NKikimrSchemeOp::TModifyScheme TxBody;
     NKikimrSchemeOp::TModifyScheme SwitchoverTx;

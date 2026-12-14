@@ -4480,6 +4480,44 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             .GetDefaultFromExpression().GetExprText(), "RandomNumber(1) * 0ul + 42ul");
     }
 
+    Y_UNIT_TEST(ColumnExpressionValidationStopsWhenImportBudgetExpires) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
+        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+        TPortManager ports;
+        const auto port = ports.GetPort();
+        TS3Mock s3(ColumnExpressionBackup(), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3.Start());
+
+        NActors::TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime);
+        constexpr ui64 importId = 100;
+        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
+        runtime.WaitFor("column expression validation started", [&] { return !requests.empty(); });
+        const auto validator = requests.front()->Sender;
+        const auto& request = requests.front()->Get()->Record;
+        const auto getter = NActors::ActorIdFromProto(request.GetOwner());
+        const auto firstDeadline = TInstant::MicroSeconds(request.GetDeadlineMicros());
+        requests.clear();
+
+        TBlockEvents<TEvents::TEvWakeup> retries(runtime, [getter](const auto& ev) { return ev->Recipient == getter; });
+        runtime.Send(new IEventHandle(validator, runtime.AllocateEdgeActor(), new TEvents::TEvWakeup()));
+        runtime.WaitFor("getter scheduled a retry", [&] { return !retries.empty(); });
+        runtime.UpdateCurrentTime(firstDeadline + TDuration::Seconds(110));
+        retries.Stop().Unblock();
+
+        runtime.WaitFor("getter retried column expression validation", [&] { return !requests.empty(); });
+        UNIT_ASSERT_UNEQUAL(requests.front()->Sender, validator);
+        const auto deadline = TInstant::MicroSeconds(requests.front()->Get()->Record.GetDeadlineMicros());
+        UNIT_ASSERT_VALUES_EQUAL(deadline, firstDeadline + TDuration::Minutes(2));
+        requests.clear();
+
+        runtime.UpdateCurrentTime(deadline);
+        env.TestWaitNotification(runtime, importId);
+        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED),
+            "Column expression validation ran out of time: KQP column expression validation timed out");
+        UNIT_ASSERT(requests.empty());
+    }
+
     Y_UNIT_TEST(ColumnExpressionSchemaCommitSizeLimit) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
@@ -4559,6 +4597,32 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             TestCreateTable(runtime, txId, "/MyRoot", table);
         }
         env.TestWaitNotification(runtime, txId);
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderWhenGeneratedModeIsDisabled) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
+        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+        runtime.GetAppData().FeatureFlags.SetEnableGeneratedStored(true);
+        runtime.GetAppData().FeatureFlags.SetEnableGeneratedVirtual(false);
+        CreateReplicaPlaceholder(runtime, env, 10);
+        const auto placeholder = DescribePath(runtime, "/MyRoot/Table").GetPathId();
+
+        TPortManager ports;
+        const auto port = ports.GetPort();
+        TS3Mock s3(ColumnExpressionBackup("fallback", /*withVirtual=*/true), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3.Start());
+
+        constexpr ui64 importId = 100;
+        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
+        env.TestWaitNotification(runtime, importId);
+        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED),
+            "VIRTUAL GENERATED columns are disabled. Column: generated");
+
+        const auto desc = DescribePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetPathId(), placeholder);
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetPathDescription().GetTable().GetReplicationConfig().GetImportState(),
+            TTableReplicationConfig::WAITING_IMPORT);
     }
 
     void CheckImportedReplica(TTestBasicRuntime& runtime, const TString& path,

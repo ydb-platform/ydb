@@ -133,7 +133,8 @@ public:
         if (ev->Get()->Success) {
             INC_COUNTER(detailedCounters, CreateAccountOnTheFly_Success);
         } else {
-            RLOG_SQS_ERROR("Failed to create cloud account on the fly. Account name: " << UserName_);
+            RLOG_SQS_ERROR("Failed to create cloud account on the fly. Account",
+                {"name", UserName_});
             MakeError(MutableErrorDesc(), NErrors::INTERNAL_FAILURE);
             INC_COUNTER(detailedCounters, CreateAccountOnTheFly_Errors);
             SendReplyAndDie();
@@ -246,7 +247,11 @@ protected:
     void HandleRequestTimeout() {
         OnRequestTimeout();
 
-        RLOG_SQS_ERROR("Request timeout. User [" << UserName_ << "] Queue [" << GetQueueName() << "] Action [" << Action_ << "]. State: { " << DumpState() << " }");
+        RLOG_SQS_ERROR("Request timeout. User Queue Action State",
+            {"userName", UserName_},
+            {"queueName", GetQueueName()},
+            {"action", Action_},
+            {"dumpState", DumpState()});
         if (QueueCounters_) {
             INC_COUNTER_COUPLE(QueueCounters_, RequestTimeouts, request_timeouts_count_per_second);
         } else if (UserCounters_) {
@@ -855,7 +860,9 @@ private:
             this->Become(&TActionActor::WaitAuthCheckMessages);
             const auto& actionACLSourcePath = GetActionACLSourcePath();
             if (!actionACLSourcePath || IsForbiddenPath(actionACLSourcePath)) {
-                RLOG_SQS_ERROR("Bad ACL source path " << actionACLSourcePath << " for " << Action_ << " action");
+                RLOG_SQS_ERROR("Bad ACL source path for action",
+                    {"actionACLSourcePath", actionACLSourcePath},
+                    {"action", Action_});
                 MakeError(MutableErrorDesc(), NErrors::ACCESS_DENIED);
                 SendReplyAndDie();
                 return;
@@ -886,7 +893,9 @@ private:
 
         if (navigate->ErrorCount > 0) {
             const NSchemeCache::TSchemeCacheNavigate::EStatus status = navigate->ResultSet.front().Status;
-            RLOG_SQS_ERROR("Failed to read ACL for " << GetActionACLSourcePath() << ". Scheme cache error: " << status);
+            RLOG_SQS_ERROR("Failed to read ACL for Scheme cache",
+                {"actionACLSourcePath", GetActionACLSourcePath()},
+                {"error", status});
 
             if (status == NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown) {
                 MakeError(MutableErrorDesc(), NErrors::ACCESS_DENIED);
@@ -907,7 +916,9 @@ private:
         const TEvTicketParser::TEvAuthorizeTicketResult& result(*ev->Get());
         if (result.HasError()) {
             if (AppData()->EnforceUserTokenRequirement || AppData()->EnforceUserTokenCheckRequirement) {
-                RLOG_SQS_ERROR("Got ticket parser error: " << result.Error << ". " << Action_ << " was rejected");
+                RLOG_SQS_ERROR("Got ticket parser was rejected",
+                    {"error", result.Error},
+                    {"action", Action_});
                 MakeError(MutableErrorDesc(), NErrors::ACCESS_DENIED);
                 SendReplyAndDie();
                 return;
@@ -981,7 +992,8 @@ private:
         switch (ev->Get()->Result) {
         case TEvQuota::TEvClearance::EResult::GenericError:
         case TEvQuota::TEvClearance::EResult::UnknownResource: {
-            RLOG_SQS_ERROR("Failed to get quota: " << ev->Get()->Result);
+            RLOG_SQS_ERROR("Failed to get",
+                {"quota", ev->Get()->Result});
             MakeError(MutableErrorDesc(), NErrors::INTERNAL_FAILURE);
             SendReplyAndDie();
             break;

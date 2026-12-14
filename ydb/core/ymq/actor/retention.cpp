@@ -57,7 +57,8 @@ void TRetentionActor::SetRetentionBoundary() {
                 Send(QueueLeader_, std::move(req));
             }
         } else {
-            RLOG_SQS_ERROR("Failed to set retention boundary for queue " << TLogQueueName(QueuePath_));
+            RLOG_SQS_ERROR("Failed to set retention boundary for queue",
+                {"#_TLogQueueName(QueuePath_)", TLogQueueName(QueuePath_)});
         }
 
         if (!UseCPUOptimization_) {

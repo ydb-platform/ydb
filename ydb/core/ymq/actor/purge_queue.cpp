@@ -107,8 +107,10 @@ private:
                 Send(QueueLeader_, std::move(req));
             }
         } else {
-            RLOG_SQS_ERROR("Failed to set retention boundary for queue [" << GetQueuePath() << "] while purging");
-            RLOG_SQS_ERROR("Request failed: " << record);
+            RLOG_SQS_ERROR("Failed to set retention boundary for queue while purging",
+                {"queuePath", GetQueuePath()});
+            RLOG_SQS_ERROR("Request",
+                {"failed", record});
 
             MakeError(result, NErrors::INTERNAL_FAILURE);
             return SendReplyAndDie();

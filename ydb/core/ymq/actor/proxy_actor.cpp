@@ -192,7 +192,10 @@ void TProxyActor::HandleWakeup(TEvWakeup::TPtr&) {
 
 #undef SQS_REQUEST_CASE
 
-    RLOG_SQS_ERROR("Proxy request timeout. User [" << UserName_ << "] Queue [" << QueueName_ << "] Action [" << actionName << "]");
+    RLOG_SQS_ERROR("Proxy request timeout. User Queue Action",
+        {"userName", UserName_},
+        {"queueName", QueueName_},
+        {"actionName", actionName});
 
     if (QueueCounters_) {
         INC_COUNTER_COUPLE(QueueCounters_, RequestTimeouts, request_timeouts_count_per_second);

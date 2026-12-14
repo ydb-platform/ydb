@@ -161,7 +161,10 @@ void TMiniKqlExecutionActor::Bootstrap() {
             mkqlTx.MutableParams()->ClearProto();
             mkqlTx.MutableParams()->SetBin(bin);
         } catch (const yexception& e) {
-            RLOG_SQS_ERROR(GetRequestType() << " Queue " << TLogQueueName(QueuePath_) << " Error while making mkql execution request params: " << CurrentExceptionMessage());
+            RLOG_SQS_ERROR("Queue Error while making mkql execution request",
+                {"requestType", GetRequestType()},
+                {"#_TLogQueueName(QueuePath_)", TLogQueueName(QueuePath_)},
+                {"params", CurrentExceptionMessage()});
             // TODO Set error
             Send(Sender_, MakeHolder<TSqsEvents::TEvExecuted>(Cb_, ui64(0)));
             LogRequestDuration();
@@ -219,7 +222,11 @@ void TMiniKqlExecutionActor::HandleCompile(TMiniKQLCompileServiceEvents::TEvComp
 
     if (!result.Errors.Empty()) {
         const TString errors = result.Errors.ToString();
-        RLOG_SQS_ERROR(GetRequestType() << " Queue " << TLogQueueName(QueuePath_) << " Errors while compiling program: " << errors << ", program text: " << MkqlProgramText_);
+        RLOG_SQS_ERROR("Queue Errors while compiling program",
+            {"requestType", GetRequestType()},
+            {"#_TLogQueueName(QueuePath_)", TLogQueueName(QueuePath_)},
+            {"program", errors},
+            {"text", MkqlProgramText_});
 
         bool retriableResolveError = false;
         if (CompilationRetries_ > 0) {
@@ -314,7 +321,10 @@ void TMiniKqlExecutionActor::HandleResponse(TResponse::TPtr& ev) {
         if (retryableError) {
             RLOG_SQS_WARN(GetRequestType() << " Queue " << TLogQueueName(QueuePath_) << " Retryable error in mkql execution result: " << response.Record);
         } else {
-            RLOG_SQS_ERROR(GetRequestType() << " Queue " << TLogQueueName(QueuePath_) << " Error in mkql execution result: " << response.Record);
+            RLOG_SQS_ERROR("Queue Error in mkql execution",
+                {"requestType", GetRequestType()},
+                {"#_TLogQueueName(QueuePath_)", TLogQueueName(QueuePath_)},
+                {"result", response.Record});
         }
     } else {
         PrevAttemptWaitTime_ = TDuration::Zero();
@@ -332,7 +342,9 @@ void TMiniKqlExecutionActor::HandleResponse(TResponse::TPtr& ev) {
     const bool timeout = failed && RetryTimeoutExpired();
     if (retryableError && timeout) {
         INC_COUNTER(Counters_, TransactionRetryTimeouts);
-        RLOG_SQS_ERROR(GetRequestType() << " Queue " << TLogQueueName(QueuePath_) << " Can't retry. Timeout.");
+        RLOG_SQS_ERROR("Queue Can't retry. Timeout",
+            {"requestType", GetRequestType()},
+            {"#_TLogQueueName(QueuePath_)", TLogQueueName(QueuePath_)});
     }
     if (retryableError && !timeout) {
         ScheduleRetry(false);

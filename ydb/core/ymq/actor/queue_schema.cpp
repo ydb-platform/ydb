@@ -370,7 +370,8 @@ void TCreateQueueSchemaActorV2::OnReadQueueParams(TSqsEvents::TEvExecuted::TPtr&
     } else {
         resp = MakeErrorResponse(NErrors::INTERNAL_FAILURE);
         resp->Error = "Failed to read queue params.";
-        RLOG_SQS_ERROR("Failed to read queue params: " << record);
+        RLOG_SQS_ERROR("Failed to read queue",
+            {"params", record});
     }
 
     Y_ABORT_UNLESS(resp);
@@ -395,7 +396,8 @@ void TCreateQueueSchemaActorV2::OnCreateQueueQuota(TEvQuota::TEvClearance::TPtr&
         switch (ev->Get()->Result) {
         case TEvQuota::TEvClearance::EResult::GenericError:
         case TEvQuota::TEvClearance::EResult::UnknownResource: {
-            RLOG_SQS_ERROR("Failed to get quota for queue creation: " << ev->Get()->Result);
+            RLOG_SQS_ERROR("Failed to get quota for queue",
+                {"creation", ev->Get()->Result});
             Send(Sender_, MakeErrorResponse(NErrors::INTERNAL_FAILURE));
             PassAway();
             break;
@@ -745,7 +747,8 @@ void TCreateQueueSchemaActorV2::OnDescribeSchemeResult(NSchemeShard::TEvSchemeSh
     const auto& pathDescription = ev->Get()->GetRecord().GetPathDescription();
 
     if (ev->Get()->GetRecord().GetStatus() != NKikimrScheme::StatusSuccess || pathDescription.TablePartitionsSize() == 0 || !pathDescription.GetTablePartitions(0).GetDatashardId()) {
-        RLOG_SQS_ERROR("Failed to discover leader: " << ev->Get()->GetRecord());
+        RLOG_SQS_ERROR("Failed to discover",
+            {"leader", ev->Get()->GetRecord()});
         auto resp = MakeErrorResponse(NErrors::INTERNAL_FAILURE);
         resp->State = EQueueState::Creating;
         resp->Error = "Failed to discover leader.";

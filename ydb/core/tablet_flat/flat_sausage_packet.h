@@ -14,22 +14,28 @@ namespace NPageCollection {
     public:
         TPageCollection() = delete;
 
-        TPageCollection(TLargeGlobId largeGlobId, TSharedData raw)
-            : TPageCollection(largeGlobId, TMeta(std::move(raw), largeGlobId.Group))
+        TPageCollection(const TPageCollectionId& id, TSharedData raw)
+            : TPageCollection(id, TMeta(std::move(raw), id.DataGroup))
         {}
 
-        TPageCollection(TLargeGlobId largeGlobId, TMeta&& meta)
-            : LargeGlobId(largeGlobId)
+        TPageCollection(const TPageCollectionId& id, TMeta&& meta)
+            : LargeGlobId(id.LargeGlobId)
             , Meta(std::move(meta))
             , SkippedInMeta(Meta.SkippedPages())
         {
             if (!Meta.Raw
                 || LargeGlobId.Bytes != Meta.Raw.size()
                 || LargeGlobId.Group == TLargeGlobId::InvalidGroup
-                || Meta.PageTableGroup != LargeGlobId.Group)
+                || id.DataGroup == TLargeGlobId::InvalidGroup
+                || Meta.Group != id.DataGroup)
             {
-                Y_TABLET_ERROR("Invalid TLargeGlobId of page collection meta blob");
+                Y_TABLET_ERROR("Invalid page collection id");
             }
+        }
+
+        TPageCollectionId GetId() const noexcept
+        {
+            return {LargeGlobId, Meta.Group};
         }
 
         const TLogoBlobID& Label() const noexcept override

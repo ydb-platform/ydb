@@ -5,8 +5,6 @@
 #include "flat_page_iface.h"
 #include "util_basics.h"
 
-#include <optional>
-
 namespace NKikimr {
 namespace NPageCollection {
 
@@ -25,6 +23,11 @@ namespace NPageCollection {
         explicit operator bool() const
         {
             return Record.Pages() || Blobs || Buffer;
+        }
+
+        ui32 DataGroup() const noexcept
+        {
+            return Record.Group;
         }
 
         ui32 AddPage(const TArrayRef<const char> body, ui32 type, ui32* crc32 = nullptr)
@@ -72,7 +75,7 @@ namespace NPageCollection {
             Record.PushInplace(page, body);
         }
 
-        TSharedData Finish(bool empty, std::optional<ui32> pageTableGroup = {})
+        TSharedData Finish(bool empty)
         {
             Y_ENSURE(SkippedBytes == 0, "PushSkipEntry not called before Finish");
             Flush();
@@ -80,7 +83,7 @@ namespace NPageCollection {
             TSharedData meta;
 
             if (Record.Pages() || empty) {
-                meta = Record.Finish(pageTableGroup && *pageTableGroup != Record.Group);
+                meta = Record.Finish();
             }
 
             return meta;

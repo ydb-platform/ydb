@@ -12,7 +12,6 @@ namespace NPageCollection {
             , { Pages * TEntry }
             , { Pages * TExtra }
             , Inbound
-            , [ ui32_data_group ]  // present with MagicWithDataGroup
             , ui32_crc;
      */
 
@@ -20,7 +19,6 @@ namespace NPageCollection {
 
     enum EMagic: ui64 {
         Magic = 0x44320999F0037888ull,
-        MagicWithDataGroup = 0x44320999F0037889ull,
     };
 
     struct THeader {

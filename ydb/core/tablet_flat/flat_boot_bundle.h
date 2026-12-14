@@ -26,7 +26,7 @@ namespace NBoot {
         TBundleLoadStep(IStep *owner, ui32 table, TSwitch::TBundle &bundle)
             : IStep(owner, NBoot::EStep::Bundle)
             , Table(table)
-            , LargeGlobIds(std::move(bundle.LargeGlobIds))
+            , PageCollections(std::move(bundle.PageCollections))
             , Legacy(std::move(bundle.Legacy))
             , Opaque(std::move(bundle.Opaque))
             , Deltas(std::move(bundle.Deltas))
@@ -38,13 +38,9 @@ namespace NBoot {
     private: /* IStep, boot logic DSL actor interface   */
         void Start() override
         {
-            auto environment = Logic->PageCache.MakeLoaderEnvironment(LargeGlobIds, Back->PageCollections.Get());
-            TVector<NTable::TPageCollectionComponents> components(LargeGlobIds.size());
-            for (ui32 slot = 0; slot < LargeGlobIds.size(); ++slot) {
-                components[slot].LargeGlobId = LargeGlobIds[slot];
-            }
+            auto environment = Logic->PageCache.MakeLoaderEnvironment(PageCollections, Back->PageCollections.Get());
             NTable::TPartComponents parts{
-                .PageCollectionComponents = std::move(components),
+                .PageCollectionComponents = NTable::TPartComponents::MakePageCollections(PageCollections),
                 .Legacy = std::move(Legacy),
                 .Opaque = std::move(Opaque),
                 .Deltas = std::move(Deltas),
@@ -92,7 +88,7 @@ namespace NBoot {
             const auto result = Loader->AcceptMetadata(slot, metadata, event, MetadataContext());
             if (result == NTable::EMetadataLoadResult::Error) {
                 if (auto logl = Env->Logger()->Log(ELnLev::Error)) {
-                    logl << NFmt::Do(*Back) << " Collection metadata load failed for " << LargeGlobIds[slot].Lead
+                    logl << NFmt::Do(*Back) << " Collection metadata load failed for " << PageCollections[slot].Label()
                          << ": " << metadata.Error;
                 }
                 return result;
@@ -121,7 +117,7 @@ namespace NBoot {
 
         bool SendMetadataRequest(ui32 slot, const void* request, THolder<NActors::IEventBase> event)
         {
-            return Logic->LoadMetadata(this, slot, LargeGlobIds[slot], request, std::move(event));
+            return Logic->LoadMetadata(this, slot, PageCollections[slot].LargeGlobId, request, std::move(event));
         }
 
         void SendMetadataUpdate(THolder<NActors::IEventBase> event)
@@ -166,7 +162,7 @@ namespace NBoot {
         const ui32 Table = Max<ui32>();
 
         TAutoPtr<NTable::TLoader> Loader;
-        TVector<NPageCollection::TLargeGlobId> LargeGlobIds;
+        TVector<NPageCollection::TPageCollectionId> PageCollections;
         TString Legacy;
         TString Opaque;
         TVector<TString> Deltas;

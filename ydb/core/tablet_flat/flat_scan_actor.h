@@ -145,12 +145,8 @@ namespace NOps {
             { }
 
             void Bootstrap() {
-                TVector<NTable::TPageCollectionComponents> components(Part->LargeGlobIds.size());
-                for (ui32 slot = 0; slot < Part->LargeGlobIds.size(); ++slot) {
-                    components[slot].LargeGlobId = Part->LargeGlobIds[slot];
-                }
                 NTable::TPartComponents parts{
-                    .PageCollectionComponents = std::move(components),
+                    .PageCollectionComponents = NTable::TPartComponents::MakePageCollections(Part->PageCollections),
                     .Legacy = Part->Legacy,
                     .Opaque = Part->Opaque,
                     .Epoch = Part->Epoch,
@@ -217,7 +213,7 @@ namespace NOps {
 
             void LoadRawMetadata(ui32 slot, const NPageCollection::TLargeGlobId& descriptor) {
                 if (PageCollectionLoaders.empty()) {
-                    PageCollectionLoaders.resize(Part->LargeGlobIds.size());
+                    PageCollectionLoaders.resize(Part->PageCollections.size());
                 }
                 Y_ENSURE(slot < PageCollectionLoaders.size());
                 auto& loader = PageCollectionLoaders[slot];

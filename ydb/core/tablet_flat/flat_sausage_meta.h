@@ -11,7 +11,7 @@ namespace NPageCollection {
 
     class TMeta {
     public:
-        TMeta(TSharedData blob, ui32 pageTableGroup);
+        TMeta(TSharedData blob, ui32 group);
 
         ui32 TotalPages() const noexcept { return Header->Pages; }
 
@@ -54,8 +54,7 @@ namespace NPageCollection {
 
     public:
         const TSharedData Raw;  /* Page collection serialized meta blob */
-        const ui32 PageTableGroup;
-        const ui32 Group;       /* Group containing the payload blobs */
+        const ui32 Group = TLargeGlobId::InvalidGroup;
 
     private:
         const THeader *Header = nullptr;

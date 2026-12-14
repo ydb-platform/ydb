@@ -9,8 +9,8 @@ namespace NTable {
 
     struct TPageCollectionComponents {
         NPageCollection::TMeta OpenMeta() const {
-            Y_ENSURE(RawMeta, "Page collection " << LargeGlobId.Lead << " has no raw metadata");
-            return NPageCollection::TMeta(RawMeta, LargeGlobId.Group);
+            Y_ENSURE(RawMeta, "Page collection " << Id.Label() << " has no raw metadata");
+            return NPageCollection::TMeta(RawMeta, Id.DataGroup);
         }
 
         TIntrusiveConstPtr<NPageCollection::IPageCollection> MakePageCollection(
@@ -25,14 +25,13 @@ namespace NTable {
         {
             if (addressing == NPageCollection::EPageAddressing::PageIndex) {
                 return MakeIntrusiveConst<NPageCollection::TPageIndexCollection>(
-                    LargeGlobId, std::move(meta));
+                    Id, std::move(meta));
             }
             return MakeIntrusiveConst<NPageCollection::TPageCollection>(
-                LargeGlobId, std::move(meta));
+                Id, std::move(meta));
         }
 
-        // fully identified by this LargeGlobId
-        NPageCollection::TLargeGlobId LargeGlobId;
+        NPageCollection::TPageCollectionId Id;
         // raw serialized meta blob (parsed by StageParseMeta)
         TSharedData RawMeta;
         // Optional pre-populated pages (compaction path only)
@@ -41,6 +40,15 @@ namespace NTable {
     };
 
     struct TPartComponents {
+        static TVector<TPageCollectionComponents> MakePageCollections(TConstArrayRef<NPageCollection::TPageCollectionId> ids)
+        {
+            TVector<TPageCollectionComponents> components(ids.size());
+            for (size_t slot = 0; slot < ids.size(); ++slot) {
+                components[slot].Id = ids[slot];
+            }
+            return components;
+        }
+
         explicit operator bool() const
         {
             return bool(PageCollectionComponents);

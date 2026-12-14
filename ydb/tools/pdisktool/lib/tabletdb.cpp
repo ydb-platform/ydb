@@ -16,8 +16,6 @@
 
 #include <library/cpp/blockcodecs/codecs.h>
 
-#include <util/system/unaligned_mem.h>
-
 namespace NKikimr::NPDiskTool {
 
 namespace {
@@ -46,35 +44,31 @@ struct TMeta {
     TString Body;
 };
 
-// Check the bounds of the serialized tables before passing recovered metadata to TMeta.
+// NPageCollection::TMeta trusts its input: it reads the blob and page tables at offsets taken from the
+// header without checking that they are inside the blob. A meta blob that came back damaged would make
+// it walk off the end, so the layout is checked here first.
 bool PlausibleMeta(TStringBuf raw) {
     if (raw.size() < sizeof(NPageCollection::THeader)) {
         return false;
     }
-    const auto header = ReadUnaligned<NPageCollection::THeader>(raw.data());
-    const bool hasDataGroup = header.Magic == NPageCollection::MagicWithDataGroup;
-    if (!hasDataGroup && header.Magic != NPageCollection::Magic) {
+    const auto* header = reinterpret_cast<const NPageCollection::THeader*>(raw.data());
+    if (header->Magic != NPageCollection::Magic) {
         return false;
     }
-    if (!hasDataGroup && !header.Pages) {
-        return true; // Legacy empty collections may consist of just the header.
+    if (!header->Pages) {
+        return true; // an empty page collection stops right after the header
     }
-    const ui64 indexOffset = sizeof(NPageCollection::THeader)
-        + ui64(header.Blobs) * sizeof(NPageCollection::TBlobId);
-    const ui64 tablesEnd = indexOffset
-        + ui64(header.Pages) * (sizeof(NPageCollection::TEntry) + sizeof(NPageCollection::TExtra));
-    if (raw.size() < tablesEnd) {
+    const ui64 tables = sizeof(NPageCollection::THeader)
+        + ui64(header->Blobs) * sizeof(NPageCollection::TBlobId)
+        + ui64(header->Pages) * (sizeof(NPageCollection::TEntry) + sizeof(NPageCollection::TExtra));
+    if (raw.size() < tables) {
         return false;
     }
-    const auto* index = reinterpret_cast<const NPageCollection::TEntry*>(raw.data() + indexOffset);
-    const ui64 inplaceBytes = header.Pages ? index[header.Pages - 1].Inplace : 0;
-    const ui64 remaining = raw.size() - tablesEnd;
-    if (hasDataGroup) {
-        constexpr size_t trailerSize = 2 * sizeof(ui32); // data group followed by CRC
-        return remaining >= trailerSize && inplaceBytes == remaining - trailerSize
-            && ReadUnaligned<ui32>(raw.end() - trailerSize) != NPageCollection::TLargeGlobId::InvalidGroup;
-    }
-    return inplaceBytes <= remaining;
+    const auto* index = reinterpret_cast<const NPageCollection::TEntry*>(raw.data()
+        + sizeof(NPageCollection::THeader)
+        + ui64(header->Blobs) * sizeof(NPageCollection::TBlobId));
+    // The inplace bodies follow the tables and are addressed by end offset.
+    return index[header->Pages - 1].Inplace <= raw.size() - tables;
 }
 
 // Pages read straight out of the blob store. This backs both NTable::TLoader while the parts are being
@@ -709,13 +703,13 @@ void TTabletBoot::TImpl::FoldSwitches() {
         }
 
         for (auto& bundle : front.Bundles) {
-            if (bundle.LargeGlobIds.empty()) {
+            if (bundle.PageCollections.empty()) {
                 bundle.Load = false;
                 Repeated.Add("A part switch adds a part without page collections",
                     ToString(front.Table));
                 continue;
             }
-            const auto& label = bundle.LargeGlobIds[0].Lead;
+            const auto& label = bundle.PageCollections.front().Label();
             if (bundles.contains(label) || leaving.contains(label)) {
                 bundle.Load = false;
                 Repeated.Add("A part switch adds a part that is already known or was removed",
@@ -746,12 +740,10 @@ void TTabletBoot::TImpl::FoldSwitches() {
 
 bool TTabletBoot::TImpl::LoadBundle(ui32 table, TSwitch::TBundle& bundle) {
     TVector<TIntrusivePtr<TPrivateCollection>> collections;
-    for (auto& largeGlobId : bundle.LargeGlobIds) {
-        if (largeGlobId.Group == NPageCollection::TLargeGlobId::InvalidGroup) {
-            // Storage groups mean nothing without BlobStorage, but a page collection refuses to be
-            // built while the group is still the placeholder value.
-            largeGlobId.Group = 0;
-        }
+    // The offline store looks up blobs by logo, so legacy collections can use group zero.
+    bundle.AddGroups([](const TLogoBlobID&) { return 0u; });
+    for (const auto& id : bundle.PageCollections) {
+        const auto& largeGlobId = id.LargeGlobId;
         TString meta;
         if (!Store.Get(largeGlobId, meta)) {
             Repeated.Add("A page collection meta blob is missing from the input, so the rows of that"
@@ -764,7 +756,7 @@ bool TTabletBoot::TImpl::LoadBundle(ui32 table, TSwitch::TBundle& bundle) {
             return false;
         }
         collections.emplace_back(new TPrivateCollection(new NPageCollection::TPageCollection(
-            largeGlobId, TSharedData::Copy(meta.data(), meta.size()))));
+            id, TSharedData::Copy(meta.data(), meta.size()))));
     }
     if (collections.empty()) {
         return false;
@@ -795,7 +787,7 @@ bool TTabletBoot::TImpl::LoadBundle(ui32 table, TSwitch::TBundle& bundle) {
                 location);
             if (!page) {
                 Repeated.Add("A part cannot be read far enough to be usable, so it is dropped whole",
-                    bundle.LargeGlobIds[0].Lead.ToString());
+                    bundle.PageCollections.front().Label().ToString());
                 return false;
             }
             loaded.emplace_back(location.Offset, location.Size,
@@ -807,7 +799,7 @@ bool TTabletBoot::TImpl::LoadBundle(ui32 table, TSwitch::TBundle& bundle) {
     }
 
     Repeated.Add("A part keeps asking for pages and never finishes loading",
-        bundle.LargeGlobIds[0].Lead.ToString());
+        bundle.PageCollections.front().Label().ToString());
     return false;
 }
 
@@ -844,7 +836,7 @@ void TTabletBoot::TImpl::ApplySwitches() {
                 } catch (...) {
                     Repeated.Add(TStringBuilder() << "A part cannot be loaded: "
                         << CurrentExceptionMessage(),
-                        bundle.LargeGlobIds ? bundle.LargeGlobIds[0].Lead.ToString() : TString("?"));
+                        bundle.PageCollections ? bundle.PageCollections.front().Label().ToString() : TString("?"));
                 }
                 ok ? ++Stats_.BundlesLoaded : ++Stats_.BundlesDropped;
             }

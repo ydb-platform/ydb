@@ -152,6 +152,27 @@ namespace NPageCollection {
         TLogoBlobID Lead;   /* First blob in sequence   */
     };
 
+    // The metadata blob identifies the collection. All data blobs listed in it share DataGroup.
+    struct TPageCollectionId {
+        TPageCollectionId() = default;
+
+        TPageCollectionId(const TLargeGlobId& largeGlobId)
+            : TPageCollectionId(largeGlobId, largeGlobId.Group)
+        {}
+
+        TPageCollectionId(const TLargeGlobId& largeGlobId, ui32 dataGroup)
+            : LargeGlobId(largeGlobId)
+            , DataGroup(dataGroup)
+        {}
+
+        const TLogoBlobID& Label() const noexcept {
+            return LargeGlobId.Lead;
+        }
+
+        TLargeGlobId LargeGlobId;
+        ui32 DataGroup = TLargeGlobId::InvalidGroup;
+    };
+
     struct TGlobId { /* Just single reference to TLogoBlob in group */
         TGlobId() { };
 

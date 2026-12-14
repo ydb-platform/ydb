@@ -8,8 +8,6 @@
 #include "util_channel.h"
 #include "util_fmt_abort.h"
 
-#include <ydb/core/base/blobstorage_tablet_types.h>
-
 namespace NKikimr {
 namespace NTabletFlatExecutor {
 namespace NWriter {
@@ -56,23 +54,16 @@ namespace NWriter {
             const auto addressing =
                 conf.WriteBTreeIndexV2 ? EPageAddressing::ByteOffset : EPageAddressing::PageIndex;
             const bool v2Only = conf.WriteBTreeIndexV2 && !conf.WriteBTreeIndexV1;
-            auto pageTableChannel = [&](ui8 channel) {
-                if (conf.VirtualGroupPageTableChannel &&
-                    TGroupID(BanksPtr->Data.GroupBy(channel)).ConfigurationType() == EGroupConfigurationType::Virtual) {
-                    return *conf.VirtualGroupPageTableChannel;
-                }
-                return channel;
-            };
             Blocks.resize(Groups.size() + 1);
             for (size_t group : xrange(Groups.size())) {
                 const auto channel = Groups[group].Channel;
                 Blocks[group].Reset(new TBlocks(
-                    this, channel, pageTableChannel(channel), Groups[group].Cache, Groups[group].CacheMode,
+                    this, channel, conf.PageTableChannel.value_or(channel), Groups[group].Cache, Groups[group].CacheMode,
                     Groups[group].MaxBlobSize, conf.StickyFlatIndex, addressing, v2Only));
             }
             // Outer Blob Collection is still page-index addressing in V2
             Blocks[Groups.size()].Reset(new TBlocks(
-                this, conf.OuterChannel, pageTableChannel(conf.OuterChannel), none, regular,
+                this, conf.OuterChannel, conf.PageTableChannel.value_or(conf.OuterChannel), none, regular,
                 Groups[0].MaxBlobSize, conf.StickyFlatIndex, EPageAddressing::PageIndex));
 
             Growth = new NTable::TScreen::TCook;

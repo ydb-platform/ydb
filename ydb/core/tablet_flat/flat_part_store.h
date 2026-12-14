@@ -15,24 +15,24 @@ namespace NTable {
 class TColdPartStore : public TColdPart {
 public:
     TColdPartStore(
-            TVector<NPageCollection::TLargeGlobId> largeGlobIds,
+            TVector<NPageCollection::TPageCollectionId> pageCollections,
             TString legacy,
             TString opaque,
             TEpoch epoch)
-        : TColdPart(ExtractLabel(largeGlobIds), epoch)
-        , LargeGlobIds(std::move(largeGlobIds))
+        : TColdPart(ExtractLabel(pageCollections), epoch)
+        , PageCollections(std::move(pageCollections))
         , Legacy(std::move(legacy))
         , Opaque(std::move(opaque))
     { }
 
 private:
-    static TLogoBlobID ExtractLabel(const TVector<NPageCollection::TLargeGlobId>& largeGlobIds) {
-        Y_ENSURE(!largeGlobIds.empty());
-        return largeGlobIds[0].Lead;
+    static TLogoBlobID ExtractLabel(const TVector<NPageCollection::TPageCollectionId>& pageCollections) {
+        Y_ENSURE(!pageCollections.empty());
+        return pageCollections[0].Label();
     }
 
 public:
-    TVector<NPageCollection::TLargeGlobId> LargeGlobIds;
+    TVector<NPageCollection::TPageCollectionId> PageCollections;
     TString Legacy;
     TString Opaque;
 };

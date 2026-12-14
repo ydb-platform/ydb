@@ -74,15 +74,15 @@ namespace NPageCollection {
             Index.back().Inplace = Inbound.size();
         }
 
-        TSharedData Finish(bool storeDataGroup = false)
+        TSharedData Finish()
         {
-            TSharedData raw = TSharedData::Uninitialized(Bytes() + (storeDataGroup ? sizeof(Group) : 0));
+            TSharedData raw = TSharedData::Uninitialized(Bytes());
             char* ptr = raw.mutable_begin();
 
             {
                 NPageCollection::THeader hdr;
 
-                hdr.Magic = storeDataGroup ? NPageCollection::MagicWithDataGroup : NPageCollection::Magic;
+                hdr.Magic = NPageCollection::Magic;
                 hdr.Blobs = Blobs.size();
                 hdr.Pages = Index.size();
 
@@ -94,11 +94,6 @@ namespace NPageCollection {
 
             ::memcpy(ptr, Inbound.data(), Inbound.size());
             ptr += Inbound.size();
-
-            if (storeDataGroup) {
-                ::memcpy(ptr, &Group, sizeof(Group));
-                ptr += sizeof(Group);
-            }
 
             {
                 const ui32 crc = Checksum(raw.Slice(0, ptr - raw.begin()));

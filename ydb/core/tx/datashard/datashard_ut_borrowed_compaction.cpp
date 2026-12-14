@@ -1,4 +1,7 @@
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
+#include <ydb/core/base/blobstorage.h>
+#include <ydb/core/tablet_flat/shared_cache_events.h>
+#include <ydb/core/tablet_flat/tablet_flat_executor.h>
 
 namespace NKikimr {
 
@@ -7,6 +10,67 @@ using namespace NSchemeShard;
 using namespace Tests;
 
 Y_UNIT_TEST_SUITE(DataShardBorrowedCompaction) {
+    Y_UNIT_TEST(BorrowedPartDataGroupAfterSplitAndReboot) {
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        settings.FeatureFlags.SetEnableBorrowedSplitCompaction(false);
+        settings.FeatureFlags.SetEnableBackgroundCompaction(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        CreateShardedTable(server, sender, "/Root", "table-1", 1);
+        const TString path = "/Root/table-1";
+        const auto original = GetTableShards(server, sender, path);
+        UNIT_ASSERT_VALUES_EQUAL(original.size(), 1u);
+        const ui64 owner = original.front();
+
+        THashMap<TLogoBlobID, ui32> writtenGroups;
+        auto puts = runtime.AddObserver<TEvBlobStorage::TEvPutResult>([&](auto& ev) {
+            const auto& result = *ev->Get();
+            if (result.Status == NKikimrProto::OK && result.Id.TabletID() == owner) {
+                writtenGroups.emplace(result.Id, result.GroupId);
+            }
+        });
+        ExecSQL(server, sender, "UPSERT INTO `/Root/table-1` (key, value) VALUES (1, 100), (4, 400)");
+        const auto compaction = CompactTable(runtime, owner, ResolveTableId(server, sender, path));
+        UNIT_ASSERT_VALUES_EQUAL(compaction.GetStatus(), NKikimrTxDataShard::TEvCompactTableResult::OK);
+
+        SetSplitMergePartCountLimit(&runtime, -1);
+        const auto txId = AsyncSplitTable(server, sender, path, owner, 3);
+        WaitTxNotification(server, sender, txId);
+        const auto children = GetTableShards(server, sender, path);
+        UNIT_ASSERT_VALUES_EQUAL(children.size(), 2u);
+        const ui64 child = children.front();
+        UNIT_ASSERT_UNEQUAL(child, owner);
+        const auto oldActor = ResolveTablet(runtime, child);
+
+        // Check the borrowed collection registered by the rebooted child against the parent's actual PUT.
+        THashMap<TActorId, TVector<NPageCollection::TGlobId>> attached;
+        auto observeAttach = runtime.AddObserver<NSharedCache::TEvAttach>([&](auto& ev) {
+            const auto& collection = ev->Get()->PageCollection;
+            if (collection->Label().TabletID() == owner && collection->BackingSize()) {
+                attached[ev->Sender].push_back(collection->Glob(0));
+            }
+        });
+        RebootTablet(runtime, child, sender);
+        UNIT_ASSERT(GetTables(server, child).first.contains("table-1"));
+        const auto actor = ResolveTablet(runtime, child);
+        UNIT_ASSERT_UNEQUAL(actor, oldActor);
+        const auto* tablet = dynamic_cast<NTabletFlatExecutor::NFlatExecutorSetup::ITablet*>(runtime.FindActor(actor));
+        UNIT_ASSERT(tablet);
+        const auto executor = tablet->ExecutorID();
+        runtime.WaitFor("borrowed page collection after reboot", [&] { return attached.contains(executor); },
+            TDuration::Seconds(10));
+        for (const auto& blob : attached.at(executor)) {
+            UNIT_ASSERT_VALUES_EQUAL(blob.Logo.TabletID(), owner);
+            const auto* writtenGroup = writtenGroups.FindPtr(blob.Logo);
+            UNIT_ASSERT_C(writtenGroup, "No successful BlobStorage PUT observed for " << blob.Logo);
+            UNIT_ASSERT_VALUES_EQUAL(blob.Group, *writtenGroup);
+        }
+    }
+
     Y_UNIT_TEST(CompactBorrowed) {
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));

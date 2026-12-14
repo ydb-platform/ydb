@@ -57,22 +57,22 @@ namespace NWriter {
         {
             Writer.PushSkipEntry();
 
-            // Use Raw for redirected metadata so multiple tiers can share the descriptor channel without exhausting Pack.
-            const ui32 cookieRange = PageTableChannel == Writer.Channel ? ICone::PackCookieRange : ICone::RawCookieRange;
-            const ui32 pageTableGroup = Cone->CookieRange(cookieRange).GroupBy(PageTableChannel);
-            if (auto meta = Writer.Finish(false /* omit empty page collection */, pageTableGroup)) {
+            if (auto meta = Writer.Finish(false /* omit empty page collection */)) {
                 for (auto &glob : Writer.Grab()) {
                     Cone->Put(std::move(glob));
                 }
 
-                auto largeGlobId = Cone->Put(cookieRange, PageTableChannel, meta, Writer.MaxBlobSize);
+                // Use Raw for redirected metadata so multiple tiers can share the descriptor channel without exhausting Pack.
+                const ui32 cookieRange = PageTableChannel == Writer.Channel ? ICone::PackCookieRange : ICone::RawCookieRange;
+                const NPageCollection::TPageCollectionId id(
+                    Cone->Put(cookieRange, PageTableChannel, meta, Writer.MaxBlobSize), Writer.DataGroup());
 
                 if (Addressing == EPageAddressing::PageIndex) {
                     Result.PageCollection =
                         MakeIntrusiveConst<NPageCollection::TPageIndexCollection>(
-                            largeGlobId, std::move(meta));
+                            id, std::move(meta));
                 } else {
-                    Result.PageCollection = MakeIntrusiveConst<NPageCollection::TPageCollection>(largeGlobId, std::move(meta));
+                    Result.PageCollection = MakeIntrusiveConst<NPageCollection::TPageCollection>(id, std::move(meta));
                 }
             }
 

@@ -98,7 +98,7 @@ Y_UNIT_TEST_SUITE(NOther) {
         constexpr ui32 groupsPerTier = 180;
         TVector<NPageCollection::TSlot> slots{{hotChannel, 11}};
         for (ui32 tier : xrange(tiers)) {
-            slots.emplace_back(tier + 2, TGroupID(EGroupConfigurationType::Virtual, 1, tier + 1).GetRaw());
+            slots.emplace_back(tier + 2, tier + 12);
         }
         NWriter::TBanks banks(TLogoBlobID(1, 3, 7, 0, 0, 0), slots);
         THashSet<ui32> hotCookies;
@@ -106,7 +106,7 @@ Y_UNIT_TEST_SUITE(NOther) {
         for (ui32 tier : xrange(tiers)) {
             const auto coldChannel = slots[tier + 1].Channel;
             NWriter::TConf conf;
-            conf.VirtualGroupPageTableChannel = hotChannel;
+            conf.PageTableChannel = hotChannel;
             conf.OuterChannel = coldChannel;
             conf.Groups.resize(1 + groupsPerTier);
             for (auto& group : conf.Groups) {

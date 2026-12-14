@@ -169,7 +169,7 @@ private:
 };
 
 inline TEvExecute* MakeRequest(EAction action, const TActorId& replyTo,
-        bool keyIndexInDescriptor = true, bool groupIndexesInDescriptor = true) {
+        bool keyIndexInDescriptor, bool groupIndexesInDescriptor) {
     return new TEvExecute(new TPartTx(action, replyTo, keyIndexInDescriptor, groupIndexesInDescriptor));
 }
 

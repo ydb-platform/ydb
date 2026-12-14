@@ -117,7 +117,7 @@ namespace NKikimr {
             }
 
             void CheckRankSensors(const TString &db, ui64 rank0, ui64 rank1to16, ui64 rank17plus) const {
-                auto lsm = Ds->HullCtx->VCtx->VDiskCounters->FindSubgroup("subsystem", "lsmhull");
+                auto lsm = Ds->HullCtx->VCtx->VDiskCounters.Regular->FindSubgroup("subsystem", "lsmhull");
                 UNIT_ASSERT(lsm);
                 auto counters = lsm->FindSubgroup("hull_db", db);
                 UNIT_ASSERT(counters);

@@ -130,32 +130,6 @@ std::shared_ptr<TJoinOptimizerNode> ConvertToJoinTree(
         linkSettings.LeftHints.contains("any"), linkSettings.RightHints.contains("any"));
 }
 
-static bool HasMixedJoinKeyTypes(const TCoEquiJoinTuple& tuple, const NYql::TJoinLabels& labels) {
-    for (size_t i = 0; i < tuple.LeftKeys().Size(); i += 2) {
-        const auto leftType = labels.FindColumn(tuple.LeftKeys().Item(i).Value(), tuple.LeftKeys().Item(i + 1).Value());
-        const auto rightType = labels.FindColumn(tuple.RightKeys().Item(i).Value(), tuple.RightKeys().Item(i + 1).Value());
-        if (!leftType || !rightType || !IsSameAnnotation(*RemoveOptionalType(*leftType), *RemoveOptionalType(*rightType))) {
-            return true;
-        }
-    }
-
-    const auto left = tuple.LeftScope().Maybe<TCoEquiJoinTuple>();
-    const auto right = tuple.RightScope().Maybe<TCoEquiJoinTuple>();
-    return (left && HasMixedJoinKeyTypes(left.Cast(), labels)) || (right && HasMixedJoinKeyTypes(right.Cast(), labels));
-}
-
-static bool HasMixedJoinKeyTypes(const TCoEquiJoin& join, TExprContext& ctx) {
-    NYql::TJoinLabels labels;
-    for (size_t i = 0; i < join.ArgCount() - 2; ++i) {
-        const auto input = join.Arg(i).Cast<TCoEquiJoinInput>();
-        const auto* type = GetSeqItemType(input.List().Ref().GetTypeAnn())->Cast<NYql::TStructExprType>();
-        if (labels.Add(ctx, *input.Scope().Ptr(), type)) {
-            return true;
-        }
-    }
-    return HasMixedJoinKeyTypes(join.Arg(join.ArgCount() - 2).Cast<TCoEquiJoinTuple>(), labels);
-}
-
 TExprBase BuildPostJoinFilter(const TExprBase& input, const TJoinOptimizerNode& join, TExprContext& ctx) {
     if (join.PostJoinConditions.empty()) {
         return input;
@@ -725,7 +699,7 @@ TExprBase KqpOptimizeEquiJoinWithCosts(
     const TJoinRelationFactory& makeRelation,
     int& equiJoinCounter,
     const TOptimizerHints& hints,
-    bool enableShuffleElimination,
+    bool /* enableShuffleElimination */,
     TShufflingOrderingsByJoinLabels* shufflingOrderingsByJoinLabels,
     TCBOOptimizerStats* cboStats,
     const TJoinSearchRunner& runSearch
@@ -781,10 +755,7 @@ TExprBase KqpOptimizeEquiJoinWithCosts(
         return node;
     }
 
-    // Physical lowering shuffles mixed keys after conversion. No shuffle in this
-    // tree can rely on the original keys still describing that partitioning.
-    if (auto optimizer = dynamic_cast<TOptimizerNativeNew*>(&opt);
-        optimizer && (allRowStorage || (enableShuffleElimination && HasMixedJoinKeyTypes(equiJoin, ctx)))) {
+    if (auto optimizer = dynamic_cast<TOptimizerNativeNew*>(&opt); allRowStorage && optimizer != nullptr) {
         optimizer->DisableShuffleElimination();
     }
 

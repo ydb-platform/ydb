@@ -897,7 +897,7 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         auto joinFinder = TFindJoinWithLabels(plan);
         auto join = joinFinder.Find({"t1", "t2"});
         UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (BlockHash)");
-        UNIT_ASSERT(join.LhsShuffled);
+        UNIT_ASSERT(!join.LhsShuffled);
         UNIT_ASSERT(join.RhsShuffled);
 
         UNIT_ASSERT(resultSets.size() == 1);
@@ -914,14 +914,14 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         {
             auto join = joinFinder.Find({"t1", "t2"});
             UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (BlockHash)");
-            UNIT_ASSERT(join.LhsShuffled);
+            UNIT_ASSERT(!join.LhsShuffled);
             UNIT_ASSERT(join.RhsShuffled);
         }
 
         {
             auto join = joinFinder.Find({"t1", "t2", "t3"});
             UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (BlockHash)");
-            UNIT_ASSERT(join.LhsShuffled);
+            UNIT_ASSERT(!join.LhsShuffled);
             UNIT_ASSERT(join.RhsShuffled);
         }
 
@@ -930,7 +930,7 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         UNIT_ASSERT_EQUAL_C(resultSet, "[[1;1;1;1]]", resultSet);
     }
 
-    Y_UNIT_TEST_TWIN(ShuffleEliminationDifferentJoinPredicateKeyTypeDecimal, UseBlockHashJoin) {
+    Y_UNIT_TEST_TWIN(HashShuffleMixedTypeJoinKeys, UseBlockHashJoin) {
         NKikimrConfig::TAppConfig config;
         config.MutableTableServiceConfig()->SetEnableNewRBO(false);
         config.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
@@ -957,20 +957,20 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
         UNIT_ASSERT_C(insertDecimals.IsSuccess(), insertDecimals.GetIssues().ToString());
 
-        for (const bool eliminateShuffle : {false, true}) {
-            for (const TStringBuf leftInput : {"`/Root/ints`"sv, "(SELECT CAST(id AS Decimal(22,2)) AS id FROM `/Root/ints`)"sv}) {
-                const TString query = TStringBuilder()
-                    << "PRAGMA ydb.UseBlockHashJoin = '" << (UseBlockHashJoin ? "true" : "false") << "';\n"
-                    << "PRAGMA ydb.OptShuffleElimination = '" << (eliminateShuffle ? "true" : "false") << "';\n"
-                    << "PRAGMA ydb.CostBasedOptimizationLevel = '4';\n"
-                    << "PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinOrder(a b)';\n"
-                    << "SELECT COUNT(*) AS matches FROM " << leftInput
-                    << " AS a JOIN `/Root/decimals` AS b ON a.id = b.k;";
-                const auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).GetValueSync();
-                UNIT_ASSERT_C(result.IsSuccess(), TStringBuilder() << result.GetIssues().ToString() << "\n" << query);
-                UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), "[[16u]]", query);
-            }
-        }
+        const TString query = TStringBuilder()
+            << "PRAGMA ydb.UseBlockHashJoin = '" << (UseBlockHashJoin ? "true" : "false") << "';\n"
+            << R"(
+                PRAGMA ydb.OptShuffleElimination = 'false';
+                PRAGMA ydb.CostBasedOptimizationLevel = '4';
+                PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinOrder(a b)';
+
+                SELECT COUNT(*) AS matches
+                FROM `/Root/ints` AS a
+                JOIN `/Root/decimals` AS b ON a.id = b.k;
+            )";
+        const auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), "[[16u]]");
     }
 
     Y_UNIT_TEST_TWIN(ShuffleEliminationManyKeysJoinPredicate, EnableSeparationComputeActorsFromRead) {

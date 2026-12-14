@@ -241,7 +241,13 @@ If asynchronous replication is dropped without prior [completion](#done) and rep
 
 {% note warning %}
 
-Before running `DROP ASYNC REPLICATION` with `FORCE`, record the names of the changefeeds so you can remove them manually later. As long as a changefeed exists, restrictions on schema changes still apply to its source table.
+Before running `DROP ASYNC REPLICATION` with `FORCE`, [describe the replication instance](../reference/ydb-cli/commands/scheme-describe.md) in the target database. For example, run the following command for an instance named `my_replication`.
+
+```bash
+{{ ydb-cli }} scheme describe my_replication
+```
+
+In the `Items` section, record the source object path from the `Source` column and the changefeed name from the `Changefeed` column for each changefeed. Use these values to remove the changefeeds manually when the source becomes available again. As long as a changefeed exists, restrictions on schema changes still apply to its source table.
 
 {% endnote %}
 

@@ -1047,6 +1047,35 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             inflightInfo.GetState());
     }
 
+    Y_UNIT_TEST(ShouldKeepConfirmedFlushWhenHostReturnsBeforeQuorum)
+    {
+        TTestReadyQueue readyQueue;
+        TInflightInfo inflightInfo(
+            &readyQueue,
+            MakeDDisks(),
+            THostMask::MakeEmpty());
+        inflightInfo.OnWritten(
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+
+        for (auto host: MakeDDisks()) {
+            Y_UNUSED(inflightInfo.RequestFlush(host));
+        }
+        inflightInfo.ConfirmFlush(0);
+
+        // A temporary outage leaves the DDisk in the desired set.
+        inflightInfo.UpdateHosts({}, {}, THostMask::MakeOne(0));
+        inflightInfo.UpdateHosts({}, {}, {});
+        UNIT_ASSERT_VALUES_EQUAL(
+            InvalidHostIndex,
+            inflightInfo.RequestFlush(0));
+
+        inflightInfo.ConfirmFlush(1);
+        inflightInfo.ConfirmFlush(2);
+        UNIT_ASSERT_VALUES_EQUAL(
+            TInflightInfo::EState::PBufferFlushed,
+            inflightInfo.GetState());
+    }
+
     Y_UNIT_TEST(ShouldKeepFlushedStateWhenDisabledHostIsEnabledAgain)
     {
         TTestReadyQueue readyQueue;

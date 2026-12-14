@@ -335,7 +335,10 @@ void TInflightInfo::UpdateHosts(
 
             DesiredDDisks = DesiredDDisks.Union(added).Exclude(removed);
             Disabled = disabled;
-            FlushRequested = FlushRequested.Exclude(unavailableDDisks);
+            // Temporary unavailability cancels only outstanding requests.
+            // Keep a confirmed flush requested until the DDisk is removed.
+            FlushRequested =
+                FlushRequested.Exclude(droppedFlushes).Exclude(removed);
             FlushConfirmed = FlushConfirmed.Exclude(removed);
 
             auto notRequestsFlushes =

@@ -128,6 +128,11 @@ NYdb::NIssue::TIssues MakeIssues(const TString& error) {
     return issues;
 }
 
+TStatus RejectDatabase(const TString& path) {
+    return TStatus(EStatus::BAD_REQUEST, MakeIssues(TStringBuilder()
+        << "Database '" << path << "' cannot be removed with scheme rm."));
+}
+
 } // anonymous namespace
 
 bool Prompt(const TString& path, ESchemeEntryType type) {
@@ -228,7 +233,7 @@ TStatus Remove(
 
     default:
         return TStatus(EStatus::UNSUPPORTED, MakeIssues(TStringBuilder()
-            << "Unsupported entry type: " << type));
+            << "Unsupported entry type for '" << path << "': " << type));
     }
 }
 
@@ -239,14 +244,23 @@ TStatus RemoveDirectoryRecursive(
 ) {
     TSchemeClient schemeClient(driver);
     const auto listingSettings = TRecursiveListSettings()
+        .ListDirectorySettings(TListDirectorySettings{TOperationRequestSettings<TListDirectorySettings>(settings)})
         .SkipMode(settings.SkipMode_)
-        .Filter([](const TSchemeEntry& entry) {
-            // explicitly skip subdomains
-            return entry.Type != ESchemeEntryType::SubDomain;
+        .DescendIntoSubdomains(false)
+        .Filter([rejectSubdomains = settings.RejectSubdomains_](const TSchemeEntry& entry) {
+            return rejectSubdomains || entry.Type != ESchemeEntryType::SubDomain;
         });
     auto recursiveListResult = RecursiveList(schemeClient, path, listingSettings, settings.RemoveSelf_);
     if (!recursiveListResult.Status.IsSuccess()) {
         return recursiveListResult.Status;
+    }
+
+    if (settings.RejectSubdomains_) {
+        for (const auto& entry : recursiveListResult.Entries) {
+            if (entry.Type == ESchemeEntryType::SubDomain) {
+                return RejectDatabase(TString(entry.Name));
+            }
+        }
     }
 
     if (settings.Prompt_ == ERecursiveRemovePrompt::Once) {
@@ -266,11 +280,17 @@ TStatus RemoveDirectoryRecursive(
     );
 }
 
-TStatus RemovePathRecursive(
+TStatus RemoveSchemeObject(
     const TDriver& driver,
     const TSchemeEntry& entry,
     const TRemoveDirectoryRecursiveSettings& settings
 ) {
+    if (settings.RejectSubdomains_ && entry.Type == ESchemeEntryType::SubDomain) {
+        return RejectDatabase(TString(entry.Name));
+    }
+    if (settings.Prompt_ == ERecursiveRemovePrompt::Once && !Prompt(TString(entry.Name), entry.Type)) {
+        return TStatus(EStatus::SUCCESS, {});
+    }
     auto remover = NInternal::CreateDefaultRemover(driver, settings);
     return remover(entry);
 }
@@ -281,7 +301,9 @@ TStatus RemovePathRecursive(
     const TRemoveDirectoryRecursiveSettings& settings
 ) {
     TSchemeClient schemeClient(driver);
-    const auto entity = schemeClient.DescribePath(path).ExtractValueSync();
+    const auto entity = schemeClient.DescribePath(path, TDescribePathSettings{
+        TOperationRequestSettings<TDescribePathSettings>(settings)
+    }).ExtractValueSync();
     if (!entity.IsSuccess()) {
         if (settings.NotExistsIsOk_ && entity.GetStatus() == EStatus::SCHEME_ERROR && entity.GetIssues().ToString().find("Path not found") != TString::npos) {
             return TStatus(EStatus::SUCCESS, {});
@@ -297,7 +319,7 @@ TStatus RemovePathRecursive(
         case NYdb::NScheme::ESchemeEntryType::Directory:
             return RemoveDirectoryRecursive(driver, path, settings);
         default:
-            return RemovePathRecursive(driver, entry, settings);
+            return RemoveSchemeObject(driver, entry, settings);
     }
 }
 

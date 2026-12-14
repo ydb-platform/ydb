@@ -25,6 +25,7 @@ struct TRecursiveListSettings {
     FLUENT_SETTING_DEFAULT(NScheme::TListDirectorySettings, ListDirectorySettings, {});
     FLUENT_SETTING_DEFAULT(ERecursiveListSkipMode, SkipMode, ERecursiveListSkipMode::Internal);
     FLUENT_SETTING_DEFAULT(bool, SkipOldSecrets, true);
+    FLUENT_SETTING_DEFAULT(bool, DescendIntoSubdomains, true);
     FLUENT_SETTING_DEFAULT(TFilterOp, Filter, &NopFilter);
 
 private:

@@ -41,6 +41,10 @@ namespace {
 
             switch (child.Type) {
                 case ESchemeEntryType::SubDomain:
+                    if (!settings.DescendIntoSubdomains_) {
+                        break;
+                    }
+                    [[fallthrough]];
                 case ESchemeEntryType::ColumnStore:
                 case ESchemeEntryType::Directory:
                 case ESchemeEntryType::BackupCollection: {

@@ -28,10 +28,6 @@ struct TEvColumnExpressionValidationDone
     THolder<NPrivateEvents::TEvValidateColumnExpressionsResponse> Response;
 };
 
-struct TEvColumnExpressionValidationContinue
-    : TEventLocal<TEvColumnExpressionValidationContinue, EventSpaceBegin(TEvents::ES_PRIVATE) + 1>
-{};
-
 NActors::IActor* CreateColumnExpressionValidationWorker(
     NPrivateEvents::TEvValidateColumnExpressionsRequest::TPtr request,
     const NKikimrConfig::TTableServiceConfig& tableServiceConfig,

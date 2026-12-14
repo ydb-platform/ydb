@@ -174,22 +174,22 @@ public:
     void Bootstrap(const TActorId& parent) {
         Parent = parent;
         Become(&TThis::StateWork);
-        Send(SelfId(), new TEvColumnExpressionValidationContinue());
+        RunBatch();
     }
 
 private:
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
-            hFunc(TEvColumnExpressionValidationContinue, Handle);
+            cFunc(TEvents::TEvWakeup::EventType, RunBatch);
         }
     }
 
-    void Handle(TEvColumnExpressionValidationContinue::TPtr&) {
+    void RunBatch() {
         bool valid = false;
         bool internalError = false;
         if (TActivationContext::Now() < Deadline) {
             try {
-                valid = Validation ? ValidateNextColumn() : Prepare();
+                valid = ValidateBatch();
             } catch (const std::exception& e) {
                 YDB_LOG_ERROR("Unexpected column expression validation exception",
                     {"owner", Owner}, {"cookie", Request->Cookie}, {"error", e.what()});
@@ -208,10 +208,33 @@ private:
         }
 
         if (NextExpression < Columns.Expressions.size()) {
-            Send(SelfId(), new TEvColumnExpressionValidationContinue());
+            Send(SelfId(), new TEvents::TEvWakeup());
             return;
         }
         Reply(Ydb::StatusIds::SUCCESS);
+    }
+
+    bool ValidateBatch() {
+        bool progressed = false;
+        if (!Validation) {
+            if (!Prepare()) {
+                return false;
+            }
+            progressed = true;
+        }
+
+        const auto quantum = TActivationContext::GetOverwrittenTimePerMailboxTs();
+        while (NextExpression < Columns.Expressions.size() && TActivationContext::Now() < Deadline) {
+            // Return to the executor at a column boundary after using one mailbox quantum.
+            if (progressed && static_cast<ui64>(TActivationContext::GetCurrentEventTicks()) >= quantum) {
+                break;
+            }
+            if (!ValidateNextColumn()) {
+                return false;
+            }
+            progressed = true;
+        }
+        return true;
     }
 
     void Reply(Ydb::StatusIds::StatusCode status, const TIssues& issues = {}) {

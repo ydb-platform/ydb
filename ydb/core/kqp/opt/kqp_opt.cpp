@@ -159,10 +159,10 @@ bool IsKqpPureInputs(const TExprList& inputs) {
                 return true;
             }
 
-            if (source.Cast().Settings().Maybe<TKqpReadTableFullTextIndexSourceSettings>()
-                || source.Cast().Settings().Maybe<TKqpReadSysViewSourceSettings>()) {
+            if (source.Cast().Settings().Maybe<TKqpReadTableFullTextIndexSourceSettings>()) {
                 return true;
             }
+
         }
 
         return false;

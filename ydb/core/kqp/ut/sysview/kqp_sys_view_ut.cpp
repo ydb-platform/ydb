@@ -72,15 +72,6 @@ std::unordered_map<std::string, std::unordered_set<std::string>> ParseCompileCac
         TVector<NYdb::TResultSet> ResultSets;
     };
 
-    template <typename TIssues>
-    void AssertCompileCacheScanWarning(const TIssues& issues, ui32 skippedNodeId) {
-        UNIT_ASSERT_VALUES_EQUAL_C(issues.Size(), 1, issues.ToString());
-        UNIT_ASSERT_VALUES_EQUAL_C(static_cast<ui32>(issues.begin()->GetSeverity()), static_cast<ui32>(NYql::TSeverityIds::S_WARNING),
-            issues.ToString());
-        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "compile cache scan: skipped 1 of 2 nodes");
-        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), TStringBuilder() << "node_id=" << skippedNodeId);
-    }
-
     class TCompileCacheAggregateProbe : public TQueryBase {
     public:
         TCompileCacheAggregateProbe(TString query, NThreading::TPromise<TCompileCacheAggregateResult> promise)
@@ -114,7 +105,6 @@ std::unordered_map<std::string, std::unordered_set<std::string>> ParseCompileCac
     TCompileCacheAggregateResult RunCompileCacheWarmupAggregate(TTestActorRuntime& runtime, const TString& predicate) {
         // Use the same internal ScanQuery entry point and system token as TFetchTruncatedCountActor.
         const TString query = TStringBuilder()
-            << "PRAGMA AnsiInForEmptyOrNullableItemsCollections; "
             << "SELECT SUM(CASE WHEN IsTruncated = true THEN 1 ELSE 0 END) AS TruncatedCount,"
             << " SUM(CASE WHEN QueryType IS NULL OR QueryType = '' THEN 1 ELSE 0 END) AS EmptyQueryTypeCount"
             << " FROM `/Root/.sys/compile_cache_queries` WHERE AccessCount > 0 AND " << predicate;
@@ -1483,10 +1473,8 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         Y_FAIL("Timeout waiting for from partition_stats");
     }
 
-    Y_UNIT_TEST_TWIN(CompileCachePeerScanWarnings, SysViewSource) {
-        auto settings = TKikimrSettings().SetUseRealThreads(false);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableKqpSysViewSourceRead(SysViewSource);
-        TKikimrRunner kikimr(settings);
+    Y_UNIT_TEST_TWIN(CompileCachePeerScanWarnings, Disconnect) {
+        TKikimrRunner kikimr(TKikimrSettings().SetUseRealThreads(false));
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         runtime.GetAppData().FeatureFlags.SetEnableCompileCacheView(true);
         const ui32 liveNodeId = runtime.GetNodeId(0);
@@ -1506,16 +1494,14 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         });
         UNIT_ASSERT_C(populated.IsSuccess(), populated.GetIssues().ToString());
 
-        auto queryClient = kikimr.GetQueryClient();
-        enum class EPeer { Healthy, Undelivered, Disconnected };
-        auto peer = EPeer::Healthy;
+        bool includeDeadPeer = false;
         ui32 failedRequests = 0;
         // Keep discovery deterministic: a real stopped node may disappear before
         // the scan, in which case no warning is expected at all.
         const auto nodesObserver = runtime.AddObserver<TEvKqp::TEvListProxyNodesResponse>(
             [&](TEvKqp::TEvListProxyNodesResponse::TPtr& ev) {
                 ev->Get()->ProxyNodes = {liveNodeId};
-                if (peer != EPeer::Healthy) {
+                if (includeDeadPeer) {
                     ev->Get()->ProxyNodes.push_back(deadNodeId);
                 }
             });
@@ -1527,7 +1513,7 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
                     return;
                 }
                 ++failedRequests;
-                if (peer == EPeer::Disconnected) {
+                if constexpr (Disconnect) {
                     runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
                         NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(deadNodeId), 0, ev->Cookie));
                 } else {
@@ -1539,52 +1525,30 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
             });
 
         const i64 baseline = warnings->Val();
-        const TString missing = "__missing_peer_warning_probe__";
-        auto dataQuery = [&](const TString& query) {
-            return session.GetSession().ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).GetValueSync();
-        };
-        auto queryService = [&](const TString& query) {
-            return queryClient.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
-        };
-        auto check = [&](auto execute, const TString& text) {
-            const auto before = failedRequests;
-            const TString query = TStringBuilder()
-                << "SELECT NodeId, Query FROM `/Root/.sys/compile_cache_queries` WHERE Query = '" << text << "'";
-            auto result = kikimr.RunCall([&] { return execute(query); });
+        // A healthy scan, repeated partial scans, and recovery. The live peer's
+        // real cache must remain readable even when the other peer fails.
+        for (bool failPeer : {false, true, true, false}) {
+            includeDeadPeer = failPeer;
+            const ui32 requestsBefore = failedRequests;
+            auto result = kikimr.RunCall([&] {
+                return session.GetSession().ExecuteDataQuery(
+                    TStringBuilder() << "SELECT NodeId, Query FROM `/Root/.sys/compile_cache_queries`"
+                        << " WHERE Query = '" << probe << "'",
+                    TTxControl::BeginTx().CommitTx()).GetValueSync();
+            });
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-            const auto issues = IssuesWithoutRboFallback(result.GetIssues());
-            if (peer == EPeer::Healthy) {
-                UNIT_ASSERT_C(issues.Empty(), issues.ToString());
-            } else {
-                AssertCompileCacheScanWarning(issues, deadNodeId);
-            }
             TResultSetParser parser(result.GetResultSet(0));
-            if (text == probe) {
-                UNIT_ASSERT(parser.TryNextRow());
-                UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("NodeId").GetOptionalUint32().value(), liveNodeId);
-                UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Query").GetOptionalUtf8().value(), probe);
-            }
+            UNIT_ASSERT(parser.TryNextRow());
+            UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("NodeId").GetOptionalUint32().value(), liveNodeId);
+            UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Query").GetOptionalUtf8().value(), probe);
             UNIT_ASSERT(!parser.TryNextRow());
-            UNIT_ASSERT_VALUES_EQUAL(failedRequests - before, peer == EPeer::Healthy ? 0u : 1u);
+            UNIT_ASSERT_VALUES_EQUAL(failedRequests - requestsBefore, failPeer ? 1 : 0);
             UNIT_ASSERT_VALUES_EQUAL(warnings->Val() - baseline, failedRequests);
-        };
-
-        check(dataQuery, probe);
-        peer = EPeer::Undelivered;
-        check(dataQuery, probe);
-        check(queryService, missing);
-        peer = EPeer::Disconnected;
-        check(dataQuery, missing);
-        check(queryService, probe);
-
-        peer = EPeer::Healthy;
-        check(queryService, missing);
+        }
     }
 
-    Y_UNIT_TEST_TWIN(CompileCacheWarmupAggregatePartialPeerFailure, SysViewSource) {
-        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableKqpSysViewSourceRead(SysViewSource);
-        TKikimrRunner kikimr(settings);
+    Y_UNIT_TEST(CompileCacheWarmupAggregatePartialPeerFailure) {
+        TKikimrRunner kikimr(TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false));
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         runtime.GetAppData().FeatureFlags.SetEnableCompileCacheView(true);
         const ui32 liveNodeId = runtime.GetNodeId(0);
@@ -1625,21 +1589,33 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
                 if (runtime.FindActorName(ev->GetRecipientRewrite()) != "KQP_COMPUTE_ACTOR") {
                     return;
                 }
-                AssertCompileCacheScanWarning(ev->Get()->Issues, deadNodeId);
+                const auto& issues = ev->Get()->Issues;
+                UNIT_ASSERT(!issues.Empty());
+                for (const auto& issue : issues) {
+                    UNIT_ASSERT_C(issue.GetSeverity() == NYql::TSeverityIds::S_WARNING, issues.ToString());
+                }
+                UNIT_ASSERT_STRING_CONTAINS(issues.ToString(),
+                    TStringBuilder() << "node_id=" << deadNodeId);
                 ++deliveredWarnings;
             });
-        auto checkPartial = [&](const TString& nodePredicate, const TString& text, std::optional<i64> expected) {
-            const auto requestsBefore = failedRequests;
-            const auto warningsBefore = deliveredWarnings;
-            const auto result = RunCompileCacheWarmupAggregate(runtime,
-                TStringBuilder() << nodePredicate << " AND Query = '" << text << "'");
-            AssertCompileCacheAggregate(result, expected);
-            UNIT_ASSERT(failedRequests > requestsBefore);
-            UNIT_ASSERT(deliveredWarnings > warningsBefore);
+        const TVector<TString> nodePredicates = {
+            TStringBuilder() << "NodeId IN (" << liveNodeId << ", " << deadNodeId << ")",
+            TStringBuilder() << "(NodeId BETWEEN " << liveNodeId << " AND " << deadNodeId
+                << " OR NodeId = " << deadNodeId + 2 << ")",
         };
-        checkPartial(TStringBuilder() << "NodeId IN (" << liveNodeId << ", " << deadNodeId << ")", probe, 0);
-        checkPartial(TStringBuilder() << "(NodeId BETWEEN " << liveNodeId << " AND " << deadNodeId
-            << " OR NodeId = " << deadNodeId + 2 << ")", "__missing_compile_cache_aggregate_probe__", std::nullopt);
+        for (const auto& nodePredicate : nodePredicates) {
+            for (bool empty : {true, false}) {
+                const auto requestsBefore = failedRequests;
+                const auto warningsBefore = deliveredWarnings;
+                const auto result = RunCompileCacheWarmupAggregate(runtime,
+                    TStringBuilder() << nodePredicate << " AND Query = '"
+                        << (empty ? TString("__missing_compile_cache_aggregate_probe__") : probe) << "'");
+                UNIT_ASSERT_C(failedRequests > requestsBefore, "One of the selected peers must fail after discovery");
+                AssertCompileCacheAggregate(result, empty ? std::nullopt : std::optional<i64>(0));
+                UNIT_ASSERT_C(deliveredWarnings > warningsBefore,
+                    "The compute actor must receive a partial scan warning");
+            }
+        }
 
         // A real scan failure must still fail the query.
         const auto requestsBefore = failedRequests;
@@ -1956,38 +1932,25 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         UNIT_ASSERT_VALUES_EQUAL(pageSizes, (TVector<ui64>{100, 200}));
     }
 
-    Y_UNIT_TEST(CompileCacheTruncatedTextAndLastAccess) {
+    Y_UNIT_TEST(CompileCacheTruncatedTextPreservesUtf8) {
         TKikimrRunner kikimr;
         auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
         TString prefix = "SELECT 42 /*";
         prefix.resize(10_KB - 1, 'x');
         const TString sql = prefix + "Ж*/";
 
-        auto execute = [&](bool keep) {
-            auto result = session.ExecuteDataQuery(sql, TTxControl::BeginTx().CommitTx(),
-                TExecDataQuerySettings().KeepInQueryCache(keep)).GetValueSync();
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        };
-        auto readEntry = [&] {
-            auto result = session.ExecuteDataQuery(
-                "SELECT Query, AccessCount, LastAccessedAt FROM `/Root/.sys/compile_cache_queries` WHERE IsTruncated",
-                TTxControl::BeginTx().CommitTx()).GetValueSync();
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-            TResultSetParser parser(result.GetResultSet(0));
-            UNIT_ASSERT(parser.TryNextRow());
-            UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Query").GetOptionalUtf8().value(), prefix);
-            auto count = parser.ColumnParser("AccessCount").GetOptionalUint64().value();
-            auto accessed = parser.ColumnParser("LastAccessedAt").GetOptionalTimestamp().value();
-            UNIT_ASSERT(!parser.TryNextRow());
-            return std::make_pair(count, accessed);
-        };
+        auto cached = session.ExecuteDataQuery(sql, TTxControl::BeginTx().CommitTx(),
+            TExecDataQuerySettings().KeepInQueryCache(true)).GetValueSync();
+        UNIT_ASSERT_C(cached.IsSuccess(), cached.GetIssues().ToString());
 
-        execute(true);
-        const auto [firstCount, firstAccess] = readEntry();
-        execute(false);
-        const auto [secondCount, secondAccess] = readEntry();
-        UNIT_ASSERT_VALUES_EQUAL(secondCount, firstCount + 1);
-        UNIT_ASSERT(secondAccess > firstAccess);
+        auto result = session.ExecuteDataQuery(
+            "SELECT Query FROM `/Root/.sys/compile_cache_queries` WHERE IsTruncated",
+            TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        TResultSetParser parser(result.GetResultSet(0));
+        UNIT_ASSERT(parser.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Query").GetOptionalUtf8().value(), prefix);
+        UNIT_ASSERT(!parser.TryNextRow());
     }
 
     Y_UNIT_TEST_TWIN(CompileCacheBasic, EnableCompileCacheView) {

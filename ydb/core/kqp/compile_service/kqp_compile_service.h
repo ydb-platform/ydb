@@ -40,7 +40,6 @@ enum class EWarmupAttributionMode {
     None,    // no side effects, no counters
     Client,  // consume pending mark on hit (+inc hit/miss counters)
     Warmup,  // mark uid on hit (validation), nothing else
-    ClientHitOnly, // the session forwards a miss to the compile service for a second lookup
 };
 
 // Metadata retained for a resumable query, independently of its optimizer graph.

@@ -931,7 +931,7 @@ public:
     EWarmupAttributionMode QuickPathWarmupAttribution() const {
         return QueryState->IsWarmupCompilation_
             ? EWarmupAttributionMode::Warmup
-            : EWarmupAttributionMode::ClientHitOnly;
+            : EWarmupAttributionMode::Client;
     }
 
     void CompileQuery() {

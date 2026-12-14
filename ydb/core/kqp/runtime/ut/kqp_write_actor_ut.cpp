@@ -2278,6 +2278,23 @@ Y_UNIT_TEST_SUITE(KqpBufferWrite) {
         UNIT_ASSERT(planner.IsEmpty());
     }
 
+    Y_UNIT_TEST(SamePriorityProducersWaitForPath) {
+        TWriteTasksPlanner planner;
+        TCookies cookies;
+        const TPathId table(1, 1);
+        for (ui64 i = 0; i < 3; ++i) {
+            planner.AddTask(i, 1, 0, {table});
+            planner.StartUnblockedTasks(cookies);
+            UNIT_ASSERT_EQUAL(cookies, (i == 0 ? TCookies{0} : TCookies{}));
+        }
+        for (ui64 i = 0; i < 3; ++i) {
+            planner.ReleaseTask(i);
+            planner.StartUnblockedTasks(cookies);
+            UNIT_ASSERT_EQUAL(cookies, (i + 1 < 3 ? TCookies{i + 1} : TCookies{}));
+        }
+        UNIT_ASSERT(planner.IsEmpty());
+    }
+
     Y_UNIT_TEST(NextExecutorCanArriveOutOfOrderBeforePreviousTasksFinish) {
         TWriteTasksPlanner planner;
         TCookies cookies;

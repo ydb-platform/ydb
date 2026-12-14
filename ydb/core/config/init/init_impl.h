@@ -146,21 +146,7 @@ using TAccessors = std::tuple<
         TProto* (NKikimrConfig::TAppConfig::*)()
     >;
 
-inline bool ReadConfigPartFromFile(TConfigRefs refs, const char* optname, google::protobuf::Message* config) {
-    const TString path = refs.ProtoConfigFileProvider.Get(optname);
-    const TString protoString = refs.ProtoConfigFileProvider.GetProtoFromFile(path, refs.ErrorCollector);
-    TString parseError;
-    if (!ParsePBFromString(protoString, config, &parseError)) {
-        TStringBuilder message;
-        message << "Failed to parse protobuf file " << path.Quote();
-        if (parseError) {
-            message << ": " << parseError;
-        }
-        refs.ErrorCollector.Fatal(message, "YDBE-10024");
-        return false;
-    }
-    return true;
-}
+bool ReadConfigPartFromFile(TConfigRefs refs, const char* optname, google::protobuf::Message* config);
 
 template <class TFieldTag>
 auto MutableConfigPart(

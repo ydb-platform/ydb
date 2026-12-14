@@ -778,22 +778,31 @@ void AddProtoConfigOptions(IProtoConfigFileProvider& out) {
     }
 }
 
+static bool ReadProtoConfigFile(IProtoConfigFileProvider& provider, IErrorCollector& errorCollector,
+        const TString& path, google::protobuf::Message* config) {
+    const TString protoString = provider.GetProtoFromFile(path, errorCollector);
+    TString parseError;
+    if (!ParsePBFromString(protoString, config, &parseError)) {
+        TStringBuilder message;
+        message << "Failed to parse protobuf file " << path.Quote();
+        if (parseError) {
+            message << ": " << parseError;
+        }
+        errorCollector.Fatal(message, "YDBE-10024");
+        return false;
+    }
+    return true;
+}
+
+bool ReadConfigPartFromFile(TConfigRefs refs, const char* optname, google::protobuf::Message* config) {
+    const TString path = refs.ProtoConfigFileProvider.Get(optname);
+    return ReadProtoConfigFile(refs.ProtoConfigFileProvider, refs.ErrorCollector, path, config);
+}
+
 void LoadBootstrapConfig(IProtoConfigFileProvider& protoConfigFileProvider, IErrorCollector& errorCollector, TVector<TString> configFiles, NKikimrConfig::TAppConfig& out) {
     for (const TString& path : configFiles) {
         NKikimrConfig::TAppConfig parsedConfig;
-        const TString protoString = protoConfigFileProvider.GetProtoFromFile(path, errorCollector);
-        /*
-         * FIXME: if (ErrorCollector.HasFatal()) { return; }
-         */
-        TString parseError;
-        const bool result = ParsePBFromString(protoString, &parsedConfig, &parseError);
-        if (!result) {
-            TStringBuilder message;
-            message << "Failed to parse protobuf file " << path.Quote();
-            if (parseError) {
-                message << ": " << parseError;
-            }
-            errorCollector.Fatal(message, "YDBE-10024");
+        if (!ReadProtoConfigFile(protoConfigFileProvider, errorCollector, path, &parsedConfig)) {
             return;
         }
         out.MergeFrom(parsedConfig);

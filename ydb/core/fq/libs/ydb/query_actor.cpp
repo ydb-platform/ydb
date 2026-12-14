@@ -26,7 +26,7 @@ class TQuerySession final : public NKikimr::TQueryBase {
 
 public:
     TQuerySession()
-        : NKikimr::TQueryBase(NKikimrServices::STREAMS_STORAGE_SERVICE, {}, {}, false, true) {
+        : NKikimr::TQueryBase(NKikimrServices::STREAMS_STORAGE_SERVICE, {}, {}, /* isSystemUser */ true, /* isStreamingMode */ true) {
     }
 
 private:

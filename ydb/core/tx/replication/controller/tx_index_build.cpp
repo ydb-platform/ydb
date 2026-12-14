@@ -543,7 +543,7 @@ public:
 
             Finished = true;
             if (ResultEvent->Get()->IsSuccess()) {
-                if (build.GetPhase() == TBuild::CANCELLING) {
+                if (build.GetPhase() == TBuild::CANCELLING && !ResultEvent->Get()->IndexAlreadyReady) {
                     build.SetPhase(TBuild::CANCELLED);
                     build.ClearAssignments();
                     // The implementation table was removed by CancelIndexBuild.

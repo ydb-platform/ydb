@@ -6899,6 +6899,43 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         CheckDoneWithCreatingIndexStream(true);
     }
 
+    struct TSyncIndexApplyEnv: public TTestEnv {
+        const TReplicationTestInfo Info;
+        NYdb::NTable::TTableClient Client;
+        NYdb::NTable::TSession Session;
+
+        TSyncIndexApplyEnv()
+            : TTestEnv(MakeIndexReplicationFlags())
+            , Info(StartReplication(*this, 1, "root@builtin", true, false, NKikimrSchemeOp::EIndexTypeGlobal, false,
+                Nothing(), std::make_shared<std::atomic<ui32>>(0)))
+            , Client(CreateTableClient(*this))
+            , Session(CreateTableSession(*this, Client))
+        {
+            Execute("UPSERT INTO `/Root/table1` (key, value) VALUES (1, 'before');");
+            UNIT_ASSERT_C(WaitFor([&] {
+                return Execute("SELECT key FROM `/Root/replica1` WHERE key = 1;").GetResultSet(0).RowsCount() == 1;
+            }, 600), "Destination did not receive the initial row");
+        }
+
+        NYdb::NTable::TDataQueryResult Execute(const TString& query) {
+            std::optional<NYdb::NTable::TDataQueryResult> result;
+            const auto status = Client.RetryOperationSync([&](NYdb::NTable::TSession retrySession) {
+                result.emplace(retrySession.ExecuteDataQuery(query,
+                    NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync());
+                return NYdb::TStatus(*result);
+            });
+            UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+            return std::move(*result);
+        }
+
+        THolder<TEvController::TEvAlterReplication> MakeForcedDoneRequest(ui64 txId) const {
+            auto done = MakeAlterReplicationRequest(Info, txId);
+            done->Record.MutableSwitchState()->MutableDone()->SetFailoverMode(
+                NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE);
+            return done;
+        }
+    };
+
     class TApplyIndexBuildRejector: public TActorBootstrapped<TApplyIndexBuildRejector> {
     public:
         static constexpr ui64 Rejected = 26;
@@ -6944,25 +6981,20 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
 
     Y_UNIT_TEST(ShouldFinishDoneWhenSyncIndexApplyIsRejected) {
         // given
-        TTestEnv env(MakeIndexReplicationFlags());
+        TSyncIndexApplyEnv env;
         auto& runtime = env.GetRuntime();
-        const auto info = StartReplication(env, 1, "root@builtin", true, false,
-            NKikimrSchemeOp::EIndexTypeGlobal, false);
+        const auto& info = env.Info;
         const auto pipeService = MakePipePerNodeCacheID(false);
         runtime.RegisterService(pipeService, runtime.Register(new TApplyIndexBuildRejector(
             runtime.GetLocalServiceId(pipeService), env.GetSender())));
-        auto client = CreateTableClient(env);
-        auto session = CreateTableSession(env, client);
-        AddSyncIndex(session, "/Root/table1", "by_value");
+        AddSyncIndex(env.Session, "/Root/table1", "by_value");
         const auto rejected = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(120));
         UNIT_ASSERT_C(rejected, "Replica index apply was not proposed");
         UNIT_ASSERT_VALUES_EQUAL(rejected->Get()->Tag, TApplyIndexBuildRejector::Rejected);
         UNIT_ASSERT_C(WaitFor([&] {
             return DescribeReplication(env, info)->Get()->Record.GetState().HasError();
         }), DescribeReplication(env, info)->Get()->Record.DebugString());
-        auto done = MakeAlterReplicationRequest(info, 1001);
-        done->Record.MutableSwitchState()->MutableDone()->SetFailoverMode(
-            NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE);
+        auto done = env.MakeForcedDoneRequest(1001);
 
         // when
         const auto result = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId, std::move(done));
@@ -6973,7 +7005,107 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription()
             .GetTable().TableIndexesSize(), 0);
         AssertDestinationWritable(env);
-        AddSyncIndex(session, "/Root/replica1", "after_done");
+        AddSyncIndex(env.Session, "/Root/replica1", "after_done");
+    }
+
+    class TApplyIndexBuildCompletionHolder: public TActorBootstrapped<TApplyIndexBuildCompletionHolder> {
+    public:
+        static constexpr ui64 Held = 27;
+
+        TApplyIndexBuildCompletionHolder(const TActorId& pipeCache, const TActorId& notify)
+            : PipeCache(pipeCache)
+            , Notify(notify)
+        {
+        }
+
+        void Bootstrap() {
+            Become(&TThis::StateWork);
+        }
+
+    private:
+        void Handle(TEvPipeCache::TEvForward::TPtr& ev) {
+            const auto type = ev->Get()->Ev->Type();
+            if (type == NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction::EventType) {
+                const auto& record = static_cast<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction*>(
+                    ev->Get()->Ev.Get())->Record;
+                if (record.TransactionSize() && record.GetTransaction(0).GetApplyIndexBuild().GetForReplication()) {
+                    ApplyTxId = record.GetTxId();
+                }
+            } else if (type == NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion::EventType) {
+                const auto& record = static_cast<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion*>(
+                    ev->Get()->Ev.Get())->Record;
+                if (ApplyTxId && record.GetTxId() == ApplyTxId) {
+                    Send(Notify, new TEvents::TEvWakeup(Held));
+                    return;
+                }
+            }
+
+            Send(ev->Forward(PipeCache));
+        }
+
+        STFUNC(StateWork) {
+            switch (ev->GetTypeRewrite()) {
+                hFunc(TEvPipeCache::TEvForward, Handle);
+            default:
+                Send(ev->Forward(PipeCache));
+            }
+        }
+
+        const TActorId PipeCache;
+        const TActorId Notify;
+        ui64 ApplyTxId = 0;
+    };
+
+    Y_UNIT_TEST(ShouldDetachReadyIndexWhenDoneFollowsRestartDuringIndexApply) {
+        // given
+        TSyncIndexApplyEnv env;
+        auto& runtime = env.GetRuntime();
+        const auto& info = env.Info;
+        const auto pipeService = MakePipePerNodeCacheID(false);
+        const auto pipeCache = runtime.GetLocalServiceId(pipeService);
+        runtime.RegisterService(pipeService, runtime.Register(new TApplyIndexBuildCompletionHolder(
+            pipeCache, env.GetSender())));
+        AddSyncIndex(env.Session, "/Root/table1", "by_value");
+        const auto held = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(120));
+        UNIT_ASSERT_C(held, "Replica index apply was not proposed");
+        UNIT_ASSERT_VALUES_EQUAL(held->Get()->Tag, TApplyIndexBuildCompletionHolder::Held);
+        UNIT_ASSERT_C(WaitFor([&] {
+            const auto description = env.GetDescription("/Root/replica1");
+            const auto& table = description.GetPathDescription().GetTable();
+            return table.TableIndexesSize() == 1
+                && table.GetTableIndexes(0).GetState() == NKikimrSchemeOp::EIndexStateReady;
+        }, 600), "Replica index apply did not complete");
+
+        const auto replication = DescribeReplication(env, info);
+        ui64 indexTargetId = 0;
+        for (const auto& target : replication->Get()->Record.GetTargets()) {
+            if (target.GetDstPath() == "/Root/replica1/by_value/indexImplTable") {
+                indexTargetId = target.GetId();
+            }
+        }
+        UNIT_ASSERT_C(indexTargetId, replication->Get()->Record.DebugString());
+        NKikimrMiniKQL::TResult injectedError;
+        UNIT_ASSERT_VALUES_EQUAL(LocalQuery(runtime, info.ControllerId, Sprintf(R"((
+            (let targetKey '('('ReplicationId (Uint64 '1)) '('Id (Uint64 '%lu))))
+            (let replicationKey '('('Id (Uint64 '1))))
+            (return (AsList
+                (UpdateRow 'Targets targetKey '('('DstState (Uint8 '255))))
+                (UpdateRow 'Replications replicationKey '('('State (Uint8 '255))))))
+        ))", indexTargetId), injectedError), NKikimrProto::OK);
+        runtime.RegisterService(pipeService, pipeCache);
+        UNIT_ASSERT(RestartController(env, info.ControllerId) > info.Generation);
+        UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasError());
+
+        // when
+        const auto result = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId,
+            env.MakeForcedDoneRequest(1001));
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+        AssertEventuallyDone(env, info);
+        env.Execute("UPSERT INTO `/Root/replica1` (key, value) VALUES (2, 'after_done');");
+        UNIT_ASSERT_VALUES_EQUAL(env.Execute("SELECT key FROM `/Root/replica1` VIEW by_value WHERE value = 'after_done';")
+            .GetResultSet(0).RowsCount(), 1);
     }
 
     struct TStartedWorkers {

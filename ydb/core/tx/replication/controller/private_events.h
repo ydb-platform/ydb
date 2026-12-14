@@ -262,6 +262,7 @@ struct TEvPrivate {
     {
         const ui64 DstAlterTxId;
         bool StoppedBeforeTableChange = false;
+        bool IndexAlreadyReady = false;
         TVector<TString> NotReplicatedIndexes; // source indexes of kinds that are not followed
 
         explicit TEvSchemaChangeDstAlterResult(ui64 rid, ui64 tid, ui64 dstAlterTxId,

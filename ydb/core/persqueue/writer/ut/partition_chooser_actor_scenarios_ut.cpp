@@ -164,6 +164,7 @@ private:
     }
 
     void Handle(TEvPersQueue::TEvGetPartitionIdForWrite::TPtr& ev, const TActorContext& ctx) {
+        ++PartitionIdRequests;
         auto response = MakeHolder<TEvPersQueue::TEvGetPartitionIdForWriteResponse>();
         response->Record.SetPartitionId(PqrPartitionId);
         ctx.Send(ev->Sender, response.Release());
@@ -171,6 +172,7 @@ private:
 
 public:
     ui32 PqrPartitionId = 0;
+    ui32 PartitionIdRequests = 0;
 
 private:
     NKikimrPQ::ETopicPartitionStatus Status;
@@ -967,6 +969,32 @@ Y_UNIT_TEST(OldActor_PqrRoundRobin) {
     UNIT_ASSERT_VALUES_EQUAL(result->PartitionId, 1);
 }
 
+Y_UNIT_TEST(OldActor_AbortedInsertWithEmptyRereadUsesCachedBalancerPartition) {
+    TKqpSettings settings;
+    settings.UpdateAbortsBeforeSuccess = 1;
+    // Both SELECTs return no row; migration is disabled.
+    TEnv env(/*fcc=*/false, /*mapping=*/false, settings);
+    auto config = MakeOldConfig();
+    AddPartition(config, 0);
+    AddPartition(config, 1);
+    env.SetupOld(std::move(config));
+
+    auto* balancer = new TTabletMock();
+    balancer->PqrPartitionId = 1;
+    env.RegisterBalancer(balancer);
+
+    env.StartOld("new-source");
+    auto result = env.WaitResult();
+    UNIT_ASSERT(result);
+    UNIT_ASSERT_VALUES_EQUAL(result->PartitionId, 1);
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->SelectRequests, 2);
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->UpdateRequests, 2);
+    UNIT_ASSERT_VALUES_EQUAL(balancer->PartitionIdRequests, 1);
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.size(), 4);
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries[1].Partition, 1);
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries[3].Partition, 1);
+}
+
 Y_UNIT_TEST(OldActor_PqrPipeFail) {
     TEnv env(/*fcc=*/false, /*mapping=*/false);
     auto config = MakeOldConfig();
@@ -1390,6 +1418,33 @@ Y_UNIT_TEST(MigrationPhase1_SplitPersistsSharedBindingBeforeLocal) {
             UNIT_ASSERT_VALUES_EQUAL(shared.CreateTime, 1);
             UNIT_ASSERT_VALUES_EQUAL(shared.Tx, localHit ? "" : "/Root/shared-tx");
         }
+    }
+}
+
+Y_UNIT_TEST(MigrationPhase1_RejectsInactivePreferredParentBeforeReadingMapping) {
+    for (bool localHit : {false, true}) {
+        TKqpSettings settings;
+        settings.Migration = true;
+        settings.SharedPartition = 0;
+        if (localHit) {
+            settings.SelectPartition = 0;
+        }
+        TEnv env(false, true, settings);
+        SetupMigration(env, true);
+        auto config = env.Config;
+        config.ClearPartitions();
+        AddPartition(config, 0, {}, {}, {1, 2}, NKikimrPQ::ETopicPartitionStatus::Inactive);
+        AddPartition(config, 1, {}, "M");
+        AddPartition(config, 2, "M", {});
+        env.SetupSm(std::move(config));
+
+        env.StartSm("source", 0);
+        auto error = env.WaitError();
+        UNIT_ASSERT(error);
+        UNIT_ASSERT_VALUES_EQUAL(error->Code, ErrorCode::WRITE_ERROR_PARTITION_INACTIVE);
+        UNIT_ASSERT_VALUES_EQUAL(env.Kqp->CreateSessionRequests, 0);
+        UNIT_ASSERT(env.Kqp->Queries.empty());
+        UNIT_ASSERT(env.Acl->Requests.empty());
     }
 }
 

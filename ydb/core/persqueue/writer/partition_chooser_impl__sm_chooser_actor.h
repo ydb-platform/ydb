@@ -35,6 +35,9 @@ public:
         BoundaryPartition = ChoosePartitionSync();
 
         if (TThis::MigrationEnabled) {
+            if (!BoundaryPartition) {
+                return TThis::ReplyError(TThis::PreferedPartition ? ErrorCode::WRITE_ERROR_PARTITION_INACTIVE : ErrorCode::INITIALIZING, "A partition not choosed", ctx);
+            }
             TThis::InitTable(ctx);
         } else if (TThis::SourceId) {
             GetOwnershipFast(ctx);

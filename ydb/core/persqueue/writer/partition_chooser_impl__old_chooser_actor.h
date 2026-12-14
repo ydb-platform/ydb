@@ -60,6 +60,7 @@ private:
 
         if (PQRBHelper.PartitionId()) {
             PartitionId = PQRBHelper.PartitionId();
+            TThis::Partition = TThis::Chooser->GetPartition(PartitionId.value());
             OnPartitionChosen(ctx);
         } else {
             PQRBHelper.SendRequest(ctx);

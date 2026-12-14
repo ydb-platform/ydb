@@ -415,7 +415,12 @@ protected:
 
         if (record.GetYdbStatus() == Ydb::StatusIds::ABORTED) {
             if (!PartitionPersisted) {
-                RestartSelection(ctx);
+                if (MigrationEnabled) {
+                    RestartSelection(ctx);
+                } else {
+                    TableHelper.CloseKqpSession(ctx);
+                    StartKqpSession(ctx);
+                }
             } else if (MigrationEnabled) {
                 MigrationAccessTime.reset();
                 StartIdle();

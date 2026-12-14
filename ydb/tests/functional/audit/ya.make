@@ -33,6 +33,7 @@ PEERDIR(
     ydb/tests/library/fixtures
     ydb/tests/oss/ydb_sdk_import
     ydb/public/sdk/python
+    yql/essentials/public/issue/protos
 )
 
 IF (SANITIZER_TYPE)

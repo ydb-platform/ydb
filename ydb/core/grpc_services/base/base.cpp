@@ -10,19 +10,27 @@ namespace NKikimr::NGRpcService {
 namespace {
 
 // Prefer the innermost coded error over the context that wraps it.
+struct TErrorCodeSelector {
+    NYql::TIssueCode Code = NYql::DEFAULT_ERROR;
+    size_t Depth = 0;
+
+    void Consider(NYql::TIssueCode code, ui32 severity, size_t depth) {
+        if (severity <= NYql::TSeverityIds::S_ERROR && code != NYql::DEFAULT_ERROR
+            && (Code == NYql::DEFAULT_ERROR || depth > Depth)) {
+            Code = code;
+            Depth = depth;
+        }
+    }
+};
+
 NYql::TIssueCode GetAuditIssueCode(const NYql::TIssues& issues) {
-    NYql::TIssueCode code = NYql::DEFAULT_ERROR;
-    ui16 depth = 0;
+    TErrorCodeSelector selector;
     for (const auto& issue : issues) {
         NYql::WalkThroughIssues(issue, /*leafOnly=*/false, [&](const NYql::TIssue& current, ui16 level) {
-            if (current.GetSeverity() <= NYql::TSeverityIds::S_ERROR && current.GetCode() != NYql::DEFAULT_ERROR
-                && (code == NYql::DEFAULT_ERROR || level > depth)) {
-                code = current.GetCode();
-                depth = level;
-            }
+            selector.Consider(current.GetCode(), current.GetSeverity(), level);
         });
     }
-    return code;
+    return selector.Code;
 }
 
 TString AuditIssueName(NYql::TIssueCode code) {
@@ -40,9 +48,29 @@ TString AuditIssueName(NYql::TIssueCode code) {
 
 } // namespace
 
-void TAuditIssue::Capture(const NYql::TIssues& issues) {
-    if (const auto code = GetAuditIssueCode(issues)) {
-        Code = code;
+void TAuditIssue::Capture(const TMessages& issues) {
+    // Visit the protobuf in place, keeping only one cursor per nesting level.
+    struct TCursor {
+        const TMessages* Issues;
+        int Next = 0;
+    };
+    TErrorCodeSelector selector;
+    TStackVec<TCursor, 8> stack;
+    stack.push_back({&issues});
+    while (!stack.empty()) {
+        auto& cursor = stack.back();
+        if (cursor.Next == cursor.Issues->size()) {
+            stack.pop_back();
+            continue;
+        }
+        const auto& issue = cursor.Issues->Get(cursor.Next++);
+        selector.Consider(issue.issue_code(), issue.severity(), stack.size());
+        if (!issue.issues().empty()) {
+            stack.push_back({&issue.issues()});
+        }
+    }
+    if (selector.Code != NYql::DEFAULT_ERROR) {
+        Code = selector.Code;
     }
 }
 

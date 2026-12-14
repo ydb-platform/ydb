@@ -167,7 +167,7 @@ Y_UNIT_TEST_SUITE(GrpcCompletionAudit) {
         UNIT_ASSERT_VALUES_EQUAL(audit.Reason(), "OVERLOADED");
     }
 
-    Y_UNIT_TEST_TWIN(SerializedStreamPreservesIssueCodeAndCompletesOnce, UseRope) {
+    Y_UNIT_TEST(SerializedStreamPreservesIssueCodeAndCompletesOnce) {
         for (const auto flag : {IRequestCtx::EStreamCtrl::CONT, IRequestCtx::EStreamCtrl::FINISH}) {
             auto ctx = MakeIntrusive<TTestContext<TStreamRequest>>(true);
             TStreamRequest request(ctx.Get(), [](std::unique_ptr<IRequestNoOpCtx>, const IFacilityProvider&) {});
@@ -176,13 +176,7 @@ Y_UNIT_TEST_SUITE(GrpcCompletionAudit) {
             Ydb::Table::ReadTableResponse response;
             response.set_status(Ydb::StatusIds::SCHEME_ERROR);
             response.add_issues()->set_issue_code(NYql::TIssuesIds::KIKIMR_SCHEME_ERROR);
-            TString serialized;
-            UNIT_ASSERT(response.SerializeToString(&serialized));
-            if (UseRope) {
-                request.SendSerializedResult(TRope(std::move(serialized)), response.status(), flag);
-            } else {
-                request.SendSerializedResult(std::move(serialized), response.status(), flag);
-            }
+            request.SendStreamResponse(response, flag);
             UNIT_ASSERT_VALUES_EQUAL(audit.Count, flag == IRequestCtx::EStreamCtrl::FINISH ? 1 : 0);
             request.FinishStream(response.status());
             UNIT_ASSERT_VALUES_EQUAL(audit.Count, 1);
@@ -204,7 +198,7 @@ Y_UNIT_TEST_SUITE(GrpcCompletionAudit) {
         UNIT_ASSERT_VALUES_EQUAL(audit.Reason(), "KIKIMR_SCHEME_ERROR");
     }
 
-    Y_UNIT_TEST(SerializedUnaryPreservesIssueCode) {
+    Y_UNIT_TEST_TWIN(SerializedUnaryUsesRaisedIssueCode, UseRope) {
         auto ctx = MakeIntrusive<TTestContext<TOperationRequest>>();
         TOperationRequest request(ctx.Get(), [](std::unique_ptr<IRequestOpCtx>, const IFacilityProvider&) {});
         TAuditCapture audit;
@@ -213,10 +207,17 @@ Y_UNIT_TEST_SUITE(GrpcCompletionAudit) {
         auto* operation = response.mutable_operation();
         operation->set_ready(true);
         operation->set_status(Ydb::StatusIds::SCHEME_ERROR);
-        operation->add_issues()->set_issue_code(NKikimrIssues::TIssuesIds::PATH_NOT_EXIST);
+        NYql::TIssue issue("Parent directory does not exist");
+        issue.SetCode(NKikimrIssues::TIssuesIds::PATH_NOT_EXIST, NYql::TSeverityIds::S_ERROR);
+        request.RaiseIssue(issue);
+        NYql::IssueToMessage(issue, operation->add_issues());
         TString serialized;
         UNIT_ASSERT(response.SerializeToString(&serialized));
-        request.SendSerializedResult(std::move(serialized), operation->status());
+        if (UseRope) {
+            request.SendSerializedResult(TRope(std::move(serialized)), operation->status());
+        } else {
+            request.SendSerializedResult(std::move(serialized), operation->status());
+        }
         UNIT_ASSERT_VALUES_EQUAL(audit.Count, 1);
         UNIT_ASSERT_VALUES_EQUAL(audit.Reason(), "PATH_NOT_EXIST");
     }
@@ -262,6 +263,23 @@ Y_UNIT_TEST_SUITE(GrpcCompletionAudit) {
         TAuditLogParts parts;
         issue.AddReason(parts, Ydb::StatusIds::UNAVAILABLE, manager);
         UNIT_ASSERT_VALUES_EQUAL(parts.at("reason"), "UNAVAILABLE");
+    }
+
+    Y_UNIT_TEST(DeepIssueTreePreservesFirstInnermostError) {
+        Ydb::Table::ReadTableResponse response;
+        auto* current = response.add_issues();
+        for (ui32 i = 0; i < 16; ++i) {
+            current->set_issue_code(NYql::TIssuesIds::CORE_EXEC);
+            current = current->add_issues();
+        }
+        current->add_issues()->set_issue_code(NYql::TIssuesIds::KIKIMR_BAD_COLUMN_TYPE);
+        current->add_issues()->set_issue_code(NYql::TIssuesIds::KIKIMR_SCHEME_ERROR);
+        TAuditIssue issue;
+        issue.CaptureResponse(response);
+        NYql::TIssueManager manager;
+        TAuditLogParts parts;
+        issue.AddReason(parts, Ydb::StatusIds::SCHEME_ERROR, manager);
+        UNIT_ASSERT_VALUES_EQUAL(parts.at("reason"), "KIKIMR_BAD_COLUMN_TYPE");
     }
 
     Y_UNIT_TEST(SuccessHasNoReason) {

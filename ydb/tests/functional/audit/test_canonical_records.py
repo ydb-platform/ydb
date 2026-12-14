@@ -17,6 +17,7 @@ from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
 from ydb.public.api.protos.ydb_table_pb2 import BulkUpsertRequest
 from ydb.tests.library.clients.kikimr_bridge_client import BridgeClient
 from ydb.tests.library.harness.util import LogLevels
+from yql.essentials.public.issue.protos.issue_id_pb2 import TIssuesIds
 
 import http_helpers
 from helpers import (
@@ -260,18 +261,20 @@ def test_query_error_does_not_log_parameters(ydb_cluster):
     marker = 'private-query-parameter'
     capture = CanonicalCaptureAuditFileOutput(ydb_cluster.config.audit_file_path, ['grpc-proxy'])
     with Driver(DriverConfig(cluster_endpoint(ydb_cluster), DATABASE, auth_token=TOKEN)) as driver:
-        with QuerySessionPool(driver) as pool, capture:
-            with pytest.raises(PreconditionFailed, match=marker):
+        with capture, QuerySessionPool(driver) as pool:
+            with pytest.raises(PreconditionFailed, match=marker) as error:
                 pool.execute_with_retries(query, parameters={'$message': (marker, PrimitiveType.Utf8.proto)})
 
-    _assert_safe_error(capture, 'ExecuteQueryRequest', 'PRECONDITION_FAILED', marker)
+    issue = next(issue for issue in error.value.issues if marker in issue.message)
+    reason = TIssuesIds.EIssueCode.Name(issue.issue_code) if issue.issue_code else 'PRECONDITION_FAILED'
+    _assert_safe_error(capture, 'ExecuteQueryRequest', reason, marker)
 
 
 def test_scheme_query_error_does_not_log_password(ydb_cluster):
     marker = 'privatePassMarker'
     capture = CanonicalCaptureAuditFileOutput(ydb_cluster.config.audit_file_path, ['grpc-proxy'])
     with Driver(DriverConfig(cluster_endpoint(ydb_cluster), DATABASE, auth_token=TOKEN)) as driver:
-        with SessionPool(driver) as pool, capture:
+        with capture, SessionPool(driver) as pool:
             with pytest.raises(GenericError, match=marker):
                 pool.retry_operation_sync(lambda session: session.execute_scheme(f'CREATE USER user1 PASSWORD {marker};'))
 
@@ -290,7 +293,7 @@ def test_bulk_upsert_error_does_not_log_csv_cell(ydb_cluster):
     request.csv_settings.header = True
     metadata = (('x-ydb-database', DATABASE), ('x-ydb-auth-ticket', TOKEN))
     capture = CanonicalCaptureAuditFileOutput(ydb_cluster.config.audit_file_path, ['grpc-proxy'])
-    with grpc.insecure_channel(endpoint) as channel, capture:
+    with capture, grpc.insecure_channel(endpoint) as channel:
         response = TableServiceStub(channel).BulkUpsert(request, metadata=metadata, timeout=10)
         assert response.operation.status == StatusIds.BAD_REQUEST
         assert any(marker in issue.message for issue in response.operation.issues)

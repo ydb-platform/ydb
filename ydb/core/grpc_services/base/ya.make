@@ -10,6 +10,7 @@ SRCS(
 )
 
 PEERDIR(
+    library/cpp/containers/stack_vector
     ydb/core/audit
     ydb/core/path_aliasing
     ydb/library/grpc/server

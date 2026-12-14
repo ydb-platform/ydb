@@ -62,15 +62,6 @@ static void NullSerializeReadTableResponse(const TString& input, Ydb::StatusIds:
     Y_PROTOBUF_SUPPRESS_NODISCARD readTableResponse.SerializeToString(output);
 }
 
-static void NullSerializeReadTableResponse(const google::protobuf::RepeatedPtrField<TYdbIssueMessageType>& message, Ydb::StatusIds::StatusCode status, TString* output) {
-    Ydb::Impl::ReadTableResponse readTableResponse;
-    readTableResponse.set_status(status);
-    if (!message.empty()) {
-        readTableResponse.mutable_issues()->CopyFrom(message);
-    }
-    Y_PROTOBUF_SUPPRESS_NODISCARD readTableResponse.SerializeToString(output);
-}
-
 class TReadTableRPC : public TActorBootstrapped<TReadTableRPC> {
     enum EWakeupTag : ui64 {
         RlSendAllowed = 1,
@@ -524,9 +515,10 @@ private:
                          const TActorContext& ctx) {
         // Skip sending empty result in case of success status - simplify client logic
         if (status != Ydb::StatusIds::SUCCESS) {
-            TString out;
-            NullSerializeReadTableResponse(message, status, &out);
-            Request_->SendSerializedResult(std::move(out), status);
+            Ydb::Impl::ReadTableResponse response;
+            response.set_status(status);
+            response.mutable_issues()->CopyFrom(message);
+            Request_->SendStreamResponse(response);
         }
         Request_->FinishStream(status);
         YDB_LOG_NOTICE_CTX(ctx, "Finish grpc stream",

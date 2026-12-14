@@ -63,22 +63,22 @@ using TYdbIssueMessageType = Ydb::Issue::IssueMessage;
 
 class TAuditIssue {
 public:
+    using TMessages = google::protobuf::RepeatedPtrField<TYdbIssueMessageType>;
+
+    void Capture(const TMessages& issues);
+
     template <typename TResponse>
     void CaptureResponse(const TResponse& response) {
-        NYql::TIssues issues;
         if constexpr (requires { response.operation().issues(); }) {
-            NYql::IssuesFromMessage(response.operation().issues(), issues);
+            Capture(response.operation().issues());
         } else if constexpr (requires { response.issues(); }) {
-            NYql::IssuesFromMessage(response.issues(), issues);
+            Capture(response.issues());
         }
-        Capture(issues);
     }
 
     void AddReason(TAuditLogParts& parts, Ydb::StatusIds::StatusCode status, NYql::TIssueManager& manager) const;
 
 private:
-    void Capture(const NYql::TIssues& issues);
-
     NYql::TIssueCode Code = NYql::DEFAULT_ERROR;
 };
 
@@ -608,6 +608,17 @@ public:
     virtual void SetStreamingNotify(NYdbGrpc::IRequestContextBase::TOnNextReply&& cb) = 0;
     virtual void FinishStream(ui32 status) = 0;
 
+    // Streaming RPCs still have typed issues here. Do not decode the wire payload for audit.
+    template <typename TResponse>
+    void SendStreamResponse(const TResponse& response, EStreamCtrl flag = EStreamCtrl::CONT) {
+        if (response.status() != Ydb::StatusIds::SUCCESS) {
+            CaptureAuditIssues(response.issues());
+        }
+        TString data;
+        Y_PROTOBUF_SUPPRESS_NODISCARD response.SerializeToString(&data);
+        SendSerializedResult(std::move(data), response.status(), flag);
+    }
+
     virtual void SendSerializedResult(TString&& in, Ydb::StatusIds::StatusCode status, EStreamCtrl flag = EStreamCtrl::CONT) = 0;
     virtual void SendSerializedResult(TRope&& in, Ydb::StatusIds::StatusCode status, EStreamCtrl flag = EStreamCtrl::CONT) {
         SendSerializedResult(in.ExtractUnderlyingContainerOrCopy<TString>(), status, flag);
@@ -618,6 +629,7 @@ public:
     virtual TString GetRpcMethodName() const = 0;
 
 protected:
+    virtual void CaptureAuditIssues(const TAuditIssue::TMessages&) {}
     virtual void FinishRequest() = 0;
 };
 
@@ -1526,9 +1538,6 @@ public:
     }
 
     void SendSerializedResult(TString&& in, Ydb::StatusIds::StatusCode status, IRequestCtx::EStreamCtrl flag = IRequestCtx::EStreamCtrl::CONT) override {
-        if (AuditLogHook && status != Ydb::StatusIds::SUCCESS) {
-            CaptureSerializedAuditIssues(in);
-        }
         auto data = MakeByteBufferFromSerializedResult(std::move(in));
         if (flag == IRequestCtx::EStreamCtrl::FINISH || !Ctx_->IsStreamCall()) {
             AuditLogRequestEnd(status);
@@ -1538,9 +1547,6 @@ public:
     }
 
     void SendSerializedResult(TRope&& in, Ydb::StatusIds::StatusCode status, IRequestCtx::EStreamCtrl flag = IRequestCtx::EStreamCtrl::CONT) override {
-        if (AuditLogHook && status != Ydb::StatusIds::SUCCESS) {
-            CaptureSerializedAuditIssues(in);
-        }
         auto data = MakeByteBufferFromSerializedResult(std::move(in));
         if (flag == IRequestCtx::EStreamCtrl::FINISH || !Ctx_->IsStreamCall()) {
             AuditLogRequestEnd(status);
@@ -1702,15 +1708,10 @@ private:
         return Ctx_->Reply(resp, status);
     }
 
-    void CaptureSerializedAuditIssues(const TString& data) {
-        TResponse response;
-        if (response.ParseFromString(data)) {
-            AuditIssue.CaptureResponse(response);
+    void CaptureAuditIssues(const TAuditIssue::TMessages& issues) override {
+        if (AuditLogHook) {
+            AuditIssue.Capture(issues);
         }
-    }
-
-    void CaptureSerializedAuditIssues(const TRope& data) {
-        CaptureSerializedAuditIssues(data.ConvertToString());
     }
 
     void AuditLogRequestEnd(Ydb::StatusIds::StatusCode status) {

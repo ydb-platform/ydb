@@ -8,6 +8,12 @@
 #include <ydb/core/config/init/init.h>
 #include <ydb/core/config/validation/validators.h>
 #include <ydb/public/lib/ydb_cli/common/common.h>
+#include <ydb/public/api/grpc/ydb_config_v1.grpc.pb.h>
+#include <ydb/public/api/grpc/ydb_discovery_v1.grpc.pb.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
+
+#include <grpcpp/server.h>
+#include <grpcpp/server_builder.h>
 
 using namespace NKikimr;
 using namespace NKikimr::NConfig;
@@ -137,12 +143,12 @@ void PreFillArgs(std::vector<TString>& args, const TString& configPath) {
 
 NKikimrConfig::TAppConfig RunConfigurator(const std::vector<TString>& args, NConfig::IEnv& env,
         NConfig::INodeBrokerClient& nodeBrokerClient, NConfig::IDynConfigClient& dynConfigClient,
-        NConfig::TConfigsDispatcherInitInfo& configsDispatcherInitInfo) {
+        NConfig::TConfigsDispatcherInitInfo& configsDispatcherInitInfo,
+        std::unique_ptr<NConfig::IConfigClient> configClient = NConfig::MakeNoopConfigClient()) {
     auto errorCollector = NConfig::MakeDefaultErrorCollector();
     auto protoConfigFileProvider = NConfig::MakeDefaultProtoConfigFileProvider();
     auto configUpdateTracer = NConfig::MakeDefaultConfigUpdateTracer();
     auto memLogInit = NConfig::MakeNoopMemLogInitializer();
-    auto configClient = NConfig::MakeNoopConfigClient();
     auto logger = NConfig::MakeNoopInitLogger();
 
     NConfig::TInitialConfiguratorDependencies deps{
@@ -165,6 +171,7 @@ NKikimrConfig::TAppConfig RunConfigurator(const std::vector<TString>& args, NCon
     }
 
     NLastGetopt::TOpts opts;
+    NConfig::AddProtoConfigOptions(*protoConfigFileProvider);
     initCfg->RegisterCliOptions(opts);
     protoConfigFileProvider->RegisterCliOptions(opts);
 
@@ -227,6 +234,100 @@ Y_UNIT_TEST_SUITE(InitStructuredErrors) {
             UNIT_ASSERT_VALUES_EQUAL(*e.GetErrorCode(), "YDBE-10018");
             UNIT_ASSERT_VALUES_EQUAL(TString(e.what()), TStringBuilder() << "Seed nodes file not found: " << missingSeedNodesPath);
         }
+    }
+}
+
+Y_UNIT_TEST_SUITE(SeedNodeBootstrap) {
+    struct TDiscoveryService : Ydb::Discovery::V1::DiscoveryService::Service {
+        int Port = 0;
+
+        grpc::Status ListEndpoints(grpc::ServerContext*, const Ydb::Discovery::ListEndpointsRequest*,
+                Ydb::Discovery::ListEndpointsResponse* response) override {
+            Ydb::Discovery::ListEndpointsResult result;
+            auto* endpoint = result.add_endpoints();
+            endpoint->set_address("127.0.0.1");
+            endpoint->set_port(Port);
+            auto* op = response->mutable_operation();
+            op->set_ready(true);
+            op->set_status(Ydb::StatusIds::SUCCESS);
+            op->mutable_result()->PackFrom(result);
+            return grpc::Status::OK;
+        }
+    };
+
+    struct TConfigService : Ydb::Config::V1::ConfigService::Service {
+        std::optional<TString> ExpectedToken;
+
+        grpc::Status FetchConfig(grpc::ServerContext* ctx, const Ydb::Config::FetchConfigRequest* request,
+                Ydb::Config::FetchConfigResponse* response) override {
+            const auto& metadata = ctx->client_metadata();
+            std::optional<TString> token;
+            if (auto it = metadata.find(NYdb::YDB_AUTH_TICKET_HEADER); it != metadata.end()) {
+                token.emplace(it->second.data(), it->second.size());
+            }
+            if (token != ExpectedToken) {
+                return grpc::Status(grpc::StatusCode::UNAUTHENTICATED, "Unexpected seed node credentials");
+            }
+            if (request->seed_node_fetch_requestor().port() != 9001) {
+                return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Missing static node requestor");
+            }
+            Ydb::Config::FetchConfigResult result;
+            auto* entry = result.add_config();
+            entry->mutable_identity()->mutable_main();
+            entry->set_config(R"(
+metadata: {kind: MainConfig, cluster: test, version: 1}
+config:
+  self_management_config: {enabled: true}
+  host_configs: [{nvme: [disk1]}]
+  hosts: [{host: localhost, port: 9001}]
+  auth_config: {enable_login_authentication: false}
+)");
+            auto* op = response->mutable_operation();
+            op->set_ready(true);
+            op->set_status(Ydb::StatusIds::SUCCESS);
+            op->mutable_result()->PackFrom(result);
+            return grpc::Status::OK;
+        }
+    };
+
+    void Bootstrap(std::vector<TString> args, std::optional<TString> expectedToken) {
+        TDiscoveryService discovery;
+        TConfigService service;
+        service.ExpectedToken = expectedToken;
+        grpc::ServerBuilder builder;
+        builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &discovery.Port);
+        builder.RegisterService(&discovery);
+        builder.RegisterService(&service);
+        auto server = builder.BuildAndStart();
+        UNIT_ASSERT(server);
+
+        TTempDir configDir;
+        auto seeds = CreateConfigFile(TStringBuilder() << "- grpc://127.0.0.1:" << discovery.Port);
+        args.insert(args.begin(), {"server", "--node", "static", "--ic-port", "9001",
+            "--config-dir", configDir.Name(), "--seed-nodes", seeds.Name()});
+        TNodeBrokerClientMock nodeBroker;
+        TDynConfigClientMock console;
+        TConfigsDispatcherInitInfo dispatcher;
+        const auto config = RunConfigurator(args, *GetEnvMock(), nodeBroker, console, dispatcher, MakeDefaultConfigClient());
+        UNIT_ASSERT(!config.GetAuthConfig().GetEnableLoginAuthentication());
+        if (expectedToken) {
+            UNIT_ASSERT_VALUES_EQUAL(config.GetAuthConfig().GetNodeRegistrationToken(), *expectedToken);
+        }
+    }
+
+    Y_UNIT_TEST(StaticNodeUsesTokenFileBeforeFetchingConfig) {
+        auto file = CreateConfigFile(R"(NodeRegistrationToken: "node@builtin")");
+        Bootstrap({"--auth-token-file=" + file.Name()}, "node@builtin");
+    }
+
+    Y_UNIT_TEST(StaticNodeDoesNotSendDefaultToken) {
+        Bootstrap({}, std::nullopt);
+    }
+
+    Y_UNIT_TEST(ExplicitEmptyTokenOverridesAuthFile) {
+        auto auth = CreateConfigFile(R"(NodeRegistrationToken: "node@builtin")");
+        auto tokens = CreateConfigFile(R"(NodeRegistrationToken: "")");
+        Bootstrap({"--auth-file=" + auth.Name(), "--auth-token-file=" + tokens.Name()}, std::nullopt);
     }
 }
 

@@ -555,19 +555,18 @@ private:
         const TGrpcSslSettings& grpcSettings,
         const TString& addrs,
         const IEnv& env,
-        const std::vector<TString>& hostOptions,
-        int interconnectPort)
+        const TSeedNodeFetchSettings& settings)
     {
-        NYdb::TDriverConfig config = CreateDriverConfig(grpcSettings, addrs, env);
+        NYdb::TDriverConfig config = CreateDriverConfig(grpcSettings, addrs, env, {}, settings.NodeRegistrationToken);
 
         auto connection = NYdb::TDriver(config);
 
         auto client = NYdb::NConfig::TConfigClient(connection);
         std::vector<std::string> hostOptionsAdopted;
-        for (const TString& host : hostOptions) {
+        for (const TString& host : settings.HostOptions) {
             hostOptionsAdopted.emplace_back(host.data(), host.size());
         }
-        NYdb::NConfig::TFetchConfigResult result = client.FetchAllConfigs(hostOptionsAdopted, interconnectPort).GetValueSync();
+        NYdb::NConfig::TFetchConfigResult result = client.FetchAllConfigs(hostOptionsAdopted, settings.InterconnectPort).GetValueSync();
         connection.Stop(true);
         return result;
     }
@@ -582,8 +581,7 @@ private:
         const TVector<TString>& addrs,
         const IEnv& env,
         IInitLogger& logger,
-        const std::vector<TString>& hostOptions,
-        int interconnectPort)
+        const TSeedNodeFetchSettings& settings)
     {
         std::optional<NYdb::NConfig::TFetchConfigResult> result;
         TString sourceAddress;
@@ -591,7 +589,7 @@ private:
 
         auto attempt = [&](const TString& addr) {
             logger.Out() << "Trying to fetch config from " << addr << Endl;
-            result = TryToFetchConfig(grpcSettings, addr, env, hostOptions, interconnectPort);
+            result = TryToFetchConfig(grpcSettings, addr, env, settings);
             if (result->IsSuccess()) {
                 logger.Out() << "Success. Fetched config from " << addr << Endl;
                 sourceAddress = addr;
@@ -617,10 +615,9 @@ public:
         const TVector<TString>& addrs,
         const IEnv& env,
         IInitLogger& logger,
-        const std::vector<TString>& hostOptions,
-        int interconnectPort) const override
+        const TSeedNodeFetchSettings& settings) const override
     {
-        auto fetchResult = FetchConfigImpl(grpcSettings, addrs, env, logger, hostOptions, interconnectPort);
+        auto fetchResult = FetchConfigImpl(grpcSettings, addrs, env, logger, settings);
         return std::make_shared<TConfigResultWrapper>(std::move(fetchResult.Result), std::move(fetchResult.SourceAddress));
     }
 };

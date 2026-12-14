@@ -3266,10 +3266,8 @@ private:
             proto.SetOverlapClusters(kmeansDesc.GetSettings().overlap_clusters());
             const bool unprefixedHnsw = indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw
                 && indexDesc->KeyColumns.size() == 1;
-            // Older workers use the full-range path when they ignore the routing fields.
+            // Older workers interpret this as an unconditional full-range read.
             proto.SetFullRangeHnsw(unprefixedHnsw);
-            proto.SetHnswShardRouting(unprefixedHnsw);
-            proto.SetHnswPreciseShardRouting(unprefixedHnsw);
             proto.SetLevels(std::max<ui32>(1, kmeansDesc.GetSettings().levels()));
 
             const bool withOverlap = kmeansDesc.GetSettings().overlap_clusters() > 1;
@@ -3278,7 +3276,7 @@ private:
                 proto.SetHnswEfSearch(Config->HNSWEfSearch.Get().GetOrElse(NKikimr::NKMeans::DefaultHnswEfSearch));
             }
 
-            if (proto.GetHnswPreciseShardRouting() && proto.GetLevels() == 1) {
+            if (unprefixedHnsw && proto.GetLevels() == 1) {
                 proto.SetHnswAdaptiveProbeRatio(Config->HNSWAdaptiveProbeRatio.Get().GetOrElse(0.0));
                 proto.SetHnswAdaptiveOneProbeEfSearch(Config->HNSWAdaptiveOneProbeEfSearch.Get().GetOrElse(0));
             }

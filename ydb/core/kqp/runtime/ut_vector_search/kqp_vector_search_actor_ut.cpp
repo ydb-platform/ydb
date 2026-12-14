@@ -223,19 +223,8 @@ namespace NKikimr::NKqp {
                 return *this;
             }
 
-            TSettingsBuilder& FullRangeHnsw() {
+            TSettingsBuilder& UnprefixedHnsw() {
                 Settings.SetFullRangeHnsw(true);
-                return *this;
-            }
-
-            TSettingsBuilder& HnswShardRouting() {
-                Settings.SetHnswShardRouting(true);
-                Settings.SetFullRangeHnsw(true);
-                return *this;
-            }
-
-            TSettingsBuilder& HnswPreciseShardRouting() {
-                Settings.SetHnswPreciseShardRouting(true);
                 return *this;
             }
 
@@ -444,6 +433,7 @@ namespace NKikimr::NKqp {
             EReadKind Kind = EReadKind::Level;
             NKikimrTxDataShard::TKqpReadRangesSourceSettings Settings;
             TVector<TSerializedCellVec> KeyPoints;
+            bool ExpandToFullShards = false;
             bool PassedAway = false;
             ui32 StatsDrains = 0;
             // Read-contract violations; TSearchEnv asserts them from the test thread (see Require).
@@ -842,8 +832,8 @@ namespace NKikimr::NKqp {
                 auto factory = [this](const NKikimrTxDataShard::TKqpReadRangesSourceSettings* readSettings,
                                       TIntrusivePtr<NActors::TProtoArenaHolder>,
                                       const NActors::TActorId&,
-                                      TVector<TSerializedCellVec>&& keyPoints) {
-                    return CreateFakeRead(*readSettings, std::move(keyPoints));
+                                      TVector<TSerializedCellVec>&& keyPoints, bool expandToFullShards) {
+                    return CreateFakeRead(*readSettings, std::move(keyPoints), expandToFullShards);
                 };
 
                 auto settingsCopy = Settings;
@@ -992,11 +982,12 @@ namespace NKikimr::NKqp {
         private:
             std::pair<IDqComputeActorAsyncInput*, IActor*> CreateFakeRead(
                 const NKikimrTxDataShard::TKqpReadRangesSourceSettings& readSettings,
-                TVector<TSerializedCellVec>&& keyPoints)
+                TVector<TSerializedCellVec>&& keyPoints, bool expandToFullShards)
             {
                 auto observation = MakeIntrusive<TReadObservation>();
                 observation->Settings = readSettings;
                 observation->KeyPoints = keyPoints;
+                observation->ExpandToFullShards = expandToFullShards;
                 const TString& path = readSettings.GetTable().GetTablePath();
                 if (path == LevelTablePath) {
                     observation->Kind = EReadKind::Level;
@@ -1236,7 +1227,7 @@ namespace NKikimr::NKqp {
                 std::pair{true, false}, std::pair{true, true},
                 std::pair{false, false}, std::pair{false, true}})
             {
-                auto builder = TSettingsBuilder().FullRangeHnsw().Covered().TopK(1).EfSearch(75);
+                auto builder = TSettingsBuilder().UnprefixedHnsw().Covered().TopK(1).EfSearch(75);
                 if (followers) {
                     builder.Followers();
                 }
@@ -1250,7 +1241,7 @@ namespace NKikimr::NKqp {
                 graphSettings->set_ef_construction(64);
                 graphSettings->set_min_rows(1);
                 graphSettings->set_delta_rows(100);
-                TSearchEnv env(std::move(indexSettings));
+                TSearchEnv env(std::move(indexSettings), {.EnableHnswIndex = false});
                 env.Poll();
 
                 UNIT_ASSERT_VALUES_EQUAL(env.CreatedReads(EReadKind::Level), 0u);
@@ -1283,16 +1274,14 @@ namespace NKikimr::NKqp {
         Y_UNIT_TEST(HnswShardRoutingPreservesConsistencyAndOverlap) {
             for (const bool followers : {false, true}) {
                 for (const ui32 overlap : {1u, 3u}) {
-                    auto builder = TSettingsBuilder().HnswShardRouting().Covered().TopK(2).Overlap(overlap);
-                    builder.HnswPreciseShardRouting();
+                    auto builder = TSettingsBuilder().UnprefixedHnsw().Covered().TopK(2).Overlap(overlap);
                     if (followers) {
                         builder.Followers().InconsistentReads();
                     }
                     TSearchEnv env(builder.Build());
                     RunSingleLevel(env);
                     const auto& settings = env.ObservedRead(EReadKind::Posting)->Settings;
-                    UNIT_ASSERT(settings.GetHnswShardRouting());
-                    UNIT_ASSERT(settings.GetHnswPreciseShardRouting());
+                    UNIT_ASSERT(env.ObservedRead(EReadKind::Posting)->ExpandToFullShards);
                     UNIT_ASSERT(settings.HasRanges());
                     UNIT_ASSERT_VALUES_EQUAL(settings.GetVectorTopK().DistinctColumnsSize(), overlap > 1 ? 1u : 0u);
                     UNIT_ASSERT_VALUES_EQUAL(settings.GetUseFollowers(), followers);
@@ -1313,18 +1302,18 @@ namespace NKikimr::NKqp {
         }
 
         Y_UNIT_TEST(HnswShardRoutingFallsBackWhenHnswIsDisabled) {
-            TSearchEnv env(TSettingsBuilder().HnswShardRouting().Covered().TopK(1).Build(),
+            TSearchEnv env(TSettingsBuilder().UnprefixedHnsw().Covered().TopK(1).Build(),
                 {.EnableHnswIndex = false});
             env.Poll();
 
             UNIT_ASSERT_VALUES_EQUAL(env.CreatedReads(EReadKind::Level), 0u);
             const auto& settings = env.ObservedRead(EReadKind::Posting)->Settings;
             UNIT_ASSERT(settings.HasFullRange());
-            UNIT_ASSERT(!settings.GetHnswShardRouting());
+            UNIT_ASSERT(!env.ObservedRead(EReadKind::Posting)->ExpandToFullShards);
         }
 
         Y_UNIT_TEST(HnswAdaptiveSingleProbeKeepsLevelPushdown) {
-            TSearchEnv env(TSettingsBuilder().HnswShardRouting().HnswPreciseShardRouting()
+            TSearchEnv env(TSettingsBuilder().UnprefixedHnsw()
                 .Covered().TopK(1).LevelTop(1).EfSearch(70).EuclideanMetric().AdaptiveHnsw(1.15).Build());
             env.Poll();
 
@@ -1334,7 +1323,7 @@ namespace NKikimr::NKqp {
         }
 
         Y_UNIT_TEST(HnswShardRoutingFallsBackWithoutCentroids) {
-            TSearchEnv env(TSettingsBuilder().HnswShardRouting().Covered().TopK(1).Build());
+            TSearchEnv env(TSettingsBuilder().UnprefixedHnsw().Covered().TopK(1).Build());
             env.Poll();
             auto& level = env.Read(EReadKind::Level);
             level.Push({}, true);
@@ -1342,7 +1331,7 @@ namespace NKikimr::NKqp {
 
             const auto& settings = env.ObservedRead(EReadKind::Posting)->Settings;
             UNIT_ASSERT(settings.HasFullRange());
-            UNIT_ASSERT(!settings.GetHnswShardRouting());
+            UNIT_ASSERT(!env.ObservedRead(EReadKind::Posting)->ExpandToFullShards);
             auto& posting = env.Read(EReadKind::Posting);
             posting.Push({{ui64(7), NearVec}}, true);
             env.Wake(posting);
@@ -1358,7 +1347,7 @@ namespace NKikimr::NKqp {
             for (const bool cached : {false, true}) {
                 for (const bool followers : {false, true}) {
                     for (const double ratio : {3.9, 4.0, 4.1}) {
-                        auto builder = TSettingsBuilder().HnswShardRouting().HnswPreciseShardRouting()
+                        auto builder = TSettingsBuilder().UnprefixedHnsw()
                             .Covered().TopK(1).EfSearch(70).EuclideanMetric().AdaptiveHnsw(ratio);
                         if (followers) {
                             builder.Followers().InconsistentReads();
@@ -1372,7 +1361,7 @@ namespace NKikimr::NKqp {
         }
 
         Y_UNIT_TEST(HnswAdaptiveProbingUsesUnroundedIntegerL2) {
-            auto settings = TSettingsBuilder().HnswShardRouting().HnswPreciseShardRouting()
+            auto settings = TSettingsBuilder().UnprefixedHnsw()
                 .Covered().TopK(1).EfSearch(70).EuclideanMetric().AdaptiveHnsw(3.0).Build();
             // The true squared distances are 2 and 4. Squaring the old
             // integer distances (1 and 2) would incorrectly select one shard.
@@ -1387,7 +1376,7 @@ namespace NKikimr::NKqp {
             using TMetric = Ydb::Table::VectorIndexSettings;
             const auto check = [](TMetric::Metric metric, double ratio,
                     const TVector<std::pair<TClusterId, TString>>& children, bool reduce) {
-                auto settings = TSettingsBuilder().HnswShardRouting().HnswPreciseShardRouting()
+                auto settings = TSettingsBuilder().UnprefixedHnsw()
                     .Covered().TopK(1).EfSearch(70).AdaptiveHnsw(ratio).Build();
                 settings.MutableIndexSettings()->set_metric(metric);
                 for (const bool cached : {false, true}) {
@@ -1412,13 +1401,13 @@ namespace NKikimr::NKqp {
 
         Y_UNIT_TEST(HnswAdaptiveProbeRatioHandlesZeroAndTies) {
             for (const bool cached : {false, true}) {
-                const auto settings = TSettingsBuilder().HnswShardRouting().HnswPreciseShardRouting()
+                const auto settings = TSettingsBuilder().UnprefixedHnsw()
                     .Covered().TopK(1).EfSearch(70).EuclideanMetric().AdaptiveHnsw(1.15).Build();
                 CheckAdaptiveParents(settings, {{10, NearVec}, {11, FarVec}}, {10}, 100, cached);
                 CheckAdaptiveParents(settings, {{10, NearVec}, {11, NearVec}}, {10, 11}, 70, cached);
                 // No reduction occurred when the index supplied one centroid.
                 CheckAdaptiveParents(settings, {{10, NearVec}}, {10}, 70, cached);
-                const auto noEfOverride = TSettingsBuilder().HnswShardRouting().HnswPreciseShardRouting()
+                const auto noEfOverride = TSettingsBuilder().UnprefixedHnsw()
                     .Covered().TopK(1).EfSearch(70).EuclideanMetric().AdaptiveHnsw(1.15, 0).Build();
                 CheckAdaptiveParents(noEfOverride, {{10, NearVec}, {11, FarVec}}, {10}, 70, cached);
             }
@@ -1426,18 +1415,14 @@ namespace NKikimr::NKqp {
 
         Y_UNIT_TEST(HnswAdaptiveProbeRatioUnsupportedSettingsKeepProbes) {
             for (const bool cached : {false, true}) {
-                for (const ui32 shape : {0u, 1u, 2u, 3u, 4u}) {
-                    auto settings = TSettingsBuilder().HnswShardRouting().HnswPreciseShardRouting()
+                for (const ui32 shape : {0u, 1u, 2u, 3u}) {
+                    auto settings = TSettingsBuilder().UnprefixedHnsw()
                         .Covered().TopK(1).EfSearch(70).EuclideanMetric().AdaptiveHnsw(1.15).Build();
                     switch (shape) {
                         case 0: settings.SetHnswAdaptiveProbeRatio(0); break;
                         case 1: settings.SetHnswAdaptiveProbeRatio(std::numeric_limits<double>::quiet_NaN()); break;
                         case 2: settings.SetHnswAdaptiveProbeRatio(std::numeric_limits<double>::infinity()); break;
-                        case 3:
-                            settings.SetHnswShardRouting(false);
-                            settings.SetFullRangeHnsw(false);
-                            break;
-                        case 4: settings.SetHnswPreciseShardRouting(false); break;
+                        case 3: settings.SetFullRangeHnsw(false); break;
                     }
                     CheckAdaptiveParents(std::move(settings), {{10, NearVec}, {11, FarVec}}, {10, 11}, 70, cached);
                 }
@@ -1445,7 +1430,7 @@ namespace NKikimr::NKqp {
         }
 
         Y_UNIT_TEST(HnswAdaptiveProbeRatioIgnoresMultilevelTrees) {
-            TSearchEnv env(TSettingsBuilder().HnswShardRouting().HnswPreciseShardRouting()
+            TSearchEnv env(TSettingsBuilder().UnprefixedHnsw()
                 .Covered().TopK(1).EfSearch(70).EuclideanMetric().AdaptiveHnsw(1.15).Levels(2).Build());
             RunSingleLevel(env);
             UNIT_ASSERT_VALUES_EQUAL(env.CreatedReads(EReadKind::Posting), 0u);
@@ -1466,7 +1451,7 @@ namespace NKikimr::NKqp {
             for (const bool covered : {false, true}) {
                 for (const ui32 overlap : {1u, 3u}) {
                     for (const ui32 topK : {2u, 3u}) {
-                        auto builder = TSettingsBuilder().HnswShardRouting().HnswPreciseShardRouting()
+                        auto builder = TSettingsBuilder().UnprefixedHnsw()
                             .EfSearch(70).EuclideanMetric().AdaptiveHnsw(1.15).TopK(topK).Overlap(overlap);
                         if (covered) {
                             builder.Covered();
@@ -1511,7 +1496,8 @@ namespace NKikimr::NKqp {
         }
 
         Y_UNIT_TEST(FullRangeHnswDeduplicatesOverlappingPostings) {
-            TSearchEnv env(TSettingsBuilder().FullRangeHnsw().Covered().Overlap(3).TopK(2).Build());
+            TSearchEnv env(TSettingsBuilder().UnprefixedHnsw().Covered().Overlap(3).TopK(2).Build(),
+                {.EnableHnswIndex = false});
             env.Poll();
             UNIT_ASSERT_VALUES_EQUAL(env.CreatedReads(EReadKind::Level), 0u);
             const auto& settings = env.ObservedRead(EReadKind::Posting)->Settings;
@@ -1526,7 +1512,8 @@ namespace NKikimr::NKqp {
         }
 
         Y_UNIT_TEST(FullRangeHnswLooksUpUncoveredColumns) {
-            TSearchEnv env(TSettingsBuilder().FullRangeHnsw().PostingEmbedding().Followers().Lock(555).Build());
+            TSearchEnv env(TSettingsBuilder().UnprefixedHnsw().PostingEmbedding().Followers().Lock(555).Build(),
+                {.EnableHnswIndex = false});
             env.Poll();
             UNIT_ASSERT_VALUES_EQUAL(env.CreatedReads(EReadKind::Level), 0u);
             const auto& settings = env.ObservedRead(EReadKind::Posting)->Settings;

@@ -128,9 +128,9 @@ namespace NKikimr {
                     InnerReadFactory = [this](const NKikimrTxDataShard::TKqpReadRangesSourceSettings* src,
                                               TIntrusivePtr<NActors::TProtoArenaHolder> arena,
                                               const NActors::TActorId& parentId,
-                                              TVector<TSerializedCellVec>&& keyPoints) {
+                                              TVector<TSerializedCellVec>&& keyPoints, bool expandToFullShards) {
                         return CreateKqpReadActor(src, std::move(arena), parentId, 0, IngressStats.Level, TxId, TaskId,
-                                                  TypeEnv, HolderFactory, Alloc, TraceId, Counters, std::move(keyPoints));
+                                                  TypeEnv, HolderFactory, Alloc, TraceId, Counters, std::move(keyPoints), expandToFullShards);
                     };
                 }
             }
@@ -243,7 +243,7 @@ namespace NKikimr {
 
             bool IsHnsw() const {
                 // The compiler supplies efSearch for both prefixed and unprefixed HNSW.
-                return Settings.HasHnswEfSearch() || Settings.GetFullRangeHnsw() || Settings.GetHnswShardRouting();
+                return Settings.HasHnswEfSearch() || Settings.GetFullRangeHnsw();
             }
 
             void StartSearch() {
@@ -286,7 +286,7 @@ namespace NKikimr {
                     return;
                 }
 
-                if ((Settings.GetFullRangeHnsw() || Settings.GetHnswShardRouting()) && !UsesHnswShardRouting()) {
+                if (Settings.GetFullRangeHnsw() && !UsesHnswShardRouting()) {
                     YQL_ENSURE(!HasPrefix, "Full-range HNSW cannot discard a prefix filter");
                     StartPosting();
                     return;
@@ -407,12 +407,12 @@ namespace NKikimr {
             // dropped, so the ranking structure never grows past LevelTop regardless of how
             // many shards contribute.
             bool UsesHnswShardRouting() const {
-                return !HasPrefix && Settings.GetHnswShardRouting() && AppData()->FeatureFlags.GetEnableHnswIndex();
+                return !HasPrefix && Settings.GetFullRangeHnsw() && AppData()->FeatureFlags.GetEnableHnswIndex();
             }
 
             bool UsesAdaptiveProbing() const {
                 const double ratio = Settings.GetHnswAdaptiveProbeRatio();
-                return UsesHnswShardRouting() && Settings.GetHnswPreciseShardRouting()
+                return UsesHnswShardRouting()
                     && LevelTop >= 2 && Settings.GetIndexLevels() == 1
                     && ratio >= 1.0 && ratio <= 1000000.0;
             }
@@ -560,7 +560,7 @@ namespace NKikimr {
                 toRead.insert(toRead.end(), DirectPostingParents.begin(), DirectPostingParents.end());
                 PendingMainKeys.clear();
                 Phase = EPhase::Posting;
-                if (toRead.empty() && !Settings.GetFullRangeHnsw() && !Settings.GetHnswShardRouting()) {
+                if (toRead.empty() && !Settings.GetFullRangeHnsw()) {
                     // No leaf clusters to scan: empty result (covered and non-covered alike).
                     FinalizeResults();
                 } else {
@@ -793,7 +793,7 @@ namespace NKikimr {
                 auto* src = MakeSourceSettings(arena, Settings.GetPostingTable(), useFollowers);
                 const bool routeShards = UsesHnswShardRouting() && !parents.empty();
                 // Unprefixed indexes can have postings before there are centroids to route on.
-                const bool fullRange = !routeShards && (Settings.GetFullRangeHnsw() || Settings.GetHnswShardRouting());
+                const bool fullRange = !routeShards && Settings.GetFullRangeHnsw();
                 if (fullRange) {
                     // Let the read actor resolve the whole posting table and fan out
                     // across its current partitions, including after automatic splits.
@@ -804,15 +804,6 @@ namespace NKikimr {
                 } else {
                     AddParentRanges(src, parents);
                 }
-                // Cluster boundaries need not coincide with graph partitions.
-                // Restricting a shared graph to a cluster can repeatedly widen
-                // traversal and eventually fall back to a table scan. Route to
-                // the intersecting graphs and search those graphs completely.
-                if (routeShards) {
-                    src->SetHnswShardRouting(true);
-                    src->SetHnswPreciseShardRouting(Settings.GetHnswPreciseShardRouting());
-                }
-
                 // Posting key is (__ydb_parent, <main PK columns>).
                 AddUint64KeyColumnType(src);
                 AddMainKeyColumnTypes(src);
@@ -882,7 +873,7 @@ namespace NKikimr {
                     }
                 }
 
-                LaunchRead(src, arena, EReadKind::Posting);
+                LaunchRead(src, arena, EReadKind::Posting, {}, routeShards);
             }
 
             // Less-than over single-Uint64 keys, matching CompareTypedCells for that type
@@ -966,9 +957,9 @@ namespace NKikimr {
             void LaunchRead(NKikimrTxDataShard::TKqpReadRangesSourceSettings* src,
                             TIntrusivePtr<NActors::TProtoArenaHolder>& arena,
                             EReadKind kind,
-                            TVector<TSerializedCellVec> keyPoints = {})
+                            TVector<TSerializedCellVec> keyPoints = {}, bool expandToFullShards = false)
             {
-                auto [readActorInput, readActor] = InnerReadFactory(src, arena, this->SelfId(), std::move(keyPoints));
+                auto [readActorInput, readActor] = InnerReadFactory(src, arena, this->SelfId(), std::move(keyPoints), expandToFullShards);
                 ActiveReads.push_back({readActorInput, kind});
                 RegisterWithSameMailbox(readActor);
                 // Kick off the freshly launched read: the first GetAsyncInputData poll is what

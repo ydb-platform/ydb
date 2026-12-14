@@ -17,8 +17,11 @@
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/library/actors/core/log.h>
 
 #include <optional>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPILE_SERVICE
 
 namespace NKikimr::NKqp {
 
@@ -197,16 +200,22 @@ private:
 
     void Handle(TEvColumnExpressionValidationContinue::TPtr&) {
         bool valid = false;
+        bool internalError = false;
         if (TActivationContext::Now() < Deadline) {
             try {
                 valid = Validation ? ValidateNextColumn() : Prepare();
             } catch (const std::exception& e) {
-                Ctx.AddError(TIssue(TStringBuilder() << "Cannot validate column expressions: " << e.what()));
+                YDB_LOG_ERROR("Unexpected column expression validation exception",
+                    {"owner", Owner}, {"cookie", Request->Cookie}, {"error", e.what()});
+                internalError = true;
             }
         }
 
         if (TActivationContext::Now() >= Deadline) {
-            return Reply(Ydb::StatusIds::UNAVAILABLE, {TIssue(ValidationTimeout)});
+            return Reply(Ydb::StatusIds::TIMEOUT, {TIssue(ValidationTimeout)});
+        }
+        if (internalError) {
+            return Reply(Ydb::StatusIds::INTERNAL_ERROR, {TIssue("Internal column expression validation failure")});
         }
         if (!valid) {
             return Reply(Ydb::StatusIds::BAD_REQUEST, Ctx.IssueManager.GetIssues());

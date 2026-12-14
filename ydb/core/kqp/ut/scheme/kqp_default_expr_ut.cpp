@@ -1122,6 +1122,12 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(result->Get()->Record.GetIssues()), TStringBuilder() << "too many SQL tokens, allowed: " << nodeLimit);
             UNIT_ASSERT(!result->Get()->Record.HasResult());
         }
+        // Expected lexer exits must leave the service able to validate another request.
+        expression.SetWritable(true);
+        expression.SetExprText("RandomNumber(1)");
+        const auto recovered = validate(oversized);
+        UNIT_ASSERT_VALUES_EQUAL_C(recovered->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
+            recovered->Get()->Record.DebugString());
     }
 
     Y_UNIT_TEST_TWIN(ColumnExpressionValidationChecksWriteFlags, EnableIndexStreamWrite) {
@@ -1279,7 +1285,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         steps.Stop().Unblock();
         const auto timedOut = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(timedOut->Cookie, 1u);
-        UNIT_ASSERT_VALUES_EQUAL(timedOut->Get()->Record.GetStatus(), Ydb::StatusIds::UNAVAILABLE);
+        UNIT_ASSERT_VALUES_EQUAL(timedOut->Get()->Record.GetStatus(), Ydb::StatusIds::TIMEOUT);
         UNIT_ASSERT(!timedOut->Get()->Record.HasResult());
         UNIT_ASSERT_STRING_CONTAINS(timedOut->Get()->Record.DebugString(), "timed out");
         test.SendValidation(2);

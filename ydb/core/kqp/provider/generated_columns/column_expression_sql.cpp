@@ -3,6 +3,7 @@
 #include <ydb/core/kqp/sql/translator.h>
 #include <yql/essentials/core/sql_types/normalize_name.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
+#include <yql/essentials/parser/common/error.h>
 #include <yql/essentials/sql/sql.h>
 #include <yql/essentials/sql/v1/proto_parser/parse_tree.h>
 #include <yql/essentials/sql/v1/proto_parser/range.h>
@@ -488,14 +489,23 @@ const google::protobuf::Message* ParseSingleColumnExpression(const TString& quer
         return nullptr;
     }
 
+    bool tokenLimitExceeded = false;
     const auto lexer = translator.MakeLexer(settings);
     const auto onToken = [&](NSQLTranslation::TParsedToken&& token) {
         if (maxTokens && tokens.size() >= *maxTokens) {
-            ythrow yexception() << subject << " has too many SQL tokens, allowed: " << *maxTokens;
+            tokenLimitExceeded = true;
+            // Both ANTLR lexer collectors recognize this signal and stop without
+            // turning the expected quota exit into a synthetic lexer error.
+            throw NAST::TTooManyErrors{};
         }
         tokens.push_back(std::move(token));
     };
-    if (!lexer->Tokenize(query, settings.File, onToken, issues, settings.MaxErrors)) {
+    const bool tokenized = lexer->Tokenize(query, settings.File, onToken, issues, settings.MaxErrors);
+    if (tokenLimitExceeded) {
+        issues.AddIssue(TIssue(TStringBuilder() << subject << " has too many SQL tokens, allowed: " << *maxTokens));
+        return nullptr;
+    }
+    if (!tokenized) {
         return nullptr;
     }
 

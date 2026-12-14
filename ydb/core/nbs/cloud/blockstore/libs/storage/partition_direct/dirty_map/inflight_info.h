@@ -119,7 +119,7 @@ public:
         // Read from any confirmed PBuffer.
         PBufferFlushing,
 
-        // Data flushed to DDisk.
+        // Data flushed to DDisk. Erase progress is in the erase masks.
         // Read from DDisk.
         PBufferFlushed,
 
@@ -209,7 +209,8 @@ private:
     void MaybeAdvanceToFlushed();
     void MaybeAdvanceToErased();
     void MaybeQueryErase();
-    [[nodiscard]] bool CanErase() const;
+    // Copies are not needed and not all erased yet. Checks only the state.
+    [[nodiscard]] bool IsErasePhase() const;
     [[nodiscard]] bool AllPBuffersErased() const;
 
     [[nodiscard]] TPBufferKey GetPBufferKey() const;

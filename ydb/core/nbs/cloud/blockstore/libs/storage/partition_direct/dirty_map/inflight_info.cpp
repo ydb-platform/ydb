@@ -108,7 +108,7 @@ void TInflightInfo::OnBelatedWrite(TWriteHostsState hosts)
     Y_ABORT_UNLESS(hosts.Requested.Exclude(WriteHosts.Requested).Empty());
 
     WriteHosts.Merge(hosts);
-    if (CanErase()) {
+    if (IsErasePhase()) {
         MaybeQueryErase();
     }
 }
@@ -229,7 +229,7 @@ THostMask TInflightInfo::GetInflightFlushes() const
 
 void TInflightInfo::RequestErase(THostIndex host)
 {
-    Y_ABORT_UNLESS(CanErase());
+    Y_ABORT_UNLESS(IsErasePhase());
     Y_ABORT_UNLESS(WriteHosts.Requested.Get(host));
     Y_ABORT_UNLESS(WriteHosts.GetFullyAnswered().Get(host));
     Y_ABORT_UNLESS(!EraseRequested.Get(host));
@@ -242,7 +242,7 @@ void TInflightInfo::RequestErase(THostIndex host)
 
 void TInflightInfo::ConfirmErase(THostIndex host)
 {
-    Y_ABORT_UNLESS(CanErase());
+    Y_ABORT_UNLESS(IsErasePhase());
     Y_ABORT_UNLESS(EraseRequested.Get(host));
     Y_ABORT_UNLESS(!EraseConfirmed.Get(host));
     Y_ABORT_UNLESS(PBuffersLockCount == 0);
@@ -253,7 +253,7 @@ void TInflightInfo::ConfirmErase(THostIndex host)
 
 void TInflightInfo::EraseFailed(THostIndex host)
 {
-    Y_ABORT_UNLESS(CanErase() || State == EState::PBufferErased);
+    Y_ABORT_UNLESS(IsErasePhase() || State == EState::PBufferErased);
     Y_ABORT_UNLESS(!EraseConfirmed.Get(host));
     Y_ABORT_UNLESS(PBuffersLockCount == 0);
 
@@ -505,6 +505,8 @@ void TInflightInfo::CheckInvariants() const
     Y_ABORT_UNLESS(
         FlushRequested.Exclude(Disabled).Exclude(DesiredDDisks).Empty());
     Y_ABORT_UNLESS(EraseConfirmed.Exclude(EraseRequested).Empty());
+    // A record under a read lock has no erase requested.
+    Y_ABORT_UNLESS(EraseRequested.Empty() || PBuffersLockCount == 0);
     Y_ABORT_UNLESS(EraseRequested.Exclude(WriteHosts.Requested).Empty());
     Y_ABORT_UNLESS(
         WriteHosts.GetFullyAnswered().Exclude(WriteHosts.Requested).Empty());
@@ -573,7 +575,7 @@ void TInflightInfo::MaybeAdvanceToFlushed()
 
 void TInflightInfo::MaybeAdvanceToErased()
 {
-    Y_ABORT_UNLESS(CanErase());
+    Y_ABORT_UNLESS(IsErasePhase());
 
     if (AllPBuffersErased()) {
         SetState(EState::PBufferErased);
@@ -588,14 +590,14 @@ void TInflightInfo::MaybeQueryErase()
         return;
     }
 
-    Y_ABORT_UNLESS(CanErase());
+    Y_ABORT_UNLESS(IsErasePhase());
 
     if (!GetEraseNeeded().Empty()) {
         ReadyQueue->Register(*this, IReadyQueue::EQueueType::Erase);
     }
 }
 
-bool TInflightInfo::CanErase() const
+bool TInflightInfo::IsErasePhase() const
 {
     return State == EState::PBufferFlushed;
 }

@@ -32,6 +32,7 @@
 #include <ydb/core/ydb_convert/topic_description.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/library/yql/public/ydb_issue/ydb_issue_message.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 
@@ -451,15 +452,14 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         const auto& result = ev->Get()->Record;
         if (result.GetStatus() != Ydb::StatusIds::SUCCESS) {
             DiscoverColumnExpressionService = local && result.GetStatus() == Ydb::StatusIds::UNAVAILABLE;
-            return RetryColumnExpressions(result.GetStatus(), result.GetError());
+            return RetryColumnExpressions(result.GetStatus(), NYql::IssuesFromMessageAsString(result.GetIssues()));
         }
         if (TActivationContext::Now() >= ColumnExpressionDeadline || !result.HasResult()) {
             return RetryColumnExpressions(Ydb::StatusIds::UNAVAILABLE, "No validation result before the deadline");
         }
 
         ++RetryGeneration;
-        const auto validatedColumnSchema = NKqp::MakeValidatedColumnDependencies(result.GetResult());
-        PrepareCreateTable(std::move(PendingTableScheme), &validatedColumnSchema);
+        PrepareCreateTable(std::move(PendingTableScheme), &result.GetResult());
     }
 
     void RetryColumnExpressions(Ydb::StatusIds::StatusCode status, const TString& error) {

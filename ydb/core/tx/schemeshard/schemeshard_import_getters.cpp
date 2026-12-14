@@ -25,6 +25,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/backup/proto/proto.h>
+#include <ydb/library/yql/public/ydb_issue/ydb_issue_message.h>
 #include <ydb/public/api/protos/ydb_coordination.pb.h>
 #include <ydb/public/api/protos/ydb_import.pb.h>
 #include <ydb/public/api/protos/ydb_rate_limiter.pb.h>
@@ -843,7 +844,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         const auto& result = ev->Get()->Record;
         if (result.GetStatus() != Ydb::StatusIds::SUCCESS) {
             DiscoverColumnExpressionService = local && result.GetStatus() == Ydb::StatusIds::UNAVAILABLE;
-            return RetryColumnExpressions(result.GetStatus(), result.GetError());
+            return RetryColumnExpressions(result.GetStatus(), NYql::IssuesFromMessageAsString(result.GetIssues()));
         }
         if (TActivationContext::Now() >= ColumnExpressionAttemptDeadline || !result.HasResult()) {
             return RetryColumnExpressions(Ydb::StatusIds::UNAVAILABLE, "No validation result before the deadline");
@@ -852,7 +853,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return;
         }
 
-        ImportInfo->Items.at(ItemIdx).ValidatedTableColumns = NKqp::MakeValidatedColumnDependencies(result.GetResult());
+        ImportInfo->Items.at(ItemIdx).ValidatedTableColumns = result.GetResult();
         DownloadSchemeDependencies();
     }
 

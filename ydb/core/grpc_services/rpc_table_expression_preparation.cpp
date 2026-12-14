@@ -10,6 +10,7 @@
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/ydb_convert/table_description.h>
+#include <ydb/library/yql/public/ydb_issue/ydb_issue_message.h>
 
 #include <util/generic/algorithm.h>
 #include <util/random/random.h>
@@ -255,7 +256,9 @@ private:
             return Discover();
         }
         if (result.GetStatus() != StatusIds::SUCCESS) {
-            return Finish(result.GetStatus(), result.GetError());
+            NYql::TIssues issues;
+            NYql::IssuesFromMessage(result.GetIssues(), issues);
+            return Finish(result.GetStatus(), std::move(issues));
         }
         if (!result.HasResult()) {
             return Finish(StatusIds::INTERNAL_ERROR, "Missing column expression validation result");
@@ -267,7 +270,7 @@ private:
             : *operation.MutableCreateIndexedTable()->MutableTableDescription();
         StatusIds::StatusCode status = StatusIds::SUCCESS;
         TString error;
-        if (!CopyValidatedExpressionDependencies(table, MakeValidatedColumnDependencies(result.GetResult()), status, error)) {
+        if (!CopyValidatedExpressionDependencies(table, result.GetResult(), status, error)) {
             return Finish(status, std::move(error));
         }
         if (TablePath.empty()) {
@@ -295,8 +298,12 @@ private:
         Finish(StatusIds::TIMEOUT, "Column expression validation timed out");
     }
 
-    void Finish(StatusIds::StatusCode status, TString error = {}) {
-        Send(ReplyTo, new TEvTableExpressionsPrepared(std::move(Proposal), status, std::move(error)));
+    void Finish(StatusIds::StatusCode status, TString error) {
+        Finish(status, NYql::TIssues{MakeIssue(NKikimrIssues::TIssuesIds::DEFAULT_ERROR, std::move(error))});
+    }
+
+    void Finish(StatusIds::StatusCode status, NYql::TIssues issues = {}) {
+        Send(ReplyTo, new TEvTableExpressionsPrepared(std::move(Proposal), status, std::move(issues)));
         PassAway();
     }
 

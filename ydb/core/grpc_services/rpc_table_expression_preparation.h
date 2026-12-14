@@ -7,13 +7,13 @@ namespace NKikimr::NGRpcService {
 struct TEvTableExpressionsPrepared : TEventLocal<TEvTableExpressionsPrepared, EventSpaceBegin(TEvents::ES_PRIVATE)> {
     std::unique_ptr<TEvTxUserProxy::TEvProposeTransaction> Proposal;
     Ydb::StatusIds::StatusCode Status;
-    TString Error;
+    NYql::TIssues Issues;
 
     TEvTableExpressionsPrepared(std::unique_ptr<TEvTxUserProxy::TEvProposeTransaction> proposal,
-        Ydb::StatusIds::StatusCode status, TString error)
+        Ydb::StatusIds::StatusCode status, NYql::TIssues issues)
         : Proposal(std::move(proposal))
         , Status(status)
-        , Error(std::move(error))
+        , Issues(std::move(issues))
     {}
 };
 
@@ -58,7 +58,7 @@ protected:
         auto& ctx = TActivationContext::AsActorContext();
         auto& result = *ev->Get<TEvTableExpressionsPrepared>();
         if (result.Status != Ydb::StatusIds::SUCCESS) {
-            return this->Reply(result.Status, result.Error, NKikimrIssues::TIssuesIds::DEFAULT_ERROR, ctx);
+            return this->Reply(result.Status, result.Issues, ctx);
         }
         ctx.Send(MakeTxProxyID(), result.Proposal.release());
     }

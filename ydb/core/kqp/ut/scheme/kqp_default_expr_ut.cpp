@@ -4706,7 +4706,11 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
         const auto invalidAlter = alter("g + 1ul");
         UNIT_ASSERT_VALUES_EQUAL_C(invalidAlter.operation().status(), Ydb::StatusIds::BAD_REQUEST, invalidAlter.DebugString());
-        UNIT_ASSERT_STRING_CONTAINS(invalidAlter.DebugString(), "references another generated column: g");
+        const auto* validationIssue = FindIfPtr(invalidAlter.operation().issues(), [](const auto& issue) {
+            return issue.message() == "Validating generated column new_generated";
+        });
+        UNIT_ASSERT_C(validationIssue && validationIssue->issues_size() == 1, invalidAlter.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(validationIssue->issues(0).message(), "references another generated column: g");
 
         const auto altered = alter("CAST(k AS Uint64) + 100ul");
         UNIT_ASSERT_VALUES_EQUAL_C(altered.operation().status(), Ydb::StatusIds::SUCCESS, altered.DebugString());

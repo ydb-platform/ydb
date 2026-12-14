@@ -48,10 +48,17 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         const auto proxy = runtime.AllocateEdgeActor();
         TTopicMirrorSettings mirror;
         mirror.Config->SetConsumer("replicator");
-        const auto creator = runtime.Register(CreateDstTopicCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root"), proxy,
-            "/Root", env.GetPathId("/Root"), 1, 1, "/Root/Source", "/Root/Dst",
-            std::move(mirror)));
+        const auto creator = runtime.Register(CreateDstTopicCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root"),
+            .Proxy = proxy,
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .SrcPath = "/Root/Source",
+            .DstPath = "/Root/Dst",
+        }, std::move(mirror)));
         const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(proxy);
 
         Ydb::Topic::DescribeTopicResult source;
@@ -107,9 +114,14 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         NKikimrReplication::TConnectionParams connection;
         connection.SetEndpoint(env.GetEndpoint());
         connection.SetDatabase("/Root");
-        runtime.Register(CreateDstTopicAlterer(env.GetSender(), env.GetSchemeshardId("/Root/Dst"),
-            1, 1, env.GetPathId("/Root/Dst"), TReplication::EState::Ready,
-            TTopicMirrorSettings(connection, "/Root/Source", "replicator")));
+        runtime.Register(CreateDstTopicAlterer({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Dst"),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .DstPathId = env.GetPathId("/Root/Dst"),
+            .DesiredState = TReplication::EState::Ready,
+        }, TTopicMirrorSettings(connection, "/Root/Source", "replicator")));
         const auto activated = runtime.GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(env.GetSender());
         UNIT_ASSERT_C(activated->Get()->IsSuccess(), activated->Get()->Error);
 
@@ -271,8 +283,18 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             const auto proxy = runtime.AllocateEdgeActor();
             TTopicMirrorSettings mirror;
             mirror.Config->SetConsumer("replicator");
-            const auto creator = runtime.Register(CreateDstTopicCreator(env.GetSender(), schemeShard, proxy,
-                "/Root", env.GetPathId("/Root"), 1, 1, "/Root/Source", "/Root/Dst", std::move(mirror), true));
+            const auto creator = runtime.Register(CreateDstTopicCreator({
+                .Parent = env.GetSender(),
+                .SchemeShardId = schemeShard,
+                .Proxy = proxy,
+                .Database = "/Root",
+                .PathId = env.GetPathId("/Root"),
+                .ReplicationId = 1,
+                .TargetId = 1,
+                .SrcPath = "/Root/Source",
+                .DstPath = "/Root/Dst",
+                .Switchover = true,
+            }, std::move(mirror)));
             const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(proxy);
             runtime.Send(new IEventHandle(creator, proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
                 NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(source)), 0, request->Cookie));
@@ -288,9 +310,15 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         NKikimrReplication::TConnectionParams connection;
         connection.SetEndpoint(env.GetEndpoint());
         connection.SetDatabase("/Root");
-        runtime.Register(CreateDstTopicAlterer(env.GetSender(), schemeShard, 1, 1,
-            env.GetPathId("/Root/Dst"), TReplication::EState::Ready,
-            TTopicMirrorSettings(connection, "/Root/Source", "replicator"), true));
+        runtime.Register(CreateDstTopicAlterer({
+            .Parent = env.GetSender(),
+            .SchemeShardId = schemeShard,
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .DstPathId = env.GetPathId("/Root/Dst"),
+            .DesiredState = TReplication::EState::Ready,
+            .Switchover = true,
+        }, TTopicMirrorSettings(connection, "/Root/Source", "replicator")));
         const auto activated = runtime.GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(env.GetSender());
         UNIT_ASSERT_C(activated->Get()->IsSuccess(), activated->Get()->Error);
         const auto afterActivation = env.GetDescription("/Root/Dst");
@@ -374,13 +402,23 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             env.GetDescription("/Root/Replica").GetPathDescription().GetTable().GetReplicationConfig().GetMode(),
             NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
 
-        env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root/Table"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"),
-            1 /* rid */, 1 /* tid */, TReplication::ETargetKind::Table, "/Root/Table", "/Root/Replica",
-            EReplicationMode::ReadOnly, EConsistencyLevel::Row, false /* initialScan */,
-            TReplication::EState::Ready, switchover
-        ));
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Table"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1 /* rid */,
+            .TargetId = 1 /* tid */,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Table",
+            .DstPath = "/Root/Replica",
+            .Mode = EReplicationMode::ReadOnly,
+            .Consistency = EConsistencyLevel::Row,
+            .InitialScan = false /* initialScan */,
+            .DesiredState = TReplication::EState::Ready,
+            .Switchover = switchover,
+        }));
 
         auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
         return ev->Get()->Status;
@@ -417,13 +455,23 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         SetImportState(env, "/Root/Replica",
             NKikimrSchemeOp::TTableReplicationConfig::IMPORTED, EConsistencyLevel::Row);
 
-        env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root/Replica"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"),
-            1 /* rid */, 1 /* tid */, TReplication::ETargetKind::Table, "/Root/Table", "/Root/Replica",
-            EReplicationMode::ReadOnly, EConsistencyLevel::Row, false /* initialScan */,
-            TReplication::EState::Ready, true /* switchover */
-        ));
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Replica"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1 /* rid */,
+            .TargetId = 1 /* tid */,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Table",
+            .DstPath = "/Root/Replica",
+            .Mode = EReplicationMode::ReadOnly,
+            .Consistency = EConsistencyLevel::Row,
+            .InitialScan = false /* initialScan */,
+            .DesiredState = TReplication::EState::Ready,
+            .Switchover = true /* switchover */,
+        }));
 
         auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, NKikimrScheme::StatusSuccess);
@@ -475,13 +523,23 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                 ev.Reset();
             });
 
-        env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root/Replica"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"),
-            1 /* rid */, 1 /* tid */, TReplication::ETargetKind::Table, "/Root/Table", "/Root/Replica",
-            EReplicationMode::ReadOnly, EConsistencyLevel::Row, false /* initialScan */,
-            TReplication::EState::Ready, true /* switchover */
-        ));
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Replica"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1 /* rid */,
+            .TargetId = 1 /* tid */,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Table",
+            .DstPath = "/Root/Replica",
+            .Mode = EReplicationMode::ReadOnly,
+            .Consistency = EConsistencyLevel::Row,
+            .InitialScan = false /* initialScan */,
+            .DesiredState = TReplication::EState::Ready,
+            .Switchover = true /* switchover */,
+        }));
 
         auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, NKikimrScheme::StatusPreconditionFailed);
@@ -521,11 +579,20 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         };
 
         env.CreateTable("/Root", *MakeTableDescription(tableDesc));
-        env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root/Table"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"),
-            1 /* rid */, 1 /* tid */, TReplication::ETargetKind::Table, "/Root/Table", replicatedPath, mode, consistency
-        ));
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Table"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1 /* rid */,
+            .TargetId = 1 /* tid */,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Table",
+            .DstPath = replicatedPath,
+            .Mode = mode,
+            .Consistency = consistency,
+        }));
 
         auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, NKikimrScheme::StatusSuccess);
@@ -574,12 +641,20 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         env.CreateIndexedTable("/Root", config);
         UNIT_ASSERT(env.GetDescription("/Root/Table").GetPathDescription().HasTable());
 
-        env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root/Table"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"),
-            1 /* rid */, 1 /* tid */, TReplication::ETargetKind::Table, "/Root/Table", "/Root/Table_replica",
-            EReplicationMode::ReadOnly, EConsistencyLevel::Row
-        ));
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Table"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1 /* rid */,
+            .TargetId = 1 /* tid */,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Table",
+            .DstPath = "/Root/Table_replica",
+            .Mode = EReplicationMode::ReadOnly,
+            .Consistency = EConsistencyLevel::Row,
+        }));
 
         auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, NKikimrScheme::StatusSuccess);
@@ -674,10 +749,20 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             const TString dstPath = consistency == EConsistencyLevel::Row ? "/Root/Row" : "/Root/Global";
             // Repeating creation also exercises validation of an existing destination.
             for (ui32 attempt = 0; attempt < 2; ++attempt) {
-                env.GetRuntime().Register(CreateDstCreator(
-                    env.GetSender(), env.GetSchemeshardId("/Root/Source"), env.GetYdbProxy(),
-                    "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
-                    "/Root/Source", dstPath, EReplicationMode::ReadOnly, consistency));
+                env.GetRuntime().Register(CreateDstCreator({
+                    .Parent = env.GetSender(),
+                    .SchemeShardId = env.GetSchemeshardId("/Root/Source"),
+                    .Proxy = env.GetYdbProxy(),
+                    .Database = "/Root",
+                    .PathId = env.GetPathId("/Root"),
+                    .ReplicationId = 1,
+                    .TargetId = 1,
+                    .Kind = TReplication::ETargetKind::Table,
+                    .SrcPath = "/Root/Source",
+                    .DstPath = dstPath,
+                    .Mode = EReplicationMode::ReadOnly,
+                    .Consistency = consistency,
+                }));
                 auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
                 UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
 
@@ -729,10 +814,20 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                 }
                 env.CreateTable("/Root", destination);
 
-                env.GetRuntime().Register(CreateDstCreator(
-                    env.GetSender(), env.GetSchemeshardId("/Root/Src"), env.GetYdbProxy(),
-                    "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
-                    "/Root/Src", "/Root/Dst", EReplicationMode::ReadOnly, consistency));
+                env.GetRuntime().Register(CreateDstCreator({
+                    .Parent = env.GetSender(),
+                    .SchemeShardId = env.GetSchemeshardId("/Root/Src"),
+                    .Proxy = env.GetYdbProxy(),
+                    .Database = "/Root",
+                    .PathId = env.GetPathId("/Root"),
+                    .ReplicationId = 1,
+                    .TargetId = 1,
+                    .Kind = TReplication::ETargetKind::Table,
+                    .SrcPath = "/Root/Src",
+                    .DstPath = "/Root/Dst",
+                    .Mode = EReplicationMode::ReadOnly,
+                    .Consistency = consistency,
+                }));
                 const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
                 UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrScheme::StatusSchemeError, result->Get()->Error);
                 UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "Column literal default mismatch: name: count");
@@ -761,11 +856,22 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             .ReplicationConfig = Nothing(),
         }));
         for (ui32 attempt = 0; attempt < 2; ++attempt) {
-            env.GetRuntime().Register(CreateDstCreator(
-                env.GetSender(), env.GetSchemeshardId("/Root/Source"), env.GetYdbProxy(),
-                "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
-                "/Root/Source", "/Root/Dst", EReplicationMode::ReadOnly, EConsistencyLevel::Global,
-                false, TReplication::EState::Paused));
+            env.GetRuntime().Register(CreateDstCreator({
+                .Parent = env.GetSender(),
+                .SchemeShardId = env.GetSchemeshardId("/Root/Source"),
+                .Proxy = env.GetYdbProxy(),
+                .Database = "/Root",
+                .PathId = env.GetPathId("/Root"),
+                .ReplicationId = 1,
+                .TargetId = 1,
+                .Kind = TReplication::ETargetKind::Table,
+                .SrcPath = "/Root/Source",
+                .DstPath = "/Root/Dst",
+                .Mode = EReplicationMode::ReadOnly,
+                .Consistency = EConsistencyLevel::Global,
+                .InitialScan = false,
+                .DesiredState = TReplication::EState::Paused,
+            }));
             auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
             UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
             UNIT_ASSERT(result->Get()->WaitingImport);
@@ -791,10 +897,21 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             table.Name = "Dst";
             env.CreateTable("/Root", *MakeTableDescription(table));
             SetImportState(env, "/Root/Dst", state);
-            env.GetRuntime().Register(CreateDstCreator(
-                env.GetSender(), env.GetSchemeshardId("/Root/Source"), env.GetYdbProxy(),
-                "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
-                "/Root/Source", "/Root/Dst", EReplicationMode::ReadOnly, EConsistencyLevel::Row, false));
+            env.GetRuntime().Register(CreateDstCreator({
+                .Parent = env.GetSender(),
+                .SchemeShardId = env.GetSchemeshardId("/Root/Source"),
+                .Proxy = env.GetYdbProxy(),
+                .Database = "/Root",
+                .PathId = env.GetPathId("/Root"),
+                .ReplicationId = 1,
+                .TargetId = 1,
+                .Kind = TReplication::ETargetKind::Table,
+                .SrcPath = "/Root/Source",
+                .DstPath = "/Root/Dst",
+                .Mode = EReplicationMode::ReadOnly,
+                .Consistency = EConsistencyLevel::Row,
+                .InitialScan = false,
+            }));
             auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
             UNIT_ASSERT(!result->Get()->IsSuccess());
             UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "expected IMPORTED");
@@ -831,10 +948,22 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                 env.CreateTable("/Root", *table);
             }
             // A non-initial-scan replication starts paused and waits for import into a placeholder.
-            env.GetRuntime().Register(CreateDstCreator(env.GetSender(), owner.OwnerId, env.GetYdbProxy(),
-                "/Root", test.Owner == EOwner::Foreign ? env.GetPathId("/Root/Source") : owner,
-                1, 1, TReplication::ETargetKind::Table, "/Root/Source", "/Root/Dst",
-                EReplicationMode::ReadOnly, test.Consistency, test.InitialScan, TReplication::EState::Paused));
+            env.GetRuntime().Register(CreateDstCreator({
+                .Parent = env.GetSender(),
+                .SchemeShardId = owner.OwnerId,
+                .Proxy = env.GetYdbProxy(),
+                .Database = "/Root",
+                .PathId = test.Owner == EOwner::Foreign ? env.GetPathId("/Root/Source") : owner,
+                .ReplicationId = 1,
+                .TargetId = 1,
+                .Kind = TReplication::ETargetKind::Table,
+                .SrcPath = "/Root/Source",
+                .DstPath = "/Root/Dst",
+                .Mode = EReplicationMode::ReadOnly,
+                .Consistency = test.Consistency,
+                .InitialScan = test.InitialScan,
+                .DesiredState = TReplication::EState::Paused,
+            }));
             const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
             if (test.Owner == EOwner::Foreign || (test.Owner == EOwner::Legacy && ownMarkRequired)) {
                 UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrScheme::StatusPreconditionFailed, result->Get()->Error);
@@ -876,10 +1005,21 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                 "Attaching an imported table must not modify its schema");
         });
 
-        env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root/Source"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
-            "/Root/Source", "/Root/Dst", EReplicationMode::ReadOnly, EConsistencyLevel::Global, false));
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Source"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Source",
+            .DstPath = "/Root/Dst",
+            .Mode = EReplicationMode::ReadOnly,
+            .Consistency = EConsistencyLevel::Global,
+            .InitialScan = false,
+        }));
 
 
         auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
@@ -913,11 +1053,21 @@ Y_UNIT_TEST_SUITE(DstCreator) {
     }
 
     TActorId StartVectorIndexAttachment(TEnv<>& env) {
-        return env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root/Source"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
-            "/Root/Source", "/Root/Dst", EReplicationMode::ReadOnly, EConsistencyLevel::Global,
-            false /* initialScan */));
+        return env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Source"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Source",
+            .DstPath = "/Root/Dst",
+            .Mode = EReplicationMode::ReadOnly,
+            .Consistency = EConsistencyLevel::Global,
+            .InitialScan = false /* initialScan */,
+        }));
     }
 
     void AssertVectorIndexAttachment(TEnv<>& env, const TPathId& pathId) {
@@ -1117,10 +1267,21 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         SetImportState(env, "/Root/Dst", NKikimrSchemeOp::TTableReplicationConfig::IMPORTED, EConsistencyLevel::Global);
 
         auto createDstCreator = [&] {
-            return env.GetRuntime().Register(CreateDstCreator(
-                env.GetSender(), env.GetSchemeshardId("/Root/Source"), env.GetYdbProxy(),
-                "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
-                "/Root/Source", "/Root/Dst", EReplicationMode::ReadOnly, EConsistencyLevel::Global, false));
+            return env.GetRuntime().Register(CreateDstCreator({
+                .Parent = env.GetSender(),
+                .SchemeShardId = env.GetSchemeshardId("/Root/Source"),
+                .Proxy = env.GetYdbProxy(),
+                .Database = "/Root",
+                .PathId = env.GetPathId("/Root"),
+                .ReplicationId = 1,
+                .TargetId = 1,
+                .Kind = TReplication::ETargetKind::Table,
+                .SrcPath = "/Root/Source",
+                .DstPath = "/Root/Dst",
+                .Mode = EReplicationMode::ReadOnly,
+                .Consistency = EConsistencyLevel::Global,
+                .InitialScan = false,
+            }));
         };
 
         createDstCreator();
@@ -1183,10 +1344,21 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             .Columns = {{.Name = "key", .Type = "Uint32"}},
             .ReplicationConfig = Nothing(),
         }));
-        env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root/Source"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
-            "/Root/Source", "/Root/Dst", EReplicationMode::ReadOnly, EConsistencyLevel::Row, false));
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Source"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Source",
+            .DstPath = "/Root/Dst",
+            .Mode = EReplicationMode::ReadOnly,
+            .Consistency = EConsistencyLevel::Row,
+            .InitialScan = false,
+        }));
 
         auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, NKikimrScheme::StatusPathDoesNotExist);
@@ -1207,10 +1379,21 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         env.CreateTable("/Root", *MakeTableDescription(table));
         SetImportState(env, "/Root/Dst", NKikimrSchemeOp::TTableReplicationConfig::IMPORTED);
 
-        env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root/Source"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
-            "/Root/Source", "/Root/Dst", EReplicationMode::ReadOnly, EConsistencyLevel::Row, false));
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Source"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Source",
+            .DstPath = "/Root/Dst",
+            .Mode = EReplicationMode::ReadOnly,
+            .Consistency = EConsistencyLevel::Row,
+            .InitialScan = false,
+        }));
 
         auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, NKikimrScheme::StatusSchemeError);
@@ -1241,17 +1424,38 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         SetImportState(env, "/Root/Dst", NKikimrSchemeOp::TTableReplicationConfig::IMPORTED);
         SetImportState(env, "/Root/Dst/by_value/indexImplTable", NKikimrSchemeOp::TTableReplicationConfig::IMPORTED);
 
-        env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root/Source"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
-            "/Root/Source", "/Root/Dst", EReplicationMode::ReadOnly, EConsistencyLevel::Row, false));
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Source"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Source",
+            .DstPath = "/Root/Dst",
+            .Mode = EReplicationMode::ReadOnly,
+            .Consistency = EConsistencyLevel::Row,
+            .InitialScan = false,
+        }));
         UNIT_ASSERT(env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender())->Get()->IsSuccess());
 
-        env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root/Source"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"), 1, 2, TReplication::ETargetKind::IndexTable,
-            "/Root/Source/by_value/indexImplTable", "/Root/Dst/by_value/indexImplTable",
-            EReplicationMode::ReadOnly, EConsistencyLevel::Row, false));
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Source"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1,
+            .TargetId = 2,
+            .Kind = TReplication::ETargetKind::IndexTable,
+            .SrcPath = "/Root/Source/by_value/indexImplTable",
+            .DstPath = "/Root/Dst/by_value/indexImplTable",
+            .Mode = EReplicationMode::ReadOnly,
+            .Consistency = EConsistencyLevel::Row,
+            .InitialScan = false,
+        }));
         auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusSuccess, ev->Get()->Error);
         const auto desc = env.GetDescription("/Root/Dst/by_value/indexImplTable");
@@ -1264,20 +1468,21 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             const auto databasePathId = env.GetPathId("/Root");
             // Concurrent attachment retries must validate the same imported index.
             for (ui32 i = 0; i < 2; ++i) {
-                env.GetRuntime().Register(CreateDstCreator(
-                    env.GetSender(),
-                    pathId.OwnerId,
-                    env.GetYdbProxy(),
-                    "/Root",
-                    databasePathId,
-                    1,
-                    2,
-                    TReplication::ETargetKind::IndexTable,
-                    "/Root/Source/by_value/indexImplTable",
-                    "/Root/Dst/by_value/indexImplTable",
-                    EReplicationMode::ReadOnly,
-                    EConsistencyLevel::Row,
-                    false));
+                env.GetRuntime().Register(CreateDstCreator({
+                    .Parent = env.GetSender(),
+                    .SchemeShardId = pathId.OwnerId,
+                    .Proxy = env.GetYdbProxy(),
+                    .Database = "/Root",
+                    .PathId = databasePathId,
+                    .ReplicationId = 1,
+                    .TargetId = 2,
+                    .Kind = TReplication::ETargetKind::IndexTable,
+                    .SrcPath = "/Root/Source/by_value/indexImplTable",
+                    .DstPath = "/Root/Dst/by_value/indexImplTable",
+                    .Mode = EReplicationMode::ReadOnly,
+                    .Consistency = EConsistencyLevel::Row,
+                    .InitialScan = false,
+                }));
             }
             for (ui32 i = 0; i < 2; ++i) {
                 const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
@@ -1312,17 +1517,38 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         // An index built from the restored data is never marked as imported.
         SetImportState(env, "/Root/Dst/by_value/indexImplTable", NKikimrSchemeOp::TTableReplicationConfig::IMPORTING);
 
-        env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root/Source"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
-            "/Root/Source", "/Root/Dst", EReplicationMode::ReadOnly, EConsistencyLevel::Row, false));
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Source"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Source",
+            .DstPath = "/Root/Dst",
+            .Mode = EReplicationMode::ReadOnly,
+            .Consistency = EConsistencyLevel::Row,
+            .InitialScan = false,
+        }));
         UNIT_ASSERT(env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender())->Get()->IsSuccess());
 
-        env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root/Source"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"), 1, 2, TReplication::ETargetKind::IndexTable,
-            "/Root/Source/by_value/indexImplTable", "/Root/Dst/by_value/indexImplTable",
-            EReplicationMode::ReadOnly, EConsistencyLevel::Row, false));
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Source"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1,
+            .TargetId = 2,
+            .Kind = TReplication::ETargetKind::IndexTable,
+            .SrcPath = "/Root/Source/by_value/indexImplTable",
+            .DstPath = "/Root/Dst/by_value/indexImplTable",
+            .Mode = EReplicationMode::ReadOnly,
+            .Consistency = EConsistencyLevel::Row,
+            .InitialScan = false,
+        }));
         auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, NKikimrScheme::StatusSchemeError);
         UNIT_ASSERT_STRING_CONTAINS(ev->Get()->Error, "was built during the import");
@@ -1415,11 +1641,18 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         env.CreateTable("/Root", *source);
 
         for (ui32 attempt = 0; attempt < 2; ++attempt) {
-            env.GetRuntime().Register(CreateDstCreator(
-                env.GetSender(), env.GetSchemeshardId("/Root/Table"), env.GetYdbProxy(),
-                "/Root", env.GetPathId("/Root"),
-                1 /* rid */, 1 /* tid */, TReplication::ETargetKind::Table,
-                "/Root/Table", "/Root/Replicated"));
+            env.GetRuntime().Register(CreateDstCreator({
+                .Parent = env.GetSender(),
+                .SchemeShardId = env.GetSchemeshardId("/Root/Table"),
+                .Proxy = env.GetYdbProxy(),
+                .Database = "/Root",
+                .PathId = env.GetPathId("/Root"),
+                .ReplicationId = 1 /* rid */,
+                .TargetId = 1 /* tid */,
+                .Kind = TReplication::ETargetKind::Table,
+                .SrcPath = "/Root/Table",
+                .DstPath = "/Root/Replicated",
+            }));
             const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
             UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrScheme::StatusSuccess, result->Get()->Error);
         }
@@ -1463,11 +1696,18 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         description->MutablePartitionConfig()->AddColumnFamilies()->SetId(1);
         env.CreateTable("/Root", *description);
 
-        env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root/Src"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"),
-            1 /* rid */, 1 /* tid */, TReplication::ETargetKind::Table,
-            "/Root/Src", "/Root/Dst"));
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Src"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1 /* rid */,
+            .TargetId = 1 /* tid */,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Src",
+            .DstPath = "/Root/Dst",
+        }));
         const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrScheme::StatusSchemeError);
         UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "Unnamed non-default destination column family: id: 1");
@@ -1496,11 +1736,18 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         }));
 
         for (ui32 attempt = 0; attempt < 2; ++attempt) {
-            env.GetRuntime().Register(CreateDstCreator(
-                env.GetSender(), env.GetSchemeshardId("/Root/Table"), env.GetYdbProxy(),
-                "/Root", env.GetPathId("/Root"),
-                1 /* rid */, 1 /* tid */, TReplication::ETargetKind::Table,
-                "/Root/Table", "/Root/Replicated"));
+            env.GetRuntime().Register(CreateDstCreator({
+                .Parent = env.GetSender(),
+                .SchemeShardId = env.GetSchemeshardId("/Root/Table"),
+                .Proxy = env.GetYdbProxy(),
+                .Database = "/Root",
+                .PathId = env.GetPathId("/Root"),
+                .ReplicationId = 1 /* rid */,
+                .TargetId = 1 /* tid */,
+                .Kind = TReplication::ETargetKind::Table,
+                .SrcPath = "/Root/Table",
+                .DstPath = "/Root/Replicated",
+            }));
             const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
             UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrScheme::StatusSuccess, result->Get()->Error);
         }
@@ -1542,11 +1789,18 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         }
         env.CreateTableWithIndex("/Root", *source,
              indexName, TVector<TString>{"value"}, indexType);
-        env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root/Table"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"),
-            1 /* rid */, 1 /* tid */, TReplication::ETargetKind::Table, "/Root/Table", replicatedPath
-        ));
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Table"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1 /* rid */,
+            .TargetId = 1 /* tid */,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Table",
+            .DstPath = replicatedPath,
+        }));
         {
             auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, NKikimrScheme::StatusSuccess);
@@ -1584,12 +1838,18 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         }
 
         if (indexType != NKikimrSchemeOp::EIndexTypeGlobalAsync) {
-            env.GetRuntime().Register(CreateDstCreator(
-                env.GetSender(), env.GetSchemeshardId("/Root/Table"), env.GetYdbProxy(),
-                "/Root", env.GetPathId("/Root"),
-                1 /* rid */, 2 /* tid */, TReplication::ETargetKind::IndexTable,
-                "/Root/Table/" + indexName + "/indexImplTable", replicatedPath + "/" + indexName + "/indexImplTable"
-            ));
+            env.GetRuntime().Register(CreateDstCreator({
+                .Parent = env.GetSender(),
+                .SchemeShardId = env.GetSchemeshardId("/Root/Table"),
+                .Proxy = env.GetYdbProxy(),
+                .Database = "/Root",
+                .PathId = env.GetPathId("/Root"),
+                .ReplicationId = 1 /* rid */,
+                .TargetId = 2 /* tid */,
+                .Kind = TReplication::ETargetKind::IndexTable,
+                .SrcPath = "/Root/Table/" + indexName + "/indexImplTable",
+                .DstPath = replicatedPath + "/" + indexName + "/indexImplTable",
+            }));
             auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, NKikimrScheme::StatusSuccess);
         }
@@ -1650,11 +1910,18 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             .ReplicationConfig = Nothing(),
         }));
 
-        env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root/Table"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"),
-            1 /* rid */, 1 /* tid */, TReplication::ETargetKind::Table, "/Root/Table", "/Root/Replicated"
-        ));
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Table"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1 /* rid */,
+            .TargetId = 1 /* tid */,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Table",
+            .DstPath = "/Root/Replicated",
+        }));
 
         auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, NKikimrScheme::StatusSuccess);
@@ -1679,11 +1946,18 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             .UniformPartitions = 2,
         }));
 
-        env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root/Table"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"),
-            1 /* rid */, 1 /* tid */, TReplication::ETargetKind::Table, "/Root/Table", "/Root/Replicated"
-        ));
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Table"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1 /* rid */,
+            .TargetId = 1 /* tid */,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Table",
+            .DstPath = "/Root/Replicated",
+        }));
 
         auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, NKikimrScheme::StatusSuccess);
@@ -1814,11 +2088,26 @@ Y_UNIT_TEST_SUITE(DstCreator) {
     TEvPrivate::TEvCreateDstResult::TPtr CreateStrict(TEnv<>& env, TReplication::ETargetKind kind,
             const TString& src, const TString& dst)
     {
-        env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"), 1, kind == TReplication::ETargetKind::Table ? 1 : 2, kind, src, dst,
-            EReplicationMode::ReadOnly, EConsistencyLevel::Row, true, TReplication::EState::Ready, false,
-            {}, {}, true));
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1,
+            .TargetId = kind == TReplication::ETargetKind::Table ? 1u : 2u,
+            .Kind = kind,
+            .SrcPath = src,
+            .DstPath = dst,
+            .Mode = EReplicationMode::ReadOnly,
+            .Consistency = EConsistencyLevel::Row,
+            .InitialScan = true,
+            .DesiredState = TReplication::EState::Ready,
+            .Switchover = false,
+            .StreamName = {},
+            .StreamPath = {},
+            .StrictOwnership = true,
+        }));
         return env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
     }
 
@@ -1900,11 +2189,18 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         TEnv env;
         env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);
 
-        env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"),
-            1 /* rid */, 1 /* tid */, TReplication::ETargetKind::Table, "/Root/Table", "/Root/Replicated"
-        ));
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1 /* rid */,
+            .TargetId = 1 /* tid */,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Table",
+            .DstPath = "/Root/Replicated",
+        }));
 
         auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, NKikimrScheme::StatusSchemeError);
@@ -1930,11 +2226,18 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         env.CreateTable("/Root", *MakeTableDescription(clearConfig(changeName(desc, "Src"))));
         env.CreateTable("/Root", *MakeTableDescription(mod(changeName(desc, "Dst"))));
 
-        env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"),
-            1 /* rid */, 1 /* tid */, TReplication::ETargetKind::Table, "/Root/Src", "/Root/Dst"
-        ));
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1 /* rid */,
+            .TargetId = 1 /* tid */,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Src",
+            .DstPath = "/Root/Dst",
+        }));
 
         auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, status);
@@ -1970,11 +2273,18 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         modify(destination);
         env.CreateTable("/Root", destination);
 
-        env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root/Src"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"),
-            1 /* rid */, 1 /* tid */, TReplication::ETargetKind::Table,
-            "/Root/Src", "/Root/Dst"));
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Src"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1 /* rid */,
+            .TargetId = 1 /* tid */,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Src",
+            .DstPath = "/Root/Dst",
+        }));
         const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrScheme::StatusSchemeError);
         UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, error);
@@ -2184,10 +2494,17 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         NKikimrReplication::TConnectionParams connection;
         connection.SetEndpoint("source:2135");
         connection.SetDatabase("/Root/src");
-        const auto creator = runtime.Register(CreateDstTopicCreator(parent, domain.OwnerId, proxy,
-            "/Root/dst", domain, 1, 1, "/Root/src/topic",
-            leadingSlash ? "/Root/dst/nested/topic" : "Root/dst/nested/topic",
-            TTopicMirrorSettings(connection, "/Root/src/topic", "mirror-consumer")));
+        const auto creator = runtime.Register(CreateDstTopicCreator({
+            .Parent = parent,
+            .SchemeShardId = domain.OwnerId,
+            .Proxy = proxy,
+            .Database = "/Root/dst",
+            .PathId = domain,
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .SrcPath = "/Root/src/topic",
+            .DstPath = leadingSlash ? "/Root/dst/nested/topic" : "Root/dst/nested/topic",
+        }, TTopicMirrorSettings(connection, "/Root/src/topic", "mirror-consumer")));
 
         auto navigate = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(schemeCache);
         auto request = std::move(navigate->Get()->Request);

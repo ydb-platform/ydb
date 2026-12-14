@@ -241,8 +241,16 @@ public:
         const auto drop = Destination.Send<TEvSchemeShard::TEvModifySchemeTransactionResult>(SchemeShard, std::move(request));
         UNIT_ASSERT_VALUES_EQUAL(drop->Get()->Record.GetStatus(), NKikimrScheme::StatusNameConflict);
 
-        Destination.GetRuntime().Register(CreateDstRemover(Destination.GetSender(), SchemeShard, {}, 1, 1,
-            TReplication::ETargetKind::Topic, missing, Destination.GetPathId("/Root/replication")));
+        Destination.GetRuntime().Register(CreateDstRemover({
+            .Parent = Destination.GetSender(),
+            .SchemeShardId = SchemeShard,
+            .Proxy = TActorId(),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Kind = TReplication::ETargetKind::Topic,
+            .DstPathId = missing,
+            .ReplicationPathId = Destination.GetPathId("/Root/replication"),
+        }));
         const auto cleanup = Destination.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvDropDstResult>(Destination.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(cleanup->Get()->Status, NKikimrScheme::StatusSuccess);
     }
@@ -255,8 +263,14 @@ public:
         const auto dropped = client.DropTopic("/Root/topic").GetValueSync();
         UNIT_ASSERT_C(dropped.IsSuccess(), dropped.GetIssues().ToString());
         for (const auto state : {TReplication::EState::Ready, TReplication::EState::Done}) {
-            Destination.GetRuntime().Register(CreateDstTopicAlterer(Destination.GetSender(), SchemeShard,
-                1, 1, pathId, state, {}));
+            Destination.GetRuntime().Register(CreateDstTopicAlterer({
+                .Parent = Destination.GetSender(),
+                .SchemeShardId = SchemeShard,
+                .ReplicationId = 1,
+                .TargetId = 1,
+                .DstPathId = pathId,
+                .DesiredState = state,
+            }, {}));
             const auto result = Destination.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(Destination.GetSender());
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, state == TReplication::EState::Ready
                 ? NKikimrScheme::StatusPathDoesNotExist : NKikimrScheme::StatusSuccess);
@@ -581,8 +595,16 @@ public:
         Runtime.Initialize(TAppPrepare().Unwrap());
         Parent = Runtime.AllocateEdgeActor();
         Proxy = Runtime.AllocateEdgeActor();
-        Remover = Runtime.Register(CreateStreamRemover(Parent, Proxy, 1, 1,
-            TReplication::ETargetKind::Topic, "/Root/topic", "consumer", identity));
+        Remover = Runtime.Register(CreateStreamRemover({
+            .Parent = Parent,
+            .Proxy = Proxy,
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Kind = TReplication::ETargetKind::Topic,
+            .SrcPath = "/Root/topic",
+            .StreamName = "consumer",
+            .SrcIdentity = identity,
+        }));
         Runtime.EnableScheduleForActor(Remover);
         Runtime.GrabEdgeEvent<TEvPrivate::TEvRequestDropStream>(Parent);
         Runtime.Send(Remover, Parent, new TEvPrivate::TEvAllowDropStream());
@@ -1198,8 +1220,14 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
             const auto alter = [&](TReplication::EState state) {
                 TTopicMirrorSettings settings;
                 settings.Config->SetConsumer("replicator");
-                runtime.Register(CreateDstTopicAlterer(env.GetSender(), env.GetSchemeshardId("/Root"),
-                    1, 1, env.GetPathId("/Root/topic"), state, std::move(settings)));
+                runtime.Register(CreateDstTopicAlterer({
+                    .Parent = env.GetSender(),
+                    .SchemeShardId = env.GetSchemeshardId("/Root"),
+                    .ReplicationId = 1,
+                    .TargetId = 1,
+                    .DstPathId = env.GetPathId("/Root/topic"),
+                    .DesiredState = state,
+                }, std::move(settings)));
                 const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(env.GetSender());
                 UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
                 return env.GetDescription("/Root/topic").GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
@@ -1247,8 +1275,14 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         TTopicMirrorSettings settings;
         settings.Config->SetConsumer("replicator");
         auto& runtime = env.GetRuntime();
-        runtime.Register(CreateDstTopicAlterer(env.GetSender(), env.GetSchemeshardId("/Root"),
-            1, 1, env.GetPathId("/Root/topic"), TReplication::EState::Removing, std::move(settings)));
+        runtime.Register(CreateDstTopicAlterer({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root"),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .DstPathId = env.GetPathId("/Root/topic"),
+            .DesiredState = TReplication::EState::Removing,
+        }, std::move(settings)));
         const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(env.GetSender());
         UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
         const auto restored = env.GetDescription("/Root/topic").GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
@@ -1271,8 +1305,16 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         const TPathId destination(1, 2);
         TTopicMirrorSettings mirror;
         mirror.Config->SetConsumer("mirror");
-        const auto alterer = runtime.Register(CreateDstTopicAlterer(parent, destination.OwnerId,
-            1, 1, destination, TReplication::EState::Ready, std::move(mirror), true, TPathId(1, 3)));
+        const auto alterer = runtime.Register(CreateDstTopicAlterer({
+            .Parent = parent,
+            .SchemeShardId = destination.OwnerId,
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .DstPathId = destination,
+            .DesiredState = TReplication::EState::Ready,
+            .Switchover = true,
+            .ReplicationPathId = TPathId(1, 3),
+        }, std::move(mirror)));
 
         runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(allocator);
         NTxProxy::TTxProxyServices services;

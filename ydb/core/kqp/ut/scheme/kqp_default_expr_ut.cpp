@@ -658,14 +658,11 @@ public:
         return MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(schema, deadline);
     }
 
-    void SendValidation(ui64 cookie = 0, TActorId sender = {}, TActorId owner = {}, ui32 columnCount = 1,
+    void SendValidation(ui64 cookie = 0, TActorId sender = {}, ui32 columnCount = 1,
         TInstant deadline = TInstant::Max(), const TString& expectedComputeDatabase = {},
         const TString& expressionText = "RandomNumber(1)")
     {
         auto request = MakeValidationRequest(columnCount, deadline, expressionText);
-        if (owner) {
-            NActors::ActorIdToProto(owner, request->Record.MutableOwner());
-        }
         if (expectedComputeDatabase) {
             request->Record.SetExpectedComputeDatabase(expectedComputeDatabase);
         }
@@ -1272,17 +1269,17 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         TCompileAdmissionTest test(1, 1, limits);
         auto bootstraps = test.BlockWorkerBootstraps();
         Y_DEFER { bootstraps.Stop().Unblock(); };
-        test.SendValidation(1, {}, {}, 1, TInstant::Max(), {}, TString(512, ' '));
+        test.SendValidation(1, {}, 1, TInstant::Max(), {}, TString(512, ' '));
         auto response = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 1u);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST);
         UNIT_ASSERT_STRING_CONTAINS(response->Get()->Record.DebugString(), "serialized byte safety limit");
-        test.SendValidation(2, {}, {}, 3);
+        test.SendValidation(2, {}, 3);
         response = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 2u);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST);
         UNIT_ASSERT_STRING_CONTAINS(response->Get()->Record.DebugString(), "column count safety limit");
-        test.SendValidation(3, {}, {}, 2);
+        test.SendValidation(3, {}, 2);
         response = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 3u);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST);
@@ -1305,20 +1302,20 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         test.SendValidation(1, active);
         test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
         bootstraps.Stop();
-        test.SendValidation(2, {}, {}, 1, test.Runtime.GetCurrentTime() + TDuration::Seconds(1), {}, expression);
+        test.SendValidation(2, {}, 1, test.Runtime.GetCurrentTime() + TDuration::Seconds(1), {}, expression);
         const auto probe = test.Runtime.AllocateEdgeActor();
-        test.SendValidation(3, probe, {}, 1, TInstant::Max(), {}, expression);
+        test.SendValidation(3, probe, 1, TInstant::Max(), {}, expression);
         const auto overloaded = test.ReceiveValidation(probe);
         UNIT_ASSERT_VALUES_EQUAL(overloaded->Cookie, 3u);
         UNIT_ASSERT_VALUES_EQUAL(overloaded->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
         UNIT_ASSERT_STRING_CONTAINS(overloaded->Get()->Record.DebugString(), "queue memory byte budget");
         test.SendQuery();
         test.Runtime.SimulateSleep(TDuration::Seconds(2));
-        test.SendValidation(4, {}, {}, 1, TInstant::Max(), {}, expression);
+        test.SendValidation(4, {}, 1, TInstant::Max(), {}, expression);
         const auto expired = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(expired->Cookie, 2u);
         UNIT_ASSERT_VALUES_EQUAL(expired->Get()->Record.GetStatus(), Ydb::StatusIds::TIMEOUT);
-        test.SendValidation(5, probe, {}, 1, TInstant::Max(), {}, expression);
+        test.SendValidation(5, probe, 1, TInstant::Max(), {}, expression);
         UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
         bootstraps.Unblock();
         UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(active)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
@@ -1327,7 +1324,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL(admitted->Cookie, 4u);
         UNIT_ASSERT_VALUES_EQUAL(admitted->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
         // Dequeue also releases the byte budget for subsequent requests.
-        test.SendValidation(6, {}, {}, 1, TInstant::Max(), {}, expression);
+        test.SendValidation(6, {}, 1, TInstant::Max(), {}, expression);
         const auto next = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(next->Cookie, 6u);
         UNIT_ASSERT_VALUES_EQUAL(next->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
@@ -1343,7 +1340,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_GT(quantum, 0u);
         auto bootstraps = test.BlockWorkerBootstraps();
         Y_DEFER { bootstraps.Stop().Unblock(); };
-        test.SendValidation(1, {}, {}, 8192);
+        test.SendValidation(1, {}, 8192);
         test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
         const auto worker = bootstraps.front()->GetRecipientRewrite();
         NActors::TBlockEvents<TEvents::TEvWakeup> batches(test.Runtime, [worker](const auto& ev) {
@@ -1396,7 +1393,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         test.Runtime.WaitFor("admitted query compilation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
 
         const auto deadline = test.Runtime.GetCurrentTime() + TDuration::Seconds(1);
-        test.SendValidation(1, {}, {}, 1, deadline);
+        test.SendValidation(1, {}, 1, deadline);
         const auto probe = test.Runtime.AllocateEdgeActor();
         test.SendValidation(2, probe);
         UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
@@ -1420,15 +1417,14 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         bootstraps.Stop();
 
         const auto sender = test.Runtime.AllocateEdgeActor();
-        const auto owner = test.Runtime.AllocateEdgeActor();
-        test.SendValidation(2, sender, owner, 1, test.Runtime.GetCurrentTime() + TDuration::Seconds(1));
+        test.SendValidation(2, sender, 1, test.Runtime.GetCurrentTime() + TDuration::Seconds(1));
         const auto probe = test.Runtime.AllocateEdgeActor();
         test.SendValidation(3, probe);
         UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
         test.Runtime.SimulateSleep(TDuration::Seconds(2));
 
         if constexpr (RetryValidation) {
-            test.SendValidation(4, {}, owner);
+            test.SendValidation(4, sender);
         } else {
             test.SendQuery();
         }
@@ -1442,7 +1438,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         bootstraps.Unblock();
         UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(active)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
         if constexpr (RetryValidation) {
-            const auto response = test.ReceiveValidation();
+            const auto response = test.ReceiveValidation(sender);
             UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 4u);
             UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
         } else {
@@ -1463,8 +1459,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto probe = test.Runtime.AllocateEdgeActor();
         test.SendValidation(3, probe);
         UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
-        test.SendValidation(4, probe, test.Edge, 1, test.Runtime.GetCurrentTime());
-        const auto response = test.ReceiveValidation(probe);
+        test.SendValidation(4, {}, 1, test.Runtime.GetCurrentTime());
+        const auto response = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 4u);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::TIMEOUT);
 
@@ -1510,7 +1506,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         auto bootstraps = test.BlockWorkerBootstraps();
         Y_DEFER { bootstraps.Stop().Unblock(); };
         const auto sender = test.Runtime.AllocateEdgeActor();
-        test.SendValidation(11, sender, {}, 1, TInstant::Max(), "/Root");
+        test.SendValidation(11, sender, 1, TInstant::Max(), "/Root");
         test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
         bootstraps.Stop();
 
@@ -1524,7 +1520,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             assign("/Root");
         }
         const TString database = ReturnToOriginal ? "/Root" : "/Root/Other";
-        test.SendValidation(12, {}, {}, 1, TInstant::Max(), database);
+        test.SendValidation(12, {}, 1, TInstant::Max(), database);
         const auto probe = test.Runtime.AllocateEdgeActor();
         test.SendValidation(13, probe);
         UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
@@ -1541,7 +1537,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         // Repeated assignment notifications must not invalidate an active request.
         auto nextBootstraps = test.BlockWorkerBootstraps();
         Y_DEFER { nextBootstraps.Stop().Unblock(); };
-        test.SendValidation(14, sender, {}, 1, TInstant::Max(), database);
+        test.SendValidation(14, sender, 1, TInstant::Max(), database);
         test.Runtime.WaitFor("admitted validation after reassignment", [&] { return !nextBootstraps.empty(); }, TDuration::Seconds(30));
         nextBootstraps.Stop();
         assign(database);
@@ -1595,36 +1591,40 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         test.CheckQuerySucceeded();
     }
 
-    Y_UNIT_TEST_TWIN(ColumnExpressionValidationRejectsConcurrentRetry, ReplacedValidator) {
-        TCompileAdmissionTest test(2);
-        const auto owner = ReplacedValidator ? test.Runtime.AllocateEdgeActor() : TActorId{};
-        const auto retryActor = ReplacedValidator ? test.Runtime.AllocateEdgeActor() : test.Edge;
+    Y_UNIT_TEST(ColumnExpressionValidationRejectsConcurrentRetry) {
+        TCompileAdmissionTest test(1, 2);
         auto bootstraps = test.BlockWorkerBootstraps();
         Y_DEFER { bootstraps.Stop().Unblock(); };
 
-        test.SendValidation(1, test.Edge, owner);
+        test.SendValidation(1);
         test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
         bootstraps.Stop();
 
-        test.SendValidation(2, retryActor, owner);
-        const auto retry = test.ReceiveValidation(retryActor);
+        test.SendValidation(2);
+        const auto retry = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(retry->Cookie, 2u);
         UNIT_ASSERT_VALUES_EQUAL_C(retry->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED,
             "A retry started while the original validation was still active");
 
         const auto unrelated = test.Runtime.AllocateEdgeActor();
         test.SendValidation(3, unrelated);
-        const auto independent = test.ReceiveValidation(unrelated);
-        UNIT_ASSERT_VALUES_EQUAL_C(independent->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, independent->Get()->Record.DebugString());
+        test.SendValidation(4, unrelated);
+        const auto queuedRetry = test.ReceiveValidation(unrelated);
+        UNIT_ASSERT_VALUES_EQUAL(queuedRetry->Cookie, 4u);
+        UNIT_ASSERT_VALUES_EQUAL_C(queuedRetry->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED,
+            "A retry was queued while the original validation was still queued");
 
         bootstraps.Unblock();
         const auto first = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(first->Cookie, 1u);
         UNIT_ASSERT_VALUES_EQUAL_C(first->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, first->Get()->Record.DebugString());
+        const auto independent = test.ReceiveValidation(unrelated);
+        UNIT_ASSERT_VALUES_EQUAL(independent->Cookie, 3u);
+        UNIT_ASSERT_VALUES_EQUAL_C(independent->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, independent->Get()->Record.DebugString());
 
-        test.SendValidation(4, retryActor, owner);
-        const auto next = test.ReceiveValidation(retryActor);
-        UNIT_ASSERT_VALUES_EQUAL(next->Cookie, 4u);
+        test.SendValidation(5);
+        const auto next = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL(next->Cookie, 5u);
         UNIT_ASSERT_VALUES_EQUAL_C(next->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, next->Get()->Record.DebugString());
     }
 

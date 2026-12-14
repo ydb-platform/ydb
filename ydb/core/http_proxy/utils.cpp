@@ -2,7 +2,6 @@
 
 #include "http_req.h"
 
-#include <library/cpp/string_utils/quote/quote.h>
 #include <ydb/core/base/path.h>
 #include <ydb/services/sqs_topic/queue_url/utils.h>
 
@@ -143,7 +142,7 @@ TString MakeSqsRequestEndpoint(const THttpRequestContext& httpContext) {
 namespace {
 
 struct TQueueRequestTarget {
-    TString DecodedPath;
+    TString Path;
     TString Database;
 };
 
@@ -155,46 +154,25 @@ TMaybe<TQueueRequestTarget> AcceptQueuePath(TString path) {
     return TQueueRequestTarget{std::move(path), std::move(parsed->Database)};
 }
 
-// A field may contain a literal percent escape, such as the consumer "c%31".
-// That path already parses. Decoding it first turns the four bytes into "c1"
-// and the length check fails. Java SDK v1's Apache client only rewrites the
-// empty segment in "//" to "/%2F" after signing; other bytes stay as they are.
-// Try the raw path, then that transport rewrite, and only then a single decode.
-TString RestoreSdkDoubleSlash(TStringBuf path) {
-    const size_t pos = path.find("/%2F");
-    if (pos == TString::npos) {
-        return TString{path};
-    }
-    TString restored;
-    restored.reserve(path.size());
-    restored.append(path.Head(pos));
-    restored.append("//");
-    restored.append(path.Tail(pos + 4));
-    return restored;
-}
-
+// Raw path first, so a literal percent in a field (consumer "c%31") keeps its length.
+// The SDK transport only rewrites "//" to "/%2F"; that is the other form we accept.
 TMaybe<TQueueRequestTarget> TryParseQueueRequestTarget(TStringBuf url) {
     const TString raw{url.Before('?')};
     if (auto parsed = AcceptQueuePath(raw)) {
         return parsed;
     }
-    if (TString restored = RestoreSdkDoubleSlash(raw); restored != raw) {
-        if (auto parsed = AcceptQueuePath(std::move(restored))) {
-            return parsed;
-        }
-    }
-    const TString decoded = UrlUnescapeRet(raw);
-    if (decoded == raw) {
+    TString restored = NSqsTopic::UndoJavaSdkDoubleSlash(raw);
+    if (restored == raw) {
         return {};
     }
-    return AcceptQueuePath(decoded);
+    return AcceptQueuePath(std::move(restored));
 }
 
 } // namespace
 
 TString QueueUrlPathFromRequestTarget(TStringBuf url) {
     if (auto target = TryParseQueueRequestTarget(url)) {
-        return target->DecodedPath;
+        return target->Path;
     }
     return {};
 }

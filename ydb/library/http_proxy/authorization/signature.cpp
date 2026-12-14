@@ -162,22 +162,15 @@ void TAwsRequestSignV4::ParseAuthorization(const THttpInput& input) {
     }
 }
 
-// Java SDK v1 signs the resource path, then URI.normalize() drops the empty
-// segment in "//". The Apache client afterwards rewrites that "//" to "/%2F".
-// Undo the rewrite and collapse the empty segment so the canonical path matches
-// the string the SDK signed. A path that is not a v1 QueueUrl is left unchanged,
-// including a literal "%2F" that the signer encoded as "%252F".
+// The SDK signs the path after URI.normalize() drops the empty segment in "//",
+// then the Apache client rewrites that "//" to "/%2F". Collapse the restored
+// path so the canonical URI matches the signed string. Leave any other path
+// unchanged: a literal "%2F" is encoded again as "%252F".
 TString CanonicalUriPath(TStringBuf wirePath) {
-    const size_t pos = wirePath.find("/%2F");
-    if (pos == TString::npos) {
+    const TString restored = NSqsTopic::UndoJavaSdkDoubleSlash(wirePath);
+    if (restored == wirePath) {
         return TString{wirePath};
     }
-    TString restored;
-    restored.reserve(wirePath.size());
-    restored.append(wirePath.Head(pos));
-    restored.append("//");
-    restored.append(wirePath.Tail(pos + 4));
-
     const auto parsed = NSqsTopic::ParseQueueUrlPath(restored);
     if (!parsed.has_value() || !parsed->Database.StartsWith('/')) {
         return TString{wirePath};

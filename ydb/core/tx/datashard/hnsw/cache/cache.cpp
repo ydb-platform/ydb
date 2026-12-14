@@ -85,7 +85,7 @@ private:
         }
         Send(ev->Sender, response.Release());
         if (Enabled() && Tracker->HasLimit()) {
-            Send(ev->Sender, new NMemory::TEvConsumerLimit(Tracker->GetLimit()));
+            Send(ev->Sender, new NMemory::TEvConsumerLimit(NMemory::EMemoryConsumerKind::SharedCache, Tracker->GetLimit()));
         }
     }
 
@@ -123,7 +123,7 @@ private:
             }
         }
         for (const auto& [client, _] : Clients) {
-            Send(client, new NMemory::TEvConsumerLimit(Tracker->GetLimit()));
+            Send(client, new NMemory::TEvConsumerLimit(NMemory::EMemoryConsumerKind::SharedCache, Tracker->GetLimit()));
         }
         UpdateTotals();
     }
@@ -132,7 +132,7 @@ private:
         if (ev->Get()->SourceType == NMemory::TEvConsumerRegister::EventType) {
             Tracker->SetLimit(0);
             for (const auto& [client, _] : Clients) {
-                Send(client, new NMemory::TEvConsumerLimit(0));
+                Send(client, new NMemory::TEvConsumerLimit(NMemory::EMemoryConsumerKind::SharedCache, 0));
             }
         }
     }

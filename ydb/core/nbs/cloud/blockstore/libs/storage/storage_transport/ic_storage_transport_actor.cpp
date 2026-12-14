@@ -89,18 +89,10 @@ void RejectRequestsForNode(
     for (auto it = map.begin(); it != map.end();) {
         auto& request = it->second;
         if (request->ServiceId.NodeId() == nodeId) {
-            const bool toPBuffer =
-                request->Credentials.RequestKind ==
-                NKikimrBlobStorage::NDDisk::TQueryCredentials::
-                    REQUEST_KIND_TO_PERSISTENT_BUFFER;
-            if (toPBuffer) {
-                // Nobody watches the disconnect of a PBuffer connection.
-                NKikimrBlobStorage::NDDisk::TEvConnectResult record;
-                SetUndeliveryError(record);
-                request->ConnectPromise.SetValue(std::move(record));
-            } else {
-                request->DisconnectPromise.SetValue(nodeId);
-            }
+            // The node is gone before the connect was answered.
+            NKikimrBlobStorage::NDDisk::TEvConnectResult record;
+            SetUndeliveryError(record);
+            request->ConnectPromise.SetValue(std::move(record));
 
             map.erase(it++);
         } else {

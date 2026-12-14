@@ -15,6 +15,7 @@
 #include <ydb/core/protos/feature_flags.pb.h>
 #include <ydb/core/protos/node_broker.pb.h>
 #include <ydb/core/protos/alloc.pb.h>
+#include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/resource_broker.pb.h>
 #include <ydb/core/protos/http_config.pb.h>
 #include <ydb/core/protos/local.pb.h>

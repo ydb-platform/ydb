@@ -52,6 +52,7 @@ PEERDIR(
     yql/essentials/minikql
     yql/essentials/minikql/comp_nodes
     yql/essentials/providers/common/config
+    yql/essentials/providers/common/config/transformer
     yql/essentials/providers/common/dq
     yql/essentials/providers/common/proto
     yql/essentials/providers/common/provider

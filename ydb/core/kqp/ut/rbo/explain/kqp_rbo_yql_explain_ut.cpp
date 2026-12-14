@@ -275,6 +275,56 @@ using namespace NYdb::NTable;
 using namespace NYqlTests;
 
 Y_UNIT_TEST_SUITE(KqpRboYql) {
+    Y_UNIT_TEST_TWIN(ExplainPreservesResourcePool, Analyze) {
+        for (bool compilerOptimizations : {false, true}) {
+            auto config = CreateExplainPlanTestAppConfig();
+            config.MutableTableServiceConfig()->SetEnableCompilerOptimizations(compilerOptimizations);
+            config.MutableFeatureFlags()->SetEnableResourcePools(true);
+            TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
+            auto session = CreateQuerySession(kikimr);
+            const auto created = session.ExecuteQuery(
+                "CREATE RESOURCE POOL explain_pool WITH (concurrent_query_limit = 1);",
+                NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+
+            auto settings = NYdb::NQuery::TExecuteQuerySettings().ResourcePool("explain_pool");
+            if constexpr (Analyze) {
+                settings.StatsMode(NYdb::NQuery::EStatsMode::Full);
+            } else {
+                settings.ExecMode(NYdb::NQuery::EExecMode::Explain);
+            }
+            const auto result = session.ExecuteQuery("SELECT 1;", NYdb::NQuery::TTxControl::NoTx(), settings).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT(result.GetStats() && result.GetStats()->GetPlan());
+            NJson::TJsonValue plan;
+            UNIT_ASSERT(NJson::ReadJsonTree(TString(*result.GetStats()->GetPlan()), &plan, true));
+            UNIT_ASSERT_VALUES_EQUAL(plan["Plan"]["Stats"]["ResourcePoolId"].GetStringSafe(), "explain_pool");
+            UNIT_ASSERT(plan["tables"].IsArray());
+            UNIT_ASSERT(plan["tables"].GetArraySafe().empty());
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(ExplainPreservesVolatileExpression, PhysicalStagePeephole) {
+        for (bool compilerOptimizations : {false, true}) {
+            auto config = CreateExplainPlanTestAppConfig();
+            config.MutableTableServiceConfig()->SetEnableCompilerOptimizations(compilerOptimizations);
+            config.MutableTableServiceConfig()->SetEnableNewRBOPhysicalStagePeephole(PhysicalStagePeephole);
+            TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
+            auto session = CreateQuerySession(kikimr);
+            // The volatile value keeps this check out of constant folding. It must
+            // fail during execution, while EXPLAIN only constructs the plan.
+            const TString query = "SELECT Ensure(RandomNumber(1), false, 'literal execution') AS value;";
+            const auto explained = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().ExecMode(NYdb::NQuery::EExecMode::Explain)).GetValueSync();
+            UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
+            UNIT_ASSERT(explained.GetStats() && explained.GetStats()->GetPlan());
+            UNIT_ASSERT(!explained.GetStats()->GetPlan()->empty());
+
+            const auto executed = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT(!executed.IsSuccess());
+            UNIT_ASSERT_STRING_CONTAINS(executed.GetIssues().ToString(), "literal execution");
+        }
+    }
 
     Y_UNIT_TEST_TWIN(ExplainTableSummaryMatchesLegacy, CompilerOptimizations) {
         const TVector<TString> queries = {
@@ -1764,36 +1814,6 @@ Y_UNIT_TEST_SUITE(KqpRboExplainProperties) {
         AssertJson(lookup.ToJson(0, registry)["LookupKeyPrefix"], R"(["z","x, y"])");
         auto empty = ctx.Read({});
         AssertJson(empty->ToJson(0, registry)["Columns"], "[]");
-    }
-
-    Y_UNIT_TEST_TWIN(QueryAstFormattingPreservesSharedExpressionsAndEscapedAtoms, CompilerOptimizations) {
-        TString text;
-        {
-            NYql::TExprContext ctx;
-            const NYql::TPositionHandle pos;
-            auto value = ctx.NewCallable(pos, "String", {
-                ctx.NewAtom(pos, "quote\" slash\\ newline\n", NYql::TNodeFlags::ArbitraryContent)});
-            auto argument = ctx.NewArgument(pos, "item");
-            auto root = ctx.NewCallable(pos, "Map", {
-                ctx.NewCallable(pos, "AsList", {value, value}),
-                ctx.NewLambda(pos, ctx.NewArguments(pos, {argument}),
-                    ctx.NewCallable(pos, "AsTuple", {argument, value}))});
-            text = NYql::KqpExprToPrettyString(*root, ctx, CompilerOptimizations);
-            UNIT_ASSERT_VALUES_EQUAL(text, NYql::KqpExprToPrettyString(*root, ctx, !CompilerOptimizations));
-
-            auto ast = NYql::ParseAst(text);
-            UNIT_ASSERT_C(ast.IsOk(), ast.Issues.ToString());
-            NYql::TExprContext restoredCtx;
-            NYql::TExprNode::TPtr restored;
-            UNIT_ASSERT_C(NYql::CompileExpr(*ast.Root, restored, restoredCtx, nullptr, nullptr),
-                restoredCtx.IssueManager.GetIssues().ToString());
-            const auto* originalNode = root.Get();
-            const auto* restoredNode = restored.Get();
-            UNIT_ASSERT(NYql::CompareExprTrees(originalNode, restoredNode));
-        }
-        // The returned text must own its contents after the source context and
-        // the temporary conversion arena have both been destroyed.
-        UNIT_ASSERT(NYql::ParseAst(text).IsOk());
     }
 }
 

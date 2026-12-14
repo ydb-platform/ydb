@@ -13,11 +13,16 @@
 
 namespace NKikimr {
 
+struct TAuditPayloadLimits {
+    size_t Raw = Max<size_t>();
+    size_t WithFraming = Max<size_t>();
+};
+
 class TAuditLogBackend final : public TLogBackend, public NAudit::ILimitedAuditLogBackend {
 public:
-    TAuditLogBackend(const TString& jsonEnvelope, THolder<TLogBackend> logBackend, size_t maxBytes = Max<size_t>())
+    TAuditLogBackend(const TString& jsonEnvelope, THolder<TLogBackend> logBackend, TAuditPayloadLimits limits = {})
         : LogBackend(std::move(logBackend))
-        , MaxBytes(maxBytes)
+        , Limits(limits)
     {
         if (jsonEnvelope) {
             JsonEnvelope.emplace(jsonEnvelope);
@@ -25,22 +30,41 @@ public:
     }
 
     size_t MaxRecordBytes() const override {
-        return MaxBytes;
+        return Limits.Raw;
     }
 
-    bool TryWriteData(const TLogRecord& rec) override {
-        return Write(rec, MaxBytes);
+    bool TryWriteData(const TLogRecord& rec, TString& fallback) override {
+        return Write(rec, &fallback);
+    }
+
+    void WritePrepared(const TLogRecord& rec) override {
+        LogBackend->WriteData(rec);
     }
 
     void WriteData(const TLogRecord& rec) override {
-        Write(rec, Max<size_t>());
+        Write(rec, nullptr);
     }
 
 private:
-    bool Write(const TLogRecord& rec, size_t limit) {
-        // The default Unified Agent converter strips a single trailing newline.
-        const auto fits = [limit](TStringBuf data) {
-            return data.size() - data.EndsWith('\n') <= limit;
+    bool Write(const TLogRecord& rec, TString* fallback) {
+        const auto fits = [&](TStringBuf data) {
+            if (!fallback) {
+                return true;
+            }
+            // The default Unified Agent converter strips a single trailing newline.
+            const size_t size = data.size() - data.EndsWith('\n');
+            if (size > Limits.Raw) {
+                return false;
+            }
+            if (size <= Limits.WithFraming) {
+                return true;
+            }
+            // Only the UA session knows the receiver's advertised protobuf limit.
+            // Keep the smallest eligible payload for it to check, including the envelope.
+            if (fallback->empty() || data.size() < fallback->size()) {
+                fallback->assign(data);
+            }
+            return false;
         };
         if (!JsonEnvelope) {
             if (!fits(TStringBuf(rec.Data, rec.Len))) {
@@ -94,7 +118,7 @@ private:
 private:
     std::optional<TJsonEnvelope> JsonEnvelope;
     const THolder<TLogBackend> LogBackend;
-    const size_t MaxBytes;
+    const TAuditPayloadLimits Limits;
 };
 
 TAutoPtr<TLogBackend> CreateLogBackendWithUnifiedAgent(
@@ -200,13 +224,13 @@ static const NKikimrConfig::TUAClientConfig& GetAuditUAClientConfig(const NKikim
     return uaBackend.HasUAClientConfig() ? uaBackend.GetUAClientConfig() : appConfig.GetLogConfig().GetUAClientConfig();
 }
 
-static size_t AuditPayloadLimit(const NKikimrConfig::TUAClientConfig& config) {
+static TAuditPayloadLimits AuditPayloadLimits(const NKikimrConfig::TUAClientConfig& config) {
     const size_t grpcLimit = config.HasGrpcMaxMessageSize()
         ? config.GetGrpcMaxMessageSize() : NUnifiedAgent::TClientParameters::DefaultGrpcMaxMessageSize;
     const auto empty = NUnifiedAgent::MakeDefaultRecordConverter()->Convert(TLogRecord(ELogPriority::TLOG_INFO, "", 0));
 
-    // The session handshakes asynchronously. A single serialized record must fit
-    // the configured sender limit even before the receiver advertises its larger limit.
+    // The session handshakes asynchronously. Prefer a single protobuf that fits
+    // even if the receiver's limit is only just above the sender's raw limit.
     NUnifiedAgentProto::Request request;
     auto* batch = request.MutableDataBatch();
     batch->AddSeqNo(Max<ui64>());
@@ -221,15 +245,17 @@ static size_t AuditPayloadLimit(const NKikimrConfig::TUAClientConfig& config) {
     const auto lengthBytes = google::protobuf::io::CodedOutputStream::VarintSize64(grpcLimit);
     const size_t wireOverhead = request.ByteSizeLong() + 2 * (lengthBytes - 1);
     const size_t rawOverhead = NUnifiedAgent::SizeOf(empty);
-    const size_t inflightLimit = config.GetMaxInflightBytes();
-    return Min(grpcLimit > wireOverhead ? grpcLimit - wireOverhead : 0,
-        inflightLimit > rawOverhead ? inflightLimit - rawOverhead : 0);
+    const size_t rawLimit = Min<size_t>(grpcLimit, config.GetMaxInflightBytes());
+    return {
+        .Raw = rawLimit > rawOverhead ? rawLimit - rawOverhead : 0,
+        .WithFraming = grpcLimit > wireOverhead ? grpcLimit - wireOverhead : 0,
+    };
 }
 
 THolder<TLogBackend> TLogBackendBuildHelper::WrapAuditLogUnifiedAgentBackend(
         THolder<TLogBackend> backend, const NKikimrConfig::TAppConfig& appConfig) {
     return MakeHolder<TAuditLogBackend>(appConfig.GetAuditConfig().GetUnifiedAgentBackend().GetLogJsonEnvelope(),
-        std::move(backend), AuditPayloadLimit(GetAuditUAClientConfig(appConfig)));
+        std::move(backend), AuditPayloadLimits(GetAuditUAClientConfig(appConfig)));
 }
 
 TAutoPtr<TLogBackend> CreateAuditLogUnifiedAgentBackend(

@@ -8,6 +8,7 @@
 #include <ydb/library/actors/core/actor.h>
 #include <ydb/library/actors/interconnect/address/interconnect_address.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/logger/stream.h>
@@ -292,6 +293,49 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         UNIT_ASSERT_LE(AgentRequestSize(result), 1024);
         UNIT_ASSERT_STRING_CONTAINS(result, R"("subject":")" + name + "\"");
         UNIT_ASSERT_STRING_CONTAINS(result, R"("truncated_fields":"sanitized_token login_user")");
+    }
+
+    Y_UNIT_TEST(LoggingLoginKeepsSidWhenOnlyRemovingDuplicatesFits) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableAuditConfig()->MutableUnifiedAgentBackend()->MutableUAClientConfig()->SetMaxInflightBytes(290);
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT, config);
+        const TString name = "serviceauthenticationaccount1234";
+        const auto result = test.SendAuditLog({
+            {"component", "grpc-login"}, {"operation", "LOGIN"}, {"status", "SUCCESS"},
+            {"subject", name}, {"login_user", name}, {"sanitized_token", TString(256, 'b')},
+            {"remote_address", "2001:db8:85a3:1234:127a:8a2e:370:7334"}, {"database", "/Root"},
+        });
+        UNIT_ASSERT_LE(NUnifiedAgent::SizeOf(AgentMessage(result)), 290);
+        UNIT_ASSERT_STRING_CONTAINS(result, "subject=" + name + ",");
+        UNIT_ASSERT_STRING_CONTAINS(result, "database=/Root, truncated_fields=sanitized_token login_user");
+    }
+
+    Y_UNIT_TEST_TWIN(LoggingLoginKeepsFailureAtSmallSenderLimit, WithEnvelope) {
+        const size_t limit = WithEnvelope ? 260 : 242;
+        NKikimrConfig::TAppConfig config;
+        auto* ua = config.MutableAuditConfig()->MutableUnifiedAgentBackend();
+        ua->MutableUAClientConfig()->SetGrpcMaxMessageSize(limit);
+        if (WithEnvelope) {
+            ua->SetLogJsonEnvelope(R"({"message":"%message%"})");
+        }
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT, config);
+        const auto result = test.SendAuditLog({
+            {"component", "grpc-login"}, {"subject", "{none}"}, {"remote_address", "::1"},
+            {"sanitized_token", "{none}"}, {"operation", "LOGIN"}, {"status", "ERROR"},
+            {"detailed_status", "UNAUTHORIZED"}, {"reason", "Cannot find user 'bob'"},
+            {"database", "/Root"}, {"login_user", "bob"},
+        });
+        UNIT_ASSERT_LE(NUnifiedAgent::SizeOf(AgentMessage(result)), limit);
+        UNIT_ASSERT_LE(AgentRequestSize(result, 1, Now().MicroSeconds()), limit + 1);
+        UNIT_ASSERT_LE(AgentRequestSize(result), 512);
+        NJson::TJsonValue envelope;
+        if (WithEnvelope) {
+            UNIT_ASSERT(NJson::ReadJsonTree(result, &envelope));
+        }
+        const auto& line = WithEnvelope ? envelope["message"].GetStringSafe() : result;
+        UNIT_ASSERT_STRING_CONTAINS(line, "component=grpc-login");
+        UNIT_ASSERT_STRING_CONTAINS(line, "operation=LOGIN, status=ERROR, detailed_status=UNAUTHORIZED");
+        UNIT_ASSERT_STRING_CONTAINS(line, "truncated_fields=");
     }
 
     static void CheckLoginFitsDestination(NKikimrConfig::TAuditConfig::EFormat format, size_t limit, size_t nameSize) {

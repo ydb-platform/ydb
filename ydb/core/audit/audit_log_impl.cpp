@@ -170,6 +170,7 @@ void RegisterAuditLogItemBuilder(NKikimrConfig::TAuditConfig::EFormat format, TA
 
 static bool WriteLimitedLogin(ILimitedAuditLogBackend& backend, TAuditLogItemBuilder build,
         TInstant time, const TAuditLogParts& parts) {
+    TString fallback;
     const auto tryWrite = [&](const TAuditLogParts& fields) {
         // Avoid expanding an unbounded submitted name that cannot fit even before escaping.
         size_t remaining = backend.MaxRecordBytes();
@@ -180,17 +181,19 @@ static bool WriteLimitedLogin(ILimitedAuditLogBackend& backend, TAuditLogItemBui
             remaining -= value.size();
         }
         const auto line = build(time, fields);
-        return line.empty() || backend.TryWriteData(TLogRecord(ELogPriority::TLOG_INFO, line.data(), line.size()));
+        return line.empty() || backend.TryWriteData(TLogRecord(ELogPriority::TLOG_INFO, line.data(), line.size()), fallback);
     };
     if (tryWrite(parts)) {
         return true;
     }
 
-    const auto tryPreviews = [&](size_t fieldBytes, size_t subjectBytes = Max<size_t>()) {
+    const auto tryPreviews = [&](size_t preview, bool shortenSubject) {
         TAuditLogParts shortened = parts;
         TString truncated;
         for (const TStringBuf key : {"sanitized_token", "login_user", "database", "reason", "remote_address", "subject"}) {
-            const auto preview = key == "subject" ? subjectBytes : fieldBytes;
+            if (key == "subject" && !shortenSubject) {
+                break;
+            }
             const auto part = FindIf(shortened, [key](const auto& field) { return field.first == key; });
             if (part == shortened.end() || part->second.size() <= preview
                 || (preview && (part->second == "{none}" || key == "remote_address"))) {
@@ -206,6 +209,10 @@ static bool WriteLimitedLogin(ILimitedAuditLogBackend& backend, TAuditLogItemBui
                 truncated += ' ';
             }
             truncated += key;
+            // The first pass already tried these combinations with the original SID.
+            if (shortenSubject && key != "subject") {
+                continue;
+            }
             shortened.emplace_back("truncated_fields", truncated);
             if (tryWrite(shortened)) {
                 return true;
@@ -215,11 +222,20 @@ static bool WriteLimitedLogin(ILimitedAuditLogBackend& backend, TAuditLogItemBui
         return false;
     };
 
-    // Both login_user and the token can repeat the SID. Try both preview sizes
-    // before touching the SID itself. Four bytes fit any UTF-8 character.
-    return tryPreviews(64) || tryPreviews(4)
-        || tryPreviews(64, 64) || tryPreviews(4, 4)
-        || tryPreviews(0, 0);
+    // Both login_user and the token can repeat the SID. Omit them before
+    // shortening the authenticated identity. Four bytes fit any UTF-8 character.
+    for (const bool shortenSubject : {false, true}) {
+        for (const size_t preview : {64, 4, 0}) {
+            if (tryPreviews(preview, shortenSubject)) {
+                return true;
+            }
+        }
+    }
+    if (fallback.empty()) {
+        return false;
+    }
+    backend.WritePrepared(TLogRecord(ELogPriority::TLOG_INFO, fallback.data(), fallback.size()));
+    return true;
 }
 
 static void WriteLog(TInstant time, const TAuditLogParts& parts, TAuditLogItemBuilder build,

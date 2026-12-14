@@ -66,6 +66,8 @@
 #include <ydb/library/actors/wilson/wilson_span.h>
 #include <ydb/library/actors/wilson/wilson_trace.h>
 
+#include <algorithm>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_SESSION
 
 LWTRACE_USING(KQP_PROVIDER);
@@ -1702,6 +1704,23 @@ public:
         SetBackupReadHint();
         const NKqpProto::TKqpPhyQuery& phyQuery = QueryState->PreparedQuery->GetPhysicalQuery();
 
+        const bool collectAffectedRows = QueryState->GetCollectAffectedRows();
+        if (collectAffectedRows) {
+            // Reject CTAS before its first statement creates a temporary table.
+            if (QueryState->IsCreateTableAs()) {
+                ReplyQueryError(Ydb::StatusIds::UNSUPPORTED,
+                    "CREATE TABLE AS SELECT does not support affected rows statistics (CollectAffectedRows).");
+                return false;
+            }
+            for (const auto& tx : phyQuery.GetTransactions()) {
+                if (tx.GetSchemeOperation().HasTruncateTable() || FindTableTruncateSink(tx)) {
+                    ReplyQueryError(Ydb::StatusIds::UNSUPPORTED,
+                        "TRUNCATE TABLE does not support affected rows statistics (CollectAffectedRows).");
+                    return false;
+                }
+            }
+        }
+
         const bool allowModifications = QueryState->IsInternalCall() || QueryState->IsCreateTableAs()
             || AppData()->FeatureFlags.GetEnableClientModifications();
         if (!allowModifications) {
@@ -1799,6 +1818,20 @@ public:
         }
 
         const auto& access = QueryState->PreparedQuery->GetTableAccess();
+        if (collectAffectedRows) {
+            // Check every table in the plan, including tables accessed alongside row tables in a stage.
+            const bool hasColumnShard = access.HasOlapRead || access.HasOlapWrite
+                || std::ranges::any_of(phyQuery.GetTransactions(), [](const auto& tx) {
+                    return std::ranges::any_of(tx.GetTables(), [](const auto& table) {
+                        return table.GetKind() == NKqpProto::TABLE_KIND_OLAP;
+                    });
+                });
+            if (hasColumnShard) {
+                ReplyQueryError(Ydb::StatusIds::UNSUPPORTED,
+                    "ColumnShard does not support affected rows statistics (CollectAffectedRows).");
+                return false;
+            }
+        }
         QueryState->TxCtx->HasOlapTable |= access.HasOlapWrite || access.HasOlapRead;
         QueryState->TxCtx->HasOltpTable |= access.HasOltpWrite || access.HasOltpRead;
         QueryState->TxCtx->HasTableWrite |= access.HasOlapWrite || access.HasOltpWrite;

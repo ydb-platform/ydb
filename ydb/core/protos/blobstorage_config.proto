@@ -717,7 +717,8 @@ message TUpdateBridgeGroupInfo {
 
 message TReconfigureVirtualGroup {
     string Name = 1;
-    // Changing the bucket or key prefix redirects existing locators. Move any referenced objects first.
+    // The bucket and effective key prefix are fixed. To correct an unused destination, clear the backend
+    // with an empty message and wait for the tablet to verify there are no S3 references or pending cleanup.
     optional NKikimrBlobDepot.TS3BackendSettings S3BackendSettings = 2;
     // Confirm the new route accesses the same S3 objects, including writes already in flight.
     bool ConfirmS3RouteChange = 3;

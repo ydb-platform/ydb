@@ -1,3 +1,5 @@
+#include <ydb/services/workload_manager/common/service_id.h>
+#include <ydb/services/workload_manager/events.h>
 #include <ydb/public/api/protos/ydb_export.pb.h>
 #include <ydb/public/api/protos/ydb_coordination.pb.h>
 #include <ydb/public/api/protos/ydb_import.pb.h>
@@ -5897,6 +5899,112 @@ state: STATE_ENABLED
         const auto& feeds = metadata.GetAsyncReplicationFeeds();
         UNIT_ASSERT_C(feeds, "known-and-empty must be distinguishable from unknown");
         UNIT_ASSERT(feeds->empty());
+    }
+
+    Y_UNIT_TEST_TWIN(EncryptedWorkloadPoolResume, AlterPool) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableExportFiltering(true);
+        const auto service = Runtime().AllocateEdgeActor();
+        Runtime().RegisterService(NWorkloadManager::MakeServiceId(Runtime().GetNodeId()), service);
+        TBlockEvents<NWorkloadManager::TEvGetVersion> versionRequests(Runtime());
+
+        TestMkDir(Runtime(), 98, "/MyRoot", ".metadata/workload_manager/pools");
+        Env().TestWaitNotification(Runtime(), 98);
+        TestCreateResourcePool(Runtime(), 99, "/MyRoot/.metadata/workload_manager/pools", R"(
+            Name: "analytics" Properties { Properties { key: "concurrent_query_limit" value: "9" } }
+        )", {NKikimrScheme::StatusAccepted});
+        Env().TestWaitNotification(Runtime(), 99);
+        TestCreateResourcePool(Runtime(), 100, "/MyRoot/.metadata/workload_manager/pools", R"(Name: "reporting")",
+            {NKikimrScheme::StatusAccepted});
+        Env().TestWaitNotification(Runtime(), 100);
+        TBlockEvents<NKikimr::NSchemeShard::TEvPrivate::TEvExportSchemeUploadResult> uploaded(Runtime());
+        TestExport(Runtime(), 101, "/MyRoot", Sprintf(R"(
+            WorkloadVersion: "initial"
+            ExportToS3Settings {
+              endpoint: "localhost:%d" scheme: HTTP destination_prefix: "backup"
+              encryption_settings { encryption_algorithm: "AES-128-GCM" symmetric_key { key: "0123456789012345" } }
+              items { source_path: "/MyRoot/.metadata/workload_manager/pools/analytics" }
+              items { source_path: "/MyRoot/.metadata/workload_manager/pools/reporting" }
+            }
+        )", S3Port()));
+        Runtime().WaitFor("both pools uploaded", [&] { return uploaded.size() == 2; });
+        UNIT_ASSERT(versionRequests.empty()); // Initial version is supplied by the RPC layer.
+        const TString file = "/backup/001/create_resource_pool.sql.enc";
+        const TString ciphertext = GetS3FileContent(file);
+        UNIT_ASSERT(!ciphertext.empty());
+        if (AlterPool) {
+            TestAlterResourcePool(Runtime(), 102, "/MyRoot/.metadata/workload_manager/pools", R"(
+                Name: "analytics" Properties { Properties { key: "concurrent_query_limit" value: "12" } }
+            )", {NKikimrScheme::StatusAccepted});
+            Env().TestWaitNotification(Runtime(), 102);
+        }
+        uploaded.Stop();
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        Runtime().WaitFor("resume version request", [&] { return !versionRequests.empty(); });
+        const auto& request = versionRequests.front();
+        UNIT_ASSERT_VALUES_EQUAL(request->Get()->Database, "/MyRoot");
+        Runtime().Send(new IEventHandle(request->Sender, service,
+            new NWorkloadManager::TEvGetVersionResponse(Ydb::StatusIds::SUCCESS, AlterPool ? "changed" : "initial"),
+            0, request->Cookie));
+        Env().TestWaitNotification(Runtime(), 101);
+        const auto result = TestGetExport(Runtime(), 101, "/MyRoot", AlterPool ? Ydb::StatusIds::CANCELLED : Ydb::StatusIds::SUCCESS);
+        if (AlterPool) {
+            UNIT_ASSERT_STRING_CONTAINS(result.ShortDebugString(), "Workload version changed");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(GetS3FileContent(file), ciphertext);
+        UNIT_ASSERT_VALUES_EQUAL(versionRequests.size(), 1u);
+        uploaded.Unblock();
+    }
+
+    Y_UNIT_TEST_TWIN(WorkloadOnlyExport, Reboot) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableExportFiltering(true);
+        TBlockEvents<NKikimr::NSchemeShard::TEvPrivate::TEvExportUploadMetadataResult> results(Runtime(),
+            [](auto&) { return Reboot; });
+        TestMkDir(Runtime(), 98, "/MyRoot", ".metadata/workload_manager/pools");
+        Env().TestWaitNotification(Runtime(), 98);
+        TestCreateResourcePool(Runtime(), 99, "/MyRoot/.metadata/workload_manager/pools", R"(
+            Name: "analytics"
+            Properties { Properties { key: "concurrent_query_limit" value: "9" } }
+        )", {NKikimrScheme::StatusAccepted});
+        Env().TestWaitNotification(Runtime(), 99);
+        const ui64 exportId = 101;
+        TestExport(Runtime(), exportId, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              destination_prefix: "backup"
+              items {
+                source_path: "/MyRoot/.metadata/workload_manager/pools/analytics"
+                destination_prefix: ".../workload_manager/pools/001"
+              }
+            }
+        )", S3Port()));
+        if (Reboot) {
+            Runtime().WaitFor("export metadata uploaded", [&] { return !results.empty(); });
+            TestAlterResourcePool(Runtime(), 102, "/MyRoot/.metadata/workload_manager/pools", R"(
+                Name: "analytics"
+                Properties { Properties { key: "concurrent_query_limit" value: "12" } }
+            )", {NKikimrScheme::StatusAccepted});
+            Env().TestWaitNotification(Runtime(), 102);
+            results.Stop();
+            RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        }
+        Env().TestWaitNotification(Runtime(), exportId);
+        results.Unblock();
+        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        const TString prefix = "/backup/.../workload_manager/pools/001/";
+        UNIT_ASSERT(HasS3File(prefix + "data_complete.json"));
+        UNIT_ASSERT(HasS3File("/backup/export_complete.json"));
+        UNIT_ASSERT_STRING_CONTAINS(GetS3FileContent(prefix + "create_resource_pool.sql"),
+            Reboot ? "concurrent_query_limit = '12'" : "concurrent_query_limit = '9'");
+        NBackup::TSchemaMapping mapping;
+        TString error;
+        UNIT_ASSERT_C(mapping.Deserialize(GetS3FileContent("/backup/SchemaMapping/mapping.json"), error), error);
+        UNIT_ASSERT_VALUES_EQUAL(mapping.Items.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(mapping.Items.front().ObjectPath, ".../workload_manager/pools/analytics");
+        UNIT_ASSERT_VALUES_EQUAL(mapping.Items.front().ExportPrefix, ".../workload_manager/pools/001");
     }
 
     Y_UNIT_TEST(SchemaMapping) {

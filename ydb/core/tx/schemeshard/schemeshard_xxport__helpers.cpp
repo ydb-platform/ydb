@@ -60,6 +60,9 @@ const TVector<XxportProperties>& GetXxportProperties() {
 }
 
 TMaybe<XxportProperties> PathTypeToXxportProperties(NKikimrSchemeOp::EPathType pathType) {
+    if (pathType == NKikimrSchemeOp::EPathTypeResourcePool) {
+        return XxportProperties{NYdb::NDump::NFiles::CreateResourcePool().FileName, NBackup::EBackupFileType::WorkloadCreate, pathType};
+    }
     auto it = std::ranges::find_if(GetXxportProperties(), [&](const XxportProperties& prop) {
         return prop.PathType == pathType;
     });

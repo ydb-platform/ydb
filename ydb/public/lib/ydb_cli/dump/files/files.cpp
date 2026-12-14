@@ -23,6 +23,8 @@ enum EFilesType {
     CREATE_EXTERNAL_TABLE,
     SYSTEM_VIEW,
     CREATE_TRANSFER,
+    CREATE_RESOURCE_POOL,
+    CREATE_RESOURCE_POOL_CLASSIFIER,
 };
 
 static constexpr TFileInfo FILES_INFO[] = {
@@ -46,6 +48,8 @@ static constexpr TFileInfo FILES_INFO[] = {
     {"create_external_table.sql", "external table"},
     {"system_view.pb", "system view"},
     {"create_transfer.sql", "transfer"},
+    {"create_resource_pool.sql", "resource pool"},
+    {"create_resource_pool_classifier.sql", "resource pool classifier"},
 };
 
 const TFileInfo& TableScheme() {
@@ -126,6 +130,14 @@ const TFileInfo& SystemView() {
 
 const TFileInfo& CreateTransfer() {
     return FILES_INFO[CREATE_TRANSFER];
+}
+
+const TFileInfo& CreateResourcePool() {
+    return FILES_INFO[CREATE_RESOURCE_POOL];
+}
+
+const TFileInfo& CreateResourcePoolClassifier() {
+    return FILES_INFO[CREATE_RESOURCE_POOL_CLASSIFIER];
 }
 
 } // NYdb::NDump::NFiles

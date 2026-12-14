@@ -20,6 +20,7 @@
 
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/metadata.h>
+#include <ydb/core/backup/common/workload_manager.h>
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/fulltext.h>
 #include <ydb/core/base/kmeans_clusters.h>
@@ -4179,6 +4180,7 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
         TPathId DstPathId;
         TString SrcPrefix;
         TString SrcPath; // Src path from schema mapping
+        NBackup::EWorkloadObject WorkloadKind = NBackup::EWorkloadObject::None;
         TMaybe<Ydb::Table::CreateTableRequest> Table;
         TMaybe<Ydb::Topic::CreateTopicRequest> Topic;
         TMaybe<Ydb::Table::DescribeSystemViewResult> SysView;
@@ -4239,6 +4241,8 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
     TMaybe<NBackup::TSchemaMapping> SchemaMapping;
     TActorId SchemaMappingGetter;
     bool CanRestoreRateLimiterMetering = false;
+    TString ExecutionIdentity;
+    bool WorkloadRestoreEnabled = true;
 
     EState State = EState::Invalid;
     TString Issue;
@@ -4392,6 +4396,7 @@ public:
         bool Success = true;
         TString ErrorMessage;
         size_t ErrorsCount = 0;
+        bool SkippedWorkload = false;
 
         void AddError(const TString& err);
     };

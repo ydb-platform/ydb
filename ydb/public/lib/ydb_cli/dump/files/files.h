@@ -27,5 +27,7 @@ const TFileInfo& CreateExternalDataSource();
 const TFileInfo& CreateExternalTable();
 const TFileInfo& SystemView();
 const TFileInfo& CreateTransfer();
+const TFileInfo& CreateResourcePool();
+const TFileInfo& CreateResourcePoolClassifier();
 
 } // NYdb::NDump:NFiles

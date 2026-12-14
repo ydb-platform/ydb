@@ -4,6 +4,7 @@
 #include <ydb/core/tx/schemeshard/sql_backup/sql_backup.h>
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/backup/common/workload_manager.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
@@ -110,6 +111,15 @@ bool BuildScheme(
     const auto pathType = GetPathType(describeResult);
 
     switch (pathType) {
+        case NKikimrSchemeOp::EPathTypeResourcePool: {
+            const auto& description = describeResult.GetPathDescription();
+            if (!description.HasResourcePoolDescription()) {
+                error = "Missing resource pool description";
+                return false;
+            }
+            scheme = NBackup::BuildResourcePoolQuery(description.GetResourcePoolDescription());
+            return true;
+        }
         case NKikimrSchemeOp::EPathTypePersQueueGroup:
             return BuildTopicScheme(describeResult, scheme, error);
         case NKikimrSchemeOp::EPathTypeKesus:

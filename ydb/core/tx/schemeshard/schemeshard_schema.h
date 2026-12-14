@@ -1760,6 +1760,8 @@ struct Schema : NIceDb::Schema {
         struct PeerName : Column<13, NScheme::NTypeIds::Utf8> {};
         struct SanitizedToken : Column<14, NScheme::NTypeIds::Utf8> {};
         struct CanRestoreRateLimiterMetering : Column<15, NScheme::NTypeIds::Bool> {};
+        struct ExecutionIdentity : Column<16, NScheme::NTypeIds::String> {};
+        struct WorkloadRestoreEnabled : Column<17, NScheme::NTypeIds::Bool> {};
 
         using TKey = TableKey<Id>;
         using TColumns = TableColumns<
@@ -1777,7 +1779,9 @@ struct Schema : NIceDb::Schema {
             EndTime,
             PeerName,
             SanitizedToken,
-            CanRestoreRateLimiterMetering
+            CanRestoreRateLimiterMetering,
+            ExecutionIdentity,
+            WorkloadRestoreEnabled
         >;
     };
 
@@ -1799,6 +1803,7 @@ struct Schema : NIceDb::Schema {
         struct SysView : Column<22, NScheme::NTypeIds::String> {};
         struct ReplicationConfig : Column<23, NScheme::NTypeIds::String> {};
         struct Kesus : Column<24, NScheme::NTypeIds::String> {};
+        struct WorkloadKind : Column<25, NScheme::NTypeIds::Uint8> {};
 
         struct State : Column<7, NScheme::NTypeIds::Byte> {};
         struct WaitTxId : Column<8, NScheme::NTypeIds::Uint64> { using Type = TTxId; };
@@ -1835,7 +1840,8 @@ struct Schema : NIceDb::Schema {
             ParentIndex,
             SysView,
             ReplicationConfig,
-            Kesus
+            Kesus,
+            WorkloadKind
         >;
     };
 

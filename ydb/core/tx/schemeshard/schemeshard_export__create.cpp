@@ -8,6 +8,7 @@
 #include "schemeshard_xxport__tx_base.h"
 
 #include <ydb/core/backup/common/omit_backup.h>
+#include <ydb/core/backup/common/workload_manager.h>
 #include <ydb/core/tx/datashard/export_data_format.h>
 #include <ydb/core/ydb_convert/table_description.h>
 
@@ -45,6 +46,7 @@ bool IsPathTypeTransferrable(const NKikimr::NSchemeShard::TExportInfo::TItem& it
 
 bool IsPathTypeSchemeObject(const NKikimr::NSchemeShard::TExportInfo::TItem& item) {
     switch (item.SourcePathType) {
+    case NKikimrSchemeOp::EPathTypeResourcePool:
     case NKikimrSchemeOp::EPathTypeView:
     case NKikimrSchemeOp::EPathTypePersQueueGroup:
     case NKikimrSchemeOp::EPathTypeKesus:
@@ -266,7 +268,14 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
                     }
                 }
             }
+            const bool workloadBackup = createExportRequest.HasWorkloadBackupEnabled()
+                ? createExportRequest.GetWorkloadBackupEnabled() : AppData()->FeatureFlags.GetEnableWorkloadManagerBackupRestore();
+            if (!workloadBackup && createExportRequest.ClassifierNamesSize()) {
+                return Reply(std::move(response), Ydb::StatusIds::UNSUPPORTED, "EnableWorkloadManagerBackupRestore is disabled");
+            }
+            bool allowPools = false;
             if constexpr (!std::is_same_v<TSettings, Ydb::Export::ExportToYtSettings>) {
+                allowPools = workloadBackup && !GetCommonDestination(settings).empty();
                 TString issues;
                 if (!ValidateExportSourcePaths(settings, CanonizePath(Self->RootPathElements), issues)) {
                     return Reply(std::move(response), Ydb::StatusIds::BAD_REQUEST, issues);
@@ -280,8 +289,14 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
                 exportInfo->EnableChecksums = AppData()->FeatureFlags.GetEnableChecksumsExport();
                 exportInfo->EnablePermissions = AppData()->FeatureFlags.GetEnablePermissionsExport();
             }
+            if (createExportRequest.HasWorkloadVersion()) {
+                exportInfo->ExportMetadata.SetWorkloadVersion(createExportRequest.GetWorkloadVersion());
+            }
+            for (const auto& name : createExportRequest.GetClassifierNames()) {
+                exportInfo->ExportMetadata.AddClassifiers()->SetName(name);
+            }
             TString explain;
-            if (!FillItems(*exportInfo, settings, explain)) {
+            if (!FillItems(*exportInfo, settings, allowPools, explain)) {
                 return Reply(
                     std::move(response),
                     Ydb::StatusIds::BAD_REQUEST,
@@ -291,6 +306,12 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
             if constexpr (std::is_same_v<TSettings, Ydb::Export::ExportToS3Settings>
                     || std::is_same_v<TSettings, Ydb::Export::ExportToFsSettings>)
             {
+                if (settings.has_encryption_settings() && exportInfo->ExportMetadata.GetWorkloadVersion().empty()
+                    && (exportInfo->ExportMetadata.ClassifiersSize() || AnyOf(exportInfo->Items, [](const auto& item) {
+                        return item.SourcePathType == NKikimrSchemeOp::EPathTypeResourcePool;
+                    }))) {
+                    return Reply(std::move(response), Ydb::StatusIds::BAD_REQUEST, "Missing workload version in encrypted export");
+                }
                 for (const auto& item : exportInfo->Items) {
                     const auto table = Self->Tables.find(item.SourcePathId);
                     if (table != Self->Tables.end()
@@ -341,6 +362,15 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
 
         NIceDb::TNiceDb db(txc.DB);
         Self->PersistCreateExport(db, *exportInfo);
+        if (exportInfo->ExportMetadata.ClassifiersSize() || exportInfo->ExportMetadata.HasWorkloadVersion()) {
+            Self->PersistExportMetadata(db, *exportInfo);
+            const ui64 limitBytes = (ui64(Self->MaxCommitRedoMB) - 1) << 20;
+            if (txc.DB.GetCommitRedoBytes() >= limitBytes) {
+                txc.DB.RollbackChanges();
+                return Reply(std::move(response), Ydb::StatusIds::BAD_REQUEST,
+                    "Classifier names exceed the maximum export transaction size");
+            }
+        }
 
         exportInfo->State = TExportInfo::EState::CreateExportDir;
         exportInfo->StartTime = TAppData::TimeProvider->Now();
@@ -398,7 +428,7 @@ private:
     }
 
     template <typename TSettings>
-    bool FillItems(TExportInfo& exportInfo, const TSettings& settings, TString& explain) {
+    bool FillItems(TExportInfo& exportInfo, const TSettings& settings, bool allowPools, TString& explain) {
         TVector<TExportInfo::TItem> indexItems;
 
         exportInfo.Items.reserve(settings.items().size());
@@ -411,10 +441,19 @@ private:
                     .IsResolved()
                     .NotDeleted()
                     .NotUnderDeleting()
-                    .IsSupportedInExports()
                     .NotAsyncReplicaTable()
                     .FailOnRestrictedCreateInTempZone();
 
+                if (checks && path.Base()->IsResourcePool() && allowPools) {
+                    const TString expected = TStringBuilder() << TPath::Init(exportInfo.DomainPathId, Self).PathString()
+                        << '/' << NBackup::WorkloadDatabaseRoot << "pools/" << path.Base()->Name;
+                    if (path.Base()->Name == "default" || path.PathString() != expected) {
+                        explain = TStringBuilder() << "Invalid resource pool source path: " << path.PathString();
+                        return false;
+                    }
+                } else if (checks) {
+                    checks.IsSupportedInExports();
+                }
                 if (!checks) {
                     explain = checks.GetError();
                     return false;
@@ -484,6 +523,7 @@ struct TSchemeShard::TExport::TTxProgress: public TSchemeShard::TXxport::TTxBase
     static constexpr ui32 IssuesSizeLimit = 2 * 1024;
 
     ui64 Id;
+    TMaybe<TString> ResumeVersionError;
     TEvTxAllocatorClient::TEvAllocateResult::TPtr AllocateResult = nullptr;
     TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr ModifyResult = nullptr;
     TEvPrivate::TEvExportSchemeUploadResult::TPtr SchemeUploadResult = nullptr;
@@ -491,9 +531,10 @@ struct TSchemeShard::TExport::TTxProgress: public TSchemeShard::TXxport::TTxBase
     TEvPrivate::TEvExportCompletionUploadResult::TPtr CompletionUploadResult = nullptr;
     TTxId CompletedTxId = InvalidTxId;
 
-    explicit TTxProgress(TSelf* self, ui64 id)
+    explicit TTxProgress(TSelf* self, ui64 id, TMaybe<TString> resumeVersionError)
         : TXxport::TTxBase(self)
         , Id(id)
+        , ResumeVersionError(std::move(resumeVersionError))
     {
     }
 
@@ -714,7 +755,10 @@ private:
             auto& exportItem = *exportSettings.mutable_items(itemIndex - 1);
             NKikimrSchemeOp::TExportMetadata::TSchemaMappingItem& schemaMappingItem = *exportInfo.ExportMetadata.AddSchemaMapping();
 
-            const TString exportPath = GetExportObjectPath(CanonizePath(exportItem.source_path()), sourcePathRoot);
+            const bool isPool = exportInfo.Items.at(itemIndex - 1).SourcePathType == NKikimrSchemeOp::EPathTypeResourcePool;
+            const TString exportPath = isPool
+                ? TStringBuilder() << NBackup::WorkloadArchiveDirectory(false) << TStringBuf(exportItem.source_path()).RAfter('/')
+                : GetExportObjectPath(CanonizePath(exportItem.source_path()), sourcePathRoot);
             schemaMappingItem.SetSourcePath(exportPath);
 
             TString destinationPrefix;
@@ -742,6 +786,36 @@ private:
                 schemaMappingItem.SetIV(NBackup::TEncryptionIV::Combine(*iv, NBackup::EBackupFileType::Metadata, itemIndex, 0).GetBinaryString());
             }
         }
+        THashSet<TString> paths;
+        THashSet<TString> prefixes;
+        for (const auto& entry : exportInfo.ExportMetadata.GetSchemaMapping()) {
+            const bool uniquePath = paths.insert(entry.GetSourcePath()).second;
+            const bool uniquePrefix = prefixes.insert(entry.GetDestinationPrefix()).second;
+            if ((!uniquePath || !uniquePrefix) && (NBackup::WorkloadObjectFromPath(entry.GetSourcePath()) != NBackup::EWorkloadObject::None
+                    || entry.GetDestinationPrefix().StartsWith(NBackup::WorkloadArchiveDirectory(false)))) {
+                issues = TStringBuilder() << "Conflicting workload backup entry: " << entry.GetSourcePath();
+                return false;
+            }
+        }
+        const auto directory = NBackup::WorkloadArchiveDirectory(true);
+        ui32 classifierIndex = 0;
+        for (auto& classifier : *exportInfo.ExportMetadata.MutableClassifiers()) {
+            ++classifierIndex;
+            const ui32 index = exportInfo.ExportMetadata.SchemaMappingSize() + 1;
+            const TString path = TStringBuilder() << directory << classifier.GetName();
+            const TString prefix = iv ? Sprintf("%03u", index) : TStringBuilder() << directory << Sprintf("%03u", classifierIndex);
+            if (!paths.insert(path).second || !prefixes.insert(prefix).second) {
+                issues = TStringBuilder() << "Conflicting workload backup entry: " << path;
+                return false;
+            }
+            classifier.SetMappingIndex(index - 1);
+            auto* entry = exportInfo.ExportMetadata.AddSchemaMapping();
+            entry->SetSourcePath(path);
+            entry->SetDestinationPrefix(prefix);
+            if (iv) {
+                entry->SetIV(NBackup::TEncryptionIV::Combine(*iv, NBackup::EBackupFileType::Metadata, index, 0).GetBinaryString());
+            }
+        }
         if (!exportSettings.SerializeToString(&exportInfo.Settings)) {
             issues = "Failed to serialize settings";
             return false;
@@ -765,8 +839,9 @@ private:
             return false;
         }
 
+        const auto database = TPath::Init(exportInfo.DomainPathId, Self).PathString();
         exportInfo.ExportMetadataUploader = ctx.Register(
-            CreateExportMetadataUploader(Self->SelfId(), exportInfo.Id, exportSettings, exportInfo.ExportMetadata, exportInfo.EnableChecksums));
+            CreateExportMetadataUploader(Self->SelfId(), exportInfo.Id, exportSettings, exportInfo.ExportMetadata, database, exportInfo.EnableChecksums));
         Self->RunningExportSchemeUploaders.emplace(exportInfo.ExportMetadataUploader);
         return true;
     }
@@ -1161,8 +1236,20 @@ private:
     }
 
     void Resume(TTransactionContext& txc, const TActorContext& ctx) {
-        Y_ABORT_UNLESS(Self->Exports.contains(Id));
-        TExportInfo::TPtr exportInfo = Self->Exports.at(Id);
+        auto exportInfo = Self->Exports.Value(Id, nullptr);
+        if (!exportInfo) {
+            return;
+        }
+        if (ResumeVersionError) {
+            // Cancellation or forgetting can win the race with the version response.
+            if (!exportInfo->IsPreparing() && !exportInfo->IsWorking()) {
+                return;
+            }
+            if (*ResumeVersionError) {
+                exportInfo->Issue = *ResumeVersionError;
+                exportInfo->State = EState::Cancellation;
+            }
+        }
 
         YDB_LOG_DEBUG("TExport::TTxProgress: Resume",
             {"id", Id},
@@ -1647,16 +1734,10 @@ private:
             return;
         }
 
-        Self->RunningExportSchemeUploaders.erase(std::exchange(exportInfo->ExportMetadataUploader, {}));
-
-        if (!exportInfo->IsInProgress()) {
-            YDB_LOG_DEBUG("TExport::TTxProgress: IsInProgress",
-                {"id", result.ExportId},
-                {"success", result.Success},
-                {"error", result.Error},
-            );
+        if (exportInfo->State != EState::UploadExportMetadata || exportInfo->ExportMetadataUploader != UploadMetadataResult->Sender) {
             return;
         }
+        Self->RunningExportSchemeUploaders.erase(std::exchange(exportInfo->ExportMetadataUploader, {}));
 
         NIceDb::TNiceDb db(txc.DB);
 
@@ -1668,7 +1749,11 @@ private:
             return PersistExportStateAndNotify(exportInfo, db);
         }
 
-        Y_ABORT_UNLESS(exportInfo->State == EState::UploadExportMetadata);
+        if (exportInfo->Items.empty() && exportInfo->ExportMetadata.ClassifiersSize()) {
+            exportInfo->State = EState::Transferring;
+            Self->PersistExportState(db, *exportInfo);
+            return MaybeFinishTransfer(exportInfo, db, ctx);
+        }
         if (AnyOf(exportInfo->Items, &IsPathTypeTable)) {
             exportInfo->State = EState::CopyTables;
             AllocateTxId(*exportInfo);
@@ -1740,7 +1825,8 @@ private:
         case EState::CreateExportDir: {
             exportInfo->WaitTxId = InvalidTxId;
 
-            const bool supportExportFiltering = NBackup::IsExportFilteringEnabled(*AppData());
+            const bool supportExportFiltering = NBackup::IsExportFilteringEnabled(*AppData()) || exportInfo->ExportMetadata.ClassifiersSize()
+                || AnyOf(exportInfo->Items, [](const auto& item) { return item.SourcePathType == NKikimrSchemeOp::EPathTypeResourcePool; });
             if (TString issues; supportExportFiltering && !FillExportMetadata(*exportInfo, issues)) {
                 exportInfo->State = EState::Cancelled;
                 exportInfo->EndTime = TAppData::TimeProvider->Now();
@@ -1879,8 +1965,8 @@ ITransaction* TSchemeShard::CreateTxCreateExport(TEvExport::TEvCreateExportReque
     return new TExport::TTxCreate(this, ev);
 }
 
-ITransaction* TSchemeShard::CreateTxProgressExport(ui64 id) {
-    return new TExport::TTxProgress(this, id);
+ITransaction* TSchemeShard::CreateTxProgressExport(ui64 id, TMaybe<TString> resumeVersionError) {
+    return new TExport::TTxProgress(this, id, std::move(resumeVersionError));
 }
 
 ITransaction* TSchemeShard::CreateTxProgressExport(TEvTxAllocatorClient::TEvAllocateResult::TPtr& ev) {

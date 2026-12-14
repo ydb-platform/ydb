@@ -82,6 +82,10 @@ namespace NKikimr::NSchemeShard::NBackground {
 struct TEvListRequest;
 }
 
+namespace NKikimr::NWorkloadManager {
+    struct TEvGetVersionResponse;
+}
+
 namespace NKikimr::TEvKeyValue {
     struct TEvVacuumResponse;
     using TEvVacuumResponse__HandlePtr = TAutoPtr<NActors::TEventHandle<TEvVacuumResponse>>;
@@ -1781,7 +1785,7 @@ public:
     NTabletFlatExecutor::ITransaction* CreateTxForgetExport(TEvExport::TEvForgetExportRequest::TPtr& ev);
     NTabletFlatExecutor::ITransaction* CreateTxListExports(TEvExport::TEvListExportsRequest::TPtr& ev);
 
-    NTabletFlatExecutor::ITransaction* CreateTxProgressExport(ui64 id);
+    NTabletFlatExecutor::ITransaction* CreateTxProgressExport(ui64 id, TMaybe<TString> resumeVersionError = Nothing());
     NTabletFlatExecutor::ITransaction* CreateTxProgressExport(TEvTxAllocatorClient::TEvAllocateResult::TPtr& ev);
     NTabletFlatExecutor::ITransaction* CreateTxProgressExport(TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& ev);
     NTabletFlatExecutor::ITransaction* CreateTxProgressExport(TTxId completedTxId);
@@ -1799,6 +1803,7 @@ public:
     void Handle(TEvPrivate::TEvExportUploadMetadataResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvExportCompletionUploadResult::TPtr& ev, const TActorContext& ctx);
 
+    void Handle(TAutoPtr<TEventHandle<NWorkloadManager::TEvGetVersionResponse>>& ev, const TActorContext& ctx);
     void ResumeExports(const TVector<ui64>& exportIds, const TActorContext& ctx);
     // } // NExport
 

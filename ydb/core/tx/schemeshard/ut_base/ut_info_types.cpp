@@ -1778,12 +1778,11 @@ ColumnFamilies {
         TTestEnvOptions opts;
         TTestEnv env(runtime, opts, ssFactory);
 
-        const TPathId domainPathId = TPath::Resolve("/MyRoot", schemeshard).Base()->PathId;
-
-        auto getImportInfo = [&](const TString& settingsProto, const TString& schemaMapping, bool expectSuccess = true, const TString& expectedError = {}) -> TImportInfo::TPtr {
+        auto getImportInfo = [&](const TString& settingsProto, const TString& schemaMapping, bool expectSuccess = true, const TString& expectedError = {}, const TString& database = "/MyRoot") -> TImportInfo::TPtr {
             Ydb::Import::ImportFromS3Settings settings;
             UNIT_ASSERT(NProtoBuf::TextFormat::ParseFromString(settingsProto, &settings));
 
+            const auto domainPathId = TPath::Resolve(database, schemeshard).Base()->PathId;
             TImportInfo::TPtr importInfo = new TImportInfo(42, "uid_42", TImportInfo::EKind::S3, settings, domainPathId, "localhost");
 
             for (const auto& item : settings.items()) {
@@ -1818,6 +1817,24 @@ ColumnFamilies {
             UNIT_ASSERT_VALUES_EQUAL_C(item.SrcPath, srcPath, location.file_name() << ':' << location.line());
             UNIT_ASSERT_EQUAL_C(item.ExportItemIV, iv, location.file_name() << ':' << location.line());
         };
+
+        TestCreateSubDomain(runtime, 100, "/MyRoot", R"(Name: "Tenant")");
+        env.TestWaitNotification(runtime, 100);
+        {
+            const TString database = "/MyRoot/Tenant";
+            const auto info = getImportInfo(R"(destination_path: "/MyRoot/Tenant/restored")", R"({
+                "exportedObjects": {
+                    ".../workload_manager/pools/analytics": {"exportPrefix": "pool"},
+                    ".../workload_manager/classifiers/interactive": {"exportPrefix": "classifier"}
+                }
+            })", true, {}, database);
+            UNIT_ASSERT_VALUES_EQUAL(info->Items.size(), 2);
+            UNIT_ASSERT(info->Items[0].WorkloadKind == NBackup::EWorkloadObject::Classifier);
+            UNIT_ASSERT(info->Items[1].WorkloadKind == NBackup::EWorkloadObject::Pool);
+            for (const auto& item : info->Items) {
+                UNIT_ASSERT_VALUES_EQUAL(item.DstPathName, database + "/.metadata/workload_manager/" + item.SrcPath.substr(NBackup::WorkloadArchiveRoot.size()));
+            }
+        }
 
         const TString settingsWithoutFilter = "";
 

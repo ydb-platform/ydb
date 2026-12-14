@@ -92,8 +92,13 @@ class TImportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
         auto ev = MakeHolder<TEvImport::TEvCreateImportRequest>();
         ev->Record.SetTxId(this->TxId);
         ev->Record.SetDatabaseName(this->GetDatabaseName());
+        const bool workloadRestore = AppData()->FeatureFlags.GetEnableWorkloadManagerBackupRestore();
+        ev->Record.SetWorkloadRestoreEnabled(workloadRestore);
         if (this->UserToken) {
             ev->Record.SetUserSID(this->UserToken->GetUserSID());
+            if (workloadRestore) {
+                ev->Record.SetExecutionIdentity(NACLib::TUserToken(this->UserToken->GetUserSID(), this->UserToken->GetGroupSIDs()).SerializeAsString());
+            }
             ev->Record.SetSanitizedToken(this->UserToken->GetSanitizedToken());
         }
         ev->Record.SetPeerName(this->Request->GetPeerName());

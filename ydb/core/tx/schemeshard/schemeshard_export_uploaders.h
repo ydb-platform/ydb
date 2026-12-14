@@ -32,7 +32,7 @@ NActors::IActor* CreateSchemeUploader(NActors::TActorId schemeShard, ui64 export
 template <typename TSettings>
 NActors::IActor* CreateExportMetadataUploader(NActors::TActorId schemeShard, ui64 exportId,
     const TSettings& settings, const NKikimrSchemeOp::TExportMetadata& exportMetadata,
-    bool enableChecksums
+    const TString& database, bool enableChecksums
 );
 
 }

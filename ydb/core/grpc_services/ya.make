@@ -191,6 +191,8 @@ PEERDIR(
     ydb/core/actorlib_impl
     ydb/core/audit
     ydb/core/backup/common
+    ydb/services/workload_manager/common
+    ydb/library/query_actor
     ydb/core/backup/regexp
     ydb/core/base
     ydb/core/control/lib

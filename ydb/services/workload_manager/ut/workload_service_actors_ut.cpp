@@ -1,4 +1,5 @@
 #include <ydb/core/base/appdata_fwd.h>
+#include <ydb/core/base/path.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
 
@@ -34,9 +35,52 @@ TEvPrivate::TEvCpuLoadResponse::TPtr FetchCpuInfo(TIntrusivePtr<IYdbSetup> ydb) 
     return runtime->GrabEdgeEvent<TEvPrivate::TEvCpuLoadResponse>(edgeActor, FUTURE_WAIT_TIMEOUT);
 }
 
+TString GetWorkloadVersion(TTestActorRuntime& runtime, const TString& database) {
+    const auto edge = runtime.AllocateEdgeActor();
+    runtime.Send(MakeServiceId(runtime.GetNodeId()), edge, new TEvGetVersion(database));
+    const auto response = runtime.GrabEdgeEvent<TEvGetVersionResponse>(edge, FUTURE_WAIT_TIMEOUT);
+    UNIT_ASSERT(response);
+    UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Status, Ydb::StatusIds::SUCCESS, response->Get()->Issues.ToOneLineString());
+    return response->Get()->Version;
+}
+
 }   // anonymous namespace
 
 Y_UNIT_TEST_SUITE(KqpWorkloadServiceActors) {
+    Y_UNIT_TEST(GetVersionTracksPoolAndClassifierDDL) {
+        auto ydb = TYdbSetupSettings().Create();
+        auto& runtime = *ydb->GetRuntime();
+        const auto database = CanonizePath(ydb->GetSettings().DomainName_);
+        TString previous = GetWorkloadVersion(runtime, database);
+        for (const char* ddl : { "CREATE RESOURCE POOL p WITH (concurrent_query_limit=2);",
+                 "ALTER RESOURCE POOL p SET (concurrent_query_limit=3);", "CREATE RESOURCE POOL CLASSIFIER c WITH (resource_pool='p', rank=7);",
+                 "ALTER RESOURCE POOL CLASSIFIER c SET (rank=11);", "DROP RESOURCE POOL CLASSIFIER c;", "DROP RESOURCE POOL p;" }) {
+            ydb->ExecuteSchemeQuery(ddl);
+            const auto current = GetWorkloadVersion(runtime, database);
+            UNIT_ASSERT_UNEQUAL_C(previous, current, ddl);
+            UNIT_ASSERT_VALUES_EQUAL(current, GetWorkloadVersion(runtime, database));
+            previous = current;
+        }
+    }
+
+    Y_UNIT_TEST(GetVersionUsesServerlessClassifierHistory) {
+        auto ydb = TYdbSetupSettings().CreateSampleTenants(true).EnableResourcePoolsOnServerless(true).Create();
+        const auto database = ydb->GetSettings().GetServerlessTenantName();
+        auto settings = TQueryRunnerSettings()
+                            .Database(database)
+                            .NodeIndex(ydb->GetServerlessTenantInfo().NodeIdx)
+                            .UserSID(BUILTIN_ACL_METADATA)
+                            .PoolId(NResourcePool::DEFAULT_POOL_ID);
+        ydb->ExecuteQueryRetry("Create classifier in serverless database",
+            "CREATE RESOURCE POOL CLASSIFIER version_test WITH (resource_pool='default', rank=7);", settings);
+
+        auto& runtime = *ydb->GetRuntime();
+        const auto before = GetWorkloadVersion(runtime, database);
+        ydb->ExecuteQueryRetry(
+            "Alter classifier in serverless database", "ALTER RESOURCE POOL CLASSIFIER version_test SET (rank=11);", settings);
+        UNIT_ASSERT_UNEQUAL(before, GetWorkloadVersion(runtime, database));
+    }
+
     Y_UNIT_TEST(TestPoolFetcher) {
         auto ydb = TYdbSetupSettings().ConcurrentQueryLimit(1).QueueSize(2).QueryCancelAfter(TDuration::Seconds(10)).Create();
 

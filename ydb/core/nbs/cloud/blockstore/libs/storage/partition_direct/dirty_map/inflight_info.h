@@ -119,13 +119,9 @@ public:
         // Read from any confirmed PBuffer.
         PBufferFlushing,
 
-        // Data flushed to DDisk.
+        // Data flushed to DDisk. Erase progress is in the erase masks.
         // Read from DDisk.
         PBufferFlushed,
-
-        // The data is now being erasing from the PBuffers.
-        // Read from DDisk.
-        PBufferErasing,
 
         // Erased from the PBuffers or covered by the restore barrier.
         // Read from DDisk.
@@ -213,11 +209,13 @@ private:
     void MaybeAdvanceToFlushed();
     void MaybeAdvanceToErased();
     void MaybeQueryErase();
+    // Copies are not needed and not all erased yet. Checks only the state.
+    [[nodiscard]] bool IsErasePhase() const;
     [[nodiscard]] bool AllPBuffersErased() const;
 
     [[nodiscard]] TPBufferKey GetPBufferKey() const;
 
-    // EState has 7 values, so 3 bits are enough to store it. The rest of the
+    // EState has 6 values, so 3 bits are enough to store it. The rest of the
     // ui32 word is given to PBuffersLockCount to maximize its capacity.
     static constexpr ui32 StateBits = 3;
     static_assert(

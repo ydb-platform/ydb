@@ -2356,13 +2356,13 @@ void TestPrimitiveType(
     CompareResults(GetTableContent(session, tableName.c_str()), originalTableContent);
 }
 
-TString FetchShowCreateTableDdl(NQuery::TSession& session, const char* table) {
-    const auto r = ExecuteQuery(session, std::format("SHOW CREATE TABLE `{}`;", table));
+TString FetchShowCreateDdl(NQuery::TSession& session, const char* type, const char* path) {
+    const auto r = ExecuteQuery(session, std::format("SHOW CREATE {} `{}`;", type, path));
     UNIT_ASSERT_VALUES_EQUAL(r.GetResultSets().size(), 1u);
     TResultSetParser parser(r.GetResultSet(0));
     UNIT_ASSERT(parser.TryNextRow());
     const auto ddl = parser.ColumnParser("CreateQuery").GetOptionalUtf8();
-    UNIT_ASSERT_C(ddl.has_value(), "SHOW CREATE TABLE: empty CreateQuery");
+    UNIT_ASSERT_C(ddl.has_value(), "Empty CreateQuery for " << path);
     return TString{*ddl};
 }
 
@@ -2393,7 +2393,7 @@ void TestOlapColumnEncodingsPreservedThroughBackup(
         )", table
     ));
 
-    const TString ddlBefore = FetchShowCreateTableDdl(session, table);
+    const TString ddlBefore = FetchShowCreateDdl(session, "TABLE", table);
     UNIT_ASSERT_C(ddlBefore.Contains("ENCODING (DICT)"), ddlBefore);
     UNIT_ASSERT_C(ddlBefore.Contains("ENCODING (OFF)"), ddlBefore);
     const auto originalContent = GetTableContent(session, table, "pk");
@@ -2407,12 +2407,72 @@ void TestOlapColumnEncodingsPreservedThroughBackup(
 
     restore();
 
-    const TString ddlAfter = FetchShowCreateTableDdl(session, table);
+    const TString ddlAfter = FetchShowCreateDdl(session, "TABLE", table);
     UNIT_ASSERT_STRINGS_EQUAL(ddlBefore, ddlAfter);
 
     CompareResults(GetTableContent(session, table, "pk"), originalContent);
 }
 
+void CheckStreamingQueryRoundTrip(const TDriver& driver, NQuery::TSession& session, const auto& backup, const auto& restore) {
+    TSchemeClient scheme(driver);
+
+    for (const auto* path : { "/Root/src", "/Root/copy", "/Root/copy/v1" }) {
+        const auto result = scheme.MakeDirectory(path).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues());
+    }
+
+    ExecuteQuery(session, R"(
+        CREATE TOPIC `/Root/src/input`;
+        CREATE TOPIC `/Root/src/output`;
+        CREATE TOPIC `/Root/copy/v1/input`;
+        CREATE TOPIC `/Root/copy/v1/output`;
+    )", /* isDDL */ true);
+    ExecuteQuery(session, R"(
+        CREATE STREAMING QUERY `/Root/src/q` WITH (
+            RUN = FALSE, CHECKPOINT_INTERVAL = "PT3S", WATERMARK_LATE_EVENTS_POLICY = "adjust", RESOURCE_POOL = "pool",
+            READ_FROM = Timestamp('2025-01-01T00:00:00Z'), OUTPUT_FROM = Timestamp('2025-01-02T00:00:00Z')
+        ) AS DO BEGIN
+            PRAGMA TablePathPrefix = "/Root/src";
+            INSERT INTO `output` SELECT * FROM `input`;
+        END DO;
+    )", /* isDDL */ true);
+    const auto granted = scheme
+                             .ModifyPermissions("/Root/src/q",
+                                 TModifyPermissionsSettings().AddGrantPermissions(TPermissions("reader@builtin", { "ydb.generic.read" })))
+                             .ExtractValueSync();
+    UNIT_ASSERT_C(granted.IsSuccess(), granted.GetIssues());
+    const auto source = scheme.DescribePath("/Root/src/q").ExtractValueSync();
+    UNIT_ASSERT_C(source.IsSuccess(), source.GetIssues());
+    const auto sourceDdl = FetchShowCreateDdl(session, "STREAMING QUERY", "/Root/src/q");
+    UNIT_ASSERT_STRING_CONTAINS(sourceDdl, "READ_FROM = Timestamp(");
+    UNIT_ASSERT_STRING_CONTAINS(sourceDdl, "OUTPUT_FROM = Timestamp(");
+
+    backup();
+    restore();
+
+    const auto result = scheme.DescribePath("/Root/copy/v1/q").ExtractValueSync();
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues());
+    UNIT_ASSERT(result.GetEntry().Type == ESchemeEntryType::StreamingQuery);
+    UNIT_ASSERT_VALUES_EQUAL(result.GetEntry().Owner, source.GetEntry().Owner);
+    UNIT_ASSERT_VALUES_EQUAL(result.GetEntry().Permissions.size(), source.GetEntry().Permissions.size());
+    UNIT_ASSERT(AnyOf(result.GetEntry().Permissions, [](const TPermissions& permission) {
+        return permission.Subject == "reader@builtin";
+    }));
+    const auto ddl = FetchShowCreateDdl(session, "STREAMING QUERY", "/Root/copy/v1/q");
+    UNIT_ASSERT_STRING_CONTAINS(ddl, "/Root/copy/v1");
+    UNIT_ASSERT(!ddl.Contains("/Root/src"));
+    UNIT_ASSERT_STRING_CONTAINS(ddl, "CHECKPOINT_INTERVAL = 'PT3S'");
+    UNIT_ASSERT_STRING_CONTAINS(ddl, "WATERMARK_LATE_EVENTS_POLICY = 'adjust'");
+    UNIT_ASSERT_STRING_CONTAINS(ddl, "RESOURCE_POOL = 'pool'");
+    UNIT_ASSERT_STRING_CONTAINS(ddl, "RUN = FALSE");
+    UNIT_ASSERT(!ddl.Contains("READ_FROM"));
+    UNIT_ASSERT(!ddl.Contains("OUTPUT_FROM"));
+
+    const auto rows = ExecuteQuery(session, R"(SELECT Status FROM `.sys/streaming_queries` WHERE Path = "/Root/copy/v1/q")");
+    TResultSetParser parser(rows.GetResultSet(/* resultIndex */ 0));
+    UNIT_ASSERT(parser.TryNextRow());
+    UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Status").GetOptionalUtf8().value_or(""), "CREATED");
+}
 }
 
 Y_UNIT_TEST_SUITE(BackupRestore) {
@@ -2467,6 +2527,86 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
                     TFileInput(TFsPath(expected.Path()) / "orders" / file).ReadAll());
             }
         }
+    }
+
+    void TestStreamingQueryBackupRestore() {
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableStreamingQueryReadFrom(true);
+        config.MutableFeatureFlags()->SetEnableStreamingQueryStateRecompute(true);
+        config.MutableFeatureFlags()->SetEnableStreamingQueries(true);
+        config.MutableFeatureFlags()->SetEnableTopicsSqlIoOperations(true);
+        TKikimrWithGrpcAndRootSchema server(
+            config, /* kqpSettings */ {}, /* logBackend */ {}, /* enableYq */ false, /* udfFrFactory */ nullptr, [](auto& settings) {
+                settings.SetInitializeFederatedQuerySetupFactory(true);
+            });
+        TDriver driver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
+        NQuery::TQueryClient queryClient(driver);
+        auto session = queryClient.GetSession().ExtractValueSync().GetSession();
+        TTempDir archive;
+        const TString restoreRoot = "/Root/copy/v1";
+        const char* queryPath = "/Root/copy/v1/q";
+        CheckStreamingQueryRoundTrip(driver, session, CreateBackupLambda(driver, archive.Path(), "/Root/src/q"),
+            CreateRestoreLambda(driver, archive.Path(), restoreRoot));
+        const auto sql = TFileInput(archive.Path().Child("q").Child(NDump::NFiles::CreateStreamingQuery().FileName)).ReadAll();
+        UNIT_ASSERT(!sql.Contains("RUN"));
+        const auto archivedDdl = FetchShowCreateDdl(session, "STREAMING QUERY", queryPath);
+        ExecuteQuery(session, R"(ALTER STREAMING QUERY `/Root/copy/v1/q` SET (RESOURCE_POOL = "local_pool"))", /* isDDL */ true);
+        const auto localDdl = FetchShowCreateDdl(session, "STREAMING QUERY", queryPath);
+        UNIT_ASSERT_STRING_CONTAINS(localDdl, "RESOURCE_POOL = 'local_pool'");
+
+        CreateRestoreLambda(driver, archive.Path(), restoreRoot)();
+        UNIT_ASSERT_STRINGS_EQUAL(FetchShowCreateDdl(session, "STREAMING QUERY", queryPath), localDdl);
+        CreateRestoreLambda(driver, archive.Path(), restoreRoot, NDump::TRestoreSettings().Replace(true).DryRun(true))();
+        UNIT_ASSERT_STRINGS_EQUAL(FetchShowCreateDdl(session, "STREAMING QUERY", queryPath), localDdl);
+        CreateRestoreLambda(driver, archive.Path(), restoreRoot, NDump::TRestoreSettings().Replace(true))();
+        UNIT_ASSERT_STRINGS_EQUAL(FetchShowCreateDdl(session, "STREAMING QUERY", queryPath), archivedDdl);
+    }
+
+    Y_UNIT_TEST(StreamingQueryDatabaseDumpRestore) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableStreamingQueries(true);
+        config.MutableFeatureFlags()->SetEnableTopicsSqlIoOperations(true);
+        TKikimrWithGrpcAndRootSchema server(
+            config, /* kqpSettings */ {}, /* logBackend */ {}, /* enableYq */ false, /* udfFrFactory */ nullptr, [](auto& settings) {
+                settings.SetInitializeFederatedQuerySetupFactory(true);
+                settings.StoragePoolTypes.clear();
+                settings.AddStoragePool("hdd");
+                settings.StoragePoolTypes.at("hdd").SetStoragePoolId(0);
+            });
+
+        for (const auto* database : { "/Root/source", "/Root/target" }) {
+            CreateDatabase(*server.Tenants_, database, "hdd");
+            server.GetServer().EnableGRpc(server.GetPortManager().GetPort(), server.Tenants_->List(database).front(), database);
+        }
+
+        TDriverConfig driverConfig;
+        driverConfig.SetEndpoint(Sprintf("localhost:%u", server.GetPort()));
+        TDriver source(driverConfig.SetDatabase("/Root/source"));
+        NQuery::TQueryClient queries(source);
+        auto session = CreateSession(queries);
+        ExecuteQuery(session, R"(
+            CREATE TOPIC input;
+            CREATE TOPIC output;
+        )", /* isDDL */ true);
+        ExecuteQuery(session, R"(
+            CREATE STREAMING QUERY q WITH (RUN = FALSE) AS DO BEGIN
+                INSERT INTO `/Root/source/output` SELECT * FROM `/Root/source/input`;
+            END DO;
+        )", /* isDDL */ true);
+
+        TTempDir archive;
+        const auto dumped = NDump::TClient(source).DumpDatabase("/Root/source", archive.Path());
+        UNIT_ASSERT_C(dumped.IsSuccess(), dumped.GetIssues());
+
+        TDriver target(driverConfig.SetDatabase("/Root/target"));
+        const auto restored = NDump::TClient(target).RestoreDatabase(archive.Path(), NDump::TRestoreDatabaseSettings().Database("/Root/target"));
+        UNIT_ASSERT_C(restored.IsSuccess(), restored.GetIssues());
+        NQuery::TQueryClient targetQueries(target);
+        auto targetSession = CreateSession(targetQueries);
+        const auto ddl = FetchShowCreateDdl(targetSession, "STREAMING QUERY", "/Root/target/q");
+        UNIT_ASSERT_STRING_CONTAINS(ddl, "/Root/target/input");
+        UNIT_ASSERT_STRING_CONTAINS(ddl, "/Root/target/output");
+        UNIT_ASSERT_STRING_CONTAINS(ddl, "RUN = FALSE");
     }
 
     Y_UNIT_TEST(RestoreTablePartitioningSettings) {
@@ -3013,6 +3153,33 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
             CreateRestoreLambda(driver, pathToBackup, "/Root/restore/point"),
             false
         );
+    }
+
+    Y_UNIT_TEST(RestoreViewWithChangingTablePathPrefix) {
+        TKikimrWithGrpcAndRootSchema server;
+        TDriver driver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
+        NQuery::TQueryClient client(driver);
+        auto session = CreateSession(client);
+        ExecuteQuery(session, "CREATE TABLE `/Root/src/prefix/first` (Key Uint32, PRIMARY KEY (Key));", /* isDDL */ true);
+        ExecuteQuery(session, "CREATE TABLE `/Root/src/prefix/second` (Key Uint32, PRIMARY KEY (Key));", /* isDDL */ true);
+        ExecuteQuery(session, R"(
+            UPSERT INTO `/Root/src/prefix/first` (Key) VALUES (1u);
+            UPSERT INTO `/Root/src/prefix/second` (Key) VALUES (2u);
+        )");
+        ExecuteQuery(session, R"(
+            $first = (SELECT Key FROM `first`);
+            PRAGMA TablePathPrefix = '/Root/src/prefix';
+            CREATE VIEW `/Root/src/v` WITH security_invoker = TRUE AS
+                SELECT Key FROM $first UNION ALL SELECT Key FROM `second`;
+        )", /* isDDL */ true);
+        const auto expected = GetTableContent(session, "/Root/src/v", "Key");
+        TTempDir archive;
+        CreateBackupLambda(driver, archive.Path(), "/Root/src")();
+        ExecuteQuery(session, "DROP VIEW `/Root/src/v`;", /* isDDL */ true);
+        ExecuteQuery(session, "DROP TABLE `/Root/src/prefix/first`;", /* isDDL */ true);
+        ExecuteQuery(session, "DROP TABLE `/Root/src/prefix/second`;", /* isDDL */ true);
+        CreateRestoreLambda(driver, archive.Path(), "/Root/copy/v2")();
+        CompareResults(GetTableContent(session, "/Root/copy/v2/v", "Key"), expected);
     }
 
     Y_UNIT_TEST(RestoreViewTablePathPrefix) {
@@ -3691,7 +3858,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
             case EPathTypeFileStore:
                 break; // other projects
             case EPathTypeStreamingQuery:
-                break; // https://github.com/ydb-platform/ydb/issues/22571
+                return TestStreamingQueryBackupRestore();
             default:
                 UNIT_FAIL("Client backup/restore were not implemented for this scheme object");
                 // please don't forget to add:
@@ -5277,7 +5444,7 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
                 (1u, "first", "first", "first", "first"),
                 (2u, NULL, "second", "second", NULL);
         )", table));
-        const auto originalDdl = FetchShowCreateTableDdl(session, table);
+        const auto originalDdl = FetchShowCreateDdl(session, "TABLE", table);
         UNIT_ASSERT_STRING_CONTAINS(originalDdl, "COMPRESSION");
         const auto originalContent = GetTableContent(session, table, "pk");
 
@@ -5285,7 +5452,7 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
         ExecuteQuery(session, std::format("DROP TABLE `{}`;", table), true);
         CreateRestoreLambda(testEnv.GetDriver(), testEnv.GetS3Port(), {"olap_column_compression_backup"})();
 
-        UNIT_ASSERT_STRINGS_EQUAL(FetchShowCreateTableDdl(session, table), originalDdl);
+        UNIT_ASSERT_STRINGS_EQUAL(FetchShowCreateDdl(session, "TABLE", table), originalDdl);
         CompareResults(GetTableContent(session, table, "pk"), originalContent);
     }
 
@@ -5357,7 +5524,7 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
                 (Timestamp("2020-01-02T00:00:00Z"), "second");
         )", table));
         const auto originalContent = GetTableContent(session, table, "ts");
-        const auto originalDdl = FetchShowCreateTableDdl(session, table);
+        const auto originalDdl = FetchShowCreateDdl(session, "TABLE", table);
         UNIT_ASSERT_STRING_CONTAINS(originalDdl, "/Root/tier1");
         UNIT_ASSERT_STRING_CONTAINS(originalDdl, "/Root/tier2");
         auto tableSession = tableClient.CreateSession().ExtractValueSync().GetSession();
@@ -5431,7 +5598,7 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
             CompareResults(GetTableContent(restoredSession, restoredTable.c_str(), "ts"), originalContent);
             TString expectedDdl = originalDdl;
             SubstGlobal(expectedDdl, "/Root/", database + "/");
-            UNIT_ASSERT_STRINGS_EQUAL(FetchShowCreateTableDdl(restoredSession, restoredTable.c_str()), expectedDdl);
+            UNIT_ASSERT_STRINGS_EQUAL(FetchShowCreateDdl(restoredSession, "TABLE", restoredTable.c_str()), expectedDdl);
             auto restoredTableSession = restoredTableClient.CreateSession().ExtractValueSync().GetSession();
             for (const auto& [tier, original] : {std::pair{"tier1", originalTier1}, std::pair{"tier2", originalTier2}}) {
                 auto expected = original;

@@ -1,16 +1,18 @@
 LIBRARY()
 
 SRCS(
-    query_utils.cpp
-    util.cpp
-    view_utils.cpp
-    replication_utils.cpp
     external_data_source_utils.cpp
     external_table_utils.cpp
+    query_utils.cpp
+    replication_utils.cpp
+    streaming_query_utils.cpp
+    util.cpp
+    view_utils.cpp
 )
 
 PEERDIR(
     library/cpp/protobuf/util
+    ydb/library/sql_identifier
     ydb/public/lib/ydb_cli/common
     ydb/public/lib/ydb_cli/dump/util/compatibility
     ydb/public/sdk/cpp/src/client/cms
@@ -18,6 +20,9 @@ PEERDIR(
     ydb/public/sdk/cpp/src/client/scheme
     ydb/public/sdk/cpp/src/client/table
     ydb/public/sdk/cpp/src/client/types/status
+    yql/essentials/ast
+    yql/essentials/core/sql_types
+    yql/essentials/parser/lexer_common
     yql/essentials/parser/proto_ast/gen/v1_antlr4
     yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4
     yql/essentials/public/udf

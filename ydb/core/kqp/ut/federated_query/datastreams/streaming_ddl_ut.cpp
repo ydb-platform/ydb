@@ -14,8 +14,11 @@
 #include <ydb/library/testlib/solomon_helpers/solomon_emulator_helpers.h>
 #include <ydb/library/yql/dq/actors/compute/dq_checkpoints.h>
 #include <ydb/public/lib/ydb_cli/commands/interactive/common/json_utils.h>
+#include <ydb/public/lib/ydb_cli/dump/dump.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 
 #include <fmt/format.h>
+#include <util/folder/tempdir.h>
 
 #include <random>
 
@@ -1368,6 +1371,46 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
                                 R"({"key": 1, "value": "value1"})", R"({"key": 2, "value": "value2"})", R"({"key": 4, "value": "value4"})",
                             });
         ReadTopicMessages(outputTopicName, { "1-4" });
+    }
+
+    Y_UNIT_TEST_F(StreamingQueryFirstStartAfterBackup, TStreamingTestFixture) {
+        InternalInitFederatedQuerySetupFactory = true;
+        SetupAppConfig().MutableFeatureFlags()->SetEnableTopicsSqlIoOperations(true);
+        ExecQuery("GRANT ALL ON `/Root` TO `" BUILTIN_ACL_ROOT "`");
+        auto driver = GetInternalDriver();
+        NYdb::NScheme::TSchemeClient scheme(*driver);
+
+        for (const auto* directory : { "/Root/src", "/Root/copy" }) {
+            const auto status = scheme.MakeDirectory(directory).ExtractValueSync();
+            UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues());
+        }
+
+        CreateTopic("src/input", std::nullopt, /* local */ true);
+        CreateTopic("src/output", std::nullopt, /* local */ true);
+        ExecQuery(R"(
+            CREATE STREAMING QUERY `src/q` AS DO BEGIN
+                INSERT INTO `/Root/src/output` SELECT * FROM `/Root/src/input`;
+            END DO;
+        )");
+        WaitStreamingQueryStatus("src/q");
+        WaitCheckpointUpdate(GetStreamingQueryCheckpointId("src/q"));
+
+        TTempDir archive;
+        NYdb::NDump::TClient backup(*driver);
+        const auto dumped = backup.Dump("/Root/src", archive.Path(), NYdb::NDump::TDumpSettings().Database("/Root"));
+        UNIT_ASSERT_C(dumped.IsSuccess(), dumped.GetIssues());
+        const auto restored = backup.Restore(archive.Path(), "/Root/copy", NYdb::NDump::TRestoreSettings());
+        UNIT_ASSERT_C(restored.IsSuccess(), restored.GetIssues());
+        WaitStreamingQueryStatus("copy/q", "CREATED");
+        WriteTopicMessage("copy/input", "before-start", /* partition */ 0, /* local */ true);
+        EnsureTopicEndOffset("copy/output", /* endOffset */ 0, /* local */ true);
+
+        ExecQuery("ALTER STREAMING QUERY `copy/q` SET (RUN = TRUE)");
+        WaitCheckpointUpdate(GetStreamingQueryCheckpointId("copy/q"));
+        WriteTopicMessage("copy/input", "after-start", /* partition */ 0, /* local */ true);
+        ReadTopicMessage("copy/output", "after-start", TInstant::Zero(), /* local */ true);
+        EnsureTopicEndOffset("copy/output", /* endOffset */ 1, /* local */ true);
+        EnsureTopicEndOffset("src/output", /* endOffset */ 0, /* local */ true);
     }
 
     Y_UNIT_TEST_F(StreamingQueryReplaceAfterError, TStreamingTestFixture) {

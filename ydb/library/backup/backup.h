@@ -60,6 +60,8 @@ inline constexpr const char* OlapSortedReadPragmaSql =
 // True when query issues mean the server does not know PRAGMA kikimr.OptEnableOlapSortedRead.
 bool IsUnknownOlapSortedReadPragma(TStringBuf issues);
 
+bool IsShowCreateStreamingQueryUnsupported(const TStatus& status);
+
 // For unit-tests only
 TMaybe<TValue> ProcessResultSet(
     TStringStream& ss,

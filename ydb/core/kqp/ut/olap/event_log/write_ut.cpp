@@ -1,11 +1,15 @@
+#include <ydb/core/kqp/event_log/audit_event_log_writer.h>
 #include <ydb/core/kqp/event_log/column_shard_log_writer.h>
+#include <ydb/core/kqp/event_log/kqp_event_log_writer.h>
 #include <ydb/core/kqp/event_log/log_column.h>
+#include <ydb/core/kqp/event_log/tli_event_log_writer.h>
 
 #include <ydb/core/kqp/ut/olap/helpers/local.h>
 
 #include <ydb/core/audit/audit_config/audit_config.h>
 #include <ydb/core/audit/audit_log.h>
 #include <ydb/core/audit/heartbeat_actor/heartbeat_actor.h>
+#include <ydb/core/security/login_page.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/log.h>
@@ -120,6 +124,7 @@ class TBaseTestExampleLogWriter : public TBaseColumnShardLogWriter {
 public:
     TKikimrRunner& Runner;
     NLog::EComponent Component;
+
     std::atomic<unsigned> WrittenCount{0};
 
     TBaseTestExampleLogWriter(TKikimrRunner& runner, NLog::EComponent component, TVector<std::shared_ptr<TEventLogColumn>>&& columns,
@@ -335,10 +340,10 @@ Y_UNIT_TEST_SUITE(KqpOlapWriteLog) {
 
         // Fetch and check data
         env.Writer->CheckWrittenLogContent({
-            {"1u", "6u", R"("Test info message")",   R"("write_ut.cpp:328")", R"(["3"])",  "[3u]"},
-            {"2u", "5u", R"("Test notice message")", R"("write_ut.cpp:330")", R"(["7"])",   "[7u]"},
-            {"3u", "4u", R"("Test warn message")",   R"("write_ut.cpp:332")", R"(["ace"])", "#"},
-            {"4u", "3u", R"("Test error message")",  R"("write_ut.cpp:333")", R"(#)",       "#"}});
+            {"1u", "6u", R"("Test info message")",   R"("write_ut.cpp:333")", R"(["3"])",  "[3u]"},
+            {"2u", "5u", R"("Test notice message")", R"("write_ut.cpp:335")", R"(["7"])",   "[7u]"},
+            {"3u", "4u", R"("Test warn message")",   R"("write_ut.cpp:337")", R"(["ace"])", "#"},
+            {"4u", "3u", R"("Test error message")",  R"("write_ut.cpp:338")", R"(#)",       "#"}});
     }
 
     Y_UNIT_TEST(WriteVaryValues) {
@@ -624,6 +629,222 @@ Y_UNIT_TEST_SUITE(KqpOlapWriteLog) {
             {"1u", "1u"},
             {"2u", "2u"},
             {"3u", "3u"}});
+    }
+}
+
+Y_UNIT_TEST_SUITE(KqpOlapWriteLogUsage) {
+    Y_UNIT_TEST(RequestLog) {
+        TEnvironment env;
+
+        using TKqpEventLogWriter = TColumnShardLogWriter<TKqpEventLog>;
+
+        env.AddSinks.push_back(std::make_shared<TKqpEventLogWriter>(
+            TKqpEventLogWriter::TDatabaseSettings{
+                .DatabasePath = "/Root",
+                .TableName = "kqp_requests",
+                .FlushBatchSize = 0}));
+
+        // Query with error - must be in log
+        TString query = "SELECT A B C D E";
+        env.ExecuteQuery(query);
+
+        // Select from system table
+        TStringBuilder selectQuery;
+        selectQuery << "SELECT database, request, action, status FROM `/Root/kqp_requests` WHERE request='" << query << "'";
+
+        // Wait
+        std::optional<TQueryResult> result;
+        WaitCondition( [&]()->bool {
+            result = ExecuteQueryAndFetchData(env.Kikimr, selectQuery);
+            return result.has_value() && result.value().size() > 0;
+        });
+
+        Dump(result.value());
+
+        UNIT_ASSERT(result.has_value());
+        UNIT_ASSERT(result.value().size() > 0);
+        UNIT_ASSERT(result.value()[0].size() == 4);
+        UNIT_ASSERT_EQUAL(result.value()[0][0], R"(["/Root"])");
+        UNIT_ASSERT_EQUAL(result.value()[0][1], R"("SELECT A B C D E")");
+        UNIT_ASSERT_EQUAL(result.value()[0][2], R"(["QUERY_ACTION_EXECUTE"])");
+        UNIT_ASSERT_EQUAL(result.value()[0][3], R"(["CANCELLED"])");
+    }
+
+    Y_UNIT_TEST(TliLog) {
+        using namespace NYdb;
+        using namespace NYdb::NQuery;
+
+        using TDataShardTliEventLogWriter = TColumnShardLogWriter<TDataShardTliEventLog>;
+        using TSessionTliEventLogWriter = TColumnShardLogWriter<TSessionTliEventLog>;
+
+        TEnvironment env;
+        env.AddSinks.push_back(std::make_shared<TDataShardTliEventLogWriter>(
+            TDataShardTliEventLogWriter::TDatabaseSettings{
+                .DatabasePath = "/Root",
+                .TableName = "tli_datashard",
+                .FlushBatchSize = 0}));
+        env.AddSinks.push_back(std::make_shared<TSessionTliEventLogWriter>(
+            TSessionTliEventLogWriter::TDatabaseSettings{
+                .DatabasePath = "/Root",
+                .TableName = "tli_session",
+                .FlushBatchSize = 0}));
+        env.UpdateSinks();
+
+        auto client = env.Kikimr.GetQueryClient();
+        auto sessionVictim = client.GetSession().GetValueSync().GetSession();
+        auto sessionBreaker = client.GetSession().GetValueSync().GetSession();
+
+        // Create table
+        NKqp::AssertSuccessResult(sessionVictim.ExecuteQuery(R"(create table C(ID SERIAL, VAL INTEGER, PRIMARY KEY(ID) );)",TTxControl::NoTx()).GetValueSync());
+
+        // Initial fill
+        NKqp::AssertSuccessResult(sessionVictim.ExecuteQuery(R"(insert into C(ID, VAL) values(1, 100);)", TTxControl::NoTx()).GetValueSync());
+
+        // Victim select query
+        auto result = sessionVictim.ExecuteQuery(R"(SELECT * FROM C WHERE ID = 1;)", TTxControl::BeginTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        auto victimTx = result.GetTransaction();
+
+        // Breaker query
+        NKqp::AssertSuccessResult(sessionBreaker.ExecuteQuery(R"(UPSERT INTO C(ID, VAL) VALUES (1, 101);)", TTxControl::NoTx()).GetValueSync());
+
+        // Victim commit query
+        result = sessionVictim.ExecuteQuery(R"(UPSERT INTO C(ID, VAL) VALUES (1, 102);)", TTxControl::Tx(victimTx.value()).CommitTx()).GetValueSync();
+        auto status = result.GetStatus();
+        UNIT_ASSERT_VALUES_EQUAL(status, EStatus::ABORTED);
+
+        // check written
+        env.CheckSomethingWritten("/Root/tli_datashard");
+        env.CheckSomethingWritten("/Root/tli_session");
+    }
+
+    void EatWholeString(NHttp::THttpIncomingRequestPtr request, const TString& data) {
+        auto size = std::min(request->Avail(), data.size());
+        memcpy(request->Pos(), data.data(), size);
+        request->Advance(size);
+    }
+
+    NHttp::THttpIncomingRequestPtr MakeLoginRequest(const TString& user, const TString& password) {
+        TString payload = [](const auto& user, const auto& password) {
+            NJson::TJsonValue value;
+            value["user"] = user;
+            value["password"] = password;
+            return NJson::WriteJson(value, false);
+        }(user, password);
+        TStringBuilder text;
+        text << "POST /login HTTP/1.1\r\n"
+            << "Host: test.ydb\r\n"
+            << "Content-Type: application/json\r\n"
+            << "Content-Length: " << payload.size() << "\r\n"
+            << "\r\n"
+            << payload;
+        NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest();
+        EatWholeString(request, text);
+        // WebLoginService will crash without address
+        request->Address = std::make_shared<TSockAddrInet>("127.0.0.1", 0);
+        return request;
+    }
+
+    NHttp::THttpIncomingRequestPtr MakeLogoutRequest(
+    const TString& cookieName,
+    const TString& cookieValue)
+    {
+        TStringBuilder text;
+        text << "POST /logout HTTP/1.1\r\n"
+            << "Host: test.ydb\r\n"
+            << "Content-Type: text/plain\r\n"
+            << "Cookie: " << cookieName << "=" << cookieValue << "\r\n";
+        text << "\r\n";
+        NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest();
+        EatWholeString(request, text);
+        // WebLoginService will crash without address
+        request->Address = std::make_shared<TSockAddrInet>("127.0.0.1", 0);
+        return request;
+    }
+
+    Y_UNIT_TEST(AuditLog) {
+        using namespace NYdb;
+        using namespace NYdb::NQuery;
+
+        TEnvironment env;
+
+        using TSchemeShardEventLogWriter = TColumnShardLogWriter<NEventLog::NAudit::TSchemeShardEventLog>;
+        env.AddSinks.push_back(std::make_shared<TSchemeShardEventLogWriter>(
+            TBaseColumnShardLogWriter::TDatabaseSettings{
+                .DatabasePath = "/Root",
+                .TableName = "audit_schemeshard",
+                .FlushBatchSize = 0}));
+
+        using TGrpcLoginEventLogWriter = TColumnShardLogWriter<NEventLog::NAudit::TGrpcLoginEventLog>;
+        env.AddSinks.push_back(std::make_shared<TGrpcLoginEventLogWriter>(
+            TBaseColumnShardLogWriter::TDatabaseSettings{
+                .DatabasePath = "/Root",
+                .TableName = "audit_grpc_login",
+                .FlushBatchSize = 0}));
+
+        using TWebLoginEventLogWriter = TColumnShardLogWriter<NEventLog::NAudit::TWebLoginEventLog>;
+        env.AddSinks.push_back(std::make_shared<TWebLoginEventLogWriter>(
+            TBaseColumnShardLogWriter::TDatabaseSettings{
+                .DatabasePath = "/Root",
+                .TableName = "audit_web_login",
+                .FlushBatchSize = 0}));
+
+        using TAuditServiceEventLogWriter = TColumnShardLogWriter<NEventLog::NAudit::TAuditServiceEventLog>;
+        env.AddSinks.push_back(std::make_shared<TAuditServiceEventLogWriter>(
+            TBaseColumnShardLogWriter::TDatabaseSettings{
+                .DatabasePath = "/Root",
+                .TableName = "audit_service",
+                .FlushBatchSize = 0}));
+        env.UpdateSinks();
+
+        // create user
+        auto client = env.Kikimr.GetQueryClient();
+        auto sessionVictim = client.GetSession().GetValueSync().GetSession();
+        auto sessionBreaker = client.GetSession().GetValueSync().GetSession();
+
+        // Create table
+        NKqp::AssertSuccessResult(sessionVictim.ExecuteQuery(R"(CREATE USER user1 PASSWORD 'password1';)",TTxControl::NoTx()).GetValueSync());
+
+        // emulate login
+        auto* runtime = env.Kikimr.GetTestServer().GetRuntime();
+
+        const auto edge = runtime->AllocateEdgeActor();
+
+        const auto webLoginService = runtime->Register(CreateWebLoginService());
+
+        // Login
+        TString ydbSessionId;
+        {
+            runtime->Send(new IEventHandle(webLoginService, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(
+                MakeLoginRequest("user1", "password1")
+            )));
+
+            TAutoPtr<IEventHandle> handle;
+            auto responseEv = runtime->GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
+
+            UNIT_ASSERT_STRINGS_EQUAL(responseEv->Response->Status, "200");
+            NHttp::THeaders headers(responseEv->Response->Headers);
+            NHttp::TCookies cookies(headers["Set-Cookie"]);
+            ydbSessionId = cookies["ydb_session_id"];
+        }
+
+        // Logout
+        {
+            runtime->Send(new IEventHandle(webLoginService, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(
+                MakeLogoutRequest("ydb_session_id", ydbSessionId)
+            )));
+
+            TAutoPtr<IEventHandle> handle;
+            auto responseEv = runtime->GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
+            Y_UNUSED(responseEv);
+        }
+        Sleep(TDuration::Seconds(3)); // Wait guaranted audit heartbeats
+
+        // check
+        env.CheckSomethingWritten("/Root/audit_grpc_login");
+        env.CheckSomethingWritten("/Root/audit_web_login");
+        env.CheckSomethingWritten("/Root/audit_schemeshard");
+        env.CheckSomethingWritten("/Root/audit_service");
     }
 }
 

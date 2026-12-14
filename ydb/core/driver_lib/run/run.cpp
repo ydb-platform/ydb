@@ -4,6 +4,7 @@
 #include "service_initializer.h"
 #include "kikimr_services_initializers.h"
 
+#include <ydb/core/cms/console/log_settings_configurator.h>
 #include <ydb/core/driver_lib/federated_query/grpc/grpc_factory.h>
 #include <ydb/core/driver_lib/federated_query/init/initializers.h>
 #include <ydb/core/driver_lib/workload_manager/init/initializers.h>
@@ -1948,6 +1949,8 @@ void TKikimrRunner::InitializeLogSettings(const TKikimrRunConfig& runConfig)
     if (logConfig.HasUseLocalTimestamps()) {
         LogSettings->SetUseLocalTimestamps(logConfig.GetUseLocalTimestamps());
     }
+
+    NConsole::ApplyLogSinkSettings(logConfig, *LogSettings);
 
     // Configure short host name in all log formats
     TString fullHostName = HostName();

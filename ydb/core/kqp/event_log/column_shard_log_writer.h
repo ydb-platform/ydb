@@ -91,6 +91,14 @@ public:
     TColumnShardLogWriter(TDatabaseSettings settings) :
         TBaseColumnShardLogWriter(settings, std::move(TLogClass::GetColumns()), std::move(TLogClass::CreateFilter()))
     {}
+
+    static TStringBuf GetSinkSourceName() {
+        return TLogClass::GetSinkSourceName();
+    }
+
+    static TStringBuf GetSinkDestinationName() {
+        return "columnshard";
+    }
 };
 
 class TRetryWriteBatchActor : public NActors::TActorBootstrapped<TRetryWriteBatchActor> {

@@ -948,8 +948,12 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         addExpression("legacy_string", "ByteString", "CAST('legacy' AS String)", true, true);
         addExpression("legacy_utf8", "Utf8String", "CAST('legacy' AS Utf8)", true, true);
 
-        const auto service = Remote ? MakeKqpColumnExpressionValidationID(runtime.GetNodeId(1))
-                                    : MakeKqpCompileServiceID(runtime.GetNodeId());
+        const auto nodeIndex = Remote ? 1u : 0u;
+        const auto nodeId = runtime.GetNodeId(nodeIndex);
+        const auto service = Remote ? MakeKqpColumnExpressionValidationID(nodeId) : MakeKqpCompileServiceID(nodeId);
+        runtime.WaitFor("column expression Compile Service", [&] {
+            return bool(runtime.GetLocalServiceId(service, nodeIndex));
+        }, TDuration::Seconds(30));
         const auto validate = [&] {
             runtime.Send(new IEventHandle(service, edge,
                 new NPrivateEvents::TEvValidateColumnExpressionsRequest(schema)));
@@ -1227,14 +1231,14 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
         test.Runtime.SimulateSleep(TDuration::Seconds(2));
 
-        auto validationBootstraps = test.BlockWorkerBootstraps();
-        Y_DEFER { validationBootstraps.Stop().Unblock(); };
+        NActors::TBlockEvents<TEvColumnExpressionValidationContinue> steps(test.Runtime);
+        Y_DEFER { steps.Stop().Unblock(); };
         bootstraps.Unblock();
         test.CheckQuerySucceeded();
         const auto timedOut = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(timedOut->Cookie, 1u);
         UNIT_ASSERT_VALUES_EQUAL(timedOut->Get()->Record.GetStatus(), Ydb::StatusIds::TIMEOUT);
-        UNIT_ASSERT(validationBootstraps.empty());
+        UNIT_ASSERT(steps.empty());
     }
 
     Y_UNIT_TEST(ColumnExpressionValidationChecksExpectedComputeDatabase) {

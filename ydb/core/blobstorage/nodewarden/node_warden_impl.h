@@ -254,6 +254,7 @@ namespace NKikimr::NStorage {
         TControlWrapper HullCompMaxInFlightWrites;
         TControlWrapper HullCompMaxInFlightReads;
         TControlWrapper HullCompFullCompPeriodSec;
+        TControlWrapper HullCompStorageRatioSkipRank;
         TControlWrapper HullCompThrottlerBytesRate;
         TControlWrapper GarbageThresholdToRunFullCompactionPerMille;
         TControlWrapper DefragThrottlerBytesRate;
@@ -279,6 +280,15 @@ namespace NKikimr::NStorage {
         TControlWrapper MaxCommonLogChunksHDD;
         TControlWrapper MaxCommonLogChunksSSD;
         TControlWrapper MaxActiveCompactionsPerPDisk;
+
+        TControlWrapper ReplTotalRequestBytesPerSecond;
+        TControlWrapper ReplTotalResponseBytesPerSecond;
+        TControlWrapper ReplPDiskReadBytesPerSecondHDD;
+        TControlWrapper ReplPDiskWriteBytesPerSecondHDD;
+        TControlWrapper ReplPDiskReadBytesPerSecondSSD;
+        TControlWrapper ReplPDiskWriteBytesPerSecondSSD;
+        TControlWrapper ReplPDiskReadBytesPerSecondNVME;
+        TControlWrapper ReplPDiskWriteBytesPerSecondNVME;
 
         TReplQuoter::TPtr ReplNodeRequestQuoter;
         TReplQuoter::TPtr ReplNodeResponseQuoter;

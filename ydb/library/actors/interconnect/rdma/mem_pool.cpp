@@ -20,6 +20,10 @@ struct ibv_mr {
 
 #endif
 
+#if !defined(PLATFORM_CACHE_LINE)
+    #define PLATFORM_CACHE_LINE 64
+#endif
+
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 
 #include <util/thread/lfstack.h>
@@ -183,7 +187,7 @@ namespace NInterconnect::NRdma {
         IMemPool* MemPool;
         std::atomic<ui32> SlotSize;
         std::atomic<ui32> MaxUseCount; //For monitoring and stats
-        class TChunkUseLock {
+        class alignas(PLATFORM_CACHE_LINE) TChunkUseLock {
             // Prevent reclaming just after new chunk allocation
             std::atomic<ui64> Lock = ReclaimingBitMask;
             static constexpr ui64 ReclaimingBitMask = 1ul << 63;
@@ -262,7 +266,7 @@ namespace NInterconnect::NRdma {
             ui32 GetUseCount() const noexcept {
                 return Lock.load(std::memory_order_relaxed) & UseCountMask;
             }
-        } __attribute__((aligned(64))) ReclaimSemaphore;
+        } ReclaimSemaphore;
     private:
         void TrackMaxUseCount(ui32 newUseCount) noexcept {
             ui32 maxUseCount = MaxUseCount.load(std::memory_order_relaxed);
@@ -638,13 +642,9 @@ namespace NInterconnect::NRdma {
         void Tick(NMonotonic::TMonotonic time) noexcept override {
             constexpr TDuration holdTime = TDuration::Seconds(15);
 
+            const std::lock_guard<std::mutex> lock(Mutex);
             ui64 prevMax = MaxAllocated.Counter->Val();
-            ui64 maxAllocated = 0;
-
-            {
-                const std::lock_guard<std::mutex> lock(Mutex);
-                maxAllocated = ExtractMaxAllocatedForAllChunks();
-            }
+            ui64 maxAllocated = ExtractMaxAllocatedForAllChunks();
 
             if (time - MaxAllocated.Time > holdTime) {
                 MaxAllocated.Counter->Set(maxAllocated);

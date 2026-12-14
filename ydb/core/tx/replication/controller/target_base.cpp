@@ -179,6 +179,18 @@ EStreamState TTargetBase::GetStreamState() const {
 
 void TTargetBase::SetStreamState(EStreamState value) {
     StreamState = value;
+    if (value != EStreamState::Ready) {
+        FinalScanProgress.reset();
+    }
+}
+
+const std::optional<TReplication::TFinalScanProgress>& TTargetBase::GetFinalScanProgress() const {
+    return FinalScanProgress;
+}
+
+void TTargetBase::SetFinalScanProgress(const TReplication::TFinalScanProgress& value) {
+    Y_ABORT_UNLESS(StreamState == EStreamState::Ready);
+    FinalScanProgress = value;
 }
 
 std::optional<bool> TTargetBase::GetStreamSchemaChanges() const {

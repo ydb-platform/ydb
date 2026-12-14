@@ -1327,6 +1327,203 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
         }
         UNIT_ASSERT(!result->Get()->Record.GetState().GetStandBy().HasInitialScanProgress());
     }
+
+    bool IsDescriberRequest(TTestActorRuntime& runtime, const TActorId& sender) {
+        const auto* actor = runtime.FindActor(sender);
+        return actor && actor->GetActivityType() == NKikimrServices::TActivity::REPLICATION_CONTROLLER_TARGET_DESCRIBER;
+    }
+
+    Y_UNIT_TEST(ConcurrentRequestsShareDescriber) {
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        constexpr ui32 targets = 2;
+        constexpr ui32 callers = 10;
+        const auto info = StartPausedReplicationWithSourceStreams(env, targets);
+        ui32 requests = 0;
+        bool hold = true;
+        THashSet<IEventHandle*> released;
+        TVector<TAutoPtr<IEventHandle>> held;
+        auto observer = runtime.AddObserver<TEvYdbProxy::TEvDescribeTableRequest>(
+            [&](TEvYdbProxy::TEvDescribeTableRequest::TPtr& ev) {
+                if (released.erase(ev.Get()) || !IsDescriberRequest(runtime, ev->Sender)) {
+                    return;
+                }
+                ++requests;
+                if (hold) {
+                    held.emplace_back(ev.Release());
+                }
+            });
+
+        for (ui32 i = 0; i < callers; ++i) {
+            env.SendAsync(info.ControllerId, MakeStatsRequest(info));
+        }
+        runtime.WaitFor("describer requests", [&] { return held.size() == targets; }, TDuration::Seconds(30));
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        hold = false;
+        for (auto& ev : held) {
+            released.insert(ev.Get());
+            runtime.Send(ev.Release());
+        }
+        for (ui32 i = 0; i < callers; ++i) {
+            const auto result = runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(
+                env.GetSender(),
+                TDuration::Seconds(10));
+            UNIT_ASSERT(result);
+            UNIT_ASSERT(result->Get()->Record.GetStatus() == NKikimrReplication::TEvDescribeReplicationResult::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.TargetsSize(), targets);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(requests, targets);
+
+        // Changefeeds without an initial scan in progress are not described again.
+        for (ui32 i = 0; i < callers; ++i) {
+            env.SendAsync(info.ControllerId, MakeStatsRequest(info));
+        }
+        for (ui32 i = 0; i < callers; ++i) {
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(
+                env.GetSender(),
+                TDuration::Seconds(10)));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(requests, targets);
+    }
+
+    Y_UNIT_TEST(FinishedInitialScanIsNotDescribedAgain) {
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const auto info = StartPausedReplicationWithSourceStreams(env, 2);
+        const auto description = DescribeReplication(env, info);
+        UNIT_ASSERT_VALUES_EQUAL(description->Get()->Record.TargetsSize(), 2);
+        const auto done = description->Get()->Record.GetTargets(0);
+        const auto scanning = description->Get()->Record.GetTargets(1);
+        TVector<ui64> requests;
+        auto observer = runtime.AddObserver<TEvYdbProxy::TEvDescribeTableRequest>(
+            [&](TEvYdbProxy::TEvDescribeTableRequest::TPtr& ev) {
+                if (!IsDescriberRequest(runtime, ev->Sender)) {
+                    return;
+                }
+                requests.push_back(ev->Cookie);
+                const bool isDone = ev->Cookie == done.GetId();
+                Ydb::Table::DescribeTableResult table;
+                auto& stream = *table.add_changefeeds();
+                stream.set_name(isDone ? done.GetSrcStreamName() : scanning.GetSrcStreamName());
+                stream.set_state(isDone
+                    ? Ydb::Table::ChangefeedDescription::STATE_ENABLED
+                    : Ydb::Table::ChangefeedDescription::STATE_INITIAL_SCAN);
+                stream.mutable_initial_scan_progress()->set_parts_total(4);
+                stream.mutable_initial_scan_progress()->set_parts_completed(isDone ? 4 : 1);
+                runtime.Send(new IEventHandle(
+                    ev->Sender,
+                    ev->GetRecipientRewrite(),
+                    new TEvYdbProxy::TEvDescribeTableResponse(
+                        NYdb::TStatus(NYdb::EStatus::SUCCESS, {}),
+                        std::move(table),
+                        NYdb::NTable::TDescribeTableSettings()),
+                    0,
+                    ev->Cookie));
+                ev.Reset();
+            });
+
+        for (ui32 i = 1; i <= 3; ++i) {
+            env.SendAsync(info.ControllerId, MakeStatsRequest(info));
+            const auto result = runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(
+                env.GetSender(),
+                TDuration::Seconds(10));
+            UNIT_ASSERT(result);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.TargetsSize(), 2);
+            for (const auto& target : result->Get()->Record.GetTargets()) {
+                UNIT_ASSERT(target.HasInitialScanProgress());
+                UNIT_ASSERT_VALUES_EQUAL(target.GetInitialScanProgress(), target.GetId() == done.GetId() ? 100 : 25);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(requests.size(), i + 1);
+            UNIT_ASSERT_VALUES_EQUAL(Count(requests, done.GetId()), 1);
+        }
+    }
+
+    Y_UNIT_TEST(RecreatedStreamIsDescribedAgain) {
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        runtime.GetAppData().ReplicationConfig.SetInitialScan(false);
+        CreateSourceTable(env, "bootstrap");
+        bool rejectSource = true;
+        bool streamReady = false;
+        auto setupObserver = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
+            if (!ev->HasEvent()) {
+                return;
+            }
+            if (rejectSource && ev->GetTypeRewrite() == TEvYdbProxy::EvAlterTableRequest) {
+                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
+                    new TEvYdbProxy::TEvAlterTableResponse(NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})),
+                    0, ev->Cookie));
+                ev.Reset();
+                rejectSource = false;
+                return;
+            }
+            if (const auto* result = dynamic_cast<TEvPrivate::TEvCreateStreamResult*>(ev->GetBase())) {
+                streamReady = result->IsSuccess();
+            }
+        });
+        const auto info = StartReplication(env);
+        runtime.WaitFor("failed source setup", [&] {
+            return DescribeReplication(env, info)->Get()->Record.GetState().HasError();
+        });
+        const auto failed = DescribeReplication(env, info);
+        UNIT_ASSERT_VALUES_EQUAL(failed->Get()->Record.TargetsSize(), 1);
+        const auto streamName = failed->Get()->Record.GetTargets(0).GetSrcStreamName();
+        UNIT_ASSERT(streamName);
+
+        ui32 requests = 0;
+        ui32 completed = 4;
+        auto observer = runtime.AddObserver<TEvYdbProxy::TEvDescribeTableRequest>(
+            [&](TEvYdbProxy::TEvDescribeTableRequest::TPtr& ev) {
+                if (!IsDescriberRequest(runtime, ev->Sender)) {
+                    return;
+                }
+                ++requests;
+                Ydb::Table::DescribeTableResult table;
+                auto& stream = *table.add_changefeeds();
+                stream.set_name(streamName);
+                stream.set_state(completed == 4
+                    ? Ydb::Table::ChangefeedDescription::STATE_ENABLED
+                    : Ydb::Table::ChangefeedDescription::STATE_INITIAL_SCAN);
+                stream.mutable_initial_scan_progress()->set_parts_total(4);
+                stream.mutable_initial_scan_progress()->set_parts_completed(completed);
+                runtime.Send(new IEventHandle(
+                    ev->Sender,
+                    ev->GetRecipientRewrite(),
+                    new TEvYdbProxy::TEvDescribeTableResponse(
+                        NYdb::TStatus(NYdb::EStatus::SUCCESS, {}),
+                        std::move(table),
+                        NYdb::NTable::TDescribeTableSettings()),
+                    0,
+                    ev->Cookie));
+                ev.Reset();
+            });
+        auto progress = [&] {
+            env.SendAsync(info.ControllerId, MakeStatsRequest(info));
+            const auto result = runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(
+                env.GetSender(),
+                TDuration::Seconds(10));
+            UNIT_ASSERT(result);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.TargetsSize(), 1);
+            UNIT_ASSERT(result->Get()->Record.GetTargets(0).HasInitialScanProgress());
+            return result->Get()->Record.GetTargets(0).GetInitialScanProgress();
+        };
+
+        // The source still reports a finished changefeed under the stream name.
+        UNIT_ASSERT_VALUES_EQUAL(progress(), 100);
+        const auto before = requests;
+        UNIT_ASSERT(before > 0);
+
+        // A config ALTER retries the failed stream in place: Error -> Creating -> Ready.
+        RequestConfigUpdate(env, info, 160);
+        runtime.WaitFor("recreated stream", [&] { return streamReady; }, TDuration::Seconds(60));
+        completed = 1;
+        UNIT_ASSERT_VALUES_EQUAL(progress(), 25);
+        UNIT_ASSERT_VALUES_EQUAL(requests, before + 1);
+        completed = 4;
+        UNIT_ASSERT_VALUES_EQUAL(progress(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(progress(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(requests, before + 2);
+    }
 }
 
 Y_UNIT_TEST_SUITE(TargetDiscoveryResults) {

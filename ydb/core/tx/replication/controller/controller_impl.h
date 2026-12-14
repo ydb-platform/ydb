@@ -416,6 +416,8 @@ private:
     TSysParams SysParams;
     THashMap<ui64, TReplication::TPtr> Replications;
     THashMap<TPathId, TReplication::TPtr> ReplicationsByPathId;
+    // Stats requesters attached to a running target describer, besides its own sender.
+    THashMap<TActorId, TVector<TActorId>> TargetDescriberWaiters;
 
     TActorId DiscoveryCache;
     TNodesManager NodesManager;

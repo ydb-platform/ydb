@@ -686,6 +686,10 @@ void TReplication::RemoveTargetDescriber(const TActorId& actorId) {
     Impl->TargetDescribers.erase(actorId);
 }
 
+TActorId TReplication::GetTargetDescriber() const {
+    return Impl->TargetDescribers.empty() ? TActorId() : *Impl->TargetDescribers.begin();
+}
+
 ui64 TReplication::GetSchemeShardId() const {
     return GetPathId().OwnerId;
 }

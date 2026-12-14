@@ -63,6 +63,9 @@ public:
         Error = Max<ui8>()
     };
 
+    // Parts (total, completed) of a finished initial scan, if the source reported them.
+    using TFinalScanProgress = std::optional<std::pair<ui32, ui32>>;
+
     class ITargetStats {
     public:
         virtual ~ITargetStats() = default;
@@ -111,7 +114,10 @@ public:
         virtual TString GetStreamPath() const = 0;
 
         virtual EStreamState GetStreamState() const = 0;
+        // Leaving Ready clears the final scan progress: a recreated stream scans again.
         virtual void SetStreamState(EStreamState value) = 0;
+        virtual const std::optional<TFinalScanProgress>& GetFinalScanProgress() const = 0;
+        virtual void SetFinalScanProgress(const TFinalScanProgress& value) = 0;
         virtual bool IsExpectedStreamCreator(const TActorId& actorId) const = 0;
 
         virtual std::optional<bool> GetStreamSchemaChanges() const = 0;
@@ -186,6 +192,7 @@ public:
     const TActorId& GetYdbProxy() const;
     void AddTargetDescriber(const TActorId& actorId);
     void RemoveTargetDescriber(const TActorId& actorId);
+    TActorId GetTargetDescriber() const;
     ui64 GetSchemeShardId() const;
     void SetConfig(NKikimrReplication::TReplicationConfig&& config);
     void SetLocation(const NKikimrReplication::TReplicationLocationConfig& location);

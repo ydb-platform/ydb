@@ -35,8 +35,14 @@ public:
                            NWilson::TTraceId traceId)
         : TAbstractPartitionChooserActor<TSMPartitionChooserActor<TPipeCreator>, TPipeCreator>(
                 parentId, chooser, fullConverter, sourceId, preferedPartition, std::move(traceId),
+<<<<<<< HEAD
                 config.GetPQTabletConfig().HasId() ? &config.GetPQTabletConfig().GetId() : nullptr,
                 config.GetPQTabletConfig().GetYdbDatabasePath())
+=======
+                config.GetPQTabletConfig().HasReplicatedTopicId()
+                    ? &config.GetPQTabletConfig().GetReplicatedTopicId()
+                    : (config.GetPQTabletConfig().HasId() ? &config.GetPQTabletConfig().GetId() : nullptr))
+>>>>>>> 9cc0d24dd98 (topic async replication minor fixes (#62679))
         , Graph(graph) {
     }
 

@@ -26,9 +26,9 @@ TString LogHttpRequestResponseCommonInfoString(const THttpRequestContext& httpCo
 TString MakeSqsRequestEndpoint(TStringBuf host, TStringBuf headers, bool tlsSecure);
 TString MakeSqsRequestEndpoint(const THttpRequestContext& httpContext);
 
-// Decoded path of a v1 QueueUrl request target, or empty when the target is not one.
-// Percent-decoding is applied once to a copy. The raw target stays intact for
-// signature verification, and the embedded database must be an absolute path.
+// v1 QueueUrl path from the request target, or empty when the target is not one.
+// A literal path is kept. The Java SDK form, where "//" was sent as "/%2F", is
+// restored. The raw request target is not rewritten.
 TString QueueUrlPathFromRequestTarget(TStringBuf url);
 
 // HTTP request path used as the database endpoint.

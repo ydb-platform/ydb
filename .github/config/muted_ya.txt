@@ -70,6 +70,7 @@ ydb/core/tx/replication/service/ut_topic_reader RemoteTopicReader.RetentionGapAf
 ydb/library/query_actor/ut QueryActorTest.StreamQuery
 ydb/library/query_actor/ut unittest.sole chunk
 ydb/library/yql/providers/common/http_gateway/ut_large unittest.sole chunk
+ydb/mvp/oidc_proxy/ut Mvp.OidcWhoamiForward307
 ydb/public/sdk/cpp/src/client/federated_topic/ut BasicUsage.GetAllStartPartitionSessions
 ydb/public/sdk/cpp/src/client/federated_topic/ut BasicUsage.WriteSessionSwitchDatabases
 ydb/public/sdk/cpp/src/client/topic/ut Describe.DescribePartitionPermissions
@@ -357,7 +358,9 @@ ydb/tests/functional/tpc/large test_tpcds.py.TestTpcdsS0_1DecimalNative.test_tpc
 ydb/tests/functional/tpc/medium py3test.[test_clickbench.py] chunk
 ydb/tests/functional/tpc/medium py3test.[test_clickbench_wm.py] chunk
 ydb/tests/functional/tpc/medium test_clickbench.py.TestClickbench.test_clickbench[Query00]
+ydb/tests/functional/tpc/medium test_clickbench.py.TestClickbench.test_clickbench[Query01]
 ydb/tests/functional/tpc/medium test_clickbench_wm.py.TestClickbenchWM.test
+ydb/tests/functional/tpc/medium test_clickbench_wm.py.TestClickbenchWMComputeSchedulerP1T1.test
 ydb/tests/functional/ydb_cli test_ydb_interactive_ai.py.TestToolsOpenAI.test_request_interrupting
 ydb/tests/functional/ydb_cli test_ydb_topic.py.TestTopicArchive.test_export_resumes_from_committed_offset
 ydb/tests/stability/nemesis/ut test_local_process.py.test_suspend_and_restore_same_process

@@ -57,7 +57,6 @@ struct TDstCreatorSettings {
     std::optional<THashSet<TString>> IndexTargets; // src paths of the table's index targets relative to it; unset skips the check
     std::optional<THashSet<TString>> DiscoveredIndexes;
     bool CanDeferIndexCreation = false;
-    bool ReplicaLocalFulltext = false;
 };
 
 struct TDstTopicCreatorSettings {

@@ -7,8 +7,6 @@ PEERDIR(
     library/cpp/string_utils/base64
     ydb/core/base
     ydb/core/change_exchange
-    ydb/core/kqp/common/simple
-    ydb/core/kqp/common/events
     ydb/core/io_formats/cell_maker
     ydb/core/io_formats/json
     ydb/core/protos
@@ -22,14 +20,12 @@ PEERDIR(
     ydb/core/wrappers
     ydb/library/actors/core
     ydb/library/services
-    ydb/library/table_creator
     ydb/library/table_digest
 )
 
 SRCS(
     base_table_writer.cpp
     json_change_record.cpp
-    replica_local_writer.cpp
     service.cpp
     table_writer.cpp
     topic_reader.cpp

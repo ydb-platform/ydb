@@ -32,8 +32,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             bool schemaChanges,
             bool initialScan,
             bool enableOmitBackupAttribute,
-            bool supportsKeyRangeAutopartitioning,
-            bool replicaLocalFulltext)
+            bool supportsKeyRangeAutopartitioning)
     {
         using namespace NYdb::NTable;
 
@@ -41,8 +40,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             attrs["supports_key_range_autopartitioning"] = true;
         }
 
-        const auto mode = replicaLocalFulltext ? EChangefeedMode::NewImage : EChangefeedMode::Updates;
-        auto desc = TChangefeedDescription(name, mode, EChangefeedFormat::Json)
+        auto desc = TChangefeedDescription(name, EChangefeedMode::Updates, EChangefeedFormat::Json)
             .WithRetentionPeriod(retentionPeriod)
             .AddAttribute("__async_replication", NJson::WriteJson(attrs, false));
 
@@ -439,7 +437,7 @@ public:
             // repartitioning is unsupported for schema-aware streams.
             {"supports_topic_autopartitioning", settings.SupportsTopicAutopartitioning && !settings.SchemaChanges},
         }, settings.SchemaChanges, settings.InitialScan, settings.EnableOmitBackupAttribute,
-            settings.SupportsKeyRangeAutopartitioning, (*settings.Config)->IsReplicaLocalFulltext()))
+            settings.SupportsKeyRangeAutopartitioning))
         , StreamRetentionPeriod(settings.StreamRetentionPeriod)
         , ConsumerAvailabilityPeriod(settings.ConsumerAvailabilityPeriod)
         , ConsumerImportant(settings.ConsumerImportant)

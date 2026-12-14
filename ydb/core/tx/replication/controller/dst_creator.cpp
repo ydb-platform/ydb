@@ -348,10 +348,6 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             }
         }
         ReportStatus({});
-        if (ReplicaLocalFulltext && !IsReplicaLocalFulltextSource(sourceTable)) {
-            return Error(NKikimrScheme::StatusPreconditionFailed,
-                "Source schema changed before replica-local full-text bootstrap");
-        }
 
         if (StrictOwnership && Kind == TReplication::ETargetKind::Table && !Switchover) {
             if (const auto index = FindBuildingIndex(description)) {
@@ -567,7 +563,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         }
 
         FillReplicationConfig(*desc->MutableReplicationConfig());
-        if (scheme.indexes_size() && !ReplicaLocalFulltext) {
+        if (scheme.indexes_size()) {
             for (auto& index : *TxBody.MutableCreateIndexedTable()->MutableIndexDescription()) {
                 // Local indexes live inside the table and have no impl tables to replicate.
                 // Async indexes are maintained by the destination's own change exchange.
@@ -672,9 +668,6 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
     void FillReplicationConfig(NKikimrSchemeOp::TTableReplicationConfig& replicationConfig) const {
         NController::FillReplicationConfig(replicationConfig, Mode, Consistency);
-        if (ReplicaLocalFulltext) {
-            replicationConfig.SetReplicaLocalFulltext(true);
-        }
         if (CreatePlaceholder) {
             replicationConfig.SetImportState(NKikimrSchemeOp::TTableReplicationConfig::WAITING_IMPORT);
         }
@@ -1007,10 +1000,6 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             }
 
             if (!CheckReplicationConfig(got.GetReplicationConfig(), Mode, Consistency, error)) {
-                return false;
-            }
-            if (got.GetReplicationConfig().GetReplicaLocalFulltext() != ReplicaLocalFulltext) {
-                error = "Replica-local index maintenance mode mismatch";
                 return false;
             }
 
@@ -1562,7 +1551,6 @@ public:
         , InitialScan(settings.InitialScan)
         , DiscoveredIndexes(std::move(settings.DiscoveredIndexes))
         , CanDeferIndexCreation(settings.CanDeferIndexCreation)
-        , ReplicaLocalFulltext(settings.ReplicaLocalFulltext)
         , Switchover(settings.Switchover)
         // A switchover destination already exists and holds its data: there is no placeholder to
         // create for it, paused or not.
@@ -1688,7 +1676,6 @@ private:
     const bool InitialScan;
     const std::optional<THashSet<TString>> DiscoveredIndexes;
     const bool CanDeferIndexCreation;
-    const bool ReplicaLocalFulltext;
     std::optional<NYdb::NTable::TTableDescription> SourceTableForReconciliation;
     TVector<TUndiscoveredIndex> UndiscoveredIndexes;
     TVector<TReplication::ITarget::IConfig::TPtr> BootstrapIndexTargets;
@@ -1826,8 +1813,7 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
     const bool scanSpecializedIndex = target->IsIndexBuild()
         && (target->GetConfig()->IsFulltextOrJsonIndex() || target->GetConfig()->IsRowIdIndex());
     std::optional<THashSet<TString>> discoveredIndexes;
-    if (target->GetKind() == TReplication::ETargetKind::Table && replication->GetConfig().GetInitialScan()
-            && !target->GetConfig()->IsReplicaLocalFulltext()) {
+    if (target->GetKind() == TReplication::ETargetKind::Table && replication->GetConfig().GetInitialScan()) {
         discoveredIndexes.emplace();
         for (const auto* peer : replication->GetTargets()) {
             if (peer->GetKind() == TReplication::ETargetKind::IndexTable
@@ -1861,7 +1847,6 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
         .IndexTargets = std::move(indexTargets),
         .DiscoveredIndexes = std::move(discoveredIndexes),
         .CanDeferIndexCreation = target->GetStreamSchemaChanges().value_or(false),
-        .ReplicaLocalFulltext = target->GetConfig()->IsReplicaLocalFulltext(),
     });
 }
 

@@ -1,6 +1,5 @@
 #include "service.h"
 #include "table_writer.h"
-#include "replica_local_writer.h"
 #include "topic_reader.h"
 #include "topic_reader_stats.h"
 #include "transfer_writer_factory.h"
@@ -817,16 +816,12 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
     static std::function<IActor*(void)> WriterFn(
             const TString& database,
             const NKikimrReplication::TLocalTableWriterSettings& writerSettings,
-            const NKikimrReplication::TConsistencySettings& consistencySettings, ui64 controllerTabletId)
+            const NKikimrReplication::TConsistencySettings& consistencySettings)
     {
         const auto mode = consistencySettings.HasGlobal()
             ? EWriteMode::Consistent
             : EWriteMode::Simple;
-        return [database, writerSettings, mode, controllerTabletId]() {
-            if (writerSettings.HasReplicaLocalFulltextPath()) {
-                return CreateReplicaLocalWriter(database, writerSettings.GetReplicaLocalFulltextPath(),
-                    TPathId::FromProto(writerSettings.GetPathId()), controllerTabletId);
-            }
+        return [database, writerSettings, mode]() {
             return CreateLocalTableWriter(database, TPathId::FromProto(writerSettings.GetPathId()), mode, &writerSettings);
         };
     }
@@ -902,7 +897,7 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
         if (cmd.HasLocalTableWriter()) {
             const auto& writerSettings = cmd.GetLocalTableWriter();
             const auto& consistencySettings = cmd.GetConsistencySettings();
-            writerFn = WriterFn(cmd.GetDatabase(), writerSettings, consistencySettings, controller.GetTabletId());
+            writerFn = WriterFn(cmd.GetDatabase(), writerSettings, consistencySettings);
         } else if (cmd.HasTransferWriter()) {
             const auto& writerSettings = cmd.GetTransferWriter();
             const auto* transferWriterFactory = AppData()->TransferWriterFactory.get();

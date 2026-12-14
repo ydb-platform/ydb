@@ -19,7 +19,7 @@ IActor* CreateTargetDiscoverer(const TActorId& parent, ui64 rid, const TActorId&
 
 // The table target and its index targets, as discovery adds them.
 TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(const TString& srcPath,
-    const TString& dstPath, const NYdb::NTable::TTableDescription& desc, bool replicaLocalFulltext = false);
+    const TString& dstPath, const NYdb::NTable::TTableDescription& desc);
 
 // An index that would get a target of its own but is still being built at the source; empty if none.
 TString FindBuildingIndex(const NYdb::NTable::TTableDescription& desc);

@@ -28,20 +28,16 @@
 namespace NKikimr::NReplication::NController {
 
 TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(const TString& srcPath,
-    const TString& dstPath, const NYdb::NTable::TTableDescription& desc, bool replicaLocalFulltext)
+    const TString& dstPath, const NYdb::NTable::TTableDescription& desc)
 {
     TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> result;
 
     const auto& target = result.emplace_back(TReplication::ETargetKind::Table,
-        std::make_shared<TTargetTable::TTableConfig>(srcPath, dstPath, replicaLocalFulltext));
+        std::make_shared<TTargetTable::TTableConfig>(srcPath, dstPath));
     YDB_LOG_INFO("Add target",
         {"srcPath", target.Config->GetSrcPath()},
         {"dstPath", target.Config->GetDstPath()},
         {"kind", target.Kind});
-
-    if (replicaLocalFulltext) {
-        return result;
-    }
 
     const bool compactFulltext = AppData()->FeatureFlags.GetEnableCompactFulltextIndex();
     for (const auto& index : desc.GetIndexDescriptions()) {
@@ -243,9 +239,7 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
 
             const auto description = result.GetTableDescription();
             const auto& sourceTable = NYdb::TProtoAccessor::GetProto(description);
-            const auto& flags = AppData()->FeatureFlags;
-            const bool changeFeedDrivenIndexBuilds = flags.GetEnableChangeFeedDrivenIndexBuilds();
-            if (changeFeedDrivenIndexBuilds) {
+            if (AppData()->FeatureFlags.GetEnableChangeFeedDrivenIndexBuilds()) {
                 const auto pendingIndexes = GetBuildingFulltextIndexes(sourceTable);
                 if (!pendingIndexes.empty()) {
                     ReportStatus(*it, TStringBuilder() << "Waiting for source fulltext/JSON index builds on "
@@ -256,12 +250,7 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             }
             ReportStatus(*it, {});
 
-            const bool replicaLocalFulltext = changeFeedDrivenIndexBuilds
-                && flags.GetEnableCompactFulltextIndex()
-                && Config.GetInitialScan()
-                && Config.GetConsistencySettings().HasRow()
-                && IsReplicaLocalFulltextSource(sourceTable);
-            auto targets = ExpandTableTargets(path.first, path.second, description, replicaLocalFulltext);
+            auto targets = ExpandTableTargets(path.first, path.second, description);
             std::move(targets.begin(), targets.end(), std::back_inserter(ToAdd));
         } else {
             YDB_LOG_ERROR("Describe table failed",

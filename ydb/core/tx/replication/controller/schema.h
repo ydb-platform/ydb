@@ -108,7 +108,6 @@ struct TControllerSchema: NIceDb::Schema {
             static constexpr bool Default = false;
         };
         struct FulltextOrJsonIndex: Column<24, NScheme::NTypeIds::Bool> {};
-        struct ReplicaLocalFulltext: Column<25, NScheme::NTypeIds::Bool> {};
         struct NotReplicatedIndexes: Column<26, NScheme::NTypeIds::Utf8> {};
 
         using TKey = TableKey<ReplicationId, Id>;
@@ -137,7 +136,6 @@ struct TControllerSchema: NIceDb::Schema {
             HeldError,
             RowIdIndex,
             FulltextOrJsonIndex,
-            ReplicaLocalFulltext,
             NotReplicatedIndexes
         >;
     };

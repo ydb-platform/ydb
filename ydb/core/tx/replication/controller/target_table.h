@@ -14,17 +14,9 @@ public:
     struct TTableConfig: public TConfigBase {
         using TPtr = std::shared_ptr<TTableConfig>;
 
-        TTableConfig(const TString& srcPath, const TString& dstPath, bool replicaLocalFulltext = false)
+        TTableConfig(const TString& srcPath, const TString& dstPath)
             : TConfigBase(ETargetKind::Table, srcPath, dstPath)
-            , ReplicaLocalFulltext(replicaLocalFulltext)
         {}
-
-        bool IsReplicaLocalFulltext() const override {
-            return ReplicaLocalFulltext;
-        }
-
-    private:
-        const bool ReplicaLocalFulltext;
     };
 
     explicit TTargetTable(TReplication* replication,

@@ -71,9 +71,6 @@ THolder<TEvService::TEvRunWorker> MakeRunWorkerEv(
         case TReplication::ETargetKind::IndexTable: {
             auto& writerSettings = *command.MutableLocalTableWriter();
             dstPathId.ToProto(writerSettings.MutablePathId());
-            if (config->IsReplicaLocalFulltext()) {
-                writerSettings.SetReplicaLocalFulltextPath(config->GetDstPath());
-            }
             break;
         }
         case TReplication::ETargetKind::Topic:

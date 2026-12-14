@@ -14,6 +14,7 @@
 
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/map.h>
 
 #include <optional>
 #include <variant>
@@ -437,6 +438,8 @@ struct TEvPrivate {
         THashSet<TString> Indeterminate; // listed but left out undescribed: the walk says nothing about them
         TVector<ui64> ScanDone; // targets whose source changefeed finished its initial scan
         ui64 LastScanCheck = 0; // the last target checked: the next round starts after it
+        TString SourceDatabaseIdentity; // empty: unknown
+        TMap<TString, TString> SourceRootIdentities; // by source root, known ones only
 
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId);
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId, const TString& error);

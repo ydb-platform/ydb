@@ -76,6 +76,7 @@ struct TProxyState {
     THashMap<TString, Ydb::Table::DescribeTableResult> Tables;
     THashMap<TString, Ydb::Topic::DescribeTopicResult> Topics;
     THashMap<TString, ui64> Versions; // the database schema version in a path's entry
+    THashMap<TString, std::pair<ui64, ui64>> CreatedAt; // step, txId of a path's entry; 1:1 when absent
     THashMap<TString, TString> BumpOnList; // listing this dir moves the version of that database
     THashMap<TString, TDeque<NYdb::EStatus>> Errors; // "<op>:<path>", consumed one per request
     THashSet<TString> Silent; // "<op>:<path>"
@@ -146,7 +147,8 @@ class TMockProxy: public TActor<TMockProxy> {
             return Reply<TEvYdbProxy::TEvDescribePathResponse>(ev, TProxyState::Status(*status),
                 NYdb::NScheme::TSchemeEntry());
         }
-        auto entry = Entry(path, State->Paths.at(path));
+        const auto createdAt = State->CreatedAt.Value(path, std::make_pair<ui64, ui64>(1, 1));
+        auto entry = Entry(path, State->Paths.at(path), createdAt.first, createdAt.second);
         if (const auto* version = State->Versions.FindPtr(path)) {
             entry.Version = *version;
         }
@@ -536,6 +538,136 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         auto result = f.Run(std::move(request));
         UNIT_ASSERT(result->Walked);
         UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 42);
+    }
+
+    Y_UNIT_TEST(SourceDatabaseIdentityIsReported) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->CreatedAt["/Root"] = {100, 1};
+        auto result = f.Run(f.Request());
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->SourceDatabaseIdentity, "100:1");
+
+        // A root without a plan step does not tell clusters apart.
+        f.State->CreatedAt["/Root"] = {0, 1};
+        result = f.Run(f.Request());
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->SourceDatabaseIdentity, "");
+    }
+
+    Y_UNIT_TEST(SameDatabaseIdentityWalks) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->CreatedAt["/Root"] = {100, 1};
+        f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 5)};
+        auto request = f.Request({{"/Root/app/t", "5"}});
+        request.SourceDatabaseIdentity = "100:1";
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(result->Walked);
+        UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
+    }
+
+    // YDBBUGS-1535: the endpoint reaches another database with the same paths.
+    Y_UNIT_TEST(ForeignDatabaseFailsRound) {
+        for (const auto& [step, txId] : {std::make_pair<ui64, ui64>(200, 1), std::make_pair<ui64, ui64>(0, 1)}) {
+            TFixture f;
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->CreatedAt["/Root"] = {step, txId};
+            f.State->Versions["/Root"] = 42;
+            f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 9)};
+            f.State->Tables["/Root/app/t"] = TableProto(false);
+            auto request = f.Request({{"/Root/app/t", "5"}});
+            request.SourceDatabaseIdentity = "100:1";
+            request.KnownVersion = 42;
+            request.WalkDue = false;
+            auto result = f.Run(std::move(request));
+            UNIT_ASSERT(!result->Success);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Source database identity changed");
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "100:1");
+            UNIT_ASSERT(result->Objects.empty());
+            UNIT_ASSERT(result->Absent.empty());
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app"), 0);
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 0);
+        }
+    }
+
+    Y_UNIT_TEST(ScopeRootIdentityIsReported) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->CreatedAt["/Root"] = {0, 1}; // a tenant root
+        f.State->CreatedAt["/Root/app"] = {100, 7};
+        auto result = f.Run(f.Request());
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->SourceDatabaseIdentity, "");
+        UNIT_ASSERT_VALUES_EQUAL(result->SourceRootIdentities.Value("/Root/app", ""), "100:7");
+
+        // A known database identity is the fence: roots are neither checked nor reported.
+        f.State->CreatedAt["/Root"] = {50, 1};
+        auto request = f.Request();
+        request.SourceDatabaseIdentity = "50:1";
+        request.SourceRootIdentities = {{"/Root/app", "1:1"}};
+        result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(result->SourceRootIdentities.empty());
+    }
+
+    // YDBBUGS-1535 for a tenant: its root has no plan step, so the scope root is checked.
+    Y_UNIT_TEST(ForeignScopeRootFailsRound) {
+        for (const auto& [step, txId] : {std::make_pair<ui64, ui64>(200, 7), std::make_pair<ui64, ui64>(0, 1)}) {
+            TFixture f;
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->CreatedAt["/Root"] = {0, 1};
+            f.State->CreatedAt["/Root/app"] = {step, txId};
+            f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 9)};
+            f.State->Tables["/Root/app/t"] = TableProto(false);
+            auto request = f.Request({{"/Root/app/t", "5"}});
+            request.SourceRootIdentities = {{"/Root/app", "100:7"}};
+            auto result = f.Run(std::move(request));
+            UNIT_ASSERT(!result->Success);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Source root identity changed: /Root/app was created at 100:7");
+            UNIT_ASSERT(result->Objects.empty());
+            UNIT_ASSERT(result->Absent.empty());
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 0);
+        }
+    }
+
+    Y_UNIT_TEST(KnownDatabaseIdentityNeedsTheDescribe) {
+        {
+            TFixture f;
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->CreatedAt["/Root"] = {100, 1};
+            f.State->Errors["path:/Root"].push_back(NYdb::EStatus::UNAUTHORIZED);
+            auto request = f.Request();
+            request.SourceDatabaseIdentity = "100:1";
+            auto result = f.Run(std::move(request));
+            UNIT_ASSERT(!result->Success);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Cannot describe source database /Root");
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 0);
+        }
+        {
+            TFixture f;
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->CreatedAt["/Root"] = {100, 1};
+            f.State->Silent.insert("path:/Root");
+            auto request = f.Request();
+            request.SourceDatabaseIdentity = "100:1";
+            auto result = f.Run(std::move(request));
+            UNIT_ASSERT(!result->Success);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "timeout");
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 0);
+        }
+        {
+            TFixture f;
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->CreatedAt["/Root"] = {100, 1};
+            f.State->Errors["path:/Root"].push_back(NYdb::EStatus::UNAVAILABLE);
+            auto request = f.Request();
+            request.SourceDatabaseIdentity = "100:1";
+            auto result = f.Run(std::move(request));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root"), 2);
+        }
     }
 
     Y_UNIT_TEST(VersionCoverage) {

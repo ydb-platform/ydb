@@ -169,6 +169,17 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             if (!result.IsSuccess() && MaybeRetry(*req, result)) {
                 return;
             }
+            if (result.IsSuccess()) {
+                Result->SourceDatabaseIdentity = CreatedAtIdentity(result.GetEntry());
+            } else if (Request.SourceDatabaseIdentity) {
+                return Fail(TStringBuilder() << "Cannot describe source database " << req->SrcPath << ": " << StatusString(result));
+            }
+            if (Request.SourceDatabaseIdentity && Result->SourceDatabaseIdentity != Request.SourceDatabaseIdentity) {
+                // Another database answers at the same endpoint and path: its objects are not ours.
+                return Fail(TStringBuilder() << "Source database identity changed: " << req->SrcPath
+                    << " was created at " << Request.SourceDatabaseIdentity
+                    << ", now at " << (Result->SourceDatabaseIdentity ? Result->SourceDatabaseIdentity : "unknown"));
+            }
             if (result.IsSuccess() && result.GetEntry().Version) {
                 Result->Version = *result.GetEntry().Version;
             } else {
@@ -196,6 +207,18 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                     return;
                 }
                 return Fail(TStringBuilder() << "Cannot describe root " << req->SrcPath << ": " << StatusString(result));
+            }
+            if (!Request.SourceDatabaseIdentity) {
+                // Without a database identity the scope root tells another database apart.
+                const auto identity = CreatedAtIdentity(result.GetEntry());
+                const auto* known = Request.SourceRootIdentities.FindPtr(req->SrcPath);
+                if (known && *known != identity) {
+                    return Fail(TStringBuilder() << "Source root identity changed: " << req->SrcPath
+                        << " was created at " << *known << ", now at " << (identity ? identity : "unknown"));
+                }
+                if (identity) {
+                    Result->SourceRootIdentities[req->SrcPath] = identity;
+                }
             }
             switch (result.GetEntry().Type) {
             case NYdb::NScheme::ESchemeEntryType::SubDomain:
@@ -488,6 +511,14 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         MaybeDone();
     }
 
+    // A database root has TxId 1 everywhere, so the plan step tells clusters apart; a tenant root has none.
+    static TString CreatedAtIdentity(const NYdb::NScheme::TSchemeEntry& entry) {
+        if (!entry.CreatedAt.PlanStep) {
+            return {};
+        }
+        return TStringBuilder() << entry.CreatedAt.PlanStep << ':' << entry.CreatedAt.TxId;
+    }
+
     const TResult::TSeenObject& AddSeen(TReplication::ETargetKind kind, const TString& src, const TString& dst,
             const NYdb::NScheme::TSchemeEntry& entry)
     {
@@ -644,7 +675,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             SendPending();
             return MaybeDone();
         }
-        if (it->second.Kind == EKind::DescribeDatabase) {
+        if (it->second.Kind == EKind::DescribeDatabase && !Request.SourceDatabaseIdentity) {
             // The version is an optimisation: a source that does not answer it is walked.
             YDB_LOG_INFO("Source database version timed out, walking",
                 {"database", it->second.SrcPath});

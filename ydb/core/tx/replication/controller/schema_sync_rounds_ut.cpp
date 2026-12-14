@@ -366,6 +366,90 @@ void StartCatalog(TSchemaSyncEnv& env, bool followTopics = false) {
     env.WaitRound();
     env.WaitRound();
 }
+TString TargetsByPath(const NKikimrReplication::TEvDescribeReplicationResult& desc) {
+    TMap<TString, ui64> ids;
+    for (const auto& target : desc.GetTargets()) {
+        ids[target.GetDstPath()] = target.GetId();
+    }
+    TStringBuilder out;
+    for (const auto& [path, id] : ids) {
+        out << path << '=' << id << ' ';
+    }
+    return out;
+}
+
+TString Escaped(const TString& value) {
+    TStringBuilder escaped;
+    for (const unsigned char c : value) {
+        escaped << Sprintf("\\x%02x", c);
+    }
+    return escaped;
+}
+
+// Points the controller's stored config at another endpoint, as a DNS flip would; takes effect after a reboot.
+void SetStoredEndpoint(TSchemaSyncEnv& env, const TString& endpoint) {
+    const auto rid = env.GetReplicationId();
+    const auto row = env.LocalQuery(Sprintf(R"((
+        (let key '('('Id (Uint64 '%lu))))
+        (return (AsList (SetResult 'R (SelectRow 'Replications key '('Config)))))
+    ))", rid)).GetValue().GetStruct(0).GetOptional().GetOptional();
+    NKikimrReplication::TReplicationConfig config;
+    UNIT_ASSERT(config.ParseFromString(row.GetStruct(0).GetOptional().GetBytes()));
+    config.MutableSrcConnectionParams()->SetEndpoint(endpoint);
+    env.LocalQuery(Sprintf(R"((
+        (let key '('('Id (Uint64 '%lu))))
+        (return (AsList (UpdateRow 'Replications key '('('Config (String '"%s"))))))
+    ))", rid, Escaped(config.SerializeAsString()).c_str()));
+}
+
+TString StoredDatabaseIdentity(TSchemaSyncEnv& env) {
+    const auto row = env.LocalQuery(Sprintf(R"((
+        (let key '('('ReplicationId (Uint64 '%lu))))
+        (return (AsList (SetResult 'R (SelectRow 'SchemaSync key '('SourceDatabaseIdentity)))))
+    ))", env.GetReplicationId())).GetValue().GetStruct(0).GetOptional().GetOptional();
+    return TString(row.GetStruct(0).GetOptional().GetText());
+}
+
+TString StoredRootIdentities(TSchemaSyncEnv& env) {
+    const auto row = env.LocalQuery(Sprintf(R"((
+        (let key '('('ReplicationId (Uint64 '%lu))))
+        (return (AsList (SetResult 'R (SelectRow 'SchemaSync key '('SourceRootIdentities)))))
+    ))", env.GetReplicationId())).GetValue().GetStruct(0).GetOptional().GetOptional();
+    return TString(row.GetStruct(0).GetOptional().GetText());
+}
+
+void SetStoredDatabaseIdentity(TSchemaSyncEnv& env, const TString& identity) {
+    env.LocalQuery(Sprintf(R"((
+        (let key '('('ReplicationId (Uint64 '%lu))))
+        (return (AsList (UpdateRow 'SchemaSync key '('('SourceDatabaseIdentity (Utf8 '"%s"))))))
+    ))", env.GetReplicationId(), identity.c_str()));
+}
+
+const TString OwnRow = "INSERT INTO `/Root/src/t1` (key, value) VALUES (1, 'own');";
+const TString OwnRowYson = R"([[[1u];["own"]]])";
+
+// Failed rounds keep every object, target and destination table; the round issue says why.
+void AssertReplicaKept(TSchemaSyncEnv& env, const TString& ids, TStringBuf issue) {
+    env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains(issue); }, issue);
+    for (int i = 0; i < 5; ++i) {
+        Sleep(TDuration::Seconds(1)); // failed rounds repeat every second
+        const auto desc = env.Describe();
+        UNIT_ASSERT_STRING_CONTAINS_C(desc.GetSchemaSync().GetRoundIssue(), issue, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 2, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // all active
+        UNIT_ASSERT_VALUES_EQUAL_C(TargetsByPath(desc), ids, desc.ShortDebugString());
+    }
+    UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/t1"), OwnRowYson);
+}
+
+void AssertRecovered(TSchemaSyncEnv& env, const TString& ids) {
+    env.RebootController();
+    env.WaitFor([&] { return !env.WaitRound().GetSchemaSync().HasRoundIssue(); }, "a clean round");
+    const auto desc = env.Describe();
+    UNIT_ASSERT_VALUES_EQUAL_C(TargetsByPath(desc), ids, desc.ShortDebugString());
+    UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/t1"), OwnRowYson);
+}
+
 }
 
 Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
@@ -549,6 +633,73 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
 
         AlterSourceEndpoint(env);
         UNIT_ASSERT(!env.Describe().HasSchemaSync());
+    }
+
+    // YDBBUGS-1535: the endpoint reaches another cluster whose database holds the same paths.
+    Y_UNIT_TEST(ForeignSourceDatabaseKeepsReplica) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1, CreateDir});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto identity = StoredDatabaseIdentity(env);
+        UNIT_ASSERT_C(identity, "source database identity not stored");
+        const auto ids = TargetsByPath(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 2);
+
+        // The destination cluster plays the foreign database: same paths, other rows.
+        env.Exec(env.Destination, CreateT1);
+        env.Exec(env.Destination, CreateDir);
+        env.ExecData(env.Destination, "INSERT INTO `/Root/src/t1` (key, value) VALUES (2, 'foreign');");
+        SetStoredEndpoint(env, env.Destination.GetEndpoint());
+        env.RebootController();
+        AssertReplicaKept(env, ids, "Source database identity changed");
+        UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), identity);
+
+        SetStoredEndpoint(env, env.Source.GetEndpoint());
+        AssertRecovered(env, ids);
+    }
+
+    // A tenant database has no identity of its own: the scope root tells the foreign one apart.
+    Y_UNIT_TEST(ForeignSourceRootKeepsReplicaWithoutDatabaseIdentity) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1, CreateDir});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto roots = StoredRootIdentities(env);
+        UNIT_ASSERT_STRING_CONTAINS(roots, "/Root/src=");
+        const auto ids = TargetsByPath(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 2);
+
+        SetStoredDatabaseIdentity(env, "");
+        env.Exec(env.Destination, CreateT1);
+        env.Exec(env.Destination, CreateDir);
+        env.ExecData(env.Destination, "INSERT INTO `/Root/src/t1` (key, value) VALUES (2, 'foreign');");
+        SetStoredEndpoint(env, env.Destination.GetEndpoint());
+        env.RebootController();
+        AssertReplicaKept(env, ids, "Source root identity changed: /Root/src");
+        UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), roots);
+
+        SetStoredEndpoint(env, env.Source.GetEndpoint());
+        AssertRecovered(env, ids);
+    }
+
+    // YDBBUGS-1536: rounds that cannot describe the root keep the targets.
+    Y_UNIT_TEST(UndescribableRootKeepsTargets) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1, CreateDir});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto ids = TargetsByPath(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 2);
+
+        // A database without /Root/src, and no identity to tell it apart.
+        SetStoredDatabaseIdentity(env, "");
+        SetStoredEndpoint(env, env.Destination.GetEndpoint());
+        env.RebootController();
+        AssertReplicaKept(env, ids, "Cannot describe root /Root/src");
+
+        SetStoredEndpoint(env, env.Source.GetEndpoint());
+        AssertRecovered(env, ids);
     }
 
     // The stored config of a controller that fell back but did not tell SchemeShard.

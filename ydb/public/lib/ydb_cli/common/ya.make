@@ -78,6 +78,8 @@ PEERDIR(
     ydb/public/lib/yson_value
     ydb/public/sdk/cpp/src/client/coordination
     ydb/public/sdk/cpp/src/client/draft
+    ydb/public/sdk/cpp/src/client/export
+    ydb/public/sdk/cpp/src/client/import
     ydb/public/sdk/cpp/src/client/query
     ydb/public/sdk/cpp/src/client/result
     ydb/public/sdk/cpp/src/client/scheme

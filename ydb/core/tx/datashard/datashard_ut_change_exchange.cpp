@@ -8476,9 +8476,13 @@ Y_UNIT_TEST_SUITE(Cdc) {
         WaitTxNotification(server, edge, AsyncAlterAddStream(server, "/Root", "Table",
             Updates(NKikimrSchemeOp::ECdcStreamFormatJson)));
 
-        ExecSQL(server, edge,
+        auto request = MakeSQLRequest(
             "ALTER TABLE `/Root/Table` ADD INDEX by_value GLOBAL USING fulltext_plain ON (value) WITH (tokenizer=standard);",
             false);
+        request->Record.MutableRequest()->SetDatabase("/Root");
+        const auto result = ExecRequest(runtime, edge, std::move(request));
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS, result->Get()->Record);
+
         ExecSQL(server, edge, "DELETE FROM `/Root/Table` WHERE key = 'doc'u;");
         WaitForContent(server, edge, "/Root/Table/Stream", {
             R"({"erase":{},"key":["doc"]})",

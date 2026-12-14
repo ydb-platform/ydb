@@ -238,8 +238,10 @@ namespace NKikimr {
         std::optional<size_t> ResolvePileIndex(const NKikimrConfig::TBridgeConfig& bridgeConfig,
             const std::optional<TString>& pileName);
 
-        // Pile registry implied by bridge config (initial one, and the one of the cluster bridged before the registry
-        // was introduced): piles get their ids in config order, the only pile (if there is a single one) is implicit.
+        // Piles in config order, with a single pile implicit. A legacy registry contains only this name mapping.
+        NKikimrBridge::TPileRegistry MakePileNameRegistry(const NKikimrConfig::TBridgeConfig& bridgeConfig);
+
+        // Initial registry including the configured pile types and backup profiles.
         NKikimrBridge::TPileRegistry MakeImpliedPileRegistry(const NKikimrConfig::TBridgeConfig& bridgeConfig);
 
         // Resolve pile id of a node by its (optional) pile name against pile registry; node without pile name gets

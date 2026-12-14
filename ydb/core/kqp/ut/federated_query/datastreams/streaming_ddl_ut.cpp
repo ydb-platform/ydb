@@ -3112,7 +3112,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
 
         AlterTopic(inputTopicName, NYdb::NTopic::TAlterTopicSettings{}.AppendDropConsumers(consumerName));
 
-        WaitFor(TDuration::Seconds(10), "Wait fail", [&](TString& error) {
+        // Read-session invalidation and publication of query issues are asynchronous.
+        WaitFor(TDuration::Seconds(30), "Wait for consumer removal to be reported", [&](TString& error) {
             const auto& issues = GetStreamingQueryIssues(queryName);
             error = TStringBuilder() << "Query issues: " << issues;
             return issues.contains("no read rule provided for consumer 'test_consumer'") ||
@@ -4943,7 +4944,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
         CreateScopedTopic(outputTopicName);
         CreatePqSource(pqSourceName);
 
-        GetRuntime().Register(new TTabletKiller(Tests::SchemeRoot, TDuration::MilliSeconds(500)));
+        // Stop fault injection so outstanding retries have a stable recovery window.
+        GetRuntime().Register(new TTabletKiller(Tests::SchemeRoot, TDuration::MilliSeconds(500), 20));
 
         constexpr ui64 queriesCount = 1000;
         constexpr ui64 inflightLimit = 250;

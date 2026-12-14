@@ -1086,6 +1086,30 @@ class TestBackupRestoreInRootSchemeOnly(BaseTestBackupInFiles):
         )
 
 
+class TestRestoreDestinationPath(BaseTestBackupInFiles):
+    def test_parent_path_component(self, tmp_path):
+        scheme = self.driver.scheme_client
+        scheme.make_directory("/Root/source")
+        scheme.make_directory("/Root/source/child")
+        archive = str(tmp_path / "dump")
+        self.execute_ydb_cli_command(["tools", "dump", "--path", "source", "--output", archive, "--scheme-only"])
+        restore = ["tools", "restore", "--input", archive, "--path"]
+
+        for path in ("../copy", "/Root/old/../copy", "/Root/copy/.."):
+            result = self.execute_ydb_cli_command(restore + [path], check_exit_code=False)
+            assert result.exit_code != 0, path
+            assert "Restore destination must not contain '..' path components" in result.stderr, result.stderr
+            assert self.scheme_listdir("/Root") == ["source"], path
+
+        for path, destination in (
+            ("./copy", "/Root/copy"),
+            ("copy.v2", "/Root/copy.v2"),
+            ("copy..v2", "/Root/copy..v2"),
+        ):
+            self.execute_ydb_cli_command(restore + [path])
+            assert self.scheme_listdir(destination) == ["child"], path
+
+
 class TestIncompleteBackup(BaseTestBackupInFiles):
     def test_incomplete_backup_will_not_be_restored(self):
         self.driver.scheme_client.make_directory('/Root/folder')

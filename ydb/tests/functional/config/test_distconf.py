@@ -659,7 +659,7 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
             assert operation.status == StatusIds.SUCCESS, operation
             assert yaml.safe_load(fetch_config(client)) == current
 
-    def test_dry_run_valid_config_not_applied(self):
+    def test_dry_run_valid_config_not_applied(self, tmp_path):
         fetched_config = fetch_config(self.cluster.config_client)
         dumped_config = yaml.safe_load(fetched_config)
         original_version = dumped_config['metadata']['version']
@@ -671,10 +671,15 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
                     if 'expected_slot_count' in drive:
                         drive['expected_slot_count'] = drive['expected_slot_count'] + 1
 
-        replace_config_response = self.cluster.config_client.replace_config(
-            yaml.dump(dumped_config), dry_run=True)
-        logger.debug(f"dry_run replace_config_response: {replace_config_response}")
-        assert_that(replace_config_response.operation.status == StatusIds.SUCCESS)
+        config_path = tmp_path / 'config.yaml'
+        config_path.write_text(yaml.dump(dumped_config))
+        node = self.cluster.nodes[1]
+        command = [self.configurator.get_ydb_cli_path(), '--endpoint', f'grpc://{node.host}:{node.grpc_port}',
+                   'admin', 'cluster', 'config', 'replace', '-f', str(config_path)]
+        with open(os.devnull, 'rb') as stdin:
+            yatest.common.execute(command + ['--dry-run'], stdin=stdin, timeout=30)
+            declined = yatest.common.execute(command, stdin=stdin, check_exit_code=False, timeout=30)
+        assert declined.exit_code == 1, declined.std_err
 
         fetched_after_dry_run = fetch_config(self.cluster.config_client)
         fetched_after_dry_run_parsed = yaml.safe_load(fetched_after_dry_run)

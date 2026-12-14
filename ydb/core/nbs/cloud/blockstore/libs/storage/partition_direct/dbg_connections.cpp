@@ -31,6 +31,7 @@ void TDDiskConnection::ResetSession()
     ConnectPromise = NThreading::NewPromise<NProto::TError>();
     ConnectFuture = ConnectPromise.GetFuture();
     SessionState = EDDiskSessionState::NotLocked;
+    ConnectAttempt = 0;
 }
 
 const TFuture<NProto::TError>& TDDiskConnection::GetFuture() const

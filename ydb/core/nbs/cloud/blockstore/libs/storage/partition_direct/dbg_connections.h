@@ -43,6 +43,12 @@ struct TDDiskConnection
 
     ui64 ConfirmedSessionSeqNo = 0;
 
+    // The connect attempt whose disconnect notification is current, 0 if
+    // none. The transport also reports a disconnect for an attempt that
+    // failed or was still pending at the disconnect, so a notification from
+    // an earlier attempt must not trigger another reconnect.
+    ui64 ConnectAttempt = 0;
+
     void ResetSession();
     [[nodiscard]] const TFuture& GetFuture() const;
     [[nodiscard]] TString DebugPrint() const;

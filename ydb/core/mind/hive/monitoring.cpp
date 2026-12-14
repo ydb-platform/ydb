@@ -2365,6 +2365,7 @@ initReassignGroups();
 
 var tablets_found = [];
 var Nodes = {};
+const nodeViewerBase = window.location.pathname.replace(/\/(?:node\/\d+\/)?tablets\/app(?:\/secure)?\/?$/, '/node/');
 var lastTypesHtml;
 
 function queryTablets() {
@@ -2951,6 +2952,10 @@ function onFreshDataLong(result) {
                         + '<td style="text-align:center"><span role="button" tabindex="0" title="Kick tablets on this node" onclick="kickNode(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-transfer"></span></td>'
                         + '<td style="text-align:center"><span role="button" tabindex="0" title="Drain this node" onclick="drainNode(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-log-out"></span></td>'
                         + '</tr>').appendTo('#node_table > tbody').get(0);
+                    $(nodeElement.cells[0]).append('<br>', $('<a>', {
+                        href: nodeViewerBase + node.Id + '/internal',
+                        text: 'HTTP viewer'
+                    }));
                     nodeElement.cells[1].innerHTML = nodeMonitoringLink(node);
                     nodeElement.cells[2].textContent = node.DataCenter || '';
                 }

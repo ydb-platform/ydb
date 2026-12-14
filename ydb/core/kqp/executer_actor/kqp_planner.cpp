@@ -780,14 +780,30 @@ std::unique_ptr<IEventHandle> TKqpPlanner::PlanExecution() {
 
     PrepareCheckpoints();
 
+    auto executeLocalTasks = [this](const TVector<ui64>& tasks) -> std::unique_ptr<IEventHandle> {
+        const ui64 lightLimit = CaFactory_ ? CaFactory_->MkqlLightProgramMemoryLimit.load() : 0;
+        NScheduler::TSchedulableMemoryPtr initialMemory;
+        if (Query && lightLimit > 0 && tasks.size() > 1 && NScheduler::IsMemoryScheduled()) {
+            initialMemory = std::make_shared<NScheduler::TSchedulableMemory>(Query);
+            initialMemory->IncreaseDemand(tasks.size() * lightLimit);
+        }
+        for (ui64 taskId : tasks) {
+            if (auto error = ExecuteDataComputeTask(taskId, tasks.size())) {
+                return error;
+            }
+            if (initialMemory) {
+                initialMemory->DecreaseDemand(lightLimit);
+            }
+        }
+        return nullptr;
+    };
+
     if (UnassignedTasks.empty() && TasksPerNode.size() == 1 && (AsyncIoFactory != nullptr) && TasksGraph.GetMeta().SinglePartitionOptAllowed) {
         // query affects a single key or shard, so it might be more effective
         // to execute this task locally so we can avoid useless overhead for remote task launching.
         for (auto& [shardId, tasks]: TasksPerNode) {
-            for (ui64 taskId: tasks) {
-                if (auto error = ExecuteDataComputeTask(taskId, tasks.size())) {
-                    return error;
-                }
+            if (auto error = executeLocalTasks(tasks)) {
+                return error;
             }
         }
 
@@ -806,11 +822,8 @@ std::unique_ptr<IEventHandle> TKqpPlanner::PlanExecution() {
             // temporary flag until common ca factory is implemented.
             auto tasksOnNodeIt = TasksPerNode.find(ExecuterId.NodeId());
             if (tasksOnNodeIt != TasksPerNode.end()) {
-                auto& tasks = tasksOnNodeIt->second;
-                for (ui64 taskId: tasks) {
-                    if (auto error = ExecuteDataComputeTask(taskId, tasks.size())) {
-                        return error;
-                    }
+                if (auto error = executeLocalTasks(tasksOnNodeIt->second)) {
+                    return error;
                 }
             }
         }

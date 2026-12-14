@@ -294,6 +294,34 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         WaitTargetError(env);
     }
 
+    // A held worker error is shown on its target as a warning, also after a reboot reloads it.
+    Y_UNIT_TEST(DescribeShowsHeldWorkerError) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t"); }, "target");
+        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(600);
+        env.WaitRound();
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        env.RestartWorker(TWorkerId(env.GetReplicationId(), 1, 0));
+        env.WaitFor([&] { return MissingCount(env) == 1; }, "worker error held and one round without t");
+        SetState(env, "STATE = 'PAUSED'"); // no round decides the hold meanwhile
+
+        const auto check = [&] {
+            const auto desc = env.Describe();
+            UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
+            const auto& target = desc.GetTargets(0);
+            UNIT_ASSERT_VALUES_EQUAL(target.GetSrcPath(), "/Root/src/t");
+            UNIT_ASSERT_VALUES_EQUAL_C(target.IssuesSize(), 1, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(target.GetIssues(0).severity(), static_cast<ui32>(NYdb::NIssue::ESeverity::Warning));
+            UNIT_ASSERT_STRING_CONTAINS(target.GetIssues(0).message(), "Worker stopped, waiting for a schema sync round: ");
+            UNIT_ASSERT_GT(target.GetIssues(0).message().size(), TStringBuf("Worker stopped, waiting for a schema sync round: ").size());
+        };
+        check();
+        env.RebootController();
+        check();
+    }
+
     // A worker error while DONE waits for another table's barrier is not overwritten when the barrier completes.
     Y_UNIT_TEST(DeferredDoneKeepsWorkerError) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(),

@@ -286,6 +286,19 @@ public:
         return counters;
     }
 
+    TString TargetIssue(const TString& dstPath) {
+        const auto desc = Describe();
+        TStringBuilder issues;
+        for (const auto& target : desc.GetTargets()) {
+            if (target.GetDstPath() == dstPath) {
+                for (const auto& issue : target.GetIssues()) {
+                    issues << issue.message() << ";";
+                }
+            }
+        }
+        return issues;
+    }
+
     // RebootTablet() waits for TEvBoot via the test dispatcher, which does not work with real threads
     void RebootController() {
         RebootDestinationTablet(ControllerId);
